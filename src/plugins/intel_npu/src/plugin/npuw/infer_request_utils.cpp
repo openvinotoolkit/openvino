@@ -64,13 +64,18 @@ void ov::npuw::util::copy_by_planes(ov::SoPtr<ov::ITensor> src_tensor, ov::SoPtr
     const int S = 2;
     const int E = 3;
 
+    OPENVINO_ASSERT(src_tensor->get_shape().size() == 4u,
+                    "copy_by_planes expects a 4D source tensor, got rank ",
+                    src_tensor->get_shape().size());
+    OPENVINO_ASSERT(dst_tensor->get_shape().size() == 4u,
+                    "copy_by_planes expects a 4D destination tensor, got rank ",
+                    dst_tensor->get_shape().size());
     OPENVINO_ASSERT(src_tensor->get_shape()[N] == dst_tensor->get_shape()[N]);
     OPENVINO_ASSERT(src_tensor->get_shape()[H] == dst_tensor->get_shape()[H]);
     OPENVINO_ASSERT(src_tensor->get_shape()[E] == dst_tensor->get_shape()[E]);
     OPENVINO_ASSERT(src_tensor->get_shape()[S] <= dst_tensor->get_shape()[S]);
     OPENVINO_ASSERT(src_tensor->get_element_type() == dst_tensor->get_element_type());
     OPENVINO_ASSERT(src_tensor->get_shape()[N] == 1u);
-    OPENVINO_ASSERT(src_tensor->get_shape().size() == 4u);
 
     const auto* src_tensor_data = reinterpret_cast<uint8_t*>(src_tensor->data());
     auto* dst_tensor_data = reinterpret_cast<uint8_t*>(dst_tensor->data());

@@ -48,6 +48,10 @@ struct LLMSwaCacheTestAccess {
         return req.m_kvcache_past_names;
     }
 
+    static const std::vector<std::string>& lincache_past_names(const Request& req) {
+        return req.m_lincache_past_names;
+    }
+
     static ov::SoPtr<ov::ITensor> prefill_past(Request& req, const std::string& name) {
         return req.m_prefill_request->get_tensor(req.m_prefill_in_ports.at(name));
     }
@@ -212,7 +216,7 @@ protected:
         m_plugin = std::make_shared<NullPlugin>();
     }
 
-    void init(const ov::AnyMap& extra_props) {
+    void init(const ov::AnyMap& extra_props, size_t window_size = kWindowSize, bool add_conv_state = false) {
         SwaCacheFactory factory;
         ov::AnyMap props{{"NPUW_LLM", "YES"},
                          {"NPUW_DEVICES", "CPU"},
@@ -222,7 +226,17 @@ protected:
         for (const auto& [key, value] : extra_props) {
             props[key] = value;
         }
-        auto model = build_sliding_window_test_model(kWindowSize, /*sliding_to_full_ratio=*/1, {}, kNumLayers);
+        auto model = build_sliding_window_test_model(window_size, /*sliding_to_full_ratio=*/1, {}, kNumLayers);
+        if (add_conv_state) {
+            auto var_info = ov::op::util::VariableInfo{ov::PartialShape{1, 16, 3}, ov::element::f32, "conv_state_l0"};
+            auto var = std::make_shared<ov::op::util::Variable>(var_info);
+            auto init_const = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, 16, 3}, {0.0f});
+            auto read = std::make_shared<ov::op::v6::ReadValue>(init_const, var);
+            auto updated = std::make_shared<ov::op::v1::Add>(read, init_const);
+            auto assign = std::make_shared<ov::op::v6::Assign>(updated, var);
+            model->add_sinks({assign});
+            model->add_variables({var});
+        }
         m_compiled = std::make_shared<ov::npuw::LLMCompiledModel>(model, m_plugin, props, factory.make_factory());
         ASSERT_NE(m_compiled, nullptr);
         m_request = std::make_unique<ov::npuw::LLMInferRequest>(m_compiled);
@@ -347,6 +361,203 @@ TEST_F(LLMSwaCacheTest, SharesSwaPastTensorsAcrossGenerateVariants) {
         for (std::size_t i = 0; i < last_variant; ++i) {
             auto smaller = LLMSwaCacheTestAccess::generate_variant_past(*m_request, i, name);
             EXPECT_EQ(smaller->data(), largest->data()) << name << " variant " << i;
+        }
+    }
+}
+
+// Enabling both NPUW_LLM_ENABLE_SWA_KV_CACHE_SHRINK and NPUW_LLM_ENABLE_PREFIX_CACHING:
+// when a prefix hit restores more tokens than kWindowSize, full-attention layers must
+// receive all restored blocks while SWA layers receive only the newest kWindowSize
+// tokens left-aligned in their shrunk past buffer.
+TEST_F(LLMSwaCacheTest, PrefixCachingCoexistsWithSwaShrinkAndRestoresWindowTail) {
+    init({{"NPUW_LLM_PREFILL_HINT", "DYNAMIC"},
+          {"NPUW_LLM_PREFILL_CHUNK_SIZE", std::to_string(kChunkSize)},
+          {"NPUW_LLM_ENABLE_PREFIX_CACHING", "YES"},
+          {"NPUW_LLM_PREFIX_CACHING_BLOCK_SIZE", std::to_string(kChunkSize)}});
+
+    const auto& swa_names = LLMSwaCacheTestAccess::swa_past_names(*m_request);
+    const auto& kv_names = LLMSwaCacheTestAccess::kvcache_past_names(*m_request);
+    ASSERT_FALSE(swa_names.empty());
+    ASSERT_FALSE(kv_names.empty());
+
+    // Prompt 1: 56 tokens (7 full chunks of 8 -> colors 1..7), all stored in prefix cache.
+    constexpr size_t kPrompt1Len = 7 * kChunkSize;
+    ov::Tensor p1_ids(ov::element::i64, {1, kPrompt1Len});
+    for (size_t i = 0; i < kPrompt1Len; ++i) {
+        p1_ids.data<int64_t>()[i] = static_cast<int64_t>(100 + i);
+    }
+    set_inputs(p1_ids, make_i64({1, kPrompt1Len}, 1), make_i64({1, kPrompt1Len}, 0));
+    m_request->infer();
+
+    // Prompt 2: shares first 48 tokens (6 chunks > shrunk SWA past capacity) + 4 new tokens (partial final chunk).
+    for (auto&& state : m_request->query_state()) {
+        state->reset();
+    }
+    constexpr size_t kSharedChunks = 6;
+    constexpr size_t kSharedLen = kSharedChunks * kChunkSize;  // 48 tokens
+    constexpr size_t kPrompt2Len = kSharedLen + 4;
+    ov::Tensor p2_ids(ov::element::i64, {1, kPrompt2Len});
+    for (size_t i = 0; i < kSharedLen; ++i) {
+        p2_ids.data<int64_t>()[i] = static_cast<int64_t>(100 + i);
+    }
+    for (size_t i = kSharedLen; i < kPrompt2Len; ++i) {
+        p2_ids.data<int64_t>()[i] = static_cast<int64_t>(900 + i);
+    }
+    set_inputs(p2_ids, make_i64({1, kPrompt2Len}, 1), make_i64({1, kPrompt2Len}, 0));
+    m_request->infer();
+
+    const auto& desc = LLMSwaCacheTestAccess::desc(*m_request);
+
+    // Full-attention layers must have all 6 restored chunks (colors 1..6) at [0..48).
+    for (const auto& name : kv_names) {
+        const auto dim = LLMSwaCacheTestAccess::kv_dim(*m_request, name, desc.v_tensors_transposed_pre);
+        auto past = LLMSwaCacheTestAccess::prefill_past(*m_request, name);
+        for (uint32_t c = 0; c < static_cast<uint32_t>(kSharedChunks); ++c) {
+            auto slice = ov::npuw::util::make_tensor_slice(past,
+                                                           dim,
+                                                           c * static_cast<uint32_t>(kChunkSize),
+                                                           (c + 1u) * static_cast<uint32_t>(kChunkSize));
+            auto expected = std::vector<uint8_t>(slice->get_byte_size(), static_cast<uint8_t>(c + 1u));
+            EXPECT_EQ(materialize_bytes(slice), expected) << name << " chunk " << c;
+        }
+    }
+
+    // SWA layers must have only the newest `swa_capacity` restored tokens left-aligned at [0..swa_capacity).
+    for (const auto& name : swa_names) {
+        const auto dim = LLMSwaCacheTestAccess::kv_dim(*m_request, name, desc.v_tensors_transposed_pre);
+        auto past = LLMSwaCacheTestAccess::prefill_past(*m_request, name);
+        const size_t swa_capacity = past->get_shape()[dim];
+        ASSERT_LT(swa_capacity, kSharedLen) << name;
+        ASSERT_EQ(swa_capacity % kChunkSize, 0u) << name;
+        const uint32_t kept_chunks = static_cast<uint32_t>(swa_capacity / kChunkSize);
+        const uint32_t first_kept_chunk = static_cast<uint32_t>(kSharedChunks) - kept_chunks;
+        for (uint32_t slot = 0; slot < kept_chunks; ++slot) {
+            auto slice = ov::npuw::util::make_tensor_slice(past,
+                                                           dim,
+                                                           slot * static_cast<uint32_t>(kChunkSize),
+                                                           (slot + 1u) * static_cast<uint32_t>(kChunkSize));
+            auto expected =
+                std::vector<uint8_t>(slice->get_byte_size(), static_cast<uint8_t>(first_kept_chunk + slot + 1u));
+            EXPECT_EQ(materialize_bytes(slice), expected) << name << " window slot " << slot;
+        }
+    }
+}
+
+// Exercises the full PrefixCachingHelper store -> restore pipeline with a 3D conv
+// lincache state (cache_params.{past,present}.conv.0), sub-chunk block_size, and
+// exact-length cache hit (restored_token_num == actual_token_num).
+TEST_F(LLMSwaCacheTest, PrefixCachingWithLincacheStoresAndRestoresConvStateAndExactHit) {
+    constexpr size_t kBlockSize = 4;  // < kChunkSize (8)
+    init({{"NPUW_LLM_PREFILL_HINT", "DYNAMIC"},
+          {"NPUW_LLM_PREFILL_CHUNK_SIZE", std::to_string(kChunkSize)},
+          {"NPUW_LLM_ENABLE_SWA_KV_CACHE_SHRINK", "NO"},
+          {"NPUW_LLM_ENABLE_PREFIX_CACHING", "YES"},
+          {"NPUW_LLM_PREFIX_CACHING_BLOCK_SIZE", std::to_string(kBlockSize)}},
+         kWindowSize,
+         /*add_conv_state=*/true);
+
+    const auto& lincache_names = LLMSwaCacheTestAccess::lincache_past_names(*m_request);
+    ASSERT_EQ(lincache_names.size(), 1u);
+    const std::string& conv_past_name = lincache_names.front();
+    EXPECT_EQ(conv_past_name, "cache_params.past.conv.0");
+
+    // Prompt 1: 24 tokens (3 full chunks of 8 -> colors 1, 2, 3), stored without crashing on 3D conv tensor.
+    constexpr size_t kPrompt1Len = 3 * kChunkSize;
+    ov::Tensor p1_ids(ov::element::i64, {1, kPrompt1Len});
+    for (size_t i = 0; i < kPrompt1Len; ++i) {
+        p1_ids.data<int64_t>()[i] = static_cast<int64_t>(200 + i);
+    }
+    set_inputs(p1_ids, make_i64({1, kPrompt1Len}, 1), make_i64({1, kPrompt1Len}, 0));
+    ASSERT_NO_THROW(m_request->infer());
+
+    // Prompt 2: shares first 16 tokens (2 full chunks) + 4 new tokens -> restores conv snapshot from chunk 2 (color 2).
+    for (auto&& state : m_request->query_state()) {
+        state->reset();
+    }
+    constexpr size_t kPrompt2Len = 2 * kChunkSize + 4;
+    ov::Tensor p2_ids(ov::element::i64, {1, kPrompt2Len});
+    for (size_t i = 0; i < 2 * kChunkSize; ++i) {
+        p2_ids.data<int64_t>()[i] = static_cast<int64_t>(200 + i);
+    }
+    for (size_t i = 2 * kChunkSize; i < kPrompt2Len; ++i) {
+        p2_ids.data<int64_t>()[i] = static_cast<int64_t>(800 + i);
+    }
+    set_inputs(p2_ids, make_i64({1, kPrompt2Len}, 1), make_i64({1, kPrompt2Len}, 0));
+    ASSERT_NO_THROW(m_request->infer());
+
+    auto conv_past = LLMSwaCacheTestAccess::prefill_past(*m_request, conv_past_name);
+    EXPECT_EQ(materialize_bytes(conv_past), std::vector<uint8_t>(conv_past->get_byte_size(), 2u));
+
+    // Prompt 3: exact same 24 tokens as Prompt 1 -> exercises restored_token_num == actual_token_num
+    // pop_back() + chunk-boundary alignment (24 -> 20 -> 16), restoring chunk 2's conv snapshot (color 2).
+    for (auto&& state : m_request->query_state()) {
+        state->reset();
+    }
+    set_inputs(p1_ids, make_i64({1, kPrompt1Len}, 1), make_i64({1, kPrompt1Len}, 0));
+    ASSERT_NO_THROW(m_request->infer());
+
+    EXPECT_EQ(materialize_bytes(conv_past), std::vector<uint8_t>(conv_past->get_byte_size(), 2u));
+}
+
+// When SWA past capacity is not a multiple of block_size, a cached block straddles
+// keep_start = restored_token_num - swa_capacity and must be partially sliced into
+// the front of the shrunk SWA buffer.
+TEST_F(LLMSwaCacheTest, PrefixCachingWithSwaShrinkPartialBlockOverlap) {
+    // chunk_size=32, window_size=40 => unaligned_total=72 -> aligned to 16 => 80 => swa_capacity=48,
+    // which is not a multiple of block_size=32 (48 % 32 == 16).
+    constexpr size_t kLargeChunk = 32;
+    constexpr size_t kNonAlignedWindow = 40;
+    init({{"NPUW_LLM_MAX_PROMPT_LEN", "256"},
+          {"NPUW_LLM_PREFILL_HINT", "DYNAMIC"},
+          {"NPUW_LLM_PREFILL_CHUNK_SIZE", std::to_string(kLargeChunk)},
+          {"NPUW_LLM_ENABLE_PREFIX_CACHING", "YES"},
+          {"NPUW_LLM_PREFIX_CACHING_BLOCK_SIZE", std::to_string(kLargeChunk)}},
+         kNonAlignedWindow);
+
+    const auto& swa_names = LLMSwaCacheTestAccess::swa_past_names(*m_request);
+    ASSERT_FALSE(swa_names.empty());
+
+    // Prompt 1: 128 tokens (4 full chunks of 32 -> colors 1..4).
+    constexpr size_t kPrompt1Len = 4 * kLargeChunk;
+    ov::Tensor p1_ids(ov::element::i64, {1, kPrompt1Len});
+    for (size_t i = 0; i < kPrompt1Len; ++i) {
+        p1_ids.data<int64_t>()[i] = static_cast<int64_t>(300 + i);
+    }
+    set_inputs(p1_ids, make_i64({1, kPrompt1Len}, 1), make_i64({1, kPrompt1Len}, 0));
+    m_request->infer();
+
+    // Prompt 2: shares first 96 tokens (3 chunks, colors 1..3) + 4 new tokens.
+    // keep_start = 96 - 48 = 48 splits chunk 1 [32, 64) in half: [48, 64) -> dst [0, 16) (color 2),
+    // and chunk 2 [64, 96) -> dst [16, 48) (color 3).
+    for (auto&& state : m_request->query_state()) {
+        state->reset();
+    }
+    constexpr size_t kSharedLen = 3 * kLargeChunk;  // 96 tokens
+    constexpr size_t kPrompt2Len = kSharedLen + 4;
+    ov::Tensor p2_ids(ov::element::i64, {1, kPrompt2Len});
+    for (size_t i = 0; i < kSharedLen; ++i) {
+        p2_ids.data<int64_t>()[i] = static_cast<int64_t>(300 + i);
+    }
+    for (size_t i = kSharedLen; i < kPrompt2Len; ++i) {
+        p2_ids.data<int64_t>()[i] = static_cast<int64_t>(700 + i);
+    }
+    set_inputs(p2_ids, make_i64({1, kPrompt2Len}, 1), make_i64({1, kPrompt2Len}, 0));
+    m_request->infer();
+
+    const auto& desc = LLMSwaCacheTestAccess::desc(*m_request);
+    for (const auto& name : swa_names) {
+        const auto dim = LLMSwaCacheTestAccess::kv_dim(*m_request, name, desc.v_tensors_transposed_pre);
+        auto past = LLMSwaCacheTestAccess::prefill_past(*m_request, name);
+        const uint32_t swa_capacity = static_cast<uint32_t>(past->get_shape()[dim]);
+        ASSERT_LT(swa_capacity, static_cast<uint32_t>(kSharedLen)) << name;
+        ASSERT_NE(swa_capacity % static_cast<uint32_t>(kLargeChunk), 0u) << name;
+
+        const uint32_t keep_start = static_cast<uint32_t>(kSharedLen) - swa_capacity;
+        for (uint32_t pos = 0; pos < swa_capacity; ++pos) {
+            const uint8_t expected_color = static_cast<uint8_t>((keep_start + pos) / kLargeChunk + 1u);
+            auto slice = ov::npuw::util::make_tensor_slice(past, dim, pos, pos + 1u);
+            EXPECT_EQ(materialize_bytes(slice), std::vector<uint8_t>(slice->get_byte_size(), expected_color))
+                << name << " slot " << pos;
         }
     }
 }

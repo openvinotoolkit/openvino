@@ -378,6 +378,12 @@ struct HFARuntimeContext {
     /// Cached mask tiles: (tensor, offset, length) -> tile
     std::map<HFATileMaskKey, ov::SoPtr<ov::ITensor>> m_mask_tile_cache;
 
+    /// Source mask tensor that currently owns the shared mask tile buffers.
+    /// When a folded HFA function is called with a different mask tensor (e.g. mixed
+    /// full and sliding-window layers), the shared tile buffers would be overwritten,
+    /// so the cache must be invalidated first.
+    const ov::ITensor* m_cached_mask_src = nullptr;
+
     /// Pre-allocated buffers for mask extraction on cache miss (REGULAR tiles)
     std::vector<ov::SoPtr<ov::ITensor>> m_mask_tile_buffers;
 
@@ -509,6 +515,9 @@ struct HFARuntimeContext {
 
     /// Clear mask cache (keeps buffers allocated)
     void clear_mask_cache();
+
+    /// Invalidate mask cache if the source mask tensor has changed
+    void ensure_mask_cache_source(const ov::SoPtr<ov::ITensor>& mask_tensor);
 
     // ============================================================================
     // State Buffer Initialization
