@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <sstream>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -32,6 +33,7 @@
 #include "openvino/op/result.hpp"
 #include "openvino/pass/constant_folding.hpp"
 #include "openvino/pass/manager.hpp"
+#include "openvino/pass/serialize.hpp"
 #include "openvino/runtime/core.hpp"
 #include "quant/gguf.hpp"
 #include "quant/weights.hpp"
@@ -190,6 +192,30 @@ TEST(GGUFDequant, FileWeightSelectsCompatibilityGroupsFromReorderedRowFragments)
     for (size_t row = 0; row < 2; ++row)
         for (size_t index = 0; index < columns.size(); ++index)
             EXPECT_EQ(actual[row * columns.size() + index], reference[(1 - row) * 256 + columns[index]]);
+
+    const auto model = std::make_shared<ov::Model>(ov::OutputVector{weight}, ov::ParameterVector{});
+    std::ostringstream xml;
+    std::ostringstream bin;
+    ov::pass::Serialize(xml, bin).run_on_model(model);
+    const auto serialized_bytes = bin.str();
+    ASSERT_EQ(serialized_bytes.size(), payload.size());
+    ov::Tensor bin_tensor(ov::element::u8, {serialized_bytes.size()});
+    std::memcpy(bin_tensor.data<uint8_t>(), serialized_bytes.data(), serialized_bytes.size());
+    const auto restored = ov::Core().read_model(xml.str(), bin_tensor);
+    const auto restored_weight = ov::as_type_ptr<FileWeight>(restored->get_results()[0]->get_input_node_shared_ptr(0));
+    ASSERT_NE(restored_weight, nullptr);
+    ASSERT_EQ(restored_weight->get_input_size(), fragments.size());
+    for (size_t index = 0; index < fragments.size(); ++index) {
+        const auto before = ov::as_type_ptr<Constant>(fragments[index].get_node_shared_ptr());
+        const auto after = ov::as_type_ptr<Constant>(restored_weight->get_input_node_shared_ptr(index));
+        ASSERT_NE(after, nullptr);
+        EXPECT_EQ(after->get_element_type(), ov::element::u8);
+        ASSERT_EQ(after->get_shape(), before->get_shape());
+        EXPECT_EQ(std::memcmp(after->get_data_ptr(), before->get_data_ptr(), row_bytes), 0);
+    }
+    EXPECT_EQ(restored_weight->get_output_shape(0), weight->get_output_shape(0));
+    ASSERT_TRUE(ov::pass::ConvertGGUFFileWeights().run_on_model(restored));
+    EXPECT_EQ(eval_as_f32(restored->get_results()[0]->get_input_node_shared_ptr(0)), actual);
 
     std::swap(columns[1], columns[2]);
     EXPECT_THROW(static_cast<void>(std::make_shared<FileWeight>(fragments, shape, GGUF_TYPE_Q5_K, source_name, columns)),
