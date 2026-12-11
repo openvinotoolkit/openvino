@@ -620,6 +620,14 @@ void add_common_consts(const RuntimeParams& params, JitConstants& jit, bool down
     const auto gate_wdt = params.get_input_layout(static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_0)).data_type;
     const auto up_wdt = params.get_input_layout(static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_1)).data_type;
     const auto down_wdt = params.get_input_layout(static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_2)).data_type;
+    // Load eight adjacent group-64 chunks together without changing weight storage
+    // or the order of the per-group arithmetic. Keep other shapes on the original path.
+    const bool load_eight_groups = use_gemv_tile16(params) &&
+                                  desc->_otd.lru_expert_num == 0 &&
+                                  params.get_input_layout(0).data_type == ov::element::f16 &&
+                                  gate_wdt == ov::element::u4 && up_wdt == ov::element::u4 &&
+                                  down_wdt == ov::element::u4;
+    jit.make("U4_GROUP_LOAD8", load_eight_groups ? 1 : 0);
     jit.make("GATE_WEIGHT_DT", moe_weight_code(gate_wdt));
     jit.make("UP_WEIGHT_DT", moe_weight_code(up_wdt));
     jit.make("DOWN_WEIGHT_DT", moe_weight_code(down_wdt));
