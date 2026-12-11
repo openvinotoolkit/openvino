@@ -453,6 +453,16 @@ size_t get_gemv_iteration_size(const RuntimeParams& params) {
     return config.hidden_size % (4 * sg) == 0 && config.inter_size % (4 * sg) == 0 ? 4 * sg : 2 * sg;
 }
 
+// N_BLOCK 16 of the batched GEMVs. Keep the default tile for other shapes. On Xe2+ the group-64, small-intermediate decode
+// shape benefits from amortizing the activation staging over more outputs. The dispatch {.., SG, N / 16} / {1, SG,
+// SUBGROUP_NUM} is uniform only for N a multiple of 16 * SUBGROUP_NUM.
+bool use_gemv_tile16(const RuntimeParams& params) {
+    const auto& config = params.typed_desc<moe_3gemm_fused_compressed>()->_config;
+    return params.get_device_info().arch >= gpu_arch::xe2 && config.hidden_size == 2048 && config.inter_size == 512 && config.group_size == 64 &&
+           config.top_k == 8 && config.num_expert == 256 && config.num_shared_expert == 0 && config.hidden_size % (16 * SUBGROUP_NUM) == 0 &&
+           config.inter_size % (16 * SUBGROUP_NUM) == 0;
+}
+
 // The shape constraints of the batched GEMV kernels (moe_3gemm_swiglu_mlp.cl). They come from the kernels, and they also
 // keep the dispatch uniform (no non-uniform work-group).
 bool is_gemv_shape_supported(const RuntimeParams& params) {
@@ -507,13 +517,17 @@ bool routed_weights_are_4bit(const RuntimeParams& params) {
 }
 
 // MOE_WIDE of moe_3gemm_swiglu_mlp.cl: 4-bit routed experts read 4 bytes of a row per lane (8 K-elements, inside one group)
-// in K steps of 8 * SUBGROUP_SIZE. It depends on the routed GEMMs only, so the full and the routed params agree.
+// in K steps of 8 * SUBGROUP_SIZE. It depends on the routed GEMMs only, so the full and the routed params agree. The
+// N_BLOCK 16 shape keeps the SLM-staged GEMV, which ran faster there.
 bool use_moe_wide(const RuntimeParams& params) {
     if (!routed_weights_are_4bit(params)) {
         return false;
     }
     const auto& config = params.typed_desc<moe_3gemm_fused_compressed>()->_config;
     const size_t sg = get_gemv_subgroup_size(params);
+    if (use_gemv_tile16(params)) {
+        return false;
+    }
     const size_t ks = 8 * sg;
     return sg == 32 && config.hidden_size % ks == 0 && config.inter_size % ks == 0 && get_group_size(config, config.hidden_size) % 8 == 0 &&
            get_group_size(config, config.inter_size) % 8 == 0;
@@ -523,6 +537,9 @@ bool use_moe_wide(const RuntimeParams& params) {
 // one wave of subgroups for the routed experts; with the shared expert in an extra slot (shared_slot) that would take a
 // second wave, so it keeps 4 rows.
 size_t get_gemv_n_block(const RuntimeParams& params, bool down, bool shared_slot) {
+    if (use_gemv_tile16(params)) {
+        return 16;
+    }
     if (!use_moe_wide(params) || down || shared_slot) {
         return N_BLOCK;
     }
