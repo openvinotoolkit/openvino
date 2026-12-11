@@ -1,0 +1,46 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-11-20-16-45-833-48851431347",
+  "timestamp": "2026-12-11T20:16:45Z",
+  "run_id": "48851431347",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48851431347",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "40981",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40981",
+  "author": "yury-intel",
+  "category": "Dependencies",
+  "title": "PyTorch LLM tests fail: cannot import Tokenicer from tokenicer",
+  "signature": "importerror cannot import name tokenicer from tokenicer via gptqmodel models base|Dependencies",
+  "signature_hash": "75587efe606be392",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "PyTorch Models tests / PyTorch Models tests",
+      "conclusion": "failure",
+      "symptom": "4 failed, 3 passed in test_llm.py precommit cases (GPTQ/AWQ) with ImportError: cannot import name 'Tokenicer' from 'tokenicer'"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Overall status job exits 1 because the PyTorch Models job failed (consequence, not a separate cause)"
+    }
+  ],
+  "key_errors": [
+    "Collecting tokenicer>=0.0.12 (from gptqmodel==6.0.3->-r .../pytorch/envs/llm.txt (line 34))",
+    "Created wheel for tokenicer: filename=tokenicer-0.1.2-py3-none-any.whl",
+    "gptqmodel/models/base.py, line 21: from tokenicer import Tokenicer",
+    "E           ImportError: cannot import name 'Tokenicer' from 'tokenicer' (/venv/lib/python3.11/site-packages/tokenicer/__init__.py)",
+    "FAILED test_llm.py::TestLLMModel::test_export_model_precommit[CPU-llama_awq-casperhansen/tinyllama-1b-awq]",
+    "FAILED test_llm.py::TestLLMModel::test_export_model_precommit[CPU-opt_gptq-optimum-intel-internal-testing/opt-125m-gptq-4bit]"
+  ],
+  "root_cause": "tests/model_hub_tests/pytorch/envs/llm.txt hard-pins gptqmodel==6.0.3, which declares tokenicer>=0.0.12 with no upper bound. tokenicer is not pinned in any test requirements file, and the install step (pip install --no-build-isolation -r llm.txt) uses no constraints file. pip therefore resolved tokenicer 0.1.2 (log: Created wheel for tokenicer: filename=tokenicer-0.1.2-py3-none-any.whl). gptqmodel 6.0.3 executes 'from tokenicer import Tokenicer' at gptqmodel/models/base.py line 21, and the resolved tokenicer 0.1.2 does not provide that name, so importing gptqmodel fails. The ImportError propagates through transformers' GPTQ quantizer and optimum.gptq, so every GPTQ/AWQ precommit case fails at import time while non-quantized cases pass. The PR (#40981, GPU CI cm tests to nightly) does not touch llm.txt, llm_build_deps.txt or any LLM test requirement; the failure reproduces on unrelated PRs in the same merge queue, so it is a master-level dependency breakage and not caused by this PR.",
+  "reproduction_steps": "Run the PyTorch LLM tests install step from a clean venv: python3 -m pip install --no-build-isolation -r tests/model_hub_tests/pytorch/envs/llm.txt, then python3 -c \"from gptqmodel.models import GPTQModel\" (fails with ImportError: cannot import name 'Tokenicer'). Equivalent: python3 -m pytest install/tests/model_hub_tests/pytorch/test_llm.py -m precommit -k 'opt_gptq or llama_awq'.",
+  "recommended_actions": [
+    "Pin tokenicer explicitly in tests/model_hub_tests/pytorch/envs/llm.txt to a release that exports Tokenicer and works with gptqmodel==6.0.3, then re-run the four failing test_llm.py precommit cases. The exact compatible version was NOT verified in this run: the package index was unreachable from the sandbox (TLS certificate verification failed) and the upstream ModelCloud/Tokenicer source could not be read through the integrity filter. Verify with: python3 -c \"from tokenicer import Tokenicer\" after installing the candidate pin.",
+    "Alternatively pin gptqmodel to a release whose models/base.py matches the resolved tokenicer, following the hard-pin rules documented in llm.txt, and re-validate the opt_gptq and llama_awq precommit cases in test_llm.py.",
+    "Add an import smoke check (python3 -c \"from gptqmodel.models import GPTQModel\") after the LLM dependency install step so a broken resolution fails at install time with a clear message.",
+    "Do not request a plain rerun or re-queue: the failure is deterministic and recurs until llm.txt changes. It is not transient, so no automatic remediation was requested. The PR author should not need to change the PR for this failure."
+  ],
+  "prevention_strategies": "Every transitive dependency that gptqmodel imports by name must be pinned or bounded in envs/llm.txt (or a constraints file) when the top-level pin is hard. Add the import smoke check above so future resolution drift is reported at install time rather than as 4 identical test failures.",
+  "historical_context": "Pattern 75587efe606be392 (first seen 2026-12-11T13:56:51Z) now has count 12 with this run. Earlier occurrences on the same day: runs 48782484631, 48787831105, 48788457055, 48799301652, 48800904095, 48812213812, 48813207049, 48828657904, 48827251469, 48844242346, 48846004469 across PRs 39602, 40002, 39260, 40336, 40922, 40597, 38891 and now 40981. Each prior investigation reached the same root cause and the pin has not landed yet. This is well above the 3-in-12-hours escalation threshold."
+}
