@@ -17,6 +17,8 @@
 #include "openvino/runtime/exec_model_info.hpp"
 #include "openvino/runtime/intel_gpu/ocl/ocl.hpp"
 #include "openvino/runtime/intel_gpu/properties.hpp"
+#include "openvino/runtime/intel_gpu/remote_properties.hpp"
+#include "openvino/runtime/remote_tensor.hpp"
 #include "stateless_kv_inst.h"
 
 #include <intel_gpu/primitives/eltwise.hpp>
@@ -1079,16 +1081,20 @@ TEST_P(stateless_kv_caller_host_output, repeated_inference) {
 
     auto context = core.get_default_context("GPU");
     auto compiled_model = core.compile_model(make_stateless_kv_model(1), context, ov::hint::inference_precision(ov::element::f32));
-    auto request = compiled_model.create_infer_request();
 
     const ov::Shape cache_shape{1, 2, 16, 4};
-    auto gpu_context = context.as<ov::intel_gpu::ocl::ClContext>();
-    auto cache_allocation = gpu_context.create_usm_host_tensor(ov::element::f32, cache_shape);
-    auto* cache = static_cast<float*>(cache_allocation.get());
+    auto cache_allocation = context.create_tensor(
+        ov::element::f32,
+        cache_shape,
+        {ov::intel_gpu::shared_mem_type(ov::intel_gpu::SharedMemType::USM_HOST_BUFFER)});
+    auto* cache = static_cast<float*>(
+        cache_allocation.get_params().at(ov::intel_gpu::mem_handle.name()).as<ov::intel_gpu::gpu_handle_param>());
+    ASSERT_NE(cache, nullptr);
     ov::Tensor past_tensor(ov::element::f32, cache_shape, cache);
     ov::Tensor present_tensor(ov::element::f32, cache_shape, cache);
     ov::Tensor token_tensor(ov::element::f32, {1, 2, 1, 4});
     ov::Tensor length_tensor(ov::element::i64, {1});
+    auto request = compiled_model.create_infer_request();
     std::vector<float> expected(ov::shape_size(cache_shape), 1.0f);
     std::copy(expected.begin(), expected.end(), cache);
     if (GetParam()) {
@@ -1107,7 +1113,7 @@ TEST_P(stateless_kv_caller_host_output, repeated_inference) {
         OV_ASSERT_NO_THROW(request.infer());
 
         auto actual = request.get_output_tensor(0);
-        ASSERT_FALSE(actual.is<ov::intel_gpu::ocl::USMTensor>());
+        ASSERT_FALSE(actual.is<ov::RemoteTensor>());
         ASSERT_EQ(actual.data(), cache);
         ASSERT_EQ(actual.get_shape(), cache_shape);
         for (size_t head = 0; head < 2; ++head)
