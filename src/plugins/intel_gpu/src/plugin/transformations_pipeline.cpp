@@ -98,6 +98,7 @@
 #include "transformations/op_conversions/convert_gather_matmul_to_compressed.hpp"
 #include "plugin/transformations/convert_paged_qsa_indexer_inputs.hpp"
 #include "plugin/transformations/convert_paged_sparse_attn_inputs.hpp"
+#include "plugin/transformations/resolve_paged_attn_inference_precision.hpp"
 #include "plugin/transformations/convert_sparse_attention.hpp"
 #include "plugin/transformations/convert_stridedslices_to_variadicsplit.hpp"
 #include "plugin/transformations/decompose_one_hot_non_const_values.hpp"
@@ -1347,13 +1348,22 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
             kv_cache_config.valueCacheQuantBychannel = false;
             kv_cache_config.valueCacheGroupSize = 0;
 
-            manager.register_pass<ov::pass::ConvertPagedAttnInputs>(kv_cache_config,
-                [&infer_precision](const ov::element::Type& precision,
+            // In ACCURACY mode the inference precision is dynamic (size 0). ResolvePagedAttnInferencePrecision, registered
+            // below, replaces it with the activation type of the paged ops once ConvertPrecision has run. The scale/zp size
+            // of a compressed cache and the state table types follow it, as the kernels use that type.
+            auto kv_infer_precision = std::make_shared<ov::element::Type>(infer_precision);
+
+            auto convert_paged_attn_inputs = std::make_shared<ov::pass::ConvertPagedAttnInputs>(kv_cache_config,
+                [kv_infer_precision](const ov::element::Type& precision,
                 const bool bychannel,
                 const size_t group_num,
                 int64_t& head_size,
                 int64_t& block_size) {
                     OPENVINO_ASSERT(precision != ov::element::dynamic, "[GPU] kv_cache precision should be specified.");
+                    const bool is_compressed = precision == ov::element::i8 || precision == ov::element::u8 ||
+                                               precision == ov::element::i4 || precision == ov::element::u4;
+                    OPENVINO_ASSERT(!is_compressed || kv_infer_precision->is_static(),
+                                    "[GPU] Can't resolve the activation type for the scale/zp of a compressed KV cache.");
                     if (bychannel) {
                         // TODO: need to handle group size != block size case
                         if (precision == ov::element::i8 || precision == ov::element::u8) {
@@ -1361,19 +1371,19 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                             OPENVINO_ASSERT(block_size % kv_sub_block_size == 0,
                                             "[GPU] Invalid key cache block size for BY_CHANNEL quantization: ",
                                             block_size);
-                            block_size += (block_size / kv_sub_block_size) * infer_precision.size() * 2;
+                            block_size += (block_size / kv_sub_block_size) * kv_infer_precision->size() * 2;
                         } else if (precision == ov::element::i4 || precision == ov::element::u4) {
                             // INT4 BY_CHANNEL with {0,1,3,2}: block_size is innermost dim (packed)
                             // Pack 16 u4 tokens → 8 bytes, plus scale/zp = 4 bytes → 12 bytes per column
-                            block_size = block_size / 2 + infer_precision.size() * 2;
+                            block_size = block_size / 2 + kv_infer_precision->size() * 2;
                         }
                     } else {
                         if (precision == ov::element::i8 || precision == ov::element::u8) {
-                            head_size += infer_precision.size() * 2 * group_num;
+                            head_size += kv_infer_precision->size() * 2 * group_num;
                         } else if (precision == ov::element::i4 || precision == ov::element::u4) {
                             head_size = align_to(head_size / 2, 16);
                             // INT4 per-token quantization: always need scale + zp per token row
-                            head_size += infer_precision.size() * 2;  // fp16 scale + fp16 zp = 4 bytes
+                            head_size += kv_infer_precision->size() * 2;  // fp16 scale + fp16 zp = 4 bytes
                         }
                     }
                 },
@@ -1384,6 +1394,19 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                         precision = (config.get_kv_cache_precision() == ov::element::i4) ? ov::element::i8 : ov::element::u8;
                     }
                 });
+            if (infer_precision == ov::element::dynamic) {
+                manager.register_pass<ov::intel_gpu::ResolvePagedAttnInferencePrecision>(
+                    [kv_infer_precision, weak_pass = std::weak_ptr<ov::pass::ConvertPagedAttnInputs>(convert_paged_attn_inputs)](
+                        const ov::element::Type& type) {
+                        *kv_infer_precision = type;
+                        if (const auto pass = weak_pass.lock()) {
+                            auto cache_config = pass->getKVCacheConfig();
+                            cache_config.inferencePrecision = type;
+                            pass->setKVCacheConfig(cache_config);
+                        }
+                    });
+            }
+            manager.register_pass_instance(convert_paged_attn_inputs);
         }
         // PagedSparseAttention caches use the sparse attention page layout (see sparse_kv_quant.hpp), not the
         // PagedAttention one: the ConvertPagedAttnInputs instance above skips them and ConvertPagedSparseAttnInputs, the

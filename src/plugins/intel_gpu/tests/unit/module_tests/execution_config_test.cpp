@@ -347,11 +347,11 @@ TEST(execution_config, kv_cache_accuracy_mode_ignores_rt_info) {
     auto& engine = get_test_engine();
     auto ctx = std::make_shared<RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
     auto model = make_pa_matmul_model(ov::element::f32);
-    model->set_rt_info("u8", "runtime_options", ov::hint::kv_cache_precision.name());
+    model->set_rt_info("u4", "runtime_options", ov::hint::kv_cache_precision.name());
 
     ExecutionConfig perf_config;
     perf_config.finalize(ctx.get(), model.get());
-    ASSERT_EQ(perf_config.get_kv_cache_precision(), ov::element::i8);
+    ASSERT_EQ(perf_config.get_kv_cache_precision(), ov::element::u4);
 
     ExecutionConfig config;
     config.set_user_property(ov::hint::execution_mode(ov::hint::ExecutionMode::ACCURACY));

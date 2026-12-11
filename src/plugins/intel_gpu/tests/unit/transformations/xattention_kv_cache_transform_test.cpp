@@ -22,6 +22,9 @@
 #include "openvino/core/partial_shape.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/paged_attention.hpp"
+#include "openvino/op/paged_causal_conv1d.hpp"
+#include "openvino/op/paged_gated_delta_net.hpp"
+#include "openvino/op/paged_selective_ssm.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/slice.hpp"
 #include "openvino/pass/manager.hpp"
@@ -30,6 +33,7 @@
 #include "openvino/runtime/properties.hpp"
 #include "ov_ops/dynamic_quantize.hpp"
 #include "test_utils.h"
+#include "transformations/rt_info/keep_const_precision.hpp"
 
 #include "../../../src/plugin/transformations_pipeline.cpp"
 
@@ -41,13 +45,13 @@ namespace v0 = ov::op::v0;
 
 namespace {
 
-std::shared_ptr<ov::Model> create_xattention_paged_attention_model() {
+std::shared_ptr<ov::Model> create_xattention_paged_attention_model(bool xattention = true, ov::element::Type activation_type = element::f16) {
     constexpr int64_t num_heads = 2;
     constexpr int64_t head_size = 64;
 
-    auto query = std::make_shared<v0::Parameter>(element::f16, PartialShape{-1, num_heads * head_size});
-    auto key = std::make_shared<v0::Parameter>(element::f16, PartialShape{-1, num_heads * head_size});
-    auto value = std::make_shared<v0::Parameter>(element::f16, PartialShape{-1, num_heads * head_size});
+    auto query = std::make_shared<v0::Parameter>(activation_type, PartialShape{-1, num_heads * head_size});
+    auto key = std::make_shared<v0::Parameter>(activation_type, PartialShape{-1, num_heads * head_size});
+    auto value = std::make_shared<v0::Parameter>(activation_type, PartialShape{-1, num_heads * head_size});
     // TransformationsPipeline materializes XAttention KV cache as a 4D tensor:
     // [num_blocks, num_kv_heads, block_size, adjusted_head_size].
     auto key_cache = std::make_shared<v0::Parameter>(element::dynamic, PartialShape::dynamic(4));
@@ -65,7 +69,11 @@ std::shared_ptr<ov::Model> create_xattention_paged_attention_model() {
     auto rotation_deltas = v0::Constant::create(element::i32, Shape{0, 1}, {});
     auto rotation_trig_lut = std::make_shared<v0::Parameter>(element::f16, PartialShape{-1, head_size});
     auto xattention_threshold = v0::Constant::create(element::f32, Shape{1}, {0.0f});
-    auto xattention_block_size = std::make_shared<v0::Parameter>(element::i32, Shape{});
+    std::shared_ptr<ov::Node> xattention_block_size = std::make_shared<v0::Parameter>(element::i32, Shape{});
+    if (!xattention) {
+        // Only a Parameter named "xattention_block_size" enables XAttention in TransformationsPipeline.
+        xattention_block_size = v0::Constant::create(element::i32, Shape{}, {0});
+    }
     auto xattention_stride = v0::Constant::create(element::i32, Shape{}, {16});
     auto sinks = v0::Constant::create(element::f16, Shape{0, 0, 0, 0}, {});
     auto adaptive_rkv_start_size = v0::Constant::create(element::i32, Shape{}, {0});
@@ -113,15 +121,14 @@ std::shared_ptr<ov::Model> create_xattention_paged_attention_model() {
     pa->get_rt_info()["num_v_heads"] = num_heads;
     pa->get_rt_info()["v_head_size"] = head_size;
 
-    auto model = std::make_shared<Model>(OutputVector{pa},
-                                         ParameterVector{query,
-                                                         key,
-                                                         value,
-                                                         key_cache,
-                                                         value_cache,
-                                                         rotation_trig_lut,
-                                                         xattention_block_size});
-    model->set_rt_info("f16", "runtime_options", ov::hint::kv_cache_precision.name());
+    ParameterVector parameters{query, key, value, key_cache, value_cache, rotation_trig_lut};
+    if (xattention) {
+        parameters.push_back(ov::as_type_ptr<v0::Parameter>(xattention_block_size));
+    }
+    auto model = std::make_shared<Model>(OutputVector{pa}, parameters);
+    if (xattention) {
+        model->set_rt_info("f16", "runtime_options", ov::hint::kv_cache_precision.name());
+    }
     return model;
 }
 
@@ -133,6 +140,59 @@ std::shared_ptr<v0::Parameter> find_parameter_by_name(const std::shared_ptr<cons
         }
     }
     return nullptr;
+}
+
+enum class StateOp { CONV, GDN, SSM };
+
+// A model with a single paged state op (the conv/GDN/SSM state table is the Parameter with an undefined type that
+// ConvertPagedAttnInputs types by the inference precision), returned together with that state table.
+std::shared_ptr<ov::Model> create_state_op_model(StateOp op, ov::element::Type activation_type, std::shared_ptr<v0::Parameter>& state_table) {
+    auto param = [](ov::element::Type type, const PartialShape& shape) {
+        return std::make_shared<v0::Parameter>(type, shape);
+    };
+    const auto i32 = element::i32;
+    auto subsequence_begins = param(i32, PartialShape{-1});
+    auto block_indices = param(i32, PartialShape{-1});
+    auto block_indices_begins = param(i32, PartialShape{-1});
+    auto processed_tokens = param(i32, PartialShape{-1});
+    auto cache_interval = param(i32, PartialShape{-1});
+    ParameterVector parameters;
+    std::shared_ptr<ov::Node> state_op;
+    if (op == StateOp::CONV) {
+        auto input_embeds = param(activation_type, PartialShape{-1, 256});
+        state_table = param(element::dynamic, PartialShape{-1, 256, 4});
+        auto conv_weight = param(activation_type, PartialShape{256, 1, 4});
+        auto conv_bias = param(activation_type, PartialShape{256});
+        state_op = std::make_shared<ov::op::internal::PagedCausalConv1D>(input_embeds, state_table, conv_weight, conv_bias, subsequence_begins,
+                                                                         block_indices, block_indices_begins, processed_tokens, cache_interval);
+        parameters = {input_embeds, state_table, conv_weight, conv_bias};
+    } else if (op == StateOp::GDN) {
+        auto query = param(activation_type, PartialShape{-1, 2, 64});
+        auto key = param(activation_type, PartialShape{-1, 2, 64});
+        auto value = param(activation_type, PartialShape{-1, 2, 64});
+        state_table = param(element::dynamic, PartialShape{-1, 2, 64, 64});
+        auto gate = param(activation_type, PartialShape{-1, 2});
+        auto beta = param(activation_type, PartialShape{-1, 2});
+        state_op = std::make_shared<ov::op::internal::PagedGatedDeltaNet>(query, key, value, state_table, gate, beta, subsequence_begins,
+                                                                          block_indices, block_indices_begins, processed_tokens, cache_interval);
+        parameters = {query, key, value, state_table, gate, beta};
+    } else {
+        auto A = param(activation_type, PartialShape{4});
+        auto dt = param(activation_type, PartialShape{-1, 4});
+        auto B = param(activation_type, PartialShape{-1, 2, 16});
+        auto x = param(activation_type, PartialShape{-1, 4, 8});
+        auto C = param(activation_type, PartialShape{-1, 2, 16});
+        state_table = param(element::dynamic, PartialShape{-1, 4, 8, 16});
+        state_op = std::make_shared<ov::op::internal::PagedSelectiveSSM>(A, dt, B, x, C, state_table, subsequence_begins, block_indices,
+                                                                         block_indices_begins, processed_tokens, cache_interval);
+        parameters = {A, dt, B, x, C, state_table};
+    }
+    ov::enable_keep_const_precision(state_table);
+    state_table->set_friendly_name("state_table.0");
+    for (const auto& p : {subsequence_begins, block_indices, block_indices_begins, processed_tokens, cache_interval}) {
+        parameters.push_back(p);
+    }
+    return std::make_shared<Model>(OutputVector{state_op}, parameters);
 }
 
 std::shared_ptr<ov::Model> create_compressed_fc_model(bool dynamic_data,
@@ -256,6 +316,85 @@ TEST(XAttentionTransformPipelineTest, NormalizesByTokenFp16RtInfoToCompressedCac
     EXPECT_EQ(key_shape[3].get_length(), 68);
     EXPECT_EQ(value_shape[3].get_length(), 68);
 }
+
+// In ACCURACY mode inference_precision is dynamic (element size 0), but a compressed KV cache still needs room for the
+// per-token scale/zp that the kernels expect, sized by the type of their key input.
+struct AccuracyKvCacheParams {
+    ov::element::Type kv_precision;
+    ov::element::Type activation_type;
+    // The key cache is BY_CHANNEL [blocks, heads, head_size, block_size], the value cache BY_TOKEN [blocks, heads, block_size, head_size].
+    int64_t key_block_size;
+    int64_t value_head_size;
+};
+
+class PagedAttentionAccuracyKvCacheTest : public testing::TestWithParam<AccuracyKvCacheParams> {};
+
+TEST_P(PagedAttentionAccuracyKvCacheTest, CompressedCacheReservesScaleZp) {
+    const auto& [kv_precision, activation_type, key_block_size, value_head_size] = GetParam();
+    auto& engine = get_test_engine();
+    auto context = std::make_shared<ov::intel_gpu::RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
+    auto model = create_xattention_paged_attention_model(false, activation_type);
+
+    auto config = get_test_default_config(engine);
+    config.set_user_property({ov::hint::execution_mode(ov::hint::ExecutionMode::ACCURACY), ov::hint::kv_cache_precision(kv_precision)});
+    config.finalize(context.get(), model.get());
+    ASSERT_EQ(config.get_inference_precision(), ov::element::dynamic);
+
+    ov::intel_gpu::TransformationsPipeline pipeline(config, context);
+    pipeline.apply(model);
+
+    auto key_cache = find_parameter_by_name(model, "key_cache");
+    auto value_cache = find_parameter_by_name(model, "value_cache");
+    ASSERT_NE(key_cache, nullptr);
+    ASSERT_NE(value_cache, nullptr);
+    ASSERT_EQ(key_cache->get_partial_shape().rank().get_length(), 4);
+    ASSERT_EQ(value_cache->get_partial_shape().rank().get_length(), 4);
+    EXPECT_EQ(key_cache->get_partial_shape()[3].get_length(), key_block_size);
+    EXPECT_EQ(value_cache->get_partial_shape()[3].get_length(), value_head_size);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    smoke,
+    PagedAttentionAccuracyKvCacheTest,
+    testing::Values(
+        // u8: key block 16 + one fp16 scale/zp pair (4 bytes) per 16 tokens; value head 64 + 4 bytes of per-token scale/zp.
+        AccuracyKvCacheParams{ov::element::u8, ov::element::f16, 20, 68},
+        // u4: key block 16 / 2 packed + 4 bytes; value head 64 / 2 aligned to 16 + 4 bytes.
+        AccuracyKvCacheParams{ov::element::u4, ov::element::f16, 12, 36},
+        // The scale/zp size follows the key type the kernel sees after ConvertPrecision. An f64 key is converted to f32
+        // by a Convert in front of the PagedAttention op, so the pass has to read it when it runs, not when it is registered:
+        // key block 16 + 8 bytes (f32 scale/zp pair), value head 64 + 8 bytes.
+        AccuracyKvCacheParams{ov::element::u8, ov::element::f64, 24, 72}));
+
+// The conv/GDN/SSM state tables are typed by the inference precision too: in ACCURACY mode they have to follow the model's
+// activation type instead of staying undefined.
+using AccuracyStateTableParams = std::tuple<StateOp, ov::element::Type>;
+
+class PagedStateTableAccuracyTest : public testing::TestWithParam<AccuracyStateTableParams> {};
+
+TEST_P(PagedStateTableAccuracyTest, StateTableFollowsActivationType) {
+    const auto& [op, activation_type] = GetParam();
+    auto& engine = get_test_engine();
+    auto context = std::make_shared<ov::intel_gpu::RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
+    std::shared_ptr<v0::Parameter> state_table;
+    auto model = create_state_op_model(op, activation_type, state_table);
+
+    auto config = get_test_default_config(engine);
+    config.set_user_property(ov::hint::execution_mode(ov::hint::ExecutionMode::ACCURACY));
+    config.finalize(context.get(), model.get());
+    ASSERT_EQ(config.get_inference_precision(), ov::element::dynamic);
+
+    ov::intel_gpu::TransformationsPipeline pipeline(config, context);
+    pipeline.apply(model);
+
+    ASSERT_NE(state_table, nullptr);
+    EXPECT_EQ(state_table->get_element_type(), activation_type);
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke,
+                         PagedStateTableAccuracyTest,
+                         testing::Combine(testing::Values(StateOp::CONV, StateOp::GDN, StateOp::SSM),
+                                          testing::Values(ov::element::f16, ov::element::f32)));
 
 static std::optional<ov::Shape> infer_reshape(const ov::Shape& data_shape, const std::vector<int64_t>& target, bool special_zero) {
     try {
