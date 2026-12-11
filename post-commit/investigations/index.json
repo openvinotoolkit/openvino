@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 214,
+  "total": 215,
   "entries": [
     {
       "investigation_id": "2026-09-23-19-32-29-000-35899229472",
@@ -2169,6 +2169,17 @@
       "category": "Network",
       "signature_hash": "c63673cc03e8c537",
       "commit_sha": "7f2a7b7df940092445710f40092082f6bba2383c"
+    },
+    {
+      "investigation_id": "2026-12-11-10-36-39-363-48751132834",
+      "run_id": "48751132834",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48751132834",
+      "workflow_name": "Linux (Ubuntu 24.04, Python 3.12)",
+      "timestamp": "2026-12-11T10:36:39Z",
+      "title": "LLM accuracy GPU tests fail downloading model from HuggingFace Hub (429 rate limit)",
+      "category": "External Service",
+      "signature_hash": "4dd69b5f0be10a15",
+      "commit_sha": "38e0cb69b25acd2de405eea2582024c2d7cd2f75"
     }
   ]
 }
