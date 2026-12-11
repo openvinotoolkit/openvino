@@ -9,12 +9,15 @@
 
 #include "../../logging.hpp"
 #include "../../npuw_transformations/detect_causal_mask.hpp"
+#include "../../util.hpp"
 #include "../online/group.hpp"     // online::Group
 #include "../online/snapshot.hpp"  // online::Snapshot
 #include "openvino/core/bound_evaluation_util.hpp"
+#include "openvino/core/validation_util.hpp"
 #include "openvino/op/ops.hpp"
 #include "openvino/pass/pattern/op/label.hpp"  // any_input
 #include "openvino/pass/pattern/op/optional.hpp"
+#include "openvino/pass/pattern/op/or.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "openvino/util/common_util.hpp"
 
@@ -207,7 +210,11 @@ SDPADecomposed::SDPADecomposed(const std::shared_ptr<ov::npuw::online::Snapshot>
     // predicate fails and the optional is treated as absent, causing the overall pattern
     // to fall through rather than matching an incorrect multi-branch subgraph.
     auto single_user = [](const ov::Output<ov::Node>& output) {
-        return output.get_target_inputs().size() == 1;
+        const auto consumers = output.get_target_inputs();
+        return std::count_if(consumers.begin(), consumers.end(), [](const auto& input) {
+                   return !ov::is_type<ov::op::v0::ShapeOf>(input.get_node()) &&
+                          !ov::is_type<ov::op::v3::ShapeOf>(input.get_node());
+               }) == 1;
     };
     auto unsqueeze1 = opp::optional<ov::op::v0::Unsqueeze>({concat1, opp::any_input()}, single_user);
     auto broadcast1 = opp::optional<ov::op::v3::Broadcast>({unsqueeze1, opp::any_input()}, single_user);
@@ -222,9 +229,29 @@ SDPADecomposed::SDPADecomposed(const std::shared_ptr<ov::npuw::online::Snapshot>
 
     auto matmul1 = opp::wrap_type<ov::op::v0::MatMul>({opp::any_input(), reshape1});
     auto add = opp::wrap_type<ov::op::v1::Add>({matmul1, opp::any_input()});
+    auto sink_matmul1 =
+        opp::wrap_type<ov::op::v0::MatMul>({opp::any_input(), reshape1}, [](const ov::Output<ov::Node>& output) {
+            const auto matmul = ov::as_type_ptr<ov::op::v0::MatMul>(output.get_node_shared_ptr());
+            return matmul && !matmul->get_transpose_a() && matmul->get_transpose_b();
+        });
+    auto sink_add = opp::wrap_type<ov::op::v1::Add>({sink_matmul1, opp::any_input()});
+    auto sink_concat = opp::wrap_type<ov::op::v0::Concat>({sink_add, opp::any_input()});
+    auto sink_softmax = opp::wrap_type<ov::op::v8::Softmax>({sink_concat});
+    auto sink_slice = opp::wrap_type<ov::op::v8::Slice>(
+        {sink_softmax, opp::any_input(), opp::any_input(), opp::any_input(), opp::any_input()},
+        [](const ov::Output<ov::Node>& output) {
+            const auto slice = output.get_node_shared_ptr();
+            const auto softmax = ov::as_type_ptr<ov::op::v8::Softmax>(slice->get_input_node_shared_ptr(0));
+            if (!softmax) {
+                return false;
+            }
+            const auto concat = softmax->get_input_node_shared_ptr(0);
+            return ov::npuw::util::is_valid_attention_sink_slice(concat, softmax, slice);
+        });
     auto softmax = opp::wrap_type<ov::op::v8::Softmax>({add});
+    auto probabilities = ov::pass::operator|(sink_slice, softmax);
 
-    auto matmul2 = opp::wrap_type<ov::op::v0::MatMul>({softmax, reshape2});
+    auto matmul2 = opp::wrap_type<ov::op::v0::MatMul>({probabilities, reshape2});
     auto transpose = opp::wrap_type<ov::op::v1::Transpose>({matmul2, opp::any_input()});
     auto reshape3 = opp::wrap_type<ov::op::v1::Reshape>({transpose, opp::any_input()});
 
@@ -279,7 +306,12 @@ SDPADecomposed::SDPADecomposed(const std::shared_ptr<ov::npuw::online::Snapshot>
 
         isolate_matched(matmul1);
         isolate_matched(add);
+        isolate_matched(sink_matmul1);
+        isolate_matched(sink_add);
+        isolate_matched(sink_concat);
+        isolate_matched(sink_softmax);
         isolate_matched(softmax);
+        isolate_matched(sink_slice);
         isolate_matched(matmul2);
         isolate_matched(transpose);
         isolate_matched(reshape3);

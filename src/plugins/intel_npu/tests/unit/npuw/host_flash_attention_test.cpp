@@ -9,11 +9,14 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -21,9 +24,11 @@
 
 #include "common_test_utils/node_builders/constant.hpp"
 #include "intel_npu/ops/flash_attention_tile.hpp"
+#include "just_sync_infer_request.hpp"
 #include "npuw_transformations/detect_causal_mask.hpp"
 #include "openvino/core/op_extension.hpp"
 #include "openvino/op/add.hpp"
+#include "openvino/op/broadcast.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/matmul.hpp"
@@ -32,12 +37,14 @@
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/result.hpp"
+#include "openvino/op/slice.hpp"
 #include "openvino/op/softmax.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/runtime/icompiled_model.hpp"
 #include "openvino/runtime/iplugin.hpp"
 #include "openvino/runtime/make_tensor.hpp"
+#include "util.hpp"
 #include "variable_state.hpp"
 
 #define private public
@@ -45,7 +52,6 @@
 #undef private
 #include "attn/attn_subgraph.hpp"
 #include "llm_test_helpers.hpp"
-#include "openvino/runtime/make_tensor.hpp"
 #include "openvino/runtime/threading/itask_executor.hpp"
 #include "unit_test_utils/mocks/openvino/runtime/mock_icore.hpp"
 
@@ -61,7 +67,10 @@ static constexpr size_t PAST_LEN = 48;
 std::shared_ptr<ov::Model> build_sdpa_model(size_t query_size = QUERY_SIZE,
                                             size_t past_len = PAST_LEN,
                                             size_t num_heads = NUM_HEADS,
-                                            size_t head_dim = HEAD_DIM) {
+                                            size_t head_dim = HEAD_DIM,
+                                            bool with_attention_sink = false,
+                                            bool with_post_qk_scale = false,
+                                            bool post_qk_scale_is_constant = false) {
     using namespace ov;
 
     const size_t context_size = past_len + query_size;
@@ -71,14 +80,33 @@ std::shared_ptr<ov::Model> build_sdpa_model(size_t query_size = QUERY_SIZE,
 
     ResultVector results;
 
-    auto query = ov::test::utils::make_param(element::f32, new_shape, "query.0");
-    auto past_key = ov::test::utils::make_param(element::f32, past_shape, "past_key_values.0.key");
-    auto past_val = ov::test::utils::make_param(element::f32, past_shape, "past_key_values.0.value");
-    auto new_key = ov::test::utils::make_param(element::f32, new_shape, "new_key.0");
-    auto new_val = ov::test::utils::make_param(element::f32, new_shape, "new_value.0");
-    auto mask = ov::test::utils::make_param(element::f32, mask_shape, "mask.0");
-    ParameterVector params = {query, past_key, past_val, new_key, new_val, mask};
+    ParameterVector params;
+    auto make_param = [&](const std::string& name, const Shape& shape) {
+        auto p = std::make_shared<op::v0::Parameter>(element::f32, shape);
+        p->set_friendly_name(name);
+        p->output(0).get_tensor().set_names({name});
+        params.push_back(p);
+        return p;
+    };
 
+    auto query = make_param("query.0", new_shape);
+    auto past_key = make_param("past_key_values.0.key", past_shape);
+    auto past_val = make_param("past_key_values.0.value", past_shape);
+    auto new_key = make_param("new_key.0", new_shape);
+    auto new_val = make_param("new_value.0", new_shape);
+    auto mask = make_param("mask.0", mask_shape);
+    std::shared_ptr<op::v0::Parameter> attention_sink;
+    if (with_attention_sink) {
+        attention_sink = make_param("attention_sink.0", Shape{BATCH, num_heads, 1, 1});
+    }
+    std::shared_ptr<ov::Node> attention_scale;
+    if (with_post_qk_scale) {
+        if (post_qk_scale_is_constant) {
+            attention_scale = op::v0::Constant::create(element::f32, Shape{}, {0.5f});
+        } else {
+            attention_scale = make_param("attention_scale.0", Shape{});
+        }
+    }
     auto key_concat = std::make_shared<op::v0::Concat>(OutputVector{past_key, new_key}, 2);
     key_concat->set_friendly_name("concat_key.0");
     auto val_concat = std::make_shared<op::v0::Concat>(OutputVector{past_val, new_val}, 2);
@@ -86,11 +114,35 @@ std::shared_ptr<ov::Model> build_sdpa_model(size_t query_size = QUERY_SIZE,
 
     auto qk = std::make_shared<op::v0::MatMul>(query, key_concat, false, true);
     qk->set_friendly_name("matmul1.0");
-    auto add = std::make_shared<op::v1::Add>(qk->output(0), mask->output(0));
+    Output<Node> scores = qk;
+    if (attention_scale) {
+        scores = std::make_shared<op::v1::Multiply>(scores, attention_scale->output(0));
+    }
+    auto add = std::make_shared<op::v1::Add>(scores, mask->output(0));
     add->set_friendly_name("add.0");
-    auto softmax = std::make_shared<op::v8::Softmax>(add->output(0), 3);
+    Output<Node> softmax_input = add;
+    if (attention_sink) {
+        auto sink_shape = op::v0::Constant::create(element::i64,
+                                                   Shape{4},
+                                                   std::vector<int64_t>{static_cast<int64_t>(BATCH),
+                                                                        static_cast<int64_t>(num_heads),
+                                                                        static_cast<int64_t>(query_size),
+                                                                        1});
+        auto sink_broadcast = std::make_shared<op::v1::Broadcast>(attention_sink, sink_shape);
+        softmax_input = std::make_shared<op::v0::Concat>(OutputVector{add, sink_broadcast}, -1);
+    }
+    auto softmax = std::make_shared<op::v8::Softmax>(softmax_input, 3);
     softmax->set_friendly_name("softmax.0");
-    auto matmul2 = std::make_shared<op::v0::MatMul>(softmax->output(0), val_concat->output(0));
+    Output<Node> probabilities = softmax;
+    if (attention_sink) {
+        probabilities = std::make_shared<op::v8::Slice>(
+            softmax,
+            op::v0::Constant::create(element::i64, Shape{1}, {0}),
+            op::v0::Constant::create(element::i64, Shape{1}, {static_cast<int64_t>(context_size)}),
+            op::v0::Constant::create(element::i64, Shape{1}, {1}),
+            op::v0::Constant::create(element::i64, Shape{1}, {-1}));
+    }
+    auto matmul2 = std::make_shared<op::v0::MatMul>(probabilities, val_concat->output(0));
     matmul2->set_friendly_name("matmul2.0");
 
     auto make_result = [&](const Output<Node>& out, const std::string& name) {
@@ -104,6 +156,17 @@ std::shared_ptr<ov::Model> build_sdpa_model(size_t query_size = QUERY_SIZE,
     auto model = std::make_shared<Model>(results, params, "sdpa_model");
     model->validate_nodes_and_infer_types();
     return model;
+}
+
+void round_attention_sink_to_f16(const std::shared_ptr<ov::Model>& model) {
+    const auto sink = model->get_parameters().back();
+    const auto consumers = sink->output(0).get_target_inputs();
+    const auto half = std::make_shared<ov::op::v0::Convert>(sink, ov::element::f16);
+    const auto converted = std::make_shared<ov::op::v0::Convert>(half, ov::element::f32);
+    for (auto input : consumers) {
+        input.replace_source_output(converted);
+    }
+    model->validate_nodes_and_infer_types();
 }
 
 // Build a model where Q is f32 but K/V cache are f16 (Gemma-4 style mixed precision).
@@ -281,6 +344,485 @@ TEST(HostFlashAttentionFromTest, ReturnsNulloptForNonSDPAModel) {
                                              "plain_model");
     EXPECT_FALSE(ov::npuw::function::HostFlashAttention::from(model, false).has_value());
     EXPECT_FALSE(ov::npuw::function::HostFlashAttention::from(model, true).has_value());
+}
+
+TEST(HostFlashAttentionFromTest, RejectsPostQKScale) {
+    for (const bool constant_scale : {false, true}) {
+        auto model = build_sdpa_model(QUERY_SIZE, PAST_LEN, NUM_HEADS, HEAD_DIM, true, true, constant_scale);
+        EXPECT_FALSE(ov::npuw::function::HostFlashAttention::from(model, false).has_value());
+        EXPECT_FALSE(ov::npuw::function::HostFlashAttention::from(model, true).has_value());
+    }
+}
+
+TEST(HostFlashAttentionRuntimeContextTest, ReusingMaskBufferEvictsPreviousTile) {
+    ov::npuw::runtime::host_flash_attention::HFARuntimeContext context;
+    auto source = ov::get_tensor_impl(ov::Tensor(ov::element::f32, {1, 1, 1, 4}));
+    auto buffer = ov::get_tensor_impl(ov::Tensor(ov::element::f32, {1, 1, 1, 2}));
+    context.cache_mask_tile(source, 0, 2, buffer);
+    ASSERT_TRUE(context.find_cached_mask_tile(source, 0, 2));
+    context.cache_mask_tile(source, 2, 2, buffer);
+    EXPECT_FALSE(context.find_cached_mask_tile(source, 0, 2));
+    EXPECT_TRUE(context.find_cached_mask_tile(source, 2, 2));
+}
+
+TEST(HostFlashAttentionRuntimeContextTest, ReusesOnlyStableMaskSources) {
+    ov::npuw::runtime::host_flash_attention::HFARuntimeContext context;
+    auto first = ov::get_tensor_impl(ov::Tensor(ov::element::f32, {1, 1, 1, 4}));
+    auto second = ov::get_tensor_impl(ov::Tensor(ov::element::f32, {1, 1, 1, 4}));
+    auto buffer = ov::get_tensor_impl(ov::Tensor(ov::element::f32, {1, 1, 1, 2}));
+    context.begin_mask_use(first, true);
+    context.cache_mask_tile(first, 0, 2, buffer);
+    context.begin_mask_use(first, true);
+    EXPECT_TRUE(context.find_cached_mask_tile(first, 0, 2));
+    context.begin_mask_use(first, false);
+    EXPECT_FALSE(context.find_cached_mask_tile(first, 0, 2));
+    context.begin_mask_use(first, true);
+    context.cache_mask_tile(first, 0, 2, buffer);
+    context.begin_mask_use(second, true);
+    EXPECT_FALSE(context.find_cached_mask_tile(first, 0, 2));
+    context.cache_mask_tile(second, 0, 2, buffer);
+    context.clear_mask_cache();
+    EXPECT_FALSE(context.find_cached_mask_tile(second, 0, 2));
+}
+
+TEST(HostFlashAttentionFromTest, RejectsExplicitKeyTranspose) {
+    for (const bool with_sink : {false, true}) {
+        auto model = build_sdpa_model(QUERY_SIZE, PAST_LEN, NUM_HEADS, HEAD_DIM, with_sink);
+        const auto pattern = ov::npuw::util::find_sdpa_pattern_nodes(model);
+        ASSERT_TRUE(pattern.is_valid());
+        auto order = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{4}, {0, 1, 3, 2});
+        auto key = std::make_shared<ov::op::v1::Transpose>(pattern.matmul1_node->input_value(1), order);
+        auto matmul = std::make_shared<ov::op::v0::MatMul>(pattern.matmul1_node->input_value(0), key, false, false);
+        pattern.add_node->input(0).replace_source_output(matmul);
+        model->validate_nodes_and_infer_types();
+        EXPECT_FALSE(ov::npuw::function::HostFlashAttention::from(model, false).has_value());
+        EXPECT_FALSE(ov::npuw::function::HostFlashAttention::from(model, true).has_value());
+    }
+}
+
+TEST(HostFlashAttentionFromTest, SupportsFunctionClosureInputs) {
+    for (const bool fused_flash_attention : {false, true}) {
+        auto model = build_sdpa_model(QUERY_SIZE, PAST_LEN, NUM_HEADS, HEAD_DIM, true);
+        round_attention_sink_to_f16(model);
+        const auto num_inputs = model->get_parameters().size();
+        const auto hfa = ov::npuw::function::HostFlashAttention::from(model, fused_flash_attention);
+        ASSERT_TRUE(hfa);
+        ASSERT_TRUE(hfa->_attention_sink_param_idx);
+        EXPECT_EQ(*hfa->_attention_sink_param_idx, num_inputs - 1);
+    }
+}
+
+TEST(HostFlashAttentionFromTest, RejectsGenerateAttention) {
+    for (const bool with_sink : {false, true}) {
+        auto model = build_sdpa_model(1, PAST_LEN, NUM_HEADS, HEAD_DIM, with_sink);
+        ASSERT_TRUE(ov::npuw::util::find_sdpa_pattern_nodes(model).is_valid());
+        EXPECT_FALSE(ov::npuw::function::HostFlashAttention::from(model, false).has_value());
+        EXPECT_FALSE(ov::npuw::function::HostFlashAttention::from(model, true).has_value());
+    }
+}
+
+TEST(HostFlashAttentionFromTest, RejectsConstantAttentionSink) {
+    auto model = build_sdpa_model(QUERY_SIZE, PAST_LEN, NUM_HEADS, HEAD_DIM, true);
+    auto sink = model->get_parameters().back();
+    auto constant = ov::op::v0::Constant::create(ov::element::f32, sink->get_shape(), {1.0f});
+    for (auto input : sink->output(0).get_target_inputs()) {
+        input.replace_source_output(constant);
+    }
+    model->remove_parameter(sink);
+    model->validate_nodes_and_infer_types();
+
+    ASSERT_TRUE(ov::npuw::util::find_sdpa_pattern_nodes(model).is_valid());
+    EXPECT_FALSE(ov::npuw::function::HostFlashAttention::from(model, false).has_value());
+    EXPECT_FALSE(ov::npuw::function::HostFlashAttention::from(model, true).has_value());
+}
+
+TEST(HostFlashAttentionFromTest, RejectsReshapedAttentionSink) {
+    auto model = build_sdpa_model(QUERY_SIZE, PAST_LEN, NUM_HEADS, HEAD_DIM, true);
+    auto sink = model->get_parameters().back();
+    const auto consumers = sink->output(0).get_target_inputs();
+    auto shape = ov::op::v0::Constant::create(
+        ov::element::i64,
+        ov::Shape{4},
+        std::vector<int64_t>{static_cast<int64_t>(BATCH), static_cast<int64_t>(NUM_HEADS), 1, 1});
+    auto reshaped = std::make_shared<ov::op::v1::Reshape>(sink, shape, false);
+    for (auto input : consumers) {
+        input.replace_source_output(reshaped);
+    }
+    model->validate_nodes_and_infer_types();
+
+    ASSERT_TRUE(ov::npuw::util::find_sdpa_pattern_nodes(model).is_valid());
+    EXPECT_FALSE(ov::npuw::function::HostFlashAttention::from(model, false).has_value());
+    EXPECT_FALSE(ov::npuw::function::HostFlashAttention::from(model, true).has_value());
+}
+
+TEST(HostFlashAttentionFromTest, AcceptsConvertedParameterAttentionSink) {
+    auto model = build_sdpa_model(QUERY_SIZE, PAST_LEN, NUM_HEADS, HEAD_DIM, true);
+    auto sink = model->get_parameters().back();
+    const auto consumers = sink->output(0).get_target_inputs();
+    auto half = std::make_shared<ov::op::v0::Convert>(sink, ov::element::f16);
+    auto converted = std::make_shared<ov::op::v0::Convert>(half, ov::element::f32);
+    for (auto input : consumers) {
+        input.replace_source_output(converted);
+    }
+    model->validate_nodes_and_infer_types();
+
+    for (const bool fused : {false, true}) {
+        auto result = ov::npuw::function::HostFlashAttention::from(model, fused);
+        ASSERT_TRUE(result.has_value());
+        EXPECT_EQ(result->_attention_sink_param_idx,
+                  std::optional<std::size_t>{static_cast<std::size_t>(model->get_parameter_index(sink))});
+        EXPECT_TRUE(result->_attention_sink_round_to_f16);
+        EXPECT_TRUE(ov::npuw::compiled::HostFlashAttention(*result)._sdpa_attention_info._attention_sink_round_to_f16);
+    }
+}
+
+TEST(HostFlashAttentionFromTest, PreservesUnroundedF32SinkWithF16Kv) {
+    for (const bool round_sink : {false, true}) {
+        auto model = build_sdpa_model(QUERY_SIZE, PAST_LEN, NUM_HEADS, HEAD_DIM, true);
+        for (const std::size_t index : {1u, 2u}) {
+            const auto param = model->get_parameters().at(index);
+            const auto consumers = param->output(0).get_target_inputs();
+            param->set_element_type(ov::element::f16);
+            auto converted = std::make_shared<ov::op::v0::Convert>(param, ov::element::f32);
+            for (auto input : consumers) {
+                input.replace_source_output(converted);
+            }
+        }
+        if (round_sink) {
+            const auto sink = model->get_parameters().back();
+            const auto consumers = sink->output(0).get_target_inputs();
+            auto half = std::make_shared<ov::op::v0::Convert>(sink, ov::element::f16);
+            auto converted = std::make_shared<ov::op::v0::Convert>(half, ov::element::f32);
+            for (auto input : consumers) {
+                input.replace_source_output(converted);
+            }
+        }
+        model->validate_nodes_and_infer_types();
+
+        for (const bool fused : {false, true}) {
+            SCOPED_TRACE(fused);
+            SCOPED_TRACE(round_sink);
+            const auto hfa = ov::npuw::function::HostFlashAttention::from(model, fused);
+            ASSERT_EQ(hfa.has_value(), round_sink || !fused);
+            if (hfa) {
+                const auto state_idx = hfa->_tile_param_index_map.at(ov::npuw::HFATileInputId::PAST_MAX);
+                EXPECT_EQ(hfa->_tile_model->input(state_idx).get_element_type(),
+                          round_sink ? ov::element::f16 : ov::element::f32);
+            }
+        }
+    }
+}
+
+TEST(HostFlashAttentionFromTest, UnroundedF32SinkWithF32KvFallsBackWhenFused) {
+    auto model = build_sdpa_model(QUERY_SIZE, PAST_LEN, NUM_HEADS, HEAD_DIM, true);
+    EXPECT_TRUE(ov::npuw::function::HostFlashAttention::from(model, false));
+    EXPECT_FALSE(ov::npuw::function::HostFlashAttention::from(model, true));
+}
+
+TEST(HostFlashAttentionFromTest, UnroundedF32SinkWithF16KvMatchesReference) {
+    auto model = build_sdpa_model(2, 2, 1, 1, true);
+    for (const std::size_t index : {1u, 2u}) {
+        const auto param = model->get_parameters().at(index);
+        const auto consumers = param->output(0).get_target_inputs();
+        param->set_element_type(ov::element::f16);
+        auto converted = std::make_shared<ov::op::v0::Convert>(param, ov::element::f32);
+        for (auto input : consumers) {
+            input.replace_source_output(converted);
+        }
+    }
+    model->validate_nodes_and_infer_types();
+    const auto hfa = ov::npuw::function::HostFlashAttention::from(model, false);
+    ASSERT_TRUE(hfa);
+    using InputId = ov::npuw::HFATileInputId;
+    ov::TensorVector tile_inputs;
+    for (const auto& input : hfa->_final_tile_model->inputs()) {
+        tile_inputs.emplace_back(input.get_element_type(), input.get_shape());
+        std::fill_n(tile_inputs.back().data<float>(), tile_inputs.back().get_size(), 0.0f);
+    }
+    const auto& indices = hfa->_final_tile_param_index_map;
+    for (const auto& entry : {std::make_pair(InputId::Q, 1.0f),
+                              std::make_pair(InputId::K_TILE, 2049.0f),
+                              std::make_pair(InputId::V_TILE, 1.0f)}) {
+        auto& tensor = tile_inputs.at(indices.at(entry.first));
+        std::fill_n(tensor.data<float>(), tensor.get_size(), entry.second);
+    }
+    auto& tile_mask = tile_inputs.at(indices.at(InputId::MASK_TILE));
+    for (size_t index = 0; index < tile_mask.get_size(); ++index) {
+        tile_mask.data<float>()[index] = index % 2 == 0 ? -std::numeric_limits<float>::infinity() : 0.0f;
+    }
+    auto acc = ov::get_tensor_impl(tile_inputs.at(indices.at(InputId::PAST_ACC)));
+    auto max = ov::get_tensor_impl(tile_inputs.at(indices.at(InputId::PAST_MAX)));
+    auto sum = ov::get_tensor_impl(tile_inputs.at(indices.at(InputId::PAST_D)));
+    ov::Tensor sink(ov::element::f32, {1, 1, 1, 1});
+    sink.data<float>()[0] = 2049.0f;
+    ov::npuw::runtime::host_flash_attention::HFARuntimeContext::initialize_state_tensors(acc,
+                                                                                         max,
+                                                                                         sum,
+                                                                                         ov::get_tensor_impl(sink));
+    ov::TensorVector actual{ov::Tensor(ov::element::f32, hfa->_final_tile_model->output().get_shape())};
+    ASSERT_TRUE(hfa->_final_tile_model->evaluate(actual, tile_inputs));
+
+    ov::TensorVector inputs;
+    for (const auto& input : model->inputs()) {
+        inputs.emplace_back(input.get_element_type(), input.get_shape());
+        if (input.get_element_type() == ov::element::f16) {
+            std::fill_n(inputs.back().data<ov::float16>(), inputs.back().get_size(), ov::float16(0.0f));
+            continue;
+        }
+        const auto& name = input.get_any_name();
+        const float value = name == "new_key.0" || name == "attention_sink.0" ? 2049.0f : 1.0f;
+        std::fill_n(inputs.back().data<float>(), inputs.back().get_size(), value);
+        if (name == "mask.0") {
+            for (size_t index = 0; index < inputs.back().get_size(); ++index) {
+                inputs.back().data<float>()[index] = index % 4 == 3 ? 0.0f : -std::numeric_limits<float>::infinity();
+            }
+        }
+    }
+    ov::TensorVector expected;
+    for (const auto& output : model->outputs()) {
+        expected.emplace_back(output.get_element_type(), output.get_shape());
+    }
+    ASSERT_TRUE(model->evaluate(expected, inputs));
+    for (size_t index = 0; index < actual.front().get_size(); ++index) {
+        EXPECT_NEAR(expected.back().data<const float>()[index], 0.5f, 1e-6f);
+        EXPECT_NEAR(actual.front().data<const float>()[index], expected.back().data<const float>()[index], 1e-6f);
+    }
+}
+
+TEST(HostFlashAttentionFromTest, ConvertedSinkMatchesReferenceAcrossTiles) {
+    for (const bool fused : {false, true}) {
+        SCOPED_TRACE(fused);
+        auto model = build_sdpa_model(2, 2, 1, 1, true);
+        auto sink = model->get_parameters().back();
+        const auto consumers = sink->output(0).get_target_inputs();
+        auto half = std::make_shared<ov::op::v0::Convert>(sink, ov::element::f16);
+        auto converted = std::make_shared<ov::op::v0::Convert>(half, ov::element::f32);
+        for (auto input : consumers) {
+            input.replace_source_output(converted);
+        }
+        model->validate_nodes_and_infer_types();
+
+        const auto hfa = ov::npuw::function::HostFlashAttention::from(model, fused);
+        ASSERT_TRUE(hfa);
+        const ov::npuw::compiled::HostFlashAttention compiled_hfa(*hfa);
+        ASSERT_TRUE(compiled_hfa._sdpa_attention_info._attention_sink_round_to_f16);
+        using InputId = ov::npuw::HFATileInputId;
+        using OutputId = ov::npuw::HFATileOutputId;
+        const auto make_tile_inputs = [](const std::shared_ptr<ov::Model>& tile,
+                                         const std::map<InputId, size_t>& indices) {
+            ov::TensorVector tensors;
+            for (const auto& input : tile->inputs()) {
+                tensors.emplace_back(input.get_element_type(), input.get_shape());
+                std::fill_n(tensors.back().data<float>(), tensors.back().get_size(), 0.0f);
+            }
+            for (const auto& entry : {std::make_pair(InputId::Q, 1.0f),
+                                      std::make_pair(InputId::K_TILE, 2048.0f),
+                                      std::make_pair(InputId::V_TILE, 1.0f)}) {
+                auto& tensor = tensors.at(indices.at(entry.first));
+                std::fill_n(tensor.data<float>(), tensor.get_size(), entry.second);
+            }
+            return tensors;
+        };
+        auto regular_inputs = make_tile_inputs(hfa->_tile_model, hfa->_tile_param_index_map);
+        auto acc = ov::get_tensor_impl(regular_inputs.at(hfa->_tile_param_index_map.at(InputId::PAST_ACC)));
+        auto max = ov::get_tensor_impl(regular_inputs.at(hfa->_tile_param_index_map.at(InputId::PAST_MAX)));
+        auto sum = ov::get_tensor_impl(regular_inputs.at(hfa->_tile_param_index_map.at(InputId::PAST_D)));
+        ov::Tensor sink_tensor(ov::element::f32, sink->get_shape());
+        sink_tensor.data<float>()[0] = 2049.0f;
+        ov::npuw::runtime::host_flash_attention::HFARuntimeContext::initialize_state_tensors(
+            acc,
+            max,
+            sum,
+            ov::get_tensor_impl(sink_tensor),
+            compiled_hfa._sdpa_attention_info._attention_sink_round_to_f16);
+        ov::TensorVector regular_outputs;
+        for (const auto& output : hfa->_tile_model->outputs()) {
+            regular_outputs.emplace_back(output.get_element_type(), output.get_shape());
+        }
+        ASSERT_TRUE(hfa->_tile_model->evaluate(regular_outputs, regular_inputs));
+
+        auto final_inputs = make_tile_inputs(hfa->_final_tile_model, hfa->_final_tile_param_index_map);
+        final_inputs.at(hfa->_final_tile_param_index_map.at(InputId::PAST_ACC)) =
+            regular_outputs.at(hfa->_tile_output_index_map.at(OutputId::ACC));
+        final_inputs.at(hfa->_final_tile_param_index_map.at(InputId::PAST_MAX)) =
+            regular_outputs.at(hfa->_tile_output_index_map.at(OutputId::MAXX));
+        final_inputs.at(hfa->_final_tile_param_index_map.at(InputId::PAST_D)) =
+            regular_outputs.at(hfa->_tile_output_index_map.at(OutputId::D));
+        ov::TensorVector actual{ov::Tensor(ov::element::f32, hfa->_final_tile_model->output().get_shape())};
+        ASSERT_TRUE(hfa->_final_tile_model->evaluate(actual, final_inputs));
+
+        ov::TensorVector inputs;
+        for (const auto& input : model->inputs()) {
+            inputs.emplace_back(input.get_element_type(), input.get_shape());
+            const auto& name = input.get_any_name();
+            float value = 1.0f;
+            if (name.find("attention_sink") == 0) {
+                value = 2049.0f;
+            } else if (name == "past_key_values.0.key" || name == "new_key.0") {
+                value = 2048.0f;
+            } else if (name.find("mask") == 0) {
+                value = 0.0f;
+            }
+            std::fill_n(inputs.back().data<float>(), inputs.back().get_size(), value);
+        }
+        ov::TensorVector expected;
+        for (const auto& output : model->outputs()) {
+            expected.emplace_back(output.get_element_type(), output.get_shape());
+        }
+        ASSERT_TRUE(model->evaluate(expected, inputs));
+        for (size_t index = 0; index < actual.front().get_size(); ++index) {
+            EXPECT_NEAR(expected.back().data<const float>()[index], 0.8f, 1e-6f);
+            EXPECT_NEAR(actual.front().data<const float>()[index], expected.back().data<const float>()[index], 1e-6f);
+        }
+    }
+}
+
+TEST(HostFlashAttentionFromTest, NegativeInfinitySinkWithMaskedPastTile) {
+    using InputId = ov::npuw::HFATileInputId;
+    using OutputId = ov::npuw::HFATileOutputId;
+    for (const bool fused : {false, true}) {
+        SCOPED_TRACE(fused);
+        auto model = build_sdpa_model(2, 2, 1, 1, true);
+        round_attention_sink_to_f16(model);
+        const auto hfa = ov::npuw::function::HostFlashAttention::from(model, fused);
+        ASSERT_TRUE(hfa);
+        const auto make_inputs = [](const std::shared_ptr<ov::Model>& tile, const std::map<InputId, size_t>& indices) {
+            ov::TensorVector tensors;
+            for (const auto& input : tile->inputs()) {
+                tensors.emplace_back(input.get_element_type(), input.get_shape());
+                std::fill_n(tensors.back().data<float>(), tensors.back().get_size(), 0.0f);
+            }
+            auto& value = tensors.at(indices.at(InputId::V_TILE));
+            std::fill_n(value.data<float>(), value.get_size(), 1.0f);
+            return tensors;
+        };
+        auto regular_inputs = make_inputs(hfa->_tile_model, hfa->_tile_param_index_map);
+        auto& mask = regular_inputs.at(hfa->_tile_param_index_map.at(InputId::MASK_TILE));
+        std::fill_n(mask.data<float>(), mask.get_size(), -std::numeric_limits<float>::infinity());
+        auto acc = ov::get_tensor_impl(regular_inputs.at(hfa->_tile_param_index_map.at(InputId::PAST_ACC)));
+        auto max = ov::get_tensor_impl(regular_inputs.at(hfa->_tile_param_index_map.at(InputId::PAST_MAX)));
+        auto sum = ov::get_tensor_impl(regular_inputs.at(hfa->_tile_param_index_map.at(InputId::PAST_D)));
+        ov::Tensor sink(ov::element::f32, {1, 1, 1, 1});
+        sink.data<float>()[0] = -std::numeric_limits<float>::infinity();
+        ov::npuw::runtime::host_flash_attention::HFARuntimeContext::initialize_state_tensors(acc,
+                                                                                             max,
+                                                                                             sum,
+                                                                                             ov::get_tensor_impl(sink));
+        ov::TensorVector regular_outputs;
+        for (const auto& output : hfa->_tile_model->outputs()) {
+            regular_outputs.emplace_back(output.get_element_type(), output.get_shape());
+        }
+        ASSERT_TRUE(hfa->_tile_model->evaluate(regular_outputs, regular_inputs));
+        EXPECT_EQ(regular_outputs.at(hfa->_tile_output_index_map.at(OutputId::ACC)).data<const float>()[0], 0.0f);
+        EXPECT_EQ(regular_outputs.at(hfa->_tile_output_index_map.at(OutputId::MAXX)).data<const float>()[0],
+                  std::numeric_limits<float>::lowest());
+        EXPECT_EQ(regular_outputs.at(hfa->_tile_output_index_map.at(OutputId::D)).data<const float>()[0], 0.0f);
+        auto final_inputs = make_inputs(hfa->_final_tile_model, hfa->_final_tile_param_index_map);
+        final_inputs.at(hfa->_final_tile_param_index_map.at(InputId::PAST_ACC)) =
+            regular_outputs.at(hfa->_tile_output_index_map.at(OutputId::ACC));
+        final_inputs.at(hfa->_final_tile_param_index_map.at(InputId::PAST_MAX)) =
+            regular_outputs.at(hfa->_tile_output_index_map.at(OutputId::MAXX));
+        final_inputs.at(hfa->_final_tile_param_index_map.at(InputId::PAST_D)) =
+            regular_outputs.at(hfa->_tile_output_index_map.at(OutputId::D));
+        ov::TensorVector output{ov::Tensor(ov::element::f32, hfa->_final_tile_model->output().get_shape())};
+        ASSERT_TRUE(hfa->_final_tile_model->evaluate(output, final_inputs));
+        for (size_t index = 0; index < output.front().get_size(); ++index) {
+            EXPECT_NEAR(output.front().data<const float>()[index], 1.0f, 1e-6f);
+        }
+    }
+}
+
+TEST(HostFlashAttentionFromTest, FusedSinkMaskedTileCompilesForNpu) {
+    if (std::getenv("NPUW_TEST_FUSED_SINK_NPU_COMPILATION") == nullptr) {
+        GTEST_SKIP();
+    }
+    auto model = build_sdpa_model(QUERY_SIZE, PAST_LEN, NUM_HEADS, HEAD_DIM, true);
+    round_attention_sink_to_f16(model);
+    const auto hfa = ov::npuw::function::HostFlashAttention::from(model, true);
+    ASSERT_TRUE(hfa);
+    ov::Core core;
+    core.add_extension(std::make_shared<ov::OpExtension<ov::intel_npu::op::FlashAttentionTile>>());
+    const ov::AnyMap config{{"NPU_PLATFORM", "NPU5010"}, {"NPU_COMPILER_TYPE", "PLUGIN"}, {"NPU_CREATE_EXECUTOR", "0"}};
+    EXPECT_NO_THROW(core.compile_model(hfa->_tile_model, "NPU", config));
+    EXPECT_NO_THROW(core.compile_model(hfa->_final_tile_model, "NPU", config));
+}
+
+TEST(HostFlashAttentionFromTest, RejectsNonFloatingAttentionSinkConversions) {
+    auto model = build_sdpa_model(QUERY_SIZE, PAST_LEN, NUM_HEADS, HEAD_DIM, true);
+    auto sink = model->get_parameters().back();
+    const auto consumers = sink->output(0).get_target_inputs();
+    auto integer = std::make_shared<ov::op::v0::Convert>(sink, ov::element::i32);
+    auto converted = std::make_shared<ov::op::v0::Convert>(integer, ov::element::f32);
+    for (auto input : consumers) {
+        input.replace_source_output(converted);
+    }
+    model->validate_nodes_and_infer_types();
+    for (const bool fused : {false, true}) {
+        EXPECT_FALSE(ov::npuw::function::HostFlashAttention::from(model, fused).has_value());
+    }
+}
+
+TEST(HostFlashAttentionFromTest, RejectsNonNumpyAttentionSinkBroadcast) {
+    for (const bool version3 : {false, true}) {
+        SCOPED_TRACE(version3);
+        auto model = build_sdpa_model(2, 4, 2, HEAD_DIM, true);
+        auto old_sink = model->get_parameters().back();
+        auto old_broadcast = old_sink->output(0).get_target_inputs().begin()->get_node()->shared_from_this();
+        auto sink = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{2, 1});
+        auto shape = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{4}, {1, 2, 2, 1});
+        auto axes = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, {1, 3});
+        std::shared_ptr<ov::Node> broadcast;
+        if (version3) {
+            broadcast = std::make_shared<ov::op::v3::Broadcast>(sink, shape, axes);
+        } else {
+            broadcast =
+                std::make_shared<ov::op::v1::Broadcast>(sink,
+                                                        shape,
+                                                        axes,
+                                                        ov::op::AutoBroadcastSpec(ov::op::AutoBroadcastType::NONE));
+        }
+        for (auto input : old_broadcast->output(0).get_target_inputs()) {
+            input.replace_source_output(broadcast);
+        }
+        model->remove_parameter(old_sink);
+        model->add_parameters({sink});
+        model->validate_nodes_and_infer_types();
+
+        ov::Tensor input(ov::element::f32, sink->get_shape());
+        input.data<float>()[0] = 0.0f;
+        input.data<float>()[1] = 2.0f;
+        ov::Model broadcast_model(ov::OutputVector{broadcast}, ov::ParameterVector{sink});
+        ov::TensorVector outputs{ov::Tensor(ov::element::f32, {1, 2, 2, 1})};
+        ASSERT_TRUE(broadcast_model.evaluate(outputs, ov::TensorVector{input}));
+        EXPECT_EQ(std::vector<float>(outputs.front().data<const float>(), outputs.front().data<const float>() + 4),
+                  (std::vector<float>{0.0f, 0.0f, 2.0f, 2.0f}));
+        ASSERT_TRUE(ov::npuw::util::find_sdpa_pattern_nodes(model).is_valid());
+        EXPECT_FALSE(ov::npuw::function::HostFlashAttention::from(model, false).has_value());
+        EXPECT_FALSE(ov::npuw::function::HostFlashAttention::from(model, true).has_value());
+    }
+}
+
+TEST(HostFlashAttentionFromTest, FusedSinkMaskSkippingKeepsFinalMask) {
+    auto model = build_sdpa_model(QUERY_SIZE, PAST_LEN, NUM_HEADS, HEAD_DIM, true);
+    round_attention_sink_to_f16(model);
+    annotate_mask_rt_info(model, ov::npuw::NPUW_SDPA_MASK_CAUSAL);
+
+    auto result = ov::npuw::function::HostFlashAttention::from(model, true, true);
+
+    ASSERT_TRUE(result.has_value());
+    const auto has_input = [](const std::shared_ptr<ov::Model>& tile_model, const std::string& name) {
+        const auto& inputs = tile_model->inputs();
+        return std::any_of(inputs.begin(), inputs.end(), [&](const auto& input) {
+            return input.get_names().count(name) != 0;
+        });
+    };
+    EXPECT_FALSE(has_input(result->_tile_model, "MASK_TILE"));
+    ASSERT_TRUE(result->_masked_tile_model);
+    EXPECT_TRUE(has_input(result->_masked_tile_model, "MASK_TILE"));
+    EXPECT_TRUE(has_input(result->_final_tile_model, "MASK_TILE"));
+
+    const ov::npuw::compiled::HostFlashAttention compiled_hfa(*result);
+    EXPECT_EQ(compiled_hfa._sdpa_attention_info._final_tile_input_indices.mask, 6u);
 }
 
 TEST(HostFlashAttentionFromTest, NonFused_FinalTileHasSevenInputs) {
@@ -892,7 +1434,8 @@ std::shared_ptr<ov::Model> build_sdpa_model_int8_kv(bool key_asymmetric,
                                                     size_t query_size = QUERY_SIZE,
                                                     size_t past_len = PAST_LEN,
                                                     size_t num_heads = NUM_HEADS,
-                                                    size_t head_dim = HEAD_DIM) {
+                                                    size_t head_dim = HEAD_DIM,
+                                                    bool with_attention_sink = false) {
     using namespace ov;
     const Shape past_k_shape = {BATCH, num_heads, past_len, head_dim};
     const Shape new_k_shape = {BATCH, num_heads, query_size, head_dim};
@@ -957,9 +1500,31 @@ std::shared_ptr<ov::Model> build_sdpa_model_int8_kv(bool key_asymmetric,
     qk->set_friendly_name("matmul1.0");
     auto add = std::make_shared<op::v1::Add>(qk->output(0), mask->output(0));
     add->set_friendly_name("add.0");
-    auto softmax = std::make_shared<op::v8::Softmax>(add->output(0), 3);
+    Output<Node> softmax_input = add;
+    if (with_attention_sink) {
+        auto sink = make_param(element::f32, {BATCH, num_heads, 1, 1}, "attention_sink.0");
+        params.push_back(sink);
+        auto sink_shape = op::v0::Constant::create(element::i64,
+                                                   Shape{4},
+                                                   std::vector<int64_t>{static_cast<int64_t>(BATCH),
+                                                                        static_cast<int64_t>(num_heads),
+                                                                        static_cast<int64_t>(query_size),
+                                                                        1});
+        auto sink_broadcast = std::make_shared<op::v1::Broadcast>(sink, sink_shape);
+        softmax_input = std::make_shared<op::v0::Concat>(OutputVector{add, sink_broadcast}, -1);
+    }
+    auto softmax = std::make_shared<op::v8::Softmax>(softmax_input, 3);
     softmax->set_friendly_name("softmax.0");
-    auto matmul2 = std::make_shared<op::v0::MatMul>(softmax->output(0), val_concat->output(0), false, true);
+    Output<Node> probabilities = softmax;
+    if (with_attention_sink) {
+        probabilities = std::make_shared<op::v8::Slice>(
+            softmax,
+            op::v0::Constant::create(element::i64, Shape{1}, {0}),
+            op::v0::Constant::create(element::i64, Shape{1}, {static_cast<int64_t>(past_len + query_size)}),
+            op::v0::Constant::create(element::i64, Shape{1}, {1}),
+            op::v0::Constant::create(element::i64, Shape{1}, {-1}));
+    }
+    auto matmul2 = std::make_shared<op::v0::MatMul>(probabilities, val_concat->output(0), false, true);
     matmul2->set_friendly_name("matmul2.0");
 
     ResultVector results;
@@ -1163,6 +1728,14 @@ TEST(HostFlashAttentionInt8KVTest, FusedAttentionStillGetsDequantizedTiles) {
     ASSERT_TRUE(result.has_value());
     EXPECT_GE(input_index_by_name(result->_tile_model, "K_SCALE_TILE"), 0);
     EXPECT_EQ(input_index_by_name(result->_final_tile_model, "K_SCALE_TILE"), -1);
+}
+
+TEST(HostFlashAttentionInt8KVTest, UnroundedF32SinkUsesF32StateAndFallsBackWhenFused) {
+    auto model = build_sdpa_model_int8_kv(true, false, true, QUERY_SIZE, PAST_LEN, NUM_HEADS, HEAD_DIM, true);
+    const auto hfa = ov::npuw::function::HostFlashAttention::from(model, false);
+    ASSERT_TRUE(hfa);
+    EXPECT_EQ(get_input_dtype(hfa->_tile_model, "PAST_MAX"), ov::element::f32);
+    EXPECT_FALSE(ov::npuw::function::HostFlashAttention::from(model, true));
 }
 
 TEST(HostFlashAttentionInt8KVTest, KeyCompressedButValuePlainIsRejected) {
@@ -1569,13 +2142,17 @@ void HFACpuInferRequest::infer() {
     ++model->infer_count;
 }
 
-// int8_kv: int8 past key (asymmetric) and value (pre-transposed), dequantized in front of the KV Concat
 std::shared_ptr<ov::Model> build_hfa_runtime_model(size_t past_capacity = PAST_LEN,
                                                    bool transposed_v = false,
+                                                   bool with_sink = false,
                                                    bool int8_kv = false) {
-    auto sdpa = int8_kv        ? build_sdpa_model_int8_kv(true, false, true, QUERY_SIZE, past_capacity)
-                : transposed_v ? build_sdpa_model_transposed_v(QUERY_SIZE, past_capacity)
-                               : build_sdpa_model(QUERY_SIZE, past_capacity);
+    auto sdpa =
+        int8_kv ? build_sdpa_model_int8_kv(true, false, true, QUERY_SIZE, past_capacity, NUM_HEADS, HEAD_DIM, with_sink)
+        : transposed_v ? build_sdpa_model_transposed_v(QUERY_SIZE, past_capacity)
+                       : build_sdpa_model(QUERY_SIZE, past_capacity, NUM_HEADS, HEAD_DIM, with_sink);
+    if (with_sink && (!transposed_v || int8_kv)) {
+        round_attention_sink_to_f16(sdpa);
+    }
     auto attention = sdpa->get_results().back()->input_value(0);
     auto transpose =
         std::make_shared<ov::op::v1::Transpose>(attention,
@@ -1659,12 +2236,13 @@ protected:
 
     std::shared_ptr<ov::npuw::CompiledModel> compile(bool fused,
                                                      bool short_tiles = false,
-                                                     bool alternating_masks = false) {
+                                                     bool alternating_masks = false,
+                                                     bool with_sink = false) {
         std::vector<std::shared_ptr<ov::Model>> models;
         ov::ParameterVector parameters;
         ov::OutputVector outputs;
         for (size_t call = 0; call < (alternating_masks ? 3u : 2u); ++call) {
-            auto model = build_hfa_runtime_model(PAST_LEN, !fused, m_int8_kv);
+            auto model = build_hfa_runtime_model(PAST_LEN, !fused, with_sink, m_int8_kv);
             if (call != 0) {
                 const auto suffix = "." + std::to_string(call);
                 for (const auto& node : model->get_ops()) {
@@ -1762,7 +2340,7 @@ protected:
                 m_hfa = hfa;
                 if (short_tiles) {
                     auto short_hfa = ov::npuw::function::HostFlashAttention::from(
-                        build_hfa_runtime_model(QUERY_SIZE / 2, !fused, m_int8_kv),
+                        build_hfa_runtime_model(QUERY_SIZE / 2, !fused, with_sink, m_int8_kv),
                         fused,
                         true);
                     OPENVINO_ASSERT(short_hfa.has_value());
@@ -1811,7 +2389,11 @@ protected:
             for (size_t i = 0; i < tensor.get_size(); ++i) {
                 data[i] = static_cast<float>(1 + i % 7 + 3 * call) / 32.0f;
             }
-            if (name.find("past_key_values") != std::string::npos) {
+            if (name.find("attention_sink.0") != std::string::npos) {
+                for (size_t i = 0; i < tensor.get_size(); ++i) {
+                    data[i] += static_cast<float>(history) / 32.0f;
+                }
+            } else if (name.find("past_key_values") != std::string::npos) {
                 const bool transposed_value =
                     name.find(".value") != std::string::npos && m_hfa->_sdpa_attention_info._v_seq_dim == 3;
                 for (size_t i = 0; i < tensor.get_size(); ++i) {
@@ -1903,6 +2485,17 @@ TEST_F(HostFlashAttentionRuntimeTest, FusedPartialHistory) {
     EXPECT_EQ(count(m_hfa->_compiled_masked_tile_model), count(m_hfa->_compiled_final_tile_model));
 }
 
+TEST_F(HostFlashAttentionRuntimeTest, FusedPartialHistoryWithSink) {
+    auto compiled = compile(true, false, false, true);
+    ASSERT_NE(m_hfa, nullptr);
+    ASSERT_TRUE(m_hfa->_compiled_masked_tile_model);
+    auto request = compiled->create_infer_request();
+    check(compiled, QUERY_SIZE + 3, request);
+    check(compiled, 0, request);
+    check(compiled, QUERY_SIZE + 7, request);
+    EXPECT_GT(count(m_hfa->_compiled_masked_tile_model), 0u);
+}
+
 TEST_F(HostFlashAttentionRuntimeTest, FusedShortTilesPartialHistorySkipsUpperTile) {
     auto compiled = compile(true, true);
     check(compiled, QUERY_SIZE / 2 + 3);
@@ -1966,8 +2559,35 @@ TEST_F(HostFlashAttentionRuntimeTest, FusedFoldedCallsWithAlternatingMasks) {
     EXPECT_EQ(count(m_hfa->_compiled_final_tile_model), 3u);
 }
 
+TEST_F(HostFlashAttentionRuntimeTest, FoldedGlobalMasksAreRecognizedForReuse) {
+    auto compiled = compile(true, false, true);
+    const auto request = std::dynamic_pointer_cast<ov::npuw::JustInferRequest>(compiled->create_base_infer_request());
+    ASSERT_TRUE(request);
+    ASSERT_NE(m_hfa, nullptr);
+    const auto mask_idx = m_hfa->_sdpa_attention_info._sdpa_indices.attention_mask;
+    for (size_t idx = 0; idx < compiled->m_compiled_submodels.size(); ++idx) {
+        EXPECT_TRUE(request->subgraph_has_global_input(idx, mask_idx));
+    }
+}
+
 TEST_F(HostFlashAttentionRuntimeTest, MaskedTileExportImport) {
     auto compiled = compile(true);
+    std::stringstream stream;
+    ASSERT_NO_THROW(compiled->export_model(stream));
+    auto imported = ov::npuw::CompiledModel::import_model(stream, m_plugin, {});
+    m_hfa = nullptr;
+    for (auto& desc : imported->m_compiled_submodels) {
+        if (auto* hfa = ov::npuw::attn::get_compiled_hfa(desc.pipeline.context)) {
+            m_hfa = hfa;
+        }
+    }
+    ASSERT_NE(m_hfa, nullptr);
+    ASSERT_TRUE(m_hfa->_compiled_masked_tile_model);
+    check(imported, QUERY_SIZE + 3);
+}
+
+TEST_F(HostFlashAttentionRuntimeTest, MaskedTileWithSinkAndScaleExportImport) {
+    auto compiled = compile(true, false, false, true);
     std::stringstream stream;
     ASSERT_NO_THROW(compiled->export_model(stream));
     auto imported = ov::npuw::CompiledModel::import_model(stream, m_plugin, {});
@@ -1994,6 +2614,15 @@ TEST_F(HostFlashAttentionRuntimeTest, FusedInt8KVPartialHistoryUsesMaskedTile) {
     EXPECT_GT(count(m_hfa->_compiled_masked_tile_model), 0u);
     EXPECT_EQ(count(m_hfa->_compiled_tile_model), count(m_hfa->_compiled_final_tile_model));
     EXPECT_EQ(count(m_hfa->_compiled_masked_tile_model), count(m_hfa->_compiled_final_tile_model));
+}
+
+TEST_F(HostFlashAttentionRuntimeTest, FusedInt8KVWithSinkUsesMaskedTile) {
+    m_int8_kv = true;
+    auto compiled = compile(true, false, false, true);
+    ASSERT_TRUE(m_hfa->_sdpa_attention_info._sdpa_indices.attention_sink);
+    ASSERT_TRUE(m_hfa->_compiled_masked_tile_model);
+    check(compiled, QUERY_SIZE + 3);
+    EXPECT_GT(count(m_hfa->_compiled_masked_tile_model), 0u);
 }
 
 TEST_F(HostFlashAttentionRuntimeTest, FusedInt8KVShortTilesSkipsUpperTile) {

@@ -155,6 +155,8 @@ struct HostFlashAttention {
     std::size_t _present_key_param_idx = 0u;
     std::size_t _present_value_param_idx = 0u;
     std::size_t _attention_mask_param_idx = 0u;
+    std::optional<std::size_t> _attention_sink_param_idx;
+    bool _attention_sink_round_to_f16 = false;
 
     // KV cache block parameter indices (for split KV cache support)
     // After SplitKVCacheIntoBlocks transformation, KV cache is split into multiple block parameters
@@ -171,12 +173,12 @@ struct HostFlashAttention {
     std::vector<std::size_t> _past_value_scale_indices;
     std::vector<std::size_t> _past_value_zp_indices;
 
-    // Tile model parameter index mapping
+    // Tile model parameter index mappings
     // Maps tile parameter IDs (PAST_ACC, K_TILE, Q, etc.) to actual input indices
-    // Tile model I/O: Inputs[past_acc, past_max, past_d, k_tile, v_tile, q, mask_tile]
-    //                 Outputs[acc, max, d] for regular tiles or [output] for final tile
-    // This is created after tile model generation in from() method
+    // for the regular and final tile models. The models can omit different optional
+    // inputs, so the maps must be kept separately.
     std::map<HFATileInputId, std::size_t> _tile_param_index_map;
+    std::map<HFATileInputId, std::size_t> _final_tile_param_index_map;
 
     // Tile model output index mapping
     // Maps tile output IDs (UPDATED_ACC, UPDATED_MAX, UPDATED_D) to actual output indices
@@ -192,8 +194,7 @@ struct HostFlashAttention {
         return _tile_model != nullptr && _final_tile_model != nullptr && _past_tile_size > 0 && _final_tile_size > 0;
     }
 
-    // Factory method
-    // Creates a FlashAttention instance from an SDPA model
+    // Creates tiled attention from SDPA, preserving an optional attention sink.
     // if fused_flash_attention is true, uses the FlashAttentionTile Op optimized on compiler side
     // if enable_mask_skipping is true, enables mask skipping optimization for regular tile
     static std::optional<HostFlashAttention> from(const std::shared_ptr<ov::Model>& model,
@@ -230,6 +231,7 @@ struct HostFlashAttentionInfo {
         std::size_t present_key = 0u;
         std::size_t present_value = 0u;
         std::size_t attention_mask = 0u;
+        std::optional<std::size_t> attention_sink;
         // Dequantization parameters of the past blocks of an int8-compressed KV cache (one entry per past
         // block, same order as past_key_blocks / past_value_blocks); empty if the KV cache is not compressed.
         std::vector<std::size_t> past_key_scale_blocks;
@@ -238,8 +240,9 @@ struct HostFlashAttentionInfo {
         std::vector<std::size_t> past_value_zp_blocks;
     } _sdpa_indices;
 
-    // Pre-cached tile input indices
-    struct {
+    bool _attention_sink_round_to_f16 = false;
+
+    struct HFATileInputIndices {
         std::size_t q = 0u;
         std::size_t k = 0u;
         std::size_t v = 0u;
@@ -252,7 +255,11 @@ struct HostFlashAttentionInfo {
         std::size_t k_zp = std::numeric_limits<std::size_t>::max();
         std::size_t v_scale = std::numeric_limits<std::size_t>::max();
         std::size_t v_zp = std::numeric_limits<std::size_t>::max();
-    } _tile_input_indices;
+    };
+
+    // Pre-cached tile input indices
+    HFATileInputIndices _tile_input_indices;
+    HFATileInputIndices _final_tile_input_indices;
 
     static constexpr std::size_t kNoInput = std::numeric_limits<std::size_t>::max();
 
@@ -377,6 +384,7 @@ struct HFARuntimeContext {
 
     /// Cached mask tiles: (tensor, offset, length) -> tile
     std::map<HFATileMaskKey, ov::SoPtr<ov::ITensor>> m_mask_tile_cache;
+    ov::SoPtr<ov::ITensor> m_stable_mask_source;
 
     /// Pre-allocated buffers for mask extraction on cache miss (REGULAR tiles)
     std::vector<ov::SoPtr<ov::ITensor>> m_mask_tile_buffers;
@@ -410,31 +418,26 @@ struct HFARuntimeContext {
         m_final_mask_tile_buffer = {};
         m_masked_mask_tile_buffer = {};
 
-        // _tile_input_indices.mask is built from final_tile_model only (see
-        // build_tile_param_mapping), but create_hfa_tile_model always places the first 6 params
-        // in the same fixed order and appends mask_tile (if present) as the last one — so the
-        // same index is valid for the regular tile model too, whenever it also has a mask input.
-        const size_t mask_input_idx = hfa_desc._sdpa_attention_info._tile_input_indices.mask;
-
         // Final tile model always has a mask input (mask-skipping only applies to regular tiles).
+        const size_t final_mask_input_idx = hfa_desc._sdpa_attention_info._final_tile_input_indices.mask;
         const auto& final_inputs = hfa_desc._compiled_final_tile_model->inputs();
-        if (mask_input_idx < final_inputs.size()) {
-            const auto& final_mask_port = final_inputs[mask_input_idx];
+        if (final_mask_input_idx < final_inputs.size()) {
+            const auto& final_mask_port = final_inputs[final_mask_input_idx];
             m_final_mask_tile_buffer =
                 allocator(final_mask_port.get_element_type(), final_mask_port.get_shape(), device_name);
         }
 
-        // Regular tile model may omit the mask input entirely when mask-skipping is enabled. The
-        // dequantization inputs of an int8 KV cache are appended after the leading inputs, so with
-        // mask-skipping one of them (K_SCALE_TILE) lands at the mask index: only the leading inputs
-        // can hold the mask.
+        // Regular tile model may omit the mask input entirely when mask-skipping is enabled.
+        const size_t mask_input_idx = hfa_desc._sdpa_attention_info._tile_input_indices.mask;
         const auto& regular_inputs = hfa_desc._compiled_tile_model->inputs();
-        const size_t quant_input_count = hfa_desc._sdpa_attention_info.quant_input_count();
-        if (regular_inputs.size() < quant_input_count || mask_input_idx >= regular_inputs.size() - quant_input_count) {
+        if (mask_input_idx >= regular_inputs.size() ||
+            regular_inputs[mask_input_idx].get_names().count("MASK_TILE") == 0) {
             // The masked tile model is the regular tile model with the mask input (inserted in front
             // of the dequantization inputs, if any).
             if (hfa_desc._compiled_masked_tile_model) {
-                const auto& mask_port = hfa_desc._compiled_masked_tile_model->inputs()[mask_input_idx];
+                const auto& masked_inputs = hfa_desc._compiled_masked_tile_model->inputs();
+                OPENVINO_ASSERT(final_mask_input_idx < masked_inputs.size(), "HFA masked tile mask index out of range");
+                const auto& mask_port = masked_inputs[final_mask_input_idx];
                 m_masked_mask_tile_buffer = allocator(mask_port.get_element_type(), mask_port.get_shape(), device_name);
             }
             return;
@@ -473,6 +476,8 @@ struct HFARuntimeContext {
     ov::SoPtr<ov::ITensor> find_cached_mask_tile(const ov::SoPtr<ov::ITensor>& mask_tensor,
                                                  int64_t mask_offset,
                                                  int64_t tile_length) const;
+
+    void begin_mask_use(const ov::SoPtr<ov::ITensor>& mask_tensor, bool stable);
 
     /// Get temporary buffer for mask extraction (throws if out of bounds)
     ov::SoPtr<ov::ITensor> get_mask_tile_buffer(size_t index) const;
@@ -558,12 +563,14 @@ struct HFARuntimeContext {
     // State Buffer Modifications
     // ============================================================================
 
-    /// Initialize state tensors: acc=0, max=-inf, sum=0 (static utility)
+    /// Initialize state tensors. An attention sink becomes the initial max and unit denominator.
     static void initialize_state_tensors(ov::SoPtr<ov::ITensor>& acc,
                                          ov::SoPtr<ov::ITensor>& max,
-                                         ov::SoPtr<ov::ITensor>& sum);
+                                         ov::SoPtr<ov::ITensor>& sum,
+                                         const ov::SoPtr<ov::ITensor>& attention_sink = {},
+                                         bool sink_round_to_f16 = false);
 
-    /// Prepare next buffer asynchronously (call during NPU execution)
+    /// Prepare next buffer asynchronously with the fixed no-sink initial state.
     void prepare_next_state_buffers();
 
     /// Switch to next buffer after inference
