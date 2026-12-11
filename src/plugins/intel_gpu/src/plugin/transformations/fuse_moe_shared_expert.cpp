@@ -201,6 +201,78 @@ bool append_compressed_shared_weight(ov::OutputVector& out,
     return true;
 }
 
+std::shared_ptr<ov::op::v0::Constant> decompress_shared_gate_weight_to_f16(const ov::Output<ov::Node>& input,
+                                                                           size_t expected_hidden_size) {
+    auto c = ov::util::get_constant_from_source(input);
+    if (!c) {
+        c = extract_const_unwrapping_convert(input);
+    }
+    if (c) {
+        if (ov::shape_size(c->get_shape()) != expected_hidden_size) {
+            return nullptr;
+        }
+        if (c->get_element_type() != ov::element::f16) {
+            auto conv = std::make_shared<ov::op::v0::Convert>(c, ov::element::f16);
+            ov::Tensor out_t(ov::element::f16, c->get_shape());
+            ov::TensorVector outs{out_t};
+            if (!conv->evaluate(outs, {c->get_tensor_view()})) {
+                return nullptr;
+            }
+            c = std::make_shared<ov::op::v0::Constant>(outs[0]);
+        }
+        return std::make_shared<ov::op::v0::Constant>(*c, ov::Shape{expected_hidden_size});
+    }
+
+    auto parts = extract_compressed_weight(input);
+    if (!parts || parts->ofm * parts->k_dim != expected_hidden_size) {
+        return nullptr;
+    }
+
+    const auto& w_shape = parts->weight->get_shape();
+    const ov::Shape scale_shape =
+        (w_shape.size() == 3) ? ov::Shape{parts->ofm, parts->num_groups, 1} : ov::Shape{parts->ofm, 1};
+
+    auto w_f16_node = std::make_shared<ov::op::v0::Convert>(parts->weight, ov::element::f16);
+    ov::Tensor w_f16(ov::element::f16, w_shape);
+    ov::TensorVector w_outs{w_f16};
+    if (!w_f16_node->evaluate(w_outs, {parts->weight->get_tensor_view()})) {
+        return nullptr;
+    }
+
+    ov::Tensor decomp_t = w_f16;
+    if (parts->zp) {
+        auto zp_reshaped = std::make_shared<ov::op::v0::Constant>(*parts->zp, scale_shape);
+        auto zp_f16_node = std::make_shared<ov::op::v0::Convert>(zp_reshaped, ov::element::f16);
+        ov::Tensor zp_f16(ov::element::f16, scale_shape);
+        ov::TensorVector zp_outs{zp_f16};
+        if (!zp_f16_node->evaluate(zp_outs, {zp_reshaped->get_tensor_view()})) {
+            return nullptr;
+        }
+        auto sub_node = std::make_shared<ov::op::v1::Subtract>(
+            std::make_shared<ov::op::v0::Constant>(w_f16),
+            std::make_shared<ov::op::v0::Constant>(zp_f16));
+        ov::Tensor sub_out(ov::element::f16, w_shape);
+        ov::TensorVector sub_outs{sub_out};
+        if (!sub_node->evaluate(sub_outs, {w_f16, zp_f16})) {
+            return nullptr;
+        }
+        decomp_t = sub_out;
+    }
+
+    auto scale_reshaped = std::make_shared<ov::op::v0::Constant>(*parts->scale, scale_shape);
+    auto mul_node = std::make_shared<ov::op::v1::Multiply>(
+        std::make_shared<ov::op::v0::Constant>(decomp_t),
+        scale_reshaped);
+    ov::Tensor mul_out(ov::element::f16, w_shape);
+    ov::TensorVector mul_outs{mul_out};
+    if (!mul_node->evaluate(mul_outs, {decomp_t, scale_reshaped->get_tensor_view()})) {
+        return nullptr;
+    }
+
+    auto flat = std::make_shared<ov::op::v0::Constant>(mul_out);
+    return std::make_shared<ov::op::v0::Constant>(*flat, ov::Shape{expected_hidden_size});
+}
+
 }  // namespace
 
 FuseMOESharedExpert::FuseMOESharedExpert() {
@@ -321,16 +393,9 @@ FuseMOESharedExpert::FuseMOESharedExpert() {
                 return false;
             }
 
-            auto gg_const = ov::util::get_constant_from_source(pattern_map.at(shared_gate_gate_wei_m));
-            if (!gg_const || ov::shape_size(gg_const->get_shape()) != cfg.hidden_size) {
+            auto gg_const = decompress_shared_gate_weight_to_f16(pattern_map.at(shared_gate_gate_wei_m), cfg.hidden_size);
+            if (!gg_const) {
                 return false;
-            }
-            if (gg_const->get_element_type() != ov::element::f16) {
-                gg_const = ov::util::get_constant_from_source(
-                    std::make_shared<ov::op::v0::Convert>(gg_const, ov::element::f16));
-                if (!gg_const) {
-                    return false;
-                }
             }
 
             OutputVector new_inputs;
@@ -343,7 +408,7 @@ FuseMOESharedExpert::FuseMOESharedExpert() {
                 !append_compressed_shared_weight(new_inputs, *sh_down, *moe_compressed, 9, 10, 11, cfg.hidden_size, cfg.inter_size)) {
                 return false;
             }
-            new_inputs.push_back(std::make_shared<ov::op::v0::Constant>(*gg_const, ov::Shape{cfg.hidden_size}));
+            new_inputs.push_back(gg_const);
 
             auto new_cfg = cfg;
             new_cfg.num_shared_expert = 1;
