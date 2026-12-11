@@ -991,12 +991,11 @@ TEST(KVCacheCompressionSparseAttention, KeepsUncompressedCachesWithoutImmadOrQua
 }
 
 // Retyping the variable would change what another reader of the past state sees.
-TEST(KVCacheCompressionSparseAttention, KeepsUncompressedCachesWhenPastStateHasAnotherReader) {
+TEST_F(TransformationTestsF, KVCacheCompressionSparseAttention_KeepsUncompressedCachesWhenPastStateHasAnotherReader) {
     SparseCacheModelOptions options;
     options.shared_past_read = true;
-    auto model = make_sparse_attention_kv_cache_model(options);
-    compress(model, ov::element::i8, true);
-    EXPECT_FALSE(is_compressed(model));
+    model = make_sparse_attention_kv_cache_model(options);
+    manager.register_pass<KVCacheCompression>(ov::element::i8, true);
 }
 
 }  // namespace intel_gpu

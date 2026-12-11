@@ -1475,9 +1475,6 @@ std::vector<dense_format_case> dense_format_cases() {
     std::vector<dense_format_case> cases;
     for (const auto& f : formats) {
         for (const auto& s : scenarios) {
-            if (std::string(s.name) == "gqa_decode" && std::string(f.name) == "Ktok_u4sym_Vtok_u4sym") {
-                continue;  // long history: covered by the other two formats
-            }
             cases.push_back({std::string(s.name) + "_" + f.name, {s.d, s.key_len, s.q_len, f.k, f.v}});
         }
     }
