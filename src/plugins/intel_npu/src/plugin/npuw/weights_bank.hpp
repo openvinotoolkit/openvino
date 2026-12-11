@@ -68,6 +68,7 @@ public:
 
     struct Statistics {
         std::string to_string() const;
+        void reset();
         std::unordered_map<std::string, std::size_t> values;
     };
 

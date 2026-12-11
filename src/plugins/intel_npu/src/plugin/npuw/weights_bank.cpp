@@ -154,18 +154,25 @@ struct TensorToAllocate {
     ov::AnyMap params;
 };
 
-static void appendStat(Bank::Statistics& stat, const TensorToAllocate& st) {
-    if (st.params.count(ov::intel_npu::tensor_type.name())) {
+static void appendStat(Bank::Statistics& stat, const ov::Tensor& tensor, const ov::AnyMap& params) {
+    const auto byte_size = tensor.get_byte_size();
+    if (params.count(ov::intel_npu::tensor_type.name())) {
         stat.values["non_coherent_mem_weights"]++;
-        stat.values["non_coherent_mem_bytes"] += st.allocated_tensor.get_byte_size();
+        stat.values["non_coherent_mem_bytes"] += byte_size;
     }
     stat.values["total_weights"]++;
-    stat.values["total_bytes"] += st.allocated_tensor.get_byte_size();
+    stat.values["total_bytes"] += byte_size;
+}
+
+static void resetStat(std::unordered_map<std::string, Bank::Statistics>& stat) {
+    for (auto& [device, statistics] : stat) {
+        statistics.reset();
+    }
 }
 
 void Bank::evaluate_and_allocate() {
     std::unique_lock guard(m_mutex);
-
+    resetStat(m_statistics);
     for (auto&& bank : m_device_banks) {
         const auto& device_for_alloc = bank.first;
         auto& device_bank = bank.second;
@@ -274,12 +281,10 @@ void Bank::evaluate_and_allocate_on_device(Bank::DeviceBank& device_bank,
         ov::Tensor tensor = tensor_factory(ctx._ptr, allocated.meta.type, allocated.meta.shape, nullptr);
         this->register_tensor_as_shared_weight_source(allocated.uid, device, tensor);
         allocated = {allocated.meta, std::move(tensor), allocated.uid, allocated.params};
-        appendStat(m_statistics[device], allocated);
+        appendStat(m_statistics[device], allocated.allocated_tensor, allocated.params);
     }
     auto& statistics = m_statistics[device];
-    const bool has_wc_weights = statistics.values["non_coherent_mem_weights"] > 0;
-    LOG_INFO("[NPUW_WC_WEIGHTS] bank '" << m_bank_name << "' on " << device << ": WC weights allocated: "
-                                        << (has_wc_weights ? "yes" : "no") << statistics.to_string());
+    LOG_INFO("[NPUW_WC_WEIGHTS] bank '" << m_bank_name << "' on " << device << ": " << statistics.to_string());
 
     // Evaluate and copy into the device memory
     ov::parallel_for(uids_to_allocated.size(), [&](std::size_t idx) {
@@ -361,11 +366,23 @@ void Bank::deserialize(ov::npuw::orc::Stream& stream) {
                 params = tensor_params->second.get_allowable_import_modifiers(type, device);
             }
             auto context = get_cached_remote_context(remote_ctxs, m_core, device, params);
-            return tensor_factory(context._ptr, type, shape, nullptr);
+            auto tensor = tensor_factory(context._ptr, type, shape, nullptr);
+            appendStat(m_statistics[device], tensor, params);
+            return tensor;
         };
 
+    auto print_tensors_stat = [this]() {
+        if (ov::npuw::get_log_level() >= ov::npuw::LogLevel::Info) {
+            std::ostringstream oss;
+            for (const auto& [device, device_bank] : m_device_banks) {
+                oss << "'" << device << "': " << m_statistics[device].to_string() << "\n";
+            }
+            LOG_INFO("[NPUW_WC_WEIGHTS] bank '" << m_bank_name << "' summary:\n" << oss.str());
+        }
+    };
     {
         std::unique_lock guard(m_mutex);
+        resetStat(m_statistics);
         if (m_context) {
             auto deserialized_uids_by_weight_ctx = this->consume_from(stream, allocate);
             for (auto uid : deserialized_uids_by_weight_ctx) {
@@ -417,8 +434,9 @@ void Bank::deserialize(ov::npuw::orc::Stream& stream) {
                     device_bank.storage[uid].lt = LazyTensor();
                 }
             }
-            LOG_INFO("Bank uids: " << deserialized_uids_by_weight_ctx.size()
-                                   << " has been deserialized using OV weight sharing.");
+            LOG_INFO("Bank: " << m_bank_name << " uids: " << deserialized_uids_by_weight_ctx.size()
+                              << " has been deserialized using OV weight sharing.");
+            print_tensors_stat();
             m_tensor_params.by_uid.clear();
             return;
         }
@@ -427,6 +445,7 @@ void Bank::deserialize(ov::npuw::orc::Stream& stream) {
     // use legacy deserialization if no weight sharing context is available or applicable
     deserialize_without_weight_context_impl(stream, allocate);
     std::unique_lock guard(m_mutex);
+    print_tensors_stat();
     m_tensor_params.by_uid.clear();
 }
 
@@ -507,6 +526,10 @@ std::string Bank::Statistics::to_string() const {
         }
     }
     return oss.str();
+}
+
+void Bank::Statistics::reset() {
+    values.clear();
 }
 
 void ov::npuw::orc::serialize(Stream& stream, ov::npuw::weights::Bank& var) {
