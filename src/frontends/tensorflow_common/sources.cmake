@@ -93,6 +93,7 @@ set(LIBRARY_SRC
     ${CMAKE_CURRENT_LIST_DIR}/src/op/reciprocal.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/reduce.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/relu_0_to_1.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/op/relu_n1_to_1.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/relu_6.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/reshape.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/reverse.cpp
