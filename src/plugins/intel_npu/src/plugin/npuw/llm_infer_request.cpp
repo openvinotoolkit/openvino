@@ -1412,6 +1412,7 @@ void ov::npuw::LLMInferRequest::infer_chunked_prefill(ov::SoPtr<ov::ITensor> inp
 
     auto* prefix_caching_helper = get_prefix_caching_helper(position_ids);
     const bool enable_prefix_caching = prefix_caching_helper != nullptr;
+    NPUW_ASSERT(!enable_prefix_caching || m_continued_prefill_base == 0u);
     PrefixCacheRestorationContext cache_context;
     if (enable_prefix_caching) {
         // Prepare and restore prefix cache using helper

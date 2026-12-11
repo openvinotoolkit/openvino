@@ -2038,4 +2038,25 @@ TEST_F(HostFlashAttentionRuntimeTest, FusedInt8KVMaskedTileExportImport) {
     EXPECT_GT(count(m_hfa->_compiled_masked_tile_model), 0u);
 }
 
+TEST(HFARuntimeContextTest, EnsureMaskCacheSourceInvalidatesOnMaskSwitch) {
+    ov::npuw::runtime::host_flash_attention::HFARuntimeContext ctx;
+    auto full_mask = ov::get_tensor_impl(ov::Tensor(ov::element::f32, {1, 1, 4, 16}));
+    auto swa_mask = ov::get_tensor_impl(ov::Tensor(ov::element::f32, {1, 1, 4, 16}));
+    auto tile_buf = ov::get_tensor_impl(ov::Tensor(ov::element::f32, {1, 1, 4, 8}));
+
+    ctx.ensure_mask_cache_source(full_mask);
+    ctx.cache_mask_tile(full_mask, 0, 8, tile_buf);
+    EXPECT_EQ(ctx.find_cached_mask_tile(full_mask, 0, 8)._ptr, tile_buf._ptr);
+
+    // Same source mask keeps cached tile intact
+    ctx.ensure_mask_cache_source(full_mask);
+    EXPECT_EQ(ctx.find_cached_mask_tile(full_mask, 0, 8)._ptr, tile_buf._ptr);
+
+    // Switching to a different mask source (e.g., sliding window layer sharing a folded HFA body)
+    // must invalidate the cache so the shared tile buffer cannot return stale data.
+    ctx.ensure_mask_cache_source(swa_mask);
+    EXPECT_EQ(ctx.find_cached_mask_tile(full_mask, 0, 8)._ptr, nullptr);
+    EXPECT_EQ(ctx.find_cached_mask_tile(swa_mask, 0, 8)._ptr, nullptr);
+}
+
 }  // namespace
