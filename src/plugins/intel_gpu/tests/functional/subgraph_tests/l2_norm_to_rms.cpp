@@ -7,6 +7,7 @@
 
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/convert.hpp"
 #include "openvino/op/result.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/sqrt.hpp"
@@ -17,6 +18,8 @@
 #include "openvino/op/reduce_sum.hpp"
 #include "openvino/runtime/properties.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <memory>
 #include <ostream>
 #include <sstream>
@@ -233,9 +236,8 @@ std::shared_ptr<ov::Node> onnx_l2_norm(const ov::Output<ov::Node>& x) {
     return std::make_shared<ov::op::v1::Multiply>(div, ov::op::v0::Constant::create(ov::element::f32, ov::Shape{width}, gamma_values));
 }
 
-// Residual stream x0 + x1 + x2 + x3 feeding an L2 norm, f16 inference, with inputs in [20000, 30000): the sum (~100000)
-// exceeds f16, so the residual stream must stay FP32. The norm is not a projection output, so it is fused only after
-// ConvertPrecision, which keeps it and the residual stream in FP32.
+// Residual stream x0 + x1 + x2 + x3 (~100000, above f16) feeding an L2 norm, f16 inference: the RMS is marked, and
+// ConvertPrecision keeps the residual stream in FP32 too.
 class L2NormToRMSResidualOverflow : public ov::test::SubgraphBaseStaticTest {
 protected:
     static constexpr size_t num_inputs = 4;
@@ -243,6 +245,9 @@ protected:
     void SetUp() override {
         targetDevice = ov::test::utils::DEVICE_GPU;
         configuration.insert({ov::hint::inference_precision.name(), ov::element::f16});
+        // Without activations scaling, as in L2NormToRMSNonResidualF16: with it, the norm is fused only after
+        // ConvertPrecision and the test would not check the early FP32 mark.
+        configuration.insert({ov::hint::activations_scale_factor.name(), -1.f});
         // A cache_dir left on the shared core by an earlier test can hold a blob of this model, whose inputs are other
         // Parameter nodes, so set_tensor fails. Restore the default (no model cache).
         core->set_property(ov::cache_dir(""));
@@ -265,7 +270,9 @@ protected:
             auto branch = std::make_shared<ov::op::v0::MatMul>(params.back(), weight);
             residual = i == 0 ? branch->output(0) : std::make_shared<ov::op::v1::Add>(residual, branch)->output(0);
         }
-        function = std::make_shared<ov::Model>(ov::OutputVector{onnx_l2_norm(residual)}, params, "L2NormToRMSResidualOverflow");
+        // A MatMul after the norm, as in a model: a norm that is a model output stays in FP32 for that reason alone.
+        auto next = std::make_shared<ov::op::v0::MatMul>(onnx_l2_norm(residual), weight);
+        function = std::make_shared<ov::Model>(ov::OutputVector{next}, params, "L2NormToRMSResidualOverflow");
     }
 
     void generate_inputs(const std::vector<ov::Shape>& target_input_static_shapes) override {
@@ -292,13 +299,15 @@ TEST_F(L2NormToRMSResidualOverflow, smoke_Inference) {
     run();
 }
 
-// q/k-norm-like L2 norm fed by a MatMul (not a residual Add), f16 inference: the norm runs as RMS in f16. If it is
-// left in FP32 (e.g. fused only after ConvertPrecision kept the L2-norm chain in FP32), the f16 latency gain is lost.
+// q/k-norm-like L2 norm between two MatMuls, f16 inference: the RMS runs in f16 (in FP32 the latency gain is lost).
 class L2NormToRMSNonResidualF16 : public ov::test::SubgraphBaseStaticTest {
 protected:
     void SetUp() override {
         targetDevice = ov::test::utils::DEVICE_GPU;
         configuration.insert({ov::hint::inference_precision.name(), ov::element::f16});
+        // Without activations scaling (the default), which an earlier test can leave enabled on the shared core: the
+        // early fusion is not registered with it.
+        configuration.insert({ov::hint::activations_scale_factor.name(), -1.f});
         inType = outType = ov::element::f32;
         abs_threshold = 5e-3;
         rel_threshold = 1e-2;
@@ -311,7 +320,8 @@ protected:
         }
         auto weight = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{shape.back(), shape.back()}, weight_values);
         auto q = std::make_shared<ov::op::v0::MatMul>(x, weight);
-        function = std::make_shared<ov::Model>(ov::OutputVector{onnx_l2_norm(q)}, ov::ParameterVector{x}, "L2NormToRMSNonResidualF16");
+        auto next = std::make_shared<ov::op::v0::MatMul>(onnx_l2_norm(q), weight);
+        function = std::make_shared<ov::Model>(ov::OutputVector{next}, ov::ParameterVector{x}, "L2NormToRMSNonResidualF16");
     }
 
     void validate() override {
@@ -324,6 +334,86 @@ protected:
 };
 
 TEST_F(L2NormToRMSNonResidualF16, smoke_Inference) {
+    run();
+}
+
+// A q/k-norm-like L2 norm scaled to 2^-28 as a model output, f16 inference: 0 in f16, so a projection norm that
+// reaches a model output stays in FP32, as the decomposed norm did.
+class L2NormToRMSProjectionScaleProduct : public ov::test::SubgraphBaseStaticTest {
+protected:
+    static constexpr size_t width = 64;
+
+    void SetUp() override {
+        targetDevice = ov::test::utils::DEVICE_GPU;
+        configuration.insert({ov::hint::inference_precision.name(), ov::element::f16});
+        configuration.insert({ov::hint::activations_scale_factor.name(), -1.f});
+        inType = outType = ov::element::f32;
+
+        std::vector<float> identity(width * width, 0.f);
+        for (size_t i = 0; i < width; ++i) {
+            identity[i * width + i] = 1.f;
+        }
+        auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 1, width});
+        auto q = std::make_shared<ov::op::v0::MatMul>(x, ov::op::v0::Constant::create(ov::element::f32, ov::Shape{width, width}, identity));
+        auto power = std::make_shared<ov::op::v1::Power>(q, ov::op::v0::Constant::create(ov::element::f32, {}, {2.f}));
+        auto sum = std::make_shared<ov::op::v1::ReduceSum>(power, ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {-1}), true);
+        auto add_eps = std::make_shared<ov::op::v1::Add>(sum, ov::op::v0::Constant::create(ov::element::f32, {}, {1e-6f}));
+        auto div = std::make_shared<ov::op::v1::Divide>(q, std::make_shared<ov::op::v0::Sqrt>(add_eps));
+        auto norm = std::make_shared<ov::op::v1::Multiply>(div, ov::op::v0::Constant::create(ov::element::f32, ov::Shape{width}, {std::ldexp(1.f, -11)}));
+        auto scaled = std::make_shared<ov::op::v1::Multiply>(norm, ov::op::v0::Constant::create(ov::element::f32, {}, {std::ldexp(1.f, -14)}));
+        function = std::make_shared<ov::Model>(ov::OutputVector{scaled}, ov::ParameterVector{x}, "L2NormToRMSProjectionScaleProduct");
+    }
+
+    void generate_inputs(const std::vector<ov::Shape>& target_input_static_shapes) override {
+        inputs.clear();
+        const auto param = function->get_parameters()[0];
+        ov::Tensor ones(param->get_element_type(), target_input_static_shapes[0]);
+        std::fill_n(ones.data<float>(), ones.get_size(), 1.f);
+        inputs.insert({param, ones});
+    }
+
+    // Relative check only: an absolute tolerance would accept 0. The norm left decomposed would also give 2^-28
+    // (MarkDivWithEps keeps it in FP32), so the fusion is checked too.
+    void validate() override {
+        const auto outputs = get_plugin_outputs();
+        ASSERT_EQ(outputs.size(), 1);
+        const auto& output = outputs[0];
+        ASSERT_EQ(output.get_element_type(), ov::element::f32);
+        const auto rms = ov::test::GetNodesWithTypes(compiledModel.get_runtime_model(), {"rms"});
+        ASSERT_EQ(rms.size(), 1);
+        EXPECT_EQ(rms[0]->get_input_element_type(0), ov::element::f32);
+        const float expected = std::ldexp(1.f, -28);
+        const auto* values = output.data<const float>();
+        for (size_t i = 0; i < output.get_size(); ++i) {
+            ASSERT_NEAR(values[i], expected, expected * 1e-2f) << "element " << i;
+        }
+    }
+};
+
+TEST_F(L2NormToRMSProjectionScaleProduct, smoke_Inference) {
+    run();
+}
+
+// An input feeding an L2 norm and a Multiply by a negative scalar, with activations scaling: MulShareTransformation may
+// move an RMS input to that sibling without checking the sign of the scale, so the norm must not be an RMS then.
+class L2NormToRMSActivationsScaling : public ov::test::SubgraphBaseStaticTest {
+protected:
+    void SetUp() override {
+        targetDevice = ov::test::utils::DEVICE_GPU;
+        configuration.insert({ov::hint::inference_precision.name(), ov::element::f16});
+        configuration.insert({ov::hint::activations_scale_factor.name(), 8.f});
+        inType = outType = ov::element::f16;
+        abs_threshold = 5e-3;
+        rel_threshold = 1e-2;
+
+        auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{1, 16, 64});
+        auto norm = onnx_l2_norm(std::make_shared<ov::op::v0::Convert>(x, ov::element::f32));
+        auto scaled = std::make_shared<ov::op::v1::Multiply>(x, ov::op::v0::Constant::create(ov::element::f16, {}, {-2.f}));
+        function = std::make_shared<ov::Model>(ov::OutputVector{norm, scaled}, ov::ParameterVector{x}, "L2NormToRMSActivationsScaling");
+    }
+};
+
+TEST_F(L2NormToRMSActivationsScaling, smoke_Inference) {
     run();
 }
 }  // namespace
