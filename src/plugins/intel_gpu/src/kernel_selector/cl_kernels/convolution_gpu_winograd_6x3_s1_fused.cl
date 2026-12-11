@@ -143,7 +143,9 @@ KERNEL(convolution_gpu_winograd_6x3_s1_fused)
 	uint lxb2 = (lx & 4) / 4;
 
 #if INPUT0_LAYOUT_BYXF
-	uint adr = gn*HWC + ((uint)y)*WC + ((uint)x)*INPUT0_FEATURE_NUM + c0;
+	// Signed: adr is negative for the top padding rows (y < 0). As uint it would wrap around, and I + adr would
+	// point 2^32 elements past the input with 64-bit (stateless) addressing.
+	int adr = (int)(gn*HWC) + y*(int)WC + x*(int)INPUT0_FEATURE_NUM + (int)c0;
 	const __global UNIT_TYPE_4 *I_load = ((const __global UNIT_TYPE_4*)&(I[adr]));
 #else
 	uint adr = gn*HWC + c0*HW + ((uint)y)*W + ((uint)x);

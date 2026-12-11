@@ -14312,6 +14312,8 @@ INSTANTIATE_TEST_SUITE_P(smoke,
 // reaches a byxf convolution input through an in-place crop and holds data, so the test takes it from an in-place crop
 // of a larger input. The conv format is forced to byxf without naming a kernel, so that the kernel selector chooses.
 // The kernels take the output row count and pitch from the wrong byxf dims: no winograd for X/Y output padding either.
+// The stateless case compiles the kernels with enable_large_allocations, i.e. with 64-bit (stateless) buffer addressing
+// as on Xe-HPC and later GPUs: there the input offset of the top padding row (y < 0) must not wrap around 2^32.
 struct conv_winograd_input_padding_params {
     const char* name;
     data_types data_type;
@@ -14322,13 +14324,17 @@ struct conv_winograd_input_padding_params {
     const char* expected_kernel;                                   // nullptr: no winograd kernel may be selected
     std::vector<ov::Dimension::value_type> output_pad_lower = {};  // output padding of the conv, bfyx order
     std::vector<ov::Dimension::value_type> output_pad_upper = {};
+    bool stateless = false;  // compile the kernels with ov::intel_gpu::hint::enable_large_allocations(true)
 };
 
 class convolution_gpu_winograd_input_padding : public ::testing::TestWithParam<conv_winograd_input_padding_params> {};
 
 template <typename T>
 void test_convolution_winograd_input_padding(const conv_winograd_input_padding_params& p) {
-    auto& engine = get_test_engine();
+    // The stateless cases need an engine of their own: building a network writes enable_large_allocations into its
+    // engine, and get_test_default_config() would then pass it on to all later tests on the shared test engine.
+    const auto stateless_engine = p.stateless ? create_test_engine() : nullptr;
+    auto& engine = p.stateless ? *stateless_engine : get_test_engine();
     if (!engine.get_device_info().supports_fp16)
         GTEST_SKIP() << "The test is skipped (cl_khr_fp16 is not supported).";
     // The winograd kernels require sub-group functions.
@@ -14410,10 +14416,16 @@ void test_convolution_winograd_input_padding(const conv_winograd_input_padding_p
     config.set_property(ov::intel_gpu::optimize_data(true));
     const ov::intel_gpu::ImplementationDesc conv_impl{format::byxf, "", impl_types::ocl};
     config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"conv", conv_impl}}));
+    if (p.stateless) {
+        config.set_property(ov::intel_gpu::hint::enable_large_allocations(true));
+    }
     network net(engine, topology, config);
     // Checked on the built network: the OV_GPU_DISABLE_WINOGRAD_CONVOLUTION env option is applied when the config is finalized.
     if (net.get_config().get_disable_winograd_convolution())
         GTEST_SKIP() << "Winograd convolution is disabled";
+    if (p.stateless) {
+        ASSERT_TRUE(net.get_config().get_enable_large_allocations());
+    }
 
     // The conv must read the crop's buffer itself, not a reorder of it.
     if (has_input_padding) {
@@ -14441,7 +14453,7 @@ void test_convolution_winograd_input_padding(const conv_winograd_input_padding_p
     auto outputs = net.execute();
     auto output_mem = outputs.at("output").get_memory();
     ASSERT_EQ(output_mem->get_layout().get_shape(), output_shape);
-    cldnn::mem_lock<float, mem_lock_type::read> output_ptr(output_mem, get_test_stream());
+    cldnn::mem_lock<float, mem_lock_type::read> output_ptr(output_mem, net.get_stream());
 
     std::vector<float> output_ref(ov::shape_size(output_shape));
     ov::reference::convolution(conv_input_vals.data(),
@@ -14491,7 +14503,10 @@ INSTANTIATE_TEST_SUITE_P(
         conv_winograd_input_padding_params{"f32_out_pad_x_conv_pad_1", data_types::f32, {}, {}, {1, 1}, {1, 1}, nullptr, {0, 0, 0, 1}, {0, 0, 0, 1}},
         // Asymmetric convolution padding: the output size is derived from padding_begin only.
         conv_winograd_input_padding_params{"f16_no_pad_conv_pad_0_1", data_types::f16, {}, {}, {0, 0}, {1, 1}, nullptr},
-        conv_winograd_input_padding_params{"f16_no_pad_conv_pad_1", data_types::f16, {}, {}, {1, 1}, {1, 1}, "convolution_gpu_winograd_6x3_s1_fused"}),
+        conv_winograd_input_padding_params{"f16_no_pad_conv_pad_1", data_types::f16, {}, {}, {1, 1}, {1, 1}, "convolution_gpu_winograd_6x3_s1_fused"},
+        // Stateless addressing: the top padding row must not make the kernel read 2^32 elements past the input.
+        conv_winograd_input_padding_params{"f16_no_pad_conv_pad_1_stateless", data_types::f16, {}, {}, {1, 1}, {1, 1},
+                                           "convolution_gpu_winograd_6x3_s1_fused", {}, {}, true}),
     [](const testing::TestParamInfo<conv_winograd_input_padding_params>& info) {
         return std::string(info.param.name);
     });

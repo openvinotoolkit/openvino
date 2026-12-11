@@ -105,7 +105,9 @@ KERNEL(convolution_gpu_winograd_2x3_s1_fused)
     UNIT_TYPE_4 M6 = (UNIT_TYPE_4)(UNIT_VAL_ZERO, UNIT_VAL_ZERO, UNIT_VAL_ZERO, UNIT_VAL_ZERO);
 
 #if INPUT0_LAYOUT_BYXF
-    uint adr = gn*HWC + ((uint)y)*WC + ((uint)x)*INPUT0_FEATURE_NUM;
+    // Signed: adr is negative for the top padding rows (y < 0). As uint it would wrap around, and I + adr would
+    // point 2^32 elements past the input with 64-bit (stateless) addressing.
+    int adr = (int)(gn*HWC) + y*(int)WC + x*(int)INPUT0_FEATURE_NUM;
     const __global UNIT_TYPE_4 *I_load = ((const __global UNIT_TYPE_4*)&(I[adr]));
 #else
 	const __global UNIT_TYPE *I_load = (const __global UNIT_TYPE*)&I[gn*HWC + ((uint)y)*W + ((uint)x)];
