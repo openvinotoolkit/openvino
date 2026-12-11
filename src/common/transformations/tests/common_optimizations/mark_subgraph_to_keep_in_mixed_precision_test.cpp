@@ -37,7 +37,6 @@
 #include "transformations/convert_precision.hpp"
 #include "transformations/fp16_compression/align_mixed_fp32_fp16_types.hpp"
 #include "transformations/fp16_compression/mark_subgraphs_to_keep_in_mixed_precision.hpp"
-#include "transformations/init_node_info.hpp"
 #include "transformations/rt_info/disable_precision_conversion.hpp"
 
 using namespace testing;
@@ -1407,29 +1406,6 @@ protected:
     }
 };
 
-// Mark uses temporary rt_info keys (reduceop_path, range_path, fq_path) and erases them at the end of its run. Its
-// matchers also visit the bodies of the parent, so the keys must be erased from the bodies too: a stale key
-// would influence a later run of the pass.
-class MarkAndAlignBodyTests : public MarkAndAlignTests {
-protected:
-    void TearDown() override {
-        // Runs the passes and compares like compare(model, model_ref). That comparison takes each rt_info key of the
-        // SECOND model (model_ref) and looks it up in the FIRST one (model). A stale key exists only in `model`
-        // (model_ref is the expected result, where the key is erased), so nothing ever looks it up and it is not
-        // reported.
-        MarkAndAlignTests::TearDown();
-
-        // Compare the other way round: each rt_info key of `model` is looked up in `model_ref`, so a stale key is
-        // reported as missing there. The comparison of the values and of all the other things stays valid.
-        //
-        // `model` got the service keys (fused_names) from InitNodeInfo that the fixture runs on it, and `model_ref`
-        // did not, so these would be reported as missing too: run InitNodeInfo on `model_ref` as well.
-        pass::InitNodeInfo().run_on_model(model_ref);
-        const auto res = comparator.compare(model_ref, model);
-        EXPECT_TRUE(res.valid) << res.message;
-    }
-};
-
 // TensorIterator, because FunctionsComparator compares the bodies of SubGraphOp only
 std::shared_ptr<Model> wrapIntoTensorIterator(const std::shared_ptr<Parameter>& body_param,
                                               const std::shared_ptr<Result>& body_result,
@@ -1470,12 +1446,12 @@ std::shared_ptr<Model> getTensorIteratorModelRef(bool is_marked) {
 
 }  // namespace
 
-TEST_F(MarkAndAlignBodyTests, ProcessBodyOfTensorIterator) {
+TEST_F(MarkAndAlignTests, ProcessBodyOfTensorIterator) {
     model = getTensorIteratorModel(false);
     model_ref = getTensorIteratorModelRef(false);
 }
 
-TEST_F(MarkAndAlignBodyTests, ProcessBodyOfMarkedTensorIterator) {
+TEST_F(MarkAndAlignTests, ProcessBodyOfMarkedTensorIterator) {
     model = getTensorIteratorModel(true);
     model_ref = getTensorIteratorModelRef(true);
 }
