@@ -433,6 +433,10 @@ protected:
     // this is a set of dependencies in terms of memory, if execution of this primitive requires data from another one,
     // it should be added to this set
     std::vector<std::pair<primitive_inst*, int32_t>> _deps;
+    // indices into _deps of the dependencies that can change between executions, i.e. all but the constant `data` ones (weights)
+    std::vector<size_t> _runtime_dep_idx;
+    // the layouts of the constant dependencies in the impl params are verified once, with the first update_shape()
+    bool _const_deps_checked = false;
 
     // List of dependant shape_of primitives for shape_of subgraphs
     std::vector<primitive_inst*> _dependant_shape_of_insts;
