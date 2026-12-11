@@ -31,16 +31,23 @@ std::shared_ptr<ov::op::v0::Constant> empty_dyn() {
     return std::make_shared<ov::op::v0::Constant>(ov::element::dynamic, ov::Shape{0});
 }
 
+class ConvertFCToFCQuantizedLegacyTest : public TransformationTestsF {
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        manager.register_pass<ov::pass::ConvertFCToFCQuantizedLegacy>();
+    }
+};
+
 }  // namespace
 
-TEST_F(TransformationTestsF, ConvertFCToFCQuantizedLegacy_RealScales) {
+TEST_F(ConvertFCToFCQuantizedLegacyTest, RealScales) {
     {
         auto x = activations();
         auto fc = std::make_shared<ov::op::internal::FullyConnected>(x, weights(), empty_dyn(), ov::element::f32);
         auto scales = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, 5}, {0.5f});
         auto mul = std::make_shared<ov::op::v1::Multiply>(fc, scales);
         model = std::make_shared<ov::Model>(ov::OutputVector{mul}, ov::ParameterVector{x});
-        manager.register_pass<ov::pass::ConvertFCToFCQuantizedLegacy>();
     }
     {
         auto x = activations();
@@ -56,7 +63,7 @@ TEST_F(TransformationTestsF, ConvertFCToFCQuantizedLegacy_RealScales) {
 }
 
 // A Multiply by a non-real constant is not a dequantization, so the pass must leave it alone.
-TEST_F(TransformationTestsF, ConvertFCToFCQuantizedLegacy_IntegralScalesNotConverted) {
+TEST_F(ConvertFCToFCQuantizedLegacyTest, IntegralScalesNotConverted) {
     auto x = activations();
     // With no output_type override the FullyConnected emits its activation type (u8), so a plain
     // Multiply after it takes a u8 constant.
@@ -64,5 +71,4 @@ TEST_F(TransformationTestsF, ConvertFCToFCQuantizedLegacy_IntegralScalesNotConve
     auto scales = ov::op::v0::Constant::create(ov::element::u8, ov::Shape{1, 5}, {2});
     auto mul = std::make_shared<ov::op::v1::Multiply>(fc, scales);
     model = std::make_shared<ov::Model>(ov::OutputVector{mul}, ov::ParameterVector{x});
-    manager.register_pass<ov::pass::ConvertFCToFCQuantizedLegacy>();
 }
