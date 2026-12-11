@@ -42,7 +42,6 @@
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/op/util/broadcast_base.hpp"
-#include "openvino/op/util/multi_subgraph_base.hpp"
 #include "openvino/op/util/pad_base.hpp"
 #include "openvino/op/util/precision_sensitive_attribute.hpp"
 #include "openvino/op/variadic_split.hpp"
@@ -465,11 +464,8 @@ bool MarkSugraphsToKeepInMixedPrecision::run_on_model(const shared_ptr<ov::Model
     RUN_ON_MODEL_SCOPE(MarkSugraphsToKeepInMixedPrecision);
 
     for (const auto& node : m->get_ordered_ops()) {
-        const auto sub_graph_node = as_type_ptr<op::util::MultiSubGraphOp>(node);
-        if (sub_graph_node && !is_conversion_disabled(node, element::f32, element::f16)) {
-            for (size_t i = 0; i < sub_graph_node->get_internal_subgraphs_size(); ++i) {
-                run_on_model(sub_graph_node->get_function(static_cast<int>(i)));
-            }
+        if (!is_conversion_disabled(node, element::f32, element::f16)) {
+            op::util::process_subgraph(*this, node);
         }
     }
 
