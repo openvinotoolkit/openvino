@@ -217,13 +217,8 @@ bool ZeroDevice::isLost() const {
 
 ze_device_graph_properties_t ZeroDevice::getCompilerProperties() {
     std::lock_guard<std::mutex> lock(_mutex);
-    initCompilerPropertiesLocked();
-    return _compiler_properties.value();
-}
-
-void ZeroDevice::initCompilerPropertiesLocked() {
     if (_compiler_properties.has_value()) {
-        return;
+        return _compiler_properties.value();
     }
 
     // Keep optional disengaged unless driver query succeeds.
@@ -234,12 +229,7 @@ void ZeroDevice::initCompilerPropertiesLocked() {
         _driver->getGraphDdiTable().pfnDeviceGetGraphProperties(_device_handle, &compiler_properties));
 
     _compiler_properties = compiler_properties;
-}
-
-uint32_t ZeroDevice::getCompilerVersion() {
-    std::lock_guard<std::mutex> lock(_mutex);
-    initCompilerPropertiesLocked();
-    return ZE_MAKE_VERSION(_compiler_properties->compilerVersion.major, _compiler_properties->compilerVersion.minor);
+    return compiler_properties;
 }
 
 }  // namespace intel_npu

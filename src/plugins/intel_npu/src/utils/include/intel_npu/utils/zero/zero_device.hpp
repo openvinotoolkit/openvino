@@ -72,11 +72,8 @@ public:
     bool isLost() const;
 
     ze_device_graph_properties_t getCompilerProperties();
-    uint32_t getCompilerVersion();
 
 private:
-    void initCompilerPropertiesLocked();
-
     std::shared_ptr<ZeroDriver> _driver;
     ze_device_handle_t _device_handle = nullptr;
 

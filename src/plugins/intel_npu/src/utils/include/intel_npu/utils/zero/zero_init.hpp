@@ -117,10 +117,6 @@ public:
         return _device->getCompilerProperties();
     }
 
-    inline uint32_t getCompilerVersion() {
-        return _device->getCompilerVersion();
-    }
-
     inline uint64_t getAllocMemSize() const {
         return _context->getAllocMemSize();
     }
