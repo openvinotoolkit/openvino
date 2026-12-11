@@ -696,8 +696,8 @@ TEST(CompiledModelOrcImportValidationTest, SpatialFunctionSurvivesExportImport) 
     constexpr std::size_t num_inputs = 2u;
     auto [plugin, core] = make_import_plugin(num_inputs);
     auto compiled = make_compiled_model_with_input_link({0u, 0u}, num_inputs, plugin);
-    compiled->m_dev_list = {"CPU"};
-    compiled->m_cfg.update({{"NPUW_DEVICES", "CPU"}});
+    compiled->m_dev_list = {"NPU"};
+    compiled->m_cfg.update({{"NPUW_DEVICES", "NPU"}});
     add_fake_submodel(compiled, num_inputs);
     auto& body = compiled->m_compiled_submodels.back();
     body.replaced_by = 0u;
@@ -783,8 +783,8 @@ std::pair<std::shared_ptr<TestPlugin>, std::shared_ptr<TestCore>> make_block_kv_
 TEST(CompiledModelOrcImportValidationTest, BlockKvHfaLogicalInputsSurviveExportImport) {
     auto [plugin, core] = make_block_kv_hfa_import_plugin();
     auto compiled = make_block_kv_hfa_model(plugin);
-    compiled->m_dev_list = {"CPU"};
-    compiled->m_cfg.update({{"NPUW_DEVICES", "CPU"}});
+    compiled->m_dev_list = {"NPU"};
+    compiled->m_cfg.update({{"NPUW_DEVICES", "NPU"}});
 
     std::stringstream blob;
     compiled->export_model(blob);
@@ -887,8 +887,8 @@ TEST(CompiledModelOrcImportValidationTest, ImportRejectsBlockKvHfaClosureBeyondT
         SCOPED_TRACE(submodel_idx);
         auto [plugin, core] = make_block_kv_hfa_import_plugin();
         auto compiled = make_block_kv_hfa_model(plugin);
-        compiled->m_dev_list = {"CPU"};
-        compiled->m_cfg.update({{"NPUW_DEVICES", "CPU"}});
+        compiled->m_dev_list = {"NPU"};
+        compiled->m_cfg.update({{"NPUW_DEVICES", "NPU"}});
         compiled->m_compiled_submodels.front().forced_to_fcall = true;
         auto& desc = compiled->m_compiled_submodels[submodel_idx];
         desc.param_base = hfa_tile_inputs - 1u;
