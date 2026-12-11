@@ -46,6 +46,9 @@
 // trips a hidden-visibility warning/error on some compilers (e.g. RISC-V GCC) when its enclosing
 // class has no linkage.
 
+// Upper bound for every gate wait, so a regression fails the test instead of hanging the CI job.
+constexpr std::chrono::seconds kGateWaitTimeout{60};
+
 // Shared control block between a test and the ControllableOp instance(s) in its compiled model.
 struct ControllableOpState {
     std::mutex mutex;
@@ -64,10 +67,11 @@ struct ControllableOpState {
     // MXCSR (FTZ/DAZ) of the executing thread inside evaluate() (x86 only).
     std::atomic<unsigned int> mxcsr_during_evaluate{0};
 
-    // Blocks the calling (test) thread until some evaluate() call has started.
-    void wait_until_entered() {
+    // Blocks the calling (test) thread until some evaluate() call has started; false if that never happens
+    // within kGateWaitTimeout.
+    [[nodiscard]] bool wait_until_entered() {
         std::unique_lock<std::mutex> lock(mutex);
-        cv.wait(lock, [&] {
+        return cv.wait_for(lock, kGateWaitTimeout, [&] {
             return entered.load();
         });
     }
@@ -144,10 +148,14 @@ public:
         m_state->cv.notify_all();
         {
             std::unique_lock<std::mutex> lock(m_state->mutex);
-            m_state->cv.wait(lock, [&] {
-                const auto gated = m_state->gated_thread_id.load();
-                return m_state->released.load() || (gated != std::thread::id{} && gated != std::this_thread::get_id());
-            });
+            // Throw on expiry so the failure surfaces through infer() instead of blocking the test's join.
+            if (!m_state->cv.wait_for(lock, kGateWaitTimeout, [&] {
+                    const auto gated = m_state->gated_thread_id.load();
+                    return m_state->released.load() ||
+                           (gated != std::thread::id{} && gated != std::this_thread::get_id());
+                })) {
+                throw std::runtime_error("ControllableOp: gate was not released within the timeout");
+            }
         }
         if (m_state->should_throw.load()) {
             throw std::runtime_error("ControllableOp: controlled evaluate failure");
@@ -579,7 +587,7 @@ TEST(AsyncInferRequestRaceConditionTest, smoke_ObservesBusyStateWhileCallerThrea
 
     // Wait until the in-flight infer() has genuinely entered the (blocked) computation, so the
     // request is truly busy, not just "about to start".
-    ctx.state->wait_until_entered();
+    ASSERT_TRUE(ctx.state->wait_until_entered()) << "in-flight inference never reached evaluate()";
 
     ASSERT_THROW(ctx.infer_request.infer(), ov::Busy);
 
@@ -597,7 +605,7 @@ TEST(AsyncInferRequestCancelTest, smoke_CancelDuringCallerThreadSyncInferRaisesC
         ctx.infer_request.infer();
     });
 
-    ctx.state->wait_until_entered();
+    ASSERT_TRUE(ctx.state->wait_until_entered()) << "in-flight inference never reached evaluate()";
     ctx.infer_request.cancel();
     ctx.state->release();
 
@@ -658,7 +666,7 @@ TEST(AsyncInferRequestProfilingTest, smoke_ProfilingReadsGraphSlotUsedByCallerTh
         }
     } release_guard{state};
     state->gated_thread_id = a_thread_id_future.get();
-    state->wait_until_entered();
+    ASSERT_TRUE(state->wait_until_entered()) << "in-flight inference never reached evaluate()";
 
     // Keep B's node start strictly after A's at microsecond resolution.
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
