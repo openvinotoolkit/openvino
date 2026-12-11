@@ -245,7 +245,7 @@ static void regclass_graph_PostProcessSteps(py::module m) {
         py::arg("value"),
         R"(
             Subtracts single float value from each element in output tensor.
-            Output tensor must have ov.Type.f32 data type.
+            Output tensor at this step must have a floating-point element type.
 
             :param value: Value to subtract.
             :type value: float
@@ -261,7 +261,7 @@ static void regclass_graph_PostProcessSteps(py::module m) {
         py::arg("values"),
         R"(
             Subtracts a given single float value from each element in a given channel from output tensor.
-            Output tensor must have ov.Type.f32 data type.
+            Output tensor at this step must have a floating-point element type.
 
             :param values: Values to subtract.
             :type values: list[float]
@@ -277,7 +277,7 @@ static void regclass_graph_PostProcessSteps(py::module m) {
         py::arg("value"),
         R"(
             Divides each element in output tensor by specified constant float value.
-            Output tensor must have ov.Type.f32 data type.
+            Output tensor at this step must have a floating-point element type.
 
             :param value: Value used in division.
             :type value: float
@@ -293,7 +293,7 @@ static void regclass_graph_PostProcessSteps(py::module m) {
         py::arg("values"),
         R"(
             Divides each element in a given channel from output tensor by a given single float value.
-            Output tensor must have ov.Type.f32 data type.
+            Output tensor at this step must have a floating-point element type.
 
             :param values: Values which are used in division.
             :type values: list[float]
