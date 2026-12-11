@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include <cmath>
+#include <limits>
+
 #include "custom/single_layer_tests/classes/activation.hpp"
 #include "utils/cpu_test_utils.hpp"
 #include "utils/filter_cpu_info.hpp"
@@ -128,6 +131,51 @@ INSTANTIATE_TEST_SUITE_P(smoke_ClampNan_CPU, ClampNanLayerCPUTest,
         ::testing::ValuesIn(filterCPUSpecificParams(cpuParams3D())),
         ::testing::Values(false)),
     ClampNanLayerCPUTest::getTestCaseName);
+
+/* ============= Exp with NaN and inf ============= */
+// exp(NaN) must stay NaN, exp(+inf) is +inf and exp(-inf) is 0
+class ExpNanLayerCPUTest : public ActivationLayerCPUTest {
+protected:
+    void generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) override {
+        ActivationLayerCPUTest::generate_inputs(targetInputStaticShapes);
+        auto* data = inputs.begin()->second.data<float>();
+        data[0] = std::numeric_limits<float>::quiet_NaN();
+        data[1] = -std::numeric_limits<float>::quiet_NaN();
+        data[2] = std::numeric_limits<float>::infinity();
+        data[3] = -std::numeric_limits<float>::infinity();
+    }
+
+    // The generic comparison skips elements that are NaN or infinite in both results,
+    // so the special values are checked exactly.
+    void compare(const std::vector<ov::Tensor>& expected, const std::vector<ov::Tensor>& actual) override {
+        ActivationLayerCPUTest::compare(expected, actual);
+        const auto* out = actual[0].data<const float>();
+        EXPECT_TRUE(std::isnan(out[0])) << "exp(NaN) is " << out[0];
+        EXPECT_TRUE(std::isnan(out[1])) << "exp(-NaN) is " << out[1];
+        EXPECT_EQ(out[2], std::numeric_limits<float>::infinity());
+        EXPECT_EQ(out[3], 0.0f);
+    }
+};
+
+TEST_P(ExpNanLayerCPUTest, CompareWithRefs) {
+    run();
+    if (std::get<7>(GetParam())) {
+        CheckNumberOfNodesWithType(compiledModel, "Subgraph", 1);
+    }
+    CheckPluginRelatedResults(compiledModel, "Eltwise");
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke_ExpNan_CPU, ExpNanLayerCPUTest,
+    ::testing::Combine(
+        ::testing::ValuesIn(static_shapes_to_test_representation(basic3D())),
+        ::testing::Values(activationShapes()),
+        ::testing::Values(std::make_pair(Exp, std::vector<float>{})),
+        ::testing::Values(ov::element::f32),
+        ::testing::Values(ov::element::f32),
+        ::testing::Values(ov::element::f32),
+        ::testing::ValuesIn(filterCPUSpecificParams(cpuParams3D())),
+        ::testing::Values(false, true)),
+    ExpNanLayerCPUTest::getTestCaseName);
 
 }  // namespace
 }  // namespace Activation
