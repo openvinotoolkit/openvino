@@ -70,10 +70,6 @@ RemoteContextImpl::RemoteContextImpl(const std::string& device_name, std::vector
 }
 
 RemoteContextImpl::RemoteContextImpl(const std::map<std::string, RemoteContextImpl::Ptr>& known_contexts, const AnyMap& params) {
-#ifdef OV_GPU_WITH_SYCL_RT
-    // TODO: enable shared RemoteContext for SYCL_RT once SYCL interop is wired up.
-    OPENVINO_THROW("[GPU] Shared RemoteContext is not supported with SYCL runtime yet");
-#endif
     gpu_handle_param context_id = nullptr;
     int ctx_device_id = 0;
     int target_tile_id = -1;
@@ -81,6 +77,11 @@ RemoteContextImpl::RemoteContextImpl(const std::map<std::string, RemoteContextIm
 
     if (!params.empty()) {
         auto ctx_type = extract_object(params, ov::intel_gpu::context_type);
+#ifdef OV_GPU_WITH_SYCL_RT
+        // The SYCL engine can only run on a SYCL context, so OpenCL, VA and Level Zero handles can't be shared with it.
+        OPENVINO_ASSERT(ctx_type == ov::intel_gpu::ContextType::SYCL,
+                        "[GPU] Only ContextType::SYCL can be shared with the SYCL runtime, but ", ctx_type, " is specified");
+#endif
 
         if (ctx_type == ov::intel_gpu::ContextType::OCL) {
             context_id = extract_object(params, ov::intel_gpu::ocl_context);
@@ -98,6 +99,21 @@ RemoteContextImpl::RemoteContextImpl(const std::map<std::string, RemoteContextIm
             OPENVINO_ASSERT(m_va_display != nullptr, "[GPU] Can't create shared VA/DX context as user handle is nullptr! Params:\n", params);
         } else if (ctx_type == ov::intel_gpu::ContextType::ZE) {
             OPENVINO_THROW("Level Zero interoperability is not supported");
+        } else if (ctx_type == ov::intel_gpu::ContextType::SYCL) {
+#ifndef OV_GPU_WITH_SYCL_RT
+            OPENVINO_THROW("[GPU] ContextType::SYCL can be shared only with the SYCL runtime");
+#endif
+            // For the SYCL context type ocl_context holds a sycl::context* and ocl_queue a sycl::queue*.
+            context_id = extract_object(params, ov::intel_gpu::ocl_context);
+            OPENVINO_ASSERT(context_id != nullptr, "[GPU] Can't create shared SYCL context as user handle is nullptr! Params:\n", params);
+
+            if (params.find(ov::intel_gpu::ocl_queue.name()) != params.end()) {
+                m_external_queue = extract_object(params, ov::intel_gpu::ocl_queue);
+            }
+
+            if (params.find(ov::intel_gpu::ocl_context_device_id.name()) != params.end()) {
+                ctx_device_id = extract_object(params, ov::intel_gpu::ocl_context_device_id);
+            }
         } else {
             OPENVINO_THROW("Invalid execution context type", ctx_type);
         }
@@ -109,10 +125,16 @@ RemoteContextImpl::RemoteContextImpl(const std::map<std::string, RemoteContextIm
 
     const auto initialize_devices = true;
 
+#ifdef OV_GPU_WITH_SYCL_RT
+    // The SYCL device detector creates sub-devices in SYCL contexts of their own, so a tile of the user context can't be selected.
+    OPENVINO_ASSERT(target_tile_id == -1, "[GPU] tile_id is not supported for a shared context with the SYCL runtime");
+    cldnn::device_query query(cldnn::engine_types::sycl, cldnn::runtime_types::sycl, context_id, nullptr, ctx_device_id, target_tile_id, initialize_devices);
+#else
     // Always use OCL for device query
     // Query will return devices compatible with default runtime
-    cldnn::device_query ocl_device_query(cldnn::engine_types::ocl, cldnn::runtime_types::ocl, context_id, m_va_display, ctx_device_id, target_tile_id, initialize_devices);
-    auto device_map = ocl_device_query.get_available_devices();
+    cldnn::device_query query(cldnn::engine_types::ocl, cldnn::runtime_types::ocl, context_id, m_va_display, ctx_device_id, target_tile_id, initialize_devices);
+#endif
+    auto device_map = query.get_available_devices();
     OPENVINO_ASSERT(device_map.size() == 1, "[GPU] Exactly one device expected in case of context sharing, but ", device_map.size(), " found");
 
     m_device = device_map.begin()->second;
@@ -151,6 +173,7 @@ void RemoteContextImpl::init_properties() {
         properties.insert(ov::intel_gpu::context_type(ov::intel_gpu::ContextType::SYCL));
         // The SYCL context handle is the one every allocation and command queue of the engine belong to.
         properties.insert(ov::intel_gpu::ocl_context(m_engine->get_user_context(cldnn::runtime_types::sycl)));
+        properties.insert(ov::intel_gpu::ocl_queue(m_external_queue));
         break;
     default:
         OPENVINO_THROW("[GPU] Unsupported shared context type ", m_type);

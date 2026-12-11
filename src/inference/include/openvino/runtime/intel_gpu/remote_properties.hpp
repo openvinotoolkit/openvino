@@ -105,7 +105,11 @@ static constexpr Property<int> ocl_context_device_id{"OCL_CONTEXT_DEVICE_ID"};
 static constexpr Property<int> tile_id{"TILE_ID"};
 
 /**
- * @brief This key identifies OpenCL queue handle in a shared context
+ * @brief This key identifies the queue handle in a shared context. Despite its name, the type of the handle
+ * depends on context_type:
+ * - OCL: cl_command_queue
+ * - SYCL: pointer to a sycl::queue object (sycl::queue*). The queue must belong to the shared sycl::context and to
+ *   the device selected from it, and the object must stay alive while the remote context is used.
  * @ingroup ov_runtime_ocl_gpu_cpp_api
  */
 static constexpr Property<gpu_handle_param> ocl_queue{"OCL_QUEUE"};

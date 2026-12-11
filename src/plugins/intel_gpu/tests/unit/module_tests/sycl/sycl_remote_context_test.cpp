@@ -17,8 +17,11 @@
 #include "openvino/runtime/make_tensor.hpp"
 #include "runtime/sycl/sycl_engine.hpp"
 
+#include <functional>
+#include <map>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -182,6 +185,156 @@ TEST(sycl_remote_tensor, host_roundtrip_copy) {
         const std::vector<float> actual(dst_data, dst_data + ov::shape_size(shape));
         EXPECT_EQ(expected, actual);
     }
+}
+
+// A SYCL context and an in-order queue created by the application, separate from the context of the plugin's
+// default RemoteContext, are shared with the plugin.
+class sycl_remote_shared_context : public ::testing::Test {
+protected:
+    void SetUp() override {
+        ctx = create_sycl_test_context();
+        default_context = std::make_shared<RemoteContextImpl>("GPU.0", std::vector<cldnn::device::ptr>{ctx.sycl_test_engine->get_device()});
+        known_contexts = {{"0", default_context}};
+
+        const auto& device = get_user_device();
+        user_context.emplace(device);
+        user_queue.emplace(*user_context, device, ::sycl::property::queue::in_order{});
+    }
+
+    const ::sycl::device& get_user_device() const {
+        return cldnn::downcast<const cldnn::sycl::sycl_engine>(*ctx.sycl_test_engine).get_sycl_device();
+    }
+
+    ov::AnyMap shared_context_params(::sycl::queue* queue = nullptr) {
+        ov::AnyMap params{ov::intel_gpu::context_type(ov::intel_gpu::ContextType::SYCL),
+                          ov::intel_gpu::ocl_context(static_cast<ov::intel_gpu::gpu_handle_param>(&*user_context))};
+        if (queue != nullptr) {
+            params.insert(ov::intel_gpu::ocl_queue(static_cast<ov::intel_gpu::gpu_handle_param>(queue)));
+        }
+        return params;
+    }
+
+    std::shared_ptr<RemoteContextImpl> create_shared_context(const ov::AnyMap& params) {
+        return std::make_shared<RemoteContextImpl>(known_contexts, params);
+    }
+
+    sycl_test_context ctx;
+    std::shared_ptr<RemoteContextImpl> default_context;
+    std::map<std::string, RemoteContextImpl::Ptr> known_contexts;
+    std::optional<::sycl::context> user_context;
+    std::optional<::sycl::queue> user_queue;
+};
+
+TEST_F(sycl_remote_shared_context, uses_user_context) {
+    auto shared = create_shared_context(shared_context_params());
+
+    const auto& engine = cldnn::downcast<const cldnn::sycl::sycl_engine>(shared->get_engine());
+    const auto& default_engine = cldnn::downcast<const cldnn::sycl::sycl_engine>(default_context->get_engine());
+    EXPECT_TRUE(engine.get_sycl_context() == *user_context);
+    EXPECT_FALSE(engine.get_sycl_context() == default_engine.get_sycl_context());
+
+    const auto& props = shared->get_property();
+    EXPECT_EQ(props.at(ov::intel_gpu::context_type.name()).as<ov::intel_gpu::ContextType>(), ov::intel_gpu::ContextType::SYCL);
+    auto* reported = static_cast<::sycl::context*>(props.at(ov::intel_gpu::ocl_context.name()).as<ov::intel_gpu::gpu_handle_param>());
+    ASSERT_NE(reported, nullptr);
+    EXPECT_TRUE(*reported == *user_context);
+
+    // The device of the user context is matched with the default context to get the device name.
+    EXPECT_EQ(shared->get_device_name(), "GPU.0");
+    EXPECT_EQ(shared->get_external_queue(), nullptr);
+}
+
+TEST_F(sycl_remote_shared_context, tensors_are_allocated_in_user_context) {
+    auto shared = create_shared_context(shared_context_params());
+    auto cases = get_supported_usm_tensor_cases(shared->get_engine());
+    if (cases.empty()) {
+        GTEST_SKIP() << "No supported SYCL USM allocation types";
+    }
+
+    for (const auto& c : cases) {
+        SCOPED_TRACE(static_cast<int>(c.tensor_type));
+        auto tensor = std::make_shared<RemoteTensorImpl>(shared, ov::Shape{4, 5}, ov::element::f32, c.tensor_type);
+        const auto mem_handle = tensor->get_properties().at(ov::intel_gpu::mem_handle.name()).as<ov::intel_gpu::gpu_handle_param>();
+        ASSERT_NE(mem_handle, nullptr);
+        EXPECT_EQ(::sycl::get_pointer_type(mem_handle, *user_context), c.sycl_alloc);
+    }
+}
+
+TEST_F(sycl_remote_shared_context, shares_user_usm_allocation) {
+    auto shared = create_shared_context(shared_context_params());
+    if (!shared->get_engine().use_unified_shared_memory()) {
+        GTEST_SKIP() << "USM is not supported on this device";
+    }
+
+    const ov::Shape shape{2, 3, 4};
+    const auto count = ov::shape_size(shape);
+    std::unique_ptr<float, std::function<void(float*)>> user_mem(::sycl::malloc_device<float>(count, *user_queue),
+                                                                 [this](float* ptr) {
+                                                                     ::sycl::free(ptr, *user_context);
+                                                                 });
+    ASSERT_NE(user_mem, nullptr);
+
+    auto host_src = ov::make_tensor(ov::element::f32, shape);
+    auto* src_data = static_cast<float*>(host_src->data());
+    std::iota(src_data, src_data + count, 1.0f);
+
+    {
+        // The plugin writes to the application's allocation through a tensor that wraps it.
+        const ov::AnyMap tensor_params{ov::intel_gpu::shared_mem_type(ov::intel_gpu::SharedMemType::USM_USER_BUFFER),
+                                       ov::intel_gpu::mem_handle(static_cast<ov::intel_gpu::gpu_handle_param>(user_mem.get()))};
+        ov::SoPtr<ov::IRemoteTensor> tensor;
+        OV_ASSERT_NO_THROW(tensor = shared->create_tensor(ov::element::f32, shape, tensor_params));
+        auto remote_tensor = std::dynamic_pointer_cast<RemoteTensorImpl>(tensor._ptr);
+        ASSERT_NE(remote_tensor, nullptr);
+        OV_ASSERT_NO_THROW(remote_tensor->copy_from(host_src, 0, 0, {}));
+    }
+
+    // The application reads the result back through its own queue.
+    std::vector<float> actual(count, -1.0f);
+    user_queue->memcpy(actual.data(), user_mem.get(), count * sizeof(float)).wait();
+
+    const std::vector<float> expected(src_data, src_data + count);
+    EXPECT_EQ(expected, actual);
+}
+
+TEST_F(sycl_remote_shared_context, uses_user_queue) {
+    auto shared = create_shared_context(shared_context_params(&*user_queue));
+    EXPECT_EQ(shared->get_external_queue(), static_cast<ov::intel_gpu::gpu_handle_param>(&*user_queue));
+    EXPECT_EQ(shared->get_property().at(ov::intel_gpu::ocl_queue.name()).as<ov::intel_gpu::gpu_handle_param>(),
+              static_cast<ov::intel_gpu::gpu_handle_param>(&*user_queue));
+
+    cldnn::stream::ptr stream;
+    OV_ASSERT_NO_THROW(stream = shared->get_engine().create_stream(::tests::get_test_default_config(shared->get_engine()),
+                                                                   shared->get_external_queue()));
+    ASSERT_NE(stream, nullptr);
+    EXPECT_EQ(stream->get_queue_type(), ov::intel_gpu::QueueTypes::in_order);
+}
+
+TEST_F(sycl_remote_shared_context, rejects_queue_of_another_context) {
+    ::sycl::context other_context(get_user_device());
+    ::sycl::queue other_queue(other_context, get_user_device(), ::sycl::property::queue::in_order{});
+
+    auto shared = create_shared_context(shared_context_params(&other_queue));
+    EXPECT_THROW(shared->get_engine().create_stream(::tests::get_test_default_config(shared->get_engine()), shared->get_external_queue()),
+                 ov::Exception);
+}
+
+TEST_F(sycl_remote_shared_context, rejects_invalid_params) {
+    const auto user_handle = static_cast<ov::intel_gpu::gpu_handle_param>(&*user_context);
+
+    // Missing or null context handle
+    EXPECT_THROW(create_shared_context({ov::intel_gpu::context_type(ov::intel_gpu::ContextType::SYCL)}), ov::Exception);
+    EXPECT_THROW(create_shared_context({ov::intel_gpu::context_type(ov::intel_gpu::ContextType::SYCL),
+                                        ov::intel_gpu::ocl_context(static_cast<ov::intel_gpu::gpu_handle_param>(nullptr))}),
+                 ov::Exception);
+    // Only a SYCL context can be shared with the SYCL runtime
+    EXPECT_THROW(create_shared_context({ov::intel_gpu::context_type(ov::intel_gpu::ContextType::OCL), ov::intel_gpu::ocl_context(user_handle)}),
+                 ov::Exception);
+    // A tile of the user context can't be selected
+    EXPECT_THROW(create_shared_context({ov::intel_gpu::context_type(ov::intel_gpu::ContextType::SYCL),
+                                        ov::intel_gpu::ocl_context(user_handle),
+                                        ov::intel_gpu::tile_id(0)}),
+                 ov::Exception);
 }
 
 #endif  // OV_GPU_WITH_SYCL_RT
