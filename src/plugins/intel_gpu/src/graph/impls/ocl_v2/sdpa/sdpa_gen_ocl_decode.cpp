@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <string>
 
@@ -594,6 +595,10 @@ Arguments SDPAOclDecodeGenerator::get_arguments_desc(const RuntimeParams& params
     args.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, 4});
     args.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, 5});
 
+    args.push_back({ArgumentDescriptor::Types::SCALAR, 0});
+    args.push_back({ArgumentDescriptor::Types::SCALAR, 1});
+    args.push_back({ArgumentDescriptor::Types::SCALAR, 2});
+
     return args;
 }
 
@@ -601,6 +606,8 @@ DispatchDataFunc SDPAOclDecodeGenerator::get_dispatch_data_func() const {
     return DispatchDataFunc{[](const RuntimeParams& params, KernelData& kd, ImplRuntimeParams* rt_params) {
         assert(!params.is_dynamic());
         auto& wgs = kd.params.workGroups;
+        auto& scalars = kd.params.scalars;
+        scalars.resize(3);
         const auto desc = params.typed_desc<paged_attention>();
         const auto* rtp = static_cast<const PagedAttentionRuntimeParams*>(rt_params);
 
@@ -618,6 +625,15 @@ DispatchDataFunc SDPAOclDecodeGenerator::get_dispatch_data_func() const {
         // (sequence, head group) share dim 1, which the kernel splits with % and / HEAD_GROUPS.
         wgs.local = {subgroup_size, sg_per_wg, 1};
         wgs.global = {subgroup_size, sg_per_wg * head_groups * total_tokens, rtp->num_of_partitions};
+
+        const auto& query_layout = params.input_layouts[PagedAttentionInputIdx::QUERY];
+        scalars[0].t = ScalarDescriptor::Types::INT32;
+        scalars[0].v.s32 = rtp->single_seq_past_len;
+        scalars[1].t = ScalarDescriptor::Types::UINT32;
+        scalars[1].v.u32 = static_cast<uint32_t>(query_layout.get_linear_offset());
+        scalars[2].t = ScalarDescriptor::Types::UINT32;
+        scalars[2].v.u32 = static_cast<uint32_t>(desc->heads_num * desc->k_head_size + query_layout.data_padding._lower_size[1] +
+                                               query_layout.data_padding._upper_size[1]);
     }};
 }
 

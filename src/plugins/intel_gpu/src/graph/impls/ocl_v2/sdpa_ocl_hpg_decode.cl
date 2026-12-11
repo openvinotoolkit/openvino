@@ -207,7 +207,10 @@ KERNEL(sdpa_ocl_decode)(
     __global OUTPUT_TYPE* output,
     __global SOFTMAX_ACCUMULATOR_TYPE* exp_sums,
     __global SOFTMAX_ACCUMULATOR_TYPE* max_logits,
-    __global OUTPUT_TYPE* tmp_out) {
+    __global OUTPUT_TYPE* tmp_out,
+    const int scalar_past_len,
+    const uint scalar_query_offset,
+    const uint scalar_query_stride) {
     const uint lane = get_sub_group_local_id();
     const uint sgid = get_sub_group_id();
 
@@ -216,7 +219,7 @@ KERNEL(sdpa_ocl_decode)(
     const uint partition_idx = get_group_id(2);
     const uint total_partitions_num = get_num_groups(2);
 
-    const uint seq_len = past_lens[seq_idx] + 1;
+    const uint seq_len = ((scalar_past_len >= 0) ? (uint)scalar_past_len : (uint)past_lens[seq_idx]) + 1;
     const uint total_blocks_num = CEIL_DIV(seq_len, PAGED_ATTENTION_BLOCK_SIZE);
 
     // Sliding-window block skip, exactly as sdpa_ocl_decode.cl / pa_sdpa_opt (the host counts partitions the same way).
@@ -248,8 +251,7 @@ KERNEL(sdpa_ocl_decode)(
     // ---- Q, scaled: lane l holds head dims (2l, 2l + 1) of every tile, the A operand's dword.
     H2_TYPE q_reg[Q_PER_WG][K_TILES];
     {
-        const uint q_row = INPUT0_OFFSET +
-                           seq_idx * (K_HEAD_SIZE * HEADS_NUM + INPUT0_PAD_BEFORE_FEATURE_NUM + INPUT0_PAD_AFTER_FEATURE_NUM);
+        const uint q_row = scalar_query_offset + seq_idx * scalar_query_stride;
 #ifdef SCALE_VAL
         const INPUT0_TYPE scale_val = TO_INPUT0_TYPE(SCALE_VAL);
 #else
