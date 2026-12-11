@@ -36,6 +36,23 @@
 using namespace ov::frontend::gguf;
 using ov_gguf_test::load_npy;
 
+TEST(GGUFDequant, ConversionPolicyDistinguishesWeightRoles) {
+    const std::string projection = "blk.0.ffn_down.weight";
+    const std::string embedding = "token_embd.weight";
+    const std::string output = "output.weight";
+    EXPECT_EQ(gguf_zero_point_type(projection, GGUF_TYPE_Q5_K, false), ov::element::u8);
+    EXPECT_EQ(gguf_zero_point_type(projection, GGUF_TYPE_Q5_K, true), ov::element::f16);
+    EXPECT_EQ(gguf_zero_point_type(embedding, GGUF_TYPE_Q5_K, false), ov::element::f16);
+    EXPECT_EQ(gguf_zero_point_type(output, GGUF_TYPE_Q5_K, false), ov::element::f16);
+    EXPECT_EQ(gguf_zero_point_type(output, GGUF_TYPE_Q2_0, true), ov::element::u8);
+    EXPECT_TRUE(needs_q8_0_c_requant(projection, GGUF_TYPE_Q5_K));
+    EXPECT_TRUE(needs_q8_0_c_requant(embedding, GGUF_TYPE_Q4_0));
+    EXPECT_FALSE(needs_q8_0_c_requant(projection, GGUF_TYPE_Q4_0));
+    EXPECT_FALSE(needs_q8_0_c_requant(output, GGUF_TYPE_Q8_1));
+    EXPECT_TRUE(same_weight_conversion_policy(embedding, output));
+    EXPECT_FALSE(same_weight_conversion_policy(projection, output));
+}
+
 TEST(GGUFDequant, ChannelwiseQ8ZeroRowRemainsZero) {
     const std::vector<float> row(32, 0.0f);
     std::vector<int8_t> weights(row.size(), 1);

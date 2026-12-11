@@ -6,6 +6,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <limits>
@@ -18,11 +19,59 @@
 #include "openvino/core/parallel.hpp"
 #include "openvino/core/type/element_iterator.hpp"
 #include "openvino/core/type/element_type_traits.hpp"
+#include "openvino/util/common_util.hpp"
 #include "transformations/utils/gguf_quants.hpp"
 
 namespace ov::frontend::gguf {
 
 using namespace std;
+
+namespace {
+
+// token_embd/output weights: requantized to Q8_0_C on the raw-byte path, and kept on a faithful
+// f16 zero-point on the extracted-tensor path.
+bool is_embedding_or_output(const std::string& name) {
+    return name.rfind("token_embd.weight", 0) == 0 || name.rfind("output.weight", 0) == 0;
+}
+
+// Keep fractional zero points for strict Q4_K / Q4_1 / Q5_K validation.
+bool fractional_zero_point_enabled() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("OV_GGUF_Q4_K_ZP_F16");
+        return env != nullptr && *env != '\0' && std::strcmp(env, "0") != 0;
+    }();
+    return enabled;
+}
+
+}  // namespace
+
+bool needs_q8_0_c_requant(const std::string& name, GgufTensorType qtype) {
+    return qtype != GGUF_TYPE_Q1_0 && qtype != GGUF_TYPE_Q3_K && qtype != GGUF_TYPE_Q8_1 &&
+           (is_embedding_or_output(name) || qtype == GGUF_TYPE_Q5_K);
+}
+
+bool native_q5_k_is_symmetric(const std::string& name) {
+    return !fractional_zero_point_enabled() && !is_embedding_or_output(name) && ov::util::ends_with(name, ".weight");
+}
+
+bool same_weight_conversion_policy(const std::string& lhs, const std::string& rhs) {
+    return is_embedding_or_output(lhs) == is_embedding_or_output(rhs);
+}
+
+element::Type gguf_zero_point_type(const std::string& name, GgufTensorType qtype) {
+    return gguf_zero_point_type(name, qtype, fractional_zero_point_enabled());
+}
+
+element::Type gguf_zero_point_type(const std::string& name, GgufTensorType qtype, bool fractional_zero_point) {
+    // Integer zero points enable compressed FullyConnected. Embedding and output weights
+    // keep the fractional zero point, and the Q2_0 zero point is exactly one.
+    if (qtype == GGUF_TYPE_Q2_0) {
+        return element::u8;
+    }
+    const bool requantized =
+        (qtype == GGUF_TYPE_Q4_K || qtype == GGUF_TYPE_Q4_1 || qtype == GGUF_TYPE_Q5_K) && !fractional_zero_point;
+    return requantized && !is_embedding_or_output(name) ? element::u8 : element::f16;
+}
 
 void notify_lossy_weight_approximation(LossyWeightApproximation kind) {
     static std::once_flag requant_once;

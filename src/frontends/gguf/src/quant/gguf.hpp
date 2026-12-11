@@ -61,11 +61,6 @@ using GGUFLoad = std::tuple<std::unordered_map<std::string, GGUFMetaData>,
                             GgufWeightTable,
                             std::vector<std::shared_ptr<ov::MappedMemory>>>;
 
-// Q3_K embedding tables keep centered i4 codes because plugins have no u3 Gather.
-inline bool q3_k_keeps_i4(const std::string& name) {
-    return name.find("token_embd") != std::string::npos;
-}
-
 struct WeightTensors;
 
 WeightTensors allocate_gguf_weight(const GgufWeight& source, const ov::Shape& shape);

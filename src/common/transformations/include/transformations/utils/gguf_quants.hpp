@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 
 #include "openvino/runtime/tensor.hpp"
 
@@ -56,6 +57,14 @@ enum class LossyWeightApproximation {
 };
 
 OPENVINO_API void notify_lossy_weight_approximation(LossyWeightApproximation kind);
+OPENVINO_API bool needs_q8_0_c_requant(const std::string& name, GgufTensorType qtype);
+OPENVINO_API bool native_q5_k_is_symmetric(const std::string& name);
+OPENVINO_API bool same_weight_conversion_policy(const std::string& lhs, const std::string& rhs);
+OPENVINO_API element::Type gguf_zero_point_type(const std::string& name, GgufTensorType qtype);
+OPENVINO_API element::Type gguf_zero_point_type(const std::string& name,
+                                               GgufTensorType qtype,
+                                               bool fractional_zero_point);
+
 OPENVINO_API void gguf_fill_sym(const GgufTensor& tensor, Tensor& weights, Tensor& scales);
 OPENVINO_API void gguf_fill_asym(const GgufTensor& tensor, Tensor& weights, Tensor& scales, Tensor& zp);
 OPENVINO_API void gguf_fill_mxfp4(const GgufTensor& tensor, Tensor& weights, Tensor& scales);
