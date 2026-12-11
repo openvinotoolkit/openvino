@@ -30,8 +30,7 @@ RUN apt-get update && \
         lcov \
         pigz \
         clang \
-        python3.14-dev \
-        python3.14-venv \
+        python3-full \
         libhdf5-dev \
         xvfb \
         libgtk-3-0 \
@@ -74,10 +73,12 @@ RUN wget https://github.com/intel/intel-graphics-compiler/releases/download/igc-
     dpkg -i *.deb && \
     rm -f *.deb
 
-RUN python3.14 -m venv venv
+# Create a virtual environment for the system Python as Python in Ubuntu 26 complains about installing
+# packages into the system Python
+RUN python3 -m venv venv
 ENV PATH="/venv/bin:$PATH"
 
 ENV PIP_VERSION="24.0"
 RUN python3 -m pip install --no-cache-dir --upgrade pip==${PIP_VERSION}
 
-ENV PIP_INSTALL_PATH=/venv/lib/python3.14/site-packages
+ENV PIP_INSTALL_PATH=/venv/lib/python3/site-packages

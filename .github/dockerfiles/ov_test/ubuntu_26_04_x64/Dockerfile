@@ -33,8 +33,7 @@ RUN apt-get update && \
         # Samples
         clang \
         # Python
-        python3.14-dev \
-        python3.14-venv \
+        python3-full \
         libhdf5-dev \
         # JS API
         xvfb \
@@ -58,12 +57,13 @@ RUN chmod +x /install_openvino_dependencies.sh && \
     /install_openvino_dependencies.sh && \
     rm -rf /var/lib/apt/lists/*
 
-# Use Python 3.14 as default
-RUN python3.14 -m venv venv
+# Create a virtual environment for the system Python as Python in Ubuntu 26 complains about installing
+# packages into the system Python
+RUN python3 -m venv venv
 ENV PATH="/venv/bin:$PATH"
 
 # Setup pip
 ENV PIP_VERSION="24.0"
 RUN python3 -m pip install --no-cache-dir --upgrade pip==${PIP_VERSION}
 
-ENV PIP_INSTALL_PATH=/venv/lib/python3.14/site-packages
+ENV PIP_INSTALL_PATH=/venv/lib/python3/site-packages
