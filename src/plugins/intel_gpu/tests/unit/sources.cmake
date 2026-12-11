@@ -559,6 +559,7 @@ list(APPEND GPU_UNIT_TESTS_SRCS ${GPU_UNIT_TESTS_TRANSFORMATIONS_SRCS})
 # oneDNN-specific tests - only compiled when oneDNN is enabled for the GPU plugin.
 set(GPU_UNIT_TESTS_ONEDNN_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/dynamic_execution/conv_dynamic_batch_per_node_byxf_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/dynamic_execution/static_impls_ahead_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/onednn/profiling_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/onednn/utils_test.cpp
 )
@@ -595,6 +596,7 @@ set(GPU_UNIT_TESTS_ZE_RT_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/ze/ze_device_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/ze/ze_engine_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/ze/ze_events_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/module_tests/ze/ze_ocl_interop_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/ze/ze_image_memory_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/ze/ze_resource_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/ze/ze_usm_memory_test.cpp

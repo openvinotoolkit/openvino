@@ -2,16 +2,22 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "zero_init_mock.hpp"
+#include "intel_npu/utils/zero/zero_driver.hpp"
 
 #include <ze_command_queue_npu_ext.h>
 #include <ze_context_npu_ext.h>
 #include <ze_driver_npu_ext.h>
 #include <ze_graph_ext.h>
 
+#include <regex>
+
 #include "intel_npu/utils/zero/zero_utils.hpp"
 
 namespace {
+
+#ifdef _WIN32
+constexpr uint32_t WIN_DRIVER_NO_MCL_SUPPORT = 2688;
+#endif
 
 constexpr ze_driver_uuid_t uuid = ze_intel_npu_driver_uuid;
 
@@ -32,10 +38,10 @@ void saveSupportedExtension(std::map<std::string, uint32_t, std::less<>>& suppor
 
 namespace intel_npu {
 
-void ZeroInitStructsMock::initNpuDriver(const ze_api_version_t zeApiVersion) {
+void ZeroDriver::initNpuDriver(const ze_api_version_t zeApiVersion) {
     auto setNpuDriver = [&](uint32_t drivers_count, std::vector<ze_driver_handle_t> all_drivers) {
         _driver_properties.stype = ZE_STRUCTURE_TYPE_DRIVER_PROPERTIES;
-        _log.debug("ZeroInitStructsHolder::initNpuDriver - get NPU driver");
+        _log.debug("initNpuDriver - get NPU driver");
         for (uint32_t i = 0; i < drivers_count; ++i) {
             zeDriverGetProperties(all_drivers[i], &_driver_properties);
             if (memcmp(&_driver_properties.uuid, &uuid, sizeof(uuid)) == 0) {
@@ -48,8 +54,16 @@ void ZeroInitStructsMock::initNpuDriver(const ze_api_version_t zeApiVersion) {
         }
     };
 
+    bool get_loader_version = false;
+
     auto fallbackToZeDriverGet = [&]() {
-        _log.debug("ZeroInitStructsHolder::initNpuDriver - zeInitDrivers not supported, fallback to zeDriverGet");
+        _log.debug("initNpuDriver - zeInitDrivers not supported, fallback to zeDriverGet");
+
+        if (get_loader_version) {
+            // With a newer Loader but an older Driver where zeInitDriver is not supported, we still need to call zeInit
+            _log.debug("initNpuDriver - performing zeInit on NPU only");
+            THROW_ON_FAIL_FOR_LEVELZERO("zeInit", zeInit(ZE_INIT_FLAG_VPU_ONLY));
+        }
 
         uint32_t drivers_count = 0;
         THROW_ON_FAIL_FOR_LEVELZERO("zeDriverGet", zeDriverGet(&drivers_count, nullptr));
@@ -62,9 +76,8 @@ void ZeroInitStructsMock::initNpuDriver(const ze_api_version_t zeApiVersion) {
     };
 
     zel_version_t loader_version = {};
-    bool get_loader_version = false;
     try {
-        _log.debug("ZeroInitStructsHolder::initNpuDriver - performing zelGetLoaderVersion");
+        _log.debug("initNpuDriver - performing zelGetLoaderVersion");
         zel_component_version_t version;
         auto result = zelGetLoaderVersion(&version);
         if (result == ZE_RESULT_SUCCESS) {
@@ -76,7 +89,7 @@ void ZeroInitStructsMock::initNpuDriver(const ze_api_version_t zeApiVersion) {
     }
 
     if (!get_loader_version) {
-        _log.debug("ZeroInitStructsHolder::initNpuDriver - performing zeInit on NPU only");
+        _log.debug("initNpuDriver - performing zeInit on NPU only");
         THROW_ON_FAIL_FOR_LEVELZERO("zeInit", zeInit(ZE_INIT_FLAG_VPU_ONLY));
         size_t num_components;
         auto result = zelLoaderGetVersions(&num_components, nullptr);
@@ -94,7 +107,7 @@ void ZeroInitStructsMock::initNpuDriver(const ze_api_version_t zeApiVersion) {
         }
     }
 
-    _log.debug("ZeroInitStructsHolder::initNpuDriver - ze_loader.dll version: %d.%d.%d",
+    _log.debug("initNpuDriver - ze_loader.dll version: %d.%d.%d",
                loader_version.major,
                loader_version.minor,
                loader_version.patch);
@@ -130,36 +143,28 @@ void ZeroInitStructsMock::initNpuDriver(const ze_api_version_t zeApiVersion) {
     fallbackToZeDriverGet();
 }
 
-ZeroInitStructsMock::ZeroInitStructsMock(uint32_t zeDriverNpuExtVersion,
-                                         uint32_t zeGraphNpuExtVersion,
-                                         uint32_t zeCommandQueueNpuExtVersion,
-                                         uint32_t zeProfilingNpuExtVersion,
-                                         uint32_t zeContextNpuExtVersion,
-                                         uint32_t zeMutableCommandListExtVersion,
-                                         uint32_t zeExternalMemMapSysMemExtVersion,
-                                         uint32_t zeCommandQueueSetPriorityExtVersion,
-                                         ze_api_version_t zeApiVersion)
+ZeroDriver::ZeroDriver(const ZeroTargetVersions& targets)
     : _zero_api(ZeroApi::get_instance()),
-      _log("NPUZeroInitStructsHolder", Logger::global().level()) {
-    _log.debug("ZeroInitStructsHolder - initialize NPU Driver");
-    initNpuDriver(zeApiVersion);
+      _log("NPUZeroDriver", Logger::global().level()) {
+    _log.debug("Initialize NPU Driver");
+    initNpuDriver(targets.zeApiVersion);
 
     // Check L0 API version
     THROW_ON_FAIL_FOR_LEVELZERO("zeDriverGetApiVersion", zeDriverGetApiVersion(_driver_handle, &_ze_drv_api_version));
 
-    if (ZE_MAJOR_VERSION(zeApiVersion) != ZE_MAJOR_VERSION(_ze_drv_api_version)) {
+    if (ZE_MAJOR_VERSION(targets.zeApiVersion) != ZE_MAJOR_VERSION(_ze_drv_api_version)) {
         OPENVINO_THROW("Incompatibility between NPU plugin and driver! ",
                        "Plugin L0 API major version = ",
-                       ZE_MAJOR_VERSION(zeApiVersion),
+                       ZE_MAJOR_VERSION(targets.zeApiVersion),
                        ", ",
                        "Driver L0 API major version = ",
                        ZE_MAJOR_VERSION(_ze_drv_api_version));
     }
-    if (ZE_MINOR_VERSION(zeApiVersion) != ZE_MINOR_VERSION(_ze_drv_api_version)) {
-        _log.warning("Some features might not be available! "
-                     "Plugin L0 API minor version = %d, Driver L0 API minor version = %d",
-                     ZE_MINOR_VERSION(zeApiVersion),
-                     ZE_MINOR_VERSION(_ze_drv_api_version));
+    if (ZE_MINOR_VERSION(targets.zeApiVersion) != ZE_MINOR_VERSION(_ze_drv_api_version)) {
+        _log.info("Some features might not be available! "
+                  "Plugin L0 API minor version = %d, Driver L0 API minor version = %d",
+                  ZE_MINOR_VERSION(targets.zeApiVersion),
+                  ZE_MINOR_VERSION(_ze_drv_api_version));
     }
 
     uint32_t count = 0;
@@ -175,8 +180,11 @@ ZeroInitStructsMock::ZeroInitStructsMock(uint32_t zeDriverNpuExtVersion,
     std::string driver_ext_name;
     uint32_t driver_ext_version = 0;
     std::tie(driver_ext_version, driver_ext_name) =
-        queryDriverExtensionVersion(ZE_DRIVER_NPU_EXT_NAME, zeDriverNpuExtVersion, extProps, count);
-    saveSupportedExtension(_supported_extensions, ZE_DRIVER_NPU_EXT_NAME, driver_ext_version, zeDriverNpuExtVersion);
+        queryDriverExtensionVersion(ZE_DRIVER_NPU_EXT_NAME, targets.driverNpuExtVersion, extProps, count);
+    saveSupportedExtension(_supported_extensions,
+                           ZE_DRIVER_NPU_EXT_NAME,
+                           driver_ext_version,
+                           targets.driverNpuExtVersion);
 
     _log.debug("NPU driver ext version %d.%d",
                ZE_MAJOR_VERSION(driver_ext_version),
@@ -197,7 +205,27 @@ ZeroInitStructsMock::ZeroInitStructsMock(uint32_t zeDriverNpuExtVersion,
     // Query npu graph extension version
     std::string graph_ext_name;
     uint32_t graph_ext_version = 0;
-    uint32_t target_graph_ext_version = zeGraphNpuExtVersion;
+    uint32_t target_graph_ext_version = targets.graphNpuExtVersion;
+
+#if defined(NPU_PLUGIN_DEVELOPER_BUILD)
+    const char* extVersion = std::getenv("NPU_ZE_GRAPH_EXT_VERSION");
+    if (extVersion) {
+        std::string extVersionString(extVersion);
+        std::regex extVersionRegex(R"(^(\d+)\.(\d+)$)");
+        std::smatch match;
+
+        if (std::regex_match(extVersionString, match, extVersionRegex)) {
+            int major = std::stoi(match[1].str());
+            int minor = std::stoi(match[2].str());
+            _log.debug("Try to find graph ext version: %d.%d instead of %d.%d.",
+                       major,
+                       minor,
+                       ZE_MAJOR_VERSION(target_graph_ext_version),
+                       ZE_MINOR_VERSION(target_graph_ext_version));
+            target_graph_ext_version = ZE_MAKE_VERSION(major, minor);
+        }
+    }
+#endif
 
     _log.debug("Try to find graph ext version: %d.%d",
                ZE_MAJOR_VERSION(target_graph_ext_version),
@@ -236,11 +264,11 @@ ZeroInitStructsMock::ZeroInitStructsMock(uint32_t zeDriverNpuExtVersion,
     std::string command_queue_ext_name;
     uint32_t command_queue_ext_version = 0;
     std::tie(command_queue_ext_version, command_queue_ext_name) =
-        queryDriverExtensionVersion(ZE_COMMAND_QUEUE_NPU_EXT_NAME, zeCommandQueueNpuExtVersion, extProps, count);
+        queryDriverExtensionVersion(ZE_COMMAND_QUEUE_NPU_EXT_NAME, targets.commandQueueNpuExtVersion, extProps, count);
     saveSupportedExtension(_supported_extensions,
                            ZE_COMMAND_QUEUE_NPU_EXT_NAME,
                            command_queue_ext_version,
-                           zeCommandQueueNpuExtVersion);
+                           targets.commandQueueNpuExtVersion);
 
     _log.debug("NPU command queue version %d.%d",
                ZE_MAJOR_VERSION(command_queue_ext_version),
@@ -260,12 +288,22 @@ ZeroInitStructsMock::ZeroInitStructsMock(uint32_t zeDriverNpuExtVersion,
 
     // Query the mutable command list version
     uint32_t mutable_command_list_ext_version = 0;
-    std::tie(mutable_command_list_ext_version, std::ignore) =
-        queryDriverExtensionVersion(ZE_MUTABLE_COMMAND_LIST_EXP_NAME, zeMutableCommandListExtVersion, extProps, count);
+#ifdef _WIN32
+    // The 2688 Windows driver version doesn't support as expected the MutableCommandList feature
+    if (_driver_properties.driverVersion != WIN_DRIVER_NO_MCL_SUPPORT) {
+#endif
+        std::tie(mutable_command_list_ext_version, std::ignore) =
+            queryDriverExtensionVersion(ZE_MUTABLE_COMMAND_LIST_EXP_NAME,
+                                        targets.mutableCommandListExtVersion,
+                                        extProps,
+                                        count);
+#ifdef _WIN32
+    }
+#endif
     saveSupportedExtension(_supported_extensions,
                            ZE_MUTABLE_COMMAND_LIST_EXP_NAME,
                            mutable_command_list_ext_version,
-                           zeMutableCommandListExtVersion);
+                           targets.mutableCommandListExtVersion);
 
     _log.debug("Mutable command list version %d.%d",
                ZE_MAJOR_VERSION(mutable_command_list_ext_version),
@@ -275,11 +313,11 @@ ZeroInitStructsMock::ZeroInitStructsMock(uint32_t zeDriverNpuExtVersion,
     std::string profiling_ext_name;
     uint32_t profiling_ext_version = 0;
     std::tie(profiling_ext_version, profiling_ext_name) =
-        queryDriverExtensionVersion(ZE_PROFILING_DATA_EXT_NAME, zeProfilingNpuExtVersion, extProps, count);
+        queryDriverExtensionVersion(ZE_PROFILING_DATA_EXT_NAME, targets.profilingNpuExtVersion, extProps, count);
     saveSupportedExtension(_supported_extensions,
                            ZE_PROFILING_DATA_EXT_NAME,
                            profiling_ext_version,
-                           zeProfilingNpuExtVersion);
+                           targets.profilingNpuExtVersion);
 
     // Load npu profiling extension
     ze_graph_profiling_dditable_ext_t* graph_profiling_ddi_table_ext = nullptr;
@@ -294,14 +332,17 @@ ZeroInitStructsMock::ZeroInitStructsMock(uint32_t zeDriverNpuExtVersion,
     std::string context_ext_name;
     uint32_t context_ext_version = 0;
     std::tie(context_ext_version, context_ext_name) =
-        queryDriverExtensionVersion(ZE_CONTEXT_NPU_EXT_NAME, zeContextNpuExtVersion, extProps, count);
-    saveSupportedExtension(_supported_extensions, ZE_CONTEXT_NPU_EXT_NAME, context_ext_version, zeContextNpuExtVersion);
+        queryDriverExtensionVersion(ZE_CONTEXT_NPU_EXT_NAME, targets.contextNpuExtVersion, extProps, count);
+    saveSupportedExtension(_supported_extensions,
+                           ZE_CONTEXT_NPU_EXT_NAME,
+                           context_ext_version,
+                           targets.contextNpuExtVersion);
 
     _log.debug("NPU context version %d.%d",
                ZE_MAJOR_VERSION(context_ext_version),
                ZE_MINOR_VERSION(context_ext_version));
 
-    // Load npu command queue extension
+    // Load npu context extension
     ze_context_npu_dditable_ext_t* context_npu_dditable_ext = nullptr;
     if (context_ext_version) {
         getExtensionFunctionAddress(context_ext_name,
@@ -312,67 +353,33 @@ ZeroInitStructsMock::ZeroInitStructsMock(uint32_t zeDriverNpuExtVersion,
     _context_npu_dditable_ext_decorator =
         std::make_unique<ze_context_npu_dditable_ext_decorator>(context_npu_dditable_ext, context_ext_version);
 
-    uint32_t device_count = 1;
-    // Get npu target device
-    THROW_ON_FAIL_FOR_LEVELZERO("zeDeviceGet", zeDeviceGet(_driver_handle, &device_count, &_device_handle));
-
-    // Create context - share between the compiler and the backend
-    ze_context_desc_t context_desc = {ZE_STRUCTURE_TYPE_CONTEXT_DESC, 0, 0};
-    ze_context_handle_t ctx = nullptr;
-    THROW_ON_FAIL_FOR_LEVELZERO("zeContextCreate", zeContextCreate(_driver_handle, &context_desc, &ctx));
-    _context.store(ctx);
-    _log.debug("ZeroInitStructsHolder initialize complete");
-
-    // Discover if standard allocation is supported
-    ze_device_external_memory_properties_t external_memory_properties_desc = {};
-    external_memory_properties_desc.stype = ZE_STRUCTURE_TYPE_DEVICE_EXTERNAL_MEMORY_PROPERTIES;
-    auto res = zeDeviceGetExternalMemoryProperties(_device_handle, &external_memory_properties_desc);
-    if (res == ZE_RESULT_SUCCESS) {
-#ifdef _WIN32
-        if (external_memory_properties_desc.memoryAllocationImportTypes & ZE_EXTERNAL_MEMORY_TYPE_FLAG_OPAQUE_WIN32) {
-            _external_memory_fd_win32_supported = true;
-        }
-#else
-        if (external_memory_properties_desc.memoryAllocationImportTypes & ZE_EXTERNAL_MEMORY_TYPE_FLAG_DMA_BUF) {
-            _external_memory_fd_win32_supported = true;
-        }
-#endif
-
-        if (external_memory_properties_desc.memoryAllocationImportTypes &
-            ZE_EXTERNAL_MEMORY_TYPE_FLAG_STANDARD_ALLOCATION) {
-            _external_memory_standard_allocation_supported = true;
-        }
-    }
-
     uint32_t external_memory_mapping_ext_version = 0;
     std::tie(external_memory_mapping_ext_version, std::ignore) =
         queryDriverExtensionVersion(ZE_EXTERNAL_MEMORY_MAPPING_EXT_NAME,
-                                    zeExternalMemMapSysMemExtVersion,
+                                    targets.externalMemMapSysMemExtVersion,
                                     extProps,
                                     count);
     saveSupportedExtension(_supported_extensions,
                            ZE_EXTERNAL_MEMORY_MAPPING_EXT_NAME,
                            external_memory_mapping_ext_version,
-                           zeExternalMemMapSysMemExtVersion);
+                           targets.externalMemMapSysMemExtVersion);
 
     _log.debug("External memory mapping version %d.%d",
                ZE_MAJOR_VERSION(external_memory_mapping_ext_version),
                ZE_MINOR_VERSION(external_memory_mapping_ext_version));
 
-    if (external_memory_mapping_ext_version > 0) {
-        _external_memory_standard_allocation_supported = true;
-    }
+    _external_memory_mapping_supported = external_memory_mapping_ext_version > 0;
 
     uint32_t command_queue_set_priority_ext_version = 0;
     std::tie(command_queue_set_priority_ext_version, std::ignore) =
         queryDriverExtensionVersion(ZE_COMMAND_QUEUE_SET_PRIORITY_EXT_NAME,
-                                    zeCommandQueueSetPriorityExtVersion,
+                                    targets.commandQueueSetPriorityExtVersion,
                                     extProps,
                                     count);
     saveSupportedExtension(_supported_extensions,
                            ZE_COMMAND_QUEUE_SET_PRIORITY_EXT_NAME,
                            command_queue_set_priority_ext_version,
-                           zeCommandQueueSetPriorityExtVersion);
+                           targets.commandQueueSetPriorityExtVersion);
 
     _log.debug("Command queue set priority extension version %d.%d",
                ZE_MAJOR_VERSION(command_queue_set_priority_ext_version),
@@ -380,33 +387,32 @@ ZeroInitStructsMock::ZeroInitStructsMock(uint32_t zeDriverNpuExtVersion,
 
     uint32_t device_luid_ext_version = 0;
     std::tie(device_luid_ext_version, std::ignore) =
-        queryDriverExtensionVersion(ZE_DEVICE_LUID_EXT_NAME,
-                                    intel_npu::test_constants::TARGET_ZE_DEVICE_LUID_EXT_VERSION,
-                                    extProps,
-                                    count);
+        queryDriverExtensionVersion(ZE_DEVICE_LUID_EXT_NAME, targets.deviceLuidExtVersion, extProps, count);
     saveSupportedExtension(_supported_extensions,
                            ZE_DEVICE_LUID_EXT_NAME,
                            device_luid_ext_version,
-                           intel_npu::test_constants::TARGET_ZE_DEVICE_LUID_EXT_VERSION);
+                           targets.deviceLuidExtVersion);
+
+    _log.debug("Device LUID extension version %d.%d",
+               ZE_MAJOR_VERSION(device_luid_ext_version),
+               ZE_MINOR_VERSION(device_luid_ext_version));
 
     uint32_t command_queue_qos_ext_version = 0;
     std::tie(command_queue_qos_ext_version, std::ignore) =
-        queryDriverExtensionVersion(ZE_COMMAND_QUEUE_QOS_EXT_NAME,
-                                    intel_npu::test_constants::TARGET_ZE_COMMAND_QUEUE_QOS_EXT_VERSION,
-                                    extProps,
-                                    count);
+        queryDriverExtensionVersion(ZE_COMMAND_QUEUE_QOS_EXT_NAME, targets.commandQueueQosExtVersion, extProps, count);
     saveSupportedExtension(_supported_extensions,
                            ZE_COMMAND_QUEUE_QOS_EXT_NAME,
                            command_queue_qos_ext_version,
-                           intel_npu::test_constants::TARGET_ZE_COMMAND_QUEUE_QOS_EXT_VERSION);
+                           targets.commandQueueQosExtVersion);
 
-    _command_queue_group_ordinal =
-        zeroUtils::findCommandQueueGroupOrdinal(_device_handle, ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COMPUTE);
+    _log.debug("Command queue QoS extension version %d.%d",
+               ZE_MAJOR_VERSION(command_queue_qos_ext_version),
+               ZE_MINOR_VERSION(command_queue_qos_ext_version));
+
+    _log.debug("Initialize complete");
 }
 
-void ZeroInitStructsMock::getExtensionFunctionAddress(const std::string& name,
-                                                      const uint32_t version,
-                                                      void** function_address) {
+void ZeroDriver::getExtensionFunctionAddress(const std::string& name, const uint32_t version, void** function_address) {
     if (_driver_npu_dditable_ext_decorator->version()) {
         ze_driver_extension_npu_ext_t driver_extension = {ZE_STRUCTURE_TYPE_DRIVER_EXTENSION_NPU_EXT,
                                                           nullptr,
@@ -422,41 +428,6 @@ void ZeroInitStructsMock::getExtensionFunctionAddress(const std::string& name,
             "zeDriverGetExtensionFunctionAddress" + name,
             zeDriverGetExtensionFunctionAddress(_driver_handle, name.c_str(), function_address));
     }
-}
-
-void ZeroInitStructsMock::destroyContextForInstance(std::shared_ptr<ZeroInitStructsMock>& instance) {
-    if (!instance) {
-        return;
-    }
-
-    std::lock_guard<std::mutex> lock(instance->_mutex);
-    instance->destroyContextLocked();
-}
-
-void ZeroInitStructsMock::destroyContextLocked() {
-    _zero_mem_pool.clear();
-
-    if (!_context.load()) {
-        return;
-    }
-
-    _log.debug("ZeroInitStructsHolder - performing zeContextDestroy");
-    auto result = zeContextDestroy(_context.load());
-    if (result == ZE_RESULT_SUCCESS) {
-        _context.store(nullptr);
-        _log.debug("ZeroInitStructsHolder - zeContextDestroy succeeded");
-    } else if (result == ZE_RESULT_ERROR_UNINITIALIZED) {
-        _context.store(nullptr);
-        _log.warning("zeContextDestroy failed to destroy the context; Level zero context was already destroyed");
-    } else {
-        _log.error("zeContextDestroy failed %#X", uint64_t(result));
-    }
-}
-
-ZeroInitStructsMock::~ZeroInitStructsMock() {
-    (void)_context_options;  // intentionally unused, see declaration comment
-    std::lock_guard<std::mutex> lock(_mutex);
-    destroyContextLocked();
 }
 
 }  // namespace intel_npu
