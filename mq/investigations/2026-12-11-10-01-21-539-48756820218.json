@@ -1,0 +1,42 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-11-10-01-21-539-48756820218",
+  "timestamp": "2026-12-11T10:01:21Z",
+  "run_id": "48756820218",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48756820218",
+  "workflow_name": "Linux ARM64 (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "40542",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40542",
+  "author": "bopeng1234",
+  "category": "Code Issue",
+  "title": "ARM CPU functional test conv_fq.cpp fails to compile: no match for operator<< on pair<PartialShape, vector<Shape>>",
+  "signature": "no match for operator<< operand types are std::basic_ostream<char> and const std::pair<ov::PartialShape, std::vector<ov::Shape>>|Code Issue",
+  "signature_hash": "c421f352d6e444cb",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build / Build",
+      "conclusion": "failure",
+      "symptom": "Cmake build fails compiling ov_cpu_func_tests object conv_fq.cpp.o (aarch64 cross build): no match for operator<< on ov::test::InputShape"
+    },
+    {
+      "name": "ci/gha_overall_status_linux_arm64",
+      "conclusion": "failure",
+      "symptom": "Aggregate status job exits 1 because Build / Build failed (downstream of the compile error)"
+    }
+  ],
+  "key_errors": [
+    "conv_fq.cpp:401:26: error: no match for 'operator<<' (operand types are 'std::basic_ostream<char>' and 'const std::pair<ov::PartialShape, std::vector<ov::Shape> >')",
+    "conv_fq.cpp:505:26: error: no match for 'operator<<' (operand types are 'std::basic_ostream<char>' and 'std::tuple_element<0, ...>::type' {aka 'const std::pair<ov::PartialShape, std::vector<ov::Shape> >'})",
+    "conv_fq.cpp:40:22: note: candidate: 'std::ostream& ov::test::{anonymous}::operator<<(std::ostream&, ov::test::{...})' (the only ov::test-scope candidate; no InputShape overload is listed)",
+    "ninja: build stopped: subcommand failed."
+  ],
+  "root_cause": "Name hiding in conv_fq.cpp. The ARM-only fixtures ConvZeroPointAndNonFoldableFQ (line 401) and ConvInt8AndNonFoldableFQ (line 505) stream an ov::test::InputShape into std::ostream. They live in the unnamed namespace of ov::test, which also declares inline operator<<(std::ostream&, ConvType) at line 35. Unqualified lookup stops at that namespace, so ov::test::operator<<(std::ostream&, const InputShape&) declared in ov_subgraph.hpp:21 is hidden. ADL does not recover it because InputShape = std::pair<ov::PartialShape, std::vector<ov::Shape>> has associated namespaces std and ov, not ov::test. The compiler candidate list at both error sites contains the ConvType overload and no InputShape overload. A standalone g++ -std=c++17 reproduction emits the same error; adding using ov::test::operator<<; inside the unnamed namespace compiles and runs. The earlier records' claim that name hiding is not the cause is refuted by this candidate list. Caveat: the merge-group copy of conv_fq.cpp was not readable under the integrity policy and the local checkout (2189bcc6) is older, so line content is taken from the CI log. This PR (40542) changes only src/plugins/intel_npu files and does not cause the failure; master is broken for this job.",
+  "reproduction_steps": "Configure the Linux ARM64 cross-compilation build (aarch64 GCC 11, ENABLE_TESTS=ON) at commit bbead6e153533d271aff08f4387ba9e1a5aad25e and build target ov_cpu_func_tests; conv_fq.cpp.o fails. Standalone: a file declaring a std::pair-typed operator<< in ov::test, then an unnamed-namespace operator<< for another type and a streaming call of the pair inside that unnamed namespace, fails with g++ -std=c++17 -fsyntax-only.",
+  "recommended_actions": [
+    "Fix src/plugins/intel_cpu/tests/functional/custom/subgraph_tests/src/arm/conv_fq.cpp on master: add 'using ov::test::operator<<;' inside the unnamed namespace after the ConvType operator (verified with a standalone g++ repro), or stream InputShape through an explicit ov::test::operator<< call.",
+    "Verify with the aarch64 cross build of ov_cpu_func_tests on master, then re-run the merge queue for PR 40542. The PR itself needs no change."
+  ],
+  "prevention_strategies": "Do not add operator<< overloads to an unnamed namespace that is nested in a namespace already providing overloads of the same operator for shared test types. Either add a using-declaration for the enclosing overloads or give the helper a distinct name. Build the aarch64 cross-compiled ov_cpu_func_tests target when changing CPU ARM test sources.",
+  "historical_context": "Same signature c421f352d6e444cb was recorded earlier today 4 times: run 48588063061 (PR 39662), run 48742168636 (PR 40383), run 48745247253 (PR 41005), run 48747160896 (PR 40921). No merged fix was recorded. This investigation refutes the earlier name-hiding exclusion and supersedes it."
+}
