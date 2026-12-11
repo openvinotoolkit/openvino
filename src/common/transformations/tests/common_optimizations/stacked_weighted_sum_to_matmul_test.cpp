@@ -6,9 +6,8 @@
 
 #include <gtest/gtest.h>
 
-#include <algorithm>
+#include <limits>
 #include <memory>
-#include <numeric>
 #include <string>
 #include <vector>
 
@@ -24,6 +23,7 @@
 #include "openvino/op/relu.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/shape_of.hpp"
+#include "openvino/op/slice.hpp"
 #include "openvino/op/split.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/unsqueeze.hpp"
@@ -43,13 +43,13 @@ ParameterVector make_parts(size_t n, const element::Type& type, const PartialSha
     return parts;
 }
 
-std::shared_ptr<Node> make_stack(const ParameterVector& parts, int64_t axis = 0) {
+std::shared_ptr<Node> make_stack(const ParameterVector& parts) {
     OutputVector unsqueezed;
     for (const auto& part : parts) {
         unsqueezed.push_back(
-            std::make_shared<op::v0::Unsqueeze>(part, op::v0::Constant::create(element::i64, {1}, {axis})));
+            std::make_shared<op::v0::Unsqueeze>(part, op::v0::Constant::create(element::i64, {1}, {0})));
     }
-    return std::make_shared<op::v0::Concat>(unsqueezed, axis);
+    return std::make_shared<op::v0::Concat>(unsqueezed, 0);
 }
 
 std::shared_ptr<Node> make_reduce_sum(const Output<Node>& input, int64_t axis = 0, bool keep_dims = false) {
@@ -69,65 +69,43 @@ std::shared_ptr<Node> make_weighted_sum(const Output<Node>& stack, const Output<
     return make_reduce_sum(std::make_shared<op::v1::Multiply>(stack, weights));
 }
 
-// Indices of the given weighted sums (by the Result they feed) in the order the pass visits them: the topological
-// order of the ReduceSums. Rows of W follow this order.
-std::vector<size_t> visit_order(const std::shared_ptr<Model>& model, const std::vector<size_t>& sums) {
-    std::vector<size_t> order;
-    for (const auto& op : model->get_ordered_ops()) {
-        if (ov::is_type<op::v1::ReduceSum>(op)) {
-            const auto index = static_cast<size_t>(model->get_result_index(op->output(0)));
-            if (std::find(sums.begin(), sums.end(), index) != sums.end()) {
-                order.push_back(index);
-            }
-        }
-    }
-    return order;
-}
-
-// MatMul(W, Reshape(stack, [n, -1])) -> Split -> Reshape to the shape of a part (of an unsqueezed part for the sums
-// in `keep_dims_sums`), where row j of W is weights[order[j]]. Returns the sums indexed like `weights`.
-OutputVector make_matmul_sums(const ParameterVector& parts,
-                              const Output<Node>& stack,
-                              const std::vector<std::vector<float>>& weights,
-                              const std::vector<size_t>& order,
-                              const std::vector<size_t>& keep_dims_sums = {}) {
-    const auto type = stack.get_element_type();
+// Reference for the K weighted sums of one stack:
+//
+//   stack [n, d...] -> Reshape [n, D] -> MatMul(W [K, n], .) -> Split(0) (if K > 1) -> K x Reshape to [d...]
+//
+// The pass visits the sums in topological order. For sums that feed the Results in order this is the reverse order,
+// so row j of W holds the weights of sum K-1-j, and Split output j replaces it. Returns the sums in their own order.
+OutputVector make_matmul_sums(const Output<Node>& stack, const std::vector<std::vector<float>>& weights) {
+    const auto k_sums = weights.size();
+    const auto parts = static_cast<int64_t>(weights[0].size());
     std::vector<float> flat_weights;
-    for (const auto k : order) {
-        flat_weights.insert(flat_weights.end(), weights[k].begin(), weights[k].end());
+    for (size_t j = 0; j < k_sums; ++j) {
+        const auto& row = weights[k_sums - 1 - j];
+        flat_weights.insert(flat_weights.end(), row.begin(), row.end());
     }
-    auto flat = std::make_shared<op::v1::Reshape>(
-        stack,
-        op::v0::Constant::create(element::i64, {2}, std::vector<int64_t>{static_cast<int64_t>(parts.size()), -1}),
-        false);
-    auto matmul =
-        std::make_shared<op::v0::MatMul>(op::v0::Constant::create(type, {weights.size(), parts.size()}, flat_weights),
-                                         flat);
+    auto flat =
+        std::make_shared<op::v1::Reshape>(stack,
+                                          op::v0::Constant::create(element::i64, {2}, std::vector<int64_t>{parts, -1}),
+                                          false);
+    auto matmul = std::make_shared<op::v0::MatMul>(
+        op::v0::Constant::create(stack.get_element_type(), {k_sums, static_cast<size_t>(parts)}, flat_weights),
+        flat);
     OutputVector rows{matmul};
-    if (weights.size() > 1) {
-        rows = std::make_shared<op::v1::Split>(matmul, op::v0::Constant::create(element::i64, {}, {0}), weights.size())
-                   ->outputs();
+    if (k_sums > 1) {
+        rows =
+            std::make_shared<op::v1::Split>(matmul, op::v0::Constant::create(element::i64, {}, {0}), k_sums)->outputs();
     }
-    const auto part_shape = op::util::make_try_fold<op::v3::ShapeOf>(parts[0], element::i64);
-    const auto unsqueezed_part_shape =
-        op::util::make_try_fold<op::v3::ShapeOf>(stack.get_node()->input_value(0), element::i64);
-    OutputVector results(weights.size());
-    for (size_t j = 0; j < order.size(); ++j) {
-        const bool keep_dims =
-            std::find(keep_dims_sums.begin(), keep_dims_sums.end(), order[j]) != keep_dims_sums.end();
-        results[order[j]] =
-            std::make_shared<op::v1::Reshape>(rows[j], keep_dims ? unsqueezed_part_shape : part_shape, false);
+    // The shape of the stack without its first dimension; folded for a static stack
+    const auto part_shape = op::util::make_try_fold<op::v8::Slice>(
+        op::util::make_try_fold<op::v3::ShapeOf>(stack, element::i64),
+        op::v0::Constant::create(element::i64, {1}, {1}),
+        op::v0::Constant::create(element::i64, {1}, {std::numeric_limits<int64_t>::max()}),
+        op::v0::Constant::create(element::i64, {1}, {1}),
+        op::v0::Constant::create(element::i64, {1}, {0}));
+    OutputVector sums(k_sums);
+    for (size_t j = 0; j < k_sums; ++j) {
+        sums[k_sums - 1 - j] = std::make_shared<op::v1::Reshape>(rows[j], part_shape, false);
     }
-    return results;
-}
-
-OutputVector make_matmul_sum(const ParameterVector& parts, const Output<Node>& stack, const std::vector<float>& row) {
-    return make_matmul_sums(parts, stack, {row}, {0});
-}
-
-std::vector<size_t> all_sums(size_t count) {
-    std::vector<size_t> sums(count);
-    std::iota(sums.begin(), sums.end(), 0);
     return sums;
 }
 
@@ -149,9 +127,9 @@ std::shared_ptr<Model> getModel(const StackedWeightedSumParams& p) {
     return std::make_shared<Model>(sums, parts);
 }
 
-std::shared_ptr<Model> getModelRef(const StackedWeightedSumParams& p, const std::vector<size_t>& order) {
+std::shared_ptr<Model> getModelRef(const StackedWeightedSumParams& p) {
     auto parts = make_parts(p.weights[0].size(), p.type, p.part_shape);
-    return std::make_shared<Model>(make_matmul_sums(parts, make_stack(parts), p.weights, order), parts);
+    return std::make_shared<Model>(make_matmul_sums(make_stack(parts), p.weights), parts);
 }
 
 class StackedWeightedSumToMatMulTest : public TransformationTestsF {
@@ -196,7 +174,7 @@ protected:
     void SetUp() override {
         StackedWeightedSumToMatMulTest::SetUp();
         model = getModel(GetParam());
-        model_ref = getModelRef(GetParam(), visit_order(model, all_sums(GetParam().weights.size())));
+        model_ref = getModelRef(GetParam());
     }
 };
 
@@ -207,16 +185,15 @@ TEST_P(StackedWeightedSumToMatMulParamTest, Transform) {}
 INSTANTIATE_TEST_SUITE_P(
     TransformationTests,
     StackedWeightedSumToMatMulParamTest,
-    Values(StackedWeightedSumParams{"f32_static_4parts_1sum", element::f32, {1, 8, 16}, {{1.f, 2.f, 3.f, 4.f}}},
-           StackedWeightedSumParams{"f32_static_3parts_3sums",
-                                    element::f32,
-                                    {2, 5},
-                                    {{1.f, 2.f, 3.f}, {4.f, 5.f, 6.f}, {7.f, 8.f, 9.f}}},
-           StackedWeightedSumParams{"f16_static_2parts_2sums", element::f16, {2, 5}, {{0.5f, 1.5f}, {2.f, -1.f}}},
-           StackedWeightedSumParams{"f32_dynamic_2parts_2sums",
-                                    element::f32,
-                                    {-1, -1, 16},
-                                    {{0.25f, 0.75f}, {1.f, -1.f}}}),
+    Values(
+        StackedWeightedSumParams{"f32_static_4parts_1sum", element::f32, {1, 8, 16}, {{1.f, 2.f, 3.f, 4.f}}},
+        StackedWeightedSumParams{"f32_static_3parts_3sums",
+                                 element::f32,
+                                 {2, 5},
+                                 {{1.f, 2.f, 3.f}, {4.f, 5.f, 6.f}, {7.f, 8.f, 9.f}}},
+        StackedWeightedSumParams{"f16_static_2parts_2sums", element::f16, {2, 5}, {{0.5f, 1.5f}, {2.f, -1.f}}},
+        StackedWeightedSumParams{"f32_dynamic_2parts_2sums", element::f32, {-1, -1, 16}, {{0.25f, 0.75f}, {1.f, -1.f}}},
+        StackedWeightedSumParams{"f32_static_1part_1sum", element::f32, {2, 5}, {{3.f}}}),
     StackedWeightedSumToMatMulParamTest::getTestCaseName);
 
 // Weights are a dequantized constant subgraph, as in quantized ControlNets
@@ -233,8 +210,7 @@ TEST_F(StackedWeightedSumToMatMulTest, DequantizedWeights) {
     }
     {
         auto parts = make_parts(4, element::f32, {1, 8, 16});
-        model_ref =
-            std::make_shared<Model>(make_matmul_sum(parts, make_stack(parts), {0.f, 50.f, 100.f, 150.f}), parts);
+        model_ref = std::make_shared<Model>(make_matmul_sums(make_stack(parts), {{0.f, 50.f, 100.f, 150.f}}), parts);
     }
 }
 
@@ -251,11 +227,11 @@ TEST_F(StackedWeightedSumToMatMulAfterMarkDequantizationTest, DequantizedU8Weigh
     }
     {
         auto parts = make_parts(4, element::f32, {1, 8, 16});
-        model_ref = std::make_shared<Model>(make_matmul_sum(parts, make_stack(parts), {0.f, 5.f, 10.f, 15.f}), parts);
+        model_ref = std::make_shared<Model>(make_matmul_sums(make_stack(parts), {{0.f, 5.f, 10.f, 15.f}}), parts);
     }
 }
 
-// The weights are a Concat too (not folded yet) and come first: the stack is the Concat of unsqueezed parts
+// The weights are a Concat too (not folded yet) and come first
 TEST_F(StackedWeightedSumToMatMulTest, ConcatWeightsFirst) {
     {
         auto parts = make_parts(2, element::f32, {2, 3});
@@ -268,45 +244,88 @@ TEST_F(StackedWeightedSumToMatMulTest, ConcatWeightsFirst) {
     }
     {
         auto parts = make_parts(2, element::f32, {2, 3});
-        model_ref = std::make_shared<Model>(make_matmul_sum(parts, make_stack(parts), {1.f, 2.f}), parts);
+        model_ref = std::make_shared<Model>(make_matmul_sums(make_stack(parts), {{1.f, 2.f}}), parts);
     }
 }
 
-// Sums are grouped by stack: one MatMul per stack
-TEST_F(StackedWeightedSumToMatMulTest, TwoStacks) {
-    const std::vector<std::vector<float>> weights_a{{1.f, 2.f}, {3.f, 4.f}};
-    const std::vector<std::vector<float>> weights_b{{0.5f, 1.f, 1.5f}, {2.f, 2.5f, 3.f}};
-    auto make_parts_ab = []() {
-        return std::make_pair(make_parts(2, element::f32, {2, 3}), make_parts(3, element::f32, {4}));
-    };
+// Any floating-point tensor with a static first dimension is a stack, not only a Concat of unsqueezed parts
+TEST_F(StackedWeightedSumToMatMulTest, TensorStack) {
     {
-        auto [parts_a, parts_b] = make_parts_ab();
-        auto stack_a = make_stack(parts_a);
-        auto stack_b = make_stack(parts_b);
-        OutputVector sums;
-        for (const auto& row : weights_a) {
-            sums.push_back(make_weighted_sum(stack_a, make_part_weights(element::f32, 3, row)));
-        }
-        for (const auto& row : weights_b) {
-            sums.push_back(make_weighted_sum(stack_b, make_part_weights(element::f32, 2, row)));
-        }
-        ParameterVector params = parts_a;
-        params.insert(params.end(), parts_b.begin(), parts_b.end());
-        model = std::make_shared<Model>(sums, params);
+        auto stack = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{3, 2, 5});
+        model = std::make_shared<Model>(
+            OutputVector{make_weighted_sum(stack, make_part_weights(element::f32, 3, {1.f, 2.f, 3.f}))},
+            ParameterVector{stack});
     }
     {
-        auto order_a = visit_order(model, {0, 1});
-        auto order_b = visit_order(model, {2, 3});
-        std::for_each(order_b.begin(), order_b.end(), [](size_t& k) {
-            k -= 2;
-        });
-        auto [parts_a, parts_b] = make_parts_ab();
-        auto sums = make_matmul_sums(parts_a, make_stack(parts_a), weights_a, order_a);
-        const auto sums_b = make_matmul_sums(parts_b, make_stack(parts_b), weights_b, order_b);
-        sums.insert(sums.end(), sums_b.begin(), sums_b.end());
-        ParameterVector params = parts_a;
-        params.insert(params.end(), parts_b.begin(), parts_b.end());
-        model_ref = std::make_shared<Model>(sums, params);
+        auto stack = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{3, 2, 5});
+        model_ref = std::make_shared<Model>(make_matmul_sums(stack, {{1.f, 2.f, 3.f}}), ParameterVector{stack});
+    }
+}
+
+// Sums are grouped by stack: one MatMul per stack. The pass visits the sums in reverse order of the Results (b1, b0,
+// a1, a0), so W of each stack has the rows of its sums in reverse order.
+TEST_F(StackedWeightedSumToMatMulTest, TwoStacks) {
+    {
+        auto a = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{2, 2, 3});
+        auto b = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{3, 4});
+        auto a0 = make_weighted_sum(a, make_part_weights(element::f32, 3, {1.f, 2.f}));
+        auto a1 = make_weighted_sum(a, make_part_weights(element::f32, 3, {3.f, 4.f}));
+        auto b0 = make_weighted_sum(b, make_part_weights(element::f32, 2, {0.5f, 1.f, 1.5f}));
+        auto b1 = make_weighted_sum(b, make_part_weights(element::f32, 2, {2.f, 2.5f, 3.f}));
+        model = std::make_shared<Model>(OutputVector{a0, a1, b0, b1}, ParameterVector{a, b});
+    }
+    {
+        auto a = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{2, 2, 3});
+        auto b = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{3, 4});
+        auto a_flat = std::make_shared<op::v1::Reshape>(a, op::v0::Constant::create(element::i64, {2}, {2, -1}), false);
+        auto a_w = op::v0::Constant::create(element::f32, {2, 2}, {3.f, 4.f, 1.f, 2.f});
+        auto a_split = std::make_shared<op::v1::Split>(std::make_shared<op::v0::MatMul>(a_w, a_flat),
+                                                       op::v0::Constant::create(element::i64, {}, {0}),
+                                                       2);
+        auto a_shape = op::v0::Constant::create(element::i64, {2}, {2, 3});
+        auto a1 = std::make_shared<op::v1::Reshape>(a_split->output(0), a_shape, false);
+        auto a0 = std::make_shared<op::v1::Reshape>(a_split->output(1), a_shape, false);
+
+        auto b_flat = std::make_shared<op::v1::Reshape>(b, op::v0::Constant::create(element::i64, {2}, {3, -1}), false);
+        auto b_w = op::v0::Constant::create(element::f32, {2, 3}, {2.f, 2.5f, 3.f, 0.5f, 1.f, 1.5f});
+        auto b_split = std::make_shared<op::v1::Split>(std::make_shared<op::v0::MatMul>(b_w, b_flat),
+                                                       op::v0::Constant::create(element::i64, {}, {0}),
+                                                       2);
+        auto b_shape = op::v0::Constant::create(element::i64, {1}, {4});
+        auto b1 = std::make_shared<op::v1::Reshape>(b_split->output(0), b_shape, false);
+        auto b0 = std::make_shared<op::v1::Reshape>(b_split->output(1), b_shape, false);
+
+        model_ref = std::make_shared<Model>(OutputVector{a0, a1, b0, b1}, ParameterVector{a, b});
+    }
+}
+
+// Sums with and without keep_dims share one MatMul; a keep_dims sum keeps the leading 1
+TEST_F(StackedWeightedSumToMatMulTest, KeepDims) {
+    {
+        auto stack = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{2, 2, 3});
+        auto sum0 =
+            make_reduce_sum(std::make_shared<op::v1::Multiply>(stack, make_part_weights(element::f32, 3, {1.f, 2.f})));
+        auto sum1 =
+            make_reduce_sum(std::make_shared<op::v1::Multiply>(stack, make_part_weights(element::f32, 3, {3.f, 4.f})),
+                            0,
+                            true);
+        model = std::make_shared<Model>(OutputVector{sum0, sum1}, ParameterVector{stack});
+    }
+    {
+        auto stack = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{2, 2, 3});
+        auto flat =
+            std::make_shared<op::v1::Reshape>(stack, op::v0::Constant::create(element::i64, {2}, {2, -1}), false);
+        auto w = op::v0::Constant::create(element::f32, {2, 2}, {3.f, 4.f, 1.f, 2.f});
+        auto split = std::make_shared<op::v1::Split>(std::make_shared<op::v0::MatMul>(w, flat),
+                                                     op::v0::Constant::create(element::i64, {}, {0}),
+                                                     2);
+        auto sum1 = std::make_shared<op::v1::Reshape>(split->output(0),
+                                                      op::v0::Constant::create(element::i64, {3}, {1, 2, 3}),
+                                                      false);
+        auto sum0 = std::make_shared<op::v1::Reshape>(split->output(1),
+                                                      op::v0::Constant::create(element::i64, {2}, {2, 3}),
+                                                      false);
+        model_ref = std::make_shared<Model>(OutputVector{sum0, sum1}, ParameterVector{stack});
     }
 }
 
@@ -320,7 +339,7 @@ TEST_F(StackedWeightedSumToMatMulTest, ScalarWeight) {
     }
     {
         auto parts = make_parts(3, element::f32, {2, 5});
-        model_ref = std::make_shared<Model>(make_matmul_sum(parts, make_stack(parts), {0.5f, 0.5f, 0.5f}), parts);
+        model_ref = std::make_shared<Model>(make_matmul_sums(make_stack(parts), {{0.5f, 0.5f, 0.5f}}), parts);
     }
 }
 
@@ -334,7 +353,7 @@ TEST_F(StackedWeightedSumToMatMulTest, StackUsedElsewhere) {
     {
         auto parts = make_parts(2, element::f32, {2, 3});
         auto stack = make_stack(parts);
-        auto sums = make_matmul_sum(parts, stack, {1.f, 2.f});
+        auto sums = make_matmul_sums(stack, {{1.f, 2.f}});
         model_ref = std::make_shared<Model>(OutputVector{sums[0], std::make_shared<op::v0::Relu>(stack)}, parts);
     }
 }
@@ -359,34 +378,6 @@ TEST_F(StackedWeightedSumToMatMulTest, OtherReduceAxisNotTransformed) {
     model = std::make_shared<Model>(OutputVector{make_reduce_sum(mul, 1)}, parts);
 }
 
-// Sums with and without keep_dims share one MatMul; a keep_dims sum keeps the leading 1
-TEST_F(StackedWeightedSumToMatMulTest, KeepDims) {
-    const std::vector<std::vector<float>> weights{{1.f, 2.f}, {3.f, 4.f}};
-    {
-        auto parts = make_parts(2, element::f32, {2, 3});
-        auto stack = make_stack(parts);
-        OutputVector sums;
-        for (size_t k = 0; k < weights.size(); ++k) {
-            auto mul = std::make_shared<op::v1::Multiply>(stack, make_part_weights(element::f32, 3, weights[k]));
-            sums.push_back(make_reduce_sum(mul, 0, k == 1));
-        }
-        model = std::make_shared<Model>(sums, parts);
-    }
-    {
-        auto parts = make_parts(2, element::f32, {2, 3});
-        model_ref = std::make_shared<Model>(
-            make_matmul_sums(parts, make_stack(parts), weights, visit_order(model, all_sums(2)), {1}),
-            parts);
-    }
-}
-
-TEST_F(StackedWeightedSumToMatMulTest, LastAxisStackNotTransformed) {
-    auto parts = make_parts(2, element::f32, {2, 3});
-    auto mul = std::make_shared<op::v1::Multiply>(make_stack(parts, -1),
-                                                  op::v0::Constant::create(element::f32, {2}, {1.f, 2.f}));
-    model = std::make_shared<Model>(OutputVector{make_reduce_sum(mul, -1)}, parts);
-}
-
 TEST_F(StackedWeightedSumToMatMulTest, ProductUsedElsewhereNotTransformed) {
     auto parts = make_parts(2, element::f32, {2, 3});
     auto mul = std::make_shared<op::v1::Multiply>(make_stack(parts), make_part_weights(element::f32, 3, {1.f, 2.f}));
@@ -401,23 +392,17 @@ TEST_F(StackedWeightedSumToMatMulTest, WeightsAddingDimensionNotTransformed) {
         parts);
 }
 
+// Weights with more values than the stack's first dimension broadcast the stack along it
+TEST_F(StackedWeightedSumToMatMulTest, WeightsBroadcastingStackNotTransformed) {
+    auto stack = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{1, 4});
+    model = std::make_shared<Model>(
+        OutputVector{make_weighted_sum(stack, make_part_weights(element::f32, 2, {1.f, 2.f, 3.f}))},
+        ParameterVector{stack});
+}
+
 TEST_F(StackedWeightedSumToMatMulTest, IntegerStackNotTransformed) {
     auto parts = make_parts(2, element::i32, {2, 3});
     model = std::make_shared<Model>(
         OutputVector{make_weighted_sum(make_stack(parts), make_part_weights(element::i32, 3, {1.f, 2.f}))},
-        parts);
-}
-
-// Parts unsqueezed on another axis are not stacked along the reduced axis
-TEST_F(StackedWeightedSumToMatMulTest, UnsqueezeOnOtherAxisNotTransformed) {
-    auto parts = make_parts(2, element::f32, {2, 3});
-    OutputVector unsqueezed;
-    for (const auto& part : parts) {
-        unsqueezed.push_back(
-            std::make_shared<op::v0::Unsqueeze>(part, op::v0::Constant::create(element::i64, {1}, {1})));
-    }
-    auto stack = std::make_shared<op::v0::Concat>(unsqueezed, 0);
-    model = std::make_shared<Model>(
-        OutputVector{make_weighted_sum(stack, op::v0::Constant::create(element::f32, {4, 1, 1}, {1.f, 2.f, 3.f, 4.f}))},
         parts);
 }

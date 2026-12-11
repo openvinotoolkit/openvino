@@ -13,49 +13,47 @@ class TRANSFORMATIONS_API StackedWeightedSumToMatMul;
 
 /**
  * @ingroup ov_transformation_common_api
- * @brief Computes all weighted sums of one stacked tensor with a single MatMul.
+ * @brief Computes all weighted sums over the first axis of one tensor with a single MatMul.
  *
- * Some models (e.g. diffusion ControlNets) build every output as a weighted sum of the same n tensors x_i:
- * they stack them on a new leading axis, multiply the stack by per-part weights and reduce that axis. Each such
- * sum reads and writes the whole stack twice (broadcast multiply, then reduce). All K sums of one stack are rows
- * of one matrix product, which reads the stack once:
+ * Some models (e.g. diffusion ControlNets) build several outputs as weighted sums of the same n tensors stacked on
+ * the first axis: each multiplies the stack by its own per-part weights W_k and reduces that axis. Each such sum reads
+ * and writes the whole stack twice (broadcast multiply, then reduce). The K sums of one stack are the rows of one
+ * matrix product, which reads the stack once (K = 3 below):
  *
- * Before (one of K sums):                              After (all K sums):
+ * Before:
+ *                  ┌─────────────┐
+ *                  │     Data    │ [n, d...]
+ *                  └──────┬──────┘
+ *         ┌───────────────┼───────────────┐
+ *  ┌──────┴──────┐ ┌──────┴──────┐ ┌──────┴──────┐
+ *  │Multiply(W_k)│ │Multiply(W_k)│ │Multiply(W_k)│
+ *  └──────┬──────┘ └──────┬──────┘ └──────┬──────┘
+ *  ┌──────┴──────┐ ┌──────┴──────┐ ┌──────┴──────┐
+ *  │ ReduceSum(0)│ │ ReduceSum(0)│ │ ReduceSum(0)│
+ *  └─────────────┘ └─────────────┘ └─────────────┘
+ *      [d...]          [d...]          [d...]
  *
- *   x_0 .. x_n-1 [d...]                                  x_0 .. x_n-1 [d...]
- *        │                                                    │
- *   ┌────┴─────────┐                                     ┌────┴─────────┐
- *   │Unsqueeze(0)  │ x n                                 │Unsqueeze(0)  │ x n
- *   └────┬─────────┘                                     └────┬─────────┘
- *   ┌────┴─────────┐                                     ┌────┴─────────┐
- *   │Concat(0)     │ stack [n, d...]                     │Concat(0)     │ stack [n, d...]
- *   └────┬─────────┘                                     └────┬─────────┘
- *   ┌────┴─────────┐  W_k [n, 1, ..., 1]                 ┌────┴─────────┐
- *   │Multiply      ├──── (constant)                      │Reshape       │ [n, D]
- *   └────┬─────────┘                                     └────┬─────────┘
- *   ┌────┴─────────┐                         W [K, n] ── ┌────┴─────────┐
- *   │ReduceSum(0)  │ [d...] or [1, d...]     (rows W_k)  │MatMul        │ [K, D]
- *   └──────────────┘ (keep_dims)                         └────┬─────────┘
- *                                                        ┌────┴─────────┐
- *                                                        │Split(0)      │ K x [1, D] (if K > 1)
- *                                                        └────┬─────────┘
- *                                                        ┌────┴─────────┐
- *                                                        │Reshape       │ K x [d...] or [1, d...]
- *                                                        └──────────────┘
+ * After:
+ *  ┌─────────────┐
+ *  │     Data    │ [n, d...]
+ *  └──────┬──────┘
+ *  ┌──────┴──────┐                 ┌─────────────┐
+ *  │   Reshape   │ [n, D]          │   W [K, n]  │ rows W_k, constant
+ *  └──────┬──────┘                 └──────┬──────┘
+ *         └───────────────┬───────────────┘
+ *                  ┌──────┴──────┐
+ *                  │    MatMul   │ [K, D]
+ *                  └──────┬──────┘
+ *                  ┌──────┴──────┐
+ *                  │   Split(0)  │ K x [1, D]
+ *                  └──────┬──────┘
+ *         ┌───────────────┼───────────────┐
+ *  ┌──────┴──────┐ ┌──────┴──────┐ ┌──────┴──────┐
+ *  │   Reshape   │ │   Reshape   │ │   Reshape   │
+ *  └─────────────┘ └─────────────┘ └─────────────┘
+ *      [d...]          [d...]          [d...]
  *
- * A weighted sum is rewritten when:
- *  - the stack is a Concat on axis 0 of at least two tensors unsqueezed on axis 0, so it is a contiguous [n, D]
- *    matrix and the reduced axis is the stacking axis;
- *  - the stack is floating-point: for integer types a plugin MatMul may accumulate and saturate differently from
- *    Multiply + ReduceSum, so results could change on overflow;
- *  - the stack has a static rank and W_k a static shape, so it is known that W_k broadcasts to [n, 1, ..., 1]
- *    (one value per part, no new dimensions) and is one row of W;
- *  - W_k depends only on constants, so W can be folded at compile time and cannot depend on another sum of the same
- *    stack, which would make the MatMul depend on its own output;
- *  - the Multiply only feeds the ReduceSum, otherwise the broadcast product would still be computed;
- *  - ReduceSum reduces axis 0 (keep_dims may be either).
- * The part shape may be dynamic. The stack stays for its other consumers. W is folded when its value can be computed
- * (also for dequantization subgraphs marked by MarkDequantization); otherwise the weight subgraph is kept.
+ * W_k: constant [n, 1, ..., 1]; the output of a sum is [d...], or [1, d...] with keep_dims
  *
  * It is a ModelPass because all the weighted sums of a stack are collected before one MatMul replaces them.
  */
