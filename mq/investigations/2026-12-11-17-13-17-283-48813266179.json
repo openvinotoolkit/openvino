@@ -1,0 +1,49 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-11-17-13-17-283-48813266179",
+  "timestamp": "2026-12-11T17:13:17Z",
+  "run_id": "48813266179",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48813266179",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "40981",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40981",
+  "author": "yury-intel",
+  "category": "Flaky Test",
+  "title": "C++ CachingTest LoadMultiWithConfig_race fails on gmock import_model call count (Windows merge queue)",
+  "signature": "Actual function call count doesnt match EXPECT_CALL import_model Expected called times Actual called times unsatisfied and active|Flaky Test",
+  "signature_hash": "43e136cf67333978",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "C++ unit tests / C++ unit tests",
+      "conclusion": "failure",
+      "symptom": "gtest CachingTest/CachingTest.LoadMultiWithConfig_race/ByModel_testCache fails: import_model called 2 times, expected 3"
+    },
+    {
+      "name": "CPU functional tests",
+      "conclusion": "failure",
+      "symptom": "Tests passed; Upload Test Results step failed in FinalizeArtifact with ECONNREFUSED"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Aggregate status job; fails only because the two jobs above failed"
+    }
+  ],
+  "key_errors": [
+    "caching_test.cpp(2673): error: Actual function call count doesn't match EXPECT_CALL(*mockPlugin, import_model(A<std::istream&>(), _))... Expected: to be called 3 times Actual: called twice - unsatisfied and active",
+    "caching_test.cpp(318): error: Value of: Mock::VerifyAndClearExpectations(mockPlugin.get()) Actual: false Expected: true",
+    "[  FAILED  ] CachingTest/CachingTest.LoadMultiWithConfig_race/ByModel_testCache, where GetParam() = ((4-byte object <00-00 00-00>, \"ByModel\", false), \"testCache\") (2037 ms)",
+    "##[error]Failed to FinalizeArtifact: Unable to make request: ECONNREFUSED",
+    "##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "The C++ failure is the known LoadMultiWithConfig_race flake in src/inference/tests/functional/caching_test.cpp. The test loops multi-device loads for about 2 s (Caching LoadMulti Test completed. Tried 107 times), and in one iteration the mocked import_model was called twice where 3 were expected, so the verification at caching_test.cpp(318) failed. The same gmock message already has 17 records in repo memory (pattern 43e136cf67333978). PR 40981 changes only GPU test files and windows_vs2022_release.yml, not the caching test or the inference core, so it is not the cause. The CPU job's tests passed; its artifact upload then got ECONNREFUSED from the GitHub artifact service during FinalizeArtifact, a runner-side network error (pattern 0c33a04c2cbe783c). The overall-status job only aggregates these failures.",
+  "reproduction_steps": "Build OpenVINO with tests on Windows, then run the inference functional test binary with --gtest_filter=*CachingTest.LoadMultiWithConfig_race* in a loop (the failure is timing-dependent and appears in roughly 1 in 100 iterations in CI). The upload failure cannot be reproduced locally; it depends on runner egress to the GitHub artifact service.",
+  "recommended_actions": [
+    "Re-run the failed jobs. The C++ failure is a known flake and the upload error is a runner network problem. Attempt 2 is already in progress for this run.",
+    "Track the flake in src/inference/tests/functional/caching_test.cpp (LoadMultiWithConfig_race, around line 2644). Make the import_model expectations tolerant of multi-device cache timing, or bound the race loop, and link it to the existing flake ticket.",
+    "Ask infrastructure to check runner egress to the GitHub artifact service (ECONNREFUSED) on the aks-win-8-cores-16gb-test runner pool."
+  ],
+  "prevention_strategies": "Make the expected import_model counts in LoadMultiWithConfig_race and LoadMulti_race deterministic under concurrent multi-device loads, or add a bounded retry for the race tests. Monitor ECONNREFUSED on Windows AKS runners for artifact uploads.",
+  "historical_context": "Pattern 43e136cf67333978 (CachingTest LoadMultiWithConfig_race, Flaky Test): 17 occurrences before this run, first seen 2026-07-13, usually handled by re-running. Related pattern 5f5789b1a8659a47 (LoadMulti_race, Flaky Test). Pattern 0c33a04c2cbe783c (FinalizeArtifact ECONNREFUSED, Network): 3 occurrences before this run, first seen 2026-07-16, usually handled by re-running."
+}
