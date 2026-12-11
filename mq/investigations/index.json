@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 581,
+  "total": 582,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -6290,6 +6290,17 @@
       "category": "Dependencies",
       "signature_hash": "75587efe606be392",
       "pr_number": "39602"
+    },
+    {
+      "investigation_id": "2026-12-11-14-56-05-750-48800900668",
+      "run_id": "48800900668",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48800900668",
+      "workflow_name": "Android",
+      "timestamp": "2026-12-11T14:56:05Z",
+      "title": "Artifact download fails with ECONNREFUSED from GitHub artifact service on self-hosted runner",
+      "category": "Network",
+      "signature_hash": "1808e665f1f70825",
+      "pr_number": "41033"
     }
   ]
 }

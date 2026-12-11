@@ -1,0 +1,42 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-11-14-56-05-750-48800900668",
+  "timestamp": "2026-12-11T14:56:05Z",
+  "run_id": "48800900668",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48800900668",
+  "workflow_name": "Android",
+  "pr_number": "41033",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41033",
+  "author": "michalzx",
+  "category": "Network",
+  "title": "Artifact download fails with ECONNREFUSED from GitHub artifact service on self-hosted runner",
+  "signature": "Failed to ListArtifacts: Unable to make request: ECONNREFUSED|Network",
+  "signature_hash": "1808e665f1f70825",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "CXX_Unit_Tests",
+      "conclusion": "failure",
+      "symptom": "Step 'Download CPU unit test binary' (download-artifact of ov_cpu_unit_tests_android_x64) failed with ECONNREFUSED on ListArtifacts after 0.3 s; dependent emulator test steps were skipped."
+    },
+    {
+      "name": "ci/gha_overall_status_android",
+      "conclusion": "failure",
+      "symptom": "Step 'Check status of all jobs' exited 1 only because CXX_Unit_Tests failed; no independent root cause."
+    }
+  ],
+  "key_errors": [
+    "##[error]Action failed with error: Failed to ListArtifacts: Unable to make request: ECONNREFUSED",
+    "##[error]Unable to download artifact(s): Failed to ListArtifacts: Unable to make request: ECONNREFUSED",
+    "##[error]Process completed with exit code 1. (job ci/gha_overall_status_android)"
+  ],
+  "root_cause": "Run attempt 1 of Android run 48800900668 (merge_group, head bca9183b). Step 'Download CPU unit test binary' (akashchi/download-artifact) asked the GitHub Actions artifact service (ListArtifacts) for ov_cpu_unit_tests_android_x64 and received ECONNREFUSED 0.3 s after starting, meaning the self-hosted AKS runner could not open a TCP connection to the artifact endpoint. No test code ran. The overall-status job failed only as a consequence. Attempt 2 of the same run concluded success, which points to transient runner-to-GitHub connectivity rather than a code defect.",
+  "reproduction_steps": "N/A - depends on runner connectivity to the GitHub artifact service; not reproducible outside CI.",
+  "recommended_actions": [
+    "No code change needed for this occurrence: attempt 2 of run 48800900668 concluded success.",
+    "Investigate network egress or DNS on runner aks-linux-4-cores-16gb-xhqxg-runner-v94hq (pool aks-runners) for ECONNREFUSED to the artifact service.",
+    "Consider a retry wrapper around the download-artifact steps in .github/workflows/android.yml to absorb transient connection refusals."
+  ],
+  "prevention_strategies": "Add retries to artifact download steps on self-hosted runners and alert on ECONNREFUSED clusters per runner pool. The rerunner list already covers this family via the 'Unable to make request' entry in .github/scripts/workflow_rerun/errors_to_look_for.json, so no new rerun string is proposed.",
+  "historical_context": "Pattern 1808e665f1f70825 (signature 'Failed to ListArtifacts: Unable to make request: ECONNREFUSED|Network') was first seen 2026-07-01 and now has 8 occurrences (previous: run 48027758729 on 2026-12-08 and others on PRs 39843, 39483, 39428, 37622, 36925, 36880, 36423). Related signatures for FinalizeArtifact and CreateArtifact ECONNREFUSED are tracked separately as Network patterns."
+}

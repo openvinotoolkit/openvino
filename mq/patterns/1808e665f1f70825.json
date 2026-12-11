@@ -2,12 +2,13 @@
   "schema_version": "1.0",
   "signature": "Failed to ListArtifacts: Unable to make request: ECONNREFUSED|Network",
   "signature_hash": "1808e665f1f70825",
-  "title": "Python API tests fail downloading OpenVINO wheels artifact with ECONNREFUSED on self-hosted runner",
+  "title": "Artifact download fails with ECONNREFUSED from GitHub artifact service on self-hosted runner",
   "category": "Network",
-  "count": 7,
+  "count": 8,
   "first_seen": "2026-07-01T18:01:12Z",
-  "last_seen": "2026-12-08T11:37:06Z",
+  "last_seen": "2026-12-11T14:56:05Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/48800900668",
     "https://github.com/openvinotoolkit/openvino/actions/runs/48027758729",
     "https://github.com/openvinotoolkit/openvino/actions/runs/48021884641",
     "https://github.com/openvinotoolkit/openvino/actions/runs/41662992699",
@@ -17,6 +18,7 @@
     "https://github.com/openvinotoolkit/openvino/actions/runs/28532884711"
   ],
   "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/41033",
     "https://github.com/openvinotoolkit/openvino/pull/39843",
     "https://github.com/openvinotoolkit/openvino/pull/39483",
     "https://github.com/openvinotoolkit/openvino/pull/39428",
@@ -26,8 +28,7 @@
     "https://github.com/openvinotoolkit/openvino/pull/36423"
   ],
   "recent_timestamps": [
-    "2026-12-08T11:37:06Z",
-    "2026-12-08T11:24:00Z"
+    "2026-12-11T14:56:05Z"
   ],
   "rerun_search_string": "Failed to ListArtifacts: Unable to make request: ECONNREFUSED"
 }
