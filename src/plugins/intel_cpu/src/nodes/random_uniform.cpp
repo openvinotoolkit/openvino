@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "openvino/op/random_uniform.hpp"
+#include "random_uniform.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -32,8 +32,8 @@
 #include "openvino/core/type/element_type.hpp"
 #include "openvino/core/type/element_type_traits.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/random_uniform.hpp"
 #include "openvino/op/util/attr_types.hpp"
-#include "random_uniform.hpp"
 #include "shape_inference/shape_inference_cpu.hpp"
 #include "utils/general_utils.h"
 

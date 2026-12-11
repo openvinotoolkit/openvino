@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "openvino/op/region_yolo.hpp"
+#include "region_yolo.h"
 
 #include <algorithm>
 #include <bit>
@@ -25,8 +25,8 @@
 #include "openvino/core/node.hpp"
 #include "openvino/core/type.hpp"
 #include "openvino/core/type/element_type.hpp"
+#include "openvino/op/region_yolo.hpp"
 #include "openvino/runtime/system_conf.hpp"
-#include "region_yolo.h"
 #include "shape_inference/shape_inference_cpu.hpp"
 #include "utils/bfloat16.hpp"
 #include "utils/general_utils.h"
