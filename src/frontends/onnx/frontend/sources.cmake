@@ -22,6 +22,7 @@ set(op_list
     ${CMAKE_CURRENT_LIST_DIR}/src/op/attention.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/average_pool.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/batch_norm.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/op/bernoulli.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/bitshift.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/bitwise_and.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/bitwise_not.cpp
@@ -53,6 +54,7 @@ set(op_list
     ${CMAKE_CURRENT_LIST_DIR}/src/op/com.microsoft/matmul_integer_to_float.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/com.microsoft/matmulnbits.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/com.microsoft/multi_head_attention.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/op/com.microsoft/multi_head_latent_attention.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/com.microsoft/pad.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/com.microsoft/qlinear_activation.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/com.microsoft/qlinear_concat.cpp
@@ -77,6 +79,7 @@ set(op_list
     ${CMAKE_CURRENT_LIST_DIR}/src/op/cosh.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/crop.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/cum_sum.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/op/deform_conv.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/depth_to_space.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/dequantize_linear.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/dft.cpp
@@ -132,6 +135,7 @@ set(op_list
     ${CMAKE_CURRENT_LIST_DIR}/src/op/max.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/max_pool.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/max_roi_pool.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/op/max_unpool.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/mean.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/mean_variance_normalization.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/min.cpp
@@ -213,9 +217,11 @@ set(op_list
     ${CMAKE_CURRENT_LIST_DIR}/src/op/stft.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/sub.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/sum.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/op/swiglu.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/swish.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/tan.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/tanh.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/op/tensor_scatter.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/thresholded_relu.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/tile.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/topk.cpp

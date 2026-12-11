@@ -5,15 +5,16 @@
 #include "compiler_impl.hpp"
 
 #include <algorithm>
-#include <cstring>
+#include <cinttypes>
 #include <limits>
 #include <mutex>
 #include <sstream>
+#include <string>
 #include <utility>
+#include <vector>
 
 #include "intel_npu/config/options.hpp"
 #include "intel_npu/npu_private_properties.hpp"
-#include "intel_npu/profiling.hpp"
 #include "intel_npu/utils/utils.hpp"
 #include "intel_npu/utils/vcl/vcl_allocator.hpp"
 #include "intel_npu/utils/vcl/vcl_api.hpp"
@@ -21,6 +22,7 @@
 #include "openvino/runtime/make_tensor.hpp"
 #include "openvino/util/file_util.hpp"
 #include "openvino/util/shared_object.hpp"
+#include "vcl_error_utils.hpp"
 #include "vcl_version_utils.hpp"
 #include "weightless_utils.hpp"
 #include "ze_graph_ext_wrappers.hpp"
@@ -30,42 +32,6 @@ namespace intel_npu {
 using vcl_version_utils::checkVclVersion;
 using vcl_version_utils::getUsedVclVersion;
 using vcl_version_utils::UsedVersion;
-
-static inline std::string getLatestVCLLog(const VCLFunctionTable& functions, vcl_log_handle_t logHandle) {
-    Logger _logger("VCLAPI", Logger::global().level());
-    _logger.debug("getLatestVCLLog start");
-
-    vcl_version_info_t compilerVersion;
-    vcl_version_info_t profilingVersion;
-    vcl_result_t ret = functions.vclGetVersion(&compilerVersion, &profilingVersion);
-
-    if (ret != VCL_RESULT_SUCCESS || compilerVersion.major < 3) {
-        _logger.warning("Failed to get VCL version: 0x%x", ret);
-        return "Can not get VCL log, VCL version is too old!";
-    }
-
-    // Get log size
-    size_t size = 0;
-    // Null graph handle to get error log
-    ret = functions.vclLogHandleGetString(logHandle, &size, nullptr);
-    if (VCL_RESULT_SUCCESS != ret) {
-        return "Failed to get size of latest VCL log";
-    }
-
-    if (size <= 0) {
-        return "No error stored in VCL when error detected";
-    }
-
-    // Get log content
-    std::string logContent{};
-    logContent.resize(size);
-    ret = functions.vclLogHandleGetString(logHandle, &size, logContent.data());
-    if (VCL_RESULT_SUCCESS != ret) {
-        return "Size of latest error log > 0, failed to get content";
-    }
-    _logger.debug("getLatestBuildError end");
-    return logContent;
-}
 
 static std::optional<std::string> getVCLCompatibilityString(const VCLFunctionTable& functions,
                                                             vcl_executable_handle_t executable,
@@ -108,29 +74,12 @@ static std::optional<std::string> getVCLCompatibilityString(const VCLFunctionTab
     return compatibilityString;
 }
 
-/**
- * @brief Throws with the VCL error log appended when `ret` is not VCL_RESULT_SUCCESS.
- * @param functions The function table to fetch the error log through, passed explicitly rather than
- * captured from the enclosing scope so the macro is usable outside VCLCompilerImpl members.
- */
-#define THROW_ON_FAIL_FOR_VCL(functions, step, ret, logHandle)       \
-    do {                                                             \
-        const vcl_result_t vclResult_ = (ret);                       \
-        if (vclResult_ != VCL_RESULT_SUCCESS) {                      \
-            OPENVINO_THROW("Failed to call VCL API : ",              \
-                           step,                                     \
-                           " result: 0x",                            \
-                           std::hex,                                 \
-                           vclResult_,                               \
-                           " - ",                                    \
-                           getLatestVCLLog((functions), logHandle)); \
-        }                                                            \
-    } while (0)
-
-VCLCompilerImpl::VCLCompilerImpl(std::shared_ptr<const VCLFunctionTable> functions,
-                                 const std::optional<IDevice::DeviceProperties>& deviceProperties)
-    : _functions(std::move(functions)),
+VCLCompilerImpl::VCLCompilerImpl(const std::shared_ptr<const VCLFunctionTable>& functions,
+                                 const std::optional<IDevice::DeviceProperties>& deviceProperties,
+                                 ScopedOptionSupportCache optionSupportCache)
+    : _functions(functions),
       _logHandle(nullptr),
+      _optionSupportCache(std::move(optionSupportCache)),
       _logger("VCLCompilerImpl", Logger::global().level()) {
     _logger.debug("VCLCompilerImpl constructor start");
 
@@ -165,7 +114,7 @@ VCLCompilerImpl::VCLCompilerImpl(std::shared_ptr<const VCLFunctionTable> functio
     compilerDesc.version = _vclVersion;
     compilerDesc.debugLevel = static_cast<__vcl_log_level_t>(static_cast<int>(Logger::global().level()) + 1);
 
-    vcl_device_desc_t vclDeviceDesc = {};
+    std::optional<vcl_device_desc_t> vclDeviceDesc;
     if (deviceProperties.has_value()) {
         constexpr auto invalidRevision = std::numeric_limits<uint16_t>::max();
         const auto revision = deviceProperties->subdeviceId >= invalidRevision
@@ -182,18 +131,20 @@ VCLCompilerImpl::VCLCompilerImpl(std::shared_ptr<const VCLFunctionTable> functio
                      deviceProperties->deviceId,
                      deviceProperties->subdeviceId,
                      deviceProperties->numSlices);
-        vclDeviceDesc = {sizeof(vcl_device_desc_t), deviceProperties->deviceId, revision, deviceProperties->numSlices};
+        vclDeviceDesc = vcl_device_desc_t{sizeof(vcl_device_desc_t),
+                                          deviceProperties->deviceId,
+                                          revision,
+                                          deviceProperties->numSlices};
     } else {
-        // This information cannot be determined during the initialization phase; set device desc default value, the
-        // related info will be processed in compile phase if passed by user.
-        _logger.info("Device description is not provided, using default values");
-        uint32_t defaultTileCount = std::numeric_limits<uint32_t>::max();
-        vclDeviceDesc = {sizeof(vcl_device_desc_t), 0x00, std::numeric_limits<uint16_t>::max(), defaultTileCount};
+        _logger.info("Device description is not provided, passing a null device descriptor");
     }
 
     THROW_ON_FAIL_FOR_VCL(*_functions,
                           "vclCompilerCreate",
-                          _functions->vclCompilerCreate(&compilerDesc, &vclDeviceDesc, &_compilerHandle, &_logHandle),
+                          _functions->vclCompilerCreate(&compilerDesc,
+                                                        vclDeviceDesc.has_value() ? &vclDeviceDesc.value() : nullptr,
+                                                        &_compilerHandle,
+                                                        &_logHandle),
                           nullptr);
     THROW_ON_FAIL_FOR_VCL(*_functions,
                           "vclCompilerGetProperties",
@@ -226,13 +177,13 @@ VCLCompilerImpl::~VCLCompilerImpl() {
 
 std::pair<ov::Tensor, std::optional<std::string>> VCLCompilerImpl::compile(
     const std::shared_ptr<const ov::Model>& model,
-    const FilteredConfig& config) const {
+    const Config& config) const {
     return compile(model, config, false);
 }
 
 std::pair<ov::Tensor, std::optional<std::string>> VCLCompilerImpl::compile(
     const std::shared_ptr<const ov::Model>& model,
-    const FilteredConfig& config,
+    const Config& config,
     const bool storeWeightlessCacheAttributeFlag) const {
     _logger.debug("compile start");
 
@@ -254,27 +205,24 @@ std::pair<ov::Tensor, std::optional<std::string>> VCLCompilerImpl::compile(
     compilerVersion.major = _compilerProperties.version.major;
     compilerVersion.minor = _compilerProperties.version.minor;
 
-    const auto isOptionValueSupportedByCompiler = [this](const std::string& optionName,
-                                                         const std::optional<std::string>& optionValue) {
+    const auto isOptionSupportedByCompiler = [this](const std::string& optionName,
+                                                    const std::optional<std::string>& optionValue = std::nullopt) {
         return is_option_supported(optionName, optionValue);
     };
     auto serializedIR = compiler_utils::serializeIR(model,
                                                     compilerVersion,
                                                     maxOpsetVersion,
                                                     config.get<MODEL_SERIALIZER_VERSION>(),
-                                                    isOptionValueSupportedByCompiler,
+                                                    isOptionSupportedByCompiler,
                                                     false,
                                                     storeWeightlessCacheAttributeFlag);
-    FilteredConfig updatedConfig = config;
+    Config updatedConfig = config;
     if (is_option_supported(ov::intel_npu::model_serializer_version.name())) {
         updatedConfig.update(ov::intel_npu::model_serializer_version.name(),
                              MODEL_SERIALIZER_VERSION::toString(serializedIR.serializerVersion));
     }
 
     std::string buildFlags;
-    const auto isOptionSupportedByCompiler = [this](const std::string& optionName) {
-        return is_option_supported(optionName);
-    };
 
     _logger.debug("create build flags");
     buildFlags += compiler_utils::serializeIOInfo(model, true);
@@ -366,7 +314,7 @@ std::pair<ov::Tensor, std::optional<std::string>> VCLCompilerImpl::compile(
 
 std::pair<std::vector<ov::Tensor>, std::optional<std::string>> VCLCompilerImpl::compileWsOneShot(
     const std::shared_ptr<ov::Model>& model,
-    const FilteredConfig& config) const {
+    const Config& config) const {
     _logger.debug("compileWsOneShot start");
 
     /// Check the linked vcl version whether supported in plugin
@@ -387,27 +335,24 @@ std::pair<std::vector<ov::Tensor>, std::optional<std::string>> VCLCompilerImpl::
     compilerVersion.major = _compilerProperties.version.major;
     compilerVersion.minor = _compilerProperties.version.minor;
 
-    const auto isOptionValueSupportedByCompiler = [this](const std::string& optionName,
-                                                         const std::optional<std::string>& optionValue) {
+    const auto isOptionSupportedByCompiler = [this](const std::string& optionName,
+                                                    const std::optional<std::string>& optionValue = std::nullopt) {
         return is_option_supported(optionName, optionValue);
     };
     auto serializedIR = compiler_utils::serializeIR(model,
                                                     compilerVersion,
                                                     maxOpsetVersion,
                                                     config.get<MODEL_SERIALIZER_VERSION>(),
-                                                    isOptionValueSupportedByCompiler,
+                                                    isOptionSupportedByCompiler,
                                                     false,
                                                     true);
-    FilteredConfig updatedConfig = config;
+    Config updatedConfig = config;
     if (is_option_supported(ov::intel_npu::model_serializer_version.name())) {
         updatedConfig.update(ov::intel_npu::model_serializer_version.name(),
                              MODEL_SERIALIZER_VERSION::toString(serializedIR.serializerVersion));
     }
 
     std::string buildFlags;
-    const auto isOptionSupportedByCompiler = [this](const std::string& optionName) {
-        return is_option_supported(optionName);
-    };
 
     _logger.debug("create build flags");
     buildFlags += compiler_utils::serializeIOInfo(model, true);
@@ -482,71 +427,20 @@ std::pair<std::vector<ov::Tensor>, std::optional<std::string>> VCLCompilerImpl::
 
 std::pair<ov::Tensor, std::optional<std::string>> VCLCompilerImpl::compileWsIterative(
     const std::shared_ptr<ov::Model>& model,
-    const FilteredConfig& config,
+    const Config& config,
     size_t callNumber) const {
     _logger.debug("compileWsIterative start");
-    FilteredConfig updatedConfig = config;
+    Config updatedConfig = config;
     updatedConfig.update(ov::intel_npu::ws_compile_call_number.name(), std::to_string(callNumber));
     // Return the compatibility descriptor together with the compiled blob.
     return compile(model, updatedConfig, true);
-}
-
-std::vector<ov::ProfilingInfo> VCLCompilerImpl::process_profiling_output(const std::vector<uint8_t>& profData,
-                                                                         const std::vector<uint8_t>& network) const {
-    _logger.debug("process_profiling_output start");
-
-    vcl_profiling_handle_t profilingHandle;
-    vcl_profiling_input_t profilingInput = {network.data(), network.size(), profData.data(), profData.size()};
-    vcl_log_handle_t logHandle;
-    THROW_ON_FAIL_FOR_VCL(*_functions,
-                          "vclProfilingCreate",
-                          _functions->vclProfilingCreate(&profilingInput, &profilingHandle, &logHandle),
-                          nullptr);
-
-    vcl_profiling_properties_t profProperties;
-    THROW_ON_FAIL_FOR_VCL(*_functions,
-                          "vclProfilingGetProperties",
-                          _functions->vclProfilingGetProperties(profilingHandle, &profProperties),
-                          logHandle);
-
-    _logger.info("VCL Profiling Properties: Version: %d.%d",
-                 profProperties.version.major,
-                 profProperties.version.minor);
-
-    // We only use layer level info
-    vcl_profiling_request_type_t request = VCL_PROFILING_LAYER_LEVEL;
-
-    vcl_profiling_output_t profOutput;
-    profOutput.data = NULL;
-    THROW_ON_FAIL_FOR_VCL(*_functions,
-                          "vclGetDecodedProfilingBuffer",
-                          _functions->vclGetDecodedProfilingBuffer(profilingHandle, request, &profOutput),
-                          logHandle);
-    if (profOutput.data == NULL) {
-        OPENVINO_THROW("Failed to get VCL profiling output");
-    }
-
-    std::vector<ze_profiling_layer_info> layerInfo(profOutput.size / sizeof(ze_profiling_layer_info));
-    if (profOutput.size > 0) {
-        _logger.debug("VCL profiling output size: %d", profOutput.size);
-        std::memcpy(layerInfo.data(), profOutput.data, profOutput.size);
-    }
-
-    THROW_ON_FAIL_FOR_VCL(*_functions,
-                          "vclProfilingDestroy",
-                          _functions->vclProfilingDestroy(profilingHandle),
-                          logHandle);
-
-    // Return processed profiling info
-    return intel_npu::profiling::convertLayersToIeProfilingInfo(layerInfo);
 }
 
 uint32_t VCLCompilerImpl::get_version() const {
     return ZE_MAKE_VERSION(_compilerProperties.version.major, _compilerProperties.version.minor);
 }
 
-ov::SupportedOpsMap VCLCompilerImpl::query(const std::shared_ptr<const ov::Model>& model,
-                                           const FilteredConfig& config) const {
+ov::SupportedOpsMap VCLCompilerImpl::query(const std::shared_ptr<const ov::Model>& model, const Config& config) const {
     _logger.debug("query start");
 
     /// Check the linked vcl version whether supported in plugin
@@ -566,25 +460,22 @@ ov::SupportedOpsMap VCLCompilerImpl::query(const std::shared_ptr<const ov::Model
     ze_graph_compiler_version_info_t compilerVersion;
     compilerVersion.major = _compilerProperties.version.major;
     compilerVersion.minor = _compilerProperties.version.minor;
-    FilteredConfig updatedConfig = config;
-    const auto isOptionValueSupportedByCompiler = [this](const std::string& optionName,
-                                                         const std::optional<std::string>& optionValue) {
+    Config updatedConfig = config;
+    const auto isOptionSupportedByCompiler = [this](const std::string& optionName,
+                                                    const std::optional<std::string>& optionValue = std::nullopt) {
         return is_option_supported(optionName, optionValue);
     };
     auto serializedIR = compiler_utils::serializeIR(model,
                                                     compilerVersion,
                                                     maxOpsetVersion,
                                                     config.get<MODEL_SERIALIZER_VERSION>(),
-                                                    isOptionValueSupportedByCompiler);
+                                                    isOptionSupportedByCompiler);
     if (is_option_supported(ov::intel_npu::model_serializer_version.name())) {
         updatedConfig.update(ov::intel_npu::model_serializer_version.name(),
                              MODEL_SERIALIZER_VERSION::toString(serializedIR.serializerVersion));
     }
 
     std::string buildFlags;
-    const auto isOptionSupportedByCompiler = [this](const std::string& optionName) {
-        return is_option_supported(optionName);
-    };
     buildFlags += compiler_utils::serializeConfig(updatedConfig, compilerVersion, isOptionSupportedByCompiler);
     _logger.debug("queryImpl build flags : %s", buildFlags.c_str());
 
@@ -626,7 +517,7 @@ ov::SupportedOpsMap VCLCompilerImpl::query(const std::shared_ptr<const ov::Model
 
 std::vector<std::string> VCLCompilerImpl::get_supported_options() const {
     _logger.debug("get_supported_options start");
-    size_t str_size = 0;
+    uint64_t str_size = 0;
     THROW_ON_FAIL_FOR_VCL(*_functions,
                           "vclGetCompilerSupportedOptions",
                           _functions->vclGetCompilerSupportedOptions(_compilerHandle, nullptr, &str_size),
@@ -644,27 +535,42 @@ std::vector<std::string> VCLCompilerImpl::get_supported_options() const {
                           _functions->vclGetCompilerSupportedOptions(_compilerHandle, options.data(), &str_size),
                           _logHandle);
 
-    _logger.debug("Option list size %d, got option list", str_size);
+    _logger.debug("Option list size %" PRIu64 ", got option list", str_size);
 
-    // VCL hands back a char buffer that may carry trailing NULs. Trimming and tokenising here keeps that
-    // calling convention out of IVCLCompiler.
-    auto trailingNul = std::find(options.begin(), options.end(), '\0');
-    std::string optionsStr(options.begin(), trailingNul);
-
-    // Marker grepped by tests/functional/internal/plugin/test_compiler_option_support_helper.cpp to
-    // assert the bulk retrieval runs exactly once per compiler-type key. Keep the text in sync.
-    _logger.debug("VCLCompilerImpl return supported_options: %s", optionsStr.c_str());
-
-    std::vector<std::string> result;
-    std::istringstream iss(optionsStr);
-    std::string token;
-    while (iss >> token) {
-        result.push_back(token);
+    size_t optionsSize = options.size();
+    while (optionsSize > 0 && options[optionsSize - 1] == '\0') {
+        --optionsSize;
     }
-    return result;
+    if (optionsSize == 0) {
+        return {};
+    }
+
+    std::string compilerOptionsStr(options.data(), optionsSize);
+    _logger.debug("VCLCompilerImpl return supported_options: %s", compilerOptionsStr.c_str());
+    // vectorize string
+    std::istringstream suppstream(compilerOptionsStr);
+    std::vector<std::string> compilerOpts;
+    std::string option;
+    while (suppstream >> option) {
+        compilerOpts.push_back(option);
+    }
+
+    _optionSupportCache.setSupportedOptions(compilerOpts);
+
+    return compilerOpts;
 }
 
 bool VCLCompilerImpl::is_option_supported(const std::string& option, const std::optional<std::string>& optValue) const {
+    // The cache is keyed by option name alone, so it can only answer queries that do not carry a value.
+    const bool useCache = !optValue.has_value();
+    if (useCache) {
+        const auto cachedSupport = _optionSupportCache.isOptionSupported(option);
+        if (cachedSupport.has_value()) {
+            return cachedSupport.value();
+        }
+    }
+
+    bool supported = false;
     try {
         const char* optname_ch = option.c_str();
         const char* optvalue_ch = optValue.has_value() ? optValue.value().c_str() : nullptr;
@@ -672,12 +578,17 @@ bool VCLCompilerImpl::is_option_supported(const std::string& option, const std::
                               "vclGetCompilerIsOptionSupported",
                               _functions->vclGetCompilerIsOptionSupported(_compilerHandle, optname_ch, optvalue_ch),
                               _logHandle);
-        return true;
+        supported = true;
     } catch (const std::exception& e) {
         // The API is only supported in new version, just add log here
         _logger.debug("Exception in is_option_supported: %s", e.what());
     }
-    return false;
+
+    if (useCache) {
+        _optionSupportCache.addSupportedOption(option, supported);
+    }
+
+    return supported;
 }
 
 }  // namespace intel_npu

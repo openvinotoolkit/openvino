@@ -13,7 +13,7 @@
 namespace ov::intel_gpu::ocl {
 namespace {
 
-static std::string get_broadcast_input_str(const size_t input_rank, const int64_t axes, const int64_t val) {
+std::string get_broadcast_input_str(const size_t input_rank, const int64_t axes, const int64_t val) {
     std::vector<std::string> dims;
     if (input_rank == 1) {
         dims = {"x"};
@@ -78,11 +78,132 @@ size_t get_beam_table_id(const std::shared_ptr<const scaled_dot_product_attentio
 // innermost dimension (head_size) of K/V layouts.  Any code that reads head_size
 // from K/V layouts must use the logical (un-halved) size from the query layout.
 bool SDPABase::is_int4_kv_cache(const kernel_impl_params& params) {
+    if (params.is_type<scaled_dot_product_attention>()) {
+        const auto& desc = params.typed_desc<scaled_dot_product_attention>();
+        return desc->is_kv_compressed && data_type_traits::is_i4_u4(desc->quantization_attributes.quantization_dt);
+    }
+
     const auto kv_cache_dt = params.get_program().get_config().get_kv_cache_precision();
-    return ov::element::Type(kv_cache_dt).bitwidth() == 4;
+    return data_type_traits::is_i4_u4(kv_cache_dt);
 }
 
-std::pair<int64_t, int64_t> SDPABase::get_gqa_params(const kernel_impl_params& params) const {
+bool SDPABase::has_transposed_v(const kernel_impl_params& params) {
+    if (!params.is_type<scaled_dot_product_attention>()) {
+        return false;
+    }
+    const auto& order = params.typed_desc<scaled_dot_product_attention>()->input_v_transpose_order;
+    if (order.empty()) {
+        return false;
+    }
+    const auto ext = extend_order_in_num_heads_dim(order);
+    return ext.size() == 4 && ext[2] == 3 && ext[3] == 2;
+}
+
+bool SDPABase::transposed_v_reader_ok(const kernel_impl_params& params) {
+    if (!has_transposed_v(params)) {
+        return false;
+    }
+    const auto desc = params.typed_desc<scaled_dot_product_attention>();
+    const auto& v = params.get_input_layout(2);
+    // f16 (v_tile_t), or the per-channel i8 cache (v_t_i8_read; on xe_hpg also the xe_hpg PREFILL kernel's and the opt
+    // single-token stage's reads), or the packed 4-bit one (two channels per byte, the same rows and readers).
+    const bool f16_v = !desc->is_kv_compressed && v.data_type == ov::element::f16;
+    const bool per_channel_v = desc->is_kv_compressed && has_per_channel_compressed_kv(params);
+    const bool i8_per_channel_v = per_channel_v && !is_int4_kv_cache(params) && v.data_type == ov::element::i8;
+    const bool u4_per_channel_v = per_channel_v && is_int4_kv_cache(params) && data_type_traits::is_i8_u8(v.data_type);
+    return cldnn::paged_attention::sdpa_ocl_selected(params.get_device_info()) && (f16_v || i8_per_channel_v || u4_per_channel_v) &&
+           v.get_partial_shape().size() == 4 && format::is_simple_data_format(v.format);
+}
+
+bool SDPABase::opt_single_token_reads_transposed_v(const kernel_impl_params& params) {
+    const bool f16_v = !params.typed_desc<scaled_dot_product_attention>()->is_kv_compressed && params.get_input_layout(2).data_type == ov::element::f16;
+    return params.get_device_info().arch == cldnn::gpu_arch::xe_hpg && transposed_v_reader_ok(params) && (f16_v || opt_single_token_reads_per_channel(params));
+}
+
+bool SDPABase::opt_single_token_reads_per_channel(const kernel_impl_params& params) {
+    if (params.get_device_info().arch != cldnn::gpu_arch::xe_hpg || !has_per_channel_compressed_kv(params)) {
+        return false;
+    }
+    const auto& qa = params.typed_desc<scaled_dot_product_attention>()->quantization_attributes;
+    const auto k_dt = params.get_input_layout(1).data_type;
+    const auto v_dt = params.get_input_layout(2).data_type;
+    // An i8 cache, or a 4-bit one (two channels per i8 / u8 byte, IS_INT4_COMPRESSED).
+    const bool i8 = qa.quantization_dt == ov::element::i8 && k_dt == ov::element::i8 && v_dt == ov::element::i8;
+    const bool int4 = (qa.quantization_dt == ov::element::u4 || qa.quantization_dt == ov::element::i4) && data_type_traits::is_i8_u8(k_dt) &&
+                      data_type_traits::is_i8_u8(v_dt);
+    return qa.output_storage_type == ov::op::internal::DynamicQuantize::OutputStorageType::Planar && params.get_input_layout(0).data_type == ov::element::f16 &&
+           (i8 || int4);
+}
+
+bool SDPABase::has_per_channel_compressed_kv(const kernel_impl_params& params) {
+    if (!params.is_type<scaled_dot_product_attention>()) {
+        return false;
+    }
+    const auto desc = params.typed_desc<scaled_dot_product_attention>();
+    if (!desc->is_kv_compressed) {
+        return false;
+    }
+    // The attribute decides when it says so (the scale shapes may be dynamic at build time): a head dim that is not
+    // grouped means a scale per channel. Per-token compression always groups it.
+    const auto& group_sizes = desc->quantization_attributes.group_sizes;
+    if (!group_sizes.empty() && group_sizes.back() == 1) {
+        return true;
+    }
+    const auto data_inputs_num = get_data_inputs_num(*desc);
+    const auto is_per_channel_scale = [&params](size_t scale_idx) {
+        const auto& shape = params.input_layouts[scale_idx].get_partial_shape();
+        return shape.rank().is_static() && shape.rank().get_length() == 4 && shape[2].is_static() && shape[2].get_length() == 1 && shape[3].is_static() &&
+               shape[3].get_length() > 1;
+    };
+    return is_per_channel_scale(data_inputs_num) || is_per_channel_scale(data_inputs_num + 1);
+}
+
+// Returns the effective K head size as actually used by SDPA-family OCL kernels (SDPAOpt/SDPAOcl
+// and PagedAttentionOpt share this via SDPABase). For PagedAttention this is simply the descriptor
+// field; for SDPA it is derived from the K input layout (honoring the transpose order), with the
+// int4 KV-cache override (physical K layout is packed to half size; use the logical, un-halved
+// head size taken from the query layout instead).
+int64_t SDPABase::get_effective_k_head_size(const kernel_impl_params& params) {
+    if (params.is_type<paged_attention>()) {
+        const auto desc = params.typed_desc<paged_attention>();
+        return static_cast<int64_t>(desc->k_head_size);
+    }
+
+    const auto desc = params.typed_desc<scaled_dot_product_attention>();
+
+    // 4-bit KV-cache: K layout has head_size/2 due to u4→i8 packing.
+    // Use logical head size from query (which is not packed) instead.
+    if (desc->is_kv_compressed && SDPABase::is_int4_kv_cache(params)) {
+        auto extended_input_q_transpose_order = extend_order_in_num_heads_dim(desc->input_q_transpose_order);
+        return get_head_size(params.get_input_layout(0), extended_input_q_transpose_order);
+    }
+
+    auto extended_input_k_transpose_order = extend_order_in_num_heads_dim(desc->input_k_transpose_order);
+    return get_head_size(params.get_input_layout(1), extended_input_k_transpose_order);
+}
+
+// Returns the effective V head size. See get_effective_k_head_size() for details; the only
+// difference is that this is derived from the V input layout / v_head_size descriptor field.
+int64_t SDPABase::get_effective_v_head_size(const kernel_impl_params& params) {
+    if (params.is_type<paged_attention>()) {
+        const auto desc = params.typed_desc<paged_attention>();
+        return static_cast<int64_t>(desc->v_head_size);
+    }
+
+    const auto desc = params.typed_desc<scaled_dot_product_attention>();
+
+    // 4-bit KV-cache: V layout has head_size/2 due to u4→i8 packing.
+    // Use logical head size from query (which is not packed) instead.
+    if (desc->is_kv_compressed && SDPABase::is_int4_kv_cache(params)) {
+        auto extended_input_q_transpose_order = extend_order_in_num_heads_dim(desc->input_q_transpose_order);
+        return get_head_size(params.get_input_layout(0), extended_input_q_transpose_order);
+    }
+
+    auto extended_input_v_transpose_order = extend_order_in_num_heads_dim(desc->input_v_transpose_order);
+    return get_head_size(params.get_input_layout(2), extended_input_v_transpose_order);
+}
+
+std::pair<int64_t, int64_t> SDPABase::get_gqa_params(const kernel_impl_params& params) {
     if (params.is_type<scaled_dot_product_attention>()) {
         auto desc = params.typed_desc<scaled_dot_product_attention>();
         auto transpose_pshape = [](const ov::PartialShape& pshape, const std::vector<int64_t>& order) {
@@ -207,6 +328,8 @@ sdpa_configuration SDPABase::get_sdpa_configuration(const kernel_impl_params& im
     // figure out sdpa input number: QKV + attention_mask + scale, exclude: beam table, key compression scale/zp, value compression scale/zp
     config.input_num = get_data_inputs_num(*desc);
 
+    config.sliding_window = desc->sliding_window;
+
     return config;
 }
 
@@ -229,12 +352,14 @@ JitConstants SDPABase::get_jit_constants(const kernel_impl_params& params) const
 
         jit.make("IS_CAUSAL", desc->is_causal);
         jit.make("CAUSAL_MASK_LOWER_RIGHT", desc->causal_lower_right);
+        jit.make("SLIDING_WINDOW_SIZE", desc->sliding_window);
         if (desc->has_sink_input) {
             jit.make("SINK_DATA_T", to_ocl_type(params.input_layouts[5].data_type));
             jit.make("HAS_SINK_INPUT", 1);
         }
         jit.make("IS_KV_COMPRESSED", desc->is_kv_compressed);
         jit.make("IS_INT4_COMPRESSED", desc->is_kv_compressed && SDPABase::is_int4_kv_cache(params));
+        jit.make("IS_INT4_SIGNED", desc->is_kv_compressed && desc->quantization_attributes.quantization_dt == ov::element::i4);
         GPU_DEBUG_TRACE_DETAIL << "desc->is_kv_compressed = " << desc->is_kv_compressed << std::endl;
 
         const auto& in_offsets_map = params.in_port_to_shape_info_offset;
@@ -313,10 +438,14 @@ JitConstants SDPABase::get_jit_constants(const kernel_impl_params& params) const
 
         jit.make("TARGET_SEQ_LEN", q_jitter.dim(get_transposed_channel(ChannelName::Y, extended_input_q_transpose_order)));
         jit.make("SOURCE_SEQ_LEN", k_jitter.dim(get_transposed_channel(ChannelName::Y, extended_input_k_transpose_order)));
+        jit.make("Q_BATCH_NUM", q_jitter.dim(get_transposed_channel(ChannelName::BATCH, extended_input_q_transpose_order)));
+        jit.make("K_BATCH_NUM", k_jitter.dim(get_transposed_channel(ChannelName::BATCH, extended_input_k_transpose_order)));
+        jit.make("V_BATCH_NUM", v_jitter.dim(get_transposed_channel(ChannelName::BATCH, extended_input_v_transpose_order)));
 
         auto get_static_or_runtime_dim = [](int64_t dim, std::string runtime_dim, const char* dim_name) {
-            if (dim < 0)
+            if (dim < 0) {
                 return runtime_dim;
+            }
 
             return std::to_string(ensure_positive_dim(dim, dim_name, "SDPA: invalid non-positive ", " for JIT constants generation"));
         };
@@ -361,7 +490,7 @@ JitConstants SDPABase::get_jit_constants(const kernel_impl_params& params) const
         jit.make("KV_NUM_HEADS", desc->kv_heads_num);
 
         if (desc->scale_val.has_value()) {
-            jit.make("STATIC_SCALE_VALUE_INV", 1.0f / desc->scale_val.value());
+            jit.make("STATIC_SCALE_VALUE_INV", 1.0F / desc->scale_val.value());
             jit.make("STATIC_SCALE_VALUE", desc->scale_val.value());
         } else {
             jit.make("HAS_SCALE_INPUT", 1);
@@ -411,14 +540,49 @@ kernel_impl_params SDPABase::static_canonicalize_shapes(const kernel_impl_params
         return padding(pad_low, pad_up, input_padding._dynamic_dims_mask);
     };
 
+    // The padding (values and dynamic-pad bits) of a mask follows its axes when `count` unit axes are inserted at `at`.
+    auto insert_padding_axes = [](const padding& input_padding, size_t input_rank, size_t at, size_t count) {
+        std::vector<ov::Dimension::value_type> pad_low(input_padding._lower_size.begin(), input_padding._lower_size.begin() + input_rank);
+        std::vector<ov::Dimension::value_type> pad_up(input_padding._upper_size.begin(), input_padding._upper_size.begin() + input_rank);
+        pad_low.insert(pad_low.begin() + at, count, 0);
+        pad_up.insert(pad_up.begin() + at, count, 0);
+        padding::DynamicDimsMask dynamic_dims;
+        for (size_t i = 0; i < input_rank; ++i) {
+            dynamic_dims[i < at ? i : i + count] = input_padding._dynamic_dims_mask[i];
+        }
+        return padding(pad_low, pad_up, dynamic_dims);
+    };
+
     const auto attn_mask_idx = 3;
+    // An attention_mask input with an empty (rank 0) shape is just a placeholder (e.g. used when only a
+    // scalar attn_mask_val is provided, or no mask is used at all) and must remain scalar - do not extend
+    // it to a false higher-rank shape, otherwise it becomes indistinguishable from a real static mask.
     if (updated_impl_params.input_layouts.size() > attn_mask_idx) {
-        const auto attn_mask_shape = updated_impl_params.input_layouts[attn_mask_idx].get_partial_shape();
-        updated_impl_params.input_layouts[attn_mask_idx].set_partial_shape(extend_shape_to_rank_from_begin(attn_mask_shape));
+        auto& attn_mask_layout = updated_impl_params.input_layouts[attn_mask_idx];
+        const auto attn_mask_shape = attn_mask_layout.get_partial_shape();
+        const size_t attn_mask_rank = attn_mask_shape.size();
+        // A rank-3 mask [B, Lq, Lk] of a rank-3 SDPA is aligned with Q/K/V [B, L, E] and gets their num_heads dim. Prepending a
+        // 1 ([1, B, Lq, Lk]) would read B as num_heads and make every batch use mask[0]. Other masks are extended from the begin.
+        const bool mask_aligned_with_3d_qkv = attn_mask_rank == 3 && updated_impl_params.input_layouts[0].get_partial_shape().size() == 3;
+        if (attn_mask_rank != 0 && attn_mask_rank < 4) {
+            attn_mask_layout.set_partial_shape(mask_aligned_with_3d_qkv ? extend_pshape_to_rank_in_num_heads_dim(attn_mask_shape)
+                                                                        : extend_shape_to_rank_from_begin(attn_mask_shape));
+            // A cropped (in-place) mask is padded: keep the padding on its axes, the offset and pitches follow it. A dynamic
+            // padding has zero sizes at compile time, which `operator bool` does not count.
+            if (attn_mask_layout.data_padding || attn_mask_layout.data_padding.is_dynamic()) {
+                attn_mask_layout.data_padding =
+                    insert_padding_axes(attn_mask_layout.data_padding, attn_mask_rank, mask_aligned_with_3d_qkv ? 1 : 0, 4 - attn_mask_rank);
+            }
+        }
     }
 
     // For scale of 1D tensor or attention_mask of empty shape, use extend_shape_to_rank_from_end as before
-    for (auto& input_layout : updated_impl_params.input_layouts) {
+    for (size_t idx = 0; idx < updated_impl_params.input_layouts.size(); ++idx) {
+        if (idx == attn_mask_idx && updated_impl_params.input_layouts[idx].get_partial_shape().size() == 0) {
+            // Keep the placeholder attention_mask scalar.
+            continue;
+        }
+        auto& input_layout = updated_impl_params.input_layouts[idx];
         size_t input_rank = input_layout.get_partial_shape().size();
         input_layout.set_partial_shape(input_rank <= 1 ? extend_shape_to_rank_from_end(input_layout.get_partial_shape())
                                                        : extend_pshape_to_rank_in_num_heads_dim(input_layout.get_partial_shape()));
@@ -459,6 +623,12 @@ void SDPAImplBase::update(cldnn::primitive_inst& inst, const RuntimeParams& impl
 
         // SDPA maybe 3D or 4D, need shape_canonicalization to 4D
         auto new_impl_params = SDPABase::requires_shape_canonicalization(impl_params) ? SDPABase::static_canonicalize_shapes(impl_params) : impl_params;
+        // fill_shape_info_data() takes a dynamic pad's position from the node's mask layout and its value from this layout at
+        // the same index, so it gets the mask's own padding; the kernel reads those slots on the canonical axes.
+        const size_t attn_mask_idx = 3;
+        if (new_impl_params.input_layouts.size() > attn_mask_idx) {
+            new_impl_params.input_layouts[attn_mask_idx].data_padding = impl_params.input_layouts[attn_mask_idx].data_padding;
+        }
         inst.update_shape_info_tensor(new_impl_params);
     } else {
         // PA needn't do shape_canonicalization
