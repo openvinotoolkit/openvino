@@ -346,6 +346,44 @@ TEST_F(LLMSwaCacheTest, ChunkedPrefillUpdatesWindowAndHandsOffToGenerate) {
     }
 }
 
+// With a window that is not a multiple of the KV alignment (16), the shrunk generate SWA past
+// (align(40 + 1) - 1 = 47) is one token smaller than the shrunk prefill SWA past
+// (align(40 + 32) - 32 = 48). bind_past_kv() must not re-create the prefill tensor over the
+// smaller generate buffer, otherwise zeroing / writing the prefill past overflows the heap.
+TEST_F(LLMSwaCacheTest, PrefillSwaPastIsNotBoundToSmallerGeneratePast) {
+    constexpr size_t kLargeChunk = 32;
+    constexpr size_t kNonAlignedWindow = 40;
+    init({{"NPUW_LLM_PREFILL_HINT", "DYNAMIC"}, {"NPUW_LLM_PREFILL_CHUNK_SIZE", std::to_string(kLargeChunk)}},
+         kNonAlignedWindow);
+    const auto& swa_names = LLMSwaCacheTestAccess::swa_past_names(*m_request);
+    ASSERT_FALSE(swa_names.empty());
+
+    for (const auto& name : swa_names) {
+        auto prefill_past = LLMSwaCacheTestAccess::prefill_past(*m_request, name);
+        auto generate_past = LLMSwaCacheTestAccess::generate_past(*m_request, name);
+        ASSERT_GT(prefill_past->get_byte_size(), generate_past->get_byte_size()) << name;
+        EXPECT_NE(prefill_past->data(), generate_past->data()) << name;
+    }
+
+    // Chunk 1 (intermediate) is merged into the prefill past (color 1); chunk 2 (final) is not.
+    run_prefill(2 * kLargeChunk);
+
+    const auto& desc = LLMSwaCacheTestAccess::desc(*m_request);
+    for (const auto& name : swa_names) {
+        const auto dim = LLMSwaCacheTestAccess::kv_dim(*m_request, name, desc.v_tensors_transposed_pre);
+        auto past = LLMSwaCacheTestAccess::prefill_past(*m_request, name);
+        const auto capacity = static_cast<uint32_t>(past->get_shape()[dim]);
+
+        auto merged = ov::npuw::util::make_tensor_slice(past, dim, 0u, static_cast<uint32_t>(kLargeChunk));
+        EXPECT_EQ(materialize_bytes(merged), std::vector<uint8_t>(merged->get_byte_size(), 1u)) << name;
+
+        auto unwritten = ov::npuw::util::make_tensor_slice(past, dim, static_cast<uint32_t>(kLargeChunk), capacity);
+        EXPECT_EQ(materialize_bytes(unwritten), std::vector<uint8_t>(unwritten->get_byte_size(), 0u)) << name;
+    }
+
+    run_generate_step(2 * kLargeChunk);
+}
+
 // share_across_generate_variants() should alias every SWA past tensor from the
 // largest generate variant onto the smaller ones, not just shape-match them.
 TEST_F(LLMSwaCacheTest, SharesSwaPastTensorsAcrossGenerateVariants) {
