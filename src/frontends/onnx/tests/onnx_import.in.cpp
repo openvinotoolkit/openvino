@@ -335,6 +335,26 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_expand_model_with_initializers) {
     test_case.run();
 }
 
+OPENVINO_TEST(${BACKEND_NAME}, onnx_celu_with_initializers_constant_folding) {
+    const auto model = convert_model("transformations/celu_with_initializers.onnx");
+    ov::pass::ConstantFolding().run_on_model(model);
+
+    const auto folded = ov::as_type_ptr<op::v0::Constant>(model->get_result()->get_input_node_shared_ptr(0));
+    ASSERT_NE(folded, nullptr);
+    EXPECT_EQ(folded->cast_vector<float>(), (std::vector<float>{0.5f, 1.0f, 1.5f, 2.0f}));
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_celu_float16_with_initializers_constant_folding) {
+    const auto model = convert_model("transformations/celu_float16_with_initializers_opset28.onnx");
+    ov::pass::ConstantFolding().run_on_model(model);
+
+    const auto folded = ov::as_type_ptr<op::v0::Constant>(model->get_result()->get_input_node_shared_ptr(0));
+    ASSERT_NE(folded, nullptr);
+    EXPECT_EQ(folded->get_element_type(), element::f16);
+    // ONNX 1.23 reference for x = {-3, -0.5, 0.5, 3}, alpha = 2.
+    EXPECT_EQ(folded->cast_vector<float>(), (std::vector<float>{-1.5537109375f, -0.4423828125f, 0.5f, 3.0f}));
+}
+
 OPENVINO_TEST(${BACKEND_NAME}, onnx_col2im_default) {
     const auto model = convert_model("col2im_2D_default_opset_18.onnx");
     auto test_case = ov::test::TestCase(model, s_device);
