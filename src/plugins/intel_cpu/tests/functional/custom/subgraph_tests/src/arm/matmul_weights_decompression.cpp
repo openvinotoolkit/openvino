@@ -26,8 +26,11 @@ using namespace ov::test::utils;
 const std::vector<ov::AnyMap> dyn_quant_configs_kleidiai = {
     {ov::hint::dynamic_quantization_group_size(UINT64_MAX), ov::hint::inference_precision(ov::element::f32)},
     {ov::hint::dynamic_quantization_group_size(UINT64_MAX), ov::hint::inference_precision(ov::element::f16)}};
+// The KleidiAI executor fuses an activation only into an f32 output
+const ov::AnyMap enable_dyn_quant_config_kleidiai = {ov::hint::dynamic_quantization_group_size(UINT64_MAX),
+                                                     ov::hint::inference_precision(ov::element::f32)};
 const std::vector<ov::test::ElementType> decompression_precisions = {ov::element::f32};
-// KleidiAI executor do not support postOps fusion
+// Fused activations are covered by the Kleidiai_Activations suites below
 const std::vector<fusingSpecificParams> fusing_params{emptyFusingSpec};
 
 const std::vector<ov::test::ElementType> weights_precisions_kleidiai = {ov::element::i8, ov::element::i4};

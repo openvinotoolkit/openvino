@@ -57,6 +57,7 @@
 #    include "utils/precision_support.h"
 #endif
 #if defined(OV_CPU_WITH_KLEIDIAI)
+#    include "nodes/executors/kleidiai/kleidiai_mm.hpp"
 #    include "openvino/core/shape.hpp"
 #    include "utils/arm_isa_support.h"
 #endif
@@ -514,10 +515,13 @@ void FullyConnected::executeDynamicImpl(const dnnl::stream& strm) {
 
 bool FullyConnected::canFuse(const NodePtr& node) const {
 #if defined(OV_CPU_WITH_KLEIDIAI)
-    // Only Kleidiai kernels supports dynamic quantization for ARM and
-    // it doesn't support postOps fusion currently.
+    // Compressed weights are executed only by the KleidiAI executor, which supports a single fused activation
+    // that keeps an f32 output type. Fusing anything else would leave no executor that can run the node.
     if (getAlgorithm() == Algorithm::FullyConnectedCompressed &&
-        context->getConfig().fcDynamicQuantizationGroupSize == UINT64_MAX) {
+        (!fusedWith.empty() || node->getType() != Type::Eltwise ||
+         getOriginalOutputPrecisionAtPort(0) != ov::element::f32 ||
+         !MatMulKleidiAIExecutor::isSupportedActivation(node->getAlgorithm()) ||
+         node->getOriginalOutputPrecisionAtPort(0) != getOriginalOutputPrecisionAtPort(0))) {
         return false;
     }
 #endif
