@@ -904,7 +904,13 @@ void XmlDeserializer::set_constant_num_buffer(ov::AttributeAdapter<std::shared_p
             size);
         adapter.set(buffer);
     } else {
-        if (size < ((ov::shape_size(shape) * el_type.bitwidth() + 7) >> 3)) {
+        if (el_type.is_gguf_block()) {
+            OPENVINO_ASSERT(std::all_of(shape.begin(), shape.end(), [](int64_t dim) { return dim >= 0; }),
+                            "GGUF block Constant requires a static shape");
+            const auto expected_size = ov::util::get_memory_size_safe(el_type, ov::Shape(shape.begin(), shape.end()));
+            OPENVINO_ASSERT(expected_size && size == *expected_size,
+                            "GGUF block Constant shape and BIN size are inconsistent");
+        } else if (size < ((ov::shape_size(shape) * el_type.bitwidth() + 7) >> 3)) {
             OPENVINO_THROW("Attribute and shape size are inconsistent for ",
                            node_type,
                            " op!",

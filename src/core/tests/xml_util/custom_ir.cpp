@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -423,6 +424,54 @@ TEST_F(CustomIRTest, modified_serialization_deserialization) {
 
     const auto& [is_valid, error_msg] = model_comparator().compare(ov_model, drv_model);
     EXPECT_TRUE(is_valid) << error_msg;
+}
+
+TEST_F(CustomIRTest, gguf_block_constant_roundtrip_and_truncated_bin) {
+    for (const auto& test_case : {std::make_tuple(element::gguf_q4_k, Shape{2, 256}, size_t{288}),
+                                  std::make_tuple(element::gguf_q8_0, Shape{2, 32}, size_t{68})}) {
+        const auto& [type, shape, size] = test_case;
+        SCOPED_TRACE(type.get_type_name());
+        std::vector<uint8_t> bytes(size);
+        for (size_t index = 0; index < size; ++index)
+            bytes[index] = static_cast<uint8_t>(index);
+
+        std::shared_ptr<Constant> constant;
+        {
+            Tensor tensor(type, shape);
+            ASSERT_EQ(tensor.get_byte_size(), size);
+            EXPECT_THROW(tensor.get_strides(), ov::Exception);
+            std::memcpy(tensor.data(), bytes.data(), size);
+            constant = std::make_shared<Constant>(tensor);
+            EXPECT_EQ(constant->get_data_ptr(), tensor.data());
+        }
+        const auto clone = ov::as_type_ptr<Constant>(constant->clone_with_new_inputs({}));
+        ASSERT_NE(clone, nullptr);
+        ASSERT_EQ(clone->get_byte_size(), size);
+        EXPECT_EQ(std::memcmp(clone->get_data_ptr(), bytes.data(), size), 0);
+
+        ov::serialize(std::make_shared<Model>(OutputVector{clone}, ParameterVector{}), m_out_xml_path, m_out_bin_path);
+        ASSERT_EQ(std::filesystem::file_size(m_out_bin_path), size);
+        Core core;
+        {
+            const auto model = core.read_model(m_out_xml_path, m_out_bin_path);
+            const auto restored = ov::as_type_ptr<Constant>(model->get_results()[0]->get_input_node_shared_ptr(0));
+            ASSERT_NE(restored, nullptr);
+            EXPECT_EQ(restored->get_element_type(), type);
+            EXPECT_EQ(restored->get_shape(), shape);
+            ASSERT_EQ(restored->get_byte_size(), size);
+            EXPECT_EQ(std::memcmp(restored->get_data_ptr(), bytes.data(), size), 0);
+        }
+
+        std::filesystem::resize_file(m_out_bin_path, size - 1);
+        EXPECT_THROW(core.read_model(m_out_xml_path, m_out_bin_path), ov::Exception);
+
+        pugi::xml_document doc;
+        ASSERT_EQ(doc.load_file(m_out_xml_path.string().c_str()).status, pugi::status_ok);
+        auto layer = doc.child("net").child("layers").find_child_by_attribute("layer", "type", "Const");
+        ASSERT_TRUE(layer.child("data").attribute("size").set_value(static_cast<uint64_t>(size - 1)));
+        ASSERT_TRUE(doc.save_file(m_out_xml_path.string().c_str()));
+        EXPECT_THROW(core.read_model(m_out_xml_path, m_out_bin_path), ov::Exception);
+    }
 }
 
 /**
