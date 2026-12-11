@@ -138,9 +138,11 @@ static constexpr Property<float> sparse_weights_decompression_rate{"CPU_SPARSE_W
  * also resolves to a single stream with this property. Check get_property(ov::num_streams) on the
  * compiled model for the effective stream count.
  *
- * @note Falls back to the regular async pipeline (with a warning log) when exclusive async
- * requests are enabled or ov::hint::model_distribution_policy contains TENSOR_PARALLEL (with or
- * without ov::intel_cpu::enable_tensor_parallel); check get_property() for the effective value.
+ * @note Falls back to the regular async pipeline when exclusive async requests are enabled or
+ * ov::hint::model_distribution_policy contains TENSOR_PARALLEL (with or without
+ * ov::intel_cpu::enable_tensor_parallel). The fallback is reported only by this property's own
+ * get_property() on the compiled model, which returns the effective value (false); a log line is
+ * emitted in debug builds only.
  * @note CPU pinning defaults to false with this property, since inline inference would otherwise
  * change the caller thread's own affinity. Explicitly passing ov::hint::enable_cpu_pinning(true)
  * together with this property is rejected with an exception at compile_model() time.
