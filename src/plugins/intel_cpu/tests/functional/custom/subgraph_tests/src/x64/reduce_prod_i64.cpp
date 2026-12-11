@@ -7,6 +7,11 @@
 //
 //   Parameter(i32) -> Convert(i64) -> ReduceProd -> Result
 
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+
 #include "common_test_utils/ov_tensor_utils.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
@@ -46,10 +51,42 @@ protected:
     void generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) override {
         inputs.clear();
         const auto funcInput = function->input(0);
-        // |x| in [-2000, 2000): a product of 3+ elements usually overflows i32 but fits i64
-        auto tensor = ov::test::utils::create_and_fill_tensor(funcInput.get_element_type(),
-                                                              targetInputStaticShapes[0],
-                                                              ov::test::utils::InputGenerateData(-2000, 4000));
+        const auto& shape = targetInputStaticShapes[0];
+        const auto& axes = std::get<1>(GetParam());
+
+        // Fixed inputs whose products overflow i32 but stay within i64, so the reference never overflows:
+        // every element has magnitude in [m / 2, m], where m^k <= INT64_MAX for k reduced elements.
+        size_t reduced = 1;
+        for (const auto axis : axes) {
+            reduced *= shape[axis];
+        }
+        const auto fits_i64 = [reduced](int64_t m) {
+            int64_t product = 1;
+            for (size_t i = 0; i < reduced; ++i) {
+                if (product > std::numeric_limits<int64_t>::max() / m) {
+                    return false;
+                }
+                product *= m;
+            }
+            return true;
+        };
+        int64_t m = std::numeric_limits<int32_t>::max();
+        if (reduced > 1) {
+            // Start just above the k-th root of INT64_MAX and step down to the exact bound.
+            const auto root = std::pow(static_cast<double>(std::numeric_limits<int64_t>::max()), 1.0 / reduced);
+            m = std::min<int64_t>(m, static_cast<int64_t>(root) + 1);
+            while (!fits_i64(m)) {
+                --m;
+            }
+        }
+        const int64_t low = m / 2;
+
+        ov::Tensor tensor(funcInput.get_element_type(), shape);
+        auto* data = tensor.data<int32_t>();
+        for (size_t i = 0; i < tensor.get_size(); ++i) {
+            const auto magnitude = low + static_cast<int64_t>(i) % (m - low + 1);
+            data[i] = static_cast<int32_t>(i % 3 == 0 ? -magnitude : magnitude);
+        }
         inputs.insert({funcInput.get_node_shared_ptr(), tensor});
     }
 

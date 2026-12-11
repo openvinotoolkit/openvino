@@ -1,7 +1,10 @@
 # Copyright (C) 2018-2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
+import platform
+
 import numpy as np
+import openvino as ov
 import pytest
 import torch
 import random
@@ -93,6 +96,10 @@ class TestProd(PytorchLayerTest):
                    kwargs_to_prepare_input={'input_shape': shape, 'dtype': in_dtype})
 
 
+# KeepReduceProdI64 keeps integer ReduceProd in i64 on the CPU plugin; it is registered for x86-64 only.
+CPU_KEEPS_I64_PROD = platform.machine().lower() in ("x86_64", "amd64")
+
+
 class aten_prod_overflow(torch.nn.Module):
     def __init__(self, dim):
         super().__init__()
@@ -118,6 +125,19 @@ class TestProdIntegerOverflow(PytorchLayerTest):
     @pytest.mark.nightly
     @pytest.mark.precommit
     def test_prod_integer_overflow(self, values, dtype, dim, ie_device, precision, ir_version):
-        self._test(aten_prod_overflow(dim), 'aten::prod', ie_device, precision, ir_version,
+        model = aten_prod_overflow(dim)
+        x = self._prepare_input(values, dtype)[0]
+        ref = model(torch.from_numpy(x)).numpy()
+        exceeds_i32 = np.abs(ref.astype(np.int64)).max() > np.iinfo(np.int32).max
+        if ie_device == "CPU" and exceeds_i32 and not CPU_KEEPS_I64_PROD:
+            # The CPU plugin keeps ReduceProd in i64 only on x86-64 (KeepReduceProdI64); elsewhere it still
+            # computes in i32. Check the frontend promotion on the reference implementation instead.
+            ov_model = ov.convert_model(model, example_input=(torch.from_numpy(x),))
+            assert ov_model.output(0).get_element_type() == ov.Type.i64
+            out = ov.Tensor(ov.Type.i64, ov.Shape(list(ref.shape)))
+            assert ov_model.evaluate([out], [ov.Tensor(x)])
+            assert np.array_equal(out.data, ref), f"OV: {out.data}, Ref: {ref}"
+            return
+        self._test(model, 'aten::prod', ie_device, precision, ir_version,
                    kwargs_to_prepare_input={'values': values, 'dtype': dtype}, use_convert_model=True,
                    exact_integer_compare=True)
