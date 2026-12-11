@@ -33,8 +33,7 @@ enum class ContextType {
     OCL = 0,        //!< Pure OpenCL context
     VA_SHARED = 1,  //!< Context shared with a video decoding device
     ZE = 2,         //!< Pure Level Zero context
-    SYCL = 3,       //!< Pure SYCL context. ocl_context holds a pointer to the plugin-owned sycl::context;
-                    //!< native handles (OpenCL, Level Zero, etc.) can be obtained via sycl::get_native<backend>().
+    SYCL = 3,       //!< Pure SYCL context. See ocl_context for the type of its context handle
 };
 
 /** @cond INTERNAL */
@@ -72,15 +71,21 @@ inline std::istream& operator>>(std::istream& is, ContextType& context_type) {
 /** @endcond */
 
 /**
- * @brief Shared device context type: can be either pure OpenCL (OCL)
- * or shared video decoder (VA_SHARED) context
+ * @brief Shared device context type: pure OpenCL (OCL), shared video decoder (VA_SHARED),
+ * pure Level Zero (ZE) or pure SYCL (SYCL) context. It defines the type of the ocl_context handle.
  * @ingroup ov_runtime_ocl_gpu_cpp_api
  */
 static constexpr Property<ContextType> context_type{"CONTEXT_TYPE"};
 
 /**
- * @brief This key identifies OpenCL context handle
- * in a shared context or shared memory blob parameter map
+ * @brief This key identifies the context handle in a shared context or shared memory blob parameter map.
+ * Despite its name, the type of the handle depends on context_type:
+ * - OCL, VA_SHARED: cl_context
+ * - ZE: ze_context_handle_t
+ * - SYCL: pointer to a sycl::context object (sycl::context*). A pointer reported by the plugin refers to a
+ *   plugin-owned object that is valid only while the remote context exists. Copy the object to keep it (copies
+ *   refer to the same SYCL context) and compare contexts with operator== rather than by address. The application
+ *   must use the same SYCL implementation as the plugin.
  * @ingroup ov_runtime_ocl_gpu_cpp_api
  */
 static constexpr Property<gpu_handle_param> ocl_context{"OCL_CONTEXT"};
