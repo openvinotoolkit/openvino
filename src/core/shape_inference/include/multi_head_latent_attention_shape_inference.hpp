@@ -6,6 +6,7 @@
 
 #include <algorithm>
 
+#include "dimension_util.hpp"
 #include "openvino/op/multi_head_latent_attention.hpp"
 #include "utils.hpp"
 
@@ -112,28 +113,34 @@ std::vector<TRShape> shape_infer(const MultiHeadLatentAttention* op,
 
     // present length is max(total_sequence_length, past length); a growing cache grows by exactly S.
     TDim present_len;
-    if (past_len.is_static() && past_len.get_length() == 0) {
-        present_len = seq_len;
-    } else if (past_len.is_static()) {
-        const auto total_data =
-            get_input_const_data_as<TRShape, int64_t>(op, static_cast<size_t>(MlaInputs::TOTAL_SEQUENCE_LENGTH), ta);
-        if (total_data && !total_data->empty()) {
-            const auto total = total_data->front();
-            NODE_SHAPE_INFER_CHECK(
-                op,
-                input_shapes,
-                total <= past_len.get_length() || seq_len.is_dynamic() || TDim(total).compatible(past_len + seq_len),
-                "total_sequence_length (",
-                total,
-                ") must equal past_sequence_length + sequence_length when it exceeds the cache");
-            present_len = std::max(total, past_len.get_length());
-        } else if (seq_len.is_static()) {
-            if constexpr (std::is_same_v<TRShape, PartialShape>) {
-                present_len = TDim(past_len.get_length(), (past_len + seq_len).get_max_length());
-            } else {
-                present_len = past_len + seq_len;
-            }
+    // The total is optional for shape inference: an empty cache always produces exactly S rows.
+    const auto total_data =
+        get_input_const_data_as<PartialShape, int64_t>(op, static_cast<size_t>(MlaInputs::TOTAL_SEQUENCE_LENGTH), ta);
+    if (total_data && !total_data->empty()) {
+        const auto total = total_data->front();
+        NODE_SHAPE_INFER_CHECK(op,
+                               input_shapes,
+                               total > 0 && ov::cmp::ge(total, seq_len.get_min_length()),
+                               "total_sequence_length must be positive and at least sequence_length");
+        const auto upper = past_len.get_max_length();
+        NODE_SHAPE_INFER_CHECK(op,
+                               input_shapes,
+                               ov::util::dim::is_inf_bound(upper) || ov::cmp::le(total, upper) ||
+                                   (past_len + seq_len).compatible(TDim(total)),
+                               "total_sequence_length (",
+                               total,
+                               ") must equal past_sequence_length + sequence_length when it exceeds the cache");
+        if (past_len.is_static()) {
+            present_len = ov::cmp::le(total, past_len.get_length()) ? past_len : TDim(total);
+        } else if constexpr (std::is_same_v<TRShape, PartialShape>) {
+            present_len = TDim(std::max(total, past_len.get_min_length()), upper < 0 ? -1 : std::max(total, upper));
         }
+    } else if (past_len.is_static() && past_len.get_length() == 0) {
+        present_len = seq_len;
+    } else if constexpr (std::is_same_v<TRShape, PartialShape>) {
+        present_len = TDim(past_len.get_min_length(), (past_len + seq_len).get_max_length());
+    } else {
+        NODE_SHAPE_INFER_CHECK(op, input_shapes, false, "Static present_kv shape requires total_sequence_length");
     }
 
     return {TRShape{batch, seq_len, TDim(num_heads * v_head_size)}, TRShape{batch, TDim(1), present_len, head_size}};

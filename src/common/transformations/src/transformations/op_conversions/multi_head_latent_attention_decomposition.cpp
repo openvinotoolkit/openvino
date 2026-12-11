@@ -25,6 +25,7 @@
 #include "openvino/op/maximum.hpp"
 #include "openvino/op/minimum.hpp"
 #include "openvino/op/range.hpp"
+#include "openvino/op/reduce_max.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
 #include "openvino/op/scatter_nd_update.hpp"
@@ -47,7 +48,6 @@ namespace v3 = ov::op::v3;
 namespace v4 = ov::op::v4;
 namespace v8 = ov::op::v8;
 namespace v13 = ov::op::v13;
-namespace v15 = ov::op::v15;
 using MLAInputs = ov::op::internal::MultiHeadLatentAttentionInputs;
 
 namespace {
@@ -106,22 +106,19 @@ ov::OutputVector ov::pass::MultiHeadLatentAttentionDecomposition::decompose(
 
     const auto zero = register_new_node(mla::i64_const({0}));
     const auto one = register_new_node(mla::i64_const({1}));
-    const auto two = register_new_node(mla::i64_const({2}));
-    const auto three = register_new_node(mla::i64_const({3}));
 
     // ORT row bookkeeping: total_rows = seqlens_k + 1; a first prompt (S == total) starts at row 0 even when
     // right-padded, otherwise the S new rows are the last ones: past_rows = total_rows - S.
-    const auto q_shape = register_new_node<v3::ShapeOf>(query);
-    const auto seq_len = register_new_node<v8::Gather>(q_shape, one, zero);
+    const auto seq_len = sequence_length(query, 1, /*scalar=*/false);
     const auto total = register_new_node<v1::Reshape>(
         register_new_node<v0::Convert>(input(MLAInputs::TOTAL_SEQUENCE_LENGTH), ov::element::i64),
         one,
         false);
-    const auto total_rows =
+    const auto reported_rows =
         register_new_node<v1::Add>(register_new_node<v0::Convert>(input(MLAInputs::SEQLENS_K), ov::element::i64), one);
-    const auto past_rows = register_new_node<v1::Select>(register_new_node<v1::Equal>(seq_len, total),
-                                                         zero,
-                                                         register_new_node<v1::Subtract>(total_rows, seq_len));
+    const auto first_prompt = register_new_node<v1::Equal>(seq_len, total);
+    const auto past_rows =
+        register_new_node<v1::Select>(first_prompt, zero, register_new_node<v1::Subtract>(reported_rows, seq_len));
 
     // [B, S, D] -> [B, 1, S, D]: one latent row per token, shared by every head.
     const auto key_4d = register_new_node<v0::Unsqueeze>(key, one);
@@ -129,6 +126,15 @@ ov::OutputVector ov::pass::MultiHeadLatentAttentionDecomposition::decompose(
     const auto& past_ps = past.get_partial_shape();
     const bool empty_past =
         !node->has_past() || (past_ps.rank().is_static() && past_ps[2].is_static() && past_ps[2].get_length() == 0);
+    // On a first prompt, ORT accepts indices into a preallocated past but only writes and attends to the new S rows.
+    ov::Output<ov::Node> total_rows = reported_rows;
+    const auto fixed_total = ov::util::get_constant_from_source(input(MLAInputs::TOTAL_SEQUENCE_LENGTH));
+    if (!empty_past && !(fixed_total && past_ps.rank().is_static() &&
+                         past_ps[2].get_interval().get_max_val() <= fixed_total->cast_vector<int64_t>().front())) {
+        total_rows = register_new_node<v1::Select>(first_prompt,
+                                                   register_new_node<v1::Minimum>(reported_rows, total),
+                                                   reported_rows);
+    }
     const auto kv = construct_kvcache(empty_past ? ov::Output<ov::Node>() : past,
                                       key_4d,
                                       past_rows,
@@ -136,17 +142,20 @@ ov::OutputVector ov::pass::MultiHeadLatentAttentionDecomposition::decompose(
                                       total_rows,
                                       single_batch);
     const auto& cache = kv.sdpa_kv;
-    const auto kv_len = register_new_node<v15::Squeeze>(
-        register_new_node<v8::Gather>(register_new_node<v3::ShapeOf>(cache), two, zero));
+    const auto kv_len = sequence_length(cache, 2, /*scalar=*/true);
     const auto key_pos = register_new_node<v4::Range>(register_new_node(mla::i64_scalar(0)),
                                                       kv_len,
                                                       register_new_node(mla::i64_scalar(1)),
                                                       ov::element::i64);
-    const auto value = register_new_node<v8::Slice>(cache,
-                                                    register_new_node(mla::i64_const({v_offset})),
-                                                    register_new_node(mla::i64_const({v_offset + v_head_size})),
-                                                    one,
-                                                    three);
+    const auto& cache_ps = cache.get_partial_shape();
+    ov::Output<ov::Node> value = cache;
+    if (v_offset != 0 || cache_ps.rank().is_dynamic() || cache_ps[3] != v_head_size) {
+        value = register_new_node<v8::Slice>(cache,
+                                             register_new_node(mla::i64_const({v_offset})),
+                                             register_new_node(mla::i64_const({v_offset + v_head_size})),
+                                             one,
+                                             register_new_node(mla::i64_const({3})));
+    }
     const auto mask = make_attention_mask(key_pos, seq_len, past_rows, total_rows, q_type, single_batch);
 
     // [B, S, N * D] -> [B, N, S, D]
@@ -162,6 +171,22 @@ ov::OutputVector ov::pass::MultiHeadLatentAttentionDecomposition::decompose(
     return {output, kv.present_kv};
 }
 
+ov::Output<ov::Node> ov::pass::MultiHeadLatentAttentionDecomposition::sequence_length(
+    const ov::Output<ov::Node>& tensor,
+    int64_t axis,
+    bool scalar) {
+    const auto constant = [&](int64_t n) {
+        return register_new_node(scalar ? mla::i64_scalar(n) : mla::i64_const({n}));
+    };
+    const auto& ps = tensor.get_partial_shape();
+    if (ps.rank().is_static() && ps[axis].is_static()) {
+        return constant(ps[axis].get_length());
+    }
+    return register_new_node<v8::Gather>(register_new_node<v3::ShapeOf>(tensor),
+                                         constant(axis),
+                                         register_new_node(mla::i64_scalar(0)));
+}
+
 ov::Output<ov::Node> ov::pass::MultiHeadLatentAttentionDecomposition::write_kvcache(
     const ov::Output<ov::Node>& past,
     const ov::Output<ov::Node>& key,
@@ -175,8 +200,8 @@ ov::Output<ov::Node> ov::pass::MultiHeadLatentAttentionDecomposition::write_kvca
     ov::Output<ov::Node> buffer = past;
     const auto& past_ps = past.get_partial_shape();
     const auto total_const = ov::util::get_constant_from_source(total);
-    const bool fits = total_const && past_ps.rank().is_static() && past_ps[2].is_static() &&
-                      total_const->cast_vector<int64_t>().at(0) <= past_ps[2].get_length();
+    const bool fits = total_const && past_ps.rank().is_static() &&
+                      total_const->cast_vector<int64_t>().at(0) <= past_ps[2].get_min_length();
     if (!fits) {
         // Zero tail of max(total, L) - L rows (empty for a preallocated buffer). total is not a constant here, so the
         // buffer cannot be proven large enough; when past is a graph input the Concat copies it into the output.
@@ -196,8 +221,7 @@ ov::Output<ov::Node> ov::pass::MultiHeadLatentAttentionDecomposition::write_kvca
         buffer = register_new_node<v0::Concat>(ov::OutputVector{past, tail}, 2);
     }
 
-    const auto key_shape = register_new_node<v3::ShapeOf>(key);
-    const auto seq_len = register_new_node<v15::Squeeze>(register_new_node<v8::Gather>(key_shape, two, zero));
+    const auto seq_len = sequence_length(key, 2, /*scalar=*/true);
     const auto steps = register_new_node<v4::Range>(register_new_node(mla::i64_scalar(0)),
                                                     seq_len,
                                                     register_new_node(mla::i64_scalar(1)),
@@ -209,14 +233,14 @@ ov::Output<ov::Node> ov::pass::MultiHeadLatentAttentionDecomposition::write_kvca
     }
 
     // Per-batch rows: indices [B, S, 3] = (b, 0, past_rows[b] + s), updates [B, S, D].
-    const auto batch = register_new_node<v8::Gather>(key_shape, zero, zero);
+    const auto batch = register_new_node<v8::Gather>(register_new_node<v3::ShapeOf>(key), mla::i64_scalar(0), zero);
     const auto rows =
         register_new_node<v1::Add>(register_new_node<v0::Unsqueeze>(past_rows, register_new_node(mla::i64_const({1}))),
                                    steps);  // [B, S]
     const auto rows_shape = register_new_node<v3::ShapeOf>(rows);
     const auto batch_idx = register_new_node<v3::Broadcast>(
         register_new_node<v0::Unsqueeze>(register_new_node<v4::Range>(register_new_node(mla::i64_scalar(0)),
-                                                                      register_new_node<v15::Squeeze>(batch),
+                                                                      batch,
                                                                       register_new_node(mla::i64_scalar(1)),
                                                                       ov::element::i64),
                                          register_new_node(mla::i64_const({1}))),
@@ -228,8 +252,8 @@ ov::Output<ov::Node> ov::pass::MultiHeadLatentAttentionDecomposition::write_kvca
                                                        register_new_node<v0::Unsqueeze>(head_idx, last),
                                                        register_new_node<v0::Unsqueeze>(rows, last)},
                                       -1);
-    const auto updates = register_new_node<v15::Squeeze>(key, register_new_node(mla::i64_const({1})));
-    return register_new_node<v15::ScatterNDUpdate>(buffer, indices, updates);
+    const auto updates = register_new_node<v0::Squeeze>(key, register_new_node(mla::i64_const({1})));
+    return register_new_node<v3::ScatterNDUpdate>(buffer, indices, updates);
 }
 
 ov::pass::MultiHeadLatentAttentionDecomposition::KVCacheOutputs
@@ -244,17 +268,21 @@ ov::pass::MultiHeadLatentAttentionDecomposition::construct_kvcache(const ov::Out
     const auto two = register_new_node(mla::i64_const({2}));
 
     const auto present = past.get_node() ? write_kvcache(past, key, past_rows, total, single_batch) : key;
-    // Attend only to the filled rows: a preallocated buffer may be far larger than total, and a single entry's
-    // total_rows (< S for a right-padded first prompt) excludes the padded rows without a masking copy.
+    // The total sizes the output allocation, not the attention: a preallocated buffer may be mostly empty.
     ov::Output<ov::Node> cache = present;
     if (past.get_node() || single_batch) {
-        cache = register_new_node<v8::Slice>(present, zero, single_batch ? total_rows : total, one, two);
+        ov::Output<ov::Node> end = total_rows;
+        if (!single_batch) {
+            // Include zero as the identity when the batch is empty.
+            const auto lengths = register_new_node<v0::Concat>(ov::OutputVector{total_rows, zero}, 0);
+            end = register_new_node<v1::ReduceMax>(lengths, zero, true);
+        }
+        cache = register_new_node<v8::Slice>(present, zero, end, one, two);
     }
     if (!single_batch) {
         // Rows at or beyond a batch entry's total_rows are unwritten capacity: zero them so a NaN there cannot reach
         // the attention through the masked (not skipped) scores. present_kv keeps its own copy untouched.
-        const auto rows = register_new_node<v15::Squeeze>(
-            register_new_node<v8::Gather>(register_new_node<v3::ShapeOf>(cache), two, zero));
+        const auto rows = sequence_length(cache, 2, /*scalar=*/true);
         const auto row_pos = register_new_node<v4::Range>(register_new_node(mla::i64_scalar(0)),
                                                           rows,
                                                           register_new_node(mla::i64_scalar(1)),
@@ -280,12 +308,12 @@ ov::Output<ov::Node> ov::pass::MultiHeadLatentAttentionDecomposition::make_atten
     const auto one = register_new_node(mla::i64_const({1}));
     // -inf so a masked key is excluded outright (a finite fill can lose to large f16 logits). Valid seqlens_k >= 0
     // leave every row at least one key.
-    const auto query_pos =
-        register_new_node<v0::Unsqueeze>(register_new_node<v4::Range>(register_new_node(mla::i64_scalar(0)),
-                                                                      register_new_node<v15::Squeeze>(seq_len),
-                                                                      register_new_node(mla::i64_scalar(1)),
-                                                                      ov::element::i64),
-                                         one);  // [S, 1]
+    const auto query_pos = register_new_node<v0::Unsqueeze>(
+        register_new_node<v4::Range>(register_new_node(mla::i64_scalar(0)),
+                                     register_new_node<v0::Squeeze>(seq_len, mla::i64_const({0})),
+                                     register_new_node(mla::i64_scalar(1)),
+                                     ov::element::i64),
+        one);  // [S, 1]
     const auto per_batch = [&](const ov::Output<ov::Node>& lengths) -> ov::Output<ov::Node> {
         return single_batch ? lengths
                             : register_new_node<v1::Reshape>(lengths, mla::i64_const({-1, 1, 1, 1}), false)->output(0);
@@ -311,8 +339,9 @@ ov::Output<ov::Node> ov::pass::MultiHeadLatentAttentionDecomposition::make_sdpa(
                                                                                 const ov::Output<ov::Node>& value,
                                                                                 const ov::Output<ov::Node>& mask,
                                                                                 float scale) {
+    const auto q_type = mask.get_node() ? mask.get_element_type()
+                                        : (query.get_element_type().is_dynamic() ? key : query).get_element_type();
     // A scale that does not survive the narrow type (overflow, or flush to zero) is applied in f32 instead.
-    const auto q_type = mask.get_element_type();
     const auto narrow_ok = [&](float rounded, float min_normal) {
         return std::isfinite(rounded) && std::abs(rounded) >= min_normal;
     };
@@ -328,11 +357,15 @@ ov::Output<ov::Node> ov::pass::MultiHeadLatentAttentionDecomposition::make_sdpa(
     const auto scale_f32 = v0::Constant::create(ov::element::f32, ov::Shape{}, {scale});
     const auto scale_node = wide ? register_new_node(scale_f32)
                                  : register_new_node(ov::op::util::make_try_fold<v0::Convert>(scale_f32, q_type));
-    const auto attn = register_new_node<v13::ScaledDotProductAttention>(widen(query),
-                                                                        widen(key),
-                                                                        widen(value),
-                                                                        widen(mask),
-                                                                        scale_node,
-                                                                        false);
-    return wide ? register_new_node<v0::Convert>(attn, q_type)->output(0) : attn->output(0);
+    const bool causal = !mask.get_node();
+    const auto sdpa_mask =
+        causal ? register_new_node(v0::Constant::create(scale_node->get_element_type(), {}, {0}))->output(0)
+               : widen(mask);
+    const auto attn = create_sdpa({widen(query), widen(key), widen(value), sdpa_mask, scale_node}, causal);
+    return wide ? register_new_node<v0::Convert>(attn, q_type)->output(0) : attn;
+}
+
+ov::Output<ov::Node> ov::pass::MultiHeadLatentAttentionDecomposition::create_sdpa(const ov::OutputVector& inputs,
+                                                                                  bool causal) {
+    return register_new_node<v13::ScaledDotProductAttention>(inputs, causal);
 }

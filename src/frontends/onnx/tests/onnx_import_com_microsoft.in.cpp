@@ -16,6 +16,7 @@
 // clang-format on
 
 #include "common_test_utils/file_utils.hpp"
+#include "common_test_utils/test_assertions.hpp"
 #include "common_test_utils/test_case.hpp"
 #include "common_test_utils/test_control.hpp"
 #include "onnx_utils.hpp"
@@ -11202,4 +11203,11 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_mla_missing_scale_throws) {
     } catch (...) {
         FAIL() << "Unexpected exception type thrown";
     }
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_mla_rejects_matrix_of_lengths) {
+    ov::frontend::FrontEnd::Ptr frontend;
+    auto input_model = load_model("com.microsoft/mla_seqlens_2d.onnx", &frontend);
+    input_model->set_partial_shape(input_model->get_place_by_tensor_name("seqlens_k"), PartialShape{2, 2});
+    OV_EXPECT_THROW_HAS_SUBSTRING(frontend->convert(input_model), ov::Exception, "one batch axis");
 }

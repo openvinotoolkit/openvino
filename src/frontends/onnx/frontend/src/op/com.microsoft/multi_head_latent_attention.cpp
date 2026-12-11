@@ -4,6 +4,8 @@
 
 #include "openvino/op/multi_head_latent_attention.hpp"
 
+#include <algorithm>
+
 #include "core/operator_set.hpp"
 #include "exceptions.hpp"
 #include "openvino/op/constant.hpp"
@@ -32,13 +34,21 @@ ov::OutputVector multi_head_latent_attention(const ov::frontend::onnx::Node& nod
         inputs[past_idx] = v0::Constant::create(inputs[0].get_element_type(), ov::Shape{0}, {});
     }
 
-    // ORT accepts any seqlens_k shape holding batch entries, e.g. [B, 1]; the op takes [B].
-    const auto& seqlens_rank = inputs[static_cast<size_t>(Inputs::SEQLENS_K)].get_partial_shape().rank();
+    // ORT accepts singleton axes around the batch axis, e.g. [1, B, 1]; the internal op takes [B].
+    auto& seqlens = inputs[static_cast<size_t>(Inputs::SEQLENS_K)];
+    const auto& seqlens_shape = seqlens.get_partial_shape();
+    const auto& seqlens_rank = seqlens_shape.rank();
     CHECK_VALID_NODE(node,
                      seqlens_rank.is_dynamic() || seqlens_rank.get_length() > 0,
                      "MultiHeadLatentAttention seqlens_k must not be a scalar");
     if (seqlens_rank.is_dynamic() || seqlens_rank.get_length() > 1) {
-        auto& seqlens = inputs[static_cast<size_t>(Inputs::SEQLENS_K)];
+        CHECK_VALID_NODE(node,
+                         seqlens_rank.is_dynamic() || std::count_if(seqlens_shape.begin(),
+                                                                    seqlens_shape.end(),
+                                                                    [](const ov::Dimension& dim) {
+                                                                        return dim.get_min_length() > 1;
+                                                                    }) <= 1,
+                         "MultiHeadLatentAttention seqlens_k must contain only one batch axis");
         seqlens =
             std::make_shared<v1::Reshape>(seqlens, v0::Constant::create(ov::element::i64, ov::Shape{1}, {-1}), false);
     }
