@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-11-12-36-07-997-48771403555",
+  "timestamp": "2026-12-11T12:36:07Z",
+  "run_id": "48771403555",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48771403555",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "40597",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40597",
+  "author": "CuriousPanCake",
+  "category": "Code Issue",
+  "title": "iGPU unit test smoke_paged_attention_feature_bidir fails GPU numeric tolerance check",
+  "signature": "smoke_paged_attention_feature_bidir paged_attention_feature_test matches_reference exceeds tolerance at index|Code Issue",
+  "signature_hash": "a28c280606e71e28",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "iGPU Tests (unit) / GPU",
+      "conclusion": "failure",
+      "symptom": "OpenVINO GPU unit Tests step: 1 failed of 32717 enabled tests (smoke_paged_attention_feature_bidir/...matches_reference/6), exit code 255"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Aggregate status job fails because iGPU Tests (unit) / GPU failed"
+    }
+  ],
+  "key_errors": [
+    "src/plugins/intel_gpu/tests/unit/test_cases/paged_attention_gpu_test.h:2553: Failure The difference between mem_ptr[i] and std::get<0>(ref_data)[i] is 0.13378816843032837, which exceeds tolerance, where mem_ptr[i] evaluates to 8.9406967163085938e-07, std::get<0>(ref_data)[i] evaluates to 0.1337890625, and tolerance evaluates to 0.0020000000949949026. at index=131872",
+    "[  FAILED  ] smoke_paged_attention_feature_bidir/paged_attention_feature_test.matches_reference/6, where GetParam() = 376-byte object ... (4316 ms)",
+    "ERROR:test_parallel_runner:Printing [1/1] failed tests",
+    "ERROR:test_parallel_runner:Run is not successful",
+    "##[error]Process completed with exit code 255."
+  ],
+  "root_cause": "Single GPU unit-test numeric mismatch. Case /6 of smoke_paged_attention_feature_bidir compares the GPU paged-attention output with a reference using an absolute tolerance of 2e-3 (ASSERT_NEAR in compare(), paged_attention_gpu_test.h line 2553). In this run the GPU value at index 131872 is about 8.9e-07 while the reference is 0.1338, a difference of 0.134, roughly 60 times the tolerance. The previous occurrence of the same case (run 48497220365, 2026-12-10) failed at index 147840 with a difference of 0.003. The failing index and magnitude changed between runs, so the GPU output is probably nondeterministic (for example uninitialized memory or a race in the bidirectional image-group plus sliding-window path), although this is not confirmed from the logs. The PR under investigation (#40597) changes only src/bindings/python/src/openvino/frontend/pytorch/ts_decoder.py, src/frontends/pytorch/include/openvino/frontend/pytorch/decoder.hpp, src/frontends/pytorch/src/translate_session.cpp and tests/layer_tests/py_frontend_tests/test_torch_frontend.py. None of these is on the GPU plugin path, so the PR is unlikely to be the direct cause.",
+  "reproduction_steps": "Check out 8d5a8821fec1b31b8f65c074077bd7d06a66bf67, build ov_gpu_unit_tests on a machine with an Intel iGPU, then run: ./ov_gpu_unit_tests --gtest_filter='smoke_paged_attention_feature_bidir/paged_attention_feature_test.matches_reference/6' --gtest_repeat=20",
+  "recommended_actions": [
+    "Repeat the single case (--gtest_repeat=20) on the iGPU and check whether the output and failing index vary between runs. Variation points to nondeterministic GPU output.",
+    "Inspect the GPU paged-attention kernel for the bidirectional image-group plus sliding-window path for uninitialized output buffers or race conditions, and run the case under a memory checker if available.",
+    "If the failure is intermittent or depends on the iGPU driver, open a tracking ticket and disable only this test instance with a link to the ticket.",
+    "Do not revert PR #40597 for this failure; the PR changes only PyTorch frontend and Python binding code."
+  ],
+  "prevention_strategies": "Run the bidirectional and sliding-window paged-attention GPU unit cases repeatedly in PR CI, and initialize output buffers before comparing results so that uninitialized reads are caught deterministically.",
+  "historical_context": "Same signature a28c280606e71e28 was first seen on run 48497220365 (2026-12-10, PR #38866): same case /6, difference 0.003 at index 147840. This occurrence is the second, and the pattern count is now 2. Failure output differs between the two runs (magnitude and index), which suggests nondeterminism. Related pattern 7b64fedfacbfda60 (fusings_gpu GPU tolerance check, Flaky Test, 7 occurrences 2026-11-13 to 2026-11-17) belongs to the same failure class. Category Code Issue was kept to preserve the signature hash. If the nondeterminism is confirmed, Flaky Test would be the more accurate category, but changing it would create a new signature."
+}
