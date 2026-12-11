@@ -11,7 +11,6 @@ namespace test {
 
 TEST_P(StackedWeightedSum, CompareWithRefs) {
     run();
-    check_weighted_sums_fused();
 }
 
 }  // namespace test

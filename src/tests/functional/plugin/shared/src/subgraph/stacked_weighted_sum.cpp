@@ -4,6 +4,9 @@
 
 #include "shared_test_classes/subgraph/stacked_weighted_sum.hpp"
 
+#include <sstream>
+
+#include "common_test_utils/common_utils.hpp"
 #include "common_test_utils/ov_tensor_utils.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
@@ -17,24 +20,30 @@ namespace ov {
 namespace test {
 
 std::string StackedWeightedSum::getTestCaseName(const testing::TestParamInfo<StackedWeightedSumParams>& obj) {
-    const auto& [exp_parts, precision, device] = obj.param;
-    return std::string("exp_parts=") + (exp_parts ? "true" : "false") + "_precision=" + precision.get_type_name() +
-           "_device=" + device;
+    const auto& [part_shape, exp_parts, precision, device] = obj.param;
+    std::ostringstream result;
+    result << "IS=" << ov::test::utils::partialShape2str({part_shape.first}) << "_TS=";
+    for (const auto& shape : part_shape.second) {
+        result << ov::test::utils::vec2str(shape) << "_";
+    }
+    result << "exp_parts=" << (exp_parts ? "true" : "false") << "_precision=" << precision.get_type_name()
+           << "_device=" << device;
+    return result.str();
 }
 
 void StackedWeightedSum::SetUp() {
+    InputShape part_shape;
     ov::element::Type precision;
-    std::tie(m_exp_parts, precision, targetDevice) = GetParam();
+    std::tie(part_shape, m_exp_parts, precision, targetDevice) = GetParam();
     configuration[ov::hint::inference_precision.name()] = precision;
 
     constexpr size_t parts_count = 4;
-    const ov::Shape part_shape{1, 64, 32};
-    init_input_shapes(static_shapes_to_test_representation(std::vector<ov::Shape>(parts_count, part_shape)));
+    init_input_shapes(std::vector<InputShape>(parts_count, part_shape));
 
     ov::ParameterVector params;
     ov::OutputVector unsqueezed;
     for (size_t i = 0; i < parts_count; ++i) {
-        params.push_back(std::make_shared<ov::op::v0::Parameter>(ov::element::f32, part_shape));
+        params.push_back(std::make_shared<ov::op::v0::Parameter>(ov::element::f32, inputDynamicShapes[i]));
         ov::Output<ov::Node> part = params.back();
         if (m_exp_parts) {
             part = std::make_shared<ov::op::v0::Exp>(part);
@@ -55,7 +64,9 @@ void StackedWeightedSum::SetUp() {
         for (const auto w : row) {
             values.push_back(w * scale);
         }
-        const auto w = ov::op::v0::Constant::create(ov::element::f32, {parts_count, 1, 1, 1}, values);
+        ov::Shape weights_shape(part_shape.first.size() + 1, 1);
+        weights_shape[0] = parts_count;
+        const auto w = ov::op::v0::Constant::create(ov::element::f32, weights_shape, values);
         sums.push_back(std::make_shared<ov::op::v1::ReduceSum>(std::make_shared<ov::op::v1::Multiply>(stack, w),
                                                                ov::op::v0::Constant::create(ov::element::i64, {1}, {0}),
                                                                false));
@@ -80,13 +91,10 @@ void StackedWeightedSum::generate_inputs(const std::vector<ov::Shape>& target_in
     }
 }
 
-void StackedWeightedSum::check_weighted_sums_fused() const {
-    for (const auto& node : compiledModel.get_runtime_model()->get_ordered_ops()) {
-        const auto& rt_info = node->get_rt_info();
-        const auto layer_type = rt_info.find("layerType");
-        ASSERT_NE(layer_type, rt_info.end());
-        EXPECT_NE(layer_type->second.as<std::string>(), "Reduce");
-    }
+// The weighted sums are computed by one MatMul, so no Reduce is left
+void StackedWeightedSum::validate() {
+    SubgraphBaseTest::validate();
+    CheckNumberOfNodesWithType(compiledModel, "Reduce", 0);
 }
 
 }  // namespace test

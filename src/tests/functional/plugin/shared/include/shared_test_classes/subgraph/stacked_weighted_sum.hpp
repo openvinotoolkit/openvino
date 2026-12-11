@@ -15,7 +15,8 @@ namespace test {
 // Weighted sums of one stacked tensor: ReduceSum(Concat(Unsqueeze(x_i, 0)) * W_k, 0) for several W_k.
 // With exp_parts, the parts come from Exp of inputs whose Exp exceeds the f16 range: with f16 inference precision they
 // must stay in f32.
-using StackedWeightedSumParams = std::tuple<bool,               // exp_parts
+using StackedWeightedSumParams = std::tuple<InputShape,         // shape of each part
+                                            bool,               // exp_parts
                                             ov::element::Type,  // inference precision
                                             std::string>;       // device
 
@@ -27,7 +28,7 @@ public:
 protected:
     void SetUp() override;
     void generate_inputs(const std::vector<ov::Shape>& target_input_static_shapes) override;
-    void check_weighted_sums_fused() const;
+    void validate() override;
 
 private:
     bool m_exp_parts = false;
