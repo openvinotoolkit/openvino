@@ -18,7 +18,7 @@ class TRANSFORMATIONS_API AvgPoolToReduce;
  * Frameworks such as PyTorch clip a pooling kernel larger than the input to the input, so their frontends extend
  * the AvgPool with excluded end padding to make the kernel fit. With static spatial dimensions the result is one
  * window averaging every input element, which ReduceMean computes without scanning kernel positions that only
- * cover padding.
+ * cover padding. The replacement holds only for the current input shape, so MOC applies it only with use_shapes.
  *
  * Before:                                      After:
  *
@@ -32,6 +32,7 @@ class TRANSFORMATIONS_API AvgPoolToReduce;
  *           [N, C, 1, ..., 1]                            [N, C, 1, ..., 1]
  *
  * Applied when:
+ *  - the input element type is real, since ReduceMean casts its divisor to an integer input type;
  *  - exclude_pad is true, so the divisor is the number of input elements in the window;
  *  - auto_pad is not SAME_UPPER or SAME_LOWER;
  *  - every spatial input dimension Li is static and every spatial output dimension is 1;
