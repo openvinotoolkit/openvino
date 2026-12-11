@@ -273,7 +273,7 @@ static ov::OutputVector attention_common(const ov::frontend::onnx::Node& node, i
                          right_window_size >= -1,
                          "right_window_size must be -1 or non-negative, got: ",
                          right_window_size);
-        // Sizes beyond any sequence length act as unbounded; clamping keeps offset +/- size within int64.
+        // Sizes beyond any sequence length act as unbounded; clamping keeps them representable in i32.
         constexpr int64_t max_window_size = std::numeric_limits<int32_t>::max();
         left_window_size = std::min(left_window_size, max_window_size);
         right_window_size = std::min(right_window_size, max_window_size);

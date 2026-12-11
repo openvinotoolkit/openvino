@@ -10064,6 +10064,19 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_attention_opset25_window_large) {
     test_case.run_with_tolerance_as_fp(1e-4f);
 }
 
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_attention_opset25_window_large_nonpad) {
+    // Attention-25 window (left=1, right=INT64_MAX) with a runtime offset nonpad - seq_q = 2: the query sees
+    // keys 1-2. Plugins that lower i64 to i32 must not overflow offset + right_window_size.
+    auto model = convert_model("attention_opset25_window_large_nonpad.onnx");
+    auto test_case = test::TestCase(model, s_device);
+    test_case.add_input<float>({0.5f, -1.0f});                           // Q: (1, 1, 1, 2)
+    test_case.add_input<float>({1.0f, 2.0f, 0.3f, -0.7f, -1.2f, 0.4f});  // K: (1, 1, 3, 2)
+    test_case.add_input<float>({1.0f, 2.0f, 3.0f, -1.0f, -2.0f, 0.5f});  // V: (1, 1, 3, 2)
+    test_case.add_input<int64_t>({3});                                   // nonpad_kv_seqlen: (1,)
+    test_case.add_expected_output<float>(Shape{1, 1, 1, 2}, {1.936015f, -0.680805f});
+    test_case.run_with_tolerance_as_fp(1e-5f);
+}
+
 OPENVINO_TEST(${BACKEND_NAME}, onnx_model_attention_opset25_invalid_window) {
     EXPECT_THROW(convert_model("attention_opset25_invalid_window.onnx"), ov::Exception);
 }
