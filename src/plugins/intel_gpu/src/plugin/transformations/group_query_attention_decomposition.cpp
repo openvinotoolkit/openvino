@@ -102,13 +102,18 @@ GroupQueryAttentionDecomposition::KVCacheOutputs GroupQueryAttentionDecompositio
     const bool need_qk_output = node->get_qk_output() != ov::op::internal::GroupQueryAttentionQKOutput::NONE;
     const bool use_explicit_attention = node->get_softcap() > 0.0F || need_qk_output;
     // The explicit attention chain consumes plain (dequantized) K/V, so skip the compressed-KV SDPA form.
-    if (!use_explicit_attention) {
+    if (!use_explicit_attention && m_enable_sdpa_optimization) {
         // covers ExpandBroadcastReshapeSDPAFusion, gpu sdpa supports broadcast natively
         metadata.should_broadcast_kv = false;
         using GQAQuantType = ov::op::internal::GroupQueryAttentionQuantType;
         const auto& key_type = past_key.get_element_type();
+        const auto is_supported_scale_type = [](const ov::element::Type& dt) {
+            return dt == ov::element::f16 || dt == ov::element::f32 || dt == ov::element::bf16;
+        };
+        const bool has_supported_scales = node->is_kv_quantized() && is_supported_scale_type(metadata.k_scale.get_element_type()) &&
+                                          is_supported_scale_type(metadata.v_scale.get_element_type());
         // Per-channel compressed KV requires the SDPA micro kernel.
-        metadata.compressed_kv = node->is_kv_quantized() && (kv_cache_bit_width == 8 || metadata.is_int4_kv) && key_type == past_value.get_element_type() &&
+        metadata.compressed_kv = has_supported_scales && (kv_cache_bit_width == 8 || metadata.is_int4_kv) && key_type == past_value.get_element_type() &&
                                  is_supported_compressed_kv_type(key_type) && node->get_k_quant_type() == GQAQuantType::PER_CHANNEL &&
                                  node->get_v_quant_type() == GQAQuantType::PER_CHANNEL && m_sdpa_support_immad;
     }
@@ -231,6 +236,7 @@ GroupQueryAttentionDecomposition::KVCacheOutputs GroupQueryAttentionDecompositio
     } else {
         outputs.sdpa_key = key_cache->output(1);
         outputs.sdpa_value = value_cache->output(1);
+        metadata.sdpa_has_valid_prefix_view = true;
     }
 
     const auto zero = register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{1}, {0}));
@@ -253,7 +259,7 @@ GroupQueryAttentionDecomposition::KVCacheOutputs GroupQueryAttentionDecompositio
 
     metadata.should_dequantize_kv = metadata.should_dequantize_kv && !metadata.compressed_kv;
     if (transpose_value_cache) {
-        if (metadata.should_dequantize_kv) {
+        if (metadata.should_dequantize_kv || !m_enable_sdpa_optimization) {
             outputs.sdpa_value = register_new_node<v1::Transpose>(outputs.sdpa_value, value_transpose_order);
         } else {
             metadata.transpose_v_order = transpose_v_order;
@@ -271,10 +277,17 @@ std::shared_ptr<ov::Node> GroupQueryAttentionDecomposition::make_sdpa(const ov::
                                                                       bool is_causal,
                                                                       int64_t local_window_size,
                                                                       const KVCacheMetadata& metadata_) {
+    if (!m_enable_sdpa_optimization) {
+        return ov::pass::GroupQueryAttentionDecomposition::make_sdpa(query, key, value, mask, scale, sink, is_causal, local_window_size, metadata_);
+    }
+
     const auto& metadata = static_cast<const StatelessKVMetadata&>(metadata_);
     ov::OutputVector inputs{query, key, value};
     if (mask.get_node()) {
         inputs.push_back(mask);
+    } else if (scale.get_node() || sink.get_node()) {
+        // v13::SDPA inputs are positional: slot 3 (attn_mask) must exist when slot 4 (scale) or 5 (sink) is provided.
+        inputs.push_back(register_new_node(v0::Constant::create(query.get_element_type(), ov::Shape{}, {0})));
     }
     if (scale.get_node()) {
         inputs.push_back(scale);
@@ -287,7 +300,7 @@ std::shared_ptr<ov::Node> GroupQueryAttentionDecomposition::make_sdpa(const ov::
     const auto& value_order = metadata.transpose_v_order.empty() ? order : metadata.transpose_v_order;
     const auto alignment = is_causal ? op::SDPA::CausalMaskAlignment::LOWER_RIGHT : op::SDPA::CausalMaskAlignment::UPPER_LEFT;
     // GQA's -1 sentinel for "no window" maps to SDPA's 0 = disabled.
-    const int64_t sdpa_window = (local_window_size >= 1) ? local_window_size : 0;
+    const int64_t sdpa_window = (is_causal && local_window_size >= 1) ? local_window_size : 0;
     std::shared_ptr<op::SDPA> sdpa;
     if (metadata.compressed_kv) {
         using GQAQuantType = ov::op::internal::GroupQueryAttentionQuantType;
@@ -295,15 +308,19 @@ std::shared_ptr<ov::Node> GroupQueryAttentionDecomposition::make_sdpa(const ov::
         const bool is_int4 = metadata.is_int4_kv;
         OPENVINO_ASSERT(!is_int4 || value_order == order, "Compressed INT4 GQA SDPA requires a non-transposed V input");
 
-        const auto prepare_scale = [&](const ov::Output<ov::Node>& scale_input) {
+        const auto prepare_scale = [&](const ov::Output<ov::Node>& scale_input, const ov::element::Type& target_type) {
             ov::Output<ov::Node> prepared_scale = make_kv_scale(scale_input, metadata.kv_num_heads, GQAQuantType::PER_CHANNEL);
-            if (prepared_scale.get_element_type() != ov::element::f16) {
-                prepared_scale = register_new_node<v0::Convert>(prepared_scale, ov::element::f16);
+            if (prepared_scale.get_element_type() != target_type) {
+                prepared_scale = register_new_node<v0::Convert>(prepared_scale, target_type);
             }
             return prepared_scale;
         };
-        const auto prepared_key_scale = prepare_scale(metadata.k_scale);
-        const auto prepared_value_scale = prepare_scale(metadata.v_scale);
+        const auto k_scale_type = metadata.k_scale.get_element_type();
+        const auto v_scale_type = metadata.v_scale.get_element_type();
+        // Keep scales in their native type so f32 scales are passed directly to the kernels without f16 narrowing or overflow.
+        const auto scale_type = (k_scale_type == v_scale_type) ? k_scale_type : ov::element::f32;
+        const auto prepared_key_scale = prepare_scale(metadata.k_scale, scale_type);
+        const auto prepared_value_scale = prepare_scale(metadata.v_scale, scale_type);
         inputs.push_back(prepared_key_scale);
         inputs.push_back(prepared_value_scale);
 
@@ -313,7 +330,7 @@ std::shared_ptr<ov::Node> GroupQueryAttentionDecomposition::make_sdpa(const ov::
         // GQA stores signed INT4 values as unsigned nibbles biased by +8. Describe that physical encoding to SDPA
         // as asymmetric u4 with a fixed zero point instead of i4, whose nibbles use two's-complement encoding.
         quantization_attrs.quantization_dt = is_int4 ? ov::element::u4 : key.get_element_type();
-        quantization_attrs.scale_dt = ov::element::f16;
+        quantization_attrs.scale_dt = scale_type;
         if (is_int4) {
             quantization_attrs.zp_dt = ov::element::f16;
             const auto storage_zp = register_new_node<v0::Constant>(ov::element::f16, ov::Shape{}, 8.0F);
@@ -346,9 +363,11 @@ std::shared_ptr<ov::Node> GroupQueryAttentionDecomposition::make_attention_mask(
                                                                                 float scale,
                                                                                 bool has_sink,
                                                                                 [[maybe_unused]] const KVCacheMetadata& metadata_) {
-    // The kernel applies the window natively via is_causal + sliding_window_size (see make_sdpa),
-    // so the explicit mask subgraph is unneeded whenever that path is reachable.
-    if (causal && !external_bias.get_node() && scale == 0.0F && !has_sink) {
+    // The kernel applies the causal mask and window natively via is_causal + sliding_window_size (see make_sdpa),
+    // so the explicit mask subgraph is unneeded whenever there is no external bias, sink, or unclipped static cache.
+    // Valid query rows keep exact lower-right origin (causal_offset = max(0, kv_len - S)); ignored right-padded query
+    // rows past seqlens_k + 1 anchor their window at the query rather than the last visible key.
+    if (m_enable_sdpa_optimization && causal && !external_bias.get_node() && !has_sink && !metadata_.valid_cache_rows.get_node()) {
         return nullptr;
     }
 

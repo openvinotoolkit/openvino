@@ -984,6 +984,53 @@ TEST(KVCacheCompressionSparseAttention, KeepsUncompressedCachesWithoutImmadOrQua
     EXPECT_FALSE(is_compressed(model));
 }
 
+TEST(KVCacheCompressionTest, PreservesSinkLowerRightAndSlidingWindowOnIndirectSDPA) {
+    const auto f16 = ov::element::f16;
+    const std::vector<int64_t> order_q{0, 1, 2, 3};
+    const std::vector<int64_t> order_kv{0, 1, 2, 3};
+    const std::vector<int64_t> order_out{0, 2, 1, 3};
+    const ov::PartialShape kv_shape{1, 2, -1, 32};
+
+    auto query = std::make_shared<ov::op::v0::Parameter>(f16, ov::PartialShape{1, 4, -1, 32});
+    auto beam_idx = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::PartialShape{1});
+    auto key_var = std::make_shared<ov::op::util::Variable>(ov::op::util::VariableInfo{kv_shape, f16, "k0"});
+    auto val_var = std::make_shared<ov::op::util::Variable>(ov::op::util::VariableInfo{kv_shape, f16, "v0"});
+    auto key_cur = std::make_shared<ov::op::v0::Parameter>(f16, kv_shape);
+    auto val_cur = std::make_shared<ov::op::v0::Parameter>(f16, kv_shape);
+    auto key_past = std::make_shared<ov::intel_gpu::op::ReadValue>(key_var);
+    auto val_past = std::make_shared<ov::intel_gpu::op::ReadValue>(val_var);
+    auto key_cache = std::make_shared<ov::intel_gpu::op::KVCache>(key_past, key_cur, beam_idx, key_var, 2, 0);
+    auto val_cache = std::make_shared<ov::intel_gpu::op::KVCache>(val_past, val_cur, beam_idx, val_var, 2, 0);
+    auto mask = std::make_shared<ov::op::v0::Parameter>(f16, ov::PartialShape::dynamic(4));
+    auto scale = std::make_shared<ov::op::v0::Parameter>(f16, ov::PartialShape{1});
+    auto sink = std::make_shared<ov::op::v0::Parameter>(f16, ov::PartialShape{1, 4, 1, 1});
+
+    auto sdpa = std::make_shared<ov::intel_gpu::op::IndirectSDPA>(ov::OutputVector{query, key_cache->output(0), val_cache->output(0), mask, scale, sink},
+                                                                  key_cache->output(1),
+                                                                  true,
+                                                                  0,
+                                                                  order_q,
+                                                                  order_kv,
+                                                                  order_kv,
+                                                                  order_out,
+                                                                  f16,
+                                                                  ov::intel_gpu::op::SDPA::CausalMaskAlignment::LOWER_RIGHT,
+                                                                  64);
+
+    auto model = std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ov::op::v0::Result>(sdpa)},
+                                             ov::ParameterVector{beam_idx, query, key_cur, val_cur, mask, scale, sink});
+    ov::pass::Manager manager;
+    manager.register_pass<KVCacheCompression>(ov::element::i8, true);
+    manager.run_passes(model);
+
+    auto compressed_sdpa = ov::as_type_ptr<ov::intel_gpu::op::IndirectSDPA>(model->get_results()[0]->get_input_node_shared_ptr(0));
+    ASSERT_NE(compressed_sdpa, nullptr);
+    EXPECT_TRUE(compressed_sdpa->get_kv_compressed());
+    EXPECT_EQ(compressed_sdpa->get_causal_mask_alignment(), ov::intel_gpu::op::SDPA::CausalMaskAlignment::LOWER_RIGHT);
+    EXPECT_EQ(compressed_sdpa->get_sliding_window_size(), 64);
+    EXPECT_EQ(compressed_sdpa->input_value(5).get_node_shared_ptr(), sink);
+}
+
 }  // namespace intel_gpu
 }  // namespace test
 }  // namespace ov

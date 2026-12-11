@@ -177,14 +177,18 @@ KVCacheCompressionMatcher::KVCacheCompressionMatcher(ov::element::Type compressi
 
     auto input_attn_mask = any_input();
     auto input_scale = any_input();
+    auto input_sink = any_input();
     auto input_beam_table = any_input();
 
     auto sdpa_without_attn_mask_m = wrap_type<ov::intel_gpu::op::IndirectSDPA>({ query, key_cache, value_cache, input_beam_table });
     auto sdpa_with_attn_mask_m = wrap_type<ov::intel_gpu::op::IndirectSDPA>({ query, key_cache, value_cache, input_attn_mask, input_beam_table });
     auto sdpa_with_attn_mask_and_scale_m =
         wrap_type<ov::intel_gpu::op::IndirectSDPA>({ query, key_cache, value_cache, input_attn_mask, input_scale, input_beam_table });
+    auto sdpa_with_attn_mask_scale_and_sink_m =
+        wrap_type<ov::intel_gpu::op::IndirectSDPA>({query, key_cache, value_cache, input_attn_mask, input_scale, input_sink, input_beam_table});
 
-    auto sdpa = std::make_shared<ov::pass::pattern::op::Or>(OutputVector{sdpa_without_attn_mask_m, sdpa_with_attn_mask_m, sdpa_with_attn_mask_and_scale_m});
+    auto sdpa = std::make_shared<ov::pass::pattern::op::Or>(
+        OutputVector{sdpa_without_attn_mask_m, sdpa_with_attn_mask_m, sdpa_with_attn_mask_and_scale_m, sdpa_with_attn_mask_scale_and_sink_m});
 
     ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](ov::pass::pattern::Matcher& m) {
         if (transformation_callback(m.get_match_root())) {
@@ -290,7 +294,9 @@ KVCacheCompressionMatcher::KVCacheCompressionMatcher(ov::element::Type compressi
                                                            input2_transpose_order,
                                                            output_transpose_order,
                                                            config,
-                                                           sdpa_node->get_output_type());
+                                                           sdpa_node->get_output_type(),
+                                                           sdpa_node->get_causal_mask_alignment(),
+                                                           sdpa_node->get_sliding_window_size());
 
         new_key_cache->set_friendly_name(key_cache_node->get_friendly_name());
         ov::copy_runtime_info(key_cache_node, new_key_cache);

@@ -179,8 +179,11 @@ static void CreateIndirectSDPAOp(ProgramBuilder& p, const std::shared_ptr<ov::op
 
     bool is_causal = op->get_causal();
     const auto compression_inputs = op->get_compression_inputs_num();
-    validate_inputs_count(op, {cnt_inputs_with_mask + compression_inputs,
-                            cnt_inputs_with_scale + compression_inputs, cnt_inputs_with_sink + compression_inputs});
+    validate_inputs_count(op,
+                          {cnt_inputs_with_mask + compression_inputs,
+                           cnt_inputs_with_scale + compression_inputs,
+                           cnt_inputs_with_sink + compression_inputs,
+                           cnt_inputs_with_sink + 1 + compression_inputs});
 
     int64_t indirect_axis = op->get_indirect_axis();
     auto sdpa_prim = cldnn::scaled_dot_product_attention(layerName,
@@ -192,7 +195,9 @@ static void CreateIndirectSDPAOp(ProgramBuilder& p, const std::shared_ptr<ov::op
                                                          transpose_orders[2],
                                                          transpose_orders[3],
                                                          op->get_quantization_attrs(),
-                                                         op->get_kv_compressed());
+                                                         op->get_kv_compressed(),
+                                                         op->get_causal_mask_alignment() == op::SDPA::CausalMaskAlignment::LOWER_RIGHT);
+    sdpa_prim.sliding_window = op->get_sliding_window_size();
     if (scalar_scale) {
         sdpa_prim.scale_val = scalar_scale->cast_vector<float>()[0];
     }

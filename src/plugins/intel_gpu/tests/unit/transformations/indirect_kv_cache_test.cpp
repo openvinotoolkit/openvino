@@ -350,3 +350,144 @@ TEST(IndirectKVCacheSparseAttentionTest, ShapeReadOfCacheKeepsItIndirect) {
     EXPECT_TRUE(kv_cache->get_indirect());
     EXPECT_EQ(key_shape->get_input_node_shared_ptr(0), kv_cache);
 }
+
+TEST(IndirectKVCacheAttributesTest, IndirectSDPAClonePreservesCompressedAndGQAAttrs) {
+    const std::vector<int64_t> order_q{0, 1, 2, 3};
+    const std::vector<int64_t> order_k{0, 1, 2, 3};
+    const std::vector<int64_t> order_v{0, 1, 3, 2};
+    const std::vector<int64_t> order_out{0, 2, 1, 3};
+    const auto f16 = ov::element::f16;
+
+    auto q = std::make_shared<ov::op::v0::Parameter>(f16, ov::PartialShape{1, 4, -1, 16});
+    auto k = std::make_shared<ov::op::v0::Parameter>(ov::element::i8, ov::PartialShape{1, 2, -1, 16});
+    auto v = std::make_shared<ov::op::v0::Parameter>(ov::element::i8, ov::PartialShape{1, 2, 16, -1});
+    auto bt = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::PartialShape{1, 2, -1});
+    auto k_scale = std::make_shared<ov::op::v0::Parameter>(f16, ov::PartialShape{1, 2, -1, 1});
+    auto v_scale = std::make_shared<ov::op::v0::Parameter>(f16, ov::PartialShape{1, 2, -1, 1});
+    auto k_zp = std::make_shared<ov::op::v0::Parameter>(ov::element::i8, ov::PartialShape{1, 2, -1, 1});
+    auto v_zp = std::make_shared<ov::op::v0::Parameter>(ov::element::i8, ov::PartialShape{1, 2, -1, 1});
+
+    ov::op::internal::DynamicQuantize::Attributes dq_config;
+    dq_config.quantization_type = ov::op::internal::DynamicQuantize::QuantizationType::Asymmetric;
+    dq_config.quantization_dt = ov::element::i8;
+    dq_config.scale_dt = f16;
+    dq_config.zp_dt = ov::element::i8;
+    dq_config.group_sizes = {1, 1, 1, UINT64_MAX};
+    dq_config.scales_zp_output_order = {0, 1, 2, 3};
+    dq_config.output_storage_type = ov::op::internal::DynamicQuantize::OutputStorageType::Planar;
+
+    auto compressed = std::make_shared<ov::intel_gpu::op::IndirectSDPA>(ov::OutputVector{q, k, v, k_scale, v_scale, k_zp, v_zp},
+                                                                        bt,
+                                                                        true,
+                                                                        0,
+                                                                        order_q,
+                                                                        order_k,
+                                                                        order_v,
+                                                                        order_out,
+                                                                        dq_config,
+                                                                        f16,
+                                                                        ov::intel_gpu::op::SDPA::CausalMaskAlignment::LOWER_RIGHT,
+                                                                        128);
+    auto cloned_compressed = ov::as_type_ptr<ov::intel_gpu::op::IndirectSDPA>(compressed->clone_with_new_inputs(compressed->input_values()));
+    ASSERT_NE(cloned_compressed, nullptr);
+    EXPECT_TRUE(cloned_compressed->get_kv_compressed());
+    EXPECT_EQ(cloned_compressed->get_quantization_attrs().quantization_dt, ov::element::i8);
+    EXPECT_EQ(cloned_compressed->get_causal_mask_alignment(), ov::intel_gpu::op::SDPA::CausalMaskAlignment::LOWER_RIGHT);
+    EXPECT_EQ(cloned_compressed->get_sliding_window_size(), 128);
+    EXPECT_EQ(cloned_compressed->get_output_type(), f16);
+
+    auto k_fp = std::make_shared<ov::op::v0::Parameter>(f16, ov::PartialShape{1, 2, -1, 16});
+    auto v_fp = std::make_shared<ov::op::v0::Parameter>(f16, ov::PartialShape{1, 2, -1, 16});
+    auto mask = std::make_shared<ov::op::v0::Parameter>(f16, ov::PartialShape{1, 1, -1, -1});
+    auto scale = std::make_shared<ov::op::v0::Parameter>(f16, ov::PartialShape{});
+    auto sink = std::make_shared<ov::op::v0::Parameter>(f16, ov::PartialShape{1, 4, 1, 1});
+    auto with_sink = std::make_shared<ov::intel_gpu::op::IndirectSDPA>(ov::OutputVector{q, k_fp, v_fp, mask, scale, sink},
+                                                                       bt,
+                                                                       true,
+                                                                       0,
+                                                                       order_q,
+                                                                       order_k,
+                                                                       order_k,
+                                                                       order_out,
+                                                                       f16,
+                                                                       ov::intel_gpu::op::SDPA::CausalMaskAlignment::LOWER_RIGHT,
+                                                                       64);
+    auto cloned_sink = ov::as_type_ptr<ov::intel_gpu::op::IndirectSDPA>(with_sink->clone_with_new_inputs(with_sink->input_values()));
+    ASSERT_NE(cloned_sink, nullptr);
+    EXPECT_FALSE(cloned_sink->get_kv_compressed());
+    EXPECT_EQ(cloned_sink->get_input_size(), 7u);
+    EXPECT_EQ(cloned_sink->get_causal_mask_alignment(), ov::intel_gpu::op::SDPA::CausalMaskAlignment::LOWER_RIGHT);
+    EXPECT_EQ(cloned_sink->get_sliding_window_size(), 64);
+}
+
+TEST_F(TransformationTestsF, IndirectKVCachePreservesSinkLowerRightAndSlidingWindow) {
+    const std::vector<int64_t> order_q{0, 1, 2, 3};
+    const std::vector<int64_t> order_kv{0, 1, 2, 3};
+    const std::vector<int64_t> order_out{0, 2, 1, 3};
+    const auto f16 = ov::element::f16;
+    const auto alignment = ov::intel_gpu::op::SDPA::CausalMaskAlignment::LOWER_RIGHT;
+    constexpr int64_t sliding_window = 64;
+    {
+        auto key_variable = std::make_shared<ov::op::util::Variable>(ov::op::util::VariableInfo{{1, 2, -1, 16}, f16, "k0"});
+        auto value_variable = std::make_shared<ov::op::util::Variable>(ov::op::util::VariableInfo{{1, 2, -1, 16}, f16, "v0"});
+        auto parameter_key = std::make_shared<ov::op::v0::Parameter>(f16, ov::PartialShape{1, 2, -1, 16});
+        auto parameter_value = std::make_shared<ov::op::v0::Parameter>(f16, ov::PartialShape{1, 2, -1, 16});
+        auto beam_idx = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::PartialShape{1});
+        auto key_past = std::make_shared<ov::intel_gpu::op::ReadValue>(key_variable);
+        auto value_past = std::make_shared<ov::intel_gpu::op::ReadValue>(value_variable);
+        auto axis = std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{}, 0);
+        auto key_gather_past = std::make_shared<ov::op::v8::Gather>(key_past, beam_idx, axis);
+        auto value_gather_past = std::make_shared<ov::op::v8::Gather>(value_past, beam_idx, axis);
+        auto key_cache = std::make_shared<ov::intel_gpu::op::KVCache>(key_gather_past, parameter_key, key_variable, 2, f16);
+        auto value_cache = std::make_shared<ov::intel_gpu::op::KVCache>(value_gather_past, parameter_value, value_variable, 2, f16);
+        auto sdpa_q = std::make_shared<ov::op::v0::Parameter>(f16, ov::PartialShape{1, 4, -1, 16});
+        auto attn_mask = std::make_shared<ov::op::v0::Parameter>(f16, ov::PartialShape{1, 1, -1, -1});
+        auto scale = std::make_shared<ov::op::v0::Parameter>(f16, ov::PartialShape{});
+        auto sink = std::make_shared<ov::op::v0::Parameter>(f16, ov::PartialShape{1, 4, 1, 1});
+        auto sdpa = std::make_shared<ov::intel_gpu::op::SDPA>(ov::OutputVector{sdpa_q, key_cache, value_cache, attn_mask, scale, sink},
+                                                              true,
+                                                              order_q,
+                                                              order_kv,
+                                                              order_kv,
+                                                              order_out,
+                                                              f16,
+                                                              alignment,
+                                                              sliding_window);
+        auto result = std::make_shared<ov::op::v0::Result>(sdpa);
+
+        model = std::make_shared<ov::Model>(ov::ResultVector{result},
+                                            ov::ParameterVector{parameter_key, parameter_value, beam_idx, sdpa_q, attn_mask, scale, sink});
+        manager.register_pass<IndirectKVCache>();
+    }
+    {
+        auto key_variable = std::make_shared<ov::op::util::Variable>(ov::op::util::VariableInfo{{1, 2, -1, 16}, f16, "k0"});
+        auto value_variable = std::make_shared<ov::op::util::Variable>(ov::op::util::VariableInfo{{1, 2, -1, 16}, f16, "v0"});
+        auto parameter_key = std::make_shared<ov::op::v0::Parameter>(f16, ov::PartialShape{1, 2, -1, 16});
+        auto parameter_value = std::make_shared<ov::op::v0::Parameter>(f16, ov::PartialShape{1, 2, -1, 16});
+        auto beam_idx = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::PartialShape{1});
+        auto key_past = std::make_shared<ov::intel_gpu::op::ReadValue>(key_variable);
+        auto value_past = std::make_shared<ov::intel_gpu::op::ReadValue>(value_variable);
+        auto key_cache = std::make_shared<ov::intel_gpu::op::KVCache>(key_past, parameter_key, beam_idx, key_variable, 2, 0, f16);
+        auto value_cache = std::make_shared<ov::intel_gpu::op::KVCache>(value_past, parameter_value, beam_idx, value_variable, 2, 0, f16);
+        auto sdpa_q = std::make_shared<ov::op::v0::Parameter>(f16, ov::PartialShape{1, 4, -1, 16});
+        auto attn_mask = std::make_shared<ov::op::v0::Parameter>(f16, ov::PartialShape{1, 1, -1, -1});
+        auto scale = std::make_shared<ov::op::v0::Parameter>(f16, ov::PartialShape{});
+        auto sink = std::make_shared<ov::op::v0::Parameter>(f16, ov::PartialShape{1, 4, 1, 1});
+        auto sdpa = std::make_shared<ov::intel_gpu::op::IndirectSDPA>(ov::OutputVector{sdpa_q, key_cache, value_cache, attn_mask, scale, sink},
+                                                                      key_cache->output(1),
+                                                                      true,
+                                                                      0,
+                                                                      order_q,
+                                                                      order_kv,
+                                                                      order_kv,
+                                                                      order_out,
+                                                                      f16,
+                                                                      alignment,
+                                                                      sliding_window);
+        auto result = std::make_shared<ov::op::v0::Result>(sdpa);
+
+        model_ref = std::make_shared<ov::Model>(ov::ResultVector{result},
+                                                ov::ParameterVector{parameter_key, parameter_value, beam_idx, sdpa_q, attn_mask, scale, sink});
+        comparator.enable(FunctionsComparator::ATTRIBUTES);
+    }
+}

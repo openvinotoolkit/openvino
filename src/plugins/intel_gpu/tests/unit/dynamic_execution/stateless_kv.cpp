@@ -142,7 +142,7 @@ TEST_P(stateless_kv_runtime, output_memory_reuse) {
     constexpr int64_t head_size = 4;
     const bool has_cur_len = params.cur_seq_len != -1;
     const auto new_seq_len = has_cur_len ? params.cur_seq_len : params.new_token_len;
-    const auto logical_past_len = params.is_seq_len_present_len ? params.seq_len - new_seq_len : params.seq_len;
+    const auto logical_past_len = params.is_seq_len_present_len ? std::max<int64_t>(0, params.seq_len - new_seq_len) : params.seq_len;
     const auto logical_present_len = params.is_seq_len_present_len ? params.seq_len : params.seq_len + new_seq_len;
     const auto padded_present_len = logical_past_len + params.new_token_len;
     const auto output_capacity = std::max(past_capacity, padded_present_len);
@@ -233,17 +233,22 @@ TEST_P(stateless_kv_runtime, output_memory_reuse) {
     EXPECT_TRUE(engine.is_the_same_buffer(*output1, *output0));
     EXPECT_EQ(engine.is_the_same_buffer(*output0, *past), reuse_past_buffer);
     EXPECT_EQ(output0->get_layout().get_partial_shape(), ov::PartialShape({batch, heads, output_capacity, head_size}));
-    EXPECT_EQ(output1->get_layout().get_partial_shape(), ov::PartialShape({batch, heads, padded_present_len, head_size}));
+    const auto view_len = has_cur_len ? padded_present_len : logical_present_len;
+    EXPECT_EQ(output1->get_layout().get_partial_shape(), ov::PartialShape({batch, heads, view_len, head_size}));
     ASSERT_NE(output0->get_mem_tracker(), nullptr);
     ASSERT_GE(output0->get_mem_tracker()->size(), output0->get_layout().bytes_count());
 
-    const auto expected_present = copy_partial_seqlen(expected.data(), batch, heads, head_size, output_capacity, logical_present_len);
-    EXPECT_THAT(read_token_values(output0, batch, heads, head_size, logical_present_len), testing::ElementsAreArray(expected_present));
+    const auto written = logical_past_len + new_seq_len;
+    const auto expected_present = copy_partial_seqlen(expected.data(), batch, heads, head_size, output_capacity, written);
+    EXPECT_THAT(read_token_values(output0, batch, heads, head_size, written), testing::ElementsAreArray(expected_present));
+    const auto expected_view = copy_partial_seqlen(expected.data(), batch, heads, head_size, output_capacity, logical_present_len);
+    EXPECT_THAT(read_token_values(output1, batch, heads, head_size, logical_present_len), testing::ElementsAreArray(expected_view));
 }
 
 INSTANTIATE_TEST_SUITE_P(smoke,
                          stateless_kv_runtime,
                          testing::Values(stateless_kv_runtime_params{4, 0, -1, false, false},
+                                         stateless_kv_runtime_params{4, 2, -1, true, false},
                                          stateless_kv_runtime_params{2, 15, -1, true, false},
                                          stateless_kv_runtime_params{1, 16, -1, true, false},
                                          stateless_kv_runtime_params{2, 18, -1, true, false},
