@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 568,
+  "total": 569,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -6149,6 +6149,17 @@
       "category": "Network",
       "signature_hash": "bad8ae52e86323f4",
       "pr_number": "40987"
+    },
+    {
+      "investigation_id": "2026-12-11-01-09-30-374-48679080007",
+      "run_id": "48679080007",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48679080007",
+      "workflow_name": "Linux ARM64 (Ubuntu 22.04, Python 3.11)",
+      "timestamp": "2026-12-11T01:09:30Z",
+      "title": "throughput_benchmark_py test_continuous_mode fails on non-zero exit after SIGTERM",
+      "category": "Flaky Test",
+      "signature_hash": "fc21d681fd66ac09",
+      "pr_number": "40881"
     }
   ]
 }

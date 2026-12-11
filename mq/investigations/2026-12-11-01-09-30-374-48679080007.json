@@ -1,0 +1,48 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-11-01-09-30-374-48679080007",
+  "timestamp": "2026-12-11T01:09:30Z",
+  "run_id": "48679080007",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48679080007",
+  "workflow_name": "Linux ARM64 (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "40881",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40881",
+  "author": "sungeunk",
+  "category": "Flaky Test",
+  "title": "throughput_benchmark_py test_continuous_mode fails on non-zero exit after SIGTERM",
+  "signature": "test_continuous_mode throughput_benchmark_py sample nonzero exit code after sigterm assertionerror|Flaky Test",
+  "signature_hash": "fc21d681fd66ac09",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "Samples / Samples",
+      "conclusion": "failure",
+      "symptom": "Test_throughput_benchmark_py::test_continuous_mode failed: the sample logged its final stats after SIGTERM, but process.wait(timeout=10) did not return 0 (1 failed, 208 passed, 10 skipped)"
+    },
+    {
+      "name": "ci/gha_overall_status_linux_arm64",
+      "conclusion": "failure",
+      "symptom": "Aggregator step 'Check status of all jobs' exited 1 because the required Samples job failed"
+    }
+  ],
+  "key_errors": [
+    "install/tests/smoke_tests/test_throughput_benchmark.py::Test_throughput_benchmark_py::test_continuous_mode FAILED [100%]",
+    "E               AssertionError: [ INFO ] OpenVINO:",
+    "E               [ INFO ] Stop signal received, finishing in-flight requests and reporting stats...",
+    "E               [ INFO ] Count:          17949 iterations",
+    "E               [ INFO ] Throughput: 34144.75 FPS",
+    "install/tests/smoke_tests/common/samples_common_test_class.py:72: AssertionError",
+    "============ 1 failed, 208 passed, 10 skipped in 258.20s (0:04:18) =============",
+    "##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "test_continuous_mode (install/tests/smoke_tests/test_throughput_benchmark.py, source tests/samples_tests/smoke_tests/test_throughput_benchmark.py) starts samples/python/benchmark/throughput_benchmark/throughput_benchmark.py on a one-node ReLU model, waits for 'Starting inference loop', sends SIGTERM and asserts that the process exits with code 0 (samples_common_test_class.py:72). The sample handled the signal as designed: it logged 'Stop signal received', reported 17949 iterations, and main() returns 0. The non-zero exit status therefore happened after the sample finished its work, during interpreter or runtime teardown, or the process was ended by a signal. The captured output has no crash text, traceback, or ld.so message, and the exit status is not logged, so the exact mechanism is not identified. Evidence for a flaky, non-PR cause: the sibling tests Test_throughput_benchmark_cpp::test and Test_throughput_benchmark_py::test passed in the same run, and PR 40881 touches only src/plugins/intel_gpu/thirdparty/onednn_gpu with no path into the Python benchmark sample. Confidence is Medium because the same ARM64 throughput_benchmark teardown family is recorded (see Historical Context), but its ld.so signature is absent here.",
+  "reproduction_steps": "On an ARM64 Linux host with an OpenVINO install tree: export IE_APP_PYTHON_PATH=<install>/samples/python, then run `for i in $(seq 50); do python3 -m pytest <install>/tests/smoke_tests/test_throughput_benchmark.py::Test_throughput_benchmark_py::test_continuous_mode -q || break; done`. To see the exit status directly, start `python3 -u throughput_benchmark.py model.xml --seconds-to-run 0`, wait for 'Starting inference loop', send SIGTERM, and print the exit code (a negative value would mean a signal).",
+  "recommended_actions": [
+    "Make the next failure diagnosable: in samples_common_test_class.py get_cmd_output_after_signal, include process.returncode and the signal name in the assertion message, not only the captured output.",
+    "Reproduce on the ARM64 runner with the loop in reproduction_steps and capture the exit status plus any core or dmesg message after SIGTERM.",
+    "If it reproduces deterministically, investigate interpreter teardown with OpenVINO threads on aarch64 (for example, join worker threads before exit) instead of the signal handler, which already works.",
+    "Do not only relax the exit-code assertion until the exit status is known."
+  ],
+  "prevention_strategies": "Samples smoke tests that assert on process exit codes should report the returncode and signal number in the failure message. Keep the sample's teardown deterministic: release the AsyncInferQueue and compiled model before returning from main, and join any runtime threads.",
+  "historical_context": "Same test family on ARM64 with ld.so teardown assertions in the throughput_benchmark sample: pattern 505ffe872b32b761 (2026-07-03, PR 36681), pattern feb1e4843edafb48 (2026-07-28, run 30320203467), and pattern 698433af4622b768 (count 2; latest investigation 2026-11-10-15-03-01-608-42832292043, run 42832292043, PR 39653). Those records carry the ld.so message, which is absent from this log, so they are not confirmed as the same root cause. No earlier pattern has the test_continuous_mode signature."
+}

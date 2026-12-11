@@ -1,0 +1,20 @@
+{
+  "schema_version": "1.0",
+  "signature": "test_continuous_mode throughput_benchmark_py sample nonzero exit code after sigterm assertionerror|Flaky Test",
+  "signature_hash": "fc21d681fd66ac09",
+  "title": "throughput_benchmark_py test_continuous_mode fails on non-zero exit after SIGTERM",
+  "category": "Flaky Test",
+  "count": 1,
+  "first_seen": "2026-12-11T01:09:30Z",
+  "last_seen": "2026-12-11T01:09:30Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/48679080007"
+  ],
+  "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/40881"
+  ],
+  "recent_timestamps": [
+    "2026-12-11T01:09:30Z"
+  ],
+  "rerun_search_string": null
+}
