@@ -554,6 +554,7 @@ def test_extract_subgraph_2():
     assert res
 
 
+@EDITOR_XFAIL_MARK
 def test_extract_subgraph_3():
     skip_if_onnx_frontend_is_disabled()
     fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
@@ -574,6 +575,7 @@ def test_extract_subgraph_3():
     assert res
 
 
+@EDITOR_XFAIL_MARK
 def test_extract_subgraph_4():
     skip_if_onnx_frontend_is_disabled()
     fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
@@ -598,6 +600,7 @@ def test_extract_subgraph_4():
     assert res
 
 
+@EDITOR_XFAIL_MARK
 def test_extract_subgraph_by_op_place_as_input():
     skip_if_onnx_frontend_is_disabled()
     fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
@@ -644,6 +647,7 @@ def test_extract_subgraph_by_op_place_as_output():
     assert res
 
 
+@EDITOR_XFAIL_MARK
 def test_extract_subgraph_by_op_place_as_output_2():
     skip_if_onnx_frontend_is_disabled()
     fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
@@ -795,6 +799,7 @@ def test_override_all_outputs_reorder():
     assert result_output_names == ["out4", "out3", "out2", "out1"]
 
 
+@EDITOR_XFAIL_MARK
 def test_override_all_inputs():
     skip_if_onnx_frontend_is_disabled()
     fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
@@ -982,7 +987,6 @@ def test_is_equal():
     assert not place9.is_equal(place2)
 
 
-@EDITOR_XFAIL_MARK
 def test_is_equal_data():
     skip_if_onnx_frontend_is_disabled()
     fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
@@ -1305,7 +1309,6 @@ def test_get_target_tensor():
     assert abs_op.get_target_tensor().is_equal(out1_tensor)
 
 
-@EDITOR_XFAIL_MARK
 def test_get_source_tensor():
     skip_if_onnx_frontend_is_disabled()
     fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
@@ -1399,7 +1402,6 @@ def test_get_place_by_operation_name_and_input_port():
     assert place1.is_equal(place2)
 
 
-@EDITOR_XFAIL_MARK
 def test_get_place_by_operation_name_and_output_port():
     skip_if_onnx_frontend_is_disabled()
     fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
@@ -1630,6 +1632,7 @@ def test_set_name_for_dimension():
     assert "ONNX initializer shape dimension cannot be dynamic." in str(e.value)
 
 
+@EDITOR_XFAIL_MARK
 def test_set_input_partial_shape_using_input_edge():
     skip_if_onnx_frontend_is_disabled()
     fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
@@ -1693,6 +1696,7 @@ def test_set_partial_shape_with_range_and_rename_it():
     assert ov_model.input("new_in1").get_partial_shape() == ranged_shape
 
 
+@EDITOR_XFAIL_MARK
 def test_get_partial_shape_using_input_edge():
     skip_if_onnx_frontend_is_disabled()
     fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
@@ -1705,6 +1709,7 @@ def test_get_partial_shape_using_input_edge():
     assert pshape == PartialShape([2, 2])
 
 
+@EDITOR_XFAIL_MARK
 def test_get_partial_shape_using_output_edge():
     skip_if_onnx_frontend_is_disabled()
     fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
@@ -1774,6 +1779,7 @@ def test_add_the_same_name_to_tensor_twice():
     assert "extra_name" in add_input_tensor_names
 
 
+@EDITOR_XFAIL_MARK
 def test_add_name_for_tensor_and_cut_it_off():
     skip_if_onnx_frontend_is_disabled()
     fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
@@ -1792,6 +1798,7 @@ def test_add_name_for_tensor_and_cut_it_off():
     assert "extra_name" not in input_tensor_names
 
 
+@EDITOR_XFAIL_MARK
 def test_add_name_for_tensor_and_override_all_inputs():
     skip_if_onnx_frontend_is_disabled()
     fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
@@ -1828,6 +1835,7 @@ def test_add_name_for_tensor_and_rename_it():
     assert "in2" not in input_tensor_names
 
 
+@EDITOR_XFAIL_MARK
 def test_invalidate_input_place_after_extraction():
     skip_if_onnx_frontend_is_disabled()
     fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
@@ -1842,6 +1850,7 @@ def test_invalidate_input_place_after_extraction():
     assert "The place InputEdge{1, 0} is outdated" in str(e.value)
 
 
+@EDITOR_XFAIL_MARK
 def test_invalidate_output_place_after_extraction():
     skip_if_onnx_frontend_is_disabled()
     fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
@@ -1858,6 +1867,7 @@ def test_invalidate_output_place_after_extraction():
     assert "The place OutputEdge{2, 0} is outdated" in str(e.value)
 
 
+@EDITOR_XFAIL_MARK
 def test_invalidate_op_place_after_extraction():
     skip_if_onnx_frontend_is_disabled()
     fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)

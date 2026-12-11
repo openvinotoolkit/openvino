@@ -1063,7 +1063,6 @@ OPENVINO_TEST(onnx_editor, is_correct_tensor_name) {
 }
 
 OPENVINO_TEST(onnx_editor, get_input_ports) {
-    SKIP_ONNX_EDITOR_IF_GRAPH_ITERATOR_ENABLED();
     auto input_model = load_model("model_editor/subgraph_extraction_tests.onnx");
     const auto ports_1 = input_model->get_place_by_operation_name("relu1_name");
     ASSERT_TRUE(ports_1 != nullptr) << "get_place_by_operation_name(\"relu1_name\") returned nullptr";
@@ -1083,7 +1082,6 @@ OPENVINO_TEST(onnx_editor, get_input_ports) {
 }
 
 OPENVINO_TEST(onnx_editor, get_output_ports) {
-    SKIP_ONNX_EDITOR_IF_GRAPH_ITERATOR_ENABLED();
     auto input_model = load_model("model_editor/subgraph_extraction_tests.onnx");
     const auto ports_1 = input_model->get_place_by_operation_name("relu1_name");
     ASSERT_TRUE(ports_1 != nullptr) << "get_place_by_operation_name(\"relu1_name\") returned nullptr";

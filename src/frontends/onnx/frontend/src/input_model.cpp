@@ -586,6 +586,7 @@ public:
     std::vector<ov::frontend::Place::Ptr> get_inputs() const;
     std::vector<ov::frontend::Place::Ptr> get_outputs() const;
     ov::frontend::Place::Ptr get_place_by_tensor_name(const std::string& tensorName) const;
+    ov::frontend::Place::Ptr get_place_by_operation_name(const std::string& operation_name) const;
 
     /////  Searching for places  /////
     std::vector<std::shared_ptr<OpPlace>>& get_op_places() {
@@ -758,7 +759,11 @@ void InputModel::InputModelONNXImpl::load_model() {
 
             const auto& operation_name = operation_decoder->get_op_name();
             if (!operation_name.empty()) {
-                m_op_places_map[operation_name] = op_place;
+                // A name shared by several operations does not identify a place.
+                const auto res = m_op_places_map.emplace(operation_name, op_place);
+                if (!res.second) {
+                    res.first->second = nullptr;
+                }
             }
 
             connect_inputs(op_place, operation_decoder);
@@ -860,11 +865,7 @@ void InputModel::InputModelONNXImpl::connect_inputs(const std::shared_ptr<OpPlac
         in_port->set_source_tensor(tensor_place);
         in_port->set_op(op_place);
 
-        std::string port_name = decoder->get_input_tensor_name(i);
-        if (port_name.empty()) {
-            port_name = "input_" + std::to_string(i);
-        }
-        op_place->add_in_port(in_port, port_name);
+        op_place->add_in_port(in_port, static_cast<int>(i));
     }
 }
 
@@ -954,6 +955,13 @@ ov::frontend::Place::Ptr InputModel::InputModelONNXImpl::get_place_by_tensor_nam
         return castToTensorPlace(m_tensor_places.at(tensorName));
     else
         return nullptr;
+}
+
+ov::frontend::Place::Ptr InputModel::InputModelONNXImpl::get_place_by_operation_name(
+    const std::string& operation_name) const {
+    const_cast<InputModelONNXImpl*>(this)->ensure_loaded();
+    const auto it = m_op_places_map.find(operation_name);
+    return it != m_op_places_map.end() ? it->second : nullptr;
 }
 
 std::shared_ptr<OpPlace> castToOpPlace(const ov::frontend::Place::Ptr& place) {
@@ -1093,6 +1101,22 @@ ov::frontend::Place::Ptr InputModel::get_place_by_tensor_name(const std::string&
 
 ov::frontend::Place::Ptr InputModel::get_place_by_input_index(size_t input_idx) const {
     FRONT_END_NOT_IMPLEMENTED(get_place_by_input_index);
+}
+
+ov::frontend::Place::Ptr InputModel::get_place_by_operation_name(const std::string& operation_name) const {
+    return _impl->get_place_by_operation_name(operation_name);
+}
+
+ov::frontend::Place::Ptr InputModel::get_place_by_operation_name_and_input_port(const std::string& operation_name,
+                                                                                int input_port_index) {
+    const auto op = get_place_by_operation_name(operation_name);
+    return op ? op->get_input_port(input_port_index) : nullptr;
+}
+
+ov::frontend::Place::Ptr InputModel::get_place_by_operation_name_and_output_port(const std::string& operation_name,
+                                                                                 int output_port_index) {
+    const auto op = get_place_by_operation_name(operation_name);
+    return op ? op->get_output_port(output_port_index) : nullptr;
 }
 
 void InputModel::set_partial_shape(const Place::Ptr& place, const PartialShape& shape) {
