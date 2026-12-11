@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-11-14-13-58-775-48787831105",
+  "timestamp": "2026-12-11T14:13:58Z",
+  "run_id": "48787831105",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48787831105",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "40002",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40002",
+  "author": "clee30",
+  "category": "Dependencies",
+  "title": "PyTorch LLM model tests fail: cannot import name 'Tokenicer' from tokenicer (gptqmodel 6.0.3 transitive dependency)",
+  "signature": "importerror cannot import name tokenicer from tokenicer via gptqmodel models base|Dependencies",
+  "signature_hash": "75587efe606be392",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "PyTorch Models tests / PyTorch Models tests",
+      "conclusion": "failure",
+      "symptom": "PyTorch LLM Model Tests step: 4 failed, 3 passed. All 4 failures are ImportError 'cannot import name Tokenicer from tokenicer' raised while importing gptqmodel.models.base during test_export_model_precommit and test_convert_model_precommit (llama_awq and opt_gptq params)."
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Check status of all jobs step exits 1 because the upstream PyTorch Models tests job failed. Derivative failure, no independent cause."
+    }
+  ],
+  "key_errors": [
+    "install/tests/model_hub_tests/pytorch/test_llm.py ... E   ImportError: cannot import name 'Tokenicer' from 'tokenicer' (/venv/lib/python3.11/site-packages/tokenicer/__init__.py)",
+    "File \"/venv/lib/python3.11/site-packages/gptqmodel/models/base.py\", line 21, in <module>\n    from tokenicer import Tokenicer",
+    "Collecting tokenicer>=0.0.12 (from gptqmodel==6.0.3->-r /__w/openvino/openvino/install/tests/model_hub_tests/pytorch/envs/llm.txt (line 34))  ...  Successfully installed ... gptqmodel-6.0.3 ... tokenicer-0.1.2 ...",
+    "FAILED install/tests/model_hub_tests/pytorch/test_llm.py::TestLLMModel::test_export_model_precommit[CPU-opt_gptq-optimum-intel-internal-testing/opt-125m-gptq-4bit] - multiprocessing.context.ProcessError",
+    "============ 4 failed, 3 passed, 31 deselected in 108.16s (0:01:48) ============"
+  ],
+  "root_cause": "tests/model_hub_tests/pytorch/envs/llm.txt hard-pins gptqmodel==6.0.3, which declares an unpinned dependency tokenicer>=0.0.12. pip resolved it to tokenicer 0.1.2 (confirmed by the 'Successfully installed' line in the job log). gptqmodel 6.0.3 executes 'from tokenicer import Tokenicer' in gptqmodel/models/base.py, and tokenicer 0.1.2 does not export that name, so importing gptqmodel.models fails. Every GPTQ/AWQ LLM test that loads gptqmodel fails at import time. PR #40002 changes only GPU C++ files under src/plugins/intel_gpu and touches no Python dependency or test-env file, so the regression comes from environment resolution, not from the PR. The failure is deterministic and will repeat on every rerun until tokenicer is pinned. Side note: pip also reports pyctcdecode 0.5.0 requires numpy<2.0.0 while numpy 2.2.6 is installed.",
+  "reproduction_steps": "Build the model_hub PyTorch test env as CI does (install the PyTorch model-hub test requirements, then python3 -m pip install -r tests/model_hub_tests/pytorch/envs/llm_build_deps.txt, then python3 -m pip install --no-build-isolation -r tests/model_hub_tests/pytorch/envs/llm.txt). Run: python3 -c \"from gptqmodel.models import GPTQModel\" and confirm 'cannot import name Tokenicer'. Check the resolved version with: python3 -m pip show tokenicer (expected 0.1.2 in the failing run).",
+  "recommended_actions": [
+    "Pin tokenicer explicitly in tests/model_hub_tests/pytorch/envs/llm.txt to a release that exports the Tokenicer symbol imported by gptqmodel==6.0.3, and verify with python3 -c \"from tokenicer import Tokenicer\" before merging. Do not guess the version; validate it.",
+    "Alternatively, pin gptqmodel to a release whose models/base.py matches the resolved tokenicer, following the hard-pin rules documented at the top of llm.txt and re-validating the opt_gptq entry in test_llm.py.",
+    "Add an import smoke check after the llm.txt install step (for example python3 -c \"from gptqmodel.models import GPTQModel\") so a broken resolution fails at install time with a clear message instead of as 4 test failures.",
+    "Do not rerun as a fix: the failure is deterministic. No automatic remediation was requested."
+  ],
+  "prevention_strategies": "Hard-pin every transitive dependency that a pinned package imports directly (tokenicer here), not only top-level packages. Keep the llm.txt convention of documenting why each pin exists. Add an import smoke check for gptqmodel in the install step so resolver drift is detected immediately.",
+  "historical_context": "Same signature as investigation 2026-12-11-13-56-51-111-48782484631 (run 48782484631, PR 39602), recorded about 17 minutes earlier; this run raises the pattern count from 1 to 2. No fix has been merged yet. Prior precedent per the mq history: 90d42369fa7c1efb (PyTorch Models tests ImportError from a pyarrow/NumPy ABI mismatch, category Dependencies), which was fixed by pinning in llm.txt."
+}
