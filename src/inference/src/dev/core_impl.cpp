@@ -366,6 +366,11 @@ ov::SoPtr<ov::ICompiledModel> import_compiled_model(const ov::Plugin& plugin,
     return import_compiled_model(plugin, context, cfg);
 }
 
+// The friendly name falls back to the generated unique name; that default is no ID, so skip it.
+std::string itt_task_name(const std::string& task, const ov::Model& model) {
+    return ov::util::is_friendly_name_set(model) ? task + "::" + model.get_friendly_name() : task;
+}
+
 std::filesystem::path get_cache_model_path(const ov::AnyMap& config) {
     const auto it = config.find(ov::cache_model_path.name());
     return it == config.end() ? std::filesystem::path{} : it->second.as<std::filesystem::path>();
@@ -1161,7 +1166,8 @@ ov::Plugin ov::CoreImpl::get_plugin_impl(const std::string& plugin_name, const s
 ov::SoPtr<ov::ICompiledModel> ov::CoreImpl::compile_model(const std::shared_ptr<const ov::Model>& model_,
                                                           const std::string& device_name,
                                                           const ov::AnyMap& config) const {
-    OV_ITT_SCOPE(FIRST_INFERENCE, ov::itt::domains::LoadTime, "Core::compile_model::model");
+    OV_ITT_SCOPED_TASK_BASE(ov::itt::domains::LoadTime,
+                            openvino::itt::handle(itt_task_name("Core::compile_model::model", *model_)));
     auto patched_device_name = device_name;
     auto config_with_batch = config;
     // if auto-batching is applicable, the below function will patch the device name and config accordingly:
@@ -1177,6 +1183,11 @@ ov::SoPtr<ov::ICompiledModel> ov::CoreImpl::compile_model(const std::shared_ptr<
     // Skip caching for proxy plugin. HW plugin will load network from the cache
     if (compiled_model) {
         // hint::compiled_blob is set and imported skip compilation
+        // The blob keeps the first compile's name; a generated default is no better, so rename only for an explicit
+        // one.
+        if (ov::util::is_friendly_name_set(*model)) {
+            compiled_model->set_model_name(model->get_friendly_name());
+        }
     } else if (cache_manager && device_supports_model_caching(plugin, parsed.m_config) && !is_proxy_device(plugin)) {
         emplace_cache_dir_if_supported(parsed.m_config, plugin, cache_dir);
         CacheContent cache_content{cache_manager, parsed.m_core_config.get_enable_mmap(), get_cache_model_path(config)};
@@ -1202,7 +1213,8 @@ ov::SoPtr<ov::ICompiledModel> ov::CoreImpl::compile_model(const std::shared_ptr<
 ov::SoPtr<ov::ICompiledModel> ov::CoreImpl::compile_model(const std::shared_ptr<const ov::Model>& model_,
                                                           const ov::SoPtr<ov::IRemoteContext>& context,
                                                           const ov::AnyMap& config) const {
-    OV_ITT_SCOPE(FIRST_INFERENCE, ov::itt::domains::LoadTime, "Core::compile_model::RemoteContext");
+    OV_ITT_SCOPED_TASK_BASE(ov::itt::domains::LoadTime,
+                            openvino::itt::handle(itt_task_name("Core::compile_model::RemoteContext", *model_)));
     if (!context)
         OPENVINO_THROW("Remote context is null");
     auto device_name = context->get_device_name();
@@ -1218,6 +1230,9 @@ ov::SoPtr<ov::ICompiledModel> ov::CoreImpl::compile_model(const std::shared_ptr<
     // Skip caching for proxy plugin. HW plugin will load network from the cache
     if (compiled_model) {
         // hint::compiled_blob is set and imported skip compilation
+        if (ov::util::is_friendly_name_set(*model)) {
+            compiled_model->set_model_name(model->get_friendly_name());
+        }
     } else if (cache_manager && device_supports_model_caching(plugin, parsed.m_config) && !is_proxy_device(plugin)) {
         emplace_cache_dir_if_supported(parsed.m_config, plugin, cache_dir);
         CacheContent cache_content{cache_manager, parsed.m_core_config.get_enable_mmap(), get_cache_model_path(config)};
@@ -2099,6 +2114,10 @@ ov::SoPtr<ov::ICompiledModel> ov::CoreImpl::load_model_from_cache(
                                        : plugin.import_model(stream, update_config);
                     }};
                 compiled_model = std::visit(model_importer, compiled_blob);
+                // The blob keeps the first compile's name (not part of the cache key); rename only for an explicit one.
+                if (compiled_model && cache_content.model && ov::util::is_friendly_name_set(*cache_content.model)) {
+                    compiled_model->set_model_name(cache_content.model->get_friendly_name());
+                }
             });
     } catch (const HeaderException&) {
         // For these exceptions just remove old cache and set that import didn't work

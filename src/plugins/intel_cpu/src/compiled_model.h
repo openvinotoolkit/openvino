@@ -69,6 +69,7 @@ public:
 
 private:
     std::shared_ptr<ov::ISyncInferRequest> create_sync_infer_request() const override;
+    void set_model_name(std::string_view name) override;
     friend class CompiledModelHolder;
 
     const std::shared_ptr<ov::Model> m_model;
@@ -143,6 +144,10 @@ public:
 
     [[nodiscard]] std::string name() const {
         return m_compiled_model->name();
+    }
+
+    [[nodiscard]] std::string model_name() const {
+        return std::string(m_compiled_model->get_model_name());
     }
 
     [[nodiscard]] std::shared_ptr<const ov::ICompiledModel> compiled_model() const {

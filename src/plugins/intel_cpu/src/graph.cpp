@@ -165,6 +165,7 @@ void Graph::Replicate(const std::shared_ptr<const ov::Model>& model,
     OV_ITT_SCOPE_CHAIN(FIRST_INFERENCE, taskChain, itt::domains::ov_intel_cpu_LT, "Graph::Replicate", "ov::Model");
 
     this->_name = model->get_friendly_name();
+    this->_unique_name = model->get_name();
 
     // Map data object onto producer node
     std::map<std::shared_ptr<ov::Node>, NodePtr> op2node;

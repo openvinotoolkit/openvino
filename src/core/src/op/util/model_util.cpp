@@ -58,4 +58,8 @@ void set_tensors_names(const AutoTag&,
     set_output_tensor_names(AUTO, model, outputs_names);
 }
 
+bool is_friendly_name_set(const Model& model) {
+    return model.get_friendly_name() != model.get_name();
+}
+
 }  // namespace ov::util

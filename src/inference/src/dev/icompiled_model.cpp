@@ -43,6 +43,7 @@ ov::ICompiledModel::ICompiledModel(const std::shared_ptr<const ov::Model>& model
       m_callback_executor(callback_executor) {
     OPENVINO_ASSERT(m_plugin);
     if (model) {
+        m_model_name = model->get_friendly_name();
         // Initialize inputs/outputs
         std::unordered_set<std::string> leaf_names;
         bool add_operation_names = false;
@@ -148,6 +149,15 @@ std::shared_ptr<ov::IAsyncInferRequest> ov::ICompiledModel::create_infer_request
 const std::shared_ptr<const ov::IPlugin>& ov::ICompiledModel::get_plugin() const {
     return m_plugin;
 }
+
+std::string_view ov::ICompiledModel::get_model_name() const {
+    return m_model_name;
+}
+
+void ov::ICompiledModel::set_model_name(std::string_view name) {
+    m_model_name = name;
+}
+
 const std::shared_ptr<ov::threading::ITaskExecutor> ov::ICompiledModel::get_task_executor() const {
     return m_task_executor;
 }
