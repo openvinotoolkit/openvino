@@ -25,6 +25,19 @@ namespace mp {
 
 namespace {
 
+/// Returns a contiguous host tensor holding the same logical data as `tensor`,
+/// packing non-contiguous views (such as a sequence-trimmed ROI) or remote
+/// tensors via ITensor::copy_to().
+ov::SoPtr<ov::ITensor> ensure_contiguous_host(const ov::SoPtr<ov::ITensor>& tensor) {
+    const bool is_remote = std::dynamic_pointer_cast<ov::IRemoteTensor>(tensor._ptr) != nullptr;
+    if (!is_remote && tensor->is_continuous()) {
+        return tensor;
+    }
+    auto packed = ov::make_tensor(tensor->get_element_type(), tensor->get_shape());
+    tensor->copy_to(packed);
+    return packed;
+}
+
 // Fan-out wrapper that broadcasts reset()/set_state() to every per-rank state
 // sharing the same variable_id. Without it, state.reset() reaches rank 0
 // alone and the other ranks keep accumulating their KV cache across calls --
@@ -86,8 +99,9 @@ public:
                         "[MP] variable '", get_name(), "': expected a state covering all ", heads_total,
                         " kv heads, got ", full_shape[kHeadAxis]);
 
-        const size_t head_bytes = per_head_bytes(full_shape, state->get_element_type());
-        const auto* src = static_cast<const uint8_t*>(state->data());
+        const auto contiguous_state = ensure_contiguous_host(state);
+        const size_t head_bytes = per_head_bytes(full_shape, contiguous_state->get_element_type());
+        const auto* src = head_bytes > 0 ? static_cast<const uint8_t*>(contiguous_state->data()) : nullptr;
 
         size_t head_offset = 0;
         for (size_t slice_index = 0; slice_index < heads_per_rank.size(); ++slice_index) {
@@ -95,12 +109,14 @@ public:
             auto rank_shape = full_shape;
             rank_shape[kHeadAxis] = heads;
 
-            auto slice = ov::make_tensor(state->get_element_type(), rank_shape);
-            auto* dst = static_cast<uint8_t*>(slice->data());
-            for (size_t b = 0; b < full_shape[0]; ++b) {
-                std::memcpy(dst + (b * heads) * head_bytes,
-                            src + (b * heads_total + head_offset) * head_bytes,
-                            heads * head_bytes);
+            auto slice = ov::make_tensor(contiguous_state->get_element_type(), rank_shape);
+            if (heads * head_bytes > 0) {
+                auto* dst = static_cast<uint8_t*>(slice->data());
+                for (size_t b = 0; b < full_shape[0]; ++b) {
+                    std::memcpy(dst + (b * heads) * head_bytes,
+                                src + (b * heads_total + head_offset) * head_bytes,
+                                heads * head_bytes);
+                }
             }
             for (size_t r = slice_index * m_replicas; r < (slice_index + 1) * m_replicas; ++r)
                 m_per_rank[r]->set_state(slice);
@@ -125,16 +141,19 @@ public:
         auto full = ov::make_tensor(type, full_shape);
         const size_t heads_total = full_shape[kHeadAxis];
         const size_t head_bytes = per_head_bytes(full_shape, type);
-        auto* dst = static_cast<uint8_t*>(full->data());
+        auto* dst = head_bytes > 0 ? static_cast<uint8_t*>(full->data()) : nullptr;
 
         size_t head_offset = 0;
         for (const auto& shard : shards) {
-            const size_t heads = shard->get_shape()[kHeadAxis];
-            const auto* src = static_cast<const uint8_t*>(shard->data());
-            for (size_t b = 0; b < full_shape[0]; ++b) {
-                std::memcpy(dst + (b * heads_total + head_offset) * head_bytes,
-                            src + (b * heads) * head_bytes,
-                            heads * head_bytes);
+            const auto contiguous_shard = ensure_contiguous_host(shard);
+            const size_t heads = contiguous_shard->get_shape()[kHeadAxis];
+            if (heads * head_bytes > 0) {
+                const auto* src = static_cast<const uint8_t*>(contiguous_shard->data());
+                for (size_t b = 0; b < full_shape[0]; ++b) {
+                    std::memcpy(dst + (b * heads_total + head_offset) * head_bytes,
+                                src + (b * heads) * head_bytes,
+                                heads * head_bytes);
+                }
             }
             head_offset += heads;
         }
@@ -361,7 +380,7 @@ ov::SoPtr<ov::ITensor> InferRequest::stage_input(size_t rank,
         slot->set_shape(shape);
     }
 
-    std::memcpy(slot->data(), user_tensor->data(), bytes);
+    user_tensor->copy_to(slot._ptr);
     return slot;
 }
 

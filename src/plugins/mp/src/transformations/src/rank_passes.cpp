@@ -19,6 +19,7 @@
 #include "openvino/op/tp_all_reduce.hpp"
 #include "openvino/op/tp_gather.hpp"
 #include "openvino/op/util/mp_collective_base.hpp"
+#include "openvino/op/util/symbolic_info.hpp"
 #include "openvino/runtime/aligned_buffer.hpp"
 
 namespace ov {
@@ -188,8 +189,10 @@ bool TPWeightShardingPass::run_on_model(const std::shared_ptr<ov::Model>& model)
         replacement->get_rt_info().erase(ShardAnnotation::get_type_info_static());
         constant->output(0).replace(replacement->output(0));
     }
-    if (changed)
+    if (changed) {
+        ov::remove_skip_invalidation_rti(model, /*outermost_model=*/false);
         model->validate_nodes_and_infer_types();
+    }
     if (m_stats)
         *m_stats = stats;
     return changed;

@@ -103,6 +103,15 @@ void propagate_symbolic_shapes(ov::Model& model) {
     }
 }
 
+/// Removes SkipInvalidation markers placed during analysis and invalidates cached tensor bounds
+/// so subsequent clones and rank weight-sharding rewrites re-evaluate shape expressions freshly.
+void clear_symbolic_invalidation_state(const std::shared_ptr<ov::Model>& model) {
+    ov::remove_skip_invalidation_rti(model, /*outermost_model=*/false);
+    for (const auto& op : model->get_ops()) {
+        op->invalidate_values();
+    }
+}
+
 size_t weight_bytes(const std::shared_ptr<ov::Node>& matmul) {
     size_t bytes = 0;
     std::unordered_set<ov::Node*> visited;
@@ -147,6 +156,12 @@ bool TPLayerAnalyzer::run_on_model(const std::shared_ptr<ov::Model>& model) {
     OPENVINO_ASSERT(m_config.world_size >= 2, "[MP][TP] the analysis needs at least 2 ranks");
 
     propagate_symbolic_shapes(*model);
+    struct SkipInvalidationCleanup {
+        const std::shared_ptr<ov::Model>& model;
+        ~SkipInvalidationCleanup() {
+            clear_symbolic_invalidation_state(model);
+        }
+    } cleanup_skip_invalidation{model};
 
     ov::pass::Manager manager("TPLayerAnalyzer");
     manager.set_per_pass_validation(false);

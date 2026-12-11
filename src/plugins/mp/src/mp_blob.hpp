@@ -145,7 +145,8 @@ inline Port read_port(std::istream& s) {
                     "[MP] compiled blob declares a port with ", num_names,
                     " names, which is not plausible; the cache entry is corrupted");
     for (uint32_t i = 0; i < num_names; ++i) {
-        port.names.insert(read_string(s, max_variable_id_length));
+        const auto name = read_string(s, max_variable_id_length);
+        port.names.insert(name);
     }
     return port;
 }

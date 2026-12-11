@@ -468,6 +468,14 @@ Geometry annotate_attention(const std::shared_ptr<ov::Node>& attention,
         report.num_kv_heads = g.kv_heads;
         report.head_dim = g.head_dim;
         report.kv_replicas = g.replicas;
+    } else {
+        OPENVINO_ASSERT(g.replicas == report.kv_replicas,
+                        "[MP][TP] Attention block '", attention->get_friendly_name(),
+                        "' requires KV replication factor ", g.replicas, " (", g.kv_heads,
+                        " KV heads on ", config.world_size,
+                        " ranks), which differs from the first attention block's KV replication factor ",
+                        report.kv_replicas, " (", report.num_kv_heads,
+                        " KV heads). Per-layer differing KV replication factors are not supported.");
     }
     return g;
 }

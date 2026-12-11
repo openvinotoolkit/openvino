@@ -12,11 +12,13 @@
 
 #include "common_test_utils/graph_comparator.hpp"
 #include "common_test_utils/test_assertions.hpp"
+#include "openvino/core/bound_evaluation_util.hpp"
 #include "openvino/core/symbol.hpp"
 #include "openvino/op/gated_delta_net.hpp"
 #include "openvino/op/paged_attention.hpp"
 #include "openvino/op/tp_all_reduce.hpp"
 #include "openvino/op/tp_gather.hpp"
+#include "openvino/op/util/symbolic_info.hpp"
 #include "openvino/pass/sdpa_to_paged_attention.hpp"
 #include "openvino/runtime/core.hpp"
 #include "tp_test_models.hpp"
@@ -1272,6 +1274,114 @@ TEST(TPLayerAnalyzerTest, SymbolicPropagationDoesNotPropagateSymbolWhenTileResha
     ASSERT_TRUE(in_dim.has_symbol());
     ASSERT_TRUE(out_dim.is_dynamic());
     EXPECT_FALSE(ov::symbol::are_equal(in_dim.get_symbol(), out_dim.get_symbol()));
+}
+
+TEST(TPLayerAnalyzerTest, ClearsSkipInvalidationAndRecomputesShapeOfSplitDimInRankModels) {
+    BlockConfig config;
+    const auto q_features = static_cast<int64_t>(config.num_heads * config.head_dim);
+    auto model = make_transformer_block(config);
+
+    // Replace the constant shape [0, 0, q_features] of the Reshape before o_proj with
+    // Concat([0, 0], Gather(ShapeOf(q_proj), [2])) so the split dimension comes from ShapeOf.
+    std::shared_ptr<ov::Node> q_proj;
+    std::shared_ptr<ov::Node> o_reshape;
+    for (const auto& op : model->get_ordered_ops()) {
+        if (!q_proj && ov::is_type<ov::op::v0::MatMul>(op)) {
+            const auto& ps = op->get_output_partial_shape(0);
+            if (ps.rank().is_static() && ps.size() == 3 && ps[2].is_static() && ps[2].get_length() == q_features) {
+                q_proj = op;
+            }
+        }
+        if (ov::is_type<ov::op::v1::Reshape>(op)) {
+            if (const auto c = ov::as_type_ptr<ov::op::v0::Constant>(op->get_input_node_shared_ptr(1))) {
+                const auto vals = c->cast_vector<int64_t>();
+                if (vals == std::vector<int64_t>{0, 0, q_features}) {
+                    o_reshape = op;
+                }
+            }
+        }
+    }
+    ASSERT_NE(q_proj, nullptr);
+    ASSERT_NE(o_reshape, nullptr);
+
+    auto q_shape = std::make_shared<ov::op::v3::ShapeOf>(q_proj, ov::element::i64);
+    auto idx = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{2});
+    auto axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, std::vector<int64_t>{0});
+    auto split_dim = std::make_shared<ov::op::v8::Gather>(q_shape, idx, axis);
+    auto prefix = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, std::vector<int64_t>{0, 0});
+    auto dynamic_shape = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{prefix, split_dim}, 0);
+    dynamic_shape->set_friendly_name("o_reshape_shapeof_concat");
+    o_reshape->set_friendly_name("o_reshape_from_shapeof");
+    o_reshape->input(1).replace_source_output(dynamic_shape->output(0));
+    model->validate_nodes_and_infer_types();
+
+    (void)analyze(model, 2);
+
+    // TPLayerAnalyzer must not leave SkipInvalidation markers behind for cloned rank models.
+    for (const auto& op : model->get_ordered_ops()) {
+        for (const auto& output : op->outputs()) {
+            EXPECT_FALSE(ov::skip_invalidation(output.get_tensor()))
+                << "stale SkipInvalidation on " << op->get_friendly_name();
+        }
+    }
+
+    const int64_t expected_local_dim = q_features / 2;
+    for (uint32_t rank = 0; rank < 2; ++rank) {
+        auto shard = rank_model(model, rank, 2);
+        std::shared_ptr<ov::Node> shard_concat;
+        std::shared_ptr<ov::Node> shard_reshape;
+        for (const auto& op : shard->get_ordered_ops()) {
+            if (op->get_friendly_name() == "o_reshape_shapeof_concat")
+                shard_concat = op;
+            if (op->get_friendly_name() == "o_reshape_from_shapeof")
+                shard_reshape = op;
+        }
+        ASSERT_NE(shard_concat, nullptr);
+        ASSERT_NE(shard_reshape, nullptr);
+
+        const auto [lo, hi] = ov::util::evaluate_both_bounds(shard_concat->output(0));
+        ASSERT_TRUE(lo && hi);
+        EXPECT_EQ(ov::op::v0::Constant(lo).cast_vector<int64_t>(),
+                  (std::vector<int64_t>{0, 0, expected_local_dim}))
+            << "rank " << rank;
+        EXPECT_EQ(ov::op::v0::Constant(hi).cast_vector<int64_t>(),
+                  (std::vector<int64_t>{0, 0, expected_local_dim}))
+            << "rank " << rank;
+
+        const auto& out_ps = shard_reshape->get_output_partial_shape(0);
+        ASSERT_EQ(out_ps.size(), 3u);
+        EXPECT_EQ(out_ps[2], ov::Dimension(expected_local_dim)) << "rank " << rank;
+    }
+}
+
+TEST(TPAnalyzerTest, RejectsAttentionLayersWithDifferingKvReplicationFactors) {
+    BlockConfig layer0_cfg;
+    layer0_cfg.hidden = 128;
+    layer0_cfg.num_heads = 8;
+    layer0_cfg.num_kv_heads = 4;
+    layer0_cfg.head_dim = 16;
+    layer0_cfg.intermediate = 256;
+    layer0_cfg.group_size = 32;
+
+    BlockConfig layer1_cfg = layer0_cfg;
+    layer1_cfg.num_kv_heads = 2;
+
+    auto layer0 = make_transformer_block(layer0_cfg);
+    auto layer1 = make_transformer_block(layer1_cfg);
+    auto layer1_in = layer1->get_parameters()[0];
+    for (const auto& target : layer1_in->output(0).get_target_inputs()) {
+        target.replace_source_output(layer0->get_results()[0]->input_value(0));
+    }
+    auto stacked =
+        std::make_shared<ov::Model>(layer1->get_results(), layer0->get_parameters(), "TPTestDifferingKvReplicas");
+
+    // At world_size = 2, both layers have kv_replicas = 1 (4 >= 2 and 2 >= 2), so analysis succeeds.
+    const auto report_w2 = analyze(stacked->clone(), 2);
+    EXPECT_EQ(report_w2->attention_blocks, 2u);
+    EXPECT_EQ(report_w2->kv_replicas, 1u);
+
+    // At world_size = 4, layer 0 has kv_replicas = 1 while layer 1 requires kv_replicas = 2.
+    OV_EXPECT_THROW(analyze(stacked->clone(), 4), ov::Exception, HasSubstr("KV replication factor"));
 }
 
 }  // namespace ov::mp::tp::tests

@@ -281,6 +281,80 @@ TEST_P(TPAccuracyTest, MatchesSingleDeviceAfterKvCacheTrim) {
     expect_close(reference.get_output_tensor(0), parallel.get_output_tensor(0));
 }
 
+// Restoring a sequence-trimmed KV cache directly from a non-contiguous ROI view
+// (retaining the original head stride) must scatter each head's retained tokens
+// rather than reading discarded tokens as subsequent heads.
+TEST_P(TPAccuracyTest, MatchesSingleDeviceAfterNonContiguousRoiKvCacheTrim) {
+    constexpr size_t trimmed_tokens = 4;
+    constexpr size_t seq_axis = 2;
+
+    BlockConfig config;
+    config.stateful = true;
+    auto model = make_transformer_block(config);
+
+    auto [reference, parallel] = compile_both(model);
+
+    auto prefill = make_block_input(config, sequence_length, 1);
+    reference.set_input_tensor(prefill);
+    parallel.set_input_tensor(prefill);
+    reference.infer();
+    parallel.infer();
+
+    auto trim_with_roi = [&](ov::InferRequest& request) {
+        for (auto&& state : request.query_state()) {
+            auto cached = state.get_state();
+            auto shape = cached.get_shape();
+            ASSERT_GE(shape[seq_axis], trimmed_tokens) << state.get_name();
+            shape[seq_axis] -= trimmed_tokens;
+
+            ov::Tensor roi(cached, ov::Coordinate(shape.size(), 0), ov::Coordinate(shape));
+            ASSERT_FALSE(roi.is_continuous()) << state.get_name();
+            state.set_state(roi);
+        }
+    };
+    trim_kv_cache(reference, trimmed_tokens);
+    trim_with_roi(parallel);
+
+    auto next = make_block_input(config, 1, 2);
+    reference.set_input_tensor(next);
+    parallel.set_input_tensor(next);
+    reference.infer();
+    parallel.infer();
+
+    expect_close(reference.get_output_tensor(0), parallel.get_output_tensor(0));
+}
+
+// Small non-contiguous host ROI inputs (<= 4096 B default stage limit) go through
+// MP's input staging path and must be copied with stride awareness rather than a flat memcpy.
+TEST_P(TPAccuracyTest, MatchesSingleDeviceOnNonContiguousRoiHostInput) {
+    BlockConfig config;
+    config.hidden = 256;
+    config.num_heads = 24;
+    config.num_kv_heads = 12;
+    config.head_dim = 8;
+    config.intermediate = 384;  // 12 groups of 32; divides 2, 3, and 4
+    auto model = make_transformer_block(config);
+
+    constexpr size_t small_seq = 2;  // 2 * 256 * sizeof(f32) = 2048 B <= 4096 B default stage limit
+    auto parent = make_typed_input(ov::element::f32, ov::Shape{1, small_seq, config.hidden * 2}, 42);
+    ov::Tensor roi(parent,
+                   ov::Coordinate{0, 0, config.hidden / 2},
+                   ov::Coordinate{1, small_seq, config.hidden / 2 + config.hidden});
+    ASSERT_FALSE(roi.is_continuous());
+    ASSERT_LE(roi.get_byte_size(), 4096u);
+
+    ov::Tensor packed(roi.get_element_type(), roi.get_shape());
+    roi.copy_to(packed);
+
+    auto [reference, parallel] = compile_both(model);
+    reference.set_input_tensor(packed);
+    parallel.set_input_tensor(roi);
+    reference.infer();
+    parallel.infer();
+
+    expect_close(to_host(reference.get_output_tensor(0)), to_host(parallel.get_output_tensor(0)));
+}
+
 // Three groups of 64 per rank in the MLP: the packed u4 zero points of the down projection are cut
 // inside a byte on every world size.
 TEST_P(TPAccuracyTest, MatchesSingleDeviceOnZeroPointsCutInsideAByte) {
