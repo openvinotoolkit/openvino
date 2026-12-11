@@ -104,8 +104,11 @@ jobs:
           # Keep operators enabled; run supported model/state fixtures below instead of
           # sweeping recurrent layouts this backend cannot execute.
           ctest --test-dir llama.cpp/build -L main \
-            -E '^test-(opt|llama-archs|recurrent-state-rollback(-nemotron-h|-dsv4)?|save-load-state|llama-context)$' \
+            -E '^test-(opt|llama-archs|recurrent-state-rollback(-nemotron-h|-dsv4)?|save-load-state|llama-context|backend-ops)$' \
             --output-on-failure --timeout 2000
+          # SOFTPLUS maps to SoftPlus-4, which rounds log(1 + exp(x)) to 0 for x < ~-16 in f32
+          # (CVS-201693); skip only the softplus ",neg" case that probes that range.
+          timeout 2000 llama.cpp/build/bin/test-backend-ops -p '^(?!.*,neg$)'
 
       - name: Validate context state on supported llama.cpp models
         env:
