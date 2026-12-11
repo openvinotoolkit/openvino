@@ -10,7 +10,7 @@
 #include "npu_bytecode_utils/logger.hpp"
 #include "npu_bytecode_utils/print_utils.hpp"
 #include "npu_bytecode_utils/type_section.hpp"
-#include "vm_runtime/npu_vm_runtime.hpp"
+#include "vm_runtime/virtual_machine.h"
 
 #include <climits>
 #include <cstdint>

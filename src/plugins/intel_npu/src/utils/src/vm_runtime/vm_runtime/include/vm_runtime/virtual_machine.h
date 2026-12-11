@@ -5,13 +5,16 @@
 #ifndef NPU_VIRTUAL_MACHINE_H
 #define NPU_VIRTUAL_MACHINE_H
 
-#include "vm_runtime/npu_vm_runtime.hpp"
+#include <level_zero/ze_api.h>
+#include <ze_command_queue_npu_ext.h>
 
 #if defined(__cplusplus)
 #include <cstdint>
 #else
 #include <stdint.h>
 #endif
+
+#include "ze_graph_ext.h"
 
 #ifndef NPU_VM_APICALL
 #if defined(_WIN32)
@@ -34,6 +37,73 @@ extern "C" {
 #endif
 
 // NOLINTBEGIN
+
+// Internal C ABI handles and parameter structs shared between the C VM core
+// (`virtual_machine.cpp`) and the outer C++ runtime wrapper (`npu_vm_runtime.cpp`).
+typedef struct _npu_vm_runtime_mem_ref_handle_t* npu_vm_runtime_mem_ref_handle_t;
+typedef struct _npu_vm_runtime_execution_context_handle_t* npu_vm_runtime_execution_context_handle_t;
+typedef struct _npu_vm_runtime_config_desc_t npu_vm_runtime_config_desc_t;
+
+typedef struct _npu_vm_runtime_create_execution_context_params_t {
+    /// @brief Level Zero context. Used by interpreter to create command lists in vm runtime.
+    ze_context_handle_t ctx;
+
+    /// @brief Level Zero device. Used by interpreter to create command lists in vm runtime.
+    ze_device_handle_t device;
+
+    /// @brief Initial Level Zero command queue. Used by interpreter to create a fence for host synchronization.
+    ///        Later execute calls may provide a different commandQueue.
+    ze_command_queue_handle_t commandQueue;
+
+    /// @brief Graph DDI table extension pointer.
+    ze_graph_dditable_ext_t* graphDdiTableExt;
+
+    ze_command_queue_npu_dditable_ext_t* commandQueueDdiTableExt;
+} npu_vm_runtime_create_execution_context_params_t;
+
+typedef struct _npu_vm_runtime_execute_params_t {
+    npu_vm_runtime_mem_ref_handle_t* pInputs;
+    uint32_t numOfInputs;
+    npu_vm_runtime_mem_ref_handle_t* pOutputs;
+    uint32_t numOfOutputs;
+    ze_context_handle_t ctx;
+    ze_device_handle_t device;
+    ze_graph_dditable_ext_t* graphDdiTableExt;
+    ze_command_list_handle_t* commandLists;
+    uint64_t numCommandLists;
+    ze_command_queue_handle_t commandQueue;
+    ze_fence_handle_t inferenceFence;
+    ze_event_handle_t event;
+    npu_vm_runtime_execution_context_handle_t executionContext;
+} npu_vm_runtime_execute_params_t;
+
+typedef struct _npu_vm_runtime_predict_output_shape_params_t2 {
+    npu_vm_runtime_mem_ref_handle_t* pInputs;
+    uint32_t numOfInputs;
+    npu_vm_runtime_mem_ref_handle_t* pOutputs;
+    uint32_t numOfOutputs;
+    npu_vm_runtime_execution_context_handle_t executionContext;
+} npu_vm_runtime_predict_output_shape_params_t2;
+
+typedef struct _npu_vm_runtime_execute_params2_t {
+    /// @brief Command queue for submitting command lists or configuring internal command lists.
+    ze_command_queue_handle_t commandQueue;
+
+    /// @brief Runtime configuration descriptor chain.
+    const npu_vm_runtime_config_desc_t* pConfig;
+
+    /// @brief Input tensor MemRef handles.
+    npu_vm_runtime_mem_ref_handle_t* pInputs;
+    uint32_t numOfInputs;
+
+    /// @brief Output tensor MemRef handles.
+    npu_vm_runtime_mem_ref_handle_t* pOutputs;
+    uint32_t numOfOutputs;
+
+    /// @brief Execution context. Interpreter stores its command lists created in vm_runtime here
+    ///        and reuses them across execute calls.
+    npu_vm_runtime_execution_context_handle_t executionContext;
+} npu_vm_runtime_execute_params2_t;
 
 typedef enum _npu_vm_result {
     NPU_VM_SUCCESS = 0,

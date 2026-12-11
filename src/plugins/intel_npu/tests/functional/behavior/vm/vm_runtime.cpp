@@ -3,139 +3,26 @@
 //
 
 #include <gtest/gtest.h>
+
+#include <algorithm>
 #include <array>
 #include <common_test_utils/test_common.hpp>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <numeric>
-#include "common/npu_test_env_cfg.hpp"
-#include "intel_npu/utils/zero/zero_api.hpp"
-#include "intel_npu/utils/zero/zero_mem.hpp"
-#include "intel_npu/utils/zero/zero_result.hpp"
-#include "intel_npu/utils/zero/zero_utils.hpp"
-#include "intel_npu/utils/zero/zero_wrappers.hpp"
-#include "vm_runtime/npu_vm_runtime.hpp"
-
 #include <openvino/openvino.hpp>
 #include <openvino/opsets/opset6.hpp>
 #include <openvino/util/common_util.hpp>
-#include <openvino/util/shared_object.hpp>
 #include <sstream>
 #include <tuple>
 
-struct npu_vm_runtime_fntbl {
-    using npu_vm_runtime_get_api_version_t = npu_vm_runtime_result_t(npu_vm_runtime_version_t* pVersion);
-    using npu_vm_runtime_create_t = npu_vm_runtime_result_t(const npu_vm_runtime_blob_desc_t* desc,
-                                                            npu_vm_runtime_handle_t* phRuntime,
-                                                            npu_vm_runtime_properties_t* pProperties);
-    using npu_vm_runtime_destroy_t = npu_vm_runtime_result_t(npu_vm_runtime_handle_t hRuntime);
-    using npu_vm_runtime_get_metadata_t =
-            npu_vm_runtime_result_t(npu_vm_runtime_handle_t hRuntime, uint32_t argIndex,
-                                    ze_graph_argument_properties_3_t* pGraphArgumentProperties,
-                                    ze_graph_argument_metadata_t* pGraphArgumentMetadata, int64_t* upperBound);
-    using npu_vm_runtime_execute_t = npu_vm_runtime_result_t(npu_vm_runtime_handle_t hRuntime,
-                                                             npu_vm_runtime_execute_params_t* pParams);
-    using npu_vm_runtime_create_execution_context_t = npu_vm_runtime_result_t(
-            npu_vm_runtime_handle_t hRuntime, npu_vm_runtime_execution_context_handle_t* phExecutionHandle);
-    using npu_vm_runtime_destroy_execution_context_t =
-            npu_vm_runtime_result_t(npu_vm_runtime_execution_context_handle_t phExecutionHandle);
-    using npu_vm_runtime_update_mutable_commandlist_t =
-            npu_vm_runtime_result_t(npu_vm_runtime_handle_t hRuntime, npu_vm_runtime_execute_params_t* pParams,
-                                    uint64_t* argIndexArray, uint64_t argIndexArraySize);
-    using npu_vm_runtime_predict_output_shape_t = npu_vm_runtime_result_t(
-            npu_vm_runtime_handle_t hRuntime, npu_vm_runtime_predict_output_shape_params_t* pParams);
-
-    using npu_vm_runtime_create_mem_ref_t = npu_vm_runtime_result_t(int64_t dimsCount,
-                                                                    npu_vm_runtime_mem_ref_handle_t* phMemRef);
-
-    using npu_vm_runtime_destroy_mem_ref_t = npu_vm_runtime_result_t(npu_vm_runtime_mem_ref_handle_t hMemRef);
-
-    using npu_vm_runtime_set_mem_ref_t = npu_vm_runtime_result_t(npu_vm_runtime_mem_ref_handle_t hMemRef,
-                                                                 const void* basePtr, const void* data, int64_t offset,
-                                                                 int64_t* pSizes, int64_t* pStrides, int64_t dimsCount);
-
-    using npu_vm_runtime_parse_mem_ref_t = npu_vm_runtime_result_t(npu_vm_runtime_mem_ref_handle_t hMemRef,
-                                                                   const void** pBasePtr, const void** pData,
-                                                                   int64_t* pOffset, int64_t* pSizes, int64_t* pStrides,
-                                                                   int64_t* pDimsCount);
-
-    using npu_vm_runtime_predict_output_shape2_t = npu_vm_runtime_result_t(
-            npu_vm_runtime_handle_t hRuntime, npu_vm_runtime_predict_output_shape_params_t2* pParams);
-
-    using npu_vm_runtime_create2_t = npu_vm_runtime_result_t(const npu_vm_runtime_blob_desc_t* desc,
-                                                             const npu_vm_runtime_config_desc_t* pConfig,
-                                                             npu_vm_runtime_handle_t* phRuntime,
-                                                             npu_vm_runtime_properties_t* pProperties);
-    using npu_vm_runtime_create_execution_context2_t = npu_vm_runtime_result_t(
-            npu_vm_runtime_handle_t hRuntime, npu_vm_runtime_create_execution_context_params_t* pParams,
-            npu_vm_runtime_execution_context_handle_t* phExecutionHandle);
-    using npu_vm_runtime_execute2_t = npu_vm_runtime_result_t(npu_vm_runtime_handle_t hRuntime,
-                                                              npu_vm_runtime_execute_params2_t* pParams);
-    using npu_vm_runtime_host_sync_t = npu_vm_runtime_result_t(npu_vm_runtime_handle_t hRuntime,
-                                                               npu_vm_runtime_execute_params2_t* pParams);
-
-    std::function<npu_vm_runtime_get_api_version_t> npuVMRuntimeGetAPIVersion = nullptr;
-    std::function<npu_vm_runtime_create_t> npuVMRuntimeCreate = nullptr;
-    std::function<npu_vm_runtime_destroy_t> npuVMRuntimeDestroy = nullptr;
-    std::function<npu_vm_runtime_get_metadata_t> npuVMRuntimeGetMetadata = nullptr;
-    std::function<npu_vm_runtime_execute_t> npuVMRuntimeExecute = nullptr;
-    std::function<npu_vm_runtime_create_execution_context_t> npuVMRuntimeCreateExecutionContext = nullptr;
-    std::function<npu_vm_runtime_destroy_execution_context_t> npuVMRuntimeDestroyExecutionContext = nullptr;
-    std::function<npu_vm_runtime_update_mutable_commandlist_t> npuVMRuntimeUpdateMutableCommandList = nullptr;
-    std::function<npu_vm_runtime_predict_output_shape_t> npuVMRuntimePredictOutputShape = nullptr;
-    std::function<npu_vm_runtime_create_mem_ref_t> npuVMRuntimeCreateMemRef = nullptr;
-    std::function<npu_vm_runtime_destroy_mem_ref_t> npuVMRuntimeDestroyMemRef = nullptr;
-    std::function<npu_vm_runtime_set_mem_ref_t> npuVMRuntimeSetMemRef = nullptr;
-    std::function<npu_vm_runtime_parse_mem_ref_t> npuVMRuntimeParseMemRef = nullptr;
-    std::function<npu_vm_runtime_predict_output_shape2_t> npuVMRuntimePredictOutputShape2 = nullptr;
-    std::function<npu_vm_runtime_create2_t> npuVMRuntimeCreate2 = nullptr;
-    std::function<npu_vm_runtime_create_execution_context2_t> npuVMRuntimeCreateExecutionContext2 = nullptr;
-    std::function<npu_vm_runtime_execute2_t> npuVMRuntimeExecute2 = nullptr;
-    std::function<npu_vm_runtime_host_sync_t> npuVMRuntimeHostSync = nullptr;
-
-    void init(std::shared_ptr<void> lib, const std::string&) {
-        npuVMRuntimeGetAPIVersion = reinterpret_cast<npu_vm_runtime_get_api_version_t*>(
-                ov::util::get_symbol(lib, "npuVMRuntimeGetAPIVersion"));
-        npuVMRuntimeCreate =
-                reinterpret_cast<npu_vm_runtime_create_t*>(ov::util::get_symbol(lib, "npuVMRuntimeCreate"));
-        npuVMRuntimeDestroy =
-                reinterpret_cast<npu_vm_runtime_destroy_t*>(ov::util::get_symbol(lib, "npuVMRuntimeDestroy"));
-        npuVMRuntimeGetMetadata =
-                reinterpret_cast<npu_vm_runtime_get_metadata_t*>(ov::util::get_symbol(lib, "npuVMRuntimeGetMetadata"));
-        npuVMRuntimeExecute =
-                reinterpret_cast<npu_vm_runtime_execute_t*>(ov::util::get_symbol(lib, "npuVMRuntimeExecute"));
-
-        npuVMRuntimeCreateExecutionContext = reinterpret_cast<npu_vm_runtime_create_execution_context_t*>(
-                ov::util::get_symbol(lib, "npuVMRuntimeCreateExecutionContext"));
-        npuVMRuntimeDestroyExecutionContext = reinterpret_cast<npu_vm_runtime_destroy_execution_context_t*>(
-                ov::util::get_symbol(lib, "npuVMRuntimeDestroyExecutionContext"));
-        npuVMRuntimeUpdateMutableCommandList = reinterpret_cast<npu_vm_runtime_update_mutable_commandlist_t*>(
-                ov::util::get_symbol(lib, "npuVMRuntimeUpdateMutableCommandList"));
-
-        npuVMRuntimePredictOutputShape = reinterpret_cast<npu_vm_runtime_predict_output_shape_t*>(
-                ov::util::get_symbol(lib, "npuVMRuntimePredictOutputShape"));
-        npuVMRuntimeCreateMemRef = reinterpret_cast<npu_vm_runtime_create_mem_ref_t*>(
-                ov::util::get_symbol(lib, "npuVMRuntimeCreateMemRef"));
-        npuVMRuntimeDestroyMemRef = reinterpret_cast<npu_vm_runtime_destroy_mem_ref_t*>(
-                ov::util::get_symbol(lib, "npuVMRuntimeDestroyMemRef"));
-        npuVMRuntimeSetMemRef =
-                reinterpret_cast<npu_vm_runtime_set_mem_ref_t*>(ov::util::get_symbol(lib, "npuVMRuntimeSetMemRef"));
-        npuVMRuntimeParseMemRef =
-                reinterpret_cast<npu_vm_runtime_parse_mem_ref_t*>(ov::util::get_symbol(lib, "npuVMRuntimeParseMemRef"));
-        npuVMRuntimePredictOutputShape2 = reinterpret_cast<npu_vm_runtime_predict_output_shape2_t*>(
-                ov::util::get_symbol(lib, "npuVMRuntimePredictOutputShape2"));
-
-        npuVMRuntimeCreate2 =
-                reinterpret_cast<npu_vm_runtime_create2_t*>(ov::util::get_symbol(lib, "npuVMRuntimeCreate2"));
-        npuVMRuntimeCreateExecutionContext2 = reinterpret_cast<npu_vm_runtime_create_execution_context2_t*>(
-                ov::util::get_symbol(lib, "npuVMRuntimeCreateExecutionContext2"));
-        npuVMRuntimeExecute2 =
-                reinterpret_cast<npu_vm_runtime_execute2_t*>(ov::util::get_symbol(lib, "npuVMRuntimeExecute2"));
-        npuVMRuntimeHostSync =
-                reinterpret_cast<npu_vm_runtime_execute2_t*>(ov::util::get_symbol(lib, "npuVMRuntimeHostSync"));
-    }
-};
+#include "common/npu_test_env_cfg.hpp"
+#include "intel_npu/utils/vm/npu_vm_runtime_api.hpp"
+#include "intel_npu/utils/zero/zero_api.hpp"
+#include "intel_npu/utils/zero/zero_mem.hpp"
+#include "intel_npu/utils/zero/zero_utils.hpp"
+#include "intel_npu/utils/zero/zero_wrappers.hpp"
 
 namespace {
 
@@ -180,8 +67,12 @@ std::shared_ptr<ov::Model> createMaxPoolModel() {
                                                          ov::PartialShape{1, 16, 720, ov::Dimension(10, 1280)});
     input->set_friendly_name("input1");
 
-    auto maxpool = std::make_shared<ov::op::v1::MaxPool>(input, ov::Strides{1, 1}, ov::Shape{0, 0}, ov::Shape{0, 0},
-                                                         ov::Shape{1, 1}, ov::op::RoundingType::FLOOR,
+    auto maxpool = std::make_shared<ov::op::v1::MaxPool>(input,
+                                                         ov::Strides{1, 1},
+                                                         ov::Shape{0, 0},
+                                                         ov::Shape{0, 0},
+                                                         ov::Shape{1, 1},
+                                                         ov::op::RoundingType::FLOOR,
                                                          ov::op::PadType::EXPLICIT);
     maxpool->set_friendly_name("MaxPool_2");
 
@@ -195,28 +86,24 @@ std::shared_ptr<ov::Model> createMaxPoolModel() {
 
 using NPUVMRuntimeCAPITestParams = std::tuple<std::string,  // Device name
                                               std::string,  // Model path or name
-                                              std::string,  // Library name
                                               ov::AnyMap    // Config
                                               >;
 
-class NPUVMRuntimeCAPITest :
-        public testing::WithParamInterface<NPUVMRuntimeCAPITestParams>,
-        public ov::test::TestsCommon {
+class NPUVMRuntimeCAPITest : public testing::WithParamInterface<NPUVMRuntimeCAPITestParams>,
+                             public ov::test::TestsCommon {
 public:
     static std::string getTestCaseName(const testing::TestParamInfo<NPUVMRuntimeCAPITestParams>& obj) {
         std::string targetDevice;
         std::string modelPath;
-        std::string libName;
         ov::AnyMap configuration;
 
-        std::tie(targetDevice, modelPath, libName, configuration) = obj.param;
+        std::tie(targetDevice, modelPath, configuration) = obj.param;
         std::replace(targetDevice.begin(), targetDevice.end(), ':', '.');
 
         std::ostringstream result;
-        result << "target_platform=" <<  ov::test::utils::getTestsPlatformFromEnvironmentOr(targetDevice) << "_";
+        result << "target_platform=" << ov::test::utils::getTestsPlatformFromEnvironmentOr(targetDevice) << "_";
         result << "model=" << modelPath << "_";
         result << "target_device=" << targetDevice << "_";
-        result << "library_name=" << libName << "_";
 
         if (!configuration.empty()) {
             using namespace ov::test::utils;
@@ -230,13 +117,6 @@ public:
     }
 
 protected:
-    void checkStatus(const std::string& step, const ze_result_t result) {
-        if (ZE_RESULT_SUCCESS != result) {
-            throw std::runtime_error("L0 " + step + " failed: " + intel_npu::ze_result_to_string(result) + ", code 0x" +
-                                     std::to_string(result) + " - " + intel_npu::ze_result_to_description(result));
-        }
-    }
-
     void SetUp() override {
         // Skip test according to plugin specific disabled_test_patterns() (if any)
         SKIP_IF_CURRENT_TEST_IS_DISABLED();
@@ -244,18 +124,9 @@ protected:
         try {
             std::string targetDevice;
             std::string modelPath;
-            std::string libName;
             ov::AnyMap configuration;
 
-            std::tie(targetDevice, modelPath, libName, configuration) = this->GetParam();
-
-            auto libpath = ov::util::make_plugin_library_name({}, libName);
-#if defined(OPENVINO_ENABLE_UNICODE_PATH_SUPPORT) && defined(_WIN32)
-            lib = ov::util::load_shared_object(ov::util::string_to_wstring(libpath).c_str());
-#else
-            lib = ov::util::load_shared_object(libpath.c_str());
-#endif
-            fntbl.init(lib, libName);
+            std::tie(targetDevice, modelPath, configuration) = this->GetParam();
 
             ov::Core core;
 
@@ -278,7 +149,9 @@ protected:
         }
     }
 
-    void compileBlobFromOvIR(ov::Core& core, const std::string& modelPath, const std::string& targetDevice,
+    void compileBlobFromOvIR(ov::Core& core,
+                             const std::string& modelPath,
+                             const std::string& targetDevice,
                              const ov::AnyMap& config) {
         const auto resolvedPath = resolveExistingPathOrThrow(std::filesystem::path(modelPath), "IR model");
         auto model = core.read_model(resolvedPath.string());
@@ -305,10 +178,12 @@ protected:
     }
 
     // Builds a named model via the OpenVINO C++ API, compiles, and exports to blob.
-    void compileBlobFromCustomModel(ov::Core& core, const std::string& modelName, const std::string& targetDevice,
+    void compileBlobFromCustomModel(ov::Core& core,
+                                    const std::string& modelName,
+                                    const std::string& targetDevice,
                                     const ov::AnyMap& config) {
         static const std::unordered_map<std::string, std::function<std::shared_ptr<ov::Model>()>> kBuilders = {
-                {"MaxPool", createMaxPoolModel},
+            {"MaxPool", createMaxPoolModel},
         };
         auto it = kBuilders.find(modelName);
         if (it == kBuilders.end()) {
@@ -318,248 +193,246 @@ protected:
         compiledModel.export_model(blob);
     }
 
-    using ZeroMemRef = std::pair<std::shared_ptr<intel_npu::ZeroMem>, npu_vm_runtime_mem_ref_handle_t>;
+    struct PreparedZeroMemRefs {
+        std::vector<std::shared_ptr<intel_npu::ZeroMem>> buffers;
+        std::vector<intel_npu::vm::MemRef> memRefs;
+    };
 
-    // Creates a runtime handle from the compiled blob. Uses ASSERT to abort on failure so callers
-    // receive a valid, non-null handle.
-    void createRuntimeHandle(npu_vm_runtime_handle_t& handle, npu_vm_runtime_properties_t& props) {
-        const std::string content = blob.str();
-        npu_vm_runtime_blob_desc_t blobDesc;
-        blobDesc.pInput = reinterpret_cast<const uint8_t*>(content.data());
-        blobDesc.inputSize = content.size();
-        ASSERT_EQ(fntbl.npuVMRuntimeCreate(&blobDesc, &handle, &props), NPU_VM_RUNTIME_RESULT_SUCCESS);
-        ASSERT_NE(handle, nullptr);
+    static ov::Shape toStaticShape(const ov::PartialShape& partialShape) {
+        ov::Shape shape;
+        if (!partialShape.rank().is_static()) {
+            return shape;
+        }
+        shape.reserve(static_cast<size_t>(partialShape.rank().get_length()));
+        for (const auto& dim : partialShape) {
+            if (!dim.is_dynamic() && dim.get_length() >= 0) {
+                shape.push_back(static_cast<size_t>(dim.get_length()));
+            } else {
+                shape.push_back(0);
+            }
+        }
+        return shape;
     }
 
-    // Allocates ZeroMem-backed memref handles for all graph arguments.
-    void prepareZeroMemRefs(npu_vm_runtime_handle_t handle, const npu_vm_runtime_properties_t& props,
-                            const std::shared_ptr<intel_npu::ZeroInitStructsHolder>& initStruct,
-                            std::vector<ZeroMemRef>& inputs, std::vector<ZeroMemRef>& outputs) {
+    // Allocates ZeroMem-backed memrefs for all graph arguments.
+    static void prepareZeroMemRefs(const intel_npu::vm::IRuntime& runtime,
+                                   const std::shared_ptr<intel_npu::ZeroInitStructsHolder>& initStruct,
+                                   PreparedZeroMemRefs& inputs,
+                                   PreparedZeroMemRefs& outputs) {
         constexpr std::size_t kPageSize = 4096;
-        ze_graph_argument_properties_3_t arg;
-        ze_graph_argument_metadata_t meta;
-        int64_t upperBound[5];
-        for (uint32_t i = 0; i < props.numOfGraphArgs; i++) {
-            ASSERT_EQ(fntbl.npuVMRuntimeGetMetadata(handle, i, &arg, &meta, upperBound), NPU_VM_RUNTIME_RESULT_SUCCESS);
+        ASSERT_TRUE(runtime.metadata().has_value());
+        const auto& metadata = runtime.metadata().value();
 
-            ov::Shape shapeFromCompiler;
-            for (uint32_t d = 0; d < arg.dims_count; d++) {
-                shapeFromCompiler.push_back(arg.dims[d]);
-            }
+        auto allocateForDescriptors =
+            [&](const std::vector<intel_npu::vm::IODescriptor>& descriptors, bool isInput, PreparedZeroMemRefs& out) {
+                out.buffers.reserve(descriptors.size());
+                out.memRefs.reserve(descriptors.size());
+                for (const auto& desc : descriptors) {
+                    const ov::Shape shapeFromCompiler = toStaticShape(desc.shapeFromCompiler);
+                    const size_t totalSize = std::accumulate(shapeFromCompiler.begin(),
+                                                             shapeFromCompiler.end(),
+                                                             desc.precision.size(),
+                                                             [](size_t a, size_t b) {
+                                                                 return a * b;
+                                                             });
 
-            ov::element::Type_t precision = intel_npu::zeroUtils::toOVElementType(arg.devicePrecision);
-            ov::element::Type elementType(precision);
-            size_t totalSize = std::accumulate(shapeFromCompiler.begin(), shapeFromCompiler.end(), elementType.size(),
-                                               [](size_t a, size_t b) {
-                                                   return a * b;
-                                               });
+                    auto memPtr = intel_npu::zero_mem::allocate_memory(initStruct, totalSize, kPageSize, isInput);
+                    intel_npu::vm::MemRef memRef;
+                    memRef.setArg(memPtr->data());
+                    memRef.setOffset(0);
+                    memRef.setSize(shapeFromCompiler);
+                    memRef.updateStride();
 
-            std::shared_ptr<intel_npu::ZeroMem> memPtr = intel_npu::zero_mem::allocate_memory(
-                    initStruct, totalSize, kPageSize, arg.type == ZE_GRAPH_ARGUMENT_TYPE_INPUT);
+                    out.buffers.push_back(std::move(memPtr));
+                    out.memRefs.push_back(std::move(memRef));
+                }
+            };
 
-            void* pData = memPtr->data();
-            std::vector<int64_t> tensorSize(shapeFromCompiler.begin(), shapeFromCompiler.end());
-            std::vector<int64_t> tensorStride(tensorSize.size());
-            int64_t stride = 1;
-            for (int64_t j = static_cast<int64_t>(tensorSize.size()) - 1; j >= 0; j--) {
-                tensorStride[j] = stride;
-                stride *= tensorSize[j];
-            }
-
-            npu_vm_runtime_mem_ref_handle_t hMemRef;
-            ASSERT_EQ(fntbl.npuVMRuntimeCreateMemRef(static_cast<int64_t>(tensorSize.size()), &hMemRef),
-                      NPU_VM_RUNTIME_RESULT_SUCCESS);
-            ASSERT_EQ(fntbl.npuVMRuntimeSetMemRef(hMemRef, pData, pData, 0, tensorSize.data(), tensorStride.data(),
-                                                  static_cast<int64_t>(tensorSize.size())),
-                      NPU_VM_RUNTIME_RESULT_SUCCESS);
-
-            if (arg.type == ZE_GRAPH_ARGUMENT_TYPE_INPUT) {
-                inputs.emplace_back(memPtr, hMemRef);
-            } else if (arg.type == ZE_GRAPH_ARGUMENT_TYPE_OUTPUT) {
-                outputs.emplace_back(memPtr, hMemRef);
-            }
-        }
+        allocateForDescriptors(metadata.inputs, /*isInput=*/true, inputs);
+        allocateForDescriptors(metadata.outputs, /*isInput=*/false, outputs);
     }
 
-    // Extracts raw handles from ZeroMemRef pairs into a flat vector.
-    static void extractHandles(const std::vector<ZeroMemRef>& memRefs,
-                               std::vector<npu_vm_runtime_mem_ref_handle_t>& handles) {
-        handles.reserve(memRefs.size());
-        for (const auto& [mem, handle] : memRefs) {
-            handles.push_back(handle);
-        }
-    }
-
-    // Initialises a command queue, graph extension table, command lists, and a fence.
+    // Initialises a command queue and Level Zero extension DDI tables.
     void setupZEInfrastructure(const std::shared_ptr<intel_npu::ZeroInitStructsHolder>& initStruct,
-                               const npu_vm_runtime_properties_t& props,
                                std::shared_ptr<intel_npu::CommandQueue>& commandQueue,
                                ze_graph_dditable_ext_t*& graphDdiTableExt,
-                               ze_command_queue_npu_dditable_ext_t*& commandQueueDdiTableExt,
-                               std::vector<std::shared_ptr<intel_npu::CommandList>>& commandLists,
-                               std::vector<ze_command_list_handle_t>& commandListHandles,
-                               std::shared_ptr<intel_npu::Fence>& fence) {
+                               ze_command_queue_npu_dditable_ext_t*& commandQueueDdiTableExt) {
         const intel_npu::CommandQueueDesc commandQueueDesc{
-                ZE_COMMAND_QUEUE_PRIORITY_NORMAL,  // priority
-                std::nullopt,                      // workload
-                std::nullopt,                      // qos
-                0,                                 // options
-                nullptr,                           // owner_tag
-                true,                              // shared_common_queue
+            ZE_COMMAND_QUEUE_PRIORITY_NORMAL,  // priority
+            std::nullopt,                      // workload
+            std::nullopt,                      // qos
+            0,                                 // options
+            nullptr,                           // owner_tag
+            true,                              // shared_common_queue
         };
 
         commandQueue = std::make_shared<intel_npu::CommandQueue>(initStruct, commandQueueDesc);
 
-        graphDdiTableExt = nullptr;
-        checkStatus("zeDriverGetExtensionFunctionAddress",
-                    intel_npu::zeDriverGetExtensionFunctionAddress(initStruct->getDriver(), ZE_GRAPH_EXT_NAME,
-                                                                   reinterpret_cast<void**>(&graphDdiTableExt)));
+        graphDdiTableExt = initStruct->getGraphDdiTable().getImpl();
+        ASSERT_NE(graphDdiTableExt, nullptr) << "Driver Graph extension DDI table is unavailable";
 
-        commandQueueDdiTableExt = nullptr;
-        checkStatus(
-                "zeDriverGetExtensionFunctionAddress",
-                intel_npu::zeDriverGetExtensionFunctionAddress(initStruct->getDriver(), ZE_COMMAND_QUEUE_NPU_EXT_NAME,
-                                                               reinterpret_cast<void**>(&commandQueueDdiTableExt)));
-
-        commandLists.reserve(props.numOfSubGraphs);
-        for (size_t i = 0; i < props.numOfSubGraphs; ++i) {
-            commandLists.emplace_back(std::make_shared<intel_npu::CommandList>(initStruct));
-        }
-
-        commandListHandles.reserve(commandLists.size());
-        for (const auto& cl : commandLists) {
-            commandListHandles.push_back(cl->handle());
-        }
-
-        fence = std::make_shared<intel_npu::Fence>(commandQueue);
+        commandQueueDdiTableExt = initStruct->getCommandQueueDdiTable().getImpl();
     }
 
-    // Builds execution parameters from the provided ZE handles and memref arg arrays.
-    static npu_vm_runtime_execute_params_t buildExecParams(
-            const std::shared_ptr<intel_npu::ZeroInitStructsHolder>& initStruct,
-            std::vector<npu_vm_runtime_mem_ref_handle_t>& inputArgs,
-            std::vector<npu_vm_runtime_mem_ref_handle_t>& outputArgs,
-            std::vector<ze_command_list_handle_t>& commandListHandles,
-            const std::shared_ptr<intel_npu::CommandQueue>& commandQueue,
-            const std::shared_ptr<intel_npu::Fence>& fence, ze_graph_dditable_ext_t* graphDdiTableExt,
-            npu_vm_runtime_execution_context_handle_t executionContext = nullptr) {
-        npu_vm_runtime_execute_params_t execParams;
-        execParams.numOfInputs = static_cast<uint32_t>(inputArgs.size());
-        execParams.pInputs = inputArgs.data();
-        execParams.numOfOutputs = static_cast<uint32_t>(outputArgs.size());
-        execParams.pOutputs = outputArgs.data();
-        execParams.ctx = initStruct->getContext();
-        execParams.device = initStruct->getDevice();
-        execParams.graphDdiTableExt = graphDdiTableExt;
-        execParams.commandLists = commandListHandles.data();
-        execParams.numCommandLists = static_cast<uint64_t>(commandListHandles.size());
-        execParams.commandQueue = commandQueue->handle();
-        execParams.inferenceFence = fence->handle();
-        execParams.event = nullptr;
-        execParams.executionContext = executionContext;
-        return execParams;
-    }
-
-    void destroyMemRefs(const std::vector<npu_vm_runtime_mem_ref_handle_t>& handles) {
-        for (const auto h : handles) {
-            EXPECT_EQ(fntbl.npuVMRuntimeDestroyMemRef(h), NPU_VM_RUNTIME_RESULT_SUCCESS);
-        }
-    }
-
-    // Creates a runtime handle from the compiled blob. Uses ASSERT to abort on failure so callers
-    // receive a valid, non-null handle.
-    void createRuntimeHandle_v2(npu_vm_runtime_handle_t& handle, npu_vm_runtime_properties_t& props) {
-        const std::string content = blob.str();
-        npu_vm_runtime_blob_desc_t blobDesc;
-        blobDesc.pInput = reinterpret_cast<const uint8_t*>(content.data());
-        blobDesc.inputSize = content.size();
-        ASSERT_EQ(fntbl.npuVMRuntimeCreate2(&blobDesc, nullptr, &handle, &props), NPU_VM_RUNTIME_RESULT_SUCCESS);
-        ASSERT_NE(handle, nullptr);
-    }
-
-    // Builds execution parameters from the provided ZE handles and memref arg arrays.
-    static npu_vm_runtime_execute_params2_t buildExecParams_v2(
-            std::vector<npu_vm_runtime_mem_ref_handle_t>& inputArgs,
-            std::vector<npu_vm_runtime_mem_ref_handle_t>& outputArgs,
-            const std::shared_ptr<intel_npu::CommandQueue>& commandQueue, npu_vm_runtime_config_desc_t* pConfig,
-            npu_vm_runtime_execution_context_handle_t executionContext) {
-        npu_vm_runtime_execute_params2_t execParams;
-        execParams.numOfInputs = static_cast<uint32_t>(inputArgs.size());
-        execParams.pInputs = inputArgs.data();
-        execParams.numOfOutputs = static_cast<uint32_t>(outputArgs.size());
-        execParams.pOutputs = outputArgs.data();
-        execParams.commandQueue = commandQueue->handle();
-        execParams.pConfig = pConfig;
-        execParams.executionContext = executionContext;
-        return execParams;
+    // Creates a runtime instance from the compiled blob. Uses ASSERT to abort on failure so callers
+    // receive a valid, non-null runtime. Keeps blobData alive for the lifetime of the test fixture.
+    void createRuntime(std::shared_ptr<intel_npu::vm::IRuntime>& runtime,
+                       const intel_npu::vm::RuntimeConfig& config = {}) {
+        blobData = blob.str();
+        const intel_npu::vm::Span<const uint8_t> blobSpan(reinterpret_cast<const uint8_t*>(blobData.data()),
+                                                          blobData.size());
+        ASSERT_NO_THROW(runtime = intel_npu::NPUVMRuntimeApi::createRuntime(blobSpan, config));
+        ASSERT_NE(runtime, nullptr);
     }
 
     std::stringstream blob;
-    std::shared_ptr<void> lib;
-    npu_vm_runtime_fntbl fntbl;
+    std::string blobData;
 };
 
-TEST_P(NPUVMRuntimeCAPITest, GetAPIVersion_Success) {
-    npu_vm_runtime_version_t version;
-    auto result = fntbl.npuVMRuntimeGetAPIVersion(&version);
-    EXPECT_EQ(result, NPU_VM_RUNTIME_RESULT_SUCCESS);
+TEST_P(NPUVMRuntimeCAPITest, GetMetadata_ReturnsValidArgProperties) {
+    std::shared_ptr<intel_npu::vm::IRuntime> runtime;
+    ASSERT_NO_FATAL_FAILURE(createRuntime(runtime));
 
-    std::string libName;
-    std::tie(std::ignore, std::ignore, libName, std::ignore) = this->GetParam();
-    EXPECT_EQ(version, NPU_VM_RUNTIME_VERSION_CURRENT);
+    ASSERT_GT(runtime->numGraphArgs(), 0u);
+    ASSERT_TRUE(runtime->metadata().has_value());
+    const auto& metadata = runtime->metadata().value();
+    EXPECT_EQ(runtime->numGraphArgs(), static_cast<uint32_t>(metadata.inputs.size() + metadata.outputs.size()));
+
+    auto validateDescriptors = [](const std::vector<intel_npu::vm::IODescriptor>& descriptors) {
+        for (const auto& desc : descriptors) {
+            // Precision must be resolved — dynamic indicates an unhandled element type
+            EXPECT_NE(desc.precision, ov::element::dynamic);
+
+            // Name must be non-empty
+            EXPECT_FALSE(desc.nameFromCompiler.empty());
+
+            // Rank must be static and positive
+            ASSERT_TRUE(desc.shapeFromCompiler.rank().is_static());
+            EXPECT_GT(desc.shapeFromCompiler.rank().get_length(), 0);
+        }
+    };
+
+    validateDescriptors(metadata.inputs);
+    validateDescriptors(metadata.outputs);
+
+    // Empty blob must throw
+    EXPECT_THROW(intel_npu::NPUVMRuntimeApi::createRuntime(intel_npu::vm::Span<const uint8_t>{}), ov::Exception);
+
+    // Invalid queue priority must throw
+    {
+        intel_npu::vm::RuntimeConfig invalidConfig{};
+        invalidConfig.queuePriority = static_cast<ze_command_queue_priority_t>(99);
+        const intel_npu::vm::Span<const uint8_t> blobSpan(reinterpret_cast<const uint8_t*>(blobData.data()),
+                                                          blobData.size());
+        EXPECT_THROW(intel_npu::NPUVMRuntimeApi::createRuntime(blobSpan, invalidConfig), ov::Exception);
+    }
+
+    // Null context/device when creating an execution context must throw
+    {
+        intel_npu::vm::ExecutionContextConfig invalidCtxConfig{};
+        EXPECT_THROW(runtime->createExecutionContext(invalidCtxConfig), ov::Exception);
+    }
 }
 
-TEST_P(NPUVMRuntimeCAPITest, GetMetadata_ReturnsValidArgProperties) {
-    npu_vm_runtime_handle_t handle = nullptr;
-    npu_vm_runtime_properties_t props;
-    ASSERT_NO_FATAL_FAILURE(createRuntimeHandle(handle, props));
+// E#227224: PredictOutputShape is temporarily disabled.
+TEST_P(NPUVMRuntimeCAPITest, DISABLED_PredictShape2) {
+    auto initStruct = std::make_shared<intel_npu::ZeroInitStructsHolder>();
+    std::shared_ptr<intel_npu::CommandQueue> commandQueue;
+    ze_graph_dditable_ext_t* graphDdiTableExt = nullptr;
+    ze_command_queue_npu_dditable_ext_t* commandQueueDdiTableExt = nullptr;
+    ASSERT_NO_FATAL_FAILURE(setupZEInfrastructure(initStruct, commandQueue, graphDdiTableExt, commandQueueDdiTableExt));
 
-    ASSERT_GT(props.numOfGraphArgs, 0u);
+    std::shared_ptr<intel_npu::vm::IRuntime> runtime;
+    ASSERT_NO_FATAL_FAILURE(createRuntime(runtime));
 
-    for (uint32_t i = 0; i < props.numOfGraphArgs; i++) {
-        ze_graph_argument_properties_3_t argProps{};
-        ze_graph_argument_metadata_t argMeta{};
-        int64_t upperBound[ZE_MAX_GRAPH_ARGUMENT_DIMENSIONS_SIZE]{};
+    intel_npu::vm::ExecutionContextConfig ctxConfig{};
+    ctxConfig.context = initStruct->getContext();
+    ctxConfig.device = initStruct->getDevice();
+    ctxConfig.commandQueue = nullptr;
+    ctxConfig.graphDdiTableExt = graphDdiTableExt;
+    ctxConfig.commandQueueDdiTableExt = commandQueueDdiTableExt;
 
-        ASSERT_EQ(fntbl.npuVMRuntimeGetMetadata(handle, i, &argProps, &argMeta, upperBound),
-                  NPU_VM_RUNTIME_RESULT_SUCCESS);
+    std::shared_ptr<intel_npu::vm::IExecutionContext> executionContext;
+    ASSERT_NO_THROW(executionContext = runtime->createExecutionContext(ctxConfig));
+    ASSERT_NE(executionContext, nullptr);
 
-        // Type must be either input or output
-        EXPECT_TRUE(argProps.type == ZE_GRAPH_ARGUMENT_TYPE_INPUT || argProps.type == ZE_GRAPH_ARGUMENT_TYPE_OUTPUT);
+    struct LocalMemRef {
+        const void* basePtr;
+        const void* data;
+        int64_t offset;
+        std::vector<int64_t> sizes;
+        std::vector<int64_t> strides;
+        int64_t dimsCount;
+        std::vector<int64_t> dynamicRanks;
+    };
 
-        // Precision must be resolved — UNKNOWN indicates unhandled element type
-        EXPECT_NE(argProps.networkPrecision, ZE_GRAPH_ARGUMENT_PRECISION_UNKNOWN);
-        EXPECT_NE(argProps.devicePrecision, ZE_GRAPH_ARGUMENT_PRECISION_UNKNOWN);
+    ASSERT_TRUE(runtime->metadata().has_value());
+    const auto& metadata = runtime->metadata().value();
 
-        // Name must be non-empty
-        EXPECT_GT(strnlen(argProps.name, ZE_MAX_GRAPH_ARGUMENT_NAME), 0u);
+    auto buildLocalMemRefs = [](const std::vector<intel_npu::vm::IODescriptor>& descriptors) {
+        std::vector<LocalMemRef> result;
+        result.reserve(descriptors.size());
+        for (const auto& desc : descriptors) {
+            const ov::Shape upperBounds = toStaticShape(desc.shapeFromCompiler);
+            LocalMemRef localMemRef;
+            localMemRef.basePtr = nullptr;
+            localMemRef.data = nullptr;
+            localMemRef.offset = 0;
+            localMemRef.dimsCount = static_cast<int64_t>(upperBounds.size());
+            // Upper bound shape — actual size may be smaller
+            for (const size_t dim : upperBounds) {
+                localMemRef.sizes.push_back(static_cast<int64_t>(dim));
+            }
+            const auto& irShape =
+                desc.shapeFromIRModel.has_value() ? desc.shapeFromIRModel.value() : desc.shapeFromCompiler;
+            if (irShape.rank().is_static()) {
+                for (int64_t d = 0; d < irShape.rank().get_length(); d++) {
+                    if (irShape[static_cast<size_t>(d)].is_dynamic()) {
+                        localMemRef.dynamicRanks.push_back(d);
+                    }
+                }
+            }
+            // Compute row-major (NCHW) strides
+            localMemRef.strides.reserve(localMemRef.sizes.size());
+            int64_t stride = 1;
+            for (auto it = localMemRef.sizes.rbegin(); it != localMemRef.sizes.rend(); ++it) {
+                localMemRef.strides.push_back(stride);
+                stride *= *it;
+            }
+            std::reverse(localMemRef.strides.begin(), localMemRef.strides.end());
+            result.push_back(std::move(localMemRef));
+        }
+        return result;
+    };
 
-        // Rank must be positive
-        EXPECT_GT(argProps.dims_count, 0u);
+    const std::vector<LocalMemRef> inputs = buildLocalMemRefs(metadata.inputs);
+    const std::vector<LocalMemRef> outputs = buildLocalMemRefs(metadata.outputs);
 
-        // Metadata argument type must match properties
-        EXPECT_EQ(argMeta.type, argProps.type);
+    std::vector<intel_npu::vm::MemRef> inputMemRefs;
+    std::vector<intel_npu::vm::MemRef> outputMemRefs;
+    inputMemRefs.reserve(inputs.size());
+    outputMemRefs.reserve(outputs.size());
+    for (const auto& input : inputs) {
+        inputMemRefs.emplace_back(input.basePtr, input.data, input.offset, input.sizes, input.strides, input.dimsCount);
+    }
+    for (const auto& output : outputs) {
+        outputMemRefs
+            .emplace_back(output.basePtr, output.data, output.offset, output.sizes, output.strides, output.dimsCount);
     }
 
-    // Out-of-range index must return an error
-    {
-        ze_graph_argument_properties_3_t argProps{};
-        ze_graph_argument_metadata_t argMeta{};
-        int64_t upperBound[ZE_MAX_GRAPH_ARGUMENT_DIMENSIONS_SIZE]{};
-        EXPECT_NE(fntbl.npuVMRuntimeGetMetadata(handle, props.numOfGraphArgs, &argProps, &argMeta, upperBound),
-                  NPU_VM_RUNTIME_RESULT_SUCCESS);
-    }
+    EXPECT_NO_THROW(executionContext->predictOutputShape(
+        intel_npu::vm::Span<intel_npu::vm::MemRef>(inputMemRefs.data(), inputMemRefs.size()),
+        intel_npu::vm::Span<intel_npu::vm::MemRef>(outputMemRefs.data(), outputMemRefs.size())));
+    // Verify the output shape
+    for (size_t i = 0; i < outputs.size(); i++) {
+        const auto& predicted = outputMemRefs[i];
+        EXPECT_EQ(outputs[i].dimsCount, predicted.dimsCount);
 
-    // Null handle must return an error
-    {
-        ze_graph_argument_properties_3_t argProps{};
-        ze_graph_argument_metadata_t argMeta{};
-        int64_t upperBound[ZE_MAX_GRAPH_ARGUMENT_DIMENSIONS_SIZE]{};
-        EXPECT_NE(fntbl.npuVMRuntimeGetMetadata(nullptr, 0, &argProps, &argMeta, upperBound),
-                  NPU_VM_RUNTIME_RESULT_SUCCESS);
+        for (int64_t d = 0; d < outputs[i].dimsCount; d++) {
+            EXPECT_TRUE(outputs[i].sizes[d] >= predicted.sizes[d]);
+            EXPECT_TRUE(outputs[i].strides[d] >= predicted.strides[d]);
+        }
     }
-
-    EXPECT_EQ(fntbl.npuVMRuntimeDestroy(handle), NPU_VM_RUNTIME_RESULT_SUCCESS);
 }
 
 // Verifies that the metadata extracted from bytecode.blob matches the exact values defined in
@@ -570,628 +443,188 @@ TEST_P(NPUVMRuntimeCAPITest, GetMetadata_ReturnsValidArgProperties) {
 // The blob was generated with:
 //   ./vpux-translate --split-input-file --platform=NPU5010 --export-bytecode
 //       <compiler_repo>/tests/lit/NPU/dialect/bytecode/serialization.mlir -o bytecode.blob
-TEST_P(NPUVMRuntimeCAPITest, GetMetadata_ExactValuesForBytecodeBlob) {
-    std::string modelPath;
-    std::tie(std::ignore, modelPath, std::ignore, std::ignore) = this->GetParam();
-    if (modelPath != "bytecode.blob") {
-        GTEST_SKIP() << "Test applies only to bytecode.blob";
-    }
-
-    npu_vm_runtime_handle_t handle = nullptr;
-    npu_vm_runtime_properties_t props;
-    ASSERT_NO_FATAL_FAILURE(createRuntimeHandle(handle, props));
-
-    // serialization.mlir metadata section defines 1 input + 1 output = 2 graph args
-    ASSERT_EQ(props.numOfGraphArgs, 2u);
-
-    struct ExpectedArg {
-        const char* name;
-        ze_graph_argument_type_t type;
-        uint32_t dimsCount;
-        uint32_t dims[ZE_MAX_GRAPH_ARGUMENT_DIMENSIONS_SIZE];
-    };
-
-    const ExpectedArg expected[] = {
-            {"Another example", ZE_GRAPH_ARGUMENT_TYPE_INPUT, 3, {42, 100, 50}},
-            {"arithmetic", ZE_GRAPH_ARGUMENT_TYPE_OUTPUT, 3, {42, 100, 50}},
-    };
-
-    for (uint32_t i = 0; i < props.numOfGraphArgs; i++) {
-        ze_graph_argument_properties_3_t argProps{};
-        ze_graph_argument_metadata_t argMeta{};
-        int64_t upperBound[ZE_MAX_GRAPH_ARGUMENT_DIMENSIONS_SIZE]{};
-
-        ASSERT_EQ(fntbl.npuVMRuntimeGetMetadata(handle, i, &argProps, &argMeta, upperBound),
-                  NPU_VM_RUNTIME_RESULT_SUCCESS);
-
-        EXPECT_STREQ(argProps.name, expected[i].name) << "Arg " << i << " name mismatch";
-        EXPECT_EQ(argProps.type, expected[i].type) << "Arg " << i << " type mismatch";
-        EXPECT_EQ(argProps.networkPrecision, ZE_GRAPH_ARGUMENT_PRECISION_FP32)
-                << "Arg " << i << " networkPrecision mismatch";
-        EXPECT_EQ(argProps.devicePrecision, ZE_GRAPH_ARGUMENT_PRECISION_FP32)
-                << "Arg " << i << " devicePrecision mismatch";
-        EXPECT_EQ(argProps.dims_count, expected[i].dimsCount) << "Arg " << i << " dims_count mismatch";
-        for (uint32_t d = 0; d < expected[i].dimsCount; d++) {
-            EXPECT_EQ(argProps.dims[d], expected[i].dims[d]) << "Arg " << i << " dim[" << d << "] mismatch";
-        }
-
-        EXPECT_EQ(argMeta.type, expected[i].type) << "Arg " << i << " metadata type mismatch";
-        EXPECT_STREQ(argMeta.friendly_name, expected[i].name) << "Arg " << i << " friendly_name mismatch";
-    }
-
-    EXPECT_EQ(fntbl.npuVMRuntimeDestroy(handle), NPU_VM_RUNTIME_RESULT_SUCCESS);
-}
-
-TEST_P(NPUVMRuntimeCAPITest, ExecuteCompiledModel) {
-    std::string libName;
-    std::string modelPath;
-    std::tie(std::ignore, modelPath, libName, std::ignore) = this->GetParam();
-
-    if (modelPath == "bytecode.blob") {
-        GTEST_SKIP() << "Test applies only to bytecode.blob";
-    }
-
-    npu_vm_runtime_handle_t handle = nullptr;
-    npu_vm_runtime_properties_t props;
-    ASSERT_NO_FATAL_FAILURE(createRuntimeHandle(handle, props));
-
-    auto initStruct = std::make_shared<intel_npu::ZeroInitStructsHolder>();
-    std::vector<ZeroMemRef> inputs, outputs;
-    ASSERT_NO_FATAL_FAILURE(prepareZeroMemRefs(handle, props, initStruct, inputs, outputs));
-
-    std::vector<npu_vm_runtime_mem_ref_handle_t> inputArgs, outputArgs;
-    extractHandles(inputs, inputArgs);
-    extractHandles(outputs, outputArgs);
-
-    std::shared_ptr<intel_npu::CommandQueue> commandQueue;
-    ze_graph_dditable_ext_t* graphDdiTableExt = nullptr;
-    ze_command_queue_npu_dditable_ext_t* commandQueueDdiTableExt = nullptr;
-    std::vector<std::shared_ptr<intel_npu::CommandList>> commandLists;
-    std::vector<ze_command_list_handle_t> commandListHandles;
-    std::shared_ptr<intel_npu::Fence> fence;
-    setupZEInfrastructure(initStruct, props, commandQueue, graphDdiTableExt, commandQueueDdiTableExt, commandLists,
-                          commandListHandles, fence);
-
-    npu_vm_runtime_execution_context_handle_t executionContextHandle = nullptr;
-    ASSERT_EQ(fntbl.npuVMRuntimeCreateExecutionContext(handle, &executionContextHandle), NPU_VM_RUNTIME_RESULT_SUCCESS);
-    ASSERT_NE(executionContextHandle, nullptr);
-
-    auto execParams = buildExecParams(initStruct, inputArgs, outputArgs, commandListHandles, commandQueue, fence,
-                                      graphDdiTableExt, executionContextHandle);
-    EXPECT_EQ(fntbl.npuVMRuntimeExecute(handle, &execParams), NPU_VM_RUNTIME_RESULT_SUCCESS);
-    fence->hostSynchronize();
-
-    // TODO: dump output to check accuracy once more models are supported
-    EXPECT_EQ(fntbl.npuVMRuntimeDestroy(handle), NPU_VM_RUNTIME_RESULT_SUCCESS);
-    destroyMemRefs(inputArgs);
-    destroyMemRefs(outputArgs);
-}
-
-TEST_P(NPUVMRuntimeCAPITest, UpdateMutableCommandList) {
-    std::string libName;
-    std::tie(std::ignore, std::ignore, libName, std::ignore) = this->GetParam();
-    // E#211625: Skip update mutable command list support for interpreter runtime is not implemented
-    if (libName == "openvino_intel_npu_vm_runtime") {
-        GTEST_SKIP() << "UpdateMutableCommandList is temporarily disabled for interpreter runtime";
-    }
-
-    npu_vm_runtime_handle_t handle = nullptr;
-    npu_vm_runtime_properties_t props;
-    ASSERT_NO_FATAL_FAILURE(createRuntimeHandle(handle, props));
-
-    npu_vm_runtime_execution_context_handle_t executionContextHandle = nullptr;
-    ASSERT_EQ(fntbl.npuVMRuntimeCreateExecutionContext(handle, &executionContextHandle), NPU_VM_RUNTIME_RESULT_SUCCESS);
-    ASSERT_NE(executionContextHandle, nullptr);
-
-    auto initStruct = std::make_shared<intel_npu::ZeroInitStructsHolder>();
-    std::vector<ZeroMemRef> inputs, outputs;
-    ASSERT_NO_FATAL_FAILURE(prepareZeroMemRefs(handle, props, initStruct, inputs, outputs));
-
-    std::vector<npu_vm_runtime_mem_ref_handle_t> inputArgs, outputArgs;
-    extractHandles(inputs, inputArgs);
-    extractHandles(outputs, outputArgs);
-
-    std::shared_ptr<intel_npu::CommandQueue> commandQueue;
-    ze_graph_dditable_ext_t* graphDdiTableExt = nullptr;
-    ze_command_queue_npu_dditable_ext_t* commandQueueDdiTableExt = nullptr;
-    std::vector<std::shared_ptr<intel_npu::CommandList>> commandLists;
-    std::vector<ze_command_list_handle_t> commandListHandles;
-    std::shared_ptr<intel_npu::Fence> fence;
-    setupZEInfrastructure(initStruct, props, commandQueue, graphDdiTableExt, commandQueueDdiTableExt, commandLists,
-                          commandListHandles, fence);
-
-    auto execParams = buildExecParams(initStruct, inputArgs, outputArgs, commandListHandles, commandQueue, fence,
-                                      graphDdiTableExt, executionContextHandle);
-    EXPECT_EQ(fntbl.npuVMRuntimeExecute(handle, &execParams), NPU_VM_RUNTIME_RESULT_SUCCESS);
-    fence->hostSynchronize();
-
-    std::vector<uint64_t> argIndexArray(props.numOfGraphArgs);
-    std::iota(argIndexArray.begin(), argIndexArray.end(), 0u);
-    EXPECT_EQ(
-            fntbl.npuVMRuntimeUpdateMutableCommandList(handle, &execParams, argIndexArray.data(), argIndexArray.size()),
-            NPU_VM_RUNTIME_RESULT_SUCCESS);
-    intel_npu::zeCommandQueueExecuteCommandLists(commandQueue->handle(), static_cast<uint32_t>(commandLists.size()), commandListHandles.data(),
-                                                 fence->handle());
-    fence->hostSynchronize();
-
-    EXPECT_EQ(fntbl.npuVMRuntimeDestroyExecutionContext(executionContextHandle), NPU_VM_RUNTIME_RESULT_SUCCESS);
-
-    // TODO: dump output to check accuracy once more models are supported
-    EXPECT_EQ(fntbl.npuVMRuntimeDestroy(handle), NPU_VM_RUNTIME_RESULT_SUCCESS);
-    destroyMemRefs(inputArgs);
-    destroyMemRefs(outputArgs);
-}
-
-// E#227224: PredictOutputShape is temporarily disabled.
-TEST_P(NPUVMRuntimeCAPITest, DISABLED_PredictShape) {
-    npu_vm_runtime_handle_t handle = nullptr;
-    npu_vm_runtime_properties_t props;
-    ASSERT_NO_FATAL_FAILURE(createRuntimeHandle(handle, props));
-
-    struct LocalMemRef {
-        const void* basePtr;
-        const void* data;
-        int64_t offset;
-        std::vector<int64_t> sizes;
-        std::vector<int64_t> strides;
-        int64_t dimsCount;
-        std::vector<int64_t> dynamicRanks;
-    };
-
-    std::vector<LocalMemRef> inputs;
-    std::vector<LocalMemRef> outputs;
-
-    ze_graph_argument_properties_3_t arg;
-    ze_graph_argument_metadata_t meta;
-    int64_t upperBound[ZE_MAX_GRAPH_ARGUMENT_DIMENSIONS_SIZE];
-    const uint64_t dynamicRankValue = std::numeric_limits<uint64_t>::max();
-    for (uint32_t i = 0; i < props.numOfGraphArgs; i++) {
-        ASSERT_EQ(fntbl.npuVMRuntimeGetMetadata(handle, i, &arg, &meta, upperBound), NPU_VM_RUNTIME_RESULT_SUCCESS);
-
-        LocalMemRef localMemRef;
-        localMemRef.basePtr = nullptr;
-        localMemRef.data = nullptr;
-        localMemRef.offset = 0;
-        localMemRef.dimsCount = arg.dims_count;
-        // Upper bound shape — actual size may be smaller
-        for (uint32_t d = 0; d < arg.dims_count; d++) {
-            localMemRef.sizes.push_back(arg.dims[d]);
-        }
-        // Dimensions where shape[d] == max uint64 are dynamic
-        for (uint32_t d = 0; d < meta.shape_size; d++) {
-            if (meta.shape[d] == dynamicRankValue) {
-                localMemRef.dynamicRanks.push_back(d);
-            }
-        }
-        // Compute row-major (NCHW) strides
-        uint64_t stride = 1;
-        localMemRef.strides.resize(localMemRef.dimsCount);
-        for (auto d = static_cast<int64_t>(localMemRef.dimsCount - 1); d >= 0; d--) {
-            localMemRef.strides[d] = stride;
-            stride *= localMemRef.sizes[d];
-        }
-        if (arg.type == ZE_GRAPH_ARGUMENT_TYPE_INPUT) {
-            inputs.push_back(localMemRef);
-        } else if (arg.type == ZE_GRAPH_ARGUMENT_TYPE_OUTPUT) {
-            outputs.push_back(localMemRef);
-        }
-    }
-
-    std::vector<npu_vm_runtime_mem_ref_handle_t> inputArgs;
-    std::vector<npu_vm_runtime_mem_ref_handle_t> outputArgs;
-    for (auto& input : inputs) {
-        npu_vm_runtime_mem_ref_handle_t hMemRef;
-        ASSERT_EQ(fntbl.npuVMRuntimeCreateMemRef(input.dimsCount, &hMemRef), NPU_VM_RUNTIME_RESULT_SUCCESS);
-        ASSERT_EQ(fntbl.npuVMRuntimeSetMemRef(hMemRef, input.basePtr, input.data, input.offset, input.sizes.data(),
-                                              input.strides.data(), input.dimsCount),
-                  NPU_VM_RUNTIME_RESULT_SUCCESS);
-        inputArgs.push_back(hMemRef);
-    }
-    for (auto& output : outputs) {
-        npu_vm_runtime_mem_ref_handle_t hMemRef;
-        ASSERT_EQ(fntbl.npuVMRuntimeCreateMemRef(output.dimsCount, &hMemRef), NPU_VM_RUNTIME_RESULT_SUCCESS);
-        ASSERT_EQ(fntbl.npuVMRuntimeSetMemRef(hMemRef, output.basePtr, output.data, output.offset, output.sizes.data(),
-                                              output.strides.data(), output.dimsCount),
-                  NPU_VM_RUNTIME_RESULT_SUCCESS);
-        outputArgs.push_back(hMemRef);
-    }
-    npu_vm_runtime_predict_output_shape_params_t predictParam;
-    predictParam.pInputs = inputArgs.data();
-    predictParam.numOfInputs = static_cast<uint32_t>(inputArgs.size());
-    predictParam.pOutputs = outputArgs.data();
-    predictParam.numOfOutputs = static_cast<uint32_t>(outputArgs.size());
-    EXPECT_EQ(fntbl.npuVMRuntimePredictOutputShape(handle, &predictParam), NPU_VM_RUNTIME_RESULT_SUCCESS);
-    // Verify the output shape
-    for (size_t i = 0; i < outputs.size(); i++) {
-        LocalMemRef parsedMemRef;
-        parsedMemRef.sizes.resize(outputs[i].dimsCount);
-        parsedMemRef.strides.resize(outputs[i].dimsCount);
-        EXPECT_EQ(fntbl.npuVMRuntimeParseMemRef(outputArgs[i], &parsedMemRef.basePtr, &parsedMemRef.data,
-                                                &parsedMemRef.offset, parsedMemRef.sizes.data(),
-                                                parsedMemRef.strides.data(), &parsedMemRef.dimsCount),
-                  NPU_VM_RUNTIME_RESULT_SUCCESS);
-        EXPECT_EQ(outputs[i].dimsCount, parsedMemRef.dimsCount);
-
-        for (int64_t d = 0; d < outputs[i].dimsCount; d++) {
-            EXPECT_TRUE(outputs[i].sizes[d] >= parsedMemRef.sizes[d]);
-            EXPECT_TRUE(outputs[i].strides[d] >= parsedMemRef.strides[d]);
-        }
-    }
-    EXPECT_EQ(fntbl.npuVMRuntimeDestroy(handle), NPU_VM_RUNTIME_RESULT_SUCCESS);
-    destroyMemRefs(inputArgs);
-    destroyMemRefs(outputArgs);
-}
-
-// E#227224: PredictOutputShape is temporarily disabled.
-TEST_P(NPUVMRuntimeCAPITest, DISABLED_PredictShape2) {
-    npu_vm_runtime_handle_t handle = nullptr;
-    npu_vm_runtime_properties_t props;
-    ASSERT_NO_FATAL_FAILURE(createRuntimeHandle(handle, props));
-
-    npu_vm_runtime_execution_context_handle_t executionContextHandle = nullptr;
-    ASSERT_EQ(fntbl.npuVMRuntimeCreateExecutionContext(handle, &executionContextHandle), NPU_VM_RUNTIME_RESULT_SUCCESS);
-    ASSERT_NE(executionContextHandle, nullptr);
-
-    struct LocalMemRef {
-        const void* basePtr;
-        const void* data;
-        int64_t offset;
-        std::vector<int64_t> sizes;
-        std::vector<int64_t> strides;
-        int64_t dimsCount;
-        std::vector<int64_t> dynamicRanks;
-    };
-
-    std::vector<LocalMemRef> inputs;
-    std::vector<LocalMemRef> outputs;
-
-    ze_graph_argument_properties_3_t arg;
-    ze_graph_argument_metadata_t meta;
-    int64_t upperBound[ZE_MAX_GRAPH_ARGUMENT_DIMENSIONS_SIZE];
-    const uint64_t dynamicRankValue = std::numeric_limits<uint64_t>::max();
-    for (uint32_t i = 0; i < props.numOfGraphArgs; i++) {
-        ASSERT_EQ(fntbl.npuVMRuntimeGetMetadata(handle, i, &arg, &meta, upperBound), NPU_VM_RUNTIME_RESULT_SUCCESS);
-
-        LocalMemRef localMemRef;
-        localMemRef.basePtr = nullptr;
-        localMemRef.data = nullptr;
-        localMemRef.offset = 0;
-        localMemRef.dimsCount = arg.dims_count;
-        // Upper bound shape — actual size may be smaller
-        for (uint32_t d = 0; d < arg.dims_count; d++) {
-            localMemRef.sizes.push_back(arg.dims[d]);
-        }
-        // Dimensions where shape[d] == max uint64 are dynamic
-        for (uint32_t d = 0; d < meta.shape_size; d++) {
-            if (meta.shape[d] == dynamicRankValue) {
-                localMemRef.dynamicRanks.push_back(d);
-            }
-        }
-        // Compute row-major (NCHW) strides
-        uint64_t stride = 1;
-        localMemRef.strides.resize(localMemRef.dimsCount);
-        for (int64_t d = localMemRef.dimsCount - 1; d >= 0; d--) {
-            localMemRef.strides[d] = stride;
-            stride *= localMemRef.sizes[d];
-        }
-        if (arg.type == ZE_GRAPH_ARGUMENT_TYPE_INPUT) {
-            inputs.push_back(localMemRef);
-        } else if (arg.type == ZE_GRAPH_ARGUMENT_TYPE_OUTPUT) {
-            outputs.push_back(localMemRef);
-        }
-    }
-
-    std::vector<npu_vm_runtime_mem_ref_handle_t> inputArgs;
-    std::vector<npu_vm_runtime_mem_ref_handle_t> outputArgs;
-    for (auto& input : inputs) {
-        npu_vm_runtime_mem_ref_handle_t hMemRef;
-        ASSERT_EQ(fntbl.npuVMRuntimeCreateMemRef(input.dimsCount, &hMemRef), NPU_VM_RUNTIME_RESULT_SUCCESS);
-        ASSERT_EQ(fntbl.npuVMRuntimeSetMemRef(hMemRef, input.basePtr, input.data, input.offset, input.sizes.data(),
-                                              input.strides.data(), input.dimsCount),
-                  NPU_VM_RUNTIME_RESULT_SUCCESS);
-        inputArgs.push_back(hMemRef);
-    }
-    for (auto& output : outputs) {
-        npu_vm_runtime_mem_ref_handle_t hMemRef;
-        ASSERT_EQ(fntbl.npuVMRuntimeCreateMemRef(output.dimsCount, &hMemRef), NPU_VM_RUNTIME_RESULT_SUCCESS);
-        ASSERT_EQ(fntbl.npuVMRuntimeSetMemRef(hMemRef, output.basePtr, output.data, output.offset, output.sizes.data(),
-                                              output.strides.data(), output.dimsCount),
-                  NPU_VM_RUNTIME_RESULT_SUCCESS);
-        outputArgs.push_back(hMemRef);
-    }
-    npu_vm_runtime_predict_output_shape_params_t2 predictParam;
-    predictParam.pInputs = inputArgs.data();
-    predictParam.numOfInputs = static_cast<uint32_t>(inputArgs.size());
-    predictParam.pOutputs = outputArgs.data();
-    predictParam.numOfOutputs = static_cast<uint32_t>(outputArgs.size());
-    predictParam.executionContext = executionContextHandle;
-    EXPECT_EQ(fntbl.npuVMRuntimePredictOutputShape2(handle, &predictParam), NPU_VM_RUNTIME_RESULT_SUCCESS);
-    // Verify the output shape
-    for (size_t i = 0; i < outputs.size(); i++) {
-        LocalMemRef parsedMemRef;
-        parsedMemRef.sizes.resize(outputs[i].dimsCount);
-        parsedMemRef.strides.resize(outputs[i].dimsCount);
-        EXPECT_EQ(fntbl.npuVMRuntimeParseMemRef(outputArgs[i], &parsedMemRef.basePtr, &parsedMemRef.data,
-                                                &parsedMemRef.offset, parsedMemRef.sizes.data(),
-                                                parsedMemRef.strides.data(), &parsedMemRef.dimsCount),
-                  NPU_VM_RUNTIME_RESULT_SUCCESS);
-        EXPECT_EQ(outputs[i].dimsCount, parsedMemRef.dimsCount);
-
-        for (int64_t d = 0; d < outputs[i].dimsCount; d++) {
-            EXPECT_TRUE(outputs[i].sizes[d] >= parsedMemRef.sizes[d]);
-            EXPECT_TRUE(outputs[i].strides[d] >= parsedMemRef.strides[d]);
-        }
-    }
-    EXPECT_EQ(fntbl.npuVMRuntimeDestroyExecutionContext(executionContextHandle), NPU_VM_RUNTIME_RESULT_SUCCESS);
-    EXPECT_EQ(fntbl.npuVMRuntimeDestroy(handle), NPU_VM_RUNTIME_RESULT_SUCCESS);
-    destroyMemRefs(inputArgs);
-    destroyMemRefs(outputArgs);
-}
-
 TEST_P(NPUVMRuntimeCAPITest, GetMetadata_ExactValuesForBytecodeBlob_v2) {
     std::string modelPath;
-    std::string libName;
-    std::tie(std::ignore, modelPath, libName, std::ignore) = this->GetParam();
+    std::tie(std::ignore, modelPath, std::ignore) = this->GetParam();
     if (modelPath != "bytecode.blob") {
         GTEST_SKIP() << "Test applies only to bytecode.blob";
     }
 
-    npu_vm_runtime_version_t version;
-    auto result = fntbl.npuVMRuntimeGetAPIVersion(&version);
-    EXPECT_EQ(result, NPU_VM_RUNTIME_RESULT_SUCCESS);
-
-    if (NPU_VM_RUNTIME_MAJOR_VERSION(version) < 2) {
-        GTEST_SKIP() << "GetMetadata_ExactValuesForBytecodeBlob_v2 requires NPU VM Runtime v2.0 or later";
-    }
-
-    npu_vm_runtime_handle_t handle = nullptr;
-    npu_vm_runtime_properties_t props;
-    ASSERT_NO_FATAL_FAILURE(createRuntimeHandle_v2(handle, props));
+    std::shared_ptr<intel_npu::vm::IRuntime> runtime;
+    ASSERT_NO_FATAL_FAILURE(createRuntime(runtime));
 
     // serialization.mlir metadata section defines 1 input + 1 output = 2 graph args
-    ASSERT_EQ(props.numOfGraphArgs, 2u);
+    ASSERT_EQ(runtime->numGraphArgs(), 2u);
+    ASSERT_TRUE(runtime->metadata().has_value());
+    const auto& metadata = runtime->metadata().value();
+    ASSERT_EQ(metadata.inputs.size(), 1u);
+    ASSERT_EQ(metadata.outputs.size(), 1u);
 
-    struct ExpectedArg {
-        const char* name;
-        ze_graph_argument_type_t type;
-        uint32_t dimsCount;
-        uint32_t dims[ZE_MAX_GRAPH_ARGUMENT_DIMENSIONS_SIZE];
-    };
+    const ov::PartialShape expectedShape{42, 100, 50};
 
-    const ExpectedArg expected[] = {
-            {"Another example", ZE_GRAPH_ARGUMENT_TYPE_INPUT, 3, {42, 100, 50}},
-            {"arithmetic", ZE_GRAPH_ARGUMENT_TYPE_OUTPUT, 3, {42, 100, 50}},
-    };
+    const auto& inputDesc = metadata.inputs[0];
+    EXPECT_EQ(inputDesc.nameFromCompiler, "Another example");
+    EXPECT_EQ(inputDesc.precision, ov::element::f32);
+    EXPECT_EQ(inputDesc.shapeFromCompiler, expectedShape);
+    EXPECT_EQ(inputDesc.nodeFriendlyName.empty() ? inputDesc.nameFromCompiler : inputDesc.nodeFriendlyName,
+              "Another example");
 
-    for (uint32_t i = 0; i < props.numOfGraphArgs; i++) {
-        ze_graph_argument_properties_3_t argProps{};
-        ze_graph_argument_metadata_t argMeta{};
-        int64_t upperBound[ZE_MAX_GRAPH_ARGUMENT_DIMENSIONS_SIZE]{};
-
-        ASSERT_EQ(fntbl.npuVMRuntimeGetMetadata(handle, i, &argProps, &argMeta, upperBound),
-                  NPU_VM_RUNTIME_RESULT_SUCCESS);
-
-        EXPECT_STREQ(argProps.name, expected[i].name) << "Arg " << i << " name mismatch";
-        EXPECT_EQ(argProps.type, expected[i].type) << "Arg " << i << " type mismatch";
-        EXPECT_EQ(argProps.networkPrecision, ZE_GRAPH_ARGUMENT_PRECISION_FP32)
-                << "Arg " << i << " networkPrecision mismatch";
-        EXPECT_EQ(argProps.devicePrecision, ZE_GRAPH_ARGUMENT_PRECISION_FP32)
-                << "Arg " << i << " devicePrecision mismatch";
-        EXPECT_EQ(argProps.dims_count, expected[i].dimsCount) << "Arg " << i << " dims_count mismatch";
-        for (uint32_t d = 0; d < expected[i].dimsCount; d++) {
-            EXPECT_EQ(argProps.dims[d], expected[i].dims[d]) << "Arg " << i << " dim[" << d << "] mismatch";
-        }
-
-        EXPECT_EQ(argMeta.type, expected[i].type) << "Arg " << i << " metadata type mismatch";
-        EXPECT_STREQ(argMeta.friendly_name, expected[i].name) << "Arg " << i << " friendly_name mismatch";
-    }
-
-    EXPECT_EQ(fntbl.npuVMRuntimeDestroy(handle), NPU_VM_RUNTIME_RESULT_SUCCESS);
+    const auto& outputDesc = metadata.outputs[0];
+    EXPECT_EQ(outputDesc.nameFromCompiler, "arithmetic");
+    EXPECT_EQ(outputDesc.precision, ov::element::f32);
+    EXPECT_EQ(outputDesc.shapeFromCompiler, expectedShape);
+    EXPECT_EQ(outputDesc.nodeFriendlyName.empty() ? outputDesc.nameFromCompiler : outputDesc.nodeFriendlyName,
+              "arithmetic");
 }
 
 TEST_P(NPUVMRuntimeCAPITest, ExecuteCompiledModel_v2) {
-    std::string libName;
     std::string modelPath;
-    std::tie(std::ignore, modelPath, libName, std::ignore) = this->GetParam();
+    std::tie(std::ignore, modelPath, std::ignore) = this->GetParam();
 
     if (modelPath == "bytecode.blob") {
-        GTEST_SKIP() << "Test applies only to bytecode.blob";
+        GTEST_SKIP() << "Test applies only to compiled models";
     }
-    npu_vm_runtime_version_t version;
-    auto result = fntbl.npuVMRuntimeGetAPIVersion(&version);
-    EXPECT_EQ(result, NPU_VM_RUNTIME_RESULT_SUCCESS);
-
-    if (NPU_VM_RUNTIME_MAJOR_VERSION(version) < 2) {
-        GTEST_SKIP() << "ExecuteCompiledModel_v2 requires NPU VM Runtime v2.0 or later";
-    }
-
-    npu_vm_runtime_handle_t handle = nullptr;
-    npu_vm_runtime_properties_t props;
-    ASSERT_NO_FATAL_FAILURE(createRuntimeHandle_v2(handle, props));
 
     auto initStruct = std::make_shared<intel_npu::ZeroInitStructsHolder>();
-    std::vector<ZeroMemRef> inputs, outputs;
-    ASSERT_NO_FATAL_FAILURE(prepareZeroMemRefs(handle, props, initStruct, inputs, outputs));
-
-    std::vector<npu_vm_runtime_mem_ref_handle_t> inputArgs, outputArgs;
-    extractHandles(inputs, inputArgs);
-    extractHandles(outputs, outputArgs);
-
     std::shared_ptr<intel_npu::CommandQueue> commandQueue;
     ze_graph_dditable_ext_t* graphDdiTableExt = nullptr;
     ze_command_queue_npu_dditable_ext_t* commandQueueDdiTableExt = nullptr;
-    std::vector<std::shared_ptr<intel_npu::CommandList>> commandLists;
-    std::vector<ze_command_list_handle_t> commandListHandles;
-    std::shared_ptr<intel_npu::Fence> fence;
-    setupZEInfrastructure(initStruct, props, commandQueue, graphDdiTableExt, commandQueueDdiTableExt, commandLists,
-                          commandListHandles, fence);
+    ASSERT_NO_FATAL_FAILURE(setupZEInfrastructure(initStruct, commandQueue, graphDdiTableExt, commandQueueDdiTableExt));
 
-    npu_vm_runtime_execution_context_handle_t executionContextHandle = nullptr;
-    npu_vm_runtime_create_execution_context_params_t createContextParams;
-    createContextParams.commandQueue = nullptr;
-    createContextParams.ctx = initStruct->getContext();
-    createContextParams.device = initStruct->getDevice();
-    createContextParams.graphDdiTableExt = graphDdiTableExt;
-    createContextParams.commandQueueDdiTableExt = commandQueueDdiTableExt;
-    ASSERT_EQ(fntbl.npuVMRuntimeCreateExecutionContext2(handle, &createContextParams, &executionContextHandle),
-              NPU_VM_RUNTIME_RESULT_SUCCESS);
-    ASSERT_NE(executionContextHandle, nullptr);
+    std::shared_ptr<intel_npu::vm::IRuntime> runtime;
+    ASSERT_NO_FATAL_FAILURE(createRuntime(runtime));
 
-    auto execParams =
-            buildExecParams_v2(inputArgs, outputArgs, commandQueue, /*pConfig*/ nullptr, executionContextHandle);
-    EXPECT_EQ(fntbl.npuVMRuntimeExecute2(handle, &execParams), NPU_VM_RUNTIME_RESULT_SUCCESS);
-    EXPECT_EQ(fntbl.npuVMRuntimeHostSync(handle, &execParams), NPU_VM_RUNTIME_RESULT_SUCCESS);
+    PreparedZeroMemRefs inputs;
+    PreparedZeroMemRefs outputs;
+    ASSERT_NO_FATAL_FAILURE(prepareZeroMemRefs(*runtime, initStruct, inputs, outputs));
 
+    intel_npu::vm::ExecutionContextConfig ctxConfig{};
+    ctxConfig.context = initStruct->getContext();
+    ctxConfig.device = initStruct->getDevice();
+    ctxConfig.commandQueue = nullptr;
+    ctxConfig.graphDdiTableExt = graphDdiTableExt;
+    ctxConfig.commandQueueDdiTableExt = commandQueueDdiTableExt;
+
+    std::shared_ptr<intel_npu::vm::IExecutionContext> executionContext;
+    ASSERT_NO_THROW(executionContext = runtime->createExecutionContext(ctxConfig));
+    ASSERT_NE(executionContext, nullptr);
+
+    const intel_npu::vm::Span<intel_npu::vm::MemRef> inputSpan(inputs.memRefs.data(), inputs.memRefs.size());
+    const intel_npu::vm::Span<intel_npu::vm::MemRef> outputSpan(outputs.memRefs.data(), outputs.memRefs.size());
+    EXPECT_NO_THROW(executionContext->execute(inputSpan, outputSpan));
+    EXPECT_NO_THROW(executionContext->hostSync());
     // TODO: dump output to check accuracy once more models are supported
-    EXPECT_EQ(fntbl.npuVMRuntimeDestroy(handle), NPU_VM_RUNTIME_RESULT_SUCCESS);
-    destroyMemRefs(inputArgs);
-    destroyMemRefs(outputArgs);
 }
 
 TEST_P(NPUVMRuntimeCAPITest, ExecuteCompiledModelWithSharedCmdQueue_v2) {
-    std::string libName;
     std::string modelPath;
-    std::tie(std::ignore, modelPath, libName, std::ignore) = this->GetParam();
+    std::tie(std::ignore, modelPath, std::ignore) = this->GetParam();
 
     if (modelPath == "bytecode.blob") {
-        GTEST_SKIP() << "Test applies only to bytecode.blob";
+        GTEST_SKIP() << "Test applies only to compiled models";
     }
-    npu_vm_runtime_version_t version;
-    auto result = fntbl.npuVMRuntimeGetAPIVersion(&version);
-    EXPECT_EQ(result, NPU_VM_RUNTIME_RESULT_SUCCESS);
-
-    if (NPU_VM_RUNTIME_MAJOR_VERSION(version) < 2) {
-        GTEST_SKIP() << "ExecuteCompiledModel_v2 requires NPU VM Runtime v2.0 or later";
-    }
-
-    npu_vm_runtime_handle_t handle = nullptr;
-    npu_vm_runtime_properties_t props;
-    ASSERT_NO_FATAL_FAILURE(createRuntimeHandle_v2(handle, props));
 
     auto initStruct = std::make_shared<intel_npu::ZeroInitStructsHolder>();
-    std::vector<ZeroMemRef> inputs, outputs;
-    ASSERT_NO_FATAL_FAILURE(prepareZeroMemRefs(handle, props, initStruct, inputs, outputs));
-
-    std::vector<npu_vm_runtime_mem_ref_handle_t> inputArgs, outputArgs;
-    extractHandles(inputs, inputArgs);
-    extractHandles(outputs, outputArgs);
-
     std::shared_ptr<intel_npu::CommandQueue> commandQueue;
     ze_graph_dditable_ext_t* graphDdiTableExt = nullptr;
     ze_command_queue_npu_dditable_ext_t* commandQueueDdiTableExt = nullptr;
-    std::vector<std::shared_ptr<intel_npu::CommandList>> commandLists;
-    std::vector<ze_command_list_handle_t> commandListHandles;
-    std::shared_ptr<intel_npu::Fence> fence;
-    setupZEInfrastructure(initStruct, props, commandQueue, graphDdiTableExt, commandQueueDdiTableExt, commandLists,
-                          commandListHandles, fence);
+    ASSERT_NO_FATAL_FAILURE(setupZEInfrastructure(initStruct, commandQueue, graphDdiTableExt, commandQueueDdiTableExt));
 
-    npu_vm_runtime_execution_context_handle_t executionContextHandle = nullptr;
-    npu_vm_runtime_create_execution_context_params_t createContextParams;
-    createContextParams.commandQueue = commandQueue->handle();
+    std::shared_ptr<intel_npu::vm::IRuntime> runtime;
+    ASSERT_NO_FATAL_FAILURE(createRuntime(runtime));
 
-    createContextParams.ctx = initStruct->getContext();
-    createContextParams.device = initStruct->getDevice();
-    createContextParams.graphDdiTableExt = graphDdiTableExt;
-    createContextParams.commandQueueDdiTableExt = commandQueueDdiTableExt;
-    ASSERT_EQ(fntbl.npuVMRuntimeCreateExecutionContext2(handle, &createContextParams, &executionContextHandle),
-              NPU_VM_RUNTIME_RESULT_SUCCESS);
-    ASSERT_NE(executionContextHandle, nullptr);
+    PreparedZeroMemRefs inputs;
+    PreparedZeroMemRefs outputs;
+    ASSERT_NO_FATAL_FAILURE(prepareZeroMemRefs(*runtime, initStruct, inputs, outputs));
 
-    auto execParams =
-            buildExecParams_v2(inputArgs, outputArgs, commandQueue, /*pConfig*/ nullptr, executionContextHandle);
-    EXPECT_EQ(fntbl.npuVMRuntimeExecute2(handle, &execParams), NPU_VM_RUNTIME_RESULT_SUCCESS);
-    EXPECT_EQ(fntbl.npuVMRuntimeHostSync(handle, &execParams), NPU_VM_RUNTIME_RESULT_SUCCESS);
+    intel_npu::vm::ExecutionContextConfig ctxConfig{};
+    ctxConfig.context = initStruct->getContext();
+    ctxConfig.device = initStruct->getDevice();
+    ctxConfig.commandQueue = commandQueue->handle();
+    ctxConfig.graphDdiTableExt = graphDdiTableExt;
+    ctxConfig.commandQueueDdiTableExt = commandQueueDdiTableExt;
 
+    std::shared_ptr<intel_npu::vm::IExecutionContext> executionContext;
+    ASSERT_NO_THROW(executionContext = runtime->createExecutionContext(ctxConfig));
+    ASSERT_NE(executionContext, nullptr);
+
+    const intel_npu::vm::Span<intel_npu::vm::MemRef> inputSpan(inputs.memRefs.data(), inputs.memRefs.size());
+    const intel_npu::vm::Span<intel_npu::vm::MemRef> outputSpan(outputs.memRefs.data(), outputs.memRefs.size());
+    EXPECT_NO_THROW(executionContext->execute(inputSpan, outputSpan, commandQueue->handle()));
+    EXPECT_NO_THROW(executionContext->hostSync());
     // TODO: dump output to check accuracy once more models are supported
-    EXPECT_EQ(fntbl.npuVMRuntimeDestroy(handle), NPU_VM_RUNTIME_RESULT_SUCCESS);
-    destroyMemRefs(inputArgs);
-    destroyMemRefs(outputArgs);
 }
 
 TEST_P(NPUVMRuntimeCAPITest, ExecuteCompiledModelWithCmdQueueConfig_v2) {
-    std::string libName;
     std::string modelPath;
-    std::tie(std::ignore, modelPath, libName, std::ignore) = this->GetParam();
+    std::tie(std::ignore, modelPath, std::ignore) = this->GetParam();
 
     if (modelPath == "bytecode.blob") {
-        GTEST_SKIP() << "Test applies only to bytecode.blob";
+        GTEST_SKIP() << "Test applies only to compiled models";
     }
-    npu_vm_runtime_version_t version;
-    auto result = fntbl.npuVMRuntimeGetAPIVersion(&version);
-    EXPECT_EQ(result, NPU_VM_RUNTIME_RESULT_SUCCESS);
-
-    if (NPU_VM_RUNTIME_MAJOR_VERSION(version) < 2) {
-        GTEST_SKIP() << "ExecuteCompiledModel_v2 requires NPU VM Runtime v2.0 or later";
-    }
-
-    npu_vm_runtime_handle_t handle = nullptr;
-    npu_vm_runtime_properties_t props;
-    ASSERT_NO_FATAL_FAILURE(createRuntimeHandle_v2(handle, props));
 
     auto initStruct = std::make_shared<intel_npu::ZeroInitStructsHolder>();
-    std::vector<ZeroMemRef> inputs, outputs;
-    ASSERT_NO_FATAL_FAILURE(prepareZeroMemRefs(handle, props, initStruct, inputs, outputs));
-
-    std::vector<npu_vm_runtime_mem_ref_handle_t> inputArgs, outputArgs;
-    extractHandles(inputs, inputArgs);
-    extractHandles(outputs, outputArgs);
-
     std::shared_ptr<intel_npu::CommandQueue> commandQueue;
     ze_graph_dditable_ext_t* graphDdiTableExt = nullptr;
     ze_command_queue_npu_dditable_ext_t* commandQueueDdiTableExt = nullptr;
-    std::vector<std::shared_ptr<intel_npu::CommandList>> commandLists;
-    std::vector<ze_command_list_handle_t> commandListHandles;
-    std::shared_ptr<intel_npu::Fence> fence;
-    setupZEInfrastructure(initStruct, props, commandQueue, graphDdiTableExt, commandQueueDdiTableExt, commandLists,
-                          commandListHandles, fence);
+    ASSERT_NO_FATAL_FAILURE(setupZEInfrastructure(initStruct, commandQueue, graphDdiTableExt, commandQueueDdiTableExt));
 
-    npu_vm_runtime_execution_context_handle_t executionContextHandle = nullptr;
-    npu_vm_runtime_create_execution_context_params_t createContextParams;
-    createContextParams.commandQueue = nullptr;
-    createContextParams.ctx = initStruct->getContext();
-    createContextParams.device = initStruct->getDevice();
-    createContextParams.graphDdiTableExt = graphDdiTableExt;
-    createContextParams.commandQueueDdiTableExt = commandQueueDdiTableExt;
+    std::shared_ptr<intel_npu::vm::IRuntime> runtime;
+    ASSERT_NO_FATAL_FAILURE(createRuntime(runtime));
 
-    npu_vm_runtime_config_desc_t configDesc[2];
-    configDesc[0].type = NPU_VM_RUNTIME_CONFIG_TYPE_QUEUE_PRIORITY;
-    configDesc[0].value = ZE_COMMAND_QUEUE_PRIORITY_PRIORITY_LOW;
-    configDesc[0].pNext = &configDesc[1];
-    configDesc[1].type = NPU_VM_RUNTIME_CONFIG_TYPE_WORKLOAD_TYPE;
-    configDesc[1].type = ZE_WORKLOAD_TYPE_BACKGROUND;
-    configDesc[1].pNext = nullptr;
-    ASSERT_EQ(fntbl.npuVMRuntimeCreateExecutionContext2(handle, &createContextParams, &executionContextHandle),
-              NPU_VM_RUNTIME_RESULT_SUCCESS);
-    ASSERT_NE(executionContextHandle, nullptr);
+    PreparedZeroMemRefs inputs;
+    PreparedZeroMemRefs outputs;
+    ASSERT_NO_FATAL_FAILURE(prepareZeroMemRefs(*runtime, initStruct, inputs, outputs));
 
-    auto execParams = buildExecParams_v2(inputArgs, outputArgs, commandQueue, &configDesc[0], executionContextHandle);
-    EXPECT_EQ(fntbl.npuVMRuntimeExecute2(handle, &execParams), NPU_VM_RUNTIME_RESULT_SUCCESS);
-    EXPECT_EQ(fntbl.npuVMRuntimeHostSync(handle, &execParams), NPU_VM_RUNTIME_RESULT_SUCCESS);
+    intel_npu::vm::ExecutionContextConfig ctxConfig{};
+    ctxConfig.context = initStruct->getContext();
+    ctxConfig.device = initStruct->getDevice();
+    ctxConfig.commandQueue = nullptr;
+    ctxConfig.graphDdiTableExt = graphDdiTableExt;
+    ctxConfig.commandQueueDdiTableExt = commandQueueDdiTableExt;
 
-    npu_vm_runtime_config_desc_t configDesc2{};
-    configDesc2.type = NPU_VM_RUNTIME_CONFIG_TYPE_QUEUE_PRIORITY;
-    configDesc2.value = ZE_COMMAND_QUEUE_PRIORITY_NORMAL;
-    execParams.pConfig = &configDesc2;
-    EXPECT_EQ(fntbl.npuVMRuntimeExecute2(handle, &execParams), NPU_VM_RUNTIME_RESULT_SUCCESS);
-    EXPECT_EQ(fntbl.npuVMRuntimeHostSync(handle, &execParams), NPU_VM_RUNTIME_RESULT_SUCCESS);
+    std::shared_ptr<intel_npu::vm::IExecutionContext> executionContext;
+    ASSERT_NO_THROW(executionContext = runtime->createExecutionContext(ctxConfig));
+    ASSERT_NE(executionContext, nullptr);
+
+    const intel_npu::vm::Span<intel_npu::vm::MemRef> inputSpan(inputs.memRefs.data(), inputs.memRefs.size());
+    const intel_npu::vm::Span<intel_npu::vm::MemRef> outputSpan(outputs.memRefs.data(), outputs.memRefs.size());
+
+    const bool workloadTypeSupported =
+        initStruct->getCommandQueueDdiTable().version() >= ZE_COMMAND_QUEUE_NPU_EXT_VERSION_1_0 &&
+        commandQueueDdiTableExt != nullptr && commandQueueDdiTableExt->pfnSetWorkloadType != nullptr &&
+        commandQueueDdiTableExt->pfnSetWorkloadType(commandQueue->handle(), ZE_WORKLOAD_TYPE_BACKGROUND) ==
+            ZE_RESULT_SUCCESS;
+
+    intel_npu::vm::QueueConfigUpdate queueConfig1{};
+    queueConfig1.queuePriority = ZE_COMMAND_QUEUE_PRIORITY_PRIORITY_LOW;
+    if (workloadTypeSupported) {
+        queueConfig1.workloadType = ZE_WORKLOAD_TYPE_BACKGROUND;
+    }
+    EXPECT_NO_THROW(executionContext->execute(inputSpan, outputSpan, /*commandQueue=*/nullptr, queueConfig1));
+    EXPECT_NO_THROW(executionContext->hostSync());
+
+    intel_npu::vm::QueueConfigUpdate queueConfig2{};
+    queueConfig2.queuePriority = ZE_COMMAND_QUEUE_PRIORITY_NORMAL;
+    if (workloadTypeSupported) {
+        queueConfig2.workloadType = ZE_WORKLOAD_TYPE_DEFAULT;
+    }
+    EXPECT_NO_THROW(executionContext->execute(inputSpan, outputSpan, /*commandQueue=*/nullptr, queueConfig2));
+    EXPECT_NO_THROW(executionContext->hostSync());
     // TODO: dump output to check accuracy once more models are supported
-    EXPECT_EQ(fntbl.npuVMRuntimeDestroy(handle), NPU_VM_RUNTIME_RESULT_SUCCESS);
-    destroyMemRefs(inputArgs);
-    destroyMemRefs(outputArgs);
 }
 
 const std::vector<std::string> interpreterModels = {
-        // E#214461: Temporarily disabled because IR is unavailable in CI environment.
-        // "CustomNet_canonical_strides_1x1_no_fork.xml",
-        "bytecode.blob", "MaxPool"};
-
-const std::vector<std::string> interpreterLibNames = {"openvino_intel_npu_vm_runtime"};
+    // E#214461: Temporarily disabled because IR is unavailable in CI environment.
+    // "CustomNet_canonical_strides_1x1_no_fork.xml",
+    "bytecode.blob",
+    "MaxPool"};
 
 const std::vector<ov::AnyMap> configsHostCompile = {
-        {{"NPU_COMPILER_TYPE", "PLUGIN"}, {"NPU_COMPILATION_MODE", "HostCompile_Interpreter"}}};
-INSTANTIATE_TEST_SUITE_P(smoke_BehaviorTest_interpreter_runtime, NPUVMRuntimeCAPITest,
+    {{"NPU_COMPILER_TYPE", "PLUGIN"}, {"NPU_COMPILATION_MODE", "HostCompile_Interpreter"}}};
+INSTANTIATE_TEST_SUITE_P(smoke_BehaviorTest_interpreter_runtime,
+                         NPUVMRuntimeCAPITest,
                          ::testing::Combine(::testing::Values(ov::test::utils::DEVICE_NPU),
                                             ::testing::ValuesIn(interpreterModels),
-                                            ::testing::ValuesIn(interpreterLibNames),
                                             ::testing::ValuesIn(configsHostCompile)),
                          NPUVMRuntimeCAPITest::getTestCaseName);

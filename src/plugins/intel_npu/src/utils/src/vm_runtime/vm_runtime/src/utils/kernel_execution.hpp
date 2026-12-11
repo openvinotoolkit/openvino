@@ -8,7 +8,6 @@
 
 #include "buffer.hpp"
 #include "buffer_metadata.hpp"
-#include "vm_runtime/npu_vm_runtime.hpp"
 #include "vm_runtime/virtual_machine.h"
 
 #include <cstddef>

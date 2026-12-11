@@ -76,7 +76,7 @@ public:
     virtual const NetworkMetadata& get_metadata() const;
     // Returns the underlying native handle. Concrete graphs return different handle types:
     //   Graph        -> ze_graph_handle_t
-    //   DynamicGraph -> npu_vm_runtime_handle_t
+    //   DynamicGraph -> vm::IRuntime*
     // Callers must static_cast the result to the type matching the concrete graph implementation.
     virtual void* get_handle() const;
 

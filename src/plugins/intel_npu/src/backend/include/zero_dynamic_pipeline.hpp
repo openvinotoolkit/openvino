@@ -4,43 +4,19 @@
 
 #pragma once
 
+#include <memory>
+#include <vector>
+
 #include "intel_npu/common/network_metadata.hpp"
-#include "intel_npu/utils/vm/mem_ref_type.hpp"
-#include "intel_npu/utils/vm/npu_vm_runtime_utils.hpp"
+#include "vm_runtime/mem_ref.hpp"
+#include "vm_runtime/npu_vm_runtime.hpp"
 #include "zero_pipeline.hpp"
 
 namespace intel_npu {
 
-// VM runtime execution context owner. The handle is created lazily and shared between
-// shape prediction (infer request) and execution (pipeline) so the same context is reused.
-struct VMExecutionContext {
-    npu_vm_runtime_execution_context_handle_t _handle = nullptr;
-
-    VMExecutionContext() = default;
-    VMExecutionContext(const VMExecutionContext&) = delete;
-    VMExecutionContext& operator=(const VMExecutionContext&) = delete;
-    VMExecutionContext(VMExecutionContext&&) = delete;
-    VMExecutionContext& operator=(VMExecutionContext&&) = delete;
-    ~VMExecutionContext();
-
-    npu_vm_runtime_execution_context_handle_t ensure(npu_vm_runtime_handle_t vmRuntime,
-                                                     ze_context_handle_t ctx,
-                                                     ze_device_handle_t device,
-                                                     ze_command_queue_handle_t commandQueue,
-                                                     ze_graph_dditable_ext_t* graphDdiTableExt,
-                                                     ze_command_queue_npu_dditable_ext_t* queueDdiTableExt);
-    npu_vm_runtime_execution_context_handle_t handle() const {
-        return _handle;
-    }
-};
-
 struct DynamicArguments {
-    std::vector<MemRefType> _inputsMemRef;
-    std::vector<MemRefType> _outputsMemRef;
-    // These handles need be stored to ensure the memory they reference remains valid when we call HostSync function
-    std::vector<npu_vm_runtime_mem_ref_handle_t> _inputMemRefHandles;
-    std::vector<npu_vm_runtime_mem_ref_handle_t> _outputMemRefHandles;
-    npu_vm_runtime_execute_params2_t _executeParams2 = {};
+    std::vector<vm::MemRef> _inputsMemRef;
+    std::vector<vm::MemRef> _outputsMemRef;
 
     DynamicArguments() = default;
     DynamicArguments(const DynamicArguments&) = delete;
@@ -137,20 +113,17 @@ public:
                                                  const std::vector<std::shared_ptr<ov::ITensor>>& outputTensors);
 
 private:
-    void execute_vm_runtime(npu_vm_runtime_handle_t vmRuntime,
-                            DynamicArguments& args,
+    void execute_vm_runtime(DynamicArguments& args,
                             ze_command_queue_handle_t commandQueue,
-                            const npu_vm_runtime_config_desc_t* pConfig);
-    const npu_vm_runtime_config_desc_t* update_runtime_config(const CommandQueueDesc& previousCommandQueueDesc,
-                                                              const CommandQueueDesc& currentCommandQueueDesc);
+                            const vm::QueueConfigUpdate& queueConfig);
+    static vm::QueueConfigUpdate build_queue_config_update(const CommandQueueDesc& previousCommandQueueDesc,
+                                                           const CommandQueueDesc& currentCommandQueueDesc);
 
-    // Shared queues the VM runtime may still hold a fence on: a successful Execute2 rebinds to the passed queue, a
+    // Shared queues the VM runtime may still hold a fence on: a successful execute() rebinds to the passed queue, a
     // failed one may fail before or after rebinding. Declared before _executionContext so these outlive it.
     std::vector<std::shared_ptr<CommandQueue>> _vm_referenced_command_queues;
     // VM execution context owned by this pipeline; shared between shape prediction and execution.
-    VMExecutionContext _executionContext;
-    npu_vm_runtime_version_t _apiVersion = NPU_VM_RUNTIME_VERSION_2_0;
-    NpuVMRuntimeConfigChain _runtimeConfigChain;
+    std::shared_ptr<vm::IExecutionContext> _executionContext;
     CommandQueueDesc _runtime_config_command_queue_desc;
     bool _runtime_config_command_queue_desc_valid = false;
     std::unique_ptr<PipelinedCommandLists> _command_list_group;
