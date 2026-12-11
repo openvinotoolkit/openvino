@@ -90,8 +90,36 @@ std::shared_ptr<ov::Model> getModelRef(const std::vector<int64_t>& parts) {
     for (auto k : parts) {
         const auto part = k < 0 ? k + P : k;
         auto matmul = std::make_shared<ov::op::v0::MatMul>(x, dequantized_weight(part * NP, NP));
-        auto heads =
-            std::make_shared<ov::op::v1::Reshape>(matmul, ov::op::v0::Constant::create(ov::element::i64, ov::Shape{4}, std::vector<int64_t>{0, 0, H, D}), true);
+        auto heads = std::make_shared<ov::op::v1::Reshape>(matmul,
+                                                           ov::op::v0::Constant::create(ov::element::i64, ov::Shape{4}, std::vector<int64_t>{1, L, H, D}),
+                                                           false);
+        outputs.push_back(std::make_shared<ov::op::v1::Transpose>(heads, ov::op::v0::Constant::create(ov::element::i64, ov::Shape{4}, {0, 2, 1, 3})));
+    }
+    return std::make_shared<ov::Model>(outputs, ov::ParameterVector{x});
+}
+
+// x[1, L, K] -> MatMul(weight[K, p*h*d]) -> Reshape [1, L, p, h, d] -> Transpose [2, 0, 3, 1, 4] -> Gather(k) for every part
+std::shared_ptr<ov::Model> getPartsModel(const ov::Output<ov::Node>& weight, int64_t p, int64_t h, int64_t d) {
+    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, L, K});
+    auto matmul = std::make_shared<ov::op::v0::MatMul>(x, weight);
+    auto split =
+        std::make_shared<ov::op::v1::Reshape>(matmul, ov::op::v0::Constant::create(ov::element::i64, ov::Shape{5}, std::vector<int64_t>{1, L, p, h, d}), false);
+    auto transpose = std::make_shared<ov::op::v1::Transpose>(split, ov::op::v0::Constant::create(ov::element::i64, ov::Shape{5}, {2, 0, 3, 1, 4}));
+    ov::OutputVector outputs;
+    for (int64_t k = 0; k < p; ++k)
+        outputs.push_back(gather_part(transpose, k));
+    return std::make_shared<ov::Model>(outputs, ov::ParameterVector{x});
+}
+
+// Reference of getPartsModel: x -> MatMul(part_weights[k]) -> Reshape [1, L, h, d] -> Transpose [0, 2, 1, 3] for every part
+std::shared_ptr<ov::Model> getPartsModelRef(const ov::OutputVector& part_weights, int64_t h, int64_t d) {
+    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, L, K});
+    ov::OutputVector outputs;
+    for (const auto& weight : part_weights) {
+        auto matmul = std::make_shared<ov::op::v0::MatMul>(x, weight);
+        auto heads = std::make_shared<ov::op::v1::Reshape>(matmul,
+                                                           ov::op::v0::Constant::create(ov::element::i64, ov::Shape{4}, std::vector<int64_t>{1, L, h, d}),
+                                                           false);
         outputs.push_back(std::make_shared<ov::op::v1::Transpose>(heads, ov::op::v0::Constant::create(ov::element::i64, ov::Shape{4}, {0, 2, 1, 3})));
     }
     return std::make_shared<ov::Model>(outputs, ov::ParameterVector{x});
@@ -169,6 +197,41 @@ TEST_F(QKVSplitMatMulTests, PdpdBroadcastNotSplit) {
     auto scale = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{N}, scale_values(0, N));
     auto scaled = std::make_shared<ov::op::v1::Multiply>(weight, scale, ov::op::AutoBroadcastSpec(ov::op::AutoBroadcastType::PDPD, 0));
     model = getModel({0, 1, 2}, scaled, {2, 0, 3, 1, 4}, {1, L, N});
+}
+
+// The Reshape target [K, 2] has as many elements as the sliced axis (P = 2, H = D = 1); it must not be sliced as data
+TEST_F(QKVSplitMatMulTests, ReshapeTargetOfSlicedAxisLength) {
+    const std::vector<int8_t> values{1, 2, 3, 4, 5, 6, 7, 8};  // [1, K, 2]: part 0 = {1, 3, 5, 7}, part 1 = {2, 4, 6, 8}
+    auto make_weight = [](const std::vector<int8_t>& data, int64_t cols) {
+        auto weight = ov::op::v0::Constant::create(ov::element::i8, ov::Shape{1, K, static_cast<size_t>(cols)}, data);
+        return std::make_shared<ov::op::v1::Reshape>(std::make_shared<ov::op::v0::Convert>(weight, ov::element::f32),
+                                                     ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, std::vector<int64_t>{K, cols}),
+                                                     false);
+    };
+    model = getPartsModel(make_weight(values, 2), 2, 1, 1);
+    model_ref = getPartsModelRef({make_weight({1, 3, 5, 7}, 1), make_weight({2, 4, 6, 8}, 1)}, 1, 1);
+}
+
+// With a zero head_size the per-part Reshape must not take its last dimension from the MatMul output
+TEST_F(QKVSplitMatMulTests, ZeroHeadSize) {
+    auto make_weight = [] {
+        return ov::op::v0::Constant::create(ov::element::f32, ov::Shape{K, 0}, std::vector<float>{});
+    };
+    model = getPartsModel(make_weight(), P, H, 0);
+    model_ref = getPartsModelRef({make_weight(), make_weight(), make_weight()}, H, 0);
+    // The attribute comparison checks the byte size of the Constant buffers, which can differ for empty Constants;
+    // CONST_VALUES still compares all Constant values (including the Reshape targets) and the shapes are always compared
+    comparator.disable(FunctionsComparator::CmpValues::ATTRIBUTES);
+}
+
+// Gather-7 doesn't support negative indices, so -1 is not the last part there
+TEST_F(QKVSplitMatMulTests, NegativeIndexGather7NotSplit) {
+    model = getModel({0, 1});
+    auto transpose = model->get_results()[0]->get_input_node_shared_ptr(0)->get_input_node_shared_ptr(0);
+    auto gather = std::make_shared<ov::op::v7::Gather>(transpose,
+                                                       ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {-1}),
+                                                       ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {0}));
+    model->add_results({std::make_shared<ov::op::v0::Result>(gather)});
 }
 
 TEST_F(QKVSplitMatMulTests, NonConstantWeightNotSplit) {

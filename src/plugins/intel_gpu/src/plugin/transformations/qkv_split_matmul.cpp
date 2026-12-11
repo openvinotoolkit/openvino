@@ -49,6 +49,10 @@ bool consumers_are_part_gathers(const ov::Output<ov::Node>& output) {
             return false;
         }
         auto k = index->cast_vector<int64_t>()[0];
+        // Only Gather-8 supports negative indices
+        if (k < 0 && !ov::is_type<ov::op::v8::Gather>(gather)) {
+            return false;
+        }
         k = k < 0 ? k + parts : k;
         if (k < 0 || k >= parts || !indices.insert(k).second) {
             return false;
@@ -101,7 +105,8 @@ ov::Output<ov::Node> slice_weight(const ov::Output<ov::Node>& weight, int64_t n_
                 }
             }
         } else if (auto reshape = ov::as_type_ptr<ov::op::v1::Reshape>(node)) {
-            auto target = ov::as_type_ptr<ov::op::v0::Constant>(sliced.at(reshape->get_input_node_ptr(1)));
+            // The original target: a target Constant whose length equals n_full is sliced too, as if it were data
+            auto target = ov::as_type_ptr<ov::op::v0::Constant>(reshape->get_input_node_shared_ptr(1));
             // The sliced axis must stay the last axis: otherwise the target can't be sliced consistently with the data
             const auto& in_shape = reshape->get_input_partial_shape(0);
             const bool in_has_n = in_shape.rank().is_static() && in_shape.size() > 0 && in_shape[in_shape.size() - 1] == n_full;
@@ -162,6 +167,8 @@ QKVSplitMatMul::QKVSplitMatMul() {
         }
 
         const auto& symbols = m.get_symbols();
+        const int64_t batch = symbols.at("batch").i();
+        const int64_t seq_len = symbols.at("seq_len").i();
         const int64_t parts = symbols.at("parts").i();
         const int64_t heads = symbols.at("heads").i();
         const int64_t head_size = symbols.at("head_size").i();
@@ -177,8 +184,9 @@ QKVSplitMatMul::QKVSplitMatMul() {
         }
         ov::pass::NodeRegistry rg;
         auto part_matmul = rg.make<ov::op::v0::MatMul>(matmul->input_value(0), weight, false, false);
-        auto heads_shape = rg.add(ov::op::v0::Constant::create(ov::element::i64, {4}, std::vector<int64_t>{0, 0, heads, head_size}));
-        auto part_reshape = rg.make<ov::op::v1::Reshape>(part_matmul, heads_shape, true);
+        // Explicit dimensions (the input is static): with special_zero a zero head_size would be read as an input axis
+        auto heads_shape = rg.add(ov::op::v0::Constant::create(ov::element::i64, {4}, std::vector<int64_t>{batch, seq_len, heads, head_size}));
+        auto part_reshape = rg.make<ov::op::v1::Reshape>(part_matmul, heads_shape, false);
         auto heads_order = rg.add(ov::op::v0::Constant::create(ov::element::i64, {4}, std::vector<int64_t>{0, 2, 1, 3}));
         auto part_transpose = rg.make<ov::op::v1::Transpose>(part_reshape, heads_order);
 
