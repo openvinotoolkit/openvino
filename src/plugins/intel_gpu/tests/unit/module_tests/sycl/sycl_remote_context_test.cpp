@@ -44,15 +44,18 @@ struct usm_tensor_case {
     TensorType tensor_type;
     cldnn::allocation_type alloc_type;
     ::sycl::usm::alloc sycl_alloc;
+    ov::intel_gpu::SharedMemType shared_mem_type;
 };
 
 std::vector<usm_tensor_case> get_supported_usm_tensor_cases(const cldnn::engine& engine) {
     std::vector<usm_tensor_case> cases;
     if (engine.supports_allocation(cldnn::allocation_type::usm_host)) {
-        cases.push_back({TensorType::BT_USM_HOST_INTERNAL, cldnn::allocation_type::usm_host, ::sycl::usm::alloc::host});
+        cases.push_back({TensorType::BT_USM_HOST_INTERNAL, cldnn::allocation_type::usm_host, ::sycl::usm::alloc::host,
+                         ov::intel_gpu::SharedMemType::USM_HOST_BUFFER});
     }
     if (engine.supports_allocation(cldnn::allocation_type::usm_device)) {
-        cases.push_back({TensorType::BT_USM_DEVICE_INTERNAL, cldnn::allocation_type::usm_device, ::sycl::usm::alloc::device});
+        cases.push_back({TensorType::BT_USM_DEVICE_INTERNAL, cldnn::allocation_type::usm_device, ::sycl::usm::alloc::device,
+                         ov::intel_gpu::SharedMemType::USM_DEVICE_BUFFER});
     }
     return cases;
 }
@@ -101,14 +104,24 @@ TEST(sycl_remote_tensor, buffer_internal_properties) {
     ASSERT_EQ(tensor->get_original_memory()->get_allocation_type(), cldnn::allocation_type::sycl_buffer);
 
     const auto& props = tensor->get_properties();
+    ASSERT_NE(props.find(ov::intel_gpu::shared_mem_type.name()), props.end());
     ASSERT_NE(props.find(ov::intel_gpu::mem_handle.name()), props.end());
     ASSERT_NE(props.find(ov::intel_gpu::ocl_context.name()), props.end());
+
+    // The handle is not a cl_mem, so the tensor must not be reported as OCL_BUFFER (which would let
+    // ov::intel_gpu::ocl::ClBufferTensor accept it).
+    EXPECT_EQ(props.at(ov::intel_gpu::shared_mem_type.name()).as<ov::intel_gpu::SharedMemType>(), ov::intel_gpu::SharedMemType::SYCL_BUFFER);
 
     // For a SYCL buffer the handle is the address of the plugin-owned sycl::buffer object.
     const auto mem_handle = props.at(ov::intel_gpu::mem_handle.name()).as<ov::intel_gpu::gpu_handle_param>();
     EXPECT_NE(mem_handle, nullptr);
     EXPECT_EQ(mem_handle, tensor->get_original_memory_buf_ptr());
     EXPECT_EQ(props.at(ov::intel_gpu::ocl_context.name()).as<ov::intel_gpu::gpu_handle_param>(), get_sycl_context_handle(*context));
+}
+
+TEST(sycl_remote_tensor, shared_mem_type_string_roundtrip) {
+    EXPECT_EQ(ov::Any(ov::intel_gpu::SharedMemType::SYCL_BUFFER).as<std::string>(), "SYCL_BUFFER");
+    EXPECT_EQ(ov::Any(std::string("SYCL_BUFFER")).as<ov::intel_gpu::SharedMemType>(), ov::intel_gpu::SharedMemType::SYCL_BUFFER);
 }
 
 TEST(sycl_remote_tensor, usm_internal_properties) {
@@ -126,8 +139,10 @@ TEST(sycl_remote_tensor, usm_internal_properties) {
         ASSERT_EQ(tensor->get_original_memory()->get_allocation_type(), c.alloc_type);
 
         const auto& props = tensor->get_properties();
+        ASSERT_NE(props.find(ov::intel_gpu::shared_mem_type.name()), props.end());
         ASSERT_NE(props.find(ov::intel_gpu::mem_handle.name()), props.end());
         ASSERT_NE(props.find(ov::intel_gpu::ocl_context.name()), props.end());
+        EXPECT_EQ(props.at(ov::intel_gpu::shared_mem_type.name()).as<ov::intel_gpu::SharedMemType>(), c.shared_mem_type);
 
         // For USM the handle is the raw USM pointer, which must belong to the engine's SYCL context.
         const auto mem_handle = props.at(ov::intel_gpu::mem_handle.name()).as<ov::intel_gpu::gpu_handle_param>();

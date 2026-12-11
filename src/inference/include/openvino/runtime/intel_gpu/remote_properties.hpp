@@ -33,8 +33,8 @@ enum class ContextType {
     OCL = 0,        //!< Pure OpenCL context
     VA_SHARED = 1,  //!< Context shared with a video decoding device
     ZE = 2,         //!< Pure Level Zero context
-    SYCL = 3,       //!< Pure SYCL context. Native handles (OpenCL, Level Zero, etc.)
-                    //!< can be obtained via sycl::get_native<backend>().
+    SYCL = 3,       //!< Pure SYCL context. ocl_context holds a pointer to the plugin-owned sycl::context;
+                    //!< native handles (OpenCL, Level Zero, etc.) can be obtained via sycl::get_native<backend>().
 };
 
 /** @cond INTERNAL */
@@ -128,6 +128,8 @@ enum class SharedMemType {
                              //!< DMA-BUF fd on Linux) imported by the plugin into a cl_mem
     CPU_VA = 8,              //!< Shared mmap-backed/aligned allocated host pointer mapped by plugin
     MMAPED_FILE = 9,         //!< Memory-mapped file buffer read and wrapped by the plugin
+    SYCL_BUFFER = 10,        //!< SYCL buffer blob allocated by plugin. mem_handle holds a pointer to the
+                             //!< plugin-owned sycl::buffer<std::byte, 1> object, not an OpenCL cl_mem
 };
 
 /**
@@ -162,6 +164,8 @@ inline std::ostream& operator<<(std::ostream& os, const SharedMemType& share_mem
         return os << "BUFFER_FROM_HANDLE";
     case SharedMemType::MMAPED_FILE:
         return os << "MMAPED_FILE";
+    case SharedMemType::SYCL_BUFFER:
+        return os << "SYCL_BUFFER";
     default:
         OPENVINO_THROW("Unsupported memory type");
     }
@@ -190,6 +194,8 @@ inline std::istream& operator>>(std::istream& is, SharedMemType& share_mem_type)
         share_mem_type = SharedMemType::BUFFER_FROM_HANDLE;
     } else if (str == "MMAPED_FILE") {
         share_mem_type = SharedMemType::MMAPED_FILE;
+    } else if (str == "SYCL_BUFFER") {
+        share_mem_type = SharedMemType::SYCL_BUFFER;
     } else {
         OPENVINO_THROW("Unsupported memory type: ", str);
     }

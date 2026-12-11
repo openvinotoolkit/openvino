@@ -540,13 +540,18 @@ void RemoteTensorImpl::update_properties() {
 
     switch (m_mem_type) {
     case TensorType::BT_BUF_INTERNAL:
-    case TensorType::BT_BUF_SHARED:
+    case TensorType::BT_BUF_SHARED: {
+        // A SYCL buffer handle is a pointer to a sycl::buffer object, not a cl_mem, so it must not be reported as OCL_BUFFER.
+        const auto buf_mem_type = m_memory_object->get_allocation_type() == cldnn::allocation_type::sycl_buffer
+                                      ? ov::intel_gpu::SharedMemType::SYCL_BUFFER
+                                      : ov::intel_gpu::SharedMemType::OCL_BUFFER;
         m_properties = {
-            ov::intel_gpu::shared_mem_type(ov::intel_gpu::SharedMemType::OCL_BUFFER),
+            ov::intel_gpu::shared_mem_type(buf_mem_type),
             ov::intel_gpu::ocl_context(params.context),
             ov::intel_gpu::mem_handle(params.mem),
         };
         break;
+    }
     case TensorType::BT_BUF_SHARED_FROM_HANDLE:
         m_properties = {
             ov::intel_gpu::shared_mem_type(ov::intel_gpu::SharedMemType::BUFFER_FROM_HANDLE),
