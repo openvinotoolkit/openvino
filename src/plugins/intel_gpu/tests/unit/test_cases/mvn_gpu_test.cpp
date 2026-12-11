@@ -1790,4 +1790,9 @@ INSTANTIATE_TEST_SUITE_P(mvn_5d_forced_kernel, mvn_5d_forced_kernel_test,
         mvn_5d_forced_params{cldnn::data_types::f16, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {1, 8, 9, 10, 11}, true, true, 0.f},
         mvn_5d_forced_params{cldnn::data_types::f16, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {2, 3, 4, 5, 7}, true, false, 0.f},
         mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {1, 32, 6, 5, 4}, false, true, 0.f},
-        mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {1, 8, 16, 16, 16}, true, true, 1000.f}));
+        mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {1, 8, 16, 16, 16}, true, true, 1000.f},
+        // fsv16 single-pass statistics path (spatial size large enough for the multi-stage kernels)
+        mvn_5d_forced_params{cldnn::data_types::f16, cldnn::format::b_fs_zyx_fsv16, "mvn_gpu_b_fs_yx_fsv16", {1, 24, 20, 32, 32}, true, true, 0.f},
+        mvn_5d_forced_params{cldnn::data_types::f16, cldnn::format::b_fs_zyx_fsv16, "mvn_gpu_b_fs_yx_fsv16", {2, 16, 24, 30, 25}, true, false, 0.f},
+        mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::b_fs_zyx_fsv16, "mvn_gpu_b_fs_yx_fsv16", {1, 16, 20, 32, 32}, true, true, 1000.f},
+        mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::b_fs_zyx_fsv16, "mvn_gpu_b_fs_yx_fsv16", {1, 16, 20, 32, 32}, false, true, 0.f}));

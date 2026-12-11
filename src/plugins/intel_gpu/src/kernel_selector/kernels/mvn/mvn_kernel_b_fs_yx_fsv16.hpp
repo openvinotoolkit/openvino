@@ -43,6 +43,8 @@ protected:
     }
 
     KernelsData GetMultiStageKernelsData(const mvn_params& params) const;
+    KernelsData GetSinglePassStatsKernelsData(const mvn_params& params) const;
+    static bool CanUseSinglePassStats(const mvn_params& params);
     KernelsData GetDynamicMultiStageKernelsData(const mvn_params& params) const;
     static MultiDispatchData SetDefaultForMulti(const mvn_params& params);
 
