@@ -36,19 +36,27 @@ constexpr int64_t max_single_token_rows = 4;
 
 // Several query rows stay on the multi-token kernels where the single-token stages are not exact for them:
 // per-channel compressed KV needs the micro kernel, every key partition adds the sink to its softmax sum,
-// the finalization stage merges at most get_max_partitions_num() partitions, and the query's local memory is K wide
-// while its loads and the output reduction use the V width. A transposed V is read by the sdpa_ocl multi-token stage
-// (or the one-row opt stage), never by the key-partitioned stage for several rows.
+// and the query's local memory is K wide while its loads and the output reduction use the V width. A transposed V
+// is read by the sdpa_ocl multi-token stage (or the one-row opt stage), never by the key-partitioned stage for
+// several rows.
 bool single_token_supports_query_rows(const RuntimeParams& params) {
     return !SDPAOpt::has_per_channel_compressed_kv(params) && !SDPABase::has_transposed_v(params) &&
            !params.typed_desc<scaled_dot_product_attention>()->has_sink_input &&
-           get_partitions_num(params, SDPAStage::SINGLE_TOKEN) <= get_max_partitions_num() &&
            SDPABase::get_effective_v_head_size(params) <= SDPABase::get_effective_k_head_size(params);
 }
 
 bool use_multi_token_stage(const RuntimeParams& params) {
     const auto query_rows = get_target_seq_len(params);
-    return query_rows > max_single_token_rows || (query_rows > 1 && !single_token_supports_query_rows(params));
+    // Finalization merges at most get_max_partitions_num() partitions in SLM; enforce this for 1-row decode too.
+    return query_rows > max_single_token_rows || get_partitions_num(params, SDPAStage::SINGLE_TOKEN) > get_max_partitions_num() ||
+           (query_rows > 1 && !single_token_supports_query_rows(params));
+}
+
+bool is_int4_kv_cache_op(const RuntimeParams& params) {
+    const auto k_dt = params.input_layouts[1].data_type;
+    const bool is_kv_compressed = data_type_traits::is_i8_u8(k_dt) || data_type_traits::is_i4_u4(k_dt);
+    const auto kv_cache_dt = params.get_program().get_config().get_kv_cache_precision();
+    return SDPABase::is_int4_kv_cache(params) || (is_kv_compressed && ov::element::Type(kv_cache_dt).bitwidth() == 4);
 }
 
 // Micro single-token kernel has no key partitions, so it is used for one query row only.
@@ -175,11 +183,14 @@ public:
         // sdpa_ocl on the lane sdpa_ocl_selected() picks (xe_hpc, Xe2+ and xe_hpg XMX; the table in docs/sdpa_ocl.md). Where it
         // is refused, and on every other device, the opt kernels run.
         const bool ocl_lane = cldnn::paged_attention::sdpa_ocl_selected(params.get_device_info());
+        // sdpa_ocl unpacks 4-bit nibbles for per-channel compressed KV only; plain (per-token) INT4 stays on the opt
+        // stages so ctor staging and execute() dispatch agree for both static and dynamic ops.
+        const bool plain_int4_kv = is_int4_kv_cache_op(params) && !SDPABase::has_per_channel_compressed_kv(params);
 #ifdef ENABLE_ONEDNN_FOR_GPU
         // Lazy, so only the branches below that need it evaluate the gate. sdpa_ocl reads a single-element runtime mask
         // too, and it needs no oneDNN microkernel support (the lane already means XMX).
         auto dpas_supported = [&]() {
-            return SDPAOpt::sdpa_ocl_serves_op(params, true);
+            return !plain_int4_kv && SDPAOpt::sdpa_ocl_serves_op(params, true);
         };
         // xe_hpg runs a one-query step (decode) of plain SDPA on the opt stages ("Where it runs" in the docs). PREFILL keeps
         // sdpa_ocl on every arch, and so does a decode the opt stages do not take (opt_stages_take_head()), or one with a
@@ -224,9 +235,9 @@ public:
             // its opt fallback, so both are excluded.
             const bool is_prefill = use_multi_token_rows(params);
 #ifdef ENABLE_ONEDNN_FOR_GPU
-            const bool ocl_single_token_unaligned = ocl_lane && !is_indirect && ocl_single_token_ok;
+            const bool ocl_single_token_unaligned = ocl_lane && !is_indirect && ocl_single_token_ok && !plain_int4_kv;
 #else
-            const bool ocl_single_token_unaligned = ocl_lane && !is_indirect;
+            const bool ocl_single_token_unaligned = ocl_lane && !is_indirect && !plain_int4_kv;
 #endif
             if (is_prefill || (unaligned_kv_head(params) && !ocl_single_token_unaligned)) {
                 if (is_indirect) {
@@ -283,10 +294,7 @@ public:
         kernel_dump_info.clear_entries();
 
 #ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
-        const auto k_dt = new_params.input_layouts[1].data_type;
-        const bool is_kv_compressed = data_type_traits::is_i8_u8(k_dt) || data_type_traits::is_i4_u4(k_dt);
-        const auto kv_cache_dt = new_params.get_program().get_config().get_kv_cache_precision();
-        const bool is_int4_kv = is_kv_compressed && ov::element::Type(kv_cache_dt).bitwidth() == 4;
+        const bool is_int4_kv = is_int4_kv_cache_op(new_params);
 
         // Per-channel compressed KV is read by sdpa_ocl (validate_impl() admits it where sdpa_ocl serves it) and on xe_hpg by
         // the opt single-token stage (KV_COMP_PER_CHANNEL), which the ctor leaves its one-query steps to where it takes the

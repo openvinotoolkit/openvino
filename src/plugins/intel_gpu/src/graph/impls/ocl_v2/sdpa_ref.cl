@@ -49,6 +49,28 @@
 #endif
 #endif
 
+// scale input (INPUT4)
+#ifdef INPUT4_TYPE
+#if INPUT4_TYPE_SIZE == 2 && !INPUT4_IS_FP
+    #define LOAD_INPUT4(v)     _convert_as_bfloat16_float(v)
+#else
+    #define LOAD_INPUT4(v)     (v)
+#endif
+#endif
+
+// sink input (INPUT5)
+#ifdef HAS_SINK_INPUT
+#if defined(INPUT5_TYPE_SIZE) && INPUT5_TYPE_SIZE == 2 && !INPUT5_IS_FP
+    #define LOAD_SINK(v)       _convert_as_bfloat16_float(v)
+#else
+    #define LOAD_SINK(v)       (v)
+#endif
+#endif
+
+#ifndef SDPA_OUTPUT_GET_INDEX
+    #define SDPA_OUTPUT_GET_INDEX(b, f, y, x)  OUTPUT_GET_INDEX(b, f, y, x)
+#endif
+
 // Output store: for bf16 we bit-reinterpret the float accumulator into a ushort payload; for
 // other output types the standard numeric conversion is correct. OUTPUT_COMPUTE_T is the type
 // used to hold in-flight values that will eventually be stored to `output` (mirrors the
@@ -59,14 +81,12 @@
     #define TO_OUTPUT_COMPUTE_T(v)    convert_float(v)
     #define STORE_OUTPUT(v)           _convert_bfloat16_as_ushort(v)
     #define OUTPUT_COMPUTE_VAL_ZERO   ACCUMULATOR_VAL_ZERO
-    #define OUTPUT_COMPUTE_VAL_ONE    ACCUMULATOR_VAL_ONE
     #define OUTPUT_COMPUTE_VAL_MIN    ACCUMULATOR_VAL_MIN
 #else
     #define OUTPUT_COMPUTE_T          OUTPUT_TYPE
     #define TO_OUTPUT_COMPUTE_T(v)    TO_OUTPUT_TYPE(v)
     #define STORE_OUTPUT(v)           TO_OUTPUT_TYPE(v)
     #define OUTPUT_COMPUTE_VAL_ZERO   OUTPUT_VAL_ZERO
-    #define OUTPUT_COMPUTE_VAL_ONE    OUTPUT_VAL_ONE
     #define OUTPUT_COMPUTE_VAL_MIN    OUTPUT_VAL_MIN
 #endif
 
@@ -106,7 +126,9 @@ inline uint FUNC(get_input0_index)(OPTIONAL_SHAPE_INFO_ARG uint b, uint f, uint 
 }
 
 inline uint FUNC(get_input1_index_nt)(OPTIONAL_SHAPE_INFO_ARG uint b, uint f, uint w, uint z, uint y, uint x) {
-#ifdef DO_BROADCAST_KEY_VALUE
+#if defined(DO_BROADCAST_KEY)
+    DO_BROADCAST_KEY;
+#elif defined(DO_BROADCAST_KEY_VALUE)
     DO_BROADCAST_KEY_VALUE;
 #endif
 #if INPUT1_SIMPLE
@@ -133,7 +155,9 @@ inline uint FUNC(get_input1_index)(OPTIONAL_SHAPE_INFO_ARG uint b, uint f, uint 
 }
 
 inline uint FUNC(get_input2_index_nt)(OPTIONAL_SHAPE_INFO_ARG uint b, uint f, uint w, uint z, uint y, uint x) {
-#ifdef DO_BROADCAST_KEY_VALUE
+#if defined(DO_BROADCAST_VALUE)
+    DO_BROADCAST_VALUE;
+#elif defined(DO_BROADCAST_KEY_VALUE)
     DO_BROADCAST_KEY_VALUE;
 #endif
 #if INPUT2_SIMPLE
@@ -193,9 +217,11 @@ inline uint FUNC(get_bt_index_value)(OPTIONAL_SHAPE_INFO_ARG uint b, uint f, uin
     #define GET_COMPRESSION_INDEX(INPUT, b, f, y, x) \
         GET_DATA_INDEX(INPUT, ((INPUT##_BATCH_NUM == 1) ? 0 : (b)), ((INPUT##_FEATURE_NUM == 1) ? 0 : (f)), 0, (x))
 #elif COMPRESSED_PER_HEAD
-    #define GET_COMPRESSION_INDEX(INPUT, b, f, y, x) GET_DATA_INDEX(INPUT, (b), (f), (y), (0));
+    #define GET_COMPRESSION_INDEX(INPUT, b, f, y, x) \
+        GET_DATA_INDEX(INPUT, ((INPUT##_BATCH_NUM == 1) ? 0 : (b)), (f), (y), (0));
 #else
-    #define GET_COMPRESSION_INDEX(INPUT, b, f, y, x) GET_DATA_INDEX(INPUT, (b), (0), (y), (0));
+    #define GET_COMPRESSION_INDEX(INPUT, b, f, y, x) \
+        GET_DATA_INDEX(INPUT, ((INPUT##_BATCH_NUM == 1) ? 0 : (b)), (0), (y), (0));
 #endif
 #endif
 #if HAS_SCALE_INPUT
@@ -214,10 +240,10 @@ KERNEL(sdpa_ref)(
     const __global INPUT3_TYPE* attn_mask,
 #endif
 #if HAS_SCALE_INPUT
-    const __global half* scale,
+    const __global SCALE_TYPE* scale,
 #endif
 #ifdef HAS_SINK_INPUT
-    global SINK_DATA_T *sink_ptr,
+    const __global SINK_DATA_T *sink_ptr,
 #endif
     __global OUTPUT_TYPE* output,
 #if IS_KV_COMPRESSED
@@ -241,20 +267,18 @@ KERNEL(sdpa_ref)(
     const uint head_size_idx = get_global_id(2);
 
 #if HAS_SCALE_INPUT
-    const OUTPUT_COMPUTE_T scale_val = *scale;
+    const float scale_val = convert_float(LOAD_INPUT4(*scale));
 #elif defined(STATIC_SCALE_VALUE)
-    const OUTPUT_COMPUTE_T scale_val = TO_OUTPUT_COMPUTE_T(STATIC_SCALE_VALUE);
-#elif PER_CHANNEL_INT4
-    const OUTPUT_COMPUTE_T scale_val = OUTPUT_COMPUTE_VAL_ONE / sqrt(TO_OUTPUT_COMPUTE_T(K_HEAD_SIZE));
+    const float scale_val = convert_float(STATIC_SCALE_VALUE);
 #else
-    const OUTPUT_COMPUTE_T scale_val = OUTPUT_COMPUTE_VAL_ONE / sqrt(TO_OUTPUT_COMPUTE_T(INPUT1_SIZE_X));
+    const float scale_val = 1.0f / sqrt(convert_float(K_HEAD_SIZE));
 #endif
 
     // Process 1*seq_len elements (Gemm1 + SoftMax) using a single work item, saving results to tmp_buf and
     // reusing them between all work items within a single workgroup for Gemm2 calculations.
     if (get_local_id(2) == 0) {
         for (uint s = 0; s < SOURCE_SEQ_LEN /* seq_len */; s++) {
-            OUTPUT_COMPUTE_T acc = OUTPUT_COMPUTE_VAL_ZERO;
+            float acc = 0.0f;
             for (uint h = 0; h < HEAD_SIZE /* head_size */; h++) {
                 uint query_offset = FUNC_CALL(get_input0_index)(OPTIONAL_SHAPE_INFO_TENSOR b0, b1, 0, 0, target_seq_idx, h);
 #ifdef BEAM_TABLE_TYPE
@@ -269,7 +293,8 @@ KERNEL(sdpa_ref)(
 #endif
 
 #if APPLY_SCALE_TO_QUERY
-                INPUT0_COMPUTE_T q_val = LOAD_INPUT0(query_input[query_offset]) * scale_val;
+                // A finite scale or scaled query can exceed the output type even when the logit fits.
+                const float q_val = convert_float(LOAD_INPUT0(query_input[query_offset])) * scale_val;
 #else
                 INPUT0_COMPUTE_T q_val = LOAD_INPUT0(query_input[query_offset]);
 #endif
@@ -295,7 +320,7 @@ KERNEL(sdpa_ref)(
 #else
                 INPUT1_COMPUTE_T k_val = LOAD_INPUT1(k_val_packed);
 #endif
-                acc += q_val * k_val;
+                acc += convert_float(q_val) * convert_float(k_val);
             }
 
 #if !APPLY_SCALE_TO_QUERY
@@ -305,7 +330,7 @@ KERNEL(sdpa_ref)(
             uint tmp_buf_offset = b0 * (NUM_HEADS * TARGET_SEQ_LEN * SOURCE_SEQ_LEN) +
                                   b1 * (TARGET_SEQ_LEN * SOURCE_SEQ_LEN) +
                                   target_seq_idx * (SOURCE_SEQ_LEN) + s;
-            tmp_buf[tmp_buf_offset] = acc;
+            tmp_buf[tmp_buf_offset] = TO_OUTPUT_COMPUTE_T(acc);
         }
 
         ACCUMULATOR_TYPE qk_max = ACCUMULATOR_VAL_MIN;
@@ -339,10 +364,11 @@ KERNEL(sdpa_ref)(
             tmp_buf[tmp_buf_offset] = qk_val;
 
             qk_max = ACCUMULATOR_MAX_FUNC(qk_max, TO_ACCUMULATOR_TYPE(qk_val));
-            #ifdef HAS_SINK_INPUT
-            qk_max = ACCUMULATOR_MAX_FUNC(qk_max, TO_ACCUMULATOR_TYPE(sink_ptr[b1]));
-            #endif
         }
+        #ifdef HAS_SINK_INPUT
+        const ACCUMULATOR_TYPE sink_val = TO_ACCUMULATOR_TYPE(LOAD_SINK(sink_ptr[b1]));
+        qk_max = ACCUMULATOR_MAX_FUNC(qk_max, sink_val);
+        #endif
 
         ACCUMULATOR_TYPE exp_sum = ACCUMULATOR_VAL_ZERO;
         for (uint s = 0; s < SOURCE_SEQ_LEN /* seq_len */; s++) {
@@ -357,7 +383,7 @@ KERNEL(sdpa_ref)(
             tmp_buf[tmp_buf_offset] = val;
         }
         #ifdef HAS_SINK_INPUT
-        ACCUMULATOR_TYPE val = native_exp(TO_ACCUMULATOR_TYPE(sink_ptr[b1] - qk_max));
+        ACCUMULATOR_TYPE val = native_exp(sink_val - qk_max);
         exp_sum += val;
         #endif
 
@@ -379,7 +405,7 @@ KERNEL(sdpa_ref)(
 
     barrier(CLK_GLOBAL_MEM_FENCE);
 
-    OUTPUT_COMPUTE_T acc = OUTPUT_COMPUTE_VAL_ZERO;
+    float acc = 0.0f;
     for (uint s = 0; s < SOURCE_SEQ_LEN /* seq_len */; s++) {
         uint tmp_buf_offset = b0 * (NUM_HEADS * TARGET_SEQ_LEN * SOURCE_SEQ_LEN) +
                               b1 * (TARGET_SEQ_LEN * SOURCE_SEQ_LEN) +
@@ -417,9 +443,9 @@ KERNEL(sdpa_ref)(
         INPUT2_COMPUTE_T value = LOAD_INPUT2(value_packed);
 #endif
 
-        acc += tmp_buf[tmp_buf_offset] * value;
+        acc += convert_float(tmp_buf[tmp_buf_offset]) * convert_float(value);
     }
 
-    uint output_offset = OUTPUT_GET_INDEX(b0, b1, target_seq_idx, head_size_idx);
+    uint output_offset = SDPA_OUTPUT_GET_INDEX(b0, b1, target_seq_idx, head_size_idx);
     output[output_offset] = STORE_OUTPUT(acc);
 }

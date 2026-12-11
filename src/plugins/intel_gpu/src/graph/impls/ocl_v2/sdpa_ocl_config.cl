@@ -87,15 +87,17 @@
 // Plain-SDPA KV-compression scales: *_ATTR_SCALES_DATA_T is their storage type, ushort for bf16 (kv_cache_compression.cpp
 // types them as the query).
 #if KEY_SCALES_IS_BF16
-#  define K_COMP_SCALE_TO_HALF(x) convert_half(as_float(((uint)(x)) << 16))
+#  define K_COMP_SCALE_TO_HALF(x)  convert_half(as_float(((uint)(x)) << 16))
+#  define K_COMP_SCALE_TO_FLOAT(x) as_float(((uint)(x)) << 16)
 #else
-#  define K_COMP_SCALE_TO_HALF(x) convert_half(x)
+#  define K_COMP_SCALE_TO_HALF(x)  convert_half(x)
+#  define K_COMP_SCALE_TO_FLOAT(x) convert_float(x)
 #endif
 #if VAL_SCALES_IS_BF16
 #  define V_COMP_SCALE_TO_HALF(x)  convert_half(as_float(((uint)(x)) << 16))
 #  define V_COMP_SCALE_TO_FLOAT(x) as_float(((uint)(x)) << 16)
 #else
-#  define V_COMP_SCALE_TO_HALF(x)  x
+#  define V_COMP_SCALE_TO_HALF(x)  convert_half(x)
 #  define V_COMP_SCALE_TO_FLOAT(x) convert_float(x)
 #endif
 
@@ -131,6 +133,12 @@
 #ifndef KV_COMP_PER_CHANNEL
 #  define KV_COMP_PER_CHANNEL 0
 #endif
+#ifndef KEY_SCALES_IS_F32
+#  define KEY_SCALES_IS_F32 0
+#endif
+// Per-channel f32 K scales dequantize K directly as convert_half((float(code) - zp) * scale) into the K register
+// tile instead of folding K_scales into f16 Q, avoiding Q * K_scale overflow/underflow for representable keys.
+#define KV_COMP_PC_DEQUANT_K (KV_COMP_PER_CHANNEL && KEY_SCALES_IS_F32)
 #ifndef PLAIN_KV_U4
 #  define PLAIN_KV_U4 0
 #endif

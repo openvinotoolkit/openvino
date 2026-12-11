@@ -443,7 +443,7 @@ KERNEL(sdpa_ocl)(OPTIONAL_SHAPE_INFO_ARG
 #else
         FUNC_CALL(q_chunk)(&q_pack, Q, QD_w, QD_h, QD_p, ldq, q, d, query_base, db, lane);
 #endif
-#if KV_COMP_PER_CHANNEL && !SG8
+#if KV_COMP_PER_CHANNEL && !SG8 && !KV_COMP_PC_DEQUANT_K
         FUNC_CALL(q_fold_k_scale)(OPTIONAL_SHAPE_INFO_TENSOR &q_pack, K_scales, k_ch_base, d, db, (int)lane);
 #endif
 #if WITH_SCALE
@@ -495,7 +495,7 @@ KERNEL(sdpa_ocl)(OPTIONAL_SHAPE_INFO_ARG
 
     barrier(CLK_LOCAL_MEM_FENCE);
 
-#if KV_COMP_PER_CHANNEL && !SG8
+#if KV_COMP_PER_CHANNEL && !SG8 && !KV_COMP_PC_DEQUANT_K
     // Subtracted from every score of the query after the KQ DPAS (see KV_K_BIAS). SG8 dequantizes K (k_tile_dword_ch()).
     float k_off[kq_query_blocks];
     FUNC_CALL(k_comp_query_offset)(OPTIONAL_SHAPE_INFO_TENSOR k_off, Q_slm,
@@ -800,11 +800,35 @@ KERNEL(sdpa_ocl)(OPTIONAL_SHAPE_INFO_ARG
             }
     #endif
 #elif USE_2D_BLOCK_IO_K_U4
-            FUNC_CALL(k_tile_u4_b2d)(k_raw, kt_u4, K, KD_w, KD_h, KD_p, key_base, db);
+            FUNC_CALL(k_tile_u4_b2d)(
+    #if KV_COMP_PC_DEQUANT_K
+                                     OPTIONAL_SHAPE_INFO_TENSOR
+    #endif
+                                     k_raw, kt_u4, K, KD_w, KD_h, KD_p,
+    #if KV_COMP_PC_DEQUANT_K
+                                     K_scales,
+        #if KEY_ZERO_POINTS
+                                     K_zp,
+        #endif
+                                     k_ch_base, k, d, (int)lane,
+    #endif
+                                     key_base, db);
 #elif USE_2D_BLOCK_IO_K_I8
             uint kt[8];
     #if KV_COMP_PER_CHANNEL
-            FUNC_CALL(k_tile_i8_b2d_ch)(k_raw, kt, K, KD_w, KD_h, KD_p, key_base, db);
+            FUNC_CALL(k_tile_i8_b2d_ch)(
+        #if KV_COMP_PC_DEQUANT_K
+                                        OPTIONAL_SHAPE_INFO_TENSOR
+        #endif
+                                        k_raw, kt, K, KD_w, KD_h, KD_p,
+        #if KV_COMP_PC_DEQUANT_K
+                                        K_scales,
+            #if KEY_ZERO_POINTS
+                                        K_zp,
+            #endif
+                                        k_ch_base, k, d, (int)lane,
+        #endif
+                                        key_base, db);
     #else
             FUNC_CALL(k_tile_i8_b2d)(k_raw, kt, K, KD_w, KD_h, KD_p, k_scale_lane, k_zpb_lane, key_base, db);
     #endif
@@ -839,7 +863,19 @@ KERNEL(sdpa_ocl)(OPTIONAL_SHAPE_INFO_ARG
             FUNC_CALL(k_tile_dword)(k_raw, (const __global ushort *)K, ldk, key_base, k, d, db, lane, k_dword_ok);
     #else
     #if KV_COMP_PER_CHANNEL
-            FUNC_CALL(k_tile_gather_ch)(k_raw, K, ldk, key_base, k, d, db, (int)lane);
+            FUNC_CALL(k_tile_gather_ch)(
+        #if KV_COMP_PC_DEQUANT_K
+                                        OPTIONAL_SHAPE_INFO_TENSOR
+        #endif
+                                        k_raw, K, ldk,
+        #if KV_COMP_PC_DEQUANT_K
+                                        K_scales,
+            #if KEY_ZERO_POINTS
+                                        K_zp,
+            #endif
+                                        k_ch_base,
+        #endif
+                                        key_base, k, d, db, (int)lane);
     #elif defined(KV_COMPRESSED)
             FUNC_CALL(k_tile_gather)(k_raw, K, ldk, k_scale_lane, k_zpb_lane, key_base, k, d, db, lane);
     #else
@@ -862,7 +898,7 @@ KERNEL(sdpa_ocl)(OPTIONAL_SHAPE_INFO_ARG
 #if CAUSAL_TILE_SKIP
         }
 #endif
-#if KV_COMP_PER_CHANNEL && !SG8
+#if KV_COMP_PER_CHANNEL && !SG8 && !KV_COMP_PC_DEQUANT_K
         // The folded K's per-query offset (S_tile lane = query of block qb, component = key).
         #pragma unroll
         for (int mb = 0; mb < kq_key_blocks; ++mb)

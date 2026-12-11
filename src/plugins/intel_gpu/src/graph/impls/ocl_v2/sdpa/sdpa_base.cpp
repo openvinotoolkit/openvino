@@ -225,9 +225,11 @@ std::pair<int64_t, int64_t> SDPABase::get_gqa_params(const kernel_impl_params& p
         const auto num_heads_dim = 1;
         int64_t broadcast_axis = -1;
         int64_t group_size = -1;
-        if (query_shape[num_heads_dim].is_static() && key_shape[num_heads_dim].is_static() && value_shape[num_heads_dim].is_static()) {
+        if (query_shape.rank().is_static() && key_shape.rank().is_static() && value_shape.rank().is_static() && query_shape.size() >= 4 &&
+            key_shape.size() >= 4 && value_shape.size() >= 4 && query_shape[num_heads_dim].is_static() && key_shape[num_heads_dim].is_static() &&
+            value_shape[num_heads_dim].is_static()) {
             if (query_shape[num_heads_dim].get_length() > key_shape[num_heads_dim].get_length()) {
-                broadcast_axis = desc->input_k_transpose_order[num_heads_dim];
+                broadcast_axis = desc->input_k_transpose_order.empty() ? num_heads_dim : desc->input_k_transpose_order[num_heads_dim];
                 group_size = query_shape[num_heads_dim].get_length() / key_shape[num_heads_dim].get_length();
             }
         }
@@ -275,9 +277,10 @@ sdpa_configuration SDPABase::get_sdpa_configuration(const kernel_impl_params& im
     const auto value_shape = transpose_pshape(impl_param.get_input_layout(2).get_partial_shape(), input_v_transpose_order);
 
     const auto num_heads_dim = 1;
-    if (query_shape[num_heads_dim].is_static() && key_shape[num_heads_dim].is_static() && value_shape[num_heads_dim].is_static()) {
+    if (query_shape.rank().is_static() && key_shape.rank().is_static() && value_shape.rank().is_static() && query_shape.size() >= 4 && key_shape.size() >= 4 &&
+        value_shape.size() >= 4 && query_shape[num_heads_dim].is_static() && key_shape[num_heads_dim].is_static() && value_shape[num_heads_dim].is_static()) {
         if (query_shape[num_heads_dim].get_length() > key_shape[num_heads_dim].get_length()) {
-            config.broadcast_axis = desc->input_k_transpose_order[num_heads_dim];
+            config.broadcast_axis = desc->input_k_transpose_order.empty() ? num_heads_dim : desc->input_k_transpose_order[num_heads_dim];
             config.kv_group_size = query_shape[num_heads_dim].get_length() / key_shape[num_heads_dim].get_length();
         }
     }
@@ -341,7 +344,18 @@ JitConstants SDPABase::get_jit_constants(const kernel_impl_params& params) const
     GPU_DEBUG_TRACE_DETAIL << "broadcast_axis = " << broadcast_axis << ", group_size = " << group_size << std::endl;
     if (broadcast_axis != -1) {
         jit.make("BROADCAST_GROUP_SIZE", group_size);
-        jit.make("DO_BROADCAST_KEY_VALUE", get_broadcast_input_str(params.input_layouts[0].get_rank(), broadcast_axis, group_size));
+        const size_t q_rank = params.input_layouts[0].get_rank();
+        jit.make("DO_BROADCAST_KEY_VALUE", get_broadcast_input_str(q_rank, broadcast_axis, group_size));
+        if (params.is_type<scaled_dot_product_attention>()) {
+            const auto& desc = params.typed_desc<scaled_dot_product_attention>();
+            const int64_t k_axis = desc->input_k_transpose_order.empty() ? 1 : desc->input_k_transpose_order[1];
+            const int64_t v_axis = desc->input_v_transpose_order.empty() ? 1 : desc->input_v_transpose_order[1];
+            jit.make("DO_BROADCAST_KEY", get_broadcast_input_str(q_rank, k_axis, group_size));
+            jit.make("DO_BROADCAST_VALUE", get_broadcast_input_str(q_rank, v_axis, group_size));
+        } else {
+            jit.make("DO_BROADCAST_KEY", get_broadcast_input_str(q_rank, broadcast_axis, group_size));
+            jit.make("DO_BROADCAST_VALUE", get_broadcast_input_str(q_rank, broadcast_axis, group_size));
+        }
     } else {
         jit.make("BROADCAST_GROUP_SIZE", 1);
     }
