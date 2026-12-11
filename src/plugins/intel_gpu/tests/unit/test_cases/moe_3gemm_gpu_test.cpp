@@ -2682,6 +2682,128 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                                            std::make_tuple(size_t{1000}, size_t{128}, false),   // mlp_down N = hidden_size
                                            std::make_tuple(size_t{1000}, size_t{128}, true)));  // dynamic tokens
 
+namespace {
+
+struct SharedExpertTestGraph {
+    Moe3GemmConfig config;
+    Moe3GemmReference ref;
+    topology topo;
+    std::vector<float> w0_qdq, w1_qdq, w2_qdq;
+    std::vector<float> sg_qdq, su_qdq, sd_qdq;
+    std::vector<float> s_scalar;
+
+    SharedExpertTestGraph(cldnn::engine& engine, tests::random_generator& rg, ov::Dimension seq_dim)
+        : config{1, seq_dim.is_static() ? static_cast<size_t>(seq_dim.get_length()) : size_t{1}, 256, 256, 16, 4, 64, true, false, true},
+          ref(config, rg) {
+        auto gen_scaled = [&](size_t count, float div) {
+            auto d = rg.generate_random_1d<float>(count, -1.0f, 1.0f, 1000);
+            for (auto& v : d) {
+                v /= div;
+            }
+            return d;
+        };
+        auto make_weight = [&](const std::vector<uint8_t>& q, int64_t E, int64_t ofm, int64_t G) {
+            auto mem = engine.allocate_memory({data_types::u4, format::bfyx, {E, ofm, static_cast<int64_t>(config.group_size), G}});
+            set_values(mem, ref.pack(q));
+            return mem;
+        };
+        auto make_scale = [&](const std::vector<ov::float16>& s, int64_t E, int64_t ofm, int64_t G) {
+            auto mem = engine.allocate_memory(layout{ov::PartialShape{E, ofm, G, 1}, data_types::f16, format::byfx});
+            set_values(mem, s);
+            return mem;
+        };
+        auto make_zp = [&](const std::vector<uint8_t>& z, int64_t E, int64_t ofm, int64_t G) {
+            auto mem = engine.allocate_memory(layout{ov::PartialShape{E, ofm, G, 1}, data_types::u4, format::byfx});
+            set_values(mem, ref.pack(z));
+            return mem;
+        };
+
+        const int64_t E = static_cast<int64_t>(config.num_experts);
+        const int64_t h = static_cast<int64_t>(config.hidden_size);
+        const int64_t in = static_cast<int64_t>(config.inter_size);
+        const int64_t g_gu = h / static_cast<int64_t>(config.group_size);
+        const int64_t g_dn = in / static_cast<int64_t>(config.group_size);
+
+        topo.add(input_layout("hidden_states", layout{ov::PartialShape{1, seq_dim, h}, data_types::f16, format::bfyx}));
+        topo.add(input_layout("routing_weights", layout{ov::PartialShape{1, seq_dim, E}, data_types::f16, format::bfyx}));
+
+        auto add_q_proj = [&](const std::string& prefix, size_t n_exp, size_t ic, size_t oc, int64_t g, float div) {
+            auto [q, s, z] = ref.quantize(gen_scaled(n_exp * ic * oc, div), n_exp, ic, oc, config.group_size);
+            topo.add(data(prefix + "_weight", make_weight(q, static_cast<int64_t>(n_exp), static_cast<int64_t>(oc), g)));
+            topo.add(data(prefix + "_scale", make_scale(s, static_cast<int64_t>(n_exp), static_cast<int64_t>(oc), g)));
+            topo.add(data(prefix + "_zp", make_zp(z, static_cast<int64_t>(n_exp), static_cast<int64_t>(oc), g)));
+            return ref.dequantize(q, s, z, n_exp, ic, oc, config.group_size);
+        };
+        w0_qdq = add_q_proj("w0", config.num_experts, config.hidden_size, config.inter_size, g_gu, 7.0f);
+        w1_qdq = add_q_proj("w1", config.num_experts, config.hidden_size, config.inter_size, g_gu, 11.0f);
+        w2_qdq = add_q_proj("w2", config.num_experts, config.inter_size, config.hidden_size, g_dn, 7.0f);
+        sg_qdq = add_q_proj("sg", 1, config.hidden_size, config.inter_size, g_gu, 7.0f);
+        su_qdq = add_q_proj("su", 1, config.hidden_size, config.inter_size, g_gu, 11.0f);
+        sd_qdq = add_q_proj("sd", 1, config.inter_size, config.hidden_size, g_dn, 7.0f);
+
+        auto s_scalar_f16 = rg.generate_random_1d<ov::float16>(config.hidden_size, -0.1f, 0.1f, 1000);
+        s_scalar.assign(s_scalar_f16.begin(), s_scalar_f16.end());
+        auto sc_mem = engine.allocate_memory({data_types::f16, format::bfyx, {1, 1, 1, h}});
+        set_values(sc_mem, s_scalar_f16);
+        get_test_stream().finish();
+        topo.add(data("s_scalar", sc_mem));
+
+        MoERouterFused::Config router_config;
+        router_config.num_expert = config.num_experts;
+        router_config.top_k = config.top_k;
+        router_config.routing_type = MoERouterFused::RoutingType::SOFTMAX;
+        topo.add(moe_router_fused("router", {input_info("routing_weights")}, router_config));
+
+        cldnn::MOECompressed::Config moe_config;
+        moe_config.hidden_size = config.hidden_size;
+        moe_config.inter_size = config.inter_size;
+        moe_config.num_expert = config.num_experts;
+        moe_config.top_k = config.top_k;
+        moe_config.group_size = config.group_size;
+        moe_config.out_type = data_types::f16;
+        moe_config.has_zp = true;
+        moe_config.num_shared_expert = 1;
+        topo.add(moe_3gemm_fused_compressed("moe",
+                                            {input_info("hidden_states"),
+                                             input_info("router", 0),
+                                             input_info("router", 1),
+                                             input_info("w0_weight"),
+                                             input_info("w0_scale"),
+                                             input_info("w0_zp"),
+                                             input_info("w1_weight"),
+                                             input_info("w1_scale"),
+                                             input_info("w1_zp"),
+                                             input_info("w2_weight"),
+                                             input_info("w2_scale"),
+                                             input_info("w2_zp"),
+                                             input_info("sg_weight"),
+                                             input_info("sg_scale"),
+                                             input_info("sg_zp"),
+                                             input_info("su_weight"),
+                                             input_info("su_scale"),
+                                             input_info("su_zp"),
+                                             input_info("sd_weight"),
+                                             input_info("sd_scale"),
+                                             input_info("sd_zp"),
+                                             input_info("s_scalar")},
+                                            moe_config));
+    }
+
+    std::vector<ov::float16> make_overlapping_routing(size_t seq_len) const {
+        // Overlapping top-k experts across triplets of tokens to exercise multi-token expert batching.
+        std::vector<ov::float16> routing_weights(seq_len * config.num_experts, ov::float16(-2.0f));
+        for (size_t t = 0; t < seq_len; ++t) {
+            for (size_t k = 0; k < config.top_k; ++k) {
+                const size_t exp = ((t / 3) * 2 + k) % config.num_experts;
+                routing_weights[t * config.num_experts + exp] = ov::float16(2.0f + 0.2f * static_cast<float>(config.top_k - k));
+            }
+        }
+        return routing_weights;
+    }
+};
+
+}  // namespace
+
 // Dynamic seq_len with shared expert: one compiled network steps across CPU mask gen (33), GPU mask gen (16, 8),
 // batched GEMV (5, 1), and back to 16 with freshly allocated input buffers to exercise _shared_kernels LRU hit/miss,
 // mem_key dnnl::memory re-wrapping, and internal scratch reallocation across dispatch transitions.
@@ -2692,115 +2814,14 @@ TEST(moe_3gemm_compressed_gpu_dynamic_shared, multi_step_dispatch_and_cache) {
     }
 
     tests::random_generator rg(GET_SUITE_NAME);
-    Moe3GemmConfig config;
-    config.batch_size = 1;
-    config.hidden_size = 256;
-    config.inter_size = 256;
-    config.num_experts = 16;
-    config.top_k = 4;
-    config.group_size = 64;
-    config.is_u4 = true;
-    config.has_shared_expert = true;
-    Moe3GemmReference ref(config, rg);
-
-    auto gen_scaled = [&](size_t count, float div) {
-        auto d = rg.generate_random_1d<float>(count, -1.0f, 1.0f, 1000);
-        for (auto& v : d) {
-            v /= div;
-        }
-        return d;
-    };
-    auto make_weight = [&](const std::vector<uint8_t>& q, int64_t E, int64_t ofm, int64_t G) {
-        auto mem = engine.allocate_memory({data_types::u4, format::bfyx, {E, ofm, static_cast<int64_t>(config.group_size), G}});
-        set_values(mem, ref.pack(q));
-        return mem;
-    };
-    auto make_scale = [&](const std::vector<ov::float16>& s, int64_t E, int64_t ofm, int64_t G) {
-        auto mem = engine.allocate_memory(layout{ov::PartialShape{E, ofm, G, 1}, data_types::f16, format::byfx});
-        set_values(mem, s);
-        return mem;
-    };
-    auto make_zp = [&](const std::vector<uint8_t>& z, int64_t E, int64_t ofm, int64_t G) {
-        auto mem = engine.allocate_memory(layout{ov::PartialShape{E, ofm, G, 1}, data_types::u4, format::byfx});
-        set_values(mem, ref.pack(z));
-        return mem;
-    };
-
-    const int64_t E = static_cast<int64_t>(config.num_experts);
-    const int64_t h = static_cast<int64_t>(config.hidden_size);
-    const int64_t in = static_cast<int64_t>(config.inter_size);
-    const int64_t g_gu = h / static_cast<int64_t>(config.group_size);
-    const int64_t g_dn = in / static_cast<int64_t>(config.group_size);
-
-    topology topo;
-    topo.add(input_layout("hidden_states", layout{ov::PartialShape{1, ov::Dimension::dynamic(), h}, data_types::f16, format::bfyx}));
-    topo.add(input_layout("routing_weights", layout{ov::PartialShape{1, ov::Dimension::dynamic(), E}, data_types::f16, format::bfyx}));
-
-    auto add_q_proj = [&](const std::string& prefix, size_t n_exp, size_t ic, size_t oc, int64_t g, float div) {
-        auto [q, s, z] = ref.quantize(gen_scaled(n_exp * ic * oc, div), n_exp, ic, oc, config.group_size);
-        topo.add(data(prefix + "_weight", make_weight(q, static_cast<int64_t>(n_exp), static_cast<int64_t>(oc), g)));
-        topo.add(data(prefix + "_scale", make_scale(s, static_cast<int64_t>(n_exp), static_cast<int64_t>(oc), g)));
-        topo.add(data(prefix + "_zp", make_zp(z, static_cast<int64_t>(n_exp), static_cast<int64_t>(oc), g)));
-        return ref.dequantize(q, s, z, n_exp, ic, oc, config.group_size);
-    };
-    auto w0_qdq = add_q_proj("w0", config.num_experts, config.hidden_size, config.inter_size, g_gu, 7.0f);
-    auto w1_qdq = add_q_proj("w1", config.num_experts, config.hidden_size, config.inter_size, g_gu, 11.0f);
-    auto w2_qdq = add_q_proj("w2", config.num_experts, config.inter_size, config.hidden_size, g_dn, 7.0f);
-    auto sg_qdq = add_q_proj("sg", 1, config.hidden_size, config.inter_size, g_gu, 7.0f);
-    auto su_qdq = add_q_proj("su", 1, config.hidden_size, config.inter_size, g_gu, 11.0f);
-    auto sd_qdq = add_q_proj("sd", 1, config.inter_size, config.hidden_size, g_dn, 7.0f);
-
-    auto s_scalar_f16 = rg.generate_random_1d<ov::float16>(config.hidden_size, -0.1f, 0.1f, 1000);
-    std::vector<float> s_scalar(s_scalar_f16.begin(), s_scalar_f16.end());
-    auto sc_mem = engine.allocate_memory({data_types::f16, format::bfyx, {1, 1, 1, h}});
-    set_values(sc_mem, s_scalar_f16);
-    get_test_stream().finish();
-    topo.add(data("s_scalar", sc_mem));
-
-    MoERouterFused::Config router_config;
-    router_config.num_expert = config.num_experts;
-    router_config.top_k = config.top_k;
-    router_config.routing_type = MoERouterFused::RoutingType::SOFTMAX;
-    topo.add(moe_router_fused("router", {input_info("routing_weights")}, router_config));
-
-    cldnn::MOECompressed::Config moe_config;
-    moe_config.hidden_size = config.hidden_size;
-    moe_config.inter_size = config.inter_size;
-    moe_config.num_expert = config.num_experts;
-    moe_config.top_k = config.top_k;
-    moe_config.group_size = config.group_size;
-    moe_config.out_type = data_types::f16;
-    moe_config.has_zp = true;
-    moe_config.num_shared_expert = 1;
-    topo.add(moe_3gemm_fused_compressed("moe",
-                                        {input_info("hidden_states"),
-                                         input_info("router", 0),
-                                         input_info("router", 1),
-                                         input_info("w0_weight"),
-                                         input_info("w0_scale"),
-                                         input_info("w0_zp"),
-                                         input_info("w1_weight"),
-                                         input_info("w1_scale"),
-                                         input_info("w1_zp"),
-                                         input_info("w2_weight"),
-                                         input_info("w2_scale"),
-                                         input_info("w2_zp"),
-                                         input_info("sg_weight"),
-                                         input_info("sg_scale"),
-                                         input_info("sg_zp"),
-                                         input_info("su_weight"),
-                                         input_info("su_scale"),
-                                         input_info("su_zp"),
-                                         input_info("sd_weight"),
-                                         input_info("sd_scale"),
-                                         input_info("sd_zp"),
-                                         input_info("s_scalar")},
-                                        moe_config));
+    SharedExpertTestGraph g(engine, rg, ov::Dimension::dynamic());
+    const int64_t E = static_cast<int64_t>(g.config.num_experts);
+    const int64_t h = static_cast<int64_t>(g.config.hidden_size);
 
     auto net_config = get_test_default_config(engine);
     net_config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
-    network net(engine, topo, net_config);
-    const size_t eff_threshold = effective_moe_batched_gemv_threshold(engine, config.num_experts, 0, 0);
+    network net(engine, g.topo, net_config);
+    const size_t eff_threshold = effective_moe_batched_gemv_threshold(engine, g.config.num_experts, 0, 0);
 
     // Keep prior step buffers alive so step 6 (16, false) gets distinct USM addresses (mem_key != key refresh),
     // then step 7 (16, true) overwrites the same buffers in place to cover steady-state mem_key == key reuse.
@@ -2813,17 +2834,10 @@ TEST(moe_3gemm_compressed_gpu_dynamic_shared, multi_step_dispatch_and_cache) {
                                           {size_t{1}, false},
                                           {size_t{16}, false},
                                           {size_t{16}, true}}) {
-        config.seq_len = seq_len;
-        ref.config.seq_len = seq_len;
-        auto hidden_states = rg.generate_random_1d<ov::float16>(seq_len * config.hidden_size, -1.0f, 1.0f, 1000);
-        // Overlapping top-k experts across triplets of tokens to exercise multi-token expert batching.
-        std::vector<ov::float16> routing_weights(seq_len * config.num_experts, ov::float16(-2.0f));
-        for (size_t t = 0; t < seq_len; ++t) {
-            for (size_t k = 0; k < config.top_k; ++k) {
-                const size_t exp = ((t / 3) * 2 + k) % config.num_experts;
-                routing_weights[t * config.num_experts + exp] = ov::float16(2.0f + 0.2f * static_cast<float>(config.top_k - k));
-            }
-        }
+        g.config.seq_len = seq_len;
+        g.ref.config.seq_len = seq_len;
+        auto hidden_states = rg.generate_random_1d<ov::float16>(seq_len * g.config.hidden_size, -1.0f, 1.0f, 1000);
+        auto routing_weights = g.make_overlapping_routing(seq_len);
         if (!reuse_buffers) {
             hidden_mem = engine.allocate_memory(layout{ov::PartialShape{1, static_cast<int64_t>(seq_len), h}, data_types::f16, format::bfyx});
             route_mem = engine.allocate_memory(layout{ov::PartialShape{1, static_cast<int64_t>(seq_len), E}, data_types::f16, format::bfyx});
@@ -2841,11 +2855,11 @@ TEST(moe_3gemm_compressed_gpu_dynamic_shared, multi_step_dispatch_and_cache) {
         const auto moe_inst = net.get_primitive("moe");
         const auto executed = moe_inst->get_impl()->get_kernels_dump_info(*moe_inst->get_impl_params()).get_entries();
         const bool expect_gemv = seq_len <= eff_threshold;
-        const bool expect_gpu_mask = expects_moe_gpu_mask_gen(engine, seq_len, config.num_experts, 0, eff_threshold);
+        const bool expect_gpu_mask = expects_moe_gpu_mask_gen(engine, seq_len, g.config.num_experts, 0, eff_threshold);
         ASSERT_EQ(executed.find("moe_3gemm_swiglu_mlp_gate_up") != std::string::npos, expect_gemv) << "seq_len=" << seq_len << ": " << executed;
         ASSERT_EQ(executed.find("moe_mask_gen_grouped_mask_gen") != std::string::npos, expect_gpu_mask) << "seq_len=" << seq_len << ": " << executed;
 
-        auto ref_output = ref.run_reference_softmax(hidden_states, routing_weights, w0_qdq, w1_qdq, w2_qdq, sg_qdq, su_qdq, sd_qdq, s_scalar);
+        auto ref_output = g.ref.run_reference_softmax(hidden_states, routing_weights, g.w0_qdq, g.w1_qdq, g.w2_qdq, g.sg_qdq, g.su_qdq, g.sd_qdq, g.s_scalar);
         cldnn::mem_lock<ov::float16, mem_lock_type::read> out_ptr(out_mem, get_test_stream());
         float ref_max = 0.0f;
         for (const auto& v : ref_output) {
@@ -2854,6 +2868,81 @@ TEST(moe_3gemm_compressed_gpu_dynamic_shared, multi_step_dispatch_and_cache) {
         const float tol = 0.005f * ref_max + 0.01f;
         for (size_t i = 0; i < ref_output.size(); ++i) {
             ASSERT_NEAR(static_cast<float>(out_ptr[i]), static_cast<float>(ref_output[i]), tol) << "seq_len=" << seq_len << ", i=" << i;
+        }
+    }
+}
+
+// Verify the MoE completion event covers the shared expert on the multi-token GPU mask gen path without calling
+// stream.finish() (neither via get_memory(true) nor via a blocking mem_lock copy on usm_device/cl_mem).
+TEST(moe_3gemm_compressed_gpu_dynamic_shared, completion_event_without_stream_sync) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad) {
+        GTEST_SKIP() << "No immad support";
+    }
+    if (!engine.supports_allocation(allocation_type::usm_host)) {
+        GTEST_SKIP() << "usm_host allocation required to read output without stream sync";
+    }
+
+    constexpr size_t seq_len = 8;
+    tests::random_generator rg(GET_SUITE_NAME);
+    SharedExpertTestGraph g(engine, rg, static_cast<int64_t>(seq_len));
+    const int64_t E = static_cast<int64_t>(g.config.num_experts);
+    const int64_t h = static_cast<int64_t>(g.config.hidden_size);
+
+    auto net_config = get_test_default_config(engine);
+    net_config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    network net(engine, g.topo, net_config);
+
+    auto hidden_mem = engine.allocate_memory(layout{ov::PartialShape{1, static_cast<int64_t>(seq_len), h}, data_types::f16, format::bfyx});
+    auto route_mem = engine.allocate_memory(layout{ov::PartialShape{1, static_cast<int64_t>(seq_len), E}, data_types::f16, format::bfyx});
+    auto host_out =
+        engine.allocate_memory(layout{ov::PartialShape{1, static_cast<int64_t>(seq_len), h}, data_types::f16, format::bfyx}, allocation_type::usm_host, false);
+    net.set_input_data("hidden_states", hidden_mem);
+    net.set_input_data("routing_weights", route_mem);
+    net.set_output_memory("moe", host_out);
+
+    const size_t eff_threshold = effective_moe_batched_gemv_threshold(engine, g.config.num_experts, 0, 0);
+    const bool expect_gpu_mask = expects_moe_gpu_mask_gen(engine, seq_len, g.config.num_experts, 0, eff_threshold);
+    auto routing_weights = g.make_overlapping_routing(seq_len);
+
+    for (size_t iter = 0; iter < 4; ++iter) {
+        auto hidden_states = rg.generate_random_1d<ov::float16>(seq_len * g.config.hidden_size, -1.0f, 1.0f, 1000);
+        set_values(hidden_mem, hidden_states);
+        set_values(route_mem, routing_weights);
+        get_test_stream().finish();
+
+        // Clear output directly from host memory before launch so no stream operation follows execute().
+        auto* raw_out = static_cast<ov::float16*>(host_out->buffer_ptr());
+        std::fill_n(raw_out, seq_len * g.config.hidden_size, ov::float16(0.0f));
+
+        auto outputs = net.execute();
+        auto ev = net.get_primitive_event("moe");
+        ASSERT_NE(ev, nullptr) << "iter=" << iter;
+        ev->wait();
+
+        auto out_mem = outputs.at("moe").get_memory(false);
+        ASSERT_TRUE(engine.is_the_same_buffer(*host_out, *out_mem));
+
+        const auto moe_inst = net.get_primitive("moe");
+        const auto executed = moe_inst->get_impl()->get_kernels_dump_info(*moe_inst->get_impl_params()).get_entries();
+        ASSERT_EQ(executed.find("moe_mask_gen_grouped_mask_gen") != std::string::npos, expect_gpu_mask) << "iter=" << iter << ": " << executed;
+
+        auto ref_full = g.ref.run_reference_softmax(hidden_states, routing_weights, g.w0_qdq, g.w1_qdq, g.w2_qdq, g.sg_qdq, g.su_qdq, g.sd_qdq, g.s_scalar);
+        Moe3GemmConfig routed_cfg = g.config;
+        routed_cfg.has_shared_expert = false;
+        Moe3GemmReference routed_ref(routed_cfg, rg);
+        auto ref_routed = routed_ref.run_reference_softmax(hidden_states, routing_weights, g.w0_qdq, g.w1_qdq, g.w2_qdq);
+
+        float ref_max = 0.0f;
+        float shared_delta_max = 0.0f;
+        for (size_t i = 0; i < ref_full.size(); ++i) {
+            ref_max = std::max(ref_max, std::abs(static_cast<float>(ref_full[i])));
+            shared_delta_max = std::max(shared_delta_max, std::abs(static_cast<float>(ref_full[i]) - static_cast<float>(ref_routed[i])));
+        }
+        const float tol = 0.005f * ref_max + 0.01f;
+        ASSERT_GT(shared_delta_max, 5.0f * tol) << "Shared expert contribution too small to distinguish from routed-only output";
+        for (size_t i = 0; i < ref_full.size(); ++i) {
+            ASSERT_NEAR(static_cast<float>(raw_out[i]), static_cast<float>(ref_full[i]), tol) << "iter=" << iter << ", i=" << i;
         }
     }
 }

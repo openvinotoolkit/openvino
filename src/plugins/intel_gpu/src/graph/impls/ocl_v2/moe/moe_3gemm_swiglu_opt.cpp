@@ -1228,6 +1228,13 @@ public:
                (is_grouped_gemm(prefill_impl) && (force_gpu_mask_gen_prefill || batched_gemv_threshold < gpu_mask_gen_max_tokens));
     }
 
+    size_t compute_gpu_mask_gen_max_tokens(const cldnn::device_info& dev_info, size_t num_expert) const {
+        if (_weight_provider->is_offloaded() || num_expert > dev_info.max_work_group_size) {
+            return 0;
+        }
+        return (!uses_int3_gemm() && dev_info.arch >= gpu_arch::xe2 && dev_info.supports_immad) ? kGroupedGpuMaskGenMaxTokens : 1;
+    }
+
     // Resident single-token decode on the batched GEMV path uses none of the gather/scatter scratch buffers
     bool needs_gather_scratch(size_t token_num) const {
         return token_num > 1 || is_grouped_gemm(decode_impl) || (token_num == 1 && _weight_provider->is_offloaded());
@@ -1330,10 +1337,7 @@ public:
         } else {
             _weight_provider = std::make_shared<ResidentExpertWeightProvider>();
         }
-        const auto& dev_info = params.get_device_info();
-        if (!_weight_provider->is_offloaded() && static_cast<size_t>(cur_moe->_config.num_expert) <= dev_info.max_work_group_size) {
-            gpu_mask_gen_max_tokens = (!uses_int3_gemm() && dev_info.arch >= gpu_arch::xe2 && dev_info.supports_immad) ? kGroupedGpuMaskGenMaxTokens : 1;
-        }
+        gpu_mask_gen_max_tokens = compute_gpu_mask_gen_max_tokens(params.get_device_info(), static_cast<size_t>(cur_moe->_config.num_expert));
 
         batched_gemv_threshold = config.get_moe_batched_gemv_threshold();
         if (batched_gemv_threshold == 0) {
@@ -1658,7 +1662,6 @@ public:
     void save(BinaryOutputBuffer& ob) const override {
         PrimitiveImplOCL::save(ob);
         ob << force_gpu_mask_gen_prefill;
-        ob << gpu_mask_gen_max_tokens;
         ob << make_data(&prefill_impl, sizeof(prefill_impl));
         ob << make_data(&decode_impl, sizeof(decode_impl));
         for (size_t nb : int3_gemv_nbs) {
@@ -1676,7 +1679,6 @@ public:
         // Read execution-path flags before init() so any future init() logic
         // that depends on them sees the deserialized (not default) values.
         ib >> force_gpu_mask_gen_prefill;
-        ib >> gpu_mask_gen_max_tokens;
         ib >> make_data(&prefill_impl, sizeof(prefill_impl));
         ib >> make_data(&decode_impl, sizeof(decode_impl));
         for (size_t& nb : int3_gemv_nbs) {
@@ -1698,6 +1700,11 @@ public:
         } else {
             _weight_provider = std::make_shared<ResidentExpertWeightProvider>();
         }
+        // Derive gpu_mask_gen_max_tokens without changing the serialized blob layout;
+        // gate on has_stage() so pre-change blobs that omitted the mask-gen stage stay on CPU mask gen.
+        const auto& mask_stage = uses_int3_gemm() ? int3_grouped_gemm_mask_gen : grouped_gemm_mask_gen;
+        gpu_mask_gen_max_tokens =
+            has_stage(mask_stage) ? compute_gpu_mask_gen_max_tokens(ib.get_engine().get_device_info(), static_cast<size_t>(cur_moe->_config.num_expert)) : 0;
     }
 
     [[nodiscard]] std::unique_ptr<primitive_impl> clone() const override {
