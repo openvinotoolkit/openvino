@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-11-23-09-47-000-48885610131",
+  "timestamp": "2026-12-11T23:09:47Z",
+  "run_id": "48885610131",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48885610131",
+  "workflow_name": "Linux ARM64 (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "40979",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40979",
+  "author": "jwludzik",
+  "category": "Network",
+  "title": "Test results artifact upload fails with FinalizeArtifact ECONNREFUSED on self-hosted ARM64 runner",
+  "signature": "Failed to FinalizeArtifact: Unable to make request: ECONNREFUSED|Network",
+  "signature_hash": "0c33a04c2cbe783c",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "CPU functional tests / CPU functional tests",
+      "conclusion": "failure",
+      "symptom": "Tests pass (Run is successful), but the Upload Test Results step fails: FinalizeArtifact returns ECONNREFUSED after the blob upload succeeded."
+    },
+    {
+      "name": "ci/gha_overall_status_linux_arm64",
+      "conclusion": "failure",
+      "symptom": "Check status of all jobs exits 1 because the CPU functional tests job failed (consequence, not cause)."
+    }
+  ],
+  "key_errors": [
+    "2026-12-11T22:45:51.6818152Z INFO:test_parallel_runner:Run is successful",
+    "2026-12-11T22:45:53.9011473Z Uploaded bytes 4428548",
+    "2026-12-11T22:45:53.9137816Z SHA256 digest of uploaded artifact is befa47e09643566b3d6784ba9b91f2153659df04f86a1f05c39fb478ef3f5704",
+    "2026-12-11T22:45:53.9138662Z Finalizing artifact upload",
+    "2026-12-11T22:45:53.9439627Z ##[error]Failed to FinalizeArtifact: Unable to make request: ECONNREFUSED",
+    "If you are using self-hosted runners, please make sure your runner has access to all GitHub endpoints (continuation line of the error above)"
+  ],
+  "root_cause": "The parallel functional test run succeeded (72,855 tests collected; 60,782 passed, 12,062 skipped, 16 disabled; Run is successful). The failure occurs afterwards, in the Upload Test Results step (ababushk/upload-artifact on runner aks-linux-16-cores-arm). The blob upload completed and the SHA256 digest was computed, but the final FinalizeArtifact call to the GitHub artifact service failed with ECONNREFUSED. This is a transient connectivity problem between the self-hosted ARM64 runner and the GitHub artifact endpoint, not a code defect. Attempt 2 of the same run completed with conclusion success, so the failure did not reproduce. The ERROR:conformance_utilities ... pattern: bin line is benign log noise and is not the failure.",
+  "reproduction_steps": "N/A - the failure is in artifact upload finalization against the GitHub artifact service from a self-hosted ARM64 runner and cannot be reproduced outside CI.",
+  "recommended_actions": [
+    "No code change required: the test step passed. Rerun the failed job only if the PR must merge (attempt 2 of this run already succeeded).",
+    "Check runner egress to GitHub artifact endpoints for aks-linux-16-cores-arm and track recurrence of FinalizeArtifact ECONNREFUSED with infrastructure owners.",
+    "Consider a retry for the artifact upload in job_cpu_functional_tests.yml so transient artifact-service errors do not fail an otherwise successful test run (requires CI owner review)."
+  ],
+  "prevention_strategies": "Keep runner egress to GitHub artifact endpoints healthy and monitored. Add retry handling for artifact upload in the CPU functional tests job. Watch for clustered ECONNREFUSED errors across self-hosted runners as an infrastructure signal.",
+  "historical_context": "Pattern 0c33a04c2cbe783c (Failed to FinalizeArtifact: Unable to make request: ECONNREFUSED|Network) was previously recorded 4 times between 2026-07-16 and 2026-12-11 across PRs 40981, 40749, 38168 and 36902. This is its 5th occurrence. errors_to_look_for.json already covers the generic string Unable to make request (ticket 135715), so no new rerun pattern is proposed."
+}

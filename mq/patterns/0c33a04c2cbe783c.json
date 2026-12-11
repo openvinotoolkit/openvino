@@ -2,24 +2,27 @@
   "schema_version": "1.0",
   "signature": "Failed to FinalizeArtifact: Unable to make request: ECONNREFUSED|Network",
   "signature_hash": "0c33a04c2cbe783c",
-  "title": "Build artifact upload fails with FinalizeArtifact ECONNREFUSED on self-hosted ARM64 runner",
+  "title": "Test results artifact upload fails with FinalizeArtifact ECONNREFUSED on self-hosted ARM64 runner",
   "category": "Network",
-  "count": 4,
+  "count": 5,
   "first_seen": "2026-07-16T13:00:12Z",
-  "last_seen": "2026-12-11T17:13:17Z",
+  "last_seen": "2026-12-11T23:09:47Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/48885610131",
     "https://github.com/openvinotoolkit/openvino/actions/runs/48813266179",
     "https://github.com/openvinotoolkit/openvino/actions/runs/47892184410",
     "https://github.com/openvinotoolkit/openvino/actions/runs/35655862348",
     "https://github.com/openvinotoolkit/openvino/actions/runs/29495320592"
   ],
   "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/40979",
     "https://github.com/openvinotoolkit/openvino/pull/40981",
     "https://github.com/openvinotoolkit/openvino/pull/40749",
     "https://github.com/openvinotoolkit/openvino/pull/38168",
     "https://github.com/openvinotoolkit/openvino/pull/36902"
   ],
   "recent_timestamps": [
+    "2026-12-11T23:09:47Z",
     "2026-12-11T17:13:17Z"
   ],
   "rerun_search_string": "Failed to FinalizeArtifact: Unable to make request: ECONNREFUSED"
