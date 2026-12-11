@@ -12,10 +12,12 @@
 #include "openvino/core/model.hpp"
 #include "openvino/core/preprocess/pre_post_process.hpp"
 #include "openvino/op/add.hpp"
+#include "openvino/op/avg_pool.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/convolution.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/multiply.hpp"
+#include "openvino/op/reduce_mean.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/squeeze.hpp"
 #include "openvino/op/subtract.hpp"
@@ -59,6 +61,19 @@ std::shared_ptr<ov::Node> make_dq_weights(const ov::element::Type& quant_type,
     return mul;
 }
 
+// Oversized-kernel pooling as lowered from PyTorch nn.AvgPool2d(9, ceil_mode=True) over a 7x7 input.
+std::shared_ptr<Model> make_oversized_avg_pool_model() {
+    auto input = std::make_shared<v0::Parameter>(element::f32, Shape{1, 3, 7, 7});
+    auto pool = std::make_shared<ov::op::v14::AvgPool>(input,
+                                                       Strides{9, 9},
+                                                       Shape{0, 0},
+                                                       Shape{8, 8},
+                                                       Shape{9, 9},
+                                                       true,
+                                                       ov::op::RoundingType::CEIL_TORCH);
+    return std::make_shared<Model>(OutputVector{pool}, ParameterVector{input});
+}
+
 }  // namespace
 
 TEST(TransformationTests, TestModelTensorsConsistencyUseShapesTrue) {
@@ -97,6 +112,30 @@ TEST(TransformationTests, MOCConvertElimination) {
     m.run_passes(model);
 
     EXPECT_EQ(count_ops_of_type<opset12::Constant>(model), 1);
+}
+
+TEST(TransformationTests, MOCUseShapesFalseKeepsOversizedAvgPoolReshapable) {
+    auto model = make_oversized_avg_pool_model();
+    ov::pass::Manager m;
+    m.register_pass<ov::pass::MOCTransformations>(false);
+    m.run_passes(model);
+
+    EXPECT_EQ(count_ops_of_type<ov::op::v14::AvgPool>(model), 1);
+    EXPECT_EQ(count_ops_of_type<ov::op::v1::ReduceMean>(model), 0);
+
+    // The windowed average must survive a reshape after offline conversion.
+    model->reshape(PartialShape{1, 3, 15, 15});
+    EXPECT_EQ(model->get_output_partial_shape(0), PartialShape({1, 3, 2, 2}));
+}
+
+TEST(TransformationTests, MOCUseShapesTrueReplacesOversizedAvgPool) {
+    auto model = make_oversized_avg_pool_model();
+    ov::pass::Manager m;
+    m.register_pass<ov::pass::MOCTransformations>(true);
+    m.run_passes(model);
+
+    EXPECT_EQ(count_ops_of_type<ov::op::v14::AvgPool>(model), 0);
+    EXPECT_EQ(count_ops_of_type<ov::op::v1::ReduceMean>(model), 1);
 }
 
 TEST(TransformationTests, TestModelTensorsConsistencyUseShapesFalse) {
