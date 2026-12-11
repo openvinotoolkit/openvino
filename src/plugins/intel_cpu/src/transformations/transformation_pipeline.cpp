@@ -581,7 +581,6 @@ void Transformations::PreLpt(const std::vector<ov::element::Type>& defaultPrecis
         // allowed between the marking and ConvertPrecision, as the marks are not copied to the new nodes.
         CPU_REGISTER_PASS_COMMON(manager, ov::pass::MarkSugraphsToKeepInMixedPrecision);
         CPU_REGISTER_PASS_COMMON(manager, ov::pass::AlignMixedFP32FP16Types);
-        CPU_REGISTER_PASS_COMMON(manager, ov::pass::Validate);
         CPU_REGISTER_PASS_COMMON(manager,
                                  ov::pass::ConvertPrecision,
                                  fp_convert_precision_map,

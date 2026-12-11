@@ -1302,7 +1302,6 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         if (f32_to_f16 != fp_convert_precision_map.end() && f32_to_f16->second == ov::element::f16) {
             manager.register_pass<ov::pass::MarkSugraphsToKeepInMixedPrecision>();
             manager.register_pass<ov::pass::AlignMixedFP32FP16Types>();
-            manager.register_pass<ov::pass::Validate>();
         }
 
         manager.register_pass<ov::pass::ConvertPrecision>(fp_convert_precision_map,

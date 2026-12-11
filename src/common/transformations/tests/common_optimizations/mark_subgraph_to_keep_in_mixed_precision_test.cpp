@@ -4,6 +4,8 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+
 #include "common_test_utils/ov_test_utils.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/broadcast.hpp"
@@ -12,6 +14,7 @@
 #include "openvino/op/exp.hpp"
 #include "openvino/op/fake_quantize.hpp"
 #include "openvino/op/greater.hpp"
+#include "openvino/op/if.hpp"
 #include "openvino/op/less.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/maximum.hpp"
@@ -22,6 +25,7 @@
 #include "openvino/op/reduce_mean.hpp"
 #include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/reshape.hpp"
+#include "openvino/op/result.hpp"
 #include "openvino/op/sqrt.hpp"
 #include "openvino/op/tile.hpp"
 #include "openvino/op/unsqueeze.hpp"
@@ -1387,4 +1391,111 @@ TEST_F(TransformationTestsF, MarkRandomUniformAsPrecisionSensitive) {
     manager.register_pass<ov::pass::MarkSugraphsToKeepInMixedPrecision>();
     manager.register_pass<ov::pass::AlignMixedFP32FP16Types>();
     manager.register_pass<ov::pass::ConvertPrecision>(fp_convert_precision_map, empty_fuse_map, true, false, true);
+}
+
+namespace {
+// then: Exp -> ReduceMean (a precision-sensitive path), else: ReduceMean
+std::shared_ptr<ov::Model> make_if_model(std::shared_ptr<op::v8::If>& if_op) {
+    auto make_body = [](bool with_exp) {
+        auto param = std::make_shared<v0::Parameter>(element::f32, Shape{1, 4});
+        Output<Node> data = param;
+        if (with_exp) {
+            data = std::make_shared<op::v0::Exp>(data);
+        }
+        auto axis = v0::Constant::create(element::i64, Shape{1}, {1});
+        auto mean = std::make_shared<op::v1::ReduceMean>(data, axis, true);
+        return std::make_shared<Model>(OutputVector{std::make_shared<v0::Result>(mean)}, ParameterVector{param});
+    };
+    auto then_body = make_body(true);
+    auto else_body = make_body(false);
+    auto input = std::make_shared<v0::Parameter>(element::f32, Shape{1, 4});
+    auto cond = std::make_shared<v0::Parameter>(element::boolean, Shape{});
+    if_op = std::make_shared<op::v8::If>(cond);
+    if_op->set_then_body(then_body);
+    if_op->set_else_body(else_body);
+    if_op->set_input(input, then_body->get_parameters()[0], else_body->get_parameters()[0]);
+    if_op->set_output(then_body->get_results()[0], else_body->get_results()[0]);
+    return std::make_shared<Model>(OutputVector{std::make_shared<v0::Result>(if_op)}, ParameterVector{input, cond});
+}
+}  // namespace
+
+TEST(TransformationTests, MarkSubgraphsErasesTemporaryMarkersInBodies) {
+    std::shared_ptr<op::v8::If> if_op;
+    auto model = make_if_model(if_op);
+
+    ov::pass::MarkSugraphsToKeepInMixedPrecision().run_on_model(model);
+
+    for (size_t i = 0; i < if_op->get_internal_subgraphs_size(); ++i) {
+        for (const auto& node : if_op->get_function(static_cast<int>(i))->get_ops()) {
+            const auto& rt_info = node->get_rt_info();
+            EXPECT_EQ(rt_info.count("reduceop_path"), 0u) << node->get_friendly_name();
+            EXPECT_EQ(rt_info.count("range_path"), 0u) << node->get_friendly_name();
+            EXPECT_EQ(rt_info.count("fq_path"), 0u) << node->get_friendly_name();
+        }
+    }
+}
+
+// ConvertPrecision enters the body of a marked If while another conversion pair is left for it
+TEST(TransformationTests, MarkAndAlignProcessBodyOfMarkedIf) {
+    std::shared_ptr<op::v8::If> if_op;
+    auto model = make_if_model(if_op);
+    disable_conversion(if_op, element::f32, element::f16);
+
+    pass::Manager manager;
+    manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+    manager.register_pass<pass::AlignMixedFP32FP16Types>();
+    manager.register_pass<pass::ConvertPrecision>(
+        precisions_map{{element::f32, element::f16}, {element::f64, element::f32}},
+        type_to_fuse_map{},
+        true,
+        false,
+        true);
+    OV_ASSERT_NO_THROW(manager.run_passes(model));
+    OV_ASSERT_NO_THROW(if_op->get_then_body()->validate_nodes_and_infer_types());
+
+    const auto ops = if_op->get_then_body()->get_ops();
+    const auto exp = std::find_if(ops.begin(), ops.end(), [](const auto& op) {
+        return ov::is_type<op::v0::Exp>(op);
+    });
+    ASSERT_NE(exp, ops.end());
+    EXPECT_EQ((*exp)->get_output_element_type(0), element::f32);
+}
+
+// ConvertPrecision(f32 -> f16) doesn't change a model without f32 tensors, so the marking passes must leave it as is.
+TEST_F(TransformationTestsF, MarkAndAlignSkipBF16OnlyExpInReduce) {
+    auto input = make_shared<Parameter>(element::bf16, Shape{1, 4});
+    auto exp = make_shared<Exp>(input);
+    auto mean = make_shared<ReduceMean>(exp, Constant::create(element::i64, Shape{1}, {1}), true);
+    model = make_shared<Model>(OutputVector{mean}, ParameterVector{input});
+    model_ref = model->clone();
+
+    manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+    manager.register_pass<pass::AlignMixedFP32FP16Types>();
+    comparator.enable(FunctionsComparator::CmpValues::RUNTIME_KEYS);
+}
+
+TEST_F(TransformationTestsF, MarkAndAlignSkipBF16OnlyRange) {
+    auto range = make_shared<op::v4::Range>(Constant::create(element::bf16, Shape{}, {0.f}),
+                                            Constant::create(element::bf16, Shape{}, {8.f}),
+                                            Constant::create(element::bf16, Shape{}, {1.f}),
+                                            element::bf16);
+    model = make_shared<Model>(OutputVector{range}, ParameterVector{});
+    model_ref = model->clone();
+
+    manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+    manager.register_pass<pass::AlignMixedFP32FP16Types>();
+    comparator.enable(FunctionsComparator::CmpValues::RUNTIME_KEYS);
+}
+
+TEST_F(TransformationTestsF, MarkAndAlignSkipF16OnlyDivWithEps) {
+    auto input_1 = make_shared<Parameter>(element::f16, PartialShape::dynamic(3));
+    auto input_2 = make_shared<Parameter>(element::f16, PartialShape::dynamic(3));
+    auto add = make_shared<Add>(input_2, Constant::create(element::f16, Shape{1}, {1.0e-5f}));
+    auto divide = make_shared<Divide>(input_1, add);
+    model = make_shared<Model>(OutputVector{divide}, ParameterVector{input_1, input_2});
+    model_ref = model->clone();
+
+    manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+    manager.register_pass<pass::AlignMixedFP32FP16Types>();
+    comparator.enable(FunctionsComparator::CmpValues::RUNTIME_KEYS);
 }
