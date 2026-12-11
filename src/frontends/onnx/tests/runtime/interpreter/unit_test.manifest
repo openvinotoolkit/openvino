@@ -24,6 +24,14 @@ INTERPRETER.onnx_sal_sequence_length_runtime_gate
 # Less evaluate method doesn't support f64
 INTERPRETER.onnx_model_bernoulli_double_opset22
 
+# Add/Divide/Maximum/Minimum evaluate methods don't support f64
+INTERPRETER.onnx_model_celu_double_alpha_opset28
+INTERPRETER.onnx_model_celu_double_opset28
+
+# ov::bfloat16 float->bf16 conversion truncates when the kept LSB is even, ONNX reference rounds to nearest even
+INTERPRETER.onnx_model_celu_bfloat16_alpha_opset28
+INTERPRETER.onnx_model_celu_bfloat16_opset28
+
 # Activation function hardsigmoid unsupported
 onnx_model_gru_fwd_activations_relu_hardsigmoid
 onnx_model_lstm_fwd_hardsigmoid_activation
