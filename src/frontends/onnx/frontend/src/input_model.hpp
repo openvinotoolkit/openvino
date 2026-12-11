@@ -140,6 +140,11 @@ public:
     void set_name_for_tensor(const Place::Ptr& tensor, const std::string& new_name) override;
     void add_name_for_tensor(const Place::Ptr& tensor, const std::string& new_name) override;
     void set_name_for_operation(const Place::Ptr& operation, const std::string& new_name) override;
+    void free_name_for_tensor(const std::string& name) override;
+    void free_name_for_operation(const std::string& name) override;
+
+    /// \brief True when a tensor or operation name was changed through this InputModel.
+    bool has_edited_names() const;
 
     ///// Setting / getting tensor properties  /////
     void set_partial_shape(const Place::Ptr& place, const ov::PartialShape& shape) override;

@@ -1488,7 +1488,6 @@ def test_set_tensor_value():
     assert np.allclose(new_values, retrieved_data)
 
 
-@EDITOR_XFAIL_MARK
 def test_not_supported_methods():
     skip_if_onnx_frontend_is_disabled()
 
@@ -1500,7 +1499,6 @@ def test_not_supported_methods():
     assert "not applicable for ONNX model" in str(e.value)
 
 
-@EDITOR_XFAIL_MARK
 def test_set_name_for_tensor():
     skip_if_onnx_frontend_is_disabled()
     fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
@@ -1535,7 +1533,7 @@ def test_set_name_for_tensor():
     assert new_tensor
     assert new_tensor.is_equal(tensor)  # previous Place object holds the handle
 
-    old_tensor = get_tensor_place(model, old_name)
+    old_tensor = get_tensor_place(model, old_name, required=False)
     assert old_tensor is None
 
 
@@ -1560,7 +1558,7 @@ def test_set_name_for_operation_with_name():
 
     # Below test passes for models with unique operation names, what is not required by ONNX standard
     # If there were more that one nodes with "split1" name, this test would fail.
-    old_operation = get_operation_place(model, old_name)
+    old_operation = get_operation_place(model, old_name, required=False)
     assert old_operation is None
 
 
@@ -1583,7 +1581,6 @@ def test_set_name_for_operation_without_name():
     assert new_operation.is_equal(operation)  # previous Place object holds the handle
 
 
-@EDITOR_XFAIL_MARK
 def test_free_name_for_operation():
     skip_if_onnx_frontend_is_disabled()
     fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
@@ -1596,7 +1593,7 @@ def test_free_name_for_operation():
     split1 = get_operation_place(model, name)
     assert split1
     model.free_name_for_operation(name)
-    operation = get_operation_place(model, name)
+    operation = get_operation_place(model, name, required=False)
     assert not operation
 
     new_split1 = get_tensor_place(model, "out1").get_producing_operation()
@@ -1725,7 +1722,6 @@ def test_get_partial_shape_using_output_edge():
     assert model.get_partial_shape(out2_edge) == PartialShape([1, 2])
 
 
-@EDITOR_XFAIL_MARK
 def test_add_name_for_tensor():
     skip_if_onnx_frontend_is_disabled()
     fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
@@ -1742,7 +1738,6 @@ def test_add_name_for_tensor():
     assert "extra_name" in add_input_tensor_names
 
 
-@EDITOR_XFAIL_MARK
 def test_add_two_names_for_tensor():
     skip_if_onnx_frontend_is_disabled()
     fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
@@ -1761,7 +1756,6 @@ def test_add_two_names_for_tensor():
     assert "extra_name2" in add_input_tensor_names
 
 
-@EDITOR_XFAIL_MARK
 def test_add_the_same_name_to_tensor_twice():
     skip_if_onnx_frontend_is_disabled()
     fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
@@ -1816,7 +1810,6 @@ def test_add_name_for_tensor_and_override_all_inputs():
     assert "extra_name" in input_tensor_names
 
 
-@EDITOR_XFAIL_MARK
 def test_add_name_for_tensor_and_rename_it():
     skip_if_onnx_frontend_is_disabled()
     fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
@@ -1833,6 +1826,55 @@ def test_add_name_for_tensor_and_rename_it():
     assert "renamed_input" in input_tensor_names
     assert "extra_name" in input_tensor_names
     assert "in2" not in input_tensor_names
+
+
+def test_add_name_for_tensor_using_input_edge():
+    skip_if_onnx_frontend_is_disabled()
+    fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
+    model = fe.load("input_model_2.onnx")
+
+    add_op = get_tensor_place(model, "add_out").get_producing_operation()
+    model.add_name_for_tensor(add_op.get_input_port(input_port_index=1), "extra_name")
+
+    ov_model = fe.convert(model)
+
+    assert len(ov_model.inputs) == 2
+    assert ov_model.input(1).get_names() == {"in2", "extra_name"}
+
+
+def test_set_name_for_tensor_reaches_converted_model():
+    skip_if_onnx_frontend_is_disabled()
+    fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
+    model = fe.load("input_model_2.onnx")
+
+    model.set_name_for_tensor(get_tensor_place(model, "in2"), "renamed_input")
+    model.set_name_for_tensor(get_tensor_place(model, "sp_out1"), "renamed_inner")
+    model.set_name_for_tensor(get_tensor_place(model, "out2"), "renamed_output")
+
+    ov_model = fe.convert(model)
+
+    assert [port.get_names() for port in ov_model.inputs] == [{"in1"}, {"renamed_input"}]
+    assert [port.get_names() for port in ov_model.outputs] == [{"out1"}, {"renamed_output"}]
+    tensor_names = set()
+    for op in ov_model.get_ordered_ops():
+        for port in op.outputs():
+            tensor_names |= port.get_names()
+    assert "renamed_inner" in tensor_names
+    assert not tensor_names & {"in2", "sp_out1", "out2"}
+
+
+def test_set_name_for_operation_reaches_converted_model():
+    skip_if_onnx_frontend_is_disabled()
+    fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
+    model = fe.load("input_model_2.onnx")
+
+    model.set_name_for_operation(get_operation_place(model, "split2"), "renamed_split")
+
+    ov_model = fe.convert(model)
+
+    op_names = [op.get_friendly_name() for op in ov_model.get_ordered_ops()]
+    assert "renamed_split" in op_names
+    assert "split2" not in op_names
 
 
 @EDITOR_XFAIL_MARK

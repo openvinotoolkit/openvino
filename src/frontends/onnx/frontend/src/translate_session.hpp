@@ -20,6 +20,7 @@ namespace onnx {
 class OperatorsBridge;
 class DecoderBaseOperation;
 class TensorONNXPlace;
+class OpPlace;
 
 /// For one call of convert and decode method of Frontend, it creates one TranslateSession object to save data for the
 /// translation session: telemetry statistics, cache of converted body graph models, operation translators (including
@@ -73,6 +74,10 @@ private:
 
     /// \brief Translate an operation decoder and store its named outputs in m_tensor_values. Shared by
     /// both conversion paths (the op body is identical once inputs are materialized).
+    // Replaces the names taken from the decoder by the names edited through the InputModel.
+    void apply_edited_names(const std::shared_ptr<OpPlace>& op_place,
+                            const std::shared_ptr<DecoderBaseOperation>& op_decoder,
+                            const std::map<std::string, std::shared_ptr<TensorONNXPlace>>& tensor_places);
     void translate_op_and_store_outputs(const std::shared_ptr<DecoderBaseOperation>& op_decoder,
                                         const std::shared_ptr<TelemetryExtension>& telemetry);
 

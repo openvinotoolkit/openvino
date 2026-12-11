@@ -602,6 +602,10 @@ public:
     void set_name_for_tensor(const Place::Ptr& tensor, const std::string& new_name);
     void add_name_for_tensor(const Place::Ptr& tensor, const std::string& new_name);
     void set_name_for_operation(const Place::Ptr& operation, const std::string& new_name);
+    void free_name_for_operation(const std::string& name);
+    bool has_edited_names() const {
+        return m_names_edited;
+    }
 
     ///// Setting / getting tensor properties  /////
     void set_partial_shape(ov::frontend::Place::Ptr place, const ov::PartialShape& shape);
@@ -655,7 +659,10 @@ private:
     bool m_iterator_walked = false;
     std::vector<std::shared_ptr<OpPlace>> m_op_places;
     std::map<std::string, std::shared_ptr<OpPlace>> m_op_places_map;
+    // Keyed by the tensor names of the model; a renamed tensor keeps its key.
     std::map<std::string, std::shared_ptr<TensorONNXPlace>> m_tensor_places;
+    std::map<std::string, std::shared_ptr<TensorPlace>> m_renamed_tensor_places;
+    bool m_names_edited = false;
     std::vector<ov::frontend::Place::Ptr> m_inputs;
     std::vector<ov::frontend::Place::Ptr> m_outputs;
 
@@ -707,6 +714,8 @@ void InputModel::InputModelONNXImpl::load_model() {
     m_op_places.clear();
     m_op_places_map.clear();
     m_tensor_places.clear();
+    m_renamed_tensor_places.clear();
+    m_names_edited = false;
     m_inputs.clear();
     m_outputs.clear();
     m_metadata.clear();
@@ -951,10 +960,15 @@ std::shared_ptr<TensorPlace> castToTensorPlace(const ov::frontend::Place::Ptr& p
 
 ov::frontend::Place::Ptr InputModel::InputModelONNXImpl::get_place_by_tensor_name(const std::string& tensorName) const {
     const_cast<InputModelONNXImpl*>(this)->ensure_loaded();
-    if (m_tensor_places.find(tensorName) != m_tensor_places.end())
-        return castToTensorPlace(m_tensor_places.at(tensorName));
-    else
-        return nullptr;
+    const auto it = m_tensor_places.find(tensorName);
+    if (it != m_tensor_places.end()) {
+        const auto names = it->second->get_names();
+        if (!names.empty() && names.front() == tensorName) {
+            return it->second;
+        }
+    }
+    const auto renamed_it = m_renamed_tensor_places.find(tensorName);
+    return renamed_it != m_renamed_tensor_places.end() ? renamed_it->second : nullptr;
 }
 
 ov::frontend::Place::Ptr InputModel::InputModelONNXImpl::get_place_by_operation_name(
@@ -992,21 +1006,65 @@ void InputModel::InputModelONNXImpl::set_tensor_value(ov::frontend::Place::Ptr p
 }
 
 void InputModel::InputModelONNXImpl::set_name_for_tensor(const Place::Ptr& tensor, const std::string& new_name) {
-    castToTensorPlace(tensor)->set_names({new_name});
+    const auto onnx_tensor = castToTensorPlace(tensor);
+    OPENVINO_ASSERT(!new_name.empty(), "New name must not be empty.");
+    auto names = onnx_tensor->get_names();
+    if (!names.empty() && names.front() == new_name) {
+        return;
+    }
+    OPENVINO_ASSERT(!get_place_by_tensor_name(new_name), "The name '", new_name, "' is already used by another tensor.");
+    if (names.empty()) {
+        names.push_back(new_name);
+    } else {
+        m_renamed_tensor_places.erase(names.front());
+        names.front() = new_name;
+    }
+    onnx_tensor->set_names(names);
+    m_renamed_tensor_places[new_name] = onnx_tensor;
+    m_names_edited = true;
 }
 
 void InputModel::InputModelONNXImpl::add_name_for_tensor(const Place::Ptr& tensor, const std::string& new_name) {
-    auto onnx_tensor = castToTensorPlace(tensor);
+    FRONT_END_GENERAL_CHECK(!new_name.empty(), "The additional tensor name cannot be empty.");
+    const auto in_port = std::dynamic_pointer_cast<InPortPlace>(tensor);
+    const auto onnx_tensor = castToTensorPlace(in_port ? in_port->get_source_tensor() : tensor);
     auto names = onnx_tensor->get_names();
-    names.push_back(new_name);
-    onnx_tensor->set_names(names);
+    if (std::find(names.begin(), names.end(), new_name) == names.end()) {
+        names.push_back(new_name);
+        onnx_tensor->set_names(names);
+        m_names_edited = true;
+    }
 }
 
 void InputModel::InputModelONNXImpl::set_name_for_operation(const Place::Ptr& operation, const std::string& new_name) {
-    auto op = castToOpPlace(operation);
-    auto names = op->get_names();
-    names.push_back(new_name);
-    op->set_names(names);
+    const auto op = castToOpPlace(operation);
+    const auto names = op->get_names();
+    if (!names.empty()) {
+        const auto it = m_op_places_map.find(names.front());
+        if (it != m_op_places_map.end() && it->second == op) {
+            m_op_places_map.erase(it);
+        }
+    }
+    op->set_names({new_name});
+    if (!new_name.empty()) {
+        const auto res = m_op_places_map.emplace(new_name, op);
+        if (!res.second && res.first->second != op) {
+            res.first->second = nullptr;
+        }
+    }
+    m_names_edited = true;
+}
+
+void InputModel::InputModelONNXImpl::free_name_for_operation(const std::string& name) {
+    ensure_loaded();
+    for (const auto& op : m_op_places) {
+        const auto names = op->get_names();
+        if (!names.empty() && names.front() == name) {
+            op->set_names({std::string{}});
+            m_names_edited = true;
+        }
+    }
+    m_op_places_map.erase(name);
 }
 
 void InputModel::InputModelONNXImpl::override_all_inputs(const std::vector<ov::frontend::Place::Ptr>& inputs) {
@@ -1149,6 +1207,18 @@ void InputModel::add_name_for_tensor(const Place::Ptr& tensor, const std::string
 
 void InputModel::set_name_for_operation(const Place::Ptr& operation, const std::string& new_name) {
     _impl->set_name_for_operation(operation, new_name);
+}
+
+void InputModel::free_name_for_tensor(const std::string&) {
+    FRONT_END_THROW("Method free_name_for_tensor is not applicable for ONNX model. ONNX tensor name is an identifier.");
+}
+
+void InputModel::free_name_for_operation(const std::string& name) {
+    _impl->free_name_for_operation(name);
+}
+
+bool InputModel::has_edited_names() const {
+    return _impl->has_edited_names();
 }
 
 void InputModel::override_all_outputs(const std::vector<ov::frontend::Place::Ptr>& outputs) {
