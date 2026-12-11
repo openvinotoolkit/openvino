@@ -1707,13 +1707,13 @@ TEST(mvn_gpu_test, crop_then_mvn_last_axis_contiguous_input) {
     }
 }
 
-// 5D within-channel MVN with a forced kernel: plain bfzyx data is reordered to the tested layout,
-// normalized over (z, y, x) and reordered back, then compared with a double-precision reference.
+// Within-channel MVN with a forced kernel: plain bfyx/bfzyx data is reordered to the tested layout,
+// normalized over all spatial axes and reordered back, then compared with a double-precision reference.
 struct mvn_5d_forced_params {
     cldnn::data_types dt;
     cldnn::format fmt;
     std::string kernel;
-    ov::Shape shape;  // b, f, z, y, x
+    ov::Shape shape;  // b, f, [z,] y, x
     bool normalize_variance;
     bool eps_inside_sqrt;
     float offset;  // added to all inputs; large values stress single-pass variance stability
@@ -1726,7 +1726,11 @@ TEST_P(mvn_5d_forced_kernel_test, run) {
     const auto p = GetParam();
     auto& engine = get_test_engine();
 
-    const size_t B = p.shape[0], F = p.shape[1], S = p.shape[2] * p.shape[3] * p.shape[4];
+    const size_t B = p.shape[0], F = p.shape[1], S = ov::shape_size(p.shape) / (B * F);
+    const auto plain_fmt = p.shape.size() == 4 ? format::bfyx : format::bfzyx;
+    std::vector<int64_t> axes;
+    for (size_t i = 2; i < p.shape.size(); ++i)
+        axes.push_back(static_cast<int64_t>(i));
     const float eps = 1e-5f;
 
     std::vector<float> src(B * F * S);
@@ -1737,7 +1741,7 @@ TEST_P(mvn_5d_forced_kernel_test, run) {
         src[i] = p.offset + 0.25f * static_cast<float>(f) + noise[i];
     }
 
-    const layout in_l{ov::PartialShape(p.shape), p.dt, format::bfzyx};
+    const layout in_l{ov::PartialShape(p.shape), p.dt, plain_fmt};
     auto input = engine.allocate_memory(in_l);
     if (p.dt == data_types::f16) {
         std::vector<ov::float16> h(src.begin(), src.end());
@@ -1751,8 +1755,8 @@ TEST_P(mvn_5d_forced_kernel_test, run) {
     topology topo;
     topo.add(input_layout("input", in_l));
     topo.add(reorder("to_fmt", input_info("input"), p.fmt, p.dt));
-    topo.add(mvn("mvn", input_info("to_fmt"), p.normalize_variance, eps, p.eps_inside_sqrt, {2, 3, 4}));
-    topo.add(reorder("out", input_info("mvn"), format::bfzyx, data_types::f32));
+    topo.add(mvn("mvn", input_info("to_fmt"), p.normalize_variance, eps, p.eps_inside_sqrt, axes));
+    topo.add(reorder("out", input_info("mvn"), plain_fmt, data_types::f32));
 
     ExecutionConfig config = get_test_default_config(engine);
     config.set_property(ov::intel_gpu::force_implementations(
@@ -1795,4 +1799,8 @@ INSTANTIATE_TEST_SUITE_P(mvn_5d_forced_kernel, mvn_5d_forced_kernel_test,
         mvn_5d_forced_params{cldnn::data_types::f16, cldnn::format::b_fs_zyx_fsv16, "mvn_gpu_b_fs_yx_fsv16", {1, 24, 20, 32, 32}, true, true, 0.f},
         mvn_5d_forced_params{cldnn::data_types::f16, cldnn::format::b_fs_zyx_fsv16, "mvn_gpu_b_fs_yx_fsv16", {2, 16, 24, 30, 25}, true, false, 0.f},
         mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::b_fs_zyx_fsv16, "mvn_gpu_b_fs_yx_fsv16", {1, 16, 20, 32, 32}, true, true, 1000.f},
-        mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::b_fs_zyx_fsv16, "mvn_gpu_b_fs_yx_fsv16", {1, 16, 20, 32, 32}, false, true, 0.f}));
+        mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::b_fs_zyx_fsv16, "mvn_gpu_b_fs_yx_fsv16", {1, 16, 20, 32, 32}, false, true, 0.f},
+        // 4D fsv16 single-pass statistics path
+        mvn_5d_forced_params{cldnn::data_types::f16, cldnn::format::b_fs_yx_fsv16, "mvn_gpu_b_fs_yx_fsv16", {1, 24, 144, 144}, true, true, 0.f},
+        mvn_5d_forced_params{cldnn::data_types::f16, cldnn::format::b_fs_yx_fsv16, "mvn_gpu_b_fs_yx_fsv16", {2, 16, 150, 141}, true, false, 0.f},
+        mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::b_fs_yx_fsv16, "mvn_gpu_b_fs_yx_fsv16", {1, 16, 160, 128}, true, true, 1000.f}));
