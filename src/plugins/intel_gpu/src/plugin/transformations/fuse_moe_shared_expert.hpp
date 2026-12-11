@@ -65,13 +65,15 @@ public:
  *    produces the MOE output shape);
  *  - the MOE and the nodes between it and the Add have no other consumer (another consumer would keep the routed-only
  *    MOE alive and compute the experts twice, or would receive the shared expert contribution);
- *  - the routed experts are 4 or 8-bit SwiGLU experts without a shared expert, which the primitive takes (the kernels apply
- *    the routed activation to the shared expert, and the u3 decode kernel takes a shared expert of the u3 layout only);
+ *  - the routed experts are u3, 4 or 8-bit SwiGLU experts without a shared expert, which the primitive takes (the kernels
+ *    apply the routed activation to the shared expert);
  *  - the shared expert is one the primitive takes too, whatever its weight types and zero point forms are: the routed and the
  *    shared experts are validated independently (is_supported_expert_compression). A shared expert compressed otherwise than
- *    the routed ones, GEMM by GEMM, runs on GEMV dispatches of its own;
- *  - each shared GEMM has the shape of the routed GEMM and one group size for all of them: the routed group size, or one
- *    group per row (per-channel) of a multiple of 128, the K-elements of a GEMV iteration;
+ *    the routed ones decodes on GEMV dispatches of its own, or on OneDNN if no GEMV kernel takes it;
+ *  - a u3 shared expert is u3 in all its GEMMs, next to u3 routed experts; its u3 zero points become u8 (OneDNN takes no
+ *    u3 zero points), as MoeOpFusion makes them for the routed experts;
+ *  - each shared GEMM has the shape of the routed GEMM, and the shared GEMMs have one group size, or one group per row
+ *    (per-channel);
  *  - the shared expert is scaled by the sigmoid gate, one value per token, which the kernels always apply.
  */
 class FuseMOECompressedSharedExpert : public ov::pass::MatcherPass {
