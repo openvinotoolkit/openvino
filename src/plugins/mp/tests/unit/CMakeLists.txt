@@ -13,6 +13,8 @@ ov_add_test_target(
         ${CMAKE_CURRENT_SOURCE_DIR}/rank_passes_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/rank_weights_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/verifier_test.cpp
+        # openvino_mp_plugin is a MODULE library (not linkable); compile cache_controller.cpp directly
+        # here so CacheController unit tests remain self-contained and device-free.
         ${CMAKE_CURRENT_SOURCE_DIR}/../../src/cache_controller.cpp
     INCLUDES
         ${CMAKE_CURRENT_SOURCE_DIR}/../common

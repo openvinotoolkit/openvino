@@ -7,6 +7,7 @@
 #include <numeric>
 #include <unordered_map>
 
+#include "openvino/core/except.hpp"
 #include "openvino/op/constant.hpp"
 #include "mp_transformations/annotations.hpp"
 
@@ -16,6 +17,7 @@ namespace tp {
 namespace {
 
 size_t device_bytes_for_elements(ov::element::Type type, size_t elements) {
+    OPENVINO_ASSERT(type.is_static(), "[MP][TP] Cannot compute device weight size for dynamic element type");
     if (type == ov::element::f32 || type == ov::element::f64)
         return elements * 2;
     const size_t bitwidth = type.bitwidth();

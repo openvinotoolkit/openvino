@@ -797,8 +797,8 @@ TEST(TPShardingVerifierTest, RejectsUnannotatedGateReshape) {
 }
 
 
-// Dynamic [?, ?, H, D] split on axis 2 reshaped with Concat(Gather(ShapeOf(x), {0, 1}), -1) -> [?, ?, ?]
-// (exact stateful Qwen3.5 attention output reshape) is proven cleanly.
+// Dynamic [?, ?, H, D] split on axis 2 reshaped with Concat(Gather(ShapeOf(ref), {0, 1}), -1) -> [?, ?, ?]
+// into a consumer (o_proj) that statically pins axis 2 to H*D (exact stateful Qwen3.5 attention output reshape).
 TEST(TPShardingVerifierTest, ProvesInferredDynamicReshapeBeforeGatedOutput) {
     auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{-1, -1, 1, 16});
     auto w = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{32, 1}, {1.0f});
@@ -827,6 +827,35 @@ TEST(TPShardingVerifierTest, ProvesInferredDynamicReshapeBeforeGatedOutput) {
 
     auto model = std::make_shared<ov::Model>(ov::OutputVector{out_mm}, ov::ParameterVector{x, ref});
     OV_ASSERT_NO_THROW(TPShardingVerifier(4).run_on_model(model));
+}
+
+// Dynamic [B*S, 32, 16] split on axis 1 reshaped via an unrelated dynamic [B, -1] -> [?, ?]
+// could fold a dynamic non-split dimension ahead of the split axis and must be rejected.
+TEST(TPShardingVerifierTest, RejectsDynamicReshapeWithUnrelatedLeadingDynamicDim) {
+    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{-1, 1, 16});
+    auto w = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{32, 1}, {1.0f});
+    set_shard(w, ShardAnnotation(ShardStrategy::COLUMN_PARALLEL, 0, {{32, 1}}, "test"));
+    auto split_x = std::make_shared<ov::op::v1::Multiply>(
+        x,
+        std::make_shared<ov::op::v1::Reshape>(
+            w, ov::op::v0::Constant::create(ov::element::i64, ov::Shape{3}, std::vector<int64_t>{1, -1, 1}), false));
+
+    auto unrelated = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{-1, 64});
+    auto leading = std::make_shared<ov::op::v8::Gather>(
+        std::make_shared<ov::op::v3::ShapeOf>(unrelated, ov::element::i64),
+        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{0}),
+        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, std::vector<int64_t>{0}));
+    auto target = std::make_shared<ov::op::v0::Concat>(
+        ov::OutputVector{leading, ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{-1})},
+        0);
+    auto bad = std::make_shared<ov::op::v1::Reshape>(split_x, target, false);
+    bad->set_friendly_name("bad_unrelated_leading");
+    ASSERT_TRUE(bad->get_output_partial_shape(0)[1].is_dynamic());
+
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{bad}, ov::ParameterVector{x, unrelated});
+    OV_EXPECT_THROW(TPShardingVerifier(4).run_on_model(model),
+                    ov::Exception,
+                    AllOf(HasSubstr("Sharding verification failed"), HasSubstr("\"bad_unrelated_leading\" (Reshape)")));
 }
 
 // Dynamic [?, ?, 32, 16] split on axis 2 flattened with {0, -1} -> [?, ?] over a non-unit dynamic dim 1

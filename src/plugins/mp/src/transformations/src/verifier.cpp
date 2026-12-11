@@ -16,6 +16,7 @@
 #include "openvino/core/bound_evaluation_util.hpp"
 #include "openvino/core/except.hpp"
 #include "openvino/core/model.hpp"
+#include "openvino/core/symbol.hpp"
 #include "openvino/core/validation_util.hpp"
 #include "openvino/op/ops.hpp"
 #include "openvino/op/paged_attention.hpp"
@@ -225,13 +226,69 @@ std::optional<int64_t> static_product(const ov::PartialShape& shape, int64_t beg
     return product;
 }
 
+bool dims_proven_equal(const ov::Dimension& a, const ov::Dimension& b) {
+    if (a.is_static() && b.is_static())
+        return a.get_length() == b.get_length();
+    return a.has_symbol() && b.has_symbol() && ov::symbol::are_equal(a.get_symbol(), b.get_symbol());
+}
+
+/// True when a downstream consumer statically requires `node`'s output axis `axis` to equal `expected`
+/// (with no broadcasting on `axis`), proving that inferred `-1` on `axis` cannot absorb leading dynamic volume.
+bool consumer_pins_dim(const ov::Node& node, int64_t axis, int64_t expected) {
+    if (expected <= 0)
+        return false;
+    const auto out_rank = rank_of(node.get_output_partial_shape(0));
+    if (out_rank <= 0 || axis < 0 || axis >= out_rank)
+        return false;
+    for (const auto& target : node.output(0).get_target_inputs()) {
+        const auto* consumer = target.get_node();
+        const size_t port = target.get_index();
+        if (const auto* mm = ov::as_type<const ov::op::v0::MatMul>(consumer)) {
+            if (port > 1)
+                continue;
+            const auto other_port = 1 - port;
+            const auto& other_ps = consumer->get_input_partial_shape(other_port);
+            const auto other_rank = rank_of(other_ps);
+            if (other_rank < 2)
+                continue;
+            const int64_t own_k =
+                (port == 0) ? (mm->get_transpose_a() ? out_rank - 2 : out_rank - 1)
+                            : (mm->get_transpose_b() ? out_rank - 1 : out_rank - 2);
+            const int64_t other_k =
+                (other_port == 0) ? (mm->get_transpose_a() ? other_rank - 2 : other_rank - 1)
+                                  : (mm->get_transpose_b() ? other_rank - 1 : other_rank - 2);
+            if (axis == own_k && other_ps[other_k].is_static() && other_ps[other_k].get_length() == expected)
+                return true;
+        } else if (ov::is_type<ov::op::util::BinaryElementwiseArithmetic>(consumer) && port <= 1) {
+            const auto& c_out_ps = consumer->get_output_partial_shape(0);
+            const auto c_out_rank = rank_of(c_out_ps);
+            if (c_out_rank < out_rank)
+                continue;
+            const int64_t c_axis = axis + (c_out_rank - out_rank);
+            const auto& other_ps = consumer->get_input_partial_shape(1 - port);
+            const auto other_rank = rank_of(other_ps);
+            if (other_rank <= 0)
+                continue;
+            const int64_t other_axis = c_axis - (c_out_rank - other_rank);
+            if (other_axis >= 0 && other_ps[other_axis].is_static() && other_ps[other_axis].get_length() == expected &&
+                c_out_ps[c_axis].is_static() && c_out_ps[c_axis].get_length() == expected && expected > 1) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 /// map_reshape with the first `lead` and the last `trail` axes of both shapes equal and left out.
-std::optional<std::pair<int64_t, Layout>> map_reshape_middle(const ov::PartialShape& in,
+std::optional<std::pair<int64_t, Layout>> map_reshape_middle(const ov::Node& node,
+                                                             const ov::PartialShape& in,
                                                              const ov::PartialShape& out,
                                                              int64_t axis,
                                                              const Layout& layout,
                                                              int64_t lead,
-                                                             int64_t trail) {
+                                                             int64_t trail,
+                                                             bool special_zero,
+                                                             const std::vector<std::optional<int64_t>>& shape_values) {
     const int64_t n = in.rank().get_length();
     const int64_t m = out.rank().get_length();
     const auto before = static_product(in, lead, axis);
@@ -259,11 +316,28 @@ std::optional<std::pair<int64_t, Layout>> map_reshape_middle(const ov::PartialSh
             if (out[b].get_length() != 1 || b + 1 >= m - trail)
                 return std::nullopt;
         } else {
-            // Inferred dynamic output axis (e.g. Reshape([B, S, -1]) when B/S symbols differ):
-            // valid only when all trailing axes up to m - trail are static so axis b absorbs
-            // the exact remaining volume. check_size_input still verifies shape_input[b] is -1
-            // or annotated per rank.
-            if (out_after && (in[axis].get_length() * *after) % *out_after == 0) {
+            // Inferred dynamic output axis (e.g. Reshape([B, S, -1]) after SDPA when broadcast_merge
+            // dropped Q's symbols): trailing skipped axes must be proven equal, and either all leading
+            // skipped axes are proven equal OR a downstream consumer statically pins out[b] == expected
+            // (which forces prod(in[0..lead)) == prod(out[0..lead)) on every valid input).
+            if (!out_after || (in[axis].get_length() * *after) % *out_after != 0)
+                return std::nullopt;
+            const int64_t expected_out_b = (in[axis].get_length() * *after) / *out_after;
+            bool trail_proven = true;
+            for (int64_t t = 0; t < trail && trail_proven; ++t) {
+                if (!dims_proven_equal(in[n - 1 - t], out[m - 1 - t]))
+                    trail_proven = false;
+            }
+            if (!trail_proven)
+                return std::nullopt;
+            bool lead_proven = true;
+            for (int64_t d = 0; d < lead && lead_proven; ++d) {
+                const bool copied_zero =
+                    special_zero && static_cast<size_t>(d) < shape_values.size() && shape_values[d] == 0;
+                if (!dims_proven_equal(in[d], out[d]) && !copied_zero)
+                    lead_proven = false;
+            }
+            if ((lead_proven || consumer_pins_dim(node, b, expected_out_b))) {
                 if (auto mapped = rescale(layout, *after, *out_after))
                     return std::make_pair(b, *mapped);
             }
@@ -274,10 +348,13 @@ std::optional<std::pair<int64_t, Layout>> map_reshape_middle(const ov::PartialSh
 
 /// Where a reshape moves split `axis` of `in`: one output axis holding it as its outermost component,
 /// every rank's elements whole elements of that axis.
-std::optional<std::pair<int64_t, Layout>> map_reshape(const ov::PartialShape& in,
+std::optional<std::pair<int64_t, Layout>> map_reshape(const ov::Node& node,
+                                                      const ov::PartialShape& in,
                                                       const ov::PartialShape& out,
                                                       int64_t axis,
-                                                      const Layout& layout) {
+                                                      const Layout& layout,
+                                                      bool special_zero = false,
+                                                      const std::vector<std::optional<int64_t>>& shape_values = {}) {
     if (in.rank().is_dynamic() || out.rank().is_dynamic() || !in[axis].is_static())
         return std::nullopt;
     const int64_t n = in.rank().get_length();
@@ -291,7 +368,7 @@ std::optional<std::pair<int64_t, Layout>> map_reshape(const ov::PartialShape& in
 
     // Equal trailing axes are skipped, unless one of them is where the split axis lands.
     for (int64_t trail = max_trail; trail >= 0; --trail) {
-        if (auto mapped = map_reshape_middle(in, out, axis, layout, lead, trail))
+        if (auto mapped = map_reshape_middle(node, in, out, axis, layout, lead, trail, special_zero, shape_values))
             return mapped;
     }
     return std::nullopt;
@@ -691,13 +768,16 @@ private:
             fail(node, "no sharding rule for reshaping a tensor split along more than two axes");
         }
 
-        const auto mapped = map_reshape(in_shape, node.get_output_partial_shape(0), axis, l);
+        const bool special_zero =
+            is_reshape && static_cast<const ov::op::v1::Reshape&>(node).get_special_zero();
+        const auto shape_values = is_reshape ? known_values(node.input_value(1)) : std::vector<std::optional<int64_t>>{};
+        const auto mapped =
+            map_reshape(node, in_shape, node.get_output_partial_shape(0), axis, l, special_zero, shape_values);
         if (!mapped)
             fail(node, "the split axis " + std::to_string(axis) +
                            " does not map to one output axis as its outermost component on whole elements");
         const auto& [out_axis, out_layout] = *mapped;
         if (is_reshape) {
-            const auto special_zero = static_cast<const ov::op::v1::Reshape&>(node).get_special_zero();
             check_size_input(node, 1, out_axis, out_layout, special_zero && out_axis == axis && data.axes.size() == 1, false);
             check_no_other_sizes(node, 1, {out_axis});
         }

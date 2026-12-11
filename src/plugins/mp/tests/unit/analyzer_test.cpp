@@ -12,6 +12,7 @@
 
 #include "common_test_utils/graph_comparator.hpp"
 #include "common_test_utils/test_assertions.hpp"
+#include "openvino/core/symbol.hpp"
 #include "openvino/op/gated_delta_net.hpp"
 #include "openvino/op/paged_attention.hpp"
 #include "openvino/op/tp_all_reduce.hpp"
@@ -1233,6 +1234,44 @@ TEST(TPAnalyzerTest, TagsStatefulLoopPackedConcatLinearAttention) {
         EXPECT_EQ(claimed.at(name).strategy, ShardStrategy::REPLICATED) << name;
         EXPECT_EQ(claimed.at(name).block, "TPReplicatedLinearAttentionBlock") << name;
     }
+}
+
+TEST(TPLayerAnalyzerTest, SymbolicPropagationDoesNotPropagateSymbolWhenTileReshapeChangesTrailingDim) {
+    // Build a valid minimal TP model and attach a side branch:
+    //   input_2d[S, 64] -> Tile({4, 1}) -> Reshape({4, -1, 32})
+    // Because 32 != 64, Reshape dim[1] is 2*S, not S; TPLayerAnalyzer must NOT assign S's symbol to dim[1].
+    MoEConfig config;
+    config.hidden = 64;
+    config.num_heads = 4;
+    config.num_kv_heads = 2;
+    config.head_dim = 16;
+    config.num_experts = 4;
+    config.top_k = 2;
+    config.moe_intermediate = 128;
+    config.group_size = 16;
+    config.weights_precision = ov::element::u4;
+    config.shared_expert = true;
+
+    auto base = make_tiled_3gemm_moe_block(config);
+    auto params = base->get_parameters();
+    auto results = base->get_results();
+
+    auto side_in = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{-1, 64});
+    auto tiled = std::make_shared<ov::op::v0::Tile>(
+        side_in, ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, std::vector<int64_t>{4, 1}));
+    auto changed_h = std::make_shared<ov::op::v1::Reshape>(
+        tiled, ov::op::v0::Constant::create(ov::element::i64, ov::Shape{3}, std::vector<int64_t>{4, -1, 32}), false);
+    params.push_back(side_in);
+    results.push_back(std::make_shared<ov::op::v0::Result>(changed_h));
+
+    auto model = std::make_shared<ov::Model>(results, params, "TPTestTileReshapeTrailingMismatch");
+    (void)analyze(model, 2);
+
+    const auto& in_dim = side_in->get_output_partial_shape(0)[0];
+    const auto& out_dim = changed_h->get_output_partial_shape(0)[1];
+    ASSERT_TRUE(in_dim.has_symbol());
+    ASSERT_TRUE(out_dim.is_dynamic());
+    EXPECT_FALSE(ov::symbol::are_equal(in_dim.get_symbol(), out_dim.get_symbol()));
 }
 
 }  // namespace ov::mp::tp::tests

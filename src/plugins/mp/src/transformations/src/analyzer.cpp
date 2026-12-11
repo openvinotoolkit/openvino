@@ -13,6 +13,7 @@
 #include "openvino/core/bound_evaluation_util.hpp"
 #include "openvino/core/descriptor_tensor.hpp"
 #include "openvino/core/except.hpp"
+#include "openvino/core/symbol.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/reshape.hpp"
@@ -61,7 +62,8 @@ void propagate_symbolic_shapes(ov::Model& model) {
             }
         }
 
-        // Exact identity 2: Tile([S, H], {E, 1}) -> Reshape({E, -1, H}) preserves symbol S on dim[1].
+        // Exact identity 2: Tile([S, H], {E, 1}) -> Reshape({E, -1, H}) preserves symbol S on dim[1]
+        // when E > 0 and the trailing dimension H is unchanged.
         if (const auto reshape = ov::as_type_ptr<ov::op::v1::Reshape>(op)) {
             if (const auto tile = ov::as_type_ptr<ov::op::v0::Tile>(reshape->get_input_node_shared_ptr(0))) {
                 const auto repeats = ov::as_type_ptr<ov::op::v0::Constant>(tile->get_input_node_shared_ptr(1));
@@ -72,8 +74,13 @@ void propagate_symbolic_shapes(ov::Model& model) {
                     out_ps.rank().is_static() && out_ps.size() == 3) {
                     const auto rep = repeats->cast_vector<int64_t>();
                     const auto tgt = target->cast_vector<int64_t>();
-                    if (rep.size() == 2 && tgt.size() == 3 && rep[1] == 1 && tgt[0] == rep[0] && tgt[1] == -1 &&
-                        tile_in[0].has_symbol() && out_ps[1].is_dynamic()) {
+                    const bool same_trailing =
+                        (tile_in[1].is_static() && out_ps[2].is_static() &&
+                         tile_in[1].get_length() == out_ps[2].get_length()) ||
+                        (tile_in[1].has_symbol() && out_ps[2].has_symbol() &&
+                         ov::symbol::are_equal(tile_in[1].get_symbol(), out_ps[2].get_symbol()));
+                    if (rep.size() == 2 && tgt.size() == 3 && rep[0] > 0 && rep[1] == 1 && tgt[0] == rep[0] &&
+                        tgt[1] == -1 && same_trailing && tile_in[0].has_symbol() && out_ps[1].is_dynamic()) {
                         out_ps[1].set_symbol(tile_in[0].get_symbol());
                         reshape->set_output_type(0, reshape->get_output_element_type(0), out_ps);
                     }

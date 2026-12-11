@@ -272,7 +272,7 @@ size_t CacheController::get_available_memory() const {
     // Unaccounted memory (kernels, pools) is kept out the way the application did on one device.
     constexpr double used_memory_threshold = 1.1;
 
-    // Single KEY_VALUE group: preserve exact PR #38520 cluster-scaled formula bit-for-bit.
+    // Single KEY_VALUE group: cluster-scaled capacity so every rank fits the same block count.
     if (m_groups.size() == 1 && m_groups.front().info.kind == ov::CacheKind::KEY_VALUE) {
         const auto& kv = m_groups.front();
         size_t blocks = std::numeric_limits<size_t>::max();
@@ -284,7 +284,10 @@ size_t CacheController::get_available_memory() const {
             blocks = std::min<size_t>(blocks, free / kv.ranks[r].block_bytes);
             blocks = std::min<size_t>(blocks, memory.max_allocation / kv.ranks[r].max_tensor_block_bytes);
         }
-        return blocks * kv.info.block_size_in_bytes;
+        const size_t model_block_bytes = kv.info.block_size_in_bytes;
+        if (model_block_bytes > 0 && blocks > std::numeric_limits<size_t>::max() / model_block_bytes)
+            return std::numeric_limits<size_t>::max();
+        return blocks * model_block_bytes;
     }
 
     // Hybrid cache or LINEAR_ATTENTION_STATE present (ADR 0003):

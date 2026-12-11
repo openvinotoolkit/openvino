@@ -225,9 +225,9 @@ that depends on OpenVINO core and the collective ops only. It runs in three stag
    `rt_info`:
    `TPPagedAttentionBlock`, `TPStatefulSDPABlock` (both also for fused `qkv_proj` and **Gated Output
    Attention**), `TPTiled3GemmMoEBlock` (routed 3D batched `[E, I, H]` / `[E, H, I]` weights plus
-   optional co-sharded shared expert), `TPReplicatedLinearAttentionBlock` (tagging linear-attention
-   projections `ShardStrategy::REPLICATED`), `TPGatedMLPBlock`, `TPFusedGateUpMLPBlock`,
-   `TPDenseMLPBlock`, and `TPVocabParallelBlock`.
+   optional co-sharded shared expert), `TPGatedMLPBlock`, `TPFusedGateUpMLPBlock`,
+   `TPDenseMLPBlock`, `TPVocabParallelBlock`, and `TPReplicatedLinearAttentionBlock` (tagging
+   linear-attention projections `ShardStrategy::REPLICATED`).
    They look at the top-level graph only, as do the verifier and the rank passes: a block inside
    a `Loop` or `If` body runs whole on every rank.
    A projection gets a `tp_role` (column- or row-parallel, the collective after it, and that
