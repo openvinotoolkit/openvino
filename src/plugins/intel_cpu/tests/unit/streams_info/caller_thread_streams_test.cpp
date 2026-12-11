@@ -100,6 +100,8 @@ TEST_P(CallerThreadStreamsTests, StreamsInfoTable) {
     EXPECT_EQ(num_streams, config.streamExecutorConfig.get_streams());
     EXPECT_FALSE(config.streamExecutorConfig.get_cpu_pinning());
 
+#if !defined(__APPLE__) && !defined(__EMSCRIPTEN__)
+    // CPU reservation is a no-op on macOS and Emscripten (reserve_available_cpus() in system_conf.cpp).
     if (test_data.input_cpu_reservation) {
         // Each 1-thread stream reserves exactly one processor of its core type and NUMA node.
         auto expected = test_data.input_proc_type_table;
@@ -114,6 +116,7 @@ TEST_P(CallerThreadStreamsTests, StreamsInfoTable) {
         }
         EXPECT_EQ(expected, cpu._proc_type_table);
     }
+#endif
 }
 
 // Hybrid LATENCY + PCORE_ONLY + hyper-threading: the planner presets an ALL_PROC parent with MAIN / HT child rows.
