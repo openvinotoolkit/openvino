@@ -4,14 +4,16 @@
 
 #include <vector>
 
+#include "opencl_helper_instance.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/runtime/core.hpp"
+#include "openvino/runtime/intel_gpu/ocl/ocl.hpp"
 #include "test_utils.h"
 
 // A static remote input bound by the previous inference of a request is not prepared again. These cases must still read the
 // tensor the request is given: new contents of the same tensor, a tensor replaced by set_tensor, and two requests that share
-// one network and bind different tensors.
+// one network and bind different tensors. A tensor of another shape is checked before it is used.
 namespace {
 
 const ov::Shape shape{1, 16};
@@ -25,7 +27,7 @@ protected:
         auto a = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
         auto b = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
         auto add = std::make_shared<ov::op::v1::Add>(a, b);
-        auto model = std::make_shared<ov::Model>(ov::OutputVector{add}, ov::ParameterVector{a, b});
+        model = std::make_shared<ov::Model>(ov::OutputVector{add}, ov::ParameterVector{a, b});
         context = core.get_default_context("GPU");
         compiled_model = core.compile_model(model, context, ov::hint::inference_precision(ov::element::f32), ov::num_streams(1));
     }
@@ -52,6 +54,7 @@ protected:
     }
 
     ov::Core core;
+    std::shared_ptr<ov::Model> model;
     ov::RemoteContext context;
     ov::CompiledModel compiled_model;
 };
@@ -105,6 +108,33 @@ TEST_F(remote_input_binding, requests_sharing_network) {
         SCOPED_TRACE("round " + std::to_string(i));
         infer_and_check(first, 11.0f);
         infer_and_check(second, 12.0f);
+    }
+}
+
+// With the application's queue, start_async() enqueues the inference before the core checks the tensors. A smaller shape
+// keeps the buffer, and the inference must not run on the previous view of the tensor.
+TEST_F(remote_input_binding, smaller_shape_with_user_queue) {
+    OpenCL ocl(false);
+    ov::RemoteContext user_context = ov::intel_gpu::ocl::ClContext(core, ocl._queue.get());
+    auto request = core.compile_model(model, user_context, ov::hint::inference_precision(ov::element::f32)).create_infer_request();
+    auto a = user_context.create_tensor(ov::element::f32, shape);
+    auto b = user_context.create_tensor(ov::element::f32, shape);
+    auto out = user_context.create_tensor(ov::element::f32, shape);
+    fill(a, 1.0f);
+    fill(b, 10.0f);
+    request.set_input_tensor(0, a);
+    request.set_input_tensor(1, b);
+    request.set_output_tensor(0, out);
+    request.start_async();
+    request.wait();
+    fill(out, -1.0f);
+    a.set_shape({1, 8});
+    EXPECT_ANY_THROW(request.start_async());
+    ocl._queue.finish();
+    ov::Tensor host(ov::element::f32, shape);
+    out.copy_to(host);
+    for (size_t i = 0; i < host.get_size(); ++i) {
+        ASSERT_FLOAT_EQ(host.data<const float>()[i], -1.0f) << "index " << i;
     }
 }
 

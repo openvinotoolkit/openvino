@@ -465,6 +465,7 @@ void SyncInferRequest::enqueue() {
             auto network = m_graph->get_network();
             auto bound = m_bound_remote_inputs.find(port_idx);
             const bool already_bound = bound != m_bound_remote_inputs.end() && bound->second.user_tensor == user_tensor.ptr &&
+                                       user_tensor.ptr->get_shape() == port.get_shape() &&
                                        bound->second.user_tensor->get_original_memory() == bound->second.user_memory &&
                                        network->get_output_memory(internal_name) == bound->second.memory;
             if (!already_bound) {
