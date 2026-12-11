@@ -1122,10 +1122,6 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
             LOG_INFO("ShrinkSlidingWindowKVCache applied to prefill model (max_prompt_size="
                      << m_kvcache_desc.max_prompt_size << ", prefill_input_size=" << prefill_input_size
                      << ", window_size=" << m_swa_window_size << ")");
-            OPENVINO_ASSERT(!m_enable_prefix_caching,
-                            "NPUW_LLM_ENABLE_SWA_KV_CACHE_SHRINK and NPUW_LLM_ENABLE_PREFIX_CACHING cannot be enabled "
-                            "simultaneously: the prefix cache restores KV blocks at offsets sized against "
-                            "the full prompt capacity, which does not fit the window-shrunk SWA KV tensors.");
         }
     }
 

@@ -830,9 +830,23 @@ void ov::npuw::LLMInferRequest::bind_past_kv() {
 
         const auto& kvcache_in_port = m_kvcache_in_ports.at(input_name);
         const auto& kvcache_past_kv_in_tensor = m_kvcache_request->get_tensor(kvcache_in_port);
-        auto data = kvcache_past_kv_in_tensor->data();
-
         auto origTensor = m_prefill_request->get_tensor(prefill_in_port);
+
+        // The prefill tensor is re-created over the generate tensor's memory, so the generate
+        // buffer must be large enough to hold it. This does not hold for window-shrunk SWA past
+        // KV when the window is not a multiple of the KV alignment: the generate capacity
+        // (align(window + 1) - 1) is then one token smaller than the prefill capacity
+        // (align(window + chunk) - chunk). Keep such tensors unbound.
+        if (kvcache_past_kv_in_tensor->get_element_type() != origTensor->get_element_type() ||
+            kvcache_past_kv_in_tensor->get_byte_size() < origTensor->get_byte_size()) {
+            LOG_DEBUG("Skip binding prefill " << input_name << " to the generate past KV: generate buffer of "
+                                              << kvcache_past_kv_in_tensor->get_byte_size()
+                                              << " bytes can't hold the prefill tensor of "
+                                              << origTensor->get_byte_size() << " bytes");
+            continue;
+        }
+
+        auto data = kvcache_past_kv_in_tensor->data();
         auto new_tensor =
             ov::get_tensor_impl(ov::Tensor(origTensor->get_element_type(), origTensor->get_shape(), data));
         m_prefill_request->set_tensor(prefill_in_port, new_tensor);
@@ -1412,6 +1426,7 @@ void ov::npuw::LLMInferRequest::infer_chunked_prefill(ov::SoPtr<ov::ITensor> inp
 
     auto* prefix_caching_helper = get_prefix_caching_helper(position_ids);
     const bool enable_prefix_caching = prefix_caching_helper != nullptr;
+    NPUW_ASSERT(!enable_prefix_caching || m_continued_prefill_base == 0u);
     PrefixCacheRestorationContext cache_context;
     if (enable_prefix_caching) {
         // Prepare and restore prefix cache using helper

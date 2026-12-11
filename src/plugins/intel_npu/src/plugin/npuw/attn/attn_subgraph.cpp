@@ -58,6 +58,7 @@ struct RuntimeState {
     runtime::pyramid_attention::Selector::Ptr pyramid_selector;
     runtime::host_flash_attention::Selector::Ptr hfa_selector;
     ov::SoPtr<ov::ITensor> cached_attention_mask;
+    const ov::ITensor* cached_attention_mask_src = nullptr;
     std::optional<runtime::host_flash_attention::HFARuntimeContext> hfa_runtime_ctx;
     PyramidRequestSet pyramid_requests;
     HFARequestSet hfa_requests;
@@ -433,6 +434,7 @@ void prepare_dynamic(ov::npuw::v1::subgraphs::InferContext& ctx) {
     ensure_dynamic_selector(ctx, state);
     state.attention_selector->prepare(get_request(ctx).history_size());
     state.cached_attention_mask = {};
+    state.cached_attention_mask_src = nullptr;
 }
 
 void prepare_pyramid(ov::npuw::v1::subgraphs::InferContext& ctx) {
@@ -442,6 +444,7 @@ void prepare_pyramid(ov::npuw::v1::subgraphs::InferContext& ctx) {
     ensure_pyramid_requests(ctx, state);
     state.pyramid_selector->prepare(request.history_size());
     state.cached_attention_mask = {};
+    state.cached_attention_mask_src = nullptr;
 
     const auto pyramid_id = state.pyramid_selector->pyramid_id();
     request.set_active_subrequest(ctx.real_subgraph_idx, state.pyramid_requests.infer_requests.at(pyramid_id));
@@ -457,6 +460,7 @@ void prepare_hfa(ov::npuw::v1::subgraphs::InferContext& ctx) {
     ensure_hfa_requests(ctx, state);
     state.hfa_selector->prepare(request.history_size());
     state.cached_attention_mask = {};
+    state.cached_attention_mask_src = nullptr;
     if (state.hfa_runtime_ctx) {
         state.hfa_runtime_ctx->clear_mask_cache();
     }
@@ -836,7 +840,8 @@ ov::npuw::v1::subgraphs::RuntimeBehaviorFactory make_runtime_factory() {
                             return;
                         }
                         if (this_case == attention::Selector::Case::PREFILL) {
-                            if (state.cached_attention_mask) {
+                            if (state.cached_attention_mask &&
+                                state.cached_attention_mask_src == graph_mask._ptr.get()) {
                                 ctx.target_request->set_tensor(mask_iport, state.cached_attention_mask);
                                 return;
                             }
@@ -867,6 +872,7 @@ ov::npuw::v1::subgraphs::RuntimeBehaviorFactory make_runtime_factory() {
                                 past_src_view->copy_to(past_dst_view._ptr);
                             }
                             state.cached_attention_mask = dst;
+                            state.cached_attention_mask_src = graph_mask._ptr.get();
                             return;
                         }
                     }
@@ -906,7 +912,7 @@ ov::npuw::v1::subgraphs::RuntimeBehaviorFactory make_runtime_factory() {
                         }
 
                         const auto past_len = state.pyramid_selector->past_length();
-                        if (state.cached_attention_mask) {
+                        if (state.cached_attention_mask && state.cached_attention_mask_src == graph_mask._ptr.get()) {
                             ctx.target_request->set_tensor(mask_iport, state.cached_attention_mask);
                             return;
                         }
@@ -918,6 +924,7 @@ ov::npuw::v1::subgraphs::RuntimeBehaviorFactory make_runtime_factory() {
                             if (dst_shape == full_mask_shape) {
                                 ctx.target_request->set_tensor(mask_iport, graph_mask);
                                 state.cached_attention_mask = graph_mask;
+                                state.cached_attention_mask_src = graph_mask._ptr.get();
                                 return;
                             }
 
@@ -927,6 +934,7 @@ ov::npuw::v1::subgraphs::RuntimeBehaviorFactory make_runtime_factory() {
                                               present_len);
                             copy_mask_segment(0, 0, dst_present_offset);
                             state.cached_attention_mask = dst;
+                            state.cached_attention_mask_src = graph_mask._ptr.get();
                             return;
                         }
                         if (this_case == pyramid_attention::Selector::Case::PREFILL) {
@@ -944,6 +952,7 @@ ov::npuw::v1::subgraphs::RuntimeBehaviorFactory make_runtime_factory() {
                                 copy_mask_segment(0, 0, effective_past_len);
                             }
                             state.cached_attention_mask = dst;
+                            state.cached_attention_mask_src = graph_mask._ptr.get();
                             return;
                         }
                         OPENVINO_ASSERT(false, "Unsupported pyramid attention case");
@@ -1038,6 +1047,9 @@ ov::npuw::v1::subgraphs::RuntimeBehaviorFactory make_runtime_factory() {
                         auto present_key_tensor = hfa_input(sdpa_in.present_key, "present key");
                         auto attention_mask_tensor = hfa_input(sdpa_in.attention_mask, "attention mask");
                         auto present_value_tensor = hfa_input(sdpa_in.present_value, "present value");
+                        if (state.hfa_runtime_ctx.has_value() && attention_mask_tensor) {
+                            state.hfa_runtime_ctx->ensure_mask_cache_source(attention_mask_tensor);
+                        }
                         const uint32_t K_SEQ_DIM = static_cast<uint32_t>(sdpa_info._k_seq_dim);
                         OPENVINO_ASSERT(K_SEQ_DIM < present_key_tensor->get_shape().size(),
                                         "HFA: K sequence dimension is out of range for the present key tensor");
