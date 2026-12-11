@@ -365,7 +365,7 @@ bool fits_f16_rms(const ov::Output<ov::Node>& gamma) {
     return true;
 }
 
-// The pattern of L2NormToRMSLastAxis with extra predicates on gamma and Power(x, 2); removed lists the fused nodes.
+// The pattern of L2NormToRMSLastAxis with an extra predicate on Power(x, 2); removed lists the fused nodes.
 struct LastAxisPattern {
     std::shared_ptr<ov::Node> x;
     std::shared_ptr<ov::Node> eps;
@@ -378,12 +378,12 @@ struct LastAxisPattern {
 
 // Whether gamma scales the normalized x without broadcasting it to a larger shape. Checked after matching: Multiply is
 // commutative, so either of its inputs may be the matched Divide.
-bool keeps_x_shape(ov::pass::pattern::Matcher& m, const LastAxisPattern& p) {
+bool keeps_x_shape(ov::pass::pattern::Matcher& m, const LastAxisPattern& norm) {
     const auto& pm = m.get_pattern_value_map();
-    return pm.at(p.mul).get_partial_shape() == pm.at(p.div).get_partial_shape();
+    return pm.at(norm.mul).get_partial_shape() == pm.at(norm.div).get_partial_shape();
 }
 
-LastAxisPattern last_axis_pattern(size_t max_work_group_size, const Predicate& gamma_pred, const Predicate& power_pred) {
+LastAxisPattern last_axis_pattern(size_t max_work_group_size, const Predicate& power_pred) {
     using namespace ov::pass::pattern;
 
     // The GPU RMS kernel has bfyx and bfzyx implementations only, so rank <= 5; N goes into the rewritten gamma and eps,
@@ -423,23 +423,23 @@ LastAxisPattern last_axis_pattern(size_t max_work_group_size, const Predicate& g
         "converts_from_rms_type");
     const auto converts_between_rms_types = type_matches_any(rms_types) && converts_from_rms_type;
 
-    LastAxisPattern p;
-    p.x = any_input();
-    auto x_convert_m = optional<v0::Convert>({p.x}, converts_between_rms_types);
+    LastAxisPattern norm;
+    norm.x = any_input();
+    auto x_convert_m = optional<v0::Convert>({norm.x}, converts_between_rms_types);
     const Attributes numpy{{"auto_broadcast", "numpy"}};
     // "N" binds the normalized dimension, so gamma can be matched against it.
     auto power_m = wrap_type<v1::Power>({x_convert_m, wrap_type<v0::Constant>(value_matches("2"))}, shape_matches("..., N") && power_pred, numpy);
     auto sum_m =
         wrap_type<v1::ReduceSum>({power_m, wrap_type<v0::Constant>()}, consumers_count(1) && reduces_single_axis(-1) && fits_rms_kernel, {{"keep_dims", true}});
-    p.eps = wrap_type<v0::Constant>(is_uniform_constant(false));
-    auto add_eps_m = wrap_type<v1::Add>({sum_m, p.eps}, consumers_count(1), numpy);
+    norm.eps = wrap_type<v0::Constant>(is_uniform_constant(false));
+    auto add_eps_m = wrap_type<v1::Add>({sum_m, norm.eps}, consumers_count(1), numpy);
     auto sqrt_m = wrap_type<v0::Sqrt>({add_eps_m}, consumers_count(1));
-    p.div = wrap_type<v1::Divide>({x_convert_m, sqrt_m}, consumers_count(1), numpy);
-    p.gamma = any_input(has_static_shape() && shape_matches("..., N") && is_last_axis_vector && gamma_pred);
-    p.mul = wrap_type<v1::Multiply>({p.div, p.gamma}, numpy);
-    p.root = optional<v0::Convert>({p.mul}, converts_sole_consumer && converts_between_rms_types);
-    p.removed = {x_convert_m, power_m, sum_m, add_eps_m, sqrt_m, p.div, p.mul, p.root};
-    return p;
+    norm.div = wrap_type<v1::Divide>({x_convert_m, sqrt_m}, consumers_count(1), numpy);
+    norm.gamma = any_input(has_static_shape() && shape_matches("..., N") && is_last_axis_vector);
+    norm.mul = wrap_type<v1::Multiply>({norm.div, norm.gamma}, numpy);
+    norm.root = optional<v0::Convert>({norm.mul}, converts_sole_consumer && converts_between_rms_types);
+    norm.removed = {x_convert_m, power_m, sum_m, add_eps_m, sqrt_m, norm.div, norm.mul, norm.root};
+    return norm;
 }
 
 // 1 / sqrt(N) for the norm matched by last_axis_pattern.
@@ -450,14 +450,14 @@ std::shared_ptr<v0::Constant> inv_sqrt_n(ov::pass::pattern::Matcher& m, const ov
 
 // Replaces the norm matched by last_axis_pattern with RMS(x, scaled_gamma, eps / N), scaled_gamma = gamma / sqrt(N):
 // x / sqrt(sum + eps) * gamma == x / sqrt(mean + eps / N) * (gamma / sqrt(N)).
-std::shared_ptr<ov::Node> fuse_last_axis(ov::pass::pattern::Matcher& m, const LastAxisPattern& p, const ov::Output<ov::Node>& scaled_gamma) {
+std::shared_ptr<ov::Node> fuse_last_axis(ov::pass::pattern::Matcher& m, const LastAxisPattern& norm, const ov::Output<ov::Node>& scaled_gamma) {
     const auto& pm = m.get_pattern_value_map();
     const auto root = m.get_match_root();
     float eps = 0.F;
-    OPENVINO_ASSERT(ov::op::util::get_single_value(ov::as_type_ptr<v0::Constant>(pm.at(p.eps).get_node_shared_ptr()), eps),
+    OPENVINO_ASSERT(ov::op::util::get_single_value(ov::as_type_ptr<v0::Constant>(pm.at(norm.eps).get_node_shared_ptr()), eps),
                     "L2NormToRMSLastAxis: eps is expected to be a uniform Constant");
     const auto n = static_cast<float>(m.get_symbols().at("N").i());
-    auto rms = std::make_shared<ov::op::internal::RMS>(pm.at(p.x), scaled_gamma, eps / n, root->get_output_element_type(0));
+    auto rms = std::make_shared<ov::op::internal::RMS>(pm.at(norm.x), scaled_gamma, eps / n, root->get_output_element_type(0));
 
     rms->set_friendly_name(root->get_friendly_name());
     ov::copy_runtime_info(m.get_matched_nodes(), {scaled_gamma.get_node_shared_ptr(), rms});
@@ -466,14 +466,14 @@ std::shared_ptr<ov::Node> fuse_last_axis(ov::pass::pattern::Matcher& m, const La
 }
 
 // fuse_last_axis with a compile-time gamma: gamma / sqrt(N) is folded in f32 and converted back to gamma's type.
-std::shared_ptr<ov::Node> fuse_last_axis_constant_gamma(ov::pass::pattern::Matcher& m, const LastAxisPattern& p) {
-    const auto gamma = ov::util::get_constant_from_source(m.get_pattern_value_map().at(p.gamma));
+std::shared_ptr<ov::Node> fuse_last_axis_constant_gamma(ov::pass::pattern::Matcher& m, const LastAxisPattern& norm) {
+    const auto gamma = ov::util::get_constant_from_source(m.get_pattern_value_map().at(norm.gamma));
     const auto scaled = gamma ? scale_gamma_f32(gamma) : nullptr;
     OPENVINO_ASSERT(scaled, "L2NormToRMS: gamma is expected to be known at compile time");
-    return fuse_last_axis(m, p, ov::op::util::make_try_fold<v0::Convert>(scaled, gamma->get_element_type()));
+    return fuse_last_axis(m, norm, ov::op::util::make_try_fold<v0::Convert>(scaled, gamma->get_element_type()));
 }
 
-// rt_info key set by L2NormToRMSLastAxisBeforeConvertPrecision, read and erased by DisableFP16CompForL2NormRMS.
+// rt_info key set by L2NormToRMSLastAxis, read and erased by DisableFP16CompForL2NormRMS.
 constexpr const char* fused_l2_norm_key = "fused_l2_norm_f16_candidate";
 
 bool is_projection_output(const ov::Output<ov::Node>& x) {
@@ -483,46 +483,37 @@ bool is_projection_output(const ov::Output<ov::Node>& x) {
 
 }  // namespace
 
-L2NormToRMSLastAxis::L2NormToRMSLastAxis(size_t max_work_group_size) {
-    const auto p = last_axis_pattern(max_work_group_size, Predicate(), Predicate());
+L2NormToRMSLastAxis::L2NormToRMSLastAxis(size_t max_work_group_size, const ov::element::Type& inference_precision) {
+    // With f16 inference an f32 -> f16 ConvertPrecision follows. Then another consumer of x^2 would keep Power alive,
+    // and no FP32 mark on the RMS could reach it.
+    const bool f16_inference = inference_precision == ov::element::f16;
+    const auto norm = last_axis_pattern(max_work_group_size, f16_inference ? ov::pass::pattern::consumers_count(1) : Predicate());
 
     ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](ov::pass::pattern::Matcher& m) {
-        if (transformation_callback(m.get_match_root()) || !keeps_x_shape(m, p)) {
-            return false;
-        }
-        const auto& gamma = m.get_pattern_value_map().at(p.gamma);
-        fuse_last_axis(m, p, ov::op::util::make_try_fold<v1::Multiply>(gamma, inv_sqrt_n(m, gamma.get_element_type())));
-        return true;
-    };
-
-    auto m = std::make_shared<ov::pass::pattern::Matcher>(p.root, "L2NormToRMSLastAxis");
-    register_matcher(m, callback);
-}
-
-L2NormToRMSLastAxisBeforeConvertPrecision::L2NormToRMSLastAxisBeforeConvertPrecision(size_t max_work_group_size) {
-    // Another consumer of x^2 would keep Power alive, and no FP32 mark on the RMS could reach it.
-    const auto p = last_axis_pattern(max_work_group_size, Predicate(), ov::pass::pattern::consumers_count(1));
-
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](ov::pass::pattern::Matcher& m) {
-        if (transformation_callback(m.get_match_root()) || !keeps_x_shape(m, p)) {
+        if (transformation_callback(m.get_match_root()) || !keeps_x_shape(m, norm)) {
             return false;
         }
         const auto& pm = m.get_pattern_value_map();
-        const bool removes_kept_node = std::any_of(p.removed.begin(), p.removed.end(), [&pm](const std::shared_ptr<ov::Node>& node) {
+        if (!f16_inference) {
+            const auto& gamma = pm.at(norm.gamma);
+            fuse_last_axis(m, norm, ov::op::util::make_try_fold<v1::Multiply>(gamma, inv_sqrt_n(m, gamma.get_element_type())));
+            return true;
+        }
+        const bool removes_kept_node = std::any_of(norm.removed.begin(), norm.removed.end(), [&pm](const std::shared_ptr<ov::Node>& node) {
             const auto it = pm.find(node);
             return it != pm.end() && is_kept_in_fp32(it->second.get_node());
         });
         // fits_f16_rms is false for a gamma computed at run time, so that RMS stays in FP32.
-        const auto& gamma = pm.at(p.gamma);
+        const auto& gamma = pm.at(norm.gamma);
         const bool f16_candidate = !removes_kept_node && fits_f16_rms(gamma);
         const auto rms = ov::util::get_constant_from_source(gamma)
-                             ? fuse_last_axis_constant_gamma(m, p)
-                             : fuse_last_axis(m, p, std::make_shared<v1::Multiply>(gamma, inv_sqrt_n(m, gamma.get_element_type())));
+                             ? fuse_last_axis_constant_gamma(m, norm)
+                             : fuse_last_axis(m, norm, std::make_shared<v1::Multiply>(gamma, inv_sqrt_n(m, gamma.get_element_type())));
         rms->get_rt_info()[fused_l2_norm_key] = f16_candidate;
         return true;
     };
 
-    auto m = std::make_shared<ov::pass::pattern::Matcher>(p.root, "L2NormToRMSLastAxisBeforeConvertPrecision");
+    auto m = std::make_shared<ov::pass::pattern::Matcher>(norm.root, "L2NormToRMSLastAxis");
     register_matcher(m, callback);
 }
 

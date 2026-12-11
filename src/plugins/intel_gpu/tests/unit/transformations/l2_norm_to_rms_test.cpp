@@ -257,6 +257,24 @@ TEST_F(L2NormToRMSTest, LastAxis) {
     }
 }
 
+// Without f16 inference precision no FP32 mark is needed, so x^2 may feed other ops too; Power stays for them.
+TEST_F(L2NormToRMSTest, LastAxisSharedPower) {
+    {
+        auto x = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{1, -1, hidden});
+        auto gamma = std::make_shared<v0::Parameter>(ov::element::f32, ov::Shape{hidden});
+        const auto norm = l2_norm(x, gamma);
+        const auto power = norm->get_input_node_ptr(0)->get_input_node_ptr(1)->get_input_node_ptr(0)->get_input_node_ptr(0)->get_input_node_shared_ptr(0);
+        ASSERT_TRUE(ov::is_type<v1::Power>(power));
+        model = std::make_shared<ov::Model>(ov::OutputVector{norm, power}, ov::ParameterVector{x, gamma});
+    }
+    {
+        auto x = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{1, -1, hidden});
+        auto gamma = std::make_shared<v0::Parameter>(ov::element::f32, ov::Shape{hidden});
+        auto power = std::make_shared<v1::Power>(x, v0::Constant::create(ov::element::f32, {}, {2.f}));
+        model_ref = std::make_shared<ov::Model>(ov::OutputVector{last_axis_rms(x, gamma, ov::element::f32), power}, ov::ParameterVector{x, gamma});
+    }
+}
+
 TEST_F(L2NormToRMSTest, LastAxisGammaFirst) {
     {
         auto x = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{1, -1, hidden});
@@ -925,7 +943,7 @@ std::shared_ptr<ov::Node> decomposed_norm(const ov::Output<ov::Node>& x, const s
     return l2_norm(x, gamma, -1, true, eps);
 }
 
-// The RMS that L2NormToRMSBeforeConvertPrecision builds and DisableFP16CompForL2NormRMS marks: gamma / sqrt(N) folded
+// The RMS that L2NormToRMS builds and DisableFP16CompForL2NormRMS marks: gamma / sqrt(N) folded
 // in f32, marked to stay in FP32.
 std::shared_ptr<ov::Node> rms_kept_in_fp32(const ov::Output<ov::Node>& x, const std::shared_ptr<ov::Node>& gamma, float eps) {
     auto rms = last_axis_rms(x, gamma, ov::element::f32, eps);
@@ -933,7 +951,7 @@ std::shared_ptr<ov::Node> rms_kept_in_fp32(const ov::Output<ov::Node>& x, const 
     return rms;
 }
 
-// Norms that the early pass fuses and marks to stay in FP32: not the norm of a projection output that is safe in f16.
+// Norms that L2NormToRMS fuses and marks to stay in FP32: not the norm of a projection output that is safe in f16.
 std::vector<KeptInFP32Case> kept_in_fp32_early() {
     return {
         // gamma computed at run time (a model input): its values cannot be checked against f16, so even the norm of a
@@ -1090,7 +1108,7 @@ std::vector<KeptInFP32Case> kept_in_fp32_early() {
     };
 }
 
-// Norms that the early pass leaves to the L2NormToRMS run after ConvertPrecision.
+// Norms that L2NormToRMS leaves decomposed.
 std::vector<ModelCase> not_fused_early() {
     return {
         // x^2 is also a model output: it would stay without the FP32 mark, and could overflow in f16
@@ -1177,12 +1195,12 @@ public:
     }
 };
 
-// L2NormToRMSBeforeConvertPrecision and DisableFP16CompForL2NormRMS; each RMS must carry the FP32 mark exactly when its reference does.
+// L2NormToRMS and DisableFP16CompForL2NormRMS; each RMS must carry the FP32 mark exactly when its reference does.
 class L2NormToRMSEarlyTest : public L2NormToRMSValuesTest {
 protected:
     void SetUp() override {
         TransformationTestsF::SetUp();
-        manager.register_pass<L2NormToRMSBeforeConvertPrecision>(1024, ov::element::f16);
+        manager.register_pass<L2NormToRMS>(1024, ov::element::f16);
         manager.register_pass<DisableFP16CompForL2NormRMS>();
     }
 
@@ -1204,14 +1222,14 @@ protected:
     }
 };
 
-// The early passes followed by KeepDequantizationPrecision and an f32 -> f16 ConvertPrecision, as in the GPU pipeline
+// L2NormToRMS and DisableFP16CompForL2NormRMS followed by KeepDequantizationPrecision and an f32 -> f16 ConvertPrecision, as in the GPU pipeline
 // but also converting model inputs and outputs (the fixture checks Result tensor names). The references are after
 // ConvertPrecision, so element types show the FP32 marks.
 class L2NormToRMSPipeline : public L2NormToRMSValuesTest {
 protected:
     void SetUp() override {
         TransformationTestsF::SetUp();
-        manager.register_pass<L2NormToRMSBeforeConvertPrecision>(1024, ov::element::f16);
+        manager.register_pass<L2NormToRMS>(1024, ov::element::f16);
         manager.register_pass<DisableFP16CompForL2NormRMS>();
         manager.register_pass<ov::pass::KeepDequantizationPrecision>(ov::element::TypeVector{ov::element::i32, ov::element::u32, ov::element::u16}, true);
         manager.register_pass<ov::pass::ConvertPrecision>(ov::element::f32, ov::element::f16, type_to_fuse_map{}, true, true);

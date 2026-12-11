@@ -1283,14 +1283,11 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         // Fuses L2 norms and keeps the last-axis RMS in FP32 as MarkDivWithEps keeps the decomposed norm, except q/k
         // norms, which run in f16. After FoldRMSTransposes (rebuilds an RMS without the mark) and the Gemma3 marker
         // (would also mark an RMSFusion RMS feeding the residual of a fused L2 norm).
-        // Not with MLIR (its RMS accumulates in the input type) or activations scaling (MulShareTransformation moves the
-        // RMS input to a scaled sibling without checking the sign of the scale).
-        if (infer_precision == ov::element::f16 && !config.get_enable_mlir() && !fp16_activation_scaling_enabled) {
-            manager.register_pass<ov::intel_gpu::L2NormToRMSBeforeConvertPrecision>(device_info.max_work_group_size, infer_precision);
-            manager.register_pass<ov::intel_gpu::DisableFP16CompForL2NormRMS>();
-        } else if (infer_precision != ov::element::f16) {
-            // No conversion to f16, so no FP32 marks are needed.
+        // With f16 inference, not with MLIR (its RMS accumulates in the input type) or activations scaling
+        // (MulShareTransformation moves the RMS input to a scaled sibling without checking the sign of the scale).
+        if (infer_precision != ov::element::f16 || (!config.get_enable_mlir() && !fp16_activation_scaling_enabled)) {
             manager.register_pass<ov::intel_gpu::L2NormToRMS>(device_info.max_work_group_size, infer_precision);
+            manager.register_pass<ov::intel_gpu::DisableFP16CompForL2NormRMS>();
         }
         const bool keep_precision_sensitive_in_fp32_1 = true;
         const bool convert_input_output_precision = false;

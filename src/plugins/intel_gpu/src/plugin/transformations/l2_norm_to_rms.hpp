@@ -42,31 +42,20 @@ namespace ov::intel_gpu {
  *  - N / 8 <= max_work_group_size, the limit RMSFusion applies on GPU (one work group per row);
  *  - gamma has a static shape {..., 1, N} with no more dims than x, so it scales the normalized axis only;
  *  - eps is a uniform Constant within the finite f32 range and every binary eltwise op uses numpy auto_broadcast.
+ * With f16 inference precision (before an f32 -> f16 ConvertPrecision):
+ *  - x^2 must have no other consumer (an FP32 mark on the RMS could not reach a Power that stays);
+ *  - a compile-time gamma / sqrt(N) is folded in f32; a gamma computed at run time is scaled by a Multiply;
+ *  - the RMS gets an rt_info entry for DisableFP16CompForL2NormRMS: whether no removed node was marked to stay in FP32
+ *    and the original gamma fits an f16 RMS (false for a gamma computed at run time).
  */
 class L2NormToRMSLastAxis : public ov::pass::MatcherPass {
 public:
     OPENVINO_MATCHER_PASS_RTTI("L2NormToRMSLastAxis");
-    explicit L2NormToRMSLastAxis(size_t max_work_group_size);
+    explicit L2NormToRMSLastAxis(size_t max_work_group_size, const ov::element::Type& inference_precision = ov::element::dynamic);
 };
 
 /**
- * @brief Fuses a last-axis L2 normalization as L2NormToRMSLastAxis does, before ConvertPrecision.
- * DisableFP16CompForL2NormRMS, registered after it, decides which of these RMS stay in FP32.
- *
- * Applied when the L2NormToRMSLastAxis conditions hold and x^2 has no other consumer (an FP32 mark on the RMS could
- * not reach a Power that stays). A compile-time gamma / sqrt(N) is folded in f32; a gamma computed at run time is
- * scaled by a Multiply, and its RMS always stays in FP32.
- * The RMS gets an rt_info entry for DisableFP16CompForL2NormRMS: whether no removed node was marked to stay in FP32
- * and the original gamma fits an f16 RMS.
- */
-class L2NormToRMSLastAxisBeforeConvertPrecision : public ov::pass::MatcherPass {
-public:
-    OPENVINO_MATCHER_PASS_RTTI("L2NormToRMSLastAxisBeforeConvertPrecision");
-    explicit L2NormToRMSLastAxisBeforeConvertPrecision(size_t max_work_group_size);
-};
-
-/**
- * @brief Marks the RMS fused by L2NormToRMSLastAxisBeforeConvertPrecision to stay in FP32, as
+ * @brief Marks the RMS fused by L2NormToRMSLastAxis with f16 inference precision to stay in FP32, as
  * DisableFP16CompForGemma3RMSPattern does, except the norm of a q/k projection, which runs in f16.
  *
  * ConvertPrecision propagates the mark from the RMS through the same ops as the mark that MarkDivWithEps puts on the
@@ -147,26 +136,14 @@ public:
 /**
  * @brief Runs L2NormToRMSLastAxis and L2NormToRMSChannelAxis bottom-up: both patterns end in optional nodes, and
  * backward traversal reaches the outermost of them first, so the longest chain is fused.
+ * Registered before an f32 -> f16 ConvertPrecision, followed by DisableFP16CompForL2NormRMS. Channel-axis RMS stay
+ * unmarked: the norms fused there are not kept in FP32 by MarkDivWithEps.
  */
 class L2NormToRMS : public ov::pass::BackwardGraphRewrite {
 public:
     OPENVINO_GRAPH_REWRITE_RTTI("L2NormToRMS");
     explicit L2NormToRMS(size_t max_work_group_size, const ov::element::Type& inference_precision = ov::element::dynamic) {
-        add_matcher<L2NormToRMSLastAxis>(max_work_group_size);
-        add_matcher<L2NormToRMSChannelAxis>(inference_precision);
-    }
-};
-
-/**
- * @brief Runs L2NormToRMSLastAxisBeforeConvertPrecision and L2NormToRMSChannelAxis bottom-up, as L2NormToRMS does.
- * Registered before an f32 -> f16 ConvertPrecision, followed by DisableFP16CompForL2NormRMS. Channel-axis RMS stay
- * unmarked: the norms fused there are not kept in FP32 by MarkDivWithEps.
- */
-class L2NormToRMSBeforeConvertPrecision : public ov::pass::BackwardGraphRewrite {
-public:
-    OPENVINO_GRAPH_REWRITE_RTTI("L2NormToRMSBeforeConvertPrecision");
-    L2NormToRMSBeforeConvertPrecision(size_t max_work_group_size, const ov::element::Type& inference_precision) {
-        add_matcher<L2NormToRMSLastAxisBeforeConvertPrecision>(max_work_group_size);
+        add_matcher<L2NormToRMSLastAxis>(max_work_group_size, inference_precision);
         add_matcher<L2NormToRMSChannelAxis>(inference_precision);
     }
 };
