@@ -9,6 +9,7 @@
 #include "openvino/op/parameter.hpp"
 #include "openvino/runtime/core.hpp"
 #include "openvino/runtime/intel_gpu/ocl/ocl.hpp"
+#include "openvino/runtime/intel_gpu/properties.hpp"
 #include "test_utils.h"
 
 // A static remote input bound by the previous inference of a request is not prepared again. These cases must still read the
@@ -109,6 +110,35 @@ TEST_F(remote_input_binding, requests_sharing_network) {
         infer_and_check(first, 11.0f);
         infer_and_check(second, 12.0f);
     }
+}
+
+// A request does not keep a buffer its tensor gave up: the tensor is reallocated after the shared network bound the other
+// request's tensor, so the old buffer must be released as for a tensor no request has seen.
+TEST_F(remote_input_binding, reallocated_buffer_released) {
+    auto first = compiled_model.create_infer_request();
+    auto second = compiled_model.create_infer_request();
+    auto a = make_input(1.0f);
+    auto b = make_input(10.0f);
+    first.set_input_tensor(0, a);
+    first.set_input_tensor(1, b);
+    second.set_input_tensor(0, make_input(2.0f));
+    second.set_input_tensor(1, b);
+    infer_and_check(first, 11.0f);
+    infer_and_check(second, 12.0f);
+    const auto used_bytes = [&] {
+        uint64_t total = 0;
+        for (const auto& stat : core.get_property("GPU", ov::intel_gpu::memory_statistics)) {
+            total += stat.second;
+        }
+        return total;
+    };
+    auto unbound = make_input(0.0f);
+    const auto before_unbound = used_bytes();
+    unbound.set_shape({1, 64});
+    const auto unbound_delta = used_bytes() - before_unbound;
+    const auto before = used_bytes();
+    a.set_shape({1, 64});
+    EXPECT_EQ(used_bytes() - before, unbound_delta);
 }
 
 // With the application's queue, start_async() enqueues the inference before the core checks the tensors. A smaller shape
