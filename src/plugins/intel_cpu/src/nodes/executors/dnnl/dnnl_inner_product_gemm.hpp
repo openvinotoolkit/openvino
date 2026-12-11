@@ -181,7 +181,7 @@ GemvInnerProduct prepare_gemv_inner_product(const MemoryArgs& memory,
 // accept on x64. Used by the nodes, supports_inner_product() and the executors' type mappings.
 inline ov::element::TypeVector supported_compressed_weights_types() {
     using ov::element::Type_t;
-    return {Type_t::u8, Type_t::i8, Type_t::u4, Type_t::i4, Type_t::u3};
+    return {Type_t::u8, Type_t::i8, Type_t::u4, Type_t::i4, Type_t::u2, Type_t::u3};
 }
 
 // @todo enable for bf16 as well
