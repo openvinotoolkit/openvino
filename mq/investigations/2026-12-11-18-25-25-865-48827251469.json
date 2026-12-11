@@ -1,0 +1,54 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-11-18-25-25-865-48827251469",
+  "timestamp": "2026-12-11T18:25:25Z",
+  "run_id": "48827251469",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48827251469",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "40597",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40597",
+  "author": "CuriousPanCake",
+  "category": "Dependencies",
+  "title": "PyTorch LLM tests fail: cannot import Tokenicer from tokenicer",
+  "signature": "importerror cannot import name tokenicer from tokenicer via gptqmodel models base|Dependencies",
+  "signature_hash": "75587efe606be392",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "PyTorch Models tests / PyTorch Models tests",
+      "conclusion": "failure",
+      "symptom": "PyTorch LLM Model Tests step: 4 of 7 test_llm.py precommit cases (opt_gptq and llama_awq; convert and export) fail at 'from tokenicer import Tokenicer'; 4 failed, 3 passed, 31 deselected"
+    },
+    {
+      "name": "iGPU Tests (unit) / GPU",
+      "conclusion": "failure",
+      "symptom": "Download OpenVINO artifacts (tests) failed after 5 retries with blob storage 403 after a 30s chunk timeout (secondary, transient); Upload Test Results then found no files"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Aggregate status job exits 1 because a required upstream job failed"
+    }
+  ],
+  "key_errors": [
+    "E   File \"/venv/lib/python3.11/site-packages/gptqmodel/models/base.py\", line 21, in <module>: from tokenicer import Tokenicer",
+    "E   ImportError: cannot import name 'Tokenicer' from 'tokenicer' (/venv/lib/python3.11/site-packages/tokenicer/__init__.py)",
+    "Collecting tokenicer>=0.0.12 (from gptqmodel==6.0.3->-r /__w/openvino/openvino/install/tests/model_hub_tests/pytorch/envs/llm.txt (line 34))",
+    "Created wheel for tokenicer: filename=tokenicer-0.1.2-py3-none-any.whl",
+    "FAILED install/tests/model_hub_tests/pytorch/test_llm.py::TestLLMModel::test_export_model_precommit[CPU-opt_gptq-optimum-intel-internal-testing/opt-125m-gptq-4bit] - multiprocessing.context.ProcessError",
+    "============ 4 failed, 3 passed, 31 deselected in 82.87s (0:01:22) ============",
+    "##[error]Unexpected HTTP response from blob storage: 403 Server failed to authenticate the request. Make sure the value of Authorization header is formed correctly including the signature.",
+    "##[error]Artifact download failed after 5 retries."
+  ],
+  "root_cause": "tests/model_hub_tests/pytorch/envs/llm.txt (line 34) hard-pins gptqmodel==6.0.3, which declares tokenicer>=0.0.12 with no upper bound. pip resolved tokenicer 0.1.2 in attempt 1 of this run (Created wheel for tokenicer: filename=tokenicer-0.1.2). gptqmodel 6.0.3 executes 'from tokenicer import Tokenicer' in gptqmodel/models/base.py line 21, and tokenicer 0.1.2 does not export that name, so importing gptqmodel fails. The failure propagates through transformers GPTQ quantizer and optimum, so every GPTQ/AWQ precommit case fails at import time while non-quantized cases pass. PR 40597 changes only src/frontends/pytorch, src/bindings/python and tests/layer_tests and touches no test-environment file, so this is environment dependency resolution, not a defect in the PR. The iGPU failure is a separate transient blob-storage 403 (matching pattern 8c601606d23367b1) and does not explain the PyTorch failure.",
+  "reproduction_steps": "From the repo root with Python 3.11: python3 -m pip install -r tests/model_hub_tests/pytorch/envs/llm.txt, then python3 -c \"from tokenicer import Tokenicer\" (expected to fail with tokenicer 0.1.2) and python3 -c \"from gptqmodel.models import GPTQModel\" (expected ImportError on Tokenicer).",
+  "recommended_actions": [
+    "Pin tokenicer explicitly in tests/model_hub_tests/pytorch/envs/llm.txt to a release that exports Tokenicer and works with gptqmodel==6.0.3. The exact compatible version was not verified in this investigation; confirm with python3 -c \"from tokenicer import Tokenicer\" after install.",
+    "Alternatively pin gptqmodel to a release whose models/base.py matches the resolved tokenicer, following the hard-pin rules documented in llm.txt, and re-validate the opt_gptq and llama_awq precommit cases in test_llm.py.",
+    "Add an import smoke check (python3 -c \"from gptqmodel.models import GPTQModel\") after the LLM dependency install step so a broken resolution fails at install time with a clear message.",
+    "Do not re-run or re-queue: the failure is deterministic and recurs until llm.txt changes. Not transient, so no automatic remediation was requested.",
+    "Secondary, no action needed: the iGPU blob-storage 403 is transient; its rerun string is already present in .github/scripts/workflow_rerun/errors_to_look_for.json."
+  ],
+  "prevention_strategies": "Hard-pin transitive dependencies that gptqmodel imports directly (tokenicer), as already done for gptqmodel, transformers, kernels, tqdm and pyarrow in llm.txt, and add an import smoke test for gptqmodel to the install step so pip cannot silently resolve a release that lacks the symbol.",
+  "historical_context": "Pattern 75587efe606be392 (first seen 2026-12-11T13:56:51Z). Earlier occurrences today: runs 48782484631, 48787831105, 48788457055, 48799301652, 48800904095, 48812213812, 48813207049 and 48828657904 (investigated at 18:05:30Z). This run (48827251469, PR 40597) is the 9th occurrence today, exceeding the 3-in-12-hours escalation threshold. Pattern 8c601606d23367b1 (blob storage 403) now has count 2; its earlier occurrence was run 35887391845 on 2026-09-23."
+}
