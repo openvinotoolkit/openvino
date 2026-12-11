@@ -277,6 +277,24 @@ ov::Any DecoderFlatBuffer::get_attribute(const std::string& name) const {
             return {};
         }
         return static_cast<int32_t>(opts->decomposition_subgraph_index());
+    } else if ((name == "comparison_direction" || name == "compare_type") && m_type == "STABLEHLO_COMPARE") {
+        const auto opts = m_node_def->builtin_options_2_as<tflite::StablehloCompareOptions>();
+        FRONT_END_GENERAL_CHECK(opts != nullptr, "StablehloCompareOptions not found for STABLEHLO_COMPARE op");
+        // Return the StableHLO spelling without the schema prefix, e.g. "LT" or "FLOAT_TOTAL_ORDER".
+        // EnumName* returns an empty string for values outside the schema enum.
+        const bool is_direction = name == "comparison_direction";
+        const std::string prefix = is_direction ? "STABLEHLO_COMPARISON_DIRECTION_" : "STABLEHLO_COMPARISON_TYPE_";
+        const std::string full = is_direction
+                                     ? tflite::EnumNameStablehloComparisonDirection(opts->comparison_direction())
+                                     : tflite::EnumNameStablehloComparisonType(opts->compare_type());
+        FRONT_END_GENERAL_CHECK(full.rfind(prefix, 0) == 0,
+                                "Unsupported ",
+                                name,
+                                " value ",
+                                is_direction ? static_cast<uint32_t>(opts->comparison_direction())
+                                             : static_cast<uint32_t>(opts->compare_type()),
+                                " in STABLEHLO_COMPARE op");
+        return full.substr(prefix.size());
     } else if (name == "strides" && m_type == "CONV_2D") {
         return std::vector<int64_t>{1,
                                     this->get_attribute(&tflite::Conv2DOptions::stride_h),
