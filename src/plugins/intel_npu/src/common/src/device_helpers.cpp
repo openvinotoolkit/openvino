@@ -61,8 +61,8 @@ std::string utils::getCompilationPlatform(const ov::SoPtr<IEngineBackend>& engin
     return ov::intel_npu::Platform::standardize(utils::getPlatformByDeviceName(availableDevicesNames.at(0)));
 }
 
-std::shared_ptr<IDevice> utils::getDeviceById(const ov::SoPtr<IEngineBackend>& engineBackend,
-                                              const std::string& deviceId) {
+std::shared_ptr<IEngineDevice> utils::getDeviceById(const ov::SoPtr<IEngineBackend>& engineBackend,
+                                                    const std::string& deviceId) {
     if (engineBackend == nullptr) {
         return nullptr;
     }
