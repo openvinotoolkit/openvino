@@ -23,5 +23,19 @@ public:
     static bool need_reset_output_memory(const std::shared_ptr<primitive_inst>& inst) {
         return inst->need_reset_output_memory();
     }
+    static void update_weights(const std::shared_ptr<primitive_inst>& inst) {
+        inst->update_weights();
+    }
+    static void cache_original_weights(const std::shared_ptr<primitive_inst>& inst) {
+        const auto weights_idx = inst->get_node().get_primitive()->input.size();
+        const auto original_weights = inst->dep_memory_ptr(weights_idx);
+        inst->_reordered_weights_cache.add(original_weights->get_layout(), original_weights);
+    }
+    static void cache_weights(const std::shared_ptr<primitive_inst>& inst, const memory::ptr& weights) {
+        inst->_reordered_weights_cache.add(weights->get_layout(), weights);
+    }
+    static memory::ptr get_cached_weights(const std::shared_ptr<primitive_inst>& inst, const layout& weights_layout) {
+        return inst->_reordered_weights_cache.get(weights_layout);
+    }
 };
 }  // namespace cldnn

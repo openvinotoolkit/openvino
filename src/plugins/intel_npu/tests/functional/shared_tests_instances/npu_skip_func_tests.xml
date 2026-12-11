@@ -318,25 +318,14 @@ Example:
         </filters>
     </skip_config>
 
-    <!-- C#185847 -->
     <skip_config>
-        <message>Write only (WO) properties will return empty ov::Any objects</message>
-        <filters>
-            <filter>.*OVClassCompiledModelPropertiesTests.canCompileModelWithPropertiesAndCheckGetProperty.*CACHE_ENCRYPTION_CALLBACKS.*</filter>
-            <filter>.*OVPropertiesTests.canSetPropertyAndCheckGetProperty.*CACHE_ENCRYPTION_CALLBACKS.*</filter>
-            <filter>.*OVPropertiesDefaultSupportedTests.CanSetDefaultValueBackToPlugin.*</filter>
-            <filter>.*OVClassCompiledModelGetConfigTest.GetConfigNoThrow.*</filter>
-            <filter>.*OVSpecificDeviceGetConfigTest.GetConfigSpecificDeviceNoThrow.*</filter>
-        </filters>
-    </skip_config>
-
-    <skip_config>
-        <message>UD12 driver does not support CACHE_ENCRYPTION_CALLBACKS on MTL</message>
+        <message>PV driver does not support CACHE_ENCRYPTION_CALLBACKS on MTL</message>
         <enable_rules>
             <device>3720</device>
-            <driver_release>RELEASE</driver_release>
+            <driver_release>PV</driver_release>
         </enable_rules>
         <filters>
+            <filter>.*OVClassCompiledModelPropertiesTests.canCompileModelWithPropertiesAndCheckGetProperty.*CACHE_ENCRYPTION_CALLBACKS.*</filter>
             <filter>.*OVClassCompiledModelPropertiesTests.CanUseCache.*CACHE_ENCRYPTION_CALLBACKS.*</filter>
             <filter>.*OVClassCompileModelWithCorrectPropertiesTest.*CACHE_ENCRYPTION_CALLBACKS.*</filter>
             <filter>.*OVClassCompiledModelGetPropertyTest.*CACHE_ENCRYPTION_CALLBACKS.*</filter>
@@ -387,6 +376,20 @@ Example:
         </filters>
     </skip_config>
 
+    <skip_config>
+        <message>HostCompile_Interpreter compilation mode is not supported on NPU3720</message>
+        <enable_rules>
+            <device>3720</device>
+        </enable_rules>
+        <filters>
+            <filter>.*InferWithHostCompileTests.*</filter>
+            <filter>.*InferWithDefaultHostCompileTests.*</filter>
+            <filter>.*InferWithHostCompileUnboundedTests.*</filter>
+            <filter>.*InferWithHostCompileMultithreadTests.*</filter>
+            <filter>.*NPUVMRuntimeCAPITest.*</filter>
+        </filters>
+    </skip_config>
+
     <!-- E#218923 -->
     <skip_config>
         <message>The tests crash when compiling MaxPool model on NPU4000 and NPU5010</message>
@@ -399,29 +402,6 @@ Example:
         </filters>
     </skip_config>
 
-    <!-- C#191823 -->
-    <skip_config>
-        <message>HostCompile cannot compile the dynamic Add model because AdjustScaleShiftForDWConv requires static Reshape shapes.</message>
-        <enable_rules>
-            <device>4000</device>
-            <device>5010</device>
-        </enable_rules>
-        <filters>
-            <filter>.*DynamicBatchingTests.DynamicCheckMultipleBatchingRun0.*NPU_BATCH_MODE_PLUGIN.*</filter>
-            <filter>.*DynamicBatchingTests.DynamicCheckMultipleBatchingRunsSeq.*NPU_BATCH_MODE_PLUGIN.*</filter>
-            <filter>.*DynamicBatchedTensorsRunTests.DynamicSetInputRemoteTensorsMultipleInfer.*NPU_BATCH_MODE_PLUGIN.*</filter>
-            <filter>.*DynamicBatchedTensorsRunTests.DynamicSetInputRemoteTensorsDynamicBatchInflation.*NPU_BATCH_MODE_PLUGIN.*</filter>
-            <filter>.*DynamicBatchedTensorsRunTests.DynamicSetInputRemoteTensorsDynamicBatchDeflation.*NPU_BATCH_MODE_PLUGIN.*</filter>
-            <filter>.*DynamicBatchedTensorsRunTests.SetInputRemoteSingleBatchedTensorSingleInfer.*NPU_BATCH_MODE_PLUGIN.*</filter>
-            <filter>.*DynamicBatchedTensorsRunTests.SetInputRemoteSingleBatchedTensorSingleInferWithExportImport.*NPU_BATCH_MODE_PLUGIN.*</filter>
-            <filter>.*DynamicBatchedTensorsRunTests.SetInputRemoteSingleBatchedTensorDynamicBatchInflation.*NPU_BATCH_MODE_PLUGIN.*</filter>
-            <filter>.*DynamicBatchedTensorsRunTests.SetInputRemoteSingleBatchedTensorDynamicBatchInflationWithExportImport.*NPU_BATCH_MODE_PLUGIN.*</filter>
-            <filter>.*DynamicBatchedTensorsRunTests.SetInputRemoteSingleBatchedTensorDynamicBatchDeflation.*NPU_BATCH_MODE_PLUGIN.*</filter>
-            <filter>.*DynamicBatchedTensorsRunTests.DynamicSetInputDifferentTensorsMultipleInfer.*NPU_BATCH_MODE_PLUGIN.*</filter>
-            <filter>.*RoiTensorsTestsRun.RunStridedTensorWithDynamicBoundedBatching.*</filter>
-        </filters>
-    </skip_config>
-
     <skip_config>
         <message>HostCompile cannot compile the dynamic MaxPool model because ConvertBatchedLayerTo1N requires static AffineReshape shapes.</message>
         <enable_rules>
@@ -430,6 +410,46 @@ Example:
         </enable_rules>
         <filters>
             <filter>.*InferWithDefaultHostCompileTests.CompileDynamicModelWithNoHostCompileMode.*model=MaxPool_NCHW_DynBatch.*</filter>
+        </filters>
+    </skip_config>
+
+    <!-- E#243678 -->
+    <skip_config>
+        <message>The prebuilt NPU compiler cannot compile an attention model with unbounded dimensions in HostCompile_Interpreter mode. Remove once the compiler pinned in download_compiler_libs.cmake supports it.</message>
+        <filters>
+            <filter>.*InferWithHostCompileUnboundedTests.*</filter>
+        </filters>
+    </skip_config>
+
+    <!-- C#199570  -->
+    <skip_config>
+        <message>Tests with abnomally large durations, covered by the remaining HostCompile tests</message>
+        <filters>
+            <filter>.*InferWithHostCompileMultithreadTests.MT_PerThreadCompileCreateInfer.*</filter>
+            <filter>.*InferWithHostCompileMultithreadTests.MT_CrossRequestOutputMismatchIsRejected.*</filter>
+            <filter>.*InferWithHostCompileMultithreadTests.MT_MultiCompiledModelsMultiRequestsMultiInfer.*</filter>
+            <filter>.*InferWithHostCompileMultithreadTests.MT_SingleCompileParallelZeroInputOutputTensorInfer.*</filter>
+            <filter>.*InferWithHostCompileTests.CompileAndImportAndInfer.*</filter>
+            <filter>.*InferWithHostCompileTests.CompileAndInferWithDecreasedSize.*</filter>
+            <filter>.*InferWithHostCompileTests.CompileAndInferWithZeroTensor.*</filter>
+            <filter>.*InferWithHostCompileTests.SharedCommonQueue_BasicInferAndReuse.*</filter>
+            <filter>.*InferWithHostCompileTests.CompileTimeConfig_ModelPriority.*</filter>
+            <filter>.*InferWithHostCompileTests.CompileTimeConfig_WorkloadType.*</filter>
+            <filter>.*InferWithHostCompileTests.CompileTimeConfig_Turbo_.*</filter>
+            <filter>.*InferWithHostCompileTests.SetProperty_ModelPriority_SingleCompiledModel.*</filter>
+            <filter>.*InferWithHostCompileTests.SetProperty_WorkloadType_SingleCompiledModel.*</filter>
+            <filter>.*InferWithHostCompileTests.SetProperty_Priority_BetweenTwoRequests.*</filter>
+        </filters>
+    </skip_config>
+
+    <!-- E#239359 -->
+    <skip_config>
+        <message>Command list destroyed in an unnexpected way, according to Driver</message>
+        <filters>
+            <filter>.*ZeroGraphTest.DontDestroyZeroGraph.*</filter>
+            <filter>.*ZeroWrappersTests.DontDestroyZeroCommand.*</filter>
+            <filter>.*ZeroWrappersTests.DontDestroyZeroFence.*</filter>
+            <filter>.*ZeroWrappersTests.DontDestroyZeroEvent.*</filter>
         </filters>
     </skip_config>
 
