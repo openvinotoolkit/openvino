@@ -6294,6 +6294,7 @@ struct sdpa_transposed_v_test_params {
     bool is_causal;
     bool int4kv = false;
     bool per_channel = false;
+    int kv_heads = 0;  // 0: num_heads
 };
 
 struct sdpa_transposed_v_test : public ::testing::TestWithParam<sdpa_transposed_v_test_params> {
@@ -6330,22 +6331,23 @@ struct sdpa_transposed_v_test : public ::testing::TestWithParam<sdpa_transposed_
         const auto head_size = p.head_size;
         const auto seq_q = p.seq_q;
         const auto seq_kv = p.seq_kv;
+        const auto kv_heads = p.kv_heads != 0 ? p.kv_heads : num_heads;
 
         const layout q_layout({batch, num_heads, seq_q, head_size}, data_types::f16, format::bfyx);
-        const layout k_layout({batch, num_heads, seq_kv, head_size}, data_types::f16, format::bfyx);
-        const layout v_layout({batch, num_heads, seq_kv, head_size}, data_types::f16, format::bfyx);
+        const layout k_layout({batch, kv_heads, seq_kv, head_size}, data_types::f16, format::bfyx);
+        const layout v_layout({batch, kv_heads, seq_kv, head_size}, data_types::f16, format::bfyx);
         // Physical [B, H, D, S] storage for input_v_transpose_order {0, 1, 3, 2}.
-        const layout v_transposed_layout({batch, num_heads, head_size, seq_kv}, data_types::f16, format::bfyx);
+        const layout v_transposed_layout({batch, kv_heads, head_size, seq_kv}, data_types::f16, format::bfyx);
         // Dynamic V head size makes sdpa_ref the only candidate.
-        const layout v_ref_layout(ov::PartialShape{batch, num_heads, seq_kv, -1}, data_types::f16, format::bfyx);
-        const layout v_transposed_ref_layout(ov::PartialShape{batch, num_heads, -1, seq_kv}, data_types::f16, format::bfyx);
+        const layout v_ref_layout(ov::PartialShape{batch, kv_heads, seq_kv, -1}, data_types::f16, format::bfyx);
+        const layout v_transposed_ref_layout(ov::PartialShape{batch, kv_heads, -1, seq_kv}, data_types::f16, format::bfyx);
 
         const auto q_data = rg.generate_random_1d<ov::float16>(q_layout.count(), -1.0f, 1.0f);
         const auto k_data = rg.generate_random_1d<ov::float16>(k_layout.count(), -1.0f, 1.0f);
         const auto v_data = rg.generate_random_1d<ov::float16>(v_layout.count(), -1.0f, 1.0f);
 
         std::vector<ov::float16> v_transposed_data(v_layout.count());
-        for (int bh = 0; bh < batch * num_heads; ++bh) {
+        for (int bh = 0; bh < batch * kv_heads; ++bh) {
             for (int s = 0; s < seq_kv; ++s) {
                 for (int d = 0; d < head_size; ++d) {
                     const size_t plain_idx = (static_cast<size_t>(bh) * seq_kv + s) * head_size + d;
@@ -6446,7 +6448,10 @@ INSTANTIATE_TEST_SUITE_P(smoke_sdpa_transposed_v,
                                            sdpa_transposed_v_test_params{64, 8, 1, 519, 1, false},
                                            sdpa_transposed_v_test_params{128, 4, 64, 256, 2, true},
                                            sdpa_transposed_v_test_params{128, 4, 64, 256, 2, false},
-                                           sdpa_transposed_v_test_params{128, 4, 64, 259, 1, false}),
+                                           sdpa_transposed_v_test_params{128, 4, 64, 259, 1, false},
+                                           // GQA decode; one KV head gives key partitions on every GPU.
+                                           sdpa_transposed_v_test_params{128, 40, 1, 3000, 1, true, false, false, 10},
+                                           sdpa_transposed_v_test_params{128, 8, 1, 2048, 1, true, false, false, 1}),
                          [](const testing::TestParamInfo<sdpa_transposed_v_test_params>& info) {
                              return "h" + std::to_string(info.param.head_size) + "_n" + std::to_string(info.param.num_heads) + "_sq" +
                                     std::to_string(info.param.seq_q) + "_sk" + std::to_string(info.param.seq_kv) + "_b" + std::to_string(info.param.batch) +
