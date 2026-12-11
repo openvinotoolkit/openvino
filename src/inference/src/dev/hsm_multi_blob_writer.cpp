@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <ios>
 #include <utility>
 
 #include "openvino/core/except.hpp"
@@ -31,7 +32,7 @@ MultiBlobWriter::MultiBlobWriter(Destination destination) noexcept
       m_buffer_used{0},
       m_writer{},
       m_writer_start{0},
-      m_blob_start{} {}
+      m_discard_target{} {}
 
 std::optional<MultiBlobWriter> MultiBlobWriter::open(std::ostream& stream) {
     if (!stream || stream.tellp() == std::streampos(-1)) {
@@ -67,23 +68,29 @@ std::optional<size_t> MultiBlobWriter::start_blob() {
     } else {
         const auto buffer = std::get<std::span<std::byte>>(m_destination);
         const auto start = ov::util::align_size_up_overflow(m_buffer_used, alignment);
-        OPENVINO_ASSERT(start && *start <= buffer.size(), "HSM multi-blob writer: no room left in the buffer");
+        if (!start || *start > buffer.size()) {
+            return std::nullopt;  // no room left
+        }
         std::ranges::fill(buffer.subspan(m_buffer_used, *start - m_buffer_used), std::byte{0});
         m_buffer_used = *start;
         return *start;
     }
 }
 
-void MultiBlobWriter::rollback(size_t start) noexcept {
+// Zero-fills what was written from `start` up to `end` (for a stream: its current position if not given), never
+// beyond the destination's end, then moves the write position back to `start`.
+void MultiBlobWriter::rollback(size_t start, std::optional<size_t> end) noexcept {
     try {
         if (auto* stream = std::get_if<std::ostream*>(&m_destination)) {
             auto& out = **stream;
             out.clear();  // the blob failed, possibly the stream itself; zero-filling may still succeed
+            const auto written_end = end ? static_cast<std::streamoff>(*end) : std::streamoff(out.tellp());
             out.seekp(0, std::ios::end);
             // the end may lie before `start`, e.g. after a failed padding write or a seek past the end
-            if (const auto end = std::streamoff(out.tellp()); end > static_cast<std::streamoff>(start)) {
+            if (const auto zero_end = std::min(written_end, std::streamoff(out.tellp()));
+                zero_end > static_cast<std::streamoff>(start)) {
                 out.seekp(to_streampos(start));
-                for (auto left = static_cast<size_t>(end) - start; left > 0 && out;) {
+                for (auto left = static_cast<size_t>(zero_end) - start; left > 0 && out;) {
                     const auto chunk = std::min(left, zeros.size());
                     out.write(zeros.data(), static_cast<std::streamsize>(chunk));
                     left -= chunk;
@@ -91,7 +98,9 @@ void MultiBlobWriter::rollback(size_t start) noexcept {
             }
             out.seekp(to_streampos(start));
         } else {
-            std::ranges::fill(std::get<std::span<std::byte>>(m_destination).subspan(start), std::byte{0});
+            const auto buffer = std::get<std::span<std::byte>>(m_destination);
+            const auto zero_end = std::clamp(end.value_or(buffer.size()), start, buffer.size());
+            std::ranges::fill(buffer.subspan(start, zero_end - start), std::byte{0});
             m_buffer_used = start;
         }
     } catch (...) {
@@ -99,28 +108,43 @@ void MultiBlobWriter::rollback(size_t start) noexcept {
     }
 }
 
-DeferredWriter& MultiBlobWriter::writer() {
+DeferredWriter* MultiBlobWriter::writer() {
     if (!m_writer) {
-        const auto start = start_blob();
-        OPENVINO_ASSERT(start, "HSM multi-blob writer: can't start a shared-context blob");
-        m_writer_start = *start;
-        m_blob_start.reset();
-        if (auto* stream = std::get_if<std::ostream*>(&m_destination)) {
-            m_writer = DeferredWriter::open(**stream);
-        } else {
-            const auto rest = std::get<std::span<std::byte>>(m_destination).subspan(m_writer_start);
-            m_writer = DeferredWriter::open(rest.data(), rest.size());
+        if (const auto start = start_blob()) {
+            m_writer_start = *start;
+            m_discard_target.reset();
+            if (auto* stream = std::get_if<std::ostream*>(&m_destination)) {
+                m_writer = DeferredWriter::open(**stream);
+            } else {
+                const auto rest = std::get<std::span<std::byte>>(m_destination).subspan(m_writer_start);
+                m_writer = DeferredWriter::open(rest.data(), rest.size());
+            }
         }
-        OPENVINO_ASSERT(m_writer, "HSM multi-blob writer: can't start a shared-context blob");
     }
-    return *m_writer;
+    return m_writer ? &*m_writer : nullptr;
+}
+
+template <class AddSection>
+bool MultiBlobWriter::add_to_writer(DeviceId device, SectionTagReserved tag, AddSection&& add) {
+    if (!is_shared_context_section(device, tag)) {
+        return false;
+    }
+    const auto was_open = m_writer.has_value();
+    auto* current = writer();
+    const auto added = current != nullptr && add(*current);
+    if (!added && !was_open) {
+        m_writer.reset();  // a rejected first section must not leave an empty shared-context blob open
+    }
+    return added;
 }
 
 bool MultiBlobWriter::add_section(DeviceId device,
                                   SectionTagReserved tag,
                                   ov::util::MemoryView payload,
                                   SectionAlignment align) {
-    return is_shared_context_section(device, tag) && writer().add_section(device, tag, payload, align);
+    return add_to_writer(device, tag, [&](DeferredWriter& current) {
+        return current.add_section(device, tag, payload, align);
+    });
 }
 
 bool MultiBlobWriter::add_section(DeviceId device,
@@ -128,14 +152,18 @@ bool MultiBlobWriter::add_section(DeviceId device,
                                   size_t size,
                                   SectionEncoderPtr encoder,
                                   SectionAlignment align) {
-    return is_shared_context_section(device, tag) && writer().add_section(device, tag, size, std::move(encoder), align);
+    return add_to_writer(device, tag, [&](DeferredWriter& current) {
+        return current.add_section(device, tag, size, std::move(encoder), align);
+    });
 }
 
 bool MultiBlobWriter::add_section(DeviceId device,
                                   SectionTagReserved tag,
                                   SectionEncoderPtr encoder,
                                   SectionAlignment align) {
-    return is_shared_context_section(device, tag) && writer().add_section(device, tag, std::move(encoder), align);
+    return add_to_writer(device, tag, [&](DeferredWriter& current) {
+        return current.add_section(device, tag, std::move(encoder), align);
+    });
 }
 
 std::error_code MultiBlobWriter::finalize() {
@@ -143,8 +171,10 @@ std::error_code MultiBlobWriter::finalize() {
         return {};
     }
     std::error_code result;
+    size_t written = 0;  // how far the blob's writer got, counted from the blob's start
     try {
         result = m_writer->finalize();
+        written = m_writer->written_size();
         m_writer.reset();
         if (!result) {
             // DeferredWriter always writes a model blob's magic; this one is a shared context.
@@ -167,12 +197,15 @@ std::error_code MultiBlobWriter::finalize() {
             }
         }
     } catch (...) {
-        m_writer.reset();
-        rollback(m_writer_start);
+        if (m_writer) {
+            written = m_writer->written_size();
+            m_writer.reset();
+        }
+        rollback(m_writer_start, m_writer_start + written);
         throw;
     }
     if (result) {
-        rollback(m_writer_start);
+        rollback(m_writer_start, m_writer_start + written);
     }
     return result;
 }
@@ -181,8 +214,10 @@ std::ostream& MultiBlobWriter::begin_model_blob() {
     OPENVINO_ASSERT(!m_writer, "HSM multi-blob writer: finalize() the shared-context blob first");
     auto* stream = std::get_if<std::ostream*>(&m_destination);
     OPENVINO_ASSERT(stream, "HSM multi-blob writer: opened on a buffer, use reserve_model_blob()");
-    m_blob_start.reset();  // a failed hand-out must not leave the previous blob as the discard() target
-    m_blob_start = start_blob();
+    m_discard_target.reset();  // a failed hand-out must not leave the previous blob as the discard() target
+    if (const auto start = start_blob()) {
+        m_discard_target = DiscardTarget{*start, std::nullopt};
+    }
     return **stream;
 }
 
@@ -190,20 +225,21 @@ std::span<std::byte> MultiBlobWriter::reserve_model_blob(size_t size) {
     OPENVINO_ASSERT(!m_writer, "HSM multi-blob writer: finalize() the shared-context blob first");
     auto* buffer = std::get_if<std::span<std::byte>>(&m_destination);
     OPENVINO_ASSERT(buffer, "HSM multi-blob writer: opened on a stream, use begin_model_blob()");
-    m_blob_start.reset();  // a failed hand-out must not leave the previous blob as the discard() target
-    const auto start = *start_blob();
-    OPENVINO_ASSERT(size <= buffer->size() - start,
+    m_discard_target.reset();  // a failed hand-out must not leave the previous blob as the discard() target
+    const auto start = start_blob();
+    OPENVINO_ASSERT(start, "HSM multi-blob writer: no room left in the buffer");
+    OPENVINO_ASSERT(size <= buffer->size() - *start,
                     "HSM multi-blob writer: a blob of ",
                     size,
                     " bytes doesn't fit the rest of the buffer");
-    m_buffer_used = start + size;
-    m_blob_start = start;
-    return buffer->subspan(start, size);
+    m_buffer_used = *start + size;
+    m_discard_target = DiscardTarget{*start, *start + size};
+    return buffer->subspan(*start, size);
 }
 
 void MultiBlobWriter::discard() {
-    if (const auto start = std::exchange(m_blob_start, std::nullopt)) {
-        rollback(*start);
+    if (const auto target = std::exchange(m_discard_target, std::nullopt)) {
+        rollback(target->start, target->end);
     }
 }
 

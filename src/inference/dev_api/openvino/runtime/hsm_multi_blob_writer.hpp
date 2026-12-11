@@ -50,7 +50,13 @@ public:
     MultiBlobWriter(MultiBlobWriter&&) noexcept = default;
     MultiBlobWriter& operator=(MultiBlobWriter&&) noexcept = default;
 
-    /// Adds a section to the open shared-context blob, starting a new one if none is open.
+    /**
+     * @brief Adds a section to the open shared-context blob, starting a new one if none is open.
+     * @return false if the blob can't be started (no room left, a failed stream) or the section is rejected; a
+     * rejected first section leaves no blob open. See also IWriter::add_section().
+     * @throw std::ios_base::failure (or what the stream's buffer throws) if the stream has exceptions enabled and
+     * fails while the blob is started.
+     */
     bool add_section(DeviceId device,
                      SectionTagReserved tag,
                      ov::util::MemoryView payload,
@@ -67,9 +73,9 @@ public:
 
     /**
      * @brief Writes and closes the open shared-context blob; does nothing if none is open.
-     * If writing fails (an error or an exception), the blob is rolled back: its bytes are zero-filled and the write
-     * position moves back to its start, so the next blob takes its place. A stream's error state is cleared first;
-     * if zero-filling fails too, the stream is left failed.
+     * If writing fails (an error or an exception), the blob is rolled back: the bytes written for it are zero-filled
+     * and the write position moves back to its start, so the next blob takes its place. A stream's error state is
+     * cleared first; if zero-filling fails too, the stream is left failed.
      * @return See DeferredWriter::finalize().
      */
     std::error_code finalize() override;
@@ -93,8 +99,10 @@ public:
 
     /**
      * @brief Rolls back the model blob started by the last #begin_model_blob() / #reserve_model_blob() - call it when
-     * writing that blob failed. Its bytes are zero-filled and the next blob starts in its place. Does nothing if no
-     * such blob is pending (nothing handed out yet, already discarded, or a shared-context blob started since).
+     * writing that blob failed. Only what was written for the blob is zero-filled, and the next blob starts in its
+     * place. For a buffer that is the reserved part; for a stream, up to its current position, so don't seek back
+     * before calling. Does nothing if no such blob is pending (nothing handed out yet, already discarded, or a
+     * shared-context blob started since).
      * @note A stream's error state is cleared first; if zero-filling fails too, the stream is left failed.
      */
     void discard();
@@ -102,18 +110,25 @@ public:
 private:
     using Destination = std::variant<std::ostream*, std::span<std::byte>>;
 
+    struct DiscardTarget {
+        size_t start;
+        std::optional<size_t> end;  // end of what was written: known for a buffer, for a stream see discard()
+    };
+
     explicit MultiBlobWriter(Destination destination) noexcept;
 
     static bool is_shared_context_section(DeviceId device, SectionTagReserved tag) noexcept;
     std::optional<size_t> start_blob();
-    void rollback(size_t start) noexcept;
-    DeferredWriter& writer();
+    void rollback(size_t start, std::optional<size_t> end) noexcept;
+    DeferredWriter* writer();
+    template <class AddSection>
+    bool add_to_writer(DeviceId device, SectionTagReserved tag, AddSection&& add);
 
-    Destination m_destination;               // borrowed
-    size_t m_buffer_used;                    // bytes of the buffer used so far
-    std::optional<DeferredWriter> m_writer;  // writes the open shared-context blob; one per blob
-    size_t m_writer_start;                   // where that blob starts: stream position or buffer offset
-    std::optional<size_t> m_blob_start;      // start of the last handed-out model blob, for discard()
+    Destination m_destination;                      // borrowed
+    size_t m_buffer_used;                           // bytes of the buffer used so far
+    std::optional<DeferredWriter> m_writer;         // writes the open shared-context blob; one per blob
+    size_t m_writer_start;                          // where that blob starts: stream position or buffer offset
+    std::optional<DiscardTarget> m_discard_target;  // the last handed-out model blob, for discard()
 };
 
 }  // namespace v1

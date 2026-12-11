@@ -278,6 +278,50 @@ TEST(HsmMultiBlobWriterTest, reserve_model_blob_that_does_not_fit_throws) {
     EXPECT_THROW(writer.reserve_model_blob(5), ov::Exception);
 }
 
+TEST(HsmMultiBlobWriterTest, rejected_first_section_leaves_no_shared_context_blob_open) {
+    std::stringstream stream;
+    auto writer = open_writer(stream);
+    const auto inline_tag = hsm::SectionTag::make_device_tag(/*local_id=*/2, /*is_inline=*/true);
+    const std::string too_big_for_inline(1000, 'x');
+    EXPECT_FALSE(writer.add_section(hsm::any_device_id, inline_tag, view_of(too_big_for_inline)));
+
+    EXPECT_NO_THROW(writer.begin_model_blob());
+    EXPECT_EQ(writer.finalize(), std::error_code{});
+    EXPECT_TRUE(stream.str().empty());
+}
+
+TEST(HsmMultiBlobWriterTest, add_section_on_a_full_buffer_returns_false) {
+    std::vector<std::byte> buffer(alignment);
+    auto writer = open_writer(buffer);
+    writer.reserve_model_blob(alignment);
+    const std::string payload = "context";
+    bool added = true;
+    EXPECT_NO_THROW(added = writer.add_section(hsm::any_device_id, context_tag, view_of(payload)));
+    EXPECT_FALSE(added);
+    EXPECT_EQ(writer.finalize(), std::error_code{});
+}
+
+TEST(HsmMultiBlobWriterTest, add_section_on_a_stream_that_fails_while_padding_returns_false) {
+    FileStreamBuf buf{10};  // no room for the padding up to the next blob
+    std::ostream stream(&buf);
+    write(stream, "PREFIX");
+    auto writer = open_writer(stream);
+    const std::string payload = "context";
+    bool added = true;
+    EXPECT_NO_THROW(added = writer.add_section(hsm::any_device_id, context_tag, view_of(payload)));
+    EXPECT_FALSE(added);
+}
+
+TEST(HsmMultiBlobWriterTest, add_section_on_a_stream_throwing_while_padding_lets_the_exception_through) {
+    FileStreamBuf buf{10};
+    std::ostream stream(&buf);
+    write(stream, "PREFIX");
+    auto writer = open_writer(stream);
+    stream.exceptions(std::ios::badbit);
+    const std::string payload = "context";
+    EXPECT_THROW(writer.add_section(hsm::any_device_id, context_tag, view_of(payload)), std::ios_base::failure);
+}
+
 TEST(HsmMultiBlobWriterTest, discard_after_a_reserve_that_does_not_fit_keeps_the_previous_blob) {
     std::vector<std::byte> buffer(alignment + 4);
     auto writer = open_writer(buffer);
@@ -387,9 +431,25 @@ TEST(HsmMultiBlobWriterTest, shared_context_blob_that_does_not_fit_the_buffer_is
     const std::string payload(buffer.size(), 'c');
     ASSERT_TRUE(writer.add_section(hsm::any_device_id, context_tag, view_of(payload)));
     EXPECT_EQ(writer.finalize(), hsm::WriteErrc::write_failed);
-    EXPECT_TRUE(all_zero(buffer));
+    constexpr auto written = sizeof(hsm::Header);  // the payload didn't fit, only the header was written
+    EXPECT_TRUE(all_zero(std::span<const std::byte>{buffer}.first(written)));
+    EXPECT_EQ(buffer[written], std::byte{0xAB});
 
     EXPECT_EQ(writer.reserve_model_blob(4).data(), buffer.data());
+}
+
+TEST(HsmMultiBlobWriterTest, shared_context_blob_failing_in_a_stream_zeroes_only_what_it_wrote) {
+    std::stringstream stream;
+    write(stream, std::string(3 * alignment, 'T'));  // existing content after the blob's place
+    stream.seekp(0);
+    auto writer = open_writer(stream);
+    ASSERT_TRUE(writer.add_section(hsm::any_device_id, context_tag, 100, std::make_shared<ThrowingEncoder>()));
+    EXPECT_THROW(writer.finalize(), ov::Exception);
+
+    constexpr auto written = sizeof(hsm::Header) + 7;  // the header and the encoder's "partial"
+    const auto bytes = stream.str();
+    EXPECT_TRUE(all_zero(bytes.substr(0, written)));
+    EXPECT_EQ(bytes.substr(written), std::string(3 * alignment - written, 'T'));
 }
 
 TEST(HsmMultiBlobWriterTest, shared_context_blob_in_an_append_mode_stream_fails) {
@@ -419,9 +479,24 @@ TEST(HsmMultiBlobWriterTest, discarded_model_blob_in_a_buffer_is_replaced_by_the
     auto writer = open_writer(buffer);
     std::ranges::fill(writer.reserve_model_blob(5), std::byte{'x'});
     writer.discard();
-    EXPECT_TRUE(all_zero(buffer));
+    EXPECT_TRUE(all_zero(std::span<const std::byte>{buffer}.first(5)));
+    EXPECT_EQ(buffer[5], std::byte{0xAB});  // beyond the reserved part
 
     EXPECT_EQ(writer.reserve_model_blob(6).data(), buffer.data());
+}
+
+TEST(HsmMultiBlobWriterTest, discarded_model_blob_in_a_stream_zeroes_only_what_was_written) {
+    std::stringstream stream;
+    write(stream, std::string(3 * alignment, 'T'));  // existing content after the blob
+    stream.seekp(0);
+    auto writer = open_writer(stream);
+    write(writer.begin_model_blob(), std::string(100, 'x'));
+    writer.discard();
+
+    const auto bytes = stream.str();
+    EXPECT_TRUE(all_zero(bytes.substr(0, 100)));
+    EXPECT_EQ(bytes.substr(100), std::string(3 * alignment - 100, 'T'));
+    EXPECT_EQ(stream.tellp(), std::streampos(0));
 }
 
 TEST(HsmMultiBlobWriterTest, discard_does_not_touch_a_finished_shared_context_blob) {
