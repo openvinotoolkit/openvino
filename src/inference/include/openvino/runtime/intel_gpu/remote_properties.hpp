@@ -137,8 +137,11 @@ enum class SharedMemType {
                              //!< DMA-BUF fd on Linux) imported by the plugin into a cl_mem
     CPU_VA = 8,              //!< Shared mmap-backed/aligned allocated host pointer mapped by plugin
     MMAPED_FILE = 9,         //!< Memory-mapped file buffer read and wrapped by the plugin
-    SYCL_BUFFER = 10,        //!< SYCL buffer blob allocated by plugin. mem_handle holds a pointer to the
-                             //!< plugin-owned sycl::buffer<std::byte, 1> object, not an OpenCL cl_mem
+    SYCL_BUFFER = 10,        //!< SYCL buffer blob (SYCL runtime only). mem_handle holds a pointer to a
+                             //!< sycl::buffer<std::byte, 1> object, not an OpenCL cl_mem. A buffer of another type
+                             //!< can be passed after sycl::buffer::reinterpret<std::byte, 1>(). A shared buffer must be
+                             //!< at least as large as the tensor. The plugin keeps its own copy of the buffer object,
+                             //!< so a reported mem_handle points to that copy, not to the user's object
 };
 
 /**

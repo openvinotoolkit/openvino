@@ -228,11 +228,24 @@ ov::SoPtr<ov::IRemoteTensor> RemoteContextImpl::create_tensor(const ov::element:
         cldnn::shared_handle mem = nullptr;
 
         if (ov::intel_gpu::SharedMemType::OCL_BUFFER == mem_type) {
+#ifdef OV_GPU_WITH_SYCL_RT
+            // The SYCL engine takes a shared buffer handle as a sycl::buffer*, so a cl_mem must not reach it.
+            OPENVINO_THROW_NOT_IMPLEMENTED("[GPU] OCL_BUFFER is not supported on the SYCL runtime. Use SYCL_BUFFER instead");
+#endif
             tensor_type = TensorType::BT_BUF_SHARED;
             mem = extract_object(params, ov::intel_gpu::mem_handle);
         } else if (ov::intel_gpu::SharedMemType::USM_USER_BUFFER == mem_type) {
             tensor_type = TensorType::BT_USM_SHARED;
             mem = extract_object(params, ov::intel_gpu::mem_handle);
+        } else if (ov::intel_gpu::SharedMemType::SYCL_BUFFER == mem_type) {
+#ifdef OV_GPU_WITH_SYCL_RT
+            // mem_handle holds a sycl::buffer<std::byte, 1>*, which the SYCL engine shares like a buffer handle.
+            tensor_type = TensorType::BT_BUF_SHARED;
+            mem = extract_object(params, ov::intel_gpu::mem_handle);
+#else
+            // Other runtimes would take the handle for their own buffer type, so a SYCL buffer must not reach them.
+            OPENVINO_THROW("[GPU] SYCL_BUFFER can be shared only with the SYCL runtime");
+#endif
         } else if (ov::intel_gpu::SharedMemType::CPU_VA == mem_type) {
             tensor_type = TensorType::BT_CPU_VA;
             mem = extract_object(params, ov::intel_gpu::cpu_va);

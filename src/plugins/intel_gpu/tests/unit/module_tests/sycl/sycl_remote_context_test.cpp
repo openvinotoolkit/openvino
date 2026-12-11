@@ -17,6 +17,7 @@
 #include "openvino/runtime/make_tensor.hpp"
 #include "runtime/sycl/sycl_engine.hpp"
 
+#include <cstring>
 #include <functional>
 #include <map>
 #include <memory>
@@ -185,6 +186,133 @@ TEST(sycl_remote_tensor, host_roundtrip_copy) {
         const std::vector<float> actual(dst_data, dst_data + ov::shape_size(shape));
         EXPECT_EQ(expected, actual);
     }
+}
+
+namespace {
+
+ov::AnyMap sycl_buffer_params(::sycl::buffer<std::byte, 1>* buffer) {
+    return {ov::intel_gpu::shared_mem_type(ov::intel_gpu::SharedMemType::SYCL_BUFFER),
+            ov::intel_gpu::mem_handle(static_cast<ov::intel_gpu::gpu_handle_param>(buffer))};
+}
+
+std::vector<float> read_buffer(::sycl::buffer<std::byte, 1>& buffer, size_t count) {
+    std::vector<float> values(count);
+    ::sycl::host_accessor accessor(buffer, ::sycl::read_only);
+    std::memcpy(values.data(), &accessor[0], count * sizeof(float));
+    return values;
+}
+
+void write_buffer(::sycl::buffer<std::byte, 1>& buffer, const std::vector<float>& values) {
+    ::sycl::host_accessor accessor(buffer, ::sycl::write_only);
+    std::memcpy(&accessor[0], values.data(), values.size() * sizeof(float));
+}
+
+}  // namespace
+
+TEST(sycl_remote_tensor, shares_user_buffer) {
+    auto ctx = create_sycl_test_context();
+    auto context = create_sycl_remote_context(ctx);
+
+    const ov::Shape shape{2, 3, 4};
+    const auto count = ov::shape_size(shape);
+    ::sycl::buffer<std::byte, 1> user_buffer{::sycl::range<1>(count * sizeof(float))};
+
+    ov::SoPtr<ov::IRemoteTensor> tensor;
+    OV_ASSERT_NO_THROW(tensor = context->create_tensor(ov::element::f32, shape, sycl_buffer_params(&user_buffer)));
+    auto remote_tensor = std::dynamic_pointer_cast<RemoteTensorImpl>(tensor._ptr);
+    ASSERT_NE(remote_tensor, nullptr);
+    EXPECT_EQ(remote_tensor->get_original_memory()->get_allocation_type(), cldnn::allocation_type::sycl_buffer);
+    EXPECT_EQ(remote_tensor->get_properties().at(ov::intel_gpu::shared_mem_type.name()).as<ov::intel_gpu::SharedMemType>(),
+              ov::intel_gpu::SharedMemType::SYCL_BUFFER);
+
+    // The plugin writes to the user's buffer, and the user reads the result through a host accessor.
+    auto host_src = ov::make_tensor(ov::element::f32, shape);
+    auto* src_data = static_cast<float*>(host_src->data());
+    std::iota(src_data, src_data + count, 1.0f);
+    OV_ASSERT_NO_THROW(remote_tensor->copy_from(host_src, 0, 0, {}));
+    EXPECT_EQ(read_buffer(user_buffer, count), std::vector<float>(src_data, src_data + count));
+
+    // The user writes to its buffer, and the plugin reads the update.
+    std::vector<float> user_values(count);
+    std::iota(user_values.begin(), user_values.end(), -100.0f);
+    write_buffer(user_buffer, user_values);
+    auto host_dst = ov::make_tensor(ov::element::f32, shape);
+    OV_ASSERT_NO_THROW(remote_tensor->copy_to(host_dst, 0, 0, {}));
+    const auto* dst_data = static_cast<const float*>(host_dst->data());
+    EXPECT_EQ(std::vector<float>(dst_data, dst_data + count), user_values);
+}
+
+TEST(sycl_remote_tensor, shares_reinterpreted_typed_buffer) {
+    auto ctx = create_sycl_test_context();
+    auto context = create_sycl_remote_context(ctx);
+
+    const ov::Shape shape{4, 5};
+    const auto count = ov::shape_size(shape);
+    ::sycl::buffer<float, 1> typed_buffer{::sycl::range<1>(count)};
+    // A buffer of another element type is shared through a std::byte view of the same storage.
+    auto byte_buffer = typed_buffer.reinterpret<std::byte, 1>(::sycl::range<1>(count * sizeof(float)));
+
+    ov::SoPtr<ov::IRemoteTensor> tensor;
+    OV_ASSERT_NO_THROW(tensor = context->create_tensor(ov::element::f32, shape, sycl_buffer_params(&byte_buffer)));
+    auto remote_tensor = std::dynamic_pointer_cast<RemoteTensorImpl>(tensor._ptr);
+    ASSERT_NE(remote_tensor, nullptr);
+
+    auto host_src = ov::make_tensor(ov::element::f32, shape);
+    auto* src_data = static_cast<float*>(host_src->data());
+    std::iota(src_data, src_data + count, 0.5f);
+    OV_ASSERT_NO_THROW(remote_tensor->copy_from(host_src, 0, 0, {}));
+
+    ::sycl::host_accessor accessor(typed_buffer, ::sycl::read_only);
+    for (size_t i = 0; i < count; ++i) {
+        EXPECT_EQ(accessor[i], src_data[i]) << "at index " << i;
+    }
+}
+
+TEST(sycl_remote_tensor, rejects_invalid_user_buffer) {
+    auto ctx = create_sycl_test_context();
+    auto context = create_sycl_remote_context(ctx);
+
+    const ov::Shape shape{2, 3, 4};
+    ::sycl::buffer<std::byte, 1> small_buffer{::sycl::range<1>(ov::shape_size(shape) * sizeof(float) - 1)};
+    OV_EXPECT_THROW(context->create_tensor(ov::element::f32, shape, sycl_buffer_params(&small_buffer)),
+                    ov::Exception,
+                    testing::HasSubstr("The shared SYCL buffer is too small"));
+    OV_EXPECT_THROW(context->create_tensor(ov::element::f32, shape, sycl_buffer_params(nullptr)),
+                    ov::Exception,
+                    testing::HasSubstr("Can't share a SYCL buffer as the user handle is nullptr"));
+}
+
+TEST(sycl_remote_tensor, user_buffers_at_same_address_are_not_mixed) {
+    auto ctx = create_sycl_test_context();
+    auto context = create_sycl_remote_context(ctx);
+
+    const ov::Shape shape{2, 3, 4};
+    const auto count = ov::shape_size(shape);
+    const ::sycl::range<1> range(count * sizeof(float));
+
+    // The first tensor stays alive after the user's buffer object is destroyed, and a second buffer is then created
+    // at the same address. The second tensor must use the storage of the second buffer.
+    std::optional<::sycl::buffer<std::byte, 1>> user_buffer;
+    user_buffer.emplace(range);
+    auto* const first_address = &*user_buffer;
+    ov::SoPtr<ov::IRemoteTensor> first_tensor;
+    OV_ASSERT_NO_THROW(first_tensor = context->create_tensor(ov::element::f32, shape, sycl_buffer_params(&*user_buffer)));
+    write_buffer(*user_buffer, std::vector<float>(count, 1.0f));
+
+    user_buffer.emplace(range);
+    ASSERT_EQ(&*user_buffer, first_address);
+    write_buffer(*user_buffer, std::vector<float>(count, 2.0f));
+    ov::SoPtr<ov::IRemoteTensor> second_tensor;
+    OV_ASSERT_NO_THROW(second_tensor = context->create_tensor(ov::element::f32, shape, sycl_buffer_params(&*user_buffer)));
+
+    const auto read_tensor = [&](const ov::SoPtr<ov::IRemoteTensor>& tensor) {
+        auto host = ov::make_tensor(ov::element::f32, shape);
+        std::dynamic_pointer_cast<RemoteTensorImpl>(tensor._ptr)->copy_to(host, 0, 0, {});
+        const auto* data = static_cast<const float*>(host->data());
+        return std::vector<float>(data, data + count);
+    };
+    EXPECT_EQ(read_tensor(first_tensor), std::vector<float>(count, 1.0f));
+    EXPECT_EQ(read_tensor(second_tensor), std::vector<float>(count, 2.0f));
 }
 
 // A SYCL context and an in-order queue created by the application, separate from the context of the plugin's

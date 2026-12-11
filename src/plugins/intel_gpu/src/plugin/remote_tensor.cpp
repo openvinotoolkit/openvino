@@ -467,6 +467,14 @@ bool RemoteTensorImpl::is_shared() const noexcept {
 }
 
 bool RemoteTensorImpl::supports_caching() const {
+#ifdef OV_GPU_WITH_SYCL_RT
+    // A shared SYCL buffer handle is the address of the user's sycl::buffer object. Once that object is destroyed,
+    // another buffer can be created at the same address while the cached memory still keeps the old storage alive,
+    // so a lookup by the handle could give the new tensor the old storage.
+    if (m_mem_type == TensorType::BT_BUF_SHARED) {
+        return false;
+    }
+#endif
     return is_shared() && !m_mapped_memory;
 }
 
