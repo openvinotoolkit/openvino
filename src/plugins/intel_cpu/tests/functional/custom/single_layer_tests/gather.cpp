@@ -998,6 +998,50 @@ INSTANTIATE_TEST_SUITE_P(smoke_4D_out_of_range,
                                             ::testing::Values(CPUSpecificParams{{}, {}, {}, "ref_any"})),
                          GatherInPlaceLayerTestCPU::getTestCaseName);
 
+// Empty tensors
+const std::vector<std::vector<ov::test::InputShape>> staticInputShapesEmpty = {
+    {{{}, {{4, 8}}}, {{}, {{0}}}},
+    {{{}, {{0, 8}}}, {{}, {{3}}}},
+    {{{}, {{4, 8, 0}}}, {{}, {{3}}}},
+};
+
+INSTANTIATE_TEST_SUITE_P(smoke_static_empty_tensor,
+                         GatherLayerTestCPU,
+                         ::testing::Combine(::testing::ValuesIn(staticInputShapesEmpty),
+                                            ::testing::Values(std::tuple<int, int>{1, 0}),
+                                            ::testing::Values(ElementType::f32),
+                                            ::testing::Values(true),
+                                            ::testing::Values(cpuParamsRef),
+                                            ::testing::Values(additionalConfig[0])),
+                         GatherLayerTestCPU::getTestCaseName);
+
+const std::vector<std::vector<ov::test::InputShape>> dynamicInputShapesEmpty = {
+    {{{}, {{4, 8}, {4, 8}}}, {{-1}, {{0}, {3}}}},
+};
+
+INSTANTIATE_TEST_SUITE_P(smoke_dynamic_empty_tensor,
+                         GatherLayerTestCPU,
+                         ::testing::Combine(::testing::ValuesIn(dynamicInputShapesEmpty),
+                                            ::testing::Values(std::tuple<int, int>{1, 0}),
+                                            ::testing::Values(ElementType::f32),
+                                            ::testing::Values(true),
+                                            ::testing::ValuesIn(getCPUInfo()),
+                                            ::testing::Values(additionalConfig[0])),
+                         GatherLayerTestCPU::getTestCaseName);
+
+const std::vector<ov::test::InputShape> shapesStaticEmptyConstIndices = {
+    {{}, {{4, 8}}},
+};
+
+INSTANTIATE_TEST_SUITE_P(smoke_static_empty_const_indices,
+                         GatherInPlaceLayerTestCPU,
+                         ::testing::Combine(::testing::ValuesIn(shapesStaticEmptyConstIndices),
+                                            ::testing::Values(std::vector<int64_t>{}),
+                                            ::testing::Values(1),
+                                            ::testing::Values(ElementType::f32),
+                                            ::testing::Values(CPUSpecificParams{{}, {}, {}, "ref_any"})),
+                         GatherInPlaceLayerTestCPU::getTestCaseName);
+
 }  // namespace
 }  // namespace test
 }  // namespace ov
