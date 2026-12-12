@@ -468,5 +468,10 @@
         "error_text": "Unable to connect to archive.ubuntu.com:80",
         "ticket": 9999999,
         "category": "Network"
+    },
+    {
+        "error_text": "429 Client Error: Too Many Requests for url",
+        "ticket": 9999999,
+        "category": "External Service"
     }
 ]
