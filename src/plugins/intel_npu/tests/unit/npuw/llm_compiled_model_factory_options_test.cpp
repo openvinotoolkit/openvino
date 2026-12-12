@@ -1344,46 +1344,78 @@ TEST_F(LLMCompiledModelFactoryOptionsTest, WhisperInt8DisablesWsStageOptions) {
     }
 }
 
+// u8 asymmetric weights with a per-channel zero point and scale, as in an INT4 IR.
+// The dequantization runs in the scale precision and is converted to f32 if the scale is not f32.
+struct U8AsymWeights {
+    std::shared_ptr<ov::op::v0::Constant> weight;
+    std::shared_ptr<ov::op::v0::Constant> zero_point;
+    std::shared_ptr<ov::op::v0::Constant> scale;
+
+    U8AsymWeights(const ov::Shape& shape, float scale_value, const ov::element::Type& scale_type = ov::element::f32) {
+        const ov::Shape channel_shape{shape[0], 1};
+        weight = ov::op::v0::Constant::create(ov::element::u8, shape, std::vector<uint8_t>(ov::shape_size(shape), 200));
+        zero_point = ov::op::v0::Constant::create(ov::element::u8, channel_shape, std::vector<uint8_t>(shape[0], 128));
+        scale = ov::op::v0::Constant::create(scale_type, channel_shape, std::vector<float>(shape[0], scale_value));
+    }
+
+    // A new dequantization of these constants, as each reader has in a real IR.
+    ov::Output<ov::Node> dequantize() const {
+        const auto type = scale->get_element_type();
+        auto weight_converted = std::make_shared<ov::op::v0::Convert>(weight, type);
+        auto zero_point_converted = std::make_shared<ov::op::v0::Convert>(zero_point, type);
+        ov::mark_as_decompression(weight_converted);
+        ov::mark_as_decompression(zero_point_converted);
+        auto shifted = std::make_shared<ov::op::v1::Subtract>(weight_converted, zero_point_converted);
+        ov::Output<ov::Node> scaled = std::make_shared<ov::op::v1::Multiply>(shifted, scale);
+        if (type != ov::element::f32) {
+            scaled = std::make_shared<ov::op::v0::Convert>(scaled, ov::element::f32);
+        }
+        return scaled;
+    }
+};
+
+std::shared_ptr<ov::Node> find_lm_head_matmul(const std::shared_ptr<ov::Model>& model, const std::string& head_name) {
+    for (const auto& node : model->get_ordered_ops()) {
+        if (ov::is_type<ov::op::v0::MatMul>(node) && node->get_friendly_name() == head_name + "/MatMul") {
+            return node;
+        }
+    }
+    return nullptr;
+}
+
 // Makes the embedding and the LM head of a synthetic model read one u8 asymmetric vocabulary, as in
-// an INT4 model with tied weights. As in a real IR, each reader
-// has its own dequantization over the same constants.
+// an INT4 model with tied weights.
 void share_u8_asym_vocabulary(const std::shared_ptr<ov::Model>& model,
                               const std::string& embedding_weight_name,
                               const std::string& head_name) {
     std::shared_ptr<ov::Node> embedding_weight;
-    std::shared_ptr<ov::Node> head;
     for (const auto& node : model->get_ordered_ops()) {
         if (node->get_friendly_name() == embedding_weight_name) {
             embedding_weight = node;
-        } else if (ov::is_type<ov::op::v0::MatMul>(node) && node->get_friendly_name() == head_name + "/MatMul") {
-            head = node;
         }
     }
+    const auto head = find_lm_head_matmul(model, head_name);
     ASSERT_NE(embedding_weight, nullptr);
     ASSERT_NE(head, nullptr);
     const auto vocab_shape = embedding_weight->get_output_shape(0);
     ASSERT_EQ(head->get_input_shape(1), vocab_shape);
 
-    const ov::Shape channel_shape{vocab_shape[0], 1};
-    auto weight = ov::op::v0::Constant::create(ov::element::u8,
-                                               vocab_shape,
-                                               std::vector<uint8_t>(ov::shape_size(vocab_shape), 200));
-    auto zero_point =
-        ov::op::v0::Constant::create(ov::element::u8, channel_shape, std::vector<uint8_t>(vocab_shape[0], 128));
-    auto scale =
-        ov::op::v0::Constant::create(ov::element::f32, channel_shape, std::vector<float>(vocab_shape[0], 0.01f));
-    auto dequantize = [&]() -> ov::Output<ov::Node> {
-        auto weight_f32 = std::make_shared<ov::op::v0::Convert>(weight, ov::element::f32);
-        auto zero_point_f32 = std::make_shared<ov::op::v0::Convert>(zero_point, ov::element::f32);
-        ov::mark_as_decompression(weight_f32);
-        ov::mark_as_decompression(zero_point_f32);
-        auto shifted = std::make_shared<ov::op::v1::Subtract>(weight_f32, zero_point_f32);
-        return std::make_shared<ov::op::v1::Multiply>(shifted, scale);
-    };
+    const U8AsymWeights vocabulary(vocab_shape, 0.01f);
     for (const auto& reader : embedding_weight->output(0).get_target_inputs()) {
-        reader.replace_source_output(dequantize());
+        reader.replace_source_output(vocabulary.dequantize());
     }
-    head->input(1).replace_source_output(dequantize());
+    head->input(1).replace_source_output(vocabulary.dequantize());
+}
+
+// Gives the LM head of a synthetic model its own u8 asymmetric weights, as in an INT4 model with untied
+// weights. The embedding is not changed.
+void make_untied_u8_asym_head(const std::shared_ptr<ov::Model>& model,
+                              const std::string& head_name,
+                              float scale,
+                              const ov::element::Type& scale_type) {
+    const auto head = find_lm_head_matmul(model, head_name);
+    ASSERT_NE(head, nullptr);
+    head->input(1).replace_source_output(U8AsymWeights(head->get_input_shape(1), scale, scale_type).dequantize());
 }
 
 std::size_t count_sub128_shifts(const std::shared_ptr<ov::Model>& model) {
@@ -1412,7 +1444,11 @@ protected:
         bool shared = false;
         ov::npuw::DetectVocabSharing(shared).run_on_model(model->clone());
         EXPECT_TRUE(shared) << "The test model must have a shared u8 asymmetric vocabulary";
+        return compile_and_count_shifts(model, props);
+    }
 
+    // Compiles the model and counts the Sub128 shifts in each stage.
+    Sub128Shifts compile_and_count_shifts(const std::shared_ptr<ov::Model>& model, const ov::AnyMap& props) {
         RecordingFactory recorder;
         std::unique_ptr<ov::npuw::LLMCompiledModel> compiled;
         EXPECT_NO_THROW(compiled = create_compiled_model(model, props, recorder));
@@ -1509,9 +1545,10 @@ TEST_F(LLMCompiledModelSharedVocabularyTest, SharedVocabularyIsNotUsedWithoutSha
     }
 }
 
+// The LM head is still a weights-as-inputs closure, only the embedding is not shared.
 TEST_F(LLMCompiledModelSharedVocabularyTest, SharedVocabularyIsNotUsedIfOneStageHasNoFunctions) {
     const auto shifts = compile_llm({{"++NPUW_LLM_GENERATE_CONFIG", ov::AnyMap{{"NPUW_FUNCALL_FOR_ALL", "NO"}}}});
-    EXPECT_EQ(shifts.lm_head, 0u);
+    EXPECT_EQ(shifts.lm_head, 2u);
     EXPECT_EQ(shifts.prefill, 0u);
     EXPECT_EQ(shifts.generate, 0u);
 }
@@ -1539,15 +1576,8 @@ TEST_F(LLMCompiledModelSharedVocabularyTest, SharedVocabularyIsUsedWithNewCompil
     EXPECT_EQ(shifts.lm_head, 2u);
 }
 
-TEST_F(LLMCompiledModelSharedVocabularyTest, ExplicitSharedVocabularyIsUsedWithOldCompiler) {
-    m_plugin = std::make_shared<ArchAwarePlugin>("5020", 1, ONEAPI_MAKE_VERSION(8, 2));
-    const auto core = attach_mock_core_with_npu_device(m_plugin);
-    const auto shifts = compile_llm({{"NPUW_LLM_VOCAB_ASYM_SHARED", "YES"}});
-    EXPECT_EQ(shifts.lm_head, 2u);
-}
-
 // NPU37XX (MTL) lowers the asymmetric weights-as-inputs LM head to SHAVE-only DynamicDequantize even with a
-// new compiler, so the shared vocabulary is off there by default. An explicit YES is kept.
+// new compiler, so the LM head weights-as-inputs is off there.
 TEST_F(LLMCompiledModelSharedVocabularyTest, SharedVocabularyIsNotUsedOnNpu37xxEvenWithNewCompiler) {
     m_plugin = std::make_shared<ArchAwarePlugin>("3720", 1, ONEAPI_MAKE_VERSION(8, 6));
     const auto core = attach_mock_core_with_npu_device(m_plugin);
@@ -1557,11 +1587,17 @@ TEST_F(LLMCompiledModelSharedVocabularyTest, SharedVocabularyIsNotUsedOnNpu37xxE
     EXPECT_EQ(shifts.generate, 0u);
 }
 
-TEST_F(LLMCompiledModelSharedVocabularyTest, ExplicitSharedVocabularyIsUsedOnNpu37xx) {
-    m_plugin = std::make_shared<ArchAwarePlugin>("3720", 1, ONEAPI_MAKE_VERSION(8, 6));
-    const auto core = attach_mock_core_with_npu_device(m_plugin);
-    const auto shifts = compile_llm({{"NPUW_LLM_VOCAB_ASYM_SHARED", "YES"}});
-    EXPECT_EQ(shifts.lm_head, 2u);
+// An explicit NPUW_LLM_VOCAB_ASYM_SHARED=YES does not skip the compiler and platform checks.
+TEST_F(LLMCompiledModelSharedVocabularyTest, ExplicitSharedVocabularyIsNotUsedWithOldCompilerOrOnNpu37xx) {
+    for (const auto& [platform, compiler] :
+         {std::pair{"5020", ONEAPI_MAKE_VERSION(8, 2)}, std::pair{"3720", ONEAPI_MAKE_VERSION(8, 6)}}) {
+        m_plugin = std::make_shared<ArchAwarePlugin>(platform, 1, compiler);
+        const auto core = attach_mock_core_with_npu_device(m_plugin);
+        const auto shifts = compile_llm({{"NPUW_LLM_VOCAB_ASYM_SHARED", "YES"}});
+        EXPECT_EQ(shifts.lm_head, 0u) << platform;
+        EXPECT_EQ(shifts.prefill, 0u) << platform;
+        EXPECT_EQ(shifts.generate, 0u) << platform;
+    }
 }
 
 // The compiler that matters is the one of the final LM head config, not the top-level one: the plugin
@@ -1646,9 +1682,9 @@ public:
 // The vocabulary is shared only with a separate LM head model (NPUW_LLM_SHARED_HEAD) and only if it is a
 // closure in every stage: NPUW_FOLD, NPUW_FUNCALL_FOR_ALL and NPUW_HOST_GATHER in the prefill, generate and
 // LM head configs. Any of them turned off, for all stages or in one stage config, keeps the Sub128 shifts out
-// of every stage, also with an explicit NPUW_LLM_VOCAB_ASYM_SHARED=YES. Otherwise all three stages are
-// shifted: the LM head alone would keep the u8 embedding table next to the i8 one and save no memory.
-TEST_P(LLMCompiledModelVocabGateOptionsTest, ShiftsAllStagesOrNone) {
+// of the prefill and generate models, also with an explicit NPUW_LLM_VOCAB_ASYM_SHARED=YES. The LM head is
+// not part of this all-or-none rule: it is shifted (weights-as-inputs) whenever its own config allows it.
+TEST_P(LLMCompiledModelVocabGateOptionsTest, ShiftsEmbeddingInAllStagesOrNone) {
     const auto opts = options(GetParam());
     const auto yes_no = [](bool value) {
         return value ? "YES" : "NO";
@@ -1681,12 +1717,14 @@ TEST_P(LLMCompiledModelVocabGateOptionsTest, ShiftsAllStagesOrNone) {
 
     ASSERT_EQ(shifts.lm_head_models, opts.shared_head ? 1u : 0u);
     ASSERT_GE(shifts.generate_models, 1u);
-    if (opts.shared_head && opts.fold && opts.funcall_for_all && opts.host_gather) {
-        EXPECT_EQ(shifts.lm_head, 2u);
+    const bool closure = opts.fold && opts.funcall_for_all && opts.host_gather;
+    const bool head_closure =
+        closure || opts.scope == VocabOptionScope::Prefill || opts.scope == VocabOptionScope::Generate;
+    EXPECT_EQ(shifts.lm_head, opts.shared_head && head_closure ? 2u : 0u);
+    if (opts.shared_head && closure) {
         EXPECT_EQ(shifts.prefill, 2u);
         EXPECT_EQ(shifts.generate, 2u * shifts.generate_models);
     } else {
-        EXPECT_EQ(shifts.lm_head, 0u);
         EXPECT_EQ(shifts.prefill, 0u);
         EXPECT_EQ(shifts.generate, 0u);
     }
@@ -1704,6 +1742,68 @@ INSTANTIATE_TEST_SUITE_P(StagesAndOptions,
                                             ::testing::Bool(),
                                             ::testing::Bool()),
                          LLMCompiledModelVocabGateOptionsTest::getTestCaseName);
+
+class LLMCompiledModelUntiedHeadWaiTest : public LLMCompiledModelSharedVocabularyTest {
+protected:
+    Sub128Shifts compile_untied(const ov::AnyMap& extra_props,
+                                float scale = 0.01f,
+                                const ov::element::Type& scale_type = ov::element::f16) {
+        auto model = build_llm_model();
+        make_untied_u8_asym_head(model, "lm_head", scale, scale_type);
+        ov::AnyMap props = {{"NPUW_LLM_SHARED_HEAD", "YES"}};
+        for (const auto& [key, value] : extra_props) {
+            props[key] = value;
+        }
+        return compile_and_count_shifts(model, props);
+    }
+};
+
+// EISW-246388: only the LM head model is shifted, the prefill and generate models keep their embedding.
+TEST_F(LLMCompiledModelUntiedHeadWaiTest, OnlyLmHeadIsShifted) {
+    const auto shifts = compile_untied({});
+    EXPECT_EQ(shifts.lm_head, 2u);
+    EXPECT_EQ(shifts.prefill, 0u);
+    EXPECT_EQ(shifts.generate, 0u);
+}
+
+TEST_F(LLMCompiledModelUntiedHeadWaiTest, NotShiftedWithSubnormalScale) {
+    EXPECT_EQ(compile_untied({}, 1e-6f).lm_head, 0u);
+}
+
+// Only an f16 scale is checked for subnormals: the same value in an f32 scale keeps the shift.
+TEST_F(LLMCompiledModelUntiedHeadWaiTest, F32ScaleIsNotCheckedForSubnormals) {
+    EXPECT_EQ(compile_untied({}, 1e-6f, ov::element::f32).lm_head, 2u);
+}
+
+// The smallest normal f16 scale (2^-14) keeps the shift, the next smaller value is a subnormal.
+TEST_F(LLMCompiledModelUntiedHeadWaiTest, SubnormalScaleBoundary) {
+    EXPECT_EQ(compile_untied({}, 6.103515625e-05f).lm_head, 2u);
+    EXPECT_EQ(compile_untied({}, static_cast<float>(ov::float16::from_bits(0x03ff))).lm_head, 0u);
+}
+
+TEST_F(LLMCompiledModelUntiedHeadWaiTest, NotShiftedWithoutHostGatherInHead) {
+    EXPECT_EQ(compile_untied({{"++NPUW_LLM_SHARED_HEAD_CONFIG", ov::AnyMap{{"NPUW_HOST_GATHER", "NO"}}}}).lm_head, 0u);
+}
+
+TEST_F(LLMCompiledModelUntiedHeadWaiTest, NotShiftedOnNpu37xx) {
+    m_plugin = std::make_shared<ArchAwarePlugin>("3720", 1, ONEAPI_MAKE_VERSION(8, 6));
+    const auto core = attach_mock_core_with_npu_device(m_plugin);
+    EXPECT_EQ(compile_untied({}).lm_head, 0u);
+}
+
+TEST_F(LLMCompiledModelUntiedHeadWaiTest, NotShiftedWithOldCompiler) {
+    m_plugin = std::make_shared<ArchAwarePlugin>("5020", 1, ONEAPI_MAKE_VERSION(8, 2));
+    const auto core = attach_mock_core_with_npu_device(m_plugin);
+    EXPECT_EQ(compile_untied({}).lm_head, 0u);
+}
+
+// A tied vocabulary that is not shared: only the LM head is shifted, the embedding stays u8.
+TEST_F(LLMCompiledModelUntiedHeadWaiTest, TiedVocabularyHeadIsShiftedAloneIfSharingIsOff) {
+    const auto shifts = compile_llm({{"NPUW_LLM_VOCAB_ASYM_SHARED", "NO"}});
+    EXPECT_EQ(shifts.lm_head, 2u);
+    EXPECT_EQ(shifts.prefill, 0u);
+    EXPECT_EQ(shifts.generate, 0u);
+}
 
 TEST_F(LLMCompiledModelFactoryOptionsTest, WhisperPreparationAddsKvCacheInputsAndPresentOutputs) {
     auto model = build_whisper_decoder_model();
