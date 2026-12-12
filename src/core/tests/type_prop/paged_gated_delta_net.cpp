@@ -813,4 +813,116 @@ TEST_F(TypePropPagedGatedDeltaNetTest, gqa_partial_shapes) {
     EXPECT_EQ(op->get_output_element_type(0), element::f32);
     EXPECT_EQ(op->get_output_partial_shape(0), (PartialShape{-1, {4, 16}, {32, 128}}));
 }
+TEST_F(TypePropPagedGatedDeltaNetTest, per_key_gate_static_shapes) {
+    const auto query = std::make_shared<op::v0::Parameter>(element::f32, Shape{10, 2, 64});
+    const auto key = std::make_shared<op::v0::Parameter>(element::f32, Shape{10, 2, 64});
+    const auto value = std::make_shared<op::v0::Parameter>(element::f32, Shape{10, 4, 16});
+    const auto state = std::make_shared<op::v0::Parameter>(element::f32, Shape{5, 4, 16, 64});
+    const auto gate = std::make_shared<op::v0::Parameter>(element::f32, Shape{10, 4, 64});
+    const auto beta = std::make_shared<op::v0::Parameter>(element::f32, Shape{10, 4});
+    const auto subsequence_begins = std::make_shared<op::v0::Parameter>(element::i32, Shape{3});
+    const auto la_block_indices = std::make_shared<op::v0::Parameter>(element::i32, Shape{5});
+    const auto la_block_indices_begins = std::make_shared<op::v0::Parameter>(element::i32, Shape{3});
+    const auto processed_tokens = std::make_shared<op::v0::Parameter>(element::i32, Shape{2});
+    const auto cache_interval = std::make_shared<op::v0::Parameter>(element::i32, Shape{2});
+
+    const auto op = make_op(OutputVector{query,
+                                         key,
+                                         value,
+                                         state,
+                                         gate,
+                                         beta,
+                                         subsequence_begins,
+                                         la_block_indices,
+                                         la_block_indices_begins,
+                                         processed_tokens,
+                                         cache_interval});
+
+    EXPECT_EQ(op->get_output_size(), 1);
+    EXPECT_EQ(op->get_output_partial_shape(0), PartialShape(Shape{10, 4, 16}));
+}
+
+TEST_F(TypePropPagedGatedDeltaNetTest, per_key_gate_partial_shapes) {
+    const auto query = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{-1, {1, 4}, 64});
+    const auto key = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{-1, {1, 4}, 64});
+    const auto value = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{-1, {4, 16}, {32, 128}});
+    const auto state = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{-1, {4, 16}, {32, 128}, 64});
+    const auto gate = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{-1, {4, 16}, -1});
+    const auto beta = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{-1, {4, 16}});
+    const auto subsequence_begins = std::make_shared<op::v0::Parameter>(element::i32, PartialShape{-1});
+    const auto la_block_indices = std::make_shared<op::v0::Parameter>(element::i32, PartialShape{-1});
+    const auto la_block_indices_begins = std::make_shared<op::v0::Parameter>(element::i32, PartialShape{-1});
+    const auto processed_tokens = std::make_shared<op::v0::Parameter>(element::i32, PartialShape{-1});
+    const auto cache_interval = std::make_shared<op::v0::Parameter>(element::i32, PartialShape{-1});
+
+    const auto op = make_op(OutputVector{query,
+                                         key,
+                                         value,
+                                         state,
+                                         gate,
+                                         beta,
+                                         subsequence_begins,
+                                         la_block_indices,
+                                         la_block_indices_begins,
+                                         processed_tokens,
+                                         cache_interval});
+
+    EXPECT_EQ(op->get_output_partial_shape(0), (PartialShape{-1, {4, 16}, {32, 128}}));
+}
+
+TEST_F(TypePropPagedGatedDeltaNetTest, per_key_gate_incompatible_key_dim) {
+    const auto query = std::make_shared<op::v0::Parameter>(element::f32, Shape{1, 1, 64});
+    const auto key = std::make_shared<op::v0::Parameter>(element::f32, Shape{1, 1, 64});
+    const auto value = std::make_shared<op::v0::Parameter>(element::f32, Shape{1, 1, 16});
+    const auto state = std::make_shared<op::v0::Parameter>(element::f32, Shape{2, 1, 16, 64});
+    const auto gate = std::make_shared<op::v0::Parameter>(element::f32, Shape{1, 1, 1});  // 1 != key head size 64
+    const auto beta = std::make_shared<op::v0::Parameter>(element::f32, Shape{1, 1});
+    const auto subsequence_begins = std::make_shared<op::v0::Parameter>(element::i32, Shape{2});
+    const auto la_block_indices = std::make_shared<op::v0::Parameter>(element::i32, Shape{2});
+    const auto la_block_indices_begins = std::make_shared<op::v0::Parameter>(element::i32, Shape{2});
+    const auto processed_tokens = std::make_shared<op::v0::Parameter>(element::i32, Shape{1});
+    const auto cache_interval = std::make_shared<op::v0::Parameter>(element::i32, Shape{1});
+
+    OV_EXPECT_THROW(std::ignore = make_op(OutputVector{query,
+                                                       key,
+                                                       value,
+                                                       state,
+                                                       gate,
+                                                       beta,
+                                                       subsequence_begins,
+                                                       la_block_indices,
+                                                       la_block_indices_begins,
+                                                       processed_tokens,
+                                                       cache_interval}),
+                    NodeValidationFailure,
+                    testing::HasSubstr("A per-key gate must have the key head size as its last dim"));
+}
+
+TEST_F(TypePropPagedGatedDeltaNetTest, gate_incompatible_rank) {
+    const auto query = std::make_shared<op::v0::Parameter>(element::f32, Shape{10, 4, 8});
+    const auto key = std::make_shared<op::v0::Parameter>(element::f32, Shape{10, 4, 8});
+    const auto value = std::make_shared<op::v0::Parameter>(element::f32, Shape{10, 4, 16});
+    const auto state = std::make_shared<op::v0::Parameter>(element::f32, Shape{5, 4, 16, 8});
+    const auto gate = std::make_shared<op::v0::Parameter>(element::f32, Shape{10, 4, 8, 1});
+    const auto beta = std::make_shared<op::v0::Parameter>(element::f32, Shape{10, 4});
+    const auto subsequence_begins = std::make_shared<op::v0::Parameter>(element::i32, Shape{3});
+    const auto la_block_indices = std::make_shared<op::v0::Parameter>(element::i32, Shape{5});
+    const auto la_block_indices_begins = std::make_shared<op::v0::Parameter>(element::i32, Shape{3});
+    const auto processed_tokens = std::make_shared<op::v0::Parameter>(element::i32, Shape{2});
+    const auto cache_interval = std::make_shared<op::v0::Parameter>(element::i32, Shape{2});
+
+    OV_EXPECT_THROW(std::ignore = make_op(OutputVector{query,
+                                                       key,
+                                                       value,
+                                                       state,
+                                                       gate,
+                                                       beta,
+                                                       subsequence_begins,
+                                                       la_block_indices,
+                                                       la_block_indices_begins,
+                                                       processed_tokens,
+                                                       cache_interval}),
+                    NodeValidationFailure,
+                    testing::HasSubstr("input_shapes[4].rank().compatible(2)"));
+}
 }  // namespace ov::test

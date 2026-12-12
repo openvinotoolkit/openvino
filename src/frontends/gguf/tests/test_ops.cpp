@@ -2937,11 +2937,9 @@ TEST(GGUFOps, FlashAttnExtWithSinksF32Attention) {
     check_flash_attn_ext_with_sinks(true);
 }
 
-// GatedDeltaNet, reference (Loop) path. With head size S=1 the gate last-dim equals S_v, so this is
-// the per-key-dimension gating case (kda) that the fused op does not support and which therefore
-// lowers to the serializable Loop scan. Minimal scalar case B=H=S=1, T=2 exercises the full
-// per-token gated delta update + output packing [attn_t0, attn_t1, final_state]. This model stays
-// serializable, so we also assert no internal GatedDeltaNet op is present.
+// GatedDeltaNet, reference (Loop) path, selected with "force_ref". Minimal scalar case B=H=S=1, T=2
+// exercises the full per-token gated delta update + output packing [attn_t0, attn_t1, final_state].
+// This model stays serializable, so we also assert no internal GatedDeltaNet op is present.
 TEST(GGUFOps, GatedDeltaNetRefFallback) {
     const int64_t B = 1, T = 2, H = 1, S = 1;
     auto shp = ov::PartialShape{B, T, H, S};
@@ -2954,6 +2952,7 @@ TEST(GGUFOps, GatedDeltaNetRefFallback) {
                      .input("beta", ov::element::f32, shp)
                      .input("state", ov::element::f32, {1, 1, 1, 1})
                      .output("out", ov::element::f32, {1, 1, T * B + S * B, S * H})
+                     .attr<bool>("force_ref", true)
                      .build();
 
     // Per-token scalars (see reference math below). g2 = ln(2) so exp(g)=2.
@@ -2992,6 +2991,93 @@ TEST(GGUFOps, GatedDeltaNetRefFallback) {
     }
     EXPECT_FALSE(has_fused);
     EXPECT_TRUE(has_loop);
+}
+
+// GatedDeltaNet with a per-key gate (kda, gate last-dim == S_k == S_v). Without "force_ref" this
+// lowers to the fused op with a rank-4 gate; with it, to the Loop scan. Both must decay row d of the
+// [key_dim, value_dim] state by exp(g[d]). Nonuniform gates and a nonzero initial state make a
+// scalar-gate or transposed-gate bug visible. B=H=1, T=2, D=2.
+TEST(GGUFOps, GatedDeltaNetPerKeyGateFusedAndRef) {
+    const int64_t B = 1, T = 2, H = 1, D = 2;
+    auto qkv_shp = ov::PartialShape{B, T, H, D};
+    auto gate_shp = ov::PartialShape{B, T, H, D};  // per-key gate
+    auto beta_shp = ov::PartialShape{B, T, H, 1};
+    auto state_shp = ov::PartialShape{B, H, D, D};  // ggml [B, H_v, value_dim, key_dim]
+    auto build = [&](bool force_ref) {
+        return SingleOpBuilder()
+            .op("GGML_OP_GATED_DELTA_NET")
+            .input("q", ov::element::f32, qkv_shp)
+            .input("k", ov::element::f32, qkv_shp)
+            .input("v", ov::element::f32, qkv_shp)
+            .input("g", ov::element::f32, gate_shp)
+            .input("beta", ov::element::f32, beta_shp)
+            .input("state", ov::element::f32, state_shp)
+            .output("out", ov::element::f32, {1, 1, (T + D) * B, D * H})
+            .attr<bool>("force_ref", force_ref)
+            .build();
+    };
+
+    std::vector<float> q{1, 0.5f, -0.5f, 1}, k{1, 0.25f, 0.5f, 1}, v{1, 2, 3, 4};
+    std::vector<float> g{-0.1f, -1.0f, -0.7f, -0.2f};  // [T, D], different decay per key row
+    std::vector<float> beta{0.5f, 0.75f};
+    std::vector<float> state0{0.3f, -0.2f, 0.6f, 0.1f};  // ggml layout [value_dim, key_dim]
+
+    // Reference: st[d][dv], row d decays by exp(g[t][d]); q scaled by 1/sqrt(D).
+    const float scale = 1.0f / std::sqrt((float)D);
+    std::vector<std::vector<float>> st(D, std::vector<float>(D));
+    for (int dv = 0; dv < D; ++dv)
+        for (int d = 0; d < D; ++d)
+            st[d][dv] = state0[dv * D + d];
+    std::vector<float> expected;
+    for (int t = 0; t < T; ++t) {
+        for (int d = 0; d < D; ++d)
+            for (int dv = 0; dv < D; ++dv)
+                st[d][dv] *= std::exp(g[t * D + d]);
+        for (int dv = 0; dv < D; ++dv) {
+            float h_k = 0.0f;
+            for (int d = 0; d < D; ++d)
+                h_k += st[d][dv] * k[t * D + d];
+            const float upd = (v[t * D + dv] - h_k) * beta[t];
+            for (int d = 0; d < D; ++d)
+                st[d][dv] += k[t * D + d] * upd;
+        }
+        for (int dv = 0; dv < D; ++dv) {
+            float a = 0.0f;
+            for (int d = 0; d < D; ++d)
+                a += st[d][dv] * q[t * D + d] * scale;
+            expected.push_back(a);
+        }
+    }
+    for (int dv = 0; dv < D; ++dv)
+        for (int d = 0; d < D; ++d)
+            expected.push_back(st[d][dv]);
+
+    for (bool force_ref : {false, true}) {
+        SCOPED_TRACE(force_ref ? "Loop path" : "fused path");
+        auto model = build(force_ref);
+        bool has_fused = false, has_loop = false;
+        for (const auto& node : model->get_ordered_ops()) {
+            const std::string tn = node->get_type_name();
+            if (tn == "GatedDeltaNet") {
+                has_fused = true;
+                EXPECT_EQ(node->get_input_partial_shape(4).rank(), ov::Rank(4));
+            }
+            if (tn == "Loop")
+                has_loop = true;
+        }
+        EXPECT_EQ(has_fused, !force_ref);
+        EXPECT_EQ(has_loop, force_ref);
+
+        const ov::Shape qkv{1, 2, 1, 2}, gate{1, 2, 1, 2}, b{1, 2, 1, 1};
+        auto out = run_on_cpu(model,
+                              {{"q", make_f32_tensor(qkv, q)},
+                               {"k", make_f32_tensor(qkv, k)},
+                               {"v", make_f32_tensor(qkv, v)},
+                               {"g", make_f32_tensor(gate, g)},
+                               {"beta", make_f32_tensor(b, beta)},
+                               {"state", make_f32_tensor({1, 1, 2, 2}, state0)}});
+        expect_near(out, expected, 1e-4f);
+    }
 }
 
 // K > 1 (multiple recurrent-state snapshot slots, speculative-decode rollback) reserves K state

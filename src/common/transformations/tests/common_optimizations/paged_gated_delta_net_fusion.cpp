@@ -143,11 +143,12 @@ ov::Output<ov::Node> build_paged_gdn_block(const std::shared_ptr<v0::Parameter>&
                                            const std::shared_ptr<v0::Parameter>& block_indices_begins,
                                            const std::shared_ptr<v0::Parameter>& past_lens,
                                            const std::shared_ptr<v0::Parameter>& cache_interval,
-                                           const std::string& gdn_friendly_name) {
+                                           const std::string& gdn_friendly_name,
+                                           bool per_key_gate = false) {
     const auto query_flat = ref_flatten_blhd_to_thd(query);
     const auto key_flat = ref_flatten_blhd_to_thd(key);
     const auto value_flat = ref_flatten_blhd_to_thd(value);
-    const auto gate_flat = ref_flatten_blh_to_th(gate);
+    const auto gate_flat = per_key_gate ? ref_flatten_blhd_to_thd(gate) : ref_flatten_blh_to_th(gate);
     const auto beta_flat = ref_flatten_blh_to_th(beta);
 
     auto paged_gdn = std::make_shared<internal::PagedGatedDeltaNet>(query_flat,
@@ -420,6 +421,86 @@ std::shared_ptr<ov::Model> build_reference_fused_gqa_model() {
     return std::make_shared<ov::Model>(ResultVector{out, present_state}, params);
 }
 
+// Per-key gate (Kimi Delta Attention): gate [B, L, H, K] alongside a scalar-per-head beta [B, L, H].
+std::shared_ptr<ov::Model> build_fusable_per_key_gate_model(const Dimension& batch, const Dimension& tokens) {
+    auto query = ov::test::utils::make_param(element::f32, PartialShape{batch, tokens, 4, 8}, "query");
+    auto key = ov::test::utils::make_param(element::f32, PartialShape{batch, tokens, 4, 8}, "key");
+    auto value = ov::test::utils::make_param(element::f32, PartialShape{batch, tokens, 4, 6}, "value");
+
+    auto recurrent_state =
+        ov::test::utils::make_param(element::f32, PartialShape{batch, 4, 8, 6}, "past_recurrent_state");
+    recurrent_state->get_output_tensor(0).set_names({"cache_params.past.recurrent_state.0"});
+    auto read_value = std::make_shared<v3::ReadValue>(recurrent_state->output(0), "cache_param_0");
+
+    auto gate = ov::test::utils::make_param(element::f32, PartialShape{batch, tokens, 4, 8}, "gate");
+    auto beta = ov::test::utils::make_param(element::f32, PartialShape{batch, tokens, 4}, "beta");
+
+    auto gdn = std::make_shared<internal::GatedDeltaNet>(query, key, value, read_value, gate, beta);
+
+    auto out = std::make_shared<v0::Result>(gdn->output(0));
+    auto present_state = std::make_shared<v0::Result>(gdn->output(1));
+    present_state->get_output_tensor(0).set_names({"cache_params.present.recurrent_state.0"});
+
+    ParameterVector params{query, key, value, recurrent_state, gate, beta};
+    return std::make_shared<ov::Model>(ResultVector{out, present_state}, params);
+}
+
+// Reference graph for build_fusable_per_key_gate_model(): the gate keeps its key dim, [B*L, H, K],
+// while beta is flattened to [B*L, H].
+std::shared_ptr<ov::Model> build_reference_fused_per_key_gate_model(const Dimension& batch, const Dimension& tokens) {
+    auto query = ov::test::utils::make_param(element::f32, PartialShape{batch, tokens, 4, 8}, "query");
+    auto key = ov::test::utils::make_param(element::f32, PartialShape{batch, tokens, 4, 8}, "key");
+    auto value = ov::test::utils::make_param(element::f32, PartialShape{batch, tokens, 4, 6}, "value");
+    auto recurrent_state =
+        ov::test::utils::make_param(element::f32, PartialShape{batch, 4, 8, 6}, "past_recurrent_state");
+    recurrent_state->get_output_tensor(0).set_names({"cache_params.past.recurrent_state.0"});
+    auto gate = ov::test::utils::make_param(element::f32, PartialShape{batch, tokens, 4, 8}, "gate");
+    auto beta = ov::test::utils::make_param(element::f32, PartialShape{batch, tokens, 4}, "beta");
+
+    const auto read_value = std::make_shared<v3::ReadValue>(recurrent_state->output(0), "cache_param_0");
+
+    auto subseq_begins = ov::test::utils::make_param(element::i32, PartialShape{-1}, "subsequence_begins");
+    auto block_indices = ov::test::utils::make_param(element::i32, PartialShape{-1}, "la.block_indices");
+    auto block_indices_begins = ov::test::utils::make_param(element::i32, PartialShape{-1}, "la.block_indices_begins");
+    auto past_lens = ov::test::utils::make_param(element::i32, PartialShape{-1}, "la.past_lens");
+    auto cache_interval = ov::test::utils::make_param(element::i32, PartialShape{-1}, "la.cache_interval");
+    auto state_table = ov::test::utils::make_param(element::dynamic,
+                                                   PartialShape{Dimension::dynamic(), 4, 6, 8},
+                                                   "gated_delta_state_table.0");
+
+    const auto paged_gdn_out = build_paged_gdn_block(query,
+                                                     key,
+                                                     value,
+                                                     gate,
+                                                     beta,
+                                                     state_table,
+                                                     subseq_begins,
+                                                     block_indices,
+                                                     block_indices_begins,
+                                                     past_lens,
+                                                     cache_interval,
+                                                     "GatedDeltaNet",
+                                                     /*per_key_gate=*/true);
+
+    auto out = std::make_shared<v0::Result>(paged_gdn_out);
+    auto present_state = std::make_shared<v0::Result>(read_value->output(0));
+    present_state->get_output_tensor(0).set_names({"cache_params.present.recurrent_state.0"});
+
+    ParameterVector params{query,
+                           key,
+                           value,
+                           recurrent_state,
+                           gate,
+                           beta,
+                           subseq_begins,
+                           block_indices,
+                           block_indices_begins,
+                           past_lens,
+                           cache_interval,
+                           state_table};
+    return std::make_shared<ov::Model>(ResultVector{out, present_state}, params);
+}
+
 }  // namespace
 
 class PagedGatedDeltaNetFusionTest : public ::TransformationTestsF {};
@@ -468,4 +549,32 @@ TEST_F(PagedGatedDeltaNetFusionTest, RestoredOutputKeepsValueHeadsForGroupedQuer
             EXPECT_EQ(result->get_input_partial_shape(0), (PartialShape{2, 3, 4, 6}));
         }
     }
+}
+
+namespace {
+void check_per_key_gate_inputs(const std::shared_ptr<ov::Model>& model, const PartialShape& expected_gate) {
+    size_t paged_count = 0;
+    for (const auto& node : model->get_ordered_ops()) {
+        if (const auto paged = ov::as_type_ptr<internal::PagedGatedDeltaNet>(node)) {
+            ++paged_count;
+            EXPECT_EQ(paged->get_input_partial_shape(4), expected_gate);
+            EXPECT_EQ(paged->get_input_partial_shape(5).rank(), Rank(2));
+        }
+    }
+    EXPECT_EQ(paged_count, 1u);
+}
+}  // namespace
+
+TEST_F(PagedGatedDeltaNetFusionTest, FlattensPerKeyGateKeepingKeyDim) {
+    model = build_fusable_per_key_gate_model(2, 3);
+    model_ref = build_reference_fused_per_key_gate_model(2, 3);
+    run_paged_gated_delta_net_fusion(model);
+    check_per_key_gate_inputs(model, PartialShape{6, 4, 8});
+}
+
+TEST_F(PagedGatedDeltaNetFusionTest, FlattensPerKeyGateKeepingKeyDimDynamicBatchAndTokens) {
+    model = build_fusable_per_key_gate_model(Dimension::dynamic(), Dimension::dynamic());
+    model_ref = build_reference_fused_per_key_gate_model(Dimension::dynamic(), Dimension::dynamic());
+    run_paged_gated_delta_net_fusion(model);
+    check_per_key_gate_inputs(model, PartialShape{-1, 4, 8});
 }
