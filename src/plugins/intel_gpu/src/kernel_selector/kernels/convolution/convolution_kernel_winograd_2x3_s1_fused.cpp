@@ -4,6 +4,8 @@
 
 #include "convolution_kernel_winograd_2x3_s1_fused.h"
 
+#include <limits>
+
 namespace kernel_selector {
 
 ParamsKey ConvolutionKernel_Winograd_2x3_s1_fused::GetSupportedKey() const {
@@ -139,6 +141,15 @@ bool ConvolutionKernel_Winograd_2x3_s1_fused::Validate(const Params& p) const {
     if (input.PitchesDifferFromLogicalDims() || input.GetFirstElementOffset() != 0 || params.padding_begin.x != params.padding_end.x ||
         params.padding_begin.y != params.padding_end.y || output.X().pad.before != 0 || output.X().pad.after != 0 || output.Y().pad.before != 0 ||
         output.Y().pad.after != 0) {
+        DO_NOT_USE_THIS_KERNEL(p.layerID);
+    }
+
+    // The kernel indexes the output, the weights (4x3 winograd values per input and output feature) and the input
+    // relative to the first row of a tile (up to padding_begin.y rows above the input) with 32-bit unsigned offsets.
+    const uint64_t input_rows = static_cast<uint64_t>(input.Y().v) + params.padding_begin.y;
+    const uint64_t weights_size = static_cast<uint64_t>(params.weights.IFM().v) * params.weights.OFM().v * 4 * 3;
+    if (input_rows * input.X().v * input.Feature().v > std::numeric_limits<uint32_t>::max() || weights_size > std::numeric_limits<uint32_t>::max() ||
+        output.PhysicalSize() > std::numeric_limits<uint32_t>::max()) {
         DO_NOT_USE_THIS_KERNEL(p.layerID);
     }
 

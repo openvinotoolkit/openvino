@@ -26,6 +26,8 @@
 #include <fstream>
 #include <tuple>
 
+#include "convolution/convolution_kernel_winograd_2x3_s1_fused.h"
+#include "convolution/convolution_kernel_winograd_6x3_s1_fused.h"
 #include "convolution_inst.h"
 #include "primitive_inst_test_helper.h"
 #ifdef ENABLE_ONEDNN_FOR_GPU
@@ -14332,9 +14334,13 @@ class convolution_gpu_winograd_input_padding : public ::testing::TestWithParam<c
 template <typename T>
 void test_convolution_winograd_input_padding(const conv_winograd_input_padding_params& p) {
     // The stateless cases need an engine of their own: building a network writes enable_large_allocations into its
-    // engine, and get_test_default_config() would then pass it on to all later tests on the shared test engine.
-    const auto stateless_engine = p.stateless ? create_test_engine() : nullptr;
-    auto& engine = p.stateless ? *stateless_engine : get_test_engine();
+    // engine, and get_test_default_config() would then pass it on to all later tests on the shared test engine. It is
+    // created on the shared engine's device, so it shares its OpenCL context and set_values() can fill its buffers
+    // through the shared test stream.
+    auto& shared_engine = get_test_engine();
+    const auto stateless_engine =
+        p.stateless ? cldnn::engine::create(shared_engine.type(), shared_engine.runtime_type(), shared_engine.get_device()) : nullptr;
+    auto& engine = p.stateless ? *stateless_engine : shared_engine;
     if (!engine.get_device_info().supports_fp16)
         GTEST_SKIP() << "The test is skipped (cl_khr_fp16 is not supported).";
     // The winograd kernels require sub-group functions.
@@ -14510,3 +14516,85 @@ INSTANTIATE_TEST_SUITE_P(
     [](const testing::TestParamInfo<conv_winograd_input_padding_params>& info) {
         return std::string(info.param.name);
     });
+
+// The fused winograd kernels index the output, the weights (8x3 or 4x3 winograd values per input and output feature) and
+// the input relative to the first row of a tile (up to padding_begin.y rows above the input) with 32-bit unsigned offsets,
+// so Validate() must reject larger inputs, weights and outputs. Such f16 tensors take 8 GiB or more: the test calls
+// Validate() on kernel selector params, which allocate nothing.
+namespace {
+template <typename Kernel>
+class winograd_kernel_for_test : public Kernel {
+public:
+    using Kernel::Validate;
+};
+
+struct winograd_offset_range_case {
+    const char* name;
+    size_t in_f, out_f, x, y;  // input X and Y; the output is (x - 2 + 2 * pad) x (y - 2 + 2 * pad)
+    uint32_t pad;              // symmetric
+    bool accepted;
+};
+
+// byxf f16 input and output, batch 1, 3x3 weights, stride 1: all other conditions of Validate() hold.
+kernel_selector::convolution_params make_winograd_params(const winograd_offset_range_case& c) {
+    namespace ks = kernel_selector;
+    const size_t out_x = c.x - 2 + 2 * c.pad;
+    const size_t out_y = c.y - 2 + 2 * c.pad;
+    ks::convolution_params params;
+    params.layerID = c.name;
+    // Dims are listed innermost first: byxf is {f, x, y, b}, oiyx is {x, y, i, o}.
+    params.inputs = {ks::DataTensor(std::vector<size_t>{c.in_f, c.x, c.y, 1}, ks::Datatype::F16, ks::DataLayout::byxf)};
+    params.outputs = {ks::DataTensor(std::vector<size_t>{c.out_f, out_x, out_y, 1}, ks::Datatype::F16, ks::DataLayout::byxf)};
+    params.weights = ks::WeightsTensor(std::vector<size_t>{3, 3, c.in_f, c.out_f}, ks::WeightsType::F16, ks::WeightsLayout::oiyx);
+    params.filterSize = {3, 3};
+    params.stride = {1, 1};
+    params.dilation = {1, 1};
+    params.padding_begin = {c.pad, c.pad};
+    params.padding_end = {c.pad, c.pad};
+    return params;
+}
+
+// weights_cases: the weights bound depends on the kernel.
+template <typename Kernel>
+void test_winograd_offset_range(std::initializer_list<winograd_offset_range_case> weights_cases) {
+    // 2^32 elements are rejected. Input elements: (y + pad) * x * in_f.
+    std::vector<winograd_offset_range_case> cases = {
+        {"small", 64, 64, 32, 32, 1, true},
+        // Input of 8192 * 8192 * 64 = 2^32 elements (the output, 8190 * 8190 * 32, fits); 8191 rows fit.
+        {"input_2^32", 64, 32, 8192, 8192, 0, false},
+        {"input_below_2^32", 64, 32, 8192, 8191, 0, true},
+        // 1023 rows of 65536 * 64 (2^32 - 2^22 elements) fit, but not with the top padding row: (1023 + 1) * 2^22 = 2^32.
+        {"input_rows_below_2^32", 64, 64, 65536, 1023, 0, true},
+        {"input_rows_with_top_pad_2^32", 64, 64, 65536, 1023, 1, false},
+        // Output of 1024 * 65536 * 64 = 2^32 elements (the input, (1024 + 1) * 65536 * 32, fits); 1023 rows fit.
+        {"output_2^32", 32, 64, 65536, 1024, 1, false},
+        {"output_below_2^32", 32, 64, 65536, 1023, 1, true},
+    };
+    cases.insert(cases.end(), weights_cases);
+    winograd_kernel_for_test<Kernel> kernel;
+    for (const auto& c : cases) {
+        const auto params = make_winograd_params(c);
+        const auto& input = params.inputs[0];
+        ASSERT_EQ(std::make_tuple(input.Feature().v, input.X().v, input.Y().v), std::make_tuple(c.in_f, c.x, c.y)) << c.name;
+        EXPECT_EQ(kernel.Validate(params), c.accepted) << c.name;
+    }
+}
+}  // namespace
+
+TEST(convolution_gpu_winograd_offset_range, fused_6x3_validate) {
+    // 8 * 3 weights per input and output feature: 13376 * 13376 * 24 = 4,294,017,024 fit, 13408 * 13376 * 24 = 4,304,289,792
+    // (above 2^32) do not.
+    test_winograd_offset_range<kernel_selector::ConvolutionKernel_Winograd_6x3_s1_fused>({
+        {"weights_below_2^32", 13376, 13376, 32, 32, 1, true},
+        {"weights_above_2^32", 13408, 13376, 32, 32, 1, false},
+    });
+}
+
+TEST(convolution_gpu_winograd_offset_range, fused_2x3_validate) {
+    // 4 * 3 weights per input and output feature: 18912 * 18912 * 12 = 4,291,964,928 fit, 18944 * 18912 * 12 = 4,299,227,136
+    // (above 2^32) do not.
+    test_winograd_offset_range<kernel_selector::ConvolutionKernel_Winograd_2x3_s1_fused>({
+        {"weights_below_2^32", 18912, 18912, 32, 32, 1, true},
+        {"weights_above_2^32", 18944, 18912, 32, 32, 1, false},
+    });
+}
