@@ -1,0 +1,42 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-12-02-56-31-191-48919132460",
+  "timestamp": "2026-12-12T02:56:31Z",
+  "run_id": "48919132460",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48919132460",
+  "workflow_name": "Linux ARM64 (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "40002",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40002",
+  "author": "clee30",
+  "category": "Infrastructure",
+  "title": "Jobs cancelled by self-hosted runner shutdown signal",
+  "signature": "runner has received a shutdown signal operation was canceled|Infrastructure",
+  "signature_hash": "39e65673e42b712c",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build / Build",
+      "conclusion": "failure",
+      "symptom": "Build compiled and packaged OpenVINO (Successfully built openvino), then the self-hosted runner received a shutdown signal and the Cmake build step was cancelled"
+    },
+    {
+      "name": "ci/gha_overall_status_linux_arm64",
+      "conclusion": "failure",
+      "symptom": "Aggregate status gate exits 1 because the Build job did not succeed"
+    }
+  ],
+  "key_errors": [
+    "##[error]The runner has received a shutdown signal. This can happen when the runner service is stopped, or a manually started runner is canceled.",
+    "##[error]The operation was canceled.",
+    "##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "The self-hosted ARM64 runner (aks-linux-16-cores-32gb-arm-j8rxl-runner-w5b2v) received a shutdown signal (runner service stopped or runner cancelled) at 2026-12-12T02:46:41Z, just after the wheel was built (Successfully built openvino at 02:46:31Z) and while the job was in the sccache stats step. Step metadata marks the Cmake build - OpenVINO step as cancelled and no step as failed, and the log has no compiler or test error, so PR #40002 did not cause the failure. The overall-status job failed only because the Build job did not succeed.",
+  "reproduction_steps": "N/A",
+  "recommended_actions": [
+    "Remediation requested via remediate_transient_failure: re-run failed jobs if PR #40002 is still queued, otherwise the job decides on re-add.",
+    "Infrastructure: check the aks-linux-16-cores-32gb-arm runner pool for pod eviction, scale-down or service restart events around 2026-12-12T02:46:41Z.",
+    "No code change is required for PR #40002 based on this log."
+  ],
+  "prevention_strategies": "Runner pool owners should drain runners before maintenance or scale-down and alert on runner shutdown signals. Merge-queue retries for runner-shutdown cancellations keep such events from failing otherwise healthy PRs.",
+  "historical_context": "Pattern 39e65673e42b712c (runner shutdown signal cancels jobs, Infrastructure) was previously recorded on runs 33998569451 (Linux ARM64, PR 37918), 43200774181 (Windows, PR 39717) and 47251490404 (Linux, PR 40583). This run raises its count to 4. Other shutdown-signal investigations on Linux ARM64 (PRs 35116 and 39653) are stored under different signatures and are not counted here."
+}

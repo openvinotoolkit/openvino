@@ -2,23 +2,25 @@
   "schema_version": "1.0",
   "signature": "runner has received a shutdown signal operation was canceled|Infrastructure",
   "signature_hash": "39e65673e42b712c",
-  "title": "iGPU tests cancelled by self-hosted runner shutdown signal",
+  "title": "Jobs cancelled by self-hosted runner shutdown signal",
   "category": "Infrastructure",
-  "count": 3,
+  "count": 4,
   "first_seen": "2026-09-05T23:49:53Z",
-  "last_seen": "2026-12-04T03:55:37Z",
+  "last_seen": "2026-12-12T02:56:31Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/48919132460",
     "https://github.com/openvinotoolkit/openvino/actions/runs/47251490404",
     "https://github.com/openvinotoolkit/openvino/actions/runs/43200774181",
     "https://github.com/openvinotoolkit/openvino/actions/runs/33998569451"
   ],
   "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/40002",
     "https://github.com/openvinotoolkit/openvino/pull/40583",
     "https://github.com/openvinotoolkit/openvino/pull/39717",
     "https://github.com/openvinotoolkit/openvino/pull/37918"
   ],
   "recent_timestamps": [
-    "2026-12-04T03:55:37Z"
+    "2026-12-12T02:56:31Z"
   ],
   "rerun_search_string": null
 }
