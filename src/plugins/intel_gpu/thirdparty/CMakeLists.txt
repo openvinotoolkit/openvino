@@ -185,6 +185,16 @@ if(ENABLE_ONEDNN_FOR_GPU)
             set(ONEDNN_ENABLE_LTO ${ENABLE_LTO})
         endif()
 
+        set(onednn_build_byproducts "${onednn_lib_path}")
+        if(OV_TIDY_STAGED_ONEDNN_LIBRARY)
+            if(NOT OV_TIDY_STAGED_ONEDNN_HEADERS OR NOT EXISTS "${onednn_lib_path}")
+                message(FATAL_ERROR "The staged oneDNN library is required for the SYCL clang-tidy link")
+            endif()
+            # The staged link reads the verified archive directly. A byproduct
+            # edge would schedule the external build even with staged headers.
+            unset(onednn_build_byproducts)
+        endif()
+
         ExternalProject_Add(onednn_gpu_build${SUFFIX}
             # Directory Options:
             PREFIX "${ONEDNN_PREFIX_DIR}"
@@ -224,7 +234,7 @@ if(ENABLE_ONEDNN_FOR_GPU)
                 # Thus we pass it via CMAKE_CACHE_ARGS
                 ${onednn_gpu_cache_args}
             # Build Step Options:
-            BUILD_BYPRODUCTS ${onednn_lib_path}
+            BUILD_BYPRODUCTS ${onednn_build_byproducts}
             BUILD_ALWAYS ${ONEDNN_GPU_BUILD_ALWAYS}
             # Target Options:
             EXCLUDE_FROM_ALL ON
@@ -276,7 +286,13 @@ if(ENABLE_ONEDNN_FOR_GPU)
             INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "$<BUILD_INTERFACE:${LIB_INCLUDE_DIRS}>"
             INTERFACE_COMPILE_DEFINITIONS "${LIB_DEFINITIONS}"
         )
-        add_dependencies(onednn_gpu_tgt${SUFFIX} onednn_gpu_build${SUFFIX})
+        if(OV_TIDY_STAGED_ONEDNN_HEADERS)
+            if(NOT GPU_RUNTIME STREQUAL "SYCL" OR NOT EXISTS "${ONEDNN_INSTALL_DIR}/include/oneapi/dnnl/dnnl_config.h")
+                message(FATAL_ERROR "Staged oneDNN headers are required for the SYCL clang-tidy object build")
+            endif()
+        else()
+            add_dependencies(onednn_gpu_tgt${SUFFIX} onednn_gpu_build${SUFFIX})
+        endif()
 
         if(NOT BUILD_SHARED_LIBS)
             ov_install_static_lib(onednn_gpu_tgt${SUFFIX} ${OV_CPACK_COMP_CORE})

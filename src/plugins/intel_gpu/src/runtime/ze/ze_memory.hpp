@@ -106,13 +106,16 @@ protected:
     bool _needs_write_back;
 };
 
+#ifdef _WIN32
 struct gpu_dx_buffer : public gpu_usm {
     gpu_dx_buffer(ze_engine* engine, const layout& new_layout, shared_mem_params params);
     shared_mem_params get_internal_params(runtime_types rt_type) const override;
+
 private:
     void* _device;
     void* _resource;
 };
+#endif
 
 struct gpu_media_buffer : public gpu_image2d {
     using d3d11_texture_t = void*;

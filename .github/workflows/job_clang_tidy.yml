@@ -21,7 +21,7 @@ on:
         type: string
         required: true
       build-target:
-        description: 'CMake target to build under clang-tidy (e.g. openvino_intel_gpu_plugin)'
+        description: 'CMake targets to build under clang-tidy, separated by spaces'
         type: string
         required: true
       compile-commands-artifact:
@@ -47,13 +47,69 @@ on:
         description: 'Number of threads for parallel build (hard-coded; nproc and NUMBER_OF_PROCESSORS do not respect container CPU limits)'
         type: string
         required: true
+      prepare-only:
+        description: 'Build without clang-tidy and optionally upload a prepared snapshot'
+        type: boolean
+        default: false
+      prepare-input-profile:
+        description: 'Generate the inputs required for clang-tidy'
+        type: string
+        default: ''
+      sycl-compile-part:
+        description: 'SYCL objects, oneDNN with objects, or link'
+        type: string
+        default: ''
+      finish-prepared-build:
+        description: 'Compile and link a restored build with clang-tidy disabled'
+        type: boolean
+        default: false
+      prepared-inputs-only:
+        description: 'Upload or restore generated inputs for analysis without requiring compiled objects'
+        type: boolean
+        default: false
+      analysis-shard-count:
+        description: 'Number of disjoint clang-tidy shards using the prepared snapshot'
+        type: number
+        default: 1
+      analysis-shard-index:
+        description: 'Zero-based index of this clang-tidy shard'
+        type: number
+        default: 0
+      analysis-largest-source-first:
+        description: 'Run large source files first within each clang-tidy shard'
+        type: boolean
+        default: false
+      prepared-build-artifact:
+        description: 'Build snapshot to upload during preparation or restore in a downstream job'
+        type: string
+        default: ''
+      initial-cmake-extra-args:
+        description: 'CMake overrides for an initial preparation saved before the final configuration'
+        type: string
+        default: ''
+      initial-build-target:
+        description: 'Targets to build in the initial preparation'
+        type: string
+        default: ''
+      initial-prepared-build-artifact:
+        description: 'Artifact containing the initial preparation'
+        type: string
+        default: ''
+      firebuild-experiment:
+        description: 'Cache clang-tidy and linker invocations for the input snapshot'
+        type: boolean
+        default: false
+      firebuild-sycl-compile:
+        description: 'Use the Firebuild compiler cache for the pinned IntelLLVM SYCL preparation'
+        type: boolean
+        default: false
 
 permissions: read-all
 
 jobs:
   Build:
     name: Build
-    timeout-minutes: 60
+    timeout-minutes: ${{ inputs.firebuild-experiment && 90 || 60 }}
     runs-on: ${{ inputs.runner }}
     container:
       image: ${{ inputs.image }}
@@ -84,6 +140,16 @@ jobs:
       CMAKE_BUILD_PARALLEL_LEVEL: ${{ inputs.cmake-build-parallel-level }}
 
     steps:
+      - name: Start worker CPU measurement
+        if: inputs.firebuild-experiment
+        run: |
+          group=$(awk -F: '$1 == "0" { print $3; exit }' /proc/self/cgroup)
+          counters="/sys/fs/cgroup${group%/}/cpu.stat"
+          if [[ -n "$group" && -r "$counters" ]]; then
+            cat "$counters" > "$RUNNER_TEMP/clang-tidy-worker-cpu.stat"
+            date +%s%3N > "$RUNNER_TEMP/clang-tidy-worker-start-ms"
+          fi
+
       - name: Append the environment variable - load SCCACHE_AZURE_CONNECTION_STRING from file
         run: |
           SCCACHE_AZURE_CONNECTION_STRING="$(cat /secrets/sccache/connection-string)"
@@ -95,19 +161,142 @@ jobs:
           echo "✓ Connection string loaded and masked"
 
       - name: Clone OpenVINO
+        if: inputs.prepare-only || inputs.prepared-build-artifact == ''
         uses: ababushk/checkout@dd591a6a2ac25618db4eda86e7e0d938f88cf01b # cherry_pick_retries
         timeout-minutes: 15
         with:
           path: ${{ env.OPENVINO_REPO }}
           submodules: 'recursive'
+          persist-credentials: ${{ inputs.prepared-build-artifact == '' }}
+
+      - name: Download prepared build
+        if: ${{ !inputs.prepare-only && inputs.prepared-build-artifact != '' }}
+        uses: akashchi/download-artifact@d59a9c15fec3fdb7c9adf09464124d00f9c11415 # main
+        with:
+          name: ${{ inputs.prepared-build-artifact }}
+          path: ${{ runner.temp }}
+
+      - name: Restore prepared build
+        if: ${{ !inputs.prepare-only && inputs.prepared-build-artifact != '' }}
+        run: tar -xpf "${RUNNER_TEMP}/prepared-build.tar.gz" -C "${GITHUB_WORKSPACE}"
+
+      - name: Download compiled SYCL inputs
+        if: inputs.sycl-compile-part == 'link'
+        uses: akashchi/download-artifact@d59a9c15fec3fdb7c9adf09464124d00f9c11415 # main
+        with:
+          pattern: clang_tidy_SYCL_*
+          merge-multiple: false
+          path: ${{ runner.temp }}/sycl-parts
+
+      - name: Restore compiled SYCL inputs
+        if: inputs.sycl-compile-part == 'link'
+        run: |
+          staged_objects="$RUNNER_TEMP/sycl-staged-objects"
+          mkdir -p "$staged_objects"
+          for part in onednn-and-objects objects-1 objects-2; do
+            tar --keep-old-files -xpf "$RUNNER_TEMP/sycl-parts/clang_tidy_SYCL_$part/objects.tar.gz" -C "$staged_objects"
+          done
+          printf 'OV_SYCL_STAGED_OBJECTS_DIR=%s\n' "$staged_objects" >> "$GITHUB_ENV"
+          onednn="$BUILD_DIR/src/plugins/intel_gpu/thirdparty"
+          archive="$RUNNER_TEMP/sycl-parts/clang_tidy_SYCL_onednn-and-objects/onednn.tar.gz"
+          cd "$onednn" || exit
+          tar -xOf "$archive" onednn-headers.sha256 | sha256sum --check
+          tar -xpf "$archive" onednn_gpu_install/lib
+          tar -xOf "$archive" onednn-library.sha256 | sha256sum --check
+
+      - name: Identify Firebuild cache inputs
+        if: inputs.firebuild-experiment
+        id: tidy_cache_inputs
+        env:
+          ANALYSIS_PROFILE: ${{ inputs.compile-commands-artifact }}
+          BUILD_IMAGE: ${{ inputs.image }}
+          FIREBUILD_SYCL_COMPILE: ${{ inputs.firebuild-sycl-compile }}
+        run: |
+          git_src=(git -c "safe.directory=${OPENVINO_REPO}" -C "${OPENVINO_REPO}")
+          # Keep the compiler time macros stable across preparation and analysis.
+          source_epoch=$("${git_src[@]}" show -s --format=%ct HEAD)
+          printf 'SOURCE_DATE_EPOCH=%s\n' "$source_epoch" >> "$GITHUB_ENV"
+          if [[ "$FIREBUILD_SYCL_COMPILE" == true ]]; then
+            [[ "${CC##*/}" == icx && "${CXX##*/}" == icpx ]]
+            printf '%s\n' 'CMAKE_C_COMPILER_LAUNCHER=' 'CMAKE_CXX_COMPILER_LAUNCHER=' >> "$GITHUB_ENV"
+          fi
+          # Archive metadata can change on a rerun. Firebuild validates each process's file inputs.
+          snapshot=$("${git_src[@]}" rev-parse HEAD)
+          key=$({
+            printf '%s\n' "$snapshot" "$ANALYSIS_PROFILE" "$BUILD_IMAGE" "$FIREBUILD_SYCL_COMPILE"
+            dpkg-query -W -f='${Package}=${Version}\n' | LC_ALL=C sort
+          } | sha256sum | cut -d ' ' -f 1)
+          printf 'key=clang-tidy-v1-%s\n' "$key" >> "$GITHUB_OUTPUT"
+          printf 'Firebuild input snapshot %s\n' "$snapshot"
+
+      - name: Capture prepared Ninja recipes
+        if: ${{ inputs.firebuild-experiment && !inputs.prepare-only && !inputs.finish-prepared-build && inputs.prepared-build-artifact != '' }}
+        env:
+          BUILD_TARGET: ${{ inputs.build-target }}
+        run: |
+          read -r -a build_targets <<< "$BUILD_TARGET"
+          cd "$BUILD_DIR"
+          ninja -f "build-${CMAKE_BUILD_TYPE}.ninja" -t commands "${build_targets[@]}" > "${RUNNER_TEMP}/prepared-ninja-commands.txt"
+
+      - name: Use the preprocessor compiler cache for shared builds
+        if: inputs.prepared-build-artifact != '' || inputs.prepare-only
+        run: echo 'SCCACHE_DIRECT=false' >> "$GITHUB_ENV"
+
+      - name: Start compiler cache before Firebuild
+        if: inputs.firebuild-experiment && !inputs.firebuild-sycl-compile && (inputs.prepare-only || inputs.finish-prepared-build || inputs.prepared-build-artifact == '')
+        env:
+          SCCACHE_IDLE_TIMEOUT: '0'
+        run: sccache --start-server
+
+      - name: Prepare SYCL clang-tidy adapter
+        if: contains(inputs.cmake-extra-args, '/.github/scripts/clang_tidy_sycl.py')
+        run: chmod +x "${OPENVINO_REPO}/.github/scripts/clang_tidy_sycl.py"
 
       - name: CMake configure
         env:
           CMAKE_EXTRA_ARGS: ${{ inputs.cmake-extra-args }}
+          FIREBUILD_EXPERIMENT: ${{ inputs.firebuild-experiment }}
+          ENABLE_CLANG_TIDY: ${{ (inputs.prepare-only || inputs.finish-prepared-build) && 'OFF' || 'ON' }}
+          PREPARE_ONLY: ${{ inputs.prepare-only }}
+          PREPARE_INPUT_PROFILE: ${{ inputs.prepare-input-profile }}
+          SYCL_COMPILE_PART: ${{ inputs.sycl-compile-part }}
+          INITIAL_CMAKE_EXTRA_ARGS: ${{ inputs.initial-cmake-extra-args }}
+          INITIAL_BUILD_TARGET: ${{ inputs.initial-build-target }}
+          INITIAL_ARTIFACT: ${{ inputs.initial-prepared-build-artifact }}
+          FINAL_ARTIFACT: ${{ inputs.prepared-build-artifact }}
         run: |
+          staging_args=()
+          if [[ -n "$PREPARE_INPUT_PROFILE" ]]; then
+            staging_args=(-DCMAKE_ADD_CUSTOM_COMMAND_DEPENDS_EXPLICIT_ONLY=ON)
+          fi
+          if [[ "$SYCL_COMPILE_PART" == link ]]; then
+            launcher="$OPENVINO_REPO/.github/scripts/sycl_clang_tidy_object_targets.py"
+            chmod +x "$launcher"
+            CMAKE_C_COMPILER_LAUNCHER=$launcher
+            CMAKE_CXX_COMPILER_LAUNCHER=$launcher
+          fi
+          linker_args=()
+          # Rebuilt Arm Compute Library archives make plugin link caching ineffective on aarch64.
+          if [[ "$FIREBUILD_EXPERIMENT" == true && "$(uname -m)" != aarch64 ]]; then
+            linker="$OPENVINO_REPO/.github/scripts/firebuild_link.sh"
+            chmod +x "$linker"
+            linker_args=("-DCMAKE_C_LINKER_LAUNCHER=$linker" "-DCMAKE_CXX_LINKER_LAUNCHER=$linker")
+          fi
+          if [[ -n "${INITIAL_CMAKE_EXTRA_ARGS}${INITIAL_BUILD_TARGET}${INITIAL_ARTIFACT}" ]]; then
+            if [[ "${PREPARE_ONLY}" != true ||
+                  -z "${INITIAL_CMAKE_EXTRA_ARGS}" || -z "${INITIAL_BUILD_TARGET}" ||
+                  -z "${INITIAL_ARTIFACT}" || -z "${FINAL_ARTIFACT}" || "${INITIAL_ARTIFACT}" == "${FINAL_ARTIFACT}" ]]; then
+              echo 'Initial preparation requires complete build inputs and two distinct artifacts'
+              exit 1
+            fi
+            if [[ -e "${BUILD_DIR}" ]]; then
+              echo 'Initial preparation requires a clean build directory'
+              exit 1
+            fi
+          fi
           cmake \
             -G "${CMAKE_GENERATOR}" \
-            -DENABLE_CLANG_TIDY=ON \
+            -DENABLE_CLANG_TIDY="${ENABLE_CLANG_TIDY}" \
             -DENABLE_PROFILING_ITT=FULL \
             -DENABLE_DEBUG_CAPS=ON \
             -DSELECTIVE_BUILD=COLLECT \
@@ -118,20 +307,191 @@ jobs:
             ${CMAKE_EXTRA_ARGS} \
             -DCMAKE_C_COMPILER_LAUNCHER="${CMAKE_C_COMPILER_LAUNCHER}" \
             -DCMAKE_CXX_COMPILER_LAUNCHER="${CMAKE_CXX_COMPILER_LAUNCHER}" \
+            "${linker_args[@]}" "${staging_args[@]}" \
             -S "${OPENVINO_REPO}" \
-            -B "${BUILD_DIR}"
+            -B "${BUILD_DIR}" \
+            ${INITIAL_CMAKE_EXTRA_ARGS}
 
-      - name: Cmake build with clang-tidy enabled
+      - name: Restore Firebuild cache
+        if: inputs.firebuild-experiment && inputs.prepare-input-profile == ''
+        id: tidy_cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: ${{ steps.tidy_cache_inputs.outputs.key }}
+          path: ${{ runner.temp }}/firebuild-clang-tidy
+
+      - name: CMake build
         env:
-          BUILD_TARGET: ${{ inputs.build-target }}
+          BUILD_TARGET: ${{ inputs.initial-prepared-build-artifact != '' && inputs.initial-build-target || inputs.build-target }}
+          INITIAL_BUILD_TARGET: ${{ inputs.initial-build-target }}
           BUILD_EXTRA_ARGS: ${{ inputs.build-extra-args }}
+          FIREBUILD_EXPERIMENT: ${{ inputs.firebuild-experiment }}
+          FIREBUILD_PREPARE_ONLY: ${{ inputs.prepare-only || inputs.finish-prepared-build }}
+          FIREBUILD_SYCL_COMPILE: ${{ (inputs.prepare-only || inputs.finish-prepared-build) && inputs.firebuild-sycl-compile }}
+          ANALYZE_PREPARED: ${{ inputs.firebuild-experiment && !inputs.prepare-only && !inputs.finish-prepared-build && inputs.prepared-build-artifact != '' }}
+          PREPARE_INPUT_PROFILE: ${{ inputs.prepare-input-profile }}
+          SYCL_COMPILE_PART: ${{ inputs.sycl-compile-part }}
+          PREPARED_INPUTS_ONLY: ${{ inputs.prepared-inputs-only }}
+          ANALYSIS_SHARD_COUNT: ${{ inputs.analysis-shard-count }}
+          ANALYSIS_SHARD_INDEX: ${{ inputs.analysis-shard-index }}
+          ANALYSIS_LARGEST_SOURCE_FIRST: ${{ inputs.analysis-largest-source-first }}
+          FIREBUILD_CACHE_DIR: ${{ runner.temp }}/firebuild-clang-tidy
         run: |
-          cmake \
+          read -r -a build_targets <<< "${BUILD_TARGET}"
+          read -r -a build_flags <<< "${BUILD_EXTRA_ARGS}"
+          if [[ "$PREPARE_INPUT_PROFILE" == cpu ]]; then
+            python3 "$OPENVINO_REPO/.github/scripts/cpu_clang_tidy_input_targets.py" \
+              --build-dir "$BUILD_DIR" --config "$CMAKE_BUILD_TYPE" "${build_targets[@]}" > "$RUNNER_TEMP/cpu-inputs.txt"
+            mapfile -t input_targets < "$RUNNER_TEMP/cpu-inputs.txt"
+            cmake --build "$BUILD_DIR" --config "$CMAKE_BUILD_TYPE" --parallel "$CMAKE_BUILD_PARALLEL_LEVEL" \
+              --target "${input_targets[@]}" -- "${build_flags[@]}"
+            exit
+          fi
+          if [[ -n "$PREPARE_INPUT_PROFILE" ]]; then
+            profile=$PREPARE_INPUT_PROFILE
+            if [[ -n "$INITIAL_BUILD_TARGET" ]]; then
+              profile=ze-no-onednn
+            fi
+            bash "$OPENVINO_REPO/.github/scripts/stage_gpu_clang_tidy_inputs.sh" "$profile" "${build_flags[@]}"
+            exit
+          fi
+          if [[ "$SYCL_COMPILE_PART" == onednn-and-objects ]]; then
+            bash "$OPENVINO_REPO/.github/scripts/run_firebuild_experiment.sh" \
+              cmake --build "$BUILD_DIR" --config "$CMAKE_BUILD_TYPE" --parallel "$CMAKE_BUILD_PARALLEL_LEVEL" \
+              --target onednn_gpu_build -- "${build_flags[@]}"
+          fi
+          if [[ "$SYCL_COMPILE_PART" == objects-* || "$SYCL_COMPILE_PART" == onednn-and-objects ]]; then
+            python3 "$OPENVINO_REPO/.github/scripts/sycl_clang_tidy_object_targets.py" \
+              --build-dir "$BUILD_DIR" --config "$CMAKE_BUILD_TYPE" --part "$SYCL_COMPILE_PART" \
+              "${build_targets[@]}" > "$RUNNER_TEMP/sycl-objects.txt"
+            mapfile -t build_targets < "$RUNNER_TEMP/sycl-objects.txt"
+            build_flags+=(-d keepdepfile)
+          fi
+          build=(cmake \
             --build "${BUILD_DIR}" \
             --parallel "${CMAKE_BUILD_PARALLEL_LEVEL}" \
             --config "${CMAKE_BUILD_TYPE}" \
-            --target "${BUILD_TARGET}" \
-            -- ${BUILD_EXTRA_ARGS}
+            --target "${build_targets[@]}" \
+            -- "${build_flags[@]}")
+          if [[ "$FIREBUILD_EXPERIMENT" == true ]]; then
+            if [[ "$ANALYZE_PREPARED" == true ]]; then
+              build=(python3 "${OPENVINO_REPO}/.github/scripts/run_prepared_clang_tidy.py"
+                --build-dir "$BUILD_DIR" --config "$CMAKE_BUILD_TYPE"
+                --prepared-commands "${RUNNER_TEMP}/prepared-ninja-commands.txt"
+                --jobs "$CMAKE_BUILD_PARALLEL_LEVEL" --shard-count "$ANALYSIS_SHARD_COUNT" --shard-index "$ANALYSIS_SHARD_INDEX")
+              if [[ "$PREPARED_INPUTS_ONLY" == true ]]; then
+                build+=(--inputs-only)
+              fi
+              if [[ "$ANALYSIS_LARGEST_SOURCE_FIRST" == true ]]; then
+                build+=(--largest-source-first)
+              fi
+              build+=("${build_targets[@]}")
+            fi
+            bash "${OPENVINO_REPO}/.github/scripts/run_firebuild_experiment.sh" "${build[@]}"
+          else
+            "${build[@]}"
+          fi
+
+      - name: Package initial prepared build
+        if: inputs.initial-prepared-build-artifact != ''
+        env:
+          PREPARED_INPUTS_ONLY: ${{ inputs.prepared-inputs-only }}
+        run: bash "${OPENVINO_REPO}/.github/scripts/package_clang_tidy_build.sh"
+
+      - name: Upload initial prepared build
+        if: inputs.initial-prepared-build-artifact != ''
+        uses: ababushk/upload-artifact@ebc7d74ace101c08868aed05dba2aaf274b9a2c7 # main
+        with:
+          name: ${{ inputs.initial-prepared-build-artifact }}
+          path: ${{ runner.temp }}/prepared-build.tar.gz
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Configure final preparation
+        if: inputs.initial-prepared-build-artifact != ''
+        env:
+          CMAKE_EXTRA_ARGS: ${{ inputs.cmake-extra-args }}
+        run: |
+          cmake -DENABLE_CLANG_TIDY=OFF ${CMAKE_EXTRA_ARGS} \
+            -S "${OPENVINO_REPO}" -B "${BUILD_DIR}"
+
+      - name: Build final preparation
+        if: inputs.initial-prepared-build-artifact != ''
+        env:
+          PREPARE_INPUT_PROFILE: ${{ inputs.prepare-input-profile }}
+          BUILD_TARGET: ${{ inputs.build-target }}
+          BUILD_EXTRA_ARGS: ${{ inputs.build-extra-args }}
+          FIREBUILD_EXPERIMENT: ${{ inputs.firebuild-experiment }}
+          FIREBUILD_PREPARE_ONLY: ${{ inputs.prepare-only }}
+          FIREBUILD_CACHE_DIR: ${{ runner.temp }}/firebuild-clang-tidy
+        run: |
+          read -r -a build_targets <<< "${BUILD_TARGET}"
+          read -r -a build_flags <<< "${BUILD_EXTRA_ARGS}"
+          if [[ -n "$PREPARE_INPUT_PROFILE" ]]; then
+            bash "$OPENVINO_REPO/.github/scripts/stage_gpu_clang_tidy_inputs.sh" "$PREPARE_INPUT_PROFILE" "${build_flags[@]}"
+            exit
+          fi
+          build=(cmake --build "${BUILD_DIR}" --parallel "${CMAKE_BUILD_PARALLEL_LEVEL}" \
+            --config "${CMAKE_BUILD_TYPE}" --target "${build_targets[@]}" -- "${build_flags[@]}")
+          if [[ "$FIREBUILD_EXPERIMENT" == true ]]; then
+            bash "${OPENVINO_REPO}/.github/scripts/run_firebuild_experiment.sh" "${build[@]}"
+          else
+            "${build[@]}"
+          fi
+
+      - name: Save Firebuild cache
+        if: inputs.firebuild-experiment && inputs.prepare-input-profile == '' && steps.tidy_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: ${{ steps.tidy_cache_inputs.outputs.key }}
+          path: ${{ runner.temp }}/firebuild-clang-tidy
+
+      - name: Package compiled SYCL part
+        if: inputs.sycl-compile-part == 'onednn-and-objects' || startsWith(inputs.sycl-compile-part, 'objects-')
+        env:
+          SYCL_COMPILE_PART: ${{ inputs.sycl-compile-part }}
+          BUILD_TARGET: ${{ inputs.build-target }}
+        run: |
+          archives="$RUNNER_TEMP/sycl-compiled-part"
+          mkdir -p "$archives"
+          read -r -a build_targets <<< "$BUILD_TARGET"
+          python3 "$OPENVINO_REPO/.github/scripts/sycl_clang_tidy_object_targets.py" \
+            --build-dir "$BUILD_DIR" --config "$CMAKE_BUILD_TYPE" --part "$SYCL_COMPILE_PART" \
+            --archive "$archives/objects.tar.gz" --jobs "$CMAKE_BUILD_PARALLEL_LEVEL" "${build_targets[@]}"
+          if [[ "$SYCL_COMPILE_PART" == onednn-and-objects ]]; then
+            cd "$BUILD_DIR/src/plugins/intel_gpu/thirdparty"
+            find onednn_gpu_install/include -type f -print0 | sort -z | xargs -0 sha256sum > "$RUNNER_TEMP/onednn-headers.sha256"
+            find onednn_gpu_install/lib -type f -print0 | sort -z | xargs -0 sha256sum > "$RUNNER_TEMP/onednn-library.sha256"
+            tar --format=pax -I "pigz -p ${CMAKE_BUILD_PARALLEL_LEVEL}" -cf "$archives/onednn.tar.gz" \
+              -C "$RUNNER_TEMP" onednn-headers.sha256 onednn-library.sha256 -C "$PWD" onednn_gpu_install/lib
+          fi
+
+      - name: Upload compiled SYCL part
+        if: inputs.sycl-compile-part == 'onednn-and-objects' || startsWith(inputs.sycl-compile-part, 'objects-')
+        uses: ababushk/upload-artifact@ebc7d74ace101c08868aed05dba2aaf274b9a2c7 # main
+        with:
+          name: clang_tidy_SYCL_${{ inputs.sycl-compile-part }}
+          path: ${{ runner.temp }}/sycl-compiled-part/
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Package prepared build
+        if: inputs.prepare-only && inputs.prepared-build-artifact != ''
+        env:
+          PREPARED_INPUTS_ONLY: ${{ inputs.prepared-inputs-only }}
+        run: bash "${OPENVINO_REPO}/.github/scripts/package_clang_tidy_build.sh"
+
+      - name: Upload prepared build
+        if: inputs.prepare-only && inputs.prepared-build-artifact != ''
+        uses: ababushk/upload-artifact@ebc7d74ace101c08868aed05dba2aaf274b9a2c7 # main
+        with:
+          name: ${{ inputs.prepared-build-artifact }}
+          path: ${{ runner.temp }}/prepared-build.tar.gz
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
 
       - name: Upload compile_commands
         uses: ababushk/upload-artifact@ebc7d74ace101c08868aed05dba2aaf274b9a2c7 # main
@@ -142,5 +502,27 @@ jobs:
           if-no-files-found: 'ignore'
 
       - name: Show sccache stats
-        if: ${{ inputs.show-sccache-stats }}
+        if: inputs.show-sccache-stats && !inputs.firebuild-sycl-compile
         run: ${SCCACHE_PATH} --show-stats
+
+      - name: Report worker CPU measurement
+        if: ${{ always() && inputs.firebuild-experiment }}
+        run: |
+          previous="$RUNNER_TEMP/clang-tidy-worker-cpu.stat"
+          started="$RUNNER_TEMP/clang-tidy-worker-start-ms"
+          group=$(awk -F: '$1 == "0" { print $3; exit }' /proc/self/cgroup)
+          counters="/sys/fs/cgroup${group%/}/cpu.stat"
+          if [[ -n "$group" && -r "$previous" && -r "$started" && -r "$counters" ]]; then
+            elapsed=$(( $(date +%s%3N) - $(< "$started") ))
+            awk -v elapsed="$elapsed" '
+              NR == FNR { before[$1] = $2; next }
+              $1 == "usage_usec" { used = $2 - before[$1] }
+              $1 == "throttled_usec" { throttled = $2 - before[$1] }
+              END {
+                if (elapsed > 0 && used >= 0 && throttled >= 0) {
+                  printf "clang-tidy worker CPU: %d ms elapsed, %.3f CPU seconds, %.3f throttled seconds\n", \
+                      elapsed, used / 1000000, throttled / 1000000
+                }
+              }
+            ' "$previous" "$counters"
+          fi

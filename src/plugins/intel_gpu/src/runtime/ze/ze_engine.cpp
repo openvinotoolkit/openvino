@@ -160,7 +160,11 @@ memory::ptr ze_engine::reinterpret_handle(const layout& new_layout, shared_mem_p
         return std::make_shared<ze::gpu_media_buffer>(this, new_layout, params);
     }
     if (params.mem_type == shared_mem_type::shared_mem_dxbuffer) {
+#ifdef _WIN32
         return std::make_shared<ze::gpu_dx_buffer>(this, new_layout, params);
+#else
+        OPENVINO_THROW("[GPU] Importing D3D11 buffers is only supported on Windows");
+#endif
     }
     OPENVINO_THROW("[GPU] Unsupported shared memory type: ", params.mem_type);
 }
