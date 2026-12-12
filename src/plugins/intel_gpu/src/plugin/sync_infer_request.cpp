@@ -420,6 +420,7 @@ void SyncInferRequest::enqueue() {
     // USM-host output block.
     std::unordered_set<const void*> input_host_ptrs;
     const bool need_alias_detection = !m_output_memory_blocks.empty();
+    bool moe_prefill = false;
 
     for (const auto& it : m_input_ports_map) {
         size_t port_idx = it.first;
@@ -450,6 +451,12 @@ void SyncInferRequest::enqueue() {
             {
                 auto inputs = m_user_inputs.read();
                 user_tensor = inputs->at(port_idx);
+            }
+            if (port.get_names().count("genai_moe_prefill") != 0) {
+                OPENVINO_ASSERT(user_tensor.ptr && !std::dynamic_pointer_cast<ov::IRemoteTensor>(user_tensor.ptr) &&
+                                    user_tensor.ptr->get_element_type() == ov::element::u8 && user_tensor.ptr->get_size() == 1,
+                                "genai_moe_prefill requires a host u8 tensor with one element");
+                moe_prefill = *static_cast<const uint8_t*>(user_tensor.ptr->data()) != 0;
             }
             // ensure user tensor is contiguous
             const auto contiguous_tensor = ensure_contiguous(user_tensor.ptr);
@@ -525,6 +532,7 @@ void SyncInferRequest::enqueue() {
     }
 
     network->set_shape_predictor(m_shape_predictor);
+    network->set_moe_prefill(moe_prefill);
 
     m_internal_outputs.clear();
 

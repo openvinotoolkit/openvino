@@ -64,6 +64,7 @@ public:
     // v2: added the compile-time runtime tag (rt=) to partition OCL/ZE blobs.
     // v3: custom primitives persist dispatch rules and their shape-inference operation.
     static constexpr uint32_t runtime_requirements_version = 3;
+    static constexpr uint32_t external_les_requirements_version = 4;
 
     // Magic marker that prefixes the compatibility-descriptor block in the exported blob, letting
     // the importer reject blobs that lack it (e.g. produced by an OpenVINO build predating this
@@ -105,6 +106,7 @@ public:
     }
 
 private:
+    void clear_les_predictor_config();
     void export_payload(cldnn::BinaryOutputBuffer& ob) const;
 
     RemoteContextImpl::Ptr m_context;
@@ -117,6 +119,7 @@ private:
     std::shared_ptr<ov::Tensor> _backing_tensor;
     std::vector<std::shared_ptr<Graph>> m_graphs;
     bool m_loaded_from_cache;
+    bool m_external_les_predictor_required = false;
     std::string m_runtime_requirements;
 
     // The member m_weight_sharing_context holds the context for weight sharing currently used by cross-plugin sharing.

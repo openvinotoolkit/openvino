@@ -186,6 +186,11 @@ ExecutionConfig ExecutionConfig::clone() const {
     return new_config;
 }
 
+void ExecutionConfig::clear_les_predictor() {
+    m_user_properties.erase(ov::intel_gpu::les_predictor.name());
+    m_les_predictor.value.reset();
+}
+
 bool ExecutionConfig::visit_attributes(ov::AttributeVisitor& visitor) {
     // The envelope selector is not part of the existing positional graph codec.
     auto properties = m_user_properties;

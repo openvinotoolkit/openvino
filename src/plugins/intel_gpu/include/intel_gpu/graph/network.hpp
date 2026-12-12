@@ -17,13 +17,15 @@
 #include "intel_gpu/runtime/shape_predictor.hpp"
 #include "intel_gpu/plugin/variable_state.hpp"
 
-#include <map>
-#include <vector>
-#include <unordered_map>
-#include <string>
-#include <memory>
+#include <functional>
 #include <list>
+#include <map>
+#include <memory>
 #include <set>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace ov::intel_gpu {
 class OutputMemoryBlock;
@@ -247,6 +249,12 @@ public:
     const ov::intel_gpu::VariablesMap& get_variables() const;
     const ov::intel_gpu::VariablesInfoMap& get_variables_info() const;
     void set_reuse_variable_mem(bool reuse = false);
+    void set_moe_prefill(bool prefill) {
+        _moe_prefill = prefill;
+    }
+    bool is_moe_prefill() const {
+        return _moe_prefill;
+    }
     bool is_reuse_variable_mem() const {
         return _reuse_variable_mem;
     }
@@ -255,6 +263,9 @@ public:
 
     std::shared_ptr<ShapePredictor> get_shape_predictor() { return _shape_predictor; }
     void set_shape_predictor(std::shared_ptr<ShapePredictor> shape_predictor) { _shape_predictor = shape_predictor; }
+    void set_shutdown_callback(std::function<void()> callback) {
+        _shutdown_callback = std::move(callback);
+    }
 
 #ifdef GPU_DEBUG_CONFIG
     int64_t get_current_iteration_num() const { return iteration; }
@@ -276,6 +287,7 @@ private:
     bool _enable_profiling = false;
     bool _reset_arguments;
     bool _reuse_variable_mem = false;
+    bool _moe_prefill = false;
 
     /* Common memory pointer for shape_info */
     memory::ptr _shape_info_ptr;
@@ -318,6 +330,7 @@ private:
     output_chains_map _remote_output_chains;
 
     std::shared_ptr<ShapePredictor> _shape_predictor;
+    std::function<void()> _shutdown_callback;
 
     /// @brief Invalidate the recording of the previous iteration
     void invalidate_recording();

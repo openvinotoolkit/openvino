@@ -3,17 +3,27 @@
 //
 
 #include <algorithm>
+#include <sstream>
 
 #include "common_test_utils/file_utils.hpp"
 #include "common_test_utils/node_builders/moe_builders.hpp"
 #include "common_test_utils/ov_tensor_utils.hpp"
 #include "common_test_utils/test_assertions.hpp"
+#include "intel_gpu/runtime/internal_properties.hpp"
 #include "openvino/core/graph_util.hpp"
+#include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/matmul.hpp"
 #include "openvino/op/reshape.hpp"
+#include "openvino/op/result.hpp"
+#include "openvino/op/sigmoid.hpp"
 #include "openvino/op/subtract.hpp"
+#include "openvino/op/topk.hpp"
 #include "openvino/pass/serialize.hpp"
+#ifdef OV_GPU_WITH_OCL_RT
+#    include "openvino/runtime/intel_gpu/ocl/ocl.hpp"
+#endif
 #include "openvino/runtime/intel_gpu/properties.hpp"
 #include "shared_test_classes/base/ov_subgraph.hpp"
 
@@ -254,6 +264,10 @@ public:
     }
 
 protected:
+    static constexpr int64_t hidden_size = 256;
+    static constexpr size_t expert_count = 8;
+    static constexpr int32_t experts_per_token = 4;
+
     void SetUp() override {
         const auto& [offload_ratio, wp, ds, mmap] = GetParam();
         targetDevice = ov::test::utils::DEVICE_GPU;
@@ -265,7 +279,7 @@ protected:
         // Without a zero point the weights are not centered and the outputs are ~20x larger (up to 0.5), so is the f16 error
         abs_threshold = ds == ov::test::utils::DecompressionType::empty ? 1e-2 : 1e-3;
         rel_threshold = 0.025;
-        const ov::test::MoePatternParams moe_params{{-1, -1, 256}, 4, 8, 512};
+        const ov::test::MoePatternParams moe_params{{-1, -1, hidden_size}, experts_per_token, expert_count, 512};
         // Prefill, then decode steps on the batched GEMV, which falls back to the per-expert loop when the LRU holds
         // fewer experts than top_k
         init_input_shapes({{moe_params.data_shape, {{1, 40, 256}, {1, 1, 256}, {1, 4, 256}}}});
@@ -279,6 +293,8 @@ protected:
                                                   ds,
                                                   false,  // Keep serialized scales/ZPs in their broadcast shapes.
                                                   128);
+
+        configure_moe_model();
         functionRefs = function->clone();
 
         const auto file_prefix = ov::test::utils::generateTestFilePrefix();
@@ -292,6 +308,8 @@ protected:
                          ov::intel_gpu::offload_ratio(offload_ratio),
                          ov::weights_path(bin_path)};
     }
+
+    virtual void configure_moe_model() {}
 
     void compile_model() override {
         // The experts that are offloaded must not be allocated: compare with the same model fully resident, after compilation and
@@ -351,6 +369,111 @@ private:
 TEST_P(MoECompressedOffloadTest, Inference) {
     run();
 }
+
+class MoELearnedPredictorSetupTest : public MoECompressedOffloadTest {};
+
+TEST_P(MoELearnedPredictorSetupTest, ValidatesPredictorBeforeInference) {
+    configuration["GPU_LES_PREDICTOR"] = function;
+    configuration["GPU_MOE_LOOKAHEAD_PREFETCH"] = false;
+    auto compiled = core->compile_model(function, targetDevice, configuration);
+    std::stringstream blob;
+    compiled.export_model(blob);
+
+    configuration["GPU_MOE_LOOKAHEAD_PREFETCH"] = true;
+    const auto missing_heads = testing::HasSubstr("LES predictor: no les_experts.<layer> outputs");
+    OV_EXPECT_THROW(core->compile_model(function, targetDevice, configuration), ov::Exception, missing_heads);
+    OV_EXPECT_THROW(core->import_model(blob, targetDevice, configuration), ov::Exception, missing_heads);
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke_GPU,
+                         MoELearnedPredictorSetupTest,
+                         ::testing::Values(MoECompressedOffloadParams{50, ov::element::u4, ov::test::utils::DecompressionType::full, true}),
+                         MoECompressedOffloadTest::getTestCaseName);
+
+#if defined(OV_GPU_WITH_OCL_RT) && defined(ENABLE_ONEDNN_FOR_GPU)
+class MoELearnedPredictorImportTest : public MoECompressedOffloadTest {
+protected:
+    void configure_moe_model() override {
+        auto second = function->clone();
+        second->get_parameters().front()->output(0).replace(function->get_results().front()->input_value(0));
+        function = std::make_shared<ov::Model>(second->get_results(), function->get_parameters());
+    }
+
+    static std::shared_ptr<ov::Model> make_predictor(size_t predictor_experts);
+};
+
+std::shared_ptr<ov::Model> MoELearnedPredictorImportTest::make_predictor(size_t predictor_experts) {
+    const ov::PartialShape head_input_shape{-1, hidden_size};
+    auto current = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, head_input_shape);
+    auto previous = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, head_input_shape);
+    previous->set_friendly_name("previous");
+    auto weights = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{predictor_experts, hidden_size}, {0.01F});
+    auto current_logits = std::make_shared<ov::op::v0::MatMul>(current, weights, false, true);
+    auto previous_logits = std::make_shared<ov::op::v0::MatMul>(previous, weights, false, true);
+    auto logits = std::make_shared<ov::op::v1::Add>(current_logits, previous_logits);
+    auto scores = std::make_shared<ov::op::v0::Sigmoid>(logits);
+    auto bias = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{predictor_experts}, {0.0F});
+    auto selection = std::make_shared<ov::op::v1::Add>(scores, bias);
+    auto top_k = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{}, {experts_per_token});
+    ov::ResultVector results;
+    for (size_t layer = 0; layer < 2; ++layer) {
+        auto topk = std::make_shared<ov::op::v1::TopK>(selection, top_k, -1, "max", "value");
+        topk->output(1).get_tensor().set_names({"les_experts." + std::to_string(layer)});
+        results.push_back(std::make_shared<ov::op::v0::Result>(topk->output(1)));
+    }
+    return std::make_shared<ov::Model>(results, ov::ParameterVector{current, previous});
+}
+
+TEST_P(MoELearnedPredictorImportTest, ExternalLesPredictorMustBeReattachedOnImport) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    if (!core->get_default_context(targetDevice).is<ov::intel_gpu::ocl::ClContext>()) {
+        GTEST_SKIP() << "LES requires the OpenCL runtime";
+    }
+
+    configuration.insert(ov::num_streams(1));
+    configuration.insert(ov::intel_gpu::moe_lookahead_prefetch(true));
+    auto with_predictor = configuration;
+    with_predictor.insert(ov::intel_gpu::les_predictor(make_predictor(expert_count)));
+    auto compiled = core->compile_model(function, targetDevice, with_predictor);
+    ov::test::CheckNumberOfNodesWithType(compiled, "moe_3gemm_fused_compressed", 2);
+
+    std::ostringstream blob(std::ios::out | std::ios::binary);
+    compiled.export_model(blob);
+    const auto bytes = blob.str();
+    std::istringstream without_predictor(bytes, std::ios::in | std::ios::binary);
+    OV_EXPECT_THROW(core->import_model(without_predictor, targetDevice, configuration),
+                    ov::Exception,
+                    testing::HasSubstr("Importing this compiled blob requires GPU_LES_PREDICTOR"));
+
+    std::istringstream with_reattachment(bytes, std::ios::in | std::ios::binary);
+    auto imported = core->import_model(with_reattachment, targetDevice, with_predictor);
+    std::ostringstream reexported(std::ios::out | std::ios::binary);
+    imported.export_model(reexported);
+    std::istringstream without_reattachment(reexported.str(), std::ios::in | std::ios::binary);
+    OV_EXPECT_THROW(core->import_model(without_reattachment, targetDevice, configuration),
+                    ov::Exception,
+                    testing::HasSubstr("Importing this compiled blob requires GPU_LES_PREDICTOR"));
+}
+
+TEST_P(MoELearnedPredictorImportTest, RejectsMismatchedPredictorExpertCount) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    if (!core->get_default_context(targetDevice).is<ov::intel_gpu::ocl::ClContext>()) {
+        GTEST_SKIP() << "LES requires the OpenCL runtime";
+    }
+
+    configuration.insert(ov::num_streams(1));
+    configuration.insert(ov::intel_gpu::moe_lookahead_prefetch(true));
+    configuration.insert(ov::intel_gpu::les_predictor(make_predictor(expert_count + 1)));
+    OV_EXPECT_THROW(core->compile_model(function, targetDevice, configuration),
+                    ov::Exception,
+                    testing::HasSubstr("does not match the model: experts 9 vs 8, hidden 256 vs 256"));
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke_GPU,
+                         MoELearnedPredictorImportTest,
+                         ::testing::Values(MoECompressedOffloadParams{50, ov::element::u4, ov::test::utils::DecompressionType::full, true}),
+                         MoECompressedOffloadTest::getTestCaseName);
+#endif
 
 // An offloaded layer supports a single stream: more streams are rejected at compilation, not at the first inference
 TEST_P(MoECompressedOffloadTest, SingleStream) {

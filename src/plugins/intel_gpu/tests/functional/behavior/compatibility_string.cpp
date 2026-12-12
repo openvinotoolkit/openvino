@@ -12,6 +12,7 @@
 #include "openvino/runtime/internal_properties.hpp"
 #include "openvino/runtime/intel_gpu/properties.hpp"
 #include "openvino/runtime/properties.hpp"
+#include "intel_gpu/runtime/internal_properties.hpp"
 #include "shared_test_classes/base/ov_behavior_test_utils.hpp"
 
 namespace {
@@ -39,6 +40,51 @@ TEST_F(CompatibilityStringGPU, RuntimeRequirementsIsSupportedAndNonEmpty) {
     OV_ASSERT_NO_THROW(requirements = compiled_model.get_property(ov::runtime_requirements));
     ASSERT_FALSE(requirements.empty());
     std::cout << "[ INFO     ] GPU ov::runtime_requirements = " << requirements << std::endl;
+}
+
+TEST_F(CompatibilityStringGPU, MoeLookaheadPrefetchIsListedForCompiledModel) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    ov::Core core;
+    ov::CompiledModel compiled_model;
+    OV_ASSERT_NO_THROW(compiled_model = core.compile_model(model, ov::test::utils::DEVICE_GPU));
+
+    const auto supported = compiled_model.get_property(ov::supported_properties);
+    ASSERT_NE(std::find(supported.begin(), supported.end(), ov::intel_gpu::moe_lookahead_prefetch.name()), supported.end());
+}
+
+TEST_F(CompatibilityStringGPU, LesPredictorIsWriteOnly) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    ov::Core core;
+    const auto supported = core.get_property(ov::test::utils::DEVICE_GPU, ov::supported_properties);
+    const auto property = std::find_if(supported.begin(), supported.end(), [](const ov::PropertyName& name) {
+        return name == ov::intel_gpu::les_predictor.name();
+    });
+    ASSERT_NE(property, supported.end());
+    EXPECT_FALSE(property->is_mutable());
+}
+
+TEST_F(CompatibilityStringGPU, UnboundPredictorIsNotSerializedOrRequired) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    ov::Core core;
+    auto predictor = ov::test::utils::make_conv_pool_relu();
+    ov::CompiledModel compiled_model;
+    OV_ASSERT_NO_THROW(compiled_model = core.compile_model(model, ov::test::utils::DEVICE_GPU, {{ov::intel_gpu::les_predictor(predictor)}}));
+
+    std::ostringstream blob(std::ios::out | std::ios::binary);
+    OV_ASSERT_NO_THROW(compiled_model.export_model(blob));
+    const auto bytes = blob.str();
+    std::ostringstream predictor_address;
+    predictor_address << static_cast<const void*>(predictor.get());
+    ASSERT_EQ(bytes.find(predictor_address.str()), std::string::npos);
+
+    const auto requirements_version_offset = sizeof(ov::CacheMode) + sizeof(uint64_t);
+    ASSERT_GE(bytes.size(), requirements_version_offset + sizeof(uint32_t));
+    uint32_t requirements_version = 0;
+    std::memcpy(&requirements_version, bytes.data() + requirements_version_offset, sizeof(requirements_version));
+    EXPECT_EQ(requirements_version, 2U);
+
+    std::istringstream input(bytes, std::ios::in | std::ios::binary);
+    OV_ASSERT_NO_THROW(core.import_model(input, ov::test::utils::DEVICE_GPU));
 }
 
 // The plugin advertises compatibility_check among its supported properties.

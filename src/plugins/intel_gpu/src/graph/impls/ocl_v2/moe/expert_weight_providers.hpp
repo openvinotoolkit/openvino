@@ -22,7 +22,9 @@ namespace ov::intel_gpu::ocl::moe {
 // for the network lifetime. This is the behaviour of the non-offloaded (ratio=0) path.
 class ResidentExpertWeightProvider : public IExpertWeightProvider {
 public:
-    void release() override {}
+    std::shared_ptr<IExpertWeightProvider> clone() const override {
+        return std::make_shared<ResidentExpertWeightProvider>();
+    }
     size_t resident_capacity() const override {
         return 0;
     }
@@ -53,20 +55,27 @@ public:
 // Loading metadata (config / bin offsets / weights path) is captured
 // at construction from graph-build time information.
 class OffloadExpertWeightProvider : public IExpertWeightProvider {
+    friend class ExpertPrefetcher;
+
 public:
     OffloadExpertWeightProvider(size_t capacity,
                                 const cldnn::MOECompressed::Config& config,
                                 std::vector<size_t> weight_bin_offsets,
                                 std::filesystem::path weights_path);
+    ~OffloadExpertWeightProvider() override = default;
 
     size_t resident_capacity() const override {
         return _capacity;
+    }
+    size_t demand_top_k() const {
+        return _config.top_k;
     }
     bool is_offloaded() const override {
         return true;
     }
 
-    void release() override {}
+    std::shared_ptr<IExpertWeightProvider> clone() const override;
+    void configure_routed_views(const RoutedWeightViews& inputs, const RoutedWeightViews& slots) override;
     void bind(cldnn::moe_weights& resident) override;
     bool is_bound() const override {
         return _bound;
@@ -79,6 +88,13 @@ public:
 
     LRUCache& cache() {
         return *_cache;
+    }
+
+    void set_metrics_name(std::string name) {
+        _metrics_name = std::move(name);
+        if (_cache) {
+            _cache->set_name(_metrics_name);
+        }
     }
 
     moe_otd::ParallelWeightReader& weight_reader() {
@@ -95,7 +111,10 @@ private:
     std::vector<size_t> _weight_bin_offsets;
     std::filesystem::path _weights_path;
     std::shared_ptr<LRUCache> _cache;
+    std::string _metrics_name;
     moe_otd::ParallelWeightReader _weight_reader;
+    cldnn::moe_weights* _resident = nullptr;
+    std::vector<moe_otd::SlicedTensor> _load_tensors;
     bool _bound = false;
     // Handles of the slot buffers the LRU describes, compared only to detect a re-allocation
     std::vector<const void*> _slot_handles;

@@ -55,6 +55,10 @@ public:
 
     typed_primitive_inst(network& network, fully_connected_node const& node);
 
+    bool has_prepared_weights() const {
+        return !is_dynamic() || (_impl_params->weights_layout && _reordered_weights_cache.has(*_impl_params->weights_layout));
+    }
+
     memory::ptr weights_memory() const {
         if (is_dynamic()) {
             auto weights_mem = _reordered_weights_cache.get(*_impl_params->weights_layout);
