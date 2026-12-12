@@ -115,7 +115,10 @@ protected:
 TEST_P(MoEOffloadFromIRFile, CompileModelWithOffloadRatio) {
     const auto model = read_model();
     ov::CompiledModel compiled_model;
-    OV_ASSERT_NO_THROW(compiled_model = core->compile_model(model, ov::test::utils::DEVICE_GPU, {ov::intel_gpu::offload_ratio(offload_ratio_under_test)}));
+    OV_ASSERT_NO_THROW(compiled_model =
+                           core->compile_model(model,
+                                               ov::test::utils::DEVICE_GPU,
+                                               {ov::hint::inference_precision(ov::element::f16), ov::intel_gpu::offload_ratio(offload_ratio_under_test)}));
     check_compiled(compiled_model, offload_ratio_under_test);
 }
 
@@ -123,8 +126,12 @@ TEST_P(MoEOffloadFromIRFile, InferWithOffloadRatioMatchesResident) {
     const auto model = read_model();
     ov::CompiledModel offloaded;
     ov::CompiledModel resident;
-    OV_ASSERT_NO_THROW(offloaded = core->compile_model(model, ov::test::utils::DEVICE_GPU, {ov::intel_gpu::offload_ratio(offload_ratio_under_test)}));
-    OV_ASSERT_NO_THROW(resident = core->compile_model(model, ov::test::utils::DEVICE_GPU, {ov::intel_gpu::offload_ratio(0)}));
+    OV_ASSERT_NO_THROW(offloaded =
+                           core->compile_model(model,
+                                               ov::test::utils::DEVICE_GPU,
+                                               {ov::hint::inference_precision(ov::element::f16), ov::intel_gpu::offload_ratio(offload_ratio_under_test)}));
+    OV_ASSERT_NO_THROW(
+        resident = core->compile_model(model, ov::test::utils::DEVICE_GPU, {ov::hint::inference_precision(ov::element::f16), ov::intel_gpu::offload_ratio(0)}));
     check_compiled(offloaded, offload_ratio_under_test);
     check_compiled(resident, 0);
     check_inference_matches_resident(offloaded, resident);
@@ -135,8 +142,10 @@ TEST_P(MoEOffloadFromIRFile, InferWithOffloadRatioMatchesResident) {
 TEST_P(MoEOffloadFromIRFile, CompileModelFromFileWithOffloadRatio) {
     ov::CompiledModel compiled_model;
     OV_ASSERT_NO_THROW(
-        compiled_model =
-            core->compile_model(xml_path, ov::test::utils::DEVICE_GPU, {ov::intel_gpu::offload_ratio(offload_ratio_under_test), ov::enable_mmap(GetParam())}));
+        compiled_model = core->compile_model(
+            xml_path,
+            ov::test::utils::DEVICE_GPU,
+            {ov::hint::inference_precision(ov::element::f16), ov::intel_gpu::offload_ratio(offload_ratio_under_test), ov::enable_mmap(GetParam())}));
     check_compiled(compiled_model, offload_ratio_under_test);
 }
 
@@ -146,8 +155,10 @@ TEST_P(MoEOffloadFromIRFile, CompileModelWithOffloadRatioAndWeightsPath) {
     const auto model = read_model();
     ov::CompiledModel compiled_model;
     OV_ASSERT_NO_THROW(
-        compiled_model =
-            core->compile_model(model, ov::test::utils::DEVICE_GPU, {ov::intel_gpu::offload_ratio(offload_ratio_under_test), ov::weights_path(bin_path)}));
+        compiled_model = core->compile_model(
+            model,
+            ov::test::utils::DEVICE_GPU,
+            {ov::hint::inference_precision(ov::element::f16), ov::intel_gpu::offload_ratio(offload_ratio_under_test), ov::weights_path(bin_path)}));
     check_compiled(compiled_model, offload_ratio_under_test);
 }
 
