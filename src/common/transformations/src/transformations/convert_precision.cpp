@@ -5,6 +5,7 @@
 #include "transformations/convert_precision.hpp"
 
 #include <memory>
+#include <unordered_set>
 #include <vector>
 
 #include "itt.hpp"
@@ -169,6 +170,21 @@ bool fuse_type_to_prior_box(const std::shared_ptr<ov::Node>& node, const precisi
 
 namespace {
 
+// Whether the f32 -> f16 conversion of a node is disabled by the explicit (f32, f16) entry of disable_conversion, the
+// node-local mark that DisableFP16CompForRopeAngles sets on every ReadValue and Assign of a variable it keeps in f32.
+// is_conversion_disabled also matches the disable_conversion(node, f16) form (e.g. MarkSugraphsToKeepInMixedPrecision),
+// which does not keep the Assign of the variable in f32: that variable stays converted (see the variable rule below).
+bool has_f32_to_f16_entry(const std::shared_ptr<Node>& node) {
+    const auto& rt_info = node->get_rt_info();
+    const auto it = rt_info.find(DisablePrecisionConversion::get_type_info_static());
+    if (it == rt_info.end()) {
+        return false;
+    }
+    const auto& disabled = it->second.as<DisablePrecisionConversion>().m_disabled_precisions;
+    const auto f32 = disabled.find(element::f32);
+    return f32 != disabled.end() && f32->second.count(element::f16) != 0;
+}
+
 bool node_is_replaced(const std::shared_ptr<Node>& node) {
     const auto outputs = node->outputs();
     bool has_consumers = std::all_of(outputs.begin(), outputs.end(), [](const Output<Node>& output) {
@@ -270,8 +286,29 @@ bool convert_function_precision(ov::pass::PassBase& pass,
     }
 
     if (convert_input_output_precision || store_original_precision_as_rt_attribute) {
+        // An f32 variable keeps its type under f32 -> f16 when one of its ReadValue or Assign nodes has the explicit
+        // (f32, f16) mark (has_f32_to_f16_entry): DisableFP16CompForRopeAngles keeps the state in f32 and marks every
+        // ReadValue and Assign of the variable, which the node filter (filter_precisions_for_node) then leaves in f32.
+        // Any other mark leaves the variable converted, as before this rule.
+        std::unordered_set<const op::util::Variable*> kept_variables;
+        const auto f32_precision = precisions.find(element::f32);
+        if (f32_precision != precisions.end() && f32_precision->second == element::f16) {
+            for (const auto& node : ops) {
+                std::shared_ptr<op::util::Variable> variable;
+                if (const auto read_value = ov::as_type_ptr<op::util::ReadValueBase>(node)) {
+                    variable = read_value->get_variable();
+                } else if (const auto assign = ov::as_type_ptr<op::util::AssignBase>(node)) {
+                    variable = assign->get_variable();
+                }
+                if (variable && variable->get_info().data_type == element::f32 && has_f32_to_f16_entry(node)) {
+                    kept_variables.insert(variable.get());
+                }
+            }
+        }
         for (const auto& variable : f->get_variables()) {
-            is_changed = fuse_type_to_variable(variable, precisions) || is_changed;
+            if (kept_variables.count(variable.get()) == 0) {
+                is_changed = fuse_type_to_variable(variable, precisions) || is_changed;
+            }
         }
     }
 

@@ -16,10 +16,12 @@
 #include "openvino/core/model.hpp"
 #include "openvino/core/rt_info/weightless_caching_attributes.hpp"
 #include "openvino/op/add.hpp"
+#include "openvino/op/assign.hpp"
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/bucketize.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/convert.hpp"
 #include "openvino/op/divide.hpp"
 #include "openvino/op/equal.hpp"
 #include "openvino/op/exp.hpp"
@@ -43,8 +45,10 @@
 #include "openvino/op/non_max_suppression.hpp"
 #include "openvino/op/non_zero.hpp"
 #include "openvino/op/not_equal.hpp"
+#include "openvino/op/parameter.hpp"
 #include "openvino/op/power.hpp"
 #include "openvino/op/range.hpp"
+#include "openvino/op/read_value.hpp"
 #include "openvino/op/reduce_max.hpp"
 #include "openvino/op/reduce_mean.hpp"
 #include "openvino/op/reduce_prod.hpp"
@@ -66,6 +70,7 @@
 #include "openvino/op/unique.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/op/util/op_types.hpp"
+#include "openvino/op/util/variable.hpp"
 #include "openvino/opsets/opset10_decl.hpp"
 #include "openvino/opsets/opset15_decl.hpp"
 #include "openvino/opsets/opset1_decl.hpp"
@@ -74,6 +79,7 @@
 #include "openvino/opsets/opset5_decl.hpp"
 #include "openvino/opsets/opset8_decl.hpp"
 #include "openvino/opsets/opset9_decl.hpp"
+#include "openvino/pass/constant_folding.hpp"
 #include "openvino/pass/manager.hpp"
 #include "openvino/pass/visualize_tree.hpp"
 #include "ov_ops/type_relaxed.hpp"
@@ -3206,4 +3212,321 @@ TEST(TransformationTests, ConvertPrecision_ReleasesOldConstantsDuringLoop) {
 
     // Sanity: after the pass no f32 outputs remain in the converted model.
     ASSERT_FALSE(has_type<element::Type_t::f32>(model));
+}
+
+namespace {
+
+DisabledPrecisionMap disabled_conversions_of(const std::shared_ptr<Node>& node) {
+    const auto& rt_info = node->get_rt_info();
+    const auto it = rt_info.find(DisablePrecisionConversion::get_type_info_static());
+    return it == rt_info.end() ? DisabledPrecisionMap{}
+                               : it->second.as<DisablePrecisionConversion>().m_disabled_precisions;
+}
+
+// ConvertPrecision(f32 -> f16) keeping the precision sensitive subgraphs in f32, so with AlignMixedFP32FP16Types. The
+// comparator checks the presence of the rt_info keys of the reference only (DisablePrecisionConversion and
+// DisableConstantFolding have no equality), and the names of the nodes feeding the Results only: the disabled
+// conversions and constant folding are compared both ways, node by node, and so are the friendly names set on the
+// reference.
+class ConvertPrecisionNodeLocalKeptTest : public TransformationTestsF {
+public:
+    ConvertPrecisionNodeLocalKeptTest() {
+        comparator.enable(FunctionsComparator::CONST_VALUES);
+    }
+
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        manager.register_pass<pass::ConvertPrecision>(precisions_map{{element::f32, element::f16}},
+                                                      type_to_fuse_map{},
+                                                      true);
+    }
+
+    void TearDown() override {
+        TransformationTestsF::TearDown();
+        if (test_skipped || HasFailure()) {
+            return;
+        }
+        const auto ops = model->get_ordered_ops();
+        const auto ref_ops = model_ref->get_ordered_ops();
+        ASSERT_EQ(ops.size(), ref_ops.size());
+        for (size_t i = 0; i < ops.size(); ++i) {
+            EXPECT_EQ(disabled_conversions_of(ops[i]), disabled_conversions_of(ref_ops[i])) << *ops[i];
+            EXPECT_EQ(pass::constant_folding_is_disabled(ops[i]), pass::constant_folding_is_disabled(ref_ops[i]))
+                << *ops[i];
+            // a friendly name that is set differs from the unique name (as in UniqueNamesHolder::init_names)
+            if (ref_ops[i]->get_friendly_name() != ref_ops[i]->get_name()) {
+                EXPECT_EQ(ops[i]->get_friendly_name(), ref_ops[i]->get_friendly_name());
+            }
+        }
+    }
+};
+
+}  // namespace
+
+// A Constant kept in f32 with the node-local disable_conversion(node, f32, f16) mark, shared by a kept node and an
+// unmarked one: it stays f32, the kept node reads it directly, and the unmarked one through an f32 -> f16 Convert.
+TEST_F(ConvertPrecisionNodeLocalKeptTest, ConstantSharedWithUnmarkedConsumer) {
+    {
+        auto x = std::make_shared<v0::Parameter>(element::f32, Shape{1, 4});
+        x->set_friendly_name("x");
+        auto y = std::make_shared<v0::Parameter>(element::f32, Shape{1, 4});
+        y->set_friendly_name("y");
+        auto constant = v0::Constant::create(element::f32, Shape{4}, {1.0f, 2.0f, 3.0f, 4.0f});
+        constant->set_friendly_name("constant");
+        disable_conversion(constant, element::f32, element::f16);
+        auto kept = std::make_shared<v1::Multiply>(x, constant);
+        kept->set_friendly_name("kept");
+        disable_conversion(kept, element::f32, element::f16);
+        // an unmarked consumer of the kept node: a model output read through the inserted Convert would lose its
+        // tensor names
+        auto relu = std::make_shared<v0::Relu>(kept);
+        relu->set_friendly_name("relu");
+        auto unmarked = std::make_shared<v1::Add>(y, constant);
+        unmarked->set_friendly_name("unmarked");
+        model = std::make_shared<Model>(OutputVector{relu, unmarked}, ParameterVector{x, y});
+    }
+    {
+        auto x = std::make_shared<v0::Parameter>(element::f16, Shape{1, 4});
+        x->set_friendly_name("x");
+        auto y = std::make_shared<v0::Parameter>(element::f16, Shape{1, 4});
+        y->set_friendly_name("y");
+        auto constant = v0::Constant::create(element::f32, Shape{4}, {1.0f, 2.0f, 3.0f, 4.0f});
+        constant->set_friendly_name("constant");
+        disable_conversion(constant, element::f32, element::f16);
+        auto x_decompressed = std::make_shared<v0::Convert>(x, element::f32);
+        x_decompressed->set_friendly_name("x_decompressed_to_f32");
+        disable_conversion(x_decompressed, element::f32, element::f16);
+        pass::disable_constant_folding(x_decompressed);
+        auto kept = std::make_shared<v1::Multiply>(x_decompressed, constant);
+        kept->set_friendly_name("kept");
+        disable_conversion(kept, element::f32, element::f16);
+        auto kept_compressed = std::make_shared<v0::Convert>(kept, element::f16);
+        kept_compressed->set_friendly_name("kept_compressed_to_f16");
+        pass::disable_constant_folding(kept_compressed);
+        auto relu = std::make_shared<v0::Relu>(kept_compressed);
+        relu->set_friendly_name("relu");
+        auto constant_compressed = std::make_shared<v0::Convert>(constant, element::f16);
+        constant_compressed->set_friendly_name("constant_compressed_to_f16");
+        pass::disable_constant_folding(constant_compressed);
+        auto unmarked = std::make_shared<v1::Add>(y, constant_compressed);
+        unmarked->set_friendly_name("unmarked");
+        model_ref = std::make_shared<Model>(OutputVector{relu, unmarked}, ParameterVector{x, y});
+    }
+}
+
+// A node kept with the node-local mark feeding an unmarked node: AlignMixedFP32FP16Types inserts the Convert to f16
+// between them, so that the model is valid; the kept node stays f32.
+TEST_F(ConvertPrecisionNodeLocalKeptTest, NodeFeedsConvertedNode) {
+    {
+        auto x = std::make_shared<v0::Parameter>(element::f32, Shape{1, 4});
+        x->set_friendly_name("x");
+        auto q = std::make_shared<v0::Parameter>(element::f32, Shape{1, 4});
+        q->set_friendly_name("q");
+        auto relu = std::make_shared<v0::Relu>(x);
+        relu->set_friendly_name("relu");
+        disable_conversion(relu, element::f32, element::f16);
+        auto multiply = std::make_shared<v1::Multiply>(q, relu);
+        multiply->set_friendly_name("multiply");
+        model = std::make_shared<Model>(OutputVector{multiply}, ParameterVector{x, q});
+    }
+    {
+        auto x = std::make_shared<v0::Parameter>(element::f16, Shape{1, 4});
+        x->set_friendly_name("x");
+        auto q = std::make_shared<v0::Parameter>(element::f16, Shape{1, 4});
+        q->set_friendly_name("q");
+        auto x_decompressed = std::make_shared<v0::Convert>(x, element::f32);
+        x_decompressed->set_friendly_name("x_decompressed_to_f32");
+        disable_conversion(x_decompressed, element::f32, element::f16);
+        pass::disable_constant_folding(x_decompressed);
+        auto relu = std::make_shared<v0::Relu>(x_decompressed);
+        relu->set_friendly_name("relu");
+        disable_conversion(relu, element::f32, element::f16);
+        auto relu_compressed = std::make_shared<v0::Convert>(relu, element::f16);
+        relu_compressed->set_friendly_name("relu_compressed_to_f16");
+        pass::disable_constant_folding(relu_compressed);
+        auto multiply = std::make_shared<v1::Multiply>(q, relu_compressed);
+        multiply->set_friendly_name("multiply");
+        model_ref = std::make_shared<Model>(OutputVector{multiply}, ParameterVector{x, q});
+    }
+}
+
+namespace {
+
+// The nodes of make_state that carry the node-local disable_conversion(node, f32, f16) mark, as
+// DisableFP16CompForRopeAngles sets it
+enum class KeptStateNodes {
+    None,
+    All,         // the initializer, the ReadValue, the update and the Assign
+    AssignOnly,  // the consumers of the ReadValue (the update, the Multiply) and the Assign; no initializer
+    ReadOnly,    // the initializer and the ReadValue, with no update nor Assign (a read-only state)
+};
+
+struct StateNodes {
+    std::shared_ptr<op::util::Variable> variable;
+    std::shared_ptr<Node> read_value;
+    std::shared_ptr<Node> assign;  // null for a read-only state
+};
+
+// ReadValue(Constant 2049) -> Multiply(0.75), Assign(ReadValue + 1), with the kept nodes marked
+StateNodes make_state(const std::string& id, KeptStateNodes kept, OutputVector& outputs, SinkVector& sinks) {
+    StateNodes state;
+    state.variable = std::make_shared<op::util::Variable>(op::util::VariableInfo{PartialShape{1}, element::f32, id});
+    NodeVector marked;
+    if (kept == KeptStateNodes::AssignOnly) {
+        state.read_value = std::make_shared<op::v6::ReadValue>(state.variable);
+    } else {
+        auto initializer = v0::Constant::create(element::f32, Shape{1}, {2049.0f});
+        state.read_value = std::make_shared<op::v6::ReadValue>(initializer, state.variable);
+        marked.insert(marked.end(), {initializer, state.read_value});
+    }
+    if (kept != KeptStateNodes::ReadOnly) {
+        auto one = v0::Constant::create(element::f32, Shape{}, {1.0f});
+        auto next = std::make_shared<v1::Add>(state.read_value, one);
+        state.assign = std::make_shared<op::v6::Assign>(next, state.variable);
+        sinks.push_back(std::dynamic_pointer_cast<op::Sink>(state.assign));
+        marked.insert(marked.end(), {one, next, state.assign});
+    }
+    auto scale = v0::Constant::create(element::f32, Shape{}, {0.75f});
+    auto output = std::make_shared<v1::Multiply>(state.read_value, scale);
+    outputs.push_back(output);
+    if (kept == KeptStateNodes::AssignOnly) {
+        // a ReadValue that is not kept gets no Convert to f16 in front of its consumers
+        marked.insert(marked.end(), {scale, output});
+    }
+    if (kept != KeptStateNodes::None) {
+        for (const auto& node : marked) {
+            disable_conversion(node, element::f32, element::f16);
+        }
+    }
+    return state;
+}
+
+// ConvertPrecision(f32 -> f16, or to another type) with the inputs and outputs converted, so the variables too
+void convert_with_variables(const std::shared_ptr<Model>& model, element::Type type = element::f16) {
+    pass::Manager manager;
+    manager.register_pass<pass::ConvertPrecision>(precisions_map{{element::f32, type}}, type_to_fuse_map{}, true, true);
+    manager.run_passes(model);
+}
+
+}  // namespace
+
+// With the inputs and outputs converted, ConvertPrecision converts the variables too. A variable whose ReadValue and
+// Assign are kept in f32 keeps its f32 type, as they do (an f16 variable read by an f32 ReadValue with an f32
+// initializer fails validation); another variable is converted as before.
+TEST(TransformationTests, ConvertPrecision_KeepsVariableOfKeptReadValueAndAssign) {
+    OutputVector outputs;
+    SinkVector sinks;
+    const auto kept = make_state("kept", KeptStateNodes::All, outputs, sinks);
+    const auto converted = make_state("converted", KeptStateNodes::None, outputs, sinks);
+    auto model = std::make_shared<Model>(outputs, sinks, ParameterVector{});
+
+    OV_ASSERT_NO_THROW(convert_with_variables(model));
+    OV_ASSERT_NO_THROW(model->validate_nodes_and_infer_types());
+
+    EXPECT_EQ(kept.variable->get_info().data_type, element::f32);
+    EXPECT_EQ(kept.read_value->get_output_element_type(0), element::f32);
+    EXPECT_EQ(kept.assign->get_input_element_type(0), element::f32);
+    const auto initializer = ov::as_type_ptr<v0::Constant>(kept.read_value->get_input_node_shared_ptr(0));
+    ASSERT_NE(initializer, nullptr);
+    EXPECT_EQ(initializer->get_element_type(), element::f32);
+    EXPECT_EQ(initializer->cast_vector<float>(), std::vector<float>{2049.0f});
+
+    EXPECT_EQ(converted.variable->get_info().data_type, element::f16);
+    EXPECT_EQ(converted.read_value->get_output_element_type(0), element::f16);
+}
+
+// One kept node of the variable is enough: the Assign, or the ReadValue of a read-only state. These are the forms that
+// convert: a ReadValue that is not kept must not have an initializer or consumers that are not kept (they would be
+// converted to f16, and it reads f32), and an Assign that is not kept would write f16 to the f32 variable.
+TEST(TransformationTests, ConvertPrecision_KeepsVariableOfKeptReadValueOrAssign) {
+    for (const auto kept_nodes : {KeptStateNodes::AssignOnly, KeptStateNodes::ReadOnly}) {
+        SCOPED_TRACE(kept_nodes == KeptStateNodes::AssignOnly ? "Assign only" : "ReadValue of a read-only state");
+        OutputVector outputs;
+        SinkVector sinks;
+        const auto kept = make_state("kept", kept_nodes, outputs, sinks);
+        auto model = std::make_shared<Model>(outputs, sinks, ParameterVector{});
+
+        OV_ASSERT_NO_THROW(convert_with_variables(model));
+        OV_ASSERT_NO_THROW(model->validate_nodes_and_infer_types());
+
+        EXPECT_EQ(kept.variable->get_info().data_type, element::f32);
+        EXPECT_EQ(kept.read_value->get_output_element_type(0), element::f32);
+        if (kept.assign) {
+            EXPECT_EQ(kept.assign->get_input_element_type(0), element::f32);
+        }
+    }
+}
+
+// The variable rule matches only the (f32, f16) entry that DisableFP16CompForRopeAngles sets: a ReadValue that carries
+// only the disable_conversion(node, f16) mark (e.g. set by MarkSugraphsToKeepInMixedPrecision on a precision sensitive
+// path) leaves its variable converted to f16 as before that rule, written by the f16 update of the unmarked Assign.
+// Kept f32 for that mark, the variable would be written by an f16 update: the model would not validate.
+TEST(TransformationTests, ConvertPrecision_ConvertsVariableOfReadValueWithoutF32ToF16Mark) {
+    auto variable =
+        std::make_shared<op::util::Variable>(op::util::VariableInfo{PartialShape{1}, element::f32, "state"});
+    auto read_value = std::make_shared<op::v6::ReadValue>(variable);
+    disable_conversion(read_value, element::f16);
+    auto start = std::make_shared<v0::Parameter>(element::f32, PartialShape{1});
+    auto next = std::make_shared<v1::Multiply>(start, v0::Constant::create(element::f32, Shape{}, {2.0f}));
+    auto assign = std::make_shared<op::v6::Assign>(next, variable);
+    auto model = std::make_shared<Model>(OutputVector{read_value}, SinkVector{assign}, ParameterVector{start});
+
+    OV_ASSERT_NO_THROW(convert_with_variables(model));
+    OV_ASSERT_NO_THROW(model->validate_nodes_and_infer_types());
+
+    EXPECT_EQ(variable->get_info().data_type, element::f16);
+    EXPECT_EQ(read_value->get_output_element_type(0), element::f16);
+    EXPECT_EQ(assign->get_input_element_type(0), element::f16);
+}
+
+// The variable rule applies to f32 -> f16 only: under f32 -> bf16, the (f32, f16) mark does not keep the ReadValue and
+// the Assign in f32 (the node filter removes only the f32 -> f16 entry), so their variable is converted to bf16 as an
+// unmarked one. Kept f32, it would be read by a bf16 ReadValue and written by a bf16 update: the model would not
+// validate.
+TEST(TransformationTests, ConvertPrecision_ConvertsVariableOfKeptStateToBF16) {
+    OutputVector outputs;
+    SinkVector sinks;
+    const auto kept = make_state("kept", KeptStateNodes::All, outputs, sinks);
+    const auto converted = make_state("converted", KeptStateNodes::None, outputs, sinks);
+    auto model = std::make_shared<Model>(outputs, sinks, ParameterVector{});
+
+    OV_ASSERT_NO_THROW(convert_with_variables(model, element::bf16));
+    OV_ASSERT_NO_THROW(model->validate_nodes_and_infer_types());
+
+    for (const auto& state : {kept, converted}) {
+        SCOPED_TRACE(state.variable->get_info().variable_id);
+        EXPECT_EQ(state.variable->get_info().data_type, element::bf16);
+        EXPECT_EQ(state.read_value->get_output_element_type(0), element::bf16);
+        EXPECT_EQ(state.assign->get_input_element_type(0), element::bf16);
+    }
+}
+
+// The variable rule keeps only an f32 variable: under {f32: f16, f64: f32}, an f64 variable whose ReadValue and Assign
+// carry the (f32, f16) mark is converted to f32 as an unmarked one, since the mark removes only the f32 -> f16 entry of
+// their map and they are converted to f32. Kept f64, it would be written by an f32 update: the model would not
+// validate.
+TEST(TransformationTests, ConvertPrecision_ConvertsNonF32VariableOfKeptState) {
+    auto variable =
+        std::make_shared<op::util::Variable>(op::util::VariableInfo{PartialShape{1}, element::f64, "state"});
+    auto read_value = std::make_shared<op::v6::ReadValue>(variable);
+    auto next = std::make_shared<v1::Multiply>(read_value, v0::Constant::create(element::f64, Shape{}, {2.0}));
+    auto assign = std::make_shared<op::v6::Assign>(next, variable);
+    disable_conversion(read_value, element::f32, element::f16);
+    disable_conversion(assign, element::f32, element::f16);
+    // An f32 tensor, so that the f32 -> f16 entry is used (ConvertPrecision drops the entries of unused types)
+    auto input = std::make_shared<v0::Parameter>(element::f32, PartialShape{1});
+    auto model = std::make_shared<Model>(OutputVector{next, input}, SinkVector{assign}, ParameterVector{input});
+
+    pass::Manager manager;
+    manager.register_pass<pass::ConvertPrecision>(
+        precisions_map{{element::f32, element::f16}, {element::f64, element::f32}},
+        type_to_fuse_map{},
+        true,
+        true);
+    OV_ASSERT_NO_THROW(manager.run_passes(model));
+    OV_ASSERT_NO_THROW(model->validate_nodes_and_infer_types());
+
+    EXPECT_EQ(variable->get_info().data_type, element::f32);
+    EXPECT_EQ(read_value->get_output_element_type(0), element::f32);
+    EXPECT_EQ(assign->get_input_element_type(0), element::f32);
 }
