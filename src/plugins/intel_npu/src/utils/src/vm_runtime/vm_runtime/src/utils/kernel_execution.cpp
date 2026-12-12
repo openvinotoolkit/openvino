@@ -309,11 +309,11 @@ result_t ExecutionContext::EventPool::initialize(ze_device_handle_t deviceHandle
     _hostSyncWithEventRequired = hostSyncWithEventRequired;
     _executionMode = executionMode;
 
-    // counter based event will be used only for TILE_AGNOSTIC execution mode
-    _eventType = (isCounterBasedEventSupported &&
-                  (executionMode != ExecutionMode::TILE_BOUND || batchMode != npu_vm_batch_mode_dynamic))
-                         ? EventPool::EventType::COUNTER_BASED
-                         : EventPool::EventType::DEFAULT;
+    // counter based event will be used only for TILE_AGNOSTIC execution mode with non-dynamic batch mode
+    _eventType = (isCounterBasedEventSupported && executionMode != ExecutionMode::TILE_BOUND &&
+                  batchMode != npu_vm_batch_mode_dynamic)
+                     ? EventPool::EventType::COUNTER_BASED
+                     : EventPool::EventType::DEFAULT;
 
     _eventResetRequired = (_eventType == EventType::COUNTER_BASED) ? false : true;
 

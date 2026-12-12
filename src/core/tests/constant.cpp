@@ -7,10 +7,12 @@
 #include <gtest/gtest.h>
 
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <string_view>
 #include <tuple>
 #include <variant>
+#include <vector>
 
 #include "common_test_utils/test_assertions.hpp"
 #include "common_test_utils/type_prop.hpp"
@@ -2703,9 +2705,9 @@ TEST(constant, lazy_bitwise_identical) {
     auto type = element::i32;
     auto byte_size = shape_size(shape) * sizeof(int32_t);
     auto aligned_weights_buffer = std::make_shared<ov::AlignedBuffer>(byte_size);
-    std::memset(aligned_weights_buffer->get_ptr<char>(), 1, byte_size);
+    std::memset(aligned_weights_buffer->data_as<char>(), 1, byte_size);
     auto weights =
-        std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(aligned_weights_buffer->get_ptr<char>(),
+        std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(aligned_weights_buffer->data_as<char>(),
                                                                                aligned_weights_buffer->size(),
                                                                                aligned_weights_buffer);
 
@@ -2849,6 +2851,65 @@ TEST(constant, dynamic_type_cast_vector_throws) {
 TEST(constant, create_with_incorrect_buffer_size_or_shape_and_precision) {
     auto buffer = std::make_shared<ov::AlignedBuffer>(100);
     EXPECT_THROW(std::ignore = ov::op::v0::Constant(element::u8, Shape{10}, buffer), ov::Exception);
+}
+
+TEST(constant, create_from_buffer_shares_memory) {
+    auto buffer = std::make_shared<ov::AlignedBuffer>(4 * sizeof(int32_t));
+    std::iota(buffer->data_as<int32_t>(), buffer->data_as<int32_t>() + 4, 0);
+    auto shared_buffer = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(buffer->data_as<char>(),
+                                                                                                buffer->size(),
+                                                                                                buffer);
+
+    const ov::op::v0::Constant c(element::i32, Shape{2, 2}, buffer);
+    const ov::op::v0::Constant c_shared(element::i32, Shape{2, 2}, shared_buffer);
+
+    EXPECT_EQ(c.get_data_ptr(), buffer->data());
+    EXPECT_EQ(c_shared.get_data_ptr(), buffer->data());
+    EXPECT_EQ(c.get_byte_size(), buffer->size());
+    EXPECT_EQ(c.get_vector<int32_t>(), (std::vector<int32_t>{0, 1, 2, 3}));
+
+    buffer->data_as<int32_t>()[1] = 42;
+    EXPECT_EQ(c.get_vector<int32_t>(), (std::vector<int32_t>{0, 42, 2, 3}));
+    EXPECT_EQ(c.get_tensor_view().data(), buffer->data());
+}
+
+TEST(constant, create_from_buffer_keeps_buffer_alive) {
+    auto buffer = std::make_shared<ov::AlignedBuffer>(4);
+    std::weak_ptr<ov::AlignedBuffer> weak_buffer = buffer;
+
+    auto c = std::make_shared<ov::op::v0::Constant>(element::u8, Shape{4}, buffer);
+    EXPECT_EQ(c->get_data_ptr(), buffer->data());
+
+    buffer.reset();
+    EXPECT_FALSE(weak_buffer.expired());
+    c.reset();
+    EXPECT_TRUE(weak_buffer.expired());
+}
+
+TEST(constant, create_from_buffer_with_incorrect_size_throws) {
+    auto buffer = std::make_shared<ov::AlignedBuffer>(100);
+    EXPECT_THROW(std::ignore = ov::op::v0::Constant(element::u8, Shape{10}, buffer), ov::Exception);
+    EXPECT_THROW(std::ignore = ov::op::v0::Constant(element::u8, Shape{101}, buffer), ov::Exception);
+}
+
+TEST(constant, create_from_empty_mutable_buffer_interface) {
+    const ov::op::v0::Constant c(element::u8, Shape{0}, std::shared_ptr<ov::util::IMutableBuffer>{});
+    EXPECT_EQ(c.get_byte_size(), 0u);
+    EXPECT_EQ(c.get_data_ptr(), nullptr);
+
+    EXPECT_THROW(std::ignore = ov::op::v0::Constant(element::u8, Shape{1}, std::shared_ptr<ov::util::IMutableBuffer>{}),
+                 ov::Exception);
+}
+
+TEST(constant, copy_of_constant_from_buffer_shares_memory) {
+    auto buffer = std::make_shared<ov::AlignedBuffer>(4);
+    const auto c = std::make_shared<ov::op::v0::Constant>(element::u8, Shape{4}, buffer);
+
+    const auto cloned = c->clone_with_new_inputs({});
+    const ov::op::v0::Constant reshaped(*c, Shape{2, 2});
+
+    EXPECT_EQ(ov::as_type_ptr<ov::op::v0::Constant>(cloned)->get_data_ptr(), buffer->data());
+    EXPECT_EQ(reshaped.get_data_ptr(), buffer->data());
 }
 
 TEST(constant, default_constructed_members_do_not_crash) {

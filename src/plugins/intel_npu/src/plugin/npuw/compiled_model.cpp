@@ -9,6 +9,7 @@
 #include <set>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "accuracy/comparator.hpp"
 #include "attn/attn_subgraph.hpp"
@@ -18,11 +19,13 @@
 #include "just_sync_infer_request.hpp"
 #include "logging.hpp"
 #include "moe/moe_subgraph.hpp"
+#include "npuw_transformations/strip_noop_gather_ids_reshape.hpp"
 #include "openvino/core/parallel.hpp"
 #include "openvino/op/util/op_types.hpp"
 #include "openvino/pass/constant_folding.hpp"
 #include "openvino/pass/manager.hpp"
 #include "openvino/runtime/device_id_parser.hpp"
+#include "openvino/runtime/intel_npu/remote_properties.hpp"
 #include "openvino/runtime/internal_properties.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "openvino/util/common_util.hpp"
@@ -30,6 +33,7 @@
 #include "pa_compiled_model.hpp"
 #include "partitioning/patterns/opt.hpp"
 #include "pipelines/kokoro/kokoro_compiled_model.hpp"
+#include "pipelines/vision_merger/vision_merger_compiled_model.hpp"
 #include "plugin.hpp"
 #include "serialization.hpp"
 #include "unfold_sync_infer_request.hpp"
@@ -213,11 +217,19 @@ std::set<std::string> device_list_to_set(const std::string& device_list) {
 void validate_closure_metadata_sizes(std::size_t closure_size,
                                      std::size_t lazy_closure_size,
                                      std::size_t is_remote_size,
-                                     std::size_t closure_uid_size) {
+                                     std::size_t closure_uid_size,
+                                     std::size_t scales_size,
+                                     std::size_t zerops_size) {
     NPUW_ASSERT(lazy_closure_size == closure_size &&
                 "Malformed ORC blob: lazy_closure size does not match closure size");
     NPUW_ASSERT(is_remote_size == closure_size && "Malformed ORC blob: is_remote size does not match closure size");
     NPUW_ASSERT(closure_uid_size == closure_size && "Malformed ORC blob: closure_uid size does not match closure size");
+    // Quantization metadata is optional, but when present it is indexed by closure index
+    const bool has_quant_metadata = scales_size != 0 || zerops_size != 0;
+    NPUW_ASSERT((!has_quant_metadata || scales_size == closure_size) &&
+                "Malformed ORC blob: scales size does not match closure size");
+    NPUW_ASSERT((!has_quant_metadata || zerops_size == closure_size) &&
+                "Malformed ORC blob: zerops size does not match closure size");
 }
 
 std::shared_ptr<ov::weight_sharing::Context> extract_model_sharing_context(ov::AnyMap& config) {
@@ -280,6 +292,10 @@ auto cfg_get(const ov::AnyMap& properties) -> typename T::ValueType {
 void pre_load_transform(const std::shared_ptr<ov::Model>& model, const ov::AnyMap& props) {
     ov::pass::ConvertPrecision(ov::element::bf16, ov::element::f16).run_on_model(model);
 
+    if (cfg_get<::intel_npu::NPUW_HOST_GATHER>(props)) {
+        ov::npuw::StripNoopGatherIdsReshape().run_on_model(model);
+    }
+
     if (cfg_get<::intel_npu::NPUW_FOLD>(props) && cfg_get<::intel_npu::NPUW_FUNCALL_FOR_ALL>(props)) {
         // If there's folding enabled AND non-repeating graphs are forced to be
         // functions, do extra lifting for gather (if any)
@@ -325,6 +341,7 @@ std::shared_ptr<ov::npuw::ICompiledModel> ov::npuw::ICompiledModel::create(
     auto use_llm_key = ov::intel_npu::npuw::llm::enabled.name();
     auto use_pa_key = ov::intel_npu::npuw::pa::enabled.name();
     auto use_kokoro_key = ov::intel_npu::npuw::kokoro::enabled.name();
+    auto use_vision_merger_key = ov::intel_npu::npuw::vision_merger::enabled.name();
 
     // Drop CACHE_DIR from the config
     // If it's present we will be utilizing .*CompiledModel's import
@@ -336,6 +353,13 @@ std::shared_ptr<ov::npuw::ICompiledModel> ov::npuw::ICompiledModel::create(
     const bool llm_requested = properties.count(use_llm_key) && properties.at(use_llm_key).as<bool>() == true;
     const bool pa_requested = properties.count(use_pa_key) && properties.at(use_pa_key).as<bool>() == true;
     const bool kokoro_requested = properties.count(use_kokoro_key) && properties.at(use_kokoro_key).as<bool>() == true;
+    const bool vision_merger_requested =
+        properties.count(use_vision_merger_key) && properties.at(use_vision_merger_key).as<bool>() == true;
+    if (!vision_merger_requested) {
+        // Only the vision merger registers its options; the other front-ends reject them.
+        config.erase(use_vision_merger_key);
+        config.erase(ov::intel_npu::npuw::vision_merger::max_len.name());
+    }
 
     const bool gqa_explicitly_set = properties.count(use_gqa_key) > 0;
     const bool gqa_explicitly_disabled = gqa_explicitly_set && properties.at(use_gqa_key).as<bool>() == false;
@@ -347,6 +371,9 @@ std::shared_ptr<ov::npuw::ICompiledModel> ov::npuw::ICompiledModel::create(
     if (flux2_requested) {
         LOG_INFO("ov::npuw::Flux2CompiledModel will be created.");
         compiled_model = std::make_shared<ov::npuw::Flux2CompiledModel>(model, plugin, config);
+    } else if (vision_merger_requested) {
+        LOG_INFO("ov::npuw::VisionMergerCompiledModel will be created.");
+        compiled_model = std::make_shared<ov::npuw::VisionMergerCompiledModel>(model, plugin, config);
     } else if (gqa_requested || gqa_detected) {
         LOG_INFO("ov::npuw::GQACompiledModel will be created.");
         compiled_model = std::make_shared<ov::npuw::GQACompiledModel>(model, plugin, config);
@@ -1144,7 +1171,7 @@ void ov::npuw::validate_submodel_indices(const Subgraph::Gather& host_gather,
     check_input_idx(quant_unpack_gather.src_s_idx, "quant_unpack_gather.src_s_idx");
     check_input_idx(quant_unpack_gather.idx_idx, "quant_unpack_gather.idx_idx");
 
-    // Block-KV HFA has one function param per KV block, more than its tile model's inputs.
+    // HFA with block or quantized KV has more function params than its tile model's inputs.
     if (!skip_param_base_bound_check) {
         OPENVINO_ASSERT(param_base <= n_model_inputs && closure_size <= n_model_inputs - param_base,
                         "NPUW routing: param_base (",
@@ -1188,7 +1215,7 @@ void ov::npuw::CompiledModel::validate_submodels(const std::vector<CompiledModel
         const std::size_t closure_size = closure_desc.closure.size();
         const bool has_compiled_model = static_cast<bool>(effective_compiled_model);
         const std::size_t n_model_inputs = has_compiled_model ? effective_compiled_model->inputs().size() : 0u;
-        const bool skip_param_base_bound_check = ov::npuw::attn::has_block_kv_hfa(behavior_desc->pipeline);
+        const bool skip_param_base_bound_check = ov::npuw::attn::hfa_owns_function_params(behavior_desc->pipeline);
 
         validate_submodel_indices(subm.host_gather,
                                   subm.quant_unpack_gather,
@@ -1198,6 +1225,24 @@ void ov::npuw::CompiledModel::validate_submodels(const std::vector<CompiledModel
                                   n_model_inputs,
                                   skip_param_base_bound_check);
     }
+}
+
+bool ov::npuw::CompiledModel::CompiledModelDesc::is_host_read_gather_closure(int64_t closure_id) const {
+    return host_gather.dst_idx != -1 && host_gather.src_idx >= 0 &&
+           static_cast<std::size_t>(host_gather.src_idx) == get_closure_param_id(closure_id);
+}
+
+bool ov::npuw::CompiledModel::CompiledModelDesc::is_host_read_quantized_gather_closure(int64_t closure_id) const {
+    const auto closure_param_id = get_closure_param_id(closure_id);
+    const auto matches_closure = [closure_param_id](int64_t idx) {
+        return idx >= 0 && static_cast<std::size_t>(idx) == closure_param_id;
+    };
+    if (quant_unpack_gather.dst_idx != -1 &&
+        (matches_closure(quant_unpack_gather.src_w_idx) || matches_closure(quant_unpack_gather.src_z_idx) ||
+         matches_closure(quant_unpack_gather.src_s_idx))) {
+        return true;
+    }
+    return false;
 }
 
 void ov::npuw::CompiledModel::CompiledModelDesc::serialize(ov::npuw::s11n::Stream& stream,
@@ -1299,7 +1344,7 @@ void ov::npuw::CompiledModel::CompiledModelDesc::serialize(ov::npuw::s11n::Strea
         if (is_fcall) {
             validate_routing_self_consistency(host_gather, quant_unpack_gather, param_base, closure_size);
         } else {
-            const bool skip_param_base_bound_check = ov::npuw::attn::has_block_kv_hfa(pipeline);
+            const bool skip_param_base_bound_check = ov::npuw::attn::hfa_owns_function_params(pipeline);
             ov::npuw::validate_submodel_indices(host_gather,
                                                 quant_unpack_gather,
                                                 param_base,
@@ -1321,7 +1366,9 @@ void ov::npuw::CompiledModel::CompiledModelDesc::serialize(ov::npuw::s11n::Strea
             validate_closure_metadata_sizes(closure_size,
                                             closure_size,
                                             closure_desc.is_remote.size(),
-                                            closure_desc.closure_uid.size());
+                                            closure_desc.closure_uid.size(),
+                                            scales.size(),
+                                            zerops.size());
         }
         std::vector<ov::Tensor> cpu_closures;
         std::vector<std::size_t> cpu_closure_ids;
@@ -1347,17 +1394,40 @@ void ov::npuw::CompiledModel::CompiledModelDesc::serialize(ov::npuw::s11n::Strea
             serialize_weightless(stream, cpu_closures, ctx);
             NPUW_ASSERT(cpu_closure_ids.size() == cpu_closures.size() &&
                         "Malformed ORC blob: CPU closure ids count does not match CPU closure tensor count");
-            std::size_t tidx = 0;
-            for (const auto& idx : cpu_closure_ids) {
-                NPUW_ASSERT(idx < closure_size && "Malformed ORC blob: CPU closure index is out of range");
-                closure_desc.closure[idx] = std::move(cpu_closures[tidx++]);
-            }
             stream & non_cpu_tensors_ids & non_cpu_tensors;
             NPUW_ASSERT(non_cpu_tensors_ids.size() == non_cpu_tensors.size() &&
                         "Malformed ORC blob: non-CPU closure ids count does not match non-CPU tensor count");
+            std::vector<bool> seen(closure_size, false);
+            for (std::size_t tidx = 0; tidx < cpu_closure_ids.size(); ++tidx) {
+                const auto idx = cpu_closure_ids[tidx];
+                NPUW_ASSERT(idx < closure_size && "Malformed ORC blob: CPU closure index is out of range");
+                NPUW_ASSERT(!seen[idx] && "Malformed ORC blob: duplicate closure index");
+                NPUW_ASSERT(closure_desc.closure_uid[idx] == -1 &&
+                            "Malformed ORC blob: CPU closure id does not match closure_uid classification");
+                NPUW_ASSERT(cpu_closures[tidx] && "Malformed ORC blob: CPU closure tensor is uninitialized");
+                seen[idx] = true;
+            }
+            for (std::size_t ltidx = 0; ltidx < non_cpu_tensors_ids.size(); ++ltidx) {
+                const auto idx = non_cpu_tensors_ids[ltidx];
+                NPUW_ASSERT(idx < closure_size && "Malformed ORC blob: non-CPU closure index is out of range");
+                NPUW_ASSERT(!seen[idx] && "Malformed ORC blob: duplicate closure index");
+                NPUW_ASSERT(closure_desc.closure_uid[idx] != -1 &&
+                            "Malformed ORC blob: non-CPU closure id does not match closure_uid classification");
+                NPUW_ASSERT(non_cpu_tensors[ltidx] && "Malformed ORC blob: non-CPU closure tensor is uninitialized");
+                seen[idx] = true;
+            }
+            NPUW_ASSERT(std::all_of(seen.begin(),
+                                    seen.end(),
+                                    [](bool is_seen) {
+                                        return is_seen;
+                                    }) &&
+                        "Malformed ORC blob: closure ids do not cover the closure");
+            std::size_t tidx = 0;
+            for (const auto& idx : cpu_closure_ids) {
+                closure_desc.closure[idx] = std::move(cpu_closures[tidx++]);
+            }
             std::size_t ltidx = 0;
             for (const auto& idx : non_cpu_tensors_ids) {
-                NPUW_ASSERT(idx < closure_size && "Malformed ORC blob: non-CPU closure index is out of range");
                 lazy_closure[idx] = std::move(non_cpu_tensors[ltidx++]);
             }
             for (std::size_t cidx = 0; cidx < closure_desc.closure.size(); ++cidx) {
@@ -1376,7 +1446,9 @@ void ov::npuw::CompiledModel::CompiledModelDesc::serialize(ov::npuw::s11n::Strea
             validate_closure_metadata_sizes(closure_size,
                                             closure_size,
                                             closure_desc.is_remote.size(),
-                                            closure_desc.closure_uid.size());
+                                            closure_desc.closure_uid.size(),
+                                            scales.size(),
+                                            zerops.size());
         }
         std::vector<std::size_t> cpu_closure_ids;
         if (stream.output()) {
@@ -1594,9 +1666,7 @@ std::shared_ptr<ov::npuw::CompiledModel> ov::npuw::CompiledModel::deserialize_or
     // Read the model-level metadata fields.  In v0 these were written as raw
     // s11n bytes directly into the container body; v1 wraps them in an
     // explicit META leaf child so the section tree is fully self-describing.
-    auto read_meta_fields = [&]() {
-        auto meta_stream = ov::npuw::s11n::Stream::reader(stream);
-
+    auto read_meta_fields = [&](ov::npuw::s11n::Stream meta_stream) {
         std::string model_name;
         ov::ParameterVector parameters;
         ov::NodeVector results;
@@ -1623,15 +1693,15 @@ std::shared_ptr<ov::npuw::CompiledModel> ov::npuw::CompiledModel::deserialize_or
 
     if (root.header().version == 0) {
         // v0: metadata written as raw s11n bytes at the start of the container body.
-        read_meta_fields();
+        read_meta_fields(root.reader());
     } else if (root.header().version == 1) {
         // v1: metadata wrapped in a META leaf child section.
-        ov::npuw::orc::ScopedReadSection meta(stream);
+        ov::npuw::orc::ScopedReadSection meta(stream, root.remaining());
         if (meta.header().type != ov::npuw::orc::META_SECTION_TYPE ||
             !ov::npuw::orc::has_flag(meta.header().flags, ov::npuw::orc::SectionFlag::LEAF)) {
             OPENVINO_THROW("Expected ORC NPUW metadata section, got type ", meta.header().type);
         }
-        read_meta_fields();
+        read_meta_fields(meta.reader());
         meta.expect_end();
     } else {
         OPENVINO_THROW("Unsupported ORC NPUW PartitionedModel version ", root.header().version);
@@ -1639,26 +1709,14 @@ std::shared_ptr<ov::npuw::CompiledModel> ov::npuw::CompiledModel::deserialize_or
 
     compiled->m_import_weights_ctx = make_import_weights_ctx(properties, is_weightless, compiled->m_bf16_consts);
     bool have_weights = false;
-    auto peek_child_header = [](std::istream& child_source) {
-        const auto saved = child_source.tellg();
-        auto peek_stream = ov::npuw::s11n::Stream::reader(child_source);
-        ov::npuw::orc::SectionHeader header;
-        peek_stream & header;
-        child_source.seekg(saved);
-        return header;
-    };
-    auto consume_submodel = [&](std::istream& child_source) {
-        ov::npuw::orc::ScopedReadSection child(child_source);
-        if (child.header().type != CompiledModelDesc::kOrcType) {
-            OPENVINO_THROW("Unexpected ORC child type ID ", child.header().type, " in NPUW CompiledModel container");
-        }
+    auto consume_submodel = [&](ov::npuw::orc::ScopedReadSection& child) {
         if (child.header().version != CompiledModelDesc::kOrcVersion) {
             OPENVINO_THROW("Unsupported ORC NPUW subgraph version ", child.header().version);
         }
 
         compiled->m_compiled_submodels.emplace_back();
         auto& submodel = compiled->m_compiled_submodels.back();
-        auto child_stream = ov::npuw::s11n::Stream::reader(child_source);
+        auto child_stream = child.reader();
         ov::npuw::s11n::SubmodelDeserializeCtx submodel_ctx(
             plugin,
             submodel.compiled_model,
@@ -1672,8 +1730,7 @@ std::shared_ptr<ov::npuw::CompiledModel> ov::npuw::CompiledModel::deserialize_or
         child.expect_end();
     };
 
-    auto consume_weights_bank = [&](std::istream& child_source) {
-        ov::npuw::orc::ScopedReadSection child(child_source);
+    auto consume_weights_bank = [&](ov::npuw::orc::ScopedReadSection& child) {
         if (child.header().type != weights::Bank::kOrcType) {
             OPENVINO_THROW("Unexpected ORC child type ID ", child.header().type, " in NPUW CompiledModel container");
         }
@@ -1681,7 +1738,7 @@ std::shared_ptr<ov::npuw::CompiledModel> ov::npuw::CompiledModel::deserialize_or
             OPENVINO_THROW("Unsupported ORC NPUW weights version ", child.header().version);
         }
 
-        auto child_stream = ov::npuw::s11n::Stream::reader(child_source);
+        auto child_stream = child.reader();
         std::string bank_name;
         child_stream & bank_name;
         compiled->m_weights_bank = ov::npuw::weights::bank(bank_name, compiled->get_plugin()->get_core(), "");
@@ -1696,31 +1753,49 @@ std::shared_ptr<ov::npuw::CompiledModel> ov::npuw::CompiledModel::deserialize_or
         have_weights = true;
     };
 
+    // Reads each child header once and consumes submodels; returns the first non-submodel child.
+    auto consume_submodels = [&](std::istream& source, const auto& remaining_in_parent) {
+        while (const auto available = remaining_in_parent()) {
+            ov::npuw::orc::ScopedReadSection child(source, available);
+            if (child.header().type != CompiledModelDesc::kOrcType) {
+                return std::optional<ov::npuw::orc::ScopedReadSection>(child);
+            }
+            consume_submodel(child);
+        }
+        return std::optional<ov::npuw::orc::ScopedReadSection>();
+    };
+
     if (encrypted) {
         root.expect_end();
 
         const auto decrypt_fn = decrypt ? decrypt : get_decrypt_callback_or_throw(properties);
         std::istringstream decrypted_stream(decrypt_fn(encrypted_payload));
-        while (decrypted_stream.peek() != std::char_traits<char>::eof() &&
-               peek_child_header(decrypted_stream).type == CompiledModelDesc::kOrcType) {
-            consume_submodel(decrypted_stream);
-        }
+        auto decrypted_reader = ov::npuw::orc::Stream::reader(decrypted_stream);
+        auto bank_section = consume_submodels(decrypted_stream, [&] {
+            return decrypted_reader.remaining();
+        });
+        // Validate before consuming the weights bank: closure reconstruction can dereference
+        // replaced_by and routing indices.
+        validate_import_routing_tables(compiled);
         if (require_weights_bank) {
-            if (decrypted_stream.peek() == std::char_traits<char>::eof()) {
+            if (!bank_section) {
                 OPENVINO_THROW("Missing ORC weights bank container");
             }
-            consume_weights_bank(decrypted_stream);
+            consume_weights_bank(*bank_section);
         }
     } else {
-        while (!root.done() && peek_child_header(stream).type == CompiledModelDesc::kOrcType) {
-            consume_submodel(stream);
-        }
+        auto bank_section = consume_submodels(stream, [&] {
+            return root.remaining();
+        });
+        // Validate before consuming the weights bank: closure reconstruction can dereference
+        // replaced_by and routing indices.
+        validate_import_routing_tables(compiled);
         if (require_weights_bank) {
-            if (root.done()) {
+            if (!bank_section) {
                 OPENVINO_THROW("Missing ORC weights bank container");
             }
-            consume_weights_bank(stream);
-        } else if (!root.done()) {
+            consume_weights_bank(*bank_section);
+        } else if (bank_section) {
             OPENVINO_THROW("Unexpected ORC child after CompiledModelDesc containers");
         }
         root.expect_end();
@@ -1775,13 +1850,14 @@ void ov::npuw::CompiledModel::validate_import_routing_tables(const std::shared_p
             if (link == CompiledModel::NO_LINK) {
                 return;
             }
-            const auto& submodel_desc = compiled->m_compiled_submodels.at(link.first);
+            const auto real_idx = compiled->m_compiled_submodels.at(link.first).replaced_by.value_or(link.first);
+            const auto& submodel_desc = compiled->m_compiled_submodels.at(real_idx);
             if (submodel_desc.compiled_model == nullptr) {
                 return;
             }
-            // Block-KV HFA has one function param per KV block, more than its tile model's inputs.
+            // HFA with block or quantized KV has more function params than its tile model's inputs.
             // Routed ports are function params, all of them are before the closure.
-            const std::size_t n_inputs = ov::npuw::attn::has_block_kv_hfa(submodel_desc.pipeline)
+            const std::size_t n_inputs = ov::npuw::attn::hfa_owns_function_params(submodel_desc.pipeline)
                                              ? submodel_desc.param_base
                                              : submodel_desc.compiled_model->inputs().size();
             if (link.second >= n_inputs) {
@@ -1805,7 +1881,8 @@ void ov::npuw::CompiledModel::validate_import_routing_tables(const std::shared_p
             if (link == CompiledModel::NO_LINK) {
                 return;
             }
-            const auto& submodel_desc = compiled->m_compiled_submodels.at(link.first);
+            const auto real_idx = compiled->m_compiled_submodels.at(link.first).replaced_by.value_or(link.first);
+            const auto& submodel_desc = compiled->m_compiled_submodels.at(real_idx);
             if (submodel_desc.compiled_model != nullptr &&
                 link.second >= submodel_desc.compiled_model->outputs().size()) {
                 OPENVINO_THROW("Invalid ",
@@ -1832,6 +1909,14 @@ void ov::npuw::CompiledModel::validate_import_routing_tables(const std::shared_p
                            " (submodel count: ",
                            num_submodels,
                            ")");
+        }
+        if (submodel_desc.replaced_by.has_value() &&
+            compiled->m_compiled_submodels[submodel_desc.replaced_by.value()].compiled_model == nullptr) {
+            OPENVINO_THROW("Invalid m_compiled_submodels[",
+                           idx,
+                           "].replaced_by target ",
+                           submodel_desc.replaced_by.value(),
+                           " has no compiled model");
         }
     }
 
@@ -1928,7 +2013,9 @@ void ov::npuw::CompiledModel::reconstruct_closure() {
         validate_closure_metadata_sizes(desc_closure.closure.size(),
                                         desc_closure.closure.size(),
                                         desc_closure.is_remote.size(),
-                                        desc_closure.closure_uid.size());
+                                        desc_closure.closure_uid.size(),
+                                        comp_model_desc.scales.size(),
+                                        comp_model_desc.zerops.size());
 
         for (std::size_t cidx = 0; cidx < desc_closure.closure.size(); ++cidx) {
             if (desc_closure.closure[cidx]) {
@@ -1964,7 +2051,7 @@ void ov::npuw::CompiledModel::set_weights_bank(std::shared_ptr<ov::npuw::weights
 
 void ov::npuw::CompiledModel::finalize_weights_bank() {
     LOG_INFO("Finalizing weights bank...");
-    auto finalize_weights = [&]() {
+    auto finalize_weights = [&, this]() {
         // Register lazy tensors
         for (std::size_t idx = 0; idx < m_compiled_submodels.size(); ++idx) {
             auto& comp_model_desc = m_compiled_submodels[idx];
@@ -1979,14 +2066,21 @@ void ov::npuw::CompiledModel::finalize_weights_bank() {
             validate_closure_metadata_sizes(comp_model_desc.closure.unsafe_get().closure.size(),
                                             comp_model_desc.lazy_closure.size(),
                                             comp_model_desc.closure.unsafe_get().is_remote.size(),
-                                            comp_model_desc.closure.unsafe_get().closure_uid.size());
+                                            comp_model_desc.closure.unsafe_get().closure_uid.size(),
+                                            comp_model_desc.scales.size(),
+                                            comp_model_desc.zerops.size());
 
+            std::string preferred_device = submodel_device(real_idx);
             for (std::size_t tidx = 0; tidx < comp_model_desc.lazy_closure.size(); ++tidx) {
                 if (comp_model_desc.closure.unsafe_get().closure[tidx]) {
                     continue;  // host-side closure
                 }
+                ov::AnyMap params;
+                if (!this->is_read_by_host(idx, tidx) && ov::npuw::util::starts_with(preferred_device, "NPU")) {
+                    params.insert(ov::intel_npu::tensor_type(ov::intel_npu::TensorType::INPUT));
+                }
                 comp_model_desc.closure.unsafe_get().closure_uid[tidx] =
-                    m_weights_bank->registerLT(comp_model_desc.lazy_closure[tidx], submodel_device(real_idx));
+                    m_weights_bank->registerLT(comp_model_desc.lazy_closure[tidx], preferred_device, std::move(params));
             }
         }
 
@@ -2039,23 +2133,7 @@ void ov::npuw::CompiledModel::finalize_weights_bank() {
 }
 
 void ov::npuw::CompiledModel::store_const_offsets(const std::shared_ptr<ov::Model>& model) {
-    for (auto&& node_ptr : model->get_ordered_ops()) {
-        if (ov::op::util::is_constant(node_ptr)) {
-            const auto& c = std::static_pointer_cast<ov::op::v0::Constant>(node_ptr);
-            auto rt_info = c->get_rt_info();
-            auto weightless_cache_attr = rt_info.find(ov::WeightlessCacheAttribute::get_type_info_static());
-            if (weightless_cache_attr == rt_info.end()) {
-                continue;
-            }
-            std::size_t offset = weightless_cache_attr->second.as<ov::WeightlessCacheAttribute>().bin_offset;
-            auto data_ptr = c->get_data_ptr();
-            auto inserted = m_const_to_offset.insert({data_ptr, offset});
-            if (!inserted.second) {
-                NPUW_ASSERT(inserted.first->second == offset &&
-                            "Model contains two constants with same pointer and different offset!");
-            }
-        }
-    }
+    m_const_to_offset = ov::npuw::s11n::collect_const_offsets(model);
 }
 
 void ov::npuw::CompiledModel::detach_memory() {
@@ -2422,6 +2500,17 @@ bool ov::npuw::CompiledModel::compile_for_success(std::size_t id, const std::vec
                 }
                 strided_inputs += std::string(hfa_tile_input_id_to_string(HFATileInputId::K_TILE)) + "," +
                                   std::string(hfa_tile_input_id_to_string(HFATileInputId::V_TILE));
+                // The scale / zero-point tiles of an int8-compressed KV cache are views of their blocks, too
+                const auto& tile_in = hfa->_sdpa_attention_info._tile_input_indices;
+                constexpr auto no_input = ov::npuw::compiled::HostFlashAttentionInfo::kNoInput;
+                for (const auto& [input_idx, quant_id] : {std::pair{tile_in.k_scale, HFATileQuantInputId::K_SCALE_TILE},
+                                                          std::pair{tile_in.k_zp, HFATileQuantInputId::K_ZP_TILE},
+                                                          std::pair{tile_in.v_scale, HFATileQuantInputId::V_SCALE_TILE},
+                                                          std::pair{tile_in.v_zp, HFATileQuantInputId::V_ZP_TILE}}) {
+                    if (input_idx != no_input) {
+                        strided_inputs += std::string(",") + hfa_tile_quant_input_id_to_string(quant_id);
+                    }
+                }
                 m_meta_devices[device][strides_key] = strided_inputs;
                 supports_strides_for = true;
                 LOG_INFO("Enabled using tensor view for device: " << device << " for inputs: " << strided_inputs);
@@ -2959,7 +3048,9 @@ ov::Any ov::npuw::CompiledModel::get_property(const std::string& name) const {
 }
 
 std::string ov::npuw::CompiledModel::submodel_device(const std::size_t idx) const {
-    std::size_t real_idx = m_compiled_submodels[idx].replaced_by.value_or(idx);
+    OPENVINO_ASSERT(idx < m_compiled_submodels.size(), "Invalid NPUW submodel index ", idx);
+    const std::size_t real_idx = m_compiled_submodels[idx].replaced_by.value_or(idx);
+    OPENVINO_ASSERT(real_idx < m_compiled_submodels.size(), "Invalid NPUW replacement submodel index ", real_idx);
     const auto& comp_subm_desc = m_compiled_submodels[real_idx];
 
     if (!comp_subm_desc.compiled_model) {
@@ -2982,7 +3073,7 @@ bool ov::npuw::CompiledModel::unpack_required(const std::size_t idx) const {
 }
 
 bool ov::npuw::CompiledModel::unpack_required(const std::size_t idx, const std::size_t cidx) const {
-    if (is_gather_closure(idx, cidx)) {
+    if (is_host_write_gather_closure(idx, cidx)) {
         return false;
     }
 
@@ -2991,18 +3082,43 @@ bool ov::npuw::CompiledModel::unpack_required(const std::size_t idx, const std::
     auto& func_desc = m_compiled_submodels.at(real_idx);
 
     auto& closure = comp_model_desc.closure.get().closure.at(cidx);
-    const auto closure_param_id = comp_model_desc.param_base + cidx;
+    const auto closure_param_id = comp_model_desc.get_closure_param_id(cidx);
 
     auto& iport = func_desc.compiled_model->inputs()[closure_param_id];
     return (closure.get_element_type() != iport.get_element_type());
 }
 
-bool ov::npuw::CompiledModel::is_gather_closure(const std::size_t idx, const std::size_t cidx) const {
+bool ov::npuw::CompiledModel::is_read_by_host(const std::size_t idx, const std::size_t cidx) const {
+    // True if the host reads this closure at inference time (host gather source, quantized gather source, or CPU
+    // unpack because the closure type differs from the function's port type); such weights must stay cacheable.
     auto& comp_model_desc = m_compiled_submodels.at(idx);
     const auto real_idx = comp_model_desc.replaced_by.value();
     auto& func_desc = m_compiled_submodels.at(real_idx);
 
-    const auto closure_param_id = comp_model_desc.param_base + cidx;
+    // Source routing may be attached to either the call descriptor or the reusable function body.
+    // The destination predicate is different: it checks the function body's compiled input.
+    // That's why we check both the call descriptor and the reusable function body for host reads.
+    for (const auto* d : {&comp_model_desc, &func_desc}) {
+        if (d->is_host_read_gather_closure(cidx) || d->is_host_read_quantized_gather_closure(cidx)) {
+            return true;
+        }
+    }
+    // Check if the closure needs to be unpacked on host due to type mismatch with the function's input port.
+    if (func_desc.compiled_model) {
+        const auto& iport = func_desc.compiled_model->inputs()[comp_model_desc.get_closure_param_id(cidx)];
+        if (comp_model_desc.lazy_closure[cidx].eval_meta().type != iport.get_element_type()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ov::npuw::CompiledModel::is_host_write_gather_closure(const std::size_t idx, const std::size_t cidx) const {
+    auto& comp_model_desc = m_compiled_submodels.at(idx);
+    const auto real_idx = comp_model_desc.replaced_by.value();
+    auto& func_desc = m_compiled_submodels.at(real_idx);
+
+    const auto closure_param_id = comp_model_desc.get_closure_param_id(cidx);
 
     if (func_desc.host_gather.dst_idx != -1 &&
         static_cast<uint64_t>(func_desc.host_gather.dst_idx) == closure_param_id) {
