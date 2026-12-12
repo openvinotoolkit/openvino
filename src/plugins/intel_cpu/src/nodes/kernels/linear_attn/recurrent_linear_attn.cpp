@@ -1,6 +1,7 @@
 // Copyright (C) 2018-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
+#include <algorithm>
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
@@ -255,11 +256,22 @@ static void recurrent_linear_attn_paged_impl(const ov::intel_cpu::PlainTensor& q
     const size_t group_size = v_heads / qk_heads;
     const float q_scale = 1.0f / std::sqrt(static_cast<float>(k_head_dims));
 
-    cpu_parallel->parallel_for3d(num_sequences, v_heads, v_head_dims, [&](size_t seq, size_t i_h, size_t i_v) {
+    // A work item owns up to PAGED_GDN_ROWS_PER_ITEM rows of one head's [v_head_dims, k_head_dims] state and keeps
+    // them in f32 scratch, so q/k are loaded and normalized once per token for all of its rows. Zero rows give no
+    // work items.
+    const size_t rows_per_item = PAGED_GDN_ROWS_PER_ITEM;
+    const size_t items_per_head = (v_head_dims + rows_per_item - 1) / rows_per_item;
+    const size_t scratch_per_thread = (3 + PAGED_GDN_ROWS_PER_ITEM) * k_head_dims;
+    const size_t state_row_stride = recurrent_state_table.stride(2);
+    cpu_parallel->parallel_for3d(num_sequences, v_heads, items_per_head, [&](size_t seq, size_t i_h, size_t item) {
         size_t tid = parallel_get_thread_num();
-        float* init_state = temp_buffer + tid * 3 * k_head_dims;
-        float* b_k = temp_buffer + tid * 3 * k_head_dims + k_head_dims;
-        float* b_q = temp_buffer + tid * 3 * k_head_dims + 2 * k_head_dims;
+        float* b_k = temp_buffer + tid * scratch_per_thread;
+        float* b_q = b_k + k_head_dims;
+        float* update = b_q + k_head_dims;
+        float* state = update + k_head_dims;
+
+        const size_t row_begin = item * rows_per_item;
+        const size_t rows = std::min(rows_per_item, v_head_dims - row_begin);
 
         const int32_t token_begin = subsequence_begins.at<int32_t>({seq});
         const int32_t token_end = subsequence_begins.at<int32_t>({seq + 1});
@@ -272,17 +284,15 @@ static void recurrent_linear_attn_paged_impl(const ov::intel_cpu::PlainTensor& q
         OPENVINO_ASSERT(seq_blocks > 0, "[CPU] paged_gdn: each sequence must have at least one cache block");
 
         const int32_t block_id = block_indices.at<int32_t>({static_cast<size_t>(block_begin)});
-        auto* initial_state_src = recurrent_state_table.ptr<T>(static_cast<size_t>(block_id), i_h, i_v);
-        cvt_copy(init_state, initial_state_src, 1, k_head_dims, 0, 0);
+        auto* initial_state_src = recurrent_state_table.ptr<T>(static_cast<size_t>(block_id), i_h, row_begin);
+        cvt_copy(state, initial_state_src, rows, k_head_dims, state_row_stride, k_head_dims);
 
         const size_t hk = i_h / group_size;
 
         for (int32_t token = token_begin; token < token_end; token++) {
             const auto token_u = static_cast<size_t>(token);
-            for (size_t j = 0; j < k_head_dims; j++) {
-                b_k[j] = static_cast<float>(key.at<T>({token_u, hk, j}));
-                b_q[j] = static_cast<float>(query.at<T>({token_u, hk, j}));
-            }
+            cvt_copy(b_k, key.ptr<T>(token_u, hk), 1, k_head_dims, 0, 0);
+            cvt_copy(b_q, query.ptr<T>(token_u, hk), 1, k_head_dims, 0, 0);
 
             if (use_qk_l2norm) {
                 l2norm(b_k, k_head_dims, k_l2_norm_eps);
@@ -291,22 +301,23 @@ static void recurrent_linear_attn_paged_impl(const ov::intel_cpu::PlainTensor& q
 
             multiply_scalar(b_q, b_q, q_scale, k_head_dims);
 
-            float b_g = static_cast<float>(gate.at<T>({token_u, i_h}));
-            float b_beta = static_cast<float>(beta.at<T>({token_u, i_h}));
-            b_g = std::exp(b_g);
+            const float b_g = std::exp(static_cast<float>(gate.at<T>({token_u, i_h})));
+            const float b_beta = static_cast<float>(beta.at<T>({token_u, i_h}));
+            const T* v_ptr = value.ptr<T>(token_u, i_h, row_begin);
+            T* out_ptr = output_attn.ptr<T>(token_u, i_h, row_begin);
 
-            multiply_scalar(init_state, init_state, b_g, k_head_dims);
+            for (size_t r = 0; r < rows; r++) {
+                float* row = state + r * k_head_dims;
+                multiply_scalar(row, row, b_g, k_head_dims);
 
-            float h_k = dot_product(init_state, b_k, k_head_dims, nullptr, nullptr, nullptr, 0);
+                const float h_k = dot_product(row, b_k, k_head_dims, nullptr, nullptr, nullptr, 0);
+                const float b_v = (static_cast<float>(v_ptr[r]) - h_k) * b_beta;
 
-            float b_v = static_cast<float>(value.at<T>({token_u, i_h, i_v}));
-            b_v = (b_v - h_k) * b_beta;
+                multiply_scalar(b_k, update, b_v, k_head_dims);
+                cvt_add(row, row, update, 1, k_head_dims, 0, 0, 0);
 
-            multiply_scalar(b_k, b_k, b_v, k_head_dims);
-            cvt_add(init_state, init_state, b_k, 1, k_head_dims, 0, 0, 0);
-
-            const float b_output = dot_product(init_state, b_q, k_head_dims, nullptr, nullptr, nullptr, 0);
-            output_attn.at<T>({token_u, i_h, i_v}) = static_cast<T>(b_output);
+                out_ptr[r] = static_cast<T>(dot_product(row, b_q, k_head_dims, nullptr, nullptr, nullptr, 0));
+            }
 
             const int32_t processed_tokens = (token - token_begin) + 1;
             const int32_t cached_tokens = prev_nums + processed_tokens;
@@ -317,8 +328,9 @@ static void recurrent_linear_attn_paged_impl(const ov::intel_cpu::PlainTensor& q
                 const int32_t slot = (seq_interval > 0) ? (1 + (cached_tokens - 1) / seq_interval) : 1;
                 if (slot < seq_blocks) {
                     const int32_t block_id = block_indices.at<int32_t>({static_cast<size_t>(block_begin + slot)});
-                    auto* updated_state_dst = recurrent_state_table.ptr<T>(static_cast<size_t>(block_id), i_h, i_v);
-                    cvt_copy(updated_state_dst, init_state, 1, k_head_dims, 0, 0);
+                    auto* updated_state_dst =
+                        recurrent_state_table.ptr<T>(static_cast<size_t>(block_id), i_h, row_begin);
+                    cvt_copy(updated_state_dst, state, rows, k_head_dims, k_head_dims, state_row_stride);
                 }
             }
         }
