@@ -4,6 +4,7 @@ Interface PartialShape
 .. code-block:: ts
 
    interface PartialShape {
+       new (shape?: string): PartialShape;
        getDimensions(): Dimension[];
        isDynamic(): boolean;
        isStatic(): boolean;
@@ -11,7 +12,32 @@ Interface PartialShape
    }
 
 * **Defined in:**
-  `addon.ts:630 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L630>`__
+  `addon.ts:707 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L707>`__
+
+
+.. _nodejs-partial-shape-constructor:
+
+Constructors
+#####################
+
+.. rubric:: constructor
+
+.. code-block:: ts
+
+   new (shape?: string): PartialShape;
+
+Constructs a partial shape with ``new ov.PartialShape(...)``. Omit ``shape`` to
+create an empty shape.
+
+* **Parameters:**
+
+  - shape: string, optional
+
+    A string representation of the shape. For example, ``"[1,3,224,224]"`` is
+    static, while ``"[?,3,1..224,1..224]"`` has a dynamic first dimension and
+    bounded spatial dimensions.
+
+* **Returns:** :doc:`PartialShape <./PartialShape>`
 
 
 Methods
@@ -24,12 +50,12 @@ Methods
 
   .. code-block:: ts
 
-     getDimensions(): Dimension
+     getDimensions(): Dimension[]
 
   * **Returns:** :doc:`Dimension <../types/Dimension>`\[]
 
   * **Defined in:**
-    `addon.ts:634 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L634>`__
+    `addon.ts:717 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L717>`__
 
 
 .. rubric:: isDynamic
@@ -43,7 +69,7 @@ Methods
    * **Returns:** boolean
 
    * **Defined in:**
-     `addon.ts:632 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L632>`__
+     `addon.ts:715 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L715>`__
 
 
 .. rubric:: isStatic
@@ -57,7 +83,7 @@ Methods
    * **Returns:** boolean
 
    * **Defined in:**
-     `addon.ts:631 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L631>`__
+     `addon.ts:714 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L714>`__
 
 
 .. rubric:: toString
@@ -71,5 +97,4 @@ Methods
    * **Returns:** string
 
    * **Defined in:**
-     `addon.ts:633 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L633>`__
-
+     `addon.ts:716 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L716>`__

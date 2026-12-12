@@ -37,7 +37,7 @@ can be run in asynchronous or synchronous manners.
 
 
 * **Defined in:**
-  `addon.ts:468 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L468>`__
+  `addon.ts:541 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L541>`__
 
 
 Methods
@@ -57,7 +57,7 @@ Methods
    * **Returns:** :doc:`CompiledModel <CompiledModel>`
 
    * **Defined in:**
-     `addon.ts:508 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L508>`__
+     `addon.ts:586 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L586>`__
 
 
 .. rubric:: getInputTensor
@@ -85,7 +85,7 @@ Methods
      an exception is thrown.
 
    * **Defined in:**
-     `addon.ts:514 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L514>`__
+     `addon.ts:592 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L592>`__
 
 
    .. code-block:: ts
@@ -110,7 +110,7 @@ Methods
      idx is not found, an exception is thrown.
 
    * **Defined in:**
-     `addon.ts:521 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L521>`__
+     `addon.ts:599 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L599>`__
 
 
 .. rubric:: getOutputTensor
@@ -129,7 +129,7 @@ Methods
      idx is not found, an exception is thrown.
 
    * **Defined in:**
-     `addon.ts:527 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L527>`__
+     `addon.ts:605 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L605>`__
 
 
    .. code-block:: ts
@@ -154,7 +154,7 @@ Methods
      idx is not found, an exception is thrown.
 
    * **Defined in:**
-     `addon.ts:534 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L534>`__
+     `addon.ts:612 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L612>`__
 
 .. rubric:: getTensor
 
@@ -177,7 +177,7 @@ Methods
    * **Returns:**  :doc:`Tensor <Tensor>`
 
    * **Defined in:**
-     `addon.ts:543 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L543>`__
+     `addon.ts:621 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L621>`__
 
 
 .. rubric:: infer
@@ -202,7 +202,7 @@ Methods
 
 
    * **Defined in:**
-     `addon.ts:460 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L460>`__
+     `addon.ts:554 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L554>`__
 
 
    .. code-block:: ts
@@ -237,7 +237,7 @@ Methods
         }
 
    * **Defined in:**
-     `addon.ts:468 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L468>`__
+     `addon.ts:562 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L562>`__
 
 
    .. code-block:: ts
@@ -271,7 +271,7 @@ Methods
         }
 
    * **Defined in:**
-     `addon.ts:477 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L477>`__
+     `addon.ts:572 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L572>`__
 
 
 .. rubric:: inferAsync
@@ -310,7 +310,7 @@ Methods
 
 
    * **Defined in:**
-     `addon.ts:485 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L485>`__
+     `addon.ts:580 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L580>`__
 
 
 .. rubric:: setInputTensor
@@ -336,7 +336,7 @@ Methods
    * **Returns:**  void
 
    * **Defined in:**
-     `addon.ts:532 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L532>`__
+     `addon.ts:628 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L628>`__
 
 
    .. code-block:: ts
@@ -360,7 +360,7 @@ Methods
    * **Returns:**  void
 
    * **Defined in:**
-     `addon.ts:540 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L540>`__
+     `addon.ts:636 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L636>`__
 
 
 .. rubric:: setOutputTensor
@@ -384,7 +384,7 @@ Methods
    * **Returns:**  void
 
    * **Defined in:**
-     `addon.ts:547 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L547>`__
+     `addon.ts:643 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L643>`__
 
 
    .. code-block:: ts
@@ -407,7 +407,7 @@ Methods
    * **Returns:**  void
 
    * **Defined in:**
-     `addon.ts:554 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L554>`__
+     `addon.ts:650 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L650>`__
 
 
 .. rubric:: setTensor
@@ -435,5 +435,5 @@ Methods
    * **Returns:**  void
 
    * **Defined in:**
-     `addon.ts:561 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L561>`__
+     `addon.ts:657 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L657>`__
 

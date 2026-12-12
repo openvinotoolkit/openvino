@@ -6,7 +6,7 @@ Interface CompiledModel
    interface CompiledModel {
        inputs: Output[];
        outputs: Output[];
-       getProperty(propertyName): string | number | boolean;
+       getProperty(propertyName): OVAny;
        createInferRequest(): InferRequest;
        exportModelSync(): Buffer;
        input(): Output;
@@ -22,7 +22,7 @@ CompiledModel represents a model that is compiled for a specific device by apply
 multiple optimization transformations, then mapping to compute kernels.
 
 * **Defined in:**
-  `addon.ts:317 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L317>`__
+  `addon.ts:383 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L383>`__
 
 
 Properties
@@ -40,7 +40,7 @@ Properties
    It gets all inputs of a compiled model.
 
    -  **Defined in:**
-      `addon.ts:319 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L319>`__
+      `addon.ts:390 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L390>`__
 
 
 .. rubric:: outputs
@@ -54,7 +54,7 @@ Properties
    It gets all outputs of a compiled model.
 
    -  **Defined in:**
-      `addon.ts:321 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L321>`__
+      `addon.ts:392 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L392>`__
 
 
 Methods
@@ -81,7 +81,7 @@ Methods
    * **Returns:**  :doc:`OVAny <../types/OVAny>`
 
    * **Defined in:**
-     `addon.ts:327 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L327>`__
+     `addon.ts:398 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L398>`__
 
 
 
@@ -99,7 +99,7 @@ Methods
    * **Returns:** :doc:`InferRequest <InferRequest>`
 
    -  **Defined in:**
-      `addon.ts:332 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L332>`__
+      `addon.ts:403 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L403>`__
 
 
 .. rubric:: exportModelSync
@@ -111,10 +111,13 @@ Methods
 
       exportModelSync(): Buffer
 
+   Exports compiled model bytes. Import them using ``core.importModel()`` or
+   ``core.importModelSync()`` on the device used for compilation.
+
    * **Returns:** Buffer
 
    -  **Defined in:**
-      `addon.ts:339 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L339>`__
+      `addon.ts:410 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L410>`__
 
 
 .. rubric:: input
@@ -133,7 +136,7 @@ Methods
      A compiled model input.
 
    * **Defined in:**
-     `addon.ts:363 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L363>`__
+     `addon.ts:434 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L434>`__
 
 
    .. code-block:: ts
@@ -153,7 +156,7 @@ Methods
      A compiled model input.
 
    * **Defined in:**
-     `addon.ts:369 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L369>`__
+     `addon.ts:440 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L440>`__
 
 
    .. code-block:: ts
@@ -173,7 +176,7 @@ Methods
      A compiled model input.
 
    * **Defined in:**
-     `addon.ts:375 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L375>`__
+     `addon.ts:446 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L446>`__
 
 
 .. rubric:: output
@@ -191,7 +194,7 @@ Methods
      A compiled model output.
 
    * **Defined in:**
-     `addon.ts:345 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L345>`__
+     `addon.ts:416 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L416>`__
 
 
    .. code-block:: ts
@@ -215,7 +218,7 @@ Methods
      A compiled model output.
 
    * **Defined in:**
-     `addon.ts:351 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L351>`__
+     `addon.ts:422 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L422>`__
 
 
    .. code-block:: ts
@@ -239,7 +242,7 @@ Methods
      A compiled model output.
 
    * **Defined in:**
-     `addon.ts:357 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L357>`__
+     `addon.ts:428 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L428>`__
 
 
 .. rubric:: setProperty
@@ -267,5 +270,4 @@ Methods
    * **Returns:**  void
 
    * **Defined in:**
-     `addon.ts:382 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L382>`__
-
+     `addon.ts:453 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L453>`__

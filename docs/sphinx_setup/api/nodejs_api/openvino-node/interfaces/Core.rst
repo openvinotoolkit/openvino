@@ -9,6 +9,7 @@ underlying resources (such as OCL context) in per-device singleton.
 .. code-block:: ts
 
    interface Core {
+       new (): Core;
        addExtension(libraryPath): void;
        compileModel(model, deviceName, config?): Promise<CompiledModel>;
        compileModel(modelPath, deviceName, config?): Promise<CompiledModel>;
@@ -17,15 +18,12 @@ underlying resources (such as OCL context) in per-device singleton.
        getAvailableDevices(): string[];
        getProperty(propertyName): OVAny;
        getProperty(deviceName, propertyName): OVAny;
-       getVersions(deviceName): {
-           [deviceName: string]: {
-               buildNumber: string;
-               description: string;
-           };
-       };
-       importModel(modelStream, device, config?): Promise<CompiledModel>
+       getVersions(deviceName): { [deviceName: string]: Version };
+       importModel(modelStream, device, config?): Promise<CompiledModel>;
+       importModel(modelTensor: Tensor, device, config?): Promise<CompiledModel>;
        importModelSync(modelStream, device, config?): CompiledModel;
-       queryModel(model, deviceName, properties?): string[];
+       importModelSync(modelTensor: Tensor, device, config?): CompiledModel;
+       queryModel(model, deviceName, properties?): { [nodeName: string]: string };
        readModel(modelPath, weightsPath?): Promise<Model>;
        readModel(model, weights): Promise<Model>;
        readModel(modelBuffer, weightsBuffer?): Promise<Model>;
@@ -38,7 +36,23 @@ underlying resources (such as OCL context) in per-device singleton.
 
 
 * **Defined in:**
-  `addon.ts:34 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L34>`__
+  `addon.ts:48 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L48>`__
+
+
+.. _nodejs-core-constructor:
+
+Constructors
+#####################
+
+.. rubric:: constructor
+
+.. code-block:: ts
+
+   new (): Core;
+
+Constructs a runtime Core object. Call ``new ov.Core()`` to create an instance.
+
+* **Returns:** :doc:`Core <./Core>`
 
 
 Methods
@@ -62,7 +76,7 @@ Methods
        A path to the library with ov::Extension
 
    * **Defined in:**
-     `addon.ts:39 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L39>`__
+     `addon.ts:57 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L57>`__
 
 
 .. rubric:: compileModel
@@ -102,7 +116,7 @@ Methods
    * **Returns:** Promise<\ :doc:`CompiledModel <CompiledModel>`\>
 
    * **Defined in:**
-     `addon.ts:50 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L50>`__
+     `addon.ts:68 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L68>`__
 
 
    .. code-block:: ts
@@ -118,7 +132,7 @@ Methods
 
    * **Parameters:**
 
-     - model: :doc:`Model <Model>`
+     - modelPath: string
 
        The path to a model.
 
@@ -140,7 +154,7 @@ Methods
    * **Returns:** Promise<\ :doc:`CompiledModel <CompiledModel>`\>
 
    * **Defined in:**
-     `addon.ts:69 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L69>`__
+     `addon.ts:87 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L87>`__
 
 
 .. rubric:: compileModelSync
@@ -169,7 +183,7 @@ Methods
    * **Returns:** :doc:`CompiledModel <CompiledModel>`
 
    * **Defined in:**
-     `addon.ts:78 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L78>`__
+     `addon.ts:96 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L96>`__
 
 
    .. code-block:: ts
@@ -194,7 +208,7 @@ Methods
    * **Returns:** :doc:`CompiledModel <CompiledModel>`
 
    * **Defined in:**
-     `addon.ts:87 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L87>`__
+     `addon.ts:101 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L101>`__
 
 
 .. rubric:: getAvailableDevices
@@ -217,7 +231,7 @@ Methods
      ``set_property`` and so on.
 
    * **Defined in:**
-     `addon.ts:101 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L101>`__
+     `addon.ts:115 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L115>`__
 
 
 .. rubric:: getProperty
@@ -239,7 +253,7 @@ Methods
    * **Returns:**  :doc:`OVAny <../types/OVAny>`
 
    * **Defined in:**
-     `addon.ts:106 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L106>`__
+     `addon.ts:120 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L120>`__
 
 *
 
@@ -262,7 +276,7 @@ Methods
    * **Returns:**  :doc:`OVAny <../types/OVAny>`
 
    * **Defined in:**
-     `addon.ts:113 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L113>`__
+     `addon.ts:127 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L127>`__
 
 
 .. rubric:: getVersions
@@ -288,20 +302,14 @@ Methods
 
    * **Returns:**
 
-     .. code-block::
+     .. code-block:: ts
 
-        {
-            [deviceName: string]: {
-                buildNumber: string;
-                description: string;
-            };
-        }
+        { [deviceName: string]: Version }
 
-     * buildNumber: string
-     * description: string
+     Each value is a :doc:`Version <./Version>` describing a device plugin.
 
    * **Defined in:**
-     `addon.ts:121 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L121>`__
+     `addon.ts:132 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L132>`__
 
 
 .. rubric:: importModel
@@ -340,7 +348,21 @@ Methods
    * **Returns:** Promise<\ :doc:`CompiledModel <CompiledModel>`\ >
 
    * **Defined in:**
-     `addon.ts:137 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L137>`__
+     `addon.ts:160 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L160>`__
+
+   .. code-block:: ts
+
+      importModel(
+          modelTensor: Tensor,
+          device: string,
+          config?: Record<string, OVAny>,
+      ): Promise<CompiledModel>;
+
+   Imports compiled model bytes from a :doc:`Tensor <./Tensor>` of element type
+   ``u8`` and shape ``[byte_count]``. The ``device`` and optional ``config``
+   parameters have the same meaning as in the Buffer overload.
+
+   * **Returns:** Promise<\ :doc:`CompiledModel <./CompiledModel>`\>
 
 
 .. rubric:: importModelSync
@@ -379,7 +401,29 @@ Methods
    * **Returns:** :doc:`CompiledModel <CompiledModel>`
 
    * **Defined in:**
-     `addon.ts:146 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L146>`__
+     `addon.ts:178 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L178>`__
+
+   .. code-block:: ts
+
+      importModelSync(
+          modelTensor: Tensor,
+          device: string,
+          config?: Record<string, OVAny>,
+      ): CompiledModel;
+
+   Synchronously imports compiled model bytes from a ``u8`` tensor with shape
+   ``[byte_count]``.
+
+   * **Returns:** :doc:`CompiledModel <./CompiledModel>`
+
+   .. code-block:: ts
+
+      const bytes = compiledModel.exportModelSync();
+      const storage = Uint8Array.from(bytes);
+      const tensor = new ov.Tensor(ov.element.u8, [storage.length], storage);
+      const importedModel = core.importModelSync(tensor, "CPU");
+
+   Use the same device that was used to compile the exported model.
 
 
 .. rubric:: queryModel
@@ -390,8 +434,9 @@ Methods
 
       queryModel(model, deviceName, properties?): { [key: string]: string }
 
-   It queries the device if it supports specified model with the specified
-   properties.
+   Queries which operations in the model are supported by the device with
+   the specified properties. The result maps supported operation names to
+   device names; it is not an array or a whole-model boolean.
 
    * **Parameters:**
 
@@ -417,7 +462,7 @@ Methods
    * **Returns:** [key: string]: string
 
    * **Defined in:**
-     `addon.ts:217 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L217>`__
+     `addon.ts:246 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L246>`__
 
 
 .. rubric:: readModel
@@ -455,7 +500,7 @@ Methods
    * **Returns:** Promise<\ :doc:`Model <Model>`\ >
 
    * **Defined in:**
-     `addon.ts:164 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L164>`__
+     `addon.ts:196 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L196>`__
 
 
    .. code-block:: ts
@@ -478,7 +523,7 @@ Methods
    * **Returns:** Promise<\ :doc:`Model <Model>`\ >
 
    * **Defined in:**
-     `addon.ts:172 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L172>`__
+     `addon.ts:204 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L204>`__
 
 
    .. code-block:: ts
@@ -504,7 +549,7 @@ Methods
    * **Returns:**  Promise<\ :doc:`Model <Model>`\ >
 
    * **Defined in:**
-     `addon.ts:179 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L179>`__
+     `addon.ts:211 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L211>`__
 
 
 .. rubric:: readModelSync
@@ -529,28 +574,31 @@ Methods
 
           weightsPath: string
 
-   * **Returns:** Promise<\ :doc:`Model <Model>`\ >
+   * **Returns:** :doc:`Model <Model>`
 
    * **Defined in:**
-     `addon.ts:187 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L187>`__
+     `addon.ts:216 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L216>`__
 
 
    .. code-block:: ts
 
-      readModelSync(modelPath, weights): Model
+      readModelSync(model, weights): Model
 
    A synchronous version of :ref:`Core.readModel <readModel>`.
    It reads models from the IR / ONNX / PDPD / TF and TFLite formats.
 
    * **Parameters:**
 
-     - modelPath: string
+     - model: string
+
+       The model contents, not a file path.
+
      - weights: Tensor
 
    * **Returns:** :doc:`Model <Model>`
 
    * **Defined in:**
-     `addon.ts:192 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L192>`__
+     `addon.ts:221 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L221>`__
 
 
    .. code-block:: ts
@@ -569,7 +617,7 @@ Methods
    * **Returns:**  :doc:`Model <Model>`
 
    * **Defined in:**
-     `addon.ts:197 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L197>`__
+     `addon.ts:226 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L226>`__
 
 
 .. rubric:: setProperty
@@ -597,7 +645,7 @@ Methods
    * **Returns:**  void
 
    * **Defined in:**
-     `addon.ts:202 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L202>`__
+     `addon.ts:231 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L231>`__
 
 
    .. code-block:: ts
@@ -617,8 +665,7 @@ Methods
 
        - Record<string, \ :doc:`OVAny <../types/OVAny>`\>
 
-   * **Returns:**  :doc:`OVAny <../types/OVAny>`
+   * **Returns:** void
 
    * **Defined in:**
-     `addon.ts:204 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L204>`__
-
+     `addon.ts:237 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L237>`__
