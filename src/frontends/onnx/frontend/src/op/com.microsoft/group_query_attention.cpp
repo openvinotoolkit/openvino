@@ -5,6 +5,7 @@
 #include "openvino/op/group_query_attention.hpp"
 
 #include <algorithm>
+#include <optional>
 
 #include "core/null_node.hpp"
 #include "core/operator_set.hpp"
@@ -12,9 +13,13 @@
 #include "openvino/frontend/exception.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/convert.hpp"
 #include "openvino/op/divide.hpp"
+#include "openvino/op/maximum.hpp"
+#include "openvino/op/pad.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/shape_of.hpp"
+#include "openvino/op/slice.hpp"
 #include "openvino/op/transpose.hpp"
 #include "utils/attention.hpp"
 #include "utils/common.hpp"
@@ -274,27 +279,97 @@ ov::OutputVector group_query_attention(const ov::frontend::onnx::Node& node) {
         ov_op_inputs.push_back(onnx_op_inputs[query_seqlens_index]);
     }
 
+    std::optional<ov::Output<ov::Node>> present_capacity;
+    constexpr size_t past_key_idx = 3, past_value_idx = 4, total_seqlen_idx = 6;
+    const auto& q_ps = ov_op_inputs[0].get_partial_shape();
+    const auto& kv_ps = ov_op_inputs[1].get_partial_shape();
+    const auto& past_ps = ov_op_inputs[past_key_idx].get_partial_shape();
+    const auto is_static_rows = [](const ov::PartialShape& ps) {
+        return ps.rank().is_static() && ps.rank().get_length() == 4 && ps[2].is_static() && ps[2].get_length() > 0;
+    };
+    const auto pad_past = [&](int64_t rows) {
+        const auto pads_begin = v0::Constant::create(ov::element::i64, ov::Shape{4}, {0, 0, 0, 0});
+        const auto pads_end = v0::Constant::create(ov::element::i64, ov::Shape{4}, std::vector<int64_t>{0, 0, rows, 0});
+        for (const auto idx : {past_key_idx, past_value_idx}) {
+            ov_op_inputs[idx] =
+                std::make_shared<v12::Pad>(ov_op_inputs[idx], pads_begin, pads_end, ov::op::PadMode::CONSTANT);
+        }
+    };
+    const bool has_query_seqlens = common::is_input_valid(onnx_op_inputs, query_seqlens_index);
+    if (has_past_key && sliding_window_cache == 0 && kv_cache_bit_width == 0 &&
+        common::is_input_valid(onnx_op_inputs, total_seqlen_idx) && is_static_rows(q_ps) && is_static_rows(kv_ps) &&
+        is_static_rows(past_ps)) {
+        const int64_t past_rows = past_ps[2].get_length();
+        const int64_t kv_rows = kv_ps[2].get_length();
+        const auto declared = node.get_output_partial_shape(1);
+        const bool declared_rank = declared.rank().is_static() && declared.rank().get_length() == 4;
+        if (has_query_seqlens) {
+            // total_sequence_length only bounds a padded chunk, and ORT's present is max(past_rows, it). A statically
+            // declared present capacity bounds it instead: pre-size the past to that capacity and drop the bound, so
+            // the op writes in place on a static buffer (output_qk is laid out over total_sequence_length, keep it).
+            if (qk_output == 0 && declared_rank && declared[2].is_static() && declared[2].get_length() >= past_rows) {
+                if (declared[2].get_length() > past_rows) {
+                    pad_past(declared[2].get_length() - past_rows);
+                }
+                ov_op_inputs[total_seqlen_idx] = make_empty_optional_input();
+            }
+        } else {
+            // Without query_seqlens ORT sizes a non-windowed present as max(past_rows, total_sequence_length), where
+            // total_sequence_length is either <= past_rows (static cache, written in place) or past_rows +
+            // kv_sequence_length (growing cache), a runtime choice. A declared past or past + new length fixes it
+            // statically; any other declared length (symbolic, or one ORT cannot produce) gets ORT's runtime-sized
+            // present. Without any declared shape, keep the fixed past capacity.
+            const bool static_rows = declared_rank && declared[2].is_static() && declared[2].get_length() == past_rows;
+            const bool growing_rows =
+                declared_rank && declared[2].is_static() && declared[2].get_length() == past_rows + kv_rows;
+            const bool runtime_rows = declared_rank && !static_rows && !growing_rows;
+            if (runtime_rows || growing_rows) {
+                // Pre-size the past to past + new rows so the op keeps its static in-place write (every write lands
+                // below that). A runtime-sized present is then trimmed to max(past_rows, total_sequence_length).
+                pad_past(kv_rows);
+            }
+            if (runtime_rows) {
+                present_capacity = std::make_shared<v1::Maximum>(
+                    v0::Constant::create(ov::element::i64, ov::Shape{1}, {past_rows}),
+                    std::make_shared<v0::Convert>(
+                        std::make_shared<v1::Reshape>(ov_op_inputs[total_seqlen_idx],
+                                                      v0::Constant::create(ov::element::i64, ov::Shape{1}, {1}),
+                                                      false),
+                        ov::element::i64));
+            }
+        }
+    }
+
     // smooth_softmax's ONNX schema default is -1, not 0, yet ORT's own CPU/CUDA kernels enable it only when
     // the value is exactly 1. Comparing == 1 (not != 0) keeps a graph that never set the attribute from
     // silently getting the smooth-softmax sink path.
-    return std::make_shared<internal::GroupQueryAttention>(
-               ov_op_inputs,
-               num_heads,
-               kv_num_heads,
-               scale,
-               do_rotary,
-               rotary_interleaved,
-               kv_cache_bit_width,
-               k_quant_type,
-               v_quant_type,
-               local_window_size,
-               sliding_window_cache != 0,
-               smooth_softmax == 1,
-               causal != 0,
-               softcap,
-               qk_norm_epsilon,
-               static_cast<internal::GroupQueryAttentionQKOutput>(qk_output))
-        ->outputs();
+    auto outputs =
+        std::make_shared<internal::GroupQueryAttention>(ov_op_inputs,
+                                                        num_heads,
+                                                        kv_num_heads,
+                                                        scale,
+                                                        do_rotary,
+                                                        rotary_interleaved,
+                                                        kv_cache_bit_width,
+                                                        k_quant_type,
+                                                        v_quant_type,
+                                                        local_window_size,
+                                                        sliding_window_cache != 0,
+                                                        smooth_softmax == 1,
+                                                        causal != 0,
+                                                        softcap,
+                                                        qk_norm_epsilon,
+                                                        static_cast<internal::GroupQueryAttentionQKOutput>(qk_output))
+            ->outputs();
+    if (present_capacity) {
+        const auto zero = v0::Constant::create(ov::element::i64, ov::Shape{1}, {0});
+        const auto one = v0::Constant::create(ov::element::i64, ov::Shape{1}, {1});
+        const auto axis = v0::Constant::create(ov::element::i64, ov::Shape{1}, {2});
+        for (const size_t idx : {1, 2}) {
+            outputs[idx] = std::make_shared<v8::Slice>(outputs[idx], zero, *present_capacity, one, axis);
+        }
+    }
+    return outputs;
 }
 
 ONNX_OP("GroupQueryAttention", OPSET_SINCE(1), com_microsoft::opset_1::group_query_attention, MICROSOFT_DOMAIN);

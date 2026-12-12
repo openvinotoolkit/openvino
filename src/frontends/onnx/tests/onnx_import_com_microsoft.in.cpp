@@ -11203,3 +11203,146 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_mla_missing_scale_throws) {
         FAIL() << "Unexpected exception type thrown";
     }
 }
+
+namespace {
+// Static past (4 rows) + 2 new tokens without query_seqlens: ORT sizes present as max(past_rows,
+// total_sequence_length), so it grows to past + new when total_sequence_length says so.
+void add_gqa_present_growth_inputs(ov::test::TestCase& test_case, int total) {
+    test_case.add_input<float>(Shape{1, 2, 16},
+                               {-0.90f, -0.53f, -0.16f, 0.21f, 0.58f, 0.95f,  -0.68f, -0.31f, 0.06f, 0.43f, 0.80f,
+                                -0.83f, -0.46f, -0.09f, 0.28f, 0.65f, -0.98f, -0.61f, -0.24f, 0.13f, 0.50f, 0.87f,
+                                -0.76f, -0.39f, -0.02f, 0.35f, 0.72f, -0.91f, -0.54f, -0.17f, 0.20f, 0.57f});
+    test_case.add_input<float>(Shape{1, 2, 8},
+                               {-0.50f,
+                                -0.13f,
+                                0.24f,
+                                0.61f,
+                                0.98f,
+                                -0.65f,
+                                -0.28f,
+                                0.09f,
+                                0.46f,
+                                0.83f,
+                                -0.80f,
+                                -0.43f,
+                                -0.06f,
+                                0.31f,
+                                0.68f,
+                                -0.95f});
+    test_case.add_input<float>(Shape{1, 2, 8},
+                               {-0.10f,
+                                0.27f,
+                                0.64f,
+                                -0.99f,
+                                -0.62f,
+                                -0.25f,
+                                0.12f,
+                                0.49f,
+                                0.86f,
+                                -0.77f,
+                                -0.40f,
+                                -0.03f,
+                                0.34f,
+                                0.71f,
+                                -0.92f,
+                                -0.55f});
+    test_case.add_input<float>(Shape{1, 1, 4, 8},
+                               {-0.70f, -0.33f, 0.04f, 0.41f, 0.78f, -0.85f, -0.48f, -0.11f, 0.26f, 0.63f, -1.00f,
+                                -0.63f, -0.26f, 0.11f, 0.48f, 0.85f, -0.78f, -0.41f, -0.04f, 0.33f, 0.70f, -0.93f,
+                                -0.56f, -0.19f, 0.18f, 0.55f, 0.92f, -0.71f, -0.34f, 0.03f,  0.40f, 0.77f});
+    test_case.add_input<float>(Shape{1, 1, 4, 8},
+                               {-0.30f, 0.07f, 0.44f, 0.81f, -0.82f, -0.45f, -0.08f, 0.29f, 0.66f, -0.97f, -0.60f,
+                                -0.23f, 0.14f, 0.51f, 0.88f, -0.75f, -0.38f, -0.01f, 0.36f, 0.73f, -0.90f, -0.53f,
+                                -0.16f, 0.21f, 0.58f, 0.95f, -0.68f, -0.31f, 0.06f,  0.43f, 0.80f, -0.83f});
+    test_case.add_input<int>(Shape{1}, {total - 1});
+    test_case.add_input<int>(Shape{}, {total});
+}
+
+void add_gqa_present_grown_outputs(ov::test::TestCase& test_case) {
+    test_case.add_expected_output<float>(
+        Shape{1, 2, 16},
+        {-0.054015f, 0.068263f,  0.211721f,  0.097038f,  -0.574015f, -0.204015f, 0.165985f, 0.061721f,
+         0.286976f,  0.195574f,  -0.227722f, -0.118086f, -0.233024f, 0.136976f,  0.506976f, -0.377722f,
+         0.050536f,  -0.041005f, 0.143252f,  0.099338f,  -0.469464f, -0.099464f, 0.020068f, -0.006748f,
+         0.352888f,  0.053095f,  -0.237371f, -0.093150f, -0.167112f, 0.202888f,  0.302305f, -0.387371f});
+    test_case.add_expected_output<float>(
+        Shape{1, 1, 6, 8},
+        std::vector<float>{-0.70f, -0.33f, 0.04f,  0.41f,  0.78f,  -0.85f, -0.48f, -0.11f, 0.26f,  0.63f,
+                           -1.00f, -0.63f, -0.26f, 0.11f,  0.48f,  0.85f,  -0.78f, -0.41f, -0.04f, 0.33f,
+                           0.70f,  -0.93f, -0.56f, -0.19f, 0.18f,  0.55f,  0.92f,  -0.71f, -0.34f, 0.03f,
+                           0.40f,  0.77f,  -0.50f, -0.13f, 0.24f,  0.61f,  0.98f,  -0.65f, -0.28f, 0.09f,
+                           0.46f,  0.83f,  -0.80f, -0.43f, -0.06f, 0.31f,  0.68f,  -0.95f});
+    test_case.add_expected_output<float>(
+        Shape{1, 1, 6, 8},
+        std::vector<float>{-0.30f, 0.07f,  0.44f,  0.81f,  -0.82f, -0.45f, -0.08f, 0.29f,  0.66f, -0.97f,
+                           -0.60f, -0.23f, 0.14f,  0.51f,  0.88f,  -0.75f, -0.38f, -0.01f, 0.36f, 0.73f,
+                           -0.90f, -0.53f, -0.16f, 0.21f,  0.58f,  0.95f,  -0.68f, -0.31f, 0.06f, 0.43f,
+                           0.80f,  -0.83f, -0.10f, 0.27f,  0.64f,  -0.99f, -0.62f, -0.25f, 0.12f, 0.49f,
+                           0.86f,  -0.77f, -0.40f, -0.03f, 0.34f,  0.71f,  -0.92f, -0.55f});
+}
+}  // namespace
+
+// Declared present_key of past + new rows: the cache grows on a static buffer.
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_gqa_present_declared_growing) {
+    const auto model = convert_model("com.microsoft/gqa_present_declared_growing.onnx");
+    EXPECT_EQ(model->get_output_partial_shape(1), (PartialShape{1, 1, 6, 8}));
+    auto test_case = ov::test::TestCase(model, s_device);
+    add_gqa_present_growth_inputs(test_case, 6);
+    add_gqa_present_grown_outputs(test_case);
+    test_case.run_with_tolerance_as_fp();
+}
+
+// Undeclared present length, total_sequence_length = past + new: present grows like a dynamic cache.
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_gqa_present_runtime_capacity_growing) {
+    const auto model = convert_model("com.microsoft/gqa_present_runtime_capacity.onnx");
+    auto test_case = ov::test::TestCase(model, s_device);
+    add_gqa_present_growth_inputs(test_case, 6);
+    add_gqa_present_grown_outputs(test_case);
+    test_case.run_with_tolerance_as_fp();
+}
+
+// Undeclared present length, total_sequence_length == past rows (static cache): present keeps the past capacity.
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_gqa_present_runtime_capacity_static) {
+    const auto model = convert_model("com.microsoft/gqa_present_runtime_capacity.onnx");
+    auto test_case = ov::test::TestCase(model, s_device);
+    add_gqa_present_growth_inputs(test_case, 4);
+    test_case.add_expected_output<float>(
+        Shape{1, 2, 16},
+        {-0.031502f, -0.058891f, 0.311109f,  -0.096406f, -0.551502f, -0.181502f, 0.188498f,  0.161109f,
+         0.211851f,  -0.372332f, -0.002332f, -0.170765f, -0.308149f, 0.061851f,  0.431851f,  -0.152332f,
+         0.131417f,  -0.190014f, 0.179986f,  -0.070094f, -0.388583f, -0.018583f, -0.023806f, 0.029986f,
+         0.363822f,  -0.464182f, -0.094182f, -0.128015f, -0.156178f, 0.213822f,  0.099853f,  -0.244182f});
+    test_case.add_expected_output<float>(
+        Shape{1, 1, 4, 8},
+        {-0.70f, -0.33f, 0.04f, 0.41f, 0.78f,  -0.85f, -0.48f, -0.11f, 0.26f, 0.63f, -1.00f,
+         -0.63f, -0.26f, 0.11f, 0.48f, 0.85f,  -0.50f, -0.13f, 0.24f,  0.61f, 0.98f, -0.65f,
+         -0.28f, 0.09f,  0.46f, 0.83f, -0.80f, -0.43f, -0.06f, 0.31f,  0.68f, -0.95f});
+    test_case.add_expected_output<float>(
+        Shape{1, 1, 4, 8},
+        {-0.30f, 0.07f, 0.44f, 0.81f,  -0.82f, -0.45f, -0.08f, 0.29f, 0.66f,  -0.97f, -0.60f,
+         -0.23f, 0.14f, 0.51f, 0.88f,  -0.75f, -0.10f, 0.27f,  0.64f, -0.99f, -0.62f, -0.25f,
+         0.12f,  0.49f, 0.86f, -0.77f, -0.40f, -0.03f, 0.34f,  0.71f, -0.92f, -0.55f});
+    test_case.run_with_tolerance_as_fp();
+}
+
+// query_seqlens with a statically declared present capacity (6) above the static past (4 rows): present stays a
+// static buffer of that capacity instead of max(past_rows, total_sequence_length) sized at runtime.
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_gqa_query_seqlens_declared_capacity) {
+    const auto model = convert_model("com.microsoft/gqa_query_seqlens_declared_capacity.onnx");
+    EXPECT_EQ(model->get_output_partial_shape(1), (PartialShape{1, 1, 6, 8}));
+    auto test_case = ov::test::TestCase(model, s_device);
+    add_gqa_present_growth_inputs(test_case, 6);
+    test_case.add_input<int>(Shape{1}, {2});
+    add_gqa_present_grown_outputs(test_case);
+    test_case.run_with_tolerance_as_fp();
+}
+
+// A declared present_key length ORT can never produce (past + new + 1): ORT still returns its runtime-sized
+// max(past_rows, total_sequence_length) present, so OV does too.
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_gqa_present_declared_unreachable) {
+    const auto model = convert_model("com.microsoft/gqa_present_declared_unreachable.onnx");
+    auto test_case = ov::test::TestCase(model, s_device);
+    add_gqa_present_growth_inputs(test_case, 6);
+    add_gqa_present_grown_outputs(test_case);
+    test_case.run_with_tolerance_as_fp();
+}

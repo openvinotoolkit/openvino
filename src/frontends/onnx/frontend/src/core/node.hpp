@@ -72,6 +72,8 @@ public:
     const std::vector<std::reference_wrapper<const std::string>> get_output_names() const;
     const std::string& output(int index) const;
     std::size_t get_outputs_size() const;
+    /// rief Declared (value_info / graph output) shape of an output; dynamic when the model doesn't declare it.
+    ov::PartialShape get_output_partial_shape(std::size_t index) const;
 
     bool has_attribute(const std::string& name) const;
 
