@@ -43,9 +43,10 @@ TEST(attributes, qsa_prepare_v17) {
                          past_incomplete_rope});
     const auto g_op = ov::as_type_ptr<QSAPrepare>(builder.create());
 
-    constexpr auto expected_attr_count = 2;
+    constexpr auto expected_attr_count = 3;
     EXPECT_EQ(builder.get_value_map_size(), expected_attr_count);
     EXPECT_EQ(g_op->get_key_block_size(), op->get_key_block_size());
     EXPECT_EQ(g_op->get_epsilon(), op->get_epsilon());
+    EXPECT_EQ(g_op->get_pooling(), op->get_pooling());
 }
 }  // namespace ov::test
