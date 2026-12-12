@@ -277,6 +277,7 @@ set(CPU_FUNC_TESTS_CUSTOM_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/split_concat_add.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/split_matmul_concat.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/stateful_init_graph.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/stateful_sdpa_shapeof.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/static_zero_dims.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/strided_slice_zero_dims.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/tile_with_two_output_edges.cpp
@@ -846,6 +847,7 @@ set(TMP_LIST_OF_COMMON_SUBGRAPH_TESTS
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/split_concat_add.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/split_matmul_concat.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/stateful_init_graph.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/stateful_sdpa_shapeof.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/static_zero_dims.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/strided_slice_zero_dims.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/tile_with_two_output_edges.cpp
