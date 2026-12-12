@@ -20,9 +20,9 @@
 namespace {
 
 // Scans `model`'s past_key/past_value Parameters for a dynamic dimension, keyed by
-// Parameter name. More than one dynamic dim is ambiguous and not resolved.
-std::unordered_map<std::string, size_t> find_dynamic_kv_cache_axes(const std::shared_ptr<ov::Model>& model) {
-    std::unordered_map<std::string, size_t> result;
+// input index. More than one dynamic dim is ambiguous and not resolved.
+std::unordered_map<size_t, size_t> find_dynamic_kv_cache_axes(const std::shared_ptr<ov::Model>& model) {
+    std::unordered_map<size_t, size_t> result;
 
     const auto resolve_dynamic_axis =
         [](const std::shared_ptr<ov::op::v0::Parameter>& parameter) -> std::optional<size_t> {
@@ -63,7 +63,7 @@ std::unordered_map<std::string, size_t> find_dynamic_kv_cache_axes(const std::sh
                             "KV-cache capacity at axis 2 ([batch, kv_heads, capacity, head_size]) or axis 3 "
                             "(--transpose_v layout). Refusing to pin a non-capacity axis to the static "
                             "context length.");
-            result.emplace(name, *axis);
+            result.emplace(model->get_parameter_index(parameter), *axis);
         }
     }
 
@@ -95,7 +95,7 @@ std::unordered_map<std::string, size_t> find_dynamic_kv_cache_axes(const std::sh
                             last_axis,
                             ") of [1, num_heads, curr, max_kv]. Refusing to pin a non-capacity axis to the "
                             "static context length.");
-            result.emplace(bias_parameter->get_friendly_name(), *axis);
+            result.emplace(model->get_parameter_index(bias_parameter), *axis);
         }
     }
 
@@ -299,19 +299,12 @@ bool ov::npuw::ReshapeToStaticGQA::run_on_model(const std::shared_ptr<ov::Model>
     size_t resolved_via_default = 0;
 
     std::map<ov::Output<ov::Node>, ov::PartialShape> new_shapes;
-    for (const auto& kv : m_dynamic_kv_cache_axes) {
-        // NB: structured bindings can't be captured by lambdas pre-C++20, so use
-        // plain named locals for 'name'/'axis' instead of a [name, axis] binding here.
-        const auto& name = kv.first;
-        const auto axis = kv.second;
-        const auto& params = model->get_parameters();
-        auto it = std::find_if(params.begin(), params.end(), [&](const auto& parameter) {
-            return parameter->get_friendly_name() == name;
-        });
-        OPENVINO_ASSERT(it != params.end(), "KV-cache parameter '", name, "' not found in the model");
+    for (const auto& [index, axis] : m_dynamic_kv_cache_axes) {
+        const auto& parameter = model->get_parameters().at(index);
+        const auto& name = parameter->get_friendly_name();
 
         size_t target_capacity = m_max_seq_len;
-        auto gqa = find_gqa_consuming_parameter(model, *it);
+        auto gqa = find_gqa_consuming_parameter(model, parameter);
         bool resolved = false;
         if (gqa && rt_info_metadata) {
             auto layer_it = gqa_layer_index.find(gqa.get());
@@ -368,9 +361,9 @@ bool ov::npuw::ReshapeToStaticGQA::run_on_model(const std::shared_ptr<ov::Model>
                          << target_capacity << " tokens");
         }
 
-        auto new_shape = (*it)->get_partial_shape();
+        auto new_shape = parameter->get_partial_shape();
         new_shape[axis] = ov::Dimension(static_cast<int64_t>(target_capacity));
-        new_shapes[(*it)->output(0)] = new_shape;
+        new_shapes[parameter->output(0)] = new_shape;
     }
     LOG_INFO("ReshapeToStaticGQA: resolved "
              << m_dynamic_kv_cache_axes.size() << " dynamic KV-cache/bias axis(es) -- "
@@ -379,15 +372,11 @@ bool ov::npuw::ReshapeToStaticGQA::run_on_model(const std::shared_ptr<ov::Model>
              << resolved_via_seqlens_name_fallback << ", default(max_seq_len): " << resolved_via_default);
     model->reshape(new_shapes);
 
-    for (const auto& kv : m_dynamic_kv_cache_axes) {
-        const auto& name = kv.first;
-        const auto& params = model->get_parameters();
-        auto it = std::find_if(params.begin(), params.end(), [&](const auto& parameter) {
-            return parameter->get_friendly_name() == name;
-        });
-        OPENVINO_ASSERT(it != params.end() && (*it)->get_partial_shape().is_static(),
+    for (const auto& [index, axis] : m_dynamic_kv_cache_axes) {
+        const auto& parameter = model->get_parameters().at(index);
+        OPENVINO_ASSERT(parameter->get_partial_shape().is_static(),
                         "Reshaping the GQA KV-cache parameter '",
-                        name,
+                        parameter->get_friendly_name(),
                         "' to a static capacity did not make it fully static");
     }
     LOG_INFO("Reshaped dynamic GQA KV-cache to a static capacity (model-wide max of " << m_max_seq_len << " tokens)");

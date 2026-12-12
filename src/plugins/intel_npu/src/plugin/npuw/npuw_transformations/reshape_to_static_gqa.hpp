@@ -23,7 +23,7 @@ class ReshapeToStaticGQA : public ov::pass::ModelPass {
     size_t m_max_seq_len;
     std::optional<size_t> m_sliding_window_size;
     std::optional<size_t> m_sliding_window_headroom;
-    std::unordered_map<std::string, size_t> m_dynamic_kv_cache_axes;
+    std::unordered_map<size_t, size_t> m_dynamic_kv_cache_axes;
 
 public:
     OPENVINO_MODEL_PASS_RTTI("ov::npuw::ReshapeToStaticGQA");
@@ -36,9 +36,9 @@ public:
     bool run_on_model(const std::shared_ptr<ov::Model>& model) override;
 
     // The dynamic-axis Parameters (KV-cache + attention-bias) discovered and reshaped by
-    // the last run_on_model() call, keyed by Parameter friendly name. Empty until
+    // the last run_on_model() call, keyed by input index. Empty until
     // run_on_model() has been called.
-    const std::unordered_map<std::string, size_t>& dynamic_kv_cache_axes() const {
+    const std::unordered_map<size_t, size_t>& dynamic_kv_cache_axes() const {
         return m_dynamic_kv_cache_axes;
     }
 };
