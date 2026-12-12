@@ -23,6 +23,7 @@
 #include "transformations/common_optimizations/dilated_convolution_converter.hpp"
 #include "transformations/common_optimizations/disable_random_uniform_constant_folding.hpp"
 #include "transformations/common_optimizations/dropout_with_random_uniform_replacer.hpp"
+#include "transformations/common_optimizations/eliminate_nop_sdpa_mask.hpp"
 #include "transformations/common_optimizations/eliminate_unsqueeze_gather.hpp"
 #include "transformations/common_optimizations/fq_concat_fusion.hpp"
 #include "transformations/common_optimizations/fq_eliminate_sequential.hpp"
@@ -162,6 +163,8 @@ bool ov::pass::CommonOptimizations::run_on_model(const std::shared_ptr<ov::Model
     manager.register_pass<ConcatReduceFusion>();
     REGISTER_DISABLED_PASS(manager, ConvertPadToGroupConvolution)
     REGISTER_DISABLED_PASS(manager, ConvertInterpolate1ToInterpolate4)
+
+    REGISTER_PASS(manager, EliminateNopSDPAMask)
 
     auto decomp = manager.register_pass<GraphRewrite>();
     ADD_MATCHER(decomp, GroupQueryAttentionDecomposition)

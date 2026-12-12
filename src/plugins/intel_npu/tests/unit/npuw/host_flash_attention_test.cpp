@@ -11,8 +11,10 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <sstream>
 #include <string>
@@ -47,6 +49,7 @@
 #include "llm_test_helpers.hpp"
 #include "openvino/runtime/make_tensor.hpp"
 #include "openvino/runtime/threading/itask_executor.hpp"
+#include "pyramid_attention.hpp"
 #include "unit_test_utils/mocks/openvino/runtime/mock_icore.hpp"
 
 namespace {
@@ -1539,7 +1542,25 @@ public:
     }
     mutable std::atomic<size_t> infer_count{0};
 
+    // The callback runs after every infer of the model, in the thread that executes it
+    void set_on_infer(std::function<void()> callback) const {
+        std::lock_guard<std::mutex> lock(m_on_infer_mutex);
+        m_on_infer = std::move(callback);
+    }
+    void run_on_infer() const {
+        std::function<void()> callback;
+        {
+            std::lock_guard<std::mutex> lock(m_on_infer_mutex);
+            callback = m_on_infer;
+        }
+        if (callback) {
+            callback();
+        }
+    }
+
 private:
+    mutable std::mutex m_on_infer_mutex;
+    mutable std::function<void()> m_on_infer;
     std::shared_ptr<const ov::Model> m_model;
     mutable ov::CompiledModel m_cpu;
     size_t m_id;
@@ -1567,12 +1588,15 @@ void HFACpuInferRequest::infer() {
     }
     m_cpu.infer();
     ++model->infer_count;
+    model->run_on_infer();
 }
 
 // int8_kv: int8 past key (asymmetric) and value (pre-transposed), dequantized in front of the KV Concat
+// causal: the mask is annotated as causal, so the regular tiles may skip it
 std::shared_ptr<ov::Model> build_hfa_runtime_model(size_t past_capacity = PAST_LEN,
                                                    bool transposed_v = false,
-                                                   bool int8_kv = false) {
+                                                   bool int8_kv = false,
+                                                   bool causal = true) {
     auto sdpa = int8_kv        ? build_sdpa_model_int8_kv(true, false, true, QUERY_SIZE, past_capacity)
                 : transposed_v ? build_sdpa_model_transposed_v(QUERY_SIZE, past_capacity)
                                : build_sdpa_model(QUERY_SIZE, past_capacity);
@@ -1585,7 +1609,9 @@ std::shared_ptr<ov::Model> build_hfa_runtime_model(size_t past_capacity = PAST_L
         ov::op::v0::Constant::create(ov::element::i64, {3}, {BATCH, QUERY_SIZE, NUM_HEADS * HEAD_DIM}),
         false);
     auto model = std::make_shared<ov::Model>(ov::OutputVector{reshape}, sdpa->get_parameters());
-    annotate_mask_rt_info(model, ov::npuw::NPUW_SDPA_MASK_CAUSAL);
+    if (causal) {
+        annotate_mask_rt_info(model, ov::npuw::NPUW_SDPA_MASK_CAUSAL);
+    }
     return model;
 }
 
@@ -1657,14 +1683,71 @@ protected:
         return {std::make_shared<HFACpuCompiledModel>(model, m_plugin, std::move(cpu), id)};
     }
 
+    // One attention group per model, folded into one function when `repeated_block` is not empty
+    void write_plan(const std::vector<std::shared_ptr<ov::Model>>& models, const std::string& repeated_block) {
+        m_plan = std::filesystem::temp_directory_path() /
+                 ("hfa_plan_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".xml");
+        std::ofstream plan(m_plan);
+        plan << "<ensemble gflops=\"1\"><partitioning>";
+        std::vector<std::vector<std::shared_ptr<ov::Node>>> grouped_layers;
+        for (const auto& model : models) {
+            plan << "<group gflops=\"1\" tag=\"attn\"";
+            if (!repeated_block.empty()) {
+                plan << " repeated=\"" << repeated_block << "\"";
+            }
+            plan << ">";
+            grouped_layers.emplace_back();
+            for (const auto& node : model->get_ordered_ops()) {
+                if (ov::is_type<ov::op::v0::Parameter>(node) || ov::is_type<ov::op::v0::Constant>(node) ||
+                    ov::is_type<ov::op::v0::Result>(node)) {
+                    continue;
+                }
+                grouped_layers.back().push_back(node);
+                plan << "<layer name=\"" << node->get_friendly_name() << "\"/>";
+                const auto inputs = node->input_values();
+                if (std::any_of(inputs.begin(), inputs.end(), [](const auto& input) {
+                        return ov::is_type<ov::op::v0::Parameter>(input.get_node());
+                    })) {
+                    plan << "<input name=\"" << node->get_friendly_name() << "\"/>";
+                }
+            }
+            plan << "<output name=\"" << model->get_results()[0]->input_value(0).get_node()->get_friendly_name()
+                 << "\"/></group>";
+        }
+        plan << "</partitioning>";
+        if (!repeated_block.empty()) {
+            plan << "<repeated><block id=\"" << repeated_block << "\">";
+            for (size_t layer = 0; layer < grouped_layers.front().size(); ++layer) {
+                plan << "<match>";
+                for (const auto& layers : grouped_layers) {
+                    OPENVINO_ASSERT(layers.size() == grouped_layers.front().size());
+                    OPENVINO_ASSERT(layers[layer]->get_type_info() == grouped_layers.front()[layer]->get_type_info());
+                    plan << "<layer name=\"" << layers[layer]->get_friendly_name() << "\"/>";
+                }
+                plan << "</match>";
+            }
+            plan << "</block></repeated>";
+        }
+        plan << "</ensemble>";
+        OPENVINO_ASSERT(plan.good(), "Could not write the HFA partition plan");
+    }
+
+    // sparse_mask: a QSA-like layer, the mask is not causal (it is never skipped) and carries the name of the QSA state
+    // that tells the runtime the layers do not share their masks
+    // shared_mask: all the calls read one mask tensor (needs alternating_masks, three calls)
     std::shared_ptr<ov::npuw::CompiledModel> compile(bool fused,
                                                      bool short_tiles = false,
-                                                     bool alternating_masks = false) {
+                                                     bool alternating_masks = false,
+                                                     bool sparse_mask = false,
+                                                     bool shared_mask = false) {
         std::vector<std::shared_ptr<ov::Model>> models;
         ov::ParameterVector parameters;
         ov::OutputVector outputs;
         for (size_t call = 0; call < (alternating_masks ? 3u : 2u); ++call) {
-            auto model = build_hfa_runtime_model(PAST_LEN, !fused, m_int8_kv);
+            auto model = build_hfa_runtime_model(PAST_LEN, !fused, m_int8_kv, !sparse_mask);
+            if (sparse_mask) {
+                model->get_parameters().back()->output(0).set_names({"mask.0.block_index_key"});
+            }
             if (call != 0) {
                 const auto suffix = "." + std::to_string(call);
                 for (const auto& node : model->get_ops()) {
@@ -1674,7 +1757,7 @@ protected:
                     parameter->output(0).set_names({parameter->output(0).get_any_name() + suffix});
                 }
             }
-            if (call == 2) {
+            if (shared_mask ? call != 0 : call == 2) {
                 model->replace_parameter(model->get_parameters().size() - 1, models.front()->get_parameters().back());
             }
             for (const auto& parameter : model->get_parameters()) {
@@ -1686,54 +1769,7 @@ protected:
             models.push_back(model);
         }
         m_reference_model = std::make_shared<ov::Model>(outputs, parameters);
-        m_plan = std::filesystem::temp_directory_path() /
-                 ("hfa_plan_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".xml");
-        {
-            std::ofstream plan(m_plan);
-            plan << "<ensemble gflops=\"1\"><partitioning>";
-            std::vector<std::vector<std::shared_ptr<ov::Node>>> grouped_layers;
-            for (const auto& model : models) {
-                plan << "<group gflops=\"1\" tag=\"attn\"";
-                if (alternating_masks) {
-                    plan << " repeated=\"hfa\"";
-                }
-                plan << ">";
-                grouped_layers.emplace_back();
-                for (const auto& node : model->get_ordered_ops()) {
-                    if (ov::is_type<ov::op::v0::Parameter>(node) || ov::is_type<ov::op::v0::Constant>(node) ||
-                        ov::is_type<ov::op::v0::Result>(node)) {
-                        continue;
-                    }
-                    grouped_layers.back().push_back(node);
-                    plan << "<layer name=\"" << node->get_friendly_name() << "\"/>";
-                    const auto inputs = node->input_values();
-                    if (std::any_of(inputs.begin(), inputs.end(), [](const auto& input) {
-                            return ov::is_type<ov::op::v0::Parameter>(input.get_node());
-                        })) {
-                        plan << "<input name=\"" << node->get_friendly_name() << "\"/>";
-                    }
-                }
-                plan << "<output name=\"" << model->get_results()[0]->input_value(0).get_node()->get_friendly_name()
-                     << "\"/></group>";
-            }
-            plan << "</partitioning>";
-            if (alternating_masks) {
-                plan << "<repeated><block id=\"hfa\">";
-                for (size_t layer = 0; layer < grouped_layers.front().size(); ++layer) {
-                    plan << "<match>";
-                    for (const auto& layers : grouped_layers) {
-                        OPENVINO_ASSERT(layers.size() == grouped_layers.front().size());
-                        OPENVINO_ASSERT(layers[layer]->get_type_info() ==
-                                        grouped_layers.front()[layer]->get_type_info());
-                        plan << "<layer name=\"" << layers[layer]->get_friendly_name() << "\"/>";
-                    }
-                    plan << "</match>";
-                }
-                plan << "</block></repeated>";
-            }
-            plan << "</ensemble>";
-            OPENVINO_ASSERT(plan.good(), "Could not write the HFA partition plan");
-        }
+        write_plan(models, alternating_masks ? "hfa" : "");
         auto compiled =
             std::make_shared<ov::npuw::CompiledModel>(m_reference_model->clone(),
                                                       m_plugin,
@@ -1778,10 +1814,163 @@ protected:
         return compiled;
     }
 
+    // The folded PYRAMID attention of QSA-like layers: they read one mask tensor, the position ids select the tier
+    std::shared_ptr<ov::npuw::CompiledModel> compile_pyramid(size_t calls) {
+        std::vector<std::shared_ptr<ov::Model>> models;
+        ov::ParameterVector parameters;
+        ov::OutputVector outputs;
+        for (size_t call = 0; call < calls; ++call) {
+            auto sdpa = build_sdpa_model(QUERY_SIZE, PAST_LEN);
+            auto model = std::make_shared<ov::Model>(ov::OutputVector{sdpa->get_results().back()->input_value(0)},
+                                                     sdpa->get_parameters());
+            model->get_parameters().back()->output(0).set_names({"mask.0.block_index_key"});
+            if (call != 0) {
+                const auto suffix = "." + std::to_string(call);
+                for (const auto& node : model->get_ops()) {
+                    node->set_friendly_name(node->get_friendly_name() + suffix);
+                }
+                for (const auto& parameter : model->get_parameters()) {
+                    parameter->output(0).set_names({parameter->output(0).get_any_name() + suffix});
+                }
+                model->replace_parameter(model->get_parameters().size() - 1, models.front()->get_parameters().back());
+            }
+            for (const auto& parameter : model->get_parameters()) {
+                if (std::find(parameters.begin(), parameters.end(), parameter) == parameters.end()) {
+                    parameters.push_back(parameter);
+                }
+            }
+            outputs.push_back(model->get_results()[0]->input_value(0));
+            models.push_back(model);
+        }
+        auto position_ids = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::Shape{1, QUERY_SIZE});
+        position_ids->set_friendly_name("position_ids");
+        position_ids->output(0).set_names({"position_ids"});
+        parameters.push_back(position_ids);
+
+        m_reference_model = std::make_shared<ov::Model>(outputs, parameters);
+        write_plan(models, "pyramid");
+        auto compiled = std::make_shared<ov::npuw::CompiledModel>(m_reference_model->clone(),
+                                                                  m_plugin,
+                                                                  ov::AnyMap{{"NPU_USE_NPUW", "YES"},
+                                                                             {"NPUW_DEVICES", "CPU"},
+                                                                             {"NPUW_UNFOLD_IREQS", "NO"},
+                                                                             {"NPUW_FOLD", "YES"},
+                                                                             {"NPUW_FUNCALL_FOR_ALL", "YES"},
+                                                                             {"NPUW_FALLBACK_EXEC", "NO"},
+                                                                             {"NPUW_PLAN", m_plan.string()},
+                                                                             {"NPUW_ONLINE_PIPELINE", "REP"},
+                                                                             {"NPUW_ONLINE_ISOLATE", "ATTN"},
+                                                                             {"NPUW_ONLINE_KEEP_BLOCKS", "1"},
+                                                                             {"NPUW_ONLINE_KEEP_BLOCK_SIZE", "1"},
+                                                                             {"NPUW_ONLINE_KEEP_BLOCKS_TAGGED", "attn"},
+                                                                             {"NPUW_ATTN", "PYRAMID"},
+                                                                             {"NPUW_ATTN_DYN", "YES"}});
+        m_pyramid = nullptr;
+        for (size_t idx = 0; idx < compiled->m_compiled_submodels.size(); ++idx) {
+            auto& desc = compiled->m_compiled_submodels[idx];
+            if (desc.replaced_by.value_or(idx) != idx) {
+                continue;
+            }
+            if (auto* pyramid = ov::npuw::attn::get_compiled_pyramid(desc.pipeline.context)) {
+                m_pyramid = pyramid;
+            }
+        }
+        OPENVINO_ASSERT(m_pyramid != nullptr, "Runtime fixture must contain a PYRAMID function");
+        return compiled;
+    }
+
+    // The layers read one mask tensor that the host rewrites in place between them: the layer c hides the past
+    // columns [4c, 4c + 4) of the history.
+    void check_pyramid(const std::shared_ptr<ov::npuw::CompiledModel>& compiled, int64_t history) {
+        ASSERT_NE(m_pyramid, nullptr);
+        auto request = compiled->create_infer_request();
+        for (const auto& state : request->query_state()) {
+            if (state->get_name() == ov::npuw::HistorySizeState::name) {
+                ov::Tensor tensor(ov::element::i64, {1});
+                tensor.data<int64_t>()[0] = history;
+                state->set_state(ov::get_tensor_impl(tensor));
+            }
+        }
+        auto reference =
+            m_cpu.compile_model(m_reference_model, "CPU", {{ov::hint::inference_precision.name(), ov::element::f32}})
+                .create_infer_request();
+
+        ov::Tensor mask(ov::element::f32, {BATCH, 1, QUERY_SIZE, PAST_LEN + QUERY_SIZE});
+        const auto fill_mask = [&](size_t layer) {
+            auto* data = mask.data<float>();
+            for (size_t q = 0; q < QUERY_SIZE; ++q) {
+                for (size_t k = 0; k < PAST_LEN + QUERY_SIZE; ++k) {
+                    const bool visible =
+                        (k < static_cast<size_t>(history) && k / 4 != layer) || (k >= PAST_LEN && k <= PAST_LEN + q);
+                    data[q * (PAST_LEN + QUERY_SIZE) + k] = visible ? 0.0f : -std::numeric_limits<float>::infinity();
+                }
+            }
+        };
+        fill_mask(0);
+
+        for (const auto& port : compiled->inputs()) {
+            const auto name = port.get_any_name();
+            ov::Tensor tensor(port.get_element_type(), port.get_shape());
+            if (name == "position_ids") {
+                for (size_t i = 0; i < QUERY_SIZE; ++i) {
+                    tensor.data<int64_t>()[i] = history + static_cast<int64_t>(i);
+                }
+            } else if (name.find("mask.0") != std::string::npos) {
+                tensor = mask;
+            } else {
+                const size_t layer = name.back() == '2' ? 2 : name.back() == '1' ? 1 : 0;
+                for (size_t i = 0; i < tensor.get_size(); ++i) {
+                    tensor.data<float>()[i] = static_cast<float>(1 + i % 7 + 3 * layer) / 32.0f;
+                }
+            }
+            request->set_tensor(port, ov::get_tensor_impl(tensor));
+            reference.set_tensor(name, tensor);
+        }
+
+        const size_t layers = compiled->outputs().size();
+        size_t finished_layers = 0;
+        for (const auto& tier : m_pyramid->_compiled_models) {
+            std::static_pointer_cast<HFACpuCompiledModel>(tier._ptr)->set_on_infer([&] {
+                if (++finished_layers < layers) {
+                    fill_mask(finished_layers);
+                }
+            });
+        }
+        bool inferred = true;
+        try {
+            request->infer();
+        } catch (const std::exception& e) {
+            inferred = false;
+            ADD_FAILURE() << e.what();
+        }
+        for (const auto& tier : m_pyramid->_compiled_models) {
+            std::static_pointer_cast<HFACpuCompiledModel>(tier._ptr)->set_on_infer(nullptr);
+        }
+        ASSERT_TRUE(inferred);
+        ASSERT_EQ(finished_layers, layers);
+
+        for (size_t layer = 0; layer < layers; ++layer) {
+            fill_mask(layer);
+            ASSERT_NO_THROW(reference.infer());
+            auto actual = request->get_tensor(compiled->outputs()[layer]);
+            auto expected = reference.get_output_tensor(layer);
+            ASSERT_EQ(actual->get_shape(), expected.get_shape());
+            for (size_t i = 0; i < expected.get_size(); ++i) {
+                ASSERT_NEAR(actual->data<float>()[i], expected.data<float>()[i], 1e-4f)
+                    << "layer " << layer << " element " << i;
+            }
+        }
+    }
+
+    // sparse_mask: the past tile `call` of the call's mask is hidden from every query with -inf
+    // rewrite_mask: the calls share one mask that the host rewrites in place between them: the call c hides the past
+    // tile c, as QSA layers select other blocks
     void check(const std::shared_ptr<ov::npuw::CompiledModel>& compiled,
                int64_t history,
                const ov::SoPtr<ov::IAsyncInferRequest>& existing_request = {},
-               bool alternating_masks = false) {
+               bool alternating_masks = false,
+               bool sparse_mask = false,
+               bool rewrite_mask = false) {
         ASSERT_NE(m_hfa, nullptr);
         auto request = existing_request ? existing_request : compiled->create_infer_request();
         bool history_set = false;
@@ -1797,6 +1986,17 @@ protected:
         auto reference =
             m_cpu.compile_model(m_reference_model, "CPU", {{ov::hint::inference_precision.name(), ov::element::f32}})
                 .create_infer_request();
+        ov::Tensor shared_mask_tensor;
+        const auto fill_hidden_tile_mask = [](ov::Tensor& mask, size_t hidden_tile) {
+            auto* data = mask.data<float>();
+            for (size_t q = 0; q < QUERY_SIZE; ++q) {
+                for (size_t k = 0; k < PAST_LEN + QUERY_SIZE; ++k) {
+                    const bool visible =
+                        (k < PAST_LEN && k / QUERY_SIZE != hidden_tile) || (k >= PAST_LEN && k <= PAST_LEN + q);
+                    data[q * (PAST_LEN + QUERY_SIZE) + k] = visible ? 0.0f : -std::numeric_limits<float>::infinity();
+                }
+            }
+        };
         for (const auto& port : compiled->inputs()) {
             ov::Tensor tensor(port.get_element_type(), port.get_shape());
             const auto name = port.get_any_name();
@@ -1822,24 +2022,30 @@ protected:
                         data[i] += 2.0f + static_cast<float>(call);
                     }
                 }
+            } else if (rewrite_mask && name.find("mask.0") != std::string::npos) {
+                fill_hidden_tile_mask(tensor, 0);
+                shared_mask_tensor = tensor;
             } else if (name.find("mask.0") != std::string::npos) {
-                const bool excludes_slot_one = alternating_masks && name == "mask.0.1";
+                const bool second_call_mask = alternating_masks && name.back() == '1';
+                const bool excludes_slot_one = !sparse_mask && second_call_mask;
+                const size_t hidden_tile = second_call_mask ? 1 : 0;
+                const float masked =
+                    sparse_mask ? -std::numeric_limits<float>::infinity() : std::numeric_limits<float>::lowest();
                 for (size_t q = 0; q < QUERY_SIZE; ++q) {
                     for (size_t k = 0; k < PAST_LEN + QUERY_SIZE; ++k) {
+                        const bool hidden = sparse_mask && k < PAST_LEN && k / QUERY_SIZE == hidden_tile;
                         data[q * (PAST_LEN + QUERY_SIZE) + k] =
-                            ((k < static_cast<size_t>(history) && !(excludes_slot_one && k == 1)) ||
-                             (k >= PAST_LEN && k <= PAST_LEN + q))
+                            (!hidden && ((k < static_cast<size_t>(history) && !(excludes_slot_one && k == 1)) ||
+                                         (k >= PAST_LEN && k <= PAST_LEN + q)))
                                 ? 0.0f
-                                : std::numeric_limits<float>::lowest();
+                                : masked;
                     }
                 }
             }
             request->set_tensor(port, ov::get_tensor_impl(tensor));
             reference.set_tensor(name, tensor);
         }
-        ASSERT_NO_THROW(request->infer());
-        ASSERT_NO_THROW(reference.infer());
-        for (size_t output = 0; output < compiled->outputs().size(); ++output) {
+        const auto expect_output = [&](size_t output) {
             auto actual = request->get_tensor(compiled->outputs()[output]);
             auto expected = reference.get_output_tensor(output);
             ASSERT_EQ(actual->get_shape(), expected.get_shape());
@@ -1847,6 +2053,37 @@ protected:
                 ASSERT_NEAR(actual->data<float>()[i], expected.data<float>()[i], 1e-4f)
                     << "output " << output << " element " << i;
             }
+        };
+        if (rewrite_mask) {
+            ASSERT_TRUE(shared_mask_tensor);
+            const size_t calls = compiled->outputs().size();
+            auto final_tile = std::static_pointer_cast<HFACpuCompiledModel>(m_hfa->_compiled_final_tile_model._ptr);
+            size_t finished_calls = 0;
+            final_tile->set_on_infer([&] {
+                if (++finished_calls < calls) {
+                    fill_hidden_tile_mask(shared_mask_tensor, finished_calls);
+                }
+            });
+            bool inferred = true;
+            try {
+                request->infer();
+            } catch (const std::exception& e) {
+                inferred = false;
+                ADD_FAILURE() << e.what();
+            }
+            final_tile->set_on_infer(nullptr);
+            ASSERT_TRUE(inferred);
+            for (size_t call = 0; call < calls; ++call) {
+                fill_hidden_tile_mask(shared_mask_tensor, call);
+                ASSERT_NO_THROW(reference.infer());
+                expect_output(call);
+            }
+            return;
+        }
+        ASSERT_NO_THROW(request->infer());
+        ASSERT_NO_THROW(reference.infer());
+        for (size_t output = 0; output < compiled->outputs().size(); ++output) {
+            expect_output(output);
         }
     }
 
@@ -1891,6 +2128,7 @@ protected:
     std::filesystem::path m_plan;
     ov::npuw::compiled::HostFlashAttention* m_hfa = nullptr;
     bool m_int8_kv = false;
+    ov::npuw::compiled::PyramidAttention* m_pyramid = nullptr;
 };
 
 TEST_F(HostFlashAttentionRuntimeTest, FusedPartialHistory) {
@@ -1964,6 +2202,52 @@ TEST_F(HostFlashAttentionRuntimeTest, FusedFoldedCallsWithAlternatingMasks) {
     EXPECT_EQ(count(m_hfa->_compiled_tile_model), 0u);
     EXPECT_EQ(count(m_hfa->_compiled_masked_tile_model), 3u);
     EXPECT_EQ(count(m_hfa->_compiled_final_tile_model), 3u);
+}
+
+// A sparse (QSA) mask is not causal, so the regular tiles keep it, and it can hide a whole past tile from every query:
+// the tile has to leave the running state of the others untouched.
+TEST_F(HostFlashAttentionRuntimeTest, FusedSparseMaskHidesWholePastTile) {
+    auto compiled = compile(true, false, false, true);
+    ASSERT_NE(m_hfa, nullptr);
+    EXPECT_EQ(m_hfa->_compiled_tile_model->inputs().size(), 7u);
+    EXPECT_EQ(m_hfa->_compiled_final_tile_model->inputs().size(), 7u);
+    check(compiled, PAST_LEN, {}, false, true);
+    EXPECT_EQ(count(m_hfa->_compiled_tile_model), (PAST_LEN / QUERY_SIZE) * count(m_hfa->_compiled_final_tile_model));
+    EXPECT_EQ(count(m_hfa->_compiled_masked_tile_model), 0u);
+}
+
+// The folded layers hide different past tiles (the first and the second one), as QSA layers select other blocks.
+TEST_F(HostFlashAttentionRuntimeTest, FusedFoldedSparseMasksHideDifferentPastTiles) {
+    auto compiled = compile(true, false, true, true);
+    ASSERT_EQ(compiled->outputs().size(), 3u);
+    ASSERT_EQ(compiled->m_compiled_submodels.size(), 3u);
+    for (const auto& desc : compiled->m_compiled_submodels) {
+        ASSERT_TRUE(desc.replaced_by.has_value());
+        ASSERT_EQ(*desc.replaced_by, 0u);
+    }
+    ASSERT_NE(m_hfa, nullptr);
+    check(compiled, PAST_LEN, {}, true, true);
+    EXPECT_EQ(count(m_hfa->_compiled_final_tile_model), 3u);
+    EXPECT_EQ(count(m_hfa->_compiled_tile_model), (PAST_LEN / QUERY_SIZE) * 3u);
+}
+
+// The folded calls read one mask tensor that is rewritten in place between them, the QSA layers select other blocks:
+// no call may take the mask tiles prepared for another one.
+TEST_F(HostFlashAttentionRuntimeTest, FusedFoldedSparseLayersFollowTheMaskRewrittenBetweenCalls) {
+    auto compiled = compile(true, false, true, true, true);
+    ASSERT_NE(m_hfa, nullptr);
+    ASSERT_EQ(compiled->outputs().size(), 3u);
+    check(compiled, PAST_LEN, {}, true, true, true);
+    EXPECT_EQ(count(m_hfa->_compiled_final_tile_model), 3u);
+}
+
+// The PYRAMID counterpart: the folded QSA layers read one mask tensor that is rewritten in place between them, and
+// each layer has to see its own mask in the tier.
+TEST_F(HostFlashAttentionRuntimeTest, PyramidFoldedSparseLayersFollowTheMaskRewrittenBetweenCalls) {
+    auto compiled = compile_pyramid(3);
+    ASSERT_NE(m_pyramid, nullptr);
+    ASSERT_EQ(compiled->outputs().size(), 3u);
+    check_pyramid(compiled, QUERY_SIZE);
 }
 
 TEST_F(HostFlashAttentionRuntimeTest, MaskedTileExportImport) {
