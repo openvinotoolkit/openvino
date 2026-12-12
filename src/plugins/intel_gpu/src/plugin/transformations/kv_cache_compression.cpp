@@ -352,6 +352,11 @@ KVCacheCompressionSparseMatcher::KVCacheCompressionSparseMatcher(ov::element::Ty
             if (!past_read_values[i]) {
                 return false;
             }
+            // The variable is retyped, so no other reader may see the quantized past.
+            const auto past_users = past_read_values[i]->output(0).get_target_inputs();
+            if (past_users.size() != 1 || past_users.begin()->get_node() != kv_caches[i].get()) {
+                return false;
+            }
         }
         if (!supports_immad) {
             if (!*warned) {
