@@ -220,27 +220,18 @@ std::shared_ptr<v0::Parameter> find_parameter_by_name(const std::shared_ptr<cons
     return nullptr;
 }
 
-std::shared_ptr<ov::Model> create_compressed_fc_model(bool dynamic_data,
-                                                      bool transpose_b,
-                                                      size_t output_features) {
+std::shared_ptr<ov::Model> create_compressed_fc_model(bool dynamic_data, bool transpose_b, size_t output_features, size_t group_size, bool transpose_scale) {
     constexpr size_t input_features = 128;
-    constexpr size_t group_size = 64;
     auto data_shape = dynamic_data ? PartialShape{-1, -1, input_features} : PartialShape{1, 4, input_features};
     auto weight_shape = transpose_b ? Shape{output_features, input_features}
                                     : Shape{input_features, output_features};
-    auto scale_shape = transpose_b ? Shape{output_features, input_features / group_size}
-                                   : Shape{input_features / group_size, output_features};
+    auto scale_shape = transpose_scale ? Shape{output_features, input_features / group_size} : Shape{input_features / group_size, output_features};
 
     auto data = std::make_shared<v0::Parameter>(element::f16, data_shape);
     auto weights = std::make_shared<v0::Constant>(element::u4, weight_shape);
     auto scale = std::make_shared<v0::Constant>(element::f16, scale_shape);
     auto bias = std::make_shared<ov::intel_gpu::op::Placeholder>();
-    auto fc = std::make_shared<ov::intel_gpu::op::FullyConnectedCompressed>(data,
-                                                                            weights,
-                                                                            bias,
-                                                                            scale,
-                                                                            element::f16,
-                                                                            transpose_b);
+    auto fc = std::make_shared<ov::intel_gpu::op::FullyConnectedCompressed>(data, weights, bias, scale, element::f16, transpose_b, transpose_scale);
     return std::make_shared<ov::Model>(OutputVector{fc}, ParameterVector{data});
 }
 
@@ -269,7 +260,7 @@ TEST_P(DynamicQuantizeTransformPipelineTest, HandlesWeightLayout) {
     config.set_property(ov::intel_gpu::use_onednn(true));
     config.set_user_property(ov::hint::dynamic_quantization_group_size(64));
 
-    auto model = create_compressed_fc_model(dynamic_data, transpose_b, output_features);
+    auto model = create_compressed_fc_model(dynamic_data, transpose_b, output_features, 64, transpose_b);
     config.finalize(context.get(), model.get());
 
     ov::intel_gpu::TransformationsPipeline pipeline(config, context);
@@ -287,6 +278,47 @@ INSTANTIATE_TEST_SUITE_P(smoke_DynamicQuantization,
                                          DynamicQuantizeParams{true, false, 1, false},
                                          DynamicQuantizeParams{true, true, 16, true},
                                          DynamicQuantizeParams{true, false, 16, true}));
+
+using DynamicQuantizeScaleGroupParams = std::tuple<size_t, bool>;
+
+class DynamicQuantizeScaleGroupPipelineTest : public testing::TestWithParam<DynamicQuantizeScaleGroupParams> {};
+
+TEST_P(DynamicQuantizeScaleGroupPipelineTest, RespectsWeightScaleGroups) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad) {
+        GTEST_SKIP() << "Dynamic quantization requires IMMAD support";
+    }
+
+    const auto& [group_size, transpose_scale] = GetParam();
+    auto context = std::make_shared<ov::intel_gpu::RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::use_onednn(true));
+    config.set_user_property(ov::hint::dynamic_quantization_group_size(64));
+    auto model = create_compressed_fc_model(true, true, 256, group_size, transpose_scale);
+    config.finalize(context.get(), model.get());
+    ASSERT_TRUE(config.get_use_onednn());
+    ASSERT_EQ(config.get_dynamic_quantization_group_size(), 64);
+
+    ov::intel_gpu::TransformationsPipeline pipeline(config, context);
+    pipeline.apply(model);
+
+    const auto ops = model->get_ordered_ops();
+    const auto it = std::find_if(ops.begin(), ops.end(), [](const auto& node) {
+        return ov::is_type<ov::intel_gpu::op::FullyConnectedCompressed>(node);
+    });
+    ASSERT_NE(it, ops.end());
+    const auto fc = ov::as_type_ptr<ov::intel_gpu::op::FullyConnectedCompressed>(*it);
+    ASSERT_EQ(fc->get_transpose_b_scale(), transpose_scale);
+    const auto activation = fc->get_input_node_shared_ptr(0);
+    if (group_size == 16) {
+        EXPECT_EQ(fc->get_input_element_type(0), element::f16);
+        EXPECT_FALSE(ov::is_type<ov::op::internal::DynamicQuantize>(activation));
+    } else {
+        EXPECT_TRUE(ov::is_type<ov::op::internal::DynamicQuantize>(activation));
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke_DynamicQuantization, DynamicQuantizeScaleGroupPipelineTest, testing::Combine(testing::Values(16, 32, 64), testing::Bool()));
 
 TEST(XAttentionTransformPipelineTest, NormalizesByTokenFp16RtInfoToCompressedCacheLayout) {
     auto& engine = get_test_engine();
