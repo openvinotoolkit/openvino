@@ -335,6 +335,10 @@ def parse_value_for_virtual_device(device, values_string):
             value = values_string.get(device)
             values_string.clear()
             values_string[device] = value
+    if list(values_string) == [device]:
+        # Only the virtual device itself is configured, e.g. `-d AUTO -nstreams 2`.
+        # Keep the plain value, main.py expects it without the `{device:value}` wrapping.
+        return
     keys = values_string.keys()
     for key in list(values_string):
         if device not in list(values_string):
