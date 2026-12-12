@@ -4,11 +4,11 @@
 
 #include "include/batch_headers/common.cl"
 
-// mHC pre side (ov::op::internal::HyperConnectionPre), two stages.
+// mHC branch merge (GatedResidual, kind MANIFOLD, mode READ), two stages.
 // Stage A (HC_PRE_MIXES): HC_KSPLIT work-groups per (row, logit o), each over one K chunk: partial <fn[o], x> and
 //   partial sum(x^2), x = the row's flattened streams [HC_N * HC_E]. The RMS scale factors out of the dot product:
 //   mixes[o] = rsqrt(sum(x^2) / K + rms_eps) * <fn[o], x>, finished in stage B. (2+n)*n*HC_KSPLIT work-groups per row.
-// Stage B (HC_PRE_MIXSUM): one work-group per row: subgroup 0 computes pre/post/comb exactly as hyper_connection_mix
+// Stage B (HC_PRE_MIXSUM): one work-group per row: subgroup 0 computes pre/post/comb (Sinkhorn over subgroup shuffles)
 //   (n == 4: one lane per comb entry), then every lane computes y[c] = sum_i pre[i] * x[i][c].
 
 #define HC_K (HC_N * HC_E)

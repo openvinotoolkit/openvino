@@ -30,11 +30,10 @@
 #include "openvino/op/convert.hpp"
 #include "openvino/op/divide.hpp"
 #include "openvino/op/equal.hpp"
+#include "openvino/op/gated_residual.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/greater.hpp"
 #include "openvino/op/greater_eq.hpp"
-#include "openvino/op/hyper_connection_post.hpp"
-#include "openvino/op/hyper_connection_pre.hpp"
 #include "openvino/op/less_eq.hpp"
 #include "openvino/op/logical_and.hpp"
 #include "openvino/op/logical_or.hpp"
@@ -123,8 +122,8 @@ public:
         auto embd = m_emit.add_op("GGML_OP_GET_ROWS", "embd", {"token_embd.weight", "inp_tokens"});
         m_emit.value(embd).get_node_shared_ptr()->get_rt_info()["gguf.token_embedding"] = true;
 
-        // streams h [1, T, hc, E]
-        Out h = std::make_shared<ov::op::v0::Tile>(reshape(val(embd), {1, -1, 1, m_cfg.n_embd}), ci64({1, 1, m_hc, 1}));
+        // streams h [1, T, hc * E]
+        Out h = std::make_shared<ov::op::v0::Tile>(reshape(val(embd), {1, -1, m_cfg.n_embd}), ci64({1, 1, m_hc}));
 
         for (int il = 0; il < m_cfg.n_layer; ++il) {
             const std::string p = "blk." + std::to_string(il) + ".";
@@ -140,7 +139,8 @@ public:
             h = hc_post(val(ffn), h, mix);
         }
 
-        auto mean = std::make_shared<ov::op::v1::ReduceMean>(h, ci64({2}), false);  // [1, T, E]
+        auto streams = reshape(h, {1, -1, m_hc, m_cfg.n_embd});
+        auto mean = std::make_shared<ov::op::v1::ReduceMean>(streams, ci64({2}), false);  // [1, T, E]
         auto cur = reg("hc_head", reshape(mean, {1, 1, -1, m_cfg.n_embd}));
         cur = m_emit.add_op("GGML_OP_GET_ROWS", "hc_head_rows", {cur, "inp_out_ids"});
         cur = blocks::rms_norm(m_emit, cur, "output_norm.weight", "result_norm", m_cfg.rms_eps);
@@ -175,6 +175,7 @@ private:
         m_hc = get_int("hyper_connection.count");
         OPENVINO_ASSERT(m_hc == 4, "[GGUF] glm5next: mHC with hc != 4 is not supported");
         m_sk_iters = get_int("hyper_connection.sinkhorn_iterations");
+        OPENVINO_ASSERT(m_sk_iters > 0, "[GGUF] glm5next: expected a positive Sinkhorn iteration count");
         m_hc_eps = get_float("hyper_connection.epsilon", 1e-6f);
         m_n_head = get_int("attention.head_count");
         m_kda_hd = get_int("kda.head_dim");
@@ -306,32 +307,42 @@ private:
     }
 
     // ---- mHC ------------------------------------------------------------------------------------------------
-    // The whole pre side (RMS norm, hc_fn projection, coefficient mix, pre-weighted sum) as one HyperConnectionPre
-    // op, so a plugin can run each mHC site as one launch instead of 7-9 small ones.
-    Mix hc_pre(const Out& h, const std::string& p, const std::string& kind) {
-        const auto tag = p + "hc_" + kind;
-        const int64_t M = (2 + m_hc) * m_hc;
-        auto op = std::make_shared<ov::op::internal::HyperConnectionPre>(h,
-                                                                         weight(tag + "_fn.weight"),
-                                                                         reshape(weight(tag + "_scale.weight"), {3}),
-                                                                         reshape(weight(tag + "_base.weight"), {M}),
-                                                                         m_hc,
-                                                                         m_sk_iters,
-                                                                         m_hc_eps,
-                                                                         m_cfg.rms_eps);
-        Mix mix;
-        mix.y = reg(tag + "_pre", reshape(op->output(0), {1, 1, -1, m_cfg.n_embd}));
-        mix.post = reshape(op->output(1), {1, -1, m_hc});
-        mix.comb = op->output(2);
-        return mix;
+    using GatedResidual = ov::op::internal::GatedResidual;
+
+    GatedResidual::Config manifold_config(GatedResidual::Mode mode) const {
+        GatedResidual::Config config;
+        config.kind = GatedResidual::Kind::MANIFOLD;
+        config.mode = mode;
+        config.hc_count = m_hc;
+        config.hidden_size = m_cfg.n_embd;
+        config.produce_write_gate = mode == GatedResidual::Mode::READ;
+        config.epsilon = m_cfg.rms_eps;
+        config.sinkhorn_iterations = m_sk_iters;
+        config.mix_eps = m_hc_eps;
+        return config;
     }
 
-    // out[dst] = y * post[dst] + sum_src comb[src][dst] * h[src], as one HyperConnectionPost op
+    Mix hc_pre(const Out& h, const std::string& p, const std::string& kind) {
+        const auto tag = p + "hc_" + kind;
+        // GLM normalizes the flattened streams without a learned gain.
+        const auto gain = ov::op::v0::Constant::create(f32, {static_cast<size_t>(m_hc * m_cfg.n_embd)}, {1.f});
+        const auto read = std::make_shared<GatedResidual>(
+            ov::OutputVector{h,
+                             gain,
+                             weight(tag + "_fn.weight"),
+                             reshape(weight(tag + "_scale.weight"), {3}),
+                             reshape(weight(tag + "_base.weight"), {(2 + m_hc) * m_hc})},
+            manifold_config(GatedResidual::Mode::READ));
+        return {reg(tag + "_pre", reshape(read->output(0), {1, 1, -1, m_cfg.n_embd})),
+                read->output(1),
+                read->output(2)};
+    }
+
     Out hc_post(const Out& y, const Out& h, const Mix& mix) {
-        return std::make_shared<ov::op::internal::HyperConnectionPost>(reshape(y, {1, -1, m_cfg.n_embd}),
-                                                                       h,
-                                                                       mix.post,
-                                                                       mix.comb);
+        // READ and WRITE both use comb[src][dst].
+        return std::make_shared<GatedResidual>(
+            ov::OutputVector{h, reshape(y, {1, -1, m_cfg.n_embd}), mix.post, mix.comb},
+            manifold_config(GatedResidual::Mode::WRITE));
     }
 
     // ---- KDA (Kimi Delta Attention) ---------------------------------------------------------------------------

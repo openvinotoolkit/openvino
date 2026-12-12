@@ -18,21 +18,20 @@ layout hyper_connection_pre_inst::calc_output_layout(const hyper_connection_pre_
 }
 
 template <typename ShapeType>
-std::vector<layout> hyper_connection_pre_inst::calc_output_layouts(const hyper_connection_pre_node& /*node*/,
-                                                                   const kernel_impl_params& impl_param) {
+std::vector<layout> hyper_connection_pre_inst::calc_output_layouts(const hyper_connection_pre_node& /*node*/, const kernel_impl_params& impl_param) {
     const auto& desc = impl_param.typed_desc<hyper_connection_pre>();
-    const auto in = impl_param.get_input_layout(0);  // streams [..., n, e]
+    const auto in = impl_param.get_input_layout(0);  // residual [.., n*e]
     const auto& s = in.get_partial_shape();
     const auto n = desc->n_streams;
     ov::PartialShape y, vec, comb;
     if (s.rank().is_static()) {
         const auto r = s.rank().get_length();
-        for (int64_t i = 0; i + 2 < r; i++) {
+        for (int64_t i = 0; i + 1 < r; i++) {
             y.push_back(s[i]);
             vec.push_back(s[i]);
             comb.push_back(s[i]);
         }
-        y.push_back(s[r - 1]);
+        y.push_back(desc->hidden_size);
         vec.push_back(n);
         comb.push_back(n);
         comb.push_back(n);
@@ -52,8 +51,9 @@ std::string hyper_connection_pre_inst::to_string(const hyper_connection_pre_node
     auto desc = node.get_primitive();
     std::stringstream primitive_description;
     json_composite info;
-    info.add("streams", node.input(0).id());
+    info.add("residual", node.input(0).id());
     info.add("n_streams", desc->n_streams);
+    info.add("hidden_size", desc->hidden_size);
     info.add("sinkhorn_iterations", desc->sinkhorn_iterations);
     info.add("eps", desc->eps);
     info.add("rms_eps", desc->rms_eps);

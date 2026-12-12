@@ -15,9 +15,9 @@ constexpr size_t hc_pre_lws = 256;
 constexpr size_t hc_pre_ksplit = 4;  // K chunks per logit in the mixes stage (more work-groups at decode)
 
 size_t hc_pre_rows(const RuntimeParams& params) {
-    const auto& shape = params.get_input_layout(0).get_shape();  // [..., n, e]
+    const auto& shape = params.get_input_layout(0).get_shape();  // residual [.., n * e]
     size_t rows = 1;
-    for (size_t i = 0; i + 2 < shape.size(); i++) {
+    for (size_t i = 0; i + 1 < shape.size(); i++) {
         rows *= shape[i];
     }
     return rows;
@@ -31,9 +31,8 @@ protected:
     [[nodiscard]] JitConstants get_jit_constants(const RuntimeParams& params) const override {
         auto jit = KernelGenerator::get_jit_constants(params);
         auto desc = params.typed_desc<hyper_connection_pre>();
-        const auto& s = params.get_input_layout(0).get_partial_shape();
         jit.make("HC_N", desc->n_streams);
-        jit.make("HC_E", s[s.size() - 1].get_length());
+        jit.make("HC_E", desc->hidden_size);
         jit.make("HC_MIX", (2 + desc->n_streams) * desc->n_streams);
         jit.make("HC_ITERS", desc->sinkhorn_iterations);
         jit.make("HC_EPS", desc->eps);
@@ -140,7 +139,7 @@ public:
         const auto n = params.typed_desc<hyper_connection_pre>()->n_streams;
         const auto& s = params.get_input_layout(0).get_partial_shape();
         size_t rows = 1;
-        for (size_t i = 0; i + 2 < s.size(); i++) {
+        for (size_t i = 0; i + 1 < s.size(); i++) {
             rows *= s[i].is_static() ? static_cast<size_t>(s[i].get_length()) : size_t{1};
         }
         return {BufferDescriptor{std::max<size_t>(rows, 1) * static_cast<size_t>((2 + n) * n) * 2 * hc_pre_ksplit, ov::element::f32}};

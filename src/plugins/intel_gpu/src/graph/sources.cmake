@@ -62,9 +62,6 @@ set(GPU_GRAPH_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/fake_convert.cpp
     ${CMAKE_CURRENT_LIST_DIR}/fully_connected.cpp
     ${CMAKE_CURRENT_LIST_DIR}/gated_delta_net.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/hyper_connection_mix.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/hyper_connection_pre.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/hyper_connection_post.cpp
     ${CMAKE_CURRENT_LIST_DIR}/gated_residual.cpp
     ${CMAKE_CURRENT_LIST_DIR}/gather.cpp
     ${CMAKE_CURRENT_LIST_DIR}/gather_elements.cpp
@@ -109,6 +106,8 @@ set(GPU_GRAPH_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/group_normalization.cpp
     ${CMAKE_CURRENT_LIST_DIR}/grouped_matmul.cpp
     ${CMAKE_CURRENT_LIST_DIR}/gru_seq.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/hyper_connection_post.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/hyper_connection_pre.cpp
     ${CMAKE_CURRENT_LIST_DIR}/include/activation_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/adaptive_pooling_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/allocation_order.hpp
@@ -146,9 +145,6 @@ set(GPU_GRAPH_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/include/fake_convert_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/fully_connected_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/gated_delta_net_inst.h
-    ${CMAKE_CURRENT_LIST_DIR}/include/hyper_connection_mix_inst.h
-    ${CMAKE_CURRENT_LIST_DIR}/include/hyper_connection_pre_inst.h
-    ${CMAKE_CURRENT_LIST_DIR}/include/hyper_connection_post_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/gated_residual_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/gather_elements_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/gather_inst.h
@@ -162,6 +158,8 @@ set(GPU_GRAPH_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/include/group_normalization_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/grouped_matmul_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/gru_seq_inst.h
+    ${CMAKE_CURRENT_LIST_DIR}/include/hyper_connection_post_inst.h
+    ${CMAKE_CURRENT_LIST_DIR}/include/hyper_connection_pre_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/input_layout_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/istft_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/json_object.h
@@ -322,9 +320,6 @@ set(GPU_GRAPH_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/registry/fake_convert_impls.cpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/fully_connected_impls.cpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/gated_delta_net_impls.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/registry/hyper_connection_mix_impls.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/registry/hyper_connection_pre_impls.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/registry/hyper_connection_post_impls.cpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/gated_residual_impls.cpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/gather_impls.cpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/gather_matmul_impls.cpp
@@ -333,6 +328,8 @@ set(GPU_GRAPH_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/registry/group_normalization_impls.cpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/grouped_matmul_impls.cpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/gru_seq_impls.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/registry/hyper_connection_post_impls.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/registry/hyper_connection_pre_impls.cpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/implementation_manager.cpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/implementation_manager.hpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/implementation_map.hpp

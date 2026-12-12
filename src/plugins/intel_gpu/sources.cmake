@@ -56,10 +56,8 @@ set(GPU_PLUGIN_OPS_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/ops/fake_quantize.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/ops/fully_connected.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/ops/gated_delta_net.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/src/plugin/ops/hyper_connection_mix.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/src/plugin/ops/hyper_connection_pre.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/src/plugin/ops/hyper_connection_post.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/ops/gated_residual.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/plugin/ops/gated_residual_manifold.cpp
     # NOTE: filename contains a literal space (pre-existing, not a typo introduced here)
     "${CMAKE_CURRENT_LIST_DIR}/src/plugin/ops/gather tree.cpp"
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/ops/gather.cpp
