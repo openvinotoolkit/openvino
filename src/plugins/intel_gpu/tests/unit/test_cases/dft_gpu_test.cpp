@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include <set>
+#include <type_traits>
 #include <test_utils/test_utils.h>
 
 #include <intel_gpu/primitives/dft.hpp>
@@ -1978,13 +1980,32 @@ TEST_P(dft_gpu_test_float16, test) {
     ASSERT_NO_FATAL_FAILURE(test());
 }
 
+// The DFT kernel is dtype-agnostic (dft_ref.cl works on INPUT0_TYPE), so dtype is independent of axes/signal size/shape.
+// For float16 keep one case per distinct (axes, has signal_size) combination, but run it on all formats.
+// The full parameter grid is kept for float.
+template <class T>
+std::vector<dft_params> pick_params(const std::vector<dft_params>& all) {
+    if constexpr (std::is_same_v<T, float>) {
+        return all;
+    } else {
+        std::vector<dft_params> result;
+        std::set<std::pair<std::vector<int64_t>, bool>> seen;
+        for (const auto& p : all) {
+            if (seen.emplace(p.axes, p.signal_size.empty()).second) {
+                result.push_back(p);
+            }
+        }
+        return result;
+    }
+}
+
 #define INSTANTIATE_DFT_TEST_SUITE(dftType, dimension, inputType)                               \
     INSTANTIATE_TEST_SUITE_P(smoke_##dftType##_##dimension##_##inputType,                       \
                              dft_gpu_test_##inputType,                                          \
                              testing::Combine(testing::Values(plain_format_##dimension),        \
                                               testing::ValuesIn(blocked_format_##dimension),    \
                                               testing::Values(dftType),                         \
-                                              testing::ValuesIn(dftType##_params_##dimension),  \
+                                              testing::ValuesIn(pick_params<inputType>(dftType##_params_##dimension)), \
                                               testing::Values(false)),                          \
                              dft_gpu_test_##inputType::PrintToStringParamName);
 

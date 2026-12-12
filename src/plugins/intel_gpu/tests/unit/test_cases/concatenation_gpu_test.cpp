@@ -1365,13 +1365,34 @@ INSTANTIATE_TEST_SUITE_P(smoke_low_precision,
                         concat_gpu_all_params,
                         concat_gpu::PrintToStringParamName);
 
+// bf16 differs from f16, and u8 differs from i8, only by the JIT type string (same element size, no
+// type-specific kernel code), so a subset of the full grid is enough. It keeps feature sizes that are aligned and unaligned to the
+// 16/32 blocks in the first and second input, both Y/X variants, and 3 and 4 inputs.
+static const auto concat_gpu_reduced_params = ::testing::Values(
+    TestParamType_concat(2, { 2, 15 }, 2, 1, false),
+    TestParamType_concat(2, { 2, 32 }, 2, 1, false),
+    TestParamType_concat(2, { 2, 37 }, 2, 1, false),
+    TestParamType_concat(2, { 2, 65 }, 2, 1, false),
+    TestParamType_concat(2, { 31, 2 }, 2, 1, false),
+    TestParamType_concat(2, { 64, 2 }, 2, 1, false),
+    TestParamType_concat(2, { 2, 31 }, 1, 2, false),
+    TestParamType_concat(2, { 2, 64 }, 1, 2, false),
+    TestParamType_concat(2, { 75, 2 }, 1, 2, false),
+    TestParamType_concat(2, { 32, 32 }, 1, 1, false),
+    TestParamType_concat(2, { 2, 2, 2 }, 1, 1, false),
+    TestParamType_concat(2, { 2, 32, 2 }, 1, 1, false),
+    TestParamType_concat(2, { 31, 32, 32 }, 1, 1, false),
+    TestParamType_concat(2, { 33, 3, 33 }, 1, 1, false),
+    TestParamType_concat(2, { 64, 64, 64, 64 }, 1, 1, false)
+);
+
 TEST_P(concat_gpu_4d_u8, b_fs_yx_fsv32) {
     ASSERT_NO_FATAL_FAILURE(test(format::b_fs_yx_fsv32));
 }
 
 INSTANTIATE_TEST_SUITE_P(smoke_low_precision,
                         concat_gpu_4d_u8,
-                        concat_gpu_all_params,
+                        concat_gpu_reduced_params,
                         concat_gpu::PrintToStringParamName);
 
 using concat_gpu_4d_axis3_f16 = concat_gpu_4d_axis3<ov::float16>;
@@ -1414,7 +1435,7 @@ TEST_P(concat_gpu_4d_bf16, fs_b_yx_fsv32) {
 
 INSTANTIATE_TEST_SUITE_P(smoke_bf16,
                         concat_gpu_4d_bf16,
-                        concat_gpu_all_params,
+                        concat_gpu_reduced_params,
                         concat_gpu::PrintToStringParamName);
 
 using concat_gpu_4d_axis3_bf16 = concat_gpu_4d_axis3<ov::bfloat16>;
