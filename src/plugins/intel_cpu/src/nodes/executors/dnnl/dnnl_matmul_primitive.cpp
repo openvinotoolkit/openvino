@@ -8,14 +8,17 @@
 
 #include <algorithm>
 #include <cassert>
+#include <common/c_types_map.hpp>
 #include <common/primitive_attr.hpp>
 #include <common/primitive_hashing.hpp>
 #include <common/utils.hpp>
 #include <cstddef>
+#include <cstdint>
 #include <iterator>
 #include <memory>
 #include <oneapi/dnnl/dnnl.hpp>
 #include <oneapi/dnnl/dnnl_common.hpp>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -28,6 +31,7 @@
 #include "memory_desc/dnnl_blocked_memory_desc.h"
 #include "memory_desc/dnnl_memory_desc.h"
 #include "nodes/executors/dnnl/dnnl_aliases.hpp"
+#include "nodes/executors/dnnl/dnnl_matmul_batch_fold.hpp"
 #include "nodes/executors/dnnl/dnnl_shape_agnostic_data.hpp"
 #include "nodes/executors/executor.hpp"
 #include "nodes/executors/fullyconnected_config.hpp"
@@ -69,9 +73,13 @@ size_t DnnlMatMulPrimitive::Key::hash() const {
 
     seed = hash_combine(seed, get_attr_hash(*attr.get()));
     seed = hash_combine(seed, implType);
+    for (const auto type : implPriorities) {
+        seed = hash_combine(seed, type);
+    }
     seed = hash_combine(seed, transposeA);
     seed = hash_combine(seed, transposeB);
     seed = hash_combine(seed, fcSemantic);
+    seed = hash_combine(seed, colMajorSrc);
 
     return seed;
 }
@@ -92,8 +100,9 @@ bool DnnlMatMulPrimitive::Key::operator==(const Key& rhs) const {
         result = result && dst && rhs.dst && dst->getDnnlDesc() == rhs.dst->getDnnlDesc();
     }
 
-    result = result && *attr.get() == *rhs.attr.get() && implType == rhs.implType && fcSemantic == rhs.fcSemantic &&
-             transposeA == rhs.transposeA && transposeB == rhs.transposeB;
+    result = result && *attr.get() == *rhs.attr.get() && implType == rhs.implType &&
+             implPriorities == rhs.implPriorities && fcSemantic == rhs.fcSemantic && transposeA == rhs.transposeA &&
+             transposeB == rhs.transposeB && colMajorSrc == rhs.colMajorSrc;
 
     return result;
 }
@@ -116,26 +125,118 @@ static dimsType normalizeToRank(const dimsType& vec, size_t rank) {
     return result;
 }
 
+#if defined(OV_CPU_WITH_ACL)
+// Whether a folded MatMul runs with a column-major copy of src. With transposed weights (the key of attention,
+// stored [N, K]) and row-major src, ACL transposes and repacks all of the weights on every call. With src also
+// column-major, oneDNN computes (B * A)^T instead: it reads the weights in place and only transposes the small
+// [M, N] result. Copying src (M * K elements) is cheaper than transposing the weights (N * K) when
+// M * (N + K) <= N * K, which also satisfies oneDNN's own condition for (B * A)^T, M * N <= K * (M + N)
+// (acl_matmul_utils.cpp). In f16, the (B * A)^T GEMM itself is slower for small weights: it wins from about 65536
+// weights elements (measured on Apple M5). With one row, oneDNN takes (B * A)^T by itself.
+static bool useColMajorSrc(const MatMulAttrs& attrs, const MatMulBatchFold& descs) {
+    if (!attrs.transposeB || attrs.transposeA) {
+        return false;
+    }
+    const auto dataType = descs.src.get_data_type();
+    if (none_of(dataType, memory::data_type::f32, memory::data_type::f16)) {
+        return false;
+    }
+    const auto& srcDims = descs.src.get_dims();  // [B, M, K]
+    const auto& weiDims = descs.wei.get_dims();  // [B, N, K]
+    const auto m = srcDims[1];
+    const auto k = srcDims[2];
+    const auto n = weiDims[1];
+    constexpr memory::dim minF16WeightsElements = 65536;
+    return m >= 2 && m * (n + k) <= n * k && (dataType != memory::data_type::f16 || n * k >= minF16WeightsElements);
+}
+#endif
+
+// Folds the batch dimensions of a MatMul that oneDNN's ACL matmul rejects (more than four dimensions, or a partial
+// batch broadcast such as grouped-query attention; see foldMatMulBatchDims). On ARM, oneDNN would otherwise run it
+// on its reference GEMM in f32 and have no implementation for it in f16. The folded descriptors describe the same
+// memory, so the memory binding does not change. Not folded:
+// - with a bias, which ACL rejects at any rank;
+// - with binary post-ops, scales or zero points, whose descriptors follow the original dims;
+// - on the FullyConnected path, whose constant weights are prepacked for the original descriptors.
+static std::optional<MatMulBatchFold> foldBatchDims(const MatMulAttrs& attrs,
+                                                    const dnnl::primitive_attr& attr,
+                                                    const dnnl::memory::desc& src,
+                                                    const dnnl::memory::desc& wei,
+                                                    const dnnl::memory::desc& dst,
+                                                    const dnnl::memory::desc& bias) {
+    if (attrs.fcSemantic || attrs.constantWeights || !bias.is_zero()) {
+        return std::nullopt;
+    }
+    using smask_t = dnnl::impl::primitive_attr_t::skip_mask_t;
+    if (!attr.get()->has_default_values(smask_t::post_ops | smask_t::accumulation_mode | smask_t::fpmath_mode)) {
+        return std::nullopt;
+    }
+    const auto ops = attr.get_post_ops();
+    for (int i = 0; i < ops.len(); ++i) {
+        if (ops.kind(i) != dnnl::primitive::kind::eltwise) {
+            return std::nullopt;
+        }
+    }
+    auto fold = foldMatMulBatchDims(src, wei, dst, attrs.transposeA);
+#if defined(OV_CPU_WITH_ACL)
+    // An f32 query-key product with 2 to 4 rows (decode: the query heads of one key/value head) and the key stored
+    // [N, K] runs slower on ACL than on the reference GEMM, because ACL transposes the whole key on every call
+    // (measured on Apple M5). Keep these unfolded unless they run with a column-major src (see useColMajorSrc). With
+    // one row, oneDNN takes (B * A)^T by itself, as its src is then both row- and column-major.
+    constexpr memory::dim maxSlowTransposedRows = 4;
+    if (fold && src.get_data_type() == memory::data_type::f32 && attrs.transposeB && !attrs.transposeA) {
+        const auto rows = fold->src.get_dims()[1];
+        if (rows > 1 && rows <= maxSlowTransposedRows && !useColMajorSrc(attrs, *fold)) {
+            return std::nullopt;
+        }
+    }
+#endif
+    return fold;
+}
+
 std::shared_ptr<DnnlMatMulPrimitive> DnnlMatMulPrimitive::create(const MemoryArgs& memory,
                                                                  const MatMulAttrs& attrs,
                                                                  const ExecutorContext::CPtr context,
                                                                  const DnnlShapeAgnosticDataPtr& shapeAgnosticData) {
-    const auto& srcDesc = MemoryDescUtils::convertToDnnlMemoryDesc(memory.at(ARG_SRC)->getDescPtr());
-    const auto& weiDesc = MemoryDescUtils::convertToDnnlMemoryDesc(memory.at(ARG_WEI)->getDescPtr());
-    const auto& biaDesc = MemoryDescUtils::convertToDnnlMemoryDesc(memory.at(ARG_BIAS)->getDescPtr());
-    const auto& dstDesc = MemoryDescUtils::convertToDnnlMemoryDesc(memory.at(ARG_DST)->getDescPtr());
+    auto srcDesc = MemoryDescUtils::convertToDnnlMemoryDesc(memory.at(ARG_SRC)->getDescPtr());
+    auto weiDesc = MemoryDescUtils::convertToDnnlMemoryDesc(memory.at(ARG_WEI)->getDescPtr());
+    const auto biaDesc = MemoryDescUtils::convertToDnnlMemoryDesc(memory.at(ARG_BIAS)->getDescPtr());
+    auto dstDesc = MemoryDescUtils::convertToDnnlMemoryDesc(memory.at(ARG_DST)->getDescPtr());
+    const auto& primAttr = shapeAgnosticData->m_primAttrs.attr;
+    bool colMajorSrc = false;
+    const auto fold = foldBatchDims(attrs,
+                                    primAttr,
+                                    srcDesc->getDnnlDesc(),
+                                    weiDesc->getDnnlDesc(),
+                                    dstDesc->getDnnlDesc(),
+                                    biaDesc->getDnnlDesc());
+    if (fold) {
+        srcDesc = DnnlExtensionUtils::makeDescriptor(fold->src);
+        weiDesc = DnnlExtensionUtils::makeDescriptor(fold->wei);
+        dstDesc = DnnlExtensionUtils::makeDescriptor(fold->dst);
+#if defined(OV_CPU_WITH_ACL)
+        colMajorSrc = useColMajorSrc(attrs, *fold);
+#endif
+    }
+    // The implementation type was chosen in createShapeAgnosticData, on dummy shapes when they are dynamic. When the
+    // fold decision here differs, it was chosen for another problem, so it is chosen again for this one. No packed
+    // weights depend on it: the fold never applies to constant weights. Undef leaves the choice to the node's
+    // priorities, so they join the key of the runtime cache, which nodes share.
+    const auto defaultImplType =
+        fold.has_value() == shapeAgnosticData->m_batchFolded ? shapeAgnosticData->m_implType : impl_desc_type::undef;
 
-    Key dnnlMatMulKey{srcDesc,
-                      weiDesc,
-                      biaDesc,
-                      dstDesc,
-                      shapeAgnosticData->m_primAttrs.attr,
-                      shapeAgnosticData->m_implType,
-                      attrs.transposeA,
-                      attrs.transposeB,
-                      attrs.fcSemantic};
-
-    const auto defaultImplType = shapeAgnosticData->m_implType;
+    Key dnnlMatMulKey{
+        srcDesc,
+        weiDesc,
+        biaDesc,
+        dstDesc,
+        primAttr,
+        defaultImplType,
+        defaultImplType == impl_desc_type::undef ? context->getImplPriorities() : std::vector<impl_desc_type>{},
+        attrs.transposeA,
+        attrs.transposeB,
+        attrs.fcSemantic,
+        colMajorSrc};
 
     auto builder = [&context, defaultImplType](const Key& dnnlKey) {
         return std::make_shared<DnnlMatMulPrimitive>(dnnlKey,
@@ -475,11 +576,31 @@ static std::pair<VectorDims, VectorDims> makeDummyInputDims(const Shape& in0,
                      std::max(minDims1[inDims1.size() - 1], static_cast<Dim>(MemoryDescUtils::DEFAULT_DUMMY_VAL)));
     }
 
-    // fill batches
+    // fill batches with dims within each input's range that keep its broadcast pattern: a static dim stays as it is,
+    // and a dynamic dim takes the output dim (or, when two dynamic dims have no common size, a dummy size within their
+    // ranges), or 1 when that size is beyond its range but 1 is within it (it broadcasts); fillDummy picks the rest
     for (size_t i = 0; i < inDims0.size() - 2; i++) {
-        if (outDims[i] != Shape::UNDEFINED_DIM) {
-            inDims0[i] = outDims[i];
-            inDims1[i] = outDims[i];
+        const bool dynamic0 = inDims0[i] == Shape::UNDEFINED_DIM;
+        const bool dynamic1 = inDims1[i] == Shape::UNDEFINED_DIM;
+        const bool disjoint = dynamic0 && dynamic1 &&
+                              std::max(minDims0[i], minDims1[i]) > std::min(maxDims0[i], maxDims1[i]) &&
+                              std::min(minDims0[i], minDims1[i]) <= 1;
+        if (disjoint || outDims[i] != Shape::UNDEFINED_DIM) {
+            const Dim target =
+                disjoint
+                    ? std::min(
+                          std::max(maxDims0[i], maxDims1[i]),
+                          std::max({minDims0[i], minDims1[i], static_cast<Dim>(MemoryDescUtils::DEFAULT_DUMMY_VAL)}))
+                    : outDims[i];
+            auto fit = [&](Dim mn, Dim mx) {
+                return target > mx && mn <= 1 ? Dim{1} : target;
+            };
+            if (dynamic0) {
+                inDims0[i] = fit(minDims0[i], maxDims0[i]);
+            }
+            if (dynamic1) {
+                inDims1[i] = fit(minDims1[i], maxDims1[i]);
+            }
         } else {
             fillDummy(i, i);
         }
@@ -580,10 +701,18 @@ DnnlShapeAgnosticDataPtr DnnlMatMulPrimitive::createShapeAgnosticData(const MatM
         }
     }
 
-    const dnnl::memory::desc srcDnnlDesc = MemoryDescUtils::convertToDnnlMemoryDesc(srcDesc)->getDnnlDesc();
-    const dnnl::memory::desc weiDnnlDesc = MemoryDescUtils::convertToDnnlMemoryDesc(weiDesc)->getDnnlDesc();
-    const dnnl::memory::desc dstDnnlDesc = MemoryDescUtils::convertToDnnlMemoryDesc(dstDesc)->getDnnlDesc();
+    dnnl::memory::desc srcDnnlDesc = MemoryDescUtils::convertToDnnlMemoryDesc(srcDesc)->getDnnlDesc();
+    dnnl::memory::desc weiDnnlDesc = MemoryDescUtils::convertToDnnlMemoryDesc(weiDesc)->getDnnlDesc();
+    dnnl::memory::desc dstDnnlDesc = MemoryDescUtils::convertToDnnlMemoryDesc(dstDesc)->getDnnlDesc();
     const dnnl::memory::desc biaDnnlDesc = MemoryDescUtils::convertToDnnlMemoryDesc(biasDesc)->getDnnlDesc();
+    // Folded here as in create(), so that the implementation type chosen on these descriptors is the one create()
+    // looks for.
+    const auto fold = foldBatchDims(attrs, postOpData.attr, srcDnnlDesc, weiDnnlDesc, dstDnnlDesc, biaDnnlDesc);
+    if (fold) {
+        srcDnnlDesc = fold->src;
+        weiDnnlDesc = fold->wei;
+        dstDnnlDesc = fold->dst;
+    }
 
     const auto primDesc = createPrimitiveDesc(srcDnnlDesc,
                                               weiDnnlDesc,
@@ -613,7 +742,9 @@ DnnlShapeAgnosticDataPtr DnnlMatMulPrimitive::createShapeAgnosticData(const MatM
 
     const auto defaultImpType = parse_impl_name(primDesc.impl_info_str());
 
-    return std::make_shared<DnnlShapeAgnosticData>(postOpData, defaultImpType);
+    auto shapeAgnosticData = std::make_shared<DnnlShapeAgnosticData>(postOpData, defaultImpType);
+    shapeAgnosticData->m_batchFolded = fold.has_value();
+    return shapeAgnosticData;
 }
 
 static impl_desc_type implTypeFromPrimDesc(const dnnl::primitive_desc& primDesc) {
@@ -626,34 +757,88 @@ static impl_desc_type implTypeFromPrimDesc(const dnnl::primitive_desc& primDesc)
     return implType;
 }
 
+// The same [B, M, K] src, column-major in M and K.
+static dnnl::memory::desc makeColMajorSrcDesc(const dnnl::memory::desc& src) {
+    const auto dims = src.get_dims();
+    const auto m = dims[1];
+    const auto k = dims[2];
+    return {dims, src.get_data_type(), memory::dims{m * k, 1, m}};
+}
+
+dnnl::primitive_desc DnnlMatMulPrimitive::createPrimitiveDescForKey(const Key& key,
+                                                                    const dnnl::engine& engine,
+                                                                    const std::vector<impl_desc_type>& implPriorities,
+                                                                    const impl_desc_type defaultImplType) {
+    const auto useWeightsDecompression = useWeightsDecompressionImpl(key.src->getPrecision(), key.wei->getPrecision());
+    auto create = [&](const dnnl::memory::desc& src) {
+        return ov::intel_cpu::createPrimitiveDesc(src,
+                                                  key.wei->getDnnlDesc(),
+                                                  key.bias->getDnnlDesc(),
+                                                  key.dst->getDnnlDesc(),
+                                                  key.attr,
+                                                  engine,
+                                                  implPriorities,
+                                                  defaultImplType,
+                                                  key.transposeA,
+                                                  key.transposeB,
+                                                  false,
+                                                  useWeightsDecompression,
+                                                  key.fcSemantic);
+    };
+    if (key.colMajorSrc) {
+        // only worth the copy of src when ACL runs it, which then computes (B * A)^T; otherwise the row-major
+        // problem gets the implementation chosen for it
+        auto primDesc = create(makeColMajorSrcDesc(key.src->getDnnlDesc()));
+        if (primDesc && implTypeFromPrimDesc(primDesc) == impl_desc_type::gemm_acl) {
+            return primDesc;
+        }
+    }
+    return create(key.src->getDnnlDesc());
+}
+
 DnnlMatMulPrimitive::DnnlMatMulPrimitive(const Key& key,
                                          const dnnl::engine& engine,
                                          const std::shared_ptr<ThreadPool>& threadPool,
                                          const std::vector<impl_desc_type>& implPriorities,
                                          const impl_desc_type defaultImplType)
     : m_stream(make_stream(engine, threadPool)),
-      m_primDesc(createPrimitiveDesc(key.src->getDnnlDesc(),
-                                     key.wei->getDnnlDesc(),
-                                     key.bias->getDnnlDesc(),
-                                     key.dst->getDnnlDesc(),
-                                     key.attr,
-                                     engine,
-                                     implPriorities,
-                                     defaultImplType,
-                                     key.transposeA,
-                                     key.transposeB,
-                                     false,
-                                     useWeightsDecompressionImpl(key.src->getPrecision(), key.wei->getPrecision()),
-                                     key.fcSemantic)),
+      m_primDesc(createPrimitiveDescForKey(key, engine, implPriorities, defaultImplType)),
       m_implType(implTypeFromPrimDesc(m_primDesc)),
       m_srcDesc(DnnlExtensionUtils::makeDescriptor(m_primDesc.src_desc())),
       m_weiDesc(DnnlExtensionUtils::makeDescriptor(m_primDesc.weights_desc())),
       m_dstDesc(DnnlExtensionUtils::makeDescriptor(m_primDesc.dst_desc())),
       m_scratchPadDesc(DnnlExtensionUtils::makeDescriptor(m_primDesc.scratchpad_desc())),
-      m_prim(primitive(m_primDesc)) {}
+      m_prim(primitive(m_primDesc)) {
+    if (!key.colMajorSrc || m_primDesc.src_desc() == key.src->getDnnlDesc()) {
+        return;
+    }
+    // The primitive reads a column-major copy of src. Callers still bind src as it is, and the copy is written to
+    // the scratchpad, after the primitive's own part (the scratchpad, unlike the primitive, is not shared).
+    constexpr size_t scratchpadAlignment = 64;
+    m_colMajorSrcDesc = m_primDesc.src_desc();
+    m_srcDesc = DnnlExtensionUtils::makeDescriptor(key.src->getDnnlDesc());
+    const auto scratchpadSize = m_primDesc.scratchpad_desc().get_size();
+    m_colMajorSrcOffset = (scratchpadSize + scratchpadAlignment - 1) / scratchpadAlignment * scratchpadAlignment;
+    const auto totalSize =
+        static_cast<memory::dim>(m_colMajorSrcOffset) + static_cast<memory::dim>(m_colMajorSrcDesc.get_size());
+    m_scratchPadDesc = DnnlExtensionUtils::makeDescriptor(
+        dnnl::memory::desc({totalSize}, memory::data_type::u8, memory::format_tag::a));
+    m_srcReorder =
+        dnnl::reorder(dnnl::reorder::primitive_desc(engine, key.src->getDnnlDesc(), engine, m_colMajorSrcDesc));
+}
 
 void DnnlMatMulPrimitive::execute(const dnnl_primitive_args& primArgs) const {
-    m_prim.execute(m_stream, primArgs);
+    if (!m_srcReorder) {
+        m_prim.execute(m_stream, primArgs);
+        return;
+    }
+    // copy src to its column-major form in the scratchpad, then run the primitive on the copy
+    auto* const scratchpad = static_cast<uint8_t*>(primArgs.at(DNNL_ARG_SCRATCHPAD).get_data_handle());
+    const dnnl::memory colMajorSrc(m_colMajorSrcDesc, m_stream.get_engine(), scratchpad + m_colMajorSrcOffset);
+    m_srcReorder.execute(m_stream, {{DNNL_ARG_FROM, primArgs.at(DNNL_ARG_SRC)}, {DNNL_ARG_TO, colMajorSrc}});
+    auto args = primArgs;
+    args[DNNL_ARG_SRC] = colMajorSrc;
+    m_prim.execute(m_stream, args);
 }
 
 }  // namespace ov::intel_cpu
