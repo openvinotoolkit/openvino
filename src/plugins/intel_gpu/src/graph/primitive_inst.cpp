@@ -57,6 +57,7 @@
 #include "reorder_inst.h"
 #include "resample_inst.h"
 #include "reshape_inst.h"
+#include "scaled_dot_product_attention_inst.h"
 #include "scatter_elements_update_inst.h"
 #include "scatter_nd_update_inst.h"
 #include "scatter_update_inst.h"
@@ -2807,8 +2808,15 @@ void primitive_inst::prepare_primitive() {
             });
         };
 
-    bool need_args_update = get_flag(ExecutionFlags::IMPL_CHANGED) || get_flag(ExecutionFlags::MEMORY_CHANGED);
-
+    // stateless_kv takes the user's KV buffer, which may be freed and reallocated at the same address, so MEMORY_CHANGED stays unset.
+    const auto reads_stateless_kv = [&]() {
+        const auto& deps = get_node().get_dependencies();
+        return std::any_of(deps.begin(), deps.end(), [](const auto& dep) {
+            return dep.first->template is_type<stateless_kv>();
+        });
+    };
+    bool need_args_update = get_flag(ExecutionFlags::IMPL_CHANGED) || get_flag(ExecutionFlags::MEMORY_CHANGED) ||
+                            (get_node().is_type<scaled_dot_product_attention>() && reads_stateless_kv());
     // Output buffer may be changed under the following conditions, so we need to set args to kernel on each iteration
     if ((is_dynamic() && (need_args_update || refresh_weights)) || has_mutable_input() || is_output() || has_dynamic_dependencies_insts(this) ||
         _use_shared_kernels) {
