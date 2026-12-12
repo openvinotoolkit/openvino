@@ -20,7 +20,7 @@ from jax_utils import TestJaxConvertModel
 
 
 class TestTransformersModel(TestJaxConvertModel):
-    @retry(3, exceptions=(OSError,), delay=1)
+    @retry(5, exceptions=(OSError,), delay=5, exponential_backoff=True, max_delay=60)
     def load_model(self, model_name, _):
         model_cached = snapshot_download(model_name)  # required to avoid HF rate limits
         model = FlaxAutoModel.from_pretrained(model_cached)
