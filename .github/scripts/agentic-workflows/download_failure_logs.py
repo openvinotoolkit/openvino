@@ -62,7 +62,7 @@ def problem_jobs_for_run(workflow_run: "WorkflowRun") -> list["WorkflowJob"]:
 
 
 def job_records(jobs: list["WorkflowJob"] | list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Serialise jobs and their failed steps for the agent's JSON metadata."""
+    """Preserve attempt-specific job and step provenance alongside failed-step hints."""
     records = []
     for job in jobs:
         if isinstance(job, dict):
@@ -70,12 +70,28 @@ def job_records(jobs: list["WorkflowJob"] | list[dict[str, Any]]) -> list[dict[s
             records.append({
                 "id": job["id"],
                 "name": job["name"],
+                "conclusion": job.get("conclusion"),
+                "steps": [
+                    {field: step.get(field) for field in ("name", "number", "conclusion", "started_at", "completed_at")}
+                    for step in steps
+                ],
                 "failed_steps": [step["name"] for step in steps if step.get("conclusion") == "failure"],
             })
         else:
             records.append({
                 "id": job.id,
                 "name": job.name,
+                "conclusion": job.conclusion,
+                "steps": [
+                    {
+                        "name": step.name,
+                        "number": step.number,
+                        "conclusion": step.conclusion,
+                        "started_at": step.started_at.isoformat() if step.started_at else None,
+                        "completed_at": step.completed_at.isoformat() if step.completed_at else None,
+                    }
+                    for step in (job.steps or [])
+                ],
                 "failed_steps": [step.name for step in (job.steps or []) if step.conclusion == "failure"],
             })
     return records
