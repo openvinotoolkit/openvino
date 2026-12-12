@@ -23,9 +23,9 @@
 #include "openvino/pass/constant_folding.hpp"
 #include "openvino/pass/manager.hpp"
 #include "openvino/runtime/hsm_deferred_writer.hpp"
+#include "openvino/runtime/hsm_section_io.hpp"
 #include "openvino/runtime/internal_properties.hpp"
 #include "openvino/runtime/properties.hpp"
-#include "openvino/runtime/shared_buffer.hpp"
 #include "openvino/util/common_util.hpp"
 #include "openvino/util/container_util.hpp"
 #include "openvino/util/xml_parse_utils.hpp"
@@ -62,29 +62,15 @@ bool starts_with_hsm_magic(const std::string& text) {
 ov::SoPtr<ov::ICompiledModel> import_submodel_blob(const std::shared_ptr<ov::ICore>& core,
                                                    const std::string& device,
                                                    const ov::AnyMap& load_config,
-                                                   const ov::hetero::HsmLocatedSection& located,
+                                                   const ov::runtime::hsm::Section& section,
                                                    const ov::hetero::HsmBlobSource& source) {
-    if (source.stream != nullptr) {
-        auto& stream = *source.stream;
-        stream.clear();
-        stream.seekg(source.start + static_cast<std::streamoff>(located.entry.offset));
-        OPENVINO_ASSERT(stream, "Failed to seek to a HETERO compiled submodel section");
-        ov::hetero::BoundedStreamBuffer buffer{stream, located.entry.size};
-        std::istream payload{&buffer};
-        auto compiled_model = core->import_model(payload, device, load_config);
-        // The sub-device may leave the shared stream in a failed state; other sections are read next.
-        stream.clear();
-        return compiled_model;
-    }
-
-    const auto view = located.section.view();
-    OPENVINO_ASSERT(!view.empty(), "HETERO compiled submodel section is empty");
-    if (source.tensor.get_element_type() == ov::element::u8 && source.tensor.get_shape().size() == 1 &&
+    OPENVINO_ASSERT(section.size() != 0, "HETERO compiled submodel section is empty");
+    if (source.tensor && source.tensor.get_element_type() == ov::element::u8 && source.tensor.get_shape().size() == 1 &&
         device_imports_tensor(core, device)) {
         // A view of the mapped container lets the sub-device keep its weights zero-copy.
-        return core->import_model(ov::hetero::read_hsm_tensor(located, source), device, load_config);
+        return core->import_model(ov::runtime::hsm::section_tensor(section, source.tensor), device, load_config);
     }
-    ov::SharedStreamBuffer buffer{view.data(), view.size()};
+    ov::runtime::hsm::SectionStreamBuf buffer{section};
     std::istream payload{&buffer};
     return core->import_model(payload, device, load_config);
 }
@@ -532,9 +518,8 @@ void ov::hetero::CompiledModel::import_container(const ov::runtime::hsm::Reader&
     handler.check_structure();
 
     pugi::xml_document hetero_xml_doc;
-    OPENVINO_ASSERT(
-        hetero_xml_doc.load_string(read_hsm_string(handler.metadata().section).c_str()).status == pugi::status_ok,
-        "Failed to read Hetero device xml header");
+    OPENVINO_ASSERT(hetero_xml_doc.load_string(read_hsm_string(handler.metadata()).c_str()).status == pugi::status_ok,
+                    "Failed to read Hetero device xml header");
     const auto hetero_node = hetero_xml_doc.document_element();
     m_name = get_str_attr(hetero_node, "name");
     m_cfg = hetero_read_config(hetero_node, m_cfg);
@@ -561,8 +546,10 @@ void ov::hetero::CompiledModel::import_container(const ov::runtime::hsm::Reader&
         if (sections.blob) {
             compiled_model = import_submodel_blob(core, device, load_config, *sections.blob, source);
         } else {
-            const auto xml = read_hsm_string(sections.ir_xml->section);
-            const auto weights = sections.ir_weights ? read_hsm_tensor(*sections.ir_weights, source) : ov::Tensor{};
+            const auto xml = read_hsm_string(*sections.ir_xml);
+            const auto weights = sections.ir_weights
+                                     ? ov::runtime::hsm::section_tensor(*sections.ir_weights, source.tensor)
+                                     : ov::Tensor{};
             ov_model = core->read_model(xml, weights);
             compiled_model = core->compile_model(ov_model, device, load_config);
         }

@@ -233,8 +233,13 @@ void SyncInferRequest::infer() {
     OV_ITT_SCOPED_TASK_BASE(itt::domains::intel_gpu_inference, m_itt_infer_request_str.c_str());
     setup_stream_graph();
     std::lock_guard<std::mutex> lk(m_graph->get_mutex());
-    enqueue();
-    wait();
+    try {
+        enqueue();
+        wait();
+    } catch (const std::exception& e) {
+        m_graph->abort_collectives(e.what());
+        throw;
+    }
 }
 
 std::vector<ov::ProfilingInfo> SyncInferRequest::get_profiling_info() const {
@@ -575,6 +580,7 @@ void SyncInferRequest::wait() {
         GPU_DEBUG_IF(true)
         sync_total_time = std::chrono::duration_cast<std::chrono::microseconds>(sync_end - sync_start).count();
     }
+    m_graph->throw_if_collectives_failed();
 
     std::vector<cldnn::event::ptr> copy_events;
 

@@ -13,6 +13,7 @@
 #include "intel_gpu/runtime/itt.hpp"
 #include "intel_gpu/runtime/device_query.hpp"
 #include "intel_gpu/runtime/utils.hpp"
+#include "mp/communicator.hpp"
 #include <memory>
 
 namespace ov::intel_gpu {
@@ -121,6 +122,18 @@ RemoteContextImpl::RemoteContextImpl(const std::map<std::string, RemoteContextIm
     m_device_name = get_device_name(known_contexts, m_device);
 
     initialize();
+}
+
+RemoteContextImpl::RemoteContextImpl(const std::map<std::string, RemoteContextImpl::Ptr>& known_contexts,
+                                     std::shared_ptr<cldnn::mp::Communicator> communicator)
+    : m_mp_communicator(std::move(communicator)) {
+    OPENVINO_ASSERT(m_mp_communicator != nullptr, "[GPU][MP] an MP context needs a communicator");
+    m_device = m_mp_communicator->rank_device();
+    m_type = get_default_context_type();
+    m_device_name = get_device_name(known_contexts, m_device);
+
+    initialize();
+    m_mp_communicator->set_rank_engine(m_engine);
 }
 
 cldnn::engine& RemoteContextImpl::get_engine() {

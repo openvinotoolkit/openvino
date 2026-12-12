@@ -247,6 +247,58 @@ static constexpr Property<size_t, ov::PropertyMutability::RW> gr_scratch_limit_m
 static constexpr Property<std::string, ov::PropertyMutability::RW> gr_kernel_selection{"GPU_GR_KERNEL_SELECTION"};
 static constexpr Property<std::vector<std::string>, ov::PropertyMutability::RW> force_fp32_layer_types{"GPU_FORCE_FP32_LAYER_TYPES"};
 static constexpr Property<std::vector<std::string>, ov::PropertyMutability::RW> force_fp32_layer_names{"GPU_FORCE_FP32_LAYER_NAMES"};
+
+// ---- Model parallel: collectives of the ranks of an MP compiled model ----
+//
+// Read when an MP context is created (create_context with ov::mp::internal parameters), from the device's
+// configuration, the context parameters and the environment.
+
+/// What the collectives measure and report.
+enum class MPProfilingMode : uint8_t {
+    NONE = 0,
+    HOST = 1,
+    DEVICE = 2,
+    ALL = 3,
+};
+
+inline std::ostream& operator<<(std::ostream& os, const MPProfilingMode& val) {
+    switch (val) {
+        case MPProfilingMode::NONE: os << "NONE"; break;
+        case MPProfilingMode::HOST: os << "HOST"; break;
+        case MPProfilingMode::DEVICE: os << "DEVICE"; break;
+        case MPProfilingMode::ALL: os << "ALL"; break;
+        default: os << "unknown";
+    }
+    return os;
+}
+
+inline std::istream& operator>>(std::istream& is, MPProfilingMode& val) {
+    std::string str;
+    is >> str;
+    if (str == "NONE") {
+        val = MPProfilingMode::NONE;
+    } else if (str == "HOST") {
+        val = MPProfilingMode::HOST;
+    } else if (str == "DEVICE") {
+        val = MPProfilingMode::DEVICE;
+    } else if (str == "ALL") {
+        val = MPProfilingMode::ALL;
+    } else {
+        OPENVINO_THROW("Unsupported MPProfilingMode value: ", str);
+    }
+    return is;
+}
+
+static constexpr Property<bool, ov::PropertyMutability::RW> mp_tp_enable_halving{"GPU_MP_TP_ENABLE_HALVING"};
+static constexpr Property<uint64_t, ov::PropertyMutability::RW> mp_tp_halving_max_bytes{"GPU_MP_TP_HALVING_MAX_BYTES"};
+static constexpr Property<std::string, ov::PropertyMutability::RW> mp_communication_backend{"GPU_MP_COMMUNICATION_BACKEND"};
+static constexpr Property<ov::log::Level, ov::PropertyMutability::RW> mp_verbose{"GPU_MP_VERBOSE"};
+static constexpr Property<MPProfilingMode, ov::PropertyMutability::RW> mp_profiling{"GPU_MP_PROFILING"};
+static constexpr Property<uint64_t, ov::PropertyMutability::RW> mp_dump_period{"GPU_MP_DUMP_PERIOD"};
+static constexpr Property<std::string, ov::PropertyMutability::RW> mp_dump_profiling_data_path{"GPU_MP_DUMP_PROFILING_DATA_PATH"};
+static constexpr Property<bool, ov::PropertyMutability::RW> mp_force_sync_collective{"GPU_MP_FORCE_SYNC_COLLECTIVE"};
+static constexpr Property<bool, ov::PropertyMutability::RW> mp_skip_collective{"GPU_MP_SKIP_COLLECTIVE"};
+static constexpr Property<bool, ov::PropertyMutability::RW> mp_tp_validate_allreduce_output{"GPU_MP_TP_VALIDATE_ALLREDUCE_OUTPUT"};
 }  // namespace ov::intel_gpu
 
 namespace cldnn {

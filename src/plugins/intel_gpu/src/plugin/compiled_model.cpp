@@ -6,6 +6,8 @@
 
 #include <sys/types.h>
 
+#include "openvino/runtime/mp/collective_contract.hpp"
+
 #include <algorithm>
 #include <limits>
 #include <pugixml.hpp>
@@ -486,6 +488,9 @@ ov::Any CompiledModel::get_property(const std::string& name) const {
     }
     if (name == ov::runtime_requirements) {
         return decltype(ov::runtime_requirements)::value_type{m_runtime_requirements};
+    }
+    if (name == ov::mp::internal::cache_groups.name()) {
+        return decltype(ov::mp::internal::cache_groups)::value_type{get_graph(0)->get_cache_groups(m_inputs)};
     }
 
     return m_config.get_property(name, OptionVisibility::RELEASE);

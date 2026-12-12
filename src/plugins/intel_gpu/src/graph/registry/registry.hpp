@@ -202,6 +202,8 @@ REGISTER_IMPLS(paged_qsa_indexer);
 REGISTER_IMPLS(qsa_indexer);
 REGISTER_IMPLS(sparse_pa);
 REGISTER_IMPLS(sparse_sdpa);
+REGISTER_IMPLS(tp_allreduce);
+REGISTER_IMPLS(tp_gather);
 REGISTER_DEFAULT_IMPLS(assign, CPU_S, CPU_D);
 REGISTER_DEFAULT_IMPLS(read_value, CPU_S, CPU_D);
 REGISTER_DEFAULT_IMPLS(condition, COMMON_S, COMMON_D);

@@ -276,6 +276,8 @@ set(LIBRARY_SRC
     ${CMAKE_CURRENT_LIST_DIR}/op/tensor_iterator.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/tile.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/topk.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/op/tp_all_reduce.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/op/tp_gather.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/transpose.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/type_relaxed.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/unique.cpp
@@ -331,6 +333,7 @@ set(LIBRARY_SRC
     ${CMAKE_CURRENT_LIST_DIR}/op/util/sub_graph_base.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/util/symbolic_info.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/util/topk_base.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/op/util/mp_collective_base.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/util/unary_elementwise_arithmetic.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/util/variable.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/util/variable_extension.cpp

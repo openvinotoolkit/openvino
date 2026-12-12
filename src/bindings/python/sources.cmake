@@ -99,6 +99,7 @@ set(OPENVINO_PYTHON_SOURCE_FILES
     ${CMAKE_CURRENT_LIST_DIR}/src/openvino/properties/intel_gpu/hint/__init__.py
     ${CMAKE_CURRENT_LIST_DIR}/src/openvino/properties/intel_npu/__init__.py
     ${CMAKE_CURRENT_LIST_DIR}/src/openvino/properties/log/__init__.py
+    ${CMAKE_CURRENT_LIST_DIR}/src/openvino/properties/mp/__init__.py
     ${CMAKE_CURRENT_LIST_DIR}/src/openvino/properties/streams/__init__.py
     ${CMAKE_CURRENT_LIST_DIR}/src/openvino/test_utils/__init__.py
     ${CMAKE_CURRENT_LIST_DIR}/src/openvino/test_utils/test_api.py

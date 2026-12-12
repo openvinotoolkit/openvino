@@ -23,18 +23,12 @@ struct HsmBlobSource {
     ov::Tensor tensor;               //!< Set when the container is read from a buffer.
 };
 
-/// A section together with its manifest entry, which holds the offset needed to address it in a stream.
-struct HsmLocatedSection {
-    runtime::hsm::ManifestEntry entry;
-    runtime::hsm::Section section;
-};
-
 class HsmReaderHandler final : public runtime::hsm::ISectionReaderHandler {
 public:
     struct Submodel {
-        std::optional<HsmLocatedSection> blob;
-        std::optional<HsmLocatedSection> ir_xml;
-        std::optional<HsmLocatedSection> ir_weights;
+        std::optional<runtime::hsm::Section> blob;
+        std::optional<runtime::hsm::Section> ir_xml;
+        std::optional<runtime::hsm::Section> ir_weights;
     };
 
     bool handle_section(const runtime::hsm::ManifestEntry& entry, const runtime::hsm::Section& section) override;
@@ -43,7 +37,7 @@ public:
     /// numbered 0..n-1, each with either a blob or IR sections.
     void check_structure() const;
 
-    const HsmLocatedSection& metadata() const {
+    const runtime::hsm::Section& metadata() const {
         return *m_metadata;
     }
 
@@ -56,7 +50,7 @@ public:
     }
 
 private:
-    std::optional<HsmLocatedSection> m_metadata;
+    std::optional<runtime::hsm::Section> m_metadata;
     std::map<size_t, Submodel> m_submodels;
 };
 
@@ -65,8 +59,5 @@ private:
 void check_hsm_runtime_requirements(const runtime::hsm::Reader& reader);
 
 std::string read_hsm_string(const runtime::hsm::Section& section);
-
-/// Reads the section into a tensor; maps the bytes of the source tensor instead of copying when possible.
-ov::Tensor read_hsm_tensor(const HsmLocatedSection& located, const HsmBlobSource& source);
 
 }  // namespace ov::hetero

@@ -146,6 +146,9 @@ public:
     /// @note It contains information about current memory usage
     std::map<std::string, uint64_t> get_memory_statistics() const;
 
+    /// The same, summed over every live engine on @p device, whichever context created it.
+    static std::map<std::string, uint64_t> get_device_memory_statistics(const device::ptr& device);
+
     /// Adds @p bytes count to currently used memory size of the specified allocation @p type
     void add_memory_used(uint64_t bytes, allocation_type type);
 
@@ -184,6 +187,12 @@ public:
 
     /// Returns onednn engine object which shares device and context with current engine
     dnnl::engine& get_onednn_engine() const;
+
+    /// Serializes oneDNN execution on this engine's device: oneDNN shares primitives between the engines of a device, so they
+    /// all share this lock. Workaround for MFDNN-15356, to be removed once it is resolved.
+    std::mutex& get_onednn_execution_mutex() const {
+        return *_onednn_execution_mutex;
+    }
 #endif
 
     /// Factory method which creates engine object with impl configured by @p engine_type
@@ -207,11 +216,15 @@ protected:
 
 #ifdef ENABLE_ONEDNN_FOR_GPU
     mutable std::mutex onednn_mutex;
+    std::shared_ptr<std::mutex> _onednn_execution_mutex = std::make_shared<std::mutex>();
     std::shared_ptr<dnnl::engine> _onednn_engine;
 #endif
 
     std::array<std::atomic<uint64_t>, static_cast<size_t>(allocation_type::max_value)> _memory_usage_data{};
     std::array<std::atomic<uint64_t>, static_cast<size_t>(allocation_type::max_value)> _peak_memory_usage_data{};
+
+private:
+    static void register_engine(const std::shared_ptr<engine>& created);
 };
 
 }  // namespace cldnn

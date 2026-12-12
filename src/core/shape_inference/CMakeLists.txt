@@ -161,6 +161,8 @@ target_sources(${TARGET_NAME}
     ${SHAPE_INFER_INCLUDE_DIR}/tensor_data_accessor.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/tile_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/topk_shape_inference.hpp
+    ${SHAPE_INFER_INCLUDE_DIR}/tp_all_reduce_shape_inference.hpp
+    ${SHAPE_INFER_INCLUDE_DIR}/tp_gather_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/transpose_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/unsqueeze_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/utils.hpp

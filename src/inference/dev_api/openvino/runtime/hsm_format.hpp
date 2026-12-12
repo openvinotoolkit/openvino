@@ -144,10 +144,10 @@ using DeviceId = uint8_t;
 /**
  * @brief Catalog of assigned #DeviceId values; never change or reuse a value once shipped.
  * #sentinel_count auto-tracks the count and must stay last.
- * @note A plugin gets an id here if it emits a blob of its own - including HETERO, whose `export_model()`
- * writes its own container around the submodel blobs it embeds. AUTO, MULTI and AUTO-BATCH have no id:
- * their `export_model()` is not implemented, so they never own a section. Anything else - sample, test and out-of-tree
- * plugins - takes an id from #private_device_id_range_start instead.
+ * @note A plugin gets an id here if it emits a blob of its own - including the meta-plugins HETERO and MP, whose
+ * `export_model()` writes their own container around the device blobs they embed. AUTO, MULTI and AUTO-BATCH have no
+ * id: their `export_model()` is not implemented, so they never own a section. Anything else - sample, test and
+ * out-of-tree plugins - takes an id from #private_device_id_range_start instead.
  */
 enum class Devices : DeviceId {
     any = 0,     //!< See #any_device_id.
@@ -155,6 +155,7 @@ enum class Devices : DeviceId {
     gpu = 2,     //!< See #gpu_device_id.
     npu = 3,     //!< See #npu_device_id.
     hetero = 4,  //!< See #hetero_device_id.
+    mp = 5,      //!< See #mp_device_id.
     // Add new real devices above this line only, each with the next explicit value - never change or reuse an
     // existing device's value.
     sentinel_count,  // Not a real device id - always exactly one past the last real entry above.
@@ -175,8 +176,11 @@ inline constexpr DeviceId cpu_device_id = static_cast<DeviceId>(Devices::cpu);  
 inline constexpr DeviceId gpu_device_id = static_cast<DeviceId>(Devices::gpu);  //!< GPU plugin.
 inline constexpr DeviceId npu_device_id = static_cast<DeviceId>(Devices::npu);  //!< NPU plugin.
 
-/// HETERO plugin - the one meta-plugin with an id; see the #Devices note for why.
+/// HETERO plugin - a meta-plugin with an id; see the #Devices note for why.
 inline constexpr DeviceId hetero_device_id = static_cast<DeviceId>(Devices::hetero);
+
+/// MP (model-parallel) plugin - a meta-plugin with an id; see the #Devices note for why.
+inline constexpr DeviceId mp_device_id = static_cast<DeviceId>(Devices::mp);
 
 /**
  * @brief Boundary in the 23-bit #SectionTag id space: Core ids are `< core_tag_id_range_end`;
