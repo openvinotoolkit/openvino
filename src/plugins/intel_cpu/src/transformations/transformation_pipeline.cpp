@@ -96,6 +96,7 @@
 #include "transformations/fp16_compression/disable_bf16_comp_ltx_rope.hpp"
 #include "transformations/fp16_compression/mark_decompression_convert_constant_folding.hpp"
 #include "transformations/fp16_compression/mark_floatpoint_range.hpp"
+#include "transformations/fp16_compression/mark_math_before_discontinuous_ops_to_keep_f16_rounding.hpp"
 #include "transformations/init_node_info.hpp"
 #include "transformations/op_conversions/convert_avgpool_downgrade.hpp"
 #include "transformations/op_conversions/convert_batch_to_space.hpp"
@@ -644,6 +645,11 @@ void Transformations::PreLpt(const std::vector<ov::element::Type>& defaultPrecis
     if (useLpt) {
         CPU_LPT_SCOPE(LowPrecisionTransformations_Part2);
         CPU_REGISTER_PASS_COMMON(manager, ov::pass::low_precision::ConvertSubtractConstant, defaultPrecisions);
+    }
+    // When f16 runs as f32, a Math op (Cos, Sin, ...) that feeds Floor, Ceiling, Round, Sign, Mod or FloorMod is
+    // marked, and the Math node rounds its input and result to f16, so the discontinuous op gives the f16 result.
+    if (precisions.count(ov::element::f16) != 0U && precisions.at(ov::element::f16) == ov::element::f32) {
+        CPU_REGISTER_PASS_COMMON(manager, ov::pass::MarkMathBeforeDiscontinuousOpsToKeepF16Rounding);
     }
     // Common ConvertPrecision pass handles only a limited set of opevino operations to match the list of precisions
     // supported by the plugin. However, if the extension operation produces an output precision that is not natively

@@ -143,6 +143,7 @@ set(FP16_COMPRESSION_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/transformations/fp16_compression/convert_legacy_precision_attribute.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/fp16_compression/mark_decompression_convert_constant_folding.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/fp16_compression/mark_floatpoint_range.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/transformations/fp16_compression/mark_math_before_discontinuous_ops_to_keep_f16_rounding.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/fp16_compression/mark_subgraphs_to_keep_in_mixed_precision.cpp
 )
 
@@ -281,6 +282,7 @@ set(RT_INFO_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/transformations/rt_info/fused_names_attribute.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/rt_info/is_shape_sugraph.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/rt_info/keep_const_precision.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/transformations/rt_info/keep_f16_rounding.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/rt_info/nms_selected_indices.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/rt_info/nonconvertible_divide.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/rt_info/old_api_map_element_type_attribute.cpp

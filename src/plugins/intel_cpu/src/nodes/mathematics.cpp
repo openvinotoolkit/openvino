@@ -24,6 +24,7 @@
 #include "openvino/core/node.hpp"
 #include "openvino/core/type.hpp"
 #include "openvino/core/type/element_type.hpp"
+#include "openvino/core/type/float16.hpp"
 #include "openvino/op/abs.hpp"
 #include "openvino/op/acos.hpp"
 #include "openvino/op/acosh.hpp"
@@ -44,6 +45,7 @@
 #include "openvino/op/sinh.hpp"
 #include "openvino/op/softplus.hpp"
 #include "openvino/op/tan.hpp"
+#include "transformations/rt_info/keep_f16_rounding.hpp"
 #include "utils/general_utils.h"
 
 namespace ov::intel_cpu::node {
@@ -79,6 +81,7 @@ Math::Math(const std::shared_ptr<ov::Node>& op, const GraphContext::CPtr& contex
     }
 
     getInitializers()[op->get_type_info()](op, *this);
+    keepF16Rounding = ov::is_keep_f16_rounding(op);
 }
 
 void Math::initSupportedPrimitiveDescriptors() {
@@ -104,6 +107,16 @@ void Math::execute([[maybe_unused]] const dnnl::stream& strm) {
     const auto* src_data = getSrcDataAtPortAs<const float>(0);
     auto* dst_data = getDstDataAtPortAs<float>(0);
     const auto& cpu_parallel = context->getCpuParallel();
+
+    // A marked op computes in f16 in the original model: its input is an f16 value even when the producer ran in f32
+    std::vector<float> roundedSrc;
+    if (keepF16Rounding) {
+        roundedSrc.resize(dataSize);
+        cpu_parallel->parallel_for(dataSize, [&](size_t i) {
+            roundedSrc[i] = static_cast<float>(ov::float16(src_data[i]));
+        });
+        src_data = roundedSrc.data();
+    }
 
     switch (getAlgorithm()) {
     case Algorithm::MathAbs:
@@ -227,6 +240,14 @@ void Math::execute([[maybe_unused]] const dnnl::stream& strm) {
         break;
     default:
         CPU_NODE_THROW("Incorrect Reduce layer type");
+    }
+
+    if (keepF16Rounding) {
+        // A discontinuous op (Floor, Ceiling, Round, ...) reads the result. Round it to f16 as an f16 kernel would:
+        // cos(x) == 0.99991 must become 1.0 before Floor.
+        cpu_parallel->parallel_for(dataSize, [&](size_t i) {
+            dst_data[i] = static_cast<float>(ov::float16(dst_data[i]));
+        });
     }
 }
 

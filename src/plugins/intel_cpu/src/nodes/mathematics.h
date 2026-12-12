@@ -40,6 +40,8 @@ private:
     float alpha = 0.0F;
     float beta = 0.0F;
     float gamma = 0.0F;
+    // Set by ov::pass::MarkMathBeforeDiscontinuousOpsToKeepF16Rounding: round the input and the result to f16
+    bool keepF16Rounding = false;
 };
 
 }  // namespace ov::intel_cpu::node
