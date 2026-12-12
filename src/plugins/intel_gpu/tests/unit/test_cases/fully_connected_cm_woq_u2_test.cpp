@@ -1023,7 +1023,7 @@ TEST(smoke_fully_connected_cm_woq_u2_reorder, cm_selected_keeps_scale_zp_bfyx) {
     ASSERT_FALSE(r.zp_reordered);
 }
 
-TEST(smoke_fully_connected_cm_woq_u2_reorder, cm_not_selected_reorders_scale_zp) {
+TEST(smoke_fully_connected_woq_u2_reorder, reorders_scale_zp_when_not_selected) {
     const NkEnabledScope nk_on;
     auto& engine = get_test_engine();
     // N % 32 != 0: CM rejects it.
@@ -1034,7 +1034,7 @@ TEST(smoke_fully_connected_cm_woq_u2_reorder, cm_not_selected_reorders_scale_zp)
     ASSERT_TRUE(r.zp_reordered);
 }
 
-TEST(smoke_fully_connected_cm_woq_u2_reorder, scale_zp_not_transposed_no_reorder) {
+TEST(smoke_fully_connected_woq_u2_reorder, scale_zp_not_transposed_no_reorder) {
     const NkEnabledScope nk_on;
     auto& engine = get_test_engine();
     // Scale / zp [G, N]; the second case is square (N == G).
@@ -1047,7 +1047,7 @@ TEST(smoke_fully_connected_cm_woq_u2_reorder, scale_zp_not_transposed_no_reorder
     }
 }
 
-TEST(smoke_fully_connected_cm_woq_u2_reorder, weights_not_transposed_no_reorder) {
+TEST(smoke_fully_connected_woq_u2_reorder, weights_not_transposed_no_reorder) {
     const NkEnabledScope nk_on;
     auto& engine = get_test_engine();
     // transpose_b_scale / zp left true: only the weights_transposed early return prevents the reorder.
@@ -1059,7 +1059,7 @@ TEST(smoke_fully_connected_cm_woq_u2_reorder, weights_not_transposed_no_reorder)
 
 // A scalar zero point never reaches CM (it needs a per-group tensor); TernOCL, which does use one, checks the scale
 // layout in validate_impl, i.e. before select_preferred_formats could reorder it, so it must happen in prepare_quantization.
-TEST(smoke_fully_connected_cm_woq_u2_reorder, scalar_zero_point_reorders_in_prepare_quantization) {
+TEST(smoke_fully_connected_woq_u2_reorder, scalar_zero_point_reorders_in_prepare_quantization) {
     const NkEnabledScope nk_on;
     auto& engine = get_test_engine();
     const int64_t N = 64, K = 256, G = K / 64;
@@ -1085,7 +1085,7 @@ TEST(smoke_fully_connected_cm_woq_u2_reorder, scalar_zero_point_reorders_in_prep
 // Dynamic M and a dynamic operand pass the static epilogue check (both dims are merely "dynamic"), but at run time the
 // operand can have fewer rows than the output: an eltwise broadcast the kernels do not do, they would read past its
 // single row. support_shapes() re-runs the check on the concrete layouts, so this is the rule it relies on.
-TEST(smoke_fully_connected_cm_woq_u2_epi_operand, runtime_row_broadcast_is_rejected) {
+TEST(smoke_fully_connected_woq_u2_epi_operand, runtime_row_broadcast_is_rejected) {
     constexpr int64_t N = 512;
     auto f16 = [](const ov::PartialShape& s) {
         return layout{s, data_types::f16, format::bfyx};
@@ -1305,7 +1305,7 @@ using ov::intel_gpu::cm::woq_u2_accepts_gnk;
 using ov::intel_gpu::cm::woq_u2_gnk_enabled_for_tests;
 using ov::intel_gpu::op::FcWeightsLayout;
 
-TEST(smoke_fully_connected_cm_woq_u2_gnk_check, accepts_only_cm_eligible_gnk) {
+TEST(smoke_fully_connected_woq_u2_gnk_check, accepts_only_eligible_gnk) {
     cldnn::device_info info{};
     info.arch = gpu_arch::xe2;
     info.max_local_mem_size = 128 * 1024;
@@ -1426,11 +1426,11 @@ struct GnkDisabledScope {
     }
 };
 
-class fully_connected_cm_woq_u2_gnk_fold : public ::testing::TestWithParam<GnkChain> {};
+class fully_connected_woq_u2_gnk_fold : public ::testing::TestWithParam<GnkChain> {};
 
 // (b) When the check fails, the pipeline output is exactly the one without the GNK path (master's NK conversion) and
 // contains no GNK FullyConnectedCompressed.
-TEST_P(fully_connected_cm_woq_u2_gnk_fold, matches_pipeline_without_gnk) {
+TEST_P(fully_connected_woq_u2_gnk_fold, matches_pipeline_without_gnk) {
     const auto c = GetParam();
     if (c.needs_no_cm && cm_woq_u2_supported(get_test_engine()))
         GTEST_SKIP() << "the device runs CM; covered by eligible_chain_becomes_gnk_fc";
@@ -1452,11 +1452,11 @@ TEST_P(fully_connected_cm_woq_u2_gnk_fold, matches_pipeline_without_gnk) {
 }
 
 INSTANTIATE_TEST_SUITE_P(smoke,
-                         fully_connected_cm_woq_u2_gnk_fold,
+                         fully_connected_woq_u2_gnk_fold,
                          ::testing::Values(GnkChain{"gs32", 160, 5120, 32},
                                            GnkChain{"n_not_multiple_of_32", 80, 5104, 64},
                                            GnkChain{"no_zp", 80, 5120, 64, false},
-                                           GnkChain{"no_cm_device", 80, 5120, 64, true, true}),
+                                           GnkChain{"no_cm_device", 80, 5120, 64, true, true}),  // cm_ token: GNK is still emitted in a no-CM build
                          [](const testing::TestParamInfo<GnkChain>& info) {
                              return info.param.name;
                          });
@@ -1647,7 +1647,7 @@ TEST(smoke_fully_connected_cm_woq_u2_gnk_only, nk_is_rejected_gnk_is_accepted) {
 // ConvertFullyConnectedToFullyConnectedCompressed must only emit FcWeightsLayout::GNK when the FC itself satisfies
 // the CM u2 kernel's invariants (f16 activations, static K on activations, f16/f32 output, and either no bias or
 // static M == 1 with a 1-row f16/f32 bias). Otherwise it must fall back to the NK path so OCL/oneDNN can execute it.
-TEST(smoke_fully_connected_cm_woq_u2_regression, gnk_conversion_rejects_unsupported_fc_configs) {
+TEST(smoke_fully_connected_woq_u2_regression, gnk_conversion_rejects_unsupported_fc_configs) {
     cldnn::device_info xe2_info{};
     xe2_info.arch = gpu_arch::xe2;
     xe2_info.max_local_mem_size = 128 * 1024;
@@ -1701,6 +1701,7 @@ TEST(smoke_fully_connected_cm_woq_u2_regression, gnk_conversion_rejects_unsuppor
 // prepare_primitive_fusing must not fuse a [1, N] bias (when M != 1) or an unsupported activation / eltwise / quantize
 // post-op into a GNK FC: since OCL and oneDNN reject GNK, any fusion rejected by woq_u2_epilogue or
 // woq_u2_check_epi_operand leaves the GNK FC with zero supported implementations.
+// The guard under test is compiled only with OV_GPU_WITH_CM, so this needs a CM build.
 TEST(smoke_fully_connected_cm_woq_u2_regression, gnk_prepare_primitive_fusing_guards_unsupported_epilogues) {
     auto& engine = get_test_engine();
     const int64_t G = 2, N = 64, gs = 64, K = G * gs;
@@ -1846,7 +1847,7 @@ TEST(smoke_fully_connected_cm_woq_u2_regression, gnk_prepare_primitive_fusing_gu
 // When a u2 FC does not select CM (e.g. NK weights in production), select_preferred_formats inserts the deferred
 // fbyx reorder on scale/zp after select_formats_for(fc_node). It must update fc_node's preferred_input_fmt for
 // scale/zp to fbyx so reorder_inputs does not insert a reverse fbyx -> bfyx reorder when scale/zp is in data_flow.
-TEST(smoke_fully_connected_cm_woq_u2_regression, deferred_reorder_data_flow_scale_zp_keeps_fbyx_and_matches_ref) {
+TEST(smoke_fully_connected_woq_u2_regression, deferred_reorder_data_flow_scale_zp_keeps_fbyx_and_matches_ref) {
     auto& engine = get_test_engine();
     if (!engine.get_device_info().supports_immad)
         GTEST_SKIP();
@@ -1899,7 +1900,7 @@ TEST(smoke_fully_connected_cm_woq_u2_regression, deferred_reorder_data_flow_scal
 // Reproducer for Findings 3 & 5:
 // woq_u2_check_epi_operand must reject transposed planar formats (fbyx, byfx, yxfb), and
 // validate_node must reject FCs with a fused Hadamard input transform (hadamard_block != 0).
-TEST(smoke_fully_connected_cm_woq_u2_regression, epi_format_and_hadamard_guards) {
+TEST(smoke_fully_connected_woq_u2_regression, epi_format_and_hadamard_guards) {
     EXPECT_FALSE(woq_u2_nk_enabled_for_tests()) << "NK test opt-in must not be enabled globally at static init";
     constexpr int64_t N = 64, K = 128, G = K / 64;
     using ov::intel_gpu::cm::woq_u2_check_epi_operand;

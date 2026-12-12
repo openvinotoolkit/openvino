@@ -476,7 +476,7 @@ const std::vector<std::vector<int32_t>> input_cu_seqlens = {
         {0, 64, 128, 192, 256}
 };
 
-INSTANTIATE_TEST_SUITE_P(smoke_TransposeSplitVLSDPATest,
+INSTANTIATE_TEST_SUITE_P(smoke_cm_TransposeSplitVLSDPATest,
                          TransposeSplitVLSDPATestOnGPU,
                          ::testing::Combine(::testing::Values(ov::element::f16),
                                             ::testing::Values(1, 2),   // num_heads

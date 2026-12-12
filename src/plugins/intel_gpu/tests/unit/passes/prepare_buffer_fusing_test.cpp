@@ -3592,7 +3592,7 @@ TEST(prepare_buffer_fusing, in_place_crop_split_axis1_three_crops_gemm_consumer)
 // NOTE: vl_sdpa is a CM kernel available only on XMX (systolic) GPU devices.
 // Skipped on non-XMX or non-CM-capable devices.
 // =============================================================================
-TEST(prepare_buffer_fusing, in_place_crop_split_axis1_three_crops_vlsdpa_consumer) {
+TEST(prepare_buffer_fusing, cm_in_place_crop_split_axis1_three_crops_vlsdpa_consumer) {
     auto& engine = get_test_engine();
 
     ExecutionConfig check_config = get_test_default_config(engine);
