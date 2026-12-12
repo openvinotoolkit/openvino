@@ -22,9 +22,26 @@
 
 #include <memory>
 #include <regex>
+#include <sstream>
 
 using namespace cldnn;
 using namespace ::tests;
+
+#ifdef OV_GPU_VENDOR_NVIDIA
+TEST(kernels_cache, import_empty_cache_without_kernel_builder) {
+    auto& engine = get_test_engine();
+    kernels_cache cache(engine, get_test_default_config(engine), 0);
+    std::stringstream blob;
+    {
+        BinaryOutputBuffer output(blob);
+        output << size_t{0};
+    }
+
+    blob.seekg(0);
+    BinaryInputBuffer input(blob, engine);
+    ASSERT_NO_THROW(cache.load(input));
+}
+#endif
 
 TEST(kernels_cache, reuse_kernel_for_static_model_01) {
     auto& engine = get_test_engine();
