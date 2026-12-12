@@ -116,6 +116,33 @@ struct program_helpers {
             }
         }
     }
+
+    // ---- buffer-ownership resolution (F10/F11; reused by F6/F4) ----------------------------------------------
+    // A node whose output is a view of its input 0 (can_be_optimized / runtime_skippable), or a slot of an in-place
+    // concat, does not own its buffer. settled_only follows only flags already set on the node;
+    // include_post_freeze_candidates additionally follows nodes that become views AFTER the oneDNN attribute freeze
+    // (add_onednn_optimization_attributes): static no-op resample / strided_slice and any plain reorder that
+    // remove_redundant_reorders may still turn into a view or remove. The resolution is node-type based and therefore
+    // stable between the freeze and runtime.
+    enum class view_resolution { settled_only, include_post_freeze_candidates };
+    struct buffer_owner {
+        const program_node* owner = nullptr;          // node whose own allocation backs the queried node's output
+        std::vector<const program_node*> path;        // queried node .. owner, in walk order (only if collect_path)
+        bool path_has_output = false;                 // some node on the walk (start and owner included) is_or_becomes_output
+    };
+    static bool is_buffer_view_of_input0(const program_node& n, view_resolution mode);
+    // the optimized concat user of n (n is one of its slots) or nullptr
+    static const program_node* in_place_concat_holder_of(const program_node& n);
+    // n's buffer is user-visible, or becomes so before prepare_memory_dependencies: n is an output, or (recursively) a
+    // mutable_data user of n is. A superset of the one-level propagation in basic_memory_dependencies.
+    static bool is_or_becomes_output(const program_node& n);
+    // n's buffer is held outside the network (input_layout replaced by set_data, data, mutable_data, variable buffers,
+    // condition and loop whose outputs are re-pointed on every execution) or is constant.
+    static bool is_external_buffer_root(const program_node& n);
+    // Exact add-fusing queries can run per inference (static can_be_optimized resample users re-bind their sum dst via
+    // rebind_onednn_reuse_optimized_dst_if_needed -> get_reused_eltwmem_idx), so the walk is allocation-free unless
+    // collect_path == true. path_has_output is always computed. collect_path is kept for F4/F17 diagnostics.
+    static buffer_owner resolve_buffer_owner(const program_node& n, view_resolution mode, bool collect_path = false);
 };
 
 struct onednn_eltwise_fusing_helpers {
@@ -128,8 +155,18 @@ struct onednn_eltwise_fusing_helpers {
 
     static void for_eltwise(const program_node& conv_node, eltwise_mode mode,
                             std::function<void(const program_node&, const fused_primitive_desc&)> func);
-    static add_fusing_type get_add_fusing_type(const program_node& node, const fused_primitive_desc& desc);
+    // exact: the authoritative predicate S (the freeze, basic_memory_dependencies, get_reused_eltwmem_idx).
+    // guard_superset: the pre-F10/F11 predicate, a superset of exact (exact = guard_superset && !F10 && !F11), used by the
+    // early consistency guards that run before the freeze (reorder_inputs, layout_optimizer, prepare_buffer_fusing,
+    // remove_redundant_reorders). They must answer "may be sum", so they must not use the narrower exact result.
+    enum class add_fusing_query { exact, guard_superset };
+    static add_fusing_type get_add_fusing_type(const program_node& node, const fused_primitive_desc& desc,
+                                               add_fusing_query q = add_fusing_query::exact);
+    // Index of the dependency whose buffer dst may alias, or -1. For a static node the fused op's frozen oneDNN post-op type must agree
+    // (M8), so the result is "frozen AND live". Binding points must additionally ask primitive_inst::reused_eltw_alias_allowed().
     static int32_t get_reused_eltwmem_idx(const program_node& node);
+    // F17: the alias eligibility of binary_mul_inplace (dst bound to the post-op src1). Rules M0-M7 are structural queries on the graph;
+    // the frozen/impl side (M8 in get_reused_eltwmem_idx, primitive_inst::reused_eltw_alias_allowed) only ever downgrades.
     static bool can_use_mul_inplace(const program_node& node, const fused_primitive_desc& desc);
 };
 
