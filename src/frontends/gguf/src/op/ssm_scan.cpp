@@ -25,6 +25,8 @@ OutputVector translate_ssm_scan(const NodeContext& context) {
     FRONT_END_OP_CONVERSION_CHECK(a_shape.rank() == 4 && a_shape[0] == 1 && a_shape[1] == 1 && a_shape[3] == 1,
                                   "SSM_SCAN: SelectiveSSM requires Mamba2 scalar decay per head; "
                                   "Mamba1 state-wise decay is not supported");
+    FRONT_END_OP_CONVERSION_CHECK(context.get_attribute<int64_t>("ssm_state_slots", 1) == 1,
+                                  "SSM_SCAN: rollback state snapshots (ssm_state_slots > 1) are not supported");
     const auto flat = v0::Constant::create(element::i64, {1}, {-1});
     const auto axis0 = v0::Constant::create(element::i64, {}, {0});
     const auto ids = std::make_shared<v1::Reshape>(context.get_input(6), flat, false);

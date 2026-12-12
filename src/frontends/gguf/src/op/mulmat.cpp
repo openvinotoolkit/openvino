@@ -22,6 +22,8 @@
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/op/util/op_types.hpp"
+#include "openvino/op/util/precision_sensitive_attribute.hpp"
+#include "transformations/rt_info/disable_precision_conversion.hpp"
 #include "utils.hpp"
 
 namespace ov::frontend::gguf::op {
@@ -79,12 +81,25 @@ OutputVector translate_mulmat(const NodeContext& context) {
         B = std::make_shared<ov::op::v0::Convert>(B, ov::element::f32);
     }
 
+    // GGML_PREC_F32 (ggml_mul_mat_set_prec): keep this MatMul out of f16/bf16 inference precision.
+    const bool preserve_f32 = context.get_attribute<int>("prec_f32", 0) != 0;
+    const auto make_matmul = [&](const ov::Output<Node>& a, const ov::Output<Node>& b) {
+        auto node = std::make_shared<ov::op::v0::MatMul>(a, b, false, transpose_b);
+        if (preserve_f32) {
+            ov::disable_conversion(node, ov::element::f16);
+            ov::disable_conversion(node, ov::element::bf16);
+            ov::mark_as_precision_sensitive(node->input(0));
+            ov::mark_as_precision_sensitive(node->input(1));
+        }
+        return node;
+    };
+
     auto B_shape = context.get_input_shape(0);
     auto A_shape = context.get_input_shape(1);
     if (B_shape.rank() == 2 || A_shape[1].is_dynamic() || B_shape[1].is_dynamic()) {
         // Variable encoder grids use equal or singleton batch axes. MatMul validates
         // their broadcast compatibility at runtime; do not freeze a grid dimension.
-        res = std::make_shared<ov::op::v0::MatMul>(A, B, false, transpose_b);
+        res = make_matmul(A, B);
         res = restore_projection(res);
         return rename_outputs_with_suffix({res}, context.get_name());
     }
@@ -124,7 +139,7 @@ OutputVector translate_mulmat(const NodeContext& context) {
         A = Z;
     }
 
-    res = std::make_shared<ov::op::v0::MatMul>(A, B, false, transpose_b);
+    res = make_matmul(A, B);
     res = restore_projection(res);
 
     return rename_outputs_with_suffix({std::move(res)}, context.get_name());

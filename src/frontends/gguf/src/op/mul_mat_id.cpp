@@ -6,23 +6,32 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <vector>
 
 #include "helper_ops/gguf_constant.hpp"
 #include "node_context.hpp"
 #include "op_table.hpp"
+#include "openvino/op/add.hpp"
 #include "openvino/op/bitwise_and.hpp"
 #include "openvino/op/bitwise_right_shift.hpp"
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/cum_sum.hpp"
 #include "openvino/op/equal.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/greater_eq.hpp"
+#include "openvino/op/less.hpp"
+#include "openvino/op/logical_and.hpp"
+#include "openvino/op/logical_not.hpp"
 #include "openvino/op/matmul.hpp"
+#include "openvino/op/maximum.hpp"
 #include "openvino/op/multiply.hpp"
+#include "openvino/op/reduce_logical_or.hpp"
 #include "openvino/op/reduce_prod.hpp"
+#include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/select.hpp"
 #include "openvino/op/shape_of.hpp"
@@ -39,6 +48,90 @@ namespace {
 
 std::shared_ptr<ov::op::v0::Constant> const_i64(const std::vector<int64_t>& values) {
     return ov::op::v0::Constant::create(ov::element::i64, ov::Shape{values.size()}, values);
+}
+
+// GatherMatmul computes a wrong row when two slots of a token name the same expert, so a skipped (-1)
+// slot cannot simply look up expert 0 while another slot of the row keeps it. A row with S skipped
+// slots keeps at most K - S experts, so [0, K) holds at least S unused ones: the r-th skipped slot of
+// a row looks up the r-th of them. The last axis of ids is the K slot axis.
+ov::Output<ov::Node> distinct_ids_for_skipped_slots(const ov::Output<ov::Node>& ids) {
+    using namespace ov::op;
+    const auto type = ids.get_element_type();
+    auto zero = v0::Constant::create(type, ov::Shape{}, {0});
+    const auto& ps = ids.get_partial_shape();
+    if (ps.rank().is_dynamic() || ps[ps.rank().get_length() - 1].is_dynamic()) {
+        return std::make_shared<v1::Maximum>(ids, zero);
+    }
+    const int64_t n_used = ps[ps.rank().get_length() - 1].get_length();
+    std::vector<int64_t> range(n_used);
+    std::iota(range.begin(), range.end(), 0);
+    auto experts = v0::Constant::create(type, ov::Shape{static_cast<size_t>(n_used)}, range);
+    auto one = v0::Constant::create(type, ov::Shape{}, {1});
+    auto last_axis = v0::Constant::create(ov::element::i64, ov::Shape{}, {-1});
+
+    // free[.., e]: no slot of the row uses expert e, for e in [0, K)
+    auto uses = std::make_shared<v1::Equal>(std::make_shared<v0::Unsqueeze>(ids, const_i64({-1})), experts);
+    auto free = std::make_shared<v1::LogicalNot>(std::make_shared<v1::ReduceLogicalOr>(uses, const_i64({-2}), false));
+    // 1-based rank of each free expert and of each skipped slot within its row
+    auto free_rank = std::make_shared<v0::CumSum>(std::make_shared<v0::Convert>(free, type), last_axis);
+    auto skip = std::make_shared<v1::Less>(ids, zero);
+    auto skip_rank = std::make_shared<v1::Add>(
+        std::make_shared<v0::CumSum>(std::make_shared<v0::Convert>(skip, type), last_axis, true),
+        one);
+    auto pick = std::make_shared<v1::LogicalAnd>(
+        std::make_shared<v1::Equal>(std::make_shared<v0::Unsqueeze>(skip_rank, const_i64({-1})),
+                                    std::make_shared<v0::Unsqueeze>(free_rank, const_i64({-2}))),
+        std::make_shared<v0::Unsqueeze>(free, const_i64({-2})));
+    auto picked = std::make_shared<v1::ReduceSum>(
+        std::make_shared<v1::Multiply>(std::make_shared<v0::Convert>(pick, type), experts),
+        const_i64({-1}),
+        false);
+    return std::make_shared<v1::Select>(skip, picked, ids);
+}
+
+// Weight scale of ggml_mul_mat_id_ext (src[3]): per-tensor, per-expert [n_expert] or per-channel per
+// expert [n_out, n_expert] in GGML order, told apart by element count as the ggml CPU backend does.
+// Each slot's scale is picked by its expert id. ids is [.., T, K]; result is [1, T, K, n_out].
+ov::Output<ov::Node> apply_weight_scale(const ov::Output<ov::Node>& result,
+                                        ov::Output<ov::Node> scale,
+                                        const ov::Output<ov::Node>& ids,
+                                        int64_t n_expert,
+                                        int64_t n_out) {
+    const auto& ps = scale.get_partial_shape();
+    FRONT_END_OP_CONVERSION_CHECK(ps.is_static(), "Expected a static shape for the MUL_MAT_ID weight scale");
+    const auto n_scale = static_cast<int64_t>(ov::shape_size(ps.to_shape()));
+    if (scale.get_element_type() != result.get_element_type()) {
+        scale = std::make_shared<ov::op::v0::Convert>(scale, result.get_element_type());
+    }
+    if (n_scale == 1) {
+        return std::make_shared<ov::op::v1::Multiply>(
+            result,
+            std::make_shared<ov::op::v1::Reshape>(scale, const_i64({1}), false));
+    }
+    std::vector<int64_t> dims;
+    if (n_scale == n_expert) {
+        dims = {n_expert, 1};
+    } else if (n_scale == n_expert * n_out) {
+        dims = {n_expert, n_out};
+    }
+    FRONT_END_OP_CONVERSION_CHECK(!dims.empty(),
+                                  "MUL_MAT_ID weight scale shape ",
+                                  ps,
+                                  " fits neither n_expert=",
+                                  n_expert,
+                                  " nor n_expert x n_out=",
+                                  n_expert,
+                                  "x",
+                                  n_out);
+    auto table = std::make_shared<ov::op::v1::Reshape>(scale, const_i64(dims), false);
+    const auto ids_rank = static_cast<int>(ids.get_partial_shape().size());
+    auto ids_2d = std::make_shared<ov::op::v1::Reshape>(
+        ids,
+        std::make_shared<ov::op::v0::Concat>(ov::OutputVector{const_i64({-1}), get_dimensions(ids, {ids_rank - 1})}, 0),
+        false);
+    auto picked = std::make_shared<ov::op::v8::Gather>(table, ids_2d, const_i64({0}));  // [T, K, n_out or 1]
+    return std::make_shared<ov::op::v1::Multiply>(result,
+                                                  std::make_shared<ov::op::v0::Unsqueeze>(picked, const_i64({0})));
 }
 
 ov::Output<ov::Node> slice_axis(const ov::Output<ov::Node>& input, int64_t axis, int64_t begin, int64_t end) {
@@ -370,7 +463,7 @@ ov::Output<ov::Node> translate_mul_mat_id_generic(ov::Output<ov::Node> expert_we
 //   - constant-backed experts -> internal GatherMatmul;
 //   - non-constant experts (single-op tests / dynamic) -> portable Gather + MatMul fallback.
 OutputVector translate_mul_mat_id(const NodeContext& context) {
-    num_inputs_check(context, 3, 3);
+    num_inputs_check(context, 3, 4);
 
     auto expert_weights = context.get_input(0);
     auto activations = context.get_input(1);
@@ -381,7 +474,9 @@ OutputVector translate_mul_mat_id(const NodeContext& context) {
     if (ids.get_element_type() != ov::element::i32 && ids.get_element_type() != ov::element::i64) {
         ids = std::make_shared<ov::op::v0::Convert>(ids, ov::element::i32);
     }
+    const bool has_weight_scale = context.get_input_size() > 3;
     if (context.get_op_case() == 100) {
+        FRONT_END_OP_CONVERSION_CHECK(!has_weight_scale, "Expert-major MUL_MAT_ID does not take a weight scale");
         // Builder expert-major layout: experts [E, rows, cols], activations [1 or K, T, cols] and
         // valid expert ids [T, K]; the result stays expert-major [K, T, rows] for elementwise consumers.
         FRONT_END_OP_CONVERSION_CHECK(expert_weights.get_partial_shape().rank() == 3 &&
@@ -408,11 +503,32 @@ OutputVector translate_mul_mat_id(const NodeContext& context) {
         expert_weights.get_partial_shape().rank().get_length() == 5) {
         result = translate_mul_mat_id_mxfp4_packed(expert_weights, activations, safe_ids);
     } else if (ov::op::util::is_on_path<ov::op::v0::Constant, GGUFConstant>(expert_weights)) {
-        result = translate_mul_mat_id_gathermatmul(expert_weights, activations, safe_ids);
+        result = translate_mul_mat_id_gathermatmul(expert_weights,
+                                                   activations,
+                                                   valid_ids ? distinct_ids_for_skipped_slots(ids) : ids);
     } else {
         result = translate_mul_mat_id_generic(expert_weights, activations, safe_ids);
     }
+    if (has_weight_scale) {
+        // Expert weights are [n_expert, rows, cols], reversed rank-4 [1, n_expert, rows, cols] or
+        // packed MXFP4 [1, n_expert, rows, k_blocks, 17].
+        const auto& weights_shape = expert_weights.get_partial_shape();
+        FRONT_END_OP_CONVERSION_CHECK(weights_shape.rank().is_static() && weights_shape.size() >= 3,
+                                      "Expected ranked expert weights for a scaled MUL_MAT_ID, got ",
+                                      weights_shape);
+        const size_t expert_axis = weights_shape.size() == 5 ? 1 : weights_shape.size() - 3;
+        FRONT_END_OP_CONVERSION_CHECK(
+            weights_shape[expert_axis].is_static() && weights_shape[expert_axis + 1].is_static(),
+            "Expected static n_expert and n_out for a scaled MUL_MAT_ID, got ",
+            weights_shape);
+        result = apply_weight_scale(result,
+                                    context.get_input(3),
+                                    safe_ids,
+                                    weights_shape[expert_axis].get_length(),
+                                    weights_shape[expert_axis + 1].get_length());
+    }
     if (valid_ids) {
+        // Select, not Multiply: a skipped slot stays zero even when the weight scale is infinite.
         auto result_shape = std::make_shared<ov::op::v3::ShapeOf>(result, ov::element::i64);
         auto row_dimensions = gather_dims(result_shape, {0, 1, 2});
         auto embedding_dimension = const_i64({1});
