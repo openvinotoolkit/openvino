@@ -19,6 +19,7 @@ set(_CPU_CHECK_SSE42       "with_cpu_x86_sse42()")
 set(_CPU_CHECK_AVX         "with_cpu_x86_avx()")
 set(_CPU_CHECK_NEON_FP16   "with_cpu_neon_fp16()")
 set(_CPU_CHECK_ARM_DOTPROD "with_cpu_arm_dotprod()")
+set(_CPU_CHECK_ARM_I8MM    "with_cpu_arm_i8mm()")
 set(_CPU_CHECK_SVE         "with_cpu_sve()")
 set(_CPU_CHECK_AVX2        "with_cpu_x86_avx2()")
 set(_CPU_CHECK_AVX512F     "with_cpu_x86_avx512f()")
@@ -94,9 +95,9 @@ function(_generate_call_line_from_signature SIGNATURE RESULT_NAME)
     set(_args ${SIGNATURE})
     string(REGEX MATCH "[(].*[)]"  _args "${_args}")   # extract args with types, all inside brackets
     string(REGEX REPLACE "<${nt_chars},${nt_chars}>" "" _args "${_args}") # remove template brackets with ','
-    string(REPLACE "(" "" _args ${_args})
-    string(REPLACE ")" "" _args ${_args})
-    string(REPLACE "," ";" _args ${_args})   # now it's list
+    string(REPLACE "(" "" _args "${_args}")
+    string(REPLACE ")" "" _args "${_args}")
+    string(REPLACE "," ";" _args "${_args}")   # now it's list
     foreach(_arg_elem ${_args})
         string(REGEX MATCH "[a-zA-Z0-9_]*[ ]*$" _arg_elem "${_arg_elem}")
         list(APPEND _arg_names ${_arg_elem})
