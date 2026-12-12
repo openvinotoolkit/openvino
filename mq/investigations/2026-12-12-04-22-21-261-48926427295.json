@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-12-04-22-21-261-48926427295",
+  "timestamp": "2026-12-12T04:22:21Z",
+  "run_id": "48926427295",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48926427295",
+  "workflow_name": "Manylinux 2_28",
+  "pr_number": "40646",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40646",
+  "author": "bumbosiepsak",
+  "category": "Flaky Test",
+  "title": "infer_request.test.js GC safety suite fails the OpenVINO JS API test file with a bare 'test failed' on a PR that does not touch the JS bindings",
+  "signature": "tests unit infer_request test js test failed at file level after gc safety suite|Flaky Test",
+  "signature_hash": "80c0a2730b318e56",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "NodeJS API tests (26) / OpenVINO JS API",
+      "conclusion": "failure",
+      "symptom": "node --test ran 282 tests (281 pass, 1 fail); tests/unit/infer_request.test.js failed with only 'test failed' right after the 'GC safety infer() / inferAsync()' suite; npm exit code 1"
+    },
+    {
+      "name": "ci/gha_overall_status_manylinux_2_28",
+      "conclusion": "failure",
+      "symptom": "'Check status of all jobs' exited 1 because the OpenVINO JS API job failed"
+    }
+  ],
+  "key_errors": [
+    "✖ tests/unit/infer_request.test.js (1806.728984ms)\n  'test failed'\nℹ tests 282\nℹ pass 281\nℹ fail 1\n✖ failing tests:\ntest at tests/unit/infer_request.test.js:1:1",
+    "▶ GC safety infer() / inferAsync()\n  ✔ original TypedArray is alive during infer() (100.365826ms)\n✖ tests/unit/infer_request.test.js (1806.728984ms)",
+    "npm verbose exit 1\nnpm verbose code 1\n##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "The only failing unit is tests/unit/infer_request.test.js, reported at file level ('test failed', location :1:1) with no assertion text and no native crash message in this log. It fails right after the 'GC safety infer() / inferAsync()' suite (src/bindings/js/node/tests/unit/infer_request.test.js lines 449-505), which calls global.gc() while async infer() promises still hold freshly created Tensors/TypedArrays. The same file failed earlier on PR #39148 (glibc malloc_consolidate heap corruption) and PR #39321 (SIGSEGV), both in this suite, so the test is intermittently unstable. The most likely cause is a GC-timing or buffer-lifetime problem in the Node bindings, not this PR. PR #40646 changes only src/common/transformations (ConvertAvgPool14ToAvgPool1 CEIL_TORCH handling) and does not touch the bindings or the CPU path the test exercises. Confidence is Medium because the log has no native backtrace.",
+  "reproduction_steps": "Build OpenVINO with the Node.js bindings (src/bindings/js/node) on Linux, then from src/bindings/js/node run `npm run test_setup && node --expose-gc --test ./tests/unit/infer_request.test.js` several times. The failure is timing dependent, so repeat the run. Focus on the 'GC safety infer() / inferAsync()' block (lines ~449-505).",
+  "recommended_actions": [
+    "Re-run the failed 'NodeJS API tests (26) / OpenVINO JS API' job. The log shows no deterministic assertion, and the same suite has failed intermittently on other PRs (see Historical Context), so a re-run is the cheapest check. If it fails again on an unrelated PR, treat it as a real defect in the GC-safety tests.",
+    "Reproduce by running tests/unit/infer_request.test.js repeatedly with --expose-gc. Capture a core dump or run under ASan/valgrind to get a native backtrace; the current log has none.",
+    "Review how ov.Tensor/TypedArray buffers are kept alive across inferAsync() in src/bindings/js/node/src/infer_request.cpp and src/bindings/js/node/include/infer_request.hpp (Napi::Reference / ObjectWrap finalizers versus GC).",
+    "Track this as one pattern (80c0a2730b318e56) with the earlier GC-safety patterns rather than as a PR-specific failure until the native lifetime issue is fixed."
+  ],
+  "prevention_strategies": "Make the async infer path keep its input buffers alive until the native call completes, and make the GC-safety tests fail with a native stack trace instead of a bare 'test failed'. Keep JS API test failures out of PRs that do not touch the bindings by re-running them before attributing them to the PR.",
+  "historical_context": "Same suite, earlier PRs: PR #39148 (investigation 2026-11-05-09-41-55-538-41988857090, pattern a59d13e7e8bb25d4, glibc 'malloc_consolidate(): unaligned fastbin chunk detected') and PR #39321 (investigation 2026-11-02-20-08-46-000-41502170440, pattern 64286f1d490ba863, SIGSEGV). Both were classified Code Issue. This run has a different signature (bare file-level 'test failed' with no native message), so it is recorded as its own pattern."
+}

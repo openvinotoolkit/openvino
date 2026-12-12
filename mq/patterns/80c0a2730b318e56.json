@@ -1,0 +1,20 @@
+{
+  "schema_version": "1.0",
+  "signature": "tests unit infer_request test js test failed at file level after gc safety suite|Flaky Test",
+  "signature_hash": "80c0a2730b318e56",
+  "title": "infer_request.test.js GC safety suite fails the OpenVINO JS API test file with a bare 'test failed'",
+  "category": "Flaky Test",
+  "count": 1,
+  "first_seen": "2026-12-12T04:22:21Z",
+  "last_seen": "2026-12-12T04:22:21Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/48926427295"
+  ],
+  "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/40646"
+  ],
+  "recent_timestamps": [
+    "2026-12-12T04:22:21Z"
+  ],
+  "rerun_search_string": null
+}

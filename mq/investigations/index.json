@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 608,
+  "total": 609,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -6585,6 +6585,17 @@
       "category": "Infrastructure",
       "signature_hash": "b78186403f39634d",
       "pr_number": "41033"
+    },
+    {
+      "investigation_id": "2026-12-12-04-22-21-261-48926427295",
+      "run_id": "48926427295",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48926427295",
+      "workflow_name": "Manylinux 2_28",
+      "timestamp": "2026-12-12T04:22:21Z",
+      "title": "infer_request.test.js GC safety suite fails the OpenVINO JS API test file with a bare 'test failed' on a PR that does not touch the JS bindings",
+      "category": "Flaky Test",
+      "signature_hash": "80c0a2730b318e56",
+      "pr_number": "40646"
     }
   ]
 }
