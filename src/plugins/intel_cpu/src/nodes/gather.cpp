@@ -337,7 +337,7 @@ void Gather::createPrimitive() {
         if (jitKernel) {
             jitKernel->create_ker();
 
-            if (!isDynamicNode()) {
+            if (!isDynamicNode() && totalWork > 0) {
                 const uint64_t dataElPerVec = jitKernel->getDataElPerVec();
                 const uint64_t wpt = ((totalWork / dataElPerVec) / m_threads_num + 1) * dataElPerVec;
                 execParamsPerThread.resize(m_threads_num);
@@ -482,6 +482,10 @@ void Gather::execute([[maybe_unused]] const dnnl::stream& strm) {
         const void* srcData = getSrcDataAtPort(GATHER_DATA);
         auto* dstData = getDstDataAtPortAs<uint8_t>(0);
 
+        if (totalWork == 0) {
+            return;
+        }
+
         const uint64_t dataElPerVec = jitKernel->getDataElPerVec();
 
         auto threadBody = [&](const int ithr, [[maybe_unused]] const int nthr) {
@@ -550,6 +554,10 @@ void Gather::executeDynamicImpl([[maybe_unused]] const dnnl::stream& strm) {
         const void* srcIndices = getSrcDataAtPort(GATHER_INDICES);
         const void* srcData = getSrcDataAtPort(GATHER_DATA);
         auto* dstData = getDstDataAtPortAs<uint8_t>(0);
+
+        if (totalWork == 0) {
+            return;
+        }
 
         const uint64_t dataElPerVec = jitKernel->getDataElPerVec();
 
