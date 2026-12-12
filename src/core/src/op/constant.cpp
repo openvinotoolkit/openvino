@@ -200,6 +200,17 @@ std::conditional_t<ET == element::nf4 && !std::is_integral_v<U>, float, fundamen
 Strides calc_byte_strides(const Shape& shape, const element::Type& et) {
     return ov::util::can_compute_byte_strides(et, shape) ? ov::util::get_dense_byte_strides(et, shape) : Strides{};
 }
+
+// The weight sharing descriptor is provided by SharedBuffer, so a raw mapping is wrapped like any file backed buffer.
+std::shared_ptr<ov::util::IMutableBuffer> with_weight_sharing_descriptor(
+    std::shared_ptr<ov::util::IMutableBuffer> data) {
+    if (auto mapped = std::dynamic_pointer_cast<ov::MappedMemory>(data)) {
+        return std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::MappedMemory>>>(mapped->data(),
+                                                                                     mapped->size(),
+                                                                                     mapped);
+    }
+    return data;
+}
 }  // namespace
 
 namespace v0 {
@@ -267,9 +278,9 @@ void Constant::allocate_buffer(bool memset_allocation) {
 
         // AlignedBuffer allocates 1 byte for empty constants, and we set it to zero
         if (memset_allocation || *byte_size == 0) {
-            std::memset(m_data->get_ptr(), init_value, m_data->size());
+            std::memset(m_data->data(), init_value, m_data->size());
         } else {
-            set_unused_bits(m_data->get_ptr());
+            set_unused_bits(m_data->data());
         }
     }
 }
@@ -303,15 +314,15 @@ Constant::Constant(const element::Type& type, const Shape& shape, const void* da
     }
 }
 
-Constant::Constant(const element::Type& type, const Shape& shape, const std::shared_ptr<ov::AlignedBuffer>& data)
+Constant::Constant(const element::Type& type, const Shape& shape, std::shared_ptr<ov::util::IMutableBuffer> data)
     : m_element_type(type),
       m_shape(shape),
       m_byte_strides(calc_byte_strides(m_shape, m_element_type)),
-      m_data(data),
+      m_data(with_weight_sharing_descriptor(std::move(data))),
       m_shape_size{ov::shape_size(m_shape)} {
     const auto constant_size = ov::util::get_memory_size_safe(m_element_type, m_shape);
     OPENVINO_ASSERT(constant_size, "Cannot calculate byte size for type: ", m_element_type, " and shape: ", m_shape);
-    const auto data_size = ((*constant_size > 0) && data) ? data->size() : 0;
+    const auto data_size = ((*constant_size > 0) && m_data) ? m_data->size() : 0;
     OPENVINO_ASSERT(*constant_size == data_size,
                     "The Constant byte size and input data byte size not same: ",
                     *constant_size,
@@ -406,11 +417,11 @@ size_t Constant::get_byte_size() const {
 }
 
 const void* Constant::get_data_ptr() const {
-    return (m_data ? m_data->get_ptr() : nullptr);
+    return (m_data ? m_data->data() : nullptr);
 }
 
 void* Constant::get_data_ptr_nc() {
-    return (m_data ? m_data->get_ptr() : nullptr);
+    return (m_data ? m_data->data() : nullptr);
 }
 
 struct ValuesToString : ov::element::NotSupported<void> {
@@ -575,7 +586,7 @@ bool Constant::visit_attributes(AttributeVisitor& visitor) {
             visitor.on_attribute("value", string_aligned_buffer);
         } else if (auto shared_string_tensor = std::dynamic_pointer_cast<ov::SharedBuffer<ov::Tensor>>(m_data)) {
             auto shared_string_buffer =
-                std::make_shared<ov::SharedStringAlignedBuffer>(shared_string_tensor->get_ptr<char>(),
+                std::make_shared<ov::SharedStringAlignedBuffer>(shared_string_tensor->data_as<char>(),
                                                                 shared_string_tensor->size());
             visitor.on_attribute("value", shared_string_buffer);
         } else {
@@ -585,7 +596,19 @@ bool Constant::visit_attributes(AttributeVisitor& visitor) {
             m_data = string_aligned_buffer;
         }
     } else {
-        visitor.on_attribute("value", m_data);
+        // the attribute adapter works on AlignedBuffer: other buffers are exposed as a view
+        auto buffer = std::dynamic_pointer_cast<ov::AlignedBuffer>(m_data);
+        if (!buffer && m_data) {
+            buffer =
+                std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::util::IMutableBuffer>>>(m_data->data_as<char>(),
+                                                                                              m_data->size(),
+                                                                                              m_data);
+        }
+        const auto visited = buffer;
+        visitor.on_attribute("value", buffer);
+        if (buffer != visited) {
+            m_data = std::move(buffer);
+        }
     }
     update_identical_flags(false, false);
     return true;
@@ -646,7 +669,7 @@ bool Constant::can_constant_fold(const OutputVector& input_values) const {
 }
 
 const Tensor Constant::get_tensor_view() const {
-    return get_data_ptr() ? Tensor{m_element_type, m_shape, m_data->get_ptr(), m_byte_strides} : Tensor{};
+    return get_data_ptr() ? Tensor{m_element_type, m_shape, m_data->data(), m_byte_strides} : Tensor{};
 }
 
 const Strides& Constant::get_strides() const {

@@ -265,8 +265,8 @@ Output<Node> normalize_axis(const NodeContext& context, const Output<Node>& axis
             Output<Node> res = axis_const;
             if (axis_const->get_shape() == Shape({}) && rank.get_partial_shape() == PartialShape({1})) {
                 // Unsqueeze scalar const if rank is 1d
-                auto zero = v0::Constant::create(element::i32, Shape{}, {0});
-                res = std::make_shared<v0::Unsqueeze>(res, zero);
+                auto zero = context.mark_node(v0::Constant::create(element::i32, Shape{}, {0}));
+                res = context.mark_node(std::make_shared<v0::Unsqueeze>(res, zero));
             }
             return res;
         }
@@ -737,7 +737,7 @@ void align_output_types(const NodeContext& context, OutputVector& outputs) {
         if (dtype_any.is<element::Type>()) {
             auto dtype = dtype_any.as<element::Type>();
             if (dtype.is_static() && dtype != outputs[i].get_element_type()) {
-                outputs[i] = std::make_shared<v0::Convert>(outputs[i], dtype);
+                outputs[i] = context.mark_node(std::make_shared<v0::Convert>(outputs[i], dtype));
             }
         }
     }

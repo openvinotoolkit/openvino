@@ -9,7 +9,7 @@
 
 #include <intel_gpu/primitives/vl_sdpa.hpp>
 #include "vl_sdpa_inst.h"
-#include "graph/impls/ocl/kernel_selector_helper.h"
+#include "common_utils/device_queries.hpp"
 #include "intel_gpu/primitives/scaled_dot_product_attention.hpp"
 
 #include "intel_gpu/runtime/engine.hpp"
@@ -942,6 +942,125 @@ TEST(prepare_buffer_fusing, disable_crop_buffer_fusing_with_shift_right_padding)
             ASSERT_EQ(output_ptr[i], expected[i]);
         }
     }
+}
+
+// A crop along axis 0 (the legacy batch axis) that feeds gemm input `crop_input`. gemm_inst::transform_input_layouts()
+// prepends 1s to a gemm input of rank < 4, so batch padding of such a crop lands on the feature or y axis of the gemm.
+// Before the fix the crop was optimized out and, for input 1, its padding was shifted once more, so the gemm read the
+// rows from offset 0. For rank < 4 the crop must be materialized; a rank-4 batch crop may stay an in-place view.
+static void test_in_place_crop_batch_axis_gemm(size_t rank, size_t crop_input, size_t offset, bool expect_optimized) {
+    auto& engine = get_test_engine();
+
+    const size_t rows = 12, crop_rows = 4;  // crop rows [offset, offset + crop_rows) of axis 0
+    // gemm a [..., m, k] x b [..., k, n]. Rank 2: axis 0 is m (input 0) or k (input 1). Rank 3/4: axis 0 is a batch axis.
+    size_t m = 3, k = 8;
+    const size_t n = 16;
+    std::vector<size_t> batch_dims;
+    if (rank == 2) {
+        (crop_input == 0 ? m : k) = crop_rows;
+    } else {
+        batch_dims = rank == 3 ? std::vector<size_t>{crop_rows} : std::vector<size_t>{crop_rows, 2};
+    }
+    auto make_shape = [&](size_t d0, size_t d1) {
+        ov::Shape shape(batch_dims.begin(), batch_dims.end());
+        shape.push_back(d0);
+        shape.push_back(d1);
+        return shape;
+    };
+    const ov::Shape gemm_shapes[2] = {make_shape(m, k), make_shape(k, n)};
+    ov::Shape full_shape = gemm_shapes[crop_input];
+    full_shape[0] = rows;
+    const size_t inner = ov::shape_size(full_shape) / rows;  // elements per row of axis 0
+
+    auto full_layout = layout{ov::PartialShape(full_shape), data_types::f32, format::bfyx};
+    auto other_layout = layout{ov::PartialShape(gemm_shapes[1 - crop_input]), data_types::f32, format::bfyx};
+    auto crop_size = layout{ov::PartialShape(gemm_shapes[crop_input]), data_types::f32, format::bfyx}.get_tensor();
+    auto full_mem = engine.allocate_memory(full_layout);
+    auto other_mem = engine.allocate_memory(other_layout);
+
+    std::vector<float> full_data(full_layout.count()), other_data(other_layout.count());
+    for (size_t i = 0; i < full_data.size(); i++)
+        full_data[i] = static_cast<float>(i / inner) + 0.01f * static_cast<float>(i % inner);  // row + position / 100
+    for (size_t i = 0; i < other_data.size(); i++)
+        other_data[i] = static_cast<float>(i % 5) - 2.f;
+    set_values(full_mem, full_data);
+    set_values(other_mem, other_data);
+
+    std::vector<input_info> gemm_inputs = {input_info("other"), input_info("other")};
+    gemm_inputs[crop_input] = input_info("crop");
+    topology topology(input_layout("full", full_layout),
+                      input_layout("other", other_layout),
+                      activation("act", input_info("full"), activation_func::relu),
+                      crop("crop", input_info("act"), crop_size, tensor(static_cast<int32_t>(offset), 0, 0, 0)),
+                      gemm("gemm", gemm_inputs, data_types::f32, false, false, 1.0f, 0.0f, rank, rank),
+                      reorder("output", input_info("gemm"), format::bfyx, data_types::f32));
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    network network(engine, topology, config);
+    network.set_input_data("full", full_mem);
+    network.set_input_data("other", other_mem);
+    auto outputs = network.execute();
+
+    // Reference: the gemm input from the crop is rows [offset, offset + crop_rows) of axis 0 after ReLU.
+    std::vector<float> cropped(full_data.begin() + offset * inner, full_data.begin() + (offset + crop_rows) * inner);
+    for (auto& v : cropped)
+        v = std::max(v, 0.f);
+    const auto& a = crop_input == 0 ? cropped : other_data;
+    const auto& b = crop_input == 0 ? other_data : cropped;
+    const size_t batches = ov::shape_size(batch_dims);
+
+    auto output = outputs.at("output").get_memory();
+    cldnn::mem_lock<float> output_ptr(output, get_test_stream());
+    ASSERT_EQ(output_ptr.size(), batches * m * n);
+    for (size_t bi = 0; bi < batches; bi++) {
+        for (size_t i = 0; i < m; i++) {
+            for (size_t j = 0; j < n; j++) {
+                float expected = 0.f;
+                for (size_t t = 0; t < k; t++)
+                    expected += a[(bi * m + i) * k + t] * b[(bi * k + t) * n + j];
+                ASSERT_NEAR(output_ptr[(bi * m + i) * n + j], expected, 1e-4f * std::max(1.f, std::abs(expected))) << "b=" << bi << " i=" << i << " j=" << j;
+            }
+        }
+    }
+
+    auto crop_inst = network.get_primitive("crop");
+    ASSERT_EQ(crop_inst->can_be_optimized(), expect_optimized);
+    if (expect_optimized) {
+        // The view keeps the padding on its own batch axis and shares the producer buffer.
+        const auto& pad = crop_inst->get_output_layout().data_padding;
+        ASSERT_EQ(pad._lower_size[0], static_cast<ov::Dimension::value_type>(offset));
+        ASSERT_EQ(pad._upper_size[0], static_cast<ov::Dimension::value_type>(rows - offset - crop_rows));
+        ASSERT_TRUE(engine.is_the_same_buffer(crop_inst->output_memory(), network.get_primitive("act")->output_memory()));
+    }
+}
+
+// Offsets 0, 4 and 8 of 12 rows: upper padding only, both, lower padding only.
+TEST(prepare_buffer_fusing, in_place_crop_batch_axis_rank2_gemm_input1) {
+    for (size_t offset : {size_t{0}, size_t{4}, size_t{8}}) {
+        SCOPED_TRACE(offset);
+        test_in_place_crop_batch_axis_gemm(2, 1, offset, false);
+    }
+}
+
+TEST(prepare_buffer_fusing, in_place_crop_batch_axis_rank3_gemm_input1) {
+    for (size_t offset : {size_t{0}, size_t{4}, size_t{8}}) {
+        SCOPED_TRACE(offset);
+        test_in_place_crop_batch_axis_gemm(3, 1, offset, false);
+    }
+}
+
+TEST(prepare_buffer_fusing, in_place_crop_batch_axis_rank2_gemm_input0) {
+    test_in_place_crop_batch_axis_gemm(2, 0, 4, false);
+}
+
+TEST(prepare_buffer_fusing, in_place_crop_batch_axis_rank3_gemm_input0) {
+    test_in_place_crop_batch_axis_gemm(3, 0, 4, false);
+}
+
+// In the gemm 4D view the batch padding of a rank-4 input stays on batch, so the crop stays an in-place view.
+TEST(prepare_buffer_fusing, in_place_crop_batch_axis_rank4_gemm_input1_stays_optimized) {
+    test_in_place_crop_batch_axis_gemm(4, 1, 4, true);
 }
 
 TEST(prepare_buffer_fusing, in_place_crop_dynamic) {

@@ -4,6 +4,8 @@
 
 set(TARGET_NAME "ov_npu_unit_tests")
 
+include(sources.cmake)
+
 set(MANDATORY_UNIT_TESTS_LIBS
         "openvino::commonTestUtils"
         "openvino::gmock"
@@ -15,6 +17,7 @@ set(MANDATORY_UNIT_TESTS_LIBS
         "openvino::npu_logger_utils"
         "openvino_npu_common"
         "openvino::npu_ops"
+        "openvino::npu_transformations"
         "openvino_npu_vm_utils"
         "openvino_npu_compiler_adapter"
         "openvino::intel_npu_bytecode_utils"
@@ -24,10 +27,7 @@ set(MANDATORY_UNIT_TESTS_LIBS
 
 ov_add_test_target(
         NAME ${TARGET_NAME}
-        ROOT ${CMAKE_CURRENT_SOURCE_DIR}
-        ADDITIONAL_SOURCE_DIRS
-            ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/npuw/partitioning
-            ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/backend/src
+        SOURCES ${OV_NPU_UNIT_TEST_SOURCES}
         DEPENDENCIES
             openvino::runtime
         INCLUDES
@@ -127,6 +127,8 @@ ov_add_test_target(
             ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/npuw/npuw_transformations/cut_lm_head.cpp
             ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/npuw/npuw_transformations/drop_zp_subtract.cpp
             ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/npuw/npuw_transformations/fold_scalar_dq.cpp
+            ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/npuw/npuw_transformations/restore_u2_gather_dequant.cpp
+            ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/npuw/npuw_transformations/strip_noop_gather_ids_reshape.cpp
             ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/npuw/npuw_transformations/untangle_dq_scale.cpp
             ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/npuw/npuw_transformations/lora_stateful_to_stateless.cpp
             ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/npuw/npuw_transformations/mask_linear_attention_padding.cpp
@@ -151,6 +153,8 @@ ov_add_test_target(
             ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/npuw/pipelines/kokoro/kokoro_model_transforms.cpp
             ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/npuw/pipelines/kokoro/kokoro_split.cpp
             ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/npuw/pipelines/kokoro/kokoro_utils.cpp
+            # vision merger pipeline
+            ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/npuw/pipelines/vision_merger/vision_merger_compiled_model.cpp
             # model builder (test utility)
             ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/tests/functional/behavior/npuw/test_engine/models/model_builder.cpp
             ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/tests/functional/behavior/npuw/test_engine/models/model_builder_attention.cpp
@@ -164,6 +168,7 @@ ov_add_test_target(
             ${MANDATORY_UNIT_TESTS_LIBS}
         LABELS
             NPUW
+        CHECK_SOURCES_LISTED
 )
 
 if(ENABLE_AVX2)
@@ -180,10 +185,9 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
 endif()
 
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 15)
-    # GCC 15 emits a false-positive -Wstringop-overflow for the bounds-checked raw buffer
-    # patch helpers in npuw/serialization.cpp (deliberately crafted malformed-blob tests).
-    # See src/core/tests/CMakeLists.txt for the same GCC 15 regression hit elsewhere.
-    target_compile_options(${TARGET_NAME} PRIVATE -Wno-stringop-overflow)
+    # GCC 15 false positive in the crafted malformed-blob helpers (npuw/serialization.cpp)
+    target_compile_options(${TARGET_NAME} PRIVATE -Wno-stringop-overflow -Wno-stringop-overread)
+    target_link_options(${TARGET_NAME} PRIVATE -Wno-stringop-overflow -Wno-stringop-overread)
 endif()
 
 install(TARGETS ${TARGET_NAME}
@@ -209,6 +213,7 @@ target_sources(${TARGET_NAME} PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/npu/mem_ref_type_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/npu/zero_extension_query_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/npu/zero_utils_strides_test.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/npu/command_queue_desc_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/npuw/llm_compiled_model_graph_options_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/npuw/llm_compiled_model_set_property_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/npuw/llm_4d_float_attention_mask_test.cpp
@@ -237,6 +242,7 @@ target_sources(${TARGET_NAME} PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/npuw/resolve_dynamic_quant_storage_types_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/npuw/orc.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/npuw/compiled_model_orc_import_validation_test.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/npuw/import_routing_blob_validation_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/npuw/convert_sparse_attention_to_dense_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/npuw/sdpa_pattern_nodes_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/npuw/sdpa_pattern_matcher_test.cpp
@@ -261,14 +267,17 @@ target_sources(${TARGET_NAME} PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/npuw/pipeline_passes/stateful_to_stateless_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/npuw/pipeline_passes/optimize_lincache_layout_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/npuw/pyramid_attention_test.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/npuw/vision_merger_compiled_model_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/npuw/sdpa_pattern_matcher_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/npuw/host_flash_attention_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/npuw/moe_k_tag_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/npuw/moe_executor_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/npuw/moe_infer_utils_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/npuw/make_tensor_slice_bounds_test.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/npuw/lp_strided_kv_copy_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/npuw/moe_topology_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/npuw/untangle_weight_converts_test.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/transformations/shared_weights_utils_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/npuw/weights_bank_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/vm/buffer.cpp
 )
