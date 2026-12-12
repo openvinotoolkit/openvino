@@ -4179,4 +4179,93 @@ TEST(constant_folding, loop_with_node_which_has_no_evaluate) {
     EXPECT_NO_THROW(pass::ConstantFolding().run_on_model(model));
     EXPECT_EQ(count_ops_of_type<op::v5::Loop>(model), 1);
 }
+
+namespace {
+// Test-only op with a data input and an input that is an empty Constant of dynamic type, as an absent
+// optional input. Its evaluate either cannot handle the empty input and returns false, or it can and
+// copies the data input to the output.
+class OpWithDynamicTypeInput : public ov::op::Op {
+public:
+    OPENVINO_OP("OpWithDynamicTypeInput", "test");
+
+    OpWithDynamicTypeInput() = default;
+
+    OpWithDynamicTypeInput(const Output<Node>& data, const Output<Node>& optional, bool can_evaluate)
+        : Op({data, optional}),
+          m_can_evaluate(can_evaluate) {
+        constructor_validate_and_infer_types();
+    }
+
+    void validate_and_infer_types() override {
+        set_output_type(0, get_input_element_type(0), get_input_partial_shape(0));
+    }
+
+    std::shared_ptr<Node> clone_with_new_inputs(const OutputVector& new_args) const override {
+        check_new_args_count(this, new_args);
+        return std::make_shared<OpWithDynamicTypeInput>(new_args.at(0), new_args.at(1), m_can_evaluate);
+    }
+
+    bool has_evaluate() const override {
+        return true;
+    }
+
+    bool evaluate(TensorVector& outputs, const TensorVector& inputs) const override {
+        // The dynamic type input must arrive as an empty tensor.
+        if (!m_can_evaluate || inputs[1]) {
+            return false;
+        }
+        inputs[0].copy_to(outputs[0]);
+        return true;
+    }
+
+private:
+    bool m_can_evaluate = false;
+};
+
+std::shared_ptr<op::v0::Constant> make_dynamic_type_constant(const Shape& shape = Shape{0}) {
+    return std::make_shared<op::v0::Constant>(element::dynamic, shape);
+}
+
+class ConstantFoldingDynamicTypeInputTest : public TransformationTestsF {
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        manager.register_pass<pass::ConstantFolding>();
+    }
+};
+}  // namespace
+
+TEST_F(ConstantFoldingDynamicTypeInputTest, ConstantFoldingNodeWithDynamicTypeConstantInputNotEvaluated) {
+    // The op cannot handle the empty input and returns false, so folding must not throw and the
+    // model must stay unchanged.
+    {
+        auto data = op::v0::Constant::create(element::i32, Shape{2, 2}, {1, 2, 3, 4});
+        auto node = std::make_shared<OpWithDynamicTypeInput>(data, make_dynamic_type_constant(), false);
+        model = std::make_shared<Model>(node->outputs(), ParameterVector{});
+    }
+}
+
+TEST_F(ConstantFoldingDynamicTypeInputTest, ConstantFoldingNodeWithDynamicTypeConstantInputEvaluated) {
+    // The op can handle the empty input, so it is folded to a constant with its result.
+    {
+        auto data = op::v0::Constant::create(element::i32, Shape{2, 2}, {1, 2, 3, 4});
+        auto node = std::make_shared<OpWithDynamicTypeInput>(data, make_dynamic_type_constant(), true);
+        model = std::make_shared<Model>(node->outputs(), ParameterVector{});
+    }
+    {
+        auto folded = op::v0::Constant::create(element::i32, Shape{2, 2}, {1, 2, 3, 4});
+        model_ref = std::make_shared<Model>(folded->outputs(), ParameterVector{});
+    }
+    comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
+}
+
+TEST_F(ConstantFoldingDynamicTypeInputTest, ConstantFoldingNodeWithNonEmptyDynamicTypeConstantInput) {
+    // A nonempty Constant of dynamic type is not an absent input, and an empty tensor cannot carry its data,
+    // so the node is not folded even though its evaluate could handle an empty input.
+    {
+        auto data = op::v0::Constant::create(element::i32, Shape{2, 2}, {1, 2, 3, 4});
+        auto node = std::make_shared<OpWithDynamicTypeInput>(data, make_dynamic_type_constant(Shape{2}), true);
+        model = std::make_shared<Model>(node->outputs(), ParameterVector{});
+    }
+}
 }  // namespace ov::test
