@@ -22,7 +22,7 @@
 
 namespace ov::intel_cpu {
 
-static void formatNodeName(std::string& name) {
+void formatNodeName(std::string& name) {
     std::replace(name.begin(), name.end(), '\\', '_');
     std::replace(name.begin(), name.end(), '/', '_');
     std::replace(name.begin(), name.end(), ' ', '_');

@@ -91,11 +91,6 @@ public:
         return m_context;
     }
 
-    // Helper function to return the model name for ITT tracing
-    std::string_view get_model_name() const {
-        return m_model_name;
-    }
-
     const std::vector<std::shared_ptr<Graph>>& get_graphs() const;
     std::shared_ptr<Graph> get_graph(size_t n) const;
 
@@ -110,7 +105,6 @@ private:
     RemoteContextImpl::Ptr m_context;
     ExecutionConfig m_config;
     std::shared_ptr<ov::threading::ITaskExecutor> m_wait_executor;
-    std::string m_model_name;
     std::vector<ov::Output<const ov::Node>> m_inputs;
     std::vector<ov::Output<const ov::Node>> m_outputs;
     // Must outlive m_graphs, whose host-USM buffers can reference this storage.

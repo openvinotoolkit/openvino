@@ -10,6 +10,7 @@
 #include <oneapi/dnnl/dnnl_common.hpp>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -107,6 +108,15 @@ public:
 
     std::string GetName() const {
         return _name;
+    }
+
+    void SetName(std::string_view name) {
+        _name = name;
+    }
+
+    // Friendly name plus the unique model name, so models sharing a friendly name stay distinguishable.
+    std::string GetFullName() const {
+        return _unique_name.empty() || _unique_name == _name ? _name : _name + "_" + _unique_name;
     }
 
     [[nodiscard]] std::optional<size_t> getPagedAttentionBlockSize() const;
@@ -311,6 +321,7 @@ protected:
     std::vector<EdgePtr> graphEdges;
 
     std::string _name;
+    std::string _unique_name;
 
     bool graphHasDynamicInput = false;
 

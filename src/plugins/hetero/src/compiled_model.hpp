@@ -70,7 +70,6 @@ private:
     ov::AnyMap get_load_config(const std::string& device) const;
 
     Configuration m_cfg;
-    std::string m_name;
     const bool m_loaded_from_cache;
     std::vector<ov::Output<const ov::Node>> m_compiled_inputs;
     std::vector<ov::Output<const ov::Node>> m_compiled_outputs;

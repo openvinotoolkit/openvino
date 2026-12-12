@@ -10,6 +10,9 @@
 
 namespace ov::intel_cpu {
 
+// Makes a name usable inside a file name: path separators, spaces and ':' are replaced.
+void formatNodeName(std::string& name);
+
 void dumpInputBlobs(const NodePtr& node, const DebugCapsConfig& config, int count = -1);
 void dumpOutputBlobs(const NodePtr& node, const DebugCapsConfig& config, int count = -1);
 

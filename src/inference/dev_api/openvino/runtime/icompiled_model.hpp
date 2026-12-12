@@ -11,6 +11,8 @@
 
 #include <memory>
 #include <ostream>
+#include <string>
+#include <string_view>
 #include <vector>
 
 #include "openvino/core/node_output.hpp"
@@ -135,6 +137,13 @@ public:
     ov::SoPtr<ov::IRemoteContext> get_context() const;
 
     /**
+     * @brief Returns the model name
+     *
+     * @return Model name
+     */
+    std::string_view get_model_name() const;
+
+    /**
      * @brief Release intermediate memory
      *
      */
@@ -148,6 +157,7 @@ private:
     std::vector<ov::Output<const ov::Node>> m_outputs;
     ov::SoPtr<IRemoteContext> m_context;
     std::shared_ptr<const void> m_weight_context;
+    std::string m_model_name;
 
     std::shared_ptr<ov::threading::ITaskExecutor> m_task_executor = nullptr;      //!< Holds a task executor
     std::shared_ptr<ov::threading::ITaskExecutor> m_callback_executor = nullptr;  //!< Holds a callback executor
@@ -155,6 +165,13 @@ private:
     friend ov::CoreImpl;
 
 protected:
+    /**
+     * @brief Sets the model name
+     *
+     * @param name New model name
+     */
+    virtual void set_model_name(std::string_view name);
+
     /**
      * @brief Method creates infer request implementation
      *

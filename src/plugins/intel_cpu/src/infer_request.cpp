@@ -65,7 +65,11 @@ SyncInferRequest::SyncInferRequest(CompiledModelHolder compiled_model)
 }
 
 void SyncInferRequest::create_infer_request() {
-    m_profiling_task = openvino::itt::handle("SyncInferenceCPU::infer::" + m_compiled_model.name());
+    // Friendly name is the model ID; the unique name tells apart models sharing it.
+    const auto model_id = m_compiled_model.model_name();
+    m_profiling_task =
+        openvino::itt::handle("SyncInferenceCPU::infer::" + model_id +
+                              (model_id == m_compiled_model.name() ? "" : "::" + m_compiled_model.name()));
 
     // Alocate memory for each tensor if static shape
     for (const auto& it : m_input_ports_map) {

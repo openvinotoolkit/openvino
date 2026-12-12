@@ -233,6 +233,17 @@ CompiledModel::GraphGuard::Lock CompiledModel::get_graph() const {
     return graphLock;
 }
 
+void CompiledModel::set_model_name(std::string_view name) {
+    ov::ICompiledModel::set_model_name(name);
+    for (auto& graph : m_graphs) {
+        std::lock_guard<std::mutex> lock(graph._mutex);
+        graph.SetName(name);
+    }
+    for (const auto& sub_model : m_sub_compiled_models) {
+        sub_model->set_model_name(name);
+    }
+}
+
 std::shared_ptr<ov::ISyncInferRequest> CompiledModel::create_sync_infer_request() const {
     return std::make_shared<SyncInferRequest>(
         CompiledModelHolder(std::static_pointer_cast<const CompiledModel>(shared_from_this())));
@@ -321,8 +332,7 @@ ov::Any CompiledModel::get_property(const std::string& name) const {
     }
 
     if (name == ov::model_name) {
-        std::string modelName = graph.GetName();
-        return decltype(ov::model_name)::value_type(modelName);
+        return decltype(ov::model_name)::value_type(std::string(get_model_name()));
     }
     if (name == ov::optimal_number_of_infer_requests) {
         const auto streams = config.streamExecutorConfig.get_streams();
