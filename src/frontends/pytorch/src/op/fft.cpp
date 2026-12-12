@@ -4,6 +4,7 @@
 
 #include "openvino/frontend/complex_type_mark.hpp"
 #include "openvino/frontend/pytorch/node_context.hpp"
+#include "openvino/op/convert_promote_types.hpp"
 #include "openvino/op/dft.hpp"
 #include "openvino/op/divide.hpp"
 #include "openvino/op/equal.hpp"
@@ -15,6 +16,7 @@
 #include "openvino/op/rdft.hpp"
 #include "openvino/op/reduce_prod.hpp"
 #include "openvino/op/reshape.hpp"
+#include "openvino/op/scatter_elements_update.hpp"
 #include "openvino/op/scatter_update.hpp"
 #include "openvino/op/select.hpp"
 #include "openvino/op/shape_of.hpp"
@@ -186,6 +188,46 @@ OutputVector translate_fft_base(const NodeContext& context,
     return {normalized};
 }
 }  // namespace
+
+OutputVector translate_fft_c2r(const NodeContext& context) {
+    num_inputs_check(context, 4, 4, true);
+    const auto complex_type_mark = as_type_ptr<ComplexTypeMark>(context.get_input(0).get_node_shared_ptr());
+    PYTORCH_OP_CONVERSION_CHECK(complex_type_mark, "aten::_fft_c2r expects a complex input.");
+    const auto data = complex_type_mark->get_data();
+
+    // PyTorch fft_norm_mode: none (0), by_root_n (1), by_n (2).
+    const auto normalization = context.const_input<int64_t>(2);
+    PYTORCH_OP_CONVERSION_CHECK(0 <= normalization && normalization <= 2,
+                                "Unsupported aten::_fft_c2r normalization mode: ",
+                                normalization);
+
+    const auto axes = get_input_concat_if_list(context, 1);
+    const auto one = context.mark_node(v0::Constant::create(element::i32, Shape{1}, {1}));
+    const auto last_dim_size = context.mark_node(std::make_shared<v0::Convert>(context.get_input(3), element::i64));
+    Output<Node> signal_size = context.mark_node(std::make_shared<v1::Reshape>(last_dim_size, one, false));
+    const auto zero = context.mark_node(v0::Constant::create(element::i32, Shape{}, {0}));
+    if (axes.get_partial_shape() != PartialShape{1}) {
+        // Pass the actual input sizes for earlier axes because the CPU plugin does not resolve -1.
+        const auto input_shape = get_complex_shape(context, data, element::i64);
+        const auto input_sizes = context.mark_node(std::make_shared<v8::Gather>(input_shape, axes, zero));
+        const auto last_index = context.mark_node(v0::Constant::create(element::i32, Shape{1}, {-1}));
+        signal_size =
+            context.mark_node(std::make_shared<v12::ScatterElementsUpdate>(input_sizes, last_index, signal_size, zero));
+    }
+
+    if (normalization == 2) {
+        return {context.mark_node(std::make_shared<v9::IRDFT>(data, axes, signal_size))};
+    }
+
+    // Keep the normalized transform and its scale in at least f32 until they are multiplied.
+    const auto zero_f32 = context.mark_node(v0::Constant::create(element::f32, Shape{}, {0}));
+    const auto promoted = context.mark_node(std::make_shared<v14::ConvertPromoteTypes>(data, zero_f32))->output(0);
+    const auto irdft = context.mark_node(std::make_shared<v9::IRDFT>(promoted, axes, signal_size));
+    const auto output_shape = context.mark_node(std::make_shared<v3::ShapeOf>(irdft, element::i64));
+    const auto output_sizes = context.mark_node(std::make_shared<v8::Gather>(output_shape, axes, zero));
+    const auto normalized = normalize(context, irdft, output_sizes, normalization == 0 ? "forward" : "ortho", true);
+    return {context.mark_node(std::make_shared<v1::ConvertLike>(normalized, data))};
+}
 
 OutputVector translate_fft_fft(const NodeContext& context) {
     return translate_fft_base<v7::DFT>(context, 1, true, true);
