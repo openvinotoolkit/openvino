@@ -186,7 +186,7 @@ OpenVINO provides support for operations of Default Opset (empty in table below)
 |                        |SoftmaxCrossEntropyLoss                                 |13, 12                  |13, 12                          |                                |
 |                        |Softplus                                                |1                       |22, 1                           |                                |
 |                        |Softsign                                                |1                       |22, 1                           |                                |
-|                        |SpaceToDepth                                            |1                       |13, 1                           |                                |
+|                        |SpaceToDepth                                            |1                       |28, 13, 1                       |                                |
 |                        |Split                                                   |18, 13, 1               |18, 13, 11, 2, 1                |                                |
 |                        |SplitToSequence                                         |11                      |11                              |                                |
 |                        |Sqrt                                                    |1                       |13, 6, 1                        |                                |

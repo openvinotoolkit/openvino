@@ -255,7 +255,7 @@ Neural Network Compression Framework
 
 * Updated torch to 2.14.0.
 
-* Updated onnx to 1.23.0.
+* Updated onnx to 1.23.2.
 
 * Removed the deprecated nncf.common.utils.logger module.
 
