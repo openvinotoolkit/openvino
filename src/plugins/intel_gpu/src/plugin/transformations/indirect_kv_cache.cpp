@@ -172,6 +172,12 @@ IndirectSDPAOpt::IndirectSDPAOpt() {
         if (transformation_callback(m.get_match_root())) {
             return false;
         }
+        auto sdpa = ov::as_type_ptr<op::SDPA>(m.get_match_root());
+        // IndirectSDPA does not preserve lower-right causal alignment or sliding-window size.
+        if (!sdpa || (sdpa->get_causal() && sdpa->get_causal_mask_alignment() == op::SDPA::CausalMaskAlignment::LOWER_RIGHT) ||
+            sdpa->get_sliding_window_size() > 0) {
+            return false;
+        }
         const auto& pattern_map = m.get_pattern_value_map();
 
         auto kv_cache_node_0 = ov::as_type_ptr<ov::intel_gpu::op::KVCache>(pattern_map.at(kv_cache_0).get_node_shared_ptr());
@@ -199,7 +205,6 @@ IndirectSDPAOpt::IndirectSDPAOpt() {
         replace_node_unsafe(kv_cache_node_0, indirect_kv_cache_0);
         replace_node_unsafe(kv_cache_node_1, indirect_kv_cache_1);
 
-        auto sdpa = ov::as_type_ptr<op::SDPA>(m.get_match_root());
         auto order_in0 = sdpa->get_input0_transpose_order();
         auto order_in1 = sdpa->get_input1_transpose_order();
         auto order_in2 = sdpa->get_input2_transpose_order();

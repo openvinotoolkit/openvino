@@ -11,6 +11,8 @@
 
 #include "sdpa_opt.hpp"
 
+#include <algorithm>
+
 #include "../primitive_ocl_base.hpp"
 #include "../utils/kernel_generator.hpp"
 #include "common_utils/jitter.hpp"
@@ -44,6 +46,10 @@ bool single_token_supports_query_rows(const RuntimeParams& params) {
            !params.typed_desc<scaled_dot_product_attention>()->has_sink_input &&
            get_partitions_num(params, SDPAStage::SINGLE_TOKEN) <= get_max_partitions_num() &&
            SDPABase::get_effective_v_head_size(params) <= SDPABase::get_effective_k_head_size(params);
+}
+
+bool single_token_partitions_overflow(const RuntimeParams& params) {
+    return !params.is_dynamic() && get_partitions_num(params, SDPAStage::SINGLE_TOKEN) > get_max_partitions_num();
 }
 
 bool use_multi_token_stage(const RuntimeParams& params) {
@@ -185,24 +191,28 @@ public:
         // sdpa_ocl on every arch, and so does a decode the opt stages do not take (opt_stages_take_head()), or one with a
         // transposed V they cannot read (only the single-token stage reads it, and not at a head that is not a multiple of
         // 16), which skips the ARL-H rule below too.
-        const bool tv_needs_ocl_single_token = SDPABase::has_transposed_v(params) && (!SDPABase::opt_single_token_reads_transposed_v(params) ||
-                                                                                      !opt_stages_take_head(params) || unaligned_kv_head(params));
+        const bool tv_needs_ocl_single_token =
+            SDPABase::has_transposed_v(params) && (!SDPABase::opt_single_token_reads_transposed_v(params) || !opt_stages_take_head(params) ||
+                                                   unaligned_kv_head(params) || single_token_partitions_overflow(params));
         // Per-channel compressed KV likewise: the opt stages read one scale per token, but for the single-token stage on
-        // xe_hpg (KV_COMP_PER_CHANNEL), at the heads it takes.
-        const bool pc_needs_ocl_single_token = SDPABase::has_per_channel_compressed_kv(params) && (!SDPABase::opt_single_token_reads_per_channel(params) ||
-                                                                                                   !opt_stages_take_head(params) || unaligned_kv_head(params));
+        // xe_hpg (KV_COMP_PER_CHANNEL), at the heads it takes and within MAX_PARTITIONS_NUM partitions.
+        const bool pc_needs_ocl_single_token =
+            SDPABase::has_per_channel_compressed_kv(params) && (!SDPABase::opt_single_token_reads_per_channel(params) || !opt_stages_take_head(params) ||
+                                                                unaligned_kv_head(params) || single_token_partitions_overflow(params));
         const bool needs_ocl_single_token = tv_needs_ocl_single_token || pc_needs_ocl_single_token;
         const bool ocl_single_token_ok = params.get_device_info().arch != gpu_arch::xe_hpg || !opt_stages_take_head(params) || needs_ocl_single_token;
 #endif
         GPU_DEBUG_TRACE_DETAIL << "create stages for dynamic = " << params.is_dynamic() << ", sdpa_ocl lane = " << ocl_lane << "\n";
         if (params.is_dynamic()) {
             GPU_DEBUG_TRACE_DETAIL << "add stages for dynamic ...\n";
-            add_stage(regular_single_token, params);
-            add_stage(indirect_single_token, params);
+            if (!unaligned_kv_head(params)) {
+                add_stage(regular_single_token, params);
+                add_stage(indirect_single_token, params);
+                add_stage(regular_finalization, params);
+                add_stage(indirect_finalization, params);
+            }
             add_stage(regular_multi_tokens, params);
             add_stage(indirect_multi_tokens, params);
-            add_stage(regular_finalization, params);
-            add_stage(indirect_finalization, params);
 #ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
             if (dpas_supported()) {
                 GPU_DEBUG_TRACE_DETAIL << "add stage for sdpa_ocl dynamic ...\n";
@@ -256,12 +266,19 @@ public:
                 if (use_sdpa_ocl) {
                     add_stage(ocl_single_token, params);
                 }
+                if (SDPABase::has_per_channel_compressed_kv(params) && single_token_partitions_overflow(params) && !has_stage(ocl_single_token) &&
+                    dpas_supported()) {
+                    add_stage(ocl_multi_tokens, params);
+                }
 #endif
-                if (unaligned_kv_head(params) && !has_stage(ocl_single_token)) {
-                    // Unaligned decode on the sdpa_ocl lane whose sdpa_ocl stage was refused or could not be added:
-                    // execute() runs regular_multi_tokens, the only opt kernel that handles unaligned heads.
-                    GPU_DEBUG_TRACE_DETAIL << "no sdpa_ocl single-token stage for unaligned head size, add regular_multi_tokens \n";
-                    add_stage(regular_multi_tokens, params);
+                const bool int4_kv = SDPABase::is_int4_kv_cache(params);
+                const bool ocl_single_usable = has_stage(ocl_single_token) && !is_indirect && !int4_kv;
+                const bool overflow_to_multi = SDPAOpt::opt_single_token_overflow_uses_multi_token(params);
+                if ((unaligned_kv_head(params) || overflow_to_multi) && !ocl_single_usable) {
+                    // Unaligned decode or supported >MAX_PARTITIONS_NUM decode without an sdpa_ocl single-token stage:
+                    // execute() runs multi_tokens, which handles unaligned heads and streams arbitrary key lengths.
+                    GPU_DEBUG_TRACE_DETAIL << "no usable sdpa_ocl single-token stage for unaligned head or partition overflow, add multi_tokens \n";
+                    add_stage(is_indirect ? indirect_multi_tokens : regular_multi_tokens, params);
                 } else {
                     add_stage(is_indirect ? indirect_single_token : regular_single_token, params);
                     if (get_partitions_num(params, SDPAStage::SINGLE_TOKEN) > 1) {
@@ -294,16 +311,20 @@ public:
         // output. A plain int4 cache otherwise stays on the opt kernels (sdpa_ocl unpacks the nibbles of the per-channel one only).
         const bool per_channel_kv = SDPABase::has_per_channel_compressed_kv(new_params);
         if (per_channel_kv) {
-            const bool opt_decode =
-                !multi_token_rows && !has_stage(ocl_single_token) && SDPABase::opt_single_token_reads_per_channel(new_params) && !unaligned_kv_head(new_params);
+            const bool overflow = single_token_partitions_overflow(new_params);
+            const bool opt_decode = !multi_token_rows && !overflow && !has_stage(ocl_single_token) &&
+                                    SDPABase::opt_single_token_reads_per_channel(new_params) && !unaligned_kv_head(new_params);
             if (!opt_decode) {
-                OPENVINO_ASSERT(!is_indirect && has_stage(multi_token_rows ? ocl_multi_tokens : ocl_single_token),
-                                "[GPU] SDPA with per-channel compressed KV needs the sdpa_ocl ",
-                                multi_token_rows ? "multi-token" : "single-token",
+                // Overflowing single-token per-channel decode (e.g. dynamic xe_hpg >32768 keys where only
+                // ocl_multi_tokens is staged) must dispatch to an sdpa_ocl per-channel stage, never regular_multi_tokens.
+                auto& ocl_stage = (multi_token_rows || !has_stage(ocl_single_token)) ? ocl_multi_tokens : ocl_single_token;
+                OPENVINO_ASSERT(!is_indirect && has_stage(ocl_stage),
+                                "[GPU] SDPA with per-channel compressed KV needs an sdpa_ocl ",
+                                (&ocl_stage == &ocl_multi_tokens) ? "multi-token" : "single-token",
                                 " stage (indirect = ",
                                 is_indirect,
                                 ")");
-                return execute_stage(events, instance, multi_token_rows ? ocl_multi_tokens : ocl_single_token);
+                return execute_stage(events, instance, ocl_stage);
             }
             OPENVINO_ASSERT(!is_indirect, "[GPU] SDPA with per-channel compressed KV has no beam-table reader");
         }
@@ -311,9 +332,10 @@ public:
         // strided V (V_HEAD_STRIDED), but for the single-token stage on xe_hpg (V_TRANSPOSED_READ, no beam table), which the
         // ctor leaves its one-query steps to where it takes the head; those go on to the opt single-token path below.
         if (SDPABase::has_transposed_v(new_params)) {
-            const bool opt_decode = !multi_token_rows && !has_stage(ocl_single_token) && SDPABase::opt_single_token_reads_transposed_v(new_params) &&
-                                    !unaligned_kv_head(new_params);
-            auto& ocl_stage = multi_token_rows ? ocl_multi_tokens : ocl_single_token;
+            const bool overflow = single_token_partitions_overflow(new_params);
+            const bool opt_decode = !multi_token_rows && !overflow && !has_stage(ocl_single_token) &&
+                                    SDPABase::opt_single_token_reads_transposed_v(new_params) && !unaligned_kv_head(new_params);
+            auto& ocl_stage = (multi_token_rows || !has_stage(ocl_single_token)) ? ocl_multi_tokens : ocl_single_token;
             if (!opt_decode && !is_indirect && has_stage(ocl_stage)) {
                 return execute_stage(events, instance, ocl_stage);
             }
@@ -328,15 +350,21 @@ public:
         // So far this case was observed only from the non-lm models such as vision embedding model.
         // If we need to optimize unaligned head size SDPA for 2nd+ token phase of LM model,
         // we'll need to fix single_token kernel to support unaligned head size.
-        // The sdpa_ocl single-token kernel does support unaligned head sizes (head < d / value < dv /
-        // DKS_ACTIVE guards). When it is staged (sdpa_ocl lane, non-indirect decode) it is used instead;
-        // when it is not, the ctor stages regular_multi_tokens for a static non-indirect unaligned decode.
-        if (multi_token_rows || (unaligned_kv_head(new_params) && (is_indirect || !has_stage(ocl_single_token)))) {
+        // The sdpa_ocl single-token kernel handles unaligned head sizes and arbitrary key lengths without key
+        // partitioning. When it is not usable, route unaligned heads and multi-token-compatible partition-overflowing
+        // (>128 partitions) single-token requests to multi_tokens so the 128-slot finalization buffer cannot overflow.
+        const bool opt_single_token_blocked = unaligned_kv_head(new_params) || SDPAOpt::opt_single_token_overflow_uses_multi_token(new_params);
+#ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
+        const bool ocl_single_usable = !is_indirect && !is_int4_kv && single_query_row(new_params) && has_stage(ocl_single_token);
+#else
+        const bool ocl_single_usable = false;
+#endif
+        if (multi_token_rows || (opt_single_token_blocked && !ocl_single_usable)) {
             GPU_DEBUG_TRACE_DETAIL << "execute multi_tokens for prefill with indirect = " << is_indirect << "\n";
             return execute_stage(events, instance, is_indirect ? indirect_multi_tokens : regular_multi_tokens);
         }
 #ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
-        if (!is_indirect && !is_int4_kv && single_query_row(new_params) && has_stage(ocl_single_token)) {
+        if (ocl_single_usable) {
             return execute_stage(events, instance, ocl_single_token);
         }
 #endif
@@ -357,9 +385,10 @@ public:
         const auto v_head_size = SDPABase::get_effective_v_head_size(params_canonicalization);
 
         const auto num_of_partitions = get_partitions_num(params_canonicalization, SDPAStage::SINGLE_TOKEN);
-        const auto multi_token_rows = use_multi_token_stage(params_canonicalization);
-        const size_t buf_elements_count = (num_of_partitions == 1 || multi_token_rows) ? 1 : params.output_layouts[0].count() / v_head_size * num_of_partitions;
-        const size_t tmp_out_elements_count = (num_of_partitions == 1 || multi_token_rows) ? 2 : params.output_layouts[0].count() * num_of_partitions;
+        const bool skip_single_token_buffers =
+            (num_of_partitions == 1) || use_multi_token_stage(params_canonicalization) || single_token_partitions_overflow(params_canonicalization);
+        const size_t buf_elements_count = skip_single_token_buffers ? 1 : params.output_layouts[0].count() / v_head_size * num_of_partitions;
+        const size_t tmp_out_elements_count = skip_single_token_buffers ? 2 : params.output_layouts[0].count() * num_of_partitions;
 
         internal_buffers.emplace_back(buf_elements_count, ov::element::f32);
         internal_buffers.emplace_back(buf_elements_count, ov::element::f32);
@@ -372,6 +401,52 @@ public:
         return make_deep_copy<SDPAOptImpl>(this);
     }
 };
+
+bool SDPAOpt::opt_single_token_overflow_uses_multi_token(const kernel_impl_params& params) {
+    const SDPACanonicalParams canonical(params);
+    const auto& p = canonical.get();
+    // regular_multi_tokens / indirect_multi_tokens decode KV compression scales per token, never per channel.
+    return single_token_partitions_overflow(p) && !SDPABase::has_per_channel_compressed_kv(p);
+}
+
+bool SDPAOpt::opt_head_sizes_supported(const kernel_impl_params& params, bool dpas_kv_reader) {
+    // Canonicalize rank-3 ordinary SDPA layouts to 4D before indexing with extended 4D transpose orders.
+    const SDPACanonicalParams canonical(params);
+    const auto& canonical_params = canonical.get();
+    const auto k_head_size = SDPABase::get_effective_k_head_size(canonical_params);
+    const auto v_head_size = SDPABase::get_effective_v_head_size(canonical_params);
+    if (k_head_size <= 0 || v_head_size <= 0) {
+        return false;
+    }
+    // Regular opt stages need aligned rows for subgroup block reads. The DPAS reader handles odd, equal-width heads.
+    if ((k_head_size % 2 != 0 || v_head_size % 2 != 0) && (!dpas_kv_reader || k_head_size != v_head_size)) {
+        return false;
+    }
+    const auto& info = canonical_params.get_device_info();
+    constexpr size_t subgroup_size = 16;
+    constexpr size_t target_seq_block = 16;
+    const auto aligned_v_head = align_to(static_cast<size_t>(v_head_size), subgroup_size);
+    if (info.max_work_group_size > 0 && aligned_v_head > info.max_work_group_size) {
+        return false;
+    }
+    // Verify multi-token SLM footprint fits the device local memory budget; oversized shapes (e.g. f32 MLA
+    // K=576/V=512 on 64 KB SLM) fall back to sdpa_ref rather than failing OpenCL compilation/enqueue.
+    if (info.max_local_mem_size > 0) {
+        const size_t q_elem_bytes = canonical_params.get_input_layout(0).data_type == ov::element::f16 ? 2 : 4;
+        const size_t out_elem_bytes = canonical_params.get_output_layout(0).data_type == ov::element::f16 ? 2 : 4;
+        const size_t sg_scale = get_sg_number_scale_factor(info, static_cast<size_t>(v_head_size), SDPAStage::MULTI_TOKENS);
+        const size_t partition_size = get_seq_len_partition_size(info, static_cast<size_t>(v_head_size), SDPAStage::MULTI_TOKENS);
+        const size_t subgroups_per_wg = ceil_div(static_cast<size_t>(v_head_size) * sg_scale, subgroup_size);
+        const size_t slm_query_bytes = static_cast<size_t>(k_head_size) * target_seq_block * q_elem_bytes;
+        const size_t slm_qk_bytes = std::max(target_seq_block * partition_size * out_elem_bytes,
+                                             sg_scale > 1 ? target_seq_block * (sg_scale - 1) * static_cast<size_t>(v_head_size) * sizeof(float) : size_t{0});
+        const size_t slm_softmax_bytes = (2 * target_seq_block * subgroups_per_wg + 3 * target_seq_block) * sizeof(float);
+        if (slm_query_bytes + slm_qk_bytes + slm_softmax_bytes > info.max_local_mem_size) {
+            return false;
+        }
+    }
+    return true;
+}
 
 bool SDPAOpt::has_bf16_compressed_kv_zero_point(const kernel_impl_params& params) {
 #ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS

@@ -350,3 +350,69 @@ TEST(IndirectKVCacheSparseAttentionTest, ShapeReadOfCacheKeepsItIndirect) {
     EXPECT_TRUE(kv_cache->get_indirect());
     EXPECT_EQ(key_shape->get_input_node_shared_ptr(0), kv_cache);
 }
+
+TEST_F(TransformationTestsF, IndirectKVCacheSkipsLowerRightCausalSDPA) {
+    const std::vector<int64_t> in0_order = {0, 1, 2, 3};
+    const std::vector<int64_t> in1_order = {0, 1, 2, 3};
+    const std::vector<int64_t> in2_order = {0, 1, 2, 3};
+    const std::vector<int64_t> out_order = {0, 1, 2, 3};
+
+    auto key_variable = std::make_shared<ov::op::util::Variable>(ov::op::util::VariableInfo{{1, 1, -1, 128}, ov::element::f32, "v0"});
+    auto value_variable = std::make_shared<ov::op::util::Variable>(ov::op::util::VariableInfo{{1, 1, -1, 128}, ov::element::f32, "v1"});
+    auto parameter_key = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 1, -1, 128});
+    auto parameter_value = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 1, -1, 128});
+    auto beam_idx = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::PartialShape{1});
+    auto key_past = std::make_shared<ov::intel_gpu::op::ReadValue>(key_variable);
+    auto value_past = std::make_shared<ov::intel_gpu::op::ReadValue>(value_variable);
+    auto axis = std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{}, 0);
+    auto key_gather = std::make_shared<ov::op::v8::Gather>(key_past, beam_idx, axis);
+    auto value_gather = std::make_shared<ov::op::v8::Gather>(value_past, beam_idx, axis);
+    auto key_cache = std::make_shared<ov::intel_gpu::op::KVCache>(key_gather, parameter_key, key_variable, 2, ov::element::f32);
+    auto value_cache = std::make_shared<ov::intel_gpu::op::KVCache>(value_gather, parameter_value, value_variable, 2, ov::element::f32);
+    auto sdpa_q = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 4, -1, 128});
+    auto sdpa = std::make_shared<ov::intel_gpu::op::SDPA>(ov::OutputVector{sdpa_q, key_cache, value_cache},
+                                                          true,
+                                                          in0_order,
+                                                          in1_order,
+                                                          in2_order,
+                                                          out_order,
+                                                          ov::element::dynamic,
+                                                          ov::intel_gpu::op::SDPA::CausalMaskAlignment::LOWER_RIGHT);
+    auto result = std::make_shared<ov::op::v0::Result>(sdpa);
+
+    model = std::make_shared<ov::Model>(ov::ResultVector{result}, ov::ParameterVector{parameter_key, parameter_value, beam_idx, sdpa_q});
+    manager.register_pass<IndirectKVCache>();
+    comparator.enable(FunctionsComparator::ATTRIBUTES);
+}
+
+TEST_F(TransformationTestsF, IndirectKVCacheSkipsSlidingWindowSDPA) {
+    const std::vector<int64_t> order = {0, 1, 2, 3};
+
+    auto key_variable = std::make_shared<ov::op::util::Variable>(ov::op::util::VariableInfo{{1, 1, -1, 128}, ov::element::f32, "v0"});
+    auto value_variable = std::make_shared<ov::op::util::Variable>(ov::op::util::VariableInfo{{1, 1, -1, 128}, ov::element::f32, "v1"});
+    auto parameter_key = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 1, -1, 128});
+    auto parameter_value = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 1, -1, 128});
+    auto beam_idx = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::PartialShape{1});
+    auto key_past = std::make_shared<ov::intel_gpu::op::ReadValue>(key_variable);
+    auto value_past = std::make_shared<ov::intel_gpu::op::ReadValue>(value_variable);
+    auto axis = std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{}, 0);
+    auto key_gather = std::make_shared<ov::op::v8::Gather>(key_past, beam_idx, axis);
+    auto value_gather = std::make_shared<ov::op::v8::Gather>(value_past, beam_idx, axis);
+    auto key_cache = std::make_shared<ov::intel_gpu::op::KVCache>(key_gather, parameter_key, key_variable, 2, ov::element::f32);
+    auto value_cache = std::make_shared<ov::intel_gpu::op::KVCache>(value_gather, parameter_value, value_variable, 2, ov::element::f32);
+    auto sdpa_q = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 4, -1, 128});
+    auto sdpa = std::make_shared<ov::intel_gpu::op::SDPA>(ov::OutputVector{sdpa_q, key_cache, value_cache},
+                                                          true,
+                                                          order,
+                                                          order,
+                                                          order,
+                                                          order,
+                                                          ov::element::dynamic,
+                                                          ov::intel_gpu::op::SDPA::CausalMaskAlignment::UPPER_LEFT,
+                                                          4);
+    auto result = std::make_shared<ov::op::v0::Result>(sdpa);
+
+    model = std::make_shared<ov::Model>(ov::ResultVector{result}, ov::ParameterVector{parameter_key, parameter_value, beam_idx, sdpa_q});
+    manager.register_pass<IndirectKVCache>();
+    comparator.enable(FunctionsComparator::ATTRIBUTES);
+}

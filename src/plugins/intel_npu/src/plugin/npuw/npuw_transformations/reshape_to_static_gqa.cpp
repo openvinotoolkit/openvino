@@ -9,19 +9,70 @@
 #include <map>
 #include <optional>
 #include <unordered_set>
+#include <vector>
 
 #include "../logging.hpp"
 #include "../util.hpp"
+#include "decompose_mla.hpp"
 #include "intel_npu/config/npuw.hpp"
+#include "openvino/core/validation_util.hpp"
 #include "openvino/op/group_query_attention.hpp"
+#include "openvino/op/multi_head_latent_attention.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/transpose.hpp"
 
 namespace {
 
-// Scans `model`'s past_key/past_value Parameters for a dynamic dimension, keyed by
-// Parameter name. More than one dynamic dim is ambiguous and not resolved.
-std::unordered_map<std::string, size_t> find_dynamic_kv_cache_axes(const std::shared_ptr<ov::Model>& model) {
+// Direct Parameter, or (when allow_transpose_v) a single {0,1,3,2} Transpose of a Parameter.
+std::shared_ptr<ov::op::v0::Parameter> direct_gqa_kv_parameter(const std::shared_ptr<ov::Node>& node,
+                                                               bool allow_transpose_v) {
+    if (auto param = ov::as_type_ptr<ov::op::v0::Parameter>(node)) {
+        return param;
+    }
+    if (allow_transpose_v) {
+        if (auto trans = ov::as_type_ptr<ov::op::v1::Transpose>(node)) {
+            if (auto perm = ov::util::get_constant_from_source(trans->input_value(1))) {
+                const auto axes = perm->cast_vector<int64_t>();
+                if (axes == std::vector<int64_t>{0, 1, 3, 2}) {
+                    return ov::as_type_ptr<ov::op::v0::Parameter>(trans->input_value(0).get_node_shared_ptr());
+                }
+            }
+        }
+    }
+    return nullptr;
+}
+
+// Collects friendly names of every Parameter reachable upstream of `root` (including `root`).
+void collect_ancestor_parameters(const std::shared_ptr<ov::Node>& root, std::unordered_set<std::string>& out) {
+    if (!root) {
+        return;
+    }
+    std::vector<std::shared_ptr<ov::Node>> stack{root};
+    std::unordered_set<const ov::Node*> visited;
+    while (!stack.empty()) {
+        auto node = std::move(stack.back());
+        stack.pop_back();
+        if (!node || !visited.insert(node.get()).second) {
+            continue;
+        }
+        if (auto param = ov::as_type_ptr<ov::op::v0::Parameter>(node)) {
+            out.insert(param->get_friendly_name());
+            continue;
+        }
+        for (size_t i = 0; i < node->get_input_size(); ++i) {
+            stack.push_back(node->input_value(i).get_node_shared_ptr());
+        }
+    }
+}
+
+// Discovers KV-cache/bias Parameters that need reshaping, keyed by Parameter friendly name.
+// Also fills `mla_target_capacities` for eligible MLA Parameters (including static-L caches
+// needing growth headroom L -> target_capacity).
+std::unordered_map<std::string, size_t> find_dynamic_kv_cache_axes(
+    const std::shared_ptr<ov::Model>& model,
+    size_t max_seq_len,
+    std::optional<size_t> explicit_max_context_len,
+    std::unordered_map<std::string, size_t>& mla_target_capacities) {
     std::unordered_map<std::string, size_t> result;
 
     const auto resolve_dynamic_axis =
@@ -42,10 +93,113 @@ std::unordered_map<std::string, size_t> find_dynamic_kv_cache_axes(const std::sh
         return std::nullopt;
     };
 
+    // Discover KV-cache / attention-bias parameters directly from GQA and MLA op ports
+    // (no parameter-name assumptions when op ports are available).
+    using ov::op::internal::GroupQueryAttention;
+    using ov::op::internal::GroupQueryAttentionInputs;
+    using ov::op::internal::MultiHeadLatentAttention;
+    using ov::op::internal::MultiHeadLatentAttentionInputs;
+
+    // Scan MLA ops first so any rejected MLA's past_kv Parameter (and its upstream
+    // ancestor Parameters) are excluded from both GQA port scanning and name fallbacks.
+    std::unordered_set<std::string> excluded_mla_past_params;
+    for (const auto& node : model->get_ordered_ops()) {
+        auto mla = ov::as_type_ptr<MultiHeadLatentAttention>(node);
+        if (!mla || !mla->has_past()) {
+            continue;
+        }
+        const auto past_idx = static_cast<size_t>(MultiHeadLatentAttentionInputs::PAST_KV);
+        auto past_node = mla->input_value(past_idx).get_node_shared_ptr();
+        if (auto direct_past = ov::as_type_ptr<ov::op::v0::Parameter>(past_node)) {
+            if (auto axis = resolve_dynamic_axis(direct_past)) {
+                const auto rank = direct_past->get_partial_shape().size();
+                OPENVINO_ASSERT(rank == 4 && *axis == 2,
+                                "MLA KV-cache parameter '",
+                                direct_past->get_friendly_name(),
+                                "' has its dynamic dimension at axis ",
+                                *axis,
+                                " of a rank-",
+                                rank,
+                                " shape, but MultiHeadLatentAttention only stores latent cache capacity at axis 2");
+            }
+        }
+        // Only reshape MLA past_kv when the full specialization invariants hold (exclusive direct
+        // past, safe length views, result-only/unused present). Unsafe nodes stay unreshaped.
+        if (auto plan = ov::npuw::analyze_mla_node(mla, explicit_max_context_len, max_seq_len)) {
+            if (plan->needs_past_reshape && plan->past_kv_param_name.has_value()) {
+                result.emplace(*plan->past_kv_param_name, 2u);
+                mla_target_capacities[*plan->past_kv_param_name] = plan->target_capacity;
+            }
+        } else {
+            collect_ancestor_parameters(past_node, excluded_mla_past_params);
+        }
+    }
+
+    for (const auto& node : model->get_ordered_ops()) {
+        auto gqa = ov::as_type_ptr<GroupQueryAttention>(node);
+        if (!gqa) {
+            continue;
+        }
+        for (auto kv_input : {GroupQueryAttentionInputs::PAST_KEY, GroupQueryAttentionInputs::PAST_VALUE}) {
+            const auto idx = static_cast<size_t>(kv_input);
+            if (gqa->get_input_size() <= idx) {
+                continue;
+            }
+            const bool allow_transpose_v = (kv_input == GroupQueryAttentionInputs::PAST_VALUE);
+            auto kv_param = direct_gqa_kv_parameter(gqa->input_value(idx).get_node_shared_ptr(), allow_transpose_v);
+            if (!kv_param || excluded_mla_past_params.count(kv_param->get_friendly_name()) != 0) {
+                continue;
+            }
+            if (auto axis = resolve_dynamic_axis(kv_param)) {
+                const auto rank = kv_param->get_partial_shape().size();
+                OPENVINO_ASSERT(ov::npuw::util::is_supported_kv_cache_capacity_axis(*axis, rank),
+                                "GQA KV-cache parameter '",
+                                kv_param->get_friendly_name(),
+                                "' has its dynamic dimension at axis ",
+                                *axis,
+                                " of a rank-",
+                                rank,
+                                " shape, but GroupQueryAttentionDecomposition only ever reads/writes the "
+                                "KV-cache capacity at axis 2 ([batch, kv_heads, capacity, head_size]) or axis 3 "
+                                "(--transpose_v layout). Refusing to pin a non-capacity axis to the static "
+                                "context length.");
+                result.emplace(kv_param->get_friendly_name(), *axis);
+            }
+        }
+        if (gqa->get_input_size() <= static_cast<size_t>(GroupQueryAttentionInputs::ATTENTION_BIAS)) {
+            continue;
+        }
+        auto bias_parameter = ov::as_type_ptr<ov::op::v0::Parameter>(
+            gqa->input_value(static_cast<size_t>(GroupQueryAttentionInputs::ATTENTION_BIAS)).get_node_shared_ptr());
+        if (!bias_parameter || excluded_mla_past_params.count(bias_parameter->get_friendly_name()) != 0) {
+            continue;  // not fed directly by a Parameter or owned by a rejected MLA
+        }
+        if (auto axis = resolve_dynamic_axis(bias_parameter)) {
+            // The capacity dim is always the LAST axis ([1, heads, curr, max_kv]), never
+            // the query-length axis -- important for speculative-decode (query_len > 1).
+            const auto last_axis = bias_parameter->get_partial_shape().size() - 1;
+            OPENVINO_ASSERT(*axis == last_axis,
+                            "GQA attention-bias parameter '",
+                            bias_parameter->get_friendly_name(),
+                            "' has its dynamic dimension at axis ",
+                            *axis,
+                            ", but GroupQueryAttentionDecomposition always reads the KV-cache capacity from "
+                            "the last axis (",
+                            last_axis,
+                            ") of [1, num_heads, curr, max_kv]. Refusing to pin a non-capacity axis to the "
+                            "static context length.");
+            result.emplace(bias_parameter->get_friendly_name(), *axis);
+        }
+    }
+
+    // Fallback scan for GQA past_key/past_value Parameters not directly reachable from an op port.
     // The capacity dim is axis 2 of [batch, kv_heads, capacity, head_size], or axis 3
     // under --transpose_v. Axis 0/1 are never the capacity dimension.
     for (const auto& parameter : model->get_parameters()) {
         const auto& name = parameter->get_friendly_name();
+        if (result.count(name) != 0 || excluded_mla_past_params.count(name) != 0) {
+            continue;
+        }
         if (!ov::npuw::util::contains_ignore_case(name, "past_key") &&
             !ov::npuw::util::contains_ignore_case(name, "past_value")) {
             continue;
@@ -64,38 +218,6 @@ std::unordered_map<std::string, size_t> find_dynamic_kv_cache_axes(const std::sh
                             "(--transpose_v layout). Refusing to pin a non-capacity axis to the static "
                             "context length.");
             result.emplace(name, *axis);
-        }
-    }
-
-    // The attention bias/mask shares max_seq_len but isn't named consistently; locate it
-    // via the GQA op's ATTENTION_BIAS input instead.
-    using ov::op::internal::GroupQueryAttention;
-    using ov::op::internal::GroupQueryAttentionInputs;
-    for (const auto& node : model->get_ordered_ops()) {
-        auto gqa = ov::as_type_ptr<GroupQueryAttention>(node);
-        if (!gqa || gqa->get_input_size() <= static_cast<size_t>(GroupQueryAttentionInputs::ATTENTION_BIAS)) {
-            continue;
-        }
-        auto bias_parameter = ov::as_type_ptr<ov::op::v0::Parameter>(
-            gqa->input_value(static_cast<size_t>(GroupQueryAttentionInputs::ATTENTION_BIAS)).get_node_shared_ptr());
-        if (!bias_parameter) {
-            continue;  // not fed directly by a Parameter; nothing we can reshape here
-        }
-        if (auto axis = resolve_dynamic_axis(bias_parameter)) {
-            // The capacity dim is always the LAST axis ([1, heads, curr, max_kv]), never
-            // the query-length axis -- important for speculative-decode (query_len > 1).
-            const auto last_axis = bias_parameter->get_partial_shape().size() - 1;
-            OPENVINO_ASSERT(*axis == last_axis,
-                            "GQA attention-bias parameter '",
-                            bias_parameter->get_friendly_name(),
-                            "' has its dynamic dimension at axis ",
-                            *axis,
-                            ", but GroupQueryAttentionDecomposition always reads the KV-cache capacity from "
-                            "the last axis (",
-                            last_axis,
-                            ") of [1, num_heads, curr, max_kv]. Refusing to pin a non-capacity axis to the "
-                            "static context length.");
-            result.emplace(bias_parameter->get_friendly_name(), *axis);
         }
     }
 
@@ -191,13 +313,14 @@ std::shared_ptr<ov::op::internal::GroupQueryAttention> find_gqa_consuming_parame
     return nullptr;
 }
 
-// Maps each GQA op to a 0-based sequential layer index (op-encounter order), matching
-// how rt_info's "full_attention_layers"/"sliding_window_layers" number layers.
-std::unordered_map<const ov::Node*, int64_t> index_gqa_layers(const std::shared_ptr<ov::Model>& model) {
+// Maps each attention op (both GQA and MLA) to a 0-based sequential decoder layer index
+// in op-encounter order, matching rt_info's "sliding_window_layers" numbering in hybrid models.
+std::unordered_map<const ov::Node*, int64_t> index_attention_layers(const std::shared_ptr<ov::Model>& model) {
     std::unordered_map<const ov::Node*, int64_t> result;
     int64_t index = 0;
     for (const auto& node : model->get_ordered_ops()) {
-        if (ov::as_type_ptr<ov::op::internal::GroupQueryAttention>(node)) {
+        if (ov::is_type_any_of<ov::op::internal::GroupQueryAttention, ov::op::internal::MultiHeadLatentAttention>(
+                node)) {
             result.emplace(node.get(), index++);
         }
     }
@@ -263,13 +386,18 @@ bool is_app_managed_sliding_window_layer(const ov::op::internal::GroupQueryAtten
 
 ov::npuw::ReshapeToStaticGQA::ReshapeToStaticGQA(size_t max_seq_len,
                                                  std::optional<size_t> sliding_window_size,
-                                                 std::optional<size_t> sliding_window_headroom)
+                                                 std::optional<size_t> sliding_window_headroom,
+                                                 std::optional<size_t> explicit_max_context_len)
     : m_max_seq_len(max_seq_len),
       m_sliding_window_size(sliding_window_size),
-      m_sliding_window_headroom(sliding_window_headroom) {}
+      m_sliding_window_headroom(sliding_window_headroom),
+      m_explicit_max_context_len(explicit_max_context_len) {}
 
 bool ov::npuw::ReshapeToStaticGQA::run_on_model(const std::shared_ptr<ov::Model>& model) {
-    m_dynamic_kv_cache_axes = find_dynamic_kv_cache_axes(model);
+    OPENVINO_ASSERT(m_max_seq_len > 0, "ReshapeToStaticGQA requires a positive max_seq_len capacity");
+    std::unordered_map<std::string, size_t> mla_target_capacities;
+    m_dynamic_kv_cache_axes =
+        find_dynamic_kv_cache_axes(model, m_max_seq_len, m_explicit_max_context_len, mla_target_capacities);
     OPENVINO_ASSERT(!m_dynamic_kv_cache_axes.empty(),
                     "GQA model has a dynamic max_seq_len but no resolvable KV-cache Parameter was found");
 
@@ -280,7 +408,8 @@ bool ov::npuw::ReshapeToStaticGQA::run_on_model(const std::shared_ptr<ov::Model>
     // application-managed sliding layer (sliding_window_cache off, local_window_size set,
     // "sliding" sequence-length inputs), the same window + headroom rule as (2).
     auto rt_info_metadata = find_rt_info_sliding_window_metadata(model);
-    auto gqa_layer_index = rt_info_metadata ? index_gqa_layers(model) : std::unordered_map<const ov::Node*, int64_t>{};
+    auto gqa_layer_index =
+        rt_info_metadata ? index_attention_layers(model) : std::unordered_map<const ov::Node*, int64_t>{};
     LOG_INFO("ReshapeToStaticGQA: resolving per-layer KV-cache capacity (model-wide max_seq_len="
              << m_max_seq_len << "); rt_info sliding-window metadata " << (rt_info_metadata ? "FOUND" : "NOT found")
              << (rt_info_metadata ? (", " + std::to_string(rt_info_metadata->sliding_layers.size()) +
@@ -311,8 +440,13 @@ bool ov::npuw::ReshapeToStaticGQA::run_on_model(const std::shared_ptr<ov::Model>
         OPENVINO_ASSERT(it != params.end(), "KV-cache parameter '", name, "' not found in the model");
 
         size_t target_capacity = m_max_seq_len;
-        auto gqa = find_gqa_consuming_parameter(model, *it);
         bool resolved = false;
+        if (auto mla_cap_it = mla_target_capacities.find(name); mla_cap_it != mla_target_capacities.end()) {
+            target_capacity = mla_cap_it->second;
+            resolved = true;
+            resolved_via_default++;
+        }
+        auto gqa = resolved ? nullptr : find_gqa_consuming_parameter(model, *it);
         if (gqa && rt_info_metadata) {
             auto layer_it = gqa_layer_index.find(gqa.get());
             if (layer_it != gqa_layer_index.end() && rt_info_metadata->sliding_layers.count(layer_it->second)) {

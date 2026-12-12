@@ -23,6 +23,7 @@ class ReshapeToStaticGQA : public ov::pass::ModelPass {
     size_t m_max_seq_len;
     std::optional<size_t> m_sliding_window_size;
     std::optional<size_t> m_sliding_window_headroom;
+    std::optional<size_t> m_explicit_max_context_len;
     std::unordered_map<std::string, size_t> m_dynamic_kv_cache_axes;
 
 public:
@@ -30,9 +31,12 @@ public:
     // `sliding_window_size`: configured window size based on NPUW_LLM_SWA_LEN, overrides the GQA op attribute.
     // `sliding_window_headroom`: configured KV-cache capacity added on top of the window size,
     // overrides the query length.
+    // `explicit_max_context_len`: set when the caller explicitly configured MAX_CONTEXT_LEN
+    // (distinguishes an explicit capacity ceiling from the default on static-L MLA caches).
     explicit ReshapeToStaticGQA(size_t max_seq_len,
                                 std::optional<size_t> sliding_window_size = std::nullopt,
-                                std::optional<size_t> sliding_window_headroom = std::nullopt);
+                                std::optional<size_t> sliding_window_headroom = std::nullopt,
+                                std::optional<size_t> explicit_max_context_len = std::nullopt);
     bool run_on_model(const std::shared_ptr<ov::Model>& model) override;
 
     // The dynamic-axis Parameters (KV-cache + attention-bias) discovered and reshaped by

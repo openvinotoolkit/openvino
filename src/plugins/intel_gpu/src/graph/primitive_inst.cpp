@@ -888,7 +888,8 @@ void primitive_inst::realloc_outputs_for_stateless_kv() {
             result._update_shape_done_by_other = true;
         }
     }
-    if (!result.output_memory_ptr() || past_layout != mid_layout) {
+    // A Result aliased on the previous step may still describe a different caller-visible cache extent.
+    if (!result.output_memory_ptr() || past_layout != mid_layout || result.output_memory().get_layout() != result._impl_params->get_output_layout()) {
         result.set_can_be_optimized(false);
     }
     result.realloc_if_needed();

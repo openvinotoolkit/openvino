@@ -236,6 +236,16 @@ inline uint FUNC(get_value_lane_offset)(OPTIONAL_SHAPE_INFO_ARG uint lane) {
 #define SCALE_TYPE INPUT4_TYPE
 #endif
 
+#if HAS_SINK_INPUT
+// Sink occupies input slot 5 on SDPA; decode its true source type (bf16 ushort -> float, preserving f16/f32)
+// before widening to SOFTMAX_ACCUMULATOR_TYPE.
+#if !IS_PAGED_ATTENTION && defined(DECODE_INPUT5_COMPUTE_TYPE)
+#define DECODE_SINK_VAL(v) TO_SOFTMAX_ACCUMULATOR_TYPE(DECODE_INPUT5_COMPUTE_TYPE(v))
+#else
+#define DECODE_SINK_VAL(v) TO_SOFTMAX_ACCUMULATOR_TYPE(v)
+#endif
+#endif
+
 #if TARGET_SEQ_LEN_BLOCK_SIZE == 1
 /* This version is used for 2nd token */
 
@@ -372,12 +382,13 @@ KERNEL(sdpa_opt)(
 #elif defined(STATIC_SCALE_VALUE)
             const SOFTMAX_ACCUMULATOR_TYPE scale_val = TO_SOFTMAX_ACCUMULATOR_TYPE(STATIC_SCALE_VALUE);
 #else
-            const SOFTMAX_ACCUMULATOR_TYPE scale_val = SOFTMAX_ACCUMULATOR_VAL_ONE / sqrt(TO_SOFTMAX_ACCUMULATOR_TYPE(V_HEAD_SIZE));
+            const SOFTMAX_ACCUMULATOR_TYPE scale_val = SOFTMAX_ACCUMULATOR_VAL_ONE / sqrt(TO_SOFTMAX_ACCUMULATOR_TYPE(K_HEAD_SIZE));
 #endif
             #if K_HEAD_SIZE > V_HEAD_SIZE
-            for (uint block_idx = sgid; block_idx < K_HEAD_SIZE / SUBGROUP_SIZE; block_idx++)
+            for (uint block_idx = sgid; block_idx < K_HEAD_SIZE / SUBGROUP_SIZE; block_idx += SUBGROUPS_PER_WG)
             #else
             const uint block_idx = sgid;
+            if (block_idx < K_HEAD_SIZE / SUBGROUP_SIZE)
             #endif
             {
                 // Query input loading to SLM
@@ -392,11 +403,7 @@ KERNEL(sdpa_opt)(
                 uint query_offset = INPUT0_GET_INDEX(b_q_idx, b1_idx, target_seq_idx, (block_idx * SUBGROUP_SIZE));
                 const uint query_pitch = QUERY_STEP_LOCAL;
 #endif
-#if SG_SCALE_FACTOR == 2
-                if (block_idx < K_HEAD_SIZE / SUBGROUP_SIZE) {
-#else
                 {
-#endif
                     for (uint seq_idx = 0; seq_idx < seq_idx_end; seq_idx++) {
                         #define QUERY_BLOCK_SIZE 1
 
@@ -750,7 +757,10 @@ KERNEL(sdpa_opt)(
                 // Final maximum value of qk after reduction across all subgroups
                 qk_max[seq_idx] = sub_group_reduce_max(qk_max[seq_idx]);
             #ifdef HAS_SINK_INPUT
-                qk_max[seq_idx] = qk_max[seq_idx] > sink_ptr[b1_idx] ? qk_max[seq_idx] : sink_ptr[b1_idx];
+                if (partition_idx == 0) {
+                    const SOFTMAX_ACCUMULATOR_TYPE sink_val = DECODE_SINK_VAL(sink_ptr[b1_idx]);
+                    qk_max[seq_idx] = qk_max[seq_idx] > sink_val ? qk_max[seq_idx] : sink_val;
+                }
             #endif
             }
 #else
@@ -783,7 +793,10 @@ KERNEL(sdpa_opt)(
             for (uint seq_idx = 0; seq_idx < TARGET_SEQ_LEN_BLOCK_SIZE; seq_idx++) {
                 qk_max[seq_idx] = qk_max_vals[seq_idx * SUBGROUPS_PER_WG];
             #ifdef HAS_SINK_INPUT
-                qk_max[seq_idx] = qk_max[seq_idx] > sink_ptr[b1_idx] ? qk_max[seq_idx] : sink_ptr[b1_idx];
+                if (partition_idx == 0) {
+                    const SOFTMAX_ACCUMULATOR_TYPE sink_val = DECODE_SINK_VAL(sink_ptr[b1_idx]);
+                    qk_max[seq_idx] = qk_max[seq_idx] > sink_val ? qk_max[seq_idx] : sink_val;
+                }
             #endif
             }
 #endif
@@ -822,7 +835,9 @@ KERNEL(sdpa_opt)(
                 // Find the final sum of all exp_sum[seq_idx] values in workgroup
                 exp_sum[seq_idx] = sub_group_reduce_add(exp_sum[seq_idx]);
                 #ifdef HAS_SINK_INPUT
-                exp_sum[seq_idx] += (native_exp(TO_SOFTMAX_ACCUMULATOR_TYPE(sink_ptr[b1_idx] - qk_max[seq_idx])));
+                if (partition_idx == 0) {
+                    exp_sum[seq_idx] += native_exp(DECODE_SINK_VAL(sink_ptr[b1_idx]) - qk_max[seq_idx]);
+                }
                 #endif
             }
 #else
@@ -855,7 +870,9 @@ KERNEL(sdpa_opt)(
             unroll_for (uint seq_idx = 0; seq_idx < TARGET_SEQ_LEN_BLOCK_SIZE; seq_idx++) {
                 exp_sum[seq_idx] = qk_sum_vals[seq_idx * SUBGROUPS_PER_WG];
                 #ifdef HAS_SINK_INPUT
-                exp_sum[seq_idx] += (native_exp(TO_SOFTMAX_ACCUMULATOR_TYPE(sink_ptr[b1_idx] - qk_max[seq_idx])));
+                if (partition_idx == 0) {
+                    exp_sum[seq_idx] += native_exp(DECODE_SINK_VAL(sink_ptr[b1_idx]) - qk_max[seq_idx]);
+                }
                 #endif
             }
 #endif
@@ -950,6 +967,12 @@ KERNEL(sdpa_opt)(
         const uint seq_len_start = 0;
         const uint seq_len_end = partition_seq_len / SUBGROUP_SIZE;
 #endif
+        const uint v_block_base = head_size_idx - sglid;
+#if defined(V_HEAD_STRIDED) || V_TRANSPOSED_READ
+        const uint v_read_x = V_T_ROW_X(head_size_idx);
+#else
+        const uint v_read_x = v_block_base;
+#endif
 
         for (uint seq_len = seq_len_start; seq_len < seq_len_end; seq_len++) {
 #ifdef BEAM_TABLE_TYPE
@@ -957,17 +980,17 @@ KERNEL(sdpa_opt)(
             const uint b_idx = beam_table[FUNC_CALL(get_bt_index_value)(OPTIONAL_SHAPE_INFO_TENSOR b0_idx, b1_idx, 0, 0, start_partition_idx + (seq_len * SUBGROUP_SIZE) + sglid, val_packed_x)];
             uint value_offset = FUNC_CALL(get_input2_index)(OPTIONAL_SHAPE_INFO_TENSOR b_idx, b1_idx, 0, 0, start_partition_idx + (seq_len * SUBGROUP_SIZE) + sglid, val_packed_x);
     #else
-            const uint b_idx = beam_table[FUNC_CALL(get_bt_index_value)(OPTIONAL_SHAPE_INFO_TENSOR b0_idx, b1_idx, 0, 0, start_partition_idx + (seq_len * SUBGROUP_SIZE) + sglid, sgid * SUBGROUP_SIZE)];
-            uint value_offset = FUNC_CALL(get_input2_index)(OPTIONAL_SHAPE_INFO_TENSOR b_idx, b1_idx, 0, 0, start_partition_idx + (seq_len * SUBGROUP_SIZE) + sglid, sgid * SUBGROUP_SIZE);
+            const uint b_idx = beam_table[FUNC_CALL(get_bt_index_value)(OPTIONAL_SHAPE_INFO_TENSOR b0_idx, b1_idx, 0, 0, start_partition_idx + (seq_len * SUBGROUP_SIZE) + sglid, v_block_base)];
+            uint value_offset = FUNC_CALL(get_input2_index)(OPTIONAL_SHAPE_INFO_TENSOR b_idx, b1_idx, 0, 0, start_partition_idx + (seq_len * SUBGROUP_SIZE) + sglid, v_block_base);
     #endif
 #else
             const uint b_idx = b_v_idx;
     #if IS_INT4_COMPRESSED && !V_TRANSPOSED_READ
                 uint value_offset = value_base_p0 + (start_partition_idx + (seq_len * SUBGROUP_SIZE)) * value_pitch;
     #elif defined(INPUT2_DIMS_ORDER)
-                uint value_offset = FUNC_CALL(get_input2_index)(OPTIONAL_SHAPE_INFO_TENSOR b_idx, b1_idx, 0, 0, start_partition_idx + (seq_len * SUBGROUP_SIZE), V_T_ROW_X(head_size_idx));
+                uint value_offset = FUNC_CALL(get_input2_index)(OPTIONAL_SHAPE_INFO_TENSOR b_idx, b1_idx, 0, 0, start_partition_idx + (seq_len * SUBGROUP_SIZE), v_read_x);
     #else
-                uint value_offset = INPUT2_GET_INDEX(b_idx, b1_idx, start_partition_idx + (seq_len * SUBGROUP_SIZE), V_T_ROW_X(head_size_idx));
+                uint value_offset = INPUT2_GET_INDEX(b_idx, b1_idx, start_partition_idx + (seq_len * SUBGROUP_SIZE), v_read_x);
     #endif
 #endif
 
@@ -1070,7 +1093,11 @@ KERNEL(sdpa_opt)(
 
         for (uint seq_len = (partition_seq_len / SUBGROUP_SIZE) * SUBGROUP_SIZE; seq_len < partition_seq_len; seq_len++) {
 #ifdef BEAM_TABLE_TYPE
-            const uint b_idx = beam_table[FUNC_CALL(get_bt_index_value)(OPTIONAL_SHAPE_INFO_TENSOR b0_idx, b1_idx, 0, 0, start_partition_idx + seq_len, head_size_idx)];
+    #if IS_INT4_COMPRESSED && !V_TRANSPOSED_READ
+            const uint b_idx = beam_table[FUNC_CALL(get_bt_index_value)(OPTIONAL_SHAPE_INFO_TENSOR b0_idx, b1_idx, 0, 0, start_partition_idx + seq_len, val_packed_x)];
+    #else
+            const uint b_idx = beam_table[FUNC_CALL(get_bt_index_value)(OPTIONAL_SHAPE_INFO_TENSOR b0_idx, b1_idx, 0, 0, start_partition_idx + seq_len, v_block_base)];
+    #endif
 #else
             const uint b_idx = b_v_idx;
 #endif
@@ -1086,9 +1113,9 @@ KERNEL(sdpa_opt)(
             const uint value_offset = value_base_p0 + (start_partition_idx + seq_len) * value_pitch;
     #endif
 #elif defined(INPUT2_DIMS_ORDER)
-            const uint value_offset = FUNC_CALL(get_input2_index)(OPTIONAL_SHAPE_INFO_TENSOR b_idx, b1_idx, 0, 0, start_partition_idx + seq_len, V_T_ROW_X(head_size_idx));
+            const uint value_offset = FUNC_CALL(get_input2_index)(OPTIONAL_SHAPE_INFO_TENSOR b_idx, b1_idx, 0, 0, start_partition_idx + seq_len, v_read_x);
 #else
-            const uint value_offset = INPUT2_GET_INDEX(b_idx, b1_idx, start_partition_idx + seq_len, V_T_ROW_X(head_size_idx));
+            const uint value_offset = INPUT2_GET_INDEX(b_idx, b1_idx, start_partition_idx + seq_len, v_read_x);
 #endif
 
 #if IS_KV_COMPRESSED && !KV_COMP_PER_CHANNEL
@@ -1331,10 +1358,11 @@ inline MASK_VECTOR_TYPE FUNC(load_attn_mask)(OPTIONAL_SHAPE_INFO_ARG
     } else {
         for (uint i = 0; i < SUBGROUP_SIZE; i++) {
 #if SLIDING_WINDOW_SIZE != 0
-            if ((source_seq_idx + i > target_seq_idx + causal_offset) ||
+            if (source_seq_idx + i >= (uint)SOURCE_SEQ_LEN ||
+                (source_seq_idx + i > target_seq_idx + causal_offset) ||
                 (target_seq_idx + causal_offset >= SLIDING_WINDOW_SIZE && source_seq_idx + i < target_seq_idx + causal_offset - SLIDING_WINDOW_SIZE + 1))
 #else
-            if (source_seq_idx + i > target_seq_idx + causal_offset)
+            if (source_seq_idx + i >= (uint)SOURCE_SEQ_LEN || source_seq_idx + i > target_seq_idx + causal_offset)
 #endif
                 mask_vec[i] = NAN;
         }
@@ -1715,7 +1743,46 @@ KERNEL(sdpa_opt)(
     const SEQ_RANGE this_work_item_seq_range = this_work_item_seq_range_temp;
 #endif //< IS_CAUSAL
 
-    const uint num_read_blocks = K_HEAD_SIZE == V_HEAD_SIZE ? 1 :  CEIL_DIV(K_HEAD_SIZE, V_HEAD_SIZE);
+#if K_HEAD_SIZE != V_HEAD_SIZE
+    {
+#if APPLY_SCALES_TO_QUERY
+#if HAS_SCALE_INPUT
+        const INPUT0_COMPUTE_TYPE scale_val = TO_INPUT0_COMPUTE_TYPE(DECODE_INPUT4_COMPUTE_TYPE(*scale));
+#else
+        const INPUT0_COMPUTE_TYPE scale_val = TO_INPUT0_COMPUTE_TYPE(STATIC_SCALE_VALUE);
+#endif
+#else
+        const INPUT0_COMPUTE_TYPE scale_val = INPUT0_VAL_ONE;
+#endif
+        const uint wg_size = get_local_size(2);
+        for (uint k_head_size_idx = get_local_id(2); k_head_size_idx < K_HEAD_SIZE; k_head_size_idx += wg_size) {
+#if IS_PAGED_ATTENTION
+            uint query_offset = INPUT0_OFFSET +
+                                block_start_pos * (K_HEAD_SIZE * NUM_HEADS + INPUT0_PAD_BEFORE_FEATURE_NUM + INPUT0_PAD_AFTER_FEATURE_NUM) +
+                                num_heads_dim * K_HEAD_SIZE + k_head_size_idx;
+            const uint query_pitch = (K_HEAD_SIZE * NUM_HEADS + INPUT0_PAD_BEFORE_FEATURE_NUM + INPUT0_PAD_AFTER_FEATURE_NUM);
+#else
+#ifdef INPUT0_DIMS_ORDER
+            uint query_offset = FUNC_CALL(get_input0_index)(OPTIONAL_SHAPE_INFO_TENSOR b_q_idx, b1_idx, 0, 0, target_seq_idx, k_head_size_idx);
+            uint query_offset_next_seq = FUNC_CALL(get_input0_index)(OPTIONAL_SHAPE_INFO_TENSOR b_q_idx, b1_idx, 0, 0, target_seq_idx + 1, k_head_size_idx);
+            const uint query_pitch = query_offset_next_seq - query_offset;
+#else
+            uint query_offset = INPUT0_GET_INDEX(b_q_idx, b1_idx, target_seq_idx, k_head_size_idx);
+            const uint query_pitch = K_HEAD_SIZE;
+#endif
+#endif
+            uint query_local_offset = k_head_size_idx * TARGET_SEQ_LEN_BLOCK_SIZE;
+            for (uint seq_idx = 0; seq_idx < seq_idx_end; seq_idx++) {
+                INPUT0_TYPE val = query_input[query_offset];
+                slm_query[query_local_offset] = DECODE_INPUT0_COMPUTE_TYPE(val) * scale_val;
+                query_offset += query_pitch;
+                query_local_offset++;
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+#else
+    const uint num_read_blocks = 1;
 
     for (int read_blk_idx = 0; read_blk_idx < num_read_blocks; read_blk_idx++)
     {
@@ -1859,6 +1926,7 @@ KERNEL(sdpa_opt)(
         }
         barrier(CLK_LOCAL_MEM_FENCE);
     }
+#endif  // K_HEAD_SIZE != V_HEAD_SIZE
     {
         #if TARGET_SEQ_LEN_BLOCK_SIZE <= SUBGROUP_SIZE
             // Initialize slm buffers with MIN and ZERO values
@@ -2612,6 +2680,13 @@ KERNEL(sdpa_opt)(
     #endif // !BEAM_TABLE_TYPE
 #endif
 
+            const uint v_block_base = head_size_idx - sglid;
+#if defined(V_HEAD_STRIDED)
+            const uint v_read_x = head_size_idx;
+#else
+            const uint v_read_x = v_block_base;
+#endif
+
             if (partition_seq_len == SEQ_LEN_PARTITION_SIZE) {
                 uint seq_len_start = (sgid / (SUBGROUPS_PER_WG / SG_SCALE_FACTOR)) * (SEQ_LEN_PARTITION_SIZE / SG_SCALE_FACTOR);
                 for (uint seq_len = seq_len_start; seq_len < seq_len_start + (SEQ_LEN_PARTITION_SIZE / SG_SCALE_FACTOR); seq_len += SUBGROUP_SIZE) {
@@ -2625,24 +2700,24 @@ KERNEL(sdpa_opt)(
                     uint value_offset = INPUT2_OFFSET +
                                         value_seq_offset * value_pitch +
                                         heads_dim * V_HEAD_SIZE +
-                                        (start_partition_idx + (seq_len)) * value_pitch + head_size_idx;
+                                        (start_partition_idx + (seq_len)) * value_pitch + v_block_base;
 #else
 #ifdef BEAM_TABLE_TYPE
     #if IS_INT4_COMPRESSED
                     const uint b_idx = beam_table[FUNC_CALL(get_bt_index_value)(OPTIONAL_SHAPE_INFO_TENSOR b0_idx, b1_idx, 0, 0, start_partition_idx + (seq_len) + sglid, val_packed_x_s1)];
                     const uint value_offset = FUNC_CALL(get_input2_index)(OPTIONAL_SHAPE_INFO_TENSOR b_idx, b1_idx, 0, 0, start_partition_idx + (seq_len) + sglid, val_packed_x_s1);
     #else
-                    const uint b_idx = beam_table[FUNC_CALL(get_bt_index_value)(OPTIONAL_SHAPE_INFO_TENSOR b0_idx, b1_idx, 0, 0, start_partition_idx + (seq_len) + sglid, sgid * SUBGROUP_SIZE)];
-                    const uint value_offset = FUNC_CALL(get_input2_index)(OPTIONAL_SHAPE_INFO_TENSOR b_idx, b1_idx, 0, 0, start_partition_idx + (seq_len) + sglid, sgid * SUBGROUP_SIZE);
+                    const uint b_idx = beam_table[FUNC_CALL(get_bt_index_value)(OPTIONAL_SHAPE_INFO_TENSOR b0_idx, b1_idx, 0, 0, start_partition_idx + (seq_len) + sglid, v_block_base)];
+                    const uint value_offset = FUNC_CALL(get_input2_index)(OPTIONAL_SHAPE_INFO_TENSOR b_idx, b1_idx, 0, 0, start_partition_idx + (seq_len) + sglid, v_block_base);
     #endif
 #else
                     const uint b_idx = b_v_idx;
     #if IS_INT4_COMPRESSED
                     uint value_offset = value_base_s1 + (start_partition_idx + (seq_len)) * value_pitch;
     #elif defined(INPUT2_DIMS_ORDER)
-                    uint value_offset = FUNC_CALL(get_input2_index)(OPTIONAL_SHAPE_INFO_TENSOR b_idx, b1_idx, 0, 0, start_partition_idx + (seq_len), head_size_idx);
+                    uint value_offset = FUNC_CALL(get_input2_index)(OPTIONAL_SHAPE_INFO_TENSOR b_idx, b1_idx, 0, 0, start_partition_idx + (seq_len), v_read_x);
     #else
-                    uint value_offset = INPUT2_GET_INDEX(b_idx, b1_idx, start_partition_idx + (seq_len), head_size_idx);
+                    uint value_offset = INPUT2_GET_INDEX(b_idx, b1_idx, start_partition_idx + (seq_len), v_read_x);
     #endif
 #endif
 #endif
@@ -2692,13 +2767,26 @@ KERNEL(sdpa_opt)(
                         #endif
                     } // unroll_for
                     #if defined(V_HEAD_SIZE_LEFTOVER) && !(IS_INT4_COMPRESSED && defined(V_HEAD_STRIDED))
-                    } else if (head_size_idx < V_HEAD_SIZE) {
-                    // read values element by element
+                    } else {
+                    // read values element by element; keep collective broadcasts uniform across all lanes
                         unroll_for (uint i = 0; i < SUBGROUP_SIZE; i++) {
                         #ifdef BEAM_TABLE_TYPE
-                            const INPUT2_TYPE value_packed = value_input[VALUE_BROADCAST_OFFSET(value_offset, i)];
+                            const uint value_offset_i = VALUE_BROADCAST_OFFSET(value_offset, i);
+                            #if IS_INT4_COMPRESSED
+                            const INPUT2_TYPE value_packed = (val_packed_x_s1 + sglid < V_HEAD_SIZE / 2) ? value_input[value_offset_i + sglid] : INPUT2_VAL_ZERO;
+                            #elif defined(V_HEAD_STRIDED)
+                            const INPUT2_TYPE value_packed = (head_size_idx < V_HEAD_SIZE) ? value_input[value_offset_i] : INPUT2_VAL_ZERO;
+                            #else
+                            const INPUT2_TYPE value_packed = (head_size_idx < V_HEAD_SIZE) ? value_input[value_offset_i + sglid] : INPUT2_VAL_ZERO;
+                            #endif
                         #else
-                            const INPUT2_TYPE value_packed = value_input[value_offset];
+                            #if IS_INT4_COMPRESSED
+                            const INPUT2_TYPE value_packed = (val_packed_x_s1 + sglid < V_HEAD_SIZE / 2) ? value_input[value_offset + sglid] : INPUT2_VAL_ZERO;
+                            #elif defined(V_HEAD_STRIDED)
+                            const INPUT2_TYPE value_packed = (head_size_idx < V_HEAD_SIZE) ? value_input[value_offset] : INPUT2_VAL_ZERO;
+                            #else
+                            const INPUT2_TYPE value_packed = (head_size_idx < V_HEAD_SIZE) ? value_input[value_offset + sglid] : INPUT2_VAL_ZERO;
+                            #endif
                         #endif
                         #if IS_KV_COMPRESSED && IS_INT4_COMPRESSED
                             INPUT2_TYPE needed_byte_elt = intel_sub_group_shuffle(value_packed, shuffle_src_s1);
@@ -2716,13 +2804,16 @@ KERNEL(sdpa_opt)(
                         #endif
                             const SOFTMAX_ACCUMULATOR_TYPE value_val_f = TO_SOFTMAX_ACCUMULATOR_TYPE(value_val);
                             unroll_for (uint seq_idx = 0; seq_idx < TARGET_SEQ_LEN_BLOCK_SIZE; seq_idx++) {
-                                acc_output_res[seq_idx] = mad(sub_group_broadcast(qk_val[seq_idx], i), value_val_f, acc_output_res[seq_idx]);
+                                const SOFTMAX_ACCUMULATOR_TYPE qk_bcast = sub_group_broadcast(qk_val[seq_idx], i);
+                                if (head_size_idx < V_HEAD_SIZE) {
+                                    acc_output_res[seq_idx] = mad(qk_bcast, value_val_f, acc_output_res[seq_idx]);
+                                }
                             }
                         #ifndef BEAM_TABLE_TYPE
                             value_offset += value_pitch;
                         #endif
                         }
-                    } // head_size_idx < V_HEAD_SIZE && sgid < SUBGROUPS_PER_WG - 1
+                    } // sgid < SUBGROUPS_PER_WG - 1
                     #endif // V_HEAD_SIZE_LEFTOVER
                 } // for seq_len
             } else { // partition_seq_len is less than SEQ_LEN_PARTITION_SIZE
@@ -2741,24 +2832,24 @@ KERNEL(sdpa_opt)(
                     uint value_offset = INPUT2_OFFSET +
                                         value_seq_offset * value_pitch +
                                         heads_dim * V_HEAD_SIZE +
-                                        (start_partition_idx + (seq_len * SUBGROUP_SIZE)) * value_pitch + head_size_idx;
+                                        (start_partition_idx + (seq_len * SUBGROUP_SIZE)) * value_pitch + v_block_base;
             #else // !IS_PAGED_ATTENTION
                 #ifdef BEAM_TABLE_TYPE
     #if IS_INT4_COMPRESSED
                     const uint b_idx = beam_table[FUNC_CALL(get_bt_index_value)(OPTIONAL_SHAPE_INFO_TENSOR b0_idx, b1_idx, 0, 0, start_partition_idx + (seq_len * SUBGROUP_SIZE) + sglid, val_packed_x_s1)];
                     uint value_offset = FUNC_CALL(get_input2_index)(OPTIONAL_SHAPE_INFO_TENSOR b_idx, b1_idx, 0, 0, start_partition_idx + (seq_len * SUBGROUP_SIZE) + sglid, val_packed_x_s1);
     #else
-                    const uint b_idx = beam_table[FUNC_CALL(get_bt_index_value)(OPTIONAL_SHAPE_INFO_TENSOR b0_idx, b1_idx, 0, 0, start_partition_idx + (seq_len * SUBGROUP_SIZE) + sglid, sgid * SUBGROUP_SIZE)];
-                    uint value_offset = FUNC_CALL(get_input2_index)(OPTIONAL_SHAPE_INFO_TENSOR b_idx, b1_idx, 0, 0, start_partition_idx + (seq_len * SUBGROUP_SIZE) + sglid, sgid * SUBGROUP_SIZE);
+                    const uint b_idx = beam_table[FUNC_CALL(get_bt_index_value)(OPTIONAL_SHAPE_INFO_TENSOR b0_idx, b1_idx, 0, 0, start_partition_idx + (seq_len * SUBGROUP_SIZE) + sglid, v_block_base)];
+                    uint value_offset = FUNC_CALL(get_input2_index)(OPTIONAL_SHAPE_INFO_TENSOR b_idx, b1_idx, 0, 0, start_partition_idx + (seq_len * SUBGROUP_SIZE) + sglid, v_block_base);
     #endif
                 #else
                     const uint b_idx = b_v_idx;
                 #if IS_INT4_COMPRESSED
                     uint value_offset = value_base_s1 + (start_partition_idx + (seq_len * SUBGROUP_SIZE)) * value_pitch;
                 #elif defined(INPUT2_DIMS_ORDER)
-                    uint value_offset = FUNC_CALL(get_input2_index)(OPTIONAL_SHAPE_INFO_TENSOR b_idx, b1_idx, 0, 0, start_partition_idx + (seq_len * SUBGROUP_SIZE), head_size_idx);
+                    uint value_offset = FUNC_CALL(get_input2_index)(OPTIONAL_SHAPE_INFO_TENSOR b_idx, b1_idx, 0, 0, start_partition_idx + (seq_len * SUBGROUP_SIZE), v_read_x);
                 #else
-                    uint value_offset = INPUT2_GET_INDEX(b_idx, b1_idx, start_partition_idx + (seq_len * SUBGROUP_SIZE), head_size_idx);
+                    uint value_offset = INPUT2_GET_INDEX(b_idx, b1_idx, start_partition_idx + (seq_len * SUBGROUP_SIZE), v_read_x);
                 #endif
             #endif
 #endif
@@ -2810,13 +2901,26 @@ KERNEL(sdpa_opt)(
                 #endif
                     } // unroll_for
                 #if defined(V_HEAD_SIZE_LEFTOVER) && !(IS_INT4_COMPRESSED && defined(V_HEAD_STRIDED))
-                    } else if (head_size_idx < V_HEAD_SIZE) {
-                    // read values element by element
+                    } else {
+                    // read values element by element; keep collective broadcasts uniform across all lanes
                         unroll_for (uint i = 0; i < SUBGROUP_SIZE; i++) {
                         #ifdef BEAM_TABLE_TYPE
-                            const INPUT2_TYPE value_packed = value_input[VALUE_BROADCAST_OFFSET(value_offset, i)];
+                            const uint value_offset_i = VALUE_BROADCAST_OFFSET(value_offset, i);
+                            #if IS_INT4_COMPRESSED
+                            const INPUT2_TYPE value_packed = (val_packed_x_s1 + sglid < V_HEAD_SIZE / 2) ? value_input[value_offset_i + sglid] : INPUT2_VAL_ZERO;
+                            #elif defined(V_HEAD_STRIDED)
+                            const INPUT2_TYPE value_packed = (head_size_idx < V_HEAD_SIZE) ? value_input[value_offset_i] : INPUT2_VAL_ZERO;
+                            #else
+                            const INPUT2_TYPE value_packed = (head_size_idx < V_HEAD_SIZE) ? value_input[value_offset_i + sglid] : INPUT2_VAL_ZERO;
+                            #endif
                         #else
-                            const INPUT2_TYPE value_packed = value_input[value_offset];
+                            #if IS_INT4_COMPRESSED
+                            const INPUT2_TYPE value_packed = (val_packed_x_s1 + sglid < V_HEAD_SIZE / 2) ? value_input[value_offset + sglid] : INPUT2_VAL_ZERO;
+                            #elif defined(V_HEAD_STRIDED)
+                            const INPUT2_TYPE value_packed = (head_size_idx < V_HEAD_SIZE) ? value_input[value_offset] : INPUT2_VAL_ZERO;
+                            #else
+                            const INPUT2_TYPE value_packed = (head_size_idx < V_HEAD_SIZE) ? value_input[value_offset + sglid] : INPUT2_VAL_ZERO;
+                            #endif
                         #endif
                         #if IS_KV_COMPRESSED && IS_INT4_COMPRESSED
                             INPUT2_TYPE needed_byte_elt = intel_sub_group_shuffle(value_packed, shuffle_src_s1);
@@ -2834,7 +2938,10 @@ KERNEL(sdpa_opt)(
                         #endif
                             const SOFTMAX_ACCUMULATOR_TYPE value_val_f = TO_SOFTMAX_ACCUMULATOR_TYPE(value_val);
                             unroll_for (uint seq_idx = 0; seq_idx < TARGET_SEQ_LEN_BLOCK_SIZE; seq_idx++) {
-                                acc_output_res[seq_idx] = mad(sub_group_broadcast(qk_val[seq_idx], i), value_val_f, acc_output_res[seq_idx]);
+                                const SOFTMAX_ACCUMULATOR_TYPE qk_bcast = sub_group_broadcast(qk_val[seq_idx], i);
+                                if (head_size_idx < V_HEAD_SIZE) {
+                                    acc_output_res[seq_idx] = mad(qk_bcast, value_val_f, acc_output_res[seq_idx]);
+                                }
                             }
                         #ifndef BEAM_TABLE_TYPE
                             value_offset += value_pitch;
@@ -2861,7 +2968,7 @@ KERNEL(sdpa_opt)(
                     uint value_offset = INPUT2_OFFSET +
                                         value_seq_offset * value_pitch +
                                         heads_dim * V_HEAD_SIZE +
-                                        (start_partition_idx + seq_len_leftovers_start) * value_pitch + head_size_idx;
+                                        (start_partition_idx + seq_len_leftovers_start) * value_pitch + v_block_base;
 
 #else // !IS_PAGED_ATTENTION
 #ifdef BEAM_TABLE_TYPE
@@ -2869,17 +2976,17 @@ KERNEL(sdpa_opt)(
                     const uint b_idx = beam_table[FUNC_CALL(get_bt_index_value)(OPTIONAL_SHAPE_INFO_TENSOR b0_idx, b1_idx, 0, 0, start_partition_idx + seq_len_leftovers_start + sglid, val_packed_x_s1)];
                     const uint value_offset = FUNC_CALL(get_input2_index)(OPTIONAL_SHAPE_INFO_TENSOR b_idx, b1_idx, 0, 0, start_partition_idx + seq_len_leftovers_start + sglid, val_packed_x_s1);
     #else
-                    const uint b_idx = beam_table[FUNC_CALL(get_bt_index_value)(OPTIONAL_SHAPE_INFO_TENSOR b0_idx, b1_idx, 0, 0, start_partition_idx + seq_len_leftovers_start + sglid, sgid * SUBGROUP_SIZE)];
-                    const uint value_offset = FUNC_CALL(get_input2_index)(OPTIONAL_SHAPE_INFO_TENSOR b_idx, b1_idx, 0, 0, start_partition_idx + seq_len_leftovers_start + sglid, sgid * SUBGROUP_SIZE);
+                    const uint b_idx = beam_table[FUNC_CALL(get_bt_index_value)(OPTIONAL_SHAPE_INFO_TENSOR b0_idx, b1_idx, 0, 0, start_partition_idx + seq_len_leftovers_start + sglid, v_block_base)];
+                    const uint value_offset = FUNC_CALL(get_input2_index)(OPTIONAL_SHAPE_INFO_TENSOR b_idx, b1_idx, 0, 0, start_partition_idx + seq_len_leftovers_start + sglid, v_block_base);
     #endif
 #else
                     const uint b_idx = b_v_idx;
     #if IS_INT4_COMPRESSED
                     uint value_offset = value_base_s1 + (start_partition_idx + seq_len_leftovers_start) * value_pitch;
     #elif defined(INPUT2_DIMS_ORDER)
-                    uint value_offset = FUNC_CALL(get_input2_index)(OPTIONAL_SHAPE_INFO_TENSOR b_idx, b1_idx, 0, 0, start_partition_idx + seq_len_leftovers_start, head_size_idx);
+                    uint value_offset = FUNC_CALL(get_input2_index)(OPTIONAL_SHAPE_INFO_TENSOR b_idx, b1_idx, 0, 0, start_partition_idx + seq_len_leftovers_start, v_read_x);
     #else
-                    uint value_offset = INPUT2_GET_INDEX(b_idx, b1_idx, start_partition_idx + seq_len_leftovers_start, head_size_idx);
+                    uint value_offset = INPUT2_GET_INDEX(b_idx, b1_idx, start_partition_idx + seq_len_leftovers_start, v_read_x);
     #endif
 #endif
 #endif
@@ -2896,13 +3003,31 @@ KERNEL(sdpa_opt)(
                     #if defined(V_HEAD_SIZE_LEFTOVER) && !(IS_INT4_COMPRESSED && defined(V_HEAD_STRIDED))
                         #ifdef BEAM_TABLE_TYPE
                         const uint value_offset_seq = VALUE_BROADCAST_OFFSET(value_offset, seq_len_idx);
-                        const INPUT2_TYPE value_packed = (head_size_idx < V_HEAD_SIZE) ? value_input[value_offset_seq] : INPUT2_VAL_ZERO;
+                        INPUT2_TYPE value_packed;
+                        if (sgid < SUBGROUPS_PER_WG - 1) {
+                            value_packed = VALUE_READ(value_input, value_offset_seq);
+                        } else {
+                            #if IS_INT4_COMPRESSED
+                            value_packed = (val_packed_x_s1 + sglid < V_HEAD_SIZE / 2) ? value_input[value_offset_seq + sglid] : INPUT2_VAL_ZERO;
+                            #elif defined(V_HEAD_STRIDED)
+                            value_packed = (head_size_idx < V_HEAD_SIZE) ? value_input[value_offset_seq] : INPUT2_VAL_ZERO;
+                            #else
+                            value_packed = (head_size_idx < V_HEAD_SIZE) ? value_input[value_offset_seq + sglid] : INPUT2_VAL_ZERO;
+                            #endif
+                        }
                         #else // !BEAM_TABLE_TYPE
                         INPUT2_TYPE value_packed;
-                        if (sgid < SUBGROUPS_PER_WG - 1)
+                        if (sgid < SUBGROUPS_PER_WG - 1) {
                             value_packed = VALUE_READ(value_input, value_offset);
-                        else  // not sglid < V_HEAD_SIZE_LEFTOVER: that is 0 when only K is unaligned
+                        } else { // not sglid < V_HEAD_SIZE_LEFTOVER: that is 0 when only K is unaligned
+                            #if IS_INT4_COMPRESSED
+                            value_packed = (val_packed_x_s1 + sglid < V_HEAD_SIZE / 2) ? value_input[value_offset + sglid] : INPUT2_VAL_ZERO;
+                            #elif defined(V_HEAD_STRIDED)
                             value_packed = (head_size_idx < V_HEAD_SIZE) ? value_input[value_offset] : INPUT2_VAL_ZERO;
+                            #else
+                            value_packed = (head_size_idx < V_HEAD_SIZE) ? value_input[value_offset + sglid] : INPUT2_VAL_ZERO;
+                            #endif
+                        }
                         #endif // BEAM_TABLE_TYPE
 
                     #else // !V_HEAD_SIZE_LEFTOVER
@@ -2930,7 +3055,10 @@ KERNEL(sdpa_opt)(
 
                         const SOFTMAX_ACCUMULATOR_TYPE value_val_f = TO_SOFTMAX_ACCUMULATOR_TYPE(value_val);
                         unroll_for (uint seq_idx = 0; seq_idx < TARGET_SEQ_LEN_BLOCK_SIZE; seq_idx++) {
-                            acc_output_res[seq_idx] = mad(sub_group_broadcast(qk_val[seq_idx], seq_len_idx), value_val_f, acc_output_res[seq_idx]);
+                            const SOFTMAX_ACCUMULATOR_TYPE qk_bcast = sub_group_broadcast(qk_val[seq_idx], seq_len_idx);
+                            if (head_size_idx < V_HEAD_SIZE) {
+                                acc_output_res[seq_idx] = mad(qk_bcast, value_val_f, acc_output_res[seq_idx]);
+                            }
                         }
 
 #ifndef BEAM_TABLE_TYPE
@@ -2969,7 +3097,7 @@ KERNEL(sdpa_opt)(
         // The running max/exp_sum were last written by work item 0 of the final partition; make them visible
         // to every subgroup before they are read below.
         barrier(CLK_LOCAL_MEM_FENCE);
-        SOFTMAX_ACCUMULATOR_TYPE sink_val = TO_SOFTMAX_ACCUMULATOR_TYPE(sink_ptr[b1_idx]);
+        SOFTMAX_ACCUMULATOR_TYPE sink_val = DECODE_SINK_VAL(sink_ptr[b1_idx]);
         unroll_for (uint seq_idx = 0; seq_idx < TARGET_SEQ_LEN_BLOCK_SIZE; seq_idx++) {
             SOFTMAX_ACCUMULATOR_TYPE max_prev = slm_max_val_prev[seq_idx];
             SOFTMAX_ACCUMULATOR_TYPE max_new = SOFTMAX_ACCUMULATOR_MAX_FUNC(max_prev, sink_val);
@@ -3185,6 +3313,8 @@ KERNEL(sdpa_opt_finalization_stage)(
         local_max_logit = folded_max;
     }
     SOFTMAX_ACCUMULATOR_TYPE global_max = sub_group_reduce_max(local_max_logit);
+    // All subgroups must finish reading tmp_slm before any subgroup overwrites it with local_exp_sum.
+    barrier(CLK_LOCAL_MEM_FENCE);
 
     // Update exp_sum with respect to the global maximum
     SOFTMAX_ACCUMULATOR_TYPE local_exp_sum = SOFTMAX_ACCUMULATOR_VAL_ZERO;

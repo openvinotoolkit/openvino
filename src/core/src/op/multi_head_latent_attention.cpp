@@ -93,6 +93,7 @@ void MultiHeadLatentAttention::validate_and_infer_types() {
     const auto output_shapes = shape_infer(this, ov::util::get_node_input_partial_shapes(*this));
     set_output_type(0, kv_type, output_shapes[0]);
     set_output_type(1, kv_type, output_shapes[1]);
+    set_input_is_relevant_to_shape(port(Inputs::TOTAL_SEQUENCE_LENGTH));
 }
 
 bool MultiHeadLatentAttention::visit_attributes(AttributeVisitor& visitor) {
