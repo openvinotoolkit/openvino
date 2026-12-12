@@ -4,10 +4,12 @@
 
 #pragma once
 
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <unordered_map>
+#include <vector>
 
 #include "lazy_tensor.hpp"
 #include "openvino/op/constant.hpp"
@@ -77,19 +79,39 @@ private:
         LazyTensor lt;
         ov::Tensor tensor;
         std::optional<ov::AnyMap> params;
+        std::optional<int64_t> owner_uid;
+        std::optional<int64_t> copy_from_uid;
         bool is_evaluated() const;
     };
     // Bank for specified device and their allocated memory
     struct DeviceBank {
         std::unordered_map<int64_t, StoredTensor> storage;
-        std::unordered_map<LazyTensor, int64_t, LazyTensor::Hash> registered_tensors;
+        std::unordered_multimap<LazyTensor, int64_t, LazyTensor::Hash> registered_tensors;
+        // A detached source cannot be identified safely by its former data address.
+        std::map<LazyTensor::Identity, int64_t, std::owner_less<LazyTensor::Identity>> registered_instances;
+        std::vector<LazyTensor> duplicates;
     };
     std::unordered_map<std::string, DeviceBank> m_device_banks;
 
-    void evaluate_cpu(DeviceBank& device_bank, const std::vector<LazyTensor>& to_process);
+    using Pending = std::vector<std::pair<int64_t, LazyTensor>>;
+    using Views = std::map<int64_t, int64_t>;
+
+    int64_t register_tensor(DeviceBank& device_bank,
+                            const LazyTensor& tensor,
+                            const std::string& device,
+                            const ov::AnyMap& params);
+    int64_t register_view(DeviceBank& device_bank,
+                          const LazyTensor& tensor,
+                          int64_t owner_uid,
+                          const std::string& device,
+                          const ov::AnyMap& params);
+    void bind_views(DeviceBank& device_bank, const Views& views, const std::string& device);
+
+    void evaluate_cpu(DeviceBank& device_bank, const Pending& to_process, bool defer_detach);
     void evaluate_and_allocate_on_device(DeviceBank& device_bank,
-                                         const std::vector<LazyTensor>& to_process,
-                                         const std::string& device);
+                                         Pending to_process,
+                                         const std::string& device,
+                                         bool defer_detach);
 
     void serialize(ov::npuw::orc::Stream& stream);
     void deserialize(ov::npuw::orc::Stream& stream);

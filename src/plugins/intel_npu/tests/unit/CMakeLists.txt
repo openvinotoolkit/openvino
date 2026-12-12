@@ -276,6 +276,7 @@ target_sources(${TARGET_NAME} PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/npuw/make_tensor_slice_bounds_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/npuw/lp_strided_kv_copy_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/npuw/moe_topology_test.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/npuw/weights_bank_alias_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/npuw/untangle_weight_converts_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/transformations/shared_weights_utils_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/npuw/weights_bank_test.cpp

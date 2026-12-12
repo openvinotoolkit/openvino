@@ -19,6 +19,7 @@ namespace weights {
 // Forward declaration
 class LazyTensor;
 struct LazyTensorImpl;
+struct LazyTensorTestAccess;
 
 namespace op {
 class Const;
@@ -28,10 +29,13 @@ class Permute;
 class Convert;
 class Gather;
 class Subtract128;
+class Reshape;
 }  // namespace op
 
 class LazyTensor {
 public:
+    using Identity = std::weak_ptr<const LazyTensorImpl>;
+
     class Hash {
     public:
         std::size_t operator()(const LazyTensor& lt) const;
@@ -43,7 +47,8 @@ public:
                                    ov::npuw::weights::op::Permute,
                                    ov::npuw::weights::op::Convert,
                                    ov::npuw::weights::op::Gather,
-                                   ov::npuw::weights::op::Subtract128>;
+                                   ov::npuw::weights::op::Subtract128,
+                                   ov::npuw::weights::op::Reshape>;
 
     LazyTensor() = default;
     LazyTensor(const std::shared_ptr<ov::op::v0::Constant>& const_ptr);
@@ -61,12 +66,18 @@ public:
     LazyTensor permute(const std::vector<std::size_t>& axes);
     LazyTensor convert(const ov::element::Type& type);
     LazyTensor subtract_128();
+    // Bank-internal views are not part of the serialized model format.
+    LazyTensor reshape(const ov::Shape& shape) const;
+    LazyTensor reshape_source() const;
+    ov::Tensor reshape_view(const ov::Tensor& owner) const;
+    LazyTensor canonical_source() const;
 
     bool operator==(const LazyTensor& other) const;
     bool operator!=(const LazyTensor& other) const;
 
     ov::Tensor eval() const;
     std::size_t get_hash() const;
+    Identity identity() const;
     std::vector<Transform> get_transformations() const;
     void detach();
 
@@ -76,11 +87,15 @@ public:
     };
     Meta eval_meta() const;
 
+    const void* const_data_ptr() const;
+    bool shares_immutable_source(const LazyTensor& other) const;
+
     void read_weight(const ov::npuw::s11n::WeightsContext& ctx);
     operator bool() const;
 
 private:
     friend void ov::npuw::orc::serialize(ov::npuw::orc::Stream& stream, LazyTensor& var);
+    friend struct LazyTensorImpl;
     void serialize(ov::npuw::orc::Stream& stream);
     std::shared_ptr<LazyTensorImpl> m_impl = nullptr;
 };
@@ -91,6 +106,7 @@ namespace op {
 // instead of changing the existing v0 layout.
 class Const {
     friend struct ov::npuw::weights::LazyTensorImpl;
+    friend struct ov::npuw::weights::LazyTensorTestAccess;
 
 public:
     static constexpr std::uint16_t kVersion = 0u;
@@ -99,6 +115,8 @@ public:
     explicit Const(const std::shared_ptr<ov::op::v0::Constant>& n);
     std::size_t hash() const;
     bool operator==(const Const& other) const;
+    const void* data_ptr() const;
+    bool shares_immutable_source(const Const& other) const;
     ov::Tensor eval() const;
     LazyTensor::Meta eval_meta() const;
     void read_weight(const ov::npuw::s11n::WeightsContext& ctx);
@@ -116,6 +134,8 @@ private:
     const void* m_cached_ptr = nullptr;
     std::size_t m_offset = 0;
     std::size_t m_byte_size = 0;
+    std::weak_ptr<const ov::AlignedBuffer> m_immutable_source;
+    bool m_detached = false;
     ov::Tensor m_read_from_bin;
     std::string m_weights_path;
     ov::FileHandleProvider m_handle_provider = nullptr;
@@ -239,6 +259,24 @@ public:
 
 private:
     LazyTensor tensor;
+};
+
+class Reshape {
+    friend struct ov::npuw::weights::LazyTensorImpl;
+
+public:
+    Reshape(const LazyTensor& source, ov::Shape shape);
+    std::size_t hash() const;
+    bool operator==(const Reshape& other) const;
+    ov::Tensor eval() const;
+    ov::Tensor view(const ov::Tensor& owner) const;
+    LazyTensor::Meta eval_meta() const;
+    void read_weight(const ov::npuw::s11n::WeightsContext& ctx);
+    void detach();
+
+private:
+    LazyTensor tensor;
+    ov::Shape shape;
 };
 
 class Gather {
