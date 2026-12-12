@@ -236,8 +236,6 @@ Pooling::Pooling(const std::shared_ptr<ov::Node>& op, const GraphContext::CPtr& 
     } else if (auto maxPoolOp_v8 = ov::as_type_ptr<const ov::op::v8::MaxPool>(op)) {
         isNotMaxPool1 = true;
         get_attributes(poolingAttrs.dilation, maxPoolOp_v8->get_dilations());
-    } else if (auto maxPoolOp_v1 = ov::as_type_ptr<const ov::op::v1::MaxPool>(op)) {
-        poolingAttrs.dilation.resize(poolingAttrs.kernel.size(), 1);
     } else if (auto avgPoolOpBase = ov::as_type_ptr<const ov::op::util::AvgPoolBase>(op)) {
         algorithm = Algorithm::PoolingAvg;
         poolingAttrs.exclude_pad = avgPoolOpBase->get_exclude_pad();
@@ -246,14 +244,15 @@ Pooling::Pooling(const std::shared_ptr<ov::Node>& op, const GraphContext::CPtr& 
         get_attributes(poolingAttrs.stride, avgPoolOpBase->get_strides());
         if (auto avgPoolV16 = ov::as_type_ptr<const ov::op::v16::AvgPool>(op)) {
             get_attributes(poolingAttrs.dilation, avgPoolV16->get_dilations());
-        } else {
-            poolingAttrs.dilation.resize(poolingAttrs.kernel.size(), 1);
         }
         get_attributes(poolingAttrs.data_pad_begin, avgPoolOpBase->get_pads_begin());
         get_attributes(poolingAttrs.data_pad_end, avgPoolOpBase->get_pads_end());
         poolingAttrs.auto_pad =
             (any_of(avgPoolOpBase->get_auto_pad(), ov::op::PadType::SAME_LOWER, ov::op::PadType::SAME_UPPER));
     }
+    // An empty dilation list (MaxPool-1, AvgPool-1/14, or left empty on MaxPool-8/14 and AvgPool-16) means 1 on every
+    // spatial axis, as in shape inference.
+    poolingAttrs.dilation.resize(poolingAttrs.kernel.size(), 1);
     poolingAttrs.algorithm = algorithm;
 }
 
@@ -327,7 +326,9 @@ void Pooling::getSupportedDescriptors() {
         auto inDims = inShape.getStaticDims();
         for (size_t i = 0; i < inDims.size() - 2; i++) {
             if (origDims[i + 2] == Shape::UNDEFINED_DIM) {
-                inDims[i + 2] = std::min<Dim>(origMaxDims[i + 2], std::max<Dim>(inDims[i + 2], poolingAttrs.kernel[i]));
+                // The dummy input must hold the dilated kernel, or shape inference rejects it.
+                const auto dilatedKernel = (poolingAttrs.kernel[i] - 1) * poolingAttrs.dilation[i] + 1;
+                inDims[i + 2] = std::min<Dim>(origMaxDims[i + 2], std::max<Dim>(inDims[i + 2], dilatedKernel));
             }
         }
         inShape = Shape(inDims);
