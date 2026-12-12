@@ -70,7 +70,9 @@ std::vector<TRShape> shape_infer(const ExtractImagePatches* op, const std::vecto
             auto rate_it = rates.cbegin();
 
             for (size_t i = num_non_spatial_dims; i < input_shape.size(); ++i, ++stride_it, ++size_it, ++rate_it) {
-                out_it = dim::ceil_div(input_shape[i] - ((*rate_it) * (*size_it - 1)), *stride_it);
+                // A zero size is allowed and gives no patch elements, so it must not wrap (size - 1) around.
+                const auto dilated_size = (*size_it == 0) ? size_t{0} : (*rate_it) * (*size_it - 1);
+                out_it = dim::ceil_div(input_shape[i] - dilated_size, *stride_it);
             }
         } else {
             std::transform(input_shape.begin() + num_non_spatial_dims,
