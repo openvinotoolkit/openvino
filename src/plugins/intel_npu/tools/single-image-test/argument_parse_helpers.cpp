@@ -47,7 +47,8 @@ DEFINE_string(shape, "",
         "Optional. Set shape for model input. For example, \"input1[1,3,224,224],input2[1,4]\" or \"[1,3,224,224]\""
         " in case of one input size. This parameter affects model input shape and can be dynamic."
         " For dynamic dimensions use symbol `?` or '-1'. Ex. [?,3,?,?]."
-        " For bounded dimensions specify range 'min..max'. Ex. [1..10,3,?,?].");
+        " For bounded dimensions specify range 'min..max'. Ex. [1..10,3,?,?]."
+        " The shape is given in the user layout (--il), not in the model layout (--iml).");
 DEFINE_string(data_shape, "",
         "Required for models with dynamic shapes. Set shape for input blobs. Only one shape can be set per input."
         " In case of one input size: \"[1,3,224,224]\", applied to every dynamic input."
