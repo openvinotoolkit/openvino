@@ -1367,16 +1367,17 @@ public:
         auto input0_mem = engine.allocate_memory(input0_layout);
         auto input1_mem = engine.allocate_memory(input1_layout);
 
-        // Create test data: very small uniform values to expose FP16 precision loss
-        // When 4096 values of ~0.0001f are accumulated in FP16, precision loss is significant
+        // Create test data: small uniform values to expose FP16 precision loss
+        // When 4096 products of ~0.0001f are accumulated in FP16, precision loss is significant
         // because FP16 has only 10-bit mantissa
         std::vector<ov::float16> input0_data(batch_size * m_size * k_size);
         std::vector<ov::float16> input1_data(batch_size * k_size * n_size);
 
-        // Fill with small identical values: 0.0001f
-        // Sum = 4096 * 0.0001 * 0.0001 = 0.04096 per output element
-        // FP16 accumulation will lose precision over 4096 additions
-        const float val = 0.0001f;
+        // Fill with small identical values: 0.01f
+        // Sum = 4096 * 0.01 * 0.01 = 0.4096 per output element
+        // An FP16 running sum stops growing at 0.25, where half of its ULP (2^-13) exceeds each product.
+        // Each product (~1e-4) is a normal FP16 value: the kernel accumulates the products of a K tile in FP16.
+        const float val = 0.01f;
         for (size_t i = 0; i < input0_data.size(); ++i) {
             input0_data[i] = ov::float16(val);
         }
@@ -1441,6 +1442,105 @@ public:
                 << ", CPU=" << cpu_val
                 << ", RelError=" << rel_error
                 << " (expected < " << tolerance << ")";
+        }
+    }
+
+    // Accuracy of the static FP16 gemm_tiled_opt kernel over a long K: the products of each K tile (SIMD width, 8 or 16)
+    // are accumulated in FP16, and each tile partial sum is merged into a float running sum.
+    // - The first 16 products of every output sum to 64..144 (magnitudes 2..3 x 2..3, signs alternating by row and column).
+    // - Every later K tile adds less than 0.03 (products 0.125 x 0.015), less than half of the FP16 ULP of the running sum
+    //   (0.03125 at 64): a pure FP16 running sum stagnates and loses about 5.7 over K = 3072. Each product and each tile
+    //   partial sum is a normal FP16 value, so the FP16 tile partial sums lose less than 0.03 in total.
+    // - The products of the K leftover (K % 16 != 0) are large too, so that the leftover tile must be merged as well.
+    void test_fp16_k_tile_accumulation_accuracy(size_t batch_size, size_t m_size, size_t n_size, size_t k_size,
+                                                bool transpose_input0, bool transpose_input1) {
+        tests::random_generator rg;
+        rg.set_seed(GET_SUITE_NAME);
+
+        auto& engine = get_test_engine();
+
+        const size_t k_full_tiles_end = k_size / 16 * 16;
+        auto is_large = [&](size_t k) { return k < 16 || k >= k_full_tiles_end; };
+        auto row_sign = [](size_t m) { return m % 2 == 0 ? 1.0f : -1.0f; };
+        auto col_sign = [](size_t n) { return n % 2 == 0 ? -1.0f : 1.0f; };
+
+        // Logical A [batch, M, K] and B [batch, K, N]
+        auto a_large = rg.generate_random_1d<float>(batch_size * m_size * k_size, 2, 3, 2);
+        auto b_large = rg.generate_random_1d<float>(batch_size * k_size * n_size, 2, 3, 2);
+        std::vector<ov::float16> a(a_large.size());
+        std::vector<ov::float16> b(b_large.size());
+        std::vector<ov::float16> input0_data(a.size());
+        std::vector<ov::float16> input1_data(b.size());
+        for (size_t bi = 0; bi < batch_size; ++bi) {
+            for (size_t m = 0; m < m_size; ++m) {
+                for (size_t k = 0; k < k_size; ++k) {
+                    const size_t idx = (bi * m_size + m) * k_size + k;
+                    a[idx] = ov::float16(row_sign(m) * (is_large(k) ? a_large[idx] : 0.125f));
+                    input0_data[transpose_input0 ? (bi * k_size + k) * m_size + m : idx] = a[idx];
+                }
+            }
+            for (size_t k = 0; k < k_size; ++k) {
+                for (size_t n = 0; n < n_size; ++n) {
+                    const size_t idx = (bi * k_size + k) * n_size + n;
+                    b[idx] = ov::float16(col_sign(n) * (is_large(k) ? b_large[idx] : 0.015f));
+                    input1_data[transpose_input1 ? (bi * n_size + n) * k_size + k : idx] = b[idx];
+                }
+            }
+        }
+
+        auto input0_shape = transpose_input0 ? ov::Shape{batch_size, 1, k_size, m_size} : ov::Shape{batch_size, 1, m_size, k_size};
+        auto input1_shape = transpose_input1 ? ov::Shape{batch_size, 1, n_size, k_size} : ov::Shape{batch_size, 1, k_size, n_size};
+        auto input0_layout = layout{ov::PartialShape(input0_shape), data_types::f16, format::bfyx};
+        auto input1_layout = layout{ov::PartialShape(input1_shape), data_types::f16, format::bfyx};
+        auto input0_mem = engine.allocate_memory(input0_layout);
+        auto input1_mem = engine.allocate_memory(input1_layout);
+        set_values(input0_mem, input0_data);
+        set_values(input1_mem, input1_data);
+
+        topology topology;
+        topology.add(input_layout("input0", input0_layout),
+                     input_layout("input1", input1_layout),
+                     gemm("gemm", {input_info("input0"), input_info("input1")}, data_types::f16, transpose_input0, transpose_input1, 1.0f, 0.0f));
+
+        ExecutionConfig config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::optimize_data(true));
+        ov::intel_gpu::ImplementationDesc gemm_impl = { format::bfyx, "gemm_tiled_opt", impl_types::ocl };
+        config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{ {"gemm", gemm_impl} }));
+        network::ptr network = get_network(engine, topology, config, get_test_stream_ptr(), false);
+        network->set_input_data("input0", input0_mem);
+        network->set_input_data("input1", input1_mem);
+
+        auto inst = network->get_primitive("gemm");
+        auto impl = inst->get_impl();
+        ASSERT_TRUE(impl != nullptr);
+        ASSERT_FALSE(impl->is_dynamic());
+        ASSERT_EQ(impl->get_kernel_name(), "gemm_tiled_opt");
+
+        auto outputs = network->execute();
+        auto output_mem = outputs.at("gemm").get_memory();
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> output_ptr(output_mem, get_test_stream());
+        ASSERT_EQ(output_ptr.size(), batch_size * m_size * n_size);
+
+        // Reference in double from the FP16 inputs
+        std::vector<double> ref(batch_size * m_size * n_size, 0.0);
+        for (size_t bi = 0; bi < batch_size; ++bi) {
+            for (size_t m = 0; m < m_size; ++m) {
+                double* ref_row = &ref[(bi * m_size + m) * n_size];
+                for (size_t k = 0; k < k_size; ++k) {
+                    const double a_val = static_cast<float>(a[(bi * m_size + m) * k_size + k]);
+                    const ov::float16* b_row = &b[(bi * k_size + k) * n_size];
+                    for (size_t n = 0; n < n_size; ++n) {
+                        ref_row[n] += a_val * static_cast<float>(b_row[n]);
+                    }
+                }
+            }
+        }
+
+        // |ref| < 256: the FP16 output rounds by up to 0.0625, and the FP16 tile partial sums lose less than 0.03.
+        const float tolerance = 0.125f;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            ASSERT_NEAR(static_cast<float>(output_ptr[i]), ref[i], tolerance)
+                << "b=" << i / (m_size * n_size) << " m=" << i / n_size % m_size << " n=" << i % n_size;
         }
     }
 
@@ -3964,6 +4064,52 @@ TEST_F(gemm_gpu_tests, fp16_accumulator_accuracy) {
 TEST_F(gemm_gpu_tests, fp16_accumulator_accuracy_cached) {
     // Test for FP16 accumulator accuracy fix with caching
     this->test_fp16_accumulator_accuracy(true);
+}
+
+// FP16 K tile partial sums merged into a float running sum, on each path of the static gemm_tiled_opt kernel
+TEST_F(gemm_gpu_tests, fp16_k_tile_accumulation_row_pairs) {
+    // SIMD16 (batch > 1), TILE_N 32, M % 16 == 0: rows computed in pairs
+    this->test_fp16_k_tile_accumulation_accuracy(/*batch*/2, /*M*/128, /*N*/128, /*K*/3072, false, false);
+}
+
+TEST_F(gemm_gpu_tests, fp16_k_tile_accumulation_row_pairs_input1_transposed) {
+    // SIMD16 (transposed input1), TILE_N 32, M % 16 == 0: rows computed in pairs, B tile of a Y_LAST input1
+    this->test_fp16_k_tile_accumulation_accuracy(/*batch*/1, /*M*/128, /*N*/128, /*K*/3072, false, true);
+}
+
+TEST_F(gemm_gpu_tests, fp16_k_tile_accumulation_n_tile_32_m_leftover) {
+    // SIMD16, TILE_N 32, M % 16 != 0: rows computed one at a time
+    this->test_fp16_k_tile_accumulation_accuracy(/*batch*/2, /*M*/136, /*N*/128, /*K*/3072, false, false);
+}
+
+TEST_F(gemm_gpu_tests, fp16_k_tile_accumulation_n_tile_16) {
+    // SIMD16, TILE_N 16
+    this->test_fp16_k_tile_accumulation_accuracy(/*batch*/2, /*M*/64, /*N*/64, /*K*/3072, false, false);
+}
+
+TEST_F(gemm_gpu_tests, fp16_k_tile_accumulation_simd8) {
+    // SIMD8 (batch 1, no transposes, M, K and N aligned) where supported: K tiles of 8 products
+    this->test_fp16_k_tile_accumulation_accuracy(/*batch*/1, /*M*/64, /*N*/64, /*K*/3072, false, false);
+}
+
+TEST_F(gemm_gpu_tests, fp16_k_tile_accumulation_input0_transposed) {
+    // SIMD16, TILE_N 32, transposed input0 (TN)
+    this->test_fp16_k_tile_accumulation_accuracy(/*batch*/1, /*M*/128, /*N*/128, /*K*/3072, true, false);
+}
+
+TEST_F(gemm_gpu_tests, fp16_k_tile_accumulation_both_transposed) {
+    // SIMD16, TILE_N 32, transposed input0 and input1 (TT)
+    this->test_fp16_k_tile_accumulation_accuracy(/*batch*/1, /*M*/128, /*N*/128, /*K*/3072, true, true);
+}
+
+TEST_F(gemm_gpu_tests, fp16_k_tile_accumulation_k_leftover) {
+    // SIMD16, TILE_N 16, K % 16 == 2: static K leftover
+    this->test_fp16_k_tile_accumulation_accuracy(/*batch*/1, /*M*/64, /*N*/64, /*K*/3074, false, false);
+}
+
+TEST_F(gemm_gpu_tests, fp16_k_tile_accumulation_k_leftover_input1_transposed) {
+    // SIMD16, TILE_N 16, odd K (K % 16 == 9, A not read in blocks), transposed input1
+    this->test_fp16_k_tile_accumulation_accuracy(/*batch*/1, /*M*/64, /*N*/64, /*K*/3081, false, true);
 }
 
 TEST_F(gemm_gpu_tests, transpose_matmul_dynamic_4d_cached) {

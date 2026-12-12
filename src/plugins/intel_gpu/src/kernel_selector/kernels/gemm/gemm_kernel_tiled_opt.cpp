@@ -316,8 +316,9 @@ JitConstants GemmKernelTiledOpt::GetJitConstants(const gemm_params& params) cons
         });
     }
 
-    // FP32 accumulator is only used for static shape.
-    // In shape‑agnostic, the use of an FP32 accumulator leads to a 2–3× performance slowdown.
+    // FP32 accumulator is only used for static shape: the products of each K tile are accumulated in FP16
+    // at the native FMA rate, and each tile partial sum is merged into the FP32 running sum (ACC_FLOATN).
+    // In shape-agnostic kernels, the FP16 accumulator is kept.
     bool is_fp16_acc = (params.inputs[0].GetDType() == Datatype::F16) || (params.inputs[1].GetDType() == Datatype::F16);
     if (is_fp16_acc && !params.is_shape_agnostic) {
         jit.AddConstants({MakeJitConstant("USE_FP16_ACC", is_fp16_acc)});
@@ -348,13 +349,8 @@ JitConstants GemmKernelTiledOpt::GetJitConstants(const gemm_params& params) cons
     // Define type conversion macros
     if (is_fp16_acc) {
         jit.AddConstant(MakeJitConstant("TO_ACCUMULATOR_TYPE_VEC(x)", b_vec_size > 1 ? "CAT(convert_, ACCUMULATOR_TYPE_VEC)(x)" : "(x)"));
-        jit.AddConstant(MakeJitConstant("ACC_CAST_A(x)", "convert_float(x)"));
-        jit.AddConstant(MakeJitConstant("ACC_CAST_B(x)", b_vec_size > 1 ? std::string("CAT(convert_float, B_VEC_SIZE)((CAT(INPUT1_TYPE, B_VEC_SIZE))(x))")
-                                                                        : "convert_float(x)"));
     } else {
         jit.AddConstant(MakeJitConstant("TO_ACCUMULATOR_TYPE_VEC(x)", "(x)"));
-        jit.AddConstant(MakeJitConstant("ACC_CAST_A(x)", "(INPUT0_TYPE)(x)"));
-        jit.AddConstant(MakeJitConstant("ACC_CAST_B(x)", "(x)"));
     }
 
     if (!params.fused_ops.empty()) {
