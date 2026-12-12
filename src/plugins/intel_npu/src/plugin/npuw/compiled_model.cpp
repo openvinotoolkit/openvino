@@ -32,6 +32,7 @@
 #include "orc/schema_npuw.hpp"
 #include "pa_compiled_model.hpp"
 #include "partitioning/patterns/opt.hpp"
+#include "pipelines/bagel/bagel_compiled_model.hpp"
 #include "pipelines/kokoro/kokoro_compiled_model.hpp"
 #include "pipelines/vision_merger/vision_merger_compiled_model.hpp"
 #include "plugin.hpp"
@@ -342,6 +343,7 @@ std::shared_ptr<ov::npuw::ICompiledModel> ov::npuw::ICompiledModel::create(
     auto use_pa_key = ov::intel_npu::npuw::pa::enabled.name();
     auto use_kokoro_key = ov::intel_npu::npuw::kokoro::enabled.name();
     auto use_vision_merger_key = ov::intel_npu::npuw::vision_merger::enabled.name();
+    auto use_bagel_key = ov::intel_npu::npuw::bagel::enabled.name();
 
     // Drop CACHE_DIR from the config
     // If it's present we will be utilizing .*CompiledModel's import
@@ -353,6 +355,7 @@ std::shared_ptr<ov::npuw::ICompiledModel> ov::npuw::ICompiledModel::create(
     const bool llm_requested = properties.count(use_llm_key) && properties.at(use_llm_key).as<bool>() == true;
     const bool pa_requested = properties.count(use_pa_key) && properties.at(use_pa_key).as<bool>() == true;
     const bool kokoro_requested = properties.count(use_kokoro_key) && properties.at(use_kokoro_key).as<bool>() == true;
+    const bool bagel_requested = properties.count(use_bagel_key) && properties.at(use_bagel_key).as<bool>() == true;
     const bool vision_merger_requested =
         properties.count(use_vision_merger_key) && properties.at(use_vision_merger_key).as<bool>() == true;
     if (!vision_merger_requested) {
@@ -360,15 +363,24 @@ std::shared_ptr<ov::npuw::ICompiledModel> ov::npuw::ICompiledModel::create(
         config.erase(use_vision_merger_key);
         config.erase(ov::intel_npu::npuw::vision_merger::max_len.name());
     }
+    if (!bagel_requested) {
+        config.erase(use_bagel_key);
+        config.erase(ov::intel_npu::npuw::bagel::seq_buckets.name());
+        config.erase(ov::intel_npu::npuw::bagel::kv_buckets.name());
+        config.erase(ov::intel_npu::npuw::bagel::fold_mask.name());
+    }
 
     const bool gqa_explicitly_set = properties.count(use_gqa_key) > 0;
     const bool gqa_explicitly_disabled = gqa_explicitly_set && properties.at(use_gqa_key).as<bool>() == false;
     const bool gqa_requested = gqa_explicitly_set && properties.at(use_gqa_key).as<bool>() == true;
     // Auto-detect GQA models unless NPUW_GQA=NO or another front-end was explicitly requested.
     const bool gqa_detected = !gqa_explicitly_disabled && !flux2_requested && !llm_requested && !pa_requested &&
-                              !kokoro_requested && ov::npuw::GQACompiledModel::supports(model);
+                              !kokoro_requested && !bagel_requested && ov::npuw::GQACompiledModel::supports(model);
 
-    if (flux2_requested) {
+    if (bagel_requested) {
+        LOG_INFO("ov::npuw::BagelCompiledModel will be created.");
+        compiled_model = std::make_shared<ov::npuw::BagelCompiledModel>(model, plugin, config);
+    } else if (flux2_requested) {
         LOG_INFO("ov::npuw::Flux2CompiledModel will be created.");
         compiled_model = std::make_shared<ov::npuw::Flux2CompiledModel>(model, plugin, config);
     } else if (vision_merger_requested) {
@@ -2900,12 +2912,21 @@ std::pair<std::string, PropertyNormalizer> typed_property(const ov::Property<T, 
                 return ov::Any(value.as<T>());
             }};
 }
-}  // anonymous namespace
 
-void ov::npuw::CompiledModel::set_property(const ov::AnyMap& properties) {
-    // Properties which can be changed after compilation.
+// Properties which can be changed after compilation.
+const std::unordered_map<std::string, PropertyNormalizer>& runtime_mutable_properties() {
     static const std::unordered_map<std::string, PropertyNormalizer> runtime_mutable = {
         typed_property(ov::hint::model_priority)};
+    return runtime_mutable;
+}
+}  // anonymous namespace
+
+bool ov::npuw::CompiledModel::is_runtime_mutable_property(const std::string& key) {
+    return runtime_mutable_properties().count(key) > 0;
+}
+
+void ov::npuw::CompiledModel::set_property(const ov::AnyMap& properties) {
+    const auto& runtime_mutable = runtime_mutable_properties();
 
     ov::AnyMap updates;
     for (const auto& [key, value] : properties) {

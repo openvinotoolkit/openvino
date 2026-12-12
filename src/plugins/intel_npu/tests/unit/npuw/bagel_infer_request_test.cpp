@@ -1,0 +1,515 @@
+// Copyright (C) 2018-2026 Intel Corporation
+// SPDX-License-Identifier: Apache-2.0
+//
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <cstring>
+#include <limits>
+#include <map>
+#include <numeric>
+
+#include "llm_test_helpers.hpp"
+#include "openvino/op/add.hpp"
+#include "openvino/op/concat.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/gather.hpp"
+#include "openvino/op/matmul.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/op/reshape.hpp"
+#include "openvino/op/result.hpp"
+#include "openvino/op/transpose.hpp"
+#include "openvino/op/unsqueeze.hpp"
+#include "openvino/runtime/make_tensor.hpp"
+#include "pipelines/bagel/bagel_compiled_model.hpp"
+
+namespace {
+
+using ov::test::npuw::MockSubCompiledModel;
+using ov::test::npuw::NullPlugin;
+using Tensor = ov::SoPtr<ov::ITensor>;
+using Inputs = std::map<std::string, Tensor>;
+using ov::npuw::bagel::kMaskedOut;
+
+constexpr int64_t kHidden = 8, kHeads = 2, kHeadDim = 4, kVocab = 3;
+
+std::shared_ptr<ov::op::v0::Parameter> make_param(const std::string& name,
+                                                  ov::element::Type type,
+                                                  const ov::PartialShape& shape) {
+    auto param = std::make_shared<ov::op::v0::Parameter>(type, shape);
+    param->output(0).set_names({name});
+    return param;
+}
+
+std::shared_ptr<ov::op::v0::Result> make_result(const std::shared_ptr<ov::Node>& node, const std::string& name) {
+    node->output(0).set_names({name});
+    return std::make_shared<ov::op::v0::Result>(node->output(0));
+}
+
+template <class T>
+std::shared_ptr<ov::Node> make_constant(ov::element::Type type, const ov::Shape& shape, const std::vector<T>& values) {
+    return ov::op::v0::Constant::create(type, shape, values);
+}
+
+// BAGEL language model reduced to its shape behaviour, with the real port names: logits per und row,
+// v_t per gen row and present = past + new rows
+std::shared_ptr<ov::Model> build_bagel_lm_model() {
+    const auto dyn = ov::Dimension::dynamic();
+    ov::ParameterVector params{make_param("inputs_embeds", ov::element::f32, {dyn, kHidden}),
+                               make_param("und_index", ov::element::i64, {dyn}),
+                               make_param("gen_index", ov::element::i64, {dyn}),
+                               make_param("position_ids", ov::element::i64, {dyn}),
+                               make_param("timestep", ov::element::f32, {1}),
+                               make_param("x_t", ov::element::f32, {dyn, kHeadDim}),
+                               make_param("vae_position_ids", ov::element::i64, {dyn}),
+                               make_param("attention_mask", ov::element::f32, {1, 1, dyn, dyn}),
+                               make_param("past_key_values.0.key", ov::element::f32, {1, kHeads, dyn, kHeadDim}),
+                               make_param("past_key_values.0.value", ov::element::f32, {1, kHeads, dyn, kHeadDim})};
+    const auto axis0 = make_constant<int64_t>(ov::element::i64, {}, {0});
+    const auto weights = make_constant(ov::element::f32, {kHidden, kVocab}, std::vector<float>(kHidden * kVocab, 0.5f));
+    const auto split = make_constant<int64_t>(ov::element::i64, {3}, {0, kHeads, kHeadDim});
+    const auto perm = make_constant<int64_t>(ov::element::i64, {3}, {1, 0, 2});
+
+    auto und_rows = std::make_shared<ov::op::v8::Gather>(params[0], params[1], axis0);
+    auto logits = std::make_shared<ov::op::v0::MatMul>(und_rows, weights);
+    auto v_t = std::make_shared<ov::op::v1::Add>(params[5], make_constant<float>(ov::element::f32, {1}, {0.0f}));
+    auto heads = std::make_shared<ov::op::v1::Reshape>(params[0], split, true);
+    auto new_kv = std::make_shared<ov::op::v0::Unsqueeze>(std::make_shared<ov::op::v1::Transpose>(heads, perm), axis0);
+    auto present_key = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{params[8], new_kv}, 2);
+    auto present_value = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{params[9], new_kv}, 2);
+    return std::make_shared<ov::Model>(ov::ResultVector{make_result(logits, "logits"),
+                                                        make_result(v_t, "v_t"),
+                                                        make_result(present_key, "present.0.key"),
+                                                        make_result(present_value, "present.0.value")},
+                                       params,
+                                       "bagel_lm");
+}
+
+// What every stubbed variant received. Each infer() stamps its outputs with 1000 * (earlier infers) + the
+// flat element index, so a test knows what an output must contain.
+struct VariantCalls {
+    struct Call {
+        std::size_t variant;
+        Inputs inputs;
+    };
+    std::vector<std::shared_ptr<ov::Model>> compiled;
+    std::vector<Call> calls;
+    // Variant outputs read through the request: one per output the BAGEL request crops
+    std::size_t output_reads = 0;
+};
+
+class FakeSubInferRequest final : public ov::ISyncInferRequest {
+public:
+    FakeSubInferRequest(const std::shared_ptr<const ov::ICompiledModel>& compiled,
+                        std::shared_ptr<VariantCalls> record,
+                        std::size_t variant)
+        : ov::ISyncInferRequest(compiled),
+          m_record(std::move(record)),
+          m_variant(variant) {
+        for (const auto* ports : {&compiled->inputs(), &compiled->outputs()}) {
+            for (const auto& port : *ports) {
+                ov::ISyncInferRequest::set_tensor(port, ov::make_tensor(port.get_element_type(), port.get_shape()));
+            }
+        }
+    }
+
+    void infer() override {
+        VariantCalls::Call call{m_variant, {}};
+        for (const auto& port : get_compiled_model()->inputs()) {
+            const auto tensor = ov::ISyncInferRequest::get_tensor(port);
+            auto copy = ov::make_tensor(tensor->get_element_type(), tensor->get_shape());
+            std::memcpy(copy->data(), tensor->data(), tensor->get_byte_size());
+            call.inputs.emplace(port.get_any_name(), copy);
+        }
+        const auto stamp = static_cast<float>(1000 * m_record->calls.size());
+        for (const auto& port : get_compiled_model()->outputs()) {
+            const auto tensor = ov::ISyncInferRequest::get_tensor(port);
+            std::iota(tensor->data<float>(), tensor->data<float>() + tensor->get_size(), stamp);
+        }
+        m_record->calls.push_back(std::move(call));
+    }
+    ov::SoPtr<ov::ITensor> get_tensor(const ov::Output<const ov::Node>& port) const override {
+        if (find_port(port).is_output()) {
+            ++m_record->output_reads;
+        }
+        return ov::ISyncInferRequest::get_tensor(port);
+    }
+    void check_tensors() const override {}
+    std::vector<ov::SoPtr<ov::IVariableState>> query_state() const override {
+        return {};
+    }
+    std::vector<ov::ProfilingInfo> get_profiling_info() const override {
+        return {};
+    }
+
+private:
+    std::shared_ptr<VariantCalls> m_record;
+    std::size_t m_variant;
+};
+
+class FakeSubCompiledModel final : public MockSubCompiledModel {
+public:
+    FakeSubCompiledModel(const std::shared_ptr<ov::Model>& model,
+                         const std::shared_ptr<const ov::IPlugin>& plugin,
+                         std::shared_ptr<VariantCalls> record)
+        : MockSubCompiledModel(model, plugin, {}),
+          m_record(std::move(record)),
+          m_variant(m_record->compiled.size()) {
+        m_record->compiled.push_back(model);
+    }
+
+    std::shared_ptr<ov::ISyncInferRequest> create_sync_infer_request() const override {
+        return std::make_shared<FakeSubInferRequest>(shared_from_this(), m_record, m_variant);
+    }
+
+private:
+    std::shared_ptr<VariantCalls> m_record;
+    std::size_t m_variant;
+};
+
+template <class T>
+Tensor make_tensor_of(const ov::Shape& shape, const std::vector<T>& values) {
+    auto tensor = ov::make_tensor(ov::element::from<T>(), shape);
+    OPENVINO_ASSERT(tensor->get_size() == values.size());
+    if (!values.empty()) {
+        std::memcpy(tensor->data(), values.data(), values.size() * sizeof(T));
+    }
+    return tensor;
+}
+
+template <class T>
+std::vector<T> read(const Tensor& tensor) {
+    return std::vector<T>(tensor->data<const T>(), tensor->data<const T>() + tensor->get_size());
+}
+
+template <class T>
+std::vector<T> ramp(std::size_t count, T first) {
+    std::vector<T> result(count);
+    std::iota(result.begin(), result.end(), first);
+    return result;
+}
+
+template <class Ports>
+ov::Output<const ov::Node> find_port(const Ports& ports, const std::string& name) {
+    const auto it = std::find_if(ports.begin(), ports.end(), [&](const auto& port) {
+        return port.get_names().count(name) > 0;
+    });
+    OPENVINO_ASSERT(it != ports.end(), "no port ", name);
+    return *it;
+}
+
+// Inputs of a call with `seq` rows, the last `gen` of them generation tokens, and `kv` past rows
+Inputs make_lm_inputs(std::size_t seq, std::size_t kv, std::size_t gen) {
+    const std::size_t und = seq - gen, hidden = kHidden, heads = kHeads, head_dim = kHeadDim;
+    std::vector<float> mask;
+    for (std::size_t r = 0; r < seq; ++r) {
+        for (std::size_t c = 0; c < kv + seq; ++c) {
+            // Variants with several generation tokens only get masks whose rows are all equal
+            mask.push_back(static_cast<float>((gen > 1 ? 0 : r * 100) + c));
+        }
+    }
+    const auto past = ramp<float>(heads * kv * head_dim, 3000);
+    return {{"inputs_embeds", make_tensor_of<float>({seq, hidden}, ramp<float>(seq * hidden, 1))},
+            {"und_index", make_tensor_of<int64_t>({und}, ramp<int64_t>(und, 0))},
+            {"gen_index", make_tensor_of<int64_t>({gen}, ramp<int64_t>(gen, und))},
+            {"position_ids", make_tensor_of<int64_t>({seq}, ramp<int64_t>(seq, 100))},
+            {"timestep", make_tensor_of<float>({1}, {0.5f})},
+            {"x_t", make_tensor_of<float>({gen, head_dim}, ramp<float>(gen * head_dim, 500))},
+            {"vae_position_ids", make_tensor_of<int64_t>({gen}, ramp<int64_t>(gen, 700))},
+            {"attention_mask", make_tensor_of<float>({1, 1, seq, kv + seq}, mask)},
+            {"past_key_values.0.key", make_tensor_of<float>({1, heads, kv, head_dim}, past)},
+            {"past_key_values.0.value", make_tensor_of<float>({1, heads, kv, head_dim}, past)}};
+}
+
+// The mask a variant with `Sb` rows and `Pb` KV slots must get: every real row shifted to a maximum of 0
+// (unless the variant folds the mask, which gets it as it is) with the padded KV columns masked out, and
+// padded rows that repeat the last real row and see only themselves among the new columns
+std::vector<float> expected_mask(const Tensor& src,
+                                 std::size_t S,
+                                 std::size_t P,
+                                 std::size_t Sb,
+                                 std::size_t Pb,
+                                 bool fold) {
+    const auto in = read<float>(src);
+    const auto cols = Pb + Sb;
+    std::vector<float> dst(Sb * cols, kMaskedOut);
+    for (std::size_t r = 0; r < S; ++r) {
+        const auto* row = in.data() + r * (P + S);
+        const auto shift = fold ? 0.0f : ov::npuw::bagel::mask_row_shift(row, P + S);
+        for (std::size_t c = 0; c < P + S; ++c) {
+            dst[r * cols + (c < P ? c : Pb + c - P)] = std::max(row[c] - shift, kMaskedOut);
+        }
+    }
+    for (std::size_t r = S; r < Sb; ++r) {
+        std::copy_n(dst.begin() + (S - 1) * cols, cols, dst.begin() + r * cols);
+        dst[r * cols + Pb + r] = 0.0f;
+    }
+    return dst;
+}
+
+// present.* as reported: the real past rows, then the real new rows, out of a variant output of Pb + Sb rows
+// per head that was stamped `stamp + flat index`
+std::vector<float> expected_present(float stamp, std::size_t P, std::size_t Pb, std::size_t S, std::size_t Sb) {
+    std::vector<float> expected;
+    for (std::size_t h = 0; h < kHeads; ++h) {
+        for (std::size_t t = 0; t < P + S; ++t) {
+            for (std::size_t d = 0; d < kHeadDim; ++d) {
+                const auto row = h * (Pb + Sb) + (t < P ? t : Pb + t - P);
+                expected.push_back(stamp + static_cast<float>(row * kHeadDim + d));
+            }
+        }
+    }
+    return expected;
+}
+
+class BagelInferRequestTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        m_model = build_bagel_lm_model();
+        m_record = std::make_shared<VariantCalls>();
+        auto record = m_record;
+        m_compiled = std::make_shared<ov::npuw::BagelCompiledModel>(
+            m_model,
+            std::make_shared<NullPlugin>(),
+            ov::AnyMap{{"NPUW_BAGEL_SEQ_BUCKETS", "4,8"}, {"NPUW_BAGEL_KV_BUCKETS", "4,8"}},
+            [record](const std::shared_ptr<ov::Model>& model,
+                     const std::shared_ptr<const ov::IPlugin>& plugin,
+                     const ov::AnyMap&) -> std::shared_ptr<ov::ICompiledModel> {
+                return std::make_shared<FakeSubCompiledModel>(model, plugin, record);
+            });
+        m_request = m_compiled->create_infer_request();
+    }
+
+    void run(const Inputs& inputs) {
+        for (const auto& [name, tensor] : inputs) {
+            m_request->set_tensor(find_port(m_compiled->inputs(), name), tensor);
+        }
+        m_request->infer();
+    }
+
+    Tensor output(const std::string& name) {
+        return m_request->get_tensor(find_port(m_compiled->outputs(), name));
+    }
+
+    // An input of the variant that served the last call
+    template <class T>
+    std::vector<T> variant_input(const std::string& name) const {
+        return read<T>(m_record->calls.back().inputs.at(name));
+    }
+
+    std::shared_ptr<ov::Model> m_model;
+    std::shared_ptr<VariantCalls> m_record;
+    std::shared_ptr<ov::npuw::BagelCompiledModel> m_compiled;
+    std::shared_ptr<ov::IAsyncInferRequest> m_request;
+};
+
+// --- Padding ----------------------------------------------------------------
+
+TEST_F(BagelInferRequestTest, CallWithoutGenerationTokensGetsADummyOne) {
+    const auto inputs = make_lm_inputs(2, 3, 0);
+    run(inputs);
+
+    // The 2 real rows are padded to the 4-row bucket: one padded understanding row, then the dummy token
+    ASSERT_EQ(m_record->compiled.size(), 1u);
+    EXPECT_EQ(m_record->compiled.front()->input("inputs_embeds").get_shape(), (ov::Shape{4, 8}));
+    EXPECT_EQ(variant_input<int64_t>("und_index"), (std::vector<int64_t>{0, 1, 2}));
+    EXPECT_EQ(variant_input<int64_t>("gen_index"), (std::vector<int64_t>{3}));
+    EXPECT_EQ(variant_input<float>("x_t"), std::vector<float>(4, 0.0f));
+    // Padded rows are zero and repeat the last real position
+    auto embeds = read<float>(inputs.at("inputs_embeds"));
+    embeds.resize(4 * 8, 0.0f);
+    EXPECT_EQ(variant_input<float>("inputs_embeds"), embeds);
+    EXPECT_EQ(variant_input<int64_t>("position_ids"), (std::vector<int64_t>{100, 101, 101, 101}));
+}
+
+// --- Attention mask ---------------------------------------------------------
+
+TEST_F(BagelInferRequestTest, AttentionMaskIsRemappedToThePaddedLayout) {
+    struct Case {
+        std::size_t seq, kv, gen, padded_seq, padded_kv;
+        bool fold;
+    };
+    // Several generation tokens over a KV length that fills its bucket get the mask folded, which takes it as it
+    // is. A dummy token, or padded KV slots, keep the variant with the mask input
+    for (const auto& c : {Case{2, 3, 0, 4, 4, false}, Case{3, 6, 2, 3, 8, false}, Case{4, 4, 2, 4, 4, true}}) {
+        const auto inputs = make_lm_inputs(c.seq, c.kv, c.gen);
+        run(inputs);
+        EXPECT_EQ(variant_input<float>("attention_mask"),
+                  expected_mask(inputs.at("attention_mask"), c.seq, c.kv, c.padded_seq, c.padded_kv, c.fold))
+            << "S=" << c.seq << " P=" << c.kv << " n_gen=" << c.gen;
+    }
+}
+
+TEST_F(BagelInferRequestTest, LargeFiniteBiasesKeepTheirDifferences) {
+    auto inputs = make_lm_inputs(2, 3, 0);
+    auto* mask = inputs.at("attention_mask")->data<float>();
+    const std::vector<float> row{-70000.f, -70001.f, -80000.f, -std::numeric_limits<float>::infinity(), -1e30f};
+    for (std::size_t r = 0; r < 2; ++r) {
+        std::copy(row.begin(), row.end(), mask + r * row.size());
+    }
+    run(inputs);
+
+    // Rows are shifted to a maximum of 0 before they are limited to the fp16 range, so -70000 and -70001 stay
+    // one apart, and masked-out entries stay masked out
+    const auto inner = variant_input<float>("attention_mask");  // 4 rows of 3 past slots, 1 padded, 4 new
+    EXPECT_EQ(inner[0], 0.f);
+    EXPECT_EQ(inner[1], -1.f);
+    EXPECT_EQ(inner[2], -10000.f);
+    EXPECT_EQ(inner[4], kMaskedOut);  // the first new column holds -inf, the padded KV slot is in front of it
+    EXPECT_EQ(inner, expected_mask(inputs.at("attention_mask"), 2, 3, 4, 4, false));
+}
+
+TEST_F(BagelInferRequestTest, MaskIsFoldedOnlyWhenThatKeepsItsMeaning) {
+    run(make_lm_inputs(4, 4, 2));
+    EXPECT_EQ(m_record->compiled.size(), 1u);  // equal rows within the limit, no KV padding: folded variant
+
+    auto biased = make_lm_inputs(4, 4, 2);
+    for (std::size_t r = 0; r < 4; ++r) {
+        biased.at("attention_mask")->data<float>()[r * 8 + 2] = 600.f;  // equal rows, but beyond the folded limit
+    }
+    run(biased);
+    EXPECT_EQ(m_record->compiled.size(), 2u);  // another variant: the one with the mask input
+
+    auto different_rows = make_lm_inputs(4, 4, 2);
+    different_rows.at("attention_mask")->data<float>()[9] += 1.f;
+    run(different_rows);
+    EXPECT_EQ(m_record->compiled.size(), 2u);  // the same variant as before
+
+    run(make_lm_inputs(3, 6, 2));  // KV padding: the padded slots would be clamped, so no folding
+    EXPECT_EQ(m_record->compiled.size(), 3u);
+
+    // The call that folds is given the mask unchanged, the others the shifted one
+    run(make_lm_inputs(4, 4, 2));
+    EXPECT_EQ(m_record->calls.back().variant, 0u);
+    EXPECT_EQ(variant_input<float>("attention_mask"),
+              expected_mask(make_lm_inputs(4, 4, 2).at("attention_mask"), 4, 4, 4, 4, true));
+}
+
+// --- Past KV ----------------------------------------------------------------
+
+// Only the padded KV rows are cleared, so a shorter context on the same variant must not see rows left
+// behind by a longer one
+TEST_F(BagelInferRequestTest, PaddedPastRowsAreClearedWhenTheContextShrinks) {
+    // The past of `P` rows per head as the variant must get it: the real rows, then zeros up to 8
+    const auto expected_past = [](std::size_t P) {
+        std::vector<float> expected;
+        for (std::size_t h = 0; h < kHeads; ++h) {
+            for (std::size_t t = 0; t < 8; ++t) {
+                for (std::size_t d = 0; d < kHeadDim; ++d) {
+                    expected.push_back(t < P ? 3000.f + static_cast<float>((h * P + t) * kHeadDim + d) : 0.f);
+                }
+            }
+        }
+        return expected;
+    };
+
+    run(make_lm_inputs(2, 8, 0));  // fills the KV bucket of 8: nothing to clear
+    EXPECT_EQ(variant_input<float>("past_key_values.0.key"), expected_past(8));
+
+    run(make_lm_inputs(2, 6, 0));  // the same variant, with 2 padded rows per head
+    ASSERT_EQ(m_record->compiled.size(), 1u);
+    EXPECT_EQ(variant_input<float>("past_key_values.0.key"), expected_past(6));
+    EXPECT_EQ(variant_input<float>("past_key_values.0.value"), expected_past(6));
+}
+
+// --- Output cropping --------------------------------------------------------
+
+TEST_F(BagelInferRequestTest, OutputsAreCroppedToTheRealShapes) {
+    run(make_lm_inputs(2, 3, 0));
+
+    // The variant computed 3 logits rows, 1 v_t row and 4 + 4 present rows; 2, 0 and 3 + 2 of them are real
+    EXPECT_EQ(output("logits")->get_shape(), (ov::Shape{2, 3}));
+    EXPECT_EQ(read<float>(output("logits")), ramp<float>(6, 0));
+    EXPECT_EQ(output("v_t")->get_shape(), (ov::Shape{0, 4}));
+    EXPECT_EQ(output("present.0.key")->get_shape(), (ov::Shape{1, 2, 5, 4}));
+    EXPECT_EQ(read<float>(output("present.0.key")), expected_present(0.0f, 3, 4, 2, 4));
+
+    // Outside decode the variant has no logits output at all, so they are reported with zero rows
+    run(make_lm_inputs(5, 3, 0));
+    EXPECT_EQ(output("logits")->get_shape(), (ov::Shape{0, 3}));
+    EXPECT_EQ(read<float>(output("present.0.key")), expected_present(1000.0f, 3, 4, 5, 8));
+}
+
+// --- Caller-held outputs ----------------------------------------------------
+
+TEST_F(BagelInferRequestTest, OutputTensorsHeldByTheCallerAreFilledInPlace) {
+    auto bound = make_tensor_of<float>({2, 3}, std::vector<float>(6, -1.0f));
+    m_request->set_tensor(find_port(m_compiled->outputs(), "logits"), bound);
+    run(make_lm_inputs(2, 3, 0));
+    EXPECT_EQ(read<float>(bound), ramp<float>(6, 0));  // nothing was read back through the request
+
+    const auto handle = output("present.0.key");
+    run(make_lm_inputs(3, 1, 0));
+    EXPECT_EQ(handle->get_shape(), (ov::Shape{1, 2, 4, 4}));
+    EXPECT_EQ(read<float>(handle), expected_present(1000.0f, 1, 4, 3, 4));
+
+    // The compiled model has ports of its own, but callers may still pass the ones of the original model
+    EXPECT_EQ(read<float>(m_request->get_tensor(find_port(m_model->outputs(), "logits"))), ramp<float>(9, 1000));
+}
+
+// The GenAI pipeline copies the KV cache after prefill and then reuses the request for the denoising steps,
+// reading only v_t: outputs read once but no longer held must not be cropped on every later call
+TEST_F(BagelInferRequestTest, OutputsReadAndReleasedAreCroppedOnlyWhenReadAgain) {
+    run(make_lm_inputs(2, 3, 0));
+    for (const auto* name : {"logits", "present.0.key", "present.0.value"}) {
+        EXPECT_FALSE(read<float>(output(name)).empty()) << name;  // the handle is dropped right away
+    }
+
+    const auto reads = m_record->output_reads;
+    run(make_lm_inputs(4, 4, 2));
+    EXPECT_EQ(output("v_t")->get_shape(), (ov::Shape{2, 4}));
+    EXPECT_EQ(m_record->output_reads - reads, 1u);  // v_t only
+
+    // Read again, a released output is cropped from the latest call
+    EXPECT_EQ(read<float>(output("present.0.key")), expected_present(1000.0f, 4, 4, 4, 4));
+}
+
+TEST_F(BagelInferRequestTest, StridedOutputTensorIsFilledRespectingItsStrides) {
+    ov::Tensor backing(ov::element::f32, ov::Shape{2, 5});  // rows of 5 elements, the view takes 3 of them
+    std::fill_n(backing.data<float>(), 10, -1.0f);
+    ov::Tensor view(backing, ov::Coordinate{0, 0}, ov::Coordinate{2, 3});
+    ASSERT_FALSE(view.is_continuous());
+    m_request->set_tensor(find_port(m_compiled->outputs(), "logits"), ov::get_tensor_impl(view));
+
+    run(make_lm_inputs(2, 3, 0));
+
+    // Raw copies would write the two rows back to back; the two columns outside of the view stay untouched
+    const std::vector<float> expected{0.f, 1.f, 2.f, -1.f, -1.f, 3.f, 4.f, 5.f, -1.f, -1.f};
+    EXPECT_EQ(std::vector<float>(backing.data<float>(), backing.data<float>() + 10), expected);
+}
+
+// --- Variants ---------------------------------------------------------------
+
+TEST_F(BagelInferRequestTest, VariantsAreCachedPerBucket) {
+    const auto decode = make_lm_inputs(2, 3, 0);   // S=4 n_gen=1 P=4
+    const auto prefill = make_lm_inputs(5, 3, 0);  // S=8 n_gen=1 P=4
+    const auto wide = make_lm_inputs(3, 6, 2);     // S=3 n_gen=2 P=8
+
+    for (const auto* call : {&decode, &prefill, &wide, &decode, &prefill, &wide}) {
+        run(*call);
+    }
+    // Only two inner requests stay alive, but a variant that was dropped is not compiled again
+    EXPECT_EQ(m_record->compiled.size(), 3u);
+    std::vector<std::size_t> served_by;
+    for (const auto& call : m_record->calls) {
+        served_by.push_back(call.variant);
+    }
+    EXPECT_EQ(served_by, (std::vector<std::size_t>{0, 1, 2, 0, 1, 2}));
+}
+
+// --- Input validation -------------------------------------------------------
+
+TEST_F(BagelInferRequestTest, MalformedInputsAreRejectedBeforeAnyVariantRuns) {
+    auto wrong_hidden_size = make_lm_inputs(2, 3, 0);
+    wrong_hidden_size["inputs_embeds"] = make_tensor_of<float>({2, 9}, ramp<float>(18, 1));
+    EXPECT_ANY_THROW(run(wrong_hidden_size));
+
+    auto index_outside_sequence = make_lm_inputs(2, 3, 0);
+    index_outside_sequence["und_index"] = make_tensor_of<int64_t>({2}, {0, 5});
+    EXPECT_ANY_THROW(run(index_outside_sequence));
+
+    EXPECT_TRUE(m_record->calls.empty());
+}
+
+}  // namespace
