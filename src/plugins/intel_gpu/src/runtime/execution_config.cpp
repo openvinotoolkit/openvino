@@ -225,7 +225,8 @@ void ExecutionConfig::apply_rt_info(const IRemoteContext* context, const ov::RTM
     const auto* remote_context = dynamic_cast<const RemoteContextImpl*>(context);
     OPENVINO_ASSERT(remote_context != nullptr, "Expected GPU RemoteContextImpl in ExecutionConfig::apply_rt_info");
     const auto& info = remote_context->get_engine().get_device_info();
-    if (is_paged_attention_model || !info.supports_immad) {
+    // ACCURACY mode keeps the KV cache uncompressed, so the model's runtime_options must not turn compression back on.
+    if ((is_paged_attention_model || !info.supports_immad) && get_execution_mode() != ov::hint::ExecutionMode::ACCURACY) {
         apply_rt_info_property(ov::hint::kv_cache_precision, rt_info);
     }
 
@@ -355,6 +356,8 @@ void ExecutionConfig::apply_model_specific_options(const IRemoteContext* context
         const auto auxiliary_kv_prec = get_auxiliary_kv_cache_precision(model);
         if (auxiliary_kv_prec != ov::element::dynamic) {
             m_kv_cache_precision = auxiliary_kv_prec;
+        } else if ((is_paged_attention_model || !info.supports_immad) && get_execution_mode() == ov::hint::ExecutionMode::ACCURACY) {
+            m_kv_cache_precision = ov::element::f16;
         } else if (is_paged_attention_model && has_4bit_weights && m_key_cache_quant_mode != ov::internal::CacheQuantMode::BY_TOKEN) {
             // Enable 4-bit KV-cache compression for PA models with 4-bit compressed weights
             m_kv_cache_precision = ov::element::u4;
@@ -385,6 +388,19 @@ void ExecutionConfig::apply_model_specific_options(const IRemoteContext* context
         OPENVINO_ASSERT(get_key_cache_quant_mode() != ov::internal::CacheQuantMode::BY_TOKEN,
                         "[GPU] 4-bit KV cache (u4/i4) with PagedAttention backend does not support BY_TOKEN quantization mode. "
                         "Please use BY_CHANNEL mode or switch to 8-bit (i8) KV cache precision.");
+    }
+
+    // XAttention with BY_TOKEN key cache always allocates an i8 cache (see ConvertPagedAttnInputs setup in the transformation pipeline).
+    // Must stay after the 4-bit check above, which has to see an explicit u4/i4 before it is rewritten.
+    const auto has_xattention =
+        std::any_of(model.get_parameters().begin(), model.get_parameters().end(), [](const std::shared_ptr<ov::op::v0::Parameter>& param) {
+            return param->get_friendly_name() == "xattention_block_size";
+        });
+    if (is_paged_attention_model && has_xattention && get_key_cache_quant_mode() == ov::internal::CacheQuantMode::BY_TOKEN) {
+        m_kv_cache_precision = ov::element::i8;
+        if (is_set_by_user(ov::hint::kv_cache_precision)) {
+            m_user_properties[ov::hint::kv_cache_precision.name()] = ov::element::i8;
+        }
     }
 
     // Disable FlashAttn V2 online softmax tricks by default for non-LLMs.
