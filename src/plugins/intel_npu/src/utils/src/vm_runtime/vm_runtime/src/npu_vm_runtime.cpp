@@ -260,18 +260,6 @@ DLLEXPORT npu_vm_runtime_result_t NPU_VM_RUNTIME_APICALL npuVMRuntimeGetAPIVersi
     }
 
     npu_vm_runtime_version_t version = NPU_VM_RUNTIME_VERSION_CURRENT;
-
-#if defined(NPU_PLUGIN_DEVELOPER_BUILD) || !defined(NDEBUG)
-    // Debug purpose to verify old version of runtime interfaces
-    // The env variable can be set to "V1.1" to force the runtime to use the old version.
-    const char* envVar = std::getenv("NPU_VM_RUNTIME_VERSION");
-    if (envVar != nullptr) {
-        std::string modeStr(envVar);
-        if (modeStr == "V1.1") {
-            version = NPU_VM_RUNTIME_VERSION_1_1;
-        }
-    }
-#endif
     NPU_VM_LOG_INFO("VMRuntime APIVersion {}_{}", NPU_VM_RUNTIME_MAJOR_VERSION(version),
                     NPU_VM_RUNTIME_MINOR_VERSION(version));
 
@@ -507,76 +495,6 @@ DLLEXPORT npu_vm_runtime_result_t NPU_VM_RUNTIME_APICALL npuVMRuntimeGetMetadata
     return NPU_VM_RUNTIME_RESULT_SUCCESS;
 }
 
-DLLEXPORT npu_vm_runtime_result_t NPU_VM_RUNTIME_APICALL npuVMRuntimeExecute(npu_vm_runtime_handle_t hRuntime,
-                                                                             npu_vm_runtime_execute_params_t* pParams) {
-    if (hRuntime == nullptr || pParams == nullptr || pParams->executionContext == nullptr) {
-        return NPU_VM_RUNTIME_RESULT_ERROR_INVALID_NULL_POINTER;
-    }
-    try {
-        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
-        auto engine = reinterpret_cast<npu_vm_engine*>(pParams->executionContext);
-        if (npu_vm_reset_state(engine, /*resetExecutionContext=*/true) != NPU_VM_SUCCESS) {
-            NPU_VM_LOG_ERROR("Failed to reset engine state before inference");
-            return NPU_VM_RUNTIME_RESULT_ERROR_UNKNOWN;
-        }
-        if (npu_vm_infer(engine, pParams) != NPU_VM_SUCCESS) {
-            NPU_VM_LOG_ERROR("Inference failed for the given parameters");
-            return NPU_VM_RUNTIME_RESULT_ERROR_UNKNOWN;
-        }
-    } catch (const std::exception& e) {
-        NPU_VM_LOG_ERROR("Exception while executing model: {}", e.what());
-        return NPU_VM_RUNTIME_RESULT_ERROR_UNKNOWN;
-    }
-
-    return NPU_VM_RUNTIME_RESULT_SUCCESS;
-}
-
-DLLEXPORT npu_vm_runtime_result_t NPU_VM_RUNTIME_APICALL npuVMRuntimePredictOutputShape(
-        npu_vm_runtime_handle_t hRuntime, npu_vm_runtime_predict_output_shape_params_t* pParams) {
-    if (hRuntime == nullptr || hRuntime->module == nullptr || pParams == nullptr) {
-        return NPU_VM_RUNTIME_RESULT_ERROR_INVALID_NULL_POINTER;
-    }
-
-    try {
-        // Note: Create a temporary instance of the engine to call the output shape prediction function, since this
-        // function is called before the execution context is created. Ideally, the execution context should be created
-        // before output shape prediction, but it requires changes in NPU plugin flow, so this temporary instance is
-        // used. If the execution engine creation is moved before output shape prediction in the future, this code can
-        // be simplified by reusing the same engine instance (via npu_vm_runtime_handle_t)
-        npu_vm_engine* engine = nullptr;
-        if (npu_vm_new_engine(&engine) != NPU_VM_SUCCESS) {
-            return NPU_VM_RUNTIME_RESULT_ERROR_UNKNOWN;
-        }
-
-        if (npu_vm_load_module(engine, /*moduleParams*/ nullptr, hRuntime->module) != NPU_VM_SUCCESS) {
-            npu_vm_destroy_engine(engine);
-            return NPU_VM_RUNTIME_RESULT_ERROR_UNKNOWN;
-        }
-        npu_vm_runtime_predict_output_shape_params_t2 params2 = {};
-        params2.pInputs = pParams->pInputs;
-        params2.numOfInputs = pParams->numOfInputs;
-        params2.pOutputs = pParams->pOutputs;
-        params2.numOfOutputs = pParams->numOfOutputs;
-        // Execution context is not available at this point, and the output shape prediction function should not require
-        // it
-        params2.executionContext = nullptr;
-        if (npu_vm_predict_output_shape(engine, &params2) != NPU_VM_SUCCESS) {
-            NPU_VM_LOG_ERROR("Output shape prediction failed for the given parameters");
-            npu_vm_destroy_engine(engine);
-            return NPU_VM_RUNTIME_RESULT_ERROR_UNKNOWN;
-        }
-        if (npu_vm_destroy_engine(engine) != NPU_VM_SUCCESS) {
-            NPU_VM_LOG_ERROR("Failed to destroy engine after output shape prediction");
-            return NPU_VM_RUNTIME_RESULT_ERROR_UNKNOWN;
-        }
-    } catch (const std::exception& e) {
-        NPU_VM_LOG_ERROR("Exception while executing output shape prediction: {}", e.what());
-        return NPU_VM_RUNTIME_RESULT_ERROR_UNKNOWN;
-    }
-
-    return NPU_VM_RUNTIME_RESULT_SUCCESS;
-}
-
 DLLEXPORT npu_vm_runtime_result_t NPU_VM_RUNTIME_APICALL npuVMRuntimePredictOutputShape2(
         npu_vm_runtime_handle_t hRuntime, npu_vm_runtime_predict_output_shape_params_t2* pParams) {
     if (hRuntime == nullptr || pParams == nullptr || pParams->executionContext == nullptr) {
@@ -587,7 +505,7 @@ DLLEXPORT npu_vm_runtime_result_t NPU_VM_RUNTIME_APICALL npuVMRuntimePredictOutp
         // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
         auto* engine = reinterpret_cast<npu_vm_engine*>(pParams->executionContext);
         // Note: The execution context state is not reset, as it will be reset when the main inference takes place (i.e.
-        // when npuVMRuntimeExecute is called)
+        // when npuVMRuntimeExecute2 is called)
         if (npu_vm_reset_state(engine, /*resetExecutionContext=*/false) != NPU_VM_SUCCESS) {
             NPU_VM_LOG_ERROR("Failed to reset engine state before output shape prediction");
             return NPU_VM_RUNTIME_RESULT_ERROR_UNKNOWN;
@@ -709,27 +627,6 @@ npuVMRuntimeParseMemRef(npu_vm_runtime_mem_ref_handle_t hMemRef, const void** pB
     return NPU_VM_RUNTIME_RESULT_SUCCESS;
 }
 
-DLLEXPORT npu_vm_runtime_result_t NPU_VM_RUNTIME_APICALL npuVMRuntimeCreateExecutionContext(
-        npu_vm_runtime_handle_t hRuntime, npu_vm_runtime_execution_context_handle_t* phExecutionHandle) {
-    if (hRuntime == nullptr || hRuntime->module == nullptr || phExecutionHandle == nullptr) {
-        return NPU_VM_RUNTIME_RESULT_ERROR_INVALID_NULL_POINTER;
-    }
-    // The execution context is represented by an instance of the VM engine, whose lifetime is managed by the
-    // npuVMRuntimeCreateExecutionContext and npuVMRuntimeDestroyExecutionContext functions. In the end-to-end flow, the
-    // engine is created once per inference request, then reused for subsequent inferences
-    npu_vm_engine* engine = nullptr;
-    if (npu_vm_new_engine(&engine) != NPU_VM_SUCCESS) {
-        return NPU_VM_RUNTIME_RESULT_ERROR_UNKNOWN;
-    }
-    if (npu_vm_load_module(engine, /*moduleParams*/ nullptr, hRuntime->module) != NPU_VM_SUCCESS) {
-        npu_vm_destroy_engine(engine);
-        return NPU_VM_RUNTIME_RESULT_ERROR_UNKNOWN;
-    }
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
-    *phExecutionHandle = reinterpret_cast<npu_vm_runtime_execution_context_handle_t>(engine);
-    return NPU_VM_RUNTIME_RESULT_SUCCESS;
-}
-
 DLLEXPORT npu_vm_runtime_result_t NPU_VM_RUNTIME_APICALL
 npuVMRuntimeDestroyExecutionContext(npu_vm_runtime_execution_context_handle_t phExecutionHandle) {
     if (phExecutionHandle == nullptr) {
@@ -741,16 +638,6 @@ npuVMRuntimeDestroyExecutionContext(npu_vm_runtime_execution_context_handle_t ph
         return NPU_VM_RUNTIME_RESULT_ERROR_UNKNOWN;
     }
     return NPU_VM_RUNTIME_RESULT_SUCCESS;
-}
-
-DLLEXPORT npu_vm_runtime_result_t NPU_VM_RUNTIME_APICALL
-npuVMRuntimeUpdateMutableCommandList(npu_vm_runtime_handle_t hRuntime, npu_vm_runtime_execute_params_t* pParams,
-                                     uint64_t* argIndexArray, uint64_t /*argIndexArraySize*/) {
-    if (hRuntime == nullptr || pParams == nullptr || argIndexArray == nullptr) {
-        return NPU_VM_RUNTIME_RESULT_ERROR_INVALID_NULL_POINTER;
-    }
-    // TODO: implement mutable command list update
-    return NPU_VM_RUNTIME_RESULT_ERROR_UNKNOWN;
 }
 
 DLLEXPORT npu_vm_runtime_result_t NPU_VM_RUNTIME_APICALL
@@ -836,7 +723,7 @@ DLLEXPORT npu_vm_runtime_result_t NPU_VM_RUNTIME_APICALL npuVMRuntimeCreateExecu
 #endif
 
     // The execution context is represented by an instance of the VM engine, whose lifetime is managed by the
-    // npuVMRuntimeCreateExecutionContext and npuVMRuntimeDestroyExecutionContext functions. In the end-to-end flow, the
+    // npuVMRuntimeCreateExecutionContext2 and npuVMRuntimeDestroyExecutionContext functions. In the end-to-end flow, the
     // engine is created once per inference request, then reused for subsequent inferences
     npu_vm_engine* engine = nullptr;
     if (npu_vm_new_engine(&engine) != NPU_VM_SUCCESS) {

@@ -551,10 +551,10 @@ npu_vm_result inferWithRankZeroOutput(npu_vm_engine* engine, int64_t& output) {
         return NPU_VM_ERROR_UNKNOWN;
     }
 
-    npu_vm_runtime_execute_params_t params{};
+    npu_vm_runtime_execute_params2_t params{};
     params.pOutputs = &outputMemRef;
     params.numOfOutputs = 1;
-    return npu_vm_infer(engine, &params);
+    return npu_vm_infer2(engine, &params);
 }
 
 // Predicts the shape of one rank-0 output with the loaded output_shape function and returns the prediction status.
@@ -612,11 +612,11 @@ TEST_F(VirtualMachineInstructionTest, BufferCopyIntoMemRefParameterMatchesByteco
                                     strides.data(), /*dimsCount=*/1),
               NPU_VM_RUNTIME_RESULT_SUCCESS);
 
-    npu_vm_runtime_execute_params_t params{};
+    npu_vm_runtime_execute_params2_t params{};
     params.pOutputs = &outputMemRef;
     params.numOfOutputs = 1;
 
-    EXPECT_EQ(npu_vm_infer(engine, &params), NPU_VM_SUCCESS);
+    EXPECT_EQ(npu_vm_infer2(engine, &params), NPU_VM_SUCCESS);
     EXPECT_EQ(output.at(0), kStoredValue);
 }
 
@@ -804,13 +804,13 @@ TEST_F(VirtualMachineInstructionTest, RankZeroInputMemRefBindsToOneElementBuffer
                                     /*dimsCount=*/1),
               NPU_VM_RUNTIME_RESULT_SUCCESS);
 
-    npu_vm_runtime_execute_params_t params{};
+    npu_vm_runtime_execute_params2_t params{};
     params.pInputs = &inputMemRef;
     params.numOfInputs = 1;
     params.pOutputs = &outputMemRef;
     params.numOfOutputs = 1;
 
-    EXPECT_EQ(npu_vm_infer(engine, &params), NPU_VM_SUCCESS);
+    EXPECT_EQ(npu_vm_infer2(engine, &params), NPU_VM_SUCCESS);
     EXPECT_EQ(output, kInputValue);
 }
 
