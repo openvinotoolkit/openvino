@@ -760,6 +760,43 @@ void register_grouped_matmul_decomposition(ov::pass::Manager& manager,
     });
     manager.register_pass<ov::pass::ConvertGroupedMatMul2Dx3DToMatMul>();
 }
+
+// A u2 FC takes int8 activations only where oneDNN runs it (fully_connected_onednn.hpp): symmetric per-token quantization,
+// NK weights, and scales and zero points in groups along K whose size is a multiple of 16. The other u2 FC impls (TernOCL,
+// CM, the reference OCL kernel) need f16 activations. Statically shaped small batches (a separate decode model) keep f16 too,
+// as the runtime dynamic_quantization_threshold applies to dynamic shapes only.
+bool u2_fc_takes_int8_activations(const ov::intel_gpu::op::FullyConnectedCompressed& fc, uint64_t group_size, bool asymmetric, uint64_t threshold) {
+    if (asymmetric || group_size != std::numeric_limits<uint64_t>::max() || fc.get_weights_layout() != ov::intel_gpu::op::FcWeightsLayout::NK ||
+        fc.get_input_size() < 5) {
+        return false;
+    }
+    const auto& weights = fc.get_input_partial_shape(1);
+    if (!weights.is_static() || weights.size() != 2) {
+        return false;
+    }
+    const auto n = weights[0].get_length();
+    const auto k = weights[1].get_length();
+    // [N, G] when transposed, [G, N] otherwise
+    for (const auto& [idx, transposed] : {std::pair{3, fc.get_transpose_b_scale()}, std::pair{4, fc.get_transpose_b_zp()}}) {
+        const auto& param = fc.get_input_partial_shape(idx);
+        if (!param.is_static() || param.size() != 2 || param[transposed ? 0 : 1].get_length() != n) {
+            return false;
+        }
+        const auto groups = param[transposed ? 1 : 0].get_length();
+        if (groups < 2 || k % groups != 0 || (k / groups) % 16 != 0) {
+            return false;
+        }
+    }
+    const auto& activations = fc.get_input_partial_shape(0);
+    if (activations.is_static()) {
+        const auto shape = activations.to_shape();
+        const auto rows = std::accumulate(shape.begin(), shape.end() - 1, uint64_t{1}, std::multiplies<>());
+        if (rows <= threshold) {
+            return false;
+        }
+    }
+    return true;
+}
 }  // namespace
 
 bool TransformationsPipeline::fuse_type_to_convert(const std::shared_ptr<ov::Node>& node, const precisions_map& precisions) {
@@ -2102,6 +2139,9 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
             // the whole model if a linear-attention block is detected.
             const bool use_gs128_for_linear_attention = is_hybrid_linear_attention_model(*func);
             const bool use_gs128_for_int8_per_token = m_context->get_engine().get_device_info().arch >= cldnn::gpu_arch::xe2;
+            // oneDNN has int8-activation kernels for u2 weights on Xe2 and Xe3, measured faster than f16 on both.
+            const bool u2_int8_activations = cldnn::one_of(m_context->get_engine().get_device_info().arch, {cldnn::gpu_arch::xe2, cldnn::gpu_arch::xe3});
+            const uint64_t dynamic_quantization_threshold = config.get_dynamic_quantization_threshold();
 
             // Read outside the lambda: config is a member, and capturing this is unused in release builds
             [[maybe_unused]] const int64_t dyn_quan_bisect = GPU_DEBUG_VALUE_OR(config.get_dynamic_quantization_bisect(), 0);    // 0 will be ignored from GPU_DEBUG_IF
@@ -2130,12 +2170,6 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                         return true;
                     }
                 }
-                // u2 oneDNN kernel expects fp16 activations; disabled until i8 activation support is added
-                if (root->get_input_element_type(1) == ov::element::u2) {
-                    GPU_DEBUG_TRACE << root->get_friendly_name() << "  dyn_quan is turned off: u2 weights require fp16 activations" << std::endl;
-                    return true;
-                }
-
                 uint64_t adj_group_size = dynamic_quantization_group_size;
                 const bool is_wei_i8u8 = cldnn::one_of(root->get_input_element_type(1), {ov::element::i8, ov::element::u8});
                 if (ov::intel_gpu::DynamicQuantizeFullyConnected::ShouldUseGs128(is_wei_i8u8, use_gs128_for_int8_per_token, adj_group_size, use_gs128_for_linear_attention)) {
@@ -2157,6 +2191,11 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                 if (innermost_size < 32 || (innermost_size % (simd * 2) != 0)) {
                     GPU_DEBUG_TAGGED(TRACE, "dynquan") << root->get_friendly_name() << " turned off: K " << innermost_size
                                                        << " is smaller than 32 or not aligned to simd*2 (" << simd * 2 << ")" << std::endl;
+                    return true;
+                }
+                if (root->get_input_element_type(1) == ov::element::u2 &&
+                    (!u2_int8_activations || !u2_fc_takes_int8_activations(*fc, adj_group_size, asymmetric_dyn_quant, dynamic_quantization_threshold))) {
+                    GPU_DEBUG_TRACE << root->get_friendly_name() << "  dyn_quan is turned off: no oneDNN int8-activation kernel for this u2 FC" << std::endl;
                     return true;
                 }
 

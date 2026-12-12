@@ -1413,6 +1413,8 @@ TEST(smoke_fully_connected_cm_woq_u2_gnk_pipeline, eligible_chain_becomes_gnk_fc
     EXPECT_EQ(fc->get_input_element_type(4), ov::element::u8);
     EXPECT_EQ(fc->get_input_shape(4), (ov::Shape{80, 5120}));
     EXPECT_EQ(fc->get_output_partial_shape(0), (ov::PartialShape{-1, 5120}));
+    // The CM kernels take f16 activations only, so the GNK FC gets no dynamic quantization
+    EXPECT_EQ(fc->get_input_element_type(0), ov::element::f16);
 }
 
 // Disables the GNK path (woq_u2_accepts_gnk always false) for the lifetime of the scope.
