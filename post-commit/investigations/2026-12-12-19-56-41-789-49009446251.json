@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-12-19-56-41-789-49009446251",
+  "timestamp": "2026-12-12T19:56:41Z",
+  "run_id": "49009446251",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49009446251",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "commit_sha": "08939c73e9549b11303620aac60255cb12acd49b",
+  "pr_number": "40981",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40981",
+  "author": "yury-intel",
+  "category": "Network",
+  "title": "Upload Test Results fails with CreateArtifact ENOTFOUND and checkout cannot resolve github.com on Windows runner after tests pass",
+  "signature": "Failed to CreateArtifact: Unable to make request: ENOTFOUND|Network",
+  "signature_hash": "4e9cf236bf92d555",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Samples",
+      "conclusion": "failure",
+      "symptom": "Build and sample tests passed (CMAKE_COMPILE_WARNING_AS_ERROR ON); the Upload Test Results artifact step failed with ENOTFOUND, and a later git fetch from the promisor remote failed with Could not resolve host: github.com."
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Overall status gate exited with code 1 because the Samples job failed."
+    }
+  ],
+  "key_errors": [
+    "~~~text\n2026-12-12T19:11:21.5033876Z ##[error]Failed to CreateArtifact: Unable to make request: ENOTFOUND\nIf you are using self-hosted runners, please make sure your runner has access to all GitHub endpoints\n~~~",
+    "~~~text\n2026-12-12T19:11:26.9186212Z fatal: unable to access 'https://github.com/openvinotoolkit/openvino/': Could not resolve host: github.com\n2026-12-12T19:11:26.9622952Z fatal: could not fetch 2d936b46ebc67132df13b16a51ea40d53027ef5b from promisor remote\n2026-12-12T19:11:26.9754773Z ##[warning]The process 'C:\\Program Files\\Git\\cmd\\git.exe' failed with exit code 128\n~~~",
+    "~~~text\n2026-12-12T19:52:27.5361620Z ##[error]Process completed with exit code 1.  (ci/gha_overall_status_windows)\n~~~"
+  ],
+  "root_cause": "The self-hosted Windows runner (aks-win-4-cores-8gb) could not resolve DNS names for github.com and the GitHub Actions artifact service (ENOTFOUND / Could not resolve host). The build and test steps passed. The failure is in the post-test Upload Test Results step (artifact upload) and in the post-job git submodule cleanup (git fetch from the promisor remote). The overall-status gate then failed because the Samples job was marked failed. No code defect in PR #40981 (the change set touches src/plugins/intel_gpu and workflow files only) is implicated.",
+  "reproduction_steps": "N/A: the failure depends on the self-hosted runner's DNS/egress to github.com and the Actions artifact service and is not reproducible outside CI.",
+  "recommended_actions": [
+    "Check DNS resolution and egress from the aks-win-4-cores-8gb runner pool (nslookup github.com, and the artifact service host) and open an infrastructure ticket if resolution is intermittent.",
+    "Re-run the failed Samples job; if the artifact step passes, the failure was transient.",
+    "Consider making the Upload Test Results step continue-on-error or retried for Windows samples runs so an artifact-only failure does not fail the whole post-commit gate."
+  ],
+  "prevention_strategies": "Monitor runner DNS health for the Windows AKS runner pool and alert on ENOTFOUND or EAI_AGAIN rates. Keep artifact upload retries enabled so transient resolution failures do not mark the job failed.",
+  "historical_context": "Same signature 'Failed to CreateArtifact: Unable to make request: ENOTFOUND|Network' previously recorded in pattern 4e9cf236bf92d555 (count 2: runs 35899229472 and 39683473914, on Windows runners). Related DNS-resolution failures are recorded in patterns eeae3ce3f5218e80 (checkout github.com) and 5af712f5b77c1b2d (apt mirrors). Pattern count is now 3."
+}

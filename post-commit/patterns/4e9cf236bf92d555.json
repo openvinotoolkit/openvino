@@ -2,20 +2,22 @@
     "schema_version": "1.0",
     "signature": "Failed to CreateArtifact: Unable to make request: ENOTFOUND|Network",
     "signature_hash": "4e9cf236bf92d555",
-    "title": "Upload compile_commands fails with ENOTFOUND artifact upload error on Windows runner",
+    "title": "Upload Test Results fails with CreateArtifact ENOTFOUND and checkout cannot resolve github.com on Windows runner after tests pass",
     "category": "Network",
-    "count": 2,
+    "count": 3,
     "first_seen": "2026-09-23T19:32:29Z",
-    "last_seen": "2026-10-21T23:23:23Z",
+    "last_seen": "2026-12-12T19:56:41Z",
     "recent_run_urls": [
+        "https://github.com/openvinotoolkit/openvino/actions/runs/49009446251",
         "https://github.com/openvinotoolkit/openvino/actions/runs/39683473914",
         "https://github.com/openvinotoolkit/openvino/actions/runs/35899229472"
     ],
     "affected_commits": [
+        "08939c73e9549b11303620aac60255cb12acd49b",
         "31489b9cdbffa4c43e951a11eb3c6c2fa4b0c3d9",
         "31f1a4055a99ac3bd279b1930b28f6e2b6f43056"
     ],
     "recent_timestamps": [
-        "2026-10-21T23:23:23Z"
+        "2026-12-12T19:56:41Z"
     ]
 }
