@@ -83,6 +83,7 @@
 #include "transformations/common_optimizations/softplus_to_mish_fusion.hpp"
 #include "transformations/common_optimizations/space_to_batch_fusion.hpp"
 #include "transformations/common_optimizations/split_concat_pair_to_interpolate_fusion.hpp"
+#include "transformations/common_optimizations/split_sdpa_concat_fusion.hpp"
 #include "transformations/common_optimizations/split_squeeze_concat_fusion.hpp"
 #include "transformations/common_optimizations/subtract_fusion.hpp"
 #include "transformations/common_optimizations/swish_fusion.hpp"
@@ -263,6 +264,7 @@ bool ov::pass::MOCTransformations::run_on_model(const std::shared_ptr<ov::Model>
 
     REGISTER_PASS(manager, PackMultiHeadAttention)
     REGISTER_PASS(manager, SDPAFusion)
+    REGISTER_PASS(manager, SplitSDPAConcatFusion)
     REGISTER_PASS(manager, BinarizeWeights)
     REGISTER_PASS(manager, ConvToBinaryConv)
 
