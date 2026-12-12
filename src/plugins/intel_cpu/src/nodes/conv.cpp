@@ -504,6 +504,7 @@ void Convolution::initSupportedPrimitiveDescriptors() {
     m_attrs.isGraphQuantized = context->isGraphQuantized();
     m_attrs.fcSemantic = false;
     m_attrs.constantWeights = getParentEdgeAt(WEIGHTS)->getParent()->isConstant();
+    m_attrs.hasCustomImplPriorities = !customImplPriorities.empty();
     m_attrs.weightsNonTransposed = false;
     m_attrs.dqScales = getDQScales();
 
@@ -903,5 +904,13 @@ void Convolution::initializeInputZeroPoints(const uint8_t* inputZpData, const si
         m_attrs.inputZeroPointsType = ZeroPointsType::PerChannel;
     }
 }
+
+#if defined(OPENVINO_ARCH_ARM) || defined(OPENVINO_ARCH_ARM64)
+void Convolution::initializeInputZeroPointsACL(int32_t zeroPoint) {
+    CPU_NODE_ASSERT(inputZeroPoints.empty() && legacyInputZeroPoints.empty(), "input zero points are already set");
+    m_attrs.inputZeroPoint = zeroPoint;
+    m_attrs.inputZeroPointsType = ZeroPointsType::PerTensor;
+}
+#endif
 
 }  // namespace ov::intel_cpu::node

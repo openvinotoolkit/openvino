@@ -61,6 +61,7 @@ const ArchitectureEntry architectures[] = {
     {"ernie4_5-moe", RopeMode::Normal},
     {"exaone-moe", RopeMode::Neox},
     {"exaone4", RopeMode::Neox},
+    {"flint", RopeMode::Neox},
     {"gemma", RopeMode::Neox},
     {"gemma2", RopeMode::Neox},
     {"gemma3", RopeMode::Neox},
@@ -104,6 +105,7 @@ const ArchitectureEntry architectures[] = {
     {"qwen3vlmoe", RopeMode::Interleaved},
     {"qwen3moe", RopeMode::Neox},
     {"smollm3", RopeMode::Normal},
+    {"spark2_5", RopeMode::Neox},
 };
 }  // namespace
 
