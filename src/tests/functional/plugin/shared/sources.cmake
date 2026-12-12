@@ -251,6 +251,7 @@ set(FUNC_SHARED_TESTS_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/include/shared_test_classes/subgraph/simple_if.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/shared_test_classes/subgraph/split_concat_memory.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/shared_test_classes/subgraph/split_conv_concat.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/include/shared_test_classes/subgraph/stacked_weighted_sum.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/shared_test_classes/subgraph/stateful_model.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/shared_test_classes/subgraph/stridedslice_eltwise.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/shared_test_classes/subgraph/transpose_matmul_fusion.hpp
@@ -442,6 +443,7 @@ set(FUNC_SHARED_TESTS_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/include/subgraph_tests/scaleshift.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/subgraph_tests/split_concat_memory.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/subgraph_tests/split_conv_concat.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/include/subgraph_tests/stacked_weighted_sum.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/subgraph_tests/stridedslice_eltwise.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/subgraph_tests/transpose_matmul_fusion.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/subgraph_tests/variadic_split_pad.hpp
@@ -691,6 +693,7 @@ set(FUNC_SHARED_TESTS_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/src/subgraph/simple_if.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/subgraph/split_concat_memory.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/subgraph/split_conv_concat.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/subgraph/stacked_weighted_sum.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/subgraph/stridedslice_eltwise.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/subgraph/transpose_matmul_fusion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/subgraph/variadic_split_pad.cpp
