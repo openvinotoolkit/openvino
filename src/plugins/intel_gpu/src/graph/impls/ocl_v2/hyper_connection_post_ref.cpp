@@ -18,10 +18,9 @@ public:
 protected:
     [[nodiscard]] JitConstants get_jit_constants(const RuntimeParams& params) const override {
         auto jit = KernelGenerator::get_jit_constants(params);
-        const auto& shape = params.get_input_layout(1).get_partial_shape();
-        const auto r = shape.size();
-        jit.make("HC_N", shape[r - 2].get_length());
-        jit.make("HC_E", shape[r - 1].get_length());
+        const auto desc = params.typed_desc<hyper_connection_post>();
+        jit.make("HC_N", desc->n_streams);
+        jit.make("HC_E", desc->hidden_size);
         return jit;
     }
 
@@ -37,14 +36,15 @@ protected:
     [[nodiscard]] DispatchDataFunc get_dispatch_data_func() const override {
         return DispatchDataFunc{[](const RuntimeParams& params, KernelData& kd, ImplRuntimeParams* /*rt_params*/) {
             assert(!params.is_dynamic());
+            // the residual is [.., C*D]: one row per token
             const auto& shape = params.get_input_layout(1).get_shape();
             size_t rows = 1;
-            for (size_t i = 0; i + 2 < shape.size(); i++) {
+            for (size_t i = 0; i + 1 < shape.size(); i++) {
                 rows *= shape[i];
             }
             // one work-item per (row, element); it writes all n streams
             auto& wgs = kd.params.workGroups;
-            const size_t E = shape.back();
+            const auto E = static_cast<size_t>(params.typed_desc<hyper_connection_post>()->hidden_size);
             const size_t lws = E % 16 == 0 ? 16 : 1;
             wgs.global = {E, rows, 1};
             wgs.local = {lws, 1, 1};

@@ -82,7 +82,6 @@ set(FRONTEND_SRCS
     "${FE_SRC_DIR}/op/fill.cpp"
     "${FE_SRC_DIR}/op/flash_attn_ext.cpp"
     "${FE_SRC_DIR}/op/gated_delta_net.cpp"
-    "${FE_SRC_DIR}/op/hc_mix.cpp"
     "${FE_SRC_DIR}/op/get_rows.cpp"
     "${FE_SRC_DIR}/op/glu_geglu.cpp"
     "${FE_SRC_DIR}/op/glu_swiglu.cpp"
