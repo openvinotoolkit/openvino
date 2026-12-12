@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include "transformations/cpu_opset/arm/pass/convert_conv_bias.hpp"
+
 #include <gtest/gtest.h>
 
 #include <memory>
@@ -18,140 +20,149 @@
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/round.hpp"
-#include "openvino/pass/manager.hpp"
+#include "openvino/op/util/attr_types.hpp"
 #include "ov_ops/type_relaxed.hpp"
-#include "transformations/cpu_opset/arm/pass/convert_conv_bias.hpp"
-#include "transformations/init_node_info.hpp"
 #include "transformations/rt_info/dequantization_node.hpp"
-#include "transformations/utils/utils.hpp"
-#include "utils/general_utils.h"
 
-using namespace ov::intel_cpu;
+namespace {
 
-static std::shared_ptr<ov::Node> createConvolution(ov::element::Type input_type,
-                                                    ov::element::Type weights_type,
-                                                    std::shared_ptr<ov::op::v0::Parameter>& input) {
-    static const size_t spatial_dims = 2;
-    ov::Strides strides(spatial_dims, 1);
-    ov::CoordinateDiff pads(spatial_dims, 0);
+using namespace ov;
+using ov::intel_cpu::ConvertConvolutionBias;
 
-    input = std::make_shared<ov::op::v0::Parameter>(input_type, ov::Shape{1, 3, 224, 224});
-    auto weights = ov::op::v0::Constant::create(weights_type, ov::Shape{16, 3, 3, 3}, {1});
+constexpr float dequantization_scale = 0.5f;
+const Shape channel_bias_shape{1, 16, 1, 1};
+const op::AutoBroadcastSpec numpy_broadcast{op::AutoBroadcastType::NUMPY};
 
-    if (input_type == ov::element::f32 && weights_type == ov::element::f32) {
-        return std::make_shared<ov::op::v1::Convolution>(
-            input, weights, strides, pads, pads, strides);
-    } else {
-        return std::make_shared<ov::op::TypeRelaxed<ov::op::v1::Convolution>>(
-            ov::element::TypeVector{ov::element::f32, ov::element::f32},
-            ov::element::TypeVector{ov::element::f32},
-            ov::op::TemporaryReplaceOutputType(input, ov::element::f32).get(),
-            ov::op::TemporaryReplaceOutputType(weights, ov::element::f32).get(),
-            strides, pads, pads, strides);
+std::shared_ptr<Node> makeConvolution(const std::shared_ptr<op::v0::Parameter>& input, element::Type weights_type) {
+    const Strides strides{1, 1};
+    const CoordinateDiff pads{0, 0};
+    const auto weights = op::v0::Constant::create(weights_type, Shape{16, 3, 3, 3}, {1});
+    if (input->get_element_type() == element::f32 && weights_type == element::f32) {
+        return std::make_shared<op::v1::Convolution>(input, weights, strides, pads, pads, strides);
     }
+    return std::make_shared<op::TypeRelaxed<op::v1::Convolution>>(
+        element::TypeVector{element::f32, element::f32},
+        element::TypeVector{element::f32},
+        op::TemporaryReplaceOutputType(input, element::f32).get(),
+        op::TemporaryReplaceOutputType(weights, element::f32).get(),
+        strides,
+        pads,
+        pads,
+        strides);
 }
 
-static std::shared_ptr<ov::Node> createAdd(const ov::Output<ov::Node>& input1,
-                                            const ov::Output<ov::Node>& input2,
-                                            bool force_type_relaxed = false) {
-    if (!force_type_relaxed && input1.get_element_type() == input2.get_element_type()) {
-        return std::make_shared<ov::op::v1::Add>(input1, input2);
-    } else {
-        return std::make_shared<ov::op::TypeRelaxed<ov::op::v1::Add>>(
-            ov::element::TypeVector{ov::element::f32, ov::element::f32},
-            ov::element::TypeVector{ov::element::f32},
-            ov::op::TemporaryReplaceOutputType(input1, ov::element::f32).get(),
-            ov::op::TemporaryReplaceOutputType(input2, ov::element::f32).get());
+std::shared_ptr<Node> makeAdd(const Output<Node>& lhs,
+                              const Output<Node>& rhs,
+                              const op::AutoBroadcastSpec& autob = numpy_broadcast) {
+    if (lhs.get_element_type() == rhs.get_element_type()) {
+        return std::make_shared<op::v1::Add>(lhs, rhs, autob);
     }
+    return std::make_shared<op::TypeRelaxed<op::v1::Add>>(element::TypeVector{element::f32, element::f32},
+                                                          element::TypeVector{element::f32},
+                                                          op::TemporaryReplaceOutputType(lhs, element::f32).get(),
+                                                          op::TemporaryReplaceOutputType(rhs, element::f32).get(),
+                                                          autob);
 }
 
-static std::shared_ptr<ov::op::v0::FakeQuantize> createFakeQuantize(const ov::Output<ov::Node>& input,
-                                                                    ov::element::Type input_type,
-                                                                    size_t levels = 256) {
-    const bool is_signed = input_type == ov::element::i8;
-    const float low = is_signed ? -128.0f : 0.0f;
-    const float high = is_signed ? 127.0f : 255.0f;
-    return ov::as_type_ptr<ov::op::v0::FakeQuantize>(
-        ov::test::utils::make_fake_quantize(input, input_type, levels, {}, {low}, {high}, {low}, {high}));
+std::shared_ptr<op::v0::FakeQuantize> makeFakeQuantize(const Output<Node>& input, element::Type type) {
+    const bool is_signed = type == element::i8;
+    const float low = is_signed ? -128.f : 0.f;
+    const float high = is_signed ? 127.f : 255.f;
+    return as_type_ptr<op::v0::FakeQuantize>(
+        test::utils::make_fake_quantize(input, type, 256, {}, {low}, {high}, {low}, {high}));
 }
 
-// Pattern: Input -> Convolution -> Multiply -> Add(bias) -> FQ -> Result
-static std::shared_ptr<ov::Model> createInitGraph(ov::element::Type input_type,
-                                                  ov::element::Type weights_type,
-                                                  ov::element::Type bias_type,
-                                                  bool keep_fq_output_precision = false) {
-    std::shared_ptr<ov::op::v0::Parameter> input;
-    auto conv = createConvolution(input_type, weights_type, input);
-
-    auto dequant_scale = ov::op::v0::Constant::create(ov::element::f32, {1}, {0.5f});
-    auto multiply = std::make_shared<ov::op::v1::Multiply>(conv, dequant_scale);
-
-    auto bias = ov::op::v0::Constant::create(bias_type, {1, 16, 1, 1}, {1.5f});
-    auto add = createAdd(multiply, bias);
-
-    auto fq = createFakeQuantize(add, input_type, 256);
-    fq->set_output_type(0, keep_fq_output_precision ? ov::element::f32 : input_type, fq->get_output_shape(0));
-
-    return std::make_shared<ov::Model>(ov::OutputVector{fq}, ov::ParameterVector{input});
+std::shared_ptr<Node> applyScale(const Output<Node>& data) {
+    return std::make_shared<op::v1::Multiply>(data,
+                                              op::v0::Constant::create(element::f32, {1}, {dequantization_scale}));
 }
 
-// Pattern: Input -> Convolution -> Add(Round(bias)->Convert(i32)) -> Multiply -> FQ -> Result
-static std::shared_ptr<ov::Model> createRefGraph(ov::element::Type input_type,
-                                                 ov::element::Type weights_type,
-                                                 ov::element::Type bias_type) {
-    std::shared_ptr<ov::op::v0::Parameter> input;
-    auto conv = createConvolution(input_type, weights_type, input);
-
-    auto bias = ov::op::v0::Constant::create(bias_type, {1, 16, 1, 1}, {1.5f});
-    auto round = std::make_shared<ov::op::v5::Round>(bias, ov::op::v5::Round::RoundMode::HALF_TO_EVEN);
-    auto convert = std::make_shared<ov::op::v0::Convert>(round, ov::element::i32);
-
-    // The transformation creates a TypeRelaxed Add and then swaps Add/Multiply.
-    auto add = createAdd(conv, convert, true);
-    auto dequant_scale = ov::op::v0::Constant::create(ov::element::f32, {1}, {0.5f});
-    auto multiply = std::make_shared<ov::op::v1::Multiply>(add, dequant_scale);
-    ov::mark_as_dequantization_node(multiply);
-
-    auto fq = createFakeQuantize(multiply, input_type, 256);
-
-    return std::make_shared<ov::Model>(ov::OutputVector{fq}, ov::ParameterVector{input});
+std::shared_ptr<Model> getModel(
+    element::Type input_type,
+    element::Type weights_type,
+    const std::shared_ptr<op::v0::Constant>& bias = op::v0::Constant::create(element::f32, channel_bias_shape, {1.5f}),
+    const op::AutoBroadcastSpec& autob = numpy_broadcast,
+    bool bias_first = false,
+    bool keep_fq_output_precision = false) {
+    const auto input = std::make_shared<op::v0::Parameter>(input_type, Shape{1, 3, 224, 224});
+    const auto conv = makeConvolution(input, weights_type);
+    const auto scaled = applyScale(conv);
+    const auto add = bias_first ? makeAdd(bias, scaled, autob) : makeAdd(scaled, bias, autob);
+    const auto fq = makeFakeQuantize(add, input_type);
+    fq->set_output_type(0, keep_fq_output_precision ? element::f32 : input_type, fq->get_output_shape(0));
+    return std::make_shared<Model>(OutputVector{fq}, ParameterVector{input});
 }
 
-// u8 input, i8 weights, f32 bias -> transformation should be applied
-TEST_F(TransformationTestsF, ConvertConvolutionBias_U8Input_I8Weights_Applied) {
-    model = createInitGraph(ov::element::u8, ov::element::i8, ov::element::f32);
-    manager.register_pass<ConvertConvolutionBias>();
-    model_ref = createRefGraph(ov::element::u8, ov::element::i8, ov::element::f32);
+std::shared_ptr<Model> getModelRef(element::Type input_type, element::Type weights_type) {
+    const auto input = std::make_shared<op::v0::Parameter>(input_type, Shape{1, 3, 224, 224});
+    const auto conv = makeConvolution(input, weights_type);
+    const auto bias = op::v0::Constant::create(element::f32, channel_bias_shape, {3.f});
+    const auto round = std::make_shared<op::v5::Round>(bias, op::v5::Round::RoundMode::HALF_TO_EVEN);
+    const auto convert = std::make_shared<op::v0::Convert>(round, element::i32);
+    const auto scaled = applyScale(makeAdd(conv, convert));
+    mark_as_dequantization_node(scaled);
+    return std::make_shared<Model>(OutputVector{makeFakeQuantize(scaled, input_type)}, ParameterVector{input});
 }
 
-// u8 input, u8 weights, f32 bias -> transformation should be applied
-TEST_F(TransformationTestsF, ConvertConvolutionBias_U8Input_U8Weights_Applied) {
-    model = createInitGraph(ov::element::u8, ov::element::u8, ov::element::f32);
-    manager.register_pass<ConvertConvolutionBias>();
-    model_ref = createRefGraph(ov::element::u8, ov::element::u8, ov::element::f32);
+class ConvertConvolutionBiasTest : public TransformationTestsF {
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        comparator.enable(FunctionsComparator::CONST_VALUES);
+        manager.register_pass<ConvertConvolutionBias>();
+    }
+};
+
+struct AppliedBiasCase {
+    element::Type input_type;
+    element::Type weights_type;
+    bool bias_first = false;
+};
+
+class ConvertConvolutionBiasApplied : public ConvertConvolutionBiasTest,
+                                      public testing::WithParamInterface<AppliedBiasCase> {
+public:
+    static std::string getTestCaseName(const testing::TestParamInfo<AppliedBiasCase>& info) {
+        const auto& [input_type, weights_type, bias_first] = info.param;
+        return input_type.get_type_name() + "_" + weights_type.get_type_name() + (bias_first ? "_BiasFirst" : "");
+    }
+};
+
+TEST_P(ConvertConvolutionBiasApplied, ReordersBiasAndScale) {
+    const auto& [input_type, weights_type, bias_first] = GetParam();
+    const auto bias = op::v0::Constant::create(element::f32, channel_bias_shape, {1.5f});
+    model = getModel(input_type, weights_type, bias, numpy_broadcast, bias_first);
+    model_ref = getModelRef(input_type, weights_type);
 }
 
-// i8 input, i8 weights, f32 bias -> transformation should be applied
-TEST_F(TransformationTestsF, ConvertConvolutionBias_I8Input_I8Weights_Applied) {
-    model = createInitGraph(ov::element::i8, ov::element::i8, ov::element::f32);
-    manager.register_pass<ConvertConvolutionBias>();
-    model_ref = createRefGraph(ov::element::i8, ov::element::i8, ov::element::f32);
+INSTANTIATE_TEST_SUITE_P(Arm,
+                         ConvertConvolutionBiasApplied,
+                         testing::Values(AppliedBiasCase{element::u8, element::i8},
+                                         AppliedBiasCase{element::u8, element::u8},
+                                         AppliedBiasCase{element::i8, element::i8},
+                                         AppliedBiasCase{element::u8, element::i8, /*bias_first=*/true}),
+                         ConvertConvolutionBiasApplied::getTestCaseName);
+
+TEST_F(ConvertConvolutionBiasTest, BiasAlreadyI32_NotApplied) {
+    model = getModel(element::u8, element::i8, op::v0::Constant::create(element::i32, channel_bias_shape, {1}));
 }
 
-// bias already i32 -> transformation should NOT be applied
-TEST_F(TransformationTestsF, ConvertConvolutionBias_BiasAlreadyI32_NotApplied) {
-    model = createInitGraph(ov::element::u8, ov::element::i8, ov::element::i32);
-    manager.register_pass<ConvertConvolutionBias>();
+TEST_F(ConvertConvolutionBiasTest, F32Input_F32Weights_NotApplied) {
+    model = getModel(element::f32, element::f32);
 }
 
-// f32 input, f32 weights -> transformation should NOT be applied (not quantized case)
-TEST_F(TransformationTestsF, ConvertConvolutionBias_F32Input_F32Weights_NotApplied) {
-    model = createInitGraph(ov::element::f32, ov::element::f32, ov::element::f32);
-    manager.register_pass<ConvertConvolutionBias>();
+TEST_F(ConvertConvolutionBiasTest, FqOutputDoesNotMatchActivationPrecision_NotApplied) {
+    model = getModel(element::i8,
+                     element::i8,
+                     op::v0::Constant::create(element::f32, channel_bias_shape, {1.5f}),
+                     numpy_broadcast,
+                     /*bias_first=*/false,
+                     /*keep_fq_output_precision=*/true);
 }
 
-// fq output does not match activation precision -> transformation should NOT be applied
-TEST_F(TransformationTestsF, ConvertConvolutionBias_FqOutputDoesNotMatchActivationPrecision_NotApplied) {
-    model = createInitGraph(ov::element::i8, ov::element::i8, ov::element::f32, true);
-    manager.register_pass<ConvertConvolutionBias>();
+TEST_F(ConvertConvolutionBiasTest, PdpdAxis1Bias_NotApplied) {
+    const auto bias = op::v0::Constant::create(element::f32, {16}, {1.5f});
+    model = getModel(element::u8, element::i8, bias, op::AutoBroadcastSpec(op::AutoBroadcastType::PDPD, 1));
 }
+
+}  // namespace
