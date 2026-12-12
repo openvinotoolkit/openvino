@@ -39,6 +39,9 @@ public:
     static std::string to_string(grouped_matmul_node const& node);
 
     typed_primitive_inst(network& network, grouped_matmul_node const& node);
+
+    // OFFLOAD_RATIO state owned by the oneDNN impl, shared by the impls of the shapes of the instance
+    std::shared_ptr<void> otd_state;
 };
 
 using grouped_matmul_inst = typed_primitive_inst<grouped_matmul>;
