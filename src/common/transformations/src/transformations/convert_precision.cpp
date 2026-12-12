@@ -13,6 +13,7 @@
 #include "openvino/core/type/element_iterator.hpp"
 #include "openvino/core/weight_sharing_util.hpp"
 #include "openvino/op/ops.hpp"
+#include "openvino/op/util/precision_sensitive_attribute.hpp"
 #include "openvino/pass/constant_folding.hpp"
 #include "openvino/pass/manager.hpp"
 #include "openvino/reference/convert.hpp"
@@ -224,6 +225,50 @@ bool convert_node_input_precision(const std::shared_ptr<ov::Node>& node,
     return false;
 }
 
+void mark_precision_sensitive_bodies(ov::pass::PassBase& pass, const std::shared_ptr<ov::Model>& model) {
+    pass::Manager manager(pass.get_pass_config(), "MarkPrecisionSensitiveBodies");
+    manager.set_per_pass_validation(false);
+    manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+    manager.run_passes(model);
+
+    for (const auto& node : model->get_ordered_ops()) {
+        const auto subgraph = ov::as_type_ptr<op_util::MultiSubGraphOp>(node);
+        if (!subgraph)
+            continue;
+        for (const auto& body : subgraph->get_functions()) {
+            if (body)
+                mark_precision_sensitive_bodies(pass, body);
+        }
+
+        // An invariant input has no back edge whose precision must also be preserved.
+        const auto loop = ov::as_type_ptr<v5::Loop>(node);
+        if (!loop || !loop->get_function())
+            continue;
+        const auto& parameters = loop->get_function()->get_parameters();
+        for (const auto& description : loop->get_input_descriptions()) {
+            if (!ov::is_type<op_util::MultiSubGraphOp::InvariantInputDescription>(description))
+                continue;
+            const auto input = loop->input(description->m_input_index);
+            const auto& parameter = parameters[description->m_body_parameter_index];
+            if (input.get_element_type() != element::f32)
+                continue;
+
+            const auto consumers = parameter->output(0).get_target_inputs();
+            const auto needs_fp32 = std::any_of(consumers.begin(), consumers.end(), [](const auto& consumer) {
+                return is_precision_sensitive(consumer) ||
+                       is_conversion_disabled(consumer.get_node()->shared_from_this(), element::f16);
+            });
+            if (!needs_fp32 && !is_conversion_disabled(parameter, element::f16))
+                continue;
+
+            // Keep the value in FP32 on both sides of the Loop boundary.
+            disable_conversion(parameter, element::f16);
+            disable_conversion(input.get_source_output().get_node_shared_ptr(), element::f16);
+            mark_as_precision_sensitive(input);
+        }
+    }
+}
+
 bool convert_function_precision(ov::pass::PassBase& pass,
                                 const std::shared_ptr<Model>& f,
                                 const type_to_fuse_map& type_to_fuse,
@@ -240,8 +285,6 @@ bool convert_function_precision(ov::pass::PassBase& pass,
 
     if (keep_sensitive_in_fp32 && precisions.count(element::f32) && precisions.at(element::f32) == element::f16) {
         pass::Manager manager(pass.get_pass_config(), "KeepPrecisionSensitiveInFP32");
-        // Mark subgraphs with disable_fp16_compression to keep them in FP32
-        manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
         manager.register_pass<pass::AlignMixedFP32FP16Types>();
         manager.run_passes(f);
     }
@@ -409,6 +452,10 @@ bool convert_precision(ov::pass::PassBase& pass,
     // changing precision we need to understand which Constant consumers belongs
     // to the current ov::Model
     std::unordered_map<const ov::Node*, std::vector<Input<Node>>> const_to_internal_output;
+
+    if (keep_sensitive_in_fp32 && precisions.count(element::f32) && precisions.at(element::f32) == element::f16) {
+        mark_precision_sensitive_bodies(pass, f);
+    }
 
     const auto names_compatibility_mode = f->has_rt_info("version") && f->get_rt_info<int64_t>("version") < 11;
     return convert_function_precision(pass,
