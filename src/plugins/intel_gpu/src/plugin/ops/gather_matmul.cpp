@@ -45,9 +45,9 @@ static void CreateGatherMatmulCompressedOp(ProgramBuilder& p, const std::shared_
                     a_shape);
     const int32_t n_activated_experts = static_cast<int32_t>(a_shape[0].get_length());
 
-    // Placeholder inputs have shape_size <= 1.
+    // The optional zero-point placeholder has a dynamic element type; a scalar is a real zero point.
     const bool has_bias = ov::shape_size(op->get_input_shape(3)) > 1;
-    const bool has_zp = ov::shape_size(op->get_input_shape(5)) > 1;
+    const bool has_zp = op->get_input_element_type(5) != ov::element::dynamic;
 
     const std::string layerName = layer_type_name_ID(op);
     const cldnn::gather_matmul bgm(layerName, inputs, has_bias, has_zp, n_activated_experts);

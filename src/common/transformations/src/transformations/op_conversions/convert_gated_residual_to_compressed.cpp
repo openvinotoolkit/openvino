@@ -52,7 +52,7 @@ std::optional<CompressedWeight> prepare_compressed_weight(const std::shared_ptr<
         ov::pass::ConvertFullyConnectedToFullyConnectedCompressed::process_compressed_weights(
             block,
             pm,
-            /*convert_u4zp_to_u8=*/false,
+            /*convert_zp_types_to_u8=*/{},
             /*has_transpose=*/false,
             grouped,
             /*batched_weights=*/false,
