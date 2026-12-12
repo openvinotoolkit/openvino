@@ -188,6 +188,20 @@ using ov::npuw::KVAxesPosition;
 using ov::npuw::ReshapeToStatic;
 
 // --- Test 5 -------------------------------------------------------------------------
+// ngram_embeddings is reshaped by the token axis only: the layer and embedding axes are static
+// and must be preserved as-is for both prefill and generate input sizes.
+TEST_F(ReshapeToStaticPassTest, NgramEmbeddingsPreserveLayerAndEmbeddingAxes) {
+    auto ngram = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{-1, -1, 3, 16});
+    ngram->output(0).set_names({"ngram_embeddings"});
+    auto model = std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ov::op::v0::Result>(ngram)},
+                                             ov::ParameterVector{ngram});
+    for (const uint32_t input_size : {128u, 1u}) {
+        ASSERT_TRUE(ov::npuw::ReshapeToStatic(input_size, 256, {0, 2}, 0).run_on_model(model));
+        EXPECT_EQ(model->input("ngram_embeddings").get_shape(), (ov::Shape{1, input_size, 3, 16}));
+        EXPECT_EQ(model->output().get_shape(), (ov::Shape{1, input_size, 3, 16}));
+    }
+}
+
 // per_layer_inputs is consumed by Add with a static sibling tensor. The pass should
 // resolve dynamic {num_layers, projection_dim} from that sibling and set seq_len=input_size.
 TEST_F(ReshapeToStaticPassTest, PerLayerInputsResolvedToStaticForPrefillAndGenerate) {

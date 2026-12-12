@@ -83,7 +83,7 @@ std::optional<ConvSite> match_conv(const std::shared_ptr<ov::Node>& node) {
     if (const auto transpose = ov::as_type_ptr<opv1::Transpose>(state.get_node_shared_ptr())) {
         state = transpose->input_value(0);
     }
-    if (!is_past_state(state, "conv")) {
+    if (!is_past_state(state, "conv") && !is_past_state(state, "ple_conv")) {
         return std::nullopt;
     }
     const auto state_param = ov::as_type_ptr<opv0::Parameter>(state.get_node_shared_ptr());
@@ -292,6 +292,7 @@ bool ov::npuw::MaskLinearAttentionPadding::run_on_model(const std::shared_ptr<ov
     size_t past_ssm_count = 0;
     for (const auto& param : model->get_parameters()) {
         past_conv_count += has_name(param->get_output_tensor(0), "conv", "past") ? 1u : 0u;
+        past_conv_count += has_name(param->get_output_tensor(0), "ple_conv", "past") ? 1u : 0u;
         past_ssm_count += has_name(param->get_output_tensor(0), "ssm", "past") ? 1u : 0u;
     }
     if (past_conv_count == 0 && past_ssm_count == 0) {
@@ -307,7 +308,8 @@ bool ov::npuw::MaskLinearAttentionPadding::run_on_model(const std::shared_ptr<ov
             ssm_sites.push_back(*ssm);
         }
     }
-    if (!covers_all_states(model, "conv", conv_sites) || !covers_all_states(model, "ssm", ssm_sites)) {
+    if (!covers_all_states(model, "conv", conv_sites) || !covers_all_states(model, "ple_conv", conv_sites) ||
+        !covers_all_states(model, "ssm", ssm_sites)) {
         LOG_WARN("MaskLinearAttentionPadding: "
                  << conv_sites.size() << " conv and " << ssm_sites.size() << " ssm sites do not cover all "
                  << past_conv_count << " conv and " << past_ssm_count
