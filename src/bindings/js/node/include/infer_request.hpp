@@ -48,7 +48,8 @@ public:
      * @brief Creates JavaScript InferRequest object and wraps inside of it ov::InferRequest object.
      * @param env The environment in which to construct a JavaScript object.
      * @param infer_request ov::InferRequest to wrap.
-     * @param infer_mutex Mutex shared by all wrappers of the same ov::InferRequest. A new one is created if nullptr.
+     * @param infer_mutex Mutex shared by all wrappers of the same ov::InferRequest. When nullptr, the wrapper
+     * creates its own on the first inferAsync() call.
      * @return Javascript InferRequest as Napi::Object. (Not InferRequestWrap object)
      */
     static Napi::Object wrap(Napi::Env env,
@@ -133,7 +134,8 @@ private:
     ov::InferRequest _infer_request;
     /// Serializes inferAsync() calls on this request. Shared with the worker thread,
     /// which can outlive this object, and with other wrappers of the same ov::InferRequest.
-    std::shared_ptr<std::mutex> _infer_mutex = std::make_shared<std::mutex>();
+    /// Created on the first inferAsync() call when wrap() did not supply one.
+    std::shared_ptr<std::mutex> _infer_mutex;
 };
 
 void FinalizerCallback(Napi::Env env, void* finalizeData, TsfnContext* context);

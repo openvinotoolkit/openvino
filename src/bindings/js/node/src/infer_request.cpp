@@ -281,6 +281,9 @@ Napi::Value InferRequestWrap::infer_async(const Napi::CallbackInfo& info) {
     try {
         OPENVINO_ASSERT(info.Length() == 1, "InferAsync method takes as an argument an array or an object.");
 
+        if (!_infer_mutex) {
+            _infer_mutex = std::make_shared<std::mutex>();
+        }
         context = new TsfnContext(env, _infer_request, _infer_mutex);
         context->_inputs = parse_input_data(info[0]);
 
