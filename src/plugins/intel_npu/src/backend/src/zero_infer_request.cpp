@@ -335,6 +335,24 @@ ZeroInferRequest::ZeroInferRequest(const std::shared_ptr<ZeroInitStructsHolder>&
     _logger.debug("ZeroInferRequest - completed");
 }
 
+ZeroInferRequest::~ZeroInferRequest() {
+    if (!_pipeline || !_config.get<PERF_COUNT>() ||
+        _config.get<PROFILING_TYPE>() != ov::intel_npu::ProfilingType::INFER ||
+        !_logger.isActive(ov::log::Level::INFO)) {
+        return;
+    }
+
+    try {
+        for (const auto& info : _pipeline->get_profiling_info()) {
+            if (info.node_name == "AVG" || info.node_name == "MIN" || info.node_name == "MAX") {
+                const double latency_ms = static_cast<double>(info.real_time.count()) / 1000.0;
+                _logger.info("L0 latency %s: %.3f ms", info.node_name.c_str(), latency_ms);
+            }
+        }
+    } catch (...) {
+    }
+}
+
 ZeroInferRequest::FoundPort ZeroInferRequest::find_port(const ov::Output<const ov::Node>& port) const {
     // check if the tensor names of target port is a subset of source port's tensor names
     auto check_tensor_names = [](const std::unordered_set<std::string>& source,
