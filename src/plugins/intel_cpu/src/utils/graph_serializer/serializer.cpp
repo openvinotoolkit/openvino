@@ -4,15 +4,18 @@
 
 #include "serializer.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <functional>
 #include <ios>
+#include <map>
 #include <memory>
 #include <ostream>
 #include <sstream>
 #include <string>
+#include <string_view>
 
 #include "cpu/platform.hpp"
 #include "openvino/core/model.hpp"
@@ -231,8 +234,59 @@ std::string build_runtime_requirements() {
     return ss.str();
 }
 
+bool is_openvino_version_compatible(std::string_view version) {
+    const auto build_info = version.find('-');
+    const auto numbers = version.substr(0, build_info);
+    const auto is_number = [](std::string_view str) {
+        return !str.empty() && std::all_of(str.begin(), str.end(), [](char c) {
+            return c >= '0' && c <= '9';
+        });
+    };
+    std::string_view major;
+    size_t count = 0;
+    for (size_t begin = 0;; ++count) {
+        const auto end = numbers.find('.', begin);
+        const auto number = numbers.substr(begin, end == std::string_view::npos ? end : end - begin);
+        if (!is_number(number)) {
+            return false;
+        }
+        if (count == 0) {
+            major = number;
+        }
+        if (end == std::string_view::npos) {
+            break;
+        }
+        begin = end + 1;
+    }
+    // A build number (CI_BUILD_NUMBER) may have a fourth, tweak version number: <major>.<minor>.<patch>.<tweak>-<build>
+    const size_t max_count = build_info == std::string_view::npos ? 2 : 3;
+    if (count < 2 || count > max_count) {
+        return false;
+    }
+    // Internal operations stay compatible across minor and patch versions of the same major version. Developers must
+    // not break the compatibility of internal operations within a major version: any incompatible change, including
+    // adding new internal operations, may only be introduced together with a major version change.
+    return major == std::to_string(OPENVINO_VERSION_MAJOR);
+}
+
 bool is_runtime_requirements_compatible(const std::string& requirements) {
-    return requirements == build_runtime_requirements();
+    std::map<std::string, std::string, std::less<>> fields;
+    std::istringstream stream(requirements);
+    for (std::string field; std::getline(stream, field, ';');) {
+        const auto pos = field.find('=');
+        if (pos == std::string::npos || !fields.emplace(field.substr(0, pos), field.substr(pos + 1)).second) {
+            return false;
+        }
+    }
+    if (fields.size() != 3 || requirements.back() == ';') {
+        return false;
+    }
+    const auto meta = fields.find("meta");
+    const auto version = fields.find("ov");
+    const auto isa = fields.find("isa");
+    return meta != fields.end() && meta->second == "1.0" && version != fields.end() &&
+           is_openvino_version_compatible(version->second) && isa != fields.end() &&
+           isa->second == dnnl::impl::cpu::platform::get_isa_info();
 }
 
 }  // namespace ov::intel_cpu
