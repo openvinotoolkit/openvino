@@ -408,6 +408,17 @@ try to use GPU first, and then use CPU if GPU is busy:
            ov::CompiledModel compiled_model = core.compile_model(model, "AUTO:GPU,CPU", ov::hint::performance_mode(ov::hint::PerformanceMode::CUMULATIVE_THROUGHPUT));
 
 
+.. note::
+
+   With ``CUMULATIVE_THROUGHPUT``, if CPU is also in the device list, CPU inference threads can compete
+   with the scheduling threads of other devices, such as GPU, and reduce their throughput. To mitigate this,
+   set ``ov::hint::enable_cpu_reservation(true)`` for the GPU, so that the reserved CPU cores are not
+   used by other plugins or compiled models. This property is supported only by the CPU and GPU devices.
+   Make sure GPU device is before CPU device in the priority list, for example: AUTO:GPU,CPU.
+   Keep in mind that ``CUMULATIVE_THROUGHPUT`` across all devices in a SoC (e.g., NPU, iGPU, and CPU) can 
+   cause contention for threads, memory capacity and bandwidth, and power. It may even result in lower 
+   performance than using a single device.
+
 If AUTO is used without specifying any device names, and if there are multiple GPUs in the system, ``CUMULATIVE_THROUGHPUT`` mode will use all of the GPUs by default. If the system has more than two GPU devices, AUTO will remove CPU from the device candidate list to keep the GPUs running at full capacity. A full list of system devices and their unique identifiers can be queried using ov::Core::get_available_devices (for more information, see :doc:`Query Device Properties <query-device-properties>`). To explicitly specify which GPUs to use, set their priority when compiling with AUTO:
 
 .. tab-set::
