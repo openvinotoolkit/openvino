@@ -27,9 +27,9 @@ namespace {
 TEST(ThreadAffinity, ProcessMaskStaysAtBaselineWhileThreadIsPinned) {
     auto baseline = ov::threading::get_process_mask();
     auto& baseline_mask = std::get<0>(baseline);
-    const int baseline_ncpus = std::get<1>(baseline);
     ASSERT_NE(baseline_mask, nullptr);
 #    if defined(__linux__)
+    const int baseline_ncpus = std::get<1>(baseline);
     ASSERT_GT(baseline_ncpus, 0);
     const size_t size = CPU_ALLOC_SIZE(baseline_ncpus);
 

@@ -230,9 +230,6 @@ private:
     ov::SoPtr<ov::ITensor> m_eagle_tree_mask;    ///< Draft/Target model input: eagle_tree_mask
     ov::SoPtr<ov::ITensor> m_last_hidden_state;  ///< Draft/Target model output: last_hidden_state
 
-    // For chunked prefill: track the write offset in the pre-allocated tensor
-    uint32_t m_chunked_seq_offset = 0;
-
     SamplingResult m_pending_sampling_result;               ///< Pending sampling result from previous inference
     std::shared_ptr<Eagle3SamplingState> m_sampling_state;  ///< VariableState for external pipeline communication
 };

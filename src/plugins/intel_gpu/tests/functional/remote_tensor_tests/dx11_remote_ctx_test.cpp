@@ -161,8 +161,6 @@ struct DX11CachedTexture_Test : DX11RemoteCtx_Test {
         auto param_input_y = model->get_parameters().at(0);
         auto param_input_uv = model->get_parameters().at(1);
 
-        const size_t total_run_number = 4;
-
         std::string cacheDirName;
         if (is_caching_test) {
             cacheDirName = std::string("make_shared_nv12_tensor_cached_inference");

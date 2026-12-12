@@ -185,7 +185,7 @@ public:
     }
 };
 
-static DIR* opendir(const char* dirPath) {
+inline DIR* opendir(const char* dirPath) {
     auto dp = new DIR(dirPath);
     if (!dp->isValid()) {
         delete dp;
@@ -194,7 +194,7 @@ static DIR* opendir(const char* dirPath) {
     return dp;
 }
 
-static _WDIR* _wopendir(const wchar_t* dirPath) {
+inline _WDIR* _wopendir(const wchar_t* dirPath) {
     auto dp = new _WDIR(dirPath);
     if (!dp->isValid()) {
         delete dp;
@@ -203,19 +203,19 @@ static _WDIR* _wopendir(const wchar_t* dirPath) {
     return dp;
 }
 
-static struct dirent* readdir(DIR* dp) {
+inline struct dirent* readdir(DIR* dp) {
     return dp->nextEnt();
 }
 
-static struct _wdirent* _wreaddir(_WDIR* dp) {
+inline struct _wdirent* _wreaddir(_WDIR* dp) {
     return dp->nextEnt();
 }
 
-static void closedir(DIR* dp) {
+inline void closedir(DIR* dp) {
     delete dp;
 }
 
-static void _wclosedir(_WDIR* dp) {
+inline void _wclosedir(_WDIR* dp) {
     delete dp;
 }
 
