@@ -17,6 +17,7 @@
 #include "nodes/node_config.h"
 #include "oneapi/dnnl/dnnl.hpp"
 #include "openvino/core/node.hpp"
+#include "openvino/core/type/element_type.hpp"
 
 namespace ov::intel_cpu::node {
 
@@ -56,6 +57,12 @@ private:
     std::shared_ptr<PoolingExecutor> execPtr = nullptr;
 
     void initEffectiveAttributes(const Shape& inShape, const Shape& outShape);
+    // The input shape used to select the implementation. Undefined dimensions are replaced by dummy ones.
+    Shape getInputShapeForSelection() const;
+#if defined(OV_CPU_WITH_ACL)
+    // Whether the ACL executor supports this pooling with the given output precision.
+    bool isSupportedByAcl(const Shape& srcShape, const ov::element::Type& dstPrecision) const;
+#endif
     dnnl::algorithm getPoolingAlgorithm() const;
     dnnl::pooling_forward::primitive_desc createDescriptorInternal(const dnnl::memory::desc& in_candidate,
                                                                    const dnnl::memory::desc& out_candidate,
