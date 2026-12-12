@@ -2,6 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+// clang-format off
+// First, as in sdpa_opt.cpp: intel_gpu/runtime/utils.hpp before it breaks the oneDNN hash includes.
+#include "sdpa_gen_ocl.hpp"
+// clang-format on
+
 #include "sdpa_gen_opt.hpp"
 
 #include "../utils/jitter.hpp"
@@ -317,7 +322,7 @@ JitConstants SDPAOptGeneratorFinalization::get_jit_constants(const kernel_impl_p
 }
 
 DispatchDataFunc SDPAOptGeneratorFinalization::get_dispatch_data_func() const {
-    return DispatchDataFunc{[](const RuntimeParams& impl_param, KernelData& kd, ImplRuntimeParams* rt_params) {
+    return DispatchDataFunc{[ocl_decode_split = m_ocl_decode_split](const RuntimeParams& impl_param, KernelData& kd, ImplRuntimeParams* rt_params) {
         auto& wgs = kd.params.workGroups;
         auto& scalars = kd.params.scalars;
         scalars.clear();
@@ -339,7 +344,12 @@ DispatchDataFunc SDPAOptGeneratorFinalization::get_dispatch_data_func() const {
                                                          "heads_num",
                                                          "SDPA: invalid non-positive ",
                                                          " in static dispatch");
+#ifdef ENABLE_ONEDNN_FOR_GPU
+            const size_t num_of_partitions =
+                ocl_decode_split ? SDPAOclGenerator::decode_partitions(params) : get_partitions_num(params, SDPAStage::FINALIZATION);
+#else
             const size_t num_of_partitions = get_partitions_num(params, SDPAStage::FINALIZATION);
+#endif
             const size_t head_size_u =
                 ensure_positive_dim(SDPABase::get_effective_v_head_size(params), "head_size", "SDPA: invalid non-positive ", " in static dispatch");
 

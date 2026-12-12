@@ -3099,7 +3099,8 @@ template <typename T>
 static void run_compressed_kv_sdpa_test(const sdpa_test_params& params,
                                         kv_quant_granularity granularity,
                                         bool gqa_decomp = false,
-                                        const ov::element::Type& zp_et_in = ov::element::dynamic) {
+                                        const ov::element::Type& zp_et_in = ov::element::dynamic,
+                                        bool causal_lower_right = false) {
     // The compressed KV path has to work for f16 and bf16 Q/K/V as well. bf16 scales/zero-points are
     // stored as raw ushorts, so the SDPA kernels have to decode them instead of using the storage type.
     constexpr bool is_bf16 = std::is_same_v<T, ov::bfloat16>;
@@ -3137,7 +3138,8 @@ static void run_compressed_kv_sdpa_test(const sdpa_test_params& params,
     // Q and original float K/V use [batch, heads, sequence, head_size]. Per-channel cases make K matter at decode: a causal
     // (upper-left) single query attends key 0 only, so decode is not causal there, and Q is in [-8, 8] because a
     // near-uniform softmax hides K errors too (e.g. the neighbouring channel's K scale, swapped K nibbles).
-    const bool causal = !(per_channel && seq_q == 1);
+    // A lower-right causal decode (LLM decode) sees every key, so its reference is the non-causal one.
+    const bool causal = !(per_channel && seq_q == 1) && !causal_lower_right;
     const float q_range = per_channel ? 8.0f : 1.0f;
     auto q_data = rg.generate_random_1d<T>(static_cast<size_t>(batch) * seq_q * q_num_heads * head_size, -q_range, q_range);
     auto k_orig = rg.generate_random_1d<T>(static_cast<size_t>(batch) * seq_kv * kv_num_heads * head_size, -1.0f, 1.0f);
@@ -3270,7 +3272,17 @@ static void run_compressed_kv_sdpa_test(const sdpa_test_params& params,
             inputs.emplace_back("v_zp");
         }
 
-        auto prim = scaled_dot_product_attention("sdpa", inputs, causal, -1, {0, 1, 2, 3}, {0, 1, 2, 3}, {0, 1, 2, 3}, {0, 1, 2, 3}, qa, true);
+        auto prim = scaled_dot_product_attention("sdpa",
+                                                 inputs,
+                                                 causal || causal_lower_right,
+                                                 -1,
+                                                 {0, 1, 2, 3},
+                                                 {0, 1, 2, 3},
+                                                 {0, 1, 2, 3},
+                                                 {0, 1, 2, 3},
+                                                 qa,
+                                                 true,
+                                                 causal_lower_right);
         topo.add(prim);
         topo.add(reorder("result", input_info("sdpa"), format::bfyx, dt));
 
@@ -3381,6 +3393,15 @@ struct sdpa_gpu_compressed_kv_bf16_int8_zp_test : public sdpa_gpu_compressed_kv_
 
 TEST_P(sdpa_gpu_compressed_kv_bf16_int8_zp_test, compare_with_gpu_dequantized_reference) {
     run_compressed_kv_sdpa_test<ov::bfloat16>(GetParam(), kv_quant_granularity::per_token, /*gqa_decomp=*/false, ov::element::i8);
+}
+
+// GQA decode with a lower-right causal mask, as in LLM decode, at lengths with several key partitions, a partial last one
+// and a batch of two.
+struct sdpa_gpu_compressed_kv_gqa_decode_test : public sdpa_gpu_compressed_kv_test_base {};
+
+TEST_P(sdpa_gpu_compressed_kv_gqa_decode_test, compare_with_gpu_dequantized_reference) {
+    run_compressed_kv_sdpa_test<ov::float16>(GetParam(), kv_quant_granularity::per_channel, false, ov::element::dynamic, true);
+    run_compressed_kv_sdpa_test<ov::float16>(GetParam(), kv_quant_granularity::per_token, false, ov::element::dynamic, true);
 }
 
 // Verify the INT4 and INT8 cache encodings produced by the GQA decomposition (per-channel, like
@@ -3502,6 +3523,16 @@ INSTANTIATE_TEST_SUITE_P(smoke_sdpa_gpu_compressed_kv_bf16_int8_zp,
                                            sdpa_test_params{128, 40, 40, 128, 128, 1, 8, true},
                                            sdpa_test_params{128, 40, 40, 1, 512, 1, 8, true}),
                          sdpa_gpu_compressed_kv_bf16_int8_zp_test::PrintToStringParamName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_sdpa_gpu_compressed_kv_gqa_decode,
+                         sdpa_gpu_compressed_kv_gqa_decode_test,
+                         ::testing::Values(sdpa_test_params{128, 40, 10, 1, 512, 1, 8, false},
+                                           sdpa_test_params{128, 40, 10, 1, 3000, 1, 8, true},
+                                           sdpa_test_params{64, 32, 8, 1, 2000, 1, 8, false},
+                                           sdpa_test_params{128, 40, 10, 1, 1024, 2, 8, false},
+                                           // One KV head: key partitions on every GPU.
+                                           sdpa_test_params{128, 8, 1, 1, 2048, 1, 8, false}),
+                         sdpa_gpu_compressed_kv_gqa_decode_test::PrintToStringParamName);
 
 INSTANTIATE_TEST_SUITE_P(smoke_sdpa_gpu_gqa_decomp,
                          sdpa_gpu_gqa_decomp_test,
@@ -6044,6 +6075,7 @@ struct sdpa_sliding_window_test_params {
     int batch;
     int sliding_window;
     bool causal_lower_right = true;
+    int kv_heads = 0;  // 0: num_heads
 };
 
 // Arms: sdpa_ref, the opt stage kernels (enable_sdpa_micro off) and the DPAS kernel (sdpa_ocl, on its lane only). Each
@@ -6064,14 +6096,15 @@ struct sdpa_sliding_window_test : public ::testing::TestWithParam<sdpa_sliding_w
         const auto seq_kv = p.seq_kv;
         const auto batch = p.batch;
         const auto window = p.sliding_window;
+        const auto kv_heads = p.kv_heads != 0 ? p.kv_heads : num_heads;
 
         // Q: [batch, seq_q, num_heads, head_size]
         auto q_layout = cldnn::layout({batch, seq_q, num_heads, head_size}, data_types::f16, format::bfyx);
-        auto k_layout = cldnn::layout({batch, seq_kv, num_heads, head_size}, data_types::f16, format::bfyx);
-        auto v_layout = cldnn::layout({batch, seq_kv, num_heads, head_size}, data_types::f16, format::bfyx);
+        auto k_layout = cldnn::layout({batch, seq_kv, kv_heads, head_size}, data_types::f16, format::bfyx);
+        auto v_layout = cldnn::layout({batch, seq_kv, kv_heads, head_size}, data_types::f16, format::bfyx);
         auto mask_layout = cldnn::layout({batch, num_heads, seq_q, seq_kv}, data_types::f16, format::bfyx);
         // A dynamic V head size makes sdpa_ref the only candidate
-        auto v_ref_layout = cldnn::layout(ov::PartialShape{batch, seq_kv, num_heads, -1}, data_types::f16, format::bfyx);
+        auto v_ref_layout = cldnn::layout(ov::PartialShape{batch, seq_kv, kv_heads, -1}, data_types::f16, format::bfyx);
 
         auto assert_impl = [](const cldnn::network::ptr& net, const std::string& impl_name) {
             std::string sdpa_id;
@@ -6135,9 +6168,9 @@ struct sdpa_sliding_window_test : public ::testing::TestWithParam<sdpa_sliding_w
         const auto ref_data = sdpa_host_reference(sdpa_bshd_to_bhsd(sdpa_to_float(q_data), q_layout.get_shape()),
                                                   {size_t(batch), size_t(num_heads), size_t(seq_q), size_t(head_size)},
                                                   sdpa_bshd_to_bhsd(sdpa_to_float(k_data), k_layout.get_shape()),
-                                                  {size_t(batch), size_t(num_heads), size_t(seq_kv), size_t(head_size)},
+                                                  {size_t(batch), size_t(kv_heads), size_t(seq_kv), size_t(head_size)},
                                                   sdpa_bshd_to_bhsd(sdpa_to_float(v_data), v_layout.get_shape()),
-                                                  {size_t(batch), size_t(num_heads), size_t(seq_kv), size_t(head_size)},
+                                                  {size_t(batch), size_t(kv_heads), size_t(seq_kv), size_t(head_size)},
                                                   sdpa_to_float(mask),
                                                   mask_layout.get_shape(),
                                                   false,
@@ -6203,7 +6236,8 @@ struct sdpa_sliding_window_test : public ::testing::TestWithParam<sdpa_sliding_w
 
         const auto diff = sdpa_compare_with_reference(ref_data, test_data);
         ASSERT_FALSE(diff.has_nan) << "NaN in the output or the reference";
-        ASSERT_GE(diff.cosine, 0.95) << "Cosine similarity too low: " << diff.cosine;
+        // GQA decode: a few keys leaked past the window edge must fail the check.
+        ASSERT_GE(diff.cosine, p.kv_heads != 0 ? 0.999 : 0.95) << "Cosine similarity too low: " << diff.cosine;
         ASSERT_LE(diff.max_abs_err, 4e-3f) << "at index " << diff.max_abs_idx;
     }
 };
@@ -6240,11 +6274,15 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                                            // UPPER_LEFT chunked-prefill case, large enough that SLIDING_WINDOW_SIZE is compiled in
                                            // but the window is still "dormant" (every valid key is within window of every query) --
                                            // the historical regression shape for the LOWER_RIGHT col_offset/window interaction.
-                                           sdpa_sliding_window_test_params{128, 1, 512, 4096, 1, 4095, /*causal_lower_right=*/false}),
+                                           sdpa_sliding_window_test_params{128, 1, 512, 4096, 1, 4095, /*causal_lower_right=*/false},
+                                           // GQA decode, the window start in the middle of a key tile, with key partitions.
+                                           sdpa_sliding_window_test_params{128, 40, 1, 3000, 1, 1500, true, 10},
+                                           sdpa_sliding_window_test_params{64, 8, 1, 3000, 1, 1300, true, 2}),
                          [](const testing::TestParamInfo<sdpa_sliding_window_test_params>& info) {
                              return "h" + std::to_string(info.param.head_size) + "_n" + std::to_string(info.param.num_heads) + "_sq" +
                                     std::to_string(info.param.seq_q) + "_sk" + std::to_string(info.param.seq_kv) + "_b" + std::to_string(info.param.batch) +
-                                    "_w" + std::to_string(info.param.sliding_window) + (info.param.causal_lower_right ? "_lr" : "_ul");
+                                    "_w" + std::to_string(info.param.sliding_window) + (info.param.causal_lower_right ? "_lr" : "_ul") +
+                                    (info.param.kv_heads != 0 ? "_kv" + std::to_string(info.param.kv_heads) : "");
                          });
 
 struct sdpa_transposed_v_test_params {
@@ -6256,6 +6294,7 @@ struct sdpa_transposed_v_test_params {
     bool is_causal;
     bool int4kv = false;
     bool per_channel = false;
+    int kv_heads = 0;  // 0: num_heads
 };
 
 struct sdpa_transposed_v_test : public ::testing::TestWithParam<sdpa_transposed_v_test_params> {
@@ -6292,22 +6331,23 @@ struct sdpa_transposed_v_test : public ::testing::TestWithParam<sdpa_transposed_
         const auto head_size = p.head_size;
         const auto seq_q = p.seq_q;
         const auto seq_kv = p.seq_kv;
+        const auto kv_heads = p.kv_heads != 0 ? p.kv_heads : num_heads;
 
         const layout q_layout({batch, num_heads, seq_q, head_size}, data_types::f16, format::bfyx);
-        const layout k_layout({batch, num_heads, seq_kv, head_size}, data_types::f16, format::bfyx);
-        const layout v_layout({batch, num_heads, seq_kv, head_size}, data_types::f16, format::bfyx);
+        const layout k_layout({batch, kv_heads, seq_kv, head_size}, data_types::f16, format::bfyx);
+        const layout v_layout({batch, kv_heads, seq_kv, head_size}, data_types::f16, format::bfyx);
         // Physical [B, H, D, S] storage for input_v_transpose_order {0, 1, 3, 2}.
-        const layout v_transposed_layout({batch, num_heads, head_size, seq_kv}, data_types::f16, format::bfyx);
+        const layout v_transposed_layout({batch, kv_heads, head_size, seq_kv}, data_types::f16, format::bfyx);
         // Dynamic V head size makes sdpa_ref the only candidate.
-        const layout v_ref_layout(ov::PartialShape{batch, num_heads, seq_kv, -1}, data_types::f16, format::bfyx);
-        const layout v_transposed_ref_layout(ov::PartialShape{batch, num_heads, -1, seq_kv}, data_types::f16, format::bfyx);
+        const layout v_ref_layout(ov::PartialShape{batch, kv_heads, seq_kv, -1}, data_types::f16, format::bfyx);
+        const layout v_transposed_ref_layout(ov::PartialShape{batch, kv_heads, -1, seq_kv}, data_types::f16, format::bfyx);
 
         const auto q_data = rg.generate_random_1d<ov::float16>(q_layout.count(), -1.0f, 1.0f);
         const auto k_data = rg.generate_random_1d<ov::float16>(k_layout.count(), -1.0f, 1.0f);
         const auto v_data = rg.generate_random_1d<ov::float16>(v_layout.count(), -1.0f, 1.0f);
 
         std::vector<ov::float16> v_transposed_data(v_layout.count());
-        for (int bh = 0; bh < batch * num_heads; ++bh) {
+        for (int bh = 0; bh < batch * kv_heads; ++bh) {
             for (int s = 0; s < seq_kv; ++s) {
                 for (int d = 0; d < head_size; ++d) {
                     const size_t plain_idx = (static_cast<size_t>(bh) * seq_kv + s) * head_size + d;
@@ -6408,7 +6448,10 @@ INSTANTIATE_TEST_SUITE_P(smoke_sdpa_transposed_v,
                                            sdpa_transposed_v_test_params{64, 8, 1, 519, 1, false},
                                            sdpa_transposed_v_test_params{128, 4, 64, 256, 2, true},
                                            sdpa_transposed_v_test_params{128, 4, 64, 256, 2, false},
-                                           sdpa_transposed_v_test_params{128, 4, 64, 259, 1, false}),
+                                           sdpa_transposed_v_test_params{128, 4, 64, 259, 1, false},
+                                           // GQA decode; one KV head gives key partitions on every GPU.
+                                           sdpa_transposed_v_test_params{128, 40, 1, 3000, 1, true, false, false, 10},
+                                           sdpa_transposed_v_test_params{128, 8, 1, 2048, 1, true, false, false, 1}),
                          [](const testing::TestParamInfo<sdpa_transposed_v_test_params>& info) {
                              return "h" + std::to_string(info.param.head_size) + "_n" + std::to_string(info.param.num_heads) + "_sq" +
                                     std::to_string(info.param.seq_q) + "_sk" + std::to_string(info.param.seq_kv) + "_b" + std::to_string(info.param.batch) +

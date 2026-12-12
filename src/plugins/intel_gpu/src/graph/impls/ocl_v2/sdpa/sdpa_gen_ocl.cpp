@@ -1298,6 +1298,67 @@ bool compiled_shape_agnostic(const KernelData& kd) {
     });
 }
 
+// GQA decode of plain SDPA on the plain decode tiling (GQA_DECODE): one workgroup per KV head and key partition, with
+// the query heads of the KV group as its rows, so the group reads its K / V once; the sdpa_opt finalization stage
+// combines the partitions. Decided from the descriptor and the arch, so a shape-agnostic stage gets the same at compile
+// time and dispatch. Not with a sink (each partition would count it), an explicit mask (not validated with partitions),
+// a 4-bit cache, or a V head or output order the finalization stage does not take (a multiple of 16; identity or
+// {0, 2, 1, 3}). t: the decode stage's tiling.
+bool decode_split_ok(const kernel_impl_params& params, const sdpa_ocl_config_t& t) {
+    if (params.is_type<paged_attention>() || !t.plain_decode) {
+        return false;
+    }
+    const auto desc = params.typed_desc<scaled_dot_product_attention>();
+    const bool masked = !desc->is_causal && (desc->has_attn_mask_input || desc->attn_mask_val.has_value());
+    const auto group = qkv_heads_num(params, 0) / qkv_heads_num(params, 1);
+    const auto out_order = extend_order_in_num_heads_dim(desc->output_transpose_order);
+    const bool out_order_ok = out_order == std::vector<int64_t>{0, 1, 2, 3} || out_order == std::vector<int64_t>{0, 2, 1, 3};
+    return group > 1 && group <= static_cast<size_t>(t.kq_wg_tile_queries()) && !desc->has_sink_input && !masked && !SDPABase::is_int4_kv_cache(params) &&
+           qkv_head_size(params, 2) % 16 == 0 && out_order_ok;
+}
+
+bool decode_split_ok(const kernel_impl_params& params) {
+    return !params.is_type<paged_attention>() && decode_split_ok(params, make_problem(params, false, params.is_dynamic()).tiling);
+}
+
+struct decode_split_t {
+    size_t part_keys = 0;  // a multiple of the workgroup key tile
+    size_t parts = 1;
+};
+
+// The keys the one query sees, from the key tile of the first one (window_k0_begin in the kernel), split into whole
+// key tiles until the workgroups (one per batch, KV head and partition) cover the Xe cores. None is empty, and
+// there are at most as many as the sdpa_opt internal buffers hold (one per 256 keys, get_partitions_num()) and its
+// finalization stage takes (get_max_partitions_num()).
+decode_split_t decode_split(const kernel_impl_params& params, const sdpa_ocl_config_t& t) {
+    constexpr size_t buffer_partition_keys = 256;
+    constexpr size_t max_partitions = 128;
+    const auto desc = params.typed_desc<scaled_dot_product_attention>();
+    const auto tile = static_cast<size_t>(t.kq_wg_tile_keys());
+    auto k = static_cast<size_t>(aligned_seq_length(params, 1).get_length());
+    const size_t max_parts = std::min(max_partitions, ceil_div(k, buffer_partition_keys));
+    if (desc->is_causal && !desc->causal_lower_right) {
+        k = std::min(k, static_cast<size_t>(t.kq_wg_tile_queries()));
+    }
+    const auto window = static_cast<size_t>(std::max<int64_t>(desc->sliding_window, 0));
+    size_t first = 0;
+    if (desc->is_causal && desc->causal_lower_right && window != 0 && k > window) {
+        first = (k - window) / tile * tile;
+    }
+    const size_t tiles = std::max<size_t>(1, ceil_div(k - first, tile));
+    const auto& info = params.get_device_info();
+    const size_t cores = std::max<size_t>(1, static_cast<size_t>(info.num_slices) * info.num_sub_slices_per_slice);
+    const auto batch = static_cast<size_t>(params.output_layouts[0].get_partial_shape()[0].get_length());
+    const size_t wgs = batch * qkv_heads_num(params, 1);
+    // Up to these key counts the finalization stage cost more than the partitions saved on Xe2 and Xe3.
+    const size_t max_unsplit_keys = desc->is_kv_compressed ? 512 : 1024;
+    const size_t parts = k - first <= max_unsplit_keys ? 1 : std::max<size_t>(1, std::min({tiles, max_parts, ceil_div(cores, wgs)}));
+    decode_split_t s;
+    s.part_keys = ceil_div(tiles, parts) * tile;
+    s.parts = ceil_div(tiles * tile, s.part_keys);
+    return s;
+}
+
 pa_cache_desc classify_pa_cache(const kernel_impl_params& params,
                                 bool is_prefill,
                                 const layout& k,
@@ -2225,6 +2286,7 @@ JitConstants SDPAOclGenerator::get_jit_constants(const kernel_impl_params& param
     add_mask_jit(jit, in);
     add_scale_jit(jit, in);
     add_strides_jit(jit, in);
+    jit.make("GQA_DECODE", !m_is_prefill && decode_split_ok(params, in.problem.tiling) ? 1 : 0);
     return jit;
 }
 
@@ -2319,6 +2381,12 @@ Arguments SDPAOclGenerator::get_arguments_desc(const kernel_impl_params& params_
             args.push_back({ArgumentDescriptor::Types::INPUT, input_idx + 3});  // V zp
         }
     }
+    if (!m_is_prefill && decode_split_ok(params)) {
+        args.push_back({ArgumentDescriptor::Types::SCALAR, 4});           // part_keys
+        args.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, 0});  // exp_sums
+        args.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, 1});  // max_logits
+        args.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, 2});  // tmp_out
+    }
 
     return args;
 }
@@ -2357,6 +2425,18 @@ DispatchDataFunc SDPAOclGenerator::get_dispatch_data_func() const {
         if (!is_pa) {
             wgs.global[2] *= out_ps[0].get_length();
         }
+        // A GQA_DECODE stage (it binds the finalization buffers): dim 0 runs over the key partitions of the one query,
+        // dim 1 over the KV heads.
+        const bool split = std::any_of(kd.params.arguments.begin(), kd.params.arguments.end(), [](const ArgumentDescriptor& a) {
+            return a.t == ArgumentDescriptor::Types::INTERNAL_BUFFER;
+        });
+        decode_split_t s;
+        if (!is_pa && split) {
+            OPENVINO_ASSERT(q == 1, "[GPU] sdpa_ocl decode split takes one query, got ", q);
+            s = decode_split(params, t);
+            wgs.global[0] = wgs.local[0] * s.parts;
+            wgs.global[1] = wgs.local[1] * qkv_heads_num(params, 1);
+        }
 
         auto to_int32 = [](size_t value) {
             if (value > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
@@ -2383,7 +2463,26 @@ DispatchDataFunc SDPAOclGenerator::get_dispatch_data_func() const {
         ScalarDescriptor s_token_type_ids_count{ScalarDescriptor::Types::INT32};
         s_token_type_ids_count.v.s32 = sdpa_ocl_token_type_ids_count(params);
         scalars.push_back(s_token_type_ids_count);
+
+        // Slot 4, bound only by a GQA_DECODE stage.
+        ScalarDescriptor s_part_keys{ScalarDescriptor::Types::INT32};
+        s_part_keys.v.s32 = to_int32(s.part_keys);
+        scalars.push_back(s_part_keys);
     }};
+}
+
+bool SDPAOclGenerator::uses_decode_split(const kernel_impl_params& params_in) {
+    const SDPACanonicalParams canonical(params_in);
+    return decode_split_ok(canonical.get());
+}
+
+size_t SDPAOclGenerator::decode_partitions(const kernel_impl_params& params_in) {
+    const SDPACanonicalParams canonical(params_in);
+    const auto& params = canonical.get();
+    if (params.is_dynamic() || !decode_split_ok(params)) {
+        return 1;
+    }
+    return decode_split(params, make_problem(params, false, false).tiling).parts;
 }
 
 }  // namespace ov::intel_gpu::ocl

@@ -101,10 +101,16 @@ public:
 
 class SDPAOptGeneratorFinalization : public SDPAOptGeneratorBase {
 public:
-    explicit SDPAOptGeneratorFinalization(bool indirect) : SDPAOptGeneratorBase("sdpa_opt", "_finalization", false) {}
+    // ocl_decode_split: combines the key partitions of the sdpa_ocl single-token stage (SDPAOclGenerator::decode_partitions()).
+    explicit SDPAOptGeneratorFinalization(bool indirect, bool ocl_decode_split = false)
+        : SDPAOptGeneratorBase("sdpa_opt", "_finalization", false),
+          m_ocl_decode_split(ocl_decode_split) {}
     [[nodiscard]] Arguments get_arguments_desc(const kernel_impl_params& params) const override;
     [[nodiscard]] JitConstants get_jit_constants(const kernel_impl_params& params) const override;
     [[nodiscard]] DispatchDataFunc get_dispatch_data_func() const override;
+
+private:
+    bool m_ocl_decode_split;
 };
 
 }  // namespace ov::intel_gpu::ocl
