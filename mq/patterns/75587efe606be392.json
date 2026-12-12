@@ -4,10 +4,11 @@
   "signature_hash": "75587efe606be392",
   "title": "PyTorch LLM tests fail: cannot import Tokenicer from tokenicer",
   "category": "Dependencies",
-  "count": 18,
+  "count": 19,
   "first_seen": "2026-12-11T13:56:51Z",
-  "last_seen": "2026-12-12T00:32:30.482Z",
+  "last_seen": "2026-12-12T00:59:11Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/48896121551",
     "https://github.com/openvinotoolkit/openvino/actions/runs/48896050926",
     "https://github.com/openvinotoolkit/openvino/actions/runs/48893558578",
     "https://github.com/openvinotoolkit/openvino/actions/runs/48885606395",
@@ -16,10 +17,10 @@
     "https://github.com/openvinotoolkit/openvino/actions/runs/48858886851",
     "https://github.com/openvinotoolkit/openvino/actions/runs/48851431347",
     "https://github.com/openvinotoolkit/openvino/actions/runs/48846004469",
-    "https://github.com/openvinotoolkit/openvino/actions/runs/48844242346",
-    "https://github.com/openvinotoolkit/openvino/actions/runs/48827251469"
+    "https://github.com/openvinotoolkit/openvino/actions/runs/48844242346"
   ],
   "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/40547",
     "https://github.com/openvinotoolkit/openvino/pull/41033",
     "https://github.com/openvinotoolkit/openvino/pull/38891",
     "https://github.com/openvinotoolkit/openvino/pull/40979",
@@ -28,10 +29,10 @@
     "https://github.com/openvinotoolkit/openvino/pull/39602",
     "https://github.com/openvinotoolkit/openvino/pull/40597",
     "https://github.com/openvinotoolkit/openvino/pull/40922",
-    "https://github.com/openvinotoolkit/openvino/pull/40336",
-    "https://github.com/openvinotoolkit/openvino/pull/40002"
+    "https://github.com/openvinotoolkit/openvino/pull/40336"
   ],
   "recent_timestamps": [
+    "2026-12-12T00:59:11Z",
     "2026-12-12T00:32:30.482Z",
     "2026-12-12T00:17:18.658Z",
     "2026-12-11T23:35:54Z",
