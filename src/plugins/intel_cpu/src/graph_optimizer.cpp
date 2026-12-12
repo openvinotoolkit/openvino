@@ -381,6 +381,66 @@ void GraphOptimizer::FuseConvMatmulFCDeconvAndDQScales(Graph& graph) {
     }
 }
 
+#if defined(OV_CPU_WITH_ACL)
+// Returns true when the floating-point MatMul can be executed by the ACL GEMM primitive without a fused bias.
+// ACL rejects ranks above 4 and, for rank-4 MatMuls, two-sided batch broadcasting where neither batch product is 1.
+// When the shapes are not statically known, keep the previous behavior and assume the ACL kernel may be used.
+static bool isAclMatMulEligibleWithoutBias(const NodePtr& node) {
+    const auto& srcShape = node->getInputShapeAtPort(0);
+    const auto& weiShape = node->getInputShapeAtPort(1);
+    const auto srcRank = srcShape.getRank();
+    const auto weiRank = weiShape.getRank();
+    if (srcRank > 4 || weiRank > 4) {
+        return false;
+    }
+
+    auto batchProduct = [](const Shape& shape) -> std::optional<size_t> {
+        const auto rank = shape.getRank();
+        if (rank <= 2) {
+            return 1;
+        }
+        const auto& dims = shape.getDims();
+        size_t batch = 1;
+        for (size_t i = 0; i < rank - 2; ++i) {
+            if (dims[i] == Shape::UNDEFINED_DIM) {
+                return std::nullopt;
+            }
+            batch *= dims[i];
+        }
+        return batch;
+    };
+
+    const auto srcBatch = batchProduct(srcShape);
+    const auto weiBatch = batchProduct(weiShape);
+    if (!srcBatch || !weiBatch) {
+        return true;
+    }
+
+    if (std::max(srcRank, weiRank) == 4 && *srcBatch != *weiBatch) {
+        const bool batchOk = (*srcBatch > 1 ? *weiBatch == 1 : true) && (*weiBatch > 1 ? *srcBatch == 1 : true);
+        // ACL only broadcasts a rank-4 MatMul when one of the batch products is 1.
+        if (!batchOk) {
+            return false;
+        }
+    }
+
+    if (srcRank == 4 && weiRank == 4 && *srcBatch == *weiBatch) {
+        const auto& srcDims = srcShape.getDims();
+        const auto& weiDims = weiShape.getDims();
+        if (srcDims[0] != weiDims[0]) {
+            // ACL broadcasts only one of src and wei at a time for a 4D MatMul.
+            if (srcDims[0] == 1 && weiDims[0] != 1 && !(srcDims[1] != 1 ? weiDims[1] == 1 : true)) {
+                return false;
+            }
+            if (weiDims[0] == 1 && srcDims[0] != 1 && !(srcDims[1] == 1 ? weiDims[1] != 1 : true)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+#endif
+
 void GraphOptimizer::FuseConvolutionMatMulDeconvAndBias(Graph& graph) {
     const auto& graphNodes = graph.GetNodes();
 
@@ -396,6 +456,13 @@ void GraphOptimizer::FuseConvolutionMatMulDeconvAndBias(Graph& graph) {
         }
 
         if (!deconv) {
+#if defined(OV_CPU_WITH_ACL)
+            if (node->getType() == Type::MatMul && node->getParentEdges().size() == 2 && !node->canBeExecutedInInt8() &&
+                isAclMatMulEligibleWithoutBias(node)) {
+                // The floating-point ACL matmul rejects bias; keep Add separate so MatMul can use ACL GEMM.
+                return false;
+            }
+#endif
             return (any_of(node->getType(), Type::Convolution, Type::MatMul) && node->getParentEdges().size() == 2);
         }
         return deconv->canFuseBias();
