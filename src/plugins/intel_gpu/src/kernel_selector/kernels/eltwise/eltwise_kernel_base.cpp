@@ -241,15 +241,19 @@ bool EltwiseKernelBase::IsUnsupportedModeForVecCode(const eltwise_params& params
     return false;
 }
 
-JitConstants EltwiseKernelBase::GetOperationsJitConstants(const eltwise_params& params, bool useVload8, size_t blockSize) const {
+JitConstants EltwiseKernelBase::GetOperationsJitConstants(const eltwise_params& params,
+                                                          bool useVload8,
+                                                          size_t blockSize,
+                                                          const std::string& name_suffix) const {
     JitConstants jit = {};
     for (size_t op_num = 0; op_num < params.operations.size(); op_num++) {
         const std::string op_num_str = toCodeString(op_num);
         const auto& ew = params.operations[op_num];
 
         std::string op, cast_type;
-        std::string input0_str = cast_type + "INPUT_" + op_num_str + "_0";
-        std::string input1_str = cast_type + "INPUT_" + op_num_str + "_1";
+        const std::string input_prefix = "INPUT" + name_suffix + "_" + op_num_str + "_";
+        std::string input0_str = cast_type + input_prefix + "0";
+        std::string input1_str = cast_type + input_prefix + "1";
         const auto& coefficients = params.coefficients;
 
         if (useVload8) {
@@ -263,8 +267,8 @@ JitConstants EltwiseKernelBase::GetOperationsJitConstants(const eltwise_params& 
             op = "const ACCUMULATOR_TYPE tmp" + op_num_str + " = ";
         }
 
-        input0_str = cast_type + "INPUT_" + op_num_str + "_0";
-        input1_str = cast_type + "INPUT_" + op_num_str + "_1";
+        input0_str = cast_type + input_prefix + "0";
+        input1_str = cast_type + input_prefix + "1";
 
         if (ew.mode == EltwiseMode::ADD) {
             std::vector<std::string> coeff_strings(ew.inputs.size(), "");
@@ -472,7 +476,7 @@ JitConstants EltwiseKernelBase::GetOperationsJitConstants(const eltwise_params& 
             break;
         }
 
-        jit.AddConstant(MakeJitConstant("OPERATION" + op_num_str, op));
+        jit.AddConstant(MakeJitConstant("OPERATION" + name_suffix + op_num_str, op));
     }
 
     return jit;
