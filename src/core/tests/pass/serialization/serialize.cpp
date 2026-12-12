@@ -6,8 +6,12 @@
 
 #include <gmock/gmock.h>
 
+#include <clocale>
 #include <fstream>
 #include <iterator>
+#include <locale>
+#include <sstream>
+#include <string>
 
 #include "common_test_utils/file_utils.hpp"
 #include "common_test_utils/graph_comparator.hpp"
@@ -16,6 +20,7 @@
 #include "openvino/core/version.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/mvn.hpp"
 #include "openvino/pass/serialize.hpp"
 #include "openvino/runtime/core.hpp"
 #include "openvino/runtime/tensor.hpp"
@@ -23,6 +28,63 @@
 #include "read_ir.hpp"
 
 namespace ov::test {
+namespace {
+
+class DecimalComma : public std::numpunct<char> {
+    char do_decimal_point() const override {
+        return ',';
+    }
+};
+
+class NumericLocaleGuard {
+public:
+    NumericLocaleGuard()
+        : m_previous_c{std::setlocale(LC_NUMERIC, nullptr)},
+          m_previous_cpp{std::locale::global(std::locale{std::locale::classic(), new DecimalComma})} {}
+
+    ~NumericLocaleGuard() {
+        std::locale::global(m_previous_cpp);
+        std::setlocale(LC_NUMERIC, m_previous_c.c_str());
+    }
+
+    NumericLocaleGuard(const NumericLocaleGuard&) = delete;
+    NumericLocaleGuard& operator=(const NumericLocaleGuard&) = delete;
+
+private:
+    std::string m_previous_c;
+    std::locale m_previous_cpp;
+};
+
+TEST(SerializeNumericLocaleTest, writes_decimal_point_for_double_attributes) {
+    const NumericLocaleGuard restore_locale;
+    std::ostringstream locale_probe;
+    locale_probe << 0.125;
+    ASSERT_EQ(locale_probe.str(), "0,125");
+
+    // The original pugixml overload uses the C locale. When one is installed,
+    // cover that path as well, but always exercise serialization.
+    for (const auto* name : {"de_DE.UTF-8", "German_Germany.1252"}) {
+        if (std::setlocale(LC_NUMERIC, name) && std::string(std::localeconv()->decimal_point) == ",") {
+            break;
+        }
+    }
+    const std::string decimal_point_before = std::localeconv()->decimal_point;
+
+    const auto data = std::make_shared<op::v0::Parameter>(element::f32, Shape{2, 4});
+    const auto axes = op::v0::Constant::create(element::i64, Shape{1}, {1});
+    const auto mvn = std::make_shared<op::v6::MVN>(data, axes, true, 0.125f, op::MVNEpsMode::INSIDE_SQRT);
+    const auto model = std::make_shared<Model>(OutputVector{mvn}, ParameterVector{data});
+    std::ostringstream xml;
+    std::ostringstream weights;
+    pass::Serialize(xml, weights).run_on_model(model);
+
+    const auto ir = xml.str();
+    EXPECT_NE(ir.find("eps=\"0.125\""), std::string::npos) << ir;
+    EXPECT_EQ(std::localeconv()->decimal_point, decimal_point_before);
+    EXPECT_EQ(std::use_facet<std::numpunct<char>>(std::locale{}).decimal_point(), ',');
+}
+
+}  // namespace
 
 using op::v0::Parameter, op::v0::Constant, op::v1::Add;
 
