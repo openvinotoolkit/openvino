@@ -31,10 +31,20 @@ constexpr size_t group_size = 32;
 // MOECompressed GEMM3 inputs: gate/up/down weights at 3/6/9, their zero points at 5/8/11.
 constexpr std::array<size_t, 3> weight_inputs{3, 6, 9};
 constexpr std::array<size_t, 3> zp_inputs{5, 8, 11};
+// Shared expert gate/up/down weights
+constexpr std::array<size_t, 3> shared_weight_inputs{12, 15, 18};
 
-// An element::dynamic zero-point type builds the symmetric placeholder (has_zp=false).
-std::shared_ptr<ov::Model> make_moe_model(ov::element::Type weight_type, ov::element::Type zp_type, bool mark_weights = false, bool mark_zero_points = false) {
+// An element::dynamic zero-point type builds the symmetric placeholder (has_zp=false). A shared expert of
+// shared_weight_type, with zero points of that type, is added unless it is element::dynamic; mark_shared marks its
+// weights and zero points.
+std::shared_ptr<ov::Model> make_moe_model(ov::element::Type weight_type,
+                                          ov::element::Type zp_type,
+                                          bool mark_weights = false,
+                                          bool mark_zero_points = false,
+                                          ov::element::Type shared_weight_type = ov::element::dynamic,
+                                          bool mark_shared = false) {
     const bool has_zp = zp_type != ov::element::dynamic;
+    const bool has_shared = shared_weight_type != ov::element::dynamic;
     auto hidden_states = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{4, hidden_size});
     auto routing_weights = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{4, 1});
     auto topk_indices = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::Shape{4, 1});
@@ -55,15 +65,29 @@ std::shared_ptr<ov::Model> make_moe_model(ov::element::Type weight_type, ov::ele
         }
         args.insert(args.end(), {weights, scale, zp});
     }
+    if (has_shared) {
+        for (const auto& [ofm, k] : {std::pair{inter_size, hidden_size}, std::pair{inter_size, hidden_size}, std::pair{hidden_size, inter_size}}) {
+            const size_t groups = k / group_size;
+            auto weights = ov::op::v0::Constant::create(shared_weight_type, ov::Shape{1, ofm, groups, group_size}, {1});
+            auto zp = ov::op::v0::Constant::create(shared_weight_type, ov::Shape{1, ofm, groups, 1}, {1});
+            if (mark_shared) {
+                ov::enable_keep_const_precision(weights);
+                ov::enable_keep_const_precision(zp);
+            }
+            args.insert(args.end(), {weights, ov::op::v0::Constant::create(ov::element::f16, ov::Shape{1, ofm, groups, 1}, {0.01F}), zp});
+        }
+        args.push_back(ov::op::v0::Constant::create(ov::element::f16, ov::Shape{hidden_size}, {0.01F}));
+    }
 
     MOECompressed::Config config;
     config.expert_type = ov::op::internal::MOE::Expert_type::GEMM3_SWIGLU;
     config.hidden_size = hidden_size;
     config.inter_size = inter_size;
     config.num_expert = num_experts;
+    config.num_shared_expert = has_shared ? 1 : 0;
     config.group_size = group_size;
     config.top_k = 1;
-    config.has_zp = has_zp;
+    config.has_zp = has_zp || has_shared;
     config.out_type = ov::element::f16;
     auto moe = std::make_shared<MOECompressed>(args, config);
     return std::make_shared<ov::Model>(moe->outputs(), ov::ParameterVector{hidden_states, routing_weights, topk_indices});
@@ -110,6 +134,23 @@ TEST_F(KeepMOE3GemmConstPrecisionTest, SymmetricI4Weights) {
     model_ref = make_moe_model(ov::element::i4, ov::element::dynamic, /*mark_weights=*/true);
 }
 
+// The 4-bit routed weights keep their precision next to an 8-bit shared expert.
+TEST_F(KeepMOE3GemmConstPrecisionTest, I4WeightsWithU8SharedExpert) {
+    model = make_moe_model(ov::element::i4, ov::element::dynamic, false, false, ov::element::u8);
+    model_ref = make_moe_model(ov::element::i4, ov::element::dynamic, /*mark_weights=*/true, false, ov::element::u8);
+}
+
+// A 4-bit shared expert keeps its precision whatever the routed weight type is.
+TEST_F(KeepMOE3GemmConstPrecisionTest, U4SharedExpertNextToU8Weights) {
+    model = make_moe_model(ov::element::u8, ov::element::u8, false, false, ov::element::u4);
+    model_ref = make_moe_model(ov::element::u8, ov::element::u8, false, false, ov::element::u4, /*mark_shared=*/true);
+}
+
+TEST_F(KeepMOE3GemmConstPrecisionTest, U4SharedExpertNextToU3Weights) {
+    model = make_moe_model(ov::element::u3, ov::element::u8, false, false, ov::element::u4);
+    model_ref = make_moe_model(ov::element::u3, ov::element::u8, false, false, ov::element::u4, /*mark_shared=*/true);
+}
+
 TEST(KeepMOE3GemmConstPrecisionUnmarkedTest, U8ZeroPoints) {
     run_pass_and_expect_unmarked(make_moe_model(ov::element::u4, ov::element::u8), zp_inputs);
 }
@@ -121,4 +162,13 @@ TEST(KeepMOE3GemmConstPrecisionUnmarkedTest, SymmetricZeroPointPlaceholders) {
 // 8-bit weights are never unpacked, so the pass leaves them alone.
 TEST(KeepMOE3GemmConstPrecisionUnmarkedTest, U8Weights) {
     run_pass_and_expect_unmarked(make_moe_model(ov::element::u8, ov::element::u8), weight_inputs);
+}
+
+// ConvertPrecision leaves u3 constants alone too.
+TEST(KeepMOE3GemmConstPrecisionUnmarkedTest, U3Weights) {
+    run_pass_and_expect_unmarked(make_moe_model(ov::element::u3, ov::element::u8), weight_inputs);
+}
+
+TEST(KeepMOE3GemmConstPrecisionUnmarkedTest, U8SharedExpertWeights) {
+    run_pass_and_expect_unmarked(make_moe_model(ov::element::i4, ov::element::dynamic, false, false, ov::element::u8), shared_weight_inputs);
 }

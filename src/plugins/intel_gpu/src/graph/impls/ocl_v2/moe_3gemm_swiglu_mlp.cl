@@ -118,7 +118,7 @@
 #define MOE_EXPERT_ZP_BYTES(ZP_INT4, GS) ((ZP_INT4) ? (MOE_WEI_PROD) / 2 / (GS) : (MOE_WEI_PROD) / (GS))
 
 #if GATE_UP_ENABLE
-inline void gate_up_gemv_n2x_u4(const __global uchar* weight,
+inline void FUNC(gate_up_gemv_n2x_u4)(const __global uchar* weight,
                                 __global half* scales,
                                 __global uchar* zps,
                                 __global half* y,
@@ -269,7 +269,7 @@ inline void gate_up_gemv_n2x_u4(const __global uchar* weight,
     }
 }
 
-inline void gate_up_gemv_n2x_u8(const __global uchar* weight,
+inline void FUNC(gate_up_gemv_n2x_u8)(const __global uchar* weight,
                                 __global half* scales,
                                 __global uchar* zps,
                                 __global half* y,
@@ -415,7 +415,7 @@ inline void gate_up_gemv_n2x_u8(const __global uchar* weight,
     }
 }
 
-inline void gate_up_gemv_n2x_f16(const __global half* weight, __global half* y, int N, int K, half* x2, const bool silu) {
+inline void FUNC(gate_up_gemv_n2x_f16)(const __global half* weight, __global half* y, int N, int K, half* x2, const bool silu) {
     int num_sg = get_num_sub_groups();
     int id_local = get_sub_group_local_id();
 
@@ -693,24 +693,24 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_gate_up)(
 #    endif
 
 #    if UP_WEIGHT_DT == 0
-    gate_up_gemv_n2x_u4(up_weight, up_scale, up_zp, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, xg_sum, false, UP_ZP_INT4);
+    FUNC_CALL(gate_up_gemv_n2x_u4)(up_weight, up_scale, up_zp, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, xg_sum, false, UP_ZP_INT4);
 #    elif UP_WEIGHT_DT == 1
-    gate_up_gemv_n2x_u8(up_weight, up_scale, up_zp, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, xg_sum, false);
+    FUNC_CALL(gate_up_gemv_n2x_u8)(up_weight, up_scale, up_zp, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, xg_sum, false);
 #    elif UP_WEIGHT_DT == 2
-    gate_up_gemv_n2x_f16(up_weight, up_zp, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, false);
+    FUNC_CALL(gate_up_gemv_n2x_f16)(up_weight, up_zp, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, false);
 #    endif
 #    if GATE_WEIGHT_DT == 0
-    gate_up_gemv_n2x_u4(gate_weight, gate_scale, gate_zp, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, xg_sum, true, GATE_ZP_INT4);
+    FUNC_CALL(gate_up_gemv_n2x_u4)(gate_weight, gate_scale, gate_zp, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, xg_sum, true, GATE_ZP_INT4);
 #    elif GATE_WEIGHT_DT == 1
-    gate_up_gemv_n2x_u8(gate_weight, gate_scale, gate_zp, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, xg_sum, true);
+    FUNC_CALL(gate_up_gemv_n2x_u8)(gate_weight, gate_scale, gate_zp, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, xg_sum, true);
 #    elif GATE_WEIGHT_DT == 2
-    gate_up_gemv_n2x_f16(gate_weight, gate_zp, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, true);
+    FUNC_CALL(gate_up_gemv_n2x_f16)(gate_weight, gate_zp, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, true);
 #    endif
 }
 
 #elif DOWN_ENABLE
 
-inline void down_gemv_n2x_u4(const __global uchar* weight,
+inline void FUNC(down_gemv_n2x_u4)(const __global uchar* weight,
                              __global half* scales,
                              __global uchar* zps,
                              MOE_DTYPE routing_weight_val,
@@ -854,7 +854,7 @@ inline void down_gemv_n2x_u4(const __global uchar* weight,
     }
 }
 
-inline void down_gemv_n2x_u8(const __global uchar* weight,
+inline void FUNC(down_gemv_n2x_u8)(const __global uchar* weight,
                              __global half* scales,
                              __global uchar* zps,
                              MOE_DTYPE routing_weight_val,
@@ -993,7 +993,7 @@ inline void down_gemv_n2x_u8(const __global uchar* weight,
     }
 }
 
-inline void down_gemv_n2x_f16(const __global half* weight, MOE_DTYPE routing_weight_val, __global half* y, int N, int K, half* x2) {
+inline void FUNC(down_gemv_n2x_f16)(const __global half* weight, MOE_DTYPE routing_weight_val, __global half* y, int N, int K, half* x2) {
     int id_local = get_sub_group_local_id();
     int n_start = get_global_id(2) * N_BLOCK;
     int n_end = n_start + N_BLOCK;
@@ -1214,17 +1214,20 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_down)(const
 #    endif
 
 #    if DOWN_WEIGHT_DT == 0
-    down_gemv_n2x_u4(weight, scales, zps, routing_weight_val, y, N, K, x2, xg_sum, DOWN_ZP_INT4);
+    FUNC_CALL(down_gemv_n2x_u4)(weight, scales, zps, routing_weight_val, y, N, K, x2, xg_sum, DOWN_ZP_INT4);
 #    elif DOWN_WEIGHT_DT == 1
-    down_gemv_n2x_u8(weight, scales, zps, routing_weight_val, y, N, K, x2, xg_sum);
+    FUNC_CALL(down_gemv_n2x_u8)(weight, scales, zps, routing_weight_val, y, N, K, x2, xg_sum);
 #    elif DOWN_WEIGHT_DT == 2
-    down_gemv_n2x_f16(weight, routing_weight_val, y, N, K, x2);
+    FUNC_CALL(down_gemv_n2x_f16)(weight, routing_weight_val, y, N, K, x2);
 #    endif
 }
 
 #else
 __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_reduce)(const __global MOE_DTYPE* x,  // [token_num * REDUCE_COUNT, HIDDEN_SIZE]
-                                                                             __global MOE_DTYPE* y) {      // [token_num, HIDDEN_SIZE]
+#    if SHARED_EXPERT_INPUT
+                                                                             const __global MOE_DTYPE* shared_x,  // [token_num, HIDDEN_SIZE]
+#    endif
+                                                                             __global MOE_DTYPE* y) {  // [token_num, HIDDEN_SIZE]
     // gws={token_num, HIDDEN_SIZE}, lws={1, largest multiple of SUBGROUP_SIZE that divides HIDDEN_SIZE and is <= min(max_wgs, 1024)}
     int token_idx = get_global_id(0);
     int n = get_global_id(1);
@@ -1240,6 +1243,10 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_reduce)(con
     for (int i = 1; i < REDUCE_COUNT; i++) {
         sum[0] += sum[i];
     }
+#    if SHARED_EXPERT_INPUT
+    // The shared expert computed by its own dispatches
+    sum[0] += as_half(intel_sub_group_block_read_us((const __global ushort*)(shared_x + token_idx * HIDDEN_SIZE + n)));
+#    endif
     intel_sub_group_block_write_us((__global ushort*)(y + token_idx * HIDDEN_SIZE + n), as_ushort(sum[0]));
 }
 #endif

@@ -4,12 +4,14 @@
 
 #include "fuse_moe_shared_expert.hpp"
 
+#include <algorithm>
 #include <array>
 #include <memory>
 #include <set>
 #include <unordered_set>
 #include <vector>
 
+#include "graph/impls/ocl_v2/moe/moe_3gemm_expert_check.hpp"
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/rt_info.hpp"
 #include "openvino/core/rt_info/weightless_caching_attributes.hpp"
@@ -33,6 +35,23 @@
 #include "transformations/utils/utils.hpp"
 
 namespace ov::intel_gpu {
+
+namespace {
+
+// Gate / up / down weight inputs of the routed experts of MOECompressed
+constexpr std::array<size_t, 3> kRoutedWeightInputs{3, 6, 9};
+
+// OneDNN takes no u3 zero points: those of u3 weights become u8, as MoeOpFusion makes them for the routed experts
+std::shared_ptr<ov::Node> prepare_zero_point(const std::shared_ptr<ov::Node>& zp, ov::element::Type weight_type) {
+    if (weight_type != ov::element::u3 || zp->get_output_element_type(0) != ov::element::u3) {
+        return zp;
+    }
+    auto result = ov::op::util::make_try_fold<ov::op::v0::Convert>(zp, ov::element::u8);
+    ov::copy_runtime_info(zp, result);
+    return result;
+}
+
+}  // namespace
 
 FuseMOEUncompressedSharedExpert::FuseMOEUncompressedSharedExpert() {
     using namespace ov::pass::pattern;
@@ -134,6 +153,16 @@ FuseMOECompressedSharedExpert::FuseMOECompressedSharedExpert() {
     using namespace ov::pass::pattern;
     using ov::pass::pattern::op::CompressedWeightsBlock;
 
+    // The routed experts must be ones the primitive takes.
+    const auto routed_compression_matches = [](const ov::Output<ov::Node>& output) {
+        const auto* moe = output.get_node();
+        std::array<ocl::MoeGemmCompression, 3> routed;
+        for (size_t i = 0; i < routed.size(); ++i) {
+            const auto first = kRoutedWeightInputs[i];
+            routed[i] = {moe->get_input_element_type(first), moe->get_input_element_type(first + 1), moe->get_input_element_type(first + 2)};
+        }
+        return ocl::is_supported_expert_compression(routed);
+    };
     // The fused node feeds its input 0 to the shared expert, so both read the same tensor (H: the hidden size).
     auto moe_input_m = any_input(shape_matches("..., H"));
     auto moe_m =
@@ -149,15 +178,14 @@ FuseMOECompressedSharedExpert::FuseMOECompressedSharedExpert() {
                                                     any_input(),
                                                     any_input(),
                                                     any_input()},
-                                                   consumers_count(1),
+                                                   consumers_count(1) && routed_compression_matches,
                                                    {{"expert_type", "gemm3_swiglu"}, {"activation_type", "swiglu"}, {"num_shared_expert", int64_t{0}}});
     // MoeOpFusion may restore the precision and the layout of the routed output; both stay in the graph.
     auto moe_converted_m = optional<ov::op::v0::Convert>({moe_m}, consumers_count(1));
     auto moe_reshaped_m = optional<ov::op::v1::Reshape>({moe_converted_m, any_input()}, consumers_count(1));
 
     const auto make_weights_block = [] {
-        return std::make_shared<CompressedWeightsBlock>(std::vector<ov::element::Type>{ov::element::u4, ov::element::i4, ov::element::u8, ov::element::i8},
-                                                        std::set<size_t>{2});
+        return std::make_shared<CompressedWeightsBlock>(ocl::get_moe_compressed_weight_types(), std::set<size_t>{2});
     };
     auto shared_gate_block = make_weights_block();
     auto shared_up_block = make_weights_block();
@@ -201,8 +229,9 @@ FuseMOECompressedSharedExpert::FuseMOECompressedSharedExpert() {
             return false;
         }
 
-        // The shared expert takes 10 more inputs, in the same compressed layout, group size and per-GEMM zero point form
-        // as the routed experts: weights [1, N, groups, group_size], scale / zp [1, N, groups, 1], then the gate.
+        // The shared expert takes 10 more inputs: weights [1, N, groups, group_size], scale / zp [1, N, groups, 1], then the
+        // gate. Its weight types, zero point forms and group size are its own, as it runs on GEMV dispatches of its own if
+        // they differ from the routed ones.
         auto config = moe->get_config();
         OutputVector new_inputs = moe->input_values();
         const auto view = [](const std::shared_ptr<ov::Node>& node, ov::Shape shape) {
@@ -215,14 +244,17 @@ FuseMOECompressedSharedExpert::FuseMOECompressedSharedExpert() {
         };
         struct SharedWeight {
             const std::shared_ptr<CompressedWeightsBlock>& block;
-            size_t routed_idx;  // gate / up / down weight input of the routed experts
             size_t out_features;
             size_t in_features;
         };
-        const std::array<SharedWeight, 3> shared_weights = {SharedWeight{shared_gate_block, 3, config.inter_size, config.hidden_size},
-                                                            SharedWeight{shared_up_block, 6, config.inter_size, config.hidden_size},
-                                                            SharedWeight{shared_down_block, 9, config.hidden_size, config.inter_size}};
-        for (const auto& shared : shared_weights) {
+        const std::array<SharedWeight, 3> shared_weights = {SharedWeight{shared_gate_block, config.inter_size, config.hidden_size},
+                                                            SharedWeight{shared_up_block, config.inter_size, config.hidden_size},
+                                                            SharedWeight{shared_down_block, config.hidden_size, config.inter_size}};
+        std::array<ocl::MoeGemmCompression, 3> shared_compression;
+        std::array<size_t, 3> group_sizes{};
+        std::array<size_t, 3> groups{};
+        for (size_t i = 0; i < shared_weights.size(); ++i) {
+            const auto& shared = shared_weights[i];
             // A Transpose would change the [N, groups, group_size] layout.
             if (shared.block->get_anchor("transpose", pm)) {
                 return false;
@@ -230,29 +262,57 @@ FuseMOECompressedSharedExpert::FuseMOECompressedSharedExpert() {
             ov::NodeVector result_nodes;
             const auto [weights, scale, zp] =
                 ov::pass::ConvertFullyConnectedToFullyConnectedCompressed::process_compressed_weights(shared.block, pm, false, false, true, true, result_nodes);
-            // The kernels run the shared GEMM with the routed GEMM's group size, element types and zero point form.
-            const auto& w_shape = weights->get_output_shape(0);
-            const auto& s_shape = scale->get_output_shape(0);
-            const bool same_layout = w_shape.size() == 3 && w_shape[0] == shared.out_features && w_shape[1] * w_shape[2] == shared.in_features &&
-                                     w_shape[2] == config.group_size && s_shape == ov::Shape{w_shape[0], w_shape[1], 1};
-            const bool same_types = weights->get_output_element_type(0) == moe->get_input_element_type(shared.routed_idx) &&
-                                    scale->get_output_element_type(0) == moe->get_input_element_type(shared.routed_idx + 1);
+            // Weights compressed per output channel, [N, K] with an [N, 1] scale, are a single group of K.
+            auto w_shape = weights->get_output_shape(0);
+            auto s_shape = scale->get_output_shape(0);
+            if (w_shape.size() == 2 && s_shape.size() == 2) {
+                w_shape.insert(w_shape.begin() + 1, 1);
+                s_shape.insert(s_shape.begin() + 1, 1);
+            }
+            const bool layout_ok = w_shape.size() == 3 && w_shape[0] == shared.out_features && w_shape[1] * w_shape[2] == shared.in_features &&
+                                   s_shape == ov::Shape{w_shape[0], w_shape[1], 1};
             // A symmetric GEMM has a dynamic-typed placeholder instead of the zero point.
-            const auto& routed_zp_type = moe->get_input_element_type(shared.routed_idx + 2);
             const bool has_zp = zp->get_output_element_type(0) != ov::element::dynamic;
-            const bool same_zp = has_zp == (routed_zp_type != ov::element::dynamic) &&
-                                 (!has_zp || (zp->get_output_shape(0) == s_shape && zp->get_output_element_type(0) == routed_zp_type));
-            if (!same_layout || !same_types || !same_zp) {
+            const auto weight_type = weights->get_output_element_type(0);
+            // A zero point shared by all the weights is taken for u3 only, as MoeOpFusion does for the routed experts.
+            const bool zp_scalar = has_zp && ov::shape_size(zp->get_output_shape(0)) == 1;
+            if (!layout_ok || (has_zp && (zp_scalar ? weight_type != ov::element::u3 : zp->get_output_shape(0) != scale->get_output_shape(0)))) {
                 return false;
             }
+            const auto zero_point = prepare_zero_point(zp, weight_type);
+            groups[i] = w_shape[1];
+            group_sizes[i] = w_shape[2];
+            shared_compression[i] = {weight_type, scale->get_output_element_type(0), zero_point->get_output_element_type(0)};
+            config.has_zp = config.has_zp || has_zp;
             new_inputs.push_back(view(weights, w_shape));
             new_inputs.push_back(view(scale, s_shape));
             if (has_zp) {
-                new_inputs.push_back(view(zp, s_shape));
+                new_inputs.push_back(view(zero_point, zp_scalar ? ov::Shape{1, 1, 1} : s_shape));
             } else {
                 ov::copy_runtime_info(weights, zp);
                 new_inputs.push_back(zp);
             }
+        }
+        // The primitive takes the shared expert if it takes its compression.
+        if (!ocl::is_supported_expert_compression(shared_compression)) {
+            return false;
+        }
+        // A u3 shared expert is u3 in all its GEMMs (a partly u3 one has no GEMV kernel), and is fused next to u3 routed
+        // experts only, the combination supported so far.
+        const auto shared_u3 = std::count_if(shared_compression.begin(), shared_compression.end(), [](const ocl::MoeGemmCompression& gemm) {
+            return gemm.weight == ov::element::u3;
+        });
+        const bool routed_u3 = moe->get_input_element_type(kRoutedWeightInputs.front()) == ov::element::u3;
+        const bool u3_ok = shared_u3 == 0 || (shared_u3 == 3 && routed_u3);
+        // One group size for all the shared GEMMs, or a single group in each (per channel), as for the routed experts. The
+        // primitive decodes the shared expert on a GEMV kernel that takes it, on OneDNN otherwise.
+        const bool per_channel = std::all_of(groups.begin(), groups.end(), [](size_t n) {
+            return n == 1;
+        });
+        const bool same_group_size = group_sizes[0] == group_sizes[1] && group_sizes[1] == group_sizes[2];
+        const bool group_size_ok = per_channel || same_group_size;
+        if (!u3_ok || !group_size_ok) {
+            return false;
         }
 
         // The kernels take the gate as a dense f16 [hidden] vector. Its decompression nodes are excluded from constant

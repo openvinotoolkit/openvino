@@ -57,17 +57,15 @@ public:
  * gated shared expert = Sigmoid(MatMul(x, gate_gate)) * MatMul(Swish(MatMul(x, sh_gate)) * MatMul(x, sh_up), sh_down)
  *
  * [ ] marks optional nodes; the Convert / Reshape after the MOE stay in the graph. sh_gate, sh_up and sh_down are
- * group-compressed decompression chains: their constants are passed as [1, N, groups, group_size] weights and
- * [1, N, groups, 1] scale / zp, and gate_gate is folded into a dense f16 [hidden] vector. The fused primitive computes
- * the shared expert next to the routed ones, which removes four FullyConnected and the eltwise ops per layer. The
- * rewrite is applied when:
- *  - the shared expert reads the MOE input x, optionally reshaped, and the Add does not broadcast (the fused node
- *    produces the MOE output shape);
- *  - the MOE and the nodes between it and the Add have no other consumer (another consumer would keep the routed-only
- *    MOE alive and compute the experts twice, or would receive the shared expert contribution);
- *  - the routed experts are SwiGLU, which the kernels also apply to the shared expert, without a shared expert;
- *  - each shared GEMM has the shape, group size, weight / scale types and zero point form of the routed GEMM;
- *  - the shared expert is scaled by the sigmoid gate, one value per token, which the kernels always apply.
+ * group-compressed or per-channel compressed decompression chains: their constants are passed as
+ * [1, N, groups, group_size] weights and [1, N, groups, 1] scale / zp (one group for per-channel), and gate_gate is
+ * folded into a dense f16 [hidden] vector. The fused primitive computes the shared expert next to the routed ones,
+ * which removes four FullyConnected and the eltwise ops per layer. The rewrite requires:
+ *  - the shared expert reads the MOE input x: the fused node feeds it the same tensor;
+ *  - no other consumer of the MOE and the nodes up to the Add: it would keep the routed-only MOE alive and compute the
+ *    experts twice, or would receive the shared expert contribution;
+ *  - the sigmoid gate, which the kernels always apply to the shared expert.
+ * u3 zero points of the shared expert become u8, as OneDNN takes no u3 zero points.
  */
 class FuseMOECompressedSharedExpert : public ov::pass::MatcherPass {
 public:

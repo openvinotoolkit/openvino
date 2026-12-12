@@ -17,20 +17,21 @@ namespace ov::intel_gpu {
 using namespace ov::pass::pattern;
 
 KeepMOE3GemmConstPrecision::KeepMOE3GemmConstPrecision() {
-    auto wei_0_m = wrap_type<ov::op::v0::Constant>(type_matches_any({ov::element::u4, ov::element::i4}));
-    auto wei_1_m = wrap_type<ov::op::v0::Constant>(type_matches_any({ov::element::u4, ov::element::i4}));
-    auto wei_2_m = wrap_type<ov::op::v0::Constant>(type_matches_any({ov::element::u4, ov::element::i4}));
+    // Any weight type: the routed and the shared experts may differ (e.g. u3 or 8-bit routed next to a 4-bit shared expert).
+    auto wei_0_m = wrap_type<ov::op::v0::Constant>();
+    auto wei_1_m = wrap_type<ov::op::v0::Constant>();
+    auto wei_2_m = wrap_type<ov::op::v0::Constant>();
     // Zero points may be wider than the weights (u8 for GGUF Q4_1/Q4_K) or a dynamic placeholder when symmetric.
     auto zp_0_m = wrap_type<ov::op::v0::Constant>();
     auto zp_1_m = wrap_type<ov::op::v0::Constant>();
     auto zp_2_m = wrap_type<ov::op::v0::Constant>();
 
     // Shared expert weights
-    auto sh_gate_wei_m = wrap_type<ov::op::v0::Constant>(type_matches_any({ov::element::u4, ov::element::i4}));
+    auto sh_gate_wei_m = wrap_type<ov::op::v0::Constant>();
     auto sh_gate_zp_m = wrap_type<ov::op::v0::Constant>();
-    auto sh_up_wei_m = wrap_type<ov::op::v0::Constant>(type_matches_any({ov::element::u4, ov::element::i4}));
+    auto sh_up_wei_m = wrap_type<ov::op::v0::Constant>();
     auto sh_up_zp_m = wrap_type<ov::op::v0::Constant>();
-    auto sh_down_wei_m = wrap_type<ov::op::v0::Constant>(type_matches_any({ov::element::u4, ov::element::i4}));
+    auto sh_down_wei_m = wrap_type<ov::op::v0::Constant>();
     auto sh_down_zp_m = wrap_type<ov::op::v0::Constant>();
 
     // Without shared expert: 12 inputs [hs, routing, topk, w0, s0, zp0, w1, s1, zp1, w2, s2, zp2]
@@ -56,13 +57,8 @@ KeepMOE3GemmConstPrecision::KeepMOE3GemmConstPrecision() {
             return false;
         }
 
-        auto enable_if_present = [&](const std::shared_ptr<Node>& pattern_node) {
-            if (pattern_map.count(pattern_node)) {
-                 ov::enable_keep_const_precision(pattern_map.at(pattern_node).get_node_shared_ptr());
-            }
-        };
-        // ConvertPrecision unpacks only 4-bit constants, so wider zero points need no protection.
-        auto enable_zp_if_4bit = [&](const std::shared_ptr<Node>& pattern_node) {
+        // ConvertPrecision unpacks only 4-bit constants, so wider weights and zero points need no protection.
+        auto enable_if_4bit = [&](const std::shared_ptr<Node>& pattern_node) {
             if (pattern_map.count(pattern_node) == 0) {
                 return;
             }
@@ -73,20 +69,12 @@ KeepMOE3GemmConstPrecision::KeepMOE3GemmConstPrecision() {
             }
         };
 
-        enable_if_present(wei_0_m);
-        enable_if_present(wei_1_m);
-        enable_if_present(wei_2_m);
-        enable_zp_if_4bit(zp_0_m);
-        enable_zp_if_4bit(zp_1_m);
-        enable_zp_if_4bit(zp_2_m);
-        enable_if_present(sh_gate_wei_m);
-        enable_zp_if_4bit(sh_gate_zp_m);
-        enable_if_present(sh_up_wei_m);
-        enable_zp_if_4bit(sh_up_zp_m);
-        enable_if_present(sh_down_wei_m);
-        enable_zp_if_4bit(sh_down_zp_m);
-
-        return true;
+        for (const auto& pattern_node :
+             {wei_0_m, zp_0_m, wei_1_m, zp_1_m, wei_2_m, zp_2_m, sh_gate_wei_m, sh_gate_zp_m, sh_up_wei_m, sh_up_zp_m, sh_down_wei_m, sh_down_zp_m}) {
+            enable_if_4bit(pattern_node);
+        }
+        // Only rt_info is set: the graph is unchanged
+        return false;
     };
 
     auto m = std::make_shared<ov::pass::pattern::Matcher>(moe_compressed_m, "KeepMOE3GemmConstPrecision");

@@ -40,6 +40,7 @@ set(GPU_OCL_V2_IMPL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/moe/moe_3gemm_base.hpp
     ${CMAKE_CURRENT_LIST_DIR}/moe/moe_3gemm_dyn_quan.cpp
     ${CMAKE_CURRENT_LIST_DIR}/moe/moe_3gemm_dyn_quan.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/moe/moe_3gemm_expert_check.hpp
     ${CMAKE_CURRENT_LIST_DIR}/moe/moe_3gemm_int3_gemm.cpp
     ${CMAKE_CURRENT_LIST_DIR}/moe/moe_3gemm_int3_gemm.hpp
     ${CMAKE_CURRENT_LIST_DIR}/moe/moe_3gemm_int3_gemv.cpp
