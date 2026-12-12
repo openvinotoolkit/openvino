@@ -121,6 +121,16 @@ private:
     static void mark_init_subgraph(program& p, read_value_node& node);
 };
 
+// F9: in_order only, moves the predecessors of every runtime-optimizable concat right before it (the same move network::build_exec_order
+// performs), so that processing order == exec order. In all queue types, cancels concats whose predecessors cannot be re-issued safely.
+class order_runtime_concat_predecessors : public base_pass {
+public:
+    order_runtime_concat_predecessors() : base_pass("order_runtime_concat_predecessors") {}
+
+private:
+    void run(program& p) override;
+};
+
 class mark_shape_of_subgraphs : public base_pass {
     // This optimization pass aggregates nodes into shape_of subgraphs for further optimizations.
     // There are few key requirements to decide if node belongs to shape_of subgraph or not:
@@ -444,6 +454,15 @@ private:
 class add_onednn_optimization_attributes : public base_pass {
 public:
     add_onednn_optimization_attributes() : base_pass("add_onednn_optimization_attributes") {}
+    void run(program& p) override;
+};
+
+// F5: the single point after which the oneDNN in-place post-ops of a static node are final. Every frozen in-place sum that the live graph
+// no longer supports (or whose impl cannot honour it) is downgraded in place to a binary_add and the oneDNN impl is rebuilt; it never
+// upgrades. Runs at the very end of post_optimize_graph, outside the dry_run gate, for every program (internal and body included).
+class refreeze_onednn_inplace_post_ops : public base_pass {
+public:
+    refreeze_onednn_inplace_post_ops() : base_pass("refreeze_onednn_inplace_post_ops") {}
     void run(program& p) override;
 };
 
