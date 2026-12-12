@@ -11263,3 +11263,60 @@ TEST(fully_connected_compressed_f16_zp_fusion, quantize_after_flagged_fc_is_not_
 }
 }  // namespace
 #endif
+
+TEST(fully_connected_gpu, bf_tiled_sym_int8_dq_slm) {
+    auto& engine = get_test_engine();
+    if (engine.get_device_info().dev_type != cldnn::device_type::integrated_gpu) {
+        GTEST_SKIP() << "bf_tiled SLM dynamic quantization targets integrated GPUs";
+    }
+
+    tests::random_generator rg("bf_tiled_sym_int8_dq_slm");
+    const int32_t ifm = 128;
+    const int32_t ofm = 64;
+
+    auto weights_mem = engine.allocate_memory({{ofm, ifm}, data_types::i8, format::bfyx});
+    auto scale_mem = engine.allocate_memory({{ofm, 1}, data_types::f16, format::bfyx});
+    auto weights_data = rg.generate_random_1d<int8_t>(ofm * ifm, -64, 64);
+    auto scale_data = rg.generate_random_1d<ov::float16>(ofm, 0.01f, 0.05f, 1000);
+    set_values(weights_mem, weights_data);
+    set_values(scale_mem, scale_data);
+
+    auto input_dyn_layout = layout{ov::PartialShape{ov::Dimension::dynamic(), ifm}, data_types::f16, format::bfyx};
+    topology topo(input_layout("input", input_dyn_layout),
+                  data("weights", weights_mem),
+                  data("scale", scale_mem),
+                  fully_connected("fc", input_info("input"), "weights", "", "scale", "", data_types::f16, 2, 2, true));
+
+    ov::intel_gpu::ImplementationDesc fc_impl = {format::bfyx, "fully_connected_gpu_bf_tiled", impl_types::ocl};
+    auto cfg_dq = get_test_default_config(engine);
+    cfg_dq.set_property(ov::intel_gpu::optimize_data(true));
+    cfg_dq.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    cfg_dq.set_property(ov::hint::dynamic_quantization_group_size(32));
+    cfg_dq.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"fc", fc_impl}}));
+
+    auto cfg_ref = cfg_dq;
+    cfg_ref.set_property(ov::hint::dynamic_quantization_group_size(0));
+
+    network net_dq(engine, topo, cfg_dq);
+    network net_ref(engine, topo, cfg_ref);
+
+    // Exercise default_fc (<64), aligned SLM (64), and unaligned SLM (70) paths.
+    for (int32_t batch : {7, 64, 70}) {
+        SCOPED_TRACE("batch=" + std::to_string(batch));
+        auto input_mem = engine.allocate_memory({{batch, ifm}, data_types::f16, format::bfyx});
+        auto input_data = rg.generate_random_1d<ov::float16>(batch * ifm, -1.0f, 1.0f, 64);
+        set_values(input_mem, input_data);
+
+        net_dq.set_input_data("input", input_mem);
+        net_ref.set_input_data("input", input_mem);
+
+        auto out_dq = net_dq.execute().at("fc").get_memory();
+        auto out_ref = net_ref.execute().at("fc").get_memory();
+
+        cldnn::mem_lock<ov::float16> dq_ptr(out_dq, get_test_stream());
+        cldnn::mem_lock<ov::float16> ref_ptr(out_ref, get_test_stream());
+        for (int32_t i = 0; i < batch * ofm; ++i) {
+            ASSERT_NEAR(static_cast<float>(dq_ptr[i]), static_cast<float>(ref_ptr[i]), 0.15f) << "idx=" << i;
+        }
+    }
+}

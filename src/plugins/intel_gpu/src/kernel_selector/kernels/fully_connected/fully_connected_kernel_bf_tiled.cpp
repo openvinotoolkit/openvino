@@ -89,13 +89,24 @@ bool is_8bit_asym_wei(const fully_connected_params& params) {
     return weight_type == WeightsType::UINT8 && params.has_decompression_zp;
 }
 
+static bool is_8bit_sym_wei(const fully_connected_params& params) {
+    return params.weights.GetDType() == WeightsType::INT8 && !params.has_decompression_zp;
+}
+
+static size_t get_min_slm_size(const fully_connected_params& params) {
+    auto weight_type = params.weights.GetDType();
+    if (weight_type == WeightsType::INT8 || weight_type == WeightsType::UINT8) {
+        return 64;
+    }
+    return min_slm_size;
+}
+
 bool is_weight_dyn_quantizable(const fully_connected_params& params) {
     auto weight_type = params.weights.GetDType();
     if (weight_type == WeightsType::INT4 || weight_type == WeightsType::UINT4) {
         return true;
     }
-    // No validated case of sym 8bit weight
-    return is_8bit_asym_wei(params);
+    return is_8bit_sym_wei(params) || is_8bit_asym_wei(params);
 }
 
 bool is_per_token_dynamic_quantize(const fully_connected_params& params) {
@@ -181,7 +192,8 @@ bool should_dynamic_quantize(const fully_connected_params& params) {
     auto input_b = threads.first;
     auto input_f = threads.second;
 
-    if ((scale_group_size % simd == 0) && (input_f % dynamic_quantization_group_size == 0) && (params.is_shape_agnostic || input_b > min_slm_size) &&
+    const size_t slm_min_batch = get_min_slm_size(params);
+    if ((scale_group_size % simd == 0) && (input_f % dynamic_quantization_group_size == 0) && (params.is_shape_agnostic || input_b >= slm_min_batch) &&
         params.inputs[0].GetDType() == Datatype::F16 && is_weight_dyn_quantizable(params)) {
         GPU_DEBUG_TAGGED(TRACE, "dynquan") << params.layerID << " applied: scale_group_size " << scale_group_size << ", group_size "
                                                   << dynamic_quantization_group_size << ", Type(I:" << kernel_selector::toString(params.inputs[0].GetDType())
@@ -453,7 +465,7 @@ bool TuneParamsSelector::VerifyTuneParams(const fully_connected_params& params, 
     bool is_dyn_quantable_type = is_weight_dyn_quantizable(params);
     if (tparams.kernel_type == FullyConnected_bf_tiled::KernelType::SLM) {
         const auto required_batch_alignment = 64;
-        if (!params.is_shape_agnostic && (!IsAligned(output_b, required_batch_alignment) || output_b < min_slm_size)) {
+        if (!params.is_shape_agnostic && (!IsAligned(output_b, required_batch_alignment) || output_b < get_min_slm_size(params))) {
             return false;
         }
 
@@ -981,9 +993,11 @@ void FullyConnected_bf_tiled::SetDispatchDataFunc(KernelData& kd, const Dispatch
         // - SLM version for batches >= 256
         // - dyn_b version for small batches (2-32)
         const auto default_alignment = 16;
-        // We can use SLM version if `output_batch + default_alignment > min_slm_size(256)`
-        // because memory and batch are aligned (whether 16 or 64 elements)
-        bool use_slm = (idx.slm >= 0) && (output_batch + default_alignment > min_slm_size);
+        const size_t slm_min_batch = get_min_slm_size(prim_params);
+        const bool is_8bit_weight = (prim_params.weights.GetDType() == WeightsType::INT8 || prim_params.weights.GetDType() == WeightsType::UINT8);
+        // For 8-bit weights, SLM + dynamic quantization pays off starting at a single 8x8 (=64) batch workgroup;
+        // for 4-bit weights, keep the existing `output_batch + default_alignment > min_slm_size (256)` threshold.
+        bool use_slm = (idx.slm >= 0) && (is_8bit_weight ? (output_batch >= slm_min_batch) : (output_batch + default_alignment > slm_min_batch));
         bool use_dyn_b = !use_slm && (idx.dyn_b >= 0) && (idx.quantize < 0) &&
                          should_use_dyn_b_kernel(output_batch, prim_params.weights.IFM().v, prim_params.weights.OFM().v, is_swiglu_fused(prim_params));
 
@@ -1050,8 +1064,12 @@ void FullyConnected_bf_tiled::SetDispatchDataFunc(KernelData& kd, const Dispatch
                     kd.internalBuffers.push_back(quan_var_size);
                 }
 
-                kd.kernels[0].params.workGroups.global = {(std::max((input_size / quantize_grp_size), (size_t)1)), 1, 1};
-                kd.kernels[0].params.workGroups.local = {1, 1, 1};
+                // Quantize only the valid input tokens (`output_batch * input_f`) so unaligned batches
+                // never read past the end of the input buffer, while internalBuffers stay 64-batch aligned.
+                const size_t actual_input_size = input_f * output_batch;
+                const size_t quan_gws = std::max((actual_input_size / quantize_grp_size), (size_t)1);
+                kd.kernels[0].params.workGroups.global = {quan_gws, 1, 1};
+                kd.kernels[0].params.workGroups.local = {(quan_gws % simd == 0) ? simd : 1, 1, 1};
             } else {
                 kd.kernels[idx.quantize].skip_execution = true;
             }
@@ -1295,8 +1313,9 @@ std::pair<KernelsData, FullyConnected_bf_tiled::DispatchIndices> FullyConnected_
             input_size = std::max(input_size, Align(get_input_bf_size(fc_params).first, lws_batches) * get_input_bf_size(fc_params).second);
         }
 
-        dyn_quan_dispatch.gws = {(input_size / quantize_grp_size), 1, 1};
-        dyn_quan_dispatch.lws = {1, 1, 1};
+        const size_t quan_gws = std::max((input_size / quantize_grp_size), (size_t)1);
+        dyn_quan_dispatch.gws = {quan_gws, 1, 1};
+        dyn_quan_dispatch.lws = {(quan_gws % simd == 0) ? simd : 1, 1, 1};
 
         quan_kernel.params.workGroups.global = dyn_quan_dispatch.gws;
         quan_kernel.params.workGroups.local = dyn_quan_dispatch.lws;
