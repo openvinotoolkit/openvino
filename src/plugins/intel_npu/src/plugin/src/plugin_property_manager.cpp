@@ -583,7 +583,7 @@ void PluginPropertyManager::registerProperties() {
             _config.update(ov::intel_npu::compiler_type.name(), value);
         }
     );
-    register_property(ov::intel_npu::max_tiles.name(), true, ov::PropertyMutability::RO, 
+    register_property(ov::intel_npu::max_tiles.name(), true, ov::PropertyMutability::RO,
         hasBackendAndValidDevice,
         [this](const ov::AnyMap& arguments) {
             try {
@@ -745,7 +745,7 @@ void PluginPropertyManager::registerProperties() {
             _config.update(ov::intel_npu::shared_common_queue.name(), value);
         }
     );
-    register_property(ov::intel_npu::stepping.name(), false, ov::PropertyMutability::RW, 
+    register_property(ov::intel_npu::stepping.name(), false, ov::PropertyMutability::RW,
         [this](const ov::AnyMap&) {
             return _config.hasOpt(ov::intel_npu::stepping.name());
         },
@@ -809,7 +809,7 @@ void PluginPropertyManager::registerProperties() {
         [this](const ov::AnyMap&) {
             return _config.hasOpt(ov::hint::model.name());
         },
-        [this](const ov::AnyMap&) -> ov::Any {
+        [](const ov::AnyMap&) -> ov::Any {
             return ov::Any{};
         },
         [](const ov::Any&) {
@@ -901,7 +901,7 @@ void PluginPropertyManager::registerProperties() {
     register_property(ov::device::luid.name(), _backend != nullptr && _backend->isLUIDExtSupported(), ov::PropertyMutability::RO, hasBackendAndValidDevice, [this](const ov::AnyMap& arguments) {
         return utils::getDeviceLUID(_backend, getDeviceIdOrDefault(arguments));
     }, readOnlySetter);
-    
+
     // Guarded by PluginPropertyManager::_mutex, held by all call sites that invoke this predicate.
     auto compatibilityCheckSupportCache = std::make_shared<std::optional<bool>>();
     register_property(ov::compatibility_check.name(), true, ov::PropertyMutability::RO,
@@ -911,7 +911,7 @@ void PluginPropertyManager::registerProperties() {
             }
             return compatibilityCheckSupportCache->value();
         },
-        [this](const ov::AnyMap& arguments) { 
+        [this](const ov::AnyMap& arguments) {
             return validateCompatibilityDescriptor(_backend, arguments, *_compilerOptionSupportHelper);
         },
         readOnlySetter
