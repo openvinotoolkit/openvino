@@ -951,7 +951,8 @@ void Transformations::runLptPasses(const std::vector<ov::element::Type>& default
     auto quantizationRestrictions = std::vector<QuantizationGranularityRestriction>(
         {QuantizationGranularityRestriction::create<ov::opset1::Convolution>({0})});
     auto supportedPrecisions = std::vector<PrecisionsRestriction>({
-        PrecisionsRestriction::create<ov::opset1::Convolution>({{{0, 1}, {ov::element::u8, ov::element::i8}}}),
+        PrecisionsRestriction::create<ov::opset1::Convolution>(
+            {{{0}, {ov::element::u8, ov::element::i8}}, {{1}, {ov::element::u8, ov::element::i8}}}),
         PrecisionsRestriction::create<ov::op::v0::MatMul>(
             {{{0}, {ov::element::u8, ov::element::i8}}, {{1}, {ov::element::i8}}}),
     });
@@ -1004,16 +1005,15 @@ void Transformations::runLptPasses(const std::vector<ov::element::Type>& default
     // GatherCompressed here, otherwise the final ConstantFolding of LPT would decompress the u8/i8 weights.
     lowPrecPass->add_main<ov::pass::ConvertGatherToGatherCompressed>(
         std::vector<ov::element::Type>{ov::element::u8, ov::element::i8});
-    CPU_REGISTER_PASS_ARM(lptManager, ConvertConvolutionBias);
-    CPU_REGISTER_PASS_ARM(lptManager, ConvertFullyConnectedBias);
     CPU_REGISTER_PASS_ARM(lptManager,
                           FallbackUnsupportedLPConv,
                           hasHardwareSupport(element::f16) ? element::f16 : element::f32);
+    CPU_REGISTER_PASS_ARM(lptManager, ConvertConvolutionBias);
+    CPU_REGISTER_PASS_ARM(lptManager, ConvertFullyConnectedBias);
     CPU_SET_CALLBACK_ARM(
         lptManager,
         [](const_node_ptr& node) -> bool {
-            return match_conv_stride_oc_ic_limit(node, {1, 1}, ov::Shape{3, 3}, 512) ||
-                   !match_acl_int8_conv_add_multiply_chain(node);
+            return !match_acl_int8_conv_add_multiply_chain(node);
         },
         ConvolutionTransformation);
     CPU_SET_CALLBACK_COMMON(

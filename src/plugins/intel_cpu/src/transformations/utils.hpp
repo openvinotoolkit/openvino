@@ -143,9 +143,4 @@ bool is_acl_int8_avg_pool_lpt_skipped(const std::shared_ptr<const ov::Node>& nod
 
 bool match_acl_int8_conv_add_multiply_chain(const std::shared_ptr<const ov::Node>& node);
 
-bool match_conv_stride_oc_ic_limit(const std::shared_ptr<const ov::Node>& node,
-                                   const std::vector<int64_t>& strides,
-                                   const ov::Shape& kernel_shape,
-                                   size_t oc_ic_limit);
-
 }  // namespace ov::intel_cpu

@@ -111,6 +111,55 @@ macro(ov_check_compiler_supports_sve flags)
 endmacro()
 
 #
+# ov_check_compiler_supports_arm_i8mm(flags)
+#
+# Checks whether CXX compiler for passed language supports ARM I8MM code compilation
+#
+macro(ov_check_compiler_supports_arm_i8mm flags)
+    # Code to compile
+    set(ARM_I8MM_CODE "
+    #include <arm_neon.h>
+    #if !defined(__ARM_FEATURE_MATMUL_INT8)
+    #error \"__ARM_FEATURE_MATMUL_INT8 is not defined\"
+    #endif
+    int main() {
+        int32x4_t c = vdupq_n_s32(0);
+        int8x16_t b = vdupq_n_s8(0);
+        uint8x16_t a = vdupq_n_u8(0);
+        c = vsudotq_laneq_s32(c, b, a, 0);
+        (void)c; // to avoid warnings
+        return 0;
+    }")
+
+    # Save the current state of required flags
+    set(CMAKE_REQUIRED_FLAGS_SAVE ${CMAKE_REQUIRED_FLAGS})
+
+    # Set the flags necessary for compiling the test code with ARM I8MM support
+    set(CMAKE_REQUIRED_FLAGS "${CMAKE_CXX_FLAGS_INIT} ${flags}")
+
+    # Check if the source code compiles with the given flags for C++
+    CHECK_CXX_SOURCE_COMPILES("${ARM_I8MM_CODE}" CXX_HAS_ARM_I8MM)
+
+    # If the compilation test is successful, set appropriate variables indicating support
+    if(CXX_HAS_ARM_I8MM)
+        set(CXX_ARM_I8MM_FOUND ON CACHE BOOL "CXX ARM I8MM support")
+        set(CXX_ARM_I8MM_FLAGS "${flags}" CACHE STRING "CXX ARM I8MM flags")
+    endif()
+
+    # Restore the original state of required flags
+    set(CMAKE_REQUIRED_FLAGS ${CMAKE_REQUIRED_FLAGS_SAVE})
+
+    # If the compilation test fails, indicate that the support is not found
+    if(NOT CXX_ARM_I8MM_FOUND)
+        set(CXX_ARM_I8MM_FOUND OFF CACHE BOOL "CXX ARM I8MM support")
+        set(CXX_ARM_I8MM_FLAGS "" CACHE STRING "CXX ARM I8MM flags")
+    endif()
+
+    # Mark the variables as advanced to hide them in the default CMake GUI
+    mark_as_advanced(CXX_ARM_I8MM_FOUND CXX_ARM_I8MM_FLAGS)
+endmacro()
+
+#
 # ov_sse42_optimization_flags(<output flags>)
 #
 # Provides SSE4.2 compilation flags depending on an OS and a compiler
@@ -305,6 +354,50 @@ macro(ov_arm_sve_optimization_flags flags)
             message(WARNING "SVE is not supported on 32-bit ARM architectures.")
         else()
             message(WARNING "SVE is not supported by architecture ${CMAKE_SYSTEM_PROCESSOR}")
+        endif()
+    endif()
+endmacro()
+
+#
+# ov_arm_i8mm_optimization_flags(<output flags>)
+#
+macro(ov_arm_i8mm_optimization_flags flags)
+    if(NOT ENABLE_ARM_I8MM)
+        message(FATAL_ERROR "Internal error: ENABLE_ARM_I8MM is OFF and 'ov_arm_i8mm_optimization_flags' must not be called")
+    endif()
+
+    # Check for compiler ARM I8MM support
+    ov_check_compiler_supports_arm_i8mm("-march=armv8.2-a+i8mm")
+    if(OV_COMPILER_IS_INTEL_LLVM)
+        message(WARNING "Unsupported CXX compiler ${CMAKE_CXX_COMPILER_ID}")
+    elseif(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+        # nothing should be required here
+    elseif(ANDROID)
+        if(ANDROID_ABI STREQUAL "arm64-v8a")
+            set(${flags} -Wno-unused-command-line-argument)
+            if(CXX_ARM_I8MM_FOUND)
+                list(APPEND ${flags} -march=armv8.2-a+i8mm)
+            else()
+                message(WARNING "ARM I8MM is not supported on this Android ABI: ${ANDROID_ABI}")
+            endif()
+        else()
+            message(WARNING "ARM I8MM is not supported on this Android ABI: ${ANDROID_ABI}")
+        endif()
+    else()
+        if(AARCH64)
+            # Add flag for ARM I8MM if supported
+            if(CXX_ARM_I8MM_FOUND)
+                list(APPEND ${flags} -march=armv8.2-a+i8mm)
+            endif()
+            if(NOT CMAKE_CL_64)
+                list(APPEND ${flags} -ftree-vectorize)
+            endif()
+
+            set(${flags} ${${flags}})
+        elseif(ARM)
+            message(WARNING "ARM I8MM is not supported on 32-bit ARM architectures.")
+        else()
+            message(WARNING "ARM I8MM is not supported by architecture ${CMAKE_SYSTEM_PROCESSOR}")
         endif()
     endif()
 endmacro()

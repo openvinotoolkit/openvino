@@ -319,6 +319,15 @@ if(X86_64)
             NAMESPACE   ov::Extensions::Cpu::XARCH
     )
 endif()
+if(AARCH64)
+    cross_compiled_file(${TARGET_NAME}
+            ARCH ARM_I8MM ANY
+                        src/nodes/kernels/aarch64/sparse_i8mm_kernel.cpp
+            API         src/nodes/kernels/aarch64/sparse_i8mm_kernel.hpp
+            NAME        get_sparse_i8mm_kernels
+            NAMESPACE   ov::Extensions::Cpu::XARCH
+    )
+endif()
 ## turboq_rotation.cpp holds scalar setup only (sign cache, env parsing);
 ## SIMD WHT butterfly is inline in turboq_rotation.hpp and gets ISA-specialized
 ## when included by cross-compiled translation units.
