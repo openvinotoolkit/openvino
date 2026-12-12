@@ -14,6 +14,7 @@
 #include "openvino/core/dimension.hpp"
 #include "openvino/core/except.hpp"
 #include "openvino/core/graph_util.hpp"
+#include "openvino/core/interval.hpp"
 #include "openvino/core/node.hpp"
 #include "openvino/core/node_output.hpp"
 #include "openvino/core/node_vector.hpp"
@@ -76,18 +77,31 @@ bool last_window_overhangs(int64_t size, const Axis& axis) {
     return last_start + dilated_span(axis) > size + axis.pad_end;
 }
 
-// An axis of unknown size can overhang for some input size whenever its stride is above 1. With stride 1 the
-// last window always ends exactly at the end of the explicit padding.
+// Whether some input size the dimension allows (static, bounded or unbounded) gives a last window that reaches
+// past the explicit padding.
 bool axis_can_overhang(const ov::Dimension& size, const Axis& axis) {
     // The last kept window starts at or before the last input position, so it ends at or before
     // size - 1 + span. Explicit padding of span - 1 or more then covers it for every input size.
     if (axis.pad_end >= dilated_span(axis) - 1) {
         return false;
     }
-    if (size.is_dynamic()) {
+    // Smaller inputs leave no room for a single window and are rejected by shape inference.
+    const int64_t smallest_valid = dilated_span(axis) - axis.pad_begin - axis.pad_end;
+    const int64_t first = std::max(size.get_interval().get_min_val(), smallest_valid);
+    const int64_t last = size.get_interval().get_max_val();
+    // Growing the input by `stride` adds one window and leaves the last one in the same place relative to the
+    // end of the padding, so the cases repeat every `stride` sizes. A range holding `stride` sizes meets all of
+    // them: with stride 1 the last window always ends exactly at the padding, above 1 some size overhangs.
+    if (last - first >= axis.stride - 1) {
         return axis.stride > 1;
     }
-    return last_window_overhangs(size.get_length(), axis);
+    // Fewer sizes than that (a static size included): check each one.
+    for (int64_t candidate = first; candidate <= last; candidate++) {
+        if (last_window_overhangs(candidate, axis)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // Real input positions / padded positions covered by the window starting at `start`.

@@ -258,6 +258,20 @@ TEST_F(TransformationTestsF, AvgPoolCeilTorchDivisor_DynamicDilated) {
     comparator.enable(FunctionsComparator::ATTRIBUTES);
 }
 
+// Bounded size 6..8, k3 s3 p1: size 6 keeps the windows starting at -1, 2, 5, and the last one reaches 7, past
+// the explicit padding, so the bounds still get the ratio graph.
+TEST_F(TransformationTestsF, AvgPoolCeilTorchDivisor_DynamicBoundedOverhang) {
+    manager.register_pass<ov::intel_cpu::AvgPoolCeilTorchDivisor>();
+    {
+        auto data = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 1, {6, 8}});
+        auto pool = make_pool(data, {3}, {3}, {1}, false, RoundingType::CEIL_TORCH);
+        model = std::make_shared<ov::Model>(ov::OutputVector{pool}, ov::ParameterVector{data});
+    }
+    model_ref = dynamic_reference({1, 1, {6, 8}}, {3}, {3}, {1}, {1});
+    comparator.enable(FunctionsComparator::CONST_VALUES);
+    comparator.enable(FunctionsComparator::ATTRIBUTES);
+}
+
 // Pools the pass must leave untouched. model_ref stays unset: the fixture then compares against a copy of model.
 struct UntouchedCase {
     std::string name;
@@ -325,6 +339,17 @@ const std::vector<UntouchedCase> untouched_cases = {
      ov::element::f32,
      {2, 2},
      {2, 2},
+     {1, 1},
+     false,
+     RoundingType::CEIL_TORCH,
+     explicit_pad},
+    // sizes 7..8, k3 s3 p1: both sizes keep the windows starting at -1, 2, 5, whose last tap (7) lies in the
+    // explicit padding, so the bounded dims need no ratio graph
+    {"DynamicBoundedNoOverhang",
+     {1, 3, ov::Dimension(7, 8), ov::Dimension(7, 8)},
+     ov::element::f32,
+     {3, 3},
+     {3, 3},
      {1, 1},
      false,
      RoundingType::CEIL_TORCH,
