@@ -883,6 +883,16 @@ layout from_weights_tensor(const kernel_selector::weights_tensor& l) {
     return layout(type, format, size);
 }
 
+kernel_selector::base_activation_params get_kernel_selector_activation_params(activation_func activation, const activation_additional_params& params) {
+    // pow() is expensive in OpenCL even for a constant exponent, while x * x gives the same result for exponent 2
+    // (e.g. the Snake activation of vocoders, sin(a * x)^2). Only for callers that give the activation macro a plain value;
+    // convert_fused_ops_to_legacy_activations() does not.
+    if (activation == activation_func::pow && params.a == 2.0F) {
+        return {kernel_selector::activation_function::SQUARE, params.a, params.b};
+    }
+    return {get_kernel_selector_activation_param(activation), params.a, params.b};
+}
+
 kernel_selector::activation_function get_kernel_selector_activation_param(activation_func activation) {
     switch (activation) {
     case cldnn::activation_func::none:
@@ -1008,12 +1018,8 @@ std::shared_ptr<kernel_selector::fuse_params> convert_fuse_params(std::shared_pt
     if (p->type() == activation::type_id()) {
         auto casted = std::dynamic_pointer_cast<ActivationFuseParams>(p);
         auto desc = casted->_desc;
-        kernel_selector::base_activation_params p;
-        p.function = get_kernel_selector_activation_param(desc->activation_function);
-        p.m = desc->additional_params.a;
-        p.n = desc->additional_params.b;
-
-        return std::make_shared<kernel_selector::activation_fuse_params>(p);
+        return std::make_shared<kernel_selector::activation_fuse_params>(
+            get_kernel_selector_activation_params(desc->activation_function, desc->additional_params));
     }
     if (p->type() == depth_to_space::type_id()) {
         return std::make_shared<kernel_selector::depth_to_space_fuse_params>();
@@ -1066,6 +1072,9 @@ void convert_fused_ops_to_legacy_activations(const kernel_impl_params& param_inf
     auto func = op_desc->activation_function;
     auto params = op_desc->additional_params;
 
+    // Not get_kernel_selector_activation_params(): the old kernels call ACTIVATION(expression, ...) with expressions like
+    // `acc + bias` or `my_chunk[output_idx++]`, but SQUARE is `(input*input)`, without parentheses around input, so it would
+    // give the wrong value for the first and read the second twice. pow keeps its own function here.
     activations.push_back({get_kernel_selector_activation_param(func), params.a, params.b});
 }
 
