@@ -18,6 +18,7 @@
 
 #if defined (PERMUTE_SIMPLE_MEM_COPY)
 KERNEL (permute_f_y_axes)(
+    OPTIONAL_SHAPE_INFO_ARG
     const __global INPUT0_TYPE* input,
     __global OUTPUT_TYPE* output
 #if HAS_FUSED_OPS_DECLS
@@ -30,13 +31,30 @@ KERNEL (permute_f_y_axes)(
     const int b_idx = bf / INPUT0_FEATURE_NUM;
     const int x_start = get_global_id(0) * BLOCK_SIZE;
     const int y_idx = get_global_id(1);
+    const int f_out_idx = get_global_id(1);
+    const int y_out_idx = bf % INPUT0_FEATURE_NUM;
+#if HAS_FUSED_OPS && IS_DYNAMIC
+    // FUSED_OPS_VEC loads the fused inputs through a vector pointer cast, which needs them contiguous and aligned to the
+    // vector. A padded or offset input may not be: the fused ops are applied per element then. The vectors of a work
+    // item follow each other along X from a multiple of VEC_SIZE, so checking the first one covers all of them.
+    const bool can_load_fused_vec = CAN_LOAD_FUSED_VEC(b_idx, f_out_idx, y_out_idx, x_start);
+#endif
 
     __attribute__((opencl_unroll_hint(J_TIMES)))
     for (int j = 0; j < J_TIMES; ++j) {
         const int x_idx = x_start + j * VEC_SIZE;
-        const int f_out_idx = get_global_id(1);
-        const int y_out_idx = bf % INPUT0_FEATURE_NUM;
 #if HAS_FUSED_OPS
+#if IS_DYNAMIC
+        if (!can_load_fused_vec) {
+            for (int k = 0; k < VEC_SIZE; ++k) {
+                const int x_idx = x_start + j * VEC_SIZE + k;
+                INPUT0_TYPE res = input[INPUT0_GET_INDEX(b_idx, f_idx, y_idx, x_idx)];
+                FUSED_OPS;
+                output[OUTPUT_GET_INDEX(b_idx, f_out_idx, y_out_idx, x_idx)] = FUSED_OPS_RESULT;
+            }
+            continue;
+        }
+#endif
         OUT_VEC_TYPE result;
         IN_VEC_TYPE res = READ_VEC(0, &input[INPUT0_GET_INDEX(b_idx, f_idx, y_idx, x_idx)]);
         FUSED_OPS_VEC;
@@ -57,6 +75,7 @@ REQD_SUB_GROUP_SIZE(SUB_GROUP_SIZE)
 __attribute__((reqd_work_group_size(1, 1, SUB_GROUP_SIZE)))
 #endif
 KERNEL (permute_f_y_axes)(
+    OPTIONAL_SHAPE_INFO_ARG
     const __global INPUT0_TYPE* input,
     __global OUTPUT_TYPE* output
 #if HAS_FUSED_OPS_DECLS
@@ -115,6 +134,7 @@ REQD_SUB_GROUP_SIZE(SUB_GROUP_SIZE)
 __attribute__((reqd_work_group_size(1, 1, SUB_GROUP_SIZE)))
 #endif
 KERNEL (permute_f_y_axes)(
+    OPTIONAL_SHAPE_INFO_ARG
     const __global INPUT0_TYPE* input,
     __global OUTPUT_TYPE* output
 #if HAS_FUSED_OPS_DECLS
@@ -124,6 +144,92 @@ KERNEL (permute_f_y_axes)(
 {
     __local ACCUMULATOR_TYPE transpose_buf[TILE_SIZE][TILE_SIZE+1];
 
+#if IS_DYNAMIC
+    // Shape-agnostic F-Y swap of a planar input with x == 1. F and Y need not be multiples of TILE_SIZE: the work
+    // items run over F aligned up to TILE_SIZE in each batch and over Y in tiles, and skip elements beyond F and Y.
+    const int f_aligned = ALIGN(INPUT0_FEATURE_NUM, TILE_SIZE);
+    const int bf = get_global_id(2);
+    const int b_idx = bf / f_aligned;
+    const int f_idx = bf % f_aligned;
+    const int bf_local = get_local_id(2);
+    const int x_idx = get_global_id(0);
+    const int y_begin = get_global_id(1) * TILE_SIZE;
+    const int f_begin = f_idx - bf_local;
+
+    if (f_idx < INPUT0_FEATURE_NUM) {
+        __attribute__((opencl_unroll_hint(J_TIMES)))
+        for (int j = 0; j < J_TIMES; ++j) {
+            const int j_vec = j * VEC_SIZE;
+            const int y_idx = y_begin + j_vec;
+            if (y_idx + VEC_SIZE <= INPUT0_SIZE_Y) {
+                IN_VEC_TYPE res = READ_VEC(0, &input[INPUT0_GET_INDEX(b_idx, f_idx, y_idx, x_idx)]);
+                __attribute__((opencl_unroll_hint(VEC_SIZE)))
+                for (int k = 0; k < VEC_SIZE; ++k) {
+#if HAS_FUSED_OPS
+                    transpose_buf[j_vec + k][bf_local] = res[k];
+#else
+                    transpose_buf[j_vec + k][bf_local] = TO_ACCUMULATOR_TYPE(ACTIVATION(DECODE_INPUT0_COMPUTE_TYPE(res[k]), ACTIVATION_PARAMS));
+#endif
+                }
+            } else {
+                for (int k = 0; k < VEC_SIZE && y_idx + k < INPUT0_SIZE_Y; ++k) {
+                    INPUT0_TYPE res = input[INPUT0_GET_INDEX(b_idx, f_idx, y_idx + k, x_idx)];
+#if HAS_FUSED_OPS
+                    transpose_buf[j_vec + k][bf_local] = res;
+#else
+                    transpose_buf[j_vec + k][bf_local] = TO_ACCUMULATOR_TYPE(ACTIVATION(DECODE_INPUT0_COMPUTE_TYPE(res), ACTIVATION_PARAMS));
+#endif
+                }
+            }
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    const int f_out_idx = y_begin + bf_local;
+    if (f_out_idx < INPUT0_SIZE_Y) {
+#if HAS_FUSED_OPS
+        // FUSED_OPS_VEC loads the fused inputs through a vector pointer cast, which needs them contiguous and aligned to
+        // the vector. A row of F elements, a padded input or an offset input may not be: the fused ops are applied per
+        // element then. The vectors of a work item follow each other along Y from f_begin, a multiple of VEC_SIZE, so
+        // checking the first one covers all of them. The fused inputs are static along the vector axis (checked when
+        // the kernel is selected), so none of them broadcasts along it at run time.
+        const bool can_load_fused_vec = CAN_LOAD_FUSED_VEC(b_idx, f_out_idx, f_begin, x_idx);
+#endif
+        __attribute__((opencl_unroll_hint(J_TIMES)))
+        for (int j = 0; j < J_TIMES; ++j) {
+            const int j_vec = j * VEC_SIZE;
+            const int y_out_begin = f_begin + j_vec;
+#if HAS_FUSED_OPS
+            const bool vector_store = y_out_begin + VEC_SIZE <= INPUT0_FEATURE_NUM && can_load_fused_vec;
+#else
+            const bool vector_store = y_out_begin + VEC_SIZE <= INPUT0_FEATURE_NUM;
+#endif
+            if (vector_store) {
+                const int y_out_idx = y_out_begin;
+#if HAS_FUSED_OPS
+                ACC_VEC_TYPE res = READ_VEC(0, &transpose_buf[bf_local][j_vec]);
+                FUSED_OPS_VEC;
+                OUT_VEC_TYPE result = FUSED_OPS_RESULT_VEC;
+#else
+                OUT_VEC_TYPE result = TO_OUTPUT_VECTOR_TYPE(DECODE_INPUT0_COMPUTE_VECTOR_TYPE(READ_VEC(0, &transpose_buf[bf_local][j_vec]), VEC_SIZE), VEC_SIZE);
+#endif
+                WRITE_VEC(result, 0, &output[OUTPUT_GET_INDEX(b_idx, f_out_idx, y_out_idx, x_idx)]);
+            } else {
+                for (int k = 0; k < VEC_SIZE && y_out_begin + k < INPUT0_FEATURE_NUM; ++k) {
+                    const int y_out_idx = y_out_begin + k;
+#if HAS_FUSED_OPS
+                    ACCUMULATOR_TYPE res = transpose_buf[bf_local][j_vec + k];
+                    FUSED_OPS;
+                    output[OUTPUT_GET_INDEX(b_idx, f_out_idx, y_out_idx, x_idx)] = FUSED_OPS_RESULT;
+#else
+                    output[OUTPUT_GET_INDEX(b_idx, f_out_idx, y_out_idx, x_idx)] =
+                        TO_OUTPUT_TYPE(DECODE_INPUT0_COMPUTE_TYPE(transpose_buf[bf_local][j_vec + k]));
+#endif
+                }
+            }
+        }
+    }
+#else
     const int bf = get_global_id(2);
     const int b_idx = bf / INPUT0_FEATURE_NUM;
     const int f_idx = bf % INPUT0_FEATURE_NUM;
@@ -195,7 +301,8 @@ KERNEL (permute_f_y_axes)(
         const uint output_offset = OUTPUT_GET_INDEX(b_idx, y_idx, f, x_idx) - get_sub_group_local_id();
         DT_OUTPUT_BLOCK_WRITE(output, output_offset, transpose_buf[j][bf_local]);
     }
-#endif
+#endif // INPUT0_SIMPLE == 1
+#endif // IS_DYNAMIC
 }
 
 #endif // #if defined (SIMPLE_MEM_COPY)
