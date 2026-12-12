@@ -387,6 +387,10 @@ KERNEL(rope_opt)(
 #endif
 
 #ifdef RotateHalf
+#ifdef RMS_SUB_GROUP_SIZE
+// A workgroup is one sub-group that holds whole heads (see the dispatch in rope_opt.cpp).
+REQD_SUB_GROUP_SIZE(RMS_SUB_GROUP_SIZE)
+#endif
 KERNEL(rope_opt)
 (OPTIONAL_SHAPE_INFO_ARG const __global INPUT0_TYPE* input,
  const __global INPUT1_TYPE* cos,
@@ -482,7 +486,9 @@ uint cos_sin_p = p;
 #ifdef INPUT_INTERLEAVED
 #   error "rope_opt.cl - FUSE_RMS_NORM does not support INPUT_INTERLEAVED"
 #endif
+#ifndef RMS_SUB_GROUP_SIZE
     __local float rms_partial[RMS_WORKERS];
+#endif
 #endif
 
 #if VEC_SIZE == 1
@@ -542,13 +548,23 @@ uint cos_sin_p = p;
             partial += native_powr(convert_float(in1[i]), 2);
             partial += native_powr(convert_float(in2[i]), 2);
         }
+        float total = 0.0f;
+#ifdef RMS_SUB_GROUP_SIZE
+        // The workgroup [1, n1, n2 * RMS_WORKERS] can hold several heads along dimensions 1 and 2, and the lane of a
+        // work item is its linear local id l1 + n1 * l2. Sum the partials of this head in worker order, like the
+        // local-memory path, so both paths give the same result.
+        const uint head_l2 = get_local_id(2) - get_local_id(2) % RMS_WORKERS;
+        unroll_for (uint i = 0; i < RMS_WORKERS; ++i) {
+            total += intel_sub_group_shuffle(partial, get_local_id(1) + (head_l2 + i) * get_local_size(1));
+        }
+#else
         rms_partial[get_local_id(2)] = partial;
         barrier(CLK_LOCAL_MEM_FENCE);
 
-        float total = 0.0f;
         unroll_for (uint i = 0; i < RMS_WORKERS; ++i) {
             total += rms_partial[i];
         }
+#endif
         const float scale = native_powr(sqrt(total / (float)ROTARY_NDIMS + RMS_EPSILON), -1);
 
         unroll_for (uint i = 0; i < VEC_SIZE; ++i) {
