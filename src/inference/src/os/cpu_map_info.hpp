@@ -10,6 +10,7 @@
 
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "dev/threading/parallel_custom_arena.hpp"
@@ -94,6 +95,13 @@ private:
 CPU& cpu_info();
 
 #ifdef __linux__
+/**
+ * @brief      Parse a Linux CPU list such as "0-3,8,10-11" (the format of /sys/devices/system/cpu/online)
+ * @param[in]  cpu_list CPU list string
+ * @return     inclusive [first, last] CPU ranges in the order they are listed
+ */
+std::vector<std::pair<int, int>> parse_cpu_list_linux(const std::string& cpu_list);
+
 /**
  * @brief      Parse nodes information to update _sockets, proc_type_table and cpu_mapping_table on Linux
  * @param[in]  node_info_table nodes information for this platform.
