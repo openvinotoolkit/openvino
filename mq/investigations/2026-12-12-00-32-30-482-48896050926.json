@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-12-00-32-30-482-48896050926",
+  "timestamp": "2026-12-12T00:32:30.482Z",
+  "run_id": "48896050926",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48896050926",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "41033",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41033",
+  "author": "michalzx",
+  "category": "Dependencies",
+  "title": "PyTorch LLM tests fail: cannot import Tokenicer from tokenicer",
+  "signature": "importerror cannot import name tokenicer from tokenicer via gptqmodel models base|Dependencies",
+  "signature_hash": "75587efe606be392",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "PyTorch Models tests / PyTorch Models tests",
+      "conclusion": "failure",
+      "symptom": "PyTorch LLM Model Tests: GPTQ and AWQ CPU precommit cases fail at import with ImportError cannot import Tokenicer (4 failed, 3 passed, 31 deselected)."
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Check status of all jobs exits 1 because the PyTorch job failed; not a separate cause."
+    }
+  ],
+  "key_errors": [
+    "Collecting tokenicer>=0.0.12 (from gptqmodel==6.0.3->-r /__w/openvino/openvino/install/tests/model_hub_tests/pytorch/envs/llm.txt (line 34))",
+    "Created wheel for tokenicer: filename=tokenicer-0.1.2-py3-none-any.whl",
+    "/venv/lib/python3.11/site-packages/gptqmodel/models/base.py, line 21: from tokenicer import Tokenicer",
+    "ImportError: cannot import name 'Tokenicer' from 'tokenicer' (/venv/lib/python3.11/site-packages/tokenicer/__init__.py)",
+    "FAILED install/tests/model_hub_tests/pytorch/test_llm.py::TestLLMModel::test_export_model_precommit[CPU-llama_awq-casperhansen/tinyllama-1b-awq]",
+    "============ 4 failed, 3 passed, 31 deselected in 96.18s (0:01:36) ============="
+  ],
+  "root_cause": "Attempt 1 of merge_group run 48896050926 (head 0ccbc39344c142c6399f076b4287fd4d7ccaa92a) installed tokenicer 0.1.2 while installing tests/model_hub_tests/pytorch/envs/llm.txt. Line 34 pins gptqmodel==6.0.3, but gptqmodel requires tokenicer>=0.0.12 with no upper bound, and llm.txt does not pin tokenicer. gptqmodel/models/base.py:21 runs 'from tokenicer import Tokenicer', which fails because upstream ModelCloud/Tokenicer tag v0.1.2 __init__.py no longer exports the Tokenicer symbol (its exports are Encoding, EngineConfig, RuntimeConfig, SentencePieceProcessor, load_tiktoken_bpe, render_chat, encode_chat, load, LeanTokenizer, abi). Every failing test_llm.py precommit case loads gptqmodel, so all four fail. The docs-only change in PR #41033 does not touch this path. The failure is deterministic for the resolved versions, so no rerun or requeue was requested.",
+  "reproduction_steps": "In a clean Linux x86_64 Python 3.11 environment, run: pip install -r tests/model_hub_tests/pytorch/envs/llm_build_deps.txt, then pip install --no-build-isolation -r tests/model_hub_tests/pytorch/envs/llm.txt. Then run python3 -c \"import gptqmodel\" and expect the ImportError for Tokenicer. With the CI model fixtures and an installed OpenVINO build, run python3 -m pytest install/tests/model_hub_tests/pytorch/test_llm.py -m precommit -k \"opt_gptq or llama_awq\" on CPU. These commands were not run in this investigation.",
+  "recommended_actions": [
+    "In tests/model_hub_tests/pytorch/envs/llm.txt, near line 34, pin tokenicer to a release that exports Tokenicer and imports cleanly with gptqmodel==6.0.3, or move the gptqmodel pin to a release built against the current tokenicer API. No compatible release was verified here: the ModelCloud/Tokenicer v0.0.30 tag could not be read through the integrity policy.",
+    "After installing llm.txt, run the import smoke check python3 -c \"from tokenicer import Tokenicer; import gptqmodel\" and re-run the four failing test_llm.py precommit cases (GPTQ and AWQ) on Linux CPU.",
+    "After the requirements fix is on master, re-run the merge-queue validation for PR #41033."
+  ],
+  "prevention_strategies": "Bound transitive dependencies whose symbols the pinned test stack imports directly, such as tokenicer. Add an import smoke test after installing llm.txt so a breaking transitive release fails with a clear dependency error instead of inside every test.",
+  "historical_context": "Canonical signature 75587efe606be392 now has 18 recorded occurrences (previously 17; first seen 2026-12-11T13:56:51Z; most recent prior run https://github.com/openvinotoolkit/openvino/actions/runs/48893558578). Every prior occurrence has the same root cause. This is a deterministic Dependencies failure, not a transient one, so no remediation or rerun pattern was requested."
+}
