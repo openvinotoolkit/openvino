@@ -4,6 +4,7 @@
 
 #include "transpose_fusion.hpp"
 
+#include <array>
 #include <iostream>
 #include <ostream>
 #include <vector>
@@ -17,6 +18,8 @@
 #include "openvino/core/partial_shape.hpp"
 #include "openvino/core/rt_info.hpp"
 #include "openvino/core/type/element_type.hpp"
+#include "openvino/core/validation_util.hpp"
+#include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/matmul.hpp"
@@ -268,15 +271,9 @@ TransposeSDPAMatcher::TransposeSDPAMatcher() {
         size_t input_k_output_idx = sdpa->get_input_source_output(1).get_index();
         size_t input_v_output_idx = sdpa->get_input_source_output(2).get_index();
 
-        auto process_transpose = [](const std::shared_ptr<Node>& transpose_node,
-                                    const std::shared_ptr<Node>& transpose_order_const_node,
-                                    std::vector<int64_t>& order,
-                                    size_t& output_idx) {
-            auto transpose_order_const = ov::as_type_ptr<ov::op::v0::Constant>(transpose_order_const_node);
-            const auto transpose_order = transpose_order_const->cast_vector<int64_t>();
-
-            // Allow any transposes without head_size dim position change
-            if (transpose_order.back() != static_cast<int64_t>(transpose_order.size() - 1)) {
+        // Composes a q/k/v input Transpose into the SDPA input order. Only transposes that keep head_size last are fused.
+        auto compose_order = [](const std::vector<int64_t>& transpose_order, std::vector<int64_t>& order) {
+            if (transpose_order.empty() || transpose_order.back() != static_cast<int64_t>(transpose_order.size() - 1)) {
                 return false;
             }
 
@@ -293,6 +290,17 @@ TransposeSDPAMatcher::TransposeSDPAMatcher() {
                 composed[i] = transpose_order[static_cast<size_t>(order[i])];
             }
             order = composed;
+            return true;
+        };
+
+        auto process_transpose = [&compose_order](const std::shared_ptr<Node>& transpose_node,
+                                                  const std::shared_ptr<Node>& transpose_order_const_node,
+                                                  std::vector<int64_t>& order,
+                                                  size_t& output_idx) {
+            auto transpose_order_const = ov::as_type_ptr<ov::op::v0::Constant>(transpose_order_const_node);
+            if (!compose_order(transpose_order_const->cast_vector<int64_t>(), order)) {
+                return false;
+            }
 
             auto transpose = ov::as_type_ptr<ov::op::v1::Transpose>(transpose_node);
             output_idx = transpose->get_input_source_output(0).get_index();
@@ -300,40 +308,78 @@ TransposeSDPAMatcher::TransposeSDPAMatcher() {
             return true;
         };
 
-        bool can_fuse_transposes = true;
-        if (pattern_map.count(transpose_q_m) > 0) {
-            can_fuse_transposes &= process_transpose(pattern_map.at(transpose_q_m).get_node_shared_ptr(),
-                                                     pattern_map.at(transpose_q_order_m).get_node_shared_ptr(),
-                                                     order_q,
-                                                     input_q_output_idx);
+        // A q/k/v Concat whose inputs are all the same single-consumer Transpose: the Transposes are moved after the
+        // Concat and fused here as well. Otherwise the Concat is in-place and its output is not taken from the memory pool.
+        auto concat_transpose_order = [&is_supported_type](const ov::Output<Node>& input) {
+            const auto concat = ov::as_type_ptr<ov::op::v0::Concat>(input.get_node_shared_ptr());
+            if (!concat || concat->get_input_size() < 2 || input.get_target_inputs().size() != 1) {
+                return std::vector<int64_t>{};
+            }
+            std::vector<int64_t> order;
+            for (const auto& value : concat->input_values()) {
+                const auto transpose = ov::as_type_ptr<ov::op::v1::Transpose>(value.get_node_shared_ptr());
+                if (!transpose || value.get_target_inputs().size() != 1 || !is_supported_type(value)) {
+                    return std::vector<int64_t>{};
+                }
+                const auto order_const = ov::as_type_ptr<ov::op::v0::Constant>(transpose->get_input_node_shared_ptr(1));
+                // An empty order reverses all axes, and an empty result here means "not fused"
+                if (!order_const || ov::shape_size(order_const->get_shape()) == 0 || (!order.empty() && order_const->cast_vector<int64_t>() != order)) {
+                    return std::vector<int64_t>{};
+                }
+                order = order_const->cast_vector<int64_t>();
+            }
+            return order;
+        };
+
+        // Concat [a, b] of Transpose(order) -> Concat [a', b'] of the Transpose inputs on axis order[axis]
+        auto untransposed_concat = [](const ov::Output<Node>& input, const std::vector<int64_t>& order) {
+            const auto concat = ov::as_type_ptr<ov::op::v0::Concat>(input.get_node_shared_ptr());
+            ov::OutputVector values;
+            ov::NodeVector sources{concat};
+            for (const auto& value : concat->input_values()) {
+                values.push_back(value.get_node()->input_value(0));
+                sources.push_back(value.get_node_shared_ptr());
+            }
+            const auto axis = ov::util::normalize(concat->get_axis(), static_cast<int64_t>(order.size()));
+            auto new_concat = std::make_shared<ov::op::v0::Concat>(values, order[static_cast<size_t>(axis)]);
+            new_concat->set_friendly_name(concat->get_friendly_name());
+            ov::copy_runtime_info(sources, new_concat);
+            return ov::Output<Node>(new_concat);
+        };
+
+        // Each q/k/v input is fused on its own: a Transpose that can't be fused stays as the SDPA input.
+        const std::array<std::shared_ptr<Node>, 3> transpose_ms{transpose_q_m, transpose_k_m, transpose_v_m};
+        const std::array<std::shared_ptr<Node>, 3> transpose_order_ms{transpose_q_order_m, transpose_k_order_m, transpose_v_order_m};
+        const std::array<std::shared_ptr<Node>, 3> input_ms{input_q_m, input_k_m, input_v_m};
+        std::array<std::vector<int64_t>*, 3> orders{&order_q, &order_k, &order_v};
+        std::array<size_t*, 3> output_idxs{&input_q_output_idx, &input_k_output_idx, &input_v_output_idx};
+        std::array<std::vector<int64_t>, 3> concat_orders;
+        OutputVector inputs;
+        size_t fused = 0;
+        size_t not_fused = 0;
+        for (size_t i = 0; i < input_ms.size(); ++i) {
+            if (pattern_map.count(transpose_ms[i]) > 0) {
+                const auto transpose = pattern_map.at(transpose_ms[i]).get_node_shared_ptr();
+                if (process_transpose(transpose, pattern_map.at(transpose_order_ms[i]).get_node_shared_ptr(), *orders[i], *output_idxs[i])) {
+                    inputs.emplace_back(pattern_map.at(input_ms[i]).get_node_shared_ptr(), *output_idxs[i]);
+                    ++fused;
+                } else {
+                    inputs.push_back(sdpa->input_value(i));
+                    ++not_fused;
+                }
+                continue;
+            }
+            inputs.emplace_back(pattern_map.at(input_ms[i]).get_node_shared_ptr(), *output_idxs[i]);
+            concat_orders[i] = concat_transpose_order(inputs[i]);
+            if (!concat_orders[i].empty() && compose_order(concat_orders[i], *orders[i])) {
+                inputs[i] = untransposed_concat(inputs[i], concat_orders[i]);
+                ++fused;
+            }
         }
 
-        if (pattern_map.count(transpose_k_m) > 0) {
-            can_fuse_transposes &= process_transpose(pattern_map.at(transpose_k_m).get_node_shared_ptr(),
-                                                     pattern_map.at(transpose_k_order_m).get_node_shared_ptr(),
-                                                     order_k,
-                                                     input_k_output_idx);
-        }
-
-        if (pattern_map.count(transpose_v_m) > 0) {
-            can_fuse_transposes &= process_transpose(pattern_map.at(transpose_v_m).get_node_shared_ptr(),
-                                                     pattern_map.at(transpose_v_order_m).get_node_shared_ptr(),
-                                                     order_v,
-                                                     input_v_output_idx);
-        }
-
-        if (!can_fuse_transposes) {
+        if (not_fused > 0 && fused == 0) {
             return false;
         }
-
-        auto input_q = ov::Output<Node>(pattern_map.at(input_q_m).get_node_shared_ptr(), input_q_output_idx);
-        auto input_k = ov::Output<Node>(pattern_map.at(input_k_m).get_node_shared_ptr(), input_k_output_idx);
-        auto input_v = ov::Output<Node>(pattern_map.at(input_v_m).get_node_shared_ptr(), input_v_output_idx);
-
-        OutputVector inputs;
-        inputs.push_back(ov::Output<Node>(pattern_map.at(input_q_m).get_node_shared_ptr(), input_q_output_idx));
-        inputs.push_back(ov::Output<Node>(pattern_map.at(input_k_m).get_node_shared_ptr(), input_k_output_idx));
-        inputs.push_back(ov::Output<Node>(pattern_map.at(input_v_m).get_node_shared_ptr(), input_v_output_idx));
 
         if (pattern_map.find(sdpa_with_attn_mask_m) != pattern_map.end()) {
             inputs.push_back(sdpa->get_input_source_output(3));

@@ -136,6 +136,7 @@
 #include "transformations/common_optimizations/move_fc_reshape_to_weights.hpp"
 #include "plugin/transformations/optimize_subsequent_reshapes.hpp"
 #include "plugin/transformations/print_model_statistics.hpp"
+#include "plugin/transformations/qkv_split_matmul.hpp"
 #include "plugin/transformations/reduce_fc_dimensions.hpp"
 #include "plugin/transformations/remove_fq_before_dw_conv.hpp"
 #include "plugin/transformations/sink_reshape.hpp"
@@ -1121,6 +1122,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         }
 
         manager.register_pass<ov::pass::TransposeMatMul>();
+        manager.register_pass<ov::intel_gpu::QKVSplitMatMul>();
 
         // Without immad or oneDNN, GroupedMatMul has no native implementation and is decomposed into MatMuls.
         // 2Dx3D ones with splittable compressed weights are decomposed here, before MarkDequantization, so that each expert
