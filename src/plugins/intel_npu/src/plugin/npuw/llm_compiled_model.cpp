@@ -1904,6 +1904,7 @@ std::shared_ptr<ov::npuw::LLMCompiledModel> ov::npuw::LLMCompiledModel::import_m
     bool is_weightless = true;
     read(stream, is_weightless);
 
+    const auto validate_import_device = CompiledModel::make_import_device_validator(properties);
     std::unordered_map<std::string, std::shared_ptr<ov::weight_sharing::Context>> shared_weight_ctx_per_bank;
     auto read_and_finalize_banks = [&](std::istream& model_stream,
                                        const std::shared_ptr<ov::npuw::LLMCompiledModel>& compiled) {
@@ -1917,6 +1918,7 @@ std::shared_ptr<ov::npuw::LLMCompiledModel> ov::npuw::LLMCompiledModel::import_m
                                                 compiled->get_plugin()->get_core(),
                                                 "",
                                                 shared_weight_ctx_per_bank[bank_name]);
+            bank->validate_devices(validate_import_device);
 
             for (const auto& compiled_variant : compiled->m_generate_compiled_variants) {
                 compiled_variant->set_weights_bank(bank);
@@ -1935,7 +1937,7 @@ std::shared_ptr<ov::npuw::LLMCompiledModel> ov::npuw::LLMCompiledModel::import_m
                                                 compiled->get_plugin()->get_core(),
                                                 "",
                                                 shared_weight_ctx_per_bank[bank_name]);
-            stream&* bank;
+            bank->deserialize(stream, validate_import_device);
 
             // Encoder embedding models are prefill-only: no kvcache/generate compiled models.
             if (compiled->m_kvcache_compiled) {

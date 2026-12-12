@@ -184,6 +184,7 @@ private:
         const ov::AnyMap& properties,
         bool require_weights_bank,
         const std::function<std::string(const std::string&)>& decrypt);
+    static std::function<void(const std::string&)> make_import_device_validator(const ov::AnyMap& properties);
     void serialize_orc_container(std::ostream& stream,
                                  bool include_weights_bank,
                                  const std::function<std::string(const std::string&)>& encrypt,
