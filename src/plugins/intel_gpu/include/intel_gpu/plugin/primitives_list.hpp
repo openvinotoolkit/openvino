@@ -339,6 +339,7 @@ REGISTER_FACTORY(internal, Swoosh);
 REGISTER_FACTORY(internal, MLIR);
 #endif
 REGISTER_FACTORY(internal, GatedResidual);
+REGISTER_FACTORY(internal, GatedResidualManifold);  // ov::op::internal::GatedResidual, kind MANIFOLD
 REGISTER_FACTORY(internal, PagedQSAIndexer);
 REGISTER_FACTORY(internal, QSAIndexer);
 REGISTER_FACTORY(internal, QSAIndexerInPlace);

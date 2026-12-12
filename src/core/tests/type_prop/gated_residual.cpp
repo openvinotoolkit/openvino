@@ -764,4 +764,277 @@ TEST_F(TypePropGatedResidualTest, invalid_residual_scalar) {
                     testing::HasSubstr("rank to be at least 2"));
 }
 
+// ---- kind MANIFOLD (mHC) ----
+
+namespace {
+
+using Kind = op::internal::GatedResidual::Kind;
+
+op::internal::GatedResidual::Config manifold_config(Mode mode, size_t hc_count, size_t hidden_size) {
+    op::internal::GatedResidual::Config config{mode, hc_count, hidden_size, 0, 1e-6F, false};
+    config.kind = Kind::MANIFOLD;
+    return config;
+}
+
+std::shared_ptr<op::internal::GatedResidual> make_manifold_write(const element::Type& et,
+                                                                 const PartialShape& residual,
+                                                                 const PartialShape& sublayer_y,
+                                                                 const PartialShape& post,
+                                                                 const PartialShape& comb,
+                                                                 size_t hc_count,
+                                                                 size_t hidden_size) {
+    OutputVector args{std::make_shared<op::v0::Parameter>(et, residual),
+                      std::make_shared<op::v0::Parameter>(et, sublayer_y),
+                      std::make_shared<op::v0::Parameter>(et, post),
+                      std::make_shared<op::v0::Parameter>(et, comb)};
+    return std::make_shared<op::internal::GatedResidual>(args, manifold_config(Mode::WRITE, hc_count, hidden_size));
+}
+
+}  // namespace
+
+TEST_F(TypePropGatedResidualTest, kind_defaults_to_gated) {
+    const auto op = make_read(element::f32, Shape{2, 3, 16}, Shape{16}, Shape{8, 16}, Shape{16, 8}, 4, 4, 8);
+    EXPECT_EQ(op->get_config().kind, Kind::GATED);
+}
+
+TEST_F(TypePropGatedResidualTest, manifold_write_static) {
+    const auto op =
+        make_manifold_write(element::f16, Shape{2, 3, 16}, Shape{2, 3, 4}, Shape{2, 3, 4}, Shape{2, 3, 4, 4}, 4, 4);
+    EXPECT_EQ(op->get_output_size(), 1);
+    EXPECT_EQ(op->get_output_element_type(0), element::f16);
+    EXPECT_EQ(op->get_output_partial_shape(0), PartialShape(Shape{2, 3, 16}));
+    EXPECT_FALSE(op->get_read_layout().has_value());
+}
+
+TEST_F(TypePropGatedResidualTest, manifold_write_rows_merged_from_all_inputs) {
+    const auto op = make_manifold_write(element::f32,
+                                        PartialShape{-1, -1, 16},
+                                        PartialShape{2, -1, 4},
+                                        PartialShape{-1, {1, 8}, 4},
+                                        PartialShape{-1, {3, 10}, 4, 4},
+                                        4,
+                                        4);
+    EXPECT_EQ(op->get_output_partial_shape(0), (PartialShape{2, {3, 8}, 16}));
+}
+
+TEST_F(TypePropGatedResidualTest, manifold_write_rank_from_comb) {
+    const auto op = make_manifold_write(element::f32,
+                                        PartialShape::dynamic(),
+                                        PartialShape::dynamic(),
+                                        PartialShape::dynamic(),
+                                        PartialShape{-1, 5, 4, 4},
+                                        4,
+                                        8);
+    EXPECT_EQ(op->get_output_partial_shape(0), (PartialShape{-1, 5, 32}));
+}
+
+TEST_F(TypePropGatedResidualTest, manifold_write_dynamic_rank) {
+    const auto op = make_manifold_write(element::f32,
+                                        PartialShape::dynamic(),
+                                        PartialShape::dynamic(),
+                                        PartialShape::dynamic(),
+                                        PartialShape::dynamic(),
+                                        4,
+                                        8);
+    EXPECT_EQ(op->get_output_partial_shape(0), PartialShape::dynamic());
+}
+
+TEST_F(TypePropGatedResidualTest, manifold_write_invalid_comb_shape) {
+    OV_EXPECT_THROW(
+        std::ignore =
+            make_manifold_write(element::f32, Shape{2, 3, 16}, Shape{2, 3, 4}, Shape{2, 3, 4}, Shape{2, 3, 4, 3}, 4, 4),
+        NodeValidationFailure,
+        testing::HasSubstr("comb must be [.., C, C]"));
+}
+
+TEST_F(TypePropGatedResidualTest, manifold_write_invalid_post_width) {
+    OV_EXPECT_THROW(
+        std::ignore =
+            make_manifold_write(element::f32, Shape{2, 3, 16}, Shape{2, 3, 4}, Shape{2, 3, 2}, Shape{2, 3, 4, 4}, 4, 4),
+        NodeValidationFailure,
+        testing::HasSubstr("post last dimension must be C"));
+}
+
+TEST_F(TypePropGatedResidualTest, manifold_write_mismatched_rows) {
+    OV_EXPECT_THROW(
+        std::ignore =
+            make_manifold_write(element::f32, Shape{2, 3, 16}, Shape{2, 3, 4}, Shape{2, 5, 4}, Shape{2, 3, 4, 4}, 4, 4),
+        NodeValidationFailure,
+        testing::HasSubstr("same row dimensions"));
+}
+
+TEST_F(TypePropGatedResidualTest, manifold_write_mismatched_element_types) {
+    OutputVector args{std::make_shared<op::v0::Parameter>(element::f32, Shape{2, 3, 16}),
+                      std::make_shared<op::v0::Parameter>(element::f32, Shape{2, 3, 4}),
+                      std::make_shared<op::v0::Parameter>(element::f16, Shape{2, 3, 4}),
+                      std::make_shared<op::v0::Parameter>(element::f32, Shape{2, 3, 4, 4})};
+    OV_EXPECT_THROW(
+        std::ignore = std::make_shared<op::internal::GatedResidual>(args, manifold_config(Mode::WRITE, 4, 4)),
+        NodeValidationFailure,
+        testing::HasSubstr("must share the residual element type"));
+}
+
+TEST_F(TypePropGatedResidualTest, manifold_write_wrong_input_count) {
+    OutputVector args{std::make_shared<op::v0::Parameter>(element::f32, Shape{2, 3, 16}),
+                      std::make_shared<op::v0::Parameter>(element::f32, Shape{2, 3, 4}),
+                      std::make_shared<op::v0::Parameter>(element::f32, Shape{2, 3, 4})};
+    OV_EXPECT_THROW(
+        std::ignore = std::make_shared<op::internal::GatedResidual>(args, manifold_config(Mode::WRITE, 4, 4)),
+        NodeValidationFailure,
+        testing::HasSubstr("expects 4 inputs"));
+}
+
+TEST_F(TypePropGatedResidualTest, manifold_rejects_lowrank) {
+    OutputVector args{std::make_shared<op::v0::Parameter>(element::f32, Shape{2, 3, 16}),
+                      std::make_shared<op::v0::Parameter>(element::f32, Shape{2, 3, 4}),
+                      std::make_shared<op::v0::Parameter>(element::f32, Shape{2, 3, 4}),
+                      std::make_shared<op::v0::Parameter>(element::f32, Shape{2, 3, 4, 4})};
+    auto config = manifold_config(Mode::WRITE, 4, 4);
+    config.lowrank = 8;
+    OV_EXPECT_THROW(std::ignore = std::make_shared<op::internal::GatedResidual>(args, config),
+                    NodeValidationFailure,
+                    testing::HasSubstr("L must be 0"));
+}
+
+TEST_F(TypePropGatedResidualTest, manifold_rejects_final_mix) {
+    OutputVector args{std::make_shared<op::v0::Parameter>(element::f32, Shape{2, 3, 16}),
+                      std::make_shared<op::v0::Parameter>(element::f32, Shape{2, 3, 4}),
+                      std::make_shared<op::v0::Parameter>(element::f32, Shape{2, 3, 4}),
+                      std::make_shared<op::v0::Parameter>(element::f32, Shape{2, 3, 4, 4})};
+    OV_EXPECT_THROW(
+        std::ignore = std::make_shared<op::internal::GatedResidual>(args, manifold_config(Mode::FINAL_MIX, 4, 4)),
+        NodeValidationFailure,
+        testing::HasSubstr("(MANIFOLD) supports"));
+}
+
+namespace {
+
+std::shared_ptr<op::internal::GatedResidual> make_manifold_read(const element::Type& et,
+                                                                const PartialShape& residual,
+                                                                const PartialShape& norm,
+                                                                const PartialShape& fn,
+                                                                const PartialShape& scale,
+                                                                const PartialShape& base,
+                                                                size_t hc_count,
+                                                                size_t hidden_size,
+                                                                const element::Type& fn_et = element::dynamic) {
+    OutputVector args{std::make_shared<op::v0::Parameter>(et, residual),
+                      std::make_shared<op::v0::Parameter>(et, norm),
+                      std::make_shared<op::v0::Parameter>(fn_et == element::dynamic ? et : fn_et, fn),
+                      std::make_shared<op::v0::Parameter>(et, scale),
+                      std::make_shared<op::v0::Parameter>(et, base)};
+    auto config = manifold_config(Mode::READ, hc_count, hidden_size);
+    config.produce_write_gate = true;
+    return std::make_shared<op::internal::GatedResidual>(args, config);
+}
+
+}  // namespace
+
+TEST_F(TypePropGatedResidualTest, manifold_read_static) {
+    // C = 4, D = 8: C*D = 32, (2+C)*C = 24
+    const auto op =
+        make_manifold_read(element::f32, Shape{2, 3, 32}, Shape{32}, Shape{24, 32}, Shape{3}, Shape{24}, 4, 8);
+    EXPECT_EQ(op->get_output_size(), 3);
+    for (size_t i = 0; i < 3; ++i) {
+        EXPECT_EQ(op->get_output_element_type(i), element::f32);
+    }
+    EXPECT_EQ(op->get_output_partial_shape(0), PartialShape(Shape{2, 3, 8}));
+    EXPECT_EQ(op->get_output_partial_shape(1), PartialShape(Shape{2, 3, 4}));
+    EXPECT_EQ(op->get_output_partial_shape(2), PartialShape(Shape{2, 3, 4, 4}));
+    EXPECT_FALSE(op->get_read_layout().has_value());
+}
+
+TEST_F(TypePropGatedResidualTest, manifold_read_dynamic_rows) {
+    const auto op = make_manifold_read(element::f16,
+                                       PartialShape{-1, {1, 16}, -1},
+                                       PartialShape::dynamic(),
+                                       PartialShape{-1, 32},
+                                       PartialShape::dynamic(),
+                                       PartialShape{24},
+                                       4,
+                                       8,
+                                       element::bf16);
+    EXPECT_EQ(op->get_output_element_type(0), element::f16);
+    EXPECT_EQ(op->get_output_partial_shape(0), (PartialShape{-1, {1, 16}, 8}));
+    EXPECT_EQ(op->get_output_partial_shape(1), (PartialShape{-1, {1, 16}, 4}));
+    EXPECT_EQ(op->get_output_partial_shape(2), (PartialShape{-1, {1, 16}, 4, 4}));
+}
+
+TEST_F(TypePropGatedResidualTest, manifold_read_dynamic_rank) {
+    const auto op = make_manifold_read(element::f32,
+                                       PartialShape::dynamic(),
+                                       PartialShape::dynamic(),
+                                       PartialShape::dynamic(),
+                                       PartialShape::dynamic(),
+                                       PartialShape::dynamic(),
+                                       4,
+                                       8);
+    EXPECT_EQ(op->get_output_size(), 3);
+    for (size_t i = 0; i < 3; ++i) {
+        EXPECT_EQ(op->get_output_partial_shape(i), PartialShape::dynamic());
+    }
+}
+
+TEST_F(TypePropGatedResidualTest, manifold_read_invalid_fn_shape) {
+    OV_EXPECT_THROW(
+        std::ignore =
+            make_manifold_read(element::f32, Shape{2, 3, 32}, Shape{32}, Shape{16, 32}, Shape{3}, Shape{24}, 4, 8),
+        NodeValidationFailure,
+        testing::HasSubstr("fn must have shape [(2+C)*C, C*D]"));
+}
+
+TEST_F(TypePropGatedResidualTest, manifold_read_invalid_scale_shape) {
+    OV_EXPECT_THROW(
+        std::ignore =
+            make_manifold_read(element::f32, Shape{2, 3, 32}, Shape{32}, Shape{24, 32}, Shape{1}, Shape{24}, 4, 8),
+        NodeValidationFailure,
+        testing::HasSubstr("scale must have shape [3]"));
+}
+
+TEST_F(TypePropGatedResidualTest, manifold_read_invalid_base_shape) {
+    OV_EXPECT_THROW(
+        std::ignore =
+            make_manifold_read(element::f32, Shape{2, 3, 32}, Shape{32}, Shape{24, 32}, Shape{3}, Shape{16}, 4, 8),
+        NodeValidationFailure,
+        testing::HasSubstr("base must have shape [(2+C)*C]"));
+}
+
+TEST_F(TypePropGatedResidualTest, manifold_read_requires_write_gate) {
+    OutputVector args{std::make_shared<op::v0::Parameter>(element::f32, Shape{2, 3, 32}),
+                      std::make_shared<op::v0::Parameter>(element::f32, Shape{32}),
+                      std::make_shared<op::v0::Parameter>(element::f32, Shape{24, 32}),
+                      std::make_shared<op::v0::Parameter>(element::f32, Shape{3}),
+                      std::make_shared<op::v0::Parameter>(element::f32, Shape{24})};
+    OV_EXPECT_THROW(
+        std::ignore = std::make_shared<op::internal::GatedResidual>(args, manifold_config(Mode::READ, 4, 8)),
+        NodeValidationFailure,
+        testing::HasSubstr("produce_write_gate must be true"));
+}
+
+TEST_F(TypePropGatedResidualTest, manifold_read_wrong_input_count) {
+    OutputVector args{std::make_shared<op::v0::Parameter>(element::f32, Shape{2, 3, 32}),
+                      std::make_shared<op::v0::Parameter>(element::f32, Shape{32}),
+                      std::make_shared<op::v0::Parameter>(element::f32, Shape{24, 32}),
+                      std::make_shared<op::v0::Parameter>(element::f32, Shape{3})};
+    auto config = manifold_config(Mode::READ, 4, 8);
+    config.produce_write_gate = true;
+    OV_EXPECT_THROW(std::ignore = std::make_shared<op::internal::GatedResidual>(args, config),
+                    NodeValidationFailure,
+                    testing::HasSubstr("expects 5 inputs"));
+}
+
+TEST_F(TypePropGatedResidualTest, manifold_read_integer_fn) {
+    OV_EXPECT_THROW(std::ignore = make_manifold_read(element::f32,
+                                                     Shape{2, 3, 32},
+                                                     Shape{32},
+                                                     Shape{24, 32},
+                                                     Shape{3},
+                                                     Shape{24},
+                                                     4,
+                                                     8,
+                                                     element::u8),
+                    NodeValidationFailure,
+                    testing::HasSubstr("must have a floating-point element type"));
+}
+
 }  // namespace ov::test

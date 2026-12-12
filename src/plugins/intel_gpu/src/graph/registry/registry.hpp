@@ -198,6 +198,8 @@ REGISTER_IMPLS(mlir_primitive);
 #endif
 REGISTER_IMPLS(grouped_matmul);
 REGISTER_IMPLS(gated_residual);
+REGISTER_IMPLS(hyper_connection_post);
+REGISTER_IMPLS(hyper_connection_pre);
 REGISTER_IMPLS(paged_qsa_indexer);
 REGISTER_IMPLS(qsa_indexer);
 REGISTER_IMPLS(sparse_pa);
