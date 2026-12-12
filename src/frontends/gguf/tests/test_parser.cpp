@@ -12,10 +12,14 @@
 #include "builder/graph_emitter.hpp"
 #include "common_test_utils/common_utils.hpp"
 #include "common_test_utils/graph_comparator.hpp"
+#include "common_test_utils/ov_test_utils.hpp"
 #include "common_test_utils/test_assertions.hpp"
 #include "gguf_writer.hpp"
+#include "helper_ops/gguf_constant.hpp"
 #include "op_test_utils.hpp"
 #include "openvino/frontend/gguf/frontend.hpp"
+#include "openvino/op/slice.hpp"
+#include "pass/materialize_weights.hpp"
 #include "quant/weights.hpp"
 
 using namespace ov_gguf_test;
@@ -224,6 +228,57 @@ TEST_F(GGUFParser, Q1_0PreservesBinaryStorageAndScaleValues) {
         EXPECT_FLOAT_EQ(output.data<const float>()[i], reference[i]);
 }
 
+TEST_F(GGUFParser, Q3_KStorageAndSplitRows) {
+    const auto bytes = load_npy<uint8_t>("q3_k_qbytes");
+    const auto reference = load_npy<float>("q3_k_deq");
+    for (const std::string name : {"blk.0.attn_qkv", "token_embd", "output"}) {
+        SCOPED_TRACE(name);
+        ASSERT_NO_FATAL_FAILURE(write_tensor(name + ".weight", GGUF_TYPE_Q3_K, 256, 4, bytes));
+        const auto loaded = get_gguf_data(m_path);
+        const auto& source = std::get<1>(loaded).at(name + ".weight");
+        const auto unpacked = unpack_gguf_weight(source);
+        const auto& weights = unpacked.weight;
+        const auto& scales = unpacked.scales;
+        const auto storage = name == "token_embd" ? ov::element::i4 : ov::element::u3;
+        ASSERT_EQ(weights.get_element_type(), storage);
+        EXPECT_EQ(weights.get_shape(), (ov::Shape{4, 256}));
+        EXPECT_EQ(weights.get_byte_size(), storage == ov::element::i4 ? 512 : 384);
+        EXPECT_EQ(scales.get_shape(), (ov::Shape{4, 16}));
+        EXPECT_FALSE(unpacked.zero_point);
+        const auto node = make_weight_node(unpacked, GGUF_TYPE_Q3_K);
+        const auto model = std::make_shared<ov::Model>(ov::OutputVector{node}, ov::ParameterVector{});
+        const auto output = run_on_cpu(model, {});
+        ASSERT_EQ(output.get_size(), reference.size());
+        for (size_t i = 0; i < reference.size(); ++i)
+            EXPECT_NEAR(output.data<const float>()[i], reference[i], 3e-3f);
+        size_t offset = 0;
+        for (const auto& [start, stop] : {std::pair<int64_t, int64_t>{0, 2}, {2, 3}, {3, 4}}) {
+            const auto bound = [](int64_t value) {
+                return ov::op::v0::Constant::create(ov::element::i64, {1}, {value});
+            };
+            const auto rows = std::make_shared<ov::op::v8::Slice>(std::make_shared<GGUFConstant>(source),
+                                                                  bound(start),
+                                                                  bound(stop),
+                                                                  bound(1),
+                                                                  bound(0));
+            const auto split_model = std::make_shared<ov::Model>(ov::OutputVector{rows}, ov::ParameterVector{});
+            ASSERT_TRUE(pass::MaterializeGGUFWeights().run_on_model(split_model));
+            EXPECT_EQ(count_ops_of_type<ov::op::v8::Slice>(split_model), 0);
+            bool packed = false;
+            for (const auto& op : split_model->get_ordered_ops())
+                if (const auto constant = ov::as_type_ptr<ov::op::v0::Constant>(op))
+                    packed |= constant->get_element_type() == storage;
+            EXPECT_TRUE(packed);
+            const auto split_output = run_on_cpu(split_model, {});
+            ASSERT_EQ(split_output.get_size(), static_cast<size_t>(stop - start) * 256);
+            for (size_t i = 0; i < split_output.get_size(); ++i)
+                EXPECT_NEAR(split_output.data<const float>()[i], reference[offset + i], 3e-3f);
+            offset += split_output.get_size();
+        }
+        EXPECT_EQ(offset, reference.size());
+    }
+}
+
 TEST_F(GGUFParser, Q2_0KeepsIntegerZeroPointsForAllWeightNames) {
     const auto bytes = load_npy<uint8_t>("q2_0_qbytes");
     const auto reference = load_npy<float>("q2_0_deq");
@@ -299,6 +354,33 @@ TEST(GGUFHadamardMetadata, RejectsInvalidBlocksWidthsAndUnusedWeights) {
     ov::frontend::gguf::GraphEmitter unused(weights, "qwen35");
     ASSERT_NO_THROW(unused.configure_hadamard(config));
     EXPECT_ANY_THROW(unused.validate_hadamard());
+
+    auto empty = config;
+    empty[p + "weight_names"] = std::vector<std::string>{};
+    ov::frontend::gguf::GraphEmitter untied(weights, "qwen35");
+    EXPECT_ANY_THROW(untied.configure_hadamard(empty));
+    auto inverse_only = empty;
+    inverse_only[p + "inverse_weight_names"] = std::vector<std::string>{"token_embd.weight"};
+    GgufWeightTable draft_weights{{"output.weight", ov::Tensor(ov::element::f32, {4, 16})},
+                                  {"token_embd.weight", ov::Tensor(ov::element::f32, {4, 16})}};
+    ov::frontend::gguf::GraphEmitter full_checkpoint(draft_weights, "qwen35");
+    EXPECT_ANY_THROW(full_checkpoint.configure_hadamard(inverse_only));
+    ov::frontend::gguf::GraphEmitter filtered_draft(draft_weights, "qwen35");
+    EXPECT_NO_THROW(filtered_draft.configure_hadamard(inverse_only, true));
+
+    // A filtered MTP draft of a tied v2 checkpoint keeps only the latent embedding, which is also its LM head.
+    GgufWeightTable tied_weights{{"token_embd.weight", ov::Tensor(ov::element::f32, {4, 16})}};
+    auto tied = empty;
+    tied[p + "version"] = scalar(2);
+    tied[p + "tied_output"] = [] {
+        ov::Tensor tensor(ov::element::boolean, {});
+        *tensor.data<char>() = 1;
+        return tensor;
+    }();
+    tied[p + "inverse_weight_names"] = std::vector<std::string>{"token_embd.weight"};
+    ov::frontend::gguf::GraphEmitter draft(tied_weights, "qwen35");
+    ASSERT_NO_THROW(draft.configure_hadamard(tied));
+    EXPECT_ANY_THROW(draft.validate_hadamard());
 }
 
 // Q4_K uses an integer zero-point by default and the faithful f16 one under OV_GGUF_Q4_K_ZP_F16,

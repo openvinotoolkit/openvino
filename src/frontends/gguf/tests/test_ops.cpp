@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <limits>
 #include <sstream>
 
 #include "common_test_utils/test_assertions.hpp"
@@ -30,6 +31,7 @@
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/result.hpp"
+#include "openvino/op/scatter_elements_update.hpp"
 #include "openvino/op/selective_ssm.hpp"
 #include "openvino/op/slice.hpp"
 #include "openvino/op/squeeze.hpp"
@@ -1171,6 +1173,31 @@ TEST(GGUFOps, TopKRejectsUnknownK) {
                            .output("out", ov::element::i32, shape);
         EXPECT_THROW(builder.build(), ov::Exception);
     }
+}
+
+TEST(GGUFOps, TopKGroupedExpertSelectionUsesScoreTypeMask) {
+    auto model = SingleOpBuilder()
+                     .op("GGML_OP_TOP_K")
+                     .input("x", ov::element::f32, {1, 1, 1, 6})
+                     .output("out", ov::element::i32, {1, 1, 1, 3})
+                     .attr<int>("expert_groups", 3)
+                     .attr<int>("expert_groups_used", 2)
+                     .build();
+
+    size_t scatter_count = 0;
+    for (const auto& node : model->get_ordered_ops()) {
+        if (const auto scatter = ov::as_type_ptr<ov::op::v3::ScatterElementsUpdate>(node)) {
+            ++scatter_count;
+            EXPECT_EQ(scatter->input_value(0).get_element_type(), ov::element::f32);
+        }
+    }
+    EXPECT_EQ(scatter_count, 1u);
+
+    auto out = run_on_cpu(model, {{"x", make_f32_tensor({1, 1, 1, 6}, {0.95f, 0.9f, 0.99f, 0.01f, 0.8f, 0.7f})}});
+    ASSERT_EQ(out.get_element_type(), ov::element::i32);
+    std::vector<int32_t> selected(out.data<int32_t>(), out.data<int32_t>() + out.get_size());
+    std::sort(selected.begin(), selected.end());
+    EXPECT_EQ(selected, (std::vector<int32_t>{0, 1, 4}));
 }
 
 // Repeat: tile src to fill the output shape (integer multiples per axis).
@@ -2717,6 +2744,95 @@ TEST(GGUFOps, FlashAttnExtRejectsMasklessSoftCap) {
                      .attr<float>("kq_soft_cap", 10.0f)
                      .build(),
                  ov::Exception);
+}
+
+TEST(GGUFOps, FlashAttnExtSoftCapRemovalRequiresOptIn) {
+    for (const auto cap : {0.0f, 2.0f}) {
+        for (const auto allowed : {false, true}) {
+            auto model = SingleOpBuilder()
+                             .op("GGML_OP_FLASH_ATTN_EXT")
+                             .input("q", ov::element::f32, {1, 1, 1, 2})
+                             .input("k", ov::element::f32, {1, 1, 1, 2})
+                             .input("v", ov::element::f32, {1, 1, 1, 2})
+                             .input("mask", ov::element::f32, {1, 1, 1, 1})
+                             .output("out", ov::element::f32, {1, 1, 1, 2})
+                             .attr<float>("scale", 1.0f)
+                             .attr<float>("kq_soft_cap", cap)
+                             .attr<bool>(ov::frontend::gguf::genai_soft_cap_removal_key, allowed)
+                             .build();
+            const auto& info = model->get_results()[0]->input_value(0).get_node()->get_rt_info();
+            EXPECT_EQ(info.count(ov::frontend::gguf::genai_soft_cap_removal_rt_key), allowed && cap != 0.0f ? 1 : 0);
+        }
+    }
+}
+
+// ggml soft cap: softmax(cap * tanh(scale * q.k / cap) + mask) @ v. The inputs are exact in f16, so
+// both input precisions compute the capped scores in f32.
+void check_flash_attn_ext_with_soft_cap(bool f32_attention) {
+    const size_t n_head = 2, T = 2, Tk = 3, D = 4;
+    const float scale = 0.5f, cap = 1.5f;
+    auto model = SingleOpBuilder()
+                     .op("GGML_OP_FLASH_ATTN_EXT")
+                     .input("q", ov::element::f32, {1, n_head, T, D})
+                     .input("k", ov::element::f32, {1, n_head, Tk, D})
+                     .input("v", ov::element::f32, {1, n_head, Tk, D})
+                     .input("mask", ov::element::f32, {1, 1, T, Tk})
+                     .output("out", ov::element::f32, {1, T, n_head, D})
+                     .attr<float>("scale", scale)
+                     .attr<float>("kq_soft_cap", cap)
+                     .attr<bool>("f32_attention", f32_attention)
+                     .build();
+
+    std::vector<float> q, k, v;
+    for (size_t i = 0; i < n_head * T * D; ++i)
+        q.push_back(0.25f * static_cast<float>(i % 7) - 0.5f);
+    for (size_t i = 0; i < n_head * Tk * D; ++i) {
+        k.push_back(0.5f * static_cast<float>(i % 5) - 0.75f);
+        v.push_back(0.125f * static_cast<float>(i) - 1.0f);
+    }
+    const float inf = std::numeric_limits<float>::infinity();
+    std::vector<float> mask{0, -1, -inf, 0, 0, 0};
+
+    auto out = run_on_cpu(model,
+                          {{"q", make_f32_tensor({1, n_head, T, D}, q)},
+                           {"k", make_f32_tensor({1, n_head, Tk, D}, k)},
+                           {"v", make_f32_tensor({1, n_head, Tk, D}, v)},
+                           {"mask", make_f32_tensor({1, 1, T, Tk}, mask)}});
+
+    std::vector<float> expected(T * n_head * D);
+    for (size_t h = 0; h < n_head; ++h) {
+        for (size_t t = 0; t < T; ++t) {
+            std::vector<double> z(Tk);
+            double mx = -inf;
+            for (size_t s = 0; s < Tk; ++s) {
+                double dot = 0;
+                for (size_t d = 0; d < D; ++d)
+                    dot += q[(h * T + t) * D + d] * k[(h * Tk + s) * D + d];
+                z[s] = cap * std::tanh(scale * dot / cap) + mask[t * Tk + s];
+                mx = std::max(mx, z[s]);
+            }
+            double sum = 0;
+            for (auto& value : z) {
+                value = std::exp(value - mx);
+                sum += value;
+            }
+            for (size_t d = 0; d < D; ++d) {
+                double acc = 0;
+                for (size_t s = 0; s < Tk; ++s)
+                    acc += z[s] / sum * v[(h * Tk + s) * D + d];
+                expected[(t * n_head + h) * D + d] = static_cast<float>(acc);
+            }
+        }
+    }
+    expect_near(out, expected, 1e-5f);
+}
+
+TEST(GGUFOps, FlashAttnExtWithSoftCap) {
+    check_flash_attn_ext_with_soft_cap(false);
+}
+
+TEST(GGUFOps, FlashAttnExtWithSoftCapF32Attention) {
+    check_flash_attn_ext_with_soft_cap(true);
 }
 
 TEST(GGUFOps, FlashAttnExtFlatKvWithMask) {
@@ -4641,6 +4757,54 @@ TEST(GGUFOps, L2NormClipCase) {
                 const float value = type == ov::element::f16 ? static_cast<float>(out.data<ov::float16>()[i])
                                                              : static_cast<float>(out.data<ov::bfloat16>()[i]);
                 EXPECT_NEAR(value, expected[i], 2e-2f) << i;
+            }
+        }
+    }
+}
+
+TEST(GGUFOps, ScaledL2CasesAcceptDynamicInputTypes) {
+    for (const int op_case : {101, 102}) {
+        SCOPED_TRACE(op_case);
+        auto builder = SingleOpBuilder()
+                           .op("GGML_OP_L2_NORM")
+                           .input("x", ov::element::dynamic, {1, 1, 2, 2})
+                           .output("out", ov::element::dynamic, {1, 1, 2, op_case == 101 ? 1 : 2})
+                           .op_case(op_case)
+                           .attr<float>("scale", 0.5f);
+        if (op_case == 102)
+            builder.input("target", ov::element::dynamic, {1, 1, 1, 1});
+        auto model = builder.build();
+        for (const auto type : {ov::element::f32, ov::element::f16, ov::element::f64}) {
+            SCOPED_TRACE(type);
+            auto typed_model = model->clone();
+            for (const auto& parameter : typed_model->get_parameters())
+                parameter->set_element_type(type);
+            typed_model->validate_nodes_and_infer_types();
+            const auto tensor = [&](const ov::Shape& shape, const std::vector<float>& values) {
+                ov::Tensor result(type, shape);
+                for (size_t i = 0; i < values.size(); ++i) {
+                    if (type == ov::element::f16)
+                        result.data<ov::float16>()[i] = values[i];
+                    else if (type == ov::element::f64)
+                        result.data<double>()[i] = values[i];
+                    else
+                        result.data<float>()[i] = values[i];
+                }
+                return result;
+            };
+            std::map<std::string, ov::Tensor> inputs{{"x", tensor({1, 1, 2, 2}, {3, 4, 0, 6})}};
+            if (op_case == 102)
+                inputs.emplace("target", tensor({1, 1, 1, 1}, {5}));
+            const auto out = run_on_cpu(typed_model, inputs);
+            const std::vector<float> expected =
+                op_case == 101 ? std::vector<float>{2.5f, 3.f} : std::vector<float>{6, 8, 0, 10};
+            ASSERT_EQ(out.get_element_type(), type);
+            ASSERT_EQ(out.get_size(), expected.size());
+            for (size_t i = 0; i < expected.size(); ++i) {
+                const double value = type == ov::element::f16   ? static_cast<float>(out.data<ov::float16>()[i])
+                                     : type == ov::element::f64 ? out.data<double>()[i]
+                                                                : out.data<float>()[i];
+                EXPECT_NEAR(value, expected[i], 0.02f) << i;
             }
         }
     }

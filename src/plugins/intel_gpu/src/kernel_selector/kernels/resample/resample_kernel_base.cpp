@@ -61,6 +61,12 @@ size_t ResampleKernelBase::GetFeatureBlockSize(const resample_params& params) {
 
 ResampleKernelBase::DispatchData ResampleKernelBase::SetDefault(const kernel_selector::resample_params& arg) const {
     DispatchData dispatchData;
+    if (arg.has_dynamic_tensors()) {
+        // Real work sizes are set by the update_dispatch_data_func once shapes are known.
+        dispatchData.gws = {1, 1, 1};
+        dispatchData.lws = {1, 1, 1};
+        return dispatchData;
+    }
     auto in_layout = arg.inputs[0].GetLayout();
     auto out_layout = arg.outputs[0].GetLayout();
     std::vector<std::vector<Tensor::DataChannelName>> dims_by_gws;
@@ -115,6 +121,20 @@ bool ResampleKernelBase::Validate(const Params& p) const {
         DO_NOT_USE_THIS_KERNEL(p.layerID);
     }
 
+    if (params.has_dynamic_tensors()) {
+        // Shape-agnostic kernels must get every scale from the primitive, never from tensor sizes.
+        const bool supported_type = params.resampleType == ResampleType::NEAREST_NEIGHBOR ||
+                                    params.resampleType == ResampleType::CAFFE_BILINEAR_INTERP;
+        const bool resizes_batch_or_feature = std::any_of(params.axes.begin(), params.axes.end(), [](InterpolateAxis axis) {
+            return axis == InterpolateAxis::BATCH || axis == InterpolateAxis::FEATURE;
+        });
+        if (!supported_type || params.shapeCalculationMode != ShapeCalculationMode::SCALES ||
+            params.scales.size() != params.axes.size() || has_padding(params) || resizes_batch_or_feature ||
+            params.outputs[0].Feature().is_dynamic) {
+            DO_NOT_USE_THIS_KERNEL(p.layerID);
+        }
+    }
+
     const auto& input = params.inputs[0];
     if ((input.GetDType() == Datatype::UINT8 || input.GetDType() == Datatype::INT8) && params.resampleType != ResampleType::NEAREST_NEIGHBOR &&
         params.resampleType != ResampleType::CAFFE_BILINEAR_INTERP && params.resampleType != ResampleType::BILINEAR_INTERP &&
@@ -155,13 +175,18 @@ JitConstants ResampleKernelBase::GetJitConstants(const resample_params& params, 
     for (size_t i = 0; i < pads_begin.size(); ++i) {
         paddingUsed |= (pads_begin[i] != 0 || pads_end[i] != 0);
     }
+    const bool is_dynamic = params.has_dynamic_tensors();
 
     if (legacy_scale) {
-        scales[0] = static_cast<float>(b_size_padded) / static_cast<float>(out_b_size_padded);
-        scales[1] = static_cast<float>(f_size_padded) / static_cast<float>(out_f_size_padded);
-        scales[4] = static_cast<float>(x_size_padded) / static_cast<float>(out_x_size_padded);
-        scales[3] = static_cast<float>(y_size_padded) / static_cast<float>(out_y_size_padded);
-        scales[2] = static_cast<float>(z_size_padded) / static_cast<float>(out_z_size_padded);
+        if (is_dynamic) {
+            std::fill(scales.begin(), scales.end(), 1.F);
+        } else {
+            scales[0] = static_cast<float>(b_size_padded) / static_cast<float>(out_b_size_padded);
+            scales[1] = static_cast<float>(f_size_padded) / static_cast<float>(out_f_size_padded);
+            scales[4] = static_cast<float>(x_size_padded) / static_cast<float>(out_x_size_padded);
+            scales[3] = static_cast<float>(y_size_padded) / static_cast<float>(out_y_size_padded);
+            scales[2] = static_cast<float>(z_size_padded) / static_cast<float>(out_z_size_padded);
+        }
 
         for (std::size_t i = 0; i < params.axes.size(); i++) {
             const int idx = get_axis_index(params.axes[i]);
@@ -170,11 +195,15 @@ JitConstants ResampleKernelBase::GetJitConstants(const resample_params& params, 
             }
         }
     } else {
-        scales[0] = static_cast<float>(out_b_size_padded) / static_cast<float>(b_size_padded);
-        scales[1] = static_cast<float>(out_f_size_padded) / static_cast<float>(f_size_padded);
-        scales[4] = static_cast<float>(out_x_size_padded) / static_cast<float>(x_size_padded);
-        scales[3] = static_cast<float>(out_y_size_padded) / static_cast<float>(y_size_padded);
-        scales[2] = static_cast<float>(out_z_size_padded) / static_cast<float>(z_size_padded);
+        if (is_dynamic) {
+            std::fill(scales.begin(), scales.end(), 1.F);
+        } else {
+            scales[0] = static_cast<float>(out_b_size_padded) / static_cast<float>(b_size_padded);
+            scales[1] = static_cast<float>(out_f_size_padded) / static_cast<float>(f_size_padded);
+            scales[4] = static_cast<float>(out_x_size_padded) / static_cast<float>(x_size_padded);
+            scales[3] = static_cast<float>(out_y_size_padded) / static_cast<float>(y_size_padded);
+            scales[2] = static_cast<float>(out_z_size_padded) / static_cast<float>(z_size_padded);
+        }
 
         for (std::size_t i = 0; i < params.axes.size(); i++) {
             int idx = get_axis_index(params.axes[i]);
@@ -223,13 +252,24 @@ JitConstants ResampleKernelBase::GetJitConstants(const resample_params& params, 
             jit.AddConstant(MakeJitConstant("AXES_USED_X", 1));
         }
 
-        jit.AddConstants({
-            MakeJitConstant("PADDED_B", b_size_padded),
-            MakeJitConstant("PADDED_F", f_size_padded),
-            MakeJitConstant("PADDED_X", x_size_padded),
-            MakeJitConstant("PADDED_Y", y_size_padded),
-            MakeJitConstant("PADDED_Z", z_size_padded),
-        });
+        if (is_dynamic) {
+            // Validate() rejects pads for dynamic shapes, so the padded sizes are the runtime input sizes.
+            jit.AddConstants({
+                MakeJitConstant("PADDED_B", "INPUT0_BATCH_NUM"),
+                MakeJitConstant("PADDED_F", "INPUT0_FEATURE_NUM"),
+                MakeJitConstant("PADDED_X", "INPUT0_SIZE_X"),
+                MakeJitConstant("PADDED_Y", "INPUT0_SIZE_Y"),
+                MakeJitConstant("PADDED_Z", "INPUT0_SIZE_Z"),
+            });
+        } else {
+            jit.AddConstants({
+                MakeJitConstant("PADDED_B", b_size_padded),
+                MakeJitConstant("PADDED_F", f_size_padded),
+                MakeJitConstant("PADDED_X", x_size_padded),
+                MakeJitConstant("PADDED_Y", y_size_padded),
+                MakeJitConstant("PADDED_Z", z_size_padded),
+            });
+        }
     }
 
     size_t feature_block_size = GetFeatureBlockSize(params);
@@ -238,7 +278,6 @@ JitConstants ResampleKernelBase::GetJitConstants(const resample_params& params, 
         jit.AddConstant(MakeJitConstant("FEATURE_BLOCK_SIZE", feature_block_size));
         if (params.outputs[0].Feature().v % feature_block_size != 0) {
             jit.AddConstant(MakeJitConstant("LEFTOVERS", 1));
-            jit.AddConstant(MakeJitConstant("FEATURE_LEFTOVER", params.outputs[0].Feature().v % feature_block_size));
         }
     }
 
@@ -264,6 +303,7 @@ KernelsData ResampleKernelBase::GetCommonKernelsData(const Params& params) const
 
     KernelData kd = KernelData::Default<resample_params>(params);
     resample_params& newParams = *static_cast<resample_params*>(kd.params.get());
+    GetUpdateDispatchDataFunc(kd);
 
     auto dispatchData = SetDefault(newParams);
     auto entry_point = GetEntryPoint(kernelName, newParams.layerID, params);
@@ -281,9 +321,22 @@ KernelsData ResampleKernelBase::GetCommonKernelsData(const Params& params) const
                      false,
                      false,
                      1,
-                     GetFusedPrimitiveInputsCount(params));
+                     GetFusedPrimitiveInputsCount(params),
+                     1,
+                     newParams.is_shape_agnostic);
 
     return {kd};
+}
+
+void ResampleKernelBase::GetUpdateDispatchDataFunc(KernelData& kd) const {
+    kd.update_dispatch_data_func = [this](const Params& params, KernelData& kd) {
+        const auto& prim_params = static_cast<const resample_params&>(params);
+        auto dispatchData = SetDefault(prim_params);
+        OPENVINO_ASSERT(kd.kernels.size() == 1, "[GPU] Invalid kernels size for update dispatch data func");
+        kd.kernels[0].params.workGroups.global = dispatchData.gws;
+        kd.kernels[0].params.workGroups.local = dispatchData.lws;
+        kd.kernels[0].skip_execution = KernelData::SkipKernelExecution(prim_params);
+    };
 }
 
 Datatype ResampleKernelBase::GetAccumulatorType(const resample_params& params) const {

@@ -5,6 +5,7 @@
 #include "intel_gpu/graph/network.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <fstream>
 #include <functional>
 #include <map>
@@ -16,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include "assign_inst.h"
 #include "condition_inst.h"
 #include "convolution_inst.h"
 #include "debug_helper.hpp"
@@ -33,6 +35,9 @@
 #include "intel_gpu/primitives/mutable_data.hpp"
 #include "intel_gpu/primitives/permute.hpp"
 #include "intel_gpu/primitives/read_value.hpp"
+#include "intel_gpu/primitives/scatter_elements_update.hpp"
+#include "intel_gpu/primitives/scatter_nd_update.hpp"
+#include "intel_gpu/primitives/scatter_update.hpp"
 #include "intel_gpu/runtime/compilation_context.hpp"
 #include "intel_gpu/runtime/debug_configuration.hpp"
 #include "intel_gpu/runtime/engine.hpp"
@@ -42,6 +47,7 @@
 #include "intel_gpu/runtime/memory.hpp"
 #include "intel_gpu/runtime/stream.hpp"
 #include "kv_cache_inst.h"
+#include "loop_inst.h"
 #include "mutable_data_inst.h"
 #include "openvino/util/env_util.hpp"
 #include "paged_attention_inst.h"
@@ -65,6 +71,14 @@
 
 namespace cldnn {
 namespace {
+
+// A runtime-skippable permute or scatter update may still execute once its concrete shape is known (a scatter update does
+// whenever it has updates). It then reads its input while writing its output, so a remote output is bound to the node,
+// not through it to its input producer.
+bool stops_remote_output_chain(const program_node& node) {
+    return node.is_runtime_skippable() && (node.is_type<permute>() || node.is_type<scatter_update>() ||
+                                           node.is_type<scatter_elements_update>() || node.is_type<scatter_nd_update>());
+}
 
 // Check if layouts are the same after expanding the lower-rank shape with ones
 bool compare_expanded_layout(layout left, layout right) {
@@ -275,6 +289,12 @@ network::network(program::ptr program, stream::ptr stream, bool is_internal, boo
     configure_primitives_second_output();
     build_insts_deps();
     build_exec_order();
+    // Impls are created ahead only when at least two are created at once, which needs two streams in the task executor
+    _create_static_impls_ahead = _is_dynamic && get_config().get_runtime_impl_creation_threads() >= 2 && _program->get_task_executor() != nullptr &&
+                                 _program->get_task_executor()->get_streams_num() >= 2 &&
+                                 std::any_of(_exec_order.begin(), _exec_order.end(), [](const std::shared_ptr<primitive_inst>& inst) {
+                                     return inst->can_create_static_impl_ahead();
+                                 });
     validate_primitives();
     preallocate_shape_info_buffers();
     add_default_output_chains();
@@ -295,13 +315,6 @@ network::network(engine& engine,
                  bool is_internal,
                  std::shared_ptr<ov::threading::IStreamsExecutor> task_executor)
     : network(program::build_program(engine, topo, config, task_executor, is_internal), is_internal, true) {}
-
-network::network(engine& engine,
-                 const std::set<std::shared_ptr<program_node>>& nodes,
-                 const ExecutionConfig& config,
-                 std::shared_ptr<ov::threading::IStreamsExecutor> task_executor,
-                 bool is_internal)
-    : network(program::build_program(engine, nodes, config, task_executor, is_internal), is_internal, true) {}
 
 network::network(program::ptr program, uint16_t stream_id)
     : network(program, program->get_engine().create_stream(program->get_config()), false, stream_id == 0) {}
@@ -345,14 +358,6 @@ network::ptr network::build_network(engine& engine,
                                     std::shared_ptr<ov::threading::IStreamsExecutor> task_executor,
                                     bool is_internal) {
     return std::make_shared<network>(engine, topology, config, is_internal, task_executor);
-}
-
-network::ptr network::build_network(engine& engine,
-                                    const std::set<std::shared_ptr<program_node>>& nodes,
-                                    const ExecutionConfig& config,
-                                    std::shared_ptr<ov::threading::IStreamsExecutor> task_executor,
-                                    bool is_internal) {
-    return std::make_shared<network>(engine, nodes, config, task_executor, is_internal);
 }
 
 void network::validate_primitives() {
@@ -593,9 +598,7 @@ std::vector<primitive_inst*> network::build_output_chain(std::shared_ptr<primiti
             add_mdata_chain(nc_cand);
         }
 
-        // A runtime-skippable permute may need to execute after its concrete shape is known.
-        // Keep a remote output bound to the permute without aliasing its input producer.
-        if (is_remote && cand->get_node().is_type<permute>() && cand->get_node().is_runtime_skippable()) {
+        if (is_remote && stops_remote_output_chain(cand->get_node())) {
             continue;
         }
 
@@ -641,7 +644,7 @@ std::vector<event::ptr> network::set_output_memory(const primitive_id& id, memor
 
     auto& eng = get_engine();
     // Remote outputs need a conservative chain because a runtime-skippable
-    // permute may become executable after shape inference.
+    // permute or scatter update may become executable after shape inference.
     // Build before invalidation: the chain is filtered by the output's current buffer.
     auto& output_chains = is_remote ? _remote_output_chains : _output_chains;
     auto o_iter = output_chains.find(id);
@@ -1143,6 +1146,237 @@ bool network::has_event(const primitive_id& id) const {
     return it->second->get_impl_params()->out_event != nullptr;
 }
 
+namespace {
+struct predicted_static_impl {
+    const primitive_inst* inst;
+    kernel_impl_params params;
+};
+
+// Shape data is read through a lock, as in update_shape(). The host reads usm_host, usm_shared and attached host memory in
+// place; locking cl_mem or usm_device memory maps or copies it on the in-order queue, which waits for the commands before it.
+bool is_on_host(const memory::ptr& mem) {
+    if (mem == nullptr) {
+        return false;
+    }
+    const auto type = mem->get_allocation_type();
+    return type == allocation_type::usm_host || type == allocation_type::usm_shared || type == allocation_type::unknown;
+}
+
+// Static impl lookup params as in get_primitive_impl_for_params(): no fake alignment for convolution/deconvolution, weights with the
+// layout of their memory, no dynamic padding masks
+void set_static_lookup_params(const primitive_inst& inst, kernel_impl_params& params) {
+    params.weights_layout = optional_layout(inst.dep_memory_ptr(inst.get_node().get_primitive()->input.size())->get_layout());
+    for (auto& l : params.input_layouts) {
+        l.data_padding._dynamic_dims_mask = padding::EMPTY_MASK;
+    }
+    for (auto& l : params.output_layouts) {
+        l.data_padding._dynamic_dims_mask = padding::EMPTY_MASK;
+    }
+}
+
+// Walks the nodes after `from` in `exec_order` and computes their output layouts as primitive_inst::update_shape() would, from the
+// current layouts of the nodes up to `from`. Returns the static impl lookup params of the nodes that can_create_static_impl_ahead(),
+// and adds every node whose layouts it computed to `predicted_nodes`. A node is skipped, and so are its users, when its shape needs
+// data that is not final or not in host memory, or update_shape() handles it specially.
+std::vector<predicted_static_impl> predict_static_impls(const std::list<std::shared_ptr<primitive_inst>>& exec_order,
+                                                        const primitive_inst& from,
+                                                        std::set<const primitive_inst*>& predicted_nodes) {
+    std::vector<predicted_static_impl> predicted;
+    auto it = std::find_if(exec_order.begin(), exec_order.end(), [&from](const std::shared_ptr<primitive_inst>& inst) {
+        return inst.get() == &from;
+    });
+    if (it == exec_order.end()) {
+        return predicted;
+    }
+
+    std::unordered_map<const primitive_inst*, std::vector<layout>> output_layouts;
+    std::unordered_set<const primitive_inst*> unknown;
+    for (++it; it != exec_order.end(); ++it) {
+        const auto* inst = it->get();
+        const auto& node = inst->get_node();
+        const auto& deps = inst->dependencies();
+        const bool special = node.is_type<loop>() || node.is_type<condition>() || node.is_type<read_value>() || node.is_type<assign>() ||
+                             node.is_type<kv_cache>() || node.is_type<stateless_kv>() || node.is_type<paged_attention>();
+        if (special || std::any_of(deps.begin(), deps.end(), [&unknown](const std::pair<const primitive_inst*, int32_t>& dep) {
+                return unknown.count(dep.first) > 0;
+            })) {
+            unknown.insert(inst);
+            continue;
+        }
+
+        auto params = *inst->get_impl_params();
+        for (size_t i = 0; i < deps.size() && i < params.input_layouts.size(); ++i) {
+            const auto* dep = deps[i].first;
+            const auto port = static_cast<size_t>(deps[i].second);
+            auto dep_layouts = output_layouts.find(dep);
+            params.input_layouts[i] = dep_layouts != output_layouts.end() ? dep_layouts->second.at(port) : dep->get_impl_params()->get_output_layout(port);
+        }
+        if (params.weights_layout.has_value() && (node.is_type<convolution>() || node.is_type<deconvolution>())) {
+            const auto& weights_pshape = params.get_input_layout(node.get_primitive()->input.size()).get_partial_shape();
+            if (params.weights_layout->get_partial_shape() != weights_pshape) {
+                params.weights_layout = params.weights_layout->clone_with_other_shape(weights_pshape);
+            }
+        }
+
+        bool known = true;
+        auto memory_deps = node.get_const_memory_deps();
+        for (auto i : node.get_shape_infer_dependencies()) {
+            if (memory_deps.count(i) > 0 || i >= deps.size()) {
+                continue;
+            }
+            if (node.is_fused_dep(i)) {
+                break;
+            }
+            // Only the outputs of CPU impls that already ran are on the host: `from` has not run yet, and reading the output of
+            // a GPU impl would need a sync
+            const auto* dep = deps[i].first;
+            if (dep == &from || output_layouts.count(dep) > 0 || dep->get_impl() == nullptr || !dep->get_impl()->is_cpu()) {
+                known = false;
+                break;
+            }
+            memory_deps.insert({i, dep->output_memory_ptr(static_cast<size_t>(deps[i].second))});
+        }
+        // A constant or a CPU output can still be in device memory, e.g. cl_mem without USM
+        known = known && std::all_of(memory_deps.begin(), memory_deps.end(), [](const std::pair<const size_t, memory::ptr>& dep) {
+                    return is_on_host(dep.second);
+                });
+        params.memory_deps = memory_deps;
+
+        try {
+            if (known) {
+                auto new_layouts = node.type()->calc_output_layouts(node, params);
+                for (size_t idx = 0; idx < new_layouts.size() && idx < params.output_layouts.size(); ++idx) {
+                    auto& new_layout = new_layouts[idx];
+                    if (!node.is_type<reshape>() || (!node.get_input_layout(0).data_padding.is_dynamic() && !node.can_be_optimized())) {
+                        auto data_padding = padding::max(params.output_layouts[idx].data_padding, new_layout.data_padding);
+                        new_layout.data_padding = padding::max(node.get_primitive()->get_output_padding(idx), data_padding);
+                    }
+                    params.output_layouts[idx].data_padding = new_layout.data_padding;
+                    params.output_layouts[idx].set_partial_shape(new_layout.get_partial_shape());
+                    params.output_layouts[idx].data_type = new_layout.data_type;
+                }
+            }
+        } catch (const std::exception&) {
+            known = false;
+        }
+        if (!known || std::any_of(params.output_layouts.begin(), params.output_layouts.end(), [](const layout& l) {
+                return l.is_dynamic();
+            })) {
+            unknown.insert(inst);
+            continue;
+        }
+        for (auto& fused_prim : params.fused_desc) {
+            for (size_t i = 0; i < fused_prim.output_layouts.size(); ++i) {
+                fused_prim.output_layouts[i].set_partial_shape(params.get_output_layout(i).get_partial_shape());
+            }
+        }
+        output_layouts[inst] = params.output_layouts;
+        predicted_nodes.insert(inst);
+
+        if (!inst->can_create_static_impl_ahead()) {
+            continue;
+        }
+        set_static_lookup_params(*inst, params);
+        // As long as its params, the key of its live static impl, do not change, a primitive keeps that impl without looking for
+        // another one (primitive_inst::prepare_primitive()), even if the implementations cache has evicted it. An impl created
+        // ahead for it would not be used.
+        if (inst->get_impl() != nullptr && !inst->get_impl()->is_dynamic()) {
+            auto live_params = *inst->get_impl_params();
+            set_static_lookup_params(*inst, live_params);
+            if (live_params == params) {
+                GPU_DEBUG_TRACE_DETAIL << inst->id() << ": keeps its static impl, none is created ahead" << std::endl;
+                continue;
+            }
+        }
+        predicted.push_back({inst, std::move(params)});
+    }
+    return predicted;
+}
+}  // namespace
+
+void network::create_static_impls_ahead(const primitive_inst& trigger) {
+    if (!_create_static_impls_ahead || _static_impls_ahead_predicted.count(&trigger) > 0) {
+        return;
+    }
+
+    auto& cache = _program->get_implementations_cache();
+    std::vector<predicted_static_impl> to_create;
+    for (auto& p : predict_static_impls(_exec_order, trigger, _static_impls_ahead_predicted)) {
+        // Nodes with equal params share one impl through the cache, as in get_primitive_impl_for_params()
+        if (cache.has(p.params) || _static_impls_ahead.count(p.params) > 0 ||
+            std::any_of(to_create.begin(), to_create.end(), [&p](const predicted_static_impl& c) {
+                return c.params == p.params;
+            })) {
+            continue;
+        }
+        to_create.push_back(std::move(p));
+    }
+    // A single impl would be created alone while the inference thread waits, so it is left to its primitive: creating it here
+    // only delays the trigger
+    if (to_create.size() < 2) {
+        return;
+    }
+#ifdef ENABLE_ONEDNN_FOR_GPU
+    for (auto& item : to_create) {
+        // create() modifies attrs_onednn, so every creation gets its own, built as in primitive_inst::update_impl()
+        auto attrs = std::make_shared<dnnl::primitive_attr>();
+        std::vector<fused_primitive_desc_onednn> fused_desc_onednn;
+        item.inst->get_node().create_onednn_primitive_attributes(item.params.fused_desc, attrs, fused_desc_onednn, &item.params);
+        item.params.attrs_onednn = attrs;
+        item.params.fused_desc_onednn = fused_desc_onednn;
+    }
+#endif
+
+    // The inference thread waits until all are done, so nothing runs behind it and nothing outlives this call. Each task
+    // writes only the slots of the items it took.
+    std::vector<std::unique_ptr<primitive_impl>> impls(to_create.size());
+    std::atomic<size_t> next{0};
+    auto create = [&]() {
+        for (size_t i = next++; i < to_create.size(); i = next++) {
+            const auto& item = to_create[i];
+            const auto& node = item.inst->get_node();
+            try {
+                auto impl = item.inst->get_impls_factory().find_impl(&node, item.params, shape_types::static_shape);
+                // A oneDNN impl has no OCL kernels to compile; any other impl is left to the inference thread
+                if (impl != nullptr && impl->is_onednn()) {
+                    impls[i] = std::move(impl);
+                }
+            } catch (const std::exception& e) {
+                // The inference thread creates this impl itself and reports a real error there
+                GPU_DEBUG_TRACE_DETAIL << node.id() << ": static impl creation ahead failed: " << e.what() << std::endl;
+            } catch (...) {
+                GPU_DEBUG_TRACE_DETAIL << node.id() << ": static impl creation ahead failed" << std::endl;
+            }
+        }
+    };
+    const size_t num_threads = std::min(get_config().get_runtime_impl_creation_threads(), to_create.size());
+    _program->get_task_executor()->run_and_wait(std::vector<ov::threading::Task>(num_threads, create));
+
+    size_t created = 0;
+    for (size_t i = 0; i < to_create.size(); ++i) {
+        if (impls[i] != nullptr) {
+            _static_impls_ahead.emplace(to_create[i].params, std::move(impls[i]));
+            ++created;
+        }
+    }
+    _static_impls_created_ahead += created;
+    GPU_DEBUG_TRACE_DETAIL << trigger.id() << ": created " << created << " of " << to_create.size() << " predicted static impls ahead" << std::endl;
+}
+
+std::unique_ptr<primitive_impl> network::take_static_impl_created_ahead(const kernel_impl_params& params) {
+    if (_static_impls_ahead.empty()) {
+        return nullptr;
+    }
+    auto it = _static_impls_ahead.find(params);
+    if (it == _static_impls_ahead.end()) {
+        return nullptr;
+    }
+    auto impl = std::move(it->second);
+    _static_impls_ahead.erase(it);
+    ++_static_impls_used_ahead;
+    return impl;
+}
+
 void network::execute_impl(const std::vector<event::ptr>& events) {
     bool is_recording = false;
     if (_record_replay_session) {
@@ -1154,6 +1388,8 @@ void network::execute_impl(const std::vector<event::ptr>& events) {
     }
     try {
         set_arguments();
+        _static_impls_ahead_predicted.clear();
+        _static_impls_ahead.clear();
 
         // This extra flush command is needed for dynamic models in both cases of out_of_order / in_order operating mode
         // since it reduces `bubbles` number in pipeline and GPU's idle time by timely flushing new kernels to device.
@@ -1360,6 +1596,36 @@ std::vector<std::pair<primitive_inst*, int>> network::get_primitives(const std::
         return std::make_pair(get_primitive(node.first->id()).get(), node.second);
     });
     return result;
+}
+
+std::shared_ptr<primitive_inst> network::add_detached_instance(const program_node& node) {
+    // Not allocate_primitive_instance: the instance is temporary, so it is neither an input or output of the network nor
+    // transferred to the device
+    auto inst = node.type()->create_instance(*this, node);
+    if (!node.is_type<data>()) {
+        inst->set_flag(ExecutionFlags::IMPL_CHANGED);
+        inst->set_flag(ExecutionFlags::SHAPE_CHANGED);
+        inst->set_flag(ExecutionFlags::MEMORY_CHANGED);
+    }
+    OPENVINO_ASSERT(_primitives.emplace(node.id(), inst).second, "[GPU] Primitive instance ", node.id(), " already exists");
+    inst->build_deps();
+    inst->configure_shape_of_dependencies();
+    return inst;
+}
+
+void network::remove_detached_instance(const primitive_id& id) {
+    auto it = _primitives.find(id);
+    OPENVINO_ASSERT(it != _primitives.end(), "[GPU] No primitive instance ", id, " to remove");
+    // The memory pool holds every internal buffer until its record is released, which a network does for all of its
+    // instances only when it is destroyed (clear_pool_for_network). Release those of a detached instance with it, so
+    // they do not accumulate over the batches of propagate_constants.
+    const auto& inst = it->second;
+    for (const auto& memory : inst->get_intermediates_memories()) {
+        if (memory) {
+            get_memory_pool().release_memory(memory.get(), inst->get_node().get_unique_id(), id, get_id());
+        }
+    }
+    _primitives.erase(it);
 }
 
 void network::allocate_primitive_instance(const program_node& node) {

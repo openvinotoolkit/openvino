@@ -28,14 +28,16 @@ public:
 class ov::pass::Convert3GatherMatmulMoeBlockToMoeOp : public ov::pass::MatcherPass {
 public:
     OPENVINO_MATCHER_PASS_RTTI("Convert3GatherMatmulMoeBlockToMoeOp");
-    Convert3GatherMatmulMoeBlockToMoeOp();
+    // group_size_alignment: weight scale groups that are not a multiple of it keep GatherMatmul. The default 32 is what
+    // the fused GPU MoE kernels need (e.g. not GGUF Q3_K's 16-weight groups).
+    explicit Convert3GatherMatmulMoeBlockToMoeOp(size_t group_size_alignment = 32);
 };
 
 class ov::pass::MoeOpFusion : public ov::pass::GraphRewrite {
 public:
     OPENVINO_GRAPH_REWRITE_RTTI("MoeOpFusion");
-    MoeOpFusion() {
+    explicit MoeOpFusion(size_t group_size_alignment = 32) {
         add_matcher<ov::pass::Convert2GatherMatmulMoeBlockToMoeOp>();
-        add_matcher<ov::pass::Convert3GatherMatmulMoeBlockToMoeOp>();
+        add_matcher<ov::pass::Convert3GatherMatmulMoeBlockToMoeOp>(group_size_alignment);
     }
 };
