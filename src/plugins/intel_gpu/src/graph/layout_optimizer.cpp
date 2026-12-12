@@ -477,6 +477,13 @@ bool layout_optimizer::can_fuse_reorder_to_prev(program_node& prev, reorder_node
     if (prev_truncates && prev.get_output_layout().data_type != node.get_output_layout().data_type) {
         return false;
     }
+    // The select exemption above holds for its plain kernel only: with fused post-ops the fused-op code converts the result.
+    const bool prev_has_post_ops = std::any_of(prev_fused_prims.begin(), prev_fused_prims.end(), [](const fused_primitive_desc& fd) {
+        return !fd.is_type<reorder>();
+    });
+    if (prev.is_type<select>() && prev_has_post_ops && is_fp_to_int(prev.get_output_layout().data_type, node.get_output_layout().data_type)) {
+        return false;
+    }
 
     // Do not fuse a rank-reducing reorder into a producer whose fused higher-rank
     // eltwise peer cannot be indexed correctly at the reduced rank (inner-spatial

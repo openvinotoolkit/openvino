@@ -46,6 +46,7 @@
 #include "scatter_elements_update_inst.h"
 #include "scatter_nd_update_inst.h"
 #include "scatter_update_inst.h"
+#include "select_inst.h"
 #include "shuffle_channels_inst.h"
 #include "softmax_inst.h"
 #include "space_to_batch_inst.h"
@@ -836,6 +837,11 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
             return keep_dims;
         };
 
+        auto resample_supports_fusings = [](resample_node& node) -> bool {
+            return data_type_traits::is_floating_point(node.get_output_layout().data_type) ||
+                   node.get_primitive()->operation_type == resample::InterpolateOp::InterpolateMode::NEAREST;
+        };
+
         auto eltwise_supports_fusings = [&](eltwise_node& node) -> bool {
             auto has_reorder_behind_mvn = [&]() -> bool {
                 // MVN with rank size 3 always requires Reorder and Reshape. This pattern always run simple formats(bfyx..).
@@ -939,6 +945,24 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
             }
 
             return false;
+        };
+
+        auto select_supports_fusings = [&p](select_node& node, const layout& peer_layout, data_types post_op_output_type) -> bool {
+            if (!cldnn::one_of(post_op_output_type, {data_types::f32, data_types::f16, data_types::bf16, data_types::i32, data_types::i8, data_types::u8})) {
+                return false;
+            }
+
+            const auto select_rank = node.get_output_pshape(0).rank();
+            const auto peer_rank = peer_layout.get_partial_shape().rank();
+            if (!p.is_new_shape_infer() && select_rank.is_static() && peer_rank.is_static() && select_rank.get_length() != peer_rank.get_length()) {
+                return false;
+            }
+
+            // The fused-op code skips a fused reorder, so an eltwise fused after it would miss its type conversion.
+            const auto& fused_prims = node.get_fused_primitives();
+            return std::none_of(fused_prims.begin(), fused_prims.end(), [](const fused_primitive_desc& fd) {
+                return fd.is_type<reorder>();
+            });
         };
 
         auto fuse_activation_f = [&](activation_node& activation_node) {
@@ -1270,8 +1294,14 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
                 eltwise_mode::div
             };
 
+            // Fused eltwise parameters do not carry per-input coefficients.
+            const bool has_non_unit_sum_coefficients =
+                prim->mode == eltwise_mode::sum && std::any_of(prim->coefficients.begin(), prim->coefficients.end(), [](float coefficient) {
+                    return coefficient != 1.0F;
+                });
             if (node.is_output() || node.get_inputs_count() != 2 ||
-                std::find(supported_modes.begin(), supported_modes.end(), prim->mode) == supported_modes.end() || !prim->stride.empty()) {
+                std::find(supported_modes.begin(), supported_modes.end(), prim->mode) == supported_modes.end() || !prim->stride.empty() ||
+                has_non_unit_sum_coefficients) {
                 return;
             }
 
@@ -1280,40 +1310,28 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
             std::vector<bool> can_fuse_parents = { false, false };
 
             for (size_t i = 0; i < parents.size(); i++) {
-                can_fuse_parents[i] = (parents[i].first->is_type<convolution>() &&
-                                       conv_supports_fusings(parents[i].first->as<convolution>())) ||
-                                      (parents[i].first->is_type<mvn>() &&
-                                       mvn_supports_fusings(parents[i].first->as<mvn>(),
-                                                            { parents[parents.size() - 1 - i].first->get_output_layout() })) ||
-                                      (parents[i].first->is_type<group_normalization>()) ||
-                                      (parents[i].first->is_type<rms>()) ||
-                                      (parents[i].first->is_type<deconvolution>()) ||
-                                      (parents[i].first->is_type<permute>()) ||
-                                      (parents[i].first->is_type<resample>()) ||
-                                      (parents[i].first->is_type<space_to_depth>()) ||
-                                      (parents[i].first->is_type<fully_connected>() &&
-                                       fc_supports_fusings(parents[i].first->as<fully_connected>())) ||
-                                      (parents[i].first->is_type<gemm>() &&
-                                       gemm_supports_fusings(parents[i].first->as<gemm>())) ||
-                                      (parents[i].first->is_type<batch_to_space>()) ||
-                                      (parents[i].first->is_type<space_to_batch>()) ||
-                                      (parents[i].first->is_type<eltwise>() &&
-                                       eltwise_supports_fusings(parents[i].first->as<eltwise>())) ||
-                                      (parents[i].first->is_type<gather_nd>()) ||
-                                      (parents[i].first->is_type<gather_elements>()) ||
-                                      (parents[i].first->is_type<scatter_nd_update>()) ||
-                                      (parents[i].first->is_type<scatter_elements_update>()) ||
-                                      (parents[i].first->is_type<pooling>()) ||
-                                      (parents[i].first->is_type<depth_to_space>() &&
-                                       dts_supports_fusings(parents[i].first->as<depth_to_space>())) ||
-                                      (parents[i].first->is_type<gather>()) ||
-                                      (parents[i].first->is_type<reduce>() &&
-                                       reduce_supports_fusings(parents[i].first->as<reduce>())) ||
-                                      (parents[i].first->is_type<lrn>()) ||
-                                      (parents[i].first->is_type<lora>() &&
-                                       lora_supports_fusings(parents[i].first->as<lora>())) ||
-                                       (parents[i].first->is_type<broadcast>() &&
-                                       broadcast_supports_fusings(parents[i].first->as<broadcast>()));
+                can_fuse_parents[i] =
+                    (parents[i].first->is_type<convolution>() && conv_supports_fusings(parents[i].first->as<convolution>())) ||
+                    (parents[i].first->is_type<mvn>() &&
+                     mvn_supports_fusings(parents[i].first->as<mvn>(), {parents[parents.size() - 1 - i].first->get_output_layout()})) ||
+                    (parents[i].first->is_type<group_normalization>()) || (parents[i].first->is_type<rms>()) || (parents[i].first->is_type<deconvolution>()) ||
+                    (parents[i].first->is_type<permute>()) ||
+                    (parents[i].first->is_type<resample>() && resample_supports_fusings(parents[i].first->as<resample>())) ||
+                    (parents[i].first->is_type<space_to_depth>()) ||
+                    (parents[i].first->is_type<fully_connected>() && fc_supports_fusings(parents[i].first->as<fully_connected>())) ||
+                    (parents[i].first->is_type<gemm>() && gemm_supports_fusings(parents[i].first->as<gemm>())) ||
+                    (parents[i].first->is_type<batch_to_space>()) || (parents[i].first->is_type<space_to_batch>()) ||
+                    (parents[i].first->is_type<eltwise>() && eltwise_supports_fusings(parents[i].first->as<eltwise>())) ||
+                    (parents[i].first->is_type<gather_nd>()) || (parents[i].first->is_type<gather_elements>()) ||
+                    (parents[i].first->is_type<scatter_nd_update>()) || (parents[i].first->is_type<scatter_elements_update>()) ||
+                    (parents[i].first->is_type<pooling>()) ||
+                    (parents[i].first->is_type<depth_to_space>() && dts_supports_fusings(parents[i].first->as<depth_to_space>())) ||
+                    (parents[i].first->is_type<gather>()) || (parents[i].first->is_type<reduce>() && reduce_supports_fusings(parents[i].first->as<reduce>())) ||
+                    (parents[i].first->is_type<lrn>()) || (parents[i].first->is_type<lora>() && lora_supports_fusings(parents[i].first->as<lora>())) ||
+                    (parents[i].first->is_type<broadcast>() && broadcast_supports_fusings(parents[i].first->as<broadcast>())) ||
+                    (parents[i].first->is_type<select>() && select_supports_fusings(parents[i].first->as<select>(),
+                                                                                    parents[parents.size() - 1 - i].first->get_output_layout(),
+                                                                                    node.get_output_layout().data_type));
             }
 
             // Disable fusion to a node on constant path when second input is in data flow
@@ -1329,6 +1347,10 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
             auto parent2 = parents[1];
 
             if (parent1.first->get_output_layout().is_static() && parent2.first->get_output_layout().is_static()) {
+                const auto output_rank = node.get_output_pshape(0).rank();
+                can_fuse_parents[0] = can_fuse_parents[0] && parent1.first->get_output_pshape(0).rank() == output_rank;
+                can_fuse_parents[1] = can_fuse_parents[1] && parent2.first->get_output_pshape(0).rank() == output_rank;
+
                 auto p1_raw_size = parent1.first->get_output_layout().get_tensor().sizes();
                 auto p2_raw_size = parent2.first->get_output_layout().get_tensor().sizes();
                 for (unsigned k = 0; k < p1_raw_size.size(); k++) {

@@ -1194,6 +1194,17 @@ void set_default_params(const kernel_impl_params& param_info, kernel_selector::b
         convert_fused_ops_to_legacy_activations(param_info, params.activations);
     } else {
         std::map<primitive_id, std::pair<size_t, kernel_selector::Datatype>> prim_id_type_map;
+        auto original_graph_type = kernel_selector::Datatype::UNSUPPORTED;
+        for (const auto& fused_prim : param_info.fused_desc) {
+            const auto original_input = std::find_if(fused_prim.inputs.begin(), fused_prim.inputs.end(), [](const auto& input) {
+                return input.m_type == FusedInputType::ORIGINAL;
+            });
+            if (original_input != fused_prim.inputs.end()) {
+                original_graph_type = to_data_type(original_input->m_element_type);
+                break;
+            }
+        }
+
         size_t op_id = 0;
         for (const auto& fused_prim : param_info.fused_desc) {
             kernel_selector::fused_operation_desc desc;
@@ -1238,6 +1249,20 @@ void set_default_params(const kernel_impl_params& param_info, kernel_selector::b
                 for (auto& dep : desc.dep_data) {
                     if (dep.dep_type == kernel_selector::DepType::UNDEFINED) {
                         dep.dep_type = kernel_selector::DepType::ORIGINAL;
+                    }
+                }
+
+                if (original_graph_type != kernel_selector::Datatype::UNSUPPORTED) {
+                    for (auto& dep : desc.dep_data) {
+                        if (dep.dep_type == kernel_selector::DepType::ORIGINAL) {
+                            dep.data_type = original_graph_type;
+                        }
+                    }
+                } else if (fused_prim.inputs.size() == desc.dep_data.size()) {
+                    for (size_t i = 0; i < fused_prim.inputs.size(); ++i) {
+                        if (desc.dep_data[i].dep_type == kernel_selector::DepType::ORIGINAL) {
+                            desc.dep_data[i].data_type = to_data_type(fused_prim.inputs[i].m_element_type);
+                        }
                     }
                 }
             }
