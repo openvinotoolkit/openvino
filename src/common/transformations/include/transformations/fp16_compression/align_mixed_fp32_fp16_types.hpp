@@ -17,7 +17,15 @@ class TRANSFORMATIONS_API AlignMixedFP32FP16Types;
 
 /**
  * @ingroup ov_transformation_common_api
- * @brief AlignMixedFP32FP16Types adds Converts to keep mixed FP16/FP32 graph type consistent
+ * @brief AlignMixedFP32FP16Types keeps mixed FP16/FP32 graph types consistent.
+ *
+ * When an FP32 Constant feeds both FP32 and FP16 consumers, the FP16 consumers
+ * share a copy that ConvertPrecision can compress with clamping.
+ * @code
+ * Before: Constant -> FP32 consumer, FP16 consumer
+ * After:  Constant -> FP32 consumer
+ *         Constant copy -> FP16 consumer
+ * @endcode
  */
 class ov::pass::AlignMixedFP32FP16Types : public ov::pass::ModelPass {
 public:
