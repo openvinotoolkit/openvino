@@ -10879,6 +10879,525 @@ INSTANTIATE_TEST_SUITE_P(smoke,
 }  // namespace
 #endif
 
+namespace {
+struct int8_osv32_gemv_params {
+    size_t k;
+    size_t n;
+    bool is_uint8;
+    bool has_zp;
+    bool zp_is_f32;
+    bool is_output_f32;
+    bool is_dynamic;
+    bool is_2d;
+    bool expect_gemv;
+};
+
+class fully_connected_int8_osv32_gemv : public ::testing::TestWithParam<int8_osv32_gemv_params> {
+public:
+    static std::string GetTestCaseName(const testing::TestParamInfo<int8_osv32_gemv_params>& info) {
+        const auto& p = info.param;
+        return std::string(p.is_uint8 ? "u8" : "i8") + "_k" + std::to_string(p.k) + "_n" + std::to_string(p.n) +
+               (p.has_zp ? (p.zp_is_f32 ? "_zpf32" : "_zpu8") : "_nozp") + (p.is_output_f32 ? "_f32" : "_f16") + (p.is_dynamic ? "_dyn" : "_stat") +
+               (p.is_2d ? "_2d" : "_3d");
+    }
+};
+
+TEST_P(fully_connected_int8_osv32_gemv, compare_with_host_reference) {
+    const auto& p = GetParam();
+    auto& engine = get_test_engine();
+    const bool is_non_immad_igpu = !engine.get_device_info().supports_immad && engine.get_device_info().dev_type != device_type::discrete_gpu;
+
+    tests::random_generator rg(GET_SUITE_NAME);
+    const auto in_rank = p.is_2d ? 2 : 3;
+    const auto in_pshape = p.is_dynamic ? (p.is_2d ? ov::PartialShape{ov::Dimension::dynamic(), static_cast<int64_t>(p.k)}
+                                                   : ov::PartialShape{1, ov::Dimension::dynamic(), static_cast<int64_t>(p.k)})
+                                        : (p.is_2d ? ov::PartialShape{1, static_cast<int64_t>(p.k)} : ov::PartialShape{1, 1, static_cast<int64_t>(p.k)});
+    const auto out_dt = p.is_output_f32 ? data_types::f32 : data_types::f16;
+
+    auto weights_mem = engine.allocate_memory(
+        {ov::PartialShape{static_cast<int64_t>(p.n), static_cast<int64_t>(p.k)}, p.is_uint8 ? data_types::u8 : data_types::i8, format::bfyx});
+    auto scale_mem = engine.allocate_memory({ov::PartialShape{static_cast<int64_t>(p.n), 1}, data_types::f16, format::bfyx});
+    auto bias_mem = engine.allocate_memory({ov::PartialShape{1, static_cast<int64_t>(p.n)}, data_types::f16, format::bfyx});
+
+    std::vector<float> weights_f(p.n * p.k);
+    if (p.is_uint8) {
+        auto w_u8 = rg.generate_random_1d<uint8_t>(p.n * p.k, 0, 255);
+        set_values(weights_mem, w_u8);
+        for (size_t i = 0; i < weights_f.size(); ++i)
+            weights_f[i] = static_cast<float>(w_u8[i]);
+    } else {
+        auto w_i8 = rg.generate_random_1d<int8_t>(p.n * p.k, -127, 127);
+        set_values(weights_mem, w_i8);
+        for (size_t i = 0; i < weights_f.size(); ++i)
+            weights_f[i] = static_cast<float>(w_i8[i]);
+    }
+
+    // Resolution 1/1000: the default 1/8 grid holds no value in [0.002, 0.01].
+    auto scales = rg.generate_random_1d<ov::float16>(p.n, 0.002f, 0.01f, 1000);
+    auto biases = rg.generate_random_1d<ov::float16>(p.n, -0.2f, 0.2f);
+    set_values(scale_mem, scales);
+    set_values(bias_mem, biases);
+
+    std::vector<float> zp_f(p.n, 0.0f);
+    topology topo;
+    topo.add(input_layout("input", {in_pshape, data_types::f16, format::bfyx}));
+    topo.add(data("weights", weights_mem));
+    topo.add(data("scale", scale_mem));
+    topo.add(data("bias", bias_mem));
+    if (p.has_zp) {
+        if (p.zp_is_f32) {
+            auto zp_mem = engine.allocate_memory({ov::PartialShape{static_cast<int64_t>(p.n), 1}, data_types::f32, format::bfyx});
+            auto zps = rg.generate_random_1d<float>(p.n, 120.0f, 135.0f);
+            set_values(zp_mem, zps);
+            zp_f = zps;
+            topo.add(data("zp", zp_mem));
+        } else {
+            auto zp_mem = engine.allocate_memory({ov::PartialShape{static_cast<int64_t>(p.n), 1}, data_types::u8, format::bfyx});
+            auto zps = rg.generate_random_1d<uint8_t>(p.n, 120, 135);
+            set_values(zp_mem, zps);
+            for (size_t i = 0; i < p.n; ++i)
+                zp_f[i] = static_cast<float>(zps[i]);
+            topo.add(data("zp", zp_mem));
+        }
+    }
+    topo.add(fully_connected("fc", input_info("input"), "weights", "bias", "scale", p.has_zp ? "zp" : "", out_dt, in_rank, 2));
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_user_property(ov::hint::dynamic_quantization_group_size(0));
+
+    network net(engine, topo, config);
+    if (p.is_dynamic) {
+        // Warm up with batch=4 first to ensure weights stay in os_iyx_osv32 with zero reorder on batch=1.
+        auto prefill_shape = p.is_2d ? ov::PartialShape{4, static_cast<int64_t>(p.k)} : ov::PartialShape{1, 4, static_cast<int64_t>(p.k)};
+        auto pf_mem = engine.allocate_memory({prefill_shape, data_types::f16, format::bfyx});
+        set_values(pf_mem, rg.generate_random_1d<ov::float16>(4 * p.k, -0.5f, 0.5f));
+        net.set_input_data("input", pf_mem);
+        net.execute();
+    }
+
+    auto b1_shape = p.is_2d ? ov::PartialShape{1, static_cast<int64_t>(p.k)} : ov::PartialShape{1, 1, static_cast<int64_t>(p.k)};
+    auto in_mem = engine.allocate_memory({b1_shape, data_types::f16, format::bfyx});
+    auto in_vals = rg.generate_random_1d<ov::float16>(p.k, -0.5f, 0.5f);
+    set_values(in_mem, in_vals);
+    net.set_input_data("input", in_mem);
+    auto outputs = net.execute();
+    if (p.is_dynamic) {
+        net.get_program()->get_compilation_context().wait_all();
+        outputs = net.execute();
+    }
+
+    if (is_non_immad_igpu) {
+        bool saw_gemv = false;
+        for (const auto& k : net.get_primitive("fc")->get_impl()->get_kernels()) {
+            if (k->get_id().find("fully_connected_gpu_gemv") != std::string::npos)
+                saw_gemv = true;
+        }
+        EXPECT_EQ(saw_gemv, p.expect_gemv);
+    }
+
+    auto out_mem = outputs.at("fc").get_memory();
+    auto check_outputs = [&](auto get_got) {
+        for (size_t n = 0; n < p.n; ++n) {
+            double ref = 0.0;
+            for (size_t c = 0; c < p.k; ++c) {
+                ref += static_cast<double>(static_cast<float>(in_vals[c])) * (static_cast<double>(weights_f[n * p.k + c]) - zp_f[n]);
+            }
+            ref = ref * static_cast<double>(static_cast<float>(scales[n])) + static_cast<double>(static_cast<float>(biases[n]));
+            const float got = get_got(n);
+            ASSERT_TRUE(std::isfinite(got)) << "n=" << n;
+            ASSERT_NEAR(got, static_cast<float>(ref), 0.05f) << "n=" << n;
+        }
+    };
+    if (p.is_output_f32) {
+        cldnn::mem_lock<float, mem_lock_type::read> out_lock(out_mem, get_test_stream());
+        check_outputs([&](size_t n) {
+            return out_lock[n];
+        });
+    } else {
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> out_lock(out_mem, get_test_stream());
+        check_outputs([&](size_t n) {
+            return static_cast<float>(out_lock[n]);
+        });
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke,
+                         fully_connected_int8_osv32_gemv,
+                         ::testing::Values(int8_osv32_gemv_params{512, 64, true, true, false, false, false, false, true},
+                                           int8_osv32_gemv_params{512, 64, true, true, true, true, false, true, true},
+                                           int8_osv32_gemv_params{512, 64, false, false, false, false, true, false, true},
+                                           int8_osv32_gemv_params{272, 64, true, true, false, false, false, false, true},
+                                           int8_osv32_gemv_params{512, 3072, false, true, false, false, false, true, true},
+                                           int8_osv32_gemv_params{128, 64, true, true, false, false, false, false, false},
+                                           int8_osv32_gemv_params{512, 48, true, true, false, false, false, false, false}),
+                         fully_connected_int8_osv32_gemv::GetTestCaseName);
+
+TEST(fully_connected_int8_osv32_gemv, internal_node_and_2d_fused_add) {
+    auto& engine = get_test_engine();
+    const bool is_non_immad_igpu = !engine.get_device_info().supports_immad && engine.get_device_info().dev_type != device_type::discrete_gpu;
+    constexpr size_t k = 512;
+    constexpr size_t n = 64;
+
+    tests::random_generator rg(GET_SUITE_NAME);
+    auto w_mem = engine.allocate_memory({ov::PartialShape{static_cast<int64_t>(n), static_cast<int64_t>(k)}, data_types::i8, format::bfyx});
+    auto sc_mem = engine.allocate_memory({ov::PartialShape{static_cast<int64_t>(n), 1}, data_types::f16, format::bfyx});
+    auto res_mem = engine.allocate_memory({ov::PartialShape{1, static_cast<int64_t>(n)}, data_types::f16, format::bfyx});
+
+    auto w_vals = rg.generate_random_1d<int8_t>(n * k, -64, 64);
+    auto scales = rg.generate_random_1d<ov::float16>(n, 0.002f, 0.01f, 1000);
+    auto res_vals = rg.generate_random_1d<ov::float16>(n, -0.5f, 0.5f);
+    set_values(w_mem, w_vals);
+    set_values(sc_mem, scales);
+    set_values(res_mem, res_vals);
+
+    // Non-output 2D FC (K=512 < 1024) with fused residual Add followed by a downstream Reorder:
+    // exercises both can_apply_single_batch_optimization() on internal nodes and 2D bf fused_ops indexing.
+    topology topo;
+    topo.add(input_layout("input", {ov::PartialShape{ov::Dimension::dynamic(), static_cast<int64_t>(k)}, data_types::f16, format::bfyx}));
+    topo.add(data("weights", w_mem));
+    topo.add(data("scale", sc_mem));
+    topo.add(data("residual", res_mem));
+    topo.add(fully_connected("fc", input_info("input"), "weights", "", "scale", "", data_types::f16, 2, 2));
+    topo.add(eltwise("add", {input_info("fc"), input_info("residual")}, eltwise_mode::sum, data_types::f16));
+    topo.add(reorder("out", input_info("add"), format::bfyx, data_types::f32));
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_user_property(ov::hint::dynamic_quantization_group_size(0));
+
+    network net(engine, topo, config);
+    auto in_mem = engine.allocate_memory({ov::PartialShape{1, static_cast<int64_t>(k)}, data_types::f16, format::bfyx});
+    auto in_vals = rg.generate_random_1d<ov::float16>(k, -0.5f, 0.5f);
+    set_values(in_mem, in_vals);
+    net.set_input_data("input", in_mem);
+    auto outputs = net.execute();
+    net.get_program()->get_compilation_context().wait_all();
+    outputs = net.execute();
+
+    if (is_non_immad_igpu) {
+        bool saw_gemv = false;
+        for (const auto& kern : net.get_primitive("fc")->get_impl()->get_kernels()) {
+            if (kern->get_id().find("fully_connected_gpu_gemv") != std::string::npos)
+                saw_gemv = true;
+        }
+        EXPECT_TRUE(saw_gemv);
+    }
+
+    auto out_mem = outputs.at("out").get_memory();
+    cldnn::mem_lock<float, mem_lock_type::read> out_lock(out_mem, get_test_stream());
+    for (size_t o = 0; o < n; ++o) {
+        double ref = 0.0;
+        for (size_t c = 0; c < k; ++c) {
+            ref += static_cast<double>(static_cast<float>(in_vals[c])) * static_cast<double>(w_vals[o * k + c]);
+        }
+        ref = ref * static_cast<double>(static_cast<float>(scales[o])) + static_cast<double>(static_cast<float>(res_vals[o]));
+        ASSERT_NEAR(out_lock[o], static_cast<float>(ref), 0.05f) << "o=" << o;
+    }
+}
+
+TEST(fully_connected_int8_osv32_gemv, fp32_fma_no_fp16_overflow) {
+    auto& engine = get_test_engine();
+    const bool is_non_immad_igpu = !engine.get_device_info().supports_immad && engine.get_device_info().dev_type != device_type::discrete_gpu;
+    if (!is_non_immad_igpu) {
+        GTEST_SKIP() << "Targets non-immad iGPU FP32 GEMV path (bf_tiled on FP16 accumulates in half)";
+    }
+    constexpr size_t k = 512;
+    constexpr size_t n = 64;
+
+    tests::random_generator rg(GET_SUITE_NAME);
+    auto in_mem = engine.allocate_memory({ov::PartialShape{1, 1, static_cast<int64_t>(k)}, data_types::f16, format::bfyx});
+    auto w_mem = engine.allocate_memory({ov::PartialShape{static_cast<int64_t>(n), static_cast<int64_t>(k)}, data_types::u8, format::bfyx});
+    auto sc_mem = engine.allocate_memory({ov::PartialShape{static_cast<int64_t>(n), 1}, data_types::f32, format::bfyx});
+    auto zp_mem = engine.allocate_memory({ov::PartialShape{static_cast<int64_t>(n), 1}, data_types::u8, format::bfyx});
+
+    // |input| in [250, 500] * uint8 weight [200..255] exceeds FP16 max (65504) on every element;
+    // FP32 FMA accumulation must stay finite and match FP64 reference.
+    auto in_vals = rg.generate_random_1d<ov::float16>(k, 250.0f, 500.0f);
+    auto w_vals = rg.generate_random_1d<uint8_t>(n * k, 200, 255);
+    set_values(in_mem, in_vals);
+    set_values(w_mem, w_vals);
+    set_values(sc_mem, std::vector<float>(n, 1e-3f));
+    set_values(zp_mem, std::vector<uint8_t>(n, 0));
+
+    topology topo;
+    topo.add(input_layout("input", in_mem->get_layout()));
+    topo.add(data("weights", w_mem));
+    topo.add(data("scale", sc_mem));
+    topo.add(data("zp", zp_mem));
+    topo.add(fully_connected("fc", input_info("input"), "weights", "", "scale", "zp", data_types::f32, 3, 2));
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_user_property(ov::hint::dynamic_quantization_group_size(0));
+
+    network net(engine, topo, config);
+    net.set_input_data("input", in_mem);
+    auto out_mem = net.execute().at("fc").get_memory();
+
+    bool saw_gemv = false;
+    for (const auto& kern : net.get_primitive("fc")->get_impl()->get_kernels()) {
+        if (kern->get_id().find("fully_connected_gpu_gemv") != std::string::npos)
+            saw_gemv = true;
+    }
+    EXPECT_TRUE(saw_gemv);
+
+    cldnn::mem_lock<float, mem_lock_type::read> out_lock(out_mem, get_test_stream());
+    for (size_t o = 0; o < n; ++o) {
+        double ref = 0.0;
+        for (size_t c = 0; c < k; ++c) {
+            ref += static_cast<double>(static_cast<float>(in_vals[c])) * static_cast<double>(w_vals[o * k + c]);
+        }
+        ref *= 1e-3;
+        ASSERT_TRUE(std::isfinite(out_lock[o])) << "o=" << o;
+        ASSERT_NEAR(out_lock[o], static_cast<float>(ref), 1.0f) << "o=" << o;
+    }
+}
+
+TEST(fully_connected_int8_osv32_gemv, per_tensor_scalar_zp_groupwise_fallback_and_outlier_zp) {
+    auto& engine = get_test_engine();
+    const bool is_non_immad_igpu = !engine.get_device_info().supports_immad && engine.get_device_info().dev_type != device_type::discrete_gpu;
+    tests::random_generator rg(GET_SUITE_NAME);
+
+    // 1. Per-tensor scale ([1, 1]) + both scalar ZP (DECOMPRESSION_ZP_SCALAR) and 1-element tensor ZP (zps[0]) on B=1
+    for (bool use_scalar_zp : {true, false}) {
+        constexpr size_t k = 512;
+        constexpr size_t n = 64;
+        auto in_mem = engine.allocate_memory({ov::PartialShape{1, static_cast<int64_t>(k)}, data_types::f16, format::bfyx});
+        auto w_mem = engine.allocate_memory({ov::PartialShape{static_cast<int64_t>(n), static_cast<int64_t>(k)}, data_types::u8, format::bfyx});
+        auto sc_mem = engine.allocate_memory({ov::PartialShape{1, 1}, data_types::f16, format::bfyx});
+        auto zp_mem = engine.allocate_memory({ov::PartialShape{1, 1}, data_types::u8, format::bfyx});
+
+        auto in_vals = rg.generate_random_1d<ov::float16>(k, -0.5f, 0.5f);
+        auto w_vals = rg.generate_random_1d<uint8_t>(n * k, 0, 255);
+        const ov::float16 sc_val(0.005f);
+        set_values(in_mem, in_vals);
+        set_values(w_mem, w_vals);
+        set_values<ov::float16>(sc_mem, {sc_val});
+        set_values<uint8_t>(zp_mem, {128});
+
+        // Match plugin/ops/fully_connected.cpp:60: non-immad scalar ZP omits the ZP tensor input, while immad (oneDNN) requires it
+        const std::string zp_input = (!use_scalar_zp || engine.get_device_info().supports_immad) ? "zp" : "";
+        auto fc_prim = fully_connected("fc", input_info("input"), "weights", "", "scale", zp_input, data_types::f16, 2, 2);
+        if (use_scalar_zp) {
+            fc_prim.decompression_zero_point_scalar = 128.0f;
+        }
+        topology topo(input_layout("input", in_mem->get_layout()), data("weights", w_mem), data("scale", sc_mem), fc_prim);
+        if (!zp_input.empty()) {
+            topo.add(data("zp", zp_mem));
+        }
+
+        auto config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        config.set_property(ov::intel_gpu::optimize_data(true));
+        config.set_user_property(ov::hint::dynamic_quantization_group_size(0));
+
+        network net(engine, topo, config);
+        net.set_input_data("input", in_mem);
+        auto out_mem = net.execute().at("fc").get_memory();
+
+        if (is_non_immad_igpu) {
+            bool saw_gemv = false;
+            for (const auto& kern : net.get_primitive("fc")->get_impl()->get_kernels()) {
+                if (kern->get_id().find("fully_connected_gpu_gemv") != std::string::npos)
+                    saw_gemv = true;
+            }
+            EXPECT_TRUE(saw_gemv);
+        }
+
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> out_lock(out_mem, get_test_stream());
+        for (size_t o = 0; o < n; ++o) {
+            double ref = 0.0;
+            for (size_t c = 0; c < k; ++c) {
+                ref += static_cast<double>(static_cast<float>(in_vals[c])) * (static_cast<double>(w_vals[o * k + c]) - 128.0);
+            }
+            ref *= static_cast<double>(static_cast<float>(sc_val));
+            ASSERT_NEAR(static_cast<float>(out_lock[o]), static_cast<float>(ref), 0.05f) << "o=" << o;
+        }
+    }
+
+    // 2. Group-wise INT8 ([N, K/128]) must reject GEMV and execute cleanly via bf_tiled fallback
+    {
+        constexpr size_t k = 512;
+        constexpr size_t n = 64;
+        constexpr size_t gs = 128;
+        constexpr size_t g_num = k / gs;
+        auto in_mem = engine.allocate_memory({ov::PartialShape{1, static_cast<int64_t>(k)}, data_types::f16, format::bfyx});
+        auto w_mem = engine.allocate_memory({ov::PartialShape{static_cast<int64_t>(n), static_cast<int64_t>(k)}, data_types::i8, format::bfyx});
+        auto sc_mem = engine.allocate_memory({ov::PartialShape{static_cast<int64_t>(n), static_cast<int64_t>(g_num)}, data_types::f16, format::bfyx});
+
+        auto in_vals = rg.generate_random_1d<ov::float16>(k, -0.5f, 0.5f);
+        auto w_vals = rg.generate_random_1d<int8_t>(n * k, -64, 64);
+        auto sc_vals = rg.generate_random_1d<ov::float16>(n * g_num, 0.002f, 0.01f, 1000);
+        set_values(in_mem, in_vals);
+        set_values(w_mem, w_vals);
+        set_values(sc_mem, sc_vals);
+
+        topology topo(input_layout("input", {ov::PartialShape{ov::Dimension::dynamic(), static_cast<int64_t>(k)}, data_types::f16, format::bfyx}),
+                      data("weights", w_mem),
+                      data("scale", sc_mem),
+                      fully_connected("fc", input_info("input"), "weights", "", "scale", "", data_types::f16, 2, 2));
+
+        auto config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        config.set_property(ov::intel_gpu::optimize_data(true));
+        config.set_user_property(ov::hint::dynamic_quantization_group_size(0));
+
+        network net(engine, topo, config);
+        net.set_input_data("input", in_mem);
+        auto out_mem = net.execute().at("fc").get_memory();
+        net.get_program()->get_compilation_context().wait_all();
+        out_mem = net.execute().at("fc").get_memory();
+
+        for (const auto& kern : net.get_primitive("fc")->get_impl()->get_kernels()) {
+            EXPECT_EQ(kern->get_id().find("fully_connected_gpu_gemv"), std::string::npos);
+        }
+
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> out_lock(out_mem, get_test_stream());
+        for (size_t o = 0; o < n; ++o) {
+            double ref = 0.0;
+            for (size_t g = 0; g < g_num; ++g) {
+                double g_sum = 0.0;
+                for (size_t c = 0; c < gs; ++c) {
+                    g_sum += static_cast<double>(static_cast<float>(in_vals[g * gs + c])) * static_cast<double>(w_vals[o * k + g * gs + c]);
+                }
+                ref += g_sum * static_cast<double>(static_cast<float>(sc_vals[o * g_num + g]));
+            }
+            ASSERT_NEAR(static_cast<float>(out_lock[o]), static_cast<float>(ref), 0.05f) << "o=" << o;
+        }
+    }
+
+    // 3. Outlier activations (|a| ~ 1e3) at K=3072 with asymmetric u8 ZP=128: check cancellation precision vs FP64 and bf_tiled
+    {
+        constexpr size_t k = 3072;
+        constexpr size_t n = 64;
+        auto in_mem = engine.allocate_memory({ov::PartialShape{1, static_cast<int64_t>(k)}, data_types::f16, format::bfyx});
+        auto w_mem = engine.allocate_memory({ov::PartialShape{static_cast<int64_t>(n), static_cast<int64_t>(k)}, data_types::u8, format::bfyx});
+        auto sc_mem = engine.allocate_memory({ov::PartialShape{static_cast<int64_t>(n), 1}, data_types::f16, format::bfyx});
+        auto zp_mem = engine.allocate_memory({ov::PartialShape{static_cast<int64_t>(n), 1}, data_types::u8, format::bfyx});
+
+        auto in_vals = rg.generate_random_1d<ov::float16>(k, -2.0f, 2.0f);
+        for (size_t c = 0; c < k; c += 32) {
+            in_vals[c] = ov::float16((c % 64 == 0) ? 1024.0f : -960.0f);
+        }
+        auto w_vals = rg.generate_random_1d<uint8_t>(n * k, 120, 136);
+        std::vector<ov::float16> sc_vals(n, ov::float16(1e-3f));
+        std::vector<uint8_t> zp_vals(n, 128);
+        set_values(in_mem, in_vals);
+        set_values(w_mem, w_vals);
+        set_values(sc_mem, sc_vals);
+        set_values(zp_mem, zp_vals);
+
+        auto make_topo = [&]() {
+            return topology(input_layout("input", in_mem->get_layout()),
+                            data("weights", w_mem),
+                            data("scale", sc_mem),
+                            data("zp", zp_mem),
+                            fully_connected("fc", input_info("input"), "weights", "", "scale", "zp", data_types::f16, 2, 2));
+        };
+        auto config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        config.set_property(ov::intel_gpu::optimize_data(true));
+        config.set_user_property(ov::hint::dynamic_quantization_group_size(0));
+
+        network net(engine, make_topo(), config);
+        net.set_input_data("input", in_mem);
+        auto out_mem = net.execute().at("fc").get_memory();
+
+        if (is_non_immad_igpu) {
+            bool saw_gemv = false;
+            for (const auto& kern : net.get_primitive("fc")->get_impl()->get_kernels()) {
+                if (kern->get_id().find("fully_connected_gpu_gemv") != std::string::npos)
+                    saw_gemv = true;
+            }
+            EXPECT_TRUE(saw_gemv);
+        }
+
+        auto ref_config = config;
+        ref_config.set_property(
+            ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"fc", {format::bfyx, "fully_connected_gpu_bf_tiled", impl_types::ocl}}}));
+        network tiled_net(engine, make_topo(), ref_config);
+        tiled_net.set_input_data("input", in_mem);
+        auto tiled_mem = tiled_net.execute().at("fc").get_memory();
+
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> out_lock(out_mem, get_test_stream());
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> tiled_lock(tiled_mem, get_test_stream());
+        for (size_t o = 0; o < n; ++o) {
+            double ref = 0.0;
+            for (size_t c = 0; c < k; ++c) {
+                ref += static_cast<double>(static_cast<float>(in_vals[c])) * (static_cast<double>(w_vals[o * k + c]) - 128.0);
+            }
+            ref *= static_cast<double>(static_cast<float>(sc_vals[o]));
+            // At |ref| in [512, 1024), 1 FP16 ULP is 0.5; on non-immad iGPU, FP32 GEMV stays within 1 FP16 ULP of FP64
+            // (whereas on dGPU where bf_tiled runs in half, only the relative gemv_err <= tiled_err + 1 ULP bound applies).
+            const float ref_f16 = static_cast<float>(ov::float16(static_cast<float>(ref)));
+            const float gemv_err = std::abs(static_cast<float>(out_lock[o]) - static_cast<float>(ref));
+            const float tiled_err = std::abs(static_cast<float>(tiled_lock[o]) - static_cast<float>(ref));
+            if (is_non_immad_igpu) {
+                ASSERT_NEAR(static_cast<float>(out_lock[o]), ref_f16, 0.5f) << "o=" << o << " ref=" << ref;
+            }
+            ASSERT_LE(gemv_err, tiled_err + 0.5f) << "o=" << o << " gemv_err=" << gemv_err << " tiled_err=" << tiled_err;
+        }
+    }
+
+    // 4. INT4 (i4) 2D [1, N] per-channel fused Add (verifies 2D bf idx_order {"0", n_idx, "0", "0"} on existing INT4 GEMV)
+    {
+        constexpr size_t k = 256;
+        constexpr size_t n = 64;
+        constexpr size_t gs = 128;
+        auto in_mem = engine.allocate_memory({ov::PartialShape{1, static_cast<int64_t>(k)}, data_types::f16, format::bfyx});
+        auto w_mem = engine.allocate_memory({ov::PartialShape{static_cast<int64_t>(n), static_cast<int64_t>(k)}, data_types::i4, format::bfyx});
+        auto sc_mem = engine.allocate_memory({ov::PartialShape{static_cast<int64_t>(n), static_cast<int64_t>(k / gs)}, data_types::f16, format::bfyx});
+        auto res_mem = engine.allocate_memory({ov::PartialShape{1, static_cast<int64_t>(n)}, data_types::f16, format::bfyx});
+
+        set_values(in_mem, rg.generate_random_1d<ov::float16>(k, -0.5f, 0.5f));
+        set_values(w_mem, rg.generate_random_1d<uint8_t>(n * k / 2, 0, 15));
+        set_values(sc_mem, rg.generate_random_1d<ov::float16>(n * (k / gs), 0.01f, 0.05f, 1000));
+        // Distinct ramp across N so reading channel 0 instead of channel o would immediately fail!
+        std::vector<ov::float16> res_vals(n);
+        for (size_t o = 0; o < n; ++o) {
+            res_vals[o] = ov::float16(static_cast<float>(o) * 0.25f - 4.0f);
+        }
+        set_values(res_mem, res_vals);
+
+        auto make_topo = [&]() {
+            return topology(input_layout("input", in_mem->get_layout()),
+                            data("weights", w_mem),
+                            data("scale", sc_mem),
+                            data("residual", res_mem),
+                            fully_connected("fc", input_info("input"), "weights", "", "scale", "", data_types::f16, 2, 2),
+                            eltwise("add", {input_info("fc"), input_info("residual")}, eltwise_mode::sum, data_types::f16),
+                            reorder("out", input_info("add"), format::bfyx, data_types::f32));
+        };
+        auto make_cfg = [&](const std::string& forced_kernel) {
+            auto cfg = get_test_default_config(engine);
+            cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+            cfg.set_property(ov::intel_gpu::optimize_data(true));
+            cfg.set_user_property(ov::hint::dynamic_quantization_group_size(0));
+            cfg.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"fc", {format::bfyx, forced_kernel, impl_types::ocl}}}));
+            return cfg;
+        };
+
+        network gemv_net(engine, make_topo(), make_cfg("fully_connected_gpu_gemv"));
+        gemv_net.set_input_data("input", in_mem);
+        auto gemv_out = gemv_net.execute().at("out").get_memory();
+
+        network ref_net(engine, make_topo(), make_cfg("fully_connected_gpu_bfyx_ref"));
+        ref_net.set_input_data("input", in_mem);
+        auto ref_out = ref_net.execute().at("out").get_memory();
+
+        cldnn::mem_lock<float, mem_lock_type::read> got_lock(gemv_out, get_test_stream());
+        cldnn::mem_lock<float, mem_lock_type::read> ref_lock(ref_out, get_test_stream());
+        for (size_t o = 0; o < n; ++o) {
+            ASSERT_NEAR(got_lock[o], ref_lock[o], 0.05f) << "o=" << o;
+        }
+    }
+}
+}  // namespace
+
 // fully_connected_gpu_gemv has no tail handling for a partial OFM tile (GWS[0] = OFM / ofm_per_work_item, LWS[0] = 16).
 // It must be rejected at Validate for an unaligned OFM, also for the shape-agnostic impl built with a dynamic batch.
 TEST_F(fully_connected_gpu_tests, gemv_rejects_unaligned_ofm_with_dynamic_batch) {
