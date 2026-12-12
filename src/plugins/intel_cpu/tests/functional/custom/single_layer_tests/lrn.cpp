@@ -2,10 +2,17 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include <algorithm>
+#include <array>
+#include <cmath>
+
 #include "common_test_utils/ov_tensor_utils.hpp"
 #include "shared_test_classes/base/ov_subgraph.hpp"
 #include "utils/cpu_test_utils.hpp"
 #include "openvino/op/lrn.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/runtime/core.hpp"
+#include "openvino/runtime/properties.hpp"
 
 using namespace CPUTestUtils;
 
@@ -57,6 +64,39 @@ protected:
 TEST_P(LRNLayerCPUTest, CompareWithRefs) {
     run();
     CheckPluginRelatedResults(compiledModel, "LRN");
+}
+
+TEST(LRNLayerCPURegression, PreservesDistinctFractionalBiases) {
+    const ov::Shape shape{1, 3, 1, 1};
+    const auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
+    const auto axes = ov::op::v0::Constant::create(ov::element::i64, {1}, {1});
+    constexpr std::array<double, 3> biases{0.25, 0.75, 1.0};
+    constexpr double alpha = 0.01;
+    constexpr double beta = 0.5;
+    constexpr size_t window = 3;
+    ov::OutputVector outputs;
+    for (const auto value : biases) {
+        outputs.push_back(std::make_shared<ov::op::v0::LRN>(input, axes, alpha, beta, value, window));
+    }
+    const auto model = std::make_shared<ov::Model>(outputs, ov::ParameterVector{input});
+    const auto compiled = ov::Core().compile_model(model,
+                                                  ov::test::utils::DEVICE_CPU,
+                                                  ov::hint::inference_precision(ov::element::f32));
+    auto request = compiled.create_infer_request();
+    constexpr std::array<float, 3> values{1.0F, 1.0F, 1.0F};
+    auto input_tensor = request.get_input_tensor();
+    std::copy(values.begin(), values.end(), input_tensor.data<float>());
+    request.infer();
+
+    for (size_t output_index = 0; output_index < biases.size(); ++output_index) {
+        const auto result = request.get_output_tensor(output_index);
+        const auto* data = result.data<const float>();
+        for (size_t channel = 0; channel < values.size(); ++channel) {
+            const auto window_sum = channel == 1 ? 3.0 : 2.0;
+            const auto expected = values[channel] / std::pow(biases[output_index] + alpha * window_sum / window, beta);
+            EXPECT_NEAR(data[channel], expected, 1e-5) << "bias=" << biases[output_index] << ", channel=" << channel;
+        }
+    }
 }
 
 const std::vector<ElementType> inputPrecisions = {
