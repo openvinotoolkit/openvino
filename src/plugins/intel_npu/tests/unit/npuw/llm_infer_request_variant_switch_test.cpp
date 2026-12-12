@@ -455,6 +455,99 @@ TEST_F(LLMInferRequestVariantSwitchTest, ContinuousKvSwitchMigratesStoredTokensT
     check_continuous_switch_migration({}, /*expect_aux=*/false);
 }
 
+// Regression: the lazy switch must trigger when num_stored_tokens + the next step's write count
+// crosses the active variant's capacity, even while num_stored_tokens alone is still below it (e.g.
+// Eagle3 validation writing several candidates at once). Checking only num_stored_tokens let such a
+// step run past the end of the active variant and fail with "KV slice ... out of range".
+TEST_F(LLMInferRequestVariantSwitchTest, InferGenerateSwitchesVariantForMultiTokenStepCrossingCapacity) {
+    VariantSwitchFactory factory;
+    auto compiled = create_compiled_model({{"NPUW_LLM_MAX_GENERATION_TOKEN_LEN", "8"}}, factory);
+    ASSERT_NE(compiled, nullptr);
+    ASSERT_EQ(LLMVariantSwitchTestAccess::generate_variant_count(compiled), 2u);
+
+    ov::npuw::LLMInferRequest req(compiled);
+    LLMVariantSwitchTestAccess::select_smallest_generate_variant(req);
+
+    const uint32_t max_generation_len = LLMVariantSwitchTestAccess::max_generation_token_len(compiled);
+    ASSERT_EQ(max_generation_len, 8u);
+    const uint32_t capacity = LLMVariantSwitchTestAccess::current_variant_capacity(req);
+    ASSERT_GT(capacity, max_generation_len);
+
+    // num_stored_tokens alone stays below capacity (an old, per-token-only trigger would not
+    // switch here), but writing the full next-step window pushes past it.
+    const uint32_t stored_tokens = capacity - (max_generation_len / 2u);
+    ASSERT_LT(stored_tokens, capacity);
+    LLMVariantSwitchTestAccess::set_num_stored_tokens(compiled, stored_tokens);
+
+    auto input_ids = ov::make_tensor(ov::element::i64, ov::Shape{1, max_generation_len});
+    std::fill_n(input_ids->data<int64_t>(), max_generation_len, int64_t{1});
+    auto position_ids = ov::make_tensor(ov::element::i64, ov::Shape{1, max_generation_len});
+    for (uint32_t i = 0; i < max_generation_len; ++i) {
+        position_ids->data<int64_t>()[i] = static_cast<int64_t>(stored_tokens + i);
+    }
+    auto attention_mask = ov::make_tensor(ov::element::i64, ov::Shape{1, 64});
+    std::fill_n(attention_mask->data<int64_t>(), std::min<uint32_t>(stored_tokens, 64u), int64_t{1});
+
+    ASSERT_EQ(LLMVariantSwitchTestAccess::current_variant_index(req), 0u);
+    EXPECT_NO_THROW(LLMVariantSwitchTestAccess::generate(req, input_ids, attention_mask, position_ids));
+    EXPECT_EQ(LLMVariantSwitchTestAccess::current_variant_index(req), 1u);
+}
+
+// Regression: once even the largest variant cannot hold the next step, infer_generate() must fail
+// loudly (so the caller can stop generation gracefully) rather than silently write past the cache.
+TEST_F(LLMInferRequestVariantSwitchTest, InferGenerateThrowsWhenLargestVariantCannotFitNextStep) {
+    VariantSwitchFactory factory;
+    auto compiled = create_compiled_model({{"NPUW_LLM_MAX_GENERATION_TOKEN_LEN", "8"}}, factory);
+    ASSERT_NE(compiled, nullptr);
+    ASSERT_EQ(LLMVariantSwitchTestAccess::generate_variant_count(compiled), 2u);
+
+    ov::npuw::LLMInferRequest req(compiled);
+    LLMVariantSwitchTestAccess::set_current_variant_index(req, LLMVariantSwitchTestAccess::generate_variant_count(compiled) - 1u);
+
+    const uint32_t max_generation_len = LLMVariantSwitchTestAccess::max_generation_token_len(compiled);
+    const uint32_t capacity = LLMVariantSwitchTestAccess::current_variant_capacity(req);
+    // Exceed the largest variant's capacity by the full step width; no larger variant exists to switch to.
+    LLMVariantSwitchTestAccess::set_num_stored_tokens(compiled, capacity);
+
+    auto input_ids = ov::make_tensor(ov::element::i64, ov::Shape{1, max_generation_len});
+    std::fill_n(input_ids->data<int64_t>(), max_generation_len, int64_t{1});
+    auto position_ids = ov::make_tensor(ov::element::i64, ov::Shape{1, max_generation_len});
+    for (uint32_t i = 0; i < max_generation_len; ++i) {
+        position_ids->data<int64_t>()[i] = static_cast<int64_t>(capacity + i);
+    }
+    auto attention_mask = ov::make_tensor(ov::element::i64, ov::Shape{1, 64});
+    std::fill_n(attention_mask->data<int64_t>(), std::min<uint32_t>(capacity, 64u), int64_t{1});
+
+    EXPECT_THROW(LLMVariantSwitchTestAccess::generate(req, input_ids, attention_mask, position_ids), ov::Exception);
+}
+
+// Regression for the NPUW_LLM_MAX_GENERATION_TOKEN_LEN compiled-model getter: callers now derive KV
+// capacity from this value, so it must report the effective (aligned) reservation NPUW actually
+// keeps free, both right after compilation and after a blob import, not the raw configured value.
+TEST_F(LLMInferRequestVariantSwitchTest, MaxGenerationTokenLenReportsAlignedValueBeforeAndAfterImport) {
+    VariantSwitchFactory factory;
+    auto compiled = create_compiled_model({{"NPUW_LLM_MAX_GENERATION_TOKEN_LEN", "5"}}, factory);
+    ASSERT_NE(compiled, nullptr);
+    EXPECT_EQ(LLMVariantSwitchTestAccess::max_generation_token_len(compiled), 8u)
+        << "Unaligned configured value 5 must be rounded up to a multiple of 8";
+
+    const auto variant_count = static_cast<uint32_t>(LLMVariantSwitchTestAccess::generate_variant_count(compiled));
+    const std::string blob = LLMVariantSwitchTestAccess::serialize_meta_with_variant_count(compiled, variant_count);
+    std::istringstream in(blob);
+    auto imported = LLMVariantSwitchTestAccess::deserialize(in, m_plugin);
+    ASSERT_NE(imported, nullptr);
+    EXPECT_EQ(LLMVariantSwitchTestAccess::max_generation_token_len(imported), 8u)
+        << "Import must preserve the aligned reservation, not re-derive it from a raw config value";
+}
+
+TEST_F(LLMInferRequestVariantSwitchTest, MaxGenerationTokenLenStaysUnalignedForSingleToken) {
+    VariantSwitchFactory factory;
+    auto compiled = create_compiled_model({{"NPUW_LLM_MAX_GENERATION_TOKEN_LEN", "1"}}, factory);
+    ASSERT_NE(compiled, nullptr);
+    EXPECT_EQ(LLMVariantSwitchTestAccess::max_generation_token_len(compiled), 1u)
+        << "Single-token generation window must not be rounded up to 8";
+}
+
 // Same migration path, but for an i8-quantized KV cache: on_generate_variant_switch() must also
 // migrate the quantized aux (scale/zero-point) past tensors to the larger variant.
 TEST_F(LLMInferRequestVariantSwitchTest, ContinuousKvSwitchMigratesQuantizedAuxTensors) {
