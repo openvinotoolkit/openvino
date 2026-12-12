@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -45,6 +47,17 @@ public:
     // any later IPF/DTT OnEpoGearChanged notifications. std::nullopt means the mode is unknown.
     // Lazy-initializes DTT version/gear queries and event registration on first call.
     std::optional<bool> is_low_power_mode();
+
+    using ChangeCallback = std::function<void()>;
+    using ObserverId = uint64_t;
+
+    // Subscribes to platform change notifications (EPO gear changes). Callbacks run on the IPF event
+    // thread and must return quickly. @return an id for remove_change_observer(), or 0 when there is no
+    // telemetry backend to notify about (never unsubscribed in that case).
+    ObserverId add_change_observer(ChangeCallback callback);
+
+    // Removes a subscription; after it returns no callback of that id runs anymore.
+    void remove_change_observer(ObserverId id);
 
 private:
 #ifdef OV_AUTO_ENABLE_IPF

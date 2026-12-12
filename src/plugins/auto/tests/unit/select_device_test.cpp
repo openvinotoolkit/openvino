@@ -201,8 +201,10 @@ public:
                                   const std::string& netPrecision,
                                   unsigned int priority,
                                   const ov::auto_plugin::DeviceSelectionPolicy& selection_policy,
-                                  const std::optional<DeviceInformation>& low_power_device) {
-                return plugin->Plugin::select_device(metaDevices, netPrecision, priority, selection_policy, low_power_device);
+                                  const std::optional<DeviceInformation>& low_power_device,
+                                  bool* all_above_threshold) {
+                return plugin->Plugin::select_device(metaDevices, netPrecision, priority, selection_policy,
+                                                     low_power_device, all_above_threshold);
             });
         ON_CALL(*plugin, get_valid_device)
             .WillByDefault([this](const std::vector<DeviceInformation>& metaDevices, const std::string& netPrecision) {
@@ -214,7 +216,7 @@ public:
 TEST_P(SelectDeviceTest, SelectDevice) {
     const auto& [netPrecision, devices, expect, throwExcept, enabledevice_priority, reverse] = this->GetParam();
 
-    EXPECT_CALL(*plugin, select_device(_, _, _, _, _)).Times(1);
+    EXPECT_CALL(*plugin, select_device(_, _, _, _, _, _)).Times(1);
     if (devices.size() >= 1) {
         EXPECT_CALL(*core, get_property(_, _, _)).Times(AtLeast(static_cast<int>(devices.size()) - 1));
     } else {
@@ -222,9 +224,9 @@ TEST_P(SelectDeviceTest, SelectDevice) {
     }
 
     if (throwExcept) {
-        ASSERT_THROW(plugin->select_device(devices, netPrecision, 0, {}, {}), ov::Exception);
+        ASSERT_THROW(plugin->select_device(devices, netPrecision, 0, {}, {}, nullptr), ov::Exception);
     } else {
-        auto result = plugin->select_device(devices, netPrecision, 0, {}, {});
+        auto result = plugin->select_device(devices, netPrecision, 0, {}, {}, nullptr);
         compare(result, expect);
     }
 }
@@ -329,7 +331,7 @@ protected:
 TEST_P(SelectDeviceWithUtilizationTest, selectDeviceWithUtilization) {
     // get Parameter
     std::string netPrecision = "FP32";
-    auto result = plugin->select_device(devices, netPrecision, 0, {threshold, {}}, {});
+    auto result = plugin->select_device(devices, netPrecision, 0, {threshold, {}}, {}, nullptr);
     compare(result, selectedDeviceInfo);
     // m_priority_map is process-wide static state; clean up to avoid leaking into other suites.
     plugin->unregister_priority(0, result.unique_name);
@@ -547,7 +549,7 @@ protected:
 
 TEST_P(SelectDeviceWithPerfCurveTableTest, selectDeviceWithPerfCurveTable) {
     std::string netPrecision = "FP32";
-    auto result = plugin->select_device(devices, netPrecision, 0, {{}, perfCurveTable}, {});
+    auto result = plugin->select_device(devices, netPrecision, 0, {{}, perfCurveTable}, {}, nullptr);
     compare(result, selectedDeviceInfo);
     // m_priority_map is process-wide static state; clean up to avoid leaking into other suites.
     plugin->unregister_priority(0, result.unique_name);
@@ -664,7 +666,7 @@ TEST_F(SelectDeviceThresholdBeforePerfCurveTableTest, thresholdFiltersCandidates
     ov::intel_auto::PerfCurveTable perfCurveTable = {{"CPU", {{0, 0.f}, {100, 0.f}}},
                                                                         {"NPU", {{0, 100.f}, {100, 100.f}}}};
 
-    auto result = plugin->select_device(devices, netPrecision, 0, {thresholds, perfCurveTable}, {});
+    auto result = plugin->select_device(devices, netPrecision, 0, {thresholds, perfCurveTable}, {}, nullptr);
     EXPECT_EQ(result.unique_name, "NPU_01");
     // m_priority_map is process-wide static state; clean up to avoid leaking into other suites.
     plugin->unregister_priority(0, result.unique_name);
@@ -678,7 +680,7 @@ TEST_F(SelectDeviceThresholdBeforePerfCurveTableTest, thresholdResultIsKeptWhenP
     // perf_curve_table covers only iGPU, so remaining candidates are selected by priority.
     ov::intel_auto::PerfCurveTable perfCurveTable = {{"iGPU", {{0, 0.f}, {100, 100.f}}}};
 
-    auto result = plugin->select_device(devices, netPrecision, 0, {thresholds, perfCurveTable}, {});
+    auto result = plugin->select_device(devices, netPrecision, 0, {thresholds, perfCurveTable}, {}, nullptr);
     EXPECT_EQ(result.unique_name, "NPU_01");
     plugin->unregister_priority(0, result.unique_name);
 }
@@ -690,7 +692,7 @@ TEST_F(SelectDeviceThresholdBeforePerfCurveTableTest, leastLoadedDeviceIsSelecte
     deviceUtilization = {{"CPU", 90.f}, {"NPU", 40.f}};
 
     // Both exceed their thresholds; NPU is less loaded although CPU has the higher priority.
-    auto result = plugin->select_device(devices, netPrecision, 0, {thresholds, {}}, {});
+    auto result = plugin->select_device(devices, netPrecision, 0, {thresholds, {}}, {}, nullptr);
     EXPECT_EQ(result.unique_name, "NPU_01");
     plugin->unregister_priority(0, result.unique_name);
 }
@@ -702,8 +704,21 @@ TEST_F(SelectDeviceThresholdBeforePerfCurveTableTest, priorityOrderBreaksTieWhen
     std::unordered_map<std::string, unsigned> thresholds = {{"CPU", 20}, {"NPU", 20}};
     deviceUtilization = {{"CPU", 50.f}, {"NPU", 50.f}};
 
-    auto result = plugin->select_device(devices, netPrecision, 0, {thresholds, {}}, {});
+    auto result = plugin->select_device(devices, netPrecision, 0, {thresholds, {}}, {}, nullptr);
     EXPECT_EQ(result.unique_name, "CPU_01");
+    plugin->unregister_priority(0, result.unique_name);
+}
+
+TEST_F(SelectDeviceThresholdBeforePerfCurveTableTest, gpuThenNpuThenCpuPriorityWhenAllExceedWithEqualUtilization) {
+    std::string netPrecision = "FP32";
+    std::vector<DeviceInformation> devices = {{"GPU", {}, -1, "01", "GPU_01", 1},
+                                              {"NPU", {}, -1, "01", "NPU_01", 2},
+                                              {"CPU", {}, -1, "01", "CPU_01", 3}};
+    std::unordered_map<std::string, unsigned> thresholds = {{"GPU", 20}, {"NPU", 20}, {"CPU", 20}};
+    deviceUtilization = {{"GPU", 50.f}, {"NPU", 50.f}, {"CPU", 50.f}};
+
+    auto result = plugin->select_device(devices, netPrecision, 0, {thresholds, {}}, {}, nullptr);
+    EXPECT_EQ(result.unique_name, "GPU_01");
     plugin->unregister_priority(0, result.unique_name);
 }
 
@@ -847,7 +862,7 @@ protected:
 
 TEST_F(SelectDeviceWithLowPowerDevicePrecedenceTest, lowPowerDeviceOverridesThreshold) {
     EXPECT_CALL(*plugin, get_low_power_mode()).WillOnce(Return(true));
-    auto result = plugin->select_device(devices, netPrecision, 0, {thresholds, {}}, devices[1]);
+    auto result = plugin->select_device(devices, netPrecision, 0, {thresholds, {}}, devices[1], nullptr);
     selectedUniqueName = result.unique_name;
     EXPECT_EQ(result.unique_name, "NPU_01");
 }
@@ -857,7 +872,7 @@ TEST_F(SelectDeviceWithLowPowerDevicePrecedenceTest, lowPowerDeviceSelectedEvenW
     std::vector<DeviceInformation> devicesWithoutNpu = {{"CPU", {}, -1, "01", "CPU_01", 0}};
     DeviceInformation npu{"NPU", {}, -1, "01", "NPU_01", 0};
     EXPECT_CALL(*plugin, get_low_power_mode()).WillOnce(Return(true));
-    auto result = plugin->select_device(devicesWithoutNpu, netPrecision, 0, {thresholds, {}}, npu);
+    auto result = plugin->select_device(devicesWithoutNpu, netPrecision, 0, {thresholds, {}}, npu, nullptr);
     selectedUniqueName = result.unique_name;
     EXPECT_EQ(result.unique_name, "NPU_01");
 }
@@ -867,7 +882,7 @@ TEST_F(SelectDeviceWithLowPowerDevicePrecedenceTest, lowPowerDeviceSelectedWhenP
     // a higher priority model holds the only candidate
     plugin->register_priority(0, "CPU_01");
     EXPECT_CALL(*plugin, get_low_power_mode()).WillOnce(Return(true));
-    auto result = plugin->select_device(cpuOnly, netPrecision, 2, {thresholds, {}}, devices[1]);
+    auto result = plugin->select_device(cpuOnly, netPrecision, 2, {thresholds, {}}, devices[1], nullptr);
     EXPECT_EQ(result.unique_name, "NPU_01");
     plugin->unregister_priority(2, result.unique_name);
     plugin->unregister_priority(0, "CPU_01");
@@ -875,7 +890,7 @@ TEST_F(SelectDeviceWithLowPowerDevicePrecedenceTest, lowPowerDeviceSelectedWhenP
 
 TEST_F(SelectDeviceWithLowPowerDevicePrecedenceTest, fallsBackToThresholdWhenNotInLowPowerMode) {
     EXPECT_CALL(*plugin, get_low_power_mode()).WillOnce(Return(false));
-    auto result = plugin->select_device(devices, netPrecision, 0, {thresholds, {}}, devices[1]);
+    auto result = plugin->select_device(devices, netPrecision, 0, {thresholds, {}}, devices[1], nullptr);
     selectedUniqueName = result.unique_name;
     // threshold logic excludes the over-utilized NPU once low_power_device is not applicable.
     EXPECT_EQ(result.unique_name, "CPU_01");
@@ -883,7 +898,7 @@ TEST_F(SelectDeviceWithLowPowerDevicePrecedenceTest, fallsBackToThresholdWhenNot
 
 TEST_F(SelectDeviceWithLowPowerDevicePrecedenceTest, unknownLowPowerModeTreatedAsNotLowPower) {
     EXPECT_CALL(*plugin, get_low_power_mode()).WillOnce(Return(std::nullopt));
-    auto result = plugin->select_device(devices, netPrecision, 0, {thresholds, {}}, devices[1]);
+    auto result = plugin->select_device(devices, netPrecision, 0, {thresholds, {}}, devices[1], nullptr);
     selectedUniqueName = result.unique_name;
     EXPECT_EQ(result.unique_name, "CPU_01");
 }
@@ -891,7 +906,7 @@ TEST_F(SelectDeviceWithLowPowerDevicePrecedenceTest, unknownLowPowerModeTreatedA
 TEST_F(SelectDeviceWithLowPowerDevicePrecedenceTest, getLowPowerModeNotQueriedWhenLowPowerDeviceUnset) {
     // Guarantees zero behavior/perf impact on all pre-existing callers that leave low_power_device unset.
     EXPECT_CALL(*plugin, get_low_power_mode()).Times(0);
-    auto result = plugin->select_device(devices, netPrecision, 0, {thresholds, {}}, {});
+    auto result = plugin->select_device(devices, netPrecision, 0, {thresholds, {}}, {}, nullptr);
     selectedUniqueName = result.unique_name;
     EXPECT_EQ(result.unique_name, "CPU_01");
 }
