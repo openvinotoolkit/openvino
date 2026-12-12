@@ -228,4 +228,52 @@ TEST(NPUWConfigOptionsSmokeTest, ScoringTagsSurviveConfigStringRoundTrip) {
     EXPECT_TRUE(restored.get<::intel_npu::NPUW_TEXT_EMBED>());
 }
 
+TEST(NPUWConfigOptionsSmokeTest, ParseStringRejectsMalformedEntries) {
+    EXPECT_ANY_THROW(::intel_npu::Config::parseString("NO_EQUALS_SIGN"));
+    EXPECT_ANY_THROW(::intel_npu::Config::parseString("KEY=unquoted"));
+    EXPECT_ANY_THROW(::intel_npu::Config::parseString("KEY=\""));
+}
+
+TEST(NPUWConfigOptionsSmokeTest, DropFileAccessNPUWOptionsRemovesFileAccessKeys) {
+    const auto filtered = ::intel_npu::dropFileAccessNPUWOptions({
+        {std::string(::intel_npu::NPUW_DUMP_FULL::key()), "YES"},
+        {std::string(::intel_npu::NPUW_DUMP_SUBS::key()), "YES"},
+        {std::string(::intel_npu::NPUW_DUMP_SUBS_DIR::key()), "/tmp/attacker"},
+        {std::string(::intel_npu::NPUW_DUMP_SUBS_ON_FAIL::key()), "YES"},
+        {std::string(::intel_npu::NPUW_DUMP_IO::key()), "YES"},
+        {std::string(::intel_npu::NPUW_DUMP_IO_ITERS::key()), "YES"},
+        {std::string(::intel_npu::NPUW_ONLINE_DUMP_PLAN::key()), "/tmp/attacker.xml"},
+        {std::string(::intel_npu::NPUW_CACHE_DIR::key()), "/tmp/attacker"},
+        {std::string(::intel_npu::NPUW_PLAN::key()), "/tmp/attacker.xml"},
+    });
+
+    EXPECT_TRUE(filtered.empty());
+}
+
+TEST(NPUWConfigOptionsSmokeTest, DropFileAccessNPUWOptionsKeepsOtherKeys) {
+    const ::intel_npu::Config::ConfigMap options = {
+        {std::string(::intel_npu::NPUW_DEVICES::key()), "CPU"},
+        {std::string(::intel_npu::NPUW_ATTN_DYN::key()), "NO"},
+        {std::string(::intel_npu::NPUW_WHISPER_EOS_TOKEN::key()), "42"},
+    };
+
+    EXPECT_EQ(::intel_npu::dropFileAccessNPUWOptions(options), options);
+}
+
+// Catches a new file-related option that was not added to the list in dropFileAccessNPUWOptions()
+TEST(NPUWConfigOptionsSmokeTest, DropFileAccessNPUWOptionsCoversFileRelatedKeys) {
+    const auto check = [](auto tag) {
+        using Opt = typename decltype(tag)::type;
+        const std::string key(Opt::key());
+        for (const auto* marker : {"DUMP", "_DIR", "PLAN", "PATH", "FILE"}) {
+            if (key.find(marker) != std::string::npos) {
+                EXPECT_TRUE(::intel_npu::dropFileAccessNPUWOptions({{key, ""}}).empty()) << key << " is not dropped";
+            }
+        }
+    };
+    ::intel_npu::for_each_npuw_option<::intel_npu::NPUWOptionGroup::ROOT>(check);
+    ::intel_npu::for_each_npuw_option<::intel_npu::NPUWOptionGroup::LLM>(check);
+    ::intel_npu::for_each_npuw_option<::intel_npu::NPUWOptionGroup::KOKORO>(check);
+}
+
 }  // namespace

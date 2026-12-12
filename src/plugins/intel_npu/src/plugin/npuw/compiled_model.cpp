@@ -1678,7 +1678,11 @@ std::shared_ptr<ov::npuw::CompiledModel> ov::npuw::CompiledModel::deserialize_or
         meta_stream & compiled->m_inputs_to_submodels_inputs & compiled->m_outputs_to_submodels_outputs &
             compiled->m_param_subscribers & compiled->m_submodels_input_to_prev_output;
         meta_stream & compiled->m_dev_list;
-        meta_stream & compiled->m_cfg;
+        // Security: the config comes from a potentially untrusted cache blob, so drop the options that would make the
+        // plugin read or write files at a path chosen by the blob
+        std::string blob_cfg;
+        meta_stream & blob_cfg;
+        compiled->m_cfg.update(::intel_npu::dropFileAccessNPUWOptions(::intel_npu::Config::parseString(blob_cfg)));
         compiled->m_cfg.parseEnvVars();
         meta_stream & compiled->m_non_npuw_props;
         // Model priority is a runtime-only property: the submodels are imported with the default one,
