@@ -11,7 +11,9 @@
  * Description:
  *     ConvertReduceMultiAxisBase detects Reduce operations that do not support
  *     multi-axis input by ACL: Min, Max, Sum, Prod. Multi-axis Reduce operation
- *     is replaced with a sequence of single-axe Reduce operations.
+ *     is replaced with a sequence of single-axis Reduce operations.
+ *     For FP16 Sum and Prod, converts around the whole sequence keep partial
+ *     results in FP32 and round to FP16 only at the original output boundary.
  *
  * Before:
  *
