@@ -7,18 +7,22 @@
 #include <gtest/gtest-param-test.h>
 #include <gtest/gtest.h>
 
+#include <climits>
+#include <limits>
 #include <openvino/core/shape.hpp>
 #include <openvino/core/strides.hpp>
 #include <openvino/core/type/element_type.hpp>
-#include "memory_desc/blocked_memory_desc.h"
-#include "openvino/core/except.hpp"
-#include "openvino/core/partial_shape.hpp"
 
+#include "common_test_utils/test_assertions.hpp"
 #include "cpu_memory.h"
 #include "cpu_tensor.h"
+#include "memory_desc/blocked_memory_desc.h"
+#include "memory_desc/cpu_blocked_memory_desc.h"
+#include "memory_desc/cpu_memory_desc_utils.h"
+#include "openvino/core/except.hpp"
+#include "openvino/core/partial_shape.hpp"
 #include "openvino/runtime/itensor.hpp"
-#include "common_test_utils/test_assertions.hpp"
-
+#include "openvino/runtime/so_ptr.hpp"
 
 using namespace ov::intel_cpu;
 
@@ -190,6 +194,163 @@ TEST_F(CPUTensorTest, canAccessF16Tensor) {
     }
 }
 
+TEST_F(CPUTensorTest, canAccessSubByteTensorStrides) {
+    // BlockedMemoryDesc strides are always element-granular; for a dense u4 tensor of shape
+    // {2, 100} that is {100, 1}.
+    Shape shape{2, 100};
+    auto strides = ov::Strides({100, 1});
+
+    auto memptr = create_memory(create_memdesc(ov::element::u4, shape, strides));
+    std::shared_ptr<ov::ITensor> t = std::make_shared<ov::intel_cpu::Tensor>(memptr);
+    ASSERT_EQ(ov::element::u4, t->get_element_type());
+    // byte strides: 100 elements * 4 bits / 8 bits = 50 bytes; the innermost dimension's byte
+    // stride is a non-addressable placeholder and must equal the element type size (1 byte).
+    ASSERT_EQ(ov::Strides({50, 1}), t->get_strides());
+}
+
+TEST_F(CPUTensorTest, canAccessSubBytePaddedTensorStrides) {
+    // row padded to 128 elements (64 bytes) instead of the dense 100 elements (50 bytes).
+    Shape shape{2, 100};
+    auto strides = ov::Strides({128, 1});
+
+    auto memptr = create_memory(create_memdesc(ov::element::u4, shape, strides));
+    std::shared_ptr<ov::ITensor> t = std::make_shared<ov::intel_cpu::Tensor>(memptr);
+    ASSERT_EQ(ov::element::u4, t->get_element_type());
+    ASSERT_EQ(ov::Strides({64, 1}), t->get_strides());
+}
+
+TEST_F(CPUTensorTest, reportsByteStridesForAllSubByteTypes) {
+    // the mocked descriptor keeps a reference to its strides, so they must outlive the tensor
+    const auto dense_strides = ov::Strides({16, 1});
+    const auto padded_strides = ov::Strides({32, 1});
+    for (const auto& type : {ov::element::u2, ov::element::u4, ov::element::i4, ov::element::nf4, ov::element::f4e2m1}) {
+        SCOPED_TRACE(type.get_type_name());
+        const size_t row_bytes = 16 * type.bitwidth() / CHAR_BIT;
+
+        auto dense_memptr = create_memory(create_memdesc(type, Shape{2, 16}, dense_strides));
+        ov::intel_cpu::Tensor dense(dense_memptr);
+        EXPECT_EQ(dense.get_strides(), ov::Strides({row_bytes, 1}));
+
+        auto padded_memptr = create_memory(create_memdesc(type, Shape{2, 16}, padded_strides));
+        ov::intel_cpu::Tensor padded(padded_memptr);
+        EXPECT_EQ(padded.get_strides(), ov::Strides({2 * row_bytes, 1}));
+    }
+}
+
+TEST_F(CPUTensorTest, reportsUnitByteStrideForOneDimensionalSubByteTensor) {
+    Shape shape{16};
+    auto strides = ov::Strides({1});
+
+    auto memptr = create_memory(create_memdesc(ov::element::u4, shape, strides));
+    std::shared_ptr<ov::ITensor> t = std::make_shared<ov::intel_cpu::Tensor>(memptr);
+    EXPECT_EQ(t->get_strides(), ov::Strides({1}));
+}
+
+TEST_F(CPUTensorTest, reportsStridesForZeroSizedSubByteTensor) {
+    Shape shape{2, 0};
+    auto strides = ov::Strides({0, 0});
+
+    auto memptr = create_memory(create_memdesc(ov::element::u4, shape, strides));
+    std::shared_ptr<ov::ITensor> t = std::make_shared<ov::intel_cpu::Tensor>(memptr);
+    EXPECT_EQ(t->get_strides(), ov::Strides({0, 0}));
+}
+
+TEST_F(CPUTensorTest, canAccessNonUnitInnermostStrideForByteGranularType) {
+    // Every other f16 element is used: innermost element stride is 2, not 1.
+    Shape shape{2, 3};
+    auto strides = ov::Strides({6, 2});
+
+    auto memptr = create_memory(create_memdesc(ov::element::f16, shape, strides));
+    std::shared_ptr<ov::ITensor> t = std::make_shared<ov::intel_cpu::Tensor>(memptr);
+    ASSERT_EQ(ov::element::f16, t->get_element_type());
+    ASSERT_EQ(ov::Strides({12, 4}), t->get_strides());
+}
+
+TEST_F(CPUTensorTest, avoidsOverflowConvertingLargeElementStridesToByteStrides) {
+    // element stride * bitwidth would overflow size_t before the division for a stride this
+    // large, but the byte stride itself is representable and must be computed correctly.
+    constexpr auto safe_shift = std::numeric_limits<size_t>::digits - 4;
+    Shape shape{2, 1};
+    auto strides = ov::Strides({size_t{1} << safe_shift, 1});
+
+    auto memptr = create_memory(create_memdesc(ov::element::f32, shape, strides));
+    std::shared_ptr<ov::ITensor> t = std::make_shared<ov::intel_cpu::Tensor>(memptr);
+    ASSERT_EQ(ov::element::f32, t->get_element_type());
+    ASSERT_EQ(ov::Strides({size_t{1} << (safe_shift + 2), 4}), t->get_strides());
+}
+
+TEST_F(CPUTensorTest, throwsInsteadOfOverflowingWhenConvertingGenuinelyHugeElementStridesToByteStrides) {
+    constexpr auto overflow_shift = std::numeric_limits<size_t>::digits - 1;
+    Shape shape{2, 1};
+    auto strides = ov::Strides({size_t{1} << overflow_shift, 1});
+
+    auto memptr = create_memory(create_memdesc(ov::element::f32, shape, strides));
+    std::shared_ptr<ov::ITensor> t = std::make_shared<ov::intel_cpu::Tensor>(memptr);
+    OV_EXPECT_THROW(t->get_strides(), ov::Exception, testing::HasSubstr("overflow"));
+}
+
+TEST_F(CPUTensorTest, u1StridesAreByteStrides) {
+    Shape shape{2, 8};
+    auto strides = ov::Strides({8, 1});
+
+    auto memptr = create_memory(create_memdesc(ov::element::u1, shape, strides));
+    std::shared_ptr<ov::ITensor> t = std::make_shared<ov::intel_cpu::Tensor>(memptr);
+    ASSERT_EQ(ov::element::u1, t->get_element_type());
+    // 8 bits per row == 1 byte; the innermost byte stride is the placeholder
+    ASSERT_EQ(ov::Strides({1, 1}), t->get_strides());
+    ASSERT_EQ(2U, t->get_byte_size());
+}
+
+TEST_F(CPUTensorTest, u1StridesSurviveDescToTensorToDescRoundTrip) {
+    Shape shape{2, 8};
+    auto strides = ov::Strides({8, 1});
+
+    auto memptr = create_memory(create_memdesc(ov::element::u1, shape, strides));
+    std::shared_ptr<ov::ITensor> t = std::make_shared<ov::intel_cpu::Tensor>(memptr);
+
+    const auto desc = MemoryDescUtils::generateCpuBlockedMemoryDesc(ov::SoPtr<ov::ITensor>(t));
+
+    ASSERT_EQ(VectorDims({8, 1}), desc->getStrides());
+    ASSERT_EQ(2U, t->get_byte_size());
+}
+
+TEST_F(CPUTensorTest, isContinuousDoesNotThrowForDenseSubByteTensorWithUnalignedShape) {
+    Shape shape{3, 5};
+    auto strides = ov::row_major_strides(ov::Shape{3, 5});
+
+    auto memptr = create_memory(create_memdesc(ov::element::u4, shape, strides));
+    std::shared_ptr<ov::ITensor> t = std::make_shared<ov::intel_cpu::Tensor>(memptr);
+    EXPECT_NO_THROW(EXPECT_TRUE(t->is_continuous()));
+}
+
+TEST_F(CPUTensorTest, throwsForNonRepresentableMultiDimSubByteShape) {
+    Shape shape{3, 5};
+    auto strides = ov::row_major_strides(ov::Shape{3, 5});
+
+    auto memptr = create_memory(create_memdesc(ov::element::u4, shape, strides));
+    std::shared_ptr<ov::ITensor> t = std::make_shared<ov::intel_cpu::Tensor>(memptr);
+    OV_EXPECT_THROW(t->get_strides(), ov::Exception, testing::HasSubstr("not representable"));
+}
+
+TEST_F(CPUTensorTest, throwsForNonUnitInnermostStrideOfSubByteType) {
+    Shape shape{2, 8};
+    auto strides = ov::Strides({16, 2});
+
+    auto memptr = create_memory(create_memdesc(ov::element::u4, shape, strides));
+    std::shared_ptr<ov::ITensor> t = std::make_shared<ov::intel_cpu::Tensor>(memptr);
+    OV_EXPECT_THROW(t->get_strides(), ov::Exception, testing::HasSubstr("dense innermost"));
+}
+
+TEST_F(CPUTensorTest, throwsForNonByteAlignedOuterStrideOfSubByteType) {
+    // 9 u4 elements per row would be a 4.5 byte row stride
+    Shape shape{2, 8};
+    auto strides = ov::Strides({9, 1});
+
+    auto memptr = create_memory(create_memdesc(ov::element::u4, shape, strides));
+    std::shared_ptr<ov::ITensor> t = std::make_shared<ov::intel_cpu::Tensor>(memptr);
+    OV_EXPECT_THROW(t->get_strides(), ov::Exception, testing::HasSubstr("not byte-aligned"));
+}
+
 TEST_F(CPUTensorTest, reportsCorrectByteStridesForDenseMultiDimSubByteTensor) {
     Shape shape{1, 3, 4, 8};
     auto strides = ov::Strides({96, 32, 8, 1});
@@ -199,13 +360,13 @@ TEST_F(CPUTensorTest, reportsCorrectByteStridesForDenseMultiDimSubByteTensor) {
     EXPECT_EQ(t->get_strides(), ov::Strides({48, 16, 4, 1}));
 }
 
-TEST_F(CPUTensorTest, throwsForNonDenseMultiDimSubByteStrides) {
+TEST_F(CPUTensorTest, reportsCorrectByteStridesForPaddedMultiDimSubByteTensor) {
     Shape shape{1, 3, 4, 8};
     auto strides = ov::Strides({120, 40, 8, 1});
 
     auto memptr = create_memory(create_memdesc(ov::element::nf4, shape, strides));
     std::shared_ptr<ov::ITensor> t = std::make_shared<ov::intel_cpu::Tensor>(memptr);
-    EXPECT_THROW(t->get_strides(), ov::Exception);
+    EXPECT_EQ(t->get_strides(), ov::Strides({60, 20, 4, 1}));
 }
 
 // SetShape

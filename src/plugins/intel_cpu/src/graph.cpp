@@ -56,6 +56,7 @@
 #include "nodes/subgraph.h"
 #include "nodes/tensoriterator.h"
 #include "openvino/core/except.hpp"
+#include "openvino/core/memory_util.hpp"
 #include "openvino/core/model.hpp"
 #include "openvino/core/node.hpp"
 #include "openvino/core/node_output.hpp"
@@ -1306,11 +1307,15 @@ void Graph::PullOutputData(std::unordered_map<std::size_t, ov::SoPtr<ITensor>>& 
 
         auto srcPrec = intr_blob.getPrecision();
         auto dstPrec = ext_blob->get_element_type();
-        OPENVINO_ASSERT(srcPrec != dstPrec || ext_blob->get_byte_size() == intr_blob.getSize(),
+        // u1 memory is allocated one byte per element, but its data is bit-packed
+        const auto intr_data_size = srcPrec == element::u1
+                                        ? ov::util::get_memory_size(srcPrec, intr_blob.getShape().getElementsCount())
+                                        : intr_blob.getSize();
+        OPENVINO_ASSERT(srcPrec != dstPrec || ext_blob->get_byte_size() == intr_data_size,
                         "Output tensor byte size is not equal model output byte size (",
                         ext_blob->get_byte_size(),
                         "!=",
-                        intr_blob.getSize(),
+                        intr_data_size,
                         ").");
 
         void* ext_blob_ptr = ext_blob->data();
@@ -1344,7 +1349,7 @@ void Graph::PullOutputData(std::unordered_map<std::size_t, ov::SoPtr<ITensor>>& 
                             "The precision of the CPU output tensor index",
                             output_index,
                             " is different from the external one");
-            size_t size_to_copy = intr_blob.getSize();
+            size_t size_to_copy = intr_data_size;
             cpu_parallel_memcpy(ext_blob_ptr, intr_blob_ptr, size_to_copy);
         }
     }
