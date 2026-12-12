@@ -37,6 +37,7 @@
 #include "openvino/op/fake_quantize.hpp"
 #include "openvino/runtime/threading/cpu_streams_info.hpp"
 #include "openvino/runtime/threading/istreams_executor.hpp"
+#include "openvino/util/log.hpp"
 #include "transformations/utils/utils.hpp"
 #include "utils/general_utils.h"
 
@@ -1403,6 +1404,89 @@ int get_model_prefer_threads(const int num_streams,
     return config.modelPreferThreads;
 }
 
+bool is_caller_thread_sync_candidate(const Config& config) {
+    return config.multiAppThreadSyncExecution && !config.exclusiveAsyncRequests &&
+           config.modelDistributionPolicy.find(ov::hint::ModelDistributionPolicy::TENSOR_PARALLEL) ==
+               config.modelDistributionPolicy.end();
+}
+
+// Planner thread budget for caller-thread sync, so get_streams_info_table() natively emits 1-thread streams with
+// accurate PROC_TYPE / NUMA / socket ids and the full stream count (no post-hoc rewriting of multi-thread rows).
+static int get_caller_thread_sync_planner_threads(const Config& config) {
+    const bool latency_mode = (!config.streamsChanged && config.hintPerfMode == ov::hint::PerformanceMode::LATENCY) ||
+                              (config.streamsChanged && config.streams == 1);
+    if (latency_mode) {
+        return MULTI_APP_THREAD_SYNC_THREADS_PER_STREAM;
+    }
+    if (config.streamsChanged && config.streams > 0) {
+        int threads = config.streams * MULTI_APP_THREAD_SYNC_THREADS_PER_STREAM;
+        if (config.hintNumRequests > 0) {
+            threads =
+                std::min(threads, static_cast<int>(config.hintNumRequests) * MULTI_APP_THREAD_SYNC_THREADS_PER_STREAM);
+        }
+        return config.threads > 0 ? std::min(threads, config.threads) : threads;
+    }
+    // THROUGHPUT without explicit streams: model_prefer_threads = 1 makes the planner size the stream count. The
+    // planner spreads all threads over num_requests streams, which force_single_thread_per_stream() would split back
+    // into one stream per thread, so the request hint must cap the thread budget as well.
+    if (config.hintNumRequests > 0) {
+        const int threads = static_cast<int>(config.hintNumRequests) * MULTI_APP_THREAD_SYNC_THREADS_PER_STREAM;
+        return config.threads > 0 ? std::min(config.threads, threads) : threads;
+    }
+    return config.threads;
+}
+
+// Splits every stream into MULTI_APP_THREAD_SYNC_THREADS_PER_STREAM-thread streams on the same cores. The planner
+// already emits 1-thread rows for most topologies; this covers the rest (e.g. hybrid E-core pairs) without dropping
+// cores or leaving an orphaned ALL_PROC parent: a mixed stream is replaced by its per-core-type child rows, so
+// PROC_TYPE / NUMA / socket ids stay accurate for core-type selection and CPU reservation.
+static void force_single_thread_per_stream(std::vector<std::vector<int>>& streams_info_table) {
+    std::vector<std::vector<int>> result;
+    result.reserve(streams_info_table.size());
+    auto add_rows = [&](const std::vector<int>& row, const int num_streams) {
+        auto out = row;
+        out[NUMBER_OF_STREAMS] = num_streams * row[THREADS_PER_STREAM] / MULTI_APP_THREAD_SYNC_THREADS_PER_STREAM;
+        out[THREADS_PER_STREAM] = MULTI_APP_THREAD_SYNC_THREADS_PER_STREAM;
+        if (out[NUMBER_OF_STREAMS] > 0) {
+            result.push_back(std::move(out));
+        }
+    };
+    for (size_t i = 0; i < streams_info_table.size(); i++) {
+        const auto& row = streams_info_table[i];
+        if (row[NUMBER_OF_STREAMS] <= 0) {
+            continue;  // child rows are handled with their parent; sub-streams never reach caller-thread mode
+        }
+        const bool has_children =
+            i + 1 < streams_info_table.size() && streams_info_table[i + 1][NUMBER_OF_STREAMS] == 0;
+        if (!has_children) {
+            add_rows(row, row[NUMBER_OF_STREAMS]);
+            continue;
+        }
+        for (size_t j = i + 1; j < streams_info_table.size() && streams_info_table[j][NUMBER_OF_STREAMS] == 0; j++) {
+            add_rows(streams_info_table[j], row[NUMBER_OF_STREAMS]);
+        }
+    }
+    streams_info_table = std::move(result);
+}
+
+// Rejects explicit ov::hint::enable_cpu_pinning(true) under caller-thread sync and defaults pinning to false.
+// Returns true if pinning was resolved here, false if the caller must resolve it as usual.
+static bool resolve_caller_thread_sync_pinning(Config& config, const bool run_sync_in_caller_thread) {
+    OPENVINO_ASSERT(!run_sync_in_caller_thread || !config.changedCpuPinning || !config.enableCpuPinning,
+                    "ov::intel_cpu::multi_app_thread_sync_execution(true) cannot be used together with "
+                    "ov::hint::enable_cpu_pinning(true). Running inference on the calling application thread "
+                    "while CPU pinning is enabled silently changes that thread's CPU affinity. Remove "
+                    "ov::hint::enable_cpu_pinning(true) or set it to false.");
+    if (!run_sync_in_caller_thread || config.changedCpuPinning) {
+        return false;
+    }
+    // Pinning would change the caller thread's affinity, so default it off unless explicitly requested.
+    config.enableCpuPinning = false;
+    OPENVINO_INFO("[CPU] ov::hint::enable_cpu_pinning resolved to false because "
+                  "ov::intel_cpu::multi_app_thread_sync_execution(true) runs inference on application threads.");
+    return true;
+}
+
 std::vector<std::vector<int>> generate_stream_info(const int streams,
                                                    const int input_numa_node_id,
                                                    const std::shared_ptr<ov::Model>& model,
@@ -1428,9 +1512,17 @@ std::vector<std::vector<int>> generate_stream_info(const int streams,
     }
     OPENVINO_ASSERT(!proc_type_table.empty() && proc_type_table[0][ALL_PROC] != 0,
                     "proc_type_table is empty. No valid CPU resources available!");
+    // One decision for planning and execution. Sub-streams only exist with the TENSOR_PARALLEL policy, which the
+    // candidate gate excludes, so the plan below never needs a sub-stream fallback.
+    const bool run_sync_in_caller_thread = is_caller_thread_sync_candidate(config);
+    int planner_threads = config.threads;
+    if (run_sync_in_caller_thread) {
+        planner_threads = get_caller_thread_sync_planner_threads(config);
+        model_prefer_threads = MULTI_APP_THREAD_SYNC_THREADS_PER_STREAM;
+    }
     auto streams_info_table = get_streams_info_table(config.streams,
                                                      config.streamsChanged,
-                                                     config.threads,
+                                                     planner_threads,
                                                      config.hintNumRequests,
                                                      model_prefer_threads,
                                                      config.enableTensorParallel,
@@ -1446,21 +1538,38 @@ std::vector<std::vector<int>> generate_stream_info(const int streams,
             get_streams_rank_table(streams_info_table, config.streamsRankLevel, config.numSubStreams);
     }
 
-    config.enableCpuPinning = check_cpu_pinning(config.enableCpuPinning,
-                                                config.changedCpuPinning,
-                                                config.enableCpuReservation,
-                                                streams_info_table);
+    OPENVINO_ASSERT(!run_sync_in_caller_thread || std::none_of(streams_info_table.begin(),
+                                                               streams_info_table.end(),
+                                                               [](const auto& row) {
+                                                                   return row[NUMBER_OF_STREAMS] < 0;
+                                                               }),
+                    "Caller-thread sync stream plan must not contain sub-streams");
 
-    config.streamExecutorConfig = IStreamsExecutor::Config{"CPUStreamsExecutor",
-                                                           config.streams,
-                                                           config.threadsPerStream,
-                                                           ov::hint::SchedulingCoreType::ANY_CORE,
-                                                           config.enableCpuReservation,
-                                                           config.enableCpuPinning,
-                                                           true,
-                                                           std::move(streams_info_table),
-                                                           {},
-                                                           false};
+    // Resolved before check_cpu_pinning() can override pinning per platform (e.g. forced off on macOS), so the
+    // contract is the same everywhere.
+    if (!resolve_caller_thread_sync_pinning(config, run_sync_in_caller_thread)) {
+        config.enableCpuPinning = check_cpu_pinning(config.enableCpuPinning,
+                                                    config.changedCpuPinning,
+                                                    config.enableCpuReservation,
+                                                    streams_info_table);
+    }
+
+    if (run_sync_in_caller_thread) {
+        force_single_thread_per_stream(streams_info_table);
+        config.threadsPerStream = MULTI_APP_THREAD_SYNC_THREADS_PER_STREAM;
+    }
+
+    config.streamExecutorConfig =
+        IStreamsExecutor::Config{run_sync_in_caller_thread ? CALLER_THREAD_STREAMS_EXECUTOR_NAME : "CPUStreamsExecutor",
+                                 config.streams,
+                                 config.threadsPerStream,
+                                 ov::hint::SchedulingCoreType::ANY_CORE,
+                                 config.enableCpuReservation,
+                                 config.enableCpuPinning,
+                                 true,
+                                 std::move(streams_info_table),
+                                 {},
+                                 false};
     return proc_type_table;
 }
 

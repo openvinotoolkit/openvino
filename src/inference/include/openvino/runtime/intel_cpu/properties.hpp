@@ -1,4 +1,3 @@
-
 // Copyright (C) 2018-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
@@ -116,6 +115,60 @@ static constexpr Property<bool> denormals_optimization{"CPU_DENORMALS_OPTIMIZATI
  * @endcode
  */
 static constexpr Property<float> sparse_weights_decompression_rate{"CPU_SPARSE_WEIGHTS_DECOMPRESSION_RATE"};
+
+/**
+ * @brief This CPU-specific opt-in property runs synchronous inference directly on the calling
+ * application thread instead of dispatching to a worker thread.
+ * @ingroup ov_runtime_cpu_prop_cpp_api
+ *
+ * Intended for workloads where multiple application threads share one compiled model, each
+ * driving its own synchronous request. Set ov::num_streams to the number of application threads that
+ * run inference concurrently; each stream provides one internal graph slot.
+ *
+ * @code
+ * const int num_app_threads = 4;
+ * core.compile_model(model,
+ *                    "CPU",
+ *                    ov::AnyMap{{ov::intel_cpu::multi_app_thread_sync_execution.name(), true},
+ *                               {ov::num_streams.name(), num_app_threads}});
+ * @endcode
+ *
+ * @note Without ov::num_streams, the default ov::hint::performance_mode(LATENCY) resolves to a single
+ * stream, so all application threads share one graph slot and run one at a time. ov::num_streams(0)
+ * also resolves to a single stream with this property. Check get_property(ov::num_streams) on the
+ * compiled model for the effective stream count.
+ *
+ * @note Falls back to the regular async pipeline when exclusive async requests are enabled or
+ * ov::hint::model_distribution_policy contains TENSOR_PARALLEL (with or without
+ * ov::intel_cpu::enable_tensor_parallel). The fallback is reported only by this property's own
+ * get_property() on the compiled model, which returns the effective value (false); a log line is
+ * emitted in debug builds only.
+ * @note CPU pinning defaults to false with this property, since inline inference would otherwise
+ * change the caller thread's own affinity. Explicitly passing ov::hint::enable_cpu_pinning(true)
+ * together with this property is rejected with an exception at compile_model() time.
+ * @note Each call runs on a free internal graph slot. Up to NUM_STREAMS concurrent application threads
+ * run in parallel. Beyond that, extra threads wait for a slot to free up. Results stay correct, but
+ * parallelism is capped at NUM_STREAMS.
+ * @note On multi-socket (NUMA) systems, CPU pinning is disabled, so the OS can schedule caller threads
+ * on any NUMA node. Each internal graph's memory, however, stays on the NUMA node of its stream.
+ * This includes memory migrated under ov::hint::performance_mode(LATENCY). Callers running on a
+ * different node therefore see remote memory access latency and reduced NUMA locality. To keep
+ * locality, bind each application thread to the node of the stream it is expected to use, or limit
+ * the model to one NUMA node.
+ * @note Every stream runs exactly one thread: there is no intra-op parallelism inside an inference.
+ * ov::inference_num_threads therefore does not set threads per stream. It is ignored under
+ * ov::hint::performance_mode(LATENCY) and otherwise only caps the number of streams, e.g.
+ * ov::inference_num_threads(8) yields up to 8 streams of 1 thread. get_property(ov::inference_num_threads)
+ * on the compiled model reports the resolved total thread count (equal to the stream count), not the
+ * requested value.
+ * @note Only infer() runs on the calling thread. start_async() still dispatches to the internal worker
+ * threads, but those workers now run one thread per stream, unpinned, with the stream count planned
+ * for this property, so asynchronous throughput and latency can differ from a model compiled without
+ * it. Callbacks still run on the CPU callback executor.
+ * @note cancel() is observed at node boundaries, not inside a running kernel. A cancelled infer()
+ * returns to its calling thread (throwing ov::Cancelled) after the currently executing node finishes.
+ */
+static constexpr Property<bool> multi_app_thread_sync_execution{"CPU_MULTI_APP_THREAD_SYNC_EXECUTION"};
 
 }  // namespace intel_cpu
 }  // namespace ov
