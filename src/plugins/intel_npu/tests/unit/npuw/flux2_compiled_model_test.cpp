@@ -296,6 +296,33 @@ TEST_F(Flux2CompiledModelTest, VaeDecoderDetectedFromLatentChannelInput) {
     EXPECT_EQ(recorder.only_call().props.at(kOnlinePipeline).as<std::string>(), "NONE");
 }
 
+// 5D (NCDHW) inputs come from 3D-conv VAEs (e.g. Qwen-Image 2.1's latent is [N, C, D, H, W]).
+TEST_F(Flux2CompiledModelTest, VaeEncoderDetectedFromThreeChannel5DInput) {
+    RecordingFactory recorder;
+    std::unique_ptr<ov::npuw::Flux2CompiledModel> compiled;
+
+    ASSERT_NO_THROW(compiled = create_compiled_model(
+                        make_model("submodel", ov::element::f32, ov::PartialShape{1, 3, 1, 32, 32}, "sample"),
+                        {},
+                        recorder));
+    ASSERT_NE(compiled, nullptr);
+
+    EXPECT_EQ(recorder.only_call().props.at(kOnlinePipeline).as<std::string>(), "NONE");
+}
+
+TEST_F(Flux2CompiledModelTest, VaeDecoderDetectedFromLatentChannel5DInput) {
+    RecordingFactory recorder;
+    std::unique_ptr<ov::npuw::Flux2CompiledModel> compiled;
+
+    ASSERT_NO_THROW(compiled = create_compiled_model(
+                        make_model("submodel", ov::element::f32, ov::PartialShape{1, 64, 1, 32, 32}, "latent_sample"),
+                        {},
+                        recorder));
+    ASSERT_NE(compiled, nullptr);
+
+    EXPECT_EQ(recorder.only_call().props.at(kOnlinePipeline).as<std::string>(), "NONE");
+}
+
 // --- Unknown submodel and precedence ----------------------------------------
 
 TEST_F(Flux2CompiledModelTest, UnknownModelGetsOnlyBaseDefaults) {
