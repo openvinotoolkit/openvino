@@ -20,7 +20,7 @@ class PreprocessConverter():
 
         Arguments:
             model (Model):
-                Result name
+                OpenVINO Model to augment with embedded preprocessing.
             transform (Callable):
                 torchvision transform to convert
             input_example (torch.Tensor or np.ndarray or PIL.Image):
@@ -33,7 +33,9 @@ class PreprocessConverter():
         Returns:
             Model: OpenVINO Model object with embedded preprocessing
         Example:
-            >>> model = PreprocessorConvertor.from_torchvision(model, "input", transform, input_example)
+            >>> model = PreprocessConverter.from_torchvision(
+            ...     model=model, transform=transform, input_example=input_example
+            ... )
         """
         try:
             import PIL
