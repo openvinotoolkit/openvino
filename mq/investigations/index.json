@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 607,
+  "total": 608,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -6574,6 +6574,17 @@
       "category": "Infrastructure",
       "signature_hash": "39e65673e42b712c",
       "pr_number": "40336"
+    },
+    {
+      "investigation_id": "2026-12-12-04-06-00-000-48919122657",
+      "run_id": "48919122657",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48919122657",
+      "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+      "timestamp": "2026-12-12T04:06:00Z",
+      "title": "Windows self-hosted runner job fails with no error logged; log stream stops mid-step and a step is left in_progress",
+      "category": "Infrastructure",
+      "signature_hash": "b78186403f39634d",
+      "pr_number": "41033"
     }
   ]
 }

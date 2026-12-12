@@ -1,0 +1,54 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-12-04-06-00-000-48919122657",
+  "timestamp": "2026-12-12T04:06:00Z",
+  "run_id": "48919122657",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48919122657",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "41033",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41033",
+  "author": "michalzx",
+  "category": "Infrastructure",
+  "title": "Windows self-hosted runner job fails with no error logged; log stream stops mid-step and a step is left in_progress",
+  "signature": "self hosted windows build runner job marked failed with no error logged in job output last log line minutes before job completion time|Infrastructure",
+  "signature_hash": "b78186403f39634d",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "CPU functional tests",
+      "conclusion": "failure",
+      "symptom": "Step 'Intel CPU plugin func tests (parallel)' left in_progress since 03:05:17Z, job finalised as failure at 03:37:17Z; log download failed (empty log)"
+    },
+    {
+      "name": "Pytorch Layer Tests / PyTorch Layer Tests",
+      "conclusion": "failure",
+      "symptom": "Step 'PyTorch Layer Tests' left in_progress; log stops at 03:23:50Z (~61% of tests, all PASSED) and the job was finalised as failure at 03:37:18Z"
+    },
+    {
+      "name": "TensorFlow Layer Tests / TensorFlow Layer Tests",
+      "conclusion": "failure",
+      "symptom": "Step 'TensorFlow 1 Layer Tests - TF FE' left in_progress; log stops at 03:24:50Z (~23%, all PASSED) and the job was finalised as failure at 03:42:00Z"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Aggregate status job exits with code 1 only because the three test jobs above failed"
+    }
+  ],
+  "key_errors": [
+    "CPU functional tests: step 9 'Intel CPU plugin func tests (parallel)' status=in_progress conclusion=null; steps 10, 11, 21, 22 pending; job log download failed",
+    "2026-12-12T03:23:50.8086061Z install\\tests\\layer_tests\\pytorch_tests\\test_min_max.py::TestAminAmax::test_amin_amax[ ... axis:[-1, -2] - op_type:amax ] PASSED [ 61%]  (last line of the PyTorch job log; job completed 03:37:18Z)",
+    "2026-12-12T03:24:50.4588890Z install\\tests\\layer_tests\\tensorflow_tests\\test_tf_ArgMinMax.py::TestArgMinMax::test_argmin_max_net[ ... ]  (last line of the TensorFlow job log; job completed 03:42:00Z)",
+    "2026-12-12T03:55:05.9650316Z ##[error]Process completed with exit code 1.  (ci/gha_overall_status_windows, step 'Check status of all jobs')"
+  ],
+  "root_cause": "Three Windows test jobs (CPU functional tests, PyTorch Layer Tests, TensorFlow Layer Tests) ran on three different self-hosted AKS runners (aks-win-8-cores-16gb-test pool) and each one ended with its test step still in_progress and no conclusion, all later steps pending, and no ##[error] annotation. The two retrievable logs contain only PASSED test lines (0 FAILED/ERROR) and simply stop mid-run, 13 to 17 minutes before GitHub finalised the jobs as failure; the CPU functional tests log could not be downloaded at all. The CPU and PyTorch jobs were finalised within one second of each other (03:37:17Z and 03:37:18Z) on different runners, which points to a shared runner-pool or node disruption (runner lost communication, node eviction or similar) rather than a test defect. There is no assertion, crash or compiler output, and PR 41033 only changes docs/ files (benchmark CSVs, PDF and an RST page), so the PR is not implicated. Confidence is Medium because the raw job-log endpoint is blocked by an integrity policy and the runner-side cause could not be confirmed directly.",
+  "reproduction_steps": "N/A - runner or infrastructure loss; not reproducible outside CI.",
+  "recommended_actions": [
+    "Remediation requested via remediate_transient_failure (run 48919122657); the job re-runs the failed jobs if the PR is still queued, or re-adds the PR if it was dropped.",
+    "Ask CI infrastructure owners to check the aks-win-8-cores-16gb-test runners (rzqdl, 9wt7d, kl74f) for node events or lost-communication messages between 03:25Z and 03:42Z on 2026-12-12.",
+    "Open the raw job logs for jobs 150465619512, 150465619631 and 150468176643 in the Actions UI to confirm the last runner output.",
+    "If this keeps recurring on the Windows test pool, consider step-level timeout-minutes on the long test steps so a lost runner fails fast with a clearer signal."
+  ],
+  "prevention_strategies": "Track runner heartbeat and disconnect events for the AKS Windows runner pools and correlate them with merge-queue failures; add step-level timeouts on long-running test steps so a stalled runner is easy to classify and retry.",
+  "historical_context": "Same signature b78186403f39634d (title refreshed to be job-agnostic): first seen 2026-10-31, most recently 2026-12-12T02:33Z on the Windows Debug Build job for the same PR 41033. Related: cc822c07e113be0a (9 occurrences, Windows VS2022 job logs unavailable), 52087c9e4e112059 (step stuck in_progress, no logs) and 39e65673e42b712c (runner shutdown signal, 5 occurrences, latest 03:41Z on a Linux iGPU runner)."
+}
