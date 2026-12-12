@@ -51,6 +51,69 @@ def _to_bf16_view(value: np.ndarray) -> np.ndarray:
     return bits.astype(np.uint16).view(np.float16)
 
 
+def _exact_value(element: Any) -> Union[int, float]:
+    """Return a list element as a Python int or float, which compare with ints exactly."""
+    return element.item() if hasattr(element, "item") else element
+
+
+def _holds_exactly(dtype: np.dtype, limit: int) -> bool:
+    """Return True if a float dtype represents an integer limit exactly."""
+    with np.errstate(over="ignore"):
+        as_float = dtype.type(limit)
+    return bool(np.isfinite(as_float)) and int(as_float) == limit
+
+
+def _list_to_input_array(value: list, tensor_type: Type) -> Optional[np.ndarray]:
+    """Return a numpy array of a list of numbers for an input, or None if the values do not survive the cast.
+
+    A list whose numpy dtype already matches the input is returned as is, with no checks.
+    bf16 inputs take the list exactly as they take np.array(list).
+    Integer and boolean inputs must hold every value exactly; out-of-range, fractional or non-0/1 values return None.
+    Floating-point inputs may round, as numpy does, but must not overflow to infinity.
+    Checks are vectorized. Only float values at an integer limit the float dtype cannot hold are checked one by one.
+    """
+    try:
+        array = np.array(value)
+    except ValueError:  # ragged lists
+        return None
+    if array.dtype.kind not in "biuf":
+        return None
+    if tensor_type == Type.bf16:
+        return array
+    target_dtype = np.dtype(tensor_type.to_dtype())
+    if array.dtype == target_dtype:
+        return array
+    with np.errstate(all="ignore"):
+        if target_dtype.kind == "f":
+            cast = array.astype(target_dtype)
+            return array if np.all(np.isfinite(cast) | ~np.isfinite(array)) else None
+        if array.dtype.kind != "f":
+            # Integers and bools are exact in the list's own dtype, so one comparison checks range and 0/1.
+            cast = array.astype(target_dtype)
+            return cast if np.array_equal(cast, array) else None
+        try:
+            # Built from the original values, so Python ints in a list with floats stay exact (e.g. 2**53 + 1).
+            cast = np.array(value, dtype=target_dtype)
+        except (OverflowError, ValueError, TypeError):
+            return None
+        if not np.array_equal(cast.astype(array.dtype), array):
+            return None
+        if target_dtype.kind != "b":
+            # Out-of-range floats in numpy elements can saturate to the type's limits. A limit that the list's
+            # float dtype cannot hold exactly compares equal once rounded back (e.g. 2.0**31 -> INT32_MAX in
+            # float32), so values at such a limit are re-checked exactly.
+            info = np.iinfo(target_dtype)
+            at_limit = np.zeros(cast.shape, dtype=bool)
+            for limit in (info.min, info.max):
+                if not _holds_exactly(array.dtype, limit):
+                    at_limit |= cast == limit
+            if at_limit.any():
+                originals = np.array(value, dtype=object)[at_limit]
+                if not all(_exact_value(o) == int(c) for o, c in zip(originals, cast[at_limit])):
+                    return None
+        return cast
+
+
 def _is_bf16_convertible(value: np.ndarray) -> bool:
     """Bool, integer and float arrays are converted to bf16 by value, except 2-byte ones (taken as raw bf16 bits)."""
     return value.dtype.itemsize != 2 and value.dtype.kind in "biuf"
@@ -150,7 +213,16 @@ def _(
     is_shared: bool = False,
     key: Optional[ValidKeys] = None,
 ) -> Tensor:
-    return Tensor(value)
+    tensor_type = get_request_tensor(request, key).get_element_type()
+    # String edge-case -- Tensor class converts the list itself.
+    if tensor_type == Type.string:
+        return Tensor(value)
+    # Only lists of numbers whose values survive the cast are converted to the input's type.
+    # Others (None, str, lossy casts) keep failing on type mismatch.
+    array = _list_to_input_array(value, tensor_type)
+    if array is None:
+        return Tensor(value)
+    return value_to_tensor(array, request, is_shared=False, key=key)
 
 
 @value_to_tensor.register(np.number)
@@ -410,7 +482,7 @@ def update_inputs(inputs: dict, request: _InferRequestWrapper) -> dict:
 
     It creates copy of Tensors or copy data to already allocated Tensors on device
     if the item is of type `np.ndarray`, `np.number`, `int`, `float`, `str`, `bytes` or has numpy __array__ attribute.
-    If value is of type `list`, create a Tensor based on it, copy will occur in the Tensor constructor.
+    If value is of type `list`, create a new Tensor based on it, converted to the input's type unless it is a string.
     """
     # Create new temporary dictionary.
     # new_inputs will be used to transfer data to inference calls,
@@ -424,7 +496,7 @@ def update_inputs(inputs: dict, request: _InferRequestWrapper) -> dict:
         if isinstance(value, (np.ndarray, np.number, int, float, str, bytes)) or hasattr(value, "__array__"):
             update_tensor(value, request, key)
         elif isinstance(value, list):
-            new_inputs[key] = Tensor(value)
+            new_inputs[key] = value_to_tensor(value, request, is_shared=False, key=key)
         # If value is of Tensor type, put it into temporary dictionary.
         elif isinstance(value, Tensor):
             new_inputs[key] = value
