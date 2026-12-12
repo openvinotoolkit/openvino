@@ -264,7 +264,8 @@ void merge_config_with(ov::AnyMap& lhs, const ov::AnyMap& rhs) {
 
 void split_llm_properties(const ov::AnyMap& properties, ov::AnyMap& llm_properties, ov::AnyMap& other_properties) {
     for (auto it = properties.begin(); it != properties.end(); ++it) {
-        if (it->first.find("NPUW_LLM") != it->first.npos || it->first.find("NPUW_WHISPER") != it->first.npos) {
+        if (it->first.find("NPUW_LLM") != it->first.npos || it->first.find("NPUW_WHISPER") != it->first.npos ||
+            it->first == "NPUW_ATTN_DECOMPOSE_SDPA") {
             llm_properties.insert(*it);
         } else {
             other_properties.insert(*it);
@@ -1208,10 +1209,12 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
         LOG_BLOCK();
         // Only optimize V tensors for static attention types
         if (!generate_attn_dyn) {
+            const bool decompose_sdpa = m_cfg.get<::intel_npu::NPUW_ATTN_DECOMPOSE_SDPA>();
             // Apply optimization to all variants and track results
             size_t optimized_count = 0;
             for (auto& model_variant : generate_model_variants) {
-                if (ov::npuw::util::OptimizeValueTensors(false, m_is_whisper).run_on_model(model_variant)) {
+                if (ov::npuw::util::OptimizeValueTensors(false, m_is_whisper, decompose_sdpa)
+                        .run_on_model(model_variant)) {
                     ++optimized_count;
                 }
             }
@@ -2345,6 +2348,7 @@ void ov::npuw::LLMCompiledModel::implement_properties() {
                           BIND(npuw::llm::generate_attn_hint, NPUW_LLM_GENERATE_ATTENTION_HINT, getString),
                           BIND(npuw::llm::shared_lm_head, NPUW_LLM_SHARED_HEAD, get),
                           BIND(npuw::llm::propagate_slice_up, NPUW_LLM_PROPAGATE_SLICE_UP, get),
+                          BIND(npuw::llm::decompose_sdpa, NPUW_ATTN_DECOMPOSE_SDPA, get),
                           BIND(npuw::llm::kv_cache_compression, NPUW_LLM_KV_CACHE_COMPRESSION, get),
                           BIND(npuw::whisper::enabled, NPUW_WHISPER, get),
                           BIND(npuw::whisper::whisper_eos_token, NPUW_WHISPER_EOS_TOKEN, get),
