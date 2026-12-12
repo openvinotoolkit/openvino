@@ -23,6 +23,7 @@
 #include "random_generator.hpp"
 #include "reduce_inst.h"
 #include "reshape_inst.h"
+#include "swiglu_inst.h"
 #include "test_utils.h"
 #include "to_string_utils.h"
 
@@ -1250,6 +1251,124 @@ TEST(prepare_primitive_fusing, fuse_bias_to_dynamic_deconvolution) {
     // NUMPY broadcasting aligns [1, 16] with the last dims, so it is a per-x addend
     ASSERT_FALSE(bias_is_fused(ov::PartialShape{1, 16}));
     ASSERT_FALSE(bias_is_fused(ov::PartialShape{1, 16, 1, 1}, true));
+}
+
+TEST(prepare_primitive_fusing, fuse_bias_to_static_fc_only_along_output_features) {
+    auto& engine = get_test_engine();
+
+    // FC [..., K] x [N, K] -> [..., N] followed by a sum with a constant
+    auto bias_is_fused = [&](ov::PartialShape in_shape, int64_t n, ov::PartialShape add_shape, bool new_shape_infer, bool pad_to_4d = false) {
+        const size_t input_size = in_shape.size();
+        const int64_t k = in_shape[input_size - 1].get_length();
+        if (pad_to_4d) {
+            // The plugin keeps static 2D and 3D shapes in 4D layouts padded with trailing ones for legacy shape infer
+            for (auto* shape : {&in_shape, &add_shape}) {
+                while (shape->size() < 4) {
+                    shape->push_back(1);
+                }
+            }
+        }
+        auto weights = engine.allocate_memory({ov::PartialShape{n, k}, data_types::f32, format::bfyx});
+        auto add_data = engine.allocate_memory({add_shape, data_types::f32, format::bfyx});
+
+        topology topology;
+        topology.add(input_layout("input", layout{in_shape, data_types::f32, format::bfyx}));
+        topology.add(data("weights", weights));
+        topology.add(data("add_data", add_data));
+        topology.add(fully_connected("fc", input_info("input"), "weights", "", input_size, 2));
+        topology.add(eltwise("eltw", {input_info("fc"), input_info("add_data")}, eltwise_mode::sum));
+        topology.add(reorder("reorder", input_info("eltw"), format::bfyx, data_types::f32));
+
+        ExecutionConfig config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(new_shape_infer));
+        auto prog = program::build_program(engine, topology, config, false, true);
+
+        program_wrapper::apply_opt_pass<prepare_primitive_fusing>(*prog);
+
+        return prog->get_node("fc").as<fully_connected>().bias_term();
+    };
+
+    // Constants of the FC output rank: legacy shape infer with 4D layouts as the plugin creates them,
+    // legacy shape infer with layouts of the logical rank as unit tests create them, and new shape infer
+    for (auto [new_shape_infer, pad_to_4d] : {std::make_pair(false, true), std::make_pair(false, false), std::make_pair(true, false)}) {
+        SCOPED_TRACE(std::string(new_shape_infer ? "new" : "legacy") + " shape infer" + (pad_to_4d ? ", 4D layouts" : ""));
+        // A 4D FC keeps N in its innermost dim, so neither a scalar nor a per-channel constant is a bias (CVS-191245)
+        EXPECT_FALSE(bias_is_fused(ov::PartialShape{1, 1, 10, 1}, 10, ov::PartialShape{1, 1, 1, 1}, new_shape_infer, pad_to_4d));
+        EXPECT_FALSE(bias_is_fused(ov::PartialShape{1, 4, 10, 16}, 12, ov::PartialShape{1, 4, 1, 1}, new_shape_infer, pad_to_4d));
+        // A per-row constant of a 3D FC is not a bias, even when its size equals N
+        EXPECT_FALSE(bias_is_fused(ov::PartialShape{1, 12, 16}, 12, ov::PartialShape{1, 12, 1}, new_shape_infer, pad_to_4d));
+        // The constant holds one value per output feature N
+        EXPECT_TRUE(bias_is_fused(ov::PartialShape{10, 8}, 16, ov::PartialShape{1, 16}, new_shape_infer, pad_to_4d));
+        EXPECT_TRUE(bias_is_fused(ov::PartialShape{1, 12, 8}, 16, ov::PartialShape{1, 1, 16}, new_shape_infer, pad_to_4d));
+        EXPECT_TRUE(bias_is_fused(ov::PartialShape{1, 4, 10, 8}, 16, ov::PartialShape{1, 1, 1, 16}, new_shape_infer, pad_to_4d));
+    }
+
+    // New shape infer keeps a lower rank constant, which NUMPY broadcasting aligns with the innermost dims
+    EXPECT_FALSE(bias_is_fused(ov::PartialShape{1, 1, 10, 1}, 10, ov::PartialShape{}, true));
+    EXPECT_FALSE(bias_is_fused(ov::PartialShape{1, 12, 16}, 12, ov::PartialShape{12, 1}, true));
+    EXPECT_TRUE(bias_is_fused(ov::PartialShape{1, 4, 10, 8}, 16, ov::PartialShape{16}, true));
+}
+
+TEST(prepare_primitive_fusing, dont_fuse_bias_to_fc_with_fused_swiglu) {
+    auto& engine = get_test_engine();
+
+    // FC [..., K] x [2N, K] -> [..., 2N] with a fused swiglu -> [..., N], followed by a sum with a per-N constant
+    auto check_bias_not_fused = [&](const ov::PartialShape& in_shape, int64_t n, const ov::PartialShape& add_shape, bool new_shape_infer) {
+        const size_t input_size = in_shape.size();
+        const int64_t k = in_shape[input_size - 1].get_length();
+        auto weights = engine.allocate_memory({ov::PartialShape{2 * n, k}, data_types::f32, format::bfyx});
+        auto add_data = engine.allocate_memory({add_shape, data_types::f32, format::bfyx});
+
+        // Legacy shape infer takes the swiglu output size from the primitive, as the plugin sets it
+        tensor swiglu_size;
+        if (!new_shape_infer) {
+            auto out_shape = in_shape;
+            out_shape[input_size - 1] = n;
+            swiglu_size = layout{out_shape, data_types::f32, format::bfyx}.get_tensor();
+        }
+
+        topology topology;
+        topology.add(input_layout("input", layout{in_shape, data_types::f32, format::bfyx}));
+        topology.add(data("weights", weights));
+        topology.add(data("add_data", add_data));
+        topology.add(fully_connected("fc", input_info("input"), "weights", "", input_size, 2));
+        topology.add(swiglu("swiglu", input_info("fc"), -1, n, ov::op::internal::GLU::GluType::Swish, 0, swiglu_size));
+        topology.add(eltwise("eltw", {input_info("swiglu"), input_info("add_data")}, eltwise_mode::sum));
+        topology.add(reorder("reorder", input_info("eltw"), format::bfyx, data_types::f32));
+
+        ExecutionConfig config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(new_shape_infer));
+        auto prog = program::build_program(engine, topology, config, false, true);
+
+        // fuse_swiglu fuses it only on GPUs with 128 or more EUs and without XMX, for f16 inputs and i4/u4 weights
+        std::map<primitive_id, std::vector<std::pair<primitive_id, size_t>>> fusing_history;
+        prog->fuse_nodes(prog->get_node("fc"), prog->get_node("swiglu"), &fusing_history);
+
+        program_wrapper::apply_opt_pass<prepare_primitive_fusing>(*prog);
+
+        // Fusing the sum as a bias would replace the FC by a new node without the swiglu, giving it 2N outputs
+        auto& fc = prog->get_node("fc").as<fully_connected>();
+        const auto& fused_prims = fc.get_fused_primitives();
+        EXPECT_FALSE(fc.bias_term());
+        EXPECT_TRUE(has_node(*prog, "eltw"));
+        EXPECT_TRUE(std::any_of(fused_prims.begin(), fused_prims.end(), [](const fused_primitive_desc& f_desc) {
+            return f_desc.is_type<swiglu>();
+        }));
+    };
+
+    for (auto new_shape_infer : {false, true}) {
+        SCOPED_TRACE(std::string(new_shape_infer ? "new" : "legacy") + " shape infer");
+        {
+            SCOPED_TRACE("2D FC");
+            check_bias_not_fused(ov::PartialShape{10, 8}, 16, ov::PartialShape{1, 16}, new_shape_infer);
+        }
+        {
+            SCOPED_TRACE("4D FC");
+            check_bias_not_fused(ov::PartialShape{1, 4, 10, 8}, 16, ov::PartialShape{1, 1, 1, 16}, new_shape_infer);
+        }
+    }
+    SCOPED_TRACE("dynamic FC");
+    check_bias_not_fused(ov::PartialShape{-1, 8}, 16, ov::PartialShape{1, 16}, true);
 }
 
 TEST(prepare_primitive_fusing, dont_combine_biases_shared_with_other_users) {

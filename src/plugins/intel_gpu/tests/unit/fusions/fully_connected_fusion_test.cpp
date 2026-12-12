@@ -602,7 +602,8 @@ class fc_int8_inputs_fused_fp32_sum : public FullyConnectedFusingTestOneDNN {
 public:
     void run_test(bool is_caching_test = false) {
         auto p = GetParam();
-        auto shift_layout = layout{ ov::PartialShape{p.weights_shape[0]}, p.default_type, p.default_format };
+        // One shift per output feature; legacy shape infer would broadcast a 1D [N] constant along the batch
+        auto shift_layout = get_bias_layout(p);
 
         create_topologies(
             input_layout("input", get_input_layout(p)),
