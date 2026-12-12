@@ -290,7 +290,9 @@ KVCacheCompressionMatcher::KVCacheCompressionMatcher(ov::element::Type compressi
                                                            input2_transpose_order,
                                                            output_transpose_order,
                                                            config,
-                                                           sdpa_node->get_output_type());
+                                                           sdpa_node->get_output_type(),
+                                                           sdpa_node->get_causal_mask_alignment(),
+                                                           sdpa_node->get_sliding_window_size());
 
         new_key_cache->set_friendly_name(key_cache_node->get_friendly_name());
         ov::copy_runtime_info(key_cache_node, new_key_cache);

@@ -17,6 +17,7 @@ set(GPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/dynamic_execution/skip_scatter_update_at_runtime.cpp
     ${CMAKE_CURRENT_LIST_DIR}/dynamic_execution/stateful_model.cpp
     ${CMAKE_CURRENT_LIST_DIR}/dynamic_execution/stateless_kv.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/dynamic_execution/gqa_stateful_beam_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/dynamic_execution/update_shape_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/dynamic_execution/zero_copy_output_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/fake_alignment/fc_fake_alignment_test.cpp
