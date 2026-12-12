@@ -288,7 +288,7 @@ void Gather::initSupportedPrimitiveDescriptors() {
 }
 
 void Gather::createPrimitive() {
-    if (isInPlace()) {
+    if (neverExecute()) {
         return;
     }
     m_threads_num = parallel_get_max_threads();
