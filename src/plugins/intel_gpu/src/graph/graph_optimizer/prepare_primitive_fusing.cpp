@@ -980,7 +980,9 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
 
             should_fuse |= input.is_type<normalize>() && data_type_traits::is_i8_u8(input.get_input_layout(0).data_type);
 
+#ifndef OV_GPU_VENDOR_NVIDIA
             should_fuse |= input.is_type<deconvolution>();
+#endif
 
             should_fuse |= input.is_type<permute>();
 
@@ -1165,9 +1167,11 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
             // oneDNN deconv uses conv backward-data internally, which does not support
             // float-to-int8 output narrowing (e.g., f16->u8). Prevent fusion in this case
             // to keep deconv output as float (optimized kernel) + separate quantize.
+#ifndef OV_GPU_VENDOR_NVIDIA
             should_fuse |= input_data.is_type<deconvolution>() && quantize_node.get_scale_shift_opt() &&
                            (!lo.has_all_enabled_onednn_impls_optimization_attribute() ||
                              in_dt_is_i8_u8 || !out_dt_is_i8_u8);
+#endif
 
             should_fuse |= input_data.is_type<gather>() && quantize_node.get_scale_shift_opt();
 
@@ -1247,7 +1251,9 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
                                                             { parents[parents.size() - 1 - i].first->get_output_layout() })) ||
                                       (parents[i].first->is_type<group_normalization>()) ||
                                       (parents[i].first->is_type<rms>()) ||
+#ifndef OV_GPU_VENDOR_NVIDIA
                                       (parents[i].first->is_type<deconvolution>()) ||
+#endif
                                       (parents[i].first->is_type<permute>()) ||
                                       (parents[i].first->is_type<resample>()) ||
                                       (parents[i].first->is_type<space_to_depth>()) ||

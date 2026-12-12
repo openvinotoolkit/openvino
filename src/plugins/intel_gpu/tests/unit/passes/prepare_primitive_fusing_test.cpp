@@ -14,8 +14,14 @@
 #include "intel_gpu/graph/network.hpp"
 #include "intel_gpu/graph/program.hpp"
 #include "intel_gpu/primitives/concatenation.hpp"
+#include "intel_gpu/primitives/activation.hpp"
+#include "intel_gpu/primitives/data.hpp"
+#include "intel_gpu/primitives/deconvolution.hpp"
+#include "intel_gpu/primitives/eltwise.hpp"
+#include "intel_gpu/primitives/input_layout.hpp"
 #include "intel_gpu/primitives/permute.hpp"
 #include "intel_gpu/primitives/pooling.hpp"
+#include "intel_gpu/primitives/reorder.hpp"
 #include "intel_gpu/primitives/scatter_update.hpp"
 #include "intel_gpu/runtime/engine.hpp"
 #include "pass_manager.h"
@@ -28,6 +34,45 @@
 
 using namespace cldnn;
 using namespace ::tests;
+
+#if defined(ENABLE_ONEDNN_FOR_GPU) && defined(OV_GPU_VENDOR_NVIDIA)
+TEST(prepare_primitive_fusing, does_not_fuse_deconvolution_activation_on_nvidia) {
+    auto& engine = get_test_engine();
+    auto weights = engine.allocate_memory({data_types::f32, format::oiyx, {1, 1, 2, 2}});
+    topology topology(input_layout("input", {data_types::f32, format::bfyx, {1, 1, 2, 2}}),
+                      data("weights", weights),
+                      deconvolution("deconv", input_info("input"), "weights", "", {2, 2}),
+                      activation("relu", input_info("deconv"), activation_func::relu),
+                      reorder("output", input_info("relu"), format::bfyx, data_types::f32));
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::use_onednn(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    auto prog = program::build_program(engine, topology, config, false, true);
+
+    program_wrapper::apply_opt_pass<prepare_primitive_fusing>(*prog);
+
+    EXPECT_TRUE(has_node(*prog, "relu"));
+}
+
+TEST(prepare_primitive_fusing, does_not_fuse_deconvolution_eltwise_on_nvidia) {
+    auto& engine = get_test_engine();
+    auto weights = engine.allocate_memory({data_types::f32, format::oiyx, {1, 1, 2, 2}});
+    topology topology(input_layout("input", {data_types::f32, format::bfyx, {1, 1, 2, 2}}),
+                      input_layout("extra", {data_types::f32, format::bfyx, {1, 1, 4, 4}}),
+                      data("weights", weights),
+                      deconvolution("deconv", input_info("input"), "weights", "", {2, 2}),
+                      eltwise("sum", {input_info("deconv"), input_info("extra")}, eltwise_mode::sum),
+                      reorder("output", input_info("sum"), format::bfyx, data_types::f32));
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::use_onednn(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    auto prog = program::build_program(engine, topology, config, false, true);
+
+    program_wrapper::apply_opt_pass<prepare_primitive_fusing>(*prog);
+
+    EXPECT_TRUE(has_node(*prog, "sum"));
+}
+#endif
 
 TEST(prepare_primitive_fusing, fuse_activation_to_fc_dyn) {
     auto& engine = get_test_engine();
