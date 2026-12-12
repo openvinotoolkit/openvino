@@ -447,7 +447,7 @@ jobs:
       # Upload build artifacts and logs
       #
       - name: Upload build logs
-        uses: ababushk/upload-artifact@ebc7d74ace101c08868aed05dba2aaf274b9a2c7 # main
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: build_logs
@@ -455,7 +455,7 @@ jobs:
           if-no-files-found: 'ignore'
 
       - name: Upload compile_commands
-        uses: ababushk/upload-artifact@ebc7d74ace101c08868aed05dba2aaf274b9a2c7 # main
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: steps.cmake_build_openvino.outcome == 'success'
         with:
           name: compile_commands_${{ inputs.os }}_${{ inputs.arch }}
@@ -464,7 +464,7 @@ jobs:
 
       - name: Upload OpenVINO package
         if: steps.pack_openvino_package.outcome == 'success'
-        uses: ababushk/upload-artifact@ebc7d74ace101c08868aed05dba2aaf274b9a2c7 # main
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: openvino_package
           path: ${{ env.BUILD_DIR }}/openvino_package.tar.gz
@@ -472,7 +472,7 @@ jobs:
 
       - name: Upload OpenVINO wheels
         if: ${{ inputs.arch != 'arm' && (steps.install_python_wheels.outcome == 'success' || steps.build_python_wheels.outcome == 'success') }}
-        uses: ababushk/upload-artifact@ebc7d74ace101c08868aed05dba2aaf274b9a2c7 # main
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: openvino_wheels
           path: ${{ env.INSTALL_WHEELS_DIR }}/wheels/*.whl
@@ -480,7 +480,7 @@ jobs:
 
       - name: Upload OpenVINO js package
         if: ${{ fromJSON(inputs.affected-components).JS_API && inputs.build-js && steps.pack_openvino_js_package.outcome == 'success' }}
-        uses: ababushk/upload-artifact@ebc7d74ace101c08868aed05dba2aaf274b9a2c7 # main
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: openvino_js_package
           path: ${{ env.BUILD_DIR }}/openvino_js_package.tar.gz
@@ -488,7 +488,7 @@ jobs:
 
       - name: Upload openvino-node NPM package
         if: ${{ fromJSON(inputs.affected-components).JS_API && inputs.build-js && steps.pack_openvino_node_npm_package.outcome == 'success' }}
-        uses: ababushk/upload-artifact@ebc7d74ace101c08868aed05dba2aaf274b9a2c7 # main
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: openvino_node_npm_package
           path: ${{ env.BUILD_DIR }}/openvino_node_npm_package.tar.gz
@@ -496,7 +496,7 @@ jobs:
 
       - name: Upload OpenVINO developer package
         if: steps.pack_openvino_developer_package.outcome == 'success'
-        uses: ababushk/upload-artifact@ebc7d74ace101c08868aed05dba2aaf274b9a2c7 # main
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: openvino_developer_package
           path: ${{ env.BUILD_DIR }}/developer_package.tar.gz
@@ -504,7 +504,7 @@ jobs:
 
       - name: Upload OpenVINO RPM packages
         if: ${{ inputs.build-rpm-packages && steps.build_rpm_packages.outcome == 'success' }}
-        uses: ababushk/upload-artifact@ebc7d74ace101c08868aed05dba2aaf274b9a2c7 # main
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: openvino_rpm_packages
           path: ${{ env.BUILD_DIR }}/*.rpm
@@ -512,7 +512,7 @@ jobs:
 
       - name: Upload OpenVINO debian packages
         if: ${{ inputs.build-debian-packages && steps.build_debian_packages.outcome == 'success' }}
-        uses: ababushk/upload-artifact@ebc7d74ace101c08868aed05dba2aaf274b9a2c7 # main
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: openvino_debian_packages
           path: ${{ env.BUILD_DIR }}/*.deb
@@ -520,7 +520,7 @@ jobs:
 
       - name: Upload OpenVINO tests package
         if: steps.pack_openvino_tests.outcome == 'success'
-        uses: ababushk/upload-artifact@ebc7d74ace101c08868aed05dba2aaf274b9a2c7 # main
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: openvino_tests
           path: ${{ env.BUILD_DIR }}/openvino_tests.tar.gz
@@ -528,7 +528,7 @@ jobs:
 
       - name: Upload coverage build notes
         if: ${{ inputs.upload-coverage-notes && steps.capture_coverage_main.outcome == 'success' }}
-        uses: ababushk/upload-artifact@ebc7d74ace101c08868aed05dba2aaf274b9a2c7 # main
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage_build_notes
           path: ${{ env.COVERAGE_NOTES_DIR }}
