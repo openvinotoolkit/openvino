@@ -30,6 +30,7 @@
 namespace ov::intel_cpu::node {
 
 enum ReduceLayoutType : uint8_t { reduce_ncsp, reduce_nspc, reduce_blocked };
+enum class PostOpsChannelAxis : uint8_t { C, H, W, Scalar };
 
 struct jit_reduce_config_params {
     ReduceLayoutType layout;
@@ -192,6 +193,7 @@ private:
     VectorDims src_dims;
     VectorDims process_dst_dims;
     VectorDims axes_for_reduction;
+    PostOpsChannelAxis post_ops_channel_axis = PostOpsChannelAxis::C;
     std::vector<int> raw_axes;
     std::vector<uint8_t> intermediate_buf;
 
