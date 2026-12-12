@@ -1,0 +1,19 @@
+{
+    "schema_version": "1.0",
+    "signature": "Failed to CreateArtifact: Unable to make request: ECONNRESET|Network",
+    "signature_hash": "82aa1e36edec3176",
+    "title": "Upload openvino_tests artifact fails with CreateArtifact ECONNRESET after successful RISC-V build",
+    "category": "Network",
+    "count": 1,
+    "first_seen": "2026-12-12T06:20:00Z",
+    "last_seen": "2026-12-12T06:20:00Z",
+    "recent_run_urls": [
+        "https://github.com/openvinotoolkit/openvino/actions/runs/48939887265"
+    ],
+    "affected_commits": [
+        "3bfa6f6de16749669c3ba127a511fccccfc39f62"
+    ],
+    "recent_timestamps": [
+        "2026-12-12T06:20:00Z"
+    ]
+}

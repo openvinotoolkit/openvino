@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-12-06-20-00-000-48939887265",
+  "timestamp": "2026-12-12T06:20:00Z",
+  "run_id": "48939887265",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48939887265",
+  "workflow_name": "Linux RISC-V (Ubuntu 24.04, Python 3.12)",
+  "commit_sha": "3bfa6f6de16749669c3ba127a511fccccfc39f62",
+  "pr_number": "40646",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40646",
+  "author": "bumbosiepsak",
+  "category": "Network",
+  "title": "Upload openvino_tests artifact fails with CreateArtifact ECONNRESET after successful RISC-V build",
+  "signature": "Failed to CreateArtifact: Unable to make request: ECONNRESET|Network",
+  "signature_hash": "82aa1e36edec3176",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build (RVV 1.0)",
+      "conclusion": "failure",
+      "symptom": "Step 'Upload openvino tests package' (ababushk/upload-artifact, artifact openvino_tests) failed with 'Failed to CreateArtifact: Unable to make request: ECONNRESET' after the build and the openvino_package upload had succeeded."
+    },
+    {
+      "name": "ci/gha_overall_status_linux_riscv",
+      "conclusion": "failure",
+      "symptom": "Aggregate status gate exits 1 because the upstream Build (RVV 1.0) job failed; not an independent failure."
+    }
+  ],
+  "key_errors": [
+    "2026-12-12T06:15:15.8186734Z Calling artifact.uploadArtifact with name 'openvino_tests', 1 file(s), root '/__w/openvino/openvino/build'",
+    "2026-12-12T06:15:31.0581521Z ##[error]Failed to CreateArtifact: Unable to make request: ECONNRESET",
+    "2026-12-12T06:15:31.0581521Z If you are using self-hosted runners, please make sure your runner has access to all GitHub endpoints",
+    "2026-12-12T06:15:33.3462102Z Artifact compile_commands_linux_riscv has been successfully uploaded! Final size is 286767 bytes. Artifact ID is 16601774452",
+    "2026-12-12T06:15:50.3762607Z ##[error]Process completed with exit code 1. (ci/gha_overall_status_linux_riscv)"
+  ],
+  "root_cause": "The Build (RVV 1.0) job compiled and packaged OpenVINO successfully. The openvino_package artifact upload succeeded at about 06:15:15. The following openvino_tests upload (path build/openvino_tests.tar.gz) failed about 15 seconds later when its CreateArtifact API request was reset with ECONNRESET, before any blob content was sent. The next upload (compile_commands_linux_riscv) succeeded about two seconds later, so the failure was a transient connection reset between the self-hosted runner (aks-linux-16-cores-32gb) and the GitHub artifact service, not a code or build defect. No retry was logged. The aggregate overall-status gate failed only because the build job failed. The PR changes (ConvertAvgPool14ToAvgPool1 in src/common/transformations) are unrelated to this upload step.",
+  "reproduction_steps": "N/A",
+  "recommended_actions": [
+    "Re-run the failed Build (RVV 1.0) job (or the whole Linux RISC-V workflow) to confirm the artifact upload succeeds; no code change is needed.",
+    "If ECONNRESET on CreateArtifact recurs for this runner pool, add a retry with backoff around the artifact upload steps in .github/workflows/linux_riscv.yml, or escalate to the runner/infra owners for the aks-linux-16-cores-32gb pool.",
+    "Keep the upload step fatal (if-no-files-found: error) so that real packaging failures are still reported; do not silence the step."
+  ],
+  "prevention_strategies": "Add bounded retries for artifact uploads that fail with transient network errors (ECONNRESET, ECONNREFUSED, ENOTFOUND on CreateArtifact) in the RISC-V and other Linux workflows that call ababushk/upload-artifact. Track recurrences through the pattern record 82aa1e36edec3176. Do not treat the aggregate status gate as an independent failure when a build job fails first.",
+  "historical_context": "Same error family, different error code: pattern 4e9cf236bf92d555 (CreateArtifact ENOTFOUND on a Windows runner, 2 occurrences) and pattern b6957c2b9e09de1c (CreateArtifact ECONNREFUSED on a self-hosted ARM64 runner, 3 occurrences). Investigation 2026-11-17-12-34-21-000-44068555035 saw a different ECONNRESET (model download in JS API tests), which has its own signature. This is the first recorded CreateArtifact ECONNRESET pattern."
+}
