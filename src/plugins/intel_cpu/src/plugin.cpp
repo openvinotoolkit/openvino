@@ -57,6 +57,7 @@
 #include "openvino/runtime/threading/executor_manager.hpp"
 #include "openvino/runtime/threading/istreams_executor.hpp"
 #include "openvino/runtime/weightless_properties_utils.hpp"
+#include "openvino/util/log.hpp"
 #include "openvino/util/xml_parse_utils.hpp"
 #include "sigstack_manager.h"
 #include "transformations/transformation_pipeline.h"
@@ -66,7 +67,7 @@
 #include "utils/denormals.hpp"
 #include "utils/graph_serializer/deserializer.hpp"
 #include "utils/graph_serializer/hsm_reader_handler.hpp"
-#include "utils/graph_serializer/serializer.hpp"
+#include "utils/graph_serializer/runtime_requirements.hpp"
 #include "utils/precision_support.h"
 #include "weights_cache.hpp"
 
@@ -431,6 +432,7 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
         }
     }
 #endif
+    store_producer_info(*cloned_model, conf);
     return std::make_shared<CompiledModel>(cloned_model, shared_from_this(), conf, false);
 }
 
@@ -513,7 +515,18 @@ ov::Any Plugin::get_property(const std::string& name, const ov::AnyMap& options)
             ov::AnyMap input_map = it->second.as<ov::AnyMap>();
             for (const auto& item : m_compiled_model_runtime_properties) {
                 auto it = input_map.find(item.first);
-                if (it == input_map.end() || it->second.as<std::string>() != item.second.as<std::string>()) {
+                if (it == input_map.end()) {
+                    res = false;
+                    break;
+                }
+                const auto blob_value = it->second.as<std::string>();
+                const auto runtime_value = item.second.as<std::string>();
+                if (item.first == "OV_VERSION") {
+                    if (!is_openvino_version_compatible(blob_value)) {
+                        res = false;
+                        break;
+                    }
+                } else if (blob_value != runtime_value) {
                     res = false;
                     break;
                 }
@@ -678,7 +691,14 @@ ov::Any Plugin::get_ro_property(const std::string& name, [[maybe_unused]] const 
         return decltype(ov::range_for_streams)::value_type(range);
     }
     if (name == ov::internal::caching_properties) {
-        std::vector<ov::PropertyName> cachingProperties = {ov::device::full_name};
+        // One cache entry per CPU model, so that CPUs sharing a cache directory do not overwrite each other's blob and
+        // a blob of a less capable CPU is not reused silently. The blob itself is not bound to the CPU model: on
+        // import, only the runtime requirements stored in it decide whether it can run on the current CPU.
+        // The precision hints are part of the key as well: an imported blob keeps the inference precision it was
+        // compiled with, so a compilation with other hints must not reuse it
+        std::vector<ov::PropertyName> cachingProperties = {ov::device::full_name,
+                                                           ov::hint::inference_precision,
+                                                           ov::hint::execution_mode};
         return decltype(ov::internal::caching_properties)::value_type(std::move(cachingProperties));
     }
     if (name == ov::intel_cpu::denormals_optimization) {
@@ -791,7 +811,7 @@ static bool get_cache_decrypt_fn(const ov::AnyMap& config, CacheDecrypt& decrypt
     }
 }
 
-static void validate_runtime_requirements(const char* base_ptr, size_t total_bytes, size_t& offset) {
+static std::string validate_runtime_requirements(const char* base_ptr, size_t total_bytes, size_t& offset) {
     // requirements_magic
     OPENVINO_ASSERT(offset + sizeof(uint64_t) <= total_bytes,
                     "[CPU] Cannot import compiled blob: buffer underflow reading magic.");
@@ -800,15 +820,6 @@ static void validate_runtime_requirements(const char* base_ptr, size_t total_byt
     offset += sizeof(requirements_magic);
     OPENVINO_ASSERT(requirements_magic == runtime_requirements_magic,
                     "[CPU] Cannot import compiled blob: incompatible runtime requirements magic.");
-
-    // requirements_version
-    OPENVINO_ASSERT(offset + sizeof(uint32_t) <= total_bytes,
-                    "[CPU] Cannot import compiled blob: buffer underflow reading version.");
-    uint32_t requirements_version = 0;
-    std::memcpy(&requirements_version, base_ptr + offset, sizeof(requirements_version));
-    offset += sizeof(requirements_version);
-    OPENVINO_ASSERT(requirements_version == runtime_requirements_version,
-                    "[CPU] Cannot import compiled blob: incompatible runtime requirements version.");
 
     // runtime_requirements
     OPENVINO_ASSERT(offset + sizeof(uint64_t) <= total_bytes,
@@ -820,43 +831,45 @@ static void validate_runtime_requirements(const char* base_ptr, size_t total_byt
                     "[CPU] Cannot import compiled blob: corrupted runtime requirements block.");
     std::string runtime_requirements(base_ptr + offset, static_cast<size_t>(reqs_size));
     offset += static_cast<size_t>(reqs_size);
-    OPENVINO_ASSERT(is_runtime_requirements_compatible(runtime_requirements),
-                    "[CPU] Cannot import compiled blob: it was built for a different runtime "
-                    "configuration (OpenVINO version/isa mismatch) and cannot be executed on "
-                    "this device.\n"
-                    "  blob:    ",
-                    runtime_requirements,
-                    "\n"
-                    "  current: ",
-                    build_runtime_requirements());
+    const auto reason = check_runtime_requirements(runtime_requirements);
+    OPENVINO_ASSERT(reason.empty(),
+                    "[CPU] Cannot import compiled blob: its runtime requirements are not met by this runtime or "
+                    "device: ",
+                    reason,
+                    ".\n"
+                    "  blob requirements: ",
+                    runtime_requirements);
+    return runtime_requirements;
 }
 
-static void read_header(std::istream& model_stream) {
-    constexpr size_t max_header_footprint =
-        sizeof(uint64_t) + sizeof(uint32_t) + sizeof(uint64_t) + runtime_requirements_max_size;
+static std::string read_header(std::istream& model_stream) {
+    constexpr size_t max_header_footprint = sizeof(uint64_t) + sizeof(uint64_t) + runtime_requirements_max_size;
     std::vector<char> header_buffer(max_header_footprint);
 
     model_stream.read(header_buffer.data(), static_cast<std::streamsize>(max_header_footprint));
     size_t bytes_read = static_cast<size_t>(model_stream.gcount());
 
-    OPENVINO_ASSERT(bytes_read >= (sizeof(uint64_t) + sizeof(uint32_t) + sizeof(uint64_t)),
+    OPENVINO_ASSERT(bytes_read >= (sizeof(uint64_t) + sizeof(uint64_t)),
                     "[CPU] Cannot import compiled blob: failed to read minimal requirements header.");
 
     size_t offset = 0;
-    validate_runtime_requirements(header_buffer.data(), bytes_read, offset);
+    auto runtime_requirements = validate_runtime_requirements(header_buffer.data(), bytes_read, offset);
 
     // Clear stream flags in case we hit EOF while over-reading into our fixed scratch buffer
     model_stream.clear();
 
     std::streamoff remaining_unread_bytes = static_cast<std::streamoff>(bytes_read - offset);
     model_stream.seekg(-remaining_unread_bytes, std::ios_base::cur);
+    return runtime_requirements;
 }
 
 static HsmModelDeserializer::Sections read_hsm_sections(const ov::runtime::hsm::Reader& reader,
-                                                        std::shared_ptr<ov::AlignedBuffer> source_blob) {
+                                                        std::shared_ptr<ov::AlignedBuffer> source_blob,
+                                                        std::string& runtime_requirements) {
     HsmReaderHandler handler{std::move(source_blob)};
     HsmReaderHandler::check_manifest(reader);
     handler.read_sections(reader);
+    runtime_requirements = handler.runtime_requirements.value_or(std::string{});
     return {std::move(handler.model_struct), std::move(handler.weights)};
 }
 
@@ -869,23 +882,24 @@ std::shared_ptr<ov::ICompiledModel> Plugin::import_model(std::istream& model_str
 
     const auto blob_start = model_stream.tellg();
     if (auto reader = ov::runtime::hsm::Reader::open(model_stream)) {
-        HsmModelDeserializer deserializer(read_hsm_sections(*reader, nullptr),
+        std::string hsm_runtime_requirements;
+        HsmModelDeserializer deserializer(read_hsm_sections(*reader, nullptr, hsm_runtime_requirements),
                                           get_core(),
                                           decrypt,
                                           decrypt_from_string,
                                           origin_weights_path);
-        return deserialize_model(deserializer, config);
+        return deserialize_model(deserializer, config, std::move(hsm_runtime_requirements));
     }
 
     // Not an HSM container: rewind and read the legacy layout.
     model_stream.clear();
     model_stream.seekg(blob_start);
 
-    read_header(model_stream);
+    auto runtime_requirements = read_header(model_stream);
 
     ModelDeserializer deserializer(model_stream, get_core(), decrypt, decrypt_from_string, origin_weights_path);
 
-    return deserialize_model(deserializer, config);
+    return deserialize_model(deserializer, config, std::move(runtime_requirements));
 }
 
 std::shared_ptr<ov::ICompiledModel> Plugin::import_model(const ov::Tensor& model_tensor,
@@ -904,26 +918,28 @@ std::shared_ptr<ov::ICompiledModel> Plugin::import_model(const ov::Tensor& model
 
     if (auto reader = ov::runtime::hsm::Reader::open(reinterpret_cast<const std::byte*>(base_ptr), total_bytes)) {
         auto source_blob = std::make_shared<ov::SharedBuffer<ov::Tensor>>(base_ptr, total_bytes, model_tensor);
-        HsmModelDeserializer deserializer(read_hsm_sections(*reader, std::move(source_blob)),
+        std::string hsm_runtime_requirements;
+        HsmModelDeserializer deserializer(read_hsm_sections(*reader, std::move(source_blob), hsm_runtime_requirements),
                                           get_core(),
                                           decrypt,
                                           decrypt_from_string,
                                           origin_weights_path);
-        return deserialize_model(deserializer, config);
+        return deserialize_model(deserializer, config, std::move(hsm_runtime_requirements));
     }
 
     size_t offset = 0;
-    validate_runtime_requirements(base_ptr, total_bytes, offset);
+    auto runtime_requirements = validate_runtime_requirements(base_ptr, total_bytes, offset);
     std::shared_ptr<ov::AlignedBuffer> model_buffer =
         std::make_shared<ov::SharedBuffer<ov::Tensor>>(base_ptr + offset, total_bytes - offset, model_tensor);
 
     ModelDeserializer deserializer(model_buffer, get_core(), decrypt, decrypt_from_string, origin_weights_path);
 
-    return deserialize_model(deserializer, config);
+    return deserialize_model(deserializer, config, std::move(runtime_requirements));
 }
 
 std::shared_ptr<ov::ICompiledModel> Plugin::deserialize_model(ModelDeserializerBase& deserializer,
-                                                              const ov::AnyMap& config) const {
+                                                              const ov::AnyMap& config,
+                                                              std::string runtime_requirements) const {
     std::shared_ptr<ov::Model> model;
     deserializer >> model;
 
@@ -939,10 +955,32 @@ std::shared_ptr<ov::ICompiledModel> Plugin::deserialize_model(ModelDeserializerB
         _config.erase(it);
     }
     conf.readProperties(_config, modelType);
+    if (const auto ignored = apply_producer_precision(*model, conf);
+        ignored.has_value() && conf.logLevel >= ov::log::Level::WARNING) {
+        ov::util::LogHelper(ov::util::LOG_TYPE::_LOG_TYPE_WARNING, __FILE__, __LINE__).stream()
+            << "[CPU] The requested inference precision " << ignored.value()
+            << " is ignored for the imported compiled model: it was compiled for inference precision "
+            << conf.inferencePrecision << ", which is used. Compile the model with the requested precision instead.";
+    }
+    if (const auto missing = capabilities_missing_on_producer(*model);
+        !missing.empty() && conf.logLevel >= ov::log::Level::WARNING) {
+        auto log = ov::util::LogHelper(ov::util::LOG_TYPE::_LOG_TYPE_WARNING, __FILE__, __LINE__);
+        log.stream() << "[CPU] The imported compiled model was produced on a less capable CPU (without ";
+        for (size_t i = 0; i < missing.size(); ++i) {
+            log.stream() << (i == 0 ? "" : ", ") << missing[i];
+        }
+        log.stream() << "). It runs correctly here, but may be slower than the model compiled on this CPU; "
+                        "recompile the model for optimal performance.";
+    }
 
     // import config props from caching model
     calculate_streams(conf, model, true);
-    auto compiled_model = std::make_shared<CompiledModel>(model, shared_from_this(), conf, loaded_from_cache);
+    auto compiled_model = std::make_shared<CompiledModel>(model,
+                                                          shared_from_this(),
+                                                          conf,
+                                                          loaded_from_cache,
+                                                          nullptr,
+                                                          std::move(runtime_requirements));
     return compiled_model;
 }
 }  // namespace ov::intel_cpu
