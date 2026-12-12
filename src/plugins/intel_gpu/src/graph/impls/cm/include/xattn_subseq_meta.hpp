@@ -19,5 +19,6 @@
 #    define XATTN_META_BUF_OFF_MASK_WG 13
 #    define XATTN_META_BLOCK_IDX_BEGIN 14
 #    define XATTN_META_WG_OFFSET       15
-#    define XATTN_META_STRIDE          16
+#    define XATTN_META_THRESH          16  // xattention_threshold of this subsequence, stored as float bits
+#    define XATTN_META_STRIDE          17
 #endif
