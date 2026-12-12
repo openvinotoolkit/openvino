@@ -251,6 +251,36 @@ TEST(GGUFWeight, DenseQ6KKeepsGroup16Scales) {
     EXPECT_EQ(weight_layout(model).scale_groups, kRows * kCols / 16);
 }
 
+TEST(GGUFWeight, NativeQ6KEmbeddingTakesQ8_0COnlyWhenAsked) {
+    using namespace ov::frontend::gguf;
+    const auto* mode = std::getenv("OV_GGUF_EMBEDDING_Q8_0_C");
+    const bool q8_0_c = mode && *mode && std::strcmp(mode, "0") != 0;
+    const auto bytes = load_npy<uint8_t>("q6_k_qbytes");
+    const auto ref = load_npy<float>("q6_k_deq");
+    GgufTensor tensor;
+    tensor.type = GGUF_TYPE_Q6_K;
+    tensor.bsize = bytes.size();
+    tensor.num_weights = kRows * kCols;
+    tensor.weights_data = bytes.data();
+    WeightTensors extracted{ov::Tensor(ov::element::i8, {kRows, kCols}),
+                            ov::Tensor(ov::element::f16, {kRows, kCols / 16}),
+                            {}};
+    gguf_fill_sym(tensor, extracted.weight, extracted.scales);
+    for (const std::string name : {"token_embd.weight", "output.weight", "blk.0.ffn_down.weight"}) {
+        SCOPED_TRACE(name);
+        const auto node = make_weight_node(extracted, GGUF_TYPE_Q6_K, name);
+        const auto model = std::make_shared<ov::Model>(ov::OutputVector{node}, ov::ParameterVector{});
+        const bool per_row = q8_0_c && name != "blk.0.ffn_down.weight";
+        EXPECT_EQ(weight_layout(model).scale_groups, per_row ? kRows : kRows * kCols / 16);
+        const auto out = run_on_cpu(model, {});
+        ASSERT_EQ(out.get_size(), ref.size());
+        float max_diff = 0.f;
+        for (size_t i = 0; i < ref.size(); ++i)
+            max_diff = std::max(max_diff, std::fabs(out.data<float>()[i] - ref[i]));
+        EXPECT_LE(max_diff, kTolRequant);
+    }
+}
+
 TEST(GGUFWeight, Q8_1SuppliedDecoderPreservesHigherRankShape) {
     const auto bytes = load_npy<uint8_t>("q8_1_qbytes");
     const auto reference = load_npy<float>("q8_1_deq");
