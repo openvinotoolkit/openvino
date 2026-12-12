@@ -2998,6 +2998,13 @@ ov::RemoteTensor create_tensor(ov::intel_gpu::ocl::ClContext context,
             OPENVINO_THROW("Unsupported tensor allocation type");
     }
 }
+
+std::pair<ov::Coordinate, ov::Coordinate> make_inner_roi_bounds(const ov::Shape& shape) {
+    ov::Coordinate begin(shape.size(), 0);
+    ov::Coordinate end(shape);
+    begin[0] = end[0] - 1;
+    return {begin, end};
+}
 }  // namespace
 
 TEST(RemoteTensor, smoke_LockableHandling) {
@@ -3082,6 +3089,28 @@ TEST_P(RemoteTensor, smoke_CopyFrom) {
         roi_second_remote_tensor.copy_to(result_host_tensor);
 
         compare_tensors(roi_host_tensor_ref, result_host_tensor);
+
+        // Nested ROI (last slice along axis 0): host -> nested remote and nested remote -> nested remote.
+        const auto [inner_begin, inner_end] = make_inner_roi_bounds(roi_host_tensor_ref.get_shape());
+        auto inner_second_remote = ov::RemoteTensor(roi_second_remote_tensor, inner_begin, inner_end);
+        auto inner_host_tensor = ov::Tensor(type, inner_second_remote.get_shape());
+        init_tensor(inner_host_tensor);
+        inner_second_remote.copy_from(inner_host_tensor);
+
+        auto expected_outer = ov::Tensor(type, roi_host_tensor_ref.get_shape());
+        roi_host_tensor_ref.copy_to(expected_outer);
+        inner_host_tensor.copy_to(ov::Tensor(expected_outer, inner_begin, inner_end));
+
+        auto full_result_host_tensor = ov::Tensor(type, second_remote_tensor.get_shape());
+        second_remote_tensor.copy_to(full_result_host_tensor);
+        compare_tensors(expected_outer, ov::Tensor(full_result_host_tensor, p.begin, p.end));
+
+        first_remote_tensor.copy_from(host_tensor_ref);
+        auto inner_first_remote = ov::RemoteTensor(ov::RemoteTensor(first_remote_tensor, p.begin, p.end), inner_begin, inner_end);
+        inner_second_remote.copy_from(inner_first_remote);
+
+        second_remote_tensor.copy_to(full_result_host_tensor);
+        compare_tensors(roi_host_tensor_ref, ov::Tensor(full_result_host_tensor, p.begin, p.end));
     } else {
         second_remote_tensor.copy_from(host_tensor_ref);
 
@@ -3132,6 +3161,28 @@ TEST_P(RemoteTensor, smoke_CopyTo) {
         roi_second_remote_tensor.copy_to(result_host_tensor);
 
         compare_tensors(roi_host_tensor_ref, result_host_tensor);
+
+        // Nested ROI (last slice along axis 0): nested remote -> host, host -> nested remote, and nested remote -> nested remote.
+        host_tensor_ref.copy_to(second_remote_tensor);
+        const auto [inner_begin, inner_end] = make_inner_roi_bounds(roi_host_tensor_ref.get_shape());
+        auto inner_second_remote = ov::RemoteTensor(roi_second_remote_tensor, inner_begin, inner_end);
+        auto inner_result_host_tensor = ov::Tensor(type, inner_second_remote.get_shape());
+        inner_second_remote.copy_to(inner_result_host_tensor);
+        compare_tensors(ov::Tensor(roi_host_tensor_ref, inner_begin, inner_end), inner_result_host_tensor);
+
+        auto inner_host_tensor = ov::Tensor(type, inner_second_remote.get_shape());
+        init_tensor(inner_host_tensor);
+        inner_host_tensor.copy_to(inner_second_remote);
+        inner_second_remote.copy_to(inner_result_host_tensor);
+        compare_tensors(inner_host_tensor, inner_result_host_tensor);
+
+        host_tensor_ref.copy_to(first_remote_tensor);
+        auto inner_first_remote = ov::RemoteTensor(ov::RemoteTensor(first_remote_tensor, p.begin, p.end), inner_begin, inner_end);
+        inner_first_remote.copy_to(inner_second_remote);
+
+        auto full_result_host_tensor = ov::Tensor(type, second_remote_tensor.get_shape());
+        second_remote_tensor.copy_to(full_result_host_tensor);
+        compare_tensors(roi_host_tensor_ref, ov::Tensor(full_result_host_tensor, p.begin, p.end));
     } else {
         host_tensor_ref.copy_to(second_remote_tensor);
 
