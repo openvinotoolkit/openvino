@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-12-01-29-41-653-48885529892",
+  "timestamp": "2026-12-12T01:29:41Z",
+  "run_id": "48885529892",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48885529892",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "40547",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40547",
+  "author": "praasz",
+  "category": "Flaky Test",
+  "title": "CachingTest LoadMultiWithConfig_race import_model call count mismatch on Windows",
+  "signature": "Actual function call count doesnt match EXPECT_CALL import_model Expected called times Actual called times unsatisfied and active|Flaky Test",
+  "signature_hash": "43e136cf67333978",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "C++ unit tests / C++ unit tests",
+      "conclusion": "failure",
+      "symptom": "gtest CachingTest/CachingTest.LoadMultiWithConfig_race/ByModelName_testCache fails: import_model called 5 times, expected 6 (caching_test.cpp:2673)"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Aggregate status job; fails only because C++ unit tests failed"
+    }
+  ],
+  "key_errors": [
+    "caching_test.cpp(2673): error: Actual function call count doesn't match EXPECT_CALL(*mockPlugin, import_model(A<std::istream&>(), _))... Expected: to be called 6 times Actual: called 5 times - unsatisfied and active",
+    "caching_test.cpp(318): error: Value of: Mock::VerifyAndClearExpectations(mockPlugin.get()) Actual: false Expected: true",
+    "[  FAILED  ] CachingTest/CachingTest.LoadMultiWithConfig_race/ByModelName_testCache, where GetParam() = ((4-byte object <02-00 00-00>, \"ByModelName\", false), \"testCache\") (2054 ms)",
+    "##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "The C++ failure is the known LoadMultiWithConfig_race timing flake in src/inference/tests/functional/caching_test.cpp. The test loops multi-device compile and import calls for about 2 s (Caching LoadMulti Test completed. Tried 123 times). In one iteration the mocked import_model was called 5 times where 6 were expected, so the TearDown verification at caching_test.cpp:318 failed. The same gmock message already has 18 records in repo memory (pattern 43e136cf67333978) across unrelated PRs. PR 40547 changes only src/core files (constant.hpp, constant.cpp, weight_sharing_util.cpp and core tests), not the caching test or the inference core, so it is not the cause. The overall-status job only aggregates the failed job.",
+  "reproduction_steps": "Build OpenVINO with tests on Windows, then run the inference functional test binary with --gtest_filter=*CachingTest.LoadMultiWithConfig_race* in a loop. The failure is timing-dependent and appears in roughly 1 in 100 iterations in CI.",
+  "recommended_actions": [
+    "Re-run the failed jobs. The C++ failure is a known flake unrelated to PR 40547 (remediation requested through remediate_transient_failure).",
+    "Track the flake in src/inference/tests/functional/caching_test.cpp (LoadMultiWithConfig_race, around line 2644). Make the import_model expectations tolerant of multi-device cache timing, or bound the race loop, and link the existing flake ticket.",
+    "Review open rerun-pattern proposal PR #40636, which carries the same candidate string. It is not on master yet, so the rerunner does not match this string until it merges."
+  ],
+  "prevention_strategies": "Make call-count expectations in the race tests (LoadMulti_race and LoadMultiWithConfig_race) independent of loop timing, so a slow iteration does not produce an unsatisfied gmock expectation. Keep the loop duration and device count bounded.",
+  "historical_context": "Pattern 43e136cf67333978 (first seen 2026-07-13) now has 19 occurrences including this run. The previous occurrence was 2026-12-11T17:13:17Z (run 48813266179, PR 40981), which is inside the 12-hour window, so the 12-hour recurrence count is 2 and no escalation is needed. Related CachingTest LoadMulti_race patterns are 0528d54ff68248cd, 5f5789b1a8659a47 and 18324e8563a426a9."
+}
