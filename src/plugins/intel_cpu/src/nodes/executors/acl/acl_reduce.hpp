@@ -42,6 +42,14 @@ public:
     [[nodiscard]] bool isSupported(const ReduceAttrs& reduceAttrs,
                                    const std::vector<MemoryDescPtr>& srcDescs,
                                    const std::vector<MemoryDescPtr>& dstDescs) const override {
+        // The algorithms AclReduceExecutor::init accepts: a descriptor accepted here for another one (e.g. ReduceL2)
+        // would make ReduceExecutorFactory::makeExecutor throw instead of falling back to the reference.
+        if (reduceAttrs.operation != Algorithm::ReduceMax && reduceAttrs.operation != Algorithm::ReduceMin &&
+            reduceAttrs.operation != Algorithm::ReduceSum && reduceAttrs.operation != Algorithm::ReduceProd &&
+            reduceAttrs.operation != Algorithm::ReduceMean) {
+            DEBUG_LOG("ACL has no reduction primitive for the algorithm ", static_cast<int>(reduceAttrs.operation));
+            return false;
+        }
         if (reduceAttrs.axes.empty()) {
             DEBUG_LOG("ACL has no reduction primitive for an empty axes list");
             return false;
@@ -50,9 +58,18 @@ public:
             DEBUG_LOG("ACL common preconditions are not met");
             return false;
         }
+        // The ACL f16 reduction kernels accumulate in f16: a sum stops growing once half the f16 step exceeds the
+        // added values (e.g. at 32768 for values about 11), a mean overflows to inf although it fits f16, and a product
+        // rounds to f16 at every multiplication.
+        if (srcDescs[0]->getPrecision() == ov::element::f16 &&
+            (reduceAttrs.operation == Algorithm::ReduceSum || reduceAttrs.operation == Algorithm::ReduceMean ||
+             reduceAttrs.operation == Algorithm::ReduceProd)) {
+            DEBUG_LOG("ACL accumulates the f16 reductions in f16");
+            return false;
+        }
         if (reduceAttrs.operation == Algorithm::ReduceMean) {
             if (srcDescs[0]->getPrecision() != dstDescs[0]->getPrecision() ||
-                (srcDescs[0]->getPrecision() != ov::element::f32 && srcDescs[0]->getPrecision() != ov::element::f16)) {
+                srcDescs[0]->getPrecision() != ov::element::f32) {
                 DEBUG_LOG("NEReduceMean does not support precisions:",
                           " src[0]=",
                           srcDescs[0]->getPrecision(),

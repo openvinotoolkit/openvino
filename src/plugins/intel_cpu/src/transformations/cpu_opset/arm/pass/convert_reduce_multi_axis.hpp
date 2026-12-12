@@ -1,5 +1,6 @@
 // Copyright (C) 2018-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
+//
 
 #pragma once
 
@@ -11,7 +12,8 @@
  * Description:
  *     ConvertReduceMultiAxisBase detects Reduce operations that do not support
  *     multi-axis input by ACL: Min, Max, Sum, Prod. Multi-axis Reduce operation
- *     is replaced with a sequence of single-axe Reduce operations.
+ *     is replaced with a sequence of single-axe Reduce operations. A Reduce
+ *     for which the transformation callback returns true is left whole.
  *
  * Before:
  *
