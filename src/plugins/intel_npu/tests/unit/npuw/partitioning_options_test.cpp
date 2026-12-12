@@ -787,6 +787,94 @@ TEST(PartitioningOptionsTest, FuseUnfoldedMergesNonFoldOnlyRepeatedBlocks) {
     EXPECT_EQ(folded, N);
 }
 
+// Repeated branches whose "constant reader" nodes all share the friendly name "x", while one
+// "parameter reader" node already carries the name the de-duplication pass would generate.
+std::shared_ptr<ov::Model> build_model_with_dedup_name_collision(const std::size_t branches) {
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::Shape{1});
+    ov::ResultVector results;
+    for (std::size_t i = 0; i < branches; ++i) {
+        auto parameter_reader = std::make_shared<ov::op::v1::Add>(input, input);
+        parameter_reader->set_friendly_name(i == 1 ? "x_npuw_dedup_1" : "parameter_reader_" + std::to_string(i));
+        auto constant = std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{1}, std::vector<int>{1});
+        auto constant_reader = std::make_shared<ov::op::v1::Add>(parameter_reader, constant);
+        constant_reader->set_friendly_name("x");
+        results.push_back(std::make_shared<ov::op::v0::Result>(constant_reader));
+    }
+    return std::make_shared<ov::Model>(results, ov::ParameterVector{input});
+}
+
+TEST(PartitioningOptionsTest, DuplicateNameDeduplicationDoesNotCollideWithExistingNames) {
+    auto model = build_model_with_dedup_name_collision(12);
+    auto cfg = make_cfg({{"NPUW_ONLINE_PIPELINE", "REP"}, {"NPUW_ONLINE_MIN_SIZE", "1"}});
+
+    (void)ov::npuw::getPartitioning(model, cfg);
+
+    std::set<std::string> names;
+    for (const auto& node : model->get_ordered_ops()) {
+        EXPECT_TRUE(names.insert(node->get_friendly_name()).second)
+            << "Friendly name is not unique: " << node->get_friendly_name();
+    }
+}
+
+TEST(PartitioningOptionsTest, DuplicateNameDeduplicationSkipsSeveralExistingGeneratedNames) {
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::Shape{1});
+    ov::ResultVector results;
+    for (std::size_t i = 0; i < 8; ++i) {
+        auto add = std::make_shared<ov::op::v1::Add>(input, input);
+        add->set_friendly_name("x");
+        results.push_back(std::make_shared<ov::op::v0::Result>(add));
+    }
+    for (std::size_t i = 1; i <= 4; ++i) {
+        auto add = std::make_shared<ov::op::v1::Add>(input, input);
+        add->set_friendly_name("x_npuw_dedup_" + std::to_string(i));
+        results.push_back(std::make_shared<ov::op::v0::Result>(add));
+    }
+    auto model = std::make_shared<ov::Model>(results, ov::ParameterVector{input});
+    auto cfg = make_cfg({{"NPUW_ONLINE_PIPELINE", "NONE"}});
+
+    (void)ov::npuw::getPartitioning(model, cfg);
+
+    std::set<std::string> names;
+    for (const auto& node : model->get_ordered_ops()) {
+        EXPECT_TRUE(names.insert(node->get_friendly_name()).second)
+            << "Friendly name is not unique: " << node->get_friendly_name();
+    }
+}
+
+// Chained blocks: "x" reads a Constant at port 1, "parameter reader" reads the block input (a
+// Parameter of the folded function) at port 1. Block 1's parameter reader already carries the name
+// that the de-duplication pass would give to block 1's "x".
+TEST(PartitioningOptionsTest, DuplicateNameCollisionDoesNotMapConstantToParameterIndex) {
+    constexpr std::size_t N = 10;
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1});
+    std::shared_ptr<ov::Node> prev = input;
+    for (std::size_t i = 0; i < N; ++i) {
+        auto constant = std::make_shared<ov::op::v0::Constant>(ov::element::f32,
+                                                               ov::Shape{1},
+                                                               std::vector<float>{static_cast<float>(i + 1)});
+        auto constant_reader = std::make_shared<ov::op::v1::Add>(prev, constant);
+        constant_reader->set_friendly_name("x");
+        auto parameter_reader = std::make_shared<ov::op::v1::Add>(constant_reader, prev);
+        parameter_reader->set_friendly_name(i == 1 ? "x_npuw_dedup_1" : "parameter_reader_" + std::to_string(i));
+        auto relu = std::make_shared<ov::op::v0::Relu>(parameter_reader);
+        prev = std::make_shared<ov::op::v0::Tanh>(relu);
+    }
+    auto model = std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ov::op::v0::Result>(prev)},
+                                             ov::ParameterVector{input});
+    auto cfg = make_cfg({{"NPUW_FOLD", "YES"}, {"NPUW_ONLINE_KEEP_BLOCK_SIZE", "4"}});
+
+    ov::npuw::Partitioning partitioning;
+    ASSERT_NO_THROW(partitioning = ov::npuw::getPartitioning(model, cfg));
+    std::map<std::string, std::size_t> closure_calls;
+    for (const auto& subgraph : partitioning.subgraphs) {
+        if (!subgraph._funcall.empty() && !subgraph._lazy_closure.empty()) {
+            ++closure_calls[subgraph._funcall];
+        }
+    }
+    EXPECT_TRUE(std::any_of(closure_calls.begin(), closure_calls.end(), [](const auto& entry) {
+        return entry.second > 1;
+    }));
+}
 #ifdef NPU_PLUGIN_DEVELOPER_BUILD
 TEST(PartitioningOptionsTest, DumpFullWritesModelXmlIntoCurrentDirectory) {
     const auto temp_dir = make_unique_temp_path("npuw_dump_full_effect", "");
