@@ -23,7 +23,14 @@
   developing the right content. 
 * Complete the AI section in the [PR template](./.github/pull_request_template.md)
   for every PR and follow the [AI Usage Policy](./AI_USAGE_POLICY.md).
-* For Work In Progress, or checking test results early, use a Draft PR.
+* If you use AI to generate code or prepare a PR, we strongly recommend using the relevant
+  [OpenVINO skills](./.claude/skills) for repository-specific guidance.
+  Please review and validate the generated content yourself.
+* Keep your PR in draft while implementation or validation is
+  still in progress. Please mark it as ready for review once the work is
+  finalized and the relevant checks are complete.
+* Use an AI-assisted review using the [OpenVINO code review skill](.claude/skills/code-review/SKILL.md)
+  and consider AI review remarks.  
 
 
 ## Ensure Change Quality
@@ -37,9 +44,20 @@ for the updated results.
 Regardless of the automated tests, you should ensure the quality of your changes:
 
 * Test your changes locally:
-  * Make sure to double-check your code. 
-  * Run tests locally to identify and fix potential issues (execute test binaries 
-    from the artifacts directory, e.g. ``<source dir>/bin/intel64/Release/ieFuncTests``)
+   * Please double-check your code and validate the affected behavior.
+   * Before requesting a review, please run the affected unit and functional tests
+     locally on at least one platform available to you. (execute test binaries 
+     from the artifacts directory: ``<source dir>/bin/intel64/Release/``)
+   * Include the platform, relevant build configuration, test commands or filters,
+     and results in the "Details" section of the [PR template](./.github/pull_request_template.md).
+   * If a test is not applicable or cannot be run on your available platform,
+     please explain why and identify any remaining validation needs.
+* For performance or accuracy fixes, please provide before-and-after
+  performance and accuracy data for the affected workloads, using a
+  comparable baseline and configuration. Include the baseline revision,
+  hardware and software configuration, models or inputs, precision,
+  metrics, and commands needed to reproduce the results.
+  If either measurement is not applicable or unavailable, please explain why.
 * Before creating a PR, make sure that your branch is up to date with the latest 
   state of the branch you want to contribute to (e.g. git fetch upstream && git 
   merge upstream/master).
