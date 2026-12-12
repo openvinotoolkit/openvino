@@ -2,12 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include <array>
-#include <cstddef>
-#include <exception>
 #include <gmock/gmock-matchers.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+
+#include <array>
+#include <cstddef>
+#include <exception>
 #include <memory>
 #include <random>
 #include <thread>
@@ -124,18 +125,22 @@ TEST_P(ZeroTensorTests, CheckSetSmallerShape) {
     EXPECT_EQ(shape_size, zero_tensor->get_size());
     EXPECT_EQ(shape_size * element_type.size(), zero_tensor->get_byte_size());
 
-    auto data = zero_tensor->data();
-
     auto new_shape = Shape{1, 10, 10, 10};
     auto new_shape_size = ov::shape_size(new_shape);
-    // Reallocation is not required.
-    zero_tensor->set_shape(new_shape);
-    EXPECT_EQ(new_shape, zero_tensor->get_shape());
-    EXPECT_EQ(new_shape_size, zero_tensor->get_size());
-    EXPECT_EQ(new_shape_size * element_type.size(), zero_tensor->get_byte_size());
-    EXPECT_EQ(data, zero_tensor->data());
-    ASSERT_TRUE(
-        ::intel_npu::zeroUtils::get_l0_context_memory_allocation_id(init_struct->getContext(), zero_tensor->data()));
+    // set_shape() will force tensor reallocation for a smaller shape too, since it now reallocates
+    // whenever the byte capacity changes (not just when it grows). The new data pointer must also be
+    // a valid level zero address.
+    if (init_struct->getMutableCommandListExtVersion() >= ZE_MAKE_VERSION(1, 0)) {
+        zero_tensor->set_shape(new_shape);
+        EXPECT_EQ(new_shape, zero_tensor->get_shape());
+        EXPECT_EQ(new_shape_size, zero_tensor->get_size());
+        EXPECT_EQ(new_shape_size * element_type.size(), zero_tensor->get_byte_size());
+        ASSERT_TRUE(zero_tensor->memory_address_changed());
+        ASSERT_TRUE(::intel_npu::zeroUtils::get_l0_context_memory_allocation_id(init_struct->getContext(),
+                                                                                zero_tensor->data()));
+    } else {
+        ASSERT_THROW(zero_tensor->set_shape(new_shape), ov::Exception);
+    }
 }
 
 TEST_P(ZeroTensorTests, CheckSetBiggerShape) {

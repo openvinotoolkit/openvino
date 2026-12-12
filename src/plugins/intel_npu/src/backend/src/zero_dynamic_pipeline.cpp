@@ -24,7 +24,6 @@
 #include "zero_infer_request.hpp"
 
 namespace intel_npu {
-
 struct MemRefTypeImpl {
     npu_vm_runtime_mem_ref_handle_t _memRef;
 

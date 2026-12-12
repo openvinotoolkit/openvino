@@ -43,6 +43,23 @@ public:
      */
     ZeroTensor(const std::shared_ptr<ZeroInitStructsHolder>& init_structs, const ov::SoPtr<ov::ITensor>& user_tensor);
 
+    /**
+     * @brief Creates a ZeroTensor with the specified element type and shape, without allocating any backing memory.
+     *
+     * The tensor reports the given shape (get_shape()) immediately, so it can be used wherever the declared shape
+     * must satisfy a fixed bound (e.g. VM shape-prediction / buffer.subview or scf.for correctness checks) without
+     * having to reserve the (possibly very large) memory for it up front. The first call to set_shape() or
+     * allocate_data() performs the actual allocation.
+     * @param init_structs Shared pointer to the ZeroInitStructHolder instance that will provide the level zero context.
+     * @param element_type Data type of tensor elements
+     * @param shape Tensor shape to report before any memory is allocated
+     * @param is_input Indicates if the tensor is used as a network input ( true) or output (false)
+     */
+    static std::shared_ptr<ZeroTensor> create_lazy(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
+                                                   const ov::element::Type element_type,
+                                                   const ov::Shape& shape,
+                                                   const bool is_input);
+
     void* data() override;
     void* data(const ov::element::Type& type) override;
 
@@ -82,6 +99,15 @@ public:
     ~ZeroTensor() override;
 
 private:
+    // Tag type used to select the lazy-allocation delegating constructor invoked by create_lazy().
+    struct LazyAllocationTag {};
+
+    ZeroTensor(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
+               const ov::element::Type element_type,
+               const ov::Shape& shape,
+               const bool is_input,
+               LazyAllocationTag);
+
     void update_strides() const;
     size_t get_bytes_capacity() const;
 
