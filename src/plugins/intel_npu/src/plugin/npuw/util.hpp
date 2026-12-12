@@ -303,6 +303,23 @@ bool is_swa_kv_cache_name(const std::string& input_name);
 // by the SDPAToPagedAttention transformation).
 bool is_pa_kv_cache_name(const std::string& input_name);
 
+// The inputs of a PagedAttentionExtension op, as openvino/op/paged_attention.hpp
+// lists them. The token rows come first, the settings of the op start at Scale.
+namespace PAInput {
+enum : std::size_t {
+    Query,
+    Key,
+    Value,
+    KeyCache,
+    ValueCache,
+    PastLens,
+    SubsequenceBegins,
+    BlockIndices,
+    BlockIndicesBegins,
+    Scale,
+};
+}  // namespace PAInput
+
 // One-line tensor digest for log traces: LOG_VERB("x: " << TensorBrief{t}).
 // Tensors past kMaxStats elements, such as KV cache pools, print their shape only.
 struct TensorBrief {
