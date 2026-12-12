@@ -191,12 +191,29 @@ Convert3GatherMatmulMoeBlockToMoeOp::Convert3GatherMatmulMoeBlockToMoeOp(size_t 
             const bool any_u3 = std::any_of(weights.begin(), weights.end(), [](const ov::Output<ov::Node>& w) {
                 return w.get_element_type() == ov::element::u3;
             });
-            const size_t group_size = weight_group_size(weights[0], scales[0]);
-            if (group_size != std::numeric_limits<size_t>::max() && group_size % group_size_alignment != 0)
+            constexpr size_t per_channel = std::numeric_limits<size_t>::max();
+            std::array<size_t, 3> group_sizes{};
+            for (size_t i = 0; i < weights.size(); ++i)
+                group_sizes[i] = weight_group_size(weights[i], scales[i]);
+            // A GEMM with a single group (per-channel) is compatible with grouped ones only when its K equals the group
+            // size (e.g. K=128 with group 128 next to K=256 with group 128). K < group_size is not supported by the
+            // kernel: fall back to GatherMatmul
+            size_t group_size = per_channel;
+            for (const auto gs : group_sizes) {
+                if (gs != per_channel) {
+                    if (group_size != per_channel && group_size != gs)
+                        return false;
+                    group_size = gs;
+                }
+            }
+            if (group_size != per_channel && group_size % group_size_alignment != 0)
                 return false;
-            for (size_t i = 1; i < weights.size(); ++i) {
-                if (weight_group_size(weights[i], scales[i]) != group_size)
+            for (size_t i = 0; i < weights.size(); ++i) {
+                if (group_sizes[i] == per_channel && group_size != per_channel &&
+                    weight_logical_K(weights[i].get_shape()) != group_size)
                     return false;
+            }
+            for (size_t i = 1; i < weights.size(); ++i) {
                 // Gate and up share a kernel; down may differ in signedness and zero point, except for u3
                 const bool must_match = i == 1 || any_u3;
                 if (must_match && (is_signed(weights[i]) != is_signed(weights[0]) ||
