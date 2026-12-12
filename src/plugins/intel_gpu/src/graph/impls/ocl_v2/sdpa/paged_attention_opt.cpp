@@ -170,7 +170,8 @@ inline bool can_use_gqa_kernel(const kernel_impl_params& params, const PagedAtte
     return can_use_gqa_kernel;
 }
 
-// pa_small_q_opt.cl: query rows (tokens x heads of one KV group) handled by one subgroup, equal to the DPAS M tile
+// pa_small_q_opt.cl: query rows (tokens x heads of one KV group) handled by one subgroup, equal to the DPAS M tile.
+// A subgroup takes the rows of 8 / group size whole tokens; with a group size that does not divide 8 the rest are masked.
 constexpr size_t gqa_multi_tokens_rows_per_sg = 8;
 
 inline size_t get_gqa_multi_tokens_per_sg(const kernel_impl_params& params) {
@@ -248,7 +249,7 @@ inline bool supports_gqa_multi_tokens_dpas_kernel(const kernel_impl_params& para
 
     const auto desc = params.typed_desc<paged_attention>();
     const size_t kv_group_size = desc->heads_num / desc->kv_heads_num;
-    if (gqa_multi_tokens_rows_per_sg % kv_group_size != 0) {
+    if (kv_group_size > gqa_multi_tokens_rows_per_sg) {
         return false;
     }
 
@@ -296,6 +297,23 @@ inline bool token_major_gqa_small_q_context(const kernel_impl_params& params, si
     return static_cast<double>(max_context_len) >= 1536.0 * token_major_gqa_head_size_factor(params);
 }
 
+// KV group sizes that do not divide 8 (pa_small_q_opt.cl masks the rest of its 8-row tile) take pa_small_q_opt.cl when its
+// subgroups (subsequences x KV heads x 256-key partitions of the context, capped at the sliding window, x row subgroups)
+// reach this many per EU, otherwise the kernel picked without it. Fitted on Arc B390 (96 EUs) and Arc Pro B70 (256 EUs);
+// to be re-fitted in the follow-up selection PR.
+constexpr double masked_rows_small_q_subgroups_per_eu_compressed = 1.25;
+constexpr double masked_rows_small_q_subgroups_per_eu_f16 = 12.0;
+
+inline bool masked_rows_prefers_small_q(const kernel_impl_params& params, size_t max_tokens, size_t max_context_len) {
+    const auto desc = params.typed_desc<paged_attention>();
+    const size_t subsequences = params.memory_deps.at(PagedAttentionInputIdx::SUBSEQUENCE_BEGINS)->count() - 1;
+    const size_t context_len = desc->sliding_window > 0 ? std::min(max_context_len, desc->sliding_window + max_tokens) : max_context_len;
+    const size_t subgroups =
+        subsequences * desc->kv_heads_num * ceil_div(context_len, seq_len_partition_size) * ceil_div(max_tokens, get_gqa_multi_tokens_per_sg(params));
+    const double per_eu = get_kv_compressed(params) ? masked_rows_small_q_subgroups_per_eu_compressed : masked_rows_small_q_subgroups_per_eu_f16;
+    return static_cast<double>(subgroups) >= per_eu * params.get_device_info().execution_units_count;
+}
+
 // Speculative decoding validation step: MIXED stage where every subsequence has only a few new query tokens.
 // `sdpa_ocl_mixed`: the impl staged sdpa_ocl for MIXED (PagedAttentionOptImpl::sdpa_ocl_staged()).
 inline GQAMultiTokensKernel select_gqa_multi_tokens_kernel(const kernel_impl_params& params, const PagedAttentionStage& stage, bool sdpa_ocl_mixed) {
@@ -326,7 +344,12 @@ inline GQAMultiTokensKernel select_gqa_multi_tokens_kernel(const kernel_impl_par
 
     if (forced != GQAMultiTokensKernel::SMALL_Q) {
         const size_t max_context_len = get_max_context_len(params);
-        if (sdpa_ocl_mixed) {
+        const auto desc = params.typed_desc<paged_attention>();
+        if (gqa_multi_tokens_rows_per_sg % (desc->heads_num / desc->kv_heads_num) != 0) {
+            if (!masked_rows_prefers_small_q(params, max_subsequence_len, max_context_len)) {
+                return without_small_q;
+            }
+        } else if (sdpa_ocl_mixed) {
             if (token_major_gqa_prefers_fallback(params, max_subsequence_len, max_context_len)) {
                 return GQAMultiTokensKernel::FALLBACK;
             }
@@ -953,7 +976,7 @@ public:
 };
 
 // Speculative multi-token decode with GQA: one subgroup owns TOKENS_PER_SG query tokens x KV_HEADS_GROUP_SIZE heads
-// = 8 rows (the DPAS M tile); the K/V tile is dequantized into a single shared SLM buffer.
+// of the 8 rows of the DPAS M tile; the K/V tile is dequantized into a single shared SLM buffer.
 class PagedAttentionGeneratorSmallQ : public PagedAttentionGeneratorMultiTokens {
 public:
     PagedAttentionGeneratorSmallQ() : PagedAttentionGeneratorMultiTokens("pa_small_q_opt", "_gqa_multi_tokens") {}
