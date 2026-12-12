@@ -4,7 +4,8 @@
 # tensorflow 2.16.2 depends on numpy<2.0.0 and >=1.26.0; python_version >= "3.12"
 numpy==1.26.4; python_version < "3.12" or platform_system == "Darwin" and platform_machine == "x86_64"
 numpy==2.2.6; python_version >= "3.12" and (platform_system != "Darwin" or platform_machine != "x86_64")
-pytest==7.2.0
+pytest==7.2.0; python_version < "3.14"
+pytest==8.2.0; python_version >= "3.14"
 pytest-xdist[psutil]==3.6.1
 pytest-html==4.2.0
 transformers==4.45.1
