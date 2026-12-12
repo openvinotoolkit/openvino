@@ -47,6 +47,7 @@
 #include <algorithm>
 #include <memory>
 #include <chrono>
+#include <optional>
 
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof(a[0]))
 
@@ -673,5 +674,13 @@ void print_profiling_all_exectimes(const std::map<cldnn::primitive_id, cldnn::ne
 /// selected by `--device_suffix`. ov::Core resolves the plain "GPU" to the first enumerated device and ignores the
 /// flag, so full-pipeline tests that gate on `get_test_engine()` capabilities must compile against this name instead.
 std::string get_engine_gpu_device_name();
+
+/// Returns the JIT constants of the kernels of the implementation that the kernel selector creates for `node` with `params`
+/// (static or dynamic), e.g. to check which kernel variant it generates.
+std::string get_kernels_jit(const cldnn::program_node& node, const cldnn::kernel_impl_params& params);
+
+/// Returns the value of "#define <name> <value>" in a kernel JIT, or std::nullopt if <name> is not defined.
+/// Throws if <value> is not an integer literal.
+std::optional<int64_t> get_jit_int(const std::string& jit, const std::string& name);
 
 } // namespace tests

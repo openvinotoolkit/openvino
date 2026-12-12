@@ -3,9 +3,11 @@
 //
 
 #include "test_utils.h"
+#include <cstdlib>
 #include <iostream>
 
 #include "openvino/runtime/core.hpp"
+#include "primitive_inst.h"
 
 
 using namespace cldnn;
@@ -534,6 +536,32 @@ std::string get_engine_gpu_device_name() {
         }
     }
     return "GPU";
+}
+
+std::string get_kernels_jit(const cldnn::program_node& node, const cldnn::kernel_impl_params& params) {
+    auto impl_manager = node.type()->choose_impl(node, ImplementationManager::get_shape_type(params));
+    OPENVINO_ASSERT(impl_manager != nullptr, "No implementation for ", node.id());
+    std::string jit;
+    for (const auto& source : impl_manager->create(node, params)->get_kernels_source()) {
+        if (source) {
+            jit += source->jit;
+        }
+    }
+    return jit;
+}
+
+std::optional<int64_t> get_jit_int(const std::string& jit, const std::string& name) {
+    const std::string key = "#define " + name + " ";
+    const auto pos = jit.find(key);
+    if (pos == std::string::npos) {
+        return std::nullopt;
+    }
+    const auto begin = pos + key.size();
+    const auto value = jit.substr(begin, jit.find('\n', begin) - begin);
+    char* end = nullptr;
+    const int64_t result = std::strtoll(value.c_str(), &end, 10);
+    OPENVINO_ASSERT(!value.empty() && end == value.c_str() + value.size(), "#define ", name, " is not an integer: ", value);
+    return result;
 }
 
 }  // namespace tests
