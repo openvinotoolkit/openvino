@@ -36,10 +36,15 @@ void LLMContinuousKVCacheStrategy::on_initialize() {
     auto& generate_requests = m_req.m_generate_requests;
     if (generate_requests.size() > 1) {
         const auto& largest_request = generate_requests.back();
+        // Past KV and its DynamicQuantize scale/zp inputs are shared alike.
+        const auto is_shared_past = [](const std::string& name) {
+            return ov::npuw::util::starts_with(name, LLMInferRequest::layer_names::past_key_values) ||
+                   ov::npuw::util::isDQScaleOrZPKey(name) || ov::npuw::util::isDQScaleOrZPValue(name);
+        };
         std::unordered_map<std::string, ov::SoPtr<ov::ITensor>> largest_past_kv_tensors;
         for (const auto& input_port : largest_request->get_compiled_model()->inputs()) {
             const auto& input_name = input_port.get_any_name();
-            if (ov::npuw::util::starts_with(input_name, LLMInferRequest::layer_names::past_key_values)) {
+            if (is_shared_past(input_name)) {
                 largest_past_kv_tensors[input_name] = largest_request->get_tensor(input_port);
             }
         }
@@ -49,7 +54,7 @@ void LLMContinuousKVCacheStrategy::on_initialize() {
             auto& variant = generate_requests[i];
             for (const auto& input_port : variant->get_compiled_model()->inputs()) {
                 const auto& input_name = input_port.get_any_name();
-                if (ov::npuw::util::starts_with(input_name, LLMInferRequest::layer_names::past_key_values)) {
+                if (is_shared_past(input_name)) {
                     OPENVINO_ASSERT(largest_past_kv_tensors.find(input_name) != largest_past_kv_tensors.end(),
                                     "Unexpected input name: ",
                                     input_name);
