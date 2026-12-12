@@ -6,6 +6,7 @@
 
 #include <gmock/gmock.h>
 
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -16,6 +17,7 @@
 #include <vector>
 
 #include "common_test_utils/common_utils.hpp"
+#include "openvino/core/weight_sharing_util.hpp"
 #include "openvino/core/weights_prefetch.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/runtime/make_tensor.hpp"
@@ -916,6 +918,23 @@ static std::vector<std::shared_ptr<ov::Node>> make_mapped_constants(const std::s
         ops.push_back(std::make_shared<ov::op::v0::Constant>(ov::element::u8, ov::Shape{size}, buffer));
     }
     return ops;
+}
+
+TEST_F(SharedBufferTest, constant_source_buffer_evicts_range_outside_the_constant) {
+    const auto page = static_cast<size_t>(ov::util::get_system_page_size());
+    const auto mapping = std::make_shared<MockMappedMemory>(6 * page);
+    const auto root = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::MappedMemory>>>(mapping->data(),
+                                                                                            mapping->size(),
+                                                                                            mapping);
+    // The constant is a small view in the last page, the evicted range lies before it.
+    const auto slice =
+        std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(mapping->data() + 4 * page, 16, root);
+    ov::op::v0::Constant constant(ov::element::u8, ov::Shape{16}, slice);
+
+    const auto source = ov::wsh::Extension::get_constant_source_buffer(constant);
+    ASSERT_NE(source, nullptr);
+    EXPECT_CALL(*mapping, hint_evict_mock(page, 3 * page)).Times(1);
+    source->hint_evict(page, 3 * page);
 }
 
 TEST_F(SharedBufferTest, prefetch_scheduler_keeps_lookahead_window) {

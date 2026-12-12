@@ -21,6 +21,7 @@
 #include <utility>
 #include <vector>
 
+#include "constant_eviction.hpp"
 #include "cpu_memory.h"
 #include "cpu_types.h"
 #include "dnnl_extension_utils.h"
@@ -1159,7 +1160,9 @@ MemoryPtr Node::prepareWeightMemory(DnnlMemoryDescPtr dstWeightDesc, DnnlMemoryD
         srcWeightDesc = DnnlExtensionUtils::makeDescriptor(weightSrcDesc);
     }
 
+    bool repacked = false;
     auto create = [&]() {
+        repacked = true;
         Memory srcMemory{getEngine(), srcWeightDesc, edgeMem->getData()};
         MemoryPtr _ptr = std::make_shared<Memory>(getEngine(), dstWeightDesc);
         node::Reorder::reorderData(srcMemory,
@@ -1189,6 +1192,10 @@ MemoryPtr Node::prepareWeightMemory(DnnlMemoryDescPtr dstWeightDesc, DnnlMemoryD
     }
 
     (*privateWeightCache)[format] = ptr;
+
+    if (const auto& eviction = context->getConstantEvictionPlan(); eviction && repacked) {
+        eviction->onSourceReadComplete(edgeMem);
+    }
 
     return ptr;
 }
