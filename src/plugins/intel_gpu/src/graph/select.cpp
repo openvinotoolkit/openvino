@@ -28,12 +28,7 @@ layout select_inst::calc_output_layout(select_node const& node, kernel_impl_para
         output_size = tensor::max(input0_size, output_size);
     }
 
-    auto output_type = in_layout.data_type;
-    if (impl_param.has_fused_primitives()) {
-        output_type = impl_param.get_output_element_type();
-    }
-
-    return layout(output_type, in_layout.format, output_size);
+    return layout(in_layout.data_type, in_layout.format, output_size);
 }
 
 template<typename ShapeType>

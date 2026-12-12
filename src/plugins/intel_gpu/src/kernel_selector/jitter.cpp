@@ -2111,12 +2111,6 @@ JitConstants FusedOpsCodeGenerator::MakeOpJitConstants(const FusedOpsConfigurati
     bool floor_integer_div = false;
 
     const auto& dep_data = desc.dep_data;
-    auto get_input_graph_type = [&](const dep_info& dep) -> Datatype {
-        if (dep.dep_type == kernel_selector::DepType::ORIGINAL && dep.data_type == Datatype::UNSUPPORTED) {
-            return in_type;
-        }
-        return dep.data_type;
-    };
     int first_fused_ops_idx = -1;
     size_t dep_idx = 0;
     for (auto dep : dep_data) {
@@ -2149,62 +2143,43 @@ JitConstants FusedOpsCodeGenerator::MakeOpJitConstants(const FusedOpsConfigurati
 
     auto get_acc_t = [&]() -> Datatype {
         std::vector<Datatype> input_types;
-        for (const auto& dep : dep_data) {
-            input_types.push_back(get_input_graph_type(dep));
-        }
-
-        if (desc.GetType() == KernelType::ELTWISE) {
-            // Match EltwiseKernelBase::GetAccumulatorType: the output storage type must not widen or narrow arithmetic.
-            const bool int8_quantization = !input_types.empty() && std::all_of(input_types.begin(), input_types.end(), [](const Datatype type) {
-                return cldnn::one_of(type, {Datatype::INT8, Datatype::UINT8});
-            });
-            if (int8_quantization) {
-                return Datatype::INT32;
-            }
-
-            if (floor_integer_div && std::all_of(input_types.begin(), input_types.end(), [](const Datatype type) {
-                    return type == Datatype::INT16;
-                })) {
-                return Datatype::INT16;
-            }
-
-            const std::vector<Datatype> types_prioritized = {
-                Datatype::F32,
-                Datatype::BF16,
-                Datatype::F16,
-                Datatype::INT64,
-                Datatype::INT32,
-                Datatype::UINT32,
-            };
-            for (const auto type : types_prioritized) {
-                if (std::find(input_types.begin(), input_types.end(), type) != input_types.end()) {
-                    return GetComputeDatatype(type);
-                }
-            }
-
-            return Datatype::F32;
-        }
-
         for (const auto& output_tensor : desc.output_tensors) {
             input_types.push_back(output_tensor.GetDType());
         }
+        for (const auto& dep : dep_data) {
+            input_types.push_back(dep.data_type);
+        }
 
+        std::vector<Datatype> types_prioritized = { };
+        if (floor_integer_div) {
+            if (std::all_of(input_types.begin(), input_types.end(),
+                            [=](const Datatype& t) -> bool { return (t != Datatype::F32 && t != Datatype::F16 && t != Datatype::BF16); })) {
+                types_prioritized = { Datatype::INT64, Datatype::INT32, Datatype::UINT32, Datatype::INT16, Datatype::UINT16, Datatype::INT8, Datatype::UINT8 };
+                for (auto& type : types_prioritized) {
+                    if (std::any_of(input_types.begin(), input_types.end(),
+                                [=](const Datatype& t) -> bool { return (t == type); })) {
+                        return type;
+                    }
+                }
+            }
+        }
+        floor_integer_div = false;
+
+        // If at least one type is BF16, do calculations in F32
         if (std::find(input_types.begin(), input_types.end(), Datatype::BF16) != input_types.end()) {
             return Datatype::F32;
         }
 
-        for (const auto type : {Datatype::F32, Datatype::F16}) {
-            if (std::find(input_types.begin(), input_types.end(), type) != input_types.end()) {
+        types_prioritized.clear();
+        types_prioritized = { Datatype::F32, Datatype::F16 };
+        for (auto& type : types_prioritized) {
+            if (std::any_of(input_types.begin(), input_types.end(), [=](const Datatype& t) -> bool { return t == type; })) {
                 return type;
             }
         }
 
         return Datatype::F32;
     };
-    const auto accumulator_type = get_acc_t();
-    if (floor_integer_div && !cldnn::one_of(accumulator_type, {Datatype::INT8, Datatype::INT16, Datatype::INT32, Datatype::INT64})) {
-        floor_integer_div = false;
-    }
 
     auto get_input = [&](size_t index) -> std::string {
         const auto dep = dep_data[index];
@@ -2217,17 +2192,14 @@ JitConstants FusedOpsCodeGenerator::MakeOpJitConstants(const FusedOpsConfigurati
             }
             return GetInputVarName(dep.op_id, is_shuffled, shuffle_var);
         }();
-        auto input_type = get_input_graph_type(dep);
-        const auto variable_type = dep.dep_type == kernel_selector::DepType::ORIGINAL ? in_type : input_type;
-        input_name = DecodeComputeType(input_name, variable_type, vec_size);
-        if (variable_type != input_type) {
-            input_name = ConvertToType(input_name, input_type, vec_size);
-            input_name = DecodeComputeType(input_name, input_type, vec_size);
-        }
+        auto input_type = (dep.dep_type == kernel_selector::DepType::ORIGINAL)? in_type : dep.data_type;
+        // Decode bf16 inputs
+        input_name = DecodeComputeType(input_name, input_type, vec_size);
         input_type = GetComputeDatatype(input_type);
+        auto acc_t = get_acc_t();
 
-        if (input_type != accumulator_type) {
-            return ConvertToType(input_name, accumulator_type, vec_size);
+        if (input_type != acc_t) {
+            return ConvertToType(input_name, acc_t, vec_size);
         }
         return input_name;
     };
@@ -2258,15 +2230,12 @@ JitConstants FusedOpsCodeGenerator::MakeOpJitConstants(const FusedOpsConfigurati
             }
 
             auto tmp_var = out_var + "_tmp";
-            auto acc_t_type = GetType(accumulator_type, vec_size);
+            auto acc_t_type = GetType(get_acc_t(), vec_size);
             op_decls += "\\\n\t" + acc_t_type + " " + tmp_var + " = " + input_vars[0] + op + input_vars[1] + ";";
             if (floor_integer_div) {
                 auto tmp_var_rem = tmp_var + "_rem";
                 op_decls += "\\\n\t" + acc_t_type + " " + tmp_var_rem + " = " + input_vars[0] + " % " + input_vars[1] + ";";
-                const auto correction_one = Broadcast("1", accumulator_type, vec_size);
-                const auto correction_zero = Broadcast("0", accumulator_type, vec_size);
-                op_decls += "\\\n\t" + tmp_var + " -= " + "((" + tmp_var_rem + " != " + correction_zero + " && (" + input_vars[0] + " < " + correction_zero +
-                            ") != (" + input_vars[1] + " < " + correction_zero + ")) ? " + correction_one + " : " + correction_zero + ");";
+                op_decls += "\\\n\t" + tmp_var + " -= " + "((" + tmp_var_rem + " != 0 && (" + input_vars[0] + " < 0) != (" + input_vars[1] + " < 0)) ? 1 : 0);";
             }
             op_decls += "\\\n\t" + GetOutputType(vec_size) + " " + out_var + " = " + ConvertToOutputType(tmp_var, vec_size) + ";";
             break;
@@ -2652,8 +2621,7 @@ std::string FusedOpsCodeGenerator::GetOutputType(size_t vec_size, size_t idx) co
 std::string FusedOpsCodeGenerator::ConvertToType(std::string var, Datatype dt, size_t vec_size) {
     std::string ret = "convert_" + GetType(dt, vec_size) + "(" + var + ")";
     if (dt == Datatype::BF16) {
-        const auto float_var = "convert_" + GetType(Datatype::F32, vec_size) + "(" + var + ")";
-        ret = "CONVERT_BFLOAT16_AS_USHORT(" + float_var + ", " + toCodeString(vec_size) + ")";
+        ret = "CONVERT_BFLOAT16_AS_USHORT(" + var + ", " + toCodeString(vec_size) + ")";
     } else if (dt == Datatype::F8E4M3) {
         ret = "CONVERT_F8E4M3_AS_UCHAR(convert_" + GetType(Datatype::F16, vec_size) + "(" + var + "), " + toCodeString(vec_size) + ")";
     } else if (dt == Datatype::F8E5M2) {
