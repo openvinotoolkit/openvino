@@ -73,6 +73,8 @@ private:
 class WeightSharingContextAccessor {
 public:
     using UID_Type = TransformationWeightContextIDMapper::UID_Type;
+    using TensorImportAllocator =
+        std::function<ov::Tensor(UID_Type, const std::string&, const ov::element::Type&, const ov::Shape&)>;
 
     WeightSharingContextAccessor(const std::shared_ptr<ov::weight_sharing::Context>& context) : m_context(context) {}
 
@@ -96,7 +98,7 @@ public:
                                                                              const ov::Tensor& tensor);
 
     bool serialize_native_format(ov::npuw::orc::Stream& stream);
-    std::set<UID_Type> consume_from(ov::npuw::orc::Stream& stream, const ov::ICore& core);
+    std::set<UID_Type> consume_from(ov::npuw::orc::Stream& stream, const TensorImportAllocator& allocate);
 
 protected:
     static ov::Tensor tensor_from_shared_buffer(const ov::weight_sharing::WeightBuffer& shared_source);

@@ -1935,6 +1935,21 @@ std::shared_ptr<ov::npuw::LLMCompiledModel> ov::npuw::LLMCompiledModel::import_m
                                                 compiled->get_plugin()->get_core(),
                                                 "",
                                                 shared_weight_ctx_per_bank[bank_name]);
+            weights::TensorAllocModifiers tensor_modifiers;
+            auto collect_tensor_modifiers = [&](const std::shared_ptr<ICompiledModel_v0>& model) {
+                if (!model) {
+                    return;
+                }
+                if (auto* partitioned = dynamic_cast<CompiledModel*>(model.get())) {
+                    partitioned->collect_subgraph_tensor_modifiers(tensor_modifiers);
+                }
+            };
+            for (const auto& variant : compiled->m_generate_compiled_variants) {
+                collect_tensor_modifiers(variant);
+            }
+            collect_tensor_modifiers(compiled->m_prefill_compiled);
+            collect_tensor_modifiers(compiled->m_lm_head_compiled);
+            bank->set_tensor_import_modifiers(std::move(tensor_modifiers));
             stream&* bank;
 
             // Encoder embedding models are prefill-only: no kvcache/generate compiled models.

@@ -1746,6 +1746,9 @@ std::shared_ptr<ov::npuw::CompiledModel> ov::npuw::CompiledModel::deserialize_or
             child.expect_end();
             compiled->finalize_weights_bank();
         } else {
+            weights::TensorAllocModifiers tensor_modifiers;
+            compiled->collect_subgraph_tensor_modifiers(tensor_modifiers);
+            compiled->m_weights_bank->set_tensor_import_modifiers(std::move(tensor_modifiers));
             child_stream& * compiled->m_weights_bank;
             child.expect_end();
             compiled->reconstruct_closure();
@@ -2047,6 +2050,10 @@ std::shared_ptr<ov::npuw::weights::Bank> ov::npuw::CompiledModel::get_weights_ba
 
 void ov::npuw::CompiledModel::set_weights_bank(std::shared_ptr<ov::npuw::weights::Bank> bank) {
     m_weights_bank = std::move(bank);
+}
+
+void ov::npuw::CompiledModel::collect_subgraph_tensor_modifiers(weights::TensorAllocModifiers& tensor_modifiers) const {
+    tensor_modifiers.collect_weights_read_requirements(*this);
 }
 
 void ov::npuw::CompiledModel::finalize_weights_bank() {
@@ -3088,25 +3095,40 @@ bool ov::npuw::CompiledModel::unpack_required(const std::size_t idx, const std::
     return (closure.get_element_type() != iport.get_element_type());
 }
 
-bool ov::npuw::CompiledModel::is_read_by_host(const std::size_t idx, const std::size_t cidx) const {
+bool ov::npuw::CompiledModel::is_read_by_host(const std::size_t idx,
+                                              const std::size_t cidx,
+                                              const std::optional<ov::element::Type>& tensor_type) const {
     // True if the host reads this closure at inference time (host gather source, quantized gather source, or CPU
     // unpack because the closure type differs from the function's port type); such weights must stay cacheable.
     auto& comp_model_desc = m_compiled_submodels.at(idx);
-    const auto real_idx = comp_model_desc.replaced_by.value();
+    const auto real_idx = comp_model_desc.replaced_by.value_or(idx);
     auto& func_desc = m_compiled_submodels.at(real_idx);
+
+    if (is_read_by_host_routing(idx, cidx)) {
+        return true;
+    }
+
+    // Check if the closure needs to be unpacked on host due to type mismatch with the function's input port.
+    if (func_desc.compiled_model) {
+        const auto& iport = func_desc.compiled_model->inputs()[comp_model_desc.get_closure_param_id(cidx)];
+        const auto closure_type = tensor_type ? *tensor_type : comp_model_desc.lazy_closure[cidx].eval_meta().type;
+        if (closure_type != iport.get_element_type()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ov::npuw::CompiledModel::is_read_by_host_routing(const std::size_t idx, const std::size_t cidx) const {
+    const auto& comp_model_desc = m_compiled_submodels.at(idx);
+    const auto real_idx = comp_model_desc.replaced_by.value_or(idx);
+    const auto& func_desc = m_compiled_submodels.at(real_idx);
 
     // Source routing may be attached to either the call descriptor or the reusable function body.
     // The destination predicate is different: it checks the function body's compiled input.
     // That's why we check both the call descriptor and the reusable function body for host reads.
     for (const auto* d : {&comp_model_desc, &func_desc}) {
         if (d->is_host_read_gather_closure(cidx) || d->is_host_read_quantized_gather_closure(cidx)) {
-            return true;
-        }
-    }
-    // Check if the closure needs to be unpacked on host due to type mismatch with the function's input port.
-    if (func_desc.compiled_model) {
-        const auto& iport = func_desc.compiled_model->inputs()[comp_model_desc.get_closure_param_id(cidx)];
-        if (comp_model_desc.lazy_closure[cidx].eval_meta().type != iport.get_element_type()) {
             return true;
         }
     }

@@ -6,6 +6,9 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <cctype>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -776,6 +779,57 @@ public:
     }
 };
 }  // namespace ov::npuw
+
+TEST(SerializationTest, CollectsSharedTensorRequirementsWithoutLazyTensors) {
+    auto compiled = ov::npuw::CompiledModelDescSerializationAccess::make_serialized_compiled_model();
+    auto plugin = std::make_shared<NullPlugin>();
+    auto input_model = make_validation_model(3);
+
+    auto& body = ov::npuw::CompiledModelDescSerializationAccess::append_submodel(*compiled);
+    body.compiled_model =
+        ov::SoPtr<ov::ICompiledModel>{std::make_shared<MockSubCompiledModel>(input_model, plugin, ov::AnyMap{}, "NPU"),
+                                      {}};
+    body.closure.get().closure_uid = {10, 11, 12};
+    body.host_gather.dst_idx = 0;
+    body.host_gather.src_idx = 1;
+
+    auto& call = ov::npuw::CompiledModelDescSerializationAccess::append_submodel(*compiled);
+    call.replaced_by = 0;
+    call.closure.get().closure_uid = {10};
+    call.host_gather.dst_idx = 1;
+    call.host_gather.src_idx = 0;
+
+    ov::npuw::weights::TensorAllocModifiers tensor_modifiers;
+    compiled->collect_subgraph_tensor_modifiers(tensor_modifiers);
+
+    ASSERT_EQ(tensor_modifiers.by_uid.size(), 3);
+    EXPECT_FALSE(
+        tensor_modifiers.by_uid.at(10).get_allocation_modifiers("NPU").count(ov::intel_npu::tensor_type.name()));
+    EXPECT_FALSE(
+        tensor_modifiers.by_uid.at(11).get_allocation_modifiers("NPU").count(ov::intel_npu::tensor_type.name()));
+    const char* wc_env = std::getenv("OPENVINO_NPUW_WC_WEIGHTS");
+    std::string wc_value = wc_env ? wc_env : "";
+    std::transform(wc_value.begin(), wc_value.end(), wc_value.begin(), [](unsigned char ch) {
+        return std::tolower(ch);
+    });
+    const bool wc_enabled = wc_value.empty() || wc_value == "1" || wc_value == "true" || wc_value == "yes";
+    EXPECT_EQ(
+        tensor_modifiers.by_uid.at(12).get_allocation_modifiers("NPU").count(ov::intel_npu::tensor_type.name()) > 0,
+        wc_enabled);
+    EXPECT_FALSE(tensor_modifiers.by_uid.at(10)
+                     .get_allowable_import_modifiers(ov::element::f32, "NPU")
+                     .count(ov::intel_npu::tensor_type.name()));
+    EXPECT_FALSE(tensor_modifiers.by_uid.at(11)
+                     .get_allowable_import_modifiers(ov::element::f32, "NPU")
+                     .count(ov::intel_npu::tensor_type.name()));
+    EXPECT_EQ(tensor_modifiers.by_uid.at(12)
+                  .get_allowable_import_modifiers(ov::element::f32, "NPU")
+                  .count(ov::intel_npu::tensor_type.name()) > 0,
+              wc_enabled);
+    EXPECT_FALSE(tensor_modifiers.by_uid.at(12)
+                     .get_allowable_import_modifiers(ov::element::f16, "NPU")
+                     .count(ov::intel_npu::tensor_type.name()));
+}
 
 // FIXME: parametrize all the tests below
 
