@@ -11,6 +11,7 @@
 #include "bytecode_builder.hpp"
 #include "npu_bytecode_utils/instructions.hpp"
 #include "utils/common.hpp"
+#include "vm_runtime/mem_ref.hpp"
 #include "vm_runtime/virtual_machine.h"
 #include "vm_value_helpers.hpp"
 
@@ -534,59 +535,33 @@ std::vector<uint8_t> makeBufferParameterBytecode(BufferType::RankType rank, cons
 
 // Runs the loaded main entrypoint with one rank-0 output memref over output and returns the inference status
 npu_vm_result inferWithRankZeroOutput(npu_vm_engine* engine, int64_t& output) {
-    npu_vm_runtime_mem_ref_handle_t outputMemRef = nullptr;
-    if (npuVMRuntimeCreateMemRef(/*dimsCount=*/0, &outputMemRef) != NPU_VM_RUNTIME_RESULT_SUCCESS) {
-        ADD_FAILURE() << "npuVMRuntimeCreateMemRef failed for a rank-0 memref";
-        return NPU_VM_ERROR_UNKNOWN;
-    }
-    const MemRefGuard memRefGuard(outputMemRef);
-    if (npuVMRuntimeSetMemRef(outputMemRef,
-                              &output,
-                              &output,
-                              /*offset=*/0,
-                              /*pSizes=*/nullptr,
-                              /*pStrides=*/nullptr,
-                              /*dimsCount=*/0) != NPU_VM_RUNTIME_RESULT_SUCCESS) {
-        ADD_FAILURE() << "npuVMRuntimeSetMemRef failed for a rank-0 memref";
-        return NPU_VM_ERROR_UNKNOWN;
-    }
+    MemRef outputMemRef(/*dims=*/0);
+    outputMemRef.setArg(&output);
 
+    auto* outputHandle = reinterpret_cast<npu_vm_runtime_mem_ref_handle_t>(&outputMemRef);
     npu_vm_runtime_execute_params_t params{};
-    params.pOutputs = &outputMemRef;
+    params.pOutputs = &outputHandle;
     params.numOfOutputs = 1;
     return npu_vm_infer(engine, &params);
 }
 
 // Predicts the shape of one rank-0 output with the loaded output_shape function and returns the prediction status.
-// On success, dimsCount receives the rank the output memref reads back with, through null sizes and strides as the
-// plugin passes them for a rank-0 memref.
+// On success, dimsCount receives the rank the output memref ends up with.
 npu_vm_result predictRankZeroOutput(npu_vm_engine* engine, int64_t& dimsCount) {
-    npu_vm_runtime_mem_ref_handle_t outputMemRef = nullptr;
-    if (npuVMRuntimeCreateMemRef(/*dimsCount=*/0, &outputMemRef) != NPU_VM_RUNTIME_RESULT_SUCCESS) {
-        ADD_FAILURE() << "npuVMRuntimeCreateMemRef failed for a rank-0 memref";
-        return NPU_VM_ERROR_UNKNOWN;
-    }
-    const MemRefGuard memRefGuard(outputMemRef);
+    MemRef outputMemRef(/*dims=*/0);
 
+    auto* outputHandle = reinterpret_cast<npu_vm_runtime_mem_ref_handle_t>(&outputMemRef);
     npu_vm_runtime_predict_output_shape_params_t2 params{};
-    params.pOutputs = &outputMemRef;
+    params.pOutputs = &outputHandle;
     params.numOfOutputs = 1;
     const auto status = npu_vm_predict_output_shape(engine, &params);
     if (status != NPU_VM_SUCCESS) {
         return status;
     }
 
-    const void* basePtr = nullptr;
-    const void* data = nullptr;
-    int64_t offset = 0;
-    EXPECT_EQ(npuVMRuntimeParseMemRef(outputMemRef,
-                                      &basePtr,
-                                      &data,
-                                      &offset,
-                                      /*pSizes=*/nullptr,
-                                      /*pStrides=*/nullptr,
-                                      &dimsCount),
-              NPU_VM_RUNTIME_RESULT_SUCCESS);
+    EXPECT_TRUE(outputMemRef.sizes.empty());
+    EXPECT_TRUE(outputMemRef.strides.empty());
+    dimsCount = outputMemRef.dimsCount;
     return status;
 }
 
@@ -601,19 +576,11 @@ TEST_F(VirtualMachineInstructionTest, BufferCopyIntoMemRefParameterMatchesByteco
     ASSERT_EQ(loadEntrypoint(bytecode, NPU_VM_MAIN_INFERENCE_FUNCTION_NAME), NPU_VM_SUCCESS);
 
     std::vector<int64_t> output(kNumElements, 0);
-    std::vector<int64_t> sizes = {kNumElements};
-    std::vector<int64_t> strides = {1};
-
-    npu_vm_runtime_mem_ref_handle_t outputMemRef = nullptr;
-    ASSERT_EQ(npuVMRuntimeCreateMemRef(/*dimsCount=*/1, &outputMemRef), NPU_VM_RUNTIME_RESULT_SUCCESS);
-    // Destroy on scope exit so a failing assertion below does not leak the memref
-    const MemRefGuard outputMemRefGuard(outputMemRef);
-    ASSERT_EQ(npuVMRuntimeSetMemRef(outputMemRef, output.data(), output.data(), /*offset=*/0, sizes.data(),
-                                    strides.data(), /*dimsCount=*/1),
-              NPU_VM_RUNTIME_RESULT_SUCCESS);
+    MemRef outputMemRef(output.data(), output.data(), /*offset=*/0, {kNumElements}, {1}, /*dimsCount=*/1);
+    auto* outputHandle = reinterpret_cast<npu_vm_runtime_mem_ref_handle_t>(&outputMemRef);
 
     npu_vm_runtime_execute_params_t params{};
-    params.pOutputs = &outputMemRef;
+    params.pOutputs = &outputHandle;
     params.numOfOutputs = 1;
 
     EXPECT_EQ(npu_vm_infer(engine, &params), NPU_VM_SUCCESS);
@@ -722,40 +689,26 @@ TEST_F(VirtualMachineInstructionTest, PredictOutputShapeOfRankZeroAndRankedOutpu
     const auto bytecode = buildWithI64AtTypeIndexZero(function);
     ASSERT_EQ(loadEntrypoint(bytecode, NPU_VM_OUTPUT_SHAPE_PREDICTION_FUNCTION_NAME), NPU_VM_SUCCESS);
 
-    npu_vm_runtime_mem_ref_handle_t rankZeroMemRef = nullptr;
-    npu_vm_runtime_mem_ref_handle_t rankedMemRef = nullptr;
-    ASSERT_EQ(npuVMRuntimeCreateMemRef(/*dimsCount=*/0, &rankZeroMemRef), NPU_VM_RUNTIME_RESULT_SUCCESS);
-    const MemRefGuard rankZeroGuard(rankZeroMemRef);
-    ASSERT_EQ(npuVMRuntimeCreateMemRef(/*dimsCount=*/1, &rankedMemRef), NPU_VM_RUNTIME_RESULT_SUCCESS);
-    const MemRefGuard rankedGuard(rankedMemRef);
+    MemRef rankZeroMemRef(/*dims=*/0);
+    MemRef rankedMemRef(/*dims=*/1);
 
-    std::array<npu_vm_runtime_mem_ref_handle_t, 2> outputs = {rankZeroMemRef, rankedMemRef};
+    std::array<npu_vm_runtime_mem_ref_handle_t, 2> outputs = {
+        reinterpret_cast<npu_vm_runtime_mem_ref_handle_t>(&rankZeroMemRef),
+        reinterpret_cast<npu_vm_runtime_mem_ref_handle_t>(&rankedMemRef)};
     npu_vm_runtime_predict_output_shape_params_t2 params{};
     params.pOutputs = outputs.data();
     params.numOfOutputs = static_cast<uint32_t>(outputs.size());
     ASSERT_EQ(npu_vm_predict_output_shape(engine, &params), NPU_VM_SUCCESS);
 
-    const void* basePtr = nullptr;
-    const void* data = nullptr;
-    int64_t offset = 0;
-    int64_t dimsCount = -1;
-    ASSERT_EQ(npuVMRuntimeParseMemRef(rankZeroMemRef,
-                                      &basePtr,
-                                      &data,
-                                      &offset,
-                                      /*pSizes=*/nullptr,
-                                      /*pStrides=*/nullptr,
-                                      &dimsCount),
-              NPU_VM_RUNTIME_RESULT_SUCCESS);
-    EXPECT_EQ(dimsCount, 0);
+    EXPECT_EQ(rankZeroMemRef.dimsCount, 0);
+    EXPECT_TRUE(rankZeroMemRef.sizes.empty());
+    EXPECT_TRUE(rankZeroMemRef.strides.empty());
 
-    int64_t size = 0;
-    int64_t stride = 0;
-    ASSERT_EQ(npuVMRuntimeParseMemRef(rankedMemRef, &basePtr, &data, &offset, &size, &stride, &dimsCount),
-              NPU_VM_RUNTIME_RESULT_SUCCESS);
-    EXPECT_EQ(dimsCount, 1);
-    EXPECT_EQ(size, kRankedOutputDim);
-    EXPECT_EQ(stride, 1);
+    EXPECT_EQ(rankedMemRef.dimsCount, 1);
+    ASSERT_EQ(rankedMemRef.sizes.size(), 1U);
+    ASSERT_EQ(rankedMemRef.strides.size(), 1U);
+    EXPECT_EQ(rankedMemRef.sizes[0], kRankedOutputDim);
+    EXPECT_EQ(rankedMemRef.strides[0], 1);
 }
 
 // The compiler imports a rank-0 network input as a [1] buffer too, so a rank-0 input memref is read as one element.
@@ -778,36 +731,18 @@ TEST_F(VirtualMachineInstructionTest, RankZeroInputMemRefBindsToOneElementBuffer
 
     int64_t input = kInputValue;
     int64_t output = 0;
-    std::array<int64_t, 1> outputSizes = {1};
-    std::array<int64_t, 1> outputStrides = {1};
 
-    npu_vm_runtime_mem_ref_handle_t inputMemRef = nullptr;
-    npu_vm_runtime_mem_ref_handle_t outputMemRef = nullptr;
-    ASSERT_EQ(npuVMRuntimeCreateMemRef(/*dimsCount=*/0, &inputMemRef), NPU_VM_RUNTIME_RESULT_SUCCESS);
-    const MemRefGuard inputGuard(inputMemRef);
-    ASSERT_EQ(npuVMRuntimeCreateMemRef(/*dimsCount=*/1, &outputMemRef), NPU_VM_RUNTIME_RESULT_SUCCESS);
-    const MemRefGuard outputGuard(outputMemRef);
-    ASSERT_EQ(npuVMRuntimeSetMemRef(inputMemRef,
-                                    &input,
-                                    &input,
-                                    /*offset=*/0,
-                                    /*pSizes=*/nullptr,
-                                    /*pStrides=*/nullptr,
-                                    /*dimsCount=*/0),
-              NPU_VM_RUNTIME_RESULT_SUCCESS);
-    ASSERT_EQ(npuVMRuntimeSetMemRef(outputMemRef,
-                                    &output,
-                                    &output,
-                                    /*offset=*/0,
-                                    outputSizes.data(),
-                                    outputStrides.data(),
-                                    /*dimsCount=*/1),
-              NPU_VM_RUNTIME_RESULT_SUCCESS);
+    MemRef inputMemRef(/*dims=*/0);
+    inputMemRef.setArg(&input);
+    MemRef outputMemRef(&output, &output, /*offset=*/0, {1}, {1}, /*dimsCount=*/1);
+
+    auto* inputHandle = reinterpret_cast<npu_vm_runtime_mem_ref_handle_t>(&inputMemRef);
+    auto* outputHandle = reinterpret_cast<npu_vm_runtime_mem_ref_handle_t>(&outputMemRef);
 
     npu_vm_runtime_execute_params_t params{};
-    params.pInputs = &inputMemRef;
+    params.pInputs = &inputHandle;
     params.numOfInputs = 1;
-    params.pOutputs = &outputMemRef;
+    params.pOutputs = &outputHandle;
     params.numOfOutputs = 1;
 
     EXPECT_EQ(npu_vm_infer(engine, &params), NPU_VM_SUCCESS);

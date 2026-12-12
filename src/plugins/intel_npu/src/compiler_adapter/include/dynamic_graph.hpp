@@ -89,10 +89,8 @@ private:
 
     Logger _logger;
 
-    npu_vm_runtime_handle_t _engine = nullptr;
-    npu_vm_runtime_properties_t _engineProperties{};
-    npu_vm_runtime_version_t _apiVersion = NPU_VM_RUNTIME_VERSION_2_0;
-    // Set once the VM engine is created and _metadata is populated from it; get_metadata() throws before that
+    std::shared_ptr<vm::IRuntime> _runtime;
+    // Set once the VM runtime is created and _metadata is populated from it; get_metadata() throws before that
     std::atomic<bool> _metadataInitialized{false};
 };
 

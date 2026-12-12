@@ -5,93 +5,180 @@
 #include "dynamic_graph.hpp"
 
 #include <iterator>
+#include <limits>
 #include <ostream>
 
 #include "intel_npu/common/compiler_adapter_factory.hpp"
 #include "intel_npu/config/options.hpp"
 #include "intel_npu/prefix.hpp"
 #include "intel_npu/utils/utils.hpp"
-#include "intel_npu/utils/vm/npu_vm_runtime_utils.hpp"
 #include "intel_npu/utils/zero/zero_api.hpp"
 #include "intel_npu/utils/zero/zero_cmd_queue_pool.hpp"
 #include "intel_npu/utils/zero/zero_utils.hpp"
-#include "ze_graph_ext_wrappers.hpp"
 
 namespace intel_npu {
 
 namespace {
-void populateRuntimeConfigChain(NpuVMRuntimeConfigChain& configChain, const Config& config) {
-    configChain.append(
-        NPU_VM_RUNTIME_CONFIG_TYPE_QUEUE_PRIORITY,
-        static_cast<npu_vm_runtime_config_value_t>(zeroUtils::toZeQueuePriority(config.get<MODEL_PRIORITY>())));
+vm::RuntimeConfig buildRuntimeConfig(const Config& config) {
+    vm::RuntimeConfig runtimeConfig{};
+    runtimeConfig.queuePriority = zeroUtils::toZeQueuePriority(config.get<MODEL_PRIORITY>());
     if (config.has<WORKLOAD_TYPE>()) {
         const auto workloadType = zeroUtils::toZeQueueWorkloadType(config.get<WORKLOAD_TYPE>());
         if (workloadType.has_value()) {
-            configChain.append(NPU_VM_RUNTIME_CONFIG_TYPE_WORKLOAD_TYPE,
-                               static_cast<npu_vm_runtime_config_value_t>(workloadType.value()));
+            runtimeConfig.workloadType = workloadType.value();
         }
     }
     uint32_t commandQueueOptions = 0;
     if (config.has<TURBO>() && config.get<TURBO>()) {
-        commandQueueOptions = commandQueueOptions | ZE_NPU_COMMAND_QUEUE_OPTION_TURBO;
+        commandQueueOptions |= ZE_NPU_COMMAND_QUEUE_OPTION_TURBO;
     }
     if (config.has<RUN_INFERENCES_SEQUENTIALLY>() && config.get<RUN_INFERENCES_SEQUENTIALLY>()) {
-        commandQueueOptions = commandQueueOptions | ZE_NPU_COMMAND_QUEUE_OPTION_DEVICE_SYNC;
+        commandQueueOptions |= ZE_NPU_COMMAND_QUEUE_OPTION_DEVICE_SYNC;
     }
-    configChain.append(NPU_VM_RUNTIME_CONFIG_TYPE_QUEUE_OPTIONS, commandQueueOptions);
+    runtimeConfig.queueOptions = commandQueueOptions;
+    return runtimeConfig;
+}
+
+IODescriptor convertVMIODescriptor(const uint32_t indexUsedByDriver,
+                                   const vm::IODescriptor& vmDesc,
+                                   const bool isInput,
+                                   const Logger& logger) {
+    ov::Shape shapeFromCompiler;
+    const auto compilerRank = vmDesc.shapeFromCompiler.rank();
+    if (compilerRank.is_static()) {
+        shapeFromCompiler.reserve(static_cast<size_t>(compilerRank.get_length()));
+        for (const auto& dim : vmDesc.shapeFromCompiler) {
+            if (!dim.is_dynamic() && dim.get_length() >= 0) {
+                shapeFromCompiler.push_back(static_cast<size_t>(dim.get_length()));
+            } else {
+                shapeFromCompiler.push_back(0);
+            }
+        }
+    }
+
+    const auto& rawIRShape =
+        vmDesc.shapeFromIRModel.has_value() ? vmDesc.shapeFromIRModel.value() : vmDesc.shapeFromCompiler;
+    OPENVINO_ASSERT(rawIRShape.rank().is_static(),
+                    "Invalid VM graph argument metadata for argument index ",
+                    indexUsedByDriver,
+                    ": IR shape rank must be static");
+    ov::PartialShape shapeFromIRModel;
+    const auto irRank = static_cast<size_t>(rawIRShape.rank().get_length());
+    OPENVINO_ASSERT(irRank == shapeFromCompiler.size(),
+                    "Invalid VM graph argument metadata for argument index ",
+                    indexUsedByDriver,
+                    ": IR shape rank ",
+                    irRank,
+                    " does not match compiler shape rank ",
+                    shapeFromCompiler.size());
+    constexpr auto dynamicUpperBound = std::numeric_limits<uint64_t>::max();
+    shapeFromIRModel.reserve(irRank);
+    for (size_t id = 0; id < irRank; ++id) {
+        const auto& dim = rawIRShape[id];
+        if (!dim.is_dynamic()) {
+            OPENVINO_ASSERT(dim.get_length() >= 0,
+                            "Invalid VM graph argument metadata for argument index ",
+                            indexUsedByDriver,
+                            ": negative static dimension at axis ",
+                            id);
+            const auto irDim = static_cast<size_t>(dim.get_length());
+            const bool isPluginBatchingDimension =
+                id == utils::BATCH_AXIS && shapeFromCompiler[id] == utils::DEFAULT_BATCH_SIZE;
+            if ((irDim != shapeFromCompiler[id] && !isPluginBatchingDimension) ||
+                (isPluginBatchingDimension && irDim < shapeFromCompiler[id])) {
+                OPENVINO_THROW("Invalid VM graph argument metadata for argument index ",
+                               indexUsedByDriver,
+                               ": static metadata dimension ",
+                               id,
+                               " value ",
+                               irDim,
+                               " does not match compiler argument dimension ",
+                               shapeFromCompiler[id]);
+            }
+            shapeFromIRModel.push_back(irDim);
+        } else {
+            // Lower bound is ignored, so set it to 1 to satisfy the Dimension constructor;
+            // upper bound comes from shapeFromCompiler, which stores upper bounds for dynamic dimensions.
+            if (id == utils::BATCH_AXIS && shapeFromCompiler[id] == utils::DEFAULT_BATCH_SIZE) {
+                logger.info("Ignore dynamic batch size upper limit, but keep the dimension dynamic as a metadata "
+                            "from compiler has been lost.");
+                shapeFromIRModel.push_back(ov::Dimension(1, dynamicUpperBound));
+            } else if (shapeFromCompiler[id] == 0) {
+                shapeFromIRModel.push_back(ov::Dimension::dynamic());
+            } else {
+                shapeFromIRModel.push_back(ov::Dimension(1, shapeFromCompiler[id]));
+            }
+        }
+    }
+
+    std::string nameFromCompiler = vmDesc.nameFromCompiler;
+    std::string nodeFriendlyName = vmDesc.nodeFriendlyName.empty() ? vmDesc.nameFromCompiler : vmDesc.nodeFriendlyName;
+
+    bool isStateInput = false;
+    bool isStateOutput = false;
+    bool isShapeTensor = false;
+    bool isInitInputWeights = false;
+    bool isInitOutputWeights = false;
+    bool isMainInputWeights = false;
+    if (isInput && isStateInputName(nameFromCompiler)) {
+        nameFromCompiler = nameFromCompiler.substr(READVALUE_PREFIX.length());
+        isStateInput = true;
+    } else if (!isInput && isStateOutputName(nameFromCompiler)) {
+        nameFromCompiler = nameFromCompiler.substr(ASSIGN_PREFIX.length());
+        isStateOutput = true;
+    } else if (isShapeTensorName(nameFromCompiler)) {
+        nameFromCompiler = nameFromCompiler.substr(SHAPE_TENSOR_PREFIX.length());
+        isShapeTensor = true;
+    } else if (isInput && isInitInputWeightsName(nameFromCompiler)) {
+        nameFromCompiler = nameFromCompiler.substr(INIT_INPUT_WEIGHTS_PREFIX.length());
+        isInitInputWeights = true;
+    } else if (!isInput && isInitOutputWeightsName(nameFromCompiler)) {
+        nameFromCompiler = nameFromCompiler.substr(INIT_OUTPUT_WEIGHTS_PREFIX.length());
+        isInitOutputWeights = true;
+    } else if (isInput && isMainInputWeightsName(nameFromCompiler)) {
+        nameFromCompiler = nameFromCompiler.substr(MAIN_INPUT_WEIGHTS_PREFIX.length());
+        isMainInputWeights = true;
+    }
+
+    return {std::move(nameFromCompiler),
+            vmDesc.precision,
+            std::move(shapeFromCompiler),
+            isStateInput,
+            isStateOutput,
+            isShapeTensor,
+            isInitInputWeights,
+            isInitOutputWeights,
+            isMainInputWeights,
+            std::nullopt,
+            std::move(nodeFriendlyName),
+            vmDesc.outputTensorNames,
+            std::optional<ov::PartialShape>(std::move(shapeFromIRModel)),
+            indexUsedByDriver,
+            /*supportsStridedLayout=*/true};
 }
 
 }  // namespace
 
 void DynamicGraph::create_execution_engine(const Config& config) {
-    npu_vm_runtime_blob_desc_t blobDesc;
-    blobDesc.pInput = reinterpret_cast<const uint8_t*>(_blob.value().data());
-    blobDesc.inputSize = _blob.value().get_byte_size();
-
-    if (npuVMRuntimeGetAPIVersion(&_apiVersion) != NPU_VM_RUNTIME_RESULT_SUCCESS) {
-        OPENVINO_THROW("Failed to get VM runtime API version");
-    }
-    _logger.debug("DynamicGraph: using VM runtime API %u.%u",
-                  ZE_MAJOR_VERSION(_apiVersion),
-                  ZE_MINOR_VERSION(_apiVersion));
-
-    NpuVMRuntimeConfigChain runtimeConfig;
-    populateRuntimeConfigChain(runtimeConfig, config);
-    const auto result = npuVMRuntimeCreate2(&blobDesc, runtimeConfig.head(), &_engine, &_engineProperties);
-
-    if (result != NPU_VM_RUNTIME_RESULT_SUCCESS) {
-        OPENVINO_THROW("Failed to create VM runtime engine");
-    }
+    const vm::Span<const uint8_t> blob{reinterpret_cast<const uint8_t*>(_blob.value().data()),
+                                       _blob.value().get_byte_size()};
+    const auto runtimeConfig = buildRuntimeConfig(config);
+    _runtime = NPUVMRuntimeApi::createRuntime(blob, runtimeConfig);
 }
 
 void DynamicGraph::prepare_metadata() {
+    OPENVINO_ASSERT(_runtime != nullptr, "VM runtime is not initialized");
+    const auto& vmMetadata = _runtime->metadata();
+    OPENVINO_ASSERT(vmMetadata.has_value(), "Failed to get VM runtime metadata");
+
     _metadata.inputs.clear();
     _metadata.outputs.clear();
-    for (uint32_t i = 0; i < _engineProperties.numOfGraphArgs; ++i) {
-        // TODO: follow graph ext to support Optional metadata for weightless model
-        ze_graph_argument_properties_3_t arg = {};
-        arg.stype = ZE_STRUCTURE_TYPE_GRAPH_ARGUMENT_PROPERTIES_3;
-        ze_graph_argument_metadata_t meta = {};
-        meta.stype = ZE_STRUCTURE_TYPE_GRAPH_ARGUMENT_METADATA;
-
-        std::array<int64_t, ZE_MAX_GRAPH_ARGUMENT_DIMENSIONS_SIZE> upperBound = {};
-        if (npuVMRuntimeGetMetadata(_engine, i, &arg, &meta, upperBound.data()) != NPU_VM_RUNTIME_RESULT_SUCCESS) {
-            OPENVINO_THROW("Failed to get VM runtime metadata");
-        }
-        IODescriptor ioDesc = createIODescriptorFromLevelZero(i, arg, meta);
-        ioDesc.supportsStridedLayout = true;
-        switch (arg.type) {
-        case ZE_GRAPH_ARGUMENT_TYPE_INPUT: {
-            _metadata.inputs.push_back(std::move(ioDesc));
-        } break;
-        case ZE_GRAPH_ARGUMENT_TYPE_OUTPUT: {
-            _metadata.outputs.push_back(std::move(ioDesc));
-        } break;
-        default: {
-            OPENVINO_THROW("Invalid ze_graph_argument_type_t found in ze_graph_argument_properties_3_t object: ",
-                           arg.type);
-        }
-        }
+    uint32_t argIndex = 0;
+    for (const auto& inputDesc : vmMetadata->inputs) {
+        _metadata.inputs.push_back(convertVMIODescriptor(argIndex++, inputDesc, /*isInput=*/true, _logger));
+    }
+    for (const auto& outputDesc : vmMetadata->outputs) {
+        _metadata.outputs.push_back(convertVMIODescriptor(argIndex++, outputDesc, /*isInput=*/false, _logger));
     }
     _metadata.bindRelatedDescriptors();
 }
@@ -99,11 +186,11 @@ void DynamicGraph::prepare_metadata() {
 void DynamicGraph::initialize_engine(const Config& config) {
     create_execution_engine(config);
     prepare_metadata();
-    _metadata.numberOfSubgraphs = _engineProperties.numOfSubGraphs;
+    _metadata.numberOfSubgraphs = _runtime->numSubGraphs();
     _metadataInitialized.store(true, std::memory_order_release);
 
     _logger.debug("num of subgraphs: %d inputs: %d outputs: %d",
-                  _engineProperties.numOfSubGraphs,
+                  _runtime->numSubGraphs(),
                   _metadata.inputs.size(),
                   _metadata.outputs.size());
 
@@ -259,7 +346,7 @@ void DynamicGraph::set_model_priority(const ov::hint::Priority modelPriority) {
 }
 
 void* DynamicGraph::get_handle() const {
-    return _engine;
+    return _runtime.get();
 }
 
 CommandQueueDesc DynamicGraph::create_command_queue_desc(const CommandQueueParams& commandQueueParams) const {
@@ -334,12 +421,7 @@ uint32_t DynamicGraph::get_last_submitted_id() const {
     OPENVINO_THROW("Getting last submitted ID is not supported for DynamicGraph");
 }
 
-DynamicGraph::~DynamicGraph() {
-    if (_engine != nullptr) {
-        npuVMRuntimeDestroy(_engine);
-        _engine = nullptr;
-    }
-}
+DynamicGraph::~DynamicGraph() = default;
 
 std::optional<bool> DynamicGraph::is_profiling_blob() const {
     _logger.warning("Profiling is not supported for DynamicGraph");

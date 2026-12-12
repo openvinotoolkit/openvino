@@ -758,6 +758,7 @@ TEST_P(InferWithHostCompileTests, CompileTimeConfig_Turbo) {
                 const std::string errorMsg = e.what();
                 const bool gotExpectedRuntimeError = errorMsg.find("QUEUE_OPTIONS") != std::string::npos ||
                                                      errorMsg.find("configCmdQueue") != std::string::npos ||
+                                                     errorMsg.find("command queue") != std::string::npos ||
                                                      errorMsg.find("vm_runtime") != std::string::npos;
                 ASSERT_TRUE(gotExpectedRuntimeError) << "Unexpected turbo compile-time failure reason: " << errorMsg;
             }
@@ -833,8 +834,8 @@ TEST_P(InferWithHostCompileTests, SetProperty_CombinedPriorityAndWorkload) {
 //   reqDynamic.infer() → DynamicPipeline::push()
 //     → command_queue_desc.key() != _command_queue->desc().key()   (changed)
 //     → [shared=YES] _command_queue = ZeroCmdQueuePool::getCommandQueue(new_desc)
-//     → update_runtime_config(prev_desc, curr_desc) → QUEUE_PRIORITY diff → pConfig
-//     → execute_vm_runtime(..., pConfig) → npuVMRuntimeExecute2 with pConfig
+//     → build_queue_config_update(prev_desc, curr_desc) → QueueConfigUpdate with queuePriority diff
+//     → execute_vm_runtime(..., queueConfig) → IExecutionContext::execute with QueueConfigUpdate
 //
 // Transitions: LOW → HIGH → MEDIUM → LOW; also verifies a new InferRequest created
 // after set_property picks up the updated CommandQueueDesc.
@@ -869,7 +870,7 @@ TEST_P(InferWithHostCompileTests, SetProperty_ModelPriority_SingleCompiledModel)
         setInputInferAndCompare(model, ctx.reqDynamic, ctx.reqReference, inTensor, "Priority_low_baseline"));
 
     // LOW → HIGH: _commandQueueDesc.key() changes; push() detects it and replaces queue.
-    // update_runtime_config produces QUEUE_PRIORITY diff in pConfig.
+    // build_queue_config_update produces queuePriority diff in QueueConfigUpdate.
     OV_ASSERT_NO_THROW(ctx.compiledModel.set_property({{ov::hint::model_priority.name(), ov::hint::Priority::HIGH}}));
     OV_ASSERT_NO_THROW(inferAndCompare(model, ctx.reqDynamic, ctx.reqReference, "Priority_LOW_to_HIGH"));
 
@@ -894,9 +895,9 @@ TEST_P(InferWithHostCompileTests, SetProperty_ModelPriority_SingleCompiledModel)
 //
 // Regression for the queue-lifetime hazard across a failed inference and repeated priority changes:
 //   1) set_property(HIGH) then an undersized user output tensor makes
-//      check_tensor_and_predicted_shapes() throw before push()/Execute2 runs.
+//      check_tensor_and_predicted_shapes() throw before push()/execute() runs.
 //   2) set_property(MEDIUM) changes the queue descriptor again before retrying.
-// The queue the runtime's fence is bound to must survive until the retry's Execute2 migrates off it;
+// The queue the runtime's fence is bound to must survive until the retry's execute() migrates off it;
 // otherwise the runtime destroys a fence on an already-freed queue (use-after-free).
 TEST_P(InferWithHostCompileTests, SetProperty_Priority_RetryAfterUndersizedOutput) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
@@ -929,7 +930,7 @@ TEST_P(InferWithHostCompileTests, SetProperty_Priority_RetryAfterUndersizedOutpu
         setInputInferAndCompare(model, ctx.reqDynamic, ctx.reqReference, inTensor, "RetryUndersized_low_baseline"));
 
     // First switch LOW->HIGH, then feed an undersized user output tensor (shaped for the model's small bound)
-    // together with the large input, so the output size check after shape prediction throws before Execute2 runs.
+    // together with the large input, so the output size check after shape prediction throws before execute() runs.
     OV_ASSERT_NO_THROW(ctx.compiledModel.set_property({{ov::hint::model_priority.name(), ov::hint::Priority::HIGH}}));
     const ov::Shape smallInputShape = makeInputShape(model, 1, false);
     ov::Tensor undersizedOutput =
@@ -941,7 +942,7 @@ TEST_P(InferWithHostCompileTests, SetProperty_Priority_RetryAfterUndersizedOutpu
     OV_ASSERT_NO_THROW(ctx.reqDynamic.set_tensor(model->output(), undersizedOutput));
     ASSERT_ANY_THROW(ctx.reqDynamic.infer());
 
-    // Second switch HIGH->MEDIUM, then retry with a correctly sized output tensor. The retry's Execute2
+    // Second switch HIGH->MEDIUM, then retry with a correctly sized output tensor. The retry's execute()
     // migrates the fence off the original queue, which must still be alive after both switches.
     OV_ASSERT_NO_THROW(ctx.compiledModel.set_property({{ov::hint::model_priority.name(), ov::hint::Priority::MEDIUM}}));
     ov::Tensor validOutput = ov::test::utils::create_and_fill_tensor(model->output().get_element_type(),
@@ -960,7 +961,7 @@ TEST_P(InferWithHostCompileTests, SetProperty_Priority_RetryAfterUndersizedOutpu
 //   → DynamicGraph::set_workload_type()
 //     → [_commandQueue not set yet] _commandQueueDesc.set_workload() → key changes
 //   push(): command_queue_desc.key() changed → replace _command_queue from pool
-//           update_runtime_config → WORKLOAD_TYPE diff → pConfig → configCmdQueue
+//           build_queue_config_update → workloadType diff → QueueConfigUpdate → resolveInternalCmdQueue
 //
 // Skipped gracefully when the driver does not support workload_type.
 TEST_P(InferWithHostCompileTests, SetProperty_WorkloadType_SingleCompiledModel) {
@@ -1058,7 +1059,7 @@ TEST_P(InferWithHostCompileTests, CompileTimeConfig_Turbo_SharedCommonQueue) {
 //   reqA.infer() at LOW  → establishes LOW queue in reqA's DynamicPipeline
 //   reqB.infer() at LOW  → establishes LOW queue in reqB's DynamicPipeline
 //   set_property(HIGH)   → _commandQueueDesc.key() changes for both pipelines
-//   reqA.infer() at HIGH → push() detects change; QUEUE_PRIORITY diff in pConfig
+//   reqA.infer() at HIGH → push() detects change; queuePriority diff in QueueConfigUpdate
 //   reqB.infer() at HIGH → same
 //   set_property(LOW)    → back to LOW
 //   reqA.infer() at LOW  → second transition

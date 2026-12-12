@@ -38,20 +38,4 @@ inline npu_vm_value makeBuffer(uint8_t* data, uint32_t size) {
     return val;
 }
 
-// Destroys a VM runtime MemRef when it leaves scope, so a failing assertion does not leak it
-class MemRefGuard {
-public:
-    explicit MemRefGuard(npu_vm_runtime_mem_ref_handle_t& memRef) : _memRef(memRef) {}
-    MemRefGuard(const MemRefGuard&) = delete;
-    MemRefGuard& operator=(const MemRefGuard&) = delete;
-    ~MemRefGuard() {
-        if (_memRef != nullptr) {
-            EXPECT_EQ(npuVMRuntimeDestroyMemRef(_memRef), NPU_VM_RUNTIME_RESULT_SUCCESS);
-        }
-    }
-
-private:
-    npu_vm_runtime_mem_ref_handle_t& _memRef;
-};
-
 }  // namespace intel_npu::vm

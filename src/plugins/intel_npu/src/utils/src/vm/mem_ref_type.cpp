@@ -2,78 +2,76 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "intel_npu/utils/vm/mem_ref_type.hpp"
-
 #include <sstream>
 
-#include "intel_npu/utils/vm/npu_vm_runtime_api.hpp"
 #include "intel_npu/utils/zero/zero_utils.hpp"
 #include "openvino/core/except.hpp"
 #include "openvino/core/memory_util.hpp"
+#include "vm_runtime/mem_ref.hpp"
 
-namespace intel_npu {
+namespace intel_npu::vm {
 
-void MemRefType::setArg(const void* arg) {
-    if (_basePtr != arg || _data != arg) {
-        markDirty(PTR_DIRTY);
+void MemRef::setArg(const void* arg) {
+    if (basePtr != arg || data != arg) {
+        markDirty(DirtyFlag::BUFFER_PTR);
     }
-    _basePtr = _data = arg;
+    basePtr = data = arg;
 }
 
-void MemRefType::setOffset(int64_t offset) {
-    if (_offset != offset) {
-        markDirty(PTR_DIRTY);
+void MemRef::setOffset(int64_t newOffset) {
+    if (offset != newOffset) {
+        markDirty(DirtyFlag::OFFSET);
     }
-    _offset = offset;
+    offset = newOffset;
 }
 
-void MemRefType::setSize(const ov::Shape& shape) {
+void MemRef::setSize(const ov::Shape& shape) {
     // Note: check difference between shape from compiler and shape from IR.
-    if (_dimsCount == 0) {
-        if (!_sizes.empty() || !_strides.empty() || _dimsCount != static_cast<int64_t>(shape.size())) {
-            markDirty(SHAPE_DIRTY);
+    if (dimsCount == 0) {
+        if (!sizes.empty() || !strides.empty() || dimsCount != static_cast<int64_t>(shape.size())) {
+            markDirty(DirtyFlag::SIZES);
         }
-        _dimsCount = static_cast<int64_t>(shape.size());
-        _sizes.resize(shape.size());
-        _strides.resize(shape.size());
-    } else if (_dimsCount != static_cast<int64_t>(shape.size())) {
+        dimsCount = static_cast<int64_t>(shape.size());
+        sizes.resize(shape.size());
+        strides.resize(shape.size());
+    } else if (dimsCount != static_cast<int64_t>(shape.size())) {
         OPENVINO_THROW("Dimension count mismatch. Current dimension count: ",
-                       _dimsCount,
+                       dimsCount,
                        ", new dimension count: ",
                        shape.size());
     }
 
-    for (int64_t dimIndex = 0; dimIndex < _dimsCount; ++dimIndex) {
+    for (int64_t dimIndex = 0; dimIndex < dimsCount; ++dimIndex) {
         const auto size = static_cast<int64_t>(shape[dimIndex]);
-        if (_sizes[dimIndex] != size) {
-            markDirty(SHAPE_DIRTY);
+        if (sizes[dimIndex] != size) {
+            markDirty(DirtyFlag::SIZES);
         }
-        _sizes[dimIndex] = size;
+        sizes[dimIndex] = size;
     }
 }
 
-void MemRefType::setStrides(const ov::Strides& strides, int32_t elementSize) {
-    if (_dimsCount == 0 && !strides.empty()) {
+void MemRef::setStrides(const ov::Strides& newStrides, int32_t elementSize) {
+    if (dimsCount == 0 && !newStrides.empty()) {
         OPENVINO_THROW("Dimension count is zero, shall call setSize before setStrides");
-    } else if (_dimsCount != static_cast<int64_t>(strides.size())) {
+    } else if (dimsCount != static_cast<int64_t>(newStrides.size())) {
         OPENVINO_THROW("Dimension count mismatch. Current dimension count: ",
-                       _dimsCount,
+                       dimsCount,
                        ", new dimension count: ",
-                       strides.size());
+                       newStrides.size());
     }
 
-    for (int64_t dimIndex = 0; dimIndex < _dimsCount; ++dimIndex) {
-        const auto stride = static_cast<int64_t>(strides[dimIndex] / elementSize);
-        if (_strides[dimIndex] != stride) {
-            markDirty(STRIDE_DIRTY);
+    for (int64_t dimIndex = 0; dimIndex < dimsCount; ++dimIndex) {
+        const auto stride = static_cast<int64_t>(newStrides[dimIndex] / elementSize);
+        if (strides[dimIndex] != stride) {
+            markDirty(DirtyFlag::STRIDES);
         }
-        _strides[dimIndex] = stride;
+        strides[dimIndex] = stride;
     }
 }
 
-void MemRefType::set(const void* arg, int64_t offset, std::shared_ptr<ov::ITensor> tensor) {
+void MemRef::set(const void* arg, int64_t newOffset, std::shared_ptr<ov::ITensor> tensor) {
     setArg(arg);
-    setOffset(offset);
+    setOffset(newOffset);
     setSize(tensor->get_shape());
     if (!ov::util::can_compute_byte_strides(tensor->get_element_type(), tensor->get_shape())) {
         // Byte strides are not representable for this type/shape (e.g. an unaligned sub-byte row) -
@@ -84,58 +82,41 @@ void MemRefType::set(const void* arg, int64_t offset, std::shared_ptr<ov::ITenso
     setStrides(zeroUtils::byte_strides_to_element_strides(tensor->get_strides(), tensor->get_element_type()), 1);
 }
 
-void MemRefType::updateStride() {
+void MemRef::updateStride() {
     // Note: NCHW layout style
     uint64_t stride = 1;
-    for (int64_t dimIndex = _dimsCount - 1; dimIndex >= 0; --dimIndex) {
-        if (_strides[dimIndex] != static_cast<int64_t>(stride)) {
-            markDirty(STRIDE_DIRTY);
+    for (int64_t dimIndex = dimsCount - 1; dimIndex >= 0; --dimIndex) {
+        if (strides[dimIndex] != static_cast<int64_t>(stride)) {
+            markDirty(DirtyFlag::STRIDES);
         }
-        _strides[dimIndex] = stride;
-        stride *= _sizes[dimIndex];
+        strides[dimIndex] = stride;
+        stride *= sizes[dimIndex];
     }
 }
 
-bool MemRefType::isDirty() const {
-    return _dirtyFlag != 0;
-}
-
-uint32_t MemRefType::getDirtyFlag() const {
-    return _dirtyFlag;
-}
-
-void MemRefType::markDirty(uint32_t dirtyFlag) {
-    _dirtyFlag |= dirtyFlag;
-}
-
-void MemRefType::clearDirty() {
-    _dirtyFlag = 0;
-}
-
-// The comparision only checks shape and strides now
-bool MemRefType::compare(const MemRefType& memref) {
-    if (memref._dimsCount != _dimsCount || _sizes.size() != memref._sizes.size() ||
-        _strides.size() != memref._strides.size())
+bool MemRef::hasSameLayout(const MemRef& other) const {
+    if (other.dimsCount != dimsCount || sizes.size() != other.sizes.size() || strides.size() != other.strides.size()) {
         return false;
-    size_t dimsCount = static_cast<size_t>(_dimsCount);
-    if (memref._sizes.size() != dimsCount || memref._strides.size() != dimsCount)
+    }
+    const auto rank = static_cast<size_t>(dimsCount);
+    if (other.sizes.size() != rank || other.strides.size() != rank) {
         return false;
-    for (size_t i = 0; i < dimsCount; i++) {
-        if (_sizes[i] != memref._sizes[i] || _strides[i] != memref._strides[i]) {
+    }
+    for (size_t i = 0; i < rank; ++i) {
+        if (sizes[i] != other.sizes[i] || strides[i] != other.strides[i]) {
             return false;
         }
     }
     return true;
 }
 
-std::ostream& operator<<(std::ostream& os, const MemRefType& memRef) {
-    os << "BasePtr: " << memRef._basePtr << ", Data: " << memRef._data << ", Offset: " << memRef._offset
-       << ", Sizes: [";
-    for (int64_t size : memRef._sizes) {
+std::ostream& operator<<(std::ostream& os, const MemRef& memRef) {
+    os << "BasePtr: " << memRef.basePtr << ", Data: " << memRef.data << ", Offset: " << memRef.offset << ", Sizes: [";
+    for (int64_t size : memRef.sizes) {
         os << size << " ";
     }
     os << "], Strides: [";
-    for (int64_t stride : memRef._strides) {
+    for (int64_t stride : memRef.strides) {
         os << stride << " ";
     }
     os << "]";
@@ -143,10 +124,10 @@ std::ostream& operator<<(std::ostream& os, const MemRefType& memRef) {
     return os;
 }
 
-std::string MemRefType::toString() {
+std::string MemRef::toString() const {
     std::stringstream stream;
     stream << *this;
     return stream.str();
 }
 
-}  // namespace intel_npu
+}  // namespace intel_npu::vm
