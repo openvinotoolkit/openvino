@@ -22,7 +22,9 @@ class TRANSFORMATIONS_API MarkShapeOfSubgraphs;
  * @ingroup ov_transformation_common_api
  * @brief MarkPrecisionSensitiveShapeOfSubgraphs marks entirely
  * all shape subgraphs starting from precision-sensitive inputs and ending at
- * the ShapeOf node as disabled for FP16 compression.
+ * the ShapeOf node as disabled for FP16 compression. It follows mapped outputs
+ * into multi-subgraph bodies to preserve precision-sensitive shape calculations
+ * across control-flow boundaries.
  */
 class ov::pass::MarkPrecisionSensitiveShapeOfSubgraphs : public ModelPass {
 public:
