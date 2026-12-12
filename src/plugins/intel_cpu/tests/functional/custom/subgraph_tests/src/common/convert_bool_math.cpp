@@ -7,6 +7,7 @@
 #include "openvino/op/add.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/reshape.hpp"
+#include "openvino/op/topk.hpp"
 
 namespace ov {
 namespace test {
@@ -61,6 +62,50 @@ public:
 };
 
 TEST_F(ConvertBoolMathTest, smoke_CompareWithRefs) {
+    run();
+}
+
+// Regression test for https://github.com/openvinotoolkit/openvino/issues/40893
+//   ┌────────┐
+//   │ Param  │
+//   └───┬────┘
+//       │ f32
+//   ┌───┴────┐
+//   │  TopK  │
+//   └───┬────┘
+//       │ i64 (indices, output port 1)
+//   ┌───┴────┐
+//   │Convert │
+//   └───┬────┘
+//       │ bool
+//   ┌───┴────┐
+//   │ Result │
+//   └────────┘
+// The bool -> u8 precision conversion inserts Abs/Clamp in front of the Convert. It must keep the
+// TopK indices port instead of falling back to the producer's default output, which TopK does not have.
+
+class ConvertBoolFromTopKIndicesTest : public SubgraphBaseStaticTest {
+public:
+    void SetUp() override {
+        targetDevice = ov::test::utils::DEVICE_CPU;
+
+        ov::ParameterVector inputParams{std::make_shared<ov::opset10::Parameter>(ov::element::f32, ov::Shape{2, 10})};
+        auto k = ov::opset10::Constant::create<int64_t>(ov::element::i64, ov::Shape{}, {5});
+        auto topk = std::make_shared<ov::op::v11::TopK>(inputParams.front(),
+                                                        k,
+                                                        1,
+                                                        ov::op::TopKMode::MAX,
+                                                        ov::op::TopKSortType::SORT_VALUES,
+                                                        ov::element::i64,
+                                                        true);
+        auto convert = std::make_shared<ov::opset10::Convert>(topk->output(1), ov::element::boolean);
+
+        ov::ResultVector results{std::make_shared<ov::opset10::Result>(convert)};
+        function = std::make_shared<ov::Model>(results, inputParams, "ConvertBoolFromTopKIndices");
+    }
+};
+
+TEST_F(ConvertBoolFromTopKIndicesTest, smoke_CompareWithRefs) {
     run();
 }
 
