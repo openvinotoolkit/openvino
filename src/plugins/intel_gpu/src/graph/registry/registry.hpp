@@ -148,8 +148,6 @@ REGISTER_IMPLS(fully_connected);
 REGISTER_IMPLS(gather);
 REGISTER_IMPLS(gather_nd);
 REGISTER_IMPLS(gated_delta_net);
-REGISTER_IMPLS(hyper_connection_mix);
-REGISTER_IMPLS(hyper_connection_post);
 REGISTER_IMPLS(selective_ssm);
 REGISTER_IMPLS(gemm);
 REGISTER_IMPLS(group_normalization);
@@ -200,6 +198,8 @@ REGISTER_IMPLS(mlir_primitive);
 #endif
 REGISTER_IMPLS(grouped_matmul);
 REGISTER_IMPLS(gated_residual);
+REGISTER_IMPLS(hyper_connection_post);
+REGISTER_IMPLS(hyper_connection_pre);
 REGISTER_IMPLS(paged_qsa_indexer);
 REGISTER_IMPLS(qsa_indexer);
 REGISTER_IMPLS(sparse_pa);

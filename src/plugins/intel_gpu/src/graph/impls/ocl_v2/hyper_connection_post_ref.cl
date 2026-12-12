@@ -4,7 +4,7 @@
 
 #include "include/batch_headers/common.cl"
 
-// out[r, d, e] = y[r, e] * post[r, d] + sum_s comb[r, s, d] * res[r, s, e]   (see ov::op::internal::HyperConnectionPost)
+// out[r, d, e] = y[r, e] * post[r, d] + sum_s comb[r, s, d] * res[r, s, e]   (GatedResidual, kind MANIFOLD, mode WRITE)
 KERNEL(hyper_connection_post_ref)
 (const __global INPUT0_TYPE* y,
  const __global INPUT1_TYPE* res,

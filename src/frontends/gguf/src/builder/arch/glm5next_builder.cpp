@@ -31,6 +31,7 @@
 #include "openvino/op/convert.hpp"
 #include "openvino/op/divide.hpp"
 #include "openvino/op/equal.hpp"
+#include "openvino/op/gated_residual.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/greater.hpp"
 #include "openvino/op/greater_eq.hpp"
@@ -86,9 +87,6 @@ Out reshape(const Out& x, const std::vector<int64_t>& shape) {
 }
 Out transpose(const Out& x, const std::vector<int64_t>& order) {
     return std::make_shared<ov::op::v1::Transpose>(x, ci64(order));
-}
-Out slice_last(const Out& x, int64_t begin, int64_t end) {
-    return std::make_shared<ov::op::v8::Slice>(x, ci64({begin}), ci64({end}), ci64({1}), ci64({-1}));
 }
 Out to_f32(const Out& x) {
     return x.get_element_type() == f32 ? x : Out(std::make_shared<ov::op::v0::Convert>(x, f32));
@@ -152,8 +150,8 @@ public:
         auto embd = m_emit.add_op("GGML_OP_GET_ROWS", "embd", {"token_embd.weight", "inp_tokens"});
         m_emit.value(embd).get_node_shared_ptr()->get_rt_info()["gguf.token_embedding"] = true;
 
-        // streams h [1, T, hc, E]
-        Out h = std::make_shared<ov::op::v0::Tile>(reshape(val(embd), {1, -1, 1, m_cfg.n_embd}), ci64({1, 1, m_hc, 1}));
+        // streams h [1, T, hc * E]
+        Out h = std::make_shared<ov::op::v0::Tile>(reshape(val(embd), {1, -1, m_cfg.n_embd}), ci64({1, 1, m_hc}));
 
         for (int il = 0; il < m_cfg.n_layer; ++il) {
             const std::string p = "blk." + std::to_string(il) + ".";
@@ -169,7 +167,8 @@ public:
             h = hc_post(val(ffn), h, mix);
         }
 
-        auto mean = std::make_shared<ov::op::v1::ReduceMean>(h, ci64({2}), false);  // [1, T, E]
+        auto streams = reshape(h, {1, -1, m_hc, m_cfg.n_embd});
+        auto mean = std::make_shared<ov::op::v1::ReduceMean>(streams, ci64({2}), false);  // [1, T, E]
         auto cur = reg("hc_head", reshape(mean, {1, 1, -1, m_cfg.n_embd}));
         const auto logits = build_head(cur, "output_norm.weight", "output.weight");
 
@@ -222,8 +221,8 @@ public:
 private:
     struct Mix {
         std::string y;  // [1, 1, T, E] pre-weighted sum of the streams
-        Out post;       // [1, T, hc, 1]
-        Out comb;       // [1, T, hc(dst), hc(src)]
+        Out post;       // [1, T, hc]
+        Out comb;       // [1, T, hc(src), hc(dst)]
     };
 
     void read_hparams() {
@@ -242,6 +241,7 @@ private:
         m_hc = get_int("hyper_connection.count");
         OPENVINO_ASSERT(m_hc == 4, "[GGUF] glm5next: mHC with hc != 4 is not supported");
         m_sk_iters = get_int("hyper_connection.sinkhorn_iterations");
+        OPENVINO_ASSERT(m_sk_iters > 0, "[GGUF] glm5next: expected a positive Sinkhorn iteration count");
         m_hc_eps = get_float("hyper_connection.epsilon", 1e-6f);
         m_n_head = get_int("attention.head_count");
         m_kda_hd = get_int("kda.head_dim");
@@ -312,37 +312,42 @@ private:
     }
 
     // ---- mHC ------------------------------------------------------------------------------------------------
-    Mix hc_pre(const Out& h, const std::string& p, const std::string& kind) {
-        const auto tag = p + "hc_" + kind;
-        auto flat = reg(tag + "_flat", reshape(h, {1, 1, -1, m_hc * m_cfg.n_embd}));
-        flat = m_emit.add_op("GGML_OP_RMS_NORM", tag + "_flat_norm", {flat}, 0, {{"eps", m_cfg.rms_eps}});
-        const auto mixes = mm(p + "hc_" + kind + "_fn.weight", flat, tag + "_mixes");  // [1, 1, T, (2+hc)*hc]
-        reg(tag + "_scale", reshape(weight(p + "hc_" + kind + "_scale.weight"), {3}));
-        reg(tag + "_base", reshape(weight(p + "hc_" + kind + "_base.weight"), {(2 + m_hc) * m_hc}));
-        const auto coef = m_emit.add_op("GGML_OP_HC_MIX",
-                                        tag + "_coef",
-                                        {mixes, tag + "_scale", tag + "_base"},
-                                        0,
-                                        {{"n_streams", static_cast<int>(m_hc)},
-                                         {"sinkhorn_iterations", static_cast<int>(m_sk_iters)},
-                                         {"eps", m_hc_eps}});
-        const auto c = reshape(val(coef), {1, -1, (2 + m_hc) * m_hc});  // [1, T, 24]
-        auto pre = reshape(slice_last(c, 0, m_hc), {1, -1, m_hc, 1});
-        Mix mix;
-        mix.post = reshape(slice_last(c, m_hc, 2 * m_hc), {1, -1, m_hc, 1});
-        // comb is [src][dst]; transpose to [dst][src] so the post mix is a plain MatMul over src.
-        mix.comb = transpose(reshape(slice_last(c, 2 * m_hc, (2 + m_hc) * m_hc), {1, -1, m_hc, m_hc}), {0, 1, 3, 2});
-        auto y =
-            std::make_shared<ov::op::v1::ReduceSum>(std::make_shared<ov::op::v1::Multiply>(h, pre), ci64({2}), false);
-        mix.y = reg(tag + "_pre", reshape(y, {1, 1, -1, m_cfg.n_embd}));
-        return mix;
+    using GatedResidual = ov::op::internal::GatedResidual;
+
+    GatedResidual::Config manifold_config(GatedResidual::Mode mode) const {
+        GatedResidual::Config config;
+        config.kind = GatedResidual::Kind::MANIFOLD;
+        config.mode = mode;
+        config.hc_count = m_hc;
+        config.hidden_size = m_cfg.n_embd;
+        config.produce_write_gate = mode == GatedResidual::Mode::READ;
+        config.epsilon = m_cfg.rms_eps;
+        config.sinkhorn_iterations = m_sk_iters;
+        config.mix_eps = m_hc_eps;
+        return config;
     }
 
-    // out[dst] = y * post[dst] + sum_src comb[src][dst] * h[src]
+    Mix hc_pre(const Out& h, const std::string& p, const std::string& kind) {
+        const auto tag = p + "hc_" + kind;
+        // GLM normalizes the flattened streams without a learned gain.
+        const auto gain = ov::op::v0::Constant::create(f32, {static_cast<size_t>(m_hc * m_cfg.n_embd)}, {1.f});
+        const auto read = std::make_shared<GatedResidual>(
+            ov::OutputVector{h,
+                             gain,
+                             weight(tag + "_fn.weight"),
+                             reshape(weight(tag + "_scale.weight"), {3}),
+                             reshape(weight(tag + "_base.weight"), {(2 + m_hc) * m_hc})},
+            manifold_config(GatedResidual::Mode::READ));
+        return {reg(tag + "_pre", reshape(read->output(0), {1, 1, -1, m_cfg.n_embd})),
+                read->output(1),
+                read->output(2)};
+    }
+
     Out hc_post(const Out& y, const Out& h, const Mix& mix) {
-        auto y4 = reshape(y, {1, -1, 1, m_cfg.n_embd});
-        auto mixed = std::make_shared<ov::op::v0::MatMul>(mix.comb, h);  // [1, T, dst, E]
-        return std::make_shared<ov::op::v1::Add>(std::make_shared<ov::op::v1::Multiply>(y4, mix.post), mixed);
+        // READ and WRITE both use comb[src][dst].
+        return std::make_shared<GatedResidual>(
+            ov::OutputVector{h, reshape(y, {1, -1, m_cfg.n_embd}), mix.post, mix.comb},
+            manifold_config(GatedResidual::Mode::WRITE));
     }
 
     // ---- KDA (Kimi Delta Attention) ---------------------------------------------------------------------------
