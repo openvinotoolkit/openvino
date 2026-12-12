@@ -1144,6 +1144,161 @@ INSTANTIATE_TEST_SUITE_P(smoke_sdpa_gpu_sink,
                          ::testing::Combine(::testing::Bool(), ::testing::Values(32, 3), ::testing::Values(32, 300)),
                          sdpa_gpu_sink_test::PrintToStringParamName);
 
+// The single-token sdpa_opt kernel over several key partitions must count the attention sink once.
+namespace {
+
+void run_sdpa_opt_sink_single_row(const int seq_kv, const bool random_inputs) {
+    auto& engine = get_test_engine();
+    tests::random_generator rg;
+    rg.set_seed(GET_SUITE_NAME);
+
+    constexpr int num_heads = 2;
+    constexpr int head_size = 64;
+    constexpr int seq_q = 1;
+    // A kept key is the last one of a keep_stride-long group; keep_stride == seq_kv leaves exactly the last key.
+    const int keep_stride = random_inputs ? 16 : seq_kv;
+    const auto is_masked = [&](int key) { return key % keep_stride != keep_stride - 1; };
+
+    const layout q_layout({1, num_heads, seq_q, head_size}, data_types::f16, format::bfyx);
+    const layout kv_layout({1, num_heads, seq_kv, head_size}, data_types::f16, format::bfyx);
+    const layout mask_layout({1, 1, seq_q, seq_kv}, data_types::f16, format::bfyx);
+    const layout sink_layout({1, num_heads, 1, 1}, data_types::f16, format::bfyx);
+    const layout scalar_layout({1}, data_types::f16, format::bfyx);
+
+    const ov::float16 scale(1.0f / std::sqrt(static_cast<float>(head_size)));
+    std::vector<ov::float16> q_data(q_layout.count(), ov::float16(0.0f));
+    std::vector<ov::float16> k_data(kv_layout.count(), ov::float16(0.0f));
+    std::vector<ov::float16> v_data(kv_layout.count(), ov::float16(1.0f));
+    if (random_inputs) {
+        q_data = rg.generate_random_1d<ov::float16>(q_layout.count(), -1.0f, 1.0f);
+        k_data = rg.generate_random_1d<ov::float16>(kv_layout.count(), -1.0f, 1.0f);
+        v_data = rg.generate_random_1d<ov::float16>(kv_layout.count(), -1.0f, 1.0f);
+    }
+
+    const auto score = [&](int h, int j) {
+        const auto* q = &q_data[static_cast<size_t>(h) * head_size];
+        const auto* k = &k_data[static_cast<size_t>(h * seq_kv + j) * head_size];
+        float dot = 0.0f;
+        for (int d = 0; d < head_size; ++d)
+            dot += static_cast<float>(q[d]) * static_cast<float>(k[d]);
+        return dot * static_cast<float>(scale);
+    };
+
+    // The sink is put near the largest kept logit, so that a second copy of it changes the output.
+    std::vector<ov::float16> sink_data(num_heads, ov::float16(0.0f));
+    if (random_inputs) {
+        for (int h = 0; h < num_heads; ++h) {
+            float max_logit = std::numeric_limits<float>::lowest();
+            for (int j = 0; j < seq_kv; ++j) {
+                if (!is_masked(j))
+                    max_logit = std::max(max_logit, score(h, j));
+            }
+            sink_data[h] = ov::float16(max_logit + 0.5f);
+        }
+    }
+
+    auto q_mem = engine.allocate_memory(q_layout);
+    auto k_mem = engine.allocate_memory(kv_layout);
+    auto v_mem = engine.allocate_memory(kv_layout);
+    auto mask_mem = engine.allocate_memory(mask_layout);
+    auto scale_mem = engine.allocate_memory(scalar_layout);
+    auto sink_mem = engine.allocate_memory(sink_layout);
+    set_values(q_mem, q_data);
+    set_values(k_mem, k_data);
+    set_values(v_mem, v_data);
+    set_values(scale_mem, std::vector<ov::float16>{scale});
+    set_values(sink_mem, sink_data);
+    {
+        std::vector<ov::float16> mask_data(static_cast<size_t>(seq_q) * seq_kv, ov::float16(0.0f));
+        for (int j = 0; j < seq_kv; ++j)
+            mask_data[j] = is_masked(j) ? ov::float16(-std::numeric_limits<float>::infinity()) : ov::float16(0.0f);
+        set_values(mask_mem, mask_data);
+    }
+
+    topology topo;
+    topo.add(input_layout("q", q_layout));
+    topo.add(input_layout("k", kv_layout));
+    topo.add(input_layout("v", kv_layout));
+    topo.add(input_layout("mask", mask_layout));
+    topo.add(input_layout("scale", scalar_layout));
+    topo.add(input_layout("sink", sink_layout));
+    topo.add(scaled_dot_product_attention("sdpa",
+                                          {input_info("q"), input_info("k"), input_info("v"), input_info("mask"), input_info("scale"), input_info("sink")},
+                                          false,
+                                          -1,
+                                          {0, 1, 2, 3},
+                                          {0, 1, 2, 3},
+                                          {0, 1, 2, 3},
+                                          {0, 1, 2, 3}));
+    topo.add(reorder("result", input_info("sdpa"), format::bfyx, data_types::f32));
+
+    ExecutionConfig cfg = get_test_default_config(engine);
+    cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    // On XMX GPUs a single query row would otherwise take sdpa_micro, which has no key partitions.
+    cfg.set_property(ov::intel_gpu::enable_sdpa_micro(false));
+    cfg.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"sdpa", {format::type::bfyx, "sdpa_opt"}}}));
+
+    auto net = get_network(engine, topo, cfg, get_test_stream_ptr(), false);
+    net->set_input_data("q", q_mem);
+    net->set_input_data("k", k_mem);
+    net->set_input_data("v", v_mem);
+    net->set_input_data("mask", mask_mem);
+    net->set_input_data("scale", scale_mem);
+    net->set_input_data("sink", sink_mem);
+    auto out_mem = net->execute().at("result").get_memory();
+
+    // The kernel that ran: the impl of the dispatched primitive names its stages.
+    const auto sdpa_inst = net->get_primitive("sdpa");
+    ASSERT_NE(sdpa_inst, nullptr);
+    ASSERT_NE(sdpa_inst->get_impl(), nullptr);
+    const auto entries = sdpa_inst->get_impl()->get_kernels_dump_info(*sdpa_inst->get_impl_params()).get_entries();
+    ASSERT_NE(entries.find("sdpa_opt"), std::string::npos) << "dispatched: " << entries;
+    ASSERT_NE(entries.find("_single_"), std::string::npos) << "expected the partitioned single-token kernel, dispatched: " << entries;
+
+    // Host reference: softmax over the kept keys plus one sink column, the sink dropped from the output.
+    std::vector<float> expected(static_cast<size_t>(num_heads) * head_size, 0.0f);
+    std::vector<float> weight(seq_kv);
+    for (int h = 0; h < num_heads; ++h) {
+        const float sink = static_cast<float>(sink_data[h]);
+        float max_logit = sink;
+        for (int j = 0; j < seq_kv; ++j) {
+            weight[j] = is_masked(j) ? std::numeric_limits<float>::lowest() : score(h, j);
+            max_logit = std::max(max_logit, weight[j]);
+        }
+        float denom = std::exp(sink - max_logit);
+        for (int j = 0; j < seq_kv; ++j) {
+            weight[j] = weight[j] == std::numeric_limits<float>::lowest() ? 0.0f : std::exp(weight[j] - max_logit);
+            denom += weight[j];
+        }
+        auto* out = &expected[static_cast<size_t>(h) * head_size];
+        for (int j = 0; j < seq_kv; ++j) {
+            if (is_masked(j))
+                continue;
+            const auto* v = &v_data[static_cast<size_t>(h * seq_kv + j) * head_size];
+            const float w = weight[j] / denom;
+            for (int d = 0; d < head_size; ++d)
+                out[d] += w * static_cast<float>(v[d]);
+        }
+    }
+
+    cldnn::mem_lock<float, mem_lock_type::read> out_ptr(out_mem, get_test_stream());
+    ASSERT_EQ(out_ptr.size(), expected.size());
+    const float tolerance = random_inputs ? 5e-3f : 2e-3f;
+    for (size_t i = 0; i < expected.size(); ++i) {
+        ASSERT_NEAR(expected[i], out_ptr[i], tolerance) << "index " << i << " kv " << seq_kv;
+    }
+}
+
+TEST(sdpa_opt_sink_single_token, one_query_512keys_fixed_inputs) {
+    run_sdpa_opt_sink_single_row(512, false);
+}
+
+TEST(sdpa_opt_sink_single_token, one_query_512keys_random_vs_reference) {
+    run_sdpa_opt_sink_single_row(512, true);
+}
+
+}  // namespace
+
 // Inputs the few-row route opens up, against a host reference: masks, partition edges, widths, batches, output layouts.
 enum class few_rows_mask { none, causal, causal_lower_right, causal_sliding, masked_tail, per_row_partition, whole_row, static_inf };
 // Random inputs, or inputs whose scores leave the f16 range: masked keys far above the unmasked ones, or a large scale
