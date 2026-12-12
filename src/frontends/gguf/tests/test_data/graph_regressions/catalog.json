@@ -5060,6 +5060,22 @@
       }
     },
     {
+      "id": "flint--flint-q4_k_m--f4a150e7",
+      "architecture": "flint",
+      "input_modes": ["ids"],
+      "models": [
+        "ggml-org/Flint-GGUF/Flint-Q4_K_M.gguf"
+      ],
+      "recipe": "recipes/flint--flint-q4_k_m--f4a150e7.json",
+      "reference": "references/flint--flint-q4_k_m--f4a150e7.json",
+      "source": {
+        "repository": "ggml-org/Flint-GGUF",
+        "revision": "b6763353f6f47bb4ae94f9f57d2d36906d2e4543",
+        "filename": "Flint-Q4_K_M.gguf",
+        "header_sha256": "f4a150e77a3f0e249d4b244bb1ec0b7bbee15f620c61c47c5c6af656a07f16a2"
+      }
+    },
+    {
       "id": "qwen35--minicpm-ocr-jev-f16--4bc05fed",
       "architecture": "qwen35",
       "input_modes": ["ids", "embeds"],

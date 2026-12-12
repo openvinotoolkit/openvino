@@ -136,21 +136,21 @@ FuseMOECompressedSharedExpert::FuseMOECompressedSharedExpert() {
 
     // The fused node feeds its input 0 to the shared expert, so both read the same tensor (H: the hidden size).
     auto moe_input_m = any_input(shape_matches("..., H"));
-    auto moe_m =
-        wrap_type<ov::op::internal::MOECompressed>({moe_input_m,
-                                                    any_input(),
-                                                    any_input(),
-                                                    any_input(),
-                                                    any_input(),
-                                                    any_input(),
-                                                    any_input(),
-                                                    any_input(),
-                                                    any_input(),
-                                                    any_input(),
-                                                    any_input(),
-                                                    any_input()},
-                                                   consumers_count(1),
-                                                   {{"expert_type", "gemm3_swiglu"}, {"activation_type", "swiglu"}, {"num_shared_expert", int64_t{0}}});
+    auto moe_m = wrap_type<ov::op::internal::MOECompressed>(
+        {moe_input_m,
+         any_input(),
+         any_input(),
+         any_input(),
+         any_input(),
+         any_input(),
+         any_input(),
+         any_input(),
+         any_input(),
+         any_input(),
+         any_input(),
+         any_input()},
+        consumers_count(1),
+        {{"expert_type", "gemm3_swiglu"}, {"activation_type", "swiglu"}, {"num_shared_expert", int64_t{0}}, {"rescale_down_input", false}});
     // MoeOpFusion may restore the precision and the layout of the routed output; both stay in the graph.
     auto moe_converted_m = optional<ov::op::v0::Convert>({moe_m}, consumers_count(1));
     auto moe_reshaped_m = optional<ov::op::v1::Reshape>({moe_converted_m, any_input()}, consumers_count(1));

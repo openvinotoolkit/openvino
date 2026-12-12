@@ -72,9 +72,11 @@
 #include "openvino/pass/serialize.hpp"
 #include "openvino/util/common_util.hpp"
 #include "ov_ops/gather_matmul.hpp"
+#include "ov_ops/moe_compressed.hpp"
 #include "quant/gguf.hpp"
 #include "transformations/common_optimizations/moe_op_fusion.hpp"
 #include "transformations/convert_precision.hpp"
+#include "transformations/op_conversions/convert_gather_matmul_to_compressed.hpp"
 #include "utils.hpp"
 
 namespace {
@@ -856,9 +858,6 @@ TEST(GGUFPagedAttention, Qwen3MoeMatchesLlamaCpu) {
     }
 }
 
-// Routed experts with separate gate and up weights are emitted in the Optimum layout, which the
-// MoE fusion recognizes; a fused gate/up projection keeps MUL_MAT_ID. Flint keeps its F16 rescale
-// in that layout, so it is not fused.
 TEST(GGUFMoE, RoutedExpertsMatchTheMoeFusionPattern) {
     const std::map<std::string, bool> families{{"qwen3moe", true},
                                                {"qwen3vlmoe", true},
@@ -889,12 +888,96 @@ TEST(GGUFMoE, RoutedExpertsMatchTheMoeFusionPattern) {
         const auto moes = count([](const auto& node) {
             return ov::is_type<ov::op::internal::MOE>(node);
         });
-        if (fused) {
+        if (fused)
             EXPECT_EQ(moes * 3, gather_matmuls);
-        } else {
+        else
             EXPECT_EQ(moes, 0);
+    }
+}
+
+TEST(GGUFMoE, FlintQuantizedExpertsPreserveAccuracyWithDynamicRescale) {
+    using namespace ov::frontend::gguf;
+    const auto arrays = cnpy::npz_load(ov_gguf_test::test_data_dir() + "/arch_accuracy/flint-rescale.npz");
+    const ov_gguf_test::TemporaryGguf temporary(ov_gguf_test::npz_array(arrays, "model"));
+    const auto is_routed_expert = [](const std::string& name) {
+        return name.find("ffn_gate_exps") != std::string::npos || name.find("ffn_up_exps") != std::string::npos ||
+               name.find("ffn_down_exps") != std::string::npos;
+    };
+    const auto convert = [&](bool quantize) {
+        auto loaded = get_gguf_data(temporary.path);
+        auto& weights = std::get<1>(loaded);
+        // Use 32 expert channels so all three Q8_0 projections have one complete quantization group.
+        for (auto& [name, weight] : weights) {
+            if (!is_routed_expert(name))
+                continue;
+            const bool down = name.find("ffn_down_exps") != std::string::npos;
+            const auto shape = weight.data.get_shape();
+            auto aligned_shape = shape;
+            aligned_shape[down ? 2 : 1] = 32;
+            ov::Tensor aligned(ov::element::f32, aligned_shape);
+            const size_t rows = down ? shape[0] * shape[1] : shape[0];
+            const size_t columns = down ? shape[2] : shape[1] * shape[2];
+            const size_t aligned_columns = down ? aligned_shape[2] : aligned_shape[1] * aligned_shape[2];
+            for (size_t row = 0; row < rows; ++row)
+                std::copy_n(weight.data.data<const float>() + row * columns,
+                            aligned_columns,
+                            aligned.data<float>() + row * aligned_columns);
+            weight.data = std::move(aligned);
+            weight.shape = aligned_shape;
+        }
+        ov::Tensor expert_channels(ov::element::u32, {});
+        *expert_channels.data<uint32_t>() = 32;
+        std::get<0>(loaded)["flint.expert_feed_forward_length"] = expert_channels;
+        if (quantize) {
+            for (auto& [name, weight] : std::vector<std::pair<std::string, GgufWeight>>(weights.begin(), weights.end()))
+                if (is_routed_expert(name))
+                    ov_gguf_test::quantize_weight(weights, name, GGUF_TYPE_Q8_0);
+        }
+        const detail::MetadataStore store{std::get<0>(loaded)};
+        const GgufMetadata meta(store);
+        const auto definition = ArchRegistry{}.find(meta);
+        OPENVINO_ASSERT(definition);
+        detail::WeightStore tensors{weights};
+        const auto builder = definition->factory(BuildContext{meta, "flint", &tensors});
+        std::shared_ptr<GgufDecoder> decoder = std::make_shared<GgufBuilderDecoder>(builder->build());
+        FrontEnd frontend;
+        frontend.add_extension(std::make_shared<GenAIExtension>());
+        return frontend.convert(frontend.load(decoder));
+    };
+    const auto logits = [](const std::shared_ptr<ov::Model>& model) {
+        ov::Core core;
+        auto request = core.compile_model(model,
+                                          "CPU",
+                                          ov::hint::inference_precision(ov::element::f32),
+                                          ov::hint::dynamic_quantization_group_size(0))
+                           .create_infer_request();
+        set_tensor(request, "input_ids", ov::element::i64, {1, 3}, std::vector<int64_t>{1, 2, 3});
+        set_tensor(request, "position_ids", ov::element::i64, {1, 3}, std::vector<int64_t>{0, 1, 2});
+        set_tensor(request, "attention_mask", ov::element::i64, {1, 3}, std::vector<int64_t>{1, 1, 1});
+        set_tensor(request, "beam_idx", ov::element::i32, {1}, std::vector<int32_t>{0});
+        request.infer();
+        return ov_gguf_test::last_position_logits(request.get_tensor("logits"));
+    };
+    const auto quantized = convert(true);
+    const auto expected = logits(convert(false));
+    const auto actual = logits(quantized);
+    ov_gguf_test::expect_nmse_below(ov_gguf_test::nmse(actual.data(), expected.data(), expected.size()), 1e-3);
+
+    ov::pass::Manager manager;
+    manager.register_pass<ov::pass::ConvertGatherMatmulToGatherMatmulCompressed>(
+        std::vector<ov::element::Type>{ov::element::f32},
+        std::vector<ov::element::Type>{ov::element::i8});
+    manager.register_pass<ov::pass::MoeOpFusion>();
+    manager.run_passes(quantized);
+    size_t protected_moes = 0;
+    for (const auto& op : quantized->get_ops()) {
+        EXPECT_FALSE(ov::is_type<ov::op::internal::GatherMatmul>(op));
+        if (const auto moe = ov::as_type_ptr<ov::op::internal::MOECompressed>(op)) {
+            EXPECT_TRUE(moe->get_config().rescale_down_input);
+            ++protected_moes;
         }
     }
+    EXPECT_GT(protected_moes, 0);
 }
 
 TEST(GGUFAFMoE, MissingAndZeroRoutingUseSigmoidDefaults) {

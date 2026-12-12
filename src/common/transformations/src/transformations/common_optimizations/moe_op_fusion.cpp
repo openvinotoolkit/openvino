@@ -12,14 +12,17 @@
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/rt_info.hpp"
 #include "openvino/core/type/element_type.hpp"
+#include "openvino/op/abs.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/clamp.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/divide.hpp"
 #include "openvino/op/gelu.hpp"
 #include "openvino/op/minimum.hpp"
 #include "openvino/op/moe.hpp"
 #include "openvino/op/multiply.hpp"
+#include "openvino/op/reduce_max.hpp"
 #include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/slice.hpp"
@@ -71,11 +74,12 @@ Convert3GatherMatmulMoeBlockToMoeOp::Convert3GatherMatmulMoeBlockToMoeOp(size_t 
     auto topk_indices_m = pattern::any_input();
 
     // Plain BGM (4 inputs: A, B, indices, bias)
-    auto bgm_gate_4_m = pattern::wrap_type<GatherMatmul>({unsqueeze_m, gate_w_m, topk_indices_m, pattern::any_input()});
+    auto bgm_gate_4_m =
+        pattern::wrap_type_strict_index<GatherMatmul>({unsqueeze_m, gate_w_m, topk_indices_m, pattern::any_input()});
     // Compressed BGM (6 inputs: A, B, indices, bias, scale, zp)
     auto gate_scale_m = pattern::any_input();
     auto gate_zp_m = pattern::any_input();
-    auto bgm_gate_6_m = pattern::wrap_type<GatherMatmulCompressed>(
+    auto bgm_gate_6_m = pattern::wrap_type_strict_index<GatherMatmulCompressed>(
         {unsqueeze_m, gate_w_m, topk_indices_m, pattern::any_input(), gate_scale_m, gate_zp_m});
     // Or-pattern
     auto bgm_gate_m = bgm_gate_4_m | bgm_gate_6_m;
@@ -84,14 +88,27 @@ Convert3GatherMatmulMoeBlockToMoeOp::Convert3GatherMatmulMoeBlockToMoeOp(size_t 
     auto swish_m = pattern::wrap_type<v4::Swish, v7::Gelu>({bgm_gate_m});
 
     auto up_w_m = pattern::any_input();
-    auto bgm_up_4_m = pattern::wrap_type<GatherMatmul>({unsqueeze_m, up_w_m, topk_indices_m, pattern::any_input()});
+    auto bgm_up_4_m =
+        pattern::wrap_type_strict_index<GatherMatmul>({unsqueeze_m, up_w_m, topk_indices_m, pattern::any_input()});
     auto up_scale_m = pattern::any_input();
     auto up_zp_m = pattern::any_input();
-    auto bgm_up_6_m = pattern::wrap_type<GatherMatmulCompressed>(
+    auto bgm_up_6_m = pattern::wrap_type_strict_index<GatherMatmulCompressed>(
         {unsqueeze_m, up_w_m, topk_indices_m, pattern::any_input(), up_scale_m, up_zp_m});
     auto bgm_up_m = bgm_up_4_m | bgm_up_6_m;
 
-    auto swiglu_m = pattern::wrap_type<v1::Multiply>({swish_m, bgm_up_m});
+    auto gate_amax_scale_m = pattern::wrap_type<v0::Constant>(pattern::rank_equals(0));
+    auto up_amax_scale_m = pattern::wrap_type<v0::Constant>(pattern::rank_equals(0));
+    const auto row_amax = [](const ov::Output<ov::Node>& input, const std::shared_ptr<ov::Node>& scale) {
+        auto abs = pattern::wrap_type<v0::Abs>({input});
+        auto axes = pattern::wrap_type<v0::Constant>(pattern::value_matches("-1"));
+        auto maximum = pattern::wrap_type<v1::ReduceMax>({abs, axes}, {{"keep_dims", true}});
+        return pattern::wrap_type<v1::Multiply>({maximum, scale});
+    };
+    auto bound_m = pattern::wrap_type<v1::Multiply>(
+        {row_amax(bgm_gate_m, gate_amax_scale_m), row_amax(bgm_up_m, up_amax_scale_m)});
+    auto factor_m = pattern::wrap_type_strict_index<v0::Clamp>({bound_m}, {{"min", 1.0}, {"max", 65504.0}});
+    auto rescaled_up_m = pattern::optional<v1::Divide>({bgm_up_m, factor_m});
+    auto swiglu_m = pattern::wrap_type<v1::Multiply>({swish_m, rescaled_up_m});
 
     auto down_w_m = pattern::any_input();
     auto bgm_down_4_m = pattern::wrap_type<GatherMatmul>({swiglu_m, down_w_m, topk_indices_m, pattern::any_input()});
@@ -107,7 +124,9 @@ Convert3GatherMatmulMoeBlockToMoeOp::Convert3GatherMatmulMoeBlockToMoeOp(size_t 
     auto routing_transpose_m = pattern::wrap_type<v1::Transpose>({routing_slice_m, pattern::any_input()});
     auto routing_unsqueeze_m = pattern::wrap_type<v0::Unsqueeze>({routing_transpose_m, pattern::any_input()});
 
-    auto final_mul_m = pattern::wrap_type<v1::Multiply>({bgm_down_m, routing_unsqueeze_m}, pattern::consumers_count(1));
+    auto compensated_routing_m = pattern::optional<v1::Multiply>({routing_unsqueeze_m, factor_m});
+    auto final_mul_m =
+        pattern::wrap_type<v1::Multiply>({bgm_down_m, compensated_routing_m}, pattern::consumers_count(1));
     auto reduce_sum_m = pattern::wrap_type<v1::ReduceSum>({final_mul_m, pattern::any_input()}, {{"keep_dims", false}});
     auto end_reshape_shape_m = pattern::any_input();
     auto end_reshape_m = pattern::wrap_type<v1::Reshape>({reduce_sum_m, end_reshape_shape_m});
@@ -165,6 +184,23 @@ Convert3GatherMatmulMoeBlockToMoeOp::Convert3GatherMatmulMoeBlockToMoeOp(size_t 
         }
 
         const bool is_compressed = is_gate_compressed;
+        const bool rescale_down_input = pm.count(rescaled_up_m);
+        if (rescale_down_input != static_cast<bool>(pm.count(compensated_routing_m)) ||
+            (rescale_down_input && !is_compressed))
+            return false;
+        float rescale_scale = 0.0f;
+        if (rescale_down_input) {
+            float gate_scale = 0.0f, up_scale = 0.0f;
+            const auto constant = [&](const std::shared_ptr<ov::Node>& node) {
+                return ov::as_type_ptr<v0::Constant>(pm.at(node).get_node_shared_ptr());
+            };
+            if (!ov::op::util::get_single_value(constant(gate_amax_scale_m), gate_scale) ||
+                !ov::op::util::get_single_value(constant(up_amax_scale_m), up_scale))
+                return false;
+            rescale_scale = gate_scale * up_scale;
+            if (!(rescale_scale > 0.0f && rescale_scale <= std::numeric_limits<float>::max()))
+                return false;
+        }
 
         if (is_compressed) {
             const auto is_zp_supported = [](const ov::Output<ov::Node>& zp, const ov::Output<ov::Node>& weights) {
@@ -272,6 +308,8 @@ Convert3GatherMatmulMoeBlockToMoeOp::Convert3GatherMatmulMoeBlockToMoeOp(size_t 
                 has_zp,
                 ov::element::f16,
             };
+            compressed_config.rescale_down_input = rescale_down_input;
+            compressed_config.rescale_scale = rescale_down_input ? rescale_scale : compressed_config.rescale_scale;
 
             auto moe_compressed = std::make_shared<MOECompressed>(moe_inputs, compressed_config);
 
