@@ -1,0 +1,49 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-12-05-33-09-454-48926425426",
+  "timestamp": "2026-12-12T05:33:09Z",
+  "run_id": "48926425426",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48926425426",
+  "workflow_name": "Linux (Ubuntu 24.04, Python 3.12)",
+  "pr_number": "40336",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40336",
+  "author": "alvoron",
+  "category": "Infrastructure",
+  "title": "Jobs cancelled by self-hosted runner shutdown signal",
+  "signature": "runner has received a shutdown signal operation was canceled|Infrastructure",
+  "signature_hash": "39e65673e42b712c",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "C++ unit tests / C++ unit tests",
+      "conclusion": "failure",
+      "symptom": "Step 'Download OpenVINO artifacts (tests)' cancelled by runner shutdown signal at 04:59:20Z on runner aks-linux-4-cores-16gb-xhqxg-runner-mt6sz; earlier steps succeeded"
+    },
+    {
+      "name": "TensorFlow Layer Tests / TensorFlow Layer Tests",
+      "conclusion": "failure",
+      "symptom": "Step 'Download OpenVINO artifacts (tests)' cancelled by runner shutdown signal at 04:59:21Z on runner aks-linux-4-cores-16gb-xhqxg-runner-59mrc; earlier steps succeeded"
+    },
+    {
+      "name": "ci/gha_overall_status_ubuntu_24",
+      "conclusion": "failure",
+      "symptom": "Aggregator 'Check status of all jobs' exits 1 because upstream jobs failed"
+    }
+  ],
+  "key_errors": [
+    "2026-12-12T04:59:20.2036117Z ##[error]The runner has received a shutdown signal. This can happen when the runner service is stopped, or a manually started runner is canceled.",
+    "2026-12-12T04:59:20.3375377Z ##[error]The operation was canceled.",
+    "2026-12-12T04:59:21.8064830Z ##[error]The runner has received a shutdown signal. This can happen when the runner service is stopped, or a manually started runner is canceled.",
+    "2026-12-12T04:59:21.8568130Z ##[error]The operation was canceled.",
+    "2026-12-12T05:16:03.3093012Z ##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "Attempt 2 of run 48926425426 failed the same way as attempt 1 (recorded at 2026-12-12T05:03:07Z). Both C++ unit tests and TensorFlow Layer Tests were killed by a self-hosted runner shutdown signal while in the 'Download OpenVINO artifacts (tests)' step, about 30 s (C++) and 60 s (TensorFlow) after job start. That step runs right after the package or wheel download succeeded, so no test code ran. The two runners are different pods in the same aks-linux-4-cores-16gb pool, and their shutdowns are within about two seconds of each other (04:59:20 and 04:59:21), which points to a platform-level event (node drain, preemption, scale-in or runner recycling) rather than code. The logs contain no assertion, compiler error or test failure, and nothing implicates PR #40336 (ARM64 int8 convolution changes). The Overall_Status job exits 1 only because it aggregates the two cancelled jobs. Confidence is High that this is infrastructure; the platform trigger is not visible in the logs.",
+  "reproduction_steps": "N/A - runner-level cancellation on the self-hosted AKS pool; not reproducible outside CI.",
+  "recommended_actions": [
+    "No remediation requested by this investigation. The run is already on attempt 2, and the remediation job refuses re-runs of attempt 2. An earlier CI Doctor run (48933410755, 05:16Z) already requested remediation for this same run, recorded in PR comment 7645210476; its outcome is not visible here.",
+    "Platform owners: check AKS events for the aks-linux-4-cores-16gb pool between 2026-12-12T04:58Z and 05:01Z (node drain, preemption, scale-in or runner recycle). Both runner pods received the shutdown within about two seconds.",
+    "No rerun-pattern proposal: 'runner has received a shutdown signal' is already in .github/scripts/workflow_rerun/errors_to_look_for.json (line 293). No step in these failed jobs has conclusion 'failure' (the killed step is 'cancelled'), so rerun_search_string stays null."
+  ],
+  "prevention_strategies": "Track recurrence of runner shutdown signals per runner pool. If the rate stays high, ask the platform team for drain-aware scheduling, a longer termination grace period, or fewer mid-job runner recycles on aks-linux-4-cores-16gb.",
+  "historical_context": "Attempt 1 of this run was recorded at 2026-12-12T05:03:07Z (investigation 2026-12-12-05-03-07-263-48926425426, failures at 04:49-04:52Z). Attempt 2 failed at 04:59Z, so the failure times differ between attempts. The signature now has 7 occurrences since 2026-09-05. Four of them fall in the last 12 hours: PR #40002 at 02:56Z (run 48919132460), PR #40336 at 03:41Z (run 48919127396, Linux Ubuntu 22.04 iGPU), PR #40336 at 05:03Z (run 48926425426, attempt 1), and this attempt 2 at 05:33Z. The four-in-12h count triggers recurring escalation."
+}

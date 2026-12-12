@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 610,
+  "total": 611,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -6603,6 +6603,17 @@
       "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48926425426",
       "workflow_name": "Linux (Ubuntu 24.04, Python 3.12)",
       "timestamp": "2026-12-12T05:03:07Z",
+      "title": "Jobs cancelled by self-hosted runner shutdown signal",
+      "category": "Infrastructure",
+      "signature_hash": "39e65673e42b712c",
+      "pr_number": "40336"
+    },
+    {
+      "investigation_id": "2026-12-12-05-33-09-454-48926425426",
+      "run_id": "48926425426",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48926425426",
+      "workflow_name": "Linux (Ubuntu 24.04, Python 3.12)",
+      "timestamp": "2026-12-12T05:33:09Z",
       "title": "Jobs cancelled by self-hosted runner shutdown signal",
       "category": "Infrastructure",
       "signature_hash": "39e65673e42b712c",
