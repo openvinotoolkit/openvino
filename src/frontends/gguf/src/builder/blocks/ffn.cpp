@@ -82,8 +82,10 @@ std::optional<std::string> optimum_routed_experts(GraphEmitter& e,
                                                   const std::string& ffn_norm,
                                                   const std::string& selected,
                                                   const std::string& weights) {
-    if (cfg.has_moe_expert_bias || cfg.moe_swiglu_oai || !e.has_weight(p + "ffn_gate_exps.weight") ||
-        !e.has_weight(p + "ffn_up_exps.weight"))
+    const auto gate_up = p + "ffn_gate_up_exps.weight";
+    const bool fused_gate_up = e.has_weight(gate_up) && !e.has_weight(p + "ffn_gate_exps.weight");
+    if (cfg.has_moe_expert_bias || cfg.moe_swiglu_oai ||
+        (!fused_gate_up && (!e.has_weight(p + "ffn_gate_exps.weight") || !e.has_weight(p + "ffn_up_exps.weight"))))
         return std::nullopt;
     using namespace ov::op;
     const auto ints = [](std::vector<int64_t> values) {
@@ -93,7 +95,25 @@ std::optional<std::string> optimum_routed_experts(GraphEmitter& e,
     const std::array<std::string, 3> names{p + "ffn_gate_exps.weight",
                                            p + "ffn_up_exps.weight",
                                            p + "ffn_down_exps.weight"};
-    for (size_t i = 0; i < names.size(); ++i) {
+    if (fused_gate_up) {
+        // Split into gate and up halves; MaterializeGGUFWeights keeps the expert row slices compressed.
+        e.add_weight(gate_up);
+        const auto value = e.value(gate_up);
+        const auto& shape = value.get_partial_shape();
+        if (!ov::is_type<GGUFConstant>(value.get_node()) || !shape.is_static() || shape.size() != 3 ||
+            shape[1].get_length() % 2 != 0)
+            return std::nullopt;
+        const auto half = shape[1].get_length() / 2;
+        for (int64_t i = 0; i < 2; ++i) {
+            e.derive_weight(names[i],
+                            "GGML_OP_VIEW",
+                            {gate_up},
+                            3,
+                            {{"view_slice", std::vector<int64_t>{1, i * half, half}}});
+            experts[i] = e.value(names[i]);
+        }
+    }
+    for (size_t i = fused_gate_up ? 2 : 0; i < names.size(); ++i) {
         e.add_weight(names[i]);
         auto value = e.value(names[i]);
         const auto& shape = value.get_partial_shape();

@@ -11,12 +11,14 @@
 // test_ops.cpp -- run it on CPU and compare against the same real-ggml reference data used by
 // test_dequant_vs_ggml.cpp.
 
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
 
 #include "common_test_utils/file_utils.hpp"
+#include "common_test_utils/ov_test_utils.hpp"
 #include "gguf_writer.hpp"
 #include "helper_ops/gguf_constant.hpp"
 #include "node_context.hpp"
@@ -27,6 +29,7 @@
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/reshape.hpp"
+#include "openvino/op/slice.hpp"
 #include "openvino/op/split.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/unsqueeze.hpp"
@@ -392,6 +395,87 @@ TEST(GGUFWeight, DeferredTernaryRowsKeepCompressedDictionaryAndTiedProjection) {
             }
         }
     }
+}
+
+class GGUFMaterializeWeights : public TransformationTestsF {
+protected:
+    GGUFMaterializeWeights() {
+        comparator.enable(FunctionsComparator::CONST_VALUES);
+    }
+
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        manager.register_pass<ov::frontend::gguf::pass::MaterializeGGUFWeights>();
+    }
+};
+
+// Row halves of a 3D expert tensor (the gate and up halves of fused gate_up experts) materialize as compressed
+// weights of their own rows, and the whole tensor is not unpacked.
+TEST_F(GGUFMaterializeWeights, ExpertRowSlicesKeepCompressedWeights) {
+    using namespace ov::frontend::gguf;
+    constexpr size_t experts = 3, rows = 4, half_rows = 2, cols = 64;
+    std::vector<float> values(experts * rows * cols);
+    for (size_t i = 0; i < values.size(); ++i)
+        values[i] = std::sin(0.37f * static_cast<float>(i)) * (1.f + static_cast<float>(i % 7));
+    const auto quantized = [](const ov::Shape& shape, const std::vector<float>& data) {
+        GgufWeightTable weights{{"w", make_f32_tensor(shape, data)}};
+        quantize_weight(weights, "w", GGUF_TYPE_Q8_0);
+        weights.at("w").source_name = "blk.0.ffn_gate_up_exps.weight";
+        return weights.at("w");
+    };
+    {
+        const auto leaf = std::make_shared<GGUFConstant>(quantized({experts, rows, cols}, values));
+        const auto i64 = [](int64_t value) {
+            return ov::op::v0::Constant::create(ov::element::i64, {1}, {value});
+        };
+        ov::OutputVector halves;
+        for (int64_t start : {0, 2})
+            halves.push_back(
+                std::make_shared<ov::op::v8::Slice>(leaf, i64(start), i64(start + half_rows), i64(1), i64(1)));
+        model = std::make_shared<ov::Model>(halves, ov::ParameterVector{});
+    }
+    std::array<std::vector<float>, 2> expected;
+    {
+        ov::OutputVector halves;
+        for (size_t half = 0; half < 2; ++half) {
+            for (size_t e = 0; e < experts; ++e) {
+                const auto first = values.begin() + (e * rows + half * half_rows) * cols;
+                expected[half].insert(expected[half].end(), first, first + half_rows * cols);
+            }
+            halves.push_back(make_weight_node(quantized({experts, half_rows, cols}, expected[half])));
+        }
+        model_ref = std::make_shared<ov::Model>(halves, ov::ParameterVector{});
+    }
+    disable_rt_info_check();
+    ov::Core core;
+    auto request =
+        core.compile_model(model_ref, "CPU", ov::hint::inference_precision(ov::element::f32)).create_infer_request();
+    request.infer();
+    for (size_t half = 0; half < 2; ++half) {
+        const auto output = request.get_output_tensor(half);
+        ASSERT_EQ(output.get_shape(), (ov::Shape{experts, half_rows, cols}));
+        for (size_t i = 0; i < expected[half].size(); ++i)
+            EXPECT_NEAR(output.data<float>()[i], expected[half][i], 0.06f) << half << ":" << i;
+    }
+}
+
+TEST_F(GGUFMaterializeWeights, EmptyExpertWeightsKeepRowSlice) {
+    using namespace ov::frontend::gguf;
+    const auto slice_rows = [](const std::shared_ptr<ov::Node>& weight) {
+        const auto i64 = [](int64_t value) {
+            return ov::op::v0::Constant::create(ov::element::i64, {1}, {value});
+        };
+        return std::make_shared<ov::op::v8::Slice>(weight, i64(0), i64(2), i64(1), i64(1));
+    };
+    ov::OutputVector slices, expected;
+    for (const auto& shape : {ov::Shape{3, 4, 0}, ov::Shape{0, 4, 64}}) {
+        const ov::Tensor data(ov::element::f32, shape);
+        slices.push_back(slice_rows(std::make_shared<GGUFConstant>(GgufWeight(data))));
+        expected.push_back(slice_rows(std::make_shared<ov::op::v0::Constant>(data)));
+    }
+    model = std::make_shared<ov::Model>(slices, ov::ParameterVector{});
+    model_ref = std::make_shared<ov::Model>(expected, ov::ParameterVector{});
+    disable_rt_info_check();
 }
 
 TEST(GGUFWeight, GatherPreservesOtherWeightFormats) {

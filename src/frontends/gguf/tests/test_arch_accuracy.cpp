@@ -856,9 +856,9 @@ TEST(GGUFPagedAttention, Qwen3MoeMatchesLlamaCpu) {
     }
 }
 
-// Routed experts with separate gate and up weights are emitted in the Optimum layout, which the
-// MoE fusion recognizes; a fused gate/up projection keeps MUL_MAT_ID. Flint keeps its F16 rescale
-// in that layout, so it is not fused.
+// Routed experts are emitted in the Optimum layout, which the MoE fusion recognizes; a fused gate/up
+// projection is split into its gate and up halves. Flint keeps its F16 rescale in that layout, so it
+// is not fused.
 TEST(GGUFMoE, RoutedExpertsMatchTheMoeFusionPattern) {
     const std::map<std::string, bool> families{{"qwen3moe", true},
                                                {"qwen3vlmoe", true},
@@ -869,8 +869,8 @@ TEST(GGUFMoE, RoutedExpertsMatchTheMoeFusionPattern) {
                                                {"glm4moe", true},
                                                {"minimax-m2", true},
                                                {"flint-rescale", false},
-                                               {"qwen35moe-fused", false},
-                                               {"gemma4-moe", false}};
+                                               {"qwen35moe-fused", true},
+                                               {"gemma4-moe", true}};
     for (const auto& [family, fused] : families) {
         SCOPED_TRACE(family);
         const auto arrays = cnpy::npz_load(ov_gguf_test::test_data_dir() + "/arch_accuracy/" + family + ".npz");

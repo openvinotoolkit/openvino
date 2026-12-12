@@ -1,23 +1,23 @@
 {
   "models": {
     "ids/language": {
-      "graph_sha256": "f478bc6ecc75ee00ad0f2a60f04e184be4dcc40840250c2e4cd749a63a4c5f01",
+      "graph_sha256": "59225387c545675f5dd1962095054c60310bc4f18e212785199061e337dd6581",
       "ops": [
         ["Add","opset1",19],
         ["Assign","opset6",4],
         ["Broadcast","opset3",2],
         ["Clamp","opset1",2],
-        ["Concat","opset1",25],
-        ["Constant","opset1",216],
+        ["Concat","opset1",21],
+        ["Constant","opset1",200],
         ["Convert","opset1",15],
         ["Cos","opset1",2],
         ["CumSum","opset3",1],
         ["Divide","opset1",3],
-        ["GGUFPlannedWeight","gguf",36],
+        ["GGUFPlannedWeight","gguf",38],
         ["GatedDeltaNet","extension",1],
-        ["Gather","opset8",23],
+        ["Gather","opset8",19],
         ["GatherElements","opset6",2],
-        ["GatherMatmul","extension",4],
+        ["GatherMatmul","extension",6],
         ["GroupConvolution","opset1",1],
         ["LessEqual","opset1",1],
         ["LogicalAnd","opset1",1],
@@ -29,10 +29,10 @@
         ["ReadValue","opset6",4],
         ["ReduceMean","opset1",8],
         ["ReduceSum","opset1",4],
-        ["Reshape","opset1",69],
+        ["Reshape","opset1",63],
         ["Result","opset1",1],
         ["Select","opset1",1],
-        ["ShapeOf","opset3",11],
+        ["ShapeOf","opset3",7],
         ["Sigmoid","opset1",4],
         ["Sin","opset1",2],
         ["Slice","opset8",5],
@@ -44,9 +44,9 @@
         ["Swish","opset4",6],
         ["Tanh","opset1",2],
         ["TopK","opset11",2],
-        ["Transpose","opset1",27],
-        ["Unsqueeze","opset1",17],
-        ["VariadicSplit","opset1",7]
+        ["Transpose","opset1",23],
+        ["Unsqueeze","opset1",21],
+        ["VariadicSplit","opset1",5]
       ],
       "projections": [
         ["MatMul","3","f32","ggml:0/group:1/weight:f32",5],
@@ -54,12 +54,12 @@
         ["MatMul","4","f32","ggml:0/group:1/weight:f32",13]
       ],
       "totals": {
-        "edges": 761,
+        "edges": 727,
         "inputs": 4,
-        "nodes": 638,
+        "nodes": 606,
         "outputs": 1,
         "states": 4,
-        "top_level_nodes": 638
+        "top_level_nodes": 606
       }
     }
   },
