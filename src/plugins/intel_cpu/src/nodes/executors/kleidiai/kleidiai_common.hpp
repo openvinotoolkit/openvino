@@ -1,17 +1,37 @@
-// Copyright (C) 2026 FUJITSU LIMITED
+// Copyright (C) 2018-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 #pragma once
 
-#include <algorithm>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
+#include <exception>
 #include <functional>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <oneapi/dnnl/dnnl.hpp>
+#include <system_error>
+#include <thread>
+#include <type_traits>
+#include <utility>
 #include <variant>
 #include <vector>
+
+#if defined(__linux__)
+#    include <sys/prctl.h>
+#    ifndef PR_SME_SET_VL
+#        define PR_SME_SET_VL 63
+#    endif
+#    ifndef PR_SME_GET_VL
+#        define PR_SME_GET_VL 64
+#    endif
+#    ifndef PR_SME_VL_LEN_MASK
+#        define PR_SME_VL_LEN_MASK 0xffff
+#    endif
+#endif
 
 #include "arm_neon.h"
 #include "cpu_memory.h"
@@ -33,8 +53,13 @@
 #include "utils/precision_support.h"
 
 // Headers for F32 KAI kernels
+#include "kai/ukernels/matmul/matmul_clamp_f32_f32_f32p/kai_matmul_clamp_f32_f32_f32p2vlx1b_1x16vl_sme2_mla.h"
 #include "kai/ukernels/matmul/matmul_clamp_f32_f32_f32p/kai_matmul_clamp_f32_f32_f32p8x1biasf32_6x8x4_neon_mla.h"
 #include "kai/ukernels/matmul/matmul_clamp_f32_f32_f32p/kai_matmul_clamp_f32_f32_f32p_interface.h"
+#include "kai/ukernels/matmul/matmul_clamp_f32_f32p_f32p/kai_matmul_clamp_f32_f32p2vlx1_f32p2vlx1biasf32_sme2_mopa.h"
+#include "kai/ukernels/matmul/matmul_clamp_f32_f32p_f32p/kai_matmul_clamp_f32_f32p_f32p_interface.h"
+#include "kai/ukernels/matmul/pack/kai_lhs_pack_f32p2vlx1_f32_sme.h"
+#include "kai/ukernels/matmul/pack/kai_rhs_pack_kxn_f32p2vlx1biasf32_f32_f32_sme.h"
 #include "kai/ukernels/matmul/pack/kai_rhs_pack_kxn_f32p8x1biasf32_f32_f32_neon.h"
 
 // Headers for INT8 KAI kernels
@@ -71,8 +96,232 @@
 namespace ov::intel_cpu::kai_common {
 inline constexpr float FLOAT_MAX = std::numeric_limits<float>::max();
 inline constexpr float FLOAT_MIN = (-std::numeric_limits<float>::max());
+
+inline size_t getCurrentSmeSvL() noexcept {
+#if defined(__linux__)
+    const int currentSvl = ::prctl(PR_SME_GET_VL, 0, 0, 0, 0);
+    return currentSvl < 0 ? 0 : static_cast<size_t>(currentSvl) & PR_SME_VL_LEN_MASK;
+#else
+    return 0;
+#endif
+}
+
+#if defined(__linux__)
+class SmeSvlWorker {
+public:
+    using Callback = void (*)(void*);
+
+    SmeSvlWorker() : m_thread(&SmeSvlWorker::workerLoop, this) {}
+
+    ~SmeSvlWorker() {
+        requestStop();
+        join();
+    }
+
+    SmeSvlWorker(const SmeSvlWorker&) = delete;
+    SmeSvlWorker& operator=(const SmeSvlWorker&) = delete;
+
+    bool execute(size_t expectedSvl, Callback callback, void* context, std::exception_ptr& exception) {
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_expectedSvl = expectedSvl;
+            m_callback = callback;
+            m_context = context;
+            m_exception = nullptr;
+            m_taskDone = false;
+            m_hasTask = true;
+        }
+        m_taskCondition.notify_one();
+
+        std::unique_lock<std::mutex> lock(m_mutex);
+        m_doneCondition.wait(lock, [&] {
+            return m_taskDone;
+        });
+        exception = m_exception;
+        return m_taskSuccess;
+    }
+
+    void requestStop() {
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_stop = true;
+        }
+        m_taskCondition.notify_one();
+    }
+
+    void join() {
+        if (m_thread.joinable()) {
+            m_thread.join();
+        }
+    }
+
+private:
+    bool configure(size_t expectedSvl) {
+        if (m_configuredValid && m_configuredSvl == expectedSvl && getCurrentSmeSvL() == expectedSvl) {
+            return true;
+        }
+
+        m_configuredValid = false;
+        const int currentSvl = ::prctl(PR_SME_GET_VL, 0, 0, 0, 0);
+        if (currentSvl < 0) {
+            return false;
+        }
+        const auto requestedSvl = static_cast<uint64_t>(expectedSvl) |
+                                  (static_cast<uint64_t>(currentSvl) & ~static_cast<uint64_t>(PR_SME_VL_LEN_MASK));
+        if (::prctl(PR_SME_SET_VL, requestedSvl, 0, 0, 0) < 0 || getCurrentSmeSvL() != expectedSvl) {
+            return false;
+        }
+        m_configuredSvl = expectedSvl;
+        m_configuredValid = true;
+        return true;
+    }
+
+    void workerLoop() {
+        std::unique_lock<std::mutex> lock(m_mutex);
+        while (true) {
+            m_taskCondition.wait(lock, [&] {
+                return m_hasTask || m_stop;
+            });
+            if (m_stop) {
+                return;
+            }
+
+            const auto expectedSvl = m_expectedSvl;
+            const auto callback = m_callback;
+            void* const context = m_context;
+            lock.unlock();
+
+            bool taskSuccess = false;
+            std::exception_ptr exception;
+            try {
+                if (configure(expectedSvl)) {
+                    callback(context);
+                    taskSuccess = true;
+                }
+            } catch (...) {
+                exception = std::current_exception();
+            }
+
+            lock.lock();
+            m_taskSuccess = taskSuccess;
+            m_exception = exception;
+            m_hasTask = false;
+            m_taskDone = true;
+            lock.unlock();
+            m_doneCondition.notify_one();
+            lock.lock();
+        }
+    }
+
+    Callback m_callback = nullptr;
+    void* m_context = nullptr;
+    std::exception_ptr m_exception;
+    size_t m_expectedSvl = 0;
+    size_t m_configuredSvl = 0;
+    bool m_configuredValid = false;
+    bool m_hasTask = false;
+    bool m_taskDone = false;
+    bool m_taskSuccess = false;
+    bool m_stop = false;
+    std::mutex m_mutex;
+    std::condition_variable m_taskCondition;
+    std::condition_variable m_doneCondition;
+    std::thread m_thread;
+};
+
+class SmeSvlWorkerPool {
+public:
+    SmeSvlWorkerPool() : m_maxWorkers(std::max<size_t>(1, std::thread::hardware_concurrency())) {}
+
+    ~SmeSvlWorkerPool() {
+        for (const auto& worker : m_workers) {
+            worker->requestStop();
+        }
+        for (const auto& worker : m_workers) {
+            worker->join();
+        }
+    }
+
+    SmeSvlWorkerPool(const SmeSvlWorkerPool&) = delete;
+    SmeSvlWorkerPool& operator=(const SmeSvlWorkerPool&) = delete;
+
+    SmeSvlWorker* acquire() {
+        std::unique_lock<std::mutex> lock(m_mutex);
+        while (m_idleWorkers.empty() && m_workers.size() >= m_maxWorkers) {
+            m_condition.wait(lock);
+        }
+        if (!m_idleWorkers.empty()) {
+            auto* worker = m_idleWorkers.front();
+            m_idleWorkers.pop_front();
+            return worker;
+        }
+
+        m_workers.push_back(std::make_unique<SmeSvlWorker>());
+        return m_workers.back().get();
+    }
+
+    void release(SmeSvlWorker* worker) {
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_idleWorkers.push_back(worker);
+        }
+        m_condition.notify_one();
+    }
+
+private:
+    std::mutex m_mutex;
+    std::condition_variable m_condition;
+    std::deque<std::unique_ptr<SmeSvlWorker>> m_workers;
+    std::deque<SmeSvlWorker*> m_idleWorkers;
+    const size_t m_maxWorkers;
+};
+#endif
+
+template <typename Fn>
+bool runWithSmeSvL(size_t expectedSvl, Fn&& fn) {
+#if defined(__linux__)
+    if (expectedSvl == 0) {
+        return false;
+    }
+    if (getCurrentSmeSvL() == expectedSvl) {
+        std::invoke(std::forward<Fn>(fn));
+        return true;
+    }
+
+    auto* fnPointer = std::addressof(fn);
+    const auto callback = [](void* context) {
+        std::invoke(*static_cast<std::remove_reference_t<Fn>*>(context));
+    };
+    static SmeSvlWorkerPool workerPool;
+    SmeSvlWorker* worker = nullptr;
+    try {
+        worker = workerPool.acquire();
+    } catch (const std::system_error&) {
+        return false;
+    }
+    struct WorkerLease {
+        SmeSvlWorkerPool& pool;
+        SmeSvlWorker* worker;
+        ~WorkerLease() {
+            pool.release(worker);
+        }
+    } workerLease{workerPool, worker};
+    std::exception_ptr exception;
+    const bool success = worker->execute(expectedSvl, callback, fnPointer, exception);
+    if (exception) {
+        std::rethrow_exception(exception);
+    }
+    return success;
+#else
+    static_cast<void>(expectedSvl);
+    std::invoke(std::forward<Fn>(fn));
+    return true;
+#endif
+}
+
 enum class KAIKernelTag : std::uint8_t {
     F32_NEON_MLA,
+    F32_SME2_MOPA,
     I8_NEON_DOTPROD,
     I8_NEON_IMM,
     I4_NEON_DOTPROD,
@@ -84,6 +333,7 @@ enum class KAIKernelTag : std::uint8_t {
 };
 
 using KernelInterface = std::variant<kai_matmul_clamp_f32_f32_f32p_ukernel,
+                                     kai_matmul_clamp_f32_f32p_f32p_ukernel,
                                      kai_matmul_clamp_f32_qai8dxp_qsi8cxp_ukernel,
                                      kai_matmul_clamp_f32_qai8dxp_qsi4cxp_ukernel,
                                      kai_matmul_clamp_f32_qai8dxp_qsi4c32p_ukernel,
@@ -151,6 +401,260 @@ template <KAIKernelTag tag>
 class uKernel;
 
 // uKernel specialized for FP32
+template <>
+class uKernel<KAIKernelTag::F32_SME2_MOPA> : public uKernelBase {
+private:
+    static constexpr kai_matmul_clamp_f32_f32p_f32p_ukernel mopaInterface{
+        kai_get_m_step_matmul_clamp_f32_f32p2vlx1_f32p2vlx1biasf32_sme2_mopa,
+        kai_get_n_step_matmul_clamp_f32_f32p2vlx1_f32p2vlx1biasf32_sme2_mopa,
+        kai_get_mr_matmul_clamp_f32_f32p2vlx1_f32p2vlx1biasf32_sme2_mopa,
+        kai_get_nr_matmul_clamp_f32_f32p2vlx1_f32p2vlx1biasf32_sme2_mopa,
+        kai_get_kr_matmul_clamp_f32_f32p2vlx1_f32p2vlx1biasf32_sme2_mopa,
+        kai_get_sr_matmul_clamp_f32_f32p2vlx1_f32p2vlx1biasf32_sme2_mopa,
+        kai_get_lhs_packed_offset_matmul_clamp_f32_f32p2vlx1_f32p2vlx1biasf32_sme2_mopa,
+        kai_get_rhs_packed_offset_matmul_clamp_f32_f32p2vlx1_f32p2vlx1biasf32_sme2_mopa,
+        kai_get_dst_offset_matmul_clamp_f32_f32p2vlx1_f32p2vlx1biasf32_sme2_mopa,
+        kai_get_dst_size_matmul_clamp_f32_f32p2vlx1_f32p2vlx1biasf32_sme2_mopa,
+        kai_run_matmul_clamp_f32_f32p2vlx1_f32p2vlx1biasf32_sme2_mopa};
+    static constexpr kai_matmul_clamp_f32_f32_f32p_ukernel mlaInterface{
+        kai_get_m_step_matmul_clamp_f32_f32_f32p2vlx1b_1x16vl_sme2_mla,
+        kai_get_n_step_matmul_clamp_f32_f32_f32p2vlx1b_1x16vl_sme2_mla,
+        kai_get_nr_matmul_clamp_f32_f32_f32p2vlx1b_1x16vl_sme2_mla,
+        kai_get_kr_matmul_clamp_f32_f32_f32p2vlx1b_1x16vl_sme2_mla,
+        kai_get_sr_matmul_clamp_f32_f32_f32p2vlx1b_1x16vl_sme2_mla,
+        kai_get_lhs_offset_matmul_clamp_f32_f32_f32p2vlx1b_1x16vl_sme2_mla,
+        kai_get_rhs_packed_offset_matmul_clamp_f32_f32_f32p2vlx1b_1x16vl_sme2_mla,
+        kai_get_dst_offset_matmul_clamp_f32_f32_f32p2vlx1b_1x16vl_sme2_mla,
+        kai_get_dst_size_matmul_clamp_f32_f32_f32p2vlx1b_1x16vl_sme2_mla,
+        kai_run_matmul_clamp_f32_f32_f32p2vlx1b_1x16vl_sme2_mla};
+    MemoryPtr rhsPackedMem;
+    MemoryPtr& lhsPackedMem;
+    size_t m_packed_n_step = 0;
+    size_t m_packed_m_step = 0;
+    size_t m_packed_svl = 0;
+
+    [[nodiscard]] bool hasCompatiblePackedLayout(size_t activeNStep) const {
+        return m_packed_n_step != 0 && m_packed_m_step != 0 && activeNStep == m_packed_n_step &&
+               mopaInterface.get_n_step() == m_packed_n_step && mopaInterface.get_m_step() == m_packed_m_step;
+    }
+
+public:
+    uKernel(size_t N, size_t K, MemoryPtr& lhsPackedMem) : lhsPackedMem(lhsPackedMem) {
+        this->N = N;
+        this->K = K;
+        this->mr = kai_get_mr_matmul_clamp_f32_f32p2vlx1_f32p2vlx1biasf32_sme2_mopa();
+        this->nr = kai_get_nr_matmul_clamp_f32_f32p2vlx1_f32p2vlx1biasf32_sme2_mopa();
+        this->kr = kai_get_kr_matmul_clamp_f32_f32p2vlx1_f32p2vlx1biasf32_sme2_mopa();
+        this->sr = kai_get_sr_matmul_clamp_f32_f32p2vlx1_f32p2vlx1biasf32_sme2_mopa();
+    }
+
+    size_t get_rhsPackedSize() override {
+        return kai_get_rhs_packed_size_rhs_pack_kxn_f32p2vlx1biasf32_f32_f32_sme(N, K);
+    }
+
+    void packData([[maybe_unused]] bool isTransposed,
+                  MemoryCPtr weightsMemory,
+                  MemoryPtr biasMem,
+                  bool hasBias,
+                  [[maybe_unused]] float* rhs_scales,
+                  MemoryPtr rhsPackedMemory) override {
+        rhsPackedMem = rhsPackedMemory;
+        m_packed_svl = getCurrentSmeSvL();
+        m_packed_n_step = kai_get_n_step_rhs_pack_kxn_f32p2vlx1biasf32_f32_f32_sme();
+        m_packed_m_step = mopaInterface.get_m_step();
+
+        std::vector<float> zeroBias;
+        const void* biasData = nullptr;
+        if (hasBias && biasMem != nullptr && biasMem->getData() != nullptr) {
+            biasData = biasMem->getData();
+        } else {
+            zeroBias.assign(N, 0.0F);
+            biasData = zeroBias.data();
+        }
+
+        kai_run_rhs_pack_kxn_f32p2vlx1biasf32_f32_f32_sme(1,
+                                                          N,
+                                                          K,
+                                                          m_packed_n_step,
+                                                          1,
+                                                          1,
+                                                          N * sizeof(float),
+                                                          weightsMemory->getData(),
+                                                          biasData,
+                                                          nullptr,
+                                                          rhsPackedMem->getData(),
+                                                          0,
+                                                          nullptr);
+    }
+
+    KernelInterface getuKernelInterface() override {
+        return mopaInterface;
+    }
+
+    KAIKernelTag getKernelTag() override {
+        return KAIKernelTag::F32_SME2_MOPA;
+    }
+
+    size_t getLHSPackedSize(size_t m) override {
+        if (m <= 1) {
+            return 0;
+        }
+        bool layoutValid = false;
+        if (!runWithSmeSvL(m_packed_svl,
+                           [&] {
+                               layoutValid = m_packed_m_step != 0 && m_packed_n_step != 0 &&
+                                             hasCompatiblePackedLayout(mopaInterface.get_n_step());
+                               if (!layoutValid) {
+                                   return;
+                               }
+                               packedlhs_block_in_bytes =
+                                   kai_get_lhs_packed_size_lhs_pack_f32p2vlx1_f32_sme(m, K, m_packed_m_step, kr, sr);
+                           }) ||
+            !layoutValid) {
+            return 0;
+        }
+        return packedlhs_block_in_bytes;
+    }
+
+    void execute(const ov::intel_cpu::CpuParallelPtr& cpu_parallel,
+                 ov::intel_cpu::Dim M,
+                 ov::intel_cpu::Dim K,
+                 ov::intel_cpu::MemoryPtr dstMem,
+                 ov::intel_cpu::MemoryPtr srcMem) override {
+        auto* lhs = srcMem->getDataAs<float>();
+        auto* dst = dstMem->getDataAs<float>();
+        auto* rhs_packed = rhsPackedMem->getDataAs<uint8_t>();
+        const size_t dst_stride_row = N * sizeof(float);
+        const size_t dst_stride_col = sizeof(float);
+
+        OPENVINO_ASSERT(m_packed_n_step != 0 && m_packed_m_step != 0,
+                        "KleidiAI SME2 packed step sizes are uninitialized");
+
+        if (M == 1) {
+            size_t n_step = 0;
+            size_t n_blocks = 0;
+            bool layoutValid = false;
+            const bool svlValid = runWithSmeSvL(m_packed_svl, [&] {
+                n_step = mlaInterface.get_n_step();
+                layoutValid = n_step != 0 && hasCompatiblePackedLayout(mlaInterface.get_nr());
+                if (!layoutValid) {
+                    return;
+                }
+                n_blocks = (N + n_step - 1) / n_step;
+            });
+            OPENVINO_ASSERT(svlValid, "Failed to set SME streaming vector length");
+            OPENVINO_ASSERT(layoutValid, "Incompatible KleidiAI SME2 GEMV layout");
+            constexpr size_t kMinGemvParallelWork = 1ULL << 20;  // 1M MACs (~4 MB weights)
+            const size_t raw_threads = std::max<size_t>(1, static_cast<size_t>(cpu_parallel->get_num_threads()));
+            const size_t num_threads =
+                K * N >= kMinGemvParallelWork ? std::min(raw_threads, std::max<size_t>(1, n_blocks / 2)) : 1;
+            const size_t num_chunks = std::min(n_blocks, num_threads);
+            cpu_parallel->parallel_for(num_chunks, [&](size_t chunk_idx) {
+                const size_t start_block = (chunk_idx * n_blocks) / num_chunks;
+                const size_t end_block = ((chunk_idx + 1) * n_blocks) / num_chunks;
+                bool layoutValid = false;
+                const bool svlValid = runWithSmeSvL(m_packed_svl, [&] {
+                    layoutValid =
+                        hasCompatiblePackedLayout(mlaInterface.get_nr()) && mlaInterface.get_n_step() == n_step;
+                    if (!layoutValid) {
+                        return;
+                    }
+                    const size_t n_start = start_block * n_step;
+                    const size_t n_iter = std::min(N, end_block * n_step) - n_start;
+                    const size_t rhs_offset = mlaInterface.get_rhs_packed_offset(n_start, K);
+                    const size_t dst_offset = mlaInterface.get_dst_offset(0, n_start, dst_stride_row);
+                    kai_run_matmul_clamp_f32_f32_f32p2vlx1b_1x16vl_sme2_mla(1,
+                                                                            n_iter,
+                                                                            K,
+                                                                            lhs,
+                                                                            K * sizeof(float),
+                                                                            rhs_packed + rhs_offset,
+                                                                            dst + dst_offset / sizeof(float),
+                                                                            dst_stride_row,
+                                                                            dst_stride_col,
+                                                                            -std::numeric_limits<float>::infinity(),
+                                                                            std::numeric_limits<float>::infinity());
+                });
+                OPENVINO_ASSERT(svlValid && layoutValid, "Incompatible KleidiAI SME2 GEMV worker state");
+            });
+        } else {
+            const size_t m_blocks = (M + m_packed_m_step - 1) / m_packed_m_step;
+            const size_t n_blocks = (N + m_packed_n_step - 1) / m_packed_n_step;
+            const size_t req_lhs_bytes =
+                kai_get_lhs_packed_size_lhs_pack_f32p2vlx1_f32_sme(M, K, m_packed_m_step, kr, sr);
+            std::vector<uint8_t> fallback_lhs_buf;
+            uint8_t* lhs_packed = nullptr;
+            if (lhsPackedMem && lhsPackedMem->getSize() >= req_lhs_bytes) {
+                lhs_packed = lhsPackedMem->getDataAs<uint8_t>();
+            } else {
+                fallback_lhs_buf.resize(req_lhs_bytes);
+                lhs_packed = fallback_lhs_buf.data();
+            }
+            bool layoutValid = false;
+            const bool svlValid = runWithSmeSvL(m_packed_svl, [&] {
+                layoutValid = hasCompatiblePackedLayout(mopaInterface.get_n_step());
+                if (!layoutValid) {
+                    return;
+                }
+                kai_run_lhs_pack_f32p2vlx1_f32_sme(M,
+                                                   K,
+                                                   kai_get_m_step_lhs_pack_f32p2vlx1_f32_sme(mr),
+                                                   kr,
+                                                   sr,
+                                                   0,
+                                                   lhs,
+                                                   K * sizeof(float),
+                                                   lhs_packed);
+            });
+            OPENVINO_ASSERT(svlValid, "Failed to set SME streaming vector length");
+            OPENVINO_ASSERT(layoutValid, "Incompatible KleidiAI SME2 MOPA layout");
+
+            const size_t num_threads = std::max<size_t>(1, static_cast<size_t>(cpu_parallel->get_num_threads()));
+            // Do not split a MOPA rectangle smaller than the workload's fixed row/column granularity.
+            constexpr size_t mopaMinRowsPerSplit = 512;
+            constexpr size_t mopaMinColumnsPerSplit = 3072;
+            const size_t max_m_chunks = std::max<size_t>(1, M / mopaMinRowsPerSplit);
+            const size_t max_n_chunks = std::max<size_t>(1, N / mopaMinColumnsPerSplit);
+            const size_t m_chunks = std::min({m_blocks, max_m_chunks, num_threads});
+            const size_t n_chunks = std::min({n_blocks, max_n_chunks, std::max<size_t>(1, num_threads / m_chunks)});
+            const size_t total_chunks = m_chunks * n_chunks;
+            cpu_parallel->parallel_for(total_chunks, [&](size_t chunk_idx) {
+                const size_t m_chunk = chunk_idx / n_chunks;
+                const size_t n_chunk = chunk_idx % n_chunks;
+                const size_t start_m_block = (m_chunk * m_blocks) / m_chunks;
+                const size_t end_m_block = ((m_chunk + 1) * m_blocks) / m_chunks;
+                const size_t start_n_block = (n_chunk * n_blocks) / n_chunks;
+                const size_t end_n_block = ((n_chunk + 1) * n_blocks) / n_chunks;
+                const size_t m_start = start_m_block * m_packed_m_step;
+                const size_t m_iter = std::min(M, end_m_block * m_packed_m_step) - m_start;
+                const size_t n_start = start_n_block * m_packed_n_step;
+                const size_t n_iter = std::min(N, end_n_block * m_packed_n_step) - n_start;
+                bool layoutValid = false;
+                const bool svlValid = runWithSmeSvL(m_packed_svl, [&] {
+                    layoutValid = hasCompatiblePackedLayout(mopaInterface.get_n_step());
+                    if (!layoutValid) {
+                        return;
+                    }
+                    const size_t lhs_offset = mopaInterface.get_lhs_packed_offset(m_start, K);
+                    const size_t rhs_offset = mopaInterface.get_rhs_packed_offset(n_start, K);
+                    const size_t dst_offset = mopaInterface.get_dst_offset(m_start, n_start, dst_stride_row);
+                    mopaInterface.run_matmul(m_iter,
+                                             n_iter,
+                                             K,
+                                             lhs_packed + lhs_offset,
+                                             rhs_packed + rhs_offset,
+                                             dst + dst_offset / sizeof(float),
+                                             dst_stride_row,
+                                             dst_stride_col,
+                                             -std::numeric_limits<float>::infinity(),
+                                             std::numeric_limits<float>::infinity());
+                });
+                OPENVINO_ASSERT(svlValid && layoutValid, "Incompatible KleidiAI SME2 MOPA worker state");
+            });
+        }
+    }
+};
+
 template <>
 class uKernel<KAIKernelTag::F32_NEON_MLA> : public uKernelBase {
 private:

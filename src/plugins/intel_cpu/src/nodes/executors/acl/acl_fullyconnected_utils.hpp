@@ -4,6 +4,7 @@
 #pragma once
 
 #include <optional>
+#include <string>
 
 #include "acl_common_executor.hpp"
 #include "nodes/executors/fullyconnected_config.hpp"
@@ -15,6 +16,7 @@ struct ACLFCAttrs {
     bool isConvertedWeights = false;
     bool isWeightsRepacked = false;
     bool weightsNonTransposed = false;
+    std::string weightsCacheTag;
 };
 
 namespace acl_fc_executor {
