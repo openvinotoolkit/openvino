@@ -20,21 +20,24 @@ OutputVector make_split(const Output<ov::Node>& value, const std::vector<int64_t
 }
 
 OutputVector make_split(const Output<ov::Node>& value, int64_t num_splits, int64_t axis) {
-    auto value_shape = value.get_partial_shape();
-    if (value_shape.rank().is_static() && value_shape.size() > static_cast<size_t>(axis) &&
-        value_shape[axis].is_static()) {
-        auto axis_len = value_shape[axis].get_length();
-        // In ONNX definition, if the tensor is not evenly splittable the last chunk will be smaller.
-        // Handle the case when axis_len is not divisible by num_splits
-        if (axis_len % num_splits) {
-            auto avg_axis = (axis_len + num_splits - 1) / num_splits;  // Round up division
-            auto last_output_value = axis_len % avg_axis;
-            if (last_output_value == 0) {
-                FRONT_END_THROW("The split number is invalid");
+    const auto& value_shape = value.get_partial_shape();
+    if (value_shape.rank().is_static()) {
+        const auto rank = value_shape.rank().get_length();
+        // ONNX allows a negative axis, counted from the last dimension.
+        const auto norm_axis = axis < 0 ? axis + rank : axis;
+        if (norm_axis >= 0 && norm_axis < rank && value_shape[norm_axis].is_static()) {
+            const auto axis_len = value_shape[norm_axis].get_length();
+            // In ONNX definition, if the tensor is not evenly splittable the last chunk will be smaller.
+            if (axis_len % num_splits) {
+                const auto chunk_len = (axis_len + num_splits - 1) / num_splits;  // Round up division
+                const auto last_chunk_len = axis_len - chunk_len * (num_splits - 1);
+                if (last_chunk_len <= 0) {
+                    FRONT_END_THROW("The split number is invalid");
+                }
+                std::vector<int64_t> split_lengths(num_splits, chunk_len);
+                split_lengths.back() = last_chunk_len;
+                return make_split(value, split_lengths, norm_axis);
             }
-            std::vector<int64_t> split_lengths(num_splits, avg_axis);
-            split_lengths.back() = last_output_value;
-            return make_split(value, split_lengths, axis);
         }
     }
     const auto axis_node = ov::op::v0::Constant::create(ov::element::i64, Shape{}, {axis});

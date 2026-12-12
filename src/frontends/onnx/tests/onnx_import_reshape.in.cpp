@@ -471,6 +471,19 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_split_variable_parts_2d) {
     test_case.run();
 }
 
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_split_num_outputs_uneven_negative_axis) {
+    // Split 7 columns into 4 outputs along axis=-1: chunks of 2, 2, 2 and 1
+    auto model = convert_model("split_num_outputs_uneven_negative_axis.onnx");
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>({0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13});
+    test_case.add_expected_output<float>(Shape{2, 2}, {0, 1, 7, 8});
+    test_case.add_expected_output<float>(Shape{2, 2}, {2, 3, 9, 10});
+    test_case.add_expected_output<float>(Shape{2, 2}, {4, 5, 11, 12});
+    test_case.add_expected_output<float>(Shape{2, 1}, {6, 13});
+    test_case.run();
+}
+
 OPENVINO_TEST(${BACKEND_NAME}, onnx_model_expand_static_shape) {
     auto model = convert_model("expand_static_shape.onnx");
 

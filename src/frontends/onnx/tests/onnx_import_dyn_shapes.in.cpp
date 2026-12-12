@@ -316,6 +316,19 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_dyn_shapes_max_pool_dyn_shape) {
     test_case.run();
 }
 
+OPENVINO_TEST(${BACKEND_NAME}, onnx_dyn_shapes_split_num_outputs_uneven) {
+    // The length along the axis is only known at inference: 7 split into 4 outputs gives 2, 2, 2 and 1
+    const auto model = convert_model("dynamic_shapes/split_num_outputs_uneven_dyn.onnx");
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>(Shape{7}, {0, 1, 2, 3, 4, 5, 6});
+    test_case.add_expected_output<float>(Shape{2}, {0, 1});
+    test_case.add_expected_output<float>(Shape{2}, {2, 3});
+    test_case.add_expected_output<float>(Shape{2}, {4, 5});
+    test_case.add_expected_output<float>(Shape{1}, {6});
+    test_case.run();
+}
+
 OPENVINO_TEST(${BACKEND_NAME}, onnx_dyn_shapes_max_pool_with_indices_output) {
     const auto model = convert_model("dynamic_shapes/max_pool_with_indices_output.onnx");
 
