@@ -11,6 +11,7 @@
 #         ubuntu22.04: npu_compiler_vcl_ubuntu_22_04-<compiler_version>-<compiler_commit_sha>.tar.gz
 #         ubuntu24.04: npu_compiler_vcl_ubuntu_24_04-<compiler_version>-<compiler_commit_sha>.tar.gz
 #         ubuntu26.04: npu_compiler_vcl_ubuntu_26_04-<compiler_version>-<compiler_commit_sha>.tar.gz
+#         manylinux_2_28: npu_compiler_vcl_manylinux_2_28-<compiler_version>-<compiler_commit_sha>.tar.gz
 # This script replicates cmake/dependencies.cmake common OV dependency resolution logic including:
 #     THIRDPARTY_SERVER_PATH environment variable or cmake options support that allows
 #         to override default download location.
@@ -23,7 +24,7 @@
 #     PLUGIN_COMPILER_VERSION_MAJOR, PLUGIN_COMPILER_VERSION_MINOR,
 #     PLUGIN_COMPILER_VERSION_PATCH, PLUGIN_COMPILER_COMMIT_SHA
 #     PLUGIN_COMPILER_WINDOWS_2026_CHECKSUM, PLUGIN_COMPILER_UBUNTU_22_04_CHECKSUM,
-#     PLUGIN_COMPILER_UBUNTU_24_04_CHECKSUM
+#     PLUGIN_COMPILER_UBUNTU_24_04_CHECKSUM, PLUGIN_COMPILER_MANYLINUX_2_28_CHECKSUM
 # 
 # The script expects the archive to contain:
 #     build_manifest.json file with build information about the prebuilt compiler.
@@ -66,13 +67,14 @@ if(ENABLE_INTEL_NPU_COMPILER)
     message(STATUS "Resolving prebuilt NPU Plugin Compiler dependencies...")
 
     set(PLUGIN_COMPILER_VERSION_MAJOR 8)
-    set(PLUGIN_COMPILER_VERSION_MINOR 5)
+    set(PLUGIN_COMPILER_VERSION_MINOR 7)
     set(PLUGIN_COMPILER_VERSION_PATCH 0)
-    set(PLUGIN_COMPILER_COMMIT_SHA a6ffbea)
+    set(PLUGIN_COMPILER_COMMIT_SHA c4c9ae0)
     set(PLUGIN_COMPILER_WINDOWS_2026_CHECKSUM 9f8f2a50e847172df768effbd3be1e3ad117dc0bf66810872830c34749b085b1)
-    set(PLUGIN_COMPILER_UBUNTU_22_04_CHECKSUM 637981efb8227fa72ea532401ea633b01750a822d34b3ca2a9245fe704368769)
-    set(PLUGIN_COMPILER_UBUNTU_24_04_CHECKSUM 8d8aee902d0dd86d6d3159fabb71bf228812eb134dcc2622272c9bd930cd5b84)
-    set(PLUGIN_COMPILER_UBUNTU_26_04_CHECKSUM 984e883bfffa9c7c61059ab15b41c490913238d4f606fbada7e4206809d077dc)
+    set(PLUGIN_COMPILER_UBUNTU_22_04_CHECKSUM 2338c0f4548e72d08c101316be984a7c696f55fe0eb18365f376357c60877aed)
+    set(PLUGIN_COMPILER_UBUNTU_24_04_CHECKSUM 48c45fe237780f79b6539da5114e17728b6f1cdddec804064f8ae38aec13fdbb)
+    set(PLUGIN_COMPILER_UBUNTU_26_04_CHECKSUM 5457f417f8a0536e24f12d359ba7cdb7cc62b73129ed656f95219f94b68803a1)
+    set(PLUGIN_COMPILER_MANYLINUX_2_28_CHECKSUM 26ada1bef30171581a2e2272976cab58616f7f5e2e0d045b9961b3a5ab4c5534)
 
     set(PLUGIN_COMPILER_VERSION_UNDERSCORE "${PLUGIN_COMPILER_VERSION_MAJOR}_${PLUGIN_COMPILER_VERSION_MINOR}_${PLUGIN_COMPILER_VERSION_PATCH}")
     message(STATUS "The prebuilt compiler version is ${PLUGIN_COMPILER_VERSION_MAJOR}.${PLUGIN_COMPILER_VERSION_MINOR}.${PLUGIN_COMPILER_VERSION_PATCH}.${PLUGIN_COMPILER_COMMIT_SHA}")
@@ -95,19 +97,25 @@ if(ENABLE_INTEL_NPU_COMPILER)
         execute_process(COMMAND lsb_release -rs OUTPUT_VARIABLE OS_VERSION OUTPUT_STRIP_TRAILING_WHITESPACE)
 
         if(OS_NAME STREQUAL "Ubuntu" AND (OS_VERSION STREQUAL "22.04" OR OS_VERSION STREQUAL "24.04" OR OS_VERSION STREQUAL "26.04"))
-            set(OS_FAMILY "linux")
             string(REPLACE "." "_" OS_VERSION_UNDERSCORE ${OS_VERSION})
             set(OS_UPPERCASE "UBUNTU_${OS_VERSION_UNDERSCORE}")
 
             set(PLUGIN_COMPILER_PACKAGE_PREFIX "npu_compiler_vcl_ubuntu_${OS_VERSION_UNDERSCORE}")
-            set(PLUGIN_COMPILER_PACKAGE_EXT "tar.gz")
-            set(PLUGIN_COMPILER_ARCHIVE_TYPE "ARCHIVE_LIN")
-            set(PLUGIN_COMPILER_LIB_NAME "libopenvino_intel_npu_compiler.so")
-            set(PLUGIN_COMPILER_LOADER_LIB_NAME "libopenvino_intel_npu_compiler_loader.so")
+        elseif("$ENV{AUDITWHEEL_POLICY}" STREQUAL "manylinux_2_28")
+            # pypa manylinux images set AUDITWHEEL_POLICY; lsb_release does not report Ubuntu there
+            set(OS_UPPERCASE "MANYLINUX_2_28")
+
+            set(PLUGIN_COMPILER_PACKAGE_PREFIX "npu_compiler_vcl_manylinux_2_28")
         else()
             message(STATUS "${OS_NAME} ${OS_VERSION} Linux distribution is not supported, skip downloading prebuilt Plugin Compiler libraries. Can not use plugin compiler libraries!")
             return()
         endif()
+
+        set(OS_FAMILY "linux")
+        set(PLUGIN_COMPILER_PACKAGE_EXT "tar.gz")
+        set(PLUGIN_COMPILER_ARCHIVE_TYPE "ARCHIVE_LIN")
+        set(PLUGIN_COMPILER_LIB_NAME "libopenvino_intel_npu_compiler.so")
+        set(PLUGIN_COMPILER_LOADER_LIB_NAME "libopenvino_intel_npu_compiler_loader.so")
     else()
         message(STATUS "Current OS is not supported, skip downloading prebuilt Plugin Compiler libraries. Can not use plugin compiler libraries!")
         return()
