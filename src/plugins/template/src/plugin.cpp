@@ -28,6 +28,7 @@
 #include "transformations/op_conversions/convert_avgpool_downgrade.hpp"
 #include "transformations/op_conversions/convert_maxpool_downgrade.hpp"
 #include "transformations/op_conversions/convert_reduce_to_pooling.hpp"
+#include "transformations/op_conversions/multi_head_latent_attention_decomposition.hpp"
 #include "transformations/op_conversions/scaled_dot_product_attention_decomposition.hpp"
 #include "transformations/paged_attention/convert_pagedattn_inputs.hpp"
 
@@ -242,6 +243,8 @@ void transform_model(const std::shared_ptr<ov::Model>& model) {
 
     // Disabled SDPA transformation, since there is ref SDPA op.
     pass_config->disable<ov::pass::ScaledDotProductAttentionDecomposition>();
+    // Same for MultiHeadLatentAttention: the backend evaluates the op directly.
+    pass_config->disable<ov::pass::MultiHeadLatentAttentionDecomposition>();
 
     // Attach cache manager to PA nodes for KV cache block management
     passManager.register_pass<ov::pass::AttachCacheManagerToPagedAttention>();
