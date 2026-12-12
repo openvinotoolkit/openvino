@@ -4,6 +4,8 @@
 
 #include "openvino/op/mvn.hpp"
 
+#include <utility>
+
 #include "compare.hpp"
 #include "itt.hpp"
 #include "openvino/core/type/element_type_traits.hpp"
@@ -104,10 +106,11 @@ void ov::op::v6::MVN::validate_and_infer_types() {
         NODE_VALIDATION_CHECK(this, is_vector(axes.to_shape()), "Expected 1D tensor for the 'axes' input. Got: ", axes);
 
         const auto data_rank = data.rank();
-        NODE_VALIDATION_CHECK(this,
-                              data_rank.is_dynamic() || cmp::ge(data_rank.get_length(), axes.get_shape()[0]),
-                              "Expected rank for the 'data' input to be higher than axes shape. Got: ",
-                              data);
+        NODE_VALIDATION_CHECK(
+            this,
+            data_rank.is_dynamic() || std::cmp_greater_equal(data_rank.get_length(), axes.get_shape()[0]),
+            "Expected rank for the 'data' input to be higher than axes shape. Got: ",
+            data);
 
         if (data_rank.is_static()) {
             if (const auto axes_constant = ov::util::get_constant_from_source(input_value(1))) {

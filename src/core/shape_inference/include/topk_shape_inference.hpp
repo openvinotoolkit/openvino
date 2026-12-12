@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <utility>
+
 #include "openvino/core/validation_util.hpp"
 #include "openvino/op/topk.hpp"
 #include "utils.hpp"
@@ -21,12 +23,13 @@ struct GetK {
 
     template <class K>
     T operator()(const K k) const {
-        NODE_VALIDATION_CHECK(m_op,
-                              cmp::ge(k, 0) && cmp::le(k, std::numeric_limits<T>::max()),
-                              "The value of 'K' must be greater or equal to zero.",
-                              " (got ",
-                              k,
-                              ").");
+        bool is_valid = k >= 0;
+        if constexpr (std::is_integral_v<K> && std::is_integral_v<T>) {
+            is_valid = is_valid && std::cmp_less_equal(k, std::numeric_limits<T>::max());
+        } else {
+            is_valid = is_valid && k <= static_cast<K>(std::numeric_limits<T>::max());
+        }
+        NODE_VALIDATION_CHECK(m_op, is_valid, "The value of 'K' must be greater or equal to zero.", " (got ", k, ").");
         return static_cast<T>(k);
     }
 };
