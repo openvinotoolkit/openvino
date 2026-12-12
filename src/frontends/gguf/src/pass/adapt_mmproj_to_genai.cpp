@@ -158,6 +158,25 @@ ModelAdapterResult adapt_mmproj(const std::shared_ptr<ov::Model>& model,
     const auto output_names = projector_embedding_outputs(model, modality == Modality::VISION ? "vision" : "audio");
     if (layout == Layout::VISION_ENCODERS && !adapter)
         read_projector_layout(model);
+    std::shared_ptr<ov::Model> video_model;
+    if (layout == Layout::VISION_ENCODERS) {
+        for (const auto& result : model->get_results()) {
+            if (result->input_value(0).get_names().count("vision.video_embeddings")) {
+                video_model = model->clone();
+                auto live = std::make_shared<std::unordered_set<const ov::Node*>>();
+                SnapshotLiveParameters(live).run_on_model(video_model);
+                const auto video_results = video_model->get_results();
+                for (const auto& candidate : video_results) {
+                    if (candidate->input_value(0).get_names().count("vision.video_embeddings"))
+                        candidate->input_value(0).get_tensor().set_names({"vision.embeddings"});
+                    else
+                        video_model->remove_result(candidate);
+                }
+                PruneParametersOrphanedSince(live).run_on_model(video_model);
+                video_model = adapt_mmproj(video_model, modality, Layout::EMBEDDINGS).model;
+            }
+        }
+    }
     auto live_before = std::make_shared<std::unordered_set<const ov::Node*>>();
     SnapshotLiveParameters(live_before).run_on_model(model);
     ComponentStateSelection states;
@@ -218,6 +237,8 @@ ModelAdapterResult adapt_mmproj(const std::shared_ptr<ov::Model>& model,
     }
     if (layout == Layout::VISION_ENCODERS)
         vision_models = adapt_projector_layout(model);
+    if (video_model)
+        vision_models["vision_embeddings_video"] = video_model;
     return {model, std::move(vision_models)};
 }
 }  // namespace

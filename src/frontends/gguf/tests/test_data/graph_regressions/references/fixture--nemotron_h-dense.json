@@ -1,7 +1,7 @@
 {
   "models": {
     "ids/language": {
-      "graph_sha256": "e57110cc1c8ab87479e93378ea89c9c5cf0c23b680c3c3fac3bfdc0a38d9ef9e",
+      "graph_sha256": "d25f90eda54beb6a6fce1493c72cdc021a8ae748613e7b5d613db8d8a12ad9be",
       "ops": [
         ["Add","opset1",19],
         ["Assign","opset6",4],
@@ -9,13 +9,13 @@
         ["Constant","opset1",85],
         ["Convert","opset1",11],
         ["CumSum","opset3",1],
-        ["GGUFPlannedWeight","gguf",26],
+        ["GGUFPlannedWeight","gguf",28],
         ["Gather","opset8",7],
         ["GroupConvolution","opset1",1],
         ["LessEqual","opset1",1],
         ["LogicalAnd","opset1",1],
         ["MatMul","opset1",11],
-        ["Multiply","opset1",15],
+        ["Multiply","opset1",17],
         ["NotEqual","opset1",1],
         ["Parameter","opset1",4],
         ["Power","opset1",10],
@@ -36,7 +36,7 @@
         ["Swish","opset4",2],
         ["Tanh","opset1",1],
         ["Transpose","opset1",9],
-        ["Unsqueeze","opset1",11],
+        ["Unsqueeze","opset1",10],
         ["VariadicSplit","opset1",2]
       ],
       "projections": [
@@ -45,12 +45,12 @@
         ["MatMul","4","f32","ggml:0/group:1/weight:f32",8]
       ],
       "totals": {
-        "edges": 346,
+        "edges": 348,
         "inputs": 4,
-        "nodes": 291,
+        "nodes": 294,
         "outputs": 1,
         "states": 4,
-        "top_level_nodes": 291
+        "top_level_nodes": 294
       }
     }
   },

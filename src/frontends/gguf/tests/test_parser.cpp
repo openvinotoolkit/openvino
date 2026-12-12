@@ -82,6 +82,34 @@ protected:
     std::string m_path;
 };
 
+TEST_F(GGUFParser, NemotronQuantizedExpertsPreserveF32Scales) {
+    for (const auto& [stem, type] : std::vector<std::pair<std::string, GgufTensorType>>{{"iq2_xxs", GGUF_TYPE_IQ2_XXS},
+                                                                                        {"nvfp4", GGUF_TYPE_NVFP4}}) {
+        SCOPED_TRACE(stem);
+        const auto bytes = load_npy<uint8_t>(stem + "_qbytes");
+        const auto reference = load_npy<float>(stem + "_deq");
+        for (uint64_t experts : {0u, 2u}) {
+            const std::string name = experts ? "blk.1.ffn_down_exps" : "token_embd";
+            const auto extra_dims = experts ? std::vector<uint64_t>{experts} : std::vector<uint64_t>{};
+            ASSERT_NO_FATAL_FAILURE(
+                write_tensor(name + ".weight", type, 256, experts ? 2 : 4, bytes, "nemotron_h_moe", extra_dims));
+            const auto loaded = get_gguf_data(m_path);
+            const auto& source = std::get<1>(loaded).at(name + ".weight");
+            EXPECT_EQ(source.qtype, type);
+            const auto unpacked = unpack_gguf_weight(source);
+            ASSERT_EQ(unpacked.scales.get_element_type(), ov::element::f32);
+            EXPECT_FALSE(unpacked.zero_point);
+            const auto node = make_weight_node(unpacked, type, name);
+            const auto model = std::make_shared<ov::Model>(ov::OutputVector{node}, ov::ParameterVector{});
+            const auto output = run_on_cpu(model, {});
+            EXPECT_EQ(output.get_shape(), experts ? (ov::Shape{2, 2, 256}) : (ov::Shape{4, 256}));
+            ASSERT_EQ(output.get_size(), reference.size());
+            for (size_t i = 0; i < reference.size(); ++i)
+                EXPECT_FLOAT_EQ(output.data<const float>()[i], reference[i]);
+        }
+    }
+}
+
 TEST_F(GGUFParser, Q8_1PreservesCodesScalesAndIgnoresSumForAllWeightNames) {
     auto bytes = load_npy<uint8_t>("q8_1_qbytes");
     const auto reference = load_npy<float>("q8_1_deq");

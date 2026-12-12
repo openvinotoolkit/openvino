@@ -25,7 +25,10 @@ public:
         const auto positive = [&](const std::string& suffix) {
             return require_positive_int(g.metadata(), g.arch() + "." + suffix, "Mamba2");
         };
-        const auto layers = positive("block_count");
+        const auto block_count = positive("block_count");
+        const auto draft_layers = g.metadata().get_int(g.arch() + ".nextn_predict_layers").value_or(0);
+        OPENVINO_ASSERT(draft_layers >= 0 && draft_layers < block_count, "[GGUF] invalid Nemotron NextN layer count");
+        const auto layers = block_count - draft_layers;
         const auto inner = positive("ssm.inner_size");
         const auto heads = positive("ssm.time_step_rank");
         const auto groups = positive("ssm.group_count");
@@ -36,15 +39,25 @@ public:
                         "and conv_kernel > 1");
         const auto head_dim = inner / heads;
         const auto conv_dim = inner + 2 * groups * state_size;
-        const auto eps = require_positive_float(g.metadata(), g.arch() + ".attention.layer_norm_rms_epsilon", "Mamba2");
+        auto eps_key = g.arch() + ".attention.layer_norm_rms_epsilon";
+        if ((g.arch() == "nemotron_h" || g.arch() == "nemotron_h_moe") && !g.metadata().get_float(eps_key))
+            eps_key = g.arch() + ".attention.layer_norm_epsilon";
+        const auto eps = require_positive_float(g.metadata(), eps_key, "Mamba2");
         auto weights = g.tensors();
-        const bool hybrid = g.arch() == "nemotron_h";
+        const bool hybrid = g.arch() == "nemotron_h" || g.arch() == "nemotron_h_moe";
         if (hybrid) {
-            OPENVINO_ASSERT(g.metadata().get_int(g.arch() + ".expert_count").value_or(0) == 0,
-                            "[GGUF] Nemotron-H MoE is not supported by the dense builder");
             DecoderOptions options;
             options.rope_skip_period = 1;  // Nemotron-H attention has no positional embedding.
-            g.configure_decoder(resolve_decoder_parameters(g.metadata(), RopeMode::Normal, options));
+            options.norm_epsilon = eps;
+            auto parameters = resolve_decoder_parameters(g.metadata(), RopeMode::Normal, options);
+            parameters.activation = FfnActivation::ReluSquared;
+            parameters.experts.routing = ExpertRouting::Sigmoid;
+            // Nemotron-H interleaves MoE and Mamba/attention layers without a fixed stride.
+            if (parameters.layers.empty())
+                parameters.layers.resize(static_cast<size_t>(block_count));
+            for (size_t layer = 0; layer < parameters.layers.size(); ++layer)
+                parameters.layers[layer].experts = weights.has("blk." + std::to_string(layer) + ".ffn_gate_inp.weight");
+            g.configure_decoder(parameters);
             g.build_attn_inp_kv();
         }
         auto cur = g.build_inp_embd(weights.require("token_embd.weight"));
@@ -64,16 +77,12 @@ public:
                 if (weights.has(prefix + "attn_q.weight") || weights.has(prefix + "attn_qkv.weight")) {
                     cur = g.decoder_attention(static_cast<int>(layer), cur);
                 } else {
-                    cur = g.node("GGML_OP_MUL_MAT", {w("ffn_up.weight"), cur});
-                    if (weights.has(prefix + "ffn_up.bias"))
-                        cur = g.node("GGML_OP_ADD", {cur, w("ffn_up.bias")});
-                    cur = g.node("GGML_OP_SQR", {g.node("GGML_UNARY_OP_RELU", {cur})});
-                    cur = g.node("GGML_OP_MUL_MAT", {w("ffn_down.weight"), cur});
-                    if (weights.has(prefix + "ffn_down.bias"))
-                        cur = g.node("GGML_OP_ADD", {cur, w("ffn_down.bias")});
+                    cur = g.decoder_ffn(static_cast<int>(layer), cur);
                 }
             } else {
                 auto projected = g.node("GGML_OP_MUL_MAT", {w("ssm_in.weight"), cur});
+                if (weights.has(prefix + "ssm_in.scale"))
+                    projected = g.node("GGML_OP_MUL", {projected, w("ssm_in.scale")});
                 const auto z = reshape(slice(projected, 0, inner), {0, -1, heads, head_dim});
                 auto xbc = slice(projected, inner, conv_dim);
                 const auto xbc_layout = xbc;
@@ -110,6 +119,8 @@ public:
                 y = g.build_norm(y, w("ssm_norm.weight"), eps);
                 y = reshape(y, {0, 1, -1, inner});
                 cur = g.node("GGML_OP_MUL_MAT", {w("ssm_out.weight"), y});
+                if (weights.has(prefix + "ssm_out.scale"))
+                    cur = g.node("GGML_OP_MUL", {cur, w("ssm_out.scale")});
             }
             if (layer == layers - 1) {
                 cur = g.node("GGML_OP_GET_ROWS", {cur, out_ids});

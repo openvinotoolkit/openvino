@@ -220,7 +220,28 @@ DecoderParameters read_decoder_parameters(const GgufMetadata& m, DecoderParamete
         p.draft.mask_token_id = integer(m, "tokenizer.ggml.mask_token_id", p.draft.mask_token_id);
     auto& e = p.experts;
     e.count = integer(m, key("expert_count"), e.count);
-    e.used = integer(m, key("expert_used_count"), e.used);
+    const auto used_key = key("expert_used_count");
+    if (m.has(used_key) && is_array(m, used_key)) {
+        const auto used = integers(m, used_key);
+        OPENVINO_ASSERT(used.size() == 1 || used.size() == static_cast<size_t>(d.layers),
+                        "[GGUF] per-layer expert_used_count must describe every decoder layer");
+        OPENVINO_ASSERT(std::all_of(used.begin(),
+                                    used.end(),
+                                    [](int32_t value) {
+                                        return value >= 0;
+                                    }),
+                        "[GGUF] negative per-layer expert_used_count");
+        e.used = *std::max_element(used.begin(), used.end());
+        if (used.size() > 1) {
+            OPENVINO_ASSERT(p.layers.empty() || p.layers.size() == used.size(),
+                            "[GGUF] per-layer settings must describe every decoder layer");
+            p.layers.resize(used.size());
+            for (size_t layer = 0; layer < used.size(); ++layer)
+                p.layers[layer].experts_used = used[layer];
+        }
+    } else {
+        e.used = integer(m, used_key, e.used);
+    }
     e.dense_lead = integer(m, key("leading_dense_block_count"), e.dense_lead);
     e.layer_step = integer(m, key("interleave_moe_layer_step"), e.layer_step);
     e.groups = integer(m, key("expert_group_count"), e.groups);

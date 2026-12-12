@@ -125,6 +125,7 @@ struct GGUF_FRONTEND_API DecoderLayerOverrides {
     std::optional<bool> sliding_window;
     std::optional<bool> recurrent;
     std::optional<bool> experts;
+    std::optional<int> experts_used;
 };
 
 struct GGUF_FRONTEND_API DecoderDraft {

@@ -114,7 +114,7 @@ WHISPER_AUDIO = {"qwen2a", "ultravox", "voxtral", "musicflamingo", "meralion", "
 
 FIXED_VISION = {"gemma3", "idefics3", "internvl", "janus_pro", "mlp"}
 DYNAMIC_VISION = {"lfm2", "gemma4v", "gemma4uv", "pixtral", "qwen2vl_merger", "qwen2.5vl_merger", "qwen3vl_merger",
-                  "muse-glimmer", "inkling2v"}
+                  "muse-glimmer", "inkling2v", "nemotron_omni"}
 
 
 def lfm2_audio_positions(frames, width):
