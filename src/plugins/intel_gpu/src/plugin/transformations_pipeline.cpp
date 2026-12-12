@@ -16,6 +16,7 @@
 #include <vector>
 #include <type_traits>
 
+#include "common_utils/device_queries.hpp"
 #include "intel_gpu/runtime/debug_configuration.hpp"
 #include "intel_gpu/runtime/itt.hpp"
 #include "intel_gpu/primitives/paged_attention.hpp"
@@ -68,10 +69,13 @@
 #include "openvino/op/rnn_cell.hpp"
 #include "openvino/op/rnn_sequence.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
+#include "scaled_dot_product_attention_shape_inference.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/squeeze.hpp"
 #include "openvino/op/paged_attention.hpp"
+#include "openvino/op/parameter.hpp"
 #include "openvino/op/paged_gated_delta_net.hpp"
+#include "openvino/op/paged_sparse_attention.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/op/util/read_value_base.hpp"
 #include "openvino/op/util/sub_graph_base.hpp"
@@ -95,6 +99,9 @@
 #include "plugin/transformations/fuse_rope_input_deinterleave.hpp"
 #include "transformations/common_optimizations/moe_op_fusion.hpp"
 #include "transformations/op_conversions/convert_gather_matmul_to_compressed.hpp"
+#include "plugin/transformations/convert_paged_qsa_indexer_inputs.hpp"
+#include "plugin/transformations/convert_paged_sparse_attn_inputs.hpp"
+#include "plugin/transformations/convert_sparse_attention.hpp"
 #include "plugin/transformations/convert_stridedslices_to_variadicsplit.hpp"
 #include "plugin/transformations/decompose_one_hot_non_const_values.hpp"
 #include "plugin/transformations/decompose_reduce_scalar_output.hpp"
@@ -139,6 +146,7 @@
 #include "plugin/transformations/disable_fp16_comp_direct_multiply_sin_cos.hpp"
 #include "plugin/transformations/disable_fp16_comp_gated_residual.hpp"
 #include "plugin/transformations/scale_down_gated_mlp_input.hpp"
+#include "plugin/transformations/disable_fp16_comp_gaussian_topk.hpp"
 #include "plugin/transformations/disable_fp16_comp_rms.hpp"
 #include "plugin/transformations/swiglu_fusion_with_clamp.hpp"
 #include "plugin/transformations/disable_fp16_comp_cumsum_sin_gen.hpp"
@@ -469,10 +477,54 @@ static bool should_decompose_sdpa_for_memory_size(size_t max_size,
     return false;
 }
 
-namespace cldnn {
-extern bool query_microkernels_supported(cldnn::engine& e, const cldnn::ExecutionConfig& config);
-extern bool check_cm_jit_support(cldnn::engine& e, const cldnn::ExecutionConfig& config);
-}  // namespace cldnn
+// A static rank-3 SDPA that stays fused on sdpa_ocl instead of the decomposed Gemm + Softmax + Gemm: the DPAS kernel on, an
+// sdpa_ocl_plain_3d_ok() device, f16, non-causal, no mask or one f16 mask of rank >= 2 that leaves the output shape as Q / K / V
+// give it, at most a positive constant scalar scale, one equal static head size that sdpa_ocl_plain_3d_head_ok() accepts.
+// Anything else keeps should_decompose_sdpa_for_memory_size()
+// (docs/sdpa_ocl.md, "Rank-3 plain SDPA").
+static bool is_fused_sdpa_ocl_3d_faster(const cldnn::device_info& info,
+                                        bool dpas_kernel_enabled,
+                                        const std::shared_ptr<const ov::op::v13::ScaledDotProductAttention>& sdpa) {
+    if (!dpas_kernel_enabled || !cldnn::paged_attention::sdpa_ocl_plain_3d_ok(info) || sdpa->get_causal()) {
+        return false;
+    }
+    for (size_t i = 0; i < 3; ++i) {
+        if (sdpa->get_input_element_type(i) != ov::element::f16) {
+            return false;
+        }
+    }
+    const auto inputs = sdpa->get_input_size();
+    if (inputs > 5) {
+        return false;
+    }
+    if (inputs >= 4 && (sdpa->get_input_element_type(3) != ov::element::f16 || sdpa->get_input_partial_shape(3).rank().is_dynamic() ||
+                        sdpa->get_input_partial_shape(3).size() < 2)) {
+        return false;
+    }
+    // A scale is a constant scalar (a jit constant of the kernel); a runtime scale input is another kernel path. sdpa_ocl
+    // needs it positive (SDPAOpt::dpas_sdpa_op_supported()), so any other one keeps the decomposition.
+    if (inputs == 5) {
+        const auto scale = ov::as_type_ptr<ov::op::v0::Constant>(sdpa->get_input_node_shared_ptr(4));
+        if (!scale || ov::shape_size(scale->get_shape()) != 1 || !(scale->cast_vector<float>()[0] > 0.0F)) {
+            return false;
+        }
+    }
+    const auto& q = sdpa->get_input_partial_shape(0);
+    const auto& k = sdpa->get_input_partial_shape(1);
+    const auto& v = sdpa->get_input_partial_shape(2);
+    if (q.size() != 3 || k.size() != 3 || v.size() != 3 || q[2].is_dynamic() || k[2].is_dynamic() || v[2].is_dynamic()) {
+        return false;
+    }
+    // The GPU shape inference (ov::intel_gpu::op::shape_infer()) leaves the mask out and the kernel takes its queries from Q, so a
+    // mask that broadcasts the output past Q / K / V (more queries or a larger batch) keeps the decomposition.
+    if (inputs >= 4 && ov::op::v13::shape_infer(sdpa.get(), std::vector<ov::PartialShape>{q, k, v})[0] != sdpa->get_output_partial_shape(0)) {
+        return false;
+    }
+    // Only the verified heads: an unaligned head or one outside the DPAS tilings may be refused by sdpa_ocl, and the op
+    // would then run sdpa_opt instead of the decomposition.
+    const auto head_size = q[2].get_length();
+    return head_size == k[2].get_length() && head_size == v[2].get_length() && cldnn::paged_attention::sdpa_ocl_plain_3d_head_ok(head_size);
+}
 
 namespace ov::intel_gpu {
 
@@ -687,7 +739,7 @@ void register_grouped_matmul_decomposition(ov::pass::Manager& manager,
                                            const cldnn::device_info& device_info,
                                            const ExecutionConfig& config,
                                            ov::element::Type infer_precision) {
-    if (GPU_DEBUG_VALUE_OR(ExecutionConfig::get_enable_mlir(), false)) {
+    if (config.get_enable_mlir()) {
         return;
     }
     if (!device_info.supports_immad || !config.get_use_onednn()) {
@@ -963,6 +1015,7 @@ void TransformationsPipeline::apply_activation_scaling_transformations(const std
         manager.register_pass<ov::intel_gpu::GatedResidualFusion>(cldnn::gated_residual_caps::uses_dpas_kernels(device_info, config));
         // The fusion keeps the scales / zero points in the operation layout [N, G]; the kernels read [G, N].
         manager.register_pass<ov::intel_gpu::ConvertGatedResidualScaleLayout>();
+        manager.register_pass<ov::intel_gpu::GatedResidualWriteReadFusion>();
     }
 
     // This Validate is needed for proper data type propagation after applying IncreasePositionIdsPrecision pass
@@ -1018,14 +1071,10 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         if (enableQDQStripping) {
             ov::pass::Manager qdq_stripping_manager("Plugin:GPU:QDQ_Stripping");
             using namespace ov::element;
-            // QDQ stripping pipeline
-            // 0. Deduplicate identical DQ subgraphs sharing a common Convert node
-            qdq_stripping_manager.register_pass<ov::pass::SharedOpOptimization>();
-            // 1. Fuse FQ->Convert->DQ to a single FQ
-            qdq_stripping_manager.register_pass<ov::pass::ConvertQuantizeDequantize>(TypeVector{i16, u16});
-            // 2. Strip FQ layers with unsupported levels
             const bool need_weights_adjustment = infer_precision == ov::element::f16;
-            qdq_stripping_manager.register_pass<FQStrippingTransformation>(std::set<size_t>{levels::int16}, need_weights_adjustment);
+            qdq_stripping_manager.register_pass<QDQStripping>(TypeVector{i16, u16},
+                                                              std::set<size_t>{levels::int16},
+                                                              need_weights_adjustment);
             qdq_stripping_manager.run_passes(func);
             is_model_quantized = LowPrecision::isFunctionQuantized(func);
         }
@@ -1049,13 +1098,11 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                         return true;
                     }
 
-#ifdef GPU_DEBUG_CONFIG
                     if (!config.get_use_cm()) {
-                        OPENVINO_WARN("XAttention optimization is disabled because CM is not enabled. "
+                        OPENVINO_WARN("SDPAToVLSDPA optimization is disabled because CM is not enabled. "
                                     "To enable, set environment variable OV_GPU_USE_CM=ON.");
                         return true;
                     }
-#endif
 
                     if (!check_cm_jit_support(engine, config)) {
                         OPENVINO_WARN("SDPAToVLSDPA optimization for QWenVL model unavailable: IGC version incompatible with CM kernel. "
@@ -1074,6 +1121,13 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         }
 
         manager.register_pass<ov::pass::TransposeMatMul>();
+
+        // Without immad or oneDNN, GroupedMatMul has no native implementation and is decomposed into MatMuls.
+        // 2Dx3D ones with splittable compressed weights are decomposed here, before MarkDequantization, so that each expert
+        // keeps compressed weights; the rest are decomposed later by register_grouped_matmul_decomposition(), as before.
+        if ((!device_info.supports_immad || !config.get_use_onednn()) && !config.get_enable_mlir()) {
+            manager.register_pass<ov::pass::ConvertGroupedMatMul2Dx3DToMatMul>(/*only_compressed_split=*/true);
+        }
 
         manager.register_pass<ov::pass::MarkDequantization>(
             std::vector<ov::element::Type>{ov::element::i8, ov::element::u8, ov::element::i4, ov::element::u4, ov::element::u3, ov::element::u2},
@@ -1122,6 +1176,17 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                 manager.register_pass<ov::intel_gpu::FuseMOESharedExpert>();
             }
         }
+#ifdef OV_GPU_MLIR_BACKEND_LINKED
+        else if (config.get_enable_mlir() && f16_activations_possible) {
+            // Without oneDNN, GroupedMatMulCompressed is executed by MLIR.
+            manager.register_pass<ov::pass::ConvertGroupedMatMulToGroupedMatMulCompressed>(
+                ov::intel_gpu::mlir::get_grouped_matmul_compressed_supported_weights_types());
+            pass_config->set_callback<ov::pass::ConvertGroupedMatMulToGroupedMatMulCompressed>([](const std::shared_ptr<const ov::Node>& node) {
+                // MLIR impl only supports 2Dx3D GroupedMatMul
+                return node->get_input_partial_shape(0).rank() != 2;
+            });
+        }
+#endif  // OV_GPU_MLIR_BACKEND_LINKED
 
         register_grouped_matmul_decomposition(manager, device_info, config, infer_precision);
 
@@ -1196,7 +1261,8 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
             const int32_t vec_size = 8;
             return static_cast<int32_t>((gamma_shape.back() / vec_size)) > static_cast<int32_t>(device_info.max_work_group_size);
         });
-        manager.register_pass<ov::pass::RMSFusion>(false, true, true);
+        // Last-axis GPU RMS kernels use the same gamma for every normalization row.
+        manager.register_pass<ov::pass::RMSFusion>(false, true, true, /*restrict_last_axis_gamma=*/true);
         manager.register_pass<ov::intel_gpu::FoldRMSTransposes>();
         manager.register_pass<DisableFP16CompForGemma3RMSPattern>();
         const bool fp16_activation_scaling_enabled =
@@ -1206,6 +1272,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
             manager.register_pass<DisableFP16CompForQwenImageGatedResidualPattern>();
         }
         manager.register_pass<DisableFP16ComForGPTOSSROPEPattern>();
+        manager.register_pass<DisableFP16CompForGaussianTopK>();
         manager.register_pass<DisableFP16CompForDirectMultiplySinCos>();
         manager.register_pass<DisableFP16CompCumSumSinGen>();
         // HiFiGAN matches a strict suffix of the CumSumSinGen chain — skip
@@ -1305,14 +1372,16 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                 }
             }
 
-            // KVCache layout with default attention -
-            // k: [num_blocks, num_kv_heads, head_size, block_size(16)]
+            // KVCache layout with default attention (token-major K on every device and for every kind of page,
+            // paged_attention.hpp) -
+            // k: [num_blocks, num_kv_heads, block_size(16), head_size]
             // v: [num_blocks, num_kv_heads, block_size(16), head_size]
             // KVCache layout with XAttention -
             // k: [num_blocks, num_kv_heads, block_size(256), head_size]
             // v: [num_blocks, num_kv_heads, block_size(256), head_size]
-            ov::pass::ConvertPagedAttnInputs::KVCacheConfig kv_cache_config;
             const auto key_cache_quant_mode = config.get_key_cache_quant_mode();
+
+            ov::pass::ConvertPagedAttnInputs::KVCacheConfig kv_cache_config;
             auto kv_cache_precision = config.get_kv_cache_precision();
             // Plain PA already falls back to compressed KV cache for BY_TOKEN on GPU.
             // XAttention builds its dedicated KV layout in this pass, so normalize the
@@ -1328,7 +1397,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                 kv_cache_config.keyCacheDimOrder = {0, 1, 2, 3};  //  default dim order of [num_blocks, num_kv_heads, block_size, head_size]
             } else {
                 kv_cache_config.keyCacheBlockSize = cldnn::paged_attention::block_size;
-                kv_cache_config.keyCacheDimOrder = {0, 1, 3, 2};
+                kv_cache_config.keyCacheDimOrder = {0, 1, 2, 3};
             }
             kv_cache_config.keyCacheQuantBychannel = (key_cache_quant_mode == ov::internal::CacheQuantMode::BY_CHANNEL);
             kv_cache_config.keyCacheGroupSize = (key_cache_quant_mode == ov::internal::CacheQuantMode::BY_CHANNEL) ? 16 : 0;
@@ -1358,8 +1427,8 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                                             block_size);
                             block_size += (block_size / kv_sub_block_size) * infer_precision.size() * 2;
                         } else if (precision == ov::element::i4 || precision == ov::element::u4) {
-                            // INT4 BY_CHANNEL with {0,1,3,2}: block_size is innermost dim (packed)
-                            // Pack 16 u4 tokens → 8 bytes, plus scale/zp = 4 bytes → 12 bytes per column
+                            // INT4 BY_CHANNEL: a channel's 16 u4 tokens take 8 bytes, plus its scale/zp (4 bytes in f16):
+                            // the page is [16 tokens][head_size / 2] bytes, then the per-channel pairs (paged_attention.hpp)
                             block_size = block_size / 2 + infer_precision.size() * 2;
                         }
                     } else {
@@ -1380,10 +1449,25 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                     }
                 });
         }
+        // PagedSparseAttention caches use the sparse attention page layout (see sparse_kv_quant.hpp), not the
+        // PagedAttention one: the ConvertPagedAttnInputs instance above skips them and ConvertPagedSparseAttnInputs, the
+        // same pass with the sparse layout, lays them out. The op is then lowered by CreatePagedSparseAttentionOp.
+        pass_config->set_callback<ov::pass::ConvertPagedAttnInputs>([](const std::shared_ptr<const ov::Node>& node) {
+            return ov::is_type<ov::op::internal::PagedSparseAttention>(node);
+        });
+        pass_config->set_callback<ov::intel_gpu::ConvertPagedSparseAttnInputs>(ov::intel_gpu::ConvertPagedSparseAttnInputs::skip);
+        ov::intel_gpu::ConvertPagedSparseAttnInputs::CacheConfig sparse_cache_config;
+        sparse_cache_config.precision = config.get_kv_cache_precision();
+        sparse_cache_config.key_by_channel = config.get_key_cache_quant_mode() == ov::internal::CacheQuantMode::BY_CHANNEL;
+        sparse_cache_config.page_size = cldnn::paged_attention::block_size;
+        sparse_cache_config.precision = ov::intel_gpu::ConvertPagedSparseAttnInputs::select_precision(*func, sparse_cache_config);
+        manager.register_pass<ov::intel_gpu::ConvertPagedSparseAttnInputs>(sparse_cache_config);
+        // The PagedQSAIndexer caches of the same layers, in pages of the same size.
+        manager.register_pass<ov::intel_gpu::ConvertPagedQSAIndexerInputs>(cldnn::paged_attention::block_size);
 
         pass_config->set_callback<ov::pass::ScaledDotProductAttentionDecomposition>([&](const std::shared_ptr<const ov::Node> node){
             // Never decompose if mlir-path is enabled
-            if (GPU_DEBUG_VALUE_OR(ExecutionConfig::get_enable_mlir(), false)) {
+            if (config.get_enable_mlir()) {
                 return true;
             }
 
@@ -1424,18 +1508,22 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                 return false;
             }
 
-            // sdpa_opt will be selected for 3d-tensor sdpa.
+            // sdpa_opt will be selected for 3d-tensor sdpa, except where it stays fused on sdpa_ocl (is_fused_sdpa_ocl_3d_faster()).
             // sdpa_opt has performance issue on GPUs with XMX. If memory size allows, it is preferrable to decompose sdpa.
             // If intermediate buffer is expected to be very large, we need to use sdpa_opt to be functional.
             const auto max_size = m_context->get_engine().get_max_memory_size();
-            if (device_info.supports_immad && should_decompose_sdpa_for_memory_size(max_size, sdpa)) {
+            if (device_info.supports_immad && !is_fused_sdpa_ocl_3d_faster(device_info, config.get_enable_sdpa_micro(), sdpa) &&
+                should_decompose_sdpa_for_memory_size(max_size, sdpa)) {
                 GPU_DEBUG_TRACE << " Expect sdpa_usage with systolic-arry architectures. mem size is decomposable. Q*K size : query " << query_ps
                                 << " key " << key_ps << " dt " << sdpa->get_element_type().size() << std::endl;
                  return false;
-             }
+            }
 
             const auto head_size = static_cast<uint64_t>(query_ps[query_ps.size() - 1].get_length());
-            if (device_info.supports_immad && cldnn::query_microkernels_supported(m_context->get_engine(), config) && head_size <= 256) {
+            // The DPAS SDPA kernel serves the op: sdpa_ocl on its lane (no oneDNN microkernel support needed). Other XMX
+            // devices (xe_hp, unknown arch) take the rules below. The 256 limit is not sdpa_ocl's (it serves heads up to
+            // 512); raising it would change which models keep SDPA fused.
+            if (device_info.supports_immad && cldnn::paged_attention::sdpa_ocl_selected(device_info) && head_size <= 256) {
                 return true;
             }
 
@@ -1855,7 +1943,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
 
     apply_activation_scaling_transformations(func, infer_precision);
 
-    if (GPU_DEBUG_VALUE_OR(ExecutionConfig::get_enable_mlir(), false)) {
+    if (config.get_enable_mlir()) {
         // Guarded by OV_GPU_MLIR_BACKEND_LINKED rather than ENABLE_MLIR_FOR_GPU: this file is also
         // compiled into ov_gpu_unit_tests, which does not link the MLIR objects providing transformMLIR().
 #ifdef OV_GPU_MLIR_BACKEND_LINKED
@@ -1888,7 +1976,8 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
 
         // Ternary (u2) checkpoints on the TernOCL path run faster with gate/up merged into
         // one FC followed by the SwiGLU primitive.
-        const bool ternocl_int2 = m_context->get_engine().runtime_type() == cldnn::runtime_types::ocl && config.get_enable_ternocl_int2() &&
+        const auto runtime = m_context->get_engine().runtime_type();
+        const bool ternocl_int2 = (runtime == cldnn::runtime_types::ocl || runtime == cldnn::runtime_types::ze) && config.get_enable_ternocl_int2() &&
                                   device_info.arch >= cldnn::gpu_arch::xe2 && device_info.supports_immad;
         bool has_u2_weights = false;
         for (const auto& op : func->get_ops()) {
@@ -1906,7 +1995,13 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         // Not bound by the 128-EU floor: on the 64-EU integrated Xe2 the merged int2 projection is still faster.
         fuse_mlp_swiglu |= int2_merge_mlp;
         if (!disable_horizontal_fc_fusion) {
-            manager.register_pass<ov::intel_gpu::FullyConnectedHorizontalFusion>(fuse_mlp_swiglu);
+#ifdef _WIN32
+            // CVS-200876
+            const bool evict_folded_weights = false;
+#else
+            const bool evict_folded_weights = config.get_offload_ratio() == 0;
+#endif
+            manager.register_pass<ov::intel_gpu::FullyConnectedHorizontalFusion>(fuse_mlp_swiglu, evict_folded_weights);
 
             if (config.get_enable_lora_operation()) {
                 manager.register_pass<ov::intel_gpu::LoRASubgraphHorizontalFusion>();
@@ -1964,6 +2059,8 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         manager.register_pass<ov::intel_gpu::StatelessKVFusion>();
 
         manager.register_pass<ov::pass::GLUFusion>();
+        // SparseAttention becomes the GPU SparseSDPA op, whose caches IndirectKVCache and KVCacheCompression handle.
+        manager.register_pass<ov::intel_gpu::ConvertSparseAttentionToInternal>();
         manager.register_pass<ov::intel_gpu::IndirectKVCache>();
 
         if (!has_shared_kv_cache_vars(func)) {

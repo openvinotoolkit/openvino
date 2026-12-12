@@ -23,6 +23,7 @@
 #include "transformations/common_optimizations/dilated_convolution_converter.hpp"
 #include "transformations/common_optimizations/disable_random_uniform_constant_folding.hpp"
 #include "transformations/common_optimizations/dropout_with_random_uniform_replacer.hpp"
+#include "transformations/common_optimizations/eliminate_nop_sdpa_mask.hpp"
 #include "transformations/common_optimizations/eliminate_unsqueeze_gather.hpp"
 #include "transformations/common_optimizations/fq_concat_fusion.hpp"
 #include "transformations/common_optimizations/fq_eliminate_sequential.hpp"
@@ -43,6 +44,7 @@
 #include "transformations/common_optimizations/mvn_fusion.hpp"
 #include "transformations/common_optimizations/nop_elimination.hpp"
 #include "transformations/common_optimizations/normalize_l2_fusion.hpp"
+#include "transformations/common_optimizations/normalize_vllm_rope.hpp"
 #include "transformations/common_optimizations/optimize_strided_slice.hpp"
 #include "transformations/common_optimizations/pad_fusion.hpp"
 #include "transformations/common_optimizations/pull_transpose_through_fq.hpp"
@@ -50,6 +52,7 @@
 #include "transformations/common_optimizations/reduce_merge.hpp"
 #include "transformations/common_optimizations/relu_fake_quantize_fusion.hpp"
 #include "transformations/common_optimizations/remove_filtering_boxes_by_size.hpp"
+#include "transformations/common_optimizations/shared_ops_optimization.hpp"
 #include "transformations/common_optimizations/simplify_shape_of_sub_graph.hpp"
 #include "transformations/common_optimizations/skip_gather_before_transpose_and_reshape.hpp"
 #include "transformations/common_optimizations/softmax_fusion.hpp"
@@ -115,6 +118,7 @@
 #include "transformations/op_conversions/hsigmoid_decomposition.hpp"
 #include "transformations/op_conversions/hswish_decomposition.hpp"
 #include "transformations/op_conversions/log_softmax_decomposition.hpp"
+#include "transformations/op_conversions/multi_head_latent_attention_decomposition.hpp"
 #include "transformations/op_conversions/mvn6_decomposition.hpp"
 #include "transformations/op_conversions/normalize_l2_decomposition.hpp"
 #include "transformations/op_conversions/reduce_l1_decomposition.hpp"
@@ -160,8 +164,11 @@ bool ov::pass::CommonOptimizations::run_on_model(const std::shared_ptr<ov::Model
     REGISTER_DISABLED_PASS(manager, ConvertPadToGroupConvolution)
     REGISTER_DISABLED_PASS(manager, ConvertInterpolate1ToInterpolate4)
 
+    REGISTER_PASS(manager, EliminateNopSDPAMask)
+
     auto decomp = manager.register_pass<GraphRewrite>();
     ADD_MATCHER(decomp, GroupQueryAttentionDecomposition)
+    ADD_MATCHER(decomp, MultiHeadLatentAttentionDecomposition)
     ADD_MATCHER(decomp, ScaledDotProductAttentionDecomposition)
     ADD_MATCHER(decomp, Gelu7Downgrade)
     ADD_MATCHER(decomp, BidirectionalSequenceDecomposition)
@@ -265,6 +272,14 @@ bool ov::pass::CommonOptimizations::run_on_model(const std::shared_ptr<ov::Model
     // that didn't enabled BitwiseOps from opset13 and to allow for constant
     // folding for bool inputs
     REGISTER_PASS(manager, ConvertBitwiseToLogical)
+
+    // vLLM torch.compile canonicalization, gated on "vllm_model" rt_info so
+    // other CommonOptimizations callers are unaffected.
+    if (f->has_rt_info("vllm_model") && f->get_rt_info<bool>("vllm_model")) {
+        REGISTER_PASS(manager, NormalizeVLLMRoPE)
+        // Each rewritten RoPE gets its own full-width cos/sin Concat; merge them back to one per table.
+        REGISTER_PASS(manager, SharedOpOptimization)
+    }
 
     // StridesOptimization should be at the very end
     // because we cannot insert any MaxPools since they may prevent

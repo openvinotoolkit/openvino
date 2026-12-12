@@ -408,9 +408,8 @@ size_t jit_divide_emitter::aux_vecs_count() const {
 /// FLOOR ///
 jit_floor_emitter::jit_floor_emitter(x64::jit_generator_t* host,
                                      x64::cpu_isa_t host_isa,
-                                     [[maybe_unused]] const std::shared_ptr<ov::Node>& node,
-                                     ov::element::Type exec_prc)
-    : jit_emitter(host, host_isa, exec_prc) {}
+                                     const std::shared_ptr<ov::Node>& node)
+    : jit_emitter(host, host_isa, get_arithmetic_binary_exec_precision(node)) {}
 jit_floor_emitter::jit_floor_emitter(x64::jit_generator_t* host, x64::cpu_isa_t host_isa, ov::element::Type exec_prc)
     : jit_emitter(host, host_isa, exec_prc) {}
 
@@ -448,9 +447,8 @@ void jit_floor_emitter::emit_isa(const std::vector<size_t>& in_vec_idxs,
 /// CEILING ///
 jit_ceiling_emitter::jit_ceiling_emitter(x64::jit_generator_t* host,
                                          x64::cpu_isa_t host_isa,
-                                         [[maybe_unused]] const std::shared_ptr<ov::Node>& node,
-                                         ov::element::Type exec_prc)
-    : jit_emitter(host, host_isa, exec_prc) {}
+                                         const std::shared_ptr<ov::Node>& node)
+    : jit_emitter(host, host_isa, get_arithmetic_binary_exec_precision(node)) {}
 jit_ceiling_emitter::jit_ceiling_emitter(x64::jit_generator_t* host,
                                          x64::cpu_isa_t host_isa,
                                          ov::element::Type exec_prc)
@@ -490,9 +488,8 @@ void jit_ceiling_emitter::emit_isa(const std::vector<size_t>& in_vec_idxs,
 /// FLOOR_MOD ///
 jit_floor_mod_emitter::jit_floor_mod_emitter(x64::jit_generator_t* host,
                                              x64::cpu_isa_t host_isa,
-                                             [[maybe_unused]] const std::shared_ptr<ov::Node>& node,
-                                             ov::element::Type exec_prc)
-    : jit_emitter(host, host_isa, exec_prc) {}
+                                             const std::shared_ptr<ov::Node>& node)
+    : jit_emitter(host, host_isa, get_arithmetic_binary_exec_precision(node)) {}
 jit_floor_mod_emitter::jit_floor_mod_emitter(x64::jit_generator_t* host,
                                              x64::cpu_isa_t host_isa,
                                              ov::element::Type exec_prc)
@@ -556,9 +553,8 @@ size_t jit_floor_mod_emitter::aux_vecs_count() const {
 /// MOD ///
 jit_mod_emitter::jit_mod_emitter(x64::jit_generator_t* host,
                                  x64::cpu_isa_t host_isa,
-                                 [[maybe_unused]] const std::shared_ptr<ov::Node>& node,
-                                 ov::element::Type exec_prc)
-    : jit_emitter(host, host_isa, exec_prc) {}
+                                 const std::shared_ptr<ov::Node>& node)
+    : jit_emitter(host, host_isa, get_arithmetic_binary_exec_precision(node)) {}
 jit_mod_emitter::jit_mod_emitter(x64::jit_generator_t* host, x64::cpu_isa_t host_isa, ov::element::Type exec_prc)
     : jit_emitter(host, host_isa, exec_prc) {}
 
@@ -809,9 +805,8 @@ std::set<std::vector<element::Type>> jit_squared_difference_emitter::get_support
 /// POWER_DYNAMIC ///
 jit_power_dynamic_emitter::jit_power_dynamic_emitter(x64::jit_generator_t* host,
                                                      x64::cpu_isa_t host_isa,
-                                                     [[maybe_unused]] const std::shared_ptr<ov::Node>& node,
-                                                     ov::element::Type exec_prc)
-    : jit_emitter(host, host_isa, exec_prc) {}
+                                                     const std::shared_ptr<ov::Node>& node)
+    : jit_emitter(host, host_isa, get_arithmetic_binary_exec_precision(node)) {}
 jit_power_dynamic_emitter::jit_power_dynamic_emitter(x64::jit_generator_t* host,
                                                      x64::cpu_isa_t host_isa,
                                                      ov::element::Type exec_prc)
@@ -1285,7 +1280,9 @@ void jit_greater_emitter::emit_isa(const std::vector<size_t>& in_vec_idxs,
         h->uni_vmovups(vmm_dst, table_val("zero"));
         h->vblendvps(vmm_dst, vmm_dst, table_val("one"), vmm_aux0);
     } else {
-        h->vcmpps(k_mask, vmm_src0, vmm_src1, _cmp_gt_os);
+        // _cmp_gt_os and _cmp_ge_os are the "not <=" and "not <" predicates, which are true for NaN.
+        // Swap the operands to use the ordered "<" and "<=" instead.
+        h->vcmpps(k_mask, vmm_src1, vmm_src0, _cmp_lt_os);
         h->uni_vmovups(vmm_dst, table_val("zero"));
         h->vblendmps(vmm_dst | k_mask, vmm_dst, table_val("one"));
     }
@@ -1374,7 +1371,9 @@ void jit_greater_equal_emitter::emit_isa(const std::vector<size_t>& in_vec_idxs,
         h->uni_vmovups(vmm_dst, table_val("zero"));
         h->vblendvps(vmm_dst, vmm_dst, table_val("one"), vmm_aux0);
     } else {
-        h->vcmpps(k_mask, vmm_src0, vmm_src1, _cmp_ge_os);
+        // _cmp_gt_os and _cmp_ge_os are the "not <=" and "not <" predicates, which are true for NaN.
+        // Swap the operands to use the ordered "<" and "<=" instead.
+        h->vcmpps(k_mask, vmm_src1, vmm_src0, _cmp_le_os);
         h->uni_vmovups(vmm_dst, table_val("zero"));
         h->vblendmps(vmm_dst | k_mask, vmm_dst, table_val("one"));
     }
@@ -1572,9 +1571,8 @@ size_t jit_less_equal_emitter::aux_vecs_count() const {
 /// LOGICAL_AND ///
 jit_logical_and_emitter::jit_logical_and_emitter(x64::jit_generator_t* host,
                                                  x64::cpu_isa_t host_isa,
-                                                 [[maybe_unused]] const std::shared_ptr<ov::Node>& node,
-                                                 ov::element::Type exec_prc)
-    : jit_emitter(host, host_isa, exec_prc) {
+                                                 const std::shared_ptr<ov::Node>& node)
+    : jit_emitter(host, host_isa, get_arithmetic_binary_exec_precision(node)) {
     prepare_table();
 }
 jit_logical_and_emitter::jit_logical_and_emitter(x64::jit_generator_t* host,
@@ -1665,9 +1663,8 @@ size_t jit_logical_and_emitter::aux_vecs_count() const {
 /// LOGICAL_OR ///
 jit_logical_or_emitter::jit_logical_or_emitter(x64::jit_generator_t* host,
                                                x64::cpu_isa_t host_isa,
-                                               [[maybe_unused]] const std::shared_ptr<ov::Node>& node,
-                                               ov::element::Type exec_prc)
-    : jit_emitter(host, host_isa, exec_prc) {
+                                               const std::shared_ptr<ov::Node>& node)
+    : jit_emitter(host, host_isa, get_arithmetic_binary_exec_precision(node)) {
     prepare_table();
 }
 jit_logical_or_emitter::jit_logical_or_emitter(x64::jit_generator_t* host,
@@ -1758,9 +1755,8 @@ size_t jit_logical_or_emitter::aux_vecs_count() const {
 /// LOGICAL_XOR ///
 jit_logical_xor_emitter::jit_logical_xor_emitter(x64::jit_generator_t* host,
                                                  x64::cpu_isa_t host_isa,
-                                                 [[maybe_unused]] const std::shared_ptr<ov::Node>& node,
-                                                 ov::element::Type exec_prc)
-    : jit_emitter(host, host_isa, exec_prc) {
+                                                 const std::shared_ptr<ov::Node>& node)
+    : jit_emitter(host, host_isa, get_arithmetic_binary_exec_precision(node)) {
     prepare_table();
 }
 jit_logical_xor_emitter::jit_logical_xor_emitter(x64::jit_generator_t* host,
@@ -1851,9 +1847,8 @@ size_t jit_logical_xor_emitter::aux_vecs_count() const {
 /// LOGICAL_NOT ///
 jit_logical_not_emitter::jit_logical_not_emitter(x64::jit_generator_t* host,
                                                  x64::cpu_isa_t host_isa,
-                                                 [[maybe_unused]] const std::shared_ptr<ov::Node>& node,
-                                                 ov::element::Type exec_prc)
-    : jit_emitter(host, host_isa, exec_prc) {
+                                                 const std::shared_ptr<ov::Node>& node)
+    : jit_emitter(host, host_isa, get_arithmetic_binary_exec_precision(node)) {
     prepare_table();
 }
 jit_logical_not_emitter::jit_logical_not_emitter(x64::jit_generator_t* host,
@@ -1923,9 +1918,8 @@ size_t jit_logical_not_emitter::aux_vecs_count() const {
 /// POWER_STATIC ///
 jit_power_static_emitter::jit_power_static_emitter(x64::jit_generator_t* host,
                                                    x64::cpu_isa_t host_isa,
-                                                   const std::shared_ptr<ov::Node>& node,
-                                                   ov::element::Type exec_prc)
-    : jit_emitter(host, host_isa, exec_prc) {
+                                                   const std::shared_ptr<ov::Node>& node)
+    : jit_emitter(host, host_isa, get_arithmetic_binary_exec_precision(node)) {
     auto powerStaticNode = ov::as_type_ptr<ov::snippets::op::PowerStatic>(node);
     if (powerStaticNode == nullptr) {
         OV_CPU_JIT_EMITTER_THROW("Can't cast to snippets::op::PowerStatic");
@@ -2059,9 +2053,8 @@ size_t jit_power_static_emitter::aux_vecs_count() const {
 /// PRELU ///
 jit_prelu_emitter::jit_prelu_emitter(x64::jit_generator_t* host,
                                      x64::cpu_isa_t host_isa,
-                                     [[maybe_unused]] const std::shared_ptr<ov::Node>& node,
-                                     ov::element::Type exec_prc)
-    : jit_emitter(host, host_isa, exec_prc) {
+                                     const std::shared_ptr<ov::Node>& node)
+    : jit_emitter(host, host_isa, get_arithmetic_binary_exec_precision(node)) {
     prepare_table();
 }
 jit_prelu_emitter::jit_prelu_emitter(x64::jit_generator_t* host, x64::cpu_isa_t host_isa, ov::element::Type exec_prc)
@@ -2131,9 +2124,8 @@ size_t jit_prelu_emitter::aux_vecs_count() const {
 /// SQRT ///
 jit_sqrt_emitter::jit_sqrt_emitter(x64::jit_generator_t* host,
                                    x64::cpu_isa_t host_isa,
-                                   [[maybe_unused]] const std::shared_ptr<ov::Node>& node,
-                                   ov::element::Type exec_prc)
-    : jit_emitter(host, host_isa, exec_prc) {}
+                                   const std::shared_ptr<ov::Node>& node)
+    : jit_emitter(host, host_isa, get_arithmetic_binary_exec_precision(node)) {}
 jit_sqrt_emitter::jit_sqrt_emitter(x64::jit_generator_t* host, x64::cpu_isa_t host_isa, ov::element::Type exec_prc)
     : jit_emitter(host, host_isa, exec_prc) {}
 
@@ -2171,9 +2163,8 @@ void jit_sqrt_emitter::emit_isa(const std::vector<size_t>& in_vec_idxs, const st
 /// Negate ///
 jit_negative_emitter::jit_negative_emitter(x64::jit_generator_t* host,
                                            x64::cpu_isa_t host_isa,
-                                           [[maybe_unused]] const std::shared_ptr<ov::Node>& node,
-                                           ov::element::Type exec_prc)
-    : jit_emitter(host, host_isa, exec_prc) {}
+                                           const std::shared_ptr<ov::Node>& node)
+    : jit_emitter(host, host_isa, get_arithmetic_binary_exec_precision(node)) {}
 jit_negative_emitter::jit_negative_emitter(x64::jit_generator_t* host,
                                            x64::cpu_isa_t host_isa,
                                            ov::element::Type exec_prc)
@@ -2219,9 +2210,8 @@ jit_exp_emitter::jit_exp_emitter(x64::jit_generator_t* host, x64::cpu_isa_t host
 
 jit_exp_emitter::jit_exp_emitter(x64::jit_generator_t* host,
                                  x64::cpu_isa_t host_isa,
-                                 [[maybe_unused]] const std::shared_ptr<ov::Node>& node,
-                                 ov::element::Type exec_prc)
-    : jit_emitter(host, host_isa, exec_prc) {
+                                 const std::shared_ptr<ov::Node>& node)
+    : jit_emitter(host, host_isa, get_arithmetic_binary_exec_precision(node)) {
     prepare_table();
 }
 
@@ -2276,8 +2266,11 @@ void jit_exp_emitter::emit_isa(const std::vector<size_t>& in_vec_idxs, const std
     // get mask of values lower than log(FLT_MIN) to zero them in the output
     compute_cmp_mask(vmm_src, vmm_aux1, _cmp_lt_os);
 
-    h->uni_vminps(vmm_dst, vmm_src, table_val("ln_flt_max_f"));
-    h->uni_vmaxps(vmm_dst, vmm_dst, vmm_aux1);
+    // clamp x to [log(FLT_MIN), log(FLT_MAX)]; minps/maxps return the second operand
+    // when one of them is NaN, so x goes second to keep NaN in the result
+    h->uni_vmovups(vmm_aux0, table_val("ln_flt_max_f"));
+    h->uni_vminps(vmm_aux0, vmm_aux0, vmm_src);
+    h->uni_vmaxps(vmm_dst, vmm_aux1, vmm_aux0);
     h->uni_vmovups(vmm_aux0, vmm_dst);
 
     // calculate exp(x)
@@ -2346,9 +2339,8 @@ jit_erf_emitter::jit_erf_emitter(x64::jit_generator_t* host, x64::cpu_isa_t host
 
 jit_erf_emitter::jit_erf_emitter(x64::jit_generator_t* host,
                                  x64::cpu_isa_t host_isa,
-                                 [[maybe_unused]] const std::shared_ptr<ov::Node>& node,
-                                 ov::element::Type exec_prc)
-    : jit_erf_emitter(host, host_isa, exec_prc) {}
+                                 const std::shared_ptr<ov::Node>& node)
+    : jit_erf_emitter(host, host_isa, get_arithmetic_binary_exec_precision(node)) {}
 
 size_t jit_erf_emitter::get_inputs_num() const {
     return 1;
@@ -2454,9 +2446,8 @@ void jit_erf_emitter::emit_data() const {
 /// SOFT SIGN ///
 jit_soft_sign_emitter::jit_soft_sign_emitter(x64::jit_generator_t* host,
                                              x64::cpu_isa_t host_isa,
-                                             [[maybe_unused]] const std::shared_ptr<ov::Node>& node,
-                                             ov::element::Type exec_prc)
-    : jit_emitter(host, host_isa, exec_prc) {
+                                             const std::shared_ptr<ov::Node>& node)
+    : jit_emitter(host, host_isa, get_arithmetic_binary_exec_precision(node)) {
     prepare_table();
 }
 jit_soft_sign_emitter::jit_soft_sign_emitter(x64::jit_generator_t* host,
@@ -2523,9 +2514,8 @@ inline uint32_t erfinv_f2u(float f) {
 
 jit_erfinv_emitter::jit_erfinv_emitter(x64::jit_generator_t* host,
                                        x64::cpu_isa_t host_isa,
-                                       [[maybe_unused]] const std::shared_ptr<ov::Node>& node,
-                                       ov::element::Type exec_prc)
-    : jit_emitter(host, host_isa, exec_prc) {
+                                       const std::shared_ptr<ov::Node>& node)
+    : jit_emitter(host, host_isa, get_arithmetic_binary_exec_precision(node)) {
     prepare_table();
 }
 jit_erfinv_emitter::jit_erfinv_emitter(x64::jit_generator_t* host, x64::cpu_isa_t host_isa, ov::element::Type exec_prc)
@@ -2792,9 +2782,8 @@ void jit_is_finite_emitter::register_table_entries() {
 /// IS_INF ///
 jit_is_inf_emitter::jit_is_inf_emitter(x64::jit_generator_t* host,
                                        x64::cpu_isa_t host_isa,
-                                       const std::shared_ptr<ov::Node>& node,
-                                       ov::element::Type exec_prc)
-    : jit_emitter(host, host_isa, exec_prc) {
+                                       const std::shared_ptr<ov::Node>& node)
+    : jit_emitter(host, host_isa, get_arithmetic_binary_exec_precision(node)) {
     const auto is_inf = ov::as_type_ptr<ov::op::v10::IsInf>(node);
     if (is_inf == nullptr) {
         OV_CPU_JIT_EMITTER_THROW("Can't cast to ov::op::v10::IsInf");
@@ -2936,9 +2925,8 @@ void jit_is_nan_emitter::register_table_entries() {
 /// SELECT ///
 jit_select_emitter::jit_select_emitter(x64::jit_generator_t* host,
                                        x64::cpu_isa_t host_isa,
-                                       [[maybe_unused]] const std::shared_ptr<ov::Node>& node,
-                                       ov::element::Type exec_prc)
-    : jit_emitter(host, host_isa, exec_prc) {}
+                                       const std::shared_ptr<ov::Node>& node)
+    : jit_emitter(host, host_isa, get_arithmetic_binary_exec_precision(node)) {}
 jit_select_emitter::jit_select_emitter(x64::jit_generator_t* host, x64::cpu_isa_t host_isa, ov::element::Type exec_prc)
     : jit_emitter(host, host_isa, exec_prc) {}
 
@@ -3010,9 +2998,8 @@ void jit_select_emitter::emit_isa(const std::vector<size_t>& in_vec_idxs,
 /// BITWISE_AND ///
 jit_bitwise_and_emitter::jit_bitwise_and_emitter(x64::jit_generator_t* host,
                                                  x64::cpu_isa_t host_isa,
-                                                 [[maybe_unused]] const std::shared_ptr<ov::Node>& node,
-                                                 ov::element::Type exec_prc)
-    : jit_emitter(host, host_isa, exec_prc) {}
+                                                 const std::shared_ptr<ov::Node>& node)
+    : jit_emitter(host, host_isa, get_arithmetic_binary_exec_precision(node)) {}
 
 jit_bitwise_and_emitter::jit_bitwise_and_emitter(x64::jit_generator_t* host,
                                                  x64::cpu_isa_t host_isa,
@@ -3064,9 +3051,8 @@ void jit_bitwise_and_emitter::emit_isa(const std::vector<size_t>& in_vec_idxs,
 /// BITWISE_NOT ///
 jit_bitwise_not_emitter::jit_bitwise_not_emitter(x64::jit_generator_t* host,
                                                  x64::cpu_isa_t host_isa,
-                                                 [[maybe_unused]] const std::shared_ptr<ov::Node>& node,
-                                                 ov::element::Type exec_prc)
-    : jit_emitter(host, host_isa, exec_prc) {
+                                                 const std::shared_ptr<ov::Node>& node)
+    : jit_emitter(host, host_isa, get_arithmetic_binary_exec_precision(node)) {
     prepare_table();
 }
 
@@ -3129,9 +3115,8 @@ void jit_bitwise_not_emitter::register_table_entries() {
 /// BITWISE_OR ///
 jit_bitwise_or_emitter::jit_bitwise_or_emitter(x64::jit_generator_t* host,
                                                x64::cpu_isa_t host_isa,
-                                               [[maybe_unused]] const std::shared_ptr<ov::Node>& node,
-                                               ov::element::Type exec_prc)
-    : jit_emitter(host, host_isa, exec_prc) {}
+                                               const std::shared_ptr<ov::Node>& node)
+    : jit_emitter(host, host_isa, get_arithmetic_binary_exec_precision(node)) {}
 
 jit_bitwise_or_emitter::jit_bitwise_or_emitter(x64::jit_generator_t* host,
                                                x64::cpu_isa_t host_isa,
@@ -3183,9 +3168,8 @@ void jit_bitwise_or_emitter::emit_isa(const std::vector<size_t>& in_vec_idxs,
 /// BITWISE_XOR ///
 jit_bitwise_xor_emitter::jit_bitwise_xor_emitter(x64::jit_generator_t* host,
                                                  x64::cpu_isa_t host_isa,
-                                                 [[maybe_unused]] const std::shared_ptr<ov::Node>& node,
-                                                 ov::element::Type exec_prc)
-    : jit_emitter(host, host_isa, exec_prc) {}
+                                                 const std::shared_ptr<ov::Node>& node)
+    : jit_emitter(host, host_isa, get_arithmetic_binary_exec_precision(node)) {}
 
 jit_bitwise_xor_emitter::jit_bitwise_xor_emitter(x64::jit_generator_t* host,
                                                  x64::cpu_isa_t host_isa,
