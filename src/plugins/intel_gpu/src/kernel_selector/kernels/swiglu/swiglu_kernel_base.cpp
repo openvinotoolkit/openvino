@@ -93,11 +93,45 @@ bool SwiGLUKernelBase::Validate(const Params& params) const {
         DO_NOT_USE_THIS_KERNEL(params.layerID);
     }
 
+    const auto& swigluParams = static_cast<const swiglu_params&>(params);
+    for (const auto& fused_op : swigluParams.fused_ops) {
+        if (!IsFusedPrimitiveSupported(fused_op)) {
+            DO_NOT_USE_THIS_KERNEL(params.layerID);
+        }
+    }
+
     return true;
 }
 
+JitConstants SwiGLUKernelBase::MakeSwigluFusedOpsJitConstants(const swiglu_params& params,
+                                                              const std::vector<FusedOpsConfiguration>& conf) const {
+    if (params.fused_ops.empty() || conf.empty()) {
+        return {};
+    }
+    swiglu_params fused_params = params;
+    const auto acc_dt = GetAccumulatorType(params);
+    if (acc_dt == Datatype::F32) {
+        // Ensure the first fused op (e.g. AWQ per-channel scale multiply) accumulates in FP32
+        // before converting to FP16/BF16 output, preventing intermediate FP16 overflow.
+        for (auto& fo : fused_params.fused_ops) {
+            for (auto& dep : fo.dep_data) {
+                if (dep.dep_type == DepType::ORIGINAL) {
+                    dep.data_type = Datatype::F32;
+                }
+            }
+        }
+    }
+    return MakeFusedOpsJitConstants(fused_params, conf);
+}
+
 Datatype SwiGLUKernelBase::GetAccumulatorType(const swiglu_params& params) {
-    Datatype types[] = {Datatype::F32, Datatype::F16, Datatype::INT64, Datatype::INT32, Datatype::UINT32};
+    for (const auto& in : params.inputs) {
+        if (in.GetDType() == Datatype::F32 || in.GetDType() == Datatype::F16 || in.GetDType() == Datatype::BF16) {
+            return Datatype::F32;
+        }
+    }
+
+    Datatype types[] = {Datatype::INT64, Datatype::INT32, Datatype::UINT32};
 
     for (Datatype type : types) {
         for (const auto& in : params.inputs) {

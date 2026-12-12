@@ -200,8 +200,9 @@ KERNEL(strided_slice_ref)(OPTIONAL_SHAPE_INFO_ARG
 #endif
                           __global OUTPUT_TYPE* output)
 {
-    const uint batch = get_global_id(0);
-    const uint feature = get_global_id(1);
+    const uint spatial = (uint)get_global_id(0);
+    const uint feature = (uint)get_global_id(1);
+    const uint batch = (uint)get_global_id(2);
     int step_batch = 0, step_feature = 0, step_w = 0, step_z = 0, step_y = 0, step_x = 0;
     int begin_batch = 0, begin_feature = 0, begin_w = 0, begin_z = 0, begin_y = 0, begin_x = 0;
     int end_batch = 0, end_feature = 0, end_w = 0, end_z = 0, end_y = 0, end_x = 0;
@@ -289,62 +290,62 @@ KERNEL(strided_slice_ref)(OPTIONAL_SHAPE_INFO_ARG
 
 #if NEW_AXIS_MODE
     // If NEW_AXIS_MODE that just copy input to output
-    const uint out_feature_gws = (uint)OUTPUT_FEATURE_NUM;
-    const uint out_spatial_gws = (uint)(OUTPUT_SIZE_W * OUTPUT_SIZE_Z * OUTPUT_SIZE_Y * OUTPUT_SIZE_X);
-    const uint linear_pos = (batch * out_feature_gws + feature) * out_spatial_gws + (uint)get_global_id(2);
-    const uint spatial_size = INPUT0_SIZE_W * INPUT0_SIZE_Z *INPUT0_SIZE_Y * INPUT0_SIZE_X;
-    const uint b_input = linear_pos / (INPUT0_FEATURE_NUM * spatial_size);
-    const uint fwzyx_pos = linear_pos % (INPUT0_FEATURE_NUM * spatial_size);
-    const uint f_input = fwzyx_pos / spatial_size;
+    const size_t out_feature_gws = (size_t)OUTPUT_FEATURE_NUM;
+    const size_t out_spatial_gws = (size_t)OUTPUT_SIZE_W * (size_t)OUTPUT_SIZE_Z * (size_t)OUTPUT_SIZE_Y * (size_t)OUTPUT_SIZE_X;
+    const size_t linear_pos = ((size_t)batch * out_feature_gws + (size_t)feature) * out_spatial_gws + (size_t)spatial;
+    const size_t spatial_size = (size_t)INPUT0_SIZE_W * (size_t)INPUT0_SIZE_Z * (size_t)INPUT0_SIZE_Y * (size_t)INPUT0_SIZE_X;
+    const size_t b_input = linear_pos / ((size_t)INPUT0_FEATURE_NUM * spatial_size);
+    const size_t fwzyx_pos = linear_pos % ((size_t)INPUT0_FEATURE_NUM * spatial_size);
+    const size_t f_input = fwzyx_pos / spatial_size;
 #if INPUT0_DIMS == 4
-    const uint w_input = 0;
-    const uint z_input = 0;
-    const uint yx_pos = fwzyx_pos % spatial_size;
-    const uint y_input = yx_pos / INPUT0_SIZE_X;
-    const uint x_input = yx_pos % INPUT0_SIZE_X;
+    const size_t w_input = 0;
+    const size_t z_input = 0;
+    const size_t yx_pos = fwzyx_pos % spatial_size;
+    const size_t y_input = yx_pos / (size_t)INPUT0_SIZE_X;
+    const size_t x_input = yx_pos % (size_t)INPUT0_SIZE_X;
 #elif INPUT0_DIMS == 5
-    const uint w_input = 0;
-    const uint zyx_pos = fwzyx_pos % spatial_size;
-    const uint z_input = zyx_pos / (INPUT0_SIZE_X * INPUT0_SIZE_Y);
-    const uint yx_pos = zyx_pos % (INPUT0_SIZE_X * INPUT0_SIZE_Y);
-    const uint y_input = yx_pos / INPUT0_SIZE_X;
-    const uint x_input = yx_pos % INPUT0_SIZE_X;
+    const size_t w_input = 0;
+    const size_t zyx_pos = fwzyx_pos % spatial_size;
+    const size_t z_input = zyx_pos / ((size_t)INPUT0_SIZE_X * (size_t)INPUT0_SIZE_Y);
+    const size_t yx_pos = zyx_pos % ((size_t)INPUT0_SIZE_X * (size_t)INPUT0_SIZE_Y);
+    const size_t y_input = yx_pos / (size_t)INPUT0_SIZE_X;
+    const size_t x_input = yx_pos % (size_t)INPUT0_SIZE_X;
 #elif INPUT0_DIMS == 6
-    const uint wzyx_pos = fwzyx_pos % spatial_size;
-    const uint w_input = wzyx_pos / (INPUT0_SIZE_Z * INPUT0_SIZE_Y * INPUT0_SIZE_X);
-    const uint zyx_pos = wzyx_pos % (INPUT0_SIZE_Z * INPUT0_SIZE_Y * INPUT0_SIZE_X );
-    const uint z_input = zyx_pos / (INPUT0_SIZE_Y * INPUT0_SIZE_X);
-    const uint yx_pos = zyx_pos % (INPUT0_SIZE_Y * INPUT0_SIZE_X);
-    const uint y_input = yx_pos / INPUT0_SIZE_X;
-    const uint x_input = yx_pos % INPUT0_SIZE_X;
+    const size_t wzyx_pos = fwzyx_pos % spatial_size;
+    const size_t w_input = wzyx_pos / ((size_t)INPUT0_SIZE_Z * (size_t)INPUT0_SIZE_Y * (size_t)INPUT0_SIZE_X);
+    const size_t zyx_pos = wzyx_pos % ((size_t)INPUT0_SIZE_Z * (size_t)INPUT0_SIZE_Y * (size_t)INPUT0_SIZE_X);
+    const size_t z_input = zyx_pos / ((size_t)INPUT0_SIZE_Y * (size_t)INPUT0_SIZE_X);
+    const size_t yx_pos = zyx_pos % ((size_t)INPUT0_SIZE_Y * (size_t)INPUT0_SIZE_X);
+    const size_t y_input = yx_pos / (size_t)INPUT0_SIZE_X;
+    const size_t x_input = yx_pos % (size_t)INPUT0_SIZE_X;
 #endif
 
-    const uint input_index = INPUT0_OFFSET +
-        b_input * INPUT0_BATCH_PITCH +
-        f_input * INPUT0_FEATURE_PITCH +
-        w_input * INPUT0_W_PITCH +
-        z_input * INPUT0_Z_PITCH +
-        y_input * INPUT0_Y_PITCH +
-        x_input * INPUT0_X_PITCH;
+    const size_t input_index = (size_t)INPUT0_OFFSET +
+        b_input * (size_t)INPUT0_BATCH_PITCH +
+        f_input * (size_t)INPUT0_FEATURE_PITCH +
+        w_input * (size_t)INPUT0_W_PITCH +
+        z_input * (size_t)INPUT0_Z_PITCH +
+        y_input * (size_t)INPUT0_Y_PITCH +
+        x_input * (size_t)INPUT0_X_PITCH;
 
 #if OUTPUT_DIMS == 4
-    const uint y = (uint)get_global_id(2) / OUTPUT_SIZE_X;
-    const uint x = (uint)get_global_id(2) % OUTPUT_SIZE_X;
-    const uint output_index = OUTPUT_GET_INDEX(batch, feature, y, x);
+    const uint y = spatial / OUTPUT_SIZE_X;
+    const uint x = spatial % OUTPUT_SIZE_X;
+    const size_t output_index = OUTPUT_GET_INDEX((size_t)batch, (size_t)feature, (size_t)y, (size_t)x);
 #elif OUTPUT_DIMS == 5
-    const uint yx = (uint)get_global_id(2) % (OUTPUT_SIZE_X * OUTPUT_SIZE_Y);
-    const uint z = (uint)get_global_id(2) / (OUTPUT_SIZE_X * OUTPUT_SIZE_Y);
+    const uint yx = spatial % (OUTPUT_SIZE_X * OUTPUT_SIZE_Y);
+    const uint z = spatial / (OUTPUT_SIZE_X * OUTPUT_SIZE_Y);
     const uint y = yx / OUTPUT_SIZE_X;
     const uint x = yx % OUTPUT_SIZE_X;
-    const uint output_index = OUTPUT_GET_INDEX(batch, feature, z, y, x);
+    const size_t output_index = OUTPUT_GET_INDEX((size_t)batch, (size_t)feature, (size_t)z, (size_t)y, (size_t)x);
 #elif OUTPUT_DIMS == 6
-    const uint zyx = (uint)get_global_id(2) % (OUTPUT_SIZE_X * OUTPUT_SIZE_Y * OUTPUT_SIZE_Z);
-    const uint w = (uint)get_global_id(2) / (OUTPUT_SIZE_X * OUTPUT_SIZE_Y * OUTPUT_SIZE_Z);
+    const uint zyx = spatial % (OUTPUT_SIZE_X * OUTPUT_SIZE_Y * OUTPUT_SIZE_Z);
+    const uint w = spatial / (OUTPUT_SIZE_X * OUTPUT_SIZE_Y * OUTPUT_SIZE_Z);
     const uint z = zyx / (OUTPUT_SIZE_X * OUTPUT_SIZE_Y);
     const uint yx = zyx % (OUTPUT_SIZE_X * OUTPUT_SIZE_Y);
     const uint y = yx / OUTPUT_SIZE_X;
     const uint x = yx % OUTPUT_SIZE_X;
-    const uint output_index = OUTPUT_GET_INDEX(batch, feature, w, z, y, x);
+    const size_t output_index = OUTPUT_GET_INDEX((size_t)batch, (size_t)feature, (size_t)w, (size_t)z, (size_t)y, (size_t)x);
 #endif
 
 #if HAS_FUSED_OPS
@@ -359,17 +360,17 @@ KERNEL(strided_slice_ref)(OPTIONAL_SHAPE_INFO_ARG
 #if OUTPUT_DIMS == 4
     const uint w = 0;
     const uint z = 0;
-    const uint y = get_global_id(2) / OUTPUT_SIZE_X;
-    const uint x = get_global_id(2) % OUTPUT_SIZE_X;
+    const uint y = spatial / OUTPUT_SIZE_X;
+    const uint x = spatial % OUTPUT_SIZE_X;
 #elif OUTPUT_DIMS == 5
     const uint w = 0;
-    const uint yx = get_global_id(2) % (OUTPUT_SIZE_X * OUTPUT_SIZE_Y);
-    const uint z = get_global_id(2) / (OUTPUT_SIZE_X * OUTPUT_SIZE_Y);
+    const uint yx = spatial % (OUTPUT_SIZE_X * OUTPUT_SIZE_Y);
+    const uint z = spatial / (OUTPUT_SIZE_X * OUTPUT_SIZE_Y);
     const uint y = yx / OUTPUT_SIZE_X;
     const uint x = yx % OUTPUT_SIZE_X;
 #elif OUTPUT_DIMS == 6
-    const uint zyx = (uint)get_global_id(2) % (OUTPUT_SIZE_X * OUTPUT_SIZE_Y * OUTPUT_SIZE_Z);
-    const uint w = (uint)get_global_id(2) / (OUTPUT_SIZE_X * OUTPUT_SIZE_Y * OUTPUT_SIZE_Z);
+    const uint zyx = spatial % (OUTPUT_SIZE_X * OUTPUT_SIZE_Y * OUTPUT_SIZE_Z);
+    const uint w = spatial / (OUTPUT_SIZE_X * OUTPUT_SIZE_Y * OUTPUT_SIZE_Z);
     const uint z = zyx / (OUTPUT_SIZE_X * OUTPUT_SIZE_Y);
     const uint yx = zyx % (OUTPUT_SIZE_X * OUTPUT_SIZE_Y);
     const uint y = yx / OUTPUT_SIZE_X;
@@ -378,48 +379,48 @@ KERNEL(strided_slice_ref)(OPTIONAL_SHAPE_INFO_ARG
 
 #if SHRINK_MODE
     const uint in_indices[] = {INPUT_INDICES_ORDER};
-    const uint input_index = INPUT0_OFFSET +
-        (slice_begin_batch + in_indices[0] * slice_steps_batch) * INPUT0_BATCH_PITCH +
-        (slice_begin_feature + in_indices[1] * slice_steps_feature) * INPUT0_FEATURE_PITCH +
+    const size_t input_index = (size_t)INPUT0_OFFSET +
+        (size_t)(slice_begin_batch + (int)in_indices[0] * slice_steps_batch) * (size_t)INPUT0_BATCH_PITCH +
+        (size_t)(slice_begin_feature + (int)in_indices[1] * slice_steps_feature) * (size_t)INPUT0_FEATURE_PITCH +
     #if INPUT0_DIMS == 6
-        (slice_begin_w + in_indices[2] * slice_steps_w) * INPUT0_W_PITCH +
-        (slice_begin_z + in_indices[3] * slice_steps_z) * INPUT0_Z_PITCH +
-        (slice_begin_y + in_indices[4] * slice_steps_y) * INPUT0_Y_PITCH +
-        (slice_begin_x + in_indices[5] * slice_steps_x) * INPUT0_X_PITCH;
+        (size_t)(slice_begin_w + (int)in_indices[2] * slice_steps_w) * (size_t)INPUT0_W_PITCH +
+        (size_t)(slice_begin_z + (int)in_indices[3] * slice_steps_z) * (size_t)INPUT0_Z_PITCH +
+        (size_t)(slice_begin_y + (int)in_indices[4] * slice_steps_y) * (size_t)INPUT0_Y_PITCH +
+        (size_t)(slice_begin_x + (int)in_indices[5] * slice_steps_x) * (size_t)INPUT0_X_PITCH;
     #elif INPUT0_DIMS == 5
-        (slice_begin_z + in_indices[2] * slice_steps_z) * INPUT0_Z_PITCH +
-        (slice_begin_y + in_indices[3] * slice_steps_y) * INPUT0_Y_PITCH +
-        (slice_begin_x + in_indices[4] * slice_steps_x) * INPUT0_X_PITCH;
+        (size_t)(slice_begin_z + (int)in_indices[2] * slice_steps_z) * (size_t)INPUT0_Z_PITCH +
+        (size_t)(slice_begin_y + (int)in_indices[3] * slice_steps_y) * (size_t)INPUT0_Y_PITCH +
+        (size_t)(slice_begin_x + (int)in_indices[4] * slice_steps_x) * (size_t)INPUT0_X_PITCH;
     #else
-        (slice_begin_y + in_indices[2] * slice_steps_y) * INPUT0_Y_PITCH +
-        (slice_begin_x + in_indices[3] * slice_steps_x) * INPUT0_X_PITCH;
+        (size_t)(slice_begin_y + (int)in_indices[2] * slice_steps_y) * (size_t)INPUT0_Y_PITCH +
+        (size_t)(slice_begin_x + (int)in_indices[3] * slice_steps_x) * (size_t)INPUT0_X_PITCH;
     #endif
 #else // SHRINK_MODE
-    const uint input_index = INPUT0_OFFSET +
-            (slice_begin_batch + batch * slice_steps_batch) * INPUT0_BATCH_PITCH +
-            (slice_begin_feature + feature * slice_steps_feature) * INPUT0_FEATURE_PITCH +
+    const size_t input_index = (size_t)INPUT0_OFFSET +
+            (size_t)(slice_begin_batch + (int)batch * slice_steps_batch) * (size_t)INPUT0_BATCH_PITCH +
+            (size_t)(slice_begin_feature + (int)feature * slice_steps_feature) * (size_t)INPUT0_FEATURE_PITCH +
     #if INPUT0_DIMS == 6
-            (slice_begin_w + w * slice_steps_w) * INPUT0_W_PITCH +
-            (slice_begin_z + z * slice_steps_z) * INPUT0_Z_PITCH +
-            (slice_begin_y + y * slice_steps_y) * INPUT0_Y_PITCH +
-            (slice_begin_x + x * slice_steps_x) * INPUT0_X_PITCH;
+            (size_t)(slice_begin_w + (int)w * slice_steps_w) * (size_t)INPUT0_W_PITCH +
+            (size_t)(slice_begin_z + (int)z * slice_steps_z) * (size_t)INPUT0_Z_PITCH +
+            (size_t)(slice_begin_y + (int)y * slice_steps_y) * (size_t)INPUT0_Y_PITCH +
+            (size_t)(slice_begin_x + (int)x * slice_steps_x) * (size_t)INPUT0_X_PITCH;
     #elif INPUT0_DIMS == 5
-            (slice_begin_z + z * slice_steps_z) * INPUT0_Z_PITCH +
-            (slice_begin_y + y * slice_steps_y) * INPUT0_Y_PITCH +
-            (slice_begin_x + x * slice_steps_x) * INPUT0_X_PITCH;
+            (size_t)(slice_begin_z + (int)z * slice_steps_z) * (size_t)INPUT0_Z_PITCH +
+            (size_t)(slice_begin_y + (int)y * slice_steps_y) * (size_t)INPUT0_Y_PITCH +
+            (size_t)(slice_begin_x + (int)x * slice_steps_x) * (size_t)INPUT0_X_PITCH;
     #else
-            (slice_begin_y + y * slice_steps_y) * INPUT0_Y_PITCH +
-            (slice_begin_x + x * slice_steps_x) * INPUT0_X_PITCH;
+            (size_t)(slice_begin_y + (int)y * slice_steps_y) * (size_t)INPUT0_Y_PITCH +
+            (size_t)(slice_begin_x + (int)x * slice_steps_x) * (size_t)INPUT0_X_PITCH;
     #endif
 #endif // SHRINK_MODE
 
-    const uint output_index = OUTPUT_OFFSET +
-            batch * OUTPUT_BATCH_PITCH +
-            feature * OUTPUT_FEATURE_PITCH +
-            w * OUTPUT_W_PITCH +
-            z * OUTPUT_Z_PITCH +
-            y * OUTPUT_Y_PITCH +
-            x * OUTPUT_X_PITCH;
+    const size_t output_index = (size_t)OUTPUT_OFFSET +
+            (size_t)batch * (size_t)OUTPUT_BATCH_PITCH +
+            (size_t)feature * (size_t)OUTPUT_FEATURE_PITCH +
+            (size_t)w * (size_t)OUTPUT_W_PITCH +
+            (size_t)z * (size_t)OUTPUT_Z_PITCH +
+            (size_t)y * (size_t)OUTPUT_Y_PITCH +
+            (size_t)x * (size_t)OUTPUT_X_PITCH;
 
 #if HAS_FUSED_OPS
     INPUT0_TYPE input_data = input[input_index];

@@ -1810,35 +1810,49 @@ void primitive_inst::fill_shape_info_data(const layout& runtime_layout, const la
     }
 }
 
-void primitive_inst::set_shape_info_memory(memory::ptr addr) {
-    _shape_info_memory = addr;
+void primitive_inst::set_shape_info_memory(memory::ptr addr, memory::ptr staging_addr) {
+    _shape_info_memory = std::move(addr);
+    _shape_info_staging_memory = std::move(staging_addr);
+    _shape_info_staging_slot = 0;
+    _last_shape_info.clear();
 }
 
 void primitive_inst::allocate_shape_info_memory() {
-    int64_t shape_elements = get_node().get_total_shape_info_size();
-    _shape_info_memory = get_network().get_engine().allocate_memory(layout{{shape_elements}, data_types::i32, format::bfyx}, false);
+    const int64_t shape_elements = get_node().get_total_shape_info_size();
+    auto& engine = get_network().get_engine();
+    const auto& stream = get_network().get_stream();
+    _shape_info_staging_slot = 0;
+    _last_shape_info.clear();
+    if (shape_elements > 0 && should_stage_shape_info_to_device(engine, stream)) {
+        _shape_info_memory = engine.allocate_memory(layout{{shape_elements}, data_types::i32, format::bfyx},
+                                                    allocation_type::usm_device,
+                                                    false);
+        _shape_info_staging_memory = engine.allocate_memory(
+            layout{{shape_elements * static_cast<int64_t>(kShapeInfoStagingSlots)}, data_types::i32, format::bfyx},
+            allocation_type::usm_host,
+            false);
+    } else {
+        _shape_info_memory = engine.allocate_memory(layout{{shape_elements}, data_types::i32, format::bfyx}, false);
+        _shape_info_staging_memory = nullptr;
+    }
 }
 
 void primitive_inst::update_shape_info_tensor(const kernel_impl_params& params) {
-    if (!_shape_info_memory) {
-        allocate_shape_info_memory();
-    }
-
-    mem_lock<int32_t> lock(_shape_info_memory, get_network().get_stream());
-    auto* shape_info_ptr = lock.data();
-    size_t offset = 0;
-    for (size_t i = 0; i < get_node().get_dependencies().size(); i++) {
-        GPU_DEBUG_TRACE_DETAIL << id() << " : update shape_info for input[" << i << "]" << std::endl;
-        const auto& node_in_lay = get_node().get_input_layout(i);
-        const auto& runtime_in_lay = params.input_layouts[i];
-        fill_shape_info_data(runtime_in_lay, node_in_lay, shape_info_ptr, offset);
-    }
-    for (size_t i = 0; i < get_node().get_output_layouts().size(); i++) {
-        GPU_DEBUG_TRACE_DETAIL << id() << " : update shape_info for output[" << i << "]" << std::endl;
-        const auto& node_out_lay = get_node().get_output_layout(i);
-        const auto& runtime_out_lay = params.output_layouts[i];
-        fill_shape_info_data(runtime_out_lay, node_out_lay, shape_info_ptr, offset);
-    }
+    write_shape_info_with([&](int32_t* shape_info_ptr) {
+        size_t offset = 0;
+        for (size_t i = 0; i < get_node().get_dependencies().size(); i++) {
+            GPU_DEBUG_TRACE_DETAIL << id() << " : update shape_info for input[" << i << "]" << std::endl;
+            const auto& node_in_lay = get_node().get_input_layout(i);
+            const auto& runtime_in_lay = params.input_layouts[i];
+            fill_shape_info_data(runtime_in_lay, node_in_lay, shape_info_ptr, offset);
+        }
+        for (size_t i = 0; i < get_node().get_output_layouts().size(); i++) {
+            GPU_DEBUG_TRACE_DETAIL << id() << " : update shape_info for output[" << i << "]" << std::endl;
+            const auto& node_out_lay = get_node().get_output_layout(i);
+            const auto& runtime_out_lay = params.output_layouts[i];
+            fill_shape_info_data(runtime_out_lay, node_out_lay, shape_info_ptr, offset);
+        }
+    });
 }
 
 void primitive_inst::update_impl(bool use_async_compilation) {

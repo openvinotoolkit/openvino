@@ -76,5 +76,10 @@ public:
 protected:
     bool Validate(const Params& /*unused*/) const override;
     void GetUpdateDispatchDataFunc(KernelData& kd) const override;
+    std::vector<FusedOpType> GetSupportedFusedOps() const override {
+        return { FusedOpType::ELTWISE, FusedOpType::ACTIVATION };
+    }
+    JitConstants MakeSwigluFusedOpsJitConstants(const swiglu_params& params,
+                                                const std::vector<FusedOpsConfiguration>& conf) const;
 };
 }  // namespace kernel_selector
