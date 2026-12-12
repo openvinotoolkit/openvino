@@ -30,6 +30,8 @@ set(GPU_OCL_V2_IMPL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/group_normalization_fsv16.hpp
     ${CMAKE_CURRENT_LIST_DIR}/group_normalization_ref.cpp
     ${CMAKE_CURRENT_LIST_DIR}/group_normalization_ref.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/hyper_connection_post_ref.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/hyper_connection_post_ref.hpp
     ${CMAKE_CURRENT_LIST_DIR}/lora.cpp
     ${CMAKE_CURRENT_LIST_DIR}/lora.hpp
     ${CMAKE_CURRENT_LIST_DIR}/moe/expert_weight_provider.hpp
@@ -149,6 +151,7 @@ set(GPU_OCL_V2_KERNEL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/gr_read_dpas.cl
     ${CMAKE_CURRENT_LIST_DIR}/gr_read_pipeline.cl
     ${CMAKE_CURRENT_LIST_DIR}/gr_write.cl
+    ${CMAKE_CURRENT_LIST_DIR}/hyper_connection_post_ref.cl
     ${CMAKE_CURRENT_LIST_DIR}/lora_horizontal_fused.cl
     ${CMAKE_CURRENT_LIST_DIR}/lora_opt.cl
     ${CMAKE_CURRENT_LIST_DIR}/lora_ref.cl

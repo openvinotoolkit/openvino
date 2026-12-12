@@ -16,14 +16,19 @@ namespace ov::op::internal {
 
 /// \brief Gated Residual (hyper connection) operation. The residual is [B,T,C*D], i.e. [B,T,C,D] flattened.
 ///
-/// READ / FINAL_MIX (branch merge):
-///   Rbar_c = rms_norm(R_c) * gain_c           (per-branch RMSNorm over D)
-///   G      = sigmoid(W_up * SiLU(W_down * Rbar / C))
-///   mixed  = (1/C) * sum_c G_c (*) Rbar_c
-///   S      = 2 * sigmoid(W_inject * Rbar / C) (optional, only with produce_write_gate)
-/// WRITE (branch update): R'_c = R_c + S_c * Y
+/// Kind GATED (the default):
+///   READ / FINAL_MIX (branch merge):
+///     Rbar_c = rms_norm(R_c) * gain_c           (per-branch RMSNorm over D)
+///     G      = sigmoid(W_up * SiLU(W_down * Rbar / C))
+///     mixed  = (1/C) * sum_c G_c (*) Rbar_c
+///     S      = 2 * sigmoid(W_inject * Rbar / C) (optional, only with produce_write_gate)
+///   WRITE (branch update): R'_c = R_c + S_c * Y
+///   The 1/C factors are model semantics. The norm gain is used as it is: a `1 + w` is folded into it by the exporter.
 ///
-/// The 1/C factors are model semantics. The norm gain is used as it is: a `1 + w` is folded into it by the exporter.
+/// Kind MANIFOLD (manifold-constrained hyper-connections, mHC): the WRITE mixes the branches with a C x C matrix
+/// comb laid out [src][dst], which READ derives per token:
+///   WRITE (branch update): R'_d = post_d * Y + sum_s comb[s][d] * R_s
+///   Inputs: residual [.., C*D], Y [.., D], post [.., C], comb [.., C, C].
 ///
 /// \ingroup ov_ops_cpp_api
 class OPENVINO_API GatedResidual : public ov::op::Op {
@@ -34,6 +39,20 @@ public:
         READ = 0,       ///< branch merge, optionally also produces the write gate
         WRITE = 1,      ///< branch update using a precomputed write gate
         FINAL_MIX = 2,  ///< model-tail mixer: READ without write-gate generation
+    };
+
+    /// How the branches are gated and mixed.
+    enum class Kind {
+        GATED = 0,     ///< low-rank channel-wise read gate, per-branch scalar write gate, no cross-branch mixing
+        MANIFOLD = 1,  ///< mHC: the write mixes the branches with a Sinkhorn-normalized C x C matrix
+    };
+
+    /// Input indices of a MANIFOLD WRITE node.
+    struct ManifoldWriteInput {
+        static constexpr size_t RESIDUAL = 0;    ///< [.., C*D]
+        static constexpr size_t SUBLAYER_Y = 1;  ///< [.., D]
+        static constexpr size_t POST = 2;        ///< [.., C]
+        static constexpr size_t COMB = 3;        ///< [.., C, C], [src][dst]
     };
 
     /// @brief Input form of a READ / FINAL_MIX node; the write-gate inputs come last, so their positions depend on it:
@@ -60,7 +79,8 @@ public:
         size_t zp_inject = 0;     ///< valid when write_gate, compressed and has_zp
     };
 
-    /// The input form selected by the input count; empty when no form has that many inputs.
+    /// The input form of a GATED READ / FINAL_MIX node selected by the input count; empty when no form has that many
+    /// inputs, and for the MANIFOLD kind, whose inputs are fixed.
     std::optional<ReadLayout> get_read_layout() const;
 
     /// \brief Attributes of the operation.
@@ -68,9 +88,12 @@ public:
         Mode mode{Mode::READ};
         size_t hc_count{4};              ///< C: number of residual branches
         size_t hidden_size{0};           ///< D: per-branch hidden size
-        size_t lowrank{0};               ///< L: low rank of the gate (READ / FINAL_MIX only)
+        size_t lowrank{0};               ///< L: low rank of the gate (GATED READ / FINAL_MIX only, 0 for MANIFOLD)
         float epsilon{1e-6F};            ///< RMSNorm epsilon
         bool produce_write_gate{false};  ///< READ also outputs the write gate S
+        Kind kind{Kind::GATED};          ///< gating and mixing scheme
+        size_t sinkhorn_iterations{20};  ///< MANIFOLD: Sinkhorn iterations of comb (the first column pass counts)
+        float mix_eps{1e-6F};            ///< MANIFOLD: epsilon of the pre weights and the Sinkhorn normalization
     };
 
     GatedResidual() = default;
@@ -86,8 +109,12 @@ public:
     std::shared_ptr<Node> clone_with_new_inputs(const ov::OutputVector& new_args) const override;
 
     const Config& get_config() const;
+    /// \brief Sets the attributes, for example on a default-constructed op used only for shape inference.
+    void set_config(const Config& config);
 
 private:
+    void validate_manifold();
+
     Config m_config;
 };
 
@@ -95,6 +122,7 @@ private:
 
 namespace ov {
 std::ostream& operator<<(std::ostream& s, const ov::op::internal::GatedResidual::Mode& mode);
+std::ostream& operator<<(std::ostream& s, const ov::op::internal::GatedResidual::Kind& kind);
 
 template <>
 class AttributeAdapter<ov::op::internal::GatedResidual::Mode>
@@ -104,6 +132,17 @@ public:
         : EnumAttributeAdapterBase<ov::op::internal::GatedResidual::Mode>(value) {}
 
     OPENVINO_RTTI("AttributeAdapter<ov::op::internal::GatedResidual::Mode>");
+    ~AttributeAdapter() override = default;
+};
+
+template <>
+class AttributeAdapter<ov::op::internal::GatedResidual::Kind>
+    : public EnumAttributeAdapterBase<ov::op::internal::GatedResidual::Kind> {
+public:
+    AttributeAdapter(ov::op::internal::GatedResidual::Kind& value)
+        : EnumAttributeAdapterBase<ov::op::internal::GatedResidual::Kind>(value) {}
+
+    OPENVINO_RTTI("AttributeAdapter<ov::op::internal::GatedResidual::Kind>");
     ~AttributeAdapter() override = default;
 };
 }  // namespace ov
