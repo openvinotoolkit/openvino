@@ -147,8 +147,8 @@ TEST_F(TransformationTestsF, ConvertAvgPool14ToAvgPool1_ceil_torch_asymmetric_pa
     // Regression test: pads_begin != pads_end must not be mixed up when building
     // the workaround Pad node for CEIL_TORCH rounding with exclude_pad=false.
     manager.register_pass<ov::pass::ConvertAvgPool14ToAvgPool1>();
-    model = create_v14_model(ov::op::RoundingType::CEIL_TORCH, false, ov::Shape{1, 2}, ov::Shape{3, 4});
-    model_ref = create_exclude_pad_workaround_model(ov::Shape{1, 2}, ov::Shape{3, 4});
+    model = create_v14_model(ov::op::RoundingType::CEIL_TORCH, false, ov::Shape{1, 0}, ov::Shape{0, 1});
+    model_ref = create_exclude_pad_workaround_model(ov::Shape{1, 0}, ov::Shape{0, 1});
     comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
     comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
 }
