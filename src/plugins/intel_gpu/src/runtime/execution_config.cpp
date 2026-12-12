@@ -392,6 +392,22 @@ void ExecutionConfig::apply_model_specific_options(const IRemoteContext* context
         m_could_use_flashattn_v2 = false;
     }
 
+    // Non-systolic iGPUs generally benefit from out-of-order queues on multi-branch models,
+    // but serialized latency-bound LLM decode has lower host enqueue overhead on an in-order queue.
+    auto is_throughput_mode = [&]() -> bool {
+        auto it = m_user_properties.find(ov::hint::performance_mode.name());
+        if (it != m_user_properties.end()) {
+            return it->second.as<ov::hint::PerformanceMode>() == ov::hint::PerformanceMode::THROUGHPUT;
+        }
+        return get_performance_mode() == ov::hint::PerformanceMode::THROUGHPUT;
+    };
+    if (is_LLM && !is_set_by_user(ov::intel_gpu::queue_type) &&
+        !dynamic_cast<const RemoteContextImpl*>(context)->get_external_queue() &&
+        info.dev_type == cldnn::device_type::integrated_gpu && !info.supports_immad &&
+        !is_throughput_mode()) {
+        m_queue_type = QueueTypes::in_order;
+    }
+
     m_optimize_data = true;
 }
 
