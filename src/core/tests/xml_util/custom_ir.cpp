@@ -289,7 +289,7 @@ protected:
         return {};
     }
 
-    void set_constant_num_buffer(ov::AttributeAdapter<std::shared_ptr<ov::AlignedBuffer>>& adapter) override {
+    void set_constant_num_buffer(ov::AttributeAdapter<std::shared_ptr<ov::util::IBuffer>>& adapter) override {
         // custom adapter to set AlignedBuffer as node (Constant) attribute
         const auto node = get_node();
         const auto& dn = node.child("data");

@@ -263,13 +263,14 @@ void Constant::allocate_buffer(bool memset_allocation) {
         m_data = std::make_shared<StringAlignedBuffer>(m_shape_size, *byte_size, host_alignment(), memset_allocation);
     } else {
         constexpr uint8_t init_value = 0;
-        m_data = std::make_shared<AlignedBuffer>(*byte_size, host_alignment());
+        auto buffer = std::make_shared<AlignedBuffer>(*byte_size, host_alignment());
+        m_data = buffer;
 
         // AlignedBuffer allocates 1 byte for empty constants, and we set it to zero
         if (memset_allocation || *byte_size == 0) {
-            std::memset(m_data->data(), init_value, m_data->size());
+            std::memset(buffer->data(), init_value, buffer->size());
         } else {
-            set_unused_bits(m_data->data());
+            set_unused_bits(buffer->data());
         }
     }
 }
@@ -303,15 +304,15 @@ Constant::Constant(const element::Type& type, const Shape& shape, const void* da
     }
 }
 
-Constant::Constant(const element::Type& type, const Shape& shape, const std::shared_ptr<ov::AlignedBuffer>& data)
+Constant::Constant(const element::Type& type, const Shape& shape, std::shared_ptr<ov::util::IBuffer> data)
     : m_element_type(type),
       m_shape(shape),
       m_byte_strides(calc_byte_strides(m_shape, m_element_type)),
-      m_data(data),
+      m_data(std::move(data)),
       m_shape_size{ov::shape_size(m_shape)} {
     const auto constant_size = ov::util::get_memory_size_safe(m_element_type, m_shape);
     OPENVINO_ASSERT(constant_size, "Cannot calculate byte size for type: ", m_element_type, " and shape: ", m_shape);
-    const auto data_size = ((*constant_size > 0) && data) ? data->size() : 0;
+    const auto data_size = ((*constant_size > 0) && m_data) ? m_data->size() : 0;
     OPENVINO_ASSERT(*constant_size == data_size,
                     "The Constant byte size and input data byte size not same: ",
                     *constant_size,
@@ -410,7 +411,8 @@ const void* Constant::get_data_ptr() const {
 }
 
 void* Constant::get_data_ptr_nc() {
-    return (m_data ? m_data->data() : nullptr);
+    // only used on buffers allocated by the Constant itself
+    return (m_data ? const_cast<std::byte*>(m_data->data()) : nullptr);
 }
 
 struct ValuesToString : ov::element::NotSupported<void> {

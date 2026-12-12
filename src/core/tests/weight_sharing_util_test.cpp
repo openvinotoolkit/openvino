@@ -127,6 +127,23 @@ TEST_F(WeightShareExtensionTest, get_constant_source_buffer_check_id) {
     EXPECT_NE(src_desc->get_id(), weight_sharing::invalid_source_id);
 }
 
+TEST_F(WeightShareExtensionTest, constant_from_buffer_without_descriptor) {
+    const auto w_path = test_dir / "weights.bin";
+    constexpr size_t size = 16;
+    create_test_weights_file(w_path, size);
+
+    // MappedMemory is not an AlignedBuffer, so it has no weight sharing descriptor
+    const auto w_buffer = ov::load_mmap_object(w_path);
+    auto constant = Constant(element::f32, Shape{size}, w_buffer);
+
+    EXPECT_EQ(constant.get_data_ptr(), w_buffer->data());
+    EXPECT_EQ(weight_sharing::Extension::get_constant_source_id(constant), weight_sharing::invalid_source_id);
+    EXPECT_EQ(weight_sharing::Extension::get_constant_id(constant), weight_sharing::invalid_constant_id);
+    EXPECT_EQ(weight_sharing::Extension::get_constant_source_buffer(constant), nullptr);
+    EXPECT_FALSE(weight_sharing::Extension::hint_prefetch(constant).valid());
+    weight_sharing::Extension::hint_evict(constant);
+}
+
 TEST_F(WeightShareExtensionTest, get_constant_sources_for_model_with_no_source_tags) {
     auto model = create_test_model();
     auto weight_sources = weight_sharing::Extension::get_weight_sources(*model);

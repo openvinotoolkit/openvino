@@ -99,7 +99,7 @@ void ModelDeserializer::operator>>(std::shared_ptr<ov::Model>& model) {
 std::shared_ptr<ov::Model> ModelDeserializerBase::create_ov_model(
     const std::shared_ptr<ov::AlignedBuffer>& model_buf,
     const std::shared_ptr<ov::AlignedBuffer>& weights,
-    const std::shared_ptr<ov::AlignedBuffer>& origin_weights) {
+    const std::shared_ptr<ov::util::IBuffer>& origin_weights) {
     if (origin_weights == nullptr) {
         return m_core->read_model(model_buf, weights);
     }
@@ -134,7 +134,10 @@ std::shared_ptr<ov::Model> ModelDeserializerBase::create_ov_model(
     }();
 
     std::unordered_map<std::string, std::shared_ptr<ov::op::util::Variable>> variables;
-    const auto& w = (weights != nullptr && weights->size() != 0) ? weights : origin_weights;
+    std::shared_ptr<ov::util::IBuffer> w = origin_weights;
+    if (weights != nullptr && weights->size() != 0) {
+        w = weights;
+    }
     XmlDeserializer visitor(root, w, origin_weights, opsets, create_extensions_map, variables, version);
     std::shared_ptr<ov::Model> model;
     visitor.on_attribute("net", model);
@@ -309,7 +312,7 @@ ov::Any XmlDeserializer::parse_weightless_cache_attribute(const pugi::xml_node& 
     return {};
 }
 
-void XmlDeserializer::set_constant_num_buffer(ov::AttributeAdapter<std::shared_ptr<ov::AlignedBuffer>>& adapter) {
+void XmlDeserializer::set_constant_num_buffer(ov::AttributeAdapter<std::shared_ptr<ov::util::IBuffer>>& adapter) {
     OPENVINO_ASSERT(get_weights_provider() != nullptr || m_origin_weights != nullptr,
                     "Empty weights data in bin file or bin file cannot be found!");
     const auto& node = get_node();
@@ -337,7 +340,8 @@ void XmlDeserializer::set_constant_num_buffer(ov::AttributeAdapter<std::shared_p
     OPENVINO_ASSERT(w_size >= offset + actual_size, "Incorrect weights in bin file!");
 
     auto original_dtype = wlc_attribute.original_dtype;
-    char* data = m_origin_weights->data_as<char>() + offset;
+    // TODO: drop const_cast once a read-only IBuffer-based shared view exists (SharedBuffer is mutable).
+    auto* data = const_cast<char*>(m_origin_weights->data_as<char>()) + offset;
 
     ov::Shape shape;
     OPENVINO_ASSERT(getParameters<size_t>(dn, "shape", shape),
@@ -365,7 +369,7 @@ void XmlDeserializer::set_constant_num_buffer(ov::AttributeAdapter<std::shared_p
         }
 
         auto buffer =
-            std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(data, actual_size, m_origin_weights);
+            std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::util::IBuffer>>>(data, actual_size, m_origin_weights);
         adapter.set(buffer);
     }
 }

@@ -6,6 +6,10 @@
 
 #include <gtest/gtest.h>
 
+#include <cstring>
+
+#include "openvino/runtime/aligned_buffer.hpp"
+#include "openvino/runtime/shared_buffer.hpp"
 #include "visitors/visitors.hpp"
 
 using namespace std;
@@ -173,4 +177,67 @@ TEST(attributes, constant_op_from_host_tensor_identical_elements_string) {
     vector<std::string> g_data = g_k->get_vector<std::string>();
     EXPECT_EQ(data, g_data);
     ASSERT_TRUE(g_k->get_all_data_elements_bitwise_identical());
+}
+
+TEST(attributes, constant_op_from_aligned_buffer) {
+    vector<float> data{5.0f, 4.0f, 3.0f, 2.0f, 1.0f, 0.0f};
+    auto buffer = make_shared<ov::AlignedBuffer>(data.size() * sizeof(float));
+    std::memcpy(buffer->data(), data.data(), buffer->size());
+    auto k = make_shared<op::v0::Constant>(element::f32, Shape{2, 3}, buffer);
+    NodeBuilder builder(k);
+    auto g_k = ov::as_type_ptr<op::v0::Constant>(builder.create());
+    g_k->validate_and_infer_types();
+    ASSERT_TRUE(g_k);
+    EXPECT_EQ(k->get_element_type(), g_k->get_element_type());
+    EXPECT_EQ(k->get_shape(), g_k->get_shape());
+    vector<float> g_data = g_k->get_vector<float>();
+    EXPECT_EQ(data, g_data);
+    EXPECT_EQ(k->get_data_ptr(), buffer->data());
+}
+
+TEST(attributes, constant_op_from_aligned_buffer_identical_elements) {
+    vector<int64_t> data{5, 5, 5, 5, 5, 5};
+    auto buffer = make_shared<ov::AlignedBuffer>(data.size() * sizeof(int64_t));
+    std::memcpy(buffer->data(), data.data(), buffer->size());
+    auto k = make_shared<op::v0::Constant>(element::i64, Shape{2, 3}, buffer);
+    NodeBuilder builder(k);
+    auto g_k = ov::as_type_ptr<op::v0::Constant>(builder.create());
+    g_k->validate_and_infer_types();
+    ASSERT_TRUE(g_k);
+    vector<int64_t> g_data = g_k->get_vector<int64_t>();
+    EXPECT_EQ(data, g_data);
+    ASSERT_TRUE(g_k->get_all_data_elements_bitwise_identical());
+}
+
+TEST(attributes, constant_op_from_aligned_buffer_low_precision) {
+    vector<uint8_t> data{0x21, 0x43, 0x65};
+    auto buffer = make_shared<ov::AlignedBuffer>(data.size());
+    std::memcpy(buffer->data(), data.data(), buffer->size());
+    auto k = make_shared<op::v0::Constant>(element::u4, Shape{6}, buffer);
+    NodeBuilder builder(k);
+    auto g_k = ov::as_type_ptr<op::v0::Constant>(builder.create());
+    g_k->validate_and_infer_types();
+    ASSERT_TRUE(g_k);
+    EXPECT_EQ(k->get_element_type(), g_k->get_element_type());
+    EXPECT_EQ(k->get_byte_size(), g_k->get_byte_size());
+    EXPECT_EQ(g_k->cast_vector<uint8_t>(), (vector<uint8_t>{1, 2, 3, 4, 5, 6}));
+}
+
+TEST(attributes, constant_op_from_shared_buffer_range) {
+    vector<int32_t> data{9, 8, 5, 4, 3, 2, 1, 0};
+    auto buffer = make_shared<ov::AlignedBuffer>(data.size() * sizeof(int32_t));
+    std::memcpy(buffer->data(), data.data(), buffer->size());
+    const auto range_offset = 2 * sizeof(int32_t);
+    auto range =
+        make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(buffer->data_as<char>() + range_offset,
+                                                                          buffer->size() - range_offset,
+                                                                          buffer);
+    auto k = make_shared<op::v0::Constant>(element::i32, Shape{2, 3}, range);
+    NodeBuilder builder(k);
+    auto g_k = ov::as_type_ptr<op::v0::Constant>(builder.create());
+    g_k->validate_and_infer_types();
+    ASSERT_TRUE(g_k);
+    vector<int32_t> g_data = g_k->get_vector<int32_t>();
+    EXPECT_EQ(g_data, (vector<int32_t>{5, 4, 3, 2, 1, 0}));
+    EXPECT_EQ(k->get_data_ptr(), buffer->data() + range_offset);
 }
