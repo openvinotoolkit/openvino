@@ -23,7 +23,9 @@ protected:
     static const int NUM_COLS_WI = 4;
     DispatchData SetDefault(const activation_params& params) const override;
     bool Validate(const Params& p) const override;
+    bool ValidateDynamic(const activation_params& params) const;
     JitConstants GetJitConstants(const activation_params& params, DispatchData dispatchData) const override;
+    JitConstants GetDynamicJitConstants(const activation_params& params, DispatchData dispatchData) const;
     std::vector<FusedOpType> GetSupportedFusedOps() const override {
         return {FusedOpType::QUANTIZE,
                 FusedOpType::ACTIVATION};
