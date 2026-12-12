@@ -1,0 +1,56 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-12-05-03-07-263-48926425426",
+  "timestamp": "2026-12-12T05:03:07Z",
+  "run_id": "48926425426",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48926425426",
+  "workflow_name": "Linux (Ubuntu 24.04, Python 3.12)",
+  "pr_number": "40336",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40336",
+  "author": "alvoron",
+  "category": "Infrastructure",
+  "title": "Jobs cancelled by self-hosted runner shutdown signal",
+  "signature": "runner has received a shutdown signal operation was canceled|Infrastructure",
+  "signature_hash": "39e65673e42b712c",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "C++ unit tests / C++ unit tests",
+      "conclusion": "failure",
+      "symptom": "Step 'OV utils unit tests' cancelled by runner shutdown signal at 04:52:09Z; preceding test steps succeeded"
+    },
+    {
+      "name": "TensorFlow Layer Tests / TensorFlow Layer Tests",
+      "conclusion": "failure",
+      "symptom": "Step 'Upload Test Results' cancelled by runner shutdown signal at 04:49:02Z; TF1 and TF2 layer test steps succeeded"
+    },
+    {
+      "name": "LLM accuracy CPU tests / LLM accuracy CPU tests",
+      "conclusion": "failure",
+      "symptom": "Step 'Post Checkout' cancelled by runner shutdown signal at 04:49:03Z; 'LLM accuracy CPU tests' step succeeded"
+    },
+    {
+      "name": "ci/gha_overall_status_ubuntu_24",
+      "conclusion": "failure",
+      "symptom": "Aggregator 'Check status of all jobs' exits 1 because upstream jobs failed"
+    }
+  ],
+  "key_errors": [
+    "2026-12-12T04:49:02.8910853Z ##[error]The runner has received a shutdown signal. This can happen when the runner service is stopped, or a manually started runner is canceled.",
+    "2026-12-12T04:49:02.9326549Z ##[error]The operation was canceled.",
+    "2026-12-12T04:49:03.3011943Z ##[error]The runner has received a shutdown signal. This can happen when the runner service is stopped, or a manually started runner is canceled.",
+    "2026-12-12T04:49:03.3153269Z ##[error]The operation was canceled.",
+    "2026-12-12T04:52:09.0601854Z ##[error]The runner has received a shutdown signal. This can happen when the runner service is stopped, or a manually started runner is canceled.",
+    "2026-12-12T04:52:09.1407665Z ##[error]The operation was canceled.",
+    "2026-12-12T04:55:41.1906801Z ##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "All three test jobs were killed by a self-hosted runner shutdown signal, not by test failures. Every test step that ran to completion succeeded. In each job the cancelled step had only just started after the preceding step succeeded (C++ 'OV utils unit tests', TensorFlow 'Upload Test Results', LLM 'Post Checkout'). The cancellations happened at staggered times (04:49:02 to 04:52:09) on three different aks-linux-4-cores-16gb runner pods, which points to a platform-level event (node drain, preemption, scale-in or runner recycling) rather than code. The logs show no assertion or test failure implicating PR #40336. Confidence is High that this is infrastructure; the underlying platform trigger is not visible in the logs.",
+  "reproduction_steps": "N/A - runner-level cancellation on the self-hosted AKS pool; not reproducible outside CI. Re-run the failed jobs.",
+  "recommended_actions": [
+    "Re-run the failed jobs (remediation requested via remediate_transient_failure, head 70dcae78068c3cc499cbbb4a488af81237ccb85a).",
+    "Platform owners: check AKS events for the aks-linux-4-cores-16gb pool between 2026-12-12T04:45Z and 04:53Z (node drain, preemption, scale-in, runner recycle).",
+    "No rerun-pattern proposal: 'runner has received a shutdown signal' is already in .github/scripts/workflow_rerun/errors_to_look_for.json (line 293)."
+  ],
+  "prevention_strategies": "Track recurrence of runner shutdown signals per runner pool. If the recurrence rate stays high, ask the platform team to make the pool more stable (drain-aware scheduling, longer termination grace period, or fewer mid-job recycles).",
+  "historical_context": "Same signature seen 6 times in total: 2026-09-05 (run 33998569451, PR 37918), 2026-11-13 (run 43200774181, PR 39717), 2026-12-04 (run 47251490404, PR 40583), 2026-12-12 02:56 (run 48919132460, PR 40002), 2026-12-12 03:41 (run 48919127396, PR 40336), and this run. Three of these fall in the last 12 hours, which triggers recurring escalation."
+}

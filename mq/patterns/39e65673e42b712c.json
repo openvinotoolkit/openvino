@@ -4,10 +4,11 @@
   "signature_hash": "39e65673e42b712c",
   "title": "Jobs cancelled by self-hosted runner shutdown signal",
   "category": "Infrastructure",
-  "count": 5,
+  "count": 6,
   "first_seen": "2026-09-05T23:49:53Z",
-  "last_seen": "2026-12-12T03:41:15Z",
+  "last_seen": "2026-12-12T05:03:07Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/48926425426",
     "https://github.com/openvinotoolkit/openvino/actions/runs/48919127396",
     "https://github.com/openvinotoolkit/openvino/actions/runs/48919132460",
     "https://github.com/openvinotoolkit/openvino/actions/runs/47251490404",
@@ -22,6 +23,7 @@
     "https://github.com/openvinotoolkit/openvino/pull/37918"
   ],
   "recent_timestamps": [
+    "2026-12-12T05:03:07Z",
     "2026-12-12T03:41:15Z",
     "2026-12-12T02:56:31Z"
   ],
