@@ -111,7 +111,8 @@ public:
  *
  *   x ─► RMS ─► QSAIndexer   ──►   x ─► QSAIndexer(query_norm)
  *
- * The RMS is the last-axis RMS that keeps the precision, and its epsilon equals the QSAIndexer epsilon. Both
+ * The RMS is the last-axis RMS that keeps the precision, and its epsilon equals the QSAIndexer epsilon, compared in
+ * the RMS precision since ConvertPrecision may round the epsilon of a decomposed f16 norm. Both
  * non-affine RMS and affine RMS with matching gamma precision and shape [D] or [1,...,1,D] are supported;
  * affine gamma is flattened to [D] as q_norm_weight.
  * It is fused while query_norm is disabled, regardless of query_rope.
