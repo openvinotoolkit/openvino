@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 216,
+  "total": 217,
   "entries": [
     {
       "investigation_id": "2026-09-23-19-32-29-000-35899229472",
@@ -2191,6 +2191,17 @@
       "category": "External Service",
       "signature_hash": "4dd69b5f0be10a15",
       "commit_sha": "38e0cb69b25acd2de405eea2582024c2d7cd2f75"
+    },
+    {
+      "investigation_id": "2026-12-12-02-10-52-497-48916624450",
+      "run_id": "48916624450",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48916624450",
+      "workflow_name": "Linux (Ubuntu 22.04, ARM64 cross-compilation, Python 3.11)",
+      "timestamp": "2026-12-12T02:10:52Z",
+      "title": "Docker job cancelled by runner shutdown signal before any build step; overall-status gate fails",
+      "category": "Infrastructure",
+      "signature_hash": "14c5d48b24e7f016",
+      "commit_sha": "491a117291c795508767638e11cbc6e89c102fc6"
     }
   ]
 }

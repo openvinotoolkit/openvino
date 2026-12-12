@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-12-02-10-52-497-48916624450",
+  "timestamp": "2026-12-12T02:10:52Z",
+  "run_id": "48916624450",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48916624450",
+  "workflow_name": "Linux (Ubuntu 22.04, ARM64 cross-compilation, Python 3.11)",
+  "commit_sha": "491a117291c795508767638e11cbc6e89c102fc6",
+  "pr_number": "41049",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41049",
+  "author": "ababushk",
+  "category": "Infrastructure",
+  "title": "Docker job cancelled by runner shutdown signal before any build step; overall-status gate fails",
+  "signature": "The runner has received a shutdown signal. This can happen when the runner service is stopped, or a manually started runner is canceled. The operation was canceled.|Infrastructure",
+  "signature_hash": "14c5d48b24e7f016",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "Docker",
+      "conclusion": "failure",
+      "symptom": "Cancelled by a runner shutdown signal in step 'Handle docker images' (docker manifest inspect of ov_build/ubuntu_22_04_arm64_cross_compilation), about 1 second after that step started; no build, compiler or test error logged"
+    },
+    {
+      "name": "ci/gha_overall_status_ubuntu_22_arm64_cross_compilation",
+      "conclusion": "failure",
+      "symptom": "Step 'Check status of all jobs' runs 'exit 1' because a needed job (Docker) was cancelled"
+    }
+  ],
+  "key_errors": [
+    "2026-12-12T02:04:13.3397737Z ##[error]The runner has received a shutdown signal. This can happen when the runner service is stopped, or a manually started runner is canceled.",
+    "2026-12-12T02:04:13.3491394Z ##[error]The operation was canceled.",
+    "2026-12-12T02:04:13.3496762Z ##[end-action id=handle_docker.handle_images;outcome=cancelled;conclusion=cancelled;duration_ms=926]",
+    "2026-12-12T02:06:34.8886569Z ##[error]Process completed with exit code 1. (job ci/gha_overall_status_ubuntu_22_arm64_cross_compilation)"
+  ],
+  "root_cause": "The Docker job ran on the ephemeral self-hosted AKS runner pool aks-linux-4-cores-16gb-docker-build (runner group aks-runners). It registered at 02:03:13Z and was cancelled at 02:04:13Z by a runner shutdown signal while the handle_docker action was running docker manifest inspect. The log does not state why the runner was stopped or cancelled, and the job never reached any code, build or test step, so the failure is in the runner infrastructure and not in the code under test. The overall-status job then failed by design, because its condition fails the run when any needed job result is 'cancelled'.",
+  "reproduction_steps": "N/A",
+  "recommended_actions": [
+    "Check AKS events and the runner pool aks-linux-4-cores-16gb-docker-build around 2026-12-12T02:04Z for pod eviction, node scale-down, preemption, or a manual runner stop.",
+    "Re-run the failed Docker job once runner health is confirmed. This doctor does not re-run jobs.",
+    "Maintainers may decide whether the overall-status gate should fail on infrastructure cancellation, since a cancelled needed job currently turns the whole post-commit run red even when no code ran.",
+    "No code change in PR #41049 is implicated: it only pins tokenicer in tests/model_hub_tests/pytorch/envs/llm.txt, and the cancelled job never reached any test step."
+  ],
+  "prevention_strategies": "Alert on runner pod evictions and unexpected shutdowns for the docker-build AKS pool, and retry jobs that are cancelled by the runner before any step has executed. Keep the overall-status gate's cancellation handling explicit so infrastructure cancellations are visible as such.",
+  "historical_context": "Closest prior records: efec781c56f4b549 (iGPU gtest-parallel job cancelled by the runner shutdown signal, 2026-12-09, run 48213511273) and 73496f939a352d74 (Windows CC build step cancelled mid-compilation, 2026-11-18). Neither was merged into this record: efec781c56f4b549 has gtest-worker-specific signature text, and 73496f939a352d74 is a Windows compile cancellation. This record holds the generic runner-shutdown signature, so the next occurrence of that exact message will increment this pattern."
+}
