@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-12-01-57-30-000-48905742666",
+  "timestamp": "2026-12-12T01:57:30Z",
+  "run_id": "48905742666",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48905742666",
+  "workflow_name": "Linux (Ubuntu 24.04, Python 3.12)",
+  "pr_number": "40336",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40336",
+  "author": "alvoron",
+  "category": "Network",
+  "title": "In-cluster pip/HF proxy connection refused (Errno 111) fails pip install of OpenVINO wheels",
+  "signature": "failed to establish a new connection errno 111 connection refused|Network",
+  "signature_hash": "e5ebbfed98dceb61",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "TensorFlow Layer Tests / TensorFlow Layer Tests",
+      "conclusion": "failure",
+      "symptom": "Install OpenVINO Python wheels: pip cannot reach pip-proxy (Errno 111 Connection refused) so numpy cannot be resolved"
+    },
+    {
+      "name": "ci/gha_overall_status_ubuntu_24",
+      "conclusion": "failure",
+      "symptom": "Aggregate status job; fails only because TensorFlow Layer Tests failed"
+    }
+  ],
+  "key_errors": [
+    "WARNING: Retrying (Retry(total=4, ...)) after connection broken by 'NewConnectionError(...: Failed to establish a new connection: [Errno 111] Connection refused')': /simple/numpy/",
+    "ERROR: Could not find a version that satisfies the requirement numpy<2.6.0,>=1.16.6 (from openvino) (from versions: none)",
+    "ERROR: No matching distribution found for numpy<2.6.0,>=1.16.6",
+    "##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "The job installs the freshly built openvino wheel with PIP_INDEX_URL=http://pip-proxy.pip-proxy.svc.cluster.local/simple/. pip needs numpy from the index, but every request to the in-cluster pip proxy was refused (Errno 111) for about 8 s, all 5 retries failed, and pip ended with from versions: none. This is an infrastructure/network outage of the pip proxy service. PR 40336 only touches src/plugins/intel_cpu ARM64 files and cannot affect pip connectivity. The same Errno 111 signature was previously seen against the HF proxy (pattern e5ebbfed98dceb61).",
+  "reproduction_steps": "N/A - transient in-cluster proxy outage; not reproducible outside CI.",
+  "recommended_actions": [
+    "Re-run the failed jobs (remediation requested via remediate_transient_failure); the failure is unrelated to PR 40336.",
+    "Ask the CI infra owners to check the pip-proxy service availability and restart/health history around 2026-12-12T01:25Z.",
+    "Merge the open rerun-pattern proposal PR 40815 so the workflow rerunner auto-restarts runs hitting Failed to establish a new connection: [Errno 111] Connection refused."
+  ],
+  "prevention_strategies": "Add health checks/redundancy for the in-cluster pip and HF proxies, and consider a pip retry/backoff longer than the default 5 retries (about 8 s) for the wheel install step.",
+  "historical_context": "Pattern e5ebbfed98dceb61 was first seen on 2026-12-07 (run 47831961899, HF proxy connection refused); this is its second occurrence, now against the pip proxy. Rerun-pattern PR 40815 is already open for it."
+}
