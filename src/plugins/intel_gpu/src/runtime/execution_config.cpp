@@ -26,6 +26,7 @@
 #include "openvino/op/lstm_sequence.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/paged_attention.hpp"
+#include "openvino/op/paged_gated_delta_net.hpp"
 #include "openvino/op/paged_selective_ssm.hpp"
 #include "openvino/op/paged_sparse_attention.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
@@ -95,7 +96,8 @@ bool requires_new_shape_infer(const std::shared_ptr<ov::Node>& op) {
         return true;
     }
 
-    if (ov::is_type<ov::op::internal::GatedDeltaNet>(op) || ov::is_type<ov::op::internal::SelectiveSSM>(op) ||
+    if (ov::is_type<ov::op::internal::GatedDeltaNet>(op) ||
+        ov::is_type<ov::op::internal::PagedGatedDeltaNet>(op) || ov::is_type<ov::op::internal::SelectiveSSM>(op) ||
         ov::is_type<ov::op::internal::PagedSelectiveSSM>(op)) {
         return true;
     }

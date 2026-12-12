@@ -175,6 +175,7 @@
 #include "transformations/common_optimizations/nop_elimination.hpp"
 #include "transformations/common_optimizations/rms_fusion.hpp"
 #include "transformations/fold_rms_transposes.hpp"
+#include "transformations/fuse_recurrent_gated_delta_net.hpp"
 #include "transformations/common_optimizations/sdpa_scale_fusion.hpp"
 #include "transformations/common_optimizations/shared_ops_optimization.hpp"
 #include "transformations/common_optimizations/softmax_fusion.hpp"
@@ -1190,6 +1191,9 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
 
         register_grouped_matmul_decomposition(manager, device_info, config, infer_precision);
 
+        if (config.get_enable_recurrent_gdn_fusion()) {
+            manager.register_pass<ov::intel_gpu::FuseRecurrentGatedDeltaNet>();
+        }
         manager.register_pass<ov::pass::GatedDeltaNetFusion>();
         manager.register_pass<ov::pass::InitNodeInfo>();
         manager.register_pass<EinsumDecomposition>();
