@@ -19,6 +19,7 @@
 #include "intel_gpu/graph/network.hpp"
 #include "intel_gpu/plugin/program_builder.hpp"
 #include "intel_gpu/plugin/remote_context.hpp"
+#include "openvino/core/weight_sharing_util.hpp"
 
 namespace ov::intel_gpu {
 struct HostTimeProfilingEntry {
@@ -81,7 +82,7 @@ public:
         return m_paged_attention_block_size;
     }
 
-    std::set<std::shared_ptr<ov::AlignedBuffer>> get_weight_sharing_source_buffers() const {
+    std::set<wsh::WeightBuffer> get_weight_sharing_source_buffers() const {
         return m_weight_sharing_source_buffers;
     }
 
@@ -105,7 +106,7 @@ private:
 
     std::map<size_t, cldnn::layout> m_input_layouts;
     std::optional<size_t> m_paged_attention_block_size;
-    std::set<std::shared_ptr<ov::AlignedBuffer>> m_weight_sharing_source_buffers;
+    std::set<wsh::WeightBuffer> m_weight_sharing_source_buffers;
 
     void build(std::shared_ptr<cldnn::program> program);
     std::shared_ptr<ov::Model> get_runtime_model(std::vector<cldnn::primitive_info>& primitives_info, bool filter_const_primitives = true);

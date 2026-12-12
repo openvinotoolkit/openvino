@@ -89,7 +89,7 @@ public:
 ov::Tensor ov::npuw::weights::tensor_factory(std::shared_ptr<ov::IRemoteContext> remote_ctx,
                                              const ov::element::Type& type,
                                              const ov::Shape& shape,
-                                             std::shared_ptr<ov::AlignedBuffer> staging_buffer_ptr) {
+                                             std::shared_ptr<ov::util::IMutableBuffer> staging_buffer_ptr) {
     if (!remote_ctx) {
         return staging_buffer_ptr ? ov::Tensor(type, shape, staging_buffer_ptr->data_as<char>())
                                   : ov::Tensor(type, shape);
@@ -113,7 +113,9 @@ ov::Tensor ov::npuw::weights::tensor_factory(std::shared_ptr<ov::IRemoteContext>
 
 ov::Tensor ov::npuw::weights::WeightSharingContextAccessor::tensor_from_shared_buffer(
     const ov::weight_sharing::WeightBuffer& shared_source) {
-    auto source_descriptor = shared_source->get_descriptor();
+    const auto aligned_source = std::dynamic_pointer_cast<ov::AlignedBuffer>(shared_source);
+    NPUW_ASSERT(aligned_source && "WeightSharingContextAccessor: shared source must be an ov::AlignedBuffer");
+    auto source_descriptor = aligned_source->get_descriptor();
     auto shared_descriptor = std::dynamic_pointer_cast<SharedTensorDescriptor>(source_descriptor);
     NPUW_ASSERT(shared_descriptor && "WeightSharingContextAccessor: Failed to cast to SharedTensorDescriptor");
     return shared_descriptor->get_tensor();
@@ -304,7 +306,7 @@ ov::npuw::weights::WeightSharingContextAccessor::register_tensor_as_shared_weigh
 }
 
 void ov::npuw::weights::WeightSharingContextAccessor::register_transformed_constant(
-    std::shared_ptr<ov::AlignedBuffer> transformation_buffer,
+    ov::weight_sharing::WeightBuffer transformation_buffer,
     UID_Type transformation_uid,
     const std::string& device,
     const element::Type& type,
@@ -415,14 +417,13 @@ bool ov::npuw::weights::WeightSharingContextAccessor::serialize_native_format(ov
                 OPENVINO_ASSERT(source_staging_buffer && "WeightSharingContextAccessor: staging buffer for source id: ",
                                 source_id,
                                 " must exist");
-                auto source_staging_buffer_descriptor = source_staging_buffer->get_descriptor();
+                auto source_id_opt = source_staging_buffer->get_id();
                 OPENVINO_ASSERT(
-                    source_staging_buffer_descriptor && "WeightSharingContextAccessor: staging buffer for source id: ",
+                    source_id_opt.has_value() && "WeightSharingContextAccessor: staging buffer for source id: ",
                     source_id,
-                    " must have a valid descriptor");
+                    " must have a valid id");
                 LOG_VERB("WeightSharingContextAccessor::serialize_native_format - serializing weight data for uid: "
-                         << uid << ", source_id: " << source_staging_buffer_descriptor->get_id()
-                         << ", size: " << source_staging_buffer->size());
+                         << uid << ", source_id: " << *source_id_opt << ", size: " << source_staging_buffer->size());
                 stream.bytes(source_staging_buffer->data_as<char>() + weight_meta_map.m_offset, weight_meta_map.m_size);
             }
         }
@@ -469,7 +470,7 @@ std::set<WeightSharingContextAccessor::UID_Type> ov::npuw::weights::WeightSharin
                 const auto expected_size = ov::util::get_memory_size_safe(type, shape);
                 NPUW_ASSERT(expected_size.has_value() && *expected_size == byte_size &&
                             "Buffer byte size does not match element type and shape");
-                std::shared_ptr<ov::AlignedBuffer> buffer;
+                ov::weight_sharing::WeightBuffer buffer;
                 if (device == "CPU") {
                     buffer = this->request_shared_weight_source_buffer(uid, type, shape, device);
                 } else {
@@ -496,11 +497,11 @@ void ov::npuw::weights::WeightSharingContextAccessor::register_shared_weight_sou
         return;
     }
 
-    auto buf_descriptor = source_buffer->get_descriptor();
-    OPENVINO_ASSERT(buf_descriptor != nullptr,
+    const auto buf_id = source_buffer ? source_buffer->get_id() : std::nullopt;
+    OPENVINO_ASSERT(buf_id.has_value(),
                     "WeightSharingContextAccessor::register_shared_weight_source_for_weight - must register a source "
-                    "buffer, that have a valid descriptor");
-    ov::weight_sharing::DataID source_id = buf_descriptor->get_id();
+                    "buffer, that have a valid id");
+    ov::weight_sharing::DataID source_id = *buf_id;
     m_shared_sources[source_id] = source_buffer;
     ov::weight_sharing::set_runtime_weight_source(*m_context, source_buffer, device);
     LOG_DEBUG("WeightSharingContextAccessor::register_shared_weight_source_for_weight - source id: "

@@ -122,9 +122,30 @@ TEST_F(WeightShareExtensionTest, get_constant_source_buffer_check_id) {
 
     const auto src_buffer = weight_sharing::Extension::get_constant_source_buffer(constant);
     ASSERT_TRUE(src_buffer);
-    const auto src_desc = src_buffer->get_descriptor();
-    ASSERT_TRUE(src_desc);
-    EXPECT_NE(src_desc->get_id(), weight_sharing::invalid_source_id);
+    const auto src_id = src_buffer->get_id();
+    ASSERT_TRUE(src_id);
+    EXPECT_NE(*src_id, weight_sharing::invalid_source_id);
+}
+
+TEST_F(WeightShareExtensionTest, constant_from_mapped_memory_has_identity_of_shared_buffer) {
+    const auto w_path = test_dir / "weights.bin";
+    constexpr size_t size = 16;
+    create_test_weights_file(w_path, size);
+
+    const auto w_buffer = ov::load_mmap_object(w_path);
+    const auto wrapped = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::MappedMemory>>>(w_buffer->data(),
+                                                                                               w_buffer->size(),
+                                                                                               w_buffer);
+    auto constant = Constant(element::f32, Shape{size}, w_buffer);
+    auto wrapped_constant = Constant(element::f32, Shape{size}, wrapped);
+
+    EXPECT_EQ(constant.get_data_ptr(), w_buffer->data());
+    EXPECT_NE(weight_sharing::Extension::get_constant_source_id(constant), weight_sharing::invalid_source_id);
+    EXPECT_EQ(weight_sharing::Extension::get_constant_source_id(constant),
+              weight_sharing::Extension::get_constant_source_id(wrapped_constant));
+    EXPECT_EQ(weight_sharing::Extension::get_constant_id(constant),
+              weight_sharing::Extension::get_constant_id(wrapped_constant));
+    EXPECT_NE(weight_sharing::Extension::get_constant_source_buffer(constant), nullptr);
 }
 
 TEST_F(WeightShareExtensionTest, get_constant_sources_for_model_with_no_source_tags) {
@@ -341,8 +362,8 @@ TEST_F(WeightShareExtensionTest, rebuild_constant_from_shared_context) {
         // re-create constant buffer from shared context by IDs
         auto constant_buffer = weight_sharing::get_buffer(shared_ctx, const_src_id_from_blob, const_id_from_blob);
         ASSERT_TRUE(constant_buffer);
-        ASSERT_TRUE(constant_buffer->get_descriptor());
-        EXPECT_EQ(constant_buffer->get_descriptor()->get_id(), const_src_id_from_blob);
+        ASSERT_TRUE(constant_buffer->get_id());
+        EXPECT_EQ(*constant_buffer->get_id(), const_src_id_from_blob);
 
         const auto& c_type = shared_ctx.m_weight_registry[const_src_id_from_blob][const_id_from_blob].m_type;
         auto c = std::make_shared<Constant>(c_type, shape_from_blob, constant_buffer);
