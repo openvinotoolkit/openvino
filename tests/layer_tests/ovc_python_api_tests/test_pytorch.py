@@ -1303,7 +1303,7 @@ class ConvertRaises(unittest.TestCase):
         pytorch_model, _, _ = create_pytorch_nn_module_case1('')
 
         # check that it accepts specified names as is, without parsing into 2 different inputs
-        with self.assertRaisesRegex(Exception, 'Input for tensor name \'input1\[1, 10\]\' is not found.'):
+        with self.assertRaisesRegex(Exception, r"Input for tensor name 'input1\[1, 10\]' is not found."):
             convert_model(pytorch_model, input=[
                           'input1[1, 10]', 'input2[2, 100]'], dynamo=False)
 
@@ -1322,7 +1322,7 @@ class ConvertRaises(unittest.TestCase):
             convert_model(pt_model, input=(inp_shapes, np.float32), extension=[
                 ConversionExtension("aten::relu", relu_bad)])
 
-    def test_failed_extension(self):
+    def test_cannot_recognize_input_model(self):
         import tempfile
         import os
         from openvino.tools.ovc import convert_model
