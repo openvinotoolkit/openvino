@@ -4,10 +4,11 @@
   "signature_hash": "6045e62488e3bf4e",
   "title": "TensorFlow Hub cache rename denied during Windows NPU model loading",
   "category": "Infrastructure",
-  "count": 6,
+  "count": 7,
   "first_seen": "2026-12-01T21:27:35Z",
-  "last_seen": "2026-12-11T02:11:59Z",
+  "last_seen": "2026-12-12T03:21:28Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/48914747173",
     "https://github.com/openvinotoolkit/openvino/actions/runs/48679465233",
     "https://github.com/openvinotoolkit/openvino/actions/runs/48485850279",
     "https://github.com/openvinotoolkit/openvino/actions/runs/47957339753",
@@ -16,6 +17,7 @@
     "https://github.com/openvinotoolkit/openvino/actions/runs/46734932069"
   ],
   "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/41033",
     "https://github.com/openvinotoolkit/openvino/pull/40987",
     "https://github.com/openvinotoolkit/openvino/pull/39624",
     "https://github.com/openvinotoolkit/openvino/pull/38530",
@@ -23,8 +25,7 @@
     "https://github.com/openvinotoolkit/openvino/pull/40519"
   ],
   "recent_timestamps": [
-    "2026-12-11T02:11:59Z",
-    "2026-12-10T08:18:04Z"
+    "2026-12-12T03:21:28Z"
   ],
   "rerun_search_string": "UnknownError: Failed to rename"
 }

@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-12-03-21-28-803-48914747173",
+  "timestamp": "2026-12-12T03:21:28Z",
+  "run_id": "48914747173",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48914747173",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "41033",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41033",
+  "author": "michalzx",
+  "category": "Infrastructure",
+  "title": "TensorFlow Hub cache rename denied during Windows NPU model loading",
+  "signature": "unknownerror failed to rename tfhub_modules temp directory to final path access is denied on windows runner|Infrastructure",
+  "signature_hash": "6045e62488e3bf4e",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "NPU Models Tests / 5010",
+      "conclusion": "failure",
+      "symptom": "TF Hub model load fails with UnknownError: Failed to rename tfhub_modules tmp dir (Access is denied); 1 failed, 7 passed, 7 skipped"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Check status of all jobs exits 1 because the NPU Models Tests job failed"
+    }
+  ],
+  "key_errors": [
+    "E           UnknownError: Failed to rename: C:\\Users\\ContainerAdministrator\\AppData\\Local\\Temp\\tfhub_modules\\9aa4c73dc04730d1120583891237b62ce8edb57f.3cc544dde49d4f4eb5a55bc287cbc285.tmp to: C:\\Users\\ContainerAdministrator\\AppData\\Local\\Temp\\tfhub_modules\\9aa4c73dc04730d1120583891237b62ce8edb57f : Access is denied.",
+    "E           ; Input/output error",
+    "tensorflow_hub/resolver.py, line 433, in atomic_download: tf.compat.v1.gfile.Rename(tmp_dir, module_dir)",
+    "= 1 failed, 7 passed, 7 skipped, 937 deselected, 1 xfailed, 2 warnings in 151.51s (0:02:31) ="
+  ],
+  "root_cause": "The NPU test test_convert_model_precommit[NPU-imagenet/mobilenet_v2_100_224/feature_vector] calls hub.load, and tensorflow_hub's atomic_download renames a downloaded tmp directory into %TEMP%\\tfhub_modules. The rename fails with Access is denied, which surfaces as UnknownError / Input/output error. This is a Windows file-access or locking problem on the shared temp cache of the self-hosted aks-win runner, not a model or code defect. The PR changes only docs/sphinx_setup and docs/articles_en files, so it cannot cause this failure. The same signature is now recorded 7 times in total (including this run) since 2026-12-01 across unrelated PRs.",
+  "reproduction_steps": "N/A (requires the Windows aks-win NPU runner and the shared %TEMP%\\tfhub_modules cache; not reproducible outside CI).",
+  "recommended_actions": [
+    "Rerun the failed jobs (automatic remediation requested for this run).",
+    "Give TF Hub tests an isolated per-job cache directory (for example, a unique TFHUB_CACHE_DIR), or retry hub.load on UnknownError during the rename step.",
+    "Check antivirus and indexer exclusions for %TEMP%\\tfhub_modules on the aks-win NPU runners.",
+    "Review open PR #40839, which proposes adding 'UnknownError: Failed to rename' to the rerun pattern list."
+  ],
+  "prevention_strategies": "Isolate the TF Hub cache per test process or job so concurrent downloads and renames do not collide. Add a bounded retry around the model download and rename on Windows. Keep the rerun pattern for this transient signature under human review.",
+  "historical_context": "Pattern 6045e62488e3bf4e (first seen 2026-12-01T21:27:35Z) recurred on runs 46734932069, 47790631306, 47940480721, 47957339753, 48485850279, 48679465233, and now 48914747173. Affected PRs include #38530, #39624, #40519, #40663, #40987. Earlier occurrences were recorded as Infrastructure; their rerun outcomes were not re-verified in this run."
+}
