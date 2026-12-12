@@ -133,13 +133,18 @@ GroupQueryAttentionDecomposition::KVCacheOutputs GroupQueryAttentionDecompositio
     KVCacheOutputs outputs;
     const bool sliding_window = node->get_sliding_window_cache();
     const int64_t local_window_size = node->get_local_window_size();
-    std::optional<ov::Output<ov::Node>> cur_seq_len;
-    if (query_seqlens) {
-        cur_seq_len = node->input_value(static_cast<size_t>(ov::op::internal::GroupQueryAttentionInputs::QUERY_SEQLENS));
-    }
     const auto make_stateless_kv = [&](const ov::Output<ov::Node>& past, const ov::Output<ov::Node>& current, int64_t concat_axis) {
         if (query_seqlens) {
-            return register_new_node<op::StatelessKV>(past, current, seqlens_1d, *cur_seq_len, concat_axis, true, local_window_size, sliding_window);
+            using GQAInputs = ov::op::internal::GroupQueryAttentionInputs;
+            return register_new_node<op::StatelessKV>(past,
+                                                      current,
+                                                      seqlens_1d,
+                                                      node->input_value(static_cast<size_t>(GQAInputs::QUERY_SEQLENS)),
+                                                      node->input_value(static_cast<size_t>(GQAInputs::TOTAL_SEQUENCE_LENGTH)),
+                                                      concat_axis,
+                                                      true,
+                                                      local_window_size,
+                                                      sliding_window);
         }
         return register_new_node<op::StatelessKV>(past, current, seqlens_1d, concat_axis, true, local_window_size, sliding_window);
     };
@@ -225,19 +230,15 @@ GroupQueryAttentionDecomposition::KVCacheOutputs GroupQueryAttentionDecompositio
 
     outputs.present_key = key_cache->output(0);
     outputs.present_value = value_cache->output(0);
-    if (need_qk_output) {
-        outputs.sdpa_key = key_cache->output(0);
-        outputs.sdpa_value = value_cache->output(0);
-    } else {
-        outputs.sdpa_key = key_cache->output(1);
-        outputs.sdpa_value = value_cache->output(1);
-    }
+    // qk_output also uses output1 since common logic already pads to total_seq_len
+    outputs.sdpa_key = key_cache->output(1);
+    outputs.sdpa_value = value_cache->output(1);
 
     const auto zero = register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{1}, {0}));
     if (sliding_window) {
         OPENVINO_ASSERT(!need_qk_output, "[GPU] SWA does not support qk output");
     }
-    if (local_window_size > 0 && !need_qk_output) {
+    if (local_window_size > 0) {
         // Must match StatelessKV's sdpa_front = max(0, P - window + 1).
         const auto zero_scalar = register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{}, {0}));
         const auto window_minus_one = register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{}, {local_window_size - 1}));
