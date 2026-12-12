@@ -23,14 +23,14 @@
 #include "openvino/runtime/properties.hpp"
 #include "openvino/runtime/system_conf.hpp"
 
-#if (defined(OPENVINO_ARCH_ARM64) && defined(__linux__))
+#if defined(OPENVINO_ARCH_X86) || defined(OPENVINO_ARCH_X86_64)
+#    include <oneapi/dnnl/dnnl.hpp>
+#endif
+
+#if defined(OPENVINO_ARCH_ARM64) && defined(__linux__)
 #    include "cpu/aarch64/cpu_isa_traits.hpp"
 #else
-#    if !defined(OPENVINO_ARCH_RISCV64)
-#        include <oneapi/dnnl/dnnl.hpp>
-
-#        include "onednn/dnnl.h"
-#    endif
+#    include "onednn/dnnl.h"
 #    include "openvino/runtime/performance_heuristics.hpp"
 #endif
 #include "cpu_map_scheduling.hpp"
@@ -1137,6 +1137,27 @@ static void configure_arm64_linux_threads(Config& config,
 }
 #endif
 
+#if defined(OPENVINO_ARCH_ARM64) && defined(_WIN32)
+void configure_arm64_win_threads(Config& config,
+                                 const std::vector<std::vector<int>>& proc_type_table,
+                                 bool int8_intensive,
+                                 bool is_LLM) {
+    using namespace ThreadPreferenceConstants;
+    config.modelPreferThreadsThroughput = ARM64_THREADS_DEFAULT;
+
+    const int main_cores = proc_type_table[0][MAIN_CORE_PROC];
+    const int efficient_cores = proc_type_table[0][EFFICIENT_CORE_PROC];
+
+    bool use_all_cores = should_use_all_cores_for_latency(main_cores, efficient_cores, int8_intensive);
+
+    if (use_all_cores && (!is_LLM || should_use_ecores_for_llm(efficient_cores, main_cores))) {
+        config.modelPreferThreadsLatency = main_cores + efficient_cores;
+    } else {
+        config.modelPreferThreadsLatency = main_cores;
+    }
+}
+#endif
+
 #if defined(OPENVINO_ARCH_ARM) && defined(__linux__)
 void configure_arm_linux_threads(Config& config,
                                  const std::vector<std::vector<int>>& proc_type_table,
@@ -1318,6 +1339,9 @@ int get_model_prefer_threads(const int num_streams,
 #if defined(OPENVINO_ARCH_ARM64) && defined(__linux__)
         configure_arm64_linux_threads(config, proc_type_table, int8_intensive, is_LLM);
         (void)isaSpecificThreshold;
+#elif defined(OPENVINO_ARCH_ARM64) && defined(_WIN32)
+        configure_arm64_win_threads(config, proc_type_table, int8_intensive, is_LLM);
+        (void)isaSpecificThreshold;
 #else
 
         if (isaSpecificThreshold == -1) {
@@ -1329,13 +1353,7 @@ int get_model_prefer_threads(const int num_streams,
         }
 
         const float memThresholdAssumeLimitedForISA = ov::MemBandwidthPressure::LIMITED / isaSpecificThreshold;
-#    if defined(OPENVINO_ARCH_RISCV64)
-        // oneDNN C++ API (dnnl::utils::get_cache_size) is not available on RISC-V;
-        // use a fallback value for L2 cache size.
-        const float L2_cache_size = 1.0F;
-#    else
         const auto L2_cache_size = static_cast<float>(dnnl::utils::get_cache_size(2 /*level*/, true /*per core */));
-#    endif
         ov::MemBandwidthPressure networkToleranceForLowCache =
             ov::mem_bandwidth_pressure_tolerance(model,
                                                  L2_cache_size,
