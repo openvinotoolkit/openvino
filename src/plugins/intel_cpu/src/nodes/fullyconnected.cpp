@@ -654,7 +654,28 @@ void FullyConnected::initSupportedPrimitiveDescriptors() {
     attrs.dynamicQuantizationGroupSize = context->getConfig().fcDynamicQuantizationGroupSize;
     attrs.modelType = context->getConfig().modelType;
 
-    attrs.dqScales = getDQScales();
+    needUpdateTensorParalelConfig();
+
+    const auto& dqScales = getDQScales();
+    if (tp_cfg.enable_tensor_parallel && dqScales.size() > 1U) {
+        const auto totalChannels = dqScales.size();
+        const auto wSize = static_cast<size_t>(tp_cfg.w_size);
+        const auto wRank = static_cast<size_t>(tp_cfg.w_rank);
+        CPU_NODE_ASSERT(totalChannels >= wSize && wRank < wSize,
+                        "Invalid tensor parallel dqScales partition: channels=",
+                        totalChannels,
+                        ", w_rank=",
+                        wRank,
+                        ", w_size=",
+                        wSize);
+        const size_t chunkSize = totalChannels / wSize;
+        const size_t start = wRank * chunkSize;
+        const size_t count = (wRank + 1U == wSize) ? (totalChannels - start) : chunkSize;
+        attrs.dqScales.assign(dqScales.begin() + static_cast<std::ptrdiff_t>(start),
+                              dqScales.begin() + static_cast<std::ptrdiff_t>(start + count));
+    } else {
+        attrs.dqScales = dqScales;
+    }
     attrs.postOps = getPostOps(fusedWith);
 
     const auto& srcTypes = getOriginalInputPrecisions();
@@ -738,8 +759,8 @@ void FullyConnected::needSplitMemoryForTensorParallel() {
         }
         memory[ARG_BIAS] = tp_cfg.cached_splited_bias;
         // dst
-        memory[ARG_DST] = getDstMemoryAtPort(0);
         tp_cfg.cached_dst = split_horizontal(context->getEngine(), dst, -1, tp_cfg.w_rank, tp_cfg.w_size, false);
+        memory[ARG_DST] = tp_cfg.cached_dst;
 
         if (auto it = memory.find(ARG_DST | ARG_ATTR_SCALES); it != memory.end()) {
             it->second = split_horizontal(context->getEngine(), it->second, 0, tp_cfg.w_rank, tp_cfg.w_size);
@@ -780,7 +801,7 @@ void FullyConnected::needUpdateTensorParalelConfig() {
     // 1. weight shape is dynamic
     // 2. last dim can be splited.
     if (tp_cfg.enable_tensor_parallel) {
-        const auto& shape = getSrcMemoryAtPort(WEIGHTS)->getShape();
+        const auto& shape = getInputShapeAtPort(WEIGHTS);
         if (shape.isDynamic() || shape.getDims()[0] < static_cast<size_t>(tp_cfg.w_size)) {
             tp_cfg.enable_tensor_parallel = false;
             return;
