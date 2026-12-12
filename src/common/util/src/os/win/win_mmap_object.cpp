@@ -80,12 +80,11 @@ public:
     constexpr HANDLE get() const noexcept {
         return m_handle;
     }
-
-    constexpr bool valid() const {
+    bool valid() const {
         return valid(m_handle);
     }
 
-    static constexpr bool valid(HANDLE h) {
+    static bool valid(HANDLE h) {
         return h != INVALID_HANDLE_VALUE && h != nullptr;
     }
 };
