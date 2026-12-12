@@ -38,6 +38,7 @@ set(OV_NPU_PROTOPIPE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/src/simulation/layers_data.hpp
     ${CMAKE_CURRENT_LIST_DIR}/src/simulation/layers_reader.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/simulation/layers_reader.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/simulation/mode_helpers.hpp
     ${CMAKE_CURRENT_LIST_DIR}/src/simulation/operations.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/simulation/operations.hpp
     ${CMAKE_CURRENT_LIST_DIR}/src/simulation/ov_layers_reader.cpp

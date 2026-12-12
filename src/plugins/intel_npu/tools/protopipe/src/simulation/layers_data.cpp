@@ -40,8 +40,8 @@ std::vector<cv::Mat> uploadLayerData(const std::filesystem::path& path, const st
         }
     }
     std::vector<cv::Mat> out_mats;
-    for (int i = 0; i < iter_files_map.size(); ++i) {
-        if (auto it = iter_files_map.find(i); it != iter_files_map.end()) {
+    for (size_t i = 0; i < iter_files_map.size(); ++i) {
+        if (auto it = iter_files_map.find(static_cast<int>(i)); it != iter_files_map.end()) {
             cv::Mat mat;
             utils::createNDMat(mat, layer.dims, layer.prec);
             utils::readFromBinFile(it->second.string(), mat);

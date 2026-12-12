@@ -596,7 +596,7 @@ Iteration <number>:
 - Clone OpenCV repo:
     ```
     git clone https://github.com/opencv/opencv
-    cd opencv && git checkout 252403bbf2
+    cd opencv && git checkout 0654a42e19
     ```
 - Build OpenCV G-API:
     ```

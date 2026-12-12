@@ -14,7 +14,7 @@ endif()
 
 find_package(OpenVINO REQUIRED COMPONENTS Runtime)
 find_package(Threads REQUIRED)
-find_package(OpenCV 4.9.0 REQUIRED COMPONENTS gapi)
+find_package(OpenCV 4.13.0 REQUIRED COMPONENTS gapi)
 
 find_package(yaml-cpp QUIET)
 find_package(gflags QUIET)
