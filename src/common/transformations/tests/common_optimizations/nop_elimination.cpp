@@ -1604,6 +1604,87 @@ TEST_F(TransformationTestsF, EliminateSliceBeforeGatherElements) {
     }
 }
 
+namespace {
+class SliceBeforeGatherElementsTest : public TransformationTestsF {
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        manager.register_pass<pass::EliminateSliceBeforeGatherElements>();
+    }
+
+    void build_model(const PartialShape& shape,
+                     int64_t stop,
+                     bool explicit_axis,
+                     const Output<Node>& indices,
+                     ParameterVector params) {
+        const auto constant = [](int64_t value) {
+            return v0::Constant::create(element::i64, Shape{1}, {value});
+        };
+        const auto data = std::make_shared<v0::Parameter>(element::f32, shape);
+        params.insert(params.begin(), data);
+        const auto start = constant(0);
+        const auto end = constant(stop);
+        const auto step = constant(1);
+        const auto slice = explicit_axis ? std::make_shared<op::v8::Slice>(data, start, end, step, constant(-1))
+                                         : std::make_shared<op::v8::Slice>(data, start, end, step);
+        const auto gather = std::make_shared<op::v6::GatherElements>(slice, indices, -1);
+        model = std::make_shared<Model>(OutputVector{gather}, params);
+    }
+
+    void build_expected_without_slice() {
+        model_ref = model->clone();
+        const auto gather = model_ref->get_results().front()->input_value(0).get_node_shared_ptr();
+        gather->input(0).replace_source_output(model_ref->get_parameters().front());
+    }
+
+    void build_with_runtime_indices(const PartialShape& shape, int64_t stop, bool explicit_axis = true) {
+        const auto indices = std::make_shared<v0::Parameter>(element::i64, Shape{1});
+        build_model(shape, stop, explicit_axis, indices, {indices});
+    }
+
+    void build_with_constant_index(int64_t stop, int64_t index) {
+        const auto indices = v0::Constant::create(element::i64, Shape{1}, {index});
+        build_model(Shape{5}, stop, false, indices, {});
+    }
+};
+}  // namespace
+
+TEST_F(SliceBeforeGatherElementsTest, ShortSliceWithNegativeIndexIsKept) {
+    build_with_constant_index(3, -1);
+}
+
+TEST_F(SliceBeforeGatherElementsTest, ShortSliceWithNonnegativeIndexIsRemoved) {
+    build_with_constant_index(3, 1);
+    build_expected_without_slice();
+}
+
+TEST_F(SliceBeforeGatherElementsTest, FullStaticSliceWithNegativeIndexIsRemoved) {
+    build_with_constant_index(5, -1);
+    build_expected_without_slice();
+}
+
+TEST_F(SliceBeforeGatherElementsTest, UnboundedSliceWithRuntimeIndicesIsKept) {
+    build_with_runtime_indices(PartialShape{-1}, 3);
+}
+
+TEST_F(SliceBeforeGatherElementsTest, BoundedSliceCoveringRuntimeExtentIsRemoved) {
+    build_with_runtime_indices(PartialShape{Dimension(2, 5)}, 5);
+    build_expected_without_slice();
+}
+
+TEST_F(SliceBeforeGatherElementsTest, ImplicitAxisSliceCoveringRuntimeExtentIsRemoved) {
+    build_with_runtime_indices(PartialShape{Dimension(2, 5)}, 6, false);
+    build_expected_without_slice();
+}
+
+TEST_F(SliceBeforeGatherElementsTest, BoundedSliceThatMayShrinkIsKept) {
+    build_with_runtime_indices(PartialShape{Dimension(2, 5)}, 4);
+}
+
+TEST_F(SliceBeforeGatherElementsTest, BoundedSliceWithNegativeStopIsKept) {
+    build_with_runtime_indices(PartialShape{Dimension(2, 5)}, -1);
+}
+
 TEST_F(TransformationTestsF, EliminateConcatStridedSlice) {
     {
         int64_t axis = 2;
