@@ -8,6 +8,7 @@
 
 #include "common_test_utils/node_builders/activation.hpp"
 #include "common_test_utils/node_builders/group_convolution.hpp"
+#include "internal_properties.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
@@ -52,6 +53,7 @@ struct QuantizationParams {
     element::Type expectedPrecision;                  // convolution expected precision
     bool perChannelWeightsScale;                      // use per-channel scale on weights
     double absoluteThreshold = 1e-2f;
+    bool int8Executor = true;  // ConvAndFQInt8Executor expects the int8 ACL convolution
 };
 
 typedef std::tuple<InputShape,          // input shape
@@ -108,7 +110,7 @@ protected:
             weightsShape = ov::Shape{4, 3, 2, 2, 2};
             break;
         }
-        const auto weights = utils::make_constant(element::i8, weightsShape);
+        const auto weights = utils::make_constant(weightsPrecision(), weightsShape);
         ov::Shape scaleShape(weightsShape.size(), 1);
         std::vector<float> scaleValues{0.625F};
         if (quantizationParams.perChannelWeightsScale) {
@@ -124,7 +126,19 @@ protected:
             biasShape[1] = numOutChannels;
             bias = std::make_shared<op::v0::Convert>(utils::make_constant(element::f16, biasShape), element::f32);
         }
-        buildModel(weights, scales, bias, true);
+        buildModel(weights, scales, bias, withMatMul());
+    }
+
+    virtual Strides convolutionStrides(size_t spatialRank) const {
+        return Strides(spatialRank, 1);
+    }
+
+    virtual bool withMatMul() const {
+        return true;
+    }
+
+    virtual element::Type weightsPrecision() const {
+        return element::i8;
     }
 
     void buildModel(const std::shared_ptr<Node>& weights,
@@ -153,7 +167,7 @@ protected:
         const auto convert = std::make_shared<op::v0::Convert>(weights, element::f32);
         const auto multiply = std::make_shared<op::v1::Multiply>(convert, scales);
         const size_t spatialRank = static_cast<size_t>(inputDynamicShapes[0].rank().get_length()) - 2;
-        const Strides strides(spatialRank, 1);
+        const Strides strides = convolutionStrides(spatialRank);
         const CoordinateDiff pads(spatialRank, 0);
         const Strides dilations(spatialRank, 1);
         const auto padding = op::PadType::EXPLICIT;
@@ -287,7 +301,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQZeroPointRounding_CPU,
                          ConvAndFQZeroPointRounding::getTestCaseName);
 
 // conv1 has a signed (i8) input -> its unsigned output FQ is forced to i8, so conv2 gets an i8 zero point
-// i8 zero point is not fusable on ARM, so conv2 must fall back to fp16 instead of i8 with an unfused Subtract
+// the i8 zero point is fused into the int8 ACL convolution, so conv2 runs in i8 without an unfused Subtract
 class ConvAndFQChainedI8ZeroPoint : public ConvAndFQ {
 protected:
     void SetUp() override {
@@ -365,7 +379,7 @@ TEST_P(ConvAndFQChainedI8ZeroPoint, CompareWithRefs) {
 const QuantizationParams chainedI8ZeroPointParams{{{-1.45F}, {1.44F}, {-1.45F}, {1.44F}},
                                                   {{0.F}, {2.55F}, {0.F}, {2.55F}},
                                                   {},
-                                                  expectedFallbackPrecision,
+                                                  element::i8,
                                                   true};
 
 INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQChainedI8ZeroPoint_CPU,
@@ -384,19 +398,26 @@ std::vector<InputShape> inputShapes{{{}, {{4, 3, 2, 2}}}, {{-1, 3, -1, 2}, {{1, 
 std::vector<InputShape> inputShapes3D{{{}, {{4, 3, 2, 2, 2}}}};
 
 #if defined(OPENVINO_ARCH_ARM64)
+// Only CPUs with i8mm prefer i8 activations and keep a convolution with an activation zero point and an activation
+// such as Swish after it in int8. Other CPUs keep the FP16 path.
+const bool int8ConvWithActivationZeroPoint = ov::with_cpu_arm_i8mm();
 const element::Type expectedConvPrecBySignedFQRange = element::i8;
 const element::Type expectedConvPrecByUnsignedFQRange = element::u8;
 const element::Type expectedConvPrecZeroPointNoBias = element::i8;
-const element::Type expectedConvPrecPerTensorZeroPointWithBias = element::u8;
+const element::Type expectedConvPrecPerTensorZeroPointWithBias =
+    int8ConvWithActivationZeroPoint ? element::i8 : element::u8;
 const element::Type expectedConvPrecPerChannelZeroPointWithBias = expectedFallbackPrecision;
 const element::Type expected3DConvPrecPerTensorZeroPointWithBias = expectedFallbackPrecision;
+const element::Type expectedConvPrecZeroPointWithSwish = element::i8;
 #else
+const bool int8ConvWithActivationZeroPoint = false;
 const element::Type expectedConvPrecBySignedFQRange = element::f32;
 const element::Type expectedConvPrecByUnsignedFQRange = element::f32;
 const element::Type expectedConvPrecZeroPointNoBias = element::f32;
 const element::Type expectedConvPrecPerTensorZeroPointWithBias = element::f32;
 const element::Type expectedConvPrecPerChannelZeroPointWithBias = element::f32;
 const element::Type expected3DConvPrecPerTensorZeroPointWithBias = element::f32;
+const element::Type expectedConvPrecZeroPointWithSwish = element::f32;
 #endif
 
 const std::vector<std::vector<float>> signedIntervals{{-1.28f}, {1.27f}, {-1.28f}, {1.27f}};
@@ -498,7 +519,7 @@ std::vector<QuantizationParams> asymmetricZeroPoint3DNoBiasParams{
 std::vector<QuantizationParams> withSwishDynamicQuantizationParams{
     {signedIntervals, signedIntervals, {}, expectedConvPrecBySignedFQRange, false},  // i8 -> i8, per-tensor
     {unsignedIntervals, unsignedIntervals, {}, element::f32, false},  // u8 -> u8, per-tensor (fallbacks to f32)
-    {signedIntervals, signedIntervals, {}, element::f32, true},       // i8 -> f32, per-channel (fallbacks to f32)
+    {signedIntervals, signedIntervals, {}, expectedConvPrecBySignedFQRange, true},  // i8 -> i8, per-channel
 };
 
 INSTANTIATE_TEST_SUITE_P(
@@ -571,6 +592,178 @@ INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQ_withSwish_CPU_Dynamic,
                                             ::testing::Values(ConvType::Regular),
                                             ::testing::Values(ov::test::utils::DEVICE_CPU)),
                          ConvAndFQ::getTestCaseName);
+
+// The activations need a zero point and a Swish follows the Convolution, so the i8 zero point is fused
+// into the int8 ACL convolution with float output
+std::vector<QuantizationParams> asymmetricZeroPointWithSwishParams{
+    {asymmetricIntervals,
+     signedIntervals,
+     {},
+     expectedConvPrecZeroPointWithSwish,
+     false,
+     1e-2,
+     int8ConvWithActivationZeroPoint},  // per-tensor scale
+    {asymmetricIntervals,
+     signedIntervals,
+     {},
+     expectedConvPrecZeroPointWithSwish,
+     true,
+     1e-2,
+     int8ConvWithActivationZeroPoint},  // per-channel scale
+};
+
+// The runtime precision of the Convolution is i8 even when it runs in a float implementation,
+// so these tests also check that the int8 ACL convolution executor is used
+class ConvAndFQInt8Executor : public ConvAndFQ {
+protected:
+    void checkInt8Executor() {
+#if defined(OPENVINO_ARCH_ARM64)
+        const auto convolutions = GetNodesWithTypes(compiledModel.get_runtime_model(), {"Convolution"});
+        ASSERT_EQ(convolutions.size(), 1u);
+        const auto implType = convolutions.front()->get_rt_info().at(exec_model_info::IMPL_TYPE).as<std::string>();
+        if (std::get<QuantizationParams>(GetParam()).int8Executor) {
+            EXPECT_EQ(implType, "acl_i8");
+        } else {
+            EXPECT_NE(implType, "acl_i8");
+        }
+#endif
+    }
+};
+
+TEST_P(ConvAndFQInt8Executor, CompareWithRefs) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    runAndCheckConvolution();
+    checkInt8Executor();
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQ_asymmetricZeroPointWithSwish_CPU,
+                         ConvAndFQInt8Executor,
+                         ::testing::Combine(::testing::ValuesIn(inputShapes),
+                                            ::testing::Values(element::f32),
+                                            ::testing::ValuesIn(asymmetricZeroPointWithSwishParams),
+                                            ::testing::Values(true),  // withBias
+                                            ::testing::Values(true),  // withSwish
+                                            ::testing::Values(ConvType::Regular),
+                                            ::testing::Values(ov::test::utils::DEVICE_CPU)),
+                         ConvAndFQInt8Executor::getTestCaseName);
+
+// OpenVINO keeps the strides in H, W order and ACL takes the width stride first,
+// so unequal strides check that the int8 ACL convolution gets them in the right order
+class ConvAndFQUnequalStrides : public ConvAndFQInt8Executor {
+protected:
+    Strides convolutionStrides(size_t /*spatialRank*/) const override {
+        return Strides{1, 2};
+    }
+    bool withMatMul() const override {
+        return false;
+    }
+};
+
+TEST_P(ConvAndFQUnequalStrides, CompareWithRefs) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    runAndCheckConvolution();
+    checkInt8Executor();
+}
+
+// a wide output range keeps the outputs from saturating, so a wrong stride changes them
+const std::vector<std::vector<float>> wideSignedIntervals{{-12.8f}, {12.7f}, {-12.8f}, {12.7f}};
+std::vector<QuantizationParams> unequalStridesParams{
+    {signedIntervals, wideSignedIntervals, {}, expectedConvPrecBySignedFQRange, false, 0.1},  // i8 -> i8
+    {asymmetricIntervals,
+     wideSignedIntervals,
+     {},
+     expectedConvPrecZeroPointWithSwish,
+     false,
+     0.1,
+     int8ConvWithActivationZeroPoint},  // zp, i8 -> f32
+};
+
+INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQ_unequalStrides_CPU,
+                         ConvAndFQUnequalStrides,
+                         ::testing::Combine(::testing::Values(InputShape{{}, {{1, 3, 7, 7}}}),
+                                            ::testing::Values(element::f32),
+                                            ::testing::ValuesIn(unequalStridesParams),
+                                            ::testing::Values(true),  // withBias
+                                            ::testing::Values(true),  // withSwish
+                                            ::testing::Values(ConvType::Regular),
+                                            ::testing::Values(ov::test::utils::DEVICE_CPU)),
+                         ConvAndFQUnequalStrides::getTestCaseName);
+
+// The int8 ACL convolution takes only i8 weights with i8 activations, and the other convolution executors do not
+// apply an activation zero point, so with u8 weights the zero point of i8 activations must stay a separate Subtract
+class ConvAndFQU8Weights : public ConvAndFQ {
+protected:
+    element::Type weightsPrecision() const override {
+        return element::u8;
+    }
+};
+
+TEST_P(ConvAndFQU8Weights, CompareWithRefs) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    runAndCheckConvolution();
+}
+
+std::vector<QuantizationParams> u8WeightsZeroPointParams{
+    {asymmetricIntervals, signedIntervals, {}, element::f32, false},  // per-tensor scale
+    {asymmetricIntervals, signedIntervals, {}, element::f32, true},   // per-channel scale
+};
+
+INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQ_u8WeightsZeroPoint_CPU,
+                         ConvAndFQU8Weights,
+                         ::testing::Combine(::testing::ValuesIn(inputShapes),
+                                            ::testing::Values(element::f32),
+                                            ::testing::ValuesIn(u8WeightsZeroPointParams),
+                                            ::testing::Values(true),         // withBias
+                                            ::testing::Values(false, true),  // withSwish
+                                            ::testing::Values(ConvType::Regular),
+                                            ::testing::Values(ov::test::utils::DEVICE_CPU)),
+                         ConvAndFQU8Weights::getTestCaseName);
+
+// Without Snippets the dequantization scales are fused into the Convolution. With per-channel scales the int8 ACL
+// convolution with float output applies the scales, the bias and the Swish after ACL.
+class ConvAndFQWithoutSnippets : public ConvAndFQInt8Executor {
+protected:
+    void SetUp() override {
+        ConvAndFQInt8Executor::SetUp();
+        configuration.insert(ov::intel_cpu::snippets_mode(ov::intel_cpu::SnippetsMode::DISABLE));
+    }
+};
+
+TEST_P(ConvAndFQWithoutSnippets, CompareWithRefs) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    runAndCheckConvolution();
+    checkInt8Executor();
+}
+
+std::vector<QuantizationParams> withSwishWithoutSnippetsParams{
+    {signedIntervals, signedIntervals, {}, expectedConvPrecBySignedFQRange, false},  // per-tensor scale
+    {signedIntervals, signedIntervals, {}, expectedConvPrecBySignedFQRange, true},   // per-channel scale
+    {asymmetricIntervals,
+     signedIntervals,
+     {},
+     expectedConvPrecZeroPointWithSwish,
+     false,
+     1e-2,
+     int8ConvWithActivationZeroPoint},  // zp, per-tensor scale
+    {asymmetricIntervals,
+     signedIntervals,
+     {},
+     expectedConvPrecZeroPointWithSwish,
+     true,
+     1e-2,
+     int8ConvWithActivationZeroPoint},  // zp, per-channel scale
+};
+
+INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQ_withSwish_WithoutSnippets_CPU,
+                         ConvAndFQWithoutSnippets,
+                         ::testing::Combine(::testing::ValuesIn(inputShapes),
+                                            ::testing::Values(element::f32),
+                                            ::testing::ValuesIn(withSwishWithoutSnippetsParams),
+                                            ::testing::Values(true),  // withBias
+                                            ::testing::Values(true),  // withSwish
+                                            ::testing::Values(ConvType::Regular),
+                                            ::testing::Values(ov::test::utils::DEVICE_CPU)),
+                         ConvAndFQWithoutSnippets::getTestCaseName);
 }  // namespace
 }  // namespace test
 }  // namespace ov

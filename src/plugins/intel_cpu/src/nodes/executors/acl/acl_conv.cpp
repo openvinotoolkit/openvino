@@ -8,6 +8,7 @@
 #include <arm_compute/core/Error.h>
 #include <arm_compute/core/QuantizationInfo.h>
 #include <arm_compute/core/Types.h>
+#include <arm_compute/runtime/NEON/functions/NEActivationLayer.h>
 #include <arm_compute/runtime/NEON/functions/NEConvolutionLayer.h>
 
 #include <algorithm>
@@ -28,6 +29,7 @@
 #include "nodes/executors/executor.hpp"
 #include "nodes/executors/memory_arguments.hpp"
 #include "openvino/core/except.hpp"
+#include "openvino/core/parallel.hpp"
 #include "openvino/core/type/element_type.hpp"
 #include "post_ops.hpp"
 #include "utils/general_utils.h"
@@ -59,8 +61,9 @@ ACLConvolutionExecutor::ACLConvolutionExecutor(const ConvAttrs& attrs,
     auto paddingRight = (attrs.paddingR.size() >= 2U) ? attrs.paddingR[1] : attrs.paddingR[0];
     auto paddingTop = (attrs.paddingL.size() >= 2U) ? attrs.paddingL[0] : 0;
     auto paddingBottom = (attrs.paddingR.size() >= 2U) ? attrs.paddingR[0] : 0;
-    padStrideInfo = arm_compute::PadStrideInfo(attrs.stride[0],
-                                               attrs.stride[1],
+    // OpenVINO keeps the strides in H, W order, ACL takes the X (width) stride first
+    padStrideInfo = arm_compute::PadStrideInfo(attrs.stride[1],
+                                               attrs.stride[0],
                                                paddingLeft,
                                                paddingRight,
                                                paddingTop,
@@ -107,6 +110,16 @@ ACLConvolutionExecutor::ACLConvolutionExecutor(const ConvAttrs& attrs,
             OPENVINO_THROW("ACLConvolutionExecutor: the executor supports FakeQuantize and Activation post ops only");
         }
     }
+
+    applyScalesAfterAcl = srcMemPtr->getPrecision() == ov::element::i8 &&
+                          dstMemPtr->getPrecision() == ov::element::f32 && weightScale.size() > 1;
+    if (applyScalesAfterAcl) {
+        OPENVINO_ASSERT(weightScale.size() == static_cast<size_t>(oc),
+                        "ACLConvolutionExecutor: unexpected number of weights scales: ",
+                        weightScale.size());
+        postActivationInfo = activationLayerInfo;
+        activationLayerInfo = arm_compute::ActivationLayerInfo();
+    }
 }
 
 bool ACLConvolutionExecutor::supports(const ConvConfig& config) {
@@ -137,7 +150,6 @@ bool ACLConvolutionExecutor::supports(const ConvConfig& config) {
                                      dstDesc->getPrecision() == ov::element::f32;
 
     VERIFY(isQuantizedU8 || isQuantizedI8 || isQuantizedI8DstF32, UNSUPPORTED_BY_EXECUTOR);
-    VERIFY(!isQuantizedI8DstF32 || config.attrs.dqScales.size() <= 1, UNSUPPORTED_PER_CHANNEL_QUANTIZATION);
     if (config.attrs.withBias) {
         const auto biasPrecision = config.descs.at(ARG_BIAS)->getPrecision();
         if (isQuantizedI8DstF32) {
@@ -159,8 +171,9 @@ arm_compute::Status ACLConvolutionExecutor::validateTensorsInfo(const ACLInfos& 
     // - destination: scale is formed based on requantization FakeQuantize parameters: scale = 1.0 / input scale
     //                shift = input shift. Skipped for f32 dst (dequantize-to-float path).
     aclMemoryInfos[ACLArgs::ACL_SRC_0]->set_quantization_info(arm_compute::QuantizationInfo(1.0F, srcZeroPoint));
-    aclMemoryInfos[ACLArgs::ACL_WEI]->set_quantization_info(
-        weightScale.empty() ? arm_compute::QuantizationInfo(1.0F) : arm_compute::QuantizationInfo(weightScale));
+    aclMemoryInfos[ACLArgs::ACL_WEI]->set_quantization_info(weightScale.empty() || applyScalesAfterAcl
+                                                                ? arm_compute::QuantizationInfo(1.0F)
+                                                                : arm_compute::QuantizationInfo(weightScale));
     if (aclMemoryInfos[ACLArgs::ACL_DST]->data_type() != arm_compute::DataType::F32) {
         const auto dstPrecision = aclMemoryInfos[ACLArgs::ACL_DST]->data_type() == arm_compute::DataType::QASYMM8_SIGNED
                                       ? ov::element::i8
@@ -169,16 +182,17 @@ arm_compute::Status ACLConvolutionExecutor::validateTensorsInfo(const ACLInfos& 
             getDstQuantizationInfo(fqInputScale, fqInputShift, dstPrecision));
     }
 
-    return arm_compute::NEConvolutionLayer::validate(aclMemoryInfos[ACLArgs::ACL_SRC_0].get(),
-                                                     aclMemoryInfos[ACLArgs::ACL_WEI].get(),
-                                                     aclMemoryInfos[ACLArgs::ACL_BIAS].get(),
-                                                     aclMemoryInfos[ACLArgs::ACL_DST].get(),
-                                                     padStrideInfo,
-                                                     weightsInfo,
-                                                     dilation,
-                                                     activationLayerInfo,
-                                                     false,  // enable fast math
-                                                     1);     // num_groups
+    return arm_compute::NEConvolutionLayer::validate(
+        aclMemoryInfos[ACLArgs::ACL_SRC_0].get(),
+        aclMemoryInfos[ACLArgs::ACL_WEI].get(),
+        applyScalesAfterAcl ? nullptr : aclMemoryInfos[ACLArgs::ACL_BIAS].get(),
+        aclMemoryInfos[ACLArgs::ACL_DST].get(),
+        padStrideInfo,
+        weightsInfo,
+        dilation,
+        activationLayerInfo,
+        false,  // enable fast math
+        1);     // num_groups
 }
 
 ACLFunction ACLConvolutionExecutor::configureFunction(const ACLTensors& aclMemoryTensors) {
@@ -186,7 +200,7 @@ ACLFunction ACLConvolutionExecutor::configureFunction(const ACLTensors& aclMemor
 
     neConv->configure(aclMemoryTensors[ACLArgs::ACL_SRC_0].get(),
                       aclMemoryTensors[ACLArgs::ACL_WEI].get(),
-                      aclMemoryTensors[ACLArgs::ACL_BIAS].get(),
+                      applyScalesAfterAcl ? nullptr : aclMemoryTensors[ACLArgs::ACL_BIAS].get(),
                       aclMemoryTensors[ACLArgs::ACL_DST].get(),
                       padStrideInfo,
                       weightsInfo,
@@ -195,6 +209,48 @@ ACLFunction ACLConvolutionExecutor::configureFunction(const ACLTensors& aclMemor
                       false,  // enable fast math
                       1);     // num_groups
     return neConv;
+}
+
+bool ACLConvolutionExecutor::update(const MemoryArgs& memory) {
+    if (!ACLCommonExecutor::update(memory)) {
+        return false;
+    }
+    postActivation.reset();
+    if (applyScalesAfterAcl && postActivationInfo.enabled()) {
+        dstTensor.allocator()->init(getTensorInfo(ACLArgs::ACL_DST));
+        postActivation = std::make_unique<arm_compute::NEActivationLayer>();
+        configureThreadSafe([&] {
+            // nullptr output means that the activation is computed in place
+            postActivation->configure(&dstTensor, nullptr, postActivationInfo);
+        });
+    }
+    return true;
+}
+
+void ACLConvolutionExecutor::execute(const MemoryArgs& memory) {
+    ACLCommonExecutor::execute(memory);
+    if (!applyScalesAfterAcl) {
+        return;
+    }
+
+    const auto& dst = memory.at(ARG_DST);
+    auto* dstData = dst->getDataAs<float>();
+    const auto& bias = memory.at(ARG_BIAS);
+    const auto* biasData = bias->getDesc().empty() ? nullptr : bias->getDataAs<const float>();
+    const size_t channels = weightScale.size();
+    // The output layout is nspc, so the channels are the innermost dimension
+    ov::parallel_for(dst->getShape().getElementsCount() / channels, [&](size_t row) {
+        float* out = dstData + row * channels;
+        for (size_t c = 0; c < channels; c++) {
+            out[c] = out[c] * weightScale[c] + (biasData != nullptr ? biasData[c] : 0.0F);
+        }
+    });
+
+    if (postActivation) {
+        dstTensor.allocator()->import_memory(dstData);
+        postActivation->run();
+        dstTensor.allocator()->free();
+    }
 }
 
 }  // namespace ov::intel_cpu
