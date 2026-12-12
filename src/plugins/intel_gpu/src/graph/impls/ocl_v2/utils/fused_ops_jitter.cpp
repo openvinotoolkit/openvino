@@ -866,13 +866,9 @@ JitConstants make_activation_jit_constants(const std::string& suffix,
         const JitTerm slope = convert_to_type("m"_jit, calc_dt);
         // Match the reference `x < 0 ? x * slope : x` so a NaN slope cannot
         // contaminate non-negative inputs through a NaN * 0 term.
-        // Select on the input to keep a NaN input propagating.
-        // A ternary is used for the NaN branch instead of select(): select()
-        // requires the condition to be a signed integer of the same width as
-        // the operands (short for half), while isnan() returns int, so f16
-        // kernels do not compile with select().
-        const JitTerm prelu_body = ternary(input.ge(zero), input, input * slope);
-        jit.add(make_jit_constant(macro_def, ternary(isnan(input), input, prelu_body)));
+        // A NaN input fails `x >= 0` and propagates through `x * slope`, so no
+        // isnan() check is needed, which would slow down kernels with this activation fused.
+        jit.add(make_jit_constant(macro_def, ternary(input.ge(zero), input, input * slope)));
         break;
     }
     case activation_func::elu: {

@@ -90,11 +90,6 @@ JitTerm ternary(const JitTerm& condition,
     JitTerm jit_term{"(" + condition.str() + " ? " + true_expr.str() + " : " + false_expr.str() + ")"};
     return jit_term;
 }
-JitTerm isnan(const JitTerm& arg) {
-    JitTerm jit_term{"(isnan(" + arg.str() + "))"};
-    return jit_term;
-}
-
 JitTerm exp(const JitTerm& arg) {
     JitTerm jit_term{"(exp(" + arg.str() + "))"};
     return jit_term;
@@ -1229,13 +1224,9 @@ JitConstants MakeActivationJitConstants(ActivationFunction activation_function,
             const JitTerm slope = disable_type_conversion ? "m"_jit : to_type("m"_jit);
             // Match the reference `x < 0 ? x * slope : x` so a NaN slope cannot
             // contaminate non-negative inputs through a NaN * 0 term.
-            // Select on the input to keep a NaN input propagating.
-            // A ternary is used for the NaN branch instead of select(): select()
-            // requires the condition to be a signed integer of the same width as
-            // the operands (short for half), while isnan() returns int, so f16
-            // kernels do not compile with select().
-            const JitTerm prelu_body = ternary(input.ge(zero), input, input * slope);
-            jitConstants.AddConstant(MakeJitConstant(macro_def, ternary(isnan(input), input, prelu_body).str()));
+            // A NaN input fails `x >= 0` and propagates through `x * slope`, so no
+            // isnan() check is needed, which would slow down kernels with this activation fused.
+            jitConstants.AddConstant(MakeJitConstant(macro_def, ternary(input.ge(zero), input, input * slope).str()));
             break;
         }
         case ActivationFunction::ELU: {
