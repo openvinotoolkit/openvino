@@ -74,7 +74,17 @@ inline size_t get_group_size(const cldnn::MOECompressed::Config& config, size_t 
     return config.group_size == std::numeric_limits<size_t>::max() ? k : config.group_size;
 }
 
-// Selects the gate activation MOE_GATE_ACT of moe_gate_activation.cl (SwiGLU by default)
+// The first GEMM that runs, as the offset from WEIGHT_0/SCALE_0/ZP_0 in GEMMs: the gate (0), or up (1) when the
+// activation has no gate (GEMM2_ACT, whose gate inputs are empty)
+inline size_t first_gemm(const cldnn::MOECompressed::Config& config) {
+    return ov::op::internal::MOE::is_gated(config.activation_type) ? 0 : 1;
+}
+
+inline size_t gemm_input(MOE3GemmInputIndex gemm0_input, size_t gemm) {
+    return static_cast<size_t>(gemm0_input) + 3 * gemm;
+}
+
+// Selects the activation of moe_gate_activation.cl: MOE_GATE_ACT (SwiGLU by default), or MOE_UP_ACT without a gate
 inline void add_gate_activation_jit(JitConstants& jit, ov::op::internal::MOE::Activation_type activation_type) {
     switch (activation_type) {
     case ov::op::internal::MOE::Activation_type::SWIGLU:
@@ -84,6 +94,9 @@ inline void add_gate_activation_jit(JitConstants& jit, ov::op::internal::MOE::Ac
         break;
     case ov::op::internal::MOE::Activation_type::GEGLU_ERF:
         jit.make("GATE_ACT_GELU_ERF", 1);
+        break;
+    case ov::op::internal::MOE::Activation_type::RELU_SQUARED:
+        jit.make("UP_ACT_RELU_SQUARED", 1);
         break;
     default:
         OPENVINO_THROW("MoE: unsupported gate activation ", static_cast<int>(activation_type));

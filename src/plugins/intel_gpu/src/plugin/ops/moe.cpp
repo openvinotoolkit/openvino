@@ -74,7 +74,7 @@ static void CreateMOECompressedOp(ProgramBuilder& p, const std::shared_ptr<ov::o
     for (const auto& input : inputs) {
         input_infos.push_back(cldnn::input_info(input));
     }
-    if (config.expert_type == ov::op::internal::MOE::Expert_type::GEMM3_SWIGLU) {
+    if (ov::op::internal::MOE::uses_gemm3_layout(config.expert_type)) {
         const size_t base_inputs = 12;
         const size_t shared_inputs = config.num_shared_expert > 0 ? 10 : 0;
         const size_t expected_inputs = base_inputs + shared_inputs;
