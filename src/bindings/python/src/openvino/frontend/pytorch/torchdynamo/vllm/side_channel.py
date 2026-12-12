@@ -515,6 +515,123 @@ def _gdn_layout(compiled: "CompiledModel") -> dict[str, dict[str, Any]]:
     return layout
 
 
+class _GdnOwnedState:
+    """GDN conv/recurrent state kept in OV-layout tables between steps (OV_GDN_OWN_STATE=1, the default).
+
+    vLLM's state cache packs each slot into a padded page in its own layout and dtype, so binding it directly isn't
+    possible, and copying it in and out costs ~1 MB per layer per step. Only OV runs the GDN layers, so the state
+    can live in dense tables, one row per vLLM state slot in use, which the kernel updates in place. vLLM's buffer
+    then goes unused; anything that reads it (mamba_cache_mode other than "none") keeps the copy path.
+
+    Rows are never freed by request: a slot vLLM hands to a new request arrives with no computed tokens (fresh), so
+    its row is zeroed before use. That keeps state correct under continuous batching and preemption without
+    tracking request lifetimes, with at most one row per state slot.
+    """
+
+    def __init__(self) -> None:
+        self.runner: Any = None
+        self.rows: dict[int, int] = {}  # vLLM state slot -> table row
+        self.tables: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}  # layer -> (conv, recurrent)
+        self.ov_tensors: dict[int, Any] = {}
+        self.cache_key: tuple[int, ...] = ()
+
+    def usable(self, ctx: Any, layers: "dict[str, dict[str, str]]") -> bool:
+        runner = self.runner
+        if os.environ.get("OV_GDN_OWN_STATE", "1") == "0" or runner is None:
+            return False
+        if getattr(getattr(runner, "cache_config", None), "mamba_cache_mode", "none") != "none":
+            return False
+        key = tuple(id(ctx.no_compile_layers[name].kv_cache[1]) for name in layers)
+        if key != self.cache_key:  # vLLM (re)allocated its caches: start over
+            self.reset()
+            self.cache_key = key
+        return True
+
+    def reset(self) -> None:
+        for store in (self.rows, self.tables, self.ov_tensors):
+            store.clear()
+
+    def assign(self, slots: "list[int]", fresh: "list[bool]") -> tuple["list[int]", "list[int]"]:
+        """Rows for this step's slots, and the rows to zero (new sequences, or slots reused by one)."""
+        rows, zero = [], []
+        for slot, is_fresh in zip(slots, fresh):
+            row = self.rows.get(slot)
+            if row is None:
+                row = self.rows[slot] = len(self.rows)
+                zero.append(row)
+            elif is_fresh:
+                zero.append(row)
+            rows.append(row)
+        return rows, zero
+
+    def table(self, layer: str, conv_shape: "tuple[int, int]", conv_dt: torch.dtype,
+              rec_shape: "tuple[int, int, int]", rec_dt: torch.dtype, need: int) -> tuple[torch.Tensor, torch.Tensor]:
+        entry = self.tables.get(layer)
+        if entry is None or entry[0].shape[0] < need:
+            cap = max(need, 2 * (entry[0].shape[0] if entry is not None else 1), 4)
+            conv = torch.zeros((cap, *conv_shape), dtype=conv_dt)
+            rec = torch.zeros((cap, *rec_shape), dtype=rec_dt)
+            if entry is not None:
+                conv[: entry[0].shape[0]] = entry[0]
+                rec[: entry[1].shape[0]] = entry[1]
+            entry = self.tables[layer] = (conv, rec)
+        return entry
+
+    def ov_tensor(self, tensor: torch.Tensor, ov_type: Any, ov: Any) -> Any:
+        ovt = self.ov_tensors.get(id(tensor))
+        if ovt is None or ovt[0] is not tensor:
+            ovt = self.ov_tensors[id(tensor)] = (tensor, _ov_tensor_over_torch(tensor, ov_type, ov))
+        return ovt[1]
+
+
+_gdn_state = _GdnOwnedState()
+
+
+def set_gdn_runner(runner: Any) -> None:
+    """The model runner, for its cache config; set at load."""
+    _gdn_state.runner = runner
+
+
+def _bind_gdn_owned(ctx: Any, layout: "dict[str, Any]", ov: Any, ov_to_torch: "dict[Any, torch.dtype]",
+                    num_seqs: int, qsl: torch.Tensor, idx: torch.Tensor,
+                    fresh: "torch.Tensor | None") -> dict[str, Any]:
+    """Bind the OV-owned state tables: no per-step copies, the kernel reads and writes each request's row."""
+    from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
+    types = layout["types"]
+    dim_first = is_conv_state_dim_first()
+    slots = idx.tolist()
+    rows, zero = _gdn_state.assign(slots, fresh.tolist() if fresh is not None else [False] * num_seqs)
+    need = max(rows) + 1 if rows else 1
+    result: dict[str, Any] = {}
+    zero_t = torch.tensor(zero, dtype=torch.long) if zero else None
+    for layer_name, fields in layout["layers"].items():
+        conv_name, rec_name = fields["gdn_conv_state"], fields["gdn_recurrent_state"]
+        conv_src, rec_src = ctx.no_compile_layers[layer_name].kv_cache[0], ctx.no_compile_layers[layer_name].kv_cache[1]
+        heads, v_dim, k_dim = rec_src.shape[1:]
+        # vLLM keeps K-1 conv inputs, OV a K-wide window; vLLM's [K-1, C] layout transposes when not dim-first.
+        channels, width = ((conv_src.shape[1], conv_src.shape[2] + 1) if dim_first
+                           else (conv_src.shape[2], conv_src.shape[1] + 1))
+        conv_t, rec_t = _gdn_state.table(layer_name, (channels, width), ov_to_torch[types[conv_name]],
+                                         (heads, v_dim, k_dim), ov_to_torch[types[rec_name]], need)
+        if zero_t is not None:
+            conv_t.index_fill_(0, zero_t, 0)
+            rec_t.index_fill_(0, zero_t, 0)
+        result[conv_name] = _gdn_state.ov_tensor(conv_t, types[conv_name], ov)
+        result[rec_name] = _gdn_state.ov_tensor(rec_t, types[rec_name], ov)
+    row_arr = np.asarray(rows, dtype=np.int32)
+    shared_vals = {
+        "gdn_subsequence_begins": qsl.to(torch.int32).contiguous().numpy(),
+        # Kernel reads block 0 and writes block 1: the request's row, updated in place.
+        "gdn_block_indices": np.repeat(row_arr, 2),
+        "gdn_block_indices_begins": np.arange(0, 2 * num_seqs + 1, 2, dtype=np.int32),
+        "gdn_processed_tokens": np.zeros(num_seqs, dtype=np.int32),
+        "gdn_cache_interval": np.zeros(num_seqs, dtype=np.int32),
+    }
+    for field, name in layout["shared"].items():
+        result[name] = shared_vals[field]
+    return result
+
+
 def _bind_gdn_side_channel(compiled: "CompiledModel") -> tuple[dict[str, Any], Callable[[], None] | None]:
     """Bind GDN state tables and metadata; returns (inputs, scatter_back or None)."""
     layout = _gdn_layout(compiled)
@@ -532,7 +649,9 @@ def _bind_gdn_side_channel(compiled: "CompiledModel") -> tuple[dict[str, Any], C
     writebacks = []
     num_seqs: int
     qsl: torch.Tensor
-    step_meta = idx = fresh = None
+    idx: torch.Tensor
+    step_meta = fresh = None
+    owned = _gdn_state.usable(ctx, layout["layers"])
     for layer_name, fields in layout["layers"].items():
         layer = ctx.no_compile_layers[layer_name]
         meta = ctx.attn_metadata[layer_name]
@@ -552,6 +671,10 @@ def _bind_gdn_side_channel(compiled: "CompiledModel") -> tuple[dict[str, Any], C
                 if not bool(fresh.any()):
                     fresh = None
             step_meta = meta
+            if owned:
+                continue  # all layers share the step's metadata; the owned path binds every layer at once
+        if owned:
+            continue
         conv_src, rec_src = layer.kv_cache[0], layer.kv_cache[1]
         # vLLM's kernels read the [slots, H, V, K]-shaped buffer as [slots, H, K, V].
         slots, heads, v_dim, k_dim = rec_src.shape
@@ -576,6 +699,8 @@ def _bind_gdn_side_channel(compiled: "CompiledModel") -> tuple[dict[str, Any], C
         result[rec_name] = _ov_tensor_over_torch(rec, types[rec_name], _ov)
         writebacks.append((conv_src, rec_src, idx, conv, rec))
 
+    if owned:
+        return _bind_gdn_owned(ctx, layout, _ov, ov_to_torch, num_seqs, qsl, idx, fresh), None
     rows = np.arange(num_seqs, dtype=np.int32)
     shared_vals = {
         "gdn_subsequence_begins": qsl.to(torch.int32).contiguous().numpy(),
@@ -604,3 +729,4 @@ def clear_caches() -> None:
     for cache in (_pa_kv_ovt_cache, _pa_sliding_window_cache, _pa_layer_static_cache, _pa_layout_cache,
                   _gdn_layout_cache, _pa_block_indices_stable):
         cache.clear()
+    _gdn_state.reset()

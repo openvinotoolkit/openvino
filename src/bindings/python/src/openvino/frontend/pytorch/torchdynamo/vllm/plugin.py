@@ -129,6 +129,29 @@ def _install_ov_lm_head(model: "torch.nn.Module") -> None:
             "weight, and could not be compiled int4 on OV; set OV_INT4_EMBEDDING=0 to load it dense")
 
 
+def _fused_head_supported(model: Any) -> bool:
+    """The fused head traces lm_head into the graph: not when it is tied to an int4 embedding with no dense weight."""
+    from openvino.frontend.pytorch.torchdynamo.vllm.embedding import int4_embedding_of
+    lm_head = _find_lm_head(model)
+    if lm_head is not None and hasattr(lm_head, "weight") and int4_embedding_of(model, lm_head.weight) is not None:
+        logger.warning("[OV plugin] OV_FUSED_HEAD ignored: lm_head is tied to an int4 embedding")
+        return False
+    return True
+
+
+def _install_fused_lm_head(model: Any) -> None:
+    """Point the traced lm_head at the checkpoint's int8 table, if it has one; pops the stash either way."""
+    lm_head = _find_lm_head(model)
+    weight = getattr(lm_head, "weight", None)
+    int8 = None
+    if weight is not None and not weight.is_meta:
+        int8 = _int8_lm_head_source(model, weight.data)
+    model._ov_nncf_int8_weights = {}
+    if int8 is not None:
+        from openvino.frontend.pytorch.torchdynamo.vllm import fused_head
+        fused_head.use_int8_lm_head(lm_head, *int8)
+
+
 _KV_UPDATE_BACKENDS: dict[type, type] = {}
 
 
@@ -253,16 +276,25 @@ def _drop_self_guards(guard_entries: "Sequence[Any]") -> list[bool]:
 
 def _compile_ov_forward(model: "torch.nn.Module", options: dict[str, Any]) -> None:
     import torch
+    from openvino.frontend.pytorch.torchdynamo.vllm import fused_head
     if os.environ.get("OV_DYNAMO_FULL_GUARDS", "0") == "0":
         options = dict(options, guard_filter_fn=_drop_self_guards)
+    fused = fused_head.enabled() and _fused_head_supported(model)
     compiled = torch.compile(
-        model._ov_eager_forward,
+        fused_head.fused_forward(model) if fused else model._ov_eager_forward,
         backend="openvino",
         fullgraph=False,
         dynamic=None,
         options=options,
     )
-    model.forward = _mark_token_dim_dynamic(compiled, model._ov_eager_forward)
+    forward = _mark_token_dim_dynamic(compiled, model._ov_eager_forward)
+    if not fused:
+        model.forward = forward
+        return
+    if getattr(model, "_ov_fused_step", None) is None:
+        model._ov_fused_step = fused_head._Step()
+        fused_head.install_compute_logits(model)
+    fused_head.install_forward(model, forward)
 
 
 def _rebuild_ov_model(runner: Any, model: "torch.nn.Module") -> None:
@@ -278,7 +310,10 @@ def _rebuild_ov_model(runner: Any, model: "torch.nn.Module") -> None:
         _compile_ov_forward(model, options)
     from openvino.frontend.pytorch.torchdynamo.vllm.embedding import install_compressed_embeddings
     install_compressed_embeddings(model, _model_device(model))
-    _install_ov_lm_head(model)
+    if getattr(model, "_ov_fused_step", None) is None:
+        _install_ov_lm_head(model)
+    else:
+        _install_fused_lm_head(model)
     if recompiled and hasattr(runner, "warming_up_model"):
         # As at load: the warmup compiles the dynamic serving model, not the first request.
         runner.warming_up_model()
@@ -315,6 +350,8 @@ def _patch_cpu_model_runner() -> None:
     def patched_load_model(self: Any, load_dummy_weights: bool = False, *args: Any, **kwargs: Any) -> None:
         # vLLM's FC layers read _supports_onednn at load; restore it for a later non-OV model.
         is_ov = _ov_active(self)
+        global _host_scope_on
+        _host_scope_on = is_ov
         if not is_ov:
             try:
                 import vllm._cpu_ops as _ops
@@ -375,6 +412,16 @@ def _patch_cpu_model_runner() -> None:
             _vh_aff.widen_affinity_if_needed()
         except Exception as _e:
             logger.debug("[OV plugin] affinity widen skipped: %s", _e)
+        try:
+            from openvino.frontend.pytorch.torchdynamo.vllm import side_channel as _sc
+            _sc.set_gdn_runner(self)
+        except Exception as _e:
+            logger.debug("[OV plugin] GDN state ownership skipped: %s", _e)
+        try:
+            from openvino.frontend.pytorch.torchdynamo.vllm import host_cores
+            host_cores.install()
+        except Exception as _e:
+            logger.debug("[OV plugin] host-core reservation skipped: %s", _e)
 
         _raise_dynamo_cache_limit()
         _warn_if_spinning_single_process()
@@ -390,14 +437,104 @@ def _patch_cpu_model_runner() -> None:
         self.model._ov_compile_options = options
         _compile_ov_forward(self.model, options)
 
-        # lm_head runs outside forward(), and disabling onednn left it on plain F.linear.
         from openvino.frontend.pytorch.torchdynamo.vllm.embedding import install_compressed_embeddings
         install_compressed_embeddings(self.model, _model_device(self.model))
-        _install_ov_lm_head(self.model)
+        if getattr(self.model, "_ov_fused_step", None) is not None:
+            # lm_head is traced into the graph; the runner reads the graph's outputs.
+            from openvino.frontend.pytorch.torchdynamo.vllm import fused_head
+            _install_fused_lm_head(self.model)
+            fused_head.install_runner_hooks()
+        else:
+            # lm_head runs outside forward(), and disabling onednn left it on plain F.linear.
+            _install_ov_lm_head(self.model)
+        # After the fused-head hooks, so the scope also covers their host-side sampling.
+        _scope_mrv2_host_threads()
 
     CPUModelRunner.load_model = patched_load_model
     CPUModelRunner._ov_plugin_patched = True
     logger.debug("[OV plugin] CPUModelRunner.load_model patched")
+
+
+# Whether the loaded model runs on OV: the MRV2 thread scoping below is class-wide.
+_host_scope_on = False
+
+
+def _scope_mrv2_host_threads() -> None:
+    """Run MRV2's host-side Triton kernels on one OpenMP thread (OV_HOST_SCOPED_THREADS=0 disables).
+
+    triton-cpu spreads each launch over every OpenMP thread, and OV runs set OMP_WAIT_POLICY=PASSIVE, so each launch
+    first wakes the sleeping pool: ~0.5 ms for kernels that need microseconds. Other torch ops keep vLLM's count.
+    """
+    if os.environ.get("OV_HOST_SCOPED_THREADS", "1") == "0":
+        return
+    try:
+        import torch
+        from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+        from vllm.v1.worker.gpu.sample.sampler import Sampler
+    except ImportError:
+        return  # Model Runner V1
+    if getattr(GPUModelRunner, "_ov_host_threads_scoped", False):
+        return
+
+    def scoped(fn: "Callable[..., Any]") -> "Callable[..., Any]":
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            threads = torch.get_num_threads()
+            if not _host_scope_on or threads == 1:
+                return fn(*args, **kwargs)
+            # vLLM stubs torch.set_num_threads once its threads are bound, hence the C entry point.
+            torch._C.set_num_threads(1)
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                torch._C.set_num_threads(threads)
+        return wrapper
+
+    for owner, name in ((GPUModelRunner, "prepare_inputs"), (GPUModelRunner, "prepare_attn"),
+                        (GPUModelRunner, "postprocess_sampled"), (Sampler, "__call__")):
+        setattr(owner, name, scoped(getattr(owner, name)))
+    GPUModelRunner._ov_host_threads_scoped = True
+
+
+# The worker's execute_model call after which the serving-time objects are frozen too.
+_GC_FREEZE_STEP = 8
+
+
+def _patch_gc_freeze() -> None:
+    """gc.freeze() after warmup and again early in serving, for OV runs (OV_GC_FREEZE=0 disables).
+
+    The worker holds ~1M long-lived objects (model, vLLM state, compiled OV models), which a full collection scans
+    in ~160 ms; frozen, collections scan only what serving allocates. vLLM freezes its GPU worker, not the CPU one.
+    """
+    if os.environ.get("OV_GC_FREEZE", "1") == "0":
+        return
+    try:
+        from vllm.v1.worker.cpu.model_runner import CPUModelRunner
+    except Exception:
+        return
+    if getattr(CPUModelRunner, "_ov_gc_freeze_patched", False):
+        return
+    import gc
+    _orig_warmup = CPUModelRunner.warming_up_model
+    _orig_execute = CPUModelRunner.execute_model
+
+    def warming_up_model(self: Any, *args: Any, **kwargs: Any) -> Any:
+        out = _orig_warmup(self, *args, **kwargs)
+        if _ov_active(self):
+            gc.collect()
+            gc.freeze()
+        return out
+
+    def execute_model(self: Any, *args: Any, **kwargs: Any) -> Any:
+        steps = getattr(self, "_ov_gc_steps", 0) + 1
+        if steps <= _GC_FREEZE_STEP:
+            self._ov_gc_steps = steps
+            if steps == _GC_FREEZE_STEP and _ov_active(self):
+                gc.freeze()
+        return _orig_execute(self, *args, **kwargs)
+
+    CPUModelRunner.warming_up_model = warming_up_model
+    CPUModelRunner.execute_model = execute_model
+    CPUModelRunner._ov_gc_freeze_patched = True
 
 
 def _patch_reload_weights() -> None:
@@ -663,6 +800,7 @@ def register() -> None:
     _patch_kv_cache_default()
     _patch_omp_wait_policy()
     _patch_cpu_model_runner()
+    _patch_gc_freeze()
     _patch_reload_weights()
     _patch_worker_update_weights()
     _patch_lazy_kv_cache()
