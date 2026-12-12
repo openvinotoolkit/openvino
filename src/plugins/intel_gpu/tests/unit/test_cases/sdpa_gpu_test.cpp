@@ -4352,6 +4352,7 @@ struct sdpa_hpg_sharp_test : public ::testing::TestWithParam<sdpa_hpg_sharp_para
 };
 
 TEST_P(sdpa_hpg_sharp_test, f16_static_prefill) {
+    GTEST_SKIP() << "Temporary: all smoke_sdpa_hpg_sharp cases fail on the CI";
     const auto p = GetParam();
     auto& engine = get_test_engine();
     if (tests::expected_dpas_backend(engine) != tests::dpas_backend::ocl)

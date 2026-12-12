@@ -243,8 +243,6 @@ const std::vector<std::regex>& disabled_test_patterns() {
             // CVS-197687. Disable the rest of failed tests to run CI validation.
             patterns.push_back(std::regex(R"__(.*ConvolutionInPlaceCrop\.smoke_GPU_second_half_feature_crop_no_oob/.*)__"));
             patterns.push_back(std::regex(R"__(.*smoke_ZeroCopySingleFileCacheLoad_GPU/.*)__"));
-            patterns.push_back(std::regex(R"__(.*smoke_MatMulCompressedWeights_extra_multiply/.*data_shape=\[\]_\[1\.4\.2\]__weights_shape=\[2,32\]_group_size=2_weights_precision=(u4|i4)_activations_precision=f16_.*param_weights=1_.*)__"));
-            patterns.push_back(std::regex(R"__(.*smoke_MatMulCompressedWeights_extra_multiply/.*data_shape=\[\]_\[1\.4\.16\]__weights_shape=\[1,16,32\]_group_size=1111_weights_precision=u4_activations_precision=f16_.*transpose_weights=0_.*extra_multiply=1_param_weights=1_.*)__"));
         }
 
         // MatrixNMS selected-count mismatch in CI. Recheck after the GPU driver is updated.
