@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 219,
+  "total": 220,
   "entries": [
     {
       "investigation_id": "2026-09-23-19-32-29-000-35899229472",
@@ -2224,6 +2224,17 @@
       "category": "Network",
       "signature_hash": "82aa1e36edec3176",
       "commit_sha": "3bfa6f6de16749669c3ba127a511fccccfc39f62"
+    },
+    {
+      "investigation_id": "2026-12-12-07-40-40-289-48939889994",
+      "run_id": "48939889994",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48939889994",
+      "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+      "timestamp": "2026-12-12T07:40:40Z",
+      "title": "Upload Test Results fails with CreateArtifact ECONNREFUSED after tests pass",
+      "category": "Network",
+      "signature_hash": "b6957c2b9e09de1c",
+      "commit_sha": "36a1b983d05dd04e3a7a757b0e97f4ae070780db"
     }
   ]
 }

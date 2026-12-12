@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-12-07-40-40-289-48939889994",
+  "timestamp": "2026-12-12T07:40:40Z",
+  "run_id": "48939889994",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48939889994",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "commit_sha": "36a1b983d05dd04e3a7a757b0e97f4ae070780db",
+  "pr_number": "41033",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41033",
+  "author": "michalzx",
+  "category": "Network",
+  "title": "Upload Test Results fails with CreateArtifact ECONNREFUSED after tests pass",
+  "signature": "Failed to CreateArtifact: Unable to make request: ECONNREFUSED|Network",
+  "signature_hash": "b6957c2b9e09de1c",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "CPU functional tests",
+      "conclusion": "failure",
+      "symptom": "Test run succeeded (164516 passed, 16202 skipped, 16 disabled, 0 failed); the Upload Test Results artifact step then failed with ECONNREFUSED."
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Overall status gate exited with code 1 because the CPU functional tests job failed."
+    }
+  ],
+  "key_errors": [
+    "INFO:test_parallel_runner:passed test counter is: 164516\nINFO:test_parallel_runner:skipped test counter is: 16202\nINFO:test_parallel_runner:disabled test counter is: 16\nINFO:test_parallel_runner:Run is successful",
+    "##[warning]Failed to save: Failed to FinalizeCacheEntryUpload: Unable to make request: ECONNREFUSED",
+    "##[error]Failed to CreateArtifact: Unable to make request: ECONNREFUSED",
+    "##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "Transient connection-refused error between the self-hosted Windows runner (aks-win-8-cores-16gb-test) and the GitHub Actions results and cache backend at about 07:26:50Z. The test run finished and reported success at 07:26:45Z. The cache save (warning) and the artifact upload (error) then both failed with ECONNREFUSED within about 3 seconds of each other. The upload found all 4 files, so if-no-files-found did not trigger. The failure is in the transport, not in the tests or the commit. The triggering commit only changes docs (docs/sphinx_setup, docs/articles_en). The conformance_utilities ERROR about the bin pattern is logged at startup and is benign because the run continued and passed.",
+  "reproduction_steps": "N/A",
+  "recommended_actions": [
+    "Confirm the attempt 2 rerun (queued at 2026-12-12T07:37:10Z by github-actions[bot]) passes; the rerun is outside the scope of this report and was not analysed.",
+    "Ask infrastructure to check egress and connectivity from the aks-win-8-cores-16gb-test runner pool to the GitHub Actions results and cache endpoints around 2026-12-12T07:26Z.",
+    "Consider a bounded retry around the artifact upload and cache save steps so a transient ECONNREFUSED does not fail the job after tests pass.",
+    "Track this as a recurring systemic network issue: this is the 4th occurrence of this signature and related ECONNRESET, ENOTFOUND and EAI_AGAIN artifact-upload failures recur in the same window."
+  ],
+  "prevention_strategies": "Use retries with backoff for GitHub Actions artifact and cache upload steps, and alert on runner-pool connectivity errors to the results service so they are found before they cause repeated post-commit failures. Do not treat a passing test summary as a failed test.",
+  "historical_context": "Pattern b6957c2b9e09de1c (CreateArtifact ECONNREFUSED after tests pass) previously recorded on 2026-10-20 and again on 2026-12-10 (run 48656330792, ARM64 runner). Same-day related event: run 48939887265 (Linux RISC-V, 06:20Z) failed with CreateArtifact ECONNRESET after a successful build (pattern 82aa1e36edec3176). Other artifact-transport network patterns: 0c33a04c2cbe783c (FinalizeArtifact ECONNREFUSED), 1808e665f1f70825 (ListArtifacts ECONNREFUSED), 4e9cf236bf92d555 (ENOTFOUND), d877f2bb57b833d0 (EAI_AGAIN). None were resolved by a code change; all were transient infrastructure or network issues."
+}
