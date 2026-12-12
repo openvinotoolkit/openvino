@@ -14,6 +14,7 @@
 #include "program_node.h"
 #include "registry/implementation_manager.hpp"
 #include "scaled_dot_product_attention_inst.h"
+#include "../utils/kernel_generator.hpp"
 
 using namespace cldnn;  // TODO: Remove once namespaces are aligned
 
@@ -50,6 +51,9 @@ struct SDPAOpt : public ImplementationManager {
     // so it has to run on the regular sdpa_opt stages instead.
     [[nodiscard]] static bool has_bf16_compressed_kv_zero_point(const kernel_impl_params& params);
     [[nodiscard]] bool validate_impl(const program_node& node) const override {
+        if (!supports_sub_groups(node)) {
+            return false;
+        }
         const auto desc = node.as<scaled_dot_product_attention>().get_primitive();
         const auto& supported_precisions = ov::intel_gpu::op::SDPA::get_supported_precisions();
         const auto is_supported_precision = [&supported_precisions](const ov::element::Type& dt) {

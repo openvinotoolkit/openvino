@@ -22,6 +22,7 @@
 #include "intel_gpu/runtime/debug_configuration.hpp"
 #include "intel_gpu/runtime/itt.hpp"
 #include "intel_gpu/runtime/file_util.hpp"
+#include "intel_gpu/runtime/device.hpp"
 
 #ifdef _WIN32
 #include <sdkddkver.h>
@@ -30,13 +31,16 @@
 #endif
 #endif
 
+#include <algorithm>
 #include <cassert>
 #include <cstring>
 #include <exception>
+#include <functional>
 #include <sstream>
 #include <fstream>
 #include <set>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <memory>
 #include <utility>
@@ -129,7 +133,7 @@ void kernels_cache::get_program_source(const kernels_code& kernels_source_code, 
             bool batch_compilation = kernel_string->batch_compilation;
             bool is_cm = kernel_string->language == kernel_language::CM;
 
-            if (!is_cm && options.find("-cl-uniform-work-group-size") == std::string::npos) {
+            if (!is_cm && !_targets_nvidia && options.find("-cl-uniform-work-group-size") == std::string::npos) {
                 options += " -cl-uniform-work-group-size";
             }
 
@@ -176,6 +180,8 @@ void kernels_cache::get_program_source(const kernels_code& kernels_source_code, 
             current_batch.kernels_counter++;
         }
     }
+
+    const auto nvidia_prelude = _targets_nvidia ? get_nvidia_compat_headers() : std::vector<std::string>{};
 
     // Compute hash value for each batch
     // Hash calculation might require additional optimizations, but currently execution time of this part is much smaller than loading
@@ -240,6 +246,12 @@ void kernels_cache::get_program_source(const kernels_code& kernels_source_code, 
                 process_batch_includes(b);
             }
 
+            // Add the NVIDIA compatibility headers to b.source like any other header, so the hash below covers them, laid
+            // out as  prelude | batch headers | kernels.
+            if (_targets_nvidia) {
+                b.source.insert(b.source.begin(), nvidia_prelude.begin(), nvidia_prelude.end());
+            }
+
             std::string full_code = options + " " + _device->get_info().driver_version;
             full_code += _device->get_info().dev_name;
             // Partition the kernel cache per runtime: OCL and ZE store incompatible native
@@ -255,8 +267,8 @@ void kernels_cache::get_program_source(const kernels_code& kernels_source_code, 
 
             // Add -g -s to build options to allow IGC assembly dumper to associate assembler sources with corresponding OpenCL kernel code lines
             // Should be used with the IGC_ShaderDump option
-            // Note: Skip adding -g -s for CM kernels as these options are not supported by CM compiler
-            if (!dump_sources_dir.empty() && b.language != kernel_language::CM) {
+            // Note: Skip adding -g -s for CM kernels as these options are not supported by CM compiler, nor for the NVIDIA OpenCL compiler.
+            if (!dump_sources_dir.empty() && b.language != kernel_language::CM && !_targets_nvidia) {
                 std::string current_dump_file_name = std::move(dump_sources_dir);
                 if (!current_dump_file_name.empty() && current_dump_file_name.back() != '/') {
                     current_dump_file_name += '/';
@@ -283,9 +295,40 @@ kernels_cache::kernels_cache(engine& engine,
     , _task_executor(task_executor)
     , _config(config)
     , _prog_id(prog_id)
-    , batch_headers(std::move(batch_headers)) { }
+    , batch_headers(std::move(batch_headers)) {
+    _targets_nvidia = engine.runtime_type() == runtime_types::sycl && _device->get_info().vendor_id == NVIDIA_VENDOR_ID;
+}
 
-#ifdef ENABLE_ONEDNN_FOR_GPU
+std::vector<std::string> kernels_cache::get_nvidia_compat_headers() const {
+    // A kernels_cache built without batch headers (a standalone probe kernel) gets no compatibility headers.
+    if (batch_headers.empty()) {
+        return {};
+    }
+
+    // Every batch gets all three, so each one is required here.
+    auto get_header = [this](const std::string& name) -> const std::string& {
+        auto it = batch_headers.find(name);
+        OPENVINO_ASSERT(it != batch_headers.end(), "[GPU] NVIDIA compatibility header '", name,
+                        "' is missing from the primitive DB. It must be generated with GPU_VENDOR=NVIDIA "
+                        "(primitive_db_gen.py -nvidia); rebuild the kernel_selector codegen output.");
+        return it->second;
+    };
+
+    // The NVIDIA compatibility prelude, split by feature. Emitted in this order: each header relies only
+    // on the ones listed before it (see the "Depends on" notes at the top of each file).
+    static const char* const nvidia_prelude_names[] = {
+        "compat_common",  // shared extension pragmas, notes on the work-item built-ins
+        "compat_half",    // cl_khr_fp16 macro and the half built-ins the compiler lacks
+        "compat_wg",      // work-group collectives
+    };
+    std::vector<std::string> prelude;
+    for (const char* name : nvidia_prelude_names) {
+        prelude.push_back(get_header(std::string(nvidia_compat_header_prefix) + name));
+    }
+    return prelude;
+}
+
+#ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
 // GRF size in bytes of the device. It is needed to locate the end of the host kernel thread payload when checking that
 // the microkernel registers do not overlap it. Listed explicitly (no default) so that a new architecture is flagged by -Wswitch.
 static int get_grf_bytes(gpu_arch arch) {
@@ -306,7 +349,7 @@ static int get_grf_bytes(gpu_arch arch) {
     }
     OPENVINO_THROW("[GPU] Unknown GRF size for GPU architecture ", static_cast<int>(arch));
 }
-#endif  // ENABLE_ONEDNN_FOR_GPU
+#endif  // OV_GPU_WITH_ONEDNN_MICROKERNELS
 
 void kernels_cache::build_batch(const batch_program& batch, compiled_kernels& compiled_kernels) {
     OV_ITT_SCOPED_TASK(ov::intel_gpu::itt::domains::intel_gpu_plugin, "KernelsCache::build_batch");

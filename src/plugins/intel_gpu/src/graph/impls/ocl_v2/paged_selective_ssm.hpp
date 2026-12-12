@@ -12,6 +12,7 @@
 #include "program_node.h"
 #include "registry/implementation_manager.hpp"
 #include "selective_ssm_jit_utils.hpp"
+#include "utils/kernel_generator.hpp"
 
 namespace ov::intel_gpu::ocl {
 
@@ -25,6 +26,9 @@ struct PagedSelectiveSSMOpt : public cldnn::ImplementationManager {
     [[nodiscard]] std::unique_ptr<cldnn::primitive_impl> create_impl(const cldnn::program_node& node, const RuntimeParams& params) const override;
 
     [[nodiscard]] bool validate_impl(const cldnn::program_node& node) const override {
+        if (!supports_sub_groups(node)) {
+            return false;
+        }
         assert(node.is_type<cldnn::paged_selective_ssm>());
         static constexpr std::array supported_fmts = {cldnn::format::bfyx};
         static constexpr std::array supported_real_types = {ov::element::f16, ov::element::f32, ov::element::bf16};

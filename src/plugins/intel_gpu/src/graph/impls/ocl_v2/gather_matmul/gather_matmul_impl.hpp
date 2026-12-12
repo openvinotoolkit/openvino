@@ -18,6 +18,9 @@ struct GatherMatmulImpl : public ImplementationManager {
 
     [[nodiscard]] bool validate_impl(const program_node& node) const override {
         const auto& device_info = node.get_program().get_engine().get_device_info();
+        if (!device_info.supports_sub_groups()) {
+            return false;
+        }
         // Micro-kernel requires systolic (IMMAD) support
         if (!device_info.supports_immad) {
             return false;

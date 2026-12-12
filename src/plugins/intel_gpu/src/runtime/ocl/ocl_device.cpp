@@ -4,7 +4,7 @@
 
 #include "ocl_device.hpp"
 
-#ifdef ENABLE_ONEDNN_FOR_GPU
+#if defined(ENABLE_ONEDNN_FOR_GPU) && defined(OV_GPU_WITH_OCL_RT)
 #    ifndef NOMINMAX
 #        define NOMINMAX
 #    endif
@@ -172,6 +172,13 @@ device_info init_device_info(const cl::Device& device, const cl::Context& contex
     constexpr int nvidia_vendor_id = 0x10DE;
     if (info.vendor_id == nvidia_vendor_id) {
         info.max_work_group_size = 64;
+    }
+
+    {
+        const auto sizes = device.getInfo<CL_DEVICE_MAX_WORK_ITEM_SIZES>();
+        for (size_t i = 0; i < info.max_work_item_sizes.size() && i < sizes.size(); i++) {
+            info.max_work_item_sizes[i] = static_cast<uint64_t>(sizes[i]);
+        }
     }
 
     info.max_local_mem_size = static_cast<uint64_t>(device.getInfo<CL_DEVICE_LOCAL_MEM_SIZE>());

@@ -12,6 +12,7 @@
 #include "paged_gated_delta_net_jit_utils.hpp"
 #include "program_node.h"
 #include "registry/implementation_manager.hpp"
+#include "utils/kernel_generator.hpp"
 
 using namespace cldnn;  // TODO: Remove once namespaces are aligned
 
@@ -21,6 +22,9 @@ struct PagedGatedDeltaNetBase : public ImplementationManager {
     explicit PagedGatedDeltaNetBase(shape_types shape_type, ValidateFunc vf = nullptr) : ImplementationManager(impl_types::ocl, shape_type, std::move(vf)) {}
 
     [[nodiscard]] bool validate_impl(const program_node& node) const override {
+        if (!supports_sub_groups(node)) {
+            return false;
+        }
         assert(node.is_type<paged_gated_delta_net>());
         static constexpr std::array supported_fmts = {
             format::bfyx,

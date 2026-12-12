@@ -13,6 +13,7 @@
 #include "moe_3gemm_base.hpp"
 #include "program_node.h"
 #include "registry/implementation_manager.hpp"
+#include "../utils/kernel_generator.hpp"
 
 using namespace cldnn;  // TODO: Remove once namespaces are aligned
 namespace ov::intel_gpu::ocl {
@@ -27,6 +28,9 @@ struct moe_3gemm_swiglu_opt : public ImplementationManager {
     explicit moe_3gemm_swiglu_opt(shape_types shape_type, ValidateFunc vf = nullptr) : ImplementationManager(impl_types::ocl, shape_type, std::move(vf)) {}
     [[nodiscard]] std::unique_ptr<primitive_impl> create_impl(const program_node& node, const RuntimeParams& params) const override;
     [[nodiscard]] bool validate_impl(const program_node& node) const override {
+        if (!supports_sub_groups(node)) {
+            return false;
+        }
         static constexpr std::array supported_fmts = {
             format::bfyx,
         };

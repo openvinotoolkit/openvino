@@ -11,7 +11,15 @@
 #include "common_utils/kernel_generator_base.hpp"
 #include "intel_gpu/graph/kernel_impl_params.hpp"
 
+namespace cldnn {
+struct program_node;
+}  // namespace cldnn
+
 namespace ov::intel_gpu::ocl {
+
+// Check for ImplementationManager::validate_impl() of implementations whose kernels use sub-group built-ins: the device
+// can run sub-group built-ins at all (cldnn::device_info::supports_sub_groups()).
+bool supports_sub_groups(const cldnn::program_node& node);
 
 class KernelGenerator : public KernelGeneratorBase {
 public:

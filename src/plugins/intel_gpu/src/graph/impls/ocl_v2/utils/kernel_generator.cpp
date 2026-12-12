@@ -12,8 +12,13 @@
 #include "intel_gpu/runtime/kernel_args.hpp"
 #include "jitter.hpp"
 #include "kernels_db.hpp"
+#include "program_node.h"
 
 namespace ov::intel_gpu::ocl {
+
+bool supports_sub_groups(const cldnn::program_node& node) {
+    return node.get_program().get_engine().get_device_info().supports_sub_groups();
+}
 
 JitConstants KernelGenerator::make_tensors_jit_constants(const RuntimeParams& params) {
     static std::map<size_t, JitConstants> tensors_jit_constants_cache;

@@ -17,6 +17,7 @@
 #include <memory>
 #include <atomic>
 #include <string>
+#include <string_view>
 
 #include "intel_gpu/runtime/kernel_args.hpp"
 #include "openvino/runtime/threading/itask_executor.hpp"
@@ -26,6 +27,9 @@ namespace cldnn {
 
 class kernels_cache {
 public:
+    // Key prefix of the NVIDIA compatibility headers in the primitive DB's batch headers ("nvidia/compat_wg", ...).
+    static constexpr std::string_view nvidia_compat_header_prefix = "nvidia/";
+
     struct kernel_code {
         std::vector<std::shared_ptr<kernel_string>> kernel_strings;
         kernel_impl_params params;
@@ -83,6 +87,12 @@ public:
                     "sdpa_utils"
                 };
                 for (const auto& kv : batch_headers) {
+                    // Skip the NVIDIA compatibility headers: get_program_source() adds all of them to every batch of the
+                    // NVIDIA SYCL backend itself, laid out as prelude | batch headers | kernels, which the alphabetical
+                    // order of batch_headers would not give.
+                    if (kv.first.rfind(nvidia_compat_header_prefix, 0) == 0) {
+                        continue;
+                    }
                     if (std::find(micro_kernel_include_names.begin(), micro_kernel_include_names.end(), kv.first) == micro_kernel_include_names.end()) {
                         source.push_back(kv.second);
                     } else {
@@ -112,10 +122,18 @@ private:
     void get_program_source(const kernels_code& kernels_source_code, std::vector<batch_program>* /*all_batches*/) const;
     void build_batch(const batch_program& batch, compiled_kernels& compiled_kernels);
 
+    // The NVIDIA compatibility prelude headers, in the order they must be emitted, added to every batch built for the
+    // NVIDIA SYCL backend; get_program_source() shows where they go. The same for every batch.
+    std::vector<std::string> get_nvidia_compat_headers() const;
+
     std::string get_cache_path() const;
     bool is_cache_enabled() const;
 
     bool _reuse_kernels = false;
+    // True when building for the NVIDIA SYCL backend (the only runtime NVIDIA builds support): kernels are compiled by
+    // the NVIDIA OpenCL compiler and launched through CUDA, so they get the compatibility headers and none of the
+    // IGC-only build options.
+    bool _targets_nvidia = false;
 
 public:
     explicit kernels_cache(engine& engine,

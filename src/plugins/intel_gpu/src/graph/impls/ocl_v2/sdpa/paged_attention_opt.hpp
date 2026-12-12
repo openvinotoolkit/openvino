@@ -98,6 +98,11 @@ struct PagedAttentionOpt : public ImplementationManager {
             return false;
         }
 
+        if (!supports_sub_groups(node)) {
+            GPU_DEBUG_TRACE_DETAIL << "validate_impl() - false because the device does not support sub-groups. " << std::endl;
+            return false;
+        }
+
         return one_of(q_layout.data_type, supported_q_types) && one_of(out_layout.data_type, supported_q_types);
     }
 };
