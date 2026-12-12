@@ -2,18 +2,20 @@
   "schema_version": "1.0",
   "signature": "The runner has received a shutdown signal. This can happen when the runner service is stopped, or a manually started runner is canceled. The operation was canceled.|Infrastructure",
   "signature_hash": "14c5d48b24e7f016",
-  "title": "Docker job cancelled by runner shutdown signal before any build step; overall-status gate fails",
+  "title": "Job cancelled by runner shutdown signal with no code error logged; overall-status gate fails",
   "category": "Infrastructure",
-  "count": 1,
+  "count": 2,
   "first_seen": "2026-12-12T02:10:52Z",
-  "last_seen": "2026-12-12T02:10:52Z",
+  "last_seen": "2026-12-12T02:39:07Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/48916624720",
     "https://github.com/openvinotoolkit/openvino/actions/runs/48916624450"
   ],
   "affected_commits": [
     "491a117291c795508767638e11cbc6e89c102fc6"
   ],
   "recent_timestamps": [
+    "2026-12-12T02:39:07Z",
     "2026-12-12T02:10:52Z"
   ]
 }

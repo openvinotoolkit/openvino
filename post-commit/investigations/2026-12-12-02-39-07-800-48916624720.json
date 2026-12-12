@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-12-02-39-07-800-48916624720",
+  "timestamp": "2026-12-12T02:39:07Z",
+  "run_id": "48916624720",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48916624720",
+  "workflow_name": "Linux ARM64 (Ubuntu 22.04, Python 3.11)",
+  "commit_sha": "491a117291c795508767638e11cbc6e89c102fc6",
+  "pr_number": "41049",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41049",
+  "author": "ababushk",
+  "category": "Infrastructure",
+  "title": "Job cancelled by runner shutdown signal with no code error logged; overall-status gate fails",
+  "signature": "The runner has received a shutdown signal. This can happen when the runner service is stopped, or a manually started runner is canceled. The operation was canceled.|Infrastructure",
+  "signature_hash": "14c5d48b24e7f016",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build / Build",
+      "conclusion": "failure",
+      "symptom": "Step 'Cmake build - OpenVINO' succeeded (02:34:08Z to 02:34:45Z). The runner shutdown signal cancelled the next step, 'Show sccache stats', about 1 s after it started; the install and later steps were skipped"
+    },
+    {
+      "name": "ci/gha_overall_status_linux_arm64",
+      "conclusion": "failure",
+      "symptom": "Step 'Check status of all jobs' runs 'exit 1' because the Build job ended cancelled"
+    }
+  ],
+  "key_errors": [
+    "2026-12-12T02:34:45.9544224Z ##[error]The runner has received a shutdown signal. This can happen when the runner service is stopped, or a manually started runner is canceled.",
+    "2026-12-12T02:34:46.0272481Z ##[error]The operation was canceled.",
+    "2026-12-12T02:35:05.2583290Z ##[error]Process completed with exit code 1. (job ci/gha_overall_status_linux_arm64)"
+  ],
+  "root_cause": "The Build job ran on the self-hosted AKS runner pool aks-linux-16-cores-32gb-arm. Its 'Cmake build - OpenVINO' step succeeded, and the runner then reported a shutdown signal at 02:34:45Z while the following 'Show sccache stats' step was starting. The log does not say why the runner stopped. No compiler, linker or test error appears anywhere in the job, so the failure is in the runner infrastructure and not in the code under test. The overall-status job then failed by design because a needed job ended cancelled, even though the compile itself had succeeded.",
+  "reproduction_steps": "N/A",
+  "recommended_actions": [
+    "Check AKS events and the runner pool aks-linux-16-cores-32gb-arm around 2026-12-12T02:34Z for pod eviction, node scale-down, preemption or a manual runner stop.",
+    "Re-run the failed Build job once runner health is confirmed. This doctor does not re-run jobs.",
+    "Confirm PR #41049 is not implicated: the commit only changes tests/model_hub_tests/pytorch/envs/llm.txt, which the C++ build does not use.",
+    "Maintainers may decide whether the overall-status gate should fail on infrastructure cancellation (same open question as prior record 48916624450)."
+  ],
+  "prevention_strategies": "Alert on unexpected runner shutdowns in the aks-linux-16-cores-32gb-arm pool, and retry jobs cancelled by the runner before any compile error. Report infrastructure cancellations distinctly from code failures in the overall-status gate.",
+  "historical_context": "Second recurrence of pattern 14c5d48b24e7f016 on master commit 491a117. The first was run 48916624450 (Docker job on aks-linux-4-cores-16gb-docker-build, 02:04Z, same commit). Related infrastructure cancellations: efec781c56f4b549 (iGPU gtest-parallel job, 2026-12-09) and 73496f939a352d74 (Windows CC build step, 2026-11-18). Two runner-shutdown cancellations on the same commit in different AKS pools within 30 minutes suggests a wider runner stability problem."
+}
