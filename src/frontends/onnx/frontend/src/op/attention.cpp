@@ -4,6 +4,7 @@
 
 #include "utils/attention.hpp"
 
+#include <algorithm>
 #include <limits>
 
 #include "core/null_node.hpp"
@@ -33,6 +34,7 @@
 
 using namespace ov::op;
 using namespace ov::frontend::onnx::attention;
+using ::ONNX_NAMESPACE::TensorProto_DataType;
 
 namespace ov::frontend::onnx::ai_onnx {
 namespace detail {
@@ -122,10 +124,10 @@ struct PreparedQKV {
     bool q_is_3d = false;
 };
 
-// Shared prologue for ONNX Attention opset-23/-24: validates input ranks, reshapes 3D inputs to 4D,
+// Shared prologue for ONNX Attention opset-23/-24/-25: validates input ranks, reshapes 3D inputs to 4D,
 // concatenates the KV cache along the sequence axis, captures present_key/present_value (before head
 // expansion) and expands K/V heads for grouped-query attention. This logic is identical across the
-// two opset versions; only the mask construction and attention core differ.
+// opset versions; only the mask construction and attention core differ.
 PreparedQKV prepare_qkv(const ov::frontend::onnx::Node& node,
                         const ov::OutputVector& inputs,
                         bool has_past_key,
@@ -222,7 +224,8 @@ PreparedQKV prepare_qkv(const ov::frontend::onnx::Node& node,
 
 namespace detail {
 
-static ov::OutputVector attention_common(const ov::frontend::onnx::Node& node, bool is_opset24) {
+static ov::OutputVector attention_common(const ov::frontend::onnx::Node& node, int64_t opset_version) {
+    const bool is_opset24 = opset_version >= 24;
     auto inputs = node.get_ov_inputs();
     const auto num_inputs = inputs.size();
     CHECK_VALID_NODE(node, num_inputs >= 3, "Attention expects at least 3 inputs, got: ", num_inputs);
@@ -257,6 +260,39 @@ static ov::OutputVector attention_common(const ov::frontend::onnx::Node& node, b
                      "qk_matmul_output_mode must be 0, 1, 2, or 3, got: ",
                      qk_matmul_output_mode);
 
+    int64_t left_window_size = -1;
+    int64_t right_window_size = -1;
+    if (opset_version >= 25) {
+        left_window_size = node.get_attribute_value<int64_t>("left_window_size", -1);
+        right_window_size = node.get_attribute_value<int64_t>("right_window_size", -1);
+        CHECK_VALID_NODE(node,
+                         left_window_size >= -1,
+                         "left_window_size must be -1 or non-negative, got: ",
+                         left_window_size);
+        CHECK_VALID_NODE(node,
+                         right_window_size >= -1,
+                         "right_window_size must be -1 or non-negative, got: ",
+                         right_window_size);
+        // Sizes beyond any sequence length act as unbounded; clamping keeps them representable in i32.
+        constexpr int64_t max_window_size = std::numeric_limits<int32_t>::max();
+        left_window_size = std::min(left_window_size, max_window_size);
+        right_window_size = std::min(right_window_size, max_window_size);
+    }
+    const bool has_window = left_window_size >= 0 || right_window_size >= 0;
+
+    ov::element::Type softmax_precision = ov::element::dynamic;
+    if (node.has_attribute("softmax_precision")) {
+        const auto softmax_precision_attr = node.get_attribute_value<int64_t>("softmax_precision");
+        CHECK_VALID_NODE(node,
+                         softmax_precision_attr == TensorProto_DataType::TensorProto_DataType_FLOAT ||
+                             softmax_precision_attr == TensorProto_DataType::TensorProto_DataType_FLOAT16 ||
+                             softmax_precision_attr == TensorProto_DataType::TensorProto_DataType_DOUBLE ||
+                             softmax_precision_attr == TensorProto_DataType::TensorProto_DataType_BFLOAT16,
+                         "softmax_precision must be FLOAT, FLOAT16, DOUBLE or BFLOAT16, got: ",
+                         softmax_precision_attr);
+        softmax_precision = common::get_ov_element_type(softmax_precision_attr);
+    }
+
     size_t num_outputs = node.get_outputs_size();
     const auto& output_names = node.get_output_names();
     if (num_outputs > 1) {
@@ -281,6 +317,10 @@ static ov::OutputVector attention_common(const ov::frontend::onnx::Node& node, b
     const auto& compute_type = Q.get_element_type();
     CHECK_VALID_NODE(node, compute_type != ov::element::dynamic, "Q input type must be static, got: ", compute_type);
 
+    // SDPA has no softmax precision override; any differing explicit precision needs the manual path.
+    const bool needs_softmax_cast = softmax_precision.is_static() && softmax_precision != compute_type;
+    const bool use_manual_path = softcap > 0.0f || qk_matmul_output_mode >= 0 || has_nonpad || needs_softmax_cast;
+
     // Build the additive attention mask (-inf for disallowed positions).
     ov::Output<ov::Node> attn_mask;
     if (has_attn_mask) {
@@ -293,12 +333,12 @@ static ov::OutputVector attention_common(const ov::frontend::onnx::Node& node, b
             "), got: ",
             attn_mask.get_element_type());
         if (attn_mask.get_element_type() == ov::element::boolean) {
-            // opset-24 always converts; opset-23 only when the manual path will be taken.
-            bool must_convert = is_opset24 || softcap > 0.0f || qk_matmul_output_mode >= 0 || is_causal;
+            // opset-24+ always converts; opset-23 only when the manual path will be taken.
+            bool must_convert = is_opset24 || use_manual_path || is_causal;
             if (must_convert)
                 attn_mask = convert_boolean_mask(attn_mask, compute_type);
         }
-        if (is_opset24)  // opset-24 pads mask last dim to total seq_kv length
+        if (is_opset24)  // opset-24+ pads mask last dim to total seq_kv length
             attn_mask = pad_attn_mask_last_dim(attn_mask, K);
     } else {
         auto zero_f32 = v0::Constant::create(ov::element::f32, ov::Shape{}, {0.0f});
@@ -309,20 +349,26 @@ static ov::OutputVector attention_common(const ov::frontend::onnx::Node& node, b
     if (has_nonpad)
         nonpad = inputs[6];
 
-    // Build an explicit causal mask rather than relying on the SDPA op's is_causal flag, because
+    // Build an explicit causal/window mask rather than relying on the SDPA op's is_causal flag, because
     // the flag is implemented inconsistently across backends (CPU: bottom-right offset, GPU: top-left offset).
-    // An explicit additive mask gives identical results on every backend. offset = past_sequence_length when a KV cache
-    // is present (bottom-right alignment per the ONNX Attention spec, confirmed by onnx/onnx#8068).
-    if (is_causal) {
-        // opset-24 supports NONPAD causal alignment.
-        CausalKind kind = has_past_key                 ? CausalKind::PAST
-                          : (is_opset24 && has_nonpad) ? CausalKind::NONPAD
-                                                       : CausalKind::NONE;
-        auto causal_mask = build_causal_mask(Q, K, kind, NEG_INF, nonpad);
+    // An explicit additive mask gives identical results on every backend. Both bounds are aligned to the
+    // absolute query position offset + i, where offset counts the valid keys preceding the query block:
+    // past_sequence_length with an internal KV cache, nonpad_kv_seqlen - q_sequence_length (per batch) with an
+    // external one, 0 otherwise (bottom-right alignment per the ONNX Attention spec, onnx/onnx#8068).
+    if (is_causal || has_window) {
+        ov::Output<ov::Node> offset;
+        if (has_past_key) {
+            offset = get_sequence_length(inputs[4]);
+        } else if (has_nonpad) {
+            offset = std::make_shared<v1::Subtract>(nonpad, get_sequence_length(Q));
+        }
+        // The causal frontier caps the right side of the window at the current position.
+        const int64_t right_bound = is_causal ? 0 : right_window_size;
+        auto band_mask = build_window_mask(Q, K, offset, left_window_size, right_bound, NEG_INF);
         if (has_attn_mask) {
-            attn_mask = std::make_shared<v1::Add>(attn_mask, causal_mask);
+            attn_mask = std::make_shared<v1::Add>(attn_mask, band_mask);
         } else {
-            attn_mask = causal_mask;
+            attn_mask = band_mask;
         }
         has_attn_mask = true;
         is_causal = false;
@@ -341,9 +387,17 @@ static ov::OutputVector attention_common(const ov::frontend::onnx::Node& node, b
     ov::Output<ov::Node> Y;
     ov::Output<ov::Node> qk_debug_output;
 
-    // opset-24 forces the manual path when nonpad_kv_seqlen is present.
-    if (softcap > 0.0f || qk_matmul_output_mode >= 0 || has_nonpad) {
-        auto results = build_manual_attention(Q, K, V, attn_mask, scale_attr, softcap, qk_matmul_output_mode);
+    // opset-24+ forces the manual path when nonpad_kv_seqlen is present.
+    if (use_manual_path) {
+        auto results = build_manual_attention(Q,
+                                              K,
+                                              V,
+                                              attn_mask,
+                                              scale_attr,
+                                              softcap,
+                                              qk_matmul_output_mode,
+                                              true /*include_safe_softmax*/,
+                                              softmax_precision);
         Y = results[0];
         if (results[1].get_node())
             qk_debug_output = results[1];
@@ -382,16 +436,23 @@ static ov::OutputVector attention_common(const ov::frontend::onnx::Node& node, b
 
 namespace opset_23 {
 ov::OutputVector attention(const ov::frontend::onnx::Node& node) {
-    return detail::attention_common(node, /*is_opset24=*/false);
+    return detail::attention_common(node, 23);
 }
 ONNX_OP("Attention", OPSET_RANGE(1, 23), ai_onnx::opset_23::attention);
 }  // namespace opset_23
 
 namespace opset_24 {
 ov::OutputVector attention(const ov::frontend::onnx::Node& node) {
-    return detail::attention_common(node, /*is_opset24=*/true);
+    return detail::attention_common(node, 24);
 }
-ONNX_OP("Attention", OPSET_SINCE(24), ai_onnx::opset_24::attention);
+ONNX_OP("Attention", OPSET_IN(24), ai_onnx::opset_24::attention);
 }  // namespace opset_24
+
+namespace opset_25 {
+ov::OutputVector attention(const ov::frontend::onnx::Node& node) {
+    return detail::attention_common(node, 25);
+}
+ONNX_OP("Attention", OPSET_SINCE(25), ai_onnx::opset_25::attention);
+}  // namespace opset_25
 
 }  // namespace ov::frontend::onnx::ai_onnx

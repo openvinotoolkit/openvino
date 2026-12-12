@@ -1,0 +1,47 @@
+ir_version: 10
+producer_name: "OpenVINO ONNX Frontend"
+graph {
+  node {
+    input: "Q"
+    input: "K"
+    input: "V"
+    output: "Y"
+    output: ""
+    output: ""
+    output: "qk_matmul_output"
+    name: "Attention_1"
+    op_type: "Attention"
+    attribute { name: "is_causal" i: 1 type: INT }
+    attribute { name: "left_window_size" i: 1 type: INT }
+    attribute { name: "softcap" f: 1.5 type: FLOAT }
+    attribute { name: "softmax_precision" i: 11 type: INT }
+    attribute { name: "qk_matmul_output_mode" i: 3 type: INT }
+  }
+  name: "attention_opset25_window_softmax_precision"
+  input {
+    name: "Q"
+    type { tensor_type { elem_type: 1
+      shape { dim { dim_value: 1 } dim { dim_value: 2 } dim { dim_value: 4 } dim { dim_value: 3 } } } }
+  }
+  input {
+    name: "K"
+    type { tensor_type { elem_type: 1
+      shape { dim { dim_value: 1 } dim { dim_value: 2 } dim { dim_value: 4 } dim { dim_value: 3 } } } }
+  }
+  input {
+    name: "V"
+    type { tensor_type { elem_type: 1
+      shape { dim { dim_value: 1 } dim { dim_value: 2 } dim { dim_value: 4 } dim { dim_value: 3 } } } }
+  }
+  output {
+    name: "Y"
+    type { tensor_type { elem_type: 1
+      shape { dim { dim_value: 1 } dim { dim_value: 2 } dim { dim_value: 4 } dim { dim_value: 3 } } } }
+  }
+  output {
+    name: "qk_matmul_output"
+    type { tensor_type { elem_type: 1
+      shape { dim { dim_value: 1 } dim { dim_value: 2 } dim { dim_value: 4 } dim { dim_value: 4 } } } }
+  }
+}
+opset_import { version: 25 }
