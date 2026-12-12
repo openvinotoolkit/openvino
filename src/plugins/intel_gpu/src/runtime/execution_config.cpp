@@ -19,6 +19,7 @@
 #include "openvino/core/except.hpp"
 #include "openvino/core/model.hpp"
 #include "openvino/op/gated_delta_net.hpp"
+#include "openvino/op/gated_residual.hpp"
 #include "openvino/op/grouped_matmul.hpp"
 #include "openvino/op/gru_sequence.hpp"
 #include "openvino/op/istft.hpp"
@@ -92,6 +93,11 @@ bool requires_new_shape_infer(const std::shared_ptr<ov::Node>& op) {
 
     // A READ with a write gate has two outputs, which the legacy shape inference cannot address by port.
     if (ov::is_type<ov::intel_gpu::op::GatedResidual>(op)) {
+        return true;
+    }
+
+    // ov::op::internal::GatedResidual (kind MANIFOLD on the GPU) takes the new shape-infer path.
+    if (ov::is_type<ov::op::internal::GatedResidual>(op)) {
         return true;
     }
 
