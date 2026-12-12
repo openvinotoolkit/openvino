@@ -1,0 +1,46 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-12-05-57-34-821-48926430467",
+  "timestamp": "2026-12-12T05:57:34Z",
+  "run_id": "48926430467",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48926430467",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "40002",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40002",
+  "author": "clee30",
+  "category": "Infrastructure",
+  "title": "TensorFlow Hub cache rename denied during Windows NPU model loading",
+  "signature": "unknownerror failed to rename tfhub_modules temp directory to final path access is denied on windows runner|Infrastructure",
+  "signature_hash": "6045e62488e3bf4e",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "NPU Models Tests / 3720",
+      "conclusion": "failure",
+      "symptom": "TensorFlow Models Tests - NPU compile-only (convert_model) step failed: hub.load of efficientnet/lite0 could not rename the TF Hub download temp dir (Access is denied)"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Aggregate status job failed because the NPU Models Tests / 3720 job failed"
+    }
+  ],
+  "key_errors": [
+    "UnknownError: Failed to rename: C:\\Users\\ContainerAdministrator\\AppData\\Local\\Temp\\tfhub_modules\\901703499002e2a8955884b71b25fce5121948ef.5d7aa4020f84495aaf1405c59ab23537.tmp to: C:\\Users\\ContainerAdministrator\\AppData\\Local\\Temp\\tfhub_modules\\901703499002e2a8955884b71b25fce5121948ef : Access is denied.",
+    "; Input/output error",
+    "FAILED install\\tests\\model_hub_tests\\tensorflow\\test_tf_convert_model.py::TestTFHubConvertModel::test_convert_model_precommit[NPU-efficientnet\\lite0\\classification-...] - multiprocessing.context.ProcessError",
+    "= 1 failed, 7 passed, 7 skipped, 937 deselected, 1 xfailed, 2 warnings in 130.87s (0:02:10) =",
+    "##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "The TF Hub resolver (tensorflow_hub/resolver.py atomic_download) downloads a model into a per-hash *.tmp directory under %TEMP%\\tfhub_modules and then calls tf.compat.v1.gfile.Rename to the final module directory. On this Windows AKS runner (aks-win-4-cores-8gb-test) the rename failed with 'Access is denied', surfacing as UnknownError / Input/output error. The most likely cause is a file or directory handle still held on the temp or target path (another process sharing the tfhub_modules cache, or antivirus/indexer locking newly written files); this was not verified on the runner. The failure is in test-environment file handling and not in the code changed by PR 40002: none of the four changed GPU files is exercised by the NPU TF Hub convert test. The same signature has recurred 8 times since 2026-12-01 across unrelated PRs, which points to a runner-level problem. The overall-status job failed only as an aggregate of this job.",
+  "reproduction_steps": "N/A",
+  "recommended_actions": [
+    "Re-run the NPU Models Tests / 3720 job; the failure is transient and unrelated to the GPU-only changes in PR 40002.",
+    "Investigate the aks-win-4-cores-8gb-test runner: check for stale or locked %TEMP%\\tfhub_modules entries and processes holding handles on them, and clear the cache at job start.",
+    "Give each test process its own TF Hub cache directory (TFHUB_CACHE_DIR) or run the TF Hub convert tests serially so concurrent atomic_download renames do not race.",
+    "Consider a bounded retry around hub.load in install/tests/model_hub_tests/tensorflow/test_tf_convert_model.py when the rename fails with 'Access is denied'.",
+    "Review the open rerun-pattern proposal PR #40839 (same title) for the string 'UnknownError: Failed to rename' and merge it if approved."
+  ],
+  "prevention_strategies": "Isolate the TF Hub cache per job or per test process and purge stale tfhub_modules temp directories before the NPU model-hub stage. Add retry handling for atomic-download rename failures on Windows runners.",
+  "historical_context": "Signature 6045e62488e3bf4e has been seen 8 times: 2026-12-01 (run 46734932069, PR 40519), 2026-12-07 (run 47790631306, PR 40663), 2026-12-08 (runs 47940480721 and 47957339753, PR 38530), 2026-12-10 (run 48485850279, PR 39624), 2026-12-11 (run 48679465233, PR 40987), 2026-12-12 03:21 (run 48914747173, PR 41033), and now run 48926430467 (PR 40002). An open rerun-pattern proposal PR #40839 carries the same title. No resolution has been recorded yet."
+}
