@@ -83,7 +83,7 @@ TEST(HsmWeightsTest, round_trips_through_deferred_writer_and_reader) {
     stream.seekg(0);
     const auto reader = hsm::Reader::open(stream);
     ASSERT_TRUE(reader);
-    const auto section = reader->section(hsm::weights);
+    const auto section = reader->section(hsm::weights_tag);
     ASSERT_TRUE(section);
     const auto decoded = hsm::decode_weights(*section);
     ASSERT_TRUE(decoded);
