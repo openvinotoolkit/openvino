@@ -13,6 +13,8 @@
 #include "model_adapter_attribute.hpp"
 #include "model_contract.hpp"
 #include "openvino/core/rt_info.hpp"
+#include "openvino/core/so_extension.hpp"
+#include "openvino/frontend/frontend.hpp"
 #include "openvino/frontend/gguf/make_stateful.hpp"
 #include "openvino/op/assign.hpp"
 #include "openvino/op/constant.hpp"
@@ -238,6 +240,15 @@ bool AdaptMmprojToGenAI::run_on_model(const std::shared_ptr<ov::Model>& model) {
         m_audio_generation_models = std::move(models);
         return true;
     }
+    std::vector<std::shared_ptr<void>> libraries;
+    if (const auto callback = get_model_adapter(embedding_result(model, m_modality))) {
+        for (const auto& owner : callback->lifetime) {
+            if (const auto extension = std::dynamic_pointer_cast<ov::detail::SOExtension>(owner))
+                libraries.push_back(extension->shared_object());
+            else
+                libraries.push_back(owner);
+        }
+    }
     // Callbacks and layout construction may fail after rewiring the independent clone.
     auto adaptation = adapt_mmproj(model->clone(), m_modality, m_layout);
     auto adapted = std::move(adaptation.model);
@@ -252,6 +263,13 @@ bool AdaptMmprojToGenAI::run_on_model(const std::shared_ptr<ov::Model>& model) {
     }
     OPENVINO_ASSERT(primary, "[GGUF] projector adapter omitted its primary model");
     adapted->validate_nodes_and_infer_types();
+    ov::frontend::FrontEnd::add_model_shared_objects(*model, *adapted, libraries);
+    for (auto& [name, encoder] : vision_models) {
+        if (encoder != adapted) {
+            encoder = ov::frontend::FrontEnd::copy_model_with_shared_objects(*encoder, {});
+            ov::frontend::FrontEnd::add_model_shared_objects(*encoder, *model, {});
+        }
+    }
     remove_model_adapters(adapted);
     for (const auto& [name, encoder] : vision_models)
         remove_model_adapters(encoder);
