@@ -468,5 +468,10 @@
         "error_text": "Unable to connect to archive.ubuntu.com:80",
         "ticket": 9999999,
         "category": "Network"
+    },
+    {
+        "error_text": "recorder.streams(\"GPU.0\")",
+        "ticket": 9999999,
+        "category": "Flaky Test"
     }
 ]
