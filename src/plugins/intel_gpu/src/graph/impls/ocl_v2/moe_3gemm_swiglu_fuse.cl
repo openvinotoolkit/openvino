@@ -98,9 +98,19 @@ inline ACC_DTYPE moe_gate_activation(ACC_DTYPE x) {
     return 0.5f * x * (1.0f + moe_fast_erf(x * 0.7071067811865475f));
 #elif GATE_ACT_GELU_TANH
     return 0.5f * x * (1.0f + (tanh(0.79788458347320556640625f * x * (1.0f + 0.044715f * x * x))));
+#elif GATE_ACT_SITU
+    return MOE_GATE_CAP * tanh(x / MOE_GATE_CAP) / (1.0f + native_exp(-x));
 #else
     // Swish (SwiGLU): x * sigmoid(beta * x)
     return x / (1.0f + native_exp(-SWISH_BETA * x));
+#endif
+}
+
+inline ACC_DTYPE moe_up_activation(ACC_DTYPE x) {
+#if GATE_ACT_SITU
+    return MOE_UP_CAP * tanh(x / MOE_UP_CAP);
+#else
+    return x;
 #endif
 }
 
@@ -121,14 +131,14 @@ KERNEL(swiglu_ref) (
     ACC_DTYPE up_value = as_half(intel_sub_group_block_read_us((const __global ushort *)(up + offset)));
     ACC_DTYPE gate_value = as_half(intel_sub_group_block_read_us((const __global ushort *)(gate + offset)));
     ACC_DTYPE value = moe_gate_activation(gate_value);
-    half result = value * up_value;
+    half result = value * moe_up_activation(up_value);
     intel_sub_group_block_write_us((__global ushort *)(output + offset), as_ushort(result));
 #else
     const uint offset = token_idx * INTERMEDIA_SIZE + n_offset;
     ACC_DTYPE gate_value = gate[offset];
     ACC_DTYPE up_value = up[offset];
     ACC_DTYPE value = moe_gate_activation(gate_value);
-    ACC_DTYPE result = value * up_value;
+    ACC_DTYPE result = value * moe_up_activation(up_value);
     output[offset] = result;
 #endif
 }

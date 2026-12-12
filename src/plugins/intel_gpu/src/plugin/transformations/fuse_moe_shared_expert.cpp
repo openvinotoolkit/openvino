@@ -47,7 +47,9 @@ FuseMOEUncompressedSharedExpert::FuseMOEUncompressedSharedExpert() {
 
     auto is_gemm3_swiglu = [](const ov::Output<ov::Node>& output) {
         auto moe = ov::as_type_ptr<ov::op::internal::MOE>(output.get_node_shared_ptr());
-        return moe && moe->get_config().expert_type == ov::op::internal::MOE::Expert_type::GEMM3_SWIGLU;
+        // The shared expert is matched as SwiGLU, which a SiTU MoE does not compute.
+        return moe && moe->get_config().expert_type == ov::op::internal::MOE::Expert_type::GEMM3_SWIGLU &&
+               moe->get_config().activation_type != ov::op::internal::MOE::Activation_type::SITU;
     };
 
     auto moe_m = wrap_type<ov::op::internal::MOE>({hidden_states_m, routing_weights_m, topk_m, gate_weight_m, up_weight_m, down_weight_m}, is_gemm3_swiglu);

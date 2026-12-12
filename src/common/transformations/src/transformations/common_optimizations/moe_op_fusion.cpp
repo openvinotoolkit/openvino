@@ -22,8 +22,10 @@
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/reshape.hpp"
+#include "openvino/op/sigmoid.hpp"
 #include "openvino/op/slice.hpp"
 #include "openvino/op/swish.hpp"
+#include "openvino/op/tanh.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/pass/pattern/matcher.hpp"
@@ -93,12 +95,31 @@ Convert3GatherMatmulMoeBlockToMoeOp::Convert3GatherMatmulMoeBlockToMoeOp(size_t 
 
     auto swiglu_m = pattern::wrap_type<v1::Multiply>({swish_m, bgm_up_m});
 
+    // SiTU: softcap(gate, gate_cap) * sigmoid(gate) * softcap(up, up_cap), softcap(x, c) = c * tanh(x * (1 / c)).
+    struct SoftcapPattern {
+        std::shared_ptr<ov::Node> inv_cap, cap, out;
+    };
+    const auto softcap = [](const std::shared_ptr<ov::Node>& x) {
+        SoftcapPattern p;
+        p.inv_cap = pattern::wrap_type<v0::Constant>();
+        p.cap = pattern::wrap_type<v0::Constant>();
+        p.out = pattern::wrap_type<v1::Multiply>(
+            {pattern::wrap_type<v0::Tanh>({pattern::wrap_type<v1::Multiply>({x, p.inv_cap})}), p.cap});
+        return p;
+    };
+    const auto gate_softcap = softcap(bgm_gate_m);
+    const auto up_softcap = softcap(bgm_up_m);
+    auto situ_gate_m =
+        pattern::wrap_type<v1::Multiply>({gate_softcap.out, pattern::wrap_type<v0::Sigmoid>({bgm_gate_m})});
+    auto situ_m = pattern::wrap_type<v1::Multiply>({situ_gate_m, up_softcap.out});
+    auto gated_m = swiglu_m | situ_m;
+
     auto down_w_m = pattern::any_input();
-    auto bgm_down_4_m = pattern::wrap_type<GatherMatmul>({swiglu_m, down_w_m, topk_indices_m, pattern::any_input()});
+    auto bgm_down_4_m = pattern::wrap_type<GatherMatmul>({gated_m, down_w_m, topk_indices_m, pattern::any_input()});
     auto down_scale_m = pattern::any_input();
     auto down_zp_m = pattern::any_input();
     auto bgm_down_6_m = pattern::wrap_type<GatherMatmulCompressed>(
-        {swiglu_m, down_w_m, topk_indices_m, pattern::any_input(), down_scale_m, down_zp_m});
+        {gated_m, down_w_m, topk_indices_m, pattern::any_input(), down_scale_m, down_zp_m});
     auto bgm_down_m = bgm_down_4_m | bgm_down_6_m;
 
     auto routing_m = pattern::any_input();
@@ -132,10 +153,25 @@ Convert3GatherMatmulMoeBlockToMoeOp::Convert3GatherMatmulMoeBlockToMoeOp(size_t 
 
         // Extract expert_beta and detect activation type from the matched gate activation node.
         float expert_beta = 1.0f;
+        float gate_cap = 0.0f, up_cap = 0.0f;
         ov::op::internal::MOE::Activation_type activation_type = ov::op::internal::MOE::Activation_type::SWIGLU;
-        auto activation_node = pm.at(swish_m).get_node_shared_ptr();
-
-        if (auto swish_op = ov::as_type_ptr<v4::Swish>(activation_node)) {
+        // Returns 0 unless the softcap constants are c and 1 / c.
+        const auto softcap_cap = [&](const SoftcapPattern& p) {
+            float c = 0.0f, inv = 0.0f;
+            if (!ov::op::util::get_single_value(ov::as_type_ptr<v0::Constant>(pm.at(p.cap).get_node_shared_ptr()), c) ||
+                !ov::op::util::get_single_value(ov::as_type_ptr<v0::Constant>(pm.at(p.inv_cap).get_node_shared_ptr()),
+                                                inv))
+                return 0.0f;
+            return c > 0.0f && std::abs(c * inv - 1.0f) < 1e-3f ? c : 0.0f;
+        };
+        const auto activation_node = pm.count(swish_m) ? pm.at(swish_m).get_node_shared_ptr() : nullptr;
+        if (pm.count(situ_m)) {
+            gate_cap = softcap_cap(gate_softcap);
+            up_cap = softcap_cap(up_softcap);
+            if (gate_cap == 0.0f || up_cap == 0.0f)
+                return false;
+            activation_type = ov::op::internal::MOE::Activation_type::SITU;
+        } else if (auto swish_op = ov::as_type_ptr<v4::Swish>(activation_node)) {
             if (swish_op->get_input_size() > 1) {
                 if (auto beta_const = ov::as_type_ptr<v0::Constant>(swish_op->get_input_node_shared_ptr(1))) {
                     expert_beta = beta_const->cast_vector<float>()[0];
@@ -261,7 +297,13 @@ Convert3GatherMatmulMoeBlockToMoeOp::Convert3GatherMatmulMoeBlockToMoeOp(size_t 
             const bool has_zp = !std::all_of(zero_points.begin(), zero_points.end(), symmetric);
 
             MOECompressed::Config compressed_config{
-                {ov::op::internal::MOE::Expert_type::GEMM3_SWIGLU, 0.0f, expert_beta, 0, activation_type},
+                {ov::op::internal::MOE::Expert_type::GEMM3_SWIGLU,
+                 0.0f,
+                 expert_beta,
+                 0,
+                 activation_type,
+                 gate_cap,
+                 up_cap},
                 gate_K,
                 weight_shape[1],
                 weight_shape[0],
@@ -290,7 +332,9 @@ Convert3GatherMatmulMoeBlockToMoeOp::Convert3GatherMatmulMoeBlockToMoeOp(size_t 
                                                  0.0f,
                                                  expert_beta,
                                                  0,
-                                                 activation_type};
+                                                 activation_type,
+                                                 gate_cap,
+                                                 up_cap};
             // Plain MOE with 6 inputs
             ov::OutputVector moe_inputs = {hidden_states, routing, topk_indices, gate_w, up_w, down_w};
 

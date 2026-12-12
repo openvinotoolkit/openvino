@@ -75,8 +75,8 @@ inline size_t get_group_size(const cldnn::MOECompressed::Config& config, size_t 
 }
 
 // Selects the gate activation MOE_GATE_ACT of moe_gate_activation.cl (SwiGLU by default)
-inline void add_gate_activation_jit(JitConstants& jit, ov::op::internal::MOE::Activation_type activation_type) {
-    switch (activation_type) {
+inline void add_gate_activation_jit(JitConstants& jit, const ov::op::internal::MOE::Config& config) {
+    switch (config.activation_type) {
     case ov::op::internal::MOE::Activation_type::SWIGLU:
         break;
     case ov::op::internal::MOE::Activation_type::GEGLU_TANH:
@@ -85,8 +85,13 @@ inline void add_gate_activation_jit(JitConstants& jit, ov::op::internal::MOE::Ac
     case ov::op::internal::MOE::Activation_type::GEGLU_ERF:
         jit.make("GATE_ACT_GELU_ERF", 1);
         break;
+    case ov::op::internal::MOE::Activation_type::SITU:
+        jit.make("GATE_ACT_SITU", 1);
+        jit.make("MOE_GATE_CAP", config.gate_cap);
+        jit.make("MOE_UP_CAP", config.up_cap);
+        break;
     default:
-        OPENVINO_THROW("MoE: unsupported gate activation ", static_cast<int>(activation_type));
+        OPENVINO_THROW("MoE: unsupported gate activation ", static_cast<int>(config.activation_type));
     }
 }
 

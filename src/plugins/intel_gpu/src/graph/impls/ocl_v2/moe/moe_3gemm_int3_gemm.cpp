@@ -71,7 +71,7 @@ JitConstants MoE3GemmInt3Gemm::get_jit_constants(const RuntimeParams& params) co
     if (m_gate) {
         jit.make("GATE_ACT_MUL", 1);
         jit.make("MOE_GATE_ACT_NATIVE", 1);
-        add_gate_activation_jit(jit, config.activation_type);
+        add_gate_activation_jit(jit, config);
     }
     return jit;
 }
