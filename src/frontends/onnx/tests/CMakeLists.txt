@@ -71,6 +71,8 @@ set(SRC
     float_types_tests.cpp
     gather_block_quantized_tests.cpp
     graph_iterator.cpp
+    graph_iterator_c.cpp
+    graph_iterator_c_client.c
     library_extension.cpp
     load_from.cpp
     onnx_editor.cpp
@@ -159,7 +161,8 @@ if(OV_COMPILER_IS_CLANG)
     target_compile_options(ov_onnx_frontend_tests PRIVATE -Wno-undef -Wno-reserved-id-macro)
 endif()
 
-ov_build_target_faster(ov_onnx_frontend_tests PCH)
+# graph_iterator_c_client.c is compiled as C and cannot use the C++ precompiled header.
+ov_build_target_faster(ov_onnx_frontend_tests PCH PCH_EXCLUDE graph_iterator_c_client.c)
 
 # Install rules
 
