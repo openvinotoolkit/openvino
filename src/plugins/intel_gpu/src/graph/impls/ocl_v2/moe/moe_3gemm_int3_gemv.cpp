@@ -16,11 +16,6 @@ using namespace cldnn;  // TODO: Remove once namespaces are aligned
 
 namespace ov::intel_gpu::ocl {
 
-bool MoE3GemmInt3Gemv::has_shared_expert(const RuntimeParams& params) {
-    const auto& config = params.typed_desc<moe_3gemm_fused_compressed>()->_config;
-    return config.num_shared_expert > 0 && params.input_layouts.size() > static_cast<size_t>(MOE3GemmInputIndex::SHARED_GATE_GATE_WEIGHT);
-}
-
 bool MoE3GemmInt3Gemv::is_supported(const RuntimeParams& params) {
     const auto& config = params.typed_desc<moe_3gemm_fused_compressed>()->_config;
     if (params.get_input_layout(static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_0)).data_type != ov::element::u3 ||
@@ -35,7 +30,7 @@ bool MoE3GemmInt3Gemv::is_supported(const RuntimeParams& params) {
     if (shared && params.get_input_layout(static_cast<size_t>(MOE3GemmInputIndex::SHARED_GATE_GATE_WEIGHT)).data_type != ov::element::f16) {
         return false;
     }
-    // The kernel takes one group size and zero point kind per projection: gate and up, and the shared expert's
+    // The kernel takes one group size and zero point form per projection: gate and up, and the shared expert's
     // matrices, must match the routed gate (or down) matrix
     for (size_t matrix = 0; matrix < 3; ++matrix) {
         const auto ref = get_int3_matrix_desc(params, matrix == 2 ? 2 : 0, false);
@@ -91,8 +86,8 @@ JitConstants MoE3GemmInt3Gemv::get_jit_constants(const RuntimeParams& params) co
     jit.make("K_SIZE", desc.k);
     jit.make("N_SIZE", desc.n);
     jit.make("WEI_GROUP_SIZE", desc.weight_group_size);
-    jit.make("HAS_ZP", config.has_zp ? 1 : 0);
-    if (config.has_zp) {
+    jit.make("HAS_ZP", desc.has_zp() ? 1 : 0);
+    if (desc.has_zp()) {
         jit.make("ZP_SCALAR", desc.zp_scalar ? 1 : 0);
         jit.make("ZP_TYPE", desc.zp_type == ov::element::i8 ? "char" : "uchar");
     }

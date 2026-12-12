@@ -451,82 +451,40 @@ size_t get_gemv_iteration_size(const RuntimeParams& params) {
 
 // The shape constraints of the batched GEMV kernels (moe_3gemm_swiglu_mlp.cl). They come from the kernels, and they also
 // keep the dispatch uniform (no non-uniform work-group).
-struct GemvShape {
-    size_t hidden_size;
-    size_t inter_size;
-    size_t gate_up_group_size;
-    size_t down_group_size;
-    size_t sg;
-    size_t fake_gs;
-    // The kernels have block-read branches for ELEMS_PER_LANE 2, 4 and 8 only.
-    bool iteration_ok;
-    // An iteration holds whole groups or lies within one, and K is a whole number of iterations.
-    bool sizes_ok;
-    // Implied by the checks above (fake_gs >= 2 * SUBGROUP_SIZE >= 32). The batched GEMV dispatch
-    // {.., SG, N / N_BLOCK} / {1, SG, SUBGROUP_NUM} is uniform only for N a multiple of N_BLOCK * SUBGROUP_NUM.
-    bool n_aligned;
-
-    [[nodiscard]] bool supported() const {
-        return iteration_ok && sizes_ok && n_aligned;
-    }
-};
-
-GemvShape get_gemv_shape(const RuntimeParams& params) {
+bool is_gemv_shape_supported(const RuntimeParams& params) {
     const auto& config = params.typed_desc<moe_3gemm_fused_compressed>()->_config;
-    GemvShape shape{};
-    shape.hidden_size = config.hidden_size;
-    shape.inter_size = config.inter_size;
-    shape.gate_up_group_size = get_group_size(config, config.hidden_size);
-    shape.down_group_size = get_group_size(config, config.inter_size);
-    shape.sg = get_gemv_subgroup_size(params);
-    shape.fake_gs = get_gemv_iteration_size(params);
+    const size_t sg = get_gemv_subgroup_size(params);
+    const size_t fake_gs = get_gemv_iteration_size(params);
     // A split iteration takes one group per SUBGROUP_SIZE K-elements
     const auto fits = [&](size_t group_size) {
-        return group_size < shape.fake_gs ? group_size == shape.sg : group_size % shape.fake_gs == 0;
+        return group_size < fake_gs ? group_size == sg : group_size % fake_gs == 0;
     };
-    shape.iteration_ok = shape.fake_gs % shape.sg == 0 && one_of(shape.fake_gs / shape.sg, {size_t{2}, size_t{4}, size_t{8}});
-    shape.sizes_ok =
-        fits(shape.gate_up_group_size) && fits(shape.down_group_size) && shape.hidden_size % shape.fake_gs == 0 && shape.inter_size % shape.fake_gs == 0;
-    constexpr size_t n_align = N_BLOCK * SUBGROUP_NUM;
-    shape.n_aligned = shape.hidden_size % n_align == 0 && shape.inter_size % n_align == 0;
-    return shape;
+    // The kernels have block-read branches for ELEMS_PER_LANE 2, 4 and 8 only.
+    const bool iteration_ok = fake_gs % sg == 0 && one_of(fake_gs / sg, {size_t{2}, size_t{4}, size_t{8}});
+    // An iteration holds whole groups or lies within one, and K is a whole number of iterations. As fake_gs is then a
+    // multiple of 32, N is a multiple of N_BLOCK * SUBGROUP_NUM, which keeps the dispatch {.., SG, N / N_BLOCK} /
+    // {1, SG, SUBGROUP_NUM} uniform.
+    const bool sizes_ok = fits(get_group_size(config, config.hidden_size)) && fits(get_group_size(config, config.inter_size)) &&
+                          config.hidden_size % fake_gs == 0 && config.inter_size % fake_gs == 0;
+    return iteration_ok && sizes_ok;
 }
 
-// Validate the shape for the batched GEMV kernels (moe_3gemm_swiglu_mlp.cl), see GemvShape.
 void check_gemv_shape(const RuntimeParams& params) {
-    const auto shape = get_gemv_shape(params);
-    OPENVINO_ASSERT(shape.iteration_ok,
-                    "MoE GEMV kernel does not support gate_up_group_size=",
-                    shape.gate_up_group_size,
-                    ", down_group_size=",
-                    shape.down_group_size,
-                    " on this hardware (SUBGROUP_SIZE=",
-                    shape.sg,
-                    "): the iteration size ",
-                    shape.fake_gs,
-                    " must be 2, 4 or 8 times SUBGROUP_SIZE.");
-    OPENVINO_ASSERT(shape.sizes_ok,
+    const auto& config = params.typed_desc<moe_3gemm_fused_compressed>()->_config;
+    OPENVINO_ASSERT(is_gemv_shape_supported(params),
                     "MoE GEMV kernel does not support hidden_size=",
-                    shape.hidden_size,
+                    config.hidden_size,
                     ", inter_size=",
-                    shape.inter_size,
+                    config.inter_size,
                     ", gate_up_group_size=",
-                    shape.gate_up_group_size,
+                    get_group_size(config, config.hidden_size),
                     ", down_group_size=",
-                    shape.down_group_size,
-                    ": the sizes must be multiples of the iteration size ",
-                    shape.fake_gs,
-                    ", and smaller groups must be SUBGROUP_SIZE=",
-                    shape.sg,
-                    ".");
-    OPENVINO_ASSERT(shape.n_aligned,
-                    "MoE GEMV kernel requires hidden_size=",
-                    shape.hidden_size,
-                    " and inter_size=",
-                    shape.inter_size,
-                    " to be multiples of ",
-                    N_BLOCK * SUBGROUP_NUM,
-                    ".");
+                    get_group_size(config, config.inter_size),
+                    " with SUBGROUP_SIZE=",
+                    get_gemv_subgroup_size(params),
+                    ": the iteration size ",
+                    get_gemv_iteration_size(params),
+                    " must be 2, 4 or 8 times SUBGROUP_SIZE, the sizes multiples of it, and smaller groups SUBGROUP_SIZE.");
 }
 
 void add_common_consts(const RuntimeParams& params, JitConstants& jit, bool down = false) {
@@ -604,11 +562,6 @@ void add_common_consts(const RuntimeParams& params, JitConstants& jit, bool down
     jit.make("DOWN_ZP_INT4", zp_int4(MOE3GemmInputIndex::ZP_2) ? 1 : 0);
 }
 
-bool has_shared_expert(const RuntimeParams& params) {
-    return params.typed_desc<moe_3gemm_fused_compressed>()->_config.num_shared_expert > 0 &&
-           params.input_layouts.size() > static_cast<size_t>(MOE3GemmInputIndex::SHARED_GATE_WEIGHT);
-}
-
 // Whether each GEMM of the shared expert is compressed as that of the routed experts: the same weight, scale and zero point
 // types and element counts per expert (so the same group size). The batched GEMV dispatches of the routed experts then
 // compute the shared expert too. Otherwise the shared expert has dispatches of its own, compiled with make_shared_params().
@@ -626,24 +579,12 @@ bool is_shared_compressed_as_routed(const RuntimeParams& params) {
     return true;
 }
 
-// Whether a GEMM of the routed experts, or of the shared expert, has a zero point. config.has_zp is set if one of either has.
-bool expert_has_zp(const RuntimeParams& params, bool shared) {
-    const auto& config = params.typed_desc<moe_3gemm_fused_compressed>()->_config;
-    for (size_t gemm = 0; gemm < 3; ++gemm) {
-        if (gemm_has_zp(config.has_zp, params.get_input_layout(moe_weight_input(gemm, shared) + 2))) {
-            return true;
-        }
-    }
-    return false;
-}
-
 // The params the GEMV dispatches of the routed experts are compiled with: those of the primitive without the shared expert
 // inputs.
 RuntimeParams make_routed_params(const RuntimeParams& params) {
     auto routed = params;
     auto desc = std::make_shared<moe_3gemm_fused_compressed>(*params.typed_desc<moe_3gemm_fused_compressed>());
     desc->_config.num_shared_expert = 0;
-    desc->_config.has_zp = expert_has_zp(params, false);
     routed.desc = std::move(desc);
     routed.input_layouts.resize(static_cast<size_t>(MOE3GemmInputIndex::SHARED_GATE_WEIGHT));
     return routed;
@@ -672,7 +613,6 @@ RuntimeParams make_shared_params(const RuntimeParams& params) {
     config.num_expert = 1;
     config.top_k = 0;
     config.group_size = get_shared_group_size(params);
-    config.has_zp = expert_has_zp(params, true);
     shared.desc = std::move(desc);
     for (size_t i = 0; i < 3 * MOE_INPUTS_PER_MATRIX; ++i) {
         shared.input_layouts[moe_weight_input(0) + i] = params.input_layouts[moe_weight_input(0, true) + i];
@@ -1326,8 +1266,9 @@ public:
         return token_num > 1 || is_grouped_gemm(decode_impl) || (token_num == 1 && _weight_provider->is_offloaded());
     }
 
+    // The batched GEMV kernels decode every weight type the primitive takes but u3, which has kernels of its own
     static bool is_batched_gemv_supported(data_types weight_dt) {
-        return one_of(weight_dt, {data_types::u4, data_types::i4, data_types::u8, data_types::i8, data_types::f16});
+        return weight_dt != data_types::u3 && one_of(ov::element::Type(weight_dt), get_moe_compressed_weight_types());
     }
 
     // OneDNN s8 activations lose to f16 below this token count (few rows per expert)
@@ -1506,19 +1447,20 @@ public:
     // per token if it is compressed alike: the same compression per GEMM for the batched GEMV, the same u3 layout for the u3
     // one. Otherwise each expert kind decodes on its own GEMV, or the shared expert on OneDNN if no GEMV takes it.
     static SharedGemv select_shared_gemv(const RuntimeParams& params, MoeGemmImpl decode_impl) {
-        if (!has_shared_expert(params) || (decode_impl == MoeGemmImpl::batched_gemv && is_shared_compressed_as_routed(params)) ||
-            (decode_impl == MoeGemmImpl::int3_batched_gemv && MoE3GemmInt3Gemv::is_supported(params))) {
+        const bool gemv_decode = decode_impl == MoeGemmImpl::batched_gemv || decode_impl == MoeGemmImpl::int3_batched_gemv;
+        // Not a GEMV decode: OneDNN, as for prefill
+        if (!has_shared_expert(params) || !gemv_decode) {
             return SharedGemv::routed;
         }
-        if (decode_impl != MoeGemmImpl::batched_gemv && decode_impl != MoeGemmImpl::int3_batched_gemv) {
-            return SharedGemv::routed;  // not a GEMV decode: OneDNN, as for prefill
+        if (decode_impl == MoeGemmImpl::batched_gemv ? is_shared_compressed_as_routed(params) : MoE3GemmInt3Gemv::is_supported(params)) {
+            return SharedGemv::routed;
         }
         const auto shared_params = make_shared_params(params);
         const auto weight_dt = shared_params.get_input_layout(static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_0)).data_type;
         if (MoE3GemmInt3Gemv::is_supported(shared_params)) {
             return SharedGemv::int3_gemv;
         }
-        if (is_batched_gemv_supported(weight_dt) && get_gemv_shape(shared_params).supported()) {
+        if (is_batched_gemv_supported(weight_dt) && is_gemv_shape_supported(shared_params)) {
             return SharedGemv::batched_gemv;
         }
         return SharedGemv::onednn;
@@ -1669,9 +1611,8 @@ public:
             addr.shared_scale[1]
                 ? convert2dnnl(addr.shared_scale[1], {_hidden_size / _shared_gate_up_group_size, _shared_intermediate_size}, dnnl::memory::format_tag::ab)
                 : dnnl::memory();
-        auto up_z = is_valid_zp(addr.shared_zp[1])
-                        ? convert2dnnl(addr.shared_zp[1], {_hidden_size / _shared_gate_up_group_size, _shared_intermediate_size}, dnnl::memory::format_tag::ab)
-                        : dnnl::memory();
+        auto up_z = is_valid_zp(addr.shared_zp[1]) ? convert_zp2dnnl(addr.shared_zp[1], _hidden_size / _shared_gate_up_group_size, _shared_intermediate_size, 0)
+                                                   : dnnl::memory();
         _shared_up_proj = std::make_shared<onednn_linear>(onednn_linear::create(eng,
                                                                                 dnnl::memory::data_type::f16,
                                                                                 up_w_dt,
@@ -1691,10 +1632,9 @@ public:
             addr.shared_scale[0]
                 ? convert2dnnl(addr.shared_scale[0], {_hidden_size / _shared_gate_up_group_size, _shared_intermediate_size}, dnnl::memory::format_tag::ab)
                 : dnnl::memory();
-        auto gate_z =
-            is_valid_zp(addr.shared_zp[0])
-                ? convert2dnnl(addr.shared_zp[0], {_hidden_size / _shared_gate_up_group_size, _shared_intermediate_size}, dnnl::memory::format_tag::ab)
-                : dnnl::memory();
+        auto gate_z = is_valid_zp(addr.shared_zp[0])
+                          ? convert_zp2dnnl(addr.shared_zp[0], _hidden_size / _shared_gate_up_group_size, _shared_intermediate_size, 0)
+                          : dnnl::memory();
         _shared_gate_proj = std::make_shared<onednn_linear>(onednn_linear::create(eng,
                                                                                   dnnl::memory::data_type::f16,
                                                                                   gate_w_dt,
@@ -1731,9 +1671,8 @@ public:
             addr.shared_scale[2]
                 ? convert2dnnl(addr.shared_scale[2], {_shared_intermediate_size / _shared_down_group_size, _hidden_size}, dnnl::memory::format_tag::ab)
                 : dnnl::memory();
-        auto down_z = is_valid_zp(addr.shared_zp[2])
-                          ? convert2dnnl(addr.shared_zp[2], {_shared_intermediate_size / _shared_down_group_size, _hidden_size}, dnnl::memory::format_tag::ab)
-                          : dnnl::memory();
+        auto down_z = is_valid_zp(addr.shared_zp[2]) ? convert_zp2dnnl(addr.shared_zp[2], _shared_intermediate_size / _shared_down_group_size, _hidden_size, 0)
+                                                     : dnnl::memory();
         _shared_down_proj = std::make_shared<onednn_linear>(onednn_linear::create(eng,
                                                                                   dnnl::memory::data_type::f16,
                                                                                   down_w_dt,
@@ -1858,11 +1797,10 @@ public:
         auto hidden_states_layout = params.input_layouts[0];
         auto token_num = get_seq_len(hidden_states_layout);
         auto data_type = hidden_states_layout.data_type;
-        bool has_shared_expert = params.input_layouts.size() > static_cast<size_t>(MOE3GemmInputIndex::SHARED_GATE_WEIGHT);
 
         std::vector<BufferDescriptor> internal_buffers;
         // Prefill allocates max_topk * token_num rows for the gathered input and the GEMM outputs
-        auto max_batch = has_shared_expert ? (max_topk + 1) * token_num : max_topk * token_num;
+        auto max_batch = has_shared_expert(params) ? (max_topk + 1) * token_num : max_topk * token_num;
         layout layout_gateup_out(ov::Shape{max_batch, static_cast<size_t>(config.inter_size)}, data_type, cldnn::format::bfyx);
         layout layout_down_out(ov::Shape{max_batch, static_cast<size_t>(config.hidden_size)}, data_type, cldnn::format::bfyx);
         internal_buffers.emplace_back(layout_gateup_out, false);  // 0: up output (GPU-only)
@@ -2236,13 +2174,15 @@ public:
         const auto hidden_states = instance.input_memory_ptr(static_cast<size_t>(MOE3GemmInputIndex::HIDDEN_STATES));
         const bool int3 = shared_gemv == SharedGemv::int3_gemv;
         // The batched GEMV always takes zero points (a placeholder when symmetric), the u3 GEMV only with HAS_ZP
-        const bool with_zp = !int3 || expert_has_zp(*instance.get_impl_params(), true);
+        const auto with_zp = [&](size_t gemm) {
+            return !int3 || get_int3_matrix_desc(*instance.get_impl_params(), gemm, true).has_zp();
+        };
         // The shared weights, scales and zero points of these GEMMs, for the routed slots and for the shared one
         const auto add_weights = [&](std::vector<memory::ptr>& args, std::initializer_list<size_t> gemms) {
             for (int slot = 0; slot < 2; ++slot) {
                 for (const size_t gemm : gemms) {
                     args.insert(args.end(), {wei.shared_weight[gemm], wei.shared_scale[gemm]});
-                    if (with_zp) {
+                    if (with_zp(gemm)) {
                         args.push_back(wei.shared_zp[gemm]);
                     }
                 }
@@ -2421,11 +2361,14 @@ public:
                                  {simd, sgn, 1});
         };
 
-        // HAS_ZP of the kernels: that of the routed experts once compiled with make_routed_params()
-        const bool has_zp = (shared_in_routed || !_has_shared_expert) ? config.has_zp : expert_has_zp(*instance.get_impl_params(), false);
+        // HAS_ZP of the kernels, per projection: the shared expert in the routed slots has the routed zero point form
+        const auto& params = *instance.get_impl_params();
+        const std::array<bool, 3> has_zp{get_int3_matrix_desc(params, 0).has_zp(),
+                                         get_int3_matrix_desc(params, 1).has_zp(),
+                                         get_int3_matrix_desc(params, 2).has_zp()};
         const auto add_weights = [&](std::vector<memory::ptr>& inputs, int w, bool shared) {
             inputs.insert(inputs.end(), {shared ? wei.shared_weight[w] : wei.weight[w], shared ? wei.shared_scale[w] : wei.scale[w]});
-            if (has_zp) {
+            if (has_zp[w]) {
                 inputs.push_back(shared ? wei.shared_zp[w] : wei.zp[w]);
             }
         };

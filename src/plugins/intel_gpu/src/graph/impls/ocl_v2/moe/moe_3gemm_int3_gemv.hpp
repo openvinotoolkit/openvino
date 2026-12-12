@@ -43,9 +43,6 @@ public:
 protected:
     Projection m_proj;
 
-    // Whether the shared expert is fused into the kernels, as an extra slot per token
-    static bool has_shared_expert(const RuntimeParams& params);
-
     [[nodiscard]] JitConstants get_jit_constants(const RuntimeParams& params) const override;
 
     [[nodiscard]] Arguments get_arguments_desc(const RuntimeParams& params) const override {

@@ -20,11 +20,6 @@
 using namespace cldnn;  // TODO: Remove once namespaces are aligned
 namespace ov::intel_gpu::ocl {
 
-// Symmetric GEMMs keep an empty placeholder zero point while the others of the layer may be asymmetric
-inline bool gemm_has_zp(bool config_has_zp, const layout& zp) {
-    return config_has_zp && zp.data_type != data_types::dynamic && zp.count() != 0;
-}
-
 struct moe_3gemm_swiglu_opt : public ImplementationManager {
     OV_GPU_PRIMITIVE_IMPL("ocl::moe::moe_3gemm_swiglu_opt")
     explicit moe_3gemm_swiglu_opt(shape_types shape_type, ValidateFunc vf = nullptr) : ImplementationManager(impl_types::ocl, shape_type, std::move(vf)) {}
@@ -49,14 +44,13 @@ struct moe_3gemm_swiglu_opt : public ImplementationManager {
             return false;
         }
 
-        using Idx = MOE3GemmInputIndex;
         const auto& config = std::static_pointer_cast<const moe_3gemm_fused_compressed>(node.get_primitive())->_config;
         const auto layout_of = [&](size_t idx) {
             return node.get_input_layout(idx);
         };
         // The routed experts and the shared expert, if any, are validated independently: a shared expert compressed
         // otherwise than the routed ones runs on batched GEMV dispatches of its own.
-        const bool has_shared = config.num_shared_expert > 0 && node.get_dependencies().size() > static_cast<size_t>(Idx::SHARED_GATE_WEIGHT);
+        const bool has_shared = has_shared_expert(config, node.get_dependencies().size());
         for (const bool shared : {false, true}) {
             if (shared && !has_shared) {
                 continue;

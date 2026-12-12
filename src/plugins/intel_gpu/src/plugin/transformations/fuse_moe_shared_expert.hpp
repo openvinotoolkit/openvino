@@ -60,21 +60,12 @@ public:
  * group-compressed or per-channel compressed decompression chains: their constants are passed as
  * [1, N, groups, group_size] weights and [1, N, groups, 1] scale / zp (one group for per-channel), and gate_gate is
  * folded into a dense f16 [hidden] vector. The fused primitive computes the shared expert next to the routed ones,
- * which removes four FullyConnected and the eltwise ops per layer. The rewrite is applied when:
- *  - the shared expert reads the MOE input x, optionally reshaped, and the Add does not broadcast (the fused node
- *    produces the MOE output shape);
- *  - the MOE and the nodes between it and the Add have no other consumer (another consumer would keep the routed-only
- *    MOE alive and compute the experts twice, or would receive the shared expert contribution);
- *  - the routed experts are u3, 4 or 8-bit SwiGLU experts without a shared expert, which the primitive takes (the kernels
- *    apply the routed activation to the shared expert);
- *  - the shared expert is one the primitive takes too, whatever its weight types and zero point forms are: the routed and the
- *    shared experts are validated independently (is_supported_expert_compression). A shared expert compressed otherwise than
- *    the routed ones decodes on GEMV dispatches of its own, or on OneDNN if no GEMV kernel takes it;
- *  - a u3 shared expert is u3 in all its GEMMs, next to u3 routed experts; its u3 zero points become u8 (OneDNN takes no
- *    u3 zero points), as MoeOpFusion makes them for the routed experts;
- *  - each shared GEMM has the shape of the routed GEMM, and the shared GEMMs have one group size, or one group per row
- *    (per-channel);
- *  - the shared expert is scaled by the sigmoid gate, one value per token, which the kernels always apply.
+ * which removes four FullyConnected and the eltwise ops per layer. The rewrite requires:
+ *  - the shared expert reads the MOE input x: the fused node feeds it the same tensor;
+ *  - no other consumer of the MOE and the nodes up to the Add: it would keep the routed-only MOE alive and compute the
+ *    experts twice, or would receive the shared expert contribution;
+ *  - the sigmoid gate, which the kernels always apply to the shared expert.
+ * u3 zero points of the shared expert become u8, as OneDNN takes no u3 zero points.
  */
 class FuseMOECompressedSharedExpert : public ov::pass::MatcherPass {
 public:

@@ -68,6 +68,20 @@ enum class MOE3GemmInputIndex : uint8_t {
 
 struct MoE3GemmRuntimeParams : public ImplRuntimeParams {};
 
+// Whether the primitive has a shared expert, given its config and input count
+inline bool has_shared_expert(const cldnn::MOECompressed::Config& config, size_t input_count) {
+    return config.num_shared_expert > 0 && input_count > static_cast<size_t>(MOE3GemmInputIndex::SHARED_GATE_GATE_WEIGHT);
+}
+
+inline bool has_shared_expert(const RuntimeParams& params) {
+    return has_shared_expert(params.typed_desc<cldnn::moe_3gemm_fused_compressed>()->_config, params.input_layouts.size());
+}
+
+// Whether a GEMM has a zero point: symmetric GEMMs keep an empty placeholder while the others of the layer may be asymmetric
+inline bool gemm_has_zp(bool config_has_zp, const cldnn::layout& zp) {
+    return config_has_zp && zp.data_type != ov::element::Type_t::dynamic && zp.count() != 0;
+}
+
 // Weight group size of a projection with K = k. group_size == SIZE_MAX means per-channel compression: a single group
 // spans the whole K
 inline size_t get_group_size(const cldnn::MOECompressed::Config& config, size_t k) {

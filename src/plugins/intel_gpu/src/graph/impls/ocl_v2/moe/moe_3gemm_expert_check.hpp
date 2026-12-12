@@ -12,6 +12,19 @@
 
 namespace ov::intel_gpu::ocl {
 
+// Weight types of the experts the moe_3gemm_swiglu_opt primitive takes. u3 runs prefill, and decode where the u3 batched
+// GEMV doesn't apply, on the grouped GEMM path.
+inline const ov::element::TypeVector& get_moe_compressed_weight_types() {
+    static const ov::element::TypeVector types{ov::element::u4, ov::element::i4, ov::element::u8, ov::element::i8, ov::element::u3};
+    return types;
+}
+
+// Zero point types of the experts the moe_3gemm_swiglu_opt primitive takes
+inline const ov::element::TypeVector& get_moe_zero_point_types() {
+    static const ov::element::TypeVector types{ov::element::u4, ov::element::i4, ov::element::u8, ov::element::i8};
+    return types;
+}
+
 // Compression of one expert GEMM. The zero point is dynamic for a symmetric GEMM.
 struct MoeGemmCompression {
     ov::element::Type weight;
@@ -23,10 +36,7 @@ struct MoeGemmCompression {
 // and down GEMMs. The primitive validates the routed and the shared experts independently with it, and the shared expert
 // fusion creates only what it accepts.
 inline bool is_supported_expert_compression(const std::array<MoeGemmCompression, 3>& gemms) {
-    // u3 runs prefill, and decode where the u3 batched GEMV doesn't apply, on the grouped GEMM path
-    static constexpr std::array supported_weights = {ov::element::u4, ov::element::i4, ov::element::u8, ov::element::i8, ov::element::u3};
-    static constexpr std::array supported_zps = {ov::element::u4, ov::element::i4, ov::element::u8, ov::element::i8};
-    const auto contains = [](const auto& types, ov::element::Type type) {
+    const auto contains = [](const ov::element::TypeVector& types, ov::element::Type type) {
         return std::find(types.begin(), types.end(), type) != types.end();
     };
     const auto is_signed = [](ov::element::Type type) {
@@ -34,7 +44,7 @@ inline bool is_supported_expert_compression(const std::array<MoeGemmCompression,
     };
     for (size_t i = 0; i < gemms.size(); ++i) {
         const auto& gemm = gemms[i];
-        if (!contains(supported_weights, gemm.weight) || gemm.scale != ov::element::f16) {
+        if (!contains(get_moe_compressed_weight_types(), gemm.weight) || gemm.scale != ov::element::f16) {
             return false;
         }
         const bool has_zp = gemm.zp != ov::element::dynamic;
@@ -48,7 +58,7 @@ inline bool is_supported_expert_compression(const std::array<MoeGemmCompression,
             // u3 never runs it (the u3 GEMV or OneDNN do) and its zp is u8, so it is exempt.
             const bool zp_width_ok =
                 gemm.weight == ov::element::u3 || gemm.zp.bitwidth() == gemm.weight.bitwidth() || (gemm.weight.bitwidth() == 4 && gemm.zp == ov::element::u8);
-            if (!contains(supported_zps, gemm.zp) || !zp_width_ok) {
+            if (!contains(get_moe_zero_point_types(), gemm.zp) || !zp_width_ok) {
                 return false;
             }
         }
