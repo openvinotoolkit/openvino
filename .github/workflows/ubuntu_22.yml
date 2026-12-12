@@ -153,7 +153,6 @@ jobs:
       build-rpm-packages: false
       build-additional-python-packages: true
       build-samples: true
-      generate-gguf-fixtures: true
       target-branch: ${{ inputs.target-branch }}
       cmake-options: >-
             -G 'Ninja Multi-Config'

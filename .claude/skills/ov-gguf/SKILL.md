@@ -59,8 +59,6 @@ converters; builders and validation differ. Registration or conversion alone nev
 - **Test build.** New translator or builder sources go into the explicit `FRONTEND_SRCS` list in
   `tests/CMakeLists.txt`, or the test binary fails to link. Run `ov_gguf_frontend_tests` unfiltered
   before finishing: the op-coverage gate runs in teardown, so check the exit status.
-  `GGUFArchConversion` skips without generated headers unless `OV_GGUF_REQUIRE_ARCH_FIXTURES=1`
-  requires them; generate them with [gen_arch_fixtures.py](../../../src/frontends/gguf/tests/gen_arch_fixtures.py) `--fetch`.
   Check actual selected counts and skips; registration, conversion, decoder numerics and
   GenAI media/API integration establish different levels of support. Use the
   [coverage helper](references/preflight.md#test-selection-and-required-fixtures) for repeated batches;
@@ -85,7 +83,7 @@ converters; builders and validation differ. Registration or conversion alone nev
   architectures/graphs is a defect to fix, not a reference to refresh. Report the changed groups
   (or 0 changed) in the PR and follow the review policy for intended updates.
 - **Shared changes.** Translator, VIEW/`op_case` or shared block changes rerun
-  `GGUFArchitectureAccuracy`, `GGUFArchConversion` and the mmproj suites, not just the target model.
+  `GGUFArchitectureAccuracy`, the graph regression catalog and the mmproj suites, not just the target model.
 - **Long runs.** Redirect output to a file, keep the launched PID and stop only that process. Large quantized
   MoE checkpoints can expand at CPU compilation; check memory before starting one.
 - **Ineffective rebuilds.** Verify graph attributes, plugin/executor parameters and the linked,
