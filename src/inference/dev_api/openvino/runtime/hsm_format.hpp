@@ -468,8 +468,8 @@ private:
  * @brief View over a multi-blob HSM file, providing access to individual blob containers.
  *
  * This class allows iterating over and accessing the #BlobMagic::single containers within a multi-blob HSM file,
- * skipping over shared-context containers.
-
+ * skipping over shared-context containers and the zero padding up to the next `ov::util::min_page_alignment`
+ * boundary, where every container starts.
  */
 class OPENVINO_RUNTIME_API MultiBlobView {
 public:

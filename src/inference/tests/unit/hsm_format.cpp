@@ -65,12 +65,17 @@ std::vector<uint8_t> make_multi_blob_container(size_t blob_count) {
     return buffer;
 }
 
+// Appends `container` at the next page-alignment boundary of `buffer`, zero-filling the gap.
+void append_aligned(std::vector<uint8_t>& buffer, const std::vector<uint8_t>& container) {
+    buffer.resize(ov::util::align_size_up(buffer.size(), ov::util::min_page_alignment));
+    buffer.insert(buffer.end(), container.begin(), container.end());
+}
+
 // Mandatory shared-context container (MULTI) followed by blob_count model containers (SINGLE).
 std::vector<uint8_t> make_multi_blob_file(size_t blob_count) {
     std::vector<uint8_t> buffer = make_multi_container({}, {});
     for (size_t i = 0; i < blob_count; ++i) {
-        const auto blob = make_single_blob_container({}, {});
-        buffer.insert(buffer.end(), blob.begin(), blob.end());
+        append_aligned(buffer, make_single_blob_container({}, {}));
     }
     return buffer;
 }
@@ -524,12 +529,27 @@ TEST(HsmMultiBlobViewTest, reads_multiple_blobs) {
     }
 }
 
+TEST(HsmMultiBlobViewTest, reads_a_file_with_final_padding) {
+    auto blob = make_multi_blob_file(2);
+    blob.resize(ov::util::align_size_up(blob.size(), ov::util::min_page_alignment));
+    const hsm::MultiBlobView view(blob.data(), blob.size());
+
+    EXPECT_EQ(view.blob_count(), 2u);
+}
+
+TEST(HsmMultiBlobViewTest, does_not_find_a_container_that_is_not_aligned) {
+    auto buffer = make_multi_container({}, {});
+    const auto blob0 = make_single_blob_container({}, {});
+    buffer.insert(buffer.end(), blob0.begin(), blob0.end());  // right after the shared context, no padding
+    const hsm::MultiBlobView view(buffer.data(), buffer.size());
+
+    EXPECT_EQ(view.blob_count(), 0u);
+}
+
 TEST(HsmMultiBlobViewTest, skips_optional_shared_context_between_blobs) {
-    auto buffer = make_multi_blob_file(1);                    // mandatory shared context + 1 blob
-    const auto extra_context = make_multi_container({}, {});  // optional shared-context update
-    buffer.insert(buffer.end(), extra_context.begin(), extra_context.end());
-    const auto blob1 = make_single_blob_container({}, {});
-    buffer.insert(buffer.end(), blob1.begin(), blob1.end());
+    auto buffer = make_multi_blob_file(1);                 // mandatory shared context + 1 blob
+    append_aligned(buffer, make_multi_container({}, {}));  // optional shared-context update
+    append_aligned(buffer, make_single_blob_container({}, {}));
 
     const hsm::MultiBlobView view(buffer.data(), buffer.size());
     ASSERT_EQ(view.blob_count(), 2u);  // the extra shared-context container doesn't count as a blob
@@ -551,7 +571,7 @@ TEST(HsmMultiBlobViewTest, stops_on_oversized_total_size) {
 
 TEST(HsmMultiBlobViewTest, stops_on_invalid_magic) {
     auto blob = make_multi_blob_file(1);
-    const auto second_container_offset = sizeof(hsm::Header);
+    const auto second_container_offset = ov::util::min_page_alignment;
     blob[second_container_offset] = 'X';  // corrupt the blob's magic to neither single nor multi
 
     const hsm::MultiBlobView view(blob.data(), blob.size());
@@ -562,8 +582,8 @@ TEST(HsmMultiBlobViewTest, blob_view_excludes_following_containers) {
     auto buffer = make_multi_container({}, {});  // mandatory shared context
     const auto blob0 = make_single_blob_container({}, {});
     const auto blob1 = make_single_blob_container({'O', 'V'}, {});  // different size than blob0
-    buffer.insert(buffer.end(), blob0.begin(), blob0.end());
-    buffer.insert(buffer.end(), blob1.begin(), blob1.end());
+    append_aligned(buffer, blob0);
+    append_aligned(buffer, blob1);
 
     const hsm::MultiBlobView view(buffer.data(), buffer.size());
     ASSERT_EQ(view.blob_count(), 2u);
@@ -578,8 +598,7 @@ TEST(HsmMultiBlobViewTest, stops_on_mismatched_major_version) {
     auto header = hsm::Header::view(buffer.data());
     header.version_major = hsm::FormatVersion::major + 1;
     std::memcpy(buffer.data(), &header, sizeof(header));
-    const auto blob0 = make_single_blob_container({}, {});
-    buffer.insert(buffer.end(), blob0.begin(), blob0.end());
+    append_aligned(buffer, make_single_blob_container({}, {}));
 
     const hsm::MultiBlobView view(buffer.data(), buffer.size());
     EXPECT_EQ(view.blob_count(), 0u);  // can't trust framing past an unsupported major version
