@@ -322,7 +322,7 @@ ov::SupportedOpsMap DriverCompilerAdapter::query(const std::shared_ptr<const ov:
 }
 
 uint32_t DriverCompilerAdapter::get_version() const {
-    return _zeroInitStruct->getCompilerVersion();
+    return ZE_MAKE_VERSION(_compilerProperties.compilerVersion.major, _compilerProperties.compilerVersion.minor);
 }
 
 std::vector<std::string> DriverCompilerAdapter::get_supported_options() const {

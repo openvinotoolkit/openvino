@@ -11,8 +11,9 @@
 namespace intel_npu {
 
 ZeroContext::ZeroContext(const std::shared_ptr<ZeroDriver>& driver)
-    : _log("NPUZeroContext", Logger::global().level()),
-      _driver(driver) {
+    : _driver(driver),
+      _log("NPUZeroContext", Logger::global().level()) {
+    _log.debug("Initialize");
     OPENVINO_ASSERT(_driver != nullptr, "The driver of the level zero context is null");
 
     // Create context - share between the compiler and the backend
@@ -21,6 +22,43 @@ ZeroContext::ZeroContext(const std::shared_ptr<ZeroDriver>& driver)
     THROW_ON_FAIL_FOR_LEVELZERO("zeContextCreate", zeContextCreate(_driver->getDriver(), &context_desc, &ctx));
     _context.store(ctx);
     _log.debug("Initialize complete");
+}
+
+uint64_t ZeroContext::getAllocMemSize() const {
+    ze_graph_memory_query_t query{};
+    ze_result_t result =
+        _driver->getGraphDdiTable().pfnQueryContextMemory(_context.load(), ZE_GRAPH_QUERY_MEMORY_DDR, &query);
+    THROW_ON_FAIL_FOR_LEVELZERO_EXT("pfnQueryContextMemory", result, _driver->getGraphDdiTable());
+
+    return query.allocated;
+}
+
+uint64_t ZeroContext::getTotalMemSize() const {
+#define LEGACY_MAX_MEM_ALLOC_SIZE_BYTES (2147483648)  // 2GB in base-2
+
+    ze_graph_memory_query_t query{};
+    ze_result_t result =
+        _driver->getGraphDdiTable().pfnQueryContextMemory(_context.load(), ZE_GRAPH_QUERY_MEMORY_DDR, &query);
+    THROW_ON_FAIL_FOR_LEVELZERO_EXT("pfnQueryContextMemory", result, _driver->getGraphDdiTable());
+
+    // For drivers with graph_extension < 1.9 we report fixed 2GB max allocation size (old drivers don't support more)
+    // For drivers with graph_extension > 1.9 we report the value they return
+    const uint32_t graph_ext_version = _driver->getExtensionVersion(ZE_GRAPH_EXT_NAME);
+    if (graph_ext_version >= ZE_MAKE_VERSION(1, 9)) {
+        // we are safe here, can return the value directly from driver
+        return query.total;
+    }
+#if defined(_WIN32) || defined(__CYGWIN__)
+    // Special case for windows drivers with graph_extension v 1.8
+    if (graph_ext_version == ZE_MAKE_VERSION(1, 8)) {
+        // query here returns total system memory in KB, which we need to
+        // divide by 2 (OS limitation) and convert to bytes
+        return (query.total << 9);
+    }
+#endif
+
+    // Default for older drivers: return 2GB
+    return LEGACY_MAX_MEM_ALLOC_SIZE_BYTES;
 }
 
 void ZeroContext::setProperties() {
@@ -70,9 +108,8 @@ void ZeroContext::destroyLocked() {
 }
 
 ZeroContext::~ZeroContext() {
-    std::lock_guard<std::mutex> lock(_mutex);
     try {
-        destroyLocked();
+        destroy();
     } catch (const std::exception& e) {
         _log.error("Exception during context destruction: %s", e.what());
     } catch (...) {

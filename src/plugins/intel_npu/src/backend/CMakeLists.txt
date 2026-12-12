@@ -6,7 +6,7 @@ set(TARGET_NAME "openvino_npu_level_zero_backend")
 
 set(SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/include/zero_backend.hpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/include/zero_device.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/zero_engine_device.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/zero_dynamic_infer_request.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/zero_dynamic_pipeline.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/zero_infer_request.hpp
@@ -14,7 +14,7 @@ set(SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/include/zero_profiling.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/zero_variable_state.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/zero_backend.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/zero_device.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/zero_engine_device.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/zero_dynamic_infer_request.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/zero_dynamic_pipeline.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/zero_infer_request.cpp

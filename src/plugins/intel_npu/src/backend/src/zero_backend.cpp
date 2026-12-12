@@ -7,7 +7,7 @@
 #include <vector>
 
 #include "intel_npu/config/options.hpp"
-#include "zero_device.hpp"
+#include "zero_engine_device.hpp"
 
 namespace intel_npu {
 
@@ -16,7 +16,7 @@ ZeroEngineBackend::ZeroEngineBackend() : _logger("ZeroEngineBackend", Logger::gl
 
     _initStruct = ZeroInitStructsHolder::getInstance();
 
-    auto device = std::make_shared<ZeroDevice>(_initStruct);
+    auto device = std::make_shared<ZeroEngineDevice>(_initStruct);
     _devices.emplace(std::make_pair(device->getName(), device));
     _logger.debug("ZeroEngineBackend - initialize completed");
 }
@@ -26,7 +26,7 @@ uint32_t ZeroEngineBackend::getDriverVersion() const {
 }
 
 uint32_t ZeroEngineBackend::getGraphExtVersion() const {
-    return _initStruct->getGraphExtVersion();
+    return _initStruct->getGraphDdiTable().version();
 }
 
 bool ZeroEngineBackend::isCommandQueueExtSupported() const {
