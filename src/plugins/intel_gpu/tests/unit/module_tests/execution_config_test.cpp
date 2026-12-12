@@ -2,24 +2,143 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "test_utils.h"
+#include "intel_gpu/runtime/execution_config.hpp"
+#include "../../functional/scoped_environment_variable.hpp"
 
+#include <filesystem>
+#include <fstream>
+#include <variant>
+#include <vector>
+
+#include "common_test_utils/common_utils.hpp"
+#include "intel_gpu/graph/serialization/binary_buffer.hpp"
+#include "intel_gpu/graph/serialization/string_serializer.hpp"
 #include "intel_gpu/plugin/remote_context.hpp"
 #include "intel_gpu/runtime/debug_configuration.hpp"
-#include "intel_gpu/runtime/execution_config.hpp"
-
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/multiply.hpp"
-#include "openvino/op/parameter.hpp"
 #include "openvino/op/paged_attention.hpp"
+#include "openvino/op/parameter.hpp"
 #include "openvino/op/subtract.hpp"
 #include "ov_ops/moe_compressed.hpp"
+#include "test_utils.h"
 
 using namespace cldnn;
 using namespace ov::intel_gpu;
 using namespace ::tests;
+
+namespace {
+struct PreMixedSwiGLUConfig : ExecutionConfig {
+    void save(ov::AttributeVisitor& visitor) {
+        auto properties = m_user_properties;
+        properties.erase(ov::intel_gpu::export_hsm_format.name());
+        properties.erase(ov::intel_gpu::enable_experimental_mixed_swiglu.name());
+        visitor.on_attribute("m_user_properties", properties);
+        for (auto& [name, option] : m_options_map) {
+            if (name != ov::intel_gpu::export_hsm_format.name() && name != ov::intel_gpu::enable_experimental_mixed_swiglu.name()) {
+                visitor.on_attribute(name + "__internal", option);
+            }
+        }
+    }
+};
+
+struct HostConfigValues {
+    std::vector<std::variant<bool, size_t, std::string>> values;
+    size_t read_index = 0;
+
+    template <typename T>
+    HostConfigValues& operator<<(const T& value) {
+        values.emplace_back(value);
+        return *this;
+    }
+
+    template <typename T>
+    HostConfigValues& operator>>(T& value) {
+        value = std::get<T>(values.at(read_index++));
+        return *this;
+    }
+};
+}  // namespace
+
+TEST(execution_config, mixed_swiglu_option_roundtrip_without_device) {
+    PreMixedSwiGLUConfig legacy;
+    HostConfigValues legacy_values;
+    ov::OstreamAttributeVisitor<HostConfigValues> legacy_writer(legacy_values);
+    legacy.save(legacy_writer);
+
+    for (bool enabled : {false, true}) {
+        SCOPED_TRACE(enabled);
+        ExecutionConfig source;
+        source.set_property(ov::intel_gpu::enable_experimental_mixed_swiglu(enabled));
+        HostConfigValues values;
+        ov::OstreamAttributeVisitor<HostConfigValues> writer(values);
+        source.visit_attributes(writer);
+        if (!enabled) {
+            EXPECT_EQ(values.values, legacy_values.values);
+        }
+
+        ExecutionConfig restored;
+        restored.set_property(ov::intel_gpu::enable_experimental_mixed_swiglu(!enabled));
+        ov::IstreamAttributeVisitor<HostConfigValues> reader(values);
+        restored.visit_attributes(reader);
+        EXPECT_EQ(restored.get_enable_experimental_mixed_swiglu(), enabled);
+        EXPECT_EQ(values.read_index, values.values.size());
+    }
+}
+
+TEST(execution_config, mixed_swiglu_preserves_legacy_option_layout) {
+    auto& engine = get_test_engine();
+    PreMixedSwiGLUConfig legacy;
+    std::stringstream legacy_storage;
+    BinaryOutputBuffer legacy_output(legacy_storage);
+    ov::OstreamAttributeVisitor<BinaryOutputBuffer> legacy_writer(legacy_output);
+    legacy.save(legacy_writer);
+
+    ExecutionConfig candidate;
+    candidate.set_user_property({ov::intel_gpu::enable_experimental_mixed_swiglu(false)});
+    std::stringstream candidate_storage;
+    BinaryOutputBuffer candidate_output(candidate_storage);
+    ov::OstreamAttributeVisitor<BinaryOutputBuffer> candidate_writer(candidate_output);
+    candidate.visit_attributes(candidate_writer);
+    EXPECT_EQ(candidate_storage.str(), legacy_storage.str());
+
+    ExecutionConfig restored;
+    restored.set_property(ov::intel_gpu::enable_experimental_mixed_swiglu(true));
+    BinaryInputBuffer input(legacy_storage, engine);
+    ov::IstreamAttributeVisitor<BinaryInputBuffer> reader(input);
+    restored.visit_attributes(reader);
+    EXPECT_FALSE(restored.get_enable_experimental_mixed_swiglu());
+    EXPECT_EQ(input.get_offset(), legacy_storage.str().size());
+}
+
+TEST(execution_config, mixed_swiglu_named_option_roundtrip) {
+    auto& engine = get_test_engine();
+    for (bool enabled : {false, true}) {
+        SCOPED_TRACE(enabled);
+        ExecutionConfig source;
+        source.set_property(ov::intel_gpu::enable_experimental_mixed_swiglu(enabled));
+        source.finalize(engine);
+        std::stringstream storage;
+        BinaryOutputBuffer output(storage);
+        ov::OstreamAttributeVisitor<BinaryOutputBuffer> writer(output);
+        source.visit_attributes(writer);
+        constexpr uint32_t sentinel = 0x1234ABCD;
+        output << sentinel;
+
+        ExecutionConfig restored;
+        restored.set_property(ov::intel_gpu::enable_experimental_mixed_swiglu(!enabled));
+        BinaryInputBuffer input(storage, engine);
+        ov::IstreamAttributeVisitor<BinaryInputBuffer> reader(input);
+        restored.visit_attributes(reader);
+        restored.finalize(engine);
+        EXPECT_EQ(restored.get_enable_experimental_mixed_swiglu(), enabled);
+        uint32_t actual = 0;
+        input >> actual;
+        EXPECT_EQ(actual, sentinel);
+    }
+}
 
 // Build a model with MatMul (compressed weights) + PagedAttention stub.
 // PA node triggers is_paged_attention_model detection in apply_model_specific_options.
@@ -394,50 +513,45 @@ TEST(execution_config, profiling_not_auto_enabled_without_onednn_verbose) {
 }
 #endif  // ENABLE_ONEDNN_FOR_GPU
 
-#ifdef ENABLE_DEBUG_CAPS
-// Sets an environment variable for the lifetime of the guard and restores the previous state on destruction.
-class ScopedEnvVar {
-public:
-    ScopedEnvVar(std::string name, const std::string& value) : m_name(std::move(name)) {
-        if (const char* prev = std::getenv(m_name.c_str())) {
-            m_had_prev = true;
-            m_prev = prev;
+TEST(execution_config, mixed_swiglu_environment_does_not_override_property) {
+    auto& engine = get_test_engine();
+    for (const char* value : {"0", "false", "off", "no", "1", "true", "on", "yes", "invalid"}) {
+        SCOPED_TRACE(value);
+        ScopedEnvironmentVariable env("OV_GPU_ENABLE_EXPERIMENTAL_MIXED_SWIGLU", value);
+        for (bool enabled : {false, true}) {
+            ExecutionConfig config;
+            config.set_user_property(ov::intel_gpu::enable_experimental_mixed_swiglu(enabled));
+            config.finalize(engine);
+            EXPECT_EQ(config.get_enable_experimental_mixed_swiglu(), enabled);
         }
-        set(value);
     }
+}
 
-    ~ScopedEnvVar() {
-        if (m_had_prev)
-            set(m_prev);
-        else
-            unset();
+TEST(execution_config, mixed_swiglu_config_file_does_not_override_property) {
+    struct TestConfig : ExecutionConfig {
+        using ExecutionConfig::apply_config_options;
+    };
+    const auto path = ov::test::utils::generateTestFilePrefix() + "_swiglu_config.json";
+    struct FileCleanup {
+        std::string path;
+        ~FileCleanup() {
+            std::filesystem::remove(path);
+        }
+    } cleanup{path};
+    {
+        std::ofstream file(path);
+        ASSERT_TRUE(file.is_open());
+        file << R"({"GPU": {"GPU_ENABLE_EXPERIMENTAL_MIXED_SWIGLU": "true", "GPU_USE_ONEDNN": "false"}})";
+        ASSERT_TRUE(file.good());
     }
+    TestConfig config;
+    config.set_property(ov::intel_gpu::enable_experimental_mixed_swiglu(false), ov::intel_gpu::use_onednn(true));
+    config.apply_config_options("GPU", path);
+    EXPECT_FALSE(config.get_enable_experimental_mixed_swiglu());
+    EXPECT_FALSE(config.get_use_onednn());
+}
 
-    ScopedEnvVar(const ScopedEnvVar&) = delete;
-    ScopedEnvVar& operator=(const ScopedEnvVar&) = delete;
-
-private:
-    void set(const std::string& value) {
-#    ifdef _WIN32
-        _putenv_s(m_name.c_str(), value.c_str());
-#    else
-        ::setenv(m_name.c_str(), value.c_str(), 1);
-#    endif
-    }
-
-    void unset() {
-#    ifdef _WIN32
-        _putenv_s(m_name.c_str(), "");
-#    else
-        ::unsetenv(m_name.c_str());
-#    endif
-    }
-
-    std::string m_name;
-    std::string m_prev;
-    bool m_had_prev = false;
-};
-
+#ifdef ENABLE_DEBUG_CAPS
 // The profiling dump options turn on queue profiling. PluginConfig::finalize() applies environment variables after
 // finalize_impl(), so an option that comes from the environment has to be detected as well.
 TEST(execution_config, profiling_auto_enabled_by_profiling_dump_env_options) {
@@ -445,7 +559,7 @@ TEST(execution_config, profiling_auto_enabled_by_profiling_dump_env_options) {
     auto ctx = std::make_shared<RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
 
     for (const char* env_name : {"OV_GPU_DUMP_PROFILING_DATA_PATH", "OV_GPU_AVERAGE_COUNTERS"}) {
-        ScopedEnvVar env(env_name, "profiling_dump");
+        ScopedEnvironmentVariable env(env_name, "profiling_dump");
 
         ExecutionConfig config;
         config.finalize(ctx.get(), nullptr);

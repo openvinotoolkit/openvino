@@ -137,6 +137,12 @@ Graph::Graph(cldnn::BinaryInputBuffer &ib, const RemoteContextImpl::Ptr& context
 
     IstreamAttributeVisitor<cldnn::BinaryInputBuffer> visitor(ib);
     m_config.visit_attributes(visitor);
+    const auto& swiglu_option = ov::intel_gpu::enable_experimental_mixed_swiglu;
+    if (config.get_user_properties().count(swiglu_option.name()) != 0) {
+        if (config.get_enable_experimental_mixed_swiglu() != m_config.get_enable_experimental_mixed_swiglu()) {
+            OPENVINO_THROW("Cannot override the compiled experimental SwiGLU option when importing a model");
+        }
+    }
     m_config.set_user_property(config.get_user_properties()); // Copy user properties if those were modified on import call
     m_config.set_user_property({ov::hint::model(std::shared_ptr<const ov::Model>(nullptr))});
     m_config.finalize(context.get(), nullptr);
@@ -538,9 +544,13 @@ std::shared_ptr<ov::Model> Graph::get_runtime_model(std::vector<cldnn::primitive
                     }
                 } else if (node.is_type<cldnn::fully_connected>()) {
                     auto fc_prim = node.as<cldnn::fully_connected>().get_primitive();
-                    if (fc_prim->decompression_scale.is_valid()) {
-                        auto wei_layout = node.get_input_layout(1);
+                    auto wei_layout = node.get_input_layout(1);
+                    if (fc_prim->decompression_scale.is_valid() ||
+                        (m_config.get_enable_experimental_mixed_swiglu() && node.get_input_layout(0).data_type == cldnn::data_types::f32 &&
+                         wei_layout.data_type == cldnn::data_types::f16)) {
                         info["weights_precision"] = ov::element::Type(wei_layout.data_type).get_type_name();
+                    }
+                    if (fc_prim->decompression_scale.is_valid()) {
                         if (fc_prim->decompression_zero_point.is_valid()) {
                             size_t zp_idx = fc_prim->input.size() + 1 /*weights*/
                                             + (fc_prim->bias.is_valid() ? 1 : 0)

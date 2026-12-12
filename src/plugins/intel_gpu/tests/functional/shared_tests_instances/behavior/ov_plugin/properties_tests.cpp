@@ -4,11 +4,19 @@
 
 #include "behavior/ov_plugin/properties_tests.hpp"
 
+#include <filesystem>
 #include <openvino/runtime/auto/properties.hpp>
+#include <sstream>
+#include <string>
 #include <thread>
+#include <utility>
 
+#include "common_test_utils/common_utils.hpp"
 #include "intel_gpu/runtime/internal_properties.hpp"
+#include "openvino/core/model.hpp"
+#include "openvino/op/parameter.hpp"
 #include "openvino/runtime/intel_gpu/properties.hpp"
+#include "scoped_environment_variable.hpp"
 
 using namespace ov::test::behavior;
 
@@ -655,7 +663,8 @@ TEST_P(OVGetMetricPropsTest_CACHING_PROPERTIES, smoke_GetMetricAndPrintNoThrow) 
                                                                ov::hint::activations_scale_factor.name(),
                                                                ov::hint::kv_cache_precision.name(),
                                                                ov::intel_gpu::runtime_type.name(),
-                                                               ov::intel_gpu::export_hsm_format.name()};
+                                                               ov::intel_gpu::export_hsm_format.name(),
+                                                               ov::intel_gpu::enable_experimental_mixed_swiglu.name()};
 
     OV_ASSERT_NO_THROW(caching_properties = ie.get_property(target_device, ov::internal::caching_properties));
 
@@ -670,6 +679,81 @@ TEST_P(OVGetMetricPropsTest_CACHING_PROPERTIES, smoke_GetMetricAndPrintNoThrow) 
         ASSERT_TRUE(std::find(caching_properties.begin(), caching_properties.end(), property_name) !=
                     caching_properties.end());
     }
+}
+
+TEST_P(OVGetMetricPropsTest_CACHING_PROPERTIES, smoke_GetCachingPropertiesDoesNotReadSwiGLUEnvironment) {
+    ov::Core core = ov::test::utils::create_core();
+    for (const char* value : {"false", "true"}) {
+        SCOPED_TRACE(value);
+        ScopedEnvironmentVariable env("OV_GPU_ENABLE_EXPERIMENTAL_MIXED_SWIGLU", value);
+        EXPECT_NO_THROW(core.get_property(target_device, ov::internal::caching_properties));
+    }
+}
+
+TEST_P(OVGetMetricPropsTest_CACHING_PROPERTIES, smoke_SwiGLUEnvironmentDoesNotInvalidateCache) {
+    ov::Core core = ov::test::utils::create_core();
+    const auto cache = ov::test::utils::generateTestFilePrefix() + "_swiglu_cache";
+    struct CacheCleanup {
+        std::string path;
+        ~CacheCleanup() {
+            std::error_code error;
+            std::filesystem::remove_all(path, error);
+            EXPECT_FALSE(error) << error.message();
+        }
+    } cleanup{cache};
+    core.set_property(ov::cache_dir(cache));
+    auto parameter = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 1});
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{parameter}, ov::ParameterVector{parameter});
+    ScopedEnvironmentVariable clear_env("OV_GPU_ENABLE_EXPERIMENTAL_MIXED_SWIGLU", "");
+    auto first = core.compile_model(model, target_device);
+    EXPECT_FALSE(first.get_property(ov::loaded_from_cache));
+    std::stringstream blob(std::ios::in | std::ios::out | std::ios::binary);
+    first.export_model(blob);
+    {
+        ScopedEnvironmentVariable env("OV_GPU_ENABLE_EXPERIMENTAL_MIXED_SWIGLU", "true");
+        EXPECT_NO_THROW(core.get_property(target_device, ov::internal::caching_properties));
+        EXPECT_NO_THROW(core.query_model(model, target_device));
+        EXPECT_NO_THROW(core.get_property(target_device, ov::max_batch_size.name(), ov::AnyMap{ov::hint::model(model)}));
+        auto cached = core.compile_model(model, target_device);
+        EXPECT_TRUE(cached.get_property(ov::loaded_from_cache));
+        EXPECT_FALSE(cached.get_property(ov::intel_gpu::enable_experimental_mixed_swiglu));
+        blob.seekg(0);
+        EXPECT_FALSE(core.import_model(blob, target_device).get_property(ov::intel_gpu::enable_experimental_mixed_swiglu));
+    }
+    EXPECT_TRUE(core.compile_model(model, target_device).get_property(ov::loaded_from_cache));
+}
+
+TEST_P(OVGetMetricPropsTest_CACHING_PROPERTIES, smoke_SwiGLUGlobalPropertyAndModelOverrideUseSeparateCaches) {
+    ov::Core core = ov::test::utils::create_core();
+    const auto cache = ov::test::utils::generateTestFilePrefix() + "_swiglu_global_cache";
+    struct CacheCleanup {
+        std::string path;
+        ~CacheCleanup() {
+            std::error_code error;
+            std::filesystem::remove_all(path, error);
+            EXPECT_FALSE(error) << error.message();
+        }
+    } cleanup{cache};
+    core.set_property(ov::cache_dir(cache));
+    core.set_property(target_device, ov::intel_gpu::enable_experimental_mixed_swiglu(true));
+    auto parameter = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 1});
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{parameter}, ov::ParameterVector{parameter});
+
+    auto global = core.compile_model(model, target_device);
+    EXPECT_TRUE(global.get_property(ov::intel_gpu::enable_experimental_mixed_swiglu));
+    EXPECT_FALSE(global.get_property(ov::loaded_from_cache));
+
+    auto overridden = core.compile_model(model, target_device, ov::intel_gpu::enable_experimental_mixed_swiglu(false));
+    EXPECT_FALSE(overridden.get_property(ov::intel_gpu::enable_experimental_mixed_swiglu));
+    EXPECT_FALSE(overridden.get_property(ov::loaded_from_cache));
+
+    auto cached_global = core.compile_model(model, target_device);
+    EXPECT_TRUE(cached_global.get_property(ov::intel_gpu::enable_experimental_mixed_swiglu));
+    EXPECT_TRUE(cached_global.get_property(ov::loaded_from_cache));
+
+    auto cached_override = core.compile_model(model, target_device, ov::intel_gpu::enable_experimental_mixed_swiglu(false));
+    EXPECT_FALSE(cached_override.get_property(ov::intel_gpu::enable_experimental_mixed_swiglu));
+    EXPECT_TRUE(cached_override.get_property(ov::loaded_from_cache));
 }
 
 INSTANTIATE_TEST_SUITE_P(nightly_OVGetMetricPropsTest,

@@ -2,20 +2,34 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "test_utils.h"
-#include "fusion_test_common.hpp"
-#include "primitive_inst.h"
-
-#include <intel_gpu/primitives/input_layout.hpp>
-#include <intel_gpu/primitives/quantize.hpp>
+#include <cmath>
+#include <intel_gpu/primitives/activation.hpp>
+#include <intel_gpu/primitives/crop.hpp>
+#include <intel_gpu/primitives/data.hpp>
+#include <intel_gpu/primitives/dynamic_quantize.hpp>
 #include <intel_gpu/primitives/eltwise.hpp>
 #include <intel_gpu/primitives/fully_connected.hpp>
+#include <intel_gpu/primitives/input_layout.hpp>
+#include <intel_gpu/primitives/quantize.hpp>
 #include <intel_gpu/primitives/swiglu.hpp>
-#include <intel_gpu/primitives/data.hpp>
-#include <intel_gpu/primitives/crop.hpp>
-#include <intel_gpu/primitives/dynamic_quantize.hpp>
+#include <intel_gpu/runtime/experimental_mixed_swiglu.hpp>
+#include <limits>
 
-#include <cmath>
+#include "fully_connected_inst.h"
+#include "fully_connected/fully_connected_kernel_swiglu_mixed.h"
+#include "fusion_test_common.hpp"
+#include "intel_gpu/op/fully_connected.hpp"
+#include "kernel_base.h"
+#include "openvino/opsets/opset13.hpp"
+#include "openvino/pass/manager.hpp"
+#include "openvino/runtime/core.hpp"
+#include "openvino/runtime/exec_model_info.hpp"
+#include "plugin/transformations/convert_matmul_to_fc.hpp"
+#include "plugin/transformations/experimental_mixed_swiglu.hpp"
+#include "primitive_inst.h"
+#include "swiglu/swiglu_kernel_base.h"
+#include "test_utils.h"
+#include "transformations/rt_info/disable_precision_conversion.hpp"
 
 using namespace cldnn;
 using namespace ::tests;
@@ -1415,6 +1429,800 @@ INSTANTIATE_TEST_SUITE_P(fusings_gpu, fc_fp16_swiglu_ocl, ::testing::ValuesIn(st
     fully_connected_test_params{ CASE_FC_FP16_INT4_SWIGLU_4, 2, 3 },
 }));
 
+TEST(smoke_fully_connected_mixed_swiglu, static_decode_both_gate_orders) {
+    auto& engine = get_test_engine();
+    if (!ov::intel_gpu::experimental_mixed_swiglu_supported(engine.get_device_info())) {
+        GTEST_SKIP() << "Required FP16 and subgroup features are unavailable";
+    }
+
+    constexpr size_t width = 64;
+    constexpr size_t rows = 128;
+    std::vector<float> input_data(width);
+    std::vector<ov::float16> weight_data(rows * width);
+    for (size_t i = 0; i < weight_data.size(); ++i) {
+        weight_data[i] = ov::float16(static_cast<float>(static_cast<int>(i % 13) - 6) * 0.02F);
+    }
+    const padding producer_padding({0, 0, 1, 2}, {0, 0, 2, 1});
+    for (size_t variant = 0; variant < 16; ++variant) {
+        const auto gate_index = variant % 2;
+        const bool logical_shapes = variant % 4 >= 2;
+        const bool profiling = variant % 8 >= 4;
+        const auto queue = variant >= 8 ? ov::intel_gpu::QueueTypes::out_of_order : ov::intel_gpu::QueueTypes::in_order;
+        SCOPED_TRACE(::testing::Message() << "gate_index=" << gate_index << " logical_shapes=" << logical_shapes << " profiling=" << profiling
+                                          << " out_of_order=" << (variant >= 8));
+        auto input_layout_value = logical_shapes ? layout{ov::PartialShape{1, 1, width}, data_types::f32, format::bfyx}
+                                                 : layout{data_types::f32, format::bfyx, tensor(1, 1, 1, width)};
+        auto weight_layout_value = logical_shapes ? layout{ov::PartialShape{rows, width}, data_types::f16, format::bfyx}
+                                                  : layout{data_types::f16, format::bfyx, tensor(rows, width, 1, 1)};
+        auto input = engine.allocate_memory(input_layout_value);
+        auto weights = engine.allocate_memory(weight_layout_value);
+        set_values(input, input_data);
+        set_values(weights, weight_data);
+        auto make_graph = [&] {
+            topology graph;
+            graph.add(input_layout("input", input->get_layout()));
+            graph.add(data("weights", weights));
+            activation producer("producer", input_info("input"), activation_func::relu);
+            producer.output_paddings = {producer_padding};
+            graph.add(producer);
+            graph.add(fully_connected("fc", input_info("producer"), "weights", "", data_types::f32, 3, 2));
+            graph.add(swiglu("swiglu", input_info("fc"), 2, rows / 2, ov::op::internal::GLU::GluType::Swish, gate_index, tensor(1, 1, 1, rows / 2)));
+            graph.add(reorder("output", input_info("swiglu"), format::bfyx, data_types::f32));
+            return graph;
+        };
+        auto reference_graph = make_graph();
+        auto fused_graph = make_graph();
+
+        auto reference_config = get_test_default_config(engine);
+        reference_config.set_property(ov::intel_gpu::optimize_data(true));
+        reference_config.set_property(ov::intel_gpu::allow_new_shape_infer(logical_shapes));
+        reference_config.set_property(ov::enable_profiling(profiling));
+        reference_config.set_property(ov::intel_gpu::queue_type(queue));
+        if (queue == ov::intel_gpu::QueueTypes::out_of_order) {
+            // oneDNN forces an in-order queue unless explicitly disabled.
+            reference_config.set_user_property(ov::intel_gpu::use_onednn(false));
+        }
+        auto fused_config = reference_config;
+        fused_config.set_property(ov::intel_gpu::enable_experimental_mixed_swiglu(true));
+        network reference(engine, reference_graph, reference_config);
+        network fused(engine, fused_graph, fused_config);
+        reference.set_input_data("input", input);
+        fused.set_input_data("input", input);
+        EXPECT_EQ(fused.get_stream().get_queue_type(), queue);
+        EXPECT_FALSE(fused.get_primitive("producer")->can_be_optimized());
+        const auto primitives = fused.get_primitives_info();
+        const auto mixed = std::find_if(primitives.begin(), primitives.end(), [](const primitive_info& info) {
+            return info.kernel_id.find("fully_connected_gpu_swiglu_mixed") != std::string::npos;
+        });
+        ASSERT_NE(mixed, primitives.end());
+        EXPECT_EQ(fused.get_primitive(mixed->original_id)->input_memory().get_layout().data_padding, producer_padding);
+        for (size_t trial = 0; trial < 3; ++trial) {
+            for (size_t i = 0; i < input_data.size(); ++i) {
+                input_data[i] = static_cast<float>(static_cast<int>((i + trial) % 9) - 4) * 0.1F;
+            }
+            set_values(input, input_data);
+            const auto ref_outputs = reference.execute();
+            const auto fused_outputs = fused.execute();
+            ASSERT_EQ(ref_outputs.size(), size_t{1});
+            ASSERT_EQ(fused_outputs.size(), size_t{1});
+            const auto ref = get_output_values_to_float(reference, ref_outputs.begin()->second);
+            const auto actual = get_output_values_to_float(fused, fused_outputs.begin()->second);
+            ASSERT_EQ(actual.size(), rows / 2);
+            ASSERT_EQ(actual.size(), ref.size());
+            for (size_t i = 0; i < actual.size(); ++i) {
+                EXPECT_NEAR(actual[i], ref[i], 2e-4F);
+            }
+        }
+        auto uses_mixed_kernel = [](network& net) {
+            const auto primitives = net.get_primitives_info();
+            return std::any_of(primitives.begin(), primitives.end(), [](const primitive_info& info) {
+                return info.kernel_id.find("fully_connected_gpu_swiglu_mixed") != std::string::npos;
+            });
+        };
+        EXPECT_TRUE(uses_mixed_kernel(fused));
+        EXPECT_FALSE(uses_mixed_kernel(reference));
+    }
+}
+
+TEST(smoke_fully_connected_mixed_swiglu, nonfinite_gate_values) {
+    auto& engine = get_test_engine();
+    if (!ov::intel_gpu::experimental_mixed_swiglu_supported(engine.get_device_info())) {
+        GTEST_SKIP() << "Required FP16 and subgroup features are unavailable";
+    }
+
+    constexpr size_t width = 64;
+    constexpr size_t outputs = 4;
+    auto input = engine.allocate_memory({data_types::f32, format::bfyx, tensor(1, 1, 1, width)});
+    auto weights = engine.allocate_memory({data_types::f16, format::bfyx, tensor(outputs * 2, width, 1, 1)});
+    set_values(input, std::vector<float>(width, 1.0F));
+    std::vector<ov::float16> weight_data(outputs * 2 * width, ov::float16(0.0F));
+    const auto infinity = std::numeric_limits<float>::infinity();
+    weight_data[0] = ov::float16(infinity);
+    weight_data[width] = ov::float16(-infinity);
+    weight_data[2 * width] = ov::float16(std::numeric_limits<float>::quiet_NaN());
+    for (size_t i = 0; i < outputs; ++i) {
+        weight_data[(outputs + i) * width] = ov::float16(1.0F);
+    }
+    set_values(weights, weight_data);
+
+    topology graph;
+    graph.add(input_layout("input", input->get_layout()));
+    graph.add(data("weights", weights));
+    graph.add(fully_connected("fc", input_info("input"), "weights", "", data_types::f32, 3, 2));
+    graph.add(swiglu("swiglu", input_info("fc"), 2, outputs, ov::op::internal::GLU::GluType::Swish, 0, tensor(1, 1, 1, outputs)));
+    graph.add(reorder("output", input_info("swiglu"), format::bfyx, data_types::f32));
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::enable_experimental_mixed_swiglu(true));
+    network fused(engine, graph, config);
+    fused.set_input_data("input", input);
+    const auto result = fused.execute();
+    ASSERT_EQ(result.size(), size_t{1});
+    const auto actual = get_output_values_to_float(fused, result.begin()->second);
+    ASSERT_EQ(actual.size(), outputs);
+    EXPECT_TRUE(std::isinf(actual[0]) && actual[0] > 0);
+    EXPECT_TRUE(std::isnan(actual[1]));
+    EXPECT_TRUE(std::isnan(actual[2]));
+    EXPECT_EQ(actual[3], 0.0F);
+    const auto primitives = fused.get_primitives_info();
+    EXPECT_TRUE(std::any_of(primitives.begin(), primitives.end(), [](const primitive_info& info) {
+        return info.kernel_id.find("fully_connected_gpu_swiglu_mixed") != std::string::npos;
+    }));
+}
+
+TEST(smoke_fully_connected_mixed_swiglu, padded_weights_and_output) {
+    auto& engine = get_test_engine();
+    if (!ov::intel_gpu::experimental_mixed_swiglu_supported(engine.get_device_info())) {
+        GTEST_SKIP() << "Required FP16 and subgroup features are unavailable";
+    }
+
+    constexpr size_t width = 64;
+    const padding weight_padding({1, 1, 1, 2}, {1, 2, 2, 1});
+    const padding output_padding({0, 0, 1, 2}, {0, 0, 2, 1});
+    for (size_t outputs : {size_t{1}, size_t{7}}) {
+        for (size_t gate_index : {size_t{0}, size_t{1}}) {
+            SCOPED_TRACE(::testing::Message() << "outputs=" << outputs << " gate=" << gate_index);
+            const layout weight_layout(ov::PartialShape{static_cast<int64_t>(2 * outputs), width}, data_types::f16, format::bfyx, weight_padding);
+            auto input = engine.allocate_memory({data_types::f32, format::bfyx, tensor(1, 1, 1, width)});
+            auto weights = engine.allocate_memory(weight_layout);
+            std::vector<ov::float16> logical_weights(2 * outputs * width);
+            std::vector<ov::float16> physical_weights(weight_layout.get_linear_size(), ov::float16(std::numeric_limits<float>::quiet_NaN()));
+            for (size_t row = 0; row < 2 * outputs; ++row) {
+                for (size_t col = 0; col < width; ++col) {
+                    const auto value = ov::float16(static_cast<float>(static_cast<int>((row * width + col) % 13) - 6) * 0.02F);
+                    logical_weights[row * width + col] = value;
+                    tensor position(0);
+                    position.batch[0] = static_cast<int32_t>(row);
+                    position.feature[0] = static_cast<int32_t>(col);
+                    physical_weights[weight_layout.get_linear_offset(position)] = value;
+                }
+            }
+            set_values(weights, physical_weights);
+            topology graph;
+            graph.add(input_layout("input", input->get_layout()));
+            graph.add(data("weights", weights));
+            graph.add(fully_connected("fc", input_info("input"), "weights", "", data_types::f32, 3, 2));
+            swiglu
+                glu("swiglu", input_info("fc"), 2, outputs, ov::op::internal::GLU::GluType::Swish, gate_index, tensor(1, 1, 1, static_cast<int32_t>(outputs)));
+            glu.output_paddings = {output_padding};
+            graph.add(glu);
+            graph.add(reorder("output", input_info("swiglu"), format::bfyx, data_types::f32));
+            auto config = get_test_default_config(engine);
+            config.set_property(ov::intel_gpu::optimize_data(true));
+            config.set_property(ov::intel_gpu::enable_experimental_mixed_swiglu(true));
+            network fused(engine, graph, config);
+            fused.set_input_data("input", input);
+            const auto primitives = fused.get_primitives_info();
+            const auto mixed = std::find_if(primitives.begin(), primitives.end(), [](const primitive_info& info) {
+                return info.kernel_id.find("fully_connected_gpu_swiglu_mixed") != std::string::npos;
+            });
+            ASSERT_NE(mixed, primitives.end());
+            const auto fc = std::dynamic_pointer_cast<fully_connected_inst>(fused.get_primitive(mixed->original_id));
+            ASSERT_NE(fc, nullptr);
+            EXPECT_EQ(fc->weights_memory()->get_layout().data_padding, weight_padding);
+            EXPECT_EQ(fc->output_memory().get_layout().data_padding, output_padding);
+            for (size_t trial = 0; trial < 3; ++trial) {
+                std::vector<float> values(width);
+                for (size_t col = 0; col < width; ++col) {
+                    values[col] = static_cast<float>(static_cast<int>((col + trial) % 9) - 4) * 0.1F;
+                }
+                set_values(input, values);
+                const auto result = fused.execute();
+                ASSERT_EQ(result.size(), size_t{1});
+                const auto actual = get_output_values_to_float(fused, result.begin()->second);
+                ASSERT_EQ(actual.size(), outputs);
+                for (size_t row = 0; row < outputs; ++row) {
+                    double gate = 0.0;
+                    double up = 0.0;
+                    for (size_t col = 0; col < width; ++col) {
+                        gate += static_cast<double>(logical_weights[(gate_index * outputs + row) * width + col]) * values[col];
+                        up += static_cast<double>(logical_weights[((1 - gate_index) * outputs + row) * width + col]) * values[col];
+                    }
+                    ASSERT_TRUE(std::isfinite(actual[row]));
+                    EXPECT_NEAR(actual[row], gate / (1.0 + std::exp(-gate)) * up, 2e-6);
+                }
+            }
+        }
+    }
+}
+
+TEST(smoke_fully_connected_mixed_swiglu, reordered_weights_fusion_and_decline) {
+    auto& engine = get_test_engine();
+    if (!ov::intel_gpu::experimental_mixed_swiglu_supported(engine.get_device_info())) {
+        GTEST_SKIP() << "Required FP16 and subgroup features are unavailable";
+    }
+
+    for (const auto& [width, outputs, should_fuse] : std::vector<std::tuple<size_t, size_t, bool>>{{64, 7, true}, {544, 127, false}}) {
+        SCOPED_TRACE(::testing::Message() << "width=" << width << " outputs=" << outputs);
+        const padding output_padding({0, 0, 1, 2}, {0, 0, 2, 1});
+        const layout weight_layout(ov::PartialShape{static_cast<int64_t>(2 * outputs), static_cast<int64_t>(width)}, data_types::f16, format::fbyx);
+        auto weights = engine.allocate_memory(weight_layout);
+        auto input = engine.allocate_memory({data_types::f32, format::bfyx, tensor(1, 1, 1, static_cast<int32_t>(width))});
+        std::vector<ov::float16> physical_weights(weight_layout.get_linear_size());
+        std::vector<ov::float16> logical_weights(2 * outputs * width);
+        for (size_t row = 0; row < 2 * outputs; ++row) {
+            for (size_t col = 0; col < width; ++col) {
+                const auto value = ov::float16(static_cast<float>(static_cast<int>((row + col) % 9) - 4) * 0.01F);
+                logical_weights[row * width + col] = value;
+                tensor position(0);
+                position.batch[0] = static_cast<int32_t>(row);
+                position.feature[0] = static_cast<int32_t>(col);
+                physical_weights[weight_layout.get_linear_offset(position)] = value;
+            }
+        }
+        set_values(weights, physical_weights);
+        std::vector<float> input_values(width);
+        for (size_t col = 0; col < width; ++col) {
+            input_values[col] = static_cast<float>(static_cast<int>(col % 7) - 3) * 0.1F;
+        }
+        set_values(input, input_values);
+
+        topology graph;
+        graph.add(input_layout("input", input->get_layout()));
+        graph.add(data("weights", weights));
+        graph.add(fully_connected("fc", input_info("input"), "weights", "", data_types::f32, 3, 2));
+        swiglu glu("swiglu", input_info("fc"), 2, outputs, ov::op::internal::GLU::GluType::Swish, 0, tensor(1, 1, 1, static_cast<int32_t>(outputs)));
+        glu.output_paddings = {output_padding};
+        graph.add(glu);
+        graph.add(reorder("output", input_info("swiglu"), format::bfyx, data_types::f32));
+        auto config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::optimize_data(true));
+        config.set_property(ov::intel_gpu::enable_experimental_mixed_swiglu(true));
+        network net(engine, graph, config);
+        net.set_input_data("input", input);
+        const auto primitives = net.get_primitives_info();
+        const auto mixed = std::find_if(primitives.begin(), primitives.end(), [](const primitive_info& info) {
+            return info.kernel_id.find("fully_connected_gpu_swiglu_mixed") != std::string::npos;
+        });
+        ASSERT_EQ(mixed != primitives.end(), should_fuse);
+        if (should_fuse) {
+            const auto fc = std::dynamic_pointer_cast<fully_connected_inst>(net.get_primitive(mixed->original_id));
+            ASSERT_NE(fc, nullptr);
+            EXPECT_NE(fc->weights_memory()->get_layout().format, weight_layout.format);
+            EXPECT_EQ(fc->output_memory().get_layout().data_padding, output_padding);
+        } else {
+            const auto fc = std::find_if(primitives.begin(), primitives.end(), [](const primitive_info& info) {
+                return info.original_id == "fc";
+            });
+            ASSERT_NE(fc, primitives.end());
+            EXPECT_FALSE(fc->kernel_id.empty());
+            EXPECT_NE(net.get_primitive("swiglu"), nullptr);
+        }
+        const auto result = net.execute();
+        ASSERT_EQ(result.size(), size_t{1});
+        const auto actual = get_output_values_to_float(net, result.begin()->second);
+        ASSERT_EQ(actual.size(), outputs);
+        for (size_t row = 0; row < outputs; ++row) {
+            double gate = 0.0;
+            double up = 0.0;
+            for (size_t col = 0; col < width; ++col) {
+                gate += static_cast<double>(logical_weights[row * width + col]) * input_values[col];
+                up += static_cast<double>(logical_weights[(outputs + row) * width + col]) * input_values[col];
+            }
+            EXPECT_NEAR(actual[row], gate / (1.0 + std::exp(-gate)) * up, 2e-6);
+        }
+    }
+}
+
+TEST(smoke_fully_connected_mixed_swiglu, respects_forced_fc_implementation) {
+    auto& engine = get_test_engine();
+    if (!ov::intel_gpu::experimental_mixed_swiglu_supported(engine.get_device_info())) {
+        GTEST_SKIP() << "Required FP16 and subgroup features are unavailable";
+    }
+
+    constexpr size_t width = 64;
+    constexpr size_t outputs = 64;
+    auto input = engine.allocate_memory({data_types::f32, format::bfyx, tensor(1, 1, 1, width)});
+    auto weights = engine.allocate_memory({data_types::f16, format::bfyx, tensor(2 * outputs, width, 1, 1)});
+    std::vector<float> input_data(width);
+    std::vector<ov::float16> weight_data(2 * outputs * width);
+    for (size_t i = 0; i < width; ++i) {
+        input_data[i] = static_cast<float>(static_cast<int>(i % 7) - 3) * 0.1F;
+    }
+    for (size_t i = 0; i < weight_data.size(); ++i) {
+        weight_data[i] = ov::float16(static_cast<float>(static_cast<int>((i * 3 + i / width) % 13) - 6) * 0.02F);
+    }
+    set_values(input, input_data);
+    set_values(weights, weight_data);
+    std::vector<std::tuple<bool, std::string, format::type, impl_types, bool>> cases{
+        {false, "fully_connected_gpu_bf_tiled", format::bfyx, impl_types::ocl, false},
+        {true, "fully_connected_gpu_bf_tiled", format::bfyx, impl_types::ocl, false},
+        {true, "fully_connected_gpu_swiglu_mixed", format::bfyx, impl_types::ocl, true},
+        {true, "", format::bfyx, impl_types::ocl, true},
+        {true, "", format::byxf, impl_types::ocl, false}};
+#ifdef ENABLE_ONEDNN_FOR_GPU
+    if (engine.get_device_info().supports_immad) {
+        cases.emplace_back(true, "", format::bfyx, impl_types::onednn, false);
+    }
+#endif
+    for (const auto& [enabled, kernel, output_format, impl_type, fused] : cases) {
+        for (size_t gate_index : {size_t{0}, size_t{1}}) {
+            SCOPED_TRACE(::testing::Message() << "enabled=" << enabled << " kernel=" << kernel << " format=" << output_format << " impl=" << impl_type
+                                              << " gate=" << gate_index);
+            topology graph;
+            graph.add(input_layout("input", input->get_layout()));
+            graph.add(data("weights", weights));
+            graph.add(fully_connected("fc", input_info("input"), "weights", "", data_types::f32, 3, 2));
+            graph.add(swiglu("swiglu", input_info("fc"), 2, outputs, ov::op::internal::GLU::GluType::Swish, gate_index, tensor(1, 1, 1, outputs)));
+            graph.add(reorder("output", input_info("swiglu"), format::bfyx, data_types::f32));
+            auto config = get_test_default_config(engine);
+            config.set_property(ov::intel_gpu::optimize_data(true));
+            config.set_property(ov::intel_gpu::enable_experimental_mixed_swiglu(enabled));
+            ov::intel_gpu::ImplementationDesc impl = {output_format, kernel, impl_type};
+            config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"fc", impl}}));
+            network net(engine, graph, config);
+            net.set_input_data("input", input);
+            const auto primitives = net.get_primitives_info();
+            ASSERT_TRUE(std::any_of(primitives.begin(), primitives.end(), [&](const primitive_info& info) {
+                return !info.kernel_id.empty() &&
+                       (kernel.empty() ? info.original_id == "fc" || (fused && info.kernel_id.find("fully_connected_gpu_swiglu_mixed") != std::string::npos)
+                                       : info.kernel_id.find(kernel) != std::string::npos);
+            }));
+            EXPECT_EQ(std::any_of(primitives.begin(),
+                                  primitives.end(),
+                                  [](const primitive_info& info) {
+                                      return info.kernel_id.find("swiglu_gpu") != std::string::npos;
+                                  }),
+                      !fused);
+            const auto result = net.execute();
+            ASSERT_EQ(result.size(), size_t{1});
+            const auto actual = get_output_values_to_float(net, result.begin()->second);
+            ASSERT_EQ(actual.size(), outputs);
+            for (size_t row = 0; row < outputs; ++row) {
+                double gate = 0.0;
+                double up = 0.0;
+                for (size_t col = 0; col < width; ++col) {
+                    gate += static_cast<double>(weight_data[(gate_index * outputs + row) * width + col]) * input_data[col];
+                    up += static_cast<double>(weight_data[((1 - gate_index) * outputs + row) * width + col]) * input_data[col];
+                }
+                EXPECT_NEAR(actual[row], gate / (1.0 + std::exp(-gate)) * up, 2e-6);
+            }
+        }
+    }
+}
+
+TEST(smoke_fully_connected_mixed_swiglu, selector_respects_graph_shape_boundaries) {
+    struct TestKernel : kernel_selector::FullyConnected_swiglu_mixed {
+        using FullyConnected_swiglu_mixed::Validate;
+    } kernel;
+    namespace ks = kernel_selector;
+    for (const auto& test :
+         std::vector<std::tuple<size_t, size_t, bool>>{{512, 127, true}, {544, 127, false}, {544, 128, true}, {65536, 32767, true}, {65536, 32768, false}}) {
+        const auto [width, outputs, expected] = test;
+        SCOPED_TRACE(::testing::Message() << "width=" << width << " outputs=" << outputs);
+        ks::fully_connected_params params;
+        params.inputs[0] = ks::DataTensor(std::vector<size_t>{1, width, 1, 1}, ks::Datatype::F32, ks::DataLayout::bfyx);
+        params.outputs[0] = ks::DataTensor(std::vector<size_t>{1, outputs, 1, 1}, ks::Datatype::F32, ks::DataLayout::bfyx);
+        params.weights = ks::WeightsTensor(std::vector<size_t>{1, 1, width, 2 * outputs}, ks::WeightsType::F16, ks::WeightsLayout::oiyx);
+        params.engineInfo.supportedSimdSizes = {32};
+        ks::fused_operation_desc op{};
+        op.op_params =
+            std::make_shared<ks::swiglu_fuse_params>(2, outputs, 0, std::numeric_limits<float>::lowest(), std::numeric_limits<float>::max(), 1.0F, 0.0F);
+        params.fused_ops.push_back(op);
+        EXPECT_EQ(kernel.Validate(params), expected);
+    }
+}
+
+TEST(smoke_fully_connected_mixed_swiglu, final_layout_selects_index_width) {
+    if (sizeof(size_t) <= sizeof(uint32_t)) {
+        GTEST_SKIP() << "Synthetic layouts require 64-bit host sizes";
+    }
+    struct TestKernel : kernel_selector::FullyConnected_swiglu_mixed {
+        using FullyConnected_swiglu_mixed::GetJitConstants;
+        using FullyConnected_swiglu_mixed::SetDefault;
+    } kernel;
+    namespace ks = kernel_selector;
+    constexpr size_t width = 64;
+    constexpr size_t outputs = 16;
+    constexpr size_t max_index = std::numeric_limits<uint32_t>::max();
+    ks::fully_connected_params base;
+    base.engineInfo.supportedSimdSizes = {32};
+    base.engineInfo.maxWorkGroupSize = 32;
+    base.inputs[0] = ks::DataTensor(std::vector<size_t>{1, width, 1, 1}, ks::Datatype::F32, ks::DataLayout::bfyx);
+    base.outputs[0] = ks::DataTensor(std::vector<size_t>{1, outputs, 1, 1}, ks::Datatype::F32, ks::DataLayout::bfyx);
+    base.weights = ks::WeightsTensor(std::vector<size_t>{1, 1, width, 2 * outputs}, ks::WeightsType::F16, ks::WeightsLayout::oiyx);
+    ks::fused_operation_desc op{};
+    op.op_params = std::make_shared<ks::swiglu_fuse_params>(2, outputs, 0, std::numeric_limits<float>::lowest(), std::numeric_limits<float>::max(), 1.0F, 0.0F);
+    base.fused_ops.push_back(op);
+
+    const auto wide_index = [&](const ks::fully_connected_params& params) {
+        const auto definitions = kernel.GetJitConstants(params, kernel.SetDefault(params)).GetDefinitions();
+        const auto it = std::find_if(definitions.begin(), definitions.end(), [](const auto& entry) {
+            return entry.first == "SWIGLU_WIDE_INDEX";
+        });
+        EXPECT_NE(it, definitions.end());
+        return it != definitions.end() && it->second == "1";
+    };
+
+    EXPECT_FALSE(wide_index(base));
+    for (const bool overflow : {false, true}) {
+        const auto delta = static_cast<size_t>(overflow);
+        auto params = base;
+        params.inputs[0] = ks::DataTensor(base.inputs[0].GetDims(), ks::Datatype::F32, ks::DataLayout::bfyx, max_index - (width - 1) + delta);
+        EXPECT_EQ(wide_index(params), overflow) << "input offset";
+        params = base;
+        params.outputs[0] = ks::DataTensor(base.outputs[0].GetDims(), ks::Datatype::F32, ks::DataLayout::bfyx, max_index - (outputs - 1) + delta);
+        EXPECT_EQ(wide_index(params), overflow) << "output offset";
+        params = base;
+        params.weights =
+            ks::WeightsTensor(base.weights.GetDims(), ks::WeightsType::F16, ks::WeightsLayout::oiyx, max_index - (2 * outputs * width - 1) + delta);
+        EXPECT_EQ(wide_index(params), overflow) << "weight offset";
+    }
+
+    for (const bool overflow : {false, true}) {
+        const auto delta = static_cast<size_t>(overflow);
+        auto params = base;
+        auto input_dims = base.inputs[0].GetDims();
+        input_dims[1].pitch = 17;
+        input_dims[2].pitch = input_dims[3].pitch = width * input_dims[1].pitch;
+        params.inputs[0] = ks::DataTensor(input_dims, ks::Datatype::F32, ks::DataLayout::bfyx, max_index - (width - 1) * input_dims[1].pitch + delta);
+        EXPECT_EQ(wide_index(params), overflow) << "input offset and pitch";
+
+        params = base;
+        auto output_dims = base.outputs[0].GetDims();
+        output_dims[1].pitch = 19;
+        output_dims[2].pitch = output_dims[3].pitch = outputs * output_dims[1].pitch;
+        params.outputs[0] = ks::DataTensor(output_dims, ks::Datatype::F32, ks::DataLayout::bfyx, max_index - (outputs - 1) * output_dims[1].pitch + delta);
+        EXPECT_EQ(wide_index(params), overflow) << "output offset and pitch";
+
+        params = base;
+        auto weight_dims = base.weights.GetDims();
+        weight_dims[2].pitch = 3;
+        weight_dims[3].pitch = width * weight_dims[2].pitch;
+        const auto last_weight = (width - 1) * weight_dims[2].pitch + (2 * outputs - 1) * weight_dims[3].pitch;
+        params.weights = ks::WeightsTensor(weight_dims, ks::WeightsType::F16, ks::WeightsLayout::oiyx, max_index - last_weight + delta);
+        EXPECT_EQ(wide_index(params), overflow) << "weight offset and combined pitches";
+    }
+
+    auto params = base;
+    auto dims = base.weights.GetDims();
+    dims[3].pitch = max_index / (2 * outputs - 1);
+    params.weights = ks::WeightsTensor(dims, ks::WeightsType::F16, ks::WeightsLayout::oiyx);
+    EXPECT_TRUE(wide_index(params)) << "combined weight pitch terms";
+    params = base;
+    dims = base.inputs[0].GetDims();
+    dims[1].pitch = size_t{1} << 26;
+    dims[1].pad.before = 1;
+    dims[2].pitch = dims[3].pitch = dims[1].pitch * (width + 1);
+    params.inputs[0] = ks::DataTensor(dims, ks::Datatype::F32, ks::DataLayout::bfyx);
+    EXPECT_TRUE(wide_index(params)) << "input padding and pitch";
+
+    params = base;
+    const auto alternate = base.weights.TransformIgnorePadding(ks::WeightsLayout::ioyx, ks::WeightsType::F16);
+    params.weights = ks::WeightsTensor(alternate.GetDims(), ks::WeightsType::F16, ks::WeightsLayout::ioyx, max_index);
+    ASSERT_TRUE(wide_index(params));
+    const auto kernels = kernel.GetKernelsData(params);
+    ASSERT_EQ(kernels.size(), 1);
+    ASSERT_TRUE(kernels[0].weightsReorderParams.is_initialized);
+    const auto& final_params = static_cast<const ks::fully_connected_params&>(*kernels[0].params);
+    EXPECT_EQ(final_params.weights.GetLayout(), ks::WeightsLayout::oiyx);
+    EXPECT_FALSE(wide_index(final_params));
+    ASSERT_EQ(kernels[0].kernels.size(), 1);
+    ASSERT_TRUE(kernels[0].kernels[0].code.kernelString);
+    EXPECT_NE(kernels[0].kernels[0].code.kernelString->jit.find("#define SWIGLU_WIDE_INDEX 0"), std::string::npos);
+}
+
+TEST(smoke_fully_connected_mixed_swiglu, wide_index_kernel_compiles) {
+    auto& engine = get_test_engine();
+    if (sizeof(size_t) <= sizeof(uint32_t) || !ov::intel_gpu::experimental_mixed_swiglu_supported(engine.get_device_info())) {
+        GTEST_SKIP() << "Requires 64-bit host sizes and mixed SwiGLU device features";
+    }
+
+    namespace ks = kernel_selector;
+    constexpr size_t width = 64;
+    constexpr size_t outputs = 16;
+    ks::fully_connected_params params;
+    params.engineInfo.supportedSimdSizes = {32};
+    params.engineInfo.maxWorkGroupSize = 32;
+    const ks::DataTensor input(std::vector<size_t>{1, width, 1, 1}, ks::Datatype::F32, ks::DataLayout::bfyx);
+    params.inputs[0] = ks::DataTensor(input.GetDims(), ks::Datatype::F32, ks::DataLayout::bfyx, std::numeric_limits<uint32_t>::max() - (width - 2));
+    params.outputs[0] = ks::DataTensor(std::vector<size_t>{1, outputs, 1, 1}, ks::Datatype::F32, ks::DataLayout::bfyx);
+    params.weights = ks::WeightsTensor(std::vector<size_t>{1, 1, width, 2 * outputs}, ks::WeightsType::F16, ks::WeightsLayout::oiyx);
+    ks::fused_operation_desc op{};
+    op.op_params = std::make_shared<ks::swiglu_fuse_params>(2, outputs, 0, std::numeric_limits<float>::lowest(), std::numeric_limits<float>::max(), 1.0F, 0.0F);
+    params.fused_ops.push_back(op);
+
+    ks::FullyConnected_swiglu_mixed kernel;
+    const auto kernels = kernel.GetKernelsData(params);
+    ASSERT_EQ(kernels.size(), 1);
+    ASSERT_EQ(kernels[0].kernels.size(), 1);
+    const auto source = kernels[0].kernels[0].code.kernelString;
+    ASSERT_TRUE(source);
+    ASSERT_NE(source->jit.find("#define SWIGLU_WIDE_INDEX 1"), std::string::npos);
+
+    const auto config = get_test_default_config(engine);
+    auto prog = std::make_shared<program>(engine, config);
+    kernel_impl_params dummy_params;
+    dummy_params.prog = prog.get();
+    kernels_cache cache(engine, config, 0, program::make_task_executor(config), ks::KernelBase::get_db().get_batch_headers());
+    cache.add_kernels_source(dummy_params, {source}, false);
+    ASSERT_NO_THROW(cache.build_all());
+    EXPECT_EQ(cache.get_kernels(dummy_params).size(), 1);
+}
+
+TEST(smoke_fully_connected_mixed_swiglu, registered_pipeline_selection_and_fallbacks) {
+    if (!ov::intel_gpu::experimental_mixed_swiglu_supported(get_test_engine().get_device_info())) {
+        GTEST_SKIP() << "Required FP16 and subgroup features are unavailable";
+    }
+
+    namespace ops = ov::opset13;
+    enum class Case {
+        plain,
+        dynamic_island,
+        dynamic_input,
+        bias,
+        shared_projection,
+        shared_split,
+        shared_swish,
+        beta,
+        width,
+        f32_weights,
+        short_reduction,
+        narrow_long_reduction,
+        below_output_threshold,
+        output_threshold
+    };
+    ov::Core core;
+    for (const auto test_case : {Case::plain,
+                                 Case::dynamic_island,
+                                 Case::dynamic_input,
+                                 Case::bias,
+                                 Case::shared_projection,
+                                 Case::shared_split,
+                                 Case::shared_swish,
+                                 Case::beta,
+                                 Case::width,
+                                 Case::f32_weights,
+                                 Case::short_reduction,
+                                 Case::narrow_long_reduction,
+                                 Case::below_output_threshold,
+                                 Case::output_threshold}) {
+        for (size_t gate_index : {size_t{0}, size_t{1}}) {
+            for (bool enabled : {false, true}) {
+                SCOPED_TRACE(::testing::Message() << "case=" << static_cast<int>(test_case) << " gate=" << gate_index << " enabled=" << enabled);
+                size_t width = test_case == Case::width ? 65 : 64;
+                size_t outputs = 7;
+                if (test_case == Case::short_reduction) {
+                    width = 512;
+                    outputs = 1;
+                } else if (test_case == Case::narrow_long_reduction || test_case == Case::below_output_threshold || test_case == Case::output_threshold) {
+                    width = 2048;
+                    outputs = 128;
+                    if (test_case == Case::narrow_long_reduction) {
+                        outputs = 1;
+                    } else if (test_case == Case::below_output_threshold) {
+                        outputs = 127;
+                    }
+                }
+                const bool dynamic = test_case == Case::dynamic_input || test_case == Case::dynamic_island;
+                const float beta = test_case == Case::beta ? 0.5F : 1.0F;
+                const auto width_dim = static_cast<int64_t>(width);
+                auto input =
+                    std::make_shared<ops::Parameter>(ov::element::f32, dynamic ? ov::PartialShape{-1, -1, width_dim} : ov::PartialShape{1, 1, width_dim});
+                ov::Output<ov::Node> activation = input;
+                if (test_case == Case::dynamic_island) {
+                    activation =
+                        std::make_shared<ops::Reshape>(input, ops::Constant::create<int64_t>(ov::element::i64, ov::Shape{3}, {1, 1, width_dim}), false);
+                }
+                std::vector<ov::float16> half_weights(2 * outputs * width);
+                for (size_t i = 0; i < half_weights.size(); ++i) {
+                    half_weights[i] = ov::float16(static_cast<float>(static_cast<int>(i % 13) - 6) * 0.02F);
+                }
+                std::vector<float> weights(half_weights.begin(), half_weights.end());
+                ov::Output<ov::Node> weight_node;
+                if (test_case == Case::f32_weights) {
+                    weight_node = ops::Constant::create(ov::element::f32, ov::Shape{2 * outputs, width}, weights);
+                } else {
+                    weight_node =
+                        std::make_shared<ops::Convert>(ops::Constant::create(ov::element::f16, ov::Shape{2 * outputs, width}, half_weights), ov::element::f32);
+                }
+                auto projection = std::make_shared<ops::MatMul>(activation, weight_node, false, true);
+                ov::Output<ov::Node> projected = projection;
+                if (test_case == Case::bias) {
+                    projected = std::make_shared<ops::Add>(projection, ops::Constant::create(ov::element::f32, ov::Shape{2 * outputs}, {0.125F}));
+                }
+                auto split = std::make_shared<ops::VariadicSplit>(projected,
+                                                                  ops::Constant::create(ov::element::i64, ov::Shape{}, {-1}),
+                                                                  ops::Constant::create(ov::element::i64, ov::Shape{2}, {outputs, outputs}));
+                auto swish = std::make_shared<ops::Swish>(split->output(gate_index), ops::Constant::create(ov::element::f32, ov::Shape{}, {beta}));
+                auto product = std::make_shared<ops::Multiply>(swish, split->output(1 - gate_index));
+                ov::OutputVector results{product};
+                if (test_case == Case::shared_projection) {
+                    results.push_back(projection);
+                } else if (test_case == Case::shared_split) {
+                    results.push_back(split->output(0));
+                } else if (test_case == Case::shared_swish) {
+                    results.push_back(swish);
+                }
+                auto model = std::make_shared<ov::Model>(results, ov::ParameterVector{input});
+                if (test_case == Case::shared_swish) {
+                    EXPECT_FALSE(ov::intel_gpu::is_experimental_mixed_swiglu(projection));
+                }
+                auto compiled = core.compile_model(model,
+                                                   "GPU",
+                                                   ov::hint::inference_precision(ov::element::f32),
+                                                   ov::enable_profiling(true),
+                                                   ov::intel_gpu::enable_experimental_mixed_swiglu(enabled));
+                EXPECT_EQ(compiled.input().get_partial_shape(), input->get_partial_shape());
+                auto request = compiled.create_infer_request();
+                ov::Tensor data(ov::element::f32, {1, 1, width});
+                for (size_t trial = 0; trial < 3; ++trial) {
+                    for (size_t i = 0; i < width; ++i) {
+                        data.data<float>()[i] = static_cast<float>(static_cast<int>((i + trial) % 9) - 4) * 0.1F;
+                    }
+                    request.set_input_tensor(data);
+                    request.infer();
+                    const auto actual = request.get_output_tensor(0);
+                    ASSERT_EQ(actual.get_size(), outputs);
+                    if (test_case == Case::shared_swish) {
+                        ASSERT_EQ(request.get_output_tensor(1).get_size(), outputs);
+                    }
+                    for (size_t row = 0; row < outputs; ++row) {
+                        double gate = test_case == Case::bias ? 0.125 : 0.0;
+                        double up = gate;
+                        for (size_t col = 0; col < width; ++col) {
+                            gate += static_cast<double>(weights[(gate_index * outputs + row) * width + col]) * data.data<float>()[col];
+                            up += static_cast<double>(weights[((1 - gate_index) * outputs + row) * width + col]) * data.data<float>()[col];
+                        }
+                        const auto expected = gate / (1.0 + std::exp(-beta * gate)) * up;
+                        EXPECT_TRUE(std::isfinite(actual.data<const float>()[row]));
+                        EXPECT_NEAR(actual.data<const float>()[row], expected, 2e-6);
+                        if (test_case == Case::shared_swish) {
+                            EXPECT_NEAR(request.get_output_tensor(1).data<const float>()[row], gate / (1.0 + std::exp(-gate)), 2e-6);
+                        }
+                    }
+                    size_t fused = 0;
+                    for (const auto& info : request.get_profiling_info()) {
+                        if (info.status == ov::ProfilingInfo::Status::EXECUTED &&
+                            info.exec_type.find("fully_connected_gpu_swiglu_mixed") != std::string::npos) {
+                            ++fused;
+                        }
+                    }
+                    const bool eligible = test_case == Case::plain || test_case == Case::dynamic_island || test_case == Case::short_reduction ||
+                                          test_case == Case::output_threshold;
+                    EXPECT_EQ(fused, static_cast<size_t>(enabled && eligible));
+                }
+                if (test_case == Case::f32_weights) {
+                    bool found_fc = false;
+                    for (const auto& node : compiled.get_runtime_model()->get_ordered_ops()) {
+                        const auto& info = node->get_rt_info();
+                        const auto type = info.find(ov::exec_model_info::LAYER_TYPE);
+                        if (type != info.end() && type->second.as<std::string>() == "FullyConnected") {
+                            found_fc = true;
+                            EXPECT_EQ(info.find("weights_precision"), info.end());
+                        }
+                    }
+                    EXPECT_TRUE(found_fc);
+                }
+            }
+        }
+    }
+}
+
+TEST(smoke_fully_connected_mixed_swiglu, marked_projection_with_unfused_fc_output) {
+    if (!ov::intel_gpu::experimental_mixed_swiglu_supported(get_test_engine().get_device_info())) {
+        GTEST_SKIP() << "Required FP16 and subgroup features are unavailable";
+    }
+
+    namespace ops = ov::opset13;
+    constexpr size_t width = 64;
+    constexpr size_t outputs = 7;
+    std::vector<ov::float16> weights(2 * outputs * width);
+    for (size_t i = 0; i < weights.size(); ++i) {
+        weights[i] = ov::float16(static_cast<float>(static_cast<int>(i % 13) - 6) * 0.02F);
+    }
+    auto input = std::make_shared<ops::Parameter>(ov::element::f32, ov::Shape{1, 1, width});
+    auto constant = ops::Constant::create(ov::element::f16, ov::Shape{2 * outputs, width}, weights);
+    auto convert = std::make_shared<ops::Convert>(constant, ov::element::f32);
+    auto matmul = std::make_shared<ops::MatMul>(input, convert, false, true);
+    matmul->set_friendly_name("projection");
+    auto split = std::make_shared<ops::VariadicSplit>(matmul,
+                                                      ops::Constant::create(ov::element::i64, ov::Shape{}, {-1}),
+                                                      ops::Constant::create(ov::element::i64, ov::Shape{2}, {outputs, outputs}));
+    auto swish = std::make_shared<ops::Swish>(split->output(0));
+    auto product = std::make_shared<ops::Multiply>(swish, split->output(1));
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{product}, ov::ParameterVector{input});
+    ASSERT_TRUE(ov::intel_gpu::is_experimental_mixed_swiglu(matmul));
+    matmul->get_rt_info()[ov::intel_gpu::experimental_mixed_swiglu_marker] = true;
+    ov::pass::Manager manager;
+    manager.register_pass<ov::intel_gpu::ConvertMatMulToFullyConnected>(false, true);
+    manager.run_passes(model);
+    std::shared_ptr<ov::intel_gpu::op::FullyConnected> fc;
+    for (const auto& node : model->get_ops()) {
+        if (auto candidate = ov::as_type_ptr<ov::intel_gpu::op::FullyConnected>(node)) {
+            fc = candidate;
+        }
+    }
+    ASSERT_NE(fc, nullptr);
+    ASSERT_EQ(fc->get_input_element_type(1), ov::element::f16);
+    // The test resumes from an intermediate graph, so preserve its weights through Core's earlier precision pass.
+    ov::disable_conversion(fc->get_input_node_shared_ptr(1), ov::element::f16, ov::element::f32);
+    model->add_results({std::make_shared<ops::Result>(fc)});
+
+    ov::Core core;
+    auto compiled = core.compile_model(model,
+                                       "GPU",
+                                       ov::hint::inference_precision(ov::element::f32),
+                                       ov::num_streams(1),
+                                       ov::enable_profiling(true),
+                                       ov::intel_gpu::enable_experimental_mixed_swiglu(true));
+    auto request = compiled.create_infer_request();
+    ov::Tensor data(ov::element::f32, {1, 1, width});
+    for (size_t i = 0; i < width; ++i) {
+        data.data<float>()[i] = static_cast<float>(static_cast<int>(i % 9) - 4) * 0.1F;
+    }
+    request.set_input_tensor(data);
+    request.infer();
+    const auto projection = request.get_output_tensor(1);
+    const auto actual = request.get_output_tensor(0);
+    ASSERT_EQ(projection.get_size(), 2 * outputs);
+    ASSERT_EQ(actual.get_size(), outputs);
+    std::vector<double> expected(2 * outputs, 0.0);
+    for (size_t row = 0; row < expected.size(); ++row) {
+        for (size_t col = 0; col < width; ++col) {
+            expected[row] += static_cast<double>(weights[row * width + col]) * data.data<float>()[col];
+        }
+        EXPECT_NEAR(projection.data<const float>()[row], expected[row], 2e-6);
+    }
+    for (size_t row = 0; row < outputs; ++row) {
+        EXPECT_NEAR(actual.data<const float>()[row], expected[row] / (1.0 + std::exp(-expected[row])) * expected[row + outputs], 2e-6);
+    }
+    bool executed_fc = false;
+    bool executed_swiglu = false;
+    for (const auto& info : request.get_profiling_info()) {
+        if (info.status == ov::ProfilingInfo::Status::EXECUTED) {
+            EXPECT_EQ(info.exec_type.find("fully_connected_gpu_swiglu_mixed"), std::string::npos);
+            executed_fc |= info.node_name.find("projection") != std::string::npos;
+            executed_swiglu |= info.exec_type.find("swiglu_gpu") != std::string::npos;
+        }
+    }
+    EXPECT_TRUE(executed_fc);
+    EXPECT_TRUE(executed_swiglu);
+
+    std::shared_ptr<ov::Node> runtime_fc;
+    std::shared_ptr<ov::Node> runtime_swiglu;
+    for (const auto& node : compiled.get_runtime_model()->get_ordered_ops()) {
+        const auto& info = node->get_rt_info();
+        const auto layer_type = info.find(ov::exec_model_info::LAYER_TYPE);
+        if (layer_type == info.end()) {
+            continue;
+        }
+        if (layer_type->second.as<std::string>() == "FullyConnected") {
+            ASSERT_EQ(runtime_fc, nullptr);
+            runtime_fc = node;
+        } else if (layer_type->second.as<std::string>() == "swiglu") {
+            ASSERT_EQ(runtime_swiglu, nullptr);
+            runtime_swiglu = node;
+        }
+    }
+    ASSERT_NE(runtime_fc, nullptr);
+    ASSERT_NE(runtime_swiglu, nullptr);
+    const auto& fc_info = runtime_fc->get_rt_info();
+    ASSERT_NE(fc_info.find("weights_precision"), fc_info.end());
+    EXPECT_EQ(fc_info.at("weights_precision").as<std::string>(), "f16") << fc_info.at(ov::exec_model_info::IMPL_TYPE).as<std::string>();
+    ASSERT_EQ(runtime_swiglu->get_input_size(), 1);
+    EXPECT_EQ(runtime_swiglu->get_input_node_shared_ptr(0), runtime_fc);
+}
 
 class fc_imad_int8_eltwise_add_ocl_dynamic : public FullyConnectedFusingTest {
 public:

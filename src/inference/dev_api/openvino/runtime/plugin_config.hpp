@@ -39,6 +39,9 @@ private:                                                                        
 #define OV_CONFIG_RELEASE_OPTION(PropertyNamespace, PropertyVar, ...) \
     OV_CONFIG_DECLARE_OPTION(PropertyNamespace, PropertyVar, OptionVisibility::RELEASE, __VA_ARGS__)
 
+#define OV_CONFIG_RELEASE_EXPLICIT_OPTION(PropertyNamespace, PropertyVar, ...) \
+    OV_CONFIG_DECLARE_OPTION(PropertyNamespace, PropertyVar, OptionVisibility::RELEASE_EXPLICIT, __VA_ARGS__)
+
 #define OV_CONFIG_RELEASE_INTERNAL_OPTION(PropertyNamespace, PropertyVar, ...) \
     OV_CONFIG_DECLARE_OPTION(PropertyNamespace, PropertyVar, OptionVisibility::RELEASE_INTERNAL, __VA_ARGS__)
 
@@ -74,6 +77,7 @@ enum class OptionVisibility : uint8_t {
     RELEASE_INTERNAL = 1 << 1,  // Option can be set for any build type via environment and config file only
     DEBUG = 1 << 2,             // Option can be set for debug builds only via environment and config file
     DEBUG_GLOBAL = 1 << 3,      // Global option can be set for debug builds only via environment and config file
+    RELEASE_EXPLICIT = 1 << 4,  // Release option set through the property interface, not environment or config file
     ANY = 0xFF,                 // Any visibility is valid
 };
 
@@ -92,6 +96,13 @@ inline OptionVisibility operator~(OptionVisibility a) {
     return static_cast<OptionVisibility>(~static_cast<T>(a));
 }
 
+inline OptionVisibility property_visibility(OptionVisibility visibility) {
+    if ((visibility & OptionVisibility::RELEASE_EXPLICIT) == OptionVisibility::RELEASE_EXPLICIT) {
+        return (visibility & ~OptionVisibility::RELEASE_EXPLICIT) | OptionVisibility::RELEASE;
+    }
+    return visibility;
+}
+
 inline std::ostream& operator<<(std::ostream& os, const OptionVisibility& visibility) {
     switch (visibility) {
     case OptionVisibility::RELEASE:
@@ -99,6 +110,9 @@ inline std::ostream& operator<<(std::ostream& os, const OptionVisibility& visibi
         break;
     case OptionVisibility::RELEASE_INTERNAL:
         os << "RELEASE_INTERNAL";
+        break;
+    case OptionVisibility::RELEASE_EXPLICIT:
+        os << "RELEASE_EXPLICIT";
         break;
     case OptionVisibility::DEBUG:
         os << "DEBUG";
@@ -365,7 +379,7 @@ public:
     }
 
     void handle_option(ConfigOptionBase* option) {
-        if (option->get_visibility() == OptionVisibility::RELEASE ||
+        if (property_visibility(option->get_visibility()) == OptionVisibility::RELEASE ||
             option->get_visibility() == OptionVisibility::RELEASE_INTERNAL)
             os << option->get_any().as<std::string>();
     }
@@ -404,7 +418,7 @@ public:
     }
 
     void handle_option(ConfigOptionBase* option) {
-        if (option->get_visibility() == OptionVisibility::RELEASE ||
+        if (property_visibility(option->get_visibility()) == OptionVisibility::RELEASE ||
             option->get_visibility() == OptionVisibility::RELEASE_INTERNAL) {
             std::string s;
             is >> s;

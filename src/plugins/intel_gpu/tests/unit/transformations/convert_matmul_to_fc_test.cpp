@@ -3,9 +3,15 @@
 //
 
 #include <gtest/gtest.h>
+#include <plugin/transformations/experimental_mixed_swiglu.hpp>
+#include "openvino/op/swish.hpp"
+#include "openvino/op/variadic_split.hpp"
 
-#include <string>
+#include <limits>
 #include <memory>
+#include <string>
+#include <tuple>
+#include <vector>
 
 #include <openvino/core/model.hpp>
 #include "openvino/opsets/opset1_decl.hpp"
@@ -34,6 +40,88 @@
 
 using namespace testing;
 using namespace ov::intel_gpu;
+
+TEST(ExperimentalMixedSwiGLUTransformation, rejects_missing_device_features) {
+    cldnn::device_info info{};
+    info.max_work_group_size = 32;
+    info.supports_fp16 = true;
+    info.supports_fp16_denorms = true;
+    info.supports_khr_subgroups = true;
+    info.supports_intel_subgroups = true;
+    info.supports_intel_required_subgroup_size = true;
+    info.supported_simd_sizes = {16};
+    EXPECT_FALSE(experimental_mixed_swiglu_supported(info));
+    info.supported_simd_sizes.push_back(32);
+    EXPECT_TRUE(experimental_mixed_swiglu_supported(info));
+    info.supports_fp16_denorms = false;
+    EXPECT_FALSE(experimental_mixed_swiglu_supported(info));
+}
+
+TEST(ExperimentalMixedSwiGLUTransformation, respects_shape_dispatch_boundaries) {
+    for (const auto& test : std::vector<std::tuple<size_t, size_t, bool>>{
+             {512, 127, true}, {544, 127, false}, {544, 128, true}, {2048, 1, false}}) {
+        const auto [width, outputs, expected] = test;
+        SCOPED_TRACE(::testing::Message() << "width=" << width << " outputs=" << outputs);
+        auto input = std::make_shared<ov::opset1::Parameter>(ov::element::f32, ov::Shape{1, 1, width});
+        auto weights = ov::opset1::Constant::create(ov::element::f16, ov::Shape{2 * outputs, width}, {0.1F});
+        auto convert = std::make_shared<ov::opset1::Convert>(weights, ov::element::f32);
+        auto matmul = std::make_shared<ov::opset1::MatMul>(input, convert, false, true);
+        auto axis = ov::opset1::Constant::create(ov::element::i64, ov::Shape{}, {-1});
+        auto lengths = ov::opset1::Constant::create(ov::element::i64, ov::Shape{2}, {outputs, outputs});
+        auto split = std::make_shared<ov::op::v1::VariadicSplit>(matmul, axis, lengths);
+        auto swish = std::make_shared<ov::op::v4::Swish>(split->output(0));
+        auto product = std::make_shared<ov::op::v1::Multiply>(swish, split->output(1));
+        EXPECT_EQ(is_experimental_mixed_swiglu(matmul), expected);
+    }
+}
+
+TEST(ExperimentalMixedSwiGLUTransformation, rejects_weight_indices_outside_uint32) {
+    EXPECT_TRUE(experimental_mixed_swiglu_shape_supported(65536, 32767));
+    EXPECT_FALSE(experimental_mixed_swiglu_shape_supported(65536, 32768));
+    EXPECT_TRUE(experimental_mixed_swiglu_shape_supported(32, 67108863));
+    EXPECT_FALSE(experimental_mixed_swiglu_shape_supported(32, 67108864));
+    EXPECT_FALSE(experimental_mixed_swiglu_shape_supported(std::numeric_limits<size_t>::max(), 2));
+    EXPECT_FALSE(experimental_mixed_swiglu_shape_supported(32, std::numeric_limits<size_t>::max()));
+}
+
+TEST(ExperimentalMixedSwiGLUTransformation, requires_option_marker_and_supported_consumers) {
+    for (bool enabled : {false, true}) {
+        for (bool marked : {false, true}) {
+            for (bool extra_consumer : {false, true}) {
+                SCOPED_TRACE(::testing::Message() << "enabled=" << enabled << " marked=" << marked << " extra=" << extra_consumer);
+                auto input = std::make_shared<ov::opset1::Parameter>(ov::element::f32, ov::Shape{1, 1, 64});
+                auto weights = ov::opset1::Constant::create(ov::element::f16, ov::Shape{128, 64}, {0.1F});
+                auto convert = std::make_shared<ov::opset1::Convert>(weights, ov::element::f32);
+                auto matmul = std::make_shared<ov::opset1::MatMul>(input, convert, false, true);
+                if (marked) {
+                    matmul->get_rt_info()[experimental_mixed_swiglu_marker] = true;
+                }
+                auto axis = ov::opset1::Constant::create(ov::element::i64, ov::Shape{}, {-1});
+                auto lengths = ov::opset1::Constant::create(ov::element::i64, ov::Shape{2}, {64, -1});
+                auto split = std::make_shared<ov::op::v1::VariadicSplit>(matmul, axis, lengths);
+                auto swish = std::make_shared<ov::op::v4::Swish>(split->output(0));
+                auto product = std::make_shared<ov::op::v1::Multiply>(swish, split->output(1));
+                ov::OutputVector outputs{product};
+                if (extra_consumer) {
+                    outputs.push_back(matmul);
+                }
+                auto model = std::make_shared<ov::Model>(outputs, ov::ParameterVector{input});
+                ov::pass::Manager manager;
+                manager.register_pass<ConvertMatMulToFullyConnected>(false, enabled);
+                manager.run_passes(model);
+                std::shared_ptr<op::FullyConnected> fc;
+                for (const auto& node : model->get_ops()) {
+                    if (auto candidate = ov::as_type_ptr<op::FullyConnected>(node)) {
+                        fc = candidate;
+                    }
+                }
+                ASSERT_NE(fc, nullptr);
+                EXPECT_EQ(fc->get_input_element_type(1), enabled && marked && !extra_consumer ? ov::element::f16 : ov::element::f32);
+                EXPECT_EQ(fc->get_output_element_type(0), ov::element::f32);
+            }
+        }
+    }
+}
 
 TEST_F(TransformationTestsF, ConvertMatMulToFullyConnectedTest1) {
     {

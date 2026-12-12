@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <string>
 
 #include "openvino/core/any.hpp"
@@ -75,6 +76,7 @@ static constexpr Property<int32_t, PropertyMutability::RW> int_property{"INT_PRO
 static constexpr Property<std::string, PropertyMutability::RW> high_level_property{"HIGH_LEVEL_PROPERTY"};
 static constexpr Property<std::string, PropertyMutability::RW> low_level_property{"LOW_LEVEL_PROPERTY"};
 static constexpr Property<int64_t, PropertyMutability::RW> release_internal_property{"RELEASE_INTERNAL_PROPERTY"};
+static constexpr Property<bool, PropertyMutability::RW> explicit_property{"EXPLICIT_PROPERTY"};
 
 #ifdef ENABLE_DEBUG_CAPS
 static constexpr Property<int64_t, PropertyMutability::RW> debug_property{"DEBUG_PROPERTY"};
@@ -123,6 +125,43 @@ struct EmptyTestConfig : public ov::PluginConfig {
         return supported_properties;
     }
 };
+
+struct ExplicitTestConfig : public ov::PluginConfig {
+    using ov::PluginConfig::cleanup_unsupported;
+    using ov::PluginConfig::get_option_ptr;
+
+    OV_CONFIG_RELEASE_OPTION(, bool_property, true, "")
+    OV_CONFIG_RELEASE_EXPLICIT_OPTION(, explicit_property, false, "")
+};
+
+TEST(plugin_config, explicit_release_option_filters_external_values) {
+    ExplicitTestConfig cfg;
+    ov::AnyMap external{{explicit_property.name(), "invalid"}, {bool_property.name(), "false"}};
+    cfg.cleanup_unsupported(external);
+    EXPECT_EQ(external.count(explicit_property.name()), 0);
+    EXPECT_EQ(external.count(bool_property.name()), 1);
+    EXPECT_NO_THROW(cfg.set_property(external));
+    EXPECT_ANY_THROW(cfg.set_user_property({explicit_property(true)}, OptionVisibility::DEBUG));
+    EXPECT_NO_THROW(cfg.set_user_property({explicit_property(true)}, OptionVisibility::RELEASE));
+    cfg.finalize(nullptr, nullptr);
+    EXPECT_TRUE(cfg.get_property(explicit_property.name(), OptionVisibility::RELEASE).as<bool>());
+    EXPECT_FALSE(cfg.get_property(bool_property.name(), OptionVisibility::RELEASE).as<bool>());
+    EXPECT_ANY_THROW(cfg.get_property(explicit_property.name(), OptionVisibility::DEBUG));
+}
+
+TEST(plugin_config, explicit_release_option_serializes_as_release) {
+    ExplicitTestConfig cfg;
+    cfg.set_property(explicit_property(true));
+    std::ostringstream data;
+    OstreamAttributeVisitor<std::ostringstream> writer(data);
+    writer.handle_option(cfg.get_option_ptr(explicit_property.name()));
+
+    ExplicitTestConfig restored;
+    std::istringstream input(data.str());
+    IstreamAttributeVisitor<std::istringstream> reader(input);
+    reader.handle_option(restored.get_option_ptr(explicit_property.name()));
+    EXPECT_TRUE(restored.get_explicit_property());
+}
 
 struct NotEmptyTestConfig;
 struct NotEmptyTestConfig : public ov::PluginConfig {

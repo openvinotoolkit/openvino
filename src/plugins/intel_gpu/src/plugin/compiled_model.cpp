@@ -275,6 +275,8 @@ CompiledModel::CompiledModel(cldnn::BinaryInputBuffer& ib,
     auto graph_base = std::make_shared<Graph>(ib, context, m_config, 0);
     // Graph serialization already preserves its finalized ExecutionConfig. Propagate resolved
     // compilation options to the compiled-model config so get_property() reflects the imported graph.
+    m_config.set_user_property({ov::intel_gpu::enable_experimental_mixed_swiglu(graph_base->get_config().get_enable_experimental_mixed_swiglu())},
+                               OptionVisibility::RELEASE);
     const auto kv_cache_precision = graph_base->get_config().get_kv_cache_precision();
     if (kv_cache_precision != ov::element::dynamic) {
         m_config.set_user_property({ov::hint::kv_cache_precision(kv_cache_precision)}, OptionVisibility::RELEASE);
