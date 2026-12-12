@@ -759,6 +759,37 @@ void loop_inst::postprocess_output_memory(bool is_dynamic, int64_t current_itera
     }
 }
 
+void loop_inst::snapshot_external_inputs() {
+    preproc_input_snapshot.assign(inputs_memory_count(), {nullptr, nullptr});
+    for (size_t i = 0; i < inputs_memory_count(); ++i) {
+        const auto& dep_id = dependencies().at(i).first->id();
+        if (dep_id == _trip_count_id || dep_id == _num_iterations_id || dep_id == _initial_execution_id) {
+            continue;
+        }
+        if (const auto mem = input_memory_ptr(i)) {
+            preproc_input_snapshot[i] = {mem->get_mem_tracker().get(), mem->buffer_ptr()};
+        }
+    }
+}
+
+bool loop_inst::external_inputs_rebound() const {
+    if (preproc_input_snapshot.size() != inputs_memory_count()) {
+        return false;
+    }
+    for (size_t i = 0; i < inputs_memory_count(); ++i) {
+        const auto& dep_id = dependencies().at(i).first->id();
+        if (dep_id == _trip_count_id || dep_id == _num_iterations_id || dep_id == _initial_execution_id) {
+            continue;
+        }
+        const auto mem = input_memory_ptr(i);
+        const std::pair<const void*, const void*> now = {mem ? mem->get_mem_tracker().get() : nullptr, mem ? mem->buffer_ptr() : nullptr};
+        if (now != preproc_input_snapshot[i]) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void loop_inst::reset_memory() {
     GPU_DEBUG_LOG << "Reset memory" << std::endl;
     backedge_memory_mappings.clear();

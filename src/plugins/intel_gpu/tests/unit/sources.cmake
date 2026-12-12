@@ -88,8 +88,10 @@ set(GPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/passes/add_required_reorders_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/basic_memory_dependencies_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/clamp_fp16_output_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/passes/concat_holder_pool_leak_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/fuse_primitives_with_layout.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/handle_reshape.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/passes/inplace_alias_conflict_f6_f13_predicate_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/kernels_cache_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/mark_shape_of_subgraphs_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/mark_state_init_subgraphs_test.cpp
@@ -97,6 +99,7 @@ set(GPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/passes/oooq_memory_dependencies_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/post_optimize_weights.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/prepare_buffer_fusing_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/passes/runtime_concat_exec_order_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/prepare_padding_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/prepare_primitive_fusing_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/prepare_primitive_fusing_through_test.cpp
@@ -165,6 +168,7 @@ set(GPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/shape_infer/tile_si_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shape_infer/transpose_si_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/activation_simple_gpu_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/test_cases/alloc_failure_state_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/adaptive_avg_pooling_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/adaptive_max_pooling_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/add_reorders_gpu_test.cpp
@@ -217,8 +221,10 @@ set(GPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/grid_sample_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/group_normalization_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/hash_key_gpu_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/test_cases/internal_buffer_zero_size_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/istft_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/loop_gpu_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/test_cases/loop_input_rebind_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/lrn_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/lru_caches_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/matrix_nms_gpu_test.cpp
@@ -243,6 +249,7 @@ set(GPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/non_zero_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/normalizel2_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/one_hot_gpu_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/test_cases/onednn_post_ops_cache_load_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/pa_kv_reorder_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/paged_attention_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/paged_attention_gpu_test.h
@@ -252,6 +259,7 @@ set(GPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/paged_selective_ssm.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/permute_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/pooling_gpu_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/test_cases/port_fixes_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/prior_box_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/propagate_constants_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/proposal_cpu_test.cpp
@@ -268,6 +276,7 @@ set(GPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/reorder_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/reorg_yolo_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/resample_gpu_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/test_cases/reshape_ctor_alloc_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/reshape_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/reverse_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/reverse_sequence_gpu_test.cpp
@@ -564,6 +573,11 @@ set(GPU_UNIT_TESTS_ONEDNN_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/dynamic_execution/conv_dynamic_batch_per_node_byxf_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/dynamic_execution/static_impls_ahead_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/onednn/profiling_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/passes/inplace_alias_conflict_f10_f11_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/passes/inplace_alias_conflict_f6_f13_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/passes/inplace_alias_conflict_f19_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/passes/inplace_alias_conflict_f17_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/passes/inplace_alias_conflict_f5_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/onednn/utils_test.cpp
 )
 if(ENABLE_ONEDNN_FOR_GPU)

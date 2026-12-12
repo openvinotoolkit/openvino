@@ -154,7 +154,7 @@ void non_max_suppression_gather_inst::update_output_memory() {
         }
 
         if (output_memory_ptr(i) != nullptr && _network.get_engine().is_the_same_buffer(output_memory(i), input_memory(i))) {
-            return;
+            continue;
         }
 
         // Can_be_optimized nodes are allocating from memory_pool too. In this case,
