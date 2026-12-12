@@ -6,6 +6,9 @@
 
 #include <map>
 
+#include "common/npu_test_env_cfg.hpp"
+#include "common/utils.hpp"
+#include "intel_npu/npu_private_properties.hpp"
 #include "npuw/test_engine/models/model_builder.hpp"
 #include "openvino/core/parallel.hpp"
 #include "openvino/pass/stateful_to_stateless.hpp"
@@ -177,6 +180,39 @@ TEST(SerializationTestNPUW, Stress_ParallelImport) {
         }
     }
 }
+// Offline compilation (plugin compiler + explicit platform: the compiled submodels report no execution device and
+// keep their weights in the host bank) followed by export and import on the real NPU, where the weights bank
+// device becomes "NPU.0": the serialized host bank must be resolved on import.
+TEST(SerializationTestNPUW, OfflineExportOnDeviceImport) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+
+    ov::Core ov_core;
+    skip_if_no_npu(ov_core);
+
+    ModelBuilder mb;
+    auto model = mb.get_model_with_repeated_blocks();
+
+    ov::AnyMap config = {{"NPU_USE_NPUW", "YES"},
+                         {"NPUW_DEVICES", "NPU"},
+                         {"NPUW_FUNCALL_FOR_ALL", "YES"},
+                         {"NPUW_FOLD", "YES"},
+                         {"CACHE_MODE", "OPTIMIZE_SPEED"},
+                         ov::intel_npu::compiler_type(ov::intel_npu::CompilerType::PLUGIN),
+                         ov::intel_npu::platform(ov::intel_npu::Platform::standardize(
+                             ov::test::utils::getTestsPlatformFromEnvironmentOr(ov::test::utils::DEVICE_NPU)))};
+
+    std::stringstream blob;
+    {
+        auto offline = ov_core.compile_model(model, "NPU", config);
+        ASSERT_NO_THROW(offline.export_model(blob));
+    }
+
+    ov::CompiledModel imported;
+    ASSERT_NO_THROW(imported = ov_core.import_model(blob, "NPU"));
+    auto request = imported.create_infer_request();
+    ASSERT_NO_THROW(request.infer());
+}
+
 
 TEST(SerializationTestNPUW, CompiledModelPhase0CompatibilityExportSucceedsWithStaticAttention) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED();
