@@ -1,0 +1,42 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-12-03-41-15-372-48919127396",
+  "timestamp": "2026-12-12T03:41:15Z",
+  "run_id": "48919127396",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48919127396",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "40336",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40336",
+  "author": "alvoron",
+  "category": "Infrastructure",
+  "title": "Jobs cancelled by self-hosted runner shutdown signal",
+  "signature": "runner has received a shutdown signal operation was canceled|Infrastructure",
+  "signature_hash": "39e65673e42b712c",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "iGPU Tests (unit) / GPU",
+      "conclusion": "failure",
+      "symptom": "Self-hosted iGPU runner ov-dmz-11 received a shutdown signal about 5 minutes into the OpenVINO GPU unit test run and cancelled the job while workers were executing (0/4)"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Aggregate status gate exits 1 because the iGPU Tests (unit) / GPU job did not succeed"
+    }
+  ],
+  "key_errors": [
+    "##[error]The runner has received a shutdown signal. This can happen when the runner service is stopped, or a manually started runner is canceled.",
+    "##[error]The operation was canceled.",
+    "##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "The self-hosted iGPU runner ov-dmz-11 received a shutdown signal (runner service stopped or runner cancelled) at 03:15:16Z, about 5 minutes into the OpenVINO GPU unit test run. Workers finished initialization at 03:10:36Z and the job was cancelled while the worker execution was at 0/4. The log has no test assertion failure, no compiler error and no step marked failure in the attempt-1 metadata, so the cancellation is runner-side. The overall-status job failed only because the GPU job did not succeed. The ERROR:conformance_utilities and Error Correction support lines are unrelated to the cancellation. PR #40336 changes only CPU plugin ARM64 files and is not implicated.",
+  "reproduction_steps": "N/A",
+  "recommended_actions": [
+    "No remediate_transient_failure call: run 48919127396 is already on attempt 2 (in progress, GPU unit job running), and that tool refuses a run already on its second attempt. Let attempt 2 finish; if it fails again with the same shutdown signal, escalate to runner owners.",
+    "Infrastructure: check runner ov-dmz-11 (iGPU pool) for service restart, maintenance or scale-down events around 2026-12-12T03:15:16Z.",
+    "No code change is required for PR #40336 based on this log."
+  ],
+  "prevention_strategies": "Runner pool owners should drain self-hosted runners before maintenance or scale-down and alert on runner shutdown signals. Merge-queue retries for runner-shutdown cancellations keep such events from failing otherwise healthy PRs.",
+  "historical_context": "Pattern 39e65673e42b712c (runner shutdown signal cancels jobs, Infrastructure) was previously recorded on runs 33998569451, 43200774181, 47251490404 and 48919132460 (Linux ARM64, PR 40002, earlier today). This run raises its count to 5. The string runner has received a shutdown signal is already in .github/scripts/workflow_rerun/errors_to_look_for.json, so no rerun pattern proposal is needed. Pattern 48900859e95c4f3d (superseded-run cancellation) is related but distinct."
+}
