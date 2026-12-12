@@ -581,6 +581,26 @@ This struct represents OpenVINO entity and allows you to manipulate with plugins
 
   - Return value: Status code of the operation: OK(0) for success.
 
+- `ov_status_e ov_core_import_model_props(const ov_core_t* core,
+                     const char* content,
+                     const size_t content_size,
+                     const char* device_name,
+                     const size_t num_properties,
+                     const ov_property_t* properties,
+                     ov_compiled_model_t** compiled_model);`
+
+  - Description: Imports a compiled model from the previously exported one, passing import-time properties as an array of `ov_property_t`. For example, `ov_property_key_npuw_weights_handle_provider` takes a pointer to `ov_file_handle_provider_t` that supplies the weights file handle of a weightless model. The library takes ownership of every handle returned by `open` and may call it many times and from any thread while the compiled model lives, so `open` and `user_data` must stay valid and thread-safe for that time.
+  - Parameters:
+    - `core` -  A pointer `ov_core_t` instance.
+    - `content` - A pointer to content of the exported model.
+    - `content_size` - Number of bytes in the exported network.
+    - `device_name` - Name of a device to import a compiled model for.
+    - `num_properties` - Number of entries in the `properties` array.
+    - `properties` - Array of `ov_property_t` key/value pairs (may be NULL when `num_properties` is 0).
+    - `compiled_model` - A pointer to the newly created compiled_model.
+
+  - Return value: Status code of the operation: OK(0) for success.
+
 - `ov_status_e ov_core_get_versions_by_device_name(const ov_core_t* core, const char* device_name, ov_core_version_list_t* versions)`
 
   - Description: Returns device plugins version information.
@@ -1027,6 +1047,13 @@ This struct provides an interface to infer requests of `ov_compiled_model_t` and
     - `infer_request` - A pointer to `ov_infer_request_t` instance.
   - Return value:  Status code of the operation: OK(0) for success.
 
+- `ov_status_e ov_infer_request_reset_state(ov_infer_request_t* infer_request)`
+
+  - Description: Resets the states of all variables of the infer request to their initial values.
+  - Parameters:
+    - `infer_request` - A pointer to `ov_infer_request_t` instance.
+  - Return value:  Status code of the operation: OK(0) for success.
+
 - `ov_status_e ov_infer_request_wait_for(ov_infer_request_t* infer_request, const int64_t timeout);`
 
   - Description: Waits for the result to become available. Blocks until the specified timeout has elapsed or the result becomes available, whichever comes first.
@@ -1095,6 +1122,13 @@ This struct provides an interface to infer requests of `ov_compiled_model_t` and
   - Parameters:
     - `tensor` - A point to ov_tensor_t
     - `shape` - Tensor shape
+  -  Return value: Status code of the operation: OK(0) for success.
+
+- `ov_status_e ov_tensor_get_strides(const ov_tensor_t* tensor, ov_shape_t* strides)`
+  - Description: Get strides for tensor, in bytes.
+  - Parameters:
+    - `tensor` - A point to ov_tensor_t
+    - `strides` - Tensor strides in bytes, one per dimension. Release it with `ov_shape_free`.
   -  Return value: Status code of the operation: OK(0) for success.
 
 - `ov_status_e ov_tensor_get_element_type(const ov_tensor_t* tensor, ov_element_type_e* type)`

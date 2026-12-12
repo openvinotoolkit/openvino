@@ -163,6 +163,26 @@ TEST_P(ov_tensor_create_test, get_tensor_shape) {
     ov_shape_free(&shape_res);
 }
 
+TEST_P(ov_tensor_create_test, get_tensor_strides) {
+    ov_element_type_e type = GetParam();
+    ov_shape_t strides_res = {0, nullptr};
+    const size_t type_bits = GET_ELEMENT_TYPE_SIZE(type);
+    OV_EXPECT_OK(ov_tensor_get_strides(tensor, &strides_res));
+    ASSERT_EQ(shape.rank, strides_res.rank);
+    if (type_bits < 8) {
+        ov_shape_free(&strides_res);
+        return;
+    }
+    int64_t expected = static_cast<int64_t>(type_bits / 8);
+    for (int64_t i = shape.rank - 1; i >= 0; --i) {
+        EXPECT_EQ(expected, strides_res.dims[i]);
+        expected *= shape.dims[i];
+    }
+    ov_shape_free(&strides_res);
+    OV_EXPECT_NOT_OK(ov_tensor_get_strides(nullptr, &strides_res));
+    OV_EXPECT_NOT_OK(ov_tensor_get_strides(tensor, nullptr));
+}
+
 TEST_P(ov_tensor_create_test, set_tensor_shape) {
     ov_shape_t shape_update;
     setup_4d_shape(&shape_update, 16, 16, 16, 16);

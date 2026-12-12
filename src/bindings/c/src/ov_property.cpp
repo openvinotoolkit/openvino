@@ -42,4 +42,5 @@ const char* ov_property_key_intel_gpu_config_file = "CONFIG_FILE";
 
 // Write-only property key
 const char* ov_property_key_cache_encryption_callbacks = "CACHE_ENCRYPTION_CALLBACKS";
+const char* ov_property_key_npuw_weights_handle_provider = "NPUW_WEIGHTS_HANDLE_PROVIDER";
 const char* ov_property_key_qos = "QOS";

@@ -15,6 +15,7 @@
 #include "openvino/core/except.hpp"
 #include "openvino/openvino.hpp"
 #include "openvino/runtime/exception.hpp"
+#include "openvino/runtime/file_handle.hpp"
 
 #define CATCH_OV_EXCEPTION(StatusCode, ExceptionType) \
     catch (const ov::ExceptionType& ex) {             \
@@ -116,6 +117,19 @@ inline ov::EncryptionCallbacks make_ov_encryption_callbacks(const ov_encryption_
 }
 
 /**
+ * @brief Converts an ov_file_handle_provider_t C struct into an ov::FileHandleProvider C++ object.
+ */
+inline ov::FileHandleProvider make_ov_file_handle_provider(const ov_file_handle_provider_t* provider) {
+    if (!provider || !provider->open) {
+        OPENVINO_THROW("ov_property_key_npuw_weights_handle_provider: value must be a valid "
+                       "ov_file_handle_provider_t* with non-null open");
+    }
+    return [open = provider->open, user_data = provider->user_data]() -> ov::FileHandle {
+        return open(user_data);
+    };
+}
+
+/**
  * @brief Returns true for GPU property keys whose value is a raw pointer (OCL/VA handle),
  *        not a null-terminated string.  Mirrors the logic in GET_INTEL_GPU_PROPERTY_FROM_ARGS_LIST.
  */
@@ -137,6 +151,7 @@ inline bool ov_property_value_is_gpu_ptr(const std::string& key) {
  * mirroring the existing GET_PROPERTY_FROM_ARGS_LIST / GET_INTEL_GPU_PROPERTY_FROM_ARGS_LIST
  * variadic macros:
  *   - ov_property_key_cache_encryption_callbacks → cast to ov_encryption_callbacks*
+ *   - ov_property_key_npuw_weights_handle_provider → cast to ov_file_handle_provider_t*
  *   - known GPU handle keys                      → store as void* (ov::Any)
  *   - everything else                            → cast to const char* and copy as std::string
  */
@@ -153,6 +168,8 @@ inline ov::AnyMap ov_build_property_map(const ov_property_t* properties, size_t 
         }
         if (key == ov::cache_encryption_callbacks.name()) {
             result[key] = make_ov_encryption_callbacks(static_cast<const ov_encryption_callbacks*>(val));
+        } else if (key == ov_property_key_npuw_weights_handle_provider) {
+            result[key] = make_ov_file_handle_provider(static_cast<const ov_file_handle_provider_t*>(val));
         } else if (ov_property_value_is_gpu_ptr(key)) {
             result[key] = ov::Any(const_cast<void*>(val));
         } else {
