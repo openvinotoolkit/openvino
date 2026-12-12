@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 603,
+  "total": 604,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -6530,6 +6530,17 @@
       "category": "Network",
       "signature_hash": "e5ebbfed98dceb61",
       "pr_number": "40336"
+    },
+    {
+      "investigation_id": "2026-12-12-02-33-10-000-48914747039",
+      "run_id": "48914747039",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48914747039",
+      "workflow_name": "Windows (VS 2022, Python 3.11, Debug)",
+      "timestamp": "2026-12-12T02:33:10Z",
+      "title": "Windows self-hosted Build job fails with no error logged; log stream stops and a step is left in_progress",
+      "category": "Infrastructure",
+      "signature_hash": "b78186403f39634d",
+      "pr_number": "41033"
     }
   ]
 }

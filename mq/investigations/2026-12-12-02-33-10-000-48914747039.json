@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-12-02-33-10-000-48914747039",
+  "timestamp": "2026-12-12T02:33:10Z",
+  "run_id": "48914747039",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48914747039",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Debug)",
+  "pr_number": "41033",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41033",
+  "author": "michalzx",
+  "category": "Infrastructure",
+  "title": "Windows self-hosted Build job fails with no error logged; log stream stops and a step is left in_progress",
+  "signature": "self hosted windows build runner job marked failed with no error logged in job output last log line minutes before job completion time|Infrastructure",
+  "signature_hash": "b78186403f39634d",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "Build / Build",
+      "conclusion": "failure",
+      "symptom": "Job marked failed at 02:21:58Z with no failed step and no ##[error] annotation; log output stops at 02:11:05Z while 'Pack JS Artifacts' is left in_progress after the JS API build step succeeded at 02:11:33Z"
+    },
+    {
+      "name": "ci/gha_overall_status_windows_debug",
+      "conclusion": "failure",
+      "symptom": "Aggregate status job exits with code 1 only because Build / Build failed"
+    }
+  ],
+  "key_errors": [
+    "2026-12-12T02:11:05.0822949Z --     BUILD_SHARED_LIBS = ON   (last log line of Build / Build before the job was finalised)",
+    "Pack JS Artifacts: started 2026-12-12T02:11:33Z, in_progress with no conclusion; Pack openvino_node_npm_package and all later steps 'pending'",
+    "2026-12-12T02:22:15.2278195Z ##[error]Process completed with exit code 1.  (ci/gha_overall_status_windows_debug, step 'Check status of all jobs')"
+  ],
+  "root_cause": "Build / Build ran on self-hosted runner aks-win-32-cores-64gb-build-vsr8g-runner-btp8l and completed CMake configure, build, install, the Python steps, Pack Artifacts and the JS API configure/build/install step (conclusion success at 02:11:33Z). The 'Pack JS Artifacts' step (Compress-Archive of the JS install directory) then started and never recorded a conclusion. The downloaded log stream stops at 02:11:05Z, no step failure or ##[error] annotation was emitted, and GitHub finalised the job as failure at 02:21:58Z, about 10 minutes later. This is the 'job lost or stalled with no error logged' pattern, consistent with the runner losing communication or stalling during packaging rather than a deterministic compile or test error. The compile and link output before that point is benign (LNK4006 duplicate-main warnings, protobuf float_format UserWarning). PR 41033 changes only docs/ files. Confidence is Medium because the remote job-log endpoint was blocked by an integrity policy, so the runner-side cause is not confirmed.",
+  "reproduction_steps": "N/A - runner or infrastructure stall; not reproducible outside CI. The build steps can be reproduced locally with the cmake options from the CMake configure step, but the failure itself is not deterministic.",
+  "recommended_actions": [
+    "Remediation requested via remediate_transient_failure (run 48914747039); the job re-runs failed jobs or re-adds the PR depending on live queue status.",
+    "Ask CI infrastructure owners to check runner aks-win-32-cores-64gb-build-vsr8g-runner-btp8l health and events between 2026-12-12T02:11Z and 02:22Z.",
+    "Open the raw job log for job 150439007991 in the Actions UI to confirm the last output and whether the runner reported a loss of communication.",
+    "If the same step stalls again, inspect the 'Pack JS Artifacts' Compress-Archive step and consider a step-level timeout-minutes so it fails fast instead of hanging the job."
+  ],
+  "prevention_strategies": "Add a step-level timeout-minutes to lightweight packaging steps so a stall fails quickly and is easy to classify. Track runner heartbeat and disconnect events for the aks-win-32-cores runner pool so lost runners can be correlated with merge-queue failures.",
+  "historical_context": "Same signature b78186403f39634d: first recorded 2026-10-31 (run 41145194349, PR 38993, step 'Build additional Python wheels'). Related: cc822c07e113be0a (9 occurrences, Windows VS2022 job logs unavailable, 2026-07 to 2026-09); 52087c9e4e112059 (2026-12-03, Smart_CI step stuck in_progress with no retrievable logs)."
+}
