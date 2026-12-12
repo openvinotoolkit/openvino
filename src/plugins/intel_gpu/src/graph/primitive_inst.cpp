@@ -1042,6 +1042,22 @@ void primitive_inst::realloc_outputs_for_stateless_kv() {
     }
 }
 
+bool primitive_inst::is_fused_prim_of_user(const primitive_inst* user, const primitive_id& id) {
+    for (const auto& p : user->get_node().get_fused_primitives()) {
+        if (p.has_outer_dep()) {
+            const auto start_idx = p.outer_dep_start_idx;
+            // exclude fused_node from total_num_deps
+            const auto end_idx = p.outer_dep_start_idx + p.total_num_deps - 1;
+            for (size_t idx = start_idx; idx < end_idx; idx++) {
+                if (user->get_node().get_dependency(idx).id() == id) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 void primitive_inst::realloc_outputs(bool prev_execution_skipped) {
     OV_ITT_SCOPED_TASK(ov::intel_gpu::itt::domains::intel_gpu_plugin, openvino::itt::handle("realloc_outputs: " + id()));
     GPU_DEBUG_PROFILED_STAGE(instrumentation::pipeline_stage::memory_allocation);
@@ -1243,21 +1259,6 @@ void primitive_inst::realloc_outputs(bool prev_execution_skipped) {
 
     // Update output layout with respect to FC's fake alignment
     auto updated_layouts = actual_layouts;
-    auto is_fused_prim_of_user = [](const primitive_inst* user, const primitive_id& id) -> bool {
-        for (const auto& p : user->get_node().get_fused_primitives()) {
-            if (p.has_outer_dep()) {
-                const auto start_idx = p.outer_dep_start_idx;
-                // exclude fused_node from total_num_deps
-                const auto end_idx = p.outer_dep_start_idx + p.total_num_deps - 1;
-                for (size_t idx = start_idx; idx < end_idx; idx++) {
-                    if (user->get_node().get_dependency(idx).id() == id) {
-                        return true;
-                    }
-                }
-            }
-        }
-        return false;
-    };
     // A skipped node takes its input's memory right below and returns, so the sizing would be thrown away; its FC users
     // then run update_shape() themselves. Except an FC user whose shape was already updated by its input[0] producer:
     // it skips its own update_shape(), so a skipped node that is its fused-op input must still refresh it below.
@@ -2658,14 +2659,21 @@ void primitive_inst::init_prepare_skip_static() {
         return;
     }
     const auto& node = get_node();
-    if (node.is_in_shape_of_subgraph() || node.is_runtime_skippable()) {
+    if (node.is_in_shape_of_subgraph() || (node.is_runtime_skippable() && !allows_runtime_skippable_prepare_skip())) {
         return;
     }
     if (has_inner_networks() || has_non_constant_weights(node)) {
         return;
     }
+    // Same out-of-bounds / fused-dependency handling as update_shape()
     for (auto dep_idx : node.get_shape_infer_dependencies()) {
-        if (dep_idx >= node.get_dependencies().size() || !node.get_dependency(dep_idx).is_constant()) {
+        if (dep_idx >= node.get_dependencies().size()) {
+            continue;
+        }
+        if (node.is_fused_dep(dep_idx)) {
+            break;
+        }
+        if (!node.get_dependency(dep_idx).is_constant()) {
             return;
         }
     }
@@ -2687,6 +2695,11 @@ bool primitive_inst::can_skip_prepare() const {
         return false;
     }
     if (!_has_valid_input || has_mutable_input()) {
+        return false;
+    }
+    // The last full prepare ran update_shape() for this primitive on behalf of a user (see _update_shape_done_by_other).
+    // That run may still be pending, and its own state changes are invisible to this check: never skip it.
+    if (_update_shape_done_by_other) {
         return false;
     }
     if (!_impl || _impl->is_cpu() || !_impl->supports_replay()) {
@@ -2716,10 +2729,12 @@ bool primitive_inst::can_skip_prepare() const {
     }
     // A dependency changed its shape/memory in this iteration: prepare_primitive() would have propagated it to this primitive
     // and its optimized_out dependencies, so the whole chain needs the full prepare.
-    auto has_dirty_dep = [](const primitive_inst* inst, const auto& self) -> bool {
+    // The memory changes of the optimized_out dependencies are propagated multi-hop: a skipped node aliases the memory of its
+    // own dependency, so a reallocated buffer deep in the chain changes the buffer this primitive reads as well.
+    auto depends_on_memory_changed = [](const primitive_inst* inst, const auto& self) -> bool {
         for (const auto& dep : inst->_deps) {
             const primitive_inst* dep_inst = dep.first;
-            if (dep_inst->get_flag(ExecutionFlags::SHAPE_CHANGED) || dep_inst->get_flag(ExecutionFlags::MEMORY_CHANGED)) {
+            if (dep_inst->get_flag(ExecutionFlags::MEMORY_CHANGED)) {
                 return true;
             }
             if (dep_inst->can_be_optimized() && self(dep_inst, self)) {
@@ -2728,12 +2743,31 @@ bool primitive_inst::can_skip_prepare() const {
         }
         return false;
     };
-    if (has_dirty_dep(this, has_dirty_dep)) {
+    if (depends_on_memory_changed(this, depends_on_memory_changed)) {
         return false;
     }
+    // A SHAPE_CHANGED dependency is harmless once the input layout of this primitive has caught up with its output, which is
+    // how update_shape() detects a shape change: only a layout difference needs the full prepare.
+    for (const size_t i : _runtime_dep_idx) {
+        if (i >= _deps.size() || i >= _impl_params->input_layouts.size()) {
+            return false;
+        }
+        const primitive_inst* dep_inst = _deps[i].first;
+        const int32_t dep_port = _deps[i].second;
+        if (!dep_inst || !dep_inst->_impl_params || dep_port < 0 ||
+            static_cast<size_t>(dep_port) >= dep_inst->_impl_params->output_layouts.size()) {
+            return false;
+        }
+        if (_impl_params->get_input_layout(i) != dep_inst->_impl_params->get_output_layout(dep_port)) {
+            return false;
+        }
+    }
     // Same guard as prepare_primitive(): only dynamic non-optimized nodes may need their output reset. Checked after the O(1) flag checks
-    // and has_dirty_dep above, so static/cbo nodes never pay the user-walk cost of need_reset_output_memory().
+    // and the dependency checks above, so static/cbo nodes never pay the user-walk cost of need_reset_output_memory().
     if (is_dynamic() && !can_be_optimized() && need_reset_output_memory()) {
+        return false;
+    }
+    if (!can_skip_prepare_op()) {
         return false;
     }
     return true;
@@ -2803,6 +2837,7 @@ void primitive_inst::prepare_primitive() {
 
         if (get_flag(ExecutionFlags::SKIP)) {
             _update_shape_done_by_other = false;  // reset
+            _last_prepared_cbo = can_be_optimized() ? 1 : 0;
             return;
         }
 
@@ -2849,6 +2884,7 @@ void primitive_inst::prepare_primitive() {
                     add_dep_event(input->get_impl_params()->out_event);
                 }
             }
+            _last_prepared_cbo = can_be_optimized() ? 1 : 0;
             return;
         }
 
@@ -2955,6 +2991,7 @@ void primitive_inst::prepare_primitive() {
                     << "can_be_optimized=" << can_be_optimized() << ")" << std::endl;
 
     prepare_events_only();
+    _last_prepared_cbo = can_be_optimized() ? 1 : 0;
 
     // After all dependencies are configured, check if the current primitive instance requires its output memory to be reset (e.g., when its user
     // is a convolution that requires zeroed-out data paddings)
@@ -3008,6 +3045,13 @@ void primitive_inst::verify_frozen_prepare() {
     for (const auto& output : _outputs) {
         prev_outputs.push_back(output ? output->buffer_ptr() : nullptr);
     }
+    // The buffer pointer alone does not cover the aliasing primitives (reinterpret_buffer / dynamic_quantize), which can keep
+    // the buffer and swap the memory layout of the output.
+    std::vector<layout> prev_output_mem_layouts;
+    prev_output_mem_layouts.reserve(_outputs.size());
+    for (const auto& output : _outputs) {
+        prev_output_mem_layouts.push_back(output ? output->get_layout() : layout());
+    }
     auto dep_buffer_ptr = [](const primitive_inst* dep_inst, int32_t idx) -> const void* {
         if (idx < 0 || static_cast<size_t>(idx) >= dep_inst->outputs_memory_count()) {
             return nullptr;
@@ -3021,6 +3065,10 @@ void primitive_inst::verify_frozen_prepare() {
         prev_deps.push_back(dep_buffer_ptr(dep.first, dep.second));
     }
 
+    OPENVINO_ASSERT(!_update_shape_done_by_other,
+                    "[GPU][OV_GPU_FROZEN_VERIFY] ",
+                    id(),
+                    " : _update_shape_done_by_other is true before prepare_primitive()");
     prepare_primitive();
 
     std::string diffs;
@@ -3047,9 +3095,18 @@ void primitive_inst::verify_frozen_prepare() {
               "output layout[" + std::to_string(i) + "] " + prev_out_layouts[i].to_short_string() + " -> " + cur.to_short_string());
     }
     check(_outputs.size() == prev_outputs.size(), "outputs count changed");
-    for (size_t i = 0; i < prev_outputs.size() && i < _outputs.size(); ++i) {
+    for (size_t i = 0; i < prev_output_mem_layouts.size() && i < _outputs.size(); ++i) {
         const void* cur_ptr = _outputs[i] ? _outputs[i]->buffer_ptr() : nullptr;
         check(cur_ptr == prev_outputs[i], "output buffer[" + std::to_string(i) + "] changed");
+        // A null -> non-null transition is already reported above; its layout has no previous value to compare with.
+        if (prev_outputs[i] == nullptr || !_outputs[i]) {
+            continue;
+        }
+        if (!_outputs[i]->get_layout().identical(prev_output_mem_layouts[i])) {
+            check(false,
+                  "output memory layout[" + std::to_string(i) + "] " + prev_output_mem_layouts[i].to_short_string() + " -> " +
+                      _outputs[i]->get_layout().to_short_string());
+        }
     }
     check(_deps.size() == prev_deps.size(), "dependencies count changed");
     for (size_t i = 0; i < prev_deps.size() && i < _deps.size(); ++i) {

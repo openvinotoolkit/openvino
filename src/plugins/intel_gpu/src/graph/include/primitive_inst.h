@@ -333,6 +333,16 @@ public:
     virtual bool supports_prepare_skip() const {
         return false;
     }
+    // Set to true by the runtime skippable primitives (can_be_optimized may flip at runtime) which can still be prepare-skipped.
+    virtual bool allows_runtime_skippable_prepare_skip() const {
+        return false;
+    }
+    // Per-instance condition of the prepare-skip, evaluated by can_skip_prepare() once all the generic checks pass.
+    virtual bool can_skip_prepare_op() const {
+        return true;
+    }
+    // True when the primitive 'id' is an outer dependency of one of the fused operations of 'user'.
+    static bool is_fused_prim_of_user(const primitive_inst* user, const primitive_id& id);
     // Computed once in network::build_insts_deps(), after all users are known: the graph is compatible with the prepare-skip.
     void init_prepare_skip_static();
     // True when prepare_primitive() is guaranteed to be a no-op for the current iteration, so only its events are wired.
@@ -439,6 +449,8 @@ protected:
     bool _output_reallocation_requested = false;
     bool _use_shared_kernels = false;
     bool _can_skip_prepare_static = false;
+    // can_be_optimized() at the end of the last completed full prepare: -1 = never prepared, 0 = false, 1 = true.
+    int8_t _last_prepared_cbo = -1;
     std::unique_ptr<kernel_impl_params> _impl_params;
     std::shared_ptr<primitive_impl> _impl;
     std::shared_ptr<ImplementationsFactory> _impls_factory = nullptr;

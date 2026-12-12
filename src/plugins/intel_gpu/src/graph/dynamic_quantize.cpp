@@ -146,6 +146,29 @@ void dynamic_quantize_inst::on_execute() {
     update_output_memory();
 }
 
+bool dynamic_quantize_inst::can_skip_prepare_op() const {
+    // update_output_memory() has a single early-return path, so a skipped instance must be in its pass-through (cbo) state,
+    // and the last full prepare must have ended in it
+    if (!can_be_optimized() || _last_prepared_cbo != 1) {
+        return false;
+    }
+    // Same conditions as the reuse fast path of update_output_memory() below
+    if (input_memory_ptr() == nullptr || _outputs.empty() || !_outputs[0]) {
+        return false;
+    }
+    if (!_network.get_engine().is_the_same_buffer(output_memory(), input_memory()) ||
+        !output_memory().get_layout().identical(get_output_layout())) {
+        return false;
+    }
+    // The scale / zero-point / precomputed reduction outputs are unused in the pass-through state, so they must stay empty
+    for (size_t i = 1; i < _impl_params->output_layouts.size(); ++i) {
+        if (!_impl_params->output_layouts[i].is_static() || _impl_params->output_layouts[i].count() != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
 void dynamic_quantize_inst::update_output_memory() {
     if (!can_be_optimized()) {
         return;

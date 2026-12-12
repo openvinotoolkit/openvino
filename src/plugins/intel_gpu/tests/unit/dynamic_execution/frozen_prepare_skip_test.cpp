@@ -7,12 +7,14 @@
 #include <intel_gpu/primitives/activation.hpp>
 #include <intel_gpu/primitives/assign.hpp>
 #include <intel_gpu/primitives/data.hpp>
+#include <intel_gpu/primitives/dynamic_quantize.hpp>
 #include <intel_gpu/primitives/eltwise.hpp>
 #include <intel_gpu/primitives/fully_connected.hpp>
 #include <intel_gpu/primitives/input_layout.hpp>
 #include <intel_gpu/primitives/read_value.hpp>
 #include <intel_gpu/primitives/reorder.hpp>
 #include <intel_gpu/primitives/reshape.hpp>
+#include <intel_gpu/primitives/strided_slice.hpp>
 
 #include "intel_gpu/plugin/remote_context.hpp"
 #include "intel_gpu/plugin/variable_state.hpp"
@@ -880,6 +882,381 @@ TEST(frozen_prepare_skip_test, exception_forces_full_prepare_and_recovers_on_ret
     OV_ASSERT_NO_THROW(eager->execute());
     expect_bitwise_equal(read_output(*frozen, "act"), read_output(*eager, "act"), "step 4: steady state after retry");
     EXPECT_GT(frozen->get_last_frozen_prepare_skips(), 0u) << "step 4: steady state after retry";
+}
+
+// input_layout -> eltwise -> strided_slice(constant begin/end/strides) -> eltwise -> activation.
+// The slice range is in the impl parameters, so the slice itself is Frozen in steady state and re-prepared on a shape change.
+topology make_strided_slice_topology() {
+    auto& engine = get_test_engine();
+
+    auto shift_mem = engine.allocate_memory({{1, 1, hidden}, data_types::f32, format::bfyx});
+    set_values(shift_mem, std::vector<float>(hidden, 1.5f));
+
+    const auto slice_out_size = ov::Shape{1, 1, hidden};
+
+    return topology(input_layout("input", layout{ov::PartialShape{-1, 4, hidden}, data_types::f32, format::bfyx}),
+                    data("shift_const", shift_mem),
+                    eltwise("scale", input_info("input"), input_info("shift_const"), eltwise_mode::sum),
+                    strided_slice("slice", input_info("scale"), {0, 0, 0}, {1, 1, hidden}, {1, 1, 1}, {}, {}, {}, {}, {}, slice_out_size),
+                    eltwise("bias", input_info("slice"), input_info("shift_const"), eltwise_mode::sum),
+                    activation("act", input_info("bias"), activation_func::relu));
+}
+
+// input_layout -> pre_act -> dynamic_quantize -> compressed fully_connected -> out_act.
+// dynamic_quantize is skipped in place (cbo) once the token count is within the dynamic quantization threshold,
+// and executes real i8 quantization when a larger prefill batch exceeds the threshold.
+constexpr int64_t dyn_quan_tokens_k = 64;
+constexpr size_t dyn_quan_threshold = 8;
+
+topology make_dynamic_quantize_topology() {
+    auto& engine = get_test_engine();
+
+    auto weights_mem = engine.allocate_memory({{hidden, dyn_quan_tokens_k}, data_types::i8, format::bfyx});
+    std::vector<int8_t> weights(weights_mem->get_layout().count());
+    for (size_t i = 0; i < weights.size(); ++i)
+        weights[i] = static_cast<int8_t>((static_cast<int>(i * 11 % 13) - 6) * 4);
+    set_values(weights_mem, weights);
+
+    auto scale_mem = engine.allocate_memory({{hidden, 1}, data_types::f16, format::bfyx});
+    set_values(scale_mem, std::vector<ov::float16>(hidden, ov::float16(0.05f)));
+
+    ov::op::internal::DynamicQuantize::Attributes dq_config;
+    dq_config.quantization_type = ov::op::internal::DynamicQuantize::QuantizationType::Symmetric;
+    dq_config.quantization_dt = ov::element::i8;
+    dq_config.scale_dt = ov::element::f16;
+    dq_config.group_sizes = {1, static_cast<uint64_t>(dyn_quan_tokens_k)};  // per-token quantization
+
+    auto fc_prim = fully_connected("fc",
+                                   input_info("dyn_quan", 0),
+                                   "weight",
+                                   "",
+                                   "w_scale",
+                                   "",
+                                   input_info("dyn_quan", 1),
+                                   input_info("", 0),
+                                   input_info("", 0),
+                                   data_types::f16,
+                                   2,
+                                   2);
+
+    return topology(input_layout("input", layout{ov::PartialShape{-1, dyn_quan_tokens_k}, data_types::f16, format::bfyx}),
+                    data("weight", weights_mem),
+                    data("w_scale", scale_mem),
+                    activation("pre_act", input_info("input"), activation_func::relu),
+                    dynamic_quantize("dyn_quan", input_info("pre_act"), dq_config, 2),
+                    fc_prim,
+                    reorder("out", input_info("fc"), format::bfyx, data_types::f32));
+}
+
+// input_layout -> pre_act -> reshape(attribute target shape, no dynamic padding) -> out_act.
+// pre_act insulates reshape from S1 (mutable input) and out_act avoids S6 (cbo reorder user).
+topology make_attr_reshape_topology() {
+    return topology(input_layout("input", layout{ov::PartialShape{-1, 4, hidden}, data_types::f32, format::bfyx}),
+                    activation("pre_act", input_info("input"), activation_func::relu),
+                    reshape("reshape", input_info("pre_act"), false, {1, -1}, ov::PartialShape{1, -1}),
+                    activation("out", input_info("reshape"), activation_func::relu));
+}
+
+// input_layout([?, 16]) -> strided_slice(fixed [0:1]) -> activation([1, 16]) -> out_act.
+// slice reads input_layout directly (mutable input -> always Live) and outputs fixed [1, 16] regardless of batch.
+// When batch grows, slice sets SHAPE_CHANGED with unchanged output layout [1, 16], so act stays Frozen on that step.
+constexpr int64_t same_layout_features = 16;
+
+topology make_same_layout_topology() {
+    return topology(input_layout("input", layout{ov::PartialShape{-1, same_layout_features}, data_types::f32, format::bfyx}),
+                    strided_slice("slice",
+                                  input_info("input"),
+                                  {0, 0},
+                                  {1, same_layout_features},
+                                  {1, 1},
+                                  {},
+                                  {},
+                                  {},
+                                  {},
+                                  {},
+                                  ov::Shape{1, same_layout_features}),
+                    activation("act", input_info("slice"), activation_func::relu),
+                    activation("out", input_info("act"), activation_func::abs));
+}
+
+TEST(frozen_prepare_skip_test, strided_slice_steady_state_skips_and_self_heals) {
+    if (has_debug_dump_env())
+        GTEST_SKIP() << "Dump options disable the Frozen prepare-skip path";
+
+    ScopedEnvVar verify(verify_env, "1");
+
+    auto& engine = get_test_engine();
+    const auto make_net = [&](bool eager) {
+        network::ptr net;
+        ScopedEnvVar disable(disable_env, eager ? "1" : "0");
+        net = std::make_shared<network>(engine, make_strided_slice_topology(), prepare_skip_config());
+        return net;
+    };
+    auto frozen = make_net(false);
+    auto eager = make_net(true);
+    EXPECT_TRUE(frozen->get_primitive("slice")->supports_prepare_skip());
+
+    struct step_desc {
+        int64_t len;
+        bool expect_steady;
+        const char* name;
+    };
+    const std::vector<step_desc> steps = {
+        {4, false, "shape A full prepare"},
+        {4, true, "shape A steady state"},
+        {1, false, "shape B invalidates the slice"},
+        {1, true, "shape B steady state"},
+        {4, false, "shape A again invalidates the slice"},
+        {4, true, "shape A steady state again"},
+    };
+
+    for (size_t step = 0; step < steps.size(); ++step) {
+        const auto& desc = steps[step];
+        const auto values = make_values(static_cast<size_t>(desc.len) * 4 * hidden, step + 5);
+        const bool same_shape_as_prev = step > 0 && steps[step - 1].len == desc.len;
+        if (same_shape_as_prev) {
+            refill_input(*frozen, "input", values);
+            refill_input(*eager, "input", values);
+        } else {
+            for (auto* net : {frozen.get(), eager.get()}) {
+                auto mem = engine.allocate_memory({{desc.len, 4, hidden}, data_types::f32, format::bfyx});
+                set_values(mem, values);
+                net->set_input_data("input", mem);
+            }
+        }
+
+        if (desc.expect_steady) {
+            EXPECT_TRUE(frozen->get_primitive("slice")->can_skip_prepare()) << desc.name << ": slice ready to skip";
+        }
+
+        OV_ASSERT_NO_THROW(frozen->execute());
+        OV_ASSERT_NO_THROW(eager->execute());
+
+        const auto frozen_out = read_output(*frozen, "act");
+        expect_bitwise_equal(frozen_out, read_output(*eager, "act"), desc.name);
+        EXPECT_EQ(frozen_out.size(), static_cast<size_t>(hidden)) << desc.name;
+
+        // After every completed execute() (both full-prepare self-heal and steady skip), slice must be ready to skip on the next steady step.
+        EXPECT_TRUE(frozen->get_primitive("slice")->can_skip_prepare()) << desc.name << ": slice is frozen-ready after execution";
+        if (desc.expect_steady) {
+            EXPECT_GT(frozen->get_last_frozen_prepare_skips(), 0u) << desc.name;
+        }
+        EXPECT_EQ(eager->get_last_frozen_prepare_skips(), 0u) << desc.name;
+    }
+}
+
+TEST(frozen_prepare_skip_test, dynamic_quantize_toggles_between_frozen_and_live) {
+    if (has_debug_dump_env())
+        GTEST_SKIP() << "Dump options disable the Frozen prepare-skip path";
+    if (!get_test_engine().get_device_info().supports_immad)
+        GTEST_SKIP() << "Dynamic quantization of a fully connected activation requires the IMAD engine";
+
+    ScopedEnvVar verify(verify_env, "1");
+
+    auto& engine = get_test_engine();
+    const auto make_config = []() {
+        auto config = prepare_skip_config();
+        // Decode (1 token) is within the threshold, so dynamic_quantize passes its input through (cbo=true -> Frozen);
+        // a 32-token prefill exceeds it and executes real quantization (cbo=false -> Live).
+        config.set_property(ov::intel_gpu::dynamic_quantization_threshold(dyn_quan_threshold));
+        config.set_user_property(ov::hint::dynamic_quantization_group_size(static_cast<uint64_t>(dyn_quan_tokens_k)));
+        return config;
+    };
+    const auto make_net = [&](bool eager) {
+        network::ptr net;
+        ScopedEnvVar disable(disable_env, eager ? "1" : "0");
+        net = std::make_shared<network>(engine, make_dynamic_quantize_topology(), make_config());
+        return net;
+    };
+    auto frozen = make_net(false);
+    auto eager = make_net(true);
+    auto& dyn_quan_frozen = *frozen->get_primitive("dyn_quan");
+    EXPECT_TRUE(dyn_quan_frozen.supports_prepare_skip());
+
+    struct step_desc {
+        int64_t tokens;
+        bool expect_cbo;
+        bool expect_steady;
+        const char* name;
+    };
+    const std::vector<step_desc> steps = {
+        {32, false, false, "prefill executes dynamic_quantize"},
+        {1, true, false, "decode passes through, full prepare"},
+        {1, true, true, "decode steady state"},
+        {32, false, false, "prefill again re-prepares"},
+        {1, true, false, "decode after prefill re-prepares"},
+        {1, true, true, "decode steady state again"},
+    };
+
+    std::vector<ov::float16> half_values;
+    for (size_t step = 0; step < steps.size(); ++step) {
+        const auto& desc = steps[step];
+        const ov::PartialShape shape{desc.tokens, dyn_quan_tokens_k};
+        const auto values = make_values(static_cast<size_t>(desc.tokens) * dyn_quan_tokens_k, step + 7);
+        half_values.resize(values.size());
+        for (size_t i = 0; i < values.size(); ++i)
+            half_values[i] = ov::float16(values[i] * 0.05f);
+
+        for (auto* net : {frozen.get(), eager.get()}) {
+            if (net->get_primitive("input")->output_memory_ptr() &&
+                net->get_primitive("input")->output_memory_ptr()->get_layout().get_partial_shape() == shape) {
+                auto mem = net->get_primitive("input")->output_memory_ptr();
+                ASSERT_EQ(static_cast<size_t>(mem->get_layout().count()), half_values.size());
+                mem_lock<ov::float16, mem_lock_type::write> lock(mem, net->get_stream());
+                std::copy(half_values.begin(), half_values.end(), lock.begin());
+            } else {
+                auto mem = engine.allocate_memory({shape, data_types::f16, format::bfyx});
+                set_values(mem, half_values);
+                net->set_input_data("input", mem);
+            }
+        }
+
+        if (desc.expect_steady) {
+            EXPECT_TRUE(dyn_quan_frozen.can_be_optimized()) << desc.name << ": cbo before steady decode";
+            EXPECT_TRUE(dyn_quan_frozen.can_skip_prepare()) << desc.name << ": dyn_quan ready to skip before steady decode";
+        }
+
+        OV_ASSERT_NO_THROW(frozen->execute());
+        OV_ASSERT_NO_THROW(eager->execute());
+
+        const auto frozen_out = read_output(*frozen, "out");
+        expect_bitwise_equal(frozen_out, read_output(*eager, "out"), desc.name);
+        EXPECT_EQ(frozen_out.size(), static_cast<size_t>(desc.tokens) * hidden) << desc.name;
+
+        EXPECT_EQ(dyn_quan_frozen.can_be_optimized(), desc.expect_cbo) << desc.name << ": can_be_optimized after execution";
+        // Pass-through decode (cbo=true) becomes Frozen-ready; real-quantization prefill (cbo=false) stays Live.
+        EXPECT_EQ(dyn_quan_frozen.can_skip_prepare(), desc.expect_cbo) << desc.name << ": can_skip_prepare after execution";
+        if (desc.expect_steady) {
+            EXPECT_GT(frozen->get_last_frozen_prepare_skips(), 0u) << desc.name;
+        }
+        EXPECT_EQ(eager->get_last_frozen_prepare_skips(), 0u) << desc.name;
+    }
+}
+
+TEST(frozen_prepare_skip_test, attr_reshape_steady_state_skips_and_self_heals) {
+    if (has_debug_dump_env())
+        GTEST_SKIP() << "Dump options disable the Frozen prepare-skip path";
+
+    ScopedEnvVar verify(verify_env, "1");
+
+    auto& engine = get_test_engine();
+    const auto make_net = [&](bool eager) {
+        network::ptr net;
+        ScopedEnvVar disable(disable_env, eager ? "1" : "0");
+        net = std::make_shared<network>(engine, make_attr_reshape_topology(), prepare_skip_config());
+        return net;
+    };
+    auto frozen = make_net(false);
+    auto eager = make_net(true);
+    EXPECT_TRUE(frozen->get_primitive("reshape")->supports_prepare_skip());
+
+    struct step_desc {
+        int64_t len;
+        bool expect_steady;
+        const char* name;
+    };
+    const std::vector<step_desc> steps = {
+        {4, false, "shape A full prepare"},
+        {4, true, "shape A steady state"},
+        {1, false, "shape B invalidates the reshape"},
+        {1, true, "shape B steady state"},
+    };
+    const int64_t inner = 4 * hidden;
+    for (size_t step = 0; step < steps.size(); ++step) {
+        const auto& desc = steps[step];
+        const auto values = make_values(static_cast<size_t>(desc.len) * inner, step + 11);
+        const bool same_shape_as_prev = step > 0 && steps[step - 1].len == desc.len;
+        if (same_shape_as_prev) {
+            refill_input(*frozen, "input", values);
+            refill_input(*eager, "input", values);
+        } else {
+            for (auto* net : {frozen.get(), eager.get()}) {
+                auto mem = engine.allocate_memory({{desc.len, 4, hidden}, data_types::f32, format::bfyx});
+                set_values(mem, values);
+                net->set_input_data("input", mem);
+            }
+        }
+
+        if (desc.expect_steady) {
+            EXPECT_TRUE(frozen->get_primitive("reshape")->can_skip_prepare()) << desc.name << ": reshape ready to skip";
+        }
+
+        OV_ASSERT_NO_THROW(frozen->execute());
+        OV_ASSERT_NO_THROW(eager->execute());
+        const auto frozen_out = read_output(*frozen, "out");
+        expect_bitwise_equal(frozen_out, read_output(*eager, "out"), desc.name);
+        EXPECT_EQ(frozen_out.size(), static_cast<size_t>(desc.len) * inner) << desc.name;
+        EXPECT_TRUE(frozen->get_primitive("reshape")->can_skip_prepare()) << desc.name << ": reshape frozen-ready after execution";
+        if (desc.expect_steady) {
+            EXPECT_GT(frozen->get_last_frozen_prepare_skips(), 0u) << desc.name;
+        } else {
+            EXPECT_EQ(frozen->get_last_frozen_prepare_skips(), 0u) << desc.name;
+        }
+    }
+}
+
+// The executed upstream node keeps its output layout, so the activation reading it stays Frozen: a SHAPE_CHANGED dependency is only a
+// full-prepare trigger for the primitives whose own input layout has not caught up with that output.
+TEST(frozen_prepare_skip_test, same_layout_upstream_execution_keeps_downstream_frozen) {
+    if (has_debug_dump_env())
+        GTEST_SKIP() << "Dump options disable the Frozen prepare-skip path";
+
+    ScopedEnvVar verify(verify_env, "1");
+
+    auto& engine = get_test_engine();
+    const auto make_net = [&](bool eager) {
+        network::ptr net;
+        ScopedEnvVar disable(disable_env, eager ? "1" : "0");
+        net = std::make_shared<network>(engine, make_same_layout_topology(), prepare_skip_config());
+        return net;
+    };
+    auto frozen = make_net(false);
+    auto eager = make_net(true);
+    EXPECT_TRUE(frozen->get_primitive("slice")->supports_prepare_skip());
+
+    const auto set_step = [&](int64_t batch, size_t iteration) {
+        const auto values = make_values(static_cast<size_t>(batch) * same_layout_features, iteration);
+        const ov::PartialShape shape{batch, same_layout_features};
+        for (auto* net : {frozen.get(), eager.get()}) {
+            auto existing = net->get_primitive("input")->output_memory_ptr();
+            if (existing && existing->get_layout().get_partial_shape() == shape) {
+                refill_input(*net, "input", values);
+            } else {
+                auto mem = engine.allocate_memory({shape, data_types::f32, format::bfyx});
+                set_values(mem, values);
+                net->set_input_data("input", mem);
+            }
+        }
+    };
+    const auto run = [&](const std::string& step) {
+        OV_ASSERT_NO_THROW(frozen->execute());
+        OV_ASSERT_NO_THROW(eager->execute());
+        auto frozen_out = read_output(*frozen, "out");
+        expect_bitwise_equal(frozen_out, read_output(*eager, "out"), step);
+        EXPECT_EQ(frozen_out.size(), static_cast<size_t>(same_layout_features)) << step;
+    };
+
+    set_step(2, 1);
+    run("step 0: initial full prepare");
+    EXPECT_EQ(frozen->get_last_frozen_prepare_skips(), 0u) << "step 0: initial full prepare";
+
+    set_step(2, 2);
+    run("step 1: steady state");
+    EXPECT_GT(frozen->get_last_frozen_prepare_skips(), 0u) << "step 1: steady state";
+    EXPECT_TRUE(frozen->get_primitive("act")->can_skip_prepare()) << "step 1: the activation is frozen";
+
+    // The batch grows, so the slice re-executes over a different input layout (setting SHAPE_CHANGED) while its [1, 16] output layout
+    // is unchanged. The activation reads that exact layout, so it must keep skipping prepare_primitive() on this very step.
+    set_step(4, 3);
+    EXPECT_FALSE(frozen->get_primitive("slice")->can_skip_prepare()) << "step 2: the slice re-prepares on the batch change";
+    EXPECT_TRUE(frozen->get_primitive("act")->can_skip_prepare()) << "step 2: the activation stays frozen for the same output layout";
+    run("step 2: same-layout upstream execution");
+    EXPECT_GT(frozen->get_last_frozen_prepare_skips(), 0u) << "step 2: the activation still skips prepare_primitive()";
+    EXPECT_TRUE(frozen->get_primitive("act")->can_skip_prepare()) << "step 2: the activation stays frozen after execution";
+
+    set_step(4, 4);
+    run("step 3: steady state after the batch change");
+    EXPECT_GT(frozen->get_last_frozen_prepare_skips(), 0u) << "step 3: steady state after the batch change";
 }
 
 }  // namespace

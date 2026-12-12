@@ -34,6 +34,7 @@ class typed_primitive_inst<strided_slice> : public typed_primitive_inst_base<str
     using parent::parent;
 
 public:
+    bool supports_prepare_skip() const override { return true; }
     template<typename ShapeType>
     static std::vector<layout> calc_output_layouts(strided_slice_node const& /*node*/, const kernel_impl_params& impl_param);
     static layout calc_output_layout(strided_slice_node const& node, kernel_impl_params const& impl_param);

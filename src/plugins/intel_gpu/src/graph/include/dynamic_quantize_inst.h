@@ -43,6 +43,10 @@ class typed_primitive_inst<dynamic_quantize> : public typed_primitive_inst_base<
     using parent::parent;
 
 public:
+    bool supports_prepare_skip() const override { return true; }
+    // dynamic_quantize is skipped in place in pass-through cases, so can_be_optimized() may flip between prefill and decode
+    bool allows_runtime_skippable_prepare_skip() const override { return true; }
+    bool can_skip_prepare_op() const override;
     template<typename ShapeType>
     static std::vector<layout> calc_output_layouts(dynamic_quantize_node const& node, const kernel_impl_params& impl_params);
     static layout calc_output_layout(dynamic_quantize_node const& node, kernel_impl_params const& impl_params);
