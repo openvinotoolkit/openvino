@@ -266,6 +266,38 @@
       }
     },
     {
+      "id": "qwen4exp--qwen4-35b-a3b-q4_0--ca9426c9",
+      "architecture": "qwen4exp",
+      "input_modes": ["ids", "embeds"],
+      "models": [
+        "bartowski/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q4_0.gguf"
+      ],
+      "recipe": "recipes/qwen4exp--qwen4-35b-a3b-q4_0--ca9426c9.json",
+      "reference": "references/qwen4exp--qwen4-35b-a3b-q4_0--ca9426c9.json",
+      "source": {
+        "repository": "bartowski/Qwen4-35B-A3B-GGUF",
+        "revision": "beca70cfdea28322e3ed11e224848936fb0ccfc6",
+        "filename": "Qwen4-35B-A3B-Q4_0.gguf",
+        "header_sha256": "ca9426c997dca1876d9434582b975b0cb811def63f34ff1538a614cd2bd335d4"
+      }
+    },
+    {
+      "id": "qwen4exp--qwen4-35b-a3b-q3_k_m--bf3c8761",
+      "architecture": "qwen4exp",
+      "input_modes": ["ids", "embeds"],
+      "models": [
+        "bartowski/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q3_K_M.gguf"
+      ],
+      "recipe": "recipes/qwen4exp--qwen4-35b-a3b-q3_k_m--bf3c8761.json",
+      "reference": "references/qwen4exp--qwen4-35b-a3b-q3_k_m--bf3c8761.json",
+      "source": {
+        "repository": "bartowski/Qwen4-35B-A3B-GGUF",
+        "revision": "beca70cfdea28322e3ed11e224848936fb0ccfc6",
+        "filename": "Qwen4-35B-A3B-Q3_K_M.gguf",
+        "header_sha256": "bf3c87619fada1b7c8d145360011e2628ddb495e11cd0ef5939372e25afdcb41"
+      }
+    },
+    {
       "id": "smollm3--smollm3-3b-q4_k_m--449485fc",
       "architecture": "smollm3",
       "input_modes": [

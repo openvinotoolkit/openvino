@@ -191,7 +191,7 @@ const std::map<std::string, Fingerprint>& fingerprints() {
         {"glm4moe-moe.gguf.hdr", {479, 10}},
         {"gpt-oss-moe.gguf.hdr", {598, 11}},
         {"hunyuan-dense-dense.gguf.hdr", {421, 10}},
-        {"hunyuan-moe-moe.gguf.hdr", {549, 10}},
+        {"hunyuan-moe-moe.gguf.hdr", {545, 10}},
         {"llama-dense.gguf.hdr", {405, 10}},
         {"lfm2-dense.gguf.hdr", {307, 9}},
         {"lfm2moe-moe.gguf.hdr", {353, 8}},
@@ -206,14 +206,14 @@ const std::map<std::string, Fingerprint>& fingerprints() {
         {"phi3-dense.gguf.hdr", {358, 10}},
         {"qwen2-dense.gguf.hdr", {373, 10}},
         {"qwen3-dense.gguf.hdr", {421, 10}},
-        {"qwen3moe-moe.gguf.hdr", {514, 10}},
+        {"qwen3moe-moe.gguf.hdr", {510, 10}},
         {"qwen35-dense.gguf.hdr", {392, 10}},
-        {"qwen35moe-moe.gguf.hdr", {564, 10}},
+        {"qwen35moe-moe.gguf.hdr", {560, 10}},
         {"smollm3-dense.gguf.hdr", {389, 10}},
         {"jais2-dense.gguf.hdr", {334, 10}},
         {"lfm3.gguf.hdr", {702, 12}},
         {"qwen3vl-dense.gguf.hdr", {469, 10}},
-        {"qwen3vlmoe-moe.gguf.hdr", {562, 10}},
+        {"qwen3vlmoe-moe.gguf.hdr", {558, 10}},
     };
     return fp;
 }

@@ -62,6 +62,7 @@
 #include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
+#include "openvino/op/sparse_attention.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/tanh.hpp"
 #include "openvino/op/transpose.hpp"
@@ -79,6 +80,107 @@
 
 namespace {
 class GGUFArchitectureAccuracy : public ::testing::TestWithParam<const char*> {};
+
+// Runs the fixture's token steps through an adapted qwen4exp MTP draft (fed hidden_input_*) or
+// target and compares the last logits row and every last_hidden_state row with the oracle. The
+// graphs keep extension ops (GatherMatmul, GatedDeltaNet) that IR cannot deserialize.
+void expect_qwen4exp_mtp_steps(const cnpy::npz_t& arrays,
+                               std::shared_ptr<ov::Model> model,
+                               const std::shared_ptr<ov::Model>& lookup_model,
+                               bool draft,
+                               bool hidden) {
+    const std::string logits_key = draft ? "logits_" : "target_logits_";
+    const std::string hidden_key = draft ? "hidden_output_" : "target_hidden_";
+    ov::pass::ConvertPrecision(ov::element::Type_t::f16, ov::element::Type_t::f32).run_on_model(model);
+    for (const auto& operation : model->get_ops()) {
+        for (const auto& output : operation->outputs())
+            EXPECT_NE(output.get_element_type(), ov::element::f16) << operation->get_friendly_name();
+    }
+    const auto width = static_cast<int64_t>(ov_gguf_test::npz_array(arrays, hidden_key + "0").shape[2]);
+    const auto vocab = ov_gguf_test::npz_array(arrays, logits_key + "0").shape[2];
+    if (draft)
+        EXPECT_EQ(model->input("hidden_states").get_partial_shape(), (ov::PartialShape{-1, -1, width}));
+    else
+        EXPECT_THROW(model->input("hidden_states"), ov::Exception);
+    if (!hidden)
+        EXPECT_EQ(model->outputs().size(), 1);
+    else
+        EXPECT_EQ(model->output(draft ? "next_hidden_states" : "last_hidden_state").get_partial_shape(),
+                  (ov::PartialShape{-1, -1, width}));
+    EXPECT_EQ(model->input("position_ids").get_partial_shape(), (ov::PartialShape{-1, -1}));
+    ov::Core core;
+    const auto compile = [&](const std::shared_ptr<ov::Model>& graph) {
+        return core
+            .compile_model(graph,
+                           "CPU",
+                           ov::hint::inference_precision(ov::element::f32),
+                           ov::hint::dynamic_quantization_group_size(0),
+                           ov::hint::kv_cache_precision(ov::element::f32))
+            .create_infer_request();
+    };
+    auto request = compile(model);
+    for (const auto& state : request.query_state()) {
+        const auto type = state.get_state().get_element_type();
+        if (type.is_real()) {
+            EXPECT_EQ(type, ov::element::f32);
+        }
+    }
+    ov::InferRequest lookup;
+    if (lookup_model)
+        lookup = compile(lookup_model);
+    const auto inputs = model->inputs();
+    const bool has_ids = std::any_of(inputs.begin(), inputs.end(), [](const auto& input) {
+        return input.get_names().count("input_ids") > 0;
+    });
+    int64_t offset = 0;
+    for (size_t step = 0; step < 3; ++step) {
+        SCOPED_TRACE(step);
+        const auto length = ov_gguf_test::npz_array(arrays, hidden_key + std::to_string(step)).shape[1];
+        ov::Tensor ids(ov::element::i64, {1, length}), positions(ov::element::i64, {1, length});
+        ov::Tensor mask(ov::element::i64, {1, static_cast<size_t>(offset) + length});
+        ov::Tensor beam(ov::element::i32, {1});
+        beam.data<int32_t>()[0] = 0;
+        std::fill_n(mask.data<int64_t>(), mask.get_size(), 1);
+        for (size_t i = 0; i < length; ++i) {
+            ids.data<int64_t>()[i] = offset + i + 1;
+            positions.data<int64_t>()[i] = offset + i;
+        }
+        if (lookup) {
+            lookup.set_tensor("input_ids", ids);
+            lookup.infer();
+            request.set_tensor("inputs_embeds", lookup.get_tensor("inputs_embeds"));
+        }
+        // qwen4exp keeps its n-gram lookup in the text-embedding model, so it still reads input_ids.
+        if (has_ids)
+            request.set_tensor("input_ids", ids);
+        if (draft) {
+            const auto& hidden = ov_gguf_test::npz_array(arrays, "hidden_input_" + std::to_string(step));
+            request.set_tensor("hidden_states", ov::Tensor(ov::element::f32, hidden.shape, hidden.data<float>()));
+        }
+        request.set_tensor("attention_mask", mask);
+        request.set_tensor("position_ids", positions);
+        request.set_tensor("beam_idx", beam);
+        request.infer();
+        std::vector<std::pair<std::string, std::string>> outputs{{"logits", logits_key}};
+        if (hidden)
+            outputs.emplace_back(draft ? "next_hidden_states" : "last_hidden_state", hidden_key);
+        for (const auto& [output, key] : outputs) {
+            SCOPED_TRACE(output);
+            const auto& expected = ov_gguf_test::npz_array(arrays, key + std::to_string(step));
+            const auto actual = request.get_tensor(output);
+            const bool logits = output == "logits";
+            const ov::Shape shape = logits ? ov::Shape{1, length, vocab} : expected.shape;
+            ASSERT_EQ(actual.get_shape(), shape);
+            // The oracle stores only last-token logits; compare that position.
+            const auto values =
+                logits ? ov_gguf_test::last_position_logits(actual)
+                       : std::vector<float>(actual.data<const float>(), actual.data<const float>() + actual.get_size());
+            const auto* reference = expected.data<float>() + (logits ? expected.num_vals - vocab : 0);
+            ov_gguf_test::expect_nmse_below(ov_gguf_test::nmse(values.data(), reference, values.size()), 1e-5);
+        }
+        offset += length;
+    }
+}
 
 void check_gemma3n_magnitudes(bool gpu) {
     using namespace ov::frontend::gguf;
@@ -529,6 +631,59 @@ TEST(GGUFQwenMtpAccuracy, TargetGraphsDoNotDependOnNextNMetadata) {
             EXPECT_EQ(actual.op_case, reference.op_case);
         }
     }
+}
+
+TEST(GGUFQwen4ExpMtpAccuracy, TargetAndDraftPrefillDecodeMatchGgmlCpu) {
+    using namespace ov::frontend::gguf;
+    using InputMode = pass::AdaptToGenAI::InputMode;
+    const auto arrays = cnpy::npz_load(ov_gguf_test::test_data_dir() + "/arch_accuracy/qwen4exp-mtp.npz");
+    const ov_gguf_test::TemporaryGguf full(ov_gguf_test::npz_array(arrays, "model"));
+    const ov_gguf_test::TemporaryGguf head(ov_gguf_test::npz_array(arrays, "self_head_model"));
+    const auto find = [](const ModelMap& models, const std::string& name) {
+        const auto found = models.find(name);
+        return found == models.end() ? nullptr : found->second;
+    };
+    {
+        FrontEnd frontend;
+        const auto models = adapt_to_genai(frontend.convert(frontend.load(full.path, LoadOptions{true})), {});
+        for (const auto& name : {"language", "mtp_draft"})
+            if (const auto type = ov_gguf_test::unsupported_sparse_attention_op(models.at(name)); !type.empty())
+                GTEST_SKIP() << "The CPU plugin does not support " << type;
+    }
+    for (const auto mode : {InputMode::IDS_TO_LOGITS, InputMode::EMBEDS_TO_LOGITS_TEXT}) {
+        SCOPED_TRACE(static_cast<int>(mode));
+        std::shared_ptr<ov::Model> lookup;
+        for (const bool mtp : {false, true}) {
+            SCOPED_TRACE(mtp);
+            FrontEnd frontend;
+            const auto models = adapt_to_genai(frontend.convert(frontend.load(full.path, LoadOptions{mtp})), {mode});
+            lookup = find(models, "text_embeddings");
+            EXPECT_EQ(lookup != nullptr, mode != InputMode::IDS_TO_LOGITS);
+            ASSERT_EQ(models.count("mtp_draft"), mtp ? 1 : 0);
+            expect_qwen4exp_mtp_steps(arrays, models.at("language"), lookup, false, mtp);
+            if (mtp)
+                expect_qwen4exp_mtp_steps(arrays, models.at("mtp_draft"), lookup, true, true);
+        }
+        // An Unsloth-style head file with only the NextN block converts to the same draft alone.
+        FrontEnd frontend;
+        const auto models = adapt_to_genai(frontend.convert(frontend.load(head.path, LoadOptions{true})), {mode});
+        ASSERT_EQ(models.size(), 1);
+        expect_qwen4exp_mtp_steps(arrays, models.at("mtp_draft"), lookup, true, true);
+    }
+}
+
+TEST(GGUFQwen4ExpMtpAccuracy, RejectsHeadsBorrowingTargetTensorsOrLoadedWithoutMtp) {
+    using namespace ov::frontend::gguf;
+    const auto arrays = cnpy::npz_load(ov_gguf_test::test_data_dir() + "/arch_accuracy/qwen4exp-mtp.npz");
+    const ov_gguf_test::TemporaryGguf shared(ov_gguf_test::npz_array(arrays, "shared_head_model"));
+    const ov_gguf_test::TemporaryGguf head(ov_gguf_test::npz_array(arrays, "self_head_model"));
+    FrontEnd frontend;
+    OV_EXPECT_THROW(frontend.convert(frontend.load(shared.path, LoadOptions{true})),
+                    ov::Exception,
+                    testing::HasSubstr("borrows token_embd/output from its target"));
+    OV_EXPECT_THROW(frontend.convert(frontend.load(head.path)),
+                    ov::Exception,
+                    testing::HasSubstr("holds only an MTP head"));
 }
 
 void register_deferred_decoder(ov::frontend::gguf::FrontEnd& frontend, const std::string& family) {
@@ -1567,7 +1722,8 @@ TEST(GGUFDSparkAccuracy, NoncausalDraftBlocksMatchPrismCPU) {
 
 // Check batching and beam reordering against independent stateful requests. The
 // same synthetic checkpoints are qualified against llama.cpp below.
-void check_batched_decode(const std::shared_ptr<ov::Model>& model) {
+void check_batched_decode(const std::shared_ptr<ov::Model>& model,
+                          const std::shared_ptr<ov::Model>& embedding_model = nullptr) {
     ov::Core core;
     auto compiled = core.compile_model(model,
                                        "CPU",
@@ -1579,13 +1735,22 @@ void check_batched_decode(const std::shared_ptr<ov::Model>& model) {
     auto first = compiled.create_infer_request();
     auto second = compiled.create_infer_request();
     auto batch = compiled.create_infer_request();
-    const auto infer = [](ov::InferRequest& request,
-                          size_t batch_size,
-                          const std::vector<int64_t>& ids,
-                          const std::vector<int64_t>& mask,
-                          const std::vector<int64_t>& positions,
-                          const std::vector<int32_t>& beams) {
+    ov::InferRequest lookup;
+    if (embedding_model)
+        lookup = core.compile_model(embedding_model, "CPU", ov::hint::inference_precision(ov::element::f32))
+                     .create_infer_request();
+    const auto infer = [&lookup](ov::InferRequest& request,
+                                 size_t batch_size,
+                                 const std::vector<int64_t>& ids,
+                                 const std::vector<int64_t>& mask,
+                                 const std::vector<int64_t>& positions,
+                                 const std::vector<int32_t>& beams) {
         set_tensor(request, "input_ids", ov::element::i64, {batch_size, ids.size() / batch_size}, ids);
+        if (lookup) {
+            lookup.set_tensor("input_ids", request.get_tensor("input_ids"));
+            lookup.infer();
+            request.set_tensor("inputs_embeds", lookup.get_tensor("inputs_embeds"));
+        }
         set_tensor(request, "attention_mask", ov::element::i64, {batch_size, mask.size() / batch_size}, mask);
         set_tensor(request, "position_ids", ov::element::i64, {batch_size, positions.size() / batch_size}, positions);
         set_tensor(request, "beam_idx", ov::element::i32, {batch_size}, beams);
@@ -1637,6 +1802,211 @@ TEST(GGUFMultimodalBackboneAdaptation, Lfm2SupportsBatchesAndBeamReordering) {
         EXPECT_EQ(convolution, 2);
         EXPECT_TRUE(model->get_sinks().empty());
     }
+}
+
+TEST(GGUFMultimodalBackboneAdaptation, Qwen4ExpSupportsLeftPaddingAndBeamReordering) {
+    auto arrays = cnpy::npz_load(ov_gguf_test::test_data_dir() + "/arch_accuracy/qwen4exp.npz");
+    const ov_gguf_test::TemporaryGguf temporary(ov_gguf_test::npz_array(arrays, "model"));
+    ov::frontend::gguf::FrontEnd frontend;
+    frontend.add_extension(std::make_shared<ov::frontend::gguf::GenAIExtension>());
+    auto model = frontend.convert(frontend.load(temporary.path));
+    EXPECT_EQ(model->input("input_ids").get_partial_shape(), (ov::PartialShape{-1, -1}));
+    EXPECT_EQ(model->input("beam_idx").get_partial_shape(), (ov::PartialShape{-1}));
+    if (const auto type = ov_gguf_test::unsupported_sparse_attention_op(model); !type.empty())
+        GTEST_SKIP() << "The CPU plugin does not support " << type;
+    // Pad id 0 differs from the n-gram EOS (31), so the padded row must not hash the padding.
+    check_batched_decode(model);
+
+    using Mode = ov::frontend::gguf::GenAIExtension::InputMode;
+    ov::frontend::gguf::FrontEnd text_frontend;
+    auto extension = std::make_shared<ov::frontend::gguf::GenAIExtension>(Mode::EMBEDS_TO_LOGITS_TEXT);
+    text_frontend.add_extension(extension);
+    auto text_model = text_frontend.convert(text_frontend.load(temporary.path));
+    ASSERT_NO_THROW(text_model->input("input_ids"));
+    check_batched_decode(text_model, extension->get_embedding_model());
+}
+
+TEST(GGUFMultimodalBackboneAdaptation, Qwen4ExpEmbedsModelConvertsToPagedAttention) {
+    auto arrays = cnpy::npz_load(ov_gguf_test::test_data_dir() + "/arch_accuracy/qwen4exp.npz");
+    const ov_gguf_test::TemporaryGguf temporary(ov_gguf_test::npz_array(arrays, "model"));
+    ov::frontend::gguf::FrontEnd frontend;
+    frontend.add_extension(std::make_shared<ov::frontend::gguf::GenAIExtension>(
+        ov::frontend::gguf::GenAIExtension::InputMode::EMBEDS_TO_LOGITS));
+    auto model = frontend.convert(frontend.load(temporary.path));
+    ov::Core core;
+    const auto supported = core.query_model(model, "CPU");
+    bool cpu_sparse = true;
+    size_t sparse = 0;
+    for (const auto& node : model->get_ops()) {
+        if (!ov::is_type<ov::op::v17::SparseAttention>(node))
+            continue;
+        ++sparse;
+        cpu_sparse &= supported.count(node->get_friendly_name()) > 0;
+    }
+    ASSERT_GT(sparse, 0);
+    ASSERT_NO_THROW(ov::pass::SDPAToPagedAttention().run_on_model(model));
+    size_t paged = 0;
+    for (const auto& node : model->get_ops()) {
+        if (std::string(node->get_type_name()) != "PagedSparseAttention")
+            continue;
+        ++paged;
+        // Query, key and value are packed to [tokens, heads * head_size] with a static width.
+        for (size_t input = 0; input < 3; ++input) {
+            const auto& shape = node->get_input_partial_shape(input);
+            ASSERT_EQ(shape.rank().get_length(), 2);
+            EXPECT_TRUE(shape[1].is_static()) << input << " " << shape;
+        }
+    }
+    EXPECT_EQ(paged, sparse);
+    if (!cpu_sparse)
+        GTEST_SKIP() << "The CPU plugin does not support SparseAttention";
+    EXPECT_NO_THROW(core.compile_model(model, "CPU"));
+}
+
+namespace {
+
+ov::Tensor i64_tensor(const ov::Shape& shape, const std::vector<int64_t>& values) {
+    ov::Tensor tensor(ov::element::i64, shape);
+    std::copy(values.begin(), values.end(), tensor.data<int64_t>());
+    return tensor;
+}
+
+struct NgramStep {
+    std::vector<int64_t> positions;
+    ov::Tensor ids, mask, beam, ngram_embeddings;
+};
+
+// Runs prefill and two decode steps through `reference` (token inputs) and, via `feed`, the request
+// under test, which takes the n-gram rows from `ngram_lookup`. Returns the final n-gram history.
+ov::Tensor expect_ngram_steps_match(ov::InferRequest& reference,
+                                    ov::InferRequest& ngram_lookup,
+                                    ov::InferRequest& tested,
+                                    const std::function<void(const NgramStep&)>& feed) {
+    // EOS starts the history of a new sequence.
+    ov::Tensor history = i64_tensor({1, 2}, {31, 31});
+    size_t past = 0;
+    for (const std::vector<int64_t>& tokens : {std::vector<int64_t>{1, 2, 3}, {4}, {5, 6}}) {
+        const auto count = tokens.size();
+        NgramStep step;
+        step.positions.resize(count);
+        std::iota(step.positions.begin(), step.positions.end(), static_cast<int64_t>(past));
+        step.ids = i64_tensor({1, count}, tokens);
+        step.mask = i64_tensor({1, past + count}, std::vector<int64_t>(past + count, 1));
+        step.beam = ov::Tensor(ov::element::i32, {1});
+        step.beam.data<int32_t>()[0] = 0;
+        reference.set_tensor("input_ids", step.ids);
+        reference.set_tensor("attention_mask", step.mask);
+        reference.set_tensor("position_ids", i64_tensor({1, count}, step.positions));
+        reference.set_tensor("beam_idx", step.beam);
+        reference.infer();
+
+        ngram_lookup.set_tensor("input_ids", step.ids);
+        ngram_lookup.set_tensor("ngram_history", history);
+        ngram_lookup.infer();
+        const auto next_history = ngram_lookup.get_tensor("new_ngram_history");
+        history = ov::Tensor(next_history.get_element_type(), next_history.get_shape());
+        next_history.copy_to(history);
+        step.ngram_embeddings = ngram_lookup.get_tensor("ngram_embeddings");
+        feed(step);
+        tested.infer();
+
+        const auto expected = reference.get_tensor("logits"), actual = tested.get_tensor("logits");
+        EXPECT_EQ(actual.get_shape(), expected.get_shape());
+        if (actual.get_shape() != expected.get_shape())
+            break;
+        ov_gguf_test::expect_nmse_below(
+            ov_gguf_test::nmse(actual.data<const float>(), expected.data<const float>(), actual.get_size()),
+            1e-6,
+            "past=" + std::to_string(past));
+        past += count;
+    }
+    return history;
+}
+
+}  // namespace
+
+TEST(GGUFMultimodalBackboneAdaptation, Qwen4ExpNgramLookupModelMatchesTokenInputs) {
+    auto arrays = cnpy::npz_load(ov_gguf_test::test_data_dir() + "/arch_accuracy/qwen4exp.npz");
+    const ov_gguf_test::TemporaryGguf temporary(ov_gguf_test::npz_array(arrays, "model"));
+    using Mode = ov::frontend::gguf::GenAIExtension::InputMode;
+    const auto convert = [&](Mode mode) {
+        ov::frontend::gguf::FrontEnd frontend;
+        auto extension = std::make_shared<ov::frontend::gguf::GenAIExtension>(mode);
+        frontend.add_extension(extension);
+        auto model = frontend.convert(frontend.load(temporary.path));
+        return std::make_pair(model, extension);
+    };
+    auto [ids_model, unused] = convert(Mode::IDS_TO_LOGITS);
+    auto [embeds_model, extension] = convert(Mode::EMBEDS_TO_LOGITS);
+    const auto ngram = extension->get_ngram_embedding_model();
+    ASSERT_TRUE(ngram);
+    EXPECT_EQ(ngram->input("ngram_history").get_partial_shape(), (ov::PartialShape{-1, 2}));
+    EXPECT_EQ(ngram->output("ngram_embeddings").get_partial_shape(), (ov::PartialShape{-1, -1, 1, 16}));
+    EXPECT_EQ(embeds_model->input("ngram_embeddings").get_partial_shape(), (ov::PartialShape{-1, -1, 1, 16}));
+    for (const auto& variable : embeds_model->get_variables())
+        EXPECT_NE(variable->get_info().variable_id, "ngram_history");
+    ov::Core core;
+    if (const auto type = ov_gguf_test::unsupported_sparse_attention_op(ids_model); !type.empty())
+        GTEST_SKIP() << "The CPU plugin does not support " << type;
+    const auto compile = [&](const std::shared_ptr<ov::Model>& model) {
+        return core.compile_model(model, "CPU", ov::hint::inference_precision(ov::element::f32)).create_infer_request();
+    };
+    auto ids_request = compile(ids_model), embeds_request = compile(embeds_model);
+    auto lookup = compile(extension->get_embedding_model()), ngram_lookup = compile(ngram);
+    const auto history =
+        expect_ngram_steps_match(ids_request, ngram_lookup, embeds_request, [&](const NgramStep& step) {
+            lookup.set_tensor("input_ids", step.ids);
+            lookup.infer();
+            std::vector<int64_t> sections;
+            for (size_t s = 0; s < 4; ++s)
+                sections.insert(sections.end(), step.positions.begin(), step.positions.end());
+            embeds_request.set_tensor("inputs_embeds", lookup.get_tensor("inputs_embeds"));
+            embeds_request.set_tensor("ngram_embeddings", step.ngram_embeddings);
+            embeds_request.set_tensor("attention_mask", step.mask);
+            embeds_request.set_tensor("position_ids", i64_tensor({4, 1, step.positions.size()}, sections));
+            embeds_request.set_tensor("beam_idx", step.beam);
+        });
+    EXPECT_EQ(history.data<int64_t>()[0], 5);
+    EXPECT_EQ(history.data<int64_t>()[1], 6);
+}
+
+TEST(GGUFMultimodalBackboneAdaptation, Qwen4ExpSplitNgramLookupMatchesTokenInputs) {
+    auto arrays = cnpy::npz_load(ov_gguf_test::test_data_dir() + "/arch_accuracy/qwen4exp.npz");
+    const ov_gguf_test::TemporaryGguf temporary(ov_gguf_test::npz_array(arrays, "model"));
+    const auto convert = [&](bool split) {
+        ov::frontend::gguf::FrontEnd frontend;
+        ov::frontend::gguf::GenAIAdaptOptions options;
+        options.split_ngram_embeddings = split;
+        return ov::frontend::gguf::adapt_to_genai(frontend.convert(frontend.load(temporary.path)), options);
+    };
+    const auto whole = convert(false);
+    const auto split = convert(true);
+    EXPECT_FALSE(whole.count("text_embeddings_ngram"));
+    EXPECT_FALSE(split.count("text_embeddings"));
+    ASSERT_TRUE(split.count("text_embeddings_ngram"));
+    const auto& language = split.at("language");
+    EXPECT_EQ(language->input("ngram_embeddings").get_partial_shape(), (ov::PartialShape{-1, -1, 1, 16}));
+    EXPECT_EQ(language->input("position_ids").get_partial_shape().rank(), 2);
+    EXPECT_NO_THROW(language->input("input_ids"));
+    EXPECT_EQ(split.at("text_embeddings_ngram")->get_rt_info<int64_t>("ngram_padding_token_id"), 31);
+    for (const auto& variable : language->get_variables())
+        EXPECT_NE(variable->get_info().variable_id, "ngram_history");
+
+    ov::Core core;
+    if (const auto type = ov_gguf_test::unsupported_sparse_attention_op(whole.at("language")); !type.empty())
+        GTEST_SKIP() << "The CPU plugin does not support " << type;
+    const auto compile = [&](const std::shared_ptr<ov::Model>& model) {
+        return core.compile_model(model, "CPU", ov::hint::inference_precision(ov::element::f32)).create_infer_request();
+    };
+    auto whole_request = compile(whole.at("language")), split_request = compile(language);
+    auto ngram_lookup = compile(split.at("text_embeddings_ngram"));
+    expect_ngram_steps_match(whole_request, ngram_lookup, split_request, [&](const NgramStep& step) {
+        split_request.set_tensor("input_ids", step.ids);
+        split_request.set_tensor("attention_mask", step.mask);
+        split_request.set_tensor("position_ids", i64_tensor({1, step.positions.size()}, step.positions));
+        split_request.set_tensor("beam_idx", step.beam);
+        split_request.set_tensor("ngram_embeddings", step.ngram_embeddings);
+    });
 }
 
 static size_t count_rank3_gates(const std::shared_ptr<ov::Model>& model, const std::string& prefix) {
@@ -3037,6 +3407,8 @@ TEST_P(GGUFArchitectureAccuracy, PrefillAndCachedDecodeMatchLlamaCPU) {
     const std::string device = real_checkpoint && device_override ? device_override : "CPU";
     RecordProperty("device", device);
     ov::Core core;
+    if (const auto type = ov_gguf_test::unsupported_sparse_attention_op(model, device); !type.empty())
+        GTEST_SKIP() << "The " << device << " plugin does not support " << type;
     ov::AnyMap config{ov::num_streams(1),
                       ov::hint::dynamic_quantization_group_size(0),
                       ov::hint::kv_cache_precision(ov::element::f16)};
@@ -3155,7 +3527,7 @@ TEST_P(GGUFArchitectureAccuracy, PrefillAndCachedDecodeMatchLlamaCPU) {
         }
         past += tokens.size();
     }
-    if (mamba || std::string(GetParam()) == "afmoe") {
+    if (mamba || std::string(GetParam()) == "afmoe" || std::string(GetParam()).find("qwen4exp") == 0) {
         const auto states = request.query_state();
         ASSERT_FALSE(states.empty());
         for (auto state : states)
@@ -3182,6 +3554,8 @@ INSTANTIATE_TEST_SUITE_P(Architectures,
                                            "inkling2-loop",
                                            "inkling2-loop-varying",
                                            "qwen35",
+                                           "qwen4exp",
+                                           "qwen4exp-tied",
                                            "qwen3next",
                                            "qwen3next-legacy",
                                            "qwen3next-legacy-hadamard",
