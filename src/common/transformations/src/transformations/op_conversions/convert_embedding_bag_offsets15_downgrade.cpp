@@ -21,7 +21,7 @@ ConvertEmbeddingBagOffsets15ToEmbeddingBagOffsetsSum3::ConvertEmbeddingBagOffset
 
     const auto emb_v15_pattern = pattern::wrap_type<v15::EmbeddingBagOffsets>();
 
-    const matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
+    const matcher_pass_callback callback = [=, this](pattern::Matcher& m) {
         const auto emb_v15 = ov::as_type_ptr<v15::EmbeddingBagOffsets>(m.get_match_root());
         if (!emb_v15 || transformation_callback(emb_v15) ||
             emb_v15->get_reduction() != v15::EmbeddingBagOffsets::Reduction::SUM) {

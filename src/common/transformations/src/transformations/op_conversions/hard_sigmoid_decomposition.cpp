@@ -26,7 +26,7 @@ ov::pass::HardSigmoidDecomposition::HardSigmoidDecomposition() {
     // Decomposes HardSigmoid(x) op into sub-graph max(0, min(1, alpha * x + beta))
     auto hard_sigmoid = ov::pass::pattern::wrap_type<v0::HardSigmoid>();
 
-    matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    matcher_pass_callback callback = [=, this](Matcher& m) {
         auto& pattern_to_output = m.get_pattern_value_map();
         auto hard_sigmoid_node = pattern_to_output.at(hard_sigmoid).get_node_shared_ptr();
 

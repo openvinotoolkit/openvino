@@ -184,7 +184,7 @@ ov::pass::MultiScaleDeformableAttnGridSampleFusion::MultiScaleDeformableAttnGrid
     auto heads_convert_m = ov::pass::pattern::optional<v0::Convert>({heads_m});
     auto output_m = wrap_type<v1::Transpose>({heads_convert_m, {0, 2, 1}});
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         const auto output = pattern_map.at(output_m).get_node_shared_ptr();
         if (transformation_callback(output))

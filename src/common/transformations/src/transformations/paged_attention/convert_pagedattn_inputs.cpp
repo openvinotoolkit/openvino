@@ -42,7 +42,7 @@ ConvertPagedAttnInputs::ConvertPagedAttnInputs(const KVCacheConfig& config,
                                        ov::op::internal::PagedGatedDeltaNet,
                                        ov::op::internal::PagedSelectiveSSM,
                                        ov::op::internal::PagedQSAIndexer>();
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](pattern::Matcher& m) {
         const auto root = m.get_match_root();
         // A backend can lay out the caches of some paged ops itself.
         if (transformation_callback(root)) {

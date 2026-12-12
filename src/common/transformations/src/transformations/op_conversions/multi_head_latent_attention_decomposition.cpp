@@ -66,7 +66,7 @@ ov::pass::MultiHeadLatentAttentionDecomposition::MultiHeadLatentAttentionDecompo
     MATCHER_SCOPE(MultiHeadLatentAttentionDecomposition);
     auto pattern_node = ov::pass::pattern::wrap_type<ov::op::internal::MultiHeadLatentAttention>();
 
-    matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    matcher_pass_callback callback = [=, this](Matcher& m) {
         const auto node = ov::as_type_ptr<ov::op::internal::MultiHeadLatentAttention>(
             m.get_pattern_value_map().at(pattern_node).get_node_shared_ptr());
         OPENVINO_ASSERT(node, "MultiHeadLatentAttentionDecomposition: matched node is expected to be MLA");

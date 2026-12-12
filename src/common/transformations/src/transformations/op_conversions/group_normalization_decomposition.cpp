@@ -68,7 +68,7 @@ ov::pass::GroupNormalizationDecomposition::GroupNormalizationDecomposition() {
 
     auto group_norm_pattern = ov::pass::pattern::wrap_type<v12::GroupNormalization>();
 
-    matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& matcher) {
+    matcher_pass_callback callback = [=, this](Matcher& matcher) {
         NodeRegistry reg;
 
         const auto group_norm_node = ov::as_type_ptr<v12::GroupNormalization>(matcher.get_match_root());

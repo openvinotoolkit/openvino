@@ -27,7 +27,7 @@ FakeQuantizeConcatFusion::FakeQuantizeConcatFusion() {
     auto fq_pattern = pattern::wrap_type<v0::FakeQuantize>(
         {concat_pattern, pattern::any_input(), pattern::any_input(), pattern::any_input(), pattern::any_input()});
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](pattern::Matcher& m) {
         const auto output_fq = ov::as_type_ptr<v0::FakeQuantize>(m.get_match_root());
         if (!output_fq) {
             return false;

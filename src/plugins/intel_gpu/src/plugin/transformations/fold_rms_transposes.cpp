@@ -9,7 +9,6 @@
 #include "openvino/op/constant.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
-#include "openvino/util/pp.hpp"
 #include "ov_ops/rms.hpp"
 
 namespace ov::intel_gpu {
@@ -24,7 +23,7 @@ FoldRMSTransposes::FoldRMSTransposes() {
     auto output_order_m = wrap_type<ov::op::v0::Constant>();
     auto output_transpose_m = wrap_type<ov::op::v1::Transpose>({rms_m, output_order_m});
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& matcher) {
+    ov::matcher_pass_callback callback = [=, this](Matcher& matcher) {
         const auto& pattern_map = matcher.get_pattern_value_map();
         if (transformation_callback(matcher.get_match_root())) {
             return false;
