@@ -438,7 +438,7 @@ bool SDPAOclDecodeGenerator::supported(const RuntimeParams& params) {
     }
     // qq_bias is accepted: one new token per sequence makes its tree mask the 1 x 1 identity, which plain
     // causal masking already gives.
-    if (desc->has_alibi || desc->has_xattention) {
+    if (desc->has_alibi || desc->has_xattention || desc->has_relative_bias) {
         return false;
     }
 

@@ -393,9 +393,9 @@ A token-major page has eight readers:
 - the adaptive R-KV diversity kernel.
 
 Each reader handles every page kind it accepts, so a gate that refuses an op changes only which kernel reads the page.
-`paged_attention_opt.cl` serves what the DPAS kernels refuse: alibi, a scores output, adaptive R-KV, a head size either
-kernel rejects, k != v without a tiling, non-f16 inference, every device off the lane, every GENERATE on xe_hpg, and
-every MIXED under `OV_GPU_ENABLE_SDPA_MICRO=0`.
+`paged_attention_opt.cl` serves what the DPAS kernels refuse: alibi, a relative bias, a scores output, adaptive R-KV, a
+head size either kernel rejects, k != v without a tiling, non-f16 inference, every device off the lane, every GENERATE
+on xe_hpg, and every MIXED under `OV_GPU_ENABLE_SDPA_MICRO=0`.
 
 `pa_kv_reorder` (EAGLE3 / qq_bias models) moves rows on every page kind. Its BY_CHANNEL arms requantize the destination
 channel: i8 on every move, and u4 on a move between pages.
