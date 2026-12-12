@@ -796,7 +796,7 @@ size_t jit_floor_mod_emitter::get_inputs_count() const {
 }
 
 size_t jit_floor_mod_emitter::get_aux_vecs_count() const {
-    return 1;
+    return 2;
 }
 
 void jit_floor_mod_emitter::emit_impl(const std::vector<size_t>& in_vec_idxs,
@@ -819,11 +819,19 @@ void jit_floor_mod_emitter::emit_isa(const std::vector<size_t>& in_vec_idxs,
     auto divisor = TReg(in_vec_idxs[1]);
     auto r = TReg(out_vec_idxs[0]);
     auto aux = TReg(aux_vec_idxs[0]);
+    auto sign = TReg(aux_vec_idxs[1]);
 
     h->fdiv(aux.s, dividend.s, divisor.s);
     h->frintm(aux.s, aux.s);
     h->fmul(aux.s, aux.s, divisor.s);
-    h->fsub(r.s, dividend.s, aux.s);
+    h->fsub(aux.s, dividend.s, aux.s);
+    // A zero result has the sign of the divisor, as in the reference and in constant folding. The subtraction
+    // gives +0 there, so setting the sign bit of the divisor in those lanes is enough.
+    h->fcmeq(sign.s, aux.s, 0.0);
+    h->and_(sign.b16, sign.b16, divisor.b16);
+    h->ushr(sign.s, sign.s, 31);
+    h->shl(sign.s, sign.s, 31);
+    h->orr(r.b16, aux.b16, sign.b16);
 }
 
 std::set<std::vector<element::Type>> jit_floor_mod_emitter::get_supported_precisions(
