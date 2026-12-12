@@ -76,6 +76,21 @@ INSTANTIATE_TEST_SUITE_P(
     testing::ValuesIn(std::vector<stateless_kv_test_params>{
         {
             {
+                layout{ov::PartialShape{1, 2, 16, 8}, data_types::f32, format::bfyx},
+                layout{ov::PartialShape{1, 2, 16, 4}, data_types::f32, format::bfyx},
+                layout{ov::PartialShape{1}, data_types::i64, format::bfyx},
+            },
+            3,
+            true,
+            {
+                layout{ov::PartialShape{1, 2, 16, 8}, data_types::f32, format::bfyx},
+                layout{ov::PartialShape{1, 2, 16, 2}, data_types::f32, format::bfyx, padding{{}, {0, 0, 0, 6}, padding::DynamicDimsMask{"1000"}}},
+            },
+            -1,
+            2,  // Four physical rows written, only two valid; retain transposed V's eight-row pitch.
+        },
+        {
+            {
                 layout{ov::PartialShape{1, 2, 16, 4}, data_types::f16, format::bfyx},
                 layout{ov::PartialShape{1, 2, 1, 4}, data_types::f16, format::bfyx},
                 layout{ov::PartialShape{1}, data_types::i64, format::bfyx},

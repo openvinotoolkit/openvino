@@ -63,7 +63,7 @@
 // the K offset and zp shift every logit of a query alike (softmax-invariant, no sink here), the V offset leaves the
 // accumulator once per key tile (pc_v_off), the V zp in the epilogue. A transposed i8 V keeps the code - zp / code reads.
 #define HPG_PC (KV_COMP_PER_CHANNEL && !IS_PAGED_ATTENTION)
-#define HPG_PC_XOR (HPG_PC && !PLAIN_KV_U4 && !V_TRANSPOSED)
+#define HPG_PC_XOR (HPG_PC && !PLAIN_KV_U4 && !V_TRANSPOSED && !KEY_SCALES_IS_F32)
 #if defined(HAS_SCALAR_ATTN_MASK) || (defined(STATIC_SCALAR_ATTN_MASK_VALUE) && IS_PAGED_ATTENTION) || WITH_SCALE || \
     (defined(KV_COMPRESSED) && !HPG_PC) || MICRO_MATH || INPUT0_IS_BF16 || (IS_PAGED_ATTENTION && !IS_CAUSAL) || \
     (!IS_PAGED_ATTENTION && (defined(HAS_SINK_INPUT) || (IS_CAUSAL && (WITH_ATTN_MASK || SLIDING_WINDOW_SIZE))))
@@ -762,9 +762,23 @@ SDPA_OCL_INLINE void FUNC(hpg_sv)(__private float8 (*acc)[sv_value_blocks], cons
 // there).
 // SDPA_OCL_NEG_SG8=48: each dword's two channels swapped (negative control: only the per-channel cases on this kernel must
 // fail).
-SDPA_OCL_INLINE void FUNC(hpg_kq_pc)(__private float8 (*scores)[kq_query_blocks], const __global KEY_DATA_T *K,
+SDPA_OCL_INLINE void FUNC(hpg_kq_pc)(
+#if KEY_SCALES_IS_F32
+                                     OPTIONAL_SHAPE_INFO_ARG
+#endif
+                                     __private float8 (*scores)[kq_query_blocks], const __global KEY_DATA_T *K,
                                      const uint ldk, const int key_base, const int causal_k, const __local uint *q_slm,
-                                     __local uint *transpose, const __local half *k_zp, const uint lane) {
+                                     __local uint *transpose,
+#if KEY_SCALES_IS_F32
+                                     const __global KEY_ATTR_SCALES_DATA_T *K_scales,
+    #if KEY_ZERO_POINTS
+                                     const __global KEY_ATTR_ZP_DATA_T *K_zp,
+    #endif
+                                     const uint k_ch_base,
+#else
+                                     const __local half *k_zp,
+#endif
+                                     const uint lane) {
     if (key_base >= causal_k)
         return;
 #ifdef HPG_PA_KQ_UNROLL
@@ -773,7 +787,22 @@ SDPA_OCL_INLINE void FUNC(hpg_kq_pc)(__private float8 (*scores)[kq_query_blocks]
     #pragma unroll
 #endif
     for (int db = 0; db < DKS_ACTIVE; ++db) {
-    #if KEY_ZERO_POINTS && !HPG_PC_XOR
+    #if KEY_SCALES_IS_F32
+        float16 sc = (float16)0.0f;
+        #pragma unroll
+        for (int e = 0; e < DPAS_K; ++e) {
+            const int ch = db * DPAS_K + e;
+            sc[e] = (ch < K_HEAD_SIZE) ? K_COMP_SCALE_TO_FLOAT(K_scales[k_ch_base + K_COMP_CH_OFF(ch)]) : 0.0f;
+        }
+        #if KEY_ZERO_POINTS
+        float16 zp = (float16)0.0f;
+        #pragma unroll
+        for (int e = 0; e < DPAS_K; ++e) {
+            const int ch = db * DPAS_K + e;
+            zp[e] = (ch < K_HEAD_SIZE) ? convert_float(K_zp[k_ch_base + K_COMP_CH_OFF(ch)]) : 0.0f;
+        }
+        #endif
+    #elif KEY_ZERO_POINTS && !HPG_PC_XOR
         const half16 zp = vload16(0, k_zp + db * DPAS_K);
     #endif
         int8 k_b[kq_key_blocks];
@@ -789,12 +818,26 @@ SDPA_OCL_INLINE void FUNC(hpg_kq_pc)(__private float8 (*scores)[kq_query_blocks]
             else
         #endif
                 kw = vload2(0, (const __global uint *)k_row);
+        #if KEY_SCALES_IS_F32
+            float16 kf;
+            #pragma unroll
+            for (int j = 0; j < DPAS_K / 2; ++j) {
+                kf[2 * j] = convert_float(PLAIN_U4_TO_HALF(kw[j / 4], 8 * (j % 4)));
+                kf[2 * j + 1] = convert_float(PLAIN_U4_TO_HALF(kw[j / 4], 8 * (j % 4) + 4));
+            }
+            #if KEY_ZERO_POINTS
+            half16 kh = convert_half16((kf - zp) * sc);
+            #else
+            half16 kh = convert_half16(kf * sc);
+            #endif
+        #else
             half16 kh;
             #pragma unroll
             for (int j = 0; j < DPAS_K / 2; ++j) {
                 kh[2 * j] = PLAIN_U4_TO_HALF(kw[j / 4], 8 * (j % 4));
                 kh[2 * j + 1] = PLAIN_U4_TO_HALF(kw[j / 4], 8 * (j % 4) + 4);
             }
+        #endif
     #else
             const __global KEY_DATA_T *k_row = K + (size_t)row * ldk + db * DPAS_K;
             char16 kb;
@@ -816,6 +859,13 @@ SDPA_OCL_INLINE void FUNC(hpg_kq_pc)(__private float8 (*scores)[kq_query_blocks]
             kd = rotate(kd, (uint8)16u);
             #endif
             k_b[mb] = as_int8(kd);
+        #elif KEY_SCALES_IS_F32
+            const float16 kf = convert_float16(kb);
+            #if KEY_ZERO_POINTS
+            half16 kh = convert_half16((kf - zp) * sc);
+            #else
+            half16 kh = convert_half16(kf * sc);
+            #endif
         #else
             half16 kh = convert_half16(kb);
         #endif
@@ -824,7 +874,7 @@ SDPA_OCL_INLINE void FUNC(hpg_kq_pc)(__private float8 (*scores)[kq_query_blocks]
         #if defined(NEG_SG8) && NEG_SG8 == 48
             kh = kh.s1032547698badcfe;
         #endif
-        #if KEY_ZERO_POINTS
+        #if KEY_ZERO_POINTS && !KEY_SCALES_IS_F32
             k_b[mb] = as_int8(kh - zp);
         #else
             k_b[mb] = as_int8(kh);
@@ -1349,7 +1399,7 @@ KERNEL(sdpa_ocl)(OPTIONAL_SHAPE_INFO_ARG
             qq.lo = as_uint8(vload16(0, (const global ushort *)q_row));
             qq.hi = as_uint8(vload16(1, (const global ushort *)q_row));
         }
-#if HPG_PC
+#if HPG_PC && !KEY_SCALES_IS_F32
         // Times the K scale of each channel (0 past the head), rounded to half once: the K reads take the code.
         {
             half16 q_lo = as_half16(qq.lo);
@@ -1358,8 +1408,12 @@ KERNEL(sdpa_ocl)(OPTIONAL_SHAPE_INFO_ARG
             for (int e = 0; e < DPAS_K; ++e) {
                 const int c_lo = db * DPAS_K + e;
                 const int c_hi = c_lo + DPAS_K;
-                q_lo[e] *= (c_lo < K_HEAD_SIZE) ? K_COMP_SCALE_TO_HALF(K_scales[k_ch_base + K_COMP_CH_OFF(c_lo)]) : (half)0.0h;
-                q_hi[e] *= (c_hi < K_HEAD_SIZE) ? K_COMP_SCALE_TO_HALF(K_scales[k_ch_base + K_COMP_CH_OFF(c_hi)]) : (half)0.0h;
+                q_lo[e] = (c_lo < K_HEAD_SIZE)
+                    ? convert_half(convert_float(q_lo[e]) * K_COMP_SCALE_TO_FLOAT(K_scales[k_ch_base + K_COMP_CH_OFF(c_lo)]))
+                    : (half)0.0h;
+                q_hi[e] = (c_hi < K_HEAD_SIZE)
+                    ? convert_half(convert_float(q_hi[e]) * K_COMP_SCALE_TO_FLOAT(K_scales[k_ch_base + K_COMP_CH_OFF(c_hi)]))
+                    : (half)0.0h;
             }
     #if HPG_PC_XOR && !(defined(NEG_SG8) && NEG_SG8 == 51)
             // The channel order of hpg_kq_pc()'s i8 dwords (SDPA_OCL_NEG_SG8=51: left out, negative control).
@@ -1395,10 +1449,12 @@ KERNEL(sdpa_ocl)(OPTIONAL_SHAPE_INFO_ARG
     // subgroup's value columns (8 per value block) in registers, as half (an absent zp is 0). SDPA_OCL_NEG_X5 (negative
     // controls, as sdpa_ocl.cl): 1 = the K scale / zp of the neighbouring channel (K_COMP_CH_OFF()), 2 = the V scale / zp of
     // the neighbouring column.
+    #if !KEY_SCALES_IS_F32
     local half pc_k_zp[DKS_ACTIVE * DPAS_K] __attribute__((aligned(16)));
-    #if KEY_ZERO_POINTS && !HPG_PC_XOR
+        #if KEY_ZERO_POINTS && !HPG_PC_XOR
     for (int c = sg_ij * SUBGROUP_SIZE + lane; c < DKS_ACTIVE * DPAS_K; c += sg_per_wg * SUBGROUP_SIZE)
         pc_k_zp[c] = (c < K_HEAD_SIZE) ? convert_half(K_zp[k_ch_base + K_COMP_CH_OFF(c)]) : (half)0.0h;
+        #endif
     #endif
     float8 pc_vsc[sv_value_blocks];
     half8 pc_vzp[sv_value_blocks];
@@ -1558,8 +1614,22 @@ KERNEL(sdpa_ocl)(OPTIONAL_SHAPE_INFO_ARG
         // A subgroup whose queries are all past q contributes nothing that is stored.
         if (wg_j0 + sg_j0_kq < q)
     #if HPG_PC
-            FUNC_CALL(hpg_kq_pc)(S_tile, K, ldk, key_base, causal_k, Q_slm + Q_SLM_OFF(0, sg_j0_kq / SUBGROUP_SIZE),
-                                 transpose_slm + sg_ij * SUBGROUP_SIZE * SUBGROUP_SIZE, pc_k_zp, lane);
+            FUNC_CALL(hpg_kq_pc)(
+        #if KEY_SCALES_IS_F32
+                                 OPTIONAL_SHAPE_INFO_TENSOR
+        #endif
+                                 S_tile, K, ldk, key_base, causal_k, Q_slm + Q_SLM_OFF(0, sg_j0_kq / SUBGROUP_SIZE),
+                                 transpose_slm + sg_ij * SUBGROUP_SIZE * SUBGROUP_SIZE,
+        #if KEY_SCALES_IS_F32
+                                 K_scales,
+            #if KEY_ZERO_POINTS
+                                 K_zp,
+            #endif
+                                 k_ch_base,
+        #else
+                                 pc_k_zp,
+        #endif
+                                 lane);
     #else
             FUNC_CALL(hpg_kq)(S_tile, HPG_PAGES (const global half *)K, ldk, key_base, causal_k,
                               Q_slm + Q_SLM_OFF(0, sg_j0_kq / SUBGROUP_SIZE),

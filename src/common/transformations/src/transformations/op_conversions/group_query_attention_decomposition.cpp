@@ -12,6 +12,7 @@
 #include "openvino/core/rt_info.hpp"
 #include "openvino/core/validation_util.hpp"
 #include "openvino/decompositions/low_precision_dequantize.hpp"
+#include "openvino/decompositions/rope.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/bitwise_and.hpp"
 #include "openvino/op/bitwise_left_shift.hpp"
@@ -54,6 +55,7 @@
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/op/variadic_split.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
+#include "transformations/rt_info/original_precision_attribute.hpp"
 
 using ov::pass::pattern::Matcher;
 
@@ -134,8 +136,8 @@ ov::OutputVector ov::pass::GroupQueryAttentionDecomposition::decompose(
     };
 
     auto Q = get_input(GQAInputs::QUERY);
-    auto K = get_input(GQAInputs::KEY);
-    auto V = get_input(GQAInputs::VALUE);
+    auto K = node->input_value(static_cast<size_t>(GQAInputs::KEY));
+    auto V = node->input_value(static_cast<size_t>(GQAInputs::VALUE));
     const bool has_past = has_input(GQAInputs::PAST_KEY);
     ov::Output<ov::Node> past_key, past_value;
     if (has_past) {
@@ -194,12 +196,22 @@ ov::OutputVector ov::pass::GroupQueryAttentionDecomposition::decompose(
             ? register_new_node<v0::Convert>(get_input(GQAInputs::QUERY_SEQLENS), ov::element::i64)->output(0)
             : ov::Output<ov::Node>();
 
-    // Per-batch lengths (ORT: one seqlens_k entry per batch) whenever the batch is not statically 1. A static batch
-    // of 1 keeps the scalar-length graph below unchanged, since plugins and the NPU compiler pattern-match it; the
-    // windowed cache stays single-batch.
     const auto& q_ps = node->get_input_partial_shape(static_cast<size_t>(GQAInputs::QUERY));
-    const bool batched = !node->get_sliding_window_cache() &&
-                         !(q_ps.rank().is_static() && q_ps[0].is_static() && q_ps[0].get_length() == 1);
+    const bool single_token_step = q_ps.rank().is_static() && q_ps[2] == 1;
+    const bool empty_past =
+        !has_past || (past_key.get_partial_shape().rank().is_static() && past_key.get_partial_shape()[2] == 0);
+    const bool batched = !node->get_sliding_window_cache() && !(q_ps.rank().is_static() && q_ps[0] == 1);
+    const bool may_have_padded_prompt =
+        !batched && !single_token_step && !node->get_sliding_window_cache() && !has_query_seqlens;
+    // ORT's explicit softmax (softcap or output_qk) anchors a padded row's window at the last visible key.
+    // Flash attention anchors it at the query instead. Valid (non-padding) query rows agree.
+    const bool may_have_padded_window =
+        !single_token_step && !node->get_sliding_window_cache() && !has_query_seqlens && local_window_size > 0;
+    const auto original_type = ov::get_original_precision(node);
+    const auto model_type = original_type == ov::element::dynamic ? T : ov::element::Type(original_type);
+    metadata->window_ends_at_visible_key =
+        may_have_padded_window && (use_explicit_attention || smooth_softmax || has_input(GQAInputs::HEAD_SINK) ||
+                                   (!kv_quantized && model_type != ov::element::f32));
     // [B, 1, 1]: total = seqlens_k + 1, the causal offset of the first query (ORT: 0 for a first, right-padded
     // prompt, total - S otherwise), and the row the first new key is written at.
     std::shared_ptr<ov::Node> total_b, q_past_b, kv_past_b, query_len_b;
@@ -225,6 +237,10 @@ ov::OutputVector ov::pass::GroupQueryAttentionDecomposition::decompose(
         seqlens_1d = register_new_node<v1::Reshape>(real_seqlens, one, false);
         query_len = has_query_seqlens ? register_new_node<v1::Reshape>(query_seqlens_i64, one, false) : current_seqlen;
         past_seqlen = register_new_node<v1::Subtract>(seqlens_1d, query_len);
+        if (may_have_padded_prompt) {
+            // ORT writes all S rows of a first prompt, but starts RoPE at zero and attends to valid keys only.
+            past_seqlen = register_new_node<v1::Maximum>(past_seqlen, zero);
+        }
     }
     const auto curr_seqlen_scalar = register_new_node<v0::Squeeze>(current_seqlen);
 
@@ -295,7 +311,6 @@ ov::OutputVector ov::pass::GroupQueryAttentionDecomposition::decompose(
     }
     // Zero padded K/V rows (s >= Q): masking alone lets NaN filler reach valid rows via the scores and 0 * V.
     // A single-token step skips it: its padded entries are idle, so no valid query reads them.
-    const bool single_token_step = q_ps.rank().is_static() && q_ps[2].is_static() && q_ps[2].get_length() == 1;
     if (has_query_seqlens && !single_token_step) {
         const auto rows = register_new_node<v1::Reshape>(
             register_new_node<v4::Range>(zero_without_shape, curr_seqlen_scalar, one_without_shape, ov::element::i64),
@@ -316,9 +331,6 @@ ov::OutputVector ov::pass::GroupQueryAttentionDecomposition::decompose(
             V,
             register_new_node(v0::Constant::create(V.get_element_type(), ov::Shape{}, {0})));
     }
-    // Absent past inputs and zero-capacity caches both use current K/V as the complete cache.
-    const bool empty_past =
-        !has_past || (past_key.get_partial_shape()[2].is_static() && past_key.get_partial_shape()[2].get_length() == 0);
     // A padded growing cache sizes present to total_sequence_length even with an empty past, so it always goes
     // through construct_kvcache (overridable by plugins). query_seqlens requires a rank-4 past, possibly a
     // typed-empty Constant that has_input() reports as absent.
@@ -385,6 +397,25 @@ ov::OutputVector ov::pass::GroupQueryAttentionDecomposition::decompose(
         bias_col_offset = cache.bias_col_offset;
     }
 
+    ov::Output<ov::Node> sanitize_rows;
+    if (batched && !has_query_seqlens && K.get_element_type().is_real()) {
+        sanitize_rows = total_b;
+    } else if (may_have_padded_prompt && !metadata->sdpa_has_valid_prefix_view) {
+        const auto end = register_new_node<v1::Subtract>(seqlens_1d, bias_col_offset);
+        const auto& shape = K.get_partial_shape();
+        if ((shape.rank().is_static() && shape[2].is_static()) ||
+            (!use_explicit_attention && metadata->should_broadcast_kv)) {
+            // Keep the cache shape. Native SDPA can consume the row counts and bypass both tail copies on decode.
+            metadata->valid_cache_rows = end;
+            if (K.get_element_type().is_real())
+                sanitize_rows = end;
+        } else {
+            const auto axis = v0::Constant::create(ov::element::i64, ov::Shape{1}, {2});
+            K = register_new_node<v8::Slice>(K, zero, end, one, axis);
+            V = register_new_node<v8::Slice>(V, zero, end, one, axis);
+        }
+    }
+
     // The explicit attention chain consumes plain (dequantized) K/V, so plugins must not keep a compressed KV for it.
     if (use_explicit_attention && kv_quantized) {
         OPENVINO_ASSERT(metadata->should_dequantize_kv,
@@ -396,14 +427,20 @@ ov::OutputVector ov::pass::GroupQueryAttentionDecomposition::decompose(
         K = dequantize_kv(K, metadata->k_scale, kv_num_heads, kv_cache_bit_width, k_quant_type, T);
         V = dequantize_kv(V, metadata->v_scale, kv_num_heads, kv_cache_bit_width, v_quant_type, T);
     }
+    // Keep present unchanged. Select in the attention type (not FP8 storage) so 0 * NaN cannot poison valid rows.
+    const bool guard_sdpa_inputs =
+        sanitize_rows.get_node() && !use_explicit_attention && K.get_partial_shape().is_dynamic();
+    if (sanitize_rows.get_node() && !guard_sdpa_inputs) {
+        zero_kv_tail(K, V, sanitize_rows);
+    }
 
     const auto concat_kv_len = get_dimensions(register_new_node<v3::ShapeOf>(K), {2});
     const auto concat_kv_len_scalar = register_new_node<v0::Squeeze>(concat_kv_len);
 
     // Broadcast KV if grouped query attention
     const size_t kv_num_heads_factor = num_heads / kv_num_heads;
-    // The explicit chain groups query heads per KV head itself (no KV replication), see make_explicit_attention.
-    if (kv_num_heads_factor > 1 && metadata->should_broadcast_kv && !use_explicit_attention) {
+    // SDPA already broadcasts a singleton KV head. Only repeat groups when the KV head axis cannot broadcast.
+    if (kv_num_heads > 1 && kv_num_heads_factor > 1 && metadata->should_broadcast_kv && !use_explicit_attention) {
         const auto kv_shape = register_new_node<v3::ShapeOf>(K);
         const auto kv_shape_prev_2 = get_dimensions(kv_shape, {0, 1});
         const auto kv_shape_last_2 = get_dimensions(kv_shape, {2, 3});
@@ -417,6 +454,9 @@ ov::OutputVector ov::pass::GroupQueryAttentionDecomposition::decompose(
         auto extended_kv_shape = register_new_node<v0::Concat>(ov::NodeVector{q_shape_prev_2, kv_shape_last_2}, 0);
         K = register_new_node<v1::Reshape>(K, extended_kv_shape, false);
         V = register_new_node<v1::Reshape>(V, extended_kv_shape, false);
+    }
+    if (guard_sdpa_inputs) {
+        zero_kv_tail(K, V, sanitize_rows);
     }
 
     ov::Output<ov::Node> external_bias;
@@ -444,7 +484,8 @@ ov::OutputVector ov::pass::GroupQueryAttentionDecomposition::decompose(
                                               T,
                                               causal,
                                               local_window_size,
-                                              mask_bias)
+                                              mask_bias,
+                                              metadata->window_ends_at_visible_key)
         : explicit_mask ? GroupQueryAttentionDecomposition::make_attention_mask(curr_seqlen_scalar,
                                                                                 concat_kv_len_scalar,
                                                                                 concat_kv_len,
@@ -537,7 +578,7 @@ ov::OutputVector ov::pass::GroupQueryAttentionDecomposition::decompose(
                 one,
                 false);
             qk_scores = register_new_node<v8::Slice>(attention[1], zero, total_cols, one, three);
-            if (node->has_query_seqlens()) {
+            if (has_query_seqlens || may_have_padded_prompt) {
                 const auto attention_shape = register_new_node<v3::ShapeOf>(attention[1]);
                 const auto attention_cols = get_dimensions(attention_shape, {3});
                 const auto extra =
@@ -553,12 +594,25 @@ ov::OutputVector ov::pass::GroupQueryAttentionDecomposition::decompose(
         }
     } else if (sink.get_node_shared_ptr()) {
         // SDPA's 6-input form requires an explicit scale.
-        qga_output = make_sdpa(Q, K, V, mask, make_scale_node(), sink, false, local_window_size, *metadata);
+        qga_output = make_sdpa(Q, K, V, mask, make_scale_node(), sink, causal && !mask, local_window_size, *metadata);
     } else if (scale != 0.0f) {
         auto scale_node = register_new_node(v0::Constant::create(T, Shape{}, {scale}));
-        qga_output = make_sdpa(Q, K, V, mask, scale_node, {}, false, local_window_size, *metadata);
+        qga_output = make_sdpa(Q, K, V, mask, scale_node, {}, causal && !mask, local_window_size, *metadata);
     } else {
-        qga_output = make_sdpa(Q, K, V, mask, {}, {}, !mask, local_window_size, *metadata);
+        qga_output = make_sdpa(Q, K, V, mask, {}, {}, causal && !mask, local_window_size, *metadata);
+    }
+
+    if (may_have_padded_window && !metadata->window_ends_at_visible_key) {
+        // A padded query whose entire local window is beyond the valid keys has zero output in ORT's flash path.
+        const auto rows =
+            register_new_node<v4::Range>(zero_without_shape, curr_seqlen_scalar, one_without_shape, ov::element::i64);
+        const auto left =
+            register_new_node<v1::Subtract>(rows, v0::Constant::create(ov::element::i64, {}, {local_window_size - 1}));
+        const auto columns =
+            register_new_node<v1::Reshape>(real_seqlens, v0::Constant::create(ov::element::i64, {2}, {-1, 1}), false);
+        const auto live = register_new_node<v0::Unsqueeze>(register_new_node<v1::Less>(left, columns),
+                                                           v0::Constant::create(ov::element::i64, {2}, {1, 3}));
+        qga_output = register_new_node<v1::Select>(live, qga_output, v0::Constant::create(T, {}, {0}));
     }
 
     // transpose the result from (batch_size, num_heads, sequence_length, head_size)
@@ -787,9 +841,11 @@ ov::pass::GroupQueryAttentionDecomposition::construct_kvcache(
             return register_new_node<v0::Concat>(ov::OutputVector{past, current}, 2);
         };
         // A padded chunk (query_seqlens) carries full S-row keys starting at the query past.
-        const ov::Output<ov::Node> kept_past = independent_kv_len && !node->has_query_seqlens()
-                                                   ? register_new_node<v1::Subtract>(seqlens_1d, kv_seqlen)->output(0)
-                                                   : past_seqlen->output(0);
+        const ov::Output<ov::Node> kept_past =
+            independent_kv_len && !node->has_query_seqlens()
+                ? register_new_node<v1::Maximum>(register_new_node<v1::Subtract>(seqlens_1d, kv_seqlen), zero)
+                      ->output(0)
+                : past_seqlen->output(0);
         const auto sliced_past_key = register_new_node<v8::Slice>(past_key, zero, kept_past, one, two);
         const auto sliced_past_value = register_new_node<v8::Slice>(past_value, zero, kept_past, one, two);
         outputs.sdpa_key = construct_kv_cache(sliced_past_key, key);
@@ -923,19 +979,7 @@ ov::pass::GroupQueryAttentionDecomposition::construct_batched_kvcache(
         // batch: zero columns at or beyond that batch's running valid total (total_b). Applies to both the
         // static (preallocated, grown-before-scatter) and dynamic (Concat-grown) buffers above -- a dynamic
         // past Parameter can itself carry unwritten/garbage rows beyond this batch's valid length.
-        const auto capacity = get_dimensions(register_new_node<v3::ShapeOf>(outputs.sdpa_key), {2});
-        const auto rows =
-            register_new_node<v1::Reshape>(register_new_node<v4::Range>(zero_without_shape,
-                                                                        register_new_node<v0::Squeeze>(capacity),
-                                                                        one_without_shape,
-                                                                        ov::element::i64),
-                                           as_shape({1, 1, -1, 1}),
-                                           false);
-        const auto valid_cols =
-            register_new_node<v1::Less>(rows, register_new_node<v1::Reshape>(total_b, as_shape({-1, 1, 1, 1}), false));
-        const auto zero_fill = register_new_node(v0::Constant::create(past_key.get_element_type(), ov::Shape{}, {0}));
-        outputs.sdpa_key = register_new_node<v1::Select>(valid_cols, outputs.sdpa_key, zero_fill);
-        outputs.sdpa_value = register_new_node<v1::Select>(valid_cols, outputs.sdpa_value, zero_fill);
+        zero_kv_tail(outputs.sdpa_key, outputs.sdpa_value, total_b);
     }
     // Attention stays on the tight scatter-corrected buffer above; present is separately resized to capacity.
     if (!is_static_input && has_total_sequence_length) {
@@ -952,6 +996,23 @@ ov::pass::GroupQueryAttentionDecomposition::construct_batched_kvcache(
     return outputs;
 }
 
+void ov::pass::GroupQueryAttentionDecomposition::zero_kv_tail(ov::Output<ov::Node>& key,
+                                                              ov::Output<ov::Node>& value,
+                                                              const ov::Output<ov::Node>& valid_rows) {
+    const auto zero = v0::Constant::create(ov::element::i64, ov::Shape{}, {0});
+    const auto one = v0::Constant::create(ov::element::i64, ov::Shape{}, {1});
+    const auto end = register_new_node<v0::Squeeze>(get_dimensions(key, {2}));
+    const auto rows = register_new_node<v4::Range>(zero, end, one, ov::element::i64);
+    const auto row_shape = v0::Constant::create(ov::element::i64, ov::Shape{4}, {1, 1, -1, 1});
+    const auto batch_shape = v0::Constant::create(ov::element::i64, ov::Shape{4}, {-1, 1, 1, 1});
+    const auto valid = register_new_node<v1::Less>(register_new_node<v1::Reshape>(rows, row_shape, false),
+                                                   register_new_node<v1::Reshape>(valid_rows, batch_shape, false));
+    valid->get_rt_info()["gqa_valid_kv_rows"] = true;
+    const auto fill = v0::Constant::create(key.get_element_type(), ov::Shape{}, {0});
+    key = register_new_node<v1::Select>(valid, key, fill);
+    value = register_new_node<v1::Select>(valid, value, fill);
+}
+
 std::shared_ptr<ov::Node> ov::pass::GroupQueryAttentionDecomposition::make_sdpa(
     const ov::Output<ov::Node>& query,
     const ov::Output<ov::Node>& key,
@@ -962,11 +1023,22 @@ std::shared_ptr<ov::Node> ov::pass::GroupQueryAttentionDecomposition::make_sdpa(
     bool is_causal,
     [[maybe_unused]] int64_t local_window_size,
     [[maybe_unused]] const KVCacheMetadata& metadata) {
+    // Scale is positional in v13 SDPA even when causal attention needs no additive mask.
+    const auto effective_mask =
+        !mask.get_node() && scale.get_node()
+            ? register_new_node(v0::Constant::create(query.get_element_type(), {}, {0}))->output(0)
+            : mask;
     if (sink.get_node()) {
-        return register_new_node<v13::ScaledDotProductAttention>(query, key, value, mask, scale, sink, is_causal);
+        return register_new_node<v13::ScaledDotProductAttention>(query,
+                                                                 key,
+                                                                 value,
+                                                                 effective_mask,
+                                                                 scale,
+                                                                 sink,
+                                                                 is_causal);
     }
     if (scale.get_node()) {
-        return register_new_node<v13::ScaledDotProductAttention>(query, key, value, mask, scale, is_causal);
+        return register_new_node<v13::ScaledDotProductAttention>(query, key, value, effective_mask, scale, is_causal);
     }
     if (mask.get_node()) {
         return register_new_node<v13::ScaledDotProductAttention>(query, key, value, mask, is_causal);
@@ -1105,7 +1177,7 @@ std::shared_ptr<ov::Node> ov::pass::GroupQueryAttentionDecomposition::make_atten
     [[maybe_unused]] bool sliding_window_cache,
     [[maybe_unused]] float scale,
     [[maybe_unused]] bool has_sink,
-    [[maybe_unused]] const KVCacheMetadata& metadata) {
+    const KVCacheMetadata& metadata) {
     const bool has_bias = external_bias.get_node_shared_ptr() != nullptr;
     // A window is active for local_window_size >= 1; -1 disables it and 0 is rejected upstream (FE + op).
     // A window is only ever paired with causal=1 (enforced upstream by the FE and the op), so it is only
@@ -1135,14 +1207,25 @@ std::shared_ptr<ov::Node> ov::pass::GroupQueryAttentionDecomposition::make_atten
         vert_range = register_new_node<v0::Unsqueeze>(vert_range, one);
         vert_range = register_new_node<v1::Add>(vert_range, past_seqlen);
 
-        masked = register_new_node<v1::Greater>(hori_range, vert_range);
+        auto last_key = vert_range;
+        if (metadata.valid_cache_rows.get_node() || (has_window && metadata.window_ends_at_visible_key)) {
+            const auto valid_rows = metadata.valid_cache_rows.get_node() ? metadata.valid_cache_rows : kv_len_scalar;
+            last_key =
+                register_new_node<v1::Minimum>(vert_range, register_new_node<v1::Subtract>(valid_rows, one_scalar));
+        }
+        masked = register_new_node<v1::Greater>(hori_range, last_key);
         if (has_window) {
+            if (metadata.window_ends_at_visible_key) {
+                vert_range = last_key;
+            }
             const auto distance = register_new_node<v1::Subtract>(vert_range, hori_range);
             const auto window =
                 register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{}, {local_window_size}));
             const auto too_old = register_new_node<v1::GreaterEqual>(distance, window);
             masked = register_new_node<v1::LogicalOr>(masked, too_old);
         }
+    } else if (metadata.valid_cache_rows.get_node()) {
+        masked = register_new_node<v1::GreaterEqual>(hori_range, metadata.valid_cache_rows);
     } else {
         // Bidirectional attention: every query attends to all valid keys. Only the unused cache tail beyond
         // total_sequence_length (past + current) is masked, matching ONNX Runtime's visible_length ==
@@ -1192,7 +1275,8 @@ std::shared_ptr<ov::Node> ov::pass::GroupQueryAttentionDecomposition::make_batch
     const ov::element::Type& compute_type,
     bool causal,
     int64_t local_window_size,
-    const ov::Output<ov::Node>& external_bias) {
+    const ov::Output<ov::Node>& external_bias,
+    bool window_ends_at_visible_key) {
     const auto zero = register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{1}, {0}));
     const auto zero_scalar = register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{}, {0}));
     const auto one_scalar = register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{}, {1}));
@@ -1206,22 +1290,29 @@ std::shared_ptr<ov::Node> ov::pass::GroupQueryAttentionDecomposition::make_batch
     };
     const auto keys =
         as_4d(register_new_node<v4::Range>(zero_scalar, kv_len_scalar, one_scalar, ov::element::i64), {1, 1, 1, -1});
-    std::shared_ptr<ov::Node> masked = register_new_node<v1::GreaterEqual>(keys, as_4d(total, {-1, 1, 1, 1}));
+    const auto valid_rows = as_4d(total, {-1, 1, 1, 1});
+    std::shared_ptr<ov::Node> masked;
     if (causal) {
         // Absolute query positions [B, 1, S, 1] = past_b + s.
-        const auto queries = register_new_node<v1::Add>(
+        std::shared_ptr<ov::Node> queries = register_new_node<v1::Add>(
             as_4d(register_new_node<v4::Range>(zero_scalar, curr_seqlen_scalar, one_scalar, ov::element::i64),
                   {1, 1, -1, 1}),
             as_4d(past, {-1, 1, 1, 1}));
-        masked = register_new_node<v1::LogicalOr>(masked, register_new_node<v1::Greater>(keys, queries));
+        const auto last_key =
+            register_new_node<v1::Minimum>(queries, register_new_node<v1::Subtract>(valid_rows, one_scalar));
+        masked = register_new_node<v1::Greater>(keys, last_key);
         if (local_window_size >= 1) {
-            // Window relative to the query position, as in ORT's flash kernel (MLAS flashattn_gqa.cpp).
+            if (window_ends_at_visible_key) {
+                queries = last_key;
+            }
             const auto window =
                 register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{}, {local_window_size}));
             const auto too_old =
                 register_new_node<v1::GreaterEqual>(register_new_node<v1::Subtract>(queries, keys), window);
             masked = register_new_node<v1::LogicalOr>(masked, too_old);
         }
+    } else {
+        masked = register_new_node<v1::GreaterEqual>(keys, valid_rows);
     }
     const auto typed_zero = register_new_node(v0::Constant::create(compute_type, ov::Shape{}, {0}));
     const auto lowest =
@@ -1309,22 +1400,33 @@ std::shared_ptr<ov::Node> ov::pass::GroupQueryAttentionDecomposition::rotaryEmbe
     // rotary_dim (2 * cos.shape[-1]) may be smaller than head_size for GPT-NeoX/Phi-style partial RoPE:
     // only the leading rotary_dim channels are rotated below; the trailing channels pass through
     // unchanged. The op-level validate_and_infer_types() already bounds rotary_dim <= head_size.
-    const auto& cos_partial_shape = cos.get_partial_shape();
-    const auto half_head_size_val =
-        static_cast<int64_t>(cos_partial_shape[cos_partial_shape.rank().get_length() - 1].get_length());
-    const auto rotary_dim_val = 2 * half_head_size_val;
-    const auto& input_partial_shape = input.get_partial_shape();
-    const auto head_size_val =
-        static_cast<int64_t>(input_partial_shape[input_partial_shape.rank().get_length() - 1].get_length());
-    const bool is_partial_rotary = rotary_dim_val < head_size_val;
+    const auto& cos_shape = cos.get_partial_shape();
+    const auto half = cos_shape.rank().is_static() ? cos_shape[-1] : Dimension::dynamic();
+    const auto& input_ps = input.get_partial_shape();
+    const auto head = input_ps.rank().is_static() ? input_ps[-1] : Dimension::dynamic();
+    const auto rotary_width = half * 2;
+    const bool is_full_rotary = head.is_static() && rotary_width == head;
+    const auto half_width = half.is_static()
+                                ? v0::Constant::create(ov::element::i64, ov::Shape{1}, {half.get_length()})->output(0)
+                                : get_dimensions(cos, {-1})->output(0);
 
     ov::Output<ov::Node> rotary_input = input;
-    if (is_partial_rotary) {
-        // Slice out only the leading rotary_dim channels to feed the RoPE math below; the trailing
-        // pass-through channels are never materialized as a separate tensor - re-attaching them later is a
-        // ScatterUpdate into the original `input`, not a Concat (avoids holding a live pass_through copy).
+    ov::Output<ov::Node> slice_stop;
+    std::shared_ptr<v1::VariadicSplit> partial_split;
+    if (head.is_static() && rotary_width.is_static() && !is_full_rotary) {
+        // RoPEFusionIOSlicing recognizes the static prefix and its pass-through suffix as a pair.
+        const auto axis = v0::Constant::create(ov::element::i64, {}, {3});
+        const auto lengths =
+            v0::Constant::create(ov::element::i64,
+                                 {2},
+                                 {rotary_width.get_length(), head.get_length() - rotary_width.get_length()});
+        partial_split = register_new_node<v1::VariadicSplit>(input, axis, lengths);
+        rotary_input = partial_split->output(0);
+    } else if (!is_full_rotary) {
         const auto slice_start = v0::Constant::create(ov::element::i64, ov::Shape{1}, {0});
-        const auto slice_stop = v0::Constant::create(ov::element::i64, ov::Shape{1}, {rotary_dim_val});
+        slice_stop = rotary_width.is_static()
+                         ? v0::Constant::create(ov::element::i64, ov::Shape{1}, {rotary_width.get_length()})->output(0)
+                         : register_new_node<v1::Multiply>(half_width, two)->output(0);
         const auto slice_step = v0::Constant::create(ov::element::i64, ov::Shape{1}, {1});
         const auto slice_axis = v0::Constant::create(ov::element::i64, ov::Shape{1}, {-1});
         rotary_input = register_new_node<v8::Slice>(input, slice_start, slice_stop, slice_step, slice_axis);
@@ -1332,50 +1434,53 @@ std::shared_ptr<ov::Node> ov::pass::GroupQueryAttentionDecomposition::rotaryEmbe
 
     // Unsqueeze cos/sin to 4D [1, 1, seqlen, head_size/2] to match RoPE fusion pattern
     // Batched [B, S, D/2] cos/sin only gain the head axis: [B, 1, S, D/2].
-    auto unsqueeze_axes = cos_partial_shape.rank().get_length() == 3
-                              ? v0::Constant::create(ov::element::i64, ov::Shape{1}, {1})
-                              : v0::Constant::create(ov::element::i64, ov::Shape{2}, {0, 1});
-    auto cos_4d = register_new_node<v0::Unsqueeze>(cos, unsqueeze_axes);
-    auto sin_4d = register_new_node<v0::Unsqueeze>(sin, unsqueeze_axes);
+    auto expand_table = [&](const ov::Output<ov::Node>& table) -> std::shared_ptr<ov::Node> {
+        const auto rank = table.get_partial_shape().rank();
+        if (rank.is_dynamic()) {
+            const auto prefix = v0::Constant::create(ov::element::i64, ov::Shape{2}, {-1, 1});
+            const auto shape =
+                register_new_node<v0::Concat>(ov::OutputVector{prefix, get_dimensions(table, {-2, -1})}, 0);
+            return register_new_node<v1::Reshape>(table, shape, false);
+        }
+        const auto axes = rank == 3 ? v0::Constant::create(ov::element::i64, ov::Shape{1}, {1})
+                                    : v0::Constant::create(ov::element::i64, ov::Shape{2}, {0, 1});
+        return register_new_node<v0::Unsqueeze>(table, axes);
+    };
+    auto cos_4d = expand_table(cos);
+    auto sin_4d = expand_table(sin);
 
     // For interleaved mode, deinterleave first so the core RoPE formula is identical
     ov::Output<ov::Node> rope_input = rotary_input;
     std::shared_ptr<v3::ShapeOf> input_shape;
-    std::shared_ptr<ov::Node> dim_bns, half_head_size;
+    std::shared_ptr<ov::Node> dim_bns;
     std::shared_ptr<v0::Constant> perm_5d;
     if (interleaved) {
         input_shape = register_new_node<v3::ShapeOf>(rotary_input);
         dim_bns = get_dimensions(input_shape, {0, 1, 2});
-        half_head_size = get_dimensions(cos, {-1});
         perm_5d = v0::Constant::create(ov::element::i64, ov::Shape{5}, {0, 1, 2, 4, 3});
 
         // Deinterleave: [bs,nh,seq,rotary_dim]
         //   -> reshape [bs,nh,seq,rotary_dim/2,2]
         //   -> transpose [bs,nh,seq,2,rotary_dim/2]
         //   -> reshape [bs,nh,seq,rotary_dim]  (now [first_half, second_half])
-        auto deinterleave_5d = register_new_node<v0::Concat>(ov::NodeVector{dim_bns, half_head_size, two}, 0);
+        auto deinterleave_5d = register_new_node<v0::Concat>(ov::OutputVector{dim_bns, half_width, two}, 0);
         auto reshaped_5d = register_new_node<v1::Reshape>(rotary_input, deinterleave_5d, false);
         auto transposed_5d = register_new_node<v1::Transpose>(reshaped_5d, perm_5d);
         rope_input = register_new_node<v1::Reshape>(transposed_5d, input_shape, false);
     }
 
-    // Core RoPE formula (matches RoPEFusionGPTOSS pattern for both modes)
-    // first_ = first_half * cos - second_half * sin
-    // second_ = second_half * cos + first_half * sin
-    const auto split_axis = v0::Constant::create(ov::element::i64, ov::Shape{}, {-1});
-    const auto split_lengths =
-        v0::Constant::create(ov::element::i64, ov::Shape{2}, {half_head_size_val, half_head_size_val});
-    // Split along last axis using constant split_lengths to enable RoPE fusion pattern matching
-    auto in_split = register_new_node<v1::VariadicSplit>(rope_input, split_axis, split_lengths)->outputs();
-    auto first_half_mul_cos = register_new_node<v1::Multiply>(in_split[0], cos_4d);
-    auto second_half_mul_sin = register_new_node<v1::Multiply>(in_split[1], sin_4d);
-    auto neg_one = v0::Constant::create(input.get_element_type(), ov::Shape{}, {-1.0f});
-    auto neg_second_sin = register_new_node<v1::Multiply>(second_half_mul_sin, neg_one);
-    auto res_0 = register_new_node<v1::Add>(first_half_mul_cos, neg_second_sin);
-    auto second_half_mul_cos = register_new_node<v1::Multiply>(in_split[1], cos_4d);
-    auto first_half_mul_sin = register_new_node<v1::Multiply>(in_split[0], sin_4d);
-    auto res_1 = register_new_node<v1::Add>(second_half_mul_cos, first_half_mul_sin);
-    ov::Output<ov::Node> output = register_new_node<v0::Concat>(ov::NodeVector{res_0, res_1}, -1);
+    // Keep literal split lengths when known so RoPE fusion can match without prior constant folding.
+    ov::pass::NodeRegistry reg;
+    auto output = half.is_static() ? ov::decomposition::rope(reg, rope_input, cos_4d, sin_4d, half.get_length())
+                                   : ov::decomposition::rope(
+                                         reg,
+                                         rope_input,
+                                         cos_4d,
+                                         sin_4d,
+                                         register_new_node<v0::Concat>(ov::OutputVector{half_width, half_width}, 0));
+    for (const auto& op : reg.get()) {
+        register_new_node(op);
+    }
 
     // For interleaved mode, re-interleave the result
     if (interleaved) {
@@ -1383,18 +1488,20 @@ std::shared_ptr<ov::Node> ov::pass::GroupQueryAttentionDecomposition::rotaryEmbe
         //   -> reshape [bs,nh,seq,2,rotary_dim/2]
         //   -> transpose [bs,nh,seq,rotary_dim/2,2]
         //   -> reshape [bs,nh,seq,rotary_dim]
-        auto reinterleave_5d = register_new_node<v0::Concat>(ov::NodeVector{dim_bns, two, half_head_size}, 0);
+        auto reinterleave_5d = register_new_node<v0::Concat>(ov::OutputVector{dim_bns, two, half_width}, 0);
         auto result_5d = register_new_node<v1::Reshape>(output, reinterleave_5d, false);
         auto result_transposed = register_new_node<v1::Transpose>(result_5d, perm_5d);
         output = register_new_node<v1::Reshape>(result_transposed, input_shape, false);
     }
 
-    if (is_partial_rotary) {
+    if (partial_split) {
+        output = register_new_node<v0::Concat>(ov::OutputVector{output, partial_split->output(1)}, -1);
+    } else if (!is_full_rotary) {
         // Scatter the rotated channels back into `input` at [0, rotary_dim); channels beyond rotary_dim
         // are left untouched since they were never sliced out.
         const auto zero_s = v0::Constant::create(ov::element::i64, ov::Shape{}, {0});
         const auto one_s = v0::Constant::create(ov::element::i64, ov::Shape{}, {1});
-        const auto rotary_dim_scalar = v0::Constant::create(ov::element::i64, ov::Shape{}, {rotary_dim_val});
+        const auto rotary_dim_scalar = register_new_node<v0::Squeeze>(slice_stop);
         const auto scatter_indices = register_new_node<v4::Range>(zero_s, rotary_dim_scalar, one_s, ov::element::i64);
         const auto scatter_axis = v0::Constant::create(ov::element::i64, ov::Shape{1}, {-1});
         output = register_new_node<v3::ScatterUpdate>(input, scatter_indices, output, scatter_axis);
@@ -1446,6 +1553,8 @@ std::shared_ptr<ov::Node> ov::pass::GroupQueryAttentionDecomposition::dequantize
     // helper, so it produces the canonical dequantization pattern recognized by MarkDequantization / LPT.
     const auto scale_bcast = make_kv_scale(scale, kv_num_heads, quant_type);
 
+    ov::Output<ov::Node> codes = quantized;
+    ov::Output<ov::Node> zero_point;
     if (kv_cache_bit_width == 4) {
         // 4-bit cache is stored as u8 with two signed values packed per byte (even channel -> low nibble,
         // odd channel -> high nibble) biased by +8. Unpack the nibbles back into per-channel integers first,
@@ -1461,24 +1570,19 @@ std::shared_ptr<ov::Node> ov::pass::GroupQueryAttentionDecomposition::dequantize
         const auto high_u = register_new_node<v0::Unsqueeze>(high_nibble, axis_last);
         const auto interleaved = register_new_node<v0::Concat>(ov::OutputVector{low_u, high_u}, -1);
         const auto flat_shape = register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{4}, {0, 0, 0, -1}));
-        const auto unpacked = register_new_node<v1::Reshape>(interleaved, flat_shape, true);
-        const auto zero_point = register_new_node(v0::Constant::create(quantized.get_element_type(), ov::Shape{}, {8}));
-        ov::pass::NodeRegistry reg;
-        auto dequant =
-            ov::decomposition::low_precision_dequantize(reg, unpacked, scale_bcast, zero_point, {}, compute_type);
-        for (const auto& node : reg.get()) {
-            register_new_node(node);
-        }
-        return dequant.get_node_shared_ptr();
+        codes = register_new_node<v1::Reshape>(interleaved, flat_shape, true);
+        zero_point = register_new_node(v0::Constant::create(quantized.get_element_type(), ov::Shape{}, {8}));
     }
 
-    // 8-bit cache: symmetric (no zero point) Convert(->compute) * scale via the shared helper.
+    // Narrow the product, not the scale: rounding a float scale first can change the recovered activation.
+    const auto product_type = scale.get_element_type() == compute_type ? compute_type : ov::element::f32;
     ov::pass::NodeRegistry reg;
-    auto dequant = ov::decomposition::low_precision_dequantize(reg, quantized, scale_bcast, {}, {}, compute_type);
+    auto dequant = ov::decomposition::low_precision_dequantize(reg, codes, scale_bcast, zero_point, {}, product_type);
     for (const auto& node : reg.get()) {
         register_new_node(node);
     }
-    return dequant.get_node_shared_ptr();
+    return product_type == compute_type ? dequant.get_node_shared_ptr()
+                                        : register_new_node<v0::Convert>(dequant, compute_type);
 }
 
 std::shared_ptr<ov::Node> ov::pass::GroupQueryAttentionDecomposition::quantize_kv(
@@ -1492,7 +1596,11 @@ std::shared_ptr<ov::Node> ov::pass::GroupQueryAttentionDecomposition::quantize_k
     // ONNX Runtime MLAS/CUDA reference (std::rintf). Clamp is applied before the narrowing Convert to avoid
     // overflow on out-of-range values. inv_scale mirrors MLAS SafeInvScale: a zero scale maps to 1.0 so the step
     // degenerates to clamp(round(x)) instead of producing NaN (and multiplying by the reciprocal matches MLAS).
-    const auto compute_type = current.get_element_type();
+    // ORT forms the reciprocal and rounds the scaled activation in float, even for half-precision inputs.
+    const auto compute_type = ov::element::f32;
+    const auto x = current.get_element_type() == compute_type
+                       ? current
+                       : register_new_node<v0::Convert>(current, compute_type)->output(0);
     const auto scale_bcast = make_kv_scale(scale, kv_num_heads, quant_type);
     ov::Output<ov::Node> scale_ct = scale_bcast;
     if (scale.get_element_type() != compute_type) {
@@ -1503,7 +1611,7 @@ std::shared_ptr<ov::Node> ov::pass::GroupQueryAttentionDecomposition::quantize_k
     const auto is_zero_scale = register_new_node<v1::Equal>(scale_ct, zero);
     const auto safe_scale = register_new_node<v1::Select>(is_zero_scale, one, scale_ct);
     const auto inv_scale = register_new_node<v1::Divide>(one, safe_scale);
-    const auto scaled = register_new_node<v1::Multiply>(current, inv_scale);
+    const auto scaled = register_new_node<v1::Multiply>(x, inv_scale);
 
     if (cache_type == ov::element::f8e4m3) {
         // f8e4m3 cache: no integer Round (Convert rounds to the f8e4m3 grid). Clamp to +/-448 (f8e4m3 max)

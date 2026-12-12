@@ -90,6 +90,18 @@ More details about OpenVINO model caching can be found here: [Model Caching Over
 
 NPU plugin will use the Level Zero (L0) API to execute the precompiled model on the NPU Device. The inference is executed as a standard L0 workload by describing the required tasks inside a command list and by submitting the list to the command queue for execution. The plugin will not use the CPU to execute any part of the inference workload. No pre/post processing workloads are executed on the CPU either, the entire inference will be offloaded on the NPU device.
 
+### Right-padded GQA prompts on Intel NPU 5
+
+Use an unpadded first prompt for `com.microsoft.GroupQueryAttention` on Intel NPU 5 with the
+`DRIVER` 2026.3.0.1 or `PLUGIN` 2026.5.0 compiler. For a four-token prompt with only two valid tokens
+(`seqlens_k = 1`, `total_sequence_length = 4`), both configurations have produced incorrect attention and
+present-key values, and a subsequent inference on the same request can fail. Use a prefill shape matching
+the number of valid tokens; do not mark padding as valid by increasing `seqlens_k`.
+
+NPUW makes the KV capacity static but passes `extension::GroupQueryAttention` and the sequence-length
+inputs to the underlying device. With `NPUW_DEVICES=NPU` the NPU compiler lowers that operation;
+the common OpenVINO GQA decomposition does not run. `NPUW_DEVICES=CPU` exercises the CPU implementation.
+
 ### Device management
 
 There is currently no support for multiple devices, which means only one level-zero device will be enumerated during level-zero backend initialization. Support for multiple devices will be added in future releases.

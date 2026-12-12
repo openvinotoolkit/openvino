@@ -113,7 +113,12 @@ std::optional<stateless_kv_runtime_state> stateless_kv_inst::compute_runtime_sta
     int64_t present_seq_len = 0;
     if (desc.is_seq_len_present_len) {
         present_seq_len = seq_len;
-        past_seq_len = present_seq_len - new_seq_len;
+        // An ordinary right-padded first prompt writes the full chunk at zero, even if fewer rows are valid.
+        if (!desc.has_cur_len() && !desc.has_pos_idx && !desc.sliding_window_cache && present_seq_len >= 0) {
+            past_seq_len = std::max<int64_t>(0, present_seq_len - new_seq_len);
+        } else {
+            past_seq_len = present_seq_len - new_seq_len;
+        }
     } else {
         past_seq_len = seq_len;
         present_seq_len = past_seq_len + new_seq_len;
@@ -229,6 +234,11 @@ std::vector<layout> stateless_kv_inst::calc_output_layouts(const stateless_kv_no
     }
 
     auto output_shapes = shape_infer(&op, input_shapes);
+    if (runtime_state && !desc->has_cur_len() && !desc->has_pos_idx && !desc->sliding_window_cache &&
+        runtime_state->present_seq_len < runtime_state->new_token_size) {
+        // Output 0 retains all written rows; output 1 aliases the valid prefix with the original physical pitches.
+        output_shapes[1][concat_axis] = runtime_state->present_seq_len;
+    }
     int64_t lower_padding = 0;
     int64_t upper_padding = 0;
     if (runtime_state && !runtime_state->is_capacity_overflow() && output_shapes[0][concat_axis].is_static()) {

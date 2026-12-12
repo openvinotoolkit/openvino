@@ -340,6 +340,11 @@ DispatchDataFunc SDPAOptGeneratorFinalization::get_dispatch_data_func() const {
                                                          "SDPA: invalid non-positive ",
                                                          " in static dispatch");
             const size_t num_of_partitions = get_partitions_num(params, SDPAStage::FINALIZATION);
+            OPENVINO_ASSERT(num_of_partitions <= get_max_partitions_num(),
+                            "[GPU] SDPA finalization stage exceeds MAX_PARTITIONS_NUM: ",
+                            num_of_partitions,
+                            " > ",
+                            get_max_partitions_num());
             const size_t head_size_u =
                 ensure_positive_dim(SDPABase::get_effective_v_head_size(params), "head_size", "SDPA: invalid non-positive ", " in static dispatch");
 

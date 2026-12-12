@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <vector>
@@ -3673,8 +3674,6 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_gqa_past_0_input_1_rotary) {
 // prompt starts at position 0 and the padded query row 1 only sees the one valid key, so no row is fully masked.
 // Expected values: ORT CPU.
 OPENVINO_TEST(${BACKEND_NAME}, onnx_model_gqa_right_padded_first_prompt) {
-    const auto model = convert_model("com.microsoft/gqa_rotary.onnx");
-
     std::vector<float> query = {
         -0.026000f, -0.055600f, 0.520900f,  -0.628400f, 0.372700f,  -0.855500f, -0.102900f, -0.117300f, 0.564100f,
         -0.006300f, -0.306600f, 0.686800f,  0.805500f,  -0.344600f, 0.346000f,  -0.224100f, 0.081200f,  0.128600f,
@@ -3691,6 +3690,8 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_gqa_right_padded_first_prompt) {
         -0.604900f, -0.458800f, -0.498400f, 0.163800f,  -0.176100f, -0.475900f, 0.015700f,  -0.511700f, -0.252400f,
         -0.156000f, -0.283900f, -0.503100f, -0.624000f, 0.549300f,  -1.033800f, 0.148900f,  -0.402500f, -0.353900f,
         -0.891500f, -0.015300f};
+    // Padded K/V can contain NaNs even when the past is empty; they must not reach a valid query.
+    std::fill(query.begin() + 64 + 32, query.end(), std::numeric_limits<float>::quiet_NaN());
     std::vector<float> past_key = {};
     std::vector<float> past_value = {};
     std::vector<int> seqlens_k = {0};  // total 1 of a 2-token first prompt: query row 1 is padding
@@ -3738,16 +3739,30 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_gqa_right_padded_first_prompt) {
         0.240200f,  -0.713700f, -0.166600f, 0.373700f, 0.280100f, 0.286900f, -0.590400f, 0.382300f,
         -0.067200f, 0.662300f,  -0.138200f, 0.839800f, 0.207600f, 0.373800f, -0.196300f, -0.203200f};
 
-    auto test_case = ov::test::TestCase(model, s_device);
-    test_case.add_input<float>(Shape{1, 2, 64}, query);
-    test_case.add_input<float>(Shape{1, 1, 0, 16}, past_key);
-    test_case.add_input<float>(Shape{1, 1, 0, 16}, past_value);
-    test_case.add_input<int>(Shape{1, 1}, seqlens_k);
-    test_case.add_input<int>(Shape{}, total_sequence_length);
-    test_case.add_input<float>(Shape{2, 8}, cos_cache);
-    test_case.add_input<float>(Shape{2, 8}, sin_cache);
-    test_case.add_expected_output<float>(Shape{1, 2, 32}, expected_output);
-    test_case.run_with_tolerance_as_fp(1e-3f);
+    for (int64_t capacity : {-1, 0, 8}) {
+        SCOPED_TRACE(::testing::Message() << "prefill cache capacity=" << capacity);
+        ov::frontend::FrontEnd::Ptr frontend;
+        auto inputs = load_model("com.microsoft/gqa_rotary.onnx", &frontend);
+        if (capacity >= 0) {
+            inputs->set_partial_shape(inputs->get_place_by_tensor_name("query"), {1, 2, 64});
+            for (const auto* name : {"past_key", "past_value"}) {
+                inputs->set_partial_shape(inputs->get_place_by_tensor_name(name), {1, 1, capacity, 16});
+            }
+        }
+        const auto rows = static_cast<size_t>(std::max<int64_t>(0, capacity));
+        past_key.assign(rows * 16, std::numeric_limits<float>::quiet_NaN());
+        past_value.assign(rows * 16, std::numeric_limits<float>::quiet_NaN());
+        auto test_case = ov::test::TestCase(frontend->convert(inputs), s_device);
+        test_case.add_input<float>(Shape{1, 2, 64}, query);
+        test_case.add_input<float>(Shape{1, 1, rows, 16}, past_key);
+        test_case.add_input<float>(Shape{1, 1, rows, 16}, past_value);
+        test_case.add_input<int>(Shape{1, 1}, seqlens_k);
+        test_case.add_input<int>(Shape{}, total_sequence_length);
+        test_case.add_input<float>(Shape{2, 8}, cos_cache);
+        test_case.add_input<float>(Shape{2, 8}, sin_cache);
+        test_case.add_expected_output<float>(Shape{1, 2, 32}, expected_output);
+        test_case.run_with_tolerance_as_fp(1e-3f);
+    }
 }
 
 OPENVINO_TEST(${BACKEND_NAME}, onnx_model_gqa_past_0_input_1_rotary_fp16) {
@@ -4876,6 +4891,37 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_gqa_static_rotary) {
     test_case.run_with_tolerance_as_fp(1e-4f);
 }
 
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_gqa_fp16_kv_quantization_preserves_float_scales) {
+    ov::frontend::FrontEnd::Ptr frontend;
+    auto inputs = load_model("com.microsoft/gqa_i8kv_per_tensor.onnx", &frontend);
+    inputs->set_element_type(inputs->get_place_by_tensor_name("query"), element::f16);
+    auto test = ov::test::TestCase(frontend->convert(inputs), s_device);
+
+    // Narrowing the reciprocals of 0.06957 and 0.06868 to f16 moves K and V onto opposite rounding ties.
+    std::vector<float16> qkv(32, 0);
+    std::fill(qkv.begin() + 16, qkv.begin() + 24, float16(0.1739501953125f));
+    std::fill(qkv.begin() + 24, qkv.end(), float16(0.2403564453125f));
+    qkv.back() = float16(0.343505859375f);
+    test.add_input<float16>({1, 1, 32}, qkv);
+    test.add_input<int8_t>({1, 1, 0, 8}, {});
+    test.add_input<int8_t>({1, 1, 0, 8}, {});
+    test.add_input<int32_t>({1, 1}, {0});
+    test.add_input<int32_t>({}, {1});
+
+    std::vector<int8_t> v_codes(8, 3);
+    v_codes.back() = 5;
+    std::vector<float16> output;
+    for (int h = 0; h < 2; ++h) {
+        for (auto v : v_codes) {
+            output.emplace_back(v * 0.06868f);
+        }
+    }
+    test.add_expected_output<float16>({1, 1, 16}, output);
+    test.add_expected_output<int8_t>({1, 1, 1, 8}, std::vector<int8_t>(8, 3));
+    test.add_expected_output<int8_t>({1, 1, 1, 8}, v_codes);
+    test.run(0);
+}
+
 OPENVINO_TEST(${BACKEND_NAME}, onnx_model_gqa_i8kv_per_channel) {
     const auto model = convert_model("com.microsoft/gqa_i8kv_per_channel.onnx");
 
@@ -5984,8 +6030,24 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_gqa_sliding_window) {
     test_case.run_with_tolerance_as_fp();
 }
 
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_gqa_empty_window_in_padded_prompt) {
+    auto model = convert_model("com.microsoft/gqa_sliding_window.onnx");
+    auto test = ov::test::TestCase(model, s_device);
+    std::vector<float> qkv(6 * 64, 0);
+    std::fill_n(qkv.begin() + 48, 16, 1.f);
+    test.add_input<float>({1, 6, 64}, qkv);
+    test.add_input<float>({1, 1, 0, 16}, {});
+    test.add_input<float>({1, 1, 0, 16}, {});
+    test.add_input<int32_t>({1, 1}, {0});
+    test.add_input<int32_t>({}, {6});
+    // The only valid key is row 0. A two-token window no longer overlaps it starting at query row 2.
+    std::vector<float> expected(6 * 32, 0);
+    std::fill_n(expected.begin(), 2 * 32, 1.f);
+    test.add_expected_output<float>({1, 6, 32}, expected);
+    test.run_with_tolerance_as_fp(1e-6f);
+}
+
 // A window >= the total KV length masks nothing extra, so the result must equal pure causal attention.
-// Guards against a window band that over-masks.
 OPENVINO_TEST(${BACKEND_NAME}, onnx_model_gqa_sliding_window_equals_causal_when_large) {
     const auto model = convert_model("com.microsoft/gqa_non_rotary_7_inputs.onnx");  // local_window_size = -1
 
@@ -6138,6 +6200,51 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_gqa_partial_rotary) {
     test_case.add_expected_output<float>(Shape{1, 1, 1, 32}, expected_present_key);
     test_case.add_expected_output<float>(Shape{1, 1, 1, 32}, expected_present_value);
     test_case.run_with_tolerance_as_fp();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_gqa_symbolic_rotary_width) {
+    for (bool interleaved : {false, true}) {
+        ov::frontend::FrontEnd::Ptr frontend;
+        auto inputs =
+            load_model(interleaved ? "com.microsoft/gqa_rotary_interleaved.onnx" : "com.microsoft/gqa_rotary.onnx",
+                       &frontend);
+        inputs->set_partial_shape(inputs->get_place_by_tensor_name("query"), {1, 1, -1});
+        for (const auto* name : {"past_key", "past_value"}) {
+            inputs->set_partial_shape(inputs->get_place_by_tensor_name(name), {1, 1, 0, -1});
+        }
+        for (const auto* name : {"cos_cache", "sin_cache"}) {
+            inputs->set_partial_shape(inputs->get_place_by_tensor_name(name), {1, -1});
+        }
+        const auto model = frontend->convert(inputs);
+        constexpr size_t head = 32;
+        for (size_t half : {8, 16}) {
+            SCOPED_TRACE(::testing::Message() << "interleaved=" << interleaved << " rotary width=" << 2 * half);
+            auto test = ov::test::TestCase(model, s_device);
+            std::vector<float> qkv(4 * head, 0);
+            std::vector<float> rotated(head);
+            for (size_t c = 0; c < head; ++c) {
+                qkv[2 * head + c] = rotated[c] = static_cast<float>(c + 1);
+            }
+            // cos=0 and sin=1 rotate each pair (a,b) to (-b,a), leaving the nonrotary tail unchanged.
+            for (size_t i = 0; i < half; ++i) {
+                const auto a = interleaved ? 2 * i : i;
+                const auto b = interleaved ? a + 1 : i + half;
+                rotated[a] = -qkv[2 * head + b];
+                rotated[b] = qkv[2 * head + a];
+            }
+            test.add_input<float>({1, 1, 4 * head}, qkv);
+            test.add_input<float>({1, 1, 0, head}, {});
+            test.add_input<float>({1, 1, 0, head}, {});
+            test.add_input<int32_t>({1, 1}, {0});
+            test.add_input<int32_t>({}, {1});
+            test.add_input<float>({1, half}, std::vector<float>(half, 0));
+            test.add_input<float>({1, half}, std::vector<float>(half, 1));
+            test.add_expected_output<float>({1, 1, 2 * head}, std::vector<float>(2 * head, 0));
+            test.add_expected_output<float>({1, 1, 1, head}, rotated);
+            test.add_expected_output<float>({1, 1, 1, head}, std::vector<float>(head, 0));
+            test.run(0);
+        }
+    }
 }
 
 // ONNX Runtime rejects local_window_size >= 1 together with causal=0 (gqa_attention_base.h:101); the FE
@@ -7252,6 +7359,41 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_gqa_softcap) {
     test_case.add_input<int>(Shape{}, {4});
     test_case.add_expected_output<float>(Shape{1, 4, 32}, expected_output);
     test_case.run_with_tolerance_as_fp();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_gqa_padded_local_window_with_qk_output) {
+    std::vector<float> qkv(4 * 64, 0);
+    std::fill_n(qkv.begin() + 48, 16, 2.f);
+    std::fill_n(qkv.begin() + 64 + 48, 16, 6.f);
+    for (size_t row : {2, 3})
+        std::fill_n(qkv.begin() + row * 64 + 32, 32, std::numeric_limits<float>::quiet_NaN());
+    // ORT CPU: both padded rows still see the two valid keys. The bias differs by row and head.
+    std::vector<float> expected;
+    for (float value : {2.f, 2.f, 4.2487063f, 2.729702f, 4.2487063f, 4.2487063f, 4.2487063f, 4.2487063f}) {
+        expected.insert(expected.end(), 16, value);
+    }
+    for (bool fixed_batch : {false, true}) {
+        SCOPED_TRACE(::testing::Message() << "fixed_batch=" << fixed_batch);
+        ov::frontend::FrontEnd::Ptr frontend;
+        auto inputs = load_model("com.microsoft/gqa_qk_output_before_softmax.onnx", &frontend);
+        if (fixed_batch)
+            inputs->set_partial_shape(inputs->get_place_by_tensor_name("query"), {1, 4, 64});
+        const auto model = frontend->convert(inputs);
+        const auto results = model->get_results();
+        model->remove_result(results[1]);
+        model->remove_result(results[2]);
+        auto test = ov::test::TestCase(model, s_device);
+        test.add_input<float>({1, 4, 64}, qkv);
+        test.add_input<float>({1, 1, 0, 16}, {});
+        test.add_input<float>({1, 1, 0, 16}, {});
+        test.add_input<int32_t>({1, 1}, {1});
+        test.add_input<int32_t>({}, {4});
+        test.add_expected_output<float>({1, 4, 32}, expected);
+        test.add_expected_output<float>({1, 2, 4, 4},
+                                        {-.75f, 0, 0, 0, .25f, .5f,   0, 0, -.5f, -.25f, 0, 0, .5f,   .75f, 0, 0,
+                                         -.25f, 0, 0, 0, .75f, -.75f, 0, 0, 0,    .25f,  0, 0, -.75f, -.5f, 0, 0});
+        test.run_with_tolerance_as_fp(1e-5f);
+    }
 }
 
 // qk_output = 1: scaled logits + attention_bias before softmax; causal and window (2) masked positions read 0.

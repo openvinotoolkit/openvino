@@ -14,6 +14,7 @@
 #include "program_node.h"
 #include "registry/implementation_manager.hpp"
 #include "scaled_dot_product_attention_inst.h"
+#include "sdpa_utils.hpp"
 
 using namespace cldnn;  // TODO: Remove once namespaces are aligned
 
@@ -56,6 +57,18 @@ struct SDPAOpt : public ImplementationManager {
             return one_of(dt, supported_precisions);
         };
         auto p = node.get_kernel_impl_params();
+        const auto& info = p->get_device_info();
+        if ((!info.supports_khr_subgroups && !info.supports_intel_subgroups) || !info.supports_intel_required_subgroup_size) {
+            return false;
+        }
+        if (!desc->output_transpose_order.empty()) {
+            const auto extended_out_order = extend_order_in_num_heads_dim(desc->output_transpose_order);
+            const bool is_identity = (extended_out_order == std::vector<int64_t>{0, 1, 2, 3});
+            const bool is_heads_seq_swap = (extended_out_order == std::vector<int64_t>{0, 2, 1, 3});
+            if (!is_identity && !is_heads_seq_swap) {
+                return false;
+            }
+        }
         const bool per_channel_kv = has_per_channel_compressed_kv(*p);
         // The GQA decomposition stores a 4-bit per-channel cache as u8 (two nibbles per byte).
         const auto is_supported_kv_precision = [&is_supported_precision, per_channel_kv](const ov::element::Type& dt) {
@@ -85,8 +98,8 @@ struct SDPAOpt : public ImplementationManager {
 
         if (desc->has_sink_input) {
             auto sink_layout = node.get_input_layout(ScaledDotProductAttentionInputIdx::SINK);
-            auto q_heads_num = q_layout.get_partial_shape()[1].get_length();
-            if (sink_layout.count() != static_cast<size_t>(q_heads_num)) {
+            auto q_heads_num = get_num_heads(q_layout, extend_order_in_num_heads_dim(desc->input_q_transpose_order));
+            if (!is_per_head_sink_layout(sink_layout, q_heads_num)) {
                 OPENVINO_THROW("Currently only supporting per-head sink.Sink_layout : ", sink_layout.to_short_string(), " heads_num  :", q_heads_num);
             }
         }
@@ -113,7 +126,6 @@ struct SDPAOpt : public ImplementationManager {
         // compressed test does not prove the ocl lane; check which kernel was dispatched. The bf16 zero-point layout the DPAS
         // kernels refuse, and an XMX device off the lane (xe_hp, unknown arch: no DPAS SDPA kernel), take the sdpa_opt stages'
         // planar zero-point path instead of SDPARef. Non-XMX devices get the interleaved layout (kv_cache_compression.cpp).
-        const auto& info = p->get_device_info();
         const bool xmx_off_lane = info.supports_immad && !cldnn::paged_attention::sdpa_ocl_selected(info);
         return !use_asymmetric_quantization || combine_scales_and_zp || xmx_off_lane || dpas_lane_op_supported(*p) || has_bf16_compressed_kv_zero_point(*p);
     }

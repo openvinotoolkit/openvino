@@ -44,6 +44,7 @@ set(CPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/transformations/optimize_sequence_transposes_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/permute_slice_n_interpolation.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/readvalue_subgraph.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/transformations/sdpa_valid_kv_lengths_fusion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/state_concat_sdpa.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/state_concat_sdpa_gqa.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/swap_convert_transpose.cpp
@@ -296,6 +297,7 @@ if(ENABLE_UNITY_BUILD)
         ${CMAKE_CURRENT_LIST_DIR}/transformations/optimize_sequence_transposes_test.cpp
         ${CMAKE_CURRENT_LIST_DIR}/transformations/permute_slice_n_interpolation.cpp
         ${CMAKE_CURRENT_LIST_DIR}/transformations/readvalue_subgraph.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/transformations/sdpa_valid_kv_lengths_fusion.cpp
         ${CMAKE_CURRENT_LIST_DIR}/transformations/state_concat_sdpa.cpp
         ${CMAKE_CURRENT_LIST_DIR}/transformations/state_concat_sdpa_gqa.cpp
         ${CMAKE_CURRENT_LIST_DIR}/transformations/swap_convert_transpose.cpp)

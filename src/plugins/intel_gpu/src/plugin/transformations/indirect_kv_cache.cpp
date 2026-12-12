@@ -161,12 +161,16 @@ IndirectSDPAOpt::IndirectSDPAOpt() {
 
     auto input_attn_mask = any_input();
     auto input_scale = any_input();
+    auto input_sink = any_input();
     auto sdpa_without_attn_mask_m = wrap_type<ov::intel_gpu::op::SDPA>({ any_input(), kv_cache_0, kv_cache_1 });
     auto sdpa_with_attn_mask_m = wrap_type<ov::intel_gpu::op::SDPA>({ any_input(), kv_cache_0, kv_cache_1, input_attn_mask });
     auto sdpa_with_attn_mask_and_scale_m =
         wrap_type<ov::intel_gpu::op::SDPA>({ any_input(), kv_cache_0, kv_cache_1, input_attn_mask, input_scale });
+    auto sdpa_with_attn_mask_scale_and_sink_m =
+        wrap_type<ov::intel_gpu::op::SDPA>({any_input(), kv_cache_0, kv_cache_1, input_attn_mask, input_scale, input_sink});
 
-    auto sdpa_m = std::make_shared<Or>(OutputVector{sdpa_without_attn_mask_m, sdpa_with_attn_mask_m, sdpa_with_attn_mask_and_scale_m});
+    auto sdpa_m = std::make_shared<Or>(
+        OutputVector{sdpa_without_attn_mask_m, sdpa_with_attn_mask_m, sdpa_with_attn_mask_and_scale_m, sdpa_with_attn_mask_scale_and_sink_m});
 
     ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](ov::pass::pattern::Matcher& m) {
         if (transformation_callback(m.get_match_root())) {
@@ -216,16 +220,23 @@ IndirectSDPAOpt::IndirectSDPAOpt() {
         } else if (pattern_map.find(sdpa_with_attn_mask_and_scale_m) != pattern_map.end()) {
             data_inputs.push_back(sdpa->get_input_source_output(3));
             data_inputs.push_back(sdpa->get_input_source_output(4));
+        } else if (pattern_map.find(sdpa_with_attn_mask_scale_and_sink_m) != pattern_map.end()) {
+            data_inputs.push_back(sdpa->get_input_source_output(3));
+            data_inputs.push_back(sdpa->get_input_source_output(4));
+            data_inputs.push_back(sdpa->get_input_source_output(5));
         }
 
         auto indirect_sdpa = std::make_shared<ov::intel_gpu::op::IndirectSDPA>(data_inputs,
-                                                                               indirect_kv_cache_0->output(1), // beam table
+                                                                               indirect_kv_cache_0->output(1),  // beam table
                                                                                is_causal,
                                                                                gather_axis_1,
                                                                                order_in0,
                                                                                order_in1,
                                                                                order_in2,
-                                                                               order_out);
+                                                                               order_out,
+                                                                               sdpa->get_output_type(),
+                                                                               sdpa->get_causal_mask_alignment(),
+                                                                               sdpa->get_sliding_window_size());
 
         OPENVINO_ASSERT(indirect_sdpa != nullptr);
 

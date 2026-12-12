@@ -25,9 +25,12 @@
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/result.hpp"
+#include "openvino/op/scaled_dot_product_attention.hpp"
 #include "openvino/op/slice.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/pass/manager.hpp"
+#include "transformations/convert_precision.hpp"
+#include "transformations/op_conversions/scaled_dot_product_attention_decomposition.hpp"
 
 namespace ov::test::intel_gpu {
 namespace {
@@ -65,6 +68,8 @@ struct GQAConfig {
     QKOutput qk_output = QKOutput::NONE;
     ov::PartialShape key_scale_shape{1};
     ov::PartialShape value_scale_shape{1};
+    ov::element::Type scale_type = ov::element::f32;
+    std::optional<float> const_scale_value = std::nullopt;
     // Right-padded query chunk (ONNX query_seqlens, input 16): when set, query/key/value get sequence_length
     // rows (S > 1) and a query_seqlens Parameter is wired in, exercising the StatelessKV cur_len path.
     bool query_seqlens = false;
@@ -126,12 +131,17 @@ std::shared_ptr<ov::Model> make_gqa_model(const GQAConfig& cfg) {
         parameters.push_back(head_sink);
     }
     if (cfg.kv_cache_bit_width) {
-        auto key_scale = std::make_shared<ov::op::v0::Parameter>(f32, cfg.key_scale_shape);
-        auto value_scale = std::make_shared<ov::op::v0::Parameter>(f32, cfg.value_scale_shape);
-        inputs[12] = key_scale;
-        inputs[13] = value_scale;
-        parameters.push_back(key_scale);
-        parameters.push_back(value_scale);
+        if (cfg.const_scale_value) {
+            inputs[12] = ov::op::v0::Constant::create(cfg.scale_type, cfg.key_scale_shape.to_shape(), {*cfg.const_scale_value});
+            inputs[13] = ov::op::v0::Constant::create(cfg.scale_type, cfg.value_scale_shape.to_shape(), {*cfg.const_scale_value});
+        } else {
+            auto key_scale = std::make_shared<ov::op::v0::Parameter>(cfg.scale_type, cfg.key_scale_shape);
+            auto value_scale = std::make_shared<ov::op::v0::Parameter>(cfg.scale_type, cfg.value_scale_shape);
+            inputs[12] = key_scale;
+            inputs[13] = value_scale;
+            parameters.push_back(key_scale);
+            parameters.push_back(value_scale);
+        }
     }
 
     auto gqa = std::make_shared<ov::op::internal::GroupQueryAttention>(inputs,
@@ -412,7 +422,7 @@ std::shared_ptr<ov::Model> expect_no_stateless_kv(const GQAConfig& cfg) {
             expect_sdpa_kv_not_broadcast(sdpa);
             const auto num_data_inputs = sdpa->get_input_size() - sdpa->get_compression_inputs_num();
             if (sdpa->get_causal()) {
-                EXPECT_EQ(num_data_inputs, 3u) << "causal SDPA must not carry an explicit mask";
+                EXPECT_EQ(num_data_inputs, cfg.scale == 0.0f ? 3u : 5u) << "causal SDPA must not carry an explicit mask";
             } else {
                 EXPECT_GT(num_data_inputs, 3u) << "non-causal SDPA must carry an explicit mask";
                 if (sdpa_kv_dynamic) {
@@ -544,11 +554,12 @@ TEST(GQADecompositionTest, static_indirect_present_skips_stateless_kv) {
     expect_no_stateless_kv(cfg);
 }
 
-// An explicit scale disables mask elision, so SDPA keeps the causal mask; present_key_slice avoids StatelessKV.
+// A sink with an explicit scale still keeps the explicit causal mask, whose shape follows the dynamic K/V length.
 TEST(GQADecompositionTest, explicit_scale_mask_has_dynamic_shapes) {
     GQAConfig cfg;
     cfg.present_key_slice = true;
     cfg.scale = 0.125f;
+    cfg.smooth_softmax = true;
 
     expect_no_stateless_kv(cfg);
 }
@@ -573,6 +584,21 @@ TEST(GQADecompositionTest, transpose_v_fused) {
     cfg.transpose_v = true;
 
     expect_stateless_kv_cache_connections(cfg);
+}
+
+TEST(GQADecompositionTest, multi_token_sdpa_reads_valid_stateless_views_without_copy) {
+    for (int64_t seq : {-1, 4}) {
+        GQAConfig cfg;
+        cfg.sequence_length = seq;
+        cfg.transpose_v = true;
+        const auto sdpa = decompose_and_get_sdpa(cfg);
+        ASSERT_NE(sdpa, nullptr);
+        for (auto i : {1, 2}) {
+            const auto view = sdpa->input_value(i);
+            EXPECT_TRUE(ov::is_type<ov::intel_gpu::op::StatelessKV>(view.get_node()));
+            EXPECT_EQ(view.get_index(), 1u);
+        }
+    }
 }
 
 TEST(GQADecompositionTest, transpose_v_fused_without_immad) {
@@ -631,6 +657,7 @@ TEST(GQADecompositionTest, int4_per_channel_kv_keeps_compression_on_common_cache
     cfg.out_quant = QuantType::PER_CHANNEL;
     cfg.key_scale_shape = ov::PartialShape{kv_num_heads * head_size};
     cfg.value_scale_shape = ov::PartialShape{kv_num_heads * head_size};
+    cfg.scale_type = ov::element::f16;
     cfg.transpose_v = true;
     cfg.present_key_slice = true;
 
@@ -652,6 +679,7 @@ TEST(GQADecompositionTest, int8_per_channel_kv_fuses_transpose_v_and_keeps_compr
     cfg.out_quant = QuantType::PER_CHANNEL;
     cfg.key_scale_shape = ov::PartialShape{kv_num_heads * head_size};
     cfg.value_scale_shape = ov::PartialShape{kv_num_heads * head_size};
+    cfg.scale_type = ov::element::f16;
     cfg.transpose_v = true;
 
     const auto model = decompose_gqa_model(cfg);
@@ -720,6 +748,61 @@ TEST(GQADecompositionTest, causal_uses_lower_right_without_mask) {
     EXPECT_EQ(sdpa->get_causal_mask_alignment(), ov::intel_gpu::op::SDPA::CausalMaskAlignment::LOWER_RIGHT);
 }
 
+TEST(GQADecompositionTest, f16_sliding_window_keeps_native_gpu_sdpa) {
+    for (const bool half_model : {false, true}) {
+        for (const int64_t seq_len : {int64_t{4}, int64_t{-1}}) {
+            GQAConfig cfg;
+            cfg.sequence_length = seq_len;
+            cfg.local_window_size = 2;
+            auto model = make_gqa_model(cfg);
+            if (half_model) {
+                for (const auto& p : model->get_parameters()) {
+                    if (p->get_element_type() == ov::element::f32) {
+                        p->set_element_type(ov::element::f16);
+                    }
+                }
+                model->validate_nodes_and_infer_types();
+            }
+            ov::pass::Manager manager;
+            manager.register_pass<ov::pass::ConvertPrecision>(ov::element::f32, ov::element::f16);
+            manager.register_pass<ov::intel_gpu::GroupQueryAttentionDecomposition>(true);
+            manager.run_passes(model);
+            const auto sdpa = get_decomposed_sdpa(model);
+            ASSERT_NE(sdpa, nullptr);
+            EXPECT_EQ(sdpa->get_input_element_type(0), ov::element::f16);
+            EXPECT_TRUE(sdpa->get_causal()) << "half_model=" << half_model << ", seq_len=" << seq_len;
+            EXPECT_EQ(sdpa->get_causal_mask_alignment(), ov::intel_gpu::op::SDPA::CausalMaskAlignment::LOWER_RIGHT);
+            EXPECT_EQ(sdpa->get_input_size(), 3u) << "half_model=" << half_model << ", seq_len=" << seq_len;
+            EXPECT_EQ(sdpa->get_sliding_window_size(), 2) << "half_model=" << half_model << ", seq_len=" << seq_len;
+        }
+    }
+
+    // Features that genuinely require an explicit mask (external bias, sink) still emit one on f16 sliding-window models.
+    for (const bool use_bias : {true, false}) {
+        GQAConfig cfg;
+        cfg.sequence_length = -1;
+        cfg.local_window_size = 2;
+        cfg.attention_bias = use_bias;
+        cfg.smooth_softmax = !use_bias;
+        auto model = make_gqa_model(cfg);
+        for (const auto& p : model->get_parameters()) {
+            if (p->get_element_type() == ov::element::f32) {
+                p->set_element_type(ov::element::f16);
+            }
+        }
+        model->validate_nodes_and_infer_types();
+        ov::pass::Manager manager;
+        manager.register_pass<ov::intel_gpu::GroupQueryAttentionDecomposition>(true);
+        manager.run_passes(model);
+        const auto sdpa = get_decomposed_sdpa(model);
+        ASSERT_NE(sdpa, nullptr);
+        EXPECT_FALSE(sdpa->get_causal());
+        EXPECT_EQ(sdpa->get_sliding_window_size(), 0);
+        ASSERT_GE(sdpa->get_input_size(), 4u);
+        EXPECT_TRUE(slot_holds_a_mask(sdpa->input_value(3)));
+    }
+}
+
 TEST(GQADecompositionTest, per_tensor_kv_uses_decompressed_sdpa) {
     GQAConfig cfg;
     cfg.kv_cache_bit_width = 8;
@@ -742,6 +825,7 @@ TEST(GQADecompositionTest, per_channel_kv_uses_compressed_sdpa) {
     cfg.out_quant = QuantType::PER_CHANNEL;
     cfg.key_scale_shape = ov::PartialShape{kv_num_heads * head_size};
     cfg.value_scale_shape = ov::PartialShape{kv_num_heads * head_size};
+    cfg.scale_type = ov::element::f16;
 
     const auto sdpa = decompose_and_get_sdpa(cfg);
 
@@ -787,6 +871,7 @@ TEST(GQADecompositionTest, compressed_kv_preserves_optional_inputs) {
     cfg.out_quant = QuantType::PER_CHANNEL;
     cfg.key_scale_shape = ov::PartialShape{kv_num_heads * head_size};
     cfg.value_scale_shape = ov::PartialShape{kv_num_heads * head_size};
+    cfg.scale_type = ov::element::f16;
     cfg.scale = 0.125f;
     cfg.attention_bias = true;
     cfg.head_sink = true;
@@ -810,6 +895,7 @@ TEST(GQADecompositionTest, int4_i8_cache_uses_u4_zp8) {
     cfg.out_quant = QuantType::PER_CHANNEL;
     cfg.key_scale_shape = ov::PartialShape{kv_num_heads * head_size};
     cfg.value_scale_shape = ov::PartialShape{kv_num_heads * head_size};
+    cfg.scale_type = ov::element::f16;
 
     const auto sdpa = decompose_and_get_sdpa(cfg);
 
@@ -831,6 +917,7 @@ TEST(GQADecompositionTest, int4_u8_cache_uses_u4_zp8) {
     cfg.out_quant = QuantType::PER_CHANNEL;
     cfg.key_scale_shape = ov::PartialShape{kv_num_heads * head_size};
     cfg.value_scale_shape = ov::PartialShape{kv_num_heads * head_size};
+    cfg.scale_type = ov::element::f16;
     cfg.cache_type = ov::element::u8;
 
     const auto sdpa = decompose_and_get_sdpa(cfg);
@@ -952,6 +1039,226 @@ TEST(GQADecompositionTest, local_window_with_sink_keeps_mask) {
     const bool has_real_mask = sdpa->get_input_size() > 3 && slot_holds_a_mask(sdpa->input_value(3));
     EXPECT_TRUE(has_real_mask) << "windowed + sink layer ended up with no attention mask at all";
     EXPECT_EQ(sdpa->get_input_size(), 6u);
+}
+
+TEST(GQADecompositionTest, disabled_sdpa_optimization_broadcasts_kv_keeps_mask_and_decomposes) {
+    const auto f32 = ov::element::f32;
+    constexpr int64_t gqa_heads = 4;
+    constexpr int64_t gqa_kv_heads = 2;
+    constexpr int64_t gqa_head_size = 16;
+
+    auto query = std::make_shared<ov::op::v0::Parameter>(f32, ov::PartialShape{1, gqa_heads, -1, gqa_head_size});
+    auto key = std::make_shared<ov::op::v0::Parameter>(f32, ov::PartialShape{1, gqa_kv_heads, -1, gqa_head_size});
+    auto value = std::make_shared<ov::op::v0::Parameter>(f32, ov::PartialShape{1, gqa_kv_heads, -1, gqa_head_size});
+    auto past_key = std::make_shared<ov::op::v0::Parameter>(ov::element::i8, ov::PartialShape{1, gqa_kv_heads, -1, gqa_head_size});
+    auto past_value = std::make_shared<ov::op::v0::Parameter>(ov::element::i8, ov::PartialShape{1, gqa_kv_heads, gqa_head_size, -1});
+    const auto transpose_order = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{4}, {0, 1, 3, 2});
+    auto past_value_t = std::make_shared<ov::op::v1::Transpose>(past_value, transpose_order);
+    auto seqlens_k = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::PartialShape{1});
+    auto total_sequence_length = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::PartialShape{});
+    auto key_scale = std::make_shared<ov::op::v0::Parameter>(f32, ov::PartialShape{gqa_kv_heads * gqa_head_size});
+    auto value_scale = std::make_shared<ov::op::v0::Parameter>(f32, ov::PartialShape{gqa_kv_heads * gqa_head_size});
+
+    ov::OutputVector inputs(16);
+    inputs[0] = query;
+    inputs[1] = key;
+    inputs[2] = value;
+    inputs[3] = past_key;
+    inputs[4] = past_value_t;
+    inputs[5] = seqlens_k;
+    inputs[6] = total_sequence_length;
+    for (size_t i = 7; i <= 15; ++i) {
+        inputs[i] = ov::op::v0::Constant::create(f32, ov::Shape{0}, {});
+    }
+    inputs[12] = key_scale;
+    inputs[13] = value_scale;
+
+    auto gqa = std::make_shared<ov::op::internal::GroupQueryAttention>(inputs,
+                                                                       gqa_heads,
+                                                                       gqa_kv_heads,
+                                                                       0.0f,
+                                                                       false,
+                                                                       false,
+                                                                       8,
+                                                                       QuantType::PER_CHANNEL,
+                                                                       QuantType::PER_CHANNEL,
+                                                                       64,
+                                                                       false,
+                                                                       false,
+                                                                       true,
+                                                                       0.0f,
+                                                                       1e-6f,
+                                                                       QKOutput::NONE);
+
+    ov::ResultVector results;
+    results.push_back(std::make_shared<ov::op::v0::Result>(gqa->output(0)));
+    results.push_back(std::make_shared<ov::op::v0::Result>(gqa->output(1)));
+    results.push_back(std::make_shared<ov::op::v0::Result>(std::make_shared<ov::op::v1::Transpose>(gqa->output(2), transpose_order)));
+    auto model =
+        std::make_shared<ov::Model>(results,
+                                    ov::ParameterVector{query, key, value, past_key, past_value, seqlens_k, total_sequence_length, key_scale, value_scale});
+
+    {
+        ov::pass::Manager manager;
+        manager.register_pass<ov::intel_gpu::GroupQueryAttentionDecomposition>(true, /*enable_sdpa_optimization=*/false);
+        manager.run_passes(model);
+    }
+
+    std::shared_ptr<ov::op::v13::ScaledDotProductAttention> common_sdpa;
+    for (const auto& node : model->get_ordered_ops()) {
+        EXPECT_FALSE(ov::is_type<ov::op::internal::GroupQueryAttention>(node));
+        EXPECT_FALSE(ov::is_type<ov::intel_gpu::op::SDPA>(node));
+        if (auto sdpa = ov::as_type_ptr<ov::op::v13::ScaledDotProductAttention>(node)) {
+            common_sdpa = sdpa;
+        }
+    }
+    ASSERT_NE(common_sdpa, nullptr);
+    EXPECT_FALSE(common_sdpa->get_causal());
+    ASSERT_GE(common_sdpa->get_input_size(), 4u);
+    EXPECT_TRUE(slot_holds_a_mask(common_sdpa->input_value(3)));
+    EXPECT_EQ(common_sdpa->input_value(1).get_partial_shape()[1], ov::Dimension(gqa_heads));
+    EXPECT_EQ(common_sdpa->input_value(2).get_partial_shape()[1], ov::Dimension(gqa_heads));
+    EXPECT_EQ(common_sdpa->input_value(2).get_partial_shape()[3], ov::Dimension(gqa_head_size));
+
+    {
+        ov::pass::Manager manager;
+        manager.register_pass<ov::pass::ScaledDotProductAttentionDecomposition>();
+        manager.run_passes(model);
+    }
+    for (const auto& node : model->get_ordered_ops()) {
+        EXPECT_FALSE(ov::is_type<ov::op::v13::ScaledDotProductAttention>(node));
+        EXPECT_FALSE(ov::is_type<ov::intel_gpu::op::SDPA>(node));
+    }
+}
+
+TEST(GQADecompositionTest, explicit_scale_causal_uses_lower_right_with_zero_mask_placeholder) {
+    for (const int64_t window : {int64_t{-1}, int64_t{64}}) {
+        GQAConfig cfg;
+        cfg.causal = true;
+        cfg.scale = 0.125f;
+        cfg.local_window_size = window;
+
+        const auto sdpa = decompose_and_get_sdpa(cfg);
+        ASSERT_NE(sdpa, nullptr);
+        EXPECT_TRUE(sdpa->get_causal());
+        EXPECT_EQ(sdpa->get_causal_mask_alignment(), ov::intel_gpu::op::SDPA::CausalMaskAlignment::LOWER_RIGHT);
+        EXPECT_EQ(sdpa->get_sliding_window_size(), window > 0 ? window : 0);
+        ASSERT_EQ(sdpa->get_input_size(), 5u);
+
+        const auto mask_placeholder = ov::as_type_ptr<ov::op::v0::Constant>(sdpa->input_value(3).get_node_shared_ptr());
+        ASSERT_NE(mask_placeholder, nullptr);
+        EXPECT_EQ(mask_placeholder->get_shape(), ov::Shape{});
+        EXPECT_THAT(mask_placeholder->cast_vector<float>(), ::testing::ElementsAre(0.0f));
+
+        const auto scale_node = ov::as_type_ptr<ov::op::v0::Constant>(sdpa->input_value(4).get_node_shared_ptr());
+        ASSERT_NE(scale_node, nullptr);
+        EXPECT_EQ(scale_node->get_shape(), ov::Shape{});
+        EXPECT_THAT(scale_node->cast_vector<float>(), ::testing::ElementsAre(0.125f));
+    }
+}
+
+TEST(GQADecompositionTest, runtime_f32_kv_scale_keeps_compressed_sdpa) {
+    for (const int64_t bits : {4, 8}) {
+        GQAConfig cfg;
+        cfg.kv_cache_bit_width = bits;
+        cfg.kv_quant = QuantType::PER_CHANNEL;
+        cfg.out_quant = QuantType::PER_CHANNEL;
+        cfg.key_scale_shape = ov::PartialShape{kv_num_heads * head_size};
+        cfg.value_scale_shape = ov::PartialShape{kv_num_heads * head_size};
+        cfg.scale_type = ov::element::f32;
+
+        const auto sdpa = decompose_and_get_sdpa(cfg);
+        ASSERT_NE(sdpa, nullptr);
+        ASSERT_TRUE(sdpa->get_kv_compressed()) << "bits=" << bits;
+        EXPECT_EQ(sdpa->get_quantization_attrs().scale_dt, ov::element::f32);
+        EXPECT_EQ(sdpa->get_quantization_attrs().quantization_dt, bits == 4 ? ov::element::u4 : ov::element::i8);
+        const size_t expected_inputs = bits == 4 ? 7u : 5u;
+        ASSERT_EQ(sdpa->get_input_size(), expected_inputs);
+        EXPECT_EQ(sdpa->input_value(1).get_element_type(), ov::element::i8);
+        EXPECT_EQ(sdpa->input_value(2).get_element_type(), ov::element::i8);
+        EXPECT_EQ(sdpa->input_value(3).get_element_type(), ov::element::f32);
+        EXPECT_EQ(sdpa->input_value(4).get_element_type(), ov::element::f32);
+        if (bits == 4) {
+            expect_fixed_int4_zero_point(sdpa->input_value(5));
+            expect_fixed_int4_zero_point(sdpa->input_value(6));
+        }
+    }
+}
+
+TEST(GQADecompositionTest, ordinary_nonexact_f32_constant_kv_scale_keeps_compressed_sdpa) {
+    for (const int64_t bits : {4, 8}) {
+        for (const float scale_val : {0.5f, 0.06868f}) {
+            GQAConfig cfg;
+            cfg.kv_cache_bit_width = bits;
+            cfg.kv_quant = QuantType::PER_CHANNEL;
+            cfg.out_quant = QuantType::PER_CHANNEL;
+            cfg.key_scale_shape = ov::PartialShape{kv_num_heads * head_size};
+            cfg.value_scale_shape = ov::PartialShape{kv_num_heads * head_size};
+            cfg.scale_type = ov::element::f32;
+            cfg.const_scale_value = scale_val;
+
+            const auto model = decompose_gqa_model(cfg);
+            const auto sdpa = get_decomposed_sdpa(model);
+            ASSERT_NE(sdpa, nullptr);
+            ASSERT_TRUE(sdpa->get_kv_compressed()) << "bits=" << bits << ", scale_val=" << scale_val;
+            EXPECT_EQ(sdpa->get_quantization_attrs().scale_dt, ov::element::f32);
+            EXPECT_EQ(sdpa->input_value(1).get_element_type(), ov::element::i8);
+            EXPECT_EQ(sdpa->input_value(2).get_element_type(), ov::element::i8);
+            EXPECT_EQ(sdpa->input_value(3).get_element_type(), ov::element::f32);
+            EXPECT_EQ(sdpa->input_value(4).get_element_type(), ov::element::f32);
+
+            bool found_exact_f32_scale = false;
+            for (const auto& node : model->get_ordered_ops()) {
+                if (const auto c = ov::as_type_ptr<ov::op::v0::Constant>(node)) {
+                    if (c->get_element_type() == ov::element::f32 && ov::shape_size(c->get_shape()) == kv_num_heads * head_size) {
+                        const auto vals = c->cast_vector<float>();
+                        if (!vals.empty() && vals[0] == scale_val) {
+                            found_exact_f32_scale = true;
+                        }
+                    }
+                }
+            }
+            EXPECT_TRUE(found_exact_f32_scale) << "exact f32 scale " << scale_val << " must not be narrowed to f16";
+        }
+    }
+}
+
+TEST(GQADecompositionTest, compressed_kv_explicit_scale_causal_preserves_f32_scales_and_placeholder) {
+    for (const int64_t bits : {4, 8}) {
+        GQAConfig cfg;
+        cfg.causal = true;
+        cfg.scale = 0.125f;
+        cfg.local_window_size = 64;
+        cfg.kv_cache_bit_width = bits;
+        cfg.kv_quant = QuantType::PER_CHANNEL;
+        cfg.out_quant = QuantType::PER_CHANNEL;
+        cfg.key_scale_shape = ov::PartialShape{kv_num_heads * head_size};
+        cfg.value_scale_shape = ov::PartialShape{kv_num_heads * head_size};
+        cfg.scale_type = ov::element::f32;
+        cfg.const_scale_value = 0.06868f;
+
+        const auto sdpa = decompose_and_get_sdpa(cfg);
+        ASSERT_NE(sdpa, nullptr);
+        ASSERT_TRUE(sdpa->get_kv_compressed());
+        EXPECT_TRUE(sdpa->get_causal());
+        EXPECT_EQ(sdpa->get_causal_mask_alignment(), ov::intel_gpu::op::SDPA::CausalMaskAlignment::LOWER_RIGHT);
+        EXPECT_EQ(sdpa->get_sliding_window_size(), 64);
+        EXPECT_EQ(sdpa->get_quantization_attrs().scale_dt, ov::element::f32);
+        ASSERT_EQ(sdpa->get_input_size(), bits == 4 ? 9u : 7u);
+
+        const auto mask_placeholder = ov::as_type_ptr<ov::op::v0::Constant>(sdpa->input_value(3).get_node_shared_ptr());
+        ASSERT_NE(mask_placeholder, nullptr);
+        EXPECT_THAT(mask_placeholder->cast_vector<float>(), ::testing::ElementsAre(0.0f));
+        const auto scale_node = ov::as_type_ptr<ov::op::v0::Constant>(sdpa->input_value(4).get_node_shared_ptr());
+        ASSERT_NE(scale_node, nullptr);
+        EXPECT_THAT(scale_node->cast_vector<float>(), ::testing::ElementsAre(0.125f));
+        EXPECT_EQ(sdpa->input_value(5).get_element_type(), ov::element::f32);
+        EXPECT_EQ(sdpa->input_value(6).get_element_type(), ov::element::f32);
+        if (bits == 4) {
+            expect_fixed_int4_zero_point(sdpa->input_value(7));
+            expect_fixed_int4_zero_point(sdpa->input_value(8));
+        }
+    }
 }
 
 }  // namespace
