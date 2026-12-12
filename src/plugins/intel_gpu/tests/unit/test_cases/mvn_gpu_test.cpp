@@ -1706,3 +1706,88 @@ TEST(mvn_gpu_test, crop_then_mvn_last_axis_contiguous_input) {
         ASSERT_NEAR(out_ptr[i], reference[i], tolerance) << " mismatch at index " << i;
     }
 }
+
+// 5D within-channel MVN with a forced kernel: plain bfzyx data is reordered to the tested layout,
+// normalized over (z, y, x) and reordered back, then compared with a double-precision reference.
+struct mvn_5d_forced_params {
+    cldnn::data_types dt;
+    cldnn::format fmt;
+    std::string kernel;
+    ov::Shape shape;  // b, f, z, y, x
+    bool normalize_variance;
+    bool eps_inside_sqrt;
+    float offset;  // added to all inputs; large values stress single-pass variance stability
+};
+
+class mvn_5d_forced_kernel_test : public ::testing::TestWithParam<mvn_5d_forced_params> {};
+
+TEST_P(mvn_5d_forced_kernel_test, run) {
+    using namespace cldnn;
+    const auto p = GetParam();
+    auto& engine = get_test_engine();
+
+    const size_t B = p.shape[0], F = p.shape[1], S = p.shape[2] * p.shape[3] * p.shape[4];
+    const float eps = 1e-5f;
+
+    std::vector<float> src(B * F * S);
+    tests::random_generator rg(GET_SUITE_NAME);
+    auto noise = rg.generate_random_1d<float>(src.size(), -2.f, 2.f);
+    for (size_t i = 0; i < src.size(); ++i) {
+        const size_t f = (i / S) % F;
+        src[i] = p.offset + 0.25f * static_cast<float>(f) + noise[i];
+    }
+
+    const layout in_l{ov::PartialShape(p.shape), p.dt, format::bfzyx};
+    auto input = engine.allocate_memory(in_l);
+    if (p.dt == data_types::f16) {
+        std::vector<ov::float16> h(src.begin(), src.end());
+        set_values(input, h);
+        for (size_t i = 0; i < src.size(); ++i)
+            src[i] = static_cast<float>(h[i]);
+    } else {
+        set_values(input, src);
+    }
+
+    topology topo;
+    topo.add(input_layout("input", in_l));
+    topo.add(reorder("to_fmt", input_info("input"), p.fmt, p.dt));
+    topo.add(mvn("mvn", input_info("to_fmt"), p.normalize_variance, eps, p.eps_inside_sqrt, {2, 3, 4}));
+    topo.add(reorder("out", input_info("mvn"), format::bfzyx, data_types::f32));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::force_implementations(
+        ov::intel_gpu::ImplForcingMap{{"mvn", {p.fmt, p.kernel, impl_types::ocl}}}));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    network net(engine, topo, config);
+    net.set_input_data("input", input);
+    ASSERT_EQ(net.get_primitive("mvn")->get_impl()->get_kernel_name().find(p.kernel), 0u);
+
+    auto output = net.execute().at("out").get_memory();
+    mem_lock<float> out(output, get_test_stream());
+
+    const float tol = p.dt == data_types::f16 ? 2e-2f : 1e-3f;
+    for (size_t g = 0; g < B * F; ++g) {
+        double mean = 0.0, var = 0.0;
+        for (size_t s = 0; s < S; ++s)
+            mean += src[g * S + s];
+        mean /= S;
+        for (size_t s = 0; s < S; ++s)
+            var += (src[g * S + s] - mean) * (src[g * S + s] - mean);
+        var /= S;
+        const double scale = !p.normalize_variance ? 1.0
+                             : p.eps_inside_sqrt   ? 1.0 / std::sqrt(var + eps)
+                                                   : 1.0 / (std::sqrt(var) + eps);
+        for (size_t s = 0; s < S; ++s) {
+            const double ref = (src[g * S + s] - mean) * scale;
+            ASSERT_NEAR(out[g * S + s], ref, tol + tol * std::fabs(ref)) << "group " << g << " s " << s;
+        }
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(mvn_5d_forced_kernel, mvn_5d_forced_kernel_test,
+    ::testing::Values(
+        // channels-last kernel, odd spatial sizes and batch > 1
+        mvn_5d_forced_params{cldnn::data_types::f16, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {1, 8, 9, 10, 11}, true, true, 0.f},
+        mvn_5d_forced_params{cldnn::data_types::f16, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {2, 3, 4, 5, 7}, true, false, 0.f},
+        mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {1, 32, 6, 5, 4}, false, true, 0.f},
+        mvn_5d_forced_params{cldnn::data_types::f32, cldnn::format::bzyxf, "mvn_gpu_bzyxf", {1, 8, 16, 16, 16}, true, true, 1000.f}));

@@ -32,6 +32,24 @@ TEST_P(Mvn6LayerGPUTest, Inference) {
     run();
 }
 
+// Large spatial reductions: a stepwise f16 reference drifts by several ulps, so compare against an f32 reference
+// with a tolerance covering the f16 output rounding (the GPU accumulates in f32).
+class Mvn6LayerGPUInstanceNormTest : public Mvn6LayerGPUTest {
+protected:
+    void SetUp() override {
+        Mvn6LayerGPUTest::SetUp();
+        const auto& model_type = std::get<1>(this->GetParam());
+        if (model_type == ov::element::f16) {
+            abs_threshold = 5e-3;
+            convert_precisions = {{ov::element::f16, ov::element::f32}};
+        }
+    }
+};
+
+TEST_P(Mvn6LayerGPUInstanceNormTest, Inference) {
+    run();
+}
+
 const std::vector<ov::AxisSet> emptyReductionAxes = {{}};
 
 const std::vector<std::vector<ov::Shape>> inputShapes = {
@@ -192,6 +210,24 @@ INSTANTIATE_TEST_SUITE_P(smoke_Decomposition_6D, Mvn6LayerGPUTest,
                             ::testing::ValuesIn(dataPrecisions),
                             ::testing::ValuesIn(idxPrecisions),
                             ::testing::ValuesIn(std::vector<std::vector<int>>{{0, 1, 5}, {0, 1, 2, 3}, {0, 1, 2}, {0, 3}, {0}, {3}}),
+                            ::testing::ValuesIn(normalizeVariance),
+                            ::testing::ValuesIn(epsilonF),
+                            ::testing::ValuesIn(epsMode),
+                            ::testing::Values(ov::test::utils::DEVICE_GPU)),
+                        Mvn6LayerTest::getTestCaseName);
+
+// 3D instance norm (within channels over z, y, x): narrow channel counts at volume resolution,
+// large enough to take the multi-stage fsv16 path and the channels-last kernel.
+INSTANTIATE_TEST_SUITE_P(smoke_MVN_5D_InstanceNorm, Mvn6LayerGPUInstanceNormTest,
+                        ::testing::Combine(
+                            ::testing::ValuesIn(ov::test::static_shapes_to_test_representation(
+                                std::vector<std::vector<ov::Shape>>{{{1, 8, 16, 20, 14}},
+                                                                    {{1, 16, 32, 32, 20}},
+                                                                    {{1, 24, 32, 32, 20}},
+                                                                    {{2, 3, 7, 9, 11}}})),
+                            ::testing::Values(ov::element::f32, ov::element::f16),
+                            ::testing::Values(ov::element::i32),
+                            ::testing::Values(std::vector<int>{2, 3, 4}),
                             ::testing::ValuesIn(normalizeVariance),
                             ::testing::ValuesIn(epsilonF),
                             ::testing::ValuesIn(epsMode),
