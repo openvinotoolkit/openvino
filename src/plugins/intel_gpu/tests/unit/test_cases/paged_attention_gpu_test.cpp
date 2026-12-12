@@ -77,6 +77,35 @@ INSTANTIATE_TEST_SUITE_P(
         paged_attention_test_params{{{25, 48}}, 32, 2, 128, 128, 16, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_CHANNEL, DYNAMIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false, {}, {}, ov::element::u4},
         paged_attention_test_params{{{25, 128}}, 32, 2, 128, 128, 16, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_CHANNEL, DYNAMIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false, {}, {}, ov::element::u4}));
 
+class paged_attention_by_channel_f32_qkv_test : public PagedAttentionTest<paged_attention_test_params> {};
+
+TEST_P(paged_attention_by_channel_f32_qkv_test, uses_paged_attention_opt_and_matches_reference) {
+    auto p = GetParam();
+    ASSERT_TRUE(this->pam.has_value());
+
+    auto result = run_gpu_inference(*this->pam, p);
+    auto pa_inst = result.network->get_primitive("paged_attention");
+    ASSERT_NE(pa_inst, nullptr);
+    ASSERT_NE(pa_inst->get_impl(), nullptr);
+    const auto entries = pa_inst->get_impl()->get_kernels_dump_info(*pa_inst->get_impl_params()).get_entries();
+    ASSERT_EQ(entries.find("sdpa_ocl"), std::string::npos) << "FP32 Q/K/V must not use sdpa_ocl: " << entries;
+    const auto expected_kernel = p.subsequences[0].past_len == 0 ? "sdpa_opt__multi_tokens" : "paged_attention_opt__multi_tokens";
+    ASSERT_NE(entries.find(expected_kernel), std::string::npos)
+        << "expected " << expected_kernel << " kernel: " << entries;
+
+    const auto reference = PagedAttentionReference(*this->pam).get_reference(result.key_cache_mem);
+    compare(result.outputs.at("output_data").get_memory(), nullptr, nullptr, reference);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    regression_paged_attention_by_channel_f32_qkv,
+    paged_attention_by_channel_f32_qkv_test,
+    ::testing::Values(
+        paged_attention_test_params{{{25, 34}}, 2, 2, 128, 128, 16, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_CHANNEL, DYNAMIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false, {}, {}, ov::element::u4, ov::element::f32},
+        paged_attention_test_params{{{32, 0}}, 2, 2, 128, 128, 16, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_CHANNEL, DYNAMIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false, {}, {}, ov::element::u4, ov::element::f32},
+        paged_attention_test_params{{{25, 34}}, 2, 2, 128, 128, 16, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_CHANNEL, DYNAMIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false, {}, {}, ov::element::i8, ov::element::f32},
+        paged_attention_test_params{{{32, 0}}, 2, 2, 128, 128, 16, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_CHANNEL, DYNAMIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false, {}, {}, ov::element::i8, ov::element::f32}));
+
 
 class paged_attention_h256_mixed_qtile64_test : public PagedAttentionTest<paged_attention_test_params> {};
 

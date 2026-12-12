@@ -1063,6 +1063,26 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
     if (infer_precision != ov::element::dynamic && !fp_precision_supported(infer_precision)) {
         infer_precision = fallback_precision;
     }
+    if (infer_precision == ov::element::dynamic) {
+        ov::element::Type paged_attention_precision = ov::element::dynamic;
+        for (const auto& op : func->get_ordered_ops()) {
+            if (!ov::is_type<ov::op::PagedAttentionExtension>(op)) {
+                continue;
+            }
+            const auto key_precision = op->get_input_element_type(1);
+            OPENVINO_ASSERT(key_precision != ov::element::dynamic,
+                            "[GPU] Cannot determine the precision of Paged Attention KV-cache scale and zero-point metadata.");
+            if (paged_attention_precision == ov::element::dynamic) {
+                paged_attention_precision = key_precision;
+            } else {
+                OPENVINO_ASSERT(paged_attention_precision == key_precision,
+                                "[GPU] Paged Attention operations must use a common KV precision when inference precision is dynamic.");
+            }
+        }
+        if (paged_attention_precision != ov::element::dynamic) {
+            infer_precision = paged_attention_precision;
+        }
+    }
     const bool cm_jit_supported = (device_info.arch == cldnn::gpu_arch::xe2 || device_info.arch == cldnn::gpu_arch::xe3) &&
                                   check_cm_jit_support(m_context->get_engine(), config);
     {

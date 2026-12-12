@@ -418,7 +418,7 @@ struct PagedAttentionManager {
             OPENVINO_ASSERT(!is_int4_kv_cache() || key_cache_quant_mode == ov::internal::CacheQuantMode::BY_CHANNEL,
                             "a 4-bit K cache is BY_CHANNEL only");
             key_cache_dt = is_int4_kv_cache() ? cldnn::data_types::u8 : cldnn::data_types::i8;
-            const int scale_zp_bytes = 4;  // 2 fp16 values (scale + zp) = 4 bytes
+            const int scale_zp_bytes = 2 * static_cast<int>(qkv_precision.size());
             if (key_cache_quant_mode == ov::internal::CacheQuantMode::BY_CHANNEL) {
                 // [num_blocks, kv_heads, block_size + 4, k_head_size] (u4: block_size / 2 + 4): the data rows, then one
                 // (inv_scale, zp) pair per channel.
@@ -433,6 +433,16 @@ struct PagedAttentionManager {
         auto key_cache_shape = ov::PartialShape{num_blocks, num_kv_heads, adjusted_block_size, adjusted_head_size};
         auto key_cache_layout = cldnn::layout{key_cache_shape, key_cache_dt, cldnn::format::bfyx};
         auto memory = test_engine.allocate_memory(key_cache_layout);
+        const size_t scale_zp_size = qkv_precision.size();
+        auto set_scale_zp = [&](size_t byte_offset, float value) {
+            cldnn::mem_lock<uint8_t> mem_ptr(memory, test_stream);
+            if (qkv_precision == ov::element::f32) {
+                std::memcpy(mem_ptr.data() + byte_offset, &value, sizeof(value));
+            } else {
+                const ov::float16 value_f16 = static_cast<ov::float16>(value);
+                std::memcpy(mem_ptr.data() + byte_offset, &value_f16, sizeof(value_f16));
+            }
+        };
         for (int i = 0; i < static_cast<int>(subsequence_descs.size()); i++) {
             int past_len = subsequence_descs[i].past_len;
             if (past_len != 0) {
@@ -453,7 +463,6 @@ struct PagedAttentionManager {
                                 // A channel's bytes are scattered across the token rows and adjacent channels share a byte,
                                 // so the page is staged whole and written once.
                                 std::vector<uint8_t> page(static_cast<size_t>(packed_head) * block_size, 0);
-                                std::vector<ov::float16> page_comp(static_cast<size_t>(k_head_size) * 2, ov::float16(0.f));
                                 for (int d = 0; d < k_head_size; d++) {
                                     // Gather values for this head dim across all tokens in this block
                                     std::vector<float> vals(block_size, 0.f);
@@ -488,12 +497,12 @@ struct PagedAttentionManager {
                                         else
                                             b = static_cast<uint8_t>((b & 0x0Fu) | ((q[t] & 0x0Fu) << 4));
                                     }
-                                    page_comp[2 * d + 0] = inv_scale_val;
-                                    page_comp[2 * d + 1] = fp16_zp;
+                                    const size_t comp_byte_offset = block_offset + static_cast<size_t>(packed_head) * block_size +
+                                                                     static_cast<size_t>(d) * 2 * scale_zp_size;
+                                    set_scale_zp(comp_byte_offset, static_cast<float>(inv_scale_val));
+                                    set_scale_zp(comp_byte_offset + scale_zp_size, static_cast<float>(fp16_zp));
                                 }
                                 set_values(test_stream, memory, page.data(), page.size(), block_offset);
-                                set_values(test_stream, memory, page_comp.data(), page_comp.size(),
-                                           (block_offset + static_cast<size_t>(packed_head) * block_size) / 2);
                             }
                         } else {
                             // i8 BY_CHANNEL page: [block_size rows][k_head_size] of data (the BY_TOKEN data geometry), then
@@ -514,10 +523,10 @@ struct PagedAttentionManager {
                                         set_values(test_stream, memory, quantized_data.data() + token_idx, 1,
                                                    output_block_offset + static_cast<size_t>(token_idx) * k_head_size + k_head_size_idx);
                                     }
-                                    const size_t comp_offset = (output_block_offset + static_cast<size_t>(k_head_size) * block_size) / 2 +
-                                                               2 * static_cast<size_t>(k_head_size_idx);
-                                    set_values(test_stream, memory, &scale, 1, comp_offset);
-                                    set_values(test_stream, memory, &zp, 1, comp_offset + 1);
+                                    const size_t comp_byte_offset = output_block_offset + static_cast<size_t>(k_head_size) * block_size +
+                                                                     static_cast<size_t>(k_head_size_idx) * 2 * scale_zp_size;
+                                    set_scale_zp(comp_byte_offset, static_cast<float>(scale));
+                                    set_scale_zp(comp_byte_offset + scale_zp_size, static_cast<float>(zp));
                                 }
                             }
                         }
@@ -562,11 +571,11 @@ struct PagedAttentionManager {
         int scale_zp_bytes = 0;
         if (kv_cache_compression) {
             value_cache_dt = is_int4_kv_cache() ? cldnn::data_types::u8 : cldnn::data_types::i8;
-            scale_zp_bytes = 4;  // 2 fp16 values (scale + zp) = 4 bytes
+            scale_zp_bytes = 2 * static_cast<int>(qkv_precision.size());
         }
 
         // For u4 (INT4), values are packed 2 per byte; the physical head size is halved.
-        // PACKED_ADJUSTED_V_HEAD_SIZE = v_head_size/2 + scales_zp_size = 32 + 4 = 36.
+        // PACKED_ADJUSTED_V_HEAD_SIZE = v_head_size/2 + scales_zp_size.
         const int adjusted_head_size = is_int4_kv_cache() ? (head_size / 2 + scale_zp_bytes) : (head_size + scale_zp_bytes);
 
         const auto num_blocks = block_indices.back() + 1;
@@ -576,6 +585,16 @@ struct PagedAttentionManager {
                                                   static_cast<int64_t>(adjusted_head_size)};
         auto value_cache_layout = cldnn::layout{value_cache_shape, value_cache_dt, cldnn::format::bfyx};
         auto memory = test_engine.allocate_memory(value_cache_layout);
+        const size_t scale_zp_size = qkv_precision.size();
+        auto set_scale_zp = [&](size_t byte_offset, float value) {
+            cldnn::mem_lock<uint8_t> mem_ptr(memory, test_stream);
+            if (qkv_precision == ov::element::f32) {
+                std::memcpy(mem_ptr.data() + byte_offset, &value, sizeof(value));
+            } else {
+                const ov::float16 value_f16 = static_cast<ov::float16>(value);
+                std::memcpy(mem_ptr.data() + byte_offset, &value_f16, sizeof(value_f16));
+            }
+        };
 
         for (int i = 0; i < static_cast<int>(subsequence_descs.size()); i++) {
             const int past_len = subsequence_descs[i].past_len;
@@ -621,8 +640,7 @@ struct PagedAttentionManager {
                                 diff += std::max(1.0f, min_range);
                             float scale_val = 15.0f / diff;
                             float zp_val = -min_val * scale_val;
-                            ov::float16 inv_scale_fp16 = ov::float16(1.0f / scale_val);
-                            ov::float16 zp_fp16 = ov::float16(zp_val);
+                            const float inv_scale = 1.0f / scale_val;
 
                             const size_t block_stride = static_cast<size_t>(adjusted_head_size) * static_cast<size_t>(block_size);
                             const size_t block_base =
@@ -637,14 +655,15 @@ struct PagedAttentionManager {
                                 uint8_t packed_byte = static_cast<uint8_t>((q0 & 0xFu) | (static_cast<uint8_t>(q1 & 0xFu) << 4));
                                 set_values(test_stream, memory, &packed_byte, 1, row_base + static_cast<size_t>(b));
                             }
-                            const size_t comp_f16_base = (block_base + static_cast<size_t>(packed_head_size) * static_cast<size_t>(block_size)) / 2;
-                            set_values(test_stream, memory, &inv_scale_fp16, 1, comp_f16_base + static_cast<size_t>(token_idx));
-                            set_values(test_stream, memory, &zp_fp16, 1, comp_f16_base + static_cast<size_t>(block_size) + static_cast<size_t>(token_idx));
+                            const size_t comp_byte_base = block_base + static_cast<size_t>(packed_head_size) * static_cast<size_t>(block_size);
+                            set_scale_zp(comp_byte_base + static_cast<size_t>(token_idx) * scale_zp_size, inv_scale);
+                            set_scale_zp(comp_byte_base + static_cast<size_t>(block_size) * scale_zp_size +
+                                             static_cast<size_t>(token_idx) * scale_zp_size,
+                                         zp_val);
                         } else {
                             // Compressed Value cache layout:
-                            // logical shape: [num_blocks, num_kv_heads, block_size, adjusted_head_size], dt=i8 (adjusted_head_size=head_size+4).
-                            // Per (block, head): data at block_base_i8 + t*head_size; scale/zp are fp16 arrays at scale_base_i8/zp_base_i8
-                            // (fp16 element offsets: scale_base_i8/2 + t, zp_base_i8/2 + t).
+                            // logical shape: [num_blocks, num_kv_heads, block_size, adjusted_head_size], dt=i8.
+                            // Per (block, head): data at block_base_i8 + t*head_size; scale/zp arrays follow the data region.
                             // has_xattention uses unsigned [0..255] quant; dequant x ≈ (q - zp) * scale, scale=(max-min)/255, zp=(-min)*255/(max-min).
                             auto [qdata, scale, zp] = quantize_data(src_ptr, head_size, false, has_xattention);
                             int8_t* qptr = reinterpret_cast<int8_t*>(qdata.data());
@@ -658,13 +677,9 @@ struct PagedAttentionManager {
                             set_values(test_stream, memory, qptr, head_size, data_off_i8);
 
                             const size_t scale_base_i8 = block_base_i8 + static_cast<size_t>(head_size) * static_cast<size_t>(block_size);
-                            const size_t zp_base_i8 = scale_base_i8 + static_cast<size_t>(block_size) * sizeof(ov::float16);
-
-                            const size_t scale_off_f16 = (scale_base_i8 >> 1) + static_cast<size_t>(token_idx);
-                            const size_t zp_off_f16 = (zp_base_i8 >> 1) + static_cast<size_t>(token_idx);
-
-                            set_values(test_stream, memory, &scale, 1, scale_off_f16);
-                            set_values(test_stream, memory, &zp, 1, zp_off_f16);
+                            const size_t zp_base_i8 = scale_base_i8 + static_cast<size_t>(block_size) * scale_zp_size;
+                            set_scale_zp(scale_base_i8 + static_cast<size_t>(token_idx) * scale_zp_size, static_cast<float>(scale));
+                            set_scale_zp(zp_base_i8 + static_cast<size_t>(token_idx) * scale_zp_size, static_cast<float>(zp));
                         }
                     }
                 }
@@ -1814,8 +1829,19 @@ public:
                 if (pam.is_int4_kv_cache()) {
                     // INT4 BY_CHANNEL: two channels per byte in each token row, then a per-channel (inv_scale, zp) array.
                     cldnn::mem_lock<uint8_t, cldnn::mem_lock_type::read> cache_ptr(key_cache_mem, test_stream);
-                    const int adj_block_size = pam.block_size / 2 + 4;  // block_size/2 + sizeof(fp16)*2
+                    const size_t scale_zp_size = pam.qkv_precision.size();
+                    const int adj_block_size = pam.block_size / 2 + 2 * static_cast<int>(scale_zp_size);
                     const int packed_head_size = pam.k_head_size / 2;
+                    auto read_scale_zp = [&](size_t byte_offset) {
+                        if (pam.qkv_precision == ov::element::f32) {
+                            float value;
+                            std::memcpy(&value, cache_ptr.data() + byte_offset, sizeof(value));
+                            return value;
+                        }
+                        ov::float16 value;
+                        std::memcpy(&value, cache_ptr.data() + byte_offset, sizeof(value));
+                        return static_cast<float>(value);
+                    };
 
                     for (int block_idx = 0; block_idx < num_blocks; block_idx++) {
                         const int physical_block = pam.block_indices[blocks_start + block_idx];
@@ -1828,10 +1854,10 @@ public:
                             for (int d = 0; d < pam.k_head_size; d++) {
                                 // Read inv_scale and zp from comp region
                                 const size_t comp_byte_off =
-                                    cache_base + static_cast<size_t>(packed_head_size) * pam.block_size + 4 * static_cast<size_t>(d);
-                                const ov::float16* comp = reinterpret_cast<const ov::float16*>(&cache_ptr[comp_byte_off]);
-                                float inv_scale = static_cast<float>(comp[0]);
-                                float zp_val = static_cast<float>(comp[1]);
+                                    cache_base + static_cast<size_t>(packed_head_size) * pam.block_size +
+                                    static_cast<size_t>(d) * 2 * scale_zp_size;
+                                const float inv_scale = read_scale_zp(comp_byte_off);
+                                const float zp_val = read_scale_zp(comp_byte_off + scale_zp_size);
 
                                 for (int token_offset = 0; token_offset < tokens_in_block; token_offset++) {
                                     const int token_idx = block_idx * pam.block_size + token_offset;
@@ -1851,7 +1877,18 @@ public:
                     // I8/U8 BY_CHANNEL, each channel quantized across the block's tokens: [block_size][k_head_size] data,
                     // then a per-channel pair array (get_key_cache_memory()).
                     cldnn::mem_lock<int8_t, cldnn::mem_lock_type::read> cache_ptr(key_cache_mem, test_stream);
-                    const int adj_block_size = pam.block_size + 4;
+                    const size_t scale_zp_size = pam.qkv_precision.size();
+                    const int adj_block_size = pam.block_size + 2 * static_cast<int>(scale_zp_size);
+                    auto read_scale_zp = [&](size_t byte_offset) {
+                        if (pam.qkv_precision == ov::element::f32) {
+                            float value;
+                            std::memcpy(&value, cache_ptr.data() + byte_offset, sizeof(value));
+                            return value;
+                        }
+                        ov::float16 value;
+                        std::memcpy(&value, cache_ptr.data() + byte_offset, sizeof(value));
+                        return static_cast<float>(value);
+                    };
 
                     for (int block_idx = 0; block_idx < num_blocks; block_idx++) {
                         const int physical_block = pam.block_indices[blocks_start + block_idx];
@@ -1864,9 +1901,10 @@ public:
                             for (int dim = 0; dim < pam.k_head_size; dim++) {
                                 // Read scale and zero-point for this dimension
                                 const size_t scale_offset =
-                                    cache_base + static_cast<size_t>(pam.k_head_size) * pam.block_size + 4 * static_cast<size_t>(dim);
-                                ov::float16 scale = *reinterpret_cast<const ov::float16*>(&cache_ptr[scale_offset]);
-                                ov::float16 zp = *reinterpret_cast<const ov::float16*>(&cache_ptr[scale_offset + 2]);
+                                    cache_base + static_cast<size_t>(pam.k_head_size) * pam.block_size +
+                                    static_cast<size_t>(dim) * 2 * scale_zp_size;
+                                const float scale = read_scale_zp(scale_offset);
+                                const float zp = read_scale_zp(scale_offset + scale_zp_size);
 
                                 // Dequantize all tokens for this dimension
                                 for (int token_offset = 0; token_offset < tokens_in_block; token_offset++) {
@@ -1876,7 +1914,7 @@ public:
                                         static_cast<size_t>(head_idx) * total_tokens * pam.k_head_size + static_cast<size_t>(token_idx) * pam.k_head_size + dim;
 
                                     int8_t quantized_value = cache_ptr[cache_offset];
-                                    float dequantized = (static_cast<float>(quantized_value) - static_cast<float>(zp)) * static_cast<float>(scale);
+                                    float dequantized = (static_cast<float>(quantized_value) - zp) * scale;
                                     key_data[output_offset] = ov::float16(dequantized);
                                 }
                             }
@@ -2045,7 +2083,9 @@ public:
         constexpr float zero_range = 0.004f;
         const bool is_int4 = p.kv_cache_precision == ov::element::u4 || p.kv_cache_precision == ov::element::i4;
         const size_t quantized_values = is_int4 ? p.block_size / 2 : p.block_size;
-        const size_t adjusted_block_size = quantized_values + 2 * sizeof(ov::float16);
+        const auto effective_qkv_precision = p.qkv_precision == ov::element::dynamic ? ov::element::f16 : p.qkv_precision;
+        const size_t scale_zp_size = effective_qkv_precision.size();
+        const size_t adjusted_block_size = quantized_values + 2 * scale_zp_size;
         const float expected_inv_scale = zero_range / (is_int4 ? 15.0f : 255.0f);
         const float tolerance = is_int4 ? 1e-5f : 1e-6f;
         cldnn::mem_lock<uint8_t, cldnn::mem_lock_type::read> cache_bytes(key_cache_mem,
@@ -2060,10 +2100,15 @@ public:
                 const size_t token_major_data_bytes =
                     static_cast<size_t>(p.block_size) * (is_int4 ? p.k_head_size / 2 : p.k_head_size);
                 for (size_t dim = 0; dim < static_cast<size_t>(p.k_head_size); ++dim) {
-                    const size_t scale_offset = block_head_offset + token_major_data_bytes + 4 * dim;
-                    ov::float16 stored_inv_scale;
-                    std::memcpy(&stored_inv_scale, cache_bytes.data() + scale_offset, sizeof(stored_inv_scale));
-                    const float inv_scale = static_cast<float>(stored_inv_scale);
+                    const size_t scale_offset = block_head_offset + token_major_data_bytes + 2 * scale_zp_size * dim;
+                    float inv_scale;
+                    if (effective_qkv_precision == ov::element::f32) {
+                        std::memcpy(&inv_scale, cache_bytes.data() + scale_offset, sizeof(inv_scale));
+                    } else {
+                        ov::float16 stored_inv_scale;
+                        std::memcpy(&stored_inv_scale, cache_bytes.data() + scale_offset, sizeof(stored_inv_scale));
+                        inv_scale = static_cast<float>(stored_inv_scale);
+                    }
 
                     EXPECT_TRUE(std::isfinite(inv_scale))
                         << "block=" << physical_block << ", head=" << head << ", dim=" << dim;
@@ -2289,14 +2334,15 @@ public:
 
             auto new_memory = tests::get_test_engine().allocate_memory(padded_data_layout, false);
 
-            cldnn::mem_lock<ov::float16> mem_lock(mem, tests::get_test_stream());
-            cldnn::mem_lock<ov::float16> new_mem_lock(new_memory, tests::get_test_stream());
+            cldnn::mem_lock<uint8_t> mem_lock(mem, tests::get_test_stream());
+            cldnn::mem_lock<uint8_t> new_mem_lock(new_memory, tests::get_test_stream());
 
             // One memcpy per row: only the feature axis is padded, so a row stays contiguous in both layouts (asserted).
             const auto offset = [](const cldnn::layout& l, size_t b, size_t f) {
                 return l.get_linear_offset(cldnn::tensor(static_cast<int32_t>(b), static_cast<int32_t>(f), 0, 0, 0, 0));
             };
             const auto data_shape = data_layout.get_shape();
+            const size_t element_size = data_layout.data_type.size();
             const size_t rows = data_shape[0];
             const size_t cols = data_shape[1];
             if (rows != 0 && cols != 0) {
@@ -2305,7 +2351,9 @@ public:
                                 "pad_feature_axis: the feature axis must be contiguous");
             }
             for (size_t b = 0; b < rows; b++) {
-                std::memcpy(new_mem_lock.data() + offset(padded_data_layout, b, 0), mem_lock.data() + offset(data_layout, b, 0), cols * sizeof(ov::float16));
+                std::memcpy(new_mem_lock.data() + offset(padded_data_layout, b, 0) * element_size,
+                            mem_lock.data() + offset(data_layout, b, 0) * element_size,
+                            cols * element_size);
             }
             mem = new_memory;
         };
@@ -2443,6 +2491,9 @@ public:
         ov::intel_gpu::ExecutionConfig config = tests::get_test_default_config(tests::get_test_engine());
         config.set_property(ov::intel_gpu::optimize_data(true));
         config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        if (p.qkv_precision == ov::element::f32) {
+            config.set_property(ov::hint::inference_precision(ov::element::f32));
+        }
         // FlashAttn v1 or v2?
         config.set_property(ov::intel_gpu::could_use_flashattn_v2(p.force_flashattn_v2 ? true : !p.disable_flashattn_v2));
         config.set_property(ov::internal::key_cache_quant_mode(p.key_cache_quant_mode));
