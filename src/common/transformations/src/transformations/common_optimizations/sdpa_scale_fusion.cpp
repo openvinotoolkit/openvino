@@ -47,7 +47,14 @@ SDPAScaleFusionPass::SDPAScaleFusionPass() {
     auto scale_k = pattern::any_input(pattern::shape_matches("[]") || pattern::shape_matches("[1]"));
 
     auto scaled_q = pattern::optional<v1::Multiply>({q, scale_q});
-    auto scaled_k = pattern::optional<v1::Multiply>({k, scale_k});
+    // A Multiply on an integer key wraps on overflow, so its factor cannot move into the floating-point scale.
+    // Such a Multiply is then matched as the key itself, and a scale on the query is still fused.
+    auto real_key_scale = pattern::op::Predicate(
+        [](const Output<ov::Node>& output) {
+            return output.get_element_type().is_real();
+        },
+        "real_key_scale");
+    auto scaled_k = pattern::optional<v1::Multiply>({k, scale_k}, real_key_scale);
     auto sdpa_mask_scale = pattern::wrap_type<v13::ScaledDotProductAttention>({scaled_q, scaled_k, v, mask, sdpa_scale},
                                                                               {{"causal", false}});
     auto sdpa_mask =
