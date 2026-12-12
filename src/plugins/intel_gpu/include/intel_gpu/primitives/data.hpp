@@ -355,6 +355,10 @@ struct data : public primitive_base<data> {
     /// @note If memory is attached by memory::attach(), the attached buffer should be valid till network build.
     memory::ptr mem;
 
+    /// @brief Model constant that @ref mem is attached to (engine::attach_memory), if any. Keeps the attached data valid
+    /// until it is copied to engine memory, which drops this reference; the code that copies it releases the pages.
+    std::shared_ptr<ov::op::v0::Constant> attached_constant;
+
     /// @brief Whether transfer_memory_to_device skips this node (e.g. OTD partial upload).
     bool skip_device_transfer() const {
         return _skip_device_transfer;
