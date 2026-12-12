@@ -34,7 +34,7 @@ def get_convert_model_help_specifics():
                  'the original model are preserved. '
                  'Do not add :0 to the names for TensorFlow. The order of outputs in the converted model is the '
                  'same as the order of specified names. '
-                 'Example: ovc model.onnx output=out_1,out_2'},
+                 'Example: ovc model.onnx --output out_1,out_2'},
         'extension':
             {'description':
                  'Paths or a comma-separated list of paths to libraries '
