@@ -6,12 +6,14 @@
 
 #include <gtest/gtest.h>
 
-#include "openvino/opsets/opset1.hpp"
-#include "snippets/lowered/expression.hpp"
-#include "snippets/pass/propagate_precision.hpp"
-#include "snippets/op/convert_saturation.hpp"
 #include "common_test_utils/common_utils.hpp"
+#include "openvino/opsets/opset1.hpp"
 #include "precision_propagation.hpp"
+#include "snippets/lowered/expression.hpp"
+#include "snippets/op/convert_saturation.hpp"
+#include "snippets/op/convert_truncation.hpp"
+#include "snippets/op/result.hpp"
+#include "snippets/pass/propagate_precision.hpp"
 
 namespace ov {
 namespace test {
@@ -36,10 +38,65 @@ public:
             [](const ov::snippets::lowered::ExpressionPtr& n) { return std::make_shared<DummyEmitter>(); },
             [](const std::shared_ptr<ov::Node>& n) { return std::set<std::vector<element::Type>>{};} };
         jitters[ov::snippets::op::ConvertSaturation::get_type_info_static()] = default_jitter;
+        jitters[ov::snippets::op::ConvertTruncation::get_type_info_static()] = default_jitter;
+        for (const auto& type : {op::v0::Abs::get_type_info_static(),
+                                 op::v0::Negative::get_type_info_static(),
+                                 op::v0::Clamp::get_type_info_static(),
+                                 op::v1::Multiply::get_type_info_static()}) {
+            jitters[type] = {default_jitter.first, [](const std::shared_ptr<ov::Node>& node) {
+                                 return std::set<std::vector<element::Type>>{
+                                     std::vector<element::Type>(node->get_input_size(), element::i32)};
+                             }};
+        }
     }
 };
 
-} // namespace
+class RestoreSignedByteAfterWidening : public TransformationTestsF, public testing::WithParamInterface<int> {};
+
+TEST_P(RestoreSignedByteAfterWidening, CompareFunctions) {
+    using ov::snippets::op::ConvertSaturation;
+    using ov::snippets::op::ConvertTruncation;
+
+    auto build_model = [](bool widened) {
+        const auto input = std::make_shared<op::v0::Parameter>(element::i8, Shape{1});
+        Output<Node> data = input;
+        Output<Node> factor = op::v0::Constant::create(element::i8, Shape{}, {-1});
+        if (widened) {
+            data = std::make_shared<ConvertSaturation>(data, element::i32);
+            factor = std::make_shared<ConvertSaturation>(factor, element::i32);
+        }
+        OutputVector outputs{std::make_shared<op::v0::Abs>(data),
+                             std::make_shared<op::v0::Negative>(data),
+                             std::make_shared<op::v1::Multiply>(data, factor)};
+        if (widened) {
+            for (auto& value : outputs) {
+                value = std::make_shared<ConvertTruncation>(value, element::i8);
+            }
+        }
+        Output<Node> clamp = std::make_shared<op::v0::Clamp>(data, 200, 300);
+        if (widened) {
+            clamp = std::make_shared<ConvertSaturation>(clamp, element::i8);
+        }
+        outputs.push_back(clamp);
+        ResultVector results;
+        for (const auto& value : outputs) {
+            results.push_back(std::make_shared<ov::snippets::op::Result>(value));
+        }
+        return std::make_shared<Model>(results, ParameterVector{input});
+    };
+
+    model = build_model(false);
+    model_ref = build_model(true);
+    using Precisions = std::set<std::vector<element::Type>>;
+    const auto target = std::make_shared<DummyPrecisionPropagationTargetMachine>(Precisions{}, Precisions{});
+    for (int iteration = 0; iteration < GetParam(); ++iteration) {
+        manager.register_pass<ov::snippets::pass::PropagatePrecision>(target);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke_Snippets, RestoreSignedByteAfterWidening, testing::Values(1, 2));
+
+}  // namespace
 
 std::string PrecisionPropagationTest::getTestCaseName(testing::TestParamInfo<PrecisionPropagationParams> obj) {
     const auto& [shapes, test_values] = obj.param;
