@@ -8,6 +8,7 @@
 
 #include "common_test_utils/node_builders/activation.hpp"
 #include "common_test_utils/node_builders/group_convolution.hpp"
+#include "internal_properties.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
@@ -17,10 +18,14 @@
 #include "openvino/op/max_pool.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/op/round.hpp"
+#include "openvino/op/subtract.hpp"
 #include "openvino/op/swish.hpp"
 #include "openvino/runtime/exec_model_info.hpp"
+#include "openvino/runtime/properties.hpp"
 #include "openvino/runtime/system_conf.hpp"
 #include "openvino/util/common_util.hpp"
+#include "ov_ops/type_relaxed.hpp"
 #include "shared_test_classes/base/ov_subgraph.hpp"
 #include "utils/cpu_test_utils.hpp"
 #include "utils/fusing_test_utils.hpp"
@@ -239,6 +244,9 @@ TEST_P(ConvAndFQ, CompareWithRefs) {
 
 namespace {
 
+// The ConvType overload above lives in this unnamed namespace, so it hides ov::test::operator<< for InputShape.
+using ov::test::operator<<;
+
 #if defined(OPENVINO_ARCH_ARM64)
 const element::Type expectedFallbackPrecision = ov::with_cpu_neon_fp16() ? element::f16 : element::f32;
 
@@ -378,6 +386,228 @@ INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQChainedI8ZeroPoint_CPU,
                                             ::testing::Values(ConvType::Regular),
                                             ::testing::Values(utils::DEVICE_CPU)),
                          ConvAndFQChainedI8ZeroPoint::getTestCaseName);
+
+/*
+ * u8 activations with a per-tensor zero point, and a u8 FakeQuantize whose output scale (0.5) cannot be folded into
+ * an ACL int8 destination:
+ *   Parameter(u8) -> Subtract(u8 zero point 32) -> 1x1 identity Convolution -> FakeQuantize(u8, [0, 255] -> [0, 127.5])
+ * Such a FakeQuantize is not fused into a u8 convolution, so the convolution does not run on ACL int8 and the
+ * Subtract must stay in the graph instead of becoming an ACL input zero point.
+ * With snippets disabled FakeQuantizeDecomposition does not run, so the FakeQuantize reaches graph fusion as is.
+ */
+class ConvZeroPointAndNonFoldableFQ : public testing::WithParamInterface<InputShape>,
+                                      virtual public SubgraphBaseTest,
+                                      public CPUTestsBase {
+public:
+    static std::string getTestCaseName(const testing::TestParamInfo<InputShape>& obj) {
+        std::ostringstream results;
+        results << "IS=" << obj.param;
+        return results.str();
+    }
+
+protected:
+    static constexpr size_t channels = 4;
+
+    // Built twice: the plugin model with u8 precisions on Subtract/FakeQuantize, and the f32 reference model
+    // with explicit Converts, since the reference implementation does not evaluate a u8 FakeQuantize.
+    std::shared_ptr<Model> buildModel(bool reference) {
+        auto param = std::make_shared<op::v0::Parameter>(element::u8, inputDynamicShapes[0]);
+        param->set_friendly_name("input");
+        auto zeroPoint = op::v0::Constant::create(element::u8, Shape{}, {32});
+
+        std::shared_ptr<Node> subtract;
+        if (reference) {
+            subtract = std::make_shared<op::v1::Subtract>(std::make_shared<op::v0::Convert>(param, element::f32),
+                                                          std::make_shared<op::v0::Convert>(zeroPoint, element::f32));
+        } else {
+            subtract = std::make_shared<op::TypeRelaxed<op::v1::Subtract>>(
+                element::TypeVector{element::f32, element::f32},
+                element::TypeVector{element::f32},
+                op::TemporaryReplaceOutputType(param, element::f32).get(),
+                op::TemporaryReplaceOutputType(zeroPoint, element::f32).get());
+        }
+
+        std::vector<float> weightsData(channels * channels, 0.0F);
+        for (size_t i = 0; i < channels; i++) {
+            weightsData[i * channels + i] = 1.0F;
+        }
+        auto weights = op::v0::Constant::create(element::f32, Shape{channels, channels, 1, 1}, weightsData);
+        auto conv = std::make_shared<op::v1::Convolution>(subtract,
+                                                          weights,
+                                                          Strides{1, 1},
+                                                          CoordinateDiff{0, 0},
+                                                          CoordinateDiff{0, 0},
+                                                          Strides{1, 1},
+                                                          op::PadType::EXPLICIT);
+
+        auto fq = ov::test::utils::make_fake_quantize(conv, element::f32, 256, {}, {0.F}, {255.F}, {0.F}, {127.5F});
+        std::shared_ptr<Node> result;
+        if (reference) {
+            result = std::make_shared<op::v0::Convert>(fq, element::u8);
+        } else {
+            result = std::make_shared<op::TypeRelaxed<op::v0::FakeQuantize>>(*as_type_ptr<op::v0::FakeQuantize>(fq),
+                                                                             element::u8);
+        }
+        return std::make_shared<Model>(OutputVector{result}, ParameterVector{param}, "ConvZeroPointAndNonFoldableFQ");
+    }
+
+    void SetUp() override {
+        targetDevice = utils::DEVICE_CPU;
+        configuration.insert(ov::hint::inference_precision(element::f32));
+        configuration.insert(ov::intel_cpu::snippets_mode(ov::intel_cpu::SnippetsMode::DISABLE));
+        init_input_shapes({GetParam()});
+        function = buildModel(false);
+        functionRefs = buildModel(true);
+    }
+
+    void generate_inputs(const std::vector<Shape>& targetInputStaticShapes) override {
+        inputs.clear();
+        const auto input = function->input();
+        Tensor tensor(input.get_element_type(), targetInputStaticShapes[0]);
+        auto* data = tensor.data<uint8_t>();
+        // Even values in [0, 254], starting at the zero point: below it the result clamps to 0, and (x - 32) / 2 is
+        // an integer, so the u8 result is exact.
+        for (size_t i = 0; i < tensor.get_size(); i++) {
+            data[i] = static_cast<uint8_t>((32 + 2 * i) % 256);
+        }
+        inputs.insert({input.get_node_shared_ptr(), tensor});
+    }
+};
+
+TEST_P(ConvZeroPointAndNonFoldableFQ, CompareWithRefs) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    run();
+    CheckNumberOfNodesWithType(compiledModel, "Convolution", 1);
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke_ConvZeroPointAndNonFoldableFQ_CPU,
+                         ConvZeroPointAndNonFoldableFQ,
+                         ::testing::Values(InputShape{{}, {{1, 4, 4, 4}}},
+                                           InputShape{{-1, 4, -1, -1}, {{1, 4, 4, 4}, {2, 4, 3, 5}}}),
+                         ConvZeroPointAndNonFoldableFQ::getTestCaseName);
+
+/*
+ * INT8 Convolution followed by an i8 FakeQuantize whose output scale is not 1:
+ *   Parameter(i8) -> 1x1 identity Convolution(i8 weights) -> FakeQuantize(i8, [-128, 127] -> [-64, 63.5] or
+ * per-channel) ACL int8 convolution cannot apply such an output scale, so the FakeQuantize must stay a separate node.
+ * The graph is built as it looks after LPT, with i8 precisions set directly: a FakeQuantize is a fusion candidate for
+ * an i8 convolution only if its output is i8 too.
+ * With snippets disabled FakeQuantizeDecomposition does not run, so the FakeQuantize reaches graph fusion as is.
+ */
+using ConvInt8AndNonFoldableFQParams = std::tuple<InputShape,  // input shape
+                                                  bool         // per-channel output ranges
+                                                  >;
+
+class ConvInt8AndNonFoldableFQ : public testing::WithParamInterface<ConvInt8AndNonFoldableFQParams>,
+                                 virtual public SubgraphBaseTest,
+                                 public CPUTestsBase {
+public:
+    static std::string getTestCaseName(const testing::TestParamInfo<ConvInt8AndNonFoldableFQParams>& obj) {
+        const auto& [inputShape, perChannelOutput] = obj.param;
+        std::ostringstream results;
+        results << "IS=" << inputShape << "_perChannelOutput=" << perChannelOutput;
+        return results.str();
+    }
+
+protected:
+    static constexpr size_t channels = 4;
+
+    // Built twice: the plugin model with i8 precisions on Convolution/FakeQuantize, and the f32 reference model
+    // with explicit Converts, since the reference implementation does not evaluate an i8 FakeQuantize.
+    std::shared_ptr<Model> buildModel(bool reference) {
+        auto param = std::make_shared<op::v0::Parameter>(element::i8, inputDynamicShapes[0]);
+        param->set_friendly_name("input");
+
+        std::vector<int8_t> weightsData(channels * channels, 0);
+        for (size_t i = 0; i < channels; i++) {
+            weightsData[i * channels + i] = 1;
+        }
+        auto weights = op::v0::Constant::create(element::i8, Shape{channels, channels, 1, 1}, weightsData);
+
+        const Strides strides{1, 1};
+        const CoordinateDiff pads{0, 0};
+        std::shared_ptr<Node> conv;
+        if (reference) {
+            conv = std::make_shared<op::v1::Convolution>(std::make_shared<op::v0::Convert>(param, element::f32),
+                                                         std::make_shared<op::v0::Convert>(weights, element::f32),
+                                                         strides,
+                                                         pads,
+                                                         pads,
+                                                         strides);
+        } else {
+            conv = std::make_shared<op::TypeRelaxed<op::v1::Convolution>>(
+                element::TypeVector{element::f32, element::f32},
+                element::TypeVector{element::f32},
+                op::TemporaryReplaceOutputType(param, element::f32).get(),
+                op::TemporaryReplaceOutputType(weights, element::f32).get(),
+                strides,
+                pads,
+                pads,
+                strides);
+        }
+
+        // Output scales of 0.5 and 0.25.
+        const bool perChannelOutput = std::get<1>(GetParam());
+        const auto outputShape = perChannelOutput ? Shape{1, channels, 1, 1} : Shape{};
+        const auto outputLow = perChannelOutput ? std::vector<float>{-64.F, -32.F, -64.F, -32.F} : std::vector{-64.F};
+        const auto outputHigh =
+            perChannelOutput ? std::vector<float>{63.5F, 31.75F, 63.5F, 31.75F} : std::vector{63.5F};
+        auto fq =
+            std::make_shared<op::v0::FakeQuantize>(conv,
+                                                   op::v0::Constant::create(element::f32, Shape{}, {-128.F}),
+                                                   op::v0::Constant::create(element::f32, Shape{}, {127.F}),
+                                                   op::v0::Constant::create(element::f32, outputShape, outputLow),
+                                                   op::v0::Constant::create(element::f32, outputShape, outputHigh),
+                                                   256);
+        std::shared_ptr<Node> result;
+        if (reference) {
+            // Convert truncates, and the f32 FakeQuantize result can be slightly off the integer.
+            const auto round = std::make_shared<op::v5::Round>(fq, op::v5::Round::RoundMode::HALF_TO_EVEN);
+            result = std::make_shared<op::v0::Convert>(round, element::i8);
+        } else {
+            result = std::make_shared<op::TypeRelaxed<op::v0::FakeQuantize>>(*fq, element::i8);
+        }
+        return std::make_shared<Model>(OutputVector{result}, ParameterVector{param}, "ConvInt8AndNonFoldableFQ");
+    }
+
+    void SetUp() override {
+        targetDevice = utils::DEVICE_CPU;
+        selectedType = "acl_i8";
+        configuration.insert(ov::hint::inference_precision(element::f32));
+        configuration.insert(ov::intel_cpu::snippets_mode(ov::intel_cpu::SnippetsMode::DISABLE));
+        init_input_shapes({std::get<0>(GetParam())});
+        function = buildModel(false);
+        functionRefs = buildModel(true);
+    }
+
+    void generate_inputs(const std::vector<Shape>& targetInputStaticShapes) override {
+        inputs.clear();
+        const auto input = function->input();
+        Tensor tensor(input.get_element_type(), targetInputStaticShapes[0]);
+        auto* data = tensor.data<int8_t>();
+        // Multiples of 4 in [-128, 124]: x / 2 and x / 4 are integers, so the i8 result is exact.
+        for (size_t i = 0; i < tensor.get_size(); i++) {
+            data[i] = static_cast<int8_t>(static_cast<int>(4 * i % 256) - 128);
+        }
+        inputs.insert({input.get_node_shared_ptr(), tensor});
+    }
+};
+
+TEST_P(ConvInt8AndNonFoldableFQ, CompareWithRefs) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    run();
+
+    CheckPluginRelatedResults(compiledModel, "Convolution");
+    CheckNumberOfNodesWithType(compiledModel, "FakeQuantize", 1);
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke_ConvInt8AndNonFoldableFQ_CPU,
+                         ConvInt8AndNonFoldableFQ,
+                         ::testing::Combine(::testing::Values(InputShape{{}, {{1, 4, 4, 4}}},
+                                                              InputShape{{-1, 4, -1, -1},
+                                                                         {{1, 4, 4, 4}, {2, 4, 3, 5}}}),
+                                            ::testing::Values(false, true)),
+                         ConvInt8AndNonFoldableFQ::getTestCaseName);
 #endif
 
 std::vector<InputShape> inputShapes{{{}, {{4, 3, 2, 2}}}, {{-1, 3, -1, 2}, {{1, 3, 4, 2}}}};
