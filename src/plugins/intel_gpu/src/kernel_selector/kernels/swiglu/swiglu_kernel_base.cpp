@@ -71,6 +71,13 @@ KernelsData SwiGLUKernelBase::GetKernelsData(const Params& params) const {
     GetUpdateDispatchDataFunc(kd);
 
     auto& kernel = kd.kernels[0];
+    uint32_t outputs_count = 1;
+    for (const auto& fused_op : orgParams.fused_ops) {
+        if (fused_op.GetType() == KernelType::DYNAMIC_QUANTIZE) {
+            outputs_count = static_cast<uint32_t>(fused_op.output_tensors.size());
+            break;
+        }
+    }
     FillCLKernelData(kernel,
                      dispatchData,
                      params.engineInfo,
@@ -82,7 +89,7 @@ KernelsData SwiGLUKernelBase::GetKernelsData(const Params& params) const {
                      false,
                      1,
                      GetFusedPrimitiveInputsCount(params),
-                     1,
+                     outputs_count,
                      orgParams.is_shape_agnostic);
 
     return {kd};

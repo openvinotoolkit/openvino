@@ -4,6 +4,7 @@
 
 #include "ov_ops/glu.hpp"
 #include "intel_gpu/op/swiglu_with_clamp.hpp"
+#include "dynamic_quantize_inst.h"
 #include "glu_shape_inference.hpp"
 #include "swiglu_inst.h"
 
@@ -20,6 +21,10 @@ layout swiglu_inst::calc_output_layout(swiglu_node const& node, kernel_impl_para
     auto output_type = impl_param.desc->output_data_types[0].value_or(input_layout.data_type);
     auto output_format = input_layout.format;
 
+    if (impl_param.has_fused_primitives()) {
+        output_type = impl_param.get_output_element_type();
+    }
+
     return layout(output_type, output_format, desc->output_size);
 }
 
@@ -31,20 +36,31 @@ std::vector<layout> swiglu_inst::calc_output_layouts(swiglu_node const& /*node*/
     auto output_format = input_layout.format;
     std::vector<ShapeType> input_shapes = {impl_param.get_input_layout(0).get<ShapeType>()};
 
+    layout out_layout;
     if (desc->clamp_max != std::numeric_limits<float>::max() || desc->clamp_min != std::numeric_limits<float>::lowest()) {
-        std::vector<ov::PartialShape> input_shapes = {impl_param.get_input_layout(0).get_partial_shape()};
+        std::vector<ov::PartialShape> clamp_input_shapes = {impl_param.get_input_layout(0).get_partial_shape()};
         ov::intel_gpu::op::SwiGluWithClamp op;
         op.set_glu_stride(desc->glu_stride);
         op.set_axis(desc->axis);
-        std::vector<ov::PartialShape> output_shapes = shape_infer(&op, input_shapes);
-        return {layout(output_shapes[0], output_type, output_format)};
-    }
-    ov::op::internal::GLU op;
-    op.set_axis(desc->axis);
-    op.set_split_lengths(desc->glu_stride);
+        std::vector<ov::PartialShape> output_shapes = shape_infer(&op, clamp_input_shapes);
+        out_layout = layout(output_shapes[0], output_type, output_format);
+    } else {
+        ov::op::internal::GLU op;
+        op.set_axis(desc->axis);
+        op.set_split_lengths(desc->glu_stride);
 
-    std::vector<ShapeType> output_shapes = shape_infer(&op, input_shapes);
-    return {layout(output_shapes[0], output_type, output_format)};
+        std::vector<ShapeType> output_shapes = shape_infer(&op, input_shapes);
+        out_layout = layout(output_shapes[0], output_type, output_format);
+    }
+
+    if (impl_param.has_fused_primitives()) {
+        if (const auto dq_layouts = get_fused_dynamic_quantize_output_layouts(impl_param, out_layout)) {
+            return *dq_layouts;
+        }
+        out_layout.data_type = impl_param.get_output_element_type();
+    }
+
+    return {out_layout};
 }
 
 template std::vector<layout> swiglu_inst::calc_output_layouts<ov::PartialShape>(swiglu_node const& node,

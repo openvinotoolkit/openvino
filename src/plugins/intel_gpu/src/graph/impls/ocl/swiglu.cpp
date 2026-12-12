@@ -36,6 +36,16 @@ struct swiglu_impl : typed_primitive_impl_ocl<swiglu> {
         const auto& primitive = impl_param.typed_desc<swiglu>();
         auto params = get_default_params<kernel_selector::swiglu_params>(impl_param, is_shape_agnostic);
 
+        // Fused op output tensors are snapshotted before padding passes, so refresh them with the live padded layouts.
+        for (auto& fused_op : params.fused_ops) {
+            if (fused_op.GetType() == kernel_selector::KernelType::DYNAMIC_QUANTIZE &&
+                fused_op.output_tensors.size() == impl_param.output_layouts.size()) {
+                for (size_t i = 0U; i < impl_param.output_layouts.size(); ++i) {
+                    fused_op.output_tensors[i] = convert_data_tensor(impl_param.get_output_layout(i));
+                }
+            }
+        }
+
         auto rank = impl_param.get_input_layout(0).get_partial_shape().rank();
         params.axis = static_cast<int32_t>(ov::util::normalize(primitive->axis, rank.get_length()));
         params.glu_stride = static_cast<int32_t>(primitive->glu_stride);
@@ -66,7 +76,9 @@ attach_swiglu_impl::attach_swiglu_impl() {
     auto types = {
         data_types::f32,
         data_types::f16,
-        data_types::bf16
+        data_types::bf16,
+        // Published by a fused symmetric int8 dynamic quantize.
+        data_types::i8
     };
 
     auto formats = {
