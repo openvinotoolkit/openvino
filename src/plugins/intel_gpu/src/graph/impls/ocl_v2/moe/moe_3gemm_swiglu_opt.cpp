@@ -124,9 +124,7 @@ protected:
 
 class MoE3GemmSwigluPrefillMaskGen : public KernelGenerator {
 public:
-    // experts_info_start_idx holds cumulative end-offsets for all experts (OneDNN grouped memory descriptor),
-    // and an extra row_lut output (inverse of tokens_per_expert) is written. int3_tiles: also writes the row tiles
-    // of the u3 expert GEMMs (MoE3GemmInt3Gemm).
+    // int3_tiles: also writes the row tiles of the u3 expert GEMMs (MoE3GemmInt3Gemm).
     explicit MoE3GemmSwigluPrefillMaskGen(bool int3_tiles = false)
         : KernelGenerator("moe_mask_gen", int3_tiles ? "grouped_mask_gen_int3" : "grouped_mask_gen"),
           m_int3_tiles(int3_tiles) {}
@@ -142,13 +140,9 @@ protected:
         }
         jit.make("INPUT0_TYPE", "int");   // topk_id
         jit.make("OUTPUT_TYPE", "int");   // tokens_per_expert
-        jit.make("OUTPUT1_TYPE", "int");  // experts_info_start_idx
-        jit.make("OUTPUT2_TYPE", "int");  // experts_id
-        jit.make("OUTPUT3_TYPE", "int");  // tokens_lens_per_expert
-        jit.make("OUTPUT4_TYPE", "int");  // num_actual_used_experts
-        jit.make("ONEDNN_GROUPED_GEMM_USED", 1);
-        jit.make("ROW_LUT_ENABLE", 1);
-        jit.make("OUTPUT5_TYPE", "int");  // row_lut
+        jit.make("OUTPUT1_TYPE", "int");  // expert end offsets
+        jit.make("OUTPUT2_TYPE", "int");  // row_lut
+        jit.make("MOE_3GEMM", 1);
         if (m_int3_tiles) {
             jit.make("INT3_TILES_ENABLE", 1);
             jit.make("TILE_ROWS", MoE3GemmInt3Gemm::TILE_ROWS);
@@ -1722,36 +1716,30 @@ public:
                                << ", decode_impl=" << static_cast<int>(decode_impl) << std::endl;
         // for grouped_gemm: scatter_reduce via moe_scatter_reduction_row_lut; gather uses the token idx buffer, OneDNN desc uses the grouped offsets
         if ((is_grouped_gemm(prefill_impl) || is_grouped_gemm(decode_impl)) && needs_gather_scratch(token_num)) {
-            // Only the grouped GPU mask gen writes the per-expert buffers (one entry per activated expert).
             layout layout_unused(ov::Shape{1}, ov::element::i32, cldnn::format::bfyx);
-            layout layout_per_expert(ov::Shape{expert_num}, ov::element::i32, cldnn::format::bfyx);
-            const bool grouped_decode = needs_grouped_gpu_mask_gen();
-            internal_buffers.emplace_back(grouped_decode ? layout_per_expert : layout_unused, false);  // 7: activated expert ids
-            internal_buffers.emplace_back(grouped_decode ? layout_per_expert : layout_unused, false);  // 8: token len per activated expert
             layout layout_token_idx(ov::Shape{token_num * max_topk}, ov::element::i32, cldnn::format::bfyx);
-            internal_buffers.emplace_back(layout_token_idx, false);  // 9: flat token idx per expert (for gather)
-            internal_buffers.emplace_back(layout_unused, false);     // 10: actual_used_expert_num (written by the mask gen, not read back)
+            internal_buffers.emplace_back(layout_token_idx, false);  // 7: flat token idx per expert (for gather)
             // int32_t end-offsets per expert for OneDNN grouped memory descriptor
             // offsets[e] = sum(n_0..n_e), the exclusive end index of expert e in the flat buffer
             layout layout_grouped_offsets(ov::Shape{expert_num}, ov::element::i32, cldnn::format::bfyx);
-            internal_buffers.emplace_back(layout_grouped_offsets, false);  // 11: grouped end-offsets
-            internal_buffers.emplace_back(layout_token_idx, false);        // 12: row_lut
+            internal_buffers.emplace_back(layout_grouped_offsets, false);  // 8: grouped end-offsets
+            internal_buffers.emplace_back(layout_token_idx, false);        // 9: row_lut
             if (dyn_quan) {
                 // Shared by the gate/up input and the down input, which is quantized after gate and up are done
                 const size_t gate_up_groups = dyn_quan_groups(MoE3GemmDynQuan::Projection::GATE_UP);
                 const size_t rows = token_num * max_topk;
                 const size_t row_groups = std::max(gate_up_groups, dyn_quan_groups(MoE3GemmDynQuan::Projection::DOWN));
-                internal_buffers.emplace_back(layout(ov::Shape{rows, row_groups}, ov::element::f16, cldnn::format::bfyx), false);  // 13
-                // The scales of the hidden states quantized once per token, gathered into 13
-                internal_buffers.emplace_back(layout(ov::Shape{token_num, gate_up_groups}, ov::element::f16, cldnn::format::bfyx), false);  // 14
+                internal_buffers.emplace_back(layout(ov::Shape{rows, row_groups}, ov::element::f16, cldnn::format::bfyx), false);  // 10
+                // The scales of the hidden states quantized once per token, gathered into 10
+                internal_buffers.emplace_back(layout(ov::Shape{token_num, gate_up_groups}, ov::element::f16, cldnn::format::bfyx), false);  // 11
             } else {
-                internal_buffers.emplace_back(layout_unused, false);  // 13: no quantized GEMM input in this call
-                internal_buffers.emplace_back(layout_unused, false);  // 14: no quantized hidden states in this call
+                internal_buffers.emplace_back(layout_unused, false);  // 10: no quantized GEMM input in this call
+                internal_buffers.emplace_back(layout_unused, false);  // 11: no quantized hidden states in this call
             }
             if (uses_int3_gemm()) {
                 const size_t rows = token_num * max_topk;
                 const size_t max_tiles = MoE3GemmInt3Gemm::get_max_tiles(expert_num, rows);
-                internal_buffers.emplace_back(layout(ov::Shape{max_tiles * 2}, ov::element::i32, cldnn::format::bfyx), false);  // 15
+                internal_buffers.emplace_back(layout(ov::Shape{max_tiles * 2}, ov::element::i32, cldnn::format::bfyx), false);  // 12
             }
         }
 
@@ -1771,10 +1759,10 @@ public:
                 return BufferDescriptor(get_slot_layout(input_layout, _weight_provider->resident_capacity(), expert_num), false, false);
             };
             for (size_t i = 0; i < 3; i++) {
-                internal_buffers.push_back(slots(static_cast<size_t>(MOE3GemmInputIndex::SCALE_0) + 3 * i));  // 16-18: scales
+                internal_buffers.push_back(slots(static_cast<size_t>(MOE3GemmInputIndex::SCALE_0) + 3 * i));  // 13-15: scales
             }
             for (size_t i = 0; i < 3; i++) {
-                internal_buffers.push_back(slots(static_cast<size_t>(MOE3GemmInputIndex::ZP_0) + 3 * i));  // 19-21: zero points
+                internal_buffers.push_back(slots(static_cast<size_t>(MOE3GemmInputIndex::ZP_0) + 3 * i));  // 16-18: zero points
             }
         }
         return internal_buffers;
@@ -3105,9 +3093,6 @@ public:
                         max_wgs);
         std::vector<memory::ptr> outputs{intermediates_memories[MOE_INTERNAL_BUFFER_TOKEN_IDX_PER_EXPERT],
                                          intermediates_memories[MOE_INTERNAL_BUFFER_GROUPED_OFFSETS],
-                                         intermediates_memories[MOE_INTERNAL_BUFFER_ACTIVATED_EXPERT_IDS],
-                                         intermediates_memories[MOE_INTERNAL_BUFFER_TOKEN_LEN_PER_ACTIVATED_EXPERT],
-                                         intermediates_memories[MOE_INTERNAL_BUFFER_ACTUAL_USED_EXPERT_NUM],
                                          intermediates_memories[MOE_INTERNAL_BUFFER_ROW_LUT]};
         if (uses_int3_gemm()) {
             outputs.push_back(intermediates_memories[MOE_INTERNAL_BUFFER_INT3_TILES]);

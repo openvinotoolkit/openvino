@@ -231,6 +231,7 @@ const std::vector<std::regex>& disabled_test_patterns() {
             // MoE patterns are not supported on the platforms without immad (fusion transformation are disabled)
             patterns.push_back(std::regex(R"(.*smoke_MoE3GemmCompressedFusion.*)"));
             patterns.push_back(std::regex(R"(.*smoke_MoEOffload.*)"));
+            patterns.push_back(std::regex(R"(.*smoke_MoEExpertSort.*)"));
             // Without immad the quantized K/V are dequantized before SDPA and sdpa_opt runs. Its multi-token kernel accumulates
             // Q*K^T in f16 (qk_acc in sdpa_opt.cl), which misses the f32 reference of these tests past their tolerance.
             // Re-enable once the sdpa_opt accumulation is fixed.
