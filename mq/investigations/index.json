@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 615,
+  "total": 616,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -6662,6 +6662,17 @@
       "category": "Network",
       "signature_hash": "688d70acdbdfc8ce",
       "pr_number": "40886"
+    },
+    {
+      "investigation_id": "2026-12-13-19-47-48-131-49149082166",
+      "run_id": "49149082166",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49149082166",
+      "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+      "timestamp": "2026-12-13T19:47:48Z",
+      "title": "Upload OpenVINO package artifact stalls (Upload progress stalled) and fails the Build job",
+      "category": "Network",
+      "signature_hash": "af6126c861e32c4e",
+      "pr_number": "40584"
     }
   ]
 }

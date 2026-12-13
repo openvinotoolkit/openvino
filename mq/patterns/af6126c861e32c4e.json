@@ -1,0 +1,20 @@
+{
+  "schema_version": "1.0",
+  "signature": "Upload progress stalled|Network",
+  "signature_hash": "af6126c861e32c4e",
+  "title": "Upload OpenVINO package artifact stalls (Upload progress stalled) and fails the Build job",
+  "category": "Network",
+  "count": 1,
+  "first_seen": "2026-12-13T19:47:48Z",
+  "last_seen": "2026-12-13T19:47:48Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/49149082166"
+  ],
+  "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/40584"
+  ],
+  "recent_timestamps": [
+    "2026-12-13T19:47:48Z"
+  ],
+  "rerun_search_string": "Upload progress stalled"
+}

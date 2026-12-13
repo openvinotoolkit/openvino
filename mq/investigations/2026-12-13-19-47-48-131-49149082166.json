@@ -1,0 +1,42 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-13-19-47-48-131-49149082166",
+  "timestamp": "2026-12-13T19:47:48Z",
+  "run_id": "49149082166",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49149082166",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "40584",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40584",
+  "author": "kwieloch-intel",
+  "category": "Network",
+  "title": "Upload OpenVINO package artifact stalls (Upload progress stalled) and fails the Build job",
+  "signature": "Upload progress stalled|Network",
+  "signature_hash": "af6126c861e32c4e",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build / Build",
+      "conclusion": "failure",
+      "symptom": "Step Upload OpenVINO package stalled at 134217728 bytes for about 10 minutes and failed with 'Upload progress stalled.'"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Overall status gate exits 1 because the Build job failed."
+    }
+  ],
+  "key_errors": [
+    "2026-12-13T19:24:05.1046131Z Uploaded bytes 134217728\n2026-12-13T19:33:59.9575274Z ##[error]Upload progress stalled.\n2026-12-13T19:40:52.0214101Z Uploaded bytes 142606336",
+    "2026-12-13T19:23:59.1451047Z \"ifNoFilesFound\": \"error\" (artifact openvino_package, path openvino_build/openvino_package.tar.gz)",
+    "2026-12-13T19:41:07.5600706Z ##[error]Process completed with exit code 1. (ci/gha_overall_status)"
+  ],
+  "root_cause": "The upload of the ~145 MB openvino_package.tar.gz archive to the GitHub artifact blob storage stopped making progress at 134217728 bytes from 19:24:05 to 19:33:59 UTC. The upload action then raised 'Upload progress stalled.' and the step was marked failed, which failed the Build job and therefore the ci/gha_overall_status gate. This is a transient network or artifact-service stall on the upload path. Compilation and packaging finished before this step, and the four changed files of PR 40584 (src/plugins/intel_gpu) do not touch packaging or artifact upload.",
+  "reproduction_steps": "N/A",
+  "recommended_actions": [
+    "Re-run the failed jobs of run 49149082166; the remediate_transient_failure job does this while the PR is still in the merge queue.",
+    "If the stall recurs for the same runner pool, check GitHub artifact service status and the network path of the aks-linux-16-cores-32gb runners.",
+    "CI owners may consider a retry around the openvino_package upload step for archives above 100 MB."
+  ],
+  "prevention_strategies": "Keep the 'Upload progress stalled' entry in .github/scripts/workflow_rerun/errors_to_look_for.json so the workflow rerunner re-runs such failures automatically. Consider a retry wrapper for large artifact uploads.",
+  "historical_context": "The string 'Upload progress stalled' is already approved in errors_to_look_for.json (ticket 152933, category Network), so no new rerun pattern is proposed. No earlier pattern record exists for signature af6126c861e32c4e. The related artifact failure 'Failed to CreateArtifact: Unable to make request: ECONNREFUSED' (pattern b6957c2b9e09de1c) is a different signature."
+}
