@@ -126,12 +126,27 @@ TEST(TransformationTests, SubtractFusionNeg) {
 }
 
 TEST(TransformationTests, SubtractFusionPreservesScalarVectorBroadcastRank) {
-    auto data = std::make_shared<opset1::Parameter>(element::i64, Shape{});
+    auto x = std::make_shared<opset1::Parameter>(element::i64, PartialShape{});
+    auto y = std::make_shared<opset1::Parameter>(element::i64, PartialShape{});
     auto mul_constant = opset1::Constant::create(element::i64, Shape{1}, {-1});
-    auto add_constant = opset1::Constant::create(element::i64, Shape{}, {-1});
-    auto mul = std::make_shared<opset1::Multiply>(data, mul_constant);
-    auto add = std::make_shared<opset1::Add>(mul, add_constant);
-    auto model = std::make_shared<Model>(add, ParameterVector{data});
+    auto mul = std::make_shared<opset1::Multiply>(y, mul_constant);
+    auto add = std::make_shared<opset1::Add>(x, mul);
+    auto model = std::make_shared<Model>(add, ParameterVector{x, y});
+
+    pass::Manager manager;
+    manager.register_pass<pass::SubtractFusion>();
+    manager.run_passes(model);
+
+    EXPECT_EQ(model->get_output_partial_shape(0), PartialShape{1});
+}
+
+TEST(TransformationTests, SubtractFusionPreservesScalarVectorBroadcastRankReversedAdd) {
+    auto x = std::make_shared<opset1::Parameter>(element::i64, PartialShape{});
+    auto y = std::make_shared<opset1::Parameter>(element::i64, PartialShape{});
+    auto mul_constant = opset1::Constant::create(element::i64, Shape{1}, {-1});
+    auto mul = std::make_shared<opset1::Multiply>(y, mul_constant);
+    auto add = std::make_shared<opset1::Add>(mul, x);
+    auto model = std::make_shared<Model>(add, ParameterVector{x, y});
 
     pass::Manager manager;
     manager.register_pass<pass::SubtractFusion>();
@@ -141,14 +156,14 @@ TEST(TransformationTests, SubtractFusionPreservesScalarVectorBroadcastRank) {
 }
 
 TEST(TransformationTests, SubtractFusionPreservesConcatRankAfterScalarBroadcast) {
-    auto data = std::make_shared<opset1::Parameter>(element::i64, Shape{});
+    auto x = std::make_shared<opset1::Parameter>(element::i64, PartialShape{});
+    auto y = std::make_shared<opset1::Parameter>(element::i64, PartialShape{});
     auto mul_constant = opset1::Constant::create(element::i64, Shape{1}, {-1});
-    auto add_constant = opset1::Constant::create(element::i64, Shape{}, {-1});
     auto tail = opset1::Constant::create(element::i64, Shape{2}, {4, 3});
-    auto mul = std::make_shared<opset1::Multiply>(data, mul_constant);
-    auto add = std::make_shared<opset1::Add>(mul, add_constant);
+    auto mul = std::make_shared<opset1::Multiply>(y, mul_constant);
+    auto add = std::make_shared<opset1::Add>(mul, x);
     auto concat = std::make_shared<opset1::Concat>(OutputVector{add, tail}, 0);
-    auto model = std::make_shared<Model>(concat, ParameterVector{data});
+    auto model = std::make_shared<Model>(concat, ParameterVector{x, y});
 
     pass::Manager manager;
     manager.register_pass<pass::SubtractFusion>();
