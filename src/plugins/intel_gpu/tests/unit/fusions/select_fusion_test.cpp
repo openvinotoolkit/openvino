@@ -598,3 +598,43 @@ TEST(select_eltwise_fusion_regression, legacy_mixed_rank_peer_is_not_fused_into_
     const auto values = get_output_values_to_float(net, outputs.begin()->second);
     EXPECT_EQ(values, std::vector<float>({2.0f, 2.0f, 3.0f, 3.0f}));
 }
+
+// The select output shape is inferred from the select inputs only, so a broadcast that keeps the rank but widens a dimension
+// must stay in a standalone eltwise. The peer {1,2,1,2} aligns to {1,1,2,1,2} and widens z from 1 to 2.
+TEST(select_eltwise_fusion_regression, shape_changing_broadcast_is_not_fused_into_select) {
+    auto& engine = get_test_engine();
+    const layout select_layout{ov::Shape{1, 2, 1, 1, 2}, data_types::f32, format::bfzyx};
+    const layout mask_layout{ov::Shape{1, 2, 1, 1, 2}, data_types::i8, format::bfzyx};
+    const layout peer_layout{ov::Shape{1, 2, 1, 2}, data_types::f32, format::bfyx};
+    auto mask = engine.allocate_memory(mask_layout);
+    auto lhs = engine.allocate_memory(select_layout);
+    auto other = engine.allocate_memory(select_layout);
+    auto peer = engine.allocate_memory(peer_layout);
+    set_values(mask, std::vector<int8_t>(4, 1));
+    set_values(lhs, std::vector<float>{1.0f, 2.0f, 3.0f, 4.0f});
+    set_values(other, std::vector<float>(4, 0.0f));
+    set_values(peer, std::vector<float>{10.0f, 20.0f, 30.0f, 40.0f});
+
+    topology topology(input_layout("mask", mask_layout),
+                      input_layout("lhs", select_layout),
+                      input_layout("other", select_layout),
+                      data("peer", peer),
+                      cldnn::select("select", input_info("mask"), input_info("lhs"), input_info("other")),
+                      eltwise("arithmetic", {input_info("select"), input_info("peer")}, eltwise_mode::sum, data_types::f32),
+                      reorder("out", input_info("arithmetic"), format::bfzyx, data_types::f32));
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    network net(engine, topology, config);
+    net.set_input_data("mask", mask);
+    net.set_input_data("lhs", lhs);
+    net.set_input_data("other", other);
+
+    EXPECT_FALSE(is_fused_into_select(net, "arithmetic"));
+    EXPECT_EQ(net.get_primitive("out")->get_output_layout().get_partial_shape(), ov::PartialShape({1, 2, 2, 1, 2}));
+
+    const auto outputs = net.execute();
+    const auto values = get_output_values_to_float(net, outputs.begin()->second);
+    EXPECT_EQ(values, std::vector<float>({11.0f, 22.0f, 31.0f, 42.0f, 13.0f, 24.0f, 33.0f, 44.0f}));
+}
