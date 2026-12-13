@@ -108,8 +108,11 @@ ov::element::TypeVector FullyConnected::getSupportedCompressedActivationsTypes()
 #if defined(OPENVINO_ARCH_X86_64)
     // f16 is accepted only for fp8 weights, see isSupportedCompressedOperation()
     return {Type_t::f32, Type_t::bf16, Type_t::f16};
-#elif defined(OV_CPU_WITH_KLEIDIAI)
+#elif defined(OV_CPU_WITH_KLEIDIAI) && !defined(_MSC_VER)
+    // MSVC builds only the KleidiAI assembly kernels, which do not include the f16 ones
     return {Type_t::f32, Type_t::f16};
+#elif defined(OV_CPU_WITH_KLEIDIAI)
+    return {Type_t::f32};
 #else
     return {};
 #endif

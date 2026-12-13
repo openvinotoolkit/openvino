@@ -56,8 +56,8 @@ inline void ConvertToCPUSpecificOpset(std::shared_ptr<ov::Model>& model, const C
     manager.set_per_pass_validation(false);
 
 #if !defined(OPENVINO_ARCH_X86_64) && !defined(OV_CPU_WITH_KLEIDIAI)
-    // This build has no GatherMatmul executor (e.g. MSVC ARM64, which leaves out the KleidiAI executors), so split
-    // GroupedMatMul into MatMul ops where possible instead of lowering it to GatherMatmul.
+    // This build has no GatherMatmul executor (e.g. RISC-V or 32-bit ARM), so split GroupedMatMul into MatMul ops
+    // where possible instead of lowering it to GatherMatmul.
     CPU_REGISTER_PASS_COMMON(manager, ov::pass::ConvertGroupedMatMulToMatMul);
 #endif
     // Convert public GroupedMatMul-17 into the internal GatherMatmul.

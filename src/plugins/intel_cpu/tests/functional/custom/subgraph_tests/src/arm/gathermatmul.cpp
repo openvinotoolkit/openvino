@@ -36,10 +36,13 @@ std::vector<ov::AnyMap> generate_f32_config() {
              {ov::hint::inference_precision.name(), ov::element::f32}}};
 }
 
+#if !defined(_MSC_VER)
+// MSVC builds only the KleidiAI assembly kernels, which do not include the f16 ones
 std::vector<ov::AnyMap> generate_f16_config() {
     return {{{ov::hint::dynamic_quantization_group_size.name(), std::numeric_limits<uint64_t>::max()},
              {ov::hint::inference_precision.name(), ov::element::f16}}};
 }
+#endif
 
 const std::vector<std::pair<ov::element::Type, int>> weights_precision_and_group_size = {
     {ov::element::i8, -1},
@@ -104,6 +107,7 @@ INSTANTIATE_TEST_SUITE_P(
     ::testing::ValuesIn(compressed_weights_params({MoEType::MoE3GeMM}, MoEActivationType::GELU, generate_f32_config())),
     MoECompressedWeightsSubgraphTest::getTestCaseName);
 
+#if !defined(_MSC_VER)
 INSTANTIATE_TEST_SUITE_P(
     smoke_MoeCompressedWeights_f16,
     MoECompressedWeightsSubgraphTest,
@@ -115,6 +119,7 @@ INSTANTIATE_TEST_SUITE_P(
     MoECompressedWeightsSubgraphTest,
     ::testing::ValuesIn(compressed_weights_params({MoEType::MoE3GeMM}, MoEActivationType::GELU, generate_f16_config())),
     MoECompressedWeightsSubgraphTest::getTestCaseName);
+#endif
 
 }  // namespace test
 }  // namespace ov

@@ -168,7 +168,8 @@ ov::element::TypeVector GatherMatmul::getSupportedCompressedActivationsTypes() {
     using ov::element::Type_t;
 #if defined(OPENVINO_ARCH_X86_64)
     return utils::supported_compressed_activations_types();
-#elif defined(OV_CPU_WITH_KLEIDIAI)
+#elif defined(OV_CPU_WITH_KLEIDIAI) && !defined(_MSC_VER)
+    // MSVC builds only the KleidiAI assembly kernels, which do not include the f16 ones
     return {Type_t::f32, Type_t::f16};
 #else
     return {Type_t::f32};

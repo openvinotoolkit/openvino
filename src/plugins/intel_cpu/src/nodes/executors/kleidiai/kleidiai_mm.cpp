@@ -82,6 +82,10 @@ bool MatMulKleidiAIExecutor::isSupportedActivation(Algorithm algorithm) {
 
 bool MatMulKleidiAIExecutor::supports(const FCConfig& config) {
     VERIFY(hasArmISASupport(ArmISA::ASIMD), UNSUPPORTED_ISA);
+#if defined(_MSC_VER)
+    // MSVC builds only the KleidiAI assembly kernels, which do not include the f16 ones
+    VERIFY(config.descs.at(ARG_SRC)->getPrecision() != element::f16, UNSUPPORTED_SRC_PRECISIONS);
+#endif
 
     // ASYM INT4 groupwise kernel is N×K only (no K×N variant)
     const auto& weiPrec = config.descs.at(ARG_WEI)->getPrecision();

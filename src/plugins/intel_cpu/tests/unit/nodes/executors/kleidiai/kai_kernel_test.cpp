@@ -69,32 +69,34 @@ const std::vector<MemoryFormat> kMemoryFormats = {
     // F32
     {.srcPrc = ov::element::f32, .weiPrc = ov::element::f32, .grouped = false, .asym = false, .transposed = false},
     {.srcPrc = ov::element::f32, .weiPrc = ov::element::f32, .grouped = false, .asym = false, .transposed = true},
-
-    // F16
-    {.srcPrc = ov::element::f16, .weiPrc = ov::element::f16, .grouped = false, .asym = false, .transposed = false},
-    {.srcPrc = ov::element::f16, .weiPrc = ov::element::f16, .grouped = false, .asym = false, .transposed = true},
-
     // I8
     {.srcPrc = ov::element::f32, .weiPrc = ov::element::i8, .grouped = false, .asym = false, .transposed = false},
     {.srcPrc = ov::element::f32, .weiPrc = ov::element::i8, .grouped = false, .asym = false, .transposed = true},
-    {.srcPrc = ov::element::f16, .weiPrc = ov::element::i8, .grouped = false, .asym = false, .transposed = false},
-    {.srcPrc = ov::element::f16, .weiPrc = ov::element::i8, .grouped = false, .asym = false, .transposed = true},
-
     // I4 per-channel
     {.srcPrc = ov::element::f32, .weiPrc = ov::element::i4, .grouped = false, .asym = false, .transposed = false},
     {.srcPrc = ov::element::f32, .weiPrc = ov::element::i4, .grouped = false, .asym = false, .transposed = true},
-    {.srcPrc = ov::element::f16, .weiPrc = ov::element::i4, .grouped = false, .asym = false, .transposed = false},
-    {.srcPrc = ov::element::f16, .weiPrc = ov::element::i4, .grouped = false, .asym = false, .transposed = true},
-
     // I4 groupwise
     {.srcPrc = ov::element::f32, .weiPrc = ov::element::i4, .grouped = true, .asym = false, .transposed = false},
     {.srcPrc = ov::element::f32, .weiPrc = ov::element::i4, .grouped = true, .asym = false, .transposed = true},
-    {.srcPrc = ov::element::f16, .weiPrc = ov::element::i4, .grouped = true, .asym = false, .transposed = false},
-    {.srcPrc = ov::element::f16, .weiPrc = ov::element::i4, .grouped = true, .asym = false, .transposed = true},
-
     // U4 asymmetric groupwise
     {.srcPrc = ov::element::f32, .weiPrc = ov::element::u4, .grouped = true, .asym = true, .transposed = false},
+#if !defined(_MSC_VER)
+    // f16 activations. MSVC builds only the KleidiAI assembly kernels, which do not include the f16 ones.
+    // F16
+    {.srcPrc = ov::element::f16, .weiPrc = ov::element::f16, .grouped = false, .asym = false, .transposed = false},
+    {.srcPrc = ov::element::f16, .weiPrc = ov::element::f16, .grouped = false, .asym = false, .transposed = true},
+    // I8
+    {.srcPrc = ov::element::f16, .weiPrc = ov::element::i8, .grouped = false, .asym = false, .transposed = false},
+    {.srcPrc = ov::element::f16, .weiPrc = ov::element::i8, .grouped = false, .asym = false, .transposed = true},
+    // I4 per-channel
+    {.srcPrc = ov::element::f16, .weiPrc = ov::element::i4, .grouped = false, .asym = false, .transposed = false},
+    {.srcPrc = ov::element::f16, .weiPrc = ov::element::i4, .grouped = false, .asym = false, .transposed = true},
+    // I4 groupwise
+    {.srcPrc = ov::element::f16, .weiPrc = ov::element::i4, .grouped = true, .asym = false, .transposed = false},
+    {.srcPrc = ov::element::f16, .weiPrc = ov::element::i4, .grouped = true, .asym = false, .transposed = true},
+    // U4 asymmetric groupwise
     {.srcPrc = ov::element::f16, .weiPrc = ov::element::u4, .grouped = true, .asym = true, .transposed = false},
+#endif
 };
 
 struct ShapeInfo {

@@ -25,6 +25,7 @@
 #include "openvino/core/except.hpp"
 #include "openvino/core/parallel.hpp"
 #include "openvino/core/type/element_type.hpp"
+#include "openvino/core/type/float16.hpp"
 #include "utils/arm_isa_support.h"
 #include "utils/debug_capabilities.h"
 
@@ -35,8 +36,10 @@
 
 // Headers for F32_I8_NEON_CHANNEL_SYM
 #include "kai/ukernels/matmul/matmul_clamp_f32_qai8dxp_qsi8cxp/kai_matmul_clamp_f32_qai8dxp1x4_qsi8cxp4x4_1x4_neon_dotprod.h"
-#include "kai/ukernels/matmul/matmul_clamp_f32_qai8dxp_qsi8cxp/kai_matmul_clamp_f32_qai8dxp1x8_qsi8cxp4x8_1x4_neon_dotprod.h"
-#include "kai/ukernels/matmul/matmul_clamp_f32_qai8dxp_qsi8cxp/kai_matmul_clamp_f32_qai8dxp4x4_qsi8cxp4x4_16x4_neon_dotprod.h"
+#if !defined(_MSC_VER)
+#    include "kai/ukernels/matmul/matmul_clamp_f32_qai8dxp_qsi8cxp/kai_matmul_clamp_f32_qai8dxp1x8_qsi8cxp4x8_1x4_neon_dotprod.h"
+#    include "kai/ukernels/matmul/matmul_clamp_f32_qai8dxp_qsi8cxp/kai_matmul_clamp_f32_qai8dxp4x4_qsi8cxp4x4_16x4_neon_dotprod.h"
+#endif
 #include "kai/ukernels/matmul/matmul_clamp_f32_qai8dxp_qsi8cxp/kai_matmul_clamp_f32_qai8dxp4x8_qsi8cxp4x8_16x4_neon_i8mm.h"
 #include "kai/ukernels/matmul/matmul_clamp_f32_qai8dxp_qsi8cxp/kai_matmul_clamp_f32_qai8dxp_qsi8cxp_interface.h"
 #include "kai/ukernels/matmul/pack/kai_lhs_quant_pack_qai8dxp_f32.h"
@@ -44,8 +47,10 @@
 #include "kai/ukernels/matmul/pack/kai_rhs_pack_nxk_qsi8cxp_qsi8cx_neon.h"
 
 // Headers for F32_I4_NEON_CHANNEL_SYM
-#include "kai/ukernels/matmul/matmul_clamp_f32_qai8dxp_qsi4cxp/kai_matmul_clamp_f32_qai8dxp1x4_qsi4cxp4x4_1x4_neon_dotprod.h"
-#include "kai/ukernels/matmul/matmul_clamp_f32_qai8dxp_qsi4cxp/kai_matmul_clamp_f32_qai8dxp1x8_qsi4cxp8x8_1x8x32_neon_dotprod.h"
+#if !defined(_MSC_VER)
+#    include "kai/ukernels/matmul/matmul_clamp_f32_qai8dxp_qsi4cxp/kai_matmul_clamp_f32_qai8dxp1x4_qsi4cxp4x4_1x4_neon_dotprod.h"
+#    include "kai/ukernels/matmul/matmul_clamp_f32_qai8dxp_qsi4cxp/kai_matmul_clamp_f32_qai8dxp1x8_qsi4cxp8x8_1x8x32_neon_dotprod.h"
+#endif
 #include "kai/ukernels/matmul/matmul_clamp_f32_qai8dxp_qsi4cxp/kai_matmul_clamp_f32_qai8dxp4x8_qsi4cxp4x4_16x4x32_neon_dotprod.h"
 #include "kai/ukernels/matmul/matmul_clamp_f32_qai8dxp_qsi4cxp/kai_matmul_clamp_f32_qai8dxp4x8_qsi4cxp8x8_8x8x32_neon_i8mm.h"
 #include "kai/ukernels/matmul/matmul_clamp_f32_qai8dxp_qsi4cxp/kai_matmul_clamp_f32_qai8dxp_qsi4cxp_interface.h"
@@ -69,27 +74,30 @@
 #include "kai/ukernels/matmul/pack/kai_lhs_quant_pack_qsi8d32pscalef32_f32_neon.h"
 #include "kai/ukernels/matmul/pack/kai_rhs_pack_nxk_qai4c32p_qau4c32s0s1_f32_f32_f32_neon.h"
 
+// MSVC builds only the KleidiAI assembly kernels, which do not include the f16 ones
+#if !defined(_MSC_VER)
 // Headers for F16_I4_NEON_GROUP_ASYM and F16_I4_NEON_GROUP_SYM
-#include "kai/ukernels/matmul/matmul_clamp_f16_qsi8d32p_qai4c32p/kai_matmul_clamp_f16_qsi8d32p1x8_qai4c32p4x8_1x4_neon_dotprod.h"
-#include "kai/ukernels/matmul/matmul_clamp_f16_qsi8d32p_qai4c32p/kai_matmul_clamp_f16_qsi8d32p4x8_qai4c32p4x8_8x4_neon_i8mm.h"
-#include "kai/ukernels/matmul/matmul_clamp_f16_qsi8d32p_qai4c32p/kai_matmul_clamp_f16_qsi8d32p_qai4c32p_interface.h"
-#include "kai/ukernels/matmul/pack/kai_lhs_quant_pack_qsi8d32pscalef32_f16_neon.h"
+#    include "kai/ukernels/matmul/matmul_clamp_f16_qsi8d32p_qai4c32p/kai_matmul_clamp_f16_qsi8d32p1x8_qai4c32p4x8_1x4_neon_dotprod.h"
+#    include "kai/ukernels/matmul/matmul_clamp_f16_qsi8d32p_qai4c32p/kai_matmul_clamp_f16_qsi8d32p4x8_qai4c32p4x8_8x4_neon_i8mm.h"
+#    include "kai/ukernels/matmul/matmul_clamp_f16_qsi8d32p_qai4c32p/kai_matmul_clamp_f16_qsi8d32p_qai4c32p_interface.h"
+#    include "kai/ukernels/matmul/pack/kai_lhs_quant_pack_qsi8d32pscalef32_f16_neon.h"
 
 // Headers for F16_NEON_MLA
-#include "kai/ukernels/matmul/matmul_clamp_f16_f16_f16p/kai_matmul_clamp_f16_f16_f16p16x1biasf16_6x16x8_neon_mla.h"
-#include "kai/ukernels/matmul/matmul_clamp_f16_f16_f16p/kai_matmul_clamp_f16_f16_f16p_interface.h"
-#include "kai/ukernels/matmul/pack/kai_rhs_pack_kxn_f16p16x1biasf16_f16_f16_neon.h"
+#    include "kai/ukernels/matmul/matmul_clamp_f16_f16_f16p/kai_matmul_clamp_f16_f16_f16p16x1biasf16_6x16x8_neon_mla.h"
+#    include "kai/ukernels/matmul/matmul_clamp_f16_f16_f16p/kai_matmul_clamp_f16_f16_f16p_interface.h"
+#    include "kai/ukernels/matmul/pack/kai_rhs_pack_kxn_f16p16x1biasf16_f16_f16_neon.h"
 
 // Headers for F16_I8_NEON_CHANNEL_SYM
-#include "kai/ukernels/matmul/matmul_clamp_f16_qai8dxp_qsi8cxp/kai_matmul_clamp_f16_qai8dxp1x8_qsi8cxp4x8_1x4_neon_dotprod.h"
-#include "kai/ukernels/matmul/matmul_clamp_f16_qai8dxp_qsi8cxp/kai_matmul_clamp_f16_qai8dxp4x8_qsi8cxp4x8_16x4_neon_i8mm.h"
-#include "kai/ukernels/matmul/matmul_clamp_f16_qai8dxp_qsi8cxp/kai_matmul_clamp_f16_qai8dxp_qsi8cxp_interface.h"
-#include "kai/ukernels/matmul/pack/kai_lhs_quant_pack_qai8dxp_f16_neon.h"
+#    include "kai/ukernels/matmul/matmul_clamp_f16_qai8dxp_qsi8cxp/kai_matmul_clamp_f16_qai8dxp1x8_qsi8cxp4x8_1x4_neon_dotprod.h"
+#    include "kai/ukernels/matmul/matmul_clamp_f16_qai8dxp_qsi8cxp/kai_matmul_clamp_f16_qai8dxp4x8_qsi8cxp4x8_16x4_neon_i8mm.h"
+#    include "kai/ukernels/matmul/matmul_clamp_f16_qai8dxp_qsi8cxp/kai_matmul_clamp_f16_qai8dxp_qsi8cxp_interface.h"
+#    include "kai/ukernels/matmul/pack/kai_lhs_quant_pack_qai8dxp_f16_neon.h"
 
 // Headers for F16_I4_NEON_CHANNEL_SYM
-#include "kai/ukernels/matmul/matmul_clamp_f16_qai8dxp_qsi4cxp/kai_matmul_clamp_f16_qai8dxp1x8_qsi4cxp4x8_1x4_neon_dotprod.h"
-#include "kai/ukernels/matmul/matmul_clamp_f16_qai8dxp_qsi4cxp/kai_matmul_clamp_f16_qai8dxp4x8_qsi4cxp4x8_16x4_neon_i8mm.h"
-#include "kai/ukernels/matmul/matmul_clamp_f16_qai8dxp_qsi4cxp/kai_matmul_clamp_f16_qai8dxp_qsi4cxp_interface.h"
+#    include "kai/ukernels/matmul/matmul_clamp_f16_qai8dxp_qsi4cxp/kai_matmul_clamp_f16_qai8dxp1x8_qsi4cxp4x8_1x4_neon_dotprod.h"
+#    include "kai/ukernels/matmul/matmul_clamp_f16_qai8dxp_qsi4cxp/kai_matmul_clamp_f16_qai8dxp4x8_qsi4cxp4x8_16x4_neon_i8mm.h"
+#    include "kai/ukernels/matmul/matmul_clamp_f16_qai8dxp_qsi4cxp/kai_matmul_clamp_f16_qai8dxp_qsi4cxp_interface.h"
+#endif
 
 #define KAI_KERNEL_SUPPORTS(condition, failure_reason)    \
     do {                                                  \
@@ -152,7 +160,7 @@ float* uKernelBase::getBiasAsFloat(std::vector<float>& biasMem) {
         return memory.at(ARG_BIAS)->getDataAs<float>();
     }
     if (memory.at(ARG_BIAS)->getDescPtr()->getPrecision() == element::f16) {
-        auto* biasf16ptr = static_cast<float16_t*>(memory.at(ARG_BIAS)->getData());
+        const auto* biasf16ptr = static_cast<const ov::float16*>(memory.at(ARG_BIAS)->getData());
         biasMem.resize(N);
         for (size_t i = 0; i < N; ++i) {
             biasMem[i] = biasf16ptr[i];
@@ -168,7 +176,7 @@ float* uKernelBase::getScalesAsFloat(std::vector<float>& scalesMem, bool isTrans
     }
     float* retVal = nullptr;
     if (memory.at(ARG_WEI | ARG_ATTR_SCALES)->getDescPtr()->getPrecision() == element::f16) {
-        auto* scalesF16Ptr = static_cast<float16_t*>(memory.at(ARG_WEI | ARG_ATTR_SCALES)->getData());
+        const auto* scalesF16Ptr = static_cast<const ov::float16*>(memory.at(ARG_WEI | ARG_ATTR_SCALES)->getData());
         size_t scalesTotalDim = memory.at(ARG_WEI | ARG_ATTR_SCALES)->getDescPtr()->getShape().getElementsCount();
         scalesMem.resize(scalesTotalDim);
         for (size_t i = 0; i < scalesTotalDim; ++i) {
@@ -197,6 +205,7 @@ float* uKernelBase::getScalesAsFloat(std::vector<float>& scalesMem, bool isTrans
     return retVal;
 }
 
+#if !defined(_MSC_VER)
 template <>
 class uKernel<KAIKernelTag::F16_I4_NEON_GROUP_ASYM> : public uKernelBase {
 private:
@@ -624,6 +633,7 @@ public:
         });
     }
 };
+#endif  // !defined(_MSC_VER)
 
 // uKernel specialized for FP32
 template <>
@@ -744,6 +754,7 @@ public:
     }
 };
 
+#if !defined(_MSC_VER)
 // uKernel specialized for FP16
 template <>
 class uKernel<KAIKernelTag::F16_NEON_MLA> : public uKernelBase {
@@ -852,6 +863,7 @@ public:
         });
     }
 };
+#endif  // !defined(_MSC_VER)
 
 template <>
 class uKernel<KAIKernelTag::F32_I8_NEON_CHANNEL_SYM> : public uKernelBase {
@@ -860,6 +872,7 @@ private:
     const bool hasI8mm = hasArmISASupport(ArmISA::I8MM);
     using uKernelInterfaceType = kai_matmul_clamp_f32_qai8dxp_qsi8cxp_ukernel;
 
+#if !defined(_MSC_VER)
     static constexpr uKernelInterfaceType dotprod_gemv_4x8{
         kai_get_m_step_matmul_clamp_f32_qai8dxp1x8_qsi8cxp4x8_1x4_neon_dotprod,
         kai_get_n_step_matmul_clamp_f32_qai8dxp1x8_qsi8cxp4x8_1x4_neon_dotprod,
@@ -872,6 +885,7 @@ private:
         kai_get_dst_offset_matmul_clamp_f32_qai8dxp1x8_qsi8cxp4x8_1x4_neon_dotprod,
         kai_get_dst_size_matmul_clamp_f32_qai8dxp1x8_qsi8cxp4x8_1x4_neon_dotprod,
         kai_run_matmul_clamp_f32_qai8dxp1x8_qsi8cxp4x8_1x4_neon_dotprod};
+#endif
 
     static constexpr uKernelInterfaceType i8mm_gemm_4x8{
         kai_get_m_step_matmul_clamp_f32_qai8dxp4x8_qsi8cxp4x8_16x4_neon_i8mm,
@@ -899,6 +913,7 @@ private:
         kai_get_dst_size_matmul_clamp_f32_qai8dxp1x4_qsi8cxp4x4_1x4_neon_dotprod,
         kai_run_matmul_clamp_f32_qai8dxp1x4_qsi8cxp4x4_1x4_neon_dotprod};
 
+#if !defined(_MSC_VER)
     static constexpr uKernelInterfaceType dotprod_gemm_4x4{
         kai_get_m_step_matmul_clamp_f32_qai8dxp4x4_qsi8cxp4x4_16x4_neon_dotprod,
         kai_get_n_step_matmul_clamp_f32_qai8dxp4x4_qsi8cxp4x4_16x4_neon_dotprod,
@@ -911,6 +926,13 @@ private:
         kai_get_dst_offset_matmul_clamp_f32_qai8dxp4x4_qsi8cxp4x4_16x4_neon_dotprod,
         kai_get_dst_size_matmul_clamp_f32_qai8dxp4x4_qsi8cxp4x4_16x4_neon_dotprod,
         kai_run_matmul_clamp_f32_qai8dxp4x4_qsi8cxp4x4_16x4_neon_dotprod};
+#endif
+#if defined(_MSC_VER)
+    // MSVC builds only the KleidiAI assembly kernels, which do not include the 1x8 dotprod GEMV and the 16x4 dotprod
+    // GEMM: the i8mm GEMM runs M == 1 too, and the dotprod GEMV runs every M
+    static constexpr uKernelInterfaceType dotprod_gemv_4x8 = i8mm_gemm_4x8;
+    static constexpr uKernelInterfaceType dotprod_gemm_4x4 = dotprod_gemv_4x4;
+#endif
 
     [[nodiscard]] const uKernelInterfaceType& getuKernelInterface(size_t M) const {
         if (hasI8mm) {
@@ -1046,6 +1068,7 @@ public:
     }
 };
 
+#if !defined(_MSC_VER)
 template <>
 class uKernel<KAIKernelTag::F16_I8_NEON_CHANNEL_SYM> : public uKernelBase {
 private:
@@ -1211,6 +1234,7 @@ public:
         });
     }
 };
+#endif  // !defined(_MSC_VER)
 
 template <>
 class uKernel<KAIKernelTag::F32_I4_NEON_CHANNEL_SYM> : public uKernelBase {
@@ -1219,6 +1243,7 @@ private:
     const bool hasI8mm = hasArmISASupport(ArmISA::I8MM);
     using uKernelInterfaceType = kai_matmul_clamp_f32_qai8dxp_qsi4cxp_ukernel;
 
+#if !defined(_MSC_VER)
     static constexpr uKernelInterfaceType dotprod_gemv_8x8{
         kai_get_m_step_matmul_clamp_f32_qai8dxp1x8_qsi4cxp8x8_1x8x32_neon_dotprod,
         kai_get_n_step_matmul_clamp_f32_qai8dxp1x8_qsi4cxp8x8_1x8x32_neon_dotprod,
@@ -1231,6 +1256,7 @@ private:
         kai_get_dst_offset_matmul_clamp_f32_qai8dxp1x8_qsi4cxp8x8_1x8x32_neon_dotprod,
         kai_get_dst_size_matmul_clamp_f32_qai8dxp1x8_qsi4cxp8x8_1x8x32_neon_dotprod,
         kai_run_matmul_clamp_f32_qai8dxp1x8_qsi4cxp8x8_1x8x32_neon_dotprod};
+#endif
 
     static constexpr uKernelInterfaceType i8mm_gemm_8x8{
         kai_get_m_step_matmul_clamp_f32_qai8dxp4x8_qsi4cxp8x8_8x8x32_neon_i8mm,
@@ -1245,6 +1271,7 @@ private:
         kai_get_dst_size_matmul_clamp_f32_qai8dxp4x8_qsi4cxp8x8_8x8x32_neon_i8mm,
         kai_run_matmul_clamp_f32_qai8dxp4x8_qsi4cxp8x8_8x8x32_neon_i8mm};
 
+#if !defined(_MSC_VER)
     static constexpr uKernelInterfaceType dotprod_gemv_4x4{
         kai_get_m_step_matmul_clamp_f32_qai8dxp1x4_qsi4cxp4x4_1x4_neon_dotprod,
         kai_get_n_step_matmul_clamp_f32_qai8dxp1x4_qsi4cxp4x4_1x4_neon_dotprod,
@@ -1257,6 +1284,7 @@ private:
         kai_get_dst_offset_matmul_clamp_f32_qai8dxp1x4_qsi4cxp4x4_1x4_neon_dotprod,
         kai_get_dst_size_matmul_clamp_f32_qai8dxp1x4_qsi4cxp4x4_1x4_neon_dotprod,
         kai_run_matmul_clamp_f32_qai8dxp1x4_qsi4cxp4x4_1x4_neon_dotprod};
+#endif
 
     static constexpr uKernelInterfaceType dotprod_gemm_4x4{
         kai_get_m_step_matmul_clamp_f32_qai8dxp4x8_qsi4cxp4x4_16x4x32_neon_dotprod,
@@ -1270,6 +1298,11 @@ private:
         kai_get_dst_offset_matmul_clamp_f32_qai8dxp4x8_qsi4cxp4x4_16x4x32_neon_dotprod,
         kai_get_dst_size_matmul_clamp_f32_qai8dxp4x8_qsi4cxp4x4_16x4x32_neon_dotprod,
         kai_run_matmul_clamp_f32_qai8dxp4x8_qsi4cxp4x4_16x4x32_neon_dotprod};
+#if defined(_MSC_VER)
+    // MSVC builds only the KleidiAI assembly kernels, which do not include the dotprod GEMVs: each GEMM runs M == 1 too
+    static constexpr uKernelInterfaceType dotprod_gemv_8x8 = i8mm_gemm_8x8;
+    static constexpr uKernelInterfaceType dotprod_gemv_4x4 = dotprod_gemm_4x4;
+#endif
 
     [[nodiscard]] const uKernelInterfaceType& getuKernelInterface(size_t M) const {
         if (hasI8mm) {
@@ -1432,6 +1465,7 @@ public:
     }
 };
 
+#if !defined(_MSC_VER)
 template <>
 class uKernel<KAIKernelTag::F16_I4_NEON_CHANNEL_SYM> : public uKernelBase {
 private:
@@ -1624,6 +1658,7 @@ public:
         });
     }
 };
+#endif  // !defined(_MSC_VER)
 
 template <>
 class uKernel<KAIKernelTag::F32_I4_NEON_GROUP_SYM> : public uKernelBase {
@@ -2130,15 +2165,18 @@ public:
 
 kaiFactory::kaiFactory() {
     registry = {REGISTER_KERNEL(KAIKernelTag::F32_NEON_MLA),
-                REGISTER_KERNEL(KAIKernelTag::F16_NEON_MLA),
-                REGISTER_KERNEL(KAIKernelTag::F16_I4_NEON_GROUP_ASYM),
-                REGISTER_KERNEL(KAIKernelTag::F16_I4_NEON_GROUP_SYM),
                 REGISTER_KERNEL(KAIKernelTag::F32_I4_NEON_GROUP_ASYM),
                 REGISTER_KERNEL(KAIKernelTag::F32_I4_NEON_GROUP_SYM),
                 REGISTER_KERNEL(KAIKernelTag::F32_I4_NEON_CHANNEL_SYM),
-                REGISTER_KERNEL(KAIKernelTag::F16_I4_NEON_CHANNEL_SYM),
                 REGISTER_KERNEL(KAIKernelTag::F32_I8_NEON_CHANNEL_SYM),
-                REGISTER_KERNEL(KAIKernelTag::F16_I8_NEON_CHANNEL_SYM)};
+#if !defined(_MSC_VER)
+                REGISTER_KERNEL(KAIKernelTag::F16_NEON_MLA),
+                REGISTER_KERNEL(KAIKernelTag::F16_I4_NEON_GROUP_ASYM),
+                REGISTER_KERNEL(KAIKernelTag::F16_I4_NEON_GROUP_SYM),
+                REGISTER_KERNEL(KAIKernelTag::F16_I4_NEON_CHANNEL_SYM),
+                REGISTER_KERNEL(KAIKernelTag::F16_I8_NEON_CHANNEL_SYM)
+#endif
+    };
 }
 ConstructorFuncPtr kaiFactory::getKernelBuilder(const FCConfig& config, size_t K) {
     for (const auto& [isSupported, constructor] : registry) {

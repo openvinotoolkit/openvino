@@ -25,7 +25,11 @@ using namespace ov::test::utils;
 
 const std::vector<ov::AnyMap> dyn_quant_configs_kleidiai = {
     {ov::hint::dynamic_quantization_group_size(UINT64_MAX), ov::hint::inference_precision(ov::element::f32)},
-    {ov::hint::dynamic_quantization_group_size(UINT64_MAX), ov::hint::inference_precision(ov::element::f16)}};
+#if !defined(_MSC_VER)
+    // MSVC builds only the KleidiAI assembly kernels, which do not include the f16 ones
+    {ov::hint::dynamic_quantization_group_size(UINT64_MAX), ov::hint::inference_precision(ov::element::f16)},
+#endif
+};
 // The KleidiAI executor fuses an activation only into an f32 output
 const ov::AnyMap enable_dyn_quant_config_kleidiai = {ov::hint::dynamic_quantization_group_size(UINT64_MAX),
                                                      ov::hint::inference_precision(ov::element::f32)};
@@ -276,7 +280,11 @@ const std::vector<MatMulDecompressionShapeParams> input_shapes_with_groups = {
 
 const std::vector<ov::AnyMap> enable_dyn_quant_config_kleidiai_asym = {
     {ov::hint::dynamic_quantization_group_size(UINT64_MAX), ov::hint::inference_precision("f32")},
-    {ov::hint::dynamic_quantization_group_size(UINT64_MAX), ov::hint::inference_precision("f16")}};
+#if !defined(_MSC_VER)
+    // MSVC builds only the KleidiAI assembly kernels, which do not include the f16 ones
+    {ov::hint::dynamic_quantization_group_size(UINT64_MAX), ov::hint::inference_precision("f16")},
+#endif
+};
 INSTANTIATE_TEST_SUITE_P(
     smoke_MatMulCompressedWeightsGrp_Kleidiai_asym,
     MatmulWeightsDecompression,
