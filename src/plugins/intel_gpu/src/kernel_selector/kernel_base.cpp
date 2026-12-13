@@ -209,6 +209,8 @@ JitConstants KernelBase::MakeFusedOpsJitConstants(const kernel_selector::base_pa
                     out_name = "CONVERT_AS_BFLOAT16_FLOAT(" + out_name + ", " + toCodeString(c.vec_size) + ")";
                 }
                 out_name = "TO_OUTPUT_VECTOR_TYPE(" + out_name + ", " + toCodeString(c.vec_size) + ")";
+            } else if (has_dyn_quan && last_fused_out_dtype == Datatype::BF16) {
+                out_name = "CONVERT_AS_BFLOAT16_FLOAT(" + out_name + ", " + toCodeString(c.vec_size) + ")";
             }
             jit.AddConstant(MakeJitConstant("FUSED_OPS_RESULT" + c.suffix, out_name));
 

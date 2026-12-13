@@ -19,6 +19,22 @@ SDPA_OCL_INLINE void FUNC(q_chunk_u4)(__private uint8 *q_pack, const __global QR
     const int u4_par = PA_K_U4_PAR(db);
     uint8 w0, w1;
 #if USE_2D_BLOCK_IO_Q
+#  if BLOCK2D_Q_BASE_FIXUP
+    // Round Q down to 64 B, widen QD_w by prem and shift the 32b x coordinate by prem / 4; if Q starts 2 B off a
+    // dword ((prem % 4) != 0, possible under dynamic feature padding), fall back to the scalar path on original Q.
+    const uint prem = (uint)(as_long(Q) & 63);
+    if ((prem % 4) == 0 && query_base + SUBGROUP_SIZE <= q && u4_win + 2 * DPAS_K <= d) {
+        const global void *Q_b2d = (const global void *)((const global char *)Q - prem);
+        const int QD_w_b2d = QD_w + (int)prem;
+        const int QD_x0 = (int)(prem / 4);
+        intel_sub_group_2d_block_read_transpose_32b_16r8x1c(
+            (global void *)Q_b2d, QD_w_b2d, QD_h, QD_p,
+            (int2)(QD_x0 + u4_win / 2, query_base), (private uint *)&w0);
+        intel_sub_group_2d_block_read_transpose_32b_16r8x1c(
+            (global void *)Q_b2d, QD_w_b2d, QD_h, QD_p,
+            (int2)(QD_x0 + u4_win / 2 + DPAS_K / 2, query_base), (private uint *)&w1);
+    } else
+#  else
     if (query_base + SUBGROUP_SIZE <= q && u4_win + 2 * DPAS_K <= d) {
         intel_sub_group_2d_block_read_transpose_32b_16r8x1c(
             (global void *)Q, QD_w, QD_h, QD_p,
@@ -27,6 +43,7 @@ SDPA_OCL_INLINE void FUNC(q_chunk_u4)(__private uint8 *q_pack, const __global QR
             (global void *)Q, QD_w, QD_h, QD_p,
             (int2)(u4_win / 2 + DPAS_K / 2, query_base), (private uint *)&w1);
     } else
+#  endif
 #endif
     {
         const int query = query_base + lane;
@@ -63,11 +80,25 @@ SDPA_OCL_INLINE void FUNC(q_chunk)(__private uint8 *q_pack, const __global QRY_D
                                    const int query_base, const int db, const size_t lane) {
     const int head_base = db * DPAS_K;
 #if USE_2D_BLOCK_IO_Q
+#  if BLOCK2D_Q_BASE_FIXUP
+    // Round Q down to 64 B, widen QD_w by prem and shift the 32b x coordinate by prem / 4; if Q starts 2 B off a
+    // dword ((prem % 4) != 0, possible under dynamic feature padding), fall back to the scalar path on original Q.
+    const uint prem = (uint)(as_long(Q) & 63);
+    if ((prem % 4) == 0 && query_base + SUBGROUP_SIZE <= q && head_base + DPAS_K <= d) {
+        const global void *Q_b2d = (const global void *)((const global char *)Q - prem);
+        const int QD_w_b2d = QD_w + (int)prem;
+        const int QD_x0 = (int)(prem / 4);
+        intel_sub_group_2d_block_read_transpose_32b_16r8x1c(
+            (global void *)Q_b2d, QD_w_b2d, QD_h, QD_p,
+            (int2)(QD_x0 + head_base / 2, query_base), (private uint *)q_pack);
+    } else
+#  else
     if (query_base + SUBGROUP_SIZE <= q && head_base + DPAS_K <= d) {
         intel_sub_group_2d_block_read_transpose_32b_16r8x1c(
             (global void *)Q, QD_w, QD_h, QD_p,
             (int2)(head_base / 2, query_base), (private uint *)q_pack);
     } else
+#  endif
 #endif
     {
         const int query = query_base + lane;

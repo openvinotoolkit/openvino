@@ -452,9 +452,9 @@ group) onto it without shuffles or per-lane addresses.
 The 2D block builtins need a surface width >= 64 B and a multiple of 4, a pitch >= 64 B and a multiple of 16, and a
 64-byte aligned base. The host helpers are in `sdpa_ocl_utils.hpp`:
 
-- Plain SDPA and the PA current-token inputs have two tiers:
+- Plain SDPA, Q and the PA current-token inputs have two tiers:
   - `block2d_layout_ok()` (`row_bytes % 64 == 0`) needs no base repair.
-  - `block2d_layout_fixup_ok()` (`row_bytes % 16 == 0`) relies on `BLOCK2D_KV_BASE_FIXUP` /
+  - `block2d_layout_fixup_ok()` (`row_bytes % 16 == 0`) relies on `BLOCK2D_Q_BASE_FIXUP` / `BLOCK2D_KV_BASE_FIXUP` /
     `BLOCK2D_KV_CUR_BASE_FIXUP`. That repair rounds the base down to 64 B and shifts x / widens the surface by the same
     bytes, as `sdpa_micro`'s `block2d_load` did. It lets a crop view of a fused QKV tensor use block IO.
 - A rank-4 tensor qualifies only while its innermost axis is unpadded.
@@ -462,13 +462,14 @@ The 2D block builtins need a surface width >= 64 B and a multiple of 4, a pitch 
   stride:
   - With static padding, the strict tier needs both to be multiples of 64 B and the fixup tier multiples of 16 B.
   - The strict tier refuses a dynamic padding. The fixup tier takes it on trust: the token stride must stay a multiple
-    of 16 B and the first head must start at a multiple of 4 B. A dynamic padding that breaks this reads wrong values
-    ("Known issues").
+    of 16 B and the first head must start at a multiple of 4 B. `BLOCK2D_Q_BASE_FIXUP` rechecks `(prem % 4) == 0` in
+    `q_chunk` / `q_chunk_u4` and falls back to scalar loads on original `Q` when a dynamic start is 2 B off; a dynamic
+    stride off 16 B or a K/V start off 4 B reads wrong values ("Known issues").
 - Cache pages use `block2d_page_ok()` (`row_bytes % 16 == 0`). A page base is always a whole number of pages, and every
   layout's page stride is a multiple of 64.
 - u4 stays on the strict `% 64` rule, because the 1D page read is gated on block2d being off.
-- Q also needs a subgroup of 16. Head sizes that are not a multiple of `DPAS_K`, and the `D_MAX > d` tail, are guarded
-  in the kernel.
+- Q also needs a subgroup of 16. Head sizes that are not a multiple of `DPAS_K`, the `D_MAX > d` tail, and
+  `(prem % 4) == 0` under `BLOCK2D_Q_BASE_FIXUP` are guarded in the kernel.
 - The fixup flags come from the strict test, evaluated after the `SDPA_OCL_*_2D` overrides. A forced block path
   therefore stays correct. `BLOCK2D_KV_CUR_BASE_FIXUP` is always on for u4.
 - The 8-bit VNNI-transform read has a 32-row minimum on Xe2. Page reads clamp the surface height to the page and consume

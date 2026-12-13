@@ -485,7 +485,7 @@ void remove_redundant_reorders::run(program& p) {
                 continue;
             }
 
-            if (input.get_users().size() != 1) {
+            if (input.get_users().size() != 1 || input.get_outputs_count() > 1) {
                 continue;
             }
 

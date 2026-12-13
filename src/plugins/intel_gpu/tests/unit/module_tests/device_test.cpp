@@ -23,6 +23,8 @@ public:
         _info.device_id = static_cast<uint32_t>(device_id);
     }
 
+    explicit dummy_device(const device_info& info) : _info(info), _mem_caps({}) {}
+
     const device_info& get_info() const override { return _info; }
     memory_capabilities get_mem_caps() const override { return _mem_caps; }
     bool is_same(const device::ptr other) override {
@@ -242,4 +244,39 @@ TEST(devices_test, user_context_initialization) {
     ASSERT_EQ(shared_ocl_device->get_device(), initialized_device->get_device());
     ASSERT_EQ(shared_ocl_device->get_context(), initialized_device->get_context());
     ASSERT_TRUE(initialized_device->is_same(shared_ocl_device));
+}
+
+TEST(devices_test, cri_xe3p_get_gops) {
+    for (uint8_t revision : {uint8_t{0}, uint8_t{4}, uint8_t{0xff}}) {
+        device_info cri_info{};
+        cri_info.vendor_id = INTEL_VENDOR_ID;
+        cri_info.dev_type = device_type::discrete_gpu;
+        cri_info.device_id = 0x6754;
+        cri_info.arch = gpu_arch::xe3p;
+        cri_info.gfx_ver = {35, 11, revision};
+        cri_info.execution_units_count = 224;
+        cri_info.gpu_frequency = 2500;
+        cri_info.supports_immad = true;
+        cri_info.supports_imad = true;
+
+        dummy_device mock_cri(cri_info);
+        EXPECT_FLOAT_EQ(mock_cri.get_gops(data_types::f16), 573440.0f);
+        EXPECT_FLOAT_EQ(mock_cri.get_gops(data_types::bf16), 573440.0f);
+        EXPECT_FLOAT_EQ(mock_cri.get_gops(data_types::i8), 1146880.0f);
+        EXPECT_FLOAT_EQ(mock_cri.get_gops(data_types::u8), 1146880.0f);
+        EXPECT_FLOAT_EQ(mock_cri.get_gops(data_types::f32), 17920.0f);
+        EXPECT_FLOAT_EQ(mock_cri.get_gops(data_types::f64), 8960.0f);
+    }
+
+    const auto& hw_dev = get_test_engine().get_device();
+    const auto& hw_info = hw_dev->get_info();
+    if (hw_info.vendor_id == INTEL_VENDOR_ID && hw_info.gfx_ver.major == 35 && hw_info.gfx_ver.minor == 11) {
+        const float factor = (hw_info.gpu_frequency / 1000.0f) * static_cast<float>(hw_info.execution_units_count * 2);
+        EXPECT_FLOAT_EQ(hw_dev->get_gops(data_types::f16), factor * 512.0f);
+        EXPECT_FLOAT_EQ(hw_dev->get_gops(data_types::bf16), factor * 512.0f);
+        EXPECT_FLOAT_EQ(hw_dev->get_gops(data_types::i8), factor * 1024.0f);
+        EXPECT_FLOAT_EQ(hw_dev->get_gops(data_types::u8), factor * 1024.0f);
+        EXPECT_FLOAT_EQ(hw_dev->get_gops(data_types::f32), factor * 16.0f);
+        EXPECT_FLOAT_EQ(hw_dev->get_gops(data_types::f64), factor * 8.0f);
+    }
 }

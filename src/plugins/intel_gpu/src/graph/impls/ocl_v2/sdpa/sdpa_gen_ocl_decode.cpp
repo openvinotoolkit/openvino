@@ -199,20 +199,38 @@ bool v_twin_pair_legal(const RuntimeParams& params, const decode_config& c, size
     return c.kv_u4 && c.v_2d != 0 && v_tiles == 2 * v_reads && v_reads % get_sv_dim_sgs(sg_per_wg, v_tiles, false) == 0;
 }
 
-// What the per-arch decode tunings read: the cache and the head shape.
+// What the per-arch decode tunings read: the device type, cache and exact head / GQA shape.
 struct decode_shape {
+    device_type dev_type = device_type::integrated_gpu;
     bool kv_u4 = false;
     size_t k_head_size = 0;
     size_t v_head_size = 0;
+    size_t heads_num = 0;
+    size_t kv_heads_num = 0;
     size_t kv_group_size = 0;
 };
 
-// A tuned arch's overrides of the Xe2 heuristic (sg_per_wg_for(), its M, PREFETCH_DIST 4); an unset field keeps the previous
-// tuned arch's value, in the end the Xe2 heuristic ("Tuning by arch" in the docs).
+// A tuned arch's overrides of the Xe2 heuristic (sg_per_wg_for(), its M, PREFETCH_DIST 4, 128 GRF); an unset field
+// keeps the previous tuned arch's value, in the end the Xe2 heuristic ("Tuning by arch" in the docs).
 struct decode_tuning {
     std::optional<size_t> sg_per_wg;
     std::optional<int> prefetch_dist;
+    std::optional<SDPAOclGrfMode> grf_mode;
 };
+
+// Discrete Xe3p (e.g. CRI) decode overrides; unset fields fall through to Xe3 -> Xe2.
+decode_tuning xe3p_discrete_decode_tuning(const decode_shape& s) {
+    decode_tuning t;
+    if (s.kv_u4 && s.k_head_size == 64 && s.v_head_size == 64 && s.kv_group_size == 4) {
+        t.sg_per_wg = 8;
+    } else if (s.kv_u4 && s.k_head_size == 96 && s.v_head_size == 96 && s.kv_group_size == 1) {
+        t.sg_per_wg = 8;
+    } else if (s.kv_u4 && s.k_head_size == 128 && s.v_head_size == 128 && s.kv_group_size == 4) {
+        t.sg_per_wg = 8;
+        t.prefetch_dist = 4;
+    }
+    return t;
+}
 
 // Xe3 with a u4 cache at head 128 and a kv group of 3 or 4 (M = 4) takes 4 subgroups, which gives the low-register
 // layout at M = 4, and no V prefetch. Inside the daily 4-bit models on PTL-H (qwen3-vl-4b, llama-3.1-8b, qwen3-8b,
@@ -236,13 +254,19 @@ void fill_unset(decode_tuning& t, const decode_tuning& older) {
     if (!t.prefetch_dist) {
         t.prefetch_dist = older.prefetch_dist;
     }
+    if (!t.grf_mode) {
+        t.grf_mode = older.grf_mode;
+    }
 }
 
 // The tuned arch's overrides, with the previous tuned arch's where it has none. A newly tuned arch adds its case above the
 // newest one. Xe2 overrides nothing: its heuristic is the default.
 decode_tuning get_decode_tuning(gpu_arch arch, const decode_shape& s) {
     decode_tuning t;
-    switch (get_tuned_arch(arch)) {
+    switch (get_tuned_arch(arch, s.dev_type)) {
+    case tuned_arch::xe3p_discrete:
+        fill_unset(t, xe3p_discrete_decode_tuning(s));
+        [[fallthrough]];
     case tuned_arch::xe3:
         fill_unset(t, xe3_decode_tuning(s));
         [[fallthrough]];
@@ -255,12 +279,34 @@ decode_tuning get_decode_tuning(gpu_arch arch, const decode_shape& s) {
 
 decode_tuning get_decode_tuning(const RuntimeParams& params, const decode_config& c) {
     const auto desc = params.typed_desc<paged_attention>();
+    const auto& info = params.get_device_info();
     decode_shape s;
+    s.dev_type = info.dev_type;
     s.kv_u4 = c.kv_u4;
     s.k_head_size = desc->k_head_size;
     s.v_head_size = desc->v_head_size;
+    s.heads_num = desc->heads_num;
+    s.kv_heads_num = desc->kv_heads_num;
     s.kv_group_size = desc->heads_num / desc->kv_heads_num;
-    return get_decode_tuning(params.get_device_info().arch, s);
+    return get_decode_tuning(info.arch, s);
+}
+
+SDPAOclGrfMode resolve_decode_grf_mode(gpu_arch arch, std::optional<SDPAOclGrfMode> tuned_grf) {
+    SDPAOclGrfMode mode = tuned_grf.value_or(SDPAOclGrfMode::grf_128);
+    if (env_set("SDPA_OCL_DECODE_256GRF")) {
+        mode = env_on("SDPA_OCL_DECODE_256GRF") ? SDPAOclGrfMode::grf_256 : SDPAOclGrfMode::grf_128;
+    }
+    if (env_set("SDPA_OCL_DECODE_512GRF")) {
+        if (env_on("SDPA_OCL_DECODE_512GRF")) {
+            mode = arch >= gpu_arch::xe3p ? SDPAOclGrfMode::grf_512 : SDPAOclGrfMode::grf_256;
+        } else if (mode == SDPAOclGrfMode::grf_512) {
+            mode = SDPAOclGrfMode::grf_128;
+        }
+    }
+    if (!sdpa_ocl_supports_grf_mode(arch, mode)) {
+        mode = SDPAOclGrfMode::grf_256;
+    }
+    return mode;
 }
 
 // Local memory the kernel declares for a given M. The output staging term vanishes whenever one subgroup
@@ -382,28 +428,33 @@ size_t sg_per_wg_for(const RuntimeParams& params, const decode_config& c) {
     // more threads than 8 subgroups at M = 2. Everything else keeps 8 ("sdpa_ocl_decode" in the docs). That is the Xe2
     // heuristic; a tuned arch's sg_per_wg (get_decode_tuning()) replaces it.
     const auto desc = params.typed_desc<paged_attention>();
+    const auto arch = params.get_device_info().arch;
+    const auto tuning = get_decode_tuning(params, c);
     const size_t v_tiles = desc->v_head_size / c.sg;
     size_t value = 8;
     // SG8: at most 8 subgroups (the cross-subgroup combine below).
-    if (const auto tuned = get_decode_tuning(params, c).sg_per_wg) {
+    if (const auto tuned = tuning.sg_per_wg) {
         value = *tuned;
-    } else if (c.sg == 16 && (v_tiles >= 16 || (c.kv_u4 && (v_tiles == 4 || v_tiles == 8) && q_per_wg_for(params, c, 16) >= 4))) {
-        value = 16;
-    }
-    // Head 96 MHA also takes 16: six V tiles split unevenly over 8 subgroups, so S*V reduces over key slots
-    // at 8 as well.
-    if (c.sg == 16 && v_tiles == 6 && desc->heads_num == desc->kv_heads_num) {
-        value = 16;
+    } else {
+        if (c.sg == 16 && (v_tiles >= 16 || (c.kv_u4 && (v_tiles == 4 || v_tiles == 8) && q_per_wg_for(params, c, 16) >= 4))) {
+            value = 16;
+        }
+        // Head 96 MHA also takes 16: six V tiles split unevenly over 8 subgroups, so S*V reduces over key slots
+        // at 8 as well. A tuned arch override takes precedence because it has measured the whole kernel shape.
+        if (c.sg == 16 && v_tiles == 6 && desc->heads_num == desc->kv_heads_num) {
+            value = 16;
+        }
     }
 
     // Tuning override; 0 or unset means not requested, an illegal value falls back to 8.
     if (const auto requested = static_cast<size_t>(env_int("SDPA_OCL_DECODE_SG_PER_WG", 0)); requested != 0) {
         value = requested;
     }
-    // Every subgroup must get whole cache pages, and the cross-subgroup combine reduces one value per
-    // subgroup across the lanes of one subgroup.
+    // Every subgroup must get whole cache pages, fit the per-GRF workgroup bound, and reduce across the lanes
+    // of one subgroup.
+    const auto grf = resolve_decode_grf_mode(arch, tuning.grf_mode);
     const auto key_groups = pa_seq_len_partition_size / page_keys;
-    if (value > c.sg || key_groups % value != 0) {
+    if (value > c.sg || key_groups % value != 0 || value * c.sg > sdpa_ocl_max_wg_size(arch, grf)) {
         return 8;
     }
     return value;
@@ -473,11 +524,11 @@ bool SDPAOclDecodeGenerator::supported(const RuntimeParams& params) {
 
 std::string SDPAOclDecodeGenerator::get_build_options(const kernel_impl_params& params) const {
     auto options = KernelGenerator::get_build_options(params);
-    // Tuning toggle for the larger M values, which are the ones at risk of spilling ("sdpa_ocl_decode" in
-    // the docs).
-    if (env_on("SDPA_OCL_DECODE_256GRF")) {
-        options += " -cl-intel-256-GRF-per-thread";
-    }
+    // Per-arch decode GRF intent and tuning toggles (SDPA_OCL_DECODE_256GRF / SDPA_OCL_DECODE_512GRF); 512 GRF is
+    // emitted only on arch >= xe3p ("sdpa_ocl_decode" in the docs).
+    const auto arch = params.get_device_info().arch;
+    const auto tuning = get_decode_tuning(params, make_decode_config(params));
+    options += sdpa_ocl_grf_build_option(arch, resolve_decode_grf_mode(arch, tuning.grf_mode));
     return options;
 }
 
@@ -626,17 +677,41 @@ SDPAOclDecodeTuningInfo sdpa_ocl_describe_decode_tuning(gpu_arch arch,
                                                         size_t k_head_size,
                                                         size_t v_head_size,
                                                         size_t heads_num,
-                                                        size_t kv_heads_num) {
+                                                        size_t kv_heads_num,
+                                                        device_type dev_type) {
     decode_shape s;
+    s.dev_type = dev_type;
     s.kv_u4 = kv_u4;
     s.k_head_size = k_head_size;
     s.v_head_size = v_head_size;
+    s.heads_num = heads_num;
+    s.kv_heads_num = kv_heads_num;
     s.kv_group_size = kv_heads_num == 0 ? 0 : heads_num / kv_heads_num;
     const auto t = get_decode_tuning(arch, s);
     SDPAOclDecodeTuningInfo info;
     info.sg_per_wg = t.sg_per_wg.value_or(0);
     info.prefetch_dist = t.prefetch_dist.value_or(-1);
+    SDPAOclGrfMode grf = t.grf_mode.value_or(SDPAOclGrfMode::grf_128);
+    if (!sdpa_ocl_supports_grf_mode(arch, grf)) {
+        grf = SDPAOclGrfMode::grf_256;
+    }
+    info.grf_mode = grf;
+    info.grf_count = static_cast<int>(grf);
+    info.grf_overridden = t.grf_mode.has_value();
+    info.k_head_size = k_head_size;
+    info.v_head_size = v_head_size;
+    info.dev_type = dev_type;
+    info.tuned_arch = get_tuned_arch(arch, dev_type);
     return info;
+}
+
+SDPAOclDecodeTuningInfo sdpa_ocl_describe_decode_tuning(const device_info& device,
+                                                        bool kv_u4,
+                                                        size_t k_head_size,
+                                                        size_t v_head_size,
+                                                        size_t heads_num,
+                                                        size_t kv_heads_num) {
+    return sdpa_ocl_describe_decode_tuning(device.arch, kv_u4, k_head_size, v_head_size, heads_num, kv_heads_num, device.dev_type);
 }
 
 }  // namespace ov::intel_gpu::ocl

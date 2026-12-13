@@ -757,6 +757,28 @@ TEST(sdpa_gpu_causal_mask, prefill_32q_8kv_512q_2048kv_d64) {
     run_sdpa_causal_mask(1, 32, 8, 512, 2048, 64, true, {false, 5e-3f, 4.0f});
 }
 
+// Exact head 96 causal 512-query chunk over 2K keys (GQA 32q/8kv): static and shape-agnostic stages against the
+// explicit-mask reference and the f32 host reference (on discrete Xe3p both take the 512-GRF 256 x 128 plain PREFILL tile;
+// on Xe3 the shape-agnostic stage takes the 64 x 64 plain d_max 128 tile against the 256 x 128 static mirror reference).
+TEST(sdpa_gpu_causal_mask, prefill_static_32q_8kv_512q_2048kv_d96) {
+    run_sdpa_causal_mask(1, 32, 8, 512, 2048, 96, true, {true, 2e-3f, 4.0f});
+}
+
+TEST(sdpa_gpu_causal_mask, prefill_32q_8kv_512q_2048kv_d96) {
+    run_sdpa_causal_mask(1, 32, 8, 512, 2048, 96, true, {false, 5e-3f, 4.0f});
+}
+
+// Exact head 256 causal 256-query chunk over 1K keys (modest GQA 4q/1kv): static and shape-agnostic stages against the
+// explicit-mask reference and the f32 host reference (on discrete Xe3p both take the 512-GRF 256 x 64 plain PREFILL tile;
+// on Xe2/Xe3/integrated Xe3p both take the 128-GRF 128 x 32 table tile).
+TEST(sdpa_gpu_causal_mask, prefill_static_4q_1kv_256q_1024kv_d256) {
+    run_sdpa_causal_mask(1, 4, 1, 256, 1024, 256, true, {true, 2e-3f, 4.0f});
+}
+
+TEST(sdpa_gpu_causal_mask, prefill_4q_1kv_256q_1024kv_d256) {
+    run_sdpa_causal_mask(1, 4, 1, 256, 1024, 256, true, {false, 5e-3f, 4.0f});
+}
+
 // d_max 512 causal stages (Xe2 f16: the table tile of the plain d_max 512 tiling, no causal tile skip) against the
 // explicit-mask reference (the masked PA PREFILL workgroup) and the host reference: static lower-right with an unaligned
 // offset, a shape-agnostic 16-query step.
@@ -8307,8 +8329,50 @@ TEST(sdpa_gpu_custom, opt_single_token_fp16_accumulation_accuracy) {
 // which it can only prove for static padding. A dynamic pad is taken on trust in the fixup tier (documented
 // precondition) and refused by the strict one.
 namespace {
+using ov::intel_gpu::ocl::sdpa_ocl_env_switches_enabled;
 using ov::intel_gpu::ocl::sdpa_ocl_utils::block2d_layout_fixup_ok;
 using ov::intel_gpu::ocl::sdpa_ocl_utils::block2d_layout_ok;
+using ov::intel_gpu::ocl::sdpa_ocl_utils::decide_block2d_q;
+
+struct scoped_test_env_var {
+    explicit scoped_test_env_var(const char* name, std::optional<std::string> value = std::nullopt) : m_name(name) {
+        if (const char* prev = std::getenv(name)) {
+            m_prev = prev;
+        }
+        if (value.has_value()) {
+            set_env(m_name.c_str(), value->c_str());
+        } else {
+            unset_env(m_name.c_str());
+        }
+    }
+    ~scoped_test_env_var() {
+        if (m_prev.has_value()) {
+            set_env(m_name.c_str(), m_prev->c_str());
+        } else {
+            unset_env(m_name.c_str());
+        }
+    }
+    scoped_test_env_var(const scoped_test_env_var&) = delete;
+    scoped_test_env_var& operator=(const scoped_test_env_var&) = delete;
+
+private:
+    static void set_env(const char* name, const char* value) {
+#ifdef _WIN32
+        _putenv_s(name, value);
+#else
+        ::setenv(name, value, 1);
+#endif
+    }
+    static void unset_env(const char* name) {
+#ifdef _WIN32
+        _putenv_s(name, "");
+#else
+        ::unsetenv(name);
+#endif
+    }
+    std::string m_name;
+    std::optional<std::string> m_prev;
+};
 
 // [?, 128] elements (f16: 2 heads of 64, row_bytes 128), FEATURE padded by before / after elements (0 / 0 = unpadded).
 layout rank2_input(int before, int after, bool dynamic = false, data_types dt = data_types::f16, ov::Dimension feature = ov::Dimension(128)) {
@@ -8348,15 +8412,21 @@ TEST(sdpa_block2d_gate, padded_layouts) {
         {"static 64 B / 0", rank2_input(32, 0), 128, true, true},
         {"static 64 B / 32 B: pitch 352 B", rank2_input(32, 16), 128, false, true},
         {"static 16 B / 16 B: base and pitch off", rank2_input(8, 8), 128, false, true},
-        // One condition at a time: only the start of the first head (32 B, stride 320 B), only the fixup start (4 B, stride 272 B), only the stride.
+        // One condition at a time: only the start of the first head (32 B / 48 B, stride 320 B), only the fixup start (2 B / 4 B, stride 272 B), only the stride.
         {"static 32 B / 32 B: only the start breaks strict", rank2_input(16, 16), 128, false, true},
+        {"static 48 B / 16 B: start 48 B, stride 320 B", rank2_input(24, 8), 128, false, true},
+        {"static 2 B / 14 B: start 2 B, stride 272 B", rank2_input(1, 7), 128, false, false},
         {"static 4 B / 12 B: start 4 B, stride 272 B", rank2_input(2, 6), 128, false, false},
         {"static 0 / 4 B: only the stride is off", rank2_input(0, 2), 128, false, false},
         {"static 0 / 16 B: pitch 272 B", rank2_input(0, 8), 128, false, true},
         {"static 16 B / 0: pitch 272 B", rank2_input(8, 0), 128, false, true},
         {"static 4 B / 4 B: pitch 264 B", rank2_input(2, 2), 128, false, false},
-        // Rank 2, dynamic padding: unprovable, so never the strict tier.
+        // Rank 2, dynamic padding: unprovable, so never the strict tier; fixup trusts 16 B stride, Q rechecks (prem % 4) == 0.
         {"dynamic", rank2_input(0, 0, true), 128, false, true},
+        {"dynamic 16 B / 16 B", rank2_input(8, 8, true), 128, false, true},
+        {"dynamic 32 B / 32 B", rank2_input(16, 16, true), 128, false, true},
+        {"dynamic 48 B / 16 B", rank2_input(24, 8, true), 128, false, true},
+        {"dynamic 2 B / 14 B: admitted to fixup, rejected by runtime (prem % 4) == 0", rank2_input(1, 7, true), 128, false, true},
         // A dynamic mask wins over static sizes; a feature dimension that is not static cannot be proven either.
         {"static 64 B / 64 B but dynamic", rank2_input(32, 32, true), 128, false, true},
         {"static pad, dynamic feature dim", rank2_input(0, 8, false, data_types::f16, ov::Dimension(-1)), 128, false, false},
@@ -8392,4 +8462,89 @@ TEST(sdpa_block2d_gate, padded_layouts) {
     SCOPED_TRACE("rank 3 padded");
     EXPECT_FALSE(block2d_layout_ok(rank3, 128)) << "strict tier";
     EXPECT_FALSE(block2d_layout_fixup_ok(rank3, 128)) << "fixup tier";
+}
+
+// Host-only check of add_tensor_block_io_jit()'s Q 2D block IO + BLOCK2D_Q_BASE_FIXUP selection and the kernel's
+// (prem % 4) == 0 runtime fixup contract across strict, static/dynamic 16/32/48 B, 2 B reject, SG8, and SDPA_OCL_Q_2D.
+TEST(sdpa_block2d_gate, q_base_fixup) {
+    scoped_test_env_var default_q_2d("SDPA_OCL_Q_2D");
+
+    struct q_gate_row {
+        const char* name;
+        layout l;
+        size_t row_bytes;
+        size_t sg;
+        int use_2d;
+        int base_fixup;
+    };
+    const std::vector<q_gate_row> rows = {
+        {"unpadded d=64 (strict)", rank2_input(0, 0), 128, 16, 1, 0},
+        {"unpadded bf16 d=96 (strict)", rank2_input(0, 0, false, data_types::bf16, ov::Dimension(192)), 192, 16, 1, 0},
+        {"unpadded d=72 (144 B fixup)", rank2_input(0, 0, false, data_types::f16, ov::Dimension(144)), 144, 16, 1, 1},
+        {"unpadded d=80 (160 B fixup)", rank2_input(0, 0, false, data_types::f16, ov::Dimension(160)), 160, 16, 1, 1},
+        {"static 64 B / 64 B (strict)", rank2_input(32, 32), 128, 16, 1, 0},
+        {"static 16 B / 16 B (fixup)", rank2_input(8, 8), 128, 16, 1, 1},
+        {"static 32 B / 32 B (fixup)", rank2_input(16, 16), 128, 16, 1, 1},
+        {"static 48 B / 16 B (fixup)", rank2_input(24, 8), 128, 16, 1, 1},
+        {"static 2 B / 14 B (rejected by host)", rank2_input(1, 7), 128, 16, 0, 0},
+        {"static 4 B / 12 B (rejected by host)", rank2_input(2, 6), 128, 16, 0, 0},
+        {"dynamic 16 B / 16 B (fixup)", rank2_input(8, 8, true), 128, 16, 1, 1},
+        {"dynamic 32 B / 32 B (fixup)", rank2_input(16, 16, true), 128, 16, 1, 1},
+        {"dynamic 48 B / 16 B (fixup)", rank2_input(24, 8, true), 128, 16, 1, 1},
+        {"dynamic 2 B / 14 B (host admits fixup, kernel rejects prem=2)", rank2_input(1, 7, true), 128, 16, 1, 1},
+        {"SG8 unpadded (disallowed)", rank2_input(0, 0), 128, 8, 0, 0},
+        {"SG8 dynamic 16 B (disallowed)", rank2_input(8, 8, true), 128, 8, 0, 0},
+        {"f32 4 B elements (disallowed)", rank2_input(0, 0, false, data_types::f32), 256, 16, 0, 0},
+    };
+    for (const auto& r : rows) {
+        SCOPED_TRACE(r.name);
+        const auto got = decide_block2d_q(r.l, r.row_bytes, r.sg);
+        EXPECT_EQ(got.use_2d, r.use_2d) << "USE_2D_BLOCK_IO_Q";
+        EXPECT_EQ(got.base_fixup, r.base_fixup) << "BLOCK2D_Q_BASE_FIXUP";
+    }
+
+    // Kernel q_chunk / q_chunk_u4 runtime fixup geometry: round Q down to 64 B, widen QD_w by prem, shift 32b x by prem / 4,
+    // and guard (prem % 4) == 0 (accepting 0/4/16/32/48 B offsets, rejecting 2/18/34/50 B offsets to scalar original Q).
+    constexpr uintptr_t aligned_base = 0x10000u;
+    constexpr int qd_w = 128;
+    for (const uint32_t off : {0u, 4u, 16u, 32u, 48u, 60u}) {
+        const uintptr_t q_addr = aligned_base + off;
+        const uint32_t prem = static_cast<uint32_t>(q_addr & 63u);
+        EXPECT_EQ(prem, off);
+        EXPECT_EQ(prem % 4u, 0u);
+        EXPECT_EQ(q_addr - prem, aligned_base);
+        EXPECT_EQ(qd_w + static_cast<int>(prem), 128 + static_cast<int>(off));
+        EXPECT_EQ(static_cast<int>(prem / 4u) * 4, static_cast<int>(off));
+    }
+    for (const uint32_t bad_off : {2u, 6u, 18u, 34u, 50u, 62u}) {
+        const uint32_t prem = static_cast<uint32_t>((aligned_base + bad_off) & 63u);
+        EXPECT_NE(prem % 4u, 0u) << "bad_off=" << bad_off << " must take scalar fallback on original Q";
+    }
+
+    if (sdpa_ocl_env_switches_enabled()) {
+        {
+            scoped_test_env_var force_off("SDPA_OCL_Q_2D", "0");
+            const auto strict_off = decide_block2d_q(rank2_input(0, 0), 128, 16);
+            const auto fixup_off = decide_block2d_q(rank2_input(8, 8, true), 128, 16);
+            EXPECT_EQ(strict_off.use_2d, 0);
+            EXPECT_EQ(strict_off.base_fixup, 0);
+            EXPECT_EQ(fixup_off.use_2d, 0);
+            EXPECT_EQ(fixup_off.base_fixup, 0);
+        }
+        {
+            scoped_test_env_var force_on("SDPA_OCL_Q_2D", "1");
+            const auto strict_on = decide_block2d_q(rank2_input(0, 0), 128, 16);
+            const auto fixup_on = decide_block2d_q(rank2_input(16, 16, true), 128, 16);
+            const auto forced_unaligned = decide_block2d_q(rank2_input(2, 6), 128, 16);
+            const auto sg8_on = decide_block2d_q(rank2_input(0, 0), 128, 8);
+            EXPECT_EQ(strict_on.use_2d, 1);
+            EXPECT_EQ(strict_on.base_fixup, 0);
+            EXPECT_EQ(fixup_on.use_2d, 1);
+            EXPECT_EQ(fixup_on.base_fixup, 1);
+            EXPECT_EQ(forced_unaligned.use_2d, 1);
+            EXPECT_EQ(forced_unaligned.base_fixup, 1);
+            EXPECT_EQ(sg8_on.use_2d, 0);
+            EXPECT_EQ(sg8_on.base_fixup, 0);
+        }
+    }
 }
