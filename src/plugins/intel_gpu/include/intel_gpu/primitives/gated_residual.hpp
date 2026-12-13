@@ -30,19 +30,23 @@ struct gated_residual : public primitive_base<gated_residual> {
                    size_t lowrank,
                    float epsilon,
                    bool produce_write_gate)
-        // READ with produce_write_gate emits (mixed, S); output_data_types and
-        // output_paddings must be sized accordingly or get_output_layout(1) is invalid.
+        // READ with produce_write_gate emits (mixed, S), WRITE_READ R' after them; output_data_types and
+        // output_paddings must be sized accordingly or get_output_layout(i) is invalid.
         : primitive_base(id,
                          inputs,
-                         produce_write_gate ? 2 : 1,
-                         std::vector<optional_data_type>(produce_write_gate ? 2 : 1, optional_data_type()),
-                         std::vector<padding>(produce_write_gate ? 2 : 1, padding())),
+                         output_count(mode, produce_write_gate),
+                         std::vector<optional_data_type>(output_count(mode, produce_write_gate), optional_data_type()),
+                         std::vector<padding>(output_count(mode, produce_write_gate), padding())),
           mode(mode),
           hc_count(hc_count),
           hidden_size(hidden_size),
           lowrank(lowrank),
           epsilon(epsilon),
           produce_write_gate(produce_write_gate) {}
+
+    static size_t output_count(Mode mode, bool produce_write_gate) {
+        return 1 + (produce_write_gate ? 1 : 0) + (mode == Mode::WRITE_READ ? 1 : 0);
+    }
 
     Mode mode = Mode::READ;
     size_t hc_count = 4;

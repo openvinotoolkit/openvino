@@ -74,8 +74,8 @@ void GatedResidual::validate_and_infer_types() {
     const auto out_et = get_input_element_type(0);
 
     NODE_VALIDATION_CHECK(this,
-                          m_mode == Mode::READ || m_mode == Mode::WRITE,
-                          "GatedResidual mode must be READ (0) or WRITE (1), got ",
+                          m_mode == Mode::READ || m_mode == Mode::WRITE || m_mode == Mode::WRITE_READ,
+                          "GatedResidual mode must be READ (0), WRITE (1) or WRITE_READ (2), got ",
                           static_cast<int32_t>(m_mode));
     NODE_VALIDATION_CHECK(this, m_hc_count > 0, "GatedResidual requires a positive branch count C.");
     NODE_VALIDATION_CHECK(this, m_hidden_size > 0, "GatedResidual requires a positive hidden size D.");
@@ -126,13 +126,34 @@ void GatedResidual::validate_and_infer_types() {
         return;
     }
 
-    // READ
-    const auto layout = read_layout(input_size, m_produce_write_gate);
+    // READ (WRITE_READ: the READ inputs, then Y and S of the WRITE)
+    const size_t fused_write = fused_write_input_count(m_mode);
+    NODE_VALIDATION_CHECK(this, input_size > fused_write, "GatedResidual (WRITE_READ) expects the READ inputs plus Y and S, got ", input_size);
+    const auto layout = read_layout(input_size - fused_write, m_produce_write_gate);
     NODE_VALIDATION_CHECK(this,
                           layout.has_value(),
                           "GatedResidual (READ) expects 4 inputs (5 with W_inject), 6 / 8 with compressed weights (without / with zero "
-                          "points), or 8 / 11 with compressed weights and W_inject, got ",
+                          "points), or 8 / 11 with compressed weights and W_inject (+ 2 for WRITE_READ), got ",
                           input_size);
+    if (fused_write != 0) {
+        const size_t y_idx = input_size - 2;
+        const size_t s_idx = input_size - 1;
+        NODE_VALIDATION_CHECK(
+            this,
+            last_dim_matches(get_input_partial_shape(y_idx), m_hidden_size) && leading_dims_match(get_input_partial_shape(y_idx), residual_ps),
+            "GatedResidual (WRITE_READ) sub-layer output must be [..., D] with the residual's leading dimensions, got ",
+            get_input_partial_shape(y_idx));
+        NODE_VALIDATION_CHECK(this,
+                              last_dim_matches(get_input_partial_shape(s_idx), m_hc_count) && leading_dims_match(get_input_partial_shape(s_idx), residual_ps),
+                              "GatedResidual (WRITE_READ) write gate must be [..., C] with the residual's leading dimensions, got ",
+                              get_input_partial_shape(s_idx));
+        for (const size_t idx : {y_idx, s_idx}) {
+            auto et = out_et;
+            NODE_VALIDATION_CHECK(this,
+                                  ov::element::Type::merge(et, et, get_input_element_type(idx)),
+                                  "GatedResidual (WRITE_READ) Y and S must have the residual element type.");
+        }
+    }
     const bool compressed = layout->compressed;
     const bool has_zp = layout->has_zp;
     NODE_VALIDATION_CHECK(this, m_lowrank > 0, "GatedResidual (READ) requires a positive low rank L.");
@@ -285,6 +306,9 @@ std::vector<ov::PartialShape> GatedResidual::infer_output_shapes(Mode mode,
     std::vector<ov::PartialShape> shapes{with_last_dim(hidden_size)};
     if (produce_write_gate) {
         shapes.push_back(with_last_dim(hc_count));
+    }
+    if (mode == Mode::WRITE_READ) {
+        shapes.push_back(with_last_dim(hc_count * hidden_size));
     }
     return shapes;
 }

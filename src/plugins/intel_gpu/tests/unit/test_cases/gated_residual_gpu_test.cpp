@@ -650,6 +650,10 @@ TEST_P(gated_residual_quant_test, matches_decompressed_f16_path) {
         expected_q.insert(expected_q.end(), expected.begin(), expected.end());
     } else if (single_q) {
         expected_q = {"READ_DPAS"};
+    } else if (p.rows <= 8 && !(tc.u4 && p.D % 128 == 0) && q_run.stages.size() == 2) {
+        // gemv: DOWN_PROJ may normalize the residual itself (no RBAR dispatch) when a subgroup's K range is short and inside one
+        // branch, never for the K-permuted 4-bit Rbar
+        expected_q = {"DOWN_PROJ", "UP_PROJ"};
     } else if (p.rows <= 32) {
         // decode: the write gate is a column tile of the compressed DOWN_PROJ
         expected_q = pipeline_stages();
@@ -2143,5 +2147,179 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                          gated_residual_runtime_width_test,
                          ::testing::Values(gated_residual::Mode::READ, gated_residual::Mode::WRITE),
                          gated_residual_runtime_width_test::PrintToStringParamName);
+
+// --- WRITE_READ: a WRITE feeding a READ as one primitive --------------------------------------------------------------------------
+
+struct gr_write_read_case {
+    size_t rows;
+    size_t D;
+    size_t L;
+    int wtype;  // 0: f16, 4: u4, 8: u8 weights
+    bool write_gate;
+    bool is_caching_test = false;
+};
+
+struct gr_write_read_result {
+    std::vector<ov::float16> mixed;
+    std::vector<ov::float16> gate;
+    std::vector<ov::float16> r_out;
+    std::vector<std::string> stages;
+};
+
+/// WRITE(residual, y, s) then READ of its R' with the given weights: two primitives, or one WRITE_READ (`fused`).
+gr_write_read_result run_gr_write_read(const gr_ref_params& p,
+                                       const std::vector<float>& residual,
+                                       const std::vector<float>& y,
+                                       const std::vector<float>& s,
+                                       const std::vector<float>& gain,
+                                       const std::vector<memory::ptr>& weights,
+                                       bool write_gate,
+                                       bool fused,
+                                       bool is_caching_test) {
+    auto& engine = get_test_engine();
+    const size_t CD = p.C * p.D;
+    const auto rows = static_cast<int64_t>(p.rows);
+    auto residual_mem = make_f16(engine, {rows, static_cast<int64_t>(CD)}, residual);
+    auto y_mem = make_f16(engine, {rows, static_cast<int64_t>(p.D)}, y);
+    auto s_mem = make_f16(engine, {rows, static_cast<int64_t>(p.C)}, s);
+    topology topology;
+    topology.add(input_layout("residual", residual_mem->get_layout()));
+    topology.add(input_layout("y", y_mem->get_layout()));
+    topology.add(input_layout("s", s_mem->get_layout()));
+    topology.add(data("gain", make_f16(engine, {static_cast<int64_t>(CD)}, gain)));
+    std::vector<input_info> inputs = {input_info(fused ? "residual" : "gr_write"), input_info("gain")};
+    for (size_t i = 0; i < weights.size(); i++) {
+        const std::string id = "w" + std::to_string(i);
+        topology.add(data(id, weights[i]));
+        inputs.emplace_back(id);
+    }
+    if (fused) {
+        inputs.emplace_back("y");
+        inputs.emplace_back("s");
+        topology.add(gated_residual("gr", inputs, gated_residual::Mode::WRITE_READ, p.C, p.D, p.L, p.eps, write_gate));
+    } else {
+        topology.add(
+            gated_residual("gr_write", {input_info("residual"), input_info("y"), input_info("s")}, gated_residual::Mode::WRITE, p.C, p.D, 0, p.eps, false));
+        topology.add(gated_residual("gr", inputs, gated_residual::Mode::READ, p.C, p.D, p.L, p.eps, write_gate));
+    }
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    network::ptr network = get_network(engine, topology, config, get_test_stream_ptr(), is_caching_test);
+    network->set_input_data("residual", residual_mem);
+    network->set_input_data("y", y_mem);
+    network->set_input_data("s", s_mem);
+    auto outputs = network->execute();
+    gr_write_read_result result;
+    const auto gr = network->get_primitive("gr");
+    {
+        cldnn::mem_lock<ov::float16> out(gr->output_memory_ptr(0), get_test_stream());
+        result.mixed.assign(out.begin(), out.end());
+    }
+    if (write_gate) {
+        cldnn::mem_lock<ov::float16> gate(gr->output_memory_ptr(1), get_test_stream());
+        result.gate.assign(gate.begin(), gate.end());
+    }
+    {
+        const auto r_mem = fused ? gr->output_memory_ptr(write_gate ? 2 : 1) : network->get_primitive("gr_write")->output_memory_ptr(0);
+        cldnn::mem_lock<ov::float16> r(r_mem, get_test_stream());
+        result.r_out.assign(r.begin(), r.end());
+    }
+    result.stages = executed_stages(*network, "gr");
+    return result;
+}
+
+class gated_residual_write_read_test : public ::testing::TestWithParam<gr_write_read_case> {};
+
+TEST_P(gated_residual_write_read_test, matches_write_then_read) {
+    const auto& tc = GetParam();
+    if (!gr_available() || (tc.wtype != 0 && !gr_compression_available())) {
+        GTEST_SKIP() << "no GatedResidual implementation is available on this device";
+    }
+    gr_ref_params p;
+    p.rows = tc.rows;
+    p.D = tc.D;
+    p.L = tc.L;
+    const size_t CD = p.C * p.D;
+
+    tests::random_generator rg;
+    rg.set_seed(GET_SUITE_NAME);
+    std::mt19937 gen(4321 + static_cast<uint32_t>(tc.rows * 7 + tc.D + tc.L + tc.wtype));
+    const auto residual = random_vec(rg, p.rows * CD, 1.0F);
+    const auto y = random_vec(rg, p.rows * p.D, 1.0F);
+    const auto s = random_vec(rg, p.rows * p.C, 1.0F, 1.0F);
+    const auto gain = random_vec(rg, CD, 0.5F, 1.0F);
+
+    auto& engine = get_test_engine();
+    std::vector<memory::ptr> weights;
+    if (tc.wtype == 0) {
+        weights.push_back(make_f16(engine, {static_cast<int64_t>(p.L), static_cast<int64_t>(CD)}, random_vec(rg, p.L * CD, 0.05F)));
+        weights.push_back(make_f16(engine, {static_cast<int64_t>(CD), static_cast<int64_t>(p.L)}, random_vec(rg, CD * p.L, 0.05F)));
+        if (tc.write_gate) {
+            weights.push_back(make_f16(engine, {static_cast<int64_t>(p.C), static_cast<int64_t>(CD)}, random_vec(rg, p.C * CD, 0.05F)));
+        }
+    } else {
+        const bool u4 = tc.wtype == 4;
+        const auto wd = make_quant_matrix(gen, p.L, CD, u4);
+        const auto wu = make_quant_matrix(gen, CD, p.L, u4);
+        weights = {make_quant_weights(engine, wd),
+                   make_quant_weights(engine, wu),
+                   make_quant_scale(engine, wd),
+                   make_quant_scale(engine, wu),
+                   make_quant_zp(engine, wd),
+                   make_quant_zp(engine, wu)};
+        if (tc.write_gate) {
+            const auto wi = make_quant_matrix(gen, p.C, CD, u4);
+            weights.push_back(make_quant_weights(engine, wi));
+            weights.push_back(make_quant_scale(engine, wi));
+            weights.push_back(make_quant_zp(engine, wi));
+        }
+    }
+
+    const auto ref = run_gr_write_read(p, residual, y, s, gain, weights, tc.write_gate, false, false);
+    const auto got = run_gr_write_read(p, residual, y, s, gain, weights, tc.write_gate, true, tc.is_caching_test);
+
+    // The WRITE is a stage of its own, or (decode with the RBAR folded into DOWN_PROJ) applied by DOWN_PROJ.
+    if (got.stages.empty() || got.stages.front() != "WRITE") {
+        EXPECT_EQ(got.stages, (std::vector<std::string>{"DOWN_PROJ", "UP_PROJ"}));
+    } else {
+        auto rest = got.stages;
+        rest.erase(rest.begin());
+        EXPECT_EQ(rest, ref.stages);
+    }
+    // R' may differ by one f16 rounding (fma contraction), which carries into the normalized READ.
+    const auto check = [](const std::vector<ov::float16>& a, const std::vector<ov::float16>& b, float tol, const char* what) {
+        ASSERT_EQ(a.size(), b.size()) << what;
+        for (size_t i = 0; i < a.size(); i++) {
+            const float x = static_cast<float>(a[i]);
+            const float r = static_cast<float>(b[i]);
+            ASSERT_NEAR(x, r, tol * std::max(1.0F, std::abs(r))) << what << " mismatch at " << i;
+        }
+    };
+    check(got.r_out, ref.r_out, 1e-3F, "R'");
+    check(got.mixed, ref.mixed, 4e-3F, "mixed");
+    if (tc.write_gate) {
+        check(got.gate, ref.gate, 4e-3F, "write gate");
+    }
+}
+
+// rows <= 8 with u8 (or u4 whose D is not a multiple of 128) take the decode DOWN_PROJ that applies the WRITE itself; the others run
+// the WRITE stage before the READ routes (decode, mid, single kernel / predequantized, f16 weights).
+INSTANTIATE_TEST_SUITE_P(smoke,
+                         gated_residual_write_read_test,
+                         ::testing::Values(gr_write_read_case{1, 64, 32, 8, true},
+                                           gr_write_read_case{1, 64, 32, 8, false},
+                                           gr_write_read_case{7, 128, 32, 8, true},
+                                           gr_write_read_case{8, 640, 320, 8, true},
+                                           gr_write_read_case{1, 2048, 256, 8, true},
+                                           gr_write_read_case{1, 64, 32, 4, true},
+                                           gr_write_read_case{3, 128, 32, 4, true},  // K-permuted 4-bit: WRITE stage
+                                           gr_write_read_case{17, 128, 32, 8, true},
+                                           gr_write_read_case{100, 64, 32, 8, true},
+                                           gr_write_read_case{1000, 64, 32, 8, false},
+                                           gr_write_read_case{5, 64, 32, 0, true},
+                                           gr_write_read_case{300, 64, 32, 0, true},
+                                           gr_write_read_case{1, 64, 32, 8, true, true}));
 
 }  // namespace

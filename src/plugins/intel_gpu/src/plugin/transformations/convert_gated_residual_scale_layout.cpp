@@ -56,7 +56,7 @@ ConvertGatedResidualScaleLayout::ConvertGatedResidualScaleLayout() {
     // Only compressed READ ops that still carry the [N, G] scale / zero point layout.
     auto is_nong_compressed_read = [](const ov::Output<ov::Node>& output) {
         const auto gr = ov::as_type_ptr<ov::intel_gpu::op::GatedResidual>(output.get_node_shared_ptr());
-        if (!gr || gr->get_scale_gn() || gr->get_mode() != ov::intel_gpu::op::GatedResidual::Mode::READ) {
+        if (!gr || gr->get_scale_gn() || gr->get_mode() == ov::intel_gpu::op::GatedResidual::Mode::WRITE) {
             return false;
         }
         const auto layout = gr->get_read_layout();

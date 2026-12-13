@@ -55,7 +55,8 @@ FullyConnectedHorizontalFusion::FullyConnectedHorizontalFusion(bool fuse_mlp_swi
         min_num_fcs_to_fuse = 2;
     }
     auto is_target_pattern = [min_num_fcs_to_fuse](const Output<Node>& output) {
-        const int max_num_fcs_to_fuse = 3;
+        // Four covers QKV plus one more projection of the same input (e.g. a linear-attention z/a/b or an indexer query).
+        const int max_num_fcs_to_fuse = 4;
         // Currently this pass targets only compressed FCs (QKV) on dynamic generative models
         // inputs: input, weight, bias, scale, [zp]
         // Bias/scale/zp are constant or none

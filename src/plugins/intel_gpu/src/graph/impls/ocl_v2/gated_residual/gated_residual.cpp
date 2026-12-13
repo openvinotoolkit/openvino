@@ -158,10 +158,15 @@ GrGemmTiling gr_down_tiling(const gated_residual& desc, const cldnn::device_info
         // the compressed gemv tier uses one 8-token tile per subgroup, which halves the unpack / dpas work
         const size_t tm = compressed && tier == GrTier::gemv ? size_t{8} : size_t{16};
         const size_t ksplit = largest_divisor_up_to(cd_steps, 8 * boost);
+        const size_t wgs = (desc.lowrank / gr_dpas_n) + (desc.produce_write_gate ? 1 : 0);
+        if (tier == GrTier::gemv && wtype == GrWType::u8 && wgs < info.execution_units_count / 8 && 32 * gr_sg <= info.max_work_group_size) {
+            // Fewer column tiles than cores (EUs / 8) leave a core per work-group: 32 K subgroups (all a core holds with 256 GRF)
+            // keep more of its loads in flight.
+            return {tm, largest_divisor_up_to(cd_steps, 32), 1};
+        }
         if (tier == GrTier::gemv && wtype == GrWType::u4) {
             // Wide 4-bit DOWN_PROJs whose split fills more than 3/4 of the resident subgroups (4 per EU with 256 GRF) stream
             // faster as fewer, longer K segments read 64 B per lane, filling at most 2/3 of them in one wave.
-            const size_t wgs = (desc.lowrank / gr_dpas_n) + (desc.produce_write_gate ? 1 : 0);
             const size_t resident = 4 * static_cast<size_t>(info.execution_units_count);
             if (4 * wgs * ksplit > 3 * resident) {
                 return {tm, largest_divisor_up_to(cd_steps, std::max<size_t>(1, 2 * resident / (3 * wgs))), 1, 64};
@@ -228,9 +233,10 @@ bool gr_weight_signed(const RuntimeParams& params) {
     return dt == ov::element::i4 || dt == ov::element::i8;
 }
 
-/// Input form of a READ node (the op validated that its input count is one of the forms).
+/// Input form of a READ node (the op validated that its input count is one of the forms); a WRITE_READ has Y and S after it.
 GrOp::ReadLayout gr_read_layout(const RuntimeParams& params) {
-    const auto layout = GrOp::read_layout(params.get_input_layout_size(), params.typed_desc<gated_residual>()->produce_write_gate);
+    const auto desc = params.typed_desc<gated_residual>();
+    const auto layout = GrOp::read_layout(params.get_input_layout_size() - GrOp::fused_write_input_count(desc->mode), desc->produce_write_gate);
     OPENVINO_ASSERT(layout.has_value(), "[GPU][OCL] gated_residual: unexpected number of inputs ", params.get_input_layout_size());
     return *layout;
 }
@@ -241,6 +247,30 @@ ArgumentDescriptor gr_input(size_t idx) {
 
 ArgumentDescriptor gr_output(size_t idx) {
     return {ArgumentDescriptor::Types::OUTPUT, static_cast<uint32_t>(idx)};
+}
+
+bool gr_fused_write(const RuntimeParams& params) {
+    return params.typed_desc<gated_residual>()->mode == gated_residual::Mode::WRITE_READ;
+}
+
+/// The residual a READ normalizes: input 0, or for a WRITE_READ its R' (last output) written by the WRITE stage before.
+ArgumentDescriptor gr_residual_arg(const RuntimeParams& params) {
+    return gr_fused_write(params) ? gr_output(params.output_layouts.size() - 1) : gr_input(GrOp::ReadInputIdx::RESIDUAL);
+}
+
+/// WRITE inputs (residual, Y, S) and R' output: the WRITE op's, or those a WRITE_READ appends to its READ form.
+struct GrWriteArgs {
+    size_t y;
+    size_t s;
+    size_t out;
+};
+
+GrWriteArgs gr_write_args(const RuntimeParams& params) {
+    if (gr_fused_write(params)) {
+        const size_t n = params.get_input_layout_size();
+        return {n - 2, n - 1, params.output_layouts.size() - 1};
+    }
+    return {GrOp::WriteInputIdx::SUBLAYER_Y, GrOp::WriteInputIdx::WRITE_GATE, 0};
 }
 
 ArgumentDescriptor gr_scratch(size_t idx) {
@@ -426,6 +456,20 @@ bool gr_decode_kperm(const RuntimeParams& params) {
     return !p.pd && !p.single;
 }
 
+/// The gemv tier of compressed weights folds RBAR into its DOWN_PROJ (GR_FUSED_RBAR), which saves a dispatch per call: each
+/// subgroup holds its K range (at most 256 per token row, in registers) inside one branch, so the branch norms reduce inside the
+/// work-group.
+bool gr_fused_rbar(const RuntimeParams& params, const ReadPlan& p) {
+    if (!p.q || p.pd || p.single || p.tier != GrTier::gemv || gr_decode_kperm(params)) {
+        return false;
+    }
+    const auto desc = params.typed_desc<gated_residual>();
+    const size_t cd = desc->hc_count * desc->hidden_size;
+    const auto tiling = gr_down_tiling(*desc, params.get_device_info(), GrTier::gemv, gr_weight_type(params));
+    const size_t kpt = cd / tiling.ksplit;
+    return kpt <= 256 && desc->hidden_size % kpt == 0;
+}
+
 /// Row counts on both sides of every threshold of read_plan() and of the stage variants. The stages are a step function of the
 /// row count, so these yield every stage some row count runs (what a dynamic shape has to build).
 std::vector<size_t> gr_routing_rows(const RuntimeParams& params) {
@@ -479,9 +523,10 @@ protected:
     /// Arguments of the single-dispatch READ kernels: residual, norm weight, W_down, W_up [, their scales and zero points]
     /// [, W_inject [, its scale and zero point]], mixed [, write gate], num_rows. `pd`: the f16 scratch copies of the compressed
     /// weights are read; `gate`: the kernel computes the write gate.
-    [[nodiscard]] static Arguments read_arguments(const GrOp::ReadLayout& layout, GrWType wtype, bool pd, bool gate) {
+    [[nodiscard]] static Arguments read_arguments(const RuntimeParams& params, GrWType wtype, bool pd, bool gate) {
         using Idx = GrOp::ReadInputIdx;
-        Arguments args = {gr_input(Idx::RESIDUAL), gr_input(Idx::NORM_WEIGHT)};
+        const auto layout = gr_read_layout(params);
+        Arguments args = {gr_residual_arg(params), gr_input(Idx::NORM_WEIGHT)};
         if (pd) {
             args.push_back(gr_scratch(GatedResidualInternalBufIdx::WD_F16));
             args.push_back(gr_scratch(GatedResidualInternalBufIdx::WU_F16));
@@ -550,7 +595,7 @@ protected:
     }
 
     [[nodiscard]] Arguments get_arguments_desc(const RuntimeParams& params) const override {
-        return read_arguments(gr_read_layout(params), gr_weight_type(params), false, params.typed_desc<gated_residual>()->produce_write_gate);
+        return read_arguments(params, gr_weight_type(params), false, params.typed_desc<gated_residual>()->produce_write_gate);
     }
 
     [[nodiscard]] DispatchDataFunc get_dispatch_data_func() const override {
@@ -632,7 +677,7 @@ protected:
     }
 
     [[nodiscard]] Arguments get_arguments_desc(const RuntimeParams& params) const override {
-        return read_arguments(gr_read_layout(params), m_q ? gr_weight_type(params) : GrWType::f16, m_pd, gate(params));
+        return read_arguments(params, m_q ? gr_weight_type(params) : GrWType::f16, m_pd, gate(params));
     }
 
     [[nodiscard]] DispatchDataFunc get_dispatch_data_func() const override {
@@ -677,9 +722,9 @@ protected:
         return jit;
     }
 
-    [[nodiscard]] Arguments get_arguments_desc(const RuntimeParams& /*params*/) const override {
-        using Idx = GrOp::WriteInputIdx;
-        return {gr_input(Idx::RESIDUAL), gr_input(Idx::SUBLAYER_Y), gr_input(Idx::WRITE_GATE), gr_output(0), gr_num_rows_arg()};
+    [[nodiscard]] Arguments get_arguments_desc(const RuntimeParams& params) const override {
+        const auto w = gr_write_args(params);
+        return {gr_input(GrOp::WriteInputIdx::RESIDUAL), gr_input(w.y), gr_input(w.s), gr_output(w.out), gr_num_rows_arg()};
     }
 
     [[nodiscard]] DispatchDataFunc get_dispatch_data_func() const override {
@@ -690,9 +735,10 @@ protected:
             const auto desc = params.typed_desc<gated_residual>();
             const size_t num_rows = rows_of(params, *desc);
             // Dynamic dims cannot be proven equal at compile time; the kernel indexes Y and the gate by the residual's row.
-            OPENVINO_ASSERT(params.get_input_layout(GrOp::WriteInputIdx::SUBLAYER_Y).count() == num_rows * desc->hidden_size &&
-                                params.get_input_layout(GrOp::WriteInputIdx::WRITE_GATE).count() == num_rows * desc->hc_count,
-                            "[GPU][OCL] gated_residual (WRITE): sub-layer output and write gate must have one row per residual row");
+            const auto w = gr_write_args(params);
+            OPENVINO_ASSERT(
+                params.get_input_layout(w.y).count() == num_rows * desc->hidden_size && params.get_input_layout(w.s).count() == num_rows * desc->hc_count,
+                "[GPU][OCL] gated_residual (WRITE): sub-layer output and write gate must have one row per residual row");
             const size_t tile = gr_best_tile(desc->hidden_size);
             auto& wgs = kd.params.workGroups;
             wgs.global = {gr_div_up(desc->hidden_size, tile) * gr_sg, num_rows, 1};
@@ -738,9 +784,9 @@ protected:
         return largest_divisor_up_to(nch, std::min(std::max<size_t>(1, nch / 4), std::max<size_t>(1, 32 / desc.hc_count)));
     }
 
-    [[nodiscard]] Arguments get_arguments_desc(const RuntimeParams& /*params*/) const override {
+    [[nodiscard]] Arguments get_arguments_desc(const RuntimeParams& params) const override {
         using Idx = GrOp::ReadInputIdx;
-        return {gr_input(Idx::RESIDUAL), gr_input(Idx::NORM_WEIGHT), gr_scratch(GatedResidualInternalBufIdx::RBAR), gr_num_rows_arg()};
+        return {gr_residual_arg(params), gr_input(Idx::NORM_WEIGHT), gr_scratch(GatedResidualInternalBufIdx::RBAR), gr_num_rows_arg()};
     }
 
     [[nodiscard]] DispatchDataFunc get_dispatch_data_func() const override {
@@ -765,11 +811,12 @@ private:
 
 class GrDownProjGenerator : public GrGenerator {
 public:
-    explicit GrDownProjGenerator(GrTier tier, bool q = false, bool pd = false)
-        : GrGenerator("gr_read_pipeline", gr_tier_suffix(tier, true, q, pd)),
+    explicit GrDownProjGenerator(GrTier tier, bool q = false, bool pd = false, bool fused_rbar = false)
+        : GrGenerator("gr_read_pipeline", gr_tier_suffix(tier, true, q, pd) + (fused_rbar ? "_rbar" : "")),
           m_tier(tier),
           m_q(q),
-          m_pd(pd) {}
+          m_pd(pd),
+          m_fused_rbar(fused_rbar) {}
 
 protected:
     struct Geometry {
@@ -803,6 +850,12 @@ protected:
         jit.make("GR_DOWN_TN", g.tn);
         jit.make("GR_DOWN_KSPLIT", g.tiling.ksplit);
         jit.make("GR_PRODUCE_WRITE_GATE", g.gate ? 1 : 0);
+        jit.make("GR_FUSED_RBAR", m_fused_rbar ? 1 : 0);
+        // a WRITE_READ's DOWN_PROJ with the RBAR folded in also applies the WRITE (R' = R + S * Y) to its A tiles
+        jit.make("GR_FUSED_WRITE", m_fused_rbar && gr_fused_write(params) ? 1 : 0);
+        if (m_fused_rbar) {
+            add_norm_constants(jit, *desc);
+        }
         if (m_q) {
             const auto wtype = gr_weight_type(params);
             const size_t cd = desc->hc_count * desc->hidden_size;
@@ -828,7 +881,19 @@ protected:
     [[nodiscard]] Arguments get_arguments_desc(const RuntimeParams& params) const override {
         using Idx = GrOp::ReadInputIdx;
         const auto layout = gr_read_layout(params);
-        Arguments args = {gr_scratch(GatedResidualInternalBufIdx::RBAR), m_pd ? gr_scratch(GatedResidualInternalBufIdx::WD_F16) : gr_input(Idx::W_DOWN)};
+        Arguments args;
+        if (m_fused_rbar) {
+            args.push_back(gr_input(Idx::RESIDUAL));
+            if (gr_fused_write(params)) {
+                const auto w = gr_write_args(params);
+                args.push_back(gr_input(w.y));
+                args.push_back(gr_input(w.s));
+                args.push_back(gr_output(w.out));
+            }
+            args.push_back(gr_input(Idx::NORM_WEIGHT));
+        }
+        args.push_back(gr_scratch(GatedResidualInternalBufIdx::RBAR));
+        args.push_back(m_pd ? gr_scratch(GatedResidualInternalBufIdx::WD_F16) : gr_input(Idx::W_DOWN));
         if (m_q) {
             args.push_back(gr_input(Idx::SCALE_DOWN));
             args.push_back(gr_zp_arg(layout, Idx::ZP_DOWN, Idx::SCALE_DOWN));
@@ -878,6 +943,7 @@ private:
     GrTier m_tier;
     bool m_q;
     bool m_pd;
+    bool m_fused_rbar;
 };
 
 const char* gr_gate_suffix(GrTier tier) {
@@ -1166,6 +1232,7 @@ public:
     Stage::Ptr gr_down_proj_q_mid = make_stage<GrDownProjGenerator>(GrTier::mid, true);
     Stage::Ptr gr_down_proj_q_decode = make_stage<GrDownProjGenerator>(GrTier::decode, true);
     Stage::Ptr gr_down_proj_q_gemv = make_stage<GrDownProjGenerator>(GrTier::gemv, true);
+    Stage::Ptr gr_down_proj_q_gemv_rbar = make_stage<GrDownProjGenerator>(GrTier::gemv, true, false, true);
     Stage::Ptr gr_up_proj_q = make_stage<GrUpProjGenerator>(GrTier::wide, true);
     Stage::Ptr gr_up_proj_q_decode = make_stage<GrUpProjGenerator>(GrTier::decode, true);
     Stage::Ptr gr_read_dpas_q = make_stage<GrReadDpasGenerator>(true);
@@ -1205,11 +1272,19 @@ public:
         if (desc->mode == gated_residual::Mode::WRITE) {
             return {&gr_write};
         }
+        // A WRITE_READ writes R' first and READs it, unless its DOWN_PROJ applies the WRITE itself (fused RBAR).
+        std::vector<Stage::Ptr*> stages;
         if (!can_use_dpas_gr_read(params)) {
-            return {rows <= gr_decode_rows ? &gr_read_decode : &gr_read};
+            if (gr_fused_write(params)) {
+                stages.push_back(&gr_write);
+            }
+            stages.push_back(rows <= gr_decode_rows ? &gr_read_decode : &gr_read);
+            return stages;
         }
         const auto p = read_plan(params, rows);
-        std::vector<Stage::Ptr*> stages;
+        if (gr_fused_write(params) && !gr_fused_rbar(params, p)) {
+            stages.push_back(&gr_write);
+        }
         if (p.pd) {
             // the single kernel reads W_down in the packed tile layout, the pipeline's DOWN_PROJ the row-major one
             stages.push_back(p.single ? &gr_dq_down_packed : &gr_dq_down);
@@ -1220,6 +1295,11 @@ public:
         }
         if (p.single) {
             stages.push_back(read_dpas_stage(p.q, p.pd));
+            return stages;
+        }
+        if (gr_fused_rbar(params, p)) {
+            stages.push_back(&gr_down_proj_q_gemv_rbar);
+            stages.push_back(&up_stage(gr_up_tier(rows), p.q, p.pd));
             return stages;
         }
         stages.push_back(&rbar_stage(rows));
@@ -1350,9 +1430,11 @@ bool GatedResidualImplementationManager::validate_impl(const cldnn::program_node
     }
 
     const size_t input_count = node.get_dependencies().size();
+    // a WRITE_READ's Y and S (f16) follow its READ inputs
+    const size_t read_count = input_count - GrOp::fused_write_input_count(desc->mode);
     std::optional<GrOp::ReadLayout> layout;
     if (desc->mode != cldnn::gated_residual::Mode::WRITE) {
-        layout = GrOp::read_layout(input_count, desc->produce_write_gate);
+        layout = GrOp::read_layout(read_count, desc->produce_write_gate);
         if (!layout) {
             return false;
         }
@@ -1375,7 +1457,7 @@ bool GatedResidualImplementationManager::validate_impl(const cldnn::program_node
     }
     for (size_t i = 0; i < input_count; i++) {
         const bool f16_input = i == Idx::RESIDUAL || i == Idx::NORM_WEIGHT || i == Idx::SCALE_DOWN || i == Idx::SCALE_UP ||
-                               (desc->produce_write_gate && i == layout->scale_inject);
+                               (desc->produce_write_gate && i == layout->scale_inject) || i >= read_count;
         if (!is_bfyx(node.get_input_layout(i), f16_input ? ov::element::f16 : wt)) {
             return false;
         }

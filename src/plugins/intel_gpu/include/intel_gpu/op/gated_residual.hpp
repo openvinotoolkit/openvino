@@ -30,6 +30,8 @@ namespace ov::intel_gpu::op {
 /// WRITE (branch update, executed *after* a sub-layer):
 ///   R'_c = R_c + S_c * Y
 ///
+/// WRITE_READ (a WRITE whose R' feeds the next READ directly): the READ of R' = WRITE(R, Y, S), with R' as an extra last output.
+///
 /// Notes on semantics that must not be "optimized away":
 ///  - the normalization is per-branch over D channels, *not* a single RMSNorm over C*D;
 ///  - all three 1/C factors are part of the model semantics;
@@ -40,9 +42,15 @@ public:
     OPENVINO_OP("GatedResidual", "gpu_opset");
 
     enum class Mode : int32_t {
-        READ = 0,   ///< branch merge, optionally also produces the write gate
-        WRITE = 1,  ///< branch update using a precomputed write gate
+        READ = 0,        ///< branch merge, optionally also produces the write gate
+        WRITE = 1,       ///< branch update using a precomputed write gate
+        WRITE_READ = 2,  ///< WRITE, then READ of its R': the READ inputs with R as the residual, then Y and S; outputs + R'
     };
+
+    /// Inputs a WRITE_READ node has past the READ input form: the WRITE's sub-layer output Y and write gate S.
+    static constexpr size_t fused_write_input_count(Mode mode) {
+        return mode == Mode::WRITE_READ ? 2 : 0;
+    }
 
     /// @brief Input indices for Mode::READ that do not depend on the input form
     struct ReadInputIdx {
@@ -113,7 +121,7 @@ public:
     }
 
     std::optional<ReadLayout> get_read_layout() const {
-        return read_layout(get_input_size(), m_produce_write_gate);
+        return read_layout(get_input_size() - fused_write_input_count(m_mode), m_produce_write_gate);
     }
 
     static bool is_compressed_weight_type(const ov::element::Type& t) {

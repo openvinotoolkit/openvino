@@ -91,7 +91,8 @@ JitConstants make_jit(JitConstants jit, const std::shared_ptr<const qsa_indexer>
 
 constexpr size_t max_slm_bytes = 64 * 1024;
 constexpr size_t score_wg_size = 16;
-constexpr size_t score_partition_blocks = 32;
+// One QSA_U chunk per subgroup: a decode row of a long context spreads over enough subgroups to stream the summaries
+constexpr size_t score_partition_blocks = 8;
 
 bool is_decode_shape(const kernel_impl_params& params) {
     const auto& index_query_layout = params.get_input_layout(QSAIn::INDEX_QUERY);
@@ -245,7 +246,7 @@ public:
 protected:
     [[nodiscard]] JitConstants get_jit_constants(const RuntimeParams& params) const override {
         auto jit = make_jit(QsaGenerator::get_jit_constants(params), params.typed_desc<qsa_indexer>(), params);
-        jit.make("QSA_TOPK_WG", qsa::topk_max_subgroups);
+        jit.make("QSA_TOPK_WG", m_decode ? qsa::topk_decode_subgroups : qsa::topk_max_subgroups);
         if (m_decode) {
             jit.make("QSA_TOPK_FIXED_WG", 1);
         }
@@ -273,8 +274,8 @@ protected:
             }
             auto* rtp = rt_of(rt);
             const auto sg = qsa::subgroup_size(params.get_device_info());
-            // A decode row is one latency-bound work-group: use all subgroups.
-            const auto wg = (decode ? qsa::topk_max_subgroups : qsa::topk_wg_subgroups(rtp->pitch)) * sg;
+            // A decode row is one latency-bound work-group of topk_decode_subgroups.
+            const auto wg = (decode ? qsa::topk_decode_subgroups : qsa::topk_wg_subgroups(rtp->pitch)) * sg;
             auto& wgs = kd.params.workGroups;
             wgs.global = {std::max<size_t>(1, rtp->chunk_row_end - rtp->chunk_row_begin) * wg, 1, 1};
             wgs.local = {wg, 1, 1};

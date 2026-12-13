@@ -142,6 +142,13 @@ protected:
 
 using Gen = qsa::AttentionGenerator<sparse_pa>;
 
+// Subgroups of a BY_CHANNEL key write work-group: one per row of a quantization group, so that appending a token to a
+// group does not walk its cached rows one after the other. Their per-channel ranges meet in SLM (8 bytes per channel each).
+size_t kchannel_subgroups(const sparse_pa& desc) {
+    const size_t slm_limit = (32 * 1024) / (8 * std::max<size_t>(1, desc.k_head_size));
+    return std::clamp<size_t>(std::min<size_t>(desc.key_quant.group_size, slm_limit), 1, 16);
+}
+
 // ===========================================================================
 // Q0 - BY_CHANNEL key cache write (group re-quantization)
 // ===========================================================================
@@ -154,6 +161,7 @@ protected:
         auto jit = QsaGenerator::get_jit_constants(params);
         const auto desc = params.typed_desc<sparse_pa>();
         jit.make("QSA_KV_WRITE_KCHANNEL", 1);
+        jit.make("QSA_KCH_SGS", kchannel_subgroups(*desc));
         jit.make("QSA_KV_HEADS", desc->num_kv_heads);
         jit.make("QSA_K_HEAD_SIZE", desc->k_head_size);
         jit.make("QSA_PAGE_SIZE", page_size_of(params));
@@ -191,9 +199,10 @@ protected:
             // A sequence touches at most tokens / group + 2 groups (one partial group at each end).
             const size_t group = desc->key_quant.group_size;
             const size_t work_items = rtp->num_tokens / group + 2 * rtp->num_seqs;
+            const size_t sgs = kchannel_subgroups(*desc);
             auto& wgs = kd.params.workGroups;
-            wgs.global = {std::max<size_t>(1, work_items) * sg, desc->num_kv_heads, 1};
-            wgs.local = {sg, 1, 1};
+            wgs.global = {std::max<size_t>(1, work_items) * sg * sgs, desc->num_kv_heads, 1};
+            wgs.local = {sg * sgs, 1, 1};
 
             kd.params.scalars.clear();
             qsa::push_u32(kd, token_pitch(params.get_input_layout(SparsePAIn::KEY)));

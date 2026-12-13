@@ -98,6 +98,33 @@ bool uses_short_stage(const RuntimeParams& params) {
     return get_xe_core_count(params.get_device_info()) > 20 || is_short_call(params);
 }
 
+int32_t layout_pitch(const cldnn::layout& layout, size_t idx) {
+    const auto& pitches = layout.get_pitches();
+    return idx < pitches.size() ? static_cast<int32_t>(pitches[idx]) : 1;
+}
+
+// Element offset of the first element of a (padded) gate / beta input
+int32_t first_element_offset(const cldnn::layout& layout) {
+    const auto& pitches = layout.get_pitches();
+    const auto& lower_pads = layout.data_padding._lower_size;
+    int64_t offset = 0;
+    for (size_t i = 0; i < pitches.size() && i < lower_pads.size(); ++i) {
+        offset += static_cast<int64_t>(lower_pads[i]) * static_cast<int64_t>(pitches[i]);
+    }
+    return static_cast<int32_t>(offset);
+}
+
+// The token stride and first element of the gate and beta inputs, which are crops of a fused projection with fused_gate
+void push_gate_beta_scalars(const RuntimeParams& params, std::vector<int32_t>& scalars) {
+    for (const auto idx : {paged_gated_delta_net::GATE, paged_gated_delta_net::BETA}) {
+        const auto& layout = params.input_layouts[idx];
+        scalars.push_back(layout_pitch(layout, 0));
+        scalars.push_back(first_element_offset(layout));
+    }
+}
+
+constexpr size_t pgdn_scalar_count = 14;
+
 class PagedGatedDeltaNetBaseGenerator : public KernelGenerator {
 public:
     PagedGatedDeltaNetBaseGenerator(std::string_view kernel_name, bool force_ref_path) : KernelGenerator(kernel_name), m_force_ref_path(force_ref_path) {}
@@ -129,6 +156,7 @@ protected:
         jit.make("Q_L2_NORM_EPS", desc->q_l2_norm_eps);
         jit.make("K_L2_NORM_EPS", desc->k_l2_norm_eps);
         jit.make("SCALE_FACTOR", scale_factor);
+        jit.make("PGDN_FUSED_GATE", desc->fused_gate ? 1 : 0);
 
         return jit;
     }
@@ -142,7 +170,7 @@ protected:
 
         args.push_back({ArgumentDescriptor::Types::OUTPUT, 0});
 
-        for (size_t i = 0; i < 10; i++) {
+        for (size_t i = 0; i < pgdn_scalar_count; i++) {
             args.push_back({ArgumentDescriptor::Types::SCALAR, static_cast<uint32_t>(i)});
         }
 
@@ -206,6 +234,7 @@ protected:
                 v_token_stride,
                 v_head_stride,
             };
+            push_gate_beta_scalars(params, scalars);
 
             for (auto v : scalars) {
                 scalar_desc desc;
@@ -325,6 +354,7 @@ protected:
                 read_pitch(v_layout, 0),
                 read_pitch(v_layout, 1),
             };
+            push_gate_beta_scalars(params, scalars);
 
             for (auto v : scalars) {
                 scalar_desc desc;

@@ -114,6 +114,10 @@ inline size_t score_pitch(size_t max_blocks) {
 /// Most subgroups of a top-k work-group (sizes its SLM) and the count used by the longest rows.
 constexpr size_t topk_max_subgroups = 16;
 
+/// Subgroups of the decode top-k work-group (one latency-bound work-group per row): 32 hide more of the per-probe latency
+/// than 16 (8352 blocks: 18.3 vs 20.3 us on a discrete GPU), 64 are slower again.
+constexpr size_t topk_decode_subgroups = 32;
+
 /// Subgroups of the top-k work-group for rows of at most max_blocks blocks: ~16 keys per lane on the longest row (fewer
 /// barriers and idle lanes on short rows). With topk_reg_keys keys per lane, 16 subgroups keep 16K blocks in registers.
 inline size_t topk_wg_subgroups(size_t max_blocks) {

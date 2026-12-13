@@ -85,6 +85,54 @@ TEST_F(TransformationTestsF, FullyConnectedHorizontalFusion_same_nonzero_output_
     comparator.enable(FunctionsComparator::ATTRIBUTES);
 }
 
+namespace {
+// `widths.size()` u8 per-channel FCs with zero points (e.g. a linear-attention qkv/z/a/b projection) on one input
+std::shared_ptr<ov::Model> make_u8_fc_group(const std::vector<size_t>& widths) {
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, -1, 256});
+    ov::OutputVector outputs;
+    for (size_t width : widths) {
+        auto weights = ov::op::v0::Constant::create(ov::element::u8, ov::Shape{width, 256}, {1});
+        auto scales = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{width, 1}, {0.125F});
+        auto zps = ov::op::v0::Constant::create(ov::element::u8, ov::Shape{width, 1}, {128});
+        auto bias = std::make_shared<ov::intel_gpu::op::Placeholder>();
+        auto fc = std::make_shared<ov::intel_gpu::op::FullyConnectedCompressed>(input, weights, bias, scales, zps);
+        outputs.push_back(std::make_shared<ov::op::v0::Convert>(fc, ov::element::f32));
+    }
+    return std::make_shared<ov::Model>(outputs, ov::ParameterVector{input});
+}
+}  // namespace
+
+TEST_F(TransformationTestsF, FullyConnectedHorizontalFusion_four_fcs) {
+    const std::vector<int64_t> widths = {64, 32, 16, 16};
+    model = make_u8_fc_group({64, 32, 16, 16});
+    {
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, -1, 256});
+        auto weights = ov::op::v0::Constant::create(ov::element::u8, ov::Shape{128, 256}, {1});
+        auto scales = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{128, 1}, {0.125F});
+        auto zps = ov::op::v0::Constant::create(ov::element::u8, ov::Shape{128, 1}, {128});
+        auto bias = std::make_shared<ov::intel_gpu::op::Placeholder>();
+        auto fused = std::make_shared<ov::intel_gpu::op::FullyConnectedCompressed>(input, weights, bias, scales, zps);
+        auto axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {2});
+        auto lengths = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{4}, widths);
+        auto split = std::make_shared<ov::op::v1::VariadicSplit>(fused, axis, lengths);
+        ov::OutputVector outputs;
+        for (const auto& output : split->outputs()) {
+            outputs.push_back(std::make_shared<ov::op::v0::Convert>(output, ov::element::f32));
+        }
+        model_ref = std::make_shared<ov::Model>(outputs, ov::ParameterVector{input});
+    }
+    manager.register_pass<FullyConnectedHorizontalFusion>();
+    comparator.enable(FunctionsComparator::ATTRIBUTES);
+    comparator.enable(FunctionsComparator::CONST_VALUES);
+}
+
+TEST_F(TransformationTestsF, FullyConnectedHorizontalFusion_five_fcs_no_fusion) {
+    model = make_u8_fc_group({64, 32, 16, 16, 16});
+    model_ref = model->clone();
+    manager.register_pass<FullyConnectedHorizontalFusion>();
+    comparator.enable(FunctionsComparator::ATTRIBUTES);
+}
+
 TEST_F(TransformationTestsF, FullyConnectedHorizontalFusion_no_bias_no_zp) {
     std::vector<int64_t> pattern = {7, -1};
     {
