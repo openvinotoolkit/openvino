@@ -20,6 +20,9 @@ public:
     static void do_runtime_in_place_crop(const std::shared_ptr<primitive_inst>& inst) {
         inst->do_runtime_in_place_crop();
     }
+    static size_t s6_cbo_users_count(const std::shared_ptr<primitive_inst>& inst) {
+        return inst->_s6_cbo_users.size();
+    }
     static bool need_reset_output_memory(const std::shared_ptr<primitive_inst>& inst) {
         return inst->need_reset_output_memory();
     }

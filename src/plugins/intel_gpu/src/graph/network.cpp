@@ -1434,6 +1434,7 @@ void network::execute_impl(const std::vector<event::ptr>& events) {
                     inst->verify_frozen_prepare();
                 } else {
                     inst->prepare_events_only();
+                    inst->on_prepare_skipped();
                 }
                 inst->execute();
                 frozen_skips++;
@@ -1456,6 +1457,10 @@ void network::execute_impl(const std::vector<event::ptr>& events) {
         _force_full_prepare = true;
         // Flags of the nodes executed before the exception are intentionally kept: MEMORY_CHANGED / SHAPE_CHANGED
         // must survive into the retry so their consumers are not left bound to stale buffers.
+        // The marks of a skipped prepare are not such a state, so they are dropped to keep the retry a full prepare.
+        for (auto& inst : _exec_order) {
+            inst->clear_update_shape_done_by_other();
+        }
         throw;
     }
     if (is_recording) {
@@ -1470,6 +1475,7 @@ void network::execute_impl(const std::vector<event::ptr>& events) {
     // Reset all flags for the next execution
     for (auto& inst : _exec_order) {
         inst->reset_flags();
+        inst->clear_update_shape_done_by_other();
     }
     _force_full_prepare = false;
 }

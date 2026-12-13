@@ -349,6 +349,10 @@ public:
     bool can_skip_prepare() const;
     // Only the part of prepare_primitive() which sets up the dependency/out events.
     void prepare_events_only();
+    // Called instead of prepare_primitive() when prepare is skipped: replays the state its runtime-skippable users would have got from it.
+    void on_prepare_skipped();
+    // Drops a pending mark left by a skipped prepare, without touching ExecutionFlags, so it never leaks into the next execution.
+    void clear_update_shape_done_by_other() { _update_shape_done_by_other = false; }
     // Runs prepare_primitive() and asserts that it changed nothing which the prepare-skip would have skipped.
     void verify_frozen_prepare();
     void execute();
@@ -451,6 +455,17 @@ protected:
     bool _can_skip_prepare_static = false;
     // can_be_optimized() at the end of the last completed full prepare: -1 = never prepared, 0 = false, 1 = true.
     int8_t _last_prepared_cbo = -1;
+    // Runtime skippable users whose prepare_primitive() side effects are replayed by on_prepare_skipped()
+    enum class S6CboUserKind : uint8_t {
+        CROP,
+        REORDER,
+    };
+    struct S6CboUserEntry {
+        primitive_inst* user = nullptr;
+        primitive_inst* crop_reshape_user = nullptr;
+        S6CboUserKind kind = S6CboUserKind::CROP;
+    };
+    std::vector<S6CboUserEntry> _s6_cbo_users;
     std::unique_ptr<kernel_impl_params> _impl_params;
     std::shared_ptr<primitive_impl> _impl;
     std::shared_ptr<ImplementationsFactory> _impls_factory = nullptr;
@@ -592,6 +607,11 @@ protected:
     std::unordered_map<size_t, instrumentation::perf_counter_key> _profiling_info;
 
 private:
+    // True when the prepare of this primitive may be skipped while its _s6_cbo_users get the state prepare_primitive() would have given them.
+    bool can_skip_prepare_s6_users() const;
+    // True when the runtime skip of do_runtime_in_place_crop() / do_runtime_skip_reorder() replays the state of 'entry', with the very
+    // same GPU_DEBUG_IF guards, so on_prepare_skipped() and verify_frozen_prepare() take one shared decision.
+    bool should_mark_s6_user(const S6CboUserEntry& entry) const;
     void update_paddings();
     void do_runtime_skip_reorder();
     void do_runtime_skip_gather();

@@ -6,6 +6,8 @@
 
 #include <intel_gpu/primitives/activation.hpp>
 #include <intel_gpu/primitives/assign.hpp>
+#include <intel_gpu/primitives/concatenation.hpp>
+#include <intel_gpu/primitives/crop.hpp>
 #include <intel_gpu/primitives/data.hpp>
 #include <intel_gpu/primitives/dynamic_quantize.hpp>
 #include <intel_gpu/primitives/eltwise.hpp>
@@ -14,11 +16,13 @@
 #include <intel_gpu/primitives/read_value.hpp>
 #include <intel_gpu/primitives/reorder.hpp>
 #include <intel_gpu/primitives/reshape.hpp>
+#include <intel_gpu/primitives/softmax.hpp>
 #include <intel_gpu/primitives/strided_slice.hpp>
 
 #include "intel_gpu/plugin/remote_context.hpp"
 #include "intel_gpu/plugin/variable_state.hpp"
 #include "primitive_inst.h"
+#include "primitive_inst_test_helper.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -1257,6 +1261,339 @@ TEST(frozen_prepare_skip_test, same_layout_upstream_execution_keeps_downstream_f
     set_step(4, 4);
     run("step 3: steady state after the batch change");
     EXPECT_GT(frozen->get_last_frozen_prepare_skips(), 0u) << "step 3: steady state after the batch change";
+}
+
+
+// ---------------------------------------------------------------------------------------------------
+// S6: runtime skippable crop / reorder / concatenation users of a prepare-skipped producer
+// ---------------------------------------------------------------------------------------------------
+// The producer's runtime-skippable users are not prepared on their own: the producer replays the state prepare_primitive() used to
+// leave in them (on_prepare_skipped()), so the producer may stay Frozen while the users keep their exact eager behaviour.
+constexpr int64_t s6_width = 4 * hidden;
+
+// input_layout -> softmax(pre) -> eltwise(scale) -> two in-place crops(variadic_split, axis=1, output 0 / 1) -> {reshape_q -> out_q | out_k}
+// 'scale' neither consumes the network input directly nor produces a network output, so it is the Frozen producer, while the two
+// in-place crops and the dynamic-padding reshape below crop_q are the S6 users.
+topology make_s6_crop_topology() {
+    auto& engine = get_test_engine();
+
+    auto axis_mem = engine.allocate_memory({{}, data_types::i64, format::bfyx});
+    set_values(axis_mem, {1});
+    auto split_lengths_mem = engine.allocate_memory({{4}, data_types::i64, format::bfyx});
+    set_values(split_lengths_mem, {hidden, hidden, hidden, hidden});
+    auto scale_mem = engine.allocate_memory({{1, s6_width}, data_types::f32, format::bfyx});
+    std::vector<float> scale(static_cast<size_t>(s6_width));
+    for (size_t i = 0; i < scale.size(); ++i)
+        scale[i] = 1.f + static_cast<float>(i % 7) * 0.25f;
+    set_values(scale_mem, scale);
+    std::vector<float> weight_q(static_cast<size_t>(hidden));
+    for (size_t i = 0; i < weight_q.size(); ++i)
+        weight_q[i] = 0.5f + static_cast<float>(i % 13) * 0.125f;
+    auto weight_q_mem = engine.allocate_memory({{1, 2, hidden / 2}, data_types::f32, format::bfyx});
+    set_values(weight_q_mem, weight_q);
+    std::vector<float> weight_k(static_cast<size_t>(hidden));
+    for (size_t i = 0; i < weight_k.size(); ++i)
+        weight_k[i] = 0.75f + static_cast<float>(i % 11) * 0.125f;
+    auto weight_k_mem = engine.allocate_memory({{1, hidden}, data_types::f32, format::bfyx});
+    set_values(weight_k_mem, weight_k);
+
+    return topology(input_layout("input", layout{ov::PartialShape{-1, s6_width}, data_types::f32, format::bfyx}),
+                    data("axis", axis_mem),
+                    data("split_lengths", split_lengths_mem),
+                    data("scale_const", scale_mem),
+                    data("weight_q_const", weight_q_mem),
+                    data("weight_k_const", weight_k_mem),
+                    softmax("pre", input_info("input"), 1),
+                    eltwise("scale", input_info("pre"), input_info("scale_const"), eltwise_mode::prod),
+                    // Crop 0 feeds a base-mode reshape [rows, hidden] -> [rows, 2, hidden/2] that receives propagated crop padding.
+                    crop("crop_q", {input_info("scale"), input_info("axis"), input_info("split_lengths")},
+                         tensor(1), tensor(0), crop_ngraph_op_mode::variadic_split, 0, 1),
+                    reshape("reshape_q", input_info("crop_q"), false, {-1, 2, hidden / 2}, ov::PartialShape{-1, 2, hidden / 2}),
+                    eltwise("out_q", input_info("reshape_q"), input_info("weight_q_const"), eltwise_mode::prod),
+                    // Crop 1 has no reshape user: it feeds an eltwise directly.
+                    crop("crop_k", {input_info("scale"), input_info("axis"), input_info("split_lengths")},
+                         tensor(1), tensor(0), crop_ngraph_op_mode::variadic_split, 1, 1),
+                    eltwise("out_k", input_info("crop_k"), input_info("weight_k_const"), eltwise_mode::prod));
+}
+
+// input_layout -> activation(pre) -> eltwise(scale) -> reorder(same format & type) -> eltwise(out)
+topology make_s6_reorder_topology() {
+    auto& engine = get_test_engine();
+
+    auto scale_mem = engine.allocate_memory({{1, s6_width}, data_types::f32, format::bfyx});
+    std::vector<float> scale(static_cast<size_t>(s6_width));
+    for (size_t i = 0; i < scale.size(); ++i)
+        scale[i] = 1.f + static_cast<float>(i % 11) * 0.125f;
+    set_values(scale_mem, scale);
+
+    return topology(input_layout("input", layout{ov::PartialShape{-1, s6_width}, data_types::f32, format::bfyx}),
+                    data("scale_const", scale_mem),
+                    activation("pre", input_info("input"), activation_func::relu),
+                    eltwise("scale", input_info("pre"), input_info("scale_const"), eltwise_mode::prod),
+                    reorder("reorder", input_info("scale"), format::bfyx, data_types::f32),
+                    eltwise("out", input_info("reorder"), input_info("scale_const", 0), eltwise_mode::prod));
+}
+
+// Two dynamic branches merged by an in-place concatenation along the feature axis:
+//   input_a -> pre_a(softmax) -> scale_a -------> concat(axis=1) -> out
+//   input_b -> pre_b(softmax) -> scale_b -------> concat(axis=1)
+topology make_s6_concat_topology() {
+    auto& engine = get_test_engine();
+
+    auto scale_a_mem = engine.allocate_memory({{1, 1}, data_types::f32, format::bfyx});
+    set_values(scale_a_mem, {1.25f});
+    auto scale_b_mem = engine.allocate_memory({{1, 1}, data_types::f32, format::bfyx});
+    set_values(scale_b_mem, {0.75f});
+    auto scale_out_mem = engine.allocate_memory({{1, 1}, data_types::f32, format::bfyx});
+    set_values(scale_out_mem, {0.5f});
+
+    return topology(input_layout("input_a", layout{ov::PartialShape{-1, -1}, data_types::f32, format::bfyx}),
+                    input_layout("input_b", layout{ov::PartialShape{-1, -1}, data_types::f32, format::bfyx}),
+                    data("scale_a_const", scale_a_mem),
+                    data("scale_b_const", scale_b_mem),
+                    data("scale_out_const", scale_out_mem),
+                    softmax("pre_a", input_info("input_a"), 1),
+                    eltwise("scale_a", input_info("pre_a"), input_info("scale_a_const"), eltwise_mode::prod),
+                    softmax("pre_b", input_info("input_b"), 1),
+                    eltwise("scale_b", input_info("pre_b"), input_info("scale_b_const"), eltwise_mode::prod),
+                    concatenation("concat", {input_info("scale_a"), input_info("scale_b")}, 1),
+                    eltwise("out", input_info("concat"), input_info("scale_out_const"), eltwise_mode::prod));
+}
+
+// The S6 users require the prepare-skip of their producer to be registered in both the Frozen and the eager network, so the same
+// runtime state is exercised on both sides of the comparison.
+void expect_s6_users_registered(network& net, const primitive_id& producer, size_t expected_count) {
+    const auto inst = net.get_primitive(producer);
+    ASSERT_NE(inst, nullptr) << producer;
+    EXPECT_EQ(PrimitiveInstTestHelper::s6_cbo_users_count(inst), expected_count) << producer << ": replayed runtime skippable users";
+}
+
+TEST(frozen_prepare_skip_test, crop_user_steady_state_skips_and_self_heals) {
+    if (has_debug_dump_env())
+        GTEST_SKIP() << "Dump options disable the Frozen prepare-skip path";
+
+    auto& engine = get_test_engine();
+    struct variant {
+        const char* verify;
+        const char* name;
+    };
+    const std::vector<variant> variants = {
+        {nullptr, "OV_GPU_FROZEN_VERIFY=0"},
+        {"1", "OV_GPU_FROZEN_VERIFY=1"},
+    };
+
+    // Prefill (4 rows) <-> Decode (1 row): the two in-place crops feed a padded reshape and an eltwise directly, so every switch
+    // re-pads and re-sizes the chain on both S6 users.
+    struct step_desc {
+        int64_t len;
+        bool expect_steady;
+        const char* name;
+    };
+    const std::vector<step_desc> steps = {
+        {4, false, "prefill full prepare"},
+        {4, true, "prefill steady state"},
+        {1, false, "decode re-pads the crop chain"},
+        {1, true, "decode steady state"},
+        {4, false, "prefill re-pads the crop chain again"},
+        {4, true, "prefill steady state again"},
+    };
+
+    for (const auto& v : variants) {
+        ScopedEnvVar verify(verify_env, v.verify);
+        const auto make_net = [&](bool eager) {
+            network::ptr net;
+            ScopedEnvVar disable(disable_env, eager ? "1" : "0");
+            auto cfg = prepare_skip_config();
+            cfg.set_property(ov::intel_gpu::optimize_data(true));
+            net = std::make_shared<network>(engine, make_s6_crop_topology(), cfg);
+            return net;
+        };
+        network::ptr frozen = make_net(false);
+        network::ptr eager = make_net(true);
+        ASSERT_TRUE(frozen->get_primitive("crop_q")->get_node().can_be_optimized());
+        ASSERT_TRUE(frozen->get_primitive("crop_k")->get_node().can_be_optimized());
+        // Two in-place crops (one of them feeding the dynamic-padding reshape) live in the replay set of the producer.
+        expect_s6_users_registered(*frozen, "scale", 2);
+        expect_s6_users_registered(*eager, "scale", 2);
+
+        for (size_t step = 0; step < steps.size(); ++step) {
+            const auto& desc = steps[step];
+            const std::string name = std::string(v.name) + ", " + desc.name;
+            const auto values = make_values(static_cast<size_t>(desc.len) * static_cast<size_t>(s6_width), step);
+            const bool same_shape_as_prev = step > 0 && steps[step - 1].len == desc.len;
+            if (same_shape_as_prev) {
+                refill_input(*frozen, "input", values);
+                refill_input(*eager, "input", values);
+            } else {
+                for (auto* net : {frozen.get(), eager.get()}) {
+                    auto mem = engine.allocate_memory({{desc.len, s6_width}, data_types::f32, format::bfyx});
+                    set_values(mem, values);
+                    net->set_input_data("input", mem);
+                }
+            }
+
+            if (desc.expect_steady) {
+                EXPECT_TRUE(frozen->get_primitive("scale")->can_skip_prepare()) << name << ": the producer is ready to skip";
+            }
+
+            OV_ASSERT_NO_THROW(frozen->execute());
+            OV_ASSERT_NO_THROW(eager->execute());
+
+            const auto frozen_q = read_output(*frozen, "out_q");
+            const auto frozen_k = read_output(*frozen, "out_k");
+            expect_bitwise_equal(frozen_q, read_output(*eager, "out_q"), name + " (out_q)");
+            expect_bitwise_equal(frozen_k, read_output(*eager, "out_k"), name + " (out_k)");
+            EXPECT_EQ(frozen_q.size(), static_cast<size_t>(desc.len) * static_cast<size_t>(hidden)) << name;
+            EXPECT_EQ(frozen_k.size(), static_cast<size_t>(desc.len) * static_cast<size_t>(hidden)) << name;
+            if (desc.expect_steady) {
+                EXPECT_GT(frozen->get_last_frozen_prepare_skips(), 0u) << name;
+            } else {
+                EXPECT_EQ(frozen->get_last_frozen_prepare_skips(), 0u) << name;
+            }
+            // The producer must be ready again on the very next steady step, both after a skip and after a self-heal.
+            EXPECT_TRUE(frozen->get_primitive("scale")->can_skip_prepare()) << name << ": the producer is ready to skip after execution";
+        }
+    }
+}
+
+TEST(frozen_prepare_skip_test, reorder_user_steady_state_skips_and_self_heals) {
+    if (has_debug_dump_env())
+        GTEST_SKIP() << "Dump options disable the Frozen prepare-skip path";
+
+    auto& engine = get_test_engine();
+    // Both production replay paths are exercised: VERIFY=0 runs on_prepare_skipped(), VERIFY=1 the full prepare compared against it.
+    struct variant {
+        const char* verify;
+        const char* name;
+    };
+    const std::vector<variant> variants = {
+        {nullptr, "OV_GPU_FROZEN_VERIFY=0"},
+        {"1", "OV_GPU_FROZEN_VERIFY=1"},
+    };
+
+    struct step_desc {
+        int64_t len;
+        bool expect_steady;
+        const char* name;
+    };
+    const std::vector<step_desc> steps = {
+        {4, false, "shape A full prepare"},
+        {4, true, "shape A steady state"},
+        {1, false, "shape B invalidates the producer"},
+        {1, true, "shape B steady state"},
+    };
+
+    for (const auto& v : variants) {
+        ScopedEnvVar verify(verify_env, v.verify);
+        const auto make_net = [&](bool eager) {
+            network::ptr net;
+            ScopedEnvVar disable(disable_env, eager ? "1" : "0");
+            net = std::make_shared<network>(engine, make_s6_reorder_topology(), prepare_skip_config());
+            return net;
+        };
+        network::ptr frozen = make_net(false);
+        network::ptr eager = make_net(true);
+        expect_s6_users_registered(*frozen, "scale", 1);
+        expect_s6_users_registered(*eager, "scale", 1);
+
+        for (size_t step = 0; step < steps.size(); ++step) {
+            const auto& desc = steps[step];
+            const std::string name = std::string(v.name) + ", " + desc.name;
+            const auto values = make_values(static_cast<size_t>(desc.len) * static_cast<size_t>(s6_width), step + 3);
+            const bool same_shape_as_prev = step > 0 && steps[step - 1].len == desc.len;
+            if (same_shape_as_prev) {
+                refill_input(*frozen, "input", values);
+                refill_input(*eager, "input", values);
+            } else {
+                for (auto* net : {frozen.get(), eager.get()}) {
+                    auto mem = engine.allocate_memory({{desc.len, s6_width}, data_types::f32, format::bfyx});
+                    set_values(mem, values);
+                    net->set_input_data("input", mem);
+                }
+            }
+
+            if (desc.expect_steady) {
+                EXPECT_TRUE(frozen->get_primitive("scale")->can_skip_prepare()) << name << ": the producer is ready to skip";
+            }
+
+            OV_ASSERT_NO_THROW(frozen->execute());
+            OV_ASSERT_NO_THROW(eager->execute());
+            const auto frozen_out = read_output(*frozen, "out");
+            expect_bitwise_equal(frozen_out, read_output(*eager, "out"), name);
+            EXPECT_EQ(frozen_out.size(), static_cast<size_t>(desc.len) * static_cast<size_t>(s6_width)) << name;
+            if (desc.expect_steady) {
+                EXPECT_GT(frozen->get_last_frozen_prepare_skips(), 0u) << name;
+            } else {
+                EXPECT_EQ(frozen->get_last_frozen_prepare_skips(), 0u) << name;
+            }
+            EXPECT_TRUE(frozen->get_primitive("scale")->can_skip_prepare()) << name << ": the producer is ready to skip after execution";
+        }
+    }
+}
+
+TEST(frozen_prepare_skip_test, concat_user_keeps_producer_live) {
+    if (has_debug_dump_env())
+        GTEST_SKIP() << "Dump options disable the Frozen prepare-skip path";
+
+    auto& engine = get_test_engine();
+    ScopedEnvVar verify(verify_env, "1");
+
+    const auto make_net = [&](bool eager) {
+        network::ptr net;
+        ScopedEnvVar disable(disable_env, eager ? "1" : "0");
+        auto cfg = prepare_skip_config();
+        cfg.set_property(ov::intel_gpu::optimize_data(true));
+        net = std::make_shared<network>(engine, make_s6_concat_topology(), cfg);
+        return net;
+    };
+    network::ptr frozen = make_net(false);
+    network::ptr eager = make_net(true);
+    ASSERT_TRUE(frozen->get_primitive("concat")->get_node().can_be_optimized());
+    ASSERT_TRUE(frozen->get_primitive("concat")->get_node().is_runtime_skippable());
+    // The in-place concatenation needs the update_shape() of all of its predecessors, so no user of its producers is replayed.
+    for (const auto& producer : {primitive_id("scale_a"), primitive_id("scale_b")}) {
+        expect_s6_users_registered(*frozen, producer, 0);
+        expect_s6_users_registered(*eager, producer, 0);
+    }
+
+    const auto set_step = [&](int64_t width_a, int64_t width_b, size_t iteration) {
+        const int64_t rows = 4;
+        const ov::PartialShape shape_a{rows, width_a};
+        const ov::PartialShape shape_b{rows, width_b};
+        for (auto* net : {frozen.get(), eager.get()}) {
+            for (const auto& [id, shape, count] :
+                 {std::make_tuple(primitive_id("input_a"), shape_a, static_cast<size_t>(rows * width_a)),
+                  std::make_tuple(primitive_id("input_b"), shape_b, static_cast<size_t>(rows * width_b))}) {
+                auto existing = net->get_primitive(id)->output_memory_ptr();
+                if (existing && existing->get_layout().get_partial_shape() == shape) {
+                    refill_input(*net, id, make_values(count, iteration));
+                } else {
+                    auto mem = engine.allocate_memory({shape, data_types::f32, format::bfyx});
+                    set_values(mem, make_values(count, iteration));
+                    net->set_input_data(id, mem);
+                }
+            }
+        }
+    };
+    const auto run = [&](const std::string& step) {
+        OV_ASSERT_NO_THROW(frozen->execute());
+        OV_ASSERT_NO_THROW(eager->execute());
+        const auto frozen_out = read_output(*frozen, "out");
+        expect_bitwise_equal(frozen_out, read_output(*eager, "out"), step);
+        EXPECT_FALSE(frozen->get_primitive("scale_a")->can_skip_prepare()) << step;
+        EXPECT_FALSE(frozen->get_primitive("scale_b")->can_skip_prepare()) << step;
+        EXPECT_EQ(frozen->get_last_frozen_prepare_skips(), 0u) << step;
+    };
+
+    set_step(s6_width, s6_width, 1);
+    run("step 0: initial full prepare");
+    set_step(s6_width, s6_width, 2);
+    run("step 1: steady state keeps concat producers live");
+    // Only the second branch changes feature width while the first stays identical: concat must re-plan both producers cleanly.
+    set_step(s6_width, hidden, 3);
+    run("step 2: sibling branch shape change");
+    set_step(s6_width, hidden, 4);
+    run("step 3: steady state after the sibling change");
 }
 
 }  // namespace

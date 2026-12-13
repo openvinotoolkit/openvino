@@ -2636,6 +2636,23 @@ static bool has_non_constant_weights(const program_node& node) {
     return weightable && !node.get_dependency(node.get_primitive()->input.size()).is_constant();
 }
 
+// Same out-of-bounds / fused-dependency handling as update_shape(): only the constant shape infer dependencies leave the
+// output layout untouched by the runtime data, so the prepare of the node can be skipped across iterations.
+static bool has_only_const_shape_infer_deps(const program_node& node) {
+    for (auto dep_idx : node.get_shape_infer_dependencies()) {
+        if (dep_idx >= node.get_dependencies().size()) {
+            continue;
+        }
+        if (node.is_fused_dep(dep_idx)) {
+            break;
+        }
+        if (!node.get_dependency(dep_idx).is_constant()) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool has_any_dynamic_padding(const kernel_impl_params& params) {
     for (const auto& l : params.input_layouts) {
         if (l.data_padding.is_dynamic()) {
@@ -2652,6 +2669,7 @@ static bool has_any_dynamic_padding(const kernel_impl_params& params) {
 
 void primitive_inst::init_prepare_skip_static() {
     _can_skip_prepare_static = false;
+    _s6_cbo_users.clear();
     if (!supports_prepare_skip() || !has_node()) {
         return;
     }
@@ -2666,25 +2684,105 @@ void primitive_inst::init_prepare_skip_static() {
         return;
     }
     // Same out-of-bounds / fused-dependency handling as update_shape()
-    for (auto dep_idx : node.get_shape_infer_dependencies()) {
-        if (dep_idx >= node.get_dependencies().size()) {
-            continue;
-        }
-        if (node.is_fused_dep(dep_idx)) {
-            break;
-        }
-        if (!node.get_dependency(dep_idx).is_constant()) {
-            return;
-        }
+    if (!has_only_const_shape_infer_deps(node)) {
+        return;
     }
-    for (const auto* u : get_user_insts()) {
+    // The runtime skippable users are skipped along with this primitive: their update_shape() / do_runtime_* decisions stay in the
+    // state prepare_primitive() of this primitive left, so that state is replayed by on_prepare_skipped() instead.
+    auto reject_s6_user = [this]() {
+        _s6_cbo_users.clear();
+    };
+    // Neither do_runtime_in_place_crop() nor do_runtime_skip_reorder() ever runs for a static producer, so a user of one is never
+    // replayed and must not be collected: only a dynamic producer may stay Frozen while its users keep the state it left in them.
+    const bool producer_is_dynamic = is_dynamic();
+    // A node which needs its own prepare (an output, a shape_of node or one with runtime shape infer deps) cannot be replayed either.
+    auto is_safe_s6_target = [](const primitive_inst* inst) {
+        if (!inst || !inst->has_node()) {
+            return false;
+        }
+        const auto& decl_node = inst->get_node();
+        return !inst->is_output() && !decl_node.is_in_shape_of_subgraph() && !decl_node.get_primitive()->is_shape_of_subgraph_root &&
+               has_only_const_shape_infer_deps(decl_node);
+    };
+    for (auto* u : get_user_insts()) {
         if (!u || !u->has_node()) {
             continue;
         }
         const auto& unode = u->get_node();
-        if ((unode.is_type<concatenation>() && unode.can_be_optimized() && unode.is_runtime_skippable()) ||
-            (unode.is_type<reorder>() && unode.can_be_optimized() && unode.is_runtime_skippable()) || (unode.is_type<crop>() && unode.can_be_optimized())) {
+        if (unode.is_type<concatenation>() && unode.can_be_optimized() && unode.is_runtime_skippable()) {
+            // The in-place concat needs update_shape() of all its predecessors, which the sibling in-place crops / reorders run in
+            // their own prepare_primitive(): rejecting the skip keeps that causality for every in-place crop / reorder predecessor.
+            reject_s6_user();
             return;
+        }
+        if (unode.is_type<crop>() && unode.can_be_optimized()) {
+            if (!producer_is_dynamic) {
+                continue;
+            }
+            if (_outputs_memory_count != 1) {
+                reject_s6_user();
+                return;
+            }
+            if (!is_safe_s6_target(u)) {
+                reject_s6_user();
+                return;
+            }
+            // Only this primitive may feed the crop: an extra runtime dependency would change the crop shape behind our back.
+            if (u->_runtime_dep_idx.size() != 1 || u->_deps[u->_runtime_dep_idx[0]].first != this) {
+                reject_s6_user();
+                return;
+            }
+            S6CboUserEntry entry;
+            entry.user = u;
+            entry.kind = S6CboUserKind::CROP;
+            const auto& crop_users = u->get_user_insts();
+            if (crop_users.size() == 1 && crop_users.front() && crop_users.front()->has_node() &&
+                crop_users.front()->get_node().is_type<reshape>()) {
+                auto* r = crop_users.front();
+                if (!is_safe_s6_target(r)) {
+                    reject_s6_user();
+                    return;
+                }
+                // The in-place crop updates the reshape it feeds in the same do_runtime_in_place_crop() call.
+                if (r->_runtime_dep_idx.size() != 1 || r->_deps[r->_runtime_dep_idx[0]].first != u) {
+                    reject_s6_user();
+                    return;
+                }
+                // The reshape stores its output layout with the padding of the crop, which the fully connected user of the same
+                // buffer can rewrite in its own prepare: the buffer then belongs to that user, not to this chain.
+                for (const auto* ru : r->get_user_insts()) {
+                    if (ru && ru->has_node() && ru->get_node().is_type<fully_connected>() && ru->is_dynamic() &&
+                        is_fused_prim_of_user(ru, r->id())) {
+                        reject_s6_user();
+                        return;
+                    }
+                }
+                entry.crop_reshape_user = r;
+            }
+            _s6_cbo_users.push_back(entry);
+            // A crop chained on this crop stays safe without an own replayed state only while crop keeps its static skip state (S0).
+            continue;
+        }
+        if (unode.is_type<reorder>() && unode.can_be_optimized() && unode.is_runtime_skippable()) {
+            if (!producer_is_dynamic) {
+                continue;
+            }
+            if (_outputs_memory_count != 1) {
+                reject_s6_user();
+                return;
+            }
+            if (!is_safe_s6_target(u)) {
+                reject_s6_user();
+                return;
+            }
+            if (unode.get_dependencies().size() != 1 || u->_runtime_dep_idx.size() != 1 || u->_deps[u->_runtime_dep_idx[0]].first != this) {
+                reject_s6_user();
+                return;
+            }
+            S6CboUserEntry entry;
+            entry.user = u;
+            entry.kind = S6CboUserKind::REORDER;
+            _s6_cbo_users.push_back(entry);
         }
     }
     _can_skip_prepare_static = true;
@@ -2770,7 +2868,79 @@ bool primitive_inst::can_skip_prepare() const {
     if (!can_skip_prepare_op()) {
         return false;
     }
+    if (!can_skip_prepare_s6_users()) {
+        return false;
+    }
     return true;
+}
+
+bool primitive_inst::can_skip_prepare_s6_users() const {
+    if (_s6_cbo_users.empty()) {
+        return true;
+    }
+    // Same state prepare_primitive() leaves in the runtime skippable user once its update_shape() and do_runtime_*() are replayed:
+    // a valid input, the mark of the replayed run, the can_be_optimized() it sets and its resolved output layout.
+    auto is_s6_target_ready = [](const primitive_inst* inst) {
+        if (!inst->_has_valid_input || inst->_update_shape_done_by_other) {
+            return false;
+        }
+        if (inst->_last_prepared_cbo != (inst->can_be_optimized() ? 1 : 0)) {
+            return false;
+        }
+        return inst->_impl_params && !inst->_impl_params->output_layouts.empty() && inst->_impl_params->output_layouts[0].is_static() &&
+               inst->_impl_params->output_layouts[0].count() > 0;
+    };
+    for (const auto& entry : _s6_cbo_users) {
+        if (!is_s6_target_ready(entry.user)) {
+            return false;
+        }
+        if (entry.crop_reshape_user && !is_s6_target_ready(entry.crop_reshape_user)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool primitive_inst::should_mark_s6_user(const S6CboUserEntry& entry) const {
+    // Same guards as do_runtime_in_place_crop() / do_runtime_skip_reorder() of this primitive: they only run the runtime skips when
+    // enabled, so the replay of a skipped prepare marks exactly the users the full prepare would have marked.
+    switch (entry.kind) {
+        case S6CboUserKind::CROP: {
+            bool crop_enabled = true;
+            GPU_DEBUG_IF(get_config().get_disable_runtime_buffer_fusing()) {
+                crop_enabled = false;
+            }
+            return crop_enabled;
+        }
+        case S6CboUserKind::REORDER: {
+            bool reorder_enabled = !can_be_optimized() && _impl_params->fused_desc.empty();
+            GPU_DEBUG_IF(get_config().get_disable_runtime_skip_reorder()) {
+                reorder_enabled = false;
+            }
+            return reorder_enabled;
+        }
+    }
+    return false;
+}
+
+void primitive_inst::on_prepare_skipped() {
+    // Same condition as prepare_primitive(): only the dynamic path runs update_shape() and the runtime skips of the users.
+    if (_s6_cbo_users.empty() || !is_dynamic()) {
+        return;
+    }
+    for (const auto& entry : _s6_cbo_users) {
+        if (!should_mark_s6_user(entry)) {
+            continue;
+        }
+        if (entry.kind == S6CboUserKind::CROP) {
+            entry.user->_update_shape_done_by_other = true;
+            if (entry.crop_reshape_user) {
+                entry.crop_reshape_user->_update_shape_done_by_other = true;
+            }
+        } else if (entry.kind == S6CboUserKind::REORDER) {
+            entry.user->_update_shape_done_by_other = true;
+        }
+    }
 }
 
 void primitive_inst::prepare_events_only() {
@@ -3069,6 +3239,44 @@ void primitive_inst::verify_frozen_prepare() {
                     "[GPU][OV_GPU_FROZEN_VERIFY] ",
                     id(),
                     " : _update_shape_done_by_other is true before prepare_primitive()");
+
+    // The prepare-skip replays the state of the runtime skippable users instead of running their update_shape() / do_runtime_*().
+    struct S6UserSnapshot {
+        primitive_inst* inst;
+        bool optimized;
+        int8_t last_prepared_cbo;
+        std::vector<layout> in_layouts;
+        std::vector<layout> out_layouts;
+        const void* output_buffer;
+        bool shape_changed;
+    };
+    std::vector<S6UserSnapshot> prev_s6_users;
+    auto snapshot_s6_user = [&prev_s6_users](primitive_inst* inst) {
+        OPENVINO_ASSERT(!inst->_update_shape_done_by_other,
+                        "[GPU][OV_GPU_FROZEN_VERIFY] ",
+                        inst->id(),
+                        " : _update_shape_done_by_other is true before prepare_primitive()");
+        prev_s6_users.push_back({inst,
+                                 inst->can_be_optimized(),
+                                 inst->_last_prepared_cbo,
+                                 inst->_impl_params->input_layouts,
+                                 inst->_impl_params->output_layouts,
+                                 inst->_outputs.empty() || !inst->_outputs[0] ? nullptr : inst->_outputs[0]->buffer_ptr(),
+                                 inst->get_flag(ExecutionFlags::SHAPE_CHANGED)});
+    };
+    for (const auto& entry : _s6_cbo_users) {
+        snapshot_s6_user(entry.user);
+        if (entry.crop_reshape_user) {
+            snapshot_s6_user(entry.crop_reshape_user);
+        }
+    }
+    // The reshape user is flagged by the crop itself, while the production skip would leave the flag reset: told apart below.
+    auto is_crop_reshape_user = [this](const primitive_inst* inst) {
+        return std::any_of(_s6_cbo_users.begin(), _s6_cbo_users.end(), [this, inst](const S6CboUserEntry& entry) {
+            return entry.crop_reshape_user == inst && should_mark_s6_user(entry);
+        });
+    };
+
     prepare_primitive();
 
     std::string diffs;
@@ -3120,6 +3328,50 @@ void primitive_inst::verify_frozen_prepare() {
     for (size_t i = 0; i < prev_intermediates.size() && i < _intermediates_memory.size(); ++i) {
         check((_intermediates_memory[i] ? _intermediates_memory[i]->buffer_ptr() : nullptr) == prev_intermediates[i],
               "intermediate[" + std::to_string(i) + "] buffer changed");
+    }
+    // on_prepare_skipped() marks the users of a replayed runtime skip, so the marks left by the full prepare are checked against
+    // that very decision. The reshape user is the only one flagged without a replayed run: the crop flags it itself.
+    auto is_skipped_prepare_mark = [this](const primitive_inst* inst) {
+        for (const auto& entry : _s6_cbo_users) {
+            if (!should_mark_s6_user(entry)) {
+                continue;
+            }
+            if (entry.kind == S6CboUserKind::CROP && (entry.user == inst || entry.crop_reshape_user == inst)) {
+                return true;
+            }
+            if (entry.kind == S6CboUserKind::REORDER && entry.user == inst) {
+                return true;
+            }
+        }
+        return false;
+    };
+    for (auto& prev : prev_s6_users) {
+        auto* inst = prev.inst;
+        const std::string prefix = "user " + inst->id() + ": ";
+        check(inst->can_be_optimized() == prev.optimized, prefix + "can_be_optimized changed");
+        check(inst->_last_prepared_cbo == prev.last_prepared_cbo, prefix + "last_prepared_cbo changed");
+        check(inst->_impl_params->input_layouts.size() == prev.in_layouts.size(), prefix + "input layouts count changed");
+        for (size_t i = 0; i < prev.in_layouts.size() && i < inst->_impl_params->input_layouts.size(); ++i) {
+            check(inst->_impl_params->input_layouts[i].identical(prev.in_layouts[i]),
+                  prefix + "input layout[" + std::to_string(i) + "] " + prev.in_layouts[i].to_short_string() + " -> " +
+                      inst->_impl_params->input_layouts[i].to_short_string());
+        }
+        check(inst->_impl_params->output_layouts.size() == prev.out_layouts.size(), prefix + "output layouts count changed");
+        for (size_t i = 0; i < prev.out_layouts.size() && i < inst->_impl_params->output_layouts.size(); ++i) {
+            check(inst->_impl_params->output_layouts[i].identical(prev.out_layouts[i]),
+                  prefix + "output layout[" + std::to_string(i) + "] " + prev.out_layouts[i].to_short_string() + " -> " +
+                      inst->_impl_params->output_layouts[i].to_short_string());
+        }
+        const void* cur_buffer = inst->_outputs.empty() || !inst->_outputs[0] ? nullptr : inst->_outputs[0]->buffer_ptr();
+        check(cur_buffer == prev.output_buffer, prefix + "output buffer changed");
+        check(inst->_update_shape_done_by_other == is_skipped_prepare_mark(inst), prefix + "_update_shape_done_by_other changed");
+        // The full prepare flags the reshape user itself, while the prepare-skip leaves its flags untouched. That only differs when
+        // the crop is replayed, so a crop skipped by its GPU_DEBUG_IF guard keeps being checked like any other user.
+        if (!prev.shape_changed && is_crop_reshape_user(inst)) {
+            inst->unset_flag(ExecutionFlags::SHAPE_CHANGED);
+        } else {
+            check(inst->get_flag(ExecutionFlags::SHAPE_CHANGED) == prev.shape_changed, prefix + "SHAPE_CHANGED changed");
+        }
     }
     OPENVINO_ASSERT(diffs.empty(), "[GPU][OV_GPU_FROZEN_VERIFY] ", id(), " : prepare_primitive() changed the frozen state: ", diffs);
 }
