@@ -173,6 +173,7 @@ set(GPU_PLUGIN_TRANSFORMATIONS_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/disable_fp16_comp_cumsum_sin_gen.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/disable_fp16_comp_direct_multiply_sin_cos.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/disable_fp16_comp_gated_residual.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/disable_fp16_comp_gaussian_topk.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/disable_fp16_comp_rms.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/disable_fp16_comp_sin_gen.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/dynamic_quantize_fully_connected.cpp
@@ -191,7 +192,6 @@ set(GPU_PLUGIN_TRANSFORMATIONS_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/fuse_hadamard_fc.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/fuse_moe_router.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/fuse_moe_router_scale.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/fuse_gated_residual_write_read.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/fuse_paged_gdn_gates.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/fuse_moe_shared_expert.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/fuse_rms_rope.cpp

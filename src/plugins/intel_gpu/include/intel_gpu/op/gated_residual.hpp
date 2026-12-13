@@ -30,8 +30,6 @@ namespace ov::intel_gpu::op {
 /// WRITE (branch update, executed *after* a sub-layer):
 ///   R'_c = R_c + S_c * Y
 ///
-/// WRITE_READ (a WRITE whose R' feeds the next READ directly): the READ of R' = WRITE(R, Y, S), with R' as an extra last output.
-///
 /// Notes on semantics that must not be "optimized away":
 ///  - the normalization is per-branch over D channels, *not* a single RMSNorm over C*D;
 ///  - all three 1/C factors are part of the model semantics;
@@ -44,12 +42,17 @@ public:
     enum class Mode : int32_t {
         READ = 0,        ///< branch merge, optionally also produces the write gate
         WRITE = 1,       ///< branch update using a precomputed write gate
-        WRITE_READ = 2,  ///< WRITE, then READ of its R': the READ inputs with R as the residual, then Y and S; outputs + R'
+        WRITE_READ = 2,  ///< WRITE of the previous sub-layer and the READ of the next one in one node, see below
     };
 
-    /// Inputs a WRITE_READ node has past the READ input form: the WRITE's sub-layer output Y and write gate S.
-    static constexpr size_t fused_write_input_count(Mode mode) {
-        return mode == Mode::WRITE_READ ? 2 : 0;
+    /// @brief WRITE_READ computes R' = R + S_prev * Y and then the READ of R'. Its inputs are those of a READ (the residual
+    /// input is R), followed by Y [B,T,D] and the previous write gate S_prev [B,T,C]. Its outputs are those of the READ, followed by
+    /// R' [B,T,C*D].
+    static constexpr size_t write_read_extra_inputs = 2;
+
+    /// Number of inputs of the READ part of a node.
+    static constexpr size_t read_input_count(Mode mode, size_t input_count) {
+        return mode == Mode::WRITE_READ ? input_count - write_read_extra_inputs : input_count;
     }
 
     /// @brief Input indices for Mode::READ that do not depend on the input form
@@ -121,7 +124,10 @@ public:
     }
 
     std::optional<ReadLayout> get_read_layout() const {
-        return read_layout(get_input_size() - fused_write_input_count(m_mode), m_produce_write_gate);
+        if (m_mode == Mode::WRITE_READ && get_input_size() < write_read_extra_inputs) {
+            return std::nullopt;
+        }
+        return read_layout(read_input_count(m_mode, get_input_size()), m_produce_write_gate);
     }
 
     static bool is_compressed_weight_type(const ov::element::Type& t) {
@@ -141,6 +147,27 @@ public:
         static constexpr size_t SUBLAYER_Y = 1;  ///< [B,T,D]
         static constexpr size_t WRITE_GATE = 2;  ///< [B,T,C]
     };
+
+    /// Input indices of Y and the write gate of a WRITE or WRITE_READ node with `input_count` inputs.
+    static constexpr size_t sublayer_y_idx(Mode mode, size_t input_count) {
+        return mode == Mode::WRITE_READ ? input_count - write_read_extra_inputs : WriteInputIdx::SUBLAYER_Y;
+    }
+    static constexpr size_t write_gate_idx(Mode mode, size_t input_count) {
+        return mode == Mode::WRITE_READ ? input_count - 1 : WriteInputIdx::WRITE_GATE;
+    }
+
+    /// Output index of R' of a WRITE_READ node (it follows the READ outputs).
+    static constexpr size_t residual_output_idx(bool produce_write_gate) {
+        return produce_write_gate ? 2 : 1;
+    }
+
+    /// Number of outputs of a node.
+    static constexpr size_t output_count(Mode mode, bool produce_write_gate) {
+        if (mode == Mode::WRITE) {
+            return 1;
+        }
+        return (produce_write_gate ? 2 : 1) + (mode == Mode::WRITE_READ ? 1 : 0);
+    }
 
     GatedResidual() = default;
 
