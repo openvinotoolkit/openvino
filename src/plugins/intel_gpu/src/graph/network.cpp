@@ -27,6 +27,7 @@
 #include "intel_gpu/graph/kernel_impl_params.hpp"
 #include "intel_gpu/graph/program.hpp"
 #include "intel_gpu/graph/serialization/map_serializer.hpp"
+#include "intel_gpu/plugin/multi_tensor_variable_state.hpp"
 #include "intel_gpu/plugin/output_memory_block.hpp"
 #include "intel_gpu/plugin/variable_state.hpp"
 #include "intel_gpu/primitives/data.hpp"
@@ -1445,6 +1446,63 @@ void network::invalidate_recording() {
     if (_record_replay_session) {
         _record_replay_session->invalidate();
     }
+}
+
+size_t network::release_activation_memory() {
+    OV_ITT_SCOPED_TASK(ov::intel_gpu::itt::domains::intel_gpu_plugin, "network::release_activation_memory");
+    get_stream().finish();
+
+    const auto pool_handles = _memory_pool ? _memory_pool->collect_handles(net_id) : std::unordered_set<const void*>{};
+    std::unordered_set<const void*> preserved_handles;
+
+    auto record_handle = [&](const memory::ptr& mem) {
+        if (mem) {
+            if (const void* handle = memory_pool::get_mem_handle(*mem)) {
+                preserved_handles.insert(handle);
+            }
+        }
+    };
+
+    for (const auto& kv : get_variables()) {
+        if (!kv.second) {
+            continue;
+        }
+        record_handle(kv.second->get_memory());
+        if (auto* compressed = dynamic_cast<ov::intel_gpu::VariableStateIndirectKVCacheCompressed*>(kv.second.get())) {
+            if (auto scale_state = compressed->get_compression_scale_state()) {
+                record_handle(scale_state->get_memory());
+            }
+            if (compressed->has_zp_state()) {
+                if (auto zp_state = compressed->get_compression_zp_state()) {
+                    record_handle(zp_state->get_memory());
+                }
+            }
+        }
+    }
+
+    for (const auto& inst : _exec_order) {
+        if (!inst || inst->is_activation_memory_releasable()) {
+            continue;
+        }
+        for (size_t i = 0; i < inst->outputs_memory_count(); ++i) {
+            record_handle(inst->output_memory_ptr(i));
+        }
+        for (const auto& mem : inst->get_intermediates_memories()) {
+            record_handle(mem);
+        }
+    }
+
+    size_t released = 0;
+    for (const auto& inst : _exec_order) {
+        if (inst) {
+            released += inst->release_activation_memory(pool_handles, preserved_handles);
+        }
+    }
+
+    if (released > 0) {
+        invalidate_recording();
+    }
+    return released;
 }
 
 void network::prepare_record_replay() {

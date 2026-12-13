@@ -2,27 +2,28 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "test_utils.h"
-
 #include "intel_gpu/graph/network.hpp"
+
+#include <memory>
+
 #include "intel_gpu/plugin/remote_context.hpp"
 #include "intel_gpu/plugin/remote_tensor.hpp"
-#include "intel_gpu/primitives/input_layout.hpp"
-#include "intel_gpu/primitives/data.hpp"
 #include "intel_gpu/primitives/activation.hpp"
 #include "intel_gpu/primitives/broadcast.hpp"
 #include "intel_gpu/primitives/concatenation.hpp"
-#include "intel_gpu/primitives/reorder.hpp"
-#include "intel_gpu/primitives/reshape.hpp"
+#include "intel_gpu/primitives/data.hpp"
+#include "intel_gpu/primitives/eltwise.hpp"
 #include "intel_gpu/primitives/fully_connected.hpp"
 #include "intel_gpu/primitives/gather.hpp"
+#include "intel_gpu/primitives/input_layout.hpp"
 #include "intel_gpu/primitives/range.hpp"
+#include "intel_gpu/primitives/reorder.hpp"
+#include "intel_gpu/primitives/reshape.hpp"
+#include "intel_gpu/primitives/shape_of.hpp"
 #include "intel_gpu/primitives/slice_scatter.hpp"
 #include "primitive_inst.h"
-
 #include "runtime/ocl/ocl_event.hpp"
-
-#include <memory>
+#include "test_utils.h"
 
 using namespace cldnn;
 using namespace ::tests;
@@ -410,3 +411,215 @@ TEST(network_test, update_output_memory_calls_build_deps) {
 }
 
 #endif
+
+TEST(network_test, release_activation_memory_frees_dynamic_pool_and_preserves_correctness) {
+    auto& engine = get_test_engine();
+    ov::PartialShape dyn_shape{1, -1, 16, 16};
+    layout in_layout{dyn_shape, data_types::f32, format::bfyx};
+
+    topology topo;
+    topo.add(input_layout("input", in_layout));
+    topo.add(activation("act1", input_info("input"), activation_func::relu));
+    topo.add(activation("act2", input_info("act1"), activation_func::abs));
+    topo.add(eltwise("add", {input_info("act1"), input_info("act2")}, eltwise_mode::sum));
+    topo.add(reorder("output", input_info("add"), format::bfyx, data_types::f32));
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+
+    network net(engine, topo, config);
+    ASSERT_TRUE(net.is_dynamic());
+
+    auto make_input = [&](size_t ch, float base) {
+        layout lay{ov::Shape{1, ch, 16, 16}, data_types::f32, format::bfyx};
+        auto mem = engine.allocate_memory(lay);
+        std::vector<float> vals(lay.count());
+        for (size_t i = 0; i < vals.size(); ++i) {
+            vals[i] = base + static_cast<float>(i % 7) - 3.0f;
+        }
+        set_values(mem, vals);
+        return std::make_pair(mem, vals);
+    };
+
+    auto [in1, vals1] = make_input(32, 1.5f);
+    net.set_input_data("input", in1);
+    auto out1 = net.execute();
+    auto out1_mem = out1.at("output").get_memory();
+
+    const size_t pool_before = net.get_memory_pool().get_non_padded_pool_size();
+    const size_t used_before = engine.get_used_device_memory(allocation_type::usm_device);
+    ASSERT_GT(pool_before, 0u);
+
+    const size_t released = net.release_activation_memory();
+    EXPECT_GT(released, 0u);
+    EXPECT_LT(net.get_memory_pool().get_non_padded_pool_size(), pool_before);
+    EXPECT_LT(engine.get_used_device_memory(allocation_type::usm_device), used_before);
+
+    // Idempotent second release must be a no-op.
+    EXPECT_EQ(net.release_activation_memory(), 0u);
+
+    // Previous network output buffer must still hold valid data after release_activation_memory().
+    {
+        mem_lock<float, mem_lock_type::read> ptr(out1_mem, get_test_stream());
+        for (size_t i = 0; i < vals1.size(); ++i) {
+            const float r = std::max(0.0f, vals1[i]);
+            EXPECT_FLOAT_EQ(ptr[i], r + std::abs(r));
+        }
+    }
+
+    // Re-execute with identical shape after release.
+    net.set_input_data("input", in1);
+    auto out2 = net.execute();
+    {
+        mem_lock<float, mem_lock_type::read> ptr(out2.at("output").get_memory(), get_test_stream());
+        for (size_t i = 0; i < vals1.size(); ++i) {
+            const float r = std::max(0.0f, vals1[i]);
+            EXPECT_FLOAT_EQ(ptr[i], r + std::abs(r));
+        }
+    }
+
+    // Re-execute with a different shape after a second release.
+    EXPECT_GT(net.release_activation_memory(), 0u);
+    auto [in3, vals3] = make_input(8, -0.5f);
+    net.set_input_data("input", in3);
+    auto out3 = net.execute();
+    {
+        mem_lock<float, mem_lock_type::read> ptr(out3.at("output").get_memory(), get_test_stream());
+        ASSERT_EQ(ptr.size(), vals3.size());
+        for (size_t i = 0; i < vals3.size(); ++i) {
+            const float r = std::max(0.0f, vals3[i]);
+            EXPECT_FLOAT_EQ(ptr[i], r + std::abs(r));
+        }
+    }
+}
+
+TEST(network_test, release_activation_memory_preserves_shape_of_subgraph) {
+    auto& engine = get_test_engine();
+    ov::PartialShape dyn_shape{1, -1, 4, 4};
+    layout in_layout{dyn_shape, data_types::f32, format::bfyx};
+
+    auto zero_mem = engine.allocate_memory({ov::Shape{4}, data_types::i64, format::bfyx});
+    set_values<int64_t>(zero_mem, {0, 0, 0, 0});
+
+    topology topo;
+    topo.add(input_layout("input", in_layout));
+    topo.add(data("zero_i64", zero_mem));
+    topo.add(shape_of("shape", input_info("input"), data_types::i64));
+    topo.add(eltwise("shape_add", {input_info("shape"), input_info("zero_i64")}, eltwise_mode::sum));
+    topo.add(activation("act1", input_info("input"), activation_func::relu));
+    topo.add(activation("act2", input_info("act1"), activation_func::abs));
+    topo.add(eltwise("sum", {input_info("act1"), input_info("act2")}, eltwise_mode::sum));
+    topo.add(reshape("reshaped", input_info("sum"), input_info("shape_add"), false, dyn_shape));
+    topo.add(activation("act3", input_info("reshaped"), activation_func::relu));
+    topo.add(reorder("output", input_info("act3"), format::bfyx, data_types::f32));
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+
+    network net(engine, topo, config);
+    ASSERT_TRUE(net.get_primitive("shape_add")->get_node().is_in_shape_of_subgraph());
+    layout concrete{ov::Shape{1, 8, 4, 4}, data_types::f32, format::bfyx};
+    auto in_mem = engine.allocate_memory(concrete);
+    std::vector<float> vals(concrete.count());
+    for (size_t i = 0; i < vals.size(); ++i) {
+        vals[i] = static_cast<float>(i) - 20.0f;
+    }
+    set_values(in_mem, vals);
+
+    net.set_input_data("input", in_mem);
+    auto out1 = net.execute();
+    EXPECT_GT(net.release_activation_memory(), 0u);
+    EXPECT_NE(net.get_primitive("shape_add")->output_memory_ptr(), nullptr);
+
+    // Repeating the exact same shape exercises the SKIP path for shape_of subgraph nodes.
+    net.set_input_data("input", in_mem);
+    auto out2 = net.execute();
+    mem_lock<float, mem_lock_type::read> ptr1(out1.at("output").get_memory(), get_test_stream());
+    mem_lock<float, mem_lock_type::read> ptr2(out2.at("output").get_memory(), get_test_stream());
+    ASSERT_EQ(ptr1.size(), ptr2.size());
+    for (size_t i = 0; i < ptr1.size(); ++i) {
+        EXPECT_FLOAT_EQ(ptr1[i], ptr2[i]);
+    }
+}
+
+TEST(network_test, release_activation_memory_handles_optimized_out_aliases) {
+    auto& engine = get_test_engine();
+    ov::PartialShape dyn_shape{1, -1, 4, 4};
+    layout in_layout{dyn_shape, data_types::f32, format::bfyx};
+
+    topology topo;
+    topo.add(input_layout("input", in_layout));
+    topo.add(activation("act1", input_info("input"), activation_func::relu));
+    topo.add(reshape("mid_reshape", input_info("act1"), false, {1, -1, 16}, ov::PartialShape{1, -1, 16}));
+    topo.add(activation("act2", input_info("mid_reshape"), activation_func::abs));
+    topo.add(reshape("out_reshape", input_info("act2"), false, {1, -1, 4, 4}, dyn_shape));
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+
+    network net(engine, topo, config);
+    layout concrete{ov::Shape{1, 16, 4, 4}, data_types::f32, format::bfyx};
+    auto in_mem = engine.allocate_memory(concrete);
+    std::vector<float> vals(concrete.count());
+    for (size_t i = 0; i < vals.size(); ++i) {
+        vals[i] = static_cast<float>(i % 13) - 6.0f;
+    }
+    set_values(in_mem, vals);
+
+    net.set_input_data("input", in_mem);
+    auto out1 = net.execute();
+    auto out1_mem = out1.at("out_reshape").get_memory();
+
+    const size_t used_before = engine.get_used_device_memory(allocation_type::usm_device);
+    const size_t released = net.release_activation_memory();
+    EXPECT_GT(released, 0u);
+    EXPECT_LT(engine.get_used_device_memory(allocation_type::usm_device), used_before);
+
+    // Output aliased through optimized-out out_reshape must remain intact.
+    {
+        mem_lock<float, mem_lock_type::read> ptr(out1_mem, get_test_stream());
+        for (size_t i = 0; i < vals.size(); ++i) {
+            EXPECT_FLOAT_EQ(ptr[i], std::abs(std::max(0.0f, vals[i])));
+        }
+    }
+
+    net.set_input_data("input", in_mem);
+    auto out2 = net.execute();
+    mem_lock<float, mem_lock_type::read> ptr2(out2.at("out_reshape").get_memory(), get_test_stream());
+    for (size_t i = 0; i < vals.size(); ++i) {
+        EXPECT_FLOAT_EQ(ptr2[i], std::abs(std::max(0.0f, vals[i])));
+    }
+}
+
+TEST(network_test, release_activation_memory_skips_static_network) {
+    auto& engine = get_test_engine();
+    layout in_layout{ov::Shape{1, 8, 4, 4}, data_types::f32, format::bfyx};
+
+    topology topo;
+    topo.add(input_layout("input", in_layout));
+    topo.add(activation("act1", input_info("input"), activation_func::relu));
+    topo.add(activation("act2", input_info("act1"), activation_func::abs));
+
+    network net(engine, topo, get_test_default_config(engine));
+    ASSERT_FALSE(net.is_dynamic());
+
+    auto in_mem = engine.allocate_memory(in_layout);
+    std::vector<float> vals(in_layout.count(), 2.0f);
+    set_values(in_mem, vals);
+
+    net.set_input_data("input", in_mem);
+    auto out1 = net.execute();
+    EXPECT_EQ(net.release_activation_memory(), 0u);
+
+    net.set_input_data("input", in_mem);
+    auto out2 = net.execute();
+    mem_lock<float, mem_lock_type::read> ptr1(out1.at("act2").get_memory(), get_test_stream());
+    mem_lock<float, mem_lock_type::read> ptr2(out2.at("act2").get_memory(), get_test_stream());
+    ASSERT_EQ(ptr1.size(), ptr2.size());
+    for (size_t i = 0; i < ptr1.size(); ++i) {
+        EXPECT_FLOAT_EQ(ptr1[i], ptr2[i]);
+    }
+}
