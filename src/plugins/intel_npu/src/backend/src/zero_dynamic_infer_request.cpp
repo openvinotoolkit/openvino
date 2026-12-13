@@ -21,13 +21,42 @@ ZeroDynamicInferRequest::ZeroDynamicInferRequest(const std::shared_ptr<ZeroInitS
 void ZeroDynamicInferRequest::create_pipeline_impl() {
     _logger.debug("create_pipeline_impl - constructing pipeline");
     // Construct pipeline. The pipeline owns the VM execution context shared by shape prediction and execution.
+    // Outputs are still unallocated at this point (see allocate_output_tensors()); the pipeline tolerates null
+    // output tensors, keeping placeholder arguments (metadata max shape, null pointer) for them until they are
+    // allocated and wired in below.
     _pipeline = std::make_unique<DynamicPipeline>(_initStructs,
                                                   _graph,
                                                   _config,
                                                   _levelZeroInputTensors,
                                                   _levelZeroOutputTensors);
 
+    // Predict the real output shapes before allocating any output tensor, so the very first allocation is sized
+    // according to the current inputs instead of the compiler's absolute max shape, which can exhaust host memory
+    // (ZE_RESULT_ERROR_OUT_OF_HOST_MEMORY). This only needs the pipeline's VM execution context and graph handle,
+    // not the (still unallocated) output tensors themselves.
+    predict_output_shapes(_predictedShapes);
+
+    for (size_t outputIndex = 0; outputIndex < _levelZeroOutputTensors.size(); ++outputIndex) {
+        auto& levelZeroTensor = _levelZeroOutputTensors.at(outputIndex);
+        if (levelZeroTensor != nullptr) {
+            continue;
+        }
+
+        // allocate_tensor() picks up the predicted shape from _predictedShapes filled above (or falls back to the
+        // compiler's max shape if prediction did not run, e.g. no input was set yet).
+        levelZeroTensor = allocate_tensor(outputIndex, OUTPUT, std::nullopt);
+        OPENVINO_ASSERT(levelZeroTensor->data(), "Empty buffer");
+        _pipeline->update_graph_arguments(_metadata.outputs.at(outputIndex).indexUsedByDriver, levelZeroTensor);
+    }
+
     _logger.debug("create_pipeline_impl - completed");
+}
+
+void ZeroDynamicInferRequest::allocate_output_tensors(const std::optional<size_t>&) {
+    // The real output shape is only known after the first VM-runtime shape prediction, which itself requires the
+    // pipeline (and its VM execution context) to already exist. Leave the outputs unallocated here; they are
+    // allocated right after the pipeline is constructed, in create_pipeline_impl(), once the shapes are predicted.
+    _logger.debug("allocate_output_tensors - deferred until the pipeline predicts the output shapes");
 }
 
 void ZeroDynamicInferRequest::sync_zero_tensor_with_graph(const ZeroInferRequest::FoundPort& foundPort,
@@ -159,6 +188,13 @@ std::shared_ptr<ZeroTensor> ZeroDynamicInferRequest::allocate_tensor(const size_
                       _userOutputTensors.at(index)->get_shape().to_string().c_str(),
                       descriptor.shapeFromCompiler.to_string().c_str());
         descriptor.shapeFromCompiler = _userOutputTensors.at(index)->get_shape();
+    } else if (!isInput && index < _predictedShapes.size()) {
+        // No user-provided output tensor yet: use the shape predicted by the VM runtime instead of the compiler's
+        // absolute max shape, to avoid allocating a tensor far larger than what is actually needed.
+        _logger.debug("allocate_tensor - update output descriptor with predicted shape: %s instead of %s",
+                      _predictedShapes.at(index).to_string().c_str(),
+                      descriptor.shapeFromCompiler.to_string().c_str());
+        descriptor.shapeFromCompiler = _predictedShapes.at(index);
     }
 
     check_network_precision(descriptor.precision);
