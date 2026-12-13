@@ -1,0 +1,41 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-13-20-28-30-000-49149082166",
+  "timestamp": "2026-12-13T20:28:30Z",
+  "run_id": "49149082166",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49149082166",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "40584",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40584",
+  "author": "kwieloch-intel",
+  "category": "Network",
+  "title": "Upload OpenVINO package artifact stalls (Upload progress stalled) and fails the Build job",
+  "signature": "Upload progress stalled|Network",
+  "signature_hash": "af6126c861e32c4e",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build / Build",
+      "conclusion": "failure",
+      "symptom": "Step Upload OpenVINO wheels stalled at 830472192 bytes for about 9 minutes and failed with 'Upload progress stalled.' (attempt 2)"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Overall status gate exits 1 because the Build job failed."
+    }
+  ],
+  "key_errors": [
+    "2026-12-13T20:06:23.0200691Z Uploaded bytes 830472192\n2026-12-13T20:15:57.8046885Z ##[error]Upload progress stalled.\n2026-12-13T20:22:49.7298832Z Uploaded bytes 838860800",
+    "name: openvino_wheels (if-no-files-found: error, 7 files)"
+  ],
+  "root_cause": "Attempt 2 of the run failed in the Upload OpenVINO wheels step: the artifact upload made no progress after 830472192 bytes from 20:06:23 to 20:15:57 UTC and the upload action raised 'Upload progress stalled.' The same signature caused the attempt 1 failure (openvino_package upload). Compilation and packaging succeeded; the four changed files of PR 40584 (src/plugins/intel_gpu) do not touch packaging or artifact upload. Transient network or artifact-service stall; it recurred on the rerun.",
+  "reproduction_steps": "N/A",
+  "recommended_actions": [
+    "Re-run the failed jobs manually or re-queue the PR; automatic remediation refuses runs already on attempt 2.",
+    "If stalls keep recurring on aks-linux-16-cores-32gb runners, check GitHub artifact service status and the runner network path.",
+    "Consider a retry wrapper around large artifact uploads."
+  ],
+  "prevention_strategies": "The string 'Upload progress stalled' is already approved in errors_to_look_for.json. Consider a retry wrapper for large artifact uploads.",
+  "historical_context": "Same signature (af6126c861e32c4e) seen on attempt 1 of this run (investigation 2026-12-13-19-47-48-131-49149082166); now count 2."
+}
