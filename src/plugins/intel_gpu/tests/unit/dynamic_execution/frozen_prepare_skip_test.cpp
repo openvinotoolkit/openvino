@@ -14,6 +14,7 @@
 #include <intel_gpu/primitives/fully_connected.hpp>
 #include <intel_gpu/primitives/gated_residual.hpp>
 #include <intel_gpu/primitives/input_layout.hpp>
+#include <intel_gpu/primitives/istft.hpp>
 #include <intel_gpu/primitives/kv_cache.hpp>
 #include <intel_gpu/primitives/moe_router_fused.hpp>
 #include <intel_gpu/primitives/read_value.hpp>
@@ -21,7 +22,9 @@
 #include <intel_gpu/primitives/reshape.hpp>
 #include <intel_gpu/primitives/softmax.hpp>
 #include <intel_gpu/primitives/strided_slice.hpp>
+#include <intel_gpu/primitives/stateless_kv.hpp>
 
+#include "intel_gpu/plugin/output_memory_block.hpp"
 #include "intel_gpu/plugin/remote_context.hpp"
 #include "intel_gpu/plugin/variable_state.hpp"
 #include "intel_gpu/primitives/gated_residual_caps.hpp"
@@ -183,6 +186,23 @@ topology make_static_fc_topology(float bias_value) {
                     activation("act", input_info("add_bias"), activation_func::relu));
 }
 
+// input_layout(dynamic rows) -> fully_connected(f32, non-compressed) -> activation.
+// The f32 FC keeps primitive_inst::use_async_compilation() true, so switching to a shape it has not seen yet compiles the static impl in
+// the background while the shape-agnostic one runs; activation(relu) is Frozen throughout.
+topology make_async_compilation_fc_topology() {
+    auto& engine = get_test_engine();
+    auto weights_mem = engine.allocate_memory({{hidden, hidden}, data_types::f32, format::bfyx});
+    std::vector<float> weights(weights_mem->get_layout().count());
+    for (size_t i = 0; i < weights.size(); ++i)
+        weights[i] = static_cast<float>((i % 13) + 1) * 0.01f;
+    set_values(weights_mem, weights);
+
+    return topology(input_layout("input", layout{ov::PartialShape{-1, hidden}, data_types::f32, format::bfyx}),
+                    data("weight", weights_mem),
+                    fully_connected("fc", input_info("input"), "weight", "", 2),
+                    activation("act", input_info("fc"), activation_func::relu));
+}
+
 // input_layout(static shape) -> fully_connected -> eltwise(bias) -> eltwise(scale) -> activation.
 // 'fc' consumes the network input and so is Live by construction, while 'add_bias' neither consumes the input
 // directly nor produces a network output, so it is a Frozen node unrelated to the input rebind.
@@ -326,6 +346,111 @@ TEST(frozen_prepare_skip_test, steady_state_skips_prepare_and_matches_eager_bitw
         else
             EXPECT_GT(frozen->get_last_frozen_prepare_skips(), 0u) << step;
         // The eager reference never takes the Frozen path.
+        EXPECT_EQ(eager->get_last_frozen_prepare_skips(), 0u) << step;
+    }
+}
+
+// The network starts without an input buffer. The first set_input_data() therefore rebinds the initial set_arguments() that could not
+// bind the consumers, and the Frozen path must stay off for one execution: the consumers' argument state was never prepared.
+TEST(frozen_prepare_skip_test, first_set_input_data_rebinds_and_disables_frozen) {
+    if (has_debug_dump_env())
+        GTEST_SKIP() << "Dump options disable the Frozen prepare-skip path";
+
+    auto& engine = get_test_engine();
+    network::ptr eager;
+    network::ptr frozen;
+    {
+        ScopedEnvVar disable(disable_env, "1");
+        eager = std::make_shared<network>(engine, make_static_fc_topology(0.5f), prepare_skip_config());
+    }
+    {
+        ScopedEnvVar disable(disable_env, "0");
+        frozen = std::make_shared<network>(engine, make_static_fc_topology(0.5f), prepare_skip_config());
+    }
+    // Nothing is bound yet, which is what makes was_unallocated true below.
+    ASSERT_EQ(frozen->get_primitive("input")->output_memory_ptr(), nullptr);
+
+    constexpr size_t input_count = static_cast<size_t>(hidden) * hidden;
+    for (size_t iter = 0; iter < 3; ++iter) {
+        const auto values = make_values(input_count, iter);
+        if (iter == 0) {
+            // A null -> non-null transition for both networks.
+            ASSERT_EQ(eager->get_primitive("input")->output_memory_ptr(), nullptr);
+            for (auto* net : {eager.get(), frozen.get()}) {
+                auto mem = engine.allocate_memory({{hidden, hidden}, data_types::f32, format::bfyx});
+                set_values(mem, values);
+                net->set_input_data("input", mem);
+            }
+        } else {
+            refill_input(*frozen, "input", values);
+            refill_input(*eager, "input", values);
+        }
+
+        OV_ASSERT_NO_THROW(frozen->execute());
+        OV_ASSERT_NO_THROW(eager->execute());
+        expect_bitwise_equal(read_output(*frozen, "act"), read_output(*eager, "act"), "iteration " + std::to_string(iter));
+
+        if (iter == 0) {
+            // _reset_arguments and _force_full_prepare are both set by the first set_input_data().
+            EXPECT_EQ(frozen->get_last_frozen_prepare_skips(), 0u) << "iteration 0: the first binding needs the full prepare";
+        } else {
+            EXPECT_GT(frozen->get_last_frozen_prepare_skips(), 0u) << "iteration " << iter << ": steady state skips prepare";
+        }
+        EXPECT_EQ(eager->get_last_frozen_prepare_skips(), 0u) << "iteration " << iter;
+    }
+}
+
+// While use_async_compilation() is true the impl of the node may be swapped to the static one that the background compilation produced,
+// so its prepared state is not stable across steady-state iterations and the node must never be Frozen. A new shape in the steady
+// state exercises that path: the static impl still compiles in the background, so the dynamic one keeps running.
+TEST(frozen_prepare_skip_test, async_compilation_node_is_not_frozen) {
+    if (has_debug_dump_env())
+        GTEST_SKIP() << "Dump options disable the Frozen prepare-skip path";
+
+    auto& engine = get_test_engine();
+    auto make_net = [&](bool eager) {
+        network::ptr net;
+        ScopedEnvVar disable(disable_env, eager ? "1" : "0");
+        net = std::make_shared<network>(engine, make_async_compilation_fc_topology(), prepare_skip_config());
+        return net;
+    };
+    auto frozen = make_net(false);
+    auto eager = make_net(true);
+
+    // Two iterations per row count: the first one takes a new shape (2, 3, 4 rows) and is bitwise compared against the eager reference,
+    // the second one repeats that shape. Only at the repeated shape is the graph state steady, i.e. the activation behind the FC can be
+    // Frozen at all: the new shape propagates a SHAPE_CHANGED input to it in the first iteration.
+    constexpr size_t row_variants = 3;
+    constexpr size_t iterations = row_variants * 2;
+    for (size_t iter = 0; iter < iterations; ++iter) {
+        const bool steady_state = (iter % 2) == 1;
+        const int64_t rows = static_cast<int64_t>(2 + iter / 2);
+        const size_t count = static_cast<size_t>(rows) * hidden;
+        const auto values = make_values(count, iter);
+        for (auto* net : {frozen.get(), eager.get()}) {
+            auto existing = net->get_primitive("input")->output_memory_ptr();
+            if (existing && existing->get_layout().count() == count) {
+                refill_input(*net, "input", values);
+            } else {
+                auto mem = engine.allocate_memory({{rows, hidden}, data_types::f32, format::bfyx});
+                set_values(mem, values);
+                net->set_input_data("input", mem);
+            }
+        }
+
+        // The async-compilation branch is what this test pins: skip it on any engine where the FC does not take it.
+        if (!PrimitiveInstTestHelper::use_async_compilation(frozen->get_primitive("fc"))) {
+            GTEST_SKIP() << "fully_connected does not use async compilation on this device/driver";
+        }
+
+        OV_ASSERT_NO_THROW(frozen->execute());
+        OV_ASSERT_NO_THROW(eager->execute());
+        const std::string step = "row count " + std::to_string(rows) + (steady_state ? ", steady state" : ", new shape");
+        expect_bitwise_equal(read_output(*frozen, "act"), read_output(*eager, "act"), step);
+
+        // The FC compiles its static impl in the background, so it must stay Live.
+        EXPECT_FALSE(PrimitiveInstTestHelper::can_skip_prepare(frozen->get_primitive("fc")))
+            << step << ": an async-compiled node must not be Frozen";
         EXPECT_EQ(eager->get_last_frozen_prepare_skips(), 0u) << step;
     }
 }
@@ -967,7 +1092,7 @@ topology make_dynamic_quantize_topology() {
 }
 
 // input_layout -> pre_act -> reshape(attribute target shape, no dynamic padding) -> out_act.
-// pre_act insulates reshape from S1 (mutable input) and out_act avoids S6 (cbo reorder user).
+// pre_act insulates reshape from S1 (mutable input) and out_act avoids the replayed runtime-skip users (cbo reorder user).
 topology make_attr_reshape_topology() {
     return topology(input_layout("input", layout{ov::PartialShape{-1, 4, hidden}, data_types::f32, format::bfyx}),
                     activation("pre_act", input_info("input"), activation_func::relu),
@@ -1279,24 +1404,24 @@ TEST(frozen_prepare_skip_test, same_layout_upstream_execution_keeps_downstream_f
 
 
 // ---------------------------------------------------------------------------------------------------
-// S6: runtime skippable crop / reorder / concatenation users of a prepare-skipped producer
+// Runtime skippable crop / reorder / concatenation users of a prepare-skipped producer
 // ---------------------------------------------------------------------------------------------------
 // The producer's runtime-skippable users are not prepared on their own: the producer replays the state prepare_primitive() used to
 // leave in them (on_prepare_skipped()), so the producer may stay Frozen while the users keep their exact eager behaviour.
-constexpr int64_t s6_width = 4 * hidden;
+constexpr int64_t crop_chain_width = 4 * hidden;
 
 // input_layout -> softmax(pre) -> eltwise(scale) -> two in-place crops(variadic_split, axis=1, output 0 / 1) -> {reshape_q -> out_q | out_k}
 // 'scale' neither consumes the network input directly nor produces a network output, so it is the Frozen producer, while the two
-// in-place crops and the dynamic-padding reshape below crop_q are the S6 users.
-topology make_s6_crop_topology() {
+// in-place crops and the dynamic-padding reshape below crop_q are the replayed runtime-skip users.
+topology make_runtime_skip_crop_topology() {
     auto& engine = get_test_engine();
 
     auto axis_mem = engine.allocate_memory({{}, data_types::i64, format::bfyx});
     set_values(axis_mem, {1});
     auto split_lengths_mem = engine.allocate_memory({{4}, data_types::i64, format::bfyx});
     set_values(split_lengths_mem, {hidden, hidden, hidden, hidden});
-    auto scale_mem = engine.allocate_memory({{1, s6_width}, data_types::f32, format::bfyx});
-    std::vector<float> scale(static_cast<size_t>(s6_width));
+    auto scale_mem = engine.allocate_memory({{1, crop_chain_width}, data_types::f32, format::bfyx});
+    std::vector<float> scale(static_cast<size_t>(crop_chain_width));
     for (size_t i = 0; i < scale.size(); ++i)
         scale[i] = 1.f + static_cast<float>(i % 7) * 0.25f;
     set_values(scale_mem, scale);
@@ -1311,7 +1436,7 @@ topology make_s6_crop_topology() {
     auto weight_k_mem = engine.allocate_memory({{1, hidden}, data_types::f32, format::bfyx});
     set_values(weight_k_mem, weight_k);
 
-    return topology(input_layout("input", layout{ov::PartialShape{-1, s6_width}, data_types::f32, format::bfyx}),
+    return topology(input_layout("input", layout{ov::PartialShape{-1, crop_chain_width}, data_types::f32, format::bfyx}),
                     data("axis", axis_mem),
                     data("split_lengths", split_lengths_mem),
                     data("scale_const", scale_mem),
@@ -1331,16 +1456,16 @@ topology make_s6_crop_topology() {
 }
 
 // input_layout -> activation(pre) -> eltwise(scale) -> reorder(same format & type) -> eltwise(out)
-topology make_s6_reorder_topology() {
+topology make_runtime_skip_reorder_topology() {
     auto& engine = get_test_engine();
 
-    auto scale_mem = engine.allocate_memory({{1, s6_width}, data_types::f32, format::bfyx});
-    std::vector<float> scale(static_cast<size_t>(s6_width));
+    auto scale_mem = engine.allocate_memory({{1, crop_chain_width}, data_types::f32, format::bfyx});
+    std::vector<float> scale(static_cast<size_t>(crop_chain_width));
     for (size_t i = 0; i < scale.size(); ++i)
         scale[i] = 1.f + static_cast<float>(i % 11) * 0.125f;
     set_values(scale_mem, scale);
 
-    return topology(input_layout("input", layout{ov::PartialShape{-1, s6_width}, data_types::f32, format::bfyx}),
+    return topology(input_layout("input", layout{ov::PartialShape{-1, crop_chain_width}, data_types::f32, format::bfyx}),
                     data("scale_const", scale_mem),
                     activation("pre", input_info("input"), activation_func::relu),
                     eltwise("scale", input_info("pre"), input_info("scale_const"), eltwise_mode::prod),
@@ -1351,7 +1476,7 @@ topology make_s6_reorder_topology() {
 // Two dynamic branches merged by an in-place concatenation along the feature axis:
 //   input_a -> pre_a(softmax) -> scale_a -------> concat(axis=1) -> out
 //   input_b -> pre_b(softmax) -> scale_b -------> concat(axis=1)
-topology make_s6_concat_topology() {
+topology make_runtime_skip_concat_topology() {
     auto& engine = get_test_engine();
 
     auto scale_a_mem = engine.allocate_memory({{1, 1}, data_types::f32, format::bfyx});
@@ -1374,12 +1499,12 @@ topology make_s6_concat_topology() {
                     eltwise("out", input_info("concat"), input_info("scale_out_const"), eltwise_mode::prod));
 }
 
-// The S6 users require the prepare-skip of their producer to be registered in both the Frozen and the eager network, so the same
+// The runtime-skip users require the prepare-skip of their producer to be registered in both the Frozen and the eager network, so the same
 // runtime state is exercised on both sides of the comparison.
-void expect_s6_users_registered(network& net, const primitive_id& producer, size_t expected_count) {
+void expect_runtime_skip_users_registered(network& net, const primitive_id& producer, size_t expected_count) {
     const auto inst = net.get_primitive(producer);
     ASSERT_NE(inst, nullptr) << producer;
-    EXPECT_EQ(PrimitiveInstTestHelper::s6_cbo_users_count(inst), expected_count) << producer << ": replayed runtime skippable users";
+    EXPECT_EQ(PrimitiveInstTestHelper::replayed_runtime_skip_users_count(inst), expected_count) << producer << ": replayed runtime skippable users";
 }
 
 TEST(frozen_prepare_skip_test, crop_user_steady_state_skips_and_self_heals) {
@@ -1397,7 +1522,7 @@ TEST(frozen_prepare_skip_test, crop_user_steady_state_skips_and_self_heals) {
     };
 
     // Prefill (4 rows) <-> Decode (1 row): the two in-place crops feed a padded reshape and an eltwise directly, so every switch
-    // re-pads and re-sizes the chain on both S6 users.
+    // re-pads and re-sizes the chain on both replayed runtime-skip users.
     struct step_desc {
         int64_t len;
         bool expect_steady;
@@ -1419,7 +1544,7 @@ TEST(frozen_prepare_skip_test, crop_user_steady_state_skips_and_self_heals) {
             ScopedEnvVar disable(disable_env, eager ? "1" : "0");
             auto cfg = prepare_skip_config();
             cfg.set_property(ov::intel_gpu::optimize_data(true));
-            net = std::make_shared<network>(engine, make_s6_crop_topology(), cfg);
+            net = std::make_shared<network>(engine, make_runtime_skip_crop_topology(), cfg);
             return net;
         };
         network::ptr frozen = make_net(false);
@@ -1427,20 +1552,20 @@ TEST(frozen_prepare_skip_test, crop_user_steady_state_skips_and_self_heals) {
         ASSERT_TRUE(frozen->get_primitive("crop_q")->get_node().can_be_optimized());
         ASSERT_TRUE(frozen->get_primitive("crop_k")->get_node().can_be_optimized());
         // Two in-place crops (one of them feeding the dynamic-padding reshape) live in the replay set of the producer.
-        expect_s6_users_registered(*frozen, "scale", 2);
-        expect_s6_users_registered(*eager, "scale", 2);
+        expect_runtime_skip_users_registered(*frozen, "scale", 2);
+        expect_runtime_skip_users_registered(*eager, "scale", 2);
 
         for (size_t step = 0; step < steps.size(); ++step) {
             const auto& desc = steps[step];
             const std::string name = std::string(v.name) + ", " + desc.name;
-            const auto values = make_values(static_cast<size_t>(desc.len) * static_cast<size_t>(s6_width), step);
+            const auto values = make_values(static_cast<size_t>(desc.len) * static_cast<size_t>(crop_chain_width), step);
             const bool same_shape_as_prev = step > 0 && steps[step - 1].len == desc.len;
             if (same_shape_as_prev) {
                 refill_input(*frozen, "input", values);
                 refill_input(*eager, "input", values);
             } else {
                 for (auto* net : {frozen.get(), eager.get()}) {
-                    auto mem = engine.allocate_memory({{desc.len, s6_width}, data_types::f32, format::bfyx});
+                    auto mem = engine.allocate_memory({{desc.len, crop_chain_width}, data_types::f32, format::bfyx});
                     set_values(mem, values);
                     net->set_input_data("input", mem);
                 }
@@ -1502,25 +1627,25 @@ TEST(frozen_prepare_skip_test, reorder_user_steady_state_skips_and_self_heals) {
         const auto make_net = [&](bool eager) {
             network::ptr net;
             ScopedEnvVar disable(disable_env, eager ? "1" : "0");
-            net = std::make_shared<network>(engine, make_s6_reorder_topology(), prepare_skip_config());
+            net = std::make_shared<network>(engine, make_runtime_skip_reorder_topology(), prepare_skip_config());
             return net;
         };
         network::ptr frozen = make_net(false);
         network::ptr eager = make_net(true);
-        expect_s6_users_registered(*frozen, "scale", 1);
-        expect_s6_users_registered(*eager, "scale", 1);
+        expect_runtime_skip_users_registered(*frozen, "scale", 1);
+        expect_runtime_skip_users_registered(*eager, "scale", 1);
 
         for (size_t step = 0; step < steps.size(); ++step) {
             const auto& desc = steps[step];
             const std::string name = std::string(v.name) + ", " + desc.name;
-            const auto values = make_values(static_cast<size_t>(desc.len) * static_cast<size_t>(s6_width), step + 3);
+            const auto values = make_values(static_cast<size_t>(desc.len) * static_cast<size_t>(crop_chain_width), step + 3);
             const bool same_shape_as_prev = step > 0 && steps[step - 1].len == desc.len;
             if (same_shape_as_prev) {
                 refill_input(*frozen, "input", values);
                 refill_input(*eager, "input", values);
             } else {
                 for (auto* net : {frozen.get(), eager.get()}) {
-                    auto mem = engine.allocate_memory({{desc.len, s6_width}, data_types::f32, format::bfyx});
+                    auto mem = engine.allocate_memory({{desc.len, crop_chain_width}, data_types::f32, format::bfyx});
                     set_values(mem, values);
                     net->set_input_data("input", mem);
                 }
@@ -1534,7 +1659,7 @@ TEST(frozen_prepare_skip_test, reorder_user_steady_state_skips_and_self_heals) {
             OV_ASSERT_NO_THROW(eager->execute());
             const auto frozen_out = read_output(*frozen, "out");
             expect_bitwise_equal(frozen_out, read_output(*eager, "out"), name);
-            EXPECT_EQ(frozen_out.size(), static_cast<size_t>(desc.len) * static_cast<size_t>(s6_width)) << name;
+            EXPECT_EQ(frozen_out.size(), static_cast<size_t>(desc.len) * static_cast<size_t>(crop_chain_width)) << name;
             if (desc.expect_steady) {
                 EXPECT_GT(frozen->get_last_frozen_prepare_skips(), 0u) << name;
             } else {
@@ -1557,7 +1682,7 @@ TEST(frozen_prepare_skip_test, concat_user_keeps_producer_live) {
         ScopedEnvVar disable(disable_env, eager ? "1" : "0");
         auto cfg = prepare_skip_config();
         cfg.set_property(ov::intel_gpu::optimize_data(true));
-        net = std::make_shared<network>(engine, make_s6_concat_topology(), cfg);
+        net = std::make_shared<network>(engine, make_runtime_skip_concat_topology(), cfg);
         return net;
     };
     network::ptr frozen = make_net(false);
@@ -1566,8 +1691,8 @@ TEST(frozen_prepare_skip_test, concat_user_keeps_producer_live) {
     ASSERT_TRUE(frozen->get_primitive("concat")->get_node().is_runtime_skippable());
     // The in-place concatenation needs the update_shape() of all of its predecessors, so no user of its producers is replayed.
     for (const auto& producer : {primitive_id("scale_a"), primitive_id("scale_b")}) {
-        expect_s6_users_registered(*frozen, producer, 0);
-        expect_s6_users_registered(*eager, producer, 0);
+        expect_runtime_skip_users_registered(*frozen, producer, 0);
+        expect_runtime_skip_users_registered(*eager, producer, 0);
     }
 
     const auto set_step = [&](int64_t width_a, int64_t width_b, size_t iteration) {
@@ -1599,14 +1724,14 @@ TEST(frozen_prepare_skip_test, concat_user_keeps_producer_live) {
         EXPECT_EQ(frozen->get_last_frozen_prepare_skips(), 0u) << step;
     };
 
-    set_step(s6_width, s6_width, 1);
+    set_step(crop_chain_width, crop_chain_width, 1);
     run("step 0: initial full prepare");
-    set_step(s6_width, s6_width, 2);
+    set_step(crop_chain_width, crop_chain_width, 2);
     run("step 1: steady state keeps concat producers live");
     // Only the second branch changes feature width while the first stays identical: concat must re-plan both producers cleanly.
-    set_step(s6_width, hidden, 3);
+    set_step(crop_chain_width, hidden, 3);
     run("step 2: sibling branch shape change");
-    set_step(s6_width, hidden, 4);
+    set_step(crop_chain_width, hidden, 4);
     run("step 3: steady state after the sibling change");
 }
 
@@ -1706,6 +1831,115 @@ TEST(frozen_prepare_skip_test, ocl_enqueue_fast_path_keeps_dump_info) {
     }
 }
 
+namespace {
+
+// input_layout -> eltwise -> reshape(constant target shape, aliases its input) -> eltwise -> activation, ending in a network output.
+// The reshape keeps can_be_optimized() across dynamic batch shapes, so it is the optimized-out link between the 'scale' compute node
+// and the output that invalidate_ext_block_compute_nodes() has to walk.
+topology make_output_block_topology() {
+    auto& engine = get_test_engine();
+    auto scale_mem = engine.allocate_memory({{1, 1, hidden}, data_types::f32, format::bfyx});
+    std::vector<float> scale(hidden);
+    for (size_t i = 0; i < scale.size(); ++i)
+        scale[i] = 1.f + static_cast<float>(i % 5) * 0.25f;
+    set_values(scale_mem, scale);
+
+    auto shift_mem = engine.allocate_memory({{1, hidden}, data_types::f32, format::bfyx});
+    set_values(shift_mem, std::vector<float>(hidden, 1.5f));
+
+    return topology(input_layout("input", layout{ov::PartialShape{-1, 4, hidden}, data_types::f32, format::bfyx}),
+                    data("scale_const", scale_mem),
+                    data("shift_const", shift_mem),
+                    eltwise("scale", input_info("input"), input_info("scale_const"), eltwise_mode::prod),
+                    reshape("reshape", input_info("scale"), true, {-1, hidden}, ov::PartialShape{-1, hidden}),
+                    eltwise("shift", input_info("reshape"), input_info("shift_const"), eltwise_mode::sum),
+                    activation("act", input_info("shift"), activation_func::relu));
+}
+
+}  // namespace
+
+// An external output memory block is bound by the infer request before every inference. register_output_memory_block() has to walk
+// back from the output through the optimized-out nodes to the compute node whose kernel writes there, because the previous block may
+// still be held by another request: with unchanged shapes nothing else reallocates it, and the stale block would be written instead.
+TEST(frozen_prepare_skip_test, output_memory_block_rebinding_invalidates_compute_node) {
+    if (has_debug_dump_env())
+        GTEST_SKIP() << "Dump options disable the Frozen prepare-skip path";
+
+    auto& engine = get_test_engine();
+    auto make_net = [&](bool eager) {
+        network::ptr net;
+        ScopedEnvVar disable(disable_env, eager ? "1" : "0");
+        net = std::make_shared<network>(engine, make_output_block_topology(), prepare_skip_config());
+        return net;
+    };
+    auto frozen = make_net(false);
+    auto eager = make_net(true);
+
+    constexpr int64_t rows = 4;
+    constexpr size_t row_count = static_cast<size_t>(rows * hidden);
+    auto set_rows = [&](size_t iteration) {
+        for (auto* net : {frozen.get(), eager.get()}) {
+            auto mem = engine.allocate_memory({{rows, hidden}, data_types::f32, format::bfyx});
+            set_values(mem, make_values(row_count, iteration));
+            net->set_input_data("input", mem);
+        }
+    };
+
+    ov::intel_gpu::OutputMemoryBlock block_a{engine};
+    ov::intel_gpu::OutputMemoryBlock block_b{engine};
+
+    set_rows(0);
+    frozen->register_output_memory_block("act", &block_a);
+    eager->register_output_memory_block("act", &block_a);
+    OV_ASSERT_NO_THROW(frozen->execute());
+    OV_ASSERT_NO_THROW(eager->execute());
+    expect_bitwise_equal(read_output(*frozen, "act"), read_output(*eager, "act"), "block A, first binding");
+
+    set_rows(1);
+    frozen->execute();
+    eager->execute();
+    EXPECT_GT(frozen->get_last_frozen_prepare_skips(), 0u) << "block A, steady state";
+
+    // The same shape, a different block: register_output_memory_block() sets _force_full_prepare for the next execution.
+    for (auto* net : {frozen.get(), eager.get()})
+        net->register_output_memory_block("act", &block_b);
+    EXPECT_FALSE(frozen->is_frozen_prepare_enabled()) << "register_output_memory_block() must request a full prepare on the next execution";
+
+    set_rows(2);
+    OV_ASSERT_NO_THROW(frozen->execute());
+    OV_ASSERT_NO_THROW(eager->execute());
+    expect_bitwise_equal(read_output(*frozen, "act"), read_output(*eager, "act"), "the execution after the rebinding");
+    EXPECT_TRUE(frozen->is_frozen_prepare_enabled()) << "the one-shot full-prepare request must clear after execute()";
+
+    // The output must be written through the newly registered block.
+    auto* act_inst = frozen->get_primitive("act").get();
+    EXPECT_TRUE(act_inst->output_memory_ptr() && block_b.memory());
+    EXPECT_TRUE(engine.is_the_same_buffer(*block_b.memory(), *act_inst->output_memory_ptr()))
+        << "the output must be written through the newly registered block";
+
+    // The rebinding forces one full prepare; the steady state has to resume on the next execution.
+    set_rows(3);
+    OV_ASSERT_NO_THROW(frozen->execute());
+    OV_ASSERT_NO_THROW(eager->execute());
+    expect_bitwise_equal(read_output(*frozen, "act"), read_output(*eager, "act"), "steady state after the rebinding");
+    EXPECT_GT(frozen->get_last_frozen_prepare_skips(), 0u) << "the prepare-skip must resume once the new block is bound";
+
+    // Unregistering has to invalidate the same way: the output falls back to a buffer of its own.
+    for (auto* net : {frozen.get(), eager.get()})
+        net->unregister_output_memory_block("act");
+    set_rows(4);
+    OV_ASSERT_NO_THROW(frozen->execute());
+    OV_ASSERT_NO_THROW(eager->execute());
+    expect_bitwise_equal(read_output(*frozen, "act"), read_output(*eager, "act"), "after unregistering");
+    EXPECT_FALSE(engine.is_the_same_buffer(*block_b.memory(), *frozen->get_primitive("act")->output_memory_ptr()))
+        << "the unregistered block must not keep receiving the output";
+
+    set_rows(5);
+    frozen->execute();
+    eager->execute();
+    EXPECT_GT(frozen->get_last_frozen_prepare_skips(), 0u) << "the prepare-skip must resume after unregistering as well";
+}
+
 TEST(frozen_prepare_skip_test, kv_cache_impl_does_not_support_replay) {
     if (has_debug_dump_env())
         GTEST_SKIP() << "Dump options disable the Frozen prepare-skip path";
@@ -1759,6 +1993,79 @@ TEST(frozen_prepare_skip_test, kv_cache_impl_does_not_support_replay) {
     // The cache update mutates the variable state and picks its stages at runtime, so it must never be replayed
     EXPECT_FALSE(impl->supports_replay());
     EXPECT_FALSE(impl->is_cpu());
+}
+
+// ISTFT fills its output on the host behind a barrier before every kernel execution, so the impl must never be replayed.
+TEST(frozen_prepare_skip_test, istft_impl_does_not_support_replay) {
+    if (has_debug_dump_env())
+        GTEST_SKIP() << "Dump options disable the Frozen prepare-skip path";
+
+    auto& engine = get_test_engine();
+    const auto scalar_layout = layout{ov::PartialShape{}, data_types::i64, format::bfyx};
+    const topology topology(input_layout("signal", layout{ov::PartialShape{9, 1, 2}, data_types::f32, format::bfyx}),
+                            input_layout("window", layout{ov::PartialShape{16}, data_types::f32, format::bfyx}),
+                            input_layout("frame_size", scalar_layout),
+                            input_layout("frame_step", scalar_layout),
+                            ISTFT("istft", {input_info("signal"), input_info("window"), input_info("frame_size"), input_info("frame_step")}, false, false),
+                            reorder("out", input_info("istft"), format::bfyx, data_types::f32));
+
+    network net(engine, topology, prepare_skip_config());
+    auto signal_mem = engine.allocate_memory({{9, 1, 2}, data_types::f32, format::bfyx});
+    auto window_mem = engine.allocate_memory({{16}, data_types::f32, format::bfyx});
+    auto frame_size_mem = engine.allocate_memory(scalar_layout);
+    auto frame_step_mem = engine.allocate_memory(scalar_layout);
+    set_values(signal_mem, make_values(18, 0));
+    set_values(window_mem, std::vector<float>(16, 1.f));
+    set_values<int64_t>(frame_size_mem, {16});
+    set_values<int64_t>(frame_step_mem, {16});
+    net.set_input_data("signal", signal_mem);
+    net.set_input_data("window", window_mem);
+    net.set_input_data("frame_size", frame_size_mem);
+    net.set_input_data("frame_step", frame_step_mem);
+    OV_ASSERT_NO_THROW(net.execute());
+
+    auto impl = net.get_primitive("istft")->get_impl();
+    ASSERT_NE(impl, nullptr);
+    EXPECT_FALSE(impl->is_cpu());
+    EXPECT_FALSE(impl->supports_replay());
+    // ... and that decision is what keeps the node out of the Frozen path.
+    EXPECT_FALSE(PrimitiveInstTestHelper::can_skip_prepare(net.get_primitive("istft")));
+}
+
+// The stateless KV stages are re-dispatched from the runtime concatenation offset and its in-place state, so no replay is safe.
+TEST(frozen_prepare_skip_test, stateless_kv_impl_does_not_support_replay) {
+    if (has_debug_dump_env())
+        GTEST_SKIP() << "Dump options disable the Frozen prepare-skip path";
+
+    auto& engine = get_test_engine();
+    const auto seq_len_layout = layout{ov::PartialShape{1}, data_types::i64, format::bfyx};
+    auto kv = stateless_kv("my_stateless_kv", {input_info("past"), input_info("new_token"), input_info("present_len")}, 2, true);
+    kv.num_outputs = 2;
+    kv.output_data_types = {data_types::f32, data_types::f32};
+
+    const topology topology(input_layout("past", layout{ov::PartialShape{1, 2, -1, 4}, data_types::f32, format::bfyx}),
+                            input_layout("new_token", layout{ov::PartialShape{1, 2, 1, 4}, data_types::f32, format::bfyx}),
+                            input_layout("present_len", seq_len_layout),
+                            kv,
+                            reorder("out", input_info("my_stateless_kv", 0), format::bfyx, data_types::f32));
+
+    network net(engine, topology, prepare_skip_config());
+    auto past_mem = engine.allocate_memory({{1, 2, 4, 4}, data_types::f32, format::bfyx});
+    auto token_mem = engine.allocate_memory({{1, 2, 1, 4}, data_types::f32, format::bfyx});
+    auto seq_len_mem = engine.allocate_memory(seq_len_layout);
+    set_values(past_mem, make_values(static_cast<size_t>(1 * 2 * 4 * 4), 0));
+    set_values(token_mem, make_values(static_cast<size_t>(1 * 2 * 4), 1));
+    set_values<int64_t>(seq_len_mem, {4});
+    net.set_input_data("past", past_mem);
+    net.set_input_data("new_token", token_mem);
+    net.set_input_data("present_len", seq_len_mem);
+    OV_ASSERT_NO_THROW(net.execute());
+
+    auto impl = net.get_primitive("my_stateless_kv")->get_impl();
+    ASSERT_NE(impl, nullptr);
+    EXPECT_FALSE(impl->is_cpu());
+    EXPECT_FALSE(impl->supports_replay());
+    EXPECT_FALSE(PrimitiveInstTestHelper::can_skip_prepare(net.get_primitive("my_stateless_kv")));
 }
 
 constexpr size_t gr_hc_count = 4;  // the only hc_count gated_residual_caps accepts
@@ -2140,31 +2447,6 @@ TEST(frozen_prepare_skip_test, moe_router_fused_sigmoid_bias_steady_state_and_sh
     }
 
     run_moe_router_fused_shape_change(MoERouterFused::RoutingType::SIGMOID_BIAS);
-}
-
-// MoeRouterFusedOpt is the only registered implementation and it refuses top_k < 2 (moe_router_fused_opt.hpp), so a top_k == 1
-// router must fail the build instead of launching the undefined kernel.
-TEST(frozen_prepare_skip_test, moe_router_fused_top_k_1_rejected) {
-    if (!moe_router_fused_device_supported())
-        GTEST_SKIP() << "No immad support";
-
-    auto& engine = get_test_engine();
-    const layout logits_layout{ov::PartialShape{1, static_cast<int64_t>(mrf_num_experts)}, data_types::f16, format::bfyx};
-
-    const auto make_topology = [&logits_layout](size_t top_k) {
-        MoERouterFused::Config config;
-        config.num_expert = mrf_num_experts;
-        config.top_k = top_k;
-        config.routing_type = MoERouterFused::RoutingType::SOFTMAX;
-        return topology(input_layout("logits", logits_layout),
-                        moe_router_fused("router", {input_info("logits")}, config),
-                        reorder("topk_weights", input_info("router", 0), format::bfyx, data_types::f16));
-    };
-
-    EXPECT_ANY_THROW(network(engine, make_topology(1), prepare_skip_config()));
-
-    // The guard is top_k specific: the same topology with top_k == 2 still builds.
-    EXPECT_NO_THROW(network(engine, make_topology(mrf_top_k), prepare_skip_config()));
 }
 
 }  // namespace

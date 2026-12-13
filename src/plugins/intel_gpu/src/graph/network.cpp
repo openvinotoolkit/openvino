@@ -280,6 +280,8 @@ network::network(program::ptr program, stream::ptr stream, bool is_internal, boo
       _enable_profiling(program->get_config().get_enable_profiling()),
       _reset_arguments(true),
       _shape_predictor(new ShapePredictor(&program->get_engine(), program->get_config().get_shape_predictor_settings())) {
+    // Read straight from the environment rather than through options.inl: OV_CONFIG_DEBUG_OPTION() is compiled out without
+    // ENABLE_DEBUG_CAPS (plugin_config.hpp:67-69), so a Release build would silently lose both switches.
     _frozen_verify = ov::util::getenv_bool("OV_GPU_FROZEN_VERIFY", false);
     _disable_frozen_prepare = ov::util::getenv_bool("OV_GPU_DISABLE_FROZEN_PREPARE", false);
     if (!_internal) {
@@ -1008,6 +1010,14 @@ void network::invalidate_ext_block_compute_nodes(const primitive_id& output_id) 
     // cursor is now the compute node — clear its output so it re-acquires from ext_block
     if (!cursor->is_input() && !cursor->has_inner_networks() && !cursor->can_be_optimized()) {
         cursor->release_and_clear_output_memory();
+        // The optimized users cleared above alias a buffer of the compute node, so it has to be re-acquired as well: a node which took
+        // the memory of its input (an optimized copy that is about to become Dynamic again) reads a stale output otherwise. The flag is
+        // per execution and every reallocation sets it itself, so setting it again here is idempotent.
+        for (auto* user : cursor->get_user_insts()) {
+            if (user->can_be_optimized()) {
+                user->set_flag(ExecutionFlags::MEMORY_CHANGED);
+            }
+        }
         GPU_DEBUG_TRACE_DETAIL << "[double-buffer] cleared output memory on compute node " << cursor->id() << std::endl;
     }
     // The cleared memory must be re-acquired by a full prepare on the next iteration
@@ -1412,8 +1422,9 @@ void network::execute_impl(const std::vector<event::ptr>& events) {
         size_t executed_prims = 0;
         // The prepare-skip replays the prepare results of the previous execution, so it is enabled only when the graph state
         // (impls, memory bindings, input buffers) is known to be unchanged since then.
-        const bool enable_frozen = !is_recording && !_disable_frozen_prepare && !had_reset_arguments && (get_stream().get_queue_type() == QueueTypes::in_order) &&
-                                   !_enable_profiling && !is_debug_dump_enabled() && !_force_full_prepare;
+        // Short-circuit, not a plain &&: is_frozen_prepare_allowed() consumes the pending full-prepare request, so it must run only
+        // when this execution can actually take the fast path (a recording or post-set_arguments() execution cannot).
+        const bool enable_frozen = !is_recording && !had_reset_arguments && is_frozen_prepare_supported() && is_frozen_prepare_allowed();
         size_t frozen_skips = 0;
 
         for (auto& inst : _exec_order) {
@@ -1480,6 +1491,14 @@ void network::execute_impl(const std::vector<event::ptr>& events) {
     _force_full_prepare = false;
 }
 
+bool network::consume_full_prepare_request() const {
+    // The request is consumed by the execution that honours it: keeping it set would turn every later execution into a full prepare, i.e.
+    // drop the prepare-skip for good after a one-off rebinding (set_input_data() / set_output_memory() / output memory block flip).
+    const bool requested = _force_full_prepare;
+    _force_full_prepare = false;
+    return requested;
+}
+
 void network::invalidate_recording() {
     _force_full_prepare = true;
     if (_record_replay_session) {
@@ -1487,11 +1506,20 @@ void network::invalidate_recording() {
     }
 }
 
+bool network::is_frozen_prepare_allowed() const {
+    // A skipped prepare replays the buffer binding of the previous execution, so a rebinding that happened in between
+    // (set_input_data() of an unallocated input, set_output_memory(), an output memory block flip) must force this execution to be a
+    // full prepare: the request is evaluated before any other early-out so it is consumed exactly here.
+    const bool full_prepare_requested = consume_full_prepare_request();
+    return !full_prepare_requested && get_stream().get_queue_type() == QueueTypes::in_order && !_enable_profiling && !is_debug_dump_enabled();
+}
+
 bool network::is_debug_dump_enabled() const {
     // Release builds have no debug caps at all, so the options are queried under the same guard as in the network destructor
-    const bool debug_dump_enabled = GPU_DEBUG_VALUE_OR(!get_config().get_dump_tensors_path().empty() || !get_config().get_dump_profiling_data_path().empty() ||
-                                                           !get_config().get_average_counters().empty() || get_config().get_validate_output_buffer() > 0,
-                                                       false);
+    const bool debug_dump_enabled =
+        GPU_DEBUG_VALUE_OR(!get_config().get_dump_tensors_path().empty() || !get_config().get_dump_profiling_data_path().empty() ||
+                               !get_config().get_average_counters().empty() || get_config().get_validate_output_buffer() > 0,
+                           false);
     return debug_dump_enabled;
 }
 
