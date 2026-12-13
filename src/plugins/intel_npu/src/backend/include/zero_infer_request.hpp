@@ -78,6 +78,12 @@ protected:
     virtual void create_pipeline_impl();
 
     /**
+     * @brief Allocates the Level Zero tensors for every output, right before the pipeline is created.
+     * @param batchSize If provided, the value of the shape on the 0th axis is overridden with this value.
+     */
+    virtual void allocate_output_tensors(const std::optional<size_t>& batchSize);
+
+    /**
      * @brief Allocates a tensor on host and stores the reference inside multiple attributes.
      * @param index The index which the allocated tensor shall use.
      * @param isInput Determines the containers in which the newly allocated tensors will be stored.

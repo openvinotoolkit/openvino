@@ -487,42 +487,7 @@ void ZeroInferRequest::setup_pipeline() {
                       get_level_zero_input(inputIndex)->get_byte_size());
     }
 
-    for (size_t outputIndex = 0; outputIndex < _metadata.outputs.size(); ++outputIndex) {
-        if (_levelZeroOutputTensors.at(outputIndex)) {
-            if (_dynamicBatchValueChanged) {
-                if (batchSize.has_value() &&
-                    _levelZeroOutputTensors.at(outputIndex)->get_shape()[utils::BATCH_AXIS] == batchSize.value()) {
-                    _logger.debug("setup_pipeline - tensor %s was already allocated",
-                                  _metadata.outputs.at(outputIndex).nodeFriendlyName.c_str());
-                    continue;
-                }
-            } else {
-                _logger.debug("setup_pipeline - tensor %s was already allocated",
-                              _metadata.outputs.at(outputIndex).nodeFriendlyName.c_str());
-                continue;
-            }
-        }
-        _logger.debug("setup_pipeline - allocate new output tensor %s",
-                      _metadata.outputs.at(outputIndex).nodeFriendlyName.c_str());
-
-        _levelZeroOutputTensors.at(outputIndex) = allocate_tensor(outputIndex, OUTPUT, batchSize);
-
-        if (_dynamicBatchValueChanged && !_userOutputTensors.at(outputIndex)->get_shape().empty() &&
-            _userOutputTensors.at(outputIndex)->get_shape()[utils::BATCH_AXIS] !=
-                _levelZeroOutputTensors.at(outputIndex)->get_shape()[utils::BATCH_AXIS]) {
-            if (_userOutputTensors.at(outputIndex)._ptr == nullptr) {
-                OPENVINO_THROW("Output tensor ",
-                               _metadata.outputs.at(outputIndex).nodeFriendlyName.c_str(),
-                               " has different batch size than other tensors.");
-            }
-
-            _userOutputTensors.at(outputIndex) = _levelZeroOutputTensors.at(outputIndex);
-        }
-
-        _logger.debug("setup_pipeline - new output tensor %s allocated, size: %zu",
-                      _metadata.outputs.at(outputIndex).nodeFriendlyName.c_str(),
-                      _levelZeroOutputTensors.at(outputIndex)->get_byte_size());
-    }
+    allocate_output_tensors(batchSize);
     _logger.debug("setup_pipeline - initialization completed");
 
     // Set new tensors and reset variable state flag if memory updated before creating the pipeline
@@ -550,6 +515,45 @@ void ZeroInferRequest::setup_pipeline() {
     }
 
     create_pipeline_impl();
+}
+
+void ZeroInferRequest::allocate_output_tensors(const std::optional<size_t>& batchSize) {
+    for (size_t outputIndex = 0; outputIndex < _metadata.outputs.size(); ++outputIndex) {
+        if (_levelZeroOutputTensors.at(outputIndex)) {
+            if (_dynamicBatchValueChanged) {
+                if (batchSize.has_value() &&
+                    _levelZeroOutputTensors.at(outputIndex)->get_shape()[utils::BATCH_AXIS] == batchSize.value()) {
+                    _logger.debug("allocate_output_tensors - tensor %s was already allocated",
+                                  _metadata.outputs.at(outputIndex).nodeFriendlyName.c_str());
+                    continue;
+                }
+            } else {
+                _logger.debug("allocate_output_tensors - tensor %s was already allocated",
+                              _metadata.outputs.at(outputIndex).nodeFriendlyName.c_str());
+                continue;
+            }
+        }
+        _logger.debug("allocate_output_tensors - allocate new output tensor %s",
+                      _metadata.outputs.at(outputIndex).nodeFriendlyName.c_str());
+
+        _levelZeroOutputTensors.at(outputIndex) = allocate_tensor(outputIndex, OUTPUT, batchSize);
+
+        if (_dynamicBatchValueChanged && !_userOutputTensors.at(outputIndex)->get_shape().empty() &&
+            _userOutputTensors.at(outputIndex)->get_shape()[utils::BATCH_AXIS] !=
+                _levelZeroOutputTensors.at(outputIndex)->get_shape()[utils::BATCH_AXIS]) {
+            if (_userOutputTensors.at(outputIndex)._ptr == nullptr) {
+                OPENVINO_THROW("Output tensor ",
+                               _metadata.outputs.at(outputIndex).nodeFriendlyName.c_str(),
+                               " has different batch size than other tensors.");
+            }
+
+            _userOutputTensors.at(outputIndex) = _levelZeroOutputTensors.at(outputIndex);
+        }
+
+        _logger.debug("allocate_output_tensors - new output tensor %s allocated, size: %zu",
+                      _metadata.outputs.at(outputIndex).nodeFriendlyName.c_str(),
+                      _levelZeroOutputTensors.at(outputIndex)->get_byte_size());
+    }
 }
 
 void ZeroInferRequest::create_pipeline_impl() {
