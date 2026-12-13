@@ -22,7 +22,11 @@ bool MoE3GemmInt3Gemv::has_shared_expert(const RuntimeParams& params) {
 }
 
 bool MoE3GemmInt3Gemv::is_supported(const RuntimeParams& params) {
-    const auto& config = params.typed_desc<moe_3gemm_fused_compressed>()->_config;
+    const auto desc_prim = params.typed_desc<moe_3gemm_fused_compressed>();
+    if (desc_prim->_is_gemm2_bias_swiglu_clamp) {
+        return false;
+    }
+    const auto& config = desc_prim->_config;
     if (params.get_input_layout(static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_0)).data_type != ov::element::u3 ||
         params.get_input_layout(static_cast<size_t>(MOE3GemmInputIndex::HIDDEN_STATES)).data_type != ov::element::f16) {
         return false;

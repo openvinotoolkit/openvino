@@ -20,7 +20,10 @@
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/reshape.hpp"
+#include "openvino/op/result.hpp"
+#include "openvino/op/shape_of.hpp"
 #include "openvino/op/sigmoid.hpp"
+#include "openvino/op/slice.hpp"
 #include "openvino/op/softmax.hpp"
 #include "openvino/op/topk.hpp"
 #include "openvino/op/transpose.hpp"
@@ -142,9 +145,188 @@ FuseMoESigmoidRouter::FuseMoESigmoidRouter(const std::vector<ov::element::Type>&
     this->register_matcher(matcher, callback);
 }
 
+FuseMoETopKSoftmaxRouter::FuseMoETopKSoftmaxRouter(const std::vector<ov::element::Type>& supported_activation_types) {
+    auto routing_matmul = wrap_type<ov::op::v0::MatMul>(type_matches_any(supported_activation_types));
+    auto routing_add = wrap_type<ov::op::v1::Add>({routing_matmul, any_input()}, type_matches_any(supported_activation_types));
+    auto routing_logits_m = routing_add | routing_matmul;
+    auto topk_m = wrap_type_strict_index<ov::op::util::TopKBase>({routing_logits_m, wrap_const()});
+    auto softmax_m = wrap_type<ov::op::v1::Softmax, ov::op::v8::Softmax>({topk_m->output(0)});
+
+    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](ov::pass::pattern::Matcher& m) {
+        if (transformation_callback(m.get_match_root())) {
+            return false;
+        }
+        const auto& pattern_map = m.get_pattern_value_map();
+        auto actual_topk = ov::as_type_ptr<ov::op::util::TopKBase>(pattern_map.at(topk_m).get_node_shared_ptr());
+        if (!actual_topk) {
+            return false;
+        }
+        if (actual_topk->output(0).get_target_inputs().size() != 1) {
+            return false;
+        }
+        if (actual_topk->get_mode() != ov::op::TopKMode::MAX || actual_topk->get_sort_type() != ov::op::TopKSortType::SORT_VALUES) {
+            return false;
+        }
+
+        const auto& topk_in_shape = actual_topk->input_value(0).get_partial_shape();
+        const auto& topk_out_shape = actual_topk->output(0).get_partial_shape();
+        if (topk_in_shape.rank().is_dynamic() || topk_out_shape.rank().is_dynamic()) {
+            return false;
+        }
+        const size_t rank = topk_in_shape.size();
+        if ((rank != 2 && rank != 3) || topk_out_shape.size() != rank) {
+            return false;
+        }
+        if (topk_in_shape.rbegin()->is_dynamic() || topk_out_shape.rbegin()->is_dynamic()) {
+            return false;
+        }
+        if (actual_topk->get_axis() != rank - 1) {
+            return false;
+        }
+
+        const size_t num_expert = static_cast<size_t>(topk_in_shape.rbegin()->get_length());
+        const size_t top_k = static_cast<size_t>(topk_out_shape.rbegin()->get_length());
+        if (num_expert == 0 || top_k == 0 || top_k > num_expert) {
+            return false;
+        }
+
+        auto softmax_node = pattern_map.at(softmax_m).get_node_shared_ptr();
+        if (auto sm_v1 = ov::as_type_ptr<ov::op::v1::Softmax>(softmax_node)) {
+            if (sm_v1->get_axis() != rank - 1) {
+                return false;
+            }
+        } else if (auto sm_v8 = ov::as_type_ptr<ov::op::v8::Softmax>(softmax_node)) {
+            int64_t ax = sm_v8->get_axis();
+            if (ax < 0) {
+                ax += static_cast<int64_t>(rank);
+            }
+            if (ax != static_cast<int64_t>(rank - 1)) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+
+        // Detect optional identity Slice(softmax, start=0, stop=ShapeOf(topk_out), step=1, axes=[0..rank-1])
+        std::shared_ptr<ov::op::v8::Slice> absorbed_slice;
+        const auto& sm_consumers = softmax_node->output(0).get_target_inputs();
+        if (sm_consumers.size() == 1 && sm_consumers.begin()->get_index() == 0) {
+            if (auto cand_slice = ov::as_type_ptr<ov::op::v8::Slice>(sm_consumers.begin()->get_node()->shared_from_this())) {
+                const size_t n_in = cand_slice->get_input_size();
+                if (n_in == 4 || n_in == 5) {
+                    auto start_c = ov::as_type_ptr<ov::op::v0::Constant>(cand_slice->get_input_node_shared_ptr(1));
+                    auto step_c = ov::as_type_ptr<ov::op::v0::Constant>(cand_slice->get_input_node_shared_ptr(3));
+                    auto stop_shape_of = ov::as_type_ptr<ov::op::util::ShapeOfBase>(cand_slice->get_input_node_shared_ptr(2));
+                    if (start_c && step_c && stop_shape_of) {
+                        const auto starts = start_c->cast_vector<int64_t>();
+                        const auto steps = step_c->cast_vector<int64_t>();
+                        bool slice_ok = (starts.size() == rank && steps.size() == rank);
+                        for (size_t i = 0; slice_ok && i < rank; ++i) {
+                            slice_ok = (starts[i] == 0 && steps[i] == 1);
+                        }
+                        if (slice_ok && n_in == 5) {
+                            auto axes_c = ov::as_type_ptr<ov::op::v0::Constant>(cand_slice->get_input_node_shared_ptr(4));
+                            slice_ok = static_cast<bool>(axes_c);
+                            if (slice_ok) {
+                                const auto axes = axes_c->cast_vector<int64_t>();
+                                slice_ok = (axes.size() == rank);
+                                for (size_t i = 0; slice_ok && i < rank; ++i) {
+                                    int64_t ax = axes[i] < 0 ? axes[i] + static_cast<int64_t>(rank) : axes[i];
+                                    slice_ok = (ax == static_cast<int64_t>(i));
+                                }
+                            }
+                        }
+                        if (slice_ok) {
+                            const auto stop_src = stop_shape_of->input_value(0);
+                            bool stop_matches = (stop_src == actual_topk->output(0) || stop_src == actual_topk->output(1));
+                            if (!stop_matches) {
+                                if (auto conv = ov::as_type_ptr<ov::op::v0::Convert>(stop_src.get_node_shared_ptr())) {
+                                    stop_matches = (conv->input_value(0) == actual_topk->output(1));
+                                }
+                            }
+                            if (stop_matches && !transformation_callback(cand_slice)) {
+                                absorbed_slice = cand_slice;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        auto has_result_consumer = [](const ov::Output<ov::Node>& out) {
+            for (const auto& in : out.get_target_inputs()) {
+                if (ov::is_type<ov::op::v0::Result>(in.get_node())) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        ov::Output<ov::Node> weights_out = absorbed_slice ? absorbed_slice->output(0) : softmax_node->output(0);
+        if (has_result_consumer(weights_out) || has_result_consumer(actual_topk->output(1))) {
+            return false;
+        }
+        for (const auto& consumer_in : actual_topk->output(1).get_target_inputs()) {
+            if (auto conv = ov::as_type<ov::op::v0::Convert>(consumer_in.get_node())) {
+                if (conv->get_destination_type() == ov::element::i32 && has_result_consumer(conv->output(0))) {
+                    return false;
+                }
+            }
+        }
+
+        const OutputVector router_args{pattern_map.at(routing_logits_m)};
+        const ov::intel_gpu::op::MoERouterFused::Config router_config{
+            num_expert,
+            top_k,
+            ov::intel_gpu::op::MoERouterFused::RoutingType::SOFTMAX};
+        auto router_node = std::make_shared<ov::intel_gpu::op::MoERouterFused>(router_args, router_config);
+
+        ov::NodeVector fused_nodes{actual_topk, softmax_node};
+        if (absorbed_slice) {
+            fused_nodes.push_back(absorbed_slice);
+        }
+        ov::copy_runtime_info(fused_nodes, router_node);
+
+        OPENVINO_ASSERT(ov::replace_output_update_name(weights_out, router_node->output(0)), "MoERouter fusion failed");
+
+        const auto topk_idx_consumers = actual_topk->output(1).get_target_inputs();
+        std::shared_ptr<ov::op::v0::Convert> lazy_idx_convert;
+        for (const auto& consumer_in : topk_idx_consumers) {
+            auto* consumer_node = consumer_in.get_node();
+            // After replacing absorbed_slice->output(0), any ShapeOf that only fed absorbed_slice has 1 target (absorbed_slice) and is dead
+            if (absorbed_slice && ov::is_type<ov::op::util::ShapeOfBase>(consumer_node)) {
+                const auto& shape_targets = consumer_node->output(0).get_target_inputs();
+                if (shape_targets.empty() || (shape_targets.size() == 1 && shape_targets.begin()->get_node() == absorbed_slice.get())) {
+                    continue;
+                }
+            }
+            if (auto conv = ov::as_type<ov::op::v0::Convert>(consumer_node)) {
+                if (conv->get_destination_type() == ov::element::i32) {
+                    OPENVINO_ASSERT(ov::replace_output_update_name(conv->output(0), router_node->output(1)), "MoERouter fusion failed");
+                    continue;
+                }
+            }
+            if (actual_topk->get_index_element_type() == ov::element::i32) {
+                consumer_in.replace_source_output(router_node->output(1));
+            } else {
+                if (!lazy_idx_convert) {
+                    lazy_idx_convert = std::make_shared<ov::op::v0::Convert>(router_node->output(1), actual_topk->get_index_element_type());
+                    ov::copy_runtime_info(actual_topk, lazy_idx_convert);
+                }
+                consumer_in.replace_source_output(lazy_idx_convert->output(0));
+            }
+        }
+        return true;
+    };
+
+    auto matcher = std::make_shared<ov::pass::pattern::Matcher>(softmax_m, "FuseMoETopKSoftmaxRouter");
+    this->register_matcher(matcher, callback);
+}
+
 FuseMoERouter::FuseMoERouter(const std::vector<ov::element::Type>& supported_activation_types) {
     add_matcher<FuseMoESoftmaxRouter>(supported_activation_types);
     add_matcher<FuseMoESigmoidRouter>(supported_activation_types);
+    add_matcher<FuseMoETopKSoftmaxRouter>(supported_activation_types);
 }
 
 }  // namespace ov::intel_gpu

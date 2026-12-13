@@ -47,6 +47,7 @@ using ov::intel_gpu::ocl::moe::RoutedWeightViews;
 #    include "intel_gpu/graph/kernel_impl_params.hpp"
 #    include "intel_gpu/primitives/moe_3gemm_fused_compressed.hpp"
 #    include "intel_gpu/runtime/lru_cache.hpp"
+#    include "intel_gpu/runtime/memory_caps.hpp"
 #    include "intel_gpu/runtime/stream.hpp"
 #    include "moe_3gemm_fused_inst.h"
 #    include "ocl_v2/utils/jitter.hpp"
@@ -64,6 +65,10 @@ using namespace ov::intel_gpu::ocl;
 using cldnn::onednn::convert_data_type;
 using cldnn::onednn::onednn_linear;
 using cldnn::onednn::onednn_matmul;
+
+inline bool is_gemm2_clamp(const moe_3gemm_fused_compressed& desc) {
+    return desc._is_gemm2_bias_swiglu_clamp;
+}
 
 inline dnnl::algorithm moe_activation_to_dnnl_algo(ov::op::internal::MOE::Activation_type act) {
     switch (act) {
@@ -91,6 +96,20 @@ enum class MoeGemmImpl : uint8_t {
 // Both share the routing masks, the expert-sorted rows and the scatter of the grouped GEMM path
 bool is_grouped_gemm(MoeGemmImpl impl) {
     return impl == MoeGemmImpl::grouped_gemm || impl == MoeGemmImpl::int3_grouped_gemm;
+}
+
+bool can_use_parallel_mask_gen(size_t num_total_experts, const cldnn::device_info& info) {
+    if (info.arch < gpu_arch::xe3p) {
+        return false;
+    }
+    const bool has_simd32 =
+        std::find(info.supported_simd_sizes.begin(), info.supported_simd_sizes.end(), size_t{32}) != info.supported_simd_sizes.end();
+    return num_total_experts > 0 && num_total_experts <= 256 && info.max_work_group_size >= 256 && has_simd32;
+}
+
+bool uses_4bit_moe_weights(const RuntimeParams& params) {
+    const auto weight_dt = params.get_input_layout(static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_0)).data_type;
+    return weight_dt == ov::element::u4 || weight_dt == ov::element::i4;
 }
 
 class MoE3GemmSwigluGather : public KernelGenerator {
@@ -155,9 +174,17 @@ protected:
         }
 
         const auto& config = desc->_config;
+        const auto num_total_experts = static_cast<size_t>(config.num_expert);
+        jit.make("NUM_TOTAL_EXPERTS", config.num_expert);
         jit.make("NUM_EXPERTS_PER_TOKEN", config.top_k);
         jit.make("SET_TOKEN_LEN", 1);
         jit.make("OPTIONAL_SHAPE_INFO_ARG", "");
+        if (uses_4bit_moe_weights(params) && can_use_parallel_mask_gen(num_total_experts, params.get_device_info())) {
+            jit.make("MASK_GEN_PARALLEL", 1);
+            jit.make("MASK_GEN_WG_SIZE", 256);
+            jit.make("MASK_GEN_NUM_SGS", 8);
+            jit.make("MASK_GEN_MAX_EXPERTS", 256);
+        }
 
         return jit;
     }
@@ -228,6 +255,41 @@ auto calc_thread_count(RuntimeParams& params, const size_t vector_size, const si
 
     return std::tuple{local_threads_needed, batches_per_thread, unaligned_elements};
 }
+
+size_t calc_coalesced_u2_lws(size_t max_wgs, size_t hidden_size) {
+    const size_t vec4_elems = hidden_size / 4;
+    size_t lws = std::min({vec4_elems, size_t{256}, max_wgs});
+    if (lws >= 32) {
+        lws = (lws / 32) * 32;
+    }
+    return std::max<size_t>(1, lws);
+}
+
+bool use_single_step_block_u4(const cldnn::device_info& dev_info, size_t hidden_size) {
+    const size_t sg_size = dev_info.arch >= gpu_arch::xe2 ? 32U : 16U;
+    return dev_info.arch >= gpu_arch::xe3p && sg_size == 32U && (hidden_size > 0) && (hidden_size % 256U == 0) &&
+           (hidden_size / 256U <= 16U) && ((hidden_size / 256U) * 32U <= dev_info.max_work_group_size);
+}
+
+size_t calc_gather_scatter_lws(const cldnn::device_info& dev_info, size_t hidden_size) {
+    if (use_single_step_block_u4(dev_info, hidden_size)) {
+        return (hidden_size / 256U) * 32U;
+    }
+    return calc_coalesced_u2_lws(dev_info.max_work_group_size, hidden_size);
+}
+
+bool use_multicast_row_lut_gather(const RuntimeParams& params, size_t hidden_size) {
+    const auto& dev_info = params.get_device_info();
+    return uses_4bit_moe_weights(params) && dev_info.arch >= gpu_arch::xe3p && dev_info.dev_type == device_type::discrete_gpu &&
+           params.get_input_layout(0).data_type == ov::element::f16 && (hidden_size % 4 == 0);
+}
+
+bool use_xe3p_row_lut_scatter(const RuntimeParams& params, size_t hidden_size) {
+    const auto& dev_info = params.get_device_info();
+    return uses_4bit_moe_weights(params) && dev_info.arch >= gpu_arch::xe3p &&
+           params.get_input_layout(0).data_type == ov::element::f16 && (hidden_size % 4 == 0);
+}
+
 // Rows a gather copies into the expert-sorted order: the f16 hidden states, or with dynamic quantization the int8 hidden
 // states and their per-group scales (MoE3GemmDynQuan)
 enum class MoeGatherRows : uint8_t { hidden_states, dq_hidden_states, dq_hidden_states_scales };
@@ -300,6 +362,37 @@ protected:
         jit.make("UNALIGNED_ELEMENTS", unaligned_elements);
         jit.make("ALIGNED_BUFFERS", m_aligned_buffers ? 1 : 0);
 
+        if (m_rows == MoeGatherRows::hidden_states && use_multicast_row_lut_gather(params, hidden_size)) {
+            const auto desc = params.typed_desc<moe_3gemm_fused_compressed>();
+            const auto& dev_info = params.get_device_info();
+            const size_t gather_lws = calc_gather_scatter_lws(dev_info, hidden_size);
+            const size_t sg_size = dev_info.arch >= gpu_arch::xe2 ? 32U : 16U;
+            jit.make("MULTICAST_ROW_LUT_GATHER", 1);
+            jit.make("ACTIVE_EXPERTS", desc->_config.top_k);
+            jit.make("GATHER_LWS", gather_lws);
+            if (use_single_step_block_u4(dev_info, hidden_size)) {
+                jit.make("GATHER_BLOCK_U4", 1);
+                jit.make("GATHER_SG_SIZE", 32U);
+                jit.make("GATHER_NUM_SGS", hidden_size / 256U);
+                jit.make("GATHER_STEPS", 1U);
+            } else if (sg_size == 32U && (hidden_size % 128 == 0) && dev_info.max_work_group_size >= 32U) {
+                const size_t num_sgs = gather_lws / 32U;
+                const size_t gather_steps = (hidden_size / 128 + num_sgs - 1) / num_sgs;
+                jit.make("GATHER_BLOCK_U2", 1);
+                jit.make("GATHER_SG_SIZE", 32U);
+                jit.make("GATHER_NUM_SGS", num_sgs);
+                jit.make("GATHER_STEPS", gather_steps);
+            } else {
+                const size_t gather_steps = (hidden_size / 4 + gather_lws - 1) / gather_lws;
+                jit.make("GATHER_COALESCED_U2", 1);
+                jit.make("GATHER_STEPS", gather_steps);
+                if (gather_lws >= sg_size && (gather_lws % sg_size == 0)) {
+                    jit.make("GATHER_SG_SIZE", sg_size);
+                }
+            }
+            local_threads_count = gather_lws;
+        }
+
         const char* type_name = data_type == ov::element::i8 ? "char" : "half";
         jit.make("INPUT0_TYPE", type_name);
         jit.make("INPUT1_TYPE", "int");
@@ -336,10 +429,23 @@ protected:
         auto& engine = params.prog->get_engine();
         const auto& info = engine.get_device_info();
 
+        const bool is_f16 = params.get_input_layout(0).data_type == ov::element::f16;
         jit.make("PREFILL_SWIGLU_ENABLE", 1);
         jit.make("SUBGROUP_SIZE", info.arch >= gpu_arch::xe2 ? 32 : 16);
         jit.make("INTERMEDIA_SIZE", desc->_config.inter_size);
-        jit.make("MOE_DTYPE", "half");
+        jit.make("MOE_DTYPE", is_f16 ? "half" : "float");
+        jit.make("MOE_DTYPE_SIZE", is_f16 ? 2 : 4);
+        if (is_gemm2_clamp(*desc)) {
+            jit.make("IS_GEMM2_CLAMP", 1);
+            jit.make("GEMM2_GATE_IDX", desc->_config.gate_idx);
+            jit.make("GEMM2_CLAMP_MIN", -desc->_config.expert_alpha);
+            jit.make("GEMM2_CLAMP_MAX", desc->_config.expert_alpha);
+            jit.make("GEMM2_SWISH_BETA", desc->_config.expert_beta);
+            jit.make("GEMM2_UP_ADD_VAL", 1.0f);
+            if (desc->_config.scale_factor.has_value() && desc->_config.scale_factor.value() > 0.0f) {
+                jit.make("GEMM2_SCALE_FACTOR", desc->_config.scale_factor.value());
+            }
+        }
         add_gate_activation_jit(jit, desc->_config.activation_type);
         jit.make("ONEDNN_GROUPED_GEMM_USED", 1);
         return jit;
@@ -376,6 +482,33 @@ protected:
         jit.make("HIDDEN_SIZE", hidden_size);
         jit.make("VEC_BLK_SIZE", 4);
         jit.make("BATCHES_PER_THREAD", batches_per_thread);
+
+        if (use_xe3p_row_lut_scatter(params, hidden_size)) {
+            const auto& dev_info = params.get_device_info();
+            const size_t scatter_lws = calc_gather_scatter_lws(dev_info, hidden_size);
+            const size_t sg_size = dev_info.arch >= gpu_arch::xe2 ? 32U : 16U;
+            jit.make("SCATTER_LWS", scatter_lws);
+            if (use_single_step_block_u4(dev_info, hidden_size)) {
+                jit.make("SCATTER_BLOCK_U4", 1);
+                jit.make("SCATTER_SG_SIZE", 32U);
+                jit.make("SCATTER_NUM_SGS", hidden_size / 256U);
+                jit.make("MAX_STEPS", 1U);
+            } else if (sg_size == 32U && (hidden_size % 128 == 0) && dev_info.max_work_group_size >= 32U) {
+                const size_t num_sgs = scatter_lws / 32U;
+                const size_t max_steps = (hidden_size / 128 + num_sgs - 1) / num_sgs;
+                jit.make("SCATTER_BLOCK_U2", 1);
+                jit.make("SCATTER_SG_SIZE", 32U);
+                jit.make("SCATTER_NUM_SGS", num_sgs);
+                jit.make("MAX_STEPS", max_steps);
+            } else {
+                const size_t max_steps = (hidden_size / 4 + scatter_lws - 1) / scatter_lws;
+                jit.make("SCATTER_COALESCED_U2", 1);
+                jit.make("MAX_STEPS", max_steps);
+                if (scatter_lws >= sg_size && (scatter_lws % sg_size == 0)) {
+                    jit.make("SCATTER_SG_SIZE", sg_size);
+                }
+            }
+        }
 
         jit.make("INPUT0_TYPE", "half");  // mlp_down output
         jit.make("INPUT1_TYPE", "half");  // experts router weights
@@ -419,12 +552,216 @@ protected:
     }
 };
 
-// Performance tuning parameters
+// Default batched GEMV tiling parameters for fallback projections
 #    define N_BLOCK      4
 #    define SUBGROUP_NUM 8
 
+size_t get_gemv_subgroup_size(const cldnn::device_info& info) {
+    return info.arch >= gpu_arch::xe2 ? 32 : 16;
+}
+
 size_t get_gemv_subgroup_size(const RuntimeParams& params) {
-    return params.get_device_info().arch >= gpu_arch::xe2 ? 32 : 16;
+    return get_gemv_subgroup_size(params.get_device_info());
+}
+
+bool is_4bit_quant_dt(ov::element::Type dt) {
+    return dt == ov::element::u4 || dt == ov::element::i4;
+}
+
+bool is_signed_quant_dt(ov::element::Type dt) {
+    return dt == ov::element::i4 || dt == ov::element::i8;
+}
+
+// Per-stage batched GEMV tiling:
+// On Xe3p (SIMD32), single-pass fused gate+up processes 2 gate + 2 up = 4 weight rows per subgroup
+// (GATE_UP_N_BLOCK=2, GATE_UP_SG_NUM=4 -> 8 rows/WG), and mlp_down matches (DOWN_N_BLOCK=2, DOWN_SG_NUM=4 -> 8 rows/WG),
+// doubling subgroup wave occupancy on short K=512/704 to saturate discrete Xe3p's 1,792 thread slots
+// while keeping register usage <= 128 GRF (8 threads/EU, 0 spills).
+struct GemvStageTiling {
+    size_t n_block = N_BLOCK;
+    size_t sg_num = SUBGROUP_NUM;
+};
+
+bool can_use_fast_simd32_gate_up_u4(const kernel_impl_params& params,
+                                    const cldnn::device_info& info,
+                                    bool disable_shared_experts = false) {
+    if (info.arch < gpu_arch::xe3p || info.max_work_group_size < 128U) {
+        return false;
+    }
+    if (params.input_layouts[static_cast<size_t>(MOE3GemmInputIndex::HIDDEN_STATES)].data_type != ov::element::f16) {
+        return false;
+    }
+    const auto desc = params.typed_desc<moe_3gemm_fused_compressed>();
+    const bool gemm2 = is_gemm2_clamp(*desc);
+    const auto& config = desc->_config;
+    const size_t hidden_size = config.hidden_size;
+    const size_t inter_size = config.inter_size;
+    const size_t gs = get_group_size(config, hidden_size);
+    if (hidden_size < 64U || (hidden_size % 64U) != 0U || inter_size < 8U || (inter_size % 8U) != 0U) {
+        return false;
+    }
+    if (gs < 32U || (gs % 32U) != 0U || (hidden_size % gs) != 0U) {
+        return false;
+    }
+
+    const ov::element::Type gate_wdt = params.input_layouts[static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_0)].data_type;
+    const ov::element::Type up_wdt =
+        gemm2 ? gate_wdt : ov::element::Type(params.input_layouts[static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_1)].data_type);
+    if (!is_4bit_quant_dt(gate_wdt) || !is_4bit_quant_dt(up_wdt) || is_signed_quant_dt(gate_wdt) != is_signed_quant_dt(up_wdt)) {
+        return false;
+    }
+
+    const auto& zp0_l = params.input_layouts[static_cast<size_t>(MOE3GemmInputIndex::ZP_0)];
+    const bool has_zp0 = gemm_has_zp(config.has_zp, zp0_l);
+    const bool has_zp1 = gemm2 ? has_zp0 : gemm_has_zp(config.has_zp, params.input_layouts[static_cast<size_t>(MOE3GemmInputIndex::ZP_1)]);
+    if (has_zp0 != has_zp1) {
+        return false;
+    }
+
+    if (!disable_shared_experts && config.num_shared_expert > 0 &&
+        params.input_layouts.size() > static_cast<size_t>(MOE3GemmInputIndex::SHARED_GATE_WEIGHT)) {
+        if (params.input_layouts.size() <= static_cast<size_t>(MOE3GemmInputIndex::SHARED_GATE_GATE_WEIGHT)) {
+            return false;
+        }
+        const ov::element::Type sh_gate_wdt = params.input_layouts[static_cast<size_t>(MOE3GemmInputIndex::SHARED_GATE_WEIGHT)].data_type;
+        const ov::element::Type sh_up_wdt = params.input_layouts[static_cast<size_t>(MOE3GemmInputIndex::SHARED_UP_WEIGHT)].data_type;
+        if (!is_4bit_quant_dt(sh_gate_wdt) || !is_4bit_quant_dt(sh_up_wdt) ||
+            is_signed_quant_dt(sh_gate_wdt) != is_signed_quant_dt(gate_wdt) ||
+            is_signed_quant_dt(sh_up_wdt) != is_signed_quant_dt(up_wdt)) {
+            return false;
+        }
+        const auto& sh_zp0_l = params.input_layouts[static_cast<size_t>(MOE3GemmInputIndex::SHARED_GATE_ZP)];
+        const auto& sh_zp1_l = params.input_layouts[static_cast<size_t>(MOE3GemmInputIndex::SHARED_UP_ZP)];
+        if (gemm_has_zp(config.has_zp, sh_zp0_l) != has_zp0 || gemm_has_zp(config.has_zp, sh_zp1_l) != has_zp1) {
+            return false;
+        }
+        const auto& sh_s0_l = params.input_layouts[static_cast<size_t>(MOE3GemmInputIndex::SHARED_GATE_SCALE)];
+        const auto& sh_s1_l = params.input_layouts[static_cast<size_t>(MOE3GemmInputIndex::SHARED_UP_SCALE)];
+        const size_t expected_sh_scales = inter_size * (hidden_size / gs);
+        if (sh_s0_l.data_type != ov::element::f16 || sh_s1_l.data_type != ov::element::f16 ||
+            sh_s0_l.count() != expected_sh_scales || sh_s1_l.count() != expected_sh_scales) {
+            return false;
+        }
+    }
+
+    const size_t g_total = hidden_size / gs;
+    constexpr size_t wgn_rows = 2U * 4U;
+    return (wgn_rows * g_total) <= (has_zp0 ? 2048U : 4096U);
+}
+
+bool can_use_fast_simd32_down_u4(const kernel_impl_params& params,
+                                  const cldnn::device_info& info,
+                                  bool disable_shared_experts = false) {
+    if (info.arch < gpu_arch::xe3p || info.max_work_group_size < 128U) {
+        return false;
+    }
+    if (params.input_layouts[static_cast<size_t>(MOE3GemmInputIndex::HIDDEN_STATES)].data_type != ov::element::f16) {
+        return false;
+    }
+    const auto desc = params.typed_desc<moe_3gemm_fused_compressed>();
+    const auto& config = desc->_config;
+    const size_t inter_size = config.inter_size;
+    const size_t hidden_size = config.hidden_size;
+    const size_t gs = get_group_size(config, inter_size);
+    if (inter_size < 64U || (inter_size % 64U) != 0U || hidden_size < 8U || (hidden_size % 8U) != 0U) {
+        return false;
+    }
+    if (gs < 32U || (gs % 32U) != 0U || (inter_size % gs) != 0U) {
+        return false;
+    }
+
+    const ov::element::Type down_wdt = params.input_layouts[static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_2)].data_type;
+    if (!is_4bit_quant_dt(down_wdt)) {
+        return false;
+    }
+
+    const auto& zp2_l = params.input_layouts[static_cast<size_t>(MOE3GemmInputIndex::ZP_2)];
+    const bool has_zp2 = gemm_has_zp(config.has_zp, zp2_l);
+
+    if (!disable_shared_experts && config.num_shared_expert > 0 &&
+        params.input_layouts.size() > static_cast<size_t>(MOE3GemmInputIndex::SHARED_GATE_WEIGHT)) {
+        if (params.input_layouts.size() <= static_cast<size_t>(MOE3GemmInputIndex::SHARED_DOWN_ZP)) {
+            return false;
+        }
+        const ov::element::Type sh_down_wdt = params.input_layouts[static_cast<size_t>(MOE3GemmInputIndex::SHARED_DOWN_WEIGHT)].data_type;
+        if (!is_4bit_quant_dt(sh_down_wdt) || is_signed_quant_dt(sh_down_wdt) != is_signed_quant_dt(down_wdt)) {
+            return false;
+        }
+        const auto& sh_zp2_l = params.input_layouts[static_cast<size_t>(MOE3GemmInputIndex::SHARED_DOWN_ZP)];
+        if (gemm_has_zp(config.has_zp, sh_zp2_l) != has_zp2) {
+            return false;
+        }
+        const auto& sh_s2_l = params.input_layouts[static_cast<size_t>(MOE3GemmInputIndex::SHARED_DOWN_SCALE)];
+        const size_t expected_sh_scales = hidden_size * (inter_size / gs);
+        if (sh_s2_l.data_type != ov::element::f16 || sh_s2_l.count() != expected_sh_scales) {
+            return false;
+        }
+    }
+
+    const size_t g_total = inter_size / gs;
+    constexpr size_t wgn_rows = 2U * 4U;
+    return (wgn_rows * g_total) <= 4096U;
+}
+
+GemvStageTiling get_gate_up_gemv_tiling(const kernel_impl_params& params,
+                                        const cldnn::device_info& info,
+                                        bool disable_shared_experts = false) {
+    if (can_use_fast_simd32_gate_up_u4(params, info, disable_shared_experts)) {
+        const auto desc = params.typed_desc<moe_3gemm_fused_compressed>();
+        const auto& config = desc->_config;
+        const size_t inter_size = config.inter_size;
+        const size_t hidden_size = config.hidden_size;
+        const size_t gs = get_group_size(config, hidden_size);
+        const bool has_zp0 = gemm_has_zp(config.has_zp, params.input_layouts[static_cast<size_t>(MOE3GemmInputIndex::ZP_0)]);
+        if (is_gemm2_clamp(*desc) && !has_zp0 && info.dev_type == device_type::discrete_gpu && info.max_work_group_size >= 256U &&
+            (inter_size % 16U == 0U) && ((16U * (hidden_size / gs)) <= 4096U)) {
+            return {2U, 8U};
+        }
+        return {2U, 4U};
+    }
+    return {N_BLOCK, SUBGROUP_NUM};
+}
+
+GemvStageTiling get_gate_up_gemv_tiling(const RuntimeParams& params) {
+    return get_gate_up_gemv_tiling(params, params.get_device_info());
+}
+
+GemvStageTiling get_down_gemv_tiling(const kernel_impl_params& params,
+                                     const cldnn::device_info& info,
+                                     bool disable_shared_experts = false) {
+    if (can_use_fast_simd32_down_u4(params, info, disable_shared_experts)) {
+        const auto desc = params.typed_desc<moe_3gemm_fused_compressed>();
+        const auto& config = desc->_config;
+        const size_t hidden_size = config.hidden_size;
+        const size_t inter_size = config.inter_size;
+        const size_t gs = get_group_size(config, inter_size);
+        const bool has_zp2 = gemm_has_zp(config.has_zp, params.input_layouts[static_cast<size_t>(MOE3GemmInputIndex::ZP_2)]);
+        if (is_gemm2_clamp(*desc) && !has_zp2 && info.dev_type == device_type::discrete_gpu && info.max_work_group_size >= 256U &&
+            (hidden_size % 16U == 0U) && ((16U * (inter_size / gs)) <= 4096U)) {
+            return {2U, 8U};
+        }
+        return {2U, 4U};
+    }
+    return {N_BLOCK, SUBGROUP_NUM};
+}
+
+GemvStageTiling get_down_gemv_tiling(const RuntimeParams& params) {
+    return get_down_gemv_tiling(params, params.get_device_info());
+}
+
+size_t get_mlp_reduce_vec_size(const cldnn::device_info& info, ov::element::Type dt, size_t hidden_size) {
+    const size_t sg = get_gemv_subgroup_size(info);
+    if (info.arch >= gpu_arch::xe3p && dt == ov::element::f16 && hidden_size % (sg * 4U) == 0) {
+        return 4U;
+    }
+    return 1U;
+}
+
+size_t get_gemv_iteration_size_for_k(size_t k, size_t group_size, size_t sg) {
+    if (group_size >= 2 * sg) {
+        return std::min(group_size, size_t{128});
+    }
+    return k % (4 * sg) == 0 ? 4 * sg : 2 * sg;
 }
 
 // FAKE_GROUP_SIZE of moe_3gemm_swiglu_mlp.cl, the K-elements of one GEMV iteration. Groups smaller than 2 lanes' worth are
@@ -440,6 +777,21 @@ size_t get_gemv_iteration_size(const RuntimeParams& params) {
     return config.hidden_size % (4 * sg) == 0 && config.inter_size % (4 * sg) == 0 ? 4 * sg : 2 * sg;
 }
 
+size_t get_stage_gemv_iteration_size(const RuntimeParams& params, bool down) {
+    const auto& dev_info = params.get_device_info();
+    const bool fast_gu = can_use_fast_simd32_gate_up_u4(params, dev_info);
+    const bool fast_dn = can_use_fast_simd32_down_u4(params, dev_info);
+    const size_t sg = get_gemv_subgroup_size(dev_info);
+    if (!fast_gu && !fast_dn) {
+        return get_gemv_iteration_size(params);
+    }
+    const auto& config = params.typed_desc<moe_3gemm_fused_compressed>()->_config;
+    if (down) {
+        return fast_dn ? (2U * sg) : get_gemv_iteration_size_for_k(config.inter_size, get_group_size(config, config.inter_size), sg);
+    }
+    return fast_gu ? (2U * sg) : get_gemv_iteration_size_for_k(config.hidden_size, get_group_size(config, config.hidden_size), sg);
+}
+
 // Validate the shape for the batched GEMV kernels (moe_3gemm_swiglu_mlp.cl). The constraints come from the kernels,
 // and they also keep the dispatch uniform (no non-uniform work-group).
 void check_gemv_shape(const RuntimeParams& params) {
@@ -448,49 +800,61 @@ void check_gemv_shape(const RuntimeParams& params) {
     const size_t inter_size = config.inter_size;
     const size_t gate_up_group_size = get_group_size(config, hidden_size);
     const size_t down_group_size = get_group_size(config, inter_size);
-    const size_t sg = get_gemv_subgroup_size(params);
-    const size_t fake_gs = get_gemv_iteration_size(params);
-    // A split iteration takes one group per SUBGROUP_SIZE K-elements
-    const auto fits = [&](size_t group_size) {
-        return group_size < fake_gs ? group_size == sg : group_size % fake_gs == 0;
+    const auto& dev_info = params.get_device_info();
+    const size_t sg = get_gemv_subgroup_size(dev_info);
+    const bool fast_gu = can_use_fast_simd32_gate_up_u4(params, dev_info);
+    const bool fast_dn = can_use_fast_simd32_down_u4(params, dev_info);
+
+    const auto check_fallback_proj = [&](size_t k, size_t gs, size_t fake_gs) {
+        const bool fits = gs < fake_gs ? gs == sg : gs % fake_gs == 0;
+        OPENVINO_ASSERT(fake_gs % sg == 0 && one_of(fake_gs / sg, {size_t{2}, size_t{4}, size_t{8}}),
+                        "MoE GEMV kernel does not support gate_up_group_size=",
+                        gate_up_group_size,
+                        ", down_group_size=",
+                        down_group_size,
+                        " on this hardware (SUBGROUP_SIZE=",
+                        sg,
+                        "): the iteration size ",
+                        fake_gs,
+                        " must be 2, 4 or 8 times SUBGROUP_SIZE.");
+        OPENVINO_ASSERT(fits && k % fake_gs == 0,
+                        "MoE GEMV kernel does not support hidden_size=",
+                        hidden_size,
+                        ", inter_size=",
+                        inter_size,
+                        ", gate_up_group_size=",
+                        gate_up_group_size,
+                        ", down_group_size=",
+                        down_group_size,
+                        ": the sizes must be multiples of the iteration size ",
+                        fake_gs,
+                        ", and smaller groups must be SUBGROUP_SIZE=",
+                        sg,
+                        ".");
     };
 
-    // The kernels have block-read branches for ELEMS_PER_LANE 2, 4 and 8 only.
-    OPENVINO_ASSERT(fake_gs % sg == 0 && one_of(fake_gs / sg, {size_t{2}, size_t{4}, size_t{8}}),
-                    "MoE GEMV kernel does not support gate_up_group_size=",
-                    gate_up_group_size,
-                    ", down_group_size=",
-                    down_group_size,
-                    " on this hardware (SUBGROUP_SIZE=",
-                    sg,
-                    "): the iteration size ",
-                    fake_gs,
-                    " must be 2, 4 or 8 times SUBGROUP_SIZE.");
-    // An iteration holds whole groups or lies within one, and K is a whole number of iterations.
-    OPENVINO_ASSERT(fits(gate_up_group_size) && fits(down_group_size) && hidden_size % fake_gs == 0 && inter_size % fake_gs == 0,
-                    "MoE GEMV kernel does not support hidden_size=",
-                    hidden_size,
-                    ", inter_size=",
-                    inter_size,
-                    ", gate_up_group_size=",
-                    gate_up_group_size,
-                    ", down_group_size=",
-                    down_group_size,
-                    ": the sizes must be multiples of the iteration size ",
-                    fake_gs,
-                    ", and smaller groups must be SUBGROUP_SIZE=",
-                    sg,
-                    ".");
-    // Implied by the checks above (fake_gs >= 2 * SUBGROUP_SIZE >= 32). The batched GEMV dispatch
-    // {.., SG, N / N_BLOCK} / {1, SG, SUBGROUP_NUM} is uniform only for N a multiple of N_BLOCK * SUBGROUP_NUM.
-    constexpr size_t n_align = N_BLOCK * SUBGROUP_NUM;
-    OPENVINO_ASSERT(hidden_size % n_align == 0 && inter_size % n_align == 0,
+    if (!fast_gu) {
+        check_fallback_proj(hidden_size, gate_up_group_size, get_stage_gemv_iteration_size(params, false));
+    }
+    if (!fast_dn) {
+        check_fallback_proj(inter_size, down_group_size, get_stage_gemv_iteration_size(params, true));
+    }
+
+    // The batched GEMV dispatch {.., SG, N / N_BLOCK} / {1, SG, SUBGROUP_NUM} is uniform
+    // only for N a multiple of N_BLOCK * SUBGROUP_NUM.
+    const auto gu_tiling = get_gate_up_gemv_tiling(params, dev_info);
+    const auto down_tiling = get_down_gemv_tiling(params, dev_info);
+    const size_t gu_n_align = gu_tiling.n_block * gu_tiling.sg_num;
+    const size_t down_n_align = down_tiling.n_block * down_tiling.sg_num;
+    OPENVINO_ASSERT(hidden_size % down_n_align == 0 && inter_size % gu_n_align == 0,
                     "MoE GEMV kernel requires hidden_size=",
                     hidden_size,
+                    " to be a multiple of ",
+                    down_n_align,
                     " and inter_size=",
                     inter_size,
-                    " to be multiples of ",
-                    n_align,
+                    " to be a multiple of ",
+                    gu_n_align,
                     ".");
 }
 
@@ -506,10 +870,8 @@ void add_common_consts(const RuntimeParams& params, JitConstants& jit, bool down
     jit.make("EXPERT_NUM", desc->_config.num_expert);
     jit.make("HIDDEN_SIZE", desc->_config.hidden_size);
     jit.make("INTERMEDIATE_SIZE", desc->_config.inter_size);
-    jit.make("N_BLOCK", N_BLOCK);
     jit.make("SUBGROUP_SIZE", get_gemv_subgroup_size(params));
-    jit.make("FAKE_GROUP_SIZE", get_gemv_iteration_size(params));
-    jit.make("SUBGROUP_NUM", SUBGROUP_NUM);
+    jit.make("FAKE_GROUP_SIZE", get_stage_gemv_iteration_size(params, down));
     jit.make("GATE_UP_GROUP_SIZE", gate_up_group_size);
     jit.make("DOWN_GROUP_SIZE", down_group_size);
     jit.make("MOE_DTYPE", params.get_input_layout(0).data_type == ov::element::f16 ? "half" : "float");
@@ -517,30 +879,23 @@ void add_common_consts(const RuntimeParams& params, JitConstants& jit, bool down
     const auto own_zp = down ? MOE3GemmInputIndex::ZP_2 : MOE3GemmInputIndex::ZP_0;
     jit.make("HAS_ZP", gemm_has_zp(desc->_config.has_zp, params.get_input_layout(static_cast<size_t>(own_zp))) ? 1 : 0);
 
-    ov::element::Type weight_dt = params.get_input_layout(static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_0)).data_type;
-    const auto own_weight_dt = params.get_input_layout(static_cast<size_t>(down ? MOE3GemmInputIndex::WEIGHT_2 : MOE3GemmInputIndex::WEIGHT_0)).data_type;
-    bool is_signed_weight = (own_weight_dt == ov::element::i4 || own_weight_dt == ov::element::i8);
-    jit.make("WEIGHT_IS_SIGNED", is_signed_weight ? 1 : 0);
-    // auto scale_dt = params.get_input_layout(static_cast<size_t>(MOE3GemmInputIndex::SCALE_0)).data_type;
-    // auto zp_dt = params.get_input_layout(static_cast<size_t>(MOE3GemmInputIndex::ZP_0)).data_type;
-    if (weight_dt == ov::element::u4 || weight_dt == ov::element::i4) {
-        jit.make("MOE_WEI_DT", "uchar");
-        jit.make("MOE_SCALE_DT", "half");
-        jit.make("MOE_ZP_DT", "uchar");
-    } else if (weight_dt == ov::element::u8 || weight_dt == ov::element::i8) {
-        jit.make("MOE_WEI_DT", "uchar");
-        jit.make("MOE_SCALE_DT", "half");
-        jit.make("MOE_ZP_DT", "uchar");
-    } else if (weight_dt == ov::element::f16) {
+    const ov::element::Type own_weight_dt =
+        params.get_input_layout(static_cast<size_t>(down ? MOE3GemmInputIndex::WEIGHT_2 : MOE3GemmInputIndex::WEIGHT_0)).data_type;
+    jit.make("WEIGHT_IS_SIGNED", is_signed_quant_dt(own_weight_dt) ? 1 : 0);
+    if (own_weight_dt == ov::element::f16) {
         jit.make("MOE_WEI_DT", "half");
-        jit.make("MOE_SCALE_DT", "half");  // not use
-        jit.make("MOE_ZP_DT", "half");     // not use
+        jit.make("MOE_SCALE_DT", "half");
+        jit.make("MOE_ZP_DT", "half");
+    } else {
+        jit.make("MOE_WEI_DT", "uchar");
+        jit.make("MOE_SCALE_DT", "half");
+        jit.make("MOE_ZP_DT", "uchar");
     }
 
     // Per-GEMM weight dtype codes: gate, up and down may differ under NNCF mixed precision, and
     // each is decoded with its own. Codes: 0=u4/i4, 1=u8/i8, 2=f16.
     const auto moe_weight_code = [](ov::element::Type dt) -> int {
-        if (dt == ov::element::u4 || dt == ov::element::i4) {
+        if (is_4bit_quant_dt(dt)) {
             return 0;
         }
         if (dt == ov::element::f16) {
@@ -548,8 +903,9 @@ void add_common_consts(const RuntimeParams& params, JitConstants& jit, bool down
         }
         return 1;  // u8/i8 (byte) path
     };
+    const bool gemm2 = is_gemm2_clamp(*desc);
     const auto gate_wdt = params.get_input_layout(static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_0)).data_type;
-    const auto up_wdt = params.get_input_layout(static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_1)).data_type;
+    const auto up_wdt = gemm2 ? gate_wdt : params.get_input_layout(static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_1)).data_type;
     const auto down_wdt = params.get_input_layout(static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_2)).data_type;
     jit.make("GATE_WEIGHT_DT", moe_weight_code(gate_wdt));
     jit.make("UP_WEIGHT_DT", moe_weight_code(up_wdt));
@@ -557,16 +913,77 @@ void add_common_consts(const RuntimeParams& params, JitConstants& jit, bool down
 
     // Zero points are packed only when they are 4-bit themselves: GGUF Q4_1/Q4_K pair u4 weights with u8 zero points.
     const auto zp_int4 = [&](MOE3GemmInputIndex zp_idx) {
-        const auto& zp_layout = params.get_input_layout(static_cast<size_t>(zp_idx));
+        const auto idx = static_cast<size_t>(zp_idx);
+        if (idx >= params.input_layouts.size()) {
+            return false;
+        }
+        const auto& zp_layout = params.get_input_layout(idx);
         if (!gemm_has_zp(desc->_config.has_zp, zp_layout)) {
             return false;
         }
-        const auto zp_dt = zp_layout.data_type;
-        return zp_dt == ov::element::u4 || zp_dt == ov::element::i4;
+        return is_4bit_quant_dt(zp_layout.data_type);
     };
-    jit.make("GATE_ZP_INT4", zp_int4(MOE3GemmInputIndex::ZP_0) ? 1 : 0);
-    jit.make("UP_ZP_INT4", zp_int4(MOE3GemmInputIndex::ZP_1) ? 1 : 0);
-    jit.make("DOWN_ZP_INT4", zp_int4(MOE3GemmInputIndex::ZP_2) ? 1 : 0);
+    const auto zp_signed = [&](MOE3GemmInputIndex zp_idx) {
+        const auto idx = static_cast<size_t>(zp_idx);
+        if (idx >= params.input_layouts.size()) {
+            return false;
+        }
+        const auto& zp_layout = params.get_input_layout(idx);
+        if (!gemm_has_zp(desc->_config.has_zp, zp_layout)) {
+            return false;
+        }
+        return is_signed_quant_dt(zp_layout.data_type);
+    };
+    const auto zp_scalar = [&](MOE3GemmInputIndex zp_idx) {
+        const auto idx = static_cast<size_t>(zp_idx);
+        if (idx >= params.input_layouts.size()) {
+            return false;
+        }
+        const auto& zp_layout = params.get_input_layout(idx);
+        return gemm_has_zp(desc->_config.has_zp, zp_layout) && zp_layout.count() == 1;
+    };
+
+    const int gate_zp_int4 = zp_int4(MOE3GemmInputIndex::ZP_0) ? 1 : 0;
+    const int up_zp_int4 = gemm2 ? gate_zp_int4 : (zp_int4(MOE3GemmInputIndex::ZP_1) ? 1 : 0);
+    const int down_zp_int4 = zp_int4(MOE3GemmInputIndex::ZP_2) ? 1 : 0;
+    const int gate_zp_signed = zp_signed(MOE3GemmInputIndex::ZP_0) ? 1 : 0;
+    const int up_zp_signed = gemm2 ? gate_zp_signed : (zp_signed(MOE3GemmInputIndex::ZP_1) ? 1 : 0);
+    const int down_zp_signed = zp_signed(MOE3GemmInputIndex::ZP_2) ? 1 : 0;
+    const int gate_zp_scalar = zp_scalar(MOE3GemmInputIndex::ZP_0) ? 1 : 0;
+    const int up_zp_scalar = gemm2 ? gate_zp_scalar : (zp_scalar(MOE3GemmInputIndex::ZP_1) ? 1 : 0);
+    const int down_zp_scalar = zp_scalar(MOE3GemmInputIndex::ZP_2) ? 1 : 0;
+    jit.make("GATE_ZP_INT4", gate_zp_int4);
+    jit.make("UP_ZP_INT4", up_zp_int4);
+    jit.make("DOWN_ZP_INT4", down_zp_int4);
+    jit.make("GATE_ZP_SIGNED", gate_zp_signed);
+    jit.make("UP_ZP_SIGNED", up_zp_signed);
+    jit.make("DOWN_ZP_SIGNED", down_zp_signed);
+    jit.make("GATE_ZP_SCALAR", gate_zp_scalar);
+    jit.make("UP_ZP_SCALAR", up_zp_scalar);
+    jit.make("DOWN_ZP_SCALAR", down_zp_scalar);
+    if (gemm2) {
+        jit.make("IS_GEMM2_CLAMP", 1);
+        jit.make("GEMM2_GATE_IDX", desc->_config.gate_idx);
+        jit.make("GEMM2_CLAMP_MIN", -desc->_config.expert_alpha);
+        jit.make("GEMM2_CLAMP_MAX", desc->_config.expert_alpha);
+        jit.make("GEMM2_SWISH_BETA", desc->_config.expert_beta);
+        jit.make("GEMM2_UP_ADD_VAL", 1.0f);
+        if (desc->_config.scale_factor.has_value() && desc->_config.scale_factor.value() > 0.0f) {
+            jit.make("GEMM2_SCALE_FACTOR", desc->_config.scale_factor.value());
+        }
+    }
+
+    const bool has_sh = desc->_config.num_shared_expert > 0 &&
+                        params.input_layouts.size() > static_cast<size_t>(MOE3GemmInputIndex::SHARED_DOWN_ZP);
+    jit.make("SHARED_GATE_ZP_INT4", has_sh ? (zp_int4(MOE3GemmInputIndex::SHARED_GATE_ZP) ? 1 : 0) : gate_zp_int4);
+    jit.make("SHARED_UP_ZP_INT4", has_sh ? (zp_int4(MOE3GemmInputIndex::SHARED_UP_ZP) ? 1 : 0) : up_zp_int4);
+    jit.make("SHARED_DOWN_ZP_INT4", has_sh ? (zp_int4(MOE3GemmInputIndex::SHARED_DOWN_ZP) ? 1 : 0) : down_zp_int4);
+    jit.make("SHARED_GATE_ZP_SIGNED", has_sh ? (zp_signed(MOE3GemmInputIndex::SHARED_GATE_ZP) ? 1 : 0) : gate_zp_signed);
+    jit.make("SHARED_UP_ZP_SIGNED", has_sh ? (zp_signed(MOE3GemmInputIndex::SHARED_UP_ZP) ? 1 : 0) : up_zp_signed);
+    jit.make("SHARED_DOWN_ZP_SIGNED", has_sh ? (zp_signed(MOE3GemmInputIndex::SHARED_DOWN_ZP) ? 1 : 0) : down_zp_signed);
+    jit.make("SHARED_GATE_ZP_SCALAR", has_sh ? (zp_scalar(MOE3GemmInputIndex::SHARED_GATE_ZP) ? 1 : 0) : 0);
+    jit.make("SHARED_UP_ZP_SCALAR", has_sh ? (zp_scalar(MOE3GemmInputIndex::SHARED_UP_ZP) ? 1 : 0) : 0);
+    jit.make("SHARED_DOWN_ZP_SCALAR", has_sh ? (zp_scalar(MOE3GemmInputIndex::SHARED_DOWN_ZP) ? 1 : 0) : 0);
 }
 
 class MoE3GemmSwigluMLPGateUp : public KernelGenerator {
@@ -580,6 +997,11 @@ protected:
         auto jit = KernelGenerator::get_jit_constants(params);
         auto desc = params.typed_desc<moe_3gemm_fused_compressed>();
         add_common_consts(params, jit);
+        const bool fast_u4 = can_use_fast_simd32_gate_up_u4(params, params.get_device_info(), _disable_shared_experts);
+        const auto gu_tiling = get_gate_up_gemv_tiling(params, params.get_device_info(), _disable_shared_experts);
+        jit.make("N_BLOCK", gu_tiling.n_block);
+        jit.make("SUBGROUP_NUM", gu_tiling.sg_num);
+        jit.make("FAST_SIMD32_GATE_UP_U4", fast_u4 ? 1 : 0);
         jit.make("GATE_UP_ENABLE", 1);
         add_gate_activation_jit(jit, desc->_config.activation_type);
         if (!_disable_shared_experts && desc->_config.num_shared_expert > 0 &&
@@ -615,6 +1037,11 @@ protected:
         auto jit = KernelGenerator::get_jit_constants(params);
         auto desc = params.typed_desc<moe_3gemm_fused_compressed>();
         add_common_consts(params, jit, true);
+        const bool fast_u4 = can_use_fast_simd32_down_u4(params, params.get_device_info(), _disable_shared_experts);
+        const auto down_tiling = get_down_gemv_tiling(params, params.get_device_info(), _disable_shared_experts);
+        jit.make("N_BLOCK", down_tiling.n_block);
+        jit.make("SUBGROUP_NUM", down_tiling.sg_num);
+        jit.make("FAST_SIMD32_DOWN_U4", fast_u4 ? 1 : 0);
         jit.make("DOWN_ENABLE", 1);
         if (!_disable_shared_experts && desc->_config.num_shared_expert > 0 &&
             params.input_layouts.size() > static_cast<size_t>(MOE3GemmInputIndex::SHARED_GATE_WEIGHT)) {
@@ -649,6 +1076,9 @@ protected:
         auto jit = KernelGenerator::get_jit_constants(params);
         auto desc = params.typed_desc<moe_3gemm_fused_compressed>();
         add_common_consts(params, jit);
+        const size_t reduce_vec =
+            get_mlp_reduce_vec_size(params.get_device_info(), params.get_input_layout(0).data_type, desc->_config.hidden_size);
+        jit.make("REDUCE_VEC_SIZE", reduce_vec);
         jit.make("REDUCE_ENABLE", 1);
         if (!_disable_shared_experts && desc->_config.num_shared_expert > 0 &&
             params.input_layouts.size() > static_cast<size_t>(MOE3GemmInputIndex::SHARED_GATE_WEIGHT)) {
@@ -889,8 +1319,22 @@ public:
     }
 
     void prepare_weight_pointers(typed_primitive_inst<moe_3gemm_fused_compressed>& instance, scratch_buffers& scratch) {
+        const auto cur_moe = instance.get_typed_desc<moe_3gemm_fused_compressed>();
         if (_weight_provider->is_offloaded()) {
             set_otd_weight_pointers(instance, scratch);
+        } else if (is_gemm2_clamp(*cur_moe)) {
+            scratch.moe_fusion_wei_addr.weight[0] = instance.input_memory_ptr(static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_0));
+            scratch.moe_fusion_wei_addr.scale[0] = instance.input_memory_ptr(static_cast<size_t>(MOE3GemmInputIndex::SCALE_0));
+            scratch.moe_fusion_wei_addr.zp[0] = instance.input_memory_ptr(static_cast<size_t>(MOE3GemmInputIndex::ZP_0));
+            scratch.moe_fusion_wei_addr.bias[0] = instance.input_memory_ptr(static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_1));
+            scratch.moe_fusion_wei_addr.weight[1] = nullptr;
+            scratch.moe_fusion_wei_addr.scale[1] = nullptr;
+            scratch.moe_fusion_wei_addr.zp[1] = nullptr;
+            scratch.moe_fusion_wei_addr.bias[1] = nullptr;
+            scratch.moe_fusion_wei_addr.weight[2] = instance.input_memory_ptr(static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_2));
+            scratch.moe_fusion_wei_addr.scale[2] = instance.input_memory_ptr(static_cast<size_t>(MOE3GemmInputIndex::SCALE_2));
+            scratch.moe_fusion_wei_addr.zp[2] = instance.input_memory_ptr(static_cast<size_t>(MOE3GemmInputIndex::ZP_2));
+            scratch.moe_fusion_wei_addr.bias[2] = instance.input_memory_ptr(static_cast<size_t>(MOE3GemmInputIndex::SCALE_1));
         } else {
             scratch.moe_fusion_wei_addr.weight[0] = instance.input_memory_ptr(static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_0));
             scratch.moe_fusion_wei_addr.scale[0] = instance.input_memory_ptr(static_cast<size_t>(MOE3GemmInputIndex::SCALE_0));
@@ -1037,6 +1481,18 @@ public:
         return _weight_provider->is_offloaded() ? static_cast<int>(resident_slot_count()) : num_total_experts;
     }
 
+    // Per-instance CPU routing scratch & usm_host DMA staging (omitted in clone() so each stream owns its own state).
+    std::vector<int32_t> _cpu_topk_ids;
+    std::vector<uint32_t> _cpu_otd_raw_topk;
+    std::vector<int32_t> _cpu_counts;
+    std::vector<int32_t> _cpu_write_pos;
+    std::vector<int32_t> _cpu_tok_per_exp;
+    std::vector<int32_t> _cpu_grouped_offsets;
+    std::vector<int32_t> _cpu_row_lut;
+    memory::ptr _staging_row_lut;
+    memory::ptr _staging_tok_per_exp;
+    memory::ptr _staging_grouped_offsets;
+
     bool build_grouped_mask_otd(cldnn::stream& stream,
                                 typed_primitive_inst<moe_3gemm_fused_compressed>& instance,
                                 scratch_buffers& scratch,
@@ -1044,25 +1500,24 @@ public:
                                 size_t token_num,
                                 int max_topk,
                                 int num_grouped_experts,
-                                std::vector<int32_t>& tokens_per_expert_cpu,
-                                std::vector<int32_t>& tokens_lens_per_expert_cpu,
-                                std::vector<int32_t>& grouped_offsets_cpu,
-                                std::vector<int32_t>& row_lut_cpu,
+                                int32_t* tokens_per_expert_out,
+                                int32_t* grouped_offsets_out,
+                                int32_t* row_lut_out,
                                 int& num_actually_used_experts,
-                                const std::vector<cldnn::event::ptr>& events) {
+                                int& max_tokens_per_expert) {
         if (!_weight_provider->is_offloaded()) {
             return false;
         }
 
         stream.finish();  // ensure routing kernel has written topk_ids
 
-        size_t topk_count = token_num * max_topk;
-        std::vector<uint32_t> raw_topk_ids(topk_count);
-        batch_mem_ptr->copy_to(stream, raw_topk_ids.data(), 0, 0, topk_count * sizeof(uint32_t), true);
+        const size_t topk_count = token_num * static_cast<size_t>(max_topk);
+        _cpu_otd_raw_topk.resize(topk_count);
+        batch_mem_ptr->copy_to(stream, _cpu_otd_raw_topk.data(), 0, 0, topk_count * sizeof(uint32_t), true);
 
         // Use lease API for capacity-safe simultaneous acquisition.
         // If unique experts exceed resident capacity, returns nullopt → caller falls back.
-        auto lease = _weight_provider->try_acquire_simultaneous(raw_topk_ids, get_routed_inputs(instance), get_slot_views(instance), stream);
+        auto lease = _weight_provider->try_acquire_simultaneous(_cpu_otd_raw_topk, get_routed_inputs(instance), get_slot_views(instance), stream);
         if (!lease) {
             GPU_DEBUG_TRACE_DETAIL << "exec_grouped_gemm_cpu_mask_gen OTD: unique experts exceed resident_slots=" << resident_slot_count()
                                    << ", falling back to per-expert onednn loop" << std::endl;
@@ -1072,39 +1527,35 @@ public:
             return false;  // Caller checks is_offloaded() to distinguish from non-OTD
         }
 
-        // Remap using lease slots
-        std::vector<uint32_t> remapped(topk_count);
+        _cpu_counts.assign(num_grouped_experts, 0);
+        _cpu_write_pos.resize(num_grouped_experts);
         for (size_t i = 0; i < topk_count; i++) {
-            remapped[i] = static_cast<uint32_t>((*lease)[i]);
+            const int32_t slot = static_cast<int32_t>((*lease)[i]);
+            _cpu_counts[slot]++;
         }
 
-        // Build per-slot token lists sorted by LRU slot index.
-        // slot_topk keeps the flat (token, k) index so row_lut can be filled below.
-        std::vector<std::vector<int32_t>> slot_tokens(num_grouped_experts);
-        std::vector<std::vector<int32_t>> slot_topk(num_grouped_experts);
-        for (size_t i = 0; i < topk_count; i++) {
-            int32_t slot = static_cast<int32_t>(remapped[i]);
-            int32_t token_idx = static_cast<int32_t>(i / max_topk);
-            slot_tokens[slot].push_back(token_idx);
-            slot_topk[slot].push_back(static_cast<int32_t>(i));
-        }
-
-        // Build grouped_offsets and tokens_per_expert sorted by slot
-        int tokens_iter = 0;
-        int experts_iter = 0;
         int32_t running_offset = 0;
+        num_actually_used_experts = 0;
+        max_tokens_per_expert = 0;
         for (int s = 0; s < num_grouped_experts; s++) {
-            auto n = static_cast<int32_t>(slot_tokens[s].size());
+            const int32_t n = _cpu_counts[s];
+            _cpu_write_pos[s] = running_offset;
             running_offset += n;
-            grouped_offsets_cpu[s] = running_offset;
+            grouped_offsets_out[s] = running_offset;
             if (n > 0) {
-                tokens_lens_per_expert_cpu[experts_iter] = n;
-                ++experts_iter;
                 ++num_actually_used_experts;
-                for (size_t j = 0; j < slot_tokens[s].size(); j++) {
-                    row_lut_cpu[slot_topk[s][j]] = tokens_iter;
-                    tokens_per_expert_cpu[tokens_iter++] = slot_tokens[s][j];
+                if (n > max_tokens_per_expert) {
+                    max_tokens_per_expert = n;
                 }
+            }
+        }
+
+        for (size_t i = 0; i < topk_count; i++) {
+            const int32_t slot = static_cast<int32_t>((*lease)[i]);
+            const int32_t pos = _cpu_write_pos[slot]++;
+            row_lut_out[i] = pos;
+            if (tokens_per_expert_out != nullptr) {
+                tokens_per_expert_out[pos] = static_cast<int32_t>(i / static_cast<size_t>(max_topk));
             }
         }
 
@@ -1163,6 +1614,8 @@ public:
     size_t dyn_quan_threshold = 0;
     // Output columns per subgroup of the u3 batched GEMV, per MoE3GemmInt3Gemv::Projection
     std::array<size_t, 2> int3_gemv_nbs{};
+    GemvStageTiling _gu_tiling{};
+    GemvStageTiling _down_tiling{};
     // Activation group size per MoE3GemmDynQuan::Projection, which depends on the compile-time config; set when an
     // impl runs on dynamically quantized activations
     std::array<size_t, 2> dyn_quan_group_sizes{};
@@ -1268,8 +1721,9 @@ public:
 
     static MoeGemmImpl select_prefill_impl(const RuntimeParams& params, data_types weight_dt) {
         const auto& config = params.get_program().get_config();
-        // No GEMV-based prefill for this weight type (u3): prefill goes through the grouped GEMM path
-        if (!is_batched_gemv_supported(weight_dt) || config.get_moe_use_grouped_gemm_prefill()) {
+        const auto desc = params.typed_desc<moe_3gemm_fused_compressed>();
+        // GEMM2_BIAS_SWIGLU_CLAMP and weight types without a GEMV-based prefill (u3) go through the grouped GEMM path
+        if (is_gemm2_clamp(*desc) || !is_batched_gemv_supported(weight_dt) || config.get_moe_use_grouped_gemm_prefill()) {
             return select_grouped_gemm_impl(params);
         }
         return MoeGemmImpl::per_expert_onednn;
@@ -1305,6 +1759,10 @@ public:
         GPU_DEBUG_TRACE_DETAIL << "[DEBUG] moe_3gemm_swiglu_opt_impl(): prefill_impl=" << static_cast<int>(prefill_impl)
                                << ", decode_impl=" << static_cast<int>(decode_impl) << std::endl;
 
+        if (decode_impl == MoeGemmImpl::batched_gemv) {
+            _gu_tiling = get_gate_up_gemv_tiling(params);
+            _down_tiling = get_down_gemv_tiling(params);
+        }
         if (decode_impl == MoeGemmImpl::int3_batched_gemv) {
             for (auto proj : {MoE3GemmInt3Gemv::Projection::GATE_UP, MoE3GemmInt3Gemv::Projection::DOWN}) {
                 int3_gemv_nbs[static_cast<size_t>(proj)] = MoE3GemmInt3Gemv::get_nb(params, proj);
@@ -1623,6 +2081,8 @@ public:
         for (size_t nb : int3_gemv_nbs) {
             ob << nb;
         }
+        ob << _gu_tiling.n_block << _gu_tiling.sg_num;
+        ob << _down_tiling.n_block << _down_tiling.sg_num;
         ob << batched_gemv_threshold;
         ob << onednn_dyn_quan << dyn_quan_threshold;
         for (size_t group_size : dyn_quan_group_sizes) {
@@ -1640,6 +2100,8 @@ public:
         for (size_t& nb : int3_gemv_nbs) {
             ib >> nb;
         }
+        ib >> _gu_tiling.n_block >> _gu_tiling.sg_num;
+        ib >> _down_tiling.n_block >> _down_tiling.sg_num;
         ib >> batched_gemv_threshold;
         ib >> onednn_dyn_quan >> dyn_quan_threshold;
         for (size_t& group_size : dyn_quan_group_sizes) {
@@ -1670,6 +2132,8 @@ public:
         cur_moe->prefill_impl = prefill_impl;
         cur_moe->decode_impl = decode_impl;
         cur_moe->int3_gemv_nbs = int3_gemv_nbs;
+        cur_moe->_gu_tiling = _gu_tiling;
+        cur_moe->_down_tiling = _down_tiling;
         cur_moe->batched_gemv_threshold = batched_gemv_threshold;
         cur_moe->onednn_dyn_quan = onednn_dyn_quan;
         cur_moe->dyn_quan_threshold = dyn_quan_threshold;
@@ -1692,10 +2156,15 @@ public:
         std::vector<BufferDescriptor> internal_buffers;
         // Prefill allocates max_topk * token_num rows for the gathered input and the GEMM outputs
         auto max_batch = has_shared_expert ? (max_topk + 1) * token_num : max_topk * token_num;
-        layout layout_gateup_out(ov::Shape{max_batch, static_cast<size_t>(config.inter_size)}, data_type, cldnn::format::bfyx);
+        const size_t up_buf_cols =
+            (is_gemm2_clamp(*cur_moe) && (select_impl(token_num) != MoeGemmImpl::batched_gemv || needs_gather_scratch(token_num)))
+                ? static_cast<size_t>(2 * config.inter_size)
+                : static_cast<size_t>(config.inter_size);
+        layout layout_up_out(ov::Shape{max_batch, up_buf_cols}, data_type, cldnn::format::bfyx);
+        layout layout_gate_out(ov::Shape{max_batch, static_cast<size_t>(config.inter_size)}, data_type, cldnn::format::bfyx);
         layout layout_down_out(ov::Shape{max_batch, static_cast<size_t>(config.hidden_size)}, data_type, cldnn::format::bfyx);
-        internal_buffers.emplace_back(layout_gateup_out, false);  // 0: up output (GPU-only)
-        internal_buffers.emplace_back(layout_down_out, false);    // 1: down output (GPU-only)
+        internal_buffers.emplace_back(layout_up_out, false);    // 0: up output (GPU-only; [max_batch, 2*inter] for GEMM2 grouped prefill)
+        internal_buffers.emplace_back(layout_down_out, false);  // 1: down output (GPU-only)
         // onednn: scratch.x, scratch.routing_weights = gather(x, ...)
         //         scratch.up = up(scratch.x)
         //         scratch.gate = gate(scratch.x) * scratch.up
@@ -1710,8 +2179,8 @@ public:
         }
         internal_buffers.emplace_back(layout(ov::Shape{max_batch, gate_up_input_size}, data_type, cldnn::format::bfyx), false);
         layout routing_layout(ov::Shape{max_batch}, data_type, cldnn::format::bfyx);
-        internal_buffers.emplace_back(routing_layout, false);     // 3: routing_weights
-        internal_buffers.emplace_back(layout_gateup_out, false);  // 4: gate output, scratch.gate has same layout with up (GPU-only)
+        internal_buffers.emplace_back(routing_layout, false);   // 3: routing_weights
+        internal_buffers.emplace_back(layout_gate_out, false);  // 4: gate output, scratch.gate (GPU-only)
 
         // expert masks for gpu
         layout index_layout(ov::Shape{expert_num, token_num}, ov::element::i32, cldnn::format::bfyx);
@@ -1955,6 +2424,8 @@ public:
                                         scratch_buffers& scratch,
                                         size_t token_num) {
         auto& cur_net = instance.get_network();
+        const auto gu_tiling = _gu_tiling;
+        const auto down_tiling = _down_tiling;
         auto& stream = cur_net.get_stream();
         auto cur_moe = instance.get_typed_desc<moe_3gemm_fused_compressed>();
         int max_topk = static_cast<int>(cur_moe->_config.top_k);
@@ -2015,39 +2486,68 @@ public:
                                << std::endl;
 
         {
-            // scratch.up = up(x) * silu(gate(x)) for all (token, expert) pairs
-            std::vector<memory::ptr> args_gate_up =
-                {batch_mem_ptr, mlp_gate_wei_mem, mlp_gate_scale_mem, mlp_gate_zp_mem, mlp_up_wei_mem, mlp_up_scale_mem, mlp_up_zp_mem};
-            if (_has_shared_expert) {
-                args_gate_up.insert(args_gate_up.end(), extra_args_gate_up.begin(), extra_args_gate_up.end());
+            const bool gemm2 = is_gemm2_clamp(*cur_moe);
+            std::vector<memory::ptr> args_gate_up;
+            if (gemm2) {
+                args_gate_up = {batch_mem_ptr,
+                                mlp_gate_wei_mem,
+                                mlp_gate_scale_mem,
+                                mlp_gate_zp_mem,
+                                scratch.moe_fusion_wei_addr.bias[0],
+                                hidden_states_mem_ptr};
+            } else {
+                // scratch.up = up(x) * silu(gate(x)) for all (token, expert) pairs
+                args_gate_up = {batch_mem_ptr, mlp_gate_wei_mem, mlp_gate_scale_mem, mlp_gate_zp_mem, mlp_up_wei_mem, mlp_up_scale_mem, mlp_up_zp_mem};
+                if (_has_shared_expert) {
+                    args_gate_up.insert(args_gate_up.end(), extra_args_gate_up.begin(), extra_args_gate_up.end());
+                }
+                args_gate_up.push_back(hidden_states_mem_ptr);
             }
-            args_gate_up.push_back(hidden_states_mem_ptr);
 
+            const size_t num_gu_wgs = static_cast<size_t>(_intermediate_size) / (gu_tiling.sg_num * gu_tiling.n_block);
+            const std::vector<size_t> gws_gu =
+                gemm2 ? std::vector<size_t>{num_gu_wgs, subgroup_size, (token_num * compute_experts) * gu_tiling.sg_num}
+                      : std::vector<size_t>{token_num * compute_experts, subgroup_size, static_cast<size_t>(_intermediate_size) / gu_tiling.n_block};
             auto ret_event = execute_stage(events,
                                            instance,
                                            *stage_gate_up,
                                            args_gate_up,
                                            {scratch.up},
-                                           {token_num * compute_experts, subgroup_size, static_cast<size_t>(_intermediate_size / N_BLOCK)},
-                                           {1, subgroup_size, SUBGROUP_NUM});
+                                           gws_gu,
+                                           {1, subgroup_size, gu_tiling.sg_num});
 
             // scratch.y = down(scratch.up) * routing_weight for all (token, expert) pairs
-            std::vector<memory::ptr> args_down = {batch_mem_ptr, mlp_down_wei_mem, mlp_down_scale_mem, mlp_down_zp_mem};
-            if (_has_shared_expert) {
-                args_down.insert(args_down.end(), extra_args_down.begin(), extra_args_down.end());
+            std::vector<memory::ptr> args_down;
+            if (gemm2) {
+                args_down = {batch_mem_ptr,
+                             mlp_down_wei_mem,
+                             mlp_down_scale_mem,
+                             mlp_down_zp_mem,
+                             scratch.moe_fusion_wei_addr.bias[2],
+                             scratch.up,
+                             routing_mem_ptr};
+            } else {
+                args_down = {batch_mem_ptr, mlp_down_wei_mem, mlp_down_scale_mem, mlp_down_zp_mem};
+                if (_has_shared_expert) {
+                    args_down.insert(args_down.end(), extra_args_down.begin(), extra_args_down.end());
+                }
+                args_down.push_back(scratch.up);
+                args_down.push_back(routing_mem_ptr);  // compact topk_weights [token_num * MAX_TOPK]
+                if (_has_shared_expert) {
+                    args_down.push_back(scratch.routing_weights);  // shared_gate_in [token_num]
+                }
             }
-            args_down.push_back(scratch.up);
-            args_down.push_back(routing_mem_ptr);  // compact topk_weights [token_num * MAX_TOPK]
-            if (_has_shared_expert) {
-                args_down.push_back(scratch.routing_weights);  // shared_gate_in [token_num]
-            }
+            const size_t num_dn_wgs = static_cast<size_t>(_hidden_size) / (down_tiling.sg_num * down_tiling.n_block);
+            const std::vector<size_t> gws_dn =
+                gemm2 ? std::vector<size_t>{num_dn_wgs, subgroup_size, (token_num * compute_experts) * down_tiling.sg_num}
+                      : std::vector<size_t>{token_num * compute_experts, subgroup_size, static_cast<size_t>(_hidden_size) / down_tiling.n_block};
             ret_event = execute_stage({ret_event},
                                       instance,
                                       *stage_down,
                                       args_down,
                                       {scratch.y},
-                                      {token_num * compute_experts, subgroup_size, static_cast<size_t>(_hidden_size / N_BLOCK)},
-                                      {1, subgroup_size, SUBGROUP_NUM});
+                                      gws_dn,
+                                      {1, subgroup_size, down_tiling.sg_num});
 
             ret = exec_batched_gemv_reduce(ret_event, instance, scratch, token_num);
         }
@@ -2104,21 +2604,25 @@ public:
                                                typed_primitive_inst<moe_3gemm_fused_compressed>& instance,
                                                scratch_buffers& scratch,
                                                size_t token_num) const {
-        const auto& info = instance.get_impl_params()->get_device_info();
-        const size_t subgroup_size = get_gemv_subgroup_size(*instance.get_impl_params());
-        // The local size must divide hidden_size: drivers may reject non-uniform work-groups (-54).
+        const auto& impl_params = *instance.get_impl_params();
+        const auto& info = impl_params.get_device_info();
+        const size_t subgroup_size = get_gemv_subgroup_size(info);
         const size_t hidden_size = static_cast<size_t>(_hidden_size);
-        size_t reduce_lws = std::min(static_cast<size_t>(info.max_work_group_size), size_t{1024}) / subgroup_size * subgroup_size;
-        while (reduce_lws > 0 && hidden_size % reduce_lws != 0) {
+        const size_t vec_size = get_mlp_reduce_vec_size(info, impl_params.get_input_layout(0).data_type, hidden_size);
+        const size_t work_items = hidden_size / vec_size;
+        const size_t max_lws = (info.arch >= gpu_arch::xe3p) ? size_t{128} : size_t{1024};
+        // The local size must divide work_items: drivers may reject non-uniform work-groups (-54).
+        size_t reduce_lws = std::min({static_cast<size_t>(info.max_work_group_size), max_lws, work_items}) / subgroup_size * subgroup_size;
+        while (reduce_lws > 0 && work_items % reduce_lws != 0) {
             reduce_lws -= subgroup_size;
         }
-        OPENVINO_ASSERT(reduce_lws > 0, "MoE mlp_reduce: hidden_size=", hidden_size, " is not a multiple of SUBGROUP_SIZE=", subgroup_size);
+        OPENVINO_ASSERT(reduce_lws > 0, "MoE mlp_reduce: work_items=", work_items, " is not a multiple of SUBGROUP_SIZE=", subgroup_size);
         return execute_stage({dep},
                              instance,
                              *mlp_reduce,
                              {scratch.y},
                              {instance.output_memory_ptr(0)},
-                             {token_num, hidden_size},
+                             {token_num, work_items},
                              {1, reduce_lws},
                              instance.needs_completion_event());
     }
@@ -2214,8 +2718,7 @@ public:
     struct PairHash {
         template <class T1, class T2>
         size_t operator()(const std::pair<T1, T2>& p) const {
-            // Combine hash values of the pair elements
-            return std::hash<T1>()(p.first) ^ std::hash<T2>()(p.second);
+            return std::hash<T1>()(p.first) ^ (std::hash<T2>()(p.second) << 1);
         }
     };
 
@@ -2250,7 +2753,7 @@ public:
         // pointer type) per execute, so they are reused while all the buffer addresses they wrap stay the same:
         // src, dst, grouped offsets, weights, scales, zero points, binary post-op src, src scales.
         struct exec_args {
-            std::array<const void*, 8> key{};
+            std::array<const void*, 9> key{};
             std::unordered_map<int, dnnl::memory> args;
         };
         std::array<exec_args, 3> args;  // gate, up, down
@@ -2356,11 +2859,7 @@ public:
         return kernel;
     }
 
-    // Build (and cache) three grouped dnnl::matmul primitives for gate/up/down.
-    // One cache per src precision, keyed by total_tokens only — the per-request max_tokens_per_expert
-    // dispatch hint is passed as a runtime argument (DNNL_ARG_HINT_MAX_GROUP_SIZE)
-    // at execute() time, so no recompilation is needed when it changes.
-    // dyn_quan: the src is int8 with per-group scales (MoE3GemmDynQuan).
+    // Build (and cache) grouped oneDNN matmul primitives for gate/up/down.
     grouped_onednn_kernel& get_grouped_kernel(int total_tokens, bool dyn_quan, typed_primitive_inst<moe_3gemm_fused_compressed>& instance) {
         auto& cache = dyn_quan ? _grouped_kernels_dyn_quan : _grouped_kernels;
         if (cache.has(total_tokens)) {
@@ -2371,12 +2870,12 @@ public:
         const auto& config = cur_moe->_config;
         auto& engine = instance.get_network().get_engine();
         auto& onednn_engine = engine.get_onednn_engine();
-
+        const bool gemm2 = is_gemm2_clamp(*cur_moe);
         // In OTD mode, weight buffer holds only resident_slot_count() slots, not full num_expert.
         int num_experts = get_num_grouped_experts(static_cast<int>(config.num_expert));
         auto a_dt = convert_data_type(instance.input_memory_ptr(static_cast<size_t>(MOE3GemmInputIndex::HIDDEN_STATES))->get_layout().data_type);
         auto gw_dt = convert_data_type(instance.input_memory_ptr(static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_0))->get_layout().data_type);
-        auto uw_dt = convert_data_type(instance.input_memory_ptr(static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_1))->get_layout().data_type);
+        auto uw_dt = gemm2 ? gw_dt : convert_data_type(instance.input_memory_ptr(static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_1))->get_layout().data_type);
         auto dw_dt = convert_data_type(instance.input_memory_ptr(static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_2))->get_layout().data_type);
 
         // Zero point presence and dtype are per GEMM: the dtype may differ from the weight dtype (u3 weights have u8 zp), and in
@@ -2385,6 +2884,9 @@ public:
         std::array<bool, 3> has_zp{};
         std::array<dnnl::memory::data_type, 3> zp_dts{dnnl::memory::data_type::undef, dnnl::memory::data_type::undef, dnnl::memory::data_type::undef};
         for (size_t i = 0; i < zp_inputs.size(); i++) {
+            if (gemm2 && i == 1) {
+                continue;
+            }
             const auto& zp_mem = instance.input_memory_ptr(static_cast<size_t>(zp_inputs[i]));
             has_zp[i] = gemm_has_zp(config.has_zp, zp_mem->get_layout());
             if (!has_zp[i]) {
@@ -2404,7 +2906,7 @@ public:
 
         // Helper: create one grouped matmul prim-desc [total_tokens, K]*W[E,K,N]->[total_tokens,N]
         // Weights layout in memory is [E, N, K] (stored transposed), expressed as acb over dims {E,K,N}.
-        auto make_pd = [&](int K, int N, int group_size, dnnl::memory::data_type w_dt, size_t gemm_idx, const dnnl::post_ops& post_ops) {
+        auto make_pd = [&](int K, int N, int group_size, dnnl::memory::data_type w_dt, size_t gemm_idx, const dnnl::post_ops& post_ops, bool with_bias = false) {
             dnnl::primitive_attr attr;
             attr.set_post_ops(post_ops);
             auto src_dt = a_dt;
@@ -2442,6 +2944,10 @@ public:
             auto dst_md = dnnl::memory::desc::grouped(dnnl::memory::dims{total_tokens, N}, a_dt, 0, num_experts, dnnl::memory::data_type::s32);
             // Weight: logical [E, K, N], physical layout acb -> stored as [E, N, K]
             auto w_md = dnnl::memory::desc(dnnl::memory::dims{num_experts, K, N}, w_dt, dnnl::memory::format_tag::acb);
+            if (with_bias) {
+                auto bias_md = dnnl::memory::desc(dnnl::memory::dims{num_experts, N}, a_dt, dnnl::memory::format_tag::ab);
+                return dnnl::matmul::primitive_desc(onednn_engine, src_md, w_md, bias_md, dst_md, attr);
+            }
 
             return dnnl::matmul::primitive_desc(onednn_engine, src_md, w_md, dst_md, attr);
         };
@@ -2467,40 +2973,57 @@ public:
             }
         }
 
-        // Gate GEMM with fused eltwise(swish/gelu) + binary_mul(up_output) post-ops.
-        // This eliminates the separate grouped_gemm_prefill_swiglu OCL kernel.
-        // Execution order: up GEMM first, then gate GEMM with post-ops consuming up output.
-        {
-            // Post-ops: eltwise(activation) + binary_mul(up_output as grouped tensor)
-            dnnl::post_ops gate_po;
-            auto activation_algo = moe_activation_to_dnnl_algo(_activation_type);
-            gate_po.append_eltwise(activation_algo, 1.0F, 0.0F);
-            // binary_mul with grouped descriptor matching dst layout
-            auto bin_md = dnnl::memory::desc::grouped(dnnl::memory::dims{total_tokens, N_gu}, a_dt, 0, num_experts, dnnl::memory::data_type::s32);
-            gate_po.append_binary(dnnl::algorithm::binary_mul, bin_md);
+        if (gemm2) {
+            const int N_gu2 = 2 * _intermediate_size;
+            gk->up_pd = make_pd(K_gu, N_gu2, _gate_up_group_size, gw_dt, 0, dnnl::post_ops(), true);
+            gk->up_prim = dnnl::matmul(gk->up_pd);
+            gk->up_scale_md = make_quant_md(num_experts, K_gu, _gate_up_group_size, N_gu2, dnnl::memory::data_type::f16);
+            if (has_zp[0]) {
+                gk->up_zp_md = make_quant_md(num_experts, K_gu, _gate_up_group_size, N_gu2, zp_dts[0]);
+            }
 
-            gk->gate_pd = make_pd(K_gu, N_gu, _gate_up_group_size, gw_dt, 0, gate_po);
-            gk->gate_prim = dnnl::matmul(gk->gate_pd);
-            gk->gate_has_post_ops = true;
-            gk->gate_bin_po_idx = 1;  // eltwise is index 0, binary is index 1
-        }
-        gk->gate_scale_md = make_quant_md(num_experts, K_gu, _gate_up_group_size, N_gu, dnnl::memory::data_type::f16);
-        if (has_zp[0]) {
-            gk->gate_zp_md = make_quant_md(num_experts, K_gu, _gate_up_group_size, N_gu, zp_dts[0]);
-        }
+            gk->down_pd = make_pd(K_d, N_d, _down_group_size, dw_dt, 2, dnnl::post_ops(), true);
+            gk->down_prim = dnnl::matmul(gk->down_pd);
+            gk->down_scale_md = make_quant_md(num_experts, K_d, _down_group_size, N_d, dnnl::memory::data_type::f16);
+            if (has_zp[2]) {
+                gk->down_zp_md = make_quant_md(num_experts, K_d, _down_group_size, N_d, zp_dts[2]);
+            }
+        } else {
+            // Gate GEMM with fused eltwise(swish/gelu) + binary_mul(up_output) post-ops.
+            // This eliminates the separate grouped_gemm_prefill_swiglu OCL kernel.
+            // Execution order: up GEMM first, then gate GEMM with post-ops consuming up output.
+            {
+                // Post-ops: eltwise(activation) + binary_mul(up_output as grouped tensor)
+                dnnl::post_ops gate_po;
+                auto activation_algo = moe_activation_to_dnnl_algo(_activation_type);
+                gate_po.append_eltwise(activation_algo, 1.0F, 0.0F);
+                // binary_mul with grouped descriptor matching dst layout
+                auto bin_md = dnnl::memory::desc::grouped(dnnl::memory::dims{total_tokens, N_gu}, a_dt, 0, num_experts, dnnl::memory::data_type::s32);
+                gate_po.append_binary(dnnl::algorithm::binary_mul, bin_md);
 
-        gk->up_pd = make_pd(K_gu, N_gu, _gate_up_group_size, uw_dt, 1, dnnl::post_ops());
-        gk->up_prim = dnnl::matmul(gk->up_pd);
-        gk->up_scale_md = gk->gate_scale_md;
-        if (has_zp[1]) {
-            gk->up_zp_md = make_quant_md(num_experts, K_gu, _gate_up_group_size, N_gu, zp_dts[1]);
-        }
+                gk->gate_pd = make_pd(K_gu, N_gu, _gate_up_group_size, gw_dt, 0, gate_po);
+                gk->gate_prim = dnnl::matmul(gk->gate_pd);
+                gk->gate_has_post_ops = true;
+                gk->gate_bin_po_idx = 1;  // eltwise is index 0, binary is index 1
+            }
+            gk->gate_scale_md = make_quant_md(num_experts, K_gu, _gate_up_group_size, N_gu, dnnl::memory::data_type::f16);
+            if (has_zp[0]) {
+                gk->gate_zp_md = make_quant_md(num_experts, K_gu, _gate_up_group_size, N_gu, zp_dts[0]);
+            }
 
-        gk->down_pd = make_pd(K_d, N_d, _down_group_size, dw_dt, 2, dnnl::post_ops());
-        gk->down_prim = dnnl::matmul(gk->down_pd);
-        gk->down_scale_md = make_quant_md(num_experts, K_d, _down_group_size, N_d, dnnl::memory::data_type::f16);
-        if (has_zp[2]) {
-            gk->down_zp_md = make_quant_md(num_experts, K_d, _down_group_size, N_d, zp_dts[2]);
+            gk->up_pd = make_pd(K_gu, N_gu, _gate_up_group_size, uw_dt, 1, dnnl::post_ops());
+            gk->up_prim = dnnl::matmul(gk->up_pd);
+            gk->up_scale_md = gk->gate_scale_md;
+            if (has_zp[1]) {
+                gk->up_zp_md = make_quant_md(num_experts, K_gu, _gate_up_group_size, N_gu, zp_dts[1]);
+            }
+
+            gk->down_pd = make_pd(K_d, N_d, _down_group_size, dw_dt, 2, dnnl::post_ops());
+            gk->down_prim = dnnl::matmul(gk->down_pd);
+            gk->down_scale_md = make_quant_md(num_experts, K_d, _down_group_size, N_d, dnnl::memory::data_type::f16);
+            if (has_zp[2]) {
+                gk->down_zp_md = make_quant_md(num_experts, K_d, _down_group_size, N_d, zp_dts[2]);
+            }
         }
         gk->hint_mem = dnnl::memory(dnnl::memory::desc::host_scalar(dnnl::memory::data_type::s32), int32_t{0});
 
@@ -2673,29 +3196,43 @@ public:
                         static_cast<int>(prefill_impl));
 
         int num_total_experts = static_cast<int>(config.num_expert);
+        int num_grouped_experts = get_num_grouped_experts(num_total_experts);
         int max_topk = static_cast<int>(config.top_k);
         int num_actually_used_experts = 0;
 
-        // In OTD mode, the grouped descriptor dimension is resident_slot_count() (LRU slots)
-        // rather than the full num_total_experts.
-        int num_grouped_experts = get_num_grouped_experts(num_total_experts);
-
         // ----------------------------------------------------------------
-        // Step 1: CPU mask generation (topk_id already flushed by caller)
+        // Step 1: Build expert mask on CPU (2-pass flat counting sort + pinned usm_host async DMA)
         // ----------------------------------------------------------------
         cldnn::event::ptr ret_event = events.empty() ? nullptr : events[0];
-        // Flat list of source token indices per expert – input for prefill_gather
-        std::vector<int32_t> tokens_per_expert_cpu(token_num * max_topk, -1);
-        // Per-activated-expert token counts, reduced to the OneDNN max-group-size dispatch hint
-        std::vector<int32_t> tokens_lens_per_expert_cpu(num_grouped_experts, 0);
-        // int32_t cumulative end-offsets per expert/slot for OneDNN grouped GEMM
-        // offsets[e] = sum(n_0..n_e) = exclusive end of expert/slot e in the flat buffer.
-        // This is the s32 format expected by dnnl::memory::desc::grouped().
-        std::vector<int32_t> grouped_offsets_cpu(num_grouped_experts, 0);
-        // Inverse of tokens_per_expert: row_lut[token * max_topk + k] is the gathered row that
-        // holds that expert output, or -1 when the pair is unused. Filled by the mask loops below.
-        std::vector<int32_t> row_lut_cpu(token_num * max_topk, -1);
+        auto& engine = instance.get_network().get_engine();
+        const auto& impl_params = *instance.get_impl_params();
+        const bool dyn_quan = uses_dyn_quan(impl, token_num);
+        const bool skip_tok_per_exp = use_multicast_row_lut_gather(impl_params, static_cast<size_t>(_hidden_size)) && !dyn_quan;
+        const int total_gathered_tokens = static_cast<int>(token_num) * max_topk;
+        const size_t lut_bytes = static_cast<size_t>(total_gathered_tokens) * sizeof(int32_t);
+        const size_t offsets_bytes = static_cast<size_t>(num_grouped_experts) * sizeof(int32_t);
 
+        const bool use_pinned_staging = engine.use_unified_shared_memory();
+        auto ensure_staging = [&](memory::ptr& buf, size_t bytes, std::vector<int32_t>& fallback_vec) -> int32_t* {
+            if (use_pinned_staging) {
+                if (!buf || buf->size() < bytes) {
+                    auto l = cldnn::layout({1, 1, 1, static_cast<ov::Dimension::value_type>(bytes)}, ov::element::i8, cldnn::format::bfyx);
+                    buf = engine.allocate_memory(l, allocation_type::usm_host, false);
+                }
+                if (buf && buf->get_allocation_type() == allocation_type::usm_host && buf->buffer_ptr() != nullptr) {
+                    return static_cast<int32_t*>(buf->buffer_ptr());
+                }
+            }
+            fallback_vec.resize(bytes / sizeof(int32_t));
+            return fallback_vec.data();
+        };
+
+        int32_t* row_lut_ptr = ensure_staging(_staging_row_lut, lut_bytes, _cpu_row_lut);
+        int32_t* grouped_offsets_ptr = ensure_staging(_staging_grouped_offsets, offsets_bytes, _cpu_grouped_offsets);
+        int32_t* tok_per_exp_ptr =
+            skip_tok_per_exp ? nullptr : ensure_staging(_staging_tok_per_exp, lut_bytes, _cpu_tok_per_exp);
+
+        int max_tokens_per_expert = 0;
         if (!build_grouped_mask_otd(stream,
                                     instance,
                                     scratch,
@@ -2703,61 +3240,80 @@ public:
                                     token_num,
                                     max_topk,
                                     num_grouped_experts,
-                                    tokens_per_expert_cpu,
-                                    tokens_lens_per_expert_cpu,
-                                    grouped_offsets_cpu,
-                                    row_lut_cpu,
+                                    tok_per_exp_ptr,
+                                    grouped_offsets_ptr,
+                                    row_lut_ptr,
                                     num_actually_used_experts,
-                                    events)) {
+                                    max_tokens_per_expert)) {
             if (_weight_provider->is_offloaded()) {
                 // OTD: unique experts > capacity → explicit fallback to per-expert loop
                 return exec_per_expert_onednn_linear(events, stream, instance, scratch);
             }
-            // Non-OTD path: build mask from original expert IDs
-            expert_mask_cpu expert_mask;
-            get_expert_mask_from_gpu(config, batch_mem_ptr, stream, expert_mask, token_num);
+            // Non-OTD path: 2-pass flat counting sort (zero inner std::vector allocations)
+            _cpu_topk_ids.resize(static_cast<size_t>(total_gathered_tokens));
+            batch_mem_ptr->copy_to(stream, _cpu_topk_ids.data(), 0, 0, lut_bytes, true);
 
-            int tokens_iter = 0;
-            int experts_iter = 0;
+            _cpu_counts.assign(num_total_experts, 0);
+            _cpu_write_pos.resize(num_total_experts);
+            for (int i = 0; i < total_gathered_tokens; ++i) {
+                const int32_t e = _cpu_topk_ids[i];
+                if (e < 0 || e >= num_total_experts) {
+                    OPENVINO_THROW("expert_no ", e, " exceed max_expert_num ", num_total_experts);
+                }
+                _cpu_counts[e]++;
+            }
+
             int32_t running_offset = 0;
-            for (int e = 0; e < num_total_experts; e++) {
-                auto n = static_cast<int32_t>(expert_mask.batch[e].size());
+            for (int e = 0; e < num_total_experts; ++e) {
+                const int32_t n = _cpu_counts[e];
+                _cpu_write_pos[e] = running_offset;
                 running_offset += n;
-                grouped_offsets_cpu[e] = running_offset;  // exclusive end of expert e
+                grouped_offsets_ptr[e] = running_offset;  // exclusive end of expert e
                 if (n > 0) {
-                    tokens_lens_per_expert_cpu[experts_iter] = n;
-                    ++experts_iter;
                     ++num_actually_used_experts;
-                    for (size_t j = 0; j < expert_mask.batch[e].size(); j++) {
-                        row_lut_cpu[expert_mask.topk[e][j]] = tokens_iter;
-                        tokens_per_expert_cpu[tokens_iter++] = expert_mask.batch[e][j];
+                    if (n > max_tokens_per_expert) {
+                        max_tokens_per_expert = n;
                     }
                 }
             }
-        }
 
-        int total_gathered_tokens = static_cast<int>(token_num) * max_topk;
-
-        intermediates_memories[MOE_INTERNAL_BUFFER_ROW_LUT]->copy_from(stream, row_lut_cpu.data(), 0, 0, row_lut_cpu.size() * sizeof(row_lut_cpu[0]), true);
-
-        // Compute actual max tokens assigned to any single expert.
-        int max_tokens_per_expert = 0;
-        if (num_actually_used_experts > 0) {
-            max_tokens_per_expert = *std::max_element(tokens_lens_per_expert_cpu.begin(), tokens_lens_per_expert_cpu.begin() + num_actually_used_experts);
+            if (tok_per_exp_ptr != nullptr) {
+                for (int b = 0; b < static_cast<int>(token_num); ++b) {
+                    const int base_i = b * max_topk;
+                    for (int t = 0; t < max_topk; ++t) {
+                        const int i = base_i + t;
+                        const int32_t pos = _cpu_write_pos[_cpu_topk_ids[i]]++;
+                        row_lut_ptr[i] = pos;
+                        tok_per_exp_ptr[pos] = b;
+                    }
+                }
+            } else {
+                for (int i = 0; i < total_gathered_tokens; ++i) {
+                    row_lut_ptr[i] = _cpu_write_pos[_cpu_topk_ids[i]]++;
+                }
+            }
         }
 
         GPU_DEBUG_TRACE_DETAIL << "\nexec_grouped_gemm_cpu_mask_gen: token_num=" << token_num << ", total_gathered_tokens=" << total_gathered_tokens
                                << ", max_tokens_per_expert=" << max_tokens_per_expert << ", num_actually_used_experts=" << num_actually_used_experts
                                << std::endl;
 
-        // Upload metadata: token list for gather, end-offsets for OneDNN. row_lut was uploaded above.
-        intermediates_memories[MOE_INTERNAL_BUFFER_TOKEN_IDX_PER_EXPERT]
-            ->copy_from(stream, tokens_per_expert_cpu.data(), 0, 0, tokens_per_expert_cpu.size() * sizeof(tokens_per_expert_cpu[0]), true);
-        intermediates_memories[MOE_INTERNAL_BUFFER_GROUPED_OFFSETS]
-            ->copy_from(stream, grouped_offsets_cpu.data(), 0, 0, grouped_offsets_cpu.size() * sizeof(grouped_offsets_cpu[0]), true);
+        auto upload_staging = [&](const memory::ptr& dst, const memory::ptr& staging, const int32_t* host_fallback, size_t bytes) {
+            if (staging && staging->get_allocation_type() == allocation_type::usm_host && staging->buffer_ptr() == host_fallback) {
+                dst->copy_from(stream, *staging, 0, 0, bytes, false);
+            } else {
+                dst->copy_from(stream, host_fallback, 0, 0, bytes, true);
+            }
+        };
+
+        upload_staging(intermediates_memories[MOE_INTERNAL_BUFFER_ROW_LUT], _staging_row_lut, row_lut_ptr, lut_bytes);
+        if (!skip_tok_per_exp) {
+            upload_staging(intermediates_memories[MOE_INTERNAL_BUFFER_TOKEN_IDX_PER_EXPERT], _staging_tok_per_exp, tok_per_exp_ptr, lut_bytes);
+        }
+        upload_staging(intermediates_memories[MOE_INTERNAL_BUFFER_GROUPED_OFFSETS], _staging_grouped_offsets, grouped_offsets_ptr, offsets_bytes);
         size_t int3_tile_count = 0;
         if (impl == MoeGemmImpl::int3_grouped_gemm) {
-            int3_tile_count = upload_int3_tiles(stream, instance, grouped_offsets_cpu);
+            int3_tile_count = upload_int3_tiles(stream, instance, grouped_offsets_ptr, static_cast<size_t>(num_grouped_experts));
         }
 
         return exec_grouped_gemm_core(ret_event, stream, instance, scratch, impl, max_tokens_per_expert, int3_tile_count);
@@ -2767,10 +3323,11 @@ public:
     // rows, so the grid covers only experts with work. Returns the tile count.
     static size_t upload_int3_tiles(cldnn::stream& stream,
                                     typed_primitive_inst<moe_3gemm_fused_compressed>& instance,
-                                    const std::vector<int32_t>& grouped_offsets) {
+                                    const int32_t* grouped_offsets,
+                                    size_t num_grouped_experts) {
         std::vector<int32_t> tiles;
         int32_t begin = 0;
-        for (size_t e = 0; e < grouped_offsets.size(); ++e) {
+        for (size_t e = 0; e < num_grouped_experts; ++e) {
             for (int32_t m0 = 0; m0 < grouped_offsets[e] - begin; m0 += static_cast<int32_t>(MoE3GemmInt3Gemm::TILE_ROWS)) {
                 tiles.push_back(static_cast<int32_t>(e));
                 tiles.push_back(m0);
@@ -2839,6 +3396,19 @@ public:
         auto gemm_input = intermediates_memories[MOE_INTERNAL_BUFFER_GATE_UP_INPUT];
         if (!quantize) {
             auto& gather = MoE3GemmSwigluPrefillGather::is_vector_aligned(*hidden_states) ? *grouped_gemm_prefill_gather_aligned : *grouped_gemm_prefill_gather;
+            const auto& impl_params = *instance.get_impl_params();
+            const auto hidden_size = static_cast<size_t>(_hidden_size);
+            if (use_multicast_row_lut_gather(impl_params, hidden_size)) {
+                const size_t token_num = get_seq_len(impl_params.input_layouts[static_cast<size_t>(MOE3GemmInputIndex::HIDDEN_STATES)]);
+                const size_t lws = calc_gather_scatter_lws(impl_params.get_device_info(), hidden_size);
+                return execute_stage({ret_event},
+                                     instance,
+                                     gather,
+                                     {hidden_states, intermediates_memories[MOE_INTERNAL_BUFFER_ROW_LUT]},
+                                     {gemm_input},
+                                     {token_num * lws, 1, 1},
+                                     {lws, 1, 1});
+            }
             return exec_gather_rows(ret_event, instance, gather, MoeGatherRows::hidden_states, hidden_states, gemm_input, total_rows);
         }
         const auto token_num = get_seq_len(instance.get_impl_params()->input_layouts[static_cast<size_t>(MOE3GemmInputIndex::HIDDEN_STATES)]);
@@ -2879,8 +3449,8 @@ public:
         const auto& wei = scratch.moe_fusion_wei_addr;
         const auto& impl_params = *instance.get_impl_params();
 
-        // w: weight index (gate, up, down). The gate GEMM reads the up output for its act(gate) * up epilogue.
-        const auto gemm = [&](int w, Stage& stage, memory::ptr output) {
+        // w: 0 = gate, 1 = up, 2 = down
+        const auto gemm = [&](int w, Stage& stage, const memory::ptr& output) {
             const auto n = static_cast<size_t>(w == 2 ? _hidden_size : _intermediate_size);
             const auto proj = w == 2 ? MoE3GemmInt3Gemm::Projection::DOWN : MoE3GemmInt3Gemm::Projection::GATE_UP;
             const auto nb = MoE3GemmInt3Gemm::get_tile_nb(impl_params.get_device_info(), proj, dyn_quan_group_sizes[static_cast<size_t>(proj)]);
@@ -2933,8 +3503,15 @@ public:
         // Step 6: scatter_reduce – weighted accumulate into output
         // ----------------------------------------------------------------
         {
-            auto [local_threads_count, batches_per_thread, _unused] =
-                calc_thread_count(const_cast<RuntimeParams&>(*instance.get_impl_params()), 4, _hidden_size);
+            const auto hidden_size = static_cast<size_t>(_hidden_size);
+            const auto& impl_params = *instance.get_impl_params();
+            size_t local_threads_count = 0;
+            if (use_xe3p_row_lut_scatter(impl_params, hidden_size)) {
+                local_threads_count = calc_gather_scatter_lws(impl_params.get_device_info(), hidden_size);
+            } else {
+                std::tie(local_threads_count, std::ignore, std::ignore) =
+                    calc_thread_count(const_cast<RuntimeParams&>(impl_params), 4, hidden_size);
+            }
 
             ret_event = execute_stage(
                 {ret_event},
@@ -2944,14 +3521,13 @@ public:
                 {instance.output_memory_ptr(0)},
                 {token_num * local_threads_count, 1, 1},
                 {local_threads_count, 1, 1},
-                true /*needs_completion_event*/);
+                true);
         }
 
         return ret_event;
     }
 
-    // Steps 2-5 on OneDNN grouped GEMM: gather, gate, up, SiLU, down. Above dyn_quan_threshold tokens, where
-    // onednn_dyn_quan allows it, the gate/up and the down inputs are quantized to int8 by MoE3GemmDynQuan.
+    // Steps 2-5 on OneDNN grouped GEMM: gather, gate, up, SwiGLU, down.
     cldnn::event::ptr exec_onednn_grouped_gemm(cldnn::event::ptr ret_event,
                                                cldnn::stream& stream,
                                                typed_primitive_inst<moe_3gemm_fused_compressed>& instance,
@@ -2964,26 +3540,11 @@ public:
         auto hidden_states_layout = instance.get_impl_params()->input_layouts[static_cast<size_t>(MOE3GemmInputIndex::HIDDEN_STATES)];
         const bool dyn_quan = uses_dyn_quan(impl, get_seq_len(hidden_states_layout));
 
-        // ----------------------------------------------------------------
-        // Step 2: GPU gather – reorder input tokens sorted by expert
-        // ----------------------------------------------------------------
         ret_event = exec_prefill_gather(ret_event, instance, total_gathered_tokens, dyn_quan);
-
-        // In OTD mode, ensure gather OCL kernel completes before OneDNN reads scratch.x.
-        // Non-OTD relies on the in-order queue's implicit ordering.
         on_before_grouped_gather(stream);
 
-        // ----------------------------------------------------------------
-        // Steps 3-5: OneDNN grouped GEMM – gate, up, SiLU, down
-        // ----------------------------------------------------------------
         auto& gk = get_grouped_kernel(total_gathered_tokens, dyn_quan, instance);
         auto row_offsets = intermediates_memories[MOE_INTERNAL_BUFFER_GROUPED_OFFSETS];
-
-        // Runtime dispatch hint: actual max tokens assigned to any single expert.
-        // Passed as DNNL_ARG_HINT_MAX_GROUP_SIZE to each grouped matmul execute(),
-        // allowing the kernel to reduce per-expert workgroup dispatch without
-        // recompiling the primitive.
-        // The value is read on the host at execute(), so updating it in place does not affect GEMMs already submitted.
         gk.hint_mem.set_host_scalar_value(static_cast<int32_t>(max_tokens_per_expert));
         const auto& wei = scratch.moe_fusion_wei_addr;
 
@@ -2998,18 +3559,20 @@ public:
                              const dnnl::memory::desc& zp_md,
                              const memory::ptr& bin_src,
                              const memory::ptr& src_scales,
-                             const dnnl::memory::desc& src_scale_md) {
+                             const dnnl::memory::desc& src_scale_md,
+                             const memory::ptr& bias_mem = nullptr) {
             const auto& host_zp = _grouped_zp_host_scalars[gemm_idx];
             const bool device_zp = gk.has_zp[gemm_idx] && !host_zp;
             auto& cache = gk.args[gemm_idx];
-            const std::array<const void*, 8> key{src->buffer_ptr(),
+            const std::array<const void*, 9> key{src->buffer_ptr(),
                                                  dst->buffer_ptr(),
                                                  row_offsets->buffer_ptr(),
                                                  wei.weight[gemm_idx]->buffer_ptr(),
                                                  wei.scale[gemm_idx]->buffer_ptr(),
                                                  device_zp ? wei.zp[gemm_idx]->buffer_ptr() : nullptr,
                                                  bin_src ? bin_src->buffer_ptr() : nullptr,
-                                                 src_scales ? src_scales->buffer_ptr() : nullptr};
+                                                 src_scales ? src_scales->buffer_ptr() : nullptr,
+                                                 bias_mem ? bias_mem->buffer_ptr() : nullptr};
             if (cache.args.empty() || cache.key != key) {
                 cache.args = {{DNNL_ARG_SRC, src->get_onednn_grouped_memory(pd.src_desc(), *row_offsets)},
                               {DNNL_ARG_WEIGHTS, wei.weight[gemm_idx]->get_onednn_memory(pd.weights_desc())},
@@ -3027,17 +3590,42 @@ public:
                     cache.args.insert(
                         {DNNL_ARG_ATTR_MULTIPLE_POST_OP(gk.gate_bin_po_idx) | DNNL_ARG_SRC_1, bin_src->get_onednn_grouped_memory(pd.dst_desc(), *row_offsets)});
                 }
+                if (bias_mem) {
+                    cache.args.insert({DNNL_ARG_BIAS, bias_mem->get_onednn_memory(pd.bias_desc())});
+                }
                 cache.key = key;
             }
             prim.execute(dnn_stream, cache.args);
         };
+
+        if (is_gemm2_clamp(*instance.get_typed_desc<moe_3gemm_fused_compressed>())) {
+            exec_gemm(0, gk.up_prim, gk.up_pd, scratch.x, scratch.up, gk.up_scale_md, gk.up_zp_md, nullptr, nullptr, {}, wei.bias[0]);
+            on_after_grouped_gemm(stream);
+
+            const int total_elems = total_gathered_tokens * _intermediate_size;
+            constexpr size_t lws = 256;
+            const size_t gws = ((static_cast<size_t>(total_elems) + 127U) / 128U + 7U) / 8U * lws;
+            ret_event = execute_stage({ret_event},
+                                      instance,
+                                      *grouped_gemm_prefill_swiglu,
+                                      {scratch.up},
+                                      {scratch.gate},
+                                      {gws, 1, 1},
+                                      {lws, 1, 1},
+                                      false,
+                                      {total_elems});
+
+            on_before_grouped_gather(stream);
+            exec_gemm(2, gk.down_prim, gk.down_pd, scratch.gate, scratch.y, gk.down_scale_md, gk.down_zp_md, nullptr, nullptr, {}, wei.bias[2]);
+            on_after_grouped_gemm(stream);
+            return ret_event;
+        }
 
         // With post-ops fused: eltwise(swish/gelu) + binary_mul(up_output)
         // Execution order: up first (to produce binary input), then gate with fused activation+multiply.
         // This eliminates the separate grouped_gemm_prefill_swiglu OCL kernel launch.
 
         if (dyn_quan) {
-            // The int8 rows and their scales hold the gate/up input, then the down input
             auto gemm_input = intermediates_memories[MOE_INTERNAL_BUFFER_GATE_UP_INPUT];
             auto gemm_input_scales = intermediates_memories[MOE_INTERNAL_BUFFER_DQ_GEMM_INPUT_SCALES];
             exec_gemm(1, gk.up_prim, gk.up_pd, gemm_input, scratch.up, gk.up_scale_md, gk.up_zp_md, nullptr, gemm_input_scales, gk.gate_up_src_scale_md);
@@ -3052,7 +3640,6 @@ public:
                       gemm_input_scales,
                       gk.gate_up_src_scale_md);
             on_after_grouped_gemm(stream);
-            // Down input: act(gate) * up, which the gate GEMM wrote to scratch.gate
             ret_event = exec_dyn_quan_quantize(ret_event,
                                                instance,
                                                MoE3GemmDynQuan::Projection::DOWN,
@@ -3097,11 +3684,15 @@ public:
         const auto& intermediates_memories = instance.get_intermediates_memories();
 
         const auto num_total_experts = static_cast<size_t>(config.num_expert);
-        const auto max_wgs = instance.get_impl_params()->get_device_info().max_work_group_size;
-        OPENVINO_ASSERT(num_total_experts <= max_wgs,
-                        "GPU mask gen runs one work-item per expert: num_expert=",
+        const auto& dev_info = instance.get_impl_params()->get_device_info();
+        const auto max_wgs = dev_info.max_work_group_size;
+        const size_t mask_wg_size = can_use_parallel_mask_gen(num_total_experts, dev_info) ? size_t{256} : num_total_experts;
+        OPENVINO_ASSERT(mask_wg_size <= max_wgs,
+                        "GPU mask gen work-group size ",
+                        mask_wg_size,
+                        " (num_expert=",
                         num_total_experts,
-                        " exceeds max work-group size ",
+                        ") exceeds max work-group size ",
                         max_wgs);
         std::vector<memory::ptr> outputs{intermediates_memories[MOE_INTERNAL_BUFFER_TOKEN_IDX_PER_EXPERT],
                                          intermediates_memories[MOE_INTERNAL_BUFFER_GROUPED_OFFSETS],
@@ -3117,8 +3708,8 @@ public:
                                        uses_int3_gemm() ? *int3_grouped_gemm_mask_gen : *grouped_gemm_mask_gen,
                                        {scratch.topk_id},
                                        outputs,
-                                       {num_total_experts, 1, 1},
-                                       {num_total_experts, 1, 1},
+                                       {mask_wg_size, 1, 1},
+                                       {mask_wg_size, 1, 1},
                                        false,
                                        {static_cast<int>(token_num)});
         // The tile list is padded to its upper bound, which is exact for one token: one tile per selected expert

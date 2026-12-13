@@ -3,13 +3,16 @@
 //
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
+#include <intel_gpu/primitives/eltwise.hpp>
 #include <intel_gpu/primitives/input_layout.hpp>
 #include <intel_gpu/primitives/paged_gated_delta_net.hpp>
 #include <numeric>
 #include <vector>
 
+#include "impls/ocl_v2/paged_gated_delta_net.hpp"
 #include "paged_gated_delta_net_inst.h"
 #include "random_generator.hpp"
 #include "test_utils.h"
@@ -449,5 +452,770 @@ INSTANTIATE_TEST_SUITE_P(smoke_paged_gated_delta_net_gpu_test,
                              paged_gated_delta_net_test_params{{16, 32, 48, 64}, {1, 17, 33, 49}, {16, 16, 16, 16}, 2, 2, 64, ov::element::f32},
                              paged_gated_delta_net_test_params{{3, 3}, {2, 3}, {2, 3}, 2, 2, 16, ov::element::f16, true}),
                          paged_gated_delta_net_gpu_test::PrintToStringParamName);
+
+TEST(paged_gated_delta_net_gpu_single_seq, per_buffer_scalar_meta_only_reads_usm_host) {
+    using ov::intel_gpu::ocl::extract_gdn_seq0_meta;
+
+    auto& engine = get_test_engine();
+    if (!engine.supports_allocation(allocation_type::usm_host)) {
+        GTEST_SKIP() << "usm_host is not supported on this device";
+    }
+
+    const layout one_i32({1}, data_types::i32, format::bfyx);
+    const layout two_i32({2}, data_types::i32, format::bfyx);
+    const layout three_i32({3}, data_types::i32, format::bfyx);
+    const layout four_i32({4}, data_types::i32, format::bfyx);
+
+    auto subseq_host = engine.allocate_memory(two_i32, allocation_type::usm_host);
+    auto blk_idx_host = engine.allocate_memory(four_i32, allocation_type::usm_host);
+    auto blk_beg_host = engine.allocate_memory(two_i32, allocation_type::usm_host);
+    auto past_host = engine.allocate_memory(one_i32, allocation_type::usm_host);
+    auto cint_host = engine.allocate_memory(one_i32, allocation_type::usm_host);
+
+    set_values<int32_t>(subseq_host, {0, 1});
+    set_values<int32_t>(blk_idx_host, {9, 5, 2, 7});
+    set_values<int32_t>(blk_beg_host, {1, 3});
+    set_values<int32_t>(past_host, {37});
+    set_values<int32_t>(cint_host, {16});
+
+    const std::array<layout, 5> single_layouts = {two_i32, four_i32, two_i32, one_i32, one_i32};
+    const auto all_host = extract_gdn_seq0_meta({subseq_host, blk_idx_host, blk_beg_host, past_host, cint_host}, single_layouts);
+    EXPECT_EQ(all_host.scalar_meta_mask, 31);
+    EXPECT_EQ(all_host.seq0_token_begin, 0);
+    EXPECT_EQ(all_host.seq0_token_end, 1);
+    EXPECT_EQ(all_host.seq0_block_begin, 1);
+    EXPECT_EQ(all_host.seq0_init_block, 5);
+    EXPECT_EQ(all_host.seq0_next_block, 2);
+    EXPECT_EQ(all_host.seq0_past_len, 37);
+    EXPECT_EQ(all_host.seq0_interval, 16);
+
+    auto non_host_blk_idx = engine.supports_allocation(allocation_type::usm_device)
+                                ? engine.allocate_memory(four_i32, allocation_type::usm_device)
+                                : engine.allocate_memory(four_i32, allocation_type::cl_mem);
+    auto non_host_blk_beg = engine.supports_allocation(allocation_type::usm_shared)
+                                ? engine.allocate_memory(two_i32, allocation_type::usm_shared)
+                                : non_host_blk_idx;
+    auto non_host_cint = engine.supports_allocation(allocation_type::cl_mem)
+                             ? engine.allocate_memory(one_i32, allocation_type::cl_mem)
+                             : non_host_blk_idx;
+
+    const auto mixed = extract_gdn_seq0_meta({subseq_host, non_host_blk_idx, non_host_blk_beg, past_host, non_host_cint}, single_layouts);
+    EXPECT_EQ(mixed.scalar_meta_mask, (1 << 0) | (1 << 3));
+    EXPECT_EQ(mixed.seq0_token_begin, 0);
+    EXPECT_EQ(mixed.seq0_token_end, 1);
+    EXPECT_EQ(mixed.seq0_past_len, 37);
+
+    if (engine.supports_allocation(allocation_type::usm_shared)) {
+        auto subseq_shared = engine.allocate_memory(two_i32, allocation_type::usm_shared);
+        set_values<int32_t>(subseq_shared, {0, 1});
+        const auto shared_res =
+            extract_gdn_seq0_meta({subseq_shared, non_host_blk_idx, non_host_blk_beg, non_host_cint, non_host_cint}, single_layouts);
+        EXPECT_EQ(shared_res.scalar_meta_mask, 0);
+    }
+
+    auto subseq_multi = engine.allocate_memory(three_i32, allocation_type::usm_host);
+    set_values<int32_t>(subseq_multi, {0, 1, 2});
+    const std::array<layout, 5> multi_layouts = {three_i32, four_i32, three_i32, two_i32, two_i32};
+    const auto multi_res = extract_gdn_seq0_meta({subseq_multi, blk_idx_host, blk_beg_host, past_host, cint_host}, multi_layouts);
+    EXPECT_EQ(multi_res.scalar_meta_mask, 0);
+}
+
+TEST(paged_gated_delta_net_gpu_single_seq, usm_host_multi_step_decode_and_strided_prefill) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_fp16) {
+        GTEST_SKIP() << "fp16 is not supported on this device";
+    }
+    if (!engine.supports_allocation(allocation_type::usm_host)) {
+        GTEST_SKIP() << "usm_host is not supported on this device";
+    }
+
+    tests::random_generator rg(GET_SUITE_NAME);
+    constexpr int32_t qk_heads = 16;
+    constexpr int32_t v_heads = 32;
+    constexpr int32_t head_size = 128;
+    constexpr int32_t num_state_blocks = 8;
+
+    const layout dyn_q_layout({-1, qk_heads, head_size}, data_types::f16, format::bfyx);
+    const layout dyn_k_layout({-1, qk_heads, head_size}, data_types::f16, format::bfyx);
+    const layout dyn_v_layout({-1, v_heads, head_size}, data_types::f16, format::bfyx);
+    const layout dyn_state_layout({-1, v_heads, head_size, head_size}, data_types::f16, format::bfyx);
+    const layout dyn_gate_layout({-1, v_heads}, data_types::f16, format::bfyx);
+    const layout dyn_beta_layout({-1, v_heads}, data_types::f16, format::bfyx);
+    const layout dyn_i32_1d({-1}, data_types::i32, format::bfyx);
+
+    topology topo(input_layout("q", dyn_q_layout),
+                  input_layout("k", dyn_k_layout),
+                  input_layout("v", dyn_v_layout),
+                  input_layout("state", dyn_state_layout),
+                  input_layout("g", dyn_gate_layout),
+                  input_layout("beta", dyn_beta_layout),
+                  input_layout("subsequence_begins", dyn_i32_1d),
+                  input_layout("block_indices", dyn_i32_1d),
+                  input_layout("block_indices_begins", dyn_i32_1d),
+                  input_layout("past_lens", dyn_i32_1d),
+                  input_layout("cache_interval", dyn_i32_1d),
+                  paged_gated_delta_net("paged_gdn",
+                                        {input_info("q"),
+                                         input_info("k"),
+                                         input_info("v"),
+                                         input_info("state"),
+                                         input_info("g"),
+                                         input_info("beta"),
+                                         input_info("subsequence_begins"),
+                                         input_info("block_indices"),
+                                         input_info("block_indices_begins"),
+                                         input_info("past_lens"),
+                                         input_info("cache_interval")},
+                                        true,
+                                        1e-6f,
+                                        1e-6f));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    auto net = get_network(engine, topo, config, get_test_stream_ptr(), false);
+
+    const layout state_layout({num_state_blocks, v_heads, head_size, head_size}, data_types::f16, format::bfyx);
+    auto state_mem = engine.allocate_memory(state_layout);
+    auto ref_state = rg.generate_random_1d<ov::float16>(state_mem->count(), -1, 1, 256);
+    set_values(state_mem, ref_state);
+
+    auto load_strided_3d = [&](memory::ptr mem, const std::vector<ov::float16>& src, int32_t tokens, int32_t heads, int32_t dim) {
+        cldnn::mem_lock<ov::float16, mem_lock_type::write> dst(mem, get_test_stream());
+        std::fill(dst.begin(), dst.end(), ov::float16(0.0f));
+        const auto& l = mem->get_layout();
+        const auto& pitches = l.get_pitches();
+        const size_t base_off = l.get_linear_offset();
+        for (int32_t t = 0; t < tokens; ++t) {
+            for (int32_t h = 0; h < heads; ++h) {
+                for (int32_t d = 0; d < dim; ++d) {
+                    dst[base_off + static_cast<size_t>(t) * pitches[0] + static_cast<size_t>(h) * pitches[1] + d] =
+                        src[(static_cast<size_t>(t) * heads + h) * dim + d];
+                }
+            }
+        }
+    };
+
+    const float atol = 4e-2f;
+    const float rtol = 5e-4f;
+
+    // Phase 1: Single-sequence prefill (T=64, T=65 with cache_interval=20, T=115 with cache_interval=0, and T=256)
+    // with strided Crop-like q/k/v layouts and usm_host metadata.
+    struct PrefillCase {
+        int32_t tokens;
+        int32_t cint;
+    };
+    for (const auto& tc : std::vector<PrefillCase>{{64, 64}, {65, 20}, {115, 0}, {256, 64}}) {
+        const int32_t tokens = tc.tokens;
+        const int32_t cint = tc.cint;
+        const padding qk_pad({0, 2, 0}, {0, 46, 0});  // 64 * 128 = 8192 elements/token (16 KiB stride)
+        const padding v_pad({0, 16, 0}, {0, 16, 0});  // 64 * 128 = 8192 elements/token (16 KiB stride)
+        const layout q_l({tokens, qk_heads, head_size}, data_types::f16, format::bfyx, qk_pad);
+        const layout k_l({tokens, qk_heads, head_size}, data_types::f16, format::bfyx, qk_pad);
+        const layout v_l({tokens, v_heads, head_size}, data_types::f16, format::bfyx, v_pad);
+        const layout g_l({tokens, v_heads}, data_types::f16, format::bfyx);
+        const layout b_l({tokens, v_heads}, data_types::f16, format::bfyx);
+
+        auto q_mem = engine.allocate_memory(q_l);
+        auto k_mem = engine.allocate_memory(k_l);
+        auto v_mem = engine.allocate_memory(v_l);
+        auto g_mem = engine.allocate_memory(g_l);
+        auto b_mem = engine.allocate_memory(b_l);
+
+        auto query = rg.generate_random_1d<ov::float16>(static_cast<size_t>(tokens) * qk_heads * head_size, -1, 1, 512);
+        auto key = rg.generate_random_1d<ov::float16>(static_cast<size_t>(tokens) * qk_heads * head_size, -1, 1, 256);
+        auto value = rg.generate_random_1d<ov::float16>(static_cast<size_t>(tokens) * v_heads * head_size, -1, 1, 256);
+        auto gate = rg.generate_random_1d<ov::float16>(static_cast<size_t>(tokens) * v_heads, -1, 0, 256);
+        auto beta = rg.generate_random_1d<ov::float16>(static_cast<size_t>(tokens) * v_heads, 0, 1, 256);
+
+        load_strided_3d(q_mem, query, tokens, qk_heads, head_size);
+        load_strided_3d(k_mem, key, tokens, qk_heads, head_size);
+        load_strided_3d(v_mem, value, tokens, v_heads, head_size);
+        set_values(g_mem, gate);
+        set_values(b_mem, beta);
+
+        const int32_t write_blocks = cint > 0 ? (tokens + cint - 1) / cint : 1;
+        std::vector<int32_t> subseq_begins = {0, tokens};
+        std::vector<int32_t> blk_indices = {0, 1, 2, 3, 4};
+        std::vector<int32_t> blk_begins = {0, 1 + write_blocks};
+        std::vector<int32_t> past_lens = {0};
+        std::vector<int32_t> cache_interval = {cint};
+
+        auto subseq_mem = engine.allocate_memory(layout({2}, data_types::i32, format::bfyx), allocation_type::usm_host);
+        auto blk_idx_mem = engine.allocate_memory(layout({5}, data_types::i32, format::bfyx), allocation_type::usm_host);
+        auto blk_beg_mem = engine.allocate_memory(layout({2}, data_types::i32, format::bfyx), allocation_type::usm_host);
+        auto past_mem = engine.allocate_memory(layout({1}, data_types::i32, format::bfyx), allocation_type::usm_host);
+        auto cint_mem = engine.allocate_memory(layout({1}, data_types::i32, format::bfyx), allocation_type::usm_host);
+
+        set_values(subseq_mem, subseq_begins);
+        set_values(blk_idx_mem, blk_indices);
+        set_values(blk_beg_mem, blk_begins);
+        set_values(past_mem, past_lens);
+        set_values(cint_mem, cache_interval);
+
+        net->set_input_data("q", q_mem);
+        net->set_input_data("k", k_mem);
+        net->set_input_data("v", v_mem);
+        net->set_input_data("state", state_mem);
+        net->set_input_data("g", g_mem);
+        net->set_input_data("beta", b_mem);
+        net->set_input_data("subsequence_begins", subseq_mem);
+        net->set_input_data("block_indices", blk_idx_mem);
+        net->set_input_data("block_indices_begins", blk_beg_mem);
+        net->set_input_data("past_lens", past_mem);
+        net->set_input_data("cache_interval", cint_mem);
+
+        auto out_mem = net->execute().at("paged_gdn").get_memory();
+
+        std::vector<ov::float16> ref_output;
+        paged_gated_delta_net_gpu_test::run_reference(query,
+                                                      key,
+                                                      value,
+                                                      gate,
+                                                      beta,
+                                                      ref_state,
+                                                      subseq_begins,
+                                                      blk_indices,
+                                                      blk_begins,
+                                                      past_lens,
+                                                      cache_interval,
+                                                      qk_heads,
+                                                      v_heads,
+                                                      head_size,
+                                                      head_size,
+                                                      ref_output);
+
+        {
+            cldnn::mem_lock<ov::float16, mem_lock_type::read> out_lock(out_mem, get_test_stream());
+            ASSERT_GE(out_mem->count(), ref_output.size());
+            for (size_t i = 0; i < ref_output.size(); ++i) {
+                const float expected = static_cast<float>(ref_output[i]);
+                ASSERT_LE(std::abs(static_cast<float>(out_lock[i]) - expected), atol + rtol * std::abs(expected))
+                    << "tokens=" << tokens << " cint=" << cint << " i=" << i;
+            }
+        }
+        {
+            cldnn::mem_lock<ov::float16, mem_lock_type::read> state_lock(state_mem, get_test_stream());
+            ASSERT_EQ(state_mem->count(), ref_state.size());
+            for (size_t i = 0; i < ref_state.size(); ++i) {
+                const float expected = static_cast<float>(ref_state[i]);
+                ASSERT_LE(std::abs(static_cast<float>(state_lock[i]) - expected), atol + rtol * std::abs(expected))
+                    << "state tokens=" << tokens << " cint=" << cint << " i=" << i;
+            }
+        }
+    }
+
+    // Phase 2: Multi-step static-shape T=1 decode where usm_host metadata (past_lens, block_indices)
+    // is mutated in-place between steps WITHOUT calling set_input_data() or changing any tensor shape.
+    auto q_dec_mem = engine.allocate_memory(layout({1, qk_heads, head_size}, data_types::f16, format::bfyx));
+    auto k_dec_mem = engine.allocate_memory(layout({1, qk_heads, head_size}, data_types::f16, format::bfyx));
+    auto v_dec_mem = engine.allocate_memory(layout({1, v_heads, head_size}, data_types::f16, format::bfyx));
+    auto g_dec_mem = engine.allocate_memory(layout({1, v_heads}, data_types::f16, format::bfyx));
+    auto b_dec_mem = engine.allocate_memory(layout({1, v_heads}, data_types::f16, format::bfyx));
+
+    auto subseq_dec = engine.allocate_memory(layout({2}, data_types::i32, format::bfyx), allocation_type::usm_host);
+    auto blk_idx_dec = engine.allocate_memory(layout({2}, data_types::i32, format::bfyx), allocation_type::usm_host);
+    auto blk_beg_dec = engine.allocate_memory(layout({2}, data_types::i32, format::bfyx), allocation_type::usm_host);
+    auto past_dec = engine.allocate_memory(layout({1}, data_types::i32, format::bfyx), allocation_type::usm_host);
+    auto cint_dec = engine.allocate_memory(layout({1}, data_types::i32, format::bfyx), allocation_type::usm_host);
+
+    set_values<int32_t>(subseq_dec, {0, 1});
+    set_values<int32_t>(blk_idx_dec, {0, 1});
+    set_values<int32_t>(blk_beg_dec, {0, 2});
+    set_values<int32_t>(past_dec, {10});
+    set_values<int32_t>(cint_dec, {2});
+
+    net->set_input_data("q", q_dec_mem);
+    net->set_input_data("k", k_dec_mem);
+    net->set_input_data("v", v_dec_mem);
+    net->set_input_data("state", state_mem);
+    net->set_input_data("g", g_dec_mem);
+    net->set_input_data("beta", b_dec_mem);
+    net->set_input_data("subsequence_begins", subseq_dec);
+    net->set_input_data("block_indices", blk_idx_dec);
+    net->set_input_data("block_indices_begins", blk_beg_dec);
+    net->set_input_data("past_lens", past_dec);
+    net->set_input_data("cache_interval", cint_dec);
+
+    for (int32_t step = 0; step < 4; ++step) {
+        auto query = rg.generate_random_1d<ov::float16>(qk_heads * head_size, -1, 1, 256);
+        auto key = rg.generate_random_1d<ov::float16>(qk_heads * head_size, -1, 1, 256);
+        auto value = rg.generate_random_1d<ov::float16>(v_heads * head_size, -1, 1, 256);
+        auto gate = rg.generate_random_1d<ov::float16>(v_heads, -1, 0, 256);
+        auto beta = rg.generate_random_1d<ov::float16>(v_heads, 0, 1, 256);
+
+        set_values(q_dec_mem, query);
+        set_values(k_dec_mem, key);
+        set_values(v_dec_mem, value);
+        set_values(g_dec_mem, gate);
+        set_values(b_dec_mem, beta);
+
+        // Mutate usm_host metadata directly through buffer_ptr() without set_input_data!
+        auto* blk_ptr = static_cast<int32_t*>(blk_idx_dec->buffer_ptr());
+        auto* past_ptr = static_cast<int32_t*>(past_dec->buffer_ptr());
+        blk_ptr[0] = step;
+        blk_ptr[1] = step + 1;
+        past_ptr[0] = 10 + step;
+
+        auto out_mem = net->execute().at("paged_gdn").get_memory();
+
+        std::vector<ov::float16> ref_output;
+        paged_gated_delta_net_gpu_test::run_reference(query,
+                                                      key,
+                                                      value,
+                                                      gate,
+                                                      beta,
+                                                      ref_state,
+                                                      {0, 1},
+                                                      {step, step + 1},
+                                                      {0, 2},
+                                                      {10 + step},
+                                                      {2},
+                                                      qk_heads,
+                                                      v_heads,
+                                                      head_size,
+                                                      head_size,
+                                                      ref_output);
+
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> out_lock(out_mem, get_test_stream());
+        ASSERT_GE(out_mem->count(), ref_output.size());
+        for (size_t i = 0; i < ref_output.size(); ++i) {
+            const float expected = static_cast<float>(ref_output[i]);
+            ASSERT_LE(std::abs(static_cast<float>(out_lock[i]) - expected), atol + rtol * std::abs(expected)) << "step=" << step << " i=" << i;
+        }
+    }
+
+    // Phase 3: GenAI mixed allocation mode — ONLY subsequence_begins is usm_host (scalar_meta_mask == 1),
+    // while block_indices, block_indices_begins, past_lens, and cache_interval are default device memory.
+    for (int32_t tokens : {48, 1}) {
+        auto q_mix = engine.allocate_memory(layout({tokens, qk_heads, head_size}, data_types::f16, format::bfyx));
+        auto k_mix = engine.allocate_memory(layout({tokens, qk_heads, head_size}, data_types::f16, format::bfyx));
+        auto v_mix = engine.allocate_memory(layout({tokens, v_heads, head_size}, data_types::f16, format::bfyx));
+        auto g_mix = engine.allocate_memory(layout({tokens, v_heads}, data_types::f16, format::bfyx));
+        auto b_mix = engine.allocate_memory(layout({tokens, v_heads}, data_types::f16, format::bfyx));
+
+        auto query = rg.generate_random_1d<ov::float16>(static_cast<size_t>(tokens) * qk_heads * head_size, -1, 1, 256);
+        auto key = rg.generate_random_1d<ov::float16>(static_cast<size_t>(tokens) * qk_heads * head_size, -1, 1, 256);
+        auto value = rg.generate_random_1d<ov::float16>(static_cast<size_t>(tokens) * v_heads * head_size, -1, 1, 256);
+        auto gate = rg.generate_random_1d<ov::float16>(static_cast<size_t>(tokens) * v_heads, -1, 0, 256);
+        auto beta = rg.generate_random_1d<ov::float16>(static_cast<size_t>(tokens) * v_heads, 0, 1, 256);
+
+        set_values(q_mix, query);
+        set_values(k_mix, key);
+        set_values(v_mix, value);
+        set_values(g_mix, gate);
+        set_values(b_mix, beta);
+
+        auto subseq_mix = engine.allocate_memory(layout({2}, data_types::i32, format::bfyx), allocation_type::usm_host);
+        auto blk_idx_mix = engine.allocate_memory(layout({3}, data_types::i32, format::bfyx));
+        auto blk_beg_mix = engine.allocate_memory(layout({2}, data_types::i32, format::bfyx));
+        auto past_mix = engine.allocate_memory(layout({1}, data_types::i32, format::bfyx));
+        auto cint_mix = engine.allocate_memory(layout({1}, data_types::i32, format::bfyx));
+
+        const std::vector<int32_t> blk_idx_vals = (tokens == 48) ? std::vector<int32_t>{4, 2, 1} : std::vector<int32_t>{1, 0, 2};
+        const std::vector<int32_t> blk_beg_vals = (tokens == 48) ? std::vector<int32_t>{0, 3} : std::vector<int32_t>{0, 2};
+        const int32_t past_val = (tokens == 48) ? 0 : 48;
+
+        set_values<int32_t>(subseq_mix, {0, tokens});
+        set_values(blk_idx_mix, blk_idx_vals);
+        set_values(blk_beg_mix, blk_beg_vals);
+        set_values<int32_t>(past_mix, {past_val});
+        set_values<int32_t>(cint_mix, {32});
+
+        net->set_input_data("q", q_mix);
+        net->set_input_data("k", k_mix);
+        net->set_input_data("v", v_mix);
+        net->set_input_data("state", state_mem);
+        net->set_input_data("g", g_mix);
+        net->set_input_data("beta", b_mix);
+        net->set_input_data("subsequence_begins", subseq_mix);
+        net->set_input_data("block_indices", blk_idx_mix);
+        net->set_input_data("block_indices_begins", blk_beg_mix);
+        net->set_input_data("past_lens", past_mix);
+        net->set_input_data("cache_interval", cint_mix);
+
+        auto out_mem = net->execute().at("paged_gdn").get_memory();
+
+        std::vector<ov::float16> ref_output;
+        paged_gated_delta_net_gpu_test::run_reference(query,
+                                                      key,
+                                                      value,
+                                                      gate,
+                                                      beta,
+                                                      ref_state,
+                                                      {0, tokens},
+                                                      blk_idx_vals,
+                                                      blk_beg_vals,
+                                                      {past_val},
+                                                      {32},
+                                                      qk_heads,
+                                                      v_heads,
+                                                      head_size,
+                                                      head_size,
+                                                      ref_output);
+
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> out_lock(out_mem, get_test_stream());
+        ASSERT_GE(out_mem->count(), ref_output.size());
+        for (size_t i = 0; i < ref_output.size(); ++i) {
+            const float expected = static_cast<float>(ref_output[i]);
+            ASSERT_LE(std::abs(static_cast<float>(out_lock[i]) - expected), atol + rtol * std::abs(expected))
+                << "mixed tokens=" << tokens << " i=" << i;
+        }
+    }
+
+    cldnn::mem_lock<ov::float16, mem_lock_type::read> state_lock(state_mem, get_test_stream());
+    for (size_t i = 0; i < ref_state.size(); ++i) {
+        const float expected = static_cast<float>(ref_state[i]);
+        ASSERT_LE(std::abs(static_cast<float>(state_lock[i]) - expected), atol + rtol * std::abs(expected)) << "state i=" << i;
+    }
+}
+
+TEST(paged_gated_delta_net_gpu_single_seq, cl_mem_inputs_device_scratch_and_wy_shapes) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_fp16) {
+        GTEST_SKIP() << "fp16 is not supported on this device";
+    }
+    if (!engine.supports_allocation(allocation_type::cl_mem)) {
+        GTEST_SKIP() << "cl_mem is not supported on this engine";
+    }
+
+    tests::random_generator rg(GET_SUITE_NAME);
+    constexpr float atol = 4e-2f;
+    constexpr float rtol = 5e-4f;
+
+    for (int32_t head_size : {16, 64, 128}) {
+        constexpr int32_t tokens = 96;
+        constexpr int32_t qk_heads = 4;
+        constexpr int32_t v_heads = 8;
+        constexpr int32_t cint = 24;
+        const int32_t write_blocks = (tokens + cint - 1) / cint;
+        const int32_t total_blocks = 1 + write_blocks;
+
+        const layout q_l({tokens, qk_heads, head_size}, data_types::f16, format::bfyx);
+        const layout k_l({tokens, qk_heads, head_size}, data_types::f16, format::bfyx);
+        const layout v_l({tokens, v_heads, head_size}, data_types::f16, format::bfyx);
+        const layout state_l({total_blocks, v_heads, head_size, head_size}, data_types::f16, format::bfyx);
+        const layout g_l({tokens, v_heads}, data_types::f16, format::bfyx);
+        const layout b_l({tokens, v_heads}, data_types::f16, format::bfyx);
+        const layout subseq_l({2}, data_types::i32, format::bfyx);
+        const layout blk_idx_l({total_blocks}, data_types::i32, format::bfyx);
+        const layout blk_beg_l({2}, data_types::i32, format::bfyx);
+        const layout one_i32_l({1}, data_types::i32, format::bfyx);
+
+        topology topo(input_layout("q", q_l),
+                      input_layout("k", k_l),
+                      input_layout("v", v_l),
+                      input_layout("state", state_l),
+                      input_layout("g", g_l),
+                      input_layout("beta", b_l),
+                      input_layout("subsequence_begins", subseq_l),
+                      input_layout("block_indices", blk_idx_l),
+                      input_layout("block_indices_begins", blk_beg_l),
+                      input_layout("past_lens", one_i32_l),
+                      input_layout("cache_interval", one_i32_l),
+                      paged_gated_delta_net("paged_gdn",
+                                            {input_info("q"),
+                                             input_info("k"),
+                                             input_info("v"),
+                                             input_info("state"),
+                                             input_info("g"),
+                                             input_info("beta"),
+                                             input_info("subsequence_begins"),
+                                             input_info("block_indices"),
+                                             input_info("block_indices_begins"),
+                                             input_info("past_lens"),
+                                             input_info("cache_interval")},
+                                            true,
+                                            1e-6f,
+                                            1e-6f));
+
+        ExecutionConfig config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        auto net = get_network(engine, topo, config, get_test_stream_ptr(), false);
+
+        auto q_mem = engine.allocate_memory(q_l, allocation_type::cl_mem);
+        auto k_mem = engine.allocate_memory(k_l, allocation_type::cl_mem);
+        auto v_mem = engine.allocate_memory(v_l, allocation_type::cl_mem);
+        auto state_mem = engine.allocate_memory(state_l, allocation_type::cl_mem);
+        auto g_mem = engine.allocate_memory(g_l, allocation_type::cl_mem);
+        auto b_mem = engine.allocate_memory(b_l, allocation_type::cl_mem);
+        auto subseq_mem = engine.allocate_memory(subseq_l, allocation_type::cl_mem);
+        auto blk_idx_mem = engine.allocate_memory(blk_idx_l, allocation_type::cl_mem);
+        auto blk_beg_mem = engine.allocate_memory(blk_beg_l, allocation_type::cl_mem);
+        auto past_mem = engine.allocate_memory(one_i32_l, allocation_type::cl_mem);
+        auto cint_mem = engine.allocate_memory(one_i32_l, allocation_type::cl_mem);
+
+        auto query = rg.generate_random_1d<ov::float16>(q_mem->count(), -1, 1, 512);
+        auto key = rg.generate_random_1d<ov::float16>(k_mem->count(), -1, 1, 256);
+        auto value = rg.generate_random_1d<ov::float16>(v_mem->count(), -1, 1, 256);
+        auto gate = rg.generate_random_1d<ov::float16>(g_mem->count(), -1, 0, 256);
+        auto beta = rg.generate_random_1d<ov::float16>(b_mem->count(), 0, 1, 256);
+        auto ref_state = rg.generate_random_1d<ov::float16>(state_mem->count(), -1, 1, 256);
+
+        std::vector<int32_t> blk_indices(total_blocks);
+        std::iota(blk_indices.begin(), blk_indices.end(), 0);
+        const std::vector<int32_t> subseq_begins = {0, tokens};
+        const std::vector<int32_t> blk_begins = {0, total_blocks};
+        const std::vector<int32_t> past_lens = {0};
+        const std::vector<int32_t> cache_interval = {cint};
+
+        set_values(q_mem, query);
+        set_values(k_mem, key);
+        set_values(v_mem, value);
+        set_values(state_mem, ref_state);
+        set_values(g_mem, gate);
+        set_values(b_mem, beta);
+        set_values(subseq_mem, subseq_begins);
+        set_values(blk_idx_mem, blk_indices);
+        set_values(blk_beg_mem, blk_begins);
+        set_values(past_mem, past_lens);
+        set_values(cint_mem, cache_interval);
+
+        net->set_input_data("q", q_mem);
+        net->set_input_data("k", k_mem);
+        net->set_input_data("v", v_mem);
+        net->set_input_data("state", state_mem);
+        net->set_input_data("g", g_mem);
+        net->set_input_data("beta", b_mem);
+        net->set_input_data("subsequence_begins", subseq_mem);
+        net->set_input_data("block_indices", blk_idx_mem);
+        net->set_input_data("block_indices_begins", blk_beg_mem);
+        net->set_input_data("past_lens", past_mem);
+        net->set_input_data("cache_interval", cint_mem);
+
+        auto out_mem = net->execute().at("paged_gdn").get_memory();
+
+        auto gdn_inst = net->get_primitive("paged_gdn");
+        ASSERT_NE(gdn_inst, nullptr);
+        if (engine.supports_allocation(allocation_type::usm_device)) {
+            for (const auto& scratch : gdn_inst->get_intermediates_memories()) {
+                ASSERT_NE(scratch, nullptr);
+                EXPECT_NE(scratch->get_allocation_type(), allocation_type::usm_host) << "head_size=" << head_size;
+            }
+        }
+
+        std::vector<ov::float16> ref_output;
+        paged_gated_delta_net_gpu_test::run_reference(query,
+                                                      key,
+                                                      value,
+                                                      gate,
+                                                      beta,
+                                                      ref_state,
+                                                      subseq_begins,
+                                                      blk_indices,
+                                                      blk_begins,
+                                                      past_lens,
+                                                      cache_interval,
+                                                      qk_heads,
+                                                      v_heads,
+                                                      head_size,
+                                                      head_size,
+                                                      ref_output);
+
+        {
+            cldnn::mem_lock<ov::float16, mem_lock_type::read> out_lock(out_mem, get_test_stream());
+            ASSERT_EQ(out_mem->count(), ref_output.size());
+            for (size_t i = 0; i < ref_output.size(); ++i) {
+                const float expected = static_cast<float>(ref_output[i]);
+                ASSERT_LE(std::abs(static_cast<float>(out_lock[i]) - expected), atol + rtol * std::abs(expected))
+                    << "cl_mem head_size=" << head_size << " i=" << i;
+            }
+        }
+        {
+            cldnn::mem_lock<ov::float16, mem_lock_type::read> state_lock(state_mem, get_test_stream());
+            ASSERT_EQ(state_mem->count(), ref_state.size());
+            for (size_t i = 0; i < ref_state.size(); ++i) {
+                const float expected = static_cast<float>(ref_state[i]);
+                ASSERT_LE(std::abs(static_cast<float>(state_lock[i]) - expected), atol + rtol * std::abs(expected))
+                    << "cl_mem state head_size=" << head_size << " i=" << i;
+            }
+        }
+    }
+}
+
+TEST(paged_gated_delta_net_gpu_single_seq, multi_stream_shared_kernels) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_fp16) {
+        GTEST_SKIP() << "fp16 is not supported on this device";
+    }
+    if (!engine.supports_allocation(allocation_type::usm_host)) {
+        GTEST_SKIP() << "usm_host is not supported on this device";
+    }
+
+    tests::random_generator rg(GET_SUITE_NAME);
+    constexpr int32_t qk_heads = 4;
+    constexpr int32_t v_heads = 8;
+    constexpr int32_t head_size = 64;
+    constexpr float atol = 4e-2f;
+    constexpr float rtol = 5e-4f;
+
+    const layout q_l({1, qk_heads, head_size}, data_types::f16, format::bfyx);
+    const layout k_l({1, qk_heads, head_size}, data_types::f16, format::bfyx);
+    const layout v_l({1, v_heads, head_size}, data_types::f16, format::bfyx);
+    const layout state_l({4, v_heads, head_size, head_size}, data_types::f16, format::bfyx);
+    const layout g_l({1, v_heads}, data_types::f16, format::bfyx);
+    const layout b_l({1, v_heads}, data_types::f16, format::bfyx);
+    const layout two_i32({2}, data_types::i32, format::bfyx);
+    const layout one_i32({1}, data_types::i32, format::bfyx);
+
+    // Build one program with kernel reuse enabled across two separate stream networks.
+    topology topo(input_layout("q", q_l),
+                  input_layout("k", k_l),
+                  input_layout("v", v_l),
+                  input_layout("state", state_l),
+                  input_layout("g", g_l),
+                  input_layout("beta", b_l),
+                  input_layout("subsequence_begins", two_i32),
+                  input_layout("block_indices", two_i32),
+                  input_layout("block_indices_begins", two_i32),
+                  input_layout("past_lens", one_i32),
+                  input_layout("cache_interval", one_i32),
+                  paged_gated_delta_net("paged_gdn",
+                                        {input_info("q"),
+                                         input_info("k"),
+                                         input_info("v"),
+                                         input_info("state"),
+                                         input_info("g"),
+                                         input_info("beta"),
+                                         input_info("subsequence_begins"),
+                                         input_info("block_indices"),
+                                         input_info("block_indices_begins"),
+                                         input_info("past_lens"),
+                                         input_info("cache_interval")},
+                                        true,
+                                        1e-6f,
+                                        1e-6f));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::hint::enable_kernels_reuse(true));
+    auto prog = program::build_program(engine, topo, config);
+
+    constexpr size_t num_streams = 2;
+    std::vector<network::ptr> nets;
+    for (size_t s = 0; s < num_streams; ++s) {
+        nets.push_back(network::allocate_network(engine, prog));
+    }
+
+    auto write_stream_vec = [&](stream& strm, const memory::ptr& mem, const auto& vals) {
+        using ElemT = typename std::decay_t<decltype(vals)>::value_type;
+        cldnn::mem_lock<ElemT, mem_lock_type::write> lock(mem, strm);
+        for (size_t i = 0; i < vals.size(); ++i) {
+            lock[i] = vals[i];
+        }
+    };
+
+    struct StreamCtx {
+        memory::ptr q, k, v, state, g, b, subseq, blk, blk_beg, past, cint;
+        std::vector<ov::float16> ref_state;
+    };
+    std::vector<StreamCtx> ctx(num_streams);
+    for (size_t s = 0; s < num_streams; ++s) {
+        auto& st = ctx[s];
+        auto& strm = nets[s]->get_stream();
+        st.q = engine.allocate_memory(q_l);
+        st.k = engine.allocate_memory(k_l);
+        st.v = engine.allocate_memory(v_l);
+        st.state = engine.allocate_memory(state_l);
+        st.g = engine.allocate_memory(g_l);
+        st.b = engine.allocate_memory(b_l);
+        st.subseq = engine.allocate_memory(two_i32, allocation_type::usm_host);
+        st.blk = engine.allocate_memory(two_i32, allocation_type::usm_host);
+        st.blk_beg = engine.allocate_memory(two_i32, allocation_type::usm_host);
+        st.past = engine.allocate_memory(one_i32, allocation_type::usm_host);
+        st.cint = engine.allocate_memory(one_i32, allocation_type::usm_host);
+
+        st.ref_state = rg.generate_random_1d<ov::float16>(st.state->count(), -1, 1, 256);
+        write_stream_vec(strm, st.state, st.ref_state);
+        write_stream_vec(strm, st.subseq, std::vector<int32_t>{0, 1});
+        write_stream_vec(strm, st.blk, std::vector<int32_t>{static_cast<int32_t>(s), static_cast<int32_t>(s + 1)});
+        write_stream_vec(strm, st.blk_beg, std::vector<int32_t>{0, 2});
+        write_stream_vec(strm, st.past, std::vector<int32_t>{static_cast<int32_t>(5 + 10 * s)});
+        write_stream_vec(strm, st.cint, std::vector<int32_t>{2});
+
+        nets[s]->set_input_data("q", st.q);
+        nets[s]->set_input_data("k", st.k);
+        nets[s]->set_input_data("v", st.v);
+        nets[s]->set_input_data("state", st.state);
+        nets[s]->set_input_data("g", st.g);
+        nets[s]->set_input_data("beta", st.b);
+        nets[s]->set_input_data("subsequence_begins", st.subseq);
+        nets[s]->set_input_data("block_indices", st.blk);
+        nets[s]->set_input_data("block_indices_begins", st.blk_beg);
+        nets[s]->set_input_data("past_lens", st.past);
+        nets[s]->set_input_data("cache_interval", st.cint);
+    }
+
+    auto task_executor = std::make_shared<ov::threading::CPUStreamsExecutor>(ov::threading::IStreamsExecutor::Config{"gdn_ms", 2});
+    for (int32_t step = 0; step < 3; ++step) {
+        std::vector<std::vector<ov::float16>> q_step(num_streams), k_step(num_streams), v_step(num_streams), g_step(num_streams), b_step(num_streams);
+        for (size_t s = 0; s < num_streams; ++s) {
+            auto& strm = nets[s]->get_stream();
+            q_step[s] = rg.generate_random_1d<ov::float16>(qk_heads * head_size, -1, 1, 256);
+            k_step[s] = rg.generate_random_1d<ov::float16>(qk_heads * head_size, -1, 1, 256);
+            v_step[s] = rg.generate_random_1d<ov::float16>(v_heads * head_size, -1, 1, 256);
+            g_step[s] = rg.generate_random_1d<ov::float16>(v_heads, -1, 0, 256);
+            b_step[s] = rg.generate_random_1d<ov::float16>(v_heads, 0, 1, 256);
+            write_stream_vec(strm, ctx[s].q, q_step[s]);
+            write_stream_vec(strm, ctx[s].k, k_step[s]);
+            write_stream_vec(strm, ctx[s].v, v_step[s]);
+            write_stream_vec(strm, ctx[s].g, g_step[s]);
+            write_stream_vec(strm, ctx[s].b, b_step[s]);
+
+            const int32_t rd_blk = (static_cast<int32_t>(s) + step) % 3;
+            const int32_t wr_blk = rd_blk + 1;
+            write_stream_vec(strm, ctx[s].blk, std::vector<int32_t>{rd_blk, wr_blk});
+            static_cast<int32_t*>(ctx[s].past->buffer_ptr())[0] = static_cast<int32_t>(5 + 10 * s + step);
+        }
+
+        std::vector<memory::ptr> out_mems(num_streams);
+        std::vector<ov::threading::Task> tasks;
+        for (size_t s = 0; s < num_streams; ++s) {
+            tasks.push_back([&, s]() {
+                out_mems[s] = nets[s]->execute().at("paged_gdn").get_memory();
+                nets[s]->get_stream().finish();
+            });
+        }
+        task_executor->run_and_wait(tasks);
+
+        for (size_t s = 0; s < num_streams; ++s) {
+            const int32_t rd_blk = (static_cast<int32_t>(s) + step) % 3;
+            const int32_t wr_blk = rd_blk + 1;
+            std::vector<ov::float16> ref_output;
+            paged_gated_delta_net_gpu_test::run_reference(q_step[s],
+                                                          k_step[s],
+                                                          v_step[s],
+                                                          g_step[s],
+                                                          b_step[s],
+                                                          ctx[s].ref_state,
+                                                          {0, 1},
+                                                          {rd_blk, wr_blk},
+                                                          {0, 2},
+                                                          {static_cast<int32_t>(5 + 10 * s + step)},
+                                                          {2},
+                                                          qk_heads,
+                                                          v_heads,
+                                                          head_size,
+                                                          head_size,
+                                                          ref_output);
+
+            cldnn::mem_lock<ov::float16, mem_lock_type::read> out_lock(out_mems[s], nets[s]->get_stream());
+            for (size_t i = 0; i < ref_output.size(); ++i) {
+                const float expected = static_cast<float>(ref_output[i]);
+                ASSERT_LE(std::abs(static_cast<float>(out_lock[i]) - expected), atol + rtol * std::abs(expected))
+                    << "stream=" << s << " step=" << step << " i=" << i;
+            }
+        }
+    }
+
+    for (size_t s = 0; s < num_streams; ++s) {
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> state_lock(ctx[s].state, nets[s]->get_stream());
+        ASSERT_EQ(ctx[s].state->count(), ctx[s].ref_state.size());
+        for (size_t i = 0; i < ctx[s].ref_state.size(); ++i) {
+            const float expected = static_cast<float>(ctx[s].ref_state[i]);
+            ASSERT_LE(std::abs(static_cast<float>(state_lock[i]) - expected), atol + rtol * std::abs(expected))
+                << "stream=" << s << " state i=" << i;
+        }
+    }
+}
 
 }  // namespace

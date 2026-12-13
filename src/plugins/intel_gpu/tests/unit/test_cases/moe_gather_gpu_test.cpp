@@ -143,6 +143,70 @@ TEST(moe_unit, moe_gather_test_cached) {
     test_moe_gather<float>(true, 64);
 }
 
+TEST(moe_unit, moe_gather_test_gemma4_2816) {
+    test_moe_gather<float>(false, 2816);
+}
+
+TEST(moe_unit, moe_gather_test_coalesced_u2_100) {
+    test_moe_gather<float>(false, 100);
+}
+
+TEST(moe_unit, moe_gather_test_misaligned_view_256) {
+    auto& engine = get_test_engine();
+    if (!engine.supports_allocation(allocation_type::usm_device)) {
+        GTEST_SKIP() << "Requires USM subbuffer support";
+    }
+    constexpr size_t num_tokens = 12;
+    constexpr size_t hidden_size = 256;
+    constexpr int32_t top_k = 2;
+
+    ov::op::internal::MOECompressed::Config moe_config;
+    moe_config.top_k = top_k;
+    moe_config.hidden_size = hidden_size;
+    moe_config.num_expert = 8;
+    moe_config.has_batch_dim = false;
+
+    topology topo(input_layout("input", layout{ov::PartialShape{-1, static_cast<int64_t>(hidden_size)}, data_types::f16, format::bfyx}),
+                  input_layout("tokens_per_expert", layout{ov::PartialShape{-1}, data_types::i32, format::bfyx}),
+                  moe_gather("moe_gather", input_info("input"), input_info("tokens_per_expert"), moe_config));
+
+    auto cfg = get_test_default_config(engine);
+    cfg.set_property(ov::intel_gpu::optimize_data(true));
+    cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    cfg.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"moe_gather", {format::bfyx, "", impl_types::ocl}}}));
+    network net(engine, topo, cfg);
+
+    std::vector<ov::float16> raw_vals(num_tokens * hidden_size);
+    for (size_t i = 0; i < raw_vals.size(); ++i) {
+        raw_vals[i] = ov::float16(static_cast<float>((i * 3 + 1) % 37) * 0.125f);
+    }
+    auto parent = engine.allocate_memory(layout{ov::PartialShape{static_cast<int64_t>(raw_vals.size() + 1)}, data_types::f16, format::bfyx});
+    auto in_view = engine.create_subbuffer(
+        *parent,
+        layout{ov::PartialShape{static_cast<int64_t>(num_tokens), static_cast<int64_t>(hidden_size)}, data_types::f16, format::bfyx},
+        sizeof(ov::float16));
+    ASSERT_NE(reinterpret_cast<uintptr_t>(in_view->buffer_ptr()) % 16, 0u);
+    set_values(in_view, raw_vals);
+
+    std::vector<int32_t> tok_idx(num_tokens * top_k);
+    for (size_t i = 0; i < tok_idx.size(); ++i) {
+        tok_idx[i] = static_cast<int32_t>((i * 5) % num_tokens);
+    }
+    auto idx_mem = engine.allocate_memory(layout{ov::PartialShape{static_cast<int64_t>(tok_idx.size())}, data_types::i32, format::bfyx});
+    set_values(idx_mem, tok_idx);
+
+    net.set_input_data("input", in_view);
+    net.set_input_data("tokens_per_expert", idx_mem);
+    auto out_mem = net.execute().at("moe_gather").get_memory();
+    cldnn::mem_lock<ov::float16, mem_lock_type::read> out_ptr(out_mem, get_test_stream());
+    for (size_t r = 0; r < tok_idx.size(); ++r) {
+        const size_t src_t = static_cast<size_t>(tok_idx[r]);
+        for (size_t h = 0; h < hidden_size; ++h) {
+            ASSERT_EQ(out_ptr[r * hidden_size + h], raw_vals[src_t * hidden_size + h]) << "r=" << r << " h=" << h;
+        }
+    }
+}
+
 // Rank-3 hidden states whose token axis disagrees with has_batch_dim (e.g. PagedAttention [T,1,H] with has_batch_dim=true).
 // Runs prefill -> decode -> prefill on one network to also cover output buffer reuse across shape changes.
 static void test_moe_gather_rank3(bool has_batch_dim, bool tokens_first) {
