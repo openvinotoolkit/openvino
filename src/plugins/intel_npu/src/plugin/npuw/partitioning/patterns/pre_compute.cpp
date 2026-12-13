@@ -99,14 +99,27 @@ bool is_identity_reshape(const std::shared_ptr<ov::Node>& node) {
     return input_shape.is_static() && input_shape == node->get_output_partial_shape(0);
 }
 
+// RopeCache replaces Sin/Cos by [1, S, D] host inputs; the other users of the patterns accept any shape.
+opp::op::Predicate host_rows_predicate(bool host_rows) {
+    return host_rows ? opp::has_static_shape() && opp::shape_matches("[1, ?, ?]") : opp::op::Predicate();
+}
+
+// Only torch.cat([freqs, freqs], dim=-1) duplicates the frequencies. Another Concat (e.g. zero
+// padding for partial-rotary models) would make the second half of each row wrong.
+bool is_duplicating_concat(const ov::Output<ov::Node>& output) {
+    const auto* concat = output.get_node();
+    return concat->get_input_size() == 2 && concat->input_value(0) == concat->input_value(1);
+}
+
 bool replaceSinCosByInputs(const std::shared_ptr<ov::Model>& model,
                            const pre_compute::RopePatternDesc* rpe,
                            ov::npuw::rope::BlockDesc desc,
                            std::vector<ov::npuw::rope::BlockDesc>& blocks) {
+    // The pattern guarantees a static [1, S, D] shape. D depends on the matched frequencies,
+    // so the pattern cannot check it.
     const auto& shape = rpe->matched_sin->get_output_partial_shape(0);
-    if (!shape.is_static() || shape.rank() != 3 || shape[0] != 1 ||
-        static_cast<size_t>(shape[2].get_length()) != desc.row_width()) {
-        LOG_VERB("Skipping RoPE block: expected static [1,S," << desc.row_width() << "], got " << shape);
+    if (static_cast<size_t>(shape[2].get_length()) != desc.row_width()) {
+        LOG_VERB("Skipping RoPE block: expected row width " << desc.row_width() << ", got " << shape);
         return false;
     }
     desc.cos_input = std::string(pre_compute::rope_cos_prefix) + std::to_string(blocks.size());
@@ -122,8 +135,9 @@ bool replaceSinCosByInputs(const std::shared_ptr<ov::Model>& model,
         std::shared_ptr<ov::Node> output = param;
         if (trig->get_element_type() != ov::element::f16) {
             output = std::make_shared<ov::op::v0::Convert>(param, trig->get_element_type());
-            output->set_friendly_name(trig->get_friendly_name());
         }
+        // The last replacement node takes the original name; the input keeps its generated tensor name.
+        output->set_friendly_name(trig->get_friendly_name());
         ov::copy_runtime_info(trig, {param, output});
         ov::replace_node(trig, output);
         model->add_parameters({param});
@@ -143,8 +157,7 @@ bool replaceSinCosByInputs(const std::shared_ptr<ov::Model>& model,
 
 }  // namespace
 
-bool ov::npuw::patterns::pre_compute::RopePatternLLama2::is_valid_match(
-    const std::shared_ptr<ov::Node>& sin_input) const {
+bool ov::npuw::patterns::pre_compute::RopePatternLLama2::is_valid_match() const {
     // When the Broadcast was bypassed (optional `broadcast` matched directly on inv_freq),
     // matched_inv_freq is used as-is with no reshaping, so any extra non-singleton dim (e.g. a
     // real batch dim) would be silently flattened into the frequency axis,
@@ -158,19 +171,10 @@ bool ov::npuw::patterns::pre_compute::RopePatternLLama2::is_valid_match(
             return false;
         }
     }
-
-    // concat_2 matches any Concat following Transpose (2nd input unconstrained), but only
-    // torch.cat([freqs, freqs], dim=-1) - both inputs being the exact same tensor - actually
-    // duplicates the frequencies. Anything else (e.g. padding with zeros for partial-rotary
-    // models) must not be treated as duplication, or the cached LUT's second half would be wrong.
-    if (duplicate_freqs && sin_input->input_value(0) != sin_input->input_value(1)) {
-        return false;
-    }
-
     return true;
 }
 
-ov::npuw::patterns::pre_compute::RopePatternLLama2::RopePatternLLama2() : matcher("sin-cos-matcher") {
+ov::npuw::patterns::pre_compute::RopePatternLLama2::RopePatternLLama2(bool host_rows) : matcher("sin-cos-matcher") {
     auto shape_of = opp::wrap_type<ov::op::v3::ShapeOf>({opp::any_input()});
     auto gather = opp::wrap_type<ov::op::v8::Gather>({shape_of, opp::any_input(), opp::any_input()});
     auto concat_1 = opp::wrap_type<ov::op::v0::Concat>({gather, opp::any_input(), opp::any_input()});
@@ -193,9 +197,11 @@ ov::npuw::patterns::pre_compute::RopePatternLLama2::RopePatternLLama2() : matche
     auto transpose = opp::wrap_type<ov::op::v1::Transpose>({matmul, opp::any_input()});
     // Optional Concat between Transpose and Sin/Cos: present in LLama2-style RoPE
     // (torch.cat([freqs, freqs], dim=-1)), absent in GPT-style RoPE (inv_freq shape [1, n, 1]).
-    auto concat_2 = opp::optional<ov::op::v0::Concat>({transpose->output(0), opp::any_input()});
-    auto output_sin = opp::wrap_type<ov::op::v0::Sin>({concat_2});
-    auto output_cos = opp::wrap_type<ov::op::v0::Cos>({concat_2});
+    auto concat_2 =
+        opp::optional<ov::op::v0::Concat>({transpose->output(0), opp::any_input()},
+                                          opp::op::Predicate(is_duplicating_concat, "is_duplicating_concat"));
+    auto output_sin = opp::wrap_type<ov::op::v0::Sin>({concat_2}, host_rows_predicate(host_rows));
+    auto output_cos = opp::wrap_type<ov::op::v0::Cos>({concat_2}, host_rows_predicate(host_rows));
 
     bind_match = [OV_CAPTURE_CPY_AND_THIS](const auto& map_sin, const auto& map_cos) {
         this->matched_position_ids = map_sin.at(position_ids).get_node_shared_ptr();
@@ -214,10 +220,9 @@ ov::npuw::patterns::pre_compute::RopePatternLLama2::RopePatternLLama2() : matche
         auto sin_input = this->matched_sin->input_value(0).get_node_shared_ptr();
         this->duplicate_freqs = ov::is_type<ov::op::v0::Concat>(sin_input);
 
-        // The optional nodes above (`broadcast`, `concat_2`) make the pattern match graph shapes
-        // it can't actually handle correctly; reject those rather than silently miscomputing the
-        // LUT. is_valid_match() below holds both checks together to keep the vetoes in one place.
-        if (!is_valid_match(sin_input)) {
+        // A bypassed optional `broadcast` lets the pattern match inv_freq shapes that the pass
+        // can't handle correctly; reject those rather than silently computing wrong rows.
+        if (!is_valid_match()) {
             this->accept_match = false;
             return;
         }
@@ -229,7 +234,7 @@ ov::npuw::patterns::pre_compute::RopePatternLLama2::RopePatternLLama2() : matche
     matcher.register_patterns({output_sin, output_cos}, make_matcher_callback(output_sin, output_cos));
 }
 
-ov::npuw::patterns::pre_compute::LongRopePatternPhi::LongRopePatternPhi() : matcher("sin-cos-matcher") {
+ov::npuw::patterns::pre_compute::LongRopePatternPhi::LongRopePatternPhi(bool host_rows) : matcher("sin-cos-matcher") {
     auto MakeConstant = []() {
         return opp::wrap_type<ov::op::v0::Constant>();
     };
@@ -282,8 +287,8 @@ ov::npuw::patterns::pre_compute::LongRopePatternPhi::LongRopePatternPhi() : matc
     auto concat_2 = opp::wrap_type<ov::op::v0::Concat>(
         {transpose, opp::any_input()},
         opp::op::Predicate(is_valid_longrope_frequency_concat, "is_valid_longrope_frequency_concat"));
-    auto output_sin = opp::wrap_type<ov::op::v0::Sin>({concat_2});
-    auto output_cos = opp::wrap_type<ov::op::v0::Cos>({concat_2});
+    auto output_sin = opp::wrap_type<ov::op::v0::Sin>({concat_2}, host_rows_predicate(host_rows));
+    auto output_cos = opp::wrap_type<ov::op::v0::Cos>({concat_2}, host_rows_predicate(host_rows));
 
     bind_match = [OV_CAPTURE_CPY_AND_THIS](const auto& map_sin, const auto& map_cos) {
         this->matched_position_ids = map_sin.at(position_ids).get_node_shared_ptr();
@@ -307,7 +312,8 @@ ov::npuw::patterns::pre_compute::LongRopePatternPhi::LongRopePatternPhi() : matc
     matcher.register_patterns({output_sin, output_cos}, make_matcher_callback(output_sin, output_cos));
 }
 
-ov::npuw::patterns::pre_compute::LongRopePatternPhi_v5::LongRopePatternPhi_v5() : matcher("sin-cos-matcher") {
+ov::npuw::patterns::pre_compute::LongRopePatternPhi_v5::LongRopePatternPhi_v5(bool host_rows)
+    : matcher("sin-cos-matcher") {
     auto MakeConstant = []() {
         return opp::wrap_type<ov::op::v0::Constant>();
     };
@@ -368,8 +374,8 @@ ov::npuw::patterns::pre_compute::LongRopePatternPhi_v5::LongRopePatternPhi_v5() 
     auto concat_2 = opp::wrap_type<ov::op::v0::Concat>(
         {transpose, opp::any_input()},
         opp::op::Predicate(is_valid_longrope_frequency_concat, "is_valid_longrope_frequency_concat"));
-    auto output_sin = opp::wrap_type<ov::op::v0::Sin>({concat_2});
-    auto output_cos = opp::wrap_type<ov::op::v0::Cos>({concat_2});
+    auto output_sin = opp::wrap_type<ov::op::v0::Sin>({concat_2}, host_rows_predicate(host_rows));
+    auto output_cos = opp::wrap_type<ov::op::v0::Cos>({concat_2}, host_rows_predicate(host_rows));
 
     bind_match = [OV_CAPTURE_CPY_AND_THIS](const auto& map_sin, const auto& map_cos) {
         this->matched_position_ids = map_sin.at(position_ids).get_node_shared_ptr();
@@ -450,7 +456,7 @@ std::optional<uint64_t> ov::npuw::patterns::pre_compute::extract_longrope_contex
 
 ov::npuw::patterns::pre_compute::RopeCacheMatcher::RopeCacheMatcher(const std::shared_ptr<ov::Model>& model,
                                                                     std::vector<rope::BlockDesc>& blocks) {
-    auto rpe = std::make_shared<RopePatternLLama2>();
+    auto rpe = std::make_shared<RopePatternLLama2>(true);
 
     rpe->transform_cb = [&]() {
         rope::BlockDesc desc;
@@ -473,7 +479,7 @@ ov::npuw::patterns::pre_compute::RopeCacheMatcher::RopeCacheMatcher(const std::s
         has_long_block = replaceSinCosByInputs(model, rpe_desc, std::move(desc), blocks);
     };
 
-    auto long_rpe = std::make_shared<LongRopePatternPhi>();
+    auto long_rpe = std::make_shared<LongRopePatternPhi>(true);
 
     long_rpe->transform_cb = [&]() {
         if (has_long_block) {
@@ -487,7 +493,7 @@ ov::npuw::patterns::pre_compute::RopeCacheMatcher::RopeCacheMatcher(const std::s
     };
     long_rpe->run_on_model(model);
 
-    auto long_rpe_v5 = std::make_shared<LongRopePatternPhi_v5>();
+    auto long_rpe_v5 = std::make_shared<LongRopePatternPhi_v5>(true);
 
     long_rpe_v5->transform_cb = [&]() {
         if (has_long_block) {

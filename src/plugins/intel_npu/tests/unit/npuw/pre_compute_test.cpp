@@ -6,7 +6,6 @@
 
 #include <gtest/gtest.h>
 
-#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -14,6 +13,7 @@
 #include <sstream>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "common_test_utils/ov_test_utils.hpp"
@@ -308,15 +308,16 @@ std::shared_ptr<ov::Model> make_rope_model_non_duplicating_concat() {
 // already exported pre-broadcast to its final [1, half_dim, 1] shape, with no live
 // Broadcast node (and no ShapeOf->Gather->Concat shape-compute chain feeding it) - as
 // seen e.g. on Qwen3, where the exporter folds the broadcast away.
-std::shared_ptr<ov::Model> make_rope_model_no_broadcast(bool with_concat2) {
+std::shared_ptr<ov::Model> make_rope_model_no_broadcast(bool with_concat2,
+                                                        const ov::element::Type& precision = ov::element::f32) {
     auto position_ids = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::Shape{1, 4});
 
     // inv_freq already shaped as if Broadcast had run: [1, half_dim=2, 1]
-    auto inv_freq = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, 2, 1}, {0.5f, 0.1f});
+    auto inv_freq = ov::op::v0::Constant::create(precision, ov::Shape{1, 2, 1}, {0.5f, 0.1f});
 
     auto unsq_axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {1});
     auto unsqueeze = std::make_shared<ov::op::v0::Unsqueeze>(position_ids, unsq_axis);
-    auto convert = std::make_shared<ov::op::v0::Convert>(unsqueeze, ov::element::f32);
+    auto convert = std::make_shared<ov::op::v0::Convert>(unsqueeze, precision);
     auto matmul = std::make_shared<ov::op::v0::MatMul>(inv_freq, convert);  // [1,2,4]
     auto perm = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{3}, std::vector<int64_t>{0, 2, 1});
     auto transpose = std::make_shared<ov::op::v1::Transpose>(matmul, perm);  // [1,4,2]
@@ -363,100 +364,6 @@ std::shared_ptr<ov::Model> make_rope_model_no_broadcast_extra_batch_dim() {
         "llama2_rope_no_broadcast_extra_batch_dim_test_model");
 }
 
-bool has_input_name(const std::shared_ptr<ov::Model>& model, const std::string& name) {
-    const auto inputs = model->inputs();
-    return std::any_of(inputs.begin(), inputs.end(), [&name](const auto& input) {
-        const auto& names = input.get_names();
-        return std::any_of(names.begin(), names.end(), [&name](const auto& candidate) {
-            return candidate == name;
-        });
-    });
-}
-
-size_t count_ops_of_type_sin_cos(const std::shared_ptr<ov::Model>& model) {
-    const auto& ops = model->get_ops();
-    return static_cast<size_t>(std::count_if(ops.begin(), ops.end(), [](const auto& op) {
-        return ov::is_type<ov::op::v0::Sin>(op) || ov::is_type<ov::op::v0::Cos>(op);
-    }));
-}
-
-// Every LongRoPE model, old or new pattern, must end up with the same shape of result:
-// no Sin/Cos and no Select left, and two named cos/sin inputs instead.
-void expect_longrope_lut_inputs(const std::shared_ptr<ov::Model>& model) {
-    EXPECT_EQ(count_ops_of_type_sin_cos(model), 0u);
-    const auto& ops = model->get_ops();
-    EXPECT_EQ(std::count_if(ops.begin(),
-                            ops.end(),
-                            [](const auto& op) {
-                                return ov::is_type<ov::op::v1::Select>(op);
-                            }),
-              0)
-        << "the short/long Select is decided on the host now";
-    EXPECT_TRUE(has_input_name(model, "npuw_rope_cos_0"));
-    EXPECT_TRUE(has_input_name(model, "npuw_rope_sin_0"));
-    EXPECT_FALSE(has_input_name(model, "npuw_longrope_input"));
-    for (const auto& op : ops) {
-        EXPECT_FALSE(ov::is_type<ov::op::v8::Gather>(op));
-        if (auto constant = ov::as_type_ptr<ov::op::v0::Constant>(op)) {
-            EXPECT_NE(constant->get_element_type(), ov::element::f16);
-        }
-    }
-}
-
-void expect_rope_inputs(const std::shared_ptr<ov::Model>& model, const std::vector<ov::npuw::rope::BlockDesc>& blocks) {
-    EXPECT_EQ(count_ops_of_type_sin_cos(model), 0u);
-    for (const auto& op : model->get_ops()) {
-        EXPECT_FALSE(ov::is_type<ov::op::v8::Gather>(op));
-        if (auto constant = ov::as_type_ptr<ov::op::v0::Constant>(op)) {
-            EXPECT_NE(constant->get_element_type(), ov::element::f16);
-        }
-    }
-    for (size_t i = 0; i < blocks.size(); ++i) {
-        const auto& desc = blocks[i];
-        EXPECT_EQ(desc.cos_input, "npuw_rope_cos_" + std::to_string(i));
-        EXPECT_EQ(desc.sin_input, "npuw_rope_sin_" + std::to_string(i));
-        for (const auto& name : {desc.cos_input, desc.sin_input}) {
-            const auto port = model->input(name);
-            EXPECT_TRUE(ov::is_type<ov::op::v0::Parameter>(port.get_node()));
-            EXPECT_EQ(port.get_node()->get_friendly_name(), name);
-            EXPECT_EQ(port.get_element_type(), ov::element::f16);
-            EXPECT_EQ(port.get_shape(), (ov::Shape{1, 4, desc.row_width()}));
-        }
-    }
-}
-
-TEST(PreComputeTest, RopeCacheTransformsLongRopeV5Pattern) {
-    auto model = make_longrope_v5_model({1.0f, 2.0f}, {4.0f, 5.0f}, {0.5f, 1.0f}, {2.0f});
-
-    ov::npuw::patterns::pre_compute::RopeCache pass;
-    ASSERT_NO_THROW(pass.run_on_model(model));
-
-    expect_longrope_lut_inputs(model);
-
-    ASSERT_EQ(pass.blocks().size(), 1u);
-    const auto& tables = pass.blocks()[0];
-    EXPECT_EQ(tables.row_width(), 4u);
-    // short = (factor * multiply) ^ power, long likewise
-    EXPECT_EQ(tables.inv_freq, (std::vector<float>{0.25f, 4.0f}));
-    EXPECT_EQ(tables.inv_freq_long, (std::vector<float>{4.0f, 25.0f}));
-}
-
-TEST(PreComputeTest, RopeCacheTransformsLongRopePhiPattern) {
-    auto model = make_longrope_phi_model({0.5f, 0.25f}, {0.1f, 0.05f}, /*context_limit=*/4096);
-
-    ov::npuw::patterns::pre_compute::RopeCache pass;
-    ASSERT_NO_THROW(pass.run_on_model(model));
-
-    expect_longrope_lut_inputs(model);
-
-    ASSERT_EQ(pass.blocks().size(), 1u);
-    const auto& tables = pass.blocks()[0];
-    EXPECT_EQ(tables.row_width(), 4u);
-    // The old pattern's constants already are the inverse frequencies.
-    EXPECT_EQ(tables.inv_freq, (std::vector<float>{0.5f, 0.25f}));
-    EXPECT_EQ(tables.inv_freq_long, (std::vector<float>{0.1f, 0.05f}));
-}
-
 namespace pc = ov::npuw::patterns::pre_compute;
 
 std::shared_ptr<ov::Model> make_rope_position_reshape_model(const ov::Shape& position_shape,
@@ -483,32 +390,101 @@ std::shared_ptr<ov::Model> make_rope_position_reshape_model(const ov::Shape& pos
 }
 
 std::shared_ptr<ov::Model> make_rope_cache_reference(const std::shared_ptr<ov::Model>& original,
-                                                     const std::vector<float>& inv_freq_values) {
-    auto position_ids =
-        std::make_shared<ov::op::v0::Parameter>(ov::element::i64, original->get_parameters()[0]->get_partial_shape());
-    const size_t rotary_ndims = inv_freq_values.size() * 2;
-    const ov::Shape rows_shape{1, original->get_output_shape(0)[1], rotary_ndims};
-    auto cos = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, rows_shape);
-    auto sin = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, rows_shape);
-    cos->output(0).set_names({"npuw_rope_cos_0"});
-    sin->output(0).set_names({"npuw_rope_sin_0"});
-    auto convert_cos = std::make_shared<ov::op::v0::Convert>(cos, ov::element::f32);
-    auto convert_sin = std::make_shared<ov::op::v0::Convert>(sin, ov::element::f32);
-    auto sin_result = std::make_shared<ov::op::v0::Result>(convert_sin);
-    auto cos_result = std::make_shared<ov::op::v0::Result>(convert_cos);
-    sin_result->set_friendly_name(original->get_results()[0]->get_friendly_name());
-    cos_result->set_friendly_name(original->get_results()[1]->get_friendly_name());
-    return std::make_shared<ov::Model>(ov::ResultVector{sin_result, cos_result},
-                                       ov::ParameterVector{position_ids, cos, sin});
+                                                     const std::vector<size_t>& row_widths,
+                                                     const std::vector<std::pair<size_t, size_t>>& result_pairs = {}) {
+    auto retained = original->clone();
+    auto parameters = retained->get_parameters();
+    ov::OutputVector outputs;
+    for (const auto& result : retained->get_results()) {
+        outputs.push_back(result->input_value(0));
+    }
+    for (size_t i = 0; i < row_widths.size(); ++i) {
+        const auto indices = result_pairs.empty() ? std::make_pair(2 * i, 2 * i + 1) : result_pairs.at(i);
+        const ov::Shape rows_shape{1, original->get_output_shape(indices.first)[1], row_widths[i]};
+        for (const bool is_cos : {true, false}) {
+            const size_t index = is_cos ? indices.second : indices.first;
+            const auto trig = original->get_results()[index]->input_value(0);
+            const auto name = std::string(is_cos ? pc::rope_cos_prefix : pc::rope_sin_prefix) + std::to_string(i);
+            auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, rows_shape);
+            input->set_friendly_name(name);
+            input->output(0).set_names({name});
+            parameters.push_back(input);
+            std::shared_ptr<ov::Node> output = input;
+            if (trig.get_element_type() == ov::element::f32) {
+                output = std::make_shared<ov::op::v0::Convert>(input, ov::element::f32);
+                output->output(0).set_names(trig.get_names());
+            } else {
+                auto names = trig.get_names();
+                names.insert(name);
+                input->output(0).set_names(names);
+            }
+            output->set_friendly_name(trig.get_node()->get_friendly_name());
+            outputs[index] = output;
+        }
+    }
+    ov::ResultVector results;
+    for (size_t i = 0; i < outputs.size(); ++i) {
+        auto result = std::make_shared<ov::op::v0::Result>(outputs[i]);
+        result->set_friendly_name(original->get_results()[i]->get_friendly_name());
+        results.push_back(result);
+    }
+    return std::make_shared<ov::Model>(results, parameters);
 }
 
-class RopeCachePositionReshapeTest : public TransformationTestsF {
+class RopeCacheTest : public TransformationTestsF {
 protected:
     void SetUp() override {
         TransformationTestsF::SetUp();
         comparator.enable(FunctionsComparator::CONST_VALUES);
         comparator.enable(FunctionsComparator::ATTRIBUTES);
-        manager.register_pass<pc::RopeCache>();
+        pass = manager.register_pass<pc::RopeCache>();
+    }
+
+    void TearDown() override {
+        TransformationTestsF::TearDown();
+        ASSERT_EQ(pass->blocks().size(), expected_blocks.size());
+        for (size_t i = 0; i < expected_blocks.size(); ++i) {
+            EXPECT_EQ(pass->blocks()[i], expected_blocks[i]);
+            EXPECT_EQ(pass->blocks()[i].row_width(), expected_blocks[i].row_width());
+        }
+    }
+
+    void expect_cache(const std::vector<std::vector<float>>& inv_freqs,
+                      bool duplicate = true,
+                      const std::vector<std::vector<float>>& long_freqs = {},
+                      const std::vector<std::pair<size_t, size_t>>& result_pairs = {}) {
+        model->get_parameters().back()->output(0).set_names({"position_ids"});
+        size_t tensor_index = 0;
+        for (const auto& node : model->get_ordered_ops()) {
+            for (auto output : node->outputs()) {
+                if (output.get_names().empty()) {
+                    output.set_names({"rope_original_" + std::to_string(tensor_index)});
+                }
+                ++tensor_index;
+            }
+        }
+        std::vector<size_t> row_widths;
+        for (size_t i = 0; i < inv_freqs.size(); ++i) {
+            expected_blocks.push_back({"npuw_rope_cos_" + std::to_string(i),
+                                       "npuw_rope_sin_" + std::to_string(i),
+                                       "position_ids",
+                                       inv_freqs[i],
+                                       long_freqs.empty() ? std::vector<float>{} : long_freqs.at(i),
+                                       duplicate});
+            row_widths.push_back(inv_freqs[i].size() * (duplicate ? 2 : 1));
+        }
+        model_ref = make_rope_cache_reference(model, row_widths, result_pairs);
+        comparator.enable(FunctionsComparator::TENSOR_NAMES);
+    }
+
+    std::shared_ptr<pc::RopeCache> pass;
+    std::vector<ov::npuw::rope::BlockDesc> expected_blocks;
+};
+
+class RopeCachePositionReshapeTest : public RopeCacheTest {
+protected:
+    void SetUp() override {
+        RopeCacheTest::SetUp();
         inv_freq_values.resize(48);
         for (size_t k = 0; k < inv_freq_values.size(); ++k) {
             inv_freq_values[k] = std::pow(10000.0f, -static_cast<float>(k) / inv_freq_values.size());
@@ -516,7 +492,7 @@ protected:
     }
 
     void expect_cache() {
-        model_ref = make_rope_cache_reference(model, inv_freq_values);
+        RopeCacheTest::expect_cache({inv_freq_values});
     }
 
     std::vector<float> inv_freq_values;
@@ -543,13 +519,7 @@ TEST_F(RopeCachePositionReshapeTest, RopeCacheLeavesNonIdentityPositionReshapeUn
     model = make_rope_position_reshape_model({2, 2}, {1, 4}, false, inv_freq_values);
 }
 
-class RopeCacheOutputShapeTest : public TransformationTestsF {
-protected:
-    void SetUp() override {
-        TransformationTestsF::SetUp();
-        manager.register_pass<pc::RopeCache>();
-    }
-};
+class RopeCacheOutputShapeTest : public RopeCacheTest {};
 
 TEST_F(RopeCacheOutputShapeTest, DynamicSequenceStaysDynamic) {
     model = make_rope_model_no_broadcast(true);
@@ -593,65 +563,22 @@ void set_longrope_transpose_order(const std::shared_ptr<ov::Model>& model,
     model->validate_nodes_and_infer_types();
 }
 
-std::shared_ptr<ov::Model> make_longrope_cache_reference(const std::shared_ptr<ov::Model>& original,
-                                                         size_t rotary_ndims) {
-    auto position_ids =
-        std::make_shared<ov::op::v0::Parameter>(ov::element::i32, original->get_parameters()[0]->get_partial_shape());
-    position_ids->output(0).set_names(original->get_parameters()[0]->output(0).get_names());
-    const ov::Shape lut_shape{1, original->get_output_shape(0)[1], rotary_ndims};
-    auto cos = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, lut_shape);
-    auto sin = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, lut_shape);
-    cos->set_friendly_name("npuw_rope_cos_0");
-    sin->set_friendly_name("npuw_rope_sin_0");
-    cos->output(0).set_names({"npuw_rope_cos_0"});
-    sin->output(0).set_names({"npuw_rope_sin_0"});
-    auto convert_cos = std::make_shared<ov::op::v0::Convert>(cos, ov::element::f32);
-    auto convert_sin = std::make_shared<ov::op::v0::Convert>(sin, ov::element::f32);
-    auto sin_result = std::make_shared<ov::op::v0::Result>(convert_sin);
-    auto cos_result = std::make_shared<ov::op::v0::Result>(convert_cos);
-    sin_result->set_friendly_name(original->get_results()[0]->get_friendly_name());
-    cos_result->set_friendly_name(original->get_results()[1]->get_friendly_name());
-    return std::make_shared<ov::Model>(ov::ResultVector{sin_result, cos_result},
-                                       ov::ParameterVector{position_ids, cos, sin});
+class LongRopeCacheTest : public RopeCacheTest {
+protected:
+    void expect_cache(const std::vector<float>& short_freq, const std::vector<float>& long_freq) {
+        RopeCacheTest::expect_cache({short_freq}, true, {long_freq});
+    }
+};
+
+TEST_F(LongRopeCacheTest, RopeCacheTransformsLongRopeV5Pattern) {
+    model = make_longrope_v5_model({1.0f, 2.0f}, {4.0f, 5.0f}, {0.5f, 1.0f}, {2.0f});
+    expect_cache({0.25f, 4.0f}, {4.0f, 25.0f});
 }
 
-class LongRopeCacheTest : public TransformationTestsF {
-protected:
-    void SetUp() override {
-        TransformationTestsF::SetUp();
-        comparator.enable(FunctionsComparator::CONST_VALUES);
-        comparator.enable(FunctionsComparator::ATTRIBUTES);
-        pass = manager.register_pass<pc::RopeCache>();
-    }
-
-    void TearDown() override {
-        TransformationTestsF::TearDown();
-        if (!expected_tables.inv_freq.empty()) {
-            ASSERT_EQ(pass->blocks().size(), 1u);
-            EXPECT_EQ(pass->blocks()[0], expected_tables);
-            EXPECT_TRUE(has_input_name(model, "npuw_rope_cos_0"));
-            EXPECT_TRUE(has_input_name(model, "npuw_rope_sin_0"));
-            EXPECT_FALSE(has_input_name(model, "npuw_longrope_input"));
-        } else {
-            EXPECT_TRUE(pass->blocks().empty());
-        }
-    }
-
-    void expect_cache(const std::vector<float>& short_freq, const std::vector<float>& long_freq) {
-        expected_tables.cos_input = "npuw_rope_cos_0";
-        expected_tables.sin_input = "npuw_rope_sin_0";
-        expected_tables.position_ids_input = "position_ids";
-        expected_tables.duplicate = true;
-        expected_tables.inv_freq = short_freq;
-        expected_tables.inv_freq_long = long_freq;
-        model->get_parameters()[0]->output(0).set_names({"position_ids"});
-        model_ref = make_longrope_cache_reference(model, expected_tables.row_width());
-        comparator.enable(FunctionsComparator::TENSOR_NAMES);
-    }
-
-    std::shared_ptr<pc::RopeCache> pass;
-    ov::npuw::rope::BlockDesc expected_tables;
-};
+TEST_F(LongRopeCacheTest, RopeCacheTransformsLongRopePhiPattern) {
+    model = make_longrope_phi_model({0.5f, 0.25f}, {0.1f, 0.05f}, /*context_limit=*/4096);
+    expect_cache({0.5f, 0.25f}, {0.1f, 0.05f});
+}
 
 TEST_F(LongRopeCacheTest, RopeCacheTransformsLongRopeV5PatternWithoutBroadcastChain) {
     model = make_longrope_v5_model(std::vector<float>(48, 1.0f),
@@ -671,6 +598,15 @@ TEST_F(LongRopeCacheTest, RopeCacheTransformsLongRopePhiPatternWithoutBroadcastC
 }
 
 class LongRopeCacheVariantTest : public LongRopeCacheTest, public testing::WithParamInterface<bool> {};
+
+TEST_P(LongRopeCacheVariantTest, ExtractsContextLimitWithDynamicSequenceWithoutCachingRows) {
+    model = make_longrope_no_broadcast_model(GetParam());
+    model->get_parameters()[0]->set_partial_shape(ov::PartialShape{1, ov::Dimension::dynamic()});
+    model->validate_nodes_and_infer_types();
+    ASSERT_TRUE(model->get_output_partial_shape(0).is_dynamic());
+    ASSERT_TRUE(model->get_output_partial_shape(1).is_dynamic());
+    EXPECT_EQ(pc::extract_longrope_context_limit(model), std::optional<uint64_t>{GetParam() ? 4u : 4096u});
+}
 
 TEST_P(LongRopeCacheVariantTest, RopeCacheLeavesLongRopeNonDuplicatingConcatUntouched) {
     model = make_longrope_no_broadcast_model(GetParam());
@@ -975,177 +911,96 @@ TEST(PreComputeTest, RopeCacheThrowsOnNonScalarPowerInLongRopeV5) {
 
 // Verifies that the merged RopePatternLLama2 correctly detects and removes the
 // LLama2-style sin/cos subgraph (with Concat_2 present, duplicate_freqs=true).
-TEST(PreComputeTest, RopeCacheTransformsLLama2Pattern) {
-    auto model = make_rope_model(/*with_concat2=*/true);
-
-    ov::npuw::patterns::pre_compute::RopeCache pass;
-    ASSERT_NO_THROW(pass.run_on_model(model));
-
-    const auto& ops = model->get_ops();
-    const auto sin_count = std::count_if(ops.begin(), ops.end(), [](const auto& op) {
-        return ov::is_type<ov::op::v0::Sin>(op);
-    });
-    const auto cos_count = std::count_if(ops.begin(), ops.end(), [](const auto& op) {
-        return ov::is_type<ov::op::v0::Cos>(op);
-    });
-
-    EXPECT_EQ(sin_count, 0);
-    EXPECT_EQ(cos_count, 0);
-    ASSERT_EQ(pass.blocks().size(), 1u);
-    EXPECT_TRUE(pass.blocks()[0].duplicate);
-    EXPECT_EQ(pass.blocks()[0].inv_freq, (std::vector<float>{0.5f, 0.1f}));
-    EXPECT_TRUE(pass.blocks()[0].inv_freq_long.empty());
-    expect_rope_inputs(model, pass.blocks());
+TEST_F(RopeCacheTest, RopeCacheTransformsLLama2Pattern) {
+    model = make_rope_model(/*with_concat2=*/true);
+    expect_cache({{0.5f, 0.1f}});
 }
 
 // Verifies that the merged RopePatternLLama2 correctly detects and removes the
 // GPT-style sin/cos subgraph (Concat_2 absent, duplicate_freqs=false).
-TEST(PreComputeTest, RopeCacheTransformsGPTPattern) {
-    auto model = make_rope_model(/*with_concat2=*/false);
-
-    ov::npuw::patterns::pre_compute::RopeCache pass;
-    ASSERT_NO_THROW(pass.run_on_model(model));
-
-    const auto& ops = model->get_ops();
-    const auto sin_count = std::count_if(ops.begin(), ops.end(), [](const auto& op) {
-        return ov::is_type<ov::op::v0::Sin>(op);
-    });
-    const auto cos_count = std::count_if(ops.begin(), ops.end(), [](const auto& op) {
-        return ov::is_type<ov::op::v0::Cos>(op);
-    });
-
-    EXPECT_EQ(sin_count, 0);
-    EXPECT_EQ(cos_count, 0);
-    ASSERT_EQ(pass.blocks().size(), 1u);
-    EXPECT_FALSE(pass.blocks()[0].duplicate);
-    EXPECT_EQ(pass.blocks()[0].inv_freq, (std::vector<float>{0.5f, 0.1f}));
-    expect_rope_inputs(model, pass.blocks());
+TEST_F(RopeCacheTest, RopeCacheTransformsGPTPattern) {
+    model = make_rope_model(/*with_concat2=*/false);
+    expect_cache({{0.5f, 0.1f}}, false);
 }
 
 // A model can contain more than one independent RoPE block (e.g. Gemma 4's hybrid attention)
 // and every block must be cached, not just the first.
-TEST(PreComputeTest, RopeCacheTransformsTwoIndependentRopeBlocks) {
-    auto model = make_multi_rope_model({{0.5f, 0.1f}, {0.2f, 0.05f}});
-
-    ov::npuw::patterns::pre_compute::RopeCache pass;
-    ASSERT_NO_THROW(pass.run_on_model(model));
-
-    EXPECT_EQ(count_ops_of_type_sin_cos(model), 0u) << "both RoPE blocks must be cached, not just the first";
-
-    ASSERT_EQ(pass.blocks().size(), 2u);
-    EXPECT_NE(pass.blocks()[0].inv_freq, pass.blocks()[1].inv_freq);
-    expect_rope_inputs(model, pass.blocks());
-}
-
-std::vector<float> read_cache_row(const ov::Output<ov::Node>& result_input,
-                                  size_t row,
-                                  const std::vector<ov::npuw::rope::BlockDesc>& blocks) {
-    const auto param = result_input.get_node()->input_value(0);
-    const auto& name = param.get_any_name();
-    const auto it = std::find_if(blocks.begin(), blocks.end(), [&](const auto& desc) {
-        return desc.cos_input == name || desc.sin_input == name;
-    });
-    OPENVINO_ASSERT(it != blocks.end(), "Expected a host-fed RoPE Parameter");
-    const bool is_cos = it->cos_input == name;
-    std::vector<float> values(it->row_width());
-    for (size_t k = 0; k < values.size(); ++k) {
-        const float x = it->inv_freq[k % it->inv_freq.size()] * static_cast<float>(row);
-        values[k] = static_cast<float>(ov::float16(is_cos ? std::cos(x) : std::sin(x)));
-    }
-    return values;
+TEST_F(RopeCacheTest, RopeCacheTransformsTwoIndependentRopeBlocks) {
+    model = make_multi_rope_model({{0.5f, 0.1f}, {0.2f, 0.05f}});
+    expect_cache({{0.2f, 0.05f}, {0.5f, 0.1f}}, true, {}, {{2, 3}, {0, 1}});
 }
 
 // Match pairing must key off the shared input node, not vector index - MultiMatcher doesn't
 // guarantee a block's Sin and Cos land at the same index. Results are ordered here so naive
 // index-based pairing would cross-wire the two blocks' caches.
-TEST(PreComputeTest, RopeCacheTransformsTwoIndependentRopeBlocksWithScrambledMatchOrder) {
-    auto model = make_multi_rope_model({{0.5f, 0.1f}, {0.2f, 0.05f}},
-                                       /*result_order=*/{{0, false}, {1, false}, {1, true}, {0, true}});
-
-    ov::npuw::patterns::pre_compute::RopeCache pass;
-    ASSERT_NO_THROW(pass.run_on_model(model));
-
-    const auto& results = model->get_results();
-    auto sin0 = read_cache_row(results[0]->input_value(0), /*row=*/1, pass.blocks());
-    auto sin1 = read_cache_row(results[1]->input_value(0), /*row=*/1, pass.blocks());
-    auto cos1 = read_cache_row(results[2]->input_value(0), /*row=*/1, pass.blocks());
-    auto cos0 = read_cache_row(results[3]->input_value(0), /*row=*/1, pass.blocks());
-
-    for (size_t k = 0; k < sin0.size(); ++k) {
-        EXPECT_NEAR(cos0[k] * cos0[k] + sin0[k] * sin0[k], 1.0f, 0.01f) << "block 0 cos/sin mismatch at " << k;
-        EXPECT_NEAR(cos1[k] * cos1[k] + sin1[k] * sin1[k], 1.0f, 0.01f) << "block 1 cos/sin mismatch at " << k;
-    }
+TEST_F(RopeCacheTest, RopeCacheTransformsTwoIndependentRopeBlocksWithScrambledMatchOrder) {
+    model = make_multi_rope_model({{0.5f, 0.1f}, {0.2f, 0.05f}},
+                                  /*result_order=*/{{0, false}, {1, false}, {1, true}, {0, true}});
+    expect_cache({{0.2f, 0.05f}, {0.5f, 0.1f}}, true, {}, {{1, 2}, {0, 3}});
 }
 
 // A pattern match without its sin/cos counterpart (e.g. an unrelated Cos-only computation that
 // coincidentally matches the same antecedent chain) must be left in place, not rejected.
-TEST(PreComputeTest, RopeCacheLeavesUnpairedCosUntouched) {
-    auto model = make_rope_model_with_lone_cos({0.5f, 0.1f}, {0.2f, 0.05f});
-
-    ov::npuw::patterns::pre_compute::RopeCache pass;
-    ASSERT_NO_THROW(pass.run_on_model(model));
-
-    const auto& ops = model->get_ops();
-    EXPECT_EQ(std::count_if(ops.begin(),
-                            ops.end(),
-                            [](const auto& op) {
-                                return ov::is_type<ov::op::v0::Sin>(op);
-                            }),
-              0)
-        << "the paired Sin must be cached away";
-    EXPECT_EQ(std::count_if(ops.begin(),
-                            ops.end(),
-                            [](const auto& op) {
-                                return ov::is_type<ov::op::v0::Cos>(op);
-                            }),
-              1)
-        << "only the lone, unpaired Cos should remain";
+TEST_F(RopeCacheTest, RopeCacheLeavesUnpairedCosUntouched) {
+    model = make_rope_model_with_lone_cos({0.5f, 0.1f}, {0.2f, 0.05f});
+    expect_cache({{0.5f, 0.1f}});
 }
 
 // Qwen3-style export: inv_freq is already a pre-broadcast Constant, no live Broadcast
 // node and no ShapeOf->Gather->Concat chain feeding it. The matcher must still fire via
 // the optional Broadcast's fallback to matching inv_freq's output directly.
-TEST(PreComputeTest, RopeCacheTransformsLLama2PatternWithoutBroadcastChain) {
-    auto model = make_rope_model_no_broadcast(/*with_concat2=*/true);
-
-    ov::npuw::patterns::pre_compute::RopeCache pass;
-    ASSERT_NO_THROW(pass.run_on_model(model));
-
-    expect_rope_inputs(model, pass.blocks());
+TEST_F(RopeCacheTest, RopeCacheTransformsLLama2PatternWithoutBroadcastChain) {
+    model = make_rope_model_no_broadcast(/*with_concat2=*/true);
+    expect_cache({{0.5f, 0.1f}});
 }
 
-TEST(PreComputeTest, RopeCacheTransformsGPTPatternWithoutBroadcastChain) {
-    auto model = make_rope_model_no_broadcast(/*with_concat2=*/false);
-
-    ov::npuw::patterns::pre_compute::RopeCache pass;
-    ASSERT_NO_THROW(pass.run_on_model(model));
-
-    expect_rope_inputs(model, pass.blocks());
+TEST_F(RopeCacheTest, RopeCacheTransformsGPTPatternWithoutBroadcastChain) {
+    model = make_rope_model_no_broadcast(/*with_concat2=*/false);
+    expect_cache({{0.5f, 0.1f}}, false);
 }
 
 // When the Broadcast is bypassed, inv_freq must still have only the supported singleton
 // batch dim - anything else (e.g. a real batch dim) would be silently flattened into the
 // frequency axis, corrupting the row shape. The matcher must leave
 // Sin/Cos untouched rather than misfire on such a constant.
-TEST(PreComputeTest, RopeCacheLeavesNonSingletonBatchInvFreqUntouched) {
-    auto model = make_rope_model_no_broadcast_extra_batch_dim();
-
-    ov::npuw::patterns::pre_compute::RopeCache pass;
-    ASSERT_NO_THROW(pass.run_on_model(model));
-
-    EXPECT_EQ(count_ops_of_type_sin_cos(model), 2u) << "Sin/Cos must stay as-is, not be wrongly replaced by the LUT";
+TEST_F(RopeCacheTest, RopeCacheLeavesNonSingletonBatchInvFreqUntouched) {
+    model = make_rope_model_no_broadcast_extra_batch_dim();
 }
 
 // A Concat following Transpose whose 2nd input isn't the same tensor (e.g. zero-padding for
 // partial-rotary models) must not be mistaken for freq duplication - the LUT's second half
 // would otherwise be wrong. The matcher must leave Sin/Cos untouched rather than misfire.
-TEST(PreComputeTest, RopeCacheLeavesNonDuplicatingConcatUntouched) {
-    auto model = make_rope_model_non_duplicating_concat();
-
-    ov::npuw::patterns::pre_compute::RopeCache pass;
-    ASSERT_NO_THROW(pass.run_on_model(model));
-
-    EXPECT_EQ(count_ops_of_type_sin_cos(model), 2u) << "Sin/Cos must stay as-is, not be wrongly replaced by the LUT";
+TEST_F(RopeCacheTest, RopeCacheLeavesNonDuplicatingConcatUntouched) {
+    model = make_rope_model_non_duplicating_concat();
 }
+
+class RopeCachePrecisionTest : public RopeCacheTest, public testing::WithParamInterface<ov::element::Type> {
+protected:
+    void TearDown() override {
+        RopeCacheTest::TearDown();
+        for (const bool is_cos : {true, false}) {
+            const std::string input_name = is_cos ? "npuw_rope_cos_0" : "npuw_rope_sin_0";
+            const std::string original_name = is_cos ? "original_cos" : "original_sin";
+            EXPECT_EQ(model->input(input_name).get_node()->get_friendly_name(),
+                      GetParam() == ov::element::f16 ? original_name : input_name);
+        }
+    }
+};
+
+TEST_P(RopeCachePrecisionTest, PreservesSinCosFriendlyNames) {
+    model = make_rope_model_no_broadcast(true, GetParam());
+    model->get_results()[0]->input_value(0).get_node()->set_friendly_name("original_sin");
+    model->get_results()[1]->input_value(0).get_node()->set_friendly_name("original_cos");
+    const float second_frequency = GetParam() == ov::element::f16 ? static_cast<float>(ov::float16(0.1f)) : 0.1f;
+    expect_cache({{0.5f, second_frequency}});
+    comparator.enable(FunctionsComparator::NAMES);
+}
+
+INSTANTIATE_TEST_SUITE_P(RopeCache,
+                         RopeCachePrecisionTest,
+                         testing::Values(ov::element::f16, ov::element::f32),
+                         [](const testing::TestParamInfo<ov::element::Type>& info) {
+                             return info.param.get_type_name();
+                         });
 
 }  // namespace

@@ -91,14 +91,14 @@ public:
 class RopePatternLLama2 : public RopePatternDesc {
     ov::pass::MultiMatcher matcher;
 
-    // Rejects matches that structurally fit the pattern but whose optional nodes (`broadcast`,
-    // `concat_2`) carry a shape/semantics the rest of the pass can't handle correctly - see
-    // RopePatternLLama2() for the specific cases. `sin_input` is matched_sin's direct input.
-    bool is_valid_match(const std::shared_ptr<ov::Node>& sin_input) const;
+    // Rejects matches where the optional `broadcast` was bypassed and inv_freq has a shape the
+    // rest of the pass can't handle correctly - see RopePatternLLama2() for the case.
+    bool is_valid_match() const;
 
 public:
     using RopePatternDesc::transform_cb;
-    RopePatternLLama2();
+    // host_rows: match only Sin/Cos with a static [1, S, D] output, which RopeCache can feed from the host.
+    explicit RopePatternLLama2(bool host_rows = false);
     bool run_on_model(const std::shared_ptr<ov::Model>& m) {
         return matcher.run_on_model(m);
     }
@@ -109,7 +109,7 @@ class LongRopePatternPhi : public LongRopePatternDesc {
 
 public:
     using LongRopePatternDesc::transform_cb;
-    LongRopePatternPhi();
+    explicit LongRopePatternPhi(bool host_rows = false);
     bool run_on_model(const std::shared_ptr<ov::Model>& m) {
         return matcher.run_on_model(m);
     }
@@ -120,7 +120,7 @@ class LongRopePatternPhi_v5 : public LongRopev5PatternDesc {
 
 public:
     using LongRopev5PatternDesc::transform_cb;
-    LongRopePatternPhi_v5();
+    explicit LongRopePatternPhi_v5(bool host_rows = false);
     bool run_on_model(const std::shared_ptr<ov::Model>& m) {
         return matcher.run_on_model(m);
     }
