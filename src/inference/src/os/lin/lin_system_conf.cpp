@@ -833,6 +833,9 @@ void parse_freq_info_linux(const std::vector<std::vector<std::string>> system_in
         if (_sockets > 1) {
             _proc_type_table.resize(_sockets + 1, std::vector<int>({0, 0, 0, 0, 0, -1, -1}));
             for (int n = 0; n < _processors; n++) {
+                if (_cpu_mapping_table[n][CPU_MAP_CORE_TYPE] < 0) {
+                    continue;  // offline processor
+                }
                 _proc_type_table[0][ALL_PROC]++;
                 _proc_type_table[_cpu_mapping_table[n][CPU_MAP_SOCKET_ID] + 1][ALL_PROC]++;
 
@@ -847,6 +850,9 @@ void parse_freq_info_linux(const std::vector<std::vector<std::string>> system_in
         } else {
             _proc_type_table.resize(1, std::vector<int>({0, 0, 0, 0, 0, 0, 0}));
             for (int n = 0; n < _processors; n++) {
+                if (_cpu_mapping_table[n][CPU_MAP_CORE_TYPE] < 0) {
+                    continue;  // offline processor
+                }
                 _proc_type_table[0][ALL_PROC]++;
                 _proc_type_table[0][_cpu_mapping_table[n][CPU_MAP_CORE_TYPE]]++;
                 _cpu_mapping_table[n][CPU_MAP_NUMA_NODE_ID] = 0;
