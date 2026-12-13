@@ -19,13 +19,13 @@ public:
     void infer_async() override;
 
 protected:
-    void create_pipeline_impl() override;
+    // Mirrors ZeroInferRequest::setup_pipeline(), except the output-tensor allocation loop is skipped: the real
+    // output shape is only known after the first VM-runtime prediction, which itself requires the pipeline to
+    // exist. Leave the output tensors as nullptr here; create_pipeline_impl() predicts the shapes right after
+    // constructing the pipeline and allocates each output at its predicted shape before returning.
+    void setup_pipeline() override;
 
-    // The real output shape is only known after the first VM-runtime prediction, which itself requires the
-    // pipeline to exist. Leave the output allocation as nullptr here instead of allocating every output at the
-    // compiler's absolute max shape; create_pipeline_impl() predicts the shapes right after constructing the
-    // pipeline and allocates each output at its predicted shape before returning.
-    void allocate_output_tensors(const std::optional<size_t>& batchSize) override;
+    void create_pipeline_impl() override;
 
     std::shared_ptr<ZeroTensor> allocate_tensor(
         const size_t index,
