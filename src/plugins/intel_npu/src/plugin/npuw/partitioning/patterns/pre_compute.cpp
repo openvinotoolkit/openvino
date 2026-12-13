@@ -111,6 +111,23 @@ bool is_duplicating_concat(const ov::Output<ov::Node>& output) {
     return concat->get_input_size() == 2 && concat->input_value(0) == concat->input_value(1);
 }
 
+// When the optional Broadcast is bypassed, inv_freq is used as-is, so an extra non-singleton dim
+// (e.g. a real batch dim) would be flattened into the frequency axis. Accept only one such dim.
+bool has_supported_freq_input(const ov::Output<ov::Node>& matmul) {
+    const auto freq = matmul.get_node()->input_value(0);
+    if (ov::is_type<ov::op::v3::Broadcast>(freq.get_node())) {
+        return true;
+    }
+    const auto& shape = freq.get_partial_shape();
+    if (shape.is_dynamic()) {
+        return false;
+    }
+    const auto& dims = shape.to_shape();
+    return std::count_if(dims.begin(), dims.end(), [](size_t dim) {
+               return dim != 1;
+           }) <= 1;
+}
+
 bool replaceSinCosByInputs(const std::shared_ptr<ov::Model>& model,
                            const pre_compute::RopePatternDesc* rpe,
                            ov::npuw::rope::BlockDesc desc,
@@ -157,23 +174,6 @@ bool replaceSinCosByInputs(const std::shared_ptr<ov::Model>& model,
 
 }  // namespace
 
-bool ov::npuw::patterns::pre_compute::RopePatternLLama2::is_valid_match() const {
-    // When the Broadcast was bypassed (optional `broadcast` matched directly on inv_freq),
-    // matched_inv_freq is used as-is with no reshaping, so any extra non-singleton dim (e.g. a
-    // real batch dim) would be silently flattened into the frequency axis,
-    // corrupting the LUT's shape. Only a singleton-batch direct constant is supported there.
-    if (!matched_concat) {
-        const auto& inv_freq_shape = matched_inv_freq->get_shape();
-        const auto non_unit_dims = std::count_if(inv_freq_shape.begin(), inv_freq_shape.end(), [](size_t dim) {
-            return dim != 1;
-        });
-        if (non_unit_dims > 1) {
-            return false;
-        }
-    }
-    return true;
-}
-
 ov::npuw::patterns::pre_compute::RopePatternLLama2::RopePatternLLama2(bool host_rows) : matcher("sin-cos-matcher") {
     auto shape_of = opp::wrap_type<ov::op::v3::ShapeOf>({opp::any_input()});
     auto gather = opp::wrap_type<ov::op::v8::Gather>({shape_of, opp::any_input(), opp::any_input()});
@@ -193,7 +193,8 @@ ov::npuw::patterns::pre_compute::RopePatternLLama2::RopePatternLLama2(bool host_
                                            opp::op::Predicate(is_identity_reshape, "is_identity_reshape"));
     auto unsqueeze = opp::wrap_type<ov::op::v0::Unsqueeze>({position_reshape, opp::wrap_type<ov::op::v0::Constant>()});
     auto convert = opp::wrap_type<ov::op::v0::Convert>({unsqueeze});
-    auto matmul = opp::wrap_type<ov::op::v0::MatMul>({broadcast, convert});
+    auto matmul = opp::wrap_type<ov::op::v0::MatMul>({broadcast, convert},
+                                                     opp::op::Predicate(has_supported_freq_input, "has_supported_freq_input"));
     auto transpose = opp::wrap_type<ov::op::v1::Transpose>({matmul, opp::any_input()});
     // Optional Concat between Transpose and Sin/Cos: present in LLama2-style RoPE
     // (torch.cat([freqs, freqs], dim=-1)), absent in GPT-style RoPE (inv_freq shape [1, n, 1]).
@@ -219,13 +220,6 @@ ov::npuw::patterns::pre_compute::RopePatternLLama2::RopePatternLLama2(bool host_
         // sin's direct input is Concat (LLama2-style) or Transpose (GPT-style, no dup).
         auto sin_input = this->matched_sin->input_value(0).get_node_shared_ptr();
         this->duplicate_freqs = ov::is_type<ov::op::v0::Concat>(sin_input);
-
-        // A bypassed optional `broadcast` lets the pattern match inv_freq shapes that the pass
-        // can't handle correctly; reject those rather than silently computing wrong rows.
-        if (!is_valid_match()) {
-            this->accept_match = false;
-            return;
-        }
 
         LOG_VERB("Rope found : sin=" << matched_sin->get_name() << ", cos=" << matched_cos->get_name()
                                      << " (duplicate_freqs=" << duplicate_freqs << ")");

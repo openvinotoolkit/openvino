@@ -41,8 +41,14 @@ public:
     ov::pass::MultiMatcher::Callback make_matcher_callback(const std::shared_ptr<ov::Node>& output_sin,
                                                            const std::shared_ptr<ov::Node>& output_cos) {
         return [this, output_sin, output_cos](const auto& matches) {
-            const auto& sin_matches = matches.at(output_sin);
-            const auto& cos_matches = matches.at(output_cos);
+            // MultiMatcher reports only the roots that matched: a model can have only Sin or only Cos matches.
+            const auto sin_it = matches.find(output_sin);
+            const auto cos_it = matches.find(output_cos);
+            if (sin_it == matches.end() || cos_it == matches.end()) {
+                return;
+            }
+            const auto& sin_matches = sin_it->second;
+            const auto& cos_matches = cos_it->second;
 
             std::unordered_map<ov::Node*, const ov::pass::pattern::PatternValueMap*> cos_by_shared_input;
             for (const auto& cos_match : cos_matches) {
@@ -90,10 +96,6 @@ public:
 
 class RopePatternLLama2 : public RopePatternDesc {
     ov::pass::MultiMatcher matcher;
-
-    // Rejects matches where the optional `broadcast` was bypassed and inv_freq has a shape the
-    // rest of the pass can't handle correctly - see RopePatternLLama2() for the case.
-    bool is_valid_match() const;
 
 public:
     using RopePatternDesc::transform_cb;
