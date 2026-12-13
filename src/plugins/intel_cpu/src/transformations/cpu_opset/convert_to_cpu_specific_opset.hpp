@@ -43,9 +43,6 @@
 #include "transformations/op_conversions/convert_gather_matmul_to_compressed.hpp"
 #include "transformations/op_conversions/convert_grouped_matmul_to_compressed.hpp"
 #include "transformations/op_conversions/convert_grouped_matmul_to_gather_matmul.hpp"
-#if !defined(OPENVINO_ARCH_X86_64) && !defined(OV_CPU_WITH_KLEIDIAI)
-#    include "transformations/op_conversions/convert_grouped_matmul_to_matmul.hpp"
-#endif
 
 namespace ov::intel_cpu {
 
@@ -55,11 +52,6 @@ inline void ConvertToCPUSpecificOpset(std::shared_ptr<ov::Model>& model, const C
     ov::pass::Manager manager("CPU:ConvertToCPUSpecificOpset");
     manager.set_per_pass_validation(false);
 
-#if !defined(OPENVINO_ARCH_X86_64) && !defined(OV_CPU_WITH_KLEIDIAI)
-    // This build has no GatherMatmul executor (e.g. RISC-V or 32-bit ARM), so split GroupedMatMul into MatMul ops
-    // where possible instead of lowering it to GatherMatmul.
-    CPU_REGISTER_PASS_COMMON(manager, ov::pass::ConvertGroupedMatMulToMatMul);
-#endif
     // Convert public GroupedMatMul-17 into the internal GatherMatmul.
     // Must run before ConvertGatherMatmulToGatherMatmulCompressed, so that a lowered op still gets
     // its weights compressed (this is what the architectures without the native node rely on).
@@ -109,8 +101,6 @@ inline void ConvertToCPUSpecificOpset(std::shared_ptr<ov::Model>& model, const C
                                                                                                        group_size,
                                                                                                        config);
                           });
-#if defined(OV_CPU_WITH_KLEIDIAI)
-    // GatherMatmul runs on ARM64 only with the KleidiAI executors, so MoE blocks stay as MatMul ops without them.
     CPU_REGISTER_PASS_ARM64(manager, ov::pass::ConvertTiledMoeBlockToGatherMatmuls);
     CPU_REGISTER_PASS_ARM64(manager, ov::pass::Validate);
     CPU_REGISTER_PASS_ARM64(manager,
@@ -127,7 +117,6 @@ inline void ConvertToCPUSpecificOpset(std::shared_ptr<ov::Model>& model, const C
                                                                                                          group_size,
                                                                                                          config);
                             });
-#endif
 
     CPU_REGISTER_PASS_COMMON(manager, ConvertMatMulToFC);
     CPU_REGISTER_PASS_COMMON(manager, FullyConnectedBiasFusion);

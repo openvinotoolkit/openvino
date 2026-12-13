@@ -157,7 +157,7 @@ ov::element::TypeVector GatherMatmul::getSupportedCompressedWeightsTypes() {
     using ov::element::Type_t;
 #ifdef OPENVINO_ARCH_X86_64
     return utils::supported_compressed_weights_types();
-#elif defined(OV_CPU_WITH_KLEIDIAI)
+#elif defined(OPENVINO_ARCH_ARM64)
     return {Type_t::i8, Type_t::i4};
 #else
     return {};
