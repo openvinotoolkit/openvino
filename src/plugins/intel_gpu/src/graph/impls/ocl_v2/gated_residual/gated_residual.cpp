@@ -470,6 +470,31 @@ bool gr_fused_rbar(const RuntimeParams& params, const ReadPlan& p) {
     return kpt <= 256 && desc->hidden_size % kpt == 0;
 }
 
+constexpr size_t gr_g1_seg = 512;  // K per subgroup of the one-token DOWN_PROJ (one 512 B block read per row)
+constexpr size_t gr_g1_rpw = 4;    // its rows per work-group
+constexpr size_t gr_u1_dps = 2;    // channels per subgroup of the one-token UP_PROJ
+
+/// One token with 8-bit per-channel weights runs a plain GEMV pair instead of the dpas pipeline (GR_DOWN_GEMV1 / GR_UP_GEMV1): its DOWN_PROJ
+/// reads every weight row as contiguous blocks over more work-groups and has RBAR (and the WRITE) folded in without waiting for
+/// the norms, which scale its row sums at the end.
+bool gr_gemv1(const RuntimeParams& params, size_t rows) {
+    if (rows != 1 || gr_weight_type(params) != GrWType::u8) {
+        return false;
+    }
+    const auto desc = params.typed_desc<gated_residual>();
+    const size_t cd = desc->hc_count * desc->hidden_size;
+    const auto lr = desc->lowrank;
+    if (desc->hidden_size % gr_g1_seg != 0 || (cd / gr_g1_seg) * gr_sg > params.get_device_info().max_work_group_size ||
+        (lr != 128 && lr != 256 && lr != 512) || desc->hidden_size % gr_u1_dps != 0) {
+        return false;
+    }
+    const auto p = read_plan(params, rows);
+    if (p.pd || p.single || gr_group_size(params, GrOp::ReadInputIdx::SCALE_DOWN, cd) != cd || gr_group_size(params, GrOp::ReadInputIdx::SCALE_UP, lr) != lr) {
+        return false;
+    }
+    return !desc->produce_write_gate || gr_group_size(params, gr_read_layout(params).scale_inject, cd) == cd;
+}
+
 /// Row counts on both sides of every threshold of read_plan() and of the stage variants. The stages are a step function of the
 /// row count, so these yield every stage some row count runs (what a dynamic shape has to build).
 std::vector<size_t> gr_routing_rows(const RuntimeParams& params) {
@@ -1098,6 +1123,119 @@ private:
     bool m_pd;
 };
 
+/// One-token DOWN_PROJ with RBAR (and a WRITE_READ's WRITE) folded in, see gr_gemv1. It takes the arguments of the fused-RBAR DOWN_PROJ,
+/// but stores the inverse branch norms f32 [C] into the Rbar scratch instead of Rbar.
+class GrDownGemv1Generator : public GrGenerator {
+public:
+    GrDownGemv1Generator() : GrGenerator("gr_read_pipeline", "down_q_gemv1", /*large_grf=*/false) {}
+
+protected:
+    [[nodiscard]] JitConstants get_jit_constants(const RuntimeParams& params) const override {
+        auto jit = GrGenerator::get_jit_constants(params);
+        const auto desc = params.typed_desc<gated_residual>();
+        jit.make("GR_PIPELINE_STAGE", 1);
+        jit.make("GR_DOWN_GEMV1", 1);
+        jit.make("GR_LOWRANK", desc->lowrank);
+        jit.make("GR_G1_KS", desc->hc_count * desc->hidden_size / gr_g1_seg);
+        jit.make("GR_G1_RPW", gr_g1_rpw);
+        jit.make("GR_PRODUCE_WRITE_GATE", desc->produce_write_gate ? 1 : 0);
+        jit.make("GR_FUSED_WRITE", gr_fused_write(params) ? 1 : 0);
+        jit.make("GR_WQ_FOLD", 1);
+        add_wq_format_constants(jit, params);
+        add_norm_constants(jit, *desc);
+        return jit;
+    }
+
+    [[nodiscard]] Arguments get_arguments_desc(const RuntimeParams& params) const override {
+        using Idx = GrOp::ReadInputIdx;
+        const auto desc = params.typed_desc<gated_residual>();
+        const auto layout = gr_read_layout(params);
+        Arguments args = {gr_input(Idx::RESIDUAL)};
+        if (gr_fused_write(params)) {
+            const auto w = gr_write_args(params);
+            args.push_back(gr_input(w.y));
+            args.push_back(gr_input(w.s));
+            args.push_back(gr_output(w.out));
+        }
+        args.push_back(gr_input(Idx::NORM_WEIGHT));
+        args.push_back(gr_scratch(GatedResidualInternalBufIdx::RBAR));
+        args.push_back(gr_input(Idx::W_DOWN));
+        args.push_back(gr_input(Idx::SCALE_DOWN));
+        args.push_back(gr_zp_arg(layout, Idx::ZP_DOWN, Idx::SCALE_DOWN));
+        if (desc->produce_write_gate) {
+            args.push_back(gr_input(layout.w_inject));
+            args.push_back(gr_input(layout.scale_inject));
+            args.push_back(gr_zp_arg(layout, layout.zp_inject, layout.scale_inject));
+        }
+        args.push_back(gr_scratch(GatedResidualInternalBufIdx::T_SCRATCH));
+        if (desc->produce_write_gate) {
+            args.push_back(gr_output(1));  // write gate S
+        }
+        args.push_back(gr_num_rows_arg());
+        return args;
+    }
+
+    [[nodiscard]] DispatchDataFunc get_dispatch_data_func() const override {
+        return DispatchDataFunc{[](const RuntimeParams& params, KernelData& kd, ImplRuntimeParams*) {
+            if (params.is_dynamic()) {
+                return;
+            }
+            const auto desc = params.typed_desc<gated_residual>();
+            const size_t ks = desc->hc_count * desc->hidden_size / gr_g1_seg;
+            const size_t rows = desc->lowrank + (desc->produce_write_gate ? desc->hc_count : 0);
+            auto& wgs = kd.params.workGroups;
+            wgs.global = {gr_div_up(rows, gr_g1_rpw) * ks * gr_sg, 1, 1};
+            wgs.local = {ks * gr_sg, 1, 1};
+            push_num_rows(kd, rows_of(params, *desc));
+        }};
+    }
+};
+
+/// One-token UP_PROJ after GrDownGemv1Generator: normalizes R from the inverse norms in the Rbar scratch.
+class GrUpGemv1Generator : public GrGenerator {
+public:
+    GrUpGemv1Generator() : GrGenerator("gr_read_pipeline", "up_q_gemv1", /*large_grf=*/false) {}
+
+protected:
+    [[nodiscard]] JitConstants get_jit_constants(const RuntimeParams& params) const override {
+        auto jit = GrGenerator::get_jit_constants(params);
+        jit.make("GR_PIPELINE_STAGE", 2);
+        jit.make("GR_UP_GEMV1", 1);
+        jit.make("GR_LOWRANK", params.typed_desc<gated_residual>()->lowrank);
+        jit.make("GR_U1_DPS", gr_u1_dps);
+        jit.make("GR_WQ_FOLD", 1);
+        add_wq_format_constants(jit, params);
+        return jit;
+    }
+
+    [[nodiscard]] Arguments get_arguments_desc(const RuntimeParams& params) const override {
+        using Idx = GrOp::ReadInputIdx;
+        return {gr_scratch(GatedResidualInternalBufIdx::T_SCRATCH),
+                gr_input(Idx::W_UP),
+                gr_input(Idx::SCALE_UP),
+                gr_zp_arg(gr_read_layout(params), Idx::ZP_UP, Idx::SCALE_UP),
+                gr_scratch(GatedResidualInternalBufIdx::RBAR),
+                gr_residual_arg(params),
+                gr_input(Idx::NORM_WEIGHT),
+                gr_output(0),  // mixed
+                gr_num_rows_arg()};
+    }
+
+    [[nodiscard]] DispatchDataFunc get_dispatch_data_func() const override {
+        return DispatchDataFunc{[](const RuntimeParams& params, KernelData& kd, ImplRuntimeParams*) {
+            if (params.is_dynamic()) {
+                return;
+            }
+            const auto desc = params.typed_desc<gated_residual>();
+            const size_t sgs = desc->hidden_size / gr_u1_dps;
+            auto& wgs = kd.params.workGroups;
+            wgs.global = {sgs * gr_sg, 1, 1};
+            wgs.local = {(sgs % 8 == 0 ? 8 : 1) * gr_sg, 1, 1};
+            push_num_rows(kd, rows_of(params, *desc));
+        }};
+    }
+};
+
 // ---------------------------------------------------------------------------
 // Weight dequantization into an f16 scratch matrix (see gr_pd_min_rows)
 // ---------------------------------------------------------------------------
@@ -1236,6 +1374,8 @@ public:
     Stage::Ptr gr_up_proj_q = make_stage<GrUpProjGenerator>(GrTier::wide, true);
     Stage::Ptr gr_up_proj_q_decode = make_stage<GrUpProjGenerator>(GrTier::decode, true);
     Stage::Ptr gr_read_dpas_q = make_stage<GrReadDpasGenerator>(true);
+    Stage::Ptr gr_down_proj_gemv1 = make_stage<GrDownGemv1Generator>();
+    Stage::Ptr gr_up_proj_gemv1 = make_stage<GrUpGemv1Generator>();
     // compressed weights dequantized into f16 scratch by gr_dq_*, then the f16 kernels on the scratch (see gr_pd_min_rows)
     Stage::Ptr gr_dq_down = make_stage<GrDequantGenerator>(true);
     Stage::Ptr gr_dq_down_packed = make_stage<GrDequantGenerator>(true, true);  // for gr_read_dpas_pd
@@ -1280,6 +1420,9 @@ public:
             }
             stages.push_back(rows <= gr_decode_rows ? &gr_read_decode : &gr_read);
             return stages;
+        }
+        if (gr_gemv1(params, rows)) {
+            return {&gr_down_proj_gemv1, &gr_up_proj_gemv1};
         }
         const auto p = read_plan(params, rows);
         if (gr_fused_write(params) && !gr_fused_rbar(params, p)) {

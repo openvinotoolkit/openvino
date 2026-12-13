@@ -6,6 +6,7 @@
 //   GR_PIPELINE_STAGE == 0  RBAR       branch-wise grouped RMSNorm -> Rbar scratch (global memory)
 //   GR_PIPELINE_STAGE == 1  DOWN_PROJ  T = SiLU((Rbar . W_down^T) / C) (+ write gate S as one extra column tile)
 //   GR_PIPELINE_STAGE == 2  UP_PROJ    mixed = (1/C) * sum_c sigmoid(T . W_up^T)[c] * Rbar[c]
+// GR_DOWN_GEMV1 / GR_UP_GEMV1 select plain (non-dpas) GEMVs of stages 1 and 2 for one token, RBAR folded into the first.
 //
 // One subgroup is one hardware thread. dpas operands (SIMD16, M = 8 tokens, N = 16, K = 16):
 //   A (short8)  a[i] = A[token i][k = lane]      -> a whole TM x K32 tile per 2D block read (rows past the end read 0)
@@ -142,7 +143,147 @@ KERNEL(gr_rbar)(const __global ushort* residual, const __global ushort* norm_wei
 }
 
 #elif GR_PIPELINE_STAGE == 1
-#if GR_Q_SHARE
+#if GR_DOWN_GEMV1
+// ---------------------------------------------------------------------------------------------------------------
+// DOWN_PROJ of one token with 8-bit per-channel weights and RBAR (and the WRITE) folded in, as a plain GEMV: a work-group of
+// GR_G1_KS subgroups owns GR_G1_RPW rows of [W_down; W_inject], each subgroup one K segment of them read as contiguous 512 B
+// blocks (lane l holds k = 64 i + 4 l .. 64 i + 4 l + 3). All the rows are in flight while the segment of A = R * gain is built
+// in registers; the branch norms scale the row sums at the end. Work-group 0 stores R' (GR_FUSED_WRITE) and the inverse norms
+// f32 [C] for UP_PROJ, which normalizes R itself. JIT: GR_LOWRANK, GR_G1_KS, GR_G1_RPW, GR_PRODUCE_WRITE_GATE, GR_FUSED_WRITE.
+// gws = [ceil((L + write-gate rows) / RPW) * KS * 16, 1, 1], lws = [KS * 16, 1, 1]
+// ---------------------------------------------------------------------------------------------------------------
+#define G1_SEG (GR_CD / GR_G1_KS)
+#define G1_NI (G1_SEG / 64)
+#define G1_ROWS (GR_LOWRANK + (GR_PRODUCE_WRITE_GATE ? GR_BRANCHES : 0))
+#define G1_SPB (GR_HIDDEN / G1_SEG)  // subgroups per branch
+
+#if GR_W_TYPE != GR_WT_U8 || !GR_WQ_FOLD || GR_HIDDEN % G1_SEG != 0 || G1_NI % 8 != 0 || GR_G1_RPW > 16
+    #error "gr_read_pipeline.cl: the one-token DOWN_PROJ needs 8-bit per-channel weights and branch-aligned K segments of 512 B blocks"
+#endif
+
+#if GR_W_SIGNED
+#define G1_Q4(u) convert_float4(as_uchar4((u) ^ GR_WQ_RAW_FLIP))
+#else
+#define G1_Q4(u) convert_float4(as_uchar4(u))
+#endif
+
+REQD_SUB_GROUP_SIZE(16)
+KERNEL(gr_down_proj_gemv1)(const __global ushort* residual,
+#if GR_FUSED_WRITE
+                           const __global ushort* sublayer_y,
+                           const __global ushort* write_gate_in,
+                           __global ushort* residual_out,
+#endif
+                           const __global ushort* norm_weight,
+                           __global float* inv_norm,
+                           const __global uchar* w_down,
+                           const __global ushort* w_scale,
+                           const __global uchar* w_zp,
+#if GR_PRODUCE_WRITE_GATE
+                           const __global uchar* w_inject,
+                           const __global ushort* s_inject,
+                           const __global uchar* z_inject,
+#endif
+                           __global ushort* t_out,
+#if GR_PRODUCE_WRITE_GATE
+                           __global ushort* write_gate_out,
+#endif
+                           uint num_tokens) {
+    __local float slm_x[GR_G1_KS][GR_G1_RPW];
+    __local float slm_s[GR_G1_KS][2];
+    const uint lane = get_sub_group_local_id();
+    const uint kid = get_sub_group_id();
+    const uint n0 = get_group_id(0) * GR_G1_RPW;
+    const uint k0 = kid * G1_SEG;
+
+    uint wv[GR_G1_RPW][G1_NI];
+    unroll_for (uint r = 0; r < GR_G1_RPW; r++) {
+        const uint n = min(n0 + r, (uint)(G1_ROWS - 1));
+#if GR_PRODUCE_WRITE_GATE
+        const __global uchar* p = (n < GR_LOWRANK ? w_down + (size_t)n * GR_CD : w_inject + (size_t)(n - GR_LOWRANK) * GR_CD) + k0;
+#else
+        const __global uchar* p = w_down + (size_t)n * GR_CD + k0;
+#endif
+        unroll_for (uint v = 0; v < G1_NI / 8; v++) {
+            vstore8(intel_sub_group_block_read8((const __global uint*)(p + 512 * v)), v, wv[r]);
+        }
+    }
+
+    float4 a[G1_NI];
+    float asum = 0.0f;
+    float sq = 0.0f;
+#if GR_FUSED_WRITE
+    const float wg = convert_float(as_half(write_gate_in[k0 / GR_HIDDEN]));
+#endif
+    unroll_for (uint i = 0; i < G1_NI; i++) {
+        float4 r4 = convert_float4(as_half4(vload4(16 * i + lane, residual + k0)));
+#if GR_FUSED_WRITE
+        // R' = R + S * Y as the WRITE stores it
+        const ushort4 ru = as_ushort4(convert_half4_rte(r4 + wg * convert_float4(as_half4(vload4(16 * i + lane, sublayer_y + k0 % GR_HIDDEN)))));
+        if (n0 == 0) {
+            vstore4(ru, 16 * i + lane, residual_out + k0);
+        }
+        r4 = convert_float4(as_half4(ru));
+#endif
+        sq += dot(r4, r4);
+        a[i] = r4 * convert_float4(as_half4(vload4(16 * i + lane, norm_weight + k0)));
+        asum += a[i].s0 + a[i].s1 + a[i].s2 + a[i].s3;
+    }
+
+    unroll_for (uint r = 0; r < GR_G1_RPW; r++) {
+        float x = 0.0f;
+        unroll_for (uint i = 0; i < G1_NI; i++) {
+            x += dot(G1_Q4(wv[r][i]), a[i]);
+        }
+        x = sub_group_reduce_add(x);
+        if (lane == r) {
+            slm_x[kid][r] = x;
+        }
+    }
+    asum = sub_group_reduce_add(asum);
+    sq = sub_group_reduce_add(sq);
+    if (lane == 0) {
+        slm_s[kid][0] = asum;
+        slm_s[kid][1] = sq;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (kid != 0) {
+        return;
+    }
+    float inv[GR_BRANCHES];
+    unroll_for (uint c = 0; c < GR_BRANCHES; c++) {
+        float s = 0.0f;
+        unroll_for (uint p = 0; p < G1_SPB; p++) {
+            s += slm_s[c * G1_SPB + p][1];
+        }
+        inv[c] = native_rsqrt(s * (1.0f / (float)GR_HIDDEN) + GR_EPS);
+        if (n0 == 0 && lane == c) {
+            inv_norm[c] = inv[c];
+        }
+    }
+    const uint n = n0 + lane;
+    if (lane >= GR_G1_RPW || n >= G1_ROWS) {
+        return;
+    }
+    // dot(W[n], R * gain * inv) per branch, with the folded zero point
+    float acc = 0.0f;
+    float as = 0.0f;
+    unroll_for (uint p = 0; p < GR_G1_KS; p++) {
+        acc = fma(inv[p / G1_SPB], slm_x[p][lane], acc);
+        as = fma(inv[p / G1_SPB], slm_s[p][0], as);
+    }
+#if GR_PRODUCE_WRITE_GATE
+    if (n >= GR_LOWRANK) {
+        const float y = convert_float(as_half(s_inject[n - GR_LOWRANK])) * (acc - convert_float(GR_WQ_ZPAT(z_inject, n - GR_LOWRANK)) * as) * GR_INV_C;
+        write_gate_out[n - GR_LOWRANK] = as_ushort(convert_half_rte(2.0f * GR_SIGMOID(y)));
+        return;
+    }
+#endif
+    const float y = convert_float(as_half(w_scale[n])) * (acc - convert_float(GR_WQ_ZPAT(w_zp, n)) * as) * GR_INV_C;
+    t_out[n] = as_ushort(convert_half_rte(y * GR_SIGMOID(y)));
+}
+
+#elif GR_Q_SHARE
 // ---------------------------------------------------------------------------------------------------------------
 // DOWN_PROJ with a work-group shared dequantization. One work-group = GR_Q_ST token subgroups x GR_DOWN_KSPLIT K subgroups on
 // one 32-column tile. Every iteration each subgroup dequantizes ONE K32 slice of its K range for both column tiles into SLM
@@ -815,7 +956,94 @@ KERNEL(gr_down_proj_dpas)(
 #endif  // GR_Q_SHARE
 
 #elif GR_PIPELINE_STAGE == 2
-#if GR_Q_SHARE
+#if GR_UP_GEMV1
+// ---------------------------------------------------------------------------------------------------------------
+// UP_PROJ of one token with 8-bit per-channel weights as a plain GEMV: a subgroup owns GR_U1_DPS channels d of all C branches and
+// reads each W_up row c * D + d as one contiguous block (lane l holds k = 64 i + 4 l .. 64 i + 4 l + 3); lane j finishes the mix
+// of channel d0 + j with Rbar = half((R * inv_norm) * gain), from the inverse norms of the one-token DOWN_PROJ.
+// JIT: GR_LOWRANK, GR_U1_DPS.  gws = [D / DPS * 16, 1, 1], lws = [any multiple of 16 dividing it, 1, 1]
+// ---------------------------------------------------------------------------------------------------------------
+#if GR_LOWRANK == 128
+#define U1_NI 2
+#elif GR_LOWRANK == 256
+#define U1_NI 4
+#elif GR_LOWRANK == 512
+#define U1_NI 8
+#endif
+#if GR_W_TYPE != GR_WT_U8 || !GR_WQ_FOLD || !defined(U1_NI) || GR_U1_DPS > 16 || GR_HIDDEN % GR_U1_DPS != 0
+    #error "gr_read_pipeline.cl: the one-token UP_PROJ needs 8-bit per-channel weights and a low rank of 128, 256 or 512"
+#endif
+#if GR_W_SIGNED
+#define U1_Q4(u) convert_float4(as_uchar4((u) ^ GR_WQ_RAW_FLIP))
+#else
+#define U1_Q4(u) convert_float4(as_uchar4(u))
+#endif
+
+REQD_SUB_GROUP_SIZE(16)
+KERNEL(gr_up_proj_gemv1)(const __global ushort* t_in,
+                         const __global uchar* w_up,
+                         const __global ushort* w_scale,
+                         const __global uchar* w_zp,
+                         const __global float* inv_norm,
+                         const __global ushort* residual,
+                         const __global ushort* norm_weight,
+                         __global ushort* mixed,
+                         uint num_tokens) {
+    const uint lane = get_sub_group_local_id();
+    const uint d0 = (get_group_id(0) * get_num_sub_groups() + get_sub_group_id()) * GR_U1_DPS;
+    if (d0 >= GR_HIDDEN) {
+        return;
+    }
+    uint wv[GR_BRANCHES][GR_U1_DPS][U1_NI];
+    unroll_for (uint c = 0; c < GR_BRANCHES; c++) {
+        unroll_for (uint j = 0; j < GR_U1_DPS; j++) {
+            const __global uint* p = (const __global uint*)(w_up + (size_t)(c * GR_HIDDEN + d0 + j) * GR_LOWRANK);
+#if U1_NI == 2
+            vstore2(intel_sub_group_block_read2(p), 0, wv[c][j]);
+#elif U1_NI == 4
+            vstore4(intel_sub_group_block_read4(p), 0, wv[c][j]);
+#else
+            vstore8(intel_sub_group_block_read8(p), 0, wv[c][j]);
+#endif
+        }
+    }
+    // lane j < DPS: channel d0 + j of every branch
+    const uint dl = d0 + min(lane, (uint)(GR_U1_DPS - 1));
+    float rb[GR_BRANCHES];
+    float sc[GR_BRANCHES];
+    float zp[GR_BRANCHES];
+    unroll_for (uint c = 0; c < GR_BRANCHES; c++) {
+        const uint idx = c * GR_HIDDEN + dl;
+        sc[c] = convert_float(as_half(w_scale[idx]));
+        zp[c] = convert_float(GR_WQ_ZPAT(w_zp, idx));
+        rb[c] = convert_float(convert_half_rte((convert_float(as_half(residual[idx])) * inv_norm[c]) * convert_float(as_half(norm_weight[idx]))));
+    }
+    float4 tv[U1_NI];
+    float ts = 0.0f;
+    unroll_for (uint i = 0; i < U1_NI; i++) {
+        tv[i] = convert_float4(as_half4(vload4(16 * i + lane, t_in)));
+        ts += tv[i].s0 + tv[i].s1 + tv[i].s2 + tv[i].s3;
+    }
+    ts = sub_group_reduce_add(ts);
+    float mix = 0.0f;
+    unroll_for (uint c = 0; c < GR_BRANCHES; c++) {
+        float xs = 0.0f;
+        unroll_for (uint j = 0; j < GR_U1_DPS; j++) {
+            float x = 0.0f;
+            unroll_for (uint i = 0; i < U1_NI; i++) {
+                x += dot(U1_Q4(wv[c][j][i]), tv[i]);
+            }
+            x = sub_group_reduce_add(x);
+            xs = lane == j ? x : xs;
+        }
+        mix += GR_SIGMOID(sc[c] * (xs - zp[c] * ts)) * rb[c];
+    }
+    if (lane < GR_U1_DPS) {
+        mixed[d0 + lane] = as_ushort(convert_half_rte(mix * GR_INV_C));
+    }
+}
+
+#elif GR_Q_SHARE
 // ---------------------------------------------------------------------------------------------------------------
 // UP_PROJ with a work-group shared dequantization (see DOWN_PROJ): GR_Q_ST token subgroups on one 16-channel tile of all
 // branches; every iteration each subgroup dequantizes one K32 slice of all GR_BRANCHES weight tiles into SLM. No split-K.

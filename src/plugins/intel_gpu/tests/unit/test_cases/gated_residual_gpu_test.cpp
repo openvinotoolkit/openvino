@@ -207,6 +207,10 @@ std::vector<std::string> executed_stages(network& net, const primitive_id& id) {
             names.emplace_back("WRITE");
         } else if (starts_with("gr_read_pipeline_rbar")) {
             names.emplace_back("RBAR");
+        } else if (starts_with("gr_read_pipeline_down_q_gemv1")) {
+            names.emplace_back("DOWN_GEMV");
+        } else if (starts_with("gr_read_pipeline_up_q_gemv1")) {
+            names.emplace_back("UP_GEMV");
         } else if (starts_with("gr_read_pipeline_down")) {
             names.emplace_back("DOWN_PROJ");
         } else if (starts_with("gr_read_pipeline_up")) {
@@ -232,6 +236,11 @@ std::vector<std::string> executed_stages(network& net, const primitive_id& id) {
 /// arrays always run the scalar gr_read.cl.
 std::vector<std::string> pipeline_stages() {
     return {"RBAR", "DOWN_PROJ", "UP_PROJ"};
+}
+
+/// One token of 8-bit per-channel weights runs the plain GEMV pair, whose DOWN_PROJ applies RBAR (and a fused WRITE) itself.
+bool runs_gemv_pair(size_t rows, size_t D, size_t L, bool u8_per_channel) {
+    return rows == 1 && u8_per_channel && D % 512 == 0 && (L == 128 || L == 256 || L == 512);
 }
 
 std::vector<std::string> expected_read_stages(size_t rows, size_t D, size_t L) {
@@ -650,6 +659,8 @@ TEST_P(gated_residual_quant_test, matches_decompressed_f16_path) {
         expected_q.insert(expected_q.end(), expected.begin(), expected.end());
     } else if (single_q) {
         expected_q = {"READ_DPAS"};
+    } else if (runs_gemv_pair(p.rows, p.D, p.L, !tc.u4 && (tc.group == 0 || tc.group == kPerChannel))) {
+        expected_q = {"DOWN_GEMV", "UP_GEMV"};
     } else if (p.rows <= 8 && !(tc.u4 && p.D % 128 == 0) && q_run.stages.size() == 2) {
         // gemv: DOWN_PROJ may normalize the residual itself (no RBAR dispatch) when a subgroup's K range is short and inside one
         // branch, never for the K-permuted 4-bit Rbar
@@ -741,6 +752,10 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                              gr_quant_case{257, 640, 320, false, true},  // mid tiling
                              gr_quant_case{700, 640, 320, true},
                              gr_quant_case{1, 2560, 320, true, true},  // real width
+                             // one token of 8-bit per-channel weights: the plain GEMV pair
+                             gr_quant_case{1, 2048, 256, false, true},
+                             gr_quant_case{1, 2048, 128, false, false, true, false},
+                             gr_quant_case{1, 1024, 512, false, true, true},
                              gr_quant_case{8, 2560, 320, false},
                              gr_quant_case{17, 2560, 320, true, true},
                              gr_quant_case{17, 2560, 320, false},
@@ -2281,7 +2296,9 @@ TEST_P(gated_residual_write_read_test, matches_write_then_read) {
     const auto got = run_gr_write_read(p, residual, y, s, gain, weights, tc.write_gate, true, tc.is_caching_test);
 
     // The WRITE is a stage of its own, or (decode with the RBAR folded into DOWN_PROJ) applied by DOWN_PROJ.
-    if (got.stages.empty() || got.stages.front() != "WRITE") {
+    if (runs_gemv_pair(tc.rows, tc.D, tc.L, tc.wtype == 8)) {
+        EXPECT_EQ(got.stages, (std::vector<std::string>{"DOWN_GEMV", "UP_GEMV"}));
+    } else if (got.stages.empty() || got.stages.front() != "WRITE") {
         EXPECT_EQ(got.stages, (std::vector<std::string>{"DOWN_PROJ", "UP_PROJ"}));
     } else {
         auto rest = got.stages;
