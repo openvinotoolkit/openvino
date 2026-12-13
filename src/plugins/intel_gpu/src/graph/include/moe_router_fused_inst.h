@@ -39,6 +39,7 @@ class typed_primitive_inst<moe_router_fused> : public typed_primitive_inst_base<
     using parent::parent;
 
 public:
+    bool supports_prepare_skip() const override { return true; }
     template <typename ShapeType>
     static std::vector<layout> calc_output_layouts(const moe_router_fused_node& /*node*/, const kernel_impl_params& impl_param);
     static layout calc_output_layout(const moe_router_fused_node& /* node */, const kernel_impl_params& impl_param);

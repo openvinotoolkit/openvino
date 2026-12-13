@@ -12,8 +12,10 @@
 #include <intel_gpu/primitives/dynamic_quantize.hpp>
 #include <intel_gpu/primitives/eltwise.hpp>
 #include <intel_gpu/primitives/fully_connected.hpp>
+#include <intel_gpu/primitives/gated_residual.hpp>
 #include <intel_gpu/primitives/input_layout.hpp>
 #include <intel_gpu/primitives/kv_cache.hpp>
+#include <intel_gpu/primitives/moe_router_fused.hpp>
 #include <intel_gpu/primitives/read_value.hpp>
 #include <intel_gpu/primitives/reorder.hpp>
 #include <intel_gpu/primitives/reshape.hpp>
@@ -22,6 +24,7 @@
 
 #include "intel_gpu/plugin/remote_context.hpp"
 #include "intel_gpu/plugin/variable_state.hpp"
+#include "intel_gpu/primitives/gated_residual_caps.hpp"
 #include "primitive_inst.h"
 #include "primitive_inst_test_helper.h"
 
@@ -119,6 +122,16 @@ std::vector<float> read_output(network& net, const primitive_id& id) {
     auto output = net.get_output_memory(id);
     mem_lock<float, mem_lock_type::read> lock(output, net.get_stream());
     return std::vector<float>(lock.begin(), lock.end());
+}
+
+std::vector<float> read_output_f16(network& net, const primitive_id& id) {
+    net.get_stream().finish();
+    auto output = net.get_output_memory(id);
+    mem_lock<ov::float16, mem_lock_type::read> lock(output, net.get_stream());
+    std::vector<float> values(lock.size());
+    for (size_t i = 0; i < values.size(); ++i)
+        values[i] = static_cast<float>(lock[i]);
+    return values;
 }
 
 void expect_bitwise_equal(const std::vector<float>& actual,
@@ -1746,6 +1759,412 @@ TEST(frozen_prepare_skip_test, kv_cache_impl_does_not_support_replay) {
     // The cache update mutates the variable state and picks its stages at runtime, so it must never be replayed
     EXPECT_FALSE(impl->supports_replay());
     EXPECT_FALSE(impl->is_cpu());
+}
+
+constexpr size_t gr_hc_count = 4;  // the only hc_count gated_residual_caps accepts
+constexpr size_t gr_hidden = 64;
+
+bool gated_residual_device_supported() {
+    return cldnn::gated_residual_caps::is_device_supported(get_test_engine().get_device_info()) &&
+           cldnn::gated_residual_caps::is_geometry_supported(gated_residual::Mode::WRITE,
+                                                             gr_hc_count,
+                                                             gr_hidden,
+                                                             0,
+                                                             get_test_engine().get_device_info().supports_immad);
+}
+
+// input_layouts(bfyx f16) -> pre_* activations -> gated_residual(WRITE) -> fully_connected -> activation.
+// The pre_* activations insulate gated_residual from the network inputs (mutable input -> always Live), so it can stay Frozen.
+// The rows are the leading dimension, so the decode / prefill tiers differ in shape only for this node.
+topology make_gated_residual_topology() {
+    auto& engine = get_test_engine();
+    const size_t cd = gr_hc_count * gr_hidden;
+    const auto dyn_rows = [](int64_t width) {
+        return layout{ov::PartialShape{-1, static_cast<int64_t>(width)}, data_types::f16, format::bfyx};
+    };
+
+    auto residual_mem = engine.allocate_memory({{1, static_cast<int64_t>(cd)}, data_types::f16, format::bfyx});
+    auto y_mem = engine.allocate_memory({{1, static_cast<int64_t>(gr_hidden)}, data_types::f16, format::bfyx});
+    auto gate_mem = engine.allocate_memory({{1, static_cast<int64_t>(gr_hc_count)}, data_types::f16, format::bfyx});
+    // gated_residual(WRITE) emits [rows, hc_count * hidden], so the downstream MatMul contracts over that same width:
+    // fully_connected weights are {out_features, in_features} = {hidden, hc_count * hidden}.
+    auto weight_mem = engine.allocate_memory({{static_cast<int64_t>(gr_hidden), static_cast<int64_t>(cd)}, data_types::f16, format::bfyx});
+
+    return topology(input_layout("residual", dyn_rows(cd)),
+                    input_layout("y", dyn_rows(gr_hidden)),
+                    input_layout("gate", dyn_rows(gr_hc_count)),
+                    data("weight", weight_mem),
+                    // A non-identity activation keeps the pre_* nodes alive: activation_func::none is elided by graph optimization.
+                    activation("pre_residual", input_info("residual"), activation_func::relu),
+                    activation("pre_y", input_info("y"), activation_func::relu),
+                    activation("pre_gate", input_info("gate"), activation_func::relu),
+                    gated_residual("gr", {input_info("pre_residual"), input_info("pre_y"), input_info("pre_gate")},
+                                   gated_residual::Mode::WRITE, gr_hc_count, gr_hidden, 0, 1e-6f, false),
+                    fully_connected("fc", input_info("gr"), "weight", "", 2),
+                    activation("act", input_info("fc"), activation_func::relu));
+}
+
+// f16 inputs keep their values exactly for the small magnitudes used here, so a bitwise comparison against the eager reference is fair.
+std::vector<ov::float16> make_half_values(size_t count, size_t iteration) {
+    const auto values = make_values(count, iteration);
+    std::vector<ov::float16> half_values(values.size());
+    for (size_t i = 0; i < values.size(); ++i)
+        half_values[i] = ov::float16(values[i] * 0.01f);
+    return half_values;
+}
+
+// The three gated_residual inputs are bound to freshly allocated buffers of the new shape; the unchanged-shape path refills instead.
+void set_gated_residual_inputs(network& net, int64_t rows, size_t iteration, bool same_shape_as_prev) {
+    auto& engine = get_test_engine();
+    const std::vector<std::pair<const char*, size_t>> inputs = {
+        {"residual", gr_hc_count * gr_hidden},
+        {"y", gr_hidden},
+        {"gate", gr_hc_count},
+    };
+    for (size_t k = 0; k < inputs.size(); ++k) {
+        auto values = make_half_values(static_cast<size_t>(rows) * inputs[k].second, iteration + k);
+        auto mem = net.get_primitive(inputs[k].first)->output_memory_ptr();
+        if (same_shape_as_prev && mem && mem->get_layout().is_static() && mem->get_layout().count() == values.size()) {
+            mem_lock<ov::float16, mem_lock_type::write> lock(mem, net.get_stream());
+            std::copy(values.begin(), values.end(), lock.begin());
+        } else {
+            auto new_mem = engine.allocate_memory({{rows, static_cast<int64_t>(inputs[k].second)}, data_types::f16, format::bfyx});
+            set_values(new_mem, values);
+            net.set_input_data(inputs[k].first, new_mem);
+        }
+    }
+}
+
+
+// ---------------------------------------------------------------------------------------------------
+// W1: gated_residual (prepare side)
+// ---------------------------------------------------------------------------------------------------
+// The instance opts in through supports_prepare_skip(), which has no cbo, aliasing or per-instance guard behind it, so the
+// stage sequence the rows pick is the only thing that changes between the decode and the prefill tier.
+static network::ptr make_gated_residual_net(engine& engine, bool eager) {
+    network::ptr net;
+    ScopedEnvVar disable(disable_env, eager ? "1" : "0");
+    auto config = prepare_skip_config();
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    net = std::make_shared<network>(engine, make_gated_residual_topology(), config);
+    return net;
+}
+
+
+TEST(frozen_prepare_skip_test, gated_residual_steady_state_skips_and_matches_eager) {
+    if (has_debug_dump_env())
+        GTEST_SKIP() << "Dump options disable the Frozen prepare-skip path";
+    if (!gated_residual_device_supported())
+        GTEST_SKIP() << "no GatedResidual implementation is available on this device";
+
+    ScopedEnvVar verify(verify_env, "1");
+
+    auto& engine = get_test_engine();
+    auto frozen = make_gated_residual_net(engine, false);
+    auto eager = make_gated_residual_net(engine, true);
+    EXPECT_TRUE(frozen->get_primitive("gr")->supports_prepare_skip());
+
+    constexpr int64_t rows = 1;
+    constexpr size_t iterations = 4;
+    for (size_t iter = 0; iter < iterations; ++iter) {
+        const std::string step = "iteration " + std::to_string(iter);
+        set_gated_residual_inputs(*frozen, rows, iter, iter > 0);
+        set_gated_residual_inputs(*eager, rows, iter, iter > 0);
+
+        OV_ASSERT_NO_THROW(frozen->execute());
+        OV_ASSERT_NO_THROW(eager->execute());
+
+        const auto frozen_out = read_output_f16(*frozen, "act");
+        expect_bitwise_equal(frozen_out, read_output_f16(*eager, "act"), step);
+        EXPECT_EQ(frozen_out.size(), static_cast<size_t>(rows) * gr_hidden) << step;
+
+        if (iter == 0)
+            EXPECT_EQ(frozen->get_last_frozen_prepare_skips(), 0u) << step << ": initial full prepare";
+        else
+            EXPECT_GT(frozen->get_last_frozen_prepare_skips(), 0u) << step << ": steady state must skip prepare";
+        EXPECT_EQ(eager->get_last_frozen_prepare_skips(), 0u) << step;
+    }
+}
+
+TEST(frozen_prepare_skip_test, gated_residual_shape_change_reprepares_and_matches_eager) {
+    if (has_debug_dump_env())
+        GTEST_SKIP() << "Dump options disable the Frozen prepare-skip path";
+    if (!gated_residual_device_supported())
+        GTEST_SKIP() << "no GatedResidual implementation is available on this device";
+
+    auto& engine = get_test_engine();
+    auto frozen = make_gated_residual_net(engine, false);
+    auto eager = make_gated_residual_net(engine, true);
+
+    // Decode (1 row) <-> Prefill (4 rows): the row count selects the gated_residual stage sequence.
+    struct step_desc {
+        int64_t rows;
+        bool expect_steady;
+        const char* name;
+    };
+    const std::vector<step_desc> steps = {
+        {1, false, "decode full prepare"},
+        {1, true, "decode steady state"},
+        {4, false, "prefill invalidates the row-dependent stages"},
+        {4, true, "prefill steady state"},
+        {1, false, "decode invalidates again"},
+        {1, true, "decode steady state again"},
+    };
+
+    for (size_t step = 0; step < steps.size(); ++step) {
+        const auto& desc = steps[step];
+        set_gated_residual_inputs(*frozen, desc.rows, step, false);
+        set_gated_residual_inputs(*eager, desc.rows, step, false);
+
+        OV_ASSERT_NO_THROW(frozen->execute());
+        OV_ASSERT_NO_THROW(eager->execute());
+
+        const auto frozen_out = read_output_f16(*frozen, "act");
+        expect_bitwise_equal(frozen_out, read_output_f16(*eager, "act"), desc.name);
+        EXPECT_EQ(frozen_out.size(), static_cast<size_t>(desc.rows) * gr_hidden) << desc.name;
+
+        if (desc.expect_steady)
+            EXPECT_GT(frozen->get_last_frozen_prepare_skips(), 0u) << desc.name;
+        else
+            EXPECT_EQ(frozen->get_last_frozen_prepare_skips(), 0u) << desc.name;
+        EXPECT_EQ(eager->get_last_frozen_prepare_skips(), 0u) << desc.name;
+    }
+}
+
+
+// ---------------------------------------------------------------------------------------------------
+// W2: moe_router_fused (prepare side)
+// ---------------------------------------------------------------------------------------------------
+// The router needs no host read-back and its output layout is data independent, so it opts into the prepare-skip through
+// supports_prepare_skip(); the token count is the only shape that changes between the decode and the prefill tier.
+constexpr size_t mrf_num_experts = 8;
+constexpr size_t mrf_top_k = 2;
+
+bool moe_router_fused_device_supported() {
+    return get_test_engine().get_device_info().supports_immad;
+}
+
+std::vector<ov::float16> make_router_logits(size_t tokens, size_t iteration) {
+    std::vector<ov::float16> logits(tokens * mrf_num_experts);
+    for (size_t i = 0; i < logits.size(); ++i) {
+        // Small magnitudes stay exact in f16, so the bitwise comparison against the eager reference is fair.
+        const float raw = static_cast<float>((i + iteration * 13) % 41) * 0.01f - 0.2f;
+        logits[i] = ov::float16(raw);
+    }
+    return logits;
+}
+
+// input_layout(dynamic tokens, num_experts) -> pre(non-identity activation) [+ routing_bias, routing_eps for SIGMOID_BIAS]
+// -> moe_router_fused -> reorder(topk_weights, f32) / reorder(topk_indices, f32)
+// The 'pre' activation insulates the router from the network input (mutable input -> always Live), so it can stay Frozen. It must not
+// be identity: activation_func::none is elided by graph optimization, which would reconnect moe_router_fused straight to the input.
+// Both consumers narrow to f32 instead of the router's native f16 / i32 output types: a type-narrowing reorder is never elided by
+// remove_redundant_reorders, so the router is never a network output (S1_IO_OR_MUTABLE) and keeps its prepare-skip. The f32 outputs
+// are also read straight through read_output().
+topology make_moe_router_fused_topology(MoERouterFused::RoutingType routing_type) {
+    auto& engine = get_test_engine();
+    topology topology;
+    topology.add(input_layout("logits", layout{ov::PartialShape{-1, static_cast<int64_t>(mrf_num_experts)}, data_types::f16, format::bfyx}));
+    topology.add(activation("pre", input_info("logits"), activation_func::relu));
+
+    MoERouterFused::Config config;
+    config.num_expert = mrf_num_experts;
+    config.top_k = mrf_top_k;
+    config.routing_type = routing_type;
+
+    if (routing_type == MoERouterFused::RoutingType::SIGMOID_BIAS) {
+        auto bias_mem = engine.allocate_memory({{1, static_cast<int64_t>(mrf_num_experts)}, data_types::f16, format::bfyx});
+        std::vector<ov::float16> bias(mrf_num_experts);
+        for (size_t e = 0; e < bias.size(); ++e)
+            bias[e] = ov::float16(static_cast<float>(e % 5) * 0.02f - 0.04f);
+        set_values(bias_mem, bias);
+
+        auto eps_mem = engine.allocate_memory({data_types::f16, format::bfyx, {1, 1, 1, 1}});
+        set_values(eps_mem, {ov::float16(1e-6f)});
+
+        topology.add(data("bias", bias_mem));
+        topology.add(data("eps", eps_mem));
+        topology.add(moe_router_fused("router", {input_info("pre"), input_info("bias"), input_info("eps")}, config));
+    } else {
+        topology.add(moe_router_fused("router", {input_info("pre")}, config));
+    }
+
+    topology.add(reorder("topk_weights", input_info("router", 0), format::bfyx, data_types::f32));
+    topology.add(reorder("topk_indices", input_info("router", 1), format::bfyx, data_types::f32));
+    return topology;
+}
+
+network::ptr make_moe_router_fused_net(engine& engine, MoERouterFused::RoutingType routing_type, bool eager) {
+    network::ptr net;
+    ScopedEnvVar disable(disable_env, eager ? "1" : "0");
+    net = std::make_shared<network>(engine, make_moe_router_fused_topology(routing_type), prepare_skip_config());
+    return net;
+}
+
+// The router logits are bound to freshly allocated buffers of the new token count; the unchanged-shape path refills instead.
+void set_moe_router_fused_inputs(network& net, size_t tokens, size_t iteration, bool same_shape_as_prev) {
+    auto& engine = get_test_engine();
+    auto values = make_router_logits(tokens, iteration);
+    auto mem = net.get_primitive("logits")->output_memory_ptr();
+    if (same_shape_as_prev && mem && mem->get_layout().is_static() && mem->get_layout().count() == values.size()) {
+        mem_lock<ov::float16, mem_lock_type::write> lock(mem, net.get_stream());
+        std::copy(values.begin(), values.end(), lock.begin());
+    } else {
+        auto new_mem = engine.allocate_memory({{static_cast<int64_t>(tokens), static_cast<int64_t>(mrf_num_experts)}, data_types::f16, format::bfyx});
+        set_values(new_mem, values);
+        net.set_input_data("logits", new_mem);
+    }
+}
+
+// Both router outputs reach the network as f32 (binary-exact upcasts from the native f16 / i32), so plain float reads are valid.
+std::vector<float> read_moe_router_weights(network& net) {
+    return read_output(net, "topk_weights");
+}
+
+std::vector<float> read_moe_router_indices(network& net) {
+    return read_output(net, "topk_indices");
+}
+
+void run_moe_router_fused_shape_change(MoERouterFused::RoutingType routing_type) {
+    if (has_debug_dump_env())
+        GTEST_SKIP() << "Dump options disable the Frozen prepare-skip path";
+    if (!moe_router_fused_device_supported())
+        GTEST_SKIP() << "No immad support";
+
+    auto& engine = get_test_engine();
+    auto frozen = make_moe_router_fused_net(engine, routing_type, false);
+    auto eager = make_moe_router_fused_net(engine, routing_type, true);
+    ASSERT_TRUE(frozen->get_primitive("router")->supports_prepare_skip());
+
+    // Decode (1 token) <-> Prefill (4 tokens): the token count selects the router stage sequence.
+    struct step_desc {
+        size_t tokens;
+        bool expect_steady;
+        const char* name;
+    };
+    const std::vector<step_desc> steps = {
+        {1, false, "decode full prepare"},
+        {1, true, "decode steady state"},
+        {4, false, "prefill invalidates the token-dependent shape"},
+        {4, true, "prefill steady state"},
+        {1, false, "decode invalidates again"},
+        {1, true, "decode steady state again"},
+    };
+
+    for (size_t step = 0; step < steps.size(); ++step) {
+        const auto& desc = steps[step];
+        const std::string step_name = std::string(routing_type == MoERouterFused::RoutingType::SOFTMAX ? "softmax " : "sigmoid_bias ") + desc.name;
+        set_moe_router_fused_inputs(*frozen, desc.tokens, step, desc.expect_steady);
+        set_moe_router_fused_inputs(*eager, desc.tokens, step, desc.expect_steady);
+
+        OV_ASSERT_NO_THROW(frozen->execute());
+        OV_ASSERT_NO_THROW(eager->execute());
+
+        const auto frozen_weights = read_moe_router_weights(*frozen);
+        const auto frozen_indices = read_moe_router_indices(*frozen);
+        expect_bitwise_equal(frozen_weights, read_moe_router_weights(*eager), step_name + " topk_weights");
+        expect_bitwise_equal(frozen_indices, read_moe_router_indices(*eager), step_name + " topk_indices");
+        EXPECT_EQ(frozen_weights.size(), desc.tokens * mrf_top_k) << step_name;
+
+        if (desc.expect_steady)
+            EXPECT_GT(frozen->get_last_frozen_prepare_skips(), 0u) << step_name << ": steady state must skip prepare";
+        else
+            EXPECT_EQ(frozen->get_last_frozen_prepare_skips(), 0u) << step_name << ": full prepare expected";
+        EXPECT_EQ(eager->get_last_frozen_prepare_skips(), 0u) << step_name;
+    }
+}
+
+TEST(frozen_prepare_skip_test, moe_router_fused_softmax_steady_state_and_shape_change) {
+    if (has_debug_dump_env())
+        GTEST_SKIP() << "Dump options disable the Frozen prepare-skip path";
+    if (!moe_router_fused_device_supported())
+        GTEST_SKIP() << "No immad support";
+
+    ScopedEnvVar verify(verify_env, "1");
+
+    auto& engine = get_test_engine();
+    auto frozen = make_moe_router_fused_net(engine, MoERouterFused::RoutingType::SOFTMAX, false);
+
+    // Steady state: the token count is unchanged, so only the refilled buffer differs between the iterations.
+    constexpr size_t tokens = 1;
+    for (size_t iter = 0; iter < 4; ++iter) {
+        const std::string step = "iteration " + std::to_string(iter);
+        set_moe_router_fused_inputs(*frozen, tokens, iter, iter > 0);
+
+        OV_ASSERT_NO_THROW(frozen->execute());
+
+        EXPECT_EQ(read_moe_router_weights(*frozen).size(), tokens * mrf_top_k) << step;
+        if (iter == 0)
+            EXPECT_EQ(frozen->get_last_frozen_prepare_skips(), 0u) << step << ": initial full prepare";
+        else
+            EXPECT_GT(frozen->get_last_frozen_prepare_skips(), 0u) << step << ": steady state must skip prepare";
+    }
+
+    // Shape change: a new token count re-prepares and self-heals against the eager reference.
+    run_moe_router_fused_shape_change(MoERouterFused::RoutingType::SOFTMAX);
+}
+
+TEST(frozen_prepare_skip_test, moe_router_fused_sigmoid_bias_steady_state_and_shape_change) {
+    if (has_debug_dump_env())
+        GTEST_SKIP() << "Dump options disable the Frozen prepare-skip path";
+    if (!moe_router_fused_device_supported())
+        GTEST_SKIP() << "No immad support";
+
+    ScopedEnvVar verify(verify_env, "1");
+
+    auto& engine = get_test_engine();
+    auto eager = make_moe_router_fused_net(engine, MoERouterFused::RoutingType::SIGMOID_BIAS, true);
+    auto frozen = make_moe_router_fused_net(engine, MoERouterFused::RoutingType::SIGMOID_BIAS, false);
+    ASSERT_TRUE(frozen->get_primitive("router")->supports_prepare_skip());
+
+    // Steady state with the three-input routing stage (logits, routing_bias, routing_eps).
+    constexpr size_t tokens = 1;
+    for (size_t iter = 0; iter < 4; ++iter) {
+        const std::string step = "iteration " + std::to_string(iter);
+        set_moe_router_fused_inputs(*frozen, tokens, iter, iter > 0);
+        set_moe_router_fused_inputs(*eager, tokens, iter, iter > 0);
+
+        OV_ASSERT_NO_THROW(frozen->execute());
+        OV_ASSERT_NO_THROW(eager->execute());
+
+        const auto frozen_weights = read_moe_router_weights(*frozen);
+        expect_bitwise_equal(frozen_weights, read_moe_router_weights(*eager), step + " topk_weights");
+        expect_bitwise_equal(read_moe_router_indices(*frozen), read_moe_router_indices(*eager), step + " topk_indices");
+        EXPECT_EQ(frozen_weights.size(), tokens * mrf_top_k) << step;
+
+        if (iter == 0)
+            EXPECT_EQ(frozen->get_last_frozen_prepare_skips(), 0u) << step << ": initial full prepare";
+        else
+            EXPECT_GT(frozen->get_last_frozen_prepare_skips(), 0u) << step << ": steady state must skip prepare";
+        EXPECT_EQ(eager->get_last_frozen_prepare_skips(), 0u) << step;
+    }
+
+    run_moe_router_fused_shape_change(MoERouterFused::RoutingType::SIGMOID_BIAS);
+}
+
+// MoeRouterFusedOpt is the only registered implementation and it refuses top_k < 2 (moe_router_fused_opt.hpp), so a top_k == 1
+// router must fail the build instead of launching the undefined kernel.
+TEST(frozen_prepare_skip_test, moe_router_fused_top_k_1_rejected) {
+    if (!moe_router_fused_device_supported())
+        GTEST_SKIP() << "No immad support";
+
+    auto& engine = get_test_engine();
+    const layout logits_layout{ov::PartialShape{1, static_cast<int64_t>(mrf_num_experts)}, data_types::f16, format::bfyx};
+
+    const auto make_topology = [&logits_layout](size_t top_k) {
+        MoERouterFused::Config config;
+        config.num_expert = mrf_num_experts;
+        config.top_k = top_k;
+        config.routing_type = MoERouterFused::RoutingType::SOFTMAX;
+        return topology(input_layout("logits", logits_layout),
+                        moe_router_fused("router", {input_info("logits")}, config),
+                        reorder("topk_weights", input_info("router", 0), format::bfyx, data_types::f16));
+    };
+
+    EXPECT_ANY_THROW(network(engine, make_topology(1), prepare_skip_config()));
+
+    // The guard is top_k specific: the same topology with top_k == 2 still builds.
+    EXPECT_NO_THROW(network(engine, make_topology(mrf_top_k), prepare_skip_config()));
 }
 
 }  // namespace
