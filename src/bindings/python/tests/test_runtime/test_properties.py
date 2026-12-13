@@ -461,6 +461,11 @@ def test_properties_ro(ov_property_ro, expected_value):
             ((True, True),),
         ),
         (
+            intel_gpu.enable_zero_copy_cache_load,
+            "GPU_ENABLE_ZERO_COPY_CACHE_LOAD",
+            ((True, True), (False, False)),
+        ),
+        (
             intel_gpu_hint.queue_throttle,
             "GPU_QUEUE_THROTTLE",
             ((intel_gpu_hint.ThrottleLevel.LOW, hints.Priority.LOW),),

@@ -83,6 +83,16 @@ static constexpr Property<bool> enable_loop_unrolling{"GPU_ENABLE_LOOP_UNROLLING
  */
 static constexpr Property<bool> disable_winograd_convolution{"GPU_DISABLE_WINOGRAD_CONVOLUTION"};
 
+/**
+ * @brief Enables zero-copy loading of constant data from memory-mapped model cache blobs on supported integrated GPUs.
+ * When enabled, exported cache blobs are aligned to the system page boundary and imported constant tensors map the
+ * memory-mapped cache blob directly into GPU USM memory instead of copying weights into a new device allocation.
+ * Falls back transparently to standard cache loading when unsupported (for example on discrete GPUs, with encrypted
+ * or weightless blobs, or when the blob is not page-aligned). Default is false.
+ * @ingroup ov_runtime_ocl_gpu_prop_cpp_api
+ */
+static constexpr Property<bool, PropertyMutability::RW> enable_zero_copy_cache_load{"GPU_ENABLE_ZERO_COPY_CACHE_LOAD"};
+
 namespace hint {
 /**
  * @brief This enum represents the possible value of ov::intel_gpu::hint::queue_throttle property:

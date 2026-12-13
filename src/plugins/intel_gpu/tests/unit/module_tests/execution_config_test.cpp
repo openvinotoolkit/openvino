@@ -556,3 +556,29 @@ TEST(execution_config, moe_offload_zero_preserves_default_cache_options) {
     EXPECT_FALSE(config.get_enable_weightless());
     EXPECT_EQ(config.get_cache_mode(), ov::CacheMode::OPTIMIZE_SPEED);
 }
+
+TEST(execution_config, enable_zero_copy_cache_load_public_release_property) {
+    auto& engine = get_test_engine();
+    auto ctx = std::make_shared<RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
+
+    ExecutionConfig default_config;
+    default_config.finalize(ctx.get(), nullptr);
+    EXPECT_FALSE(default_config.get_enable_zero_copy_cache_load());
+    EXPECT_FALSE(default_config.get_property(ov::intel_gpu::enable_zero_copy_cache_load.name(), ov::OptionVisibility::RELEASE).as<bool>());
+
+    ExecutionConfig enabled_config;
+    enabled_config.set_user_property({ov::intel_gpu::enable_zero_copy_cache_load(true)}, ov::OptionVisibility::RELEASE);
+    enabled_config.finalize(ctx.get(), nullptr);
+    EXPECT_TRUE(enabled_config.get_enable_zero_copy_cache_load());
+    EXPECT_TRUE(enabled_config.get_property(ov::intel_gpu::enable_zero_copy_cache_load.name(), ov::OptionVisibility::RELEASE).as<bool>());
+
+    // Import-time override: a config exported with enable_zero_copy_cache_load=false can be overridden to true,
+    // and vice versa.
+    ExecutionConfig override_on = default_config.clone();
+    override_on.set_user_property({ov::intel_gpu::enable_zero_copy_cache_load(true)}, ov::OptionVisibility::RELEASE);
+    EXPECT_TRUE(override_on.get_enable_zero_copy_cache_load());
+
+    ExecutionConfig override_off = enabled_config.clone();
+    override_off.set_user_property({ov::intel_gpu::enable_zero_copy_cache_load(false)}, ov::OptionVisibility::RELEASE);
+    EXPECT_FALSE(override_off.get_enable_zero_copy_cache_load());
+}
