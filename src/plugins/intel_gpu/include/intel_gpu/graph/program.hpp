@@ -19,7 +19,6 @@
 #include <memory>
 #include <mutex>
 #include <map>
-#include <optional>
 #include <utility>
 #include <set>
 
@@ -135,20 +134,13 @@ public:
     using optimized_info = std::pair<primitive_id, std::vector<primitive_id>>;
 
     program(engine& engine_ref,
-            topology const& topology,
+            std::shared_ptr<topology> topology,
             const ExecutionConfig& config,
             std::shared_ptr<ov::threading::IStreamsExecutor> task_executor,
             std::shared_ptr<ICompilationContext> compilation_context,
             bool is_internal = false,
             bool no_optimizations = false,
             bool is_body_program = false);
-
-    program(engine& engine_ref,
-            std::set<std::shared_ptr<program_node>> const& nodes,
-            const ExecutionConfig& config,
-            std::shared_ptr<ov::threading::IStreamsExecutor> task_executor,
-            bool is_internal,
-            std::optional<std::map<primitive_type_id, bool>> onednn_impls = std::nullopt);
 
     explicit program(engine& engine,
                 const ExecutionConfig& config = {});
@@ -176,7 +168,7 @@ public:
     const stream& get_stream() const { return *_stream; }
     const std::list<primitive_id>& get_optimized_out() const { return optimized_out; }
     const std::list<optimized_info>& get_optimized() const { return optimized; }
-    bool has_node(const primitive_id& prim) const { return nodes_map.count(prim) > 0; }
+    bool has_node(const primitive_id& prim) const { return nodes_map.contains(prim); }
     program_node& get_node(primitive_id const& id);
     program_node const& get_node(primitive_id const& id) const;
     std::shared_ptr<program_node> get_node_ptr(const primitive_id& prim) { return nodes_map.at(prim); }
@@ -276,12 +268,16 @@ public:
                              bool is_internal = false,
                              bool no_optimizations = false,
                              bool is_body_program = false);
+    // The program releases the topology once its nodes are created, so a caller that passes the only reference lets
+    // the program free the memory of primitives it removes
     static ptr build_program(engine& engine,
-                             const std::set<std::shared_ptr<program_node>>& nodes,
+                             std::shared_ptr<topology> topology,
                              const ExecutionConfig& config,
                              std::shared_ptr<ov::threading::IStreamsExecutor> task_executor,
+                             std::shared_ptr<ICompilationContext> compilation_context,
                              bool is_internal,
-                             std::optional<std::map<primitive_type_id, bool>> onednn_impls = std::nullopt);
+                             bool no_optimizations,
+                             bool is_body_program);
     static void init_primitives();
     kernels_cache& get_kernels_cache() const;
     std::shared_ptr<tensor_conversion> get_tensor_conversion(bool create_if_not_exist = true) const;
@@ -301,7 +297,7 @@ public:
     }
     bool has_static_impl_type(primitive_type_id type) const {
         std::lock_guard<std::mutex> lock(_static_impl_types_mutex);
-        return _static_impl_types.count(type) != 0;
+        return _static_impl_types.contains(type);
     }
     ICompilationContext& get_compilation_context() const { return *_compilation_context; }
     std::shared_ptr<ICompilationContext> get_compilation_context_ptr() const { return _compilation_context; }
@@ -336,8 +332,6 @@ private:
     std::unique_ptr<pass_manager> pm;
     std::unique_ptr<layout_optimizer> _layout_optimizer;
     bool is_internal = false;
-    // Forced oneDNN impls optimization attribute
-    std::optional<std::map<primitive_type_id, bool>> _onednn_impls;
     bool _is_body_program = false;
     // if subgraph can be optimized if it consists of only inputs and corresponding outputs
     bool _can_be_optimized;
@@ -364,10 +358,7 @@ private:
     */
     /* build nodes internal structure based on topology */
     void prepare_nodes(topology const& topology);
-    /* build nodes internal structure based on the subset of nodes of other program  (used in propagate_constants) */
-    void prepare_nodes(std::set<std::shared_ptr<program_node>> const& nodes);
     void add_node_dependencies(program_node* node_ptr);
-    void copy_node_dependencies(program_node* dest, program_node* src);
     void build_program(bool is_internal);
     void init_graph();
     void set_options();

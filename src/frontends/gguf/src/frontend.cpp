@@ -21,6 +21,7 @@
 #include "openvino/frontend/gguf/decoder.hpp"
 #include "openvino/frontend/gguf/extension/architecture.hpp"
 #include "openvino/frontend/gguf/extension/genai.hpp"
+#include "openvino/frontend/gguf/extension/weight_normalization.hpp"
 #include "openvino/frontend/gguf/make_stateful.hpp"
 #include "openvino/frontend/manager.hpp"
 #include "openvino/util/file_util.hpp"
@@ -49,6 +50,7 @@ struct FrontEnd::Impl {
     // default (stateless) SetRows lowering for an alternative (e.g. a backend stateful lowering).
     std::vector<DecoderTransformationExtension::Ptr> transformation_extensions;
     std::shared_ptr<GenAIExtension> genai_extension;
+    std::shared_ptr<WeightNormalizationExtension> weight_normalization;
     TelemetryExtension::Ptr telemetry;
     // Per-instance catalog: runtime registrations do not affect other frontends.
     ArchRegistry arch_registry;
@@ -79,7 +81,11 @@ bool has_gguf_magic(const std::filesystem::path& path) {
 }
 
 std::optional<std::vector<std::filesystem::path>> model_paths(const std::vector<ov::Any>& variants) {
-    const auto size = variants.size() - (variants.back().is<bool>() ? 1 : 0);
+    auto size = variants.size() - (variants.back().is<bool>() ? 1 : 0);
+    if (size && variants[size - 1].is<LoadOptions>())
+        --size;
+    if (!size)
+        return std::nullopt;
     if (size == 1) {
         if (auto paths = ov::frontend::get_path_vec_from_any(variants.front())) {
             return paths;
@@ -104,12 +110,14 @@ FrontEnd::~FrontEnd() = default;
 std::shared_ptr<Model> FrontEnd::convert(const InputModel::Ptr& model) const {
     auto gguf_model = std::dynamic_pointer_cast<gguf::InputModel>(model);
     FRONT_END_GENERAL_CHECK(gguf_model, "Invalid input model");
+    FRONT_END_GENERAL_CHECK(gguf_model->m_component.empty() || !m_impl->genai_extension,
+                            "MTP conversion requires adapt_to_genai, not GenAIExtension");
     std::shared_ptr<Model> converted_model;
     {
         auto ops = merged_ops(m_impl->op_extension_translators);
         auto conversion_input = gguf_model;
         if (gguf_model->m_builder) {
-            auto graph = gguf_model->m_builder(ops);
+            auto graph = gguf_model->m_builder(ops, gguf_model->m_component);
             for (const auto& [output, adapter] : graph->model_adapters) {
                 if (adapter)
                     adapter->lifetime.insert(adapter->lifetime.end(),
@@ -118,7 +126,10 @@ std::shared_ptr<Model> FrontEnd::convert(const InputModel::Ptr& model) const {
             }
             conversion_input = std::make_shared<gguf::InputModel>(std::make_shared<GgufBuilderDecoder>(graph));
         }
-        TranslateSession translate_session(conversion_input, ops, m_impl->transformation_extensions);
+        TranslateSession translate_session(conversion_input,
+                                           ops,
+                                           m_impl->transformation_extensions,
+                                           m_impl->weight_normalization);
         converted_model = translate_session.get_converted_model();
     }
     // TODO: Remove this compatibility path once GenAI no longer uses GenAIExtension.
@@ -156,6 +167,9 @@ void FrontEnd::add_extension(const std::shared_ptr<ov::Extension>& extension) {
     } else if (const auto& genai = std::dynamic_pointer_cast<GenAIExtension>(extension)) {
         FRONT_END_GENERAL_CHECK(!m_impl->genai_extension, "GenAIExtension is already registered");
         m_impl->genai_extension = genai;
+    } else if (const auto& weights = std::dynamic_pointer_cast<WeightNormalizationExtension>(extension)) {
+        FRONT_END_GENERAL_CHECK(!m_impl->weight_normalization, "Weight normalization extension already registered");
+        m_impl->weight_normalization = weights;
     } else if (const auto& transformation = std::dynamic_pointer_cast<DecoderTransformationExtension>(extension)) {
         m_impl->transformation_extensions.push_back(transformation);
     } else if (const auto& arch_ext = std::dynamic_pointer_cast<ArchitectureExtension>(extension)) {
@@ -191,8 +205,14 @@ InputModel::Ptr FrontEnd::load_impl(const std::vector<ov::Any>& variants) const 
     FRONT_END_GENERAL_CHECK(!variants.empty(),
                             "GGUF Frontend requires at least one parameter in model representation.");
 
+    auto options_index = variants.size() - (variants.back().is<bool>() ? 1 : 0);
+    LoadOptions options;
+    if (options_index && variants[options_index - 1].is<LoadOptions>())
+        options = variants[options_index - 1].as<LoadOptions>();
+
     // Path 1: a GgufDecoder passed in directly (e.g. llama.cpp cgraph decoder).
     if (variants[0].is<std::shared_ptr<GgufDecoder>>()) {
+        FRONT_END_GENERAL_CHECK(!options.include_mtp_draft, "MTP load option requires a native GGUF file");
         auto decoder = variants[0].as<std::shared_ptr<GgufDecoder>>();
         FRONT_END_GENERAL_CHECK(decoder, "Couldn't cast ov::Any to std::shared_ptr<GgufDecoder>");
         return std::make_shared<InputModel>(decoder);
@@ -209,7 +229,7 @@ InputModel::Ptr FrontEnd::load_impl(const std::vector<ov::Any>& variants) const 
         const auto discover = paths->size() == 1 && ov::frontend::get_path_from_any(variants.front()).has_value();
         const auto builder = discover ? load_gguf_builder(paths->front(), m_impl->arch_registry)
                                       : load_gguf_builder(*paths, m_impl->arch_registry);
-        return std::make_shared<InputModel>(builder, m_extensions);
+        return std::make_shared<InputModel>(builder, m_extensions, options.include_mtp_draft ? "mtp" : "");
     }
 
     FRONT_END_GENERAL_CHECK(false,

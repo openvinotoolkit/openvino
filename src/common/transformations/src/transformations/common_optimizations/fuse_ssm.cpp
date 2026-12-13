@@ -159,7 +159,7 @@ ov::pass::RemoveConcatSliceAfterLoopSSM::RemoveConcatSliceAfterLoopSSM() {
     register_matcher(m, callback);
 }
 
-ov::pass::FuseSSMLoop::FuseSSMLoop(size_t& fused_count) {
+ov::pass::FuseSSMLoop::FuseSSMLoop() {
     auto dt = pattern::any_input(pattern::shape_matches("[?, ?, head_num]"));
     auto x = pattern::any_input(pattern::shape_matches("[?, ?, head_num, head_dim]"));
     auto init_state = pattern::any_input(pattern::shape_matches("[?, head_num, head_dim, state_size]"));
@@ -200,7 +200,7 @@ ov::pass::FuseSSMLoop::FuseSSMLoop(size_t& fused_count) {
                                                               init_state,
                                                               pattern::any_input()});  // output accumulator buffer
 
-    ov::matcher_pass_callback callback = [=, &fused_count](ov::pass::pattern::Matcher& m) {
+    ov::matcher_pass_callback callback = [=](ov::pass::pattern::Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         auto loop_node = pattern_map.at(loop_output).get_node_shared_ptr();
 
@@ -222,7 +222,6 @@ ov::pass::FuseSSMLoop::FuseSSMLoop(size_t& fused_count) {
 
         ov::copy_runtime_info(m.get_matched_nodes(), selective_ssm);
         ov::replace_node(loop_node, selective_ssm);
-        ++fused_count;
         return true;
     };
 
@@ -235,6 +234,6 @@ bool ov::pass::SelectiveSSMFusion::run_on_model(const std::shared_ptr<ov::Model>
     ov::pass::SymbolicOptimizations symbolic_optimizations(false, get_pass_config());
     auto symbolic_ctx_manager = symbolic_optimizations.get_manager();
     symbolic_ctx_manager->register_pass<ov::pass::RemoveConcatSliceAfterLoopSSM>();
-    symbolic_ctx_manager->register_pass<ov::pass::FuseSSMLoop>(m_fused_count);
+    symbolic_ctx_manager->register_pass<ov::pass::FuseSSMLoop>();
     return symbolic_optimizations.run_on_model(model);
 }

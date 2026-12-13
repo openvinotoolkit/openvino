@@ -11,7 +11,7 @@ Network / External Service).
 This job resolves that status live (``common.merge_queue_status``) and picks the
 remedy itself:
   - PR still ``in_queue``   -> re-run only the failed jobs (a re-run keeps it moving).
-  - PR ``not_in_queue``     -> re-add the PR to the merge queue (it was dropped).
+  - PR ``not_in_queue``     -> re-add only an unchanged PR removed by failed checks.
   - PR ``merged``/``unknown`` or no PR that must be re-added -> no-op.
 
 In both the re-run and re-add cases it posts an outcome comment on the PR so the
@@ -25,8 +25,11 @@ because the default token cannot re-trigger ``merge_group`` check runs.
 from __future__ import annotations
 
 import os
+import re
 # Merge-queue remediation: gh called with a fixed argv; PR/repo ids validated in common.py.
 import subprocess  # nosec B404
+from datetime import datetime
+from typing import TYPE_CHECKING
 
 from common import (
     github_client,
@@ -38,11 +41,33 @@ from common import (
     resolve_repository,
 )
 
-from github.PullRequest import PullRequest
-from github.WorkflowRun import WorkflowRun
+if TYPE_CHECKING:
+    from github import Github
+    from github.PullRequest import PullRequest
+    from github.WorkflowRun import WorkflowRun
 
 
 READD_MARKER = "<!-- ci-doctor-mq-readd -->"
+
+_READD_SAFETY_QUERY = """
+query($owner: String!, $repo: String!, $number: Int!) {
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $number) {
+      headRefOid
+      timelineItems(last: 1, itemTypes: [ADDED_TO_MERGE_QUEUE_EVENT, REMOVED_FROM_MERGE_QUEUE_EVENT]) {
+        nodes {
+          __typename
+          ... on RemovedFromMergeQueueEvent {
+            reason
+            createdAt
+            beforeCommit { oid }
+          }
+        }
+      }
+    }
+  }
+}
+"""
 
 
 def _rerun_comment(run: "WorkflowRun", reason: str) -> str:
@@ -119,13 +144,45 @@ def _readd_skip_reason(pull: "PullRequest", pr_number: str) -> str | None:
     return None
 
 
-def readd_to_queue(pr_number: str, repository: str, reason: str, merge_queue_token: str, run: "WorkflowRun") -> None:
+def _readd_safety_skip_reason(
+    gh: "Github", repository: str, pr_number: str, head_sha: str, run: "WorkflowRun",
+) -> str | None:
+    """Require the investigated PR head and a failed-check removal of this merge group."""
+    owner, _, name = repository.partition("/")
+    _, data = gh.requester.requestJsonAndCheck(
+        "POST", "/graphql",
+        input={
+            "query": _READD_SAFETY_QUERY,
+            "variables": {"owner": owner, "repo": name, "number": int(pr_number)},
+        },
+    )
+    if data.get("errors"):
+        raise SystemExit(f"Cannot verify merge-queue removal: {data['errors']}")
+    pull = ((data.get("data") or {}).get("repository") or {}).get("pullRequest")
+    if not pull or pull.get("headRefOid") != head_sha:
+        return f"PR #{pr_number} head changed since investigation or is unavailable; not re-adding."
+    events = (pull.get("timelineItems") or {}).get("nodes") or []
+    event = events[-1] if events else {}
+    if event.get("__typename") != "RemovedFromMergeQueueEvent" or event.get("reason") != "failed_checks":
+        return f"PR #{pr_number} was not verifiably removed by failed checks (manual or unknown); not re-adding."
+    if not run.head_sha or (event.get("beforeCommit") or {}).get("oid") != run.head_sha:
+        return f"PR #{pr_number} removal was for a different or unknown merge group; not re-adding."
+    removed_at = event.get("createdAt")
+    if not removed_at or not run.created_at or datetime.fromisoformat(removed_at.replace("Z", "+00:00")) < run.created_at:
+        return f"PR #{pr_number} removal predates the analysed run or has no timestamp; not re-adding."
+    return None
+
+
+def readd_to_queue(
+    pr_number: str, repository: str, reason: str, merge_queue_token: str, run: "WorkflowRun", head_sha: str,
+) -> None:
     """Re-add a dropped PR to the merge queue via ``gh pr merge`` (idempotent).
 
     Uses ``MERGE_QUEUE_TOKEN`` for the enqueue and the outcome comment because the
     default ``GITHUB_TOKEN`` cannot re-trigger ``merge_group`` check runs.
     """
-    mq_pull = github_client(merge_queue_token).get_repo(repository).get_pull(int(pr_number))
+    gh = github_client(merge_queue_token)
+    mq_pull = gh.get_repo(repository).get_pull(int(pr_number))
 
     if _already_readded(mq_pull):
         print(f"PR #{pr_number} already re-added by CI Doctor (marker comment found); skipping.")
@@ -136,11 +193,16 @@ def readd_to_queue(pr_number: str, repository: str, reason: str, merge_queue_tok
         print(reason_to_skip)
         return
 
+    reason_to_skip = _readd_safety_skip_reason(gh, repository, pr_number, head_sha, run)
+    if reason_to_skip:
+        print(reason_to_skip)
+        return
+
     # ``--squash`` keeps the CLI non-interactive; on a merge-queue branch the
     # server ignores it in favour of the queue's configured method.
-    merge_command = ["gh", "pr", "merge", pr_number, "--repo", repository, "--squash"]
-    if mq_pull.head.sha:
-        merge_command += ["--match-head-commit", mq_pull.head.sha]
+    merge_command = [
+        "gh", "pr", "merge", pr_number, "--repo", repository, "--squash", "--match-head-commit", head_sha,
+    ]
     result = subprocess.run(
         merge_command, capture_output=True, text=True, env={**os.environ, "GH_TOKEN": merge_queue_token}
     )
@@ -158,6 +220,9 @@ def main() -> None:
     run_id = handle_numeric_id(item.get("run_id") or "", "run_id")
     repository = resolve_repository(item.get("repository") or "")
     reason = item.get("reason") or ""
+    head_sha = item.get("head_sha") or ""
+    if not re.fullmatch(r"[0-9a-f]{40}", head_sha):
+        raise SystemExit("head_sha must be the full PR head SHA captured before investigation.")
 
     print(f"Remediating transient failure for {repository} run {run_id} (reason: {reason})")
 
@@ -179,11 +244,11 @@ def main() -> None:
         print(f"PR #{pr_number} is still in the merge queue; re-running failed jobs.")
         rerun_failed_jobs(run, run_id, repository, pull, reason)
     elif status == "not_in_queue":
-        print(f"PR #{pr_number} was dropped from the merge queue; re-adding it.")
+        print(f"PR #{pr_number} is not in the merge queue; checking whether it can safely be re-added.")
         merge_queue_token = require_env(
             "MERGE_QUEUE_TOKEN", "MERGE_QUEUE_TOKEN secret is not configured; cannot re-add to merge queue."
         )
-        readd_to_queue(pr_number, repository, reason, merge_queue_token, run)
+        readd_to_queue(pr_number, repository, reason, merge_queue_token, run, head_sha)
     elif status == "merged":
         print(f"PR #{pr_number} is already merged; no remediation needed.")
     else:

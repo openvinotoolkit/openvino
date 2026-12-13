@@ -89,7 +89,7 @@ protected:
         return {reinterpret_cast<const std::byte*>(data.data()), data.size()};
     }
     static ov::util::MemoryView view_of(const ov::AlignedBuffer& data) {
-        return {reinterpret_cast<const std::byte*>(data.get_ptr()), data.size()};
+        return {data.data_as<std::byte>(), data.size()};
     }
 
     static SerializedModel serialize_model(const std::shared_ptr<ov::Model>& model) {
@@ -97,7 +97,7 @@ protected:
         ov::pass::Serialize(xml_stream, weights_stream).run_on_model(model);
         const auto weights_str = weights_stream.str();
         auto weights = std::make_shared<ov::AlignedBuffer>(weights_str.size());
-        std::memcpy(weights->get_ptr(), weights_str.data(), weights_str.size());
+        std::memcpy(weights->data(), weights_str.data(), weights_str.size());
         return {xml_stream.str(), weights};
     }
 
@@ -254,7 +254,7 @@ TEST_F(TemplateHsmBlobTest, weights_path_hint_restores_model_when_weights_sectio
     const auto weights_path = ov::test::utils::generateTestFilePrefix() + "_hsm_weights.bin";
     {
         std::ofstream file(weights_path, std::ios::binary);
-        file.write((serialized.weights->get_ptr<char>()), static_cast<std::streamsize>(serialized.weights->size()));
+        file.write((serialized.weights->data_as<char>()), static_cast<std::streamsize>(serialized.weights->size()));
     }
 
     BlobSpec spec;

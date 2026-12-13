@@ -22,8 +22,19 @@
 
 #include "program_wrapper.h"
 
+#include "common_test_utils/common_utils.hpp"
+#include "openvino/core/model.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/gather.hpp"
+#include "openvino/op/lstm_sequence.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/op/shape_of.hpp"
+#include "openvino/runtime/core.hpp"
+
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
+#include <filesystem>
 #include <gmock/gmock.h>
 #include <limits>
 
@@ -1399,3 +1410,90 @@ void test_loop_gpu_zero_bytes_layout(bool is_caching_test)
 TEST(loop_gpu, zero_bytes_layout) {
     test_loop_gpu_zero_bytes_layout<float>(false);
 }
+
+#ifdef GPU_DEBUG_CONFIG
+namespace {
+// Sets an environment variable for the lifetime of the guard and restores the previous state on destruction.
+class scoped_env_var {
+public:
+    scoped_env_var(std::string name, const std::string& value) : m_name(std::move(name)) {
+        if (const char* prev = std::getenv(m_name.c_str())) {
+            m_had_prev = true;
+            m_prev = prev;
+        }
+        set(value);
+    }
+
+    ~scoped_env_var() {
+        if (m_had_prev)
+            set(m_prev);
+        else
+            unset();
+    }
+
+    scoped_env_var(const scoped_env_var&) = delete;
+    scoped_env_var& operator=(const scoped_env_var&) = delete;
+
+private:
+    void set(const std::string& value) {
+#    ifdef _WIN32
+        _putenv_s(m_name.c_str(), value.c_str());
+#    else
+        ::setenv(m_name.c_str(), value.c_str(), 1);
+#    endif
+    }
+
+    void unset() {
+#    ifdef _WIN32
+        _putenv_s(m_name.c_str(), "");
+#    else
+        ::unsetenv(m_name.c_str());
+#    endif
+    }
+
+    std::string m_name;
+    std::string m_prev;
+    bool m_had_prev = false;
+};
+}  // namespace
+
+// OV_GPU_DUMP_PROFILING_DATA_PATH and OV_GPU_AVERAGE_COUNTERS profile every primitive, also in the body of a dynamic
+// loop, whose layouts can stay dynamic. The GPU plugin runs an LSTMSequence with a dynamic sequence length as such a loop.
+TEST(loop_gpu, profiling_dump_with_dynamic_lstm_sequence) {
+    const size_t hidden_size = 8;
+    const size_t input_size = 4;
+    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, -1, static_cast<int64_t>(input_size)});
+    auto seq_len = std::make_shared<ov::op::v8::Gather>(std::make_shared<ov::op::v3::ShapeOf>(x, ov::element::i32),
+                                                        ov::op::v0::Constant::create(ov::element::i32, ov::Shape{1}, {1}),
+                                                        ov::op::v0::Constant::create(ov::element::i32, ov::Shape{}, {0}));
+    auto h0 = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, 1, hidden_size}, {0.0f});
+    auto w = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, 4 * hidden_size, input_size}, {0.1f});
+    auto r = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, 4 * hidden_size, hidden_size}, {0.1f});
+    auto b = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, 4 * hidden_size}, {0.1f});
+    auto lstm = std::make_shared<ov::op::v5::LSTMSequence>(x, h0, h0, seq_len, w, r, b, hidden_size, ov::op::RecurrentSequenceDirection::FORWARD);
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{lstm->output(0)}, ov::ParameterVector{x});
+
+    const auto dump_dir = std::filesystem::temp_directory_path() / (ov::test::utils::generateTestFilePrefix() + "_profiling_dump");
+    // The dump option takes a directory, the average counters option a file name prefix
+    const std::vector<std::pair<std::string, std::filesystem::path>> options = {{"OV_GPU_DUMP_PROFILING_DATA_PATH", dump_dir},
+                                                                                {"OV_GPU_AVERAGE_COUNTERS", dump_dir / "average_counters"}};
+    for (const auto& [env_name, env_value] : options) {
+        std::filesystem::remove_all(dump_dir);
+        std::filesystem::create_directories(dump_dir);
+        {
+            scoped_env_var env(env_name, env_value.string());
+            ov::Core core;
+            auto request = core.compile_model(model, get_engine_gpu_device_name()).create_infer_request();
+            for (size_t seq : {10, 7}) {
+                ov::Tensor input(ov::element::f32, ov::Shape{1, seq, input_size});
+                std::fill_n(input.data<float>(), input.get_size(), 1.0f);
+                request.set_input_tensor(input);
+                ASSERT_NO_THROW(request.infer()) << env_name;
+                ASSERT_EQ(request.get_output_tensor().get_shape(), (ov::Shape{1, 1, seq, hidden_size})) << env_name;
+            }
+        }  // The files are written when the networks are destroyed
+        EXPECT_FALSE(std::filesystem::is_empty(dump_dir)) << env_name;
+    }
+    std::filesystem::remove_all(dump_dir);
+}
+#endif  // GPU_DEBUG_CONFIG
