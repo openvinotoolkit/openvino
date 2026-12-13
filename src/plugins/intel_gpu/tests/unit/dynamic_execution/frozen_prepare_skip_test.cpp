@@ -13,6 +13,7 @@
 #include <intel_gpu/primitives/eltwise.hpp>
 #include <intel_gpu/primitives/fully_connected.hpp>
 #include <intel_gpu/primitives/input_layout.hpp>
+#include <intel_gpu/primitives/kv_cache.hpp>
 #include <intel_gpu/primitives/read_value.hpp>
 #include <intel_gpu/primitives/reorder.hpp>
 #include <intel_gpu/primitives/reshape.hpp>
@@ -1594,6 +1595,157 @@ TEST(frozen_prepare_skip_test, concat_user_keeps_producer_live) {
     run("step 2: sibling branch shape change");
     set_step(s6_width, hidden, 4);
     run("step 3: steady state after the sibling change");
+}
+
+
+// ---------------------------------------------------------------------------------------------------
+// Stage 2 execute fast path: the OCL stream applies the kernel arguments in set_arguments(), so it does not
+// need them at enqueue, and a single-kernel impl executed again reuses the kernel dump info entry without growing it.
+// ---------------------------------------------------------------------------------------------------
+TEST(frozen_prepare_skip_test, ocl_enqueue_fast_path_keeps_dump_info) {
+    if (has_debug_dump_env())
+        GTEST_SKIP() << "Dump options disable the Frozen prepare-skip path";
+
+    auto& engine = get_test_engine();
+    const auto make_net = [&](bool eager) {
+        network::ptr net;
+        ScopedEnvVar disable(disable_env, eager ? "1" : "0");
+        net = std::make_shared<network>(engine, make_dynamic_fc_topology(), prepare_skip_config());
+        return net;
+    };
+    network::ptr frozen = make_net(false);
+    network::ptr eager = make_net(true);
+
+    // The OCL in-order queue without profiling takes the SyncMethods::none enqueue fast path.
+    if (frozen->get_stream().needs_kernel_args_at_enqueue())
+        GTEST_SKIP() << "Enqueue fast path applies to streams that bind args in set_arguments() (OCL)";
+    ASSERT_EQ(frozen->get_stream().get_queue_type(), QueueTypes::in_order);
+    ASSERT_EQ(frozen->get_stream().get_sync_method(), SyncMethods::none);
+
+    const auto dump_entries = [](network& net, const primitive_id& id) {
+        auto* impl = net.get_primitive(id)->get_impl();
+        EXPECT_NE(impl, nullptr) << id;
+        return impl != nullptr ? impl->get_kernels_dump_info(*net.get_primitive(id)->get_impl_params()).get_entries()
+                               : std::string{};
+    };
+    // 'add_bias' and 'act' are OCL kernels (fc may use oneDNN on IMMAD GPUs, which has empty OCL dump entries).
+    const std::vector<primitive_id> ocl_nodes = {"add_bias", "act"};
+    const std::vector<primitive_id> all_nodes = {"fc", "add_bias", "act"};
+
+    struct step_desc {
+        int64_t len;
+        bool expect_skips;
+        const char* name;
+    };
+    const std::vector<step_desc> steps = {
+        {8, false, "step 0: shape A, initial full prepare"},
+        {8, true, "step 1: shape A, steady state"},
+        {8, true, "step 2: shape A, steady state"},
+        {1, false, "step 3: shape B invalidates"},
+        {1, true, "step 4: shape B steady state"},
+        {1, true, "step 5: shape B steady state"},
+        {8, false, "step 6: shape A invalidates again"},
+        {8, true, "step 7: shape A steady state"},
+    };
+
+    std::map<primitive_id, std::string> shape_a_first_entries;
+    std::map<primitive_id, std::string> shape_b_first_entries;
+    for (size_t step = 0; step < steps.size(); ++step) {
+        const auto& desc = steps[step];
+        const auto values = make_values(static_cast<size_t>(desc.len) * hidden, step);
+        const bool same_shape_as_prev = step > 0 && steps[step - 1].len == desc.len;
+        if (same_shape_as_prev) {
+            refill_input(*frozen, "input", values);
+            refill_input(*eager, "input", values);
+        } else {
+            for (auto* net : {frozen.get(), eager.get()}) {
+                auto mem = engine.allocate_memory({{desc.len, hidden}, data_types::f32, format::bfyx});
+                set_values(mem, values);
+                net->set_input_data("input", mem);
+            }
+        }
+
+        OV_ASSERT_NO_THROW(frozen->execute());
+        OV_ASSERT_NO_THROW(eager->execute());
+
+        const std::string label = desc.name;
+        expect_bitwise_equal(read_output(*frozen, "act"), read_output(*eager, "act"), label);
+        if (desc.expect_skips)
+            EXPECT_GT(frozen->get_last_frozen_prepare_skips(), 0u) << label;
+        else
+            EXPECT_EQ(frozen->get_last_frozen_prepare_skips(), 0u) << label;
+
+        for (const auto& id : all_nodes) {
+            const auto frozen_entries = dump_entries(*frozen, id);
+            EXPECT_EQ(frozen_entries, dump_entries(*eager, id)) << label << ": " << id;
+        }
+        // OCL dump entries must stay non-empty AND identical across repeated steady-state steps (never accumulate duplicates).
+        auto& baseline = (desc.len == 8) ? shape_a_first_entries : shape_b_first_entries;
+        for (const auto& id : ocl_nodes) {
+            const auto frozen_entries = dump_entries(*frozen, id);
+            EXPECT_FALSE(frozen_entries.empty()) << label << ": " << id;
+            if (baseline.find(id) == baseline.end()) {
+                baseline[id] = frozen_entries;
+            } else {
+                EXPECT_EQ(frozen_entries, baseline[id]) << label << ": " << id << " dump entries drifted or duplicated";
+            }
+        }
+    }
+}
+
+TEST(frozen_prepare_skip_test, kv_cache_impl_does_not_support_replay) {
+    if (has_debug_dump_env())
+        GTEST_SKIP() << "Dump options disable the Frozen prepare-skip path";
+
+    auto& engine = get_test_engine();
+
+    constexpr int64_t concat_axis = 2;
+    constexpr int64_t gather_axis = 0;
+    constexpr int64_t batch = 1;
+    constexpr int64_t heads = 1;
+    constexpr int64_t head_size = 16;
+
+    // State layouts stay dynamic like in production
+    ov::PartialShape kv_shape{batch, heads, ov::Dimension::dynamic(), head_size};
+    const auto kv_init_layout = layout{ov::PartialShape{batch, heads, 0, head_size}, data_types::f32, format::bfyx};
+    const auto kv_input_layout = layout{ov::PartialShape{batch, heads, -1, head_size}, data_types::f32, format::bfyx};
+    ov::op::util::VariableInfo info{kv_shape, data_types::f32, "kv_state"};
+
+    topology topology(input_layout("init", kv_init_layout),
+                      input_layout("input", kv_input_layout),
+                      read_value("past", {input_info("init")}, "kv_state", {layout{kv_shape, data_types::f32, format::bfyx}}, data_types::f32),
+                      kv_cache("my_kv_cache",
+                               {input_info("past"), input_info("input")},
+                               info,
+                               concat_axis,
+                               gather_axis,
+                               false /*indirect*/,
+                               false /*trim*/,
+                               false /*update_kv*/));
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    network net(engine, topology, config);
+    auto context = std::make_shared<ov::intel_gpu::RemoteContextImpl>("GPU",
+                                                                      std::vector<cldnn::device::ptr>{engine.get_device()});
+    auto variable = std::make_shared<ov::intel_gpu::VariableState>(
+        ov::intel_gpu::VariableStateInfo{"kv_state", layout{kv_shape, data_types::f32, format::bfyx}},
+        context,
+        net.get_shape_predictor());
+    net.set_variable("kv_state", variable);
+
+    auto init_mem = engine.allocate_memory({{batch, heads, 0, head_size}, data_types::f32, format::bfyx});
+    auto in_mem = engine.allocate_memory({{batch, heads, 1, head_size}, data_types::f32, format::bfyx});
+    set_values(in_mem, make_values(batch * heads * head_size, 0));
+    net.set_input_data("init", init_mem);
+    net.set_input_data("input", in_mem);
+    OV_ASSERT_NO_THROW(net.execute());
+
+    auto impl = net.get_primitive("my_kv_cache")->get_impl();
+    ASSERT_NE(impl, nullptr);
+    // The cache update mutates the variable state and picks its stages at runtime, so it must never be replayed
+    EXPECT_FALSE(impl->supports_replay());
+    EXPECT_FALSE(impl->is_cpu());
 }
 
 }  // namespace

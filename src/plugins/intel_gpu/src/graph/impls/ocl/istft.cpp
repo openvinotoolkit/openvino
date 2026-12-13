@@ -18,6 +18,11 @@ struct ISTFT_impl : typed_primitive_impl_ocl<ISTFT> {
 
     DECLARE_OBJECT_TYPE_SERIALIZATION(cldnn::ocl::ISTFT_impl)
 
+    // The host side barriered output fill must run before every kernel execution
+    bool supports_replay() const override {
+        return false;
+    }
+
     std::unique_ptr<primitive_impl> clone() const override {
         return std::make_unique<ISTFT_impl>(*this);
     }

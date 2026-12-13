@@ -234,6 +234,7 @@ ocl_stream::ocl_stream(const ocl_engine& engine, const ExecutionConfig& config)
 
     _command_queue = queue_builder.build(context, device);
     _device_clock = make_device_clock(_engine, config);
+    _empty_event = std::make_shared<ocl_empty_event>();
 }
 
 ocl_stream::ocl_stream(const ocl_engine& engine, const ExecutionConfig& config, void* handle)
@@ -242,6 +243,7 @@ ocl_stream::ocl_stream(const ocl_engine& engine, const ExecutionConfig& config, 
     auto* casted_handle = static_cast<cl_command_queue>(handle);
     _command_queue = ocl_queue_type(casted_handle, true);
     _device_clock = make_device_clock(_engine, config);
+    _empty_event = std::make_shared<ocl_empty_event>();
 }
 
 #ifdef ENABLE_ONEDNN_FOR_GPU
@@ -297,6 +299,11 @@ event::ptr ocl_stream::enqueue_kernel(kernel& kernel,
     auto& kern = ocl_kernel.get_handle();
     auto global = toNDRange(args_desc.workGroups.global);
     auto local = toNDRange(args_desc.workGroups.local);
+
+    // Fast path: in-order queue without sync pairwise events needs neither dependency events nor a
+    // completion event, so no CL event object and no queue stamp allocation is required.
+    const bool fast_path = m_sync_method == SyncMethods::none && !is_output;
+
     std::vector<cl::Event> dep_events;
     std::vector<cl::Event>* dep_events_ptr = nullptr;
     if (m_sync_method == SyncMethods::events) {
@@ -327,6 +334,10 @@ event::ptr ocl_stream::enqueue_kernel(kernel& kernel,
             std::fflush(stderr);
             ocl::rethrow(err, _engine.get_device_info());
         }
+    }
+
+    if (fast_path) {
+        return _empty_event;
     }
 
     return std::make_shared<ocl_event>(ret_ev, ++_queue_counter);
