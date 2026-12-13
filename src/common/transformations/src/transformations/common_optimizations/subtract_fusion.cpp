@@ -58,6 +58,10 @@ SubtractFusion::SubtractFusion() {
         }
 
         auto sub = register_new_node<v1::Subtract>(minuend_input, subtrahend_input);
+        // Fusing can drop dimensions introduced by broadcasting the Multiply or Negative.
+        if (sub->get_output_partial_shape(0) != add->get_output_partial_shape(0)) {
+            return false;
+        }
         sub->set_friendly_name(add->get_friendly_name());
         copy_runtime_info(nodes_to_replace, sub);
         replace_node(add, sub);

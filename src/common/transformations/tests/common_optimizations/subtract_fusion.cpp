@@ -13,6 +13,7 @@
 #include "common_test_utils/ov_test_utils.hpp"
 #include "openvino/core/model.hpp"
 #include "openvino/op/add.hpp"
+#include "openvino/op/concat.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/negative.hpp"
 #include "openvino/op/subtract.hpp"
@@ -122,4 +123,36 @@ TEST(TransformationTests, SubtractFusionNeg) {
                          .enable(FunctionsComparator::ATTRIBUTES)
                          .compare(f, f_ref);
     ASSERT_TRUE(res.valid) << res.message;
+}
+
+TEST(TransformationTests, SubtractFusionPreservesScalarVectorBroadcastRank) {
+    auto data = std::make_shared<opset1::Parameter>(element::i64, Shape{});
+    auto mul_constant = opset1::Constant::create(element::i64, Shape{1}, {-1});
+    auto add_constant = opset1::Constant::create(element::i64, Shape{}, {-1});
+    auto mul = std::make_shared<opset1::Multiply>(data, mul_constant);
+    auto add = std::make_shared<opset1::Add>(mul, add_constant);
+    auto model = std::make_shared<Model>(add, ParameterVector{data});
+
+    pass::Manager manager;
+    manager.register_pass<pass::SubtractFusion>();
+    manager.run_passes(model);
+
+    EXPECT_EQ(model->get_output_partial_shape(0), PartialShape{1});
+}
+
+TEST(TransformationTests, SubtractFusionPreservesConcatRankAfterScalarBroadcast) {
+    auto data = std::make_shared<opset1::Parameter>(element::i64, Shape{});
+    auto mul_constant = opset1::Constant::create(element::i64, Shape{1}, {-1});
+    auto add_constant = opset1::Constant::create(element::i64, Shape{}, {-1});
+    auto tail = opset1::Constant::create(element::i64, Shape{2}, {4, 3});
+    auto mul = std::make_shared<opset1::Multiply>(data, mul_constant);
+    auto add = std::make_shared<opset1::Add>(mul, add_constant);
+    auto concat = std::make_shared<opset1::Concat>(OutputVector{add, tail}, 0);
+    auto model = std::make_shared<Model>(concat, ParameterVector{data});
+
+    pass::Manager manager;
+    manager.register_pass<pass::SubtractFusion>();
+    manager.run_passes(model);
+
+    EXPECT_EQ(model->get_output_partial_shape(0), PartialShape{3});
 }
