@@ -4170,3 +4170,86 @@ TEST(prepare_buffer_fusing, in_place_crop_kept_after_static_loop) {
 }
 
 
+
+// A dynamic crop of the reference/offset form carries axis=-1. The in-place path indexes the dynamic padding mask
+// (bitset<SHAPE_RANK_MAX>) with the crop axis, which is out of bounds for -1 (silent on libstdc++, access violation on MSVC),
+// so such a crop must not become an in-place view.
+TEST(prepare_buffer_fusing, crop_dynamic_offset_form_axis_minus_one_is_not_in_place) {
+    auto& engine = get_test_engine();
+    const int64_t F = 2, Y = 4, X = 3;
+    auto in_layout = layout{ov::PartialShape{-1, F, Y, X}, data_types::f32, format::bfyx};
+    auto in_mem = engine.allocate_memory({ov::PartialShape{1, F, Y, X}, data_types::f32, format::bfyx});
+    std::vector<float> in_data(F * Y * X);
+    for (size_t i = 0; i < in_data.size(); ++i) {
+        in_data[i] = static_cast<float>(i) - 7.f;
+    }
+    set_values(in_mem, in_data);
+
+    topology topology;
+    topology.add(input_layout("input", in_layout));
+    topology.add(activation("producer", input_info("input"), activation_func::linear, activation_additional_params{2.f, 0.f}));
+    // feature 1 only, rows 1..2 (offsets are given in b,f,x,y tensor order)
+    topology.add(crop("crop", input_info("producer"), tensor(1, 1, static_cast<int>(X), 2), tensor(0, 1, 0, 1)));
+    topology.add(activation("output", input_info("crop"), activation_func::linear, activation_additional_params{1.f, 0.f}));
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    network net(engine, topology, config);
+    const auto& crop_node = net.get_primitive("crop")->get_node();
+    ASSERT_TRUE(crop_node.is_dynamic());
+    ASSERT_EQ(crop_node.as<crop>().get_primitive()->axis, -1);
+    ASSERT_FALSE(net.get_primitive("crop")->can_be_optimized());
+
+    net.set_input_data("input", in_mem);
+    auto outputs = net.execute();
+    cldnn::mem_lock<float> out(outputs.at("output").get_memory(), get_test_stream());
+    ASSERT_EQ(out.size(), static_cast<size_t>(2 * X));
+    for (int64_t y = 0; y < 2; ++y) {
+        for (int64_t x = 0; x < X; ++x) {
+            ASSERT_EQ(out[y * X + x], 2.f * in_data[(1 * Y + (y + 1)) * X + x]) << "y=" << y << " x=" << x;
+        }
+    }
+}
+
+// Control for the test above: a dynamic split-form crop (explicit axis) is still an in-place view.
+TEST(prepare_buffer_fusing, crop_dynamic_split_form_explicit_axis_stays_in_place) {
+    auto& engine = get_test_engine();
+    const int64_t axis = 2;
+    auto in_layout = layout{ov::PartialShape{-1, -1, 8}, data_types::f32, format::bfyx};
+    auto in_mem = engine.allocate_memory({ov::PartialShape{1, 2, 8}, data_types::f32, format::bfyx});
+    auto axis_mem = engine.allocate_memory({ov::PartialShape{}, data_types::i64, format::bfyx});
+    auto lengths_mem = engine.allocate_memory({ov::PartialShape{2}, data_types::i64, format::bfyx});
+    std::vector<float> in_data(16);
+    for (size_t i = 0; i < in_data.size(); ++i) {
+        in_data[i] = static_cast<float>(i) + 1.f;
+    }
+    set_values(in_mem, in_data);
+    set_values<int64_t>(axis_mem, {axis});
+    set_values<int64_t>(lengths_mem, {2, 6});
+
+    cldnn::crop_ngraph_op_mode op_mode = cldnn::crop_ngraph_op_mode::variadic_split;
+    topology topology(
+        input_layout("input", in_layout),
+        data("axis", axis_mem),
+        data("lengths", lengths_mem),
+        activation("producer", input_info("input"), activation_func::linear, activation_additional_params{2.f, 0.f}),
+        crop("crop", {input_info("producer"), input_info("axis"), input_info("lengths")}, cldnn::tensor(1), cldnn::tensor(0), op_mode, 0, axis),
+        activation("output", input_info("crop"), activation_func::linear, activation_additional_params{1.f, 0.f}));
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    network net(engine, topology, config);
+    net.set_input_data("input", in_mem);
+    auto outputs = net.execute();
+    ASSERT_EQ(net.get_primitive("crop")->get_node().as<crop>().get_primitive()->axis, axis);
+    ASSERT_TRUE(net.get_primitive("crop")->can_be_optimized());
+    cldnn::mem_lock<float> out(outputs.at("output").get_memory(), get_test_stream());
+    ASSERT_EQ(out.size(), 4u);
+    for (int64_t f = 0; f < 2; ++f) {
+        for (int64_t x = 0; x < 2; ++x) {
+            ASSERT_EQ(out[f * 2 + x], 2.f * in_data[f * 8 + x]);
+        }
+    }
+}
