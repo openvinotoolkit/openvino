@@ -29,10 +29,6 @@ public:
     std::shared_ptr<ov::Node> matched_cos;
     std::shared_ptr<ov::Node> matched_concat;
     bool duplicate_freqs = false;
-    // bind_match can set this to false to veto a structurally-matched but semantically
-    // invalid subgraph (e.g. a non-duplicating Concat) - MultiMatcher::Callback
-    // returns void, so this is the only way to stop transform_cb from running.
-    bool accept_match = true;
 
     std::function<void()> transform_cb;
 
@@ -61,11 +57,8 @@ public:
                 if (it == cos_by_shared_input.end()) {
                     continue;  // no matching Cos for this Sin - leave it untouched
                 }
-                accept_match = true;
                 bind_match(sin_match, *it->second);
-                if (accept_match) {
-                    transform_cb();
-                }
+                transform_cb();
             }
         };
     }

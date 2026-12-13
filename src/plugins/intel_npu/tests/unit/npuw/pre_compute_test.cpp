@@ -948,12 +948,10 @@ TEST_F(RopeCacheTest, RopeCacheLeavesUnpairedCosUntouched) {
 
 TEST_F(RopeCacheTest, RopeCacheLeavesLoneSinUntouched) {
     model = make_multi_rope_model({{0.5f, 0.1f}}, {{0, false}});
-    model_ref = model->clone();
 }
 
 TEST_F(RopeCacheTest, RopeCacheLeavesLoneCosUntouched) {
     model = make_multi_rope_model({{0.5f, 0.1f}}, {{0, true}});
-    model_ref = model->clone();
 }
 
 TEST_F(RopeCacheTest, RopeCacheLeavesNonDuplicatingConcatWithLoneCosUntouched) {
@@ -964,7 +962,6 @@ TEST_F(RopeCacheTest, RopeCacheLeavesNonDuplicatingConcatWithLoneCosUntouched) {
     auto zeros = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, 4, 2}, std::vector<float>(8, 0.f));
     concat->input(1).replace_source_output(zeros);
     ASSERT_NO_THROW(model->validate_nodes_and_infer_types());
-    model_ref = model->clone();
 }
 
 // Qwen3-style export: inv_freq is already a pre-broadcast Constant, no live Broadcast
@@ -986,7 +983,6 @@ TEST_F(RopeCacheTest, RopeCacheTransformsGPTPatternWithoutBroadcastChain) {
 // Sin/Cos untouched rather than misfire on such a constant.
 TEST_F(RopeCacheTest, RopeCacheLeavesNonSingletonBatchInvFreqUntouched) {
     model = make_rope_model_no_broadcast_extra_batch_dim();
-    model_ref = model->clone();
 }
 
 // A Concat following Transpose whose 2nd input isn't the same tensor (e.g. zero-padding for
