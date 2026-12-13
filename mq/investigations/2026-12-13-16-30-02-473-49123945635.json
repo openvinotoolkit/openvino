@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-13-16-30-02-473-49123945635",
+  "timestamp": "2026-12-13T16:30:02Z",
+  "run_id": "49123945635",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49123945635",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "40886",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40886",
+  "author": "ceciliapeng2011",
+  "category": "Network",
+  "title": "NPU Models Tests fail downloading TF Hub Kaggle model - DNS resolution failure (getaddrinfo failed)",
+  "signature": "urlopen error errno 11001 getaddrinfo failed|Network",
+  "signature_hash": "688d70acdbdfc8ce",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "NPU Models Tests / 6010",
+      "conclusion": "failure",
+      "symptom": "Step TensorFlow Models Tests - NPU compile-only (convert_model) failed: test_convert_model_precommit[NPU-imagenet/resnet_v2_50/feature_vector] could not load the www.kaggle.com model (URLError errno 11001 getaddrinfo failed); 1 failed, 7 passed, 7 skipped, 1 xfailed"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Check status of all jobs exited 1 because NPU Models Tests failed (downstream consequence, no independent fault)"
+    }
+  ],
+  "key_errors": [
+    "E           URLError: <urlopen error [Errno 11001] getaddrinfo failed>",
+    "install\\tests\\model_hub_tests\\models_hub_common\\multiprocessing_utils.py:73: ProcessError",
+    "FAILED install\\tests\\model_hub_tests\\tensorflow\\test_tf_convert_model.py::TestTFHubConvertModel::test_convert_model_precommit[NPU-imagenet\\resnet_v2_50\\feature_vector-https:\\www.kaggle.com\\models\\google\\resnet-v2\\...] - multiprocessing.context.ProcessError",
+    "= 1 failed, 7 passed, 7 skipped, 937 deselected, 1 xfailed, 2 warnings in 191.07s (0:03:11) =",
+    "##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "The NPU Models Tests job (runner aks-win-4-cores-8gb-test) runs the TF Hub precommit conversion test. load_model() in tests/model_hub_tests/tensorflow/test_tf_convert_model.py calls hub.load() on a https://www.kaggle.com model URL. tensorflow_hub resolves the handle through urllib.request.urlopen, and the DNS lookup for www.kaggle.com fails on this runner with Windows errno 11001 (getaddrinfo failed). This is an external/egress name-resolution failure in test setup, before any NPU compile step, so the code under test is not the cause. PR #40886 only changes intel_gpu sources and tests. Attempt 1 was analysed; attempt 2 had already been started automatically by github-actions[bot] at 2026-12-13T16:27:28Z and was in progress at investigation time.",
+  "reproduction_steps": "N/A - depends on the Windows NPU runner DNS resolution of www.kaggle.com; not reproducible outside CI.",
+  "recommended_actions": [
+    "No code change is needed for PR #40886: the failure is in TF Hub model download during test setup, and the PR only touches intel_gpu files. Use the automatically started attempt 2 as the verdict.",
+    "Route Kaggle TF Hub downloads on aks-win-4-cores-8gb-test runners through the existing Hugging Face proxy setup, or use a pre-cached model artifact.",
+    "Add retry with backoff around hub.load() in tests/model_hub_tests/tensorflow/test_tf_convert_model.py so transient DNS failures do not fail the NPU precommit job.",
+    "Track kaggle.com name-resolution errors per runner pool; if they recur across PRs, escalate to infrastructure."
+  ],
+  "prevention_strategies": "Keep external model downloads in NPU CI behind a proxy or a pinned artifact cache. Alert when the same network signature (urlopen errno 11001) appears across several PRs so that a DNS or egress problem is handled as one incident.",
+  "historical_context": "Signature 688d70acdbdfc8ce was first seen 2026-09-28 (runs 36375932375, 43558800317 and 44933685181 on PRs 38400, 38762 and 40088). This run is the fourth occurrence. Related patterns: 3e1b5f493929bf46 (WinError 10061 Kaggle connection refused, PR 40981, 2026-12-12) and dfd265b1c0ea3af5 (EasyOCR errno 11001). The candidate rerun string is covered by the approved getaddrinfo failed entry in .github/scripts/workflow_rerun/errors_to_look_for.json, so no rerun proposal was submitted."
+}
