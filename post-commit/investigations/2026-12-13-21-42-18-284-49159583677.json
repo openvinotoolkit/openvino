@@ -1,0 +1,47 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-13-21-42-18-284-49159583677",
+  "timestamp": "2026-12-13T21:42:18Z",
+  "run_id": "49159583677",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49159583677",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "commit_sha": "e1d94abfae0066943a72e03ec5fa2899b19bfdf0",
+  "pr_number": "40587",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40587",
+  "author": "kwieloch-intel",
+  "category": "Flaky Test",
+  "title": "smoke_tf2_keras_lstm test_keras_lstm_flags_float32 fails on small numeric mismatch vs TensorFlow reference",
+  "signature": "AssertionError: Comparing with Framework failed in test_keras_lstm_flags_float32: small numeric mismatch between OpenVINO CPU inference output and TensorFlow Keras LSTM reference output (max diff ~0.07, exceeds FP32 eps 1e-4)|Flaky Test",
+  "signature_hash": "da5b0923c1cd0777",
+  "confidence": "Low",
+  "failed_jobs": [
+    {
+      "name": "TensorFlow Layer Tests / TensorFlow Layer Tests",
+      "conclusion": "failure",
+      "symptom": "TF FE pytest step: 1 failed (test_keras_lstm_flags_float32 with flags=True, units=3, input 4x8x3, CPU FP32), 2113 passed; max diff 0.1086 against eps 1e-4"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Aggregate status job exits 1 only because the TensorFlow Layer Tests job failed"
+    }
+  ],
+  "key_errors": [
+    "[gw0] [ 89%] FAILED ../../../home/runner/_work/openvino/openvino/install/tests/layer_tests/tensorflow2_keras_tests/test_tf2_keras_lstm.py::TestKerasLSTM::test_keras_lstm_flags_float32[ ie_device:CPU - precision: - params:{'input_names': ['x'], 'input_shapes': [[4, 8, 3]], 'input_type': tf.float32, 'dropouts': (0.1, 0.3), 'units': 3, 'activation': 'relu', 'use_bias': False, 'recurrent_activation': 'tanh', 'flags': True} ]",
+    "E AssertionError: Comparing with Framework failed: ie_res={'output_0': array([[ 3.74521911e-01, -0.00000000e+00, -4.04609255e-02], [-0.00000000e+00, 0.00000000e+00, 0.00000000e+00], [ 2.17946526e-03, -2.94173956e+00, -1.11095400e+01], [-0.00000000e+00, 1.01771555e+01, -1.28276637e-02]], dtype=float32)}; framework_res={'output_0': array([[ 0.37258008, -0. , -0.04055364], [ -0. , 0. , 0. ], [ -0.10637452, -2.951985 , -11.127268 ], [ -0. , 10.174675 , -0.01234429]], dtype=float32)}.",
+    "/home/runner/_work/openvino/openvino/install/tests/layer_tests/common/layer_test_class.py:111: AssertionError",
+    "Max diff is 0.10855399072170258",
+    "= 1 failed, 2113 passed, 111 skipped, 6 xfailed, 27 xpassed, 242 warnings in 559.71s (0:09:19) =",
+    "##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "Only one parametrization fails: test_keras_lstm_flags_float32 with flags=True (go_backwards=True), recurrent_activation=tanh, units=3, input shape [4,8,3], on CPU FP32. The other two cases in the same test pass. Max abs diff is 0.1086 against an FP32 tolerance of 1e-4. The larger-magnitude mismatching elements differ by only about 0.02 to 0.5 percent, while element [2,0] differs by 0.109 absolute (ie 0.0022 vs framework -0.1064), a near-100 percent relative difference on a small value. So this is a numeric discrepancy, not a shape or sign-convention error. The commit under test (e1d94abf, PR 40587) changes only GPU SDPA, GQA and KV-cache code plus the common GQA decomposition; none of it is on the TensorFlow Keras LSTM CPU path, so this commit is not a plausible cause. The test builds the Keras model with no RNG seed (no set_seed or initializer seed in test_tf2_keras_lstm.py or the layer-test base classes; only the input data uses default_rng(43)), so the reference weights change on every run and the mismatch magnitude can change with them. This matches the intermittent history of pattern da5b0923c1cd0777. The seeding hypothesis is untested: the failure was not reproduced locally, and the same parametrization has now failed on four commits, so a deterministic CPU go_backwards LSTM discrepancy is not excluded.",
+  "reproduction_steps": "Build OpenVINO with the TensorFlow frontend layer tests, then run: pytest tests/layer_tests/tensorflow2_keras_tests/test_tf2_keras_lstm.py::TestKerasLSTM::test_keras_lstm_flags_float32 --ie_device=CPU. Repeat about 10 times to check whether the flags=True case fails intermittently. To test the seeding hypothesis, add tf.random.set_seed and fixed Keras initializer seeds in create_keras_lstm_net, then check whether the outcome becomes deterministic.",
+  "recommended_actions": [
+    "Do not attribute this failure to commit e1d94abf: the commit touches no CPU LSTM code path.",
+    "Add tf.random.set_seed and fixed initializer seeds in create_keras_lstm_net, then run the test repeatedly on CPU to confirm whether the result is deterministic.",
+    "If the failure is deterministic once seeded, treat it as a real CPU go_backwards LSTM discrepancy and escalate to the CPU plugin and TF FE owners. Do not widen the global tolerance.",
+    "Keep pattern da5b0923c1cd0777 in the CI Doctor database. It now has 4 occurrences; escalate if it recurs again."
+  ],
+  "prevention_strategies": "Seed every framework RNG used to build layer-test models, and require a repeat-run check before enabling new RNN layer tests in precommit or nightly. Document the framework tolerance per test so intermittent numerical failures are attributable.",
+  "historical_context": "Pattern da5b0923c1cd0777 (signature 'Comparing with Framework failed in test_keras_lstm_flags_float32') was first seen 2026-10-16 on run 38942875639. It was recorded again on runs 44320905952 and 47749120637, with the same test and parametrization. This run is the fourth occurrence. Its max diff (0.109) is larger than the '~0.07' in the signature text; the signature was kept unchanged so this occurrence collapses into the same pattern."
+}
