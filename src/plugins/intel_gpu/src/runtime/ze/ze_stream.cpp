@@ -21,8 +21,8 @@
 #include "ze_command_list.hpp"
 #include "ze_command_recorder.hpp"
 
-#include "compute_runtime/ze_intel_gpu.h"
-#include "compute_runtime/ze_stypes.h"
+#include "level_zero/ze_intel_gpu.h"
+#include "level_zero/ze_stypes.h"
 
 #include <cassert>
 #include <string>
