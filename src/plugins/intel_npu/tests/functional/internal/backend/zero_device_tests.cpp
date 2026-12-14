@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include <algorithm>
 #include <gtest/gtest.h>
+
+#include <algorithm>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -13,7 +14,7 @@
 #include "common_test_utils/test_assertions.hpp"
 #include "functional_test_utils/skip_tests_config.hpp"
 #include "intel_npu/utils/zero/zero_init.hpp"
-#include "zero_device.hpp"
+#include "zero_engine_device.hpp"
 
 namespace ov::test::behavior {
 
@@ -51,13 +52,13 @@ protected:
         ASSERT_NE(zeroInitStruct, nullptr);
         ASSERT_NE(zeroInitStruct->getDevice(), nullptr);
 
-        device = std::make_unique<ZeroDevice>(zeroInitStruct);
+        device = std::make_unique<ZeroEngineDevice>(zeroInitStruct);
     }
 
     std::string targetDevice;
     ov::AnyMap configuration;
     std::shared_ptr<ZeroInitStructsHolder> zeroInitStruct;
-    std::unique_ptr<ZeroDevice> device;
+    std::unique_ptr<ZeroEngineDevice> device;
 };
 
 // E2E tests fail earlier (at metadata parse), so this narrow unit test provides

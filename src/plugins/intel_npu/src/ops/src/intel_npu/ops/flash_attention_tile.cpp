@@ -81,6 +81,23 @@ void flash_attention_evaluate(const float* query,
                     tile_max = std::max(tile_max, score);
                 }
 
+                const auto normalize_tail = [&] {
+                    if (!is_tail) {
+                        return;
+                    }
+                    // a row without any attended key keeps zeros
+                    const auto inv_sum = sum_ptr[l] > 0.f ? 1.f / sum_ptr[l] : 0.f;
+                    for (int32_t ev = 0; ev < Ev; ++ev) {
+                        o_row[ev] = o_row[ev] * inv_sum;
+                    }
+                };
+
+                // A fully masked tile adds nothing, exp(-inf - -inf) would turn the running state into NaN
+                if (tile_max == -std::numeric_limits<float>::infinity()) {
+                    normalize_tail();
+                    continue;
+                }
+
                 for (int32_t s = 0; s < S; ++s) {
                     exp_scores[s] = std::exp(scores[s] - tile_max);
                 }
@@ -115,12 +132,7 @@ void flash_attention_evaluate(const float* query,
                     }
                 }
 
-                if (is_tail) {
-                    auto inv_sum = 1.f / sum_ptr[l];
-                    for (int32_t ev = 0; ev < Ev; ++ev) {
-                        o_row[ev] = o_row[ev] * inv_sum;
-                    }
-                }
+                normalize_tail();
             }
         }
     }
