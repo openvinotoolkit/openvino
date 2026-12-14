@@ -219,13 +219,16 @@ IndirectSDPAOpt::IndirectSDPAOpt() {
         }
 
         auto indirect_sdpa = std::make_shared<ov::intel_gpu::op::IndirectSDPA>(data_inputs,
-                                                                               indirect_kv_cache_0->output(1), // beam table
+                                                                               indirect_kv_cache_0->output(1),  // beam table
                                                                                is_causal,
                                                                                gather_axis_1,
                                                                                order_in0,
                                                                                order_in1,
                                                                                order_in2,
-                                                                               order_out);
+                                                                               order_out,
+                                                                               sdpa->get_output_type(),
+                                                                               sdpa->get_causal_mask_alignment(),
+                                                                               sdpa->get_sliding_window_size());
 
         OPENVINO_ASSERT(indirect_sdpa != nullptr);
 
