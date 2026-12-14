@@ -1535,6 +1535,17 @@ void GraphOptimizer::FuseConvolutionAndSimpleOperationThroughMaxPool(Graph& grap
         }
 #endif
 
+#if defined(OPENVINO_ARCH_ARM64)
+        // Native ARM64 U8->F32 executors consume scalar PerTensor zero points without fused post-ops,
+        // and ACL does not support U8->F32 with PerTensor zero points.
+        if (const auto conv = std::dynamic_pointer_cast<Convolution>(parentNode);
+            conv && conv->getInputZeroPointsType() == ZeroPointsType::PerTensor &&
+            conv->getOriginalInputPrecisionAtPort(0) == ov::element::u8) {
+            parent++;
+            continue;
+        }
+#endif
+
         if (!DnnlExtensionUtils::isUnarySupportedAsPostOp(fuseCandidate->getAlgorithm())) {
             parent++;
             continue;

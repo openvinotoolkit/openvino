@@ -21,6 +21,7 @@
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/prelu.hpp"
+#include "openvino/op/relu.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/swish.hpp"
 #include "openvino/runtime/exec_model_info.hpp"
@@ -530,17 +531,33 @@ INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQ_SdotU8Oc16Prelu,
                          testing::ValuesIn(sdotU8Oc16PreluCases),
                          ConvAndFQSdotU8Oc16Prelu::getTestCaseName);
 
-class ConvAndFQSdotOc1 : public testing::WithParamInterface<bool>, public SubgraphBaseTest, public CPUTestsBase {
+struct SdotOc1Params {
+    bool asymmetric = false;
+    bool maxPoolRelu = false;
+};
+
+class ConvAndFQSdotOc1 : public testing::WithParamInterface<SdotOc1Params>,
+                         public SubgraphBaseTest,
+                         public CPUTestsBase {
+public:
+    static std::string getTestCaseName(const testing::TestParamInfo<SdotOc1Params>& obj) {
+        const auto& p = obj.param;
+        std::ostringstream os;
+        os << "asymmetric=" << p.asymmetric << "_maxPoolRelu=" << p.maxPoolRelu;
+        return os.str();
+    }
+
 protected:
     static constexpr uint8_t zeroPoint = 116;
 
     void SetUp() override {
-        const bool asymmetric = GetParam();
+        const auto& p = GetParam();
+        const bool asymmetric = p.asymmetric;
         targetDevice = utils::DEVICE_CPU;
         selectedType = asymmetric ? "jit_I8" : "jit_i8";
-        configuration = {ov::hint::inference_precision(element::f32),
-                         ov::intel_cpu::snippets_mode(asymmetric ? ov::intel_cpu::SnippetsMode::IGNORE_CALLBACK
-                                                                 : ov::intel_cpu::SnippetsMode::DISABLE)};
+        const auto snippetsMode = (asymmetric && !p.maxPoolRelu) ? ov::intel_cpu::SnippetsMode::IGNORE_CALLBACK
+                                                                 : ov::intel_cpu::SnippetsMode::DISABLE;
+        configuration = {ov::hint::inference_precision(element::f32), ov::intel_cpu::snippets_mode(snippetsMode)};
         constexpr size_t channels = 28;
         const Shape inputShape{1, channels, 32, 65};
         init_input_shapes(static_partial_shapes_to_test_representation({inputShape}));
@@ -585,8 +602,13 @@ protected:
         const auto refFilter = op::v0::Constant::create(element::f32, filterShape, weights);
         const auto refConv =
             std::make_shared<op::v1::Convolution>(referenceData, refFilter, strides, padsBegin, padsEnd, strides);
-        const auto epilogue = [asymmetric](const Output<Node>& input) -> Output<Node> {
-            if (asymmetric) {
+        const auto epilogue = [p](const Output<Node>& input) -> Output<Node> {
+            if (p.maxPoolRelu) {
+                const auto pool =
+                    std::make_shared<op::v1::MaxPool>(input, Strides{2, 2}, Shape{0, 0}, Shape{0, 0}, Shape{2, 2});
+                return std::make_shared<op::v0::Relu>(pool);
+            }
+            if (p.asymmetric) {
                 const auto scale = sdotScalar(0.125F);
                 return std::make_shared<op::v1::Multiply>(std::make_shared<op::v0::PRelu>(input, scale), scale);
             }
@@ -600,7 +622,7 @@ protected:
     }
 
     void generate_inputs(const std::vector<Shape>& targetInputStaticShapes) override {
-        const bool asymmetric = GetParam();
+        const bool asymmetric = GetParam().asymmetric;
         const auto param = function->get_parameters().front();
         Tensor tensor(param->get_element_type(), targetInputStaticShapes.front());
         for (size_t i = 0; i < tensor.get_size(); ++i) {
@@ -617,7 +639,7 @@ protected:
     void validate() override {
         SubgraphBaseTest::validate();
         CheckPluginRelatedResults(compiledModel, "Convolution");
-        if (GetParam()) {
+        if (GetParam().asymmetric) {
             const auto convolutions = GetNodesWithTypes(compiledModel.get_runtime_model(), {"Convolution"});
             ASSERT_EQ(convolutions.size(), 1U);
             const auto names =
@@ -634,8 +656,15 @@ TEST_P(ConvAndFQSdotOc1, CompareWithRefs) {
     run();
 }
 
-INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQ_SdotSignedOc1, ConvAndFQSdotOc1, testing::Values(false));
-INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQ_SdotUnsignedOc1, ConvAndFQSdotOc1, testing::Values(true));
+INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQ_SdotSignedOc1,
+                         ConvAndFQSdotOc1,
+                         testing::Values(SdotOc1Params{.asymmetric = false}),
+                         ConvAndFQSdotOc1::getTestCaseName);
+INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQ_SdotUnsignedOc1,
+                         ConvAndFQSdotOc1,
+                         testing::Values(SdotOc1Params{.asymmetric = true},
+                                         SdotOc1Params{.asymmetric = true, .maxPoolRelu = true}),
+                         ConvAndFQSdotOc1::getTestCaseName);
 
 struct SdotOc1LptParams {
     float inputLow;

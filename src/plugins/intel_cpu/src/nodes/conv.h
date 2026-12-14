@@ -68,6 +68,9 @@ public:
 
 #if defined(OPENVINO_ARCH_ARM) || defined(OPENVINO_ARCH_ARM64)
     void initializeArmInputZeroPoint(uint8_t zeroPoint);
+    ZeroPointsType getInputZeroPointsType() const {
+        return m_attrs.inputZeroPointsType;
+    }
 #endif
 
     const VectorDims& getWeightDims() {
