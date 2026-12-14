@@ -1055,6 +1055,13 @@ std::shared_ptr<ov::Node> ov::op::internal::GGUFFileWeight::clone_with_new_input
     return std::make_shared<GGUFFileWeight>(inputs, m_shape, m_type, m_source_name, m_columns, m_fractional_zero_point);
 }
 
+ov::element::Type ov::op::internal::GGUFFileWeight::get_compatibility_weight_type() const {
+    const auto layout = frontend::gguf::quant_layout(m_type, m_source_name, m_fractional_zero_point);
+    if (!layout)
+        return element::dynamic;
+    return layout->weight_type == element::u32 ? element::u4 : layout->weight_type;
+}
+
 std::shared_ptr<ov::Node> ov::op::internal::GGUFFileWeight::materialize() const {
     namespace gguf = ov::frontend::gguf;
     const auto bytes = as_type_ptr<v0::Constant>(get_input_node_shared_ptr(0));

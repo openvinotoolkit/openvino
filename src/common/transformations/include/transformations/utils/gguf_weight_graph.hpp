@@ -108,6 +108,7 @@ public:
     bool visit_attributes(AttributeVisitor& visitor) override;
     void validate_and_infer_types() override;
     std::shared_ptr<Node> clone_with_new_inputs(const OutputVector& inputs) const override;
+    element::Type get_compatibility_weight_type() const;
     std::shared_ptr<Node> materialize() const;
 
 private:

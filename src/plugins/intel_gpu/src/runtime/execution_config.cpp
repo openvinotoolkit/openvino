@@ -18,6 +18,7 @@
 #include "openvino/core/any.hpp"
 #include "openvino/core/except.hpp"
 #include "openvino/core/model.hpp"
+#include "transformations/utils/gguf_weight_graph.hpp"
 #include "openvino/op/gated_delta_net.hpp"
 #include "openvino/op/grouped_matmul.hpp"
 #include "openvino/op/gru_sequence.hpp"
@@ -321,6 +322,10 @@ void ExecutionConfig::apply_model_specific_options(const IRemoteContext* context
         }
         auto weight = op->get_input_node_shared_ptr(1);
         for (int depth = 0; depth < 8 && weight->get_input_size() > 0; ++depth) {
+            if (const auto deferred = ov::as_type_ptr<ov::op::internal::GGUFFileWeight>(weight)) {
+                const auto type = deferred->get_compatibility_weight_type();
+                return type == ov::element::i4 || type == ov::element::u4;
+            }
             if (ov::is_type<ov::op::v0::Constant>(weight)) {
                 break;
             }
