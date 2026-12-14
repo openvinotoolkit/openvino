@@ -273,6 +273,7 @@ enum class Tags : uint32_t {
     runtime_requirements = 3,  //!< See #runtime_requirements_tag.
     weights = 4,               //!< See #weights_tag.
     compile_options = 5,       //!< See #compile_options_tag.
+    shared_context = 6,        //!< See #shared_context_tag.
     // Add new Core tags above this line only, each with the next explicit value - never change or reuse an
     // existing tag's value.
     sentinel_count,  // Not a real tag id - always exactly one past the last real entry above.
@@ -285,6 +286,7 @@ inline constexpr uint32_t model = static_cast<uint32_t>(Tags::model);        //!
 inline constexpr uint32_t runtime_requirements = static_cast<uint32_t>(Tags::runtime_requirements);
 inline constexpr uint32_t weights = static_cast<uint32_t>(Tags::weights);
 inline constexpr uint32_t compile_options = static_cast<uint32_t>(Tags::compile_options);
+inline constexpr uint32_t shared_context = static_cast<uint32_t>(Tags::shared_context);
 
 /// Wire tag for #model_id - always inline-mode.
 inline constexpr SectionTag model_id_tag = SectionTag::make(model_id, /*is_inline=*/true);
@@ -306,6 +308,9 @@ inline constexpr SectionTag weights_tag = SectionTag::make(weights, /*is_inline=
 
 /// Wire tag for #compile_options - always pointer-mode. Payload: see openvino/runtime/hsm_compile_options_codec.hpp.
 inline constexpr SectionTag compile_options_tag = SectionTag::make(compile_options, /*is_inline=*/false);
+
+/// Wire tag for #shared_context - always pointer-mode, only in #BlobMagic::multi containers. Read by #MultiBlobReader.
+inline constexpr SectionTag shared_context_tag = SectionTag::make(shared_context, /*is_inline=*/false);
 
 /**
  * @brief One fixed-size, 32-byte record of the manifest table (see #Header::manifest_offset).
