@@ -23,6 +23,8 @@ def main():
     #! [compile_model_multi]
 
     #! [compile_model_auto]
+    import openvino.properties.hint as hints
+
     core = ov.Core()
     compiled_model = core.compile_model(model, "AUTO:CPU,GPU.0", {hints.performance_mode: hints.PerformanceMode.CUMULATIVE_THROUGHPUT})
     #! [compile_model_auto]
