@@ -119,7 +119,7 @@ typedef struct _npu_vm_module_load_params {
     // Specifies batch size;
     uint64_t batchSize;
 
-    /// Number of tiles of the device. Read by the GET_TILES instruction to select the schedule.
+    /// Number of tiles of the device. Read by the GET_DEVICE_TILE_COUNT instruction to select the schedule.
     uint32_t tileCount;
 } npu_vm_module_load_params;
 
