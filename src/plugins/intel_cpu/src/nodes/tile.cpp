@@ -139,8 +139,8 @@ void Tile::prepareParams() {
         }
     }
 
-    auto srcBlockedDims = getBlockedDims(getBaseMemDescAtInputPort(TILE_INPUT),
-                                         getParentEdgeAt(TILE_INPUT)->getMemory().getStaticDims());
+    auto srcBlockedDims =
+        getBlockedDims(getBaseMemDescAtInputPort(TILE_INPUT), getParentEdgeAt(TILE_INPUT)->getMemory().getStaticDims());
     auto dstBlockedDims = getBlockedDims(getBaseMemDescAtOutputPort(0), getChildEdgeAt(0)->getMemory().getStaticDims());
 
     optimizedCase = prepareOptimizedParams(this, srcBlockedDims, dstBlockedDims);
