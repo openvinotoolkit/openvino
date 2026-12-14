@@ -1146,6 +1146,43 @@ void ov::npuw::GQAInferRequest::refresh_present_tensors_locked() const {
             valid_len = std::min<size_t>(capacity, std::max<size_t>(past_len.value_or(0u), total_len.value_or(0u)));
         }
 
+        if (m_dynamic_kv_cache_output_caller_sized.count(name) != 0) {
+            // The caller bound its own present buffer, shorter than the capacity, so the
+            // inner model could not write into it: fill it here. As for any dynamic output
+            // it takes the result's shape. That is only known for certain when the paired
+            // past input is (total_sequence_length alone may belong to another layer
+            // group in models with separate sliding/full lengths); otherwise the length
+            // the caller bound is kept.
+            const auto& caller_tensor = m_dynamic_kv_cache_output_tensors.at(name);
+            const auto bound_shape = caller_tensor->get_shape();
+            const auto target_len = past_len ? valid_len : std::min<size_t>(capacity, bound_shape.at(axis));
+            auto target_shape = inner_tensor->get_shape();
+            target_shape.at(axis) = target_len;
+            if (bound_shape != target_shape) {
+                // A tensor over the caller's own memory can shrink but not grow.
+                try {
+                    caller_tensor->set_shape(target_shape);
+                } catch (const std::exception& ex) {
+                    OPENVINO_THROW("GQA present output '",
+                                   name,
+                                   "' was bound with shape ",
+                                   bound_shape,
+                                   " and can't take the result shape ",
+                                   target_shape,
+                                   ": ",
+                                   ex.what());
+                }
+            }
+            if (target_len != 0) {
+                ov::Coordinate begin(inner_tensor->get_shape().size(), 0);
+                ov::Coordinate end(inner_tensor->get_shape());
+                end.at(axis) = target_len;
+                auto inner_view = ov::SoPtr<ov::ITensor>(ov::make_tensor(inner_tensor._ptr, begin, end));
+                ov::npuw::GQAInferRequest::copy_kv_cache_prefix(inner_view, caller_tensor, axis);
+            }
+            continue;
+        }
+
         if (valid_len == capacity) {
             // Whole buffer valid, no copy needed: alias the outer tensor onto the inner
             // buffer directly. NEVER set_shape() this entry while aliased -- it's the
@@ -1261,28 +1298,64 @@ void ov::npuw::GQAInferRequest::set_tensor(const ov::Output<const ov::Node>& por
     const auto& name = port.get_node()->get_friendly_name();
     GQA_TRACE("GQAInferRequest::set_tensor(port='" << name << "', shape=" << tensor->get_shape() << ")");
 
-    // Mark present_* outputs externally owned so refresh_present_tensors_locked() won't
-    // later republish a diverging, separately-copied tensor under this name.
-    if (m_compiled_model->m_dynamic_kv_cache_output_axes.count(name) != 0) {
-        GQA_TRACE("    -> dynamic-axis present output, forwarding to inner request and marking externally owned");
-        // The inner request is bound to a STATIC compiled model: its own set_tensor()
-        // (IBaseInferRequest::set_tensor()) stores whatever it's given with zero shape
-        // validation (check_tensors() is a no-op too), yet the model can only ever
-        // correctly produce/consume its one compiled shape. Fail early instead of
-        // letting a wrong-sized buffer reach the inner request unchecked. (Caller-driven
-        // dynamic present-output sizing below the compiled capacity is a separate,
-        // more involved problem -- tracked separately, not handled here.)
-        const auto inner_shape = map_port_locked(port).get_shape();
-        OPENVINO_ASSERT(tensor->get_shape() == inner_shape,
+    // The caller may bind its own present buffer. One sized exactly to the compiled
+    // capacity is handed straight to the inner request. A shorter one cannot be: the inner
+    // request is bound to a STATIC compiled model whose set_tensor() stores whatever it's
+    // given with zero shape validation, yet it can only ever produce its one compiled
+    // shape. Such a tensor stays the outer-facing one and is filled from the inner buffer
+    // after every infer() -- see refresh_present_tensors_locked().
+    if (auto axis_it = m_compiled_model->m_dynamic_kv_cache_output_axes.find(name);
+        axis_it != m_compiled_model->m_dynamic_kv_cache_output_axes.end()) {
+        const auto axis = axis_it->second;
+        const auto& inner_port = map_port_locked(port);
+        const auto inner_shape = inner_port.get_shape();
+        const auto capacity = inner_shape.at(axis);
+        OPENVINO_ASSERT(tensor->get_shape().size() == inner_shape.size(),
                         "GQA present output '",
                         name,
                         "' shape ",
                         tensor->get_shape(),
-                        " does not match the compiled static shape ",
+                        " does not match the rank of the compiled static shape ",
                         inner_shape);
-        m_inner_request->set_tensor(map_port_locked(port), tensor);
+        const auto requested_len = tensor->get_shape().at(axis);
+        auto expected_shape = inner_shape;
+        expected_shape.at(axis) = requested_len;
+        OPENVINO_ASSERT(
+            tensor->get_element_type() == inner_port.get_element_type() && tensor->get_shape() == expected_shape,
+            "GQA present output '",
+            name,
+            "' shape ",
+            tensor->get_shape(),
+            " must match the compiled element type and non-capacity dimensions of ",
+            inner_shape);
+        OPENVINO_ASSERT(requested_len <= capacity,
+                        "GQA present output '",
+                        name,
+                        "' length ",
+                        requested_len,
+                        " exceeds the static capacity (",
+                        capacity,
+                        ") it was compiled with");
+        if (requested_len == capacity) {
+            GQA_TRACE("    -> full-capacity present output, forwarding to inner request and marking externally owned");
+            m_inner_request->set_tensor(inner_port, tensor);
+            m_dynamic_kv_cache_output_tensors[name] = tensor;
+            m_dynamic_kv_cache_output_externally_set.insert(name);
+            m_dynamic_kv_cache_output_caller_sized.erase(name);
+            return;
+        }
+        GQA_TRACE("    -> present output shorter than capacity (" << requested_len << " < " << capacity
+                                                                  << "), will be filled after infer()");
+        if (m_dynamic_kv_cache_output_externally_set.erase(name) != 0) {
+            // The inner port still holds the caller's previous full-capacity buffer; give
+            // it storage of its own again.
+            m_inner_request->set_tensor(
+                inner_port,
+                ov::SoPtr<ov::ITensor>(ov::make_tensor(inner_port.get_element_type(), inner_shape)));
+        }
+        m_dynamic_kv_cache_output_aliased.erase(name);
         m_dynamic_kv_cache_output_tensors[name] = tensor;
-        m_dynamic_kv_cache_output_externally_set.insert(name);
+        m_dynamic_kv_cache_output_caller_sized.insert(name);
         return;
     }
 

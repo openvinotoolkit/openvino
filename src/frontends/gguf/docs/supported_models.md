@@ -29,6 +29,7 @@ Tested models list real checkpoints and their quantization. `—` means no check
 | `ernie4_5-moe` | ERNIE-4.5-21B-A3B-PT Q4_K_M | Interleaved MoE, biased selection, normalized weights, shared experts |
 | `exaone-moe` | K-EXAONE-236B-A23B Q2_K | Dense lead, shared/routed experts, RoPE on SWA layers only |
 | `exaone4` | EXAONE-4.0-1.2B Q4_K_M | Post-norm-only attention and FFN |
+| `flint` | Flint Q4_0, requantized from unsloth/flint-GGUF Q8_0 | Dense lead, sigmoid-routed and shared experts, attention sinks, SWA, RoPE only on listed layers; routed activations are rescaled to stay within F16 range |
 | `gemma` | gemma-2b Q4_K_M | GeGLU, multi-query attention |
 | `gemma2` | gemma-2-2b-it Q4_K_M | Post-norms, SWA, attention and final soft-caps |
 | `gemma3` | gemma-3-1b-it Q4_0 | Post-norms, final soft-cap, separate global/local RoPE scaling |
@@ -49,7 +50,7 @@ Tested models list real checkpoints and their quantization. `—` means no check
 | `llama-embed` | Llama-Nemotron-Embed-1B-v2 Q4_K_M | Per-token embeddings; mean/first/last pooling; causal or bidirectional |
 | `maincoder` | Maincoder-1B Q4_K_M | NORMAL RoPE, QK-norm after RoPE |
 | `mamba2` | Mamba2-2.7B Q8_0 | Mamba 2 mixer, tied or separate output; one-sequence greedy decoding |
-| `mellum` | Mellum2-12B-A2.5B-Instruct Q4_K_M | MoE with normalized expert weights |
+| `mellum` | Mellum2-12B-A2.5B-Instruct Q4_K_M; Mellum2.1-12B-A2.5B-Instruct Q4_K_M | MoE with normalized expert weights; YaRN on full-attention layers only, plain RoPE on sliding layers |
 | `minicpm` | MiniCPM-2B-sft Q4_0 | Embedding/residual scales, inverse logit scale |
 | `minimax-m2` | MiniMax-M2.1-REAP-50 Q2_K | Full-width QK-norm, partial RoPE, normalized experts; see [memory limits](quantization.md#memory-and-packaging-limits) |
 | `mistral3` | Devstral Small 2 24B; Ministral-3-3B-Instruct-2512 Q4_K_M | Dense, NORMAL RoPE, attention temperature |
@@ -61,7 +62,7 @@ Tested models list real checkpoints and their quantization. `—` means no check
 | `qwen2` | Qwen2.5-0.5B-Instruct Q4_0 | qwen2 / qwen2.5 |
 | `qwen3` | Qwen3-0.6B Q4_0 | QK-norm before RoPE |
 | `qwen3tts` | Qwen3TTS represented F32 | Speech decoder; projector and codec are separate components |
-| `qwen35` | Qwen3.5-4B Q4_0; Ternary-Bonsai-2-27B PQ2_0 | Hybrid GatedDeltaNet + attention, interleaved M-RoPE, folded Hadamard weights; batching and beam search with SDPA and PA |
+| `qwen35` | Qwen3.5-4B Q4_0; Ternary-Bonsai-2-27B PQ2_0; Ternary-Bonsai-2-4B/9B PQ2_0-MTP-Q8_0; MiniCPM-OCR-Jev F16 / Q8_0 / Q4_K_M | Hybrid GatedDeltaNet + attention, interleaved M-RoPE, folded Hadamard weights, embedded NextN MTP draft; batching and beam search with SDPA and PA; `cls.output` classifier head (MiniCPM-OCR-Jev) |
 | `qwen35moe` | Qwen3.6-35B-A3B Q4_K_M / Q4_0 | Hybrid GatedDeltaNet, separate or fused routed experts, shared expert |
 | `qwen3moe` | Qwen3-0.9B-A0.6B Q4_K_M | NEOX RoPE, per-head QK-norm, normalized experts |
 | `qwen3vl` | Qwen3-VL-2B Q4_0 | Interleaved multimodal RoPE and DeepStack inputs |
@@ -81,6 +82,12 @@ Tested models list real checkpoints and their quantization. `—` means no check
   (`lfm3.attention.causal=false`) whole-prompt logits; the LFM2 Decision head
   (`lfm2.decision.block_count`) is unsupported. D1 has no GenAI adaptation; its iterative denoising
   sampler is left to the application.
+- **Classifier head:** MiniCPM-OCR-Jev class scores were compared with llama.cpp `e087c6c4e` on
+  its three bundled examples, using the same image embeddings and M-RoPE positions. With F16 weights,
+  CPU F32 inference matches llama.cpp CPU within 4e-4 per logit; on a Panther Lake iGPU, F32
+  inference matches within 4e-4 and the default precision within 0.012 of llama.cpp Vulkan. Q8_0 and
+  Q4_K_M differ by up to 0.05 and 0.21 per logit through quantized arithmetic, keeping every decision.
+  A GGUF application pipeline is not connected yet.
 - **Quantization and memory:** see [quantization.md](quantization.md).
 
 ## llama.cpp cgraph path

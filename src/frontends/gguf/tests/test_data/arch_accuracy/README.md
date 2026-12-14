@@ -25,8 +25,11 @@ per-layer embeddings and shared KV layers that omit unused K/V weights (`gemma4-
 |---|---|
 | Decoder/embedding fixtures other than the cases below | Upstream `03fa73cb27f5c251b9528489b18d303b1366aca4` (2026-09-08; includes Muse Glimmer) |
 | `lfm2-encoder`, `lfm2-embed-mean`, `lfm2-embed-cls`, `lfm2-embed-last`, `lfm2-colbert`, `lfm3-d1`, `spark2_5` | Upstream `604cc430239c76ff636c443e3400bf552b750421` |
+| `flint`, `flint-rescale`, `mellum-yarn`, `mellum-yarn-logmul` | Upstream `e087c6c4e7bf6b773a6d3cf6c5bdd41fa6d9e2c1` (2026-11-26) |
 | `mamba2`, `mamba2-tied`, `nemotron_h` | `476c01efe88aad7880a8132d5d3a415f2ca75139`, recorded when these fixtures were added |
+| `qwen35-cls`, `qwen35-cls-bias` | Upstream `e087c6c4e7bf6b773a6d3cf6c5bdd41fa6d9e2c1` (2026-11-26; qwen35 `cls.output` since `a4cb4c61f`) |
 | `bonsai2-hadamard`, `dspark` | [PrismML-Eng/llama.cpp](https://github.com/PrismML-Eng/llama.cpp/tree/e8fd209c975c80aa7fb36a8423571ff3b1b7e955), `e8fd209c975c80aa7fb36a8423571ff3b1b7e955` |
+| `qwen35-mtp` | Upstream `5047748f114564fcf271e6a648f60e2d2eae6264` |
 | `inkling2`, `inkling2-loop`, `inkling2-loop-varying` | Upstream `a6ac41c757c066941766164439f6876f2deaab04` |
 
 The cases use distinct nonzero weights and nonuniform norm scales, four query heads,
@@ -39,6 +42,16 @@ partial NEOX RoPE with a separate frequency base on its global layer. ERNIE omit
 covers sigmoid routing, biased selection, group filtering, and a shared expert. EXAONE MoE
 also covers sigmoid routing with scale 2.5 and trailing NextN tensors; MiniMax and Hunyuan
 omit expert-normalization metadata to exercise their mandatory normalization defaults.
+Flint lists its sliding and RoPE layers as boolean arrays: NoPE full-attention layers
+surround two sliding RoPE layers, with attention sinks, sigmoid routing, biased selection
+and a shared expert. Its `rope.freq_base_swa` differs from the global base; llama.cpp
+Flint ignores it, and the fixture checks that the frontend does too. `flint-rescale` scales the
+routed gate/up expert weights by 300 so that both llama.cpp's F16 range rescaling and the
+frontend's routed-activation rescaling engage; both are exact, so the logits must still match.
+`mellum-yarn` combines YaRN with Mellum's sliding pattern: llama.cpp rotates the sliding layers
+with plain RoPE, while the full-attention layer keeps YaRN.
+`mellum-yarn-logmul` adds `rope.scaling.yarn_log_multiplier = 1`, which llama.cpp Mellum does not
+read, so neither the full-attention nor the sliding layers may apply it.
 
 Inkling fixtures cover full/sliding NoPE attention, relative bias, learned attention sinks,
 norm clipping, depth residual mixing, static/dynamic short convolutions and sigmoid/SITU MoE.
@@ -110,6 +123,11 @@ PYTHONPATH="$LLAMA_SRC/gguf-py" python3 gen_arch_accuracy.py \
 PYTHONPATH="$LLAMA_SRC/gguf-py" python3 gen_dspark_accuracy.py --oracle ./dspark_oracle
 ```
 
+`qwen35-cls.npz` replaces the LM head with a two-row `cls.output.weight` and LAST pooling,
+as MiniCPM-OCR-Jev does. It stores `scores`, the per-token class scores that
+`embedding_oracle --count 6` reads with pooling disabled; the last row is the pooled result.
+`qwen35-cls-bias.npz` adds `cls.output.bias`.
+
 `bonsai2-hadamard.npz` uses the architecture oracle with explicit Hadamard signs and
 Gated-DeltaNet feature ordering. `dspark.npz` uses the DSpark API oracle for noncausal
 draft blocks with log-SNR conditioning; it also stores Markov and confidence projection
@@ -126,6 +144,25 @@ It does not claim exact logit agreement for the frontend's lossy quantized-weigh
 Use `OV_GGUF_Q4_K_ZP_F16=1` for Q4_K accuracy comparisons. A real checkpoint runs on CPU with
 F32 inference by default; `OV_GGUF_ACCURACY_DEVICE=GPU` compiles it on that device with the
 device's default inference precision and records the device in the XML report.
+
+The `qwen35-mtp.npz` fixture contains a hybrid target plus one full-attention NextN
+block with a distinct draft head. `mtp_oracle.cpp` runs the same three cached token
+batches through a target context and an MTP context (nonzero external hidden
+states, partial M-RoPE, F32 KV caches). It stores the target's last-token logits
+with all post-norm hidden-state rows, and all draft logits and hidden states.
+`GGUFQwenMtpAccuracy` checks the last-token logits and all `last_hidden_state`
+rows for both components and both token-ID and text-embedding interfaces, with
+the graph promoted to F32 and normalized MSE below `1e-5`. The draft is checked
+after IR round-trip; the hybrid target contains GatedDeltaNet, which has no IR opset.
+To regenerate using its pinned upstream revision:
+
+```sh
+c++ -std=c++17 -O2 mtp_oracle.cpp \
+    -I "$LLAMA_SRC/include" -I "$LLAMA_SRC/src" -I "$LLAMA_SRC/ggml/include" \
+    -L "$LLAMA_BUILD/bin" -Wl,-rpath,"$LLAMA_BUILD/bin" \
+    -lllama -lggml -lggml-base -o mtp_oracle
+PYTHONPATH="$LLAMA_SRC/gguf-py" python3 gen_mtp_accuracy.py --oracle ./mtp_oracle
+```
 
 For the embedding checkpoint, put `llama-embed.gguf` and the output of
 `embedding_oracle llama-embed.gguf llama-embed.bin "<prompt>"` in a directory and set
