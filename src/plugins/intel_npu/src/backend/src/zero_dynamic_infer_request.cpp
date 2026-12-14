@@ -231,6 +231,8 @@ void ZeroDynamicInferRequest::infer_async() {
             return !output.shapeFromIRModel.has_value() || output.shapeFromIRModel->is_dynamic();
         });
     // Only outputs known to be static in IR metadata can skip the optional VM output_shape entrypoint.
+    _logger.debug("infer_async - requiresOutputShapePrediction: %d", requiresOutputShapePrediction);
+
     if (requiresOutputShapePrediction) {
         // Runs before prepare_inputs(), and therefore before setup_pipeline() (which allocates outputs using the
         // predicted shapes via allocate_tensor()), so an undersized user output is rejected before any input is
