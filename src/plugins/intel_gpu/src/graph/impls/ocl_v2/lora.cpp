@@ -89,6 +89,11 @@ protected:
         } else {
             jit_constants.make("HORIZONTAL_FUSED", 1);
         }
+
+        // The kernels keep one value per work-item of a work-group in local memory, and a work-group is lora_rank
+        // work-items along dim 1, so a rank that the device can launch never exceeds max_work_group_size.
+        // MAX_LORA_RANK stays the bound the optimized kernels size their buffers by.
+        jit_constants.make("LORA_REF_MAX_RANK", params.get_device_info().max_work_group_size);
         return jit_constants;
     }
 
@@ -109,7 +114,10 @@ protected:
             size_t y = extract_channel(ChannelName::Y, out_l);
             size_t x = extract_channel(ChannelName::X, out_l);
 
-            wgs.global = {b * f, align_to(y * x, lora_rank), 1};
+            // The horizontally fused kernel ignores get_group_id(1): each work-group loops over the whole output row,
+            // so it runs as a single work-group along dim 1; more would only repeat that work.
+            const size_t gws_1 = LT == LoraType::SINGLE ? align_to(y * x, lora_rank) : lora_rank;
+            wgs.global = {b * f, gws_1, 1};
             wgs.local = {1, lora_rank, 1};
         }};
     }
