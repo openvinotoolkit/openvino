@@ -6,6 +6,7 @@
 
 #include <gtest/gtest.h>
 
+#include <limits>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -929,6 +930,18 @@ std::shared_ptr<op::internal::GatedResidual> make_manifold_read(const element::T
 }
 
 }  // namespace
+
+TEST_F(TypePropGatedResidualTest, manifold_read_rejects_invalid_mix_eps) {
+    const auto read =
+        make_manifold_read(element::f32, Shape{2, 3, 32}, Shape{32}, Shape{24, 32}, Shape{3}, Shape{24}, 4, 8);
+    auto config = read->get_config();
+    for (float eps : {0.f, -1.f, std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()}) {
+        config.mix_eps = eps;
+        OV_EXPECT_THROW(std::ignore = std::make_shared<op::internal::GatedResidual>(read->input_values(), config),
+                        NodeValidationFailure,
+                        testing::HasSubstr("finite positive mix_eps"));
+    }
+}
 
 TEST_F(TypePropGatedResidualTest, manifold_read_static) {
     // C = 4, D = 8: C*D = 32, (2+C)*C = 24

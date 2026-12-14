@@ -9,6 +9,7 @@
 #include "intel_gpu/primitives/eltwise.hpp"
 #include "intel_gpu/primitives/hyper_connection_post.hpp"
 #include "intel_gpu/primitives/hyper_connection_pre.hpp"
+#include "intel_gpu/primitives/reorder.hpp"
 #include "openvino/core/validation_util.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/gated_residual.hpp"
@@ -67,11 +68,19 @@ static void CreateGatedResidualManifoldOp(ProgramBuilder& p, const std::shared_p
         });
     };
     if (!gain_is_one()) {
+        // Both operands must be promoted before multiplication. For example, 256 * 256 overflows FP16.
+        const auto promote = [&](size_t index, const std::string& suffix) {
+            if (op->get_input_element_type(index) == ov::element::f32)
+                return inputs[index];
+            const auto id = layer_type_name_ID(op) + suffix;
+            cldnn::reorder cast(id, inputs[index], cldnn::format::any, cldnn::data_types::f32);
+            p.add_primitive(*op, cast);
+            return cldnn::input_info(id);
+        };
         const auto fn_gain_id = layer_type_name_ID(op) + "_fn_gain";
-        cldnn::eltwise fn_gain(fn_gain_id,
-                               {fn, inputs[Input::NORM_WEIGHT]},
-                               cldnn::eltwise_mode::prod,
-                               cldnn::element_type_to_data_type(op->get_input_element_type(Input::FN)));
+        const auto weights = promote(Input::FN, "_fn_fp32");
+        const auto norm = promote(Input::NORM_WEIGHT, "_norm_fp32");
+        cldnn::eltwise fn_gain(fn_gain_id, {weights, norm}, cldnn::eltwise_mode::prod, cldnn::data_types::f32);
         p.add_primitive(*op, fn_gain);
         fn = cldnn::input_info(fn_gain_id);
     }
