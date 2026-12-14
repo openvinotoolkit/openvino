@@ -55,6 +55,7 @@ set(COMMON_OPTIMIZATIONS_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/dropout_with_random_uniform_replacer_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/eliminate_duplicate_ti_inputs.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/eliminate_loop_inputs_outputs_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/eliminate_nop_sdpa_mask_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/eliminate_split_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/eliminate_unsqueeze_gather.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/enable_shapeof_constant_folding.cpp
