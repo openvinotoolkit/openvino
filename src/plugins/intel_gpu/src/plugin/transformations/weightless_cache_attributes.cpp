@@ -30,8 +30,7 @@ bool MarkWeightlessCacheAttributes::run_on_model(const std::shared_ptr<ov::Model
         auto source_buffer = ov::weight_sharing::Extension::get_constant_source_buffer(*constant);
         if (source_buffer) {
             const auto offset = ov::weight_sharing::Extension::get_constant_id(*constant);
-            constant->get_rt_info()[weightless_attr] =
-                ov::WeightlessCacheAttribute(constant->get_byte_size(), offset, constant->get_element_type());
+            constant->get_rt_info()[weightless_attr] = ov::WeightlessCacheAttribute(constant->get_byte_size(), offset, constant->get_element_type());
             modified = true;
         }
     }
@@ -79,8 +78,7 @@ bool RestoreWeightlessCacheAttributes::run_on_model(const std::shared_ptr<ov::Mo
             continue;
         const auto& original = original_it->second.first;
         const auto byte_size = constant->get_byte_size();
-        if (constant->get_element_type() != original->get_element_type() ||
-            byte_size != original->get_byte_size() ||
+        if (constant->get_element_type() != original->get_element_type() || byte_size != original->get_byte_size() ||
             (byte_size != 0 && constant->get_data_ptr() != original->get_data_ptr() &&
              std::memcmp(constant->get_data_ptr(), original->get_data_ptr(), byte_size) != 0)) {
             continue;

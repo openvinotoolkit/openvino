@@ -225,8 +225,7 @@ struct weightless_cache_manager {
         if (is_partial_upload) {
             ib >> resident_expert_num;
             auto upload_shape = output_layout.get_shape();
-            OPENVINO_ASSERT(!upload_shape.empty() && resident_expert_num > 0 &&
-                                resident_expert_num <= static_cast<size_t>(upload_shape[0]),
+            OPENVINO_ASSERT(!upload_shape.empty() && resident_expert_num > 0 && resident_expert_num <= static_cast<size_t>(upload_shape[0]),
                             "Invalid resident expert count in weightless cache");
             upload_shape[0] = resident_expert_num;
             auto upload_layout = layout(upload_shape, output_layout.data_type, output_layout.format);
@@ -448,8 +447,7 @@ public:
         const auto& engine = mem->get_engine();
         const auto& dev_info = engine->get_device_info();
         if (!do_weightless_caching) {
-            OPENVINO_ASSERT(!_skip_device_transfer,
-                            "Cannot serialize a partial OTD allocation without a backing source");
+            OPENVINO_ASSERT(!_skip_device_transfer, "Cannot serialize a partial OTD allocation without a backing source");
             if (engine->can_use_host_usm_zero_copy() && !ob.is_encrypted()) {
                 if (const auto pad = ov::util::align_padding_size(dev_info.sub_buffer_base_alignment.value_or(0), ob.get_offset()); pad > 0) {
                     std::vector<uint8_t> zeros(pad, 0);
@@ -497,12 +495,7 @@ public:
             mem = ib.get_engine().allocate_memory(output_layout, _allocation_type, false);
         }
 
-        bool is_weightless_caching = cache_info->load(ib,
-                                                    mem,
-                                                    weights_memory,
-                                                    weightless_caching,
-                                                    output_layout,
-                                                    _allocation_type);
+        bool is_weightless_caching = cache_info->load(ib, mem, weights_memory, weightless_caching, output_layout, _allocation_type);
 
         if (is_weightless_caching) {
             if (cache_info->is_partial_upload_enabled()) {

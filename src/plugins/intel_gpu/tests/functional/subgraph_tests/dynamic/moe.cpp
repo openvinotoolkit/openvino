@@ -402,27 +402,27 @@ TEST(MoEOffloadSerializationTest, weightless_export_import_preserves_per_expert_
 
     const ov::test::MoePatternParams params{{1, 2, 128}, 2, 4, 256};
     auto model = ov::test::initMoE3GeMMSubgraph(params,
-                                                 ov::element::f32,
-                                                 ov::element::u4,
-                                                 true,
-                                                 ov::element::f16,
-                                                 ov::element::f16,
-                                                 ov::test::utils::DecompressionType::full,
-                                                 ov::test::utils::DecompressionType::full,
-                                                 true,
-                                                 128,
-                                                 MoERoutingType::SOFTMAX,
-                                                 MoEActivationType::GELU,
-                                                 true);  // use_per_expert_scale
+                                                ov::element::f32,
+                                                ov::element::u4,
+                                                true,
+                                                ov::element::f16,
+                                                ov::element::f16,
+                                                ov::test::utils::DecompressionType::full,
+                                                ov::test::utils::DecompressionType::full,
+                                                true,
+                                                128,
+                                                MoERoutingType::SOFTMAX,
+                                                MoEActivationType::GELU,
+                                                true);  // use_per_expert_scale
     const auto file_prefix = ov::test::utils::generateTestFilePrefix();
     const auto xml_path = file_prefix + ".xml";
     const auto bin_path = file_prefix + ".bin";
     ov::pass::Serialize(xml_path, bin_path).run_on_model(model);
 
     const ov::AnyMap config = {ov::weights_path(bin_path),
-                                ov::enable_weightless(true),
-                                ov::intel_gpu::offload_ratio(50),
-                                ov::hint::inference_precision(ov::element::f16)};
+                               ov::enable_weightless(true),
+                               ov::intel_gpu::offload_ratio(50),
+                               ov::hint::inference_precision(ov::element::f16)};
     const ov::AnyMap reference_config = {ov::hint::inference_precision(ov::element::f16)};
     auto reference_model = core->compile_model(xml_path, ov::test::utils::DEVICE_GPU, reference_config);
     auto compiled_model = core->compile_model(xml_path, ov::test::utils::DEVICE_GPU, config);
@@ -430,8 +430,7 @@ TEST(MoEOffloadSerializationTest, weightless_export_import_preserves_per_expert_
     ASSERT_NO_THROW(compiled_model.export_model(blob));
     auto imported_model = core->import_model(blob, ov::test::utils::DEVICE_GPU, config);
 
-    auto input = ov::test::utils::create_and_fill_tensor_normal_distribution(
-        ov::element::f32, {1, 2, 128}, 0.0f, 0.05f, 1234);
+    auto input = ov::test::utils::create_and_fill_tensor_normal_distribution(ov::element::f32, {1, 2, 128}, 0.0f, 0.05f, 1234);
     auto reference_request = reference_model.create_infer_request();
     auto original_request = compiled_model.create_infer_request();
     auto imported_request = imported_model.create_infer_request();

@@ -375,9 +375,8 @@ TEST(cache_serialization, otd_partial_allocation_uses_weightless_metadata) {
     auto& engine = get_test_engine();
     const layout full_layout({4, 1, 1, 16}, data_types::u8, format::bfyx);
     const layout resident_layout({1, 1, 1, 16}, data_types::u8, format::bfyx);
-    const auto serialized_allocation_type = engine.supports_allocation(allocation_type::usm_host)
-                                                ? allocation_type::usm_host
-                                                : engine.get_default_allocation_type();
+    const auto serialized_allocation_type =
+        engine.supports_allocation(allocation_type::usm_host) ? allocation_type::usm_host : engine.get_default_allocation_type();
     auto resident_memory = engine.allocate_memory(resident_layout, serialized_allocation_type, true);
     auto partial_memory = engine.reinterpret_buffer(*resident_memory, full_layout);
 
@@ -465,8 +464,7 @@ std::shared_ptr<data> load_partial_otd_data(engine& engine) {
     return loaded;
 }
 
-program_node& add_partial_otd_consumer(program& prog, program_node& partial, size_t input_idx, size_t capacity = 1,
-                                     size_t num_experts = 4) {
+program_node& add_partial_otd_consumer(program& prog, program_node& partial, size_t input_idx, size_t capacity = 1, size_t num_experts = 4) {
     auto& other = prog.get_or_create(std::make_shared<input_layout>("other", layout({1, 1, 1, 16}, data_types::f32, format::bfyx)));
     MOECompressed::Config config{};
     config.num_expert = num_experts;
@@ -487,8 +485,8 @@ TEST(cache_serialization, partial_buffer_rejects_batched_matmul_consumer) {
     program prog(engine);
     auto& partial = prog.get_or_create(load_partial_otd_data(engine));
     auto& input = prog.get_or_create(std::make_shared<input_layout>("input", layout({4, 1, 16, 1}, data_types::f32, format::bfyx)));
-    auto& matmul = prog.get_or_create(std::make_shared<gemm>("matmul", std::vector<input_info>{input_info("input"), input_info("partial")},
-                                                          data_types::f32, false, false));
+    auto& matmul = prog.get_or_create(
+        std::make_shared<gemm>("matmul", std::vector<input_info>{input_info("input"), input_info("partial")}, data_types::f32, false, false));
     program_wrapper::add_connection(prog, input, matmul);
     program_wrapper::add_connection(prog, partial, matmul);
 
@@ -581,8 +579,8 @@ TEST(cache_serialization, partial_buffer_validation_accepts_full_batched_matmul_
     auto weights_memory = engine.allocate_memory(layout({4, 1, 1, 16}, data_types::f32, format::bfyx), true);
     auto& weights = prog.get_or_create(std::make_shared<data>("weights", weights_memory));
     auto& input = prog.get_or_create(std::make_shared<input_layout>("input", layout({4, 1, 16, 1}, data_types::f32, format::bfyx)));
-    auto& matmul = prog.get_or_create(std::make_shared<gemm>("matmul", std::vector<input_info>{input_info("input"), input_info("weights")},
-                                                          data_types::f32, false, false));
+    auto& matmul = prog.get_or_create(
+        std::make_shared<gemm>("matmul", std::vector<input_info>{input_info("input"), input_info("weights")}, data_types::f32, false, false));
     program_wrapper::add_connection(prog, input, matmul);
     program_wrapper::add_connection(prog, weights, matmul);
     EXPECT_NO_THROW(program_wrapper::validate_partial_buffers(prog));

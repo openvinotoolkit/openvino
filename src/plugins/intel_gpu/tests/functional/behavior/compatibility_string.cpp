@@ -115,9 +115,7 @@ TEST_F(CompatibilityStringGPU, RequirementsBeforePartialUploadMetadataAreUnsuppo
         auto outdated = requirements;
         outdated.replace(blob_offset, blob_field.size(), old_blob_field);
         ov::CompatibilityCheck result = ov::CompatibilityCheck::SUPPORTED;
-        OV_ASSERT_NO_THROW(result = core.get_property(ov::test::utils::DEVICE_GPU,
-                                                      ov::compatibility_check,
-                                                      {{ov::runtime_requirements.name(), outdated}}));
+        OV_ASSERT_NO_THROW(result = core.get_property(ov::test::utils::DEVICE_GPU, ov::compatibility_check, {{ov::runtime_requirements.name(), outdated}}));
         EXPECT_EQ(result, ov::CompatibilityCheck::UNSUPPORTED);
     }
 }
@@ -266,9 +264,7 @@ TEST_F(CompatibilityStringGPU, ImportRejectsVersionsBeforePartialUploadMetadata)
             (void)core.import_model(blob, ov::test::utils::DEVICE_GPU);
             FAIL() << "Import accepted an outdated compiled blob";
         } catch (const ov::Exception& error) {
-            EXPECT_NE(std::string(error.what()).find("Unsupported compatibility descriptor version " +
-                                                    std::to_string(old_version)),
-                      std::string::npos);
+            EXPECT_NE(std::string(error.what()).find("Unsupported compatibility descriptor version " + std::to_string(old_version)), std::string::npos);
         }
     }
 }

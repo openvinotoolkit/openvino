@@ -274,12 +274,10 @@ TEST_F(TransformationTestsF, MarkWeightlessCacheAttributes_AddsOffset) {
     model = std::make_shared<ov::Model>(OutputVector{source}, ParameterVector{});
     model_ref = std::make_shared<ov::Model>(OutputVector{expected}, ParameterVector{});
     comparator.enable(FunctionsComparator::CONST_VALUES);
-    manager.register_pass<ov::intel_gpu::MarkWeightlessCacheAttributes>(
-        std::make_shared<ov::intel_gpu::WeightlessConstantMap>());
+    manager.register_pass<ov::intel_gpu::MarkWeightlessCacheAttributes>(std::make_shared<ov::intel_gpu::WeightlessConstantMap>());
 }
 
-class RestoreWeightlessCacheAttributesPassTest : public TransformationTestsF,
-                                                public testing::WithParamInterface<bool> {
+class RestoreWeightlessCacheAttributesPassTest : public TransformationTestsF, public testing::WithParamInterface<bool> {
 protected:
     void SetUp() override {
         TransformationTestsF::SetUp();
@@ -288,8 +286,7 @@ protected:
         const auto attribute = ov::WeightlessCacheAttribute(4 * sizeof(int64_t), 64, element::i64);
         auto originals = std::make_shared<ov::intel_gpu::WeightlessConstantMap>();
         originals->emplace(64, std::make_pair(source, attribute));
-        const std::vector<int32_t> values = GetParam() ? std::vector<int32_t>{1, 3, 2, 4}
-                                                      : std::vector<int32_t>{1, 2, 3, 4};
+        const std::vector<int32_t> values = GetParam() ? std::vector<int32_t>{1, 3, 2, 4} : std::vector<int32_t>{1, 2, 3, 4};
         auto candidate = v0::Constant::create(element::i32, Shape{4}, values);
         auto expected = v0::Constant::create(element::i32, Shape{4}, values);
         candidate->set_friendly_name("weights");
@@ -307,9 +304,7 @@ protected:
 
 TEST_P(RestoreWeightlessCacheAttributesPassTest, RestoresOnlyMatchingBytes) {}
 
-INSTANTIATE_TEST_SUITE_P(smoke_WeightlessPass,
-                         RestoreWeightlessCacheAttributesPassTest,
-                         testing::Bool());
+INSTANTIATE_TEST_SUITE_P(smoke_WeightlessPass, RestoreWeightlessCacheAttributesPassTest, testing::Bool());
 
 class WeightlessConstantTransformPipelineTest : public testing::TestWithParam<bool> {};
 
@@ -336,8 +331,7 @@ TEST_P(WeightlessConstantTransformPipelineTest, RestoresMetadataOnlyForUnchanged
 
     auto folded = ov::as_type_ptr<v0::Constant>(model->get_results().front()->input_value(0).get_node_shared_ptr());
     ASSERT_NE(folded, nullptr);
-    const std::vector<int32_t> expected = GetParam() ? std::vector<int32_t>{1, 3, 2, 4}
-                                                  : std::vector<int32_t>{1, 2, 3, 4};
+    const std::vector<int32_t> expected = GetParam() ? std::vector<int32_t>{1, 3, 2, 4} : std::vector<int32_t>{1, 2, 3, 4};
     EXPECT_EQ(folded->cast_vector<int32_t>(), expected);
     const auto& runtime_info = folded->get_rt_info();
     EXPECT_NE(runtime_info.find("otd_bin_offset"), runtime_info.end());
@@ -350,9 +344,7 @@ TEST_P(WeightlessConstantTransformPipelineTest, RestoresMetadataOnlyForUnchanged
     }
 }
 
-INSTANTIATE_TEST_SUITE_P(smoke_WeightlessConstant,
-                         WeightlessConstantTransformPipelineTest,
-                         testing::Bool());
+INSTANTIATE_TEST_SUITE_P(smoke_WeightlessConstant, WeightlessConstantTransformPipelineTest, testing::Bool());
 
 TEST_P(DynamicQuantizeTransformPipelineTest, HandlesWeightLayout) {
     auto& engine = get_test_engine();
