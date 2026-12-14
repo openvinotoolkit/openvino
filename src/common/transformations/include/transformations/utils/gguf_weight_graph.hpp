@@ -38,6 +38,7 @@ struct GgufWeightView {
     const Shape& shape;
     GgufTensorType qtype;
     const std::string& source_name;
+    bool fractional_zero_point = fractional_zero_point_enabled();
 };
 
 struct GgufBlockLayout {
@@ -48,7 +49,9 @@ struct GgufBlockLayout {
 OPENVINO_API GgufBlockLayout gguf_block_layout(uint32_t type);
 OPENVINO_API element::Type gguf_native_element_type(uint32_t type);
 OPENVINO_API size_t gguf_packed_byte_size(GgufTensorType type, const Shape& shape);
-OPENVINO_API std::optional<QuantLayout> quant_layout(uint32_t type, const std::string& name);
+OPENVINO_API std::optional<QuantLayout> quant_layout(uint32_t type,
+                                                    const std::string& name,
+                                                    bool fractional_zero_point = fractional_zero_point_enabled());
 using WeightTensorAllocator = std::function<Tensor(const element::Type&, const Shape&)>;
 OPENVINO_API WeightTensors allocate_gguf_weight(const GgufWeightView& source,
                                                 const Shape& shape,
@@ -93,12 +96,14 @@ public:
                    Shape shape,
                    uint32_t type,
                    std::string source_name,
-                   std::vector<int64_t> columns = {});
+                   std::vector<int64_t> columns = {},
+                   bool fractional_zero_point = frontend::gguf::fractional_zero_point_enabled());
     GGUFFileWeight(const OutputVector& fragments,
                    Shape shape,
                    uint32_t type,
                    std::string source_name,
-                   std::vector<int64_t> columns = {});
+                   std::vector<int64_t> columns = {},
+                   bool fractional_zero_point = frontend::gguf::fractional_zero_point_enabled());
 
     bool visit_attributes(AttributeVisitor& visitor) override;
     void validate_and_infer_types() override;
@@ -110,6 +115,7 @@ private:
     uint32_t m_type = 0;
     std::string m_source_name;
     std::vector<int64_t> m_columns;
+    bool m_fractional_zero_point = false;
 };
 
 }  // namespace ov::op::internal

@@ -35,6 +35,8 @@ bool is_embedding_or_output(const std::string& name) {
     return name.rfind("token_embd.weight", 0) == 0 || name.rfind("output.weight", 0) == 0;
 }
 
+}  // namespace
+
 // Keep fractional zero points for strict Q4_K / Q4_1 / Q5_K validation.
 bool fractional_zero_point_enabled() {
     static const bool enabled = [] {
@@ -44,15 +46,13 @@ bool fractional_zero_point_enabled() {
     return enabled;
 }
 
-}  // namespace
-
 bool needs_q8_0_c_requant(const std::string& name, GgufTensorType qtype) {
     return qtype != GGUF_TYPE_Q1_0 && qtype != GGUF_TYPE_Q3_K && qtype != GGUF_TYPE_Q8_1 &&
            (is_embedding_or_output(name) || qtype == GGUF_TYPE_Q5_K);
 }
 
-bool native_q5_k_is_symmetric(const std::string& name) {
-    return !fractional_zero_point_enabled() && !is_embedding_or_output(name) && ov::util::ends_with(name, ".weight");
+bool native_q5_k_is_symmetric(const std::string& name, bool fractional_zero_point) {
+    return !fractional_zero_point && !is_embedding_or_output(name) && ov::util::ends_with(name, ".weight");
 }
 
 bool same_weight_conversion_policy(const std::string& lhs, const std::string& rhs) {

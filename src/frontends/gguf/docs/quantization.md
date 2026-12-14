@@ -7,7 +7,7 @@ KV-cache precision are separate choices; device compilation determines the execu
 representation.
 
 The implementation is in [`gguf.cpp`](../src/quant/gguf.cpp),
-[`gguf_quants.cpp`](../src/quant/gguf_quants.cpp) and [`weights.cpp`](../src/quant/weights.cpp).
+[`gguf_quants.cpp`](../../../common/transformations/src/transformations/utils/gguf_quants.cpp) and [`weights.cpp`](../src/quant/weights.cpp).
 
 ## Preparing an F32 reference
 

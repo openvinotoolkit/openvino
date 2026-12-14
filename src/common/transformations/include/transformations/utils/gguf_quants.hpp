@@ -62,7 +62,8 @@ enum class LossyWeightApproximation {
 
 OPENVINO_API void notify_lossy_weight_approximation(LossyWeightApproximation kind);
 OPENVINO_API bool needs_q8_0_c_requant(const std::string& name, GgufTensorType qtype);
-OPENVINO_API bool native_q5_k_is_symmetric(const std::string& name);
+OPENVINO_API bool fractional_zero_point_enabled();
+OPENVINO_API bool native_q5_k_is_symmetric(const std::string& name, bool fractional_zero_point);
 OPENVINO_API bool same_weight_conversion_policy(const std::string& lhs, const std::string& rhs);
 OPENVINO_API element::Type gguf_zero_point_type(const std::string& name, GgufTensorType qtype);
 OPENVINO_API element::Type gguf_zero_point_type(const std::string& name,

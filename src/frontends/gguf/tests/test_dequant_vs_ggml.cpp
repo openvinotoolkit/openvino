@@ -34,6 +34,7 @@
 #include "openvino/pass/constant_folding.hpp"
 #include "openvino/pass/manager.hpp"
 #include "openvino/pass/serialize.hpp"
+#include "openvino/runtime/compilation_context.hpp"
 #include "openvino/runtime/core.hpp"
 #include "quant/gguf.hpp"
 #include "quant/weights.hpp"
@@ -146,6 +147,49 @@ TEST(GGUFDequant, FileWeightMaterializesSharedWeightOnClone) {
     EXPECT_EQ(converted->get_friendly_name(), "shared");
     EXPECT_FALSE(ov::is_type<ov::op::internal::GGUFFileWeight>(converted));
     EXPECT_EQ(eval_as_f32(converted), std::vector<float>(32, 1.5f));
+}
+
+TEST(GGUFDequant, FileWeightZeroPointPolicySurvivesCloneAndIRAndChangesCacheHash) {
+    using FileWeight = ov::op::internal::GGUFFileWeight;
+    const ov::Shape shape{1, 32};
+    std::vector<uint8_t> payload(gguf_packed_byte_size(GGUF_TYPE_Q4_1, shape), 0xF0);
+    const auto scale = ov::float16(0.5f).to_bits();
+    const auto minimum = ov::float16(-0.25f).to_bits();
+    std::memcpy(payload.data(), &scale, sizeof(scale));
+    std::memcpy(payload.data() + sizeof(scale), &minimum, sizeof(minimum));
+    const auto bytes = std::make_shared<ov::op::v0::Constant>(ov::element::gguf_q4_1, shape, payload.data());
+
+    const auto make_model = [&](bool fractional) {
+        const auto weight =
+            std::make_shared<FileWeight>(bytes->output(0), shape, GGUF_TYPE_Q4_1, "projection.weight",
+                                         std::vector<int64_t>{}, fractional);
+        return std::make_shared<ov::Model>(ov::OutputVector{weight}, ov::ParameterVector{});
+    };
+    const auto decode = [](const std::shared_ptr<ov::Model>& model) {
+        EXPECT_TRUE(ov::pass::ConvertGGUFFileWeights().run_on_model(model));
+        return eval_as_f32(model->get_results()[0]->get_input_node_shared_ptr(0));
+    };
+    const auto integer = make_model(false);
+    const auto fractional = make_model(true);
+    EXPECT_NE(ov::ModelCache::compute_hash(integer, ov::AnyMap{}),
+              ov::ModelCache::compute_hash(fractional, ov::AnyMap{}));
+    const auto integer_values = decode(integer->clone());
+    const auto fractional_values = decode(fractional->clone());
+    ASSERT_EQ(fractional_values.size(), 32);
+    EXPECT_EQ(fractional_values.front(), -0.25f);
+    EXPECT_EQ(fractional_values.back(), 7.25f);
+    EXPECT_NE(integer_values, fractional_values);
+
+    for (const auto& model : {integer, fractional}) {
+        std::ostringstream xml;
+        std::ostringstream bin;
+        ov::pass::Serialize(xml, bin).run_on_model(model);
+        const auto raw = bin.str();
+        ov::Tensor weights(ov::element::u8, {raw.size()});
+        std::memcpy(weights.data(), raw.data(), raw.size());
+        const auto restored = ov::Core().read_model(xml.str(), weights);
+        EXPECT_EQ(decode(restored), model == integer ? integer_values : fractional_values);
+    }
 }
 
 TEST(GGUFDequant, FileWeightSelectsCompatibilityGroupsFromReorderedRowFragments) {

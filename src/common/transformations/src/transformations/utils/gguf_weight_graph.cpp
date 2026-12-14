@@ -149,7 +149,7 @@ size_t gguf_packed_byte_size(GgufTensorType type, const Shape& shape) {
     return blocks * layout.bytes_per_block;
 }
 
-std::optional<QuantLayout> quant_layout(uint32_t type, const std::string& name) {
+std::optional<QuantLayout> quant_layout(uint32_t type, const std::string& name, bool fractional_zero_point) {
     constexpr bool asymmetric = true;
     constexpr bool symmetric = false;
     switch (type) {
@@ -182,8 +182,9 @@ std::optional<QuantLayout> quant_layout(uint32_t type, const std::string& name) 
     case GGUF_TYPE_Q5_1:
         return QuantLayout{ov::element::i8, 1, ov::element::f16, 32, asymmetric};
     case GGUF_TYPE_Q5_K:
-        return native_q5_k_is_symmetric(name) ? QuantLayout{ov::element::i8, 1, ov::element::f16, 32, symmetric}
-                                              : QuantLayout{ov::element::u8, 1, ov::element::f16, 32, asymmetric};
+        return native_q5_k_is_symmetric(name, fractional_zero_point)
+               ? QuantLayout{ov::element::i8, 1, ov::element::f16, 32, symmetric}
+               : QuantLayout{ov::element::u8, 1, ov::element::f16, 32, asymmetric};
     case GGUF_TYPE_MXFP4:
         return QuantLayout{ov::element::f4e2m1, 1, ov::element::f8e8m0, 32, symmetric};
     default:
@@ -207,7 +208,7 @@ WeightTensors allocate_gguf_weight(const GgufWeightView& source,
                         "GGUF weight allocator returned an incompatible tensor");
         return tensor;
     };
-    const auto layout = quant_layout(source.qtype, source.source_name);
+    const auto layout = quant_layout(source.qtype, source.source_name, source.fractional_zero_point);
     if (!layout) {
         result.weight = allocate(source.data.get_element_type(), shape);
         return result;
@@ -222,12 +223,13 @@ WeightTensors allocate_gguf_weight(const GgufWeightView& source,
     result.weight = allocate(layout->weight_type, weight_shape);
     result.scales = allocate(layout->scale_type, scale_shape);
     if (layout->asymmetric)
-        result.zero_point = allocate(gguf_zero_point_type(source.source_name, source.qtype), scale_shape);
+        result.zero_point =
+            allocate(gguf_zero_point_type(source.source_name, source.qtype, source.fractional_zero_point), scale_shape);
     return result;
 }
 
 void unpack_gguf_weight_into(const GgufWeightView& source, WeightTensors& destination) {
-    const auto layout = quant_layout(source.qtype, source.source_name);
+    const auto layout = quant_layout(source.qtype, source.source_name, source.fractional_zero_point);
     if (!layout) {
         OPENVINO_ASSERT(source.data.get_element_type() == destination.weight.get_element_type() &&
                         source.data.get_byte_size() == destination.weight.get_byte_size());
@@ -960,19 +962,27 @@ ov::op::internal::GGUFFileWeight::GGUFFileWeight(const Output<Node>& bytes,
                                                  Shape shape,
                                                  uint32_t type,
                                                  std::string source_name,
-                                                 std::vector<int64_t> columns)
-    : GGUFFileWeight(OutputVector{bytes}, std::move(shape), type, std::move(source_name), std::move(columns)) {}
+                                                 std::vector<int64_t> columns,
+                                                 bool fractional_zero_point)
+    : GGUFFileWeight(OutputVector{bytes},
+                     std::move(shape),
+                     type,
+                     std::move(source_name),
+                     std::move(columns),
+                     fractional_zero_point) {}
 
 ov::op::internal::GGUFFileWeight::GGUFFileWeight(const OutputVector& fragments,
                                                  Shape shape,
                                                  uint32_t type,
                                                  std::string source_name,
-                                                 std::vector<int64_t> columns)
+                                                 std::vector<int64_t> columns,
+                                                 bool fractional_zero_point)
     : Op(fragments),
       m_shape(std::move(shape)),
       m_type(type),
       m_source_name(std::move(source_name)),
-      m_columns(std::move(columns)) {
+    m_columns(std::move(columns)),
+    m_fractional_zero_point(fractional_zero_point) {
     constructor_validate_and_infer_types();
 }
 
@@ -981,6 +991,7 @@ bool ov::op::internal::GGUFFileWeight::visit_attributes(AttributeVisitor& visito
     visitor.on_attribute("gguf_type", m_type);
     visitor.on_attribute("source_name", m_source_name);
     visitor.on_attribute("columns", m_columns);
+    visitor.on_attribute("fractional_zero_point", m_fractional_zero_point);
     return true;
 }
 
@@ -991,7 +1002,7 @@ void ov::op::internal::GGUFFileWeight::validate_and_infer_types() {
     NODE_VALIDATION_CHECK(this,
                           std::find(m_shape.begin(), m_shape.end(), 0) == m_shape.end(),
                           "GGUF file weights must be nonempty");
-    const auto layout = gguf::quant_layout(m_type, m_source_name);
+    const auto layout = gguf::quant_layout(m_type, m_source_name, m_fractional_zero_point);
     NODE_VALIDATION_CHECK(this, layout, "Unsupported GGUF weight format");
     const auto size = gguf::gguf_packed_byte_size(static_cast<gguf::GgufTensorType>(m_type), m_shape);
     NODE_VALIDATION_CHECK(this,
@@ -1041,7 +1052,7 @@ void ov::op::internal::GGUFFileWeight::validate_and_infer_types() {
 
 std::shared_ptr<ov::Node> ov::op::internal::GGUFFileWeight::clone_with_new_inputs(const OutputVector& inputs) const {
     check_new_args_count(this, inputs);
-    return std::make_shared<GGUFFileWeight>(inputs, m_shape, m_type, m_source_name, m_columns);
+    return std::make_shared<GGUFFileWeight>(inputs, m_shape, m_type, m_source_name, m_columns, m_fractional_zero_point);
 }
 
 std::shared_ptr<ov::Node> ov::op::internal::GGUFFileWeight::materialize() const {
@@ -1051,7 +1062,11 @@ std::shared_ptr<ov::Node> ov::op::internal::GGUFFileWeight::materialize() const 
         return Tensor(element::u8, Shape{fragment->get_byte_size()}, fragment->get_data_ptr());
     };
     const auto data = byte_view(bytes);
-    const gguf::GgufWeightView source{data, m_shape, static_cast<gguf::GgufTensorType>(m_type), m_source_name};
+    const gguf::GgufWeightView source{data,
+                                      m_shape,
+                                      static_cast<gguf::GgufTensorType>(m_type),
+                                      m_source_name,
+                                      m_fractional_zero_point};
     const auto& output_shape = get_output_shape(0);
     auto components = gguf::allocate_gguf_weight(source, output_shape);
     if (get_input_size() == 1 && m_columns.empty()) {
@@ -1059,14 +1074,18 @@ std::shared_ptr<ov::Node> ov::op::internal::GGUFFileWeight::materialize() const 
         return gguf::make_weight_node(components, source.qtype, m_source_name);
     }
 
-    const auto layout = gguf::quant_layout(m_type, m_source_name).value();
+    const auto layout = gguf::quant_layout(m_type, m_source_name, m_fractional_zero_point).value();
     const auto row_bytes = gguf::gguf_packed_byte_size(source.qtype, {1, m_shape.back()});
     size_t first_row = 0;
     for (const auto& fragment : input_values()) {
         const auto fragment_bytes = byte_view(as_type_ptr<v0::Constant>(fragment.get_node_shared_ptr()));
         const auto rows = fragment_bytes.get_byte_size() / row_bytes;
         const Shape fragment_shape{rows, m_shape.back()};
-        const gguf::GgufWeightView fragment_source{fragment_bytes, fragment_shape, source.qtype, m_source_name};
+        const gguf::GgufWeightView fragment_source{fragment_bytes,
+                               fragment_shape,
+                               source.qtype,
+                               m_source_name,
+                               m_fractional_zero_point};
         const auto row_view = [&](Tensor& tensor) -> Tensor {
             if (!tensor)
                 return {};
