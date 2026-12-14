@@ -14,6 +14,7 @@
 #include "openvino/op/constant.hpp"
 #include "openvino/op/reduce_mean.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
+#include "transformations/utils/utils.hpp"
 
 namespace ov::pass {
 
@@ -66,7 +67,7 @@ AvgPoolToReduce::AvgPoolToReduce() {
         std::vector<int64_t> axes(pool->get_input_partial_shape(0).size() - 2);
         std::iota(axes.begin(), axes.end(), 2);
         const auto axes_const = ov::op::v0::Constant::create(element::i64, Shape{axes.size()}, axes);
-        const auto reduce = std::make_shared<ov::op::v1::ReduceMean>(pool->input_value(0), axes_const, true);
+        const auto reduce = ov::op::util::make_try_fold<ov::op::v1::ReduceMean>(pool->input_value(0), axes_const, true);
         reduce->set_friendly_name(pool->get_friendly_name());
         copy_runtime_info(pool, {axes_const, reduce});
         replace_node(pool, reduce);

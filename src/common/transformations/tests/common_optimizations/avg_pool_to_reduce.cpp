@@ -136,4 +136,19 @@ INSTANTIATE_TEST_SUITE_P(
            P{"F64Input", {-1, 3, 7, 7}, {9, 9}, {9, 9}, {0, 0}, {8, 8}, true, CEIL_TORCH, false, element::f64}),
     AvgPoolToReduceTest::getTestCaseName);
 
+TEST_F(TransformationTestsF, AvgPoolToReduceFoldsConstantInput) {
+    {
+        const auto data = op::v0::Constant::create(element::f32, Shape{1, 1, 3}, {1.0f, 2.0f, 3.0f});
+        const auto pool =
+            std::make_shared<op::v14::AvgPool>(data, Strides{4}, Shape{0}, Shape{1}, Shape{4}, true, CEIL_TORCH);
+        model = std::make_shared<Model>(pool->outputs(), ParameterVector{});
+        manager.register_pass<pass::AvgPoolToReduce>();
+    }
+    {
+        const auto mean = op::v0::Constant::create(element::f32, Shape{1, 1, 1}, {2.0f});
+        model_ref = std::make_shared<Model>(mean->outputs(), ParameterVector{});
+    }
+    comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
+}
+
 }  // namespace
