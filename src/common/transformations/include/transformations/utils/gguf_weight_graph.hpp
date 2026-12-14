@@ -1,3 +1,7 @@
+// Copyright (C) 2018-2026 Intel Corporation
+// SPDX-License-Identifier: Apache-2.0
+//
+
 #pragma once
 
 #include <functional>
@@ -47,8 +51,8 @@ OPENVINO_API size_t gguf_packed_byte_size(GgufTensorType type, const Shape& shap
 OPENVINO_API std::optional<QuantLayout> quant_layout(uint32_t type, const std::string& name);
 using WeightTensorAllocator = std::function<Tensor(const element::Type&, const Shape&)>;
 OPENVINO_API WeightTensors allocate_gguf_weight(const GgufWeightView& source,
-                                              const Shape& shape,
-                                              const WeightTensorAllocator& allocator = {});
+                                                const Shape& shape,
+                                                const WeightTensorAllocator& allocator = {});
 OPENVINO_API void unpack_gguf_weight_into(const GgufWeightView& source, WeightTensors& destination);
 OPENVINO_API bool gguf_is_q2_0_family(GgufTensorType type);
 
@@ -59,17 +63,17 @@ inline bool q3_k_keeps_i4(const std::string& name) {
 
 // Construct a plain Constant or an f32-output decompression graph from already extracted tensors.
 OPENVINO_API std::shared_ptr<Node> make_weight_node(const WeightTensors& tensors,
-                                                   GgufTensorType qtype,
-                                                   const std::string& name = "weight");
+                                                    GgufTensorType qtype,
+                                                    const std::string& name = "weight");
 // Convert a supplied decoder's packed bytes for logical shape [rows, cols], keeping the original weight role.
 OPENVINO_API std::shared_ptr<Node> make_weight_node(const Tensor& data,
-                                                   GgufTensorType qtype,
-                                                   const Shape& logical_shape,
-                                                   const std::string& name = "");
+                                                    GgufTensorType qtype,
+                                                    const Shape& logical_shape,
+                                                    const std::string& name = "");
 OPENVINO_API std::shared_ptr<Node> make_weight_node(const Tensor& data,
-                                                   const std::string& quant_type,
-                                                   const Shape& logical_shape,
-                                                   const std::string& name = "");
+                                                    const std::string& quant_type,
+                                                    const Shape& logical_shape,
+                                                    const std::string& name = "");
 OPENVINO_API GgufTensorType gguf_type_from_name(const std::string& quant_type);
 OPENVINO_API Shape mxfp4_packed_shape(const Shape& shape);
 // Return nullptr when data does not match the ternary packed-row representation.

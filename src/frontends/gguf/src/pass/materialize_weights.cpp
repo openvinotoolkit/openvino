@@ -205,7 +205,11 @@ GgufWeight source_rows(const GgufWeight& source, size_t first, size_t count) {
 
 bool can_preserve(const GgufWeight& source) {
     return source.native && !source.shape.empty() && source.shape.size() <= 4 &&
-           std::none_of(source.shape.begin(), source.shape.end(), [](size_t extent) { return extent == 0; }) &&
+           std::none_of(source.shape.begin(),
+                        source.shape.end(),
+                        [](size_t extent) {
+                            return extent == 0;
+                        }) &&
            source.data.get_element_type() == ov::element::u8 && source.data.get_shape().size() == 1 &&
            gguf_native_element_type(source.qtype).is_gguf_block() && quant_layout(source.qtype, source.source_name);
 }
@@ -233,10 +237,10 @@ std::shared_ptr<ov::Node> materialize_plan(const WeightPlan& plan, bool preserve
             rows += run.count;
         }
         return std::make_shared<ov::op::internal::GGUFFileWeight>(fragments,
-                                                                 ov::Shape{rows, first_source.shape.back()},
-                                                                 first_source.qtype,
-                                                                 first_source.source_name,
-                                                                 plan.columns);
+                                                                  ov::Shape{rows, first_source.shape.back()},
+                                                                  first_source.qtype,
+                                                                  first_source.source_name,
+                                                                  plan.columns);
     }
     auto output = allocate_gguf_weight(first_source, plan.shape);
     const auto outputs = components(output);
@@ -402,9 +406,13 @@ bool prepare_weights(const std::shared_ptr<ov::Model>& model,
         const auto& plan = plan_weight(node, plans);
         if (!plan)
             continue;
-        if (preserve && std::any_of(plan->runs.begin(), plan->runs.end(), [](const RowRun& run) {
-                return can_preserve(run.source());
-            }) && !std::all_of(plan->runs.begin(), plan->runs.end(), [&](const RowRun& run) {
+        if (preserve &&
+            std::any_of(plan->runs.begin(),
+                        plan->runs.end(),
+                        [](const RowRun& run) {
+                            return can_preserve(run.source());
+                        }) &&
+            !std::all_of(plan->runs.begin(), plan->runs.end(), [&](const RowRun& run) {
                 return run.source().qtype == plan->runs.front().source().qtype;
             }))
             continue;
@@ -442,9 +450,9 @@ bool prepare_weights(const std::shared_ptr<ov::Model>& model,
             } else if (preserve && can_preserve(source)) {
                 auto bytes = native_constant(source);
                 materialized = std::make_shared<ov::op::internal::GGUFFileWeight>(bytes,
-                                                                                source.shape,
-                                                                                source.qtype,
-                                                                                source.source_name);
+                                                                                  source.shape,
+                                                                                  source.qtype,
+                                                                                  source.source_name);
             } else {
                 materialized = weight->materialize();
             }

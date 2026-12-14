@@ -1,3 +1,7 @@
+// Copyright (C) 2018-2026 Intel Corporation
+// SPDX-License-Identifier: Apache-2.0
+//
+
 #pragma once
 
 #include <cstdint>
@@ -62,8 +66,8 @@ OPENVINO_API bool native_q5_k_is_symmetric(const std::string& name);
 OPENVINO_API bool same_weight_conversion_policy(const std::string& lhs, const std::string& rhs);
 OPENVINO_API element::Type gguf_zero_point_type(const std::string& name, GgufTensorType qtype);
 OPENVINO_API element::Type gguf_zero_point_type(const std::string& name,
-                                               GgufTensorType qtype,
-                                               bool fractional_zero_point);
+                                                GgufTensorType qtype,
+                                                bool fractional_zero_point);
 
 OPENVINO_API void gguf_fill_sym(const GgufTensor& tensor, Tensor& weights, Tensor& scales);
 OPENVINO_API void gguf_fill_asym(const GgufTensor& tensor, Tensor& weights, Tensor& scales, Tensor& zp);
@@ -72,11 +76,11 @@ OPENVINO_API void gguf_fill_q2_0(const GgufTensor& tensor, Tensor& weights, Tens
 OPENVINO_API void gguf_fill_q5_k_i8(const GgufTensor& tensor, Tensor& weights, Tensor& scales);
 OPENVINO_API void quantize_row_q8_0_c(const float* x, size_t cols, int8_t* out_weights, float16& out_scale);
 OPENVINO_API bool requantize_q8_0_channelwise_faithful(const GgufTensor& tensor,
-                                                      size_t rows,
-                                                      size_t cols,
-                                                      GgufTensorType qtype,
-                                                      int8_t* out_weights,
-                                                      float16* out_scales);
+                                                       size_t rows,
+                                                       size_t cols,
+                                                       GgufTensorType qtype,
+                                                       int8_t* out_weights,
+                                                       float16* out_scales);
 OPENVINO_API void dequant_row_q4_k_f32_for_test(const uint8_t* row, size_t cols, float* y);
 OPENVINO_API void dequant_row_q5_k_f32_for_test(const uint8_t* row, size_t cols, float* y);
 OPENVINO_API void dequant_row_q6_k_f32_for_test(const uint8_t* row, size_t cols, float* y);

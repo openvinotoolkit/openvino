@@ -1,3 +1,7 @@
+// Copyright (C) 2018-2026 Intel Corporation
+// SPDX-License-Identifier: Apache-2.0
+//
+
 #include "transformations/utils/gguf_weight_graph.hpp"
 
 #include <algorithm>
@@ -88,24 +92,42 @@ GgufBlockLayout gguf_block_layout(uint32_t type) {
 
 ov::element::Type gguf_native_element_type(uint32_t type) {
     switch (type) {
-    case GGUF_TYPE_Q4_0: return element::gguf_q4_0;
-    case GGUF_TYPE_Q4_1: return element::gguf_q4_1;
-    case GGUF_TYPE_Q4_K: return element::gguf_q4_k;
-    case GGUF_TYPE_Q5_K: return element::gguf_q5_k;
-    case GGUF_TYPE_Q6_K: return element::gguf_q6_k;
-    case GGUF_TYPE_Q8_0: return element::gguf_q8_0;
-    case GGUF_TYPE_Q3_K: return element::gguf_q3_k;
-    case GGUF_TYPE_Q2_K: return element::gguf_q2_k;
-    case GGUF_TYPE_Q5_0: return element::gguf_q5_0;
-    case GGUF_TYPE_Q5_1: return element::gguf_q5_1;
-    case GGUF_TYPE_Q8_1: return element::gguf_q8_1;
-    case GGUF_TYPE_Q8_K: return element::gguf_q8_k;
-    case GGUF_TYPE_Q1_0: return element::gguf_q1_0;
-    case GGUF_TYPE_Q2_0: return element::gguf_q2_0;
-    case GGUF_TYPE_PQ2_0: return element::gguf_pq2_0;
-    case GGUF_TYPE_PTQ1_0: return element::gguf_ptq1_0;
-    case GGUF_TYPE_MXFP4: return element::gguf_mxfp4;
-    default: return element::dynamic;
+    case GGUF_TYPE_Q4_0:
+        return element::gguf_q4_0;
+    case GGUF_TYPE_Q4_1:
+        return element::gguf_q4_1;
+    case GGUF_TYPE_Q4_K:
+        return element::gguf_q4_k;
+    case GGUF_TYPE_Q5_K:
+        return element::gguf_q5_k;
+    case GGUF_TYPE_Q6_K:
+        return element::gguf_q6_k;
+    case GGUF_TYPE_Q8_0:
+        return element::gguf_q8_0;
+    case GGUF_TYPE_Q3_K:
+        return element::gguf_q3_k;
+    case GGUF_TYPE_Q2_K:
+        return element::gguf_q2_k;
+    case GGUF_TYPE_Q5_0:
+        return element::gguf_q5_0;
+    case GGUF_TYPE_Q5_1:
+        return element::gguf_q5_1;
+    case GGUF_TYPE_Q8_1:
+        return element::gguf_q8_1;
+    case GGUF_TYPE_Q8_K:
+        return element::gguf_q8_k;
+    case GGUF_TYPE_Q1_0:
+        return element::gguf_q1_0;
+    case GGUF_TYPE_Q2_0:
+        return element::gguf_q2_0;
+    case GGUF_TYPE_PQ2_0:
+        return element::gguf_pq2_0;
+    case GGUF_TYPE_PTQ1_0:
+        return element::gguf_ptq1_0;
+    case GGUF_TYPE_MXFP4:
+        return element::gguf_mxfp4;
+    default:
+        return element::dynamic;
     }
 }
 
@@ -174,8 +196,8 @@ bool gguf_is_q2_0_family(GgufTensorType type) {
 }
 
 WeightTensors allocate_gguf_weight(const GgufWeightView& source,
-                                  const ov::Shape& shape,
-                                  const WeightTensorAllocator& allocator) {
+                                   const ov::Shape& shape,
+                                   const WeightTensorAllocator& allocator) {
     WeightTensors result;
     const auto allocate = [&](const ov::element::Type& type, const ov::Shape& tensor_shape) {
         if (!allocator)
@@ -935,22 +957,22 @@ ov::Shape mxfp4_packed_shape(const ov::Shape& shape) {
 }  // namespace ov::frontend::gguf
 
 ov::op::internal::GGUFFileWeight::GGUFFileWeight(const Output<Node>& bytes,
-                                               Shape shape,
-                                               uint32_t type,
-                                                                                             std::string source_name,
-                                                                                             std::vector<int64_t> columns)
-        : GGUFFileWeight(OutputVector{bytes}, std::move(shape), type, std::move(source_name), std::move(columns)) {}
+                                                 Shape shape,
+                                                 uint32_t type,
+                                                 std::string source_name,
+                                                 std::vector<int64_t> columns)
+    : GGUFFileWeight(OutputVector{bytes}, std::move(shape), type, std::move(source_name), std::move(columns)) {}
 
 ov::op::internal::GGUFFileWeight::GGUFFileWeight(const OutputVector& fragments,
-                                                                                             Shape shape,
-                                                                                             uint32_t type,
-                                                                                             std::string source_name,
-                                                                                             std::vector<int64_t> columns)
-        : Op(fragments),
+                                                 Shape shape,
+                                                 uint32_t type,
+                                                 std::string source_name,
+                                                 std::vector<int64_t> columns)
+    : Op(fragments),
       m_shape(std::move(shape)),
       m_type(type),
-            m_source_name(std::move(source_name)),
-            m_columns(std::move(columns)) {
+      m_source_name(std::move(source_name)),
+      m_columns(std::move(columns)) {
     constructor_validate_and_infer_types();
 }
 
@@ -979,14 +1001,15 @@ void ov::op::internal::GGUFFileWeight::validate_and_infer_types() {
     size_t remaining = size;
     for (const auto& fragment : input_values()) {
         const auto bytes = as_type_ptr<v0::Constant>(fragment.get_node_shared_ptr());
-        NODE_VALIDATION_CHECK(this,
-                              bytes && ((bytes->get_element_type() == element::u8 && bytes->get_shape().size() == 1) ||
-                                        (bytes->get_element_type().is_gguf_block() &&
-                                         bytes->get_element_type() == gguf::gguf_native_element_type(m_type) &&
-                                         bytes->get_shape().size() == m_shape.size() &&
-                                         (m_shape.size() == 2 ? bytes->get_shape().back() == m_shape.back()
-                                                              : bytes->get_shape() == m_shape))),
-                              "Expected a matching GGUF block Constant or one-dimensional u8 payload");
+        NODE_VALIDATION_CHECK(
+            this,
+            bytes &&
+                ((bytes->get_element_type() == element::u8 && bytes->get_shape().size() == 1) ||
+                 (bytes->get_element_type().is_gguf_block() &&
+                  bytes->get_element_type() == gguf::gguf_native_element_type(m_type) &&
+                  bytes->get_shape().size() == m_shape.size() &&
+                  (m_shape.size() == 2 ? bytes->get_shape().back() == m_shape.back() : bytes->get_shape() == m_shape))),
+            "Expected a matching GGUF block Constant or one-dimensional u8 payload");
         const auto fragment_size = bytes->get_byte_size();
         NODE_VALIDATION_CHECK(this,
                               fragment_size != 0 && fragment_size <= remaining && fragment_size % row_bytes == 0,
@@ -1053,8 +1076,8 @@ std::shared_ptr<ov::Node> ov::op::internal::GGUFFileWeight::materialize() const 
             return Tensor(tensor.get_element_type(), shape, static_cast<uint8_t*>(tensor.data()) + first_row * stride);
         };
         gguf::WeightTensors target{row_view(components.weight),
-                       row_view(components.scales),
-                       row_view(components.zero_point)};
+                                   row_view(components.scales),
+                                   row_view(components.zero_point)};
         if (m_columns.empty()) {
             gguf::unpack_gguf_weight_into(fragment_source, target);
         } else {
@@ -1073,9 +1096,10 @@ std::shared_ptr<ov::Node> ov::op::internal::GGUFFileWeight::materialize() const 
                 auto* dst = static_cast<uint8_t*>(output.data());
                 for (size_t row = 0; row < rows; ++row)
                     for (size_t col = 0; col < m_columns.size(); col += group_size)
-                        std::memcpy(dst + row * output_stride + col / group_size * group_bytes,
-                                    src + row * input_stride + static_cast<size_t>(m_columns[col]) / group_size * group_bytes,
-                                    group_bytes);
+                        std::memcpy(
+                            dst + row * output_stride + col / group_size * group_bytes,
+                            src + row * input_stride + static_cast<size_t>(m_columns[col]) / group_size * group_bytes,
+                            group_bytes);
             };
             copy_groups(decoded.weight, target.weight);
             copy_groups(decoded.scales, target.scales);

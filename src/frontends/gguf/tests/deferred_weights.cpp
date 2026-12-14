@@ -137,14 +137,16 @@ TEST(GGUFWeightNormalization, PreserveFileWeightsUsesRowViewsAndKeepsPackedU2Nat
             std::fill_n(bytes + block * 34 + 2, 32, static_cast<uint8_t>(block + 1));
         }
         auto leaf = std::make_shared<GGUFConstant>(source);
-        auto rows = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{row_slice(leaf, 2, 3), row_slice(leaf, 0, 1)}, 0);
+        auto rows =
+            std::make_shared<ov::op::v0::Concat>(ov::OutputVector{row_slice(leaf, 2, 3), row_slice(leaf, 0, 1)}, 0);
         std::vector<int64_t> columns(32);
         std::iota(columns.begin(), columns.end(), 32);
         auto selected = std::make_shared<ov::op::v8::Gather>(rows,
                                                              Constant::create(ov::element::i64, {32}, columns),
                                                              Constant::create(ov::element::i64, {}, {1}));
-        model = std::make_shared<ov::Model>(ov::OutputVector{selected, std::make_shared<GGUFConstant>(packed_u2.source)},
-                                            ov::ParameterVector{});
+        model =
+            std::make_shared<ov::Model>(ov::OutputVector{selected, std::make_shared<GGUFConstant>(packed_u2.source)},
+                                        ov::ParameterVector{});
     }
     auto eager = model->clone();
     normalize(eager);

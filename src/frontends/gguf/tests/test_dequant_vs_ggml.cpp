@@ -126,9 +126,9 @@ TEST(GGUFDequant, FileWeightMaterializesSharedWeightOnClone) {
     payload[1] = 0x38;
     auto bytes = ov::op::v0::Constant::create(ov::element::u8, {payload.size()}, payload);
     auto weight = std::make_shared<ov::op::internal::GGUFFileWeight>(bytes,
-                                                                    ov::Shape{1, 32},
-                                                                    GGUF_TYPE_Q8_0,
-                                                                    "blk.0.ffn_down.weight");
+                                                                     ov::Shape{1, 32},
+                                                                     GGUF_TYPE_Q8_0,
+                                                                     "blk.0.ffn_down.weight");
     weight->set_friendly_name("shared");
     ASSERT_EQ(weight->get_output_shape(0), (ov::Shape{1, 32}));
     ASSERT_EQ(weight->get_output_element_type(0), ov::element::f32);
@@ -218,8 +218,9 @@ TEST(GGUFDequant, FileWeightSelectsCompatibilityGroupsFromReorderedRowFragments)
     EXPECT_EQ(eval_as_f32(restored->get_results()[0]->get_input_node_shared_ptr(0)), actual);
 
     std::swap(columns[1], columns[2]);
-    EXPECT_THROW(static_cast<void>(std::make_shared<FileWeight>(fragments, shape, GGUF_TYPE_Q5_K, source_name, columns)),
-                 ov::Exception);
+    EXPECT_THROW(
+        static_cast<void>(std::make_shared<FileWeight>(fragments, shape, GGUF_TYPE_Q5_K, source_name, columns)),
+        ov::Exception);
     const auto partial = std::make_shared<Constant>(ov::element::u8, ov::Shape{row_bytes - 1}, payload.data());
     const auto rest =
         std::make_shared<Constant>(ov::element::u8, ov::Shape{row_bytes + 1}, payload.data() + row_bytes - 1);
@@ -234,9 +235,9 @@ void check_file_weight_query_and_compile(ov::Core& core, const std::string& devi
     payload[1] = 0x38;
     auto bytes = ov::op::v0::Constant::create(ov::element::u8, {payload.size()}, payload);
     auto weight = std::make_shared<ov::op::internal::GGUFFileWeight>(bytes,
-                                                                    ov::Shape{1, 32},
-                                                                    GGUF_TYPE_Q8_0,
-                                                                    "blk.0.ffn_down.weight");
+                                                                     ov::Shape{1, 32},
+                                                                     GGUF_TYPE_Q8_0,
+                                                                     "blk.0.ffn_down.weight");
     auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 32});
     auto projection = std::make_shared<ov::op::v0::MatMul>(input, weight, false, true);
     projection->set_friendly_name("projection");
