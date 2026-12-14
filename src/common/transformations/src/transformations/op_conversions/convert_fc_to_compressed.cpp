@@ -160,6 +160,12 @@ ConvertFullyConnectedToFullyConnectedCompressed::process_compressed_weights(
     }
 
     fc_input_zp = with_zero_point ? fc_input_zp : std::make_shared<v0::Constant>(ov::element::dynamic, ov::Shape{0});
+    if (with_zero_point && fc_input_zp == weights_block->get_anchor("sub_const", pattern_map)->get_node_shared_ptr()) {
+        // The zero point may still belong to another consumer, even if this match succeeds.
+        auto original = ov::as_type_ptr<v0::Constant>(fc_input_zp);
+        fc_input_zp = std::make_shared<v0::Constant>(*original, original->get_shape());
+        ov::copy_weightless_cache_attr(original, fc_input_zp);
+    }
     ov::disable_constant_folding(fc_input_zp);
     result_nodes.push_back(fc_input_zp);
 
@@ -203,6 +209,12 @@ ConvertFullyConnectedToFullyConnectedCompressed::ConvertFullyConnectedToFullyCon
                                                                                           grouped,
                                                                                           batched_weights,
                                                                                           result_nodes);
+
+        // Combining input-channel groups must reproduce the original FC weight matrix.
+        // A reshape that combines output-channel groups instead needs its explicit dequantization.
+        if (grouped && fc_input_b->get_output_shape(0) != weights_shape) {
+            return false;
+        }
 
         auto new_fc = std::make_shared<ov::op::internal::FullyConnectedCompressed>(pattern_map.at(activation),
                                                                                    fc_input_b,
