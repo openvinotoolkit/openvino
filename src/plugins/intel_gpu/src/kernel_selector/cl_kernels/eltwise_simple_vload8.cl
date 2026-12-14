@@ -4,10 +4,16 @@
 
 #include "include/batch_headers/fetch_data.cl"
 
-KERNEL(eltwise_gpu_vload8)(INPUTS_DECLS
-                           __global OUTPUT_TYPE* output)
+KERNEL(eltwise_gpu_vload8)(
+    OPTIONAL_SHAPE_INFO_ARG
+    INPUTS_DECLS
+    __global OUTPUT_TYPE* output
+#if IS_DYNAMIC_CROP
+    , int runtime_offset
+#endif
+)
 {
-    const uint global_id = get_global_id(0);
+    const size_t global_id = get_global_id(0);
 
     VLOAD_DECLS
 

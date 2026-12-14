@@ -354,11 +354,12 @@ RoPEFusionCosSinPreprocess::RoPEFusionCosSinPreprocess() {
 RoPEFusionIOSlicing::RoPEFusionIOSlicing() {
     MATCHER_SCOPE(RoPEFusionIOSlicing);
     auto int32_max = std::numeric_limits<std::int32_t>::max();
+    auto int64_max = std::numeric_limits<std::int64_t>::max();
     auto data = pattern::any_input(pattern::rank_equals(4));
     auto varsplit = pattern::wrap_type_strict_index<v1::VariadicSplit>({data, 3, {"ndims", "?"}});
 
     auto x = op_util::NewGenSlice(data, 0, "ndims", 1, 3);
-    auto y = op_util::NewGenSlice(data, "ndims", int32_max, 1, 3);
+    auto y = op_util::NewGenSlice(data, "ndims", "slice_end", 1, 3);
     auto x_emb = pattern::wrap_type<ov::op::internal::RoPE>(
                      {x | varsplit->output(0), pattern::any_input(), pattern::any_input()}) |
                  pattern::wrap_type<ov::op::internal::RoPE>(
@@ -368,6 +369,9 @@ RoPEFusionIOSlicing::RoPEFusionIOSlicing() {
     matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         auto root = m.get_match_root();
+        if (transformation_callback(root)) {
+            return false;
+        }
 
         auto rope_node = as_type_ptr<ov::op::internal::RoPE>(root->input_value(0).get_node_shared_ptr());
         if (!rope_node)
@@ -378,12 +382,32 @@ RoPEFusionIOSlicing::RoPEFusionIOSlicing() {
         if (!ndims.is_static() || !ndims.is_integer())
             return false;
 
+        const auto& data_out = pattern_map.at(data);
+        const auto& data_ps = data_out.get_partial_shape();
+        if (symbols.count("slice_end")) {
+            const auto& slice_end = symbols["slice_end"];
+            if (!slice_end.is_static() || !slice_end.is_integer())
+                return false;
+            const auto end_val = slice_end.i();
+            const bool is_full_tail =
+                (end_val == int32_max) || (end_val == int64_max) ||
+                (data_ps.rank().is_static() && data_ps.rank().get_length() == 4 && data_ps[3].is_static() &&
+                 end_val >= data_ps[3].get_length());
+            if (!is_full_tail)
+                return false;
+        }
+
         const auto& config = rope_node->get_config();
         if (config.rotary_ndims != static_cast<size_t>(ndims.i()))
             return false;
 
         // remove slice & concat
-        rope_node->input(0).replace_source_output(pattern_map.at(data));
+        rope_node->input(0).replace_source_output(data_out);
+        if (data_ps.rank().is_static() && data_ps.rank().get_length() == 4 && data_ps[3].is_static()) {
+            auto new_config = config;
+            new_config.head_size = static_cast<size_t>(data_ps[3].get_length());
+            rope_node->set_config(new_config);
+        }
         rope_node->set_friendly_name(root->get_friendly_name());
         ov::copy_runtime_info({rope_node, pattern_map.at(result).get_node_shared_ptr()}, rope_node);
         ov::replace_node(root, rope_node);

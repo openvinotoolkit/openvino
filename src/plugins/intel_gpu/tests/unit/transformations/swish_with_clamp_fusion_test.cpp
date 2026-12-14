@@ -11,15 +11,20 @@
 #include "common_test_utils/ov_test_utils.hpp"
 #include "openvino/core/model.hpp"
 #include "openvino/op/add.hpp"
+#include "openvino/op/concat.hpp"
+#include "openvino/op/divide.hpp"
+#include "openvino/op/gather.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/multiply.hpp"
-#include "openvino/op/matmul.hpp"
+#include "openvino/op/shape_of.hpp"
 #include "openvino/op/swish.hpp"
 #include "openvino/op/slice.hpp"
 #include "openvino/op/split.hpp"
+#include "openvino/op/variadic_split.hpp"
 #include "openvino/op/minimum.hpp"
 #include "openvino/op/clamp.hpp"
 #include "intel_gpu/op/swiglu_with_clamp.hpp"
+#include "ov_ops/glu.hpp"
 #include "openvino/opsets/opset4_decl.hpp"
 #include "openvino/pass/manager.hpp"
 #include "transformations/init_node_info.hpp"
@@ -128,5 +133,68 @@ TEST_F(TransformationTestsF, SwishFusionWithClampStrided) {
         auto result = std::make_shared<ov::op::v0::Result>(swiglu_with_clamp);
 
         model_ref = std::make_shared<ov::Model>(ResultVector{result}, ParameterVector{reshape, convert1});
+    }
+}
+
+TEST_F(TransformationTestsF, AWQGLUFusionDynamicConcatSplitLengths) {
+    auto scale_const = ov::op::v0::Constant::create(element::f16, Shape{1, 1, 8192}, std::vector<float>(8192, 0.05f));
+    {
+        auto input = std::make_shared<ov::op::v0::Parameter>(element::f16, PartialShape{-1, 1, 16384});
+        auto shape_of = std::make_shared<ov::op::v3::ShapeOf>(input, element::i64);
+        auto gather_idx = ov::op::v0::Constant::create(element::i64, Shape{1}, {2});
+        auto gather_axis = ov::op::v0::Constant::create(element::i64, Shape{}, {0});
+        auto last_dim = std::make_shared<ov::op::v8::Gather>(shape_of, gather_idx, gather_axis);
+        auto two = ov::op::v0::Constant::create(element::i64, Shape{1}, {2});
+        auto half_dim = std::make_shared<ov::op::v1::Divide>(last_dim, two);
+        auto minus_one = ov::op::v0::Constant::create(element::i64, Shape{1}, {-1});
+        auto split_lengths = std::make_shared<ov::op::v0::Concat>(OutputVector{half_dim, minus_one}, 0);
+
+        auto axis_const = ov::op::v0::Constant::create(element::i64, Shape{}, {-1});
+        auto variadic_split = std::make_shared<ov::op::v1::VariadicSplit>(input, axis_const, split_lengths);
+        auto beta = ov::op::v0::Constant::create(element::f16, Shape{}, {1.0f});
+        auto swish = std::make_shared<ov::op::v4::Swish>(variadic_split->output(0), beta);
+        auto awq_mul = std::make_shared<ov::op::v1::Multiply>(swish, scale_const);
+        auto root_mul = std::make_shared<ov::op::v1::Multiply>(awq_mul, variadic_split->output(1));
+
+        model = std::make_shared<ov::Model>(OutputVector{root_mul}, ParameterVector{input});
+        manager.register_pass<AWQGLUFusion>();
+    }
+    {
+        auto input = std::make_shared<ov::op::v0::Parameter>(element::f16, PartialShape{-1, 1, 16384});
+        auto glu = std::make_shared<ov::op::internal::GLU>(input,
+                                                           -1,
+                                                           8192,
+                                                           ov::op::internal::GLU::GluType::Swish,
+                                                           0,
+                                                           element::f16);
+        auto scaled_glu = std::make_shared<ov::op::v1::Multiply>(glu, scale_const);
+        model_ref = std::make_shared<ov::Model>(OutputVector{scaled_glu}, ParameterVector{input});
+    }
+}
+
+TEST_F(TransformationTestsF, AWQGLUFusionCommutativeGateIdx1) {
+    auto scale_const = ov::op::v0::Constant::create(element::f16, Shape{1, 1, 32}, std::vector<float>(32, 0.25f));
+    {
+        auto input = std::make_shared<ov::op::v0::Parameter>(element::f16, PartialShape{-1, -1, 64});
+        auto axis_const = ov::op::v0::Constant::create(element::i64, Shape{}, {-1});
+        auto split_lengths = ov::op::v0::Constant::create(element::i64, Shape{2}, {-1, 32});
+        auto variadic_split = std::make_shared<ov::op::v1::VariadicSplit>(input, axis_const, split_lengths);
+        auto swish = std::make_shared<ov::op::v4::Swish>(variadic_split->output(1));
+        auto awq_mul = std::make_shared<ov::op::v1::Multiply>(scale_const, swish);
+        auto root_mul = std::make_shared<ov::op::v1::Multiply>(variadic_split->output(0), awq_mul);
+
+        model = std::make_shared<ov::Model>(OutputVector{root_mul}, ParameterVector{input});
+        manager.register_pass<AWQGLUFusion>();
+    }
+    {
+        auto input = std::make_shared<ov::op::v0::Parameter>(element::f16, PartialShape{-1, -1, 64});
+        auto glu = std::make_shared<ov::op::internal::GLU>(input,
+                                                           -1,
+                                                           32,
+                                                           ov::op::internal::GLU::GluType::Swish,
+                                                           1,
+                                                           element::f16);
+        auto scaled_glu = std::make_shared<ov::op::v1::Multiply>(glu, scale_const);
+        model_ref = std::make_shared<ov::Model>(OutputVector{scaled_glu}, ParameterVector{input});
     }
 }

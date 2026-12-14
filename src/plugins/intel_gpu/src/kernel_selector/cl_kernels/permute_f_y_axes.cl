@@ -18,6 +18,7 @@
 
 #if defined (PERMUTE_SIMPLE_MEM_COPY)
 KERNEL (permute_f_y_axes)(
+    OPTIONAL_SHAPE_INFO_ARG
     const __global INPUT0_TYPE* input,
     __global OUTPUT_TYPE* output
 #if HAS_FUSED_OPS_DECLS
@@ -25,27 +26,42 @@ KERNEL (permute_f_y_axes)(
 #endif
     )
 {
-    const int bf = get_global_id(2);
-    const int f_idx = bf % INPUT0_FEATURE_NUM;
-    const int b_idx = bf / INPUT0_FEATURE_NUM;
-    const int x_start = get_global_id(0) * BLOCK_SIZE;
-    const int y_idx = get_global_id(1);
+    const uint bf = (uint)get_global_id(2);
+    const uint in_f_num = (uint)INPUT0_FEATURE_NUM;
+    const uint f_idx = ((uint)INPUT0_BATCH_NUM == 1u) ? bf : (bf % in_f_num);
+    const uint b_idx = ((uint)INPUT0_BATCH_NUM == 1u) ? 0u : (bf / in_f_num);
+    const uint x_start = (uint)get_global_id(0) * (uint)BLOCK_SIZE;
+    const uint y_idx = (uint)get_global_id(1);
+    const uint f_out_idx = y_idx;
+    const uint y_out_idx = f_idx;
 
     __attribute__((opencl_unroll_hint(J_TIMES)))
-    for (int j = 0; j < J_TIMES; ++j) {
-        const int x_idx = x_start + j * VEC_SIZE;
-        const int f_out_idx = get_global_id(1);
-        const int y_out_idx = bf % INPUT0_FEATURE_NUM;
+    for (uint j = 0; j < J_TIMES; ++j) {
+        const uint x_vec_idx = x_start + j * (uint)VEC_SIZE;
+        const size_t input_idx = INPUT0_GET_INDEX((size_t)b_idx, (size_t)f_idx, (size_t)y_idx, (size_t)x_vec_idx);
 #if HAS_FUSED_OPS
+#   if defined(PERMUTE_FUSED_OPS_SCALAR)
+        IN_VEC_TYPE in_vec = READ_VEC(0, &input[input_idx]);
         OUT_VEC_TYPE result;
-        IN_VEC_TYPE res = READ_VEC(0, &input[INPUT0_GET_INDEX(b_idx, f_idx, y_idx, x_idx)]);
+        __attribute__((opencl_unroll_hint(VEC_SIZE)))
+        for (uint v = 0; v < VEC_SIZE; ++v) {
+            const uint x_idx = x_vec_idx + v;
+            INPUT0_TYPE res = in_vec[v];
+            FUSED_OPS;
+            result[v] = FUSED_OPS_RESULT;
+        }
+#   else
+        const uint x_idx = x_vec_idx;
+        OUT_VEC_TYPE result;
+        IN_VEC_TYPE res = READ_VEC(0, &input[input_idx]);
         FUSED_OPS_VEC;
         result = FUSED_OPS_RESULT_VEC;
+#   endif
 #else
-        IN_VEC_TYPE res = READ_VEC(0, &input[INPUT0_GET_INDEX(b_idx, f_idx, y_idx, x_idx)]);
+        IN_VEC_TYPE res = READ_VEC(0, &input[input_idx]);
         OUT_VEC_TYPE result = TO_OUTPUT_VECTOR_TYPE(ACTIVATION(DECODE_INPUT0_COMPUTE_VECTOR_TYPE(res, VEC_SIZE), ACTIVATION_PARAMS), VEC_SIZE);
 #endif
-        const int output_idx = OUTPUT_GET_INDEX(b_idx, f_out_idx, y_out_idx, x_idx);
+        const size_t output_idx = OUTPUT_GET_INDEX((size_t)b_idx, (size_t)f_out_idx, (size_t)y_out_idx, (size_t)x_vec_idx);
         WRITE_VEC(result, 0, &output[output_idx]);
     }
 }
@@ -57,6 +73,7 @@ REQD_SUB_GROUP_SIZE(SUB_GROUP_SIZE)
 __attribute__((reqd_work_group_size(1, 1, SUB_GROUP_SIZE)))
 #endif
 KERNEL (permute_f_y_axes)(
+    OPTIONAL_SHAPE_INFO_ARG
     const __global INPUT0_TYPE* input,
     __global OUTPUT_TYPE* output
 #if HAS_FUSED_OPS_DECLS
@@ -115,6 +132,7 @@ REQD_SUB_GROUP_SIZE(SUB_GROUP_SIZE)
 __attribute__((reqd_work_group_size(1, 1, SUB_GROUP_SIZE)))
 #endif
 KERNEL (permute_f_y_axes)(
+    OPTIONAL_SHAPE_INFO_ARG
     const __global INPUT0_TYPE* input,
     __global OUTPUT_TYPE* output
 #if HAS_FUSED_OPS_DECLS
@@ -198,4 +216,4 @@ KERNEL (permute_f_y_axes)(
 #endif
 }
 
-#endif // #if defined (SIMPLE_MEM_COPY)
+#endif // defined(PERMUTE_SIMPLE_MEM_COPY)

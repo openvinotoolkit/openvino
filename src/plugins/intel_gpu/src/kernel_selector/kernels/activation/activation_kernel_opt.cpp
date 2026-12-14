@@ -3,10 +3,35 @@
 //
 
 #include "activation_kernel_opt.h"
-#include "kernel_selector_utils.h"
+
+#include <algorithm>
 #include <vector>
 
+#include "kernel_selector_utils.h"
+
 namespace kernel_selector {
+
+namespace {
+bool HasAnyPaddingOrOffset(const DataTensor& tensor) {
+    if (tensor.PitchesDifferFromLogicalDims() || tensor.has_dynamic_pad() || tensor.GetFirstElementOffset() != 0 ||
+        tensor.GetViewOffset() != 0) {
+        return true;
+    }
+    for (const auto& d : tensor.GetDims()) {
+        if (d.pad.before != 0 || d.pad.after != 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool HasVectorAlignedStaticDim(const DataTensor& tensor, size_t vec_size) {
+    const auto& dims = tensor.GetDims();
+    return std::any_of(dims.begin(), dims.end(), [vec_size](const Tensor::Dim& d) {
+        return !d.is_dynamic && d.v > 0 && (d.v % vec_size) == 0;
+    });
+}
+}  // namespace
 
 ParamsKey ActivationKernelOpt::GetSupportedKey() const {
     ParamsKey k;
@@ -27,6 +52,7 @@ ParamsKey ActivationKernelOpt::GetSupportedKey() const {
     k.EnableAllOutputLayout();
     k.EnableTensorOffset();
     k.EnableBatching();
+    k.EnableDynamicShapesSupport();
     return k;
 }
 
@@ -58,7 +84,7 @@ static size_t GetTotalSize(const activation_params& params) {
 ActivationKernelOpt::Parent::DispatchData ActivationKernelOpt::SetDefault(const activation_params& params) const {
     auto dispatchData = Parent::SetDefault(params);
 
-    dispatchData.gws = { GetTotalSize(params) / NUM_COLS_WI, 1, 1 };
+    dispatchData.gws = { std::max<size_t>(GetTotalSize(params) / NUM_COLS_WI, 1), 1, 1 };
     dispatchData.lws = GetOptimalLocalWorkGroupSizes(dispatchData.gws, params.engineInfo);
 
     return dispatchData;
@@ -74,6 +100,44 @@ bool ActivationKernelOpt::Validate(const Params& p) const {
     }
 
     const activation_params& params = static_cast<const activation_params&>(p);
+
+    auto input_dt = params.inputs[0].GetDType();
+    if (input_dt == Datatype::INT8 || input_dt == Datatype::INT32) {
+        for (auto act : params.activations) {
+            if (act.function == ActivationFunction::ABS) {
+                DO_NOT_USE_THIS_KERNEL(p.layerID);
+            }
+        }
+    }
+
+    if (params.has_dynamic_tensors()) {
+        if (!params.is_shape_agnostic) {
+            DO_NOT_USE_THIS_KERNEL(p.layerID);
+        }
+
+        const auto layout = params.outputs[0].GetLayout();
+        if ((layout != DataLayout::bfyx && layout != DataLayout::bfzyx) || params.inputs[0].GetLayout() != layout) {
+            DO_NOT_USE_THIS_KERNEL(p.layerID);
+        }
+
+        if (!params.fused_ops.empty()) {
+            DO_NOT_USE_THIS_KERNEL(p.layerID);
+        }
+
+        if (HasAnyPaddingOrOffset(params.inputs[0]) || HasAnyPaddingOrOffset(params.outputs[0])) {
+            DO_NOT_USE_THIS_KERNEL(p.layerID);
+        }
+
+        if (!HasVectorAlignedStaticDim(params.outputs[0], NUM_COLS_WI) || !HasVectorAlignedStaticDim(params.inputs[0], NUM_COLS_WI)) {
+            DO_NOT_USE_THIS_KERNEL(p.layerID);
+        }
+
+        return true;
+    }
+
+    if (params.is_shape_agnostic && !params.fused_ops.empty()) {
+        DO_NOT_USE_THIS_KERNEL(p.layerID);
+    }
 
     const auto totalSize = GetTotalSize(params);
     if ((totalSize % NUM_COLS_WI) != 0 ||
@@ -93,15 +157,6 @@ bool ActivationKernelOpt::Validate(const Params& p) const {
     if (!params.fused_ops.empty() &&
         (params.outputs[0].GetLayout() != DataLayout::bfyx && params.outputs[0].GetLayout() != DataLayout::bfzyx)) {
         DO_NOT_USE_THIS_KERNEL(p.layerID);
-    }
-
-    auto input_dt = params.inputs[0].GetDType();
-    if (input_dt == Datatype::INT8 || input_dt == Datatype::INT32) {
-        for (auto act : params.activations) {
-            if (act.function == ActivationFunction::ABS) {
-                DO_NOT_USE_THIS_KERNEL(p.layerID);
-            }
-        }
     }
 
     return true;

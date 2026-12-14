@@ -2,10 +2,17 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include <algorithm>
+#include <cmath>
+#include <vector>
+
 #include "test_utils.h"
 
 #include <intel_gpu/primitives/input_layout.hpp>
 #include <intel_gpu/primitives/data.hpp>
+#include <intel_gpu/primitives/eltwise.hpp>
+#include <intel_gpu/primitives/activation.hpp>
+#include <intel_gpu/primitives/reorder.hpp>
 #include <intel_gpu/primitives/swiglu.hpp>
 #include "ov_ops/glu.hpp"
 #include "swiglu_inst.h"
@@ -527,5 +534,148 @@ TEST_P(swiglu_2dtype_test, dynamic) {
         float tolerance = std::max(abs_floor, std::abs(ref_val) * rel_tol);
         ASSERT_LE(diff, tolerance) << "Mismatch at i=" << i
             << " gpu=" << gpu_val << " ref=" << ref_val << " diff=" << diff;
+    }
+}
+
+// Dynamic [?, 1, 16384] -> [?, 1, 8192] FP16 SwiGLU + fused [1, 1, 8192] AWQ eltwise::prod.
+// Salient channels use gate=300, up=300, scale=0.05 where Swish(300)*300 = 90000 > FP16 max (65504),
+// verifying that FP32 accumulation + FP32 fused_ops prevent FP16 overflow while executing vectorized VEC_SIZE=8.
+TEST(swiglu_gpu_test, swiglu_awq_fused_eltwise_dyn_fp16_no_overflow) {
+    auto& engine = get_test_engine();
+    constexpr int32_t glu_stride = 8192;
+    constexpr int32_t in_width = 2 * glu_stride;
+
+    auto input_layout_dyn = layout{ov::PartialShape{ov::Dimension::dynamic(), 1, in_width},
+                                   data_types::f16, format::bfyx};
+    auto scale_layout = layout{ov::PartialShape{1, 1, glu_stride}, data_types::f16, format::bfyx};
+    auto scale_mem = engine.allocate_memory(scale_layout);
+
+    std::vector<ov::float16> scale_vals(glu_stride);
+    for (int32_t c = 0; c < glu_stride; ++c) {
+        scale_vals[c] = (c % 17 == 0) ? ov::float16(0.05f) : ov::float16(0.125f + 0.01f * static_cast<float>(c % 7));
+    }
+    set_values(scale_mem, scale_vals);
+
+    topology topology;
+    topology.add(input_layout("input", input_layout_dyn));
+    topology.add(data("awq_scale", scale_mem));
+    topology.add(swiglu("swiglu", input_info("input"), -1, glu_stride,
+                        ov::op::internal::GLU::GluType::Swish, 0, tensor()));
+    topology.add(eltwise("awq_mul", {input_info("swiglu"), input_info("awq_scale")}, eltwise_mode::prod));
+    topology.add(reorder("out", input_info("awq_mul"), format::bfyx, data_types::f32));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+
+    network network(engine, topology, config);
+
+    // Verify eltwise::prod was fused into swiglu (no standalone awq_mul primitive executed).
+    auto swiglu_inst = network.get_primitive("swiglu");
+    ASSERT_NE(swiglu_inst, nullptr);
+    ASSERT_EQ(swiglu_inst->get_node().get_fused_primitives().size(), 1u);
+
+    for (int32_t seq_len : {1, 3}) {
+        auto input_mem = engine.allocate_memory({ov::PartialShape{seq_len, 1, in_width}, data_types::f16, format::bfyx});
+        std::vector<ov::float16> in_vals(static_cast<size_t>(seq_len) * in_width);
+        for (int32_t s = 0; s < seq_len; ++s) {
+            const size_t base = static_cast<size_t>(s) * in_width;
+            for (int32_t c = 0; c < glu_stride; ++c) {
+                if (c % 17 == 0) {
+                    // Salient channel: Swish(300) * 300 = 90000 > 65504 (overflows half if not kept in FP32)
+                    in_vals[base + c] = ov::float16(300.0f);
+                    in_vals[base + glu_stride + c] = ov::float16(300.0f);
+                } else {
+                    in_vals[base + c] = ov::float16(static_cast<float>((c % 13) - 6) * 0.5f + 0.1f * static_cast<float>(s));
+                    in_vals[base + glu_stride + c] = ov::float16(static_cast<float>((c % 11) - 5) * 0.75f - 0.2f * static_cast<float>(s));
+                }
+            }
+        }
+        set_values(input_mem, in_vals);
+
+        network.set_input_data("input", input_mem);
+        auto outputs = network.execute();
+        ASSERT_EQ(outputs.size(), 1u);
+        auto output = outputs.at("out").get_memory();
+        ASSERT_EQ(output->count(), static_cast<size_t>(seq_len * glu_stride));
+
+        cldnn::mem_lock<float, mem_lock_type::read> gpu_ptr(output, get_test_stream());
+        for (int32_t s = 0; s < seq_len; ++s) {
+            for (int32_t c = 0; c < glu_stride; ++c) {
+                const float gate = static_cast<float>(in_vals[static_cast<size_t>(s) * in_width + c]);
+                const float up = static_cast<float>(in_vals[static_cast<size_t>(s) * in_width + glu_stride + c]);
+                const float sc = static_cast<float>(scale_vals[c]);
+                const float swish_gate = gate / (1.0f + std::exp(-gate));
+                const float ref = static_cast<float>(ov::float16((swish_gate * up) * sc));
+                const float got = gpu_ptr[static_cast<size_t>(s) * glu_stride + c];
+                ASSERT_TRUE(std::isfinite(got)) << "Non-finite output at s=" << s << " c=" << c << ": " << got;
+                const float tol = std::max(0.05f, std::abs(ref) * 0.01f);
+                ASSERT_NEAR(got, ref, tol) << "Mismatch at s=" << s << " c=" << c;
+            }
+        }
+    }
+}
+
+// 4D dynamic [?, 2, ?, 64] -> [?, 2, ?, 32] FP16 SwiGLU + fused eltwise::prod + activation::clamp.
+TEST(swiglu_gpu_test, swiglu_4d_dyn_fused_eltwise_and_activation) {
+    auto& engine = get_test_engine();
+    constexpr int32_t glu_stride = 32;
+    constexpr int32_t in_width = 2 * glu_stride;
+
+    auto input_layout_dyn = layout{ov::PartialShape{ov::Dimension::dynamic(), 2, ov::Dimension::dynamic(), in_width},
+                                   data_types::f16, format::bfyx};
+    auto scale_layout = layout{ov::PartialShape{1, 1, 1, glu_stride}, data_types::f16, format::bfyx};
+    auto scale_mem = engine.allocate_memory(scale_layout);
+
+    std::vector<ov::float16> scale_vals(glu_stride);
+    for (int32_t c = 0; c < glu_stride; ++c) {
+        scale_vals[c] = ov::float16(0.25f + 0.02f * static_cast<float>(c));
+    }
+    set_values(scale_mem, scale_vals);
+
+    topology topology;
+    topology.add(input_layout("input", input_layout_dyn));
+    topology.add(data("scale", scale_mem));
+    topology.add(swiglu("swiglu", input_info("input"), -1, glu_stride,
+                        ov::op::internal::GLU::GluType::Swish, 0, tensor()));
+    topology.add(eltwise("mul", {input_info("swiglu"), input_info("scale")}, eltwise_mode::prod));
+    topology.add(activation("clamp", input_info("mul"), activation_func::clamp, {-10.0f, 50.0f}));
+    topology.add(reorder("out", input_info("clamp"), format::bfyx, data_types::f32));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+
+    network network(engine, topology, config);
+    auto swiglu_inst = network.get_primitive("swiglu");
+    ASSERT_NE(swiglu_inst, nullptr);
+    ASSERT_EQ(swiglu_inst->get_node().get_fused_primitives().size(), 2u);
+
+    const int32_t B = 2, F = 2, Y = 3;
+    auto input_mem = engine.allocate_memory({ov::PartialShape{B, F, Y, in_width}, data_types::f16, format::bfyx});
+    std::vector<ov::float16> in_vals(static_cast<size_t>(B * F * Y * in_width));
+    for (size_t i = 0; i < in_vals.size(); ++i) {
+        in_vals[i] = ov::float16(static_cast<float>(static_cast<int>(i % 19) - 9) * 1.25f);
+    }
+    set_values(input_mem, in_vals);
+
+    network.set_input_data("input", input_mem);
+    auto outputs = network.execute();
+    auto output = outputs.at("out").get_memory();
+    ASSERT_EQ(output->count(), static_cast<size_t>(B * F * Y * glu_stride));
+    cldnn::mem_lock<float, mem_lock_type::read> gpu_ptr(output, get_test_stream());
+
+    const size_t rows = static_cast<size_t>(B * F * Y);
+    for (size_t r = 0; r < rows; ++r) {
+        for (int32_t c = 0; c < glu_stride; ++c) {
+            const float gate = static_cast<float>(in_vals[r * in_width + c]);
+            const float up = static_cast<float>(in_vals[r * in_width + glu_stride + c]);
+            const float sc = static_cast<float>(scale_vals[c]);
+            const float swish_gate = gate / (1.0f + std::exp(-gate));
+            const float prod = static_cast<float>(ov::float16((swish_gate * up) * sc));
+            const float ref = std::min(50.0f, std::max(-10.0f, prod));
+            const float got = gpu_ptr[r * glu_stride + c];
+            ASSERT_NEAR(got, ref, 0.05f) << "Mismatch at row=" << r << " c=" << c;
+        }
     }
 }

@@ -3,8 +3,11 @@
 //
 
 #include "swiglu_kernel_ref.h"
-#include "kernel_selector_utils.h"
+
 #include <string>
+#include <vector>
+
+#include "kernel_selector_utils.h"
 
 namespace kernel_selector {
 ParamsKey SwiGLUKernelRef::GetSupportedKey() const {
@@ -29,5 +32,29 @@ ParamsKey SwiGLUKernelRef::GetSupportedKey() const {
 
 KernelsPriority SwiGLUKernelRef::GetKernelsPriority(const Params& /*params*/) const {
     return DONT_USE_IF_HAVE_SOMETHING_ELSE;
+}
+
+JitConstants SwiGLUKernelRef::GetJitConstants(const swiglu_params& params,
+                                              const CommonDispatchData& dispatchData) const {
+    JitConstants jit = SwiGLUKernelBase::GetJitConstants(params, dispatchData);
+
+    if (!params.fused_ops.empty()) {
+        std::vector<std::string> idx_order;
+        if (params.outputs[0].GetDims().size() == 5) {
+            idx_order = {"b", "f", "z", "y", "x"};
+        } else {
+            idx_order = {"b", "f", "y", "x"};
+        }
+        FusedOpsConfiguration conf("",
+                                   idx_order,
+                                   "res",
+                                   GetAccumulatorType(params),
+                                   1,
+                                   LoadType::LT_UNALIGNED,
+                                   BoundaryCheck::ENABLED);
+        jit.Merge(MakeSwigluFusedOpsJitConstants(params, {conf}));
+    }
+
+    return jit;
 }
 }  // namespace kernel_selector

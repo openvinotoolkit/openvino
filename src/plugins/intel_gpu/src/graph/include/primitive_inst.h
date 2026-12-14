@@ -32,11 +32,21 @@
 // TODO: add generic interface for weights_reorder_params and get rid of this dependency
 #include "impls/ocl/kernel_selector_helper.h"
 
+#include <cstring>
 #include <memory>
 #include <vector>
 #include <string>
 
 namespace cldnn {
+
+static constexpr size_t kShapeInfoStagingSlots = 32;
+
+inline bool should_stage_shape_info_to_device(const engine& eng, const stream& strm) {
+    return eng.get_device_info().dev_type == device_type::discrete_gpu &&
+           eng.supports_allocation(allocation_type::usm_device) &&
+           eng.supports_allocation(allocation_type::usm_host) &&
+           strm.get_queue_type() == QueueTypes::in_order;
+}
 
 // checks if any user in a list is a cpu primitive
 bool is_any_user_cpu(const std::list<const program_node*>& users);
@@ -312,7 +322,7 @@ public:
     }
 
     memory::ptr shape_info_memory_ptr() const { return _shape_info_memory; }
-    void set_shape_info_memory(memory::ptr addr);
+    void set_shape_info_memory(memory::ptr addr, memory::ptr staging_addr = nullptr);
 
     void add_dep_events(const std::vector<event::ptr>& events);
     void add_dep_event(event::ptr ev);
@@ -474,6 +484,10 @@ protected:
 
     // Buffer to store actual shapes of dynamic tensor which is automatically asigned as 1st argument to shape agnostic kernels
     memory::ptr _shape_info_memory = nullptr;
+    memory::ptr _shape_info_staging_memory = nullptr;
+    size_t _shape_info_staging_slot = 0;
+    std::vector<int32_t> _shape_info_scratch;
+    std::vector<int32_t> _last_shape_info;
 
     bool _has_valid_input = true;  // by default all primitives has valid inputs, exception is input_layout (see input_layout_inst)
     bool _has_mutable_input = false;
@@ -501,6 +515,43 @@ protected:
                                               bool runtime_alloc = false);
     memory::ptr allocate_internal_buffer(const layout& layout, size_t idx, bool reset = true, bool lockable = false, bool shareable = true);
     void allocate_shape_info_memory();
+
+    template <typename FillFn>
+    void write_shape_info_with(FillFn&& fill_fn) {
+        if (!_shape_info_memory) {
+            allocate_shape_info_memory();
+        }
+
+        if (_shape_info_staging_memory != nullptr) {
+            const size_t total_elems = _shape_info_memory->count();
+            if (total_elems == 0) {
+                return;
+            }
+            _shape_info_scratch.assign(total_elems, 0);
+            fill_fn(_shape_info_scratch.data());
+            if (_last_shape_info == _shape_info_scratch) {
+                return;
+            }
+            _last_shape_info = _shape_info_scratch;
+
+            auto& stream = get_network().get_stream();
+            if (auto recorder = stream.get_recorder()) {
+                recorder->stop_recording();
+            }
+
+            const size_t slot = (_shape_info_staging_slot++) % kShapeInfoStagingSlots;
+            const size_t byte_size = total_elems * sizeof(int32_t);
+            const size_t slot_byte_offset = slot * byte_size;
+            auto* staging_base = reinterpret_cast<char*>(_shape_info_staging_memory->buffer_ptr());
+            OPENVINO_ASSERT(staging_base != nullptr, "[GPU] Invalid staging buffer pointer for shape_info");
+            std::memcpy(staging_base + slot_byte_offset, _shape_info_scratch.data(), byte_size);
+            _shape_info_memory->copy_from(stream, *_shape_info_staging_memory, slot_byte_offset, 0, byte_size, false);
+        } else {
+            mem_lock<int32_t> lock(_shape_info_memory, get_network().get_stream());
+            fill_fn(lock.data());
+        }
+    }
+
     static std::vector<primitive_inst*> build_exec_deps(
         std::vector<std::pair<primitive_inst*, int32_t>> const& mem_deps);
     int32_t get_index_in_deps(memory::cptr arg) const;

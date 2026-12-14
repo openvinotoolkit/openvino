@@ -4,8 +4,11 @@
 
 #pragma once
 
-#include "kernel_base_opencl.h"
+#include <string>
+#include <utility>
 #include <vector>
+
+#include "kernel_base_opencl.h"
 
 namespace kernel_selector {
 
@@ -49,7 +52,8 @@ struct strided_slice_params : public base_params {
 
 class StridedSliceKernelRef : public KernelBaseOpenCL {
 public:
-    StridedSliceKernelRef() : KernelBaseOpenCL("strided_slice_ref") {}
+    explicit StridedSliceKernelRef(std::string kernel_name = "strided_slice_ref")
+        : KernelBaseOpenCL(std::move(kernel_name)) {}
     ~StridedSliceKernelRef() override = default;
     virtual JitConstants GetJitConstants(const strided_slice_params& params) const;
     virtual CommonDispatchData SetDefault(const strided_slice_params& params) const;
