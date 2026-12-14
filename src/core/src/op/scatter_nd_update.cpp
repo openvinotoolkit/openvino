@@ -7,7 +7,9 @@
 #include "bound_evaluate.hpp"
 #include "element_visitor.hpp"
 #include "itt.hpp"
+#include "openvino/core/validation_util.hpp"
 #include "openvino/reference/scatter_nd_update.hpp"
+#include "scatter_nd_base_shape_inference.hpp"
 
 namespace ov {
 namespace op {
@@ -72,6 +74,7 @@ bool evaluate(const op::util::ScatterNDBase* node,
     OPENVINO_ASSERT(inputs.size() == 3);
     OPENVINO_ASSERT(outputs.size() == 1);
 
+    const auto output_shapes = shape_infer(node, ov::util::get_tensors_partial_shapes(inputs));
     const auto& data = inputs[0];
     const auto& indices = inputs[1];
     const auto& updates = inputs[2];
@@ -79,7 +82,7 @@ bool evaluate(const op::util::ScatterNDBase* node,
     const auto& data_shape = data.get_shape();
     const auto& indices_shape = indices.get_shape();
     const auto& updates_shape = updates.get_shape();
-    output.set_shape(data_shape);
+    output.set_shape(output_shapes[0].to_shape());
     using namespace ov::element;
     return IF_TYPE_OF_CONVERT_TENSORS(scatter_evaluate,
                                       node,
