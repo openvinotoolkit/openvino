@@ -119,18 +119,9 @@ private:
                      std::vector<IODescriptor>& outputs) const;
 
     /**
-     * @brief Adds the descriptor of an argument queried through "pfnGetArgumentProperties3" (graph ext before 1.20).
+     * @brief Adds the descriptor of an argument queried through "pfnGetArgumentProperties3" (graph ext before 1.22).
      */
     void getMetadataFromProperties3(ze_graph_handle_t graphHandle,
-                                    uint32_t indexUsedByDriver,
-                                    std::vector<IODescriptor>& inputs,
-                                    std::vector<IODescriptor>& outputs) const;
-
-    /**
-     * @brief Adds the descriptor of an argument queried through "pfnGetArgumentProperties4" (graph ext 1.20 and 1.21),
-     * where the IR shape is queried through "pfnGraphGetArgumentMetadata".
-     */
-    void getMetadataFromProperties4(ze_graph_handle_t graphHandle,
                                     uint32_t indexUsedByDriver,
                                     std::vector<IODescriptor>& inputs,
                                     std::vector<IODescriptor>& outputs) const;
@@ -139,10 +130,10 @@ private:
      * @brief Adds the descriptor of an argument queried through "pfnGetArgumentProperties4" (graph ext 1.22+), where
      * the rank and the IR shape are reported through "ze_graph_argument_shape_t".
      */
-    void getMetadataFromProperties4AndShape(ze_graph_handle_t graphHandle,
-                                            uint32_t indexUsedByDriver,
-                                            std::vector<IODescriptor>& inputs,
-                                            std::vector<IODescriptor>& outputs) const;
+    void getMetadataFromProperties4(ze_graph_handle_t graphHandle,
+                                    uint32_t indexUsedByDriver,
+                                    std::vector<IODescriptor>& inputs,
+                                    std::vector<IODescriptor>& outputs) const;
 
     /**
      * @brief Queries the IR metadata of a graph argument.
@@ -178,26 +169,15 @@ IODescriptor createIODescriptorFromLevelZero(uint32_t indexUsedByDriver,
                                              const std::optional<ze_graph_argument_metadata_t>& metadata);
 
 /**
- * @brief Same as the first overload, but for graph ext 1.20+ where the names are not part of the properties structure.
+ * @brief Same as the first overload, but for graph ext 1.22+ where the names are not part of the properties structure
+ * and the rank and the IR shape are reported through "ze_graph_argument_shape_t".
  *
- * @param arg The Level Zero structure from which the precision, the shape and the strides support are extracted.
+ * @param arg The Level Zero structure from which the precision and the dimensions are extracted.
+ * @param shape The structure chained to "arg". "dims_count" is the rank; the IR shape is used only if the IR flag is
+ * set. The strides support is read from the structure chained to it.
  * @param name The name of the argument, as returned for "ZE_GRAPH_ARGUMENT_NAME".
  * @param debugFriendlyName The name returned for "ZE_GRAPH_ARGUMENT_DEBUG_FRIENDLY_NAME".
  * @param associatedTensorNames The names returned for "ZE_GRAPH_ARGUMENT_ASSOCIATED_TENSOR_NAMES", already split.
- * @param metadata The IR metadata of the argument, from which the rank is taken. Unlike in the first overload "arg"
- * does not report it. For an argument added by the compiler it is absent and the rank is the one of the dimensions,
- * exact only if the driver pads the unused ones with zeros.
- */
-IODescriptor createIODescriptorFromLevelZero(uint32_t indexUsedByDriver,
-                                             const ze_graph_argument_properties_4_t& arg,
-                                             std::string name,
-                                             std::string debugFriendlyName,
-                                             std::unordered_set<std::string> associatedTensorNames,
-                                             const std::optional<ze_graph_argument_metadata_t>& metadata);
-
-/**
- * @brief Same as the previous overload, using the explicit rank and IR shape reported by graph ext 1.22. The strides
- * support is read from the structure chained to "shape" instead of the one chained to "arg".
  */
 IODescriptor createIODescriptorFromLevelZero(uint32_t indexUsedByDriver,
                                              const ze_graph_argument_properties_4_t& arg,

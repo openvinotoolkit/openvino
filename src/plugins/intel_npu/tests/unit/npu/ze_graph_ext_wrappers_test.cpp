@@ -254,38 +254,8 @@ std::vector<uint64_t> makeIrShape4(const ze_graph_argument_properties_4_t& arg, 
     return std::vector<uint64_t>(std::begin(arg.dims), std::begin(arg.dims) + rank);
 }
 
-ze_graph_argument_metadata_t makeMetadata4(const std::vector<uint64_t>& irShape) {
-    ze_graph_argument_metadata_t metadata = {};
-    metadata.stype = ZE_STRUCTURE_TYPE_GRAPH_ARGUMENT_METADATA;
-    metadata.shape_size = static_cast<uint32_t>(irShape.size());
-    std::copy(irShape.begin(), irShape.end(), std::begin(metadata.shape));
-    return metadata;
-}
-
-intel_npu::IODescriptor createDescriptor4(const ze_graph_argument_properties_4_t& arg,
-                                          const std::optional<std::vector<uint64_t>>& irShape) {
-    std::optional<ze_graph_argument_metadata_t> metadata;
-    if (irShape.has_value()) {
-        metadata = makeMetadata4(*irShape);
-    }
-
-    return intel_npu::createIODescriptorFromLevelZero(kArgumentIndex,
-                                                      arg,
-                                                      "input",
-                                                      "input_node",
-                                                      {},
-                                                      metadata);
-}
-
-intel_npu::IODescriptor createDescriptor4WithGraphShape(const ze_graph_argument_properties_4_t& arg,
-                                                        const ze_graph_argument_shape_t& graphShape) {
-    return intel_npu::createIODescriptorFromLevelZero(kArgumentIndex, arg, graphShape, "input", "input_node", {});
-}
-
-intel_npu::IODescriptor createDescriptor4WithGraphShape(const ze_graph_argument_properties_4_t& arg,
-                                                        uint32_t reportedRank,
-                                                        const std::optional<std::vector<uint64_t>>& irShape =
-                                                            std::nullopt) {
+ze_graph_argument_shape_t makeGraphShape(uint32_t reportedRank,
+                                         const std::optional<std::vector<uint64_t>>& irShape = std::nullopt) {
     ze_graph_argument_shape_t graphShape = {};
     graphShape.stype = ZE_STRUCTURE_TYPE_GRAPH_ARGUMENT_SHAPE;
     graphShape.dims_count = reportedRank;
@@ -295,7 +265,18 @@ intel_npu::IODescriptor createDescriptor4WithGraphShape(const ze_graph_argument_
         std::copy(irShape->begin(), irShape->end(), std::begin(graphShape.shape));
     }
 
-    return createDescriptor4WithGraphShape(arg, graphShape);
+    return graphShape;
+}
+
+intel_npu::IODescriptor createDescriptor4(const ze_graph_argument_properties_4_t& arg,
+                                          const ze_graph_argument_shape_t& graphShape) {
+    return intel_npu::createIODescriptorFromLevelZero(kArgumentIndex, arg, graphShape, "input", "input_node", {});
+}
+
+intel_npu::IODescriptor createDescriptor4(const ze_graph_argument_properties_4_t& arg,
+                                          uint32_t reportedRank,
+                                          const std::optional<std::vector<uint64_t>>& irShape = std::nullopt) {
+    return createDescriptor4(arg, makeGraphShape(reportedRank, irShape));
 }
 
 }  // namespace
@@ -303,7 +284,7 @@ intel_npu::IODescriptor createDescriptor4WithGraphShape(const ze_graph_argument_
 TEST(ZeGraphExtWrappersTest, Properties4ReportsFullAbiRank) {
     const auto arg = makeArgument4(kMaxRank);
 
-    const auto descriptor = createDescriptor4(arg, makeIrShape4(arg, kMaxRank));
+    const auto descriptor = createDescriptor4(arg, kMaxRank, makeIrShape4(arg, kMaxRank));
 
     EXPECT_EQ(descriptor.shapeFromCompiler, ov::PartialShape({1, 2, 3, 4, 5, 6, 7, 8}));
     EXPECT_EQ(descriptor.indexUsedByDriver, kArgumentIndex);
@@ -313,13 +294,9 @@ TEST(ZeGraphExtWrappersTest, Properties4ReadsPrecisionAndNames) {
     auto arg = makeArgument4(2);
     arg.precision = ZE_GRAPH_ARGUMENT_PRECISION_INT8;
 
-    const auto descriptor = intel_npu::createIODescriptorFromLevelZero(kArgumentIndex,
-                                                                       arg,
-                                                                       "input",
-                                                                       "input_node",
-                                                                       {"a", "b"},
-                                                                       std::optional<ze_graph_argument_metadata_t>{
-                                                                           makeMetadata4(makeIrShape4(arg, 2))});
+    const auto graphShape = makeGraphShape(2, makeIrShape4(arg, 2));
+    const auto descriptor =
+        intel_npu::createIODescriptorFromLevelZero(kArgumentIndex, arg, graphShape, "input", "input_node", {"a", "b"});
 
     EXPECT_EQ(descriptor.precision, ov::element::i8);
     EXPECT_EQ(descriptor.nameFromCompiler, "input");
@@ -330,7 +307,7 @@ TEST(ZeGraphExtWrappersTest, Properties4ReadsPrecisionAndNames) {
 TEST(ZeGraphExtWrappersTest, Properties4TakesRankFromIrShape) {
     const auto arg = makeArgument4(2);
 
-    const auto descriptor = createDescriptor4(arg, makeIrShape4(arg, 2));
+    const auto descriptor = createDescriptor4(arg, 2, makeIrShape4(arg, 2));
 
     EXPECT_EQ(descriptor.shapeFromCompiler, ov::PartialShape({1, 2}));
     ASSERT_TRUE(descriptor.shapeFromIRModel.has_value());
@@ -342,8 +319,8 @@ TEST(ZeGraphExtWrappersTest, Properties4KeepsDimensionsOfOneInsideIrShapeRank) {
     std::fill_n(std::begin(arg.dims), 3, 1);
     const auto scalar = makeArgument4(0);
 
-    EXPECT_EQ(createDescriptor4(arg, makeIrShape4(arg, 3)).shapeFromCompiler, ov::PartialShape({1, 1, 1}));
-    EXPECT_EQ(createDescriptor4(scalar, makeIrShape4(scalar, 0)).shapeFromCompiler, ov::PartialShape{});
+    EXPECT_EQ(createDescriptor4(arg, 3, makeIrShape4(arg, 3)).shapeFromCompiler, ov::PartialShape({1, 1, 1}));
+    EXPECT_EQ(createDescriptor4(scalar, 0, makeIrShape4(scalar, 0)).shapeFromCompiler, ov::PartialShape{});
 }
 
 TEST(ZeGraphExtWrappersTest, Properties4KeepsTrailingUnboundedDimensionOfIrShape) {
@@ -353,37 +330,11 @@ TEST(ZeGraphExtWrappersTest, Properties4KeepsTrailingUnboundedDimensionOfIrShape
     auto irShape = makeIrShape4(arg, 2);
     irShape[1] = std::numeric_limits<uint64_t>::max();
 
-    const auto descriptor = createDescriptor4(arg, irShape);
+    const auto descriptor = createDescriptor4(arg, 2, irShape);
 
     EXPECT_EQ(descriptor.shapeFromCompiler, ov::PartialShape({1, 0}));
     ASSERT_TRUE(descriptor.shapeFromIRModel.has_value());
     EXPECT_EQ(*descriptor.shapeFromIRModel, ov::PartialShape({1, ov::Dimension::dynamic()}));
-}
-
-TEST(ZeGraphExtWrappersTest, Properties4RejectsIrShapeRankBelowDimensionsReported) {
-    const auto arg = makeArgument4(3);
-    auto irShape = makeIrShape4(arg, 2);
-    irShape[1] = std::numeric_limits<uint64_t>::max();
-
-    OV_EXPECT_THROW_HAS_SUBSTRING(createDescriptor4(arg, irShape),
-                                  ov::Exception,
-                                  "metadata shape_size 2 is below the rank 3 implied by the dimensions");
-}
-
-TEST(ZeGraphExtWrappersTest, Properties4RejectsIrShapeRankAboveAbiLimit) {
-    const auto arg = makeArgument4(kMaxRank);
-    auto metadata = makeMetadata4(makeIrShape4(arg, kMaxRank));
-    metadata.shape_size = kMaxRank + 1;
-
-    OV_EXPECT_THROW_HAS_SUBSTRING(
-        intel_npu::createIODescriptorFromLevelZero(kArgumentIndex,
-                                                   arg,
-                                                   "input",
-                                                   "input_node",
-                                                   {},
-                                                   metadata),
-        ov::Exception,
-        "metadata shape_size " + std::to_string(kMaxRank + 1) + " exceeds ABI limit " + std::to_string(kMaxRank));
 }
 
 TEST(ZeGraphExtWrappersTest, Properties4AcceptsIrShapeWithFullAbiRank) {
@@ -391,7 +342,7 @@ TEST(ZeGraphExtWrappersTest, Properties4AcceptsIrShapeWithFullAbiRank) {
     auto irShape = makeIrShape4(arg, kMaxRank);
     irShape[kMaxRank - 1] = std::numeric_limits<uint64_t>::max();
 
-    const auto descriptor = createDescriptor4(arg, irShape);
+    const auto descriptor = createDescriptor4(arg, kMaxRank, irShape);
 
     ASSERT_TRUE(descriptor.shapeFromIRModel.has_value());
     EXPECT_EQ(*descriptor.shapeFromIRModel, ov::PartialShape({1, 2, 3, 4, 5, 6, 7, ov::Dimension(1, 8)}));
@@ -403,54 +354,36 @@ TEST(ZeGraphExtWrappersTest, Properties4ReportsDynamicStridesSupportOnlyUpToTheS
 
     // "userStrides" has room for ZE_MAX_GRAPH_ARGUMENT_DIMENSIONS_SIZE entries, whatever the driver reports
     for (const uint32_t rank : std::initializer_list<uint32_t>{ZE_MAX_GRAPH_ARGUMENT_DIMENSIONS_SIZE, kMaxRank}) {
-        auto arg = makeArgument4(rank);
-        arg.pNext = &supportsStrides;
-        const auto irShape = makeIrShape4(arg, rank);
+        const auto arg = makeArgument4(rank);
+        auto graphShape = makeGraphShape(rank);
+        graphShape.pNext = &supportsStrides;
         const bool fitsUserStrides = rank <= ZE_MAX_GRAPH_ARGUMENT_DIMENSIONS_SIZE;
 
         supportsStrides.supportsDynamicStrides = true;
-        EXPECT_EQ(createDescriptor4(arg, irShape).supportsStridedLayout, fitsUserStrides) << "rank " << rank;
+        EXPECT_EQ(createDescriptor4(arg, graphShape).supportsStridedLayout, fitsUserStrides) << "rank " << rank;
 
         supportsStrides.supportsDynamicStrides = false;
-        EXPECT_FALSE(createDescriptor4(arg, irShape).supportsStridedLayout) << "rank " << rank;
+        EXPECT_FALSE(createDescriptor4(arg, graphShape).supportsStridedLayout) << "rank " << rank;
     }
 }
 
 TEST(ZeGraphExtWrappersTest, Properties4DoesNotReportDynamicStridesSupportForOtherStructures) {
     ze_graph_input_hash_t other = {};
     other.stype = ZE_STRUCTURE_TYPE_GRAPH_INPUT_HASH;
-    auto arg = makeArgument4(2);
+    const auto arg = makeArgument4(2);
+    auto graphShape = makeGraphShape(2);
 
-    EXPECT_FALSE(createDescriptor4(arg, std::nullopt).supportsStridedLayout);
+    EXPECT_FALSE(createDescriptor4(arg, graphShape).supportsStridedLayout);
 
-    arg.pNext = &other;
-    EXPECT_FALSE(createDescriptor4(arg, std::nullopt).supportsStridedLayout);
-}
-
-namespace {
-
-// An argument added by the compiler: no IR shape, so the rank comes from the dimensions
-ov::Shape shapeOfArgumentWithoutIrShape(const std::vector<uint32_t>& shape) {
-    auto arg = makeArgument4(0);
-    std::copy(shape.begin(), shape.end(), std::begin(arg.dims));
-
-    return createDescriptor4(arg, std::nullopt).shapeFromCompiler.to_shape();
-}
-
-}  // namespace
-
-TEST(ZeGraphExtWrappersTest, Properties4WithoutIrShapeKeepsTrailingOnes) {
-    const std::vector<std::vector<uint32_t>> shapes = {{2, 3, 2, 3, 2, 1}, {2, 3, 1}, {2, 3, 2, 3, 2, 3, 2}, {1}, {}};
-    for (const auto& shape : shapes) {
-        EXPECT_EQ(shapeOfArgumentWithoutIrShape(shape), ov::Shape(shape.begin(), shape.end()));
-    }
+    graphShape.pNext = &other;
+    EXPECT_FALSE(createDescriptor4(arg, graphShape).supportsStridedLayout);
 }
 
 TEST(ZeGraphExtWrappersTest, Properties4UsesReportedRankForCompilerAddedArguments) {
     auto arg = makeArgument4(6);
     arg.dims[5] = 1;
 
-    const auto descriptor = createDescriptor4WithGraphShape(arg, 6);
+    const auto descriptor = createDescriptor4(arg, 6);
 
     EXPECT_EQ(descriptor.shapeFromCompiler, ov::PartialShape({1, 2, 3, 4, 5, 1}));
     EXPECT_FALSE(descriptor.shapeFromIRModel.has_value());
@@ -459,7 +392,7 @@ TEST(ZeGraphExtWrappersTest, Properties4UsesReportedRankForCompilerAddedArgument
 TEST(ZeGraphExtWrappersTest, Properties4ReportedRankKeepsTrailingZeroDimension) {
     auto arg = makeArgument4(2);
 
-    const auto descriptor = createDescriptor4WithGraphShape(arg, 3);
+    const auto descriptor = createDescriptor4(arg, 3);
 
     EXPECT_EQ(descriptor.shapeFromCompiler, ov::PartialShape({1, 2, 0}));
 }
@@ -467,7 +400,7 @@ TEST(ZeGraphExtWrappersTest, Properties4ReportedRankKeepsTrailingZeroDimension) 
 TEST(ZeGraphExtWrappersTest, Properties4AcceptsScalarIrShape) {
     const auto arg = makeArgument4(0);
 
-    const auto descriptor = createDescriptor4WithGraphShape(arg, 0, std::vector<uint64_t>{});
+    const auto descriptor = createDescriptor4(arg, 0, std::vector<uint64_t>{});
 
     EXPECT_EQ(descriptor.shapeFromCompiler, ov::PartialShape{});
     ASSERT_TRUE(descriptor.shapeFromIRModel.has_value());
@@ -477,34 +410,16 @@ TEST(ZeGraphExtWrappersTest, Properties4AcceptsScalarIrShape) {
 TEST(ZeGraphExtWrappersTest, Properties4AcceptsCompilerAddedScalarWithoutIrShape) {
     const auto arg = makeArgument4(0);
 
-    const auto descriptor = createDescriptor4WithGraphShape(arg, 0);
+    const auto descriptor = createDescriptor4(arg, 0);
 
     EXPECT_EQ(descriptor.shapeFromCompiler, ov::PartialShape{});
     EXPECT_FALSE(descriptor.shapeFromIRModel.has_value());
 }
 
-TEST(ZeGraphExtWrappersTest, Properties4GraphShapeFlagPreservesScalarIrShape) {
-    const auto arg = makeArgument4(0);
-    ze_graph_argument_shape_t graphShape = {};
-    graphShape.stype = ZE_STRUCTURE_TYPE_GRAPH_ARGUMENT_SHAPE;
-    graphShape.flags = ZE_GRAPH_ARGUMENT_SHAPE_FLAG_IR_SHAPE;
-    graphShape.dims_count = 0;
-    graphShape.shape_size = 0;
-
-    const auto descriptor = createDescriptor4WithGraphShape(arg, graphShape);
-
-    EXPECT_EQ(descriptor.shapeFromCompiler, ov::PartialShape{});
-    ASSERT_TRUE(descriptor.shapeFromIRModel.has_value());
-    EXPECT_EQ(*descriptor.shapeFromIRModel, ov::PartialShape{});
-}
-
 TEST(ZeGraphExtWrappersTest, Properties4GraphShapeWithoutIrFlagDoesNotCreateIrShape) {
     const auto arg = makeArgument4(6);
-    ze_graph_argument_shape_t graphShape = {};
-    graphShape.stype = ZE_STRUCTURE_TYPE_GRAPH_ARGUMENT_SHAPE;
-    graphShape.dims_count = 6;
 
-    const auto descriptor = createDescriptor4WithGraphShape(arg, graphShape);
+    const auto descriptor = createDescriptor4(arg, 6);
 
     EXPECT_EQ(descriptor.shapeFromCompiler, ov::PartialShape({1, 2, 3, 4, 5, 6}));
     EXPECT_FALSE(descriptor.shapeFromIRModel.has_value());
@@ -514,7 +429,7 @@ TEST(ZeGraphExtWrappersTest, Properties4RejectsReportedRankAboveAbiLimit) {
     const auto arg = makeArgument4(kMaxRank);
 
     OV_EXPECT_THROW_HAS_SUBSTRING(
-    createDescriptor4WithGraphShape(arg, kMaxRank + 1),
+        createDescriptor4(arg, kMaxRank + 1),
         ov::Exception,
         "dims_count " + std::to_string(kMaxRank + 1) + " exceeds ABI limit " + std::to_string(kMaxRank));
 }
@@ -522,7 +437,7 @@ TEST(ZeGraphExtWrappersTest, Properties4RejectsReportedRankAboveAbiLimit) {
 TEST(ZeGraphExtWrappersTest, Properties4RejectsIrShapeRankDifferentFromReportedRank) {
     const auto arg = makeArgument4(3);
 
-    OV_EXPECT_THROW_HAS_SUBSTRING(createDescriptor4WithGraphShape(arg, 2, makeIrShape4(arg, 3)),
+    OV_EXPECT_THROW_HAS_SUBSTRING(createDescriptor4(arg, 2, makeIrShape4(arg, 3)),
                                   ov::Exception,
                                   "metadata shape_size 3 does not match the rank 2");
 }
@@ -532,7 +447,7 @@ TEST(ZeGraphExtWrappersTest, Properties4UsesReportedIrShape) {
     auto irShape = makeIrShape4(arg, 2);
     irShape[1] = std::numeric_limits<uint64_t>::max();
 
-    const auto descriptor = createDescriptor4WithGraphShape(arg, 2, irShape);
+    const auto descriptor = createDescriptor4(arg, 2, irShape);
 
     EXPECT_EQ(descriptor.shapeFromCompiler, ov::PartialShape({1, 2}));
     ASSERT_TRUE(descriptor.shapeFromIRModel.has_value());
@@ -541,36 +456,13 @@ TEST(ZeGraphExtWrappersTest, Properties4UsesReportedIrShape) {
 
 TEST(ZeGraphExtWrappersTest, Properties4RejectsReportedIrShapeRankAboveAbiLimit) {
     const auto arg = makeArgument4(kMaxRank);
-    ze_graph_argument_shape_t graphShape = {};
-    graphShape.stype = ZE_STRUCTURE_TYPE_GRAPH_ARGUMENT_SHAPE;
-    graphShape.flags = ZE_GRAPH_ARGUMENT_SHAPE_FLAG_IR_SHAPE;
-    graphShape.dims_count = kMaxRank;
+    auto graphShape = makeGraphShape(kMaxRank, std::vector<uint64_t>{});
     graphShape.shape_size = kMaxRank + 1;
 
     OV_EXPECT_THROW_HAS_SUBSTRING(
-        createDescriptor4WithGraphShape(arg, graphShape),
+        createDescriptor4(arg, graphShape),
         ov::Exception,
         "metadata shape_size " + std::to_string(kMaxRank + 1) + " exceeds ABI limit " + std::to_string(kMaxRank));
-}
-
-TEST(ZeGraphExtWrappersTest, Properties4GraphShapeReadsDynamicStridesSupportChainedToTheShape) {
-    ze_graph_argument_property_strides_t supportsStrides = {};
-    supportsStrides.stype = ZE_STRUCTURE_TYPE_GRAPH_ARGUMENT_PROPERTY_STRIDES;
-    supportsStrides.supportsDynamicStrides = true;
-    ze_graph_argument_shape_t graphShape = {};
-    graphShape.stype = ZE_STRUCTURE_TYPE_GRAPH_ARGUMENT_SHAPE;
-    graphShape.pNext = &supportsStrides;
-
-    graphShape.dims_count = 2;
-    EXPECT_TRUE(createDescriptor4WithGraphShape(makeArgument4(2), graphShape).supportsStridedLayout);
-
-    // "userStrides" has room for ZE_MAX_GRAPH_ARGUMENT_DIMENSIONS_SIZE entries only
-    graphShape.dims_count = kMaxRank;
-    EXPECT_FALSE(createDescriptor4WithGraphShape(makeArgument4(kMaxRank), graphShape).supportsStridedLayout);
-
-    supportsStrides.supportsDynamicStrides = false;
-    graphShape.dims_count = 2;
-    EXPECT_FALSE(createDescriptor4WithGraphShape(makeArgument4(2), graphShape).supportsStridedLayout);
 }
 
 TEST(ZeGraphExtWrappersTest, ParseTensorNamesSplitsOnCommas) {

@@ -226,10 +226,10 @@ TEST_P(ZeroGraphTest, GetNetworkMeta) {
 
 using ZeroGraphMetadataTests = ZeroGraphTest;
 
-// Stateful compiler-added arguments exercise rank and shape metadata across properties_4 versions.
-TEST_P(ZeroGraphMetadataTests, GetNetworkMetaOfGraphExt1_20PlusMatchesGraphExt1_19) {
-    if (isGraphExtLowerThan(1, 20)) {
-        GTEST_SKIP() << "Test skipped because the graph ext version in use is lower than 1.20";
+// Stateful compiler-added arguments exercise the rank and shape reported by graph ext 1.22 against the 1.19 reference.
+TEST_P(ZeroGraphMetadataTests, GetNetworkMetaOfGraphExt1_22MatchesGraphExt1_19) {
+    if (isGraphExtLowerThan(1, 22)) {
+        GTEST_SKIP() << "Test skipped because the graph ext version in use is lower than 1.22";
     }
     model = createModelWithStates(ov::element::f32, ov::Shape{1, 3, 24, 24});
     serializeIR();
@@ -791,14 +791,12 @@ INSTANTIATE_TEST_SUITE_P(smoke_BehaviorTest,
                                             ::testing::Values(ZE_GRAPH_EXT_VERSION_CURRENT)),
                          ZeroGraphTest::getTestCaseName);
 
-// Graph ext 1.19 is the reference for the properties_4 versions.
+// Graph ext 1.19 is the reference, so only 1.22 is tested
 INSTANTIATE_TEST_SUITE_P(smoke_BehaviorTest,
                          ZeroGraphMetadataTests,
                          ::testing::Combine(::testing::Values(ov::test::utils::DEVICE_NPU),
                                             ::testing::ValuesIn(emptyConfigsTests),
-                                            ::testing::Values(ZE_GRAPH_EXT_VERSION_1_20,
-                                                              ZE_GRAPH_EXT_VERSION_1_21,
-                                                              ZE_GRAPH_EXT_VERSION_1_22)),
+                                            ::testing::Values(ZE_GRAPH_EXT_VERSION_1_22)),
                          ZeroGraphTest::getTestCaseName);
 
 }  // namespace

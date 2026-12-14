@@ -70,15 +70,6 @@ bool readSupportsDynamicStrides(const void* pNext) {
     return static_cast<const ze_graph_argument_property_strides_t*>(pNext)->supportsDynamicStrides;
 }
 
-// The unused dimensions are zeros in the header and so is an unbounded dynamic dimension.
-size_t rankFromDims(const uint32_t* dims, size_t count) {
-    while (count > 0 && dims[count - 1] == 0) {
-        --count;
-    }
-
-    return count;
-}
-
 void addDescriptor(const ze_graph_argument_type_t type,
                    IODescriptor&& descriptor,
                    std::vector<IODescriptor>& inputs,
@@ -261,38 +252,6 @@ IODescriptor createIODescriptorFromLevelZero(const uint32_t indexUsedByDriver,
                                              const ze_graph_argument_properties_3_t& arg,
                                              const std::optional<ze_graph_argument_metadata_t>& metadata) {
     return createIODescriptor(indexUsedByDriver, describeProperties3(indexUsedByDriver, arg), getIrShapeView(metadata));
-}
-
-IODescriptor createIODescriptorFromLevelZero(const uint32_t indexUsedByDriver,
-                                             const ze_graph_argument_properties_4_t& arg,
-                                             std::string name,
-                                             std::string debugFriendlyName,
-                                             std::unordered_set<std::string> associatedTensorNames,
-                                             const std::optional<ze_graph_argument_metadata_t>& metadata) {
-    size_t rank = rankFromDims(arg.dims, std::size(arg.dims));
-    if (metadata.has_value()) {
-        if (metadata->shape_size < rank) {
-            OPENVINO_THROW("Invalid Level Zero graph argument metadata for argument index ",
-                           indexUsedByDriver,
-                           ": metadata shape_size ",
-                           metadata->shape_size,
-                           " is below the rank ",
-                           rank,
-                           " implied by the dimensions");
-        }
-        // A larger shape_size is rejected as exceeding the ABI limit
-        rank = std::min<size_t>(metadata->shape_size, std::size(arg.dims));
-    }
-
-    return createIODescriptor(indexUsedByDriver,
-                              {.name = std::move(name),
-                               .debugFriendlyName = std::move(debugFriendlyName),
-                               .associatedTensorNames = std::move(associatedTensorNames),
-                               .precision = zeroUtils::toOVElementType(arg.precision),
-                               .shapeFromCompiler = ov::Shape(std::begin(arg.dims), std::begin(arg.dims) + rank),
-                               .isInput = arg.type == ZE_GRAPH_ARGUMENT_TYPE_INPUT,
-                               .supportsDynamicStrides = readSupportsDynamicStrides(arg.pNext)},
-                              getIrShapeView(metadata));
 }
 
 IODescriptor createIODescriptorFromLevelZero(const uint32_t indexUsedByDriver,
@@ -794,12 +753,11 @@ void ZeGraphExtWrappers::getMetadata(ze_graph_handle_t graphHandle,
                                      uint32_t indexUsedByDriver,
                                      std::vector<IODescriptor>& inputs,
                                      std::vector<IODescriptor>& outputs) const {
-    if (_graphExtVersion < ZE_MAKE_VERSION(1, 20)) {
+    // The rank of the arguments added by the compiler is only reported through ze_graph_argument_shape_t
+    if (_graphExtVersion < ZE_MAKE_VERSION(1, 22)) {
         getMetadataFromProperties3(graphHandle, indexUsedByDriver, inputs, outputs);
-    } else if (_graphExtVersion < ZE_MAKE_VERSION(1, 22)) {
-        getMetadataFromProperties4(graphHandle, indexUsedByDriver, inputs, outputs);
     } else {
-        getMetadataFromProperties4AndShape(graphHandle, indexUsedByDriver, inputs, outputs);
+        getMetadataFromProperties4(graphHandle, indexUsedByDriver, inputs, outputs);
     }
 }
 
@@ -807,51 +765,6 @@ void ZeGraphExtWrappers::getMetadataFromProperties4(ze_graph_handle_t graphHandl
                                                     uint32_t indexUsedByDriver,
                                                     std::vector<IODescriptor>& inputs,
                                                     std::vector<IODescriptor>& outputs) const {
-    auto& graphDdiTable = _zeroInitStruct->getGraphDdiTable();
-    std::string name = getArgumentName(graphDdiTable, graphHandle, indexUsedByDriver, ZE_GRAPH_ARGUMENT_NAME, "name");
-    const auto metadata = getArgumentMetadata(graphHandle, indexUsedByDriver, name);
-
-    ze_graph_argument_property_strides_t supportsStrides = {};
-    supportsStrides.stype = ZE_STRUCTURE_TYPE_GRAPH_ARGUMENT_PROPERTY_STRIDES;
-    ze_graph_argument_properties_4_t arg = {};
-    arg.stype = ZE_STRUCTURE_TYPE_GRAPH_ARGUMENT_PROPERTIES_4;
-    // The header documents only ze_graph_argument_shape_t for this pNext; the strides structure is chained as in 1.19
-    arg.pNext = &supportsStrides;
-
-    _logger.debug("getMetadataFromProperties4 - perform pfnGetArgumentProperties4");
-    auto result = graphDdiTable.pfnGetArgumentProperties4(graphHandle, indexUsedByDriver, &arg);
-    THROW_ON_FAIL_FOR_LEVELZERO_EXT("pfnGetArgumentProperties4", result, graphDdiTable);
-
-    std::string debugFriendlyName = getArgumentName(graphDdiTable,
-                                                    graphHandle,
-                                                    indexUsedByDriver,
-                                                    ZE_GRAPH_ARGUMENT_DEBUG_FRIENDLY_NAME,
-                                                    "debug_friendly_name");
-    // The tensor names of the arguments added by the compiler are not used
-    std::unordered_set<std::string> associatedTensorNames;
-    if (metadata.has_value()) {
-        const auto names = queryArgumentNames(graphDdiTable,
-                                              graphHandle,
-                                              indexUsedByDriver,
-                                              ZE_GRAPH_ARGUMENT_ASSOCIATED_TENSOR_NAMES);
-        associatedTensorNames = parseTensorNames({names.data(), names.size()});
-    }
-
-    addDescriptor(arg.type,
-                  createIODescriptorFromLevelZero(indexUsedByDriver,
-                                                  arg,
-                                                  std::move(name),
-                                                  std::move(debugFriendlyName),
-                                                  std::move(associatedTensorNames),
-                                                  metadata),
-                  inputs,
-                  outputs);
-}
-
-void ZeGraphExtWrappers::getMetadataFromProperties4AndShape(ze_graph_handle_t graphHandle,
-                                                            uint32_t indexUsedByDriver,
-                                                            std::vector<IODescriptor>& inputs,
-                                                            std::vector<IODescriptor>& outputs) const {
     auto& graphDdiTable = _zeroInitStruct->getGraphDdiTable();
     std::string name = getArgumentName(graphDdiTable, graphHandle, indexUsedByDriver, ZE_GRAPH_ARGUMENT_NAME, "name");
 
@@ -864,7 +777,7 @@ void ZeGraphExtWrappers::getMetadataFromProperties4AndShape(ze_graph_handle_t gr
     arg.stype = ZE_STRUCTURE_TYPE_GRAPH_ARGUMENT_PROPERTIES_4;
     arg.pNext = &graphShape;
 
-    _logger.debug("getMetadataFromProperties4AndShape - perform pfnGetArgumentProperties4");
+    _logger.debug("getMetadataFromProperties4 - perform pfnGetArgumentProperties4");
     auto result = graphDdiTable.pfnGetArgumentProperties4(graphHandle, indexUsedByDriver, &arg);
     THROW_ON_FAIL_FOR_LEVELZERO_EXT("pfnGetArgumentProperties4", result, graphDdiTable);
 
