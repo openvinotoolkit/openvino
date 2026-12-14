@@ -410,13 +410,14 @@ struct EngineInfo {
     uint32_t maxThreadsPerExecutionUnit = 0;
     uint32_t maxThreadsPerDevice = 0;
     size_t maxWorkGroupSize = 0;
-    // Per-dimension work-group limits in OpenCL dimension order; 0 means unknown (see GetMaxWorkItemSize).
+    // Per-dimension work-group limits in OpenCL dimension order, as cldnn::device_info::get_max_work_item_size() gives
+    // them: already combined with maxWorkGroupSize. 0 only in an EngineInfo filled by hand (see GetMaxWorkItemSize).
     std::array<size_t, 3> maxWorkItemSizes = {0, 0, 0};
-    // Largest local size allowed along dimension dim: the device's per-dimension limit capped by
-    // maxWorkGroupSize, or maxWorkGroupSize alone when the per-dimension limit is unknown. Never below 1.
+    // Largest local size allowed along dimension dim. maxWorkItemSizes holds the final values for a device; an
+    // EngineInfo filled by hand may set only maxWorkGroupSize, so a 0 falls back to it. Never below 1.
     size_t GetMaxWorkItemSize(size_t dim) const {
         const size_t limit = dim < maxWorkItemSizes.size() ? maxWorkItemSizes[dim] : 0;
-        return std::max<size_t>(1, limit == 0 ? maxWorkGroupSize : std::min(limit, maxWorkGroupSize));
+        return limit != 0 ? limit : std::max<size_t>(1, maxWorkGroupSize);
     }
     // Whether kernels using sub-group built-ins can run; the same rule as cldnn::device_info::supports_sub_groups().
     bool SupportsSubGroups() const {

@@ -5,7 +5,6 @@
 
 #include <string_view>
 
-#include "common_utils/dispatch_utils.hpp"
 #include "common_utils/jitter.hpp"
 #include "intel_gpu/graph/kernel_impl_params.hpp"
 #include "intel_gpu/primitives/group_normalization.hpp"
@@ -127,9 +126,9 @@ protected:
             const auto& info = params.get_program().get_engine().get_device_info();
             auto max_wgs = info.max_work_group_size;
             // Each dimension also has its own limit (CUDA allows at most 64 along z), capped by max_wgs.
-            const size_t max_x = ov::intel_gpu::get_max_work_item_size(info, 0);
-            const size_t max_y = ov::intel_gpu::get_max_work_item_size(info, 1);
-            const size_t max_z = ov::intel_gpu::get_max_work_item_size(info, 2);
+            const size_t max_x = info.get_max_work_item_size(0);
+            const size_t max_y = info.get_max_work_item_size(1);
+            const size_t max_z = info.get_max_work_item_size(2);
 
             if ((x * y * z) > max_wgs || x > max_x || y > max_y || z > max_z) {
                 if (z > max_z) {

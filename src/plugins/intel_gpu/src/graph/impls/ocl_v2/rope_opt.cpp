@@ -235,7 +235,7 @@ protected:
                     size_t max_workgroup_size = static_cast<size_t>(info.max_work_group_size);
                     // Each dimension also has to stay within its own limit (CUDA allows at most 64 along z).
                     auto max_lws_for = [&](size_t dim) {
-                        return std::min(max_workgroup_size, ov::intel_gpu::get_max_work_item_size(info, dim));
+                        return std::min(max_workgroup_size, static_cast<size_t>(info.get_max_work_item_size(dim)));
                     };
 
                     wgs.local = {1, 1, 1};

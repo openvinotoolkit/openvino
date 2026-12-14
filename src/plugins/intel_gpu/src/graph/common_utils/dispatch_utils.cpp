@@ -14,13 +14,6 @@ namespace ov::intel_gpu {
 
 using cldnn::format;
 
-size_t get_max_work_item_size(const cldnn::device_info& info, size_t dim) {
-    const uint64_t limit = dim < info.max_work_item_sizes.size() && info.max_work_item_sizes[dim] != 0
-                               ? std::min(info.max_work_item_sizes[dim], info.max_work_group_size)
-                               : info.max_work_group_size;
-    return std::max<size_t>(1, static_cast<size_t>(limit));
-}
-
 void check_work_group_limits(const std::string& kernel_id, const std::vector<size_t>& lws, const cldnn::device_info& info) {
     // Nothing to check against for a device that reports no work-group limit or for an empty local size, which leaves
     // the work-group size to the runtime. A local size holding a 0 is not one the runtime chooses: no backend reads it
@@ -39,7 +32,7 @@ void check_work_group_limits(const std::string& kernel_id, const std::vector<siz
     // Each extent is checked before the product is formed, so the product of the at most three of them cannot overflow.
     size_t total = 1;
     for (size_t dim = 0; dim < lws.size(); ++dim) {
-        const size_t max_in_dim = get_max_work_item_size(info, dim);
+        const size_t max_in_dim = info.get_max_work_item_size(dim);
         OPENVINO_ASSERT(lws[dim] <= max_in_dim,
                         "[GPU] Kernel '", kernel_id, "' has the local size ", lws_to_string(), ", whose dimension ", dim,
                         " exceeds the device limit of ", max_in_dim, " work-items");
@@ -255,7 +248,7 @@ std::vector<size_t> get_optimal_lws(const std::vector<size_t>& gws,
             lws_idx++;
         }
         // The lookup tables end with 1, so a value within the per-dimension limit is always found.
-        while (lws_values[lws_idx] > get_max_work_item_size(info, priority_order[i])) {
+        while (lws_values[lws_idx] > info.get_max_work_item_size(priority_order[i])) {
             lws_idx++;
         }
         if (i == 0) {
@@ -293,7 +286,7 @@ std::vector<size_t> get_optimal_lws(const std::vector<size_t>& gws,
             while (rest_lws < lws_values[lws_idx]) {
                 lws_idx++;
             }
-            while (lws_values[lws_idx] > get_max_work_item_size(info, priority_order[i])) {
+            while (lws_values[lws_idx] > info.get_max_work_item_size(priority_order[i])) {
                 lws_idx++;
             }
             while ((gws[priority_order[i]] % lws_values[lws_idx]) != 0U) {
