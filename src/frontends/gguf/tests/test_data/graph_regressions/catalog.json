@@ -2244,6 +2244,38 @@
       }
     },
     {
+      "id": "gemma4--gemma-4-26b-a4b-it-q4_0--cc16f081",
+      "architecture": "gemma4",
+      "input_modes": ["ids", "embeds"],
+      "models": [
+        "ggml-org/gemma-4-26B-A4B-it-GGUF/gemma-4-26B-A4B-it-Q4_0.gguf"
+      ],
+      "recipe": "recipes/gemma4--gemma-4-26b-a4b-it-q4_0--cc16f081.json",
+      "reference": "references/gemma4--gemma-4-26b-a4b-it-q4_0--cc16f081.json",
+      "source": {
+        "repository": "ggml-org/gemma-4-26B-A4B-it-GGUF",
+        "revision": "1ca99aae748b4b01f609fa51eb23682ee5f00b85",
+        "filename": "gemma-4-26B-A4B-it-Q4_0.gguf",
+        "header_sha256": "cc16f0813b5a599e1c8214d692e2b2cdfec54f1e2b709eb37d65750b5573d2d4"
+      }
+    },
+    {
+      "id": "gemma4--gemma-4-26b-a4b-it-ud-q4_k_m--9754c6ba",
+      "architecture": "gemma4",
+      "input_modes": ["ids", "embeds"],
+      "models": [
+        "unsloth/gemma-4-26B-A4B-it-GGUF/gemma-4-26B-A4B-it-UD-Q4_K_M.gguf"
+      ],
+      "recipe": "recipes/gemma4--gemma-4-26b-a4b-it-ud-q4_k_m--9754c6ba.json",
+      "reference": "references/gemma4--gemma-4-26b-a4b-it-ud-q4_k_m--9754c6ba.json",
+      "source": {
+        "repository": "unsloth/gemma-4-26B-A4B-it-GGUF",
+        "revision": "c099eb48e663fd284577b04978a94ffccb261841",
+        "filename": "gemma-4-26B-A4B-it-UD-Q4_K_M.gguf",
+        "header_sha256": "9754c6ba4f8fb7006145ccaea22d9540d3666aa741d56240c004676323f2c759"
+      }
+    },
+    {
       "id": "lfm2.audio_vocoder--lfm2.5-audio-1.5b-q4_0",
       "native_only": "Standalone depthformer/vocoder has no GenAI decoder or mmproj adaptation.",
       "architecture": "lfm2.audio_vocoder",

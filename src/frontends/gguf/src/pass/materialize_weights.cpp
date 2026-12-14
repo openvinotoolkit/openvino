@@ -73,6 +73,17 @@ std::optional<std::vector<int64_t>> constant_values(const std::shared_ptr<ov::No
     return value->cast_vector<int64_t>();
 }
 
+// Only for row selections within each expert: a whole expert tensor keeps its default materialization.
+std::optional<WeightPlan> expert_rows_plan(const std::shared_ptr<ov::Node>& node) {
+    const auto leaf = ov::as_type_ptr<GGUFConstant>(node);
+    if (!leaf)
+        return std::nullopt;
+    const auto& shape = leaf->source().shape;
+    if (!leaf->source().native || shape.size() != 3 || ov::shape_size(shape) == 0)
+        return std::nullopt;
+    return WeightPlan{shape, {{leaf, 0, shape[0] * shape[1]}}, {}};
+}
+
 const std::optional<WeightPlan>& plan_weight(const std::shared_ptr<ov::Node>& node, Plans& plans) {
     if (const auto found = plans.find(node.get()); found != plans.end())
         return found->second;
@@ -98,7 +109,9 @@ const std::optional<WeightPlan>& plan_weight(const std::shared_ptr<ov::Node>& no
             }
         }
     } else if (ov::is_type<ov::op::util::GatherBase>(node) || ov::is_type<ov::op::v8::Slice>(node)) {
-        const auto& input = plan_weight(node->get_input_node_shared_ptr(0), plans);
+        const auto& planned = plan_weight(node->get_input_node_shared_ptr(0), plans);
+        const auto expert_rows = planned ? std::nullopt : expert_rows_plan(node->get_input_node_shared_ptr(0));
+        const auto& input = planned ? planned : expert_rows;
         std::vector<int64_t> selection;
         int64_t axis = -1;
         bool valid = false;
@@ -141,7 +154,14 @@ const std::optional<WeightPlan>& plan_weight(const std::shared_ptr<ov::Node>& no
                 }
             }
         }
-        if (valid && !selection.empty()) {
+        if (valid && !selection.empty() && expert_rows && axis == 1) {
+            WeightPlan plan{input->shape, {}, {}};
+            for (size_t expert = 0; expert < input->shape[0]; ++expert)
+                for (const auto index : selection)
+                    plan.append({input->runs.front().leaf, expert * input->shape[1] + static_cast<size_t>(index), 1});
+            plan.shape[1] = selection.size();
+            result = std::move(plan);
+        } else if (valid && !selection.empty() && input->shape.size() <= 2) {
             if (axis == 0) {
                 std::vector<size_t> ends;
                 for (const auto& run : input->runs)
@@ -190,10 +210,17 @@ std::array<ov::Tensor*, 3> components(WeightTensors& tensors) {
     return {&tensors.weight, &tensors.scales, &tensors.zero_point};
 }
 
+size_t row_count(const ov::Shape& shape) {
+    return shape.size() > 2 ? ov::shape_size(shape) / shape.back() : shape[0];
+}
+
 GgufWeight source_rows(const GgufWeight& source, size_t first, size_t count) {
     auto result = source;
-    const size_t row_bytes = source.data.get_byte_size() / source.shape[0];
-    result.shape[0] = count;
+    const size_t row_bytes = source.data.get_byte_size() / row_count(source.shape);
+    if (source.shape.size() > 2)
+        result.shape = {count, source.shape.back()};
+    else
+        result.shape[0] = count;
     auto* pointer = const_cast<uint8_t*>(static_cast<const uint8_t*>(source.data.data())) + first * row_bytes;
     const auto data_shape =
         source.data.get_element_type() == ov::element::u8 ? ov::Shape{count * row_bytes} : result.shape;
@@ -216,7 +243,9 @@ std::shared_ptr<ov::Node> materialize_plan(const WeightPlan& plan) {
             if (!*outputs[i])
                 continue;
             auto shape = outputs[i]->get_shape();
-            const auto row_bytes = outputs[i]->get_byte_size() / shape[0];
+            const auto row_bytes = outputs[i]->get_byte_size() / row_count(shape);
+            if (shape.size() > 2)
+                shape = {row_count(shape), shape.back()};
             shape[0] = end - begin;
             *destinations[i] = ov::Tensor(outputs[i]->get_element_type(),
                                           shape,
