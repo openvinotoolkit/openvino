@@ -470,10 +470,46 @@ TEST_F(WeightShareExtensionTest, get_buffer_by_mmap_oob_throws) {
     OV_EXPECT_THROW(weight_sharing::get_buffer(ctx, mmap, const_id), ov::Exception, testing::_);
 }
 
+TEST_F(WeightShareExtensionTest, get_buffer_by_ids_for_raw_mapped_memory_constant) {
+    const auto w_path = test_dir / "weights.bin";
+    create_test_weights_file(w_path, 16);
+    const auto mapped = ov::load_mmap_object(w_path);
+    const auto constant = std::make_shared<Constant>(element::f32, Shape{16}, mapped);
+    wsh::Context ctx;
+
+    ASSERT_TRUE(wsh::set_weight_source(ctx, *constant));
+    ASSERT_TRUE(wsh::set_constant(ctx, *constant));
+
+    const auto buffer = wsh::get_buffer(ctx,
+                                        wsh::Extension::get_constant_source_id(*constant),
+                                        wsh::Extension::get_constant_id(*constant));
+    ASSERT_TRUE(buffer);
+    EXPECT_EQ(buffer->data(), mapped->data());
+    EXPECT_EQ(buffer->size(), constant->get_byte_size());
+    EXPECT_EQ(buffer->get_id(), mapped->get_id());
+}
+
+TEST_F(WeightShareExtensionTest, get_buffer_by_raw_mapped_memory_source_and_constant_offset) {
+    const auto w_path = test_dir / "weights.bin";
+    create_test_weights_file(w_path, 16);
+    const auto mapped = ov::load_mmap_object(w_path);
+    constexpr size_t offset = 16, size = 32;
+    wsh::Context ctx;
+    ctx.m_weight_registry[*mapped->get_id()][offset] = {offset, size, element::f32};
+
+    const auto buffer = wsh::get_buffer(ctx, mapped, offset);
+
+    ASSERT_TRUE(buffer);
+    EXPECT_EQ(buffer->data(), mapped->data() + offset);
+    EXPECT_EQ(buffer->size(), size);
+    EXPECT_EQ(buffer->get_id(), mapped->get_id());
+    EXPECT_EQ(buffer->get_properties().offset, offset);
+}
+
 namespace {
 class PlainMutableBuffer : public ov::util::IMutableBuffer {
 public:
-    explicit PlainMutableBuffer(size_t size) : m_data(size) {}
+    explicit PlainMutableBuffer(size_t size, std::optional<uint64_t> id = std::nullopt) : m_data(size), m_id(id) {}
 
     const std::byte* data() const noexcept override {
         return m_data.data();
@@ -487,6 +523,9 @@ public:
     const ov::util::MemoryProperties& get_properties() const noexcept override {
         return m_properties;
     }
+    std::optional<uint64_t> get_id() const noexcept override {
+        return m_id;
+    }
 
     MOCK_METHOD(void, hint_evict, (size_t offset, size_t size), (noexcept, override));
     MOCK_METHOD(ov::util::PrefetchToken, hint_prefetch, (size_t offset, size_t size), (noexcept, override));
@@ -494,6 +533,7 @@ public:
 private:
     std::vector<std::byte> m_data;
     ov::util::MemoryProperties m_properties;
+    std::optional<uint64_t> m_id;
 };
 }  // namespace
 
@@ -531,6 +571,60 @@ TEST_F(WeightShareExtensionPlainBufferTest, memory_hints_are_not_forwarded_to_bu
 
     wsh::Extension::hint_evict(*m_constant);
     EXPECT_FALSE(wsh::Extension::hint_prefetch(*m_constant).valid());
+}
+
+class WeightShareExtensionIdentifiedBufferTest : public testing::Test {
+protected:
+    static constexpr uint64_t m_source_id = 42;
+    static constexpr size_t m_size = 16;
+    std::shared_ptr<PlainMutableBuffer> m_buffer =
+        std::make_shared<PlainMutableBuffer>(m_size * sizeof(float), m_source_id);
+};
+
+TEST_F(WeightShareExtensionIdentifiedBufferTest, constant_is_registered_by_buffer_id) {
+    const auto constant = Constant(element::f32, Shape{m_size}, m_buffer);
+    wsh::WeightRegistry registry;
+
+    EXPECT_EQ(wsh::Extension::get_constant_source_id(constant), m_source_id);
+    EXPECT_EQ(wsh::Extension::get_constant_source_buffer(constant), nullptr);
+    EXPECT_TRUE(wsh::Extension::set_constant_in_weight_registry(registry, constant));
+    EXPECT_EQ(registry.count(m_source_id), 1);
+}
+
+TEST_F(WeightShareExtensionIdentifiedBufferTest, get_buffer_by_source_buffer_and_constant_offset) {
+    constexpr size_t offset = 8, size = 16;
+    wsh::Context ctx;
+    ctx.m_weight_registry[m_source_id][offset] = {offset, size, element::f32};
+
+    const auto buffer = wsh::get_buffer(ctx, m_buffer, offset);
+
+    ASSERT_TRUE(buffer);
+    EXPECT_EQ(buffer->data(), m_buffer->data() + offset);
+    EXPECT_EQ(buffer->size(), size);
+    EXPECT_EQ(buffer->get_id(), m_source_id);
+    EXPECT_EQ(buffer->get_properties().offset, offset);
+}
+
+TEST_F(WeightShareExtensionIdentifiedBufferTest, get_buffer_by_ids_from_context_source) {
+    constexpr size_t offset = 8, size = 16;
+    wsh::Context ctx;
+    ctx.m_weight_registry[m_source_id][offset] = {offset, size, element::f32};
+
+    ASSERT_TRUE(wsh::set_weight_source(ctx, m_buffer));
+    EXPECT_EQ(wsh::get_source_buffer(ctx, m_source_id), m_buffer);
+
+    const auto buffer = wsh::get_buffer(ctx, m_source_id, offset);
+    ASSERT_TRUE(buffer);
+    EXPECT_EQ(buffer->data(), m_buffer->data() + offset);
+}
+
+TEST_F(WeightShareExtensionIdentifiedBufferTest, memory_hints_are_forwarded_to_buffer) {
+    auto constant = Constant(element::f32, Shape{m_size}, m_buffer);
+    EXPECT_CALL(*m_buffer, hint_evict(0, std::dynamic_extent)).Times(1);
+    EXPECT_CALL(*m_buffer, hint_prefetch(0, std::dynamic_extent)).Times(1);
+
+    wsh::Extension::hint_evict(constant);
+    wsh::Extension::hint_prefetch(constant);
 }
 
 }  // namespace ov::test
