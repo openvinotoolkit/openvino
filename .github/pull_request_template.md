@@ -14,7 +14,7 @@ Leave non-applicable or incomplete items unchecked and explain the applicable in
 - [ ] Implementation and relevant validation are finalized.
 - [ ] I used AI to generate code or prepare this PR and followed the [AI Usage Policy](https://github.com/openvinotoolkit/openvino/blob/master/AI_USAGE_POLICY.md).
 - [ ] I used relevant [OpenVINO skills](https://github.com/openvinotoolkit/openvino/blob/master/.claude/skills) for code generation.
-- [ ] Before opening this PR, I ran an AI-assisted review using the [OpenVINO code review skill](https://github.com/openvinotoolkit/openvino/blob/master/.claude/skills/code-review/SKILL.md).
+- [ ] Before making this PR, I ran an AI-assisted review using the [OpenVINO code review skill](https://github.com/openvinotoolkit/openvino/blob/master/.claude/skills/code-review/SKILL.md).
 - [ ] I addressed the relevant AI review findings and explained the remaining concerns in "Exceptions and Remaining Validation".
 - [ ] I ran affected unit and functional tests locally on at least one available platform and recorded the commands, configuration, and results in "Details".
 
