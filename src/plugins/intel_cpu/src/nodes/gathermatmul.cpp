@@ -136,7 +136,7 @@ bool GatherMatmul::isSupportedCompressedOperation([[maybe_unused]] const std::sh
         const size_t numGroups = shape_size(ov::Shape(scalesShape.begin() + 2, scalesShape.end()));
         const bool isChannelWise = numGroups == 1;
         // Same geometry the KleidiAI group kernels assert on (group size multiple of 32).
-        const bool hasValidGroupGeometry = IC % group_size == 0 && OC != 1 && group_size % 32 == 0;
+        const bool hasValidGroupGeometry = group_size != 0 && IC % group_size == 0 && OC != 1 && group_size % 32 == 0;
         // The executor treats scales as [N, numGroups] contiguous groups along K, so the groups must cover K exactly.
         const bool isGroupWise = !isChannelWise && numGroups * group_size == IC && hasValidGroupGeometry;
         if (!isChannelWise && !isGroupWise) {
