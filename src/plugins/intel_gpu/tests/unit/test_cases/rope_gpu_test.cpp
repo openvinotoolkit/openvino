@@ -719,3 +719,211 @@ TEST(rope_gpu_fused_rms, head128) {
 TEST(rope_gpu_fused_rms, head128_dynamic) {
     run_rope_fused_rms(ov::PartialShape{1, 16, 7, 128}, 128, true);
 }
+
+static void run_rope_fused_rms_no_gamma(const ov::PartialShape& input_shape,
+                                        size_t head_size,
+                                        size_t rotary_ndims,
+                                        data_types table_type) {
+    auto& engine = get_test_engine();
+    const size_t batch = static_cast<size_t>(input_shape[0].get_length());
+    const size_t head_count = static_cast<size_t>(input_shape[1].get_length());
+    const size_t sequence = static_cast<size_t>(input_shape[2].get_length());
+    constexpr float epsilon = 1e-6f;
+    const ov::PartialShape table_shape{1, 1, static_cast<int64_t>(sequence), static_cast<int64_t>(rotary_ndims)};
+
+    auto input = engine.allocate_memory({input_shape, data_types::f16, format::bfyx});
+    auto cos = engine.allocate_memory({table_shape, table_type, format::bfyx});
+    auto sin = engine.allocate_memory({table_shape, table_type, format::bfyx});
+    auto normalized = engine.allocate_memory({input_shape, data_types::f16, format::bfyx});
+    auto reference = engine.allocate_memory({input_shape, data_types::f16, format::bfyx});
+    tests::set_random_values<ov::float16>(input, true, 10, 4);
+    if (table_type == data_types::f32) {
+        tests::set_random_values<float>(cos, true, 10, 1);
+        tests::set_random_values<float>(sin, true, 10, 1);
+    } else {
+        tests::set_random_values<ov::float16>(cos, true, 10, 1);
+        tests::set_random_values<ov::float16>(sin, true, 10, 1);
+    }
+
+    {
+        cldnn::mem_lock<ov::float16> input_lock(input, get_test_stream());
+        cldnn::mem_lock<ov::float16> normalized_lock(normalized, get_test_stream());
+        for (size_t row = 0; row < batch * head_count * sequence; ++row) {
+            float sum_squares = 0.0f;
+            for (size_t idx = 0; idx < head_size; ++idx) {
+                const float value = static_cast<float>(input_lock[row * head_size + idx]);
+                sum_squares += value * value;
+            }
+            const float scale = 1.0f / std::sqrt(sum_squares / static_cast<float>(head_size) + epsilon);
+            for (size_t idx = 0; idx < head_size; ++idx) {
+                normalized_lock[row * head_size + idx] = ov::float16(
+                    static_cast<float>(input_lock[row * head_size + idx]) * scale);
+            }
+        }
+    }
+    rope_ref(normalized, cos, sin, reference, batch, head_count, sequence, head_size, rotary_ndims, false);
+
+    ov::op::internal::RoPE::Config config;
+    config.head_cnt = head_count;
+    config.head_size = head_size;
+    config.rotary_ndims = rotary_ndims;
+
+    topology topo(input_layout("input", input->get_layout()),
+                  input_layout("cos", cos->get_layout()),
+                  input_layout("sin", sin->get_layout()),
+                  rope("rope", {input_info("input"), input_info("cos"), input_info("sin")}, config, 0, true, epsilon, false));
+    ExecutionConfig execution_config = get_test_default_config(engine);
+    network net(engine, topo, execution_config);
+    net.set_input_data("input", input);
+    net.set_input_data("cos", cos);
+    net.set_input_data("sin", sin);
+    auto output = net.execute().at("rope").get_memory();
+
+    cldnn::mem_lock<ov::float16> output_lock(output, get_test_stream());
+    cldnn::mem_lock<ov::float16> reference_lock(reference, get_test_stream());
+    ASSERT_EQ(output_lock.size(), reference_lock.size());
+    for (size_t idx = 0; idx < reference_lock.size(); ++idx) {
+        const float expected = static_cast<float>(reference_lock[idx]);
+        ASSERT_LE(std::abs(static_cast<float>(output_lock[idx]) - expected), std::max(0.03f, std::abs(expected) * 0.05f))
+            << "idx=" << idx;
+    }
+}
+
+TEST(rope_gpu_fused_rms, non_affine_partial_and_fp32_tables) {
+    run_rope_fused_rms_no_gamma(ov::PartialShape{1, 4, 3, 256}, 256, 64, data_types::f16);
+    run_rope_fused_rms_no_gamma(ov::PartialShape{1, 2, 5, 128}, 128, 128, data_types::f32);
+}
+
+static void run_partial_rope(data_types dt,
+                             const ov::PartialShape& in_shape,
+                             size_t head_cnt,
+                             size_t head_size,
+                             size_t rotary_ndims,
+                             bool input_trans0213,
+                             bool dynamic,
+                             bool infer_head_size_from_layout = false) {
+    auto& engine = get_test_engine();
+    const size_t batch = in_shape[0].get_length();
+    const size_t seq = input_trans0213 ? in_shape[1].get_length() : in_shape[2].get_length();
+    const ov::PartialShape cos_shape{1, 1, static_cast<int64_t>(seq), static_cast<int64_t>(rotary_ndims)};
+    const ov::PartialShape out_shape = input_trans0213
+        ? ov::PartialShape{static_cast<int64_t>(batch), static_cast<int64_t>(head_cnt),
+                           static_cast<int64_t>(seq), static_cast<int64_t>(head_size)}
+        : in_shape;
+
+    auto input = engine.allocate_memory({in_shape, dt, format::bfyx});
+    auto cos = engine.allocate_memory({cos_shape, dt, format::bfyx});
+    auto sin = engine.allocate_memory({cos_shape, dt, format::bfyx});
+    auto output_ref = engine.allocate_memory({out_shape, dt, format::bfyx});
+
+    if (dt == data_types::bf16) {
+        tests::set_random_values<ov::bfloat16>(input, true, 7, 4);
+        tests::set_random_values<ov::bfloat16>(cos, true, 7, 1);
+        tests::set_random_values<ov::bfloat16>(sin, true, 7, 1);
+    } else if (dt == data_types::f16) {
+        tests::set_random_values<ov::float16>(input, true, 10, 4);
+        tests::set_random_values<ov::float16>(cos, true, 10, 1);
+        tests::set_random_values<ov::float16>(sin, true, 10, 1);
+    } else {
+        tests::set_random_values<float>(input, true, 10, 4);
+        tests::set_random_values<float>(cos, true, 10, 1);
+        tests::set_random_values<float>(sin, true, 10, 1);
+    }
+
+    rope_ref(input, cos, sin, output_ref, batch, head_cnt, seq, head_size, rotary_ndims, input_trans0213);
+
+    ov::op::internal::RoPE::Config config;
+    config.head_cnt = head_cnt;
+    config.head_size = infer_head_size_from_layout ? 0 : head_size;
+    config.rotary_ndims = rotary_ndims;
+    config.input_trans0213 = input_trans0213;
+
+    const auto in_lay = dynamic
+        ? layout{ov::PartialShape{ov::Dimension::dynamic(),
+                                  ov::Dimension::dynamic(),
+                                  ov::Dimension::dynamic(),
+                                  infer_head_size_from_layout ? ov::Dimension(static_cast<int64_t>(head_size))
+                                                              : ov::Dimension::dynamic()},
+                 dt,
+                 format::bfyx}
+        : input->get_layout();
+    const auto cos_lay = dynamic
+        ? layout{ov::PartialShape{1, 1, ov::Dimension::dynamic(), static_cast<int64_t>(rotary_ndims)}, dt, format::bfyx}
+        : cos->get_layout();
+
+    topology topology(input_layout("input", in_lay),
+                      input_layout("cos", cos_lay),
+                      input_layout("sin", cos_lay),
+                      rope("rope", {input_info("input"), input_info("cos"), input_info("sin")}, config));
+
+    ExecutionConfig cfg = get_test_default_config(engine);
+    if (dynamic) {
+        cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    }
+    network network(engine, topology, cfg);
+    network.set_input_data("input", input);
+    network.set_input_data("cos", cos);
+    network.set_input_data("sin", sin);
+    auto outputs = network.execute();
+
+    auto output = outputs.at("rope").get_memory();
+    ASSERT_EQ(output->get_layout().get_shape(), out_shape.get_shape());
+
+    auto compare = [&](auto&& read_gpu) {
+        cldnn::mem_lock<ov::bfloat16> ref_bf16(output_ref, get_test_stream());
+        cldnn::mem_lock<ov::float16> ref_f16(output_ref, get_test_stream());
+        cldnn::mem_lock<float> ref_f32(output_ref, get_test_stream());
+        float abs_floor = dt == data_types::f32 ? 1e-5f : 0.02f;
+        float rel_tol = dt == data_types::bf16 ? 0.02f : (dt == data_types::f16 ? 0.04f : 1e-5f);
+        for (size_t i = 0; i < output_ref->count(); ++i) {
+            float gpu_val = read_gpu(i);
+            float ref_val = dt == data_types::bf16 ? static_cast<float>(ref_bf16[i])
+                                                   : (dt == data_types::f16 ? static_cast<float>(ref_f16[i]) : ref_f32[i]);
+            float diff = std::abs(gpu_val - ref_val);
+            float tolerance = std::max(abs_floor, std::abs(ref_val) * rel_tol);
+            ASSERT_LE(diff, tolerance) << "Mismatch at i=" << i << " gpu=" << gpu_val << " ref=" << ref_val;
+        }
+    };
+
+    if (dt == data_types::bf16) {
+        cldnn::mem_lock<ov::bfloat16> out_ptr(output, get_test_stream());
+        compare([&](size_t i) {
+            return static_cast<float>(out_ptr[i]);
+        });
+    } else if (dt == data_types::f16) {
+        cldnn::mem_lock<ov::float16> out_ptr(output, get_test_stream());
+        compare([&](size_t i) {
+            return static_cast<float>(out_ptr[i]);
+        });
+    } else {
+        cldnn::mem_lock<float> out_ptr(output, get_test_stream());
+        compare([&](size_t i) {
+            return out_ptr[i];
+        });
+    }
+}
+
+// Partial RotateHalf RoPE (Phi-4 config: rotary_ndims=96, head_size=128, VEC_SIZE=16, tail=32 < half_rotary=48)
+TEST_P(rope_gpu_test, rope_partial_phi4_dynamic) {
+    run_partial_rope(GetParam(), ov::PartialShape{1, 24, 17, 128}, 24, 128, 96, false, true, false);
+    run_partial_rope(GetParam(), ov::PartialShape{1, 24, 1, 128}, 24, 128, 96, false, true, true);
+}
+
+TEST_P(rope_gpu_test, rope_partial_phi4_transpose_dynamic) {
+    run_partial_rope(GetParam(), ov::PartialShape{1, 17, 24, 128}, 24, 128, 96, true, true, false);
+}
+
+// Partial RotateHalf RoPE (Qwen3.6 config: rotary_ndims=64, head_size=256, VEC_SIZE=16, tail=192 > half_rotary=32)
+TEST_P(rope_gpu_test, rope_partial_qwen36_large_tail_dynamic) {
+    run_partial_rope(GetParam(), ov::PartialShape{1, 8, 13, 256}, 8, 256, 64, false, true, false);
+    run_partial_rope(GetParam(), ov::PartialShape{1, 1, 8, 256}, 8, 256, 64, true, true, true);
+}
+
+// Partial RotateHalf RoPE with unaligned tail remainder (rotary_ndims=96, head_size=104, tail=8 < VEC_SIZE=16)
+TEST_P(rope_gpu_test, rope_partial_unaligned_tail_dynamic) {
+    run_partial_rope(GetParam(), ov::PartialShape{1, 4, 7, 104}, 4, 104, 96, false, true, false);
+}
+
+TEST(rope_gpu_f32_test, rope_partial_vec8_dynamic) {
+    run_partial_rope(data_types::f32, ov::PartialShape{1, 9, 4, 128}, 4, 128, 96, true, true, true);
+}

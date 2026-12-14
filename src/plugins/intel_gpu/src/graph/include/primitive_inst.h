@@ -32,11 +32,90 @@
 // TODO: add generic interface for weights_reorder_params and get rid of this dependency
 #include "impls/ocl/kernel_selector_helper.h"
 
+#include <array>
+#include <cstdint>
+#include <cstring>
+#include <map>
 #include <memory>
 #include <vector>
 #include <string>
 
 namespace cldnn {
+
+static constexpr size_t kShapeInfoStagingSlots = 32;
+static constexpr size_t kShapeInfoDeviceSlots = 8;
+static constexpr int64_t kShapeInfoElementAlignment = 128;
+
+inline bool fast_partial_shape_equal(const ov::PartialShape& left, const ov::PartialShape& right) {
+    const auto left_rank = left.rank();
+    const auto right_rank = right.rank();
+    if (left_rank != right_rank) {
+        return false;
+    }
+    if (!left_rank.is_static()) {
+        return true;
+    }
+    auto left_it = left.cbegin();
+    auto right_it = right.cbegin();
+    const auto left_end = left.cend();
+    for (; left_it != left_end; ++left_it, ++right_it) {
+        if (*left_it != *right_it) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool fast_layout_equal(const layout& left, const layout& right) {
+    return left.data_type == right.data_type &&
+           left.format.value == right.format.value &&
+           fast_partial_shape_equal(left.get_partial_shape(), right.get_partial_shape()) &&
+           left.data_padding == right.data_padding;
+}
+
+inline bool fast_layouts_equal(const std::vector<layout>& left, const std::vector<layout>& right) {
+    if (left.size() != right.size()) {
+        return false;
+    }
+    for (size_t idx = 0; idx < left.size(); ++idx) {
+        if (!fast_layout_equal(left[idx], right[idx])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool fast_indexed_layouts_equal(const std::vector<layout>& cached_dynamic_layouts,
+                                       const std::vector<layout>& full_layouts,
+                                       const std::vector<size_t>& indices) {
+    if (cached_dynamic_layouts.size() != indices.size()) {
+        return false;
+    }
+    for (size_t idx = 0; idx < indices.size(); ++idx) {
+        const size_t full_idx = indices[idx];
+        if (full_idx >= full_layouts.size() || !fast_layout_equal(cached_dynamic_layouts[idx], full_layouts[full_idx])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline size_t fast_static_count(const layout& value) {
+    const auto& partial_shape = value.get_partial_shape();
+    OPENVINO_ASSERT(partial_shape.is_static(), "[GPU] fast_static_count is called for dynamic shape");
+    size_t product = 1;
+    for (auto it = partial_shape.cbegin(), end = partial_shape.cend(); it != end; ++it) {
+        product *= static_cast<size_t>(it->get_min_length());
+    }
+    return product;
+}
+
+inline bool should_stage_shape_info_to_device(const engine& eng, const stream& strm) {
+    return eng.get_device_info().dev_type == device_type::discrete_gpu &&
+           eng.supports_allocation(allocation_type::usm_device) &&
+           eng.supports_allocation(allocation_type::usm_host) &&
+           strm.get_queue_type() == QueueTypes::in_order;
+}
 
 // checks if any user in a list is a cpu primitive
 bool is_any_user_cpu(const std::list<const program_node*>& users);
@@ -295,7 +374,10 @@ public:
     // return pointer to const to prevent arbitrary 'execute' call -> use primitive_inst.execute() instead
     const primitive_impl* get_impl() const { return _impl.get(); }
     primitive_impl* get_impl() { return _impl.get(); }
-    void set_impl(std::unique_ptr<primitive_impl> impl) { _impl = std::move(impl); }
+    void set_impl(std::unique_ptr<primitive_impl> impl) {
+        _impl = std::move(impl);
+        clear_inst_impl_lru();
+    }
 
     memory& input_memory(size_t index = 0) const {
         if (index >= inputs_memory_count()) {
@@ -312,7 +394,19 @@ public:
     }
 
     memory::ptr shape_info_memory_ptr() const { return _shape_info_memory; }
-    void set_shape_info_memory(memory::ptr addr);
+    void set_shape_info_memory(memory::ptr addr, memory::ptr staging_addr = nullptr);
+    void set_shape_info_memory(const std::array<memory::ptr, kShapeInfoDeviceSlots>& dev_slots, memory::ptr staging_addr);
+    void apply_cached_shape_info(const std::vector<int32_t>& cached_words) {
+        commit_shape_info_words(cached_words);
+    }
+    const std::vector<int32_t>& last_written_shape_info() const {
+        return _shape_info_scratch;
+    }
+    const std::vector<size_t>& get_dynamic_dep_indices() const { return _dynamic_dep_indices; }
+    bool has_non_constant_weights_flag() const { return _has_non_constant_weights; }
+    bool can_use_dynamic_dep_layouts(const std::vector<layout>& input_layouts) const {
+        return !_has_non_constant_weights && _deps.size() == input_layouts.size();
+    }
 
     void add_dep_events(const std::vector<event::ptr>& events);
     void add_dep_event(event::ptr ev);
@@ -343,6 +437,14 @@ public:
     void build_deps();
 
     void configure_shape_of_dependencies();
+    void classify_pure_shape_dataflow();
+    void configure_runtime_caches();
+    const layout& get_shape_root_input_layout() const {
+        if (!_deps.empty()) {
+            return _deps[0].first->_impl_params->get_output_layout(_deps[0].second);
+        }
+        return _impl_params->get_input_layout(0);
+    }
 
     memory::ptr fused_memory(size_t dep_id) const {
         return dep_memory_ptr(get_fused_mem_offset() + dep_id);
@@ -393,6 +495,7 @@ public:
     layout get_node_output_layout() const { return _node_output_layout; }
     void set_output_layout(const layout& new_out_lay, size_t idx = 0) {
         _impl_params->output_layouts[idx] = new_out_lay;
+        _active_output_layouts_slot = -1;
     }
     void set_inner_networks(const std::vector<network::ptr> inner_nets) {
         _impl_params->inner_nets = inner_nets;
@@ -469,11 +572,105 @@ protected:
     memory::ptr _remote_permute_output_alias;
 
     std::vector<memory::ptr> _intermediates_memory;
+    struct IntermediateBufferCacheEntry {
+        memory::ptr backing = nullptr;
+        memory::ptr reinterpreted = nullptr;
+        size_t max_bytes = 0;
+    };
+    std::vector<IntermediateBufferCacheEntry> _intermediates_lockable_cache;
+    std::vector<IntermediateBufferCacheEntry> _intermediates_device_cache;
 
     mutable LruCache<layout, memory::ptr, layout::Hasher> _reordered_weights_cache;
 
     // Buffer to store actual shapes of dynamic tensor which is automatically asigned as 1st argument to shape agnostic kernels
+    struct ShapeInfoSlot {
+        std::vector<int32_t> data;
+        uint64_t lru_tick = 0;
+        bool valid = false;
+    };
     memory::ptr _shape_info_memory = nullptr;
+    memory::ptr _shape_info_staging_memory = nullptr;
+    std::array<memory::ptr, kShapeInfoDeviceSlots> _shape_info_device_slots{};
+    std::array<ShapeInfoSlot, kShapeInfoDeviceSlots> _shape_info_slots{};
+    uint64_t _shape_info_lru_clock = 0;
+    size_t _active_shape_info_slot = 0;
+    size_t _shape_info_staging_slot = 0;
+    std::vector<int32_t> _shape_info_scratch;
+
+    static constexpr size_t kInstImplLruCapacity = 8;
+    struct InstImplCacheEntry {
+        std::vector<layout> input_layouts;
+        std::vector<layout> output_layouts;
+        size_t fc_required_dep0_count = 0;
+        bool fc_rolled_back = false;
+        std::shared_ptr<primitive_impl> impl = nullptr;
+#ifdef ENABLE_ONEDNN_FOR_GPU
+        std::shared_ptr<dnnl::primitive_attr> attrs_onednn = nullptr;
+        std::vector<cldnn::fused_primitive_desc_onednn> fused_desc_onednn;
+#endif
+        bool is_final = false;
+        uint64_t lru_tick = 0;
+        bool valid = false;
+    };
+    std::array<InstImplCacheEntry, kInstImplLruCapacity> _inst_impl_lru{};
+    uint64_t _inst_impl_lru_clock = 0;
+    int32_t _active_inst_impl_slot = -1;
+
+    void clear_inst_impl_lru() {
+        for (auto& entry : _inst_impl_lru) {
+            entry = InstImplCacheEntry{};
+        }
+        _inst_impl_lru_clock = 0;
+        _active_inst_impl_slot = -1;
+    }
+
+    static constexpr size_t kMaxShapeRoots = 4;
+    static constexpr size_t kOutputLayoutsLruCapacity = 8;
+    struct OutputLayoutsSlot {
+        std::vector<layout> input_layouts;
+        std::array<layout, kMaxShapeRoots> root_layouts{};
+        uint8_t num_root_layouts = 0;
+        std::vector<layout> raw_output_layouts;
+        std::vector<tensor> input_offsets;
+        bool indexed_inputs = false;
+        uint64_t lru_tick = 0;
+        bool valid = false;
+    };
+    using OutputLayoutsCacheEntry = OutputLayoutsSlot;
+    std::array<OutputLayoutsSlot, kOutputLayoutsLruCapacity> _output_layouts_lru{};
+    uint64_t _output_layouts_lru_clock = 0;
+    int32_t _active_output_layouts_slot = -1;
+
+    static constexpr size_t kShapeSubgraphMemoCapacity = 8;
+    struct ShapeSubgraphMemoSlot {
+        std::array<layout, kMaxShapeRoots> root_layouts{};
+        uint8_t num_root_layouts = 0;
+        std::vector<layout> output_layouts;
+        memory::ptr saved_mem = nullptr;
+        uint64_t lru_tick = 0;
+        bool valid = false;
+    };
+    std::array<ShapeSubgraphMemoSlot, kShapeSubgraphMemoCapacity> _shape_subgraph_memo{};
+    uint64_t _shape_memo_lru_clock = 0;
+    uint64_t _shape_memo_hit_count = 0;
+    int32_t _active_shape_memo_slot = -1;
+    int32_t _pending_shape_memo_slot = -1;
+    memory::ptr _shape_memo_scratch_output = nullptr;
+    size_t _shape_memo_scratch_max_count = 0;
+
+    std::vector<size_t> _dynamic_dep_indices;
+    std::vector<size_t> _shape_infer_deps;
+    std::map<size_t, memory::ptr> _const_memory_deps;
+    std::array<const primitive_inst*, kMaxShapeRoots> _shape_roots{};
+    std::array<const primitive_inst*, kMaxShapeRoots> _output_layout_shape_roots{};
+    uint8_t _num_shape_roots = 0;
+    uint8_t _num_output_layout_shape_roots = 0;
+    bool _value_purely_from_shapes = false;
+    bool _all_shape_infer_deps_const = false;
+    bool _can_memoize_shape_subgraph = false;
+    bool _runtime_caches_configured = false;
+    bool _has_non_constant_weights = false;
+    bool _can_cache_output_layouts = false;
 
     bool _has_valid_input = true;  // by default all primitives has valid inputs, exception is input_layout (see input_layout_inst)
     bool _has_mutable_input = false;
@@ -499,8 +696,116 @@ protected:
     std::vector<memory::ptr> allocate_outputs(kernel_impl_params* updated_params = nullptr,
                                               bool reset_mem = true,
                                               bool runtime_alloc = false);
-    memory::ptr allocate_internal_buffer(const layout& layout, size_t idx, bool reset = true, bool lockable = false, bool shareable = true);
+    memory::ptr allocate_internal_buffer(const layout& layout,
+                                         size_t idx,
+                                         bool reset = true,
+                                         bool lockable = false,
+                                         bool shareable = true,
+                                         memory* curr_memory = nullptr);
     void allocate_shape_info_memory();
+    void reset_shape_info_slots() {
+        for (auto& slot : _shape_info_slots) {
+            slot.data.clear();
+            slot.lru_tick = 0;
+            slot.valid = false;
+        }
+        _shape_info_lru_clock = 0;
+        _active_shape_info_slot = 0;
+        _shape_info_staging_slot = 0;
+    }
+
+    void commit_shape_info_words(const std::vector<int32_t>& words) {
+        if (!_shape_info_memory) {
+            allocate_shape_info_memory();
+        }
+        const size_t total_elems = _shape_info_memory->size() / sizeof(int32_t);
+        if (total_elems == 0 || words.empty()) {
+            return;
+        }
+        OPENVINO_ASSERT(words.size() == total_elems, "[GPU] shape_info words size mismatch");
+
+        if (_shape_info_staging_memory != nullptr) {
+            if (_active_shape_info_slot < kShapeInfoDeviceSlots &&
+                _shape_info_slots[_active_shape_info_slot].valid &&
+                _shape_info_slots[_active_shape_info_slot].data == words) {
+                _shape_info_slots[_active_shape_info_slot].lru_tick = ++_shape_info_lru_clock;
+                return;
+            }
+
+            auto& stream = get_network().get_stream();
+            for (size_t slot_idx = 0; slot_idx < kShapeInfoDeviceSlots; ++slot_idx) {
+                if (slot_idx == _active_shape_info_slot || !_shape_info_device_slots[slot_idx] ||
+                    !_shape_info_slots[slot_idx].valid || _shape_info_slots[slot_idx].data != words) {
+                    continue;
+                }
+                _shape_info_slots[slot_idx].lru_tick = ++_shape_info_lru_clock;
+                _active_shape_info_slot = slot_idx;
+                _shape_info_memory = _shape_info_device_slots[slot_idx];
+                set_flag(ExecutionFlags::MEMORY_CHANGED);
+                set_flag(ExecutionFlags::ARG_UPDATE_REQUIRED);
+                if (auto recorder = stream.get_recorder()) {
+                    recorder->stop_recording();
+                }
+                return;
+            }
+
+            size_t target_slot = 0;
+            uint64_t min_tick = UINT64_MAX;
+            for (size_t slot_idx = 0; slot_idx < kShapeInfoDeviceSlots; ++slot_idx) {
+                if (!_shape_info_device_slots[slot_idx]) {
+                    continue;
+                }
+                if (!_shape_info_slots[slot_idx].valid) {
+                    target_slot = slot_idx;
+                    break;
+                }
+                if (_shape_info_slots[slot_idx].lru_tick < min_tick) {
+                    min_tick = _shape_info_slots[slot_idx].lru_tick;
+                    target_slot = slot_idx;
+                }
+            }
+
+            _shape_info_slots[target_slot].valid = true;
+            _shape_info_slots[target_slot].data = words;
+            _shape_info_slots[target_slot].lru_tick = ++_shape_info_lru_clock;
+            if (_active_shape_info_slot != target_slot) {
+                _active_shape_info_slot = target_slot;
+                _shape_info_memory = _shape_info_device_slots[target_slot];
+                set_flag(ExecutionFlags::MEMORY_CHANGED);
+                set_flag(ExecutionFlags::ARG_UPDATE_REQUIRED);
+            }
+            if (auto recorder = stream.get_recorder()) {
+                recorder->stop_recording();
+            }
+
+            const size_t slot = (_shape_info_staging_slot++) % kShapeInfoStagingSlots;
+            const size_t byte_size = total_elems * sizeof(int32_t);
+            const size_t slot_byte_offset = slot * byte_size;
+            auto* staging_base = reinterpret_cast<char*>(_shape_info_staging_memory->buffer_ptr());
+            OPENVINO_ASSERT(staging_base != nullptr, "[GPU] Invalid staging buffer pointer for shape_info");
+            std::memcpy(staging_base + slot_byte_offset, words.data(), byte_size);
+            _shape_info_memory->copy_from(stream, *_shape_info_staging_memory, slot_byte_offset, 0, byte_size, false);
+        } else {
+            mem_lock<int32_t> lock(_shape_info_memory, get_network().get_stream());
+            std::memcpy(lock.data(), words.data(), total_elems * sizeof(int32_t));
+        }
+    }
+
+    template <typename FillFn>
+    void write_shape_info_with(FillFn&& fill_fn) {
+        if (!_shape_info_memory) {
+            allocate_shape_info_memory();
+        }
+        const size_t total_elems = _shape_info_memory->size() / sizeof(int32_t);
+        if (total_elems == 0) {
+            _shape_info_scratch.clear();
+            return;
+        }
+        _shape_info_scratch.assign(total_elems, 0);
+        fill_fn(_shape_info_scratch.data());
+        commit_shape_info_words(_shape_info_scratch);
+    }
+
     static std::vector<primitive_inst*> build_exec_deps(
         std::vector<std::pair<primitive_inst*, int32_t>> const& mem_deps);
     int32_t get_index_in_deps(memory::cptr arg) const;
@@ -567,6 +872,8 @@ protected:
     std::unordered_map<size_t, instrumentation::perf_counter_key> _profiling_info;
 
 private:
+    void collect_and_sync_shape_infer_memory_deps();
+    bool can_skip_runtime_in_place_crop_update(const primitive_inst& crop_inst) const;
     void update_paddings();
     void do_runtime_skip_reorder();
     void do_runtime_skip_gather();
@@ -576,6 +883,7 @@ private:
     void do_runtime_in_place_concat() const;
     void do_runtime_in_place_kv_cache();
     void do_runtime_in_place_crop();
+    void do_runtime_skip_contiguous_crop();
     void do_runtime_skip_scatter_update();
     void do_runtime_skip_lora();
     void do_runtime_skip_resample();

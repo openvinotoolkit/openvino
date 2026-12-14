@@ -995,6 +995,13 @@ void TransformationsPipeline::apply_activation_scaling_transformations(const std
     };
     manager.register_pass<ov::pass::MoveEltwiseUpThroughDataMovScalar>(allowed_data_movement_ops);
 
+    {
+        auto slice_elim = manager.register_pass<ov::pass::GraphRewrite>();
+        slice_elim->add_matcher<ov::pass::EliminateSlice>();
+        slice_elim->add_matcher<ov::pass::EliminateStridedSlice>();
+        slice_elim->add_matcher<ov::intel_gpu::FoldPrefixSliceBeforeGather>(true);
+    }
+
     manager.register_pass<ov::pass::RoPEFusion>(true);
     manager.register_pass<ov::pass::FuseQSAIndexer>(true);
     manager.register_pass<ov::pass::FuseQSAIndexerQuery>();
@@ -1025,6 +1032,15 @@ void TransformationsPipeline::apply_activation_scaling_transformations(const std
     if (config.get_enable_rms_rope_fusion()) {
         manager.register_pass<ov::intel_gpu::FuseRMSRoPE>();
     }
+    {
+        auto post_rms_rope_cleanup = post_qsa_manager.register_pass<ov::pass::GraphRewrite>();
+        post_rms_rope_cleanup->add_matcher<ov::intel_gpu::FoldPrefixSliceBeforeGather>(false);
+        post_rms_rope_cleanup->add_matcher<ov::intel_gpu::TransposeRoPEMatcher>();
+        post_rms_rope_cleanup->add_matcher<ov::intel_gpu::FuseRoPEGatherCosSin>();
+        post_rms_rope_cleanup->add_matcher<ov::intel_gpu::CommuteReshapeBeforeUnaryActivation>();
+        post_rms_rope_cleanup->add_matcher<ov::intel_gpu::CollapseConsecutiveReshapes>();
+    }
+    post_qsa_manager.register_pass<ov::intel_gpu::FoldScalarConstantGather>();
 
     float activations_scale_factor = config.get_activations_scale_factor();
 
@@ -2088,6 +2104,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         manager.register_pass<ov::pass::TransposeToReshape>(); // Should be after all transformations that can produce transposes
 
         manager.register_pass<ov::intel_gpu::OptimizeSubsequentReshapes>();
+        manager.register_pass<ov::intel_gpu::CollapseConsecutiveReshapes>();
 
         manager.register_pass<ov::intel_gpu::SinkReshape>();
 
