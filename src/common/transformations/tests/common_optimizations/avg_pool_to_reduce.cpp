@@ -115,7 +115,9 @@ INSTANTIATE_TEST_SUITE_P(
         P{"DynamicBatch", {-1, 3, 7, 7}, {9, 9}, {9, 9}, {0, 0}, {8, 8}, true, CEIL_TORCH, false},
         P{"KernelLargerOnOneAxis", {1, 3, 7, 7}, {9, 7}, {9, 7}, {0, 0}, {8, 0}, true, CEIL_TORCH, false},
         P{"Pool1d", {2, 3, 7}, {8}, {8}, {0}, {7}, true, FLOOR, true},
-        P{"PadsBeginInsideWindow", {1, 3, 7, 7}, {9, 9}, {9, 9}, {1, 1}, {1, 1}, true, FLOOR, true}),
+        P{"PadsBeginInsideWindow", {1, 3, 7, 7}, {9, 9}, {9, 9}, {1, 1}, {1, 1}, true, FLOOR, true},
+        P{"F16Input", {-1, 3, 7, 7}, {9, 9}, {9, 9}, {0, 0}, {8, 8}, true, CEIL_TORCH, false, element::f16},
+        P{"BF16Input", {-1, 3, 7, 7}, {9, 9}, {9, 9}, {0, 0}, {8, 8}, true, CEIL_TORCH, false, element::bf16}),
     AvgPoolToReduceTest::getTestCaseName);
 
 INSTANTIATE_TEST_SUITE_P(
@@ -129,7 +131,9 @@ INSTANTIATE_TEST_SUITE_P(
            // Unlike CEIL_TORCH, CEIL keeps a second window starting in the end padding.
            P{"CeilAddsWindowInPadding", {1, 3, 7, 7}, {9, 9}, {9, 9}, {0, 0}, {8, 8}, true, CEIL, true},
            // ReduceMean would cast the divisor 257 to u8.
-           P{"IntegerInput", {-1, 1, 257}, {258}, {258}, {0}, {1}, true, CEIL_TORCH, false, element::u8}),
+           P{"IntegerInput", {-1, 1, 257}, {258}, {258}, {0}, {1}, true, CEIL_TORCH, false, element::u8},
+           // ReduceMean has no f64 reference evaluator.
+           P{"F64Input", {-1, 3, 7, 7}, {9, 9}, {9, 9}, {0, 0}, {8, 8}, true, CEIL_TORCH, false, element::f64}),
     AvgPoolToReduceTest::getTestCaseName);
 
 }  // namespace

@@ -32,7 +32,8 @@ class TRANSFORMATIONS_API AvgPoolToReduce;
  *           [N, C, 1, ..., 1]                            [N, C, 1, ..., 1]
  *
  * Applied when:
- *  - the input element type is real, since ReduceMean casts its divisor to an integer input type;
+ *  - the input element type is f32, f16 or bf16, since ReduceMean casts its divisor to integer input types and
+ *    has no f64 reference evaluator;
  *  - exclude_pad is true, so the divisor is the number of input elements in the window;
  *  - auto_pad is not SAME_UPPER or SAME_LOWER;
  *  - every spatial input dimension Li is static and every spatial output dimension is 1;
