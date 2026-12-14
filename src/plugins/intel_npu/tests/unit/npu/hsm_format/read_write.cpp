@@ -54,7 +54,7 @@ ov::runtime::hsm::Reader create_base_reader(std::stringstream& stream, const boo
         return std::move(reader).value();
     }
 
-    const std::string content = stream.str();
+    const std::string_view content = stream.view();
     reader = ov::runtime::hsm::Reader::open(reinterpret_cast<const std::byte*>(content.data()), content.size());
     OPENVINO_ASSERT(reader);
     return std::move(reader).value();
@@ -399,7 +399,7 @@ TEST_P(HSMReadWriteTest, NonInlineSection) {
 }
 
 /**
- * @brief If an optional section fail while decoding, then the execution should not be halted.
+ * @brief If the decoding of an optional section fails, then the execution should not be halted.
  */
 TEST_P(HSMReadWriteTest, OptionalSectionParsingFailure) {
     hsm::write_to(stream, sections_registry);
@@ -414,7 +414,7 @@ TEST_P(HSMReadWriteTest, OptionalSectionParsingFailure) {
     OV_ASSERT_NO_THROW(std::tie(registry, runtime_requirements) =
                            hsm::read_from(base_reader, section_readers, type_evaluators, instance_evaluators));
 
-    auto section = registry.retrieve_unique_section_of_type(SectionTypeCode::IO_LAYOUTS);
+    auto section = registry.retrieve_unique_section_of_type(SectionTypeCode::COMPILER_VERSION);
     ASSERT_EQ(std::dynamic_pointer_cast<CompilerVersionSection>(section), nullptr);
 }
 
