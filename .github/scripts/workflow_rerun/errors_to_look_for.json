@@ -468,5 +468,10 @@
         "error_text": "Unable to connect to archive.ubuntu.com:80",
         "ticket": 9999999,
         "category": "Network"
+    },
+    {
+        "error_text": "we cannot find the appropriate snapshot folder for the specified revision on the local disk",
+        "ticket": 9999999,
+        "category": "Network"
     }
 ]
