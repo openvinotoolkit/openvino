@@ -78,14 +78,6 @@ protected:
     virtual void create_pipeline_impl();
 
     /**
-     * @brief Allocates the output tensors that are not yet allocated, or reallocates them if the batch size changed.
-     * Called from setup_pipeline(), right after the input tensors are allocated and before the pipeline is
-     * constructed.
-     * @param batchSize The batch size to allocate outputs with, if any.
-     */
-    virtual void allocate_output_tensors(const std::optional<size_t>& batchSize);
-
-    /**
      * @brief Allocates a tensor on host and stores the reference inside multiple attributes.
      * @param index The index which the allocated tensor shall use.
      * @param isInput Determines the containers in which the newly allocated tensors will be stored.
