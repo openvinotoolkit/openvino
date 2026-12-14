@@ -778,13 +778,18 @@ void primitive_inst::realloc_intermediates() {
         return;
     }
 
+    const bool is_igpu = get_network().get_engine().get_device_info().dev_type == device_type::integrated_gpu;
     GPU_DEBUG_CODE(std::string memalloc_info);
     for (size_t i = 0; i < buffer_descs.size(); ++i) {
         auto need_lockable = buffer_descs[i].m_lockable;
         auto alloc_type = i < _intermediates_memory.size() ? _intermediates_memory[i]->get_allocation_type() : allocation_type::unknown;
         bool can_reuse = true;
         can_reuse &= alloc_type != allocation_type::unknown && buffer_descs[i].m_layout.bytes_count() <= _max_intermediates_memory_sizes[i];
-        can_reuse &= (need_lockable && alloc_type != cldnn::allocation_type::usm_device) || (!need_lockable && alloc_type != cldnn::allocation_type::usm_host);
+        // On integrated GPUs (UMA), usm_host and usm_device share physical memory; allow reusing an existing
+        // usm_host intermediate for !need_lockable to avoid reallocating on every dynamic execution when inputs
+        // are host-accessible (allocate_internal_buffer falls back to usm_host in that case).
+        can_reuse &= (need_lockable && alloc_type != cldnn::allocation_type::usm_device) ||
+                     (!need_lockable && (alloc_type != cldnn::allocation_type::usm_host || is_igpu));
 
         if (can_reuse) {
             _intermediates_memory[i] = get_network().get_engine().reinterpret_buffer(*_intermediates_memory[i], buffer_descs[i].m_layout);

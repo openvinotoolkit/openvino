@@ -489,4 +489,58 @@ TEST(memory_reuse_realloc_reset_test, basic_conv_with_padding_reorder) {
                 << "reorder mem buffer size: " <<  reorder_mem->size() << "bytes is bigger than original size of allocated mem: "
                 << reorder_mem->get_mem_tracker()->size() << "bytes.";
 }
+
+TEST(dyn_shape_mem_test, igpu_reuse_usm_host_intermediate_buffer) {
+    auto& engine = get_test_engine();
+    if (engine.get_device_info().dev_type != device_type::integrated_gpu ||
+        !engine.supports_allocation(allocation_type::usm_host)) {
+        GTEST_SKIP() << "Test requires integrated GPU with usm_host support";
+    }
+
+    auto in_layout = layout(
+        ov::PartialShape{ov::Dimension{1, 16}, ov::Dimension{1, 16}, ov::Dimension{1, 16}, ov::Dimension{1, 16}},
+        data_types::f16,
+        format::bfyx);
+
+    for (bool enable_pool : {false, true}) {
+        auto config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        config.set_property(ov::intel_gpu::enable_memory_pool(enable_pool));
+        ov::intel_gpu::ImplementationDesc softmax_impl = {format::bfyx, "softmax_gpu_ref"};
+        config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"softmax", softmax_impl}}));
+
+        // Feed softmax directly from a usm_host input so its non-lockable internal buffer is allocated as usm_host.
+        network net(engine,
+                    topology(input_layout("input", in_layout),
+                             softmax("softmax", input_info("input"), 3)),
+                    config);
+
+        auto run_and_get_inter = [&](int64_t b, int64_t x) {
+            auto in_mem = engine.allocate_memory({data_types::f16, format::bfyx, {b, 1, x, 1}}, allocation_type::usm_host);
+            std::vector<ov::float16> vals(static_cast<size_t>(b * x), ov::float16(1.0f));
+            set_values(in_mem, vals);
+            net.set_input_data("input", in_mem);
+            auto outputs = net.execute();
+            outputs.begin()->second.get_memory();
+            net.get_stream().finish();
+            return net.get_primitive("softmax")->get_intermediates_memories();
+        };
+
+        auto mems_1 = run_and_get_inter(10, 10);
+        ASSERT_FALSE(mems_1.empty());
+        ASSERT_EQ(mems_1[0]->get_allocation_type(), allocation_type::usm_host);
+        void* ptr_1 = mems_1[0]->buffer_ptr();
+
+        // Smaller dynamic shape: must reuse the existing usm_host intermediate buffer without reallocating.
+        auto mems_2 = run_and_get_inter(4, 10);
+        ASSERT_EQ(mems_2.size(), mems_1.size());
+        EXPECT_EQ(mems_2[0]->get_allocation_type(), allocation_type::usm_host);
+        EXPECT_EQ(mems_2[0]->buffer_ptr(), ptr_1) << "usm_host intermediate was reallocated on shrink (enable_pool=" << enable_pool << ")";
+
+        // Grow back within initial capacity (8 <= 10): must still reuse the same buffer.
+        auto mems_3 = run_and_get_inter(8, 10);
+        ASSERT_EQ(mems_3.size(), mems_1.size());
+        EXPECT_EQ(mems_3[0]->buffer_ptr(), ptr_1) << "usm_host intermediate was reallocated within high-water mark (enable_pool=" << enable_pool << ")";
+    }
+}
 }  // memory_realloc_tests
