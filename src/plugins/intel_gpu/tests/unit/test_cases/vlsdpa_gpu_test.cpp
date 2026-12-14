@@ -48,7 +48,7 @@ struct vlsdpa_test_params {
         : head_size(h_size), num_heads(n_heads), cu_seqlens(_cu_seqlens) {}
 };
 
-struct vlsdpa_gpu_test : public ::testing::TestWithParam<vlsdpa_test_params> {
+struct cm_vlsdpa_gpu_test : public ::testing::TestWithParam<vlsdpa_test_params> {
     tests::random_generator rg;
 
     void SetUp() override {
@@ -372,7 +372,7 @@ struct mixed_pitch_case_params {
 
 static void run_mixed_pitch_case(const mixed_pitch_case_params& p,
                                  const bool strict_elementwise = false) {
-    if (!vlsdpa_gpu_test::check_vlsdpa_available())
+    if (!cm_vlsdpa_gpu_test::check_vlsdpa_available())
         GTEST_SKIP();
 
     auto& engine = get_test_engine();
@@ -528,7 +528,7 @@ static void run_mixed_pitch_case(const mixed_pitch_case_params& p,
     }
 }
 
-TEST_P(vlsdpa_gpu_test, basic) {
+TEST_P(cm_vlsdpa_gpu_test, basic) {
     if (!check_vlsdpa_available())
         GTEST_SKIP();
 
@@ -536,7 +536,7 @@ TEST_P(vlsdpa_gpu_test, basic) {
     execute(p);
 }
 
-TEST_P(vlsdpa_gpu_test, basic_caching) {
+TEST_P(cm_vlsdpa_gpu_test, basic_caching) {
     if (!check_vlsdpa_available())
         GTEST_SKIP();
 
@@ -547,7 +547,7 @@ TEST_P(vlsdpa_gpu_test, basic_caching) {
 // Exercises the token_offset_{q,k,v} / {q,k,v}_token_pitch runtime scalars that
 // the CM vl_sdpa kernel gained to handle discontinuous Q/K/V slices of a fused
 // [L, 3*H, S] parent buffer (Split(axis=1, num_splits=3) with in-place buffer fusing).
-TEST_P(vlsdpa_gpu_test, discontinuous_qkv_fused) {
+TEST_P(cm_vlsdpa_gpu_test, discontinuous_qkv_fused) {
     if (!check_vlsdpa_available())
         GTEST_SKIP();
 
@@ -555,7 +555,7 @@ TEST_P(vlsdpa_gpu_test, discontinuous_qkv_fused) {
     execute_fused_qkv(p);
 }
 
-TEST_P(vlsdpa_gpu_test, discontinuous_qkv_fused_caching) {
+TEST_P(cm_vlsdpa_gpu_test, discontinuous_qkv_fused_caching) {
     if (!check_vlsdpa_available())
         GTEST_SKIP();
 
@@ -563,8 +563,8 @@ TEST_P(vlsdpa_gpu_test, discontinuous_qkv_fused_caching) {
     execute_fused_qkv(p, true);
 }
 
-INSTANTIATE_TEST_SUITE_P(smoke_vlsdpa_gpu_test,
-    vlsdpa_gpu_test,
+INSTANTIATE_TEST_SUITE_P(smoke_cm_vlsdpa_gpu_test,
+    cm_vlsdpa_gpu_test,
     ::testing::Values(
         vlsdpa_test_params{64 /*head_size*/, 1 /*num_head*/, {0, 16} /*cu_seqlens*/},
         vlsdpa_test_params{72 /*head_size*/, 1 /*num_head*/, {0, 16} /*cu_seqlens*/},
@@ -577,10 +577,10 @@ INSTANTIATE_TEST_SUITE_P(smoke_vlsdpa_gpu_test,
         vlsdpa_test_params{64 /*head_size*/, 2 /*num_head*/, {0, 3, 14, 31} /*cu_seqlens*/},
         vlsdpa_test_params{72 /*head_size*/, 2 /*num_head*/, {0, 3, 14, 31} /*cu_seqlens*/}
     ),
-    vlsdpa_gpu_test::PrintToStringParamName
+    cm_vlsdpa_gpu_test::PrintToStringParamName
 );
 
-TEST(vlsdpa_gpu_test, unaligned_adjacent_subsequences) {
+TEST(cm_vlsdpa_gpu_test, unaligned_adjacent_subsequences) {
     // Adjacent subsequences whose lengths are not multiples of 8 or 16 exercise
     // row-limited stateless loads/stores on Xe1 and verify no cross-subsequence overwrite or leak.
     run_mixed_pitch_case({2 /*H*/, 64 /*S*/, {0, 3, 14, 31} /*cu_seqlens*/,
@@ -591,40 +591,40 @@ TEST(vlsdpa_gpu_test, unaligned_adjacent_subsequences) {
                          /*strict_elementwise=*/true);
 }
 
-TEST(vlsdpa_gpu_test, mixed_input_runtime_pitches_v_padded) {
+TEST(cm_vlsdpa_gpu_test, mixed_input_runtime_pitches_v_padded) {
     run_mixed_pitch_case({2 /*H*/, 72 /*S*/, {0, 16} /*cu_seqlens*/,
                           0 /*q_lower_pad_heads*/, 0 /*k_lower_pad_heads*/, 4 /*v_lower_pad_heads*/});
 }
 
-TEST(vlsdpa_gpu_test, mixed_input_runtime_pitches_control_contiguous) {
+TEST(cm_vlsdpa_gpu_test, mixed_input_runtime_pitches_control_contiguous) {
     run_mixed_pitch_case({2 /*H*/, 72 /*S*/, {0, 16} /*cu_seqlens*/,
                           0 /*q_lower_pad_heads*/, 0 /*k_lower_pad_heads*/, 0 /*v_lower_pad_heads*/});
 }
 
-TEST(vlsdpa_gpu_test, mixed_input_runtime_pitches_q_padded) {
+TEST(cm_vlsdpa_gpu_test, mixed_input_runtime_pitches_q_padded) {
     run_mixed_pitch_case({2 /*H*/, 72 /*S*/, {0, 16} /*cu_seqlens*/,
                           4 /*q_lower_pad_heads*/, 0 /*k_lower_pad_heads*/, 0 /*v_lower_pad_heads*/});
 }
 
-TEST(vlsdpa_gpu_test, mixed_input_runtime_pitches_k_padded) {
+TEST(cm_vlsdpa_gpu_test, mixed_input_runtime_pitches_k_padded) {
     run_mixed_pitch_case({2 /*H*/, 72 /*S*/, {0, 16} /*cu_seqlens*/,
                           0 /*q_lower_pad_heads*/, 4 /*k_lower_pad_heads*/, 0 /*v_lower_pad_heads*/});
 }
 
-TEST(vlsdpa_gpu_test, mixed_input_runtime_pitches_qkv_all_padded) {
+TEST(cm_vlsdpa_gpu_test, mixed_input_runtime_pitches_qkv_all_padded) {
     // Distinct lower pads per input enforce different base offsets for all three streams.
     run_mixed_pitch_case({2 /*H*/, 72 /*S*/, {0, 16} /*cu_seqlens*/,
                           2 /*q_lower_pad_heads*/, 4 /*k_lower_pad_heads*/, 6 /*v_lower_pad_heads*/}, true);
 }
 
-TEST(vlsdpa_gpu_test, mixed_input_runtime_pitches_qk_equal_v_diff_dynamic_l) {
+TEST(cm_vlsdpa_gpu_test, mixed_input_runtime_pitches_qk_equal_v_diff_dynamic_l) {
     run_mixed_pitch_case({2 /*H*/, 72 /*S*/, {0, 16} /*cu_seqlens*/,
                           0 /*q_lower_pad_heads*/, 0 /*k_lower_pad_heads*/, 4 /*v_lower_pad_heads*/});
     run_mixed_pitch_case({2 /*H*/, 72 /*S*/, {0, 16, 32} /*cu_seqlens*/,
                           0 /*q_lower_pad_heads*/, 0 /*k_lower_pad_heads*/, 4 /*v_lower_pad_heads*/});
 }
 
-TEST(vlsdpa_gpu_test, mixed_input_runtime_pitches_headsize_param) {
+TEST(cm_vlsdpa_gpu_test, mixed_input_runtime_pitches_headsize_param) {
     const std::vector<mixed_pitch_case_params> cases = {
         {1, 64,  {0, 16}, 0, 0, 2},
         {1, 72,  {0, 16}, 0, 0, 2},
@@ -702,19 +702,19 @@ static std::shared_ptr<ov::Model> build_qwenvl_sdpa_model() {
     return model;
 }
 
-TEST(vlsdpa_gpu_test, sdpa_to_vlsdpa_disabled_when_use_cm_false) {
+static bool has_vlsdpa(const std::shared_ptr<const ov::Model>& model) {
+    const auto ops = model->get_ordered_ops();
+    return std::any_of(ops.begin(), ops.end(), [](const auto& op) {
+        return ov::is_type<ov::op::internal::VLSDPA>(op);
+    });
+}
+
+TEST(vlsdpa_transformation, sdpa_kept_when_vlsdpa_disabled_by_property_or_env) {
     // Isolate OV_GPU_USE_CM because PluginConfig::finalize() applies env vars after set_property().
     scoped_env_var env_guard("OV_GPU_USE_CM");
 
     auto& engine = get_test_engine();
     auto context = std::make_shared<ov::intel_gpu::RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
-
-    auto has_vlsdpa = [](const std::shared_ptr<const ov::Model>& model) {
-        const auto ops = model->get_ordered_ops();
-        return std::any_of(ops.begin(), ops.end(), [](const auto& op) {
-            return ov::is_type<ov::op::internal::VLSDPA>(op);
-        });
-    };
 
     {
         auto model = build_qwenvl_sdpa_model();
@@ -746,21 +746,29 @@ TEST(vlsdpa_gpu_test, sdpa_to_vlsdpa_disabled_when_use_cm_false) {
         EXPECT_TRUE(model->input(3).get_names().count("attention_mask") > 0U);
         env_guard.unset();
     }
+}
 
-    if (vlsdpa_gpu_test::check_vlsdpa_available()) {
-        auto model = build_qwenvl_sdpa_model();
-        auto config = get_test_default_config(engine);
-        config.set_user_property(ov::hint::inference_precision(ov::element::f16));
-        config.set_property(ov::intel_gpu::use_cm(true));
-        config.finalize(context.get(), model.get());
+TEST(cm_vlsdpa_gpu_test, sdpa_converted_to_vlsdpa_when_enabled) {
+    if (!cm_vlsdpa_gpu_test::check_vlsdpa_available())
+        GTEST_SKIP();
 
-        ov::intel_gpu::TransformationsPipeline pipeline(config, context);
-        pipeline.apply(model);
+    scoped_env_var env_guard("OV_GPU_USE_CM");
 
-        EXPECT_TRUE(has_vlsdpa(model));
-        ASSERT_EQ(model->inputs().size(), 4U);
-        EXPECT_TRUE(model->input(3).get_names().count("cu_seq_lens") > 0U);
-    }
+    auto& engine = get_test_engine();
+    auto context = std::make_shared<ov::intel_gpu::RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
+
+    auto model = build_qwenvl_sdpa_model();
+    auto config = get_test_default_config(engine);
+    config.set_user_property(ov::hint::inference_precision(ov::element::f16));
+    config.set_property(ov::intel_gpu::use_cm(true));
+    config.finalize(context.get(), model.get());
+
+    ov::intel_gpu::TransformationsPipeline pipeline(config, context);
+    pipeline.apply(model);
+
+    EXPECT_TRUE(has_vlsdpa(model));
+    ASSERT_EQ(model->inputs().size(), 4U);
+    EXPECT_TRUE(model->input(3).get_names().count("cu_seq_lens") > 0U);
 }
 
 } // namespace
