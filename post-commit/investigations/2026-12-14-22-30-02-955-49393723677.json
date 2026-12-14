@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-14-22-30-02-955-49393723677",
+  "timestamp": "2026-12-14T22:30:02Z",
+  "run_id": "49393723677",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49393723677",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "commit_sha": "413de373bc1377982e01a8529501629575c017ba",
+  "pr_number": "39420",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/39420",
+  "author": "deepaks2",
+  "category": "Code Issue",
+  "title": "smoke_paged_attention_feature_bidir matches_reference fails on single-element fp16 tolerance miss (iGPU unit tests)",
+  "signature": "ASSERT_NEAR tolerance miss at one index in PagedAttention GPU unit test compare() (float16 data output, abs tolerance 2e-3) in smoke_paged_attention_feature_bidir/matches_reference|Code Issue",
+  "signature_hash": "d7351e5a6091884e",
+  "confidence": "Low",
+  "failed_jobs": [
+    {
+      "name": "iGPU Tests (unit) / GPU",
+      "conclusion": "failure",
+      "symptom": "OpenVINO GPU unit Tests exit 255: 1 of 32955 enabled tests failed (smoke_paged_attention_feature_bidir/paged_attention_feature_test.matches_reference/8); 30537 passed"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Overall status gate exits 1 because the iGPU Tests (unit) / GPU job failed"
+    }
+  ],
+  "key_errors": [
+    "src/plugins/intel_gpu/tests/unit/test_cases/paged_attention_gpu_test.h:2553: Failure\nThe difference between mem_ptr[i] and std::get<0>(ref_data)[i] is 0.0025634765625, which exceeds tolerance, where\nmem_ptr[i] evaluates to -0.098876953125,\nstd::get<0>(ref_data)[i] evaluates to -0.1014404296875, and\ntolerance evaluates to 0.0020000000949949026.\n at index=32867",
+    "[  FAILED  ] smoke_paged_attention_feature_bidir/paged_attention_feature_test.matches_reference/8, where GetParam() = 376-byte object ... (3099 ms)",
+    "ERROR:test_parallel_runner:Run is not successful\n##[error]Process completed with exit code 255."
+  ],
+  "root_cause": "A single float16 output element of the PagedAttention GPU unit test differs from PagedAttentionReference by 0.00256 (absolute tolerance 0.002) at index 32867 in parameter case /8. The reference value is about -0.1014 and the device value about -0.0989, roughly 2.5 percent relative error. The other 30537 enabled tests passed in the same run. The same test family failed earlier on commit 0445aad (PR #40914) at case /6, index 147456, so the failure recurs across different commits and different parameter cases, and this run is attempt 1 with no rerun. The pattern (one outlier element per failure, fp16 output) points to a nondeterministic or uninitialized read in a PagedAttention GPU kernel or test buffer rather than systematic precision loss, but this is unproven without a reproduction. PR #39420 changes only broadcast_kernel_opt.cpp and broadcast_gpu_test.cpp, and paged_attention_gpu_test.h has no broadcast references, so the PR is not a plausible direct cause. Involvement through a broadcast node in a larger graph was not verified.",
+  "reproduction_steps": "On an Intel iGPU machine with an OpenVINO build that includes ov_gpu_unit_tests: ./ov_gpu_unit_tests --gtest_filter='smoke_paged_attention_feature_bidir/paged_attention_feature_test.matches_reference/*' --gtest_repeat=20. Repeated runs show whether the failure is deterministic or intermittent.",
+  "recommended_actions": [
+    "Treat the signature as recurring: it has now appeared on two commits (0445aad, 413de37) in two parameter cases (/6, /8). Route it to the Intel GPU plugin owners for triage.",
+    "Run --gtest_filter=smoke_paged_attention_feature_bidir/paged_attention_feature_test.matches_reference/* with --gtest_repeat=20 on an iGPU runner to decide whether the failure is deterministic or flaky.",
+    "If it reproduces, inspect the PagedAttention GPU kernels and test buffers for races or uninitialized reads at the reported indices (32867 and 147456), then bisect between 0445aad and 413de37.",
+    "Do not relax the 2e-3 tolerance until the outlier element is explained. Consider whether this signature should be classified as Flaky Test once more evidence is collected."
+  ],
+  "prevention_strategies": "Initialize all PagedAttention GPU test input and output buffers deterministically, and make the reference comparison report the failing element and its neighbourhood. Track recurrence of this signature in the pattern database so a single-element outlier is not silently merged into unrelated failures.",
+  "historical_context": "Same signature d7351e5a6091884e first recorded in run 49267146633 (commit 0445aad, PR #40914, author andrew-k-park): case /6, index 147456, error 0.00279. This run (49393723677, commit 413de37, PR #39420) is occurrence 2: case /8, index 32867, error 0.00256. Both are single-element fp16 tolerance misses in the same test family with no other failures in the suite."
+}

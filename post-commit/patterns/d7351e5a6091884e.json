@@ -4,16 +4,19 @@
   "signature_hash": "d7351e5a6091884e",
   "title": "smoke_paged_attention_feature_bidir matches_reference fails on single-element fp16 tolerance miss (iGPU unit tests)",
   "category": "Code Issue",
-  "count": 1,
+  "count": 2,
   "first_seen": "2026-12-14T11:53:56Z",
-  "last_seen": "2026-12-14T11:53:56Z",
+  "last_seen": "2026-12-14T22:30:02Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/49393723677",
     "https://github.com/openvinotoolkit/openvino/actions/runs/49267146633"
   ],
   "affected_commits": [
+    "413de373bc1377982e01a8529501629575c017ba",
     "0445aad0790902f4b510e2727aa9648c36efd8c2"
   ],
   "recent_timestamps": [
+    "2026-12-14T22:30:02Z",
     "2026-12-14T11:53:56Z"
   ]
 }
