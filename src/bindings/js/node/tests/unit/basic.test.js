@@ -356,6 +356,7 @@ describe("ov basic tests.", () => {
       assert.throws(() => model.input().setNames("renamed_input"), /must be of type Array/);
       assert.throws(() => model.input().setNames(["valid", 1]), /must contain only strings/);
       assert.throws(() => model.input().setNames(["a"], 1), /expects exactly one array argument/);
+      assert.throws(() => new ov.Output().setNames(["a"]));
     });
 
     it("input() methods/properties", () => {

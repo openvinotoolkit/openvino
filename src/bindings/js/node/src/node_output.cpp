@@ -69,6 +69,7 @@ Napi::Value Output<ov::Node>::get_any_name(const Napi::CallbackInfo& info) {
 Napi::Value Output<ov::Node>::set_names(const Napi::CallbackInfo& info) {
     try {
         OPENVINO_ASSERT(info.Length() == 1, "setNames() expects exactly one array argument.");
+        OPENVINO_ASSERT(_output.get_node(), "setNames() called on an uninitialized Output.");
         _output.set_names(js_to_cpp<std::unordered_set<std::string>>(info, 0));
     } catch (const std::exception& e) {
         reportError(info.Env(), e.what());
