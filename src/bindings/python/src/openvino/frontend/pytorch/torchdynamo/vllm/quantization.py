@@ -10,6 +10,7 @@ NNCFConfig pickles into a spawned engine process.
 """
 
 import logging
+import re
 import threading
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any
@@ -27,6 +28,15 @@ _classes_lock = threading.Lock()
 
 # Storage dtype per `bits`; 4-bit is packed two per byte.
 _STORAGE = {4: "uint8", 8: "int8"}
+# A scale in NNCF hook storage, e.g. `__nncf_hooks.post_hooks.model:layers:0:mlp:experts:gate_up_proj__0.0._scale`.
+_HOOK_SCALE = re.compile(r"__nncf_hooks\.post_hooks\.(.+)__\d+\.\d+\._scale")
+
+
+def _is_grouped(module: str, scale_dims: int) -> bool:
+    """Is NNCF's scale for `module` grouped ([..., out, groups, 1]) rather than per channel ([..., out, 1])?"""
+    # Fused 3D experts (`experts.gate_up_proj`) carry a leading experts dim.
+    fused_experts = module.split(".")[-2:-1] == ["experts"]
+    return scale_dims - fused_experts >= 3
 
 
 def _unpack_uint4(packed: "torch.Tensor") -> "torch.Tensor":
@@ -121,6 +131,8 @@ def _define_classes() -> tuple[type[Any], type[Any], type[Any]]:
             self.scale_dtype = getattr(torch, scale_dtype)
             # Empty means every linear layer.
             self.quantized_modules = set(quantized_modules or ())
+            # With an empty list, the modules the checkpoint stores grouped (maybe_update_config); None if unread.
+            self.grouped_in_checkpoint: set[str] | None = None
 
         def __repr__(self) -> str:
             return (f"NNCFConfig(bits={self.bits}, "
@@ -155,10 +167,29 @@ def _define_classes() -> tuple[type[Any], type[Any], type[Any]]:
                 quantized_modules=config.get("quantized_modules", ()),
             )
 
+        def maybe_update_config(self, model_name: str, hf_config: Any = None, revision: str | None = None) -> None:
+            # An empty list can't say whether the experts were compressed (NNCF 3.4 leaves them dense), so read
+            # the checkpoint's scales. Grouped only: NNCFFusedMoEMethod has no per-channel path.
+            if self.quantized_modules:
+                return
+            from vllm.transformers_utils.config import get_safetensors_params_metadata
+
+            metadata = get_safetensors_params_metadata(model_name, revision=revision)
+            if not metadata:
+                # No safetensors header (.pt2): experts count as compressed, like every linear.
+                return
+            self.grouped_in_checkpoint = {
+                module for key, info in metadata.items()
+                if (match := _HOOK_SCALE.fullmatch(key))
+                and _is_grouped(module := match[1].replace(":", "."), len(info["shape"]))}
+
         def apply_vllm_mapper(self, hf_to_vllm_mapper: Any) -> None:
             # `_is_quantized` gets vLLM prefixes; unmapped names would leave renamed models silently dense.
             self.quantized_modules = set(
                 hf_to_vllm_mapper.apply_list(sorted(self.quantized_modules)))
+            if self.grouped_in_checkpoint is not None:
+                self.grouped_in_checkpoint = set(
+                    hf_to_vllm_mapper.apply_list(sorted(self.grouped_in_checkpoint)))
 
         def _is_quantized(self, prefix: str) -> bool:
             """Is the vLLM layer at `prefix` compressed? A fused layer only if all of its sources are."""
@@ -183,12 +214,23 @@ def _define_classes() -> tuple[type[Any], type[Any], type[Any]]:
             return None
 
         def _experts_are_quantized(self, layer: RoutedExperts, prefix: str) -> bool:
-            """Are the routed experts at `prefix` compressed: listed whole (fused 3D) or every per-expert projection?"""
-            if self._is_quantized(prefix):
+            """Are the routed experts at `prefix` compressed: whole, as fused 3D projections, or per expert?"""
+            if self.quantized_modules:
+                names = self.quantized_modules
+            elif self.grouped_in_checkpoint is not None:
+                names = self.grouped_in_checkpoint
+            else:
                 return True
-            projections = (layer.ckpt_gate_proj_name, layer.ckpt_up_proj_name, layer.ckpt_down_proj_name)
-            return all(f"{prefix}.{expert}.{projection}" in self.quantized_modules
-                       for expert in range(layer.moe_config.num_logical_experts) for projection in projections)
+            gate, up, down = layer.ckpt_gate_proj_name, layer.ckpt_up_proj_name, layer.ckpt_down_proj_name
+            layouts = (
+                [prefix],
+                # Fused 3D, as NNCF names it: `experts.gate_up_proj` / `experts.down_proj`.
+                [f"{prefix}.gate_up_proj", f"{prefix}.{down}"],
+                [f"{prefix}.{projection}" for projection in (gate, up, down)],
+                [f"{prefix}.{expert}.{projection}"
+                 for expert in range(layer.moe_config.num_logical_experts) for projection in (gate, up, down)],
+            )
+            return any(all(name in names for name in layout) for layout in layouts)
 
     class NNCFLinearMethod(LinearMethodBase):
         """Declares the compressed parameters, then decodes them per forward."""

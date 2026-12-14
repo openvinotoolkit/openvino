@@ -99,7 +99,9 @@ def moe_tiled(tokens: "torch.Tensor", w1: "torch.Tensor", w3: "torch.Tensor", w2
     down = torch.bmm(gated, w2.transpose(1, 2)).view(experts, -1, hidden)
     routing = torch.zeros_like(tokens[:, :1]).expand(-1, experts)
     routing = routing.scatter(1, topk_ids, topk_weights.to(tokens.dtype))
-    routing = routing.transpose(0, 1).contiguous().view(experts, -1, 1)
+    # unsqueeze, not contiguous().view(): traced by dynamo (nncf_moe_forward), the view's contiguity check guards
+    # N != 1 and compiles a third graph for 1-token steps. OV matches the Unsqueeze as it does the Reshape.
+    routing = routing.transpose(0, 1).unsqueeze(-1)
     return (down * routing).sum(0)
 
 

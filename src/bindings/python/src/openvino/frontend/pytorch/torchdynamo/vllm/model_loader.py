@@ -14,7 +14,7 @@ import logging
 from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, Any
 
-from .quantization import _unpack_uint4
+from .quantization import _is_grouped, _unpack_uint4
 
 if TYPE_CHECKING:
     import torch
@@ -104,6 +104,8 @@ def _attach_int4_embeddings(model: "torch.nn.Module", pending: "dict[str, tuple[
                 None if zero_point is None else F.pad(zero_point.reshape(rows, groups // 2), (0, 0, 0, pad)))
             unloaded.add(f"{module_name}.weight")
             del pending[name]
+            # One table per embedding: a second of the same shape is for another embedding.
+            break
     if pending:
         raise ValueError(f"[OV plugin] {LOAD_FORMAT}: no embedding of the shape of "
                          f"int4 {sorted(pending)}; set OV_INT4_EMBEDDING=0")
@@ -239,6 +241,8 @@ def _define_loader() -> type[Any]:
             model._ov_nncf_int8_weights = {}
             model._ov_nncf_int4_pending = {}
             keep_int4 = _keep_int4_embeddings()
+            # Grouped expert weights whose MoE layer was built dense; reported once, after loading.
+            dense_experts: list[str] = []
             with self._checkpoint(model_config.model) as (keys, get_tensor):
                 for name in sorted(keys):
                     if name.startswith("__nncf_hooks."):
@@ -274,11 +278,18 @@ def _define_loader() -> type[Any]:
                         # Left packed, and the dense weight unloaded; see _attach_int4_embeddings.
                         model._ov_nncf_int4_pending[name] = (stored, scale, zp)
                     else:
+                        if ".experts." in name and _is_grouped(module, scale.dim()):
+                            dense_experts.append(module)
                         if scale.dim() == 2 and name.endswith(_LM_HEAD_SOURCES):
                             # Per-row int8 kept so lm_head and the embedding stay compressed; read by
                             # embedding.install_compressed_embeddings, dropped by _install_ov_lm_head.
                             model._ov_nncf_int8_weights[name] = (stored, scale, zp)
                         yield name, _dequantize(stored, scale, zp, out_dtype)
+            if dense_experts:
+                logger.warning(
+                    "[OV plugin] %s: %d grouped expert weights decompressed to %s, their MoE layers having been "
+                    "built dense; check quantization_config.quantized_modules (first: %s)",
+                    LOAD_FORMAT, len(dense_experts), out_dtype, dense_experts[0])
 
         def load_weights(self, model: "torch.nn.Module", model_config: "ModelConfig") -> None:
             loaded = model.load_weights(self._weights(model, model_config))
