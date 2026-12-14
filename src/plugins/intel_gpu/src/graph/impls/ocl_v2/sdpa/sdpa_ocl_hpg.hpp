@@ -123,7 +123,8 @@ struct SDPAOclTilingRequest {
     SDPAOclTilingStage stage = SDPAOclTilingStage::base;
     size_t k_head_size = 0;
     size_t v_head_size = 0;
-    bool few_heads = false;  // PA MIXED
+    bool few_heads = false;   // PA MIXED
+    bool many_heads = false;  // PA MIXED
     bool shape_agnostic = true;
     int64_t q_len = 0;
     int64_t n_keys = 0;
