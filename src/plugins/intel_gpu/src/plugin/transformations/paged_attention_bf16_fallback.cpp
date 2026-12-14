@@ -33,9 +33,10 @@ PagedAttentionBF16Fallback::PagedAttentionBF16Fallback() {
             return false;
         }
 
-        std::array<ov::element::Type, 3> output_types;
-        std::array<std::set<ov::Input<ov::Node>>, 3> output_consumers;
-        for (size_t i = 0; i < 3; ++i) {
+        constexpr int output_count = 3;
+        std::array<ov::element::Type, output_count> output_types;
+        std::array<std::set<ov::Input<ov::Node>>, output_count> output_consumers;
+        for (int i = 0; i < output_count; ++i) {
             output_types[i] = pa->get_output_element_type(i);
             output_consumers[i] = pa->output(i).get_target_inputs();
         }
@@ -48,13 +49,13 @@ PagedAttentionBF16Fallback::PagedAttentionBF16Fallback() {
             }
         }
 
-        for (int i = 0; i < 3; ++i) {
+        for (int i = 0; i < output_count; ++i) {
             if (i == 0 || output_types[i] == ov::element::bf16) {
                 pa->set_out_type(i, ov::element::f16);
             }
         }
         pa->validate_and_infer_types();
-        for (size_t i = 0; i < 3; ++i) {
+        for (int i = 0; i < output_count; ++i) {
             if (!output_consumers[i].empty() && output_types[i] != pa->get_output_element_type(i)) {
                 auto convert = std::make_shared<ov::op::v0::Convert>(pa->output(i), output_types[i]);
                 convert->set_friendly_name(pa->get_friendly_name() + "/output_" + std::to_string(i) + "_convert");

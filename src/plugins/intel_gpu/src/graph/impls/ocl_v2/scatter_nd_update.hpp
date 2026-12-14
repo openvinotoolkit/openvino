@@ -44,7 +44,7 @@ struct ScatterNDUpdate : public ImplementationManager {
             return false;
         }
 
-        // bf16 is stored as ushort, so the fused ops would see raw bits; only plain copies are supported.
+        // bf16 copies preserve the raw ushort bits. Fused ops do not decode those bits.
         const bool has_bf16 =
             in0_layout.data_type == ov::element::bf16 || in2_layout.data_type == ov::element::bf16 || out_layout.data_type == ov::element::bf16;
         if (has_bf16 && node.has_fused_primitives()) {

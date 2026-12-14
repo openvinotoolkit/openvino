@@ -1248,12 +1248,6 @@ KERNEL(sdpa_opt)(
     #define ATTN_SCALE_BUFFER_ARG
 #endif
 
-// Applying scales to query input improves the accuracy, but leads to performance drop for FP16 KV-cache case,
-// so use it only for compressed version
-#if IS_KV_COMPRESSED
-#define APPLY_SCALES_TO_QUERY 1
-#endif
-
 // Q*K^T score and scale type: f32 until SoftMax on both paths, since f16 loses the differences between large scores
 // and the unscaled scores can leave the f16 range. FlashAttention-2 stores them to its OUTPUT_COMPUTE_TYPE SLM buffer
 // relative to the maximum of their key block (see softmax_scale).
@@ -1630,8 +1624,16 @@ KERNEL(sdpa_opt)(
     #define sglid (uint)get_sub_group_local_id()
     #define sgid (uint)get_sub_group_id()
 
-    // SLM buffer for query inputs
+#ifdef PA_COMPACT_QUERY_SLM
+    // PA reads uncompressed Q and applies the scale after the dot product, so Q can stay in BF16 in SLM.
+    __local INPUT0_TYPE slm_query[K_HEAD_SIZE * TARGET_SEQ_LEN_BLOCK_SIZE];
+    #define STORE_SLM_QUERY(v) (v)
+    #define LOAD_SLM_QUERY(idx) DECODE_INPUT0_COMPUTE_TYPE(slm_query[idx])
+#else
     __local INPUT0_COMPUTE_TYPE slm_query[K_HEAD_SIZE * TARGET_SEQ_LEN_BLOCK_SIZE];
+    #define STORE_SLM_QUERY(v) (DECODE_INPUT0_COMPUTE_TYPE(v) * scale_val)
+    #define LOAD_SLM_QUERY(idx) slm_query[idx]
+#endif
 
     // SLM buffer for intermediate QK results (reused for cross-subgroup FP32 reduction when SG_SCALE_FACTOR > 1)
     __local union {
@@ -1752,7 +1754,9 @@ KERNEL(sdpa_opt)(
 #endif
         uint query_local_offset = k_head_size_idx * TARGET_SEQ_LEN_BLOCK_SIZE;
 
-#if APPLY_SCALES_TO_QUERY
+#ifndef PA_COMPACT_QUERY_SLM
+        // Scaling before QK improves accuracy for compressed KV but is slower for uncompressed KV.
+#if IS_KV_COMPRESSED
 #if HAS_SCALE_INPUT
         const INPUT0_COMPUTE_TYPE scale_val = TO_INPUT0_COMPUTE_TYPE(DECODE_INPUT4_COMPUTE_TYPE(*scale));
 #else
@@ -1761,6 +1765,7 @@ KERNEL(sdpa_opt)(
 #else
         const INPUT0_COMPUTE_TYPE scale_val = INPUT0_VAL_ONE;
 #endif
+#endif
 
         if (seq_idx_end != TARGET_SEQ_LEN_BLOCK_SIZE) {
             #ifdef K_HEAD_SIZE_LEFTOVER
@@ -1768,7 +1773,7 @@ KERNEL(sdpa_opt)(
                 for (uint seq_idx = 0; seq_idx < seq_idx_end; seq_idx++) {
                     INPUT0_TYPE val = BLOCK_READN(INPUT0_TYPE, 1, query_input, query_offset);
 
-                    slm_query[query_local_offset] = DECODE_INPUT0_COMPUTE_TYPE(val) * scale_val;
+                    slm_query[query_local_offset] = STORE_SLM_QUERY(val);
                     query_offset += query_pitch;
                     query_local_offset++;
                 }
@@ -1782,7 +1787,7 @@ KERNEL(sdpa_opt)(
                 if ((int)sglid < valid_workers) {
                     unroll_for (uint seq_idx = 0; seq_idx < seq_idx_end; seq_idx++) {
                         INPUT0_TYPE val = query_input[query_offset];
-                        slm_query[query_local_offset] = DECODE_INPUT0_COMPUTE_TYPE(val) * scale_val;
+                        slm_query[query_local_offset] = STORE_SLM_QUERY(val);
                         query_offset += query_pitch;
                         query_local_offset++;
                     }
@@ -1792,7 +1797,7 @@ KERNEL(sdpa_opt)(
             if (k_sgid * SUBGROUP_SIZE < K_HEAD_SIZE) {
                 for (uint seq_idx = 0; seq_idx < seq_idx_end; seq_idx++) {
                     INPUT0_TYPE val = BLOCK_READN(INPUT0_TYPE, 1, query_input, query_offset);
-                    slm_query[query_local_offset] = DECODE_INPUT0_COMPUTE_TYPE(val) * scale_val;
+                    slm_query[query_local_offset] = STORE_SLM_QUERY(val);
                     query_offset += query_pitch;
                     query_local_offset++;
                 }
@@ -1803,7 +1808,7 @@ KERNEL(sdpa_opt)(
                 if (k_sgid < (K_HEAD_SIZE / SUBGROUP_SIZE)) {
                     unroll_for (uint seq_idx = 0; seq_idx < (TARGET_SEQ_LEN_BLOCK_SIZE / SG_SCALE_FACTOR); seq_idx++) {
                         INPUT0_TYPE val = BLOCK_READN(INPUT0_TYPE, 1, query_input, query_offset);
-                        slm_query[query_local_offset] = DECODE_INPUT0_COMPUTE_TYPE(val) * scale_val;
+                        slm_query[query_local_offset] = STORE_SLM_QUERY(val);
                         query_offset += query_pitch;
                         query_local_offset++;
                     }
@@ -1813,7 +1818,7 @@ KERNEL(sdpa_opt)(
                     unroll_for (uint seq_idx = 0; seq_idx < (TARGET_SEQ_LEN_BLOCK_SIZE / SG_SCALE_FACTOR); seq_idx++) {
                         INPUT0_TYPE val = BLOCK_READN(INPUT0_TYPE, 1, query_input, query_offset);
 
-                        slm_query[query_local_offset] = DECODE_INPUT0_COMPUTE_TYPE(val) * scale_val;
+                        slm_query[query_local_offset] = STORE_SLM_QUERY(val);
                         query_offset += query_pitch;
                         query_local_offset++;
                     }
@@ -1824,7 +1829,7 @@ KERNEL(sdpa_opt)(
                 unroll_for (uint seq_idx = 0; seq_idx < (TARGET_SEQ_LEN_BLOCK_SIZE / SG_SCALE_FACTOR); seq_idx++) {
                     INPUT0_TYPE val = BLOCK_READN(INPUT0_TYPE, 1, query_input, query_offset);
 
-                    slm_query[query_local_offset] = DECODE_INPUT0_COMPUTE_TYPE(val) * scale_val;
+                    slm_query[query_local_offset] = STORE_SLM_QUERY(val);
                     query_offset += query_pitch;
                     query_local_offset++;
                 }
@@ -1847,7 +1852,7 @@ KERNEL(sdpa_opt)(
                 unroll_for (uint seq_idx = 0; seq_idx < TARGET_SEQ_LEN_BLOCK_SIZE; seq_idx++) {
                     INPUT0_TYPE val = BLOCK_READN(INPUT0_TYPE, 1, query_input, query_offset);
 
-                    slm_query[query_local_offset] = DECODE_INPUT0_COMPUTE_TYPE(val) * scale_val;
+                    slm_query[query_local_offset] = STORE_SLM_QUERY(val);
                     query_offset += query_pitch;
                     query_local_offset++;
                 }
@@ -1861,7 +1866,7 @@ KERNEL(sdpa_opt)(
                 if ((int)sglid < valid_workers) {
                     unroll_for (uint seq_idx = 0; seq_idx < TARGET_SEQ_LEN_BLOCK_SIZE; seq_idx++) {
                         INPUT0_TYPE val = query_input[query_offset];
-                        slm_query[query_local_offset] = DECODE_INPUT0_COMPUTE_TYPE(val) * scale_val;
+                        slm_query[query_local_offset] = STORE_SLM_QUERY(val);
                         query_offset += query_pitch;
                         query_local_offset++;
                     }
@@ -1990,8 +1995,8 @@ KERNEL(sdpa_opt)(
                         // qvec_lo[i] = query at head dim (hi + 2*i) for target token sglid
                         // qvec_hi[i] = query at head dim (hi + 2*i + 1) for target token sglid
                         unroll_for (uint i = 0; i < SUBGROUP_SIZE; i++) {
-                            qvec_lo[i] = slm_query[(hi + 2 * i) * TARGET_SEQ_LEN_BLOCK_SIZE + sglid];
-                            qvec_hi[i] = slm_query[(hi + 2 * i + 1) * TARGET_SEQ_LEN_BLOCK_SIZE + sglid];
+                            qvec_lo[i] = LOAD_SLM_QUERY((hi + 2 * i) * TARGET_SEQ_LEN_BLOCK_SIZE + sglid);
+                            qvec_hi[i] = LOAD_SLM_QUERY((hi + 2 * i + 1) * TARGET_SEQ_LEN_BLOCK_SIZE + sglid);
                         }
                         unroll_for (uint key_row_idx = 0; key_row_idx < TARGET_SEQ_LEN_BLOCK_SIZE; key_row_idx++) {
 #ifdef BEAM_TABLE_TYPE
@@ -2015,9 +2020,9 @@ KERNEL(sdpa_opt)(
                         QUERY_VEC qvec_lo, qvec_hi;
                         unroll_for (uint i = 0; i < SUBGROUP_SIZE; i++) {
                             qvec_lo[i] = (hi + 2 * i < K_HEAD_SIZE) ?
-                                slm_query[(hi + 2 * i) * TARGET_SEQ_LEN_BLOCK_SIZE + sglid] : (INPUT0_TYPE)0;
+                                LOAD_SLM_QUERY((hi + 2 * i) * TARGET_SEQ_LEN_BLOCK_SIZE + sglid) : (INPUT0_TYPE)0;
                             qvec_hi[i] = (hi + 2 * i + 1 < K_HEAD_SIZE) ?
-                                slm_query[(hi + 2 * i + 1) * TARGET_SEQ_LEN_BLOCK_SIZE + sglid] : (INPUT0_TYPE)0;
+                                LOAD_SLM_QUERY((hi + 2 * i + 1) * TARGET_SEQ_LEN_BLOCK_SIZE + sglid) : (INPUT0_TYPE)0;
                         }
                         unroll_for (uint key_row_idx = 0; key_row_idx < TARGET_SEQ_LEN_BLOCK_SIZE; key_row_idx++) {
 #ifdef BEAM_TABLE_TYPE
@@ -2052,7 +2057,7 @@ KERNEL(sdpa_opt)(
                     QUERY_VEC queries_vec;
                     uint query_local_offset = (head_idx_index * TARGET_SEQ_LEN_BLOCK_SIZE) + sglid;
                     unroll_for (uint q_row_idx = 0; q_row_idx < TARGET_SEQ_LEN_BLOCK_SIZE; q_row_idx++) {
-                        queries_vec[q_row_idx] = slm_query[query_local_offset];
+                        queries_vec[q_row_idx] = LOAD_SLM_QUERY(query_local_offset);
                         query_local_offset += TARGET_SEQ_LEN_BLOCK_SIZE;
                     }
 
@@ -2080,7 +2085,7 @@ KERNEL(sdpa_opt)(
                     QUERY_VEC queries_vec;
                     uint query_local_offset = (head_idx_index * TARGET_SEQ_LEN_BLOCK_SIZE) + sglid;
                     unroll_for (uint q_row_idx = 0; q_row_idx < K_HEAD_SIZE_LEFTOVER; q_row_idx++) {
-                        queries_vec[q_row_idx] = slm_query[query_local_offset];
+                        queries_vec[q_row_idx] = LOAD_SLM_QUERY(query_local_offset);
                         query_local_offset += TARGET_SEQ_LEN_BLOCK_SIZE;
                     }
                     unroll_for (uint key_row_idx = 0; key_row_idx < TARGET_SEQ_LEN_BLOCK_SIZE; ++key_row_idx) {
@@ -2119,8 +2124,8 @@ KERNEL(sdpa_opt)(
                     for (uint hi = 0; hi + 2 * SUBGROUP_SIZE <= K_HEAD_SIZE; hi += 2 * SUBGROUP_SIZE) {
                         QUERY_VEC_TYPE qvec_lo, qvec_hi;
                         unroll_for (uint i = 0; i < SUBGROUP_SIZE; i++) {
-                            qvec_lo[i] = slm_query[(hi + 2 * i) * TARGET_SEQ_LEN_BLOCK_SIZE + sglid];
-                            qvec_hi[i] = slm_query[(hi + 2 * i + 1) * TARGET_SEQ_LEN_BLOCK_SIZE + sglid];
+                            qvec_lo[i] = LOAD_SLM_QUERY((hi + 2 * i) * TARGET_SEQ_LEN_BLOCK_SIZE + sglid);
+                            qvec_hi[i] = LOAD_SLM_QUERY((hi + 2 * i + 1) * TARGET_SEQ_LEN_BLOCK_SIZE + sglid);
                         }
                         unroll_for (uint key_row_idx = 0; key_row_idx < TARGET_SEQ_LEN_BLOCK_SIZE; key_row_idx++) {
                             KEY_COMPRESSION_SCALE_COMPUTE_TYPE key_lo = 0;
@@ -2148,9 +2153,9 @@ KERNEL(sdpa_opt)(
                         QUERY_VEC_TYPE qvec_lo, qvec_hi;
                         unroll_for (uint i = 0; i < SUBGROUP_SIZE; i++) {
                             qvec_lo[i] = (hi + 2 * i < K_HEAD_SIZE) ?
-                                slm_query[(hi + 2 * i) * TARGET_SEQ_LEN_BLOCK_SIZE + sglid] : (INPUT0_TYPE)0;
+                                LOAD_SLM_QUERY((hi + 2 * i) * TARGET_SEQ_LEN_BLOCK_SIZE + sglid) : (INPUT0_TYPE)0;
                             qvec_hi[i] = (hi + 2 * i + 1 < K_HEAD_SIZE) ?
-                                slm_query[(hi + 2 * i + 1) * TARGET_SEQ_LEN_BLOCK_SIZE + sglid] : (INPUT0_TYPE)0;
+                                LOAD_SLM_QUERY((hi + 2 * i + 1) * TARGET_SEQ_LEN_BLOCK_SIZE + sglid) : (INPUT0_TYPE)0;
                         }
                         unroll_for (uint key_row_idx = 0; key_row_idx < TARGET_SEQ_LEN_BLOCK_SIZE; key_row_idx++) {
                             KEY_COMPRESSION_SCALE_COMPUTE_TYPE key_lo = 0;
@@ -2198,7 +2203,7 @@ KERNEL(sdpa_opt)(
                     QUERY_VEC_TYPE queries_vec;
                     uint query_local_offset = (head_idx_index * TARGET_SEQ_LEN_BLOCK_SIZE) + sglid;
                     unroll_for (uint q_row_idx = 0; q_row_idx < TARGET_SEQ_LEN_BLOCK_SIZE; q_row_idx++) {
-                        queries_vec[q_row_idx] = slm_query[query_local_offset];
+                        queries_vec[q_row_idx] = LOAD_SLM_QUERY(query_local_offset);
                         query_local_offset += TARGET_SEQ_LEN_BLOCK_SIZE;
                     }
 
@@ -2246,7 +2251,7 @@ KERNEL(sdpa_opt)(
                     QUERY_VEC queries_vec;
                     uint query_local_offset = (head_idx_index * TARGET_SEQ_LEN_BLOCK_SIZE) + sglid;
                     unroll_for (uint q_row_idx = 0; q_row_idx < K_HEAD_SIZE_LEFTOVER; q_row_idx++) {
-                        queries_vec[q_row_idx] = slm_query[query_local_offset];
+                        queries_vec[q_row_idx] = LOAD_SLM_QUERY(query_local_offset);
                         query_local_offset += TARGET_SEQ_LEN_BLOCK_SIZE;
                     }
                     unroll_for (uint key_row_idx = 0; key_row_idx < TARGET_SEQ_LEN_BLOCK_SIZE; ++key_row_idx) {
@@ -2281,14 +2286,14 @@ KERNEL(sdpa_opt)(
                         && (curr_seq_idx >= this_work_item_seq_range.min)) {
 #endif  // IS_CAUSAL
 
-#if !APPLY_SCALES_TO_QUERY
+#if !IS_KV_COMPRESSED
 #if HAS_SCALE_INPUT
                         const QK_ACC_TYPE scale_val = TO_QK_ACC_TYPE(DECODE_INPUT4_COMPUTE_TYPE(*scale));
 #else
                         const QK_ACC_TYPE scale_val = TO_QK_ACC_TYPE(STATIC_SCALE_VALUE);
 #endif
                         qk_acc[i] *= scale_val;
-#endif // !APPLY_SCALES_TO_QUERY
+#endif
 
 #ifdef HAS_ALIBI
                         const int alibi_val = (1 - SOURCE_SEQ_LEN) + seq_len + i;
@@ -3108,6 +3113,8 @@ KERNEL(sdpa_opt)(
     }
 }
 
+#undef LOAD_SLM_QUERY
+#undef STORE_SLM_QUERY
 #undef slm_qk_vals
 #undef MASK_VECTOR_TYPE
 #undef QK_ACC_MAD
@@ -3252,3 +3259,5 @@ KERNEL(sdpa_opt_finalization_stage)(
 }
 
 #endif
+
+#undef SINK_VAL

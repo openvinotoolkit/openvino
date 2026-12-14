@@ -293,6 +293,15 @@ inline size_t get_pa_sdpa_opt_slm_size(const kernel_impl_params& params) {
     return slm_query + slm_qk + slm_softmax;
 }
 
+inline bool use_compact_pa_sdpa_opt(const kernel_impl_params& params) {
+    return params.get_input_layout(PagedAttentionInputIdx::QUERY).data_type == data_types::bf16 &&
+           get_pa_sdpa_opt_slm_size(params) > params.get_device_info().max_local_mem_size;
+}
+
+inline size_t get_pa_prefill_sg_scale_factor(const kernel_impl_params& params, size_t v_head_size) {
+    return use_compact_pa_sdpa_opt(params) ? 1 : get_sg_number_scale_factor(params.get_device_info(), v_head_size, SDPAStage::MULTI_TOKENS);
+}
+
 // The small GQA MIXED step where sdpa_ocl serves MIXED on the token-major K page (Xe2+ XMX), so that three kernels can take
 // it: the GQA fallback (paged_attention_opt.cl), pa_small_q_opt.cl and sdpa_ocl (NONE here), each in its own region:
 //   - the fallback reads the KV once per new token and spreads the work over tokens x heads x 256-key partitions: while
@@ -500,7 +509,7 @@ int64_t get_aligned_seq_len(const kernel_impl_params& impl_param, const PagedAtt
 size_t get_partitioning_size(const kernel_impl_params& params, size_t head_size, PagedAttentionStage stage) {
     size_t partition_size = 0;
     if (stage == PagedAttentionStage::PREFILL) {
-        partition_size = head_size * get_sg_number_scale_factor(params.get_device_info(), head_size, SDPAStage::MULTI_TOKENS);
+        partition_size = head_size * get_pa_prefill_sg_scale_factor(params, head_size);
     } else {
         partition_size = seq_len_partition_size;
     }
@@ -1666,6 +1675,15 @@ public:
         // jit.make("TARGET_SEQ_LEN", target_seq_len);
         jit.make("IS_KV_COMPRESSED", 0);
 
+        if (use_compact_pa_sdpa_opt(params)) {
+            // Fit large BF16 heads in SLM without reducing the precision of the QK computation.
+            jit.make("PA_COMPACT_QUERY_SLM", 1);
+            jit.remove("SG_SCALE_FACTOR");
+            jit.make("SG_SCALE_FACTOR", 1);
+            jit.remove("SEQ_LEN_PARTITION_SIZE");
+            jit.make("SEQ_LEN_PARTITION_SIZE", align_to(get_partitioning_size(params, desc->v_head_size, PagedAttentionStage::PREFILL), subgroup_size));
+        }
+
         if (desc->has_token_type_ids) {
             jit.make("HAS_TOKEN_TYPE_IDS", 1);
         }
@@ -1689,7 +1707,7 @@ public:
             const size_t heads_num = desc->heads_num;
             const size_t head_size = desc->v_head_size;
 
-            const size_t sg_num_scale = get_sg_number_scale_factor(params.get_device_info(), head_size, SDPAStage::MULTI_TOKENS);
+            const size_t sg_num_scale = get_pa_prefill_sg_scale_factor(params, head_size);
 
             wgs.global = {heads_num, ceil_div(rtp->paged_attention_aligned_seq_len, get_target_seq_len_block_size()), head_size * sg_num_scale};
             wgs.local = {1, 1, head_size * sg_num_scale};
@@ -1956,7 +1974,7 @@ public:
             rt_params->paged_attention_aligned_seq_len = static_cast<size_t>(get_aligned_seq_len(params, rt_params->stage));
         }
 
-        rt_params->sdpa_opt_seq_len_partition_size = get_seq_len_partition_size(params.get_device_info(), desc->v_head_size, SDPAStage::MULTI_TOKENS);
+        rt_params->sdpa_opt_seq_len_partition_size = align_to(get_partitioning_size(params, desc->v_head_size, PagedAttentionStage::PREFILL), subgroup_size);
 
         if (desc->has_score_aggregation) {
             const auto& input_mem = params.memory_deps;

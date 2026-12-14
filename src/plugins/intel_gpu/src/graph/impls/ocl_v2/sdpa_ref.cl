@@ -430,3 +430,5 @@ KERNEL(sdpa_ref)(
     uint output_offset = OUTPUT_GET_INDEX(b0, b1, target_seq_idx, head_size_idx);
     output[output_offset] = STORE_OUTPUT(acc);
 }
+
+#undef SINK_VAL
