@@ -27,6 +27,7 @@
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/minimum.hpp"
 #include "openvino/op/multiply.hpp"
+#include "openvino/op/pad.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/reduce_mean.hpp"
 #include "openvino/op/reshape.hpp"
@@ -625,11 +626,14 @@ TEST(GroupQueryAttentionValues, present_kv_mode_sizes_present_and_is_overridable
     decompose(growing);
     EXPECT_EQ(growing->get_results()[1]->get_output_partial_shape(0), (PartialShape{1, 2, 7, 8}));
     EXPECT_EQ(growing->get_results()[2]->get_output_partial_shape(0), (PartialShape{1, 2, 7, 8}));
+    EXPECT_EQ(count_ops_of_type<op::v12::Pad>(growing), 2u);
 
     auto runtime = make_present_kv_model(GroupQueryAttentionPresentKV::RUNTIME);
     decompose(runtime);
     EXPECT_TRUE(runtime->get_results()[1]->get_output_partial_shape(0)[2].is_dynamic());
-    EXPECT_GT(count_ops_of_type<op::v8::Slice>(runtime), 0u);
+    // Present is the padded past itself: one Pad per cache, no trimming copy.
+    EXPECT_EQ(count_ops_of_type<op::v12::Pad>(runtime), 2u);
+    EXPECT_TRUE(ov::is_type<op::v3::ScatterUpdate>(runtime->get_results()[1]->get_input_node_shared_ptr(0)));
 
     auto in_place = make_present_kv_model(GroupQueryAttentionPresentKV::GROWING);
     pass::Manager manager;

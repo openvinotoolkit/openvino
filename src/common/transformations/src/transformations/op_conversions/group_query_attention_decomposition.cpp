@@ -154,15 +154,35 @@ ov::OutputVector ov::pass::GroupQueryAttentionDecomposition::decompose(
     }
     auto seqlens_k = get_input(GQAInputs::SEQLENS_K);
 
-    // A present longer than the preallocated past: give the past kv_sequence_length zero rows of headroom so the
-    // in-place write below stays on a static buffer; RUNTIME trims present to its runtime length afterwards.
+    // A present longer than the preallocated past: pad the past to the present length, so the new rows are scattered
+    // in place below and the padded buffer is present itself (one copy, no trim). GROWING adds kv_sequence_length rows;
+    // RUNTIME adds max(total_sequence_length - past_rows, 0), i.e. ONNX Runtime's max(past_rows,
+    // total_sequence_length).
     const auto present_kv = node->get_effective_present_kv();
     if (present_kv != ov::op::internal::GroupQueryAttentionPresentKV::AUTO) {
-        const auto headroom =
-            node->get_output_partial_shape(1)[2].get_max_length() - past_key.get_partial_shape()[2].get_length();
+        const auto past_rows = past_key.get_partial_shape()[2].get_length();
         const auto pads_begin = register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{4}, {0, 0, 0, 0}));
-        const auto pads_end = register_new_node(
-            v0::Constant::create(ov::element::i64, ov::Shape{4}, std::vector<int64_t>{0, 0, headroom, 0}));
+        ov::Output<ov::Node> pads_end;
+        if (present_kv == ov::op::internal::GroupQueryAttentionPresentKV::GROWING) {
+            const auto headroom = node->get_output_partial_shape(1)[2].get_length() - past_rows;
+            pads_end = register_new_node(
+                v0::Constant::create(ov::element::i64, ov::Shape{4}, std::vector<int64_t>{0, 0, headroom, 0}));
+        } else {
+            const auto total = register_new_node<v1::Reshape>(
+                register_new_node<v0::Convert>(get_input(GQAInputs::TOTAL_SEQUENCE_LENGTH), ov::element::i64),
+                register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{1}, {1})),
+                false);
+            const auto headroom = register_new_node<v1::Maximum>(
+                register_new_node<v1::Subtract>(
+                    total,
+                    register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{1}, {past_rows}))),
+                register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{1}, {0})));
+            pads_end = register_new_node<v0::Concat>(
+                ov::OutputVector{register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{2}, {0, 0})),
+                                 headroom,
+                                 register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{1}, {0}))},
+                0);
+        }
         past_key = register_new_node<v12::Pad>(past_key, pads_begin, pads_end, ov::op::PadMode::CONSTANT);
         past_value = register_new_node<v12::Pad>(past_value, pads_begin, pads_end, ov::op::PadMode::CONSTANT);
     }
@@ -406,19 +426,6 @@ ov::OutputVector ov::pass::GroupQueryAttentionDecomposition::decompose(
         present_v = cache.present_value;
         mask_past_seqlen = cache.mask_past_seqlen;
         bias_col_offset = cache.bias_col_offset;
-    }
-    if (present_kv == ov::op::internal::GroupQueryAttentionPresentKV::RUNTIME) {
-        const auto one = register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{1}, {1}));
-        const auto total = register_new_node<v1::Reshape>(
-            register_new_node<v0::Convert>(get_input(GQAInputs::TOTAL_SEQUENCE_LENGTH), ov::element::i64),
-            one,
-            false);
-        const auto past_rows = register_new_node(v0::Constant::create(
-            ov::element::i64,
-            ov::Shape{1},
-            {node->get_input_partial_shape(static_cast<size_t>(GQAInputs::PAST_KEY))[2].get_length()}));
-        present_k = resize_kv_to_capacity(past_rows, present_k, total);
-        present_v = resize_kv_to_capacity(past_rows, present_v, total);
     }
 
     // The explicit attention chain consumes plain (dequantized) K/V, so plugins must not keep a compressed KV for it.
