@@ -4,18 +4,20 @@
     "signature_hash": "1808e665f1f70825",
     "title": "Artifact download fails with ListArtifacts ECONNREFUSED on self-hosted runner",
     "category": "Network",
-    "count": 2,
+    "count": 3,
     "first_seen": "2026-11-20T15:31:55Z",
-    "last_seen": "2026-12-03T12:59:03Z",
+    "last_seen": "2026-12-14T13:13:00Z",
     "recent_run_urls": [
+        "https://github.com/openvinotoolkit/openvino/actions/runs/49284515620",
         "https://github.com/openvinotoolkit/openvino/actions/runs/47107998292",
         "https://github.com/openvinotoolkit/openvino/actions/runs/44759171049"
     ],
     "affected_commits": [
+        "161e98db52855d6aa24544367c7832d6564b9a35",
         "1cd5c9c425e4835d2a5475d3cb2163a0a3024148",
         "e8d09770824e05d1a36fcb5d67fe83edff11921a"
     ],
     "recent_timestamps": [
-        "2026-12-03T12:59:03Z"
+        "2026-12-14T13:13:00Z"
     ]
 }

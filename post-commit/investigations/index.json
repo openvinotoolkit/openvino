@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 224,
+  "total": 225,
   "entries": [
     {
       "investigation_id": "2026-09-23-19-32-29-000-35899229472",
@@ -2279,6 +2279,17 @@
       "category": "External Service",
       "signature_hash": "dd65cb61adea44fb",
       "commit_sha": "0445aad0790902f4b510e2727aa9648c36efd8c2"
+    },
+    {
+      "investigation_id": "2026-12-14-13-13-00-000-49284515620",
+      "run_id": "49284515620",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49284515620",
+      "workflow_name": "Linux ARM64 (Ubuntu 22.04, Python 3.11)",
+      "timestamp": "2026-12-14T13:13:00Z",
+      "title": "Python unit tests fail downloading OpenVINO wheels artifact with ListArtifacts ECONNREFUSED on ARM64 self-hosted runner",
+      "category": "Network",
+      "signature_hash": "1808e665f1f70825",
+      "commit_sha": "161e98db52855d6aa24544367c7832d6564b9a35"
     }
   ]
 }

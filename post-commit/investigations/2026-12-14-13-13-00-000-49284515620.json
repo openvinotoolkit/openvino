@@ -1,0 +1,42 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-14-13-13-00-000-49284515620",
+  "timestamp": "2026-12-14T13:13:00Z",
+  "run_id": "49284515620",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49284515620",
+  "workflow_name": "Linux ARM64 (Ubuntu 22.04, Python 3.11)",
+  "commit_sha": "161e98db52855d6aa24544367c7832d6564b9a35",
+  "pr_number": null,
+  "pr_url": null,
+  "author": null,
+  "category": "Network",
+  "title": "Python unit tests fail downloading OpenVINO wheels artifact with ListArtifacts ECONNREFUSED on ARM64 self-hosted runner",
+  "signature": "Failed to ListArtifacts: Unable to make request: ECONNREFUSED|Network",
+  "signature_hash": "1808e665f1f70825",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Python unit tests / Python unit tests",
+      "conclusion": "failure",
+      "symptom": "Download OpenVINO artifacts (wheels) step failed after 1 min: actions/download-artifact could not list artifact openvino_wheels (ECONNREFUSED)."
+    },
+    {
+      "name": "ci/gha_overall_status_linux_arm64",
+      "conclusion": "failure",
+      "symptom": "Check status of all jobs step exited with code 1 because an upstream job (Python unit tests) failed; secondary failure."
+    }
+  ],
+  "key_errors": [
+    "~~~text\n[VERBOSE] Attempting to fetch artifact with name: 'openvino_wheels'\n##[error]Action failed with error: Failed to ListArtifacts: Unable to make request: ECONNREFUSED\n##[error]Unable to download artifact(s): Failed to ListArtifacts: Unable to make request: ECONNREFUSED\n~~~",
+    "~~~text\n##[error]Process completed with exit code 1.\n~~~"
+  ],
+  "root_cause": "The self-hosted ARM64 runner (aks-linux-8-cores-16gb-arm) could not open a connection to the GitHub Actions artifact service while calling ListArtifacts for the openvino_wheels artifact of run 49284515620. The failure happens before any OpenVINO code runs, and the changed files (20 under src/plugins/intel_cpu) are not involved. This is runner-side network/endpoint connectivity, consistent with the existing ListArtifacts ECONNREFUSED pattern (1808e665f1f70825). The overall-status job failed only as a consequence of the upstream failure.",
+  "reproduction_steps": "N/A (runner network connectivity to GitHub artifact endpoints; not reproducible outside CI). Re-run the failed job on a healthy runner to confirm the artifact download succeeds.",
+  "recommended_actions": [
+    "Re-run the failed 'Python unit tests' job; if it passes, close as transient infrastructure.",
+    "If ECONNREFUSED recurs on aks-linux-*-arm runners, check runner egress/DNS and the GitHub endpoints allowlist for the AKS ARM pool with the infrastructure team.",
+    "Consider adding a retry around the Download OpenVINO artifacts (wheels) step to tolerate transient ListArtifacts connection failures."
+  ],
+  "prevention_strategies": "Add retry with backoff for artifact download steps on self-hosted runners; monitor ECONNREFUSED/ECONNRESET/ENOTFOUND rates per runner pool and alert on clusters of failures.",
+  "historical_context": "Same signature (Failed to ListArtifacts: Unable to make request: ECONNREFUSED) previously recorded in pattern 1808e665f1f70825 (runs 44759171049, 47107998292, 2026-11-20 to 2026-12-03). Related Network patterns: 0c33a04c2cbe783c and b6957c2b9e09de1c (FinalizeArtifact/CreateArtifact ECONNREFUSED), 77303b969eadbc6a (ListArtifacts request timeouts)."
+}
