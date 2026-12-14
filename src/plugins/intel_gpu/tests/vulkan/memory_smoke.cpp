@@ -75,7 +75,7 @@ void check_mapped_non_coherent_locks(cldnn::vulkan::vulkan_engine& engine, cldnn
     ASSERT_NE(mapped, nullptr) << "The non-coherent test requires an active mapping";
     // Exercise the non-coherent policy on devices with coherent mappings or single-byte atoms.
     vulkan_buffer_allocation_access::force_non_coherent(*allocation, atom_size);
-    vulkan_buffer buffer(&engine, byte_layout(static_cast<int64_t>(atom_size)), region, 0, nullptr);
+    vulkan_buffer buffer(&engine, byte_layout(static_cast<int64_t>(atom_size)), region, 0, atom_size, nullptr);
     buffer.fill(stream);
     check_disjoint_locks(engine, buffer, stream, mapped);
     const auto* whole_atom = buffer.lock(stream, cldnn::mem_lock_type::read);
@@ -109,7 +109,7 @@ void check_padded_allocation_fallbacks(cldnn::vulkan::vulkan_engine& engine, cld
     EXPECT_EQ(attempted.back(), padded);
     ASSERT_EQ(region->get_size(), padded) << "Allocation fallback discarded transfer padding";
     vulkan_buffer_allocation_access::force_staging(*region->get_allocation());
-    vulkan_buffer buffer(&engine, byte_layout(requested), region, 0, nullptr);
+    vulkan_buffer buffer(&engine, byte_layout(requested), region, 0, requested, nullptr);
     constexpr uint8_t pattern = 0x5A;
     buffer.fill(stream, pattern);
     std::array<uint8_t, requested> output{};
@@ -219,7 +219,22 @@ TEST(VulkanMemorySmoke, ValidatesBufferAndViewLayouts) {
 
     const auto large_extent = (std::numeric_limits<size_t>::max)() / 4;
     const auto oversized_storage = byte_layout(large_extent);
+    EXPECT_EQ(oversized_storage.bytes_count(), large_extent);
     EXPECT_THROW(engine->allocate_memory(oversized_storage, allocation_type::vk_buffer, false), ov::Exception);
+}
+
+TEST(VulkanMemorySmoke, ReinterpretsBuffersWithinOriginalView) {
+    using namespace cldnn;
+    const auto devices = device_query(engine_types::vulkan, runtime_types::vulkan).get_available_devices();
+    ASSERT_FALSE(devices.empty()) << "No Vulkan GPU detected";
+    auto engine = engine::create(engine_types::vulkan, runtime_types::vulkan, devices.begin()->second);
+    auto buffer = engine->allocate_memory(byte_layout(64), allocation_type::vk_buffer, false);
+    auto view = engine->create_subbuffer(*buffer, byte_layout(16), 8);
+
+    auto smaller = engine->reinterpret_buffer(*view, byte_layout(8));
+    EXPECT_EQ(smaller->size(), 8U);
+    EXPECT_EQ(engine->reinterpret_buffer(*smaller, byte_layout(16))->size(), 16U);
+    EXPECT_THROW(engine->reinterpret_buffer(*smaller, byte_layout(24)), ov::Exception);
 }
 
 TEST(VulkanMemorySmoke, ReportsAllocationLimitWithinDeviceLimits) {

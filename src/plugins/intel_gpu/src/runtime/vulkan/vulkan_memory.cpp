@@ -40,12 +40,15 @@ vulkan_buffer::vulkan_buffer(vulkan_engine* engine,
                              const layout& layout,
                              vulkan_buffer_region::ptr region,
                              VkDeviceSize view_offset,
+                             VkDeviceSize view_capacity,
                              std::shared_ptr<MemoryTracker> memory_tracker)
     : memory(engine, layout, allocation_type::vk_buffer, std::move(memory_tracker)),
       _region(std::move(region)),
-      _view_offset(view_offset) {
-    OPENVINO_ASSERT(_region != nullptr && _view_offset <= _region->get_size() && _bytes_count <= _region->get_size() - _view_offset,
-                    "[GPU][Vulkan] Reinterpreted buffer range exceeds the underlying allocation");
+      _view_offset(view_offset),
+      _view_capacity(view_capacity) {
+    OPENVINO_ASSERT(_region != nullptr && _view_offset <= _region->get_size() && _view_capacity <= _region->get_size() - _view_offset,
+                    "[GPU][Vulkan] Buffer view exceeds the underlying allocation");
+    OPENVINO_ASSERT(_bytes_count <= _view_capacity, "[GPU][Vulkan] Buffer layout exceeds the view capacity");
 }
 
 void vulkan_buffer::validate_range(size_t offset, size_t size, const char* operation) const {

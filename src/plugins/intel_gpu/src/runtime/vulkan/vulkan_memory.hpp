@@ -121,6 +121,8 @@ class vulkan_buffer_region {
 public:
     using ptr = std::shared_ptr<vulkan_buffer_region>;
 
+    vulkan_buffer_region(const vulkan_buffer_region&) = delete;
+    vulkan_buffer_region& operator=(const vulkan_buffer_region&) = delete;
     ~vulkan_buffer_region();
 
     const vulkan_buffer_allocation::ptr& get_allocation() const {
@@ -190,6 +192,7 @@ public:
                   const layout& layout,
                   vulkan_buffer_region::ptr region,
                   VkDeviceSize view_offset,
+                  VkDeviceSize view_capacity,
                   std::shared_ptr<MemoryTracker> memory_tracker);
 
     void* lock(const stream& stream, mem_lock_type type = mem_lock_type::read_write) override;
@@ -222,6 +225,10 @@ public:
         return _view_offset;
     }
 
+    VkDeviceSize get_view_capacity() const {
+        return _view_capacity;
+    }
+
 private:
     void validate_range(size_t offset, size_t size, const char* operation) const;
     bool can_access_mapping(size_t offset, size_t size) const;
@@ -231,6 +238,7 @@ private:
 
     vulkan_buffer_region::ptr _region;
     VkDeviceSize _view_offset = 0;
+    VkDeviceSize _view_capacity = 0;
     mutable std::mutex _lock_mutex;
     vulkan_buffer_allocation::ptr _lock_staging;
     size_t _lock_count = 0;

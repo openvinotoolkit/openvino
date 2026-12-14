@@ -343,15 +343,7 @@ struct layout {
     padding data_padding;
 
     /// Number of bytes needed to store this layout
-    size_t bytes_count() const {
-        if (format == cldnn::format::custom) {
-            auto bytes_of_layout = (ov::element::Type(data_type).bitwidth() * get_linear_size() + 7) >> 3;
-            auto desc_size = format.traits().desc_size;
-            OPENVINO_ASSERT(desc_size > 0, "[GPU] Invalid layout descriptor size: ", desc_size);
-            return desc_size > bytes_of_layout ? desc_size : bytes_of_layout;
-        }
-        return (ov::element::Type(data_type).bitwidth() * get_linear_size() + 7) >> 3;
-    }
+    size_t bytes_count() const;
 
     const cldnn::format& get_format() const;
     const padding& get_padding() const;

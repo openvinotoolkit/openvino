@@ -43,12 +43,8 @@ size_t checked_buffer_byte_size(const layout& layout) {
         }
     }
 
-    // layout::bytes_count() computes the padded storage size in bits before rounding to bytes.
-    const auto element_count = ov::util::shape_size_safe(shape);
-    size_t bits = 0;
-    OPENVINO_ASSERT(
-        element_count.has_value() && !ov::util::mul_overflow(*element_count, type.bitwidth(), bits) && !ov::util::add_overflow(bits, size_t{7}, bits),
-        "[GPU][Vulkan] Buffer layout storage size exceeds the supported range");
+    // Validate the padded element count before layout converts it to bytes.
+    OPENVINO_ASSERT(ov::util::shape_size_safe(shape).has_value(), "[GPU][Vulkan] Buffer layout element count exceeds the supported range");
     return layout.bytes_count();
 }
 
@@ -121,7 +117,7 @@ memory_ptr vulkan_engine::allocate_memory(const layout& layout, allocation_type 
         tracking_address = region.get();
     }
     auto memory_tracker = std::make_shared<MemoryTracker>(this, tracking_address, byte_size, allocation_type::vk_buffer);
-    auto result = std::make_shared<vulkan_buffer>(this, layout, std::move(region), 0, std::move(memory_tracker));
+    auto result = std::make_shared<vulkan_buffer>(this, layout, std::move(region), 0, byte_size, std::move(memory_tracker));
     if (reset || result->is_memory_reset_needed(layout)) {
         result->fill(get_service_stream());
     }
@@ -137,7 +133,7 @@ memory_ptr vulkan_engine::create_subbuffer(const memory& memory, const layout& l
     OPENVINO_ASSERT(source != nullptr && memory.get_engine() == this, "[GPU][Vulkan] Cannot create a subbuffer from memory owned by another backend");
     const auto byte_size = checked_buffer_byte_size(layout);
     OPENVINO_ASSERT(byte_offset <= source->size() && byte_size <= source->size() - byte_offset, "[GPU][Vulkan] Subbuffer range exceeds its parent buffer");
-    return std::make_shared<vulkan_buffer>(this, layout, source->get_region(), source->get_view_offset() + byte_offset, source->get_mem_tracker());
+    return std::make_shared<vulkan_buffer>(this, layout, source->get_region(), source->get_view_offset() + byte_offset, byte_size, source->get_mem_tracker());
 }
 
 memory_ptr vulkan_engine::create_hostbuffer(void* /*address*/, size_t /*size*/, allocation_type /*type*/, layout /*layout*/) {
@@ -152,9 +148,9 @@ memory_ptr vulkan_engine::reinterpret_buffer(const memory& memory, const layout&
     const auto* source = dynamic_cast<const vulkan_buffer*>(&memory);
     OPENVINO_ASSERT(source != nullptr && memory.get_engine() == this, "[GPU][Vulkan] Cannot reinterpret memory owned by another backend");
     const auto byte_size = checked_buffer_byte_size(layout);
-    OPENVINO_ASSERT(source->get_view_offset() <= source->get_region()->get_size() && byte_size <= source->get_region()->get_size() - source->get_view_offset(),
-                    "[GPU][Vulkan] Reinterpreted layout exceeds the underlying allocation");
-    auto result = std::make_shared<vulkan_buffer>(this, layout, source->get_region(), source->get_view_offset(), source->get_mem_tracker());
+    const auto view_capacity = source->get_view_capacity();
+    OPENVINO_ASSERT(byte_size <= view_capacity, "[GPU][Vulkan] Reinterpreted layout exceeds the original view capacity");
+    auto result = std::make_shared<vulkan_buffer>(this, layout, source->get_region(), source->get_view_offset(), view_capacity, source->get_mem_tracker());
     result->from_memory_pool = memory.from_memory_pool;
     return result;
 }
