@@ -25,6 +25,9 @@
 #    include <immintrin.h>
 
 #    include "utils/denormals.hpp"
+#    if defined(OPENVINO_ARCH_X86_64)
+#        include "xbyak/xbyak_util.h"
+#    endif
 #else
 #    define OV_CPU_HAS_MXCSR_INTRINSICS 0
 #endif
@@ -37,21 +40,40 @@
 
 namespace {
 
+// Whether this host can execute the MXCSR intrinsics. Same predicate as compile_model()'s FTZ/DAZ path
+// (plugin.cpp, Plugin::compile_model): some ATOM machines are x86-64 but lack SSE, so a runtime check is needed
+// there. Other targets only get OV_CPU_HAS_MXCSR_INTRINSICS when SSE is guaranteed at compile time.
+bool caller_thread_mxcsr_available() {
+#if OV_CPU_HAS_MXCSR_INTRINSICS && defined(OPENVINO_ARCH_X86_64)
+    static const bool has_sse = Xbyak::util::Cpu().has(Xbyak::util::Cpu::tSSE);
+    return has_sse;
+#else
+    return OV_CPU_HAS_MXCSR_INTRINSICS != 0;
+#endif
+}
+
 // RAII guard: snapshots this thread's MXCSR (FTZ/DAZ) and OpenMP max-thread count on entry, applies
 // denormals_opt_mode, and restores both on scope exit. Protects a caller application thread from
 // having its own state mutated by lazy Stream construction when inference runs inline on it.
 class CallerThreadStateGuard {
 public:
-    explicit CallerThreadStateGuard(ov::intel_cpu::Config::DenormalsOptMode denormals_opt_mode) {
+    // apply_mxcsr == false (no SSE on this host) skips both applying and restoring FTZ/DAZ.
+    CallerThreadStateGuard(ov::intel_cpu::Config::DenormalsOptMode denormals_opt_mode,
+                           [[maybe_unused]] bool apply_mxcsr) {
 #if OV_CPU_HAS_MXCSR_INTRINSICS
-        if (denormals_opt_mode == ov::intel_cpu::Config::DenormalsOptMode::DO_On) {
-            ov::intel_cpu::flush_to_zero(true);
-            ov::intel_cpu::denormals_as_zero(true);
-        } else if (denormals_opt_mode == ov::intel_cpu::Config::DenormalsOptMode::DO_Off) {
-            ov::intel_cpu::flush_to_zero(false);
-            ov::intel_cpu::denormals_as_zero(false);
+        m_apply_mxcsr = apply_mxcsr;
+        if (m_apply_mxcsr) {
+            // Snapshot before any mutation below.
+            m_mxcsr = _mm_getcsr();
+            if (denormals_opt_mode == ov::intel_cpu::Config::DenormalsOptMode::DO_On) {
+                ov::intel_cpu::flush_to_zero(true);
+                ov::intel_cpu::denormals_as_zero(true);
+            } else if (denormals_opt_mode == ov::intel_cpu::Config::DenormalsOptMode::DO_Off) {
+                ov::intel_cpu::flush_to_zero(false);
+                ov::intel_cpu::denormals_as_zero(false);
+            }
+            // DO_Keep: leave this thread's current FTZ/DAZ bits untouched, matching compile_model()'s own behavior.
         }
-        // DO_Keep: leave this thread's current FTZ/DAZ bits untouched, matching compile_model()'s own behavior.
 #endif
 #if OV_THREAD == OV_THREAD_OMP
         // Reapplies the forced thread count on every entry; Stream's own lazy omp_set_num_threads()
@@ -65,7 +87,9 @@ public:
 
     ~CallerThreadStateGuard() {
 #if OV_CPU_HAS_MXCSR_INTRINSICS
-        _mm_setcsr(m_mxcsr);
+        if (m_apply_mxcsr) {
+            _mm_setcsr(m_mxcsr);
+        }
 #endif
 #if OV_THREAD == OV_THREAD_OMP
         omp_set_num_threads(m_omp_max_threads);
@@ -73,10 +97,11 @@ public:
     }
 
 private:
-    // Member initializers run before the constructor body, so state is captured before any mutation.
 #if OV_CPU_HAS_MXCSR_INTRINSICS
-    unsigned int m_mxcsr = _mm_getcsr();
+    bool m_apply_mxcsr = false;
+    unsigned int m_mxcsr = 0;
 #endif
+    // Member initializers run before the constructor body, so state is captured before any mutation.
 #if OV_THREAD == OV_THREAD_OMP
     int m_omp_max_threads = omp_get_max_threads();
 #endif
@@ -89,11 +114,12 @@ public:
     CallerThreadStageExecutor(std::shared_ptr<ov::threading::IStreamsExecutor> stream_executor,
                               ov::intel_cpu::Config::DenormalsOptMode denormals_opt_mode)
         : m_stream_executor(std::move(stream_executor)),
-          m_denormals_opt_mode(denormals_opt_mode) {}
+          m_denormals_opt_mode(denormals_opt_mode),
+          m_apply_mxcsr(caller_thread_mxcsr_available()) {}
 
     void run(ov::threading::Task task) override {
         // Apply denormals handling and restore the caller thread's own OpenMP/MXCSR state afterwards.
-        CallerThreadStateGuard state_guard(m_denormals_opt_mode);
+        CallerThreadStateGuard state_guard(m_denormals_opt_mode, m_apply_mxcsr);
         // The task must not throw through execute(): CPUStreamsExecutor's Defer() pops a task only after it ran and
         // swallows exceptions, so a throwing task would stay at the head of this application thread's queue and be
         // re-run by its next infer(). Catch here and rethrow after execute() returns, instead of relying on
@@ -115,6 +141,7 @@ public:
 private:
     std::shared_ptr<ov::threading::IStreamsExecutor> m_stream_executor;
     ov::intel_cpu::Config::DenormalsOptMode m_denormals_opt_mode;
+    bool m_apply_mxcsr;
 };
 
 }  // namespace
