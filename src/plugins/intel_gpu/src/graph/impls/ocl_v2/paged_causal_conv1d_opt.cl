@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include "include/batch_headers/bf16_utils.cl"
 #include "include/batch_headers/common.cl"
 
 // Token-parallel variant of paged_causal_conv1d_ref.
@@ -84,12 +85,12 @@ KERNEL(paged_causal_conv1d_opt)
     float weight[KERNEL_SIZE];
     const int w_base = h * weight_hidden_stride;
     for (int k = 0; k < KERNEL_SIZE; k++) {
-        weight[k] = convert_float(conv_weight[w_base + k * weight_kernel_stride]);
+        weight[k] = convert_float(DECODE_INPUT2_COMPUTE_TYPE(conv_weight[w_base + k * weight_kernel_stride]));
     }
 
     float bias_val = 0.0f;
 #if HAS_BIAS
-    bias_val = convert_float(conv_bias[h * bias_hidden_stride]);
+    bias_val = convert_float(DECODE_INPUT3_COMPUTE_TYPE(conv_bias[h * bias_hidden_stride]));
 #endif
 
     const int in_h = h * input_hidden_stride;
@@ -131,11 +132,11 @@ KERNEL(paged_causal_conv1d_opt)
         if (is_head) {
             const int read_state_base = read_physical_block * state_block_stride + h * state_hidden_stride;
             for (int k = 1; k < KERNEL_SIZE; k++) {
-                state[k] = convert_float(conv_state_table[read_state_base + k * state_kernel_stride]);
+                state[k] = convert_float(DECODE_INPUT1_COMPUTE_TYPE(conv_state_table[read_state_base + k * state_kernel_stride]));
             }
         } else {
             for (int k = 1; k < KERNEL_SIZE; k++) {
-                state[k] = convert_float(input_embeds[(token_begin + lt_begin - KERNEL_SIZE + k) * input_token_stride + in_h]);
+                state[k] = convert_float(DECODE_INPUT0_COMPUTE_TYPE(input_embeds[(token_begin + lt_begin - KERNEL_SIZE + k) * input_token_stride + in_h]));
             }
         }
 
@@ -145,7 +146,7 @@ KERNEL(paged_causal_conv1d_opt)
             for (int k = 0; k + 1 < KERNEL_SIZE; k++) {
                 state[k] = state[k + 1];
             }
-            state[KERNEL_SIZE - 1] = convert_float(input_embeds[token_idx * input_token_stride + in_h]);
+            state[KERNEL_SIZE - 1] = convert_float(DECODE_INPUT0_COMPUTE_TYPE(input_embeds[token_idx * input_token_stride + in_h]));
 
             float sum = bias_val;
             for (int k = 0; k < KERNEL_SIZE; k++) {
@@ -193,7 +194,7 @@ KERNEL(paged_causal_conv1d_opt)
                         const int state_base = physical_block * state_block_stride + h * state_hidden_stride;
                         const int window_begin = token_begin + lt_event - KERNEL_SIZE + 1;
                         for (int k = 0; k < KERNEL_SIZE; k++) {
-                            const float v = convert_float(input_embeds[(window_begin + k) * input_token_stride + in_h]);
+                            const float v = convert_float(DECODE_INPUT0_COMPUTE_TYPE(input_embeds[(window_begin + k) * input_token_stride + in_h]));
                             conv_state_table[state_base + k * state_kernel_stride] = TO_INPUT1_TYPE(v);
                         }
                     }

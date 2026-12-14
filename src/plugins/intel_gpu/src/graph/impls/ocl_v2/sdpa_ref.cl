@@ -5,6 +5,13 @@
 #include "include/batch_headers/fetch_data.cl"
 #include "include/batch_headers/bf16_utils.cl"
 
+// SINK_DATA_T of a bf16 sink is ushort (its bits); widen it to float instead of converting the integer.
+#if SINK_IS_BF16
+#  define SINK_VAL(x) as_float(((uint)(x)) << 16)
+#else
+#  define SINK_VAL(x) (x)
+#endif
+
 // For bf16 the raw storage is ushort and requires bit-reinterpretation (not a numeric convert)
 // to obtain a usable float value. For all other types the input type is already numerically
 // usable, so we keep the original variable type and use an identity load. This preserves the
@@ -340,7 +347,7 @@ KERNEL(sdpa_ref)(
 
             qk_max = ACCUMULATOR_MAX_FUNC(qk_max, TO_ACCUMULATOR_TYPE(qk_val));
             #ifdef HAS_SINK_INPUT
-            qk_max = ACCUMULATOR_MAX_FUNC(qk_max, TO_ACCUMULATOR_TYPE(sink_ptr[b1]));
+            qk_max = ACCUMULATOR_MAX_FUNC(qk_max, TO_ACCUMULATOR_TYPE(SINK_VAL(sink_ptr[b1])));
             #endif
         }
 
@@ -357,7 +364,7 @@ KERNEL(sdpa_ref)(
             tmp_buf[tmp_buf_offset] = val;
         }
         #ifdef HAS_SINK_INPUT
-        ACCUMULATOR_TYPE val = native_exp(TO_ACCUMULATOR_TYPE(sink_ptr[b1] - qk_max));
+        ACCUMULATOR_TYPE val = native_exp(TO_ACCUMULATOR_TYPE(SINK_VAL(sink_ptr[b1]) - qk_max));
         exp_sum += val;
         #endif
 

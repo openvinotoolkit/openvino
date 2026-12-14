@@ -256,7 +256,7 @@ KERNEL(scatter_elements_update_ref)(OPTIONAL_SHAPE_INFO_ARG
             FUSED_OPS_FIRST_KERNEL;
             output[output_idx] = TO_OUTPUT_TYPE(FUSED_OPS_RESULT_FIRST_KERNEL);
         #else
-            output[output_idx] = ACTIVATION(val, ACTIVATION_PARAMS);
+            output[output_idx] = TO_OUTPUT_TYPE(ACTIVATION(DECODE_INPUT0_COMPUTE_TYPE(val), ACTIVATION_PARAMS));
         #endif
     #else
         #if REDUCE_MODE == MEAN_MODE && USE_INIT_VAL == 0
@@ -384,7 +384,7 @@ KERNEL(scatter_elements_update_ref)(OPTIONAL_SHAPE_INFO_ARG
             FUSED_OPS_SECOND_KERNEL;
             output[output_idx] = TO_OUTPUT_TYPE(FUSED_OPS_RESULT_SECOND_KERNEL);
         #else
-            output[output_idx] = ACTIVATION(val, ACTIVATION_PARAMS);
+            output[output_idx] = TO_OUTPUT_TYPE(ACTIVATION(DECODE_INPUT2_COMPUTE_TYPE(val), ACTIVATION_PARAMS));
         #endif
     #endif
 #elif ITER == 2 && REDUCE_MODE != 0

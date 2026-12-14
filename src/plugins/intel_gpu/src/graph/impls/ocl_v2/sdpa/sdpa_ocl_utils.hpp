@@ -222,6 +222,7 @@ inline void add_pa_adjusted_jit(JitConstants& jit, size_t k_head_size, size_t v_
 
 inline void add_sink_jit(JitConstants& jit, const cldnn::layout& sink) {
     jit.make("SINK_DATA_T", to_ocl_type(sink.data_type));
+    jit.make("SINK_IS_BF16", sink.data_type == ov::element::bf16 ? 1 : 0);
     jit.make("HAS_SINK_INPUT", 1);
 }
 

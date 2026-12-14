@@ -270,6 +270,29 @@ inline bool supports_gqa_multi_tokens_dpas_kernel(const kernel_impl_params& para
     return slm_size <= info.max_local_mem_size;
 }
 
+// Local memory of the sdpa_opt.cl multi-token kernel used by pa_sdpa_opt: slm_query plus the slm_qk_buf union, and the
+// per-subgroup softmax arrays. Only f16 computes in half; bf16 and f32 compute in float, which doubles both buffers.
+inline size_t get_pa_sdpa_opt_slm_size(const kernel_impl_params& params) {
+    const auto& info = params.get_device_info();
+    const auto desc = params.typed_desc<paged_attention>();
+    const size_t k_head_size = desc->k_head_size;
+    const size_t v_head_size = desc->v_head_size;
+    const size_t block_size = get_target_seq_len_block_size();
+    const size_t sg_scale_factor = get_sg_number_scale_factor(info, v_head_size, SDPAStage::MULTI_TOKENS);
+    const size_t partition_size = get_seq_len_partition_size(info, v_head_size, SDPAStage::MULTI_TOKENS);
+    const size_t subgroups_per_wg = partition_size / subgroup_size;
+    const auto compute_size = [](data_types dt) {
+        return dt == data_types::f16 ? sizeof(uint16_t) : sizeof(float);
+    };
+    const size_t query_compute_size = compute_size(params.get_input_layout(PagedAttentionInputIdx::QUERY).data_type);
+    const size_t output_compute_size = compute_size(params.get_output_layout(0).data_type);
+
+    const size_t slm_query = k_head_size * block_size * query_compute_size;
+    const size_t slm_qk = std::max(block_size * partition_size * output_compute_size, block_size * (sg_scale_factor - 1) * v_head_size * sizeof(float));
+    const size_t slm_softmax = (2 * subgroups_per_wg + 5) * block_size * sizeof(float) + subgroups_per_wg * sizeof(int);
+    return slm_query + slm_qk + slm_softmax;
+}
+
 // The small GQA MIXED step where sdpa_ocl serves MIXED on the token-major K page (Xe2+ XMX), so that three kernels can take
 // it: the GQA fallback (paged_attention_opt.cl), pa_small_q_opt.cl and sdpa_ocl (NONE here), each in its own region:
 //   - the fallback reads the KV once per new token and spreads the work over tokens x heads x 256-key partitions: while
@@ -1650,6 +1673,7 @@ public:
         if (desc->has_sink_input) {
             const auto& sink_layout = params.input_layouts[PagedAttentionInputIdx::SINKS];
             jit.make("SINK_DATA_T", to_ocl_type(sink_layout.data_type));
+            jit.make("SINK_IS_BF16", sink_layout.data_type == ov::element::bf16 ? 1 : 0);
             jit.make("HAS_SINK_INPUT", 1);
         }
 
@@ -1738,7 +1762,16 @@ public:
         add_stage(pa_single_token, params);
         add_stage(pa_gqa_single_token, params);
         add_stage(pa_single_token_finalization, params);
-        add_stage(pa_sdpa_opt, params);
+        // pa_sdpa_opt is compiled even where sdpa_ocl serves PREFILL. With a float compute type and a large head size
+        // (e.g. bf16 head 512) its local memory exceeds the device limit and the failing build breaks the whole kernel
+        // batch, so leave it out when it would never be dispatched.
+        bool skip_pa_sdpa_opt = false;
+#ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
+        skip_pa_sdpa_opt = sdpa_ocl_staged(PagedAttentionStage::PREFILL) && get_pa_sdpa_opt_slm_size(params) > params.get_device_info().max_local_mem_size;
+#endif
+        if (!skip_pa_sdpa_opt) {
+            add_stage(pa_sdpa_opt, params);
+        }
 
         // supported() must be decidable from the descriptor / config / environment alone, because an
         // added stage gets COMPILED regardless of whether it is ever dispatched.

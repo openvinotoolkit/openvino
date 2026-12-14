@@ -10,6 +10,13 @@
 #include "include/batch_headers/sub_group_block_write.cl"
 #include "include/batch_headers/sub_group_shuffle.cl"
 
+// SINK_DATA_T of a bf16 sink is ushort (its bits); widen it to float instead of converting the integer.
+#if SINK_IS_BF16
+#  define SINK_VAL(x) as_float(((uint)(x)) << 16)
+#else
+#  define SINK_VAL(x) (x)
+#endif
+
 #if IS_KV_COMPRESSED
 #define KV_DEQUANT_TYPE INPUT0_COMPUTE_TYPE
 #define TO_KV_DEQUANT_TYPE(val) CAT(convert_, KV_DEQUANT_TYPE)(val)
@@ -752,7 +759,7 @@ KERNEL(sdpa_opt)(
             #ifdef HAS_SINK_INPUT
                 // The finalization sums the partitions, so only the first one takes the sink into account.
                 if (partition_idx == 0)
-                    qk_max[seq_idx] = qk_max[seq_idx] > sink_ptr[b1_idx] ? qk_max[seq_idx] : sink_ptr[b1_idx];
+                    qk_max[seq_idx] = qk_max[seq_idx] > SINK_VAL(sink_ptr[b1_idx]) ? qk_max[seq_idx] : SINK_VAL(sink_ptr[b1_idx]);
             #endif
             }
 #else
@@ -786,7 +793,7 @@ KERNEL(sdpa_opt)(
                 qk_max[seq_idx] = qk_max_vals[seq_idx * SUBGROUPS_PER_WG];
             #ifdef HAS_SINK_INPUT
                 if (partition_idx == 0)
-                    qk_max[seq_idx] = qk_max[seq_idx] > sink_ptr[b1_idx] ? qk_max[seq_idx] : sink_ptr[b1_idx];
+                    qk_max[seq_idx] = qk_max[seq_idx] > SINK_VAL(sink_ptr[b1_idx]) ? qk_max[seq_idx] : SINK_VAL(sink_ptr[b1_idx]);
             #endif
             }
 #endif
@@ -826,7 +833,7 @@ KERNEL(sdpa_opt)(
                 exp_sum[seq_idx] = sub_group_reduce_add(exp_sum[seq_idx]);
                 #ifdef HAS_SINK_INPUT
                 if (partition_idx == 0)
-                    exp_sum[seq_idx] += (native_exp(TO_SOFTMAX_ACCUMULATOR_TYPE(sink_ptr[b1_idx] - qk_max[seq_idx])));
+                    exp_sum[seq_idx] += (native_exp(TO_SOFTMAX_ACCUMULATOR_TYPE(SINK_VAL(sink_ptr[b1_idx]) - qk_max[seq_idx])));
                 #endif
             }
 #else
@@ -860,7 +867,7 @@ KERNEL(sdpa_opt)(
                 exp_sum[seq_idx] = qk_sum_vals[seq_idx * SUBGROUPS_PER_WG];
                 #ifdef HAS_SINK_INPUT
                 if (partition_idx == 0)
-                    exp_sum[seq_idx] += (native_exp(TO_SOFTMAX_ACCUMULATOR_TYPE(sink_ptr[b1_idx] - qk_max[seq_idx])));
+                    exp_sum[seq_idx] += (native_exp(TO_SOFTMAX_ACCUMULATOR_TYPE(SINK_VAL(sink_ptr[b1_idx]) - qk_max[seq_idx])));
                 #endif
             }
 #endif
@@ -2974,7 +2981,7 @@ KERNEL(sdpa_opt)(
         // The running max/exp_sum were last written by work item 0 of the final partition; make them visible
         // to every subgroup before they are read below.
         barrier(CLK_LOCAL_MEM_FENCE);
-        SOFTMAX_ACCUMULATOR_TYPE sink_val = TO_SOFTMAX_ACCUMULATOR_TYPE(sink_ptr[b1_idx]);
+        SOFTMAX_ACCUMULATOR_TYPE sink_val = TO_SOFTMAX_ACCUMULATOR_TYPE(SINK_VAL(sink_ptr[b1_idx]));
         unroll_for (uint seq_idx = 0; seq_idx < TARGET_SEQ_LEN_BLOCK_SIZE; seq_idx++) {
             SOFTMAX_ACCUMULATOR_TYPE max_prev = slm_max_val_prev[seq_idx];
             SOFTMAX_ACCUMULATOR_TYPE max_new = SOFTMAX_ACCUMULATOR_MAX_FUNC(max_prev, sink_val);
