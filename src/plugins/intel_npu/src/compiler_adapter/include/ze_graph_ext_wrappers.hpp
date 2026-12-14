@@ -6,7 +6,6 @@
 
 #include <ze_graph_ext.h>
 
-#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -20,12 +19,6 @@
 #include "model_serializer.hpp"
 
 namespace intel_npu {
-
-/**
- * @brief The shape of a graph argument as found in the IR. A dimension equal to the maximum value of "uint64_t" is
- * dynamic.
- */
-using IrShape = std::vector<uint64_t>;
 
 struct GraphDescriptor {
     GraphDescriptor(ze_graph_handle_t handle = nullptr, bool memoryPersistent = false);
@@ -126,10 +119,19 @@ private:
                      std::vector<IODescriptor>& outputs) const;
 
     /**
-     * @brief Adds the descriptor of an argument queried through "pfnGetArgumentProperties4" (graph ext 1.20+).
+        * @brief Queries and adds an argument descriptor using "pfnGetArgumentProperties4" (graph ext 1.20+).
+        * @param graphHandle The graph whose argument is queried.
+        * @param indexUsedByDriver The argument index assigned by the driver.
+        * @param name The driver-reported argument name.
+        * @param metadata IR metadata for graph ext 1.20-1.21; absent for compiler-added arguments and graph ext 1.22+,
+        *        which reports shape through "ze_graph_argument_shape_t".
+        * @param inputs Receives the descriptor if the argument is an input.
+        * @param outputs Receives the descriptor if the argument is an output.
      */
     void getMetadataFromProperties4(ze_graph_handle_t graphHandle,
                                     uint32_t indexUsedByDriver,
+                                    std::string name,
+                                    const std::optional<ze_graph_argument_metadata_t>& metadata,
                                     std::vector<IODescriptor>& inputs,
                                     std::vector<IODescriptor>& outputs) const;
 
@@ -142,8 +144,7 @@ private:
                                     std::vector<IODescriptor>& outputs) const;
 
     /**
-     * @brief Queries the whole answer of "pfnGetArgumentNames" (graph ext 1.20+).
-     * @return The answer as given by the driver, empty if there is none.
+     * @brief Queries the whole answer of "pfnGetArgumentNames" (graph ext 1.20+), whatever its content.
      */
     std::vector<char> queryArgumentNames(ze_graph_handle_t graphHandle,
                                          uint32_t indexUsedByDriver,
@@ -152,7 +153,6 @@ private:
     /**
      * @brief Queries a single name of a graph argument through "pfnGetArgumentNames" (graph ext 1.20+).
      * @param fieldName Only used for reporting a malformed driver answer.
-     * @return The name, empty if the driver gave none.
      */
     std::string getArgumentName(ze_graph_handle_t graphHandle,
                                 uint32_t indexUsedByDriver,
@@ -160,13 +160,12 @@ private:
                                 const char* fieldName) const;
 
     /**
-     * @brief Queries the IR shape of a graph argument through "pfnGraphGetArgumentMetadata" (graph ext before 1.22).
-     * @param name The name of the argument, as given by the driver.
+     * @brief Queries the IR metadata of a graph argument.
      * @return `std::nullopt` for the arguments added by the compiler, which have no counterpart in the IR.
      */
-    std::optional<IrShape> getArgumentIrShape(ze_graph_handle_t graphHandle,
-                                              uint32_t indexUsedByDriver,
-                                              std::string_view name) const;
+    std::optional<ze_graph_argument_metadata_t> getArgumentMetadata(ze_graph_handle_t graphHandle,
+                                                                    uint32_t indexUsedByDriver,
+                                                                    std::string_view name) const;
 
     void initializeGraphThroughCommandList(ze_graph_handle_t graphHandle) const;
 
@@ -194,30 +193,38 @@ IODescriptor createIODescriptorFromLevelZero(uint32_t indexUsedByDriver,
                                              const std::optional<ze_graph_argument_metadata_t>& metadata);
 
 /**
- * @brief Same as the previous overload, but for graph ext 1.20+ where the names, the IR shape and the rank are not part
- * of the properties structure.
+ * @brief Same as the first overload, but for graph ext 1.20+ where the names are not part of the properties structure.
  *
- * @param arg The Level Zero structure from which the precision, the dimensions and the strides support are extracted.
- * The strides support is looked for in its "pNext" chain.
+ * @param arg The Level Zero structure from which the precision, the shape and the strides support are extracted.
  * @param name The name of the argument, as returned for "ZE_GRAPH_ARGUMENT_NAME".
  * @param debugFriendlyName The name returned for "ZE_GRAPH_ARGUMENT_DEBUG_FRIENDLY_NAME".
  * @param associatedTensorNames The names returned for "ZE_GRAPH_ARGUMENT_ASSOCIATED_TENSOR_NAMES", already split.
- * @param irShape The IR shape of the argument, absent for an argument added by the compiler.
- * @param reportedRank The rank reported by graph ext 1.22+, absent before. Without it the rank is the one of the IR
- * shape or, if there is none, the one left after dropping the trailing zeros of the dimensions.
+ * @param metadata The IR metadata of the argument, from which the rank is taken. Unlike in the first overload "arg"
+ * does not report it. For an argument added by the compiler it is absent and the rank is the one of the dimensions,
+ * exact only if the driver pads the unused ones with zeros.
  */
 IODescriptor createIODescriptorFromLevelZero(uint32_t indexUsedByDriver,
                                              const ze_graph_argument_properties_4_t& arg,
                                              std::string name,
                                              std::string debugFriendlyName,
                                              std::unordered_set<std::string> associatedTensorNames,
-                                             const std::optional<IrShape>& irShape,
-                                             std::optional<uint32_t> reportedRank = std::nullopt);
+                                             const std::optional<ze_graph_argument_metadata_t>& metadata);
+
+/**
+ * @brief Same as the previous overload, using the explicit rank and IR shape reported by graph ext 1.22.
+ */
+IODescriptor createIODescriptorFromLevelZero(uint32_t indexUsedByDriver,
+                                             const ze_graph_argument_properties_4_t& arg,
+                                             const ze_graph_argument_shape_t& shape,
+                                             std::string name,
+                                             std::string debugFriendlyName,
+                                             std::unordered_set<std::string> associatedTensorNames);
 
 /**
  * @brief Splits the answer of "ZE_GRAPH_ARGUMENT_ASSOCIATED_TENSOR_NAMES" into a set of names.
- * @details "ze_graph_ext.h" documents a comma separated list ending with a NUL, which is not part of the last name.
- * Empty entries are dropped.
+ * @details "ze_graph_ext.h" documents a comma separated list ending with a NUL. Some drivers return NUL padded fixed
+ * size slots instead (a driver bug, the layout of the 1.19 structure), recognized by a NUL before the last byte. Commas
+ * separate names only in the documented layout, so a name holding one is split there. Empty entries are dropped.
  */
 std::unordered_set<std::string> parseTensorNames(std::string_view names);
 

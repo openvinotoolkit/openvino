@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 #include <stdlib.h>
 
+#include <algorithm>
 #include <common_test_utils/test_assertions.hpp>
 #include <tuple>
 
@@ -240,6 +241,32 @@ TEST_P(ZeroGraphMetadataTests, GetNetworkMetaOfGraphExt1_22MatchesGraphExt1_19) 
 
     expectSameDescriptors(actual.inputs, expected.inputs);
     expectSameDescriptors(actual.outputs, expected.outputs);
+}
+
+TEST_P(ZeroGraphMetadataTests, GetNetworkMetaReportsRankForCompilerAddedSixDimensionalStates) {
+    NPU_SKIP_IF_GRAPH_EXT_LOWER_THAN(1, 22);
+    const ov::Shape stateShape{1, 3, 24, 24, 1, 1};
+    model = createModelWithStates(ov::element::f32, stateShape);
+    serializeIR();
+
+    OV_ASSERT_NO_THROW(graphDescriptor = zeGraphExt->getGraphDescriptor(serializedIR, "", bypassUmdCache()));
+    NetworkMetadata metadata;
+    OV_ASSERT_NO_THROW(metadata = zeGraphExt->getNetworkMeta(graphDescriptor));
+
+    const auto stateInput = std::find_if(metadata.inputs.begin(), metadata.inputs.end(), [](const IODescriptor& item) {
+        return item.isStateInput;
+    });
+    const auto stateOutput =
+        std::find_if(metadata.outputs.begin(), metadata.outputs.end(), [](const IODescriptor& item) {
+            return item.isStateOutput;
+        });
+
+    ASSERT_NE(stateInput, metadata.inputs.end());
+    ASSERT_NE(stateOutput, metadata.outputs.end());
+    EXPECT_EQ(stateInput->shapeFromCompiler, ov::PartialShape(stateShape));
+    EXPECT_EQ(stateOutput->shapeFromCompiler, ov::PartialShape(stateShape));
+    EXPECT_FALSE(stateInput->shapeFromIRModel.has_value());
+    EXPECT_FALSE(stateOutput->shapeFromIRModel.has_value());
 }
 
 TEST_P(ZeroGraphMetadataTests, GetNetworkMetaPreservesScalarIrShape) {
@@ -728,6 +755,14 @@ INSTANTIATE_TEST_SUITE_P(smoke_BehaviorTest,
                                             ::testing::Values(ZE_GRAPH_EXT_VERSION_1_22)),
                          ZeroGraphTest::getTestCaseName);
 
+// QoS handling does not depend on the graph extension version, so only the current one is used.
+INSTANTIATE_TEST_SUITE_P(smoke_BehaviorTest,
+                         ZeroGraphQosTest,
+                         ::testing::Combine(::testing::Values(ov::test::utils::DEVICE_NPU),
+                                            ::testing::ValuesIn(emptyConfigsTests),
+                                            ::testing::Values(ZE_GRAPH_EXT_VERSION_CURRENT)),
+                         ZeroGraphTest::getTestCaseName);
+
 INSTANTIATE_TEST_SUITE_P(smoke_BehaviorTest,
                          IsOptionSupported,
                          ::testing::Combine(::testing::Values(ov::test::utils::DEVICE_NPU),
@@ -740,14 +775,6 @@ INSTANTIATE_TEST_SUITE_P(smoke_BehaviorTest,
                          ::testing::Combine(::testing::Values(ov::test::utils::DEVICE_NPU),
                                             ::testing::ValuesIn(emptyConfigsTests),
                                             graphExtVersions),
-                         ZeroGraphTest::getTestCaseName);
-
-// QoS handling does not depend on the graph extension version, so only the current one is used.
-INSTANTIATE_TEST_SUITE_P(smoke_BehaviorTest,
-                         ZeroGraphQosTest,
-                         ::testing::Combine(::testing::Values(ov::test::utils::DEVICE_NPU),
-                                            ::testing::ValuesIn(emptyConfigsTests),
-                                            ::testing::Values(ZE_GRAPH_EXT_VERSION_CURRENT)),
                          ZeroGraphTest::getTestCaseName);
 
 }  // namespace
