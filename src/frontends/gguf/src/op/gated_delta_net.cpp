@@ -410,9 +410,9 @@ static std::pair<Output<Node>, Output<Node>> gdn_scan(const NodeContext& context
     Output<Node> replay_count_m;
     if (replay_count.get_node_shared_ptr()) {
         const auto replay_shape = replay_count.get_partial_shape();
-        FRONT_END_OP_CONVERSION_CHECK(replay_shape.rank() == 1 && replay_shape[0].is_static() &&
-                                          replay_shape[0].get_length() == B,
-                                      "GATED_DELTA_NET replay count must have one value per sequence");
+        FRONT_END_OP_CONVERSION_CHECK(
+            replay_shape.rank() == 1 && replay_shape[0].is_static() && replay_shape[0].get_length() == B,
+            "GATED_DELTA_NET replay count must have one value per sequence");
         auto replay_matrix = std::make_shared<ov::op::v1::Reshape>(
             std::make_shared<ov::op::v0::Convert>(replay_count, ov::element::i64),
             ov::op::v0::Constant::create(ov::element::i64, {2}, std::vector<int64_t>{B, 1}),

@@ -3606,9 +3606,7 @@ TEST(GGUFOps, GatedDeltaNetReplaySkipsNonfiniteUnusedSlots) {
     std::fill_n(inputs["pend_gb"].data<float>(), 2 * N * H, nan);
     const auto actual = run_on_cpu(model, inputs);
     ASSERT_EQ(actual.get_shape(), expected.get_shape());
-    expect_near(actual,
-                std::vector<float>(expected.data<float>(), expected.data<float>() + expected.get_size()),
-                0.0f);
+    expect_near(actual, std::vector<float>(expected.data<float>(), expected.data<float>() + expected.get_size()), 0.0f);
 }
 
 TEST(GGUFOps, GatedDeltaNetRefMultiHead) {
@@ -5300,33 +5298,24 @@ TEST(GGUFOps, Im2colDynamicRectangularGridsMatchCPU) {
 namespace {
 
 std::pair<std::shared_ptr<ov::Model>, std::shared_ptr<ov::Model>> make_im2col_fusion_models(bool both_orders,
-                                                                                           bool preserve_f32) {
+                                                                                            bool preserve_f32) {
     using ov::op::v0::Constant;
     auto image = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 1, 2, 2});
     image->set_friendly_name("image");
     image->output(0).set_names({"image"});
     const auto zero_pads = Constant::create(ov::element::i64, {4}, {0, 0, 0, 0});
     auto pad = std::make_shared<ov::op::v1::Pad>(image, zero_pads, zero_pads, ov::op::PadMode::CONSTANT);
-    auto patches = std::make_shared<ov::op::v3::ExtractImagePatches>(
-        pad,
-        ov::Shape{2, 2},
-        ov::Strides{1, 1},
-        ov::Shape{1, 1},
-        ov::op::PadType::VALID);
-    auto t1 = std::make_shared<ov::op::v1::Transpose>(
-        patches,
-        Constant::create(ov::element::i64, {4}, {0, 2, 3, 1}));
-    auto split = std::make_shared<ov::op::v1::Reshape>(
-        t1,
-        Constant::create(ov::element::i64, {5}, {0, 0, 0, 4, 1}),
-        true);
-    auto t2 = std::make_shared<ov::op::v1::Transpose>(
-        split,
-        Constant::create(ov::element::i64, {5}, {0, 1, 2, 4, 3}));
-    auto unfold = std::make_shared<ov::op::v1::Reshape>(
-        t2,
-        Constant::create(ov::element::i64, {4}, {0, 0, 0, 4}),
-        true);
+    auto patches = std::make_shared<ov::op::v3::ExtractImagePatches>(pad,
+                                                                     ov::Shape{2, 2},
+                                                                     ov::Strides{1, 1},
+                                                                     ov::Shape{1, 1},
+                                                                     ov::op::PadType::VALID);
+    auto t1 = std::make_shared<ov::op::v1::Transpose>(patches, Constant::create(ov::element::i64, {4}, {0, 2, 3, 1}));
+    auto split =
+        std::make_shared<ov::op::v1::Reshape>(t1, Constant::create(ov::element::i64, {5}, {0, 0, 0, 4, 1}), true);
+    auto t2 = std::make_shared<ov::op::v1::Transpose>(split, Constant::create(ov::element::i64, {5}, {0, 1, 2, 4, 3}));
+    auto unfold =
+        std::make_shared<ov::op::v1::Reshape>(t2, Constant::create(ov::element::i64, {4}, {0, 0, 0, 4}), true);
     auto kernel = Constant::create(ov::element::f32, {1, 1, 2, 4}, {1, 2, 3, 4, 5, 6, 7, 8});
     auto reference_image = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 1, 2, 2});
     reference_image->set_friendly_name("image");
@@ -5346,18 +5335,15 @@ std::pair<std::shared_ptr<ov::Model>, std::shared_ptr<ov::Model>> make_im2col_fu
         }
         matmul_outputs.push_back(matmul);
 
-        auto conv_weights = std::make_shared<ov::op::v1::Reshape>(
-            kernel,
-            Constant::create(ov::element::i64, {4}, {2, 1, 2, 2}),
-            false);
-        auto conv = std::make_shared<ov::op::v1::Convolution>(
-            reference_image,
-            conv_weights,
-            ov::Strides{1, 1},
-            ov::CoordinateDiff{0, 0},
-            ov::CoordinateDiff{0, 0},
-            ov::Strides{1, 1},
-            ov::op::PadType::EXPLICIT);
+        auto conv_weights =
+            std::make_shared<ov::op::v1::Reshape>(kernel, Constant::create(ov::element::i64, {4}, {2, 1, 2, 2}), false);
+        auto conv = std::make_shared<ov::op::v1::Convolution>(reference_image,
+                                                              conv_weights,
+                                                              ov::Strides{1, 1},
+                                                              ov::CoordinateDiff{0, 0},
+                                                              ov::CoordinateDiff{0, 0},
+                                                              ov::Strides{1, 1},
+                                                              ov::op::PadType::EXPLICIT);
         if (preserve_f32) {
             ov::disable_conversion(conv, ov::element::f16);
             ov::disable_conversion(conv, ov::element::bf16);
@@ -5365,8 +5351,8 @@ std::pair<std::shared_ptr<ov::Model>, std::shared_ptr<ov::Model>> make_im2col_fu
         auto transposed = std::make_shared<ov::op::v1::Transpose>(
             conv,
             Constant::create(ov::element::i64,
-                            {4},
-                            kernel_first ? std::vector<int64_t>{1, 0, 2, 3} : std::vector<int64_t>{0, 2, 3, 1}));
+                             {4},
+                             kernel_first ? std::vector<int64_t>{1, 0, 2, 3} : std::vector<int64_t>{0, 2, 3, 1}));
         auto result = std::make_shared<ov::op::v1::Reshape>(
             transposed,
             Constant::create(ov::element::i64,
@@ -5397,8 +5383,7 @@ TEST_F(TransformationTestsF, Im2colMatMulFusionMatchesReference) {
     inference_manager.register_pass<ov::frontend::gguf::pass::FuseIm2colMatMulToConvolution>();
     inference_manager.run_passes(inference_model);
 
-    const auto inputs = std::map<std::string, ov::Tensor>{
-        {"image", make_f32_tensor({1, 1, 2, 2}, {1, 2, 3, 4})}};
+    const auto inputs = std::map<std::string, ov::Tensor>{{"image", make_f32_tensor({1, 1, 2, 2}, {1, 2, 3, 4})}};
     const auto actual = run_all_on_cpu(inference_model, inputs);
     const auto expected = run_all_on_cpu(model_ref, inputs);
     ASSERT_EQ(actual.size(), expected.size());
@@ -5496,14 +5481,18 @@ TEST(GGUFOps, Im2colMatMulFusesToConvolution) {
             manager.register_pass<ov::frontend::gguf::pass::FuseIm2colMatMulToConvolution>();
             manager.run_passes(fused);
             const auto nodes = fused->get_ops();
-            EXPECT_EQ(std::count_if(nodes.begin(), nodes.end(), [](const auto& node) {
-                          return ov::is_type<ov::op::v1::Convolution>(node);
-                      }),
+            EXPECT_EQ(std::count_if(nodes.begin(),
+                                    nodes.end(),
+                                    [](const auto& node) {
+                                        return ov::is_type<ov::op::v1::Convolution>(node);
+                                    }),
                       1u);
-            EXPECT_EQ(std::count_if(nodes.begin(), nodes.end(), [](const auto& node) {
-                          return ov::is_type<ov::op::v3::ExtractImagePatches>(node) ||
-                                 ov::is_type<ov::op::v0::MatMul>(node);
-                      }),
+            EXPECT_EQ(std::count_if(nodes.begin(),
+                                    nodes.end(),
+                                    [](const auto& node) {
+                                        return ov::is_type<ov::op::v3::ExtractImagePatches>(node) ||
+                                               ov::is_type<ov::op::v0::MatMul>(node);
+                                    }),
                       0u);
             for (const auto& shape : c.images) {
                 std::vector<float> image(ov::shape_size(shape));
@@ -5539,9 +5528,8 @@ TEST_F(TransformationTestsF, Im2colMatMulRejectsMismatchedReductionWidth) {
     auto weights = ov::op::v0::Constant::create(ov::element::f32, {1, 1, 3, 2}, std::vector<float>(6, 1.f));
     auto matmul_kernel_first = std::make_shared<ov::op::v0::MatMul>(weights, patches, false, true);
     auto matmul_kernel_second = std::make_shared<ov::op::v0::MatMul>(patches, weights, false, true);
-    model = std::make_shared<ov::Model>(
-        ov::OutputVector{matmul_kernel_first, matmul_kernel_second},
-        unfold->get_parameters());
+    model = std::make_shared<ov::Model>(ov::OutputVector{matmul_kernel_first, matmul_kernel_second},
+                                        unfold->get_parameters());
     manager.register_pass<ov::frontend::gguf::pass::FuseIm2colMatMulToConvolution>();
 }
 
@@ -5595,9 +5583,7 @@ TEST_F(TransformationTestsF, ArgsortPrefixViewsFuseToTopK) {
         ASSERT_EQ(actual[output].get_shape(), expected[output].get_shape());
         const auto* actual_values = actual[output].data<int32_t>();
         const auto* expected_values = expected[output].data<int32_t>();
-        EXPECT_TRUE(std::equal(actual_values,
-                               actual_values + actual[output].get_size(),
-                               expected_values));
+        EXPECT_TRUE(std::equal(actual_values, actual_values + actual[output].get_size(), expected_values));
     }
 }
 
