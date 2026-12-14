@@ -483,6 +483,8 @@ set(GPU_KERNEL_SELECTOR_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/kernels/permute/permute_kernel_f_y_axes.h
     ${CMAKE_CURRENT_LIST_DIR}/kernels/permute/permute_kernel_ref.cpp
     ${CMAKE_CURRENT_LIST_DIR}/kernels/permute/permute_kernel_ref.h
+    ${CMAKE_CURRENT_LIST_DIR}/kernels/permute/permute_kernel_spatial_rotate.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/kernels/permute/permute_kernel_spatial_rotate.h
     ${CMAKE_CURRENT_LIST_DIR}/kernels/permute/permute_kernel_selector.cpp
     ${CMAKE_CURRENT_LIST_DIR}/kernels/permute/permute_kernel_selector.h
     ${CMAKE_CURRENT_LIST_DIR}/kernels/permute/permute_kernel_tile_8x8_4x4.cpp
@@ -942,6 +944,7 @@ set(GPU_KERNEL_SELECTOR_CL_KERNELS
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/permute_bfzyx_to_bfyxz.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/permute_f_y_axes.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/permute_ref.cl
+    ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/permute_spatial_rotate.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/permute_tile_8x8_4x4.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/permute_tile_8x8_4x4_fsv.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/permute_xy_swap.cl

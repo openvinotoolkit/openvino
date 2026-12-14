@@ -7,6 +7,7 @@
 #include "random_generator.hpp"
 
 #include <intel_gpu/primitives/input_layout.hpp>
+#include <intel_gpu/primitives/activation.hpp>
 #include <intel_gpu/primitives/implementation_desc.hpp>
 #include <intel_gpu/primitives/permute.hpp>
 #include <intel_gpu/primitives/reorder.hpp>
@@ -2938,3 +2939,83 @@ TEST(permute_gpu_dynamic, shape_agnostic_021_to_fsv16_f16) {
 TEST(permute_gpu_dynamic, shape_agnostic_nhwc_to_nchw_fsv16_f16) {
     test_permute_dynamic_to_fsv16({0, 3, 1, 2}, {1, -1, -1, 24}, {{1, 4, 6, 24}, {1, 7, 3, 24}, {1, 4, 6, 24}});
 }
+
+// 5D spatial rotations (OV orders [0,1,4,2,3] / [0,1,3,4,2]) through permute_spatial_rotate,
+// optionally with a fused sigmoid, checked against a direct index-mapping reference.
+struct permute_spatial_rotate_params {
+    data_types dt;
+    format fmt;
+    std::vector<uint16_t> order;
+    ov::Shape shape;  // b, f, z, y, x
+    bool fuse_sigmoid;
+};
+
+class permute_spatial_rotate_test : public ::testing::TestWithParam<permute_spatial_rotate_params> {};
+
+TEST_P(permute_spatial_rotate_test, run) {
+    const auto p = GetParam();
+    auto& engine = get_test_engine();
+
+    const layout in_l{ov::PartialShape(p.shape), p.dt, format::bfzyx};
+    tests::random_generator rg(GET_SUITE_NAME);
+    auto src = rg.generate_random_1d<float>(ov::shape_size(p.shape), -4.f, 4.f);
+    auto input = engine.allocate_memory(in_l);
+    if (p.dt == data_types::f16) {
+        std::vector<ov::float16> h(src.begin(), src.end());
+        set_values(input, h);
+        for (size_t i = 0; i < src.size(); ++i)
+            src[i] = static_cast<float>(h[i]);
+    } else {
+        set_values(input, src);
+    }
+
+    topology topo;
+    topo.add(input_layout("input", in_l));
+    topo.add(reorder("to_fmt", input_info("input"), p.fmt, p.dt));
+    topo.add(permute("perm", input_info("to_fmt"), p.order));
+    std::string last = "perm";
+    if (p.fuse_sigmoid) {
+        topo.add(activation("act", input_info("perm"), activation_func::logistic));
+        last = "act";
+    }
+    topo.add(reorder("out", input_info(last), format::bfzyx, data_types::f32));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::force_implementations(
+        ov::intel_gpu::ImplForcingMap{{"perm", {p.fmt, "permute_spatial_rotate", impl_types::ocl}}}));
+    network net(engine, topo, config);
+    net.set_input_data("input", input);
+    // A redundant output reorder may be removed and "perm" renamed, so look the kernel up by name.
+    bool found = false;
+    for (const auto& info : net.get_primitives_info())
+        found |= info.kernel_id.find("permute_spatial_rotate") != std::string::npos;
+    ASSERT_TRUE(found);
+
+    auto output = net.execute().at("out").get_memory();
+    mem_lock<float> out(output, get_test_stream());
+
+    ov::Shape out_shape(5);
+    for (size_t i = 0; i < 5; ++i)
+        out_shape[i] = p.shape[p.order[i]];
+    const auto in_strides = ov::row_major_strides(p.shape);
+    const auto out_strides = ov::row_major_strides(out_shape);
+    const float tol = p.dt == data_types::f16 ? 2e-3f : 1e-6f;
+
+    for (size_t o = 0; o < ov::shape_size(out_shape); ++o) {
+        size_t in_idx = 0;
+        for (size_t k = 0; k < 5; ++k)
+            in_idx += ((o / out_strides[k]) % out_shape[k]) * in_strides[p.order[k]];
+        float ref = src[in_idx];
+        if (p.fuse_sigmoid)
+            ref = 1.f / (1.f + std::exp(-ref));
+        ASSERT_NEAR(out[o], ref, tol) << "output index " << o;
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(permute_spatial_rotate, permute_spatial_rotate_test,
+    ::testing::Values(
+        permute_spatial_rotate_params{data_types::f32, format::bfzyx, {0, 1, 4, 2, 3}, {1, 2, 37, 21, 45}, false},
+        permute_spatial_rotate_params{data_types::f16, format::bfzyx, {0, 1, 3, 4, 2}, {2, 3, 17, 33, 9}, false},
+        permute_spatial_rotate_params{data_types::f16, format::bzyxf, {0, 1, 4, 2, 3}, {1, 1, 40, 32, 64}, false},
+        permute_spatial_rotate_params{data_types::f16, format::bzyxf, {0, 1, 3, 4, 2}, {1, 2, 64, 40, 35}, true},
+        permute_spatial_rotate_params{data_types::f32, format::bzyxf, {0, 1, 3, 4, 2}, {2, 2, 5, 7, 3}, true}));
