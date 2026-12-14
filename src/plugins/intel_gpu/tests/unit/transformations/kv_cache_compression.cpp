@@ -184,6 +184,50 @@ TEST_F(TransformationTestsF, KVCacheCompression) {
     }
 }
 
+// The compressed IndirectSDPA keeps the lower-right causal alignment and the sliding window of the original one.
+TEST(KVCacheCompressionIndirectSDPA, KeepsCausalAlignmentAndWindow) {
+    const ov::PartialShape shape{1, 8, -1, 64};
+    const std::vector<int64_t> order = {0, 1, 2, 3};
+    auto query = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{1, 32, -1, 64});
+    auto beam_idx = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::PartialShape{1});
+    auto make_cache = [&](const std::string& name, const std::shared_ptr<ov::op::v0::Parameter>& current) {
+        auto variable = std::make_shared<ov::op::util::Variable>(ov::op::util::VariableInfo{shape, ov::element::f16, name});
+        auto past = std::make_shared<ov::intel_gpu::op::ReadValue>(variable);
+        return std::make_shared<ov::intel_gpu::op::KVCache>(past, current, beam_idx, variable, 2, 0);
+    };
+    auto key_current = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, shape);
+    auto value_current = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, shape);
+    auto key_cache = make_cache("v0", key_current);
+    auto value_cache = make_cache("v1", value_current);
+    auto sdpa = std::make_shared<ov::intel_gpu::op::IndirectSDPA>(ov::OutputVector{query, key_cache->output(0), value_cache->output(0)},
+                                                                  key_cache->output(1),
+                                                                  true,
+                                                                  0,
+                                                                  order,
+                                                                  order,
+                                                                  order,
+                                                                  order,
+                                                                  ov::element::dynamic,
+                                                                  ov::intel_gpu::op::SDPA::CausalMaskAlignment::LOWER_RIGHT,
+                                                                  3);
+    auto model = std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ov::op::v0::Result>(sdpa)},
+                                             ov::ParameterVector{beam_idx, query, key_current, value_current});
+    ov::pass::Manager manager;
+    manager.register_pass<KVCacheCompression>(ov::element::i8, false);
+    manager.run_passes(model);
+
+    std::shared_ptr<ov::intel_gpu::op::IndirectSDPA> compressed;
+    for (const auto& node : model->get_ordered_ops()) {
+        if (const auto s = ov::as_type_ptr<ov::intel_gpu::op::IndirectSDPA>(node)) {
+            compressed = s;
+        }
+    }
+    ASSERT_NE(compressed, nullptr);
+    ASSERT_TRUE(compressed->get_kv_compressed());
+    EXPECT_EQ(compressed->get_causal_mask_alignment(), ov::intel_gpu::op::SDPA::CausalMaskAlignment::LOWER_RIGHT);
+    EXPECT_EQ(compressed->get_sliding_window_size(), 3);
+}
+
 TEST_F(TransformationTestsF, KVCacheCompressionWithPastSeqLen) {
     bool causal = false;
     bool with_mask = true;
