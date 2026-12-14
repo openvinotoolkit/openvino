@@ -189,3 +189,5 @@ pre/post RMS norms, QK norm, sigmoid attention gating and biased normalized sigm
 expert selection. The three cached batches cross a two-token sliding window; every
 fourth layer uses global attention without RoPE. The generator uses seed 20260907. Regeneration against the local CPU oracle built
 from llama.cpp `4b3951de9c87f66768e0fce4043756cc49efc20b` reproduced the NPZ byte for byte.
+
+The `nemotron_h_moe`, `nemotron_h_moe-latent` and `nemotron_h_moe-puzzle` fixtures use llama.cpp CPU `23f7aabc16c72f6f707dba227251c35d7bd1ed96`. They cover ReLU² routed/shared experts, sigmoid selection with correction bias, latent projections, per-layer expert counts/top-k/widths, epsilon fallback, nonunit SSM input/output projection scales, and ignored NextN blocks.

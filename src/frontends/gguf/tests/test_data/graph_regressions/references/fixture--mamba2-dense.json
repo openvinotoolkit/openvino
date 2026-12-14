@@ -1,18 +1,18 @@
 {
   "models": {
     "ids/language": {
-      "graph_sha256": "629ad17572bf345b9319db02cf32c54a638a9d79b0982f19cdbd989d805dddea",
+      "graph_sha256": "2625dd11a353608e888aef0492beb0f5899e8533494d8bef87ec26b8d29561ba",
       "ops": [
         ["Add","opset1",13],
         ["Assign","opset6",4],
         ["Concat","opset1",4],
-        ["Constant","opset1",83],
+        ["Constant","opset1",82],
         ["Convert","opset1",1],
-        ["GGUFPlannedWeight","gguf",21],
+        ["GGUFPlannedWeight","gguf",25],
         ["Gather","opset8",4],
         ["GroupConvolution","opset1",2],
         ["MatMul","opset1",5],
-        ["Multiply","opset1",14],
+        ["Multiply","opset1",18],
         ["Parameter","opset1",4],
         ["Power","opset1",10],
         ["ReadValue","opset6",4],
@@ -27,7 +27,7 @@
         ["Squeeze","opset1",5],
         ["Swish","opset4",4],
         ["Transpose","opset1",8],
-        ["Unsqueeze","opset1",12],
+        ["Unsqueeze","opset1",11],
         ["VariadicSplit","opset1",4]
       ],
       "projections": [
@@ -35,12 +35,12 @@
         ["MatMul","4","f32","ggml:0/group:1/weight:f32",4]
       ],
       "totals": {
-        "edges": 296,
+        "edges": 302,
         "inputs": 4,
-        "nodes": 254,
+        "nodes": 260,
         "outputs": 1,
         "states": 4,
-        "top_level_nodes": 254
+        "top_level_nodes": 260
       }
     }
   },

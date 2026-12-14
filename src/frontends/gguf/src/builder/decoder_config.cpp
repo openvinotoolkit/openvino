@@ -245,6 +245,7 @@ DecoderConfig::DecoderConfig(const DecoderParameters& p, const GgufWeightTable& 
             : !p.attention.rope_layers.empty() ? p.attention.rope_layers.at(il) != 0
                                                : true;
         layer.moe = o && o->experts ? *o->experts : is_moe && il >= dense_lead && (il + 1) % moe_layer_step == 0;
+        layer.n_expert_used = o && o->experts_used ? *o->experts_used : n_expert_used;
         layer.recurrent = o && o->recurrent                    ? *o->recurrent
                           : !gated_delta_net                   ? false
                           : !p.hybrid.recurrent_layers.empty() ? p.hybrid.recurrent_layers.at(il) != 0

@@ -1,0 +1,86 @@
+{
+  "models": {
+    "vision_embeddings": {
+      "graph_sha256": "5789f0211013dfd12342345ad322aba8a88e8467ba19dbbf26f1e572c58c27dc",
+      "ops": [
+        ["Add","opset1",322],
+        ["AvgPool","opset1",1],
+        ["Concat","opset1",3],
+        ["Constant","opset1",384],
+        ["Convolution","opset1",1],
+        ["GGUFPlannedWeight","gguf",518],
+        ["Gather","opset8",3],
+        ["Gelu","opset7",32],
+        ["Interpolate","opset4",1],
+        ["MVN","opset6",64],
+        ["MatMul","opset1",194],
+        ["Multiply","opset1",99],
+        ["Parameter","opset1",1],
+        ["Power","opset1",2],
+        ["ReduceMean","opset1",1],
+        ["Relu","opset1",1],
+        ["Reshape","opset1",135],
+        ["Result","opset1",1],
+        ["ScaledDotProductAttention","opset13",32],
+        ["ShapeOf","opset3",3],
+        ["Slice","opset8",1],
+        ["Sqrt","opset1",1],
+        ["Squeeze","opset1",1],
+        ["Transpose","opset1",133]
+      ],
+      "projections": [
+        ["MatMul","4","f32","ggml:30/group:1/weight:bf16",194]
+      ],
+      "totals": {
+        "edges": 2066,
+        "inputs": 1,
+        "nodes": 1934,
+        "outputs": 1,
+        "states": 0,
+        "top_level_nodes": 1934
+      }
+    },
+    "vision_embeddings_video": {
+      "graph_sha256": "8f294cb9b92c626c706cad3c33583a90fc862133f1d1b2c6c4aec95e82c127f5",
+      "ops": [
+        ["Add","opset1",322],
+        ["AvgPool","opset1",1],
+        ["Concat","opset1",3],
+        ["Constant","opset1",384],
+        ["Convolution","opset1",1],
+        ["GGUFPlannedWeight","gguf",518],
+        ["Gather","opset8",3],
+        ["Gelu","opset7",32],
+        ["Interpolate","opset4",1],
+        ["MVN","opset6",64],
+        ["MatMul","opset1",194],
+        ["Multiply","opset1",99],
+        ["Parameter","opset1",1],
+        ["Power","opset1",2],
+        ["ReduceMean","opset1",1],
+        ["Relu","opset1",1],
+        ["Reshape","opset1",135],
+        ["Result","opset1",1],
+        ["ScaledDotProductAttention","opset13",32],
+        ["ShapeOf","opset3",3],
+        ["Slice","opset8",1],
+        ["Sqrt","opset1",1],
+        ["Squeeze","opset1",1],
+        ["Transpose","opset1",133]
+      ],
+      "projections": [
+        ["MatMul","4","f32","ggml:30/group:1/weight:bf16",194]
+      ],
+      "totals": {
+        "edges": 2066,
+        "inputs": 1,
+        "nodes": 1934,
+        "outputs": 1,
+        "states": 0,
+        "top_level_nodes": 1934
+      }
+    }
+  },
+  "projectors": ["vision.nemotron_omni"],
+  "version": 3
+}

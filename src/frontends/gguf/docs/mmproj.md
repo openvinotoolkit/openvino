@@ -28,6 +28,7 @@ audio branch. Built-in entries come from `projector_catalog` in
 | Vision | `lfm3vl` | temporal packed patches and streaming vision |
 | Vision | `gemma4v`, `gemma4uv` | two-axis positions, per-tensor clipping, pooling; unified patch normalization |
 | Vision | `muse-glimmer` | sparse/global windows, two-axis RoPE, pixel shuffle |
+| Vision | `nemotron_omni` | RADIO ViT, prefix registers, bilinear learned positions, spatial merge and ReLU² projector; Omni adds a separate temporal-pair patch encoder |
 | Vision | `inkling2v` | CLS token, resized learned positions, two-axis pair RoPE, layer scales, spatial merging |
 | Vision | `deepseekocr`, `deepseekocr2` | SAM local/global attention, tiles, queries, view separators |
 | Audio | `gemma4a` | causal convolution, 12-position relative attention with softcap |
@@ -51,7 +52,7 @@ The LFM2.5 vocoder is a separate `lfm2.audio_vocoder` architecture.
 
 Not implemented: `ldp`, `ldpv2`, `adapter`, `step3vl`, `llama4`,
 `kimivl`, `paddleocr`, `lightonocr`, `cogvlm`, `dots_ocr`, `glm4v`, `youtuvl`, `yasa2`,
-`kimik25`, `nemotron_v2_vl`, `exaone4_5`, `hunyuanvl`, `granite_speech`, `mimovl`,
+`kimik25`, `exaone4_5`, `hunyuanvl`, `granite_speech`, `mimovl`,
 `granite4_vision`, `cohere2v`. A file with both encoders still converts when only one of them is
 supported; see [files with vision and audio encoders](#files-with-vision-and-audio-encoders).
 
@@ -142,6 +143,26 @@ against represented-F32 CPU oracles: BF16 at 80x40 and 40x120 pixels, and Q8_0 a
 and 80x80 pixels. Each reuses the request on the first grid after the second, through both
 interfaces. `Layout::VISION_ENCODERS` and end-to-end image chat are not implemented for this
 projector.
+
+## Nemotron Omni vision
+
+Native inputs are `vision.pixel_values [1,3,H,W]` for images and `vision.video_pixel_values [1,6,H,W]`
+for a temporal pair, repeating the last frame when the count is odd. The temporal encoder writes a
+separate `vision.video_embeddings` output.
+
+Nemotron Omni image and temporal encoders are exposed through `VISION_ENCODERS` as `vision_embeddings` and `vision_embeddings_video`. The image input uses three normalized NCHW channels; the video input concatenates the two frames into six channels. Spatial dimensions must be divisible by patch size times merge size. Independent CPU fixtures pass NMSE < 1e-5; real Bolt/Super image and temporal-pair feature comparisons on represented-F32 weights pass
+`1e-5`. Original BF16 Bolt and Q8_0 Super projector comparisons have failed cases: Bolt image
+NMSE reaches `2.05e-5`, and Super image NMSE reaches `0.00769`. Their original-versus-F32
+llama.cpp comparisons show similar differences. These diagnostics establish graph behavior
+without waiving original-checkpoint parity checks. GenAI uses float32 antialiased bicubic
+preprocessing, image patch budgets, video geometry, timestamp labels and odd-frame repetition.
+At the native 512×512 image size, original feature NMSE is `1.99e-5` for Bolt and
+`0.003374` for Super; both exceed the strict `1e-5` gate.
+
+For the same Super 512×512 image, the represented-F32 CPU oracle and OpenVINO features
+have NMSE `1.54e-8`, while the original Q8 CPU output differs from that oracle by
+`0.003372`. This isolates a projector arithmetic difference but does not waive the
+original feature or decoder logit gates.
 
 ## Runtime metadata
 

@@ -139,6 +139,9 @@ struct DecoderConfig {
     bool layer_is_moe(int il) const {
         return m_layers.at(il).moe;
     }
+    int layer_n_expert_used(int il) const {
+        return m_layers.at(il).n_expert_used;
+    }
     // True when layer `il` is a linear-attention (recurrent) layer.
     bool is_recurrent_layer(int il) const {
         return m_layers.at(il).recurrent;
@@ -170,6 +173,7 @@ private:
     struct LayerSettings {
         bool swa = false;
         bool moe = false;
+        int n_expert_used = 0;
         bool recurrent = false;
         bool rope_enabled = true;
         int head_size = 0;

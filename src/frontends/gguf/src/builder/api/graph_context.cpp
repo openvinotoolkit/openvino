@@ -89,7 +89,8 @@ GgufValue GgufGraphContext::decoder_attention(int layer, const GgufValue& input)
 GgufValue GgufGraphContext::decoder_ffn(int layer, const GgufValue& input) {
     m_impl->check_layer(layer);
     m_impl->value_name(input);
-    const auto& cfg = *m_impl->decoder;
+    auto cfg = *m_impl->decoder;
+    cfg.n_expert_used = cfg.layer_n_expert_used(layer);
     auto& emitter = m_impl->emitter;
     const auto prefix = "blk." + std::to_string(layer) + ".";
     const auto output = cfg.layer_is_moe(layer) ? blocks::moe_ffn(emitter, cfg, prefix, input.name())

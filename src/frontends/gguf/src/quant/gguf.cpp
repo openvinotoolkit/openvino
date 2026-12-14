@@ -99,6 +99,10 @@ TypeTraits type_traits(uint32_t type) {
         return {1, 8};
     case GGUF_TYPE_BF16:
         return {1, 2};
+    case GGUF_TYPE_IQ2_XXS:
+        return {256, 66};
+    case GGUF_TYPE_NVFP4:
+        return {64, 36};
     case GGUF_TYPE_MXFP4:
         return {32, 17};  // 1-byte E8M0 scale + 16 bytes (32x 4-bit)
     default:
@@ -133,6 +137,10 @@ std::optional<QuantLayout> quant_layout(uint32_t type, const std::string& name) 
         return QuantLayout{ov::element::i8, 1, ov::element::f16, 32, symmetric};
     case GGUF_TYPE_Q6_K:
         return QuantLayout{ov::element::i8, 1, ov::element::f16, 16, symmetric};
+    case GGUF_TYPE_IQ2_XXS:
+        return QuantLayout{ov::element::i8, 1, ov::element::f32, 32, symmetric};
+    case GGUF_TYPE_NVFP4:
+        return QuantLayout{ov::element::i8, 1, ov::element::f32, 16, symmetric};
     case GGUF_TYPE_Q8_K:
         // 256 i8 weights + an f32 (not f16) scale + 16 i16 bsums, which the dequant ignores.
         return QuantLayout{ov::element::i8, 1, ov::element::f32, 256, symmetric};

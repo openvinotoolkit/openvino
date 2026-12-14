@@ -1634,6 +1634,90 @@
       }
     },
     {
+      "id": "nemotron_h_moe--nvidia-nemotron-3.5-lightning-30b-a3b-ud-q4_k_m--df1955d9",
+      "architecture": "nemotron_h_moe",
+      "input_modes": ["ids"],
+      "models": [
+        "unsloth/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-UD-Q4_K_M.gguf"
+      ],
+      "recipe": "recipes/nemotron_h_moe--nvidia-nemotron-3.5-lightning-30b-a3b-ud-q4_k_m--df1955d9.json",
+      "reference": "references/nemotron_h_moe--nvidia-nemotron-3.5-lightning-30b-a3b-ud-q4_k_m--df1955d9.json",
+      "source": {
+        "repository": "unsloth/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF",
+        "revision": "f2d3fe3694501008786e81e5f20360cbf715496a",
+        "filename": "NVIDIA-Nemotron-3.5-Lightning-30B-A3B-UD-Q4_K_M.gguf",
+        "header_sha256": "df1955d9545a85fc8ebd052469f524f5e89cdb1c83170d729804f2992c695a0c"
+      }
+    },
+    {
+      "id": "nemotron_h_moe--nvidia-nemotron-3.5-bolt-74b-a9b-24gb--344cec13",
+      "architecture": "nemotron_h_moe",
+      "input_modes": ["ids", "embeds"],
+      "models": [
+        "nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-GGUF/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.gguf"
+      ],
+      "recipe": "recipes/nemotron_h_moe--nvidia-nemotron-3.5-bolt-74b-a9b-24gb--344cec13.json",
+      "reference": "references/nemotron_h_moe--nvidia-nemotron-3.5-bolt-74b-a9b-24gb--344cec13.json",
+      "source": {
+        "repository": "nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-GGUF",
+        "revision": "e0fecb69cb3e5e4c5e8a056fa2aec98c78e91246",
+        "filename": "NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.gguf",
+        "header_sha256": "344cec135c730d66ea7a61bb65d06ad4463555635ceaf291b2315c0ccfb8b97e"
+      }
+    },
+    {
+      "id": "nemotron_h_moe--nvidia-nemotron-3.5-super-vl-120b-a12b-q4_0--9106852e",
+      "architecture": "nemotron_h_moe",
+      "input_modes": ["ids", "embeds"],
+      "models": [
+        "ggml-org/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-GGUF/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-Q4_0.gguf"
+      ],
+      "recipe": "recipes/nemotron_h_moe--nvidia-nemotron-3.5-super-vl-120b-a12b-q4_0--9106852e.json",
+      "reference": "references/nemotron_h_moe--nvidia-nemotron-3.5-super-vl-120b-a12b-q4_0--9106852e.json",
+      "source": {
+        "repository": "ggml-org/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-GGUF",
+        "revision": "03fd362d2386de0887ed9755f9ea61c8e2b41e81",
+        "filename": "NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-Q4_0.gguf",
+        "header_sha256": "9106852ee10a595513c86195f7a6cc67098fac03b170ef748b57f670aa92a117"
+      }
+    },
+    {
+      "id": "clip--mmproj-nvidia-nemotron-3.5-bolt-74b-a9b-24gb--50616b1d",
+      "architecture": "clip",
+      "models": [
+        "nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-GGUF/mmproj-NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.gguf"
+      ],
+      "recipe": "recipes/clip--mmproj-nvidia-nemotron-3.5-bolt-74b-a9b-24gb--50616b1d.json",
+      "reference": "references/clip--mmproj-nvidia-nemotron-3.5-bolt-74b-a9b-24gb--50616b1d.json",
+      "projectors": [
+        "vision.nemotron_omni"
+      ],
+      "source": {
+        "repository": "nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-GGUF",
+        "revision": "e0fecb69cb3e5e4c5e8a056fa2aec98c78e91246",
+        "filename": "mmproj-NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.gguf",
+        "header_sha256": "50616b1daa47b834c82817ae328c564ad04120034f2c87d8dd08d6a37af0efd3"
+      }
+    },
+    {
+      "id": "clip--mmproj-nvidia-nemotron-3.5-super-vl-120b-a12b-q8_0--d5daa1b0",
+      "architecture": "clip",
+      "models": [
+        "ggml-org/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-GGUF/mmproj-NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-Q8_0.gguf"
+      ],
+      "recipe": "recipes/clip--mmproj-nvidia-nemotron-3.5-super-vl-120b-a12b-q8_0--d5daa1b0.json",
+      "reference": "references/clip--mmproj-nvidia-nemotron-3.5-super-vl-120b-a12b-q8_0--d5daa1b0.json",
+      "projectors": [
+        "vision.nemotron_omni"
+      ],
+      "source": {
+        "repository": "ggml-org/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-GGUF",
+        "revision": "03fd362d2386de0887ed9755f9ea61c8e2b41e81",
+        "filename": "mmproj-NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-Q8_0.gguf",
+        "header_sha256": "d5daa1b0e5c607f414bdf4e37b9d7549c5c8dfeb0e11d2aeec7f06637001dc43"
+      }
+    },
+    {
       "id": "phi3--phi-3-mini-4k-instruct-q4_k_m--d5340aca",
       "architecture": "phi3",
       "input_modes": ["ids"],

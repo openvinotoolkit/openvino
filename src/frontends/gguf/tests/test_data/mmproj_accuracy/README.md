@@ -97,3 +97,5 @@ with unequal image grids and packed-patch GenAI input adaptation.
 `604cc430239c76ff636c443e3400bf552b750421`, which added the projector. MiniCPM-OCR
 shares the MiniCPM-V 4.6 encoder; its fixture covers the direct 2x2 merger used by the published
 `-4x` projector at 16x8 and 8x24 pixels.
+
+The `nemotron_omni` fixture uses llama.cpp CPU `23f7aabc16c72f6f707dba227251c35d7bd1ed96`. It includes square/rectangular image grids, distinct temporal frame pairs and repeated odd frames, with prefix registers, bilinear position interpolation and spatial merge. `GGUF_ORACLE_VIDEO=1` selects the single-frame video padding path in the oracle.

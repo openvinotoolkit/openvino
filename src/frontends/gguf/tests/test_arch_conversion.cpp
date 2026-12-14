@@ -181,8 +181,8 @@ struct Fingerprint {
 
 const std::map<std::string, Fingerprint>& fingerprints() {
     static const std::map<std::string, Fingerprint> fp{
-        {"mamba2-dense.gguf.hdr", {241, 6}},
-        {"nemotron_h-dense.gguf.hdr", {254, 8}},
+        {"mamba2-dense.gguf.hdr", {249, 6}},
+        {"nemotron_h-dense.gguf.hdr", {258, 8}},
         {"bailingmoe2-moe.gguf.hdr", {467, 10}},
         {"ernie4_5-moe-moe.gguf.hdr", {442, 10}},
         {"exaone4-dense.gguf.hdr", {422, 11}},
@@ -214,6 +214,7 @@ const std::map<std::string, Fingerprint>& fingerprints() {
         {"lfm3.gguf.hdr", {702, 12}},
         {"qwen3vl-dense.gguf.hdr", {469, 10}},
         {"qwen3vlmoe-moe.gguf.hdr", {562, 10}},
+        {"nemotron_h_moe-dense.gguf.hdr", {258, 8}},
     };
     return fp;
 }
