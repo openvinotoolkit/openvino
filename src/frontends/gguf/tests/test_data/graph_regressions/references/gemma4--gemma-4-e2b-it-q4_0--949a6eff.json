@@ -1,20 +1,20 @@
 {
   "models": {
     "embeds/language": {
-      "graph_sha256": "cdfcad7151ae05aa484eb5fef8f0886a5a19c8e788ef1f047d91bfb714123c70",
+      "graph_sha256": "50ec63fcf20f7569b6f731517aa8bc1963ef420d85b1bfc9a6d2193c0bff5757",
       "ops": [
         ["Add","opset1",450],
         ["Assign","opset6",30],
         ["BitwiseAnd","opset13",4],
         ["Broadcast","opset3",27],
         ["Concat","opset1",180],
-        ["Constant","opset1",2176],
+        ["Constant","opset1",2178],
         ["Convert","opset1",154],
         ["Cos","opset1",50],
         ["CumSum","opset3",1],
         ["Divide","opset1",11],
         ["GGUFPlannedWeight","gguf",540],
-        ["Gather","opset8",139],
+        ["Gather","opset8",140],
         ["Gelu","opset7",70],
         ["Greater","opset1",1],
         ["LessEqual","opset1",1],
@@ -30,7 +30,7 @@
         ["Result","opset1",1],
         ["ScaledDotProductAttention","opset13",35],
         ["Select","opset1",2],
-        ["ShapeOf","opset3",73],
+        ["ShapeOf","opset3",74],
         ["Sin","opset1",50],
         ["Slice","opset8",2],
         ["Sqrt","opset1",242],
@@ -50,12 +50,12 @@
         ["MatMul","4","f32","ggml:30/group:1/weight:bf16",1]
       ],
       "totals": {
-        "edges": 9088,
+        "edges": 9092,
         "inputs": 5,
-        "nodes": 7462,
+        "nodes": 7466,
         "outputs": 1,
         "states": 30,
-        "top_level_nodes": 7462
+        "top_level_nodes": 7466
       }
     },
     "embeds/text_embeddings": {
@@ -106,20 +106,20 @@
       }
     },
     "ids/language": {
-      "graph_sha256": "3608cfdc26354ee458cab009196459836c2e06e7c5d91e905a53518c02c5de43",
+      "graph_sha256": "2b1810b8a8e6427573218060ec74a293f5f94a25d03eca77c555ee6c11b4edeb",
       "ops": [
         ["Add","opset1",450],
         ["Assign","opset6",30],
         ["BitwiseAnd","opset13",4],
         ["Broadcast","opset3",27],
         ["Concat","opset1",181],
-        ["Constant","opset1",2178],
+        ["Constant","opset1",2180],
         ["Convert","opset1",155],
         ["Cos","opset1",50],
         ["CumSum","opset3",1],
         ["Divide","opset1",11],
         ["GGUFPlannedWeight","gguf",541],
-        ["Gather","opset8",140],
+        ["Gather","opset8",141],
         ["Gelu","opset7",70],
         ["Greater","opset1",1],
         ["LessEqual","opset1",1],
@@ -135,7 +135,7 @@
         ["Result","opset1",1],
         ["ScaledDotProductAttention","opset13",35],
         ["Select","opset1",2],
-        ["ShapeOf","opset3",73],
+        ["ShapeOf","opset3",74],
         ["Sin","opset1",50],
         ["Slice","opset8",2],
         ["Sqrt","opset1",242],
@@ -155,12 +155,12 @@
         ["MatMul","4","f32","ggml:30/group:1/weight:bf16",1]
       ],
       "totals": {
-        "edges": 9102,
+        "edges": 9106,
         "inputs": 4,
-        "nodes": 7471,
+        "nodes": 7475,
         "outputs": 1,
         "states": 30,
-        "top_level_nodes": 7471
+        "top_level_nodes": 7475
       }
     }
   },

@@ -53,6 +53,7 @@
 #include "openvino/op/tile.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/unsqueeze.hpp"
+#include "openvino/op/util/read_value_base.hpp"
 #include "openvino/pass/manager.hpp"
 #include "openvino/pass/matcher_pass.hpp"
 #include "openvino/pass/pattern/op/optional.hpp"
@@ -264,6 +265,48 @@ public:
                          callback);
     }
 };
+
+// Whether a stateful KV cache reaches the keys of more than one attention through layout-only
+// operations, as in Gemma4 shared-KV layers.
+bool shares_kv_cache(const std::shared_ptr<ov::Model>& model) {
+    using namespace ov::op;
+    for (const auto& node : model->get_ordered_ops()) {
+        if (!ov::is_type<ov::op::util::ReadValueBase>(node))
+            continue;
+        std::unordered_set<const ov::Node*> visited, attentions;
+        std::vector<const ov::Node*> pending{node.get()};
+        while (!pending.empty()) {
+            const auto* current = pending.back();
+            pending.pop_back();
+            for (const auto& output : current->outputs()) {
+                for (const auto& consumer : output.get_target_inputs()) {
+                    const auto* target = consumer.get_node();
+                    if (ov::is_type<v13::ScaledDotProductAttention>(target)) {
+                        if (consumer.get_index() == 1)
+                            attentions.insert(target);
+                    } else if ((consumer.get_index() == 0 || ov::is_type<v0::Concat>(target)) &&
+                               ov::is_type_any_of<v8::Gather,
+                                                  v0::Concat,
+                                                  v1::Reshape,
+                                                  v0::Squeeze,
+                                                  v0::Unsqueeze,
+                                                  v1::Transpose,
+                                                  v1::Broadcast,
+                                                  v3::Broadcast,
+                                                  v0::Convert,
+                                                  v8::Slice,
+                                                  v0::Tile>(target) &&
+                               visited.insert(target).second) {
+                        pending.push_back(target);
+                    }
+                }
+            }
+        }
+        if (attentions.size() > 1)
+            return true;
+    }
+    return false;
+}
 
 // Largest attention head size across the stateful KV caches (the ReadValue last dim). The
 // frontend emits f16 KV caches mirroring llama.cpp, but the CPU plugin defaults
@@ -939,9 +982,13 @@ bool AdaptToGenAI::run_on_model(const std::shared_ptr<ov::Model>& model) {
     const auto& hidden_ps = lm_head ? lm_head->get_input_partial_shape(0) : ov::PartialShape::dynamic();
     if (lm_head && hidden_ps.rank().is_static() && (hidden_ps.size() == 3 || hidden_ps.size() == 4) &&
         hidden_ps[hidden_ps.size() - 1].is_static() && lm_head->get_input_partial_shape(1).size() == 2) {
+        // With shared KV caches, the hidden rows size the head, so passes that prune them (e.g.
+        // PruneSharedKVRows) keep its shape consistent.
+        const auto head_batch_len = shares_kv_cache(model) ? get_dimensions(lm_head->input_value(0), {0}) : batch_len;
         const auto sequence_and_hidden_dims =
             v0::Constant::create(ov::element::i64, {2}, {int64_t{-1}, hidden_ps[hidden_ps.size() - 1].get_length()});
-        const auto hidden_3d_shape = make_shared<v0::Concat>(ov::OutputVector{batch_len, sequence_and_hidden_dims}, 0);
+        const auto hidden_3d_shape =
+            make_shared<v0::Concat>(ov::OutputVector{head_batch_len, sequence_and_hidden_dims}, 0);
         auto hidden_3d =
             make_shared<v1::Reshape>(lm_head->input_value(0), hidden_3d_shape, false);  // [batch, seq, hidden]
         lm_head->input(0).replace_source_output(hidden_3d);
