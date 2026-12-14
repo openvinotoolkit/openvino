@@ -28,9 +28,7 @@
 #include "openvino/op/slice.hpp"
 #include "openvino/op/softmax.hpp"
 #include "openvino/op/sqrt.hpp"
-#include "openvino/op/squeeze.hpp"
 #include "openvino/op/subtract.hpp"
-#include "openvino/op/transpose.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "transformations/utils/utils.hpp"
@@ -73,8 +71,6 @@ std::shared_ptr<ov::Node> ov::pass::ScaledDotProductAttentionDecomposition::deco
     auto value = node->input_value(2);
     auto q_shape = register_new_node<v3::ShapeOf>(query, element::i32);
     auto k_shape = register_new_node<v3::ShapeOf>(key, element::i32);
-    auto minus_one = register_new_node(v0::Constant::create(element::i32, Shape{}, {-1}));
-    auto minus_two = register_new_node(v0::Constant::create(element::i32, Shape{}, {-2}));
     auto zero_i = register_new_node(v0::Constant::create(element::i32, Shape{}, {0}));
     auto one_i = register_new_node(v0::Constant::create(element::i32, Shape{}, {1}));
     auto one_f = register_new_node<v1::ConvertLike>(one_i, query);
@@ -110,24 +106,14 @@ std::shared_ptr<ov::Node> ov::pass::ScaledDotProductAttentionDecomposition::deco
         }
     }
 
-    auto k_rank = register_new_node<v3::ShapeOf>(k_shape, element::i32)->output(0);
-    auto k_last_dim = register_new_node<v1::Add>(k_rank, minus_one);
-    auto k_next_dim = register_new_node<v1::Add>(k_rank, minus_two)->output(0);
-    k_rank = register_new_node<v0::Squeeze>(k_rank, zero_i);
     auto minus_inf =
         register_new_node(v0::Constant::create(element::f32, Shape{}, {-std::numeric_limits<float>::infinity()}))
             ->output(0);
-    auto keep_dim_last = register_new_node<v0::Squeeze>(k_next_dim, zero_i);
-    auto k_dims_before_transpose = register_new_node<v4::Range>(zero_i, keep_dim_last, one_i, element::i32);
-
-    auto transpose_dims =
-        register_new_node<v0::Concat>(OutputVector{k_dims_before_transpose, k_last_dim, k_next_dim}, 0);
-    auto k_transposed = register_new_node<v1::Transpose>(key, transpose_dims);
 
     // Apply scale after MatMul(Q, K^T) per SDPA specification:
     //   attn_weight = Q @ K^T * scale
     // Scale is scalar or single-element tensor, so Multiply broadcasts safely over [S_q, S_kv].
-    auto atten = register_new_node<v0::MatMul>(query, k_transposed)->output(0);
+    auto atten = register_new_node<v0::MatMul>(query, key, false, true)->output(0);
     auto scaled_atten = register_new_node<v1::Multiply>(atten, scale)->output(0);
 
     minus_inf = register_new_node<v1::ConvertLike>(minus_inf, scaled_atten);
