@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 621,
+  "total": 622,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -6725,6 +6725,17 @@
       "title": "HF proxy 429 rate limit fails PyTorch RoPE transformation model-hub tests",
       "category": "External Service",
       "signature_hash": "5e7a2444064aaf30",
+      "pr_number": "40572"
+    },
+    {
+      "investigation_id": "2026-12-14-18-58-42-731-49349962368",
+      "run_id": "49349962368",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49349962368",
+      "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+      "timestamp": "2026-12-14T18:58:42Z",
+      "title": "TF model-hub convert tests fail: Hugging Face hf-proxy LocalEntryNotFoundError on revision lookup",
+      "category": "Network",
+      "signature_hash": "d42d9f4384f2b5a0",
       "pr_number": "40572"
     }
   ]

@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-14-18-58-42-731-49349962368",
+  "timestamp": "2026-12-14T18:58:42Z",
+  "run_id": "49349962368",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49349962368",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "40572",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40572",
+  "author": "AndreyPavlenko",
+  "category": "Network",
+  "title": "TF model-hub convert tests fail: Hugging Face hf-proxy LocalEntryNotFoundError on revision lookup",
+  "signature": "localentrynotfounderror an error happened while trying to locate the files on the hub and we cannot find the appropriate snapshot folder for the specified revision on the local disk please check your internet connection and try again|Network",
+  "signature_hash": "d42d9f4384f2b5a0",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "TensorFlow Models tests / TensorFlow Models tests",
+      "conclusion": "failure",
+      "symptom": "Step TensorFlow Models Tests - TF FE failed: 6 hf_transformers test_convert_model_precommit cases raise LocalEntryNotFoundError; 19 passed, 4 skipped"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Aggregate status step exits 1 because the TensorFlow Models job failed"
+    }
+  ],
+  "key_errors": [
+    "2026-12-14T18:20:07.7871640Z E           LocalEntryNotFoundError: An error happened while trying to locate the files on the Hub and we cannot find the appropriate snapshot folder for the specified revision on the local disk. Please check your internet connection and try again.",
+    "install/tests/model_hub_tests/tensorflow/test_tf_convert_model.py line 48, in load_model: model_cached = snapshot_download(model_name)  # required to avoid HF rate limits",
+    "2026-12-14T18:20:07.7876356Z Request f01b3df0-7fa9-46f5-9c17-965aa9d65cd6: GET http://hf-proxy.hf-proxy.svc.cluster.local/api/models/microsoft/deberta-v3-small/revision/main (authenticated: True)",
+    "2026-12-14T18:19:58.6609567Z install/tests/model_hub_tests/tensorflow/test_tf_convert_model.py::TestTFHubConvertModel::test_convert_model_precommit[CPU-microsoft/deberta-v3-small-hf_transformers-None-None] FAILED [ 80%]",
+    "= 6 failed, 19 passed, 4 skipped, 937 deselected, 1 xfailed, 3 warnings in 208.89s (0:03:28) ="
+  ],
+  "root_cause": "All six failing cases are hf_transformers parametrizations of test_convert_model_precommit (microsoft/deberta-v3-small, facebook/convnext-tiny-224, google/vit-base-patch16-224, sentence-transformers/paraphrase-mpnet-base-v2, facebook/sam-vit-base, distilbert/distilgpt2). Each calls huggingface_hub snapshot_download(model_name) in test_tf_convert_model.py:48, which sends GET http://hf-proxy.hf-proxy.svc.cluster.local/api/models/<repo>/revision/main. The captured debug output shows no response for that request and no HTTP status or connection error. huggingface_hub then finds no local snapshot in the HF cache and raises LocalEntryNotFoundError. The six failures complete within about 2 seconds of each other (18:19:58 to 18:20:00), which suggests an immediate connection error or error response rather than a timeout; this is an inference, not a logged fact. The 19 passing cases and the skipped cases do not depend on the Hub in this way. The PR changes only src/plugins/intel_gpu MLIR MatMul conversion files, which are not on this test path, so the PR is not causal.",
+  "reproduction_steps": "N/A: depends on hf-proxy availability inside the CI cluster and is not reproducible outside CI.",
+  "recommended_actions": [
+    "Re-run the failed jobs of run 49349962368 (transient Network failure; remediation requested via remediate_transient_failure). No code change in PR 40572 is needed.",
+    "Check hf-proxy.hf-proxy.svc.cluster.local health and its logs around 18:19:58Z to 18:20:00Z for dropped, refused, or failed revision/main requests.",
+    "Wrap snapshot_download in test_tf_convert_model.py load_model (line 48) with retry and backoff, and surface the underlying connection error instead of only LocalEntryNotFoundError.",
+    "Warm the /mount/caches/huggingface cache for the six precommit hf_transformers models in a retried setup step so the tests do not depend on live revision lookups."
+  ],
+  "prevention_strategies": "Retry transient Hub errors in model-download helpers, warm the HF cache for precommit test models, and track this signature so a recurring proxy outage becomes visible across runs.",
+  "historical_context": "Signature d42d9f4384f2b5a0 is new: no prior pattern record matches this LocalEntryNotFoundError text. Related patterns: 5e7a2444064aaf30 (HF proxy 429 leads to LocalEntryNotFoundError, External Service, 2 occurrences; the 429 is absent from this log), e5ebbfed98dceb61 (PyTorch RoPE model-hub tests, HF proxy connection refused, Network), and 6ca45aa965b378ca (HF proxy drops connection, Network)."
+}

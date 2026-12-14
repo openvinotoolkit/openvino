@@ -1,0 +1,20 @@
+{
+  "schema_version": "1.0",
+  "signature": "localentrynotfounderror an error happened while trying to locate the files on the hub and we cannot find the appropriate snapshot folder for the specified revision on the local disk please check your internet connection and try again|Network",
+  "signature_hash": "d42d9f4384f2b5a0",
+  "title": "TF model-hub convert tests fail: Hugging Face hf-proxy LocalEntryNotFoundError on revision lookup",
+  "category": "Network",
+  "count": 1,
+  "first_seen": "2026-12-14T18:58:42Z",
+  "last_seen": "2026-12-14T18:58:42Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/49349962368"
+  ],
+  "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/40572"
+  ],
+  "recent_timestamps": [
+    "2026-12-14T18:58:42Z"
+  ],
+  "rerun_search_string": "we cannot find the appropriate snapshot folder for the specified revision on the local disk"
+}
