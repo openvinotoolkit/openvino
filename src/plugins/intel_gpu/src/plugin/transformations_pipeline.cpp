@@ -792,6 +792,23 @@ bool other_concat_inputs_quantized(const ov::Input<ov::Node>& input, const ov::e
     return true;
 }
 
+// LPT moves a dequantization on through an Add or Multiply only if it is per tensor or per channel
+// (EltwiseBaseTransformation::canBeTransformed(), FakeQuantizeDequantization::checkElementwise()), and the channel axis
+// is the last one only for the output of a MatMul. True if the dequantization above `split` is still per tensor or per
+// channel below it, where its data is a split output.
+bool dequantization_is_per_channel_below(const std::shared_ptr<const ov::Node>& split, const ov::element::TypeVector& default_precisions) {
+    const auto dequantization = ov::pass::low_precision::NetworkHelper::getDequantization(split, default_precisions);
+    const ov::pass::low_precision::FakeQuantizeDequantization below(std::const_pointer_cast<ov::Node>(split)->output(0),
+                                                                    dequantization.convert,
+                                                                    dequantization.subtract,
+                                                                    dequantization.subtractConvert,
+                                                                    dequantization.subtractConstant,
+                                                                    dequantization.multiply,
+                                                                    dequantization.multiplyConstant);
+    return (dequantization.subtract == nullptr || below.checkElementwise(dequantization.subtract)) &&
+           (dequantization.multiply == nullptr || below.checkElementwise(dequantization.multiply));
+}
+
 // LPT's Split/VariadicSplitTransformation moves the dequantization from above the split to
 // below it, once per split output. That only pays off if the moved dequantization can be
 // absorbed by one of the consumers. If it cannot, the plugin is left with one standalone
@@ -826,8 +843,15 @@ bool has_dequantization_absorbing_consumer(const std::shared_ptr<const ov::Node>
         const auto fake_quantize = ov::as_type_ptr<ov::op::v0::FakeQuantize>(input.get_node()->shared_from_this());
         return fake_quantize && input.get_index() == 0 && ov::pass::low_precision::QuantizationDetails::outputLayoutIsSupported(fake_quantize);
     };
-    const auto carries = [&default_precisions](const ov::Input<ov::Node>& input) {
-        return carries_dequantization(input, default_precisions);
+    // LPT carries the dequantization through an Add or Multiply only if it is per tensor or per channel below the split.
+    // The per-output-channel dequantization of a MatMul with a rank-3 output is per channel along the last axis, which
+    // isn't the channel axis of a split output: it stays in front of the Add, as an f32 eltwise on each split output,
+    // and the MatMul writes f32. Typical case: the QKV split above, where the bias Add of K feeds a FakeQuantize
+    // (CVS-193540). A FakeQuantize right behind the split doesn't depend on it: the plugin runs the dequantization and
+    // the FakeQuantize as one eltwise, as in the GLU of gMixer.
+    const bool carried = dequantization_is_per_channel_below(split, default_precisions);
+    const auto carries = [&](const ov::Input<ov::Node>& input) {
+        return carried && carries_dequantization(input, default_precisions);
     };
     const auto requantizes = [&](const ov::Input<ov::Node>& input) {
         return fake_quantize_data(input) || (carries(input) && reaches_absorbing_input(*input.get_node(), fake_quantize_data, carries));
