@@ -15,17 +15,20 @@
 namespace ov::intel_gpu::ocl {
 
 // The arch whose tuned settings a device takes ("Tuning by arch" in docs/sdpa_ocl.md), oldest first; a newly tuned arch
-// is appended. Where the tuned arch has no setting of its own, the previous one's applies. Integrated xe3p stays on xe3;
-// discrete xe3p (e.g. CRI) has its own tier and falls through to xe3 -> xe2.
-enum class SDPAOclTunedArch { none, xe2, xe3, xe3p_discrete };
+// is appended. Where the tuned arch has no setting of its own, the previous one's applies. Generic xe3p has its own PA
+// PREFILL/MIXED tier, while discrete xe3p (e.g. CRI) has a more specific tier that falls through to generic xe3p -> xe3 -> xe2.
+enum class SDPAOclTunedArch { none, xe2, xe3, xe3p, xe3p_discrete };
 
 inline SDPAOclTunedArch sdpa_ocl_get_tuned_arch(cldnn::gpu_arch arch,
                                                 cldnn::device_type dev_type = cldnn::device_type::integrated_gpu) {
     if (arch >= cldnn::gpu_arch::xe3p && dev_type == cldnn::device_type::discrete_gpu) {
         return SDPAOclTunedArch::xe3p_discrete;
     }
+    if (arch >= cldnn::gpu_arch::xe3p) {
+        return SDPAOclTunedArch::xe3p;
+    }
     if (arch >= cldnn::gpu_arch::xe3) {
-        return SDPAOclTunedArch::xe3;  // xe3, integrated xe3p and later integrated arches
+        return SDPAOclTunedArch::xe3;
     }
     if (arch >= cldnn::gpu_arch::xe_hpc) {
         return SDPAOclTunedArch::xe2;  // xe_hpc and xe2: the same SG16 DPAS / 2D block IO / 256 GRF paths
@@ -99,7 +102,7 @@ struct SDPAOclTilingInfo {
     int kq_wg_tile_queries = 0;
     size_t slm_bytes = 0;
     // The tiling's jit switches: large_grf, prefill_pipeline, v_prefetch, v_prefetch_l3, micro_math, mixed_prefetch_v,
-    // mixed_prefetch_k, noncausal_kq_branch, plain_decode, causal_skip_off, v_i8_convert as bits 0-10, and wide_reads.
+    // mixed_prefetch_k, noncausal_kq_branch, plain_decode, causal_skip_off, v_i8_convert, grf512 as bits 0-11, and wide_reads.
     uint32_t flags = 0;
     int wide_reads = 0;
     size_t k_head_size = 0;

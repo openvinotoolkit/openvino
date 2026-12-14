@@ -205,6 +205,12 @@ bool xe3p_discrete_has_own_setting(const SDPAOclTilingRequest& r) {
            r.f16_qkv && !r.i8_per_channel_kv && !r.u4_per_channel_kv;
 }
 
+bool xe3p_has_own_setting(const SDPAOclTilingRequest& r) {
+    const size_t d_max = pow2_ceil(r.k_head_size);
+    return pow2_ceil(r.v_head_size) == d_max && r.stage == SDPAOclTilingStage::pa_prefill &&
+           (d_max == 128 || d_max == 256 || d_max == 512);
+}
+
 void set_test_env_var(const char* name, const char* value) {
 #ifdef _WIN32
     _putenv_s(name, value);
@@ -248,8 +254,8 @@ private:
 };
 }  // namespace
 
-// Integrated xe3p stays on tuned_arch::xe3 while discrete xe3p maps to its own tuned_arch::xe3p_discrete tier.
-TEST(SdpaOclTiling, TunedArchSeparatesDiscreteXe3pFromIntegratedXe3) {
+// Integrated Xe3p takes the generic xe3p tier; discrete Xe3p takes a more-specific CRI tier first.
+TEST(SdpaOclTiling, TunedArchSeparatesDiscreteXe3pFromGenericXe3p) {
     EXPECT_EQ(sdpa_ocl_get_tuned_arch(gpu_arch::unknown, device_type::discrete_gpu), SDPAOclTunedArch::none);
     EXPECT_EQ(sdpa_ocl_get_tuned_arch(gpu_arch::xe_hpg, device_type::discrete_gpu), SDPAOclTunedArch::none);
     EXPECT_EQ(sdpa_ocl_get_tuned_arch(gpu_arch::xe_hpc, device_type::discrete_gpu), SDPAOclTunedArch::xe2);
@@ -257,8 +263,8 @@ TEST(SdpaOclTiling, TunedArchSeparatesDiscreteXe3pFromIntegratedXe3) {
     EXPECT_EQ(sdpa_ocl_get_tuned_arch(gpu_arch::xe2, device_type::discrete_gpu), SDPAOclTunedArch::xe2);
     EXPECT_EQ(sdpa_ocl_get_tuned_arch(gpu_arch::xe3, device_type::integrated_gpu), SDPAOclTunedArch::xe3);
     EXPECT_EQ(sdpa_ocl_get_tuned_arch(gpu_arch::xe3, device_type::discrete_gpu), SDPAOclTunedArch::xe3);
-    EXPECT_EQ(sdpa_ocl_get_tuned_arch(gpu_arch::xe3p), SDPAOclTunedArch::xe3);
-    EXPECT_EQ(sdpa_ocl_get_tuned_arch(gpu_arch::xe3p, device_type::integrated_gpu), SDPAOclTunedArch::xe3);
+    EXPECT_EQ(sdpa_ocl_get_tuned_arch(gpu_arch::xe3p), SDPAOclTunedArch::xe3p);
+    EXPECT_EQ(sdpa_ocl_get_tuned_arch(gpu_arch::xe3p, device_type::integrated_gpu), SDPAOclTunedArch::xe3p);
     EXPECT_EQ(sdpa_ocl_get_tuned_arch(gpu_arch::xe3p, device_type::discrete_gpu), SDPAOclTunedArch::xe3p_discrete);
 
     cldnn::device_info cri{};
@@ -269,7 +275,7 @@ TEST(SdpaOclTiling, TunedArchSeparatesDiscreteXe3pFromIntegratedXe3) {
     cldnn::device_info xe3p_igpu{};
     xe3p_igpu.arch = gpu_arch::xe3p;
     xe3p_igpu.dev_type = device_type::integrated_gpu;
-    EXPECT_EQ(sdpa_ocl_get_tuned_arch(xe3p_igpu), SDPAOclTunedArch::xe3);
+    EXPECT_EQ(sdpa_ocl_get_tuned_arch(xe3p_igpu), SDPAOclTunedArch::xe3p);
 }
 
 // Integrated xe3p remains on tuned_arch::xe3 across every stage; discrete xe3p diverges from xe3 only at PA PREFILL
@@ -308,11 +314,18 @@ TEST(SdpaOclTiling, LaterArchesTakeXe3Tilings) {
             EXPECT_EQ(xe3_dgpu.tuned_arch, SDPAOclTunedArch::xe3);
             EXPECT_TRUE(same_tiling(xe3, xe3_dgpu));
             EXPECT_EQ(xe3p_igpu.dev_type, device_type::integrated_gpu);
-            EXPECT_EQ(xe3p_igpu.tuned_arch, SDPAOclTunedArch::xe3);
+            EXPECT_EQ(xe3p_igpu.tuned_arch, SDPAOclTunedArch::xe3p);
             EXPECT_EQ(xe3p_dgpu.dev_type, device_type::discrete_gpu);
             EXPECT_EQ(xe3p_dgpu.tuned_arch, SDPAOclTunedArch::xe3p_discrete);
             EXPECT_NE(xe3p_dgpu.tuned_arch, xe3p_igpu.tuned_arch);
-            EXPECT_TRUE(same_tiling(xe3, xe3p_igpu));
+            const bool generic_xe3p_own = xe3p_has_own_setting(r);
+            if (generic_xe3p_own) {
+                EXPECT_FALSE(same_tiling(xe3, xe3p_igpu));
+                EXPECT_NE(xe3p_igpu.flags & (1U << 11), 0U);
+                EXPECT_LE(xe3p_igpu.sg_per_wg, 16);
+            } else {
+                EXPECT_TRUE(same_tiling(xe3, xe3p_igpu));
+            }
             if (xe3p_discrete_has_own_setting(r)) {
                 own++;
                 const bool is_mixed = r.stage == SDPAOclTilingStage::pa_mixed;
@@ -355,9 +368,12 @@ TEST(SdpaOclTiling, LaterArchesTakeXe3Tilings) {
                     EXPECT_EQ(xe3p_dgpu.sv_sg_per_wg_values, is_d64 ? 4 : 8);
                     EXPECT_EQ(xe3p_dgpu.sv_sg_per_wg_scores, is_d64 ? 4 : 2);
                     EXPECT_EQ(xe3p_dgpu.slm_bytes, is_d64 ? 86528u : (is_d256 ? 67840u : 102912u));
-                    EXPECT_EQ(xe3p_dgpu.flags, is_plain ? 0x87u : xe3.flags);
+                    EXPECT_EQ(xe3p_dgpu.flags, is_plain ? 0x887u : (xe3.flags | 0x800u));
                     EXPECT_EQ(xe3p_dgpu.wide_reads, (is_d64 && !is_plain) ? 5 : 1);
                 }
+            } else if (generic_xe3p_own) {
+                EXPECT_TRUE(same_tiling(xe3p_igpu, xe3p_dgpu));
+                EXPECT_FALSE(same_tiling(xe3, xe3p_dgpu));
             } else {
                 EXPECT_TRUE(same_tiling(xe3, xe3p_dgpu));
             }

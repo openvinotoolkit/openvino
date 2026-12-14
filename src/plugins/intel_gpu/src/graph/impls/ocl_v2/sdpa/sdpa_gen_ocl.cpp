@@ -910,6 +910,38 @@ bool solve_xe3p_discrete_tiling(gpu_arch arch, const tiling_request& r, sdpa_ocl
     return true;
 }
 
+// Generic Xe3p PA PREFILL at d_max 128 / 256 / 512: 32-key x 32-query subgroup tiles at 512 GRF.
+// Discrete Xe3p tries the CRI-specific solver above first and falls through here for cases it does not own.
+bool solve_xe3p_pa_prefill_tiling(gpu_arch arch, size_t d_max, size_t vd_max, sdpa_ocl_config_t& config) {
+    if ((d_max != 128 && d_max != 256 && d_max != 512) || vd_max != d_max) {
+        return false;
+    }
+    const bool d512 = d_max == 512;
+    sdpa_ocl_config_t t;
+    t.subgroup_size = static_cast<int>(get_subgroup_size(arch));
+    t.kq_sg_tile_keys = 32;
+    t.kq_sg_tile_queries = 32;
+    t.kq_sg_per_wg_keys = 4;
+    t.kq_sg_per_wg_queries = d512 ? 2 : 4;
+    t.grf_mode = SDPAOclGrfMode::grf_512;
+    t.prefill_pipeline = true;
+    t.v_prefetch = !d512;
+    t.micro_math = !d512;
+    t.wide_reads = 1;
+    if (!solve_sv_split(t, vd_max) || !tiling_fits_device(arch, d_max, t)) {
+        return false;
+    }
+    config = t;
+    return true;
+}
+
+bool solve_xe3p_tiling(gpu_arch arch, const tiling_request& r, sdpa_ocl_config_t& config) {
+    if (r.stage == tiling_stage::pa_prefill) {
+        return solve_xe3p_pa_prefill_tiling(arch, r.d_max, r.vd_max, config);
+    }
+    return false;
+}
+
 // The tuned arch's setting for the request, else the previous tuned arch's, down to Xe2 ("Tuning by arch" in the docs).
 // A newly tuned arch adds its case above the newest one. False: no tuned setting, so the table tiling.
 bool solve_tuned_tiling(gpu_arch arch, const tiling_request& r, sdpa_ocl_config_t& config) {
@@ -917,6 +949,12 @@ bool solve_tuned_tiling(gpu_arch arch, const tiling_request& r, sdpa_ocl_config_
     switch (get_tuned_arch(arch, r.dev_type)) {
     case tuned_arch::xe3p_discrete:
         if (solve_xe3p_discrete_tiling(arch, r, config)) {
+            solved = true;
+            break;
+        }
+        [[fallthrough]];
+    case tuned_arch::xe3p:
+        if (solve_xe3p_tiling(arch, r, config)) {
             solved = true;
             break;
         }
@@ -2246,7 +2284,8 @@ void fill_tiling_info(gpu_arch arch,
                          config.noncausal_kq_branch,
                          config.plain_decode,
                          config.causal_skip_off,
-                         config.v_i8_convert};
+                         config.v_i8_convert,
+                         config.grf_mode == SDPAOclGrfMode::grf_512};
     info.flags = 0;
     for (size_t i = 0; i < sizeof(bits) / sizeof(bits[0]); i++) {
         info.flags |= bits[i] ? (1U << i) : 0U;
