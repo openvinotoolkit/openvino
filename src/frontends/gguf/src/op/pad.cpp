@@ -130,10 +130,15 @@ OutputVector translate_pad(const NodeContext& context) {
         std::vector<int64_t> pads_end = {pad_params[7], pad_params[5], pad_params[3], pad_params[1]};
         ov::OutputVector end_parts;
         for (int64_t i = 0; i < 4; ++i) {
-            end_parts.push_back(
-                i == axis ? ov::Output<ov::Node>(std::make_shared<ov::op::v1::Subtract>(dim(reference, reference_axis),
-                                                                                        dim(input, axis)))
-                          : ov::op::v0::Constant::create(ov::element::i64, {1}, {pads_end[i]}));
+            if (i == axis) {
+                auto extent_without_begin =
+                    std::make_shared<ov::op::v1::Subtract>(dim(reference, reference_axis), dim(input, axis));
+                end_parts.push_back(std::make_shared<ov::op::v1::Subtract>(
+                    extent_without_begin,
+                    ov::op::v0::Constant::create(ov::element::i64, {1}, {pads_begin[i]})));
+            } else {
+                end_parts.push_back(ov::op::v0::Constant::create(ov::element::i64, {1}, {pads_end[i]}));
+            }
         }
         auto res =
             std::make_shared<ov::op::v1::Pad>(input,

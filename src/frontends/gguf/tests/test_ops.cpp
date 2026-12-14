@@ -13,11 +13,14 @@
 #include <functional>
 #include <limits>
 #include <sstream>
+#include <utility>
 
+#include "common_test_utils/ov_test_utils.hpp"
 #include "common_test_utils/test_assertions.hpp"
 #include "op_table.hpp"
 #include "op_test_utils.hpp"
 #include "openvino/core/graph_util.hpp"
+#include "openvino/core/rt_info.hpp"
 #include "openvino/core/type/bfloat16.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
@@ -30,6 +33,7 @@
 #include "openvino/op/group_conv.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/multiply.hpp"
+#include "openvino/op/pad.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/result.hpp"
 #include "openvino/op/scatter_elements_update.hpp"
@@ -3547,12 +3551,64 @@ TEST(GGUFOps, GatedDeltaNetReplay) {
         replayed.data<int32_t>()[0] = 2;
         replayed.data<int32_t>()[1] = 1;
         inputs["n_rep"] = replayed;
+        const auto nan = std::numeric_limits<float>::quiet_NaN();
+        const size_t inactive_k = (n_pend + 1) * H_k * S;
+        const size_t inactive_v = (n_pend + 1) * H_v * S;
+        std::fill_n(inputs["pend_k"].data<float>() + inactive_k, H_k * S, nan);
+        std::fill_n(inputs["pend_v"].data<float>() + inactive_v, H_v * S, nan);
+        const size_t sequence_offset = 2 * n_pend * H_v * g0;
+        const size_t gate_offset = sequence_offset + H_v * g0;
+        const size_t beta_offset = sequence_offset + (n_pend + 1) * H_v * g0;
+        std::fill_n(inputs["pend_gb"].data<float>() + gate_offset, H_v * g0, nan);
+        std::fill_n(inputs["pend_gb"].data<float>() + beta_offset, H_v * g0, nan);
         auto model = builder.input("pend_gb", ov::element::f32, ov::PartialShape(gb_shape))
                          .input("n_rep", ov::element::i32, {static_cast<int64_t>(B)})
                          .output("out", ov::element::f32, {1, 1, int64_t((T + S) * B), int64_t(S * H_v)})
                          .build();
         expect_near(run_on_cpu(model, inputs), load_npy<float>(c.expected), 1e-5f);
     }
+}
+
+TEST(GGUFOps, GatedDeltaNetReplaySkipsNonfiniteUnusedSlots) {
+    constexpr int64_t B = 1, T = 1, H = 1, S = 2, N = 2;
+    auto model = SingleOpBuilder()
+                     .op("GGML_OP_GATED_DELTA_NET")
+                     .input("q", ov::element::f32, {B, T, H, S})
+                     .input("k", ov::element::f32, {B, T, H, S})
+                     .input("v", ov::element::f32, {B, T, H, S})
+                     .input("g", ov::element::f32, {B, T, H, 1})
+                     .input("beta", ov::element::f32, {B, T, H, 1})
+                     .input("state", ov::element::f32, {B, H, S, S})
+                     .input("pend_k", ov::element::f32, {B, N, H, S})
+                     .input("pend_v", ov::element::f32, {B, N, H, S})
+                     .input("pend_gb", ov::element::f32, {B, 2 * N, H, 1})
+                     .input("n_rep", ov::element::i32, {B})
+                     .output("out", ov::element::f32, {1, 1, (T + S) * B, S * H})
+                     .build();
+    std::map<std::string, ov::Tensor> inputs{
+        {"q", make_f32_tensor({B, T, H, S}, {0.5f, -0.25f})},
+        {"k", make_f32_tensor({B, T, H, S}, {0.25f, 0.75f})},
+        {"v", make_f32_tensor({B, T, H, S}, {1.0f, -1.0f})},
+        {"g", make_f32_tensor({B, T, H, 1}, {-0.2f})},
+        {"beta", make_f32_tensor({B, T, H, 1}, {0.4f})},
+        {"state", make_f32_tensor({B, H, S, S}, {0.1f, 0.2f, 0.3f, 0.4f})},
+        {"pend_k", make_f32_tensor({B, N, H, S}, {0.3f, 0.5f, 0.7f, 0.9f})},
+        {"pend_v", make_f32_tensor({B, N, H, S}, {1.0f, 2.0f, 3.0f, 4.0f})},
+        {"pend_gb", make_f32_tensor({B, 2 * N, H, 1}, {-0.1f, -0.2f, 0.3f, 0.4f})}};
+    ov::Tensor replayed(ov::element::i32, {B});
+    replayed.data<int32_t>()[0] = 0;
+    inputs["n_rep"] = replayed;
+
+    const auto expected = run_on_cpu(model, inputs);
+    const auto nan = std::numeric_limits<float>::quiet_NaN();
+    std::fill_n(inputs["pend_k"].data<float>(), N * H * S, nan);
+    std::fill_n(inputs["pend_v"].data<float>(), N * H * S, nan);
+    std::fill_n(inputs["pend_gb"].data<float>(), 2 * N * H, nan);
+    const auto actual = run_on_cpu(model, inputs);
+    ASSERT_EQ(actual.get_shape(), expected.get_shape());
+    expect_near(actual,
+                std::vector<float>(expected.data<float>(), expected.data<float>() + expected.get_size()),
+                0.0f);
 }
 
 TEST(GGUFOps, GatedDeltaNetRefMultiHead) {
@@ -4290,7 +4346,7 @@ TEST(GGUFOps, PadEndToReferenceExtent) {
                      .input("x", ov::element::f32, {1, 1, -1, 3})
                      .extra_input("mask", ov::element::f32, {1, 1, -1, -1})
                      .output("out", ov::element::f32, {1, 1, -1, 4})
-                     .attr<std::vector<int32_t>>("pad_params", {0, 1, 0, 7, 0, 0, 0, 0})
+                     .attr<std::vector<int32_t>>("pad_params", {0, 1, 1, 7, 0, 0, 0, 0})
                      .attr<std::string>("pad_end_to", "mask")
                      .attr<std::vector<int64_t>>("pad_end_to_axes", {3, 2})
                      .build();
@@ -4298,7 +4354,7 @@ TEST(GGUFOps, PadEndToReferenceExtent) {
                           {{"x", make_f32_tensor({1, 1, 2, 3}, {1, 2, 3, 4, 5, 6})},
                            {"mask", make_f32_tensor({1, 1, 2, 4}, std::vector<float>(8, 0.0f))}});
     ASSERT_EQ(out.get_shape(), (ov::Shape{1, 1, 4, 4}));
-    expect_near(out, {1, 2, 3, 0, 4, 5, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 0.0f);
+    expect_near(out, {0, 0, 0, 0, 1, 2, 3, 0, 4, 5, 6, 0, 0, 0, 0, 0}, 0.0f);
 }
 
 TEST(GGUFOps, RollFourAxes) {
@@ -5241,8 +5297,140 @@ TEST(GGUFOps, Im2colDynamicRectangularGridsMatchCPU) {
     }
 }
 
-// ggml_conv_2d/ggml_conv_1d: IM2COL followed by MUL_MAT with the flattened kernel becomes one
-// Convolution, for both MatMul operand orders, with the same output as the unfold.
+namespace {
+
+std::pair<std::shared_ptr<ov::Model>, std::shared_ptr<ov::Model>> make_im2col_fusion_models(bool both_orders,
+                                                                                           bool preserve_f32) {
+    using ov::op::v0::Constant;
+    auto image = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 1, 2, 2});
+    image->set_friendly_name("image");
+    image->output(0).set_names({"image"});
+    const auto zero_pads = Constant::create(ov::element::i64, {4}, {0, 0, 0, 0});
+    auto pad = std::make_shared<ov::op::v1::Pad>(image, zero_pads, zero_pads, ov::op::PadMode::CONSTANT);
+    auto patches = std::make_shared<ov::op::v3::ExtractImagePatches>(
+        pad,
+        ov::Shape{2, 2},
+        ov::Strides{1, 1},
+        ov::Shape{1, 1},
+        ov::op::PadType::VALID);
+    auto t1 = std::make_shared<ov::op::v1::Transpose>(
+        patches,
+        Constant::create(ov::element::i64, {4}, {0, 2, 3, 1}));
+    auto split = std::make_shared<ov::op::v1::Reshape>(
+        t1,
+        Constant::create(ov::element::i64, {5}, {0, 0, 0, 4, 1}),
+        true);
+    auto t2 = std::make_shared<ov::op::v1::Transpose>(
+        split,
+        Constant::create(ov::element::i64, {5}, {0, 1, 2, 4, 3}));
+    auto unfold = std::make_shared<ov::op::v1::Reshape>(
+        t2,
+        Constant::create(ov::element::i64, {4}, {0, 0, 0, 4}),
+        true);
+    auto kernel = Constant::create(ov::element::f32, {1, 1, 2, 4}, {1, 2, 3, 4, 5, 6, 7, 8});
+    auto reference_image = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 1, 2, 2});
+    reference_image->set_friendly_name("image");
+    reference_image->output(0).set_names({"image"});
+
+    ov::OutputVector matmul_outputs;
+    ov::OutputVector convolution_outputs;
+    const std::vector<bool> orders = both_orders ? std::vector<bool>{true, false} : std::vector<bool>{true};
+    for (const bool kernel_first : orders) {
+        const auto name = kernel_first ? "kernel_first" : "kernel_second";
+        auto matmul = kernel_first ? std::make_shared<ov::op::v0::MatMul>(kernel, unfold, false, true)
+                                   : std::make_shared<ov::op::v0::MatMul>(unfold, kernel, false, true);
+        matmul->set_friendly_name(name);
+        if (preserve_f32) {
+            ov::disable_conversion(matmul, ov::element::f16);
+            ov::disable_conversion(matmul, ov::element::bf16);
+        }
+        matmul_outputs.push_back(matmul);
+
+        auto conv_weights = std::make_shared<ov::op::v1::Reshape>(
+            kernel,
+            Constant::create(ov::element::i64, {4}, {2, 1, 2, 2}),
+            false);
+        auto conv = std::make_shared<ov::op::v1::Convolution>(
+            reference_image,
+            conv_weights,
+            ov::Strides{1, 1},
+            ov::CoordinateDiff{0, 0},
+            ov::CoordinateDiff{0, 0},
+            ov::Strides{1, 1},
+            ov::op::PadType::EXPLICIT);
+        if (preserve_f32) {
+            ov::disable_conversion(conv, ov::element::f16);
+            ov::disable_conversion(conv, ov::element::bf16);
+        }
+        auto transposed = std::make_shared<ov::op::v1::Transpose>(
+            conv,
+            Constant::create(ov::element::i64,
+                            {4},
+                            kernel_first ? std::vector<int64_t>{1, 0, 2, 3} : std::vector<int64_t>{0, 2, 3, 1}));
+        auto result = std::make_shared<ov::op::v1::Reshape>(
+            transposed,
+            Constant::create(ov::element::i64,
+                             {4},
+                             kernel_first ? std::vector<int64_t>{1, 1, 2, -1} : std::vector<int64_t>{1, 1, -1, 2}),
+            false);
+        result->set_friendly_name(name);
+        ov::copy_runtime_info(matmul, ov::NodeVector{conv_weights, conv, transposed, result});
+        convolution_outputs.push_back(result);
+    }
+
+    auto original = std::make_shared<ov::Model>(matmul_outputs, ov::ParameterVector{image});
+    auto reference = std::make_shared<ov::Model>(convolution_outputs, ov::ParameterVector{reference_image});
+    return {original, reference};
+}
+
+}  // namespace
+
+TEST_F(TransformationTestsF, Im2colMatMulFusionMatchesReference) {
+    comparator.enable(FunctionsComparator::ATTRIBUTES);
+    comparator.enable(FunctionsComparator::CONST_VALUES);
+    auto models = make_im2col_fusion_models(true, false);
+    model = std::move(models.first);
+    model_ref = std::move(models.second);
+    manager.register_pass<ov::frontend::gguf::pass::FuseIm2colMatMulToConvolution>();
+    auto inference_model = model->clone();
+    ov::pass::Manager inference_manager;
+    inference_manager.register_pass<ov::frontend::gguf::pass::FuseIm2colMatMulToConvolution>();
+    inference_manager.run_passes(inference_model);
+
+    const auto inputs = std::map<std::string, ov::Tensor>{
+        {"image", make_f32_tensor({1, 1, 2, 2}, {1, 2, 3, 4})}};
+    const auto actual = run_all_on_cpu(inference_model, inputs);
+    const auto expected = run_all_on_cpu(model_ref, inputs);
+    ASSERT_EQ(actual.size(), expected.size());
+    for (size_t i = 0; i < actual.size(); ++i) {
+        ASSERT_EQ(actual[i].get_shape(), expected[i].get_shape());
+        expect_near(actual[i],
+                    std::vector<float>(expected[i].data<float>(), expected[i].data<float>() + expected[i].get_size()),
+                    1e-5f);
+    }
+}
+
+TEST(GGUFOps, Im2colMatMulFusionPreservesPrecisionDisable) {
+    auto models = make_im2col_fusion_models(false, true);
+    auto model = std::move(models.first);
+    ov::pass::Manager manager;
+    manager.register_pass<ov::frontend::gguf::pass::FuseIm2colMatMulToConvolution>();
+    manager.run_passes(model);
+
+    std::shared_ptr<ov::op::v1::Convolution> conv;
+    for (const auto& node : model->get_ops()) {
+        if (auto candidate = ov::as_type_ptr<ov::op::v1::Convolution>(node))
+            conv = std::move(candidate);
+    }
+    ASSERT_NE(conv, nullptr);
+    EXPECT_TRUE(ov::is_conversion_disabled(conv, ov::element::f16));
+    EXPECT_TRUE(ov::is_conversion_disabled(conv, ov::element::bf16));
+
+    ov::pass::ConvertPrecision({{ov::element::f32, ov::element::f16}}, {}, true, false, true).run_on_model(model);
+    EXPECT_EQ(conv->get_output_element_type(0), ov::element::f32);
+}
+
+// CPU parity across dynamic shapes, F16 rounding wrappers, and both MatMul operand orders.
 TEST(GGUFOps, Im2colMatMulFusesToConvolution) {
     struct Case {
         ov::Shape kernel;
@@ -5307,13 +5495,16 @@ TEST(GGUFOps, Im2colMatMulFusesToConvolution) {
             ov::pass::Manager manager;
             manager.register_pass<ov::frontend::gguf::pass::FuseIm2colMatMulToConvolution>();
             manager.run_passes(fused);
-            size_t convolutions = 0, unfolds = 0;
-            for (const auto& node : fused->get_ops()) {
-                convolutions += ov::is_type<ov::op::v1::Convolution>(node);
-                unfolds += ov::is_type<ov::op::v3::ExtractImagePatches>(node) || ov::is_type<ov::op::v0::MatMul>(node);
-            }
-            EXPECT_EQ(convolutions, 1u);
-            EXPECT_EQ(unfolds, 0u);
+            const auto nodes = fused->get_ops();
+            EXPECT_EQ(std::count_if(nodes.begin(), nodes.end(), [](const auto& node) {
+                          return ov::is_type<ov::op::v1::Convolution>(node);
+                      }),
+                      1u);
+            EXPECT_EQ(std::count_if(nodes.begin(), nodes.end(), [](const auto& node) {
+                          return ov::is_type<ov::op::v3::ExtractImagePatches>(node) ||
+                                 ov::is_type<ov::op::v0::MatMul>(node);
+                      }),
+                      0u);
             for (const auto& shape : c.images) {
                 std::vector<float> image(ov::shape_size(shape));
                 for (size_t i = 0; i < image.size(); ++i)
@@ -5330,7 +5521,9 @@ TEST(GGUFOps, Im2colMatMulFusesToConvolution) {
     }
 }
 
-TEST(GGUFOps, Im2colMatMulRejectsMismatchedReductionWidth) {
+TEST_F(TransformationTestsF, Im2colMatMulRejectsMismatchedReductionWidth) {
+    comparator.enable(FunctionsComparator::ATTRIBUTES);
+    comparator.enable(FunctionsComparator::CONST_VALUES);
     auto unfold = SingleOpBuilder()
                       .op("GGML_OP_IM2COL")
                       .input("kernel", ov::element::f32, {1, 1, 2, 2})
@@ -5344,86 +5537,75 @@ TEST(GGUFOps, Im2colMatMulRejectsMismatchedReductionWidth) {
         ov::op::v0::Constant::create(ov::element::i64, {4}, std::vector<int64_t>{1, 1, 2, 2}),
         false);
     auto weights = ov::op::v0::Constant::create(ov::element::f32, {1, 1, 3, 2}, std::vector<float>(6, 1.f));
-    for (const bool kernel_first : {true, false}) {
-        auto matmul = kernel_first ? std::make_shared<ov::op::v0::MatMul>(weights, patches, false, true)
-                                   : std::make_shared<ov::op::v0::MatMul>(patches, weights, false, true);
-        auto model = std::make_shared<ov::Model>(ov::OutputVector{matmul}, unfold->get_parameters());
-        ov::pass::Manager manager;
-        manager.register_pass<ov::frontend::gguf::pass::FuseIm2colMatMulToConvolution>();
-        manager.run_passes(model);
-        const auto nodes = model->get_ops();
-        EXPECT_EQ(std::count_if(nodes.begin(),
-                                nodes.end(),
-                                [](const auto& node) {
-                                    return ov::is_type<ov::op::v1::Convolution>(node);
-                                }),
-                  0);
-        EXPECT_EQ(std::count_if(nodes.begin(),
-                                nodes.end(),
-                                [](const auto& node) {
-                                    return ov::is_type<ov::op::v0::MatMul>(node);
-                                }),
-                  1);
-    }
+    auto matmul_kernel_first = std::make_shared<ov::op::v0::MatMul>(weights, patches, false, true);
+    auto matmul_kernel_second = std::make_shared<ov::op::v0::MatMul>(patches, weights, false, true);
+    model = std::make_shared<ov::Model>(
+        ov::OutputVector{matmul_kernel_first, matmul_kernel_second},
+        unfold->get_parameters());
+    manager.register_pass<ov::frontend::gguf::pass::FuseIm2colMatMulToConvolution>();
 }
 
 // ggml_argsort_top_k: a full argsort read only through VIEWs of its first k indices sorts only k.
-TEST(GGUFOps, ArgsortPrefixViewsFuseToTopK) {
-    const auto build = [](int64_t other_stop) {
-        auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 1, 2, 8});
-        auto topk = std::make_shared<ov::op::v11::TopK>(x,
-                                                        ov::op::v0::Constant::create(ov::element::i64, {}, {8}),
-                                                        3,
-                                                        ov::op::v11::TopK::Mode::MAX,
-                                                        ov::op::v11::TopK::SortType::SORT_VALUES,
-                                                        ov::element::i32,
-                                                        true);
-        const auto i64 = [](std::vector<int64_t> v) {
-            return ov::op::v0::Constant::create(ov::element::i64, {v.size()}, v);
-        };
-        auto full_axes = std::make_shared<ov::op::v8::Slice>(topk->output(1),
-                                                             i64({0, 0, 0, 0}),
-                                                             i64({1, 1, 2, 3}),
-                                                             i64({1, 1, 1, 1}),
-                                                             i64({0, 1, 2, 3}));
-        auto last_axis =
-            std::make_shared<ov::op::v8::Slice>(topk->output(1), i64({0}), i64({other_stop}), i64({1}), i64({-1}));
-        return std::make_shared<ov::Model>(ov::OutputVector{full_axes, last_axis}, ov::ParameterVector{x});
+namespace {
+
+std::shared_ptr<ov::Model> make_argsort_prefix_model(int64_t argsort_k, int64_t other_stop) {
+    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 1, 2, 8});
+    x->set_friendly_name("x");
+    x->output(0).set_names({"x"});
+    auto topk = std::make_shared<ov::op::v11::TopK>(x,
+                                                    ov::op::v0::Constant::create(ov::element::i64, {}, {argsort_k}),
+                                                    3,
+                                                    ov::op::v11::TopK::Mode::MAX,
+                                                    ov::op::v11::TopK::SortType::SORT_VALUES,
+                                                    ov::element::i32,
+                                                    true);
+    const auto i64 = [](std::vector<int64_t> v) {
+        return ov::op::v0::Constant::create(ov::element::i64, {v.size()}, v);
     };
-    const auto topk_k = [](const std::shared_ptr<ov::Model>& model) {
-        for (const auto& node : model->get_ops()) {
-            if (auto topk = ov::as_type_ptr<ov::op::v11::TopK>(node))
-                return topk->get_k();
-        }
-        return size_t(0);
-    };
+    auto full_axes = std::make_shared<ov::op::v8::Slice>(topk->output(1),
+                                                         i64({0, 0, 0, 0}),
+                                                         i64({1, 1, 2, 3}),
+                                                         i64({1, 1, 1, 1}),
+                                                         i64({0, 1, 2, 3}));
+    auto last_axis =
+        std::make_shared<ov::op::v8::Slice>(topk->output(1), i64({0}), i64({other_stop}), i64({1}), i64({-1}));
+    return std::make_shared<ov::Model>(ov::OutputVector{full_axes, last_axis}, ov::ParameterVector{x});
+}
+
+}  // namespace
+
+TEST_F(TransformationTestsF, ArgsortPrefixViewsFuseToTopK) {
+    comparator.enable(FunctionsComparator::ATTRIBUTES);
+    comparator.enable(FunctionsComparator::CONST_VALUES);
+    model = make_argsort_prefix_model(8, 3);
+    model_ref = make_argsort_prefix_model(3, 3);
+    manager.register_pass<ov::frontend::gguf::pass::FuseArgsortTopK>();
+    auto inference_model = model->clone();
+    ov::pass::Manager inference_manager;
+    inference_manager.register_pass<ov::frontend::gguf::pass::FuseArgsortTopK>();
+    inference_manager.run_passes(inference_model);
+
     std::vector<float> values(16);
     for (size_t i = 0; i < values.size(); ++i)
         values[i] = float((i * 5) % 7);  // ties check that the stable order is kept
-    for (const int64_t other_stop : {3, 4}) {
-        auto model = build(other_stop);
-        model->get_parameters()[0]->output(0).set_names({"x"});
-        const auto reference = model->clone();
-        ov::pass::Manager manager;
-        manager.register_pass<ov::frontend::gguf::pass::FuseArgsortTopK>();
-        manager.run_passes(model);
-        EXPECT_EQ(topk_k(model), other_stop == 3 ? 3u : 8u);
-        ov::Core core;
-        auto run = [&](const std::shared_ptr<ov::Model>& m) {
-            auto request = core.compile_model(m, "CPU").create_infer_request();
-            request.set_tensor("x", make_f32_tensor({1, 1, 2, 8}, values));
-            request.infer();
-            return std::vector<ov::Tensor>{request.get_output_tensor(0), request.get_output_tensor(1)};
-        };
-        const auto expected = run(reference);
-        const auto actual = run(model);
-        for (size_t o = 0; o < 2; ++o) {
-            ASSERT_EQ(actual[o].get_shape(), expected[o].get_shape());
-            const auto* a = actual[o].data<int32_t>();
-            const auto* e = expected[o].data<int32_t>();
-            EXPECT_TRUE(std::equal(a, a + actual[o].get_size(), e));
-        }
+    const auto actual = run_all_on_cpu(inference_model, {{"x", make_f32_tensor({1, 1, 2, 8}, values)}});
+    const auto expected = run_all_on_cpu(model_ref, {{"x", make_f32_tensor({1, 1, 2, 8}, values)}});
+    ASSERT_EQ(actual.size(), expected.size());
+    for (size_t output = 0; output < actual.size(); ++output) {
+        ASSERT_EQ(actual[output].get_shape(), expected[output].get_shape());
+        const auto* actual_values = actual[output].data<int32_t>();
+        const auto* expected_values = expected[output].data<int32_t>();
+        EXPECT_TRUE(std::equal(actual_values,
+                               actual_values + actual[output].get_size(),
+                               expected_values));
     }
+}
+
+TEST_F(TransformationTestsF, ArgsortPrefixViewsWithDifferentPrefixesStayUnchanged) {
+    comparator.enable(FunctionsComparator::ATTRIBUTES);
+    comparator.enable(FunctionsComparator::CONST_VALUES);
+    model = make_argsort_prefix_model(8, 4);
+    manager.register_pass<ov::frontend::gguf::pass::FuseArgsortTopK>();
 }
 
 // Non-overlapping patches (stride == kernel, Gemma 4 unified vision) avoid ExtractImagePatches,

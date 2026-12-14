@@ -33,6 +33,11 @@ namespace ov::frontend::gguf {
 std::unordered_map<std::string, CreatorFunction> get_supported_ops() {
     using namespace ov::op;
     return {
+        {"GGUF_OP_ATTENTION_KEY_LENGTH", op::translate_attention_key_length},
+        {"GGUF_OP_NGRAM_HASH", op::translate_ngram_hash},
+        {"GGUF_OP_QSA_INDEXER", op::translate_qsa_indexer},
+        {"GGUF_OP_ROPE_CACHE", op::translate_rope_cache},
+        {"GGUF_OP_SPARSE_ATTENTION", op::translate_sparse_attention},
         {"GGML_GLU_OP_GEGLU", op::translate_glu_geglu},
         {"GGML_GLU_OP_GEGLU_QUICK", op::translate_glu_geglu_quick},
         {"GGML_GLU_OP_SWIGLU", op::translate_glu_swiglu},
@@ -56,6 +61,8 @@ std::unordered_map<std::string, CreatorFunction> get_supported_ops() {
         {"GGML_OP_DIAG", op::translate_diag},
         {"GGML_OP_DIV", op::translate_div},
         {"GGML_OP_DUP", op::translate_dup},
+        {"GGML_OP_DSV4_HC_POST", op::translate_dsv4_hc_post},
+        {"GGML_OP_DSV4_HC_PRE", op::translate_dsv4_hc_pre},
         {"GGML_OP_FILL", op::translate_fill},
         {"GGML_OP_FLASH_ATTN_EXT", op::translate_flash_attn_ext},
         {"GGML_OP_GATED_DELTA_NET", op::translate_gated_delta_net},
@@ -63,6 +70,7 @@ std::unordered_map<std::string, CreatorFunction> get_supported_ops() {
         {"GGML_OP_GET_ROWS", op::translate_get_rows},
         {"GGML_OP_IM2COL", op::translate_im2col},
         {"GGML_OP_L2_NORM", op::translate_l2_norm},
+        {"GGML_OP_LIGHTNING_INDEXER", op::translate_lightning_indexer},
         {"GGML_OP_LOG", op::translate_1to1_match_1_input<v0::Log>},
         {"GGML_OP_MEAN", op::translate_mean},
         {"GGML_OP_MUL", op::translate_1to1_match_2_inputs<v1::Multiply>},
@@ -94,6 +102,7 @@ std::unordered_map<std::string, CreatorFunction> get_supported_ops() {
         {"GGML_OP_SUM", op::translate_sum},
         {"GGML_OP_SUM_ROWS", op::translate_sum_rows},
         {"GGML_OP_TOP_K", op::translate_top_k},
+        {"GGML_OP_TOP_K_MASK", op::translate_top_k_mask},
         {"GGML_OP_TRANSPOSE", op::translate_transpose},
         {"GGML_OP_TRI", op::translate_tri},
         {"GGML_OP_UPSCALE", op::translate_upscale},

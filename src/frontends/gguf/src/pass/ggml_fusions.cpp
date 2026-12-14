@@ -107,7 +107,9 @@ FuseArgsortTopK::FuseArgsortTopK() {
             prefix = k;
         }
         // Each Slice now spans its whole input, and the sorted prefix is the same.
-        topk->set_argument(1, ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {prefix}));
+        auto k = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {prefix});
+        ov::copy_runtime_info(topk->input_value(1).get_node_shared_ptr(), k);
+        topk->set_argument(1, k);
         topk->validate_and_infer_types();
         return true;
     };
@@ -329,6 +331,9 @@ public:
 
             result->set_friendly_name(matmul->get_friendly_name());
             ov::copy_runtime_info(matmul, ov::NodeVector{weights, conv, transposed, result});
+            const auto& precision_key = ov::DisablePrecisionConversion::get_type_info_static();
+            if (const auto found = matmul->get_rt_info().find(precision_key); found != matmul->get_rt_info().end())
+                conv->get_rt_info()[precision_key] = found->second;
             ov::replace_node(matmul, result);
             return true;
         };
