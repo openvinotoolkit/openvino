@@ -233,8 +233,8 @@ TEST_P(HeteroHsmBlobVariantTests, export_is_hsm_with_hetero_sections_per_submode
     EXPECT_EQ(1u, reader->count(hsm::metadata.device, hsm::metadata.tag));
     size_t payload_sections = 0;
     for (uint32_t index = 0; index < variant.submodels; ++index) {
-        payload_sections += reader->count(variant.payload.device,
-                                          {variant.payload.tag, hsm::encode_section_index(index)});
+        payload_sections +=
+            reader->count(variant.payload.device, {variant.payload.tag, hsm::encode_section_index(index)});
     }
     EXPECT_EQ(variant.submodels, payload_sections);
 
