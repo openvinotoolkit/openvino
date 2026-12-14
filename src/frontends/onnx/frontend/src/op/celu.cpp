@@ -2,6 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <limits>
 #include <memory>
 
 #include "core/operator_set.hpp"
@@ -19,11 +23,36 @@
 using namespace ov::op;
 
 namespace ov::frontend::onnx::ai_onnx::opset_1 {
+namespace {
+// ONNX CastLike(alpha, X): round to nearest even and overflow to infinity instead of failing the range check.
+std::shared_ptr<v0::Constant> make_alpha_constant(const float alpha, const ov::element::Type& type) {
+    if (type == ov::element::f16) {
+        return std::make_shared<v0::Constant>(type, ov::Shape{}, std::vector<ov::float16>{ov::float16(alpha)});
+    }
+    if (type == ov::element::bf16) {
+        if (std::isnan(alpha)) {
+            return std::make_shared<v0::Constant>(
+                type,
+                ov::Shape{},
+                std::vector<ov::bfloat16>{std::numeric_limits<ov::bfloat16>::quiet_NaN()});
+        }
+        // ov::bfloat16(float) truncates when the kept mantissa LSB is even, so round to nearest even here.
+        uint32_t bits = 0;
+        std::memcpy(&bits, &alpha, sizeof(bits));
+        const auto rounded = static_cast<uint16_t>((bits + 0x7FFFu + ((bits >> 16) & 1u)) >> 16);
+        return std::make_shared<v0::Constant>(type,
+                                              ov::Shape{},
+                                              std::vector<ov::bfloat16>{ov::bfloat16::from_bits(rounded)});
+    }
+    // Falls back to f32 when the input element type is dynamic.
+    return v0::Constant::create(type.is_dynamic() ? ov::element::f32 : type, ov::Shape{}, {alpha});
+}
+}  // namespace
+
 ov::OutputVector celu(const ov::frontend::onnx::Node& node) {
     auto x_celu = node.get_ov_inputs().at(0);
     const auto alpha = node.get_attribute_value<float>("alpha", 1.0f);
-    // Falls back to f32 when the input element type is dynamic.
-    auto alpha_node = node.get_attribute_as_constant<float>("alpha", 1.0f, x_celu.get_element_type());
+    auto alpha_node = make_alpha_constant(alpha, x_celu.get_element_type());
     const auto& data_type = alpha_node->get_element_type();
     auto zero = v0::Constant::create(data_type, ov::Shape{}, {0.0f});
 

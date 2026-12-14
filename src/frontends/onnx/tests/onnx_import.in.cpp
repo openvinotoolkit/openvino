@@ -37,6 +37,7 @@
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/convert_like.hpp"
+#include "openvino/op/divide.hpp"
 #include "openvino/op/elu.hpp"
 #include "openvino/op/less.hpp"
 #include "openvino/op/parameter.hpp"
@@ -8315,6 +8316,45 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_celu_bfloat16_opset28) {
     test_case.add_expected_output<ov::bfloat16>(
         Shape{8},
         {-1.f, -0.98046875f, -0.6328125f, -0.2216796875f, 0.f, 0.25f, 1.f, 1000.f});
+
+    // Backends rounding each op to bf16 may differ from the reference by one bf16 ULP.
+    test_case.run(DOUBLE_MANTISSA_BITS - BFLOAT_MANTISSA_BITS + 1);
+}
+
+static float celu_alpha_value(const std::shared_ptr<ov::Model>& model) {
+    for (const auto& node : model->get_ordered_ops()) {
+        if (ov::is_type<op::v1::Divide>(node)) {
+            const auto alpha = ov::as_type_ptr<op::v0::Constant>(node->get_input_node_shared_ptr(1));
+            OPENVINO_ASSERT(alpha, "Celu alpha is not a Constant");
+            return alpha->cast_vector<float>().at(0);
+        }
+    }
+    OPENVINO_THROW("Celu decomposition has no Divide");
+}
+
+// alpha must follow CastLike: f16 65505 rounds to 65504 instead of failing the Constant range check.
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_celu_float16_alpha_overflow_opset28) {
+    auto model = convert_model("celu_float16_alpha_overflow_opset28.onnx");
+    check_celu_element_type(model, element::f16);
+    EXPECT_EQ(celu_alpha_value(model), 65504.f);
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<ov::float16>(Shape{2}, {-65504.f, 1.f});
+    test_case.add_expected_output<ov::float16>(Shape{2}, {-41408.f, 1.f});
+
+    // Backends rounding each op to f16 may differ from the reference by one f16 ULP.
+    test_case.run(DOUBLE_MANTISSA_BITS - std::numeric_limits<ov::float16>::digits);
+}
+
+// alpha must follow CastLike: bf16(1.006) rounds to nearest even 1.0078125, not 1.0.
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_celu_bfloat16_alpha_rounding_opset28) {
+    auto model = convert_model("celu_bfloat16_alpha_rounding_opset28.onnx");
+    check_celu_element_type(model, element::bf16);
+    EXPECT_EQ(celu_alpha_value(model), 1.0078125f);
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<ov::bfloat16>(Shape{3}, {-1000.f, -1.f, 1.f});
+    test_case.add_expected_output<ov::bfloat16>(Shape{3}, {-1.0078125f, -0.6328125f, 1.f});
 
     // Backends rounding each op to bf16 may differ from the reference by one bf16 ULP.
     test_case.run(DOUBLE_MANTISSA_BITS - BFLOAT_MANTISSA_BITS + 1);
