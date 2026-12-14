@@ -28,7 +28,7 @@ bool FuseRMSRoPE::run_on_model(const std::shared_ptr<ov::Model>& model) {
 
         if (rope->get_input_size() != 3 || config.gather_position_arg_id != 0 || config.is_qwen || config.is_chatglm || config.is_ltx_video ||
             config.is_interleaved || config.input_interleaved || config.output_trans0213 || config.slice_start != 0 || config.slice_stop != 0 ||
-            rope->get_input_element_type(0) != ov::element::f16) {
+            rope->get_input_element_type(0) != ov::element::f16 || rope->get_output_element_type(0) != ov::element::f16) {
             continue;
         }
 
@@ -38,9 +38,11 @@ bool FuseRMSRoPE::run_on_model(const std::shared_ptr<ov::Model>& model) {
             continue;
         }
         const auto head_size = static_cast<size_t>(rope_shape[3].get_length());
-        // rope_opt reduces the head only on its 16-wide f16 path: f16 cos/sin and head_size % 32 == 0.
-        if (head_size != config.rotary_ndims || head_size % 32 != 0 || rope->get_input_element_type(1) != ov::element::f16 ||
-            rope->get_input_element_type(2) != ov::element::f16) {
+        const auto cos_et = rope->get_input_element_type(1);
+        const auto sin_et = rope->get_input_element_type(2);
+        const bool supported_cos_sin = (cos_et == ov::element::f16 || cos_et == ov::element::f32) && cos_et == sin_et;
+        // rope_opt reduces the head on its 16-wide f16 path: f16/f32 cos/sin and head_size % 32 == 0.
+        if (head_size == 0 || head_size != config.rotary_ndims || head_size % 32 != 0 || !supported_cos_sin) {
             continue;
         }
 
@@ -58,7 +60,8 @@ bool FuseRMSRoPE::run_on_model(const std::shared_ptr<ov::Model>& model) {
         }
 
         if (!rms || !rms->get_elementwise_affine() || rms->get_input_size() != 2 || rms->output(0).get_target_inputs().size() != 1 ||
-            rms->get_output_element_type(0) != ov::element::f16 || rms->get_input_element_type(1) != ov::element::f16) {
+            rms->get_input_element_type(0) != ov::element::f16 || rms->get_output_element_type(0) != ov::element::f16 ||
+            rms->get_input_element_type(1) != ov::element::f16) {
             continue;
         }
 

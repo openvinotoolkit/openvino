@@ -7,6 +7,15 @@
 #include <intel_gpu/primitives/reorder.hpp>
 #include <intel_gpu/primitives/rope.hpp>
 
+#include "openvino/core/model.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/op/reshape.hpp"
+#include "openvino/op/result.hpp"
+#include "openvino/pass/manager.hpp"
+#include "ov_ops/rms.hpp"
+#include "ov_ops/rotary_positional_embeddings.hpp"
+#include "plugin/transformations/fuse_rms_rope.hpp"
 #include "test_utils.h"
 
 using namespace cldnn;
@@ -644,23 +653,257 @@ TEST_P(rope_gpu_test, rope_chatglm_cache_large) {
     run_rope(GetParam(), ov::PartialShape{16, 1, 512}, 8, 64, false, false, rope_variant::chatglm, true);
 }
 
+static void rope_ref_general(const memory::ptr input,
+                             const memory::ptr cos,
+                             const memory::ptr sin,
+                             memory::ptr output,
+                             const ov::Shape& in_shape,
+                             const ov::Shape& cos_shape,
+                             size_t rotary_ndims) {
+    const size_t batch = in_shape[0], head_cnt = in_shape[1], seq = in_shape[2], head_size = in_shape[3];
+    const size_t half = rotary_ndims / 2;
+    const auto in_dt = input->get_layout().data_type;
+    const auto cos_dt = cos->get_layout().data_type;
+    const auto sin_dt = sin->get_layout().data_type;
+    const auto out_dt = output->get_layout().data_type;
+
+    auto to_floats = [](const memory::ptr& mem, data_types dt) -> std::vector<float> {
+        std::vector<float> vals(mem->count());
+        if (dt == data_types::f32) {
+            cldnn::mem_lock<float> lock(mem, get_test_stream());
+            for (size_t i = 0; i < vals.size(); ++i)
+                vals[i] = lock[i];
+        } else if (dt == data_types::bf16) {
+            cldnn::mem_lock<ov::bfloat16> lock(mem, get_test_stream());
+            for (size_t i = 0; i < vals.size(); ++i)
+                vals[i] = static_cast<float>(lock[i]);
+        } else {
+            cldnn::mem_lock<ov::float16> lock(mem, get_test_stream());
+            for (size_t i = 0; i < vals.size(); ++i)
+                vals[i] = static_cast<float>(lock[i]);
+        }
+        return vals;
+    };
+
+    const auto src = to_floats(input, in_dt);
+    const auto cos_vals = to_floats(cos, cos_dt);
+    const auto sin_vals = to_floats(sin, sin_dt);
+    std::vector<float> dst(output->count(), 0.0f);
+
+    for (size_t b = 0; b < batch; ++b) {
+        const size_t cb = b < cos_shape[0] ? b : 0;
+        for (size_t h = 0; h < head_cnt; ++h) {
+            const size_t ch = h < cos_shape[1] ? h : 0;
+            for (size_t p = 0; p < seq; ++p) {
+                const size_t cp = p < cos_shape[2] ? p : 0;
+                const size_t base = ((b * head_cnt + h) * seq + p) * head_size;
+                const size_t cbase = ((cb * cos_shape[1] + ch) * cos_shape[2] + cp) * cos_shape[3];
+                for (size_t i = 0; i < half; ++i) {
+                    const float in1 = src[base + i];
+                    const float in2 = src[base + half + i];
+                    const float c1 = cos_vals[cbase + i];
+                    const float s1 = sin_vals[cbase + i];
+                    const float c2 = cos_vals[cbase + half + i];
+                    const float s2 = sin_vals[cbase + half + i];
+                    dst[base + i] = c1 * in1 - s1 * in2;
+                    dst[base + half + i] = c2 * in2 + s2 * in1;
+                }
+            }
+        }
+    }
+
+    if (out_dt == data_types::bf16) {
+        cldnn::mem_lock<ov::bfloat16> lock(output, get_test_stream());
+        for (size_t i = 0; i < dst.size(); ++i)
+            lock[i] = ov::bfloat16(dst[i]);
+    } else if (out_dt == data_types::f32) {
+        cldnn::mem_lock<float> lock(output, get_test_stream());
+        for (size_t i = 0; i < dst.size(); ++i)
+            lock[i] = dst[i];
+    } else {
+        cldnn::mem_lock<ov::float16> lock(output, get_test_stream());
+        for (size_t i = 0; i < dst.size(); ++i)
+            lock[i] = ov::float16(dst[i]);
+    }
+}
+
+static void run_rope_f32_cos_sin(data_types in_dt,
+                                 const ov::PartialShape& in_shape,
+                                 const ov::PartialShape& cos_shape,
+                                 size_t head_size,
+                                 bool dynamic) {
+    auto& engine = get_test_engine();
+    const size_t head_cnt = in_shape[1].get_length();
+
+    auto input = engine.allocate_memory({in_shape, in_dt, format::bfyx});
+    auto cos = engine.allocate_memory({cos_shape, data_types::f32, format::bfyx});
+    auto sin = engine.allocate_memory({cos_shape, data_types::f32, format::bfyx});
+    auto output_ref = engine.allocate_memory({in_shape, in_dt, format::bfyx});
+
+    if (in_dt == data_types::bf16) {
+        tests::set_random_values<ov::bfloat16>(input, true, 7, 4);
+    } else {
+        tests::set_random_values<ov::float16>(input, true, 10, 4);
+    }
+    tests::set_random_values<float>(cos, true, 10, 1);
+    tests::set_random_values<float>(sin, true, 10, 1);
+
+    rope_ref_general(input, cos, sin, output_ref, in_shape.to_shape(), cos_shape.to_shape(), head_size);
+
+    ov::op::internal::RoPE::Config config;
+    config.head_cnt = head_cnt;
+    config.head_size = head_size;
+    config.rotary_ndims = head_size;
+
+    const auto in_lay = dynamic ? layout{ov::PartialShape::dynamic(4), in_dt, format::bfyx} : input->get_layout();
+    const auto cos_lay = dynamic ? layout{ov::PartialShape::dynamic(4), data_types::f32, format::bfyx} : cos->get_layout();
+    topology topology(input_layout("input", in_lay),
+                      input_layout("cos", cos_lay),
+                      input_layout("sin", cos_lay),
+                      rope("rope", {input_info("input"), input_info("cos"), input_info("sin")}, config));
+
+    ExecutionConfig cfg = get_test_default_config(engine);
+    if (dynamic) {
+        cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    }
+    network network(engine, topology, cfg);
+    network.set_input_data("input", input);
+    network.set_input_data("cos", cos);
+    network.set_input_data("sin", sin);
+    auto outputs = network.execute();
+    auto output = outputs.at("rope").get_memory();
+
+    const float abs_floor = 0.02f;
+    const float rel_tol = in_dt == data_types::bf16 ? 0.02f : 0.04f;
+    if (in_dt == data_types::bf16) {
+        cldnn::mem_lock<ov::bfloat16> out(output, get_test_stream());
+        cldnn::mem_lock<ov::bfloat16> ref(output_ref, get_test_stream());
+        ASSERT_EQ(out.size(), ref.size());
+        for (size_t i = 0; i < ref.size(); ++i) {
+            const float r = static_cast<float>(ref[i]);
+            ASSERT_LE(std::abs(static_cast<float>(out[i]) - r), std::max(abs_floor, std::abs(r) * rel_tol)) << "Mismatch at i=" << i;
+        }
+    } else {
+        cldnn::mem_lock<ov::float16> out(output, get_test_stream());
+        cldnn::mem_lock<ov::float16> ref(output_ref, get_test_stream());
+        ASSERT_EQ(out.size(), ref.size());
+        for (size_t i = 0; i < ref.size(); ++i) {
+            const float r = static_cast<float>(ref[i]);
+            ASSERT_LE(std::abs(static_cast<float>(out[i]) - r), std::max(abs_floor, std::abs(r) * rel_tol)) << "Mismatch at i=" << i;
+        }
+    }
+}
+
+TEST(rope_gpu_f32_cos_sin, f16_head64_static) {
+    run_rope_f32_cos_sin(data_types::f16, ov::PartialShape{1, 8, 17, 64}, ov::PartialShape{1, 1, 17, 64}, 64, false);
+}
+
+TEST(rope_gpu_f32_cos_sin, f16_head128_pa_decode) {
+    run_rope_f32_cos_sin(data_types::f16, ov::PartialShape{1, 32, 1, 128}, ov::PartialShape{1, 1, 1, 128}, 128, false);
+}
+
+TEST(rope_gpu_f32_cos_sin, f16_head128_pa_prefill_dynamic) {
+    run_rope_f32_cos_sin(data_types::f16, ov::PartialShape{17, 32, 1, 128}, ov::PartialShape{17, 1, 1, 128}, 128, true);
+}
+
+TEST(rope_gpu_f32_cos_sin, f16_head256_static) {
+    run_rope_f32_cos_sin(data_types::f16, ov::PartialShape{1, 8, 17, 256}, ov::PartialShape{1, 1, 17, 256}, 256, false);
+}
+
+TEST(rope_gpu_f32_cos_sin, f16_head256_pa_dynamic) {
+    run_rope_f32_cos_sin(data_types::f16, ov::PartialShape{17, 8, 1, 256}, ov::PartialShape{17, 1, 1, 256}, 256, true);
+}
+
+TEST(rope_gpu_f32_cos_sin, bf16_head128_static) {
+    run_rope_f32_cos_sin(data_types::bf16, ov::PartialShape{1, 8, 17, 128}, ov::PartialShape{1, 1, 17, 128}, 128, false);
+}
+
+TEST(rope_gpu_f32_cos_sin, f16_qwen_head64) {
+    auto& engine = get_test_engine();
+    const size_t batch = 1, seq = 16, head_cnt = 8, head_size = 64;
+    const ov::PartialShape in_shape{static_cast<int64_t>(batch), static_cast<int64_t>(seq), static_cast<int64_t>(head_cnt * head_size)};
+    const ov::PartialShape cos_shape{static_cast<int64_t>(batch), static_cast<int64_t>(seq), static_cast<int64_t>(head_cnt), static_cast<int64_t>(head_size)};
+
+    auto input = engine.allocate_memory({in_shape, data_types::f16, format::bfyx});
+    auto cos = engine.allocate_memory({cos_shape, data_types::f32, format::bfyx});
+    auto sin = engine.allocate_memory({cos_shape, data_types::f32, format::bfyx});
+    tests::set_random_values<ov::float16>(input, true, 10, 4);
+    tests::set_random_values<float>(cos, true, 10, 1);
+    tests::set_random_values<float>(sin, true, 10, 1);
+
+    std::vector<float> ref(batch * seq * head_cnt * head_size, 0.0f);
+    {
+        cldnn::mem_lock<ov::float16> in(input, get_test_stream());
+        cldnn::mem_lock<float> c(cos, get_test_stream());
+        cldnn::mem_lock<float> s(sin, get_test_stream());
+        const size_t half = head_size / 2;
+        for (size_t b = 0; b < batch; ++b) {
+            for (size_t p = 0; p < seq; ++p) {
+                for (size_t h = 0; h < head_cnt; ++h) {
+                    const size_t base = ((b * seq + p) * head_cnt + h) * head_size;
+                    for (size_t r = 0; r < half; ++r) {
+                        const float in1 = static_cast<float>(in[base + r]);
+                        const float in2 = static_cast<float>(in[base + half + r]);
+                        ref[base + r] = c[base + r] * in1 - s[base + r] * in2;
+                        ref[base + half + r] = c[base + half + r] * in2 + s[base + half + r] * in1;
+                    }
+                }
+            }
+        }
+    }
+
+    ov::op::internal::RoPE::Config config;
+    config.head_cnt = head_cnt;
+    config.head_size = head_size;
+    config.rotary_ndims = head_size;
+    config.is_qwen = true;
+
+    topology topology(input_layout("input", input->get_layout()),
+                      input_layout("cos", cos->get_layout()),
+                      input_layout("sin", sin->get_layout()),
+                      rope("rope", {input_info("input"), input_info("cos"), input_info("sin")}, config));
+
+    network network(engine, topology, get_test_default_config(engine));
+    network.set_input_data("input", input);
+    network.set_input_data("cos", cos);
+    network.set_input_data("sin", sin);
+    auto outputs = network.execute();
+
+    cldnn::mem_lock<ov::float16> out(outputs.at("rope").get_memory(), get_test_stream());
+    ASSERT_EQ(out.size(), ref.size());
+    for (size_t i = 0; i < ref.size(); ++i) {
+        ASSERT_LE(std::abs(static_cast<float>(out[i]) - ref[i]), std::max(0.02f, std::abs(ref[i]) * 0.04f)) << "Mismatch at i=" << i;
+    }
+}
+
 // RoPE with a per-head RMSNorm folded in (FuseRMSRoPE): input 3 is the RMSNorm gamma, and the
 // output must match RMSNorm over each head followed by RotateHalf RoPE.
-static void run_rope_fused_rms(const ov::PartialShape& in_shape, size_t head_size, bool dynamic) {
+static void run_rope_fused_rms(const ov::PartialShape& in_shape,
+                               size_t head_size,
+                               bool dynamic,
+                               data_types cos_sin_dt = data_types::f16,
+                               bool pa_layout = false) {
     auto& engine = get_test_engine();
     const size_t batch = in_shape[0].get_length(), head_cnt = in_shape[1].get_length(), seq = in_shape[2].get_length();
     const float eps = 1e-6f;
-    const ov::PartialShape cos_shape{1, 1, static_cast<int64_t>(seq), static_cast<int64_t>(head_size)};
+    const ov::PartialShape cos_shape = pa_layout
+        ? ov::PartialShape{static_cast<int64_t>(batch), 1, 1, static_cast<int64_t>(head_size)}
+        : ov::PartialShape{1, 1, static_cast<int64_t>(seq), static_cast<int64_t>(head_size)};
 
     auto input = engine.allocate_memory({in_shape, data_types::f16, format::bfyx});
-    auto cos = engine.allocate_memory({cos_shape, data_types::f16, format::bfyx});
-    auto sin = engine.allocate_memory({cos_shape, data_types::f16, format::bfyx});
+    auto cos = engine.allocate_memory({cos_shape, cos_sin_dt, format::bfyx});
+    auto sin = engine.allocate_memory({cos_shape, cos_sin_dt, format::bfyx});
     auto gamma = engine.allocate_memory({ov::PartialShape{static_cast<int64_t>(head_size)}, data_types::f16, format::bfyx});
     auto normed = engine.allocate_memory({in_shape, data_types::f16, format::bfyx});
     auto output_ref = engine.allocate_memory({in_shape, data_types::f16, format::bfyx});
     tests::set_random_values<ov::float16>(input, true, 10, 4);
-    tests::set_random_values<ov::float16>(cos, true, 10, 1);
-    tests::set_random_values<ov::float16>(sin, true, 10, 1);
+    if (cos_sin_dt == data_types::f32) {
+        tests::set_random_values<float>(cos, true, 10, 1);
+        tests::set_random_values<float>(sin, true, 10, 1);
+    } else {
+        tests::set_random_values<ov::float16>(cos, true, 10, 1);
+        tests::set_random_values<ov::float16>(sin, true, 10, 1);
+    }
     tests::set_random_values<ov::float16>(gamma, true, 10, 2);
 
     {
@@ -676,7 +919,7 @@ static void run_rope_fused_rms(const ov::PartialShape& in_shape, size_t head_siz
                 out[row * head_size + i] = ov::float16(static_cast<float>(in[row * head_size + i]) * scale * static_cast<float>(g[i]));
         }
     }
-    rope_ref(normed, cos, sin, output_ref, batch, head_cnt, seq, head_size, head_size, false);
+    rope_ref_general(normed, cos, sin, output_ref, in_shape.to_shape(), cos_shape.to_shape(), head_size);
 
     ov::op::internal::RoPE::Config config;
     config.head_cnt = head_cnt;
@@ -684,9 +927,10 @@ static void run_rope_fused_rms(const ov::PartialShape& in_shape, size_t head_siz
     config.rotary_ndims = head_size;
 
     const auto in_lay = dynamic ? layout{ov::PartialShape::dynamic(4), data_types::f16, format::bfyx} : input->get_layout();
+    const auto cos_lay = dynamic ? layout{ov::PartialShape::dynamic(4), cos_sin_dt, format::bfyx} : cos->get_layout();
     topology topology(input_layout("input", in_lay),
-                      input_layout("cos", cos->get_layout()),
-                      input_layout("sin", sin->get_layout()),
+                      input_layout("cos", cos_lay),
+                      input_layout("sin", cos_lay),
                       data("gamma", gamma),
                       rope("rope", {input_info("input"), input_info("cos"), input_info("sin"), input_info("gamma")}, config, 0, true, eps));
 
@@ -712,10 +956,115 @@ TEST(rope_gpu_fused_rms, head64) {
     run_rope_fused_rms(ov::PartialShape{1, 8, 16, 64}, 64, false);
 }
 
+TEST(rope_gpu_fused_rms, head96_slm_fallback) {
+    run_rope_fused_rms(ov::PartialShape{1, 8, 5, 96}, 96, false);
+}
+
 TEST(rope_gpu_fused_rms, head128) {
     run_rope_fused_rms(ov::PartialShape{2, 4, 5, 128}, 128, false);
 }
 
 TEST(rope_gpu_fused_rms, head128_dynamic) {
     run_rope_fused_rms(ov::PartialShape{1, 16, 7, 128}, 128, true);
+}
+
+TEST(rope_gpu_fused_rms, head128_pa_decode) {
+    run_rope_fused_rms(ov::PartialShape{1, 32, 1, 128}, 128, false, data_types::f16, true);
+}
+
+TEST(rope_gpu_fused_rms, head128_pa_prefill_dynamic) {
+    run_rope_fused_rms(ov::PartialShape{17, 32, 1, 128}, 128, true, data_types::f16, true);
+}
+
+TEST(rope_gpu_fused_rms, head256) {
+    run_rope_fused_rms(ov::PartialShape{1, 8, 17, 256}, 256, false);
+}
+
+TEST(rope_gpu_fused_rms, head64_f32_cos_sin) {
+    run_rope_fused_rms(ov::PartialShape{1, 8, 17, 64}, 64, false, data_types::f32, false);
+}
+
+TEST(rope_gpu_fused_rms, head128_f32_cos_sin_pa_dynamic) {
+    run_rope_fused_rms(ov::PartialShape{17, 8, 1, 128}, 128, true, data_types::f32, true);
+}
+
+TEST(rope_gpu_fused_rms, head256_f32_cos_sin) {
+    run_rope_fused_rms(ov::PartialShape{1, 8, 17, 256}, 256, false, data_types::f32, false);
+}
+
+TEST(rope_gpu_fused_rms, head256_pa_decode_f32_cos_sin) {
+    run_rope_fused_rms(ov::PartialShape{1, 8, 1, 256}, 256, false, data_types::f32, true);
+}
+
+TEST(rope_gpu_fused_rms_pass, fuses_f16_input_with_f32_cos_sin) {
+    auto data = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, 32, 1, 128});
+    auto cos = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{-1, 1, 1, 128});
+    auto sin = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{-1, 1, 1, 128});
+    auto gamma = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{128}, std::vector<ov::float16>(128, ov::float16(1.0f)));
+    auto rms = std::make_shared<ov::op::internal::RMS>(data, gamma, 1e-6, ov::element::f16);
+
+    ov::op::internal::RoPE::Config config;
+    config.rotary_ndims = 128;
+    auto rope_op = std::make_shared<ov::op::internal::RoPE>(ov::OutputVector{rms, cos, sin}, config);
+    auto model = std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ov::op::v0::Result>(rope_op)},
+                                             ov::ParameterVector{data, cos, sin});
+
+    ov::pass::Manager manager;
+    manager.register_pass<ov::intel_gpu::FuseRMSRoPE>();
+    ASSERT_TRUE(manager.run_passes(model));
+
+    std::shared_ptr<ov::op::internal::RoPE> fused_rope;
+    for (const auto& op : model->get_ordered_ops()) {
+        ASSERT_FALSE(ov::is_type<ov::op::internal::RMS>(op));
+        if (auto r = ov::as_type_ptr<ov::op::internal::RoPE>(op)) {
+            fused_rope = r;
+        }
+    }
+    ASSERT_NE(fused_rope, nullptr);
+    ASSERT_EQ(fused_rope->get_input_size(), 4u);
+    ASSERT_EQ(fused_rope->get_input_element_type(1), ov::element::f32);
+    ASSERT_EQ(fused_rope->get_input_element_type(2), ov::element::f32);
+    ASSERT_TRUE(fused_rope->get_rt_info().count(ov::intel_gpu::fuse_rms_rope_epsilon_key) > 0);
+}
+
+TEST(rope_gpu_fused_rms_pass, fuses_head256_through_reshape_with_f32_cos_sin) {
+    auto data = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, 8, 256});
+    auto cos = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{-1, 1, 1, 256});
+    auto sin = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{-1, 1, 1, 256});
+    auto gamma = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{256}, std::vector<ov::float16>(256, ov::float16(1.0f)));
+    auto rms = std::make_shared<ov::op::internal::RMS>(data, gamma, 1e-6, ov::element::f16);
+    auto shape_const = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{4}, std::vector<int64_t>{-1, 8, 1, 256});
+    auto reshape = std::make_shared<ov::op::v1::Reshape>(rms, shape_const, false);
+
+    ov::op::internal::RoPE::Config config;
+    config.rotary_ndims = 256;
+    auto rope_op = std::make_shared<ov::op::internal::RoPE>(ov::OutputVector{reshape, cos, sin}, config);
+    auto model = std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ov::op::v0::Result>(rope_op)},
+                                             ov::ParameterVector{data, cos, sin});
+
+    ov::pass::Manager manager;
+    manager.register_pass<ov::intel_gpu::FuseRMSRoPE>();
+    ASSERT_TRUE(manager.run_passes(model));
+
+    for (const auto& op : model->get_ordered_ops()) {
+        ASSERT_FALSE(ov::is_type<ov::op::internal::RMS>(op));
+    }
+}
+
+TEST(rope_gpu_fused_rms_pass, skips_mismatched_cos_sin_precision) {
+    auto data = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, 8, 1, 128});
+    auto cos = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{-1, 1, 1, 128});
+    auto sin = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, 1, 1, 128});
+    auto gamma = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{128}, std::vector<ov::float16>(128, ov::float16(1.0f)));
+    auto rms = std::make_shared<ov::op::internal::RMS>(data, gamma, 1e-6, ov::element::f16);
+
+    ov::op::internal::RoPE::Config config;
+    config.rotary_ndims = 128;
+    auto rope_op = std::make_shared<ov::op::internal::RoPE>(ov::OutputVector{rms, cos, sin}, config);
+    auto model = std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ov::op::v0::Result>(rope_op)},
+                                             ov::ParameterVector{data, cos, sin});
+
+    ov::pass::Manager manager;
+    manager.register_pass<ov::intel_gpu::FuseRMSRoPE>();
+    ASSERT_FALSE(manager.run_passes(model));
 }
