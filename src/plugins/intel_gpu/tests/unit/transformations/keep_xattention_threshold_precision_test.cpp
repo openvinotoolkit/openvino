@@ -15,11 +15,11 @@
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/result.hpp"
 #include "openvino/op/util/precision_sensitive_attribute.hpp"
-#include "transformations/paged_attention/convert_pagedattn_inputs.hpp"
-#include "transformations/rt_info/keep_const_precision.hpp"
 #include "plugin/transformations/paged_attention_bf16_fallback.hpp"
 #include "transformations/convert_precision.hpp"
+#include "transformations/paged_attention/convert_pagedattn_inputs.hpp"
 #include "transformations/rt_info/disable_precision_conversion.hpp"
+#include "transformations/rt_info/keep_const_precision.hpp"
 
 using namespace testing;
 using namespace ov::intel_gpu;
@@ -152,11 +152,10 @@ TEST_F(TransformationTestsF, KeepXAttentionThresholdPrecisionPreservesPagedAtten
     model_ref->validate_nodes_and_infer_types();
 
     manager.register_pass<KeepXAttentionThresholdPrecision>(true);
-    manager.register_pass<ov::pass::ConvertPrecision>(
-        precisions_map{{ov::element::f16, ov::element::bf16}, {ov::element::f32, ov::element::bf16}},
-        type_to_fuse_map{},
-        true,
-        true);
+    manager.register_pass<ov::pass::ConvertPrecision>(precisions_map{{ov::element::f16, ov::element::bf16}, {ov::element::f32, ov::element::bf16}},
+                                                      type_to_fuse_map{},
+                                                      true,
+                                                      true);
 }
 
 TEST_F(TransformationTestsF, PagedAttentionBF16FallbackUsesFP16AndKeepsBF16ModelOutput) {
@@ -177,21 +176,17 @@ TEST_F(TransformationTestsF, PagedAttentionBF16FallbackUsesFP16AndKeepsBF16Model
         ov::enable_keep_const_precision(param);
     }
     for (const auto idx : {Idx::QUERY, Idx::KEY, Idx::VALUE}) {
-        ref_pa->input(idx).replace_source_output(
-            std::make_shared<ov::op::v0::Convert>(ref_pa->input_value(idx), ov::element::f16));
+        ref_pa->input(idx).replace_source_output(std::make_shared<ov::op::v0::Convert>(ref_pa->input_value(idx), ov::element::f16));
     }
     ref_pa->validate_and_infer_types();
-    model_ref->get_results().front()->input(0).replace_source_output(
-        std::make_shared<ov::op::v0::Convert>(ref_pa, ov::element::bf16));
+    model_ref->get_results().front()->input(0).replace_source_output(std::make_shared<ov::op::v0::Convert>(ref_pa, ov::element::bf16));
     model_ref->validate_nodes_and_infer_types();
 
     ov::pass::ConvertPagedAttnInputs::KVCacheConfig cache_config;
     cache_config.inferencePrecision = ov::element::f16;
     cache_config.keyCachePrecision = ov::element::f16;
     cache_config.valueCachePrecision = ov::element::f16;
-    manager.register_pass<ov::pass::ConvertPagedAttnInputs>(
-        cache_config,
-        [](ov::element::Type, bool, size_t, int64_t&, int64_t&) {});
+    manager.register_pass<ov::pass::ConvertPagedAttnInputs>(cache_config, [](ov::element::Type, bool, size_t, int64_t&, int64_t&) {});
     manager.register_pass<PagedAttentionBF16Fallback>();
 }
 
@@ -211,16 +206,14 @@ TEST_F(TransformationTestsF, PagedAttentionBF16FallbackConvertsAuxInputsAndConne
     model_ref = model->clone();
     auto ref_pa = get_pa_ext(model_ref);
     for (const auto idx : {Idx::QUERY, Idx::KEY, Idx::VALUE, Idx::SCALE, Idx::ALIBI, Idx::SINKS}) {
-        ref_pa->input(idx).replace_source_output(
-            std::make_shared<ov::op::v0::Convert>(ref_pa->input_value(idx), ov::element::f16));
+        ref_pa->input(idx).replace_source_output(std::make_shared<ov::op::v0::Convert>(ref_pa->input_value(idx), ov::element::f16));
     }
     for (int i = 0; i < 3; ++i) {
         ref_pa->set_out_type(i, ov::element::f16);
     }
     ref_pa->validate_and_infer_types();
     for (size_t i = 0; i < 3; ++i) {
-        model_ref->get_results().at(i)->input(0).replace_source_output(
-            std::make_shared<ov::op::v0::Convert>(ref_pa->output(i), ov::element::bf16));
+        model_ref->get_results().at(i)->input(0).replace_source_output(std::make_shared<ov::op::v0::Convert>(ref_pa->output(i), ov::element::bf16));
     }
     model_ref->validate_nodes_and_infer_types();
 

@@ -22,10 +22,8 @@ PagedAttentionBF16Fallback::PagedAttentionBF16Fallback() {
     using Idx = cldnn::paged_attention::PagedAttentionInputIdx;
     auto pattern = ov::pass::pattern::wrap_type<ov::op::PagedAttentionExtension>([](const ov::Output<ov::Node>& output) {
         const auto* pa = output.get_node();
-        return pa->get_input_element_type(Idx::QUERY) == ov::element::bf16 &&
-               pa->get_input_element_type(Idx::KEY) == ov::element::bf16 &&
-               pa->get_input_element_type(Idx::VALUE) == ov::element::bf16 &&
-               pa->get_input_element_type(Idx::KEY_CACHE) == ov::element::f16 &&
+        return pa->get_input_element_type(Idx::QUERY) == ov::element::bf16 && pa->get_input_element_type(Idx::KEY) == ov::element::bf16 &&
+               pa->get_input_element_type(Idx::VALUE) == ov::element::bf16 && pa->get_input_element_type(Idx::KEY_CACHE) == ov::element::f16 &&
                pa->get_input_element_type(Idx::VALUE_CACHE) == ov::element::f16;
     });
 
