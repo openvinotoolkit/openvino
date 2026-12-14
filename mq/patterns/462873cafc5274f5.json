@@ -1,0 +1,20 @@
+{
+  "schema_version": "1.0",
+  "signature": "add_target was not fused into transpose_target under new shape infer|Code Issue",
+  "signature_hash": "462873cafc5274f5",
+  "title": "iGPU unit test permute_fused_eltwise_rank_mismatch fails: Add_target not fused under new shape-infer",
+  "category": "Code Issue",
+  "count": 1,
+  "first_seen": "2026-12-14T22:15:07Z",
+  "last_seen": "2026-12-14T22:15:07Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/49391044206"
+  ],
+  "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/38956"
+  ],
+  "recent_timestamps": [
+    "2026-12-14T22:15:07Z"
+  ],
+  "rerun_search_string": null
+}

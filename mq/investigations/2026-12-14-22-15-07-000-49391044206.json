@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-14-22-15-07-000-49391044206",
+  "timestamp": "2026-12-14T22:15:07Z",
+  "run_id": "49391044206",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49391044206",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "38956",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/38956",
+  "author": "Iyanuoluwa007",
+  "category": "Code Issue",
+  "title": "iGPU unit test permute_fused_eltwise_rank_mismatch fails: Add_target not fused under new shape-infer",
+  "signature": "add_target was not fused into transpose_target under new shape infer|Code Issue",
+  "signature_hash": "462873cafc5274f5",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "iGPU Tests (unit) / GPU",
+      "conclusion": "failure",
+      "symptom": "OpenVINO GPU unit tests: 1 failed test (permute_fused_eltwise_rank_mismatch.new_shape_infer_5d_peer_and_5d_host), exit code 255"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Overall status gate exits 1 because the GPU unit job failed"
+    }
+  ],
+  "key_errors": [
+    "src/plugins/intel_gpu/tests/unit/fusions/permute_fusion_test.cpp:1190: Failure\nValue of: target.found\n  Actual: false\nExpected: true\nAdd_target was not fused into Transpose_target under new shape-infer.",
+    "[ RUN      ] permute_fused_eltwise_rank_mismatch.new_shape_infer_5d_peer_and_5d_host\nNon default env value for GPU_ALLOW_NEW_SHAPE_INFER = 1",
+    "[  FAILED  ] permute_fused_eltwise_rank_mismatch.new_shape_infer_5d_peer_and_5d_host (8458 ms)",
+    "INFO:test_parallel_runner:passed test counter is: 30537\nINFO:test_parallel_runner:failed test counter is: 1"
+  ],
+  "root_cause": "The failing test is a deterministic assertion in src/plugins/intel_gpu/tests/unit/fusions/permute_fusion_test.cpp (line 1190). It runs the collapse-mask model on GPU with OV_GPU_ALLOW_NEW_SHAPE_INFER=1 and expects the Add_target node to be fused into Transpose_target, which did not happen. The test file was added in full (1315 lines) by merge-base commit 11b6fcfd (master) and is not touched by PR #38956, which changes only Python bindings (src/bindings/python/*). The failure therefore comes from master's GPU fusion/new-shape-infer behavior combined with the new test, not from this PR. The overall-status job fails only as a consequence of the GPU job.",
+  "reproduction_steps": "1. Build the GPU unit tests (ov_gpu_unit_tests) with the repository's CMake configuration for the intel_gpu plugin.\n2. Run: ./ov_gpu_unit_tests --gtest_filter='permute_fused_eltwise_rank_mismatch.new_shape_infer_5d_peer_and_5d_host'\n3. Expect the failure at permute_fusion_test.cpp:1190 (Add_target not fused into Transpose_target). The test requires a discoverable Intel GPU.",
+  "recommended_actions": [
+    "Do not attach this failure to PR #38956: the failing test was added by merge-base commit 11b6fcfd, which is outside PR #38956's changed files (Python bindings only). Not yet reproduced locally, so confirm on the next master run.",
+    "Owner of the permute fusion / new shape-infer work (commit 11b6fcfd author Pranav Singh, or the intel_gpu fusion owners) should decide whether the fusion is missing under OV_GPU_ALLOW_NEW_SHAPE_INFER=1 (fix in the GPU fusion pass) or the test expectation is wrong for the new shape-infer path.",
+    "If the new shape-infer behavior is intentionally not fusing this pattern yet, mark the test as disabled with a tracking ticket until the fusion is fixed, rather than weakening the assertion silently.",
+    "Re-run the iGPU unit job after the fix or the disablement to confirm the overall status turns green."
+  ],
+  "prevention_strategies": "Land GPU unit tests that depend on experimental env-gated paths (RELEASE_INTERNAL flags such as OV_GPU_ALLOW_NEW_SHAPE_INFER) together with a CI run on the iGPU job, and keep the new-shape-infer variants behind a skip or a tracked xfail until the fusion behavior is stable.",
+  "historical_context": "No prior investigation matches this signature (count=1 at creation). Related but different: 2026-08-12 smoke_ScaledAttnDynamic4D_GPU SIGSEGV on iGPU (588722c200316c0d, Code Issue) and the iGPU-related investigations under mq/investigations. This is a deterministic test assertion, not a transient infrastructure failure."
+}
