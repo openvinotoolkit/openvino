@@ -1,0 +1,69 @@
+{
+  "models": {
+    "ids/language": {
+      "graph_sha256": "2a357360c9f1909db52a9fe07efb51aac5ed21b7aaa533fdb93cbb1c96d3ca0d",
+      "ops": [
+        ["Abs","opset1",94],
+        ["Add","opset1",484],
+        ["Assign","opset6",98],
+        ["BitwiseAnd","opset13",4],
+        ["Broadcast","opset3",197],
+        ["Clamp","opset1",94],
+        ["Concat","opset1",367],
+        ["Constant","opset1",3783],
+        ["Convert","opset1",251],
+        ["Cos","opset1",1],
+        ["CumSum","opset3",1],
+        ["Divide","opset1",94],
+        ["GGUFPlannedWeight","gguf",779],
+        ["Gather","opset8",245],
+        ["GatherElements","opset6",47],
+        ["GatherMatmul","extension",141],
+        ["Greater","opset1",1],
+        ["LessEqual","opset1",1],
+        ["LogicalAnd","opset1",1],
+        ["MatMul","opset1",391],
+        ["Multiply","opset1",1079],
+        ["NotEqual","opset1",1],
+        ["Parameter","opset1",4],
+        ["Power","opset1",394],
+        ["ReadValue","opset6",98],
+        ["ReduceMax","opset1",94],
+        ["ReduceMean","opset1",197],
+        ["ReduceSum","opset1",94],
+        ["Reshape","opset1",1042],
+        ["Result","opset1",1],
+        ["ScaledDotProductAttention","opset13",49],
+        ["Select","opset1",2],
+        ["ShapeOf","opset3",99],
+        ["Sigmoid","opset1",47],
+        ["Sin","opset1",1],
+        ["Slice","opset8",2],
+        ["Sqrt","opset1",197],
+        ["Squeeze","opset1",100],
+        ["Subtract","opset1",2],
+        ["Swish","opset4",96],
+        ["Tile","opset1",47],
+        ["TopK","opset11",47],
+        ["Transpose","opset1",571],
+        ["Unsqueeze","opset1",393],
+        ["VariadicSplit","opset1",70]
+      ],
+      "projections": [
+        ["MatMul","3","f32","ggml:8/group:32/weight:i8",99],
+        ["MatMul","4","f32","ggml:30/group:1/weight:bf16",47],
+        ["MatMul","4","f32","ggml:8/group:32/weight:i8",245]
+      ],
+      "totals": {
+        "edges": 14198,
+        "inputs": 4,
+        "nodes": 11801,
+        "outputs": 1,
+        "states": 98,
+        "top_level_nodes": 11801
+      }
+    }
+  },
+  "projectors": [],
+  "version": 3
+}
