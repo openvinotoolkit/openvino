@@ -208,7 +208,15 @@ bool can_preserve(const GgufWeight& source) {
         source.data.get_element_type() != ov::element::u8 || source.data.get_shape().size() != 1)
         return false;
     const auto layout = quant_layout(source.qtype, source.source_name);
-    return layout && layout->weight_type != ov::element::u2;
+    return layout && gguf_native_element_type(source.qtype).is_gguf_block() && layout->weight_type != ov::element::u2;
+}
+
+std::shared_ptr<ov::op::v0::Constant> native_constant(const GgufWeight& source) {
+    OPENVINO_ASSERT(source.data.get_byte_size() == gguf_packed_byte_size(source.qtype, source.shape));
+    return std::make_shared<ov::op::v0::Constant>(gguf_native_element_type(source.qtype),
+                                                  source.shape,
+                                                  source.data.data(),
+                                                  std::make_shared<ov::Tensor>(source.data));
 }
 
 std::shared_ptr<ov::Node> materialize_plan(const WeightPlan& plan, bool preserve) {
@@ -222,7 +230,7 @@ std::shared_ptr<ov::Node> materialize_plan(const WeightPlan& plan, bool preserve
         size_t rows = 0;
         for (const auto& run : plan.runs) {
             auto source = source_rows(run.source(), run.first, run.count);
-            fragments.push_back(std::make_shared<ov::op::v0::Constant>(source.data));
+            fragments.push_back(native_constant(source));
             rows += run.count;
         }
         return std::make_shared<ov::op::internal::GGUFFileWeight>(fragments,
@@ -427,7 +435,7 @@ bool prepare_weights(const std::shared_ptr<ov::Model>& model,
                     {source, 0, source.shape.empty() ? 1 : source.shape.front()}};
                 materialized = materializer(weight, rows, {});
             } else if (preserve && can_preserve(source)) {
-                auto bytes = std::make_shared<ov::op::v0::Constant>(source.data);
+                auto bytes = native_constant(source);
                 materialized = std::make_shared<ov::op::internal::GGUFFileWeight>(bytes,
                                                                                 source.shape,
                                                                                 source.qtype,

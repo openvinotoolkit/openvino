@@ -29,6 +29,7 @@
 #include "plugin_property_manager.hpp"
 #include "remote_context.hpp"
 #include "transformations.hpp"
+#include "transformations/utils/gguf_weight_graph.hpp"
 
 namespace {
 using namespace intel_npu;
@@ -38,6 +39,11 @@ constexpr std::string_view NO_BACKEND_MESSAGE = "No backend registered during mo
 constexpr std::string_view NPUW_MODEL_IMPORTED_MESSAGE = "Finished importing the NPUW compiled model";
 constexpr std::string_view FAILED_IMPORT_MODEL_PREFACE = "Could not import the model:";
 constexpr std::string_view IMPORT_MODEL_UNEXPECTED_FAILURE_MESSAGE = "Unexpected exception while importing the model";
+
+std::shared_ptr<ov::Model> prepare_weights(std::shared_ptr<ov::Model> model) {
+    ov::pass::ConvertGGUFFileWeights().run_on_model(model);
+    return model;
+}
 
 /**
  * @brief Just checks if there is any "WeightlessCacheAttribute" present in the model. In the negative case, an error is
@@ -276,7 +282,7 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
     ov::AnyMap localProperties = properties;
     if (localProperties.count(useNpuwKey)) {
         if (localProperties.at(useNpuwKey).as<bool>() == true) {
-            return ov::npuw::ICompiledModel::create(model->clone(), shared_from_this(), localProperties);
+            return ov::npuw::ICompiledModel::create(prepare_weights(model->clone()), shared_from_this(), localProperties);
         } else {
             // NPUW is disabled, remove the key from the properties
             localProperties.erase(useNpuwKey);
@@ -287,7 +293,7 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
                      "automatically.");
         auto npuwProperties = localProperties;
         npuwProperties[useNpuwKey] = true;
-        return ov::npuw::ICompiledModel::create(model->clone(), shared_from_this(), npuwProperties);
+        return ov::npuw::ICompiledModel::create(prepare_weights(model->clone()), shared_from_this(), npuwProperties);
     }
 
     // DEVICE_ID can be passed both as an index and as a platform name.
@@ -455,7 +461,7 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
         _logger.debug("performing compile");
 
         // Determine which model to use
-        auto modelToCompile = successfullyDebatched ? std::move(batchedModel) : model->clone();
+        auto modelToCompile = prepare_weights(successfullyDebatched ? std::move(batchedModel) : model->clone());
 
         const bool performanceHintSetByUser = localConfig.has(ov::hint::performance_mode.name());
         const bool shouldForceThroughput = successfullyDebatched && !performanceHintSetByUser;
@@ -690,7 +696,7 @@ ov::SupportedOpsMap Plugin::query_model(const std::shared_ptr<const ov::Model>& 
 
     ov::SupportedOpsMap supportedOpsMap;
     try {
-        supportedOpsMap = compiler->query(model->clone(), localConfig);
+        supportedOpsMap = compiler->query(prepare_weights(model->clone()), localConfig);
     } catch (const std::runtime_error& e) {
         OPENVINO_THROW(e.what());
     } catch (...) {

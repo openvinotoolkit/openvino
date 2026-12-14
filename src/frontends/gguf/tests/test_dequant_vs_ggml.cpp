@@ -161,7 +161,7 @@ TEST(GGUFDequant, FileWeightSelectsCompatibilityGroupsFromReorderedRowFragments)
     for (size_t offset : {0, 2, 176, 178})
         std::memcpy(payload.data() + offset, &scale, sizeof(scale));
 
-    const auto first = std::make_shared<Constant>(ov::element::u8, ov::Shape{row_bytes}, payload.data());
+    const auto first = std::make_shared<Constant>(ov::element::gguf_q5_k, ov::Shape{1, 256}, payload.data());
     const auto second = std::make_shared<Constant>(ov::element::u8, ov::Shape{row_bytes}, payload.data() + row_bytes);
     const ov::OutputVector fragments{second, first};
     const ov::Tensor data(ov::element::u8, {payload.size()}, payload.data());
@@ -209,7 +209,7 @@ TEST(GGUFDequant, FileWeightSelectsCompatibilityGroupsFromReorderedRowFragments)
         const auto before = ov::as_type_ptr<Constant>(fragments[index].get_node_shared_ptr());
         const auto after = ov::as_type_ptr<Constant>(restored_weight->get_input_node_shared_ptr(index));
         ASSERT_NE(after, nullptr);
-        EXPECT_EQ(after->get_element_type(), ov::element::u8);
+        EXPECT_EQ(after->get_element_type(), before->get_element_type());
         ASSERT_EQ(after->get_shape(), before->get_shape());
         EXPECT_EQ(std::memcmp(after->get_data_ptr(), before->get_data_ptr(), row_bytes), 0);
     }

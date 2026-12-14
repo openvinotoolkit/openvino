@@ -194,7 +194,7 @@ std::shared_ptr<Model> TranslateSession::translate_graph(const frontend::InputMo
         const auto& draft_params = draft->get_parameters();
         results.insert(results.end(), draft_results.begin(), draft_results.end());
         params.insert(params.end(), draft_params.begin(), draft_params.end());
-        pass::MaterializeGGUFWeights().run_on_model(std::make_shared<Model>(results, params));
+        pass::PreserveGGUFFileWeights().run_on_model(std::make_shared<Model>(results, params));
         model = finalize_model(model->clone(), *decoder);
         draft = finalize_model(draft->clone(), *draft_decoder);
         std::unordered_set<std::string> target_variable_ids;
@@ -485,7 +485,7 @@ std::shared_ptr<Model> TranslateSession::apply_transformations(std::shared_ptr<M
     if (m_weight_normalization) {
         m_weight_normalization->register_passes(weight_normalization);
     } else {
-        weight_normalization.register_pass<pass::MaterializeGGUFWeights>();
+        weight_normalization.register_pass<pass::PreserveGGUFFileWeights>();
     }
     weight_normalization.run_passes(model);
     ov::pass::Manager manager;

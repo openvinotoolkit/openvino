@@ -103,14 +103,23 @@ void GGUFParser::check_file_weight_parity(ov::Core& core, const std::string& dev
         weight = std::make_shared<GGUFConstant>(std::get<1>(loaded).at(name));
     }
     const auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, width});
-    const auto projection = std::make_shared<ov::op::v0::MatMul>(input, weight, false, true);
+    const auto eager_projection = std::make_shared<ov::op::v0::MatMul>(input, weight, false, true);
+    eager_projection->set_friendly_name("projection");
+    const auto eager = std::make_shared<ov::Model>(ov::OutputVector{eager_projection}, ov::ParameterVector{input});
+    ASSERT_TRUE(pass::MaterializeGGUFWeights().run_on_model(eager));
+    auto decoder = std::make_shared<SingleOpDecoder>("GGML_OP_NONE",
+                                                     std::vector<TensorDesc>{},
+                                                     std::vector<TensorDesc>{},
+                                                     TensorDesc{name, ov::element::f32, weight->source().shape},
+                                                     std::map<std::string, ov::Any>{{"gguf_source", weight->source()}});
+    ov::frontend::gguf::FrontEnd frontend;
+    const auto converted = frontend.convert(frontend.load(std::shared_ptr<GgufDecoder>(decoder)));
+    const auto preserved = converted->get_results().front()->get_input_node_shared_ptr(0);
+    ASSERT_TRUE(ov::is_type<ov::op::internal::GGUFFileWeight>(preserved));
+    ASSERT_EQ(preserved->get_input_element_type(0), ov::element::gguf_q8_0);
+    const auto projection = std::make_shared<ov::op::v0::MatMul>(input, preserved, false, true);
     projection->set_friendly_name("projection");
     const auto deferred = std::make_shared<ov::Model>(ov::OutputVector{projection}, ov::ParameterVector{input});
-    const auto eager = deferred->clone();
-    ASSERT_TRUE(pass::MaterializeGGUFWeights().run_on_model(eager));
-    ASSERT_TRUE(pass::PreserveGGUFFileWeights().run_on_model(deferred));
-    const auto preserved = projection->get_input_node_shared_ptr(1);
-    ASSERT_TRUE(ov::is_type<ov::op::internal::GGUFFileWeight>(preserved));
     EXPECT_EQ(count_ops_of_type<ov::op::internal::GGUFFileWeight>(eager), 0);
 
     const std::array<float, 2> expected{48.f, 96.f};
@@ -130,6 +139,32 @@ void GGUFParser::check_file_weight_parity(ov::Core& core, const std::string& dev
 TEST_F(GGUFParser, FileWeightEagerDeferredCpuParity) {
     ov::Core core;
     check_file_weight_parity(core, "CPU");
+}
+
+TEST_F(GGUFParser, DefaultConversionKeepsFileBackedQ4KConstant) {
+    const auto bytes = load_npy<uint8_t>("q4_k_qbytes");
+    const auto reference = load_npy<float>("q4_k_deq");
+    ASSERT_NO_FATAL_FAILURE(write_tensor("projection.weight", GGUF_TYPE_Q4_K, 256, 4, bytes));
+    const auto source = std::get<1>(get_gguf_data(m_path)).at("projection.weight");
+    auto decoder = std::make_shared<SingleOpDecoder>("GGML_OP_NONE",
+                                                     std::vector<TensorDesc>{},
+                                                     std::vector<TensorDesc>{},
+                                                     TensorDesc{"weight", ov::element::f32, source.shape},
+                                                     std::map<std::string, ov::Any>{{"gguf_source", source}});
+    ov::frontend::gguf::FrontEnd frontend;
+    const auto model = frontend.convert(frontend.load(std::shared_ptr<GgufDecoder>(decoder)));
+    const auto weight = model->get_results().front()->get_input_node_shared_ptr(0);
+    ASSERT_TRUE(ov::is_type<ov::op::internal::GGUFFileWeight>(weight));
+    const auto block = ov::as_type_ptr<ov::op::v0::Constant>(weight->get_input_node_shared_ptr(0));
+    ASSERT_TRUE(block);
+    EXPECT_EQ(block->get_element_type(), ov::element::gguf_q4_k);
+    EXPECT_EQ(block->get_shape(), (ov::Shape{4, 256}));
+    ASSERT_EQ(block->get_byte_size(), bytes.size());
+    EXPECT_EQ(std::memcmp(block->get_data_ptr(), bytes.data(), bytes.size()), 0);
+    const auto output = run_on_cpu(model, {});
+    ASSERT_EQ(output.get_size(), reference.size());
+    for (size_t index = 0; index < reference.size(); ++index)
+        EXPECT_NEAR(output.data<float>()[index], reference[index], 5e-2f);
 }
 
 TEST_F(GGUFParser, FileWeightEagerDeferredGpuParity) {

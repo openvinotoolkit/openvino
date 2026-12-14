@@ -86,6 +86,19 @@ GgufBlockLayout gguf_block_layout(uint32_t type) {
     }
 }
 
+ov::element::Type gguf_native_element_type(uint32_t type) {
+    switch (type) {
+    case GGUF_TYPE_Q4_0: return element::gguf_q4_0;
+    case GGUF_TYPE_Q4_1: return element::gguf_q4_1;
+    case GGUF_TYPE_Q4_K: return element::gguf_q4_k;
+    case GGUF_TYPE_Q5_K: return element::gguf_q5_k;
+    case GGUF_TYPE_Q6_K: return element::gguf_q6_k;
+    case GGUF_TYPE_Q8_0: return element::gguf_q8_0;
+    case GGUF_TYPE_Q3_K: return element::gguf_q3_k;
+    default: return element::dynamic;
+    }
+}
+
 size_t gguf_packed_byte_size(GgufTensorType type, const Shape& shape) {
     const auto layout = gguf_block_layout(type);
     OPENVINO_ASSERT(layout.items_per_block != 0, "Unsupported GGUF weight type: ", type);
@@ -957,8 +970,13 @@ void ov::op::internal::GGUFFileWeight::validate_and_infer_types() {
     for (const auto& fragment : input_values()) {
         const auto bytes = as_type_ptr<v0::Constant>(fragment.get_node_shared_ptr());
         NODE_VALIDATION_CHECK(this,
-                              bytes && bytes->get_element_type() == element::u8 && bytes->get_shape().size() == 1,
-                              "GGUF payload must be a one-dimensional u8 Constant");
+                              bytes && ((bytes->get_element_type() == element::u8 && bytes->get_shape().size() == 1) ||
+                                        (bytes->get_element_type().is_gguf_block() &&
+                                         bytes->get_element_type() == gguf::gguf_native_element_type(m_type) &&
+                                         bytes->get_shape().size() == m_shape.size() &&
+                                         (m_shape.size() == 2 ? bytes->get_shape().back() == m_shape.back()
+                                                              : bytes->get_shape() == m_shape))),
+                              "Expected a matching GGUF block Constant or one-dimensional u8 payload");
         const auto fragment_size = bytes->get_byte_size();
         NODE_VALIDATION_CHECK(this,
                               fragment_size != 0 && fragment_size <= remaining && fragment_size % row_bytes == 0,
@@ -996,7 +1014,10 @@ std::shared_ptr<ov::Node> ov::op::internal::GGUFFileWeight::clone_with_new_input
 std::shared_ptr<ov::Node> ov::op::internal::GGUFFileWeight::materialize() const {
     namespace gguf = ov::frontend::gguf;
     const auto bytes = as_type_ptr<v0::Constant>(get_input_node_shared_ptr(0));
-    const auto data = bytes->get_tensor_view();
+    const auto byte_view = [](const std::shared_ptr<v0::Constant>& fragment) {
+        return Tensor(element::u8, Shape{fragment->get_byte_size()}, fragment->get_data_ptr());
+    };
+    const auto data = byte_view(bytes);
     const gguf::GgufWeightView source{data, m_shape, static_cast<gguf::GgufTensorType>(m_type), m_source_name};
     const auto& output_shape = get_output_shape(0);
     auto components = gguf::allocate_gguf_weight(source, output_shape);
@@ -1009,7 +1030,7 @@ std::shared_ptr<ov::Node> ov::op::internal::GGUFFileWeight::materialize() const 
     const auto row_bytes = gguf::gguf_packed_byte_size(source.qtype, {1, m_shape.back()});
     size_t first_row = 0;
     for (const auto& fragment : input_values()) {
-        const auto fragment_bytes = as_type_ptr<v0::Constant>(fragment.get_node_shared_ptr())->get_tensor_view();
+        const auto fragment_bytes = byte_view(as_type_ptr<v0::Constant>(fragment.get_node_shared_ptr()));
         const auto rows = fragment_bytes.get_byte_size() / row_bytes;
         const Shape fragment_shape{rows, m_shape.back()};
         const gguf::GgufWeightView fragment_source{fragment_bytes, fragment_shape, source.qtype, m_source_name};
