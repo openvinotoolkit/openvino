@@ -30,15 +30,18 @@ size_t values_port(const std::shared_ptr<Interpolate>& op) {
 }
 
 std::vector<int64_t> interpolation_axes(const std::shared_ptr<Interpolate>& op) {
-    if (op->get_input_size() <= axes_port(op))
+    if (op->get_input_size() <= axes_port(op)) {
         return {0, 1, 2};
+    }
     const auto constant = ov::as_type_ptr<Constant>(op->get_input_node_shared_ptr(axes_port(op)));
-    if (!constant)
+    if (!constant) {
         return {};
+    }
     auto axes = constant->cast_vector<int64_t>();
     for (auto& axis : axes) {
-        if (axis < 0)
+        if (axis < 0) {
             axis += 3;
+        }
     }
     return axes;
 }
@@ -72,12 +75,14 @@ bool can_normalize(const ov::Output<ov::Node>& output) {
     const auto sizes = scales_mode ? std::vector<int64_t>{} : values->cast_vector<int64_t>();
     for (size_t i = 0; i < axes.size(); ++i) {
         const auto axis = axes[i];
-        if (axis < 0 || axis >= 3 || seen[axis])
+        if (axis < 0 || axis >= 3 || seen[axis]) {
             return false;
+        }
         seen[axis] = true;
         if (scales_mode) {
-            if (!std::isfinite(scales[i]) || scales[i] <= 0 || (axis != 2 && scales[i] != 1.0))
+            if (!std::isfinite(scales[i]) || scales[i] <= 0 || (axis != 2 && scales[i] != 1.0)) {
                 return false;
+            }
         } else {
             if (sizes[i] <= 0 || (axis != 2 && (shape[axis].is_dynamic() || shape[axis].get_length() != sizes[i]))) {
                 return false;
@@ -97,8 +102,9 @@ NormalizeInterpolateRank3::NormalizeInterpolateRank3() {
         const auto& pattern_map = matcher.get_pattern_value_map();
         const auto op = ov::as_type_ptr<Interpolate>(pattern_map.at(interpolate).get_node_shared_ptr());
         OPENVINO_ASSERT(op, "NormalizeInterpolateRank3 expects Interpolate-4 or Interpolate-11");
-        if (transformation_callback(op))
+        if (transformation_callback(op)) {
             return false;
+        }
 
         const auto axes = interpolation_axes(op);
         const auto last_index = std::distance(axes.begin(), std::find(axes.begin(), axes.end(), 2));
