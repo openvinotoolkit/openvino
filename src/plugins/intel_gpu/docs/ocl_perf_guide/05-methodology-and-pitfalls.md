@@ -91,8 +91,11 @@ SLM/GRF/spill come from the `*.zeinfo` of `IGC_ShaderDumpEnable=1 IGC_DumpToCust
 | Kernel bug fix | At L1 / L2, **only the target configs** may leave A. All others stay A |
 | Host-only change | New source dump -> jit-set comparison (+ L1) against the reference dump + a gtest result-set diff; only the intended state transitions are allowed (in one case: one jit flag 1->0 in exactly 105 configs) |
 | Adding a test | First check on the code **before** the fix that the negative control FAILs as predicted (in one case: of 8, f16 4 PASS / bf16 4 FAIL) |
-| Behaviour change | A/B differing is expected. It is a subject of **measurement**, not of proof. Prove only that untouched configs are unchanged |
+| Behaviour or performance change | A/B differing is expected. It is a subject of **measurement**, not of proof. Prove only that untouched configs are unchanged |
 | Value-preserving default change with a gate | Bitwise output dumps identical for the switch off / the default / each bit forced, on every configuration; then a temporary broken variant (two halves of a load pair swapped) as a **two-sided** negative control: the default must change exactly the rows the default covers and none of the gated rows, and forcing the switch must change the gated rows too (this proves the gate, not the path, kept them). Only 16 of the 32 changed rows failed the gtest tolerance, so the tolerance is not the oracle |
+| Data-movement-only change | Bitwise-identical outputs on every case, and identical ISA for the configurations that do not switch (chapter 01 §8.4) |
+| Skip of work that contributes exactly 0 | All rows bit-identical, and a deliberately wrong bound fails exactly the rows that run the path (chapter 06 §6.8) |
+| Producer (writer kernel) change | Compare the produced bytes per row, not only a consumer test (5.6 #45, chapter 06 §6.9) |
 
 "Identical to the reference" always means a gtest result-set diff (including SKIPs) against the reference run's logs.
 Negative-control test groups run the suite with the feature switched off and **must FAIL**: a PASS means the suite does not observe the feature.
@@ -252,5 +255,6 @@ General lessons, numbered for reference (gaps are retired entries). Tool and env
 3. Run the negative control **before** the fix to see the gap between prediction and reality first.
 4. Check the setup: `--device_suffix`, gtest binary, Debug/Release, embedding confirmed in the built binaries, env switches not compiled out (E14), the kernel actually dispatched (`OV_VERBOSE=4`), clock pin, and for long runs the clock actually reached (`act_freq`, `throttle/reasons`, E20).
 5. Oracle: first layer, dtype ULP, bit-preserving vs order-changing classification, NaN-poison, non-degenerate data (check the spread of the values the kernel combines).
-6. Performance claims: metric (kernel device time vs e2e), pinned clock (below PL2 for scaling questions), MIN/median, matched arms from the same source/build, arm order reversed in a repeat, MEASURED/ASSUMED labels, re-measure after a hardware move.
-7. Closure: record the result with its conditions and labels, including a rejected change; out-of-scope findings go to a known-issues list, not into the change.
+6. Correctness and regression risks: check, and report whether each was checked: NaN / Inf, accumulator type, precision conversion, quantization (scale / zero point, dtypes), dynamic shape and shape inference, kernel selection (the kernel actually dispatched), memory use. Time a variant only after it passes (chapter 09 §9.4).
+7. Performance claims: metric (kernel device time vs e2e), pinned clock (below PL2 for scaling questions), MIN/median, matched arms from the same source/build, arm order reversed in a repeat, MEASURED/ASSUMED labels, re-measure after a hardware move.
+8. Closure: report the proof level reached (5.2.2), the controls and negative controls that were run, each predicted value next to its result, the hardware, the exact command and the metric (a static metric labelled static); report a check that was not run as not done. Record the result with its conditions and labels, including a rejected change; out-of-scope findings go to a known-issues list, not into the change.

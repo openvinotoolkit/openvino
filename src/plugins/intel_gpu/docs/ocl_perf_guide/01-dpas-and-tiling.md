@@ -117,7 +117,8 @@ through the repeat count). One B tile load then serves up to 8 rows. If stage 1'
 
 > **Case (attention kernel, B580, MEASURED):** a quantized cache stored with the contraction axis outermost gave lane = token on a coalesced read, while A needed lane = depth, so A became a SIMD-1 scalar gather; that was the dominant cost of the int8 kernel (1.69x slower than the reference). The fix was to store the cache with the contraction axis innermost (→ chapter 02).
 
-- **Permuting the contraction axis identically in A and B leaves the result unchanged.** Use it when a packed format delivers K elements to the lanes in a
+- **Permuting the contraction axis identically in A and B leaves the result mathematically unchanged.** It can change the f32 accumulation
+  order, so treat it as order-changing (chapter 03 §9.3): outputs may differ in the last bits. Use it when a packed format delivers K elements to the lanes in a
   different order: with u4, one byte holds two adjacent channels, so lane L receives channels `(2L, 2L+1)` of a window. Instead of shuffling the packed operand in
   every iteration, apply the same permutation to the other operand's depth once, when it is staged.
 
@@ -346,6 +347,10 @@ cap, look at what fills the registers; often it is loop-invariant data that can 
 
 ### 11.1 Hardware facts (MEASURED, DG2 A770 IP12.55.8, driver 25.13.33276.16)
 
+ARL-H is also Xe-HPG (SG8, no 2D block IO, chapter 02 §1), but every number in this section is from the DG2; no ARL-H run is recorded. An
+`ocloc -device arl-h` compile checks compilation and ISA only: DG2 accuracy, spill, timing and best tiles are not ARL-H results. Without a run on the
+target device, report those checks as not done.
+
 | Item | Result |
 |---|---|
 | SG8 DPAS f16/bf16 × M=1/2/4/8 | 16/16 compile successfully (`dpas.8xM`, exec8) |
@@ -424,7 +429,8 @@ Failure modes to watch:
 
 8. **Check regressions on other paths** before changing a default: other sizes, other dtypes (i8 / u4), other archs (DG2), and accuracy, performance, dispatch and
    memory together on every path.
-9. **Record** failed configs too, as (config, device, result, cause hypothesis and whether it was falsified) (§13).
+9. **Record** the chosen configuration (tiles, subgroups per WG, SLM, GRF mode, runtime spill) with the result of each §4 invariant check, and failed
+   configs too, as (config, device, result, cause hypothesis and whether it was falsified) (§13).
 
 ---
 

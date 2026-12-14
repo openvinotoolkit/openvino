@@ -179,7 +179,7 @@ Split the loop body into regions using landmark instructions (first dpas, `math.
 ## 4.5 256 GRF mode and the occupancy trade-off
 
 ### 4.5.1 Method
-`-cl-intel-256-GRF-per-thread` build option, added by the kernel generator's `get_build_options()`. Doubling GRF halves threads/EU (on Xe2, 128 GRF = 4 KB/thread, 256 GRF = 8 KB; DG2 GRF is 32 B). A per-architecture default is legitimate when measurement supports it:
+`-cl-intel-256-GRF-per-thread` build option, added by the kernel generator's `get_build_options()`. Doubling GRF halves threads/EU (Xe2 GRF is 64 B: 128 GRF = 8 KB/thread, 256 GRF = 16 KB; Xe-HPG GRF is 32 B: 4 KB / 8 KB). A per-architecture default is legitimate when measurement supports it:
 
 > **Case (attention kernel, DG2, MEASURED):** every measured tile spilled at 128 GRF, so the kernel always compiles with 256 GRF on Xe-HPG.
 

@@ -20,20 +20,24 @@ Conventions:
 
 ## Chapters
 
-| Chapter | Content | Matching skill |
-|---|---|---|
-| [01-dpas-and-tiling.md](01-dpas-and-tiling.md) | DPAS built-ins and register layout, operand mapping (lane = column), subgroup / workgroup tiling of a fused two-GEMM kernel, the tiling invariants that silently give wrong answers, GRF mode, threads per workgroup vs work per thread, problem-dimension tails, SLM vs SLM-free, the SG16 → SG8 rewrite pattern, choosing a tiling | [`xe-dpas-kernel-design`](../../../../../.claude/skills/xe-dpas-kernel-design/SKILL.md) |
-| [02-memory-io-prefetch-barriers.md](02-memory-io-prefetch-barriers.md) | 2D block IO legality (width / pitch / base), transform / transpose limits, base fixup and padded views, contraction-axis permutation, sub-64 B rows, classic / 1D / local block IO, prefetch, split barriers, scalar gathers vs block-readable layouts, write path and store sectors, OOB / dynamic shape | [`xe-block-io-prefetch-barrier`](../../../../../.claude/skills/xe-block-io-prefetch-barrier/SKILL.md) |
-| [03-numerics-quantization.md](03-numerics-quantization.md) | numerics rules (NaN / Inf, accumulators, rounding order), int8 / u4 → f16 widening (`0x6480`), dequant identities around DPAS, VNNI-stride dequant, bf16, accuracy verification method | [`ocl-quant-numerics`](../../../../../.claude/skills/ocl-quant-numerics/SKILL.md) |
-| [04-spill-isa-profiling.md](04-spill-isa-profiling.md) | spill / TPM diagnosis, runtime vs static ground truth, ISA dump, ocloc splice, iga64, reading ISA, 256 GRF trade-off, kernel embedding (.cl → .inc), `always_inline`, removing spill, unroll traps | [`xe-spill-isa-profiling`](../../../../../.claude/skills/xe-spill-isa-profiling/SKILL.md) |
-| [05-methodology-and-pitfalls.md](05-methodology-and-pitfalls.md) | working style, proving "behaviour preserved", execution / environment pitfalls (E1-E32), attribution and verification rules, performance-claim discipline, pitfall catalogue, checklist | [`ocl-kernel-ab-methodology`](../../../../../.claude/skills/ocl-kernel-ab-methodology/SKILL.md) |
-| [06-performance-gap-investigation.md](06-performance-gap-investigation.md) | making a comparison trustworthy, a reusable investigation procedure, what each tool can answer, and cases (a different cause per workload, a 24x gap closed step by step, clock throttling vs a cache knee, redundant work, a compiler-upgrade regression, per-token decode time, benchmarking in the model's run mode) | [`ocl-kernel-performance-investigation`](../../../../../.claude/skills/ocl-kernel-performance-investigation/SKILL.md) |
-| [07-profiling-tool-cookbook.md](07-profiling-tool-cookbook.md) | commands, interpretation limits and traps of cliloader, standalone harnesses, VTune, GTPin, IGC dump / ocloc / iga64, cycle counters, microbenchmarks, timing discipline, GPU clock and power | [`xe-profiling-tools-cookbook`](../../../../../.claude/skills/xe-profiling-tools-cookbook/SKILL.md) |
-| [08-inline-visa-asm.md](08-inline-visa-asm.md) | when inline vISA (`__asm__` with `.decl` / alias / `lsc_load` / `dpas`) helps, syntax, verified patterns, verifier constraints, what broke, verification protocol | [`xe-visa-inline-asm`](../../../../../.claude/skills/xe-visa-inline-asm/SKILL.md) |
-| [09-general-lessons-for-new-kernels.md](09-general-lessons-for-new-kernels.md) | bottleneck decision tree, effect sizes, design principles, accuracy and experiment discipline, tool pitfalls, checklist for a new kernel | [`ocl-kernel-dev-lessons`](../../../../../.claude/skills/ocl-kernel-dev-lessons/SKILL.md) |
+| Chapter | Content |
+|---|---|
+| [01-dpas-and-tiling.md](01-dpas-and-tiling.md) | DPAS built-ins and register layout, operand mapping (lane = column), subgroup / workgroup tiling of a fused two-GEMM kernel, the tiling invariants that silently give wrong answers, GRF mode, threads per workgroup vs work per thread, problem-dimension tails, SLM vs SLM-free, the SG16 → SG8 rewrite pattern, choosing a tiling |
+| [02-memory-io-prefetch-barriers.md](02-memory-io-prefetch-barriers.md) | 2D block IO legality (width / pitch / base), transform / transpose limits, base fixup and padded views, contraction-axis permutation, sub-64 B rows, classic / 1D / local block IO, prefetch, split barriers, scalar gathers vs block-readable layouts, write path and store sectors, OOB / dynamic shape |
+| [03-numerics-quantization.md](03-numerics-quantization.md) | numerics rules (NaN / Inf, accumulators, rounding order), int8 / u4 → f16 widening (`0x6480`), dequant identities around DPAS, VNNI-stride dequant, bf16, accuracy verification method |
+| [04-spill-isa-profiling.md](04-spill-isa-profiling.md) | spill / TPM diagnosis, runtime vs static ground truth, ISA dump, ocloc splice, iga64, reading ISA, 256 GRF trade-off, kernel embedding (.cl → .inc), `always_inline`, removing spill, unroll traps |
+| [05-methodology-and-pitfalls.md](05-methodology-and-pitfalls.md) | working style, proving "behaviour preserved", execution / environment pitfalls (E1-E32), attribution and verification rules, performance-claim discipline, pitfall catalogue, checklist |
+| [06-performance-gap-investigation.md](06-performance-gap-investigation.md) | making a comparison trustworthy, a reusable investigation procedure, what each tool can answer, and cases (a different cause per workload, a 24x gap closed step by step, clock throttling vs a cache knee, redundant work, a compiler-upgrade regression, per-token decode time, benchmarking in the model's run mode) |
+| [07-profiling-tool-cookbook.md](07-profiling-tool-cookbook.md) | commands, interpretation limits and traps of cliloader, standalone harnesses, VTune, GTPin, IGC dump / ocloc / iga64, cycle counters, microbenchmarks, timing discipline, GPU clock and power |
+| [08-inline-visa-asm.md](08-inline-visa-asm.md) | when inline vISA (`__asm__` with `.decl` / alias / `lsc_load` / `dpas`) helps, syntax, verified patterns, verifier constraints, what broke, verification protocol |
+| [09-general-lessons-for-new-kernels.md](09-general-lessons-for-new-kernels.md) | bottleneck decision tree, effect sizes, design principles, accuracy and experiment discipline, tool pitfalls, checklist for a new kernel |
 
-Entry skill: [`ocl-gpu-kernel-perf`](../../../../../.claude/skills/ocl-gpu-kernel-perf/SKILL.md). Porting an Xe2
-kernel to Xe-HPG (SG8, no 2D block IO): [`xe-hpg-porting`](../../../../../.claude/skills/xe-hpg-porting/SKILL.md).
+Agent skills that route to these chapters:
+[`ov-gpu-kernel-design`](../../../../../.claude/skills/ov-gpu-kernel-design/SKILL.md) (writing, modifying or porting a
+kernel), [`ov-gpu-kernel-perf`](../../../../../.claude/skills/ov-gpu-kernel-perf/SKILL.md) (an unexplained performance
+gap, profiling, spill and ISA) and
+[`ov-gpu-kernel-verification`](../../../../../.claude/skills/ov-gpu-kernel-verification/SKILL.md) (proving a change,
+A/B, accuracy checks, performance claims). The skills hold no rules of their own: fix a rule here, in its chapter.
 
 ## Technique → chapter
 
