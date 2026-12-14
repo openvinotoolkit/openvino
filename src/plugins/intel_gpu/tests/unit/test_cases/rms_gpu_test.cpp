@@ -1648,3 +1648,197 @@ INSTANTIATE_TEST_SUITE_P(rms_gpu_fsv16,
                          [](const ::testing::TestParamInfo<rms_fsv16_case>& info) {
                              return info.param.name;
                          });
+
+TEST(rms_gpu_test, rms_test_bfyx_opt_llm_shapes_static_and_dyn) {
+    auto& engine = get_test_engine();
+    constexpr float epsilon = 1e-5f;
+
+    // Covers QK-norm (128, 256) and non-power-of-two / power-of-two LLM hidden sizes
+    // (1536, 2560 Gemma-3, 3072 Phi, 3584 Gemma-2, 4096 Llama-3) across 1-token decode and prefill batch sizes.
+    for (const int64_t data_size : {128, 256, 1536, 2560, 3072, 3584, 4096}) {
+        auto gamma = engine.allocate_memory({ov::PartialShape{1, 1, data_size}, data_types::f16, format::bfyx});
+        std::vector<ov::float16> gamma_vals(static_cast<size_t>(data_size));
+        for (size_t i = 0; i < gamma_vals.size(); ++i) {
+            gamma_vals[i] = ov::float16(0.5f + static_cast<float>(i % 19) * 0.0625f);
+        }
+        set_values(gamma, gamma_vals);
+
+        for (const bool is_dynamic : {false, true}) {
+            const std::vector<int64_t> batches = is_dynamic ? std::vector<int64_t>{1, 16, 1024} : std::vector<int64_t>{1, 16};
+            topology topo;
+            if (is_dynamic) {
+                topo.add(input_layout("input", layout{ov::PartialShape{-1, 1, data_size}, data_types::f16, format::bfyx}));
+            } else {
+                topo.add(input_layout("input", layout{ov::PartialShape{batches.back(), 1, data_size}, data_types::f16, format::bfyx}));
+            }
+            topo.add(data("gamma", gamma));
+            topo.add(rms("rms", input_info("input"), input_info("gamma"), epsilon));
+
+            ExecutionConfig config = get_test_default_config(engine);
+            if (is_dynamic) {
+                config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+            }
+            config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{
+                {"rms", {format::bfyx, "rms_gpu_bfyx_opt"}}
+            }));
+
+            network net(engine, topo, config);
+            auto inst = net.get_primitive("rms");
+            ASSERT_NE(inst->get_impl(), nullptr);
+            ASSERT_EQ(inst->get_impl()->get_kernel_name(), "rms_gpu_bfyx_opt");
+
+            std::string jit;
+            auto source_impl = inst->get_node().type()->create_impl(inst->get_node());
+            ASSERT_NE(source_impl, nullptr);
+            for (const auto& source : source_impl->get_kernels_source()) {
+                if (source) {
+                    jit += source->jit;
+                }
+            }
+            EXPECT_EQ(rms_fsv16_jit_int(jit, "IS_STATIC_DATA_SIZE"), 1) << "data_size=" << data_size;
+            EXPECT_LE(rms_fsv16_jit_int(jit, "LWS"), 256) << "data_size=" << data_size;
+
+            for (const int64_t b : batches) {
+                if (!is_dynamic && b != batches.back()) {
+                    continue;
+                }
+                const ov::PartialShape cur_shape{b, 1, data_size};
+                auto input = engine.allocate_memory({cur_shape, data_types::f16, format::bfyx});
+                auto output_ref = engine.allocate_memory({cur_shape, data_types::f16, format::bfyx});
+
+                std::vector<ov::float16> in_vals(input->count());
+                for (size_t i = 0; i < in_vals.size(); ++i) {
+                    in_vals[i] = ov::float16((static_cast<float>((i * 7 + 3) % 31) - 15.0f) * 0.125f);
+                }
+                set_values(input, in_vals);
+                rms_ref<ov::float16>(input, gamma, output_ref, epsilon);
+
+                net.set_input_data("input", input);
+                auto outputs = net.execute();
+                auto out_mem = outputs.at("rms").get_memory();
+                cldnn::mem_lock<ov::float16, mem_lock_type::read> out_ptr(out_mem, get_test_stream());
+                cldnn::mem_lock<ov::float16, mem_lock_type::read> ref_ptr(output_ref, get_test_stream());
+                ASSERT_EQ(outputs.at("rms").get_layout().count(), ref_ptr.size());
+                ASSERT_GE(out_ptr.size(), ref_ptr.size());
+                for (size_t i = 0; i < ref_ptr.size(); ++i) {
+                    const float expected = static_cast<float>(ref_ptr[i]);
+                    const float tol = std::max(1e-2f, std::fabs(expected) * 1e-2f);
+                    ASSERT_NEAR(static_cast<float>(out_ptr[i]), expected, tol)
+                        << "data_size=" << data_size << " dyn=" << is_dynamic << " b=" << b << " i=" << i;
+                }
+            }
+        }
+    }
+}
+
+TEST(rms_gpu_test, rms_test_bfyx_opt_rank2_and_dyn_last_dim_with_static_gamma) {
+    auto& engine = get_test_engine();
+    constexpr float epsilon = 1e-6f;
+
+    // 1) Rank-2 [B, F] dynamic shape (exercises 16B-aligned block write when OUTPUT_FEATURE_PITCH == 1)
+    {
+        constexpr int64_t hidden = 2560;
+        auto gamma = engine.allocate_memory({ov::PartialShape{1, hidden}, data_types::f16, format::bfyx});
+        std::vector<ov::float16> gamma_vals(hidden);
+        for (int64_t i = 0; i < hidden; ++i) {
+            gamma_vals[i] = ov::float16(0.75f + static_cast<float>(i % 13) * 0.05f);
+        }
+        set_values(gamma, gamma_vals);
+
+        topology topo;
+        topo.add(input_layout("input", layout{ov::PartialShape{-1, hidden}, data_types::f16, format::bfyx}));
+        topo.add(data("gamma", gamma));
+        topo.add(rms("rms", input_info("input"), input_info("gamma"), epsilon));
+
+        ExecutionConfig config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{
+            {"rms", {format::bfyx, "rms_gpu_bfyx_opt"}}
+        }));
+        network net(engine, topo, config);
+
+        for (const int64_t b : {1, 32}) {
+            auto input = engine.allocate_memory({ov::PartialShape{b, hidden}, data_types::f16, format::bfyx});
+            std::vector<ov::float16> in_vals(input->count());
+            for (size_t i = 0; i < in_vals.size(); ++i) {
+                in_vals[i] = ov::float16((static_cast<float>(i % 29) - 14.0f) * 0.2f);
+            }
+            set_values(input, in_vals);
+
+            net.set_input_data("input", input);
+            auto outputs = net.execute();
+            auto out_mem = outputs.at("rms").get_memory();
+            cldnn::mem_lock<ov::float16, mem_lock_type::read> out_ptr(out_mem, get_test_stream());
+            const size_t expected_count = static_cast<size_t>(b * hidden);
+            ASSERT_EQ(outputs.at("rms").get_layout().count(), expected_count);
+            ASSERT_GE(out_ptr.size(), expected_count);
+
+            for (int64_t row = 0; row < b; ++row) {
+                float sq_sum = 0.0f;
+                for (int64_t c = 0; c < hidden; ++c) {
+                    float v = static_cast<float>(in_vals[row * hidden + c]);
+                    sq_sum += v * v;
+                }
+                float inv_rms = 1.0f / std::sqrt(sq_sum / hidden + epsilon);
+                for (int64_t c = 0; c < hidden; ++c) {
+                    float expected = static_cast<float>(ov::float16(static_cast<float>(in_vals[row * hidden + c]) * inv_rms *
+                                                                    static_cast<float>(gamma_vals[c])));
+                    ASSERT_NEAR(static_cast<float>(out_ptr[row * hidden + c]), expected, std::max(1e-2f, std::fabs(expected) * 1e-2f))
+                        << "b=" << b << " row=" << row << " c=" << c;
+                }
+            }
+        }
+    }
+
+    // 2) Input with dynamic last dim {-1, 1, -1} paired with static non-scalar gamma {1, 1, 2560}
+    //    (matches Gemma-3 layer 0 input_layernorm ?x1x?)
+    {
+        constexpr int64_t hidden = 2560;
+        auto gamma = engine.allocate_memory({ov::PartialShape{1, 1, hidden}, data_types::f16, format::bfyx});
+        std::vector<ov::float16> gamma_vals(hidden, ov::float16(1.25f));
+        set_values(gamma, gamma_vals);
+
+        topology topo;
+        topo.add(input_layout("input", layout{ov::PartialShape{-1, 1, -1}, data_types::f16, format::bfyx}));
+        topo.add(data("gamma", gamma));
+        topo.add(rms("rms", input_info("input"), input_info("gamma"), epsilon));
+
+        ExecutionConfig config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{
+            {"rms", {format::bfyx, "rms_gpu_bfyx_opt"}}
+        }));
+        network net(engine, topo, config);
+
+        auto inst = net.get_primitive("rms");
+        std::string jit;
+        auto source_impl = inst->get_node().type()->create_impl(inst->get_node());
+        ASSERT_NE(source_impl, nullptr);
+        for (const auto& source : source_impl->get_kernels_source()) {
+            if (source) {
+                jit += source->jit;
+            }
+        }
+        EXPECT_EQ(rms_fsv16_jit_int(jit, "IS_STATIC_DATA_SIZE"), 1);
+        EXPECT_EQ(rms_fsv16_jit_int(jit, "DATA_SIZE"), hidden);
+
+        for (const int64_t b : {1, 19}) {
+            auto input = engine.allocate_memory({ov::PartialShape{b, 1, hidden}, data_types::f16, format::bfyx});
+            auto output_ref = engine.allocate_memory({ov::PartialShape{b, 1, hidden}, data_types::f16, format::bfyx});
+            tests::set_random_values<ov::float16>(input, true, 4, 10);
+            rms_ref<ov::float16>(input, gamma, output_ref, epsilon);
+
+            net.set_input_data("input", input);
+            auto outputs = net.execute();
+            auto out_mem = outputs.at("rms").get_memory();
+            cldnn::mem_lock<ov::float16, mem_lock_type::read> out_ptr(out_mem, get_test_stream());
+            cldnn::mem_lock<ov::float16, mem_lock_type::read> ref_ptr(output_ref, get_test_stream());
+            ASSERT_EQ(outputs.at("rms").get_layout().count(), ref_ptr.size());
+            ASSERT_GE(out_ptr.size(), ref_ptr.size());
+            for (size_t i = 0; i < ref_ptr.size(); ++i) {
+                const float expected = static_cast<float>(ref_ptr[i]);
+                ASSERT_NEAR(static_cast<float>(out_ptr[i]), expected, std::max(1e-2f, std::fabs(expected) * 1e-2f));
+            }
+        }
+    }
+}
