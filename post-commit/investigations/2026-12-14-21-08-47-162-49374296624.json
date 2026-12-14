@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-14-21-08-47-162-49374296624",
+  "timestamp": "2026-12-14T21:08:47Z",
+  "run_id": "49374296624",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49374296624",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "commit_sha": "4d28e1898a9aad08b868f4d3d8f9f0f62b00569d",
+  "pr_number": "40383",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40383",
+  "author": "vmanvs",
+  "category": "Flaky Test",
+  "title": "Windows Samples test_benchmark_app_sub_ms_console_output_only fails on latency unit assertion (us vs ms)",
+  "signature": "sub-ms latency sample test asserts ' us' unit in benchmark_app console output but output reports ' ms' when average latency is not below the 1.0 ms formatter threshold|Flaky Test",
+  "signature_hash": "b878ff5ddae8734f",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "Samples",
+      "conclusion": "failure",
+      "symptom": "tests/smoke_tests/test_benchmark_app.py:527 AssertionError on assert ' us' in output for test_benchmark_app_sub_ms_console_output_only[True-Python]; Average 1.23 ms so the unit printed was ' ms'; pytest 1 failed, 205 passed, 13 skipped"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Overall status check exited with code 1 because the upstream Samples job failed"
+    }
+  ],
+  "key_errors": [
+    "[gw1] [ 71%] FAILED tests/smoke_tests/test_benchmark_app.py::test_benchmark_app_sub_ms_console_output_only[True-Python]",
+    "tests\\smoke_tests\\test_benchmark_app.py:527: AssertionError",
+    "E       assert ' us' in \"... [ INFO ]    Median:        0.01 ms\\n[ INFO ]    Average:       1.23 ms\\n[ INFO ]    Min:           0.01 ms\\n[ INFO ]    Max:           24.50 ms\\n[ INFO ] Throughput:   797.17 FPS\\n\"",
+    "============ 1 failed, 205 passed, 13 skipped in 156.01s (0:02:36) ============"
+  ],
+  "root_cause": "The test asserts an unconditional ' us' substring (tests/samples_tests/smoke_tests/test_benchmark_app.py:527), but the benchmark tool prints microseconds only when the average latency is below 1.0 ms (tools/benchmark_tool/openvino/tools/benchmark/main.py:85-91, use_console_microseconds/format_console_latency). This run measured Average 1.23 ms on a shared Windows runner, so every latency value was printed in ms and the assertion failed. The test's own precondition (average < 1.0 ms, line 536) is also wall-clock dependent, so the test is not deterministic on shared runners. The pre-analysis changed-file snapshot lists 7 files for the head commit, all under src/plugins/intel_cpu (the commit message describes ACL-gated FakeQuantize fusion for ARM). Neither the benchmark tool nor the samples test is in that list, and the local clone is shallow, so a full diff could not be checked; no causal link to the commit was found.",
+  "reproduction_steps": "Build OpenVINO with the Python API and samples, then run: pytest tests/samples_tests/smoke_tests/test_benchmark_app.py -k sub_ms_console_output_only, repeating under CPU load. Failure is timing-dependent: it occurs only when the measured average latency is at or above 1.0 ms.",
+  "recommended_actions": [
+    "Change the unit check at tests/samples_tests/smoke_tests/test_benchmark_app.py:527 so it follows the tool's rule: parse the reported Average and expect ' us' only when it is below 1.0 ms, otherwise expect ' ms'. Alternatively drop the unit check.",
+    "Make the sub-ms latency assertion at line 536 tolerant of runner load, or move it out of the shared-runner smoke suite.",
+    "No change is needed in PR #40383 for this failure; do not revert it based on this run."
+  ],
+  "prevention_strategies": "Do not assert timing-dependent output units or wall-clock latency thresholds unconditionally in smoke tests. Derive the expected unit from the reported value using the same rule as the tool, or assert on unit-agnostic output.",
+  "historical_context": "Pattern b878ff5ddae8734f: the same unconditional ' us' assertion failed on 2026-12-07 (run 47821375288, commit 8d638a07, PR #40051); this run is its second occurrence. Pattern 2d113551d2accd3b tracks the sibling sub-1.0 ms threshold assertion at line 536 (runs 47836853314 on 2026-12-07 and 49338845844 on 2026-12-14). Both are Flaky Test. No fix has landed yet."
+}

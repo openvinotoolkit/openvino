@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 227,
+  "total": 228,
   "entries": [
     {
       "investigation_id": "2026-09-23-19-32-29-000-35899229472",
@@ -2312,6 +2312,17 @@
       "category": "Flaky Test",
       "signature_hash": "da5b0923c1cd0777",
       "commit_sha": "7e645d31848f2cd09303ee6a478d85cf31545edc"
+    },
+    {
+      "investigation_id": "2026-12-14-21-08-47-162-49374296624",
+      "run_id": "49374296624",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49374296624",
+      "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+      "timestamp": "2026-12-14T21:08:47Z",
+      "title": "Windows Samples test_benchmark_app_sub_ms_console_output_only fails on latency unit assertion (us vs ms)",
+      "category": "Flaky Test",
+      "signature_hash": "b878ff5ddae8734f",
+      "commit_sha": "4d28e1898a9aad08b868f4d3d8f9f0f62b00569d"
     }
   ]
 }
