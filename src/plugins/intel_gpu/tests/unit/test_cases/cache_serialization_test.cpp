@@ -470,7 +470,8 @@ program_node& add_partial_otd_consumer(program& prog, program_node& partial, siz
     config.num_expert = num_experts;
     std::vector<input_info> inputs(22, input_info("other"));
     inputs[input_idx] = input_info(partial.id());
-    auto moe = std::make_shared<moe_3gemm_fused_compressed>("moe", inputs, config, std::vector<size_t>(9, 0), "weights.bin", capacity);
+    std::vector<size_t> offsets(moe_3gemm_fused_compressed::serialized_weight_offset_count);
+    auto moe = std::make_shared<moe_3gemm_fused_compressed>("moe", inputs, config, std::move(offsets), "weights.bin", capacity);
     auto& consumer = prog.get_or_create(moe);
     for (size_t dep_idx = 0; dep_idx < inputs.size(); ++dep_idx) {
         program_wrapper::add_connection(prog, dep_idx == input_idx ? partial : other, consumer);
@@ -493,14 +494,14 @@ TEST(cache_serialization, partial_buffer_rejects_batched_matmul_consumer) {
     EXPECT_THROW(program_wrapper::validate_partial_buffers(prog), ov::AssertFailure);
 }
 
-TEST(cache_serialization, partial_buffer_only_accepts_routed_otd_inputs) {
+TEST(cache_serialization, partial_buffer_only_accepts_routed_otd_weights) {
     auto& engine = get_test_engine();
     for (size_t input_idx = 0; input_idx < 22; ++input_idx) {
         SCOPED_TRACE(input_idx);
         program prog(engine);
         auto& partial = prog.get_or_create(load_partial_otd_data(engine));
         add_partial_otd_consumer(prog, partial, input_idx);
-        if (input_idx >= 3 && input_idx <= 11) {
+        if (input_idx == 3 || input_idx == 6 || input_idx == 9) {
             EXPECT_NO_THROW(program_wrapper::validate_partial_buffers(prog));
         } else {
             EXPECT_THROW(program_wrapper::validate_partial_buffers(prog), ov::AssertFailure);
