@@ -6,7 +6,6 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <limits>
 #include <vector>
 
 #include "itt.hpp"
@@ -29,7 +28,6 @@
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/unsqueeze.hpp"
-#include "openvino/op/variadic_split.hpp"
 #include "openvino/pass/graph_rewrite.hpp"
 #include "openvino/pass/node_registry.hpp"
 #include "openvino/pass/pattern/op/optional.hpp"
@@ -406,93 +404,6 @@ FuseQSAIndexerQueryRoPE<Indexer>::FuseQSAIndexerQueryRoPE() {
 }
 
 template <class Indexer>
-class FuseQSAIndexerQueryPartialRoPE : public MatcherPass {
-public:
-    // Keep PassConfig settings shared with the canonical RoPE matcher.
-    OPENVINO_MATCHER_PASS_RTTI("FuseQSAIndexerQueryRoPE");
-
-    FuseQSAIndexerQueryPartialRoPE() {
-        MATCHER_SCOPE(FuseQSAIndexerQueryPartialRoPE);
-        using namespace ov::pass::pattern;
-
-        const auto p_query = any_input();
-        // With a single position per row, TransposeToReshape turns the 0213 transposes into Reshapes and the
-        // output one is merged into the query flattening. Reshape preserves the element count, so equal H and D imply
-        // equal batch dimensions without requiring symbols.
-        const auto p_input_reshape =
-            wrap_type<v1::Reshape>({any_input(shape_matches("?, 1, H, D")), any_input()}, shape_matches("?, H, 1, D"));
-        const auto p_input_transpose =
-            wrap_type<v1::Transpose>({p_query, wrap_type<v0::Constant>(value_matches("0, 2, 1, 3"))}) | p_input_reshape;
-        const auto p_rope_cos = any_input();
-        const auto p_rope_sin = any_input();
-        const auto p_split = wrap_type_strict_index<v1::VariadicSplit>({p_input_transpose, 3, {"ndims", "?"}});
-        const auto p_rotary_slice = ov::op::util::NewGenSlice(p_input_transpose, 0, "ndims", 1, 3) | p_split->output(0);
-        const auto p_rope = wrap_type<op_internal::RoPE>(
-            {p_rotary_slice,
-             qsa_indexer_rope_rows_with_head_axis(p_rope_cos),
-             qsa_indexer_rope_rows_with_head_axis(p_rope_sin)},
-            matches_qsa_indexer_query_rope,
-            {{"config.input_trans0213", false}, {"config.input_interleaved", false}, {"config.use_rope_cache", false}});
-        const auto p_tail =
-            ov::op::util::NewGenSlice(p_input_transpose, "ndims", std::numeric_limits<std::int32_t>::max(), 1, 3) |
-            p_split->output(1);
-        // The split and slices above use axis 3, which must be the last axis.
-        const auto p_concat = wrap_type<v0::Concat>(
-            {p_rope, p_tail},
-            rank_equals(4) && [](const ov::Output<ov::Node>& output) {
-                const auto axis = ov::as_type<v0::Concat>(output.get_node())->get_axis();
-                return axis == -1 || axis == 3;
-            });
-        const auto p_token_major =
-            optional<v1::Transpose>({p_concat, wrap_type<v0::Constant>(value_matches("0, 2, 1, 3"))});
-        const auto query_pattern = make_qsa_indexer_query_rope_pattern<Indexer>(p_token_major, p_rope_cos, p_rope_sin);
-        const auto p_query_reshape = query_pattern.query_reshape;
-        const auto p_indexer = query_pattern.indexer;
-
-        ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
-            const auto& pattern_map = m.get_pattern_value_map();
-            const auto indexer = ov::as_type_ptr<Indexer>(m.get_match_root());
-            OPENVINO_ASSERT(indexer, "FuseQSAIndexerQueryPartialRoPE: expected QSA indexer");
-            if (transformation_callback(indexer)) {
-                return false;
-            }
-            const auto rope = ov::as_type_ptr<op_internal::RoPE>(pattern_map.at(p_rope).get_node_shared_ptr());
-            OPENVINO_ASSERT(rope, "FuseQSAIndexerQueryPartialRoPE: expected RoPE");
-            const auto ndims = m.get_symbols().at("ndims");
-            if (!ndims.is_integer() || ndims.i() != static_cast<int64_t>(rope->get_config().rotary_ndims)) {
-                return false;
-            }
-            const auto concat = pattern_map.at(p_concat).get_node_shared_ptr();
-            const auto input_transpose = pattern_map.at(p_input_transpose).get_node_shared_ptr();
-            const auto query = input_transpose->input_value(0);
-            const auto query_reshape =
-                pattern_map.count(p_query_reshape)
-                    ? ov::as_type_ptr<v1::Reshape>(pattern_map.at(p_query_reshape).get_node_shared_ptr())
-                    : nullptr;
-            // An input Reshape keeps the memory order, so the rotated rows match the query rows only without an
-            // output Transpose and once the query is flattened to [rows, heads * head_dim].
-            const bool input_reshape = pattern_map.count(p_input_reshape) != 0;
-            const bool transposed = pattern_map.count(p_token_major) != 0;
-            if (input_reshape == transposed || (input_reshape && !query_reshape)) {
-                return false;
-            }
-            NodeVector sources{rope,
-                               input_transpose,
-                               concat,
-                               concat->get_input_node_shared_ptr(1),
-                               rope->get_input_node_shared_ptr(0)};
-            if (transposed) {
-                sources.push_back(pattern_map.at(p_token_major).get_node_shared_ptr());
-            }
-            const auto fused = fuse_qsa_indexer_query_rope(indexer, query, query_reshape, sources);
-            register_new_node(fused);
-            return true;
-        };
-        register_matcher(std::make_shared<Matcher>(p_indexer, matcher_name), callback);
-    }
-};
-
-template <class Indexer>
 FuseQSAIndexerQueryNorm<Indexer>::FuseQSAIndexerQueryNorm() {
     MATCHER_SCOPE(FuseQSAIndexerQueryNorm);
     using namespace ov::pass::pattern;
@@ -592,9 +503,7 @@ bool FuseQSAIndexerQuery::run_on_model(const std::shared_ptr<ov::Model>& model) 
     GraphRewrite rope;
     rope.set_pass_config(get_pass_config());
     rope.add_matcher<FuseQSAIndexerQueryRoPE<op_internal::QSAIndexer>>();
-    rope.add_matcher<FuseQSAIndexerQueryPartialRoPE<op_internal::QSAIndexer>>();
     rope.add_matcher<FuseQSAIndexerQueryRoPE<op_internal::PagedQSAIndexer>>();
-    rope.add_matcher<FuseQSAIndexerQueryPartialRoPE<op_internal::PagedQSAIndexer>>();
     GraphRewrite norm;
     norm.set_pass_config(get_pass_config());
     norm.add_matcher<FuseQSAIndexerQueryNorm<op_internal::QSAIndexer>>();
