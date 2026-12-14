@@ -258,17 +258,6 @@ protected:
             fntbl.init(lib, libName);
 
             ov::Core core;
-            const auto deviceNames =
-                    core.get_property("NPU", ov::available_devices.name()).as<std::vector<std::string>>();
-            const bool deviceAvailable =
-                    std::any_of(deviceNames.begin(), deviceNames.end(), [&](const std::string& name) {
-                        return targetDevice.find(name) != std::string::npos;
-                    });
-            if (!deviceAvailable) {
-                std::cerr << "Warning: Target device " << targetDevice
-                          << " not found in available devices: " << ov::util::join(deviceNames) << std::endl;
-                GTEST_SKIP() << "Skip test for current device";
-            }
 
             const auto ext = std::filesystem::path(modelPath).extension().string();
             if (ext == ".xml") {
@@ -413,6 +402,7 @@ protected:
         const intel_npu::CommandQueueDesc commandQueueDesc{
                 ZE_COMMAND_QUEUE_PRIORITY_NORMAL,  // priority
                 std::nullopt,                      // workload
+                std::nullopt,                      // qos
                 0,                                 // options
                 nullptr,                           // owner_tag
                 true,                              // shared_common_queue
@@ -1190,8 +1180,6 @@ TEST_P(NPUVMRuntimeCAPITest, ExecuteCompiledModelWithCmdQueueConfig_v2) {
     destroyMemRefs(outputArgs);
 }
 
-const std::vector<std::string> devices = {"NPU.4000", "NPU.5010", "NPU.6010"};
-
 const std::vector<std::string> interpreterModels = {
         // E#214461: Temporarily disabled because IR is unavailable in CI environment.
         // "CustomNet_canonical_strides_1x1_no_fork.xml",
@@ -1202,7 +1190,8 @@ const std::vector<std::string> interpreterLibNames = {"openvino_intel_npu_vm_run
 const std::vector<ov::AnyMap> configsHostCompile = {
         {{"NPU_COMPILER_TYPE", "PLUGIN"}, {"NPU_COMPILATION_MODE", "HostCompile_Interpreter"}}};
 INSTANTIATE_TEST_SUITE_P(smoke_BehaviorTest_interpreter_runtime, NPUVMRuntimeCAPITest,
-                         ::testing::Combine(::testing::ValuesIn(devices), ::testing::ValuesIn(interpreterModels),
+                         ::testing::Combine(::testing::Values(ov::test::utils::DEVICE_NPU),
+                                            ::testing::ValuesIn(interpreterModels),
                                             ::testing::ValuesIn(interpreterLibNames),
                                             ::testing::ValuesIn(configsHostCompile)),
                          NPUVMRuntimeCAPITest::getTestCaseName);

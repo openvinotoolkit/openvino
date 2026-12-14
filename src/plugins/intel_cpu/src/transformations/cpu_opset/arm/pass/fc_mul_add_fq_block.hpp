@@ -5,6 +5,7 @@
 #pragma once
 
 #include "openvino/pass/pattern/op/block.hpp"
+#include "openvino/pass/pattern/op/predicate.hpp"
 
 /*
  * Description:
@@ -19,7 +20,7 @@ namespace ov::intel_cpu {
 
 class FCMulAddFQBlock : public ov::pass::pattern::op::Block {
 public:
-    explicit FCMulAddFQBlock(bool require_int_fq_output);
+    explicit FCMulAddFQBlock(bool require_int_fq_output, const ov::pass::pattern::op::Predicate& bias_predicate);
 };
 
 }  // namespace ov::intel_cpu

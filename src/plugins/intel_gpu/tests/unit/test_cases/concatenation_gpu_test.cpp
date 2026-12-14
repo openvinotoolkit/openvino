@@ -2867,3 +2867,68 @@ TEST_P(concat_2dtype_gpu_test, batch_axis_3_inputs) {
         offset += src_data.size();
     }
 }
+
+// Feature offsets 32/48/49 are not 16-aligned, so the blocked concat cannot be done in place and its kernel runs.
+TEST(concat_gpu_dynamic, shape_agnostic_fsv16_misaligned_features_f16) {
+    auto& engine = get_test_engine();
+    tests::random_generator rg(GET_SUITE_NAME);
+    const std::vector<int64_t> features = {32, 16, 1, 1};
+
+    topology topology;
+    std::vector<input_info> concat_inputs;
+    for (size_t i = 0; i < features.size(); ++i) {
+        const auto id = "input" + std::to_string(i);
+        topology.add(input_layout(id, layout{ov::PartialShape{1, features[i], -1}, data_types::f16, format::bfyx}));
+        concat_inputs.emplace_back(id);
+    }
+    topology.add(concatenation("concat", concat_inputs, 1, data_types::f16));
+    topology.add(reorder("out", input_info("concat"), format::bfyx, data_types::f16));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"concat", {format::b_fs_yx_fsv16, "", impl_types::any}}}));
+    network network(engine, topology, config);
+
+    // A new length runs the shape-agnostic impl and queues a static impl in the background, which the same length
+    // runs once it is compiled.
+    std::vector<int64_t> seen_lengths;
+    for (int64_t len : {5, 9, 3, 5}) {
+        std::vector<std::vector<ov::float16>> input_data;
+        for (size_t i = 0; i < features.size(); ++i) {
+            auto input = engine.allocate_memory(layout{ov::PartialShape{1, features[i], len}, data_types::f16, format::bfyx});
+            input_data.push_back(rg.generate_random_1d<ov::float16>(input->count(), -8, 8));
+            set_values(input, input_data.back());
+            network.set_input_data("input" + std::to_string(i), input);
+        }
+
+        auto run = [&](bool expect_shape_agnostic) {
+            auto outputs = network.execute();
+            auto output = outputs.at("out").get_memory();
+            auto impl = network.get_primitive("concat")->get_impl();
+            ASSERT_NE(impl, nullptr);
+            ASSERT_EQ(impl->is_dynamic(), expect_shape_agnostic) << "len " << len;
+            if (expect_shape_agnostic) {
+                ASSERT_EQ(impl->get_kernel_name(), "concatenation_gpu_ref");
+            }
+
+            ASSERT_EQ(outputs.at("out").get_layout().get_partial_shape(), (ov::PartialShape{1, 50, len}));
+            cldnn::mem_lock<ov::float16, mem_lock_type::read> output_ptr(output, get_test_stream());
+            size_t offset = 0;
+            for (const auto& src : input_data) {
+                for (size_t i = 0; i < src.size(); ++i) {
+                    ASSERT_EQ(output_ptr[offset + i], src[i]) << "len " << len << ", offset " << offset + i;
+                }
+                offset += src.size();
+            }
+        };
+
+        const bool new_length = std::find(seen_lengths.begin(), seen_lengths.end(), len) == seen_lengths.end();
+        seen_lengths.push_back(len);
+        ASSERT_NO_FATAL_FAILURE(run(new_length));
+        if (new_length) {
+            network.get_program()->get_compilation_context().wait_all();
+            ASSERT_NO_FATAL_FAILURE(run(false));
+        }
+    }
+}

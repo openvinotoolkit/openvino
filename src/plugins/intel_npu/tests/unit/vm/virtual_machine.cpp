@@ -403,4 +403,52 @@ TEST_F(VirtualMachineApiTest, PredictOutputShapeReturnsInvalidNullPointerForNull
     EXPECT_EQ(npu_vm_predict_output_shape(engine, nullptr), NPU_VM_ERROR_INVALID_NULL_POINTER);
 }
 
+TEST_F(VirtualMachineApiTest, CreateMemRefRejectsNegativeDimsCount) {
+    npu_vm_runtime_mem_ref_handle_t memRef = nullptr;
+    EXPECT_EQ(npuVMRuntimeCreateMemRef(/*dimsCount=*/-1, &memRef), NPU_VM_RUNTIME_RESULT_ERROR_UNSUPPORTED_DIM_COUNT);
+    EXPECT_EQ(memRef, nullptr);
+}
+
+// Only a rank-0 MemRef may be read with null sizes and strides; a ranked one has values to copy out
+TEST_F(VirtualMachineApiTest, ParseMemRefRejectsNullSizesOrStridesOfRankedMemRef) {
+    std::array<int64_t, 4> data{};
+    std::array<int64_t, 1> sizes = {static_cast<int64_t>(data.size())};
+    std::array<int64_t, 1> strides = {1};
+
+    npu_vm_runtime_mem_ref_handle_t memRef = nullptr;
+    ASSERT_EQ(npuVMRuntimeCreateMemRef(/*dimsCount=*/1, &memRef), NPU_VM_RUNTIME_RESULT_SUCCESS);
+    const MemRefGuard memRefGuard(memRef);
+    ASSERT_EQ(npuVMRuntimeSetMemRef(memRef,
+                                    data.data(),
+                                    data.data(),
+                                    /*offset=*/0,
+                                    sizes.data(),
+                                    strides.data(),
+                                    /*dimsCount=*/1),
+              NPU_VM_RUNTIME_RESULT_SUCCESS);
+
+    const void* basePtr = nullptr;
+    const void* dataPtr = nullptr;
+    int64_t offset = 0;
+    int64_t dimsCount = 0;
+    std::array<int64_t, 1> parsedSizes{};
+    std::array<int64_t, 1> parsedStrides{};
+    EXPECT_EQ(npuVMRuntimeParseMemRef(memRef,
+                                      &basePtr,
+                                      &dataPtr,
+                                      &offset,
+                                      /*pSizes=*/nullptr,
+                                      parsedStrides.data(),
+                                      &dimsCount),
+              NPU_VM_RUNTIME_RESULT_ERROR_INVALID_NULL_POINTER);
+    EXPECT_EQ(npuVMRuntimeParseMemRef(memRef,
+                                      &basePtr,
+                                      &dataPtr,
+                                      &offset,
+                                      parsedSizes.data(),
+                                      /*pStrides=*/nullptr,
+                                      &dimsCount),
+              NPU_VM_RUNTIME_RESULT_ERROR_INVALID_NULL_POINTER);
+}
+
 }  // namespace
