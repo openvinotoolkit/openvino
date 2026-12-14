@@ -231,8 +231,11 @@ the following setup options:
 |                                              | other candidate device to compile, and when ``ov::cache_blob_id``  |
 |                                              | is set for AUTO or for any candidate device.                       |
 |                                              |                                                                    |
-|                                              | At most two compiled models are alive at the same time. The memory |
-|                                              | needed by the background compilation itself is not included.       |
+|                                              | In dynamic device selection, only the active device keeps a        |
+|                                              | compiled model; inactive devices are reloaded from the cache when  |
+|                                              | selected. During a switch, the previous and the new device both    |
+|                                              | hold a compiled model. The device being compiled by background     |
+|                                              | pre-compilation holds an additional one.                           |
 |                                              |                                                                    |
 |                                              | Only the devices listed in ``ov::device::priorities`` or in the    |
 |                                              | device string, for example ``AUTO:GPU,NPU``, are compiled; other   |

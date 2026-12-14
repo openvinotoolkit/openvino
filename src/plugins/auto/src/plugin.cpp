@@ -481,7 +481,8 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model_impl(const std::filesy
             });
         };
         std::vector<DeviceInformation> reloadable_devices;
-        bool cache_location_missing = false;
+        bool any_cache_location = false;
+        std::string no_caching_devices;
         for (const auto& device : support_devices) {
             if (CacheManager::is_reloadable(*get_core(), device.device_name, device.config)) {
                 reloadable_devices.push_back(device);
@@ -489,7 +490,10 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model_impl(const std::filesy
             }
             const bool no_cache_location =
                 CacheManager::get_cache_location(*get_core(), device.config, device.device_name).empty();
-            cache_location_missing = cache_location_missing || no_cache_location;
+            if (!no_cache_location) {
+                any_cache_location = true;
+                no_caching_devices += (no_caching_devices.empty() ? "" : ",") + device.device_name;
+            }
             if (is_named(device.device_name)) {
                 OPENVINO_THROW(ov::intel_auto::compile_for_all.name(),
                                " requires every candidate device to be reloadable from the cache, but ",
@@ -501,12 +505,13 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model_impl(const std::filesy
                          device.device_name.c_str());
         }
         if (reloadable_devices.empty()) {
-            if (cache_location_missing) {
+            if (!any_cache_location) {
                 OPENVINO_THROW(ov::intel_auto::compile_for_all.name(),
                                " requires ov::cache_dir or ov::cache_path to be set");
             }
             // none of the discovered devices supports model caching: there is nothing to pre-compile
-            LOG_INFO_TAG("compile_for_all is disabled: no discovered device supports model caching");
+            LOG_INFO_TAG("compile_for_all is disabled: no discovered device supports model caching (%s)",
+                         no_caching_devices.c_str());
             load_config.set_property(ov::intel_auto::compile_for_all(false));
         } else {
             support_devices = std::move(reloadable_devices);

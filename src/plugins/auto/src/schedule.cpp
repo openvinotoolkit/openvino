@@ -207,8 +207,6 @@ void Schedule::generate_workers(const ModelInstanceKey& key, const SoCompiledMod
                     } else {
                         stop_retry_and_continue();
                     }
-                    // try to return the request to the idle list (fails if the overall object destruction has began)
-                    const bool returned_to_idle = lease.give_back();
                     if (m_context->m_dynamic_device_selection) {
                         // only recorded here, it is logged by the next dispatch so the slot is released without delay
                         INFO_RUN([&] {
@@ -219,6 +217,11 @@ void Schedule::generate_workers(const ModelInstanceKey& key, const SoCompiledMod
                                                       .count();
                             }
                         });
+                    }
+                    // the worker may be released right after it is given back, so it is not touched past this point
+                    // try to return the request to the idle list (fails if the overall object destruction has began)
+                    const bool returned_to_idle = lease.give_back();
+                    if (m_context->m_dynamic_device_selection) {
                         // released unconditionally, otherwise queued requests would hang once destruction has began
                         release_execution_slot();
                     } else if (returned_to_idle) {

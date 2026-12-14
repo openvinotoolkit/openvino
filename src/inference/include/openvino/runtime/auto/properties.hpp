@@ -37,8 +37,8 @@ static constexpr Property<bool> enable_runtime_fallback{"ENABLE_RUNTIME_FALLBACK
  * Requires ov::cache_dir or ov::cache_path, otherwise compiling the model throws; every candidate must be
  * reloadable from a directory cache. Ignored in cumulative throughput mode, with a single candidate, or when
  * ov::cache_blob_id is set.
- * In dynamic device selection, an inactive device releases its compiled model, and reloads it from the cache (or
- * recompiles it if no blob exists) when selected again.
+ * In dynamic device selection, only the active device keeps its compiled model; an inactive device is reloaded from
+ * the cache (or recompiled if no blob exists) when selected again.
  *
  * For example, to warm up the cache for GPU and NPU, so that the one not selected by AUTO is compiled in the
  * background:

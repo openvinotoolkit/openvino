@@ -1160,6 +1160,20 @@ TEST_F(AutoCachePrecompileTest, degradesWhenNoAutoSelectedDeviceSupportsModelCac
     EXPECT_EQ(gpu_count.load(), 0);
 }
 
+TEST_F(AutoCachePrecompileTest, degradesWhenOneDeviceHasNoCacheLocationAndOthersLackCachingSupport) {
+    set_global_cache("test_cache_dir");
+    set_device_cache("GPU.0", "");
+    ON_CALL(*core, device_supports_model_caching(_)).WillByDefault(Return(false));
+    ON_CALL(*core, get_available_devices())
+        .WillByDefault(Return(std::vector<std::string>{cpu_device, "GPU.0", actual_device}));
+    set_devices({cpu_device, "GPU.0", actual_device});
+    config.erase(ov::device::priorities.name());
+    use_default_startup_compilation();
+    config.insert(ov::intel_auto::compile_for_all(true));
+
+    OV_ASSERT_NO_THROW(plugin->compile_model(model, config));
+}
+
 TEST_F(AutoCachePrecompileTest, throwsForAutoSelectedDevicesWhenNoCacheLocationIsSet) {
     ON_CALL(*core, get_available_devices())
         .WillByDefault(Return(std::vector<std::string>{cpu_device, "GPU.0", actual_device}));
