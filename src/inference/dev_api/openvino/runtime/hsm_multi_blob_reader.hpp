@@ -7,7 +7,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <istream>
-#include <iterator>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -52,21 +51,10 @@ public:
     MultiBlobReader& operator=(MultiBlobReader&&) noexcept = default;
 
     /**
-     * @brief Runs @p decoder over every #shared_context_tag section of #any_device_id, in all shared-context
-     * containers, in file order; other sections are ignored.
-     * @return The decoded values; the ones @p decoder rejects are left out.
+     * @brief Like Reader::read_sections(), over every shared-context container in file order.
+     * @return The number of entries actually handled by some handler.
      */
-    template <typename T>
-    std::vector<T> decode_shared_context(const SectionDecoder<T>& decoder) const {
-        std::vector<T> result;
-        for (const auto& context : m_contexts) {
-            auto decoded = context.decode_all(Tags::shared_context, decoder);
-            result.insert(result.end(),
-                          std::make_move_iterator(decoded.begin()),
-                          std::make_move_iterator(decoded.end()));
-        }
-        return result;
-    }
+    size_t read_sections(const std::vector<ISectionReaderHandler*>& handlers) const;
 
 private:
     explicit MultiBlobReader(std::vector<Reader> contexts) noexcept : m_contexts(std::move(contexts)) {}

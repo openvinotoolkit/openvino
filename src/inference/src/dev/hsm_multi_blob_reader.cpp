@@ -83,5 +83,13 @@ std::optional<MultiBlobReader> MultiBlobReader::open(const uint8_t* data, size_t
     return open(reinterpret_cast<const std::byte*>(data), size);
 }
 
+size_t MultiBlobReader::read_sections(const std::vector<ISectionReaderHandler*>& handlers) const {
+    size_t handled = 0;
+    for (const auto& context : m_contexts) {
+        handled += context.read_sections(handlers);
+    }
+    return handled;
+}
+
 }  // namespace v1
 }  // namespace ov::runtime::hsm
