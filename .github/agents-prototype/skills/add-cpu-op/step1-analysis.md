@@ -116,8 +116,8 @@ Standard precision support matrix:
 | Precision | Common Support | Notes |
 |-----------|---------------|-------|
 | `f32` | Always | Baseline precision |
-| `bf16` | If ISA >= AVX-512 BF16 | Check `mayiuse(avx512_core_bf16)` |
-| `f16` | If ISA >= AVX-512 FP16 | Check `mayiuse(avx512_core_fp16)` |
+| `bf16` | Depends on the host ISA | See [Supporting bf16 and f16](../../../../src/plugins/intel_cpu/src/nodes/README.md#supporting-bf16-and-f16) |
+| `f16` | Depends on the host ISA | See [Supporting bf16 and f16](../../../../src/plugins/intel_cpu/src/nodes/README.md#supporting-bf16-and-f16) |
 | `i8` / `u8` | For quantized ops | INT8 path |
 | `i32` / `i64` | For index/integer ops | Index types |
 

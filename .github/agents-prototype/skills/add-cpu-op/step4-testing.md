@@ -72,7 +72,12 @@ INSTANTIATE_TEST_SUITE_P(smoke_OpName,
 ```
 
 **Test naming:** Use the `smoke_` prefix for basic functionality tests,
-`nightly_` for exhaustive tests.
+`nightly_` for exhaustive tests. CI runs only `smoke` suites on pull requests.
+
+**Precision:** Giving the test model a bf16 or f16 element type does not make
+the plugin infer in that precision. Set `ov::hint::inference_precision` in the
+test configuration. Both points are explained in
+[tests/README.md](../../../../src/plugins/intel_cpu/tests/README.md).
 
 ### 2. Custom CPU Single-Layer Tests (Recommended)
 

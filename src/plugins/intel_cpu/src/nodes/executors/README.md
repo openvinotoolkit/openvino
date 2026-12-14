@@ -258,9 +258,11 @@ In `execute()`: `m_executor->execute(m_memory);`
 
 ## CpuParallel multithreading
 
-`CpuParallel` (via `context->getCpuParallel()`, defined in
-[../../cpu_parallel.hpp](../../cpu_parallel.hpp)) parallelises the execution loop
-inside any executor — Reference, JIT, or oneDNN.
+New operations use `CpuParallel` (via `context->getCpuParallel()`, defined in
+[../../cpu_parallel.hpp](../../cpu_parallel.hpp)) for all their parallel
+sections, in Reference, JIT, and oneDNN executors alike. The plugin creates it
+from the compiled model's `tbbPartitioner` setting, and the `GraphContext` hands
+it to every node.
 
 | Method | Signature | Use Case |
 |--------|-----------|----------|
@@ -274,6 +276,15 @@ inside any executor — Reference, JIT, or oneDNN.
 | `parallel_sum2d` | `(D0, D1, init, func(i, j))` | 2D parallel reduction |
 | `parallel_sum3d` | `(D0, D1, D2, init, func(i, j, k))` | 3D parallel reduction |
 | `parallel_simple` | `(nthr, func(ithr, nthr))` | Manual thread partitioning |
+
+`get_num_threads()` returns how many threads a parallel section can use. It is
+`parallel_get_max_threads()` with the `STATIC` partitioner, and that value times
+`get_multiplier()` (default 32) with the `AUTO` partitioner.
+
+If you allocate one buffer per thread and index it with the thread index from
+`parallel_simple(nthr, func)`, allocate `nthr` entries. When you pass
+`get_num_threads()` as `nthr`, allocate `get_num_threads()` entries, not
+`parallel_get_max_threads()`: with the `AUTO` partitioner the first is larger.
 
 ```cpp
 void RefOpNameExecutor::execute(const MemoryArgs& memory) {
@@ -299,7 +310,7 @@ wraps it. For emitter internals (xbyak, register allocation, debugging) see the
 |-----|-------------|--------------|
 | AVX2 | 256-bit (8×f32) | `ymm` registers, FMA; the baseline most new JIT executors gate on |
 | AVX-512 (Core) | 512-bit (16×f32) | `zmm` registers, mask registers, wider SIMD |
-| AVX-512 BF16 | 512-bit | `avx512_core_bf16` — required for BF16 compute |
+| AVX-512 BF16 | 512-bit | `avx512_core_bf16` — native BF16 arithmetic |
 | AVX-512 VNNI | 512-bit | `vpdpbusd` for INT8 dot products |
 | AMX | Tile-based | `tdpbf16ps` / `tdpbssd` for matrix ops |
 

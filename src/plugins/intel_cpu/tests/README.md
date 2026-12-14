@@ -31,3 +31,25 @@ single_layer_tests/
         └── _some_new_backend
             └── convolution.cpp
 ```
+
+## Which tests run in CI
+
+The CPU functional test job runs with `--gtest_filter=*smoke*` unless the scope
+is `nightly` (`.github/workflows/job_cpu_functional_tests.yml`). A test suite
+whose full name does not contain `smoke` therefore runs only in the nightly
+scope. Name suites that should run on every pull request with the `smoke_`
+prefix.
+
+## Inference precision in functional tests
+
+`core_configuration()`
+([core_config.cpp](functional/shared_tests_instances/core_config.cpp)) is
+called from `SubgraphBaseTest::compile_model()`. It sets
+`ov::hint::inference_precision` to f32 unless the test sets the inference
+precision itself (or uses the accuracy execution mode). Unless the inference
+precision is `dynamic` or the accuracy mode is used, it also converts bf16 and
+f16 to f32 in the reference model. Giving a test model a bf16 or f16 element
+type therefore does not make the plugin infer in that precision. To test bf16 or
+f16 inference, set `ov::hint::inference_precision` in the test configuration, for
+example `cpu_bf16_plugin_config` in
+[cpu_test_utils.hpp](functional/utils/cpu_test_utils.hpp).
