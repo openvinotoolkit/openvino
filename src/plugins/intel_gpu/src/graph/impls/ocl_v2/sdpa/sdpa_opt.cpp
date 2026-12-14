@@ -382,11 +382,24 @@ public:
         const auto num_of_partitions = get_partitions_num(params_canonicalization, SDPAStage::SINGLE_TOKEN);
         const auto multi_token_rows = use_multi_token_stage(params_canonicalization);
         const size_t buf_elements_count = (num_of_partitions == 1 || multi_token_rows) ? 1 : params.output_layouts[0].count() / v_head_size * num_of_partitions;
-        const size_t tmp_out_elements_count = (num_of_partitions == 1 || multi_token_rows) ? 2 : params.output_layouts[0].count() * num_of_partitions;
+        size_t tmp_out_elements_count = (num_of_partitions == 1 || multi_token_rows) ? 2 : params.output_layouts[0].count() * num_of_partitions;
+        ov::element::Type tmp_out_type = params.output_layouts[0].data_type;
+#ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
+        // The key partitions of the sdpa_ocl single-token stage stay f32 up to its finalization stage (TMP_OUT_F32), which
+        // only exists for them. Enough bytes for them and for the opt single-token stage, which can share the buffer.
+        if (!multi_token_rows && has_stage(ocl_finalization)) {
+            const size_t ocl_partitions = SDPAOclGenerator::decode_partitions(params);
+            if (ocl_partitions > 1) {
+                const size_t opt_bytes = tmp_out_elements_count * tmp_out_type.size();
+                tmp_out_elements_count = std::max(params.output_layouts[0].count() * ocl_partitions, ceil_div(opt_bytes, sizeof(float)));
+                tmp_out_type = ov::element::f32;
+            }
+        }
+#endif
 
         internal_buffers.emplace_back(buf_elements_count, ov::element::f32);
         internal_buffers.emplace_back(buf_elements_count, ov::element::f32);
-        internal_buffers.emplace_back(tmp_out_elements_count, params.output_layouts[0].data_type);
+        internal_buffers.emplace_back(tmp_out_elements_count, tmp_out_type);
 
         return internal_buffers;
     }

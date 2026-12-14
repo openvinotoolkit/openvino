@@ -318,6 +318,10 @@ JitConstants SDPAOptGeneratorFinalization::get_jit_constants(const kernel_impl_p
     jit.make("SDPA_STAGE_1", 1);
     jit.make("TARGET_SEQ_LEN_BLOCK_SIZE", get_target_seq_len_block_size());
     jit.make("MAX_PARTITIONS_NUM", get_max_partitions_num());
+    // The sdpa_ocl key partitions arrive in f32 (SDPAOptImpl::get_internal_buffer_descs()).
+    if (m_ocl_decode_split) {
+        jit.make("TMP_OUT_F32", 1);
+    }
     return jit;
 }
 

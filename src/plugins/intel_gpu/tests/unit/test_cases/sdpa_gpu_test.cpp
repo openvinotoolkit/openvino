@@ -18,6 +18,7 @@
 #include <numeric>
 #include <optional>
 #include <random>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -3095,6 +3096,53 @@ static kv_quant_result<T> quantize_kv_per_channel_gqa_decomp(const std::vector<T
     return r;
 }
 
+// Where a one-query plain SDPA with 2-16 query heads per KV head runs the GQA decode stage of sdpa_ocl (GQA_DECODE): the
+// sdpa_ocl lane with a tuned decode tiling (xe_hpc and later; xe_hpg runs such a step elsewhere).
+static bool sdpa_gqa_decode_on_device(cldnn::engine& engine) {
+    return tests::expected_dpas_backend(engine) == tests::dpas_backend::ocl && engine.get_device_info().arch >= gpu_arch::xe_hpc;
+}
+
+struct sdpa_executed_kernels_t {
+    std::vector<std::string> entries;  // the entry points the last execution of the primitive ran
+    bool sdpa_ocl = false;             // one of them is an sdpa_ocl stage
+    bool gqa_decode = false;           // that stage is compiled with GQA_DECODE 1
+    bool finalization = false;         // an sdpa_opt finalization stage ran too
+
+    std::string to_string() const {
+        std::string s;
+        for (const auto& e : entries)
+            s += e + " ";
+        return s + (gqa_decode ? "[GQA_DECODE]" : "[no GQA_DECODE]");
+    }
+};
+
+// The stages the SDPA primitive ran in its last execution. Whether its sdpa_ocl stage is the GQA decode one is read from
+// the generated source of the stage with the executed entry point: the impl is generated again for the runtime params
+// (a static impl) and for the node's (a shape-agnostic one), since the network drops its sources once they are built.
+static sdpa_executed_kernels_t sdpa_executed_kernels(cldnn::network& net, const primitive_id& id) {
+    sdpa_executed_kernels_t r;
+    const auto inst = net.get_primitive(id);
+    OPENVINO_ASSERT(inst != nullptr && inst->get_impl() != nullptr, "no SDPA impl for ", id);
+    std::istringstream entries(inst->get_impl()->get_kernels_dump_info(*inst->get_impl_params()).get_entries());
+    for (std::string e; entries >> e;) {
+        r.entries.push_back(e);
+        r.finalization |= e.find("sdpa_opt__finalization") != std::string::npos;
+    }
+    const auto& node = inst->get_node();
+    const std::shared_ptr<const kernel_impl_params> node_params = node.get_kernel_impl_params();
+    for (const kernel_impl_params* params : {inst->get_impl_params(), node_params.get()}) {
+        auto impl = ov::intel_gpu::ocl::SDPAOpt(shape_types::any).create_impl(node, *params);
+        for (const auto& src : impl->get_kernels_source()) {
+            if (src && src->entry_point.find("sdpa_ocl") != std::string::npos &&
+                std::find(r.entries.begin(), r.entries.end(), src->entry_point) != r.entries.end()) {
+                r.sdpa_ocl = true;
+                r.gqa_decode = src->str.find("#define GQA_DECODE 1\n") != std::string::npos;
+            }
+        }
+    }
+    return r;
+}
+
 template <typename T>
 static void run_compressed_kv_sdpa_test(const sdpa_test_params& params,
                                         kv_quant_granularity granularity,
@@ -3140,6 +3188,9 @@ static void run_compressed_kv_sdpa_test(const sdpa_test_params& params,
     // near-uniform softmax hides K errors too (e.g. the neighbouring channel's K scale, swapped K nibbles).
     // A lower-right causal decode (LLM decode) sees every key, so its reference is the non-causal one.
     const bool causal = !(per_channel && seq_q == 1) && !causal_lower_right;
+    // The GQA decode cases (sdpa_gpu_compressed_kv_gqa_decode_test) must run the GQA decode stage, not the per-head one.
+    const bool expect_gqa_decode =
+        causal_lower_right && per_channel && seq_q == 1 && q_num_heads != kv_num_heads && q_num_heads / kv_num_heads <= 16 && sdpa_gqa_decode_on_device(engine);
     const float q_range = per_channel ? 8.0f : 1.0f;
     auto q_data = rg.generate_random_1d<T>(static_cast<size_t>(batch) * seq_q * q_num_heads * head_size, -q_range, q_range);
     auto k_orig = rg.generate_random_1d<T>(static_cast<size_t>(batch) * seq_kv * kv_num_heads * head_size, -1.0f, 1.0f);
@@ -3318,6 +3369,10 @@ static void run_compressed_kv_sdpa_test(const sdpa_test_params& params,
                 const auto inst = net->get_primitive(sdpa_id);
                 const auto entries = inst->get_impl()->get_kernels_dump_info(*inst->get_impl_params()).get_entries();
                 EXPECT_NE(entries.find(expected_kernel), std::string::npos) << "dispatched: " << entries;
+                if (expect_gqa_decode && expected_kernel == "sdpa_ocl_mixed") {
+                    const auto ran = sdpa_executed_kernels(*net, sdpa_id);
+                    EXPECT_TRUE(ran.gqa_decode) << ran.to_string();
+                }
             }
         }
         return out;
@@ -3533,6 +3588,255 @@ INSTANTIATE_TEST_SUITE_P(smoke_sdpa_gpu_compressed_kv_gqa_decode,
                                            // One KV head: key partitions on every GPU.
                                            sdpa_test_params{128, 8, 1, 1, 2048, 1, 8, false}),
                          sdpa_gpu_compressed_kv_gqa_decode_test::PrintToStringParamName);
+
+// GQA decode (GQA_DECODE) with exact expected outputs: 8 query heads of one KV head, head size 128, and a zero Q and K, so
+// the attention is uniform and every output is the mean of V over the keys. One KV head gives key partitions on every GPU
+// above 1024 f16 keys (512 with an int8 cache), combined by the sdpa_opt finalization stage. The partitions' outputs must
+// reach that stage unrounded: below, those of the first half are 1024.5 (1024 in f16) or 100000 (inf in f16).
+namespace {
+
+constexpr int sdpa_gqa_q_heads = 8;
+constexpr int sdpa_gqa_head_size = 128;
+
+// The forced sdpa_opt impl, whose sdpa_ocl stage serves a one-query step on the sdpa_ocl lane.
+ExecutionConfig sdpa_gqa_decode_config(cldnn::engine& engine) {
+    auto cfg = get_test_default_config(engine);
+    cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    cfg.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"sdpa", {format::type::bfyx, "sdpa_opt"}}}));
+    return cfg;
+}
+
+// A [1, 1, keys, head_size] K / V, the same value in every channel of a key.
+template <typename T, typename ValueOfKey>
+std::vector<T> sdpa_gqa_rows(int keys, ValueOfKey value_of_key, int head_size = sdpa_gqa_head_size) {
+    std::vector<T> rows(static_cast<size_t>(keys) * head_size);
+    for (int key = 0; key < keys; ++key) {
+        const auto first = rows.begin() + static_cast<std::ptrdiff_t>(key) * head_size;
+        std::fill(first, first + head_size, static_cast<T>(value_of_key(key)));
+    }
+    return rows;
+}
+
+// 1024 and 1025 alternating over the first half of the keys and -1024 over the second, so the mean is exactly 0.25 and so
+// is the f32 mean of any even run of keys from either half; the f16 partition outputs 1024 and -1024 would give 0.
+float sdpa_gqa_cancellation_v(int key, int keys) {
+    return key < keys / 2 ? (key % 2 == 0 ? 1024.0f : 1025.0f) : -1024.0f;
+}
+
+// Q [1, 8, 1, head_size] and a K [1, 1, keys, head_size] of zeros.
+void sdpa_gqa_zero_qk(cldnn::engine& engine, cldnn::network& net, int keys, data_types k_type, int head_size = sdpa_gqa_head_size) {
+    const layout q_layout({1, sdpa_gqa_q_heads, 1, head_size}, data_types::f16, format::bfyx);
+    const layout k_layout({1, 1, keys, head_size}, k_type, format::bfyx);
+    auto q = engine.allocate_memory(q_layout);
+    auto k = engine.allocate_memory(k_layout);
+    set_values(q, std::vector<ov::float16>(q_layout.count(), ov::float16(0.0f)));
+    if (k_type == data_types::i8) {
+        set_values(k, std::vector<int8_t>(k_layout.count(), 0));
+    } else {
+        set_values(k, std::vector<ov::float16>(k_layout.count(), ov::float16(0.0f)));
+    }
+    net.set_input_data("q", q);
+    net.set_input_data("k", k);
+}
+
+// Every output element (f16 [1, 8, 1, head_size]) equals expected[head].
+void sdpa_gqa_check_heads(const cldnn::memory::ptr& out, const std::vector<float>& expected, int head_size = sdpa_gqa_head_size) {
+    cldnn::mem_lock<ov::float16, mem_lock_type::read> data(out, get_test_stream());
+    ASSERT_EQ(data.size(), static_cast<size_t>(sdpa_gqa_q_heads * head_size));
+    for (int h = 0; h < sdpa_gqa_q_heads; ++h)
+        for (int c = 0; c < head_size; ++c)
+            ASSERT_EQ(static_cast<float>(data[h * head_size + c]), expected[h]) << "head " << h << " channel " << c;
+}
+
+}  // namespace
+
+// f16 K / V: 1024 keys run in one partition, 2048 in several plus the finalization stage. Head size 64 has 256-key tiles, so
+// as many partitions as the opt stages' buffer has (one per 256 keys) on Xe2.
+TEST(sdpa_gqa_decode_split, f16_partition_cancellation) {
+    auto& engine = get_test_engine();
+    if (!sdpa_gqa_decode_on_device(engine))
+        GTEST_SKIP() << "no GQA decode stage of sdpa_ocl on this device";
+    for (const auto& [head_size, keys] : {std::pair{128, 1024}, std::pair{128, 2048}, std::pair{64, 2048}}) {
+        SCOPED_TRACE("head size " + std::to_string(head_size) + ", keys " + std::to_string(keys));
+        const layout q_layout({1, sdpa_gqa_q_heads, 1, head_size}, data_types::f16, format::bfyx);
+        const layout kv_layout({1, 1, keys, head_size}, data_types::f16, format::bfyx);
+        topology topo;
+        topo.add(input_layout("q", q_layout));
+        topo.add(input_layout("k", kv_layout));
+        topo.add(input_layout("v", kv_layout));
+        topo.add(scaled_dot_product_attention("sdpa",
+                                              {input_info("q"), input_info("k"), input_info("v")},
+                                              false,
+                                              -1,
+                                              {0, 1, 2, 3},
+                                              {0, 1, 2, 3},
+                                              {0, 1, 2, 3},
+                                              {0, 1, 2, 3},
+                                              {},
+                                              false));
+        auto net = get_network(engine, topo, sdpa_gqa_decode_config(engine), get_test_stream_ptr(), false);
+        sdpa_gqa_zero_qk(engine, *net, keys, data_types::f16, head_size);
+        auto v = engine.allocate_memory(kv_layout);
+        set_values(v,
+                   sdpa_gqa_rows<ov::float16>(
+                       keys,
+                       [keys = keys](int key) {
+                           return sdpa_gqa_cancellation_v(key, keys);
+                       },
+                       head_size));
+        net->set_input_data("v", v);
+        auto out = net->execute().at("sdpa").get_memory();
+        sdpa_gqa_check_heads(out, std::vector<float>(sdpa_gqa_q_heads, 0.25f), head_size);
+        const auto ran = sdpa_executed_kernels(*net, "sdpa");
+        ASSERT_TRUE(ran.gqa_decode) << ran.to_string();
+        ASSERT_EQ(ran.finalization, keys > 1024) << ran.to_string();
+    }
+}
+
+// Symmetric per-channel i8 K / V (the GQA decomposition's cache) with an f16 V scale of 1000: V is +100 over the first half
+// of the keys and -100 over the second, so the partition outputs are +-100000 and the output is exactly 0, not NaN. 512 keys
+// run in one partition, 2048 in several.
+TEST(sdpa_gqa_decode_split, i8_per_channel_partition_overflow) {
+    auto& engine = get_test_engine();
+    if (!sdpa_gqa_decode_on_device(engine))
+        GTEST_SKIP() << "no GQA decode stage of sdpa_ocl on this device";
+    for (const int keys : {512, 2048}) {
+        SCOPED_TRACE("keys " + std::to_string(keys));
+        const layout q_layout({1, sdpa_gqa_q_heads, 1, sdpa_gqa_head_size}, data_types::f16, format::bfyx);
+        const layout kv_layout({1, 1, keys, sdpa_gqa_head_size}, data_types::i8, format::bfyx);
+        const layout scale_layout({1, 1, 1, sdpa_gqa_head_size}, data_types::f16, format::bfyx);
+        scaled_dot_product_attention::QuantizationAttributes qa;
+        qa.quantization_type = ov::op::internal::DynamicQuantize::QuantizationType::Symmetric;
+        qa.quantization_dt = ov::element::i8;
+        qa.scale_dt = ov::element::f16;
+        qa.group_sizes = {1, 1, UINT64_MAX, 1};
+        qa.scales_zp_output_order = {0, 1, 2, 3};
+        qa.output_storage_type = ov::op::internal::DynamicQuantize::OutputStorageType::Planar;
+        topology topo;
+        topo.add(input_layout("q", q_layout));
+        topo.add(input_layout("k", kv_layout));
+        topo.add(input_layout("v", kv_layout));
+        topo.add(input_layout("k_scale", scale_layout));
+        topo.add(input_layout("v_scale", scale_layout));
+        topo.add(scaled_dot_product_attention("sdpa",
+                                              {input_info("q"), input_info("k"), input_info("v"), input_info("k_scale"), input_info("v_scale")},
+                                              false,
+                                              -1,
+                                              {0, 1, 2, 3},
+                                              {0, 1, 2, 3},
+                                              {0, 1, 2, 3},
+                                              {0, 1, 2, 3},
+                                              qa,
+                                              true));
+        auto cfg = sdpa_gqa_decode_config(engine);
+        cfg.set_property(ov::hint::kv_cache_precision(ov::element::i8));
+        auto net = get_network(engine, topo, cfg, get_test_stream_ptr(), false);
+        sdpa_gqa_zero_qk(engine, *net, keys, data_types::i8);
+        auto v = engine.allocate_memory(kv_layout);
+        auto k_scale = engine.allocate_memory(scale_layout);
+        auto v_scale = engine.allocate_memory(scale_layout);
+        set_values(v, sdpa_gqa_rows<int8_t>(keys, [keys](int key) {
+                       return key < keys / 2 ? 100 : -100;
+                   }));
+        set_values(k_scale, std::vector<ov::float16>(scale_layout.count(), ov::float16(1.0f)));
+        set_values(v_scale, std::vector<ov::float16>(scale_layout.count(), ov::float16(1000.0f)));
+        net->set_input_data("v", v);
+        net->set_input_data("k_scale", k_scale);
+        net->set_input_data("v_scale", v_scale);
+        auto out = net->execute().at("sdpa").get_memory();
+        sdpa_gqa_check_heads(out, std::vector<float>(sdpa_gqa_q_heads, 0.0f));
+        const auto ran = sdpa_executed_kernels(*net, "sdpa");
+        ASSERT_TRUE(ran.gqa_decode) << ran.to_string();
+        ASSERT_EQ(ran.finalization, keys > 512) << ran.to_string();
+    }
+}
+
+// One network with a dynamic key count: 512 keys without partitions, 2048 with them, 512 again; the GQA decode stage on each
+// step and the finalization stage only with partitions, so its buffers are sized and dropped per step.
+TEST(sdpa_gqa_decode_split, dynamic_partition_count_switch) {
+    auto& engine = get_test_engine();
+    if (!sdpa_gqa_decode_on_device(engine))
+        GTEST_SKIP() << "no GQA decode stage of sdpa_ocl on this device";
+    const layout q_layout({1, sdpa_gqa_q_heads, 1, sdpa_gqa_head_size}, data_types::f16, format::bfyx);
+    const layout kv_dynamic_layout(ov::PartialShape{1, 1, -1, sdpa_gqa_head_size}, data_types::f16, format::bfyx);
+    topology topo;
+    topo.add(input_layout("q", q_layout));
+    topo.add(input_layout("k", kv_dynamic_layout));
+    topo.add(input_layout("v", kv_dynamic_layout));
+    topo.add(scaled_dot_product_attention("sdpa",
+                                          {input_info("q"), input_info("k"), input_info("v")},
+                                          false,
+                                          -1,
+                                          {0, 1, 2, 3},
+                                          {0, 1, 2, 3},
+                                          {0, 1, 2, 3},
+                                          {0, 1, 2, 3},
+                                          {},
+                                          false));
+    auto net = get_network(engine, topo, sdpa_gqa_decode_config(engine), get_test_stream_ptr(), false);
+    for (const int keys : {512, 2048, 512}) {
+        SCOPED_TRACE("keys " + std::to_string(keys));
+        const layout kv_layout({1, 1, keys, sdpa_gqa_head_size}, data_types::f16, format::bfyx);
+        sdpa_gqa_zero_qk(engine, *net, keys, data_types::f16);
+        auto v = engine.allocate_memory(kv_layout);
+        set_values(v, sdpa_gqa_rows<ov::float16>(keys, [keys](int key) {
+                       return sdpa_gqa_cancellation_v(key, keys);
+                   }));
+        net->set_input_data("v", v);
+        auto out = net->execute().at("sdpa").get_memory();
+        sdpa_gqa_check_heads(out, std::vector<float>(sdpa_gqa_q_heads, 0.25f));
+        const auto ran = sdpa_executed_kernels(*net, "sdpa");
+        ASSERT_TRUE(ran.gqa_decode) << ran.to_string();
+        ASSERT_EQ(ran.finalization, keys > 1024) << ran.to_string();
+    }
+}
+
+// A noncausal mask that differs per query head keeps the per-head decode stage: the GQA decode stage would read the first
+// head's mask row for the whole KV group. Heads 0-3 see the first half of the keys (V = 1), heads 4-7 the second (V = -1).
+TEST(sdpa_gqa_decode_split, noncausal_per_head_mask_keeps_per_head_stage) {
+    auto& engine = get_test_engine();
+    if (!sdpa_gqa_decode_on_device(engine))
+        GTEST_SKIP() << "no GQA decode stage of sdpa_ocl on this device";
+    constexpr int keys = 2048;
+    const layout q_layout({1, sdpa_gqa_q_heads, 1, sdpa_gqa_head_size}, data_types::f16, format::bfyx);
+    const layout kv_layout({1, 1, keys, sdpa_gqa_head_size}, data_types::f16, format::bfyx);
+    const layout mask_layout({1, sdpa_gqa_q_heads, 1, keys}, data_types::f16, format::bfyx);
+    topology topo;
+    topo.add(input_layout("q", q_layout));
+    topo.add(input_layout("k", kv_layout));
+    topo.add(input_layout("v", kv_layout));
+    topo.add(input_layout("mask", mask_layout));
+    topo.add(scaled_dot_product_attention("sdpa",
+                                          {input_info("q"), input_info("k"), input_info("v"), input_info("mask")},
+                                          false,
+                                          -1,
+                                          {0, 1, 2, 3},
+                                          {0, 1, 2, 3},
+                                          {0, 1, 2, 3},
+                                          {0, 1, 2, 3},
+                                          {},
+                                          false));
+    auto net = get_network(engine, topo, sdpa_gqa_decode_config(engine), get_test_stream_ptr(), false);
+    sdpa_gqa_zero_qk(engine, *net, keys, data_types::f16);
+    auto v = engine.allocate_memory(kv_layout);
+    auto mask = engine.allocate_memory(mask_layout);
+    set_values(v, sdpa_gqa_rows<ov::float16>(keys, [](int key) {
+                   return key < keys / 2 ? 1.0f : -1.0f;
+               }));
+    std::vector<ov::float16> mask_data(mask_layout.count());
+    for (int h = 0; h < sdpa_gqa_q_heads; ++h)
+        for (int key = 0; key < keys; ++key)
+            mask_data[static_cast<size_t>(h) * keys + key] = ov::float16((h < sdpa_gqa_q_heads / 2) == (key < keys / 2) ? 0.0f : -1000.0f);
+    set_values(mask, mask_data);
+    net->set_input_data("v", v);
+    net->set_input_data("mask", mask);
+    auto out = net->execute().at("sdpa").get_memory();
+    sdpa_gqa_check_heads(out, {1.0f, 1.0f, 1.0f, 1.0f, -1.0f, -1.0f, -1.0f, -1.0f});
+    const auto ran = sdpa_executed_kernels(*net, "sdpa");
+    ASSERT_TRUE(ran.sdpa_ocl) << ran.to_string();
+    ASSERT_FALSE(ran.gqa_decode) << ran.to_string();
+    ASSERT_FALSE(ran.finalization) << ran.to_string();
+}
 
 INSTANTIATE_TEST_SUITE_P(smoke_sdpa_gpu_gqa_decomp,
                          sdpa_gpu_gqa_decomp_test,

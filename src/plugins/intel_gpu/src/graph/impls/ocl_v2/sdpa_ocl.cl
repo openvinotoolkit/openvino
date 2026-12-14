@@ -102,11 +102,12 @@ KERNEL(sdpa_ocl)(OPTIONAL_SHAPE_INFO_ARG
       #endif
     #endif
     #if GQA_DECODE
-        // Key partitions of part_keys keys over dim 0, combined by the sdpa_opt finalization stage.
+        // Key partitions of part_keys keys over dim 0, combined by the sdpa_opt finalization stage. Their outputs stay f32
+        // until then: rounded to the output type they would lose what the partitions cancel, or overflow it.
         , const int part_keys
         , global float *exp_sums
         , global float *max_logits
-        , global OUTPUT_TYPE *tmp_out
+        , global float *tmp_out
     #endif
         )
 {
@@ -1434,18 +1435,28 @@ KERNEL(sdpa_ocl)(OPTIONAL_SHAPE_INFO_ARG
         // natural-log units [B, H, 1, P].
         const int parts = get_num_groups(0);
         const size_t head0 = b1 * get_num_groups(1) * KV_GROUP_SIZE + b0;
+#if USE_2D_BLOCK_IO_A
+        // This partition's rows: the heads of the group, a head's partitions apart.
+        global float *T = tmp_out + (head0 * parts + kv_part) * V_HEAD_SIZE;
+        const int TD_w = dv * (int)sizeof(float), TD_h = rows, TD_p = parts * V_HEAD_SIZE * (int)sizeof(float);
+#endif
         #pragma unroll
         for (int r = 0; r < sv_score_blocks; ++r) {
             #pragma unroll
             for (int cd = 0; cd < sv_value_blocks; ++cd) {
-                const DT_OUT8_T out = ACC_TO_OUT8(A_tile[r][cd]);
+                float8 out = A_tile[r][cd];
                 const int col = sg_j0_sv + cd * SUBGROUP_SIZE + lane;
                 const int row = sg_i0_sv + r * 8;
+#if USE_2D_BLOCK_IO_A
+                intel_sub_group_2d_block_write_32b_8r16x1c((global void *)T, TD_w, TD_h, TD_p, (int2)(sg_j0_sv + cd * SUBGROUP_SIZE, row),
+                                                           (private uint *)&out);
+#else
                 #pragma unroll
                 for (int rr = 0; rr < 8; ++rr) {
                     if (row + rr < rows && col < dv)
                         tmp_out[((head0 + row + rr) * parts + kv_part) * V_HEAD_SIZE + col] = out[rr];
                 }
+#endif
             }
         }
         if (sg_ij == 0) {
