@@ -62,6 +62,12 @@ std::vector<int32_t> integers(const GgufMetadata& m, const std::string& key) {
     }
     return result;
 }
+bool is_array(const GgufMetadata& m, const std::string& key) {
+    const auto& value = detail::MetadataAccess::get(m).map.at(key);
+    if (const auto* tensor = std::get_if<ov::Tensor>(&value))
+        return !tensor->get_shape().empty();
+    return std::holds_alternative<std::vector<int32_t>>(value);
+}
 }  // namespace
 
 DecoderParameters read_decoder_parameters(const GgufMetadata& m, DecoderParameters p) {
@@ -71,6 +77,18 @@ DecoderParameters read_decoder_parameters(const GgufMetadata& m, DecoderParamete
     const auto key = [&](const std::string& suffix) {
         return p.architecture + "." + suffix;
     };
+    if (p.architecture == "dflash") {
+        for (const auto& [name, value] : detail::MetadataAccess::get(m).map)
+            OPENVINO_ASSERT(name.rfind("lilicorr.", 0) != 0 && name.rfind("dflash.markov", 0) != 0,
+                            "[GGUF] unsupported DFlash auxiliary metadata '",
+                            name,
+                            "'; only the base DFlash architecture is supported");
+        for (const auto* suffix : {"conv_kernel_size", "conv_group_size", "selector_rank", "selector_top_k"})
+            OPENVINO_ASSERT(integer(m, key(suffix), 0) == 0,
+                            "[GGUF] unsupported DFlash auxiliary metadata '",
+                            key(suffix),
+                            "'; only the base DFlash architecture is supported");
+    }
     auto& d = p.dimensions;
     d.layers = integer(m, key("block_count"), d.layers, d.layers == 0);
     d.embedding = integer(m, key("embedding_length"), d.embedding, d.embedding == 0);
@@ -96,7 +114,7 @@ DecoderParameters read_decoder_parameters(const GgufMetadata& m, DecoderParamete
                     "[GGUF] decoder dimensions and attention.head_count must be positive");
     d.head_size = integer(m, key("attention.key_length"), d.head_size > 0 ? d.head_size : d.embedding / d.query_heads);
     const auto kv_key = key("attention.head_count_kv");
-    if (m.has(kv_key) && !m.get_int(kv_key)) {
+    if (m.has(kv_key) && (is_array(m, kv_key) || !m.get_int(kv_key))) {
         const auto heads = integers(m, kv_key);
         d.kv_heads_per_layer.clear();
         for (const auto count : heads) {
@@ -116,6 +134,9 @@ DecoderParameters read_decoder_parameters(const GgufMetadata& m, DecoderParamete
     p.pooling_type =
         pooling && *pooling == std::numeric_limits<uint32_t>::max() ? -1 : integer(m, pooling_key, p.pooling_type);
     p.causal_attention = flag(m, key("attention.causal"), p.causal_attention);
+    p.classifier_outputs = integer(m, key("embedding_length_out"), p.classifier_outputs);
+    if (const auto labels_key = key("classifier.output_labels"); m.has(labels_key))
+        p.classifier_labels = m.get_str_array(labels_key);
     auto& a = p.attention;
     a.rope.freq_base = real(m, key("rope.freq_base"), a.rope.freq_base > 0 ? a.rope.freq_base : 10000.0f);
     const auto factor_key = key("rope.scaling.factor");
@@ -170,7 +191,7 @@ DecoderParameters read_decoder_parameters(const GgufMetadata& m, DecoderParamete
         const auto& stored_pattern = detail::MetadataAccess::get(m).map.at(pattern);
         const auto* tensor = std::get_if<ov::Tensor>(&stored_pattern);
         const bool boolean_pattern = tensor && tensor->get_element_type() == ov::element::boolean;
-        if (!boolean_pattern && m.get_int(pattern)) {
+        if (!boolean_pattern && !is_array(m, pattern) && m.get_int(pattern)) {
             a.sliding_period = integer(m, pattern, a.sliding_period);
             a.sliding_layers.clear();
         } else {
@@ -180,8 +201,23 @@ DecoderParameters read_decoder_parameters(const GgufMetadata& m, DecoderParamete
         a.sliding_window = true;
     }
     a.sliding_window = a.sliding_window || a.window_size > 0 || !a.sliding_layers.empty();
+    const auto rope_pattern = key("attention.rope_pattern");
+    if (m.has(rope_pattern)) {
+        const auto* tensor = std::get_if<ov::Tensor>(&detail::MetadataAccess::get(m).map.at(rope_pattern));
+        if (tensor && tensor->get_shape().size() == 1)
+            a.rope_layers = integers(m, rope_pattern);
+        else
+            a.rope_layers.assign(static_cast<size_t>(d.layers), flag(m, rope_pattern, true) ? 1 : 0);
+    }
     d.per_layer_embedding = integer(m, key("embedding_length_per_layer_input"), d.per_layer_embedding);
     d.shared_kv_layers = integer(m, key("attention.shared_kv_layers"), d.shared_kv_layers);
+    p.deepstack_layers = integer(m, key("n_deepstack_layers"), p.deepstack_layers);
+    p.draft.norm_before_fc = flag(m, key("norm_before_fc"), p.draft.norm_before_fc);
+    p.draft.norm_before_residual = flag(m, key("norm_before_residual"), p.draft.norm_before_residual);
+    if (m.has(key("target_layers")))
+        p.draft.target_layers = integers(m, key("target_layers"));
+    if (p.architecture == "eagle3" || p.architecture == "dflash")
+        p.draft.mask_token_id = integer(m, "tokenizer.ggml.mask_token_id", p.draft.mask_token_id);
     auto& e = p.experts;
     e.count = integer(m, key("expert_count"), e.count);
     e.used = integer(m, key("expert_used_count"), e.used);
@@ -205,6 +241,7 @@ DecoderParameters read_decoder_parameters(const GgufMetadata& m, DecoderParamete
     scales.logits = real(m, key("logit_scale"), scales.logits);
     scales.attention = real(m, key("attention.scale"), scales.attention);
     scales.attention_temperature = real(m, key("attention.temperature_scale"), scales.attention_temperature);
+    scales.attention_value = real(m, key("attention.value_scale"), scales.attention_value);
     scales.attention_soft_cap = real(m, key("attn_logit_softcapping"), scales.attention_soft_cap);
     scales.logits_soft_cap = real(m, key("final_logit_softcapping"), scales.logits_soft_cap);
     auto& hybrid = p.hybrid;
@@ -217,7 +254,8 @@ DecoderParameters read_decoder_parameters(const GgufMetadata& m, DecoderParamete
     hybrid.nextn_layers = integer(m, key("nextn_predict_layers"), hybrid.nextn_layers);
     const auto recurrent_key = key("attention.recurrent_layers");
     if (m.has(recurrent_key)) {
-        if (const auto value = m.get_int(recurrent_key)) {
+        const auto value = m.get_int(recurrent_key);
+        if (value && !is_array(m, recurrent_key)) {
             OPENVINO_ASSERT(*value == 0 || *value == 1, "[GGUF] invalid recurrent layer flag");
             hybrid.recurrent_layers.assign(d.layers, static_cast<int32_t>(*value));
         } else {

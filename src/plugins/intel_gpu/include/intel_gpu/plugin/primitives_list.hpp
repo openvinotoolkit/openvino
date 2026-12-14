@@ -293,6 +293,7 @@ REGISTER_FACTORY(v16, SegmentMax);
 REGISTER_FACTORY(v17, ErfInv);
 REGISTER_FACTORY(v17, GroupedMatMul);
 REGISTER_FACTORY(v17, Histc);
+REGISTER_FACTORY(v17, SparseAttention);
 
 // --------------------------- Supported internal ops --------------------------- //
 REGISTER_FACTORY(internal, NonMaxSuppressionIEInternal);
@@ -338,3 +339,9 @@ REGISTER_FACTORY(internal, Swoosh);
 #ifdef ENABLE_MLIR_FOR_GPU
 REGISTER_FACTORY(internal, MLIR);
 #endif
+REGISTER_FACTORY(internal, GatedResidual);
+REGISTER_FACTORY(internal, PagedQSAIndexer);
+REGISTER_FACTORY(internal, QSAIndexer);
+REGISTER_FACTORY(internal, QSAIndexerInPlace);
+REGISTER_FACTORY(internal, PagedSparseAttention);
+REGISTER_FACTORY(internal, SparseSDPA);
