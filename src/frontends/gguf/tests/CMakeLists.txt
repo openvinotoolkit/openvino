@@ -169,6 +169,7 @@ ov_add_test_target(
     LABELS
         OV UNIT GGUF_FE
 )
+    ov_mark_target_as_cc(${TARGET_NAME})
 
 # Install the reference data next to the test binary (found via getExecutableDirectory()):
 # *.npy op/dequant references, plus the per-architecture fixture manifest.

@@ -13,6 +13,7 @@
 #include <utility>
 #include <vector>
 
+#include "openvino/cc/pass/itt.hpp"
 #include "openvino/core/attribute_visitor.hpp"
 #include "openvino/core/except.hpp"
 #include "openvino/core/graph_util.hpp"
@@ -1137,6 +1138,7 @@ std::shared_ptr<ov::Node> ov::op::internal::GGUFFileWeight::materialize() const 
 }
 
 bool ov::pass::ConvertGGUFFileWeights::run_on_model(const std::shared_ptr<Model>& model) {
+    RUN_ON_MODEL_SCOPE(ConvertGGUFFileWeights);
     bool changed = false;
     for (const auto& node : model->get_ordered_ops()) {
         changed |= op::util::process_subgraph(*this, node);

@@ -12,6 +12,7 @@
 #include <optional>
 
 #include "helper_ops/gguf_constant.hpp"
+#include "openvino/cc/pass/itt.hpp"
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/model.hpp"
 #include "openvino/core/rt_info.hpp"
@@ -472,6 +473,7 @@ bool prepare_weights(const std::shared_ptr<ov::Model>& model,
 }  // namespace
 
 bool PreserveGGUFFileWeights::run_on_model(const std::shared_ptr<ov::Model>& model) {
+    RUN_ON_MODEL_SCOPE(PreserveGGUFFileWeights);
     return prepare_weights(model, *this, true);
 }
 

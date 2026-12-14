@@ -6,6 +6,7 @@
 
 #include <fstream>
 #include <numeric>
+#include <unordered_set>
 
 #include "blob_format_importers.hpp"
 #include "compiled_model.hpp"
@@ -698,15 +699,27 @@ ov::SupportedOpsMap Plugin::query_model(const std::shared_ptr<const ov::Model>& 
     auto localConfig =
         _propertiesManager->getMergedConfigAndUnknownProperties(localProperties, ConfigMergeMode::Query).first;
 
-    ov::SupportedOpsMap supportedOpsMap;
+    ov::SupportedOpsMap queriedOps;
+    std::unordered_set<std::string> supportedOps;
     try {
-        supportedOpsMap = compiler->query(prepare_weights(model->clone()), localConfig);
+        supportedOps = ov::get_supported_nodes(
+            model,
+            [&](std::shared_ptr<ov::Model>& transformedModel) {
+                queriedOps = compiler->query(prepare_weights(transformedModel), localConfig);
+            },
+            [&](const std::shared_ptr<ov::Node>& node) {
+                return queriedOps.count(node->get_friendly_name()) != 0;
+            });
     } catch (const std::runtime_error& e) {
         OPENVINO_THROW(e.what());
     } catch (...) {
         OPENVINO_THROW("NPU query_model got unexpected error from compiler");
     }
 
+    ov::SupportedOpsMap supportedOpsMap;
+    for (const auto& name : supportedOps) {
+        supportedOpsMap.emplace(name, "NPU");
+    }
     return supportedOpsMap;
 }
 

@@ -23,6 +23,7 @@
 #include <sstream>
 #include <string>
 #include <tuple>
+#include <unordered_set>
 #include <vector>
 
 #include "gtest/gtest.h"
@@ -37,6 +38,7 @@
 #include "openvino/pass/serialize.hpp"
 #include "openvino/runtime/compilation_context.hpp"
 #include "openvino/runtime/core.hpp"
+#include "openvino/runtime/iplugin.hpp"
 #include "quant/gguf.hpp"
 #include "quant/weights.hpp"
 
@@ -162,6 +164,34 @@ TEST(GGUFDequant, FileWeightMaterializesSharedWeightOnClone) {
     EXPECT_EQ(bytes->get_rt_info().count(DecodedGGUFConstant::get_type_info_static()), 0);
     EXPECT_EQ(bytes->get_rt_info().count("test_provenance"), 0);
     EXPECT_EQ(eval_as_f32(converted), std::vector<float>(32, 1.5f));
+}
+
+TEST(GGUFDequant, FileWeightQueryMapsMaterializedNodesToOriginalNames) {
+    std::vector<uint8_t> payload(34, 0);
+    const auto scale = ov::float16(0.5f).to_bits();
+    std::memcpy(payload.data(), &scale, sizeof(scale));
+    auto bytes = ov::op::v0::Constant::create(ov::element::u8, {payload.size()}, payload);
+    bytes->set_friendly_name("packed");
+    auto weight = std::make_shared<ov::op::internal::GGUFFileWeight>(bytes,
+                                                                     ov::Shape{1, 32},
+                                                                     GGUF_TYPE_Q8_0,
+                                                                     "weight");
+    weight->set_friendly_name("native_weight");
+    auto result = std::make_shared<ov::op::v0::Result>(weight);
+    result->set_friendly_name("result");
+    auto model = std::make_shared<ov::Model>(ov::ResultVector{result}, ov::ParameterVector{});
+
+    const auto supported = ov::get_supported_nodes(
+        model,
+        [](std::shared_ptr<ov::Model>& transformed) {
+            ov::pass::ConvertGGUFFileWeights().run_on_model(transformed);
+        },
+        [](const std::shared_ptr<ov::Node>&) {
+            return true;
+        });
+
+    const std::unordered_set<std::string> original_names{"packed", "native_weight", "result"};
+    EXPECT_EQ(supported, original_names);
 }
 
 TEST(GGUFDequant, FileWeightZeroPointPolicySurvivesCloneAndIRAndChangesCacheHash) {
