@@ -5,6 +5,7 @@
 #include "ze_device.hpp"
 #include "ze_common.hpp"
 #include "ze_ocl_interop.hpp"
+#include "device_arch.hpp"
 #include "level_zero/zex_common.h"
 
 #include "level_zero/ze_intel_gpu.h"
@@ -90,7 +91,7 @@ bool supports_extension(const std::vector<ze_driver_extension_properties_t>& ext
 }
 
 device_info init_device_info(ze_driver_handle_t driver, ze_device_handle_t device) {
-    device_info info;
+    device_info info = {};
 
     uint32_t num_ext = 0;
     OV_ZE_EXPECT(ze::zeDriverGetExtensionProperties(driver, &num_ext, nullptr));
@@ -329,7 +330,8 @@ device_info init_device_info(ze_driver_handle_t driver, ze_device_handle_t devic
         info.supports_immad = false;
     }
 #else  // ENABLE_ONEDNN_FOR_GPU
-    info.arch = gpu_arch::unknown;
+    info.arch = arch_from_gfx_ver(info.vendor_id, info.gfx_ver);
+    OPENVINO_ASSERT(info.arch != gpu_arch::xe_hpc, "[GPU] XeHPC is not supported");
 #endif  // ENABLE_ONEDNN_FOR_GPU
     info.supports_bf16 = info.supports_immad;
 

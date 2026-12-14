@@ -12,6 +12,7 @@
 #endif  // ENABLE_ONEDNN_FOR_GPU
 
 #include "sycl_device.hpp"
+#include "device_arch.hpp"
 #include "sycl_common.hpp"
 #include "driver_dev_id.hpp"
 #include "intel_gpu/runtime/debug_configuration.hpp"
@@ -297,8 +298,13 @@ device_info init_device_info(const ::sycl::device& device, const ::sycl::context
 
         const uint32_t ip_version = query_device_ip_version(device);
         if (ip_version != 0) {
+            const auto parsed_ver = parse_version(ip_version);
+#if !defined(ENABLE_ONEDNN_FOR_GPU) || !defined(OV_GPU_VENDOR_INTEL)
+            info.arch = arch_from_gfx_ver(info.vendor_id, parsed_ver);
+            OPENVINO_ASSERT(info.arch != gpu_arch::xe_hpc, "[GPU] XeHPC is not supported");
+#endif
             // Same check as the OCL runtime (gfx_ver >= 12.70); discrete GPUs are already set above
-            info.has_separate_cache = info.has_separate_cache || parse_version(ip_version) >= gfx_version{12, 70, 0};
+            info.has_separate_cache = info.has_separate_cache || parsed_ver >= gfx_version{12, 70, 0};
         } else {
             // Fallback when the architecture query is unavailable or returns 0:
             // xe_hp/xe_hpc are discrete-only, so for iGPUs arch >= xe_hpg means MTL/ARL or newer
