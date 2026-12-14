@@ -14,6 +14,7 @@
 #include "nodes/executors/executor.hpp"
 #include "nodes/executors/memory_arguments.hpp"
 #include "onednn/iml_type_mapper.h"
+#include "openvino/core/type/element_type.hpp"
 
 namespace ov::intel_cpu::aarch64 {
 
@@ -33,6 +34,18 @@ public:
                                     const std::vector<size_t>& dilations,
                                     const std::vector<ptrdiff_t>& padsBegin,
                                     const std::vector<ptrdiff_t>& padsEnd);
+    static bool supportsZeroPointFusion(ov::element::Type activationPrecision,
+                                        ov::element::Type subtractOutPrecision,
+                                        ov::element::Type weightsPrecision,
+                                        bool constantWeights,
+                                        ov::element::Type dstPrecision,
+                                        const VectorDims& src,
+                                        const VectorDims& weights,
+                                        const VectorDims& dst,
+                                        const std::vector<size_t>& strides,
+                                        const std::vector<size_t>& dilations,
+                                        const std::vector<ptrdiff_t>& padsBegin,
+                                        const std::vector<ptrdiff_t>& padsEnd);
 
     bool update(const MemoryArgs& /*memory*/) override {
         return true;

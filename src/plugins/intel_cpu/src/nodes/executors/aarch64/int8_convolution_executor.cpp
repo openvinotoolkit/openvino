@@ -10,7 +10,6 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
-#include <mutex>
 #include <numeric>
 #include <vector>
 
@@ -38,6 +37,7 @@ namespace {
 constexpr auto oc16Channels = U8Oc16DotKernel::outputChannels;
 constexpr auto ic3Channels = U8Oc16DotKernel::inputChannels;
 constexpr auto mr4 = U8Oc16DotKernel::mr;
+constexpr size_t oc1MaxChannels = 128;
 
 bool hasNonNegativePads(const std::vector<ptrdiff_t>& padsBegin, const std::vector<ptrdiff_t>& padsEnd) {
     const auto nonNegative = [](ptrdiff_t pad) {
@@ -81,6 +81,19 @@ bool isSupportedArmInputZeroPoint(const ConvAttrs& attrs, bool allowPerTensor) {
            attrs.inputZeroPoint <= 255;
 }
 
+bool hasSupportedF32Bias(const ConvConfig& config, size_t outChannels) {
+    if (!config.attrs.withBias) {
+        return true;
+    }
+    const auto biasIt = config.descs.find(ARG_BIAS);
+    if (biasIt == config.descs.end() || biasIt->second->empty()) {
+        return false;
+    }
+    const auto& bias = *biasIt->second;
+    return bias.getPrecision() == ov::element::f32 && bias.getShape().isStatic() &&
+           bias.getShape().getStaticDims() == VectorDims{outChannels};
+}
+
 U8Oc16DotKernel::InputLayout resolveU8Oc16InputLayout(const MemoryArgs& memory) {
     const auto& srcDesc = memory.at(ARG_SRC)->getDescPtr();
     return srcDesc->hasLayoutType(LayoutType::ncsp) ? U8Oc16DotKernel::InputLayout::Ncsp
@@ -103,16 +116,8 @@ bool supportsU8Oc16(const ConvConfig& config) {
     if (!attrs.dqScales.empty() && attrs.dqScales.size() != 1 && attrs.dqScales.size() != outChannels) {
         return false;
     }
-    if (attrs.withBias) {
-        const auto biasIt = config.descs.find(ARG_BIAS);
-        if (biasIt == config.descs.end() || biasIt->second->empty()) {
-            return false;
-        }
-        const auto& bias = *biasIt->second;
-        if (bias.getPrecision() != ov::element::f32 || !bias.getShape().isStatic() ||
-            bias.getShape().getStaticDims() != VectorDims{outChannels}) {
-            return false;
-        }
+    if (!hasSupportedF32Bias(config, outChannels)) {
+        return false;
     }
 
     return Int8ConvolutionExecutor::supportsU8Oc16Geometry(src.getShape().getStaticDims(),
@@ -321,13 +326,10 @@ bool supportsOc1(const ConvConfig& config) {
     const auto& weights = *config.descs.at(ARG_WEI);
     const auto& dst = *config.descs.at(ARG_DST);
     const bool signedInput = src.getPrecision() == ov::element::i8 && isSupportedArmInputZeroPoint(attrs, false);
-    const bool unsignedInput = src.getPrecision() == ov::element::u8 &&
-                               attrs.inputZeroPointsType == ZeroPointsType::PerTensor &&
-                               isSupportedArmInputZeroPoint(attrs, true);
+    const bool unsignedInput = src.getPrecision() == ov::element::u8 && isSupportedArmInputZeroPoint(attrs, true);
     return (signedInput || unsignedInput) && isDense3x3UnitStrideDilation(attrs) && attrs.postOps.empty() &&
            attrs.dqScales.size() <= 1 && weights.getPrecision() == ov::element::i8 &&
-           dst.getPrecision() == ov::element::f32 &&
-           (!attrs.withBias || config.descs.at(ARG_BIAS)->getPrecision() == ov::element::f32) &&
+           dst.getPrecision() == ov::element::f32 && hasSupportedF32Bias(config, 1) &&
            hasStatic4DConvShapes(src, weights, dst) &&
            Int8ConvolutionExecutor::supportsOc1Geometry(src.getShape().getStaticDims(),
                                                         weights.getShape().getStaticDims(),
@@ -349,7 +351,30 @@ public:
           m_padLeft(static_cast<size_t>(attrs.paddingL[1])),
           m_scale(attrs.dqScales.empty() ? 1.F : attrs.dqScales.front()),
           m_withBias(attrs.withBias),
-          m_kernel(m_channels, m_unsignedInput, hasArmISASupport(ArmISA::I8MM)) {}
+          m_kernel(m_channels, m_unsignedInput, hasArmISASupport(ArmISA::I8MM)) {
+        if (!m_unsignedInput) {
+            return;
+        }
+        // USDOT (I8MM) multiplies raw u8 * i8 directly -> needs -zp * sum(w).
+        // SDOT (DotProd) rebases u8 by 128 via eor -> needs (128 - zp) * sum(w).
+        // Out-of-bounds ky rows are skipped (contributing 0 == (zp - zp) * w), so sum only valid ky rows.
+        const auto* weights = memory.at(ARG_WEI)->getDataAs<const int8_t>();
+        const int32_t factor = m_kernel.usesI8mm() ? -m_zeroPoint : (128 - m_zeroPoint);
+        std::array<int32_t, 3> rowWeightSum{};
+        for (size_t ky = 0; ky < 3; ++ky) {
+            const int8_t* rowW = weights + ky * 3 * m_channels;
+            rowWeightSum[ky] = std::accumulate(rowW, rowW + 3 * m_channels, int32_t{0});
+        }
+        for (size_t mask = 0; mask < 8; ++mask) {
+            int32_t sum = 0;
+            for (size_t ky = 0; ky < 3; ++ky) {
+                if ((mask & (size_t{1} << ky)) != 0) {
+                    sum += rowWeightSum[ky];
+                }
+            }
+            m_rowCorrection[mask] = factor * sum;
+        }
+    }
 
     void execute(const MemoryArgs& memory) override {
         const auto& srcMemory = memory.at(ARG_SRC);
@@ -365,31 +390,6 @@ public:
         const auto outputWidth = dstDims[3];
         const auto outputHeight = dstDims[2];
         const size_t ic = m_channels;
-
-        std::call_once(m_initWeights, [&] {
-            m_rowCorrection.fill(0);
-            if (!m_unsignedInput) {
-                return;
-            }
-            // USDOT (I8MM) multiplies raw u8 * i8 directly -> needs -zp * sum(w).
-            // SDOT (DotProd) rebases u8 by 128 via eor -> needs (128 - zp) * sum(w).
-            // Out-of-bounds ky rows are skipped (contributing 0 == (zp - zp) * w), so sum only valid ky rows.
-            const int32_t factor = m_kernel.usesI8mm() ? -m_zeroPoint : (128 - m_zeroPoint);
-            std::array<int32_t, 3> rowWeightSum{};
-            for (size_t ky = 0; ky < 3; ++ky) {
-                const int8_t* rowW = weights + ky * 3 * ic;
-                rowWeightSum[ky] = std::accumulate(rowW, rowW + 3 * ic, int32_t{0});
-            }
-            for (size_t mask = 0; mask < 8; ++mask) {
-                int32_t sum = 0;
-                for (size_t ky = 0; ky < 3; ++ky) {
-                    if ((mask & (size_t{1} << ky)) != 0) {
-                        sum += rowWeightSum[ky];
-                    }
-                }
-                m_rowCorrection[mask] = factor * sum;
-            }
-        });
 
         constexpr size_t mr = Oc1DotKernel::mr;
         // Interior Mr=4 starts at x = m_padLeft (ix = 0) and reads 6 input pixels per group (4 * count4 + 2 <=
@@ -423,8 +423,8 @@ public:
                 const int32_t corr = m_rowCorrection[validMask];
 
                 auto runBorder = [&](size_t xStart, size_t count) {
-                    // 3 rows x 6 pixels x up to 128 channels = max 2304 bytes on stack.
-                    alignas(16) std::array<int8_t, 3 * 6 * 128> mini{};
+                    // 3 rows x 6 pixels x up to oc1MaxChannels channels = max 2304 bytes on stack.
+                    alignas(16) std::array<int8_t, 3 * 6 * oc1MaxChannels> mini{};
                     alignas(16) std::array<float, mr> tmpOut{};
                     std::array<const int8_t*, 3> miniPtrs{};
                     for (size_t ky = 0; ky < 3; ++ky) {
@@ -477,7 +477,6 @@ private:
     float m_scale;
     bool m_withBias;
     Oc1DotKernel m_kernel;
-    std::once_flag m_initWeights;
     std::array<int32_t, 8> m_rowCorrection{};
 };
 
@@ -520,17 +519,34 @@ bool Int8ConvolutionExecutor::supportsOc1Geometry(const VectorDims& src,
                                                   const std::vector<ptrdiff_t>& padsBegin,
                                                   const std::vector<ptrdiff_t>& padsEnd) {
     // The JIT loads channels in groups of four. Cap the unrolled code size (and execute() padding buffer)
-    // at 128 channels and require enough spatial work to amortize layout changes and row setup.
+    // at oc1MaxChannels and require enough spatial work to amortize layout changes and row setup.
     return hasArmISASupport(ArmISA::DOTPROD) && src.size() == 4 && weights.size() == 4 && dst.size() == 4 &&
            std::all_of(src.begin(),
                        src.end(),
                        [](size_t dim) {
                            return dim > 0;
                        }) &&
-           src[0] == dst[0] && src[1] >= 4 && src[1] <= 128 && src[1] % 4 == 0 && weights[0] == 1 &&
+           src[0] == dst[0] && src[1] >= 4 && src[1] <= oc1MaxChannels && src[1] % 4 == 0 && weights[0] == 1 &&
            weights[1] == src[1] && weights[2] == 3 && weights[3] == 3 && dst[1] == 1 && dst[3] >= 16 &&
            dst[2] * dst[3] >= 1024 && strides == std::vector<size_t>{1, 1} && dilations == std::vector<size_t>{0, 0} &&
            hasNonNegativePads(padsBegin, padsEnd);
+}
+
+bool Int8ConvolutionExecutor::supportsZeroPointFusion(ov::element::Type activationPrecision,
+                                                      ov::element::Type subtractOutPrecision,
+                                                      ov::element::Type weightsPrecision,
+                                                      bool constantWeights,
+                                                      ov::element::Type dstPrecision,
+                                                      const VectorDims& src,
+                                                      const VectorDims& weights,
+                                                      const VectorDims& dst,
+                                                      const std::vector<size_t>& strides,
+                                                      const std::vector<size_t>& dilations,
+                                                      const std::vector<ptrdiff_t>& padsBegin,
+                                                      const std::vector<ptrdiff_t>& padsEnd) {
+    return activationPrecision == ov::element::u8 && subtractOutPrecision == ov::element::f32 &&
+           weightsPrecision == ov::element::i8 && constantWeights && dstPrecision == ov::element::f32 &&
+           supportsOc1Geometry(src, weights, dst, strides, dilations, padsBegin, padsEnd);
 }
 
 bool Int8ConvolutionExecutor::supports(const ConvConfig& config, LayoutType srcLayout) {

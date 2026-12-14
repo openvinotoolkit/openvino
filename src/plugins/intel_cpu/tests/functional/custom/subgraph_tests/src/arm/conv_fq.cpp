@@ -613,27 +613,163 @@ protected:
         }
         inputs = {{param, tensor}};
     }
+
+    void validate() override {
+        SubgraphBaseTest::validate();
+        CheckPluginRelatedResults(compiledModel, "Convolution");
+        if (GetParam()) {
+            const auto convolutions = GetNodesWithTypes(compiledModel.get_runtime_model(), {"Convolution"});
+            ASSERT_EQ(convolutions.size(), 1U);
+            const auto names =
+                convolutions.front()->get_rt_info().at(exec_model_info::ORIGINAL_NAMES).as<std::string>();
+            EXPECT_NE(names.find("ActivationZeroPointSubtract"), std::string::npos);
+        }
+    }
 };
 
 TEST_P(ConvAndFQSdotOc1, CompareWithRefs) {
-    SKIP_IF_CURRENT_TEST_IS_DISABLED();
     if (!ov::with_cpu_arm_dotprod()) {
         GTEST_SKIP() << "Arm DotProd is required";
     }
     run();
-    CheckPluginRelatedResults(compiledModel, "Convolution");
-    if (GetParam()) {
-        const auto convolutions = GetNodesWithTypes(compiledModel.get_runtime_model(), {"Convolution"});
-        ASSERT_EQ(convolutions.size(), 1U);
-        const auto names = convolutions.front()->get_rt_info().at(exec_model_info::ORIGINAL_NAMES).as<std::string>();
-        EXPECT_NE(names.find("ActivationZeroPointSubtract"), std::string::npos);
-    }
 }
 
 INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQ_SdotSignedOc1, ConvAndFQSdotOc1, testing::Values(false));
-#    if !defined(ANDROID) && !defined(__ANDROID__)
 INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQ_SdotUnsignedOc1, ConvAndFQSdotOc1, testing::Values(true));
-#    endif
+
+struct SdotOc1LptParams {
+    float inputLow;
+    bool perChannelInputZp = false;
+    bool weightFakeQuantize = false;
+    bool disableSnippets = false;
+    bool expectJit = true;
+    std::string expectedSelectedType = "jit_I8";
+};
+
+class ConvAndFQSdotOc1Lpt : public testing::WithParamInterface<SdotOc1LptParams>,
+                            public SubgraphBaseTest,
+                            public CPUTestsBase {
+public:
+    static std::string getTestCaseName(const testing::TestParamInfo<SdotOc1LptParams>& obj) {
+        const auto& p = obj.param;
+        std::ostringstream os;
+        os << "low=" << p.inputLow << "_perChZp=" << p.perChannelInputZp << "_weightFQ=" << p.weightFakeQuantize
+           << "_noSnippets=" << p.disableSnippets << "_expectJit=" << p.expectJit;
+        return os.str();
+    }
+
+protected:
+    void SetUp() override {
+        const auto& p = GetParam();
+        targetDevice = utils::DEVICE_CPU;
+        selectedType = p.expectJit ? p.expectedSelectedType : CPUTestsBase::any_type;
+        if (p.disableSnippets) {
+            configuration.emplace(ov::intel_cpu::snippets_mode(ov::intel_cpu::SnippetsMode::DISABLE));
+        }
+
+        constexpr size_t channels = 28;
+        const Shape inShape{1, channels, 32, 65};
+        init_input_shapes(static_partial_shapes_to_test_representation({inShape}));
+
+        const auto param = std::make_shared<op::v0::Parameter>(element::f32, inShape);
+        std::shared_ptr<Node> lo;
+        std::shared_ptr<Node> hi;
+        if (p.perChannelInputZp) {
+            std::vector<float> lows(channels);
+            std::vector<float> highs(channels);
+            for (size_t c = 0; c < channels; ++c) {
+                lows[c] = p.inputLow - 0.05F * static_cast<float>(c % 4);
+                highs[c] = lows[c] + 2.55F;
+            }
+            lo = op::v0::Constant::create(element::f32, Shape{1, channels, 1, 1}, lows);
+            hi = op::v0::Constant::create(element::f32, Shape{1, channels, 1, 1}, highs);
+        } else {
+            lo = sdotScalar(p.inputLow);
+            hi = sdotScalar(p.inputLow + 2.55F);
+        }
+        const auto data = std::make_shared<op::v0::FakeQuantize>(param, lo, hi, lo, hi, 256);
+
+        constexpr size_t weightValueCount = 7;
+        constexpr int weightShift = 2;
+        const Shape filterShape{1, channels, 3, 3};
+        std::shared_ptr<Node> scaled;
+        if (p.weightFakeQuantize) {
+            std::vector<float> wData(channels * 9);
+            for (size_t i = 0; i < wData.size(); ++i) {
+                wData[i] = 0.02F * static_cast<float>(static_cast<int>(i % weightValueCount) - weightShift);
+            }
+            const auto weights = op::v0::Constant::create(element::f32, filterShape, wData);
+            const auto wLo = sdotScalar(-1.27F);
+            const auto wHi = sdotScalar(1.27F);
+            scaled = std::make_shared<op::v0::FakeQuantize>(weights, wLo, wHi, wLo, wHi, 255);
+        } else {
+            std::vector<int8_t> wData(channels * 9);
+            for (size_t i = 0; i < wData.size(); ++i) {
+                wData[i] = static_cast<int8_t>(static_cast<int>(i % weightValueCount) - weightShift);
+            }
+            const auto weights = op::v0::Constant::create(element::i8, filterShape, wData);
+            const auto convert = std::make_shared<op::v0::Convert>(weights, element::f32);
+            scaled = std::make_shared<op::v1::Multiply>(convert, sdotScalar(0.02F));
+        }
+        const auto conv = std::make_shared<op::v1::Convolution>(data,
+                                                                scaled,
+                                                                Strides{1, 1},
+                                                                CoordinateDiff{0, 1},
+                                                                CoordinateDiff{2, 1},
+                                                                Strides{1, 1});
+        const auto add = std::make_shared<op::v1::Add>(conv, sdotScalar(-0.25F));
+        const auto outLo = sdotScalar(-12.8F);
+        const auto outHi = sdotScalar(12.7F);
+        const auto outFq = std::make_shared<op::v0::FakeQuantize>(add, outLo, outHi, outLo, outHi, 256);
+        function = std::make_shared<Model>(OutputVector{outFq}, ParameterVector{param});
+        abs_threshold = 0.2;
+    }
+
+    void generate_inputs(const std::vector<Shape>& targetInputStaticShapes) override {
+        const auto& p = GetParam();
+        const auto param = function->get_parameters().front();
+        Tensor tensor(param->get_element_type(), targetInputStaticShapes.front());
+        auto* inPtr = tensor.data<float>();
+        for (size_t i = 0; i < tensor.get_size(); ++i) {
+            inPtr[i] = p.inputLow + 0.01F * static_cast<float>((i * 29 + 7) % 256);
+        }
+        inputs = {{param, tensor}};
+    }
+
+    void validate() override {
+        SubgraphBaseTest::validate();
+        CheckPluginRelatedResults(compiledModel, "Convolution");
+        const auto& p = GetParam();
+        if (!p.expectJit) {
+            const auto convolutions = GetNodesWithTypes(compiledModel.get_runtime_model(), {"Convolution"});
+            ASSERT_EQ(convolutions.size(), 1U);
+            const auto impl = convolutions.front()->get_rt_info().at(exec_model_info::IMPL_TYPE).as<std::string>();
+            EXPECT_NE(impl, "jit_I8");
+            EXPECT_NE(impl, "jit_i8");
+        }
+    }
+};
+
+TEST_P(ConvAndFQSdotOc1Lpt, CompareWithRefs) {
+    if (!ov::with_cpu_arm_dotprod()) {
+        GTEST_SKIP() << "Arm DotProd is required";
+    }
+    run();
+}
+
+const std::vector<SdotOc1LptParams> sdotOc1LptCases{
+    {.inputLow = -1.28F, .expectedSelectedType = "jit_i8"},
+    {.inputLow = 0.F},
+    {.inputLow = -0.32F},
+    {.inputLow = -0.32F, .disableSnippets = true},
+    {.inputLow = -0.32F, .weightFakeQuantize = true},
+    {.inputLow = -0.32F, .perChannelInputZp = true, .expectJit = false},
+};
+
+INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQ_SdotOc1Lpt,
+                         ConvAndFQSdotOc1Lpt,
+                         testing::ValuesIn(sdotOc1LptCases),
+                         ConvAndFQSdotOc1Lpt::getTestCaseName);
 
 const element::Type expectedFallbackPrecision = ov::with_cpu_neon_fp16() ? element::f16 : element::f32;
 

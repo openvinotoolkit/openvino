@@ -592,6 +592,26 @@ static MemoryPtr memoryViewToVector(const std::vector<T>& vec, const dnnl::engin
 }
 
 bool Convolution::canFuse(const NodePtr& node) const {
+#if defined(OPENVINO_ARCH_ARM64)
+    // Native ARM64 INT8 U8->F32 executors consume scalar PerTensor zero points without fused post-ops,
+    // while ACL only handles U8 PerTensor zero points when ending in a U8 FakeQuantize.
+    if (m_attrs.inputZeroPointsType == ZeroPointsType::PerTensor &&
+        getOriginalInputPrecisionAtPort(0) == ov::element::u8) {
+        if (node->getType() == Type::FakeQuantize) {
+            if (node->getOriginalOutputPrecisionAtPort(0) != ov::element::u8) {
+                return false;
+            }
+        } else {
+            const bool feedsU8FakeQuantize =
+                node->getChildEdges().size() == 1 &&
+                node->getChildEdgeAt(0)->getChild()->getType() == Type::FakeQuantize &&
+                node->getChildEdgeAt(0)->getChild()->getOriginalOutputPrecisionAtPort(0) == ov::element::u8;
+            if (!feedsU8FakeQuantize) {
+                return false;
+            }
+        }
+    }
+#endif
 #if defined(OV_CPU_WITH_ACL)
     // A Multiply by a constant is not fused: Eltwise::fuseInto() fills its scales only where
     // canBePerformedAsScaleShift() holds (x86 only), and a post-op with empty scales fails to compose.

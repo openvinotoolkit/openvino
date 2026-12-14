@@ -964,28 +964,23 @@ namespace {
 bool supportsArm64Int8ZeroPointFusion([[maybe_unused]] const std::shared_ptr<Convolution>& conv,
                                       [[maybe_unused]] const NodePtr& dataParent) {
 #    if defined(OPENVINO_ARCH_ARM64)
-    // The Snippets epilogue stays separate, so native ARM64 JIT executors only need to return the FP32 accumulator.
-    const bool isNativeF32Candidate = dataParent->getOriginalInputPrecisionAtPort(0) == ov::element::u8 &&
-                                      dataParent->getOriginalOutputPrecisionAtPort(0) == ov::element::f32 &&
-                                      conv->getAlgorithm() == Algorithm::ConvolutionCommon && !conv->isDynamicNode() &&
-                                      conv->getParentEdges().size() == 2 && conv->getChildEdges().size() == 1 &&
-                                      conv->getChildEdgeAt(0)->getChild()->getType() == Type::Subgraph &&
-                                      conv->getOriginalInputPrecisionAtPort(1) == ov::element::i8 &&
-                                      conv->getParentEdgeAt(1)->getParent()->isConstant() &&
-                                      conv->getOriginalOutputPrecisionAtPort(0) == ov::element::f32;
-    if (!isNativeF32Candidate) {
+    if (conv->getAlgorithm() != Algorithm::ConvolutionCommon || conv->isDynamicNode() ||
+        conv->getParentEdges().size() != 2) {
         return false;
     }
-    const auto& inDims = conv->getInputShapeAtPort(0).getStaticDims();
-    const auto& weiDims = conv->getInputShapeAtPort(1).getStaticDims();
-    const auto& outDims = conv->getOutputShapeAtPort(0).getStaticDims();
-    return aarch64::Int8ConvolutionExecutor::supportsOc1Geometry(inDims,
-                                                                 weiDims,
-                                                                 outDims,
-                                                                 conv->getStride(),
-                                                                 conv->getDilation(),
-                                                                 conv->getPaddingL(),
-                                                                 conv->getPaddingR());
+    return aarch64::Int8ConvolutionExecutor::supportsZeroPointFusion(
+        dataParent->getOriginalInputPrecisionAtPort(0),
+        dataParent->getOriginalOutputPrecisionAtPort(0),
+        conv->getOriginalInputPrecisionAtPort(1),
+        conv->getParentEdgeAt(1)->getParent()->isConstant(),
+        conv->getOriginalOutputPrecisionAtPort(0),
+        conv->getInputShapeAtPort(0).getStaticDims(),
+        conv->getInputShapeAtPort(1).getStaticDims(),
+        conv->getOutputShapeAtPort(0).getStaticDims(),
+        conv->getStride(),
+        conv->getDilation(),
+        conv->getPaddingL(),
+        conv->getPaddingR());
 #    else
     return false;
 #    endif
