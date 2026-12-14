@@ -202,6 +202,19 @@ bool should_dynamic_quantize(const fully_connected_params& params) {
     return false;
 }
 
+bool uses_decompression_scale_post_op(const fully_connected_params& params) {
+    const auto weight_type = params.weights.GetDType();
+    if (!params.compressed || (weight_type != WeightsType::INT4 && weight_type != WeightsType::UINT4)) {
+        return false;
+    }
+    return !should_dynamic_quantize(params) && get_scale_group_size(params) % simd == 0;
+}
+
+bool should_limit_compressed_tile_b(const fully_connected_params& params) {
+    return !params.engineInfo.supports_immad && params.is_shape_agnostic && params.inputs[0].GetDType() == Datatype::F16 &&
+           uses_decompression_scale_post_op(params);
+}
+
 bool is_weight_vertical(const fully_connected_params& params, size_t output_f) {
     size_t min_num_threads = params.engineInfo.computeUnitsCount * simd;
     GPU_DEBUG_TRACE_DETAIL << "out_ofm (== weight N dim) size " << output_f << " is small compared to the available threads. "
@@ -550,6 +563,7 @@ FullyConnected_bf_tiled::tune_params FullyConnected_bf_tiled::GetAutoTuneParams(
 
     if (params.weights.GetDType() == WeightsType::UINT4 || params.weights.GetDType() == WeightsType::INT4 ||
         (is_weight_dyn_quantizable(params) && should_dynamic_quantize(params))) {
+        const unsigned int default_tile_b = should_limit_compressed_tile_b(params) ? 4 : 8;
         // Only 4bit weight type is fully optimized to use SLM. In default kernel, SLM is not applied to 8bit weight.
         if (!params.is_shape_agnostic && batch == 1) {
             // Tuning for Meteor Lake
@@ -600,12 +614,12 @@ FullyConnected_bf_tiled::tune_params FullyConnected_bf_tiled::GetAutoTuneParams(
             }
 
             if (params.weights.GetLayout() == WeightsLayout::os_iyx_osv16) {
-                return selector.Default(tune_params(8, 1, 1, 4, forced_outer_ofm, 1, 1, EXE_MODE_DEFAULT));
+                return selector.Default(tune_params(default_tile_b, 1, 1, 4, forced_outer_ofm, 1, 1, EXE_MODE_DEFAULT));
             }
             if (params.weights.GetLayout() == WeightsLayout::os_is_yx_osv64_isv2) {
-                return selector.Default(tune_params(8, 4, 1, 2, forced_outer_ofm, 1, 1, EXE_MODE_DEFAULT));
+                return selector.Default(tune_params(default_tile_b, 4, 1, 2, forced_outer_ofm, 1, 1, EXE_MODE_DEFAULT));
             }
-            return selector.Default(tune_params(8, 2, 1, 4, forced_outer_ofm, 1, 1, EXE_MODE_DEFAULT));
+            return selector.Default(tune_params(default_tile_b, 2, 1, 4, forced_outer_ofm, 1, 1, EXE_MODE_DEFAULT));
         }
     } else if (params.compressed && params.engineInfo.supports_immad) {
         return selector.Default(tune_params(1, 1, 1, 4, 1, 1, 1, EXE_MODE_DEFAULT));
@@ -1009,7 +1023,8 @@ void FullyConnected_bf_tiled::SetDispatchDataFunc(KernelData& kd, const Dispatch
         // Configure workgroups for the selected kernel
         if (use_dyn_b) {
             size_t effective_batch = std::max(output_batch, (size_t)1);
-            size_t tile_b = FullyConnected_bf_tiled_dyn_b::SelectTileB(effective_batch);
+            const size_t max_tile_b = should_limit_compressed_tile_b(prim_params) ? 4 : 8;
+            size_t tile_b = FullyConnected_bf_tiled_dyn_b::SelectTileB(effective_batch, max_tile_b);
             FullyConnected_bf_tiled_dyn_b dyn_b_impl;
             auto dyn_b_tparams = FullyConnected_bf_tiled_dyn_b::GetTuneParams(prim_params);
             auto threads = get_output_aligned_bf_size(prim_params, true, static_cast<uint32_t>(tile_b), static_cast<int32_t>(dyn_b_tparams.tile_ofm * simd));

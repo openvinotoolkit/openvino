@@ -49,22 +49,20 @@ DeviceFeaturesKey FullyConnected_bf_tiled_dyn_b::get_required_device_features_ke
     return k;
 }
 
-size_t FullyConnected_bf_tiled_dyn_b::SelectTileB(size_t batch_size) {
-    // For small batches, tile = batch (exact, no tail)
-    if (batch_size <= 8) {
+size_t FullyConnected_bf_tiled_dyn_b::SelectTileB(size_t batch_size, size_t max_tile_b) {
+    OPENVINO_ASSERT(max_tile_b >= 4, "max_tile_b must be at least 4");
+
+    if (batch_size <= max_tile_b) {
         return batch_size;
     }
 
-    // Find largest exact divisor in [8..4] (no tail needed)
-    for (size_t t = 8; t >= 4; --t) {
-        if (batch_size % t == 0) {
-            return t;
+    for (size_t tile_b = max_tile_b; tile_b >= 4; --tile_b) {
+        if (batch_size % tile_b == 0) {
+            return tile_b;
         }
     }
 
-    // No good exact divisor (primes, 2*prime, etc.):
-    // Use TILE_B=8 for maximum throughput; CL entry point handles the tail.
-    return 8;
+    return max_tile_b;
 }
 
 bool FullyConnected_bf_tiled_dyn_b::IsBeneficial(const fully_connected_params& params) {
@@ -209,11 +207,10 @@ FullyConnected_bf_tiled_dyn_b::DispatchData FullyConnected_bf_tiled_dyn_b::SetDe
     auto dispatchData = Parent::SetDefault(params);
     auto tparams = GetTuneParams(params);
 
-    // For initial compilation use TILE_B=8 as default (will be updated at runtime)
-    constexpr size_t default_tile_b = 8;
+    const size_t max_tile_b = should_limit_compressed_tile_b(params) ? 4 : 8;
     auto bf_size = get_output_aligned_bf_size(params, false);
     size_t batch = bf_size.first;
-    size_t tile_b = (batch > 0) ? SelectTileB(batch) : default_tile_b;
+    size_t tile_b = (batch > 0) ? SelectTileB(batch, max_tile_b) : max_tile_b;
 
     auto threads = get_output_aligned_bf_size(params, true, static_cast<uint32_t>(tile_b), static_cast<int32_t>(tparams.tile_ofm * simd));
     auto batch_threads = threads.first;
@@ -301,6 +298,7 @@ JitConstants FullyConnected_bf_tiled_dyn_b::GetJitConstants(const fully_connecte
     jit.AddConstant(MakeJitConstant("DYNAMIC_QUANTIZE", 0));
     jit.AddConstant(MakeJitConstant("IFM_SIZE", get_input_bf_size(params).second));
     jit.AddConstant(MakeJitConstant("SIMD", simd));
+    jit.AddConstant(MakeJitConstant("DYN_B_MAX_TILE_B", should_limit_compressed_tile_b(params) ? 4 : 8));
 
     // TILE_B is not used directly in the kernel dispatch,
     // but needed for CONST_LOOP unroll generation (max tile = 8).

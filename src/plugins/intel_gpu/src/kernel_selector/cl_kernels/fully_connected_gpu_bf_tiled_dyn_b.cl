@@ -7,8 +7,8 @@
 //   - Dynamic shapes (shape-agnostic): batch unknown at compile time
 //   - Precompiles 8 tile variants (FORCED_TILE_B=1..8)
 //   - Runtime two-phase dispatch:
-//     1) Main body: selects largest TILE_B in [8..4] that evenly divides batch.
-//        If no exact divisor exists (primes, etc.), uses TILE_B=8.
+//     1) Main body: selects the largest enabled TILE_B in [DYN_B_MAX_TILE_B..4]
+//        that evenly divides batch, falling back to DYN_B_MAX_TILE_B.
 //     2) Tail: remaining (batch % main_tile) elements dispatched with a smaller
 //        tile variant. Zero-overhead when batch is exactly divisible.
 //   - Each tile variant has NO batch-tail bounds checking in hot loops.
@@ -34,6 +34,7 @@
 //   DECOMPRESSION_SCALE_TERM, DECOMPRESSION_ZP_TERM, etc.
 //   W_IDX, TILE_OFM_PER_OSV_SIZE
 //   DECOMPRESSION_SCALE_POST_OP (optional)
+//   DYN_B_MAX_TILE_B - maximum runtime batch tile {4, 8}
 //   BATCH_SIZE - runtime value from shape_info
 // =====================================================================
 
@@ -204,8 +205,8 @@
 // =====================================================================
 // Main kernel entry: two-phase runtime TILE_B dispatch
 //
-// Phase 1 (main): Selects largest TILE_B in [8..4] that evenly divides
-//   batch_size. If none exists (primes, etc.), uses TILE_B=8.
+// Phase 1 (main): Selects the largest enabled TILE_B in [DYN_B_MAX_TILE_B..4]
+//   that evenly divides batch_size, falling back to DYN_B_MAX_TILE_B.
 //   Processes floor(batch/main_tb) full tiles.
 // Phase 2 (tail): Remaining batch%main_tb elements are dispatched to
 //   a smaller tile variant. Only runs when batch is not exactly divisible.
@@ -243,6 +244,13 @@ KERNEL(fc_bf_tiled_dyn_b)(
 
     // ---- Select main tile size (must match C++ select_tile_b logic) ----
     uint main_tb;
+#if DYN_B_MAX_TILE_B == 4
+    if (batch_size <= 4) {
+        main_tb = batch_size;
+    } else {
+        main_tb = 4;
+    }
+#else
     if (batch_size <= 8) {
         main_tb = batch_size;
     } else {
@@ -253,6 +261,7 @@ KERNEL(fc_bf_tiled_dyn_b)(
         else if (batch_size % 5 == 0) main_tb = 5;
         else if (batch_size % 4 == 0) main_tb = 4;
     }
+#endif
 
     const uint main_tiles = batch_size / main_tb;
     const uint tail = batch_size - main_tiles * main_tb;

@@ -1998,6 +1998,70 @@ TEST(fully_connected_gpu, bf_tiled_dynamic_k_static_upper_feature_pad_disables_d
     compare_fc_memory_near<ov::float16>(test_out, ref_out, static_cast<size_t>(batch_num) * feature_num * ofm_num, 5e-2f);
 }
 
+TEST(fully_connected_gpu, bf_tiled_compressed_post_op_scale_large_k_accumulation_accuracy) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_fp16) {
+        GTEST_SKIP() << "cl_khr_fp16 is not supported.";
+    }
+
+    const int ifm_num = 3072;
+    const int ofm_num = 256;
+    const int scale_group_size = 16;
+    const int scale_group_count = ifm_num / scale_group_size;
+
+    auto weights_mem = engine.allocate_memory({{ofm_num, ifm_num}, data_types::u4, format::bfyx});
+    auto scale_mem = engine.allocate_memory({{ofm_num, scale_group_count}, data_types::f16, format::bfyx});
+    set_values(weights_mem, std::vector<uint8_t>(static_cast<size_t>(ofm_num) * ifm_num / 2, 0x11));
+    std::vector<ov::float16> scale_data(static_cast<size_t>(ofm_num) * scale_group_count);
+    for (int ofm = 0; ofm < ofm_num; ++ofm) {
+        scale_data[static_cast<size_t>(ofm) * scale_group_count] = ov::float16(1.0f);
+        for (int group = 1; group < scale_group_count; ++group) {
+            scale_data[static_cast<size_t>(ofm) * scale_group_count + group] = ov::float16(0.015f);
+        }
+    }
+    set_values(scale_mem, scale_data);
+
+    const ov::float16 small_scale(0.015f);
+    const float expected_f32 = 16.0f * 4.0f + (scale_group_count - 1) * 16.0f * 0.125f * static_cast<float>(small_scale);
+    const float expected_f16 = static_cast<float>(ov::float16(expected_f32));
+
+    struct TestCase {
+        std::string impl_name;
+        int batch_num;
+    };
+    for (const auto& tc : std::vector<TestCase>{{"fully_connected_gpu_bf_tiled", 38}, {"fully_connected_gpu_bf_tiled_dyn_b", 32}}) {
+        SCOPED_TRACE(tc.impl_name);
+        const layout dyn_in_layout(ov::PartialShape{-1, ifm_num}, data_types::f16, format::bfyx);
+        auto input_mem = engine.allocate_memory(layout(ov::PartialShape{tc.batch_num, ifm_num}, data_types::f16, format::bfyx));
+        std::vector<ov::float16> input_data(static_cast<size_t>(tc.batch_num) * ifm_num);
+        for (int b = 0; b < tc.batch_num; ++b) {
+            for (int k = 0; k < ifm_num; ++k) {
+                input_data[static_cast<size_t>(b) * ifm_num + k] = ov::float16(k < 16 ? 4.0f : 0.125f);
+            }
+        }
+        set_values(input_mem, input_data);
+
+        auto fc_prim = fully_connected("fc_prim", input_info("input"), "weights", "", "scale", "", data_types::f16, 2, 2);
+        fc_prim.decompression_zero_point_scalar = 0;
+        topology topo(input_layout("input", dyn_in_layout), data("weights", weights_mem), data("scale", scale_mem), fc_prim);
+
+        network test_net(engine, topo, make_forced_fc_config(engine, tc.impl_name, true, true, 0));
+        test_net.set_input_data("input", input_mem);
+        auto test_out = test_net.execute().at("fc_prim").get_memory();
+
+        auto fc_inst = test_net.get_primitive("fc_prim");
+        const auto kernels = fc_inst->get_impl()->get_kernels_dump_info(*fc_inst->get_impl_params()).get_entries();
+        ASSERT_NE(kernels.find(tc.impl_name), std::string::npos) << "Executed kernels: " << kernels;
+
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> out_ptr(test_out, get_test_stream());
+        const size_t expected_count = static_cast<size_t>(tc.batch_num) * ofm_num;
+        ASSERT_EQ(test_out->count(), expected_count);
+        for (size_t i = 0; i < expected_count; ++i) {
+            ASSERT_NEAR(expected_f16, static_cast<float>(out_ptr[i]), 0.0625f) << " index = " << i;
+        }
+    }
+}
+
 TEST(fully_connected_gpu, bf_tiled_dyn_b_non_post_op_scale_group_no_tile_overflow) {
     auto& engine = get_test_engine();
     if (!engine.get_device_info().supports_fp16) {
