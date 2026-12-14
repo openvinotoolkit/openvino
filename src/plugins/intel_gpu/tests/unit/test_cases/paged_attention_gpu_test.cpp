@@ -2959,6 +2959,14 @@ TEST_P(paged_attention_decode_tm_test, matches_reference) {
     ASSERT_NE(pa_inst->get_impl(), nullptr);
     const auto entries = pa_inst->get_impl()->get_kernels_dump_info(*pa_inst->get_impl_params()).get_entries();
     ASSERT_NE(entries.find("sdpa_ocl_decode"), std::string::npos) << "kernels: " << entries;
+    ASSERT_NE(entries.find("pa_kv_cache_update_ref"), std::string::npos) << "kernels: " << entries;
+    const auto requires_finalization = std::any_of(p.subsequences.begin(), p.subsequences.end(), [](const SubsequenceDescriptor& subsequence) {
+        constexpr int decode_partition_size = 256;
+        return subsequence.past_len + subsequence.num_tokens > decode_partition_size;
+    });
+    if (requires_finalization && p.sliding_window_size == 0) {
+        ASSERT_NE(entries.find("finalization"), std::string::npos) << "kernels: " << entries;
+    }
     const auto reference = PagedAttentionReference(*this->pam).get_reference(result.key_cache_mem);
     compare(result.outputs.at("output_data").get_memory(), nullptr, nullptr, reference);
 }

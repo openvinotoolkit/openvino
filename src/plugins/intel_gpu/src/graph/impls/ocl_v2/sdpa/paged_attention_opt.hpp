@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <array>
+#include <cstdint>
 #include <iostream>
 #include <memory>
 #include <utility>
@@ -29,6 +31,66 @@ enum class GQAMultiTokensKernel : uint8_t { NONE = 0, SMALL_Q = 1, FALLBACK = 2 
 inline constexpr size_t pa_seq_len_partition_size = 256;
 inline constexpr ov::element::Type pa_softmax_accumulator_type = ov::element::f32;
 
+inline bool use_xe2_qk_multiplication(gpu_arch arch) {
+    return arch >= gpu_arch::xe2;
+}
+
+inline size_t get_pa_heads_per_wi(size_t kv_group_size) {
+    for (const size_t candidate : {static_cast<size_t>(4), static_cast<size_t>(3), static_cast<size_t>(2)}) {
+        if (candidate > kv_group_size) {
+            continue;
+        }
+        const auto leftovers = kv_group_size % candidate;
+        if (leftovers == 0 || candidate - leftovers <= 1) {
+            return candidate;
+        }
+    }
+    return 1;
+}
+
+inline size_t get_pa_finalization_lws(size_t head_size, size_t max_work_group_size) {
+    for (const size_t candidate : {static_cast<size_t>(64), static_cast<size_t>(32), static_cast<size_t>(16)}) {
+        if (candidate <= max_work_group_size && head_size % candidate == 0) {
+            return candidate;
+        }
+    }
+    return 1;
+}
+
+inline std::array<uint32_t, 4> get_pa_kv_input_meta(const layout& key_layout,
+                                                    const layout& value_layout,
+                                                    int64_t kv_heads_num,
+                                                    int64_t k_head_size,
+                                                    int64_t v_head_size) {
+    return {static_cast<uint32_t>(key_layout.get_linear_offset()),
+            static_cast<uint32_t>(kv_heads_num * k_head_size + key_layout.data_padding._lower_size[1] +
+                                  key_layout.data_padding._upper_size[1]),
+            static_cast<uint32_t>(value_layout.get_linear_offset()),
+            static_cast<uint32_t>(kv_heads_num * v_head_size + value_layout.data_padding._lower_size[1] +
+                                  value_layout.data_padding._upper_size[1])};
+}
+
+inline std::array<uint32_t, 2> get_pa_query_input_meta(const layout& query_layout, int64_t heads_num, int64_t k_head_size) {
+    return {static_cast<uint32_t>(query_layout.get_linear_offset()),
+            static_cast<uint32_t>(heads_num * k_head_size + query_layout.data_padding._lower_size[1] +
+                                  query_layout.data_padding._upper_size[1])};
+}
+
+inline int32_t get_single_sequence_past_len(const memory::ptr& past_lens_mem,
+                                            const memory::ptr& subsequence_begins_mem,
+                                            PagedAttentionStage stage) {
+    if (past_lens_mem == nullptr || past_lens_mem->count() != 1 || past_lens_mem->get_allocation_type() != allocation_type::usm_host) {
+        return -1;
+    }
+    if (stage != PagedAttentionStage::GENERATE &&
+        (subsequence_begins_mem == nullptr || subsequence_begins_mem->count() != 2 ||
+         subsequence_begins_mem->get_allocation_type() != allocation_type::usm_host ||
+         static_cast<const int32_t*>(subsequence_begins_mem->buffer_ptr())[0] != 0)) {
+        return -1;
+    }
+    return static_cast<const int32_t*>(past_lens_mem->buffer_ptr())[0];
+}
+
 struct PagedAttentionRuntimeParams : public ImplRuntimeParams {
     PagedAttentionStage stage;
     size_t num_of_partitions;
@@ -47,6 +109,7 @@ struct PagedAttentionRuntimeParams : public ImplRuntimeParams {
     // tmp_out internal buffers (get_internal_buffer_descs), which sdpa_ocl_decode needs.
     bool use_ocl_decode = false;
     size_t query_block_size = 16;
+    int32_t single_seq_past_len = -2;
 };
 
 struct PagedAttentionOpt : public ImplementationManager {

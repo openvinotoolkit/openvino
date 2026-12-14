@@ -30,7 +30,7 @@ struct SDPAOclTilingInfo {
     int kq_wg_tile_queries = 0;
     size_t slm_bytes = 0;
     // The tiling's jit switches: large_grf, prefill_pipeline, v_prefetch, v_prefetch_l3, micro_math, mixed_prefetch_v,
-    // mixed_prefetch_k, noncausal_kq_branch, plain_decode, causal_skip_off, v_i8_convert as bits 0-10, and wide_reads.
+    // mixed_prefetch_k, noncausal_kq_branch, plain_decode, causal_skip_off, v_i8_convert, grf512 as bits 0-11, and wide_reads.
     uint32_t flags = 0;
     int wide_reads = 0;
 };
@@ -44,7 +44,8 @@ struct SDPAOclTilingRequest {
     SDPAOclTilingStage stage = SDPAOclTilingStage::base;
     size_t k_head_size = 0;
     size_t v_head_size = 0;
-    bool few_heads = false;  // PA MIXED
+    bool few_heads = false;   // PA MIXED
+    bool many_heads = false;  // PA MIXED
     bool shape_agnostic = true;
     int64_t q_len = 0;
     int64_t n_keys = 0;
