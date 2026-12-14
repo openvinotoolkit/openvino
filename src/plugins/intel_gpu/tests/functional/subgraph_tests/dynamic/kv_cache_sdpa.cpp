@@ -500,6 +500,10 @@ std::vector<Params> get_test_params() {
     // Same head size without compression
     p.push_back({with_rearrange, with_mask, !with_scale, !causal, !compressed, 1, ov::element::Type_t::f16, 5, 4, 512, 512, 1, {0, 1, 2, 3}});
 
+    // A 200-step decode outgrows the preallocated compressed cache, so it is reallocated and the old rows are copied.
+    p.push_back({with_rearrange, !with_mask, !with_scale, causal, compressed, 1, ov::element::Type_t::f16, 200, 4, 64, 64, 1, {0, 1, 2, 3}});
+    p.push_back({with_rearrange, !with_mask, !with_scale, causal, compressed, 1, ov::element::Type_t::f16, 200, 4, 128, 128, 1, {0, 2, 1, 3}});
+
     return p;
 }
 
