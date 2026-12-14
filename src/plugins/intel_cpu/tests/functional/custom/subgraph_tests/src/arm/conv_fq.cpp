@@ -773,15 +773,40 @@ INSTANTIATE_TEST_SUITE_P(smoke_ConvZeroPointAndNonFoldableFQ_CPU,
                          ConvZeroPointAndNonFoldableFQ::getTestCaseName);
 
 /*
- * INT8 Convolution followed by an i8 FakeQuantize whose output scale is not 1:
- *   Parameter(i8) -> 1x1 identity Convolution(i8 weights) -> FakeQuantize(i8, [-128, 127] -> [-64, 63.5] or
- * per-channel) ACL int8 convolution cannot apply such an output scale, so the FakeQuantize must stay a separate node.
+ * INT8 Convolution followed by an i8 FakeQuantize that ACL int8 convolution cannot apply through its single
+ * destination scale and zero point:
+ *   Parameter(i8) -> 1x1 identity Convolution(i8 weights) -> FakeQuantize(i8)
+ * - OutputScale, PerChannelOutputScale: [-128, 127] -> [-64, 63.5] (or per-channel), the output scale is not 1;
+ * - PerChannelInputShift, PerChannelInputScaleAndShift: per-channel input ranges -> [-128, 127], the input shift
+ *   differs across channels (with a uniform or a per-channel input scale).
+ * So the FakeQuantize must stay a separate node.
  * The graph is built as it looks after LPT, with i8 precisions set directly: a FakeQuantize is a fusion candidate for
  * an i8 convolution only if its output is i8 too.
  * With snippets disabled FakeQuantizeDecomposition does not run, so the FakeQuantize reaches graph fusion as is.
  */
-using ConvInt8AndNonFoldableFQParams = std::tuple<InputShape,  // input shape
-                                                  bool         // per-channel output ranges
+enum class NonFoldableFQ : std::uint8_t {
+    OutputScale,
+    PerChannelOutputScale,
+    PerChannelInputShift,
+    PerChannelInputScaleAndShift,
+};
+
+inline std::ostream& operator<<(std::ostream& os, NonFoldableFQ type) {
+    switch (type) {
+    case NonFoldableFQ::OutputScale:
+        return os << "OutputScale";
+    case NonFoldableFQ::PerChannelOutputScale:
+        return os << "PerChannelOutputScale";
+    case NonFoldableFQ::PerChannelInputShift:
+        return os << "PerChannelInputShift";
+    case NonFoldableFQ::PerChannelInputScaleAndShift:
+        return os << "PerChannelInputScaleAndShift";
+    }
+    return os;
+}
+
+using ConvInt8AndNonFoldableFQParams = std::tuple<InputShape,    // input shape
+                                                  NonFoldableFQ  // FakeQuantize ranges
                                                   >;
 
 class ConvInt8AndNonFoldableFQ : public testing::WithParamInterface<ConvInt8AndNonFoldableFQParams>,
@@ -789,9 +814,9 @@ class ConvInt8AndNonFoldableFQ : public testing::WithParamInterface<ConvInt8AndN
                                  public CPUTestsBase {
 public:
     static std::string getTestCaseName(const testing::TestParamInfo<ConvInt8AndNonFoldableFQParams>& obj) {
-        const auto& [inputShape, perChannelOutput] = obj.param;
+        const auto& [inputShape, fqType] = obj.param;
         std::ostringstream results;
-        results << "IS=" << inputShape << "_perChannelOutput=" << perChannelOutput;
+        results << "IS=" << inputShape << "_FQ=" << fqType;
         return results.str();
     }
 
@@ -832,16 +857,42 @@ protected:
                 strides);
         }
 
-        // Output scales of 0.5 and 0.25.
-        const bool perChannelOutput = std::get<1>(GetParam());
-        const auto outputShape = perChannelOutput ? Shape{1, channels, 1, 1} : Shape{};
-        const auto outputLow = perChannelOutput ? std::vector<float>{-64.F, -32.F, -64.F, -32.F} : std::vector{-64.F};
-        const auto outputHigh =
-            perChannelOutput ? std::vector<float>{63.5F, 31.75F, 63.5F, 31.75F} : std::vector{63.5F};
+        const Shape perChannel{1, channels, 1, 1};
+        Shape inputShape{};
+        std::vector<float> inputLow{-128.F};
+        std::vector<float> inputHigh{127.F};
+        Shape outputShape{};
+        std::vector<float> outputLow{-128.F};
+        std::vector<float> outputHigh{127.F};
+        switch (std::get<1>(GetParam())) {
+        case NonFoldableFQ::OutputScale:
+            // Output scale 0.5.
+            outputLow = {-64.F};
+            outputHigh = {63.5F};
+            break;
+        case NonFoldableFQ::PerChannelOutputScale:
+            // Output scales of 0.5 and 0.25.
+            outputShape = perChannel;
+            outputLow = {-64.F, -32.F, -64.F, -32.F};
+            outputHigh = {63.5F, 31.75F, 63.5F, 31.75F};
+            break;
+        case NonFoldableFQ::PerChannelInputShift:
+            // Input scale 1 and input shifts of 128, 124, 120, 116.
+            inputShape = perChannel;
+            inputLow = {-128.F, -124.F, -120.F, -116.F};
+            inputHigh = {127.F, 131.F, 135.F, 139.F};
+            break;
+        case NonFoldableFQ::PerChannelInputScaleAndShift:
+            // Input scales of 1 and 0.5, input shifts of 128, 128, 124, 126.
+            inputShape = perChannel;
+            inputLow = {-128.F, -256.F, -124.F, -252.F};
+            inputHigh = {127.F, 254.F, 131.F, 258.F};
+            break;
+        }
         auto fq =
             std::make_shared<op::v0::FakeQuantize>(conv,
-                                                   op::v0::Constant::create(element::f32, Shape{}, {-128.F}),
-                                                   op::v0::Constant::create(element::f32, Shape{}, {127.F}),
+                                                   op::v0::Constant::create(element::f32, inputShape, inputLow),
+                                                   op::v0::Constant::create(element::f32, inputShape, inputHigh),
                                                    op::v0::Constant::create(element::f32, outputShape, outputLow),
                                                    op::v0::Constant::create(element::f32, outputShape, outputHigh),
                                                    256);
@@ -871,7 +922,8 @@ protected:
         const auto input = function->input();
         Tensor tensor(input.get_element_type(), targetInputStaticShapes[0]);
         auto* data = tensor.data<int8_t>();
-        // Multiples of 4 in [-128, 124]: x / 2 and x / 4 are integers, so the i8 result is exact.
+        // Multiples of 4 in [-128, 124]: x / 2 and x / 4 are integers, so the i8 result is exact
+        // (the input ranges above have even bounds for the same reason).
         for (size_t i = 0; i < tensor.get_size(); i++) {
             data[i] = static_cast<int8_t>(static_cast<int>(4 * i % 256) - 128);
         }
@@ -892,7 +944,10 @@ INSTANTIATE_TEST_SUITE_P(smoke_ConvInt8AndNonFoldableFQ_CPU,
                          ::testing::Combine(::testing::Values(InputShape{{}, {{1, 4, 4, 4}}},
                                                               InputShape{{-1, 4, -1, -1},
                                                                          {{1, 4, 4, 4}, {2, 4, 3, 5}}}),
-                                            ::testing::Values(false, true)),
+                                            ::testing::Values(NonFoldableFQ::OutputScale,
+                                                              NonFoldableFQ::PerChannelOutputScale,
+                                                              NonFoldableFQ::PerChannelInputShift,
+                                                              NonFoldableFQ::PerChannelInputScaleAndShift)),
                          ConvInt8AndNonFoldableFQ::getTestCaseName);
 #endif
 
