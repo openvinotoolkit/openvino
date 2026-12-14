@@ -46,6 +46,18 @@ TEST(ze_command_recorder, created_command_list_is_open) {
     ASSERT_EQ(cmd_list->get_status(), command_list_status::open);
 }
 
+TEST(ze_command_recorder, check_if_command_list_is_immediate) {
+    auto ctx = create_ze_test_context();
+    auto& stream = downcast<ze::ze_stream>(*ctx.ze_test_stream);
+    auto recorded_list = stream.get_recorder()->create_command_list();
+    ASSERT_NE(recorded_list, nullptr);
+    auto regular_list = std::dynamic_pointer_cast<ze::ze_command_list>(recorded_list);
+    ASSERT_NE(regular_list, nullptr);
+
+    EXPECT_TRUE(ze::command_list_check_if_immediate(stream.get_immediate_command_list()));
+    EXPECT_FALSE(ze::command_list_check_if_immediate(regular_list->resource()));
+}
+
 TEST(ze_command_recorder, recording_swaps_stream_command_list) {
     auto ctx = create_ze_test_context();
     auto& ze_test_stream = downcast<ze::ze_stream>(*ctx.ze_test_stream);
