@@ -4,6 +4,8 @@
 
 #include "transformations/common_optimizations/pad_fusion.hpp"
 
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <vector>
 
@@ -122,6 +124,37 @@ std::tuple<CoordinateDiff, CoordinateDiff> new_conv_pad_values(const std::shared
                    });
 
     return std::make_tuple(node_pads_begin, node_pads_end);
+}
+
+template <typename T>
+bool new_conv_backprop_pad_values(const std::shared_ptr<v0::Constant>& pads_begin,
+                                  const std::shared_ptr<v0::Constant>& pads_end,
+                                  const std::shared_ptr<T>& conv,
+                                  CoordinateDiff& new_pads_begin,
+                                  CoordinateDiff& new_pads_end) {
+    new_pads_begin = conv->get_pads_begin();
+    new_pads_end = conv->get_pads_end();
+    const auto& strides = conv->get_strides();
+    if (new_pads_end.size() != new_pads_begin.size() || strides.size() != new_pads_begin.size())
+        return false;
+
+    const auto pads_begin_val = pads_begin->cast_vector<uint64_t>();
+    const auto pads_end_val = pads_end->cast_vector<uint64_t>();
+    for (size_t i = 0; i < new_pads_begin.size(); ++i) {
+        if (new_pads_begin[i] < 0 || new_pads_end[i] < 0 || strides[i] == 0)
+            return false;
+
+        // Input padding before stride dilation adds pad * stride zeros per spatial axis.
+        const auto conv_b = static_cast<uint64_t>(new_pads_begin[i]);
+        const auto conv_e = static_cast<uint64_t>(new_pads_end[i]);
+        const auto stride = static_cast<uint64_t>(strides[i]);
+        if (pads_begin_val[i + 2] > conv_b / stride || pads_end_val[i + 2] > conv_e / stride)
+            return false;
+
+        new_pads_begin[i] -= static_cast<std::ptrdiff_t>(pads_begin_val[i + 2] * stride);
+        new_pads_end[i] -= static_cast<std::ptrdiff_t>(pads_end_val[i + 2] * stride);
+    }
+    return true;
 }
 }  // namespace
 
@@ -263,16 +296,9 @@ PadFusionConvolutionBackpropData::PadFusionConvolutionBackpropData() {
         if (!can_be_fused(pad, conv, pad_value, pads_begin, pads_end))
             return false;
 
-        auto conv_pads_begin = conv->get_pads_begin();
-        auto conv_pads_end = conv->get_pads_end();
-        auto pads_begin_val = pads_begin->cast_vector<std::ptrdiff_t>();
-        auto pads_end_val = pads_end->cast_vector<std::ptrdiff_t>();
-        for (size_t i = 0; i < conv_pads_begin.size(); i++) {
-            if (conv_pads_begin[i] < pads_begin_val[i + 2] || conv_pads_end[i] < pads_end_val[i + 2])
-                return false;
-            conv_pads_begin[i] -= pads_begin_val[i + 2];
-            conv_pads_end[i] -= pads_end_val[i + 2];
-        }
+        CoordinateDiff conv_pads_begin, conv_pads_end;
+        if (!new_conv_backprop_pad_values(pads_begin, pads_end, conv, conv_pads_begin, conv_pads_end))
+            return false;
 
         auto new_conv = std::make_shared<v1::ConvolutionBackpropData>(data,
                                                                       filter,
@@ -363,16 +389,9 @@ PadFusionGroupConvolutionBackpropData::PadFusionGroupConvolutionBackpropData() {
         if (!can_be_fused(pad, conv, pad_value, pads_begin, pads_end))
             return false;
 
-        auto conv_pads_begin = conv->get_pads_begin();
-        auto conv_pads_end = conv->get_pads_end();
-        auto pads_begin_val = pads_begin->cast_vector<std::ptrdiff_t>();
-        auto pads_end_val = pads_end->cast_vector<std::ptrdiff_t>();
-        for (size_t i = 0; i < conv_pads_begin.size(); i++) {
-            if (conv_pads_begin[i] < pads_begin_val[i + 2] || conv_pads_end[i] < pads_end_val[i + 2])
-                return false;
-            conv_pads_begin[i] -= pads_begin_val[i + 2];
-            conv_pads_end[i] -= pads_end_val[i + 2];
-        }
+        CoordinateDiff conv_pads_begin, conv_pads_end;
+        if (!new_conv_backprop_pad_values(pads_begin, pads_end, conv, conv_pads_begin, conv_pads_end))
+            return false;
 
         auto new_conv = std::make_shared<v1::GroupConvolutionBackpropData>(data,
                                                                            filter,
