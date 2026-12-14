@@ -99,13 +99,15 @@ def _list_to_input_array(value: list, tensor_type: Type) -> Optional[np.ndarray]
         else:
             info = np.iinfo(target_dtype)
             if array.dtype.kind in "biu":
-                in_range = (array >= info.min) & (array <= info.max)  # exact for integers
+                ok = np.all((array >= info.min) & (array <= info.max))  # exact for integers
             else:
-                # info.max + 1 is a power of two, exact as a float, so values that round up to it are rejected
-                in_range = (array >= info.min) & (array < float(info.max + 1))
-            ok = np.all(np.isfinite(array) & in_range & (array == np.trunc(array)))
+                # info.max + 1 is a power of two, exact as a float, so values that round up to it are rejected.
+                # nan and inf fail these comparisons.
+                ok = np.all((array >= info.min) & (array < float(info.max + 1)) & (array == np.trunc(array)))
     if not ok:
         return None
+    if array.dtype.kind in "biu":
+        return array.astype(target_dtype)  # in range, so exact
     try:
         # Built from the original values, so Python ints in a list with floats stay exact (e.g. 2**53 + 1).
         return np.array(value, dtype=target_dtype)
