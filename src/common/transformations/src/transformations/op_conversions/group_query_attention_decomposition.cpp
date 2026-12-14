@@ -97,6 +97,7 @@ ov::pass::GroupQueryAttentionDecomposition::GroupQueryAttentionDecomposition() {
         }
 
         auto new_output_node = decompose(node);
+        ov::copy_runtime_info(node, get_new_nodes());
         ov::replace_node(node, new_output_node);
         return true;
     };

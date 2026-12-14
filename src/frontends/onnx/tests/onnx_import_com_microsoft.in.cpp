@@ -11280,15 +11280,42 @@ void add_gqa_present_grown_outputs(ov::test::TestCase& test_case) {
                            0.80f,  -0.83f, -0.10f, 0.27f,  0.64f,  -0.99f, -0.62f, -0.25f, 0.12f, 0.49f,
                            0.86f,  -0.77f, -0.40f, -0.03f, 0.34f,  0.71f,  -0.92f, -0.55f});
 }
+void add_gqa_present_static_outputs(ov::test::TestCase& test_case) {
+    test_case.add_expected_output<float>(
+        Shape{1, 2, 16},
+        {-0.031502f, -0.058891f, 0.311109f,  -0.096406f, -0.551502f, -0.181502f, 0.188498f,  0.161109f,
+         0.211851f,  -0.372332f, -0.002332f, -0.170765f, -0.308149f, 0.061851f,  0.431851f,  -0.152332f,
+         0.131417f,  -0.190014f, 0.179986f,  -0.070094f, -0.388583f, -0.018583f, -0.023806f, 0.029986f,
+         0.363822f,  -0.464182f, -0.094182f, -0.128015f, -0.156178f, 0.213822f,  0.099853f,  -0.244182f});
+    test_case.add_expected_output<float>(
+        Shape{1, 1, 4, 8},
+        {-0.70f, -0.33f, 0.04f, 0.41f, 0.78f,  -0.85f, -0.48f, -0.11f, 0.26f, 0.63f, -1.00f,
+         -0.63f, -0.26f, 0.11f, 0.48f, 0.85f,  -0.50f, -0.13f, 0.24f,  0.61f, 0.98f, -0.65f,
+         -0.28f, 0.09f,  0.46f, 0.83f, -0.80f, -0.43f, -0.06f, 0.31f,  0.68f, -0.95f});
+    test_case.add_expected_output<float>(
+        Shape{1, 1, 4, 8},
+        {-0.30f, 0.07f, 0.44f, 0.81f,  -0.82f, -0.45f, -0.08f, 0.29f, 0.66f,  -0.97f, -0.60f,
+         -0.23f, 0.14f, 0.51f, 0.88f,  -0.75f, -0.10f, 0.27f,  0.64f, -0.99f, -0.62f, -0.25f,
+         0.12f,  0.49f, 0.86f, -0.77f, -0.40f, -0.03f, 0.34f,  0.71f, -0.92f, -0.55f});
+}
 }  // namespace
 
-// Declared present_key of past + new rows: the cache grows on a static buffer.
+// Declared present_key of past + new rows is only a hint: ORT sizes present as max(past_rows, total_sequence_length).
 OPENVINO_TEST(${BACKEND_NAME}, onnx_model_gqa_present_declared_growing) {
     const auto model = convert_model("com.microsoft/gqa_present_declared_growing.onnx");
-    EXPECT_EQ(model->get_output_partial_shape(1), (PartialShape{1, 1, 6, 8}));
+    EXPECT_TRUE(model->get_output_partial_shape(1)[2].is_dynamic());
     auto test_case = ov::test::TestCase(model, s_device);
     add_gqa_present_growth_inputs(test_case, 6);
     add_gqa_present_grown_outputs(test_case);
+    test_case.run_with_tolerance_as_fp();
+}
+
+// Same declared-growing model on a step that does not grow: present keeps the past rows.
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_gqa_present_declared_growing_static_step) {
+    const auto model = convert_model("com.microsoft/gqa_present_declared_growing.onnx");
+    auto test_case = ov::test::TestCase(model, s_device);
+    add_gqa_present_growth_inputs(test_case, 4);
+    add_gqa_present_static_outputs(test_case);
     test_case.run_with_tolerance_as_fp();
 }
 
@@ -11306,22 +11333,7 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_gqa_present_runtime_capacity_static) {
     const auto model = convert_model("com.microsoft/gqa_present_runtime_capacity.onnx");
     auto test_case = ov::test::TestCase(model, s_device);
     add_gqa_present_growth_inputs(test_case, 4);
-    test_case.add_expected_output<float>(
-        Shape{1, 2, 16},
-        {-0.031502f, -0.058891f, 0.311109f,  -0.096406f, -0.551502f, -0.181502f, 0.188498f,  0.161109f,
-         0.211851f,  -0.372332f, -0.002332f, -0.170765f, -0.308149f, 0.061851f,  0.431851f,  -0.152332f,
-         0.131417f,  -0.190014f, 0.179986f,  -0.070094f, -0.388583f, -0.018583f, -0.023806f, 0.029986f,
-         0.363822f,  -0.464182f, -0.094182f, -0.128015f, -0.156178f, 0.213822f,  0.099853f,  -0.244182f});
-    test_case.add_expected_output<float>(
-        Shape{1, 1, 4, 8},
-        {-0.70f, -0.33f, 0.04f, 0.41f, 0.78f,  -0.85f, -0.48f, -0.11f, 0.26f, 0.63f, -1.00f,
-         -0.63f, -0.26f, 0.11f, 0.48f, 0.85f,  -0.50f, -0.13f, 0.24f,  0.61f, 0.98f, -0.65f,
-         -0.28f, 0.09f,  0.46f, 0.83f, -0.80f, -0.43f, -0.06f, 0.31f,  0.68f, -0.95f});
-    test_case.add_expected_output<float>(
-        Shape{1, 1, 4, 8},
-        {-0.30f, 0.07f, 0.44f, 0.81f,  -0.82f, -0.45f, -0.08f, 0.29f, 0.66f,  -0.97f, -0.60f,
-         -0.23f, 0.14f, 0.51f, 0.88f,  -0.75f, -0.10f, 0.27f,  0.64f, -0.99f, -0.62f, -0.25f,
-         0.12f,  0.49f, 0.86f, -0.77f, -0.40f, -0.03f, 0.34f,  0.71f, -0.92f, -0.55f});
+    add_gqa_present_static_outputs(test_case);
     test_case.run_with_tolerance_as_fp();
 }
 

@@ -643,6 +643,42 @@ TEST(GroupQueryAttentionValues, present_kv_mode_sizes_present_and_is_overridable
     EXPECT_EQ(in_place->get_results()[2]->get_output_partial_shape(0), (PartialShape{1, 2, 5, 8}));
 }
 
+TEST(GroupQueryAttentionValues, present_kv_padding_has_expected_values_wiring_and_metadata) {
+    using op::internal::GroupQueryAttentionPresentKV;
+    for (const auto mode : {GroupQueryAttentionPresentKV::GROWING, GroupQueryAttentionPresentKV::RUNTIME}) {
+        auto model = make_present_kv_model(mode);
+        for (const auto& op : model->get_ordered_ops()) {
+            if (ov::is_type<GroupQueryAttention>(op)) {
+                op->get_rt_info()["gqa_test_marker"] = true;
+            }
+        }
+        decompose(model);
+
+        size_t pads = 0;
+        for (const auto& op : model->get_ordered_ops()) {
+            const auto pad = ov::as_type_ptr<op::v12::Pad>(op);
+            if (!pad) {
+                continue;
+            }
+            ++pads;
+            EXPECT_EQ(pad->get_pad_mode(), op::PadMode::CONSTANT);
+            EXPECT_TRUE(ov::is_type<op::v0::Parameter>(pad->get_input_node_shared_ptr(0)));
+            const auto begin = ov::as_type_ptr<op::v0::Constant>(pad->get_input_node_shared_ptr(1));
+            ASSERT_TRUE(begin);
+            EXPECT_EQ(begin->cast_vector<int64_t>(), (std::vector<int64_t>{0, 0, 0, 0}));
+            if (mode == GroupQueryAttentionPresentKV::GROWING) {
+                const auto end = ov::as_type_ptr<op::v0::Constant>(pad->get_input_node_shared_ptr(2));
+                ASSERT_TRUE(end);
+                EXPECT_EQ(end->cast_vector<int64_t>(), (std::vector<int64_t>{0, 0, 2, 0}));
+            } else {
+                EXPECT_TRUE(ov::is_type<op::v0::Concat>(pad->get_input_node_shared_ptr(2)));
+            }
+            EXPECT_EQ(pad->get_rt_info().count("gqa_test_marker"), 1u);
+        }
+        EXPECT_EQ(pads, 2u);
+    }
+}
+
 TEST(GroupQueryAttentionValues, absent_past_returns_current_kv_as_present) {
     const auto query = std::make_shared<op::v0::Parameter>(element::f32, Shape{1, 4, 3, 8});
     const auto key = std::make_shared<op::v0::Parameter>(element::f32, Shape{1, 2, 3, 8});

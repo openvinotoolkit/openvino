@@ -290,10 +290,12 @@ ov::OutputVector group_query_attention(const ov::frontend::onnx::Node& node) {
             !static_rows(kv_ps) || declared[2] == past_ps[2]) {
             return PresentKV::AUTO;
         }
-        if (declared[2] == past_ps[2] + kv_ps[2]) {
-            return PresentKV::GROWING;
+        // A declared past + new length does not prove the step grows: ORT still returns max(past_rows,
+        // total_sequence_length), so the length is only a hint and the runtime value decides.
+        if (common::is_input_valid(onnx_op_inputs, 6)) {
+            return PresentKV::RUNTIME;
         }
-        return common::is_input_valid(onnx_op_inputs, 6) ? PresentKV::RUNTIME : PresentKV::AUTO;
+        return declared[2] == past_ps[2] + kv_ps[2] ? PresentKV::GROWING : PresentKV::AUTO;
     }();
 
     // smooth_softmax's ONNX schema default is -1, not 0, yet ORT's own CPU/CUDA kernels enable it only when
