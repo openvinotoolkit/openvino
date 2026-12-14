@@ -353,7 +353,7 @@ std::vector<ov::Shape> predict_vm_output_shapes(npu_vm_runtime_handle_t vmRuntim
                                                 const std::vector<std::shared_ptr<ov::ITensor>>& inputTensors,
                                                 const std::vector<std::shared_ptr<ov::ITensor>>& outputTensors,
                                                 const Logger& logger) {
-    logger.debug("predict_output_shapes - started");
+    logger.debug("predict_vm_output_shapes - started");
 
     OPENVINO_ASSERT(vmRuntime != nullptr, "predict_output_shapes requires a valid VM runtime engine");
 
@@ -454,12 +454,12 @@ std::vector<ov::Shape> predict_vm_output_shapes(npu_vm_runtime_handle_t vmRuntim
         }
     }
     if (outputShapeChanged) {
-        logger.debug("predict_output_shapes - output shape change detected");
+        logger.debug("predict_vm_output_shapes - output shape change detected");
     }
 
     if (logger.level() >= ov::log::Level::DEBUG) {
         for (size_t i = 0; i < predictedShapes.size(); ++i) {
-            logger.debug("predict_output_shapes - output %zu predicted shape: %s",
+            logger.debug("predict_vm_output_shapes - output %zu predicted shape: %s",
                         i,
                         predictedShapes[i].to_string().c_str());
         }
