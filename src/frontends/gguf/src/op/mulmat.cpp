@@ -22,7 +22,6 @@
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/op/util/op_types.hpp"
-#include "openvino/op/util/precision_sensitive_attribute.hpp"
 #include "transformations/rt_info/disable_precision_conversion.hpp"
 #include "utils.hpp"
 
@@ -88,8 +87,6 @@ OutputVector translate_mulmat(const NodeContext& context) {
         if (preserve_f32) {
             ov::disable_conversion(node, ov::element::f16);
             ov::disable_conversion(node, ov::element::bf16);
-            ov::mark_as_precision_sensitive(node->input(0));
-            ov::mark_as_precision_sensitive(node->input(1));
         }
         return node;
     };

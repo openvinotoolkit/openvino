@@ -4,23 +4,28 @@
 
 #pragma once
 
+#include "openvino/pass/graph_rewrite.hpp"
 #include "openvino/pass/matcher_pass.hpp"
 
 namespace ov::frontend::gguf::pass {
 
-// ggml_argsort_top_k is a full ARGSORT whose indices are only read through a VIEW of their first k
-// entries. When every consumer of the TopK indices is such a prefix Slice, TopK computes only k.
+// GGML ARGSORT may compute all indices even when consumers need only one common prefix.
+// Before: TopK(data, max_k) -> indices -> Slice(0:k). After: TopK(data, k) -> indices.
 class FuseArgsortTopK : public ov::pass::MatcherPass {
 public:
     OPENVINO_MATCHER_PASS_RTTI("ov::frontend::gguf::pass::FuseArgsortTopK")
     FuseArgsortTopK();
 };
 
-// ggml_conv_1d/ggml_conv_2d lower to IM2COL followed by MUL_MAT with the [OC, IC*KH*KW] kernel.
-// Replaces the unfold (Pad, ExtractImagePatches, layout changes) and MatMul with one Convolution.
-class FuseIm2colMatMulToConvolution : public ov::pass::MatcherPass {
+// GGML convolution lowers to IM2COL plus MUL_MAT; this replaces the matching valid-padded unfold and MatMul.
+// Before: Pad -> ExtractImagePatches -> Transpose -> Reshape -> Transpose -> Reshape ->
+//         Convert? -> Reshape? -> Convert? -> Reshape? -> Convert? -> MatMul.
+// After: Convolution -> Reshape -> [Convert].
+// The fusion requires the translator's layout constants, zero batch/channel padding, static channels and kernel,
+// last-dimension-preserving reshapes, transpose_b=true, transpose_a=false, and singleton MatMul batch dimensions.
+class FuseIm2colMatMulToConvolution : public ov::pass::GraphRewrite {
 public:
-    OPENVINO_MATCHER_PASS_RTTI("ov::frontend::gguf::pass::FuseIm2colMatMulToConvolution")
+    OPENVINO_GRAPH_REWRITE_RTTI("ov::frontend::gguf::pass::FuseIm2colMatMulToConvolution")
     FuseIm2colMatMulToConvolution();
 };
 

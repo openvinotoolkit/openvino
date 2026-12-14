@@ -170,6 +170,7 @@ ov_add_test_target(
         # .gguf load path (get_path_from_any in openvino/frontend/common/path_util.hpp).
         "${OpenVINO_SOURCE_DIR}/src/frontends/common/include"
         "${OpenVINO_SOURCE_DIR}/src/frontends/common/dev_api"
+        "${OpenVINO_SOURCE_DIR}/src/common/conditional_compilation/include"
     ADD_CLANG_FORMAT
     LABELS
         OV UNIT GGUF_FE

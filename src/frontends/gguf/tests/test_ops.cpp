@@ -4692,16 +4692,42 @@ TEST(GGUFOps, MulMatPrecF32SurvivesF16Compression) {
                          .output("out", ov::element::f32, {1, 1, 2, 3})
                          .attr<int>("prec_f32", prec_f32)
                          .build();
-        ov::pass::ConvertPrecision({{ov::element::f32, ov::element::f16}}, {}, true, false, true).run_on_model(model);
-        ASSERT_NO_THROW(model->validate_nodes_and_infer_types());
         std::shared_ptr<ov::Node> matmul;
         for (const auto& node : model->get_ops())
             if (ov::is_type<ov::op::v0::MatMul>(node))
                 matmul = node;
         ASSERT_NE(matmul, nullptr);
+        auto upstream = std::make_shared<ov::op::v0::MatMul>(
+            matmul->input_value(1),
+            ov::op::v0::Constant::create(ov::element::f32,
+                                         {1, 1, 4, 4},
+                                         {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}),
+            false,
+            true);
+        const auto matmul_name = matmul->get_friendly_name();
+        const auto upstream_name = upstream->get_friendly_name();
+        matmul->input(1).replace_source_output(upstream);
+        model->validate_nodes_and_infer_types();
+        EXPECT_FALSE(ov::is_conversion_disabled(upstream, ov::element::f16)) << "before ConvertPrecision";
+        ov::pass::ConvertPrecision({{ov::element::f32, ov::element::f16}}, {}, true, false, true).run_on_model(model);
+        ASSERT_NO_THROW(model->validate_nodes_and_infer_types());
+        std::shared_ptr<ov::Node> converted_upstream;
+        for (const auto& node : model->get_ops()) {
+            if (ov::is_type<ov::op::v0::MatMul>(node)) {
+                if (node->get_friendly_name() == matmul_name)
+                    matmul = node;
+                else if (node->get_friendly_name() == upstream_name)
+                    converted_upstream = node;
+            }
+        }
+        ASSERT_NE(converted_upstream, nullptr);
         const auto expected = prec_f32 ? ov::element::f32 : ov::element::f16;
         EXPECT_EQ(matmul->get_output_element_type(0), expected) << "prec_f32=" << prec_f32;
         EXPECT_EQ(matmul->get_input_element_type(0), expected) << "prec_f32=" << prec_f32;
+        EXPECT_FALSE(ov::is_conversion_disabled(converted_upstream, ov::element::f16)) << "prec_f32=" << prec_f32;
+        for (const auto& param : model->get_parameters()) {
+            EXPECT_FALSE(ov::is_conversion_disabled(param, ov::element::f16)) << param->get_friendly_name();
+        }
     }
 }
 
@@ -5259,10 +5285,21 @@ TEST(GGUFOps, Im2colMatMulFusesToConvolution) {
             for (size_t i = 0; i < w.size(); ++i)
                 w[i] = std::cos(float(i) * 0.29f);
             auto weights = ov::op::v0::Constant::create(ov::element::f32, {1, 1, size_t(OC), size_t(K)}, w);
-            auto patches = std::make_shared<ov::op::v1::Reshape>(
-                std::make_shared<ov::op::v0::Convert>(unfold->get_results()[0]->input_value(0), ov::element::f32),
-                ov::op::v0::Constant::create(ov::element::i64, {4}, std::vector<int64_t>{1, 1, -1, K}),
-                false);
+            ov::Output<ov::Node> patch_input = unfold->get_results()[0]->input_value(0);
+            if (c.dst_type == ov::element::f16) {
+                patch_input = std::make_shared<ov::op::v1::Reshape>(
+                    patch_input,
+                    ov::op::v0::Constant::create(ov::element::i64, {4}, std::vector<int64_t>{1, 1, -1, K}),
+                    false);
+                patch_input = std::make_shared<ov::op::v0::Convert>(patch_input, ov::element::f32);
+            } else {
+                patch_input = std::make_shared<ov::op::v0::Convert>(patch_input, ov::element::f32);
+                patch_input = std::make_shared<ov::op::v1::Reshape>(
+                    patch_input,
+                    ov::op::v0::Constant::create(ov::element::i64, {4}, std::vector<int64_t>{1, 1, -1, K}),
+                    false);
+            }
+            auto patches = patch_input;
             auto matmul = kernel_first ? std::make_shared<ov::op::v0::MatMul>(weights, patches, false, true)
                                        : std::make_shared<ov::op::v0::MatMul>(patches, weights, false, true);
             auto unfused = std::make_shared<ov::Model>(ov::OutputVector{matmul}, unfold->get_parameters());
@@ -5290,6 +5327,43 @@ TEST(GGUFOps, Im2colMatMulFusesToConvolution) {
                             1e-5f);
             }
         }
+    }
+}
+
+TEST(GGUFOps, Im2colMatMulRejectsMismatchedReductionWidth) {
+    auto unfold = SingleOpBuilder()
+                      .op("GGML_OP_IM2COL")
+                      .input("kernel", ov::element::f32, {1, 1, 2, 2})
+                      .input("image", ov::element::f32, {1, 1, 2, 2})
+                      .output("out", ov::element::f32, {1, 1, 1, 4})
+                      .attr<std::vector<int32_t>>("im2col_params", {1, 1, 0, 0, 1, 1, 1})
+                      .attr<ov::element::Type>("dst_type", ov::element::f32)
+                      .build();
+    auto patches = std::make_shared<ov::op::v1::Reshape>(
+        unfold->get_results()[0]->input_value(0),
+        ov::op::v0::Constant::create(ov::element::i64, {4}, std::vector<int64_t>{1, 1, 2, 2}),
+        false);
+    auto weights = ov::op::v0::Constant::create(ov::element::f32, {1, 1, 3, 2}, std::vector<float>(6, 1.f));
+    for (const bool kernel_first : {true, false}) {
+        auto matmul = kernel_first ? std::make_shared<ov::op::v0::MatMul>(weights, patches, false, true)
+                                   : std::make_shared<ov::op::v0::MatMul>(patches, weights, false, true);
+        auto model = std::make_shared<ov::Model>(ov::OutputVector{matmul}, unfold->get_parameters());
+        ov::pass::Manager manager;
+        manager.register_pass<ov::frontend::gguf::pass::FuseIm2colMatMulToConvolution>();
+        manager.run_passes(model);
+        const auto nodes = model->get_ops();
+        EXPECT_EQ(std::count_if(nodes.begin(),
+                                nodes.end(),
+                                [](const auto& node) {
+                                    return ov::is_type<ov::op::v1::Convolution>(node);
+                                }),
+                  0);
+        EXPECT_EQ(std::count_if(nodes.begin(),
+                                nodes.end(),
+                                [](const auto& node) {
+                                    return ov::is_type<ov::op::v0::MatMul>(node);
+                                }),
+                  1);
     }
 }
 

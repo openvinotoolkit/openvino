@@ -4,9 +4,12 @@
 
 #include "pass/ggml_fusions.hpp"
 
+#include <algorithm>
 #include <memory>
+#include <utility>
 #include <vector>
 
+#include "openvino/cc/pass/itt.hpp"
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/rt_info.hpp"
 #include "openvino/op/constant.hpp"
@@ -19,6 +22,7 @@
 #include "openvino/op/slice.hpp"
 #include "openvino/op/topk.hpp"
 #include "openvino/op/transpose.hpp"
+#include "openvino/pass/pattern/op/optional.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "transformations/rt_info/disable_precision_conversion.hpp"
 
@@ -60,40 +64,15 @@ int64_t prefix_length(const ov::op::v8::Slice& slice, const ov::PartialShape& sh
     return prefix;
 }
 
-// The Pad and ExtractImagePatches of the IM2COL translator's unfold, whose [N, OH, OW, IC*KH*KW]
-// output orders each patch (ic, kh, kw) like the ggml kernel. `converts` receives the element-wise
-// Converts (the IM2COL destination type rounding) between the unfold and `output`, nearest first.
-std::shared_ptr<ov::op::v3::ExtractImagePatches> im2col_patches(ov::Output<ov::Node> output, ov::NodeVector& converts) {
-    converts.clear();
-    while (ov::is_type<ov::op::v0::Convert>(output.get_node()) || ov::is_type<ov::op::v1::Reshape>(output.get_node())) {
-        if (ov::is_type<ov::op::v0::Convert>(output.get_node()))
-            converts.push_back(output.get_node_shared_ptr());
-        output = output.get_node()->input_value(0);
-    }
-    const auto t2 = ov::as_type_ptr<ov::op::v1::Transpose>(output.get_node_shared_ptr());
-    const auto r1 = t2 ? ov::as_type_ptr<ov::op::v1::Reshape>(t2->get_input_node_shared_ptr(0)) : nullptr;
-    const auto t1 = r1 ? ov::as_type_ptr<ov::op::v1::Transpose>(r1->get_input_node_shared_ptr(0)) : nullptr;
-    const auto eip = t1 ? ov::as_type_ptr<ov::op::v3::ExtractImagePatches>(t1->get_input_node_shared_ptr(0)) : nullptr;
-    if (!eip || !ov::is_type<ov::op::v1::Pad>(eip->get_input_node_ptr(0)) ||
-        eip->get_auto_pad() != ov::op::PadType::VALID ||
-        constant_values(t2.get(), 1) != std::vector<int64_t>{0, 1, 2, 4, 3} ||
-        constant_values(t1.get(), 1) != std::vector<int64_t>{0, 2, 3, 1})
-        return nullptr;
-    const auto patch = eip->get_sizes();
-    const auto split = constant_values(r1.get(), 1);
-    const auto image = eip->get_input_partial_shape(0);
-    if (split.size() != 5 || image.rank() != 4 || !image[1].is_static() ||
-        split[3] != static_cast<int64_t>(patch[0] * patch[1]) || split[4] != image[1].get_length())
-        return nullptr;
-    return eip;
-}
-
 }  // namespace
 
 FuseArgsortTopK::FuseArgsortTopK() {
-    const auto callback = [](ov::pass::pattern::Matcher& m) {
-        const auto topk = ov::as_type_ptr<ov::op::v11::TopK>(m.get_match_root());
-        if (!topk || !topk->output(0).get_target_inputs().empty() || topk->output(1).get_target_inputs().empty() ||
+    MATCHER_SCOPE(FuseArgsortTopK);
+    using namespace ov::pass::pattern;
+    auto is_fusible_topk = [](const ov::Output<ov::Node>& output) {
+        const auto topk = ov::as_type_ptr<ov::op::v11::TopK>(output.get_node_shared_ptr());
+        OPENVINO_ASSERT(topk, "FuseArgsortTopK: matched node is expected to be TopK");
+        if (!topk->output(0).get_target_inputs().empty() || topk->output(1).get_target_inputs().empty() ||
             topk->get_sort_type() != ov::op::v11::TopK::SortType::SORT_VALUES)
             return false;
         const auto shape = topk->get_output_partial_shape(1);
@@ -110,112 +89,258 @@ FuseArgsortTopK::FuseArgsortTopK() {
                 return false;
             prefix = k;
         }
+        return true;
+    };
+    auto topk_pattern = wrap_type<ov::op::v11::TopK>({any_input(), any_input()}, is_fusible_topk);
+    const auto callback = [](ov::pass::pattern::Matcher& m) {
+        const auto topk = ov::as_type_ptr<ov::op::v11::TopK>(m.get_match_root());
+        OPENVINO_ASSERT(topk, "FuseArgsortTopK: matched node is expected to be TopK");
+        const auto shape = topk->get_output_partial_shape(1);
+        const auto axis = static_cast<int64_t>(topk->get_axis());
+        int64_t prefix = -1;
+        for (const auto& input : topk->output(1).get_target_inputs()) {
+            const auto slice = ov::as_type<ov::op::v8::Slice>(input.get_node());
+            OPENVINO_ASSERT(slice && input.get_index() == 0, "FuseArgsortTopK: matcher accepted a non-Slice consumer");
+            const auto k = prefix_length(*slice, shape, axis);
+            OPENVINO_ASSERT(k > 0 && (prefix == -1 || k == prefix),
+                            "FuseArgsortTopK: matcher accepted incompatible prefix Slices");
+            prefix = k;
+        }
         // Each Slice now spans its whole input, and the sorted prefix is the same.
         topk->set_argument(1, ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {prefix}));
         topk->validate_and_infer_types();
         return true;
     };
-    register_matcher(std::make_shared<ov::pass::pattern::Matcher>(ov::pass::pattern::wrap_type<ov::op::v11::TopK>(),
-                                                                  "FuseArgsortTopK"),
-                     callback);
+    register_matcher(std::make_shared<ov::pass::pattern::Matcher>(topk_pattern, matcher_name), callback);
 }
 
-FuseIm2colMatMulToConvolution::FuseIm2colMatMulToConvolution() {
-    const auto callback = [this](ov::pass::pattern::Matcher& m) {
-        const auto matmul = ov::as_type_ptr<ov::op::v0::MatMul>(m.get_match_root());
-        if (!matmul || matmul->get_transpose_a() || !matmul->get_transpose_b())
-            return false;
-        // MatMul(kernel, patches^T) -> [.., OC, P] (ggml mul_mat(im2col, kernel)), or
-        // MatMul(patches, kernel^T) -> [.., P, OC].
-        bool kernel_first = true;
-        ov::NodeVector converts;
-        auto eip = im2col_patches(matmul->input_value(1), converts);
-        if (!eip) {
-            eip = im2col_patches(matmul->input_value(0), converts);
-            kernel_first = false;
-        }
-        if (!eip)
-            return false;
-        const auto pad = ov::as_type_ptr<ov::op::v1::Pad>(eip->get_input_node_shared_ptr(0));
-        const auto pads_begin = constant_values(pad.get(), 1);
-        const auto pads_end = constant_values(pad.get(), 2);
-        if (pad->get_pad_mode() != ov::op::PadMode::CONSTANT || pads_begin.size() != 4 || pads_end.size() != 4 ||
-            pads_begin[0] != 0 || pads_begin[1] != 0 || pads_end[0] != 0 || pads_end[1] != 0 ||
-            (pad->get_input_size() > 3 && constant_values(pad.get(), 3) != std::vector<int64_t>{0}))
-            return false;
+namespace {
 
-        const auto image = pad->input_value(0);
-        const auto IC = image.get_partial_shape()[1].get_length();
-        const auto KH = static_cast<int64_t>(eip->get_sizes()[0]);
-        const auto KW = static_cast<int64_t>(eip->get_sizes()[1]);
-        const int64_t K = IC * KH * KW;
-        const auto kernel = matmul->input_value(kernel_first ? 0 : 1);
-        const auto kernel_shape = kernel.get_partial_shape();
-        const auto out_shape = matmul->get_output_partial_shape(0);
-        if (!kernel_shape.is_static() || kernel_shape.rank().get_length() < 2 || out_shape.rank().is_dynamic())
-            return false;
-        const auto ks = kernel_shape.to_shape();
-        const auto OC = static_cast<int64_t>(ks[ks.size() - 2]);
-        if (static_cast<int64_t>(ks.back()) != K || static_cast<int64_t>(ov::shape_size(ks)) != OC * K)
-            return false;
-        // MatMul batch axes must be ones so the output is the flat [OC, P] or [P, OC] product.
-        const auto out_rank = out_shape.rank().get_length();
-        for (int64_t i = 0; i + 2 < out_rank; ++i) {
-            if (out_shape[i] != 1)
+class FuseIm2colMatMulToConvolutionMatcher : public ov::pass::MatcherPass {
+public:
+    FuseIm2colMatMulToConvolutionMatcher(bool kernel_first) {
+        MATCHER_SCOPE(FuseIm2colMatMulToConvolution);
+        using namespace ov::pass::pattern;
+        const auto has_values = [](std::vector<int64_t> expected) {
+            return [expected = std::move(expected)](const ov::Output<ov::Node>& output) {
+                const auto constant = ov::as_type_ptr<ov::op::v0::Constant>(output.get_node_shared_ptr());
+                return constant && constant->cast_vector<int64_t>() == expected;
+            };
+        };
+        auto valid_pad = [](const ov::Output<ov::Node>& output) {
+            const auto pad = ov::as_type_ptr<ov::op::v1::Pad>(output.get_node_shared_ptr());
+            if (!pad || pad->get_pad_mode() != ov::op::PadMode::CONSTANT)
                 return false;
-        }
+            const auto image = pad->get_input_partial_shape(0);
+            const auto begin = constant_values(pad.get(), 1);
+            const auto end = constant_values(pad.get(), 2);
+            return image.rank() == 4 && image[1].is_static() && begin.size() == 4 && end.size() == 4 && begin[0] == 0 &&
+                   begin[1] == 0 && end[0] == 0 && end[1] == 0 &&
+                   (pad->get_input_size() <= 3 || constant_values(pad.get(), 3) == std::vector<int64_t>{0});
+        };
+        auto pad_pattern = wrap_type<ov::op::v1::Pad>(valid_pad);
+        auto valid_patches = [](const ov::Output<ov::Node>& output) {
+            const auto patches = ov::as_type_ptr<ov::op::v3::ExtractImagePatches>(output.get_node_shared_ptr());
+            return patches && patches->get_auto_pad() == ov::op::PadType::VALID;
+        };
+        auto patches_pattern = wrap_type<ov::op::v3::ExtractImagePatches>({pad_pattern}, valid_patches);
+        auto valid_t1 = [](const ov::Output<ov::Node>& output) {
+            const auto transpose = ov::as_type_ptr<ov::op::v1::Transpose>(output.get_node_shared_ptr());
+            return transpose && constant_values(transpose.get(), 1) == std::vector<int64_t>{0, 2, 3, 1};
+        };
+        auto t1_pattern = wrap_type<ov::op::v1::Transpose>({patches_pattern, any_input()}, valid_t1);
+        auto split_pattern =
+            wrap_type<ov::op::v1::Reshape>({t1_pattern, wrap_const()}, [](const ov::Output<ov::Node>& output) {
+                const auto split = ov::as_type_ptr<ov::op::v1::Reshape>(output.get_node_shared_ptr());
+                if (!split || !split->get_special_zero())
+                    return false;
+                const auto t1 = ov::as_type_ptr<ov::op::v1::Transpose>(split->get_input_node_shared_ptr(0));
+                if (!t1)
+                    return false;
+                const auto patches = ov::as_type_ptr<ov::op::v3::ExtractImagePatches>(t1->get_input_node_shared_ptr(0));
+                if (!patches)
+                    return false;
+                const auto image = patches->get_input_partial_shape(0);
+                const auto shape = constant_values(split.get(), 1);
+                const auto sizes = patches->get_sizes();
+                return image.rank() == 4 && image[1].is_static() &&
+                       shape == std::vector<int64_t>{0,
+                                                     0,
+                                                     0,
+                                                     static_cast<int64_t>(sizes[0] * sizes[1]),
+                                                     image[1].get_length()};
+            });
+        auto t2_order = wrap_type<ov::op::v0::Constant>(has_values({0, 1, 2, 4, 3}));
+        auto t2_pattern = wrap_type<ov::op::v1::Transpose>({split_pattern, t2_order});
+        auto reshape_shape = wrap_const();
+        auto valid_unfold = [](const ov::Output<ov::Node>& output) {
+            const auto reshape = ov::as_type_ptr<ov::op::v1::Reshape>(output.get_node_shared_ptr());
+            if (!reshape || !reshape->get_special_zero())
+                return false;
+            const auto t2 = ov::as_type_ptr<ov::op::v1::Transpose>(reshape->get_input_node_shared_ptr(0));
+            if (!t2)
+                return false;
+            const auto split = ov::as_type_ptr<ov::op::v1::Reshape>(t2->get_input_node_shared_ptr(0));
+            if (!split)
+                return false;
+            const auto t1 = ov::as_type_ptr<ov::op::v1::Transpose>(split->get_input_node_shared_ptr(0));
+            if (!t1)
+                return false;
+            const auto patches = ov::as_type_ptr<ov::op::v3::ExtractImagePatches>(t1->get_input_node_shared_ptr(0));
+            if (!patches)
+                return false;
+            const auto image = patches->get_input_partial_shape(0);
+            if (image.rank() != 4 || !image[1].is_static())
+                return false;
+            const auto patch = patches->get_sizes();
+            const auto split_dims = constant_values(split.get(), 1);
+            const auto output_dims = constant_values(reshape.get(), 1);
+            const auto channels = image[1].get_length();
+            const auto kernel = static_cast<int64_t>(patch[0] * patch[1]);
+            const auto flattened = channels * kernel;
+            return split_dims == std::vector<int64_t>{0, 0, 0, kernel, channels} &&
+                   output_dims == std::vector<int64_t>{0, 0, 0, flattened};
+        };
+        auto unfold_output_pattern = wrap_type<ov::op::v1::Reshape>({t2_pattern, reshape_shape}, valid_unfold);
+        auto preserves_last_dim = [](const ov::Output<ov::Node>& output) {
+            const auto reshape = ov::as_type_ptr<ov::op::v1::Reshape>(output.get_node_shared_ptr());
+            if (!reshape)
+                return false;
+            const auto input_shape = reshape->get_input_partial_shape(0);
+            const auto output_shape = reshape->get_output_partial_shape(0);
+            return input_shape.rank().is_static() && input_shape.rank().get_length() > 0 &&
+                   output_shape.rank().is_static() && output_shape.rank().get_length() > 0 &&
+                   input_shape[input_shape.rank().get_length() - 1].is_static() &&
+                   output_shape[output_shape.rank().get_length() - 1].is_static() &&
+                   input_shape[input_shape.rank().get_length() - 1] ==
+                       output_shape[output_shape.rank().get_length() - 1];
+        };
+        auto optional_convert_before_reshape = optional<ov::op::v0::Convert>({unfold_output_pattern});
+        auto optional_reshape1 =
+            optional<ov::op::v1::Reshape>({optional_convert_before_reshape, any_input()}, preserves_last_dim);
+        auto optional_convert_after_reshape = optional<ov::op::v0::Convert>({optional_reshape1});
+        auto optional_reshape2 =
+            optional<ov::op::v1::Reshape>({optional_convert_after_reshape, any_input()}, preserves_last_dim);
+        auto optional_convert_after_reshape2 = optional<ov::op::v0::Convert>({optional_reshape2});
+        auto valid_kernel = [](const ov::Output<ov::Node>& output) {
+            const auto shape = output.get_partial_shape();
+            if (!shape.is_static() || shape.size() < 2)
+                return false;
+            const auto dims = shape.to_shape();
+            return std::all_of(dims.begin(),
+                               dims.end() - 2,
+                               [](size_t d) {
+                                   return d == 1;
+                               }) &&
+                   dims[dims.size() - 1] > 0 && dims[dims.size() - 2] > 0;
+        };
+        auto kernel_pattern = any_input(valid_kernel);
+        auto is_matmul = [](const ov::Output<ov::Node>& output) {
+            const auto matmul = ov::as_type_ptr<ov::op::v0::MatMul>(output.get_node_shared_ptr());
+            if (!matmul)
+                return false;
+            if (matmul->get_transpose_a() || !matmul->get_transpose_b())
+                return false;
+            const auto shape = matmul->get_output_partial_shape(0);
+            if (shape.rank().is_dynamic())
+                return false;
+            for (int64_t i = 0; i + 2 < shape.rank().get_length(); ++i) {
+                if (shape[i] != 1)
+                    return false;
+            }
+            return true;
+        };
 
-        const auto weights = register_new_node<ov::op::v1::Reshape>(
-            kernel,
-            ov::op::v0::Constant::create(ov::element::i64, {4}, std::vector<int64_t>{OC, IC, KH, KW}),
-            false);
-        // Rounding commutes with the unfold and its zero padding, so round the image instead.
-        ov::Output<ov::Node> input = image;
-        for (auto it = converts.rbegin(); it != converts.rend(); ++it) {
-            auto rounded = register_new_node<ov::op::v0::Convert>(input, (*it)->get_output_element_type(0));
-            ov::copy_runtime_info(*it, rounded);
-            // Not copied by copy_runtime_info, but it is what keeps the rounding from being folded.
-            const auto& key = ov::DisablePrecisionConversion::get_type_info_static();
-            const auto& source = (*it)->get_rt_info();
-            if (const auto found = source.find(key); found != source.end())
-                rounded->get_rt_info()[key] = found->second;
-            input = rounded;
-        }
-        if (input.get_element_type() != kernel.get_element_type())
-            input = register_new_node<ov::op::v0::Convert>(input, kernel.get_element_type());
-        const auto conv = register_new_node<ov::op::v1::Convolution>(
-            input,
-            weights,
-            eip->get_strides(),
-            ov::CoordinateDiff{static_cast<std::ptrdiff_t>(pads_begin[2]), static_cast<std::ptrdiff_t>(pads_begin[3])},
-            ov::CoordinateDiff{static_cast<std::ptrdiff_t>(pads_end[2]), static_cast<std::ptrdiff_t>(pads_end[3])},
-            ov::Strides{eip->get_rates()[0], eip->get_rates()[1]},
-            ov::op::PadType::EXPLICIT);
-        // [N, OC, OH, OW] -> [OC, N, OH, OW] or [N, OH, OW, OC], then the MatMul's flat layout.
-        const auto transposed = register_new_node<ov::op::v1::Transpose>(
-            conv,
-            ov::op::v0::Constant::create(
-                ov::element::i64,
-                {4},
-                kernel_first ? std::vector<int64_t>{1, 0, 2, 3} : std::vector<int64_t>{0, 2, 3, 1}));
-        std::vector<int64_t> target(static_cast<size_t>(out_rank), 1);
-        target[out_rank - 2] = kernel_first ? OC : -1;
-        target[out_rank - 1] = kernel_first ? -1 : OC;
-        std::shared_ptr<ov::Node> result = register_new_node<ov::op::v1::Reshape>(
-            transposed,
-            ov::op::v0::Constant::create(ov::element::i64, {target.size()}, target),
-            false);
-        if (result->get_output_element_type(0) != matmul->get_output_element_type(0))
-            result = register_new_node<ov::op::v0::Convert>(result, matmul->get_output_element_type(0));
+        auto matmul_pattern =
+            kernel_first ? wrap_type<ov::op::v0::MatMul>({kernel_pattern, optional_convert_after_reshape2}, is_matmul)
+                         : wrap_type<ov::op::v0::MatMul>({optional_convert_after_reshape2, kernel_pattern}, is_matmul);
 
-        result->set_friendly_name(matmul->get_friendly_name());
-        ov::copy_runtime_info(matmul, ov::NodeVector{weights, conv, transposed, result});
-        ov::replace_node(matmul, result);
-        return true;
-    };
-    register_matcher(std::make_shared<ov::pass::pattern::Matcher>(ov::pass::pattern::wrap_type<ov::op::v0::MatMul>(),
-                                                                  "FuseIm2colMatMulToConvolution"),
-                     callback);
+        const auto callback = [=, this](ov::pass::pattern::Matcher& matcher) {
+            const auto& pattern_map = matcher.get_pattern_value_map();
+            const auto matmul = ov::as_type_ptr<ov::op::v0::MatMul>(matcher.get_match_root());
+            const auto eip =
+                ov::as_type_ptr<ov::op::v3::ExtractImagePatches>(pattern_map.at(patches_pattern).get_node_shared_ptr());
+            const auto pad = ov::as_type_ptr<ov::op::v1::Pad>(pattern_map.at(pad_pattern).get_node_shared_ptr());
+            const auto kernel = pattern_map.at(kernel_pattern);
+            OPENVINO_ASSERT(matmul && eip && pad,
+                            "FuseIm2colMatMulToConvolution: typed pattern did not match expected ops");
+
+            const auto image = pad->input_value(0);
+            const auto image_shape = image.get_partial_shape();
+            const auto channels = image_shape[1].get_length();
+            const auto kernel_h = static_cast<int64_t>(eip->get_sizes()[0]);
+            const auto kernel_w = static_cast<int64_t>(eip->get_sizes()[1]);
+            const auto kernel_shape = kernel.get_partial_shape().to_shape();
+            const auto output_channels = static_cast<int64_t>(kernel_shape[kernel_shape.size() - 2]);
+
+            const auto weights = register_new_node<ov::op::v1::Reshape>(
+                kernel,
+                ov::op::v0::Constant::create(ov::element::i64,
+                                             {4},
+                                             std::vector<int64_t>{output_channels, channels, kernel_h, kernel_w}),
+                false);
+
+            ov::Output<ov::Node> input = image;
+            for (const auto& pattern :
+                 {optional_convert_before_reshape, optional_convert_after_reshape, optional_convert_after_reshape2}) {
+                if (!pattern_map.count(pattern))
+                    continue;
+                const auto convert =
+                    ov::as_type_ptr<ov::op::v0::Convert>(pattern_map.at(pattern).get_node_shared_ptr());
+                OPENVINO_ASSERT(convert, "FuseIm2colMatMulToConvolution: matched conversion has unexpected type");
+                auto rounded = register_new_node<ov::op::v0::Convert>(input, convert->get_output_element_type(0));
+                ov::copy_runtime_info(convert, rounded);
+                const auto& key = ov::DisablePrecisionConversion::get_type_info_static();
+                const auto& source = convert->get_rt_info();
+                if (const auto found = source.find(key); found != source.end())
+                    rounded->get_rt_info()[key] = found->second;
+                input = rounded;
+            }
+            if (input.get_element_type() != kernel.get_element_type())
+                input = register_new_node<ov::op::v0::Convert>(input, kernel.get_element_type());
+
+            const auto pads_begin = constant_values(pad.get(), 1);
+            const auto pads_end = constant_values(pad.get(), 2);
+            const auto conv = register_new_node<ov::op::v1::Convolution>(
+                input,
+                weights,
+                eip->get_strides(),
+                ov::CoordinateDiff{static_cast<std::ptrdiff_t>(pads_begin[2]),
+                                   static_cast<std::ptrdiff_t>(pads_begin[3])},
+                ov::CoordinateDiff{static_cast<std::ptrdiff_t>(pads_end[2]), static_cast<std::ptrdiff_t>(pads_end[3])},
+                ov::Strides{eip->get_rates()[0], eip->get_rates()[1]},
+                ov::op::PadType::EXPLICIT);
+            const auto transposed = register_new_node<ov::op::v1::Transpose>(
+                conv,
+                ov::op::v0::Constant::create(
+                    ov::element::i64,
+                    {4},
+                    kernel_first ? std::vector<int64_t>{1, 0, 2, 3} : std::vector<int64_t>{0, 2, 3, 1}));
+            const auto output_rank = matmul->get_output_partial_shape(0).rank().get_length();
+            std::vector<int64_t> target(static_cast<size_t>(output_rank), 1);
+            target[static_cast<size_t>(output_rank - 2)] = kernel_first ? output_channels : -1;
+            target[static_cast<size_t>(output_rank - 1)] = kernel_first ? -1 : output_channels;
+            std::shared_ptr<ov::Node> result = register_new_node<ov::op::v1::Reshape>(
+                transposed,
+                ov::op::v0::Constant::create(ov::element::i64, {target.size()}, target),
+                false);
+            if (result->get_output_element_type(0) != matmul->get_output_element_type(0))
+                result = register_new_node<ov::op::v0::Convert>(result, matmul->get_output_element_type(0));
+
+            result->set_friendly_name(matmul->get_friendly_name());
+            ov::copy_runtime_info(matmul, ov::NodeVector{weights, conv, transposed, result});
+            ov::replace_node(matmul, result);
+            return true;
+        };
+        register_matcher(std::make_shared<ov::pass::pattern::Matcher>(matmul_pattern, matcher_name), callback);
+    }
+};
+
+}  // namespace
+
+FuseIm2colMatMulToConvolution::FuseIm2colMatMulToConvolution() {
+    add_matcher<FuseIm2colMatMulToConvolutionMatcher>(true);
+    add_matcher<FuseIm2colMatMulToConvolutionMatcher>(false);
 }
 
 }  // namespace ov::frontend::gguf::pass
