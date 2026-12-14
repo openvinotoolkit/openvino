@@ -299,7 +299,9 @@ Data as of OpenVINO 2025.4.1 (December 18, 2025).
        FusedGemm
        FusedMatMul
        GatherBlockQuantized
-       GroupQueryAttention
+       GroupQueryAttention                                                     ``num_heads`` must be divisible by ``kv_num_heads``.
+                                                                               The cosine and sine tables must have the same shape. Their
+                                                                               width may be dynamic, up to half the attention head size.
        MatMulIntegerToFloat
        MatMulNBits
        Pad

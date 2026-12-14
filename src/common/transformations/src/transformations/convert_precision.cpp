@@ -12,6 +12,7 @@
 #include "openvino/core/rt_info/weightless_caching_attributes.hpp"
 #include "openvino/core/type/element_iterator.hpp"
 #include "openvino/core/weight_sharing_util.hpp"
+#include "openvino/op/group_query_attention.hpp"
 #include "openvino/op/ops.hpp"
 #include "openvino/pass/constant_folding.hpp"
 #include "openvino/pass/manager.hpp"
@@ -464,6 +465,13 @@ bool ov::pass::ConvertPrecision::run_on_model(const std::shared_ptr<ov::Model>& 
     type_to_fuse_map type_to_fuse{
         {v0::Convert::get_type_info_static(), fuse_type_to_convert},
         {v3::ShapeOf::get_type_info_static(), fuse_type_to_shapeof},
+        {op::internal::GroupQueryAttention::get_type_info_static(),
+         [](const std::shared_ptr<Node>& node, const precisions_map& precisions) {
+             // The ONNX query type determines the local window for right-padded prompts, not the plugin's hint.
+             return as_type<op::internal::GroupQueryAttention>(node.get())->get_local_window_size() > 0 &&
+                    get_original_precision(node) == element::dynamic &&
+                    store_original_type_as_attribute(node, precisions);
+         }},
         {v6::Assign::get_type_info_static(),
          m_store_original_precision_as_rt_attribute ? store_original_type_as_attribute : wrap_into_original_type},
         {v6::ReadValue::get_type_info_static(),

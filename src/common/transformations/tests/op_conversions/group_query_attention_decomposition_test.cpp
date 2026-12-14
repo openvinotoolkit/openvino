@@ -15,6 +15,7 @@
 #include "common_test_utils/test_assertions.hpp"
 #include "openvino/core/except.hpp"
 #include "openvino/core/model.hpp"
+#include "openvino/core/validation_util.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/concat.hpp"
@@ -41,7 +42,10 @@
 #include "openvino/pass/manager.hpp"
 #include "openvino/runtime/tensor.hpp"
 #include "ov_ops/rms.hpp"
+#include "ov_ops/rotary_positional_embeddings.hpp"
+#include "transformations/common_optimizations/fuse_rotary_positional_embeddings.hpp"
 #include "transformations/common_optimizations/rms_fusion.hpp"
+#include "transformations/convert_precision.hpp"
 
 using namespace ov;
 using ov::op::internal::GroupQueryAttention;
@@ -75,6 +79,7 @@ struct GqaParams {
     bool head_sink = false;
     bool causal = true;
     bool shared_kv = false;
+    float scale = 0.f;
     float softcap = 0.0f;
     bool attention_bias = false;
     Dimension bias_kv_len = Dimension::dynamic();
@@ -193,7 +198,7 @@ std::shared_ptr<Model> make_gqa_model(const GqaParams& p) {
     const auto gqa = std::make_shared<GroupQueryAttention>(args,
                                                            NUM_HEADS,
                                                            KV_NUM_HEADS,
-                                                           /*scale*/ 0.0f,
+                                                           p.scale,
                                                            p.do_rotary,
                                                            p.rotary_interleaved,
                                                            p.kv_cache_bit_width,
@@ -398,6 +403,112 @@ std::shared_ptr<op::v13::ScaledDotProductAttention> find_sdpa(const std::shared_
 }
 }  // namespace
 
+TEST(GroupQueryAttentionValues, sdpa_broadcasts_single_kv_head) {
+    auto model = make_gqa_model(GqaParams{"multi_query"}.shape(1, 128));
+    decompose(model);
+    auto sdpa = find_sdpa(model);
+    ASSERT_NE(sdpa, nullptr);
+    EXPECT_EQ(sdpa->get_input_partial_shape(0)[1], Dimension(NUM_HEADS));
+    for (const auto i : {1, 2}) {
+        EXPECT_EQ(sdpa->get_input_partial_shape(i), (PartialShape{1, 1, 128, HEAD_SIZE}));
+    }
+}
+
+TEST(GroupQueryAttentionValues, static_partial_rotary_fuses_prefix_and_suffix) {
+    auto model = make_gqa_model(GqaParams{"partial"}.rotary(false, HEAD_SIZE / 2));
+    decompose(model);
+    EXPECT_EQ(count_ops_of_type<op::v3::ScatterUpdate>(model), 0u);
+    pass::Manager fusion;
+    fusion.register_pass<pass::RoPEFusion>();
+    fusion.run_passes(model);
+    EXPECT_EQ(count_ops_of_type<op::internal::RoPE>(model), 2u);
+    EXPECT_EQ(count_ops_of_type<op::v1::VariadicSplit>(model), 0u);
+    for (const auto& node : model->get_ordered_ops()) {
+        if (const auto rope = as_type_ptr<op::internal::RoPE>(node)) {
+            EXPECT_EQ(rope->get_config().rotary_ndims, static_cast<size_t>(HEAD_SIZE / 2));
+            EXPECT_TRUE(is_type<op::v0::Parameter>(rope->get_input_node_ptr(0)));
+        }
+    }
+}
+
+namespace {
+class ElideGQAMask : public pass::GroupQueryAttentionDecomposition {
+    std::shared_ptr<Node> make_attention_mask(const Output<Node>&,
+                                              const Output<Node>&,
+                                              const Output<Node>&,
+                                              const Output<Node>&,
+                                              const element::Type&,
+                                              bool,
+                                              int64_t,
+                                              const Output<Node>&,
+                                              const Output<Node>&,
+                                              bool,
+                                              float,
+                                              bool,
+                                              const KVCacheMetadata&) override {
+        return nullptr;
+    }
+};
+}  // namespace
+
+TEST(GroupQueryAttentionValues, elided_mask_keeps_explicit_scale_and_causal_attribute) {
+    for (bool causal : {false, true}) {
+        GqaParams params{"scale"};
+        params.causal = causal;
+        params.scale = 2.f;
+        auto model = make_gqa_model(params);
+        pass::Manager manager;
+        manager.register_pass<ElideGQAMask>();
+        manager.run_passes(model);
+        auto sdpa = find_sdpa(model);
+        ASSERT_NE(sdpa, nullptr);
+        ASSERT_EQ(sdpa->get_input_size(), 5u);
+        EXPECT_EQ(sdpa->get_causal(), causal);
+        const auto mask = as_type_ptr<op::v0::Constant>(sdpa->get_input_node_shared_ptr(3));
+        const auto scale = as_type_ptr<op::v0::Constant>(sdpa->get_input_node_shared_ptr(4));
+        ASSERT_NE(mask, nullptr);
+        ASSERT_NE(scale, nullptr);
+        EXPECT_EQ(mask->get_shape(), Shape{});
+        EXPECT_EQ(mask->cast_vector<float>(), std::vector<float>{0.f});
+        EXPECT_EQ(scale->cast_vector<float>(), std::vector<float>{2.f});
+    }
+}
+
+TEST(GroupQueryAttentionValues, padded_prefill_preserves_static_attention_shapes) {
+    for (int64_t past : {0, 32}) {
+        auto model = make_gqa_model(GqaParams{"static_prefill"}.shape(4, past));
+        decompose(model);
+        const auto sdpa = find_sdpa(model);
+        ASSERT_NE(sdpa, nullptr);
+        const auto cols = past ? past : 4;
+        for (auto i : {1, 2}) {
+            EXPECT_EQ(sdpa->get_input_partial_shape(i), (PartialShape{1, 1, cols, HEAD_SIZE}));
+        }
+        EXPECT_EQ(sdpa->get_input_partial_shape(3), (PartialShape{4, cols}));
+    }
+}
+
+TEST(GroupQueryAttentionValues, inference_precision_does_not_move_padded_window) {
+    for (bool lower_to_half : {false, true}) {
+        auto model = make_gqa_model(GqaParams{"window"}.shape(4, 8).window(2));
+        model->get_parameters()[5]->output(0).replace(op::v0::Constant::create(element::i32, {1}, {1}));
+        pass::Manager manager;
+        if (lower_to_half)
+            manager.register_pass<pass::ConvertPrecision>(element::f32, element::f16);
+        manager.register_pass<pass::GroupQueryAttentionDecomposition>();
+        manager.run_passes(model);
+        auto sdpa = find_sdpa(model);
+        ASSERT_NE(sdpa, nullptr);
+        ASSERT_EQ(sdpa->get_input_element_type(0), lower_to_half ? element::f16 : element::f32);
+        const auto mask = ov::util::get_constant_from_source(sdpa->input_value(3));
+        ASSERT_NE(mask, nullptr);
+        ASSERT_EQ(mask->get_shape(), (Shape{4, 8}));
+        const auto values = mask->cast_vector<float>();
+        EXPECT_LT(values[2 * 8], -1000.f);  // Query 2 no longer sees key 0 in an FP32 model's window.
+        EXPECT_EQ(values[2 * 8 + 1], 0.f);
+    }
+}
+
 TEST(GroupQueryAttentionValues, sliding_window_boundary_uses_window_size_constant) {
     constexpr int64_t W = 5;
     auto model = make_gqa_model(GqaParams{"win"}.window(W));
@@ -548,6 +659,23 @@ TEST(GroupQueryAttentionValues, shared_kv_attends_to_past_and_returns_it_as_pres
     }
     // RoPE is applied to Q only: the (empty) key parameter has no consumers.
     EXPECT_TRUE(params[1]->output(0).get_target_inputs().empty());
+}
+
+TEST(GroupQueryAttentionValues, constant_empty_shared_kv_attends_to_existing_cache) {
+    auto model = make_gqa_model(GqaParams{"shared_kv"}.shared().shape(1, 8));
+    auto params = model->get_parameters();
+    for (const auto& param : {params[1], params[2]}) {
+        const auto empty = op::v0::Constant::create(element::f32, param->get_shape(), {});
+        param->output(0).replace(empty);
+        model->remove_parameter(param);
+    }
+    model->validate_nodes_and_infer_types();
+    decompose(model);
+    const auto sdpa = find_sdpa(model);
+    ASSERT_NE(sdpa, nullptr);
+    for (const auto i : {1, 2}) {
+        EXPECT_EQ(sdpa->input_value(i), model->get_results()[i]->input_value(0));
+    }
 }
 
 // An empty (0-row) past still has ORT's max(past_rows, total_sequence_length) capacity contract: total_sequence_length
@@ -871,7 +999,10 @@ TEST(GroupQueryAttentionValues, qk_output_uses_explicit_attention_scores) {
         EXPECT_EQ(count_ops_of_type<op::v13::ScaledDotProductAttention>(model), 0u);
         EXPECT_EQ(count_ops_of_type<op::v0::MatMul>(model), 2u);
         ASSERT_EQ(model->get_results().size(), 4u);
-        const auto scores = model->get_results()[3]->get_input_node_shared_ptr(0);
+        const auto padded_scores = model->get_results()[3]->get_input_node_shared_ptr(0);
+        ASSERT_TRUE(is_type<op::v0::Concat>(padded_scores)) << padded_scores;
+        EXPECT_TRUE(is_type<op::v3::Broadcast>(padded_scores->get_input_node_shared_ptr(1)));
+        const auto scores = padded_scores->get_input_node_shared_ptr(0);
         ASSERT_TRUE(is_type<op::v8::Slice>(scores)) << scores;
         const auto source = scores->get_input_node_shared_ptr(0);
         if (mode == op::internal::GroupQueryAttentionQKOutput::AFTER_SOFTMAX) {
