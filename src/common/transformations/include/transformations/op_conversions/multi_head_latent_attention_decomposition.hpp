@@ -31,7 +31,7 @@ class TRANSFORMATIONS_API MultiHeadLatentAttentionDecomposition;
  * After:
  *   present_kv = ScatterUpdate (batch == 1) or ScatterNDUpdate (batch > 1)
  *                    (Concat(past_kv, zero tail), rows [past_rows, past_rows + S), key)
- *   rows       = Slice(present_kv, [0, total_rows)); for batch > 1 rows >= total_rows[b] are zeroed
+ *   rows       = Slice(present_kv, [0, max(total_rows))); for batch > 1 rows >= total_rows[b] are zeroed
  *   output     = Reshape(Transpose(SDPA(Transpose(Reshape(query)), rows, Slice(rows, v window), mask)))
  *
  * The mask is [B | 1, 1, S, T] with -inf where key j >= min(past_rows + i + 1, total_rows) for query row i.
@@ -76,10 +76,15 @@ protected:
                                                      const ov::element::Type& type,
                                                      bool single_batch);
 
-    // Attention of query [B, N, S, D] over key [B, 1, T, D] / value [B, 1, T, Dv] with an additive mask.
     virtual ov::Output<ov::Node> make_sdpa(const ov::Output<ov::Node>& query,
                                            const ov::Output<ov::Node>& key,
                                            const ov::Output<ov::Node>& value,
                                            const ov::Output<ov::Node>& mask,
                                            float scale);
+
+    // Override just the device op when Q, K, V, mask and scale use the common precision policy.
+    virtual ov::Output<ov::Node> create_sdpa(const ov::OutputVector& inputs, bool causal);
+
+private:
+    ov::Output<ov::Node> sequence_length(const ov::Output<ov::Node>& tensor, int64_t axis, bool scalar);
 };

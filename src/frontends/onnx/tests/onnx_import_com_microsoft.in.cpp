@@ -16,6 +16,7 @@
 // clang-format on
 
 #include "common_test_utils/file_utils.hpp"
+#include "common_test_utils/test_assertions.hpp"
 #include "common_test_utils/test_case.hpp"
 #include "common_test_utils/test_control.hpp"
 #include "onnx_utils.hpp"
@@ -11202,6 +11203,55 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_mla_missing_scale_throws) {
     } catch (...) {
         FAIL() << "Unexpected exception type thrown";
     }
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_mla_rejects_matrix_of_lengths) {
+    ov::frontend::FrontEnd::Ptr frontend;
+    auto input_model = load_model("com.microsoft/mla_seqlens_2d.onnx", &frontend);
+    input_model->set_partial_shape(input_model->get_place_by_tensor_name("seqlens_k"), PartialShape{2, 2});
+    OV_EXPECT_THROW_HAS_SUBSTRING(frontend->convert(input_model), ov::Exception, "one batch axis");
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_mla_rejects_bounded_matrix_of_lengths) {
+    if (!is_graph_iterator_enabled()) {
+        GTEST_SKIP() << "Legacy ONNXModelEditor drops bounded dimensions to unbounded dynamic before op translation.";
+    }
+    ov::frontend::FrontEnd::Ptr frontend;
+    auto input_model = load_model("com.microsoft/mla_seqlens_2d.onnx", &frontend);
+    auto query_place = input_model->get_place_by_tensor_name("query");
+    auto query_shape = input_model->get_partial_shape(query_place);
+    query_shape[0] = 4;
+    input_model->set_partial_shape(query_place, query_shape);
+    input_model->set_partial_shape(input_model->get_place_by_tensor_name("seqlens_k"),
+                                   PartialShape{Dimension(1, 2), Dimension(1, 2)});
+    OV_EXPECT_THROW_HAS_SUBSTRING(frontend->convert(input_model), ov::Exception, "one batch axis");
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_mla_rejects_lengths_axis_other_than_batch) {
+    ov::frontend::FrontEnd::Ptr frontend;
+    auto input_model = load_model("com.microsoft/mla_seqlens_2d.onnx", &frontend);
+    for (const auto* name : {"query", "key"}) {
+        auto place = input_model->get_place_by_tensor_name(name);
+        auto shape = input_model->get_partial_shape(place);
+        shape[0] = 2;
+        input_model->set_partial_shape(place, shape);
+    }
+    input_model->set_partial_shape(input_model->get_place_by_tensor_name("seqlens_k"), PartialShape{2, 3});
+    OV_EXPECT_THROW_HAS_SUBSTRING(frontend->convert(input_model), ov::Exception, "one batch axis");
+}
+
+// ORT accepts any layout of zero elements whose axes are all 1 or the (empty) batch.
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_mla_accepts_empty_batch_matrix_of_lengths) {
+    ov::frontend::FrontEnd::Ptr frontend;
+    auto input_model = load_model("com.microsoft/mla_seqlens_2d.onnx", &frontend);
+    for (const auto* name : {"query", "key", "past_kv"}) {
+        auto place = input_model->get_place_by_tensor_name(name);
+        auto shape = input_model->get_partial_shape(place);
+        shape[0] = 0;
+        input_model->set_partial_shape(place, shape);
+    }
+    input_model->set_partial_shape(input_model->get_place_by_tensor_name("seqlens_k"), PartialShape{0, 0});
+    OV_ASSERT_NO_THROW(std::ignore = frontend->convert(input_model));
 }
 
 namespace {
