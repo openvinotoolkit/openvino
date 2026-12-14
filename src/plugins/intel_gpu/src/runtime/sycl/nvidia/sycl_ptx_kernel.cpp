@@ -74,7 +74,7 @@ const char* layout_name(grid_layout layout) {
     return "unknown";
 }
 
-// %envreg9, which NVVM reads for get_work_dim() and patch_ptx_envreg leaves in place, becomes 3, the rank
+// %envreg9, which NVVM reads for get_work_dim() and rewrite_envregs leaves in place, becomes 3, the rank
 // kernel_selector dispatches with (sycl_ptx_kernel::launch refuses the kernels that read it with any other rank).
 constexpr char work_dim_register[] = "%envreg9";
 constexpr char work_dim_value[] = "3";
@@ -384,33 +384,55 @@ std::shared_ptr<cuda_function> get_cuda_function(const std::shared_ptr<cuda_modu
     return function;
 }
 
-// Where the first %envreg register that ptx[first, last) reads starts, or std::string::npos, with `name` set to the
-// whole register name: %envreg9 and %envreg90 are different registers.
-size_t find_envreg(const std::string& ptx, size_t first, size_t last, std::string& name) {
-    static constexpr char prefix[] = "%envreg";
-    static constexpr size_t len = sizeof(prefix) - 1;
-    const size_t pos = ptx.find(prefix, first);
-    if (pos == std::string::npos || pos + len > last) {
-        return std::string::npos;
-    }
-    size_t end = pos + len;
-    while (end < ptx.size() && std::isdigit(static_cast<unsigned char>(ptx[end]))) {
-        ++end;
-    }
-    name = ptx.substr(pos, end - pos);
-    return pos;
-}
+// NVVM maps OpenCL work-item functions to %envreg special registers that the OpenCL runtime sets up before a launch.
+// cuLaunchKernel never sets them, so they hold garbage when the kernel is launched through CUDA. The encoding, as found
+// in NVVM-generated PTX:
+//     %envreg0-2  global_work_offset[0-2]  (the get_global_id offset addend)
+//     %envreg3-5  global_work_offset[0-2]  (the get_group_id offset addend)
+//     %envreg6-8  num_groups[0-2]          (get_global_size / get_num_groups)
+//     %envreg9    work_dim                 (get_work_dim)
+// The offsets are always 0 in OpenVINO and the group counts are what cuLaunchKernel puts in %nctaid.x/y/z, so
+// rewrite_envregs makes %envreg0-5 0 and %envreg6-8 %nctaid.x/y/z, in the PTX that the kernel cache stores. %envreg9 is
+// left in place: apply_grid_layout replaces it with 3 when it loads the PTX, and the launch refuses a kernel that reads
+// it with an NDRange of another rank. ptx_program refuses PTX that reads any other %envreg.
 
-// Whether ptx[first, last) reads %envreg9 (work_dim_register), the register NVVM reads for get_work_dim().
-bool ptx_reads_work_dim(const std::string& ptx, size_t first, size_t last) {
+// A %envreg register that rewrite_envregs leaves in the PTX: its whole name (%envreg9 is not %envreg90) and where it
+// starts in the rewritten PTX.
+struct envreg_use {
     std::string name;
-    for (size_t pos = find_envreg(ptx, first, last, name); pos != std::string::npos;
-         pos = find_envreg(ptx, pos + name.size(), last, name)) {
-        if (name == work_dim_register) {
-            return true;
+    size_t pos;
+};
+
+// `ptx` with %envreg0-8 replaced as above, in one pass, and the %envreg registers it leaves in `kept`. PTX loaded from
+// the kernel cache has been rewritten already and is returned as it is.
+std::string rewrite_envregs(std::string ptx, std::vector<envreg_use>& kept) {
+    static constexpr char prefix[] = "%envreg";
+    static constexpr size_t prefix_len = sizeof(prefix) - 1;
+    static const char* const replacements[] = {"0", "0", "0", "0", "0", "0", "%nctaid.x", "%nctaid.y", "%nctaid.z"};
+    std::string out;
+    size_t copied = 0;
+    for (size_t pos = ptx.find(prefix); pos != std::string::npos; pos = ptx.find(prefix, pos)) {
+        size_t end = pos + prefix_len;
+        while (end < ptx.size() && std::isdigit(static_cast<unsigned char>(ptx[end]))) {
+            ++end;
         }
+        // Until the first replacement the result is `ptx` itself, so a register keeps its position.
+        const size_t result_pos = out.empty() ? pos : out.size() + (pos - copied);
+        if (end == pos + prefix_len + 1 && ptx[pos + prefix_len] != '9') {
+            out.reserve(ptx.size());
+            out.append(ptx, copied, pos - copied);
+            out += replacements[ptx[pos + prefix_len] - '0'];
+            copied = end;
+        } else {
+            kept.push_back({ptx.substr(pos, end - pos), result_pos});
+        }
+        pos = end;
     }
-    return false;
+    if (out.empty()) {
+        return ptx;
+    }
+    out.append(ptx, copied, std::string::npos);
+    return out;
 }
 
 // `text` with every character that is special in a regular expression escaped.
@@ -425,6 +447,8 @@ struct ptx_entry {
     std::vector<std::string> params;  // one declaration per parameter, in order
     // The block its .reqntid directive requires (reqd_work_group_size), in OpenCL dimension order, or all 0 for none.
     std::array<size_t, 3> required_local_size = {0, 0, 0};
+    size_t params_open = 0;           // index of the '(' that opens the parameter list
+    size_t params_close = 0;          // index of the ')' that closes it
     size_t body_open = 0;             // index of the '{' that opens the body
     size_t body_close = 0;            // index of the '}' that closes it
 };
@@ -439,8 +463,8 @@ bool is_ptx_name_char(char c) {
 
 // The .entry definitions of `ptx`, in order: '.entry', white space, the name ([\w.$]+), optional white space and the
 // parameter list in parentheses. A parameter list holds no ')', so it ends at the first one after '.entry name(';
-// parameters are separated by ',', which neither a declaration nor the comment patch_ptx_local leaves contains. A body
-// can hold nested blocks (call sequences), so it ends at the brace that balances its opening one.
+// parameters are separated by ',', which no declaration contains. A body can hold nested blocks (call sequences), so it
+// ends at the brace that balances its opening one.
 //
 // The PTX is scanned by hand rather than with std::regex: libstdc++ matches a repetition such as [^)]* with one
 // recursive call per character, so a parameter list of a few hundred parameters overflowed the stack of a build thread
@@ -472,6 +496,8 @@ std::vector<ptx_entry> parse_ptx_entries(const std::string& ptx) {
 
         ptx_entry entry;
         entry.name = ptx.substr(name_begin, name_end - name_begin);
+        entry.params_open = i;
+        entry.params_close = list_close;
         const std::string params = ptx.substr(i + 1, list_close - i - 1);
         // An empty list ('.entry name()', possibly with white space) is no parameter, not one empty one.
         size_t start = 0;
@@ -533,30 +559,50 @@ std::vector<ptx_entry> parse_ptx_entries(const std::string& ptx) {
     return entries;
 }
 
-// The alignment patch_ptx_local recorded for a parameter declaration, or 0 if it is not a __local pointer.
+// NVVM declares a __local pointer parameter as '.param .u64 .ptr .shared .align N name', or without the '.align N'.
+// cuModuleLoadData refuses that decoration, so add_dynamic_shared_base removes it from the PTX it loads; the PTX kept
+// and cached holds it, for local_param_alignment to read.
+constexpr char local_decoration[] = " .ptr .shared";
+constexpr char align_decoration[] = " .align ";
+
+// The end of the decimal number that starts at text[pos], or pos if none does.
+size_t skip_digits(const std::string& text, size_t pos) {
+    while (pos < text.size() && std::isdigit(static_cast<unsigned char>(text[pos]))) {
+        ++pos;
+    }
+    return pos;
+}
+
+// The alignment of a parameter declaration NVVM marks as a __local pointer: the N of its '.align N', or 128, the
+// largest alignment an OpenCL type needs (double16, long16), without one. 0 for any other parameter.
 uint32_t local_param_alignment(const std::string& param) {
-    static const std::regex local_align_re(R"(/\*\s*\.ptr\s+\.shared\s+\.align\s+(\d+)\s*\*/)");
-    std::smatch m;
-    return std::regex_search(param, m, local_align_re) ? static_cast<uint32_t>(std::stoul(m[1].str())) : 0U;
+    const size_t pos = param.find(local_decoration);
+    if (pos == std::string::npos) {
+        return 0;
+    }
+    const size_t align = pos + sizeof(local_decoration) - 1;
+    if (param.compare(align, sizeof(align_decoration) - 1, align_decoration) != 0) {
+        return 128;
+    }
+    const size_t digits = align + sizeof(align_decoration) - 1;
+    const size_t end = skip_digits(param, digits);
+    return end == digits ? 128U : static_cast<uint32_t>(std::stoul(param.substr(digits, end - digits)));
 }
 
 // Size in bytes of the parameter a declaration declares, which is what cuLaunchKernel copies for it, or 0 if the
 // declaration has a form this does not read. NVVM declares a scalar or a pointer with its type ('.param .u32 name',
 // '.param .u64 .ptr .global .align 4 name') and a by-value vector or struct as a byte array
-// ('.param .align 16 .b8 name[16]'). The comment patch_ptx_local leaves holds '.align N', so comments are dropped
-// first; the first type in what is left is the element type, and a trailing '[N]' makes it N elements.
+// ('.param .align 16 .b8 name[16]'): the first type is the element type, and a trailing '[N]' makes it N elements.
 uint32_t param_size(const std::string& param) {
-    static const std::regex comment_re(R"(/\*[\s\S]*?\*/)");
     static const std::regex type_re(R"(\.(?:b|u|s|f|bf)(8|16|32|64|128)(x2)?(?![\w$]))");
     static const std::regex array_re(R"(\[\s*(\d{1,9})\s*\]\s*$)");
-    const std::string decl = std::regex_replace(param, comment_re, " ");
     std::smatch type;
-    if (!std::regex_search(decl, type, type_re)) {
+    if (!std::regex_search(param, type, type_re)) {
         return 0;
     }
     uint64_t size = std::stoul(type[1].str()) / 8 * (type[2].matched ? 2 : 1);
     std::smatch array;
-    if (std::regex_search(decl, array, array_re)) {
+    if (std::regex_search(param, array, array_re)) {
         size *= std::stoull(array[1].str());
     }
     return size <= UINT32_MAX ? static_cast<uint32_t>(size) : 0U;
@@ -567,15 +613,32 @@ constexpr char dynamic_shared_symbol[] = "ov_nv_dyn_smem";
 constexpr char dynamic_shared_reg64[] = "%ov_nv_dsm";
 constexpr char dynamic_shared_reg32[] = "%ov_nv_dsm32";
 
+// `params`, a parameter list, with the __local decoration (local_decoration and its '.align N') removed.
+std::string remove_local_decorations(std::string params) {
+    static constexpr size_t decoration_len = sizeof(local_decoration) - 1;
+    static constexpr size_t align_len = sizeof(align_decoration) - 1;
+    for (size_t pos = params.find(local_decoration); pos != std::string::npos;
+         pos = params.find(local_decoration, pos)) {
+        size_t end = pos + decoration_len;
+        if (params.compare(end, align_len, align_decoration) == 0) {
+            end = skip_digits(params, end + align_len);
+        }
+        params.erase(pos, end - pos);
+    }
+    return params;
+}
+
 // Makes the __local parameters of every entry point offsets into the dynamic shared memory. NVVM reads a __local
 // parameter as an address in the .shared window, and which address the dynamic shared memory starts at is not
 // specified by CUDA (in practice right after the static .shared variables). So the PTX declares the dynamic shared
 // memory as an .extern .shared array, aligned for every __local parameter, and each entry point adds its address to
 // the value of each __local parameter right where it loads it; the launch then passes offsets from 0
 // (build_kernel_params). NVVM loads a parameter only with ld.param; any other reference to a __local parameter is
-// refused rather than left to read a wrong address.
-std::string add_dynamic_shared_base(const std::string& ptx) {
-    const auto entries = parse_ptx_entries(ptx);
+// refused rather than left to read a wrong address. The parameter lists of those entry points lose the __local
+// decoration, which cuModuleLoadData refuses; PTX only allows it on entry point parameters, so no other text holds it.
+// `entries` are the entry points of `ptx` (parse_ptx_entries). Returns the PTX to load, or an empty string when no
+// entry point has a __local parameter and `ptx` itself is to be loaded.
+std::string add_dynamic_shared_base(const std::string& ptx, const std::vector<ptx_entry>& entries) {
     uint32_t max_alignment = 0;
     std::string out;
     size_t copied = 0;
@@ -624,7 +687,9 @@ std::string add_dynamic_shared_base(const std::string& ptx) {
             body = std::move(rewritten);
         }
 
-        out.append(ptx, copied, entry.body_open + 1 - copied);
+        out.append(ptx, copied, entry.params_open - copied);
+        out += remove_local_decorations(ptx.substr(entry.params_open, entry.params_close - entry.params_open));
+        out.append(ptx, entry.params_close, entry.body_open + 1 - entry.params_close);
         out += std::string("\n\t.reg .b64 \t") + dynamic_shared_reg64 + ";\n\t.reg .b32 \t" + dynamic_shared_reg32 +
                ";\n\tmov.u64 \t" + dynamic_shared_reg64 + ", " + dynamic_shared_symbol + ";\n\tcvt.u32.u64 \t" +
                dynamic_shared_reg32 + ", " + dynamic_shared_reg64 + ";";
@@ -632,7 +697,7 @@ std::string add_dynamic_shared_base(const std::string& ptx) {
         copied = entry.body_close;
     }
     if (max_alignment == 0) {
-        return ptx;
+        return {};
     }
     out.append(ptx, copied, std::string::npos);
 
@@ -647,8 +712,12 @@ std::string add_dynamic_shared_base(const std::string& ptx) {
 
 }  // anonymous namespace
 
-ptx_program::ptx_program(std::string ptx, int cu_device) : _ptx(std::move(ptx)), _cu_device(cu_device) {
-    for (const auto& entry : parse_ptx_entries(_ptx)) {
+ptx_program::ptx_program(std::string ptx, int cu_device) : _cu_device(cu_device) {
+    // The two passes over the whole PTX: the %envreg registers, then the entry points.
+    std::vector<envreg_use> envregs;
+    _ptx = rewrite_envregs(std::move(ptx), envregs);
+    const auto entries = parse_ptx_entries(_ptx);
+    for (const auto& entry : entries) {
         _entry_points.push_back(entry.name);
         auto& alignments = _local_alignments[entry.name];
         auto& sizes = _param_sizes[entry.name];
@@ -660,54 +729,32 @@ ptx_program::ptx_program(std::string ptx, int cu_device) : _ptx(std::move(ptx)),
             _required_local_sizes[entry.name] = entry.required_local_size;
         }
     }
-    _load_ptx = add_dynamic_shared_base(_ptx);
+    _load_ptx = add_dynamic_shared_base(_ptx, entries);
 
-    // The entry points that read %envreg9 (get_work_dim(), see work_dim_register), which sycl_ptx_kernel::launch
-    // runs with three-dimensional NDRanges only. The text from one .entry or .func to the next is one definition; a
-    // .func that reads the register may be called from any entry point, so it counts against all of them.
-    static const std::regex function_re(R"(\.(entry|func)\b)");
-    static const std::regex entry_name_re(R"(\.entry\s+([\w.$]+))");
-    std::vector<size_t> starts;
-    for (std::sregex_iterator it(_ptx.begin(), _ptx.end(), function_re), end; it != end; ++it) {
-        starts.push_back(static_cast<size_t>(it->position()));
-    }
+    // The registers rewrite_envregs leaves: %envreg9 (get_work_dim(), see work_dim_register), whose entry points
+    // sycl_ptx_kernel::launch runs with three-dimensional NDRanges only, and any other, which the mapping does not
+    // know. cuLaunchKernel sets no %envreg, so a kernel that read one of those would compute with whatever the register
+    // holds; such PTX is refused instead, naming the register: a build fails before kernels_cache stores the PTX, and a
+    // cached binary written by another version fails when it loads. A register outside every entry point body is in a
+    // .func, which any entry point may call, so it counts against all of them.
     bool func_reads_work_dim = false;
-    for (size_t i = 0; i < starts.size(); ++i) {
-        const size_t last = i + 1 < starts.size() ? starts[i + 1] : _ptx.size();
-        if (!ptx_reads_work_dim(_ptx, starts[i], last)) {
-            continue;
-        }
-        std::smatch m;
-        if (std::regex_search(_ptx.cbegin() + starts[i], _ptx.cbegin() + last, m, entry_name_re,
-                              std::regex_constants::match_continuous)) {
-            _work_dim_entry_points.insert(m[1].str());
+    for (const auto& use : envregs) {
+        const auto entry = std::find_if(entries.begin(), entries.end(), [&use](const ptx_entry& e) {
+            return e.body_open < use.pos && use.pos < e.body_close;
+        });
+        const bool in_entry = entry != entries.end();
+        OPENVINO_ASSERT(use.name == work_dim_register,
+                        "[GPU] PTX ", in_entry ? "entry point '" + entry->name + "'" : std::string("function"),
+                        " reads ", use.name, ", which a CUDA launch does not set: only %envreg0-8 (rewrite_envregs)",
+                        " and ", work_dim_register, " (apply_grid_layout) are mapped");
+        if (in_entry) {
+            _work_dim_entry_points.insert(entry->name);
         } else {
             func_reads_work_dim = true;
         }
     }
     if (func_reads_work_dim) {
         _work_dim_entry_points.insert(_entry_points.begin(), _entry_points.end());
-    }
-
-    // patch_ptx_envreg() replaces %envreg0-8 and apply_grid_layout() %envreg9, a mapping read from NVVM's output rather
-    // than documented. cuLaunchKernel sets no %envreg, so a kernel that read any other one would compute with whatever
-    // the register holds. Refuse such PTX instead, naming the register: a build fails before kernels_cache stores the
-    // PTX, and a cached binary written by another version fails when it loads.
-    std::string reg;
-    for (size_t pos = find_envreg(_ptx, 0, _ptx.size(), reg); pos != std::string::npos;
-         pos = find_envreg(_ptx, pos + reg.size(), _ptx.size(), reg)) {
-        if (reg == work_dim_register) {
-            continue;
-        }
-        // The definition the register is in: the last .entry or .func that starts before it.
-        const auto next_def = std::upper_bound(starts.begin(), starts.end(), pos);
-        std::smatch m;
-        const bool in_entry = next_def != starts.begin() &&
-                              std::regex_search(_ptx.cbegin() + *(next_def - 1), _ptx.cend(), m, entry_name_re,
-                                                std::regex_constants::match_continuous);
-        OPENVINO_THROW("[GPU] PTX ", in_entry ? "entry point '" + m[1].str() + "'" : std::string("function"),
-                       " reads ", reg, ", which a CUDA launch does not set: only %envreg0-8 (patch_ptx_envreg) and ",
-                       work_dim_register, " (apply_grid_layout) are mapped");
     }
 
     // The primary context is the one the SYCL CUDA backend runs the device's queues in. Retaining it needs no current
@@ -757,7 +804,7 @@ std::shared_ptr<cuda_module> ptx_program::module(size_t layout_idx, const std::s
                     "[GPU] Invalid work-group layout index ", layout_idx, " for kernel '", requested_by, "'");
     std::call_once(_module_once[layout_idx], [&]() {
         _modules[layout_idx] =
-            load_cuda_module(apply_grid_layout(_load_ptx, static_cast<grid_layout>(layout_idx)), 0, requested_by);
+            load_cuda_module(apply_grid_layout(load_ptx(), static_cast<grid_layout>(layout_idx)), 0, requested_by);
     });
     return _modules[layout_idx];
 }
@@ -773,7 +820,7 @@ std::shared_ptr<cuda_module> ptx_program::capped_module(size_t layout_idx,
         GPU_DEBUG_LOG << "[GPU] JIT-compiling the PTX module of kernel '" << requested_by << "' for "
                       << block_threads << " work-items per work-group, grid layout "
                       << layout_name(static_cast<grid_layout>(layout_idx)) << std::endl;
-        capped = load_cuda_module(apply_grid_layout(_load_ptx, static_cast<grid_layout>(layout_idx)),
+        capped = load_cuda_module(apply_grid_layout(load_ptx(), static_cast<grid_layout>(layout_idx)),
                                   block_threads,
                                   requested_by);
     }
@@ -1142,8 +1189,7 @@ void sycl_ptx_kernel::launch(::sycl::handler& cgh, const kernel_arguments_desc& 
             // __local argument passed to any other parameter would be read as an address it is not.
             OPENVINO_ASSERT(i < _state->local_alignments.size() && _state->local_alignments[i] > 0,
                             "[GPU] Kernel '", _state->kernel_name, "' gets a __local buffer as argument ", i,
-                            ", but its PTX does not declare that parameter as one. A PTX binary cached before the "
-                            "parameter was marked has this form: clear the kernel cache directory");
+                            ", but its PTX does not declare that parameter as one");
             // Both sums are checked before they are formed: a size near 2^64, as a negative size converted to size_t
             // gives, would wrap them, place this argument on top of an earlier one and leave a total small enough to
             // pass the device limit below. Without a wrap, a total beyond the device is refused there.

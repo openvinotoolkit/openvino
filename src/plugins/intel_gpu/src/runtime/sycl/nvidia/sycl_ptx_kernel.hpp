@@ -80,7 +80,7 @@ public:
     const std::vector<std::string>& entry_points() const { return _entry_points; }
 
     // Alignment, by parameter index, that each __local pointer parameter of entry point `kernel_name` needs: the
-    // N of the '.align N' NVVM declares, which patch_ptx_local keeps as a comment. The vector has one entry per
+    // N of the '.align N' NVVM declares, which the PTX the kernel cache stores keeps. The vector has one entry per
     // parameter the entry point declares (none for an empty parameter list), 0 for the parameters that are not
     // __local pointers, and is empty for an entry point the PTX does not have. A __local argument is passed as its
     // offset into the dynamic shared memory, to which the entry point adds the start of that memory (see
@@ -111,12 +111,18 @@ public:
                                                const std::string& requested_by);
 
 private:
-    const std::string _ptx;
+    // The PTX with its %envreg registers rewritten (rewrite_envregs in sycl_ptx_kernel.cpp): what source() returns and
+    // the kernel cache stores. Set once, by the constructor.
+    std::string _ptx;
     const int _cu_device;
     CUctx_st* _cu_context{nullptr};
-    // _ptx with the start of the dynamic shared memory added to every __local parameter (add_dynamic_shared_base):
-    // the text the modules are loaded from. The cache keeps _ptx, so the rewrite is never applied twice.
+    // _ptx with the start of the dynamic shared memory added to every __local parameter and their declarations made
+    // loadable (add_dynamic_shared_base), or empty when no entry point has a __local parameter, which is the usual
+    // case: the modules are then loaded from _ptx itself, without a copy of it (see load_ptx()). The cache keeps
+    // _ptx, so the rewrite is never applied twice.
     std::string _load_ptx;
+    // The text the modules are loaded from.
+    const std::string& load_ptx() const { return _load_ptx.empty() ? _ptx : _load_ptx; }
     // The entry points, the local_param_alignments and param_sizes of each, those that call get_work_dim() and the
     // work-group size each requires, if any, read from the PTX once.
     std::vector<std::string> _entry_points;
