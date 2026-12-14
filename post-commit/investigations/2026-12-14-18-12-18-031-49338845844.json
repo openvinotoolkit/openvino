@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-14-18-12-18-031-49338845844",
+  "timestamp": "2026-12-14T18:12:18Z",
+  "run_id": "49338845844",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49338845844",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "commit_sha": "85387fa68fcdb02783783ed1c460648633f4d60b",
+  "pr_number": "40683",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40683",
+  "author": "mvafin",
+  "category": "Flaky Test",
+  "title": "Windows Samples test_benchmark_app_sub_ms_console_output_only fails average latency below 1.0 ms threshold on CPU",
+  "signature": "test_benchmark_app_sub_ms_console_output_only asserts average latency < 1.0 ms; measured average at or above threshold on shared runner|Flaky Test",
+  "signature_hash": "2d113551d2accd3b",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "Samples",
+      "conclusion": "failure",
+      "symptom": "tests/smoke_tests/test_benchmark_app.py:536 AssertionError: assert 1.45843 < 1.0 for test_benchmark_app_sub_ms_console_output_only[False-C++]; pytest result 1 failed, 205 passed, 13 skipped"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Check status of all jobs exited with code 1 because the upstream Samples job failed"
+    }
+  ],
+  "key_errors": [
+    "E       AssertionError: assert 1.45843 < 1.0",
+    "tests\\smoke_tests\\test_benchmark_app.py:536: AssertionError",
+    "FAILED tests/smoke_tests/test_benchmark_app.py::test_benchmark_app_sub_ms_console_output_only[False-C++] - AssertionError: assert 1.45843 < 1.0",
+    "============ 1 failed, 205 passed, 13 skipped in 163.28s (0:02:43) ============"
+  ],
+  "root_cause": "The test asserts that the average latency of a single-ReLU model on CPU is below 1.0 ms (tests/samples_tests/smoke_tests/test_benchmark_app.py:536). That is a wall-clock threshold, so it depends on runner load and is not a deterministic property of the code. The failing case measured 1.45843 ms while pytest ran with -n auto on a 4-core Windows runner, and the other three parametrizations passed in the same job. The PR (#40683, GGUF Qwen4 support) changes only src/frontends/gguf (68 files), which this benchmark_app test does not exercise. The same test failed on a different commit in run 47836853314 with the same assertion (1.718575 < 1.0), and the related pattern b878ff5ddae8734f (run 47821375288) shows the same timing dependency through the us/ms unit assertion.",
+  "reproduction_steps": "On a Windows CPU machine with a built OpenVINO install: pytest tests/samples_tests/smoke_tests/test_benchmark_app.py -k sub_ms_console_output_only -v. The failure is load-dependent, so reproduce it under parallel load, for example with pytest -n auto on the same test directory.",
+  "recommended_actions": [
+    "Make test_benchmark_app_sub_ms_console_output_only independent of absolute wall-clock latency: assert that the printed unit matches the measured average (us when the average is below 1.0 ms, ms otherwise) instead of asserting avg < 1.0.",
+    "If the absolute threshold must stay, run this test serially (outside the -n auto pool) or add a rerun marker for the Windows Samples job.",
+    "Track recurrence under pattern signature 2d113551d2accd3b; a third occurrence should trigger the timing-test rework above."
+  ],
+  "prevention_strategies": "Avoid asserting absolute timing thresholds on shared CI runners. Derive expectations from the measured values the tool reports, or run timing-sensitive checks without concurrent workers.",
+  "historical_context": "Pattern 2d113551d2accd3b (first seen 2026-12-07 in run 47836853314, commit 68beeef5) has the same signature. Its count is now 2. Related pattern b878ff5ddae8734f (run 47821375288, commit 8d638a07) failed on the same test through the us/ms unit assertion, which comes from the same sub-ms timing dependency."
+}
