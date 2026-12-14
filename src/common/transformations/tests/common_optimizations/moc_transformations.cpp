@@ -114,30 +114,6 @@ TEST(TransformationTests, MOCConvertElimination) {
     EXPECT_EQ(count_ops_of_type<opset12::Constant>(model), 1);
 }
 
-TEST(TransformationTests, MOCUseShapesFalseKeepsOversizedAvgPoolReshapable) {
-    auto model = make_oversized_avg_pool_model();
-    ov::pass::Manager m;
-    m.register_pass<ov::pass::MOCTransformations>(false);
-    m.run_passes(model);
-
-    EXPECT_EQ(count_ops_of_type<ov::op::v14::AvgPool>(model), 1);
-    EXPECT_EQ(count_ops_of_type<ov::op::v1::ReduceMean>(model), 0);
-
-    // The windowed average must survive a reshape after offline conversion.
-    model->reshape(PartialShape{1, 3, 15, 15});
-    EXPECT_EQ(model->get_output_partial_shape(0), PartialShape({1, 3, 2, 2}));
-}
-
-TEST(TransformationTests, MOCUseShapesTrueReplacesOversizedAvgPool) {
-    auto model = make_oversized_avg_pool_model();
-    ov::pass::Manager m;
-    m.register_pass<ov::pass::MOCTransformations>(true);
-    m.run_passes(model);
-
-    EXPECT_EQ(count_ops_of_type<ov::op::v14::AvgPool>(model), 0);
-    EXPECT_EQ(count_ops_of_type<ov::op::v1::ReduceMean>(model), 1);
-}
-
 TEST(TransformationTests, TestModelTensorsConsistencyUseShapesFalse) {
     auto input = std::make_shared<opset12::Parameter>(element::f32, Shape{1});
     auto const1 = opset12::Constant::create(element::f32, Shape{1}, {1});
@@ -210,6 +186,40 @@ TEST_F(TransformationTestsF, MOCTest) {
         model_ref = std::make_shared<ov::Model>(ov::ResultVector{res}, ov::ParameterVector{data, data1});
 
         EXPECT_EQ(weights->get_friendly_name(), weights_ref->get_friendly_name());
+    }
+}
+
+class MOCOversizedAvgPoolTest : public TransformationTestsF {
+public:
+    MOCOversizedAvgPoolTest() {
+        comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
+        comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
+    }
+};
+
+class MOCOversizedAvgPoolReshapeTest : public MOCOversizedAvgPoolTest {
+protected:
+    void TearDown() override {
+        MOCOversizedAvgPoolTest::TearDown();
+        // The windowed average must survive a reshape after offline conversion.
+        model->reshape(PartialShape{1, 3, 15, 15});
+        EXPECT_EQ(model->get_output_partial_shape(0), PartialShape({1, 3, 2, 2}));
+    }
+};
+
+TEST_F(MOCOversizedAvgPoolReshapeTest, UseShapesFalseKeepsAvgPool) {
+    model = make_oversized_avg_pool_model();
+    manager.register_pass<ov::pass::MOCTransformations>(false);
+}
+
+TEST_F(MOCOversizedAvgPoolTest, UseShapesTrueReplacesAvgPoolWithReduceMean) {
+    model = make_oversized_avg_pool_model();
+    manager.register_pass<ov::pass::MOCTransformations>(true);
+    {
+        auto input = std::make_shared<v0::Parameter>(element::f32, Shape{1, 3, 7, 7});
+        auto axes = v0::Constant::create(element::i64, Shape{2}, {2, 3});
+        auto reduce = std::make_shared<v1::ReduceMean>(input, axes, true);
+        model_ref = std::make_shared<Model>(OutputVector{reduce}, ParameterVector{input});
     }
 }
 
