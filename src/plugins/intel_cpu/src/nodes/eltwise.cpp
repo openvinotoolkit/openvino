@@ -1197,6 +1197,14 @@ bool Eltwise::canFuseConvert(const NodePtr& convertNode) {
                 ov::element::f32)) {
         return false;
     }
+#if defined(OPENVINO_ARCH_ARM64)
+    const auto src = convertNode->getOriginalInputPrecisionAtPort(0);
+    const auto dst = convertNode->getOriginalOutputPrecisionAtPort(0);
+    if (src == ov::element::i32 && any_of(dst, ov::element::i8, ov::element::u8)) {
+        // Keep i32 -> i8/u8 narrowing at the Convert boundary to avoid f32 rounding and unsigned clamping.
+        return false;
+    }
+#endif
     // Convert can be fused into Eltwise only if jit implementation is supported
     return EltwiseJitExecutor::supports(m_attrs,
                                         inputShapes.front().getRank(),
