@@ -9,5 +9,7 @@ set(GPU_CUDNN_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/cudnn_context.hpp
     ${CMAKE_CURRENT_LIST_DIR}/cudnn_sdpa_graph.cpp
     ${CMAKE_CURRENT_LIST_DIR}/cudnn_sdpa_graph.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/paged_attention_cudnn.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/paged_attention_cudnn.hpp
     ${CMAKE_CURRENT_LIST_DIR}/primitive_cudnn_base.hpp
 )
