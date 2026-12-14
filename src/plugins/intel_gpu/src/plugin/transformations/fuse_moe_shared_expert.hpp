@@ -37,7 +37,7 @@ public:
 };
 
 /**
- * @brief Fuses a gated shared expert into an MOECompressed (group-compressed experts), absorbing the Add of both outputs.
+ * @brief Fuses a gated shared expert into an MOECompressed (compressed experts), absorbing the Add of both outputs.
  *
  * Before:                                            After:
  *
@@ -64,7 +64,13 @@ public:
  *  - the shared expert reads the MOE input x: the fused node feeds it the same tensor;
  *  - no other consumer of the MOE and the nodes up to the Add: it would keep the routed-only MOE alive and compute the
  *    experts twice, or would receive the shared expert contribution;
- *  - the sigmoid gate, which the kernels always apply to the shared expert.
+ *  - the sigmoid gate, which the kernels always apply to the shared expert;
+ *  - an Add that does not broadcast, as the fused node replaces it;
+ *  - a routed and a shared expert compression the primitive takes (ocl::is_supported_expert_compression), weights without
+ *    a Transpose (it would change the [N, groups, group_size] layout), and u3 for all the shared GEMMs or none, next to
+ *    u3 routed experts only;
+ *  - one shared group size, or per channel in all the shared GEMMs, a multiple of 32 values for OneDNN
+ *    (ocl::is_supported_shared_group_size), and a scalar zero point for u3 weights only.
  * u3 zero points of the shared expert become u8, as OneDNN takes no u3 zero points.
  */
 class FuseMOECompressedSharedExpert : public ov::pass::MatcherPass {

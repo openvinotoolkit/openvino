@@ -230,12 +230,13 @@ FuseMOECompressedSharedExpert::FuseMOECompressedSharedExpert() {
         }
 
         // The shared expert takes 10 more inputs: weights [1, N, groups, group_size], scale / zp [1, N, groups, 1], then the
-        // gate. Its weight types, zero point forms and group size are its own, as it runs on GEMV dispatches of its own if
-        // they differ from the routed ones.
+        // gate. Its weight types, zero point forms and group size are its own: if they differ from the routed ones, the
+        // primitive computes it on GEMV dispatches of its own, or on OneDNN where no GEMV kernel takes it.
         auto config = moe->get_config();
         OutputVector new_inputs = moe->input_values();
         const auto view = [](const std::shared_ptr<ov::Node>& node, ov::Shape shape) {
             const auto constant = ov::as_type_ptr<ov::op::v0::Constant>(node);
+            OPENVINO_ASSERT(constant, "FuseMOECompressedSharedExpert: ", node->get_friendly_name(), " is expected to be a Constant");
             shape.insert(shape.begin(), 1);
             auto result = std::make_shared<ov::op::v0::Constant>(*constant, shape);
             ov::copy_weightless_cache_attr(constant, result);
@@ -280,6 +281,10 @@ FuseMOECompressedSharedExpert::FuseMOECompressedSharedExpert() {
                 return false;
             }
             const auto zero_point = prepare_zero_point(zp, weight_type);
+            // The u3 -> u8 conversion is left unfolded if it can't be evaluated: the fused node takes constants only.
+            if (has_zp && !ov::as_type_ptr<ov::op::v0::Constant>(zero_point)) {
+                return false;
+            }
             groups[i] = w_shape[1];
             group_sizes[i] = w_shape[2];
             shared_compression[i] = {weight_type, scale->get_output_element_type(0), zero_point->get_output_element_type(0)};
@@ -305,12 +310,13 @@ FuseMOECompressedSharedExpert::FuseMOECompressedSharedExpert() {
         const bool routed_u3 = moe->get_input_element_type(kRoutedWeightInputs.front()) == ov::element::u3;
         const bool u3_ok = shared_u3 == 0 || (shared_u3 == 3 && routed_u3);
         // One group size for all the shared GEMMs, or a single group in each (per channel), as for the routed experts. The
-        // primitive decodes the shared expert on a GEMV kernel that takes it, on OneDNN otherwise.
+        // primitive decodes the shared expert on a GEMV kernel that takes it, on OneDNN otherwise, and prefills it on OneDNN,
+        // whose groups (K for per channel) are multiples of 32 values.
         const bool per_channel = std::all_of(groups.begin(), groups.end(), [](size_t n) {
             return n == 1;
         });
         const bool same_group_size = group_sizes[0] == group_sizes[1] && group_sizes[1] == group_sizes[2];
-        const bool group_size_ok = per_channel || same_group_size;
+        const bool group_size_ok = (per_channel || same_group_size) && std::all_of(group_sizes.begin(), group_sizes.end(), ocl::is_supported_shared_group_size);
         if (!u3_ok || !group_size_ok) {
             return false;
         }

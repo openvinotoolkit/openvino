@@ -62,6 +62,11 @@ struct moe_3gemm_swiglu_opt : public ImplementationManager {
                 gemms[gemm] = {layout_of(first).data_type,
                                layout_of(first + 1).data_type,
                                gemm_has_zp(config.has_zp, zp) ? ov::element::Type(zp.data_type) : ov::element::Type(ov::element::dynamic)};
+                // One scale per group: the weights hold group_size elements per scale
+                const size_t scale_count = layout_of(first + 1).count();
+                if (shared && (scale_count == 0 || !is_supported_shared_group_size(layout_of(first).count() / scale_count))) {
+                    return false;
+                }
             }
             if (!is_supported_expert_compression(gemms)) {
                 return false;

@@ -6,7 +6,8 @@
 
 #include <gtest/gtest.h>
 
-#include <array>
+#include <string>
+#include <vector>
 
 #include "common_test_utils/ov_test_utils.hpp"
 #include "openvino/core/model.hpp"
@@ -27,12 +28,6 @@ constexpr size_t num_experts = 2;
 constexpr size_t hidden_size = 64;
 constexpr size_t inter_size = 32;
 constexpr size_t group_size = 32;
-
-// MOECompressed GEMM3 inputs: gate/up/down weights at 3/6/9, their zero points at 5/8/11.
-constexpr std::array<size_t, 3> weight_inputs{3, 6, 9};
-constexpr std::array<size_t, 3> zp_inputs{5, 8, 11};
-// Shared expert gate/up/down weights
-constexpr std::array<size_t, 3> shared_weight_inputs{12, 15, 18};
 
 // An element::dynamic zero-point type builds the symmetric placeholder (has_zp=false). A shared expert of
 // shared_weight_type, with zero points of that type, is added unless it is element::dynamic; mark_shared marks its
@@ -97,78 +92,82 @@ std::shared_ptr<ov::Node> moe_input(const std::shared_ptr<ov::Model>& model, siz
     return model->get_results().at(0)->get_input_node_shared_ptr(0)->get_input_node_shared_ptr(index);
 }
 
-// The fixture catches a missing mark but not an extra one, so Constants that must stay unmarked are checked explicitly.
-class KeepMOE3GemmConstPrecisionTest : public TransformationTestsF {
+// Routed weight and zero point types, and the type of a shared expert's weights and zero points (element::dynamic: none,
+// as the zero point type for a symmetric placeholder). The GPU ConvertPrecision converts i4/u4 constants to 8 bits, so
+// exactly the 4-bit ones are marked.
+struct KeepPrecisionCase {
+    std::string name;
+    ov::element::Type weights;
+    ov::element::Type zero_points;
+    ov::element::Type shared = ov::element::dynamic;
+};
+
+bool is_4bit(ov::element::Type type) {
+    return type == ov::element::u4 || type == ov::element::i4;
+}
+
+std::shared_ptr<ov::Model> make_moe_model(const KeepPrecisionCase& c, bool marked) {
+    return make_moe_model(c.weights, c.zero_points, marked && is_4bit(c.weights), marked && is_4bit(c.zero_points), c.shared, marked && is_4bit(c.shared));
+}
+
+std::string case_name(const testing::TestParamInfo<KeepPrecisionCase>& info) {
+    return info.param.name;
+}
+
+// The fixture catches a missing mark but not an extra one, so Constants that must stay unmarked are checked by
+// KeepMOE3GemmConstPrecisionUnmarkedTest.
+class KeepMOE3GemmConstPrecisionTest : public testing::WithParamInterface<KeepPrecisionCase>, public TransformationTestsF {
 protected:
     void SetUp() override {
         TransformationTestsF::SetUp();
+        model = make_moe_model(GetParam(), false);
+        model_ref = make_moe_model(GetParam(), true);
         manager.register_pass<KeepMOE3GemmConstPrecision>();
     }
 };
 
-void run_pass_and_expect_unmarked(const std::shared_ptr<ov::Model>& model, const std::array<size_t, 3>& inputs) {
+class KeepMOE3GemmConstPrecisionUnmarkedTest : public testing::TestWithParam<KeepPrecisionCase> {};
+
+}  // namespace
+
+TEST_P(KeepMOE3GemmConstPrecisionTest, Marked) {}
+
+TEST_P(KeepMOE3GemmConstPrecisionUnmarkedTest, Unmarked) {
+    const auto& c = GetParam();
+    const auto model = make_moe_model(c, false);
     ov::pass::Manager manager;
     manager.register_pass<KeepMOE3GemmConstPrecision>();
     manager.run_passes(model);
 
-    for (const auto index : inputs) {
-        EXPECT_FALSE(ov::is_keep_const_precision(moe_input(model, index))) << "MOECompressed input " << index;
+    // MOECompressed GEMM3 inputs: routed gate/up/down weights at 3/6/9 and zero points at 5/8/11, the shared expert's at
+    // 12/15/18 and 14/17/20.
+    const auto expect_unmarked_if_not_4bit = [&](ov::element::Type type, const std::vector<size_t>& inputs) {
+        if (is_4bit(type)) {
+            return;
+        }
+        for (const auto index : inputs) {
+            EXPECT_FALSE(ov::is_keep_const_precision(moe_input(model, index))) << "MOECompressed input " << index;
+        }
+    };
+    expect_unmarked_if_not_4bit(c.weights, {3, 6, 9});
+    expect_unmarked_if_not_4bit(c.zero_points, {5, 8, 11});
+    if (c.shared != ov::element::dynamic) {
+        expect_unmarked_if_not_4bit(c.shared, {12, 15, 18, 14, 17, 20});
     }
 }
 
-}  // namespace
+const std::vector<KeepPrecisionCase> keep_precision_cases{
+    // GGUF Q4_1/Q4_K import: u4 weights with u8 zero points
+    {"U4WeightsWithU8ZeroPoints", ov::element::u4, ov::element::u8},
+    {"U4WeightsWithU4ZeroPoints", ov::element::u4, ov::element::u4},
+    {"SymmetricI4Weights", ov::element::i4, ov::element::dynamic},
+    {"U8Weights", ov::element::u8, ov::element::u8},
+    {"U3Weights", ov::element::u3, ov::element::u8},
+    // The routed and the shared experts are marked independently
+    {"I4WeightsWithU8SharedExpert", ov::element::i4, ov::element::dynamic, ov::element::u8},
+    {"U4SharedExpertNextToU8Weights", ov::element::u8, ov::element::u8, ov::element::u4},
+    {"U4SharedExpertNextToU3Weights", ov::element::u3, ov::element::u8, ov::element::u4},
+};
 
-// GGUF Q4_1/Q4_K import: u4 weights with u8 zero points.
-TEST_F(KeepMOE3GemmConstPrecisionTest, U4WeightsWithU8ZeroPoints) {
-    model = make_moe_model(ov::element::u4, ov::element::u8);
-    model_ref = make_moe_model(ov::element::u4, ov::element::u8, /*mark_weights=*/true);
-}
-
-TEST_F(KeepMOE3GemmConstPrecisionTest, U4WeightsWithU4ZeroPoints) {
-    model = make_moe_model(ov::element::u4, ov::element::u4);
-    model_ref = make_moe_model(ov::element::u4, ov::element::u4, /*mark_weights=*/true, /*mark_zero_points=*/true);
-}
-
-TEST_F(KeepMOE3GemmConstPrecisionTest, SymmetricI4Weights) {
-    model = make_moe_model(ov::element::i4, ov::element::dynamic);
-    model_ref = make_moe_model(ov::element::i4, ov::element::dynamic, /*mark_weights=*/true);
-}
-
-// The 4-bit routed weights keep their precision next to an 8-bit shared expert.
-TEST_F(KeepMOE3GemmConstPrecisionTest, I4WeightsWithU8SharedExpert) {
-    model = make_moe_model(ov::element::i4, ov::element::dynamic, false, false, ov::element::u8);
-    model_ref = make_moe_model(ov::element::i4, ov::element::dynamic, /*mark_weights=*/true, false, ov::element::u8);
-}
-
-// A 4-bit shared expert keeps its precision whatever the routed weight type is.
-TEST_F(KeepMOE3GemmConstPrecisionTest, U4SharedExpertNextToU8Weights) {
-    model = make_moe_model(ov::element::u8, ov::element::u8, false, false, ov::element::u4);
-    model_ref = make_moe_model(ov::element::u8, ov::element::u8, false, false, ov::element::u4, /*mark_shared=*/true);
-}
-
-TEST_F(KeepMOE3GemmConstPrecisionTest, U4SharedExpertNextToU3Weights) {
-    model = make_moe_model(ov::element::u3, ov::element::u8, false, false, ov::element::u4);
-    model_ref = make_moe_model(ov::element::u3, ov::element::u8, false, false, ov::element::u4, /*mark_shared=*/true);
-}
-
-TEST(KeepMOE3GemmConstPrecisionUnmarkedTest, U8ZeroPoints) {
-    run_pass_and_expect_unmarked(make_moe_model(ov::element::u4, ov::element::u8), zp_inputs);
-}
-
-TEST(KeepMOE3GemmConstPrecisionUnmarkedTest, SymmetricZeroPointPlaceholders) {
-    run_pass_and_expect_unmarked(make_moe_model(ov::element::i4, ov::element::dynamic), zp_inputs);
-}
-
-// 8-bit weights are never unpacked, so the pass leaves them alone.
-TEST(KeepMOE3GemmConstPrecisionUnmarkedTest, U8Weights) {
-    run_pass_and_expect_unmarked(make_moe_model(ov::element::u8, ov::element::u8), weight_inputs);
-}
-
-// ConvertPrecision leaves u3 constants alone too.
-TEST(KeepMOE3GemmConstPrecisionUnmarkedTest, U3Weights) {
-    run_pass_and_expect_unmarked(make_moe_model(ov::element::u3, ov::element::u8), weight_inputs);
-}
-
-TEST(KeepMOE3GemmConstPrecisionUnmarkedTest, U8SharedExpertWeights) {
-    run_pass_and_expect_unmarked(make_moe_model(ov::element::i4, ov::element::dynamic, false, false, ov::element::u8), shared_weight_inputs);
-}
+INSTANTIATE_TEST_SUITE_P(KeepMOE3GemmConstPrecision, KeepMOE3GemmConstPrecisionTest, testing::ValuesIn(keep_precision_cases), case_name);
+INSTANTIATE_TEST_SUITE_P(KeepMOE3GemmConstPrecision, KeepMOE3GemmConstPrecisionUnmarkedTest, testing::ValuesIn(keep_precision_cases), case_name);

@@ -48,8 +48,11 @@ inline bool is_supported_expert_compression(const std::array<MoeGemmCompression,
             return false;
         }
         const bool has_zp = gemm.zp != ov::element::dynamic;
-        // Signedness and zero points are per GEMV kernel: gate and up share one, down has its own
-        if (i == 1 && (is_signed(gemm.weight) != is_signed(gemms[0].weight) || has_zp != (gemms[0].zp != ov::element::dynamic))) {
+        // Signedness and zero points are per GEMV kernel: gate and up share one, down has its own. Gate and up also share
+        // the weight width: the batched GEMV stages one SLM copy of the activations for both, in the layout of the gate
+        // width (interleaved for 4-bit weights), so an up GEMM of another width would read them out of order.
+        if (i == 1 && (is_signed(gemm.weight) != is_signed(gemms[0].weight) || has_zp != (gemms[0].zp != ov::element::dynamic) ||
+                       gemm.weight.bitwidth() != gemms[0].weight.bitwidth())) {
             return false;
         }
         if (has_zp) {
@@ -64,6 +67,13 @@ inline bool is_supported_expert_compression(const std::array<MoeGemmCompression,
         }
     }
     return true;
+}
+
+// Whether the moe_3gemm_swiglu_opt primitive takes a shared expert of this group size (the K-elements per scale; K for a
+// per-channel GEMM). The shared expert runs on OneDNN for prefill, and for decode where no GEMV kernel takes it, and
+// OneDNN weight scales take groups of a multiple of 32 values (onednn_matmul::w_scale).
+inline bool is_supported_shared_group_size(size_t group_size) {
+    return group_size > 0 && group_size % 32 == 0;
 }
 
 }  // namespace ov::intel_gpu::ocl

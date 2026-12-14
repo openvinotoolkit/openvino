@@ -1594,6 +1594,9 @@ public:
         }
 
         OPENVINO_ASSERT(addr.shared_weight[0], "MoE shared expert enabled (num_shared_expert > 0) but shared weight buffers are not bound");
+        // Set by init_shared_expert() for a primitive with all the shared expert inputs
+        OPENVINO_ASSERT(_shared_gate_up_group_size > 0 && _shared_down_group_size > 0,
+                        "MoE shared expert group sizes are not initialized: the primitive lacks shared expert inputs");
 
         _shared_intermediate_size = static_cast<int>(addr.shared_weight[0]->get_layout().count() / _hidden_size);
         auto eng = engine.get_onednn_engine();

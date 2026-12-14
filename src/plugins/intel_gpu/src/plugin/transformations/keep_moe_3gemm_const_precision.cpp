@@ -57,21 +57,23 @@ KeepMOE3GemmConstPrecision::KeepMOE3GemmConstPrecision() {
             return false;
         }
 
-        // ConvertPrecision unpacks only 4-bit constants, so wider weights and zero points need no protection.
-        auto enable_if_4bit = [&](const std::shared_ptr<Node>& pattern_node) {
-            if (pattern_map.count(pattern_node) == 0) {
-                return;
-            }
-            const auto node = pattern_map.at(pattern_node).get_node_shared_ptr();
+        // The GPU ConvertPrecision converts i4/u4 constants to 8 bits (int_convert_precision_map): of the weight and zero
+        // point types, only these need protection, not u3 or the 8-bit ones.
+        const auto enable_if_4bit = [](const std::shared_ptr<Node>& node) {
             const auto et = node->get_output_element_type(0);
             if (et == ov::element::u4 || et == ov::element::i4) {
                 ov::enable_keep_const_precision(node);
             }
         };
 
-        for (const auto& pattern_node :
-             {wei_0_m, zp_0_m, wei_1_m, zp_1_m, wei_2_m, zp_2_m, sh_gate_wei_m, sh_gate_zp_m, sh_up_wei_m, sh_up_zp_m, sh_down_wei_m, sh_down_zp_m}) {
-            enable_if_4bit(pattern_node);
+        // The routed experts' constants are in both branches of the pattern, the shared expert's only in the 22-input one
+        for (const auto& pattern_node : {wei_0_m, zp_0_m, wei_1_m, zp_1_m, wei_2_m, zp_2_m}) {
+            enable_if_4bit(pattern_map.at(pattern_node).get_node_shared_ptr());
+        }
+        if (pattern_map.count(sh_gate_wei_m)) {
+            for (const auto& pattern_node : {sh_gate_wei_m, sh_gate_zp_m, sh_up_wei_m, sh_up_zp_m, sh_down_wei_m, sh_down_zp_m}) {
+                enable_if_4bit(pattern_map.at(pattern_node).get_node_shared_ptr());
+            }
         }
         // Only rt_info is set: the graph is unchanged
         return false;

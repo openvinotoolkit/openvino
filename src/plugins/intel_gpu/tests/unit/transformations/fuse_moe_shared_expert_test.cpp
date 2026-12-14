@@ -655,7 +655,13 @@ INSTANTIATE_TEST_SUITE_P(
         SharedExpertCase{"SharedU3NextToU4Routed", with_compression({}, all_gemms({element::u3}))},
         SharedExpertCase{"SharedU8ScalarZeroPoint", with_compression({}, all_gemms({element::u8, true, 128, element::u8, true}))},
         SharedExpertCase{"SharedPartlyU3",
-                         with_compression(routed_u3, {GemmCompression{element::u3}, GemmCompression{element::u3}, GemmCompression{element::u8}})}),
+                         with_compression(routed_u3, {GemmCompression{element::u3}, GemmCompression{element::u3}, GemmCompression{element::u8}})},
+        // OneDNN, which prefills the shared expert, takes groups of a multiple of 32 values only
+        SharedExpertCase{"SharedGroupSizeNotMultipleOf32", with_compression({}, all_gemms(GemmCompression{element::u4, true, 16}))},
+        // Gate and up of other weight widths (NNCF mixed precision): the batched GEMV stages the activations for both in
+        // the layout of the gate width
+        SharedExpertCase{"SharedGateUpWidth", with_compression({}, {GemmCompression{}, GemmCompression{element::u8}, GemmCompression{}})},
+        SharedExpertCase{"RoutedGateUpWidth", with_compression({GemmCompression{}, GemmCompression{element::u8}, GemmCompression{}}, {})}),
     case_name);
 
 // Another consumer of the MOE would keep it alive next to the fused node, computing the experts twice.
