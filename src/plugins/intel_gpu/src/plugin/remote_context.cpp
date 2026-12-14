@@ -13,6 +13,7 @@
 #include "intel_gpu/runtime/itt.hpp"
 #include "intel_gpu/runtime/device_query.hpp"
 #include "intel_gpu/runtime/utils.hpp"
+#include <limits>
 #include <memory>
 
 namespace ov::intel_gpu {
@@ -128,7 +129,10 @@ RemoteContextImpl::RemoteContextImpl(const std::map<std::string, RemoteContextIm
 #ifdef OV_GPU_WITH_SYCL_RT
     // The SYCL device detector creates sub-devices in SYCL contexts of their own, so a tile of the user context can't be selected.
     OPENVINO_ASSERT(target_tile_id == -1, "[GPU] tile_id is not supported for a shared context with the SYCL runtime");
-    cldnn::device_query query(cldnn::engine_types::sycl, cldnn::runtime_types::sycl, context_id, nullptr, ctx_device_id, target_tile_id, initialize_devices);
+    // An out-of-range tile ID makes the detector skip all sub-devices, so only the device of the user context is returned
+    // even if that device can be partitioned.
+    constexpr int skip_sub_devices = std::numeric_limits<int>::max();
+    cldnn::device_query query(cldnn::engine_types::sycl, cldnn::runtime_types::sycl, context_id, nullptr, ctx_device_id, skip_sub_devices, initialize_devices);
 #else
     // Always use OCL for device query
     // Query will return devices compatible with default runtime

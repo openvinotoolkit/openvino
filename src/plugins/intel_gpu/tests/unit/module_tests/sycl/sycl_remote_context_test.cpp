@@ -17,6 +17,7 @@
 #include "openvino/runtime/make_tensor.hpp"
 #include "runtime/sycl/sycl_engine.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <functional>
 #include <map>
@@ -562,6 +563,45 @@ TEST_F(sycl_remote_shared_context, multi_device_context) {
     auto shared = create_shared_context(params_with(0, &other_queue));
     EXPECT_THROW(shared->get_engine().create_stream(::tests::get_test_default_config(shared->get_engine()), shared->get_external_queue()),
                  ov::Exception);
+}
+
+// A GPU that can be partitioned into NUMA tiles reports its sub-devices in addition to itself, which must not make
+// sharing a context of the root device fail. Skipped when no GPU of the platform can be partitioned.
+TEST_F(sycl_remote_shared_context, shares_context_of_partitionable_device) {
+    using namespace ::sycl::info;
+    const auto is_partitionable = [](const ::sycl::device& device) {
+        if (device.get_info<device::partition_max_sub_devices>() == 0) {
+            return false;
+        }
+        const auto props = device.get_info<device::partition_properties>();
+        const auto domains = device.get_info<device::partition_affinity_domains>();
+        const auto has_domain = [&](partition_affinity_domain domain) {
+            return std::find(domains.begin(), domains.end(), domain) != domains.end();
+        };
+        return std::find(props.begin(), props.end(), partition_property::partition_by_affinity_domain) != props.end() &&
+               has_domain(partition_affinity_domain::numa) && has_domain(partition_affinity_domain::next_partitionable);
+    };
+
+    const auto& test_device = get_user_device();
+    std::optional<::sycl::device> root;
+    for (const auto& device : test_device.get_platform().get_devices()) {
+        if (device.is_gpu() && device.get_backend() == test_device.get_backend() && is_partitionable(device)) {
+            root = device;
+            break;
+        }
+    }
+    if (!root) {
+        GTEST_SKIP() << "No GPU that can be partitioned into NUMA tiles";
+    }
+
+    ::sycl::context root_context(*root);
+    ov::AnyMap params{ov::intel_gpu::context_type(ov::intel_gpu::ContextType::SYCL),
+                      ov::intel_gpu::ocl_context(static_cast<ov::intel_gpu::gpu_handle_param>(&root_context))};
+    std::shared_ptr<RemoteContextImpl> shared;
+    OV_ASSERT_NO_THROW(shared = create_shared_context(params));
+    const auto& engine = cldnn::downcast<const cldnn::sycl::sycl_engine>(shared->get_engine());
+    EXPECT_TRUE(engine.get_sycl_device() == *root);
+    EXPECT_TRUE(engine.get_sycl_context() == root_context);
 }
 
 #endif  // OV_GPU_WITH_SYCL_RT
