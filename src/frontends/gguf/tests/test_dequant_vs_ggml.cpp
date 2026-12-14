@@ -29,6 +29,7 @@
 #include "gtest/gtest.h"
 #include "op_test_utils.hpp"
 #include "openvino/core/graph_util.hpp"
+#include "openvino/core/rt_info/weightless_caching_attributes.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/parameter.hpp"
@@ -192,6 +193,31 @@ TEST(GGUFDequant, FileWeightQueryMapsMaterializedNodesToOriginalNames) {
 
     const std::unordered_set<std::string> original_names{"packed", "native_weight", "result"};
     EXPECT_EQ(supported, original_names);
+}
+
+TEST(GGUFDequant, FileWeightDoesNotReusePackedWeightlessOffset) {
+    std::vector<uint8_t> payload(34, 0);
+    auto bytes = ov::op::v0::Constant::create(ov::element::u8, {payload.size()}, payload);
+    using Attribute = ov::WeightlessCacheAttribute;
+    bytes->get_rt_info()[Attribute::get_type_info_static()] =
+        Attribute(bytes->get_byte_size(), 123, bytes->get_element_type());
+    auto weight = std::make_shared<ov::op::internal::GGUFFileWeight>(bytes,
+                                                                     ov::Shape{1, 32},
+                                                                     GGUF_TYPE_Q8_0,
+                                                                     "weight");
+    auto result = std::make_shared<ov::op::v0::Result>(weight);
+    auto model = std::make_shared<ov::Model>(ov::ResultVector{result}, ov::ParameterVector{});
+
+    ov::pass::ConvertGGUFFileWeights().run_on_model(model);
+
+    size_t decoded_constants = 0;
+    for (const auto& node : model->get_ordered_ops()) {
+        if (ov::is_type<ov::op::v0::Constant>(node)) {
+            ++decoded_constants;
+            EXPECT_EQ(node->get_rt_info().count(Attribute::get_type_info_static()), 0);
+        }
+    }
+    EXPECT_GT(decoded_constants, 0);
 }
 
 TEST(GGUFDequant, FileWeightZeroPointPolicySurvivesCloneAndIRAndChangesCacheHash) {

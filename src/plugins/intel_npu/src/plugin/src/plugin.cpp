@@ -458,7 +458,7 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
             return compiler->compile(modelToCompile, config, adapterDesc);
         }
 
-        check_weightless_cache_attribute_occurrence(model);
+        check_weightless_cache_attribute_occurrence(modelToCompile);
         return compiler->compileWS(std::move(modelToCompile), config, adapterDesc);
     };
 
