@@ -35,13 +35,13 @@ OutputVector translate_gcd(const NodeContext& context) {
 
     x_input->set_element_type(x.get_element_type());
     y_input->set_element_type(y.get_element_type());
-    auto zero = std::make_shared<ov::op::v1::ConvertLike>(zero_i32, x_input);
-    auto condition = std::make_shared<v1::NotEqual>(y_input, zero);
-    auto mod = std::make_shared<v1::Mod>(x_input, y_input);
-    auto new_x = std::make_shared<v1::Select>(condition, y_input, x_input);
-    auto new_y = std::make_shared<v1::Select>(condition, mod, zero);
+    auto zero = context.mark_node(std::make_shared<ov::op::v1::ConvertLike>(zero_i32, x_input));
+    auto condition = context.mark_node(std::make_shared<v1::NotEqual>(y_input, zero));
+    auto mod = context.mark_node(std::make_shared<v1::Mod>(x_input, y_input));
+    auto new_x = context.mark_node(std::make_shared<v1::Select>(condition, y_input, x_input));
+    auto new_y = context.mark_node(std::make_shared<v1::Select>(condition, mod, zero));
 
-    auto reduced_condition = std::make_shared<v1::ReduceLogicalOr>(condition, zero);
+    auto reduced_condition = context.mark_node(std::make_shared<v1::ReduceLogicalOr>(condition, zero));
 
     auto body =
         std::make_shared<Model>(OutputVector{new_x, new_y, reduced_condition}, ParameterVector{x_input, y_input});

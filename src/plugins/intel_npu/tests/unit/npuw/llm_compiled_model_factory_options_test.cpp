@@ -164,6 +164,66 @@ TEST(LLMMoEAutoRoutingTest, UsesDeviceOnlyForSupportedSingleTokenGraphs) {
     }
 }
 
+TEST(LLMMoEAutoRoutingTest, LnlDefaultsToDeviceOnlyForSingleTokenGenerate) {
+    auto plugin = std::make_shared<ArchAwarePlugin>("4000", 4, (7 << 16) | 29);
+    auto core = attach_mock_core_with_npu_device(plugin);
+    for (const size_t tokens : {size_t{1}, size_t{8}}) {
+        SCOPED_TRACE(tokens);
+        ov::AnyMap props{{"NPUW_LLM", "YES"},
+                         {"NPUW_LLM_MAX_PROMPT_LEN", "128"},
+                         {"NPUW_LLM_MIN_RESPONSE_LEN", "64"},
+                         {"NPUW_LLM_MAX_GENERATION_TOKEN_LEN", std::to_string(tokens)}};
+        RecordingFactory recorder;
+        ov::npuw::LLMCompiledModel compiled(ov::test::npuw::build_qwen3_moe_llm_test_model(),
+                                            plugin,
+                                            props,
+                                            recorder.make_factory());
+        const auto* generate = recorder.find_contains("_kv");
+        const auto* prefill = recorder.find_suffix("_prefill");
+        ASSERT_NE(generate, nullptr);
+        ASSERT_NE(prefill, nullptr);
+        EXPECT_EQ(compiled.get_property("NPUW_LLM_GENERATE_MOE_HINT").as<MoEHint>(),
+                  tokens == 1 ? MoEHint::DEVICE_ROUTED : MoEHint::HOST_ROUTED);
+        EXPECT_EQ(generate->props.at("NPUW_UNFOLD_IREQS").as<std::string>(), tokens == 1 ? "YES" : "NO");
+        EXPECT_EQ(prefill->props.at("NPUW_UNFOLD_IREQS").as<std::string>(), "NO");
+        const ov::npuw::moe::BatchedMoEPattern pattern;
+        const auto generate_ops = generate->model->get_ops();
+        EXPECT_EQ(std::any_of(generate_ops.begin(),
+                              generate_ops.end(),
+                              [&](const auto& op) {
+                                  return pattern.match(op).has_value();
+                              }),
+                  tokens != 1);
+    }
+}
+
+TEST(LLMMoEAutoRoutingTest, LnlRespectsExplicitGenerateRouting) {
+    auto plugin = std::make_shared<ArchAwarePlugin>("4000", 4, (8 << 16) | 3);
+    auto core = attach_mock_core_with_npu_device(plugin);
+    for (const auto& test : {std::pair<const char*, MoEHint>{"HOST_ROUTED", MoEHint::HOST_ROUTED},
+                             {"DEVICE_ROUTED", MoEHint::DEVICE_ROUTED}}) {
+        SCOPED_TRACE(test.first);
+        ov::AnyMap props{{"NPUW_LLM", "YES"},
+                         {"NPUW_LLM_MAX_PROMPT_LEN", "128"},
+                         {"NPUW_LLM_MIN_RESPONSE_LEN", "64"},
+                         {"NPUW_LLM_PREFILL_MOE_HINT", "HOST_ROUTED"},
+                         {"NPUW_LLM_GENERATE_MOE_HINT", test.first}};
+        RecordingFactory recorder;
+        ov::npuw::LLMCompiledModel compiled(ov::test::npuw::build_qwen3_moe_llm_test_model(),
+                                            plugin,
+                                            props,
+                                            recorder.make_factory());
+        EXPECT_EQ(compiled.get_property("NPUW_LLM_GENERATE_MOE_HINT").as<MoEHint>(), test.second);
+        const auto* generate = recorder.find_contains("_kv");
+        const auto* prefill = recorder.find_suffix("_prefill");
+        ASSERT_NE(generate, nullptr);
+        ASSERT_NE(prefill, nullptr);
+        EXPECT_EQ(generate->props.at("NPUW_UNFOLD_IREQS").as<std::string>(),
+                  test.second == MoEHint::DEVICE_ROUTED ? "YES" : "NO");
+        EXPECT_EQ(prefill->props.at("NPUW_UNFOLD_IREQS").as<std::string>(), "NO");
+    }
+}
+
 TEST(LLMMoEAutoRoutingTest, NameHintAloneDoesNotSelectDeviceRouting) {
     constexpr int64_t compiler_8_3 = (8 << 16) | 3;
     auto plugin = std::make_shared<ArchAwarePlugin>("5010", 3, compiler_8_3);
@@ -189,7 +249,13 @@ TEST(LLMMoEAutoRoutingTest, RetainsArchitectureAndCompilerEligibilityGates) {
                              Case{"6010", (7 << 16) | 28, false},
                              Case{"6010", (7 << 16) | 29, true},
                              Case{"NPU6010", (8 << 16) | 3, true},
-                             Case{"4000", (8 << 16) | 3, false}}) {
+                             Case{"4000", (7 << 16) | 28, false},
+                             Case{"4000", (7 << 16) | 29, true},
+                             Case{"4000", (8 << 16) | 3, true},
+                             Case{"NPU4000", (8 << 16) | 3, true},
+                             Case{"VPU4000", (8 << 16) | 3, true},
+                             Case{"3720", (8 << 16) | 3, false},
+                             Case{"5020", (8 << 16) | 3, false}}) {
         SCOPED_TRACE(test.arch + "/" + std::to_string(test.compiler));
         auto plugin = std::make_shared<ArchAwarePlugin>(test.arch, 3, test.compiler);
         auto core = attach_mock_core_with_npu_device(plugin);
@@ -201,6 +267,8 @@ TEST(LLMMoEAutoRoutingTest, RetainsArchitectureAndCompilerEligibilityGates) {
                                             recorder.make_factory());
         const auto* generate = recorder.find_contains("_kv");
         ASSERT_NE(generate, nullptr);
+        EXPECT_EQ(compiled.get_property("NPUW_LLM_GENERATE_MOE_HINT").as<MoEHint>(),
+                  test.device_routed ? MoEHint::DEVICE_ROUTED : MoEHint::HOST_ROUTED);
         EXPECT_EQ(generate->props.at("NPUW_UNFOLD_IREQS").as<std::string>(), test.device_routed ? "YES" : "NO");
         const auto* prefill = recorder.find_suffix("_prefill");
         ASSERT_NE(prefill, nullptr);
@@ -254,8 +322,8 @@ TEST(LLMMoEAutoRoutingTest, DoesNotDuplicateExistingExpertTag) {
     }
 }
 
-TEST(LLMMoEAutoRoutingTest, MixedSupportedAndUnsupportedBlocksKeepHostRouting) {
-    auto plugin = std::make_shared<ArchAwarePlugin>("5010", 3, (8 << 16) | 3);
+void expect_mixed_unsupported_blocks_keep_host(const std::string& arch) {
+    auto plugin = std::make_shared<ArchAwarePlugin>(arch, 3, (8 << 16) | 3);
     auto core = attach_mock_core_with_npu_device(plugin);
     auto model = ov::test::npuw::build_qwen3_moe_llm_test_model();
     const ov::npuw::moe::BatchedMoEPattern pattern;
@@ -298,6 +366,13 @@ TEST(LLMMoEAutoRoutingTest, MixedSupportedAndUnsupportedBlocksKeepHostRouting) {
         if (call.friendly_name.find("_kv") != std::string::npos) {
             EXPECT_EQ(call.props.at("NPUW_UNFOLD_IREQS").as<std::string>(), "NO");
         }
+    }
+}
+
+TEST(LLMMoEAutoRoutingTest, MixedSupportedAndUnsupportedBlocksKeepHostRouting) {
+    for (const std::string arch : {"4000", "5010"}) {
+        SCOPED_TRACE(arch);
+        expect_mixed_unsupported_blocks_keep_host(arch);
     }
 }
 

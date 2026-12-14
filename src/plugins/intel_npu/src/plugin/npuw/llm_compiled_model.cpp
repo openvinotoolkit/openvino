@@ -956,13 +956,28 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
 
     ov::npuw::LoraStatefulToStatelessPass().run_on_model(kvcache_model);
 
+    // The DYNAMIC attention hint cannot run the boolean mask of the dense SDPA, so the SDPA is not isolated for it.
+    // The pass runs once, before the prefill and generate models are cloned: a DYNAMIC hint of either stage turns the
+    // isolation off for both.
+    const bool dyn_attn =
+        m_cfg.get<::intel_npu::NPUW_LLM_PREFILL_ATTENTION_HINT>() == ::intel_npu::npuw::llm::AttentionHint::DYNAMIC ||
+        m_cfg.get<::intel_npu::NPUW_LLM_GENERATE_ATTENTION_HINT>() == ::intel_npu::npuw::llm::AttentionHint::DYNAMIC;
+
     // QSA layers reuse the lincache path; however, the prefix cache only stores and restores
     // per-token KV blocks and never restores lincache states, so a prefix hit would leave the
     // QSA states out of sync with the restored KV. Hence QSA models are rejected with prefix caching.
-    const bool converted_qsa =
-        ov::npuw::ConvertSparseAttentionToDense(max_prompt_len + min_response_len).run_on_model(kvcache_model);
+    const bool converted_qsa = ov::npuw::ConvertSparseAttentionToDense(max_prompt_len + min_response_len, !dyn_attn)
+                                   .run_on_model(kvcache_model);
     if (converted_qsa && m_enable_prefix_caching) {
         OPENVINO_THROW_NOT_IMPLEMENTED("QSA models do not support NPUW_LLM_ENABLE_PREFIX_CACHING yet.");
+    }
+    if (converted_qsa && dyn_attn) {
+        const auto prefill_hint = m_cfg.get<::intel_npu::NPUW_LLM_PREFILL_ATTENTION_HINT>();
+        if (prefill_hint == ::intel_npu::npuw::llm::AttentionHint::HFA ||
+            prefill_hint == ::intel_npu::npuw::llm::AttentionHint::PYRAMID) {
+            LOG_WARN("A DYNAMIC attention hint of one stage keeps the dense QSA SDPA of the prefill model "
+                     "non-isolated, so its HFA/PYRAMID attention may not match it.");
+        }
     }
 
     LOG_DEBUG("   ...also convert BF16 to FP16");
@@ -1483,6 +1498,7 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
         };
         const auto device_routed_platform =
             npudesc && (npudesc->arch == ov::intel_npu::Platform::NPU5010 ||
+                        ov::intel_npu::Platform::standardize(npudesc->arch) == ov::intel_npu::Platform::NPU4000 ||
                         ov::intel_npu::Platform::standardize(npudesc->arch) == ov::intel_npu::Platform::NPU6010);
         if (npuw_llm_props.count("NPUW_LLM_GENERATE_MOE_HINT") == 0 && device_routed_platform &&
             npudesc->compiler_ver >= ONEAPI_MAKE_VERSION(7, 29) &&
@@ -2044,6 +2060,11 @@ std::shared_ptr<ov::npuw::LLMCompiledModel> ov::npuw::LLMCompiledModel::deserial
                         ") does not match generate variant count (",
                         num_variants,
                         ").");
+        // Mirrors create_sync_infer_request(): only the encoder embedding request runs without generate variants.
+        const bool is_prefill_only =
+            !compiled->m_is_whisper && compiled->m_is_embedding && compiled->m_is_encoder_embedding;
+        OPENVINO_ASSERT(num_variants > 0 || is_prefill_only,
+                        "NPUW blob: no generate variants for a model that requires them.");
 
         compiled->m_generate_compiled_variants.reserve(num_variants);
 

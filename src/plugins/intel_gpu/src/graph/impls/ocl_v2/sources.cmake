@@ -92,10 +92,14 @@ set(GPU_OCL_V2_IMPL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/sdpa/paged_attention_opt.hpp
     ${CMAKE_CURRENT_LIST_DIR}/sdpa/sdpa_base.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sdpa/sdpa_base.hpp
-    ${CMAKE_CURRENT_LIST_DIR}/sdpa/sdpa_gen_micro.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/sdpa/sdpa_gen_micro.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/sdpa/sdpa_gen_ocl.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/sdpa/sdpa_gen_ocl.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/sdpa/sdpa_gen_ocl_decode.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/sdpa/sdpa_gen_ocl_decode.hpp
     ${CMAKE_CURRENT_LIST_DIR}/sdpa/sdpa_gen_opt.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sdpa/sdpa_gen_opt.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/sdpa/sdpa_ocl_hpg.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/sdpa/sdpa_ocl_utils.hpp
     ${CMAKE_CURRENT_LIST_DIR}/sdpa/sdpa_opt.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sdpa/sdpa_opt.hpp
     ${CMAKE_CURRENT_LIST_DIR}/sdpa/sdpa_ref.cpp
@@ -128,6 +132,7 @@ set(GPU_OCL_V2_IMPL_SOURCES
 set(GPU_OCL_V2_KERNEL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/col2im.cl
     ${CMAKE_CURRENT_LIST_DIR}/ctc_loss.cl
+    ${CMAKE_CURRENT_LIST_DIR}/debug_buffer_inspect_stats.cl
     ${CMAKE_CURRENT_LIST_DIR}/expert_gemm_common.cl
     ${CMAKE_CURRENT_LIST_DIR}/expert_gemm_compute.cl
     ${CMAKE_CURRENT_LIST_DIR}/gated_delta_net_ref.cl
@@ -186,7 +191,14 @@ set(GPU_OCL_V2_KERNEL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/scatter_nd_update_copy.cl
     ${CMAKE_CURRENT_LIST_DIR}/scatter_nd_update_opt.cl
     ${CMAKE_CURRENT_LIST_DIR}/scatter_nd_update_ref.cl
-    ${CMAKE_CURRENT_LIST_DIR}/sdpa_micro.cl
+    ${CMAKE_CURRENT_LIST_DIR}/sdpa_ocl.cl
+    ${CMAKE_CURRENT_LIST_DIR}/sdpa_ocl_config.cl
+    ${CMAKE_CURRENT_LIST_DIR}/sdpa_ocl_decode.cl
+    ${CMAKE_CURRENT_LIST_DIR}/sdpa_ocl_hpg_decode.cl
+    ${CMAKE_CURRENT_LIST_DIR}/sdpa_ocl_hpg_pa_prefill.cl
+    ${CMAKE_CURRENT_LIST_DIR}/sdpa_ocl_mask.cl
+    ${CMAKE_CURRENT_LIST_DIR}/sdpa_ocl_qk_load.cl
+    ${CMAKE_CURRENT_LIST_DIR}/sdpa_ocl_v_load.cl
     ${CMAKE_CURRENT_LIST_DIR}/sdpa_opt.cl
     ${CMAKE_CURRENT_LIST_DIR}/sdpa_ref.cl
     ${CMAKE_CURRENT_LIST_DIR}/segment_max_opt.cl

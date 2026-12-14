@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "activation_inst.h"
+#include "common_utils/device_queries.hpp"
 #include "eltwise_inst.h"
 #include "fully_connected_inst.h"
 #include "fully_connected_woq_u2_gnk.hpp"
