@@ -23,7 +23,7 @@ on:
         required: false
         default: '{}'
       npu-platforms:
-        description: 'JSON list of NPU platforms, each runs on its own runner. In infer mode the runner must have that NPU. e.g. ["3720","4000","5010","5020","6010"]'
+        description: 'JSON list of NPU platforms, each runs on its own runner. The default is for the compile mode; in infer mode the runner must have that NPU, e.g. ["3720","5010","5020"]'
         type: string
         required: false
         default: '["3720","4000","5010","5020","6010"]'
@@ -47,7 +47,6 @@ jobs:
     name: ${{ matrix.npu-platform }}
     timeout-minutes: 120
     # real-hardware runs are informational: a failure must not fail the workflow run
-    # (and trigger the workflow rerunner or CI Doctor)
     continue-on-error: ${{ inputs.mode == 'infer' }}
     strategy:
       # one runner per NPU platform; keep going even if one platform fails.
@@ -67,6 +66,7 @@ jobs:
       NPU_PLATFORM: ${{ matrix.npu-platform }}
       NPU_TEST_MODE: ${{ inputs.mode }}
       MODEL_SCOPE: ${{ inputs.model-scope }}
+      PYTEST_ADDOPTS: ${{ inputs.mode == 'infer' && '--durations=30' || '' }}
       # Force UTF-8 stdio so third-party progress bars (e.g. easyocr's block
       # glyph) don't crash on the cp1252 Windows console.
       PYTHONUTF8: '1'
@@ -204,73 +204,6 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Add-Content -Path $env:GITHUB_ENV -Value "SSL_CERT_FILE=$(python3 -m certifi)"
 
-      # --- Diagnostics on the NPU hosts, while the job is being brought up ----
-      - name: 'Diagnostics: environment'
-        if: ${{ inputs.mode == 'infer' }}
-        run: |
-          Add-Content -Path $env:GITHUB_ENV -Value "DIAG_JOB_START=$(Get-Date -Format o)"
-          Add-Content -Path $env:GITHUB_ENV -Value "PYTHONFAULTHANDLER=1"
-          Add-Content -Path $env:GITHUB_ENV -Value "PYTEST_ADDOPTS=--durations=30"
-
-          $os = Get-CimInstance Win32_OperatingSystem
-          "{0} (build {1})" -f $os.Caption, $os.BuildNumber
-          "RAM: {0:N1} GB, free {1:N1} GB" -f ($os.TotalVisibleMemorySize / 1MB), ($os.FreePhysicalMemory / 1MB)
-          "Disk C: free {0:N1} GB" -f ((Get-PSDrive C).Free / 1GB)
-          "Runner user: $env:USERNAME, profile: $env:USERPROFILE"
-
-          "--- proxy variables"
-          Get-ChildItem env: | Where-Object Name -match 'proxy' | Format-Table -AutoSize Name, Value
-
-          "--- Python"
-          (Get-Command python3).Source
-          python3 -c "import sys; print(sys.version); print('venv' if sys.prefix != sys.base_prefix else 'NOT A VENV', sys.prefix)"
-          python3 -m pip --version
-          python3 -m pip config list
-
-          "--- temp and cache locations"
-          foreach ($var in 'TEMP', 'XDG_CACHE_HOME', 'PIP_CACHE_DIR', 'HF_HOME', 'HF_HUB_CACHE', 'TFHUB_CACHE_DIR', 'KAGGLEHUB_CACHE', 'TORCH_HOME', 'EASYOCR_MODULE_PATH', 'HF_TOKEN_PATH') {
-            "{0,-20} {1}" -f $var, [Environment]::GetEnvironmentVariable($var)
-          }
-
-      - name: 'Diagnostics: network'
-        if: ${{ inputs.mode == 'infer' }}
-        continue-on-error: true
-        timeout-minutes: 5
-        run: |
-          @'
-          import time
-          import urllib.error
-          import urllib.request
-
-          # pip, model hubs and weight downloads used by the TF, JAX and PyTorch NPU suites
-          urls = [
-              "https://pypi.org/simple/pip/",
-              "https://files.pythonhosted.org/",
-              "https://huggingface.co/api/models/bert-base-uncased",
-              "https://cas-bridge.xethub.hf.co/",
-              "https://cdn-lfs.hf.co/",
-              "https://www.kaggle.com/",
-              "https://storage.googleapis.com/",
-              "https://tfhub.dev/",
-              "https://storage.openvinotoolkit.org/",
-              "https://download.pytorch.org/models/",
-              "https://github.com/JaidedAI/EasyOCR/releases",
-              "https://objects.githubusercontent.com/",
-              "https://release-assets.githubusercontent.com/",
-          ]
-          for url in urls:
-              start = time.time()
-              try:
-                  request = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "openvino-ci"})
-                  with urllib.request.urlopen(request, timeout=20) as response:
-                      result = f"OK   {response.status}"
-              except urllib.error.HTTPError as e:
-                  result = f"HTTP {e.code}"
-              except Exception as e:
-                  result = f"FAIL {e!r}"
-              print(f"{time.time() - start:5.1f}s  {url}  {result}")
-          '@ | python3 -
-
       - name: Check NPU device
         if: ${{ inputs.mode == 'infer' }}
         timeout-minutes: 5
@@ -305,9 +238,6 @@ jobs:
           '@ | python3 -
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
-          (Get-CimInstance Win32_Processor).Name
-          Get-PnpDevice -PresentOnly -Class ComputeAccelerator -ErrorAction SilentlyContinue | Format-List Status, FriendlyName, InstanceId
-          Get-CimInstance Win32_PnPSignedDriver -Filter "DeviceClass = 'COMPUTEACCELERATOR'" | Format-List DeviceName, DriverVersion, DriverDate
           @'
           import os
           import openvino as ov
@@ -316,7 +246,6 @@ jobs:
           # NPU only: core.available_devices initializes every plugin
           devices = core.get_property("NPU", "AVAILABLE_DEVICES")
           print("NPU devices:", devices)
-          print("CPU capabilities:", core.get_property("CPU", "OPTIMIZATION_CAPABILITIES"))
           assert devices, "NPU plugin sees no device: Level Zero backend failed to initialize"
           arch = core.get_property("NPU", "DEVICE_ARCHITECTURE")
           print("NPU:", core.get_property("NPU", "FULL_DEVICE_NAME"), arch)
@@ -369,47 +298,10 @@ jobs:
         shell: cmd
         env:
           OP_REPORT_FILE: "${{ env.INSTALL_TEST_DIR }}\\TEST-pt_npu_unsupported_ops_${{ matrix.npu-platform }}.log"
-          # TEMP: each model also runs on CPU in f16, to tell NPU fp16 error from a systematic mismatch
-          TEST_DEVICE: ${{ inputs.mode == 'infer' && 'NPU;CPU' || 'NPU' }}
-          CPU_INFERENCE_PRECISION: ${{ inputs.mode == 'infer' && 'f16' || '' }}
         run: |
           set PYTHONPATH=${{ env.INSTALL_TEST_DIR }}\model_hub_tests;%PYTHONPATH%
           python3 -m pytest ${{ env.INSTALL_TEST_DIR }}\model_hub_tests\pytorch\test_npu_models.py -m "%MODEL_SCOPE%" ^
             --html=${{ env.INSTALL_TEST_DIR }}\TEST-pt_npu_models_%NPU_PLATFORM%_%MODEL_SCOPE%.html --self-contained-html -v -s
-
-      - name: 'Diagnostics: after tests'
-        if: ${{ always() && inputs.mode == 'infer' }}
-        continue-on-error: true
-        run: |
-          "--- NPU device"
-          Get-PnpDevice -PresentOnly -Class ComputeAccelerator -ErrorAction SilentlyContinue | Format-List Status, Problem, FriendlyName
-          "--- System log errors and warnings since the job started"
-          if ($env:DIAG_JOB_START) {
-            Get-WinEvent -FilterHashtable @{ LogName = 'System'; Level = 1, 2, 3; StartTime = [datetime]::Parse($env:DIAG_JOB_START) } -MaxEvents 50 -ErrorAction SilentlyContinue |
-              Format-Table -AutoSize -Wrap TimeCreated, LevelDisplayName, ProviderName, Id, Message
-          }
-          "--- Python processes left behind"
-          Get-Process python* -ErrorAction SilentlyContinue | Format-Table -AutoSize Id, ProcessName, StartTime, Path
-          "--- disk"
-          "Disk C: free {0:N1} GB" -f ((Get-PSDrive C).Free / 1GB)
-          "Job caches in RUNNER_TEMP: {0:N1} GB" -f ((Get-ChildItem -Recurse -Force -File "$env:RUNNER_TEMP\cache" -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum / 1GB)
-          "--- files written to the user profile since the job started (left behind after the job)"
-          if ($env:DIAG_JOB_START) {
-            $since = [datetime]::Parse($env:DIAG_JOB_START)
-            Get-ChildItem -Recurse -Force -File $env:USERPROFILE -ErrorAction SilentlyContinue |
-              Where-Object { $_.LastWriteTime -gt $since } |
-              Group-Object { ($_.DirectoryName.Substring($env:USERPROFILE.Length).TrimStart('\') -split '\\')[0..2] -join '\' } |
-              ForEach-Object { [pscustomobject]@{ Dir = $_.Name; Files = $_.Count; MB = [math]::Round(($_.Group | Measure-Object Length -Sum).Sum / 1MB, 1) } } |
-              Sort-Object MB -Descending | Select-Object -First 20 | Format-Table -AutoSize
-          }
-          "--- caches left in the user profile by earlier runs"
-          foreach ($dir in "$env:LOCALAPPDATA\Temp\hugging_face", "$env:LOCALAPPDATA\Temp\tfhub_modules", "$env:USERPROFILE\.cache", "$env:LOCALAPPDATA\pip\Cache", "$env:USERPROFILE\.EasyOCR") {
-            if (Test-Path $dir) {
-              "{0}: {1:N1} GB" -f $dir, ((Get-ChildItem -Recurse -Force -File $dir -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum / 1GB)
-            }
-          }
-          "--- test reports"
-          Get-ChildItem "${{ env.INSTALL_TEST_DIR }}\TEST*" -ErrorAction SilentlyContinue | Format-Table -AutoSize Name, Length
 
       - name: Upload Test Results
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

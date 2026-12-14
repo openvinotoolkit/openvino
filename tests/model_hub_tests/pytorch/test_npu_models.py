@@ -8,7 +8,7 @@ import pytest
 import torch
 from models_hub_common.constants import hf_cache_dir, clean_hf_cache_dir
 from models_hub_common.utils import cleanup_new_hf_cache_entries, list_hf_cache_entries, npu_compile_only, retry
-from openvino import Core, PartialShape, convert_model
+from openvino import PartialShape, convert_model
 
 from torch_utils import TestTorchConvertModel, flattenize_tuples
 
@@ -137,16 +137,6 @@ def skip_if_infer_skipped(model_name, ie_device, infer_skipped_platforms):
     reason = (infer_skipped_platforms or {}).get(npu_platform)
     if reason and 'NPU' in (ie_device or '') and not npu_compile_only(ie_device):
         pytest.skip(f"{model_name}: known NPU inference failure on platform {npu_platform}: {reason}")
-
-
-def skip_if_cpu_precision_unsupported(ie_device):
-    # TEMP: see CPU_INFERENCE_PRECISION in test_convert_model.py
-    precision = os.environ.get("CPU_INFERENCE_PRECISION")
-    capability = {"f16": "FP16", "bf16": "BF16"}.get(precision)
-    if ie_device == "CPU" and capability:
-        capabilities = Core().get_property("CPU", "OPTIMIZATION_CAPABILITIES")
-        if capability not in capabilities:
-            pytest.skip(f"CPU has no native {precision}, the hint would be silently ignored: {capabilities}")
 
 
 def make_inputs(spec, dtype):
@@ -328,7 +318,6 @@ class TestNpuModels(TestTorchConvertModel):
     def test_compile_model(self, model_id, dynamo, ie_device):
         case = get_case(model_id)
         skip_if_dynamo_in_infer_mode(dynamo)
-        skip_if_cpu_precision_unsupported(ie_device)
         skip_if_not_enough_ram(model_id, case["ram_gb"])
         skip_if_platform_skipped(model_id, case.get("skipped_platforms"))
         skip_if_infer_skipped(model_id, ie_device, case.get("infer_skipped_platforms"))

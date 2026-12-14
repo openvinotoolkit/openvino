@@ -598,15 +598,13 @@ jobs:
       matrix:
         include:
           - npu-platform: '3720'
-            host: 'ov-dmz-41'
-          - npu-platform: '4000'
-            host: 'ov-dmz-46'
+            runner-label: 'mtl'
           - npu-platform: '5010'
-            host: 'ov-dmz-58'
+            runner-label: 'ptl'
           - npu-platform: '5020'
-            host: 'ov-dmz-51'
+            runner-label: 'wcl'
     with:
-      runner: '{"group": "intel-npu", "labels": ["self-hosted", "Windows", "${{ matrix.host }}"]}'
+      runner: '{"group": "intel-npu", "labels": ["self-hosted", "Windows", "npu", "${{ matrix.runner-label }}"]}'
       mode: 'infer'
       npu-platforms: '["${{ matrix.npu-platform }}"]'
       affected-components: ${{ needs.smart_ci.outputs.affected_components }}

@@ -15,16 +15,13 @@ def npu_compile_only(ie_device) -> bool:
     return 'NPU' in (ie_device or '') and os.environ.get('NPU_TEST_MODE', 'compile') != 'infer'
 
 
-# Tolerances for the models whose error exceeds the default one when they run on a real NPU (fp16).
-# NPU results are deterministic, so each value is the largest max abs diff measured on the NPU
-# platforms 3720, 4000, 5010 and 5020 or on the CPU in f16, plus 50%, rounded up to 0.05.
-# Models that are not listed keep the default tolerance.
+# Tolerances for the models whose fp16 error on a real NPU exceeds the default one. NPU results are
+# deterministic: each value is the largest max abs diff measured on the NPU platforms 3720, 4000, 5010
+# and 5020 (and on the CPU in f16) plus 50%, rounded up to 0.05. Other models keep the default.
 NPU_INFER_EPS = {
     "llama": 0.25,
     "qwen2": 0.4,
     "qwen3": 0.15,
-    "phi3": 0.35,  # the NPU error is 80-100 times higher, see the infer_skipped_platforms of phi3
-    "whisper": 0.2,  # the same, 6-10 times higher on the NPU
     "siglip": 0.3,
     "mobilevit": 1.45,
     "sam2-hiera": 0.75,
@@ -125,7 +122,7 @@ def compare_two_tensors(ov_res, fw_res, eps):
         max_diff = np.abs(ov_res.astype(np.float32) - fw_res.astype(np.float32)).max()
         print("Max diff is {}".format(max_diff))
     elif os.environ.get('NPU_TEST_MODE') == 'infer' and ov_res.size:
-        # passing runs still report the error, so a drift towards the threshold is visible in the log
+        # passing runs report the error too, so a drift towards the tolerance is visible
         print("Max diff is {}".format(np.abs(ov_res.astype(np.float32) - fw_res.astype(np.float32)).max()))
 
     if is_ok:
