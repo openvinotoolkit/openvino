@@ -5,7 +5,6 @@
 """Run the clang-tidy portion of Ninja recipes from a prepared build."""
 
 import argparse
-import hashlib
 import shlex
 import subprocess
 import sys
@@ -60,25 +59,6 @@ def analysis_commands(build_dir, prepared_commands, configured_commands, *, inpu
     return analysis
 
 
-def select_shard(commands, index, count):
-    if count == 1:
-        return commands
-
-    selected = []
-    for command in commands:
-        compiler = command[command.index("--") + 1 :]
-        output = compiler[compiler.index("-o") + 1]
-        digest = hashlib.sha256(output.encode()).digest()
-        if int.from_bytes(digest, "big") % count == index:
-            selected.append(command)
-    return selected
-
-
-def source_size(build_dir, command):
-    compiler = command[command.index("--") + 1 :]
-    return (build_dir / compiler[compiler.index("-c") + 1]).stat().st_size
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build-dir", type=Path, required=True)
@@ -86,13 +66,8 @@ def main():
     parser.add_argument("--config", required=True)
     parser.add_argument("--inputs-only", action="store_true", help="Allow missing objects when analysis runs alongside compilation")
     parser.add_argument("--jobs", type=int, required=True)
-    parser.add_argument("--shard-index", type=int, default=0)
-    parser.add_argument("--shard-count", type=int, default=1)
-    parser.add_argument("--largest-source-first", action="store_true")
     parser.add_argument("targets", nargs="+")
     args = parser.parse_args()
-    if not 0 <= args.shard_index < args.shard_count:
-        parser.error("--shard-index must be in [0, --shard-count)")
 
     configured = subprocess.check_output(
         ["ninja", "-f", f"build-{args.config}.ninja", "-t", "commands", *args.targets], cwd=args.build_dir, text=True
@@ -102,9 +77,6 @@ def main():
     except ValueError as error:
         sys.exit(str(error))
 
-    commands = select_shard(commands, args.shard_index, args.shard_count)
-    if args.largest_source_first:
-        commands.sort(key=lambda command: source_size(args.build_dir, command), reverse=True)
     print(f"Running {len(commands)} clang-tidy recipes from the prepared build", flush=True)
 
     def run(command):

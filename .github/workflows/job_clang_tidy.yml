@@ -48,35 +48,15 @@ on:
         type: string
         required: true
       prepare-only:
-        description: 'Build without clang-tidy and optionally upload a prepared snapshot'
+        description: 'Build and upload a snapshot for downstream build or clang-tidy jobs'
         type: boolean
         default: false
-      prepare-input-profile:
-        description: 'Generate the inputs required for clang-tidy'
-        type: string
-        default: ''
-      sycl-compile-part:
-        description: 'SYCL objects, oneDNN with objects, or link'
-        type: string
-        default: ''
       finish-prepared-build:
         description: 'Compile and link a restored build with clang-tidy disabled'
         type: boolean
         default: false
       prepared-inputs-only:
-        description: 'Upload or restore generated inputs for analysis without requiring compiled objects'
-        type: boolean
-        default: false
-      analysis-shard-count:
-        description: 'Number of disjoint clang-tidy shards using the prepared snapshot'
-        type: number
-        default: 1
-      analysis-shard-index:
-        description: 'Zero-based index of this clang-tidy shard'
-        type: number
-        default: 0
-      analysis-largest-source-first:
-        description: 'Run large source files first within each clang-tidy shard'
+        description: 'The restored snapshot contains generated inputs and may omit compiled objects'
         type: boolean
         default: false
       prepared-build-artifact:
@@ -180,30 +160,6 @@ jobs:
         if: ${{ !inputs.prepare-only && inputs.prepared-build-artifact != '' }}
         run: tar -xpf "${RUNNER_TEMP}/prepared-build.tar.gz" -C "${GITHUB_WORKSPACE}"
 
-      - name: Download compiled SYCL inputs
-        if: inputs.sycl-compile-part == 'link'
-        uses: akashchi/download-artifact@d59a9c15fec3fdb7c9adf09464124d00f9c11415 # main
-        with:
-          pattern: clang_tidy_SYCL_*
-          merge-multiple: false
-          path: ${{ runner.temp }}/sycl-parts
-
-      - name: Restore compiled SYCL inputs
-        if: inputs.sycl-compile-part == 'link'
-        run: |
-          staged_objects="$RUNNER_TEMP/sycl-staged-objects"
-          mkdir -p "$staged_objects"
-          for part in onednn-and-objects objects-1 objects-2; do
-            tar --keep-old-files -xpf "$RUNNER_TEMP/sycl-parts/clang_tidy_SYCL_$part/objects.tar.gz" -C "$staged_objects"
-          done
-          printf 'OV_SYCL_STAGED_OBJECTS_DIR=%s\n' "$staged_objects" >> "$GITHUB_ENV"
-          onednn="$BUILD_DIR/src/plugins/intel_gpu/thirdparty"
-          archive="$RUNNER_TEMP/sycl-parts/clang_tidy_SYCL_onednn-and-objects/onednn.tar.gz"
-          cd "$onednn" || exit
-          tar -xOf "$archive" onednn-headers.sha256 | sha256sum --check
-          tar -xpf "$archive" onednn_gpu_install/lib
-          tar -xOf "$archive" onednn-library.sha256 | sha256sum --check
-
       - name: Identify Firebuild cache inputs
         if: inputs.firebuild-experiment
         id: tidy_cache_inputs
@@ -239,7 +195,7 @@ jobs:
           ninja -f "build-${CMAKE_BUILD_TYPE}.ninja" -t commands "${build_targets[@]}" > "${RUNNER_TEMP}/prepared-ninja-commands.txt"
 
       - name: Use the preprocessor compiler cache for shared builds
-        if: inputs.prepared-build-artifact != '' || inputs.prepare-only
+        if: inputs.prepared-build-artifact != ''
         run: echo 'SCCACHE_DIRECT=false' >> "$GITHUB_ENV"
 
       - name: Start compiler cache before Firebuild
@@ -258,23 +214,11 @@ jobs:
           FIREBUILD_EXPERIMENT: ${{ inputs.firebuild-experiment }}
           ENABLE_CLANG_TIDY: ${{ (inputs.prepare-only || inputs.finish-prepared-build) && 'OFF' || 'ON' }}
           PREPARE_ONLY: ${{ inputs.prepare-only }}
-          PREPARE_INPUT_PROFILE: ${{ inputs.prepare-input-profile }}
-          SYCL_COMPILE_PART: ${{ inputs.sycl-compile-part }}
           INITIAL_CMAKE_EXTRA_ARGS: ${{ inputs.initial-cmake-extra-args }}
           INITIAL_BUILD_TARGET: ${{ inputs.initial-build-target }}
           INITIAL_ARTIFACT: ${{ inputs.initial-prepared-build-artifact }}
           FINAL_ARTIFACT: ${{ inputs.prepared-build-artifact }}
         run: |
-          staging_args=()
-          if [[ -n "$PREPARE_INPUT_PROFILE" ]]; then
-            staging_args=(-DCMAKE_ADD_CUSTOM_COMMAND_DEPENDS_EXPLICIT_ONLY=ON)
-          fi
-          if [[ "$SYCL_COMPILE_PART" == link ]]; then
-            launcher="$OPENVINO_REPO/.github/scripts/sycl_clang_tidy_object_targets.py"
-            chmod +x "$launcher"
-            CMAKE_C_COMPILER_LAUNCHER=$launcher
-            CMAKE_CXX_COMPILER_LAUNCHER=$launcher
-          fi
           linker_args=()
           # Rebuilt Arm Compute Library archives make plugin link caching ineffective on aarch64.
           if [[ "$FIREBUILD_EXPERIMENT" == true && "$(uname -m)" != aarch64 ]]; then
@@ -307,13 +251,13 @@ jobs:
             ${CMAKE_EXTRA_ARGS} \
             -DCMAKE_C_COMPILER_LAUNCHER="${CMAKE_C_COMPILER_LAUNCHER}" \
             -DCMAKE_CXX_COMPILER_LAUNCHER="${CMAKE_CXX_COMPILER_LAUNCHER}" \
-            "${linker_args[@]}" "${staging_args[@]}" \
+            "${linker_args[@]}" \
             -S "${OPENVINO_REPO}" \
             -B "${BUILD_DIR}" \
             ${INITIAL_CMAKE_EXTRA_ARGS}
 
       - name: Restore Firebuild cache
-        if: inputs.firebuild-experiment && inputs.prepare-input-profile == ''
+        if: inputs.firebuild-experiment
         id: tidy_cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -323,50 +267,16 @@ jobs:
       - name: CMake build
         env:
           BUILD_TARGET: ${{ inputs.initial-prepared-build-artifact != '' && inputs.initial-build-target || inputs.build-target }}
-          INITIAL_BUILD_TARGET: ${{ inputs.initial-build-target }}
           BUILD_EXTRA_ARGS: ${{ inputs.build-extra-args }}
           FIREBUILD_EXPERIMENT: ${{ inputs.firebuild-experiment }}
           FIREBUILD_PREPARE_ONLY: ${{ inputs.prepare-only || inputs.finish-prepared-build }}
           FIREBUILD_SYCL_COMPILE: ${{ (inputs.prepare-only || inputs.finish-prepared-build) && inputs.firebuild-sycl-compile }}
           ANALYZE_PREPARED: ${{ inputs.firebuild-experiment && !inputs.prepare-only && !inputs.finish-prepared-build && inputs.prepared-build-artifact != '' }}
-          PREPARE_INPUT_PROFILE: ${{ inputs.prepare-input-profile }}
-          SYCL_COMPILE_PART: ${{ inputs.sycl-compile-part }}
           PREPARED_INPUTS_ONLY: ${{ inputs.prepared-inputs-only }}
-          ANALYSIS_SHARD_COUNT: ${{ inputs.analysis-shard-count }}
-          ANALYSIS_SHARD_INDEX: ${{ inputs.analysis-shard-index }}
-          ANALYSIS_LARGEST_SOURCE_FIRST: ${{ inputs.analysis-largest-source-first }}
           FIREBUILD_CACHE_DIR: ${{ runner.temp }}/firebuild-clang-tidy
         run: |
           read -r -a build_targets <<< "${BUILD_TARGET}"
           read -r -a build_flags <<< "${BUILD_EXTRA_ARGS}"
-          if [[ "$PREPARE_INPUT_PROFILE" == cpu ]]; then
-            python3 "$OPENVINO_REPO/.github/scripts/cpu_clang_tidy_input_targets.py" \
-              --build-dir "$BUILD_DIR" --config "$CMAKE_BUILD_TYPE" "${build_targets[@]}" > "$RUNNER_TEMP/cpu-inputs.txt"
-            mapfile -t input_targets < "$RUNNER_TEMP/cpu-inputs.txt"
-            cmake --build "$BUILD_DIR" --config "$CMAKE_BUILD_TYPE" --parallel "$CMAKE_BUILD_PARALLEL_LEVEL" \
-              --target "${input_targets[@]}" -- "${build_flags[@]}"
-            exit
-          fi
-          if [[ -n "$PREPARE_INPUT_PROFILE" ]]; then
-            profile=$PREPARE_INPUT_PROFILE
-            if [[ -n "$INITIAL_BUILD_TARGET" ]]; then
-              profile=ze-no-onednn
-            fi
-            bash "$OPENVINO_REPO/.github/scripts/stage_gpu_clang_tidy_inputs.sh" "$profile" "${build_flags[@]}"
-            exit
-          fi
-          if [[ "$SYCL_COMPILE_PART" == onednn-and-objects ]]; then
-            bash "$OPENVINO_REPO/.github/scripts/run_firebuild_experiment.sh" \
-              cmake --build "$BUILD_DIR" --config "$CMAKE_BUILD_TYPE" --parallel "$CMAKE_BUILD_PARALLEL_LEVEL" \
-              --target onednn_gpu_build -- "${build_flags[@]}"
-          fi
-          if [[ "$SYCL_COMPILE_PART" == objects-* || "$SYCL_COMPILE_PART" == onednn-and-objects ]]; then
-            python3 "$OPENVINO_REPO/.github/scripts/sycl_clang_tidy_object_targets.py" \
-              --build-dir "$BUILD_DIR" --config "$CMAKE_BUILD_TYPE" --part "$SYCL_COMPILE_PART" \
-              "${build_targets[@]}" > "$RUNNER_TEMP/sycl-objects.txt"
-            mapfile -t build_targets < "$RUNNER_TEMP/sycl-objects.txt"
-            build_flags+=(-d keepdepfile)
-          fi
           build=(cmake \
             --build "${BUILD_DIR}" \
             --parallel "${CMAKE_BUILD_PARALLEL_LEVEL}" \
@@ -378,12 +288,9 @@ jobs:
               build=(python3 "${OPENVINO_REPO}/.github/scripts/run_prepared_clang_tidy.py"
                 --build-dir "$BUILD_DIR" --config "$CMAKE_BUILD_TYPE"
                 --prepared-commands "${RUNNER_TEMP}/prepared-ninja-commands.txt"
-                --jobs "$CMAKE_BUILD_PARALLEL_LEVEL" --shard-count "$ANALYSIS_SHARD_COUNT" --shard-index "$ANALYSIS_SHARD_INDEX")
+                --jobs "$CMAKE_BUILD_PARALLEL_LEVEL")
               if [[ "$PREPARED_INPUTS_ONLY" == true ]]; then
                 build+=(--inputs-only)
-              fi
-              if [[ "$ANALYSIS_LARGEST_SOURCE_FIRST" == true ]]; then
-                build+=(--largest-source-first)
               fi
               build+=("${build_targets[@]}")
             fi
@@ -394,9 +301,9 @@ jobs:
 
       - name: Package initial prepared build
         if: inputs.initial-prepared-build-artifact != ''
-        env:
-          PREPARED_INPUTS_ONLY: ${{ inputs.prepared-inputs-only }}
-        run: bash "${OPENVINO_REPO}/.github/scripts/package_clang_tidy_build.sh"
+        run: |
+          tar -I 'pigz -p 4' -cf "${RUNNER_TEMP}/prepared-build.tar.gz" \
+            -C "${GITHUB_WORKSPACE}" openvino openvino_build
 
       - name: Upload initial prepared build
         if: inputs.initial-prepared-build-artifact != ''
@@ -419,7 +326,6 @@ jobs:
       - name: Build final preparation
         if: inputs.initial-prepared-build-artifact != ''
         env:
-          PREPARE_INPUT_PROFILE: ${{ inputs.prepare-input-profile }}
           BUILD_TARGET: ${{ inputs.build-target }}
           BUILD_EXTRA_ARGS: ${{ inputs.build-extra-args }}
           FIREBUILD_EXPERIMENT: ${{ inputs.firebuild-experiment }}
@@ -428,10 +334,6 @@ jobs:
         run: |
           read -r -a build_targets <<< "${BUILD_TARGET}"
           read -r -a build_flags <<< "${BUILD_EXTRA_ARGS}"
-          if [[ -n "$PREPARE_INPUT_PROFILE" ]]; then
-            bash "$OPENVINO_REPO/.github/scripts/stage_gpu_clang_tidy_inputs.sh" "$PREPARE_INPUT_PROFILE" "${build_flags[@]}"
-            exit
-          fi
           build=(cmake --build "${BUILD_DIR}" --parallel "${CMAKE_BUILD_PARALLEL_LEVEL}" \
             --config "${CMAKE_BUILD_TYPE}" --target "${build_targets[@]}" -- "${build_flags[@]}")
           if [[ "$FIREBUILD_EXPERIMENT" == true ]]; then
@@ -441,50 +343,20 @@ jobs:
           fi
 
       - name: Save Firebuild cache
-        if: inputs.firebuild-experiment && inputs.prepare-input-profile == '' && steps.tidy_cache.outputs.cache-hit != 'true'
+        if: inputs.firebuild-experiment && steps.tidy_cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           key: ${{ steps.tidy_cache_inputs.outputs.key }}
           path: ${{ runner.temp }}/firebuild-clang-tidy
 
-      - name: Package compiled SYCL part
-        if: inputs.sycl-compile-part == 'onednn-and-objects' || startsWith(inputs.sycl-compile-part, 'objects-')
-        env:
-          SYCL_COMPILE_PART: ${{ inputs.sycl-compile-part }}
-          BUILD_TARGET: ${{ inputs.build-target }}
-        run: |
-          archives="$RUNNER_TEMP/sycl-compiled-part"
-          mkdir -p "$archives"
-          read -r -a build_targets <<< "$BUILD_TARGET"
-          python3 "$OPENVINO_REPO/.github/scripts/sycl_clang_tidy_object_targets.py" \
-            --build-dir "$BUILD_DIR" --config "$CMAKE_BUILD_TYPE" --part "$SYCL_COMPILE_PART" \
-            --archive "$archives/objects.tar.gz" --jobs "$CMAKE_BUILD_PARALLEL_LEVEL" "${build_targets[@]}"
-          if [[ "$SYCL_COMPILE_PART" == onednn-and-objects ]]; then
-            cd "$BUILD_DIR/src/plugins/intel_gpu/thirdparty"
-            find onednn_gpu_install/include -type f -print0 | sort -z | xargs -0 sha256sum > "$RUNNER_TEMP/onednn-headers.sha256"
-            find onednn_gpu_install/lib -type f -print0 | sort -z | xargs -0 sha256sum > "$RUNNER_TEMP/onednn-library.sha256"
-            tar --format=pax -I "pigz -p ${CMAKE_BUILD_PARALLEL_LEVEL}" -cf "$archives/onednn.tar.gz" \
-              -C "$RUNNER_TEMP" onednn-headers.sha256 onednn-library.sha256 -C "$PWD" onednn_gpu_install/lib
-          fi
-
-      - name: Upload compiled SYCL part
-        if: inputs.sycl-compile-part == 'onednn-and-objects' || startsWith(inputs.sycl-compile-part, 'objects-')
-        uses: ababushk/upload-artifact@ebc7d74ace101c08868aed05dba2aaf274b9a2c7 # main
-        with:
-          name: clang_tidy_SYCL_${{ inputs.sycl-compile-part }}
-          path: ${{ runner.temp }}/sycl-compiled-part/
-          compression-level: 0
-          retention-days: 1
-          if-no-files-found: error
-
       - name: Package prepared build
-        if: inputs.prepare-only && inputs.prepared-build-artifact != ''
-        env:
-          PREPARED_INPUTS_ONLY: ${{ inputs.prepared-inputs-only }}
-        run: bash "${OPENVINO_REPO}/.github/scripts/package_clang_tidy_build.sh"
+        if: inputs.prepare-only
+        run: |
+          tar -I 'pigz -p 4' -cf "${RUNNER_TEMP}/prepared-build.tar.gz" \
+            -C "${GITHUB_WORKSPACE}" openvino openvino_build
 
       - name: Upload prepared build
-        if: inputs.prepare-only && inputs.prepared-build-artifact != ''
+        if: inputs.prepare-only
         uses: ababushk/upload-artifact@ebc7d74ace101c08868aed05dba2aaf274b9a2c7 # main
         with:
           name: ${{ inputs.prepared-build-artifact }}
