@@ -49,6 +49,9 @@ void expectSameDescriptors(const std::vector<IODescriptor>& actual, const std::v
         EXPECT_EQ(actual[i].isStateInput, expected[i].isStateInput);
         EXPECT_EQ(actual[i].isStateOutput, expected[i].isStateOutput);
         EXPECT_EQ(actual[i].isShapeTensor, expected[i].isShapeTensor);
+        EXPECT_EQ(actual[i].isInitInputWeights, expected[i].isInitInputWeights);
+        EXPECT_EQ(actual[i].isInitOutputWeights, expected[i].isInitOutputWeights);
+        EXPECT_EQ(actual[i].isMainInputWeights, expected[i].isMainInputWeights);
         EXPECT_EQ(actual[i].relatedDescriptorIndex, expected[i].relatedDescriptorIndex);
         EXPECT_EQ(actual[i].nodeFriendlyName, expected[i].nodeFriendlyName);
         EXPECT_EQ(actual[i].outputTensorNames, expected[i].outputTensorNames);
@@ -128,6 +131,10 @@ protected:
             ::operator delete(blob, std::align_val_t(::utils::STANDARD_PAGE_SIZE));
         }
         _logGuard.reset();
+    }
+
+    bool isGraphExtLowerThan(uint32_t major, uint32_t minor) const {
+        return zeroInitStruct->getGraphDdiTable().version() < ZE_MAKE_VERSION(major, minor);
     }
 
     void serializeIR() {
@@ -219,9 +226,11 @@ TEST_P(ZeroGraphTest, GetNetworkMeta) {
 
 using ZeroGraphMetadataTests = ZeroGraphTest;
 
-// A stateful model: the states are added by the compiler, so their exact rank comes from graph ext 1.22.
-TEST_P(ZeroGraphMetadataTests, GetNetworkMetaOfGraphExt1_22MatchesGraphExt1_19) {
-    NPU_SKIP_IF_GRAPH_EXT_LOWER_THAN(1, 22);
+// Stateful compiler-added arguments exercise rank and shape metadata across properties_4 versions.
+TEST_P(ZeroGraphMetadataTests, GetNetworkMetaOfGraphExt1_20PlusMatchesGraphExt1_19) {
+    if (isGraphExtLowerThan(1, 20)) {
+        GTEST_SKIP() << "Test skipped because the graph ext version in use is lower than 1.20";
+    }
     model = createModelWithStates(ov::element::f32, ov::Shape{1, 3, 24, 24});
     serializeIR();
 
@@ -241,10 +250,21 @@ TEST_P(ZeroGraphMetadataTests, GetNetworkMetaOfGraphExt1_22MatchesGraphExt1_19) 
 
     expectSameDescriptors(actual.inputs, expected.inputs);
     expectSameDescriptors(actual.outputs, expected.outputs);
+
+    const auto supportsStrides = [](const IODescriptor& descriptor) {
+        return descriptor.supportsStridedLayout;
+    };
+    if (!std::any_of(expected.inputs.begin(), expected.inputs.end(), supportsStrides) &&
+        !std::any_of(expected.outputs.begin(), expected.outputs.end(), supportsStrides)) {
+        GTEST_SKIP() << "Descriptors match, but the graph ext 1.19 reference reports no dynamic strides support, "
+                        "so the strides chained for properties_4 are unverified on this driver";
+    }
 }
 
 TEST_P(ZeroGraphMetadataTests, GetNetworkMetaReportsRankForCompilerAddedSixDimensionalStates) {
-    NPU_SKIP_IF_GRAPH_EXT_LOWER_THAN(1, 22);
+    if (isGraphExtLowerThan(1, 22)) {
+        GTEST_SKIP() << "Test skipped because the graph ext version in use is lower than 1.22";
+    }
     const ov::Shape stateShape{1, 3, 24, 24, 1, 1};
     model = createModelWithStates(ov::element::f32, stateShape);
     serializeIR();
@@ -270,7 +290,9 @@ TEST_P(ZeroGraphMetadataTests, GetNetworkMetaReportsRankForCompilerAddedSixDimen
 }
 
 TEST_P(ZeroGraphMetadataTests, GetNetworkMetaPreservesScalarIrShape) {
-    NPU_SKIP_IF_GRAPH_EXT_LOWER_THAN(1, 22);
+    if (isGraphExtLowerThan(1, 22)) {
+        GTEST_SKIP() << "Test skipped because the graph ext version in use is lower than 1.22";
+    }
     auto parameter = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{});
     auto result = std::make_shared<ov::op::v0::Result>(parameter);
     model = std::make_shared<ov::Model>(ov::ResultVector{result}, ov::ParameterVector{parameter}, "scalar_model");
@@ -747,22 +769,6 @@ INSTANTIATE_TEST_SUITE_P(smoke_BehaviorTest,
                                             graphExtVersions),
                          ZeroGraphTest::getTestCaseName);
 
-// Graph ext 1.19 is the reference, so only 1.22 is tested
-INSTANTIATE_TEST_SUITE_P(smoke_BehaviorTest,
-                         ZeroGraphMetadataTests,
-                         ::testing::Combine(::testing::Values(ov::test::utils::DEVICE_NPU),
-                                            ::testing::ValuesIn(emptyConfigsTests),
-                                            ::testing::Values(ZE_GRAPH_EXT_VERSION_1_22)),
-                         ZeroGraphTest::getTestCaseName);
-
-// QoS handling does not depend on the graph extension version, so only the current one is used.
-INSTANTIATE_TEST_SUITE_P(smoke_BehaviorTest,
-                         ZeroGraphQosTest,
-                         ::testing::Combine(::testing::Values(ov::test::utils::DEVICE_NPU),
-                                            ::testing::ValuesIn(emptyConfigsTests),
-                                            ::testing::Values(ZE_GRAPH_EXT_VERSION_CURRENT)),
-                         ZeroGraphTest::getTestCaseName);
-
 INSTANTIATE_TEST_SUITE_P(smoke_BehaviorTest,
                          IsOptionSupported,
                          ::testing::Combine(::testing::Values(ov::test::utils::DEVICE_NPU),
@@ -775,6 +781,24 @@ INSTANTIATE_TEST_SUITE_P(smoke_BehaviorTest,
                          ::testing::Combine(::testing::Values(ov::test::utils::DEVICE_NPU),
                                             ::testing::ValuesIn(emptyConfigsTests),
                                             graphExtVersions),
+                         ZeroGraphTest::getTestCaseName);
+
+// QoS handling does not depend on the graph extension version, so only the current one is used.
+INSTANTIATE_TEST_SUITE_P(smoke_BehaviorTest,
+                         ZeroGraphQosTest,
+                         ::testing::Combine(::testing::Values(ov::test::utils::DEVICE_NPU),
+                                            ::testing::ValuesIn(emptyConfigsTests),
+                                            ::testing::Values(ZE_GRAPH_EXT_VERSION_CURRENT)),
+                         ZeroGraphTest::getTestCaseName);
+
+// Graph ext 1.19 is the reference for the properties_4 versions.
+INSTANTIATE_TEST_SUITE_P(smoke_BehaviorTest,
+                         ZeroGraphMetadataTests,
+                         ::testing::Combine(::testing::Values(ov::test::utils::DEVICE_NPU),
+                                            ::testing::ValuesIn(emptyConfigsTests),
+                                            ::testing::Values(ZE_GRAPH_EXT_VERSION_1_20,
+                                                              ZE_GRAPH_EXT_VERSION_1_21,
+                                                              ZE_GRAPH_EXT_VERSION_1_22)),
                          ZeroGraphTest::getTestCaseName);
 
 }  // namespace

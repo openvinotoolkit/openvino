@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "common_test_utils/test_assertions.hpp"
+#include "intel_npu/utils/zero/zero_types.hpp"
 
 namespace {
 
@@ -415,29 +416,14 @@ TEST(ZeGraphExtWrappersTest, Properties4ReportsDynamicStridesSupportOnlyUpToTheS
     }
 }
 
-TEST(ZeGraphExtWrappersTest, Properties4FindsDynamicStridesSupportBehindTheShape) {
-    ze_graph_argument_property_strides_t supportsStrides = {};
-    supportsStrides.stype = ZE_STRUCTURE_TYPE_GRAPH_ARGUMENT_PROPERTY_STRIDES;
-    supportsStrides.supportsDynamicStrides = true;
-    ze_graph_argument_shape_t graphShape = {};
-    graphShape.stype = ZE_STRUCTURE_TYPE_GRAPH_ARGUMENT_SHAPE;
-    graphShape.pNext = &supportsStrides;
-    auto arg = makeArgument4(2);
-    arg.pNext = &graphShape;
-
-    EXPECT_TRUE(createDescriptor4(arg, std::nullopt).supportsStridedLayout);
-}
-
-TEST(ZeGraphExtWrappersTest, Properties4IgnoresUnknownStructuresInTheChain) {
-    ze_graph_argument_property_strides_t supportsStrides = {};
-    supportsStrides.stype = ZE_STRUCTURE_TYPE_GRAPH_ARGUMENT_PROPERTY_STRIDES;
-    supportsStrides.supportsDynamicStrides = true;
+TEST(ZeGraphExtWrappersTest, Properties4DoesNotReportDynamicStridesSupportForOtherStructures) {
     ze_graph_input_hash_t other = {};
     other.stype = ZE_STRUCTURE_TYPE_GRAPH_INPUT_HASH;
-    other.pNext = &supportsStrides;
     auto arg = makeArgument4(2);
-    arg.pNext = &other;
 
+    EXPECT_FALSE(createDescriptor4(arg, std::nullopt).supportsStridedLayout);
+
+    arg.pNext = &other;
     EXPECT_FALSE(createDescriptor4(arg, std::nullopt).supportsStridedLayout);
 }
 
@@ -553,6 +539,40 @@ TEST(ZeGraphExtWrappersTest, Properties4UsesReportedIrShape) {
     EXPECT_EQ(*descriptor.shapeFromIRModel, ov::PartialShape({1, ov::Dimension(1, 2)}));
 }
 
+TEST(ZeGraphExtWrappersTest, Properties4RejectsReportedIrShapeRankAboveAbiLimit) {
+    const auto arg = makeArgument4(kMaxRank);
+    ze_graph_argument_shape_t graphShape = {};
+    graphShape.stype = ZE_STRUCTURE_TYPE_GRAPH_ARGUMENT_SHAPE;
+    graphShape.flags = ZE_GRAPH_ARGUMENT_SHAPE_FLAG_IR_SHAPE;
+    graphShape.dims_count = kMaxRank;
+    graphShape.shape_size = kMaxRank + 1;
+
+    OV_EXPECT_THROW_HAS_SUBSTRING(
+        createDescriptor4WithGraphShape(arg, graphShape),
+        ov::Exception,
+        "metadata shape_size " + std::to_string(kMaxRank + 1) + " exceeds ABI limit " + std::to_string(kMaxRank));
+}
+
+TEST(ZeGraphExtWrappersTest, Properties4GraphShapeReadsDynamicStridesSupportChainedToTheShape) {
+    ze_graph_argument_property_strides_t supportsStrides = {};
+    supportsStrides.stype = ZE_STRUCTURE_TYPE_GRAPH_ARGUMENT_PROPERTY_STRIDES;
+    supportsStrides.supportsDynamicStrides = true;
+    ze_graph_argument_shape_t graphShape = {};
+    graphShape.stype = ZE_STRUCTURE_TYPE_GRAPH_ARGUMENT_SHAPE;
+    graphShape.pNext = &supportsStrides;
+
+    graphShape.dims_count = 2;
+    EXPECT_TRUE(createDescriptor4WithGraphShape(makeArgument4(2), graphShape).supportsStridedLayout);
+
+    // "userStrides" has room for ZE_MAX_GRAPH_ARGUMENT_DIMENSIONS_SIZE entries only
+    graphShape.dims_count = kMaxRank;
+    EXPECT_FALSE(createDescriptor4WithGraphShape(makeArgument4(kMaxRank), graphShape).supportsStridedLayout);
+
+    supportsStrides.supportsDynamicStrides = false;
+    graphShape.dims_count = 2;
+    EXPECT_FALSE(createDescriptor4WithGraphShape(makeArgument4(2), graphShape).supportsStridedLayout);
+}
+
 TEST(ZeGraphExtWrappersTest, ParseTensorNamesSplitsOnCommas) {
     EXPECT_EQ(intel_npu::parseTensorNames("a,b,c"), (std::unordered_set<std::string>{"a", "b", "c"}));
     EXPECT_EQ(intel_npu::parseTensorNames("only"), (std::unordered_set<std::string>{"only"}));
@@ -567,4 +587,92 @@ TEST(ZeGraphExtWrappersTest, ParseTensorNamesDropsEmptyEntries) {
     EXPECT_TRUE(intel_npu::parseTensorNames("").empty());
     EXPECT_TRUE(intel_npu::parseTensorNames(",,").empty());
     EXPECT_EQ(intel_npu::parseTensorNames(",a,,b,"), (std::unordered_set<std::string>{"a", "b"}));
+}
+
+namespace {
+
+// What the fake "pfnGetArgumentNames" answers; "sizeReportedWithData" replaces the size set along with the data
+struct FakeArgumentNamesAnswer {
+    std::string text;
+    std::optional<size_t> sizeReportedWithData;
+};
+
+FakeArgumentNamesAnswer fakeAnswer;
+
+ze_result_t ZE_APICALL
+fakeGetArgumentNames(ze_graph_handle_t, uint32_t, ze_graph_argument_name_type_t, size_t* pSize, char* pNames) {
+    if (pNames == nullptr) {
+        *pSize = fakeAnswer.text.size();
+        return ZE_RESULT_SUCCESS;
+    }
+
+    std::memcpy(pNames, fakeAnswer.text.data(), std::min(*pSize, fakeAnswer.text.size()));
+    *pSize = fakeAnswer.sizeReportedWithData.value_or(fakeAnswer.text.size());
+    return ZE_RESULT_SUCCESS;
+}
+
+class ZeGraphArgumentNamesTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        fakeAnswer = {};
+        graphDdiTableImpl.pfnGetArgumentNames = fakeGetArgumentNames;
+    }
+
+    std::vector<char> query() {
+        return intel_npu::queryArgumentNames(graphDdiTable,
+                                             nullptr,
+                                             kArgumentIndex,
+                                             ZE_GRAPH_ARGUMENT_ASSOCIATED_TENSOR_NAMES);
+    }
+
+    std::string getName() {
+        return intel_npu::getArgumentName(graphDdiTable, nullptr, kArgumentIndex, ZE_GRAPH_ARGUMENT_NAME, "name");
+    }
+
+    ze_graph_dditable_ext_t graphDdiTableImpl = {};
+    ze_graph_dditable_ext_curr_t graphDdiTable{&graphDdiTableImpl, ZE_GRAPH_EXT_VERSION_1_22};
+};
+
+}  // namespace
+
+TEST_F(ZeGraphArgumentNamesTest, QueryArgumentNamesReturnsTheWholeAnswer) {
+    fakeAnswer.text = std::string("a,b\0", 4);
+
+    const auto answer = query();
+
+    EXPECT_EQ(std::string(answer.begin(), answer.end()), fakeAnswer.text);
+}
+
+TEST_F(ZeGraphArgumentNamesTest, QueryArgumentNamesKeepsTheSizeReportedWithTheData) {
+    fakeAnswer.text = std::string("name\0\0\0", 7);
+    fakeAnswer.sizeReportedWithData = 5;
+
+    EXPECT_EQ(query().size(), size_t{5});
+}
+
+TEST_F(ZeGraphArgumentNamesTest, QueryArgumentNamesReturnsNothingForAnEmptyAnswer) {
+    EXPECT_TRUE(query().empty());
+}
+
+TEST_F(ZeGraphArgumentNamesTest, QueryArgumentNamesRejectsSizeAboveTheQueriedOne) {
+    fakeAnswer.text = std::string("name\0", 5);
+    fakeAnswer.sizeReportedWithData = 6;
+
+    OV_EXPECT_THROW_HAS_SUBSTRING(query(), ov::Exception, "pfnGetArgumentNames size 6 exceeds the queried size 5");
+}
+
+TEST_F(ZeGraphArgumentNamesTest, GetArgumentNameStopsAtTheTerminator) {
+    fakeAnswer.text = std::string("abc\0", 4);
+
+    EXPECT_EQ(getName(), "abc");
+}
+
+TEST_F(ZeGraphArgumentNamesTest, GetArgumentNameReturnsEmptyForAnEmptyAnswer) {
+    EXPECT_TRUE(getName().empty());
+}
+
+TEST_F(ZeGraphArgumentNamesTest, GetArgumentNameRejectsAnswerWithoutTerminator) {
+    fakeAnswer.text = "abc";
+
+    OV_EXPECT_THROW_HAS_SUBSTRING(getName(), ov::Exception, "name is not NUL-terminated within its 3-byte buffer");
 }

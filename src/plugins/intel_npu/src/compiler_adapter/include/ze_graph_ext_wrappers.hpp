@@ -119,23 +119,6 @@ private:
                      std::vector<IODescriptor>& outputs) const;
 
     /**
-        * @brief Queries and adds an argument descriptor using "pfnGetArgumentProperties4" (graph ext 1.20+).
-        * @param graphHandle The graph whose argument is queried.
-        * @param indexUsedByDriver The argument index assigned by the driver.
-        * @param name The driver-reported argument name.
-        * @param metadata IR metadata for graph ext 1.20-1.21; absent for compiler-added arguments and graph ext 1.22+,
-        *        which reports shape through "ze_graph_argument_shape_t".
-        * @param inputs Receives the descriptor if the argument is an input.
-        * @param outputs Receives the descriptor if the argument is an output.
-     */
-    void getMetadataFromProperties4(ze_graph_handle_t graphHandle,
-                                    uint32_t indexUsedByDriver,
-                                    std::string name,
-                                    const std::optional<ze_graph_argument_metadata_t>& metadata,
-                                    std::vector<IODescriptor>& inputs,
-                                    std::vector<IODescriptor>& outputs) const;
-
-    /**
      * @brief Adds the descriptor of an argument queried through "pfnGetArgumentProperties3" (graph ext before 1.20).
      */
     void getMetadataFromProperties3(ze_graph_handle_t graphHandle,
@@ -144,20 +127,22 @@ private:
                                     std::vector<IODescriptor>& outputs) const;
 
     /**
-     * @brief Queries the whole answer of "pfnGetArgumentNames" (graph ext 1.20+), whatever its content.
+     * @brief Adds the descriptor of an argument queried through "pfnGetArgumentProperties4" (graph ext 1.20 and 1.21),
+     * where the IR shape is queried through "pfnGraphGetArgumentMetadata".
      */
-    std::vector<char> queryArgumentNames(ze_graph_handle_t graphHandle,
-                                         uint32_t indexUsedByDriver,
-                                         ze_graph_argument_name_type_t nameType) const;
+    void getMetadataFromProperties4(ze_graph_handle_t graphHandle,
+                                    uint32_t indexUsedByDriver,
+                                    std::vector<IODescriptor>& inputs,
+                                    std::vector<IODescriptor>& outputs) const;
 
     /**
-     * @brief Queries a single name of a graph argument through "pfnGetArgumentNames" (graph ext 1.20+).
-     * @param fieldName Only used for reporting a malformed driver answer.
+     * @brief Adds the descriptor of an argument queried through "pfnGetArgumentProperties4" (graph ext 1.22+), where
+     * the rank and the IR shape are reported through "ze_graph_argument_shape_t".
      */
-    std::string getArgumentName(ze_graph_handle_t graphHandle,
-                                uint32_t indexUsedByDriver,
-                                ze_graph_argument_name_type_t nameType,
-                                const char* fieldName) const;
+    void getMetadataFromProperties4AndShape(ze_graph_handle_t graphHandle,
+                                            uint32_t indexUsedByDriver,
+                                            std::vector<IODescriptor>& inputs,
+                                            std::vector<IODescriptor>& outputs) const;
 
     /**
      * @brief Queries the IR metadata of a graph argument.
@@ -211,7 +196,8 @@ IODescriptor createIODescriptorFromLevelZero(uint32_t indexUsedByDriver,
                                              const std::optional<ze_graph_argument_metadata_t>& metadata);
 
 /**
- * @brief Same as the previous overload, using the explicit rank and IR shape reported by graph ext 1.22.
+ * @brief Same as the previous overload, using the explicit rank and IR shape reported by graph ext 1.22. The strides
+ * support is read from the structure chained to "shape" instead of the one chained to "arg".
  */
 IODescriptor createIODescriptorFromLevelZero(uint32_t indexUsedByDriver,
                                              const ze_graph_argument_properties_4_t& arg,
@@ -222,11 +208,31 @@ IODescriptor createIODescriptorFromLevelZero(uint32_t indexUsedByDriver,
 
 /**
  * @brief Splits the answer of "ZE_GRAPH_ARGUMENT_ASSOCIATED_TENSOR_NAMES" into a set of names.
- * @details "ze_graph_ext.h" documents a comma separated list ending with a NUL. Some drivers return NUL padded fixed
- * size slots instead (a driver bug, the layout of the 1.19 structure), recognized by a NUL before the last byte. Commas
- * separate names only in the documented layout, so a name holding one is split there. Empty entries are dropped.
+ * @details The answer is a comma separated list followed by a NUL, as in "a,b" plus the terminator. Empty entries are
+ * dropped.
  */
 std::unordered_set<std::string> parseTensorNames(std::string_view names);
+
+/**
+ * @brief Queries the whole answer of "pfnGetArgumentNames" (graph ext 1.20+), whatever its content.
+ * @throws ov::Exception if the driver fails or reports more bytes than the size it was asked to fill.
+ */
+std::vector<char> queryArgumentNames(ze_graph_dditable_ext_curr_t& graphDdiTable,
+                                     ze_graph_handle_t graphHandle,
+                                     uint32_t indexUsedByDriver,
+                                     ze_graph_argument_name_type_t nameType);
+
+/**
+ * @brief Queries a single name of a graph argument through "pfnGetArgumentNames" (graph ext 1.20+).
+ * @param fieldName Only used for reporting a malformed driver answer.
+ * @return The name, or an empty string if the driver has none.
+ * @throws ov::Exception if the answer is not NUL-terminated within its size.
+ */
+std::string getArgumentName(ze_graph_dditable_ext_curr_t& graphDdiTable,
+                            ze_graph_handle_t graphHandle,
+                            uint32_t indexUsedByDriver,
+                            ze_graph_argument_name_type_t nameType,
+                            const char* fieldName);
 
 // Parse the result string of query from format <name_0><name_1><name_2> to unordered_set of string
 std::unordered_set<std::string> parseQueryResult(std::vector<char>& data);
