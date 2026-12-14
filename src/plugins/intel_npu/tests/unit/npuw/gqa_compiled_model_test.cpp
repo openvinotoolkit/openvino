@@ -2342,37 +2342,33 @@ TEST(GQACompiledModelSerializationTest, RoundTripsTensorNamesSeparatelyFromFrien
     EXPECT_EQ(read_back[0]->output(0).get_names(), std::unordered_set<std::string>{"past_key_values.0.key"});
 }
 
-// Regression test: import_model()'s outer_model is a dummy carcass with no real
-// GroupQueryAttention ops, so find_total_sequence_length_param_name()/
-// find_present_to_past_indices() can't be re-run on it after a cache hit -- they'd
-// silently find nothing, and refresh_present_tensors_locked() would then fall back to
-// full capacity (returning uncopied/stale KV-cache content to the caller, which crashed
-// an ORT consumer expecting the real valid length). export_model() must therefore write
-// these two fields out directly, and import_model() must read them back instead of
-// recomputing.
-TEST(GQACompiledModelSerializationTest, RoundTripsTotalSeqLenParamNameAndPresentToPastMap) {
-    const std::optional<std::string> total_seq_len_param_name{"total_seq_len"};
-    const std::unordered_map<size_t, size_t> present_to_past{{1, 3}, {2, 4}};
+TEST_F(GQACompiledModelTest, BindsStaticInputWhenInnerPresentShapeIsDynamic) {
+    using ov::op::internal::GroupQueryAttention;
+    using ov::op::internal::GroupQueryAttentionInputs;
+    auto model = build_gqa_model_with_dynamic_kv_cache(2);
+    auto gqa = ov::as_type_ptr<GroupQueryAttention>(model->get_results().front()->input_value(0).get_node_shared_ptr());
+    ASSERT_TRUE(gqa);
+    auto args = gqa->input_values();
+    args.resize(static_cast<size_t>(GroupQueryAttentionInputs::QUERY_SEQLENS),
+                ov::op::v0::Constant::create(ov::element::dynamic, ov::Shape{0}, {}));
+    args.push_back(ov::op::v0::Constant::create(ov::element::i32, ov::Shape{1}, {1}));
+    gqa->set_arguments(args);
+    model->validate_nodes_and_infer_types();
 
-    std::stringstream buffer(std::ios::in | std::ios::out | std::ios::binary);
-    {
-        auto writer = ov::npuw::orc::Stream::writer(buffer);
-        auto mutable_name = total_seq_len_param_name;
-        auto mutable_map = present_to_past;
-        writer & mutable_name;
-        writer & mutable_map;
-    }
-
-    std::optional<std::string> read_name;
-    std::unordered_map<size_t, size_t> read_map;
-    {
-        auto reader = ov::npuw::orc::Stream::reader(buffer);
-        reader & read_name;
-        reader & read_map;
-    }
-
-    EXPECT_EQ(read_name, total_seq_len_param_name);
-    EXPECT_EQ(read_map, present_to_past);
+    auto factory = [&](const auto& inner, const auto& plugin, const auto& props) {
+        EXPECT_TRUE(inner->output(1).get_partial_shape().is_dynamic());
+        return fake_inner_factory()(inner, plugin, props);
+    };
+    auto compiled = std::make_shared<ov::npuw::GQACompiledModel>(
+        model,
+        m_plugin,
+        ov::AnyMap{{"NPUW_GQA", "YES"}, {"NPUW_LLM_MAX_CONTEXT_LEN", "16"}},
+        factory);
+    ov::npuw::GQAInferRequest request(compiled);
+    const auto& port = compiled->inputs().front();
+    const auto tensor = make_f16_kv_cache_tensor(port.get_shape());
+    ASSERT_NO_THROW(request.set_tensor(port, tensor));
+    EXPECT_EQ(request.get_tensor(port)._ptr, tensor._ptr);
 }
 
 // Guards the string-based shape/type round trip for a *bounded* dynamic dimension
@@ -2947,6 +2943,28 @@ TEST_F(GQACompiledModelTest, GQAExportImportRoundTrip) {
     auto compiled = std::make_unique<ov::npuw::GQACompiledModel>(model, m_plugin, test_props);
     std::stringstream stream;
     ASSERT_NO_THROW(compiled->export_model(stream));
+
+    {
+        namespace orc = ov::npuw::orc;
+        using GQA = ov::npuw::GQACompiledModel;
+        std::istringstream wire(stream.str());
+        orc::read_file_header(wire);
+        orc::ScopedReadSection root(wire);
+        EXPECT_EQ(root.header().version, 0u);
+        orc::ScopedReadSection section(wire);
+        const auto blob = section.read_remaining_blob();
+        auto meta = orc::Stream::memory_reader(blob.data(), blob.size());
+        GQA::read_input_port_list(meta);
+        GQA::read_output_port_list(meta);
+        std::unordered_map<std::string, size_t> axes;
+        std::unordered_map<std::string, std::string> pairs;
+        uint32_t context = 0, window = 0, headroom = 0;
+        std::optional<std::string> total;
+        meta & axes & context & window & headroom & total & pairs;
+        EXPECT_EQ(axes.at("past_keys_0"), axis);
+        EXPECT_EQ(pairs.at("present_keys_0"), "past_keys_0");
+        EXPECT_EQ(meta.remaining(), 0u);
+    }
 
     std::shared_ptr<ov::npuw::GQACompiledModel> imported;
     EXPECT_CALL(

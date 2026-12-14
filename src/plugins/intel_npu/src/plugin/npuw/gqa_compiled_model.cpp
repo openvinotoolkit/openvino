@@ -755,32 +755,35 @@ void ov::npuw::GQACompiledModel::export_model(std::ostream& stream) const {
 
     // Preserve the outer-facing ports and axis map so import_model() can rebuild an
     // equivalent GQACompiledModel, not just the bare inner CompiledModel.
-    auto outer_inputs = inputs();
-    auto outer_outputs = outputs();
+    const auto& outer_inputs = inputs();
+    const auto& outer_outputs = outputs();
+    // Keep the ORC metadata name-based even though runtime bindings use port identity.
+    std::unordered_map<std::string, size_t> axes_by_name;
+    for (size_t i = 0; i < outer_inputs.size(); ++i) {
+        if (const auto axis = m_dynamic_kv_cache_axes.find(i); axis != m_dynamic_kv_cache_axes.end()) {
+            axes_by_name.emplace(outer_inputs[i].get_node()->get_friendly_name(), axis->second);
+        }
+    }
+    std::unordered_map<std::string, std::string> pairs_by_name;
+    for (size_t i = 0; i < outer_outputs.size(); ++i) {
+        if (const auto past = m_present_to_past_indices.find(i); past != m_present_to_past_indices.end()) {
+            pairs_by_name.emplace(outer_outputs[i].get_node()->get_friendly_name(),
+                                  outer_inputs.at(past->second).get_node()->get_friendly_name());
+        }
+    }
     ov::npuw::orc::write_file_header(stream, ov::npuw::orc::schema_npuw::NPUW_ORC_GQA_SCHEMA);
     ov::npuw::orc::with_section(stream, kOrcType, kOrcVersion, 0u, [&] {
         ov::npuw::orc::with_leaf_section(stream, ov::npuw::orc::META_SECTION_TYPE, 0u, [&] {
             auto meta_stream = ov::npuw::orc::Stream::writer(stream);
             GQACompiledModel::write_port_list(meta_stream, outer_inputs);
             GQACompiledModel::write_port_list(meta_stream, outer_outputs);
-            meta_stream & m_dynamic_kv_cache_axes;
+            meta_stream & axes_by_name;
             meta_stream & m_effective_max_context_len;
             meta_stream & m_effective_sliding_window_length;
             meta_stream & m_effective_sliding_window_headroom;
-            // Written here (from the real model, available at this point) rather than
-            // re-derived by import_model() from its dummy carcass outer_model, which has no
-            // actual GroupQueryAttention ops for the graph-walking find_*() helpers to find.
+            // The imported outer model has ports but no GQA graph to recover these associations.
             meta_stream & m_total_seq_len_param_name;
-            meta_stream & m_present_to_past_indices;
-            GQA_TRACE("GQACompiledModel::export_model() -> wrote "
-                      << outer_inputs.size() << " outer inputs, " << outer_outputs.size() << " outer outputs, "
-                      << m_dynamic_kv_cache_axes.size()
-                      << " dynamic-axis entries, effective_max_context_len=" << m_effective_max_context_len
-                      << ", effective_sliding_window_length=" << m_effective_sliding_window_length
-                      << ", effective_sliding_window_headroom=" << m_effective_sliding_window_headroom
-                      << ", total_seq_len_param_name=" << m_total_seq_len_param_name.value_or("<none>")
-                      << ", present_to_past_indices has " << m_present_to_past_indices.size() << " entries"
-                      << "; delegating to inner m_inner_compiled_model->serialize_orc_container()");
+            meta_stream & pairs_by_name;
         });
         npu_compiled_model->serialize_orc_container(stream,
                                                     /* include_weights_bank = */ true,
@@ -832,56 +835,37 @@ std::shared_ptr<ov::npuw::ICompiledModel> ov::npuw::GQACompiledModel::import_mod
         auto meta_stream = ov::npuw::orc::Stream::memory_reader(meta_blob.data(), meta_blob.size());
         outer_parameters = GQACompiledModel::read_input_port_list(meta_stream);
         outer_results = GQACompiledModel::read_output_port_list(meta_stream);
-        const bool legacy = root.header().version == 0;
-        std::unordered_map<std::string, size_t> legacy_axes;
-        if (legacy) {
-            // Version 0 only recorded names; static ports cannot own a dynamic axis.
-            meta_stream & legacy_axes;
-            for (size_t i = 0; i < outer_parameters.size(); ++i) {
-                const auto& param = outer_parameters[i];
-                const auto axis = legacy_axes.find(param->get_friendly_name());
-                if (axis != legacy_axes.end() && param->get_partial_shape().is_dynamic()) {
-                    dynamic_kv_cache_axes.emplace(i, axis->second);
-                }
+        std::unordered_map<std::string, size_t> axes_by_name;
+        meta_stream & axes_by_name;
+        std::unordered_map<std::string, size_t> past_indices_by_name;
+        for (size_t i = 0; i < outer_parameters.size(); ++i) {
+            const auto& param = outer_parameters[i];
+            const auto& name = param->get_friendly_name();
+            const auto axis = axes_by_name.find(name);
+            if (axis == axes_by_name.end() || param->get_partial_shape().is_static()) {
+                continue;
             }
-        } else {
-            meta_stream & dynamic_kv_cache_axes;
-        }
-        for (const auto& [index, axis] : dynamic_kv_cache_axes) {
-            OPENVINO_ASSERT(index < outer_parameters.size(), "Invalid GQA cache input index ", index);
-            const auto& param = outer_parameters[index];
             const auto rank = param->get_partial_shape().rank();
-            OPENVINO_ASSERT(rank.is_static() && axis < static_cast<size_t>(rank.get_length()),
+            OPENVINO_ASSERT(rank.is_static() && axis->second < static_cast<size_t>(rank.get_length()),
                             "Invalid GQA cache axis for input '",
-                            param->get_friendly_name(),
+                            name,
                             "'");
+            dynamic_kv_cache_axes.emplace(i, axis->second);
+            past_indices_by_name.emplace(name, i);
         }
         meta_stream & effective_max_context_len;
         meta_stream & effective_sliding_window_length;
         meta_stream & effective_sliding_window_headroom;
         meta_stream & total_seq_len_param_name;
-        if (legacy) {
-            std::unordered_map<std::string, std::string> legacy_pairs;
-            meta_stream & legacy_pairs;
-            for (size_t i = 0; i < outer_results.size(); ++i) {
-                const auto pair = legacy_pairs.find(outer_results[i]->get_friendly_name());
-                if (pair == legacy_pairs.end()) {
-                    continue;
-                }
-                for (size_t index = 0; index < outer_parameters.size(); ++index) {
-                    if (dynamic_kv_cache_axes.count(index) &&
-                        outer_parameters[index]->get_friendly_name() == pair->second) {
-                        present_to_past_indices.emplace(i, index);
-                        break;
-                    }
+        std::unordered_map<std::string, std::string> pairs_by_name;
+        meta_stream & pairs_by_name;
+        for (size_t i = 0; i < outer_results.size(); ++i) {
+            if (const auto pair = pairs_by_name.find(outer_results[i]->get_friendly_name());
+                pair != pairs_by_name.end()) {
+                if (const auto past = past_indices_by_name.find(pair->second); past != past_indices_by_name.end()) {
+                    present_to_past_indices.emplace(i, past->second);
                 }
             }
-        } else {
-            meta_stream & present_to_past_indices;
-        }
-        for (const auto& [present, past] : present_to_past_indices) {
-            OPENVINO_ASSERT(present < outer_results.size() && past < outer_parameters.size(),
-                            "Invalid GQA present-to-past port indices");
         }
         OPENVINO_ASSERT(meta_stream.remaining() == 0, "Unexpected remaining bytes of GQACompiledModel's META section");
     };
@@ -1021,11 +1005,15 @@ void ov::npuw::GQAInferRequest::init_dynamic_ports_locked(const ov::ICompiledMod
             continue;
         }
         OPENVINO_ASSERT(i < inner_outputs.size(), "Output port index is out of range in inner infer request");
+        const auto& inner_port = inner_outputs[i];
+        if (inner_port.get_partial_shape().is_dynamic()) {
+            continue;  // Without a fixed capacity, leave the output to the inner request.
+        }
         const auto& name = port.get_node()->get_friendly_name();
         PresentOutput output;
-        output.inner_port = inner_outputs[i];
+        output.inner_port = inner_port;
         output.axis = axis_it->second;
-        output.static_shape = inner_outputs[i].get_shape();
+        output.static_shape = inner_port.get_shape();
         OPENVINO_ASSERT(output.axis < output.static_shape.size(), "Invalid GQA cache axis for output '", name, "'");
         if (const auto pair = present_to_past.find(i); pair != present_to_past.end()) {
             if (const auto past_it = m_dynamic_inputs.find(outer_inputs.at(pair->second));

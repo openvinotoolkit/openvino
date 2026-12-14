@@ -111,7 +111,7 @@ public:
 
     static constexpr ov::npuw::orc::TypeId kOrcType =
         static_cast<ov::npuw::orc::TypeId>(ov::npuw::orc::schema_npuw::GQAModel::ID);
-    static constexpr ov::npuw::orc::Version kOrcVersion = 1u;
+    static constexpr ov::npuw::orc::Version kOrcVersion = 0u;
 
     static std::shared_ptr<ov::npuw::ICompiledModel> make_compiled_model(
         const std::shared_ptr<ov::Model>& model,
@@ -214,7 +214,7 @@ private:
     // export_model()/import_model() -- NOT re-derivable from m_outer_model on import,
     // since the import path's outer_model is a dummy carcass with no real GQA ops.
     std::optional<std::string> m_total_seq_len_param_name;
-    // Present output index -> past input index, serialized because import has no GQA graph.
+    // Present output index -> past input index. ORC stores these associations by name.
     std::unordered_map<size_t, size_t> m_present_to_past_indices;
     // Effective static KV-cache capacity; returned from get_property(NPUW_LLM_MAX_CONTEXT_LEN)
     // since the inner CompiledModel no longer carries this property. Serialized across
