@@ -512,4 +512,56 @@ TEST_F(sycl_remote_shared_context, context_device_id) {
     }
 }
 
+// Needs at least two GPUs of the same kind on the platform of the test device, and skips otherwise.
+TEST_F(sycl_remote_shared_context, multi_device_context) {
+    const auto& test_device = get_user_device();
+    std::vector<::sycl::device> gpus;
+    for (const auto& device : test_device.get_platform().get_devices()) {
+        if (device.is_gpu() && device.get_backend() == test_device.get_backend() &&
+            device.get_info<::sycl::info::device::vendor_id>() == test_device.get_info<::sycl::info::device::vendor_id>()) {
+            gpus.push_back(device);
+        }
+    }
+    if (gpus.size() < 2) {
+        GTEST_SKIP() << "At least two GPUs are needed to build a multi-device context";
+    }
+
+    ::sycl::context multi_context(gpus);
+    const auto context_devices = multi_context.get_devices();
+    ASSERT_GE(context_devices.size(), 2u);
+    const auto params_with = [&](std::optional<int> index, ::sycl::queue* queue = nullptr) {
+        ov::AnyMap params{ov::intel_gpu::context_type(ov::intel_gpu::ContextType::SYCL),
+                          ov::intel_gpu::ocl_context(static_cast<ov::intel_gpu::gpu_handle_param>(&multi_context))};
+        if (index) {
+            params.insert(ov::intel_gpu::ocl_context_device_id(*index));
+        }
+        if (queue != nullptr) {
+            params.insert(ov::intel_gpu::ocl_queue(static_cast<ov::intel_gpu::gpu_handle_param>(queue)));
+        }
+        return params;
+    };
+    const auto engine_device = [](RemoteContextImpl& context) {
+        return cldnn::downcast<const cldnn::sycl::sycl_engine>(context.get_engine()).get_sycl_device();
+    };
+
+    // Without an index, the first device of the context is selected
+    auto first = create_shared_context(params_with(std::nullopt));
+    EXPECT_TRUE(engine_device(*first) == context_devices.front());
+    EXPECT_TRUE(cldnn::downcast<const cldnn::sycl::sycl_engine>(first->get_engine()).get_sycl_context() == multi_context);
+
+    // Each index selects the device at that position, and the device name follows the matching default context
+    for (size_t index = 0; index < context_devices.size(); index++) {
+        SCOPED_TRACE(index);
+        auto shared = create_shared_context(params_with(static_cast<int>(index)));
+        EXPECT_TRUE(engine_device(*shared) == context_devices[index]);
+        EXPECT_EQ(shared->get_device_name(), context_devices[index] == test_device ? "GPU.0" : "GPU");
+    }
+
+    // A queue of another device of the same context is rejected when the stream is created
+    ::sycl::queue other_queue(multi_context, context_devices[1], ::sycl::property::queue::in_order{});
+    auto shared = create_shared_context(params_with(0, &other_queue));
+    EXPECT_THROW(shared->get_engine().create_stream(::tests::get_test_default_config(shared->get_engine()), shared->get_external_queue()),
+                 ov::Exception);
+}
+
 #endif  // OV_GPU_WITH_SYCL_RT
