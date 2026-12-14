@@ -68,7 +68,7 @@ ov::npuw::longrope::ModeDelta ov::npuw::longrope::make_mode_delta(const rope::Bl
                     "NPUW: cached LongRoPE position overflow.");
 
     delta.half = rotary_ndims / 2u;
-    constexpr size_t tile_rows = 64;
+    static constexpr size_t tile_rows = 64;
     OPENVINO_ASSERT(delta.half <= std::numeric_limits<size_t>::max() / num_tokens &&
                         rotary_ndims <= std::numeric_limits<size_t>::max() / (4 * tile_rows),
                     "NPUW: LongRoPE delta size overflow.");

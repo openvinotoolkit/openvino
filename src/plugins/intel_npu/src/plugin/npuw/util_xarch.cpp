@@ -2204,8 +2204,8 @@ void ov::npuw::util::XARCH::rope_cos_sin_f16_rows(const int64_t* positions,
                                   30));
             const auto sr = _mm256_xor_ps(_mm256_blendv_ps(sv, cv, odd), sin_sign);
             const auto cr = _mm256_xor_ps(_mm256_blendv_ps(cv, sv, odd), cos_sign);
-            const auto sh = _mm256_cvtps_ph(sr, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-            const auto ch = _mm256_cvtps_ph(cr, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+            const auto sh = _mm256_cvtps_ph(sr, _MM_FROUND_TO_NEAREST_INT);
+            const auto ch = _mm256_cvtps_ph(cr, _MM_FROUND_TO_NEAREST_INT);
             _mm_storeu_si128(reinterpret_cast<__m128i*>(sin + row * width + k), sh);
             _mm_storeu_si128(reinterpret_cast<__m128i*>(cos + row * width + k), ch);
             if (duplicate) {

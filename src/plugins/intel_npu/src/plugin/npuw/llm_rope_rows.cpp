@@ -97,7 +97,9 @@ void HostRope::serialize(orc::Stream& stream) {
         std::vector<std::string> names;
         for (const auto& block : blocks) {
             block.validate();
-            long_count += !block.inv_freq_long.empty();
+            if (!block.inv_freq_long.empty()) {
+                ++long_count;
+            }
             for (const auto& name : {block.cos_input, block.sin_input}) {
                 OPENVINO_ASSERT(std::find(names.begin(), names.end(), name) == names.end(),
                                 "Duplicate RoPE input descriptor");
