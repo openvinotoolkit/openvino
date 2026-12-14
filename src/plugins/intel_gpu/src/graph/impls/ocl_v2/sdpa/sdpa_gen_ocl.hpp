@@ -35,9 +35,15 @@ public:
     static size_t get_query_block_size(const kernel_impl_params& params, bool is_prefill);
 
     // Whether a tiling exists for this (k_head_size, v_head_size) pair: KQ is tiled by k_head_size and the
-    // S*V split by v_head_size, so the two need not be equal. Decidable from the descriptor and the arch,
+    // S*V split by v_head_size, so the two need not be equal. Decidable from the descriptor and the device,
     // because an added stage is compiled even for parameters it is never dispatched with.
-    static bool supports_head_sizes(gpu_arch arch, size_t k_head_size, size_t v_head_size);
+    static bool supports_head_sizes(gpu_arch arch,
+                                    size_t k_head_size,
+                                    size_t v_head_size,
+                                    device_type dev_type = device_type::integrated_gpu);
+    static bool supports_head_sizes(const device_info& info, size_t k_head_size, size_t v_head_size) {
+        return supports_head_sizes(info.arch, k_head_size, v_head_size, info.dev_type);
+    }
 
     // Whether sdpa_ocl.cl compiles for these layouts: xe_hpc, Xe2 or later, or xe_hpg (the SG8 arms), f16/bf16 Q and output,
     // K/V matching Q or an i8/u4 cache. An added stage is compiled even when it is never dispatched, so everything else

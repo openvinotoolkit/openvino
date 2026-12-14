@@ -1809,7 +1809,7 @@ public:
         }
         // sdpa_ocl takes the KQ contraction depth from k_head_size and the S*V value split from v_head_size
         // independently, so it only needs a tiling to exist for the pair.
-        return desc->k_head_size == desc->v_head_size || SDPAOclGenerator::supports_head_sizes(info.arch, desc->k_head_size, desc->v_head_size);
+        return desc->k_head_size == desc->v_head_size || SDPAOclGenerator::supports_head_sizes(info, desc->k_head_size, desc->v_head_size);
     }
 
     size_t get_query_block_size(const kernel_impl_params& params, const PagedAttentionStage& stage, const bool use_sdpa_ocl) const {

@@ -17,24 +17,24 @@
 #include "intel_gpu/runtime/device_info.hpp"
 #include "intel_gpu/runtime/layout.hpp"
 #include "ocl_v2/utils/jitter.hpp"
+#include "sdpa_ocl_hpg.hpp"
 
 // Host helpers shared by SDPAOclGenerator and SDPAOclDecodeGenerator. The rules they implement are described in
 // src/plugins/intel_gpu/docs/sdpa_ocl.md.
 namespace ov::intel_gpu::ocl::sdpa_ocl_utils {
 
-// The arch whose tuned settings an arch takes ("Tuning by arch" in the docs), oldest first; a newly tuned arch is
+// The arch whose tuned settings a device takes ("Tuning by arch" in the docs), oldest first; a newly tuned arch is
 // appended. Where the tuned arch has no setting of its own, the previous one's applies: the fallthrough switches in
 // solve_tuned_tiling() and get_decode_tuning().
-enum class tuned_arch { none, xe2, xe3 };
+using tuned_arch = SDPAOclTunedArch;
+using grf_mode = SDPAOclGrfMode;
 
-inline tuned_arch get_tuned_arch(cldnn::gpu_arch arch) {
-    if (arch >= cldnn::gpu_arch::xe3) {
-        return tuned_arch::xe3;  // xe3, xe3p and every later arch
-    }
-    if (arch >= cldnn::gpu_arch::xe_hpc) {
-        return tuned_arch::xe2;  // xe_hpc and xe2: the same SG16 DPAS / 2D block IO / 256 GRF paths
-    }
-    return tuned_arch::none;  // xe_hpg and older: their own (SG8) paths
+inline tuned_arch get_tuned_arch(cldnn::gpu_arch arch, cldnn::device_type dev_type = cldnn::device_type::integrated_gpu) {
+    return sdpa_ocl_get_tuned_arch(arch, dev_type);
+}
+
+inline tuned_arch get_tuned_arch(const cldnn::device_info& info) {
+    return sdpa_ocl_get_tuned_arch(info);
 }
 
 // Debug and tuning switches, read when a kernel is generated.
@@ -161,14 +161,15 @@ inline bool block2d_layout_ok(const cldnn::layout& l, size_t row_bytes) {
     return l.get_partial_shape().size() == 4 && cldnn::format::is_simple_data_format(l.format) && axis_unpadded(l, ChannelName::X);
 }
 
-// A tensor whose base the kernel repairs (BLOCK2D_KV_BASE_FIXUP), by rounding it down by up to 60 bytes (base & 63).
-// The pitch must still be a multiple of 16 and the base a multiple of 4 (the widened surface stays a multiple of 4
-// wide). A padded rank-4 tensor keeps that as long as its innermost axis is unpadded. A padded token matrix with
-// static padding is checked, at 16 bytes for both the start of the first head and the stride (stricter than the
-// device needs, like the 64 B of the strict tier). A dynamic one is taken on trust: the kernel reads the sizes at
-// run time, and the tier assumes a token stride that is a multiple of 16 B and a first-head start that is a multiple
-// of 4 B, as a crop view of a fused QKV tensor at head-size offsets has. A dynamic padding that breaks it reads
-// wrong values ("Block2d rules" in the docs).
+// A tensor whose base the kernel repairs (BLOCK2D_Q_BASE_FIXUP / BLOCK2D_KV_BASE_FIXUP / BLOCK2D_KV_CUR_BASE_FIXUP),
+// by rounding it down by up to 60 bytes (base & 63). The pitch must still be a multiple of 16 and the base a multiple
+// of 4 (the widened surface stays a multiple of 4 wide). A padded rank-4 tensor keeps that as long as its innermost
+// axis is unpadded. A padded token matrix with static padding is checked, at 16 bytes for both the start of the first
+// head and the stride (stricter than the device needs, like the 64 B of the strict tier). A dynamic one is taken on
+// trust: the kernel reads the sizes at run time, and the tier assumes a token stride that is a multiple of 16 B and a
+// first-head start that is a multiple of 4 B, as a crop view of a fused QKV tensor at head-size offsets has. Q rechecks
+// (prem % 4) == 0 per query tile and falls back to scalar loads on a 2 B start; a dynamic stride off 16 B or a K/V
+// start off 4 B reads wrong values ("Block2d rules" in the docs).
 inline bool block2d_layout_fixup_ok(const cldnn::layout& l, size_t row_bytes) {
     if (!block2d_width_pitch_ok(row_bytes)) {
         return false;
@@ -185,6 +186,23 @@ inline bool block2d_layout_fixup_ok(const cldnn::layout& l, size_t row_bytes) {
         return token_matrix_bytes(l, first_head, token_stride) && first_head % 16 == 0 && token_stride % 16 == 0;
     }
     return l.get_partial_shape().size() == 4 && cldnn::format::is_simple_data_format(l.format) && axis_unpadded(l, ChannelName::X);
+}
+
+struct block2d_q_decision {
+    int use_2d = 0;
+    int base_fixup = 0;
+};
+
+// Host decision for Q's 2D transpose block read (USE_2D_BLOCK_IO_Q and BLOCK2D_Q_BASE_FIXUP): SG16 and 2 B elements
+// only, admitted on either strict block2d_layout_ok or fixup block2d_layout_fixup_ok. BLOCK2D_Q_BASE_FIXUP is derived
+// after SDPA_OCL_Q_2D so a forced 2D path on an unaligned surface still repairs its base.
+inline block2d_q_decision decide_block2d_q(const cldnn::layout& q, size_t ldq_bytes, size_t subgroup_size) {
+    const bool allowed = subgroup_size == 16;
+    const bool q_elem_ok = allowed && ov::element::Type(q.data_type).size() == 2;
+    const bool q_2d = q_elem_ok && block2d_layout_ok(q, ldq_bytes);
+    const bool q_fixup_ok = q_elem_ok && block2d_layout_fixup_ok(q, ldq_bytes);
+    const int use_q_2d = allowed ? env_int("SDPA_OCL_Q_2D", (q_2d || q_fixup_ok) ? 1 : 0) : 0;
+    return {use_q_2d, (use_q_2d && !q_2d) ? 1 : 0};
 }
 
 // The configured kv-cache precision. A u4 cache is materialized as a u8 tensor (and an i4 one as i8), so

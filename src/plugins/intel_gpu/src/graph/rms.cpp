@@ -2,9 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include <algorithm>
 #include <string>
 
 #include "dynamic_quantize_inst.h"
+#include "fully_connected_inst.h"
 #include "json_object.h"
 #include "ov_ops/dynamic_quantize.hpp"
 #include "primitive_type_base.h"
@@ -19,24 +21,57 @@ std::vector<layout> rms_inst::calc_output_layouts(rms_node const& node, kernel_i
     auto input_layout = impl_param.get_input_layout();
     auto output_type = desc->output_data_types[0].value_or(input_layout.data_type);
 
-	std::vector<layout> output_layouts;
+    std::vector<layout> output_layouts;
     if (impl_param.has_fused_primitives()) {
         auto dq_it = std::find_if(impl_param.fused_desc.begin(), impl_param.fused_desc.end(), [](const cldnn::fused_primitive_desc& f) {
             return f.is_type<dynamic_quantize>();
         });
         if (dq_it != impl_param.fused_desc.end()) {
             OPENVINO_ASSERT(std::addressof(*dq_it) == std::addressof(impl_param.fused_desc.back()), "Dynamic quantize should be the last fused operation!");
-            ov::op::internal::DynamicQuantize dq_op;
-            dq_op.set_attrs(impl_param.fused_desc.back().typed_desc<dynamic_quantize>()->attrs);
-            const auto output_shapes = ov::op::internal::DynamicQuantize::shape_infer(&dq_op, {input_layout.get_partial_shape()});
             auto dq_attrs = impl_param.fused_desc.back().typed_desc<dynamic_quantize>()->attrs;
-            output_layouts = {layout{output_shapes[0], dq_attrs.quantization_dt, input_layout.format}, layout{output_shapes[1], dq_attrs.scale_dt, input_layout.format}};
+            ov::op::internal::DynamicQuantize dq_op;
+            dq_op.set_attrs(dq_attrs);
+            const auto output_shapes = ov::op::internal::DynamicQuantize::shape_infer(&dq_op, {input_layout.get_partial_shape()});
+            output_layouts = {layout{output_shapes[0], dq_attrs.quantization_dt, input_layout.format},
+                              layout{output_shapes[1], dq_attrs.scale_dt, input_layout.format}};
+            if (dq_attrs.quantization_type == ov::op::internal::DynamicQuantize::QuantizationType::Asymmetric &&
+                dq_attrs.output_storage_type == ov::op::internal::DynamicQuantize::OutputStorageType::Planar) {
+                output_layouts.emplace_back(layout{output_shapes[2], dq_attrs.zp_dt, input_layout.format});
+            }
+            if (dq_attrs.precomputed_reduction) {
+                OPENVINO_ASSERT(output_layouts.size() == 2,
+                                "Dynamic quantization in RMS is supposed to have 2 outputs before precomputed reduction, but got: ",
+                                output_layouts.size());
+                output_layouts.emplace_back(layout{output_shapes[2], dq_attrs.precomputed_reduction_dt, input_layout.format});
+            }
+
+            if (!cldnn::data_type_traits::is_floating_point(dq_attrs.quantization_dt) &&
+                node.is_dynamic() &&
+                input_layout.is_static()) {
+                const auto& users = node.get_users();
+                const bool all_users_fc = !users.empty() && std::all_of(users.begin(), users.end(), [](const program_node* u) {
+                    return u->is_type<fully_connected>();
+                });
+                if (all_users_fc) {
+                    size_t input_batch = input_layout.batch();
+                    if (input_layout.format == format::bfyx && input_layout.get_partial_shape().size() != 2) {
+                        input_batch = input_layout.batch() * input_layout.feature();
+                    }
+                    if (input_batch > 0 && node.get_program().get_config().get_dynamic_quantization_threshold() >= input_batch) {
+                        const auto unfused_dt = dq_it->input_layout.data_type;
+                        output_layouts[0] = layout{input_layout.get_partial_shape(), unfused_dt, input_layout.format};
+                        for (size_t i = 1; i < output_layouts.size(); ++i) {
+                            output_layouts[i].set_partial_shape(ov::PartialShape(ov::Shape(output_shapes[i].size(), 1)));
+                        }
+                    }
+                }
+            }
         } else {
             output_type = impl_param.get_output_element_type();
         }
     }
     if (output_layouts.empty()) {
-	    output_layouts = { layout(input_layout.get_partial_shape(), output_type, input_layout.format) };
+        output_layouts = {layout(input_layout.get_partial_shape(), output_type, input_layout.format)};
     }
 
     return output_layouts;

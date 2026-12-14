@@ -75,7 +75,9 @@ INSTANTIATE_TEST_SUITE_P(
         paged_attention_test_params{{{25, 33}}, 32, 2, 128, 128, 16, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_CHANNEL, DYNAMIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false, {}, {}, ov::element::u4},
         paged_attention_test_params{{{25, 47}}, 32, 2, 128, 128, 16, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_CHANNEL, DYNAMIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false, {}, {}, ov::element::u4},
         paged_attention_test_params{{{25, 48}}, 32, 2, 128, 128, 16, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_CHANNEL, DYNAMIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false, {}, {}, ov::element::u4},
-        paged_attention_test_params{{{25, 128}}, 32, 2, 128, 128, 16, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_CHANNEL, DYNAMIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false, {}, {}, ov::element::u4}));
+        paged_attention_test_params{{{25, 128}}, 32, 2, 128, 128, 16, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_CHANNEL, DYNAMIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false, {}, {}, ov::element::u4},
+        paged_attention_test_params{{{25, 34}}, 32, 2, 64, 64, 16, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_CHANNEL, DYNAMIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false, {}, {}, ov::element::u4},
+        paged_attention_test_params{{{100, 300}}, 32, 2, 64, 64, 16, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_CHANNEL, DYNAMIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false, {}, {}, ov::element::u4}));
 
 
 class paged_attention_h256_mixed_qtile64_test : public PagedAttentionTest<paged_attention_test_params> {};
@@ -521,7 +523,7 @@ std::vector<paged_attention_test_params> feature_pad_cases() {
         // 0-1: aligned control (64 B pads).
         with_input_pads(prefill(2, 2, 64), pads_qkv(32, 32, DYNAMIC_PAD)),
         with_input_pads(mixed(2, 2, 64), pads_qkv(32, 32, DYNAMIC_PAD)),
-        // 2-5: dynamic 16 B pads, PREFILL: Q only (Q and A have no base fixup), K/V only, all three, and after-only. Case 5 keeps a
+        // 2-5: dynamic 16 B pads, PREFILL: Q only (A has no base fixup; Q, K and V use theirs), K/V only, all three, and after-only. Case 5 keeps a
         // 64 B aligned base and a 16 B-multiple pitch at subsequence_begin 0, so it is a control; its MIXED twin (case 8) moves the base.
         with_input_pads(prefill(2, 2, 64), pads_q(8, 8, DYNAMIC_PAD)),
         with_input_pads(prefill(2, 2, 64), pads_kv(8, 8, DYNAMIC_PAD)),
@@ -536,9 +538,9 @@ std::vector<paged_attention_test_params> feature_pad_cases() {
         with_input_pads(prefill(2, 2, 64), pads_qkv(2, 2, STATIC_PAD)),
         with_input_pads(mixed(2, 2, 64), pads_qkv(8, 8, STATIC_PAD)),
         with_input_pads(mixed(2, 2, 64), pads_qkv(2, 2, STATIC_PAD)),
-        // 13-14: a dynamic 4 B pad on Q alone: Q takes the scalar path, whatever the pad.
-        with_input_pads(prefill(2, 2, 64), pads_q(2, 2, DYNAMIC_PAD)),
-        with_input_pads(mixed(2, 2, 64), pads_q(2, 2, DYNAMIC_PAD)),
+        // 13-14: a dynamic 2 B start on Q alone with a 16 B-multiple stride (272 B): BLOCK2D_Q_BASE_FIXUP rejects (prem % 4) != 0 to scalar Q.
+        with_input_pads(prefill(2, 2, 64), pads_q(1, 7, DYNAMIC_PAD)),
+        with_input_pads(mixed(2, 2, 64), pads_q(1, 7, DYNAMIC_PAD)),
         // 15-16: GQA at head 128, and a compressed cache (MIXED still reads the raw f16 Kc/Vc for the new tokens). What the
         // cache writer stores from the padded key is checked by paged_attention_key_pad_cache_test.
         with_input_pads(prefill(8, 2, 128), pads_qkv(8, 8, DYNAMIC_PAD)),
@@ -561,23 +563,29 @@ std::vector<paged_attention_test_params> feature_pad_cases() {
     cases.push_back(sharp_softmax(with_input_pads(mixed(2, 2, 64), pads_kv(16, 16, DYNAMIC_PAD))));
     cases.push_back(sharp_softmax(with_input_pads(prefill(2, 2, 64), pads_qkv(16, 16, STATIC_PAD))));
 
-    // 42-49: the block2d hardware rules (token stride % 16 B, base % 4 B; (2, 6) has a 272 B stride, (1, 7) a base 2 B off).
-    // Q takes the scalar path with these pads; K/V the fixup tier when dynamic, the scalar path when static and not a 16 B
-    // multiple. Sharp softmax only.
+    // 42-48: the block2d hardware rules (token stride % 16 B, base % 4 B; (2, 6) has a 272 B stride, (1, 7) a base 2 B off).
+    // Q, K and V take the fixup tier when dynamic (Q rejects (1, 7)'s 2 B start at run time via (prem % 4) == 0), and the
+    // scalar path when static and not a 16 B multiple. Sharp softmax only.
     cases.push_back(sharp_softmax(with_input_pads(prefill(2, 2, 64), pads_qkv(2, 6, DYNAMIC_PAD))));
     cases.push_back(sharp_softmax(with_input_pads(mixed(2, 2, 64), pads_qkv(2, 6, DYNAMIC_PAD))));
-    for (const auto& pads : {pads_q(0, 2, DYNAMIC_PAD), pads_q(2, 6, DYNAMIC_PAD), pads_q(1, 7, DYNAMIC_PAD), pads_kv(2, 6, DYNAMIC_PAD)})
+    for (const auto& pads : {pads_q(2, 6, DYNAMIC_PAD), pads_q(1, 7, DYNAMIC_PAD), pads_kv(2, 6, DYNAMIC_PAD)})
         cases.push_back(sharp_softmax(with_input_pads(prefill(2, 2, 64), pads)));
     for (const auto& pads : {pads_qkv(0, 2, STATIC_PAD), pads_qkv(2, 6, STATIC_PAD)})
         cases.push_back(sharp_softmax(with_input_pads(prefill(2, 2, 64), pads)));
 
-    // 50-: static controls: 64 B pads (the strict tier holds), and a 64 B start with a 352 B stride (strict refuses on the stride, the
+    // 49-: static controls: 64 B pads (the strict tier holds), and a 64 B start with a 352 B stride (strict refuses on the stride, the
     // fixup tier takes it). Then one KV head: the fixup widens the surface by up to 48 B, which can exceed the pitch (160 B here).
     cases.push_back(sharp_softmax(with_input_pads(prefill(2, 2, 64), pads_qkv(32, 32, STATIC_PAD))));
     cases.push_back(sharp_softmax(with_input_pads(mixed(2, 2, 64), pads_qkv(32, 32, STATIC_PAD))));
     cases.push_back(sharp_softmax(with_input_pads(prefill(2, 2, 64), pads_qkv(32, 16, STATIC_PAD))));
     cases.push_back(sharp_softmax(with_input_pads(prefill(4, 1, 64), pads_qkv(8, 8, DYNAMIC_PAD))));
     cases.push_back(sharp_softmax(with_input_pads(mixed(4, 1, 64), pads_qkv(8, 8, DYNAMIC_PAD))));
+
+    // Dynamic 16 / 32 / 48 B pads on Q alone (PREFILL and MIXED): BLOCK2D_Q_BASE_FIXUP with prem = 16, 32, 48 B.
+    cases.push_back(sharp_softmax(with_input_pads(mixed(2, 2, 64), pads_q(8, 8, DYNAMIC_PAD))));
+    cases.push_back(sharp_softmax(with_input_pads(mixed(2, 2, 64), pads_q(16, 16, DYNAMIC_PAD))));
+    cases.push_back(sharp_softmax(with_input_pads(prefill(2, 2, 64), pads_q(24, 8, DYNAMIC_PAD))));
+    cases.push_back(sharp_softmax(with_input_pads(mixed(2, 2, 64), pads_q(24, 8, DYNAMIC_PAD))));
     return cases;
 }
 
@@ -592,7 +600,9 @@ std::vector<paged_attention_test_params> feature_pad_residual_cases() {
         sharp_softmax(with_input_pads(prefill(2, 2, 64), pads_qkv(0, 2, DYNAMIC_PAD))),  // stride 260 B
         sharp_softmax(with_input_pads(mixed(2, 2, 64), pads_qkv(0, 2, DYNAMIC_PAD))),    // stride 260 B, Kc / Vc
         sharp_softmax(with_input_pads(prefill(2, 2, 64), pads_kv(0, 2, DYNAMIC_PAD))),   // stride 260 B, K / V alone
-        sharp_softmax(with_input_pads(prefill(2, 2, 64), pads_qkv(1, 7, DYNAMIC_PAD))),  // start 2 B off
+        sharp_softmax(with_input_pads(prefill(2, 2, 64), pads_q(0, 2, DYNAMIC_PAD))),    // stride 260 B, Q alone
+        sharp_softmax(with_input_pads(prefill(2, 2, 64), pads_q(2, 2, DYNAMIC_PAD))),    // stride 264 B, Q alone
+        sharp_softmax(with_input_pads(prefill(2, 2, 64), pads_qkv(1, 7, DYNAMIC_PAD))),  // start 2 B off (K / V)
     };
 }
 }  // namespace
@@ -3217,6 +3227,13 @@ std::vector<paged_attention_test_params> comp_hpg_cases() {
         u4(comp_case({{40, 70}}, 4, 1, 512, 512)),                   // 56
         by_channel(comp_case({{50, 90}}, 4, 2, 96, 96)),             // 57
         u4(comp_case({{50, 90}}, 4, 2, 96, 96)),                     // 58
+        by_channel(comp_case({{100, 300}}, 8, 2, 64, 64)),           // 59 d=64 multi-WG key/query tiles (i8 BY_CHANNEL)
+        u4(comp_case({{100, 300}}, 8, 2, 64, 64)),                   // 60 d=64 multi-WG key/query tiles (u4 BY_CHANNEL)
+        // q_chunk_u4 BLOCK2D_Q_BASE_FIXUP (q = 25: 16-row 2D transpose block + 9-row scalar tail): dynamic 16/32/48 B and 2 B reject.
+        with_input_pads(u4(comp_case({{25, 27}}, 2, 2, 64, 64)), pads_q(8, 8, DYNAMIC_PAD)),     // 61 16 B Q pad
+        with_input_pads(u4(comp_case({{25, 27}}, 2, 2, 64, 64)), pads_q(16, 16, DYNAMIC_PAD)),   // 62 32 B Q pad
+        with_input_pads(u4(comp_case({{25, 27}}, 2, 2, 64, 64)), pads_q(24, 8, DYNAMIC_PAD)),    // 63 48 B Q pad
+        with_input_pads(u4(comp_case({{25, 27}}, 2, 2, 64, 64)), pads_q(1, 7, DYNAMIC_PAD)),     // 64 2 B Q reject -> scalar
     };
 }
 
@@ -3254,6 +3271,10 @@ std::vector<paged_attention_test_params> comp_repeat_cases() {
         with_input_pads(by_channel(comp_case({{256, 768}}, 32, 8, 128, 128)), fused_qkv),        // 5
         with_input_pads(u4(comp_case({{256, 768}}, 32, 8, 128, 128)), fused_qkv),                // 6
         with_input_pads(sharp_softmax(feature_case({{256, 768}}, 32, 8, 128, 128)), fused_qkv),  // 7
+        comp_case({{256, 768}}, 32, 8, 64, 64),                                                  // 8  d=64 i8 BY_TOKEN
+        by_channel(comp_case({{256, 768}}, 32, 8, 64, 64)),                                      // 9  d=64 i8 BY_CHANNEL
+        u4(comp_case({{256, 768}}, 32, 8, 64, 64)),                                              // 10 d=64 u4 BY_CHANNEL
+        sharp_softmax(feature_case({{256, 768}}, 32, 8, 64, 64)),                                // 11 d=64 f16
     };
 }
 }  // namespace

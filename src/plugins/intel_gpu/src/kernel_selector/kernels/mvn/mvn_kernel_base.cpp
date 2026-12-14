@@ -83,6 +83,13 @@ KernelsData MVNKernelBase::GetCommonKernelsData(const Params& params) const {
     GetUpdateDispatchDataFunc(kd);
 
     auto& kernel = kd.kernels[0];
+    const auto dq_it = std::find_if(orgParams.fused_ops.begin(), orgParams.fused_ops.end(), [](const fused_operation_desc& fused_op) {
+        return fused_op.GetType() == KernelType::DYNAMIC_QUANTIZE;
+    });
+    const bool has_dynamic_quantize = dq_it != orgParams.fused_ops.end();
+    const int outputs_count = has_dynamic_quantize
+                                  ? static_cast<int>(std::max(orgParams.outputs.size(), dq_it->output_tensors.size()))
+                                  : 1;
     FillCLKernelData(kernel,
                      dispatchData,
                      params.engineInfo,
@@ -94,7 +101,7 @@ KernelsData MVNKernelBase::GetCommonKernelsData(const Params& params) const {
                      false,
                      1,
                      GetFusedPrimitiveInputsCount(params),
-                     1,
+                     outputs_count,
                      orgParams.is_shape_agnostic);
 
     return {kd};
