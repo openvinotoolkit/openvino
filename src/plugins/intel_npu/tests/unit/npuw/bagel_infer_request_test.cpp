@@ -233,7 +233,8 @@ std::vector<float> expected_mask(const Tensor& src,
                                  bool fold) {
     const auto in = read<float>(src);
     const auto cols = Pb + Sb;
-    std::vector<float> dst(Sb * cols, kMaskedOut);
+    const float pad_bias = fold ? -ov::npuw::bagel::kFoldedMaskBiasLimit : kMaskedOut;
+    std::vector<float> dst(Sb * cols, pad_bias);
     for (std::size_t r = 0; r < S; ++r) {
         const auto* row = in.data() + r * (P + S);
         const auto shift = fold ? 0.0f : ov::npuw::bagel::mask_row_shift(row, P + S);
@@ -330,9 +331,9 @@ TEST_F(BagelInferRequestTest, AttentionMaskIsRemappedToThePaddedLayout) {
         std::size_t seq, kv, gen, padded_seq, padded_kv;
         bool fold;
     };
-    // Several generation tokens over a KV length that fills its bucket get the mask folded, which takes it as it
-    // is. A dummy token, or padded KV slots, keep the variant with the mask input
-    for (const auto& c : {Case{2, 3, 0, 4, 4, false}, Case{3, 6, 2, 3, 8, false}, Case{4, 4, 2, 4, 4, true}}) {
+    // Several generation tokens get the mask folded (including with padded KV slots, masked with -kFoldedMaskBiasLimit).
+    // A dummy token keeps the variant with the mask input
+    for (const auto& c : {Case{2, 3, 0, 4, 4, false}, Case{3, 6, 2, 3, 8, true}, Case{4, 4, 2, 4, 4, true}}) {
         const auto inputs = make_lm_inputs(c.seq, c.kv, c.gen);
         run(inputs);
         EXPECT_EQ(variant_input<float>("attention_mask"),
@@ -376,8 +377,10 @@ TEST_F(BagelInferRequestTest, MaskIsFoldedOnlyWhenThatKeepsItsMeaning) {
     run(different_rows);
     EXPECT_EQ(m_record->compiled.size(), 2u);  // the same variant as before
 
-    run(make_lm_inputs(3, 6, 2));  // KV padding: the padded slots would be clamped, so no folding
+    run(make_lm_inputs(3, 6, 2));  // KV padding with equal foldable rows: folded variant with -kFoldedMaskBiasLimit pad
     EXPECT_EQ(m_record->compiled.size(), 3u);
+    EXPECT_EQ(variant_input<float>("attention_mask"),
+              expected_mask(make_lm_inputs(3, 6, 2).at("attention_mask"), 3, 6, 3, 8, true));
 
     // The call that folds is given the mask unchanged, the others the shifted one
     run(make_lm_inputs(4, 4, 2));

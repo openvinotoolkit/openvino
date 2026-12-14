@@ -274,9 +274,9 @@ void ov::npuw::BagelInferRequest::infer_language_model() {
     call.kv_padded = m_compiled_model->kv_bucket(std::max<std::size_t>(call.kv, 1));
     const auto S = call.seq, Sb = call.seq_padded, P = call.kv, Pb = call.kv_padded;
 
-    // Generation variants fold the mask into the attention only when that is exact: the padded KV slots are
-    // masked out with the fp16 lowest, which folding would clamp, so the KV length must fill its bucket
-    const bool fold = m_compiled_model->folds_mask(n_gen) && Pb == P &&
+    // Generation variants fold the mask into the attention whenever the real mask entries fit without clamping;
+    // padded KV slots have zeroed keys/values, so -kFoldedMaskBiasLimit suppresses them cleanly in softmax
+    const bool fold = m_compiled_model->folds_mask(n_gen) &&
                       ov::npuw::bagel::mask_can_be_folded(mask->data<const float>(), S, P + S);
     auto& variant = variant_for(m_compiled_model->lm_variant({Sb, n_gen, Pb, fold}));
 
@@ -304,7 +304,8 @@ void ov::npuw::BagelInferRequest::infer_language_model() {
         const auto* src = mask->data<const float>();
         auto* dst = in_mask->data<float>();
         const auto src_cols = P + S, dst_cols = Pb + Sb;
-        std::fill_n(dst, Sb * dst_cols, kMaskedOut);
+        const float pad_bias = fold ? -ov::npuw::bagel::kFoldedMaskBiasLimit : kMaskedOut;
+        std::fill_n(dst, Sb * dst_cols, pad_bias);
         for (std::size_t r = 0; r < S; ++r) {
             const auto* s = src + r * src_cols;
             auto* d = dst + r * dst_cols;
