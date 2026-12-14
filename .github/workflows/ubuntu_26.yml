@@ -324,15 +324,15 @@ jobs:
       affected-components: ${{ needs.smart_ci.outputs.affected_components }}
       python-version: '3.14'
 
-  # TensorFlow_Layer_Tests:
-  #   name: TensorFlow Layer Tests
-  #   needs: [ Docker, Build, Smart_CI, Openvino_tokenizers ]
-  #   uses: ./.github/workflows/job_tensorflow_layer_tests.yml
-  #   with:
-  #     runner: 'aks-linux-4-cores-16gb'
-  #     image: ${{ fromJSON(needs.docker.outputs.images).ov_test.ubuntu_26_04_x64 }}
-  #     affected-components: ${{ needs.smart_ci.outputs.affected_components }}
-  #     python-version: '3.14'
+  TensorFlow_Layer_Tests:
+    name: TensorFlow Layer Tests
+    needs: [ Docker, Build, Smart_CI, Openvino_tokenizers ]
+    uses: ./.github/workflows/job_tensorflow_layer_tests.yml
+    with:
+      runner: 'aks-linux-4-cores-16gb'
+      image: ${{ fromJSON(needs.docker.outputs.images).ov_test.ubuntu_26_04_x64 }}
+      affected-components: ${{ needs.smart_ci.outputs.affected_components }}
+      python-version: '3.14'
 
   Pytorch_Layer_Tests:
     name: Pytorch Layer Tests
@@ -344,15 +344,15 @@ jobs:
       affected-components: ${{ needs.smart_ci.outputs.affected_components }}
       python-version: '3.14'
 
-  # Pytorch_FX_Layer_Tests:
-  #   name: Pytorch FX Layer Tests
-  #   needs: [ Docker, Build, Smart_CI ]
-  #   uses: ./.github/workflows/job_pytorch_fx_layer_tests.yml
-  #   with:
-  #     runner: 'aks-linux-4-cores-16gb'
-  #     image: ${{ fromJSON(needs.docker.outputs.images).ov_test.ubuntu_26_04_x64 }}
-  #     affected-components: ${{ needs.smart_ci.outputs.affected_components }}
-  #     python-version: '3.14'
+  Pytorch_FX_Layer_Tests:
+    name: Pytorch FX Layer Tests
+    needs: [ Docker, Build, Smart_CI ]
+    uses: ./.github/workflows/job_pytorch_fx_layer_tests.yml
+    with:
+      runner: 'aks-linux-4-cores-16gb'
+      image: ${{ fromJSON(needs.docker.outputs.images).ov_test.ubuntu_26_04_x64 }}
+      affected-components: ${{ needs.smart_ci.outputs.affected_components }}
+      python-version: '3.14'
 
 
   vLLM_Tests:
@@ -378,38 +378,38 @@ jobs:
       affected-components: ${{ needs.smart_ci.outputs.affected_components }}
       python-version: '3.14'
 
-  # Keras3_OpenVINO_Backend:
-  #   name: Keras 3 OpenVINO Backend Tests
-  #   if: fromJSON(needs.smart_ci.outputs.affected_components).Python_API.test
-  #   needs: [ Docker, Build, Smart_CI, Openvino_tokenizers ]
-  #   uses: ./.github/workflows/job_keras3_backend.yml
-  #   with:
-  #     runner: 'aks-linux-4-cores-16gb'
-  #     image: ${{ fromJSON(needs.docker.outputs.images).ov_test.ubuntu_26_04_x64 }}
-  #     python-version: '3.14'
+  Keras3_OpenVINO_Backend:
+    name: Keras 3 OpenVINO Backend Tests
+    if: fromJSON(needs.smart_ci.outputs.affected_components).Python_API.test
+    needs: [ Docker, Build, Smart_CI, Openvino_tokenizers ]
+    uses: ./.github/workflows/job_keras3_backend.yml
+    with:
+      runner: 'aks-linux-4-cores-16gb'
+      image: ${{ fromJSON(needs.docker.outputs.images).ov_test.ubuntu_26_04_x64 }}
+      python-version: '3.14'
 
-  # CPU_Functional_Tests:
-  #   name: CPU functional tests
-  #   if: fromJSON(needs.smart_ci.outputs.affected_components).CPU.test
-  #   needs: [ Docker, Build, Smart_CI ]
-  #   uses: ./.github/workflows/job_cpu_functional_tests.yml
-  #   with:
-  #     runner: 'aks-linux-8-cores-32gb'
-  #     image: ${{ fromJSON(needs.docker.outputs.images).ov_test.ubuntu_26_04_x64 }}
-  #     python-version: '3.14'
-  #     scope: ${{ contains(fromJSON('["schedule", "workflow_dispatch"]'), github.event_name)  && 'nightly' || 'smoke' }}
+  CPU_Functional_Tests:
+    name: CPU functional tests
+    if: fromJSON(needs.smart_ci.outputs.affected_components).CPU.test
+    needs: [ Docker, Build, Smart_CI ]
+    uses: ./.github/workflows/job_cpu_functional_tests.yml
+    with:
+      runner: 'aks-linux-8-cores-32gb'
+      image: ${{ fromJSON(needs.docker.outputs.images).ov_test.ubuntu_26_04_x64 }}
+      python-version: '3.14'
+      scope: ${{ contains(fromJSON('["schedule", "workflow_dispatch"]'), github.event_name)  && 'nightly' || 'smoke' }}
 
-  # TensorFlow_Models_Tests_Precommit:
-  #   name: TensorFlow Models tests
-  #   if: fromJSON(needs.smart_ci.outputs.affected_components).TF_FE.test ||
-  #       fromJSON(needs.smart_ci.outputs.affected_components).TFL_FE.test
-  #   needs: [ Docker, Build, Smart_CI, Openvino_tokenizers ]
-  #   uses: ./.github/workflows/job_tensorflow_models_tests.yml
-  #   with:
-  #     runner: 'aks-linux-8-cores-16gb'
-  #     python-version: '3.14'
-  #     model_scope: 'precommit'
-  #     image: ${{ fromJSON(needs.docker.outputs.images).ov_test.ubuntu_26_04_x64 }}
+  TensorFlow_Models_Tests_Precommit:
+    name: TensorFlow Models tests
+    if: fromJSON(needs.smart_ci.outputs.affected_components).TF_FE.test ||
+        fromJSON(needs.smart_ci.outputs.affected_components).TFL_FE.test
+    needs: [ Docker, Build, Smart_CI, Openvino_tokenizers ]
+    uses: ./.github/workflows/job_tensorflow_models_tests.yml
+    with:
+      runner: 'aks-linux-8-cores-16gb'
+      python-version: '3.14'
+      model_scope: 'precommit'
+      image: ${{ fromJSON(needs.docker.outputs.images).ov_test.ubuntu_26_04_x64 }}
 
   PyTorch_Models_Tests:
     name: PyTorch Models tests
