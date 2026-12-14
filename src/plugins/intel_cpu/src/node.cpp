@@ -188,7 +188,7 @@ Node::Node(const std::shared_ptr<ov::Node>& op, GraphContext::CPtr ctx, const Sh
     if (it != rtInfo.end()) {
         enforceBF16evenForGraphTail = it->second.as<bool>();
     }
-    if (is_conversion_disabled(op, element::f16)) {
+    if (is_conversion_disabled(op, element::f32, element::f16)) {
         keepOriginalPrecision = true;
     }
     disableBF16Conversion = is_conversion_disabled(op, element::f32, element::bf16);

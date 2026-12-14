@@ -4,6 +4,7 @@
 
 #include "transformations/rt_info/disable_precision_conversion.hpp"
 
+#include <algorithm>
 #include <sstream>
 
 #include "openvino/util/common_util.hpp"
@@ -48,6 +49,27 @@ void ov::disable_conversion(const std::shared_ptr<Node>& node,
     for (const auto& from : from_types) {
         for (const auto& to : to_types) {
             disable_conversion(node, from, to);
+        }
+    }
+}
+
+void ov::copy_disabled_conversion(const NodeVector& from,
+                                  const NodeVector& to,
+                                  const element::Type& from_type,
+                                  const element::Type& to_type) {
+    const auto has_entry = [&](const std::shared_ptr<Node>& node) {
+        const auto& rt_info = node->get_rt_info();
+        const auto it = rt_info.find(DisablePrecisionConversion::get_type_info_static());
+        if (it == rt_info.end()) {
+            return false;
+        }
+        const auto& disabled = it->second.as<DisablePrecisionConversion>().m_disabled_precisions;
+        const auto from_it = disabled.find(from_type);
+        return from_it != disabled.end() && from_it->second.count(to_type) != 0;
+    };
+    if (std::any_of(from.begin(), from.end(), has_entry)) {
+        for (const auto& node : to) {
+            disable_conversion(node, from_type, to_type);
         }
     }
 }

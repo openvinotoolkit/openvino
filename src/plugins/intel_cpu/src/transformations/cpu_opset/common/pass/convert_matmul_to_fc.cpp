@@ -261,6 +261,14 @@ ov::intel_cpu::ConvertMatMulToFC::ConvertMatMulToFC() {
         }
         new_ops.push_back(fc);
         ov::copy_runtime_info(matmul, new_ops);
+        // the node-local f32 mark of DisableFP16CompForRopeAngles, to the FC and the Transposes (not to the Constants)
+        ov::NodeVector computing_ops;
+        for (const auto& node : new_ops) {
+            if (!ov::is_type<ov::op::v0::Constant>(node)) {
+                computing_ops.push_back(node);
+            }
+        }
+        ov::copy_disabled_conversion({matmul}, computing_ops, element::f32, element::f16);
         ov::replace_node(matmul, fc);
         return true;
     };

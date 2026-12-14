@@ -27,6 +27,7 @@
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "openvino/util/pp.hpp"
 #include "ov_ops/fully_connected.hpp"
+#include "transformations/rt_info/disable_precision_conversion.hpp"
 #include "transformations/utils/utils.hpp"
 
 ov::intel_cpu::FullyConnectedBiasFusion::FullyConnectedBiasFusion() {
@@ -83,6 +84,8 @@ ov::intel_cpu::FullyConnectedBiasFusion::FullyConnectedBiasFusion() {
 
         fc_with_bias->set_friendly_name(add->get_friendly_name());
         ov::copy_runtime_info({fc, add}, new_ops);
+        // the node-local f32 mark of DisableFP16CompForRopeAngles, not copied by copy_runtime_info
+        ov::copy_disabled_conversion({fc, add}, {fc_with_bias}, ov::element::f32, ov::element::f16);
         ov::replace_node(add, fc_with_bias);
         return true;
     };

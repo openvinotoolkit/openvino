@@ -17,6 +17,7 @@
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
+#include "transformations/rt_info/disable_precision_conversion.hpp"
 #include "transformations/utils/utils.hpp"
 
 using namespace ov;
@@ -110,6 +111,8 @@ TransposeToReshape::TransposeToReshape() {
 
         reshape_op->set_friendly_name(transpose->get_friendly_name());
         copy_runtime_info(transpose, new_ops);
+        // the node-local f32 mark of DisableFP16CompForRopeAngles, not copied by copy_runtime_info
+        copy_disabled_conversion({transpose}, {reshape_op}, element::f32, element::f16);
         replace_node(transpose, reshape_op);
         return true;
     };
