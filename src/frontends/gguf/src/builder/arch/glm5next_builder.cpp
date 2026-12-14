@@ -176,6 +176,9 @@ private:
         m_sk_iters = get_int("hyper_connection.sinkhorn_iterations");
         OPENVINO_ASSERT(m_sk_iters > 0, "[GGUF] glm5next: expected a positive Sinkhorn iteration count");
         m_hc_eps = get_float("hyper_connection.epsilon", 1e-6f);
+        // An entire Sinkhorn column can underflow to zero before the first column normalization.
+        OPENVINO_ASSERT(std::isfinite(m_hc_eps) && m_hc_eps > 0.f,
+                        "[GGUF] glm5next: hyper_connection.epsilon must be finite and positive");
         m_n_head = get_int("attention.head_count");
         m_kda_hd = get_int("kda.head_dim");
         m_kda_lb = get_float("kda.gate_lower_bound", -std::numeric_limits<float>::infinity());
