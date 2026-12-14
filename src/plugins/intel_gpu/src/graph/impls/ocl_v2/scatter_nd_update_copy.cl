@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include "include/batch_headers/bf16_utils.cl"
 #include "include/batch_headers/fetch_data.cl"
 
 #define GET_UPDATES_INDEX(prefix, idx_order) CAT(prefix, _GET_INDEX)(idx_order)
@@ -42,7 +43,7 @@ KERNEL(scatter_nd_update_copy)(OPTIONAL_SHAPE_INFO_ARG
         FUSED_OPS;
         output[output_idx] = TO_OUTPUT_TYPE(FUSED_OPS_RESULT);
     #else
-        output[output_idx] = val;
+        output[output_idx] = TO_OUTPUT_TYPE(DECODE_INPUT0_COMPUTE_TYPE(val));
     #endif
 }
 

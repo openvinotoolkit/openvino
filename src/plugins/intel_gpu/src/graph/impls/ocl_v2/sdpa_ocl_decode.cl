@@ -42,6 +42,13 @@
 #include "include/batch_headers/common.cl"
 #include "include/batch_headers/sub_group_block_read.cl"
 
+// SINK_DATA_T of a bf16 sink is ushort (its bits); widen it to float instead of converting the integer.
+#if SINK_IS_BF16
+#  define SINK_VAL(x) as_float(((uint)(x)) << 16)
+#else
+#  define SINK_VAL(x) (x)
+#endif
+
 #if SUBGROUP_SIZE == 8
 // The xe_hpg (SG8, no 2D block IO) reader takes the place of the kernel below (SDPAOclDecodeGenerator on xe_hpg).
 #include "sdpa_ocl_hpg_decode.cl"
@@ -828,7 +835,7 @@ KERNEL(sdpa_ocl_decode)(
         // is filled, so the probabilities, l_sg and max_logits all see the sink-inclusive max; m_wg is reduced
         // identically by every subgroup, so no barrier is needed.
         if (partition_idx == 0) {
-            QV(m_wg, m) = SOFTMAX_ACCUMULATOR_MAX_FUNC(QV(m_wg, m), TO_SOFTMAX_ACCUMULATOR_TYPE(sink_ptr[SINK_HEAD(m)]));
+            QV(m_wg, m) = SOFTMAX_ACCUMULATOR_MAX_FUNC(QV(m_wg, m), TO_SOFTMAX_ACCUMULATOR_TYPE(SINK_VAL(sink_ptr[SINK_HEAD(m)])));
         }
 #endif
     }
@@ -889,7 +896,7 @@ KERNEL(sdpa_ocl_decode)(
         // The sink's own term against the partition max it widened, partition 0 only (see the max injection). It rides
         // into inv_l and exp_sums, the pair SDPA_STAGE_1 needs to reconstruct the global denominator.
         if (partition_idx == 0) {
-            lw += native_exp(TO_SOFTMAX_ACCUMULATOR_TYPE(sink_ptr[SINK_HEAD(m)]) - QV(m_wg, m));
+            lw += native_exp(TO_SOFTMAX_ACCUMULATOR_TYPE(SINK_VAL(sink_ptr[SINK_HEAD(m)])) - QV(m_wg, m));
         }
 #endif
         QV(l_wg, m) = lw;

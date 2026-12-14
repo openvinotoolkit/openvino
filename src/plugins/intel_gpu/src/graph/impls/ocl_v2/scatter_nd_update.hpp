@@ -23,6 +23,7 @@ struct ScatterNDUpdate : public ImplementationManager {
         static constexpr std::array supported_inout_types = {
             ov::element::f32,
             ov::element::f16,
+            ov::element::bf16,
             ov::element::i32,
             ov::element::i64,
             ov::element::i8,
@@ -40,6 +41,13 @@ struct ScatterNDUpdate : public ImplementationManager {
         const auto& out_layout = node.get_output_layout(0);
         if (!one_of(in0_layout.data_type, supported_inout_types) || !one_of(in1_layout.data_type, supported_indices_types) ||
             !one_of(in2_layout.data_type, supported_inout_types) || !one_of(out_layout.data_type, supported_inout_types)) {
+            return false;
+        }
+
+        // bf16 is stored as ushort, so the fused ops would see raw bits; only plain copies are supported.
+        const bool has_bf16 =
+            in0_layout.data_type == ov::element::bf16 || in2_layout.data_type == ov::element::bf16 || out_layout.data_type == ov::element::bf16;
+        if (has_bf16 && node.has_fused_primitives()) {
             return false;
         }
 

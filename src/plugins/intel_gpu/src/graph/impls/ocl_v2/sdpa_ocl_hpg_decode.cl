@@ -454,7 +454,7 @@ KERNEL(sdpa_ocl_decode)(
 #ifdef HAS_SINK_INPUT
         // Attention sink: widens the max and the denominator of partition 0 only (sdpa_ocl_decode.cl).
         if (partition_idx == 0) {
-            QV(m_wg, m) = SOFTMAX_ACCUMULATOR_MAX_FUNC(QV(m_wg, m), TO_SOFTMAX_ACCUMULATOR_TYPE(sink_ptr[SINK_HEAD(m)]));
+            QV(m_wg, m) = SOFTMAX_ACCUMULATOR_MAX_FUNC(QV(m_wg, m), TO_SOFTMAX_ACCUMULATOR_TYPE(SINK_VAL(sink_ptr[SINK_HEAD(m)])));
         }
 #endif
     }
@@ -491,7 +491,7 @@ KERNEL(sdpa_ocl_decode)(
         SOFTMAX_ACCUMULATOR_TYPE lw = sub_group_reduce_add(my_sum);
 #ifdef HAS_SINK_INPUT
         if (partition_idx == 0) {
-            lw += native_exp(TO_SOFTMAX_ACCUMULATOR_TYPE(sink_ptr[SINK_HEAD(m)]) - QV(m_wg, m));
+            lw += native_exp(TO_SOFTMAX_ACCUMULATOR_TYPE(SINK_VAL(sink_ptr[SINK_HEAD(m)])) - QV(m_wg, m));
         }
 #endif
         QV(l_wg, m) = lw;
