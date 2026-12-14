@@ -76,6 +76,19 @@ INSTANTIATE_TEST_SUITE_P(smoke_MatMul_NoTranspose, MatMulLayerTest,
                 ::testing::Values(additional_config)),
         MatMulLayerTest::getTestCaseName);
 
+#if defined(OPENVINO_ARCH_ARM64)
+INSTANTIATE_TEST_SUITE_P(smoke_MatMul_Fp16BatchedBroadcast, MatMulLayerTest,
+        ::testing::Combine(
+                ::testing::Values(ov::test::static_shapes_to_test_representation(
+                        std::vector<ov::Shape>{{1, 1, 8, 4, 2, 2}, {1, 2, 8, 4, 2, 1}})),
+                ::testing::Values(std::make_pair(false, false)),
+                ::testing::Values(ov::element::f32),
+                ::testing::Values(InputLayerType::PARAMETER),
+                ::testing::Values(ov::test::utils::DEVICE_CPU),
+                ::testing::Values(std::map<std::string, std::string>{{ov::hint::inference_precision.name(), "f16"}})),
+        MatMulLayerTest::getTestCaseName);
+#endif
+
 INSTANTIATE_TEST_SUITE_P(smoke_MatMul_FirstTranspose, MatMulLayerTest,
         ::testing::Combine(
                 ::testing::ValuesIn(ov::test::static_shapes_to_test_representation(input_shapes_first_transpose_static)),

@@ -264,7 +264,8 @@ static dnnl::matmul::primitive_desc createDescriptorInternalAsFc(const dnnl::mem
                                                                  const dnnl::memory::desc& outputDesc,
                                                                  const dnnl::primitive_attr& attr,
                                                                  const dnnl::engine& engine,
-                                                                 const bool useWeightsDecompression) {
+                                                                 const bool useWeightsDecompression,
+                                                                 const bool allowEmpty) {
     auto weiDims = weightDesc.get_dims();
     std::swap(weiDims[weiDims.size() - 1], weiDims[weiDims.size() - 2]);
 
@@ -289,7 +290,7 @@ static dnnl::matmul::primitive_desc createDescriptorInternalAsFc(const dnnl::mem
 
     const dnnl::memory::desc weightsDesc = dnnl::memory::desc(weiDims, wdt, memory::format_tag::any);
 
-    return {engine, inputsDesc, weightsDesc, newBiasDesc, outputsDesc, attr};
+    return {engine, inputsDesc, weightsDesc, newBiasDesc, outputsDesc, attr, allowEmpty};
 }
 
 static dnnl::matmul::primitive_desc createDescriptorInternal(const dnnl::memory::desc& inputDesc,
@@ -299,7 +300,8 @@ static dnnl::matmul::primitive_desc createDescriptorInternal(const dnnl::memory:
                                                              const dnnl::primitive_attr& attr,
                                                              const dnnl::engine& engine,
                                                              const bool transposeA,
-                                                             const bool transposeB) {
+                                                             const bool transposeB,
+                                                             const bool allowEmpty) {
     auto transposeDesc = [](const dnnl::memory::desc& md) {
         auto dims = md.get_dims();
         if (dims.size() < 2) {
@@ -324,7 +326,7 @@ static dnnl::matmul::primitive_desc createDescriptorInternal(const dnnl::memory:
                                                                        biasDesc.get_data_type(),
                                                                        memory::format_tag::any);
 
-    return {engine, inputDescToUse, weightDescToUse, biasDescToUse, outputDesc, attr};
+    return {engine, inputDescToUse, weightDescToUse, biasDescToUse, outputDesc, attr, allowEmpty};
 }
 
 static primitive_desc createPrimitiveDesc(const dnnl::memory::desc& inputDesc,
@@ -340,22 +342,40 @@ static primitive_desc createPrimitiveDesc(const dnnl::memory::desc& inputDesc,
                                           [[maybe_unused]] const bool useSparseWeights,
                                           const bool useWeightsDecompression,
                                           const bool fcSemantic) {
-    auto createDescriptor = [&]() {
+    auto tryCreateDescriptor = [&](const dnnl::primitive_attr& attributes, bool allowEmpty) {
         return fcSemantic ? createDescriptorInternalAsFc(inputDesc,
                                                          weightDesc,
                                                          biasDesc,
                                                          outputDesc,
-                                                         attr,
+                                                         attributes,
                                                          engine,
-                                                         useWeightsDecompression)
+                                                         useWeightsDecompression,
+                                                         allowEmpty)
                           : createDescriptorInternal(inputDesc,
                                                      weightDesc,
                                                      biasDesc,
                                                      outputDesc,
-                                                     attr,
+                                                     attributes,
                                                      engine,
                                                      transposeA,
-                                                     transposeB);
+                                                     transposeB,
+                                                     allowEmpty);
+    };
+    auto createDescriptor = [&]() {
+#if defined(OPENVINO_ARCH_ARM) || defined(OPENVINO_ARCH_ARM64)
+        if (attr.get_accumulation_mode() == dnnl::accumulation_mode::f16) {
+            if (auto desc = tryCreateDescriptor(attr, true)) {
+                return desc;
+            }
+            dnnl_primitive_attr_t clonedAttr = nullptr;
+            dnnl::error::wrap_c_api(dnnl_primitive_attr_clone(&clonedAttr, attr.get()),
+                                   "could not clone matmul primitive attributes");
+            auto fallbackAttr = dnnl::primitive_attr(clonedAttr);
+            fallbackAttr.set_accumulation_mode(dnnl::accumulation_mode::strict);
+            return tryCreateDescriptor(fallbackAttr, false);
+        }
+#endif
+        return tryCreateDescriptor(attr, false);
     };
     if (defaultImplType == impl_desc_type::undef) {
         struct PrimitiveDescWithPriority {
