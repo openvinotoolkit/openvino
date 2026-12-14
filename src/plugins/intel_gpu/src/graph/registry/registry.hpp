@@ -18,6 +18,10 @@
     #define OV_GPU_WITH_SYCL 0
 #endif
 
+#if !defined(OV_GPU_WITH_CUDNN)
+    #define OV_GPU_WITH_CUDNN 0
+#endif
+
 #define OV_GPU_WITH_OCL 1
 #define OV_GPU_WITH_COMMON 1
 #define OV_GPU_WITH_CPU 1
@@ -71,6 +75,12 @@
 #    define OV_GPU_CREATE_INSTANCE_SYCL(...) EXPAND(CREATE_INSTANCE(__VA_ARGS__))
 #else
 #    define OV_GPU_CREATE_INSTANCE_SYCL(...)
+#endif
+
+#if OV_GPU_WITH_CUDNN
+#    define OV_GPU_CREATE_INSTANCE_CUDNN(...) EXPAND(CREATE_INSTANCE(__VA_ARGS__))
+#else
+#    define OV_GPU_CREATE_INSTANCE_CUDNN(...)
 #endif
 
 #if OV_GPU_WITH_CM
