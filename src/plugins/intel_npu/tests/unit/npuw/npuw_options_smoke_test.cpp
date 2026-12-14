@@ -133,6 +133,7 @@ std::vector<Case> make_cases() {
         bool_case<::intel_npu::NPUW_PA>("NPUW_PA", "YES", true),
         bool_case<::intel_npu::NPUW_UNQDQ>("NPUW_UNQDQ", "YES", true),
         bool_case<::intel_npu::NPUW_LLM>("NPUW_LLM", "YES", true),
+        bool_case<::intel_npu::NPUW_ATTN_DECOMPOSE_SDPA>("NPUW_ATTN_DECOMPOSE_SDPA", "NO", false),
         numeric_case<::intel_npu::NPUW_LLM_BATCH_DIM>("NPUW_LLM_BATCH_DIM", "1", uint32_t{1}),
         numeric_case<::intel_npu::NPUW_LLM_SEQ_LEN_DIM>("NPUW_LLM_SEQ_LEN_DIM", "3", uint32_t{3}),
         numeric_case<::intel_npu::NPUW_LLM_MAX_PROMPT_LEN>("NPUW_LLM_MAX_PROMPT_LEN", "2048", uint32_t{2048}),

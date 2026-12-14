@@ -272,6 +272,112 @@ TEST_F(OptimizeValueTensorsPassTest, SharedGqaConcatGenerateValueIsTransposedOnc
     }
 }
 
+// With NPUW_ATTN_DECOMPOSE_SDPA=NO SDPA is kept in the generate model only; prefill is always decomposed.
+TEST_F(OptimizeValueTensorsPassTest, DecomposeSdpaOffKeepsSdpaInGenerateOnly) {
+    RecordingFactory recorder;
+    std::unique_ptr<ov::npuw::LLMCompiledModel> compiled;
+
+    ASSERT_NO_THROW(
+        compiled = create_compiled_model({{"NPUW_LLM_OPTIMIZE_V_TENSORS", "YES"}, {"NPUW_ATTN_DECOMPOSE_SDPA", "NO"}},
+                                         recorder));
+    ASSERT_NE(compiled, nullptr);
+
+    const auto& generate = require_sub_model_containing(recorder, "_kv");
+    const auto& prefill = require_sub_model_containing(recorder, "_prefill");
+
+    EXPECT_EQ(count_ops<ov::op::v13::ScaledDotProductAttention>(generate.model), 1u);
+    EXPECT_EQ(count_ops<ov::op::v13::ScaledDotProductAttention>(prefill.model), 0u);
+}
+
+namespace {
+// Past V cache [B,H,S,D] + new V token feeding a (kept or decomposed) SDPA with the given number of inputs.
+std::shared_ptr<ov::Model> make_sdpa_model(bool with_mask, bool with_scale) {
+    // [B,H,S,D] past cache + a new chunk of the same length: 1024 past + 1024 new = 2048 keys
+    auto past_value = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 10, 1024, 128});
+    auto new_value = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 1024, 10, 128});
+    auto order = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{4}, {0, 2, 1, 3});
+    auto transpose = std::make_shared<ov::op::v1::Transpose>(new_value, order);
+    auto concat = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{past_value, transpose}, 2);
+    auto query = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 10, 1024, 128});
+    auto key = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 10, 2048, 128});
+
+    ov::OutputVector inputs{query, key, concat};
+    ov::ParameterVector params{past_value, new_value, query, key};
+    if (with_mask) {
+        auto mask = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 1, 1024, 2048});
+        inputs.push_back(mask);
+        params.push_back(mask);
+    }
+    if (with_scale) {
+        inputs.push_back(ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {0.5f}));
+    }
+
+    auto sdpa = std::make_shared<ov::op::v13::ScaledDotProductAttention>(inputs, false);
+    return std::make_shared<ov::Model>(ov::OutputVector{sdpa}, params);
+}
+}  // namespace
+
+class OptimizeValueTensorsSdpaInputsTest : public ::testing::TestWithParam<std::tuple<bool, bool>> {};
+
+TEST_P(OptimizeValueTensorsSdpaInputsTest, KeptSdpaGetsVRestoreTranspose) {
+    const auto [with_mask, with_scale] = GetParam();
+    auto model = make_sdpa_model(with_mask, with_scale);
+
+    ASSERT_TRUE(ov::npuw::util::OptimizeValueTensors(false, false, false).run_on_model(model));
+
+    // SDPA is kept and still receives V as [B,H,S,D] through a restore Transpose
+    auto sdpa = ov::as_type_ptr<ov::op::v13::ScaledDotProductAttention>(
+        model->get_results().at(0)->get_input_node_shared_ptr(0));
+    ASSERT_NE(sdpa, nullptr);
+    auto value_transpose = ov::as_type_ptr<ov::op::v1::Transpose>(sdpa->get_input_node_shared_ptr(2));
+    ASSERT_NE(value_transpose, nullptr);
+    auto order = ov::as_type_ptr<ov::op::v0::Constant>(value_transpose->get_input_node_shared_ptr(1));
+    ASSERT_NE(order, nullptr);
+    EXPECT_EQ(order->cast_vector<int64_t>(), (std::vector<int64_t>{0, 1, 3, 2}));
+    EXPECT_EQ(sdpa->get_output_partial_shape(0), ov::PartialShape({1, 10, 1024, 128}));
+
+    // V cache feeding SDPA is stored as [B,H,D,S]
+    auto concat = ov::as_type_ptr<ov::op::v0::Concat>(value_transpose->get_input_node_shared_ptr(0));
+    ASSERT_NE(concat, nullptr);
+    EXPECT_EQ(concat->get_axis(), 3u);
+    auto past_value = ov::as_type_ptr<ov::op::v0::Parameter>(concat->get_input_node_shared_ptr(0));
+    ASSERT_NE(past_value, nullptr);
+    EXPECT_EQ(past_value->get_partial_shape(), ov::PartialShape({1, 10, 128, 1024}));
+}
+
+TEST_P(OptimizeValueTensorsSdpaInputsTest, SdpaIsDecomposedByDefault) {
+    const auto [with_mask, with_scale] = GetParam();
+    auto model = make_sdpa_model(with_mask, with_scale);
+
+    ASSERT_TRUE(ov::npuw::util::OptimizeValueTensors(false).run_on_model(model));
+
+    for (const auto& op : model->get_ops()) {
+        EXPECT_FALSE(ov::is_type<ov::op::v13::ScaledDotProductAttention>(op));
+    }
+
+    // Result <- MatMul(softmax, V), V <- Concat <- past-value Parameter
+    auto value_matmul = ov::as_type_ptr<ov::op::v0::MatMul>(model->get_results().at(0)->get_input_node_shared_ptr(0));
+    ASSERT_NE(value_matmul, nullptr);
+    EXPECT_TRUE(value_matmul->get_transpose_b());
+    auto concat = ov::as_type_ptr<ov::op::v0::Concat>(value_matmul->get_input_node_shared_ptr(1));
+    ASSERT_NE(concat, nullptr);
+    EXPECT_EQ(concat->get_axis(), 3u);
+    auto past_value = ov::as_type_ptr<ov::op::v0::Parameter>(concat->get_input_node_shared_ptr(0));
+    ASSERT_NE(past_value, nullptr);
+    EXPECT_EQ(past_value->get_partial_shape(), ov::PartialShape({1, 10, 128, 1024}));
+}
+
+INSTANTIATE_TEST_SUITE_P(SdpaInputs,
+                         OptimizeValueTensorsSdpaInputsTest,
+                         ::testing::Values(std::make_tuple(false, false),
+                                           std::make_tuple(true, false),
+                                           std::make_tuple(true, true)),
+                         [](const ::testing::TestParamInfo<std::tuple<bool, bool>>& info) {
+                             const bool with_mask = std::get<0>(info.param);
+                             const bool with_scale = std::get<1>(info.param);
+                             return with_scale ? "MaskScale" : (with_mask ? "Mask" : "NoMask");
+                         });
+
 class OptimizeValueTensorsCacheLayoutTest : public ov::test::npuw::LLMPassTestFixture,
                                             public ::testing::WithParamInterface<std::tuple<bool, bool, size_t>> {};
 
