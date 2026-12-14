@@ -67,6 +67,10 @@ static ov::test::utils::InputGenerateData get_range_by_type(
         break;                                                                               \
     }
 
+#define CASE_GGUF_TYPE(X) \
+    case X:               \
+        break;
+
     switch (elemType) {
     case (ov::element::Type_t::dynamic): {
         inData.start_from = min_start;
@@ -110,8 +114,27 @@ static ov::test::utils::InputGenerateData get_range_by_type(
         CASE_C_TYPE(ov::element::Type_t::u16)
         CASE_C_TYPE(ov::element::Type_t::u32)
         CASE_C_TYPE(ov::element::Type_t::u64)
-        break;
+        CASE_GGUF_TYPE(ov::element::Type_t::gguf_q4_0)
+        CASE_GGUF_TYPE(ov::element::Type_t::gguf_q4_1)
+        CASE_GGUF_TYPE(ov::element::Type_t::gguf_q4_k)
+        CASE_GGUF_TYPE(ov::element::Type_t::gguf_q5_k)
+        CASE_GGUF_TYPE(ov::element::Type_t::gguf_q6_k)
+        CASE_GGUF_TYPE(ov::element::Type_t::gguf_q8_0)
+        CASE_GGUF_TYPE(ov::element::Type_t::gguf_q3_k)
+        CASE_GGUF_TYPE(ov::element::Type_t::gguf_q2_k)
+        CASE_GGUF_TYPE(ov::element::Type_t::gguf_q5_0)
+        CASE_GGUF_TYPE(ov::element::Type_t::gguf_q5_1)
+        CASE_GGUF_TYPE(ov::element::Type_t::gguf_q8_1)
+        CASE_GGUF_TYPE(ov::element::Type_t::gguf_q8_k)
+        CASE_GGUF_TYPE(ov::element::Type_t::gguf_q1_0)
+        CASE_GGUF_TYPE(ov::element::Type_t::gguf_q2_0)
+        CASE_GGUF_TYPE(ov::element::Type_t::gguf_pq2_0)
+        CASE_GGUF_TYPE(ov::element::Type_t::gguf_ptq1_0)
+        CASE_GGUF_TYPE(ov::element::Type_t::gguf_mxfp4)
     }
+#undef CASE_OV_TYPE
+#undef CASE_C_TYPE
+#undef CASE_GGUF_TYPE
 
     return inData;
 }
