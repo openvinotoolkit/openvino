@@ -47,6 +47,15 @@ protected:
     void SetUp() override;
 };
 
+using avgPoolDivisorParams = std::tuple<ov::Strides,             // strides
+                                        ov::Shape,               // pads begin
+                                        ov::Shape,               // pads end
+                                        std::vector<ov::Shape>,  // input shape sequence
+                                        std::vector<ov::Shape>,  // expected output shapes
+                                        std::vector<float>>;     // expected last output values
+
+class AvgPoolingV14DivisorCPUTest : public testing::TestWithParam<avgPoolDivisorParams> {};
+
 class MaxPoolingV8LayerCPUTest : public testing::WithParamInterface<maxPoolV8LayerCpuTestParamsSet>,
                                  virtual public SubgraphBaseTest, public CPUTestsBase {
 public:

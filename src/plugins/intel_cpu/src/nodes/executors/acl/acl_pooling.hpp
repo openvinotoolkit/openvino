@@ -32,7 +32,8 @@ public:
                             const VectorDims* indDims,
                             arm_compute::PoolingLayerInfo* pool_info,
                             arm_compute::Pooling3dLayerInfo* pool3d_info,
-                            bool ignoreOutShapeErrors = false);
+                            bool ignoreOutShapeErrors = false,
+                            const VectorDims* inputDims = nullptr);
 
     [[nodiscard]] impl_desc_type getImplType() const override {
         return implType;
