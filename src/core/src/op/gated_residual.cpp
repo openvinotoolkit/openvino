@@ -68,6 +68,10 @@ const GatedResidual::Config& GatedResidual::get_config() const {
     return m_config;
 }
 
+void GatedResidual::set_config(const Config& config) {
+    m_config = config;
+}
+
 bool GatedResidual::visit_attributes(ov::AttributeVisitor& visitor) {
     OV_OP_SCOPE(internal_GatedResidual_visit_attributes);
     visitor.on_attribute("mode", m_config.mode);

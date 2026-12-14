@@ -61,6 +61,7 @@ set(FRONTEND_SRCS
     "${FE_SRC_DIR}/builder/arch/dspark_builder.cpp"
     "${FE_SRC_DIR}/builder/arch/inkling_builder.cpp"
     "${FE_SRC_DIR}/builder/arch/mamba_builder.cpp"
+    "${FE_SRC_DIR}/builder/arch/qwen4exp_builder.cpp"
     "${FE_SRC_DIR}/builder/arch/mmproj_builder.cpp"
     "${FE_SRC_DIR}/op/multimodal.cpp"
     "${FE_SRC_DIR}/builder/blocks/attention.cpp"
@@ -82,6 +83,7 @@ set(FRONTEND_SRCS
     "${FE_SRC_DIR}/op/flash_attn_ext.cpp"
     "${FE_SRC_DIR}/op/gated_delta_net.cpp"
     "${FE_SRC_DIR}/op/get_rows.cpp"
+    "${FE_SRC_DIR}/op/hyper_connection.cpp"
     "${FE_SRC_DIR}/op/glu_geglu.cpp"
     "${FE_SRC_DIR}/op/glu_swiglu.cpp"
     "${FE_SRC_DIR}/op/im2col.cpp"
@@ -103,6 +105,8 @@ set(FRONTEND_SRCS
     "${FE_SRC_DIR}/op/softmax.cpp"
     "${FE_SRC_DIR}/op/solve_tri.cpp"
     "${FE_SRC_DIR}/op/sqr.cpp"
+    "${FE_SRC_DIR}/op/sparse_attention.cpp"
+    "${FE_SRC_DIR}/op/sparse_selection.cpp"
     "${FE_SRC_DIR}/op/ssm_conv.cpp"
     "${FE_SRC_DIR}/op/ssm_scan.cpp"
     "${FE_SRC_DIR}/op/top_k.cpp"
@@ -118,6 +122,9 @@ set(FRONTEND_SRCS
 )
 
 set(TEST_SRCS
+    "${CMAKE_CURRENT_SOURCE_DIR}/graph_regression_utils.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/graph_regression_main.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/test_graph_regressions.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/test_lfm3_media.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/test_lfm3_speech.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/test_mmproj.cpp"
@@ -138,6 +145,7 @@ set(TEST_SRCS
     "${CMAKE_CURRENT_SOURCE_DIR}/test_weights.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/test_shared_linear_inputs.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/test_simplify_activation_shapes.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/test_sparse_attention_ops.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/test_hadamard_sign_folding.cpp"
 )
 
@@ -154,6 +162,7 @@ ov_add_test_target(
         openvino::runtime::dev
         openvino::offline_transformations
         openvino::cnpy
+        nlohmann_json::nlohmann_json
     INCLUDES
         "${CMAKE_CURRENT_SOURCE_DIR}/../src"
         "${CMAKE_CURRENT_SOURCE_DIR}/../include"
@@ -184,6 +193,16 @@ install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/test_data"
             PATTERN "*.npy"
             PATTERN "*.npz"
             PATTERN "manifest.txt")
+
+install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/test_data/graph_regressions"
+        DESTINATION tests/test_data
+        COMPONENT tests
+        EXCLUDE_FROM_ALL
+        FILES_MATCHING PATTERN "*.json")
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/graph_fingerprint.py"
+        DESTINATION tests
+        COMPONENT tests
+        EXCLUDE_FROM_ALL)
 
 # tests/model_hub_tests/gguf/test_gguf_mmproj.py builds this oracle and reuses these helpers.
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/mmproj_oracle.cpp"
