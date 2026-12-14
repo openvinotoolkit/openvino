@@ -20,6 +20,7 @@
 #include "openvino/core/model.hpp"
 #include "openvino/core/parallel.hpp"
 #include "openvino/core/type/float16.hpp"
+#include "openvino/core/weight_sharing_util.hpp"
 #include "openvino/decompositions/low_precision_dequantize.hpp"
 #include "openvino/op/bitwise_and.hpp"
 #include "openvino/op/bitwise_right_shift.hpp"
@@ -1079,6 +1080,7 @@ std::shared_ptr<ov::Node> ov::op::internal::GGUFFileWeight::materialize() const 
     auto components = gguf::allocate_gguf_weight(source, output_shape);
     if (get_input_size() == 1 && m_columns.empty()) {
         gguf::unpack_gguf_weight_into(source, components);
+        ov::weight_sharing::Extension::hint_evict(*bytes);
         return gguf::make_weight_node(components, source.qtype, m_source_name);
     }
 
@@ -1086,7 +1088,8 @@ std::shared_ptr<ov::Node> ov::op::internal::GGUFFileWeight::materialize() const 
     const auto row_bytes = gguf::gguf_packed_byte_size(source.qtype, {1, m_shape.back()});
     size_t first_row = 0;
     for (const auto& fragment : input_values()) {
-        const auto fragment_bytes = byte_view(as_type_ptr<v0::Constant>(fragment.get_node_shared_ptr()));
+        const auto constant = as_type_ptr<v0::Constant>(fragment.get_node_shared_ptr());
+        const auto fragment_bytes = byte_view(constant);
         const auto rows = fragment_bytes.get_byte_size() / row_bytes;
         const Shape fragment_shape{rows, m_shape.back()};
         const gguf::GgufWeightView fragment_source{fragment_bytes,
@@ -1132,6 +1135,7 @@ std::shared_ptr<ov::Node> ov::op::internal::GGUFFileWeight::materialize() const 
             copy_groups(decoded.scales, target.scales);
             copy_groups(decoded.zero_point, target.zero_point);
         }
+        ov::weight_sharing::Extension::hint_evict(*constant);
         first_row += rows;
     }
     return gguf::make_weight_node(components, source.qtype, m_source_name);

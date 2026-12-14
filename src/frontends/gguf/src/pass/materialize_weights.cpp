@@ -26,6 +26,7 @@
 #include "openvino/op/slice.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/variadic_split.hpp"
+#include "openvino/runtime/shared_buffer.hpp"
 #include "quant/weights.hpp"
 #include "transformations/utils/gguf_weight_graph.hpp"
 #include "transformations/utils/utils.hpp"
@@ -217,6 +218,13 @@ bool can_preserve(const GgufWeight& source) {
 
 std::shared_ptr<ov::op::v0::Constant> native_constant(const GgufWeight& source) {
     OPENVINO_ASSERT(source.data.get_byte_size() == gguf_packed_byte_size(source.qtype, source.shape));
+    if (source.mapped) {
+        auto buffer = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::MappedMemory>>>(
+            const_cast<std::byte*>(static_cast<const std::byte*>(source.data.data())),
+            source.data.get_byte_size(),
+            source.mapped);
+        return std::make_shared<ov::op::v0::Constant>(gguf_native_element_type(source.qtype), source.shape, buffer);
+    }
     return std::make_shared<ov::op::v0::Constant>(gguf_native_element_type(source.qtype),
                                                   source.shape,
                                                   source.data.data(),

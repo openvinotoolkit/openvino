@@ -180,6 +180,66 @@ TEST(GGUFWeightNormalization, PreserveFileWeightsUsesRowViewsAndKeepsPackedU2Nat
     }
 }
 
+TEST(GGUFWeightNormalization, FileWeightClonesEvictOnlyConsumedMappedFragments) {
+    class TrackedMapping : public ov::MappedMemory {
+    public:
+        explicit TrackedMapping(size_t size) : storage(size) {}
+        const std::byte* data() const noexcept override { return storage.data(); }
+        std::byte* data() noexcept override { return storage.data(); }
+        size_t size() const noexcept override { return storage.size(); }
+        void hint_evict(size_t offset, size_t size) noexcept override { evictions.emplace_back(offset, size); }
+        ov::util::PrefetchToken hint_prefetch(size_t, size_t) noexcept override { return {}; }
+
+        std::vector<std::byte> storage;
+        std::vector<std::pair<size_t, size_t>> evictions;
+    };
+    for (const bool select_columns : {false, true}) {
+        SCOPED_TRACE(select_columns);
+        auto source = ternary(4, 0);
+        constexpr size_t offset = 64;
+        constexpr size_t row_bytes = 36;
+        const auto mapping = std::make_shared<TrackedMapping>(offset + source.source.data.get_byte_size());
+        std::memcpy(mapping->data() + offset, source.source.data.data(), source.source.data.get_byte_size());
+        source.source.data = ov::Tensor(
+            ov::Tensor(ov::element::u8, {4 * row_bytes}, mapping->data() + offset), mapping);
+        source.source.mapped = mapping;
+        std::shared_ptr<ov::Node> output = std::make_shared<GGUFConstant>(source.source);
+        if (select_columns) {
+            output = std::make_shared<ov::op::v0::Concat>(
+                ov::OutputVector{row_slice(output, 2, 4), row_slice(output, 0, 1)}, 0);
+            std::vector<int64_t> columns(64);
+            std::iota(columns.begin(), columns.end(), 64);
+            output = std::make_shared<ov::op::v8::Gather>(
+                output,
+                ov::op::v0::Constant::create(ov::element::i64, {64}, columns),
+                ov::op::v0::Constant::create(ov::element::i64, {}, {1}));
+        }
+        const auto model = std::make_shared<ov::Model>(ov::OutputVector{output}, ov::ParameterVector{});
+        const auto eager = model->clone();
+        normalize(eager);
+        const auto expected = evaluate(eager);
+        mapping->evictions.clear();
+        ASSERT_TRUE(pass::PreserveGGUFFileWeights().run_on_model(model));
+        EXPECT_TRUE(mapping->evictions.empty());
+        const auto saved_bytes = mapping->storage;
+        const std::vector<std::pair<size_t, size_t>> expected_evictions =
+            select_columns ? std::vector<std::pair<size_t, size_t>>{{offset + 2 * row_bytes, 2 * row_bytes},
+                                                                  {offset, row_bytes}}
+                           : std::vector<std::pair<size_t, size_t>>{{offset, 4 * row_bytes}};
+        for (size_t repetition = 0; repetition < 2; ++repetition) {
+            mapping->evictions.clear();
+            const auto converted = model->clone();
+            ASSERT_TRUE(ov::pass::ConvertGGUFFileWeights().run_on_model(converted));
+            EXPECT_EQ(mapping->evictions, expected_evictions);
+            EXPECT_EQ(mapping->storage, saved_bytes);
+            EXPECT_EQ(count_ops_of_type<ov::op::internal::GGUFFileWeight>(model), 1);
+            const auto actual = evaluate(converted);
+            ASSERT_EQ(actual[0].get_shape(), expected[0].get_shape());
+            EXPECT_EQ(std::memcmp(actual[0].data(), expected[0].data(), actual[0].get_byte_size()), 0);
+        }
+    }
+}
+
 TEST(GGUFWeightNormalization, NestedConcatSlicesAndGatherFoldBeforeRepacking) {
     const auto a = ternary(2, 0), b = ternary(3, 1, true);
     const auto concat = std::make_shared<ov::op::v0::Concat>(
