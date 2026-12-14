@@ -17,7 +17,6 @@ Leave non-applicable or incomplete items unchecked and explain the applicable in
 - [ ] Before opening this PR, I ran an AI-assisted review using the [OpenVINO code review skill](https://github.com/openvinotoolkit/openvino/blob/master/.claude/skills/code-review/SKILL.md).
 - [ ] I addressed the relevant AI review findings and explained the remaining concerns in "Exceptions and Remaining Validation".
 - [ ] I ran affected unit and functional tests locally on at least one available platform and recorded the commands, configuration, and results in "Details".
-- [ ] For accuracy fixes, I provided before-and-after accuracy data and reproduction details in "Details".
 
 ### Exceptions and Remaining Validation:
 - *Please explain any non-applicable items, unavailable tools or tests, and remaining concerns.*
