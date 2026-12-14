@@ -17,6 +17,31 @@ ZeroMem::ZeroMem(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
     : _init_structs(init_structs),
       _logger("ZeHostMem", Logger::global().level()),
       _size(bytes == 0 ? alignment : (bytes + alignment - 1) & ~(alignment - 1)) {
+    // Fail with an actionable message before asking the driver to allocate memory it cannot provide, instead of
+    // surfacing an opaque ZE_RESULT_ERROR_OUT_OF_(HOST|DEVICE)_MEMORY once the call has already been made.
+    const uint64_t maxAllocSize = _init_structs->getMaxMemAllocSize();
+    OPENVINO_ASSERT(_size <= maxAllocSize,
+                    "Cannot allocate ",
+                    _size,
+                    " bytes: exceeds the driver's maximum single allocation size of ",
+                    maxAllocSize,
+                    " bytes");
+
+    const uint64_t totalMemSize = _init_structs->getTotalMemSize();
+    const uint64_t allocMemSize = _init_structs->getAllocMemSize();
+    const uint64_t remainingMemSize = totalMemSize > allocMemSize ? totalMemSize - allocMemSize : 0;
+    _logger.debug("ZeroMem::ZeroMem - totalMemSize: %llu bytes, allocMemSize: %llu bytes",
+                  totalMemSize,
+                  allocMemSize);
+    OPENVINO_ASSERT(_size <= remainingMemSize,
+                    "Cannot allocate ",
+                    _size,
+                    " bytes: only ",
+                    remainingMemSize,
+                    " bytes remain available out of a total of ",
+                    totalMemSize,
+                    " bytes in the level zero context");
+
     uint32_t zero_memory_flag = 0;
     if (is_input) {
         zero_memory_flag = ZE_HOST_MEM_ALLOC_FLAG_BIAS_WRITE_COMBINED;

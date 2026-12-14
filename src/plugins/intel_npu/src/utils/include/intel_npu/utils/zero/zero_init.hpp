@@ -128,6 +128,13 @@ public:
         return _context->getTotalMemSize();
     }
 
+    /**
+     * @brief The driver-reported maximum size, in bytes, of a single memory allocation.
+     */
+    inline uint64_t getMaxMemAllocSize() const {
+        return _device->getMaxMemAllocSize();
+    }
+
 private:
     // the driver must outlive the device and the context
     std::shared_ptr<ZeroDriver> _driver;
