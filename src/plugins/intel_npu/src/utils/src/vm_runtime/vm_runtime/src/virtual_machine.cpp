@@ -1275,7 +1275,8 @@ bool VMEngine::predictOutputShape(npu_vm_runtime_predict_output_shape_params_t2*
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
     auto* const outputs = reinterpret_cast<npu_vm_runtime_mem_ref**>(params->pOutputs);
 
-    // Backing storage for the predicted shapes: one 1D vector per output, each sized to that output's rank
+    // Backing storage for the predicted shapes: one 1D vector per output, each sized to the rank of that output's
+    // buffer. The compiler imports a rank-0 network IO as a [1] buffer, so a rank-0 output gets one entry.
     std::vector<std::vector<int64_t>> predictedOutputShapes(numOutputs);
     // 1D MemRefs describing predictedOutputShapes, passed to the prediction function as output arguments
     std::vector<npu_vm_runtime_mem_ref> predictedOutputShapeMemrefs(numOutputs, npu_vm_runtime_mem_ref(1));
@@ -1283,18 +1284,19 @@ bool VMEngine::predictOutputShape(npu_vm_runtime_predict_output_shape_params_t2*
 
     for (uint32_t i = 0; i < numOutputs; ++i) {
         const auto* output = *std::next(outputs, static_cast<std::ptrdiff_t>(i));
-        if (output == nullptr || output->dimsCount <= 0) {
+        if (output == nullptr || output->dimsCount < 0) {
             NPU_VM_LOG_ERROR("Invalid output tensor");
             return false;
         }
+        const auto bufferRank = output->dimsCount == 0 ? int64_t{1} : output->dimsCount;
 
         auto& predictedShape = predictedOutputShapes.at(i);
-        predictedShape.assign(static_cast<size_t>(output->dimsCount), 0);
+        predictedShape.assign(static_cast<size_t>(bufferRank), 0);
 
-        // Describe the predicted shape as a packed 1D tensor of length dimsCount
+        // Describe the predicted shape as a packed 1D tensor of length bufferRank
         auto& memref = predictedOutputShapeMemrefs.at(i);
         memref.basePtr = memref.data = predictedShape.data();
-        memref.sizes.at(0) = output->dimsCount;
+        memref.sizes.at(0) = bufferRank;
         memref.strides.at(0) = 1;
 
         predictedOutputShapeMemrefPtrs.at(i) = &memref;
@@ -1315,6 +1317,17 @@ bool VMEngine::predictOutputShape(npu_vm_runtime_predict_output_shape_params_t2*
     for (uint32_t i = 0; i < numOutputs; ++i) {
         auto* output = *std::next(outputs, static_cast<std::ptrdiff_t>(i));
         const auto& predictedShape = predictedOutputShapes.at(i);
+
+        // A rank-0 output keeps its empty sizes and strides. Its [1] buffer holds the one element.
+        if (output->dimsCount == 0) {
+            if (predictedShape != std::vector<int64_t>{1}) {
+                NPU_VM_LOG_ERROR("Predicted shape {} of rank-0 output {} is not [1]",
+                                 intel_npu::vm::formatVector(predictedShape),
+                                 i);
+                return false;
+            }
+            continue;
+        }
 
         output->sizes = predictedShape;
 
