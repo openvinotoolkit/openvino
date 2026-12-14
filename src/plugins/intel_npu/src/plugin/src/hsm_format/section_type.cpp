@@ -8,6 +8,7 @@
 
 #include "intel_npu/utils/utils.hpp"
 #include "openvino/core/except.hpp"
+#include "openvino/util/common_util.hpp"
 
 namespace {
 
@@ -19,12 +20,6 @@ constexpr std::string_view IO_LAYOUTS_SECTION_NAME = "IO_LAYOUTS";
 constexpr std::string_view BATCH_SIZE_SECTION_NAME = "BATCH_SIZE";
 constexpr std::string_view ENCRYPTED_SCHEDULES_FLAG_SECTION_NAME = "ENCRYPTED_SCHEDULES_FLAG";
 constexpr std::string_view COMPILER_VERSION_SECTION_NAME = "COMPILER_VERSION";
-
-void string_to_upper(std::string& target) {
-    std::transform(target.begin(), target.end(), target.begin(), [](unsigned char c) {
-        return std::toupper(c);
-    });
-}
 
 }  // namespace
 
@@ -73,9 +68,7 @@ std::string SectionType::to_string() const {
 
 SectionType SectionType::from_string(const std::string_view type) {
     OPENVINO_ASSERT(!type.empty(), "A section type name cannot be empty");
-
-    std::string type_upper(type);
-    string_to_upper(type_upper);
+    std::string type_upper = ov::util::to_upper(type);
 
     if (type_upper == RUNTIME_REQUIREMENTS_SECTION_NAME) {
         return SectionTypeCode::RUNTIME_REQUIREMENTS;
