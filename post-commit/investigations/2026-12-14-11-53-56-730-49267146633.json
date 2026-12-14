@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-14-11-53-56-730-49267146633",
+  "timestamp": "2026-12-14T11:53:56Z",
+  "run_id": "49267146633",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49267146633",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "commit_sha": "0445aad0790902f4b510e2727aa9648c36efd8c2",
+  "pr_number": "40914",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40914",
+  "author": "andrew-k-park",
+  "category": "Code Issue",
+  "title": "smoke_paged_attention_feature_bidir matches_reference fails on single-element fp16 tolerance miss (iGPU unit tests)",
+  "signature": "ASSERT_NEAR tolerance miss at one index in PagedAttention GPU unit test compare() (float16 data output, abs tolerance 2e-3) in smoke_paged_attention_feature_bidir/matches_reference|Code Issue",
+  "signature_hash": "d7351e5a6091884e",
+  "confidence": "Low",
+  "failed_jobs": [
+    {
+      "name": "iGPU Tests (unit) / GPU",
+      "conclusion": "failure",
+      "symptom": "OpenVINO GPU unit Tests exit 255: 1 of 32829 enabled tests failed (smoke_paged_attention_feature_bidir/paged_attention_feature_test.matches_reference/6); 30432 passed"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Overall status gate exits 1 because the iGPU Tests (unit) / GPU job failed"
+    }
+  ],
+  "key_errors": [
+    "src/plugins/intel_gpu/tests/unit/test_cases/paged_attention_gpu_test.h:2553: Failure\nThe difference between mem_ptr[i] and std::get<0>(ref_data)[i] is 0.002788543701171875, which exceeds tolerance\nmem_ptr[i] evaluates to 0.007312774658203125, std::get<0>(ref_data)[i] evaluates to 0.00452423095703125, tolerance evaluates to 0.0020000000949949026. at index=147456",
+    "[  FAILED  ] smoke_paged_attention_feature_bidir/paged_attention_feature_test.matches_reference/6 (2842 ms)",
+    "ERROR:test_parallel_runner:Run is not successful\n##[error]Process completed with exit code 255."
+  ],
+  "root_cause": "A single float16 output element of the PagedAttention GPU test differs from the test's PagedAttentionReference by 0.00279, above the absolute tolerance of 0.002. The reference value is about 0.0045, so the relative error is about 60 percent, roughly 730 fp16 ulps at this magnitude. That is far beyond normal fp16 rounding, so it points to one wrong or unstable value (for example a boundary effect, a race, or an uninitialized read) rather than accumulated precision loss. The failure is isolated: 30432 other tests passed and only this one matches_reference case failed. The triggering commit 0445aad (PR #40914) changes OCL activation pow-to-square and CreatePowerOp convert folding. The failing test and the PagedAttention kernels do not appear to use those paths, so the link to this commit is unproven.",
+  "reproduction_steps": "On an Intel iGPU machine with an OpenVINO build that includes ov_gpu_unit_tests: ./ov_gpu_unit_tests --gtest_filter='smoke_paged_attention_feature_bidir/paged_attention_feature_test.matches_reference/*' --gtest_repeat=20. Repeated runs show whether the failure is deterministic or intermittent.",
+  "recommended_actions": [
+    "Check the rerun (run_attempt 2 was already in progress when this investigation ran) for iGPU Tests (unit) / GPU. If it passes, classify this as a flaky numeric failure.",
+    "Reproduce with --gtest_filter=smoke_paged_attention_feature_bidir/paged_attention_feature_test.matches_reference/6 --gtest_repeat=20 on an iGPU runner to see whether it is deterministic.",
+    "If reproducible, find which output element is at index 147456 and check the PagedAttention GPU kernels for races or uninitialized reads, then bisect against commit 0445aad.",
+    "Route to the Intel GPU plugin owners for triage. Do not relax the tolerance without understanding the cause."
+  ],
+  "prevention_strategies": "Track single-element numeric mismatches in GPU unit tests as a signature. Use a combined relative and absolute tolerance for fp16 comparisons, and fix seeds for PagedAttention feature tests so runs are reproducible.",
+  "historical_context": "No prior pattern record exists for this PagedAttention test. The closest related signature is 502c01bffd8f35db (GPU fusion_test_common tolerance mismatch, Flaky Test, 13 occurrences), which concerns a different test and file."
+}
