@@ -171,7 +171,8 @@ void RemoteContextImpl::init_properties() {
         break;
     case ContextType::SYCL:
         properties.insert(ov::intel_gpu::context_type(ov::intel_gpu::ContextType::SYCL));
-        // The SYCL context handle is the one every allocation and command queue of the engine belong to.
+        // ocl_context holds a pointer to the sycl::context that every allocation and command queue of the engine belongs to.
+        // It is the context created by the plugin, or the copy of the user context for a shared RemoteContext.
         properties.insert(ov::intel_gpu::ocl_context(m_engine->get_user_context(cldnn::runtime_types::sycl)));
         properties.insert(ov::intel_gpu::ocl_queue(m_external_queue));
         break;
