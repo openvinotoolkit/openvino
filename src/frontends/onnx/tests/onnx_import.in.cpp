@@ -36,6 +36,7 @@
 #include "onnx_utils.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert_like.hpp"
+#include "openvino/op/less_eq.hpp"
 #include "openvino/op/less.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/prelu.hpp"
@@ -10374,6 +10375,22 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_attention_opset25_window_large) {
     // Y: (1, 1, 2, 2)
     test_case.add_expected_output<float>(Shape{1, 1, 2, 2}, {1.054732f, -0.477854f, 1.795937f, -1.772953f});
     test_case.run_with_tolerance_as_fp(1e-4f);
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_attention_opset25_window_large_keeps_i64_bound) {
+    // Clamping right_window_size would mask valid keys of sequences longer than the clamp on i64 backends.
+    auto model = convert_model("attention_opset25_window_large.onnx");
+    size_t i64_max_bounds = 0;
+    for (const auto& op : model->get_ordered_ops()) {
+        if (!ov::is_type<op::v1::LessEqual>(op)) {
+            continue;
+        }
+        if (auto bound = ov::as_type_ptr<op::v0::Constant>(op->get_input_node_shared_ptr(1))) {
+            const auto values = bound->cast_vector<int64_t>();
+            i64_max_bounds += values == std::vector<int64_t>{std::numeric_limits<int64_t>::max()};
+        }
+    }
+    EXPECT_EQ(i64_max_bounds, 1u);
 }
 
 OPENVINO_TEST(${BACKEND_NAME}, onnx_model_attention_opset25_window_large_nonpad) {
