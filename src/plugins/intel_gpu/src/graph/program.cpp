@@ -698,6 +698,39 @@ void program::transfer_memory_to_device() {
         // TODO: Do we need finish call here? Maybe call it in network::execute() ?
         get_stream().finish();
     };
+    // Constants still attached from the host get their memory now, smallest first, so that the large weights are the
+    // last device allocations of the build (see CreateConstantOp)
+    std::vector<data_node*> attached;
+    for (const auto& node : processing_order) {
+        if (node->is_type<data>() && !node->as<data>().is_memory_placed()) {
+            attached.push_back(&node->as<data>());
+        }
+    }
+    std::stable_sort(attached.begin(), attached.end(), [](const data_node* a, const data_node* b) {
+        return a->get_attached_layout().bytes_count() < b->get_attached_layout().bytes_count();
+    });
+    // As ProgramBuilder::build does when it creates the constants: read the model data of the next ones in the background
+    // while one is copied (their pages were evicted since then), and release each one's pages once it is copied, so the
+    // build never holds all the weights in memory at once
+    std::vector<std::shared_ptr<ov::Node>> sources;
+    for (const auto* data_node : attached) {
+        if (auto constant = data_node->get_attached_constant()) {
+            sources.push_back(std::move(constant));
+        }
+    }
+    ov::util::OrderedPrefetchScheduler weights_prefetch(sources);
+    memory::ptr staging;
+    for (auto* data_node : attached) {
+        const auto source = data_node->get_attached_constant();
+        if (source) {
+            weights_prefetch.acquire(*source);
+        }
+        data_node->place_memory(staging);
+        if (source) {
+            weights_prefetch.release(*source);
+        }
+    }
+    staging.reset();
     for (const auto& node : processing_order) {
         if (node->is_shape_infer_dep() || node->need_lockable_memory()) {
             // CreateConstantOp allocates constants in usm_device when the engine keeps them there; the ones that

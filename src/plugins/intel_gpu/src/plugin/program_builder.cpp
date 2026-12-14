@@ -374,14 +374,6 @@ void ProgramBuilder::register_weight_sharing_source_buffer(std::shared_ptr<ov::A
     m_weight_sharing_source_buffers.insert(source);
 }
 
-cldnn::memory::ptr ProgramBuilder::get_constant_staging_buffer(size_t bytes) {
-    if (!m_constant_staging || m_constant_staging->size() < bytes) {
-        const cldnn::layout staging_layout{ov::PartialShape{static_cast<int64_t>(bytes)}, cldnn::data_types::u8, cldnn::format::bfyx};
-        m_constant_staging = m_engine.allocate_memory(staging_layout, cldnn::allocation_type::usm_host, false);
-    }
-    return m_constant_staging;
-}
-
 void validate_inputs_count(const std::shared_ptr<ov::Node>& op, std::vector<size_t> valid_inputs_count) {
     for (auto ic : valid_inputs_count) {
         if (op->get_input_size() == ic) {

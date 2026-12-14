@@ -182,6 +182,12 @@ private:
     void* _pointer;
 };
 
+/// @brief Copies host data to dst through usm_host staging memory, in pieces of at most 64 MiB, and waits for the copy.
+/// The data may be a memory-mapped model file, which some drivers cannot copy to usm_device directly (DG2 on Windows:
+/// clEnqueueMemcpyINTEL returns CL_OUT_OF_RESOURCES). staging is allocated, or replaced when it is smaller than the
+/// first piece, so callers that upload many buffers keep one.
+void upload_through_staging(stream& stream, memory& dst, const void* src, size_t size, memory::ptr& staging);
+
 template <class T, mem_lock_type lock_type = mem_lock_type::read_write>
 struct mem_lock {
     explicit mem_lock(memory::ptr mem, const stream& stream) : _mem(std::move(mem)), _stream(stream),

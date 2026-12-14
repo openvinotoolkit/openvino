@@ -157,8 +157,8 @@ public:
         return m_weight_sharing_source_buffers;
     }
 
-    // usm_host buffer of at least the given size that constants pass through on their way to usm_device memory
-    cldnn::memory::ptr get_constant_staging_buffer(size_t bytes);
+    // usm_host buffer that constants pass through on their way to usm_device memory, see cldnn::upload_through_staging
+    cldnn::memory::ptr& get_constant_staging_buffer() { return m_constant_staging; }
 private:
     static factories_map_t factories_map;
     std::shared_ptr<cldnn::program> m_program;
