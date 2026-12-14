@@ -79,7 +79,7 @@ def _attach_int4_embeddings(model: "torch.nn.Module", pending: "dict[str, tuple[
     Matched by shape, not name, since vLLM renames checkpoint weights (Gemma-4 drops `language_model.`).
     vLLM pads the vocab to a multiple of 64; the table is padded to match with zero rows, never looked up.
     """
-    import torch.nn.functional as F
+    from torch.nn import functional
     from vllm.model_executor.layers.vocab_parallel_embedding import (
         ParallelLMHead, VocabParallelEmbedding)
 
@@ -99,9 +99,9 @@ def _attach_int4_embeddings(model: "torch.nn.Module", pending: "dict[str, tuple[
             pad = vocab - rows
             # A zero scale dequantizes to exactly 0, sym or asym, as vLLM's dense padding rows are.
             module._ov_nncf_int4 = (
-                F.pad(stored.reshape(rows, hidden // 2), (0, 0, 0, pad)),
-                F.pad(scale, (0, 0, 0, 0, 0, pad)),
-                None if zero_point is None else F.pad(zero_point.reshape(rows, groups // 2), (0, 0, 0, pad)))
+                functional.pad(stored.reshape(rows, hidden // 2), (0, 0, 0, pad)),
+                functional.pad(scale, (0, 0, 0, 0, 0, pad)),
+                None if zero_point is None else functional.pad(zero_point.reshape(rows, groups // 2), (0, 0, 0, pad)))
             unloaded.add(f"{module_name}.weight")
             del pending[name]
             # One table per embedding: a second of the same shape is for another embedding.

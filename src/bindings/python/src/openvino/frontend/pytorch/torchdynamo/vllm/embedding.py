@@ -49,9 +49,9 @@ class _CompressedEmbeddingMethod:
     def embedding(self, layer: "torch.nn.Module", input_: "torch.Tensor") -> "torch.Tensor":
         """Rows `input_` of the compressed table, dequantized to the dense weight's dtype."""
         import torch
-        import torch.nn.functional as F
-        scale = F.embedding(input_, layer._ov_q_scale)
-        rows = F.embedding(input_, layer._ov_q_weight)
+        from torch.nn import functional
+        scale = functional.embedding(input_, layer._ov_q_scale)
+        rows = functional.embedding(input_, layer._ov_q_weight)
         zero_point = layer._ov_q_zero_point
         if layer._ov_q_bits == 4:
             # Packed nibbles, low first, grouped: scale [V, groups], as in _dequantize.
@@ -62,14 +62,14 @@ class _CompressedEmbeddingMethod:
                 # Symmetric nibbles carry a +8 bias to stay unsigned.
                 rows = rows - 8
             else:
-                zp = F.embedding(input_, zero_point)
+                zp = functional.embedding(input_, zero_point)
                 zp = torch.stack((zp & 15, zp >> 4), dim=-1).reshape(*input_.shape, groups, 1)
                 rows = rows - zp.type(scale.dtype)
             rows = (rows * scale.unsqueeze(-1)).reshape(*input_.shape, -1)
         else:
             rows = rows.type(scale.dtype)
             if zero_point is not None:
-                rows = rows - F.embedding(input_, zero_point).type(scale.dtype)
+                rows = rows - functional.embedding(input_, zero_point).type(scale.dtype)
             rows = rows * scale
         # Not layer.weight.dtype: reading the dense weight would pull it into the graph.
         return rows.type(layer._ov_q_out_dtype)

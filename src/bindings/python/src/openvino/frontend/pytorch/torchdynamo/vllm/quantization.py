@@ -178,10 +178,12 @@ def _define_classes() -> tuple[type[Any], type[Any], type[Any]]:
             if not metadata:
                 # No safetensors header (.pt2): experts count as compressed, like every linear.
                 return
-            self.grouped_in_checkpoint = {
-                module for key, info in metadata.items()
-                if (match := _HOOK_SCALE.fullmatch(key))
-                and _is_grouped(module := match[1].replace(":", "."), len(info["shape"]))}
+            self.grouped_in_checkpoint = set()
+            for key, info in metadata.items():
+                if match := _HOOK_SCALE.fullmatch(key):
+                    module = match[1].replace(":", ".")
+                    if _is_grouped(module, len(info["shape"])):
+                        self.grouped_in_checkpoint.add(module)
 
         def apply_vllm_mapper(self, hf_to_vllm_mapper: Any) -> None:
             # `_is_quantized` gets vLLM prefixes; unmapped names would leave renamed models silently dense.
