@@ -79,7 +79,9 @@ void moe_node::validate_partial_buffer_input(const layout& buffer_layout, size_t
                     buffer_id,
                     ": ",
                     id());
-    OPENVINO_ASSERT(input_idx >= static_cast<size_t>(moe_3gemm_fused_compressed::input_index::weight_0) && input_idx < moe_3gemm_fused_compressed::input_count,
+    using input_index = moe_3gemm_fused_compressed::input_index;
+    const auto input = static_cast<input_index>(input_idx);
+    OPENVINO_ASSERT(input == input_index::weight_0 || input == input_index::weight_1 || input == input_index::weight_2,
                     "Invalid input index for partial OTD buffer ",
                     buffer_id,
                     ": ",
