@@ -24,6 +24,13 @@ namespace {
 // The PTX that clBuildProgram on the NVIDIA OpenCL runtime produces is meant for that runtime; the patches below make
 // it loadable and launchable through the CUDA driver API (cuModuleLoadData / cuLaunchKernel) instead. They are applied
 // before the PTX is cached, so a cached binary needs none of them.
+//
+// kernels_cache adds ptx_patch_revision to the hash of each batch, which names its .cl_cache file, so that PTX patched
+// another way is never loaded. Bump it with any change to the PTX these patches leave (patch_ptx_envreg,
+// patch_ptx_local, or the options build_kernels adds), and with any change that makes ptx_program, which reads the PTX
+// back from the cache, rely on something the PTX of an older revision lacks. A change confined to what ptx_program does
+// when it loads the PTX (add_dynamic_shared_base, apply_grid_layout) reaches cached PTX as well and needs no bump.
+constexpr char ptx_patch_revision[] = "nvidia-ptx-1";
 
 // NVVM decorates __local pointer parameters as '.param .u64 .ptr .shared .align N', which cuModuleLoadData rejects with
 // CUDA_ERROR_INVALID_IMAGE. Turn the decoration into a comment, leaving a plain .u64 parameter. The comment keeps the
@@ -106,6 +113,10 @@ void create_ptx_kernels(std::string ptx, const ::sycl::device& device, std::vect
 
 sycl_kernel_builder::sycl_kernel_builder(const sycl_device& device)
     : _device(device) {}
+
+std::string sycl_kernel_builder::get_cache_revision() const {
+    return ptx_patch_revision;
+}
 
 void sycl_kernel_builder::init_ocl_builder() const {
     // The matching OpenCL device is looked up once per SYCL device (see sycl_device::get_ocl_device()).
