@@ -25,11 +25,14 @@
 #include "openvino/core/model.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/convert.hpp"
 #include "openvino/op/divide.hpp"
+#include "openvino/op/gather.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/power.hpp"
 #include "openvino/op/reduce_mean.hpp"
+#include "openvino/op/shape_of.hpp"
 #include "openvino/op/sin.hpp"
 #include "openvino/op/sqrt.hpp"
 #include "openvino/runtime/core.hpp"
@@ -3180,8 +3183,9 @@ TEST_P(activation_snake_power_gpu_test, exponent_behind_convert_is_fused) {
         return std::make_shared<ov::Model>(ov::OutputVector{snake, rms}, ov::ParameterVector{x});
     };
 
+    auto model = make_model();
     ov::Core core;
-    auto compiled = core.compile_model(make_model(), get_engine_gpu_device_name(), ov::hint::inference_precision(ov::element::f16));
+    auto compiled = core.compile_model(model, get_engine_gpu_device_name(), ov::hint::inference_precision(ov::element::f16));
 
     // The runtime node that executes the Power must also execute the Multiply before it.
     std::string power_node_names;
@@ -3201,6 +3205,11 @@ TEST_P(activation_snake_power_gpu_test, exponent_behind_convert_is_fused) {
     ASSERT_FALSE(power_node_names.empty()) << "no runtime node for the Power: " << all_node_names;
     EXPECT_NE(power_node_names.find("snake_mul_alpha"), std::string::npos)
         << "the Power was not fused into the Multiply + Sin before it, runtime nodes: " << all_node_names;
+
+    // The Convert of the exponent and the constant behind it are not read any more, which the program drops: the runtime model
+    // has one Result per output of the model, no Result for the exponent chain.
+    EXPECT_EQ(compiled.get_runtime_model()->get_results().size(), model->get_results().size())
+        << "the folded exponent chain was exposed as an output, runtime nodes: " << all_node_names;
 
     // The Snake output is the activation of the inputs, to f16 precision.
     ov::Tensor input(ov::element::f32, ov::Shape{1, channels, frames});
@@ -3226,6 +3235,50 @@ TEST_P(activation_snake_power_gpu_test, exponent_behind_convert_is_fused) {
 
 INSTANTIATE_TEST_SUITE_P(smoke, activation_snake_power_gpu_test, ::testing::Values(false, true), [](const ::testing::TestParamInfo<bool>& info) {
     return info.param ? "dynamic" : "static";
+});
+
+class activation_power_shape_exponent_gpu_test : public ::testing::TestWithParam<bool> {};
+
+// Power(x[2,?], Convert(Gather(ShapeOf(x), [0]))): the bounds of the shape give the exponent 2, but the chain of the exponent (ShapeOf, Gather,
+// Convert) is lowered before the Power and is a computation of the program. Folding the exponent would leave that chain without users, and
+// the program would expose it as an extra output, a second Result of the runtime model. Only the Convert of a Constant is folded.
+TEST_P(activation_power_shape_exponent_gpu_test, exponent_derived_from_shape_is_not_folded) {
+    const bool with_control_dependency = GetParam();
+    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{2, ov::Dimension::dynamic()});
+    auto shape = std::make_shared<ov::op::v3::ShapeOf>(x, ov::element::i64);
+    auto dim = std::make_shared<ov::op::v8::Gather>(shape,
+                                                    ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {0}),
+                                                    ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {0}));
+    auto exponent = std::make_shared<ov::op::v0::Convert>(dim, ov::element::f32);
+    auto power = std::make_shared<ov::op::v1::Power>(x, exponent);
+    if (with_control_dependency) {
+        power->add_control_dependency(exponent);
+    }
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{power}, ov::ParameterVector{x});
+
+    ov::Core core;
+    auto compiled = core.compile_model(model, get_engine_gpu_device_name(), ov::hint::inference_precision(ov::element::f32));
+    EXPECT_EQ(compiled.get_runtime_model()->get_results().size(), model->get_results().size())
+        << "the chain of the exponent was exposed as an output of the program";
+
+    ov::Tensor input(ov::element::f32, ov::Shape{2, 5});
+    auto* in_ptr = input.data<float>();
+    for (size_t i = 0; i < input.get_size(); ++i) {
+        in_ptr[i] = 0.5f + 0.25f * static_cast<float>(i);
+    }
+    auto request = compiled.create_infer_request();
+    request.set_input_tensor(input);
+    request.infer();
+    auto output = request.get_output_tensor(0);
+    ASSERT_EQ(output.get_shape(), input.get_shape());
+    const auto* out_ptr = output.data<const float>();
+    for (size_t i = 0; i < input.get_size(); ++i) {
+        EXPECT_NEAR(out_ptr[i], in_ptr[i] * in_ptr[i], 1e-4f) << "i = " << i;
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke, activation_power_shape_exponent_gpu_test, ::testing::Values(false, true), [](const ::testing::TestParamInfo<bool>& info) {
+    return info.param ? "with_control_dependency" : "without_control_dependency";
 });
 
 namespace {
