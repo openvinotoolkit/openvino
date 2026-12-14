@@ -1230,3 +1230,5 @@ KERNEL(sdpa_ocl_decode)(
 }
 
 #endif  // SUBGROUP_SIZE == 8
+
+#undef SINK_VAL

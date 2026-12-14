@@ -112,28 +112,30 @@ KERNEL(scatter_nd_update_opt)(OPTIONAL_SHAPE_INFO_ARG
 
     INPUT2_TYPE val = updates[updates_idx];
 
-    #if HAS_FUSED_OPS
-        const uint b = target_coord[0];
-        const uint f = target_coord[1];
-        #if INPUT0_DIMS <= 4
-            const uint y = target_coord[2];
-            const uint x = target_coord[3];
-        #elif INPUT0_DIMS == 5
-            const uint z = target_coord[2];
-            const uint y = target_coord[3];
-            const uint x = target_coord[4];
-        #elif INPUT0_DIMS == 6
-            const uint w = target_coord[2];
-            const uint z = target_coord[3];
-            const uint y = target_coord[4];
-            const uint x = target_coord[5];
-        #endif
+#if HAS_FUSED_OPS
+    const uint b = target_coord[0];
+    const uint f = target_coord[1];
+#    if INPUT0_DIMS <= 4
+    const uint y = target_coord[2];
+    const uint x = target_coord[3];
+#    elif INPUT0_DIMS == 5
+    const uint z = target_coord[2];
+    const uint y = target_coord[3];
+    const uint x = target_coord[4];
+#    elif INPUT0_DIMS == 6
+    const uint w = target_coord[2];
+    const uint z = target_coord[3];
+    const uint y = target_coord[4];
+    const uint x = target_coord[5];
+#    endif
 
-        FUSED_OPS;
-        output[output_idx] = TO_OUTPUT_TYPE(FUSED_OPS_RESULT);
-    #else
-        output[output_idx] = TO_OUTPUT_TYPE(DECODE_INPUT2_COMPUTE_TYPE(val));
-    #endif
+    FUSED_OPS;
+    output[output_idx] = TO_OUTPUT_TYPE(FUSED_OPS_RESULT);
+#elif INPUT2_IS_BF16 != OUTPUT_IS_BF16
+    output[output_idx] = TO_OUTPUT_TYPE(DECODE_INPUT2_COMPUTE_TYPE(val));
+#else
+    output[output_idx] = val;
+#endif
 }
 
 #ifdef GET_INPUT_INDEX

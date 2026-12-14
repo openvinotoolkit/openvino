@@ -158,12 +158,14 @@ KERNEL(scatter_nd_update_ref)(OPTIONAL_SHAPE_INFO_ARG
         uint out_idx = GET_OUTPUT_INDEX(ORDER);
         INPUT2_TYPE val = updates[upd_idx];
 
-        #if HAS_FUSED_OPS
-            FUSED_OPS;
-            output[out_idx] = TO_OUTPUT_TYPE(FUSED_OPS_RESULT);
-        #else
-            output[out_idx] = TO_OUTPUT_TYPE(DECODE_INPUT2_COMPUTE_TYPE(val));
-        #endif
+#if HAS_FUSED_OPS
+        FUSED_OPS;
+        output[out_idx] = TO_OUTPUT_TYPE(FUSED_OPS_RESULT);
+#elif INPUT2_IS_BF16 != OUTPUT_IS_BF16
+        output[out_idx] = TO_OUTPUT_TYPE(DECODE_INPUT2_COMPUTE_TYPE(val));
+#else
+        output[out_idx] = val;
+#endif
     }
 }
 

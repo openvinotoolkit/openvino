@@ -39,12 +39,14 @@ KERNEL(scatter_nd_update_copy)(OPTIONAL_SHAPE_INFO_ARG
     const uint input_idx = GET_UPDATES_INDEX(INPUT0, ORDER);
     const uint output_idx = GET_OUTPUT_INDEX(ORDER);
     INPUT0_TYPE val = data[input_idx];
-    #if HAS_FUSED_OPS
-        FUSED_OPS;
-        output[output_idx] = TO_OUTPUT_TYPE(FUSED_OPS_RESULT);
-    #else
-        output[output_idx] = TO_OUTPUT_TYPE(DECODE_INPUT0_COMPUTE_TYPE(val));
-    #endif
+#if HAS_FUSED_OPS
+    FUSED_OPS;
+    output[output_idx] = TO_OUTPUT_TYPE(FUSED_OPS_RESULT);
+#elif INPUT0_IS_BF16 != OUTPUT_IS_BF16
+    output[output_idx] = TO_OUTPUT_TYPE(DECODE_INPUT0_COMPUTE_TYPE(val));
+#else
+    output[output_idx] = val;
+#endif
 }
 
 #ifdef GET_UPDATES_INDEX
