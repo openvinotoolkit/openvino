@@ -122,7 +122,9 @@ Learn how to run LLMs and GenAI with [Samples](https://github.com/openvinotoolki
 
 ## Agent skills
 
-Coding-agent skills live under [`.claude/skills`](.claude/skills) (also linked as [`.agents/skills`](.agents/skills)). Thin marketplace manifests expose that tree to Claude Code and Codex without duplicating it: [`.claude-plugin/marketplace.json`](.claude-plugin/marketplace.json) and [`.agents/plugins/marketplace.json`](.agents/plugins/marketplace.json). See [`.github/copilot-instructions.md`](.github/copilot-instructions.md) for how agents should load them.
+Open an OpenVINO source checkout as your coding agent’s workspace. Contributor skills live in [`.claude/skills`](.claude/skills), also exposed through `.agents/skills`. They use source files and developer docs from that checkout; no marketplace installation is needed.
+
+For example, use [`ov-write-transformations`](.claude/skills/ov-write-transformations/SKILL.md) when adding or reviewing a graph transformation. See [the coding-agent guidance](.github/copilot-instructions.md) for how to select a skill for your task.
 
 ## OpenVINO Ecosystem
 
