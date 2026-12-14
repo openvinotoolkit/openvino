@@ -4,7 +4,6 @@
 
 #include "transformations/op_conversions/convert_fc_to_compressed.hpp"
 
-#include <algorithm>
 #include <memory>
 #include <tuple>
 
@@ -23,6 +22,7 @@
 #include "openvino/pass/pattern/op/or.hpp"
 #include "openvino/pass/pattern/op/pattern.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
+#include "openvino/util/container_util.hpp"
 #include "ov_ops/fully_connected.hpp"
 #include "ov_ops/fully_connected_compressed.hpp"
 #include "transformations/pattern_blocks/compressed_weights_block.hpp"
@@ -80,9 +80,7 @@ ConvertFullyConnectedToFullyConnectedCompressed::process_compressed_weights(
     auto convert_zp_const_to_u8 =
         [&convert_zp_types_to_u8](std::shared_ptr<ov::Node> node) -> std::shared_ptr<ov::Node> {
         auto constant = ov::as_type_ptr<v0::Constant>(node);
-        const auto& zp_type = constant->get_element_type();
-        if (std::find(convert_zp_types_to_u8.begin(), convert_zp_types_to_u8.end(), zp_type) ==
-            convert_zp_types_to_u8.end())
+        if (!ov::util::contains(convert_zp_types_to_u8, constant->get_element_type()))
             return std::dynamic_pointer_cast<ov::Node>(constant);
         // Folded here: the GPU plugin has no u3 -> u8 reorder at runtime.
         return ov::op::util::make_try_fold<v0::Convert>(node, ov::element::u8);
@@ -117,7 +115,7 @@ ConvertFullyConnectedToFullyConnectedCompressed::process_compressed_weights(
         // [N, 1] so that downstream consumers (e.g. DnnlPostOpsComposer in the CPU plugin)
         // which require rank-2/3 decompression params can prepack them. Inputs with a
         // single element are left as-is.
-        // All inputs reaching this lambda are Constants (optionally wrapped in a Convert),
+        // All inputs reaching this lambda are Constants,
         // so their shapes are always static.
         auto align_and_transpose = [&](const ov::Output<ov::Node>& in) -> std::shared_ptr<ov::Node> {
             const auto& in_shape = in.get_shape();
@@ -128,20 +126,9 @@ ConvertFullyConnectedToFullyConnectedCompressed::process_compressed_weights(
             std::shared_ptr<ov::Node> node = in.get_node_shared_ptr();
             if (in_rank == 1) {
                 // Promote rank-1 per-channel constant to rank-2 [N, 1] via Unsqueeze.
-                // Peel a wrapping Convert, if any,
-                // so make_try_fold can collapse Unsqueeze on the underlying Constant,
-                // then re-apply the Convert on the folded result.
-                auto wrapping_convert = ov::as_type_ptr<v0::Convert>(node);
-                auto inner = wrapping_convert ? wrapping_convert->get_input_node_shared_ptr(0) : node;
                 auto axis = v0::Constant::create(ov::element::i32, ov::Shape{}, {1});
-                auto unsqueezed = ov::op::util::make_try_fold<v0::Unsqueeze>(inner, axis);
+                auto unsqueezed = ov::op::util::make_try_fold<v0::Unsqueeze>(node, axis);
                 result_nodes.push_back(unsqueezed);
-                if (wrapping_convert) {
-                    auto rewrapped =
-                        std::make_shared<v0::Convert>(unsqueezed, wrapping_convert->get_destination_type());
-                    result_nodes.push_back(rewrapped);
-                    return rewrapped;
-                }
                 return unsqueezed;
             }
             std::shared_ptr<ov::Node> perm = transpose_const;
@@ -180,9 +167,7 @@ ConvertFullyConnectedToFullyConnectedCompressed::ConvertFullyConnectedToFullyCon
     const std::vector<ov::element::Type>& supported_activation_types,
     const std::vector<ov::element::Type>& supported_weights_types,
     SupportsPredicate supports_config,
-    bool convert_u4zp_to_u8) {
-    const ov::element::TypeVector convert_zp_types_to_u8 =
-        convert_u4zp_to_u8 ? ov::element::TypeVector{ov::element::u4} : ov::element::TypeVector{};
+    const ov::element::TypeVector& convert_zp_types_to_u8) {
     auto weights_block =
         std::make_shared<pattern::op::CompressedWeightsBlock>(supported_weights_types, std::set<size_t>{2});
     auto activation = pattern::any_input(pattern::type_matches_any(supported_activation_types));

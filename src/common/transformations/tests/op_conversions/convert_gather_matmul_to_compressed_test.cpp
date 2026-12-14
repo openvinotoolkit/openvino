@@ -45,6 +45,7 @@ public:
 };
 
 TEST_P(ConvertGatherMatmulToCompressedZP, ZeroPointType) {
+    comparator.enable(FunctionsComparator::CONST_VALUES);
     const auto& p = GetParam();
     const size_t E = 4, OC = 8, n_groups = 2, group_size = 32, IC = n_groups * group_size;
     const ov::Shape wei_shape = p.grouped ? ov::Shape{E, OC, n_groups, group_size} : ov::Shape{E, OC, IC};
