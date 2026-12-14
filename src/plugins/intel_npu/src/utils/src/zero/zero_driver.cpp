@@ -146,7 +146,7 @@ void ZeroDriver::initNpuDriver(const ze_api_version_t zeApiVersion) {
 ZeroDriver::ZeroDriver(const ZeroTargetVersions& targets)
     : _zero_api(ZeroApi::get_instance()),
       _log("NPUZeroDriver", Logger::global().level()) {
-    _log.debug("Initialize NPU Driver");
+    _log.debug("Initialize");
     initNpuDriver(targets.zeApiVersion);
 
     // Check L0 API version
@@ -368,8 +368,6 @@ ZeroDriver::ZeroDriver(const ZeroTargetVersions& targets)
                ZE_MAJOR_VERSION(external_memory_mapping_ext_version),
                ZE_MINOR_VERSION(external_memory_mapping_ext_version));
 
-    _external_memory_mapping_supported = external_memory_mapping_ext_version > 0;
-
     uint32_t command_queue_set_priority_ext_version = 0;
     std::tie(command_queue_set_priority_ext_version, std::ignore) =
         queryDriverExtensionVersion(ZE_COMMAND_QUEUE_SET_PRIORITY_EXT_NAME,
@@ -410,6 +408,16 @@ ZeroDriver::ZeroDriver(const ZeroTargetVersions& targets)
                ZE_MINOR_VERSION(command_queue_qos_ext_version));
 
     _log.debug("Initialize complete");
+}
+
+std::vector<ze_device_handle_t> ZeroDriver::getDeviceHandles() const {
+    uint32_t device_count = 0;
+    THROW_ON_FAIL_FOR_LEVELZERO("zeDeviceGet", zeDeviceGet(_driver_handle, &device_count, nullptr));
+
+    std::vector<ze_device_handle_t> device_handles(device_count);
+    THROW_ON_FAIL_FOR_LEVELZERO("zeDeviceGet", zeDeviceGet(_driver_handle, &device_count, device_handles.data()));
+
+    return device_handles;
 }
 
 void ZeroDriver::getExtensionFunctionAddress(const std::string& name, const uint32_t version, void** function_address) {
