@@ -394,6 +394,7 @@ struct tiling_request {
     size_t vd_max = 0;
     tiling_stage stage = tiling_stage::base;
     bool few_heads = false;     // PA MIXED: a 256-token chunk fills one wave (make_problem())
+    bool many_heads = false;    // PA MIXED: a 256-token chunk in Xe3p's 128-query workgroups exceeds one wave (make_problem())
     plain_prefill_shape shape;  // plain SDPA
 };
 
@@ -717,11 +718,47 @@ bool solve_xe3p_pa_prefill_tiling(gpu_arch arch, size_t d_max, size_t vd_max, sd
     return true;
 }
 
+// Xe3p PA MIXED at 512 GRF: the widest workgroup query tile whose 256-token chunk is more than one wave, as MIXED does not
+// split the keys across workgroups. d_max 64 / 128 with many_heads: 16-key x 64-query subgroup tiles, 8 x 2 subgroups
+// (128 x 128). d_max 256 / 512: 16 x 64, 16 x 1 (256 x 64), or 16 x 32, 16 x 1 (256 x 32) with few_heads. The rest keeps
+// Xe2's. Chosen by chunked-prefill sweeps on an Xe3p dGPU ("Tuning by arch" in the docs).
+bool solve_xe3p_pa_mixed_tiling(gpu_arch arch, size_t d_max, size_t vd_max, bool few_heads, bool many_heads, sdpa_ocl_config_t& config) {
+    if (vd_max != d_max) {
+        return false;
+    }
+    sdpa_ocl_config_t t;
+    t.subgroup_size = static_cast<int>(get_subgroup_size(arch));
+    t.kq_sg_tile_keys = 16;
+    if ((d_max == 64 || d_max == 128) && many_heads) {
+        t.kq_sg_tile_queries = 64;
+        t.kq_sg_per_wg_keys = 8;
+        t.kq_sg_per_wg_queries = 2;
+    } else if (d_max == 256 || d_max == 512) {
+        t.kq_sg_tile_queries = few_heads ? 32 : 64;
+        t.kq_sg_per_wg_keys = 16;
+        t.kq_sg_per_wg_queries = 1;
+    } else {
+        return false;
+    }
+    t.large_grf = true;  // the fallback when SDPA_OCL_512GRF=0
+    t.grf512 = true;
+    // The u4 page prefetches as on Xe2: V on every tiling, K where two query subgroups read each K page.
+    t.mixed_prefetch_v = true;
+    t.mixed_prefetch_k = t.kq_sg_per_wg_queries > 1;
+    if (!solve_sv_split(t, vd_max) || !tiling_fits_device(arch, d_max, t)) {
+        return false;
+    }
+    config = t;
+    return true;
+}
+
 // Xe3p's settings, per stage; the rest is Xe3's.
 bool solve_xe3p_tiling(gpu_arch arch, const tiling_request& r, sdpa_ocl_config_t& config) {
     switch (r.stage) {
     case tiling_stage::pa_prefill:
         return solve_xe3p_pa_prefill_tiling(arch, r.d_max, r.vd_max, config);
+    case tiling_stage::pa_mixed:
+        return solve_xe3p_pa_mixed_tiling(arch, r.d_max, r.vd_max, r.few_heads, r.many_heads, config);
     default:
         return false;
     }
@@ -1296,6 +1333,9 @@ sdpa_ocl_problem make_problem(const kernel_impl_params& params, bool is_prefill,
     // up to this many heads.
     const auto& info = params.get_device_info();
     const bool few_heads = is_pa && !is_prefill && qkv_heads_num(params, 0) * (256 / 32) * 16 <= static_cast<size_t>(info.execution_units_count) * 4;
+    // The same chunk in 128-query workgroups of 16 subgroups is more than one wave of 512 GRF threads (2 per EU) from this
+    // many heads on (solve_xe3p_pa_mixed_tiling()).
+    const bool many_heads = is_pa && !is_prefill && qkv_heads_num(params, 0) * (256 / 128) * 16 > static_cast<size_t>(info.execution_units_count) * 2;
     // Plain-SDPA prefill: a static stage's query / key counts steer the mirror-vs-table tiling policy.
     const bool plain_prefill = !is_pa && is_prefill;
 
@@ -1335,6 +1375,7 @@ sdpa_ocl_problem make_problem(const kernel_impl_params& params, bool is_prefill,
         r.stage = is_prefill ? tiling_stage::plain_prefill : tiling_stage::plain_decode;
     }
     r.few_heads = few_heads;
+    r.many_heads = many_heads;
     r.shape = plain_shape;
     p.tiling = choose_config(info.arch, r);
     return p;
@@ -2104,6 +2145,7 @@ bool sdpa_ocl_describe_tiling(gpu_arch arch, const SDPAOclTilingRequest& request
     r.vd_max = get_d_max(v);
     r.stage = request.stage;
     r.few_heads = request.few_heads;
+    r.many_heads = request.many_heads;
     r.shape.shape_agnostic = request.shape_agnostic;
     r.shape.q_len = request.q_len;
     r.shape.n_keys = request.n_keys;
