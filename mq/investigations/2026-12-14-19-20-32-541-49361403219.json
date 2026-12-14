@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-14-19-20-32-541-49361403219",
+  "timestamp": "2026-12-14T19:20:32Z",
+  "run_id": "49361403219",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49361403219",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "39980",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/39980",
+  "author": "osabnis",
+  "category": "Network",
+  "title": "Artifact upload fails with ECONNREFUSED from GitHub artifact service on self-hosted runners",
+  "signature": "Failed to CreateArtifact: Unable to make request: ECONNREFUSED|Network",
+  "signature_hash": "b6957c2b9e09de1c",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build / Build",
+      "conclusion": "failure",
+      "symptom": "Upload OpenVINO wheels step fails with Failed to CreateArtifact ECONNREFUSED after all 7 wheels were built and packaged"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Check status of all jobs step exits 1 because Build failed"
+    }
+  ],
+  "key_errors": [
+    "2026-12-14T19:11:19.4805523Z With the provided path, there will be 7 files uploaded",
+    "2026-12-14T19:11:19.5083709Z ##[error]Failed to CreateArtifact: Unable to make request: ECONNREFUSED",
+    "If you are using self-hosted runners, please make sure your runner has access to all GitHub endpoints: https://docs.github.com/en/actions/hosting-your-own-runners/managing-self-hosted-runners/about-self-hosted-runners#communication-between-self-hosted-runners-and-github",
+    "2026-12-14T19:11:40.0516483Z ##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "The wheel build and packaging succeeded: the job found all 7 manylinux_2_35 wheels (cp311 to cp315t) and the upload-artifact step matched them. The failure is in the artifact upload itself: the CreateArtifact call from the self-hosted AKS runner to the GitHub Actions artifact service was refused (ECONNREFUSED). This is a runner-to-GitHub connectivity or service availability problem, not a compile or code problem. The Overall_Status job fails only because Build failed. The PR changes (3 files under src/common/transformations) are not implicated.",
+  "reproduction_steps": "N/A",
+  "recommended_actions": [
+    "No code change is needed for PR 39980; the wheel build succeeded.",
+    "Re-run the failed jobs. At analysis time attempt 2 of run 49361403219 was already in progress.",
+    "If it recurs, check the GitHub Actions artifact service status and the AKS runner egress path (DNS, proxy, network policy) to the Actions results endpoints."
+  ],
+  "prevention_strategies": "Keep the generic rerun entry Unable to make request in errors_to_look_for.json (already present) so transient artifact-service failures are retried. Monitor runner egress to GitHub endpoints on the aks-linux runner pool.",
+  "historical_context": "Pattern b6957c2b9e09de1c had 5 prior occurrences (first seen 2026-09-29; most recent before this run 2026-12-12, runs 48986604922, 48607551751, 48396556748, 48396551002, 36576906053). Sibling ECONNREFUSED artifact patterns: 0c33a04c2cbe783c (FinalizeArtifact), 1808e665f1f70825 (ListArtifacts)."
+}
