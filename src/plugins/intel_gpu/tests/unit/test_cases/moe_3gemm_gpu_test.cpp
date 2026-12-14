@@ -1500,7 +1500,8 @@ INSTANTIATE_TEST_SUITE_P(smoke_batched_gemv_offload,
                                             ::testing::Values(Moe3GemmTestParams{2, false, 256, 256, 8, 2, 256, false, 4},
                                                               Moe3GemmTestParams{2, true, 256, 256, 8, 2, 256, false, 4},
                                                               Moe3GemmTestParams{8, false, 256, 256, 8, 2, 256, false, 4},
-                                                              Moe3GemmTestParams{2, true, 256, 256, 8, 2, 256, false, 4, false, 0, 2})));
+                                                              Moe3GemmTestParams{2, true, 256, 256, 8, 2, 256, false, 4, false, 0, 2},
+                                                              Moe3GemmTestParams{1, true, 256, 256, 8, 2, 256, false, 1})));
 
 class moe_3gemm_compressed_gpu_u4 : public ::testing::TestWithParam<cldnn::MoERouterFused::RoutingType> {};
 
@@ -1519,8 +1520,8 @@ protected:
 TEST_P(moe_3gemm_compressed_gpu_shared_random, moe_accuracy_test_shared_expert_random) {
     auto param = GetParam();
     auto& engine = get_test_engine();
-    if (param.enable_les && engine.type() != engine_types::ocl) {
-        GTEST_SKIP() << "LES offload tests require the OpenCL runtime";
+    if (param.lru_expert_num > 0 && engine.type() != engine_types::ocl) {
+        GTEST_SKIP() << "Shared expert offload tests require the OpenCL runtime";
     }
     if (!engine.get_device_info().supports_immad) {
         return;
@@ -1750,7 +1751,7 @@ TEST_P(moe_3gemm_compressed_gpu_shared_random, moe_accuracy_test_shared_expert_r
     auto net_config = get_test_default_config(engine);
     net_config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
     cldnn::topology offload_topology;
-    if (param.enable_les) {
+    if (param.lru_expert_num > 0) {
         for (const auto& entry : topology.get_primitives()) {
             offload_topology.add_primitive(entry.second->clone());
         }
@@ -1772,14 +1773,14 @@ TEST_P(moe_3gemm_compressed_gpu_shared_random, moe_accuracy_test_shared_expert_r
     for (size_t i = 0; i < ref_output.size(); ++i) {
         EXPECT_NEAR(static_cast<float>(output_ptr[i]), static_cast<float>(ref_output[i]), tolerance);
     }
-    if (param.enable_les) {
+    if (param.lru_expert_num > 0) {
         offload_weights_path =
             std::filesystem::temp_directory_path() / ("moe_shared_les_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".bin");
         std::ofstream file(offload_weights_path, std::ios::binary);
         ASSERT_TRUE(file.is_open());
         std::vector<size_t> offsets;
-        for (const auto& memory :
-             std::vector<memory::ptr>{w0_weight_mem, w1_weight_mem, w2_weight_mem, w0_scale_mem, w1_scale_mem, w2_scale_mem, w0_zp_mem, w1_zp_mem, w2_zp_mem}) {
+        const std::vector<memory::ptr> routed_weights{w0_weight_mem, w1_weight_mem, w2_weight_mem};
+        for (const auto& memory : routed_weights) {
             offsets.push_back(static_cast<size_t>(file.tellp()));
             std::vector<uint8_t> bytes(memory->size());
             memory->copy_to(get_test_stream(), bytes.data(), 0, 0, bytes.size(), true);
@@ -1814,18 +1815,16 @@ TEST_P(moe_3gemm_compressed_gpu_shared_random, moe_accuracy_test_shared_expert_r
         offloaded._otd.weight_bin_offsets = offsets;
         offloaded._otd.weights_path = offload_weights_path;
         cldnn::topology split_topology;
-        const std::vector<memory::ptr>
-            routed_weights{w0_weight_mem, w0_scale_mem, w0_zp_mem, w1_weight_mem, w1_scale_mem, w1_zp_mem, w2_weight_mem, w2_scale_mem, w2_zp_mem};
         std::set<primitive_id> partial_ids;
         for (size_t index = 0; index < routed_weights.size(); ++index) {
-            const auto id = offloaded.input[3 + index].pid;
+            const auto id = offloaded.input[3 + 3 * index].pid;
             auto full_layout = routed_weights[index]->get_layout();
             auto partial_layout = full_layout;
             auto partial_shape = full_layout.get_partial_shape();
             partial_shape[0] = param.lru_expert_num;
             partial_layout.set_partial_shape(partial_shape);
             auto backing = engine.allocate_memory(partial_layout, engine.get_preferred_memory_allocation_type(), false);
-            split_topology.add(data(id, engine.reinterpret_buffer(*backing, full_layout), true));
+            split_topology.add(data(id, engine.reinterpret_buffer(*backing, full_layout), true, partial_layout.bytes_count()));
             partial_ids.insert(id);
         }
         for (const auto& entry : offload_topology.get_primitives()) {
@@ -1836,12 +1835,21 @@ TEST_P(moe_3gemm_compressed_gpu_shared_random, moe_accuracy_test_shared_expert_r
         split_topology.add(offloaded);
         auto split_config = net_config.clone();
         split_config.set_property(
-            {ov::intel_gpu::moe_lookahead_prefetch(true), ov::intel_gpu::offload_ratio(50), ov::enable_profiling(param.profiling), ov::num_streams(1)});
+            {ov::intel_gpu::moe_lookahead_prefetch(param.enable_les), ov::intel_gpu::offload_ratio(50),
+             ov::enable_profiling(param.profiling), ov::num_streams(1)});
         if (param.hidden_size == 2048) {
             split_config.set_property(ov::intel_gpu::queue_type(QueueTypes::out_of_order), ov::intel_gpu::use_onednn(false));
         }
-        std::vector<ov::float16> expected_values(output_ptr.data(), output_ptr.data() + ref_output.size());
-        if (param.seq_len > 1) {
+        const auto* wave_env = std::getenv("MOE_SLOTS_SPLIT_WAVE");
+        const bool split_wave = wave_env == nullptr || std::strcmp(wave_env, "0") != 0;
+        const bool compare_resident = param.enable_les &&
+                                      (param.lru_expert_num >= param.num_experts || (param.seq_len == 1 && split_wave));
+        std::vector<ov::float16> expected_values;
+        if (compare_resident) {
+            expected_values.assign(output_ptr.data(), output_ptr.data() + ref_output.size());
+        }
+        if (param.enable_les && param.seq_len > 1 && !split_wave) {
+            expected_values.resize(ref_output.size());
             cldnn::topology control_topology;
             for (const auto& entry : split_topology.get_primitives()) {
                 control_topology.add_primitive(entry.second->clone());
@@ -1863,6 +1871,18 @@ TEST_P(moe_3gemm_compressed_gpu_shared_random, moe_accuracy_test_shared_expert_r
         for (size_t iteration = 0; iteration < 3; ++iteration) {
             auto result = split.execute().begin()->second.get_memory();
             cldnn::mem_lock<ov::float16, mem_lock_type::read> values(result, split.get_stream());
+            if (!param.enable_les) {
+                const auto inst = split.get_primitive(offloaded.id);
+                const auto kernels = inst->get_impl()->get_kernels_dump_info(*inst->get_impl_params()).get_entries();
+                EXPECT_EQ(kernels.find("mlp_gate_up") != std::string::npos, split_wave) << kernels;
+                EXPECT_EQ(kernels.find("mlp_down") != std::string::npos, split_wave) << kernels;
+            }
+            if (expected_values.empty()) {
+                for (size_t index = 0; index < ref_output.size(); ++index) {
+                    ASSERT_NEAR(static_cast<float>(values[index]), static_cast<float>(ref_output[index]), tolerance);
+                }
+                expected_values.assign(values.data(), values.data() + ref_output.size());
+            }
             for (size_t index = 0; index < ref_output.size(); ++index) {
                 ASSERT_EQ(std::memcmp(&values[index], &expected_values[index], sizeof(ov::float16)), 0)
                     << "Shared split mismatch " << index << ", iteration " << iteration;
@@ -1871,19 +1891,32 @@ TEST_P(moe_3gemm_compressed_gpu_shared_random, moe_accuracy_test_shared_expert_r
     }
 }
 
+INSTANTIATE_TEST_SUITE_P(smoke_batched_gemv_offload_shared,
+                         moe_3gemm_compressed_gpu_shared_random,
+                         ::testing::Values(Moe3GemmTestParams{1, true, 128, 128, 4, 2, 128, false, 1},
+                                           Moe3GemmTestParams{4, true, 128, 128, 4, 2, 128, false, 1}));
+
 INSTANTIATE_TEST_SUITE_P(smoke_les_p3_shared, moe_3gemm_compressed_gpu_shared_random, ::testing::ValuesIn([] {
                              std::vector<Moe3GemmTestParams> parameters;
                              for (bool u4 : {false, true}) {
                                  for (size_t tokens : {1U, 4U}) {
                                      for (size_t capacity : {1U, 4U}) {
                                          for (bool profiling : {false, true}) {
-                                             parameters.push_back({tokens, u4, 128, 128, 4, 2, 128, false, true, profiling, false, capacity});
+                                             Moe3GemmTestParams params{tokens, u4, 128, 128, 4, 2, 128};
+                                             params.enable_les = true;
+                                             params.profiling = profiling;
+                                             params.lru_expert_num = capacity;
+                                             parameters.push_back(params);
                                          }
                                      }
                                  }
                              }
                              for (bool profiling : {false, true}) {
-                                 parameters.push_back({1, true, 2048, 512, 16, 8, 128, false, true, profiling, false, 8});
+                                 Moe3GemmTestParams params{1, true, 2048, 512, 16, 8, 128};
+                                 params.enable_les = true;
+                                 params.profiling = profiling;
+                                 params.lru_expert_num = params.top_k;
+                                 parameters.push_back(params);
                              }
                              return parameters;
                          }()));

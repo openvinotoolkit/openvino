@@ -2035,13 +2035,15 @@ public:
 
         const size_t subgroup_size = get_gemv_subgroup_size(*instance.get_impl_params());
 
+        static const bool split_wave = [] {
+            const auto* value = std::getenv("MOE_SLOTS_SPLIT_WAVE");
+            return value == nullptr || std::string_view(value) != "0";
+        }();
         auto batch_mem_ptr = scratch.topk_id;
 #    ifdef OV_GPU_WITH_OCL_RT
         const bool demand_les = _les_owner != nullptr && predict && _weight_provider->is_offloaded() && _weight_provider->resident_capacity() > 0;
-        const auto* multi_token_waves_env = std::getenv("MOE_LES_MULTITOKEN_WAVES");
-        const std::string_view multi_token_waves = multi_token_waves_env ? multi_token_waves_env : "1";
-        const bool split_les = demand_les && (token_num == 1 || multi_token_waves == "1");
-        if (split_les) {
+        bool use_les_masked_gemv = demand_les;
+        if (use_les_masked_gemv) {
             OPENVINO_ASSERT(mlp_gate_up_masked->kernel != nullptr,
                             "Split LES execution is missing the masked gate/up kernel. The cached model may have been compiled with ",
                             "GPU_MOE_LOOKAHEAD_PREFETCH=false.");
@@ -2055,7 +2057,7 @@ public:
         if (predict && predict_before_readback) {
             enqueue_lookahead_prediction(events, instance, token_num);
         }
-        if (split_les || compare) {
+        if (use_les_masked_gemv || compare) {
             experts.resize(token_num * static_cast<size_t>(max_topk));
             stream.wait_for_events(events);
             scratch.topk_id->copy_to(stream, experts.data(), 0, 0, experts.size() * sizeof(uint32_t), true);
@@ -2063,7 +2065,7 @@ public:
         if (predict && !predict_before_readback) {
             enqueue_lookahead_prediction(events, instance, token_num);
         }
-        if (split_les || compare) {
+        if (use_les_masked_gemv || compare) {
             if (compare) {
                 _lookahead->record_recall(instance.id(), experts);
             }
@@ -2079,11 +2081,16 @@ public:
                                 scratch.topk_id->get_layout().to_short_string());
             }
         }
-        if (split_les && _has_shared_expert && token_num > 1 &&
-            std::unordered_set<uint32_t>(experts.begin(), experts.end()).size() > _weight_provider->resident_capacity()) {
-            return exec_split_onednn_waves(events, stream, instance, scratch, experts, token_num);
+        if (use_les_masked_gemv && (!split_wave || (_has_shared_expert && token_num > 1))) {
+            const std::unordered_set<uint32_t> distinct_experts(experts.begin(), experts.end());
+            if (distinct_experts.size() > _weight_provider->resident_capacity()) {
+                if (split_wave) {
+                    return exec_split_onednn_waves(events, stream, instance, scratch, experts, token_num);
+                }
+                use_les_masked_gemv = false;
+            }
         }
-        if (!split_les) {
+        if (!use_les_masked_gemv) {
             if (demand_les) {
                 _lookahead->demand_partitioned(instance.id());
                 static const bool time_drain = std::getenv("MOE_LES_TIME_VERIFIER_DRAIN") != nullptr;
@@ -2099,7 +2106,7 @@ public:
                 }
             }
 #    else
-        const bool split_les = false;
+        const bool use_les_masked_gemv = false;
         {
 #    endif
             batch_mem_ptr = get_batched_gemv_expert_ids(stream, instance, scratch, token_num);
@@ -2111,7 +2118,7 @@ public:
                 _lookahead->prefetch(&instance);
             }
 #    endif
-            if (!batch_mem_ptr && (instance.get_network().is_moe_prefill() || predict || token_num == 1 || _has_shared_expert || !mlp_gate_up_masked->kernel ||
+            if (!batch_mem_ptr && (!split_wave || instance.get_network().is_moe_prefill() || predict || !mlp_gate_up_masked->kernel ||
                                    _weight_provider->resident_capacity() == 0)) {
                 return exec_batched_gemv_fallback(events, stream, instance, scratch, token_num);
             }
@@ -2164,6 +2171,18 @@ public:
                                << std::endl;
 
         {
+            const size_t routed_per_token = static_cast<size_t>(max_topk);
+            const size_t mask_size = token_num * compute_experts;
+            const auto activate_routed = [&](std::vector<int32_t>& mask, size_t pair) {
+                mask[pair / routed_per_token * compute_experts + pair % routed_per_token] = 1;
+            };
+            const auto activate_shared = [&](std::vector<int32_t>& mask, bool first_wave) {
+                if (_has_shared_expert && first_wave) {
+                    for (size_t token = 0; token < token_num; ++token) {
+                        mask[token * compute_experts + routed_per_token] = 1;
+                    }
+                }
+            };
             std::vector<std::pair<const char*, event::ptr>> trace_events;
             bool pass_a = false;
             auto enqueue_pairs = [&](const std::vector<event::ptr>& dependencies, const memory::ptr& indices, const memory::ptr& mask) {
@@ -2184,8 +2203,8 @@ public:
                                                {scratch.up},
                                                {token_num * compute_experts, subgroup_size, static_cast<size_t>(_intermediate_size / N_BLOCK)},
                                                {1, subgroup_size, SUBGROUP_NUM},
-                                               split_les);
-                if (split_les && moe_otd::les_trace_enabled()) {
+                                               use_les_masked_gemv);
+                if (use_les_masked_gemv && moe_otd::les_trace_enabled()) {
                     trace_events.emplace_back(pass_a ? "pass_a_gate" : "pass_b_gate", ret_event);
                 }
 
@@ -2208,15 +2227,15 @@ public:
                                           {scratch.y},
                                           {token_num * compute_experts, subgroup_size, static_cast<size_t>(_hidden_size / N_BLOCK)},
                                           {1, subgroup_size, SUBGROUP_NUM},
-                                          split_les);
-                if (split_les && moe_otd::les_trace_enabled()) {
+                                          use_les_masked_gemv);
+                if (use_les_masked_gemv && moe_otd::les_trace_enabled()) {
                     trace_events.emplace_back(pass_a ? "pass_a_down" : "pass_b_down", ret_event);
                 }
                 return ret_event;
             };
 
             event::ptr ret_event;
-            if (!batch_mem_ptr && !split_les) {
+            if (!batch_mem_ptr && !use_les_masked_gemv) {
                 const size_t pair_count = token_num * static_cast<size_t>(max_topk);
                 std::vector<uint32_t> routed(pair_count);
                 scratch.topk_id->copy_to(stream, routed.data(), 0, 0, routed.size() * sizeof(uint32_t), true);
@@ -2225,7 +2244,7 @@ public:
                     return cur_net.get_engine().allocate_memory(layout, allocation_type::usm_host, false);
                 };
                 auto indices = make_metadata(pair_count);
-                auto mask = make_metadata(pair_count);
+                auto mask = make_metadata(mask_size);
                 for (const auto& [first, last] : moe::plan_expert_waves(routed, _weight_provider->resident_capacity())) {
                     if (ret_event) {
                         stream.flush();
@@ -2234,11 +2253,12 @@ public:
                     const std::vector<uint32_t> wave(routed.begin() + first, routed.begin() + last);
                     const auto lease = _weight_provider->try_acquire_simultaneous(wave, get_routed_inputs(instance), get_slot_views(instance), stream);
                     OPENVINO_ASSERT(lease && lease->size() == wave.size(), "Cannot acquire batched GEMV wave slots");
-                    std::vector<int32_t> slots(pair_count, 0), active(pair_count, 0);
+                    std::vector<int32_t> slots(pair_count, 0), active(mask_size, 0);
                     for (size_t pair = first; pair < last; ++pair) {
                         slots[pair] = static_cast<int32_t>((*lease)[pair - first]);
-                        active[pair] = 1;
+                        activate_routed(active, pair);
                     }
+                    activate_shared(active, first == 0);
                     indices->copy_from(stream, slots.data(), 0, 0, slots.size() * sizeof(int32_t), true);
                     mask->copy_from(stream, active.data(), 0, 0, active.size() * sizeof(int32_t), true);
                     ret_event = enqueue_pairs(ret_event ? std::vector<event::ptr>{ret_event} : events, indices, mask);
@@ -2248,16 +2268,22 @@ public:
                 return exec_batched_gemv_reduce(ret_event, instance, scratch, token_num);
             }
 #    ifdef OV_GPU_WITH_OCL_RT
-            if (!split_les) {
+            if (!use_les_masked_gemv) {
                 ret_event = enqueue_pairs(events, batch_mem_ptr, nullptr);
             } else {
+                static const bool split_pass = [] {
+                    const auto* value = std::getenv("MOE_SPLIT_PASS");
+                    return value == nullptr || std::string_view(value) != "0";
+                }();
                 const size_t pair_count = token_num * static_cast<size_t>(max_topk);
                 auto provider = std::dynamic_pointer_cast<moe::OffloadExpertWeightProvider>(_weight_provider);
                 OPENVINO_ASSERT(provider, "Lookahead requires an offload provider");
                 auto& prefetcher = _lookahead->prefetcher();
                 prefetcher.rethrow_if_failed();
                 std::vector<std::pair<size_t, size_t>> waves;
-                if (token_num == 1) {
+                if (!split_wave) {
+                    waves.emplace_back(0, pair_count);
+                } else if (token_num == 1) {
                     const size_t wave_capacity = std::min<size_t>(provider->resident_capacity(), max_topk);
                     for (size_t first = 0; first < pair_count; first += wave_capacity) {
                         waves.emplace_back(first, std::min(pair_count, first + wave_capacity));
@@ -2325,26 +2351,19 @@ public:
                             OPENVINO_ASSERT(slot <= static_cast<size_t>(std::numeric_limits<int32_t>::max()), "MoE slot ID exceeds int32_t range");
                             return static_cast<int32_t>(slot);
                         });
-                        std::vector<int32_t> ready_mask(token_num * compute_experts, 0);
-                        std::vector<int32_t> pending_mask(token_num * compute_experts, 0);
-                        auto mask_index = [&](size_t pair) {
-                            pair += first_pair;
-                            return pair / max_topk * compute_experts + pair % max_topk;
-                        };
+                        std::vector<int32_t> ready_mask(mask_size, 0);
+                        std::vector<int32_t> pending_mask(mask_size, 0);
+                        auto& ready_target = split_pass ? ready_mask : pending_mask;
                         for (auto pair : partition->ready_pairs) {
-                            ready_mask[mask_index(pair)] = 1;
+                            activate_routed(ready_target, first_pair + pair);
                         }
                         for (auto pair : partition->inflight_pairs) {
-                            pending_mask[mask_index(pair)] = 1;
+                            activate_routed(pending_mask, first_pair + pair);
                         }
                         for (auto pair : partition->missing_pairs) {
-                            pending_mask[mask_index(pair)] = 1;
+                            activate_routed(pending_mask, first_pair + pair);
                         }
-                        if (_has_shared_expert && wave == 0) {
-                            for (size_t token = 0; token < token_num; ++token) {
-                                ready_mask[token * compute_experts + max_topk] = 1;
-                            }
-                        }
+                        activate_shared(ready_target, wave == 0);
                         auto upload = [&](const std::vector<int32_t>& values, size_t index) {
                             auto& memory = metadata_bank.buffers[wave * 3 + index];
                             if (!memory || memory->size() != values.size() * sizeof(int32_t)) {
@@ -2356,13 +2375,16 @@ public:
                             return memory;
                         };
                         auto indices = upload(slots, 0);
-                        auto ready_memory = upload(ready_mask, 1);
+                        auto ready_memory = split_pass ? upload(ready_mask, 1) : nullptr;
                         auto pending_memory = upload(pending_mask, 2);
                         auto dependencies = wave == 0 ? events : std::vector<event::ptr>{ret_event};
-                        if (!partition->ready_pairs.empty() || (_has_shared_expert && wave == 0)) {
+                        const bool has_ready_work = !partition->ready_pairs.empty() || (_has_shared_expert && wave == 0);
+                        if (has_ready_work) {
                             for (const auto& ready : partition->ready_events) {
                                 ready->wait();
                             }
+                        }
+                        if (split_pass && has_ready_work) {
                             pass_a = true;
                             { ret_event = enqueue_pairs(dependencies, indices, ready_memory); }
                             dependencies = {ret_event};
@@ -2372,7 +2394,7 @@ public:
                         if (demand_event) {
                             copy_events.push_back(demand_event);
                         }
-                        if (!partition->inflight_pairs.empty() || !partition->missing_pairs.empty()) {
+                        if (!split_pass || !partition->inflight_pairs.empty() || !partition->missing_pairs.empty()) {
                             for (const auto& copy : copy_events) {
                                 copy->wait();
                             }

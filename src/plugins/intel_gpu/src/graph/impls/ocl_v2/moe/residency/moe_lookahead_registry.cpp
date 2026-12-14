@@ -535,6 +535,13 @@ bool LookaheadContext::has_no_speculative_slots(const cldnn::primitive_id& id) c
 }
 
 void LookaheadContext::prefetch(const cldnn::primitive_inst* current_moe) {
+    static const bool prefetch_experts = [] {
+        const auto* value = std::getenv("MOE_LES_PREFETCH_EXPERTS");
+        return value == nullptr || std::string_view(value) != "0";
+    }();
+    if (!prefetch_experts) {
+        return;
+    }
     const auto* next_layer = get_next_layer(current_moe);
     if (!next_layer) {
         return;
