@@ -3,6 +3,7 @@
 //
 
 #include <algorithm>
+#include <cmath>
 
 #include "common_test_utils/common_utils.hpp"
 #include "common_test_utils/ov_tensor_utils.hpp"
@@ -94,6 +95,35 @@ TEST_P(GatedResidualManifoldTest, CompareWithTemplate) {
 
     for (size_t i = 0; i < model->get_output_size(); ++i) {
         ov::test::utils::compare(ref_outputs[i], request.get_output_tensor(i), 1e-4, 1e-4);
+    }
+}
+
+TEST(GatedResidualManifoldGain, HalfProductExceedsHalfRange) {
+    using namespace ov;
+    using Constant = op::v0::Constant;
+    GatedResidual::Config config{GatedResidual::Mode::READ, 4, 64, 0, 1e-6F, true};
+    config.kind = GatedResidual::Kind::MANIFOLD;
+    auto residual = std::make_shared<op::v0::Parameter>(element::f32, Shape{1, 1, 256});
+    // Each weight and gain is exactly representable in FP16, but their product is 65536.
+    OutputVector args{residual,
+                      Constant::create(element::f16, {256}, {256.f}),
+                      Constant::create(element::f16, {24, 256}, {256.f}),
+                      Constant::create(element::f32, {3}, {1e-7f}),
+                      Constant::create(element::f32, {24}, {0.f})};
+    auto read = std::make_shared<GatedResidual>(args, config);
+    auto model = std::make_shared<Model>(read->outputs(), ParameterVector{residual});
+    Tensor input(element::f32, {1, 1, 256});
+    std::fill_n(input.data<float>(), input.get_size(), 1.f);
+    const auto reference = test::utils::infer_on_template(model, {input});
+    Core core;
+    auto request = core.compile_model(model, "GPU", hint::inference_precision(element::f32)).create_infer_request();
+    request.set_input_tensor(input);
+    request.infer();
+    for (size_t i = 0; i < reference.size(); ++i) {
+        auto actual = request.get_output_tensor(i);
+        for (size_t j = 0; j < actual.get_size(); ++j)
+            ASSERT_TRUE(std::isfinite(actual.data<float>()[j]));
+        test::utils::compare(reference[i], actual, 1e-4, 1e-4);
     }
 }
 
