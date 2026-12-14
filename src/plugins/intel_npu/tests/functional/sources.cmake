@@ -71,7 +71,6 @@ set(OV_NPU_FUNCTIONAL_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/behavior/remote_tensor_tests/dma_buf_remote_run.cpp
     ${CMAKE_CURRENT_LIST_DIR}/behavior/remote_tensor_tests/dx12_remote_run.cpp
     ${CMAKE_CURRENT_LIST_DIR}/behavior/remote_tensor_tests/remote_run.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/behavior/replace_sw_layers.cpp
     ${CMAKE_CURRENT_LIST_DIR}/behavior/roi_tensors_tests/roi_tensors_tests.cpp
     ${CMAKE_CURRENT_LIST_DIR}/behavior/vm/level_zero_allocator.cpp
     ${CMAKE_CURRENT_LIST_DIR}/behavior/vm/vm_runtime.cpp
@@ -88,8 +87,6 @@ set(OV_NPU_FUNCTIONAL_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/common/tensor_view.hpp
     ${CMAKE_CURRENT_LIST_DIR}/common/utils.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common/utils.hpp
-    ${CMAKE_CURRENT_LIST_DIR}/common/zero_init_mock.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/common/zero_init_mock.hpp
     ${CMAKE_CURRENT_LIST_DIR}/core_config.cpp
     ${CMAKE_CURRENT_LIST_DIR}/internal/backend/zero_device_tests.cpp
     ${CMAKE_CURRENT_LIST_DIR}/internal/backend/zero_infer_request_tests.cpp
