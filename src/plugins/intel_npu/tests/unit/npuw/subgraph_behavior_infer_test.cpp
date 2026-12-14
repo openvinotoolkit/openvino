@@ -36,10 +36,12 @@
 #include "moe/moe_subgraph.hpp"
 #include "npuw_transformations/optimize_value_tensors.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
+#include "openvino/pass/manager.hpp"
 #include "openvino/pass/stateful_to_stateless.hpp"
 #include "openvino/runtime/make_tensor.hpp"
 #include "partitioning/patterns/sdpa.hpp"
 #include "pyramid_attention.hpp"
+#include "transformations/op_conversions/scaled_dot_product_attention_decomposition.hpp"
 #include "unfold_sync_infer_request.hpp"
 #include "unit_test_utils/mocks/openvino/runtime/mock_icore.hpp"
 
@@ -305,7 +307,24 @@ public:
         : ov::ICompiledModel(model, plugin, nullptr, nullptr),
           m_model(model),
           m_own_ports_only(own_ports_only),
-          m_evaluation(std::move(evaluation)) {}
+          m_evaluation(std::move(evaluation)) {
+        if (m_evaluation) {
+            m_evaluation_model = make_evaluable(m_model);
+        }
+    }
+
+    // ScaledDotProductAttention has no evaluate(); evaluate a decomposed copy instead.
+    static std::shared_ptr<ov::Model> make_evaluable(const std::shared_ptr<const ov::Model>& model) {
+        auto evaluable = model->clone();
+        ov::pass::Manager manager;
+        manager.register_pass<ov::pass::ScaledDotProductAttentionDecomposition>();
+        manager.run_passes(evaluable);
+        return evaluable;
+    }
+
+    const std::shared_ptr<ov::Model>& evaluation_model() const {
+        return m_evaluation_model;
+    }
 
     bool own_ports_only() const {
         return m_own_ports_only;
@@ -336,6 +355,7 @@ public:
 
 private:
     std::shared_ptr<ov::Model> m_model;
+    std::shared_ptr<ov::Model> m_evaluation_model;
     bool m_own_ports_only = false;
     std::shared_ptr<EvaluationLog> m_evaluation;
 };
@@ -390,12 +410,32 @@ FakeSubInferRequest::FakeSubInferRequest(std::shared_ptr<const FakeSubCompiledMo
 void FakeSubInferRequest::infer() {
     const auto compiled = std::static_pointer_cast<const FakeSubCompiledModel>(get_compiled_model());
     if (const auto& log = compiled->evaluation_log()) {
+        // Bound tensors can be strided views (e.g. a shortened past KV), which evaluate() would
+        // read as dense: run on dense copies and write strided outputs back.
+        const auto dense = [](const ov::SoPtr<ov::ITensor>& tensor) {
+            if (tensor->is_continuous()) {
+                return tensor;
+            }
+            auto copy = ov::get_tensor_impl(ov::Tensor(tensor->get_element_type(), tensor->get_shape()));
+            tensor->copy_to(copy._ptr);
+            return copy;
+        };
         ov::TensorVector inputs, outputs;
+        std::vector<std::pair<ov::SoPtr<ov::ITensor>, ov::SoPtr<ov::ITensor>>> strided_outputs;
         for (const auto& port : compiled->inputs())
-            inputs.push_back(ov::make_tensor(ov::ISyncInferRequest::get_tensor(port)));
-        for (const auto& port : compiled->outputs())
-            outputs.push_back(ov::make_tensor(ov::ISyncInferRequest::get_tensor(port)));
-        OPENVINO_ASSERT(compiled->get_runtime_model()->evaluate(outputs, inputs), "Test model evaluation failed");
+            inputs.push_back(ov::make_tensor(dense(ov::ISyncInferRequest::get_tensor(port))));
+        for (const auto& port : compiled->outputs()) {
+            const auto bound = ov::ISyncInferRequest::get_tensor(port);
+            const auto target = dense(bound);
+            if (target._ptr != bound._ptr) {
+                strided_outputs.emplace_back(target, bound);
+            }
+            outputs.push_back(ov::make_tensor(target));
+        }
+        OPENVINO_ASSERT(compiled->evaluation_model()->evaluate(outputs, inputs), "Test model evaluation failed");
+        for (const auto& [target, bound] : strided_outputs) {
+            target->copy_to(bound._ptr);
+        }
         std::lock_guard<std::mutex> lock(log->mutex);
         log->executions[compiled.get()].push_back(this);
         return;
@@ -1106,6 +1146,158 @@ TEST_F(SubgraphBehaviorInferTest, PyramidSelectionFollowsHistorySizeStateSetThro
     EXPECT_TRUE(executed(smallest));
     EXPECT_FALSE(executed(largest));
 }
+
+// Sliding-window and full-attention layers with identical KV shapes fold into one attention
+// function that is called with a different mask per layer. With a history shorter than the past
+// KV capacity, the attention behavior builds the shortened mask once and reuses it for the next
+// calls; the reuse must stop as soon as a call brings another source mask. The folded execution
+// is compared against an evaluation of the whole model.
+class FoldedMixedMaskAttentionTest : public SubgraphBehaviorInferTest,
+                                     public ::testing::WithParamInterface<std::string> {};
+
+TEST_P(FoldedMixedMaskAttentionTest, LayersWithDifferentMasksMatchUnfoldedReference) {
+    const auto& attn_mode = GetParam();
+    constexpr std::size_t kNumLayers = 4;      // sliding, full, sliding, full
+    constexpr std::size_t kSlidingWindow = 2;  // narrower than the present chunk: sliding rows see no past
+    constexpr std::size_t kSeq = 4;
+    constexpr std::size_t kPast = 8;
+    constexpr std::size_t kHistory = 4;  // < kPast, so the mask is shortened and cached
+
+    auto model = ov::test::npuw::build_dynamic_attention_llm_model(kNumLayers, kSlidingWindow, 1);
+    if (attn_mode == "PYRAMID") {
+        // Same transformations as the chunked LLM prefill pipeline (see PyramidBehaviorBindsOnlyActiveVariantPorts)
+        ov::npuw::util::OptimizeValueTensors(true).run_on_model(model);
+        ov::npuw::RedirectNewKvToOutput().run_on_model(model);
+    }
+    const auto reference = FakeSubCompiledModel::make_evaluable(model);
+
+    auto evaluation = std::make_shared<EvaluationLog>();
+    auto plugin = std::make_shared<TestPlugin>();
+    auto core = make_core(plugin, /*own_ports_only=*/true, evaluation);
+    plugin->set_core(core);
+
+    auto props = base_props();
+    props["NPUW_ATTN"] = attn_mode;
+    props["NPUW_FALLBACK_EXEC"] = std::string("NO");
+    props["NPUW_ONLINE_KEEP_BLOCKS"] = std::to_string(kNumLayers);
+    auto compiled = std::make_shared<ov::npuw::CompiledModel>(model, plugin, props);
+
+    // All the attention layers must be calls to the same function, otherwise nothing is shared.
+    std::map<std::size_t, std::size_t> attn_calls;
+    for (std::size_t idx = 0; idx < compiled->m_compiled_submodels.size(); ++idx) {
+        const auto& desc = compiled->m_compiled_submodels[idx];
+        const auto real_idx = desc.replaced_by.value_or(idx);
+        const auto& context = compiled->m_compiled_submodels[real_idx].pipeline.context;
+        const bool is_attn = attn_mode == "PYRAMID" ? ov::npuw::attn::get_compiled_pyramid(context) != nullptr
+                                                    : ov::npuw::attn::get_compiled_dynamic(context) != nullptr;
+        if (desc.replaced_by && is_attn) {
+            ++attn_calls[real_idx];
+        }
+    }
+    ASSERT_EQ(attn_calls.size(), 1u) << "Expected a single folded attention function";
+    ASSERT_EQ(attn_calls.begin()->second, kNumLayers);
+
+    // The past is left-aligned: [0, kHistory) holds the history, [kHistory, kPast) is unused.
+    std::map<std::string, ov::Tensor> inputs;
+    for (const auto& param : reference->get_parameters()) {
+        const auto& name = param->get_output_tensor(0).get_any_name();
+        ov::Tensor tensor(param->get_element_type(), param->get_shape());
+        if (name.find("input_ids") != std::string::npos) {
+            for (std::size_t i = 0; i < tensor.get_size(); ++i) {
+                tensor.data<int64_t>()[i] = static_cast<int64_t>((7 * i + 3) % 256);
+            }
+        } else if (name.find("attention_mask") != std::string::npos) {
+            ASSERT_EQ(tensor.get_size(), kPast + kSeq);
+            for (std::size_t i = 0; i < tensor.get_size(); ++i) {
+                tensor.data<int64_t>()[i] = (i < kHistory || i >= kPast) ? 1 : 0;
+            }
+        } else if (name.find("position_ids") != std::string::npos) {
+            std::iota(tensor.data<int64_t>(), tensor.data<int64_t>() + tensor.get_size(), int64_t{kHistory});
+        } else if (tensor.get_element_type() == ov::element::f32) {
+            for (std::size_t i = 0; i < tensor.get_size(); ++i) {
+                tensor.data<float>()[i] = static_cast<float>(static_cast<int>((13 * i + 5) % 17) - 8) / 8.0f;
+            }
+        } else {
+            std::memset(tensor.data(), 0, tensor.get_byte_size());
+        }
+        inputs.emplace(name, tensor);
+    }
+
+    ov::TensorVector reference_inputs;
+    for (const auto& param : reference->get_parameters()) {
+        reference_inputs.push_back(inputs.at(param->get_output_tensor(0).get_any_name()));
+    }
+    ov::TensorVector reference_outputs;
+    for (const auto& output : reference->outputs()) {
+        reference_outputs.emplace_back(output.get_element_type(), output.get_shape());
+    }
+    ASSERT_TRUE(reference->evaluate(reference_outputs, reference_inputs));
+
+    auto request = compiled->create_infer_request();
+    ASSERT_NE(request, nullptr);
+    for (const auto& input : compiled->inputs()) {
+        request->set_tensor(input, ov::get_tensor_impl(inputs.at(input.get_any_name())));
+    }
+    for (const auto& state : request->query_state()) {
+        if (state->get_name() == ov::npuw::HistorySizeState::name) {
+            ov::Tensor history(ov::element::i64, ov::Shape{1});
+            history.data<int64_t>()[0] = static_cast<int64_t>(kHistory);
+            state->set_state(ov::get_tensor_impl(history));
+        }
+    }
+    ASSERT_NO_THROW(request->infer());
+
+    for (std::size_t i = 0; i < reference->outputs().size(); ++i) {
+        const auto& name = reference->output(i).get_any_name();
+        const auto port = std::find_if(compiled->outputs().begin(), compiled->outputs().end(), [&](const auto& out) {
+            return out.get_names().count(name) != 0;
+        });
+        ASSERT_NE(port, compiled->outputs().end()) << name;
+        const auto actual = request->get_tensor(*port);
+        auto expected = reference_outputs[i];
+        if (expected.get_element_type() != ov::element::f32) {
+            continue;
+        }
+        if (attn_mode == "DYNAMIC" && name.find("present") != std::string::npos) {
+            // Dynamic attention returns the KV of the active context only: [history | present]
+            ASSERT_EQ(expected.get_shape().size(), 4u) << name;
+            auto shape = expected.get_shape();
+            ASSERT_EQ(shape[2], kPast + kSeq) << name;
+            shape[2] = kHistory + kSeq;
+            ov::Tensor active(ov::element::f32, shape);
+            const std::size_t row = shape[3];
+            for (std::size_t h = 0; h < shape[1]; ++h) {
+                for (std::size_t t = 0; t < shape[2]; ++t) {
+                    const std::size_t src_t = t < kHistory ? t : kPast + (t - kHistory);
+                    std::memcpy(active.data<float>() + (h * shape[2] + t) * row,
+                                expected.data<float>() + (h * (kPast + kSeq) + src_t) * row,
+                                row * sizeof(float));
+                }
+            }
+            expected = active;
+        }
+        ASSERT_EQ(actual->get_shape(), expected.get_shape()) << name;
+        ov::Tensor actual_dense(ov::element::f32, actual->get_shape());
+        actual->copy_to(ov::get_tensor_impl(actual_dense)._ptr);
+        const auto* actual_data = actual_dense.data<float>();
+        const auto* expected_data = expected.data<float>();
+        std::size_t mismatches = 0;
+        for (std::size_t j = 0; j < expected.get_size(); ++j) {
+            if (std::abs(actual_data[j] - expected_data[j]) > 1e-4f * std::max(1.0f, std::abs(expected_data[j]))) {
+                ++mismatches;
+            }
+        }
+        EXPECT_EQ(mismatches, 0u) << name << ": " << mismatches << " of " << expected.get_size()
+                                  << " values differ from the unfolded reference";
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(DynamicAndPyramid,
+                         FoldedMixedMaskAttentionTest,
+                         ::testing::Values(std::string("DYNAMIC"), std::string("PYRAMID")),
+                         [](const ::testing::TestParamInfo<std::string>& info) {
+                             return info.param;
+                         });
 
 TEST_F(SubgraphBehaviorInferTest, HostGatherRejectsSrcIdxUnderflowingParamBase) {
     auto plugin = std::make_shared<TestPlugin>();
