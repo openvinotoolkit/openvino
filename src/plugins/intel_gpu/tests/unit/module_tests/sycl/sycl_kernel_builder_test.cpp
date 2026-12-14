@@ -507,9 +507,9 @@ INSTANTIATE_TEST_SUITE_P(sycl_kernel_builder,
                          [](const ::testing::TestParamInfo<bool>& info) { return info.param ? "cached_binary" : "source"; });
 
 // The NVIDIA backend places the __local arguments of a launch one after another in the dynamic shared memory, each at
-// its alignment, in 64 bits. Sizes near 2^64, as a negative size converted to size_t gives, used to wrap that sum: with
-// 16-byte-aligned sizes of SIZE_MAX and 1, both arguments got offset 0 and the total came to 1 byte, so the launch
-// passed the device limit and ran with the two arguments on top of each other. Such a launch has to be refused.
+// its alignment. __local sizes near 2^64, as a negative size converted to size_t gives, must not wrap that running
+// offset: 16-byte-aligned sizes of SIZE_MAX and 1 would otherwise both get offset 0 and a total of 1 byte, within the
+// device limit, and the arguments would overlap. Such a launch is refused.
 TEST(sycl_kernel_builder_local_memory_nvidia, refuses_local_sizes_that_wrap) {
     auto ctx = create_sycl_test_context();
     auto& engine = *ctx.sycl_test_engine;
