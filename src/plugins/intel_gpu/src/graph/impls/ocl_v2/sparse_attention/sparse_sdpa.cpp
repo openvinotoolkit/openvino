@@ -55,8 +55,27 @@ bool is_decode_shape(const kernel_impl_params& params) {
     return shape[2] == 1;
 }
 
+bool is_gqa_split_shape(const kernel_impl_params& params) {
+    if (is_decode_shape(params)) {
+        return true;
+    }
+    const auto& q_layout = params.get_input_layout(SparseSDPAIn::QUERY);
+    const auto& k_layout = params.get_input_layout(SparseSDPAIn::KEY);
+    if (q_layout.is_dynamic() || k_layout.is_dynamic()) {
+        return false;
+    }
+    const auto& q_shape = q_layout.get_shape();
+    const size_t tokens = q_shape[0] * q_shape[2];
+    const size_t history_len = k_layout.get_shape()[2];
+    return tokens <= qsa::gqa_split_max_tokens && history_len >= qsa::gqa_split_min_kv;
+}
+
 bool may_decode(const kernel_impl_params& params) {
     return params.is_dynamic() || is_decode_shape(params);
+}
+
+bool may_gqa_split(const kernel_impl_params& params) {
+    return params.is_dynamic() || is_gqa_split_shape(params);
 }
 
 /// Allocated sequence pitch of a [B, H, S, D] K/V input. KVCache hands its consumers a buffer with dynamic upper padding
@@ -102,7 +121,7 @@ public:
         add_stage(attention, params);
         if (use_gqa_dpas_attention(params)) {
             add_stage(attention_gqa_dpas, params);
-            if (may_decode(params)) {
+            if (may_gqa_split(params)) {
                 add_stage(attention_gqa_split, params);
                 add_stage(split_reduce, params);
             }
@@ -153,8 +172,9 @@ public:
         const auto desc = params.typed_desc<sparse_sdpa>();
 
         std::vector<BufferDescriptor> bufs;
-        // Only decode-shaped calls dispatch the split kernels, where batch * seq_len == batch is small.
-        const auto split_rows = is_decode_shape(params) ? batch * seq_len : size_t{1};
+        // Split-KV kernels run on decode-shaped calls and small speculative-verification GQA windows.
+        const bool needs_split = use_gqa_dpas_attention(params) ? is_gqa_split_shape(params) : is_decode_shape(params);
+        const auto split_rows = needs_split ? batch * seq_len : size_t{1};
         const auto partitions = qsa::decode_split_partitions(*desc, std::nullopt, params.get_device_info(), params.get_program().get_config());
         bufs.emplace_back(split_rows * desc->num_heads * partitions * desc->v_head_size, ov::element::f32);  // SPLIT_ACC
         bufs.emplace_back(split_rows * desc->num_heads * partitions * 2, ov::element::f32);                  // SPLIT_ML
@@ -170,7 +190,7 @@ public:
         update_rt_params(instance);
         const auto& params = *instance.get_impl_params();
         if (use_gqa_dpas_attention(params)) {
-            if (has_stage(attention_gqa_split) && rt().is_decode) {
+            if (has_stage(attention_gqa_split) && rt().use_gqa_split) {
                 auto split_event = run_stage(events, instance, attention_gqa_split);
                 return run_stage({split_event}, instance, split_reduce);
             }
@@ -217,6 +237,7 @@ public:
             }
         }
         rtp->is_decode = rtp->seq_len == 1;
+        rtp->use_gqa_split = is_gqa_split_shape(params);
         rtp->tile_count = rtp->batch * ((rtp->seq_len + qsa::dpas_query_tile - 1) / qsa::dpas_query_tile);
     }
 };

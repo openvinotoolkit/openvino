@@ -106,14 +106,6 @@ bool is_decode_shape(const kernel_impl_params& params) {
     return shape[1] == 1;
 }
 
-bool may_decode(const kernel_impl_params& params) {
-    return params.is_dynamic() || is_decode_shape(params);
-}
-
-bool may_prefill(const kernel_impl_params& params) {
-    return params.is_dynamic() || !is_decode_shape(params);
-}
-
 /// Dense addressing has no page table, so unlike the paged gate there is no page/tile alignment constraint.
 bool can_use_dpas_score(const qsa_indexer& desc, size_t h_iq, const cldnn::device_info& info, const ov::intel_gpu::ExecutionConfig& config) {
     if (!qsa::xmx_allowed(info, config)) {
@@ -132,8 +124,31 @@ bool use_dpas_score(const kernel_impl_params& params) {
     return can_use_dpas_score(*desc, h_iq, params.get_device_info(), params.get_program().get_config());
 }
 
+bool use_partition_decode_path(const kernel_impl_params& params) {
+    if (is_decode_shape(params)) {
+        return true;
+    }
+    if (!use_dpas_score(params)) {
+        return false;
+    }
+    const auto& index_query_layout = params.get_input_layout(QSAIn::INDEX_QUERY);
+    if (index_query_layout.is_dynamic()) {
+        return false;
+    }
+    const auto& shape = index_query_layout.get_shape();
+    return shape[0] * shape[1] <= qsa::partition_score_max_tokens;
+}
+
+bool may_decode(const kernel_impl_params& params) {
+    return params.is_dynamic() || use_partition_decode_path(params);
+}
+
+bool may_prefill(const kernel_impl_params& params) {
+    return params.is_dynamic() || !use_partition_decode_path(params);
+}
+
 bool use_dpas_prefill(const kernel_impl_params& params) {
-    return !is_decode_shape(params) && use_dpas_score(params);
+    return !use_partition_decode_path(params) && use_dpas_score(params);
 }
 
 /// f32 element capacity of BLOCK_SCORES: every path is row-chunked under the score budget.
@@ -428,7 +443,7 @@ public:
         const auto& params = *instance.get_impl_params();
         auto* rtp = &rt();
         auto last = execute_stage(copy_state(events, instance), instance, prepare);
-        const bool decode = is_decode_shape(params);
+        const bool decode = use_partition_decode_path(params);
         // A chunk of n rows spans at most n / seq_len + 2 batch rows.
         Stage& scorer = use_dpas_prefill(params) ? *score_dpas : *score_partition;
         Stage& finalizer = decode ? *topk_decode : *topk;
