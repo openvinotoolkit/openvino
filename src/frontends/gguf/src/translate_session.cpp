@@ -13,7 +13,7 @@
 #include <unordered_set>
 
 #include "builder/gguf_builder_decoder.hpp"
-#include "hadamard_sign_folding.hpp"
+#include "transformations/utils/gguf_weight_graph.hpp"
 #include "input_model.hpp"
 #include "model_adapter_attribute.hpp"
 #include "model_contract.hpp"

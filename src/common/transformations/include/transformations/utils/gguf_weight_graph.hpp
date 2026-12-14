@@ -20,6 +20,10 @@ namespace ov::frontend::gguf {
 class DecodedGGUFConstant : public RuntimeAttribute {
 public:
     OPENVINO_RTTI("DecodedGGUFConstant", "0", RuntimeAttribute);
+    static void inherit(const Node& source, Node& replacement) {
+        if (source.get_rt_info().count(get_type_info_static()))
+            replacement.get_rt_info()[get_type_info_static()] = DecodedGGUFConstant{};
+    }
     bool is_copyable() const override {
         return false;
     }
@@ -89,6 +93,15 @@ OPENVINO_API GgufTensorType gguf_type_from_name(const std::string& quant_type);
 OPENVINO_API Shape mxfp4_packed_shape(const Shape& shape);
 // Return nullptr when data does not match the ternary packed-row representation.
 OPENVINO_API std::shared_ptr<Node> gather_packed_u2_rows(const Output<Node>& data, const Output<Node>& indices);
+OPENVINO_API void gather_packed_rows(const std::shared_ptr<Model>& model);
+OPENVINO_API void fold_hadamard_input_signs(const std::shared_ptr<Model>& model);
+OPENVINO_API void normalize_u2_zero_points(const std::shared_ptr<Model>& model);
+using HadamardConstant = std::function<Output<Node>(element::Type, const Shape&, const std::vector<int64_t>&)>;
+OPENVINO_API Output<Node> hadamard_butterfly(Output<Node> input,
+                                             int64_t block,
+                                             bool keep_fp32,
+                                             const HadamardConstant& constant);
+OPENVINO_API void decompose_hadamard(Output<Node> input);
 OPENVINO_API Output<Node> gather_weight_rows(const Output<Node>& data, const Output<Node>& indices);
 
 }  // namespace ov::frontend::gguf

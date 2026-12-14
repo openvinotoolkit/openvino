@@ -22,7 +22,6 @@ set(FRONTEND_SRCS
     "${FE_SRC_DIR}/op_table.cpp"
     "${FE_SRC_DIR}/translate_session.cpp"
     "${FE_SRC_DIR}/utils.cpp"
-    "${FE_SRC_DIR}/hadamard_sign_folding.cpp"
     "${FE_SRC_DIR}/helper_ops/set_rows_op.cpp"
     "${FE_SRC_DIR}/helper_ops/gguf_constant.cpp"
     "${FE_SRC_DIR}/pass/adapt_to_genai.cpp"

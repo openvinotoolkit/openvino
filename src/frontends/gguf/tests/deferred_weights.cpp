@@ -23,9 +23,12 @@
 #include "openvino/op/constant.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/matmul.hpp"
+#include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/slice.hpp"
 #include "openvino/op/subtract.hpp"
+#include "openvino/op/swish.hpp"
+#include "openvino/runtime/core.hpp"
 #include "pass/materialize_weights.hpp"
 #include "quant/weights.hpp"
 #include "transformations/utils/gguf_weight_graph.hpp"
@@ -114,6 +117,102 @@ TEST(GGUFWeightNormalization, RawMetadataAndClonesRetainSourceStorage) {
     normalize(model);
     expect_values(evaluate(model)[0], source.values);
     EXPECT_FALSE(pass::MaterializeGGUFWeights().run_on_model(model));
+}
+
+TEST(GGUFWeightNormalization, NativeTernaryEmbeddingGathersPackedRowsAfterLowering) {
+    auto source = ternary(4, 0);
+    auto indices = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::Shape{1, 2});
+    auto gather = std::make_shared<ov::op::v8::Gather>(std::make_shared<GGUFConstant>(source.source),
+                                                       indices,
+                                                       ov::op::v0::Constant::create(ov::element::i32, {}, {0}));
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{gather}, ov::ParameterVector{indices});
+    ASSERT_TRUE(pass::PreserveGGUFFileWeights().run_on_model(model));
+    ASSERT_EQ(count_ops_of_type<ov::op::internal::GGUFFileWeight>(model), 1);
+    ASSERT_TRUE(ov::pass::ConvertGGUFFileWeights(true).run_on_model(model));
+    bool packed_rows = false;
+    for (const auto& node : model->get_ops()) {
+        if (ov::is_type<ov::op::v8::Gather>(node) && node->get_input_element_type(0) == ov::element::u8) {
+            packed_rows = true;
+            EXPECT_TRUE(node->get_input_node_ptr(0)->get_rt_info().count(DecodedGGUFConstant::get_type_info_static()));
+        }
+    }
+    ASSERT_TRUE(packed_rows);
+    ov::Tensor ids(ov::element::i32, {1, 2});
+    ids.data<int32_t>()[0] = 3;
+    ids.data<int32_t>()[1] = 0;
+    std::vector<float> expected(source.values.begin() + 3 * 128, source.values.end());
+    expected.insert(expected.end(), source.values.begin(), source.values.begin() + 128);
+    auto request = ov::Core().compile_model(model, "CPU").create_infer_request();
+    request.set_input_tensor(ids);
+    request.infer();
+    expect_values(request.get_output_tensor(), expected);
+}
+
+TEST(GGUFWeightNormalization, NativeTernaryUpProjectionFoldsSignsAfterLowering) {
+    auto source = ternary(2, 0);
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 128});
+    auto gate = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 2});
+    auto up = std::make_shared<ov::op::v0::MatMul>(input, std::make_shared<GGUFConstant>(source.source), false, true);
+    auto swiglu = std::make_shared<ov::op::v1::Multiply>(up, std::make_shared<ov::op::v4::Swish>(gate));
+    auto signs = ov::op::v0::Constant::create(ov::element::f32, {2}, {-1, 1});
+    auto multiply = std::make_shared<ov::op::v1::Multiply>(swiglu, signs);
+    multiply->get_rt_info()["gguf_hadamard_input_sign"] = true;
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{multiply}, ov::ParameterVector{input, gate});
+    auto reference = model->clone();
+    normalize(reference);
+    ASSERT_TRUE(pass::PreserveGGUFFileWeights().run_on_model(model));
+    ASSERT_EQ(count_ops_of_type<ov::op::internal::GGUFFileWeight>(model), 1);
+    ASSERT_TRUE(ov::pass::ConvertGGUFFileWeights().run_on_model(model));
+    for (const auto& node : model->get_ops())
+        EXPECT_FALSE(node->get_rt_info().count("gguf_hadamard_input_sign"));
+    ov::Tensor data(ov::element::f32, {1, 128}), gates(ov::element::f32, {1, 2});
+    std::fill_n(data.data<float>(), 128, 0.f);
+    data.data<float>()[0] = 1.f;
+    std::fill_n(gates.data<float>(), 2, 1.f);
+    const auto expected = evaluate(reference, {data, gates})[0];
+    expect_values(evaluate(model, {data, gates})[0], {expected.data<float>()[0], expected.data<float>()[1]});
+}
+
+TEST(GGUFWeightNormalization, NativeTernaryCodeThreeGroupsSharedProjectionsAfterLowering) {
+    using Constant = ov::op::v0::Constant;
+    using MatMul = ov::op::v0::MatMul;
+    constexpr size_t width = 256;
+    const auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, width});
+    std::vector<float> matrix(width * width, 1.f / 16);
+    for (size_t stride = 1; stride < width; stride *= 2)
+        for (size_t row = 0; row < width; ++row)
+            for (size_t col = 0; col < width; ++col)
+                if (row & col & stride)
+                    matrix[row * width + col] *= -1;
+    for (const bool code_three : {false, true}) {
+        auto rotation = std::make_shared<MatMul>(input, Constant::create(ov::element::f32, {width, width}, matrix));
+        rotation->get_rt_info()["gguf_hadamard_block"] = static_cast<int64_t>(width);
+        ov::OutputVector outputs;
+        std::vector<float> expected;
+        for (size_t branch = 0; branch < 2; ++branch) {
+            auto source = ternary(2, branch, code_three && branch == 1);
+            source.source.shape = {1, width};
+            auto leaf = std::make_shared<ov::Model>(ov::OutputVector{std::make_shared<GGUFConstant>(source.source)},
+                                                    ov::ParameterVector{});
+            ASSERT_TRUE(pass::PreserveGGUFFileWeights().run_on_model(leaf));
+            outputs.push_back(std::make_shared<MatMul>(rotation, leaf->get_result()->input_value(0), false, true));
+            expected.push_back(std::accumulate(source.values.begin(), source.values.end(), 0.f) / 16);
+        }
+        auto model = std::make_shared<ov::Model>(outputs, ov::ParameterVector{input});
+        ASSERT_EQ(count_ops_of_type<ov::op::internal::GGUFFileWeight>(model), 2);
+        ASSERT_TRUE(ov::pass::ConvertGGUFFileWeights().run_on_model(model));
+        EXPECT_EQ(count_ops_of_type<MatMul>(model), code_three ? 2 : 3);
+        ASSERT_EQ(count_ops_of_type<ov::op::v1::Subtract>(model), 2);
+        for (const auto& node : model->get_ops())
+            if (ov::is_type<ov::op::v1::Subtract>(node))
+                EXPECT_EQ(node->get_input_shape(1).empty(), !code_three);
+        ov::Tensor data(ov::element::f32, {1, width});
+        std::fill_n(data.data<float>(), width, 0.f);
+        data.data<float>()[0] = 1.f;
+        const auto values = evaluate(model, {data});
+        for (size_t branch = 0; branch < 2; ++branch)
+            expect_values(values[branch], {expected[branch]});
+    }
 }
 
 TEST(GGUFWeightNormalization, PreserveFileWeightsUsesRowViewsAndKeepsPackedU2Native) {

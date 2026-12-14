@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "hadamard_sign_folding.hpp"
+#include "transformations/utils/gguf_weight_graph.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -283,6 +283,7 @@ bool fold_up_projection(const std::shared_ptr<Multiply>& rotation) {
     if (!folded || !preserves_shape(codes->get_shape(), folded->get_shape(), scaled->get_autob()))
         return false;
     folded->set_friendly_name(scale->get_friendly_name());
+    DecodedGGUFConstant::inherit(*scale, *folded);
     folded->output(0).get_rt_info() = scale->output(0).get_rt_info();
     folded->output(0).set_names(scale->output(0).get_names());
     ov::NodeVector constant_sources;

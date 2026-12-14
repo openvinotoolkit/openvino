@@ -629,6 +629,7 @@ std::shared_ptr<ov::Node> gather_packed_u2_rows(const ov::Output<ov::Node>& data
                                                weights->get_data_ptr(),
                                                weights);
     dictionary->set_friendly_name(weights->get_friendly_name() + "_gather_packed_u2");
+    DecodedGGUFConstant::inherit(*weights, *dictionary);
     auto selected = std::make_shared<ov::op::v8::Gather>(dictionary, indices, axis);
     auto packed_values = std::make_shared<ov::op::v0::Convert>(selected, ov::element::i32);
     auto expanded = std::make_shared<ov::op::v1::Reshape>(
@@ -664,6 +665,20 @@ std::shared_ptr<ov::Node> gather_packed_u2_rows(const ov::Output<ov::Node>& data
         ov::op::v0::Constant::create(ov::element::i64, {3}, std::vector<int64_t>{0, 0, static_cast<int64_t>(cols)}),
         true);
     return std::make_shared<ov::op::v0::Convert>(restored, ov::element::f32);
+}
+
+void gather_packed_rows(const std::shared_ptr<Model>& model) {
+    for (const auto& node : model->get_ordered_ops()) {
+        const auto gather = as_type_ptr<op::v8::Gather>(node);
+        if (!gather || gather->get_batch_dims() != 0)
+            continue;
+        const auto axis = as_type_ptr<op::v0::Constant>(gather->get_input_node_shared_ptr(2));
+        if (!axis || !axis->get_element_type().is_integral_number() ||
+            axis->cast_vector<int64_t>() != std::vector<int64_t>{0})
+            continue;
+        if (const auto packed = gather_packed_u2_rows(gather->input_value(0), gather->input_value(1)))
+            ov::replace_node_update_name(gather, packed);
+    }
 }
 
 ov::Output<ov::Node> gather_weight_rows(const ov::Output<ov::Node>& data, const ov::Output<ov::Node>& indices) {
@@ -1144,9 +1159,11 @@ std::shared_ptr<ov::Node> ov::op::internal::GGUFFileWeight::materialize() const 
 bool ov::pass::ConvertGGUFFileWeights::run_on_model(const std::shared_ptr<Model>& model) {
     RUN_ON_MODEL_SCOPE(ConvertGGUFFileWeights);
     bool changed = false;
+    bool lowered_u2 = false;
     for (const auto& node : model->get_ordered_ops()) {
         changed |= op::util::process_subgraph(*this, node);
         if (const auto weight = as_type_ptr<op::internal::GGUFFileWeight>(node)) {
+            lowered_u2 |= weight->get_compatibility_weight_type() == element::u2;
             const auto replacement = weight->materialize();
             NodeVector replacement_nodes;
             traverse_nodes(NodeVector{replacement}, [&](const std::shared_ptr<Node>& created) {
@@ -1159,6 +1176,11 @@ bool ov::pass::ConvertGGUFFileWeights::run_on_model(const std::shared_ptr<Model>
             copy_runtime_info(weight, replacement_nodes);
             changed |= replace_node_update_name(weight, replacement);
         }
+    }
+    if (lowered_u2) {
+        frontend::gguf::gather_packed_rows(model);
+        frontend::gguf::fold_hadamard_input_signs(model);
+        frontend::gguf::normalize_u2_zero_points(model);
     }
     return changed;
 }

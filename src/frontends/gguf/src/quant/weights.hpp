@@ -16,8 +16,6 @@ class Model;
 
 namespace ov::frontend::gguf {
 
-void normalize_u2_zero_points(const std::shared_ptr<ov::Model>& model);
-
 std::shared_ptr<ov::Node> make_weight_node(const GgufWeight& source);
 
 }  // namespace ov::frontend::gguf
