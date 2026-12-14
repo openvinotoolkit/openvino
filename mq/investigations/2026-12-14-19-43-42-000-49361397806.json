@@ -1,0 +1,41 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-14-19-43-42-000-49361397806",
+  "timestamp": "2026-12-14T19:43:42Z",
+  "run_id": "49361397806",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49361397806",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "38455",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/38455",
+  "author": "Pranavsingh431",
+  "category": "Network",
+  "title": "Artifact upload fails with ECONNREFUSED from GitHub artifact service on self-hosted runners",
+  "signature": "Failed to CreateArtifact: Unable to make request: ECONNREFUSED|Network",
+  "signature_hash": "b6957c2b9e09de1c",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "OpenVINO tokenizers extension / OpenVINO tokenizers extension",
+      "conclusion": "failure",
+      "symptom": "Upload OpenVINO tokenizers wheel step fails with Failed to CreateArtifact ECONNREFUSED after the wheel was built successfully"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Check status of all jobs step exits 1 because the tokenizers extension job failed"
+    }
+  ],
+  "key_errors": [
+    "2026-12-14T19:11:19.1813821Z With the provided path, there will be 1 file uploaded",
+    "2026-12-14T19:11:19.2229606Z ##[error]Failed to CreateArtifact: Unable to make request: ECONNREFUSED",
+    "2026-12-14T19:11:18.6363721Z Created wheel for openvino-tokenizers: filename=openvino_tokenizers-2027.0.0.0-py3-none-linux_x86_64.whl"
+  ],
+  "root_cause": "The tokenizers wheel built successfully and the upload-artifact step matched 1 file. The CreateArtifact call from the self-hosted AKS runner to the GitHub Actions artifact service was refused (ECONNREFUSED), a runner-to-GitHub connectivity or service availability problem. The PR changes (7 files under src/plugins/intel_cpu) are not implicated; the Overall_Status job fails only because the tokenizers job failed.",
+  "reproduction_steps": "N/A",
+  "recommended_actions": [
+    "No code change needed for PR 38455; re-run the failed jobs.",
+    "If it recurs, check GitHub Actions artifact service status and the AKS runner egress path to the Actions results endpoints."
+  ],
+  "prevention_strategies": "The generic rerun entry Unable to make request is already in errors_to_look_for.json so the rerunner retries these failures. Monitor runner egress to GitHub endpoints on the aks-linux runner pool.",
+  "historical_context": "Pattern b6957c2b9e09de1c seen previously 6 times, most recently 2026-12-14T19:20:32Z (run 49361403219) in the same merge-queue window. Sibling patterns: 0c33a04c2cbe783c (FinalizeArtifact), 1808e665f1f70825 (ListArtifacts)."
+}
