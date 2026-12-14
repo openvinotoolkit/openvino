@@ -70,10 +70,10 @@ private:
 };
 
 
-inline ze_bool_t is_command_list_immediate(ze_command_list_resource cmd_list) {
+inline bool is_command_list_immediate(ze_command_list_resource cmd_list) {
     ze_bool_t is_immediate;
     OV_ZE_EXPECT(ze::zeCommandListIsImmediate(cmd_list.handle(), &is_immediate));
-    return is_immediate;
+    return is_immediate != 0;
 }
 
 }  // namespace ze
