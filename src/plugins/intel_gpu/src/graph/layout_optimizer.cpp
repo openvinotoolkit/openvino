@@ -21,6 +21,7 @@
 #include "deconvolution_inst.h"
 #include "depth_to_space_inst.h"
 #include "dft_inst.h"
+#include "dynamic_quantize_inst.h"
 #include "eltwise_inst.h"
 #include "fully_connected_inst.h"
 #include "gather_inst.h"
@@ -475,6 +476,13 @@ bool layout_optimizer::can_fuse_reorder_to_prev(program_node& prev, reorder_node
                is_fp_to_int(fd.input_layout.data_type, fd.get_output_layout().data_type);
     });
     if (prev_truncates && prev.get_output_layout().data_type != node.get_output_layout().data_type) {
+        return false;
+    }
+
+    // DynamicQuantize must remain the last fused operation.
+    if (std::any_of(prev.get_fused_primitives().begin(), prev.get_fused_primitives().end(), [](const fused_primitive_desc& fd) {
+            return fd.is_type<dynamic_quantize>();
+        })) {
         return false;
     }
 
@@ -1836,10 +1844,6 @@ bool layout_optimizer::is_empty_onednn_impls_optimization_attribute() const {
 
 void layout_optimizer::clear_onednn_impls_optimization_attribute() {
     _optimization_attributes.onednn_impls.clear();
-}
-
-std::map<primitive_type_id, bool> layout_optimizer::get_all_onednn_impls_optimization_attribute() const {
-    return _optimization_attributes.onednn_impls;
 }
 
 bool layout_optimizer::is_format_optimized(const convolution_node& node, const format& format, bool use_weak_restrictions) const {

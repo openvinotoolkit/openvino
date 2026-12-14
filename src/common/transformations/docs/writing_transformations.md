@@ -399,7 +399,7 @@ Each pass header states: what the pass does, why it is needed, a before/after sc
  */
 ```
 
-Rules for comments:
+Rules for comments (they take precedence over the general comment guidance in `docs/dev/coding_style.md`):
 
 - Verify every comment against the code. A comment that contradicts the expression it documents, or carries a factually wrong justification, is a defect.
 - Delete comments that merely restate a symbolic predicate — once `shape_matches("?, ?, 1, 1")` is in the pattern, `// 1x1 spatial dims` adds nothing.

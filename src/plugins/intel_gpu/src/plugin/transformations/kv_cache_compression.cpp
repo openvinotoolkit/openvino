@@ -290,7 +290,9 @@ KVCacheCompressionMatcher::KVCacheCompressionMatcher(ov::element::Type compressi
                                                            input2_transpose_order,
                                                            output_transpose_order,
                                                            config,
-                                                           sdpa_node->get_output_type());
+                                                           sdpa_node->get_output_type(),
+                                                           sdpa_node->get_causal_mask_alignment(),
+                                                           sdpa_node->get_sliding_window_size());
 
         new_key_cache->set_friendly_name(key_cache_node->get_friendly_name());
         ov::copy_runtime_info(key_cache_node, new_key_cache);
@@ -350,6 +352,11 @@ KVCacheCompressionSparseMatcher::KVCacheCompressionSparseMatcher(ov::element::Ty
             }
             past_read_values[i] = ov::as_type_ptr<op::ReadValue>(kv_caches[i]->get_input_node_shared_ptr(0));
             if (!past_read_values[i]) {
+                return false;
+            }
+            // The variable is retyped, so no other reader may see the quantized past.
+            const auto past_users = past_read_values[i]->output(0).get_target_inputs();
+            if (past_users.size() != 1 || past_users.begin()->get_node() != kv_caches[i].get()) {
                 return false;
             }
         }
