@@ -138,7 +138,9 @@ protected:
     void buildModel(const std::shared_ptr<Node>& weights,
                     const std::shared_ptr<Node>& scales,
                     const std::shared_ptr<Node>& bias,
-                    bool withMatMul) {
+                    bool withMatMul,
+                    const CoordinateDiff& padsBegin = {},
+                    const CoordinateDiff& padsEnd = {}) {
         const auto& [inputShape, inputPrecision, quantizationParams, withBias, withSwish, convType, targetName] =
             GetParam();
         abs_threshold = quantizationParams.absoluteThreshold;
@@ -158,26 +160,36 @@ protected:
                                                          inputIntervals[2],
                                                          inputIntervals[3]);
 
-        const auto convert = std::make_shared<op::v0::Convert>(weights, element::f32);
-        const auto multiply = std::make_shared<op::v1::Multiply>(convert, scales);
+        std::shared_ptr<Node> convWeights = weights;
+        if (scales) {
+            const auto convert = std::make_shared<op::v0::Convert>(weights, element::f32);
+            convWeights = std::make_shared<op::v1::Multiply>(convert, scales);
+        }
         const size_t spatialRank = static_cast<size_t>(inputDynamicShapes[0].rank().get_length()) - 2;
         const Strides strides(spatialRank, 1);
-        const CoordinateDiff pads(spatialRank, 0);
+        const CoordinateDiff resolvedPadsBegin = padsBegin.empty() ? CoordinateDiff(spatialRank, 0) : padsBegin;
+        const CoordinateDiff resolvedPadsEnd = padsEnd.empty() ? CoordinateDiff(spatialRank, 0) : padsEnd;
         const Strides dilations(spatialRank, 1);
         const auto padding = op::PadType::EXPLICIT;
 
         std::shared_ptr<Node> conv;
         if (convType == ConvType::Depthwise) {
             conv = utils::make_group_convolution(fq_before,
-                                                 multiply,
+                                                 convWeights,
                                                  inputPrecision,
                                                  strides,
-                                                 pads,
-                                                 pads,
+                                                 resolvedPadsBegin,
+                                                 resolvedPadsEnd,
                                                  dilations,
                                                  padding);
         } else {
-            conv = std::make_shared<op::v1::Convolution>(fq_before, multiply, strides, pads, pads, dilations, padding);
+            conv = std::make_shared<op::v1::Convolution>(fq_before,
+                                                         convWeights,
+                                                         strides,
+                                                         resolvedPadsBegin,
+                                                         resolvedPadsEnd,
+                                                         dilations,
+                                                         padding);
         }
 
         auto fqInput = conv;
@@ -666,116 +678,82 @@ INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQ_SdotUnsignedOc1,
                                          SdotOc1Params{.asymmetric = true, .maxPoolRelu = true}),
                          ConvAndFQSdotOc1::getTestCaseName);
 
-struct SdotOc1LptParams {
-    float inputLow;
-    bool perChannelInputZp = false;
-    bool weightFakeQuantize = false;
-    bool disableSnippets = false;
-    bool expectJit = true;
-    std::string expectedSelectedType = "jit_I8";
-};
+const element::Type expectedFallbackPrecision = ov::with_cpu_neon_fp16() ? element::f16 : element::f32;
 
-class ConvAndFQSdotOc1Lpt : public testing::WithParamInterface<SdotOc1LptParams>,
-                            public SubgraphBaseTest,
-                            public CPUTestsBase {
-public:
-    static std::string getTestCaseName(const testing::TestParamInfo<SdotOc1LptParams>& obj) {
-        const auto& p = obj.param;
-        std::ostringstream os;
-        os << "low=" << p.inputLow << "_perChZp=" << p.perChannelInputZp << "_weightFQ=" << p.weightFakeQuantize
-           << "_noSnippets=" << p.disableSnippets << "_expectJit=" << p.expectJit;
-        return os.str();
+class ConvAndFQSdotOc1Lpt : public ConvAndFQ {
+protected:
+    virtual bool useWeightFakeQuantize() const {
+        return false;
     }
 
-protected:
+    virtual bool disableSnippets() const {
+        return false;
+    }
+
     void SetUp() override {
-        const auto& p = GetParam();
-        targetDevice = utils::DEVICE_CPU;
-        selectedType = p.expectJit ? p.expectedSelectedType : CPUTestsBase::any_type;
-        if (p.disableSnippets) {
-            configuration.emplace(ov::intel_cpu::snippets_mode(ov::intel_cpu::SnippetsMode::DISABLE));
-        }
-
-        constexpr size_t channels = 28;
-        const Shape inShape{1, channels, 32, 65};
-        init_input_shapes(static_partial_shapes_to_test_representation({inShape}));
-
-        const auto param = std::make_shared<op::v0::Parameter>(element::f32, inShape);
-        std::shared_ptr<Node> lo;
-        std::shared_ptr<Node> hi;
-        if (p.perChannelInputZp) {
-            std::vector<float> lows(channels);
-            std::vector<float> highs(channels);
-            for (size_t c = 0; c < channels; ++c) {
-                lows[c] = p.inputLow - 0.05F * static_cast<float>(c % 4);
-                highs[c] = lows[c] + 2.55F;
-            }
-            lo = op::v0::Constant::create(element::f32, Shape{1, channels, 1, 1}, lows);
-            hi = op::v0::Constant::create(element::f32, Shape{1, channels, 1, 1}, highs);
-        } else {
-            lo = sdotScalar(p.inputLow);
-            hi = sdotScalar(p.inputLow + 2.55F);
-        }
-        const auto data = std::make_shared<op::v0::FakeQuantize>(param, lo, hi, lo, hi, 256);
-
+        const size_t channels = std::get<0>(GetParam()).second.front()[1];
         constexpr size_t weightValueCount = 7;
         constexpr int weightShift = 2;
         const Shape filterShape{1, channels, 3, 3};
-        std::shared_ptr<Node> scaled;
-        if (p.weightFakeQuantize) {
+        std::shared_ptr<Node> weights;
+        std::shared_ptr<Node> scales;
+        if (useWeightFakeQuantize()) {
             std::vector<float> wData(channels * 9);
             for (size_t i = 0; i < wData.size(); ++i) {
                 wData[i] = 0.02F * static_cast<float>(static_cast<int>(i % weightValueCount) - weightShift);
             }
-            const auto weights = op::v0::Constant::create(element::f32, filterShape, wData);
+            const auto rawWeights = op::v0::Constant::create(element::f32, filterShape, wData);
             const auto wLo = sdotScalar(-1.27F);
             const auto wHi = sdotScalar(1.27F);
-            scaled = std::make_shared<op::v0::FakeQuantize>(weights, wLo, wHi, wLo, wHi, 255);
+            weights = std::make_shared<op::v0::FakeQuantize>(rawWeights, wLo, wHi, wLo, wHi, 255);
         } else {
             std::vector<int8_t> wData(channels * 9);
             for (size_t i = 0; i < wData.size(); ++i) {
                 wData[i] = static_cast<int8_t>(static_cast<int>(i % weightValueCount) - weightShift);
             }
-            const auto weights = op::v0::Constant::create(element::i8, filterShape, wData);
-            const auto convert = std::make_shared<op::v0::Convert>(weights, element::f32);
-            scaled = std::make_shared<op::v1::Multiply>(convert, sdotScalar(0.02F));
+            weights = op::v0::Constant::create(element::i8, filterShape, wData);
+            scales = sdotScalar(0.02F);
         }
-        const auto conv = std::make_shared<op::v1::Convolution>(data,
-                                                                scaled,
-                                                                Strides{1, 1},
-                                                                CoordinateDiff{0, 1},
-                                                                CoordinateDiff{2, 1},
-                                                                Strides{1, 1});
-        const auto add = std::make_shared<op::v1::Add>(conv, sdotScalar(-0.25F));
-        const auto outLo = sdotScalar(-12.8F);
-        const auto outHi = sdotScalar(12.7F);
-        const auto outFq = std::make_shared<op::v0::FakeQuantize>(add, outLo, outHi, outLo, outHi, 256);
-        function = std::make_shared<Model>(OutputVector{outFq}, ParameterVector{param});
-        abs_threshold = 0.2;
-    }
-
-    void generate_inputs(const std::vector<Shape>& targetInputStaticShapes) override {
-        const auto& p = GetParam();
-        const auto param = function->get_parameters().front();
-        Tensor tensor(param->get_element_type(), targetInputStaticShapes.front());
-        auto* inPtr = tensor.data<float>();
-        for (size_t i = 0; i < tensor.get_size(); ++i) {
-            inPtr[i] = p.inputLow + 0.01F * static_cast<float>((i * 29 + 7) % 256);
+        const auto bias = std::get<3>(GetParam()) ? sdotScalar(-0.25F) : nullptr;
+        buildModel(weights, scales, bias, false, CoordinateDiff{0, 1}, CoordinateDiff{2, 1});
+        const auto expectedPrecision = std::get<QuantizationParams>(GetParam()).expectedPrecision;
+        if (expectedPrecision == element::i8) {
+            selectedType = "jit_i8";
+        } else if (expectedPrecision == element::u8) {
+            selectedType = "jit_I8";
         }
-        inputs = {{param, tensor}};
+        if (disableSnippets()) {
+            configuration.emplace(ov::intel_cpu::snippets_mode(ov::intel_cpu::SnippetsMode::DISABLE));
+        }
     }
 
     void validate() override {
         SubgraphBaseTest::validate();
+        const auto convolutions = GetNodesWithTypes(compiledModel.get_runtime_model(), {"Convolution"});
+        ASSERT_EQ(convolutions.size(), 1U);
+        const auto& rtInfo = convolutions.front()->get_rt_info();
+        const auto expectedPrecision = std::get<QuantizationParams>(GetParam()).expectedPrecision;
+        EXPECT_EQ(rtInfo.at(exec_model_info::RUNTIME_PRECISION).as<element::Type>(), expectedPrecision);
         CheckPluginRelatedResults(compiledModel, "Convolution");
-        const auto& p = GetParam();
-        if (!p.expectJit) {
-            const auto convolutions = GetNodesWithTypes(compiledModel.get_runtime_model(), {"Convolution"});
-            ASSERT_EQ(convolutions.size(), 1U);
-            const auto impl = convolutions.front()->get_rt_info().at(exec_model_info::IMPL_TYPE).as<std::string>();
+        if (expectedPrecision != element::i8 && expectedPrecision != element::u8) {
+            const auto impl = rtInfo.at(exec_model_info::IMPL_TYPE).as<std::string>();
             EXPECT_NE(impl, "jit_I8");
             EXPECT_NE(impl, "jit_i8");
         }
+    }
+};
+
+class ConvAndFQSdotOc1LptNoSnippets : public ConvAndFQSdotOc1Lpt {
+protected:
+    bool disableSnippets() const override {
+        return true;
+    }
+};
+
+class ConvAndFQSdotOc1LptWeightFQ : public ConvAndFQSdotOc1Lpt {
+protected:
+    bool useWeightFakeQuantize() const override {
+        return true;
     }
 };
 
@@ -786,21 +764,73 @@ TEST_P(ConvAndFQSdotOc1Lpt, CompareWithRefs) {
     run();
 }
 
-const std::vector<SdotOc1LptParams> sdotOc1LptCases{
-    {.inputLow = -1.28F, .expectedSelectedType = "jit_i8"},
-    {.inputLow = 0.F},
-    {.inputLow = -0.32F},
-    {.inputLow = -0.32F, .disableSnippets = true},
-    {.inputLow = -0.32F, .weightFakeQuantize = true},
-    {.inputLow = -0.32F, .perChannelInputZp = true, .expectJit = false},
-};
+TEST_P(ConvAndFQSdotOc1LptNoSnippets, CompareWithRefs) {
+    if (!ov::with_cpu_arm_dotprod()) {
+        GTEST_SKIP() << "Arm DotProd is required";
+    }
+    run();
+}
+
+TEST_P(ConvAndFQSdotOc1LptWeightFQ, CompareWithRefs) {
+    if (!ov::with_cpu_arm_dotprod()) {
+        GTEST_SKIP() << "Arm DotProd is required";
+    }
+    run();
+}
+
+std::vector<QuantizationParams> makeSdotOc1LptParams() {
+    constexpr size_t channels = 4;
+    const std::vector<std::vector<float>> outIntervals{{-12.8F}, {12.7F}, {-12.8F}, {12.7F}};
+    const std::vector<float> perChLow{-0.32F, -0.37F, -0.42F, -0.47F};
+    const std::vector<float> perChHigh{2.23F, 2.18F, 2.13F, 2.08F};
+    return {
+        {{{-1.28F}, {1.27F}, {-1.28F}, {1.27F}}, outIntervals, {}, element::i8, false, 0.2},
+        {{{0.F}, {2.55F}, {0.F}, {2.55F}}, outIntervals, {}, element::u8, false, 0.2},
+        {{{-0.32F}, {2.23F}, {-0.32F}, {2.23F}}, outIntervals, {}, element::u8, false, 0.2},
+        {{perChLow, perChHigh, perChLow, perChHigh}, outIntervals, {1, channels, 1, 1}, element::f32, false, 0.2},
+    };
+}
+
+const InputShape sdotOc1LptInputShape{{}, {{1, 4, 32, 65}}};
+const QuantizationParams sdotOc1LptUniformZpParams{{{-0.32F}, {2.23F}, {-0.32F}, {2.23F}},
+                                                   {{-12.8F}, {12.7F}, {-12.8F}, {12.7F}},
+                                                   {},
+                                                   element::u8,
+                                                   false,
+                                                   0.2};
 
 INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQ_SdotOc1Lpt,
                          ConvAndFQSdotOc1Lpt,
-                         testing::ValuesIn(sdotOc1LptCases),
+                         ::testing::Combine(::testing::Values(sdotOc1LptInputShape),
+                                            ::testing::Values(element::f32),
+                                            ::testing::ValuesIn(makeSdotOc1LptParams()),
+                                            ::testing::Values(true),
+                                            ::testing::Values(false),
+                                            ::testing::Values(ConvType::Regular),
+                                            ::testing::Values(utils::DEVICE_CPU)),
                          ConvAndFQSdotOc1Lpt::getTestCaseName);
 
-const element::Type expectedFallbackPrecision = ov::with_cpu_neon_fp16() ? element::f16 : element::f32;
+INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQ_SdotOc1LptNoSnippets,
+                         ConvAndFQSdotOc1LptNoSnippets,
+                         ::testing::Combine(::testing::Values(sdotOc1LptInputShape),
+                                            ::testing::Values(element::f32),
+                                            ::testing::Values(sdotOc1LptUniformZpParams),
+                                            ::testing::Values(true),
+                                            ::testing::Values(false),
+                                            ::testing::Values(ConvType::Regular),
+                                            ::testing::Values(utils::DEVICE_CPU)),
+                         ConvAndFQSdotOc1LptNoSnippets::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQ_SdotOc1LptWeightFQ,
+                         ConvAndFQSdotOc1LptWeightFQ,
+                         ::testing::Combine(::testing::Values(sdotOc1LptInputShape),
+                                            ::testing::Values(element::f32),
+                                            ::testing::Values(sdotOc1LptUniformZpParams),
+                                            ::testing::Values(true),
+                                            ::testing::Values(false),
+                                            ::testing::Values(ConvType::Regular),
+                                            ::testing::Values(utils::DEVICE_CPU)),
+                         ConvAndFQSdotOc1LptWeightFQ::getTestCaseName);
 
 class ConvAndFQZeroPointRounding : public ConvAndFQ {
 protected:
