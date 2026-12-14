@@ -1,7 +1,7 @@
 {
   "models": {
     "ids/language": {
-      "graph_sha256": "9d1b08537418de243b9016f0fd3affa3f7927bdb1e18ec65769950316c7d23d1",
+      "graph_sha256": "58065d3fe7b6459f17a0351b24f16a3eb9c4fefcd516757819157f831b65c864",
       "ops": [
         ["Add","opset1",310],
         ["Assign","opset6",56],
@@ -39,7 +39,7 @@
       ],
       "projections": [
         ["MatMul","3","f32","ggml:13/group:32/weight:i8",56],
-        ["MatMul","3","f32","ggml:14/group:16/weight:i8",1],
+        ["MatMul","3","f32","ggml:14/group:1536/weight:i8",1],
         ["MatMul","4","f32","ggml:13/group:32/weight:i8",112],
         ["MatMul","4","f32","ggml:14/group:16/weight:i8",28]
       ],
