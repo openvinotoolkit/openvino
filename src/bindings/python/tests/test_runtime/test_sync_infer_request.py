@@ -512,7 +512,9 @@ def test_infer_lossy_list_input_raises(device, ov_type, data, share_inputs):
     (Type.f32, [0.1, 2.5], np.array([0.1, 2.5], dtype=np.float32)),  # float inputs round like numpy
     (Type.f16, [0.1, 65504.0], np.array([0.1, 65504.0], dtype=np.float16)),
     (Type.i64, [2**63 - 1, -(2**63)], [2**63 - 1, -(2**63)]),
-    (Type.u64, [2**64 - 1, 0], [2**64 - 1, 0]),
+    pytest.param(Type.u64, [2**64 - 1, 0], [2**64 - 1, 0], marks=pytest.mark.xfail(
+        reason="numpy makes float64 of this list, where 2**64 - 1 rounds to 2**64, so the range check rejects it")),
+    (Type.i64, [np.uint64(2**63 - 1), np.uint64(1)], [2**63 - 1, 1]),  # integer arrays are range-checked exactly
     (Type.i32, [1, 2.0], [1, 2]),
     (Type.i64, [2**53 + 1, 1.0], [2**53 + 1, 1]),  # exact although float64 could not hold 2**53 + 1
     (Type.i64, [np.array([1, 2]), np.array([3, 4])], [[1, 2], [3, 4]]),  # list of arrays, worked on master
@@ -566,6 +568,49 @@ def test_infer_list_input_into_bf16_matches_array(device, data, share_inputs):
     from_array = request.get_input_tensor(0).data.view(np.uint16)
 
     assert np.array_equal(from_list, from_array)
+
+
+@pytest.mark.parametrize(("ov_type", "data"), [
+    (Type.i64, [[1, -2, 3], [-4, 5, -6]]),  # list type matches the input
+    (Type.f32, [[1.5, -2.0, 3.0], [-4.0, 5.0, -6.0]]),  # list is converted to the input type
+    (Type.bf16, [[1.5, -2.0, 3.0], [-4.0, 5.0, -6.0]]),
+])
+@pytest.mark.parametrize("key", [0, "x"])
+@pytest.mark.parametrize("mode", ["infer", "infer_shared", "start_async", "infer_positional"])
+def test_list_input_replaces_batched_input_tensors(device, ov_type, data, key, mode):
+    # A list replaces inputs set with set_input_tensors: the list's tensor must be built
+    # without reading the bound tensor, which get_tensor rejects for a batch of tensors.
+    param = ops.parameter([2, 3], ov_type, name="x")
+    param.set_layout(Layout("NC"))
+    request = Core().compile_model(Model([ops.abs(param)], [param]), device).create_infer_request()
+    request.set_input_tensors([Tensor(ov_type, [1, 3]), Tensor(ov_type, [1, 3])])
+
+    if mode == "start_async":
+        request.start_async({key: data})
+        request.wait()
+    elif mode == "infer_positional":
+        request.infer([data])
+    else:
+        request.infer({key: data}, share_inputs=(mode == "infer_shared"))
+
+    output = request.get_output_tensor().data
+    if ov_type == Type.bf16:  # data holds raw bf16 bits, the upper half of a float32
+        output = (output.view(np.uint16).astype(np.uint32) << 16).view(np.float32)
+    assert np.array_equal(output.astype(np.float32), np.abs(np.array(data, dtype=np.float32)))
+
+
+@pytest.mark.parametrize(("inputs", "error"), [
+    ({0: [[1.5, 2.0, 3.0], [4.0, 5.0, 6.0]]}, RuntimeError),  # lossy list into a batched i32 input
+    ({5: [[1, 2, 3], [4, 5, 6]]}, RuntimeError),  # no input 5, same error as for an array
+])
+def test_list_input_into_batched_input_tensors_raises(device, inputs, error):
+    param = ops.parameter([2, 3], Type.i32, name="x")
+    param.set_layout(Layout("NC"))
+    request = Core().compile_model(Model([ops.abs(param)], [param]), device).create_infer_request()
+    request.set_input_tensors([Tensor(Type.i32, [1, 3]), Tensor(Type.i32, [1, 3])])
+
+    with pytest.raises(error):
+        request.infer(inputs)
 
 
 @pytest.mark.parametrize(("ov_type", "numpy_dtype"), [

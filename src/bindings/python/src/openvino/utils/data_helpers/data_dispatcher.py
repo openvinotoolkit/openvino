@@ -51,16 +51,25 @@ def _to_bf16_view(value: np.ndarray) -> np.ndarray:
     return bits.astype(np.uint16).view(np.float16)
 
 
-def _exact_value(element: Any) -> Union[int, float]:
-    """Return a list element as a Python int or float, which compare with ints exactly."""
-    return element.item() if hasattr(element, "item") else element
+def _input_element_type(request: _InferRequestWrapper, key: Optional[ValidKeys] = None) -> Type:
+    """Return the element type of a model input from its port.
 
-
-def _holds_exactly(dtype: np.dtype, limit: int) -> bool:
-    """Return True if a float dtype represents an integer limit exactly."""
-    with np.errstate(over="ignore"):
-        as_float = dtype.type(limit)
-    return bool(np.isfinite(as_float)) and int(as_float) == limit
+    Unlike get_request_tensor, this does not read the bound tensor, which get_tensor rejects
+    while the input holds a batch of tensors from set_input_tensors.
+    """
+    if key is None:
+        return request.model_inputs[0].get_element_type()
+    elif isinstance(key, int):
+        if not 0 <= key < len(request.model_inputs):
+            # Let the request raise its usual error for a bad index
+            return get_request_tensor(request, key).get_element_type()
+        return request.model_inputs[key].get_element_type()
+    elif isinstance(key, str):
+        return request.get_compiled_model().input(key).get_element_type()
+    elif isinstance(key, ConstOutput):
+        return key.get_element_type()
+    else:
+        raise TypeError(f"Unsupported key type: {type(key)} for Tensor under key: {key}")
 
 
 def _list_to_input_array(value: list, tensor_type: Type) -> Optional[np.ndarray]:
@@ -70,7 +79,6 @@ def _list_to_input_array(value: list, tensor_type: Type) -> Optional[np.ndarray]
     bf16 inputs take the list exactly as they take np.array(list).
     Integer and boolean inputs must hold every value exactly; out-of-range, fractional or non-0/1 values return None.
     Floating-point inputs may round, as numpy does, but must not overflow to infinity.
-    Checks are vectorized. Only float values at an integer limit the float dtype cannot hold are checked one by one.
     """
     try:
         array = np.array(value)
@@ -85,33 +93,24 @@ def _list_to_input_array(value: list, tensor_type: Type) -> Optional[np.ndarray]
         return array
     with np.errstate(all="ignore"):
         if target_dtype.kind == "f":
-            cast = array.astype(target_dtype)
-            return array if np.all(np.isfinite(cast) | ~np.isfinite(array)) else None
-        if array.dtype.kind != "f":
-            # Integers and bools are exact in the list's own dtype, so one comparison checks range and 0/1.
-            cast = array.astype(target_dtype)
-            return cast if np.array_equal(cast, array) else None
-        try:
-            # Built from the original values, so Python ints in a list with floats stay exact (e.g. 2**53 + 1).
-            cast = np.array(value, dtype=target_dtype)
-        except (OverflowError, ValueError, TypeError):
-            return None
-        if not np.array_equal(cast.astype(array.dtype), array):
-            return None
-        if target_dtype.kind != "b":
-            # Out-of-range floats in numpy elements can saturate to the type's limits. A limit that the list's
-            # float dtype cannot hold exactly compares equal once rounded back (e.g. 2.0**31 -> INT32_MAX in
-            # float32), so values at such a limit are re-checked exactly.
+            ok = np.all(np.isfinite(array.astype(target_dtype)) | ~np.isfinite(array))
+        elif target_dtype.kind == "b":
+            ok = np.all((array == 0) | (array == 1))
+        else:
             info = np.iinfo(target_dtype)
-            at_limit = np.zeros(cast.shape, dtype=bool)
-            for limit in (info.min, info.max):
-                if not _holds_exactly(array.dtype, limit):
-                    at_limit |= cast == limit
-            if at_limit.any():
-                originals = np.array(value, dtype=object)[at_limit]
-                if not all(_exact_value(o) == int(c) for o, c in zip(originals, cast[at_limit])):
-                    return None
-        return cast
+            if array.dtype.kind in "biu":
+                in_range = (array >= info.min) & (array <= info.max)  # exact for integers
+            else:
+                # info.max + 1 is a power of two, exact as a float, so values that round up to it are rejected
+                in_range = (array >= info.min) & (array < float(info.max + 1))
+            ok = np.all(np.isfinite(array) & in_range & (array == np.trunc(array)))
+    if not ok:
+        return None
+    try:
+        # Built from the original values, so Python ints in a list with floats stay exact (e.g. 2**53 + 1).
+        return np.array(value, dtype=target_dtype)
+    except (OverflowError, ValueError, TypeError):
+        return None
 
 
 def _is_bf16_convertible(value: np.ndarray) -> bool:
@@ -127,6 +126,18 @@ def _is_bf16_bits(value: np.ndarray) -> bool:
 def _bf16_bits_view(value: np.ndarray) -> np.ndarray:
     """Return the raw bf16 bits of a 2-byte array in native byte order, as the float16 view used by bf16 Tensor.data."""
     return value.astype(value.dtype.newbyteorder("="), copy=False).view(np.float16)
+
+
+def _bf16_tensor(value: np.ndarray) -> Tensor:
+    """Copy an array into a new bf16 Tensor: 2-byte data as raw bf16 bits, other numeric values converted."""
+    tensor = Tensor(Type.bf16, value.shape)
+    if _is_bf16_convertible(value):
+        tensor.data[:] = _to_bf16_view(value)
+    elif _is_bf16_bits(value):
+        tensor.data[:] = _bf16_bits_view(value)
+    else:
+        tensor.data[:] = value.view(Type.bf16.to_dtype())
+    return tensor
 
 
 @singledispatch
@@ -186,14 +197,7 @@ def _(
     # WA for FP16-->BF16 edge-case, always copy.
     # 2-byte data (float16, int16, uint16) is taken as raw bf16 bits, other numeric values are converted.
     if tensor_type == Type.bf16:
-        tensor = Tensor(tensor_type, value.shape)
-        if _is_bf16_convertible(value):
-            tensor.data[:] = _to_bf16_view(value)
-        elif _is_bf16_bits(value):
-            tensor.data[:] = _bf16_bits_view(value)
-        else:
-            tensor.data[:] = value.view(tensor_dtype)
-        return tensor
+        return _bf16_tensor(value)
     # WA for "not writeable" edge-case, always copy.
     if value.flags["WRITEABLE"] is False:
         tensor = Tensor(tensor_type, value.shape)
@@ -213,7 +217,8 @@ def _(
     is_shared: bool = False,
     key: Optional[ValidKeys] = None,
 ) -> Tensor:
-    tensor_type = get_request_tensor(request, key).get_element_type()
+    # The type comes from the input port, so a list can also replace a batch set by set_input_tensors.
+    tensor_type = _input_element_type(request, key)
     # String edge-case -- Tensor class converts the list itself.
     if tensor_type == Type.string:
         return Tensor(value)
@@ -222,7 +227,9 @@ def _(
     array = _list_to_input_array(value, tensor_type)
     if array is None:
         return Tensor(value)
-    return value_to_tensor(array, request, is_shared=False, key=key)
+    if tensor_type == Type.bf16:
+        return _bf16_tensor(array)
+    return Tensor(array, shared_memory=False)
 
 
 @value_to_tensor.register(np.number)
