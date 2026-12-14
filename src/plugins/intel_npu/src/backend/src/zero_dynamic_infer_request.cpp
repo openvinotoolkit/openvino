@@ -22,6 +22,99 @@ ZeroDynamicInferRequest::ZeroDynamicInferRequest(const std::shared_ptr<ZeroInitS
     _logger.setName("ZeroDynamicInferRequest");
 }
 
+void ZeroDynamicInferRequest::predict_output_shapes(std::vector<ov::Shape>& predictedShapes) {
+    // TODO: If current output tensor is not large enough to be compatible with input tensor, need recreate pipeline
+    // But reshape ZeroTensor can be used to avoid recreate pipeline now
+
+    // Predict output shapes based on current inputs. The infer request only deals with tensors/OV shapes;
+    // MemRef packing is done inside the pipeline layer.
+    predictedShapes.clear();
+
+    if (_graph->get_handle() != nullptr && _isTensorChanged) {
+        std::vector<std::shared_ptr<ov::ITensor>> inputTensors(_metadata.inputs.size());
+        std::vector<std::shared_ptr<ov::ITensor>> outputTensors(_metadata.outputs.size());
+
+        // TODO: Support Batch later
+        // Update input Info
+        // A null entry lets the pipeline fall back to the graph metadata max shape.
+        for (size_t i = 0; i < inputTensors.size(); ++i) {
+            const auto& userTensor = get_user_input(i);
+            if (is_batched_input(i)) {
+                inputTensors[i] = get_level_zero_input(i);
+            } else if (userTensor != nullptr) {
+                // If userTensor is set, use userTensor to update memref handle in prediction
+                inputTensors[i] = userTensor._ptr;
+            } else {
+                // If userTensor is not set, use levelZeroTensor
+                inputTensors[i] = get_level_zero_input(i);
+            }
+        }
+        // Update output Info
+        for (size_t i = 0; i < outputTensors.size(); ++i) {
+            const auto& userTensor = _userOutputTensors.at(i);
+            if (userTensor != nullptr) {
+                // If userTensor is set, use userTensor to update memref handle in prediction
+                outputTensors[i] = userTensor._ptr;
+            } else {
+                // If userTensor is not set, use levelZeroTensor
+                outputTensors[i] = _levelZeroOutputTensors.at(i);
+            }
+        }
+
+        predictedShapes = predict_vm_output_shapes(static_cast<npu_vm_runtime_handle_t>(_graph->get_handle()),
+                                                   ensure_execution_context(),
+                                                   _metadata,
+                                                   inputTensors,
+                                                   outputTensors,
+                                                   _logger);
+    }
+}
+
+void ZeroDynamicInferRequest::check_tensor_and_predicted_shapes(const std::vector<ov::Shape>& predictedShapes) {
+    if (predictedShapes.empty()) {
+        _logger.debug("check_tensor_and_predicted_shapes - no output props to check, skip check");
+        return;
+    }
+    // check_tensor in set_tensor already checked the input tensor and output tensor with metadata
+    // Check again here to see if the shape is right compared with predicted shape
+    // If user set output tensor, need check if the tensor is large enough
+    for (size_t i = 0; i < _userOutputTensors.size(); i++) {
+        auto& userTensor = _userOutputTensors.at(i);
+        auto zeroTensor = std::dynamic_pointer_cast<ZeroTensor>(userTensor._ptr);
+        auto& levelZeroTensor = _levelZeroOutputTensors.at(i);
+        if (levelZeroTensor != nullptr && zeroTensor != nullptr && zeroTensor == levelZeroTensor) {
+            // If user output tensor is ZeroTensor, no need check size here
+            // These tensors are allocated by plugin and reshape will used later to resize tensor
+            _logger.debug("check_tensor_and_predicted_shapes - output tensor %zu is ZeroTensor, skip size check", i);
+            continue;
+        }
+
+        const ov::Shape& predictedShape = predictedShapes[i];
+        if (userTensor != nullptr) {
+            // User set output tensor, need check size and throw exception if not large enough
+            if (shape_size(userTensor->get_shape()) < shape_size(predictedShape)) {
+                _logger.error("check_tensor_and_predicted_shapes - user output tensor %zu shape %s is different from "
+                              "predicted shape %s, can not run inference",
+                              i,
+                              userTensor->get_shape().to_string().c_str(),
+                              predictedShape.to_string().c_str());
+                OPENVINO_THROW("User output tensor shape is smaller than predicted shape.");
+            }
+        }
+
+        if (levelZeroTensor != nullptr) {
+            if (shape_size(levelZeroTensor->get_shape()) < shape_size(predictedShape)) {
+                // Local levelZero output tensor is not large enough, reshape will solve issue
+                _logger.debug("check_tensor_and_predicted_shapes - LevelZero output tensor %zu shape %s is smaller "
+                              "than predicted shape %s, need recreate pipeline",
+                              i,
+                              levelZeroTensor->get_shape().to_string().c_str(),
+                              predictedShape.to_string().c_str());
+            }
+        }
+    }
+}
+
 void ZeroDynamicInferRequest::create_pipeline_impl() {
     _logger.debug("create_pipeline_impl - constructing pipeline");
     // Outputs were already allocated and predicted by the base class's allocate_output_tensors()/allocate_tensor(),
@@ -246,99 +339,6 @@ void ZeroDynamicInferRequest::infer_async() {
 
     OV_ITT_TASK_NEXT(ZERO_INFER, "push");
     _pipeline->push();
-}
-
-void ZeroDynamicInferRequest::predict_output_shapes(std::vector<ov::Shape>& predictedShapes) {
-    // TODO: If current output tensor is not large enough to be compatible with input tensor, need recreate pipeline
-    // But reshape ZeroTensor can be used to avoid recreate pipeline now
-
-    // Predict output shapes based on current inputs. The infer request only deals with tensors/OV shapes;
-    // MemRef packing is done inside the pipeline layer.
-    predictedShapes.clear();
-
-    if (_graph->get_handle() != nullptr && _isTensorChanged) {
-        std::vector<std::shared_ptr<ov::ITensor>> inputTensors(_metadata.inputs.size());
-        std::vector<std::shared_ptr<ov::ITensor>> outputTensors(_metadata.outputs.size());
-
-        // TODO: Support Batch later
-        // Update input Info
-        // A null entry lets the pipeline fall back to the graph metadata max shape.
-        for (size_t i = 0; i < inputTensors.size(); ++i) {
-            const auto& userTensor = get_user_input(i);
-            if (is_batched_input(i)) {
-                inputTensors[i] = get_level_zero_input(i);
-            } else if (userTensor != nullptr) {
-                // If userTensor is set, use userTensor to update memref handle in prediction
-                inputTensors[i] = userTensor._ptr;
-            } else {
-                // If userTensor is not set, use levelZeroTensor
-                inputTensors[i] = get_level_zero_input(i);
-            }
-        }
-        // Update output Info
-        for (size_t i = 0; i < outputTensors.size(); ++i) {
-            const auto& userTensor = _userOutputTensors.at(i);
-            if (userTensor != nullptr) {
-                // If userTensor is set, use userTensor to update memref handle in prediction
-                outputTensors[i] = userTensor._ptr;
-            } else {
-                // If userTensor is not set, use levelZeroTensor
-                outputTensors[i] = _levelZeroOutputTensors.at(i);
-            }
-        }
-
-        predictedShapes = predict_vm_output_shapes(static_cast<npu_vm_runtime_handle_t>(_graph->get_handle()),
-                                                   ensure_execution_context(),
-                                                   _metadata,
-                                                   inputTensors,
-                                                   outputTensors,
-                                                   _logger);
-    }
-}
-
-void ZeroDynamicInferRequest::check_tensor_and_predicted_shapes(const std::vector<ov::Shape>& predictedShapes) {
-    if (predictedShapes.empty()) {
-        _logger.debug("check_tensor_and_predicted_shapes - no output props to check, skip check");
-        return;
-    }
-    // check_tensor in set_tensor already checked the input tensor and output tensor with metadata
-    // Check again here to see if the shape is right compared with predicted shape
-    // If user set output tensor, need check if the tensor is large enough
-    for (size_t i = 0; i < _userOutputTensors.size(); i++) {
-        auto& userTensor = _userOutputTensors.at(i);
-        auto zeroTensor = std::dynamic_pointer_cast<ZeroTensor>(userTensor._ptr);
-        auto& levelZeroTensor = _levelZeroOutputTensors.at(i);
-        if (levelZeroTensor != nullptr && zeroTensor != nullptr && zeroTensor == levelZeroTensor) {
-            // If user output tensor is ZeroTensor, no need check size here
-            // These tensors are allocated by plugin and reshape will used later to resize tensor
-            _logger.debug("check_tensor_and_predicted_shapes - output tensor %zu is ZeroTensor, skip size check", i);
-            continue;
-        }
-
-        const ov::Shape& predictedShape = predictedShapes[i];
-        if (userTensor != nullptr) {
-            // User set output tensor, need check size and throw exception if not large enough
-            if (shape_size(userTensor->get_shape()) < shape_size(predictedShape)) {
-                _logger.error("check_tensor_and_predicted_shapes - user output tensor %zu shape %s is different from "
-                              "predicted shape %s, can not run inference",
-                              i,
-                              userTensor->get_shape().to_string().c_str(),
-                              predictedShape.to_string().c_str());
-                OPENVINO_THROW("User output tensor shape is smaller than predicted shape.");
-            }
-        }
-
-        if (levelZeroTensor != nullptr) {
-            if (shape_size(levelZeroTensor->get_shape()) < shape_size(predictedShape)) {
-                // Local levelZero output tensor is not large enough, reshape will solve issue
-                _logger.debug("check_tensor_and_predicted_shapes - LevelZero output tensor %zu shape %s is smaller "
-                              "than predicted shape %s, need recreate pipeline",
-                              i,
-                              levelZeroTensor->get_shape().to_string().c_str(),
-                              predictedShape.to_string().c_str());
-            }
-        }
-    }
 }
 
 void ZeroDynamicInferRequest::prepare_outputs() {
