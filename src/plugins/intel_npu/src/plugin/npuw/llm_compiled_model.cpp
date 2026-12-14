@@ -1188,13 +1188,24 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
                     "=DYNAMIC): integer KV-cache compression needs the unrolled (decomposed) SDPA. "
                     "Use a STATIC, PYRAMID or HFA attention hint, or an f16 KV-cache.");
 
+    // TODO: integer KV-cache compression does not support SDPA kept as a single node yet.
+    const bool decompose_sdpa = m_cfg.get<::intel_npu::NPUW_ATTN_DECOMPOSE_SDPA>();
+    OPENVINO_ASSERT(!kv_cache_integer_storage || decompose_sdpa,
+                    "KV-cache precision ",
+                    kv_kache_storage_type,
+                    " is not supported with NPUW_ATTN_DECOMPOSE_SDPA=NO: integer KV-cache compression needs "
+                    "the unrolled (decomposed) SDPA. Enable NPUW_ATTN_DECOMPOSE_SDPA or use an f16 KV-cache.");
+
+    // TODO: Whisper does not support SDPA kept as a single node yet (cross-attention V layout).
+    OPENVINO_ASSERT(!m_is_whisper || decompose_sdpa,
+                    "NPUW_ATTN_DECOMPOSE_SDPA=NO is not supported for Whisper models.");
+
     const bool optimize_v_tensors = m_cfg.get<::intel_npu::NPUW_LLM_OPTIMIZE_V_TENSORS>();
     if (optimize_v_tensors) {
         LOG_DEBUG("Check and apply opt layout");
         LOG_BLOCK();
         // Only optimize V tensors for static attention types
         if (!generate_attn_dyn) {
-            const bool decompose_sdpa = m_cfg.get<::intel_npu::NPUW_ATTN_DECOMPOSE_SDPA>();
             // Apply optimization to all variants and track results
             size_t optimized_count = 0;
             for (auto& model_variant : generate_model_variants) {
