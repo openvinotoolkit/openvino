@@ -33,6 +33,7 @@
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/softmax.hpp"
+#include "openvino/op/squeeze.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/op/util/op_types.hpp"
@@ -233,17 +234,109 @@ std::shared_ptr<ov::op::v0::Parameter> ov::npuw::util::trace_back_to_parameter(s
     return ov::as_type_ptr<ov::op::v0::Parameter>(node);
 }
 
+namespace {
+bool is_lossless_integral_convert(const ov::element::Type& src, const ov::element::Type& dst) {
+    if (!src.is_integral_number() || !dst.is_integral_number()) {
+        return false;
+    }
+    if (src == dst) {
+        return true;
+    }
+    if (src.is_signed() == dst.is_signed()) {
+        return dst.bitwidth() >= src.bitwidth();
+    }
+    // Unsigned -> signed is lossless only when strictly wider; signed -> unsigned can wrap negatives.
+    return !src.is_signed() && dst.is_signed() && dst.bitwidth() > src.bitwidth();
+}
+
+bool is_singleton_1d_shape(const ov::PartialShape& shape, std::optional<int64_t> expected_elements) {
+    if (!shape.is_static()) {
+        return false;
+    }
+    const auto static_shape = shape.get_shape();
+    size_t non_unit_dims = 0;
+    for (const auto d : static_shape) {
+        if (d != 1) {
+            ++non_unit_dims;
+        }
+    }
+    if (non_unit_dims > 1) {
+        return false;
+    }
+    if (expected_elements.has_value()) {
+        return static_cast<int64_t>(ov::shape_size(static_shape)) == *expected_elements;
+    }
+    return true;
+}
+}  // namespace
+
+std::shared_ptr<ov::op::v0::Parameter> ov::npuw::util::trace_back_length_parameter(
+    std::shared_ptr<ov::Node> node,
+    std::optional<int64_t> expected_elements) {
+    bool saw_shape_view = false;
+    while (node && !ov::is_type<ov::op::v0::Parameter>(node)) {
+        if (auto cvt = ov::as_type_ptr<ov::op::v0::Convert>(node)) {
+            if (!is_lossless_integral_convert(cvt->get_input_element_type(0), cvt->get_destination_type())) {
+                return nullptr;
+            }
+            node = cvt->input_value(0).get_node_shared_ptr();
+            continue;
+        }
+        const bool is_shape_view =
+            ov::is_type_any_of<ov::op::v1::Reshape, ov::op::v0::Unsqueeze, ov::op::v0::Squeeze, ov::op::v15::Squeeze>(
+                node);
+        if (!is_shape_view) {
+            return nullptr;
+        }
+        for (size_t i = 1; i < node->get_input_size(); ++i) {
+            if (!ov::op::util::is_constant(node->input_value(i).get_node_shared_ptr())) {
+                return nullptr;
+            }
+        }
+        saw_shape_view = true;
+        node = node->input_value(0).get_node_shared_ptr();
+    }
+    auto param = ov::as_type_ptr<ov::op::v0::Parameter>(node);
+    if (!param) {
+        return nullptr;
+    }
+    if (!param->get_element_type().is_integral_number()) {
+        return nullptr;
+    }
+    if (saw_shape_view && !is_singleton_1d_shape(param->get_partial_shape(), expected_elements)) {
+        return nullptr;
+    }
+    if (expected_elements.has_value() && param->get_partial_shape().is_static() &&
+        static_cast<int64_t>(ov::shape_size(param->get_shape())) != *expected_elements) {
+        return nullptr;
+    }
+    return param;
+}
+
 std::shared_ptr<ov::op::v0::Result> ov::npuw::util::trace_forward_to_result(const ov::Output<ov::Node>& output) {
     ov::Output<ov::Node> current = output;
     while (true) {
         const auto& targets = current.get_target_inputs();
+        if (targets.empty()) {
+            return nullptr;
+        }
+        // Prefer a direct Result sink even when sibling consumers (e.g. ShapeOf) also read this output.
+        std::shared_ptr<ov::op::v0::Result> direct_result;
+        for (const auto& target : targets) {
+            if (auto result = ov::as_type_ptr<ov::op::v0::Result>(target.get_node()->shared_from_this())) {
+                if (direct_result) {
+                    return nullptr;
+                }
+                direct_result = std::move(result);
+            }
+        }
+        if (direct_result) {
+            return direct_result;
+        }
         if (targets.size() != 1) {
             return nullptr;
         }
         auto node = targets.begin()->get_node()->shared_from_this();
-        if (auto result = ov::as_type_ptr<ov::op::v0::Result>(node)) {
-            return result;
-        }
         if (node->get_output_size() != 1) {
             return nullptr;
         }
