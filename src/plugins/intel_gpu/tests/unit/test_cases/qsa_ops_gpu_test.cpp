@@ -2306,6 +2306,39 @@ TEST(qsa_ops_gpu_test, gqa_paged_pair_decode_steps_alternate_input_buffers) {
                           InputBuffers::Alternate);
 }
 
+// Small multi-token speculative verification windows (MTP k=1/2, DFlash-8):
+// score_partition + topk_decode avoids 1-WG score_dpas under-occupancy up to 8 tokens,
+// and attention_gqa_split avoids low-WG non-split GQA up to 6 tokens once enough history exists.
+TEST(qsa_ops_gpu_test, gqa_paged_speculative_verify_routes_to_partition_and_split) {
+    const route expected = xmx_routes_enabled() ? decode_gqa : fused_scalar;
+    run_pair_test(true, gqa_dims(), 2103, 2, Positions::Sequential, expected, 3e-3f);
+    run_pair_test(true, gqa_dims(), 2103, 3, Positions::Sequential, expected, 3e-3f);
+}
+
+TEST(qsa_ops_gpu_test, gqa_paged_speculative_verify_8tok_splits_indexer_only) {
+    const route expected = xmx_routes_enabled() ? route{IndexerPath::Decode, AttnPath::GqaDpas} : fused_scalar;
+    run_pair_test(true, gqa_dims(), 2103, 8, Positions::Sequential, expected, 3e-3f);
+}
+
+TEST(qsa_ops_gpu_test, gqa_dense_speculative_verify_routes_to_partition_and_split) {
+    const route expected = xmx_routes_enabled() ? decode_gqa : fused_scalar;
+    run_pair_test(false, gqa_dims(), 2103, 2, Positions::Sequential, expected, 3e-3f);
+}
+
+TEST(qsa_ops_gpu_test, gqa_paged_pair_dynamic_shapes_speculative_verify) {
+    const route spec_split = xmx_routes_enabled() ? decode_gqa : fused_scalar;
+    const route spec_idx_only = xmx_routes_enabled() ? route{IndexerPath::Decode, AttnPath::GqaDpas} : fused_scalar;
+    const std::vector<dynamic_step> steps = {
+        {2051, 17, dpas_gqa},
+        {2068, 1, decode_gqa},
+        {2069, 2, spec_split},
+        {2071, 3, spec_split},
+        {2074, 8, spec_idx_only},
+        {40, 2, spec_idx_only},
+    };
+    run_dynamic_pair_test(true, gqa_dims(), steps, 3e-3f);
+}
+
 // ---------------------------------------------------------------------------
 // SparseSDPA over K/V buffers whose sequence axis is padded past the logical history,
 // as a KVCache producer hands them over: the kernels must step by the allocated pitch.

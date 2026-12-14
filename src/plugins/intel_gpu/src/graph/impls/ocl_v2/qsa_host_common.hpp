@@ -189,6 +189,12 @@ inline constexpr size_t dpas_wide_cols = 32;
 inline constexpr size_t gqa_workers = 4;
 inline constexpr size_t split_partitions = 16;
 inline constexpr size_t gqa_split_partitions = 64;
+// Small multi-token calls (e.g., MTP / speculative verification windows) leave the systolic score
+// tile (1 WG per 16 tokens) and non-split GQA attention (tokens * H_kv WGs) severely under-occupied;
+// route them to the partition-parallel decode kernels once enough history exists.
+inline constexpr size_t partition_score_max_tokens = 8;
+inline constexpr size_t gqa_split_max_tokens = 6;
+inline constexpr size_t gqa_split_min_kv = 512;
 
 inline size_t split_reduce_cols(size_t v_head_size) {
     return v_head_size % 32 == 0 ? 32 : 16;
