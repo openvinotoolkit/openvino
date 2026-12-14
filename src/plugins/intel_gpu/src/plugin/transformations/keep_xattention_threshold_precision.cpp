@@ -44,8 +44,7 @@ KeepXAttentionThresholdPrecision::KeepXAttentionThresholdPrecision(bool prevent_
                 const auto producer = source.get_node_shared_ptr();
                 if (ov::is_type<ov::op::v0::Constant>(producer) || ov::is_type<ov::op::v0::Parameter>(producer)) {
                     ov::disable_conversion(producer, type, ov::element::bf16);
-                } else if (!ov::is_conversion_disabled(producer, type, ov::element::bf16) ||
-                           !ov::is_type<ov::op::v0::Convert>(producer)) {
+                } else if (!ov::is_conversion_disabled(producer, type, ov::element::bf16) || !ov::is_type<ov::op::v0::Convert>(producer)) {
                     auto convert = std::make_shared<ov::op::v0::Convert>(source, type);
                     ov::copy_runtime_info(producer, convert);
                     ov::disable_conversion(convert, type, ov::element::bf16);
