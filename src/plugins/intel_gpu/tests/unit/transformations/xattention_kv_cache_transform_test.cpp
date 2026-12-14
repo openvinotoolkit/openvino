@@ -12,8 +12,10 @@
 #include <utility>
 #include <vector>
 
+#include "../../../src/plugin/transformations_pipeline.cpp"
 #include "intel_gpu/op/fully_connected_compressed.hpp"
 #include "intel_gpu/op/placeholder.hpp"
+#include "intel_gpu/op/sdpa.hpp"
 #include "intel_gpu/plugin/remote_context.hpp"
 #include "intel_gpu/plugin/transformations_pipeline.hpp"
 #include "intel_gpu/runtime/execution_config.hpp"
@@ -21,17 +23,17 @@
 #include "openvino/core/node_vector.hpp"
 #include "openvino/core/partial_shape.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/group_query_attention.hpp"
 #include "openvino/op/paged_attention.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/op/scaled_dot_product_attention.hpp"
 #include "openvino/op/slice.hpp"
 #include "openvino/pass/manager.hpp"
-#include "openvino/runtime/internal_properties.hpp"
 #include "openvino/runtime/intel_gpu/properties.hpp"
+#include "openvino/runtime/internal_properties.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "ov_ops/dynamic_quantize.hpp"
 #include "test_utils.h"
-
-#include "../../../src/plugin/transformations_pipeline.cpp"
 
 using namespace tests;
 
@@ -587,5 +589,137 @@ INSTANTIATE_TEST_SUITE_P(smoke_PagedAttentionKCacheLayout,
                                          KCacheLayoutParams{ov::element::f32, ov::internal::CacheQuantMode::BY_TOKEN, false, false, ov::element::f32},
                                          KCacheLayoutParams{ov::element::i8, ov::internal::CacheQuantMode::BY_TOKEN, false, false, ov::element::f32},
                                          KCacheLayoutParams{ov::element::i8, ov::internal::CacheQuantMode::BY_CHANNEL, false, false, ov::element::f32}));
+
+namespace {
+
+std::shared_ptr<ov::Model> create_gqa_pipeline_model(bool per_channel_i8_kv) {
+    constexpr int64_t num_heads = 4;
+    constexpr int64_t kv_num_heads = 2;
+    constexpr int64_t head_size = 64;
+    const auto f16 = ov::element::f16;
+    const auto cache_dt = per_channel_i8_kv ? ov::element::i8 : f16;
+
+    auto query = std::make_shared<v0::Parameter>(f16, PartialShape{1, num_heads, -1, head_size});
+    auto key = std::make_shared<v0::Parameter>(f16, PartialShape{1, kv_num_heads, -1, head_size});
+    auto value = std::make_shared<v0::Parameter>(f16, PartialShape{1, kv_num_heads, -1, head_size});
+    auto past_key = std::make_shared<v0::Parameter>(cache_dt, PartialShape{1, kv_num_heads, -1, head_size});
+    auto past_value = std::make_shared<v0::Parameter>(cache_dt, PartialShape{1, kv_num_heads, -1, head_size});
+    auto seqlens_k = std::make_shared<v0::Parameter>(ov::element::i32, PartialShape{1});
+    auto total_sequence_length = std::make_shared<v0::Parameter>(ov::element::i32, PartialShape{});
+
+    OutputVector inputs(16);
+    inputs[0] = query;
+    inputs[1] = key;
+    inputs[2] = value;
+    inputs[3] = past_key;
+    inputs[4] = past_value;
+    inputs[5] = seqlens_k;
+    inputs[6] = total_sequence_length;
+    for (size_t i = 7; i <= 15; ++i) {
+        inputs[i] = v0::Constant::create(f16, Shape{0}, {});
+    }
+    ParameterVector params{query, key, value, past_key, past_value, seqlens_k, total_sequence_length};
+    if (per_channel_i8_kv) {
+        auto key_scale = std::make_shared<v0::Parameter>(f16, PartialShape{kv_num_heads * head_size});
+        auto value_scale = std::make_shared<v0::Parameter>(f16, PartialShape{kv_num_heads * head_size});
+        inputs[12] = key_scale;
+        inputs[13] = value_scale;
+        params.push_back(key_scale);
+        params.push_back(value_scale);
+    }
+
+    using QuantType = ov::op::internal::GroupQueryAttentionQuantType;
+    auto gqa = std::make_shared<ov::op::internal::GroupQueryAttention>(inputs,
+                                                                       num_heads,
+                                                                       kv_num_heads,
+                                                                       0.0f,
+                                                                       false,
+                                                                       false,
+                                                                       per_channel_i8_kv ? 8 : 0,
+                                                                       per_channel_i8_kv ? QuantType::PER_CHANNEL : QuantType::NONE,
+                                                                       per_channel_i8_kv ? QuantType::PER_CHANNEL : QuantType::NONE,
+                                                                       64,
+                                                                       false,
+                                                                       false,
+                                                                       true,
+                                                                       0.0f,
+                                                                       1e-6f,
+                                                                       ov::op::internal::GroupQueryAttentionQKOutput::NONE);
+
+    return std::make_shared<Model>(OutputVector{gqa->output(0), gqa->output(1), gqa->output(2)}, params);
+}
+
+}  // namespace
+
+TEST(GQATransformPipelineTest, EnableSdpaOptimizationFalseDecomposesGQA) {
+    auto& engine = get_test_engine();
+    auto context = std::make_shared<ov::intel_gpu::RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
+    auto model = create_gqa_pipeline_model(false);
+
+    auto config = get_test_default_config(engine);
+    config.set_user_property(ov::intel_gpu::hint::enable_sdpa_optimization(false));
+    config.finalize(context.get(), model.get());
+
+    ov::intel_gpu::TransformationsPipeline pipeline(config, context);
+    pipeline.apply(model);
+
+    EXPECT_FALSE(has_node_type(model, "GroupQueryAttention"));
+    EXPECT_FALSE(has_node_type(model, "ScaledDotProductAttention"));
+    EXPECT_FALSE(has_node_type(model, "SDPA"));
+}
+
+TEST(GQATransformPipelineTest, DisableSdpaMicroOrF32SkipsCompressedKVSDPA) {
+    auto& engine = get_test_engine();
+    auto context = std::make_shared<ov::intel_gpu::RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
+
+    for (const auto& [enable_micro, infer_prec] : std::vector<std::pair<bool, ov::element::Type>>{
+             {false, ov::element::f16},
+             {true, ov::element::f32},
+         }) {
+        auto model = create_gqa_pipeline_model(true);
+        auto config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::enable_sdpa_micro(enable_micro));
+        config.set_user_property(ov::hint::inference_precision(infer_prec));
+        config.finalize(context.get(), model.get());
+
+        ov::intel_gpu::TransformationsPipeline pipeline(config, context);
+        pipeline.apply(model);
+
+        EXPECT_FALSE(has_node_type(model, "GroupQueryAttention"));
+        std::shared_ptr<ov::intel_gpu::op::SDPA> gpu_sdpa;
+        for (const auto& node : model->get_ordered_ops()) {
+            if (auto sdpa = ov::as_type_ptr<ov::intel_gpu::op::SDPA>(node)) {
+                gpu_sdpa = sdpa;
+            }
+        }
+        ASSERT_NE(gpu_sdpa, nullptr);
+        EXPECT_FALSE(gpu_sdpa->get_kv_compressed()) << "enable_micro=" << enable_micro << ", infer_prec=" << infer_prec;
+    }
+}
+
+TEST(GQATransformPipelineTest, BroadcastOrDynamicSinkDecomposesSDPA) {
+    auto& engine = get_test_engine();
+    auto context = std::make_shared<ov::intel_gpu::RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
+
+    for (const auto& sink_shape : std::vector<PartialShape>{{1, 1, 1, 1}, {4, 1, 1, 1}, {1, -1, 1, 1}}) {
+        auto q = std::make_shared<v0::Parameter>(ov::element::f16, PartialShape{4, 4, -1, 64});
+        auto k = std::make_shared<v0::Parameter>(ov::element::f16, PartialShape{4, 4, -1, 64});
+        auto v = std::make_shared<v0::Parameter>(ov::element::f16, PartialShape{4, 4, -1, 64});
+        auto mask = v0::Constant::create(ov::element::f16, Shape{}, {0.0f});
+        auto scale = v0::Constant::create(ov::element::f16, Shape{}, {0.125f});
+        auto sink = std::make_shared<v0::Parameter>(ov::element::f16, sink_shape);
+        auto sdpa = std::make_shared<ov::op::v13::ScaledDotProductAttention>(q, k, v, mask, scale, sink, false);
+        auto model = std::make_shared<Model>(OutputVector{sdpa}, ParameterVector{q, k, v, sink});
+
+        auto config = get_test_default_config(engine);
+        config.finalize(context.get(), model.get());
+
+        ov::intel_gpu::TransformationsPipeline pipeline(config, context);
+        pipeline.apply(model);
+
+        EXPECT_FALSE(has_node_type(model, "ScaledDotProductAttention")) << "sink_shape=" << sink_shape;
+        EXPECT_FALSE(has_node_type(model, "SDPA")) << "sink_shape=" << sink_shape;
+    }
+}
 
 }  // namespace ov::test::intel_gpu
