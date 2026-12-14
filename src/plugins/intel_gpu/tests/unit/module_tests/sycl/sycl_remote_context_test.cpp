@@ -298,6 +298,44 @@ TEST(sycl_remote_tensor, shares_user_sub_buffer_larger_than_tensor) {
     EXPECT_EQ(std::vector<float>(dst_data, dst_data + count), user_values);
 }
 
+// The buffer shared by the user can be larger than the tensor, and the storage beyond the tensor belongs to the application.
+TEST(sycl_remote_tensor, fill_does_not_touch_storage_beyond_tensor) {
+    auto ctx = create_sycl_test_context();
+    auto context = create_sycl_remote_context(ctx);
+
+    const ov::Shape shape{4, 5};
+    const auto count = ov::shape_size(shape);
+    const auto tensor_bytes = count * sizeof(float);
+    const auto& device = cldnn::downcast<const cldnn::sycl::sycl_engine>(*ctx.sycl_test_engine).get_sycl_device();
+    const size_t alignment = std::max<size_t>(device.get_info<::sycl::info::device::mem_base_addr_align>() / 8, 1);
+    const size_t offset = (tensor_bytes + alignment - 1) / alignment * alignment;
+    ::sycl::buffer<std::byte, 1> parent{::sycl::range<1>(offset + 2 * tensor_bytes)};
+    ::sycl::buffer<std::byte, 1> sub_buffer(parent, ::sycl::id<1>(offset), ::sycl::range<1>(2 * tensor_bytes));
+    ::sycl::buffer<std::byte, 1> plain_buffer{::sycl::range<1>(2 * tensor_bytes)};
+
+    for (auto* user_buffer : {&plain_buffer, &sub_buffer}) {
+        SCOPED_TRACE(user_buffer->is_sub_buffer() ? "sub-buffer" : "buffer");
+        const auto sentinel = static_cast<std::byte>(0xAB);
+        {
+            ::sycl::host_accessor acc(*user_buffer, ::sycl::write_only);
+            std::fill(acc.begin(), acc.end(), sentinel);
+        }
+
+        ov::SoPtr<ov::IRemoteTensor> tensor;
+        OV_ASSERT_NO_THROW(tensor = context->create_tensor(ov::element::f32, shape, sycl_buffer_params(user_buffer)));
+        auto remote_tensor = std::dynamic_pointer_cast<RemoteTensorImpl>(tensor._ptr);
+        ASSERT_NE(remote_tensor, nullptr);
+
+        auto stream = ctx.sycl_test_engine->create_stream(::tests::get_test_default_config(*ctx.sycl_test_engine));
+        OV_ASSERT_NO_THROW(remote_tensor->get_original_memory()->fill(*stream, static_cast<unsigned char>(0), {}, true));
+
+        ::sycl::host_accessor acc(*user_buffer, ::sycl::read_only);
+        for (size_t i = 0; i < 2 * tensor_bytes; i++) {
+            ASSERT_EQ(acc[i], i < tensor_bytes ? std::byte{0} : sentinel) << "byte " << i;
+        }
+    }
+}
+
 TEST(sycl_remote_tensor, shares_reinterpreted_typed_buffer) {
     auto ctx = create_sycl_test_context();
     auto context = create_sycl_remote_context(ctx);

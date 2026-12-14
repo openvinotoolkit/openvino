@@ -143,7 +143,8 @@ event::ptr gpu_buffer::fill(stream& stream, unsigned char pattern, const std::ve
             if (!sycl_dep_events.empty()) {
                 cgh.depends_on(sycl_dep_events);
             }
-            auto acc = _buffer.get_access<::sycl::access::mode::write>(cgh);
+            // _buffer can be larger than the memory when it is a buffer shared by the user, so only fill the memory
+            ::sycl::accessor<std::byte, 1, ::sycl::access::mode::write> acc(_buffer, cgh, ::sycl::range<1>(_bytes_count));
             cgh.fill(acc, static_cast<std::byte>(pattern));
         });
 
