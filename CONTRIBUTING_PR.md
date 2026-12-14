@@ -30,7 +30,8 @@
   still in progress. Please mark it as ready for review once the work is
   finalized and the relevant checks are complete.
 * Use an AI-assisted review using the [OpenVINO code review skill](.claude/skills/code-review/SKILL.md)
-  and consider AI review remarks.  
+  and consider AI review remarks. Agents must run this skill before marking a PR ready for review. Run
+  it in a fresh context (a sub-agent or a new session), not in the session that wrote the changes. 
 
 
 ## Ensure Change Quality
