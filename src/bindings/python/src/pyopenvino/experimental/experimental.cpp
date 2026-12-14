@@ -4,11 +4,17 @@
 
 #include "pyopenvino/experimental/experimental.hpp"
 
+#include <pybind11/stl.h>
+
 #include "openvino/core/bound_evaluation_util.hpp"
 #include "openvino/core/descriptor_tensor.hpp"
 #include "openvino/core/validation_util.hpp"
+#include "transformations/rt_info/disable_precision_conversion.hpp"
 
 namespace py = pybind11;
+
+template <typename... Args>
+using overload_cast_ = pybind11::detail::overload_cast_impl<Args...>;
 
 void regmodule_experimental(py::module m) {
     py::module m_dev = m.def_submodule("experimental", "openvino.experimental submodule");
@@ -68,4 +74,141 @@ void regmodule_experimental(py::module m) {
                     :param partial_shape: A new partial shape of the tensor desriptor.
                     :type partial_shape: openvino.PartialShape
                 )");
+
+    using NodePtr = std::shared_ptr<ov::Node>;
+    using ov::element::Type;
+    using ov::element::TypeVector;
+
+    m_dev.def("disable_conversion",
+              overload_cast_<const NodePtr&, const Type&>()(&ov::disable_conversion),
+              py::arg("node").none(false),
+              py::arg("to_type"),
+              R"(
+                Keeps a node in its original precision: marks it so that it is not converted
+                to `to_type` (from any type), e.g. by the f16 compression a GPU applies under
+                the f16 inference precision hint.
+
+                Python equivalent of the C++ `ov::disable_conversion(node, to)`.
+
+                :param node: The node to mark.
+                :type node: openvino.Node
+                :param to_type: The element type the node must not be converted to, e.g. `Type.f16`.
+                :type to_type: openvino.Type
+            )");
+
+    m_dev.def("disable_conversion",
+              overload_cast_<const NodePtr&, const Type&, const Type&>()(&ov::disable_conversion),
+              py::arg("node").none(false),
+              py::arg("from_type"),
+              py::arg("to_type"),
+              R"(
+                Marks a node so that it is not converted from `from_type` to `to_type`.
+
+                :param node: The node to mark.
+                :type node: openvino.Node
+                :param from_type: The source element type.
+                :type from_type: openvino.Type
+                :param to_type: The target element type.
+                :type to_type: openvino.Type
+            )");
+
+    m_dev.def("disable_conversion",
+              overload_cast_<const NodePtr&, const TypeVector&, const TypeVector&>()(&ov::disable_conversion),
+              py::arg("node").none(false),
+              py::arg("from_types"),
+              py::arg("to_types"),
+              R"(
+                Marks a node so that it is not converted from any of `from_types` to any of `to_types`.
+
+                :param node: The node to mark.
+                :type node: openvino.Node
+                :param from_types: The source element types.
+                :type from_types: list[openvino.Type]
+                :param to_types: The target element types.
+                :type to_types: list[openvino.Type]
+            )");
+
+    m_dev.def("enable_conversion",
+              overload_cast_<const NodePtr&, const Type&>()(&ov::enable_conversion),
+              py::arg("node").none(false),
+              py::arg("to_type"),
+              R"(
+                Removes a mark set by `disable_conversion(node, to_type)`.
+
+                :param node: The node to unmark.
+                :type node: openvino.Node
+                :param to_type: The target element type.
+                :type to_type: openvino.Type
+            )");
+
+    m_dev.def("enable_conversion",
+              overload_cast_<const NodePtr&, const Type&, const Type&>()(&ov::enable_conversion),
+              py::arg("node").none(false),
+              py::arg("from_type"),
+              py::arg("to_type"),
+              R"(
+                Removes a mark set by `disable_conversion(node, from_type, to_type)`.
+
+                :param node: The node to unmark.
+                :type node: openvino.Node
+                :param from_type: The source element type.
+                :type from_type: openvino.Type
+                :param to_type: The target element type.
+                :type to_type: openvino.Type
+            )");
+
+    m_dev.def("enable_conversion",
+              overload_cast_<const NodePtr&, const TypeVector&, const TypeVector&>()(&ov::enable_conversion),
+              py::arg("node").none(false),
+              py::arg("from_types"),
+              py::arg("to_types"),
+              R"(
+                Removes the marks set by `disable_conversion(node, from_types, to_types)`.
+
+                :param node: The node to unmark.
+                :type node: openvino.Node
+                :param from_types: The source element types.
+                :type from_types: list[openvino.Type]
+                :param to_types: The target element types.
+                :type to_types: list[openvino.Type]
+            )");
+
+    m_dev.def(
+        "is_conversion_disabled",
+        [](const NodePtr& node, const Type& to_type) {
+            return ov::is_conversion_disabled(node, to_type);
+        },
+        py::arg("node").none(false),
+        py::arg("to_type"),
+        R"(
+                Checks whether converting the node to `to_type` is disabled.
+
+                :param node: The node to check.
+                :type node: openvino.Node
+                :param to_type: The target element type.
+                :type to_type: openvino.Type
+                :return: True if the conversion is disabled.
+                :rtype: bool
+            )");
+
+    m_dev.def(
+        "is_conversion_disabled",
+        [](const NodePtr& node, const Type& from_type, const Type& to_type) {
+            return ov::is_conversion_disabled(node, from_type, to_type);
+        },
+        py::arg("node").none(false),
+        py::arg("from_type"),
+        py::arg("to_type"),
+        R"(
+                Checks whether converting the node from `from_type` to `to_type` is disabled.
+
+                :param node: The node to check.
+                :type node: openvino.Node
+                :param from_type: The source element type.
+                :type from_type: openvino.Type
+                :param to_type: The target element type.
+                :type to_type: openvino.Type
+                :return: True if the conversion is disabled.
+                :rtype: bool
+            )");
 }

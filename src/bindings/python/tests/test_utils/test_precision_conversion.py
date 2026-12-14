@@ -8,7 +8,7 @@ import pytest
 import openvino as ov
 import openvino.opset13 as ops
 from openvino import Core, Model, PartialShape, Type
-from openvino.utils import disable_conversion, enable_conversion, is_conversion_disabled
+from openvino.experimental import disable_conversion, enable_conversion, is_conversion_disabled
 from tests.utils.helpers import create_filenames_for_ir
 
 
@@ -81,6 +81,24 @@ def test_disable_conversion_keeps_node_precise_in_compiled_model(device):
     compiled = core.compile_model(model, device, {"INFERENCE_PRECISION_HINT": "f16"})
     result = compiled(np.full([1, 4], 300.0, dtype=np.float32))[0]
     assert np.allclose(result, 90000.0)
+
+
+def test_disable_conversion_keeps_conv_head_precise_in_compiled_model(device):
+    # A 1x1 convolution head with a bias whose output (300 * 250 + 10 = 75010) overflows f16, as in models trained in
+    # bf16. There is no x * x to match here, so the head has to be marked explicitly.
+    if device != "GPU":
+        pytest.skip("checks the GPU f16 inference path that honors DisablePrecisionConversion")
+    param = ops.parameter(PartialShape([1, 1, 4, 4]), dtype=np.float32, name="data")
+    weights = ops.constant(np.full([1, 1, 1, 1], 250.0, dtype=np.float32))
+    conv = ops.convolution(param, weights, [1, 1], [0, 0], [0, 0], [1, 1], name="head_conv")
+    head = ops.add(conv, ops.constant(np.full([1, 1, 1, 1], 10.0, dtype=np.float32)), name="head_bias")
+    model = Model(head, [param], "conv_head")
+    for node in (conv, head):
+        disable_conversion(node, Type.f16)
+
+    compiled = Core().compile_model(model, device, {"INFERENCE_PRECISION_HINT": "f16"})
+    result = compiled(np.full([1, 1, 4, 4], 300.0, dtype=np.float32))[0]
+    assert np.allclose(result, 75010.0)
 
 
 @pytest.mark.parametrize(
