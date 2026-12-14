@@ -460,8 +460,8 @@ std::vector<ov::Shape> predict_vm_output_shapes(npu_vm_runtime_handle_t vmRuntim
     if (logger.level() >= ov::log::Level::DEBUG) {
         for (size_t i = 0; i < predictedShapes.size(); ++i) {
             logger.debug("predict_vm_output_shapes - output %zu predicted shape: %s",
-                        i,
-                        predictedShapes[i].to_string().c_str());
+                         i,
+                         predictedShapes[i].to_string().c_str());
         }
     }
     return predictedShapes;
