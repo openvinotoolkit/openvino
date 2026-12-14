@@ -19,10 +19,13 @@ RUN apt-get update && \
     apt-get install software-properties-common && \
     add-apt-repository --yes --no-update ppa:git-core/ppa && \
     add-apt-repository --yes --no-update ppa:deadsnakes/ppa && \
+    add-apt-repository --yes --no-update ppa:kobuk-team/intel-graphics && \
     apt-get update && \
     apt-get install \
         curl \
         git \
+        libze-dev \
+        libze1 \
         ca-certificates \
         gpg-agent \
         tzdata \
