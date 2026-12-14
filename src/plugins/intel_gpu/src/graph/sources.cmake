@@ -106,6 +106,7 @@ set(GPU_GRAPH_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/group_normalization.cpp
     ${CMAKE_CURRENT_LIST_DIR}/grouped_matmul.cpp
     ${CMAKE_CURRENT_LIST_DIR}/gru_seq.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/histc.cpp
     ${CMAKE_CURRENT_LIST_DIR}/hyper_connection_post.cpp
     ${CMAKE_CURRENT_LIST_DIR}/hyper_connection_pre.cpp
     ${CMAKE_CURRENT_LIST_DIR}/include/activation_inst.h
@@ -158,6 +159,7 @@ set(GPU_GRAPH_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/include/group_normalization_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/grouped_matmul_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/gru_seq_inst.h
+    ${CMAKE_CURRENT_LIST_DIR}/include/histc_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/hyper_connection_post_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/hyper_connection_pre_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/input_layout_inst.h
@@ -328,6 +330,7 @@ set(GPU_GRAPH_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/registry/group_normalization_impls.cpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/grouped_matmul_impls.cpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/gru_seq_impls.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/registry/histc_impls.cpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/hyper_connection_post_impls.cpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/hyper_connection_pre_impls.cpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/implementation_manager.cpp
