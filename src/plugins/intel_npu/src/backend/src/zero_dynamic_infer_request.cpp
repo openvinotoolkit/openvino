@@ -45,11 +45,11 @@ npu_vm_runtime_execution_context_handle_t ZeroDynamicInferRequest::ensure_execut
                                       ? ZeroCmdQueuePool::getInstance().getCommandQueue(_initStructs, commandQueueDesc)
                                       : nullptr;
         _executionContext->ensure(static_cast<npu_vm_runtime_handle_t>(_graph->get_handle()),
-                                 _initStructs->getContext(),
-                                 _initStructs->getDevice(),
-                                 commandQueue,
-                                 _initStructs->getGraphDdiTable().getImpl(),
-                                 _initStructs->getCommandQueueDdiTable().getImpl());
+                                  _initStructs->getContext(),
+                                  _initStructs->getDevice(),
+                                  commandQueue,
+                                  _initStructs->getGraphDdiTable().getImpl(),
+                                  _initStructs->getCommandQueueDdiTable().getImpl());
     }
     return _executionContext->handle();
 }
