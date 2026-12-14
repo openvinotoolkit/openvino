@@ -134,6 +134,7 @@ struct weightless_cache_manager {
     }
 
     void set_const_program() { from_const_program = true; }
+    bool is_from_const_program() const { return from_const_program; }
 
     bool save(BinaryOutputBuffer& ob, size_t data_size) const {
         if (!do_weightless_caching && !from_const_program) {

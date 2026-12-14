@@ -2447,9 +2447,12 @@ void program::load(cldnn::BinaryInputBuffer& ib,
 
     bool has_const_program = false;
     ib >> has_const_program;
+    OPENVINO_ASSERT(!has_const_program || !_is_const_program, "[GPU] Corrupt cache blob: nested constant program");
+    std::vector<primitive_id> const_outputs;
     if (has_const_program) {
         // Run the constant sub-program once to fill the folded constants.
         auto const_prog = std::make_shared<program>(get_engine(), _config);
+        const_prog->_is_const_program = true;
         const_prog->load(ib);
         auto net = std::make_shared<network>(const_prog, true, true);
         size_t num_inputs = 0;
@@ -2468,15 +2471,24 @@ void program::load(cldnn::BinaryInputBuffer& ib,
             mem->copy_from(net->get_stream(), bytes.data());
             net->set_input_data(id, mem);
         }
-        std::vector<primitive_id> const_outputs;
         ib >> const_outputs;
         for (const auto& id : const_outputs) {
             auto& dst = get_node(id).as<data>().get_attached_memory();
+            const auto& src_layout = const_prog->get_node(id).get_output_layout();
+            OPENVINO_ASSERT(src_layout.bytes_count() <= dst.size(),
+                            "[GPU] Corrupt cache blob: constant program output ", id, " does not fit its data node");
             // align_constant_memory_layouts() may have given the data node a different layout over the same buffer.
-            net->set_output_memory(id, get_engine().reinterpret_buffer(dst, const_prog->get_node(id).get_output_layout()));
+            net->set_output_memory(id, get_engine().reinterpret_buffer(dst, src_layout));
         }
         net->execute({});
         net->reset_execution(true);
+    }
+    for (const auto& [id, node] : nodes_map) {
+        const auto* cache_info = node->is_type<data>() ? node->as<data>().get_primitive()->cache_info.get() : nullptr;
+        if (cache_info && cache_info->is_from_const_program()) {
+            OPENVINO_ASSERT(std::find(const_outputs.begin(), const_outputs.end(), id) != const_outputs.end(),
+                            "[GPU] Corrupt cache blob: constant ", id, " is not filled by the constant program");
+        }
     }
 
     const auto& dev_info = get_engine().get_device_info();
