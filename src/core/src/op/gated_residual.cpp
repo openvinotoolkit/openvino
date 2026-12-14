@@ -5,6 +5,7 @@
 #include "openvino/op/gated_residual.hpp"
 
 #include <array>
+#include <cmath>
 #include <limits>
 
 #include "gated_residual_shape_inference.hpp"
@@ -239,6 +240,9 @@ void GatedResidual::validate_manifold() {
         return;
     }
 
+    NODE_VALIDATION_CHECK(this,
+                          std::isfinite(m_config.mix_eps) && m_config.mix_eps > 0,
+                          "GatedResidual (MANIFOLD READ) requires finite positive mix_eps.");
     NODE_VALIDATION_CHECK(this,
                           input_size == 5,
                           "GatedResidual (MANIFOLD READ) expects 5 inputs (residual, norm, fn, scale, base), got ",

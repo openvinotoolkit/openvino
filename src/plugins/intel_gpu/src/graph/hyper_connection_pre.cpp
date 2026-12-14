@@ -5,8 +5,10 @@
 #include <string>
 #include <vector>
 
+#include "gated_residual_shape_inference.hpp"
 #include "hyper_connection_pre_inst.h"
 #include "json_object.h"
+#include "openvino/op/gated_residual.hpp"
 #include "primitive_type_base.h"
 #include "to_string_utils.h"
 
@@ -20,27 +22,33 @@ layout hyper_connection_pre_inst::calc_output_layout(const hyper_connection_pre_
 template <typename ShapeType>
 std::vector<layout> hyper_connection_pre_inst::calc_output_layouts(const hyper_connection_pre_node& /*node*/, const kernel_impl_params& impl_param) {
     const auto& desc = impl_param.typed_desc<hyper_connection_pre>();
-    const auto in = impl_param.get_input_layout(0);  // residual [.., n*e]
-    const auto& s = in.get_partial_shape();
-    const auto n = desc->n_streams;
-    ov::PartialShape y, vec, comb;
-    if (s.rank().is_static()) {
-        const auto r = s.rank().get_length();
-        for (int64_t i = 0; i + 1 < r; i++) {
-            y.push_back(s[i]);
-            vec.push_back(s[i]);
-            comb.push_back(s[i]);
-        }
-        y.push_back(desc->hidden_size);
-        vec.push_back(n);
-        comb.push_back(n);
-        comb.push_back(n);
-    } else {
-        y = vec = comb = ov::PartialShape::dynamic();
+    OPENVINO_ASSERT(impl_param.input_layouts.size() == 4, "[GPU] hyper_connection_pre expects 4 inputs");
+    OPENVINO_ASSERT(desc->n_streams == 4 && desc->hidden_size > 0, "[GPU] hyper_connection_pre expects C=4 and D>0");
+    using GatedResidual = ov::op::internal::GatedResidual;
+    GatedResidual op;
+    GatedResidual::Config config;
+    config.kind = GatedResidual::Kind::MANIFOLD;
+    config.mode = GatedResidual::Mode::READ;
+    config.hc_count = static_cast<size_t>(desc->n_streams);
+    config.hidden_size = static_cast<size_t>(desc->hidden_size);
+    config.produce_write_gate = true;
+    op.set_config(config);
+
+    // The gain has already been folded into fn. Validate concrete layouts again for dynamic inputs.
+    using Input = GatedResidual::ManifoldReadInput;
+    std::vector<ShapeType> shapes(5);
+    shapes[Input::RESIDUAL] = impl_param.get_input_layout(0).get<ShapeType>();
+    shapes[Input::NORM_WEIGHT] = ShapeType{config.hc_count * config.hidden_size};
+    shapes[Input::FN] = impl_param.get_input_layout(1).get<ShapeType>();
+    shapes[Input::SCALE] = impl_param.get_input_layout(2).get<ShapeType>();
+    shapes[Input::BASE] = impl_param.get_input_layout(3).get<ShapeType>();
+    const auto outputs = ov::op::internal::shape_infer(&op, shapes);
+    std::vector<layout> result;
+    for (const auto& shape : outputs) {
+        OPENVINO_ASSERT(shape.rank().is_static(), "[GPU] hyper_connection_pre requires a static rank");
+        result.emplace_back(shape, impl_param.get_input_layout(0).data_type, format::get_default_format(shape.size()));
     }
-    return {layout{y, in.data_type, format::get_default_format(y.size())},
-            layout{vec, in.data_type, format::get_default_format(vec.size())},
-            layout{comb, in.data_type, format::get_default_format(comb.size())}};
+    return result;
 }
 
 template std::vector<layout> hyper_connection_pre_inst::calc_output_layouts<ov::PartialShape>(const hyper_connection_pre_node& node,

@@ -36,7 +36,7 @@ struct HyperConnectionPreOpt : public ImplementationManager {
         }
         for (size_t i = 0; i < node.get_outputs_count(); i++) {
             const auto& l = node.get_output_layout(i);
-            if (!one_of(l.data_type, supported_types) || !format::is_default_format(l.format)) {
+            if (!one_of(l.data_type, supported_types) || !format::is_default_format(l.format) || l.data_padding) {
                 return false;
             }
         }
