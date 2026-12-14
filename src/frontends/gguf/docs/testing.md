@@ -26,7 +26,7 @@ Multi-configuration generators can add a configuration subdirectory.
 | Change | Coverage |
 |---|---|
 | Converter or `op_case` | Relevant `GGUFOps` tests, then the full frontend binary for the operation-coverage gate |
-| Architecture/shared decoder blocks | `GGUFArchConversion`, `GGUFArchitectureAccuracy`, relevant adaptation/state tests |
+| Architecture/shared decoder blocks | `GGUFArchitectureAccuracy`, the [structural regression catalog](../tests/graph_regressions/README.md), relevant adaptation/state tests |
 | mmproj | `GGUFMMProj`, `GGUFMMProjAccuracy`, `GGUFMMProjDynamicAccuracy`; relevant real-checkpoint tests |
 | Extension API or packaging | Builder/extension tests plus the separate architecture-library binary and actual shipped plugin |
 | Weight conversion | Weight/dequantization tests and checkpoint comparisons with recorded precision settings |
@@ -63,23 +63,10 @@ and signed codes into Q8_0 blocks for real ggml dequantization. Q8_1 has no `to_
 callback. The committed arrays and provenance JSON require no ggml dependency in unit tests.
 
 Small NPZ/NPY numerical references are committed and work offline. Missing numerical references
-fail their tests. Architecture header fixtures are generated separately; if none are present,
-`GGUFArchConversion` skips, while a partially generated set fails. Generate them before claiming
-architecture fingerprint coverage.
+fail their tests.
 
-The generator requires NumPy and the `gguf` Python package (llama.cpp's `gguf-py`) in the active
-environment, plus Git, CMake, and a C/C++ compiler. `--fetch` does not install Python dependencies.
-
-```sh
-python3 src/frontends/gguf/tests/gen_arch_fixtures.py --fetch
-```
-
-This fetches/builds the pinned llama.cpp generator and writes headers plus the manifest under
-`tests/test_data/arch_fixtures`. Review manifest changes. `--llama-src /path/to/llama.cpp` uses an
-existing checkout; see the script's pinned revision and prerequisites.
-
-The offline [structural regression catalog](../tests/graph_regressions/README.md) replaces
-the optional local-model fingerprint gate. It captures all named models returned by
+The offline [structural regression catalog](../tests/graph_regressions/README.md) is the
+architecture graph gate. It captures all named models returned by
 `adapt_to_genai` for the selected modes in one reference file per case at original dimensions,
 without allocating weight payloads. Text-only decoders are checked in token-ID mode;
 multimodal decoders also check embedding-input mode and its auxiliary embedding graphs. Every projector and

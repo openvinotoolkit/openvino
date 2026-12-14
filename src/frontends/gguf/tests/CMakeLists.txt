@@ -125,7 +125,6 @@ set(TEST_SRCS
     "${CMAKE_CURRENT_SOURCE_DIR}/test_lfm3_speech.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/test_mmproj.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/test_adapt_to_genai.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/test_arch_conversion.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/test_arch_accuracy.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/test_architecture_extension.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/test_builder_api.cpp"
@@ -172,22 +171,14 @@ ov_add_test_target(
 )
 
 # Install the reference data next to the test binary (found via getExecutableDirectory()):
-# *.npy op/dequant references, plus the per-architecture fixture manifest.
-#
-# The manifest's companion *.gguf.hdr fixtures are deliberately NOT here: they are generated from
-# llama.cpp by tests/gen_arch_fixtures.py into this same directory (see the "Generate GGUF arch
-# fixtures" step in .github/workflows/job_build_linux.yml).  The manifest itself IS installed --
-# it carries the reviewed per-architecture expectation for each fixture, which is source, not
-# generated output.  Where no fixtures were generated the arch suite skips itself; see
-# test_arch_conversion.cpp.
+# *.npy/*.npz op, dequant and accuracy references.
 install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/test_data"
         DESTINATION tests
         COMPONENT tests
         EXCLUDE_FROM_ALL
         FILES_MATCHING
             PATTERN "*.npy"
-            PATTERN "*.npz"
-            PATTERN "manifest.txt")
+            PATTERN "*.npz")
 
 install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/test_data/graph_regressions"
         DESTINATION tests/test_data

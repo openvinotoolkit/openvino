@@ -2786,6 +2786,40 @@
       "fixture": "lfm3.gguf.hdr"
     },
     {
+      "id": "fixture--qwen3vl-dense",
+      "architecture": "qwen3vl",
+      "input_modes": ["ids", "embeds"],
+      "models": [
+        "synthetic/qwen3vl-dense.gguf.hdr"
+      ],
+      "recipe": "recipes/fixture--qwen3vl-dense.json",
+      "reference": "references/fixture--qwen3vl-dense.json",
+      "source": {
+        "filename": "qwen3vl-dense.gguf.hdr",
+        "repository": "ggml-org/llama.cpp",
+        "header_sha256": "b16a397e99c73804a33388bcddf1d78fc4be08bd158933b3c0e38818b008e8e9"
+      },
+      "kind": "representative",
+      "fixture": "qwen3vl-dense.gguf.hdr"
+    },
+    {
+      "id": "fixture--qwen3vlmoe-moe",
+      "architecture": "qwen3vlmoe",
+      "input_modes": ["ids", "embeds"],
+      "models": [
+        "synthetic/qwen3vlmoe-moe.gguf.hdr"
+      ],
+      "recipe": "recipes/fixture--qwen3vlmoe-moe.json",
+      "reference": "references/fixture--qwen3vlmoe-moe.json",
+      "source": {
+        "filename": "qwen3vlmoe-moe.gguf.hdr",
+        "repository": "ggml-org/llama.cpp",
+        "header_sha256": "7c09e00e6c3e7a01e34adf20ffb8f0dcaad29f70ed1db34ec8c13094b52168ee"
+      },
+      "kind": "representative",
+      "fixture": "qwen3vlmoe-moe.gguf.hdr"
+    },
+    {
       "id": "clip--1cac9317efb4bcf2",
       "architecture": "clip",
       "models": [
