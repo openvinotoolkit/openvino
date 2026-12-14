@@ -70,8 +70,10 @@ void consume(PrefetchTask& task) {
     }
 }
 
-size_t worker_count() {
-    const auto* value = std::getenv("MOE_LES_WORKERS");
+}  // namespace
+
+size_t expert_worker_count() {
+    const auto* value = std::getenv("MOE_EXPERT_WORKERS");
     if (!value) {
         return 4;
     }
@@ -81,11 +83,9 @@ size_t worker_count() {
     if (std::string_view(value) == "4") {
         return 4;
     }
-    OPENVINO_ASSERT(std::string_view(value) == "8", "MOE_LES_WORKERS must be 1, 4 or 8");
+    OPENVINO_ASSERT(std::string_view(value) == "8", "MOE_EXPERT_WORKERS must be 1, 4 or 8");
     return 8;
 }
-
-}  // namespace
 
 struct ExpertPrefetcher::State {
     struct Wakeup {
@@ -109,6 +109,7 @@ struct ExpertPrefetcher::State {
         cldnn::MOECompressed::Config config;
         std::vector<moe_otd::SlicedTensor> tensors;
         std::unique_ptr<moe_otd::ParallelWeightReader> reader;
+        std::filesystem::path weights_path;
     };
     struct Batch {
         Batch(size_t count, cldnn::event::ptr event) : remaining(count), ready(std::move(event)) {}
@@ -125,6 +126,8 @@ struct ExpertPrefetcher::State {
     };
     struct Worker {
         moe_otd::LookaheadStagingPool staging;
+        std::filesystem::path weights_path;
+        std::unique_ptr<moe_otd::ParallelWeightReader> reader;
         std::thread thread;
     };
     struct PendingUpload {
@@ -136,7 +139,7 @@ struct ExpertPrefetcher::State {
         : context(dynamic_cast<cldnn::ocl::ocl_engine&>(engine).get_cl_context()),
           compute_stream(stream),
           copy_queue(moe_otd::create_copy_queue(stream)) {
-        workers.resize(worker_count());
+        workers.resize(expert_worker_count());
         for (auto& worker : workers) {
             for (auto& chunk : worker.staging.chunks) {
                 chunk.memory = engine.allocate_memory(
@@ -203,12 +206,14 @@ struct ExpertPrefetcher::State {
     }
 
     static void finish(Job& job, cl_int status) {
-        if (status == CL_COMPLETE) {
-            job.binding->cache->complete_load(job.load);
-        } else {
-            job.binding->cache->fail_load(job.load);
+        if (job.binding->cache) {
+            if (status == CL_COMPLETE) {
+                job.binding->cache->complete_load(job.load);
+            } else {
+                job.binding->cache->fail_load(job.load);
+            }
+            signal(job.load.ready_event, status);
         }
-        signal(job.load.ready_event, status);
         if (job.batch && (status != CL_COMPLETE || --job.batch->remaining == 0)) {
             signal(job.batch->ready, status);
         }
@@ -455,9 +460,14 @@ struct ExpertPrefetcher::State {
                     try {
                         OPENVINO_ASSERT(event_status(selected->load.last_use_event) == CL_COMPLETE, "Lookahead consumer event failed");
                         auto& source = *selected->binding;
-                        OPENVINO_ASSERT(source.cache->start_load(selected->load), "Lookahead slot reservation is stale");
+                        if (source.cache) {
+                            OPENVINO_ASSERT(source.cache->start_load(selected->load), "Lookahead slot reservation is stale");
+                        } else if (!worker.reader || worker.weights_path != source.weights_path) {
+                            worker.reader = std::make_unique<moe_otd::ParallelWeightReader>(source.weights_path);
+                            worker.weights_path = source.weights_path;
+                        }
                         auto events = moe_otd::fill_weights_memory_async(compute_stream,
-                                                                         *source.reader,
+                                                                         source.cache ? *source.reader : *worker.reader,
                                                                          source.tensors,
                                                                          {selected->load.expert_id},
                                                                          {selected->load.slot},
@@ -658,6 +668,44 @@ cldnn::event::ptr ExpertPrefetcher::demand_async(OffloadExpertWeightProvider& pr
     }
     m_state->wakeup->notify();
     return batch->ready;
+}
+
+void ExpertPrefetcher::load_demand(OffloadExpertWeightProvider& provider, const std::vector<std::pair<uint32_t, size_t>>& misses) {
+    if (misses.empty()) {
+        return;
+    }
+    auto binding = std::make_shared<State::Binding>();
+    binding->tensors = provider._load_tensors;
+    binding->weights_path = provider._weights_path;
+    auto batch = std::make_shared<State::Batch>(misses.size(), make_ready_event());
+    try {
+        {
+            std::lock_guard<std::mutex> lock(m_state->wakeup->mutex);
+            OPENVINO_ASSERT(!m_state->stop && !m_state->cancelled, "Expert upload workers are unavailable");
+            for (const auto& [expert, slot] : misses) {
+                m_state->demand.push_back({binding, {expert, slot, 0, {}, {}}, batch});
+            }
+        }
+        m_state->wakeup->notify();
+        batch->ready->wait();
+        OPENVINO_ASSERT(event_status(batch->ready) == CL_COMPLETE, "Demand expert upload failed");
+    } catch (...) {
+        cancel_all();
+        {
+            std::unique_lock<std::mutex> lock(m_state->wakeup->mutex);
+            m_state->wakeup->cv.wait(lock, [&] {
+                return m_state->active == 0;
+            });
+            m_state->copy_queue.finish();
+            for (auto& worker : m_state->workers) {
+                for (auto& chunk : worker.staging.chunks) {
+                    chunk.upload.reset();
+                }
+            }
+        }
+        rethrow_if_failed();
+        throw;
+    }
 }
 
 void ExpertPrefetcher::promote(OffloadExpertWeightProvider& provider, const std::vector<uint32_t>& topk_ids) {

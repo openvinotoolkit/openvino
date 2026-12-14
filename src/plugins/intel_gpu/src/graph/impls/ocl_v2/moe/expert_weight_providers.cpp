@@ -4,7 +4,9 @@
 
 #include "expert_weight_providers.hpp"
 
+#include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 // moe_otd_runtime.hpp is not self-contained: it relies on cldnn graph/runtime
@@ -13,6 +15,7 @@
 #include "impls/ocl_v2/primitive_ocl_base.hpp"
 #include "moe_otd_runtime.hpp"
 #ifdef OV_GPU_WITH_OCL_RT
+#    include "residency/moe_lookahead_prefetcher.hpp"
 #    include "runtime/ocl/ocl_stream.hpp"
 #endif
 
@@ -129,6 +132,28 @@ std::shared_ptr<IExpertWeightProvider> OffloadExpertWeightProvider::clone() cons
     return std::make_shared<OffloadExpertWeightProvider>(_capacity, _config, _weight_bin_offsets, _weights_path);
 }
 
+#ifdef OV_GPU_WITH_OCL_RT
+void OffloadExpertWeightProvider::enable_demand_workers(cldnn::engine& engine, cldnn::stream& stream) {
+    static const auto worker_count = expert_worker_count();
+    if (_demand_workers || worker_count <= 1 || _capacity <= 1 || !engine.supports_allocation(cldnn::allocation_type::usm_host) ||
+        !dynamic_cast<cldnn::ocl::ocl_stream*>(&stream)) {
+        return;
+    }
+    static std::mutex mutex;
+    static std::unordered_map<cldnn::stream*, std::weak_ptr<ExpertPrefetcher>> pools;
+    std::lock_guard<std::mutex> lock(mutex);
+    for (auto entry = pools.begin(); entry != pools.end();) {
+        entry = entry->second.expired() ? pools.erase(entry) : std::next(entry);
+    }
+    auto& pool = pools[&stream];
+    _demand_workers = pool.lock();
+    if (!_demand_workers) {
+        _demand_workers = std::make_shared<ExpertPrefetcher>(engine, stream);
+        pool = _demand_workers;
+    }
+}
+#endif
+
 std::optional<ExpertSlotLease> OffloadExpertWeightProvider::try_acquire_simultaneous(const std::vector<uint32_t>& experts,
                                                                                      const RoutedWeightViews& inputs,
                                                                                      const RoutedWeightViews& slot_buffers,
@@ -137,6 +162,18 @@ std::optional<ExpertSlotLease> OffloadExpertWeightProvider::try_acquire_simultan
     // Deduplicate to check capacity
     std::unordered_map<uint32_t, size_t> expert_to_slot;
     expert_to_slot.reserve(experts.size());
+#ifdef OV_GPU_WITH_OCL_RT
+    std::vector<std::pair<uint32_t, size_t>> misses;
+    if (_demand_workers && experts.size() > _capacity) {
+        std::unordered_set<uint32_t> distinct;
+        for (auto expert : experts) {
+            distinct.insert(expert);
+            if (distinct.size() > _capacity) {
+                return std::nullopt;
+            }
+        }
+    }
+#endif
 
     std::vector<size_t> slots(experts.size());
     auto* perf = moe_otd::get_perf_counters();
@@ -165,14 +202,36 @@ std::optional<ExpertSlotLease> OffloadExpertWeightProvider::try_acquire_simultan
             if (perf) {
                 perf->gpu_misses.fetch_add(1, std::memory_order_relaxed);
             }
-            load(expert, slot, inputs, slot_buffers, stream);
-            _cache->set_filled(slot);
+#ifdef OV_GPU_WITH_OCL_RT
+            if (_demand_workers) {
+                misses.emplace_back(expert, slot);
+            } else
+#endif
+            {
+                load(expert, slot, inputs, slot_buffers, stream);
+                _cache->set_filled(slot);
+            }
         }
 
         expert_to_slot.emplace(expert, slot);
         slots[i] = slot;
     }
 
+#ifdef OV_GPU_WITH_OCL_RT
+    if (!misses.empty()) {
+        try {
+            stream.finish();
+            _demand_workers->recover(stream);
+            _demand_workers->load_demand(*this, misses);
+            for (const auto& miss : misses) {
+                _cache->set_filled(miss.second);
+            }
+        } catch (...) {
+            _cache->reset();
+            throw;
+        }
+    }
+#endif
     return slots;
 }
 

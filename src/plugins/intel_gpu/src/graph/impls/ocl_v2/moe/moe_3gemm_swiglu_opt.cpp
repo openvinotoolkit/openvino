@@ -3118,6 +3118,12 @@ public:
         expert_mask_cpu expert_mask;
         get_expert_mask_from_gpu(config, topk_id_mem, stream, expert_mask, token_num);
 
+#    ifdef OV_GPU_WITH_OCL_RT
+        const auto provider = std::dynamic_pointer_cast<moe::OffloadExpertWeightProvider>(_weight_provider);
+        const auto chunk_capacity = provider && provider->uses_demand_workers() ? provider->resident_capacity() : 0;
+        moe::ExpertSlotLease chunk_slots;
+        size_t chunk_index = 0;
+#    endif
         for (size_t expert_no = 0; expert_no < config.num_expert; expert_no++) {
             if (expert_no >= expert_mask.pred_flag.size()) {
                 OPENVINO_THROW("expert_no=", expert_no, " is out of bounds");
@@ -3127,7 +3133,28 @@ public:
                 continue;
             }
 
-            on_load_expert_weights(expert_no, instance, scratch.moe_fusion_wei_addr, dnn_stream);
+#    ifdef OV_GPU_WITH_OCL_RT
+            if (chunk_capacity) {
+                if (chunk_index == chunk_slots.size()) {
+                    std::vector<uint32_t> chunk;
+                    chunk.reserve(chunk_capacity);
+                    for (size_t next = expert_no; next < config.num_expert && chunk.size() < chunk_capacity; ++next) {
+                        if (expert_mask.pred_flag.at(next)) {
+                            chunk.push_back(static_cast<uint32_t>(next));
+                        }
+                    }
+                    dnn_stream.wait();
+                    auto lease = provider->try_acquire_simultaneous(chunk, get_routed_inputs(instance), get_slot_views(instance), stream);
+                    OPENVINO_ASSERT(lease, "Ordinary MoE demand chunk exceeds slot capacity");
+                    chunk_slots = std::move(*lease);
+                    chunk_index = 0;
+                }
+                bind_expert_slot(expert_no, static_cast<int64_t>(chunk_slots[chunk_index++]), instance, scratch.moe_fusion_wei_addr);
+            } else
+#    endif
+            {
+                on_load_expert_weights(expert_no, instance, scratch.moe_fusion_wei_addr, dnn_stream);
+            }
 
             // expert_mask
             expert_mask_gpu& expert_mask_mem = scratch.expert_masks[expert_no];
@@ -3639,6 +3666,10 @@ public:
     cldnn::event::ptr execute(const std::vector<cldnn::event::ptr>& events, cldnn::primitive_inst& ins) override {
 #    ifdef OV_GPU_WITH_OCL_RT
         auto& network = ins.get_network();
+        if (!network.get_config().get_moe_lookahead_prefetch() && _weight_provider->is_offloaded()) {
+            auto& provider = static_cast<moe::OffloadExpertWeightProvider&>(*_weight_provider);
+            provider.enable_demand_workers(network.get_engine(), network.get_stream());
+        }
         if (network.is_moe_prefill()) {
             if (_lookahead) {
                 _lookahead->pause_for_prefill();

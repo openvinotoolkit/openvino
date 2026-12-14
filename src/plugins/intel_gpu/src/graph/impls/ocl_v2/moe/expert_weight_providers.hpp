@@ -18,6 +18,8 @@
 
 namespace ov::intel_gpu::ocl::moe {
 
+class ExpertPrefetcher;
+
 // Identity provider: every expert's weights are already resident in device memory
 // for the network lifetime. This is the behaviour of the non-offloaded (ratio=0) path.
 class ResidentExpertWeightProvider : public IExpertWeightProvider {
@@ -101,6 +103,13 @@ public:
         return _weight_reader;
     }
 
+#ifdef OV_GPU_WITH_OCL_RT
+    void enable_demand_workers(cldnn::engine& engine, cldnn::stream& stream);
+    bool uses_demand_workers() const {
+        return static_cast<bool>(_demand_workers);
+    }
+#endif
+
 private:
     // The engine may re-allocate an internal buffer, and then the experts loaded into it are gone
     void reset_cache_if_slots_changed(const RoutedWeightViews& slots);
@@ -116,6 +125,9 @@ private:
     cldnn::moe_weights* _resident = nullptr;
     std::vector<moe_otd::SlicedTensor> _load_tensors;
     bool _bound = false;
+#ifdef OV_GPU_WITH_OCL_RT
+    std::shared_ptr<ExpertPrefetcher> _demand_workers;
+#endif
     // Handles of the slot buffers the LRU describes, compared only to detect a re-allocation
     std::vector<const void*> _slot_handles;
 };
