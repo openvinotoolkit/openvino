@@ -54,6 +54,7 @@
 #include "openvino/op/group_conv.hpp"
 #include "openvino/op/gru_cell.hpp"
 #include "openvino/op/gru_sequence.hpp"
+#include "openvino/op/histc.hpp"
 #include "openvino/op/lstm_cell.hpp"
 #include "openvino/op/lstm_sequence.hpp"
 #include "openvino/op/multiply.hpp"
@@ -78,6 +79,7 @@
 #include "openvino/op/paged_sparse_attention.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/op/util/read_value_base.hpp"
+#include "openvino/op/util/sdpa_util.hpp"
 #include "openvino/op/util/sub_graph_base.hpp"
 #include "openvino/opsets/opset1_decl.hpp"
 #include "openvino/opsets/opset10_decl.hpp"
@@ -1119,6 +1121,10 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         for (auto& node : func->get_ops()) {
             ov::enable_constant_folding(node);
             ov::disable_keep_const_precision(node);
+            // Histc counts above 2048 are not exact in f16 and overflow above 65504.
+            if (ov::is_type<ov::op::v17::Histc>(node)) {
+                ov::disable_conversion(node, ov::element::f16);
+            }
         }
 
         manager.register_pass<ov::pass::TransposeMatMul>();
@@ -1486,6 +1492,14 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
             }
 
             auto sdpa = ov::as_type_ptr<const ov::op::v13::ScaledDotProductAttention>(node);
+
+            // The SDPA kernels take an integer key or value only as a compressed KV cache, which
+            // carries scale operands this op does not have. Decompose instead, which converts it
+            // to the query's type as the op specification defines.
+            if (ov::op::util::sdpa_has_integer_kv(*sdpa)) {
+                return false;
+            }
+
             // TODO: sdpa_opt is not supporting sink_input for 1st token case yet
             constexpr size_t sink_idx = cldnn::scaled_dot_product_attention::ScaledDotProductAttentionInputIdx::SINK;
             if (sdpa->get_input_size() > sink_idx && !device_info.supports_immad) {
