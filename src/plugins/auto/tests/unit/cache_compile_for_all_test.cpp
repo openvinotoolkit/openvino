@@ -228,6 +228,11 @@ TEST_F(AutoCacheWarmupTest, warmsUpCpuAndOtherCandidates) {
 TEST_F(AutoCacheWarmupTest, warmupLimitsHostThreadsOfOtherCandidates) {
     set_global_cache("test_cache_dir");
     set_devices({cpu_device, "GPU.0", actual_device});
+    // The CPU candidate carries its own property that warm-up must pass through unchanged.
+    const ov::AnyMap cpu_candidate_config = {{"WARMUP_TEST_SENTINEL", "1"}};
+    metaDevices[0].config = cpu_candidate_config;
+    ON_CALL(*plugin, parse_meta_devices(_, _)).WillByDefault(Return(metaDevices));
+    // Like the CPU plugin, advertise ov::inference_num_threads but not ov::compilation_num_threads.
     const std::vector<ov::PropertyName> cpu_props = {ov::inference_num_threads};
     ON_CALL(*core, get_property(StrEq(cpu_device), StrEq(ov::supported_properties.name()), _))
         .WillByDefault(Return(ov::Any(cpu_props)));
@@ -267,9 +272,14 @@ TEST_F(AutoCacheWarmupTest, warmupLimitsHostThreadsOfOtherCandidates) {
     std::lock_guard<std::mutex> lock(configs_mutex);
     ASSERT_EQ(gpu_config.count(ov::compilation_num_threads.name()), 1u);
     EXPECT_EQ(gpu_config.at(ov::compilation_num_threads.name()).as<int>(), expected);
-    EXPECT_EQ(gpu_config.count(ov::inference_num_threads.name()), 0u);
+    // The CPU advertises ov::inference_num_threads, so this guards against warm-up setting it: it may change the
+    // exported graph without being part of the cache key.
     EXPECT_EQ(cpu_config.count(ov::inference_num_threads.name()), 0u);
+    // The CPU does not advertise ov::compilation_num_threads, so it is not applied.
     EXPECT_EQ(cpu_config.count(ov::compilation_num_threads.name()), 0u);
+    // The CPU receives the candidate's own config unchanged.
+    ASSERT_EQ(cpu_config.size(), cpu_candidate_config.size());
+    EXPECT_EQ(cpu_config.at("WARMUP_TEST_SENTINEL").as<std::string>(), "1");
 }
 
 TEST_F(AutoCacheWarmupTest, warmsUpCpuWhenItIsTheOnlyOtherCandidate) {
