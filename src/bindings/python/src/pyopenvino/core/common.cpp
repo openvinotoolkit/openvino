@@ -4,6 +4,7 @@
 
 #include "common.hpp"
 
+#include <bit>
 #include <unordered_map>
 
 #include "Python.h"
@@ -255,11 +256,13 @@ bool is_non_native_endian(const py::array& array) {
     if (bo == '|' || bo == '=') {
         return false;
     }
-    static const bool little_endian = []() {
-        const int probe = 1;
-        return *reinterpret_cast<const char*>(&probe) == 1;
-    }();
-    return (bo == '>' && little_endian) || (bo == '<' && !little_endian);
+    if constexpr (std::endian::native == std::endian::little) {
+        return bo == '>';
+    } else if constexpr (std::endian::native == std::endian::big) {
+        return bo == '<';
+    } else {
+        return true;
+    }
 }
 
 std::vector<size_t> get_shape(const py::array& array) {
