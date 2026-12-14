@@ -41,6 +41,16 @@ public:
         return _zero_mem_pool;
     }
 
+    /**
+     * @brief The memory allocated by the driver on the DDR, queried on this context.
+     */
+    uint64_t getAllocMemSize() const;
+
+    /**
+     * @brief The biggest allocation the driver accepts on this context.
+     */
+    uint64_t getTotalMemSize() const;
+
     void setOptions(const uint32_t options);
     void clearOptions(const uint32_t options);
 
@@ -53,9 +63,6 @@ private:
     void setProperties();
     void destroyLocked();
 
-    Logger _log;
-
-    // the driver must outlive the context
     std::shared_ptr<ZeroDriver> _driver;
 
     std::atomic<ze_context_handle_t> _context{nullptr};
@@ -67,6 +74,8 @@ private:
     ZeroMemPool _zero_mem_pool;
 
     std::mutex _mutex;
+
+    Logger _log;
 };
 
 }  // namespace intel_npu
