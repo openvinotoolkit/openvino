@@ -88,6 +88,13 @@ inline size_t ensure_positive_dim(int64_t value,
     return static_cast<size_t>(value);
 }
 
+inline bool is_per_head_sink_layout(const cldnn::layout& sink_layout, int64_t q_heads_num) {
+    if (!sink_layout.is_static() || q_heads_num <= 0 || static_cast<bool>(sink_layout.data_padding)) {
+        return false;
+    }
+    return sink_layout.get_shape() == ov::Shape{1, static_cast<size_t>(q_heads_num), 1, 1};
+}
+
 inline size_t get_key_cache_id(const cldnn::scaled_dot_product_attention& desc) {
     size_t key_cache_id = desc.input_size();
 
