@@ -80,6 +80,10 @@ public:
     void withMeanImage();
     MemoryCPtr getMemoryPtr() const;
 
+    [[nodiscard]] const ov::op::v0::Constant* getConstantOp() const {
+        return m_constOp.get();
+    }
+
     void execute(const dnnl::stream& strm) override {}
     void executeDynamicImpl(const dnnl::stream& strm) override {}
 

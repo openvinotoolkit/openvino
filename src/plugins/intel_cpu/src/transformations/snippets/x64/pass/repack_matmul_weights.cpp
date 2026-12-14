@@ -7,6 +7,7 @@
 #include <memory>
 #include <utility>
 
+#include "constant_eviction.hpp"
 #include "cpu_memory.h"
 #include "dnnl_extension_utils.h"
 #include "memory_desc/cpu_blocked_memory_desc.h"
@@ -61,6 +62,8 @@ RepackMatMulWeights::RepackedMatMulWeights RepackMatMulWeights::repack(
     // Pass empty privateWeightCache because:
     //  - there might be several FCs in Subgraph. Then each FC should have own private cache
     //  - currently, we repack weights only once on model compilation stage - no need to save them to the private cache
+    const std::shared_ptr<ConstantEvictionPlan>& eviction = m_context->getConstantEvictionPlan();
+    bool repacked = false;
     auto repacked_mem = ov::intel_cpu::utils::prepareWeightsMemory(src_mem_desc,
                                                                    dst_mem_desc,
                                                                    src_mem_ptr,
@@ -68,7 +71,13 @@ RepackMatMulWeights::RepackedMatMulWeights RepackMatMulWeights::repack(
                                                                    m_context->getParamsCache(),
                                                                    m_context->getWeightsCache(),
                                                                    nullptr,
-                                                                   m_context->getCpuParallel()->get_thread_pool());
+                                                                   m_context->getCpuParallel()->get_thread_pool(),
+                                                                   false,
+                                                                   eviction ? &repacked : nullptr);
+    // The Subgraph reads only the repacked memory from now on.
+    if (repacked) {
+        eviction->onSourceReadComplete(orig_src_mem_ptr);
+    }
 
     return RepackedMatMulWeights{std::move(repacked_mem), get_dst_cpu_desc(src_mem_desc->getShape(), brgemm_config)};
 }
