@@ -62,8 +62,8 @@ OPENVINO_API GgufBlockLayout gguf_block_layout(uint32_t type);
 OPENVINO_API element::Type gguf_native_element_type(uint32_t type);
 OPENVINO_API size_t gguf_packed_byte_size(GgufTensorType type, const Shape& shape);
 OPENVINO_API std::optional<QuantLayout> quant_layout(uint32_t type,
-                                                    const std::string& name,
-                                                    bool fractional_zero_point = fractional_zero_point_enabled());
+                                                     const std::string& name,
+                                                     bool fractional_zero_point = fractional_zero_point_enabled());
 using WeightTensorAllocator = std::function<Tensor(const element::Type&, const Shape&)>;
 OPENVINO_API WeightTensors allocate_gguf_weight(const GgufWeightView& source,
                                                 const Shape& shape,

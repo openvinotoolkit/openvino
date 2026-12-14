@@ -156,7 +156,7 @@ TEST(GGUFDequant, FileWeightMaterializesSharedWeightOnClone) {
         internal_nodes += created != converted;
         const auto& rt_info = created->get_rt_info();
         EXPECT_EQ(rt_info.count(DecodedGGUFConstant::get_type_info_static()) != 0,
-              ov::is_type<ov::op::v0::Constant>(created));
+                  ov::is_type<ov::op::v0::Constant>(created));
         const auto tag = rt_info.find("test_provenance");
         ASSERT_NE(tag, rt_info.end()) << created->get_type_name();
         EXPECT_EQ(tag->second.as<std::string>(), "file_weight");
@@ -173,10 +173,7 @@ TEST(GGUFDequant, FileWeightQueryMapsMaterializedNodesToOriginalNames) {
     std::memcpy(payload.data(), &scale, sizeof(scale));
     auto bytes = ov::op::v0::Constant::create(ov::element::u8, {payload.size()}, payload);
     bytes->set_friendly_name("packed");
-    auto weight = std::make_shared<ov::op::internal::GGUFFileWeight>(bytes,
-                                                                     ov::Shape{1, 32},
-                                                                     GGUF_TYPE_Q8_0,
-                                                                     "weight");
+    auto weight = std::make_shared<ov::op::internal::GGUFFileWeight>(bytes, ov::Shape{1, 32}, GGUF_TYPE_Q8_0, "weight");
     weight->set_friendly_name("native_weight");
     auto result = std::make_shared<ov::op::v0::Result>(weight);
     result->set_friendly_name("result");
@@ -201,10 +198,7 @@ TEST(GGUFDequant, FileWeightDoesNotReusePackedWeightlessOffset) {
     using Attribute = ov::WeightlessCacheAttribute;
     bytes->get_rt_info()[Attribute::get_type_info_static()] =
         Attribute(bytes->get_byte_size(), 123, bytes->get_element_type());
-    auto weight = std::make_shared<ov::op::internal::GGUFFileWeight>(bytes,
-                                                                     ov::Shape{1, 32},
-                                                                     GGUF_TYPE_Q8_0,
-                                                                     "weight");
+    auto weight = std::make_shared<ov::op::internal::GGUFFileWeight>(bytes, ov::Shape{1, 32}, GGUF_TYPE_Q8_0, "weight");
     auto result = std::make_shared<ov::op::v0::Result>(weight);
     auto model = std::make_shared<ov::Model>(ov::ResultVector{result}, ov::ParameterVector{});
 
@@ -231,9 +225,12 @@ TEST(GGUFDequant, FileWeightZeroPointPolicySurvivesCloneAndIRAndChangesCacheHash
     const auto bytes = std::make_shared<ov::op::v0::Constant>(ov::element::gguf_q4_1, shape, payload.data());
 
     const auto make_model = [&](bool fractional) {
-        const auto weight =
-            std::make_shared<FileWeight>(bytes->output(0), shape, GGUF_TYPE_Q4_1, "projection.weight",
-                                         std::vector<int64_t>{}, fractional);
+        const auto weight = std::make_shared<FileWeight>(bytes->output(0),
+                                                         shape,
+                                                         GGUF_TYPE_Q4_1,
+                                                         "projection.weight",
+                                                         std::vector<int64_t>{},
+                                                         fractional);
         return std::make_shared<ov::Model>(ov::OutputVector{weight}, ov::ParameterVector{});
     };
     const auto decode = [](const std::shared_ptr<ov::Model>& model) {

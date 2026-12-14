@@ -185,8 +185,8 @@ std::optional<QuantLayout> quant_layout(uint32_t type, const std::string& name, 
         return QuantLayout{ov::element::i8, 1, ov::element::f16, 32, asymmetric};
     case GGUF_TYPE_Q5_K:
         return native_q5_k_is_symmetric(name, fractional_zero_point)
-               ? QuantLayout{ov::element::i8, 1, ov::element::f16, 32, symmetric}
-               : QuantLayout{ov::element::u8, 1, ov::element::f16, 32, asymmetric};
+                   ? QuantLayout{ov::element::i8, 1, ov::element::f16, 32, symmetric}
+                   : QuantLayout{ov::element::u8, 1, ov::element::f16, 32, asymmetric};
     case GGUF_TYPE_MXFP4:
         return QuantLayout{ov::element::f4e2m1, 1, ov::element::f8e8m0, 32, symmetric};
     default:
@@ -998,8 +998,8 @@ ov::op::internal::GGUFFileWeight::GGUFFileWeight(const OutputVector& fragments,
       m_shape(std::move(shape)),
       m_type(type),
       m_source_name(std::move(source_name)),
-    m_columns(std::move(columns)),
-    m_fractional_zero_point(fractional_zero_point) {
+      m_columns(std::move(columns)),
+      m_fractional_zero_point(fractional_zero_point) {
     constructor_validate_and_infer_types();
 }
 
@@ -1108,10 +1108,10 @@ std::shared_ptr<ov::Node> ov::op::internal::GGUFFileWeight::materialize() const 
         const auto rows = fragment_bytes.get_byte_size() / row_bytes;
         const Shape fragment_shape{rows, m_shape.back()};
         const gguf::GgufWeightView fragment_source{fragment_bytes,
-                               fragment_shape,
-                               source.qtype,
-                               m_source_name,
-                               m_fractional_zero_point};
+                                                   fragment_shape,
+                                                   source.qtype,
+                                                   m_source_name,
+                                                   m_fractional_zero_point};
         const auto row_view = [&](Tensor& tensor) -> Tensor {
             if (!tensor)
                 return {};

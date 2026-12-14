@@ -283,11 +283,21 @@ TEST(GGUFWeightNormalization, FileWeightClonesEvictOnlyConsumedMappedFragments) 
     class TrackedMapping : public ov::MappedMemory {
     public:
         explicit TrackedMapping(size_t size) : storage(size) {}
-        const std::byte* data() const noexcept override { return storage.data(); }
-        std::byte* data() noexcept override { return storage.data(); }
-        size_t size() const noexcept override { return storage.size(); }
-        void hint_evict(size_t offset, size_t size) noexcept override { evictions.emplace_back(offset, size); }
-        ov::util::PrefetchToken hint_prefetch(size_t, size_t) noexcept override { return {}; }
+        const std::byte* data() const noexcept override {
+            return storage.data();
+        }
+        std::byte* data() noexcept override {
+            return storage.data();
+        }
+        size_t size() const noexcept override {
+            return storage.size();
+        }
+        void hint_evict(size_t offset, size_t size) noexcept override {
+            evictions.emplace_back(offset, size);
+        }
+        ov::util::PrefetchToken hint_prefetch(size_t, size_t) noexcept override {
+            return {};
+        }
 
         std::vector<std::byte> storage;
         std::vector<std::pair<size_t, size_t>> evictions;
@@ -299,19 +309,19 @@ TEST(GGUFWeightNormalization, FileWeightClonesEvictOnlyConsumedMappedFragments) 
         constexpr size_t row_bytes = 36;
         const auto mapping = std::make_shared<TrackedMapping>(offset + source.source.data.get_byte_size());
         std::memcpy(mapping->data() + offset, source.source.data.data(), source.source.data.get_byte_size());
-        source.source.data = ov::Tensor(
-            ov::Tensor(ov::element::u8, {4 * row_bytes}, mapping->data() + offset), mapping);
+        source.source.data =
+            ov::Tensor(ov::Tensor(ov::element::u8, {4 * row_bytes}, mapping->data() + offset), mapping);
         source.source.mapped = mapping;
         std::shared_ptr<ov::Node> output = std::make_shared<GGUFConstant>(source.source);
         if (select_columns) {
-            output = std::make_shared<ov::op::v0::Concat>(
-                ov::OutputVector{row_slice(output, 2, 4), row_slice(output, 0, 1)}, 0);
+            output =
+                std::make_shared<ov::op::v0::Concat>(ov::OutputVector{row_slice(output, 2, 4), row_slice(output, 0, 1)},
+                                                     0);
             std::vector<int64_t> columns(64);
             std::iota(columns.begin(), columns.end(), 64);
-            output = std::make_shared<ov::op::v8::Gather>(
-                output,
-                ov::op::v0::Constant::create(ov::element::i64, {64}, columns),
-                ov::op::v0::Constant::create(ov::element::i64, {}, {1}));
+            output = std::make_shared<ov::op::v8::Gather>(output,
+                                                          ov::op::v0::Constant::create(ov::element::i64, {64}, columns),
+                                                          ov::op::v0::Constant::create(ov::element::i64, {}, {1}));
         }
         const auto model = std::make_shared<ov::Model>(ov::OutputVector{output}, ov::ParameterVector{});
         const auto eager = model->clone();
@@ -322,9 +332,9 @@ TEST(GGUFWeightNormalization, FileWeightClonesEvictOnlyConsumedMappedFragments) 
         EXPECT_TRUE(mapping->evictions.empty());
         const auto saved_bytes = mapping->storage;
         const std::vector<std::pair<size_t, size_t>> expected_evictions =
-            select_columns ? std::vector<std::pair<size_t, size_t>>{{offset + 2 * row_bytes, 2 * row_bytes},
-                                                                  {offset, row_bytes}}
-                           : std::vector<std::pair<size_t, size_t>>{{offset, 4 * row_bytes}};
+            select_columns
+                ? std::vector<std::pair<size_t, size_t>>{{offset + 2 * row_bytes, 2 * row_bytes}, {offset, row_bytes}}
+                : std::vector<std::pair<size_t, size_t>>{{offset, 4 * row_bytes}};
         for (size_t repetition = 0; repetition < 2; ++repetition) {
             mapping->evictions.clear();
             const auto converted = model->clone();

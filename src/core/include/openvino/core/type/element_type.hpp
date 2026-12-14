@@ -254,12 +254,15 @@ inline constexpr Type gguf_mxfp4(Type_t::gguf_mxfp4);
 
 constexpr size_t gguf_block_elem_count(Type_t type) noexcept {
     switch (type) {
-    case Type_t::gguf_q2_0: return 64;
+    case Type_t::gguf_q2_0:
+        return 64;
     case Type_t::gguf_q1_0:
     case Type_t::gguf_pq2_0:
-    case Type_t::gguf_ptq1_0: return 128;
+    case Type_t::gguf_ptq1_0:
+        return 128;
     case Type_t::gguf_q2_k:
-    case Type_t::gguf_q8_k: return 256;
+    case Type_t::gguf_q8_k:
+        return 256;
     case Type_t::gguf_q5_0:
     case Type_t::gguf_q5_1:
     case Type_t::gguf_q8_1:
@@ -280,16 +283,25 @@ constexpr size_t gguf_block_elem_count(Type_t type) noexcept {
 
 constexpr size_t gguf_block_byte_size(Type_t type) noexcept {
     switch (type) {
-    case Type_t::gguf_q2_k: return 84;
-    case Type_t::gguf_q5_0: return 22;
-    case Type_t::gguf_q5_1: return 24;
-    case Type_t::gguf_q8_1: return 36;
-    case Type_t::gguf_q8_k: return 292;
+    case Type_t::gguf_q2_k:
+        return 84;
+    case Type_t::gguf_q5_0:
+        return 22;
+    case Type_t::gguf_q5_1:
+        return 24;
+    case Type_t::gguf_q8_1:
+        return 36;
+    case Type_t::gguf_q8_k:
+        return 292;
     case Type_t::gguf_q1_0:
-    case Type_t::gguf_q2_0: return 18;
-    case Type_t::gguf_pq2_0: return 34;
-    case Type_t::gguf_ptq1_0: return 28;
-    case Type_t::gguf_mxfp4: return 17;
+    case Type_t::gguf_q2_0:
+        return 18;
+    case Type_t::gguf_pq2_0:
+        return 34;
+    case Type_t::gguf_ptq1_0:
+        return 28;
+    case Type_t::gguf_mxfp4:
+        return 17;
     case Type_t::gguf_q4_0:
         return 18;
     case Type_t::gguf_q4_1:
