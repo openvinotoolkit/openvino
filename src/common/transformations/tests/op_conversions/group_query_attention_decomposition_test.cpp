@@ -582,7 +582,7 @@ namespace {
 // A plugin whose KV cache only writes a preallocated past in place.
 struct InPlaceOnlyDecomposition : pass::GroupQueryAttentionDecomposition {
     op::internal::GroupQueryAttentionPresentKV present_kv_mode(
-        const std::shared_ptr<GroupQueryAttention>&) const override {
+        const std::shared_ptr<GroupQueryAttention>& /*node*/) const override {
         return op::internal::GroupQueryAttentionPresentKV::AUTO;
     }
 };
