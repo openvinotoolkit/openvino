@@ -132,7 +132,7 @@ TEST_F(TypePropNGramHashFunctionTest, rejects_overflowing_head_totals) {
     for (const auto& heads : std::vector<std::vector<int64_t>>{{max, max, 3}, {max, 1, 0}}) {
         OV_EXPECT_THROW(make_hash(input, {heads, {1, 2, 3, 4}, {7}, {0}}),
                         NodeValidationFailure,
-                        HasSubstr("sum(heads_per_order)"));
+                        HasSubstr("sum(heads_per_order) exceeds the supported limit"));
     }
 }
 

@@ -14,6 +14,7 @@
 #include "intel_npu/config/config.hpp"
 #include "intel_npu/utils/zero/zero_wrappers.hpp"
 #include "openvino/runtime/profiling_info.hpp"
+#include "openvino/runtime/properties.hpp"
 
 namespace intel_npu {
 
@@ -88,6 +89,8 @@ public:
 
     virtual CommandQueueDesc get_command_queue_desc() const;
     virtual void set_workload_type(const ov::WorkloadType workloadType);
+    virtual void set_qos(const ov::QoS qos);
+    virtual ov::QoSInfo get_qos_info() const;
     virtual void set_model_priority(const ov::hint::Priority modelPriority);
 
     std::mutex& get_mutex() {
