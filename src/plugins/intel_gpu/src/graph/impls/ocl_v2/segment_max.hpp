@@ -12,6 +12,8 @@ namespace ov::intel_gpu::ocl {
 
 struct SegmentMax : public ImplementationManager {
     OV_GPU_PRIMITIVE_IMPL("ocl::segment_max")
+    // Its kernels use no sub-group built-ins, so it also runs on a device without sub-groups.
+    bool requires_sub_groups() const override { return false; }
     explicit SegmentMax(shape_types shape_type, ValidateFunc vf = nullptr) : ImplementationManager(impl_types::ocl, shape_type, std::move(vf)) {}
 
     [[nodiscard]] std::unique_ptr<primitive_impl> create_impl(const program_node& node, const RuntimeParams& params) const override;

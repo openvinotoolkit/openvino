@@ -10,7 +10,6 @@
 #include "intel_gpu/primitives/pa_kv_reorder.hpp"
 #include "program_node.h"
 #include "registry/implementation_manager.hpp"
-#include "utils/kernel_generator.hpp"
 
 using namespace cldnn;
 
@@ -23,9 +22,6 @@ struct PA_KV_reorder : public ImplementationManager {
     [[nodiscard]] std::unique_ptr<primitive_impl> create_impl(const program_node& node, const RuntimeParams& params) const override;
 
     [[nodiscard]] bool validate_impl(const program_node& node) const override {
-        if (!supports_sub_groups(node)) {
-            return false;
-        }
         if (node.has_fused_primitives()) {
             return false;
         }

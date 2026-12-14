@@ -85,7 +85,7 @@ struct ParamConfig {
 ParamConfig getParamConfig(const program_node& node, const RuntimeParams& params) {
     ParamConfig config;
     config.input_rank = params.get_input_layout(kData).get_partial_shape().size();
-    config.opt_kernel_supported = supports_sub_groups(node);
+    config.opt_kernel_supported = params.get_device_info().supports_sub_groups();
     const auto& deps = node.get_dependencies();
     const auto& strm = node.get_program().get_stream();
 
