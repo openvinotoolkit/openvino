@@ -171,6 +171,7 @@ TEST_F(TransformationTestsF, ConvertToROPE_LLama2_no_gather) {
                                                        {"config.head_cnt", 0},
                                                        {"config.head_size", 0},
                                                        {"config.rotary_ndims", static_cast<int>(ndims)},
+                                                       {"config.cos_sin_ndims", 0},
                                                        {"config.gather_position_arg_id", 0}});
 
         model_ref = std::make_shared<ov::Model>(ov::OutputVector{add_Add},
@@ -212,6 +213,7 @@ TEST_F(TransformationTestsF, ConvertToROPE_LLama2_with_gather) {
                                                        {"config.head_cnt", 0},
                                                        {"config.head_size", 0},
                                                        {"config.rotary_ndims", static_cast<int>(ndims)},
+                                                       {"config.cos_sin_ndims", 0},
                                                        {"config.gather_position_arg_id", 3}});
 
         model_ref = std::make_shared<ov::Model>(ov::OutputVector{add_Add},
@@ -408,6 +410,7 @@ TEST_F(TransformationTestsF, ConvertToROPE_GPTNEOX_no_gather) {
                                                     {"config.head_cnt", 0},
                                                     {"config.head_size", 0},
                                                     {"config.rotary_ndims", rotary_ndims},
+                                                    {"config.cos_sin_ndims", 0},
                                                     {"config.gather_position_arg_id", 0}});
         model_ref =
             std::make_shared<ov::Model>(ov::OutputVector{rope}, ov::ParameterVector{input, param_cos, param_sin});
@@ -445,6 +448,7 @@ TEST_F(TransformationTestsF, ConvertToROPE_GPTNEOX_with_converted_minus_one) {
                                                 {"config.head_cnt", 0},
                                                 {"config.head_size", 0},
                                                 {"config.rotary_ndims", rotary_ndims},
+                                                {"config.cos_sin_ndims", 0},
                                                 {"config.gather_position_arg_id", 0}});
     model_ref = std::make_shared<ov::Model>(ov::OutputVector{rope}, ov::ParameterVector{input, param_cos, param_sin});
 }
@@ -484,6 +488,7 @@ TEST_F(TransformationTestsF, ConvertToROPE_GPTNEOX_with_gather) {
                                                     {"config.head_cnt", 0},
                                                     {"config.head_size", 0},
                                                     {"config.rotary_ndims", rotary_ndims},
+                                                    {"config.cos_sin_ndims", 0},
                                                     {"config.gather_position_arg_id", 3}});
         model_ref =
             std::make_shared<ov::Model>(ov::OutputVector{rope}, ov::ParameterVector{input, gather_idx, batch_limit});
@@ -834,6 +839,7 @@ TEST_P(ConvertToROPETest, ConvertToROPE_chatGLM) {
                                                     {"config.output_trans0213", false},
                                                     {"config.is_interleaved", false},
                                                     {"config.rotary_ndims", rotary_ndims},
+                                                    {"config.cos_sin_ndims", 0},
                                                     {"config.is_chatglm", true},
                                                     {"config.support_2d_rope", false},
                                                     {"config.support_3d_rope", false},
@@ -924,6 +930,7 @@ TEST_P(ConvertToROPETest, ConvertToROPE_chatGLM_Slice) {
                                                     {"config.output_trans0213", false},
                                                     {"config.is_interleaved", false},
                                                     {"config.rotary_ndims", rotary_ndims},
+                                                    {"config.cos_sin_ndims", 0},
                                                     {"config.is_chatglm", true},
                                                     {"config.support_2d_rope", false},
                                                     {"config.support_3d_rope", false},
@@ -980,6 +987,7 @@ TEST_P(ConvertToROPETestGPTNEOX_3D, ConvertToROPE_qwen) {
                                                     {"config.head_cnt", 0},
                                                     {"config.head_size", 0},
                                                     {"config.rotary_ndims", rotary_ndims},
+                                                    {"config.cos_sin_ndims", 0},
                                                     {"config.gather_position_arg_id", 0}});
         model_ref =
             std::make_shared<ov::Model>(ov::OutputVector{rope}, ov::ParameterVector{input, param_cos, param_sin});
@@ -1187,6 +1195,7 @@ TEST_F(TransformationTestsF, ConvertToROPE_chatGLM_2d_rope) {
                                                     {"config.output_trans0213", false},
                                                     {"config.is_interleaved", false},
                                                     {"config.rotary_ndims", rotary_ndims},
+                                                    {"config.cos_sin_ndims", 0},
                                                     {"config.is_chatglm", true},
                                                     {"config.support_2d_rope", true},
                                                     {"config.support_3d_rope", false},
@@ -1300,6 +1309,7 @@ TEST_F(TransformationTestsF, ConvertToROPE_chatGLM_nano_2d_rope) {
                                                     {"config.output_trans0213", false},
                                                     {"config.is_interleaved", false},
                                                     {"config.rotary_ndims", rotary_ndims},
+                                                    {"config.cos_sin_ndims", 0},
                                                     {"config.is_chatglm", true},
                                                     {"config.support_2d_rope", true},
                                                     {"config.support_3d_rope", false},
@@ -1378,6 +1388,7 @@ TEST_F(TransformationTestsF, ConvertToROPE_chatGLMHF_2d_rope_GatherND_CPU) {
                                                     {"config.output_trans0213", false},
                                                     {"config.is_interleaved", false},
                                                     {"config.rotary_ndims", rotary_ndims},
+                                                    {"config.cos_sin_ndims", 0},
                                                     {"config.is_chatglm", true},
                                                     {"config.support_2d_rope", true},
                                                     {"config.support_3d_rope", false},
@@ -1482,6 +1493,7 @@ TEST_F(TransformationTestsF, ConvertToROPE_chatGLMHF_2d_rope_GatherND_GPU) {
                                                     {"config.output_trans0213", false},
                                                     {"config.is_interleaved", false},
                                                     {"config.rotary_ndims", rotary_ndims},
+                                                    {"config.cos_sin_ndims", 0},
                                                     {"config.is_chatglm", true},
                                                     {"config.support_2d_rope", true},
                                                     {"config.support_3d_rope", false},
@@ -1576,6 +1588,7 @@ TEST_F(TransformationTestsF, ConvertToROPE_chatGLMHF_2d_rope) {
                                                     {"config.output_trans0213", false},
                                                     {"config.is_interleaved", false},
                                                     {"config.rotary_ndims", rotary_ndims},
+                                                    {"config.cos_sin_ndims", 0},
                                                     {"config.is_chatglm", true},
                                                     {"config.support_2d_rope", true},
                                                     {"config.support_3d_rope", false},
@@ -1882,6 +1895,7 @@ TEST_F(TransformationTestsF, ConvertToROPE_chatGLM3_PagedAttention) {
                                                     {"config.output_trans0213", false},
                                                     {"config.is_interleaved", false},
                                                     {"config.rotary_ndims", rotary_ndims},
+                                                    {"config.cos_sin_ndims", 0},
                                                     {"config.is_chatglm", true},
                                                     {"config.support_2d_rope", false},
                                                     {"config.support_3d_rope", false},
@@ -1964,6 +1978,7 @@ TEST_P(ConvertToROPETest, ConvertToROPE_Qwen_PagedAttention) {
                                                     {"config.output_trans0213", false},
                                                     {"config.is_interleaved", false},
                                                     {"config.rotary_ndims", 128},
+                                                    {"config.cos_sin_ndims", 0},
                                                     {"config.is_chatglm", false},
                                                     {"config.support_2d_rope", false},
                                                     {"config.support_3d_rope", false},
@@ -2128,6 +2143,7 @@ TEST_F(TransformationTestsF, ConvertToROPE_chatGLM4_PagedAttention) {
                                                     {"config.output_trans0213", false},
                                                     {"config.is_interleaved", false},
                                                     {"config.rotary_ndims", 64},
+                                                    {"config.cos_sin_ndims", 0},
                                                     {"config.is_chatglm", true},
                                                     {"config.support_2d_rope", true},
                                                     {"config.support_3d_rope", false},
@@ -2217,6 +2233,7 @@ TEST_F(TransformationTestsF, ConvertToROPE_chatGLM4_PagedAttention_GPU) {
                                                     {"config.output_trans0213", false},
                                                     {"config.is_interleaved", false},
                                                     {"config.rotary_ndims", 64},
+                                                    {"config.cos_sin_ndims", 0},
                                                     {"config.is_chatglm", true},
                                                     {"config.support_2d_rope", true},
                                                     {"config.support_3d_rope", false},
@@ -2287,6 +2304,7 @@ TEST_F(TransformationTestsF, ConvertToROPE_LtxVideo) {
                                                 {"config.output_trans0213", false},
                                                 {"config.is_interleaved", true},
                                                 {"config.rotary_ndims", rotary_ndims},
+                                                {"config.cos_sin_ndims", 0},
                                                 {"config.is_chatglm", false},
                                                 {"config.support_2d_rope", false},
                                                 {"config.support_3d_rope", true},
@@ -2580,6 +2598,7 @@ TEST_P(ConvertToROPECohereTest, basic) {
                                                     {"config.head_cnt", 0},
                                                     {"config.head_size", 0},
                                                     {"config.rotary_ndims", head_size},
+                                                    {"config.cos_sin_ndims", 0},
                                                     {"config.gather_position_arg_id", 0}});
         model_ref =
             std::make_shared<ov::Model>(ov::OutputVector{rope}, ov::ParameterVector{input, param_cos, param_sin});
