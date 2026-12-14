@@ -13,6 +13,8 @@
 #endif
 #if OV_GPU_WITH_OCL
     #include "impls/ocl/reorder.hpp"
+    // Packs the weights of the TernOCL int2 FullyConnected impl, so it is registered wherever that impl is.
+    #include "impls/ocl_v2/ternocl_int2/ternocl_int2_weights_reorder.hpp"
 #endif
 
 namespace ov::intel_gpu {
@@ -29,6 +31,7 @@ static std::vector<format> supported_dyn_formats = {
     format::bfyx,
     format::bfzyx,
     format::bfwzyx,
+    format::byxf,
     format::b_fs_yx_fsv4,
     format::b_fs_yx_fsv16,
     format::b_fs_yx_fsv32,
@@ -40,6 +43,7 @@ static std::vector<format> supported_dyn_formats = {
 
 const std::vector<std::shared_ptr<cldnn::ImplementationManager>>& Registry<reorder>::get_implementations() {
     static const std::vector<std::shared_ptr<ImplementationManager>> impls = {
+        OV_GPU_CREATE_INSTANCE_OCL(ocl::TernoclInt2WeightsReorderImplementationManager, shape_types::static_shape)
         OV_GPU_CREATE_INSTANCE_ONEDNN(onednn::ReorderImplementationManager, shape_types::static_shape, not_in_shape_flow())
         OV_GPU_CREATE_INSTANCE_OCL(ocl::ReorderImplementationManager, shape_types::static_shape, not_in_shape_flow())
         OV_GPU_CREATE_INSTANCE_OCL(ocl::ReorderImplementationManager, shape_types::dynamic_shape,

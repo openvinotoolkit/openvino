@@ -10,10 +10,29 @@
 #include "test_utils.h"
 
 #include "intel_gpu/runtime/format.hpp"
+#include "intel_gpu/primitives/fully_connected.hpp"
 #include "graph/impls/onednn/utils.hpp"
 
 using namespace cldnn;
 using namespace cldnn::onednn;
+
+TEST(onednn_fc_decompression, distinguish_leading_batch_from_legacy_padding) {
+    const fully_connected fc("fc", input_info("input"), "weights", "", "scale", "", data_types::f16, 3, 2);
+    const layout weights(ov::PartialShape{4, 64}, data_types::u8, format::bfyx);
+    const layout per_channel(ov::PartialShape{1, 4, 1}, data_types::f16, format::bfyx);
+    for (const bool new_shape_infer : {false, true}) {
+        const auto params = get_fc_decompression_params(fc, weights, per_channel, true, new_shape_infer);
+        EXPECT_EQ(params.group_count, 1);
+        EXPECT_EQ(params.mask, 0b100);
+        EXPECT_TRUE(params.groups().empty());
+    }
+
+    const layout padded_groups(data_types::f16, format::bfyx, tensor{1, 4, 1, 1});
+    const auto params = get_fc_decompression_params(fc, weights, padded_groups, true, false);
+    EXPECT_EQ(params.group_count, 4);
+    EXPECT_EQ(params.mask, 0b011);
+    EXPECT_EQ(params.groups(), (dnnl::memory::dims{16, 1}));
+}
 
 struct dnnl_desc_params {
     // Descriptor info to test
@@ -410,6 +429,17 @@ TEST_F(test_layout_to_memory_desc, blocked_format) {
     EXPECT_GT(desc.get_inner_nblks(), 0);  // Should have blocking
 }
 
+TEST_F(test_layout_to_memory_desc, 3d_shape_blocked_format) {
+    // A rank-3 layout in a blocked format keeps its 4D blocked dims, as with keep_rank()
+    layout l = layout{ov::PartialShape{1, 32, 128}, data_types::f16, format::b_fs_yx_fsv16};
+
+    dnnl::memory::desc desc;
+    ASSERT_NO_THROW(desc = layout_to_memory_desc(l, dnnl::memory::format_tag::undef));
+    EXPECT_EQ(desc, layout_to_memory_desc_blocked(l, dnnl::memory::format_tag::undef));
+    EXPECT_EQ(desc.get_ndims(), 4);
+    EXPECT_GT(desc.get_inner_nblks(), 0);
+}
+
 TEST_F(test_layout_to_memory_desc, strides_with_padding) {
     layout l = layout{ov::PartialShape{1, 64, 56, 56}, data_types::f16, format::bfyx};
     l.data_padding = padding{{0, 0, 2, 2}, {0, 0, 2, 2}};
@@ -417,6 +447,17 @@ TEST_F(test_layout_to_memory_desc, strides_with_padding) {
     EXPECT_EQ(desc.get_ndims(), 4);
     auto strides = desc.get_strides();
     EXPECT_GT(strides[2], 56);  // Stride should account for padding
+}
+
+TEST_F(test_layout_to_memory_desc, fc_source_stride_with_feature_padding) {
+    layout l = layout{ov::PartialShape{32, 9}, data_types::f16, format::bfyx};
+    l.data_padding = padding{{0, 0}, {0, 1}};
+
+    auto desc = layout_to_memory_desc_strides(l, dnnl::memory::format_tag::ab);
+    const auto strides = desc.get_strides();
+
+    EXPECT_EQ(desc.get_dims(), (dnnl::memory::dims{32, 9}));
+    EXPECT_EQ(strides, (dnnl::memory::dims{10, 1}));
 }
 
 TEST_F(test_layout_to_memory_desc, strides_cannot_flatten) {
@@ -491,6 +532,30 @@ TEST_F(test_layout_to_memory_desc, get_conv_memory_descs_query_formats) {
     EXPECT_EQ(get_format_tag_from_desc(input_desc), dnnl::memory::format_tag::undef);
     EXPECT_EQ(get_format_tag_from_desc(weights_desc), dnnl::memory::format_tag::undef);
     EXPECT_EQ(get_format_tag_from_desc(output_desc), dnnl::memory::format_tag::undef);
+}
+
+TEST_F(test_layout_to_memory_desc, get_conv_memory_descs_3d_weights_any) {
+    layout input_layout = layout{ov::PartialShape{1, 32, 20}, data_types::f16, format::bfyx};
+    layout weights_layout = layout{ov::PartialShape{16, 32, 4}, data_types::f16, format::oiyx};
+    layout output_layout = layout{ov::PartialShape{1, 16, 42}, data_types::f16, format::bfyx};
+
+    // format_tag::any is used by query_formats() and format_tag::undef by create() and load().
+    for (auto target_fmt : {dnnl::memory::format_tag::any, dnnl::memory::format_tag::undef}) {
+        auto [input_desc, weights_desc, output_desc] = get_conv_memory_descs(input_layout, weights_layout, output_layout, target_fmt);
+
+        // 1D activations stay in the plain 3D layout.
+        EXPECT_EQ(input_desc.get_ndims(), 3);
+        EXPECT_EQ(output_desc.get_ndims(), 3);
+        EXPECT_EQ(get_format_tag_from_desc(input_desc), dnnl::memory::format_tag::abc);
+        EXPECT_EQ(get_format_tag_from_desc(output_desc), dnnl::memory::format_tag::abc);
+
+        // The weights layout is left to oneDNN.
+        EXPECT_EQ(weights_desc.get_ndims(), 3);
+        EXPECT_EQ(weights_desc.get_dims()[0], 16);
+        EXPECT_EQ(weights_desc.get_dims()[1], 32);
+        EXPECT_EQ(weights_desc.get_dims()[2], 4);
+        EXPECT_EQ(weights_desc.get_format_kind(), dnnl::memory::format_kind::any);
+    }
 }
 
 TEST_F(test_layout_to_memory_desc, get_conv_memory_descs_blocked_format) {

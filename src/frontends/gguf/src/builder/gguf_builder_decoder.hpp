@@ -26,6 +26,9 @@ public:
     const std::shared_ptr<TensorMap>& values() const {
         return m_graph->values;
     }
+    const std::shared_ptr<GgufGraph>& mtp_draft() const {
+        return m_graph->mtp_draft;
+    }
 
     // Per-node accessors (bound to the node this decoder instance was cloned for).
     ov::Any get_attribute(const std::string& name) const override;
@@ -47,6 +50,9 @@ public:
     const std::vector<std::pair<std::string, std::string>>& get_recurrent_states() const override;
     const ov::AnyMap& get_tokenizer_config() const override;
     const ov::AnyMap& get_mmproj_config() const override;
+    ModelContract get_model_contract() const override;
+    const ModelAdapters& get_model_adapters() const override;
+    std::string get_architecture() const override;
 
 private:
     std::shared_ptr<GgufGraph> m_graph;

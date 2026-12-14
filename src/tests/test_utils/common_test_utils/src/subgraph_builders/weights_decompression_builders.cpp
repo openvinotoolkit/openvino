@@ -36,6 +36,9 @@ std::ostream& operator<<(std::ostream& os, DecompressionType type) {
     case DecompressionType::full:
         os << "full";
         break;
+    case DecompressionType::per_ic:
+        os << "per_ic";
+        break;
     default:
         OPENVINO_THROW("Not supported DecompressionType");
     }
@@ -85,8 +88,11 @@ std::shared_ptr<ov::Node> initMatMulDecompressionSubgraph(const ov::Shape& weigh
         transformed_weights_shape.insert(transformed_weights_shape.begin() + in_channel_idx + 1, group_size);
     }
 
-    auto up_to = weights_precision == ov::element::u2 ? 3 : weights_precision == ov::element::i4 ? 7 : 15;
-    auto start_from = weights_precision == ov::element::u2 ? 0 : 1;
+    auto up_to = weights_precision == ov::element::u2   ? 3
+                 : weights_precision == ov::element::u3 ? 7
+                 : weights_precision == ov::element::i4 ? 7
+                                                        : 15;
+    auto start_from = (weights_precision == ov::element::u2 || weights_precision == ov::element::u3) ? 0 : 1;
 
     std::shared_ptr<ov::Node> weights = nullptr;
     if (param_weights) {
@@ -124,21 +130,43 @@ std::shared_ptr<ov::Node> initMatMulDecompressionSubgraph(const ov::Shape& weigh
     if (reshape_on_decompression_constant)
         scaleshift_const_shape.erase(std::remove(scaleshift_const_shape.begin(), scaleshift_const_shape.end(), 1),
                                      scaleshift_const_shape.end());
+
+    const bool per_ic_decompression = decompression_multiply_type == DecompressionType::per_ic ||
+                                      decompression_subtract_type == DecompressionType::per_ic;
+    OPENVINO_ASSERT(!per_ic_decompression || !group_decompression,
+                    "Per-IC decompression is not supported with group decompression.");
+    auto per_ic_target_shape = transpose_if_necessary(ov::Shape{IC, 1});
+    if (with_batch) {
+        per_ic_target_shape.insert(per_ic_target_shape.begin(), weights_shape[0]);
+    }
+    auto per_ic_const_shape = per_ic_target_shape;
+    if (reshape_on_decompression_constant)
+        per_ic_const_shape.erase(std::remove(per_ic_const_shape.begin(), per_ic_const_shape.end(), 1),
+                                 per_ic_const_shape.end());
+    auto get_const_shape = [&](DecompressionType type) {
+        return type == DecompressionType::full     ? scaleshift_const_shape
+               : type == DecompressionType::per_ic ? per_ic_const_shape
+                                                   : ov::Shape({});
+    };
+    auto get_target_shape = [&](DecompressionType type) {
+        return type == DecompressionType::full     ? scaleshift_target_shape
+               : type == DecompressionType::per_ic ? per_ic_target_shape
+                                                   : ov::Shape(scaleshift_const_shape.size(), 1);
+    };
+
     if (decompression_subtract_type != DecompressionType::empty) {
-        auto subtract_shape =
-            decompression_subtract_type == DecompressionType::full ? scaleshift_const_shape : ov::Shape({});
-        auto shift_const_tensor =
-            ov::test::utils::create_and_fill_tensor(weights_precision,
-                                                    subtract_shape,
-                                                    ov::test::utils::InputGenerateData(start_from, up_to, 1, seed));
+        auto subtract_shape = get_const_shape(decompression_subtract_type);
+        // Per-weight zero points have the same shape as the weights; use different data to avoid an all-zero result.
+        auto shift_const_tensor = ov::test::utils::create_and_fill_tensor(
+            weights_precision,
+            subtract_shape,
+            ov::test::utils::InputGenerateData(start_from, up_to, 1, seed + (group_size == 1 ? 1 : 0)));
         auto shift_const = std::make_shared<ov::op::v0::Constant>(shift_const_tensor);
 
         std::shared_ptr<ov::Node> shift_convert =
             std::make_shared<ov::op::v0::Convert>(shift_const, decompression_precision);
         if (reshape_on_decompression_constant) {
-            auto subtract_target_shape = decompression_subtract_type == DecompressionType::full
-                                             ? scaleshift_target_shape
-                                             : ov::Shape(scaleshift_const_shape.size(), 1);
+            auto subtract_target_shape = get_target_shape(decompression_subtract_type);
             auto shift_reshape_const =
                 ov::opset10::Constant::create(ov::element::i32, {subtract_target_shape.size()}, subtract_target_shape);
             auto shift_reshape = std::make_shared<ov::opset10::Reshape>(shift_convert, shift_reshape_const, false);
@@ -151,8 +179,7 @@ std::shared_ptr<ov::Node> initMatMulDecompressionSubgraph(const ov::Shape& weigh
     std::shared_ptr<ov::Node> last_node = mul_parent;
     const auto& scale_prc = scale_precision == ov::element::dynamic ? decompression_precision : scale_precision;
     if (decompression_multiply_type != DecompressionType::empty) {
-        auto multiply_shape =
-            decompression_multiply_type == DecompressionType::full ? scaleshift_const_shape : ov::Shape({});
+        auto multiply_shape = get_const_shape(decompression_multiply_type);
         auto scale_const_tensor =
             ov::test::utils::create_and_fill_tensor_real_distribution(scale_prc, multiply_shape, 0.001f, 0.01f, seed);
         scale_const = std::make_shared<ov::op::v0::Constant>(scale_const_tensor);
@@ -164,9 +191,7 @@ std::shared_ptr<ov::Node> initMatMulDecompressionSubgraph(const ov::Shape& weigh
         }
 
         if (reshape_on_decompression_constant) {
-            auto multiply_target_shape = decompression_multiply_type == DecompressionType::full
-                                             ? scaleshift_target_shape
-                                             : ov::Shape(scaleshift_const_shape.size(), 1);
+            auto multiply_target_shape = get_target_shape(decompression_multiply_type);
             auto reshape_const =
                 ov::opset10::Constant::create(ov::element::i32, {multiply_target_shape.size()}, multiply_target_shape);
             auto scale_reshape = std::make_shared<ov::opset10::Reshape>(scale_const, reshape_const, false);
@@ -220,12 +245,16 @@ std::shared_ptr<ov::Node> initMatMulDecompressionSubgraphQuantization(
     const bool reshape_on_decompression_constant,
     const std::optional<bool>& insert_transpose_node,
     const size_t seed) {
+    OPENVINO_ASSERT(decompression_multiply_type != DecompressionType::per_ic &&
+                        decompression_subtract_type != DecompressionType::per_ic,
+                    "Per-IC decompression is not supported by this builder.");
     // Validate that the precision is supported for real quantization
-    OPENVINO_ASSERT(weights_precision == ov::element::u2 || weights_precision == ov::element::u4 ||
-                        weights_precision == ov::element::i4 || weights_precision == ov::element::u8 ||
-                        weights_precision == ov::element::i8,
-                    "initMatMulDecompressionSubgraphQuantization only supports u2, u4, i4, u8, i8 precisions. Got: ",
-                    weights_precision);
+    OPENVINO_ASSERT(
+        weights_precision == ov::element::u2 || weights_precision == ov::element::u3 ||
+            weights_precision == ov::element::u4 || weights_precision == ov::element::i4 ||
+            weights_precision == ov::element::u8 || weights_precision == ov::element::i8,
+        "initMatMulDecompressionSubgraphQuantization only supports u2, u3, u4, i4, u8, i8 precisions. Got: ",
+        weights_precision);
 
     auto transpose_if_necessary = [&](const ov::Shape& shape) {
         auto result_shape = shape;
@@ -293,11 +322,13 @@ std::shared_ptr<ov::Node> initMatMulDecompressionSubgraphQuantization(
 
     // Calculate quantization parameters
     const auto qmin = weights_precision == ov::element::u2   ? 0.0f
+                      : weights_precision == ov::element::u3 ? 0.0f
                       : weights_precision == ov::element::i4 ? -8.0f
                       : weights_precision == ov::element::u4 ? 0.0f
                       : weights_precision.is_signed()        ? -128.0f
                                                              : 0.0f;
     const auto qmax = weights_precision == ov::element::u2   ? 3.0f
+                      : weights_precision == ov::element::u3 ? 7.0f
                       : weights_precision == ov::element::i4 ? 7.0f
                       : weights_precision == ov::element::u4 ? 15.0f
                       : weights_precision.is_signed()        ? 127.0f
@@ -377,7 +408,8 @@ std::shared_ptr<ov::Node> initMatMulDecompressionSubgraphQuantization(
     };
 
     // Quantize based on weights_precision type
-    if (weights_precision == ov::element::u2 || weights_precision == ov::element::u4) {
+    if (weights_precision == ov::element::u2 || weights_precision == ov::element::u3 ||
+        weights_precision == ov::element::u4) {
         // For sub-byte unsigned types, use element::iterator
         std::vector<uint8_t> quantized_buffer(total_size);
         for (size_t i = 0; i < total_size; ++i) {
@@ -387,6 +419,9 @@ std::shared_ptr<ov::Node> initMatMulDecompressionSubgraphQuantization(
         }
         if (weights_precision == ov::element::u4) {
             auto iter = ov::element::iterator<ov::element::u4>(quantized_weights_tensor.data());
+            std::copy(quantized_buffer.begin(), quantized_buffer.end(), iter);
+        } else if (weights_precision == ov::element::u3) {
+            auto iter = ov::element::iterator<ov::element::u3>(quantized_weights_tensor.data());
             std::copy(quantized_buffer.begin(), quantized_buffer.end(), iter);
         } else {
             auto iter = ov::element::iterator<ov::element::u2>(quantized_weights_tensor.data());
@@ -443,6 +478,9 @@ std::shared_ptr<ov::Node> initMatMulDecompressionSubgraphQuantization(
             } else if (weights_precision == ov::element::u2) {
                 auto iter = ov::element::iterator<ov::element::u2>(shift_tensor.data());
                 *iter = static_cast<uint8_t>(std::round(avg_zp));
+            } else if (weights_precision == ov::element::u3) {
+                auto iter = ov::element::iterator<ov::element::u3>(shift_tensor.data());
+                *iter = static_cast<uint8_t>(std::round(avg_zp));
             } else if (weights_precision == ov::element::i4) {
                 auto iter = ov::element::iterator<ov::element::i4>(shift_tensor.data());
                 *iter = static_cast<int8_t>(std::round(avg_zp));
@@ -466,6 +504,13 @@ std::shared_ptr<ov::Node> initMatMulDecompressionSubgraphQuantization(
                     zp_buffer[i] = static_cast<uint8_t>(std::round(zero_points[i]));
                 }
                 auto iter = ov::element::iterator<ov::element::u2>(shift_tensor.data());
+                std::copy(zp_buffer.begin(), zp_buffer.end(), iter);
+            } else if (weights_precision == ov::element::u3) {
+                std::vector<uint8_t> zp_buffer(num_groups);
+                for (size_t i = 0; i < num_groups; ++i) {
+                    zp_buffer[i] = static_cast<uint8_t>(std::round(zero_points[i]));
+                }
+                auto iter = ov::element::iterator<ov::element::u3>(shift_tensor.data());
                 std::copy(zp_buffer.begin(), zp_buffer.end(), iter);
             } else if (weights_precision == ov::element::i4) {
                 std::vector<int8_t> zp_buffer(num_groups);
@@ -592,6 +637,9 @@ std::shared_ptr<ov::Node> initGatherDecompressionSubgraph(const ov::Shape& data_
                                                           const DecompressionType decompression_multiply_type,
                                                           const DecompressionType decompression_subtract_type,
                                                           const bool reshape_on_decompression_constant) {
+    OPENVINO_ASSERT(decompression_multiply_type != DecompressionType::per_ic &&
+                        decompression_subtract_type != DecompressionType::per_ic,
+                    "Per-IC decompression is not supported by this builder.");
     const bool group_decompression = group_size != -1;
     // Weights has shape [I, D], where
     // I - index
@@ -621,7 +669,7 @@ std::shared_ptr<ov::Node> initGatherDecompressionSubgraph(const ov::Shape& data_
                                                                                    1.f,
                                                                                    1);
     } else {
-        const auto up_to = data_precision == ov::element::i4 ? 7 : 15;
+        const auto up_to = data_precision == ov::element::u2 ? 3 : data_precision == ov::element::i4 ? 7 : 15;
         ov::test::utils::InputGenerateData generate_data(0, up_to);
         if (data_precision.is_signed())
             generate_data.start_from = -1;
@@ -661,12 +709,14 @@ std::shared_ptr<ov::Node> initGatherDecompressionSubgraph(const ov::Shape& data_
     if (decompression_subtract_type != DecompressionType::empty) {
         const bool scalar_zp = decompression_subtract_type == DecompressionType::scalar;
         auto shift_tensor_shape = scalar_zp ? ov::Shape{1} : scaleshift_const_shape;
-        const auto up_to = data_precision == ov::element::i4 ? 7 : 15;
+        const auto up_to = data_precision == ov::element::u2 ? 3 : data_precision == ov::element::i4 ? 7 : 15;
         auto shift_tensor = ov::test::utils::create_and_fill_tensor(data_precision,
                                                                     shift_tensor_shape,
                                                                     ov::test::utils::InputGenerateData(0, up_to));
         if (scalar_zp && data_precision.bitwidth() == 4) {
             static_cast<uint8_t*>(shift_tensor.data())[0] = 0x88;
+        } else if (scalar_zp && data_precision == ov::element::u2) {
+            static_cast<uint8_t*>(shift_tensor.data())[0] = 0xAA;
         }
         auto shift_const = std::make_shared<ov::op::v0::Constant>(shift_tensor);
         std::shared_ptr<ov::Node> shift_convert = std::make_shared<ov::op::v0::Convert>(shift_const, output_precision);

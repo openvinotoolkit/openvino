@@ -51,11 +51,19 @@ Performance Information F.A.Q.
         - DeepSeek, HF
         - Auto regressive language
         - 128K
-      * - `GPT-OSS-20B <https://huggingface.co/openai/gpt-oss-20b>`__
+      * - `Gemma-3n-e4b-it <https://huggingface.co/google/gemma-3n-E4B-it>`__
         - Hugginface
-        - Reasoning, agentic and developer use cases.
+        - Multimodal, instruction tuned for low-resource use cases.
+        - 32K
+      * - `Gemma-4-e2b-it <https://huggingface.co/google/gemma-4-E2B-it>`__
+        - Hugginface
+        - Multimodal, instruction tuned for low-resource use cases.
         - 128K
-      * - `GPT-OSS-120B <https://huggingface.co/openai/gpt-oss-120b>`__
+      * - `Gemma-4-26b-a4b <https://huggingface.co/google/gemma-4-26B-A4B-it>`__
+        - Hugginface
+        - Multimodal MoE, instruction tuned with fast response time.
+        - 256K
+      * - `GPT-OSS-20B <https://huggingface.co/openai/gpt-oss-20b>`__
         - Hugginface
         - Reasoning, agentic and developer use cases.
         - 128K
@@ -63,10 +71,10 @@ Performance Information F.A.Q.
         - Meta AI
         - Auto regressive language
         - 128K
-      * - `MiniCPM-v-2_6 <https://huggingface.co/openbmb/MiniCPM-V-2_6>`__
+      * - `MiniCPM5-2B <https://huggingface.co/openbmb/MiniCPM5-2B>`__
         - OpenBMB
         - Multimodal, image-text to text
-        - 32K
+        - 128K
       * - `Mistral-7B-Instruct-V0.3 <https://huggingface.co/mistralai/Mistral-7B-Instruct-v0.3>`__
         - Mistral AI
         - Auto regressive language
@@ -75,6 +83,10 @@ Performance Information F.A.Q.
         - Hugginface
         - Auto regressive language
         - 4096
+      * - `Qwen-3-ASR <https://huggingface.co/Qwen/Qwen3-ASR-0.6B>`__
+        - Huggingface
+        - Speech recognition
+        - 32K tok / 20 mins of speech
       * - `Qwen-3.5-9B <https://huggingface.co/Qwen/Qwen3.5-9B>`__
         - Huggingface
         - Multimodal, Gated Delta Networks, Sparse MoE
@@ -83,22 +95,14 @@ Performance Information F.A.Q.
         - Huggingface
         - Causal Language with Vision Encoder
         - 256K (up to 1M)
-      * - `Qwen-3.6-35B-A3B <https://huggingface.co/Qwen/Qwen3.6-35B-A3b>`__
+      * - `Qwen-3.8-27B <https://huggingface.co/Qwen/Qwen3.8-27B>`__
         - Huggingface
-        - Causal Language with Vision Encoder, MoE, 256 experts
+        - Causal Language with Vision Encoder
         - 256K (up to 1M)
-      * - `Qwen-3-30B-A3B <https://huggingface.co/Qwen/Qwen3-30B-A3B>`__
-        - Huggingface
-        - Mix of Experts. Reasoning, agentic, multi-lingual
-        - 32K
       * - `Stable-Diffusion-V1-5 <https://huggingface.co/stable-diffusion-v1-5/stable-diffusion-v1-5>`__
         - Hugginface
         - Latent Diffusion Model
         - 77
-      * - `FLUX.1-schnell <https://huggingface.co/black-forest-labs/FLUX.1-schnell>`__
-        - Hugginface
-        - Latent Adversarial Diffusion Distillation Model
-        - 256
       * - `LTX-VIDEO <https://huggingface.co/Lightricks/LTX-Video>`__
         - Hugginface
         - DiT based video generation. Diffusion Transformer.
@@ -156,14 +160,6 @@ Performance Information F.A.Q.
    and a selection of Intel® CPU architectures, including AVX-2 with Intel®
    Core™ i7-8700T, and AVX-512 (VNNI) with Intel® Xeon® 5218T and Intel®
    Xeon® 8270, refer to the :doc:`Model Accuracy for INT8 and FP32 Precision <model-accuracy-int8-fp32>`
-
-.. dropdown:: Where can I search for OpenVINO™ performance results based on HW-platforms?
-
-   The website format has changed in order to support more common
-   approach of searching for the performance results of a given neural
-   network model on different HW-platforms. As opposed to reviewing
-   performance of a given HW-platform when working with different neural
-   network models.
 
 .. dropdown:: How is Latency measured?
 
