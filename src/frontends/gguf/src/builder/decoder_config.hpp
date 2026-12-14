@@ -18,12 +18,14 @@ namespace ov::frontend::gguf {
 class GraphEmitter;
 
 // Internal configuration resolved from metadata, tensor shapes and architecture semantics.
-// Extensions override ambiguous semantics through DecoderOptions before dependent plans are built.
+// Typed parameters resolve semantics before dependent plans are built.
 struct DecoderConfig {
     DecoderConfig(const DecoderParameters& parameters, const GgufWeightTable& weights);
 
     // Sets the graph's RoPE, SWA and model-contract state and configures the weight transforms.
-    void configure_graph(GraphEmitter& emitter, const GgufMetadata& metadata) const;
+    void configure_graph(GraphEmitter& emitter,
+                         const GgufMetadata& metadata,
+                         bool allow_inverse_only_hadamard = false) const;
 
     std::string arch;
     ModelContract model_contract{};
@@ -40,7 +42,13 @@ struct DecoderConfig {
     bool embedding_model = false;
     int pooling_type = 0;
     bool causal_attention = true;
+    // cls.output head scoring every token; the consumer reads the last one (pooling LAST).
+    bool classifier_head = false;
+    int classifier_outputs = 0;
+    std::vector<std::string> classifier_labels;
     bool layer_norm = false;
+    bool parallel_ffn = false;
+    int deepstack_layers = 0;
     bool relu_squared_ffn = false;
 
     // ---- auto-detected per-architecture structure ----
@@ -86,11 +94,17 @@ struct DecoderConfig {
     int n_expert = 0;
     int n_expert_used = 0;
     bool moe_sigmoid_gating = false;
+    bool moe_rescale_down_input = false;
     int expert_groups = 1;
     int expert_groups_used = 1;
     float embedding_scale = 1.0f;
+    float attention_value_scale = 0.0f;
     // Like llama.cpp's Gemma3/Gemma4, scale token lookups only; injected embeddings stay raw.
     bool embedding_scale_tokens_only = false;
+    bool draft_norm_before_fc = false;
+    bool draft_norm_before_residual = false;
+    std::vector<int32_t> draft_target_layers;
+    int draft_mask_token_id = 0;
     float residual_scale = 1.0f;
     float logit_scale = 1.0f;
     float attention_temperature_scale = 0.0f;
@@ -147,12 +161,17 @@ struct DecoderConfig {
     const RopeConfig& layer_rope_config(int il) const {
         return m_layers.at(il).rope;
     }
+    // False for NoPE layers.
+    bool layer_has_rope(int il) const {
+        return m_layers.at(il).rope_enabled;
+    }
 
 private:
     struct LayerSettings {
         bool swa = false;
         bool moe = false;
         bool recurrent = false;
+        bool rope_enabled = true;
         int head_size = 0;
         int n_head = 0;
         int n_head_kv = 0;

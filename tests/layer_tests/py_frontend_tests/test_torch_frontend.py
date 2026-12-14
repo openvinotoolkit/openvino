@@ -19,6 +19,12 @@ import pytest
 from openvino.frontend import FrontEndManager, ConversionExtension, NodeContext
 from openvino import PartialShape, Type
 import openvino.opset10 as ops
+
+
+def _save_exported_program(program, tmp_path):
+    path = tmp_path / "model.pt2"
+    torch.export.save(program, path)
+    return path
 import openvino.properties.hint as hints
 
 logging.basicConfig(level=logging.DEBUG)
@@ -26,6 +32,57 @@ logging.basicConfig(level=logging.DEBUG)
 orig_compile = torch.compile
 torch.compile = lambda func: func
 default_cfg = {hints.inference_precision: Type.f32}
+
+
+@pytest.mark.parametrize("operation", [torch.sym_min, torch.sym_max])
+@pytest.mark.parametrize("constant_bound", [False, True])
+def test_export_symbolic_min_max_topk(operation, constant_bound):
+    import openvino as ov
+
+    class Model(torch.nn.Module):
+        def forward(self, x, y):
+            k = operation(x.shape[1], 8 if constant_bound else y.shape[1])
+            if operation is torch.sym_min and not constant_bound:
+                result = x.topk(k, dim=1).values
+            else:
+                result = y.new_zeros((y.shape[0], k))
+            return result, y
+
+    model = Model().eval()
+    example = (torch.rand(2, 20), torch.rand(2, 8))
+    exported = torch.export.export(
+        model, example,
+        dynamic_shapes=({1: torch.export.Dim("n", min=2)},
+                        {1: torch.export.Dim("m", min=2)}))
+    assert any(node.target is operation for node in exported.graph.nodes)
+    converted = ov.convert_model(exported)
+    compiled = ov.Core().compile_model(converted, "CPU", default_cfg)
+    for n, m in [(20, 8), (4, 12), (8, 8)]:
+        inputs = (torch.arange(n, dtype=torch.float32).repeat(2, 1),
+                  torch.arange(m, dtype=torch.float32).repeat(2, 1))
+        expected = model(*inputs)
+        actual = list(compiled([x.numpy() for x in inputs]).values())
+        assert len(actual) == len(expected)
+        for result, reference in zip(actual, expected):
+            assert result.shape == tuple(reference.shape)
+            np.testing.assert_array_equal(result, reference.numpy())
+
+
+def test_export_upsample_recompute_scale_factor():
+    import openvino as ov
+
+    model = torch.nn.Upsample(scale_factor=2.0, mode="nearest", recompute_scale_factor=True).eval()
+    exported = torch.export.export(
+        model, (torch.rand(1, 3, 8, 10),),
+        dynamic_shapes=({2: torch.export.Dim.AUTO, 3: torch.export.Dim.AUTO},))
+    targets = {node.target for node in exported.graph.nodes}
+    assert math.trunc in targets and torch.sym_float in targets
+    converted = ov.convert_model(exported)
+    compiled = ov.Core().compile_model(converted, "CPU", default_cfg)
+    for h, w in [(8, 10), (5, 7), (16, 3)]:
+        x = torch.rand(1, 3, h, w)
+        actual = compiled(x.numpy())[0]
+        np.testing.assert_array_equal(actual, model(x).numpy())
 
 
 class aten_relu(torch.nn.Module):
@@ -839,6 +896,172 @@ def test_module_extension_dynamo_custom_callbacks():
         PartialShape([100])
 
 
+@pytest.mark.precommit
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
+@pytest.mark.parametrize("kind", ["linear", "conv1d"])
+def test_patched_projection_output_view_mutation(dtype, kind):
+    from openvino import convert_model, compile_model
+    from openvino.frontend.pytorch import patch_model
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            if kind == "linear":
+                self.proj = torch.nn.Linear(8, 8, dtype=dtype)
+            else:
+                conv1d = pytest.importorskip("transformers.pytorch_utils").Conv1D
+                self.proj = conv1d(8, 8).to(dtype=dtype)
+
+        def forward(self, x):
+            query = self.proj(x)
+            sibling = self.proj(x)
+            query = query.view(1, 4, 2, 4).transpose(1, 2)
+            query[:, :1] = -query[:, :1]
+            return query, sibling, x
+
+    torch.manual_seed(0)
+    model = Model().eval()
+    example = torch.randn(1, 4, 8, dtype=dtype)
+    with torch.no_grad():
+        expected = tuple(value.numpy() for value in model(example))
+        try:
+            patch_model.__make_16bit_traceable(model)
+            converted = convert_model(model, example_input=example)
+            actual = compile_model(converted, "CPU", default_cfg)(example.numpy())
+            for index, value in enumerate(expected):
+                np.testing.assert_allclose(actual[index], value, atol=2e-3, rtol=2e-3)
+        finally:
+            patch_model.unpatch_model(model, "_openvino_module_extension_patch_orig_forward")
+
+
+@pytest.mark.precommit
+def test_patched_bmm_output_view_mutation():
+    from openvino import convert_model, compile_model
+    from openvino.frontend.pytorch import patch_model
+
+    class Model(torch.nn.Module):
+        def forward(self, x, y):
+            query = torch.bmm(x, y)
+            sibling = torch.bmm(x, y)
+            query[:, :1] = -query[:, :1]
+            return query, sibling, x, y
+
+    model = Model().eval()
+    generator = torch.Generator().manual_seed(0)
+    example = (torch.randn(1, 4, 8, generator=generator), torch.randn(1, 8, 8, generator=generator))
+    with torch.no_grad():
+        expected = tuple(value.numpy().copy() for value in model(*example))
+        try:
+            patch_model.__make_16bit_traceable(model)
+            converted = convert_model(model, example_input=example)
+            actual = compile_model(converted, "CPU", default_cfg)([value.numpy() for value in example])
+            for index, value in enumerate(expected):
+                np.testing.assert_allclose(actual[index], value, atol=1e-5, rtol=1e-5)
+        finally:
+            patch_model.unpatch_model(model, "_openvino_module_extension_patch_orig_forward")
+
+
+@pytest.mark.precommit
+@pytest.mark.parametrize("target_op", ["aten::sin", "CustomSin"])
+@pytest.mark.parametrize("mutation", ["view", "direct"])
+def test_custom_module_extension_output_mutation(target_op, mutation):
+    from openvino import convert_model, compile_model
+    from openvino.frontend.pytorch import ModuleExtension, ConversionExtension
+
+    class Projection(torch.nn.Module):
+        def forward(self, x):
+            return torch.sin(x)
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.proj = Projection()
+
+        def forward(self, x):
+            query = self.proj(x)
+            sibling = self.proj(x)
+            if mutation == "view":
+                query = query.view(1, 4, 2, 4).transpose(1, 2)
+                query[:, :1] = -query[:, :1]
+            else:
+                query.add_(1)
+            return query, sibling, x
+
+    model = Model().eval()
+    example = torch.linspace(-1, 1, 32).reshape(1, 4, 8)
+    extensions = [ModuleExtension(Projection, target_op)]
+    if target_op == "CustomSin":
+        extensions.append(ConversionExtension(target_op, lambda context: ops.sin(context.get_input(0)).outputs()))
+
+    with torch.no_grad():
+        expected = tuple(value.numpy().copy() for value in model(example))
+        converted = convert_model(model, example_input=example, extension=extensions)
+        actual = compile_model(converted, "CPU", default_cfg)(example.numpy())
+    for index, value in enumerate(expected):
+        np.testing.assert_allclose(actual[index], value, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.precommit
+def test_non_module_extension_pythonop_uses_alias_db():
+    from unittest.mock import Mock
+    from openvino.frontend.pytorch.ts_decoder import TorchScriptPythonDecoder
+
+    class SinFunction(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x):
+            return torch.sin(x)
+
+    class Model(torch.nn.Module):
+        def forward(self, x):
+            return SinFunction.apply(x)
+
+    model = Model().eval()
+    example = torch.arange(24, dtype=torch.float32).reshape(1, 3, 8)
+    decoder = TorchScriptPythonDecoder(model, example_input=example)
+    nodes = []
+    decoder.visit_subgraph(nodes.append)
+    node = next(node for node in nodes if node.get_op_type() == "prim::PythonOp")
+    node.alias_db = Mock()
+    node.alias_db.may_contain_alias.return_value = True
+    assert node.may_produce_alias(0, 0)
+    node.alias_db.may_contain_alias.assert_called_once()
+
+
+@pytest.mark.precommit
+def test_module_extension_pythonop_skips_alias_db():
+    from unittest.mock import Mock
+    from openvino.frontend.pytorch import ModuleExtension, patch_model
+    from openvino.frontend.pytorch.ts_decoder import TorchScriptPythonDecoder
+
+    class Projection(torch.nn.Module):
+        def forward(self, x):
+            return torch.sin(x)
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.proj = Projection()
+
+        def forward(self, x):
+            return self.proj(x)
+
+    model = Model().eval()
+    example = torch.arange(24, dtype=torch.float32).reshape(1, 3, 8)
+    extensions = {Projection: ModuleExtension(Projection, "aten::sin")}
+    try:
+        decoder = TorchScriptPythonDecoder(
+            model, example_input=(example,), module_extensions=extensions)
+        nodes = []
+        decoder.visit_subgraph(nodes.append)
+        node = next(node for node in nodes if node.get_op_extension())
+        assert isinstance(node.get_op_extension()[1], ModuleExtension)
+        node.alias_db = Mock()
+        assert not node.may_produce_alias(0, 0)
+        node.alias_db.may_contain_alias.assert_not_called()
+    finally:
+        patch_model.unpatch_model(model, "_openvino_module_extension_patch_orig_forward")
+
+
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_make_16bit_traceable_preserves_extension_dtypes(dtype):
     """__make_16bit_traceable exposes FP32 placeholders for ModuleExtension
@@ -1285,8 +1508,12 @@ def test_convert_model_with_dataclass_output():
         unset: torch.Tensor = None
 
     class DataclassOutputModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.full((1, 4), 2.0))
+
         def forward(self, x):
-            return GuardOutput(first=x + 1, second=x * 2)
+            return GuardOutput(first=x + self.weight, second=x * 2)
 
     model = DataclassOutputModel().eval()
     example_input = torch.rand(1, 4)
@@ -1297,8 +1524,8 @@ def test_convert_model_with_dataclass_output():
     compiled_model = ov.compile_model(converted_model, "CPU", default_cfg)
     res = compiled_model((example_input.numpy(),))
     ref = model(example_input)
-    np.testing.assert_allclose(res[0], ref.first.numpy(), 1e-7, 0)
-    np.testing.assert_allclose(res[1], ref.second.numpy(), 1e-7, 0)
+    np.testing.assert_allclose(res[0], ref.first.detach().numpy(), 1e-7, 0)
+    np.testing.assert_allclose(res[1], ref.second.detach().numpy(), 1e-7, 0)
 
     # The patch is only active during capture; the model still returns its dataclass.
     assert dataclasses.is_dataclass(model(example_input))
@@ -1548,6 +1775,21 @@ def test_shared_consts_reused():
                                ) == 2, f"Constant {n} is not reused"
     assert len(
         const_names) == 0, f"Not all constants were found: {const_names}"
+
+
+@pytest.mark.precommit
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn, torch.float8_e5m2])
+def test_constant_of_a_non_contiguous_tensor_keeps_its_data(dtype):
+    from openvino.frontend.pytorch.utils import torch_tensor_to_ov_const
+
+    tensor = torch.arange(1, 65, dtype=torch.float32).reshape(8, 8).to(dtype).t()
+    expected = tensor.contiguous().view(torch.uint8).numpy().tobytes()
+    constant = torch_tensor_to_ov_const(tensor)
+    # Reuse the memory that the contiguous copy of `tensor` held during the conversion.
+    overwrites = [torch.zeros(8, 8, dtype=dtype) for _ in range(16)]
+
+    assert constant.get_data().tobytes() == expected
+    del overwrites
 
 
 @pytest.mark.parametrize(
@@ -2012,7 +2254,7 @@ def test_inlined_inputs():
 
 def _torch_version_at_least(version_str):
     from packaging.version import parse
-    return parse(torch.__version__.split('+')[0].split('dev')[0]) >= parse(version_str)
+    return parse(torch.__version__).release >= parse(version_str).release
 
 
 @pytest.mark.skipif(not _torch_version_at_least("2.6"),
@@ -2287,12 +2529,11 @@ class TestBuildDynamicShapes:
 
     def test_spec_shorter_than_tensor(self):
         from openvino.tools.ovc.moc_frontend.pytorch_frontend_utils import _build_dynamic_shapes
-        from torch.export import Dim
+        from openvino.tools.ovc.error import Error
         example_input = (torch.randn(2, 3, 32, 32),)
-        inp = [self._make_spec([-1, 3])]  # only covers first 2 of 4 dims
-        result = _build_dynamic_shapes(example_input, input_specs=inp)
-        # Only dim 0 is -1 in spec, dim 1 is 3 (static), dims 2,3 not in spec → static
-        assert result[0] == {0: Dim.AUTO}
+        inp = [self._make_spec([-1, 3])]
+        with pytest.raises(Error, match="incompatible with example_input shape"):
+            _build_dynamic_shapes(example_input, input_specs=inp)
 
     # ── Dimension constraints (min/max bounds) ──────────────────────
 
@@ -2504,6 +2745,502 @@ class TestBuildDynamicShapes:
 class TestConvertModelDynamo:
     """Tests for convert_model with dynamo=True (torch.export path)."""
 
+    def test_numeric_input_alias_applies_dynamic_shape(self):
+        from openvino import compile_model, convert_model
+
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                return x * 2
+
+        example = torch.ones(3, 2)
+        converted = convert_model(Model(), example_input=example, input={"0": [-1, 2]}, dynamo=True)
+        assert converted.input(0).get_partial_shape() == PartialShape([-1, 2])
+        sample = torch.ones(5, 2)
+        result = compile_model(converted, "CPU", default_cfg)([sample.numpy()])[0]
+        np.testing.assert_array_equal(result, Model()(sample).numpy())
+
+    @pytest.mark.parametrize("with_state", [False, True])
+    def test_numeric_input_alias_skips_specialized_inputs(self, with_state):
+        from openvino import compile_model, convert_model
+        from openvino.frontend.pytorch.fx_decoder import TorchFXPythonDecoder
+        from openvino.tools.ovc.error import Error
+
+        class Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                if with_state:
+                    self.register_buffer("offset", torch.ones(1))
+
+            def forward(self, a, scale, b):
+                result = a.sum() + scale * b
+                return result + self.offset if with_state else result
+
+        model = Model()
+        a, b = torch.ones(4, 3), torch.ones(9, 3)
+        example = (a, 2, b)
+        decoder = TorchFXPythonDecoder.from_exported_program(torch.export.export(model, example))
+        first_id, second_id = decoder.inputs()
+        assert second_id > first_id + 1
+
+        converted = convert_model(model, example_input=example, input={str(second_id): [-1, 3]}, dynamo=True)
+        assert converted.input("b").get_partial_shape() == PartialShape([-1, 3])
+        sample = torch.ones(12, 3)
+        actual = compile_model(converted, "CPU", default_cfg)([a.numpy(), sample.numpy()])[0]
+        np.testing.assert_array_equal(actual, model(a, 2, sample).numpy())
+
+        converted = convert_model(
+            model, example_input=example, input={str(first_id): [-1, 3], "b": [9, 3]}, dynamo=True)
+        assert converted.input("a").partial_shape == PartialShape([-1, 3])
+        assert converted.input("b").partial_shape == PartialShape([9, 3])
+        sample = torch.ones(6, 3)
+        actual = compile_model(converted, "CPU", default_cfg)([sample.numpy(), b.numpy()])[0]
+        np.testing.assert_array_equal(actual, model(sample, 2, b).numpy())
+
+        with pytest.raises(Error, match="Cannot match input"):
+            convert_model(model, example_input=example, input={str(first_id + 1): [-1, 3]}, dynamo=True)
+
+    def test_numeric_input_alias_with_nested_keyword_inputs(self):
+        from openvino import compile_model, convert_model
+        from openvino.frontend.pytorch.fx_decoder import TorchFXPythonDecoder
+        from openvino.tools.ovc.error import Error
+
+        class Model(torch.nn.Module):
+            def forward(self, values, scale, b):
+                return values["a"].sum() + values["other"].sum() + scale * b
+
+        model = Model()
+        a, other, b = torch.ones(4, 3), torch.ones(5, 3), torch.ones(9, 3)
+        ordered = {"values": {"a": a, "other": other}, "scale": 2, "b": b}
+        decoder = TorchFXPythonDecoder.from_exported_program(torch.export.export(model, (), kwargs=ordered))
+        alias = str(decoder.inputs()[-1])
+        example = {"b": b, "scale": 2, "values": ordered["values"]}
+        converted = convert_model(
+            model, example_input=example, input={"values_a": [-1, 3], alias: [-1, 3]}, dynamo=True)
+        assert converted.input("values_a").partial_shape == PartialShape([-1, 3])
+        assert converted.input("b").partial_shape == PartialShape([-1, 3])
+        sample_a, sample_b = torch.ones(6, 3), torch.ones(12, 3)
+        actual = compile_model(converted, "CPU", default_cfg)(
+            {"values_a": sample_a.numpy(), "values_other": other.numpy(), "b": sample_b.numpy()})[0]
+        np.testing.assert_array_equal(actual, model({"a": sample_a, "other": other}, 2, sample_b).numpy())
+
+        with pytest.raises(Error, match="specified more than once"):
+            convert_model(model, example_input=example, input={"b": [-1, 3], alias: [-1, 3]}, dynamo=True)
+
+    @pytest.mark.parametrize("input_shape,export_count", [
+        ({"0": [4, 3]}, 1),
+        ({"0": [-1, 3]}, 2),
+        ({"x": [-1, 3]}, 1),
+    ])
+    def test_numeric_input_alias_export_count(self, input_shape, export_count, monkeypatch):
+        from openvino import convert_model
+
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                return x.sin()
+
+        original_export = torch.export.export
+        exports = []
+
+        def count_exports(*args, **kwargs):
+            exports.append(1)
+            return original_export(*args, **kwargs)
+
+        monkeypatch.setattr(torch.export, "export", count_exports)
+        convert_model(Model(), example_input=torch.ones(4, 3), input=input_shape, dynamo=True)
+        assert len(exports) == export_count
+
+    def test_numeric_input_alias_rejects_changed_export_ids(self, monkeypatch):
+        from openvino import convert_model
+        from openvino.frontend.pytorch.fx_decoder import TorchFXPythonDecoder
+        from openvino.tools.ovc.error import Error
+
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                return x.sin()
+
+        original_export = TorchFXPythonDecoder.from_model.__func__
+
+        def change_dynamic_input_id(cls, *args, **kwargs):
+            decoder = original_export(cls, *args, **kwargs)
+            if kwargs.get("dynamic_shapes") is not None:
+                decoder._inputs[0] += 1
+            return decoder
+
+        monkeypatch.setattr(TorchFXPythonDecoder, "from_model", classmethod(change_dynamic_input_id))
+        with pytest.raises(Error, match="Numeric input aliases changed"):
+            convert_model(Model(), example_input=torch.ones(4, 3), input={"0": [-1, 3]}, dynamo=True)
+
+    def test_numeric_input_alias_with_module_extension(self):
+        from openvino import compile_model, convert_model
+        from openvino.frontend.pytorch import ConversionExtension, ModuleExtension
+
+        class Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.cos_module = CosModel()
+
+            def forward(self, x, y):
+                return self.cos_module(x) + y.sum()
+
+        def sin_op(context):
+            return ops.sin(context.get_input(0)).outputs()
+
+        model = Model()
+        x, y = torch.ones(4), torch.ones(5)
+        converted = convert_model(
+            model, example_input=(x, y), input={"1": [-1]}, dynamo=True,
+            extension=[ModuleExtension(CosModel, "AliasSinOp"), ConversionExtension("AliasSinOp", sin_op)])
+        sample = torch.arange(6, dtype=torch.float32)
+        result = compile_model(converted, "CPU", default_cfg)([x.numpy(), sample.numpy()])[0]
+        np.testing.assert_allclose(result, (x.sin() + sample.sum()).numpy(), atol=1e-6)
+
+    @pytest.mark.parametrize("as_file", [False, True])
+    def test_exported_program_partial_example_alias_is_validated_after_normalization(self, as_file, tmp_path):
+        from openvino import Dimension, convert_model, compile_model
+        from openvino.tools.ovc.error import Error
+        from torch.export import Dim
+
+        class DictModel(torch.nn.Module):
+            def forward(self, values):
+                return values["first"].reshape(values["first"].shape[0], 3, 1) + values["second"].sum()
+
+        model = DictModel()
+        first, second = torch.ones(3, 3), torch.ones(4, 3)
+        example = ({"first": first, "second": second},)
+        program = torch.export.export(
+            model, example,
+            dynamic_shapes=({"first": {0: Dim("first_batch", min=3, max=7)}, "second": None},))
+        if as_file:
+            program = _save_exported_program(program, tmp_path)
+
+        requested_shape = PartialShape([Dimension(3, 7), 3])
+        converted = convert_model(program, example_input=example, input={"first": requested_shape})
+        assert converted.input("values_first").get_partial_shape() == requested_shape
+
+        new_first = torch.ones(5, 3)
+        result = compile_model(converted, "CPU", default_cfg)(
+            {"values_first": new_first.numpy(), "values_second": second.numpy()})[0]
+        np.testing.assert_allclose(result, model({"first": new_first, "second": second}).numpy())
+        with pytest.raises(Error, match="not contained in the exported shape"):
+            convert_model(program, example_input=example,
+                          input={"first": PartialShape([Dimension(2, 6), 3])})
+
+    @pytest.mark.parametrize("as_file", [False, True])
+    @pytest.mark.parametrize("export_as_kwargs", [False, True])
+    @pytest.mark.parametrize("example_as_kwargs", [False, True])
+    def test_exported_program_reordered_nested_examples(self, as_file, export_as_kwargs, example_as_kwargs, tmp_path):
+        from openvino import Dimension, Type, compile_model, convert_model
+        from openvino.tools.ovc.error import Error
+        from torch.export import Dim
+
+        class Model(torch.nn.Module):
+            def forward(self, values):
+                return values["a"] + values["b"].sum() + values["scale"]
+
+        a = torch.ones(3, 2, dtype=torch.float32)
+        b = torch.arange(4, dtype=torch.int64)
+        values = {"a": a, "scale": 2, "b": b}
+        shapes = {"a": {0: Dim("batch", min=3, max=7)}, "scale": None, "b": None}
+        program = torch.export.export(
+            Model(), () if export_as_kwargs else (values,),
+            kwargs={"values": values} if export_as_kwargs else None,
+            dynamic_shapes={"values": shapes} if export_as_kwargs else (shapes,))
+        if as_file:
+            program = _save_exported_program(program, tmp_path)
+
+        reordered = {"b": b, "a": a, "scale": 2}
+        example = {"values": reordered} if example_as_kwargs else (reordered,)
+        inferred = convert_model(program, example_input=example)
+        assert inferred.input("values_a").get_element_type() == Type.f32
+        assert inferred.input("values_b").get_element_type() == Type.i64
+        converted = convert_model(program, example_input=example,
+                                  input={"a": PartialShape([Dimension(3, 7), 2])})
+        assert converted.input("values_a").get_element_type() == Type.f32
+        assert converted.input("values_b").get_element_type() == Type.i64
+        assert converted.input("values_a").get_partial_shape() == PartialShape([Dimension(3, 7), 2])
+        sample = torch.ones(5, 2)
+        actual = compile_model(converted, "CPU", default_cfg)(
+            {"values_a": sample.numpy(), "values_b": b.numpy()})[0]
+        np.testing.assert_array_equal(actual, Model()({"a": sample, "scale": 2, "b": b}).numpy())
+        with pytest.raises(Error, match="not contained in the exported shape"):
+            convert_model(program, example_input=example, input={"a": [2, 2]})
+        with pytest.raises(Error, match="does not match.*input structure"):
+            convert_model(program, example_input={"values": {"a": a, "b": b, "wrong": 2}})
+
+    @pytest.mark.parametrize("source", ["program", "file", "decoder"])
+    @pytest.mark.parametrize("as_keyword", [False, True])
+    def test_exported_program_nested_list_example(self, source, as_keyword, tmp_path):
+        from openvino import compile_model, convert_model
+        from openvino.frontend.pytorch.fx_decoder import TorchFXPythonDecoder
+
+        class Model(torch.nn.Module):
+            def forward(self, values):
+                return values[0] - values[1]
+
+        a, b = torch.ones(3), torch.arange(3, dtype=torch.float32)
+        program = torch.export.export(Model(), ([a, b],))
+        if source == "file":
+            program = _save_exported_program(program, tmp_path)
+        elif source == "decoder":
+            program = TorchFXPythonDecoder.from_exported_program(program)
+        example = {"values": [a, b]} if as_keyword else ([a, b],)
+        converted = convert_model(program, example_input=example)
+        if as_keyword:
+            assert isinstance(example["values"], list)
+        result = compile_model(converted, "CPU", default_cfg)([a.numpy(), b.numpy()])[0]
+        np.testing.assert_array_equal(result, (a - b).numpy())
+
+    def test_exported_program_numeric_ids_take_precedence_over_example_keys(self):
+        from openvino import convert_model
+        from openvino.tools.ovc.error import Error
+
+        class Model(torch.nn.Module):
+            def forward(self, values):
+                return values["0"].sum() * 2 + values["1"].sum()
+
+        example = ({"1": torch.ones(5, 2), "0": torch.ones(3, 2)},)
+        program = torch.export.export(Model(), example)
+        for inputs in ({"0": [5, 2]}, {"0": [5, 2], "1": [3, 2]}):
+            converted = convert_model(program, example_input=example, input=inputs)
+            assert [inp.get_partial_shape() for inp in converted.inputs] == [PartialShape([5, 2]), PartialShape([3, 2])]
+        with pytest.raises(Error, match="not contained in the exported shape"):
+            convert_model(program, example_input=example, input={"0": [3, 2], "1": [5, 2]})
+
+    def test_exported_program_namedtuple_example(self):
+        from collections import namedtuple
+        from openvino import compile_model, convert_model
+
+        Pair = namedtuple("Pair", "a b")
+
+        class Model(torch.nn.Module):
+            def forward(self, pair):
+                return pair.a - pair.b
+
+        a, b = torch.ones(3), torch.arange(3, dtype=torch.float32)
+        program = torch.export.export(Model(), (Pair(a, b),))
+        converted = convert_model(program, example_input=(Pair(a, b),))
+        result = compile_model(converted, "CPU", default_cfg)([a.numpy(), b.numpy()])[0]
+        np.testing.assert_array_equal(result, (a - b).numpy())
+
+    @pytest.mark.parametrize("raw_cli_input", [False, True])
+    def test_exported_program_cli_input_checks_bounds(self, raw_cli_input, tmp_path):
+        from argparse import Namespace
+        from openvino.tools.ovc.cli_parser import _InputCutInfo
+        from openvino.tools.ovc.error import Error
+        from openvino.tools.ovc.moc_frontend.pytorch_frontend_utils import get_pytorch_decoder_for_model_on_disk
+
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                return x * 2 if x.shape[0] > 2 else x * 3
+
+        path = tmp_path / "model.pt2"
+        torch.export.save(torch.export.export(Model(), (torch.ones(3, 2),)), path)
+        input_specs = "x[?,2]" if raw_cli_input else [_InputCutInfo("x", PartialShape([-1, 2]), None, None)]
+        argv = Namespace(input_model=str(path),
+                         input=input_specs,
+                         framework=None,
+                         share_weights=True,
+                         is_python_api_used=not raw_cli_input)
+
+        with pytest.raises(Error, match="not contained in the exported shape"):
+            get_pytorch_decoder_for_model_on_disk(argv, {})
+
+    @pytest.mark.parametrize("source", ["program", "file", "decoder"])
+    def test_exported_program_preserves_specialized_input_shape(self, source, tmp_path):
+        from openvino import convert_model, compile_model
+        from openvino.frontend.pytorch.fx_decoder import TorchFXPythonDecoder
+        from openvino.tools.ovc.error import Error
+
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                return x * 2 if x.shape[0] > 2 else x * 3
+
+        example = torch.ones(3, 2)
+        program = torch.export.export(Model(), (example,))
+        if source == "file":
+            program = _save_exported_program(program, tmp_path)
+        for options in ({}, {"example_input": example}, {"example_input": example, "input": [("x", Type.f32)]}):
+            ov_model = convert_model(program, **options)
+            assert ov_model.input(0).get_partial_shape() == PartialShape([3, 2])
+            actual = compile_model(ov_model, "CPU")([example.numpy()])[0]
+            np.testing.assert_array_equal(actual, Model()(example).numpy())
+        def source_model():
+            return TorchFXPythonDecoder.from_exported_program(program) if source == "decoder" else program
+
+        with pytest.raises(Error, match="not contained in the exported shape"):
+            convert_model(source_model(), input=PartialShape([-1, 2]), dynamo=True)
+        assert convert_model(source_model(), input={"0": PartialShape([3, 2])},
+                             dynamo=True).input(0).get_partial_shape() == PartialShape([3, 2])
+        with pytest.raises(Error, match="not contained in the exported shape"):
+            convert_model(source_model(), input={"0": PartialShape([-1, 2])}, dynamo=True)
+
+    def test_exported_program_warns_when_captured_shapes_are_static(self):
+        from openvino import convert_model
+
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                return x * 2
+
+        program = torch.export.export(Model(), (torch.ones(3, 2),))
+        with pytest.warns(UserWarning, match="preserves its captured shape constraints"):
+            converted = convert_model(program)
+        assert converted.input(0).get_partial_shape() == PartialShape([3, 2])
+
+    def test_exported_program_retains_symbolic_dimensions(self):
+        from openvino import convert_model, compile_model
+
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                return x * 2
+
+        example = torch.ones(3, 2)
+        program = torch.export.export(Model(), (example,), dynamic_shapes=({0: torch.export.Dim("batch")},))
+        ov_model = convert_model(program, dynamo=True)
+        assert ov_model.input(0).get_partial_shape() == PartialShape([-1, 2])
+        sample = torch.ones(5, 2)
+        np.testing.assert_array_equal(compile_model(ov_model, "CPU")([sample.numpy()])[0], Model()(sample).numpy())
+        assert convert_model(program, input=PartialShape([5, 2]), dynamo=True).input(0).get_partial_shape() == PartialShape([5, 2])
+
+    def test_exported_program_retains_dimension_bounds(self):
+        from openvino import convert_model, Dimension
+        from openvino.tools.ovc.error import Error
+
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                return x * 2
+
+        example = torch.ones(4, 2)
+        program = torch.export.export(Model(), (example,),
+                                      dynamic_shapes=({0: torch.export.Dim("batch", min=3, max=7)},))
+        for options in ({}, {"example_input": example}, {"example_input": example, "input": [("x", Type.f32)]}):
+            ov_model = convert_model(program, **options)
+            assert ov_model.input(0).get_partial_shape() == PartialShape([Dimension(3, 7), 2])
+        with pytest.raises(Error, match="not contained in the exported shape"):
+            convert_model(program, input=PartialShape([-1, 2]), dynamo=True)
+
+    @pytest.mark.parametrize("as_keyword", [False, True])
+    def test_list_argument_preserves_container_type(self, as_keyword):
+        from openvino import convert_model, compile_model
+
+        class ListModel(torch.nn.Module):
+            def forward(self, values):
+                return values[0] + (1 if isinstance(values, list) else 5)
+
+        model = ListModel()
+        values = [torch.ones(2, 3)]
+        example = {"values": values} if as_keyword else (values,)
+        ov_model = convert_model(model, example_input=example, dynamo=True)
+        actual = compile_model(ov_model, "CPU", default_cfg)([values[0].numpy()])[0]
+        np.testing.assert_array_equal(actual, model(values).numpy())
+
+    def test_repeated_example_tensor_is_rejected(self):
+        from openvino import convert_model
+        from openvino.tools.ovc.error import Error
+
+        class Subtract(torch.nn.Module):
+            def forward(self, a, b):
+                return a - b
+
+        example = torch.ones(2, 3)
+        with pytest.raises(Error, match="same tensor in multiple positions"):
+            convert_model(Subtract(), example_input=(example, example), dynamo=True)
+
+    @pytest.mark.precommit
+    @pytest.mark.parametrize("model_format", ["dynamo", "exported_program", "decomposed"])
+    def test_module_friendly_names(self, model_format, tmp_path):
+        from openvino import Core, convert_model, serialize
+        from openvino.frontend.pytorch.fx_decoder import TorchFXPythonDecoder
+
+        class Block(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.activation = torch.nn.ReLU()
+
+            def forward(self, x):
+                x = self.activation(x)
+                return torch.sigmoid(x) + torch.sigmoid(x + 0.5)
+
+        class Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.encoder = torch.nn.Sequential(Block(), Block())
+
+            def forward(self, x):
+                return {"prediction": self.encoder(x)}
+
+        model = Model().eval()
+        example = (torch.linspace(-2, 2, 8).reshape(2, 4),)
+        exported = torch.export.export(model, example)
+        if model_format == "decomposed":
+            exported = exported.run_decompositions()
+        if model_format == "dynamo":
+            converted = convert_model(model, example_input=example, dynamo=True)
+        else:
+            converted = convert_model(exported)
+
+        expected_names = {
+            "encoder.0.activation/relu/aten.relu.default/Relu",
+            "encoder.1.activation/relu_1/aten.relu.default/Relu",
+            "encoder.0/sigmoid/aten.sigmoid.default/Sigmoid",
+            "encoder.0/sigmoid_1/aten.sigmoid.default/Sigmoid",
+            "encoder.1/sigmoid_2/aten.sigmoid.default/Sigmoid",
+            "encoder.1/sigmoid_3/aten.sigmoid.default/Sigmoid",
+        }
+        names = [node.get_friendly_name() for node in converted.get_ordered_ops()
+                 if node.get_type_name() in ("Relu", "Sigmoid")]
+        assert set(names) == expected_names
+        assert len(names) == len(expected_names)
+
+        graph_module = exported.module()
+        for node in graph_module.graph.nodes:
+            node.meta.pop("nn_module_stack", None)
+        unscoped = convert_model(TorchFXPythonDecoder(
+            graph_module, output_names=["prediction"]))
+        assert [port.get_names() for port in converted.inputs] == [
+            port.get_names() for port in unscoped.inputs]
+        assert [port.get_names() for port in converted.outputs] == [
+            port.get_names() for port in unscoped.outputs]
+
+        core = Core()
+        compiled = core.compile_model(converted, "CPU", default_cfg)
+        np.testing.assert_allclose(
+            compiled([example[0].numpy()])[0],
+            model(*example)["prediction"].numpy(), atol=1e-6, rtol=1e-6)
+
+        path = tmp_path / "scoped.xml"
+        serialize(converted, path)
+        reloaded = core.read_model(path)
+        assert [node.get_friendly_name() for node in reloaded.get_ordered_ops()
+                if node.get_type_name() in ("Relu", "Sigmoid")] == names
+
+        if model_format == "dynamo":
+            traced = convert_model(model, example_input=example)
+            assert {node.get_friendly_name() for node in traced.get_ordered_ops()
+                    if node.get_type_name() == "Relu"} == {
+                "__module.encoder.0.activation/aten::relu/Relu",
+                "__module.encoder.1.activation/aten::relu/Relu",
+            }
+
+    @pytest.mark.precommit
+    @pytest.mark.parametrize("groups", [1, 2])
+    @pytest.mark.parametrize("bias", [True, False])
+    def test_conv_transpose_friendly_names(self, groups, bias):
+        from openvino import convert_model
+
+        class Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.upsample = torch.nn.ConvTranspose2d(4, 4, 2, 2, groups=groups, bias=bias)
+
+            def forward(self, x):
+                return self.upsample(x)
+
+        converted = convert_model(Model().eval(), example_input=(torch.rand(1, 4, 8, 8),), dynamo=True)
+        conv_type = "ConvolutionBackpropData" if groups == 1 else "GroupConvolutionBackpropData"
+        names = [node.get_friendly_name() for node in converted.get_ordered_ops()
+                 if node.get_type_name() == conv_type]
+        assert names == [f"upsample/conv_transpose2d/aten.conv_transpose2d.input/{conv_type}"]
+
     def test_basic(self):
         from openvino import convert_model, compile_model
 
@@ -2584,15 +3321,411 @@ class TestConvertModelDynamo:
             res = cm([inp])
             np.testing.assert_allclose(res[0], inp * 2.0, atol=1e-5, rtol=1e-5)
 
-    def test_no_example_input_raises(self):
+
+    def test_no_example_input_is_an_error(self):
         from openvino import convert_model
+        from openvino.tools.ovc.error import Error
 
         class Dummy(torch.nn.Module):
             def forward(self, x):
-                return x
+                return x * 2
 
-        with pytest.raises(Exception, match="example_input is required when dynamo=True"):
-            convert_model(Dummy(), dynamo=True)
+        with pytest.raises(Error, match="example_input is required when dynamo=True"):
+            convert_model(Dummy(), input=(PartialShape([-1, -1]), Type.f32), dynamo=True)
+
+    def test_no_example_input_uses_scripting_when_selected(self):
+        from openvino import convert_model, compile_model
+
+        class Dummy(torch.nn.Module):
+            def forward(self, x):
+                return x * 2
+
+        converted = convert_model(Dummy(), input=(PartialShape([-1, -1]), Type.f32), dynamo=False)
+        result = compile_model(converted, "CPU", default_cfg)([np.ones((3, 4), dtype=np.float32)])
+        np.testing.assert_array_equal(result[0], np.full((3, 4), 2, dtype=np.float32))
+
+    @pytest.mark.parametrize("capture", ["script", "trace"])
+    def test_scriptmodule_does_not_fall_back_to_torchscript(self, capture):
+        from openvino import convert_model, compile_model
+
+        example = torch.ones(2, 4)
+        model = torch.nn.ReLU().eval()
+        scripted = torch.jit.script(model) if capture == "script" else torch.jit.trace(model, example)
+        with pytest.raises(ValueError, match="Exporting a ScriptModule is not supported"):
+            convert_model(scripted, example_input=example, dynamo=True)
+
+        converted = convert_model(scripted, example_input=example, dynamo=False)
+        result = compile_model(converted, "CPU", default_cfg)([example.numpy()])
+        np.testing.assert_array_equal(result[0], example.numpy())
+
+    def test_scriptfunction_requires_explicit_torchscript(self):
+        from openvino import convert_model, compile_model
+        from openvino.tools.ovc.error import Error
+
+        def relu(x: torch.Tensor):
+            return torch.relu(x)
+
+        example = torch.ones(2, 4)
+        scripted = torch.jit.script(relu)
+        with pytest.raises(Error, match="torch.export does not support torch.jit.ScriptFunction"):
+            convert_model(scripted, example_input=example, dynamo=True)
+
+        converted = convert_model(scripted, example_input=example, dynamo=False)
+        result = compile_model(converted, "CPU", default_cfg)([example.numpy()])
+        np.testing.assert_array_equal(result[0], example.numpy())
+
+    @pytest.mark.parametrize("version,expected", [
+        ("2.15.1+cpu", False), ("2.16.0.dev20261201+cpu", True), ("2.16.0a0+git1234", True), ("2.16.0", True),
+        ("3.0.0", True)])
+    def test_default_dynamo_depends_on_torch_version(self, monkeypatch, version, expected):
+        from openvino import convert_model
+        from openvino.tools.ovc.error import Error
+        from openvino.tools.ovc.moc_frontend.pytorch_frontend_utils import default_dynamo
+
+        model = aten_relu()
+        monkeypatch.setattr(torch, "__version__", version)
+        assert default_dynamo(model) is expected
+        assert default_dynamo(torch.jit.script(model)) is False
+        if expected:
+            with pytest.raises(Error, match="example_input is required when dynamo=True"):
+                convert_model(model)
+        else:
+            convert_model(model, example_input=torch.ones(2, 4))
+
+    def test_export_failure_is_not_retried_with_torchscript(self, monkeypatch):
+        from openvino import convert_model
+        from openvino.frontend.pytorch.fx_decoder import TorchFXPythonDecoder
+
+        def fail_export(*args, **kwargs):
+            raise RuntimeError("export failed")
+
+        monkeypatch.setattr(TorchFXPythonDecoder, "_export", fail_export)
+        with pytest.raises(RuntimeError, match="export failed"):
+            convert_model(torch.nn.ReLU(), example_input=torch.ones(2, 4), dynamo=True)
+
+    @pytest.mark.parametrize("batch", [1, 6])
+    def test_dynamic_shape_cannot_bypass_export_guards(self, batch):
+        from openvino import convert_model
+        from openvino.tools.ovc.error import Error
+
+        class ShapeBranch(torch.nn.Module):
+            def forward(self, x):
+                return x + 1 if x.shape[0] > 5 else x * 3
+
+        with pytest.raises(Error, match="not contained in the exported shape"):
+            convert_model(ShapeBranch(), example_input=torch.ones(batch, 3), input=PartialShape([-1, 3]), dynamo=True)
+
+    def test_example_must_match_requested_static_shape(self):
+        from openvino import convert_model
+        from openvino.tools.ovc.error import Error
+
+        with pytest.raises(Error, match="incompatible with example_input shape"):
+            convert_model(torch.nn.ReLU(), example_input=torch.ones(2, 3), input=PartialShape([4, 3]), dynamo=True)
+
+    def test_torchscript_failure_suggests_dynamo(self, monkeypatch):
+        from openvino import convert_model
+
+        model, example = torch.nn.ReLU(), torch.ones(2, 3)
+        monkeypatch.delattr(torch.jit, "trace", raising=False)
+        with pytest.raises(RuntimeError, match=r"Try convert_model\(.*dynamo=True"):
+            convert_model(model, example_input=example, dynamo=False)
+        converted = convert_model(model, example_input=example, dynamo=True)
+        assert converted.input(0).get_partial_shape() == PartialShape([2, 3])
+
+    def test_model_without_inputs(self):
+        from openvino import convert_model, compile_model
+
+        class NoInputs(torch.nn.Module):
+            def forward(self):
+                return torch.tensor([3.0])
+
+        converted = convert_model(NoInputs(), example_input=(), dynamo=True)
+        assert len(converted.inputs) == 0
+        np.testing.assert_array_equal(compile_model(converted, "CPU", default_cfg)()[0], [3.0])
+
+    def test_old_torch_requires_export_support(self, monkeypatch):
+        from openvino import convert_model
+        from openvino.tools.ovc.error import Error
+
+        monkeypatch.setattr(torch.export, "Dim", object())
+        with pytest.raises(Error, match="requires PyTorch >= 2.6"):
+            convert_model(torch.nn.ReLU(), example_input=torch.ones(2, 4), dynamo=True)
+        converted = convert_model(torch.nn.ReLU(), example_input=torch.ones(2, 4), dynamo=False)
+        assert converted.input(0).get_partial_shape() == PartialShape([-1, -1])
+
+    @pytest.mark.parametrize("source", ["module", "program", "file"])
+    @pytest.mark.parametrize("share_weights", [False, True])
+    def test_share_weights(self, source, share_weights, tmp_path, monkeypatch):
+        from openvino import convert_model, compile_model
+
+        model = torch.nn.Linear(2, 1, bias=False).eval()
+        with torch.no_grad():
+            model.weight.fill_(1)
+        example = torch.ones(1, 2)
+        original = model if source == "module" else torch.export.export(model, (example,))
+        options = {"example_input": example}
+        if source == "file":
+            program, original, options = original, tmp_path / "model.pt2", {}
+            torch.export.save(program, original)
+            monkeypatch.setattr(torch.export, "load", lambda _: program)
+        converted = convert_model(original, share_weights=share_weights, dynamo=True, **options)
+        with torch.no_grad():
+            model.weight.fill_(7)
+
+        result = compile_model(converted, "CPU", default_cfg)([example.numpy()])
+        np.testing.assert_array_equal(result[0], [[14 if share_weights else 2]])
+
+    @pytest.mark.parametrize("kwargs", [False, True])
+    def test_named_dynamic_shapes_match_examples_by_name(self, kwargs):
+        from openvino import convert_model, compile_model
+
+        class NamedModel(torch.nn.Module):
+            def forward(self, a, b):
+                return a.reshape(a.shape[0], 3, 1) + b.sum()
+
+        a = torch.ones(2, 3)
+        b = torch.ones(4, 3)
+        example = {"b": b, "a": a} if kwargs else (a, b)
+        shapes = {"a": PartialShape([-1, 3]), "b": PartialShape([4, 3])}
+        if not kwargs:
+            shapes = {"b": shapes["b"], "a": shapes["a"]}
+        model = NamedModel()
+
+        converted = convert_model(model, example_input=example, input=shapes, dynamo=True)
+        assert converted.input("a").get_partial_shape() == PartialShape([-1, 3])
+        compiled = compile_model(converted, "CPU", default_cfg)
+        new_a = torch.ones(3, 3)
+        result = compiled({"a": new_a.numpy(), "b": b.numpy()})
+        np.testing.assert_allclose(result[0], model(new_a, b).numpy())
+
+    @pytest.mark.parametrize("exported_program", [False, True])
+    def test_constant_example_inputs_are_specialized(self, exported_program):
+        from openvino import convert_model, compile_model
+        from torch.export import Dim
+
+        class ModelWithConstants(torch.nn.Module):
+            def forward(self, pair, other, scale):
+                return pair[0] + other.sum() * scale if pair[1] is None else pair[1]
+
+        model = ModelWithConstants()
+        a = torch.ones(2, 3)
+        b = torch.full((2, 3), 2.0)
+        example = ((a, None), b, 3)
+        if exported_program:
+            program = torch.export.export(
+                model, example, dynamic_shapes=(({0: Dim.AUTO}, None), {0: Dim.AUTO}, None))
+            converted = convert_model(program, dynamo=True)
+        else:
+            converted = convert_model(model, example_input=example, input=[[-1, 3], [-1, 3]], dynamo=True)
+
+        assert len(converted.inputs) == 2
+        assert all(port.partial_shape[0].is_dynamic for port in converted.inputs)
+        a = torch.ones(4, 3)
+        b = torch.full((4, 3), 2.0)
+        result = compile_model(converted, "CPU", default_cfg)([a.numpy(), b.numpy()])
+        np.testing.assert_allclose(result[0], model((a, None), b, 3).numpy())
+
+    @pytest.mark.parametrize("as_file", [False, True])
+    def test_exported_bounds_skip_specialized_inputs(self, as_file, tmp_path):
+        from openvino import Dimension, convert_model, compile_model
+        from openvino.tools.ovc.error import Error
+        from torch.export import Dim
+
+        class Model(torch.nn.Module):
+            def forward(self, a, scale, b):
+                return a.sum() + scale * b.sum()
+
+        model = Model()
+        example = (torch.ones(4, 3), 2, torch.ones(9, 3))
+        program = torch.export.export(
+            model, example,
+            dynamic_shapes=({0: Dim("a_batch", min=3, max=7)}, None, {0: Dim("b_batch", min=8, max=12)}))
+        if as_file:
+            program = _save_exported_program(program, tmp_path)
+
+        converted = convert_model(program, dynamo=True)
+        assert converted.input("a").get_partial_shape() == PartialShape([Dimension(3, 7), 3])
+        assert converted.input("b").get_partial_shape() == PartialShape([Dimension(8, 12), 3])
+        a, b = torch.ones(5, 3), torch.ones(10, 3)
+        result = compile_model(converted, "CPU", default_cfg)([a.numpy(), b.numpy()])
+        np.testing.assert_array_equal(result[0], model(a, 2, b).numpy())
+        with pytest.raises(Error, match="not contained in the exported shape"):
+            convert_model(program, input={"b": PartialShape([-1, 3])}, dynamo=True)
+
+    @pytest.mark.parametrize("exported_program", [False, True])
+    def test_specialized_inputs_with_renamed_placeholders(self, exported_program):
+        from openvino import convert_model, compile_model
+
+        class ModelWithConstants(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("offset", torch.tensor(1.0))
+
+            def forward(self, input, x, max):
+                return (x + self.offset if input is None else x + input) * max
+
+        model = ModelWithConstants()
+        x = torch.ones(2, 3)
+        example = (None, x, 3)
+        original = torch.export.export(model, example) if exported_program else model
+        converted = convert_model(original, example_input=example, dynamo=True)
+
+        assert len(converted.inputs) == 1
+        assert converted.input(0).get_any_name() == "x"
+        result = compile_model(converted, "CPU", default_cfg)([x.numpy()])
+        np.testing.assert_allclose(result[0], model(*example).numpy())
+
+    @pytest.mark.parametrize("named_shapes", [None, "keys", "ports", "mixed", "partial_key"])
+    def test_nested_dict_example_inputs(self, named_shapes):
+        from openvino import convert_model, compile_model
+
+        class DictModel(torch.nn.Module):
+            def forward(self, values):
+                return values["first"].reshape(values["first"].shape[0], 3, 1) + values["second"].sum()
+
+        model = DictModel()
+        first = torch.ones(2, 3)
+        second = torch.ones(4, 3)
+        if named_shapes == "keys":
+            shapes = {"second": [4, 3], "first": [-1, 3]}
+        elif named_shapes == "ports":
+            shapes = {"values_second": [4, 3], "values_first": [-1, 3]}
+        elif named_shapes == "mixed":
+            shapes = {"second": [4, 3], "values_first": [-1, 3]}
+        elif named_shapes == "partial_key":
+            shapes = {"first": [-1, 3]}
+        else:
+            shapes = None
+        converted = convert_model(model, example_input=({"first": first, "second": second},), input=shapes, dynamo=True)
+        if named_shapes is not None:
+            assert converted.input("values_first").partial_shape == PartialShape([-1, 3])
+            first = torch.ones(3, 3)
+        result = compile_model(converted, "CPU", default_cfg)(
+            {"values_first": first.numpy(), "values_second": second.numpy()})
+        np.testing.assert_allclose(result[0], model({"first": first, "second": second}).numpy())
+
+    @pytest.mark.parametrize("as_keyword", [False, True])
+    @pytest.mark.parametrize("name", ["values_a_b", "values_a_b_1", "values_a_b_1_1"])
+    def test_colliding_nested_input_names(self, as_keyword, name):
+        from openvino import compile_model, convert_model
+        from openvino.frontend.pytorch.fx_decoder import TorchFXPythonDecoder
+
+        if as_keyword:
+            class Model(torch.nn.Module):
+                def forward(self, *, values):
+                    return values["a-b"].sum() + values["a_b"].sum() + values["a_b_1"].sum()
+        else:
+            class Model(torch.nn.Module):
+                def forward(self, values):
+                    return values["a-b"].sum() + values["a_b"].sum() + values["a_b_1"].sum()
+
+        model = Model()
+        values = {key: torch.ones(size, 3) for key, size in zip(("a-b", "a_b", "a_b_1"), (3, 4, 5))}
+        example = {"values": values} if as_keyword else (values,)
+        preview = TorchFXPythonDecoder.from_model(model, example)
+        names = [preview.get_input_signature_name(i) for i in range(len(preview.inputs()))]
+        assert names == ["values_a_b", "values_a_b_1", "values_a_b_1_1"]
+        converted = convert_model(model, example_input=example, input={name: [-1, 3]}, dynamo=True)
+        assert [port.partial_shape for port in converted.inputs] == [
+            PartialShape([-1 if port_name == name else size, 3])
+            for port_name, size in zip(names, (3, 4, 5))
+        ]
+        values = dict(values)
+        key = ("a-b", "a_b", "a_b_1")[names.index(name)]
+        values[key] = torch.ones(7, 3)
+        actual = compile_model(converted, "CPU", default_cfg)(
+            {port_name: values[key].numpy() for port_name, key in zip(names, values)})[0]
+        expected = model(values=values) if as_keyword else model(values)
+        np.testing.assert_array_equal(actual, expected.numpy())
+
+    def test_nested_input_alias_rejects_changed_export_names(self, monkeypatch):
+        from openvino import convert_model
+        from openvino.frontend.pytorch.fx_decoder import TorchFXPythonDecoder
+        from openvino.tools.ovc.error import Error
+
+        class Model(torch.nn.Module):
+            def forward(self, values):
+                return values["x"].sin()
+
+        original_export = TorchFXPythonDecoder.from_model.__func__
+
+        def change_dynamic_input_name(cls, *args, **kwargs):
+            decoder = original_export(cls, *args, **kwargs)
+            if kwargs.get("dynamic_shapes") is not None:
+                decoder._input_names[0] = "changed"
+            return decoder
+
+        monkeypatch.setattr(TorchFXPythonDecoder, "from_model", classmethod(change_dynamic_input_name))
+        with pytest.raises(Error, match="Input names changed during torch.export"):
+            convert_model(Model(), example_input=({"x": torch.ones(3, 3)},),
+                          input={"values_x": [-1, 3]}, dynamo=True)
+
+    def test_reordered_nested_list_input_names(self):
+        from openvino import convert_model, compile_model
+
+        class ListModel(torch.nn.Module):
+            def forward(self, pair):
+                return pair[0] + pair[1].sum()
+
+        first = torch.ones(2, 3)
+        second = torch.ones(4, 3)
+        converted = convert_model(ListModel(), example_input=([first, second],),
+                                  input={"pair_1": [4, 3], "pair_0": [-1, 3]}, dynamo=True)
+        assert converted.input("pair_0").partial_shape == PartialShape([-1, 3])
+        first = torch.ones(3, 3)
+        result = compile_model(converted, "CPU", default_cfg)(
+            {"pair_0": first.numpy(), "pair_1": second.numpy()})
+        np.testing.assert_allclose(result[0], ListModel()([first, second]).numpy())
+
+    @pytest.mark.parametrize("leading_input", [False, True])
+    @pytest.mark.parametrize("spec_kind", ["named", "positional", "static", "dtype"])
+    def test_variadic_input_shapes(self, leading_input, spec_kind):
+        from openvino import convert_model, compile_model
+
+        class VariadicModel(torch.nn.Module):
+            def forward(self, *args):
+                return args[0] + args[1].sum()
+
+        class LeadingInputModel(torch.nn.Module):
+            def forward(self, x, *args):
+                return x + args[0].sum()
+
+        model = LeadingInputModel() if leading_input else VariadicModel()
+        names = ("x", "args_0") if leading_input else ("args_0", "args_1")
+        first = torch.ones(2, 3)
+        second = torch.ones(4, 3)
+        if spec_kind == "named":
+            shapes = {names[1]: [4, 3], names[0]: [-1, 3]}
+        elif spec_kind == "positional":
+            shapes = [[-1, 3], [4, 3]]
+        elif spec_kind == "static":
+            shapes = [[2, 3], [4, 3]]
+        else:
+            shapes = [Type.f32, Type.f32]
+        converted = convert_model(model, example_input=(first, second), input=shapes, dynamo=True)
+        if spec_kind in ("named", "positional"):
+            assert converted.input(names[0]).partial_shape == PartialShape([-1, 3])
+            first = torch.ones(3, 3)
+        result = compile_model(converted, "CPU", default_cfg)(
+            {names[0]: first.numpy(), names[1]: second.numpy()})
+        np.testing.assert_allclose(result[0], model(first, second).numpy())
+
+    def test_dict_example_inputs_follow_forward_order(self):
+        from openvino import convert_model, compile_model
+
+        class TwoInputs(torch.nn.Module):
+            def forward(self, a, b):
+                return a - b
+
+        a = torch.full((2, 3), 2.0)
+        b = torch.full((2, 3), 7.0)
+        example = {"b": b, "a": a}
+        converted = convert_model(TwoInputs(), example_input=example, dynamo=True)
+
+        assert list(example) == ["b", "a"]
+        assert [port.get_any_name() for port in converted.inputs] == ["a", "b"]
+        result = compile_model(converted, "CPU", default_cfg)([a.numpy(), b.numpy()])
+        np.testing.assert_allclose(result[0], TwoInputs()(a, b).numpy())
 
     def test_dict_example_input(self):
         from openvino import convert_model, compile_model
@@ -2627,7 +3760,7 @@ class TestConvertModelDynamo:
                 return self.conv(x)
 
         model = ConvModel()
-        example = (torch.randn(1, 3, 32, 32),)
+        example = (torch.randn(2, 3, 32, 32),)
 
         # Only batch dim is dynamic (-1), spatial dims are fixed
         ov_model = convert_model(
@@ -2649,6 +3782,7 @@ class TestConvertModelDynamo:
             inp = np.random.randn(batch, 3, 32, 32).astype(np.float32)
             res = cm([inp])
             assert res[0].shape[0] == batch
+
 
 # ──────────────────────────────────────────────────────────────────────
 #  Tests for torch.export path with ov_ext custom ops (quantized models)
@@ -3558,3 +4692,243 @@ def test_compressed_tensors_missing_format_still_converts():
         assert four_bit_consts, "Expected a packed 4-bit weight constant when format is None"
     finally:
         _restore_ct_modules(prior)
+
+
+class _Fn(torch.nn.Module):
+    """A stateless module around `fn`."""
+
+    def __init__(self, fn):
+        super().__init__()
+        self.fn = fn
+
+    def forward(self, x):
+        return self.fn(x)
+
+
+class _Bf16Linear(torch.nn.Module):
+    """A bf16 Linear (large weight, small bias), optionally followed by `then(y, x)`."""
+
+    def __init__(self, out_features=64, then=None):
+        super().__init__()
+        self.linear = torch.nn.Linear(64, out_features, dtype=torch.bfloat16)
+        self.then = then
+
+    def forward(self, x):
+        y = self.linear(x)
+        return self.then(y, x) if self.then else y
+
+
+def _convert_fx(module, example, default_float_type):
+    from openvino.frontend.pytorch.fx_decoder import TorchFXPythonDecoder
+
+    with torch.no_grad():
+        ep = torch.export.export(module.eval(), (example,))
+    # Keep the decoder referenced until convert() is done: the frontend calls back into it.
+    decoder = TorchFXPythonDecoder(ep.module(), default_float_type=default_float_type)
+    fe = FrontEndManager().load_by_framework("pytorch")
+    return fe.convert(fe.load(decoder))
+
+
+_BF16_X = torch.randn(2, 64, dtype=torch.bfloat16)
+_F32_X = torch.randn(2, 8)
+
+
+def _ops_of_type(ov_model, op_type):
+    return [op for op in ov_model.get_ordered_ops() if op.get_type_name() == op_type]
+
+
+def _narrow_ops(ov_model, skip):
+    return [op.get_type_name() for op in ov_model.get_ordered_ops()
+            if op.get_type_name() not in skip and op.get_output_element_type(0) in (Type.bf16, Type.f16)]
+
+
+def _output_names(ov_model):
+    return [sorted(o.get_names()) for o in ov_model.outputs]
+
+
+@pytest.mark.parametrize("default_float_type", [None, torch.float32], ids=["not_given", "f32"])
+def test_canonicalize_float_precision_is_opt_in(default_float_type):
+    ov_model = _convert_fx(_Bf16Linear(), _BF16_X, default_float_type)
+    assert [op.get_output_element_type(0) for op in _ops_of_type(ov_model, "MatMul")] == [Type.bf16]
+    assert not ov_model.has_rt_info("default_float_type")
+
+
+def test_decoder_default_float_type():
+    """Shared by the TorchScript and FX decoders: f32 unless given."""
+    from openvino.frontend.pytorch.fx_decoder import TorchFXPythonDecoder
+    from openvino.frontend.pytorch.ts_decoder import TorchScriptPythonDecoder
+
+    with torch.no_grad():
+        gm = torch.export.export(_Bf16Linear().eval(), (_BF16_X,)).module()
+
+    def ts_decoder(**kwargs):
+        return TorchScriptPythonDecoder(_Bf16Linear().eval(), example_input=(_BF16_X,), **kwargs)
+
+    for make in (lambda **kw: TorchFXPythonDecoder(gm, **kw), ts_decoder):
+        assert make().get_default_float_type() == Type.f32
+        assert make(default_float_type=torch.bfloat16).get_default_float_type() == Type.bf16
+        assert make(default_float_type=Type.f16).get_default_float_type() == Type.f16
+        with pytest.raises(ValueError):
+            make(default_float_type=torch.int32)
+
+
+def test_canonicalize_float_precision():
+    """f32 activations, the large weight kept bf16 behind a Convert, the small bias folded to f32, bf16 I/O."""
+    ov_model = _convert_fx(_Bf16Linear(), _BF16_X, torch.bfloat16)
+    assert ov_model.get_rt_info("default_float_type").astype(str) == "bf16"
+    assert [op.get_output_element_type(0) for op in _ops_of_type(ov_model, "MatMul")] == [Type.f32]
+    assert ov_model.inputs[0].get_element_type() == Type.bf16
+    assert ov_model.outputs[0].get_element_type() == Type.bf16
+    weight_converts = [op for op in _ops_of_type(ov_model, "Convert")
+                       if op.input_value(0).get_node().get_type_name() == "Constant"]
+    assert len(weight_converts) == 1
+    assert weight_converts[0].input_value(0).get_element_type() == Type.bf16
+    assert weight_converts[0].input_value(0).get_shape() == [64, 64]
+    assert any(op.get_element_type() == Type.f32 and op.get_shape() == [64]
+               for op in _ops_of_type(ov_model, "Constant"))
+
+
+class _Bf16Passthrough(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.register_buffer("w", torch.randn(128, 64, dtype=torch.bfloat16))
+
+    def forward(self, x):
+        return x, self.w, x @ self.w.t()
+
+
+class _F32CastToBf16SmallWeight(torch.nn.Module):
+    """A bf16 weight small enough (<= 1024 elements) not to be read through."""
+
+    def __init__(self):
+        super().__init__()
+        self.register_buffer("w", torch.randn(8, 8, dtype=torch.bfloat16))
+
+    def forward(self, x):
+        return x.to(torch.bfloat16) @ self.w
+
+
+@pytest.mark.parametrize("module, example, n_outputs", [
+    (_Bf16Passthrough(), _BF16_X, 3),
+    (_Fn(lambda x: (torch.relu(x.to(torch.bfloat16)),) * 2 + (x.to(torch.bfloat16) * 2,)), _F32_X, 3),
+], ids=["passthrough", "shared"])
+def test_canonicalize_float_precision_keeps_output_names_and_types(module, example, n_outputs):
+    """Results fed by a Parameter, a Constant or one shared tensor keep their bf16 type and tensor names."""
+    canonical = _convert_fx(module, example, torch.bfloat16)
+    assert [o.get_element_type() for o in canonical.outputs] == [Type.bf16] * n_outputs
+    assert all(_output_names(canonical)), f"outputs lost their names: {_output_names(canonical)}"
+    assert _output_names(canonical) == _output_names(_convert_fx(module, example, None))
+
+
+@pytest.mark.parametrize("module", [_Fn(lambda x: torch.relu(x.to(torch.bfloat16))), _F32CastToBf16SmallWeight()],
+                         ids=["relu", "small_weight"])
+def test_canonicalize_float_precision_restores_outputs_without_narrow_inputs(module):
+    ov_model = _convert_fx(module, _F32_X, torch.bfloat16)
+    assert ov_model.inputs[0].get_element_type() == Type.f32
+    assert ov_model.outputs[0].get_element_type() == Type.bf16
+
+
+def test_canonicalize_float_precision_leaves_f32_model_unchanged():
+    module = _Fn(lambda x: torch.relu(x) + 1.0)
+    expected, canonical = _convert_fx(module, _F32_X, None), _convert_fx(module, _F32_X, torch.bfloat16)
+
+    def summary(m):
+        return [(op.get_type_name(), op.get_output_element_type(0)) for op in m.get_ordered_ops()]
+    assert summary(canonical) == summary(expected)
+    assert _output_names(canonical) == _output_names(expected)
+
+
+def _bf16_round_then_int(x):
+    return x.to(torch.bfloat16).to(torch.int32)
+
+
+def _bf16_round_compare(x):
+    y = x.to(torch.bfloat16)
+    return y >= 2.0, (y * 2).to(torch.float32)
+
+
+def _bf16_round_transpose_widen_floor(x):
+    y = x.to(torch.bfloat16).t().float()
+    return y.floor(), y * 2
+
+
+_ROUNDING_X = torch.tensor([[1.999, 2.996, -0.001, 255.5]])
+# case -> (fn, input); the expected values are the bf16 roundings, e.g. 1.999 -> 2 and 257 -> 256.
+_ROUNDING_CASES = {
+    "f32_source": (_bf16_round_then_int, torch.tensor([[1.999, 2.996, 255.5, -1.999, 0.4, 7.97, 100.9, -3.999]])),
+    "int_source": (_bf16_round_then_int, torch.tensor([[257, 513, 1025, 7, -257, 2049, 255, 0]], dtype=torch.int32)),
+    "f16_source": (_bf16_round_then_int,
+                   torch.tensor([[1.9990234375, 3.998046875, 1.5, -1.9990234375]], dtype=torch.float16)),
+    "floor": (lambda x: x.to(torch.bfloat16).floor().to(torch.int32), _ROUNDING_X),
+    # Float math reading the rounding cast is retyped to f32 and reads the unrounded value as before.
+    "compare": (_bf16_round_compare, torch.tensor([[1.999, 2.0, 1.9, 2.004]])),
+    # 1.999 and 2.0 tie in bf16, so the first one wins.
+    "argmax": (lambda x: x.to(torch.bfloat16).argmax(-1), torch.tensor([[1.999, 2.0, 0.5], [0.1, 0.2, 0.3]])),
+    "arange": (lambda x: torch.arange(256, 266, dtype=torch.bfloat16).to(torch.int64) + x,
+               torch.zeros(10, dtype=torch.int64)),
+    "widen_int": (lambda x: x.to(torch.bfloat16).float().to(torch.int32), _ROUNDING_X),
+    "reshape_int": (lambda x: x.to(torch.bfloat16).reshape(-1)[1:].to(torch.int32), _ROUNDING_X),
+    "transpose_widen_floor": (_bf16_round_transpose_widen_floor, _ROUNDING_X),
+}
+
+
+@pytest.mark.parametrize("case", list(_ROUNDING_CASES))
+def test_canonicalize_float_precision_keeps_rounding_before_sensitive_consumer(case):
+    """A bf16 rounding point feeding an integer, boolean or step result keeps its rounding; float math stays f32."""
+    from openvino import Core
+
+    fn, x = _ROUNDING_CASES[case]
+    module = _Fn(fn)
+    ov_model = _convert_fx(module, x, torch.bfloat16)
+    got = Core().compile_model(ov_model, "CPU", {"INFERENCE_PRECISION_HINT": "f32"})(x.numpy())
+    expected = module(x)
+    expected = expected if isinstance(expected, tuple) else (expected,)
+    for i, exp in enumerate(expected):
+        if exp.is_floating_point():
+            assert np.allclose(got[i], exp.numpy(), rtol=1e-2), f"output {i}: {got[i]} vs {exp.numpy()}"
+        else:
+            assert np.array_equal(got[i], exp.numpy()), f"output {i}: {got[i]} vs {exp.numpy()}"
+    assert _narrow_ops(ov_model, ("Parameter", "Convert")) == []
+
+
+@pytest.mark.parametrize("then", [
+    lambda y, x: y * torch.arange(64, dtype=torch.bfloat16),
+    lambda y, x: y @ torch.eye(64, dtype=torch.bfloat16),
+    lambda y, x: y * torch.bernoulli(torch.full_like(x, 0.5)),
+], ids=["range", "eye", "random_uniform"])
+def test_canonicalize_float_precision_attribute_typed_ops(then):
+    """Range, Eye and RandomUniform (from aten.bernoulli) carry their output type as an attribute; retype them too."""
+    ov_model = _convert_fx(_Bf16Linear(then=then), _BF16_X, torch.bfloat16)
+    assert {"Range", "Eye", "RandomUniform"} & {op.get_type_name() for op in ov_model.get_ordered_ops()}
+    assert ov_model.outputs[0].get_element_type() == Type.bf16
+    assert _narrow_ops(ov_model, ("Constant", "Parameter", "Result", "Convert")) == []
+
+
+def test_canonicalize_float_precision_bias_then_add(tmp_path):
+    """FC -> Add(bias) -> Add(const): an IR round trip keeps the Convert marks, and CPU keeps the bias."""
+    import copy
+    from openvino import Core, Tensor, Shape, serialize
+
+    torch.manual_seed(0)
+    module = _Bf16Linear(2048, then=lambda y, x: y + torch.arange(2048, dtype=torch.bfloat16) / 2048)
+    x = torch.randn(2, 64, dtype=torch.bfloat16)
+    ov_model = _convert_fx(module, x, torch.bfloat16)
+
+    xml_path = str(tmp_path / "model.xml")
+    serialize(ov_model, xml_path, str(tmp_path / "model.bin"))
+
+    def convert_marks(model):
+        return sorted(sorted(op.get_rt_info().keys()) for op in _ops_of_type(model, "Convert")
+                      if op.input_value(0).get_node().get_type_name() == "Constant")
+    assert convert_marks(ov_model) == convert_marks(Core().read_model(xml_path))
+    assert ["decompression_0"] in convert_marks(ov_model)
+
+    linear = copy.deepcopy(module.linear).double()
+    with torch.no_grad():
+        expected = (linear(x.double()) + torch.arange(2048, dtype=torch.float64) / 2048).numpy()
+    tensor = Tensor(Type.bf16, Shape([2, 64]))
+    tensor.data[...] = x.view(torch.int16).numpy().view(np.float16)
+    result = Core().compile_model(ov_model, "CPU", {"INFERENCE_PRECISION_HINT": "f32"})([tensor])[0]
+    result = (result.view(np.uint16).astype(np.uint32) << 16).view(np.float32)
+    # A dropped bias is off by its magnitude (~0.125); bf16 rounding alone stays below 0.02.
+    assert np.abs(result - expected).max() < 0.05

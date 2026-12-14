@@ -58,17 +58,20 @@ endif()
 #
 
 set(PROTOPIPE_SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src)
+include(sources.cmake)
 
 ov_add_target(TYPE EXECUTABLE
               NAME ${TARGET_NAME}
-              ROOT ${CMAKE_CURRENT_SOURCE_DIR}
-              ADDITIONAL_SOURCE_DIRS ${PROTOPIPE_SOURCE_DIR}
+              SOURCES ${OV_NPU_PROTOPIPE_SOURCES}
               INCLUDES ${PROTOPIPE_SOURCE_DIR} "${CMAKE_CURRENT_BINARY_DIR}/version"
               LINK_LIBRARIES PRIVATE ${DEPENDENCIES})
 
 set_target_properties(${TARGET_NAME} PROPERTIES
                       FOLDER intel_npu_tools
-                      CXX_STANDARD 17)
+                      CXX_STANDARD ${CMAKE_CXX_STANDARD})
+
+# OpenCV headers do enum arithmetic that C++20 deprecates; treat them as system headers
+target_include_directories(${TARGET_NAME} SYSTEM PRIVATE ${OpenCV_INCLUDE_DIRS})
 
 if (WIN32)
     target_link_options(${TARGET_NAME} PRIVATE "/MANIFESTINPUT:${CMAKE_CURRENT_SOURCE_DIR}/protopipe.exe.manifest")

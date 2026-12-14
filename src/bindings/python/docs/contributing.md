@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-### Enviroment
+### Environment
 In case the Python version you have is not supported by OpenVINO, you can refer to ["Python version upgrade" guide](https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/python/docs/python_version_upgrade.md) for instructions on how to download and build a newer, supported Python version.
 
 The environment setup is described as part of the pyenv example in [Building the OpenVINO™ Python API](./build.md#example-using-pyenv-with-openvino-on-linux-based-system).

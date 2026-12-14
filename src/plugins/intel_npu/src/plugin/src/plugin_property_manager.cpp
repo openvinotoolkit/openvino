@@ -19,12 +19,6 @@
 
 namespace {
 
-void logCpuPinningDeprecationWarning(intel_npu::Logger& logger) {
-    OPENVINO_SUPPRESS_DEPRECATED_START
-    logger.warning(intel_npu::ENABLE_CPU_PINNING::deprecationMessage());
-    OPENVINO_SUPPRESS_DEPRECATED_END
-}
-
 bool isCompatibilityCheckSupported(const ov::SoPtr<intel_npu::IEngineBackend>& backend,
                                    intel_npu::CompilerOptionSupportHelper& optionSupportHelper) {
     using namespace intel_npu;
@@ -101,13 +95,16 @@ ov::CompatibilityCheck validateCompatibilityDescriptor(const ov::SoPtr<intel_npu
 
 namespace intel_npu {
 
-PluginPropertyManager::PluginPropertyManager(const std::shared_ptr<OptionsDesc>& options,
-                                             const ov::SoPtr<IEngineBackend>& backend,
-                                             const std::shared_ptr<CompilerOptionSupportHelper>& optionSupportHelper,
-                                             Logger& logger)
+PluginPropertyManager::PluginPropertyManager(
+    const std::shared_ptr<OptionsDesc>& options,
+    const ov::SoPtr<IEngineBackend>& backend,
+    const std::shared_ptr<CompilerOptionSupportHelper>& optionSupportHelper,
+    const std::shared_ptr<const CompilerAdapterFactory>& compilerAdapterFactory,
+    Logger& logger)
     : _config(options),
       _backend(backend),
       _compilerOptionSupportHelper(optionSupportHelper),
+      _compilerAdapterFactory(compilerAdapterFactory),
       _logger(logger) {
     if (_backend == nullptr) {
         _logger.info("No backend is available. Backend/device-dependent properties will be unavailable.");
@@ -120,10 +117,6 @@ PluginPropertyManager::PluginPropertyManager(const std::shared_ptr<OptionsDesc>&
 
 void PluginPropertyManager::setProperty(const ov::AnyMap& properties) {
     std::lock_guard<std::mutex> lock(_mutex);
-
-    if (properties.find(ov::hint::enable_cpu_pinning.name()) != properties.end()) {
-        logCpuPinningDeprecationWarning(_logger);
-    }
 
     for (auto&& value : properties) {
         const auto propertyDescriptorIt = _properties.find(value.first);
@@ -163,10 +156,6 @@ void PluginPropertyManager::setProperty(const ov::AnyMap& properties) {
 ov::Any PluginPropertyManager::getProperty(const std::string& name, const ov::AnyMap& arguments) const {
     std::lock_guard<std::mutex> lock(_mutex);
 
-    if (name == ov::hint::enable_cpu_pinning.name()) {
-        logCpuPinningDeprecationWarning(_logger);
-    }
-
     const auto propertyDescriptorIt = _properties.find(name);
     if (propertyDescriptorIt != _properties.cend()) {
         OPENVINO_ASSERT(propertyDescriptorIt->second.isSupported(arguments), "Unsupported configuration key: ", name);
@@ -192,10 +181,6 @@ ov::Any PluginPropertyManager::getProperty(const std::string& name, const ov::An
 bool PluginPropertyManager::isPropertySupported(const std::string& name, const ov::AnyMap& arguments) const {
     std::lock_guard<std::mutex> lock(_mutex);
 
-    if (name == ov::hint::enable_cpu_pinning.name()) {
-        logCpuPinningDeprecationWarning(_logger);
-    }
-
     const auto propertyDescriptorIt = _properties.find(name);
     if (propertyDescriptorIt == _properties.end()) {
         // Property not found in the known properties list.
@@ -217,10 +202,6 @@ std::pair<Config, ov::AnyMap> PluginPropertyManager::getMergedConfigAndUnknownPr
     }
 
     std::lock_guard<std::mutex> lock(_mutex);
-
-    if (properties.find(ov::hint::enable_cpu_pinning.name()) != properties.end()) {
-        logCpuPinningDeprecationWarning(_logger);
-    }
 
     ov::AnyMap propertyArguments = properties;
     if (mergeMode == ConfigMergeMode::Import) {
@@ -380,6 +361,21 @@ std::optional<ov::intel_npu::CompilerType> PluginPropertyManager::getCompilerTyp
     return compilerTypeIt->second.as<ov::intel_npu::CompilerType>();
 }
 
+std::string PluginPropertyManager::resolveCompilationPlatform(const ov::AnyMap& arguments) const {
+    const auto deviceId = getDeviceIdOrDefault(arguments);
+    const auto platformArg = getPlatformOrDefault(arguments);
+
+    if (_platformCache && std::get<0>(*_platformCache) == deviceId && std::get<1>(*_platformCache) == platformArg) {
+        return std::get<2>(*_platformCache);
+    }
+
+    auto device = utils::getDeviceById(_backend, deviceId);
+    auto result =
+        utils::getCompilationPlatform(_backend, platformArg, device == nullptr ? deviceId : device->getName());
+    _platformCache.emplace(deviceId, platformArg, result);
+    return result;
+}
+
 std::optional<ov::intel_npu::CompilerType> PluginPropertyManager::resolveCompilerType(
     const ov::AnyMap& arguments) const {
     auto compilerType = getCompilerTypeOrDefault(arguments);
@@ -388,14 +384,10 @@ std::optional<ov::intel_npu::CompilerType> PluginPropertyManager::resolveCompile
     }
 
     try {
-        const auto deviceId = getDeviceIdOrDefault(arguments);
-        auto device = utils::getDeviceById(_backend, deviceId);
-        auto compilationPlatform = utils::getCompilationPlatform(_backend,
-                                                                 getPlatformOrDefault(arguments),
-                                                                 device == nullptr ? deviceId : device->getName());
+        auto device = utils::getDeviceById(_backend, getDeviceIdOrDefault(arguments));
+        auto compilationPlatform = resolveCompilationPlatform(arguments);
 
-        CompilerAdapterFactory factory;
-        factory.decideCompilerType(compilerType.value(), device, compilationPlatform);
+        _compilerAdapterFactory->decideCompilerType(compilerType.value(), device, compilationPlatform);
         return compilerType;
     } catch (const std::exception& ex) {
         _logger.warning("Failed to resolve compiler type: %s. Compiler-dependent properties will be unsupported.",
@@ -495,10 +487,6 @@ void PluginPropertyManager::registerProperties() {
     registerConfigProperty(IMPORT_RAW_BLOB{}, false);
     registerConfigProperty(ALLOW_BYTECODE{}, false);
     registerConfigProperty(PROFILING_TYPE{}, false);
-
-    OPENVINO_SUPPRESS_DEPRECATED_START
-    registerConfigProperty(ENABLE_CPU_PINNING{}, false);
-    OPENVINO_SUPPRESS_DEPRECATED_END
 
     const auto registerCompilerProperty = [this, isCompilerOptionSupported](const auto optionTag, bool isPublic) {
         using OptionType = std::decay_t<decltype(optionTag)>;
@@ -663,6 +651,17 @@ void PluginPropertyManager::registerProperties() {
         },
         [this](const ov::Any& value) {
             _config.update(ov::cache_encryption_callbacks.name(), value);
+        }
+    );
+    register_property(ov::qos.name(), true, ov::PropertyMutability::WO,
+        [this](const ov::AnyMap&) {
+            return _config.hasOpt(ov::qos.name());
+        },
+        [](const ov::AnyMap&) {
+            return ov::Any{};
+        },
+        [this](const ov::Any& value) {
+            _config.update(ov::qos.name(), value);
         }
     );
 
@@ -936,18 +935,11 @@ void PluginPropertyManager::registerProperties() {
             }
             std::string compilationPlatform;
             if (compilerType.value() == ov::intel_npu::CompilerType::PREFER_PLUGIN) {
-                auto deviceId = getDeviceIdOrDefault(arguments);
-                auto device = utils::getDeviceById(_backend, deviceId);
-                compilationPlatform = utils::getCompilationPlatform(
-                    _backend,
-                    getPlatformOrDefault(arguments),
-                    device == nullptr ? deviceId : device->getName()
-                    );
+                compilationPlatform = resolveCompilationPlatform(arguments);
             }
 
             try {
-                CompilerAdapterFactory factory;
-                return factory.getCompiler(_backend, compilerType.value(), compilationPlatform) != nullptr;
+                return _compilerAdapterFactory->getCompiler(compilerType.value(), compilationPlatform) != nullptr;
             } catch (...) {
                 return false;
             }
@@ -957,16 +949,10 @@ void PluginPropertyManager::registerProperties() {
             OPENVINO_ASSERT(compilerType.has_value(), "Compiler type is not specified in properties.");
             std::string compilationPlatform;
             if (compilerType.value() == ov::intel_npu::CompilerType::PREFER_PLUGIN) {
-                auto deviceId = getDeviceIdOrDefault(arguments);
-                auto device = utils::getDeviceById(_backend, deviceId);
-                compilationPlatform = utils::getCompilationPlatform(
-                    _backend,
-                    getPlatformOrDefault(arguments),
-                    device == nullptr ? deviceId : device->getName());
+                compilationPlatform = resolveCompilationPlatform(arguments);
             }
 
-            CompilerAdapterFactory factory;
-            return factory.getCompiler(_backend, compilerType.value(), compilationPlatform)->get_version();
+            return _compilerAdapterFactory->getCompiler(compilerType.value(), compilationPlatform)->get_version();
         },
         [](const ov::Any&) {
             OPENVINO_THROW("READ-ONLY configuration key: ", ov::intel_npu::compiler_version.name());

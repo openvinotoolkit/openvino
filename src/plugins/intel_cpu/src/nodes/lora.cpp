@@ -63,18 +63,18 @@ void LoRA::selectOptimalPrimitiveDescriptor() {
 
     inConfs.emplace_back(mainInputDesc);
 
-    constexpr bool isInPlace = true;
-    graphInputConfig.emplace_back(node::Input::InputConfig{mainInputDesc, isInPlace});
+    constexpr auto inPlace = Input::InPlaceMode::MemoryObject;
+    graphInputConfig.emplace_back(node::Input::InputConfig{mainInputDesc, inPlace});
 
     for (size_t i = 1; i < getParentEdges().size(); i++) {
         auto desc = getParentOutputMemDesc(getParentEdgeAt(i))->cloneWithNewPrecision(mainInputPrc);
         inConfs.emplace_back(desc);
-        graphInputConfig.emplace_back(node::Input::InputConfig{desc, isInPlace});
+        graphInputConfig.emplace_back(node::Input::InputConfig{desc, inPlace});
     }
 
     std::vector<Input::OutputConfig> graphOutputConfig;
     // enforce the same memory descriptor on the output as on the input to allow inPlace memory
-    graphOutputConfig.emplace_back(inConfs.front().getMemDesc(), isInPlace);
+    graphOutputConfig.emplace_back(inConfs.front().getMemDesc(), inPlace);
 
     // configure the inner graph to get the information about output memory descriptors
     m_graph.Init(m_body, context, graphInputConfig, graphOutputConfig);
