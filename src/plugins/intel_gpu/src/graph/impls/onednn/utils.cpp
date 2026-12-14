@@ -10,6 +10,9 @@
 #include <algorithm>
 #include <numeric>
 
+#include "deconvolution_inst.h"
+#include "fully_connected_inst.h"
+
 namespace cldnn {
 namespace onednn {
 
@@ -145,8 +148,17 @@ fc_decompression_params get_fc_decompression_params(const fully_connected& fc,
     const bool leading_ones = std::all_of(shape.begin(), shape.begin() + extra, unit);
     const bool trailing_ones = std::all_of(shape.begin() + rank, shape.end(), unit);
     const bool legacy_padded = !new_shape_infer && param.format != format::any && shape.size() == param.format.dimension();
-    const size_t base = ((!legacy_padded && leading_ones) || !trailing_ones) ? extra : 0;
+    size_t base = ((!legacy_padded && leading_ones) || !trailing_ones) ? extra : 0;
     const auto channels = weights.get_dim(fc.weights_rank - (fc.weights_transposed ? 2 : 1));
+    if (legacy_padded) {
+        // Without new shape infer a parameter of rank < 4 is padded with trailing ones up to the format rank
+        // (e.g. [1, 1, N] -> [1, 1, N, 1]). The meaningful window therefore ends at the last non-unit dimension.
+        size_t effective_rank = shape.size();
+        while (effective_rank > rank && shape[effective_rank - 1] == 1) {
+            --effective_rank;
+        }
+        base = effective_rank - rank;
+    }
     const auto batches = fc.weights_rank > 2 ? weights.get_dim(fc.weights_rank - 3) : 1;
     const bool shared_channels = rank >= 2 && channels > 1 && param.get_dim(base + rank - (param_transposed ? 2 : 1)) == 1;
     const bool shared_batches = batches > 1 && (rank < 3 || param.get_dim(base + rank - 3) == 1);
@@ -1030,18 +1042,76 @@ size_t get_post_ops_count(const program_node& node) {
     return onednn_post_ops_count;
 }
 
+bool is_supported_prelu_slope(const program_node& node, const layout& output_layout, const layout& slope_layout) {
+    if (slope_layout.is_dynamic()) {
+        return false;
+    }
+    if (slope_layout.count() == 1) {
+        return true;
+    }
+
+    auto output_shape = output_layout.get_partial_shape();
+    const bool is_3d_fc = node.is_type<fully_connected>() && node.as<fully_connected>().get_primitive()->input_size > 2;
+    const size_t channel_axis = is_3d_fc ? 2 : 1;
+    const auto slope_shape = slope_layout.get_shape();
+    // A deconvolution with a dynamic input reports a fully dynamic output, so take its output features from the weights
+    if (node.is_type<deconvolution>() && output_shape.rank().is_static() && output_shape.size() > channel_axis && output_shape[channel_axis].is_dynamic()) {
+        const auto& deconv = node.as<deconvolution>();
+        const auto& weights_layout = deconv.weights().get_output_layout();
+        if (weights_layout.is_static()) {
+            const auto oiyx_weights = weights_layout.convert_to_weights_layout(deconv.get_primitive()->grouped_weights_shape);
+            output_shape[channel_axis] = ov::Dimension(oiyx_weights.group() * oiyx_weights.ofm());
+        }
+    }
+    if (output_shape.rank().is_dynamic() || output_shape.size() <= channel_axis || output_shape[channel_axis].is_dynamic()) {
+        return false;
+    }
+
+    const auto channel_size = static_cast<size_t>(output_shape[channel_axis].get_length());
+    if (slope_shape.size() == 1) {
+        return slope_shape[0] == channel_size;
+    }
+    // FC slope layouts use the logical per-output-channel axis even when the producer layout is rank-expanded.
+    if (node.is_type<fully_connected>()) {
+        return slope_shape.size() > channel_axis && slope_shape[channel_axis] == slope_layout.count();
+    }
+    if (slope_shape.size() > output_shape.size()) {
+        return false;
+    }
+
+    const auto offset = output_shape.size() - slope_shape.size();
+    bool has_channel_axis = false;
+    for (size_t i = 0; i < slope_shape.size(); ++i) {
+        const auto output_axis = i + offset;
+        if (output_axis == channel_axis) {
+            has_channel_axis = true;
+            if (slope_shape[i] != channel_size) {
+                return false;
+            }
+        } else if (slope_shape[i] != 1) {
+            return false;
+        }
+    }
+    return has_channel_axis;
+}
+
 bool is_supported_post_ops(const program_node& node) {
     if (get_post_ops_count(node) > 32) {
         return false;
     }
 
     const auto& fused_primitives = node.get_fused_primitives();
-    return std::all_of(fused_primitives.begin(), fused_primitives.end(), [](const auto& fo) {
+    return std::all_of(fused_primitives.begin(), fused_primitives.end(), [&node](const auto& fo) {
         if (fo.template is_type<activation>()) {
             // Some activations aren't implemented in oneDNN
             auto activation_prim = fo.template typed_desc<activation>();
             if (activation_prim->activation_function == activation_func::negative || activation_prim->activation_function == activation_func::negation ||
                 activation_prim->activation_function == activation_func::sign) {
+                return false;
+            }
+            if (activation_prim->activation_function == activation_func::relu_negative_slope && activation_prim->additional_params_input.is_valid() &&
+                fo.has_outer_dep() &&
+                !is_supported_prelu_slope(node, node.get_output_layout(), node.get_dependency(fo.outer_dep_start_idx).get_output_layout())) {
                 return false;
             }
         }

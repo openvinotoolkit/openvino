@@ -30,6 +30,10 @@ class ShapeOf;
 
 namespace ov::frontend::gguf {
 
+inline constexpr char genai_soft_cap_removal_key[] = "gguf.allow_attention_soft_cap_removal";
+// IR serialization preserves node user-data strings.
+inline constexpr char genai_soft_cap_removal_rt_key[] = "user_datagguf.allow_attention_soft_cap_removal";
+
 void num_inputs_check(const NodeContext& context, size_t min_inputs, size_t max_inputs);
 
 /// \brief Resolve one combined or two explicit GLU inputs and apply the decoder's swapped flag.

@@ -21,6 +21,11 @@ public:
     program_node& input(size_t index = 0) const {
         return get_dependency(index);
     }
+
+    // Output shapes come from the index_query layout only, so no host readback.
+    std::vector<size_t> get_shape_infer_dependencies() const override {
+        return {};
+    }
 };
 using paged_qsa_indexer_node = typed_program_node<paged_qsa_indexer>;
 
