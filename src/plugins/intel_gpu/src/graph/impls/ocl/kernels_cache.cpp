@@ -121,6 +121,11 @@ void kernels_cache::get_program_source(const kernels_code& kernels_source_code, 
     OV_ITT_SCOPED_TASK(ov::intel_gpu::itt::domains::intel_gpu_plugin, "KernelsCache::BuildAll::GetProgramSource");
     std::map<std::string, std::tuple<int32_t, std::vector<batch_program>>> program_buckets;
 
+    // An NVIDIA build sees NVIDIA devices only through the CUDA backend, whose kernels are compiled by the NVIDIA
+    // OpenCL compiler and launched through CUDA. Another build that sees one (through the OpenCL runtime) stops in
+    // get_nvidia_compat_headers(), whose message names the GPU_VENDOR=NVIDIA build it needs.
+    const auto vendor_id = _device->get_info().vendor_id;
+
     for (const auto& k : kernels_source_code) {
         const auto& code = k.second;
         bool dump_custom_program = code.dump_custom_program;
@@ -133,7 +138,9 @@ void kernels_cache::get_program_source(const kernels_code& kernels_source_code, 
             bool batch_compilation = kernel_string->batch_compilation;
             bool is_cm = kernel_string->language == kernel_language::CM;
 
-            if (!is_cm && !_targets_nvidia && options.find("-cl-uniform-work-group-size") == std::string::npos) {
+            // The NVIDIA OpenCL compiler rejects -cl-uniform-work-group-size.
+            if (!is_cm && vendor_id != NVIDIA_VENDOR_ID &&
+                options.find("-cl-uniform-work-group-size") == std::string::npos) {
                 options += " -cl-uniform-work-group-size";
             }
 
@@ -181,7 +188,8 @@ void kernels_cache::get_program_source(const kernels_code& kernels_source_code, 
         }
     }
 
-    const auto nvidia_prelude = _targets_nvidia ? get_nvidia_compat_headers() : std::vector<std::string>{};
+    const auto nvidia_prelude =
+        vendor_id == NVIDIA_VENDOR_ID ? get_nvidia_compat_headers() : std::vector<std::string>{};
 
     // Compute hash value for each batch
     // Hash calculation might require additional optimizations, but currently execution time of this part is much smaller than loading
@@ -247,10 +255,8 @@ void kernels_cache::get_program_source(const kernels_code& kernels_source_code, 
             }
 
             // Add the NVIDIA compatibility headers to b.source like any other header, so the hash below covers them, laid
-            // out as  prelude | batch headers | kernels.
-            if (_targets_nvidia) {
-                b.source.insert(b.source.begin(), nvidia_prelude.begin(), nvidia_prelude.end());
-            }
+            // out as  prelude | batch headers | kernels. nvidia_prelude is empty for other devices.
+            b.source.insert(b.source.begin(), nvidia_prelude.begin(), nvidia_prelude.end());
 
             std::string full_code = options + " " + _device->get_info().driver_version;
             full_code += _device->get_info().dev_name;
@@ -271,8 +277,9 @@ void kernels_cache::get_program_source(const kernels_code& kernels_source_code, 
 
             // Add -g -s to build options to allow IGC assembly dumper to associate assembler sources with corresponding OpenCL kernel code lines
             // Should be used with the IGC_ShaderDump option
-            // Note: Skip adding -g -s for CM kernels as these options are not supported by CM compiler, nor for the NVIDIA OpenCL compiler.
-            if (!dump_sources_dir.empty() && b.language != kernel_language::CM && !_targets_nvidia) {
+            // Note: -g -s feed the IGC assembly dumper, so they are Intel-only like the other IGC options, and skipped
+            // for CM kernels as the CM compiler does not support them.
+            if (!dump_sources_dir.empty() && b.language != kernel_language::CM && vendor_id == INTEL_VENDOR_ID) {
                 std::string current_dump_file_name = std::move(dump_sources_dir);
                 if (!current_dump_file_name.empty() && current_dump_file_name.back() != '/') {
                     current_dump_file_name += '/';
@@ -299,9 +306,7 @@ kernels_cache::kernels_cache(engine& engine,
     , _task_executor(task_executor)
     , _config(config)
     , _prog_id(prog_id)
-    , batch_headers(std::move(batch_headers)) {
-    _targets_nvidia = engine.runtime_type() == runtime_types::sycl && _device->get_info().vendor_id == NVIDIA_VENDOR_ID;
-}
+    , batch_headers(std::move(batch_headers)) {}
 
 std::vector<std::string> kernels_cache::get_nvidia_compat_headers() const {
     // A kernels_cache built without batch headers (a standalone probe kernel) gets no compatibility headers.
