@@ -620,6 +620,8 @@ void Partitioner::identifySubgraphs() {
                     }
                 }
                 auto new_param = std::make_shared<ov::op::v0::Parameter>(otype, output.get_partial_shape());
+                new_param->set_friendly_name("NPUW_param_" + orig_node->get_friendly_name() + "_" +
+                                             std::to_string(output.get_index()));
                 result = std::static_pointer_cast<ov::Node>(new_param);
             }
             input_mapping[output] = result;
@@ -879,6 +881,8 @@ void Partitioner::identifySubgraphs() {
                             }
                         }
                         auto new_result = std::make_shared<ov::op::v0::Result>(result_src);
+                        new_result->set_friendly_name("NPUW_result_" + output_desc.get_node()->get_friendly_name() +
+                                                      "_" + std::to_string(output_desc.get_index()));
                         result_cache[output_desc] = LinkPtrFrom{this_group_idx, new_result};
 
                         ov::copy_runtime_info(output_desc.get_node_shared_ptr(), new_result);
@@ -1815,6 +1819,7 @@ void Partitioner::createFunction(FunctionPipeline& func_ggg) {
 
                 auto new_param = std::make_shared<ov::op::v0::Parameter>(prod_output.get_element_type(),
                                                                          prod_output.get_partial_shape());
+                new_param->set_friendly_name("NPUW_closure_" + std::to_string(new_param_idx));
                 input_desc.replace_source_output(new_param);  // (n)/1/i/a
                 function._model->add_parameters({std::move(new_param)});
                 LOG_DEBUG("Register Parameter[" << new_param_idx << "] as input to " << iport.first << " / "
