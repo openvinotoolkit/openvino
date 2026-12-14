@@ -21,11 +21,13 @@
 #include "openvino/pass/pattern/op/optional.hpp"
 #include "openvino/pass/pattern/op/or.hpp"
 #include "openvino/pass/pattern/op/pattern.hpp"
+#include "openvino/pass/pattern/op/predicate.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 
 using namespace ov::pass::pattern;
 
 ov::intel_cpu::ConvMulAddFQBlock::ConvMulAddFQBlock(const bool require_int_fq_output,
+                                                    const ov::pass::pattern::op::Predicate& bias_predicate,
                                                     const bool require_fusable_zero_point)
     : ov::pass::pattern::op::Block({}, {}, "ConvMulAddFQBlock") {
     auto u8_activation = any_input(type_matches(element::u8));
@@ -53,7 +55,8 @@ ov::intel_cpu::ConvMulAddFQBlock::ConvMulAddFQBlock(const bool require_int_fq_ou
 
     auto conv = std::make_shared<ov::pass::pattern::op::Or>(ov::OutputVector{conv_u8, conv_i8});
 
-    auto fake_quantize = append_mul_add_fq_tail(this, conv, require_int_fq_output, /* optional_swish_allowed = */ true);
+    auto fake_quantize =
+        append_mul_add_fq_tail(this, conv, require_int_fq_output, bias_predicate, /* optional_swish_allowed = */ true);
 
     m_inputs = ov::OutputVector{conv};
     m_outputs = ov::OutputVector{fake_quantize};
