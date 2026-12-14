@@ -3468,6 +3468,8 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_activation_celu) {
                                      -FLT_MAX}};
 
     const auto inf = std::numeric_limits<float>::infinity();
+    // CPU flushes the -FLT_MIN / 16 result to zero and GPU Elu computes exp(x) - 1, which rounds to zero.
+    const float denorm_result = (s_device == "CPU" || s_device == "GPU") ? 0.0f : -7.346839692639297e-40f;
     std::vector<float> output{-3.194527864456177f,
                               0.0f,
                               1.f,
@@ -3478,8 +3480,7 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_activation_celu) {
                               -inf,
                               1.175494350822288e-38f,
                               7.346839692639297e-40f,
-                              // CPU flushes the denormal alpha * expm1(x / alpha) result to zero.
-                              s_device == "CPU" ? 0.0f : -7.346839692639297e-40f,
+                              denorm_result,
                               inf,
                               -inf};
 
