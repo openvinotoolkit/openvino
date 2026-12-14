@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-14-17-16-12-183-49332522386",
+  "timestamp": "2026-12-14T17:16:12Z",
+  "run_id": "49332522386",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49332522386",
+  "workflow_name": "Linux (Ubuntu 24.04, Python 3.12)",
+  "pr_number": "37856",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/37856",
+  "author": "dmenig",
+  "category": "Network",
+  "title": "Build fails uploading tests package artifact - FinalizeArtifact ECONNREFUSED",
+  "signature": "Failed to FinalizeArtifact: Unable to make request: ECONNREFUSED|Network",
+  "signature_hash": "0c33a04c2cbe783c",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build / Build",
+      "conclusion": "failure",
+      "symptom": "Step 'Upload OpenVINO tests package' (ababushk/upload-artifact, openvino_tests) fails at FinalizeArtifact with ECONNREFUSED after the blob upload completed"
+    },
+    {
+      "name": "ci/gha_overall_status_ubuntu_24",
+      "conclusion": "failure",
+      "symptom": "'Check status of all jobs' exits 1 because the Build job failed"
+    }
+  ],
+  "key_errors": [
+    "2026-12-14T17:10:41.8048632Z Finished uploading artifact content to blob storage!",
+    "2026-12-14T17:10:41.8050967Z SHA256 digest of uploaded artifact is ce091830642921caa62d1af61bbaa89a3ced45eab41cd5cab9737c7bfb3dfb3a",
+    "2026-12-14T17:10:41.8053356Z Finalizing artifact upload",
+    "2026-12-14T17:10:41.8315122Z ##[error]Failed to FinalizeArtifact: Unable to make request: ECONNREFUSED",
+    "If you are using self-hosted runners, please make sure your runner has access to all GitHub endpoints: https://docs.github.com/en/actions/hosting-your-own-runners/managing-self-hosted-runners/about-self-hosted-runners#communication-between-self-hosted-runners-"
+  ],
+  "root_cause": "The Build job compiled and packaged OpenVINO successfully. The final 'Upload OpenVINO tests package' step (ababushk/upload-artifact, artifact openvino_tests, about 379 MB) uploaded the blob, then the FinalizeArtifact call to the GitHub artifact service failed with ECONNREFUSED on the self-hosted runner aks-linux-16-cores-32gb. The socket to the artifact service was refused at finalize time, so the step failed and the aggregate ci/gha_overall_status_ubuntu_24 job failed as a consequence. No compiler, test, or source error is present; the PR's changed files (SDPA transformations, GPU/CPU plugins) do not touch the artifact path.",
+  "reproduction_steps": "N/A - transient connectivity failure between the self-hosted runner and the GitHub artifact service during FinalizeArtifact; not reproducible outside CI.",
+  "recommended_actions": [
+    "Let run attempt 2 (already in progress at investigation time) complete; the workflow rerunner matches 'Unable to make request' in .github/scripts/workflow_rerun/errors_to_look_for.json (ticket 135715), so a rerun of this failure is already underway",
+    "If attempt 2 also fails with ECONNREFUSED, check the GitHub Status page for Actions/artifact incidents and check the runner's outbound connectivity to the artifact endpoints, then re-queue PR #37856",
+    "No source change is needed for PR #37856; the failure is not caused by its diff"
+  ],
+  "prevention_strategies": "No code change in this PR prevents it. If the artifact-service ECONNREFUSED recurs on the aks-linux runner pool, consider retry-on-finalize handling in the upload step or infrastructure monitoring of runner-to-artifact-service connectivity.",
+  "historical_context": "Same signature as pattern 0c33a04c2cbe783c ('Failed to FinalizeArtifact: Unable to make request: ECONNREFUSED|Network'). Previously recorded 5 times before this run (first seen 2026-07-16, last seen 2026-12-11; affected PRs include #36902, #38168, #40749, #40979, #40981). Related variants: ENOTFOUND on FinalizeArtifact (ea6d2a0367089b27) and ECONNREFUSED on ListArtifacts (1808e665f1f70825). Resolved historically by the rerunner / a rerun, with no code fix."
+}
