@@ -131,7 +131,6 @@
 #include "plugin/transformations/keep_gqa_kv_scale_precision.hpp"
 #include "plugin/transformations/keep_moe_3gemm_const_precision.hpp"
 #include "plugin/transformations/keep_xattention_threshold_precision.hpp"
-#include "plugin/transformations/paged_attention_bf16_fallback.hpp"
 #include "plugin/transformations/preserve_single_selective_ssm_output.hpp"
 #include "plugin/transformations/kv_cache_compression.hpp"
 #include "plugin/transformations/kv_cache_fusion.hpp"
@@ -1975,12 +1974,6 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
             manager.register_pass<RemoveFakeQuantizeBeforeDepthwiseConv>();
         }
 
-        manager.run_passes(func);
-    }
-
-    if (infer_precision == ov::element::bf16 && config.get_kv_cache_precision() == ov::element::f16) {
-        ov::pass::Manager manager("GPU:PagedAttentionBF16Fallback");
-        manager.register_pass<ov::intel_gpu::PagedAttentionBF16Fallback>();
         manager.run_passes(func);
     }
 

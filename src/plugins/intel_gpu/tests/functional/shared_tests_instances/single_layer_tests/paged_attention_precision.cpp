@@ -1,0 +1,157 @@
+// Copyright (C) 2018-2026 Intel Corporation
+// SPDX-License-Identifier: Apache-2.0
+//
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <initializer_list>
+#include <numeric>
+
+#include "openvino/core/type/bfloat16.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/reshape.hpp"
+#include "openvino/runtime/core.hpp"
+#include "openvino/runtime/properties.hpp"
+#include "openvino/runtime/remote_context.hpp"
+#include "shared_test_classes/single_op/paged_attention.hpp"
+#include "transformations/rt_info/disable_precision_conversion.hpp"
+
+namespace ov::test {
+namespace {
+
+class PagedAttentionPrecisionTest : public PagedAttentionLayerTest {
+protected:
+    void SetUp() override {
+        SKIP_IF_CURRENT_TEST_IS_DISABLED();
+        targetDevice = ov::test::utils::DEVICE_GPU;
+    }
+};
+
+TEST_F(PagedAttentionPrecisionTest, smoke_BF16InferenceWithFP16Cache) {
+    const auto capabilities = core->get_property(targetDevice, ov::device::capabilities);
+    if (std::find(capabilities.begin(), capabilities.end(), ov::device::capability::BF16) == capabilities.end()) {
+        GTEST_SKIP() << "Device does not support BF16";
+    }
+
+    constexpr int32_t head_size = 64;
+    constexpr int32_t block_size = 16;
+    constexpr int32_t cache_blocks = 4;
+    function = make_paged_attn_model(ov::element::bf16,
+                                     /*enable_xattn=*/false,
+                                     head_size,
+                                     /*head_num=*/1,
+                                     /*use_sink_input=*/false,
+                                     /*sliding_window=*/0,
+                                     /*use_alibi=*/false,
+                                     /*max_ctx_len=*/cache_blocks * block_size,
+                                     /*use_rotation=*/false,
+                                     block_size,
+                                     /*adaptive_rkv_eviction_size=*/0,
+                                     /*score_window_val=*/0);
+    const auto& params = function->get_parameters();
+    params[0]->set_partial_shape({-1, head_size});
+    const auto pa = function->get_results()[0]->get_input_node_shared_ptr(0);
+    function->remove_result(function->get_results()[1]);
+
+    // A reshape aliases the cache and bypasses ConvertPagedAttnInputs. Keep BF16 conversion off both nodes.
+    const ov::Shape cache_shape{cache_blocks, 1, block_size * head_size};
+    auto page_shape = ov::op::v0::Constant::create(ov::element::i64, {4}, {cache_blocks, 1, block_size, head_size});
+    for (size_t cache_input : {3, 4}) {
+        const auto& cache = params[cache_input];
+        cache->set_element_type(ov::element::f16);
+        cache->set_partial_shape(cache_shape);
+        cache->validate_and_infer_types();
+        ov::disable_conversion(cache, ov::element::bf16);
+        auto pages = std::make_shared<ov::op::v1::Reshape>(cache, page_shape, false);
+        ov::disable_conversion(pages, ov::element::bf16);
+        pa->input(cache_input).replace_source_output(pages);
+    }
+    function->validate_nodes_and_infer_types();
+
+    auto compiled =
+        core->compile_model(function, targetDevice, ov::hint::inference_precision(ov::element::bf16), ov::hint::kv_cache_precision(ov::element::f16));
+    const auto pa_nodes = ov::test::GetNodesWithTypes(compiled.get_runtime_model(), {"paged_attention", "PagedAttention"});
+    ASSERT_EQ(pa_nodes.size(), 1);
+    const auto& runtime_pa = pa_nodes.front();
+    for (size_t input = 0; input < 3; ++input) {
+        EXPECT_EQ(runtime_pa->get_input_element_type(input), ov::element::bf16) << "PA input " << input;
+    }
+    EXPECT_EQ(runtime_pa->get_output_element_type(0), ov::element::bf16);
+    for (size_t cache_input : {3, 4}) {
+        ASSERT_EQ(runtime_pa->get_input_element_type(cache_input), ov::element::f16) << "PA cache input " << cache_input;
+    }
+
+    auto request = compiled.create_infer_request();
+    auto context = compiled.get_context();
+    ov::Tensor empty_cache(ov::element::f16, cache_shape);
+    std::fill_n(empty_cache.data<ov::float16>(), empty_cache.get_size(), ov::float16(0.f));
+    for (size_t cache_input : {3, 4}) {
+        auto cache = context.create_tensor(ov::element::f16, cache_shape);
+        cache.copy_from(empty_cache);
+        request.set_input_tensor(cache_input, cache);
+    }
+
+    const auto set_indices = [&request](const char* name, std::initializer_list<int32_t> values) {
+        ov::Tensor tensor(ov::element::i32, {values.size()});
+        std::copy(values.begin(), values.end(), tensor.data<int32_t>());
+        request.set_tensor(name, tensor);
+    };
+
+    // The query exceeds the FP16 range, but scale * Q * K is exactly the small integer logit.
+    constexpr float query = 131072.f;
+    const auto logit = [](int32_t token) {
+        return token % 7 - 3;
+    };
+    const auto value = [](int32_t token, int32_t dim) {
+        return ((token + dim) % 9 - 4) * 0.25f;
+    };
+    std::array<double, head_size> weighted_values{};
+    double weight_sum = 0.0;
+    int32_t past = 0;
+    for (const int32_t tokens : {40, 8, 1, 1}) {
+        SCOPED_TRACE(::testing::Message() << "past=" << past << ", new tokens=" << tokens);
+        const ov::Shape shape{static_cast<size_t>(tokens), head_size};
+        ov::Tensor q(ov::element::bf16, shape);
+        ov::Tensor k(ov::element::bf16, shape);
+        ov::Tensor v(ov::element::bf16, shape);
+        auto* q_data = q.data<ov::bfloat16>();
+        auto* k_data = k.data<ov::bfloat16>();
+        auto* v_data = v.data<ov::bfloat16>();
+        for (int32_t t = 0; t < tokens; ++t) {
+            for (int32_t d = 0; d < head_size; ++d) {
+                q_data[t * head_size + d] = ov::bfloat16(d == 0 ? query : 0.f);
+                k_data[t * head_size + d] = ov::bfloat16(d == 0 ? logit(past + t) / 16384.f : 0.f);
+                v_data[t * head_size + d] = ov::bfloat16(value(past + t, d));
+            }
+        }
+        request.set_tensor("q", q);
+        request.set_tensor("k", k);
+        request.set_tensor("v", v);
+        const int32_t blocks = (past + tokens + block_size - 1) / block_size;
+        ov::Tensor block_indices(ov::element::i32, {static_cast<size_t>(blocks)});
+        std::iota(block_indices.data<int32_t>(), block_indices.data<int32_t>() + blocks, 0);
+        request.set_tensor("block_indices", block_indices);
+        set_indices("past_lens", {past});
+        set_indices("subsequence_begins", {0, tokens});
+        set_indices("block_indices_begins", {0, blocks});
+        request.infer();
+
+        const auto output = request.get_output_tensor();
+        ASSERT_EQ(output.get_shape(), shape);
+        ASSERT_EQ(output.get_element_type(), ov::element::bf16);
+        const auto* actual = output.data<const ov::bfloat16>();
+        for (int32_t t = 0; t < tokens; ++t) {
+            const auto weight = std::exp(static_cast<double>(logit(past + t)));
+            weight_sum += weight;
+            for (int32_t d = 0; d < head_size; ++d) {
+                weighted_values[d] += weight * value(past + t, d);
+                ASSERT_NEAR(static_cast<float>(actual[t * head_size + d]), weighted_values[d] / weight_sum, 0.01) << "token " << t << ", head dimension " << d;
+            }
+        }
+        past += tokens;
+    }
+}
+
+}  // namespace
+}  // namespace ov::test
