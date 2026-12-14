@@ -20,6 +20,7 @@
 #include "graph/impls/ocl_v2/moe/moe_3gemm_expert_check.hpp"
 #include "intel_gpu/runtime/debug_configuration.hpp"
 #include "intel_gpu/runtime/itt.hpp"
+#include "intel_gpu/primitives/dynamic_quantize.hpp"
 #include "intel_gpu/primitives/paged_attention.hpp"
 #include "intel_gpu/op/fully_connected_compressed.hpp"
 #include "intel_gpu/op/indirect_sdpa.hpp"
@@ -767,7 +768,7 @@ void register_grouped_matmul_decomposition(ov::pass::Manager& manager,
 // A u2 FC takes int8 activations only where oneDNN runs it (fully_connected_onednn.hpp): symmetric per-token quantization,
 // NK weights, and scales and zero points in groups along K whose size is a multiple of 32 (the K of one s8 DPAS). The other
 // u2 FC impls (TernOCL, CM, the reference OCL kernel) need f16 activations. Statically shaped small batches (a separate decode
-// model) keep f16 too, as the runtime dynamic_quantization_threshold applies to dynamic shapes only.
+// model) keep f16 too, as the runtime threshold (dynamic_quantize.cpp) applies to dynamic shapes only.
 bool u2_fc_takes_int8_activations(const ov::intel_gpu::op::FullyConnectedCompressed& fc, uint64_t group_size, bool asymmetric, uint64_t threshold) {
     if (asymmetric || group_size != std::numeric_limits<uint64_t>::max() || fc.get_weights_layout() != ov::intel_gpu::op::FcWeightsLayout::NK ||
         fc.get_input_size() < 5) {
@@ -794,7 +795,7 @@ bool u2_fc_takes_int8_activations(const ov::intel_gpu::op::FullyConnectedCompres
     if (activations.is_static()) {
         const auto shape = activations.to_shape();
         const auto rows = std::accumulate(shape.begin(), shape.end() - 1, uint64_t{1}, std::multiplies<>());
-        if (rows <= threshold) {
+        if (rows <= std::max<uint64_t>(threshold, cldnn::u2_dynamic_quantization_threshold)) {
             return false;
         }
     }

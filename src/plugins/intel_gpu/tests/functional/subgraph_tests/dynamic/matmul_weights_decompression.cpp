@@ -531,10 +531,10 @@ INSTANTIATE_TEST_SUITE_P(
                        ::testing::Values(2.0f)),  // Note: this is because of potential cldnn accuracy issue
     MatmulWeightsDecompression::get_test_case_name);
 
-// u2: int8 activations with zero points in groups of a multiple of 32 and per-token groups only. Groups of 8 (which oneDNN
-// rejects) or 16 (no s8 kernel), a per-channel or a scalar zero point keep f16
+// u2: int8 activations with zero points in groups of a multiple of 32 and per-token groups only, and at run time only above
+// 192 tokens. Groups of 8 (which oneDNN rejects) or 16 (no s8 kernel), a per-channel or a scalar zero point keep f16
 const std::vector<ShapeParams> input_shapes_dyn_quan_u2 = {
-    {{{-1, -1, 1024}, {{1024, 1, 1024}, {1, 1, 1024}, {1024, 1, 1024}}}, {1024, 1024}, 128},
+    {{{-1, -1, 1024}, {{1024, 1, 1024}, {192, 1, 1024}, {1, 1, 1024}, {1024, 1, 1024}}}, {1024, 1024}, 128},
     {{{-1, -1, 1024}, {{1024, 1, 1024}, {1, 1, 1024}}}, {1024, 1024}, 8},
     {{{-1, -1, 1024}, {{1024, 1, 1024}, {1, 1, 1024}}}, {1024, 1024}, 16},
     {{{-1, -1, 1024}, {{1024, 1, 1024}, {1, 1, 1024}}}, {1024, 1024}},
