@@ -3,7 +3,7 @@ Interface OutputInfo
 
 .. code-block:: ts
 
-   interfaceOutputInfo {
+   interface OutputInfo {
        tensor(): OutputTensorInfo;
    }
 

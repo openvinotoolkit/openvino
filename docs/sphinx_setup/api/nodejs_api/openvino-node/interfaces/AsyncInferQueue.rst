@@ -1,10 +1,6 @@
 Interface AsyncInferQueue
 =========================
 
-Manages a pool of :doc:`InferRequest <./InferRequest>` objects for a
-:doc:`CompiledModel <./CompiledModel>`. Submissions are queued when all requests
-are busy.
-
 .. code-block:: ts
 
    interface AsyncInferQueue {
@@ -24,9 +20,20 @@ Constructors
 
    new ov.AsyncInferQueue(compiledModel: CompiledModel, jobs?: number);
 
-``compiledModel`` is the compiled model used to create requests.
-``jobs`` specifies a positive number of requests in the pool. Omit it to select
-the optimal number for the compiled model.
+Creates ``AsyncInferQueue``.
+
+* **Parameters:**
+
+   - compiledModel: :doc:`CompiledModel <./CompiledModel>`
+
+      The compiledModel that will be used to create ``InferRequest`` objects in
+      the pool.
+
+   - jobs: number, optional
+
+      Number of ``InferRequest`` objects in the pool. Must be a non-negative
+      integer. If not provided or set to ``0``, jobs number will be set
+      automatically to the optimal number.
 
 Methods
 #####################
@@ -37,9 +44,15 @@ Methods
 
    setCallback(callback: AsyncInferQueueCallback): void;
 
-Registers a :doc:`callback <../types/AsyncInferQueueCallback>` for all requests.
-Call this before ``startAsync()``. Setting a new callback replaces the previous
-one; do not change callbacks while requests are pending.
+Sets unified :doc:`callback <../types/AsyncInferQueueCallback>` on all
+``InferRequest`` objects from the queue's pool. The callback that was previously
+set will be replaced.
+
+* **Parameters:**
+
+   - callback: :doc:`AsyncInferQueueCallback <../types/AsyncInferQueueCallback>`
+
+      Any function that matches callback's requirements.
 
 .. rubric:: startAsync
 
@@ -50,15 +63,22 @@ one; do not change callbacks while requests are pending.
        userData?: object,
    ): Promise<object>;
 
-Submits :doc:`Tensor <./Tensor>` objects, either keyed by input names or supplied
-as an array in model input order. For dynamic inputs, set each tensor's shape
-explicitly. Do not modify input data while its request is pending.
+It starts asynchronous inference for the specified input data.
 
-Pass an object as ``userData`` to associate metadata with the request.
-It is passed to the callback. The returned promise can be used to track
-callback completion.
+* **Parameters:**
+
+   - inputData: Record<string, Tensor> | Tensor[]
+
+      An object with the key-value pairs where the key is the input name and value
+      is a tensor or an array with tensors.
+
+   - userData: object, optional
+
+      User data that will be passed to the callback.
 
 * **Returns:** Promise<object>
+
+   A promise that can be used to track callback completion.
 
 .. rubric:: release
 
@@ -66,10 +86,8 @@ callback completion.
 
    release(): void;
 
-Releases the queue's callback resources. Wait for **all** submitted promises to
-settle before calling this method. It is safe to call it repeatedly. An active
-callback can keep the Node.js event loop alive, so release the queue when it is
-no longer needed.
+Releases resources associated with this ``AsyncInferQueue`` instance. Call this
+after all ``startAsync`` requests have completed and the queue is no longer needed.
 
 * **TypeScript source:**
-  `addon.ts:734 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L734>`__
+   `addon.ts:766 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L766>`__

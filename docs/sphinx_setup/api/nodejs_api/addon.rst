@@ -75,8 +75,6 @@ Properties
 
       Core: Core;
 
-   Creates a runtime core for loading and compiling models.
-
    * **Type declaration:**
 
      - :doc:`Core <./openvino-node/interfaces/Core>` and its
@@ -93,8 +91,6 @@ Properties
 
       Model: Model;
 
-   A model graph loaded with ``core.readModel()`` or ``core.readModelSync()``.
-
    * **Type declaration:** :doc:`Model <./openvino-node/interfaces/Model>`
 
    * **Defined in:**
@@ -108,8 +104,6 @@ Properties
 
       CompiledModel: CompiledModel;
 
-   A device-ready model obtained by compiling or importing it through ``Core``.
-
    * **Type declaration:** :doc:`CompiledModel <./openvino-node/interfaces/CompiledModel>`
 
    * **Defined in:**
@@ -122,8 +116,6 @@ Properties
    .. code-block:: ts
 
       Tensor: Tensor;
-
-   Creates tensors for input/output data, with allocated or supplied storage.
 
    * **Type declaration:**
 
@@ -141,9 +133,6 @@ Properties
 
       InferRequest: InferRequest;
 
-   Runs inference synchronously or asynchronously. Create one with a compiled
-   model's ``createInferRequest()``.
-
    * **Type declaration:** :doc:`InferRequest <./openvino-node/interfaces/InferRequest>`
 
    * **Defined in:**
@@ -157,8 +146,6 @@ Properties
 
       Output: Output;
 
-   A model input or output port: tensor name, shape, and partial shape.
-
    * **Type declaration:** :doc:`Output <./openvino-node/interfaces/Output>`
 
    * **Defined in:**
@@ -171,8 +158,6 @@ Properties
    .. code-block:: ts
 
       PartialShape: PartialShape;
-
-   Creates a shape with static or dynamic dimensions.
 
    * **Type declaration:**
 
@@ -190,9 +175,6 @@ Properties
 
       AsyncInferQueue: AsyncInferQueue;
 
-   Creates a pool of inference requests with asynchronous submission and a
-   shared completion callback.
-
    * **Type declaration:** :doc:`AsyncInferQueue <./openvino-node/interfaces/AsyncInferQueue>`
 
    * **Defined in:**
@@ -208,8 +190,6 @@ Properties
           resizeAlgorithm: typeof resizeAlgorithm;
           PrePostProcessor: PrePostProcessor;
       };
-
-   Builds preprocessing and postprocessing pipelines.
 
    * **Type declaration:**
 
@@ -232,8 +212,6 @@ Properties
 
       element: typeof element;
 
-   Element types for tensors and preprocessing, such as ``f32`` and ``u8``.
-
    * **Type declaration:** typeof :doc:`element <./openvino-node/enums/element>`
 
    * **Defined in:**
@@ -246,9 +224,6 @@ Properties
    .. code-block:: ts
 
       resizeAlgorithm: typeof resizeAlgorithm;
-
-   Resize methods for preprocessing, also available under
-   ``preprocess.resizeAlgorithm``.
 
    * **Type declaration:** typeof :doc:`resizeAlgorithm <./openvino-node/enums/resizeAlgorithm>`
 
@@ -266,8 +241,12 @@ Methods
 
       getOpenvinoVersion(): Version;
 
-   Returns version information for the OpenVINO core binary actually loaded by
-   the addon. This can differ from the version in the npm package's ``package.json``.
+   It returns the version of the underlying OpenVINO core binary that is
+   actually executing, which can differ from the ``version`` field declared in
+   the package's ``package.json``.
+
+   Use ``String(version)``, a template literal or ``version.toString()`` to print a
+   formatted, multi-line representation. See :doc:`Version <./openvino-node/interfaces/Version>`.
 
    * **Returns:** :doc:`Version <./openvino-node/interfaces/Version>`
 
@@ -283,26 +262,27 @@ Methods
       saveModelSync(model: Model, path: string, compressToFp16?: boolean): void;
 
 
-   This method saves a model to IR (xml and bin files), applying all
-   necessary transformations that are usually added during model conversion.
-   Particularly, weights are compressed to FP16 by default, and debug information
-   in model nodes is cleaned up.
+   It saves a model into IR files (xml and bin). Floating point weights are
+   compressed to FP16 by default. This method saves a model to IR applying all
+   necessary transformations that are usually applied in model conversion flow
+   provided by mo tool. Particularly, floating point weights are compressed to
+   FP16, debug information in model nodes are cleaned up, etc.
 
    * **Parameters:**
 
      - model: :doc:`Model <openvino-node/interfaces/Model>`
 
-       A model which will be converted to IR and saved.
+      The model which will be converted to IR representation and saved.
 
      - path: string
 
-       A path for saving the model.
+      The path for saving the model.
 
      - ``Optional``
 
        - compressToFp16: boolean
 
-         Compression of weights to FP16 floating point precision. The default value is `true` .
+         Whether to compress floating point weights to FP16. Default is set to ``true``.
 
    * **Returns:**  void
 

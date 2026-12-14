@@ -5,16 +5,24 @@ Interface Output
 .. code-block:: ts
 
    interface Output {
-       anyName: string;
-       shape: number[];
-       getAnyName(): string;
-       getPartialShape(): PartialShape;
-       getShape(): number[];
-       toString(): string;
+   new (): Output;
+   anyName: string;
+   shape: number[];
+   getAnyName(): string;
+   getPartialShape(): PartialShape;
+   getShape(): number[];
+   toString(): string;
    }
 
 * **Defined in:**
   `addon.ts:662 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L662>`__
+
+Constructors
+#####################
+
+.. code-block:: ts
+
+   new (): Output;
 
 
 Properties

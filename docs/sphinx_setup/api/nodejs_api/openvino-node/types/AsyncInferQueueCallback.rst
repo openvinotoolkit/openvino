@@ -1,8 +1,7 @@
 Type alias AsyncInferQueueCallback
 ==================================
 
-A callback registered with
-:doc:`AsyncInferQueue.setCallback <../interfaces/AsyncInferQueue>`.
+Callback function type for ``AsyncInferQueue`` operations.
 
 .. code-block:: ts
 
@@ -12,12 +11,11 @@ A callback registered with
        userData: object,
    ) => void;
 
-* ``error``: an error that occurred during inference, or ``null`` if there is
-  no error.
-* ``inferRequest``: the completed :doc:`InferRequest <../interfaces/InferRequest>`
-  from the pool. Read or copy its results within the callback because the queue
-  reuses the request.
-* ``userData``: the metadata object passed to ``startAsync()``.
+* ``inferRequest``: the :doc:`InferRequest <../interfaces/InferRequest>` object
+  from the queue's pool. It allows access to input and output tensors.
+* ``userData``: user data passed to ``startAsync``. If data was not passed, it
+  will be ``undefined``.
+* ``error``: an optional error that occurred during inference, if any.
 
 * **Returns:** void
 

@@ -26,16 +26,14 @@ Constructors
 
    new (shape?: string): PartialShape;
 
-Constructs a partial shape with ``new ov.PartialShape(...)``. Omit ``shape`` to
-create an empty shape.
+It constructs a ``PartialShape`` by passed string. Omit parameter to create
+empty shape.
 
 * **Parameters:**
 
   - shape: string, optional
 
-    A string representation of the shape. For example, ``"[1,3,224,224]"`` is
-    static, while ``"[?,3,1..224,1..224]"`` has a dynamic first dimension and
-    bounded spatial dimensions.
+   String representation of the shape.
 
 * **Returns:** :doc:`PartialShape <./PartialShape>`
 

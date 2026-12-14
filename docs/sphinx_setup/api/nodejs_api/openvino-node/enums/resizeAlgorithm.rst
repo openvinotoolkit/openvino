@@ -1,10 +1,6 @@
 Enumeration resizeAlgorithm
 ===========================
 
-The ``resizeAlgorithm`` enumeration selects the interpolation method for
-:doc:`PreProcessSteps.resize <../interfaces/PreProcessSteps>`.
-It is exposed as ``ov.resizeAlgorithm`` and ``ov.preprocess.resizeAlgorithm``.
-
 .. code-block:: ts
 
    export declare enum resizeAlgorithm {

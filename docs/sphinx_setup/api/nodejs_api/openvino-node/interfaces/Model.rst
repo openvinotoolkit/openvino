@@ -4,35 +4,42 @@ Interface Model
 .. code-block:: ts
 
    interface Model {
-       clone(): Model;
-       inputs: Output[];
-       outputs: Output[];
-       getFriendlyName(): string;
-       getName(): string;
-       getOps(): Node[];
-       getOutputShape(index): number[];
-       getOutputSize(): number;
-       getOutputElementType(index): string;
-       input(): Output;
-       input(name): Output;
-       input(index): Output;
-       isDynamic(): boolean;
-       output(): Output;
-       output(name): Output;
-       output(index): Output;
-       setFriendlyName(name): void;
-       reshape(partialShape: PartialShape | string,
-               variablesShapes?: Record<string, PartialShape | string>): Model;
-       reshape(partialShapes: Map<number | string | Output, PartialShape | string>,
-               variablesShapes?: Record<string, PartialShape | string>): Model;
+      new (): Model;
+      clone(): Model;
+      inputs: Output[];
+      outputs: Output[];
+      getFriendlyName(): string;
+      getName(): string;
+      getOps(): Node[];
+      getOutputShape(index: number): number[];
+      getOutputSize(): number;
+      getOutputElementType(index: number): string;
+      input(): Output;
+      input(name: string): Output;
+      input(index: number): Output;
+      isDynamic(): boolean;
+      output(): Output;
+      output(name: string): Output;
+      output(index: number): Output;
+      setFriendlyName(name: string): void;
+      reshape(partialShape: PartialShape | string,
+            variablesShapes?: Record<string, PartialShape | string>): Model;
+      reshape(partialShapes: Map<number | string | Output, PartialShape | string>,
+            variablesShapes?: Record<string, PartialShape | string>): Model;
    }
-
-A user-defined model read by :ref:`Core.readModel <readModel>`.
-Use ``new ov.PartialShape(...)`` or a shape string to specify dynamic
-dimensions when reshaping.
 
 * **Defined in:**
   `addon.ts:253 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L253>`__
+
+Constructors
+#####################
+
+.. code-block:: ts
+
+    new (): Model;
+
+It constructs a default ``Model`` object. Use :ref:`Core.readModel <readModel>`
+to read ``Model`` from supported file format.
 
 
 Properties
@@ -47,6 +54,8 @@ Properties
 
       inputs: Output[]
 
+   It gets all the model inputs as an array.
+
    -  **Defined in:**
       `addon.ts:359 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L359>`__
 
@@ -58,6 +67,8 @@ Properties
    .. code-block:: ts
 
       outputs: Output[]
+
+   It gets all the model outputs as an array.
 
    -  **Defined in:**
       `addon.ts:363 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L363>`__
@@ -127,9 +138,15 @@ Methods
 
    .. code-block:: ts
 
-      getOutputShape(): number[]
+      getOutputShape(index: number): number[]
 
    It returns the shape of the element at the specified index.
+
+   * **Parameters:**
+
+     - index: number
+
+       The index of the element.
 
    * **Returns:** number[]
 
@@ -143,11 +160,11 @@ Methods
 
    .. code-block:: ts
 
-      getOutputSize(): number[]
+      getOutputSize(): number
 
    It returns the number of the model outputs.
 
-   * **Returns:** number[]
+   * **Returns:** number
 
    * **Defined in:**
      `addon.ts:287 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L287>`__
@@ -159,7 +176,7 @@ Methods
 
    .. code-block:: ts
 
-      getOutputElementType(index): string;
+      getOutputElementType(index: number): string;
 
    It gets the element type of a specific output of the model.
 
@@ -204,11 +221,7 @@ Methods
 
    * **Parameters:**
 
-     - ``Optional``
-
-       .. code-block:: ts
-
-          name: string
+       - name: string
 
        The tensor name.
 
@@ -226,11 +239,7 @@ Methods
 
    * **Parameters:**
 
-     - ``Optional``
-
-       .. code-block:: ts
-
-          index: number
+       - index: number
 
        The index of the input.
 
@@ -248,7 +257,8 @@ Methods
 
       isDynamic(): boolean
 
-   Returns true if any operation in the model has a dynamic shape.
+   It returns true if any of the op's defined in the model contains a partial
+   shape.
 
    * **Returns:**  boolean
 
@@ -279,17 +289,15 @@ Methods
 
    .. code-block:: ts
 
-      output(name): Output
+      output(name: string): Output
 
    It gets the output of the model identified by the tensor name.
 
    * **Parameters:**
 
-     - ``Optional``
+      - name: string
 
-       .. code-block:: ts
-
-          name: string
+            The tensor name.
 
    * **Returns:**  :doc:`Output <Output>`
 
@@ -299,17 +307,15 @@ Methods
 
    .. code-block:: ts
 
-      output(index): Output
+      output(index: number): Output
 
    It gets the output of the model identified by the index.
 
    * **Parameters:**
 
-     - ``Optional``
+          - index: number
 
-       .. code-block:: ts
-
-          index: number
+             The index of the input.
 
    * **Returns:**  :doc:`Output <Output>`
 
@@ -324,7 +330,7 @@ Methods
 
    .. code-block:: ts
 
-      setFriendlyName(name): void
+      setFriendlyName(name: string): void
 
    Sets a friendly name for the model. This does not overwrite the unique
    model name and is retrieved via :ref:`Model.getFriendlyName <getFriendlyName>`.
@@ -333,6 +339,8 @@ Methods
    * **Parameters:**
 
      - name: string
+
+          The string to set as the friendly name.
 
    * **Returns:** void
 
@@ -346,10 +354,9 @@ Methods
 
    getOps(): Node[];
 
-Returns the model's operations as :doc:`Node <./Node>` objects.
-The returned list is not guaranteed to be in topological order.
+It returns the operators(nodes) in the model.
 
-* **Returns:** Node[]
+* **Returns:** An array of :doc:`Node <./Node>` objects.
 
 .. rubric:: reshape
 
@@ -360,8 +367,18 @@ The returned list is not guaranteed to be in topological order.
        variablesShapes?: Record<string, PartialShape | string>,
    ): Model;
 
-Reshapes a single-input model in place. ``partialShape`` is a
-:doc:`PartialShape <./PartialShape>` or its string representation.
+Reshapes model input.
+
+* **Parameters:**
+
+   - partialShape: :doc:`PartialShape <./PartialShape>` | string
+
+      The :doc:`PartialShape <./PartialShape>` object or its string representation
+      to reshape the model input.
+
+   - variablesShapes: Record<string, PartialShape | string>, optional
+
+      New shapes for variables.
 
 .. code-block:: ts
 
@@ -370,17 +387,25 @@ Reshapes a single-input model in place. ``partialShape`` is a
        variablesShapes?: Record<string, PartialShape | string>,
    ): Model;
 
-Reshapes selected inputs. Map keys may be input indices, input tensor names,
-or the model's :doc:`Output <./Output>` port objects. Values are partial shapes
-or shape strings. Use a JavaScript ``Map``, not a plain object.
+Reshapes model inputs.
 
-The optional ``variablesShapes`` object maps state variable identifiers to
-new shapes. Both overloads return the same model. Compile the model after
-reshaping; existing compiled models are not updated by this operation.
+* **Parameters:**
+
+   - partialShapes: Map<number | string | :doc:`Output <./Output>`, PartialShape | string>
+
+      A Map with partial shapes.
+
+   - key: number | string | :doc:`Output <./Output>`
+
+      The key is a model input index, tensor name or :doc:`Output <./Output>` object.
+
+   - value: :doc:`PartialShape <./PartialShape>` | string
+
+      The value is a :doc:`PartialShape <./PartialShape>` or a string representation
+      of :doc:`PartialShape <./PartialShape>`.
+
+   - variablesShapes: Record<string, PartialShape | string>, optional
+
+      New shapes for variables.
 
 * **Returns:** :doc:`Model <./Model>`
-
-.. code-block:: ts
-
-   model.reshape("[1,3,224,224]");
-   model.reshape(new Map([[model.input(0), "[1,3,112,112]"]]));

@@ -1,10 +1,6 @@
 Enumeration element
 ===================
 
-The ``element`` enumeration defines element types for tensor and preprocessing
-APIs. Access its members through ``ov.element``. These APIs also accept
-:doc:`elementTypeString <../types/elementTypeString>` values.
-
 .. code-block:: ts
 
    export declare enum element {

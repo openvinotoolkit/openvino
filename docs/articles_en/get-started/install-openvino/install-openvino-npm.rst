@@ -23,7 +23,7 @@ Installing OpenVINO Node.js
 ###########################
 
 1. Make sure that you have installed `Node.js and npm <https://nodejs.org/en/download>`__
-   on your system. Node.js 22.0.0 or higher is required.
+   on your system.
 2. Navigate to your project directory and run the following command in the terminal:
 
    .. code-block:: sh

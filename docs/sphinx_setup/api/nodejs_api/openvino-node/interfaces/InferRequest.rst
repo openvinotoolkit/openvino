@@ -4,40 +4,50 @@ InferRequest
 .. code-block:: ts
 
    interface InferRequest {
+       new (): InferRequest;
        getCompiledModel(): CompiledModel;
        getInputTensor(): Tensor;
-       getInputTensor(idx): Tensor;
+       getInputTensor(idx: number): Tensor;
        getOutputTensor(): Tensor;
-       getOutputTensor(idx?): Tensor;
-       getTensor(nameOrOutput): Tensor;
+       getOutputTensor(idx?: number): Tensor;
+       getTensor(nameOrOutput: string | Output): Tensor;
        infer(): {
            [outputName: string]: Tensor;
        };
-       infer(inputData): {
+       infer(inputData: { [inputName: string]: Tensor | SupportedTypedArray }): {
            [outputName: string]: Tensor;
        };
-       infer(inputData): {
+       infer(inputData: Tensor[] | SupportedTypedArray[]): {
            [outputName: string]: Tensor;
        };
-       inferAsync(inputData): Promise<{
+       inferAsync(inputData: { [inputName: string]: Tensor } | Tensor[]): Promise<{
            [outputName: string]: Tensor;
        }>;
-       setInputTensor(tensor): void;
-       setInputTensor(idx, tensor): void;
-       setOutputTensor(tensor): void;
-       setOutputTensor(idx, tensor): void;
-       setTensor(name, tensor): void;
+       setInputTensor(tensor: Tensor): void;
+       setInputTensor(idx: number, tensor: Tensor): void;
+       setOutputTensor(tensor: Tensor): void;
+       setOutputTensor(idx: number, tensor: Tensor): void;
+       setTensor(name: string, tensor: Tensor): void;
    }
 
 
-The ``InferRequest`` object is created using
-:ref:`CompiledModel.createInferRequest <createInferRequest>` method and is
-specific for a given deployed model. It is used to make predictions and
-can be run in asynchronous or synchronous manners.
+The ``InferRequest`` object is used to make predictions and can be run in
+asynchronous or synchronous manners.
 
 
 * **Defined in:**
   `addon.ts:541 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L541>`__
+
+Constructors
+#####################
+
+.. code-block:: ts
+
+   new (): InferRequest;
+
+It constructs a default ``InferRequest`` object. Use
+:ref:`CompiledModel.createInferRequest <createInferRequest>` to get an
+``InferRequest`` object specific for a given deployed model.
 
 
 Methods
@@ -70,16 +80,7 @@ Methods
 
    It gets the input tensor for inference.
 
-   * **Parameters:**
-
-     - ``Optional``
-
-       .. code-block:: ts
-
-          idx: number
-
-
-   * **Returns:**  :doc:`Tensor <Tensor>`
+    * **Returns:**  :doc:`Tensor <Tensor>`
 
      The input tensor for the model. If the model has several inputs,
      an exception is thrown.
@@ -96,11 +97,7 @@ Methods
 
    * **Parameters:**
 
-     - ``Optional``
-
-       .. code-block:: ts
-
-          idx: number
+     - idx: number
 
        An index of the tensor to get.
 
@@ -125,8 +122,8 @@ Methods
 
    * **Returns:**  :doc:`Tensor <Tensor>`
 
-     The output tensor for the model. If the tensor with the specified
-     idx is not found, an exception is thrown.
+    The output tensor for the model. If the model has several outputs,
+    an exception is thrown.
 
    * **Defined in:**
      `addon.ts:605 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L605>`__
@@ -296,9 +293,8 @@ Methods
               [inputName: string]: Tensor;
           }
 
-       An object with the key-value pairs where the key is the input name and
-       value is a tensor or an array with tensors. If the model has multiple
-       inputs, the Tensors must be passed in the correct order.
+      Either an object mapping input names to tensors, or an array of tensors
+      in model input order.
 
    * **Returns:**
 

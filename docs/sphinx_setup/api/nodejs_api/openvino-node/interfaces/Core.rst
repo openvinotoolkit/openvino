@@ -10,28 +10,28 @@ underlying resources (such as OCL context) in per-device singleton.
 
    interface Core {
        new (): Core;
-       addExtension(libraryPath): void;
-       compileModel(model, deviceName, config?): Promise<CompiledModel>;
-       compileModel(modelPath, deviceName, config?): Promise<CompiledModel>;
-       compileModelSync(model, deviceName, config?): CompiledModel;
-       compileModelSync(modelPath, deviceName, config?): CompiledModel;
+       addExtension(libraryPath: string): void;
+       compileModel(model: Model, deviceName: string, config?: Record<string, OVAny>): Promise<CompiledModel>;
+       compileModel(modelPath: string, deviceName: string, config?: Record<string, OVAny>): Promise<CompiledModel>;
+       compileModelSync(model: Model, deviceName: string, config?: Record<string, OVAny>): CompiledModel;
+       compileModelSync(modelPath: string, deviceName: string, config?: Record<string, OVAny>): CompiledModel;
        getAvailableDevices(): string[];
-       getProperty(propertyName): OVAny;
-       getProperty(deviceName, propertyName): OVAny;
-       getVersions(deviceName): { [deviceName: string]: Version };
-       importModel(modelStream, device, config?): Promise<CompiledModel>;
-       importModel(modelTensor: Tensor, device, config?): Promise<CompiledModel>;
-       importModelSync(modelStream, device, config?): CompiledModel;
-       importModelSync(modelTensor: Tensor, device, config?): CompiledModel;
-       queryModel(model, deviceName, properties?): { [nodeName: string]: string };
-       readModel(modelPath, weightsPath?): Promise<Model>;
-       readModel(model, weights): Promise<Model>;
-       readModel(modelBuffer, weightsBuffer?): Promise<Model>;
-       readModelSync(modelPath, weightsPath?): Model;
-       readModelSync(model, weights): Model;
-       readModelSync(modelBuffer, weightsBuffer?): Model;
-       setProperty(properties): void;
-       setProperty(deviceName, properties): void;
+       getProperty(propertyName: string): OVAny;
+       getProperty(deviceName: string, propertyName: string): OVAny;
+       getVersions(deviceName: string): { [deviceName: string]: Version };
+       importModel(modelTensor: Tensor, device: string, config?: Record<string, OVAny>): Promise<CompiledModel>;
+       importModel(modelStream: Buffer, device: string, config?: Record<string, OVAny>): Promise<CompiledModel>;
+       importModelSync(modelTensor: Tensor, device: string, config?: Record<string, OVAny>): CompiledModel;
+       importModelSync(modelStream: Buffer, device: string, config?: Record<string, OVAny>): CompiledModel;
+       queryModel(model: Model, deviceName: string, properties?: Record<string, OVAny>): { [key: string]: string };
+       readModel(modelPath: string, weightsPath?: string): Promise<Model>;
+       readModel(model: string, weights: Tensor): Promise<Model>;
+       readModel(modelBuffer: Uint8Array, weightsBuffer?: Uint8Array): Promise<Model>;
+       readModelSync(modelPath: string, weightsPath?: string): Model;
+       readModelSync(model: string, weights: Tensor): Model;
+       readModelSync(modelBuffer: Uint8Array, weightsBuffer?: Uint8Array): Model;
+       setProperty(properties: Record<string, OVAny>): void;
+       setProperty(deviceName: string, properties: Record<string, OVAny>): void;
    }
 
 
@@ -50,7 +50,7 @@ Constructors
 
    new (): Core;
 
-Constructs a runtime Core object. Call ``new ov.Core()`` to create an instance.
+It constructs a new ``Core`` object.
 
 * **Returns:** :doc:`Core <./Core>`
 
@@ -65,7 +65,7 @@ Methods
 
    .. code-block:: ts
 
-      addExtension(libraryPath): void
+      addExtension(libraryPath: string): void
 
    Registers extensions to a Core object.
 
@@ -86,7 +86,7 @@ Methods
 
    .. code-block:: ts
 
-      compileModel(model, deviceName, config?): Promise<CompiledModel>
+      compileModel(model: Model, deviceName: string, config?: Record<string, OVAny>): Promise<CompiledModel>
 
    Asynchronously creates a compiled model from a source :doc:`Model <Model>` object.
    You can create as many compiled models as needed and use them
@@ -121,7 +121,7 @@ Methods
 
    .. code-block:: ts
 
-      compileModel(modelPath, deviceName, config?): Promise<CompiledModel>
+      compileModel(modelPath: string, deviceName: string, config?: Record<string, OVAny>): Promise<CompiledModel>
 
    Asynchronously reads a model and creates a compiled model
    from the IR/ONNX/PDPD file. This can be more efficient
@@ -163,7 +163,7 @@ Methods
 
    .. code-block:: ts
 
-      compileModelSync(model, deviceName, config?): CompiledModel
+      compileModelSync(model: Model, deviceName: string, config?: Record<string, OVAny>): CompiledModel
 
    A synchronous version of :ref:`Core.compileModel <compileModel>`.
    It creates a compiled model from a source model object.
@@ -188,7 +188,7 @@ Methods
 
    .. code-block:: ts
 
-      compileModelSync(modelPath, deviceName, config?): CompiledModel
+      compileModelSync(modelPath: string, deviceName: string, config?: Record<string, OVAny>): CompiledModel
 
    A synchronous version of :ref:`Core.compileModel <compileModel>`.
    It reads a model and creates a compiled model from the IR/ONNX/PDPD file.
@@ -240,9 +240,9 @@ Methods
 
    .. code-block:: ts
 
-      getProperty(propertyName): OVAny
+      getProperty(propertyName: string): OVAny
 
-   It gets the properties dedicated to device behavior.
+  It gets the properties dedicated to device behaviour.
 
    * **Parameters:**
 
@@ -259,9 +259,9 @@ Methods
 
    .. code-block:: ts
 
-      getProperty(deviceName, propertyName): OVAny
+      getProperty(deviceName: string, propertyName: string): OVAny
 
-   It gets the properties dedicated to device behavior.
+  It gets the properties dedicated to device behaviour.
 
    * **Parameters:**
 
@@ -285,12 +285,7 @@ Methods
 
    .. code-block:: ts
 
-      getVersions(deviceName): {
-          [deviceName: string]: {
-              buildNumber: string;
-              description: string;
-          };
-      }
+      getVersions(deviceName: string): { [deviceName: string]: Version }
 
    It returns information on the version of device plugins.
 
@@ -306,8 +301,6 @@ Methods
 
         { [deviceName: string]: Version }
 
-     Each value is a :doc:`Version <./Version>` describing a device plugin.
-
    * **Defined in:**
      `addon.ts:132 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L132>`__
 
@@ -319,7 +312,7 @@ Methods
 
    .. code-block:: ts
 
-      importModel(modelStream, device, config?): Promise<CompiledModel>
+      importModel(modelStream: Buffer, device: string, config?: Record<string, OVAny>): Promise<CompiledModel>
 
    It asynchronously imports a previously exported compiled model.
 
@@ -358,9 +351,26 @@ Methods
           config?: Record<string, OVAny>,
       ): Promise<CompiledModel>;
 
-   Imports compiled model bytes from a :doc:`Tensor <./Tensor>` of element type
-   ``u8`` and shape ``[byte_count]``. The ``device`` and optional ``config``
-   parameters have the same meaning as in the Buffer overload.
+   Asynchronously imports a previously exported compiled model from a Tensor.
+
+   * **Parameters:**
+
+     - modelTensor: :doc:`Tensor <./Tensor>`
+
+       The tensor containing the exported compiled model data. The tensor must
+       be of type ``u8`` with shape ``[byte_count]``.
+
+     - device: string
+
+       The name of a device, for which you import a compiled model. Note, if the
+       device name was not used to compile the original model, an exception is thrown.
+
+     - ``Optional``
+
+       config: Record<string, OVAny>
+
+       An object with the key-value pairs (property name, property value):
+       relevant only for this load operation.
 
    * **Returns:** Promise<\ :doc:`CompiledModel <./CompiledModel>`\>
 
@@ -371,7 +381,7 @@ Methods
 
    .. code-block:: ts
 
-      importModelSync(modelStream, device, config?): CompiledModel
+      importModelSync(modelStream: Buffer, device: string, config?: Record<string, OVAny>): CompiledModel
 
    A synchronous version of :ref:`Core.importModel <importModel>`.
    It imports a previously exported compiled model.
@@ -411,20 +421,10 @@ Methods
           config?: Record<string, OVAny>,
       ): CompiledModel;
 
-   Synchronously imports compiled model bytes from a ``u8`` tensor with shape
-   ``[byte_count]``.
+  A synchronous version of :ref:`Core.importModel <importModel>`. It imports a
+  previously exported compiled model from a Tensor.
 
    * **Returns:** :doc:`CompiledModel <./CompiledModel>`
-
-   .. code-block:: ts
-
-      const bytes = compiledModel.exportModelSync();
-      const storage = Uint8Array.from(bytes);
-      const tensor = new ov.Tensor(ov.element.u8, [storage.length], storage);
-      const importedModel = core.importModelSync(tensor, "CPU");
-
-   Use the same device that was used to compile the exported model.
-
 
 .. rubric:: queryModel
 
@@ -432,17 +432,16 @@ Methods
 
    .. code-block:: ts
 
-      queryModel(model, deviceName, properties?): { [key: string]: string }
+      queryModel(model: Model, deviceName: string, properties?: Record<string, OVAny>): { [key: string]: string }
 
-   Queries which operations in the model are supported by the device with
-   the specified properties. The result maps supported operation names to
-   device names; it is not an array or a whole-model boolean.
+  It queries the device if it supports specified model with the specified
+    properties.
 
    * **Parameters:**
 
      - model: :doc:`Model <Model>`
 
-       The :doc:`Model <Model>` object acquired from :ref:`Core.readModel <readModel>`
+        The passed model to query the property.
 
      - deviceName: string
 
@@ -450,8 +449,8 @@ Methods
 
      - ``Optional``
 
-       An object with the property name - property value pairs.
-       (property name, property value).
+        An object with the property name - property value pairs. An object with
+        the key-value pairs (property name, property value).
 
        .. code-block:: ts
 
@@ -472,9 +471,9 @@ Methods
 
    .. code-block:: ts
 
-      readModel(modelPath, weightsPath?): Promise<Model>
+      readModel(modelPath: string, weightsPath?: string): Promise<Model>
 
-   It reads models from the IR / ONNX / PDPD / TF and TFLite formats.
+    It reads models from the IR / ONNX / PDPD / TF and TFLite formats.
 
    * **Parameters:**
 
@@ -505,7 +504,7 @@ Methods
 
    .. code-block:: ts
 
-      readModel(model, weights): Promise<Model>
+      readModel(model: string, weights: Tensor): Promise<Model>
 
    It reads models from the IR / ONNX / PDPD / TF and TFLite formats.
 
@@ -528,7 +527,7 @@ Methods
 
    .. code-block:: ts
 
-      readModel(modelBuffer, weightsBuffer?): Promise<Model>
+      readModel(modelBuffer: Uint8Array, weightsBuffer?: Uint8Array): Promise<Model>
 
    It reads models from the IR / ONNX / PDPD / TF and TFLite formats.
 
@@ -558,15 +557,14 @@ Methods
 
    .. code-block:: ts
 
-      readModelSync(modelPath, weightsPath?): Model
+      readModelSync(modelPath: string, weightsPath?: string): Model
 
-   It reads models from the IR / ONNX / PDPD / TF and TFLite formats.
+    A synchronous version of :ref:`Core.readModel <readModel>`. It reads models
+    from the IR / ONNX / PDPD / TF and TFLite formats.
 
    * **Parameters:**
 
      - modelPath: string
-
-       The path to a model in the IR / ONNX / PDPD / TF or TFLite format.
 
      - ``Optional``
 
@@ -582,7 +580,7 @@ Methods
 
    .. code-block:: ts
 
-      readModelSync(model, weights): Model
+      readModelSync(model: string, weights: Tensor): Model
 
    A synchronous version of :ref:`Core.readModel <readModel>`.
    It reads models from the IR / ONNX / PDPD / TF and TFLite formats.
@@ -590,8 +588,6 @@ Methods
    * **Parameters:**
 
      - model: string
-
-       The model contents, not a file path.
 
      - weights: Tensor
 
@@ -603,7 +599,10 @@ Methods
 
    .. code-block:: ts
 
-      readModelSync(modelBuffer, weightsBuffer?): Model
+      readModelSync(modelBuffer: Uint8Array, weightsBuffer?: Uint8Array): Model
+
+    A synchronous version of :ref:`Core.readModel <readModel>`. It reads models
+    from the IR / ONNX / PDPD / TF and TFLite formats.
 
    * **Parameters:**
 
@@ -650,20 +649,16 @@ Methods
 
    .. code-block:: ts
 
-      setProperty(deviceName, properties: Record<string, OVAny>): void
+      setProperty(deviceName: string, properties: Record<string, OVAny>): void
 
    It sets the properties for a device.
 
    * **Parameters:**
 
      - deviceName: string
-     -
+     - properties: Record<string, :doc:`OVAny <../types/OVAny>`>
 
-       .. code-block:: ts
-
-          properties: Record<string, OVAny>,
-
-       - Record<string, \ :doc:`OVAny <../types/OVAny>`\>
+       An object with the property name - property value pairs.
 
    * **Returns:** void
 

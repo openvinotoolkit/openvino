@@ -4,17 +4,18 @@ Interface CompiledModel
 .. code-block:: ts
 
    interface CompiledModel {
+       new (): CompiledModel;
        inputs: Output[];
        outputs: Output[];
-       getProperty(propertyName): OVAny;
+       getProperty(propertyName: string): OVAny;
        createInferRequest(): InferRequest;
        exportModelSync(): Buffer;
        input(): Output;
-       input(index): Output;
-       input(name): Output;
+       input(index: number): Output;
+       input(name: string): Output;
        output(): Output;
-       output(index): Output;
-       output(name): Output;
+       output(index: number): Output;
+       output(name: string): Output;
        setProperty(properties: Record<string, OVAny>): void;
    }
 
@@ -23,6 +24,17 @@ multiple optimization transformations, then mapping to compute kernels.
 
 * **Defined in:**
   `addon.ts:383 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L383>`__
+
+Constructors
+#####################
+
+.. code-block:: ts
+
+    new (): CompiledModel;
+
+It constructs a default ``CompiledModel`` object. Use
+:ref:`Core.compileModel <compileModel>` or :ref:`Core.importModel <importModel>`
+to get a model compiled for a specific device.
 
 
 Properties
@@ -68,7 +80,7 @@ Methods
 
    .. code-block:: ts
 
-      getProperty(propertyName): OVAny
+      getProperty(propertyName: string): OVAny
 
    It gets the property for the current compiled model.
 
@@ -111,10 +123,10 @@ Methods
 
       exportModelSync(): Buffer
 
-   Exports compiled model bytes. Import them using ``core.importModel()`` or
-   ``core.importModelSync()`` on the device used for compilation.
+   The exported model can be imported via
+   :ref:`Core.importModelSync <importModel>`.
 
-   * **Returns:** Buffer
+   * **Returns:** The binary data that contains the compiled model.
 
    -  **Defined in:**
       `addon.ts:410 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L410>`__
@@ -141,7 +153,7 @@ Methods
 
    .. code-block:: ts
 
-      input(index): Output
+      input(index: number): Output
 
    It gets input of a compiled model identified by an index.
 
@@ -161,9 +173,9 @@ Methods
 
    .. code-block:: ts
 
-      input(name): Output
+      input(name: string): Output
 
-   It gets input of a compiled model identified by an index.
+   It gets input of a compiled model identified by a tensorName.
 
    * **Parameters:**
 
@@ -199,7 +211,7 @@ Methods
 
    .. code-block:: ts
 
-      output(index): Output
+      output(index: number): Output
 
    It gets output of a compiled model identified by an index.
 
@@ -223,7 +235,7 @@ Methods
 
    .. code-block:: ts
 
-      output(name): Output
+      output(name: string): Output
 
    It gets output of a compiled model identified by a tensorName.
 
@@ -254,8 +266,8 @@ Methods
 
       setProperty(properties: Record<string, OVAny>): void
 
-   It sets properties for the current compiled model. Properties can be retrieved via
-   :ref:`CompiledModel.getProperty <getProperty>`
+   It sets properties for the current compiled model. Properties can be
+   retrieved via :ref:`CompiledModel.getProperty <getProperty>`.
 
    * **Parameters:**
 

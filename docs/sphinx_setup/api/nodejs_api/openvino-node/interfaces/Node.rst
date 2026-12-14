@@ -1,15 +1,21 @@
 Interface Node
 ==============
 
-A model operation returned by :doc:`Model.getOps <./Model>`.
-Obtain nodes from a model rather than constructing an empty node.
-
 .. code-block:: ts
 
    interface Node {
        new (): Node;
        getName(): string;
    }
+
+Constructors
+#####################
+
+.. code-block:: ts
+
+   new (): Node;
+
+It constructs a default ``Node`` object.
 
 Methods
 #####################
@@ -20,13 +26,9 @@ Methods
 
    getName(): string;
 
-Returns the unique name of the operation.
+It gets the unique name of the node.
 
-.. code-block:: ts
-
-   for (const node of model.getOps()) {
-     console.log(node.getName());
-   }
+* **Returns:** A string with the name of the node.
 
 * **TypeScript source:**
   `addon.ts:366 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L366>`__
