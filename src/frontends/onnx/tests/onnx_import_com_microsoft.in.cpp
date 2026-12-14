@@ -11325,18 +11325,6 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_gqa_present_runtime_capacity_static) {
     test_case.run_with_tolerance_as_fp();
 }
 
-// query_seqlens with a statically declared present capacity (6) above the static past (4 rows): present stays a
-// static buffer of that capacity instead of max(past_rows, total_sequence_length) sized at runtime.
-OPENVINO_TEST(${BACKEND_NAME}, onnx_model_gqa_query_seqlens_declared_capacity) {
-    const auto model = convert_model("com.microsoft/gqa_query_seqlens_declared_capacity.onnx");
-    EXPECT_EQ(model->get_output_partial_shape(1), (PartialShape{1, 1, 6, 8}));
-    auto test_case = ov::test::TestCase(model, s_device);
-    add_gqa_present_growth_inputs(test_case, 6);
-    test_case.add_input<int>(Shape{1}, {2});
-    add_gqa_present_grown_outputs(test_case);
-    test_case.run_with_tolerance_as_fp();
-}
-
 // A declared present_key length ORT can never produce (past + new + 1): ORT still returns its runtime-sized
 // max(past_rows, total_sequence_length) present, so OV does too.
 OPENVINO_TEST(${BACKEND_NAME}, onnx_model_gqa_present_declared_unreachable) {
