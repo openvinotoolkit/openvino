@@ -263,6 +263,14 @@ Set these before running your script. The plugin's `register()` fills in
 also sizes the KV cache to 4 GiB unless `VLLM_CPU_KVCACHE_SPACE` or
 `kv_cache_memory_bytes` is set; other vLLM runs keep vLLM's defaults.
 
+The plugin sets `OMP_WAIT_POLICY=PASSIVE` only for the worker processes vLLM
+spawns. With `VLLM_ENABLE_V1_MULTIPROCESSING=0` the engine runs in the calling
+process, whose libgomp has read its environment by the time vLLM loads the
+plugin, so set `OMP_WAIT_POLICY=PASSIVE` yourself before the first `torch` or
+`openvino` import (the plugin warns when it is missing). Running in-process
+saves the `EngineCore` and worker processes' own copies of torch and vLLM,
+about 1.3 GiB on Llama-3.2-1B.
+
 ### OV plugin — fast paths
 
 | Variable | Default | Effect |
@@ -271,6 +279,7 @@ also sizes the KV cache to 4 GiB unless `VLLM_CPU_KVCACHE_SPACE` or
 | `OV_LM_HEAD` | `0` on CPU, `1` on GPU | When `1`, compile `lm_head` on OV, on the same device as the main graph, instead of leaving it on torch/oneDNN. If the checkpoint stores `lm_head` (or the embedding it is tied to) as NNCF per-row int8 and is loaded with `load_format="nncf_hooks"`, it is compiled int8-compressed rather than from the dense copy. On CPU it is off by default: `lm_head` runs outside the compiled graph (vLLM calls `compute_logits()` separately), and the OV path adds a second compiled model whose InferRequest is invoked between main-graph infers; that interleaving roughly doubles the **main graph's** per-step time on CPU — a larger loss than the `OMP_NUM_THREADS` mistuning it avoids. Not caused by the lm_head kernel, and not fixable by capping the second model's threads, disabling its pinning, or sharing one `ov.Core`. On GPU it is on by default, since the alternative is a CPU GEMM between two GPU steps. Set `0` to keep it on torch/oneDNN. |
 | `OV_INT8_EMBEDDING` | `0` on CPU, `1` on GPU | When `1` and the checkpoint stores the input embedding as NNCF per-row int8 (loaded with `load_format="nncf_hooks"`), look it up from that u8 table: gather the u8 rows, scales and zero points, then dequantize just those rows with the loader's arithmetic, so the output is bit-identical to the dense lookup. OV keeps the table as a u8 constant, half the size of the dense f16 one (-0.25 GiB of GPU memory on Llama-3.2-1B). Used only while the table still decompresses to the live weight; after a weight update the dense lookup comes back. Not measured on CPU, hence off there. |
 | `OV_INT4_EMBEDDING` | `1` | When the checkpoint stores an input embedding as NNCF grouped int4 (loaded with `load_format="nncf_hooks"`), keep it packed and look it up from that table instead of loading the dense weight (a quarter of the dense f16 size). A `lm_head` tied to it then always runs on OV, compiled int4, even with `OV_LM_HEAD=0`, and weight updates through `finish_weight_update` are refused, since the dense table never exists. Needs tensor parallel size 1. Set `0` to load the embedding dense. |
+| `OV_DYNAMO_FULL_GUARDS` | `0` | When `0`, the plugin compiles the model's forward with a dynamo `guard_filter_fn` that drops every guard rooted at `self` (weights, submodules, config attributes) and keeps the guards on the forward's inputs and on globals. The weights are baked into the OV model as constants, so those guards can't change which graph runs, but dynamo re-checks them before every step: dropping them cut dynamo's per-step overhead from 2.0 to 0.4 ms on Gemma-4-E2B (14849 -> 1515 guards) and ~0.25 ms on Llama-3.2-1B (4007 -> 250). A change of input rank or dtype still recompiles. Set `1` to keep the full guard set. |
 | `OV_FAST_INFER` | `1` (set by plugin) | Bypass the `_data_dispatch` dict walk in `req.infer()`; use `set_tensor(port, ...)` directly and cache the `ov.Tensor` wrappers and output views per `id(InferRequest)`. Falls back to the slow path on any error. Set `0` to disable. |
 | `OV_INFERENCE_NUM_THREADS` | (auto) | Thread count for OV inference. Overrides OV's automatic detection. |
 | `OV_INFERENCE_PRECISION_HINT` | (derived) | `INFERENCE_PRECISION_HINT` for the main model compile. Derived from the model dtype when unset (see Precision). Escape hatch only. |
