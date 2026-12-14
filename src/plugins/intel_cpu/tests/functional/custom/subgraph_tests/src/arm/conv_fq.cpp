@@ -60,6 +60,7 @@ struct QuantizationParams {
     element::Type expectedPrecision;                  // convolution expected precision
     bool perChannelWeightsScale;                      // use per-channel scale on weights
     double absoluteThreshold = 1e-2f;
+    bool disableSnippets = false;
 };
 
 typedef std::tuple<InputShape,          // input shape
@@ -681,12 +682,17 @@ INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQ_SdotUnsignedOc1,
 const element::Type expectedFallbackPrecision = ov::with_cpu_neon_fp16() ? element::f16 : element::f32;
 
 class ConvAndFQSdotOc1Lpt : public ConvAndFQ {
-protected:
-    virtual bool useWeightFakeQuantize() const {
-        return false;
+public:
+    static std::string getTestCaseName(const testing::TestParamInfo<ConvAndFQTestParams>& obj) {
+        auto name = ConvAndFQ::getTestCaseName(obj);
+        if (std::get<QuantizationParams>(obj.param).disableSnippets) {
+            name += "_SnippetsDisabled";
+        }
+        return name;
     }
 
-    virtual bool disableSnippets() const {
+protected:
+    virtual bool useWeightFakeQuantize() const {
         return false;
     }
 
@@ -716,13 +722,13 @@ protected:
         }
         const auto bias = std::get<3>(GetParam()) ? sdotScalar(-0.25F) : nullptr;
         buildModel(weights, scales, bias, false, CoordinateDiff{0, 1}, CoordinateDiff{2, 1});
-        const auto expectedPrecision = std::get<QuantizationParams>(GetParam()).expectedPrecision;
-        if (expectedPrecision == element::i8) {
+        const auto& quantizationParams = std::get<QuantizationParams>(GetParam());
+        if (quantizationParams.expectedPrecision == element::i8) {
             selectedType = "jit_i8";
-        } else if (expectedPrecision == element::u8) {
+        } else if (quantizationParams.expectedPrecision == element::u8) {
             selectedType = "jit_I8";
         }
-        if (disableSnippets()) {
+        if (quantizationParams.disableSnippets) {
             configuration.emplace(ov::intel_cpu::snippets_mode(ov::intel_cpu::SnippetsMode::DISABLE));
         }
     }
@@ -743,13 +749,6 @@ protected:
     }
 };
 
-class ConvAndFQSdotOc1LptNoSnippets : public ConvAndFQSdotOc1Lpt {
-protected:
-    bool disableSnippets() const override {
-        return true;
-    }
-};
-
 class ConvAndFQSdotOc1LptWeightFQ : public ConvAndFQSdotOc1Lpt {
 protected:
     bool useWeightFakeQuantize() const override {
@@ -764,13 +763,6 @@ TEST_P(ConvAndFQSdotOc1Lpt, CompareWithRefs) {
     run();
 }
 
-TEST_P(ConvAndFQSdotOc1LptNoSnippets, CompareWithRefs) {
-    if (!ov::with_cpu_arm_dotprod()) {
-        GTEST_SKIP() << "Arm DotProd is required";
-    }
-    run();
-}
-
 TEST_P(ConvAndFQSdotOc1LptWeightFQ, CompareWithRefs) {
     if (!ov::with_cpu_arm_dotprod()) {
         GTEST_SKIP() << "Arm DotProd is required";
@@ -778,26 +770,30 @@ TEST_P(ConvAndFQSdotOc1LptWeightFQ, CompareWithRefs) {
     run();
 }
 
-std::vector<QuantizationParams> makeSdotOc1LptParams() {
-    constexpr size_t channels = 4;
-    const std::vector<std::vector<float>> outIntervals{{-12.8F}, {12.7F}, {-12.8F}, {12.7F}};
-    const std::vector<float> perChLow{-0.32F, -0.37F, -0.42F, -0.47F};
-    const std::vector<float> perChHigh{2.23F, 2.18F, 2.13F, 2.08F};
-    return {
-        {{{-1.28F}, {1.27F}, {-1.28F}, {1.27F}}, outIntervals, {}, element::i8, false, 0.2},
-        {{{0.F}, {2.55F}, {0.F}, {2.55F}}, outIntervals, {}, element::u8, false, 0.2},
-        {{{-0.32F}, {2.23F}, {-0.32F}, {2.23F}}, outIntervals, {}, element::u8, false, 0.2},
-        {{perChLow, perChHigh, perChLow, perChHigh}, outIntervals, {1, channels, 1, 1}, element::f32, false, 0.2},
-    };
-}
-
-const InputShape sdotOc1LptInputShape{{}, {{1, 4, 32, 65}}};
 const QuantizationParams sdotOc1LptUniformZpParams{{{-0.32F}, {2.23F}, {-0.32F}, {2.23F}},
                                                    {{-12.8F}, {12.7F}, {-12.8F}, {12.7F}},
                                                    {},
                                                    element::u8,
                                                    false,
                                                    0.2};
+
+std::vector<QuantizationParams> makeSdotOc1LptParams() {
+    constexpr size_t channels = 4;
+    const auto& outIntervals = sdotOc1LptUniformZpParams.outputIntervals;
+    const std::vector<float> perChLow{-0.32F, -0.37F, -0.42F, -0.47F};
+    const std::vector<float> perChHigh{2.23F, 2.18F, 2.13F, 2.08F};
+    auto noSnippetsParams = sdotOc1LptUniformZpParams;
+    noSnippetsParams.disableSnippets = true;
+    return {
+        {{{-1.28F}, {1.27F}, {-1.28F}, {1.27F}}, outIntervals, {}, element::i8, false, 0.2},
+        {{{0.F}, {2.55F}, {0.F}, {2.55F}}, outIntervals, {}, element::u8, false, 0.2},
+        sdotOc1LptUniformZpParams,
+        noSnippetsParams,
+        {{perChLow, perChHigh, perChLow, perChHigh}, outIntervals, {1, channels, 1, 1}, element::f32, false, 0.2},
+    };
+}
+
+const InputShape sdotOc1LptInputShape{{}, {{1, 4, 32, 65}}};
 
 INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQ_SdotOc1Lpt,
                          ConvAndFQSdotOc1Lpt,
@@ -809,17 +805,6 @@ INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQ_SdotOc1Lpt,
                                             ::testing::Values(ConvType::Regular),
                                             ::testing::Values(utils::DEVICE_CPU)),
                          ConvAndFQSdotOc1Lpt::getTestCaseName);
-
-INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQ_SdotOc1LptNoSnippets,
-                         ConvAndFQSdotOc1LptNoSnippets,
-                         ::testing::Combine(::testing::Values(sdotOc1LptInputShape),
-                                            ::testing::Values(element::f32),
-                                            ::testing::Values(sdotOc1LptUniformZpParams),
-                                            ::testing::Values(true),
-                                            ::testing::Values(false),
-                                            ::testing::Values(ConvType::Regular),
-                                            ::testing::Values(utils::DEVICE_CPU)),
-                         ConvAndFQSdotOc1LptNoSnippets::getTestCaseName);
 
 INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQ_SdotOc1LptWeightFQ,
                          ConvAndFQSdotOc1LptWeightFQ,

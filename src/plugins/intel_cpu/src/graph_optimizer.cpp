@@ -30,6 +30,7 @@
 #endif
 #if defined(OPENVINO_ARCH_ARM64)
 #    include "nodes/executors/aarch64/int8_convolution_executor.hpp"
+#    include "nodes/executors/convolution_config.hpp"
 #endif
 
 #include "cpu_types.h"
