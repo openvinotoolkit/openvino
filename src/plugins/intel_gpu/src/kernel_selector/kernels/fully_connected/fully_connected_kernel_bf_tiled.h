@@ -110,6 +110,8 @@ bool is_weight_dyn_quantizable(const fully_connected_params& params);
 bool is_per_token_dynamic_quantize(const fully_connected_params& params);
 size_t get_dynamic_quantize_group_size(const fully_connected_params& params);
 bool should_dynamic_quantize(const fully_connected_params& params);
+bool uses_decompression_scale_post_op(const fully_connected_params& params);
+bool should_limit_compressed_tile_b(const fully_connected_params& params);
 bool is_weight_vertical(const fully_connected_params& params, size_t output_f);
 bool is_weight_horizontal(const fully_connected_params& params, size_t output_f);
 bool is_weight_small_kn(const fully_connected_params& params, size_t output_f);
