@@ -1,0 +1,10 @@
+# Copyright (C) 2018-2026 Intel Corporation
+# Copyright (C) 2026 FUJITSU LIMITED
+# SPDX-License-Identifier: Apache-2.0
+#
+
+set(GPU_CUDNN_SOURCES
+    ${CMAKE_CURRENT_LIST_DIR}/cudnn_common.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/cudnn_sdpa_graph.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/cudnn_sdpa_graph.hpp
+)

@@ -21,7 +21,7 @@ include(${CMAKE_CURRENT_LIST_DIR}/sources.cmake)
 find_host_package(Python3 REQUIRED COMPONENTS Interpreter)
 
 # Backend implementations under impls/; add new backend directory names here.
-set(AVAILABLE_IMPL_TYPES common cpu ocl ocl_v2 onednn cm sycl)
+set(AVAILABLE_IMPL_TYPES common cpu ocl ocl_v2 onednn cm sycl cudnn)
 
 if(SUGGEST_OVERRIDE_SUPPORTED)
     set(COMMON_COMPILE_OPTIONS $<$<CONFIG:Release>:$<IF:$<CXX_COMPILER_ID:MSVC>,/Os,-Os -Wno-suggest-override>>)
@@ -129,6 +129,9 @@ foreach(IMPL_TYPE IN LISTS AVAILABLE_IMPL_TYPES)
     if(IMPL_TYPE STREQUAL "cm" AND NOT ENABLE_CM_FOR_GPU)
         continue()
     endif()
+    if(IMPL_TYPE STREQUAL "cudnn" AND NOT OV_GPU_WITH_CUDNN)
+        continue()
+    endif()
     add_subdirectory(impls/${IMPL_TYPE} impls/${IMPL_TYPE}${OV_GPU_SUFFIX})
     set(BACKEND_TARGET openvino_intel_gpu_${IMPL_TYPE}_backend${OV_GPU_SUFFIX})
     if (TARGET ${BACKEND_TARGET})
@@ -155,6 +158,12 @@ ov_add_target(
 )
 
 ov_build_target_faster(${TARGET_NAME} PCH)
+
+if(OV_GPU_WITH_CUDNN)
+    # Consumed by the registry headers the graph sources include; the GPU unit tests get the same
+    # switch from their own target so they can skip the cuDNN cases when the backend is not built.
+    target_compile_definitions(${TARGET_NAME} PRIVATE OV_GPU_WITH_CUDNN=1)
+endif()
 
 # Backends are kept out of the graph archive, so that no single archive grows past MSVC's
 # 4 GB limit when debug information is embedded into objects. Graph and backends reference
