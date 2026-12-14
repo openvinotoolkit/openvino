@@ -83,10 +83,6 @@ struct LLMLongRopeModeTestAccess {
         return compiled.m_generate_compiled_variants;
     }
 
-    static const auto& generate_sizes(const ov::npuw::LLMCompiledModel& compiled) {
-        return compiled.m_kvcache_sizes;
-    }
-
     // Drives the transition directly, which is the only way to reach the rejection
     // paths - a real request always hands over its own, well-formed port map.
     static void sync_mode(Request& req,
@@ -391,32 +387,6 @@ TEST(LLMLongRopeMode, ModelsReachTheLongRopePath) {
     EXPECT_FALSE(LLMLongRopeModeTestAccess::tables(crossing.request()).inv_freq.empty());
 }
 
-void expect_stage_has_rope_inputs(const std::shared_ptr<ov::npuw::ICompiledModel_v0>& compiled) {
-    ASSERT_NE(compiled, nullptr);
-    const auto model = compiled->get_runtime_model();
-    ASSERT_NE(model, nullptr);
-    for (const auto& name : {"npuw_rope_cos_0", "npuw_rope_sin_0"}) {
-        const auto port = model->input(name);
-        EXPECT_EQ(port.get_element_type(), ov::element::f16);
-        EXPECT_EQ(port.get_shape().size(), 3u);
-        EXPECT_EQ(port.get_shape()[0], 1u);
-    }
-    for (const auto& node : model->get_ops()) {
-        EXPECT_FALSE(ov::is_type<ov::op::v0::Sin>(node));
-        EXPECT_FALSE(ov::is_type<ov::op::v0::Cos>(node));
-        if (ov::is_type<ov::op::v8::Gather>(node)) {
-            const auto data = node->input_value(0);
-            EXPECT_FALSE(ov::is_type<ov::op::v0::Constant>(data.get_node()) && data.get_element_type().is_real())
-                << node->get_friendly_name();
-        }
-        if (auto constant = ov::as_type_ptr<ov::op::v0::Constant>(node)) {
-            const auto& shape = constant->get_shape();
-            EXPECT_FALSE(constant->get_element_type() == ov::element::f16 && shape.size() == 3 && shape[0] == 1 &&
-                         shape.back() == 16 && shape[1] > 1);
-        }
-    }
-}
-
 TEST(LLMLongRopeMode, CompiledStagesHaveRowInputsAndNoRotaryTables) {
     auto plugin = std::make_shared<NullPlugin>();
     ov::AnyMap props{{"NPUW_LLM", "YES"},
@@ -428,48 +398,35 @@ TEST(LLMLongRopeMode, CompiledStagesHaveRowInputsAndNoRotaryTables) {
                                         plugin,
                                         props,
                                         make_fake_factory());
-    expect_stage_has_rope_inputs(LLMLongRopeModeTestAccess::prefill_compiled(pipeline));
+    auto check = [](const std::shared_ptr<ov::npuw::ICompiledModel_v0>& compiled) {
+        const auto model = compiled->get_runtime_model();
+        ASSERT_NE(model, nullptr);
+        for (const auto& name : {"npuw_rope_cos_0", "npuw_rope_sin_0"}) {
+            const auto port = model->input(name);
+            EXPECT_EQ(port.get_element_type(), ov::element::f16);
+            EXPECT_EQ(port.get_shape().size(), 3u);
+            EXPECT_EQ(port.get_shape()[0], 1u);
+        }
+        for (const auto& node : model->get_ops()) {
+            EXPECT_FALSE(ov::is_type<ov::op::v0::Sin>(node));
+            EXPECT_FALSE(ov::is_type<ov::op::v0::Cos>(node));
+            if (ov::is_type<ov::op::v8::Gather>(node)) {
+                const auto data = node->input_value(0);
+                EXPECT_FALSE(ov::is_type<ov::op::v0::Constant>(data.get_node()) && data.get_element_type().is_real())
+                    << node->get_friendly_name();
+            }
+            if (auto constant = ov::as_type_ptr<ov::op::v0::Constant>(node)) {
+                const auto& shape = constant->get_shape();
+                EXPECT_FALSE(constant->get_element_type() == ov::element::f16 && shape.size() == 3 && shape[0] == 1 &&
+                             shape.back() == 16 && shape[1] > 1);
+            }
+        }
+    };
+    check(LLMLongRopeModeTestAccess::prefill_compiled(pipeline));
     for (const auto& model : LLMLongRopeModeTestAccess::generate_compiled(pipeline)) {
-        expect_stage_has_rope_inputs(model);
+        check(model);
     }
 }
-
-class LLMBestPerfRopeCacheTest : public testing::TestWithParam<uint32_t> {};
-
-TEST_P(LLMBestPerfRopeCacheTest, CachesShortContextInEveryStage) {
-    auto plugin = std::make_shared<NullPlugin>();
-    ov::AnyMap props{{"NPUW_LLM", "YES"},
-                     {"NPUW_DEVICES", "CPU"},
-                     {"NPUW_LLM_MAX_PROMPT_LEN", std::to_string(GetParam())},
-                     {"NPUW_LLM_MIN_RESPONSE_LEN", "64"},
-                     {"NPUW_LLM_PREFILL_HINT", "STATIC"},
-                     {"NPUW_LLM_GENERATE_HINT", "BEST_PERF"},
-                     {"NPUW_LLM_GENERATE_PYRAMID", "YES"},
-                     {"NPUW_LLM_CACHE_ROPE", "YES"}};
-    auto config = ov::test::npuw::make_test_model_config();
-    config.use_inputs_embeds = true;
-    ov::npuw::LLMCompiledModel pipeline(ov::test::npuw::build_llm_test_model(config),
-                                        plugin,
-                                        props,
-                                        make_fake_factory());
-    EXPECT_FALSE(LLMLongRopeModeTestAccess::has_long(pipeline));
-    const auto& sizes = LLMLongRopeModeTestAccess::generate_sizes(pipeline);
-    ASSERT_EQ(sizes.size(), GetParam() == 128 ? 1u : 2u);
-    ASSERT_EQ(LLMLongRopeModeTestAccess::generate_compiled(pipeline).size(), sizes.size());
-    expect_stage_has_rope_inputs(LLMLongRopeModeTestAccess::prefill_compiled(pipeline));
-    for (size_t i = 0; i < sizes.size(); ++i) {
-        SCOPED_TRACE(sizes[i]);
-        ASSERT_LT(sizes[i], 2048u);
-        expect_stage_has_rope_inputs(LLMLongRopeModeTestAccess::generate_compiled(pipeline)[i]);
-    }
-}
-
-INSTANTIATE_TEST_SUITE_P(RopeCache,
-                         LLMBestPerfRopeCacheTest,
-                         testing::Values(128u, 1152u),
-                         [](const testing::TestParamInfo<uint32_t>& info) {
-                             return "MaxPrompt" + std::to_string(info.param);
-                         });
 
 TEST(LLMLongRopeMode, GenerateRowsUseLongFactorsAfterCrossing) {
     LongRopePipeline pipeline(kCrossingLimit);

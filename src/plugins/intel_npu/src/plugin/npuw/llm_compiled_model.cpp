@@ -1404,17 +1404,27 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
     }
 
     if (m_cfg.get<::intel_npu::NPUW_LLM_CACHE_ROPE>()) {
-        // The RoPE rows are small host-fed inputs, so the pass runs on all variants, also with BEST_PERF.
-        LOG_DEBUG("Enable RoPE Cache for prefill");
-        ov::npuw::patterns::pre_compute::RopeCache rope_prefill_cacher;
-        rope_prefill_cacher.run_on_model(prefill_model);
-        m_rope.absorb(rope_prefill_cacher.blocks());
+        LOG_DEBUG("Caching preROPE ");
+        const uint32_t CACHE_ROPE_START = 2048;
+        const bool is_best = (generate_hint == ::intel_npu::npuw::llm::GenerateHint::BEST_PERF);
+        const bool force_rope_cache = m_longrope_context_limit > 0u;
 
+        if (!is_best || (max_prompt_len >= CACHE_ROPE_START || force_rope_cache)) {
+            LOG_DEBUG("Enable RoPE Cache for prefill");
+            ov::npuw::patterns::pre_compute::RopeCache rope_prefill_cacher;
+            rope_prefill_cacher.run_on_model(prefill_model);
+            m_rope.absorb(rope_prefill_cacher.blocks());
+        }
+
+        // Apply RoPE Cache to all generate variant models
         for (size_t i = 0; i < generate_model_variants.size(); ++i) {
-            LOG_DEBUG("Enable RoPE Cache for generate variant with size: " << m_kvcache_sizes[i]);
-            ov::npuw::patterns::pre_compute::RopeCache rope_cacher;
-            rope_cacher.run_on_model(generate_model_variants[i]);
-            m_rope.absorb(rope_cacher.blocks());
+            const uint32_t kv_size = m_kvcache_sizes[i];
+            if (!is_best || (kv_size >= CACHE_ROPE_START || force_rope_cache)) {
+                LOG_DEBUG("Enable RoPE Cache for generate variant with size: " << kv_size);
+                ov::npuw::patterns::pre_compute::RopeCache rope_cacher;
+                rope_cacher.run_on_model(generate_model_variants[i]);
+                m_rope.absorb(rope_cacher.blocks());
+            }
         }
 
         m_rope.resolve_long();
