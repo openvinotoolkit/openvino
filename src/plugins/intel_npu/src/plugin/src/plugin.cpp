@@ -40,8 +40,8 @@ constexpr std::string_view NPUW_MODEL_IMPORTED_MESSAGE = "Finished importing the
 constexpr std::string_view FAILED_IMPORT_MODEL_PREFACE = "Could not import the model:";
 constexpr std::string_view IMPORT_MODEL_UNEXPECTED_FAILURE_MESSAGE = "Unexpected exception while importing the model";
 
-std::shared_ptr<ov::Model> prepare_weights(std::shared_ptr<ov::Model> model) {
-    ov::pass::ConvertGGUFFileWeights().run_on_model(model);
+std::shared_ptr<ov::Model> prepare_weights(std::shared_ptr<ov::Model> model, bool mark_decoded_constants = false) {
+    ov::pass::ConvertGGUFFileWeights(mark_decoded_constants).run_on_model(model);
     return model;
 }
 
@@ -282,7 +282,9 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
     ov::AnyMap localProperties = properties;
     if (localProperties.count(useNpuwKey)) {
         if (localProperties.at(useNpuwKey).as<bool>() == true) {
-            return ov::npuw::ICompiledModel::create(prepare_weights(model->clone()), shared_from_this(), localProperties);
+            return ov::npuw::ICompiledModel::create(prepare_weights(model->clone(), true),
+                                                    shared_from_this(),
+                                                    localProperties);
         } else {
             // NPUW is disabled, remove the key from the properties
             localProperties.erase(useNpuwKey);
@@ -293,7 +295,9 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
                      "automatically.");
         auto npuwProperties = localProperties;
         npuwProperties[useNpuwKey] = true;
-        return ov::npuw::ICompiledModel::create(prepare_weights(model->clone()), shared_from_this(), npuwProperties);
+        return ov::npuw::ICompiledModel::create(prepare_weights(model->clone(), true),
+                            shared_from_this(),
+                            npuwProperties);
     }
 
     // DEVICE_ID can be passed both as an index and as a platform name.

@@ -17,6 +17,14 @@
 
 namespace ov::frontend::gguf {
 
+class DecodedGGUFConstant : public RuntimeAttribute {
+public:
+    OPENVINO_RTTI("DecodedGGUFConstant", "0", RuntimeAttribute);
+    bool is_copyable() const override {
+        return false;
+    }
+};
+
 // The tensors extracted from one GGUF weight. Scales and zero point are empty for formats that do not use them.
 struct WeightTensors {
     Tensor weight;
@@ -126,7 +134,12 @@ namespace ov::pass {
 class OPENVINO_API ConvertGGUFFileWeights : public ModelPass {
 public:
     OPENVINO_MODEL_PASS_RTTI("ConvertGGUFFileWeights");
+    explicit ConvertGGUFFileWeights(bool mark_decoded_constants = false)
+        : m_mark_decoded_constants(mark_decoded_constants) {}
     bool run_on_model(const std::shared_ptr<Model>& model) override;
+
+private:
+    bool m_mark_decoded_constants;
 };
 
 }  // namespace ov::pass

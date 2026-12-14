@@ -140,7 +140,7 @@ TEST(GGUFDequant, FileWeightMaterializesSharedWeightOnClone) {
     auto model = std::make_shared<ov::Model>(ov::ResultVector{first, second}, ov::ParameterVector{});
     auto clone = model->clone();
 
-    ov::pass::ConvertGGUFFileWeights pass;
+    ov::pass::ConvertGGUFFileWeights pass(true);
     ASSERT_TRUE(pass.run_on_model(clone));
     EXPECT_FALSE(pass.run_on_model(clone));
     EXPECT_EQ(model->get_results()[0]->get_input_node_shared_ptr(0), weight);
@@ -152,11 +152,14 @@ TEST(GGUFDequant, FileWeightMaterializesSharedWeightOnClone) {
     ov::traverse_nodes(ov::NodeVector{converted}, [&](const std::shared_ptr<ov::Node>& created) {
         internal_nodes += created != converted;
         const auto& rt_info = created->get_rt_info();
+        EXPECT_EQ(rt_info.count(DecodedGGUFConstant::get_type_info_static()) != 0,
+              ov::is_type<ov::op::v0::Constant>(created));
         const auto tag = rt_info.find("test_provenance");
         ASSERT_NE(tag, rt_info.end()) << created->get_type_name();
         EXPECT_EQ(tag->second.as<std::string>(), "file_weight");
     });
     EXPECT_GT(internal_nodes, 0);
+    EXPECT_EQ(bytes->get_rt_info().count(DecodedGGUFConstant::get_type_info_static()), 0);
     EXPECT_EQ(bytes->get_rt_info().count("test_provenance"), 0);
     EXPECT_EQ(eval_as_f32(converted), std::vector<float>(32, 1.5f));
 }

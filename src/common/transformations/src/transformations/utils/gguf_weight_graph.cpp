@@ -1144,6 +1144,10 @@ bool ov::pass::ConvertGGUFFileWeights::run_on_model(const std::shared_ptr<Model>
             const auto replacement = weight->materialize();
             NodeVector replacement_nodes;
             traverse_nodes(NodeVector{replacement}, [&](const std::shared_ptr<Node>& created) {
+                if (m_mark_decoded_constants && is_type<op::v0::Constant>(created)) {
+                    using Marker = frontend::gguf::DecodedGGUFConstant;
+                    created->get_rt_info()[Marker::get_type_info_static()] = Marker{};
+                }
                 replacement_nodes.push_back(created);
             });
             copy_runtime_info(weight, replacement_nodes);
