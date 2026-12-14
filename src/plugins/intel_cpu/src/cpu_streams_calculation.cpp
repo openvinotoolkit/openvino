@@ -1469,22 +1469,18 @@ static void force_single_thread_per_stream(std::vector<std::vector<int>>& stream
     streams_info_table = std::move(result);
 }
 
-// Rejects explicit ov::hint::enable_cpu_pinning(true) under caller-thread sync and defaults pinning to false.
-// Returns true if pinning was resolved here, false if the caller must resolve it as usual.
-static bool resolve_caller_thread_sync_pinning(Config& config, const bool run_sync_in_caller_thread) {
-    OPENVINO_ASSERT(!run_sync_in_caller_thread || !config.changedCpuPinning || !config.enableCpuPinning,
+// Rejects explicit ov::hint::enable_cpu_pinning(true) under caller-thread sync and forces pinning off, so no
+// later planner step (e.g. check_cpu_pinning() with enable_cpu_reservation) can re-enable it.
+static void resolve_caller_thread_sync_pinning(Config& config) {
+    OPENVINO_ASSERT(!config.changedCpuPinning || !config.enableCpuPinning,
                     "ov::intel_cpu::multi_app_thread_sync_execution(true) cannot be used together with "
                     "ov::hint::enable_cpu_pinning(true). Running inference on the calling application thread "
                     "while CPU pinning is enabled silently changes that thread's CPU affinity. Remove "
                     "ov::hint::enable_cpu_pinning(true) or set it to false.");
-    if (!run_sync_in_caller_thread || config.changedCpuPinning) {
-        return false;
-    }
-    // Pinning would change the caller thread's affinity, so default it off unless explicitly requested.
+    // Pinning would change the caller thread's affinity.
     config.enableCpuPinning = false;
     OPENVINO_INFO("[CPU] ov::hint::enable_cpu_pinning resolved to false because "
                   "ov::intel_cpu::multi_app_thread_sync_execution(true) runs inference on application threads.");
-    return true;
 }
 
 std::vector<std::vector<int>> generate_stream_info(const int streams,
@@ -1545,9 +1541,11 @@ std::vector<std::vector<int>> generate_stream_info(const int streams,
                                                                }),
                     "Caller-thread sync stream plan must not contain sub-streams");
 
-    // Resolved before check_cpu_pinning() can override pinning per platform (e.g. forced off on macOS), so the
-    // contract is the same everywhere.
-    if (!resolve_caller_thread_sync_pinning(config, run_sync_in_caller_thread)) {
+    // check_cpu_pinning() is skipped entirely under caller-thread sync: it returns true whenever pinning was not set
+    // explicitly (and enable_cpu_reservation bypasses its hybrid-core exception), which would undo the decision.
+    if (run_sync_in_caller_thread) {
+        resolve_caller_thread_sync_pinning(config);
+    } else {
         config.enableCpuPinning = check_cpu_pinning(config.enableCpuPinning,
                                                     config.changedCpuPinning,
                                                     config.enableCpuReservation,
