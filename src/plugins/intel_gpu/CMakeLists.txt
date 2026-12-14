@@ -108,6 +108,15 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /Zc:__cplusplus")
 endif()
 
+# cuDNN backend: NVIDIA GPUs only. The backend links cuDNN and the CUDA driver, and the graph
+# directory resolves those imported targets when it links the backend, so both are found here.
+if(OV_GPU_WITH_SYCL AND GPU_VENDOR STREQUAL "NVIDIA" AND ENABLE_ONEDNN_FOR_GPU AND ENABLE_CUDNN_FOR_GPU)
+    set(OV_GPU_WITH_CUDNN 1)
+    find_package(CUDAToolkit REQUIRED)
+else()
+    set(OV_GPU_WITH_CUDNN 0)
+endif()
+
 if(GPU_RT_TYPE STREQUAL "SYCL" AND NOT OV_GPU_WITH_SYCL)
     message(FATAL_ERROR "GPU_RT_TYPE is set to SYCL, but SYCL is not available for the selected compiler/environment.")
 endif()

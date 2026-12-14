@@ -73,6 +73,11 @@ if (ENABLE_INTEL_GPU)
     endif()
 endif()
 
+# cuDNN kernels are only usable on NVIDIA GPUs. The option is opt-in: the backend needs the
+# header-only cudnn-frontend library, which is not vendored, so an NVIDIA build has to point
+# CUDNN_FRONTEND_ROOT at it explicitly. It stays a build-local switch, hence no ov_option.
+cmake_dependent_option (ENABLE_CUDNN_FOR_GPU "Enable cuDNN-based kernels for NVIDIA GPUs" OFF "ENABLE_INTEL_GPU" OFF)
+
 if(APPLE)
     set(ENABLE_CM_FOR_GPU_DEFAULT OFF)
 else()
