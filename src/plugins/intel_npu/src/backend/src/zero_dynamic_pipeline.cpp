@@ -216,14 +216,12 @@ DynamicPipeline::DynamicPipeline(const std::shared_ptr<ZeroInitStructsHolder>& i
     for (const auto& desc : _graph->get_metadata().outputs) {
         _logger.debug("Update tensor property for output desc index: %u", desc.indexUsedByDriver);
         const auto& tensor = output_tensors.at(io_index);
-        if (tensor != nullptr) {
-            dynamicArguments.setArgumentProperties(desc.indexUsedByDriver,
-                                                   tensor->data(),
-                                                   tensor->get_shape(),
-                                                   get_strides(*tensor));
-        }
-        // A null output tensor keeps the placeholder arguments set by initArguments() (metadata max shape, null
-        // pointer) until update_graph_arguments() is called with the real tensor.
+        OPENVINO_ASSERT(tensor != nullptr,
+                        "DynamicPipeline requires every output tensor to be allocated before construction");
+        dynamicArguments.setArgumentProperties(desc.indexUsedByDriver,
+                                               tensor->data(),
+                                               tensor->get_shape(),
+                                               get_strides(*tensor));
         ++io_index;
     }
     _logger.debug("Initialization completed");
