@@ -200,15 +200,10 @@ void set_arguments_impl(ze_kernel_handle_t kernel,
 }
 
 QueueTypes detect_queue_type(ze_command_list_resource cmd_list) {
-    if (is_command_list_immediate(cmd_list)) {
-        ze_command_queue_flags_t p_flags;
-        OV_ZE_EXPECT(ze::zeCommandListImmediateGetFlags(cmd_list.handle(), &p_flags));
-        return (p_flags & ZE_COMMAND_QUEUE_FLAG_IN_ORDER) ? QueueTypes::in_order : QueueTypes::out_of_order;
-    }
-
-    ze_command_list_flags_t p_flags;
-    OV_ZE_EXPECT(ze::zeCommandListGetFlags(cmd_list.handle(), &p_flags));
-    return (p_flags & ZE_COMMAND_LIST_FLAG_IN_ORDER) ? QueueTypes::in_order : QueueTypes::out_of_order;
+    OPENVINO_ASSERT(is_command_list_immediate(cmd_list), "[GPU] detect_queue_type expected an immidiate command list.");
+    ze_command_queue_flags_t p_flags;
+    OV_ZE_EXPECT(ze::zeCommandListImmediateGetFlags(cmd_list.handle(), &p_flags));
+    return (p_flags & ZE_COMMAND_QUEUE_FLAG_IN_ORDER) ? QueueTypes::in_order : QueueTypes::out_of_order;
 }
 
 }  // namespace
