@@ -19,6 +19,7 @@
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
 #include "openvino/op/transpose.hpp"
+#include "openvino/op/util/sdpa_util.hpp"
 #include "openvino/pass/matcher_pass.hpp"
 #include "openvino/pass/pattern/matcher.hpp"
 #include "openvino/pass/pattern/op/label.hpp"
@@ -63,8 +64,17 @@ intel_cpu::SDPAFuseTransposeReshape::SDPAFuseTransposeReshape() {
     auto k_transpose_node = wrap_type<op::v1::Transpose>({k_reshape_node, k_transpose_order_node});
     auto v_transpose_node = wrap_type<op::v1::Transpose>({v_reshape_node, v_transpose_order_node});
 
+    // SDPAWithTransposeReshape reads the key and value at the query's precision, so an integer one would be
+    // reinterpreted rather than converted. Such an SDPA is not matched: it gets its key and value converted on the way
+    // in.
+    auto float_kv = pass::pattern::op::Predicate(
+        [](const Output<Node>& output) {
+            const auto sdpa = as_type_ptr<op::v13::ScaledDotProductAttention>(output.get_node_shared_ptr());
+            return sdpa && !ov::op::util::sdpa_has_integer_kv(*sdpa);
+        },
+        "sdpa_float_kv");
     auto sdpa_node =
-        wrap_type<op::v13::ScaledDotProductAttention>({q_transpose_node, k_transpose_node, v_transpose_node});
+        wrap_type<op::v13::ScaledDotProductAttention>({q_transpose_node, k_transpose_node, v_transpose_node}, float_kv);
 
     auto out_transpose_order_node = wrap_type<op::v0::Constant>();
     auto out_transpose_node = wrap_type<op::v1::Transpose>({sdpa_node, out_transpose_order_node});

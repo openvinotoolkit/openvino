@@ -5,6 +5,7 @@
 #include "image_quality_helper.hpp"
 #include "map_metric_helpers.hpp"
 #include "openvino/core/partial_shape.hpp"
+#include "pixellink_helpers.hpp"
 #include "semantic_segmentation_helpers.hpp"
 #include "tensor_utils.hpp"
 #include "yolo_helpers.hpp"
@@ -18,6 +19,8 @@
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 
+#include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -1655,6 +1658,43 @@ bool computeNRMSE(const ov::Tensor& output, const ov::Tensor& reference, double 
 //
 // Full implementation based on Python reference from accuracy_checker/metrics/detection.py
 //
+// PixelLink scene-text heads are handled transparently: when the outputs are
+// per-scale score/delta/link tensors they are decoded into boxes inside
+// parseDetectionsFromOutputs, configured by the --pixellink_* flags below.
+//   e.g. '--mode map --pixellink_text_threshold 0.55 --pixellink_link_threshold 0.60 --map_threshold 0.5'
+//
+
+// Build PixelLink decoder parameters from the --pixellink_* flags. These are only
+// consumed by the mAP path when the outputs are PixelLink scene-text heads.
+static pixellink::DecodeParams buildPixelLinkDecodeParams() {
+    auto threshold = [](const std::string& text, const char* flag) {
+        std::istringstream input(text);
+        float value = 0.0f;
+        OPENVINO_ASSERT(
+            (input >> value) && (input >> std::ws).eof() && std::isfinite(value) && value >= 0.0f && value <= 1.0f,
+            flag,
+            " must be a single finite number in [0,1], got '",
+            text,
+            "'");
+        return value;
+    };
+
+    pixellink::DecodeParams params;
+    params.textThresh = threshold(FLAGS_pixellink_text_threshold, "--pixellink_text_threshold");
+    params.linkThresh = threshold(FLAGS_pixellink_link_threshold, "--pixellink_link_threshold");
+    params.nmsIoU = threshold(FLAGS_pixellink_nms_iou, "--pixellink_nms_iou");
+    params.morphClose = FLAGS_pixellink_morph_close;
+
+    // Parse "--pixellink_image_size H,W" (defaults to 768,1152).
+    std::istringstream size(FLAGS_pixellink_image_size);
+    char comma = 0;
+    OPENVINO_ASSERT((size >> params.origH >> comma >> params.origW) && comma == ',' && (size >> std::ws).eof() &&
+                        params.origH > 0 && params.origW > 0,
+                    "--pixellink_image_size must be positive integers H,W, got '",
+                    FLAGS_pixellink_image_size,
+                    "'");
+    return params;
+}
 
 bool computeMAP(const std::map<std::string, ov::Tensor>& outputs, const std::map<std::string, ov::Tensor>& references) {
     auto confMap = utils::parsePerLayerValues(FLAGS_confidence_threshold, metric_defaults::confidence_threshold);
@@ -1663,8 +1703,13 @@ bool computeMAP(const std::map<std::string, ov::Tensor>& outputs, const std::map
     double confThresh = utils::getValueForLayer(confMap, "*");
     double overlapThresh = utils::getValueForLayer(overlapMap, "*");
 
-    std::vector<utils::Detection> predictions  = utils::parseDetectionsFromOutputs(outputs, static_cast<float>(confThresh));
-    std::vector<utils::Detection> ground_truth = utils::parseDetectionsFromOutputs(references, static_cast<float>(confThresh));
+    const pixellink::DecodeParams pixellinkParams =
+        pixellink::isPixelLinkOutputs(outputs) || pixellink::isPixelLinkOutputs(references)
+            ? buildPixelLinkDecodeParams()
+            : pixellink::DecodeParams{};
+
+    std::vector<utils::Detection> predictions  = utils::parseDetectionsFromOutputs(outputs, static_cast<float>(confThresh), pixellinkParams);
+    std::vector<utils::Detection> ground_truth = utils::parseDetectionsFromOutputs(references, static_cast<float>(confThresh), pixellinkParams);
 
     if (predictions.empty()) {
         std::cout << "No predictions found in output tensors" << std::endl;
@@ -1777,7 +1822,8 @@ bool testMAP(const TensorMap& outputs, const TensorMap& references, const Layout
     }
 
     // Compute mAP from detection model outputs.
-    // Supports: DETR-style (pred_boxes + logits), YOLOv10-style (single [N,6] tensor)
+    // Supports: DETR-style (pred_boxes + logits), YOLOv10-style (single [N,6] tensor),
+    // and PixelLink scene-text heads (per-scale score/delta/link tensors).
     std::cout << "Computing mAP for detection model" << std::endl;
     std::cout << "Output layers:" << std::endl;
     for (const auto& [tensorName, tensor] : outputs) {
@@ -2414,20 +2460,71 @@ bool testMeanIoU(const TensorMap& outputs, const TensorMap& references, const La
                                blobComparator);
 }
 
-static ov::Shape parseDataShape(const std::string& dataShapeStr) {
-    std::vector<uint64_t> dataShape;
-    std::stringstream ss(dataShapeStr);
+// Parses a comma separated list of non-negative dimensions, e.g. "1,3,224,224".
+static ov::Shape parseDimensions(const std::string& dimensionsStr) {
+    ov::Shape dataShape;
+    std::stringstream ss(dimensionsStr);
+    std::string dimStr;
 
-    char ch;  // To discard non-numeric characters
-    int64_t dim;
-    while (ss >> ch) {
-        if (std::isdigit(ch)) {
-            ss.putback(ch);
-            ss >> dim;
-            dataShape.push_back(dim);
+    while (std::getline(ss, dimStr, ',')) {
+        const bool isNumber = !dimStr.empty() && std::all_of(dimStr.begin(), dimStr.end(), [](unsigned char ch) {
+                                  return std::isdigit(ch) != 0;
+                              });
+        OPENVINO_ASSERT(isNumber, "Dimension \"", dimStr, "\" of the shape \"", dimensionsStr,
+                        "\" is not a non-negative integer");
+        try {
+            dataShape.push_back(std::stoull(dimStr));
+        } catch (const std::out_of_range&) {
+            OPENVINO_THROW("Dimension \"", dimStr, "\" of the shape \"", dimensionsStr, "\" is out of range");
         }
     }
-    return ov::Shape(dataShape);
+    OPENVINO_ASSERT(!dataShape.empty(), "Can't parse \"", dimensionsStr, "\" as a shape");
+    return dataShape;
+}
+
+// Data shapes by tensor name, as returned by ov::Output::get_any_name().
+using DataShapes = std::map<std::string, ov::Shape>;
+
+// Parses --data_shape. Accepted formats:
+//  - "[1,3,224,224]" or "1,3,224,224": a single shape used for every input;
+//  - "input1[1,3,224,224],input2[1,4]": one shape per input.
+static DataShapes parseDataShapes(std::string dataShapeStr,
+                                  const std::vector<ov::Output<const ov::Node>>& inputsInfo) {
+    dataShapeStr.erase(std::remove_if(dataShapeStr.begin(), dataShapeStr.end(),
+                                      [](unsigned char ch) {
+                                          return std::isspace(ch) != 0;
+                                      }),
+                       dataShapeStr.end());
+
+    DataShapes dataShapes;
+    if (dataShapeStr.empty()) {
+        return dataShapes;
+    }
+
+    // The shared parser expects bracketed values, while --data_shape also accepts a bare "1,3,224,224".
+    const std::string bracketed =
+            dataShapeStr.find('[') == std::string::npos ? "[" + dataShapeStr + "]" : dataShapeStr;
+
+    std::map<std::string, std::vector<std::string>> shapesPerInput;
+    try {
+        shapesPerInput = parseInputParameters(bracketed, inputsInfo);
+    } catch (const std::exception& ex) {
+        OPENVINO_THROW("Can't parse --data_shape \"", dataShapeStr, "\": ", ex.what());
+    }
+
+    for (const auto& entry : shapesPerInput) {
+        OPENVINO_ASSERT(entry.second.size() == 1, "--data_shape contains more than one shape for input \"",
+                        entry.first, "\"");
+        dataShapes.emplace(entry.first, parseDimensions(entry.second.front()));
+    }
+    return dataShapes;
+}
+
+static ov::Shape getDataShape(const DataShapes& dataShapes, const ov::Output<const ov::Node>& inputInfo) {
+    const auto it = dataShapes.find(inputInfo.get_any_name());
+    OPENVINO_ASSERT(it != dataShapes.end(), "--data_shape has no shape for the dynamic input \"",
+                    inputInfo.get_any_name(), "\"");
+    return it->second;
 }
 
 std::string getRefBlobFilePath(const std::string& blobNamePrefix, const std::vector<std::string>& refFiles,
@@ -2762,6 +2859,8 @@ static int runSingleImageTest() {
         const std::string blobNamePrefix =
                 FLAGS_blob_name_prefix.empty() ? netFileName : cleanName(FLAGS_blob_name_prefix);
 
+        const DataShapes dataShapes = parseDataShapes(FLAGS_data_shape, compiledModel.inputs());
+
         for (size_t numberOfTestCase = 0; numberOfTestCase < inputFilesPerCase.size(); ++numberOfTestCase) {
             const auto inputsInfo = compiledModel.inputs();
             const auto outputsInfo = compiledModel.outputs();
@@ -2783,7 +2882,9 @@ static int runSingleImageTest() {
             // Load the input data
             for (const auto& inputInfo : inputsInfo) {
                 const auto& shape = inputInfo.get_partial_shape();
-                const auto dataShape = shape.is_static() ? shape.get_shape() : parseDataShape(FLAGS_data_shape);
+                const auto dataShape = shape.is_static() ? shape.get_shape() : getDataShape(dataShapes, inputInfo);
+                OPENVINO_ASSERT(shape.compatible(ov::PartialShape(dataShape)), "Data shape ", dataShape,
+                                " of the input \"", inputInfo.get_any_name(), "\" is not compatible with ", shape);
                 const ov::element::Type& precision = inputInfo.get_element_type();
 
                 // Determine the input layout

@@ -28,24 +28,24 @@ using namespace ov::op;
 OutputVector translate_fake_quantize_per_tensor_affine(const NodeContext& context) {
     num_inputs_check(context, 5, 5);
     auto input_node = context.get_input(0);
-    auto scale = std::make_shared<v0::Convert>(context.get_input(1), element::f32);
-    auto zero_point = std::make_shared<v0::Convert>(context.get_input(2), element::f32);
+    auto scale = context.mark_node(std::make_shared<v0::Convert>(context.get_input(1), element::f32));
+    auto zero_point = context.mark_node(std::make_shared<v0::Convert>(context.get_input(2), element::f32));
     auto out_low_const = context.const_input<int64_t>(3);
     auto out_high_const = context.const_input<int64_t>(4);
     // Calculate levels value - distance between bounds.
     auto levels = std::abs(out_high_const - out_low_const) + 1;
-    auto out_low = std::make_shared<v0::Convert>(context.get_input(3), element::f32);
-    auto out_high = std::make_shared<v0::Convert>(context.get_input(4), element::f32);
+    auto out_low = context.mark_node(std::make_shared<v0::Convert>(context.get_input(3), element::f32));
+    auto out_high = context.mark_node(std::make_shared<v0::Convert>(context.get_input(4), element::f32));
 
     // Normalize bounds according to quantization zero point value.
-    auto out_low_normalized = std::make_shared<v1::Subtract>(out_low, zero_point);
-    auto out_high_normalized = std::make_shared<v1::Subtract>(out_high, zero_point);
+    auto out_low_normalized = context.mark_node(std::make_shared<v1::Subtract>(out_low, zero_point));
+    auto out_high_normalized = context.mark_node(std::make_shared<v1::Subtract>(out_high, zero_point));
     // Rescale bounds according to scale value to calculate limits for input/output maximum/minimum values.
-    auto bound_a = std::make_shared<v1::Multiply>(scale, out_low_normalized);
-    auto bound_b = std::make_shared<v1::Multiply>(scale, out_high_normalized);
+    auto bound_a = context.mark_node(std::make_shared<v1::Multiply>(scale, out_low_normalized));
+    auto bound_b = context.mark_node(std::make_shared<v1::Multiply>(scale, out_high_normalized));
     // In case of negative scale bounds may be inverted, select maximum bound as high and minimal bound as low.
-    auto bound_high = std::make_shared<v1::Maximum>(bound_a, bound_b);
-    auto bound_low = std::make_shared<v1::Minimum>(bound_a, bound_b);
+    auto bound_high = context.mark_node(std::make_shared<v1::Maximum>(bound_a, bound_b));
+    auto bound_low = context.mark_node(std::make_shared<v1::Minimum>(bound_a, bound_b));
     return {context.mark_node(
         std::make_shared<v0::FakeQuantize>(input_node, bound_low, bound_high, bound_low, bound_high, levels))};
 }
@@ -66,24 +66,25 @@ OutputVector make_fake_quantize_per_channel(const NodeContext& context,
     auto const_1 = v0::Constant::create(element::i32, Shape{}, {1});
 
     auto rank = std::get<1>(get_shape_rank(context, input_node));
-    auto ones = std::make_shared<v3::Broadcast>(const_1, rank);
+    auto ones = context.mark_node(std::make_shared<v3::Broadcast>(const_1, rank));
     auto normalized_axis = normalize_axis(context, axis, rank);
     // Create vector of length of rank filled with ones, except single -1 value at place selected by axis element.
-    auto new_shape = std::make_shared<v3::ScatterElementsUpdate>(ones, normalized_axis, const_neg_1, const_0);
+    auto new_shape =
+        context.mark_node(std::make_shared<v3::ScatterElementsUpdate>(ones, normalized_axis, const_neg_1, const_0));
     // Reshape scale and zero point to tensor of the same rank as input, having shape 1 everywhere except dimension
     // selected by axis parameter, allowing for per-channel broadcasting.
-    auto scale_bc = std::make_shared<v1::Reshape>(scale, new_shape, false);
-    auto zero_point_bc = std::make_shared<v1::Reshape>(zero_point, new_shape, false);
+    auto scale_bc = context.mark_node(std::make_shared<v1::Reshape>(scale, new_shape, false));
+    auto zero_point_bc = context.mark_node(std::make_shared<v1::Reshape>(zero_point, new_shape, false));
 
     // Normalize bounds according to per-channel quantization zero point values.
-    auto out_low_normalized = std::make_shared<v1::Subtract>(out_low, zero_point_bc);
-    auto out_high_normalized = std::make_shared<v1::Subtract>(out_high, zero_point_bc);
+    auto out_low_normalized = context.mark_node(std::make_shared<v1::Subtract>(out_low, zero_point_bc));
+    auto out_high_normalized = context.mark_node(std::make_shared<v1::Subtract>(out_high, zero_point_bc));
     // Rescale bounds according to scale value to calculate limits for input/output maximum/minimum values.
-    auto bound_a = std::make_shared<v1::Multiply>(scale_bc, out_low_normalized);
-    auto bound_b = std::make_shared<v1::Multiply>(scale_bc, out_high_normalized);
+    auto bound_a = context.mark_node(std::make_shared<v1::Multiply>(scale_bc, out_low_normalized));
+    auto bound_b = context.mark_node(std::make_shared<v1::Multiply>(scale_bc, out_high_normalized));
     // In case of negative scale bounds may be inverted, select maximum bound as high and minimal bound as low.
-    auto bound_high = std::make_shared<v1::Maximum>(bound_a, bound_b);
-    auto bound_low = std::make_shared<v1::Minimum>(bound_a, bound_b);
+    auto bound_high = context.mark_node(std::make_shared<v1::Maximum>(bound_a, bound_b));
+    auto bound_low = context.mark_node(std::make_shared<v1::Minimum>(bound_a, bound_b));
     return {context.mark_node(
         std::make_shared<v0::FakeQuantize>(input_node, bound_low, bound_high, bound_low, bound_high, levels))};
 }
@@ -95,13 +96,18 @@ OutputVector translate_fake_quantize_per_channel_affine(const NodeContext& conte
     auto out_high_const = context.const_input<int64_t>(5);
     // Calculate levels value - distance between bounds.
     auto levels = static_cast<size_t>(std::abs(out_high_const - out_low_const) + 1);
+    auto scale = context.mark_node(std::make_shared<v0::Convert>(context.get_input(1), element::f32));
+    auto zero_point = context.mark_node(std::make_shared<v0::Convert>(context.get_input(2), element::f32));
+    auto axis = get_input_as_i32(context, 3);
+    auto out_low = context.mark_node(std::make_shared<v0::Convert>(context.get_input(4), element::f32));
+    auto out_high = context.mark_node(std::make_shared<v0::Convert>(context.get_input(5), element::f32));
     return make_fake_quantize_per_channel(context,
                                           context.get_input(0),
-                                          std::make_shared<v0::Convert>(context.get_input(1), element::f32),
-                                          std::make_shared<v0::Convert>(context.get_input(2), element::f32),
-                                          get_input_as_i32(context, 3),
-                                          std::make_shared<v0::Convert>(context.get_input(4), element::f32),
-                                          std::make_shared<v0::Convert>(context.get_input(5), element::f32),
+                                          scale,
+                                          zero_point,
+                                          axis,
+                                          out_low,
+                                          out_high,
                                           levels);
 }
 
@@ -117,18 +123,23 @@ OutputVector translate_fake_quantize_learnable_per_channel_affine(const NodeCont
     auto levels = static_cast<size_t>(std::abs(out_high_const - out_low_const) + 1);
     // Unlike the non-learnable variant, zero point is a float (learnable) tensor here. PyTorch rounds it to the
     // nearest integer and clamps it into [quant_min, quant_max] before quantizing, see _get_rounded_zero_point.
-    auto zero_point = std::make_shared<v0::Convert>(context.get_input(2), element::f32);
-    auto zero_point_rounded = std::make_shared<v5::Round>(zero_point, v5::Round::RoundMode::HALF_TO_EVEN);
-    auto zero_point_clamped = std::make_shared<v0::Clamp>(zero_point_rounded,
-                                                          static_cast<double>(out_low_const),
-                                                          static_cast<double>(out_high_const));
+    auto zero_point = context.mark_node(std::make_shared<v0::Convert>(context.get_input(2), element::f32));
+    auto zero_point_rounded =
+        context.mark_node(std::make_shared<v5::Round>(zero_point, v5::Round::RoundMode::HALF_TO_EVEN));
+    auto zero_point_clamped = context.mark_node(std::make_shared<v0::Clamp>(zero_point_rounded,
+                                                                            static_cast<double>(out_low_const),
+                                                                            static_cast<double>(out_high_const)));
+    auto scale = context.mark_node(std::make_shared<v0::Convert>(context.get_input(1), element::f32));
+    auto axis = get_input_as_i32(context, 3);
+    auto out_low = context.mark_node(std::make_shared<v0::Convert>(context.get_input(4), element::f32));
+    auto out_high = context.mark_node(std::make_shared<v0::Convert>(context.get_input(5), element::f32));
     return make_fake_quantize_per_channel(context,
                                           context.get_input(0),
-                                          std::make_shared<v0::Convert>(context.get_input(1), element::f32),
+                                          scale,
                                           zero_point_clamped,
-                                          get_input_as_i32(context, 3),
-                                          std::make_shared<v0::Convert>(context.get_input(4), element::f32),
-                                          std::make_shared<v0::Convert>(context.get_input(5), element::f32),
+                                          axis,
+                                          out_low,
+                                          out_high,
                                           levels);
 }
 

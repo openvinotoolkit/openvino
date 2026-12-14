@@ -4,6 +4,7 @@
 
 #include "common_test_utils/common_utils.hpp"
 #include "common_test_utils/data_utils.hpp"
+#include "common_test_utils/file_utils.hpp"
 #include "common_test_utils/test_assertions.hpp"
 #include "openvino/core/type/element_iterator.hpp"
 #include "openvino/op/constant.hpp"
@@ -245,6 +246,16 @@ TEST_F(FunctionalOffloadTensorTest, read_null_shape) {
     new_shape[0] = 0;
     new_shape[1] = Dimension::dynamic();
     { EXPECT_THROW(std::ignore = read_tensor_data(file_name, ov_type, new_shape, 0), ov::Exception); }
+}
+
+TEST_F(FunctionalOffloadTensorTest, read_from_handle_takes_handle_ownership) {
+    const auto handle = ov::test::utils::open_ro_file(file_name);
+    ASSERT_TRUE(ov::test::utils::is_file_handle_open(handle));
+    {
+        const ov::Tensor tensor = read_tensor_data(handle, ov_type, shape);
+        EXPECT_EQ(0, memcmp(tensor.data(), init_values.data(), data_size));
+    }
+    EXPECT_FALSE(ov::test::utils::is_file_handle_open(handle));
 }
 
 TEST_F(FunctionalOffloadTensorTest, not_const_throw) {

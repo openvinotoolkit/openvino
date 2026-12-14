@@ -4,20 +4,27 @@
 
 #pragma once
 
+#include <cstdint>
 #include <iostream>
+#include <memory>
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/BuiltinAttributes.h"
+#include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Location.h"
 #include "mlir/IR/MLIRContext.h"
+#include "mlir/IR/OwningOpRef.h"
 #include "openvino/op/constant.hpp"
 #include "typedefs.hpp"
 
 namespace ov::intel_gpu::mlir {
 
 using namespace ::mlir;
+
+class MLIRGpuProgram;
+std::shared_ptr<MLIRGpuProgram> create_gpu_program(::mlir::OwningOpRef<::mlir::ModuleOp> module, uint32_t device_id, InputOrders input_orders);
 
 // Verbose logging of the MLIR pipeline, controlled by the global ov::intel_gpu::mlir_debug option
 bool is_debug();
@@ -44,6 +51,11 @@ Type importPrecision(MLIRContext* ctx, const ov::element::Type& precision);
 
 RankedTensorType importTensor(MLIRContext* ctx, const ov::PartialShape& shape, const ov::element::Type& elemType);
 
+// Shape of a ranked tensor value (dynamic dims are ShapedType::kDynamic).
+inline ArrayRef<int64_t> tensor_shape(Value v) {
+    return mlir::cast<RankedTensorType>(v.getType()).getShape();
+}
+
 Location createLocation(MLIRContext* ctx, const NodePtr& node);
 
 template <typename T>
@@ -64,6 +76,8 @@ mlir::arith::ConstantOp getConstant(OpBuilder& builder, const ov::element::Type&
 }
 
 inline arith::ConstantOp getConstant(OpBuilder& builder, const ov::op::v0::Constant* constant, std::optional<Location> loc = std::nullopt) {
+    // Sub-byte types (u4/i4) are packed in OV, while DenseElementsAttr keeps one element per byte
+    OPENVINO_ASSERT(constant->get_element_type().bitwidth() >= 8, "Inlining sub-byte constants is not supported");
     auto tensorTy = dyn_cast<RankedTensorType>(importTensor(builder.getContext(), constant->get_output_partial_shape(0), constant->get_element_type()));
     DenseElementsAttr attr;
     if (constant->get_all_data_elements_bitwise_identical()) {
