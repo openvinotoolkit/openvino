@@ -2,10 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include <string>
+
+#include "dynamic_quantize_inst.h"
 #include "mvn_inst.h"
 #include "primitive_type_base.h"
 #include "json_object.h"
-#include <string>
 
 namespace cldnn {
 GPU_DEFINE_PRIMITIVE_TYPE_ID(mvn)
@@ -20,10 +22,13 @@ std::vector<layout> mvn_inst::calc_output_layouts(const mvn_node& /*node*/, cons
     auto in_layout = impl_param.get_input_layout(0);
     auto output_type = impl_param.desc->output_data_types[0].value_or(in_layout.data_type);
 
-    // Normalized output is fractional: an i8/u8 output type is only valid via a fused quantize.
     if (impl_param.has_fused_primitives()) {
+        if (const auto dq_layouts = get_fused_dynamic_quantize_output_layouts(impl_param, in_layout)) {
+            return *dq_layouts;
+        }
         output_type = impl_param.get_output_element_type();
     } else if (data_type_traits::is_i8_u8(in_layout.data_type)) {
+        // Normalized output is fractional: an i8/u8 output type is only valid via a fused quantize.
         output_type = data_types::f32;
     }
 

@@ -323,6 +323,7 @@ set(GPU_FUNCTIONAL_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/single_layer_tests/gather_elements_padding_input.cpp
     ${CMAKE_CURRENT_LIST_DIR}/single_layer_tests/gather_indices_input.cpp
     ${CMAKE_CURRENT_LIST_DIR}/single_layer_tests/group_convolution.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/single_layer_tests/histc.cpp
     ${CMAKE_CURRENT_LIST_DIR}/single_layer_tests/log_softmax_underflow.cpp
     ${CMAKE_CURRENT_LIST_DIR}/single_layer_tests/prelu_nan.cpp
     ${CMAKE_CURRENT_LIST_DIR}/single_layer_tests/reduce.cpp
@@ -353,6 +354,8 @@ set(GPU_FUNCTIONAL_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/dynamic_unfusion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/eltwise_fusion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/eltwise_merge.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/gqa_quantized_kv_cache.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/gqa_sliding_window.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/hybrid.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/kv_cache.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/kv_cache_sdpa.cpp
@@ -362,13 +365,18 @@ set(GPU_FUNCTIONAL_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/read_value_assign.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/rms_norm_decomposition.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/runtime_weights_update.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/sdpa_3d_batch_mask.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/sdpa_batch_broadcast.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/sdpa_neg_inf_mask.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/split_reshape_eltwise.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/swiglu_fusion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/transpose_matmul_fusion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/fc_mul_gate_view.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/gaussian_topk_fp16_overflow.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/l2_norm_to_rms.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/loop.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/matmul_sum_fusion.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/mvn_dynamic_quantize_fusion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/mvn_layernorm_byxf.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/prevent_f32_dequantize.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/random_uniform_infer.cpp

@@ -26,9 +26,20 @@ concurrency:
 
 permissions: read-all
 
-model: claude-sonnet-5
 engine:
   id: copilot
+model: router
+model-routing:
+  learning: observe
+  allowed-models:
+    - claude-sonnet-5.5
+    - gpt-6.2-sol
+    - gpt-6.1-terra
+    - gemini-3.8-flash
+    - gpt-6-luna
+    - claude-haiku-5.5
+    - mai-code-2
+    - mai-code-2-flash
 network:
   allowed:
     - defaults

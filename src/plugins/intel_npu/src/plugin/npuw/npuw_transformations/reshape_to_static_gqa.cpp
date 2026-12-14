@@ -102,17 +102,15 @@ std::unordered_map<std::string, size_t> find_dynamic_kv_cache_axes(const std::sh
     return result;
 }
 
-// `sliding_window_cache=true` layers physically evict/repack their KV-cache ring buffer,
-// so they need their own static capacity instead of the model-wide max_seq_len.
+// A sliding-window layer keeps only a window of recent tokens in its KV-cache, so it needs
+// its own static capacity instead of the model-wide max_seq_len.
 // The capacity is align16(window size) + align16(headroom size), using user-provided or deduced values.
+// Which layers this applies to is decided by the caller.
 
 std::optional<size_t> sliding_window_target_capacity(const ov::op::internal::GroupQueryAttention& gqa,
                                                      std::optional<size_t> sliding_window_size,
                                                      std::optional<size_t> sliding_window_headroom) {
     using ov::op::internal::GroupQueryAttentionInputs;
-    if (!gqa.get_sliding_window_cache()) {
-        return std::nullopt;
-    }
 
     // Decide window size
     std::optional<int64_t> window = std::nullopt;
@@ -253,6 +251,14 @@ bool has_sliding_window_seqlens_name(const ov::op::internal::GroupQueryAttention
                                                 "sliding");
 }
 
+// A sliding-window layer whose cache is evicted by the host application instead of the
+// op: sliding_window_cache is off, but the op still carries the attention window, and
+// the layer reads its own "sliding" sequence lengths. The name check keeps this away
+// from layers that only window their attention over a full-length cache.
+bool is_app_managed_sliding_window_layer(const ov::op::internal::GroupQueryAttention& gqa) {
+    return !gqa.get_sliding_window_cache() && gqa.get_local_window_size() != -1 && has_sliding_window_seqlens_name(gqa);
+}
+
 }  // namespace
 
 ov::npuw::ReshapeToStaticGQA::ReshapeToStaticGQA(size_t max_seq_len,
@@ -270,7 +276,9 @@ bool ov::npuw::ReshapeToStaticGQA::run_on_model(const std::shared_ptr<ov::Model>
     // Per-Parameter target capacity: model-wide max_seq_len normally; a sliding-window
     // layer gets its own smaller capacity, in priority order: (1) rt_info metadata, (2)
     // sliding_window_cache=true + local_window_size op attributes, (3) best-effort
-    // seqlens-name fallback using the caller-configured default.
+    // seqlens-name fallback using the caller-configured default, (4) for an
+    // application-managed sliding layer (sliding_window_cache off, local_window_size set,
+    // "sliding" sequence-length inputs), the same window + headroom rule as (2).
     auto rt_info_metadata = find_rt_info_sliding_window_metadata(model);
     auto gqa_layer_index = rt_info_metadata ? index_gqa_layers(model) : std::unordered_map<const ov::Node*, int64_t>{};
     LOG_INFO("ReshapeToStaticGQA: resolving per-layer KV-cache capacity (model-wide max_seq_len="
@@ -286,6 +294,7 @@ bool ov::npuw::ReshapeToStaticGQA::run_on_model(const std::shared_ptr<ov::Model>
     // End-of-pass summary counters -- which mechanism(s) fired for this model.
     size_t resolved_via_rt_info = 0;
     size_t resolved_via_op_attribute = 0;
+    size_t resolved_via_app_managed_window = 0;
     size_t resolved_via_seqlens_name_fallback = 0;
     size_t resolved_via_default = 0;
 
@@ -316,7 +325,7 @@ bool ov::npuw::ReshapeToStaticGQA::run_on_model(const std::shared_ptr<ov::Model>
                                     << " tokens instead of the model-wide " << m_max_seq_len);
             }
         }
-        if (!resolved && gqa) {
+        if (!resolved && gqa && gqa->get_sliding_window_cache()) {
             if (auto window_capacity =
                     sliding_window_target_capacity(*gqa, m_sliding_window_size, m_sliding_window_headroom)) {
                 target_capacity = std::min(*window_capacity, m_max_seq_len);
@@ -338,6 +347,20 @@ bool ov::npuw::ReshapeToStaticGQA::run_on_model(const std::shared_ptr<ov::Model>
                                 << " tokens instead of the model-wide " << m_max_seq_len
                                 << " (best-effort fallback -- no authoritative source for this model)");
         }
+        if (!resolved && gqa && is_app_managed_sliding_window_layer(*gqa)) {
+            // No configured capacity (that case was taken just above): size the cache the
+            // way the application does, from the op's own window plus the headroom.
+            if (auto window_capacity = sliding_window_target_capacity(*gqa, std::nullopt, m_sliding_window_headroom)) {
+                target_capacity = std::min(*window_capacity, m_max_seq_len);
+                resolved = true;
+                resolved_via_app_managed_window++;
+                LOG_INFO("GQA op '" << gqa->get_friendly_name()
+                                    << "' is an application-managed sliding-window layer (local_window_size="
+                                    << gqa->get_local_window_size() << ", sliding_window_cache off): pinning '" << name
+                                    << "' to window + headroom = " << target_capacity
+                                    << " tokens instead of the model-wide " << m_max_seq_len);
+            }
+        }
         if (!resolved) {
             resolved_via_default++;
             LOG_INFO("'" << name << "' has no rt_info/op-attribute/seqlens-name sliding-window signal"
@@ -349,11 +372,11 @@ bool ov::npuw::ReshapeToStaticGQA::run_on_model(const std::shared_ptr<ov::Model>
         new_shape[axis] = ov::Dimension(static_cast<int64_t>(target_capacity));
         new_shapes[(*it)->output(0)] = new_shape;
     }
-    LOG_INFO("ReshapeToStaticGQA: resolved " << m_dynamic_kv_cache_axes.size() << " dynamic KV-cache/bias axis(es) -- "
-                                             << "rt_info: " << resolved_via_rt_info
-                                             << ", op_attribute: " << resolved_via_op_attribute
-                                             << ", seqlens_name_fallback: " << resolved_via_seqlens_name_fallback
-                                             << ", default(max_seq_len): " << resolved_via_default);
+    LOG_INFO("ReshapeToStaticGQA: resolved "
+             << m_dynamic_kv_cache_axes.size() << " dynamic KV-cache/bias axis(es) -- "
+             << "rt_info: " << resolved_via_rt_info << ", op_attribute: " << resolved_via_op_attribute
+             << ", app_managed_window: " << resolved_via_app_managed_window << ", seqlens_name_fallback: "
+             << resolved_via_seqlens_name_fallback << ", default(max_seq_len): " << resolved_via_default);
     model->reshape(new_shapes);
 
     for (const auto& kv : m_dynamic_kv_cache_axes) {
