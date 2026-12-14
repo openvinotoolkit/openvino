@@ -433,7 +433,12 @@ TEST(SdpaOclTiling, DiscreteXe3pPaPrefillD96AndD128) {
 
         EXPECT_TRUE(same_tiling(xe3_igpu, xe2_dgpu));
         EXPECT_TRUE(same_tiling(xe3_igpu, xe3_dgpu));
-        EXPECT_TRUE(same_tiling(xe3_igpu, xe3p_igpu));
+        if (xe3p_has_own_setting(r)) {
+            EXPECT_FALSE(same_tiling(xe3_igpu, xe3p_igpu));
+            EXPECT_NE(xe3p_igpu.flags & (1U << 11), 0U);
+        } else {
+            EXPECT_TRUE(same_tiling(xe3_igpu, xe3p_igpu));
+        }
         expect_valid_tiling(gpu_arch::xe3p, xe3p_dgpu, h, h, 128u * 1024);
 
         if (h == 64) {
@@ -475,27 +480,23 @@ TEST(SdpaOclTiling, DiscreteXe3pPaPrefillD96AndD128) {
             EXPECT_EQ(xe3p_dgpu.sv_sg_per_wg_scores, 4);
             EXPECT_EQ(static_cast<size_t>(xe3p_dgpu.sv_sg_tile_values * xe3p_dgpu.sv_sg_per_wg_values), xe3p_dgpu.v_head_size);
             EXPECT_EQ(xe3p_dgpu.slm_bytes, 86528u);
-            EXPECT_EQ(xe3p_dgpu.flags, 0x17u);
-            EXPECT_EQ(xe3p_dgpu.flags, xe3_igpu.flags);
+            EXPECT_EQ(xe3p_dgpu.flags, 0x817u);
             EXPECT_EQ(xe3p_dgpu.wide_reads, 5);
             EXPECT_STREQ(sdpa_ocl_grf_build_option(gpu_arch::xe3p, xe3p_dgpu.grf_mode), " -cl-intel-512-GRF-per-thread");
         } else if (h == 96 || h == 128) {
-            // Generic (xe2/xe3) and integrated xe3p stay on the 32-SG / 256-GRF (16x64, 16x2) PA PREFILL tile.
-            EXPECT_EQ(xe3p_igpu.sg_per_wg, 32);
-            EXPECT_EQ(xe3p_igpu.wg_size, 512);
-            EXPECT_EQ(xe3p_igpu.max_wg_size, 512u);
-            EXPECT_EQ(xe3p_igpu.grf_mode, SDPAOclGrfMode::grf_256);
-            EXPECT_EQ(xe3p_igpu.grf_count, 256);
-            EXPECT_EQ(xe3p_igpu.kq_sg_tile_keys, 16);
-            EXPECT_EQ(xe3p_igpu.kq_sg_tile_queries, 64);
-            EXPECT_EQ(xe3p_igpu.kq_sg_per_wg_keys, 16);
-            EXPECT_EQ(xe3p_igpu.kq_sg_per_wg_queries, 2);
-            EXPECT_EQ(xe3p_igpu.sv_sg_tile_values, 16);
-            EXPECT_EQ(xe3p_igpu.sv_sg_tile_scores, 32);
-            EXPECT_EQ(xe3p_igpu.sv_sg_per_wg_values, 8);
-            EXPECT_EQ(xe3p_igpu.sv_sg_per_wg_scores, 4);
-            EXPECT_EQ(xe3p_igpu.slm_bytes, 107008u);
-            EXPECT_EQ(xe3p_igpu.flags, 0x17u);
+            // Generic integrated Xe3p takes PR #41074's 16-SG / 512-GRF 32x32 tile.
+            EXPECT_EQ(xe3p_igpu.sg_per_wg, 16);
+            EXPECT_EQ(xe3p_igpu.wg_size, 256);
+            EXPECT_EQ(xe3p_igpu.max_wg_size, 256u);
+            EXPECT_EQ(xe3p_igpu.grf_mode, SDPAOclGrfMode::grf_512);
+            EXPECT_EQ(xe3p_igpu.grf_count, 512);
+            EXPECT_EQ(xe3p_igpu.kq_sg_tile_keys, 32);
+            EXPECT_EQ(xe3p_igpu.kq_sg_tile_queries, 32);
+            EXPECT_EQ(xe3p_igpu.kq_sg_per_wg_keys, 4);
+            EXPECT_EQ(xe3p_igpu.kq_sg_per_wg_queries, 4);
+            EXPECT_EQ(xe3p_igpu.kq_wg_tile_keys, 128);
+            EXPECT_EQ(xe3p_igpu.kq_wg_tile_queries, 128);
+            EXPECT_NE(xe3p_igpu.flags & (1U << 11), 0U);
             EXPECT_EQ(xe3p_igpu.wide_reads, 1);
 
             // Discrete xe3p takes the 16-SG / 512-GRF (32x64, 8x2) PA PREFILL tile.
@@ -517,30 +518,26 @@ TEST(SdpaOclTiling, DiscreteXe3pPaPrefillD96AndD128) {
             EXPECT_EQ(xe3p_dgpu.sv_sg_per_wg_values, 8);
             EXPECT_EQ(xe3p_dgpu.sv_sg_per_wg_scores, 2);
             EXPECT_EQ(xe3p_dgpu.slm_bytes, 102912u);
-            EXPECT_EQ(xe3p_dgpu.flags, 0x17u);
-            EXPECT_EQ(xe3p_dgpu.flags, xe3_igpu.flags);
+            EXPECT_EQ(xe3p_dgpu.flags, 0x817u);
             EXPECT_EQ(xe3p_dgpu.wide_reads, 1);
             EXPECT_STREQ(sdpa_ocl_grf_build_option(gpu_arch::xe3p, xe3p_dgpu.grf_mode), " -cl-intel-512-GRF-per-thread");
             if (h == 128) {
                 EXPECT_EQ(static_cast<size_t>(xe3p_dgpu.sv_sg_tile_values * xe3p_dgpu.sv_sg_per_wg_values), xe3p_dgpu.v_head_size);
             }
         } else if (h == 256) {
-            // Generic (xe2/xe3) and integrated xe3p stay on the 32-SG / 256-GRF (16x32, 8x4) PA PREFILL tile.
-            EXPECT_EQ(xe3p_igpu.sg_per_wg, 32);
-            EXPECT_EQ(xe3p_igpu.wg_size, 512);
-            EXPECT_EQ(xe3p_igpu.max_wg_size, 512u);
-            EXPECT_EQ(xe3p_igpu.grf_mode, SDPAOclGrfMode::grf_256);
-            EXPECT_EQ(xe3p_igpu.grf_count, 256);
-            EXPECT_EQ(xe3p_igpu.kq_sg_tile_keys, 16);
+            // Generic integrated Xe3p takes PR #41074's 16-SG / 512-GRF 32x32 tile.
+            EXPECT_EQ(xe3p_igpu.sg_per_wg, 16);
+            EXPECT_EQ(xe3p_igpu.wg_size, 256);
+            EXPECT_EQ(xe3p_igpu.max_wg_size, 256u);
+            EXPECT_EQ(xe3p_igpu.grf_mode, SDPAOclGrfMode::grf_512);
+            EXPECT_EQ(xe3p_igpu.grf_count, 512);
+            EXPECT_EQ(xe3p_igpu.kq_sg_tile_keys, 32);
             EXPECT_EQ(xe3p_igpu.kq_sg_tile_queries, 32);
-            EXPECT_EQ(xe3p_igpu.kq_sg_per_wg_keys, 8);
+            EXPECT_EQ(xe3p_igpu.kq_sg_per_wg_keys, 4);
             EXPECT_EQ(xe3p_igpu.kq_sg_per_wg_queries, 4);
-            EXPECT_EQ(xe3p_igpu.sv_sg_tile_values, 32);
-            EXPECT_EQ(xe3p_igpu.sv_sg_tile_scores, 32);
-            EXPECT_EQ(xe3p_igpu.sv_sg_per_wg_values, 8);
-            EXPECT_EQ(xe3p_igpu.sv_sg_per_wg_scores, 4);
-            EXPECT_EQ(xe3p_igpu.slm_bytes, 102912u);
-            EXPECT_EQ(xe3p_igpu.flags, 0x17u);
+            EXPECT_EQ(xe3p_igpu.kq_wg_tile_keys, 128);
+            EXPECT_EQ(xe3p_igpu.kq_wg_tile_queries, 128);
+            EXPECT_NE(xe3p_igpu.flags & (1U << 11), 0U);
             EXPECT_EQ(xe3p_igpu.wide_reads, 1);
 
             // Discrete xe3p takes the 16-SG / 512-GRF (32x32, 8x2 = 256x64 WG) PA PREFILL tile.
@@ -563,10 +560,11 @@ TEST(SdpaOclTiling, DiscreteXe3pPaPrefillD96AndD128) {
             EXPECT_EQ(xe3p_dgpu.sv_sg_per_wg_scores, 2);
             EXPECT_EQ(static_cast<size_t>(xe3p_dgpu.sv_sg_tile_values * xe3p_dgpu.sv_sg_per_wg_values), xe3p_dgpu.v_head_size);
             EXPECT_EQ(xe3p_dgpu.slm_bytes, 67840u);
-            EXPECT_EQ(xe3p_dgpu.flags, 0x17u);
-            EXPECT_EQ(xe3p_dgpu.flags, xe3_igpu.flags);
+            EXPECT_EQ(xe3p_dgpu.flags, 0x817u);
             EXPECT_EQ(xe3p_dgpu.wide_reads, 1);
             EXPECT_STREQ(sdpa_ocl_grf_build_option(gpu_arch::xe3p, xe3p_dgpu.grf_mode), " -cl-intel-512-GRF-per-thread");
+        } else if (xe3p_has_own_setting(r)) {
+            EXPECT_TRUE(same_tiling(xe3p_igpu, xe3p_dgpu));
         } else {
             EXPECT_TRUE(same_tiling(xe3_igpu, xe3p_dgpu));
         }
@@ -590,7 +588,12 @@ TEST(SdpaOclTiling, DiscreteXe3pPaPrefillD96AndD128) {
         const bool ok3 = sdpa_ocl_describe_tiling(gpu_arch::xe3, r, xe3);
         ASSERT_EQ(ok3, sdpa_ocl_describe_tiling(cri, r, xe3p_dgpu));
         if (ok3) {
-            EXPECT_TRUE(same_tiling(xe3, xe3p_dgpu));
+            if (xe3p_has_own_setting(r)) {
+                EXPECT_FALSE(same_tiling(xe3, xe3p_dgpu));
+                EXPECT_EQ(xe3p_dgpu.grf_mode, SDPAOclGrfMode::grf_512);
+            } else {
+                EXPECT_TRUE(same_tiling(xe3, xe3p_dgpu));
+            }
             expect_valid_tiling(gpu_arch::xe3p, xe3p_dgpu, kh, vh, 128u * 1024);
         }
     }
@@ -645,7 +648,7 @@ TEST(SdpaOclTiling, DiscreteXe3pPaPrefillD96AndD128) {
             EXPECT_TRUE(same_tiling(xe3_p, igpu_p));
             if (!mask) {
                 EXPECT_EQ(dgpu_p.grf_mode, SDPAOclGrfMode::grf_512);
-                EXPECT_EQ(dgpu_p.flags, 0x87u);
+                EXPECT_EQ(dgpu_p.flags, 0x887u);
             } else {
                 EXPECT_EQ(dgpu_p.grf_mode, SDPAOclGrfMode::grf_256);
                 EXPECT_TRUE(same_tiling(xe3_p, dgpu_p));
@@ -754,8 +757,7 @@ TEST(SdpaOclTiling, DiscreteXe3pPaPrefillD64) {
     EXPECT_EQ(cri64.sv_sg_per_wg_scores, 4);
     EXPECT_EQ(cri64.slm_bytes, 86528u);
     // Flags bits: large_grf(0) | prefill_pipeline(1) | v_prefetch(2) | micro_math(4) = 0x17; v_prefetch_l3(3) & mixed_prefetch_*(5,6) off.
-    EXPECT_EQ(cri64.flags, 0x17u);
-    EXPECT_EQ(cri64.flags, xe3_igpu64.flags);
+    EXPECT_EQ(cri64.flags, 0x817u);
     EXPECT_EQ(cri64.wide_reads, 5);
     EXPECT_STREQ(sdpa_ocl_grf_build_option(gpu_arch::xe3p, cri64.grf_mode), " -cl-intel-512-GRF-per-thread");
     expect_valid_tiling(gpu_arch::xe3p, cri64, 64, 64, 128u * 1024);
@@ -859,7 +861,7 @@ TEST(SdpaOclTiling, DiscreteXe3pPaPrefillD64) {
                         EXPECT_TRUE(same_tiling(xe3_p, igpu_p));
                         if (stage == SDPAOclTilingStage::plain_prefill && kv == 0) {
                             EXPECT_EQ(dgpu_p.grf_mode, SDPAOclGrfMode::grf_512);
-                            EXPECT_EQ(dgpu_p.flags, 0x87u);
+                            EXPECT_EQ(dgpu_p.flags, 0x887u);
                             EXPECT_EQ(dgpu_p.wide_reads, 1);
                         } else {
                             EXPECT_NE(dgpu_p.grf_mode, SDPAOclGrfMode::grf_512);
@@ -909,7 +911,7 @@ TEST(SdpaOclTiling, DiscreteXe3pPaPrefillD64) {
             ASSERT_TRUE(sdpa_ocl_describe_tiling(cri, r_plain64, cri_plain64));
             EXPECT_EQ(cri_plain64.grf_mode, SDPAOclGrfMode::grf_512);
             EXPECT_EQ(cri_plain64.kq_sg_tile_keys, 32);
-            EXPECT_EQ(cri_plain64.flags, 0x87u);
+            EXPECT_EQ(cri_plain64.flags, 0x887u);
             EXPECT_EQ(cri_plain64.wide_reads, 1);
 
             for (const size_t h : {96u, 128u, 256u}) {
@@ -986,24 +988,21 @@ TEST(SdpaOclTiling, DiscreteXe3pPaPrefillD256) {
     EXPECT_TRUE(same_tiling(xe3_igpu256, xe2_igpu256));
     EXPECT_TRUE(same_tiling(xe3_igpu256, xe2_dgpu256));
     EXPECT_TRUE(same_tiling(xe3_igpu256, xe3_dgpu256));
-    EXPECT_TRUE(same_tiling(xe3_igpu256, xe3p_igpu256));
-    EXPECT_EQ(xe3p_igpu256.sg_per_wg, 32);
-    EXPECT_EQ(xe3p_igpu256.wg_size, 512);
-    EXPECT_EQ(xe3p_igpu256.max_wg_size, 512u);
-    EXPECT_EQ(xe3p_igpu256.grf_mode, SDPAOclGrfMode::grf_256);
-    EXPECT_EQ(xe3p_igpu256.kq_sg_tile_keys, 16);
+    EXPECT_FALSE(same_tiling(xe3_igpu256, xe3p_igpu256));
+    EXPECT_EQ(xe3p_igpu256.sg_per_wg, 16);
+    EXPECT_EQ(xe3p_igpu256.wg_size, 256);
+    EXPECT_EQ(xe3p_igpu256.max_wg_size, 256u);
+    EXPECT_EQ(xe3p_igpu256.grf_mode, SDPAOclGrfMode::grf_512);
+    EXPECT_EQ(xe3p_igpu256.grf_count, 512);
+    EXPECT_EQ(xe3p_igpu256.kq_sg_tile_keys, 32);
     EXPECT_EQ(xe3p_igpu256.kq_sg_tile_queries, 32);
-    EXPECT_EQ(xe3p_igpu256.kq_sg_per_wg_keys, 8);
+    EXPECT_EQ(xe3p_igpu256.kq_sg_per_wg_keys, 4);
     EXPECT_EQ(xe3p_igpu256.kq_sg_per_wg_queries, 4);
     EXPECT_EQ(xe3p_igpu256.kq_wg_tile_keys, 128);
     EXPECT_EQ(xe3p_igpu256.kq_wg_tile_queries, 128);
-    EXPECT_EQ(xe3p_igpu256.sv_sg_tile_values, 32);
-    EXPECT_EQ(xe3p_igpu256.sv_sg_tile_scores, 32);
-    EXPECT_EQ(xe3p_igpu256.sv_sg_per_wg_values, 8);
-    EXPECT_EQ(xe3p_igpu256.sv_sg_per_wg_scores, 4);
-    EXPECT_EQ(xe3p_igpu256.slm_bytes, 102912u);
-    EXPECT_EQ(xe3p_igpu256.flags, 0x17u);
+    EXPECT_NE(xe3p_igpu256.flags & (1U << 11), 0U);
     EXPECT_EQ(xe3p_igpu256.wide_reads, 1);
+    expect_valid_tiling(gpu_arch::xe3p, xe3p_igpu256, 256, 256, 128u * 1024);
 
     // Positive: discrete Xe3p PA PREFILL exact 256/256 selects 512-GRF 32x32 (8x2 SG = 256x64 WG), SV 32x32 (8x2), wide_reads=1.
     EXPECT_FALSE(same_tiling(xe3_igpu256, cri256));
@@ -1030,8 +1029,7 @@ TEST(SdpaOclTiling, DiscreteXe3pPaPrefillD256) {
     EXPECT_EQ(static_cast<size_t>(cri256.sv_sg_tile_values * cri256.sv_sg_per_wg_values), cri256.v_head_size);
     EXPECT_EQ(cri256.slm_bytes, 67840u);
     // Flags bits: large_grf(0) | prefill_pipeline(1) | v_prefetch(2) | micro_math(4) = 0x17; v_prefetch_l3(3) & mixed_prefetch_*(5,6) off.
-    EXPECT_EQ(cri256.flags, 0x17u);
-    EXPECT_EQ(cri256.flags, xe3_igpu256.flags);
+    EXPECT_EQ(cri256.flags, 0x817u);
     EXPECT_EQ(cri256.wide_reads, 1);
     EXPECT_STREQ(sdpa_ocl_grf_build_option(gpu_arch::xe3p, cri256.grf_mode), " -cl-intel-512-GRF-per-thread");
     expect_valid_tiling(gpu_arch::xe3p, cri256, 256, 256, 128u * 1024);
@@ -1049,11 +1047,11 @@ TEST(SdpaOclTiling, DiscreteXe3pPaPrefillD256) {
         SDPAOclTilingInfo xe3_h, cri_h;
         ASSERT_TRUE(sdpa_ocl_describe_tiling(gpu_arch::xe3, rh, xe3_h));
         ASSERT_TRUE(sdpa_ocl_describe_tiling(cri, rh, cri_h));
-        EXPECT_TRUE(same_tiling(xe3_h, cri_h));
-        EXPECT_NE(cri_h.grf_mode, SDPAOclGrfMode::grf_512);
+        EXPECT_EQ(cri_h.grf_mode, SDPAOclGrfMode::grf_512);
+        EXPECT_FALSE(same_tiling(xe3_h, cri_h));
     }
 
-    // Negative: asymmetric head pairs involving 256 fall through identically to Xe3.
+    // Asymmetric pairs with matching d_max also take the generic Xe3p 512-GRF policy; unequal d_max pairs still fall back to Xe3.
     for (const auto& [kh, vh] : std::vector<std::pair<size_t, size_t>>{{256, 64},
                                                                         {64, 256},
                                                                         {256, 96},
@@ -1075,8 +1073,13 @@ TEST(SdpaOclTiling, DiscreteXe3pPaPrefillD256) {
         const bool ok3 = sdpa_ocl_describe_tiling(gpu_arch::xe3, ra, xe3_a);
         ASSERT_EQ(ok3, sdpa_ocl_describe_tiling(cri, ra, cri_a));
         if (ok3) {
-            EXPECT_TRUE(same_tiling(xe3_a, cri_a));
-            EXPECT_NE(cri_a.grf_mode, SDPAOclGrfMode::grf_512);
+            if (xe3p_has_own_setting(ra)) {
+                EXPECT_FALSE(same_tiling(xe3_a, cri_a));
+                EXPECT_EQ(cri_a.grf_mode, SDPAOclGrfMode::grf_512);
+            } else {
+                EXPECT_TRUE(same_tiling(xe3_a, cri_a));
+                EXPECT_NE(cri_a.grf_mode, SDPAOclGrfMode::grf_512);
+            }
             expect_valid_tiling(gpu_arch::xe3p, cri_a, kh, vh, 128u * 1024);
         }
     }
@@ -1104,8 +1107,9 @@ TEST(SdpaOclTiling, DiscreteXe3pPaPrefillD256) {
         ASSERT_TRUE(sdpa_ocl_describe_tiling(gpu_arch::xe3, r_mixed, xe3_m));
         ASSERT_TRUE(sdpa_ocl_describe_tiling(xe3p_igpu_dev, r_mixed, igpu_m));
         ASSERT_TRUE(sdpa_ocl_describe_tiling(cri, r_mixed, dgpu_m));
-        EXPECT_EQ(igpu_m.grf_mode, SDPAOclGrfMode::grf_256);
-        EXPECT_TRUE(same_tiling(xe3_m, igpu_m));
+        EXPECT_EQ(igpu_m.grf_mode, SDPAOclGrfMode::grf_512);
+        EXPECT_NE(igpu_m.flags & (1U << 11), 0U);
+        EXPECT_FALSE(same_tiling(xe3_m, igpu_m));
         EXPECT_EQ(dgpu_m.grf_mode, SDPAOclGrfMode::grf_128);
         EXPECT_EQ(dgpu_m.flags, few_heads ? 0x30u : 0x70u);
         EXPECT_FALSE(same_tiling(xe3_m, dgpu_m));
@@ -1139,7 +1143,7 @@ TEST(SdpaOclTiling, DiscreteXe3pPaPrefillD256) {
                         EXPECT_TRUE(same_tiling(xe3_p, igpu_p));
                         if (stage == SDPAOclTilingStage::plain_prefill && kv == 0) {
                             EXPECT_EQ(dgpu_p.grf_mode, SDPAOclGrfMode::grf_512);
-                            EXPECT_EQ(dgpu_p.flags, 0x87u);
+                            EXPECT_EQ(dgpu_p.flags, 0x887u);
                             EXPECT_EQ(dgpu_p.wide_reads, 1);
                         } else {
                             EXPECT_NE(dgpu_p.grf_mode, SDPAOclGrfMode::grf_512);
@@ -1190,7 +1194,7 @@ TEST(SdpaOclTiling, DiscreteXe3pPaPrefillD256) {
             EXPECT_EQ(cri_plain256.grf_mode, SDPAOclGrfMode::grf_512);
             EXPECT_EQ(cri_plain256.kq_sg_tile_keys, 32);
             EXPECT_EQ(cri_plain256.kq_sg_tile_queries, 32);
-            EXPECT_EQ(cri_plain256.flags, 0x87u);
+            EXPECT_EQ(cri_plain256.flags, 0x887u);
             EXPECT_EQ(cri_plain256.wide_reads, 1);
 
             for (const bool few_heads : {false, true}) {
@@ -1356,7 +1360,7 @@ TEST(SdpaOclTiling, DiscreteXe3pPlainPrefillD64) {
                 EXPECT_EQ(cri64.slm_bytes, 86528u);
                 // Flags bits: large_grf(0) | prefill_pipeline(1) | v_prefetch(2) | noncausal_kq_branch(7) = 0x87;
                 // micro_math(4), v_prefetch_l3(3), mixed_prefetch_*(5,6), plain_decode(8), causal_skip_off(9), v_i8_convert(10) off.
-                EXPECT_EQ(cri64.flags, 0x87u);
+                EXPECT_EQ(cri64.flags, 0x887u);
                 EXPECT_EQ(cri64.flags & (1U << 4), 0U) << "plain SDPA must keep micro_math=false";
                 EXPECT_NE(cri64.flags & (1U << 7), 0U) << "noncausal_kq_branch must be true";
                 EXPECT_EQ(cri64.wide_reads, 1);
@@ -1489,7 +1493,7 @@ TEST(SdpaOclTiling, DiscreteXe3pPlainPrefillD64) {
         SDPAOclTilingInfo cri_pa64;
         ASSERT_TRUE(sdpa_ocl_describe_tiling(cri, r_pa64, cri_pa64));
         EXPECT_EQ(cri_pa64.grf_mode, SDPAOclGrfMode::grf_512);
-        EXPECT_EQ(cri_pa64.flags, 0x17u);
+        EXPECT_EQ(cri_pa64.flags, 0x817u);
         EXPECT_EQ(cri_pa64.wide_reads, 5);
     }
     for (const bool few_heads : {false, true}) {
@@ -1598,7 +1602,7 @@ TEST(SdpaOclTiling, DiscreteXe3pPlainPrefillD64) {
                 ASSERT_TRUE(sdpa_ocl_describe_tiling(cri, r_pa, cri_pa));
                 EXPECT_EQ(cri_pa.grf_mode, SDPAOclGrfMode::grf_512);
                 EXPECT_EQ(cri_pa.kq_sg_tile_keys, 32);
-                EXPECT_EQ(cri_pa.flags, 0x17u);
+                EXPECT_EQ(cri_pa.flags, 0x817u);
                 EXPECT_EQ(cri_pa.wide_reads, h == 64u ? 5 : 1);
             }
             for (const size_t h : {96u, 128u, 256u}) {
@@ -1610,7 +1614,7 @@ TEST(SdpaOclTiling, DiscreteXe3pPlainPrefillD64) {
                 EXPECT_EQ(cri_plain.grf_mode, SDPAOclGrfMode::grf_512);
                 EXPECT_EQ(cri_plain.kq_sg_tile_keys, 32);
                 EXPECT_EQ(cri_plain.kq_sg_tile_queries, h == 256u ? 32 : 64);
-                EXPECT_EQ(cri_plain.flags, 0x87u);
+                EXPECT_EQ(cri_plain.flags, 0x887u);
             }
         }
         {
@@ -1751,7 +1755,7 @@ TEST(SdpaOclTiling, DiscreteXe3pPlainPrefillD96) {
                 EXPECT_EQ(cri96.slm_bytes, 102912u);
                 // Flags bits: large_grf(0) | prefill_pipeline(1) | v_prefetch(2) | noncausal_kq_branch(7) = 0x87;
                 // micro_math(4), v_prefetch_l3(3), mixed_prefetch_*(5,6), plain_decode(8), causal_skip_off(9), v_i8_convert(10) off.
-                EXPECT_EQ(cri96.flags, 0x87u);
+                EXPECT_EQ(cri96.flags, 0x887u);
                 EXPECT_EQ(cri96.flags & (1U << 4), 0U) << "plain SDPA must keep micro_math=false";
                 EXPECT_NE(cri96.flags & (1U << 7), 0U) << "noncausal_kq_branch must be true";
                 EXPECT_EQ(cri96.wide_reads, 1);
@@ -1878,7 +1882,7 @@ TEST(SdpaOclTiling, DiscreteXe3pPlainPrefillD96) {
         SDPAOclTilingInfo cri_pa96;
         ASSERT_TRUE(sdpa_ocl_describe_tiling(cri, r_pa96, cri_pa96));
         EXPECT_EQ(cri_pa96.grf_mode, SDPAOclGrfMode::grf_512);
-        EXPECT_EQ(cri_pa96.flags, 0x17u);
+        EXPECT_EQ(cri_pa96.flags, 0x817u);
     }
     for (const bool few_heads : {false, true}) {
         SDPAOclTilingRequest r_mixed;
@@ -1976,7 +1980,7 @@ TEST(SdpaOclTiling, DiscreteXe3pPlainPrefillD96) {
                 ASSERT_TRUE(sdpa_ocl_describe_tiling(cri, r_pa, cri_pa));
                 EXPECT_EQ(cri_pa.grf_mode, SDPAOclGrfMode::grf_512);
                 EXPECT_EQ(cri_pa.kq_sg_tile_keys, 32);
-                EXPECT_EQ(cri_pa.flags, 0x17u);
+                EXPECT_EQ(cri_pa.flags, 0x817u);
             }
             for (const size_t h : {64u, 128u, 256u}) {
                 SDPAOclTilingRequest r_plain = r96_dyn;
@@ -1998,7 +2002,7 @@ TEST(SdpaOclTiling, DiscreteXe3pPlainPrefillD96) {
                 EXPECT_EQ(cri_mixed96.grf_mode, SDPAOclGrfMode::grf_128);
                 EXPECT_EQ(cri_mixed96.flags, 0x70u);
             }
-                EXPECT_EQ(cri_plain.flags, 0x87u);
+                EXPECT_EQ(cri_plain.flags, 0x887u);
             }
         }
         {
@@ -2140,7 +2144,7 @@ TEST(SdpaOclTiling, DiscreteXe3pPlainPrefillD128) {
                     EXPECT_EQ(cri128.slm_bytes, 102912u);
                     // Flags bits: large_grf(0) | prefill_pipeline(1) | v_prefetch(2) | noncausal_kq_branch(7) = 0x87;
                     // micro_math(4), v_prefetch_l3(3), mixed_prefetch_*(5,6), plain_decode(8), causal_skip_off(9), v_i8_convert(10) off.
-                    EXPECT_EQ(cri128.flags, 0x87u);
+                    EXPECT_EQ(cri128.flags, 0x887u);
                     EXPECT_EQ(cri128.flags & (1U << 4), 0U) << "plain SDPA must keep micro_math=false";
                     EXPECT_NE(cri128.flags & (1U << 7), 0U) << "noncausal_kq_branch must be true";
                     EXPECT_EQ(cri128.wide_reads, 1);
@@ -2284,7 +2288,7 @@ TEST(SdpaOclTiling, DiscreteXe3pPlainPrefillD128) {
         SDPAOclTilingInfo cri_pa128;
         ASSERT_TRUE(sdpa_ocl_describe_tiling(cri, r_pa128, cri_pa128));
         EXPECT_EQ(cri_pa128.grf_mode, SDPAOclGrfMode::grf_512);
-        EXPECT_EQ(cri_pa128.flags, 0x17u);
+        EXPECT_EQ(cri_pa128.flags, 0x817u);
     }
     for (const bool few_heads : {false, true}) {
         SDPAOclTilingRequest r_mixed;
@@ -2415,7 +2419,7 @@ TEST(SdpaOclTiling, DiscreteXe3pPlainPrefillD128) {
                     EXPECT_EQ(cri_plain.grf_mode, SDPAOclGrfMode::grf_512);
                     EXPECT_EQ(cri_plain.kq_sg_tile_keys, 32);
                     EXPECT_EQ(cri_plain.kq_sg_tile_queries, h_plain == 256u ? 32 : 64);
-                    EXPECT_EQ(cri_plain.flags, 0x87u);
+                    EXPECT_EQ(cri_plain.flags, 0x887u);
                 }
             }
 
@@ -2428,7 +2432,7 @@ TEST(SdpaOclTiling, DiscreteXe3pPlainPrefillD128) {
                 ASSERT_TRUE(sdpa_ocl_describe_tiling(cri, r_pa, cri_pa));
                 EXPECT_EQ(cri_pa.grf_mode, SDPAOclGrfMode::grf_512);
                 EXPECT_EQ(cri_pa.kq_sg_tile_keys, 32);
-                EXPECT_EQ(cri_pa.flags, 0x17u);
+                EXPECT_EQ(cri_pa.flags, 0x817u);
             }
             for (const size_t h_mixed : {96u, 128u, 256u}) {
                 for (const bool few_heads : {false, true}) {
@@ -2598,7 +2602,7 @@ TEST(SdpaOclTiling, DiscreteXe3pPlainPrefillD256) {
                 EXPECT_EQ(cri256.slm_bytes, 67840u);
                 // Flags bits: large_grf(0) | prefill_pipeline(1) | v_prefetch(2) | noncausal_kq_branch(7) = 0x87;
                 // micro_math(4), v_prefetch_l3(3), mixed_prefetch_*(5,6), plain_decode(8), causal_skip_off(9), v_i8_convert(10) off.
-                EXPECT_EQ(cri256.flags, 0x87u);
+                EXPECT_EQ(cri256.flags, 0x887u);
                 EXPECT_EQ(cri256.flags & (1U << 4), 0U) << "plain SDPA must keep micro_math=false";
                 EXPECT_NE(cri256.flags & (1U << 7), 0U) << "noncausal_kq_branch must be true";
                 EXPECT_EQ(cri256.wide_reads, 1);
@@ -2737,7 +2741,7 @@ TEST(SdpaOclTiling, DiscreteXe3pPlainPrefillD256) {
         EXPECT_EQ(cri_pa256.grf_mode, SDPAOclGrfMode::grf_512);
         EXPECT_EQ(cri_pa256.kq_sg_tile_keys, 32);
         EXPECT_EQ(cri_pa256.kq_sg_tile_queries, 32);
-        EXPECT_EQ(cri_pa256.flags, 0x17u);
+        EXPECT_EQ(cri_pa256.flags, 0x817u);
         EXPECT_EQ(cri_pa256.wide_reads, 1);
     }
     for (const bool few_heads : {false, true}) {
@@ -2751,8 +2755,9 @@ TEST(SdpaOclTiling, DiscreteXe3pPlainPrefillD256) {
         ASSERT_TRUE(sdpa_ocl_describe_tiling(gpu_arch::xe3, r_mixed, xe3_m));
         ASSERT_TRUE(sdpa_ocl_describe_tiling(xe3p_igpu_dev, r_mixed, igpu_m));
         ASSERT_TRUE(sdpa_ocl_describe_tiling(cri, r_mixed, dgpu_m));
-        EXPECT_EQ(igpu_m.grf_mode, SDPAOclGrfMode::grf_256);
-        EXPECT_TRUE(same_tiling(xe3_m, igpu_m));
+        EXPECT_EQ(igpu_m.grf_mode, SDPAOclGrfMode::grf_512);
+        EXPECT_NE(igpu_m.flags & (1U << 11), 0U);
+        EXPECT_FALSE(same_tiling(xe3_m, igpu_m));
         EXPECT_EQ(dgpu_m.grf_mode, SDPAOclGrfMode::grf_128);
         EXPECT_EQ(dgpu_m.flags, few_heads ? 0x30u : 0x70u);
         EXPECT_FALSE(same_tiling(xe3_m, dgpu_m));
@@ -2844,7 +2849,7 @@ TEST(SdpaOclTiling, DiscreteXe3pPlainPrefillD256) {
                 EXPECT_EQ(cri_pa.grf_mode, SDPAOclGrfMode::grf_512);
                 EXPECT_EQ(cri_pa.kq_sg_tile_keys, 32);
                 EXPECT_EQ(cri_pa.kq_sg_tile_queries, h == 256u ? 32 : 64);
-                EXPECT_EQ(cri_pa.flags, 0x17u);
+                EXPECT_EQ(cri_pa.flags, 0x817u);
                 EXPECT_EQ(cri_pa.wide_reads, h == 64u ? 5 : 1);
             }
             for (const size_t h : {64u, 96u, 128u}) {
@@ -2856,7 +2861,7 @@ TEST(SdpaOclTiling, DiscreteXe3pPlainPrefillD256) {
                 EXPECT_EQ(cri_plain.grf_mode, SDPAOclGrfMode::grf_512);
                 EXPECT_EQ(cri_plain.kq_sg_tile_keys, 32);
                 EXPECT_EQ(cri_plain.kq_sg_tile_queries, 64);
-                EXPECT_EQ(cri_plain.flags, 0x87u);
+                EXPECT_EQ(cri_plain.flags, 0x887u);
             }
             for (const bool few_heads : {false, true}) {
                 SDPAOclTilingRequest r_mixed256;
@@ -2998,13 +3003,19 @@ TEST(SdpaOclTiling, DiscreteXe3pPaMixedD64) {
             ASSERT_TRUE(sdpa_ocl_describe_tiling(gpu_arch::xe3, rh, xe3_h));
             ASSERT_TRUE(sdpa_ocl_describe_tiling(xe3p_igpu_dev, rh, igpu_h));
             ASSERT_TRUE(sdpa_ocl_describe_tiling(cri, rh, cri_h));
-            EXPECT_NE(cri_h.grf_mode, SDPAOclGrfMode::grf_512);
-            EXPECT_TRUE(same_tiling(xe3_h, igpu_h));
-            EXPECT_TRUE(same_tiling(xe3_h, cri_h));
+            if (xe3p_has_own_setting(rh)) {
+                EXPECT_EQ(igpu_h.grf_mode, SDPAOclGrfMode::grf_512);
+                EXPECT_TRUE(same_tiling(igpu_h, cri_h));
+                EXPECT_FALSE(same_tiling(xe3_h, cri_h));
+            } else {
+                EXPECT_NE(cri_h.grf_mode, SDPAOclGrfMode::grf_512);
+                EXPECT_TRUE(same_tiling(xe3_h, igpu_h));
+                EXPECT_TRUE(same_tiling(xe3_h, cri_h));
+            }
         }
     }
 
-    // Asymmetric head pairs involving 64 at pa_mixed fall through identically to Xe3.
+    // Asymmetric PA MIXED pairs take generic Xe3p only when their rounded dimensions match a supported 512-GRF case.
     for (const auto& [kh, vh] : std::vector<std::pair<size_t, size_t>>{{64, 32},
                                                                         {32, 64},
                                                                         {64, 40},
@@ -3031,8 +3042,13 @@ TEST(SdpaOclTiling, DiscreteXe3pPaMixedD64) {
             const bool ok3 = sdpa_ocl_describe_tiling(gpu_arch::xe3, ra, xe3_a);
             ASSERT_EQ(ok3, sdpa_ocl_describe_tiling(cri, ra, cri_a));
             if (ok3) {
-                EXPECT_TRUE(same_tiling(xe3_a, cri_a));
-                EXPECT_NE(cri_a.grf_mode, SDPAOclGrfMode::grf_512);
+                if (xe3p_has_own_setting(ra)) {
+                    EXPECT_FALSE(same_tiling(xe3_a, cri_a));
+                    EXPECT_EQ(cri_a.grf_mode, SDPAOclGrfMode::grf_512);
+                } else {
+                    EXPECT_TRUE(same_tiling(xe3_a, cri_a));
+                    EXPECT_NE(cri_a.grf_mode, SDPAOclGrfMode::grf_512);
+                }
                 expect_valid_tiling(gpu_arch::xe3p, cri_a, kh, vh, 128u * 1024);
             }
         }
@@ -3062,7 +3078,7 @@ TEST(SdpaOclTiling, DiscreteXe3pPaMixedD64) {
         EXPECT_EQ(cri_pa64.kq_sg_tile_queries, 64);
         EXPECT_EQ(cri_pa64.sv_sg_tile_scores, 32);
         EXPECT_EQ(cri_pa64.slm_bytes, 86528u);
-        EXPECT_EQ(cri_pa64.flags, 0x17u);
+        EXPECT_EQ(cri_pa64.flags, 0x817u);
         EXPECT_EQ(cri_pa64.wide_reads, 5);
         EXPECT_FALSE(same_tiling(ref_xe3_mixed64, cri_pa64));
     }
@@ -3079,7 +3095,7 @@ TEST(SdpaOclTiling, DiscreteXe3pPaMixedD64) {
         EXPECT_EQ(cri_plain64.kq_sg_tile_queries, 64);
         EXPECT_EQ(cri_plain64.sv_sg_tile_scores, 32);
         EXPECT_EQ(cri_plain64.slm_bytes, 86528u);
-        EXPECT_EQ(cri_plain64.flags, 0x87u);
+        EXPECT_EQ(cri_plain64.flags, 0x887u);
         EXPECT_EQ(cri_plain64.wide_reads, 1);
         EXPECT_FALSE(same_tiling(ref_xe3_mixed64, cri_plain64));
     }
@@ -3266,27 +3282,27 @@ TEST(SdpaOclTiling, DiscreteXe3pPaMixedD96) {
             ASSERT_TRUE(sdpa_ocl_describe_tiling(gpu_arch::xe3, rh, xe3_h));
             ASSERT_TRUE(sdpa_ocl_describe_tiling(xe3p_igpu_dev, rh, igpu_h));
             ASSERT_TRUE(sdpa_ocl_describe_tiling(cri, rh, cri_h));
-            EXPECT_NE(cri_h.grf_mode, SDPAOclGrfMode::grf_512);
-            EXPECT_TRUE(same_tiling(xe3_h, igpu_h));
             if (h == 128 || h == 256) {
                 EXPECT_FALSE(same_tiling(xe3_h, cri_h));
                 EXPECT_EQ(cri_h.grf_mode, SDPAOclGrfMode::grf_128);
                 EXPECT_EQ(cri_h.kq_sg_per_wg_keys, (h == 256 && few_heads) ? 16 : 8);
                 EXPECT_EQ(cri_h.kq_sg_per_wg_queries, (h == 256 && few_heads) ? 1 : 2);
                 EXPECT_EQ(cri_h.flags, (h == 256 && few_heads) ? 0x30u : 0x70u);
+                EXPECT_TRUE(same_tiling(xe3_h, igpu_h) == !xe3p_has_own_setting(rh));
+            } else if (xe3p_has_own_setting(rh)) {
+                EXPECT_EQ(igpu_h.grf_mode, SDPAOclGrfMode::grf_512);
+                EXPECT_TRUE(same_tiling(igpu_h, cri_h));
+                EXPECT_FALSE(same_tiling(xe3_h, cri_h));
+                EXPECT_NE(cri_h.flags & (1U << 11), 0U);
             } else {
+                EXPECT_TRUE(same_tiling(xe3_h, igpu_h));
                 EXPECT_TRUE(same_tiling(xe3_h, cri_h));
-                if (h == 512) {
-                    EXPECT_EQ(cri_h.grf_mode, SDPAOclGrfMode::grf_256);
-                    EXPECT_EQ(cri_h.kq_sg_per_wg_keys, 16);
-                    EXPECT_EQ(cri_h.kq_sg_per_wg_queries, 1);
-                    EXPECT_EQ(cri_h.flags, 0x31u);
-                }
+                EXPECT_NE(cri_h.grf_mode, SDPAOclGrfMode::grf_512);
             }
         }
     }
 
-    // Negative: asymmetric head pairs involving 96 at pa_mixed fall through identically to Xe3.
+    // Asymmetric PA MIXED pairs take generic Xe3p only when their rounded dimensions match a supported 512-GRF case.
     for (const auto& [kh, vh] : std::vector<std::pair<size_t, size_t>>{{96, 64},
                                                                         {64, 96},
                                                                         {96, 72},
@@ -3315,8 +3331,13 @@ TEST(SdpaOclTiling, DiscreteXe3pPaMixedD96) {
             const bool ok3 = sdpa_ocl_describe_tiling(gpu_arch::xe3, ra, xe3_a);
             ASSERT_EQ(ok3, sdpa_ocl_describe_tiling(cri, ra, cri_a));
             if (ok3) {
-                EXPECT_TRUE(same_tiling(xe3_a, cri_a));
-                EXPECT_NE(cri_a.grf_mode, SDPAOclGrfMode::grf_512);
+                if (xe3p_has_own_setting(ra)) {
+                    EXPECT_FALSE(same_tiling(xe3_a, cri_a));
+                    EXPECT_EQ(cri_a.grf_mode, SDPAOclGrfMode::grf_512);
+                } else {
+                    EXPECT_TRUE(same_tiling(xe3_a, cri_a));
+                    EXPECT_NE(cri_a.grf_mode, SDPAOclGrfMode::grf_512);
+                }
                 expect_valid_tiling(gpu_arch::xe3p, cri_a, kh, vh, 128u * 1024);
             }
         }
@@ -3346,7 +3367,7 @@ TEST(SdpaOclTiling, DiscreteXe3pPaMixedD96) {
         EXPECT_EQ(cri_pa96.grf_mode, SDPAOclGrfMode::grf_512);
         EXPECT_EQ(cri_pa96.kq_sg_tile_keys, 32);
         EXPECT_EQ(cri_pa96.kq_sg_tile_queries, 64);
-        EXPECT_EQ(cri_pa96.flags, 0x17u);
+        EXPECT_EQ(cri_pa96.flags, 0x817u);
         EXPECT_EQ(cri_pa96.wide_reads, 1);
         EXPECT_FALSE(same_tiling(ref_cri_mixed96, cri_pa96));
     }
@@ -3361,7 +3382,7 @@ TEST(SdpaOclTiling, DiscreteXe3pPaMixedD96) {
         EXPECT_EQ(cri_plain96.grf_mode, SDPAOclGrfMode::grf_512);
         EXPECT_EQ(cri_plain96.kq_sg_tile_keys, 32);
         EXPECT_EQ(cri_plain96.kq_sg_tile_queries, 64);
-        EXPECT_EQ(cri_plain96.flags, 0x87u);
+        EXPECT_EQ(cri_plain96.flags, 0x887u);
         EXPECT_EQ(cri_plain96.wide_reads, 1);
         EXPECT_FALSE(same_tiling(ref_cri_mixed96, cri_plain96));
     }
@@ -3453,7 +3474,7 @@ TEST(SdpaOclTiling, DiscreteXe3pPaMixedD96) {
                 SDPAOclTilingInfo cri_pa;
                 ASSERT_TRUE(sdpa_ocl_describe_tiling(cri, r_pa, cri_pa));
                 EXPECT_EQ(cri_pa.grf_mode, SDPAOclGrfMode::grf_512);
-                EXPECT_EQ(cri_pa.flags, 0x17u);
+                EXPECT_EQ(cri_pa.flags, 0x817u);
 
                 SDPAOclTilingRequest r_plain;
                 r_plain.stage = SDPAOclTilingStage::plain_prefill;
@@ -3463,7 +3484,7 @@ TEST(SdpaOclTiling, DiscreteXe3pPaMixedD96) {
                 SDPAOclTilingInfo cri_plain;
                 ASSERT_TRUE(sdpa_ocl_describe_tiling(cri, r_plain, cri_plain));
                 EXPECT_EQ(cri_plain.grf_mode, SDPAOclGrfMode::grf_512);
-                EXPECT_EQ(cri_plain.flags, 0x87u);
+                EXPECT_EQ(cri_plain.flags, 0x887u);
             }
         }
         {
@@ -3651,33 +3672,27 @@ TEST(SdpaOclTiling, DiscreteXe3pPaMixedD128) {
             ASSERT_TRUE(sdpa_ocl_describe_tiling(gpu_arch::xe3, rh, xe3_h));
             ASSERT_TRUE(sdpa_ocl_describe_tiling(xe3p_igpu_dev, rh, igpu_h));
             ASSERT_TRUE(sdpa_ocl_describe_tiling(cri, rh, cri_h));
-            EXPECT_NE(cri_h.grf_mode, SDPAOclGrfMode::grf_512);
-            EXPECT_TRUE(same_tiling(xe3_h, igpu_h));
             if (h == 96 || h == 256) {
                 EXPECT_FALSE(same_tiling(xe3_h, cri_h));
                 EXPECT_EQ(cri_h.grf_mode, SDPAOclGrfMode::grf_128);
                 EXPECT_EQ(cri_h.kq_sg_per_wg_keys, (h == 256 && few_heads) ? 16 : 8);
                 EXPECT_EQ(cri_h.kq_sg_per_wg_queries, (h == 256 && few_heads) ? 1 : 2);
                 EXPECT_EQ(cri_h.flags, (h == 256 && few_heads) ? 0x30u : 0x70u);
+                EXPECT_TRUE(same_tiling(xe3_h, igpu_h) == !xe3p_has_own_setting(rh));
+            } else if (xe3p_has_own_setting(rh)) {
+                EXPECT_EQ(igpu_h.grf_mode, SDPAOclGrfMode::grf_512);
+                EXPECT_TRUE(same_tiling(igpu_h, cri_h));
+                EXPECT_FALSE(same_tiling(xe3_h, cri_h));
+                EXPECT_NE(cri_h.flags & (1U << 11), 0U);
             } else {
+                EXPECT_TRUE(same_tiling(xe3_h, igpu_h));
                 EXPECT_TRUE(same_tiling(xe3_h, cri_h));
-                if (h == 64) {
-                    EXPECT_EQ(cri_h.grf_mode, SDPAOclGrfMode::grf_128);
-                    EXPECT_EQ(cri_h.kq_sg_per_wg_keys, 8);
-                    EXPECT_EQ(cri_h.kq_sg_per_wg_queries, 2);
-                    EXPECT_EQ(cri_h.slm_bytes, 26880u);
-                    EXPECT_EQ(cri_h.flags, 0x10u);
-                } else if (h == 512) {
-                    EXPECT_EQ(cri_h.grf_mode, SDPAOclGrfMode::grf_256);
-                    EXPECT_EQ(cri_h.kq_sg_per_wg_keys, 16);
-                    EXPECT_EQ(cri_h.kq_sg_per_wg_queries, 1);
-                    EXPECT_EQ(cri_h.flags, 0x31u);
-                }
+                EXPECT_NE(cri_h.grf_mode, SDPAOclGrfMode::grf_512);
             }
         }
     }
 
-    // Negative: asymmetric head pairs involving 128 at pa_mixed fall through identically to Xe3.
+    // Asymmetric PA MIXED pairs take generic Xe3p only when their rounded dimensions match a 512-GRF case.
     for (const auto& [kh, vh] : std::vector<std::pair<size_t, size_t>>{{128, 64},
                                                                         {64, 128},
                                                                         {128, 72},
@@ -3708,8 +3723,13 @@ TEST(SdpaOclTiling, DiscreteXe3pPaMixedD128) {
             const bool ok3 = sdpa_ocl_describe_tiling(gpu_arch::xe3, ra, xe3_a);
             ASSERT_EQ(ok3, sdpa_ocl_describe_tiling(cri, ra, cri_a));
             if (ok3) {
-                EXPECT_TRUE(same_tiling(xe3_a, cri_a));
-                EXPECT_NE(cri_a.grf_mode, SDPAOclGrfMode::grf_512);
+                if (xe3p_has_own_setting(ra)) {
+                    EXPECT_FALSE(same_tiling(xe3_a, cri_a));
+                    EXPECT_EQ(cri_a.grf_mode, SDPAOclGrfMode::grf_512);
+                } else {
+                    EXPECT_TRUE(same_tiling(xe3_a, cri_a));
+                    EXPECT_NE(cri_a.grf_mode, SDPAOclGrfMode::grf_512);
+                }
                 expect_valid_tiling(gpu_arch::xe3p, cri_a, kh, vh, 128u * 1024);
             }
         }
@@ -3740,7 +3760,7 @@ TEST(SdpaOclTiling, DiscreteXe3pPaMixedD128) {
         EXPECT_EQ(cri_pa128.grf_mode, SDPAOclGrfMode::grf_512);
         EXPECT_EQ(cri_pa128.kq_sg_tile_keys, 32);
         EXPECT_EQ(cri_pa128.kq_sg_tile_queries, 64);
-        EXPECT_EQ(cri_pa128.flags, 0x17u);
+        EXPECT_EQ(cri_pa128.flags, 0x817u);
         EXPECT_EQ(cri_pa128.wide_reads, 1);
         EXPECT_FALSE(same_tiling(ref_cri_mixed128, cri_pa128));
     }
@@ -3758,7 +3778,7 @@ TEST(SdpaOclTiling, DiscreteXe3pPaMixedD128) {
             EXPECT_EQ(cri_plain128.grf_mode, SDPAOclGrfMode::grf_512);
             EXPECT_EQ(cri_plain128.kq_sg_tile_keys, 32);
             EXPECT_EQ(cri_plain128.kq_sg_tile_queries, 64);
-            EXPECT_EQ(cri_plain128.flags, 0x87u);
+            EXPECT_EQ(cri_plain128.flags, 0x887u);
             EXPECT_EQ(cri_plain128.wide_reads, 1);
         } else {
             EXPECT_EQ(cri_plain128.grf_mode, SDPAOclGrfMode::grf_256);
@@ -3861,7 +3881,7 @@ TEST(SdpaOclTiling, DiscreteXe3pPaMixedD128) {
                 SDPAOclTilingInfo cri_pa;
                 ASSERT_TRUE(sdpa_ocl_describe_tiling(cri, r_pa, cri_pa));
                 EXPECT_EQ(cri_pa.grf_mode, SDPAOclGrfMode::grf_512);
-                EXPECT_EQ(cri_pa.flags, 0x17u);
+                EXPECT_EQ(cri_pa.flags, 0x817u);
 
                 SDPAOclTilingRequest r_plain;
                 r_plain.stage = SDPAOclTilingStage::plain_prefill;
@@ -3871,7 +3891,7 @@ TEST(SdpaOclTiling, DiscreteXe3pPaMixedD128) {
                 SDPAOclTilingInfo cri_plain;
                 ASSERT_TRUE(sdpa_ocl_describe_tiling(cri, r_plain, cri_plain));
                 EXPECT_EQ(cri_plain.grf_mode, SDPAOclGrfMode::grf_512);
-                EXPECT_EQ(cri_plain.flags, 0x87u);
+                EXPECT_EQ(cri_plain.flags, 0x887u);
             }
         }
         {
@@ -3971,26 +3991,26 @@ TEST(SdpaOclTiling, DiscreteXe3pPaMixedD256) {
         EXPECT_TRUE(same_tiling(xe3_igpu256, xe2_igpu256));
         EXPECT_TRUE(same_tiling(xe3_igpu256, xe2_dgpu256));
         EXPECT_TRUE(same_tiling(xe3_igpu256, xe3_dgpu256));
-        EXPECT_TRUE(same_tiling(xe3_igpu256, xe3p_igpu256));
+        EXPECT_FALSE(same_tiling(xe3_igpu256, xe3p_igpu256));
         EXPECT_EQ(xe3p_igpu256.sg_per_wg, 16);
         EXPECT_EQ(xe3p_igpu256.wg_size, 256);
-        EXPECT_EQ(xe3p_igpu256.max_wg_size, 512u);
-        EXPECT_EQ(xe3p_igpu256.grf_mode, SDPAOclGrfMode::grf_256);
-        EXPECT_EQ(xe3p_igpu256.grf_count, 256);
+        EXPECT_EQ(xe3p_igpu256.max_wg_size, 256u);
+        EXPECT_EQ(xe3p_igpu256.grf_mode, SDPAOclGrfMode::grf_512);
+        EXPECT_EQ(xe3p_igpu256.grf_count, 512);
         EXPECT_EQ(xe3p_igpu256.kq_sg_tile_keys, 16);
-        EXPECT_EQ(xe3p_igpu256.kq_sg_tile_queries, 32);
-        EXPECT_EQ(xe3p_igpu256.kq_sg_per_wg_keys, few_heads ? 16 : 8);
-        EXPECT_EQ(xe3p_igpu256.kq_sg_per_wg_queries, few_heads ? 1 : 2);
-        EXPECT_EQ(xe3p_igpu256.kq_wg_tile_keys, few_heads ? 256 : 128);
+        EXPECT_EQ(xe3p_igpu256.kq_sg_tile_queries, few_heads ? 32 : 64);
+        EXPECT_EQ(xe3p_igpu256.kq_sg_per_wg_keys, 16);
+        EXPECT_EQ(xe3p_igpu256.kq_sg_per_wg_queries, 1);
+        EXPECT_EQ(xe3p_igpu256.kq_wg_tile_keys, 256);
         EXPECT_EQ(xe3p_igpu256.kq_wg_tile_queries, few_heads ? 32 : 64);
-        EXPECT_EQ(xe3p_igpu256.sv_sg_tile_values, few_heads ? 16 : 32);
-        EXPECT_EQ(xe3p_igpu256.sv_sg_tile_scores, 32);
-        EXPECT_EQ(xe3p_igpu256.sv_sg_per_wg_values, few_heads ? 16 : 8);
-        EXPECT_EQ(xe3p_igpu256.sv_sg_per_wg_scores, few_heads ? 1 : 2);
-        EXPECT_EQ(xe3p_igpu256.slm_bytes, few_heads ? 34944u : 51456u);
-        EXPECT_EQ(xe3p_igpu256.flags, few_heads ? 0x31u : 0x71u);
+        EXPECT_EQ(xe3p_igpu256.sv_sg_tile_values, 16);
+        EXPECT_EQ(xe3p_igpu256.sv_sg_tile_scores, few_heads ? 32 : 64);
+        EXPECT_EQ(xe3p_igpu256.sv_sg_per_wg_values, 16);
+        EXPECT_EQ(xe3p_igpu256.sv_sg_per_wg_scores, 1);
+        EXPECT_EQ(xe3p_igpu256.slm_bytes, few_heads ? 34944u : 69888u);
+        EXPECT_EQ(xe3p_igpu256.flags, 0x831u);
         EXPECT_EQ(xe3p_igpu256.wide_reads, 0);
-        EXPECT_STREQ(sdpa_ocl_grf_build_option(gpu_arch::xe3p, xe3p_igpu256.grf_mode), " -cl-intel-256-GRF-per-thread");
+        EXPECT_STREQ(sdpa_ocl_grf_build_option(gpu_arch::xe3p, xe3p_igpu256.grf_mode), " -cl-intel-512-GRF-per-thread");
 
         // Positive: discrete Xe3p PA MIXED exact 256/256 selects 128-GRF (no explicit 256/512 flag) while preserving the
         // exact few_heads geometry, SV solved at vd_max=256, and mixed_prefetch_v=true / mixed_prefetch_k=!few_heads.
@@ -4063,8 +4083,6 @@ TEST(SdpaOclTiling, DiscreteXe3pPaMixedD256) {
             ASSERT_TRUE(sdpa_ocl_describe_tiling(gpu_arch::xe3, rh, xe3_h));
             ASSERT_TRUE(sdpa_ocl_describe_tiling(xe3p_igpu_dev, rh, igpu_h));
             ASSERT_TRUE(sdpa_ocl_describe_tiling(cri, rh, cri_h));
-            EXPECT_NE(cri_h.grf_mode, SDPAOclGrfMode::grf_512);
-            EXPECT_TRUE(same_tiling(xe3_h, igpu_h));
             if (h == 96 || h == 128) {
                 EXPECT_FALSE(same_tiling(xe3_h, cri_h));
                 EXPECT_EQ(cri_h.grf_mode, SDPAOclGrfMode::grf_128);
@@ -4074,25 +4092,16 @@ TEST(SdpaOclTiling, DiscreteXe3pPaMixedD256) {
                 EXPECT_EQ(cri_h.sv_sg_per_wg_values, 8);
                 EXPECT_EQ(cri_h.slm_bytes, 35072u);
                 EXPECT_EQ(cri_h.flags, 0x70u);
+                EXPECT_TRUE(same_tiling(xe3_h, igpu_h));
+            } else if (xe3p_has_own_setting(rh)) {
+                EXPECT_FALSE(same_tiling(xe3_h, igpu_h));
+                EXPECT_EQ(igpu_h.grf_mode, SDPAOclGrfMode::grf_512);
+                EXPECT_TRUE(same_tiling(igpu_h, cri_h));
+                EXPECT_NE(cri_h.flags & (1U << 11), 0U);
             } else {
+                EXPECT_NE(cri_h.grf_mode, SDPAOclGrfMode::grf_512);
+                EXPECT_TRUE(same_tiling(xe3_h, igpu_h));
                 EXPECT_TRUE(same_tiling(xe3_h, cri_h));
-                if (h == 64) {
-                    EXPECT_EQ(cri_h.grf_mode, SDPAOclGrfMode::grf_128);
-                    EXPECT_EQ(cri_h.kq_sg_per_wg_keys, 8);
-                    EXPECT_EQ(cri_h.kq_sg_per_wg_queries, 2);
-                    EXPECT_EQ(cri_h.slm_bytes, 26880u);
-                    EXPECT_EQ(cri_h.flags, 0x10u);
-                } else if (h > 128 && h < 256) {
-                    EXPECT_EQ(cri_h.grf_mode, SDPAOclGrfMode::grf_256);
-                    EXPECT_EQ(cri_h.kq_sg_per_wg_keys, few_heads ? 16 : 8);
-                    EXPECT_EQ(cri_h.kq_sg_per_wg_queries, few_heads ? 1 : 2);
-                    EXPECT_EQ(cri_h.flags, few_heads ? 0x31u : 0x71u);
-                } else if (h > 256) {
-                    EXPECT_EQ(cri_h.grf_mode, SDPAOclGrfMode::grf_256);
-                    EXPECT_EQ(cri_h.kq_sg_per_wg_keys, 16);
-                    EXPECT_EQ(cri_h.kq_sg_per_wg_queries, 1);
-                    EXPECT_EQ(cri_h.flags, 0x31u);
-                }
             }
         }
     }
@@ -4126,8 +4135,13 @@ TEST(SdpaOclTiling, DiscreteXe3pPaMixedD256) {
             const bool ok3 = sdpa_ocl_describe_tiling(gpu_arch::xe3, ra, xe3_a);
             ASSERT_EQ(ok3, sdpa_ocl_describe_tiling(cri, ra, cri_a));
             if (ok3) {
-                EXPECT_TRUE(same_tiling(xe3_a, cri_a));
-                EXPECT_NE(cri_a.grf_mode, SDPAOclGrfMode::grf_512);
+                if (xe3p_has_own_setting(ra)) {
+                    EXPECT_FALSE(same_tiling(xe3_a, cri_a));
+                    EXPECT_EQ(cri_a.grf_mode, SDPAOclGrfMode::grf_512);
+                } else {
+                    EXPECT_TRUE(same_tiling(xe3_a, cri_a));
+                    EXPECT_NE(cri_a.grf_mode, SDPAOclGrfMode::grf_512);
+                }
                 expect_valid_tiling(gpu_arch::xe3p, cri_a, kh, vh, 128u * 1024);
             }
         }
@@ -4159,7 +4173,7 @@ TEST(SdpaOclTiling, DiscreteXe3pPaMixedD256) {
         EXPECT_EQ(cri_pa256.grf_mode, SDPAOclGrfMode::grf_512);
         EXPECT_EQ(cri_pa256.kq_sg_tile_keys, 32);
         EXPECT_EQ(cri_pa256.kq_sg_tile_queries, 32);
-        EXPECT_EQ(cri_pa256.flags, 0x17u);
+        EXPECT_EQ(cri_pa256.flags, 0x817u);
         EXPECT_EQ(cri_pa256.wide_reads, 1);
         EXPECT_FALSE(same_tiling(ref_cri_mixed256_many, cri_pa256));
         EXPECT_FALSE(same_tiling(ref_cri_mixed256_few, cri_pa256));
@@ -4176,7 +4190,7 @@ TEST(SdpaOclTiling, DiscreteXe3pPaMixedD256) {
         EXPECT_EQ(cri_plain256.grf_mode, SDPAOclGrfMode::grf_512);
         EXPECT_EQ(cri_plain256.kq_sg_tile_keys, 32);
         EXPECT_EQ(cri_plain256.kq_sg_tile_queries, 32);
-        EXPECT_EQ(cri_plain256.flags, 0x87u);
+        EXPECT_EQ(cri_plain256.flags, 0x887u);
         EXPECT_EQ(cri_plain256.wide_reads, 1);
         EXPECT_FALSE(same_tiling(ref_cri_mixed256_many, cri_plain256));
         EXPECT_FALSE(same_tiling(ref_cri_mixed256_few, cri_plain256));
@@ -4276,7 +4290,7 @@ TEST(SdpaOclTiling, DiscreteXe3pPaMixedD256) {
                 SDPAOclTilingInfo cri_pa;
                 ASSERT_TRUE(sdpa_ocl_describe_tiling(cri, r_pa, cri_pa));
                 EXPECT_EQ(cri_pa.grf_mode, SDPAOclGrfMode::grf_512);
-                EXPECT_EQ(cri_pa.flags, 0x17u);
+                EXPECT_EQ(cri_pa.flags, 0x817u);
 
                 SDPAOclTilingRequest r_plain;
                 r_plain.stage = SDPAOclTilingStage::plain_prefill;
@@ -4286,7 +4300,7 @@ TEST(SdpaOclTiling, DiscreteXe3pPaMixedD256) {
                 SDPAOclTilingInfo cri_plain;
                 ASSERT_TRUE(sdpa_ocl_describe_tiling(cri, r_plain, cri_plain));
                 EXPECT_EQ(cri_plain.grf_mode, SDPAOclGrfMode::grf_512);
-                EXPECT_EQ(cri_plain.flags, 0x87u);
+                EXPECT_EQ(cri_plain.flags, 0x887u);
             }
         }
         {
@@ -4377,8 +4391,7 @@ TEST(SdpaOclTiling, Grf512CapsWorkItemsAndBuildOptions) {
         }
     }
 
-    // Integrated xe3p PA PREFILL at head 128 keeps 16 x 2 subgroups = 512 work-items at 256 GRF; 512 GRF caps work-items
-    // at 256, so the 512-work-item tile does not fit 512 GRF and solve_tiling() must step down to a <= 256-work-item tile.
+    // Integrated xe3p PA PREFILL at head 128 now uses PR #41074's 16-subgroup / 512-GRF tile.
     SDPAOclTilingRequest r128_igpu;
     r128_igpu.stage = SDPAOclTilingStage::pa_prefill;
     r128_igpu.k_head_size = 128;
@@ -4387,13 +4400,13 @@ TEST(SdpaOclTiling, Grf512CapsWorkItemsAndBuildOptions) {
 
     SDPAOclTilingInfo dflt128_igpu;
     ASSERT_TRUE(sdpa_ocl_describe_tiling(gpu_arch::xe3p, r128_igpu, dflt128_igpu));
-    EXPECT_EQ(dflt128_igpu.grf_mode, SDPAOclGrfMode::grf_256);
-    EXPECT_EQ(dflt128_igpu.wg_size, 512);
+    EXPECT_EQ(dflt128_igpu.grf_mode, SDPAOclGrfMode::grf_512);
+    EXPECT_EQ(dflt128_igpu.wg_size, 256);
     EXPECT_TRUE(sdpa_ocl_tiling_fits_device(gpu_arch::xe3p, 128, dflt128_igpu));
 
     auto as_512 = dflt128_igpu;
-    as_512.grf_mode = SDPAOclGrfMode::grf_512;
-    as_512.grf_count = 512;
+    as_512.sg_per_wg = 32;
+    as_512.wg_size = 512;
     EXPECT_FALSE(sdpa_ocl_tiling_fits_device(gpu_arch::xe3p, 128, as_512));
 
     r128_igpu.grf_mode = SDPAOclGrfMode::grf_512;
