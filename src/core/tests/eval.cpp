@@ -825,6 +825,19 @@ TEST(eval, evaluate_elu_f16) {
     EXPECT_EQ(read_vector<float16>(result), expec);
 }
 
+TEST(eval, evaluate_elu_near_zero_large_alpha) {
+    auto p = make_shared<ov::op::v0::Parameter>(element::f32, Shape{2});
+    auto elu = make_shared<op::v0::Elu>(p, std::ldexp(1.0, 30));
+    auto model = make_shared<Model>(OutputVector{elu}, ParameterVector{p});
+    auto out_vector = ov::TensorVector{ov::Tensor()};
+    // exp(x) rounds to 1 for these x, so exp(x) - 1 would collapse to 0.
+    auto in_vector = ov::TensorVector{make_tensor<element::Type_t::f32>(Shape{2}, {-std::ldexp(1.0f, -30), -1e-9f})};
+    ASSERT_TRUE(model->evaluate(out_vector, in_vector));
+    vector<float> expec{static_cast<float>(std::ldexp(1.0, 30) * std::expm1(-std::ldexp(1.0, -30))),
+                        static_cast<float>(std::ldexp(1.0, 30) * std::expm1(static_cast<double>(-1e-9f)))};
+    ASSERT_FLOAT_VECTORS_EQ(expec, read_vector<float>(out_vector.at(0)));
+}
+
 TEST(eval, evaluate_floor) {
     auto p = make_shared<ov::op::v0::Parameter>(element::f32, Shape{2, 2});
     auto floor = make_shared<op::v0::Floor>(p);

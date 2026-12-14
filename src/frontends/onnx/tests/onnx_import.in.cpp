@@ -355,6 +355,17 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_celu_float16_with_initializers_constant_fold
     EXPECT_EQ(folded->cast_vector<float>(), (std::vector<float>{-1.5537109375f, -0.4423828125f, 0.5f, 3.0f}));
 }
 
+OPENVINO_TEST(${BACKEND_NAME}, onnx_celu_bfloat16_large_alpha_constant_folding) {
+    const auto model = convert_model("transformations/celu_bfloat16_large_alpha_with_initializers_opset28.onnx");
+    ov::pass::ConstantFolding().run_on_model(model);
+
+    const auto folded = ov::as_type_ptr<op::v0::Constant>(model->get_result()->get_input_node_shared_ptr(0));
+    ASSERT_NE(folded, nullptr);
+    EXPECT_EQ(folded->get_element_type(), element::bf16);
+    // ONNX 1.23 reference for x = {-1, 0.5}, alpha = 2^30; exp(x / alpha) - 1 would give 0 for x = -1.
+    EXPECT_EQ(folded->cast_vector<float>(), (std::vector<float>{-1.0f, 0.5f}));
+}
+
 OPENVINO_TEST(${BACKEND_NAME}, onnx_col2im_default) {
     const auto model = convert_model("col2im_2D_default_opset_18.onnx");
     auto test_case = ov::test::TestCase(model, s_device);
@@ -3466,7 +3477,8 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_activation_celu) {
                               -inf,
                               1.175494350822288e-38f,
                               7.346839692639297e-40f,
-                              0.0f,
+                              // CPU flushes the denormal alpha * expm1(x / alpha) result to zero.
+                              s_device == "CPU" ? 0.0f : -7.346839692639297e-40f,
                               inf,
                               -inf};
 
