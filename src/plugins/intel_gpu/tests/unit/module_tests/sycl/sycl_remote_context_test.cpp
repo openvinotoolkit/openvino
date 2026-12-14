@@ -263,6 +263,41 @@ TEST(sycl_remote_tensor, shares_user_buffer) {
     EXPECT_EQ(std::vector<float>(dst_data, dst_data + count), user_values);
 }
 
+// A SYCL sub-buffer can't be split into smaller sub-buffers, but the plugin reinterprets a shared buffer for every copy.
+TEST(sycl_remote_tensor, shares_user_sub_buffer_larger_than_tensor) {
+    auto ctx = create_sycl_test_context();
+    auto context = create_sycl_remote_context(ctx);
+
+    const ov::Shape shape{4, 5};
+    const auto count = ov::shape_size(shape);
+    const auto tensor_bytes = count * sizeof(float);
+    const auto& device = cldnn::downcast<const cldnn::sycl::sycl_engine>(*ctx.sycl_test_engine).get_sycl_device();
+    const size_t alignment = std::max<size_t>(device.get_info<::sycl::info::device::mem_base_addr_align>() / 8, 1);
+    const size_t offset = (tensor_bytes + alignment - 1) / alignment * alignment;
+    ::sycl::buffer<std::byte, 1> parent{::sycl::range<1>(offset + 2 * tensor_bytes)};
+    ::sycl::buffer<std::byte, 1> user_buffer(parent, ::sycl::id<1>(offset), ::sycl::range<1>(2 * tensor_bytes));
+    ASSERT_TRUE(user_buffer.is_sub_buffer());
+
+    ov::SoPtr<ov::IRemoteTensor> tensor;
+    OV_ASSERT_NO_THROW(tensor = context->create_tensor(ov::element::f32, shape, sycl_buffer_params(&user_buffer)));
+    auto remote_tensor = std::dynamic_pointer_cast<RemoteTensorImpl>(tensor._ptr);
+    ASSERT_NE(remote_tensor, nullptr);
+
+    auto host_src = ov::make_tensor(ov::element::f32, shape);
+    auto* src_data = static_cast<float*>(host_src->data());
+    std::iota(src_data, src_data + count, 1.0f);
+    OV_ASSERT_NO_THROW(remote_tensor->copy_from(host_src, 0, 0, {}));
+    EXPECT_EQ(read_buffer(user_buffer, count), std::vector<float>(src_data, src_data + count));
+
+    std::vector<float> user_values(count);
+    std::iota(user_values.begin(), user_values.end(), -100.0f);
+    write_buffer(user_buffer, user_values);
+    auto host_dst = ov::make_tensor(ov::element::f32, shape);
+    OV_ASSERT_NO_THROW(remote_tensor->copy_to(host_dst, 0, 0, {}));
+    const auto* dst_data = static_cast<const float*>(host_dst->data());
+    EXPECT_EQ(std::vector<float>(dst_data, dst_data + count), user_values);
+}
+
 TEST(sycl_remote_tensor, shares_reinterpreted_typed_buffer) {
     auto ctx = create_sycl_test_context();
     auto context = create_sycl_remote_context(ctx);

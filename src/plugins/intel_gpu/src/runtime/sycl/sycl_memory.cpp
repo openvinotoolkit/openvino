@@ -304,6 +304,14 @@ std::shared_ptr<gpu_buffer> gpu_buffer::create_subbuffer(const layout& new_layou
         return std::make_shared<gpu_buffer>(sycl_engine, new_layout, _root_buffer, mem_tracker);
     }
 
+    // SYCL can't create a sub-buffer of a sub-buffer, so a view of a shared user sub-buffer keeps referring to the whole
+    // root buffer. Its size is bounded by the layout, which is checked above.
+    if (_root_buffer.is_sub_buffer()) {
+        OPENVINO_ASSERT(_byte_offset + byte_offset == 0, "A part of a SYCL sub-buffer at a non-zero offset (", _byte_offset + byte_offset,
+                        ") can't be used, because SYCL does not allow a sub-buffer of a sub-buffer");
+        return std::make_shared<gpu_buffer>(sycl_engine, new_layout, _root_buffer, mem_tracker);
+    }
+
     return std::make_shared<gpu_buffer>(sycl_engine, new_layout, _byte_offset + byte_offset, _root_buffer, mem_tracker);
 }
 
@@ -322,6 +330,14 @@ std::shared_ptr<gpu_buffer> gpu_buffer::reinterpret(const layout& new_layout) co
 
     // if new buffer is the same as root buffer, just copy root buffer
     if (new_layout_bytes_count == _root_buffer.byte_size() && _byte_offset == 0) {
+        return std::make_shared<gpu_buffer>(sycl_engine, new_layout, _root_buffer, mem_tracker);
+    }
+
+    // SYCL can't create a sub-buffer of a sub-buffer, so a view of a shared user sub-buffer keeps referring to the whole
+    // root buffer. Its size is bounded by the layout, which is checked above.
+    if (_root_buffer.is_sub_buffer()) {
+        OPENVINO_ASSERT(_byte_offset == 0, "A part of a SYCL sub-buffer at a non-zero offset (", _byte_offset,
+                        ") can't be used, because SYCL does not allow a sub-buffer of a sub-buffer");
         return std::make_shared<gpu_buffer>(sycl_engine, new_layout, _root_buffer, mem_tracker);
     }
 
