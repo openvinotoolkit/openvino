@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-14-15-15-34-701-49298120878",
+  "timestamp": "2026-12-14T15:15:34Z",
+  "run_id": "49298120878",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49298120878",
+  "workflow_name": "Linux (Ubuntu 24.04, Python 3.12)",
+  "pr_number": "39658",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/39658",
+  "author": "p-wysocki",
+  "category": "Network",
+  "title": "LLM accuracy CPU tests fail downloading TinyLlama from Hugging Face Hub (httpx ReadTimeout)",
+  "signature": "httpx readtimeout timed out|Network",
+  "signature_hash": "c9dd49d940f173b2",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "LLM accuracy CPU tests / LLM accuracy CPU tests",
+      "conclusion": "failure",
+      "symptom": "Step 'LLM accuracy CPU tests' failed: test_accuracy_conformance[TinyLlama/TinyLlama-1.1B-Chat-v1.0-INT8-CPU] raised httpx.ReadTimeout inside huggingface_hub snapshot_download; 1 failed, 3 passed"
+    },
+    {
+      "name": "ci/gha_overall_status_ubuntu_24",
+      "conclusion": "failure",
+      "symptom": "Step 'Check status of all jobs' exited 1 because the LLM accuracy job failed (downstream consequence, no independent fault)"
+    }
+  ],
+  "key_errors": [
+    "httpx.ReadTimeout: timed out",
+    "Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.",
+    "FAILED tests/llm/accuracy_conformance.py::test_accuracy_conformance[TinyLlama/TinyLlama-1.1B-Chat-v1.0-INT8-CPU] - httpx.ReadTimeout: timed out",
+    "====== 1 failed, 3 passed, 4 deselected, 19 warnings in 767.71s (0:12:47) ======",
+    "##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "The LLM accuracy CPU job (job_llm_accuracy_tests.yml, step 'LLM accuracy CPU tests') runs tests/llm/accuracy_conformance.py. The TinyLlama INT8 case was not yet prepared, so setup_model() calls huggingface_hub snapshot_download(model_id) with no retry. The Hub HTTP read timed out (httpx.ReadTimeout) about 12 seconds after the test started (session start 14:53:33Z, FAILED line 14:53:45Z), which indicates a stalled connection to the Hub rather than a slow download. The same model (TinyLlama INT4) and both Qwen2 cases passed later in the same job, so the failure is transient. The PR changes only src/plugins/intel_gpu files and the test runs on the OpenVINO CPU device, so the PR code is not involved.",
+  "reproduction_steps": "Not reproducible without the CI runner's Hugging Face Hub connectivity. With network access to huggingface.co, run: python3 -m pytest tests/llm/accuracy_conformance.py -k 'TinyLlama and INT8 and CPU' (after installing the LLM test requirements). Expected to pass when the Hub is reachable.",
+  "recommended_actions": [
+    "Re-run the failed jobs of run 49298120878 (remediation requested via remediate_transient_failure); no code change in PR 39658 is needed.",
+    "Add retry with backoff around snapshot_download() in tests/llm/accuracy_conformance.py::setup_model so one stalled Hub request does not fail the test.",
+    "Pre-populate the Hugging Face cache (/mnt/caches/huggingface) with TinyLlama-1.1B-Chat-v1.0 and Qwen2-0.5B-Instruct so tests do not depend on Hub availability at run time.",
+    "Check that the LLM accuracy job passes a Hugging Face token; the log shows unauthenticated Hub requests (secondary issue, not the root cause)."
+  ],
+  "prevention_strategies": "Retry transient Hub/HTTP failures in test setup code, cache models on runners ahead of test execution, and avoid cold-cache downloads inside test bodies. Track recurring Hub timeouts through the Network pattern records.",
+  "historical_context": "Similar Hugging Face / HTTP timeouts are recorded as Network patterns: 4f16a665a4668e71 (TinyLlama Hub DNS failure in LLM accuracy iGPU tests, 2026-11-02, PR 36630), 77096fab85d0c146 (LLM accuracy GPU tests hit HF 429, External Service), 197368415f8ae13d (OpenVINO JS API model download from raw.githubusercontent.com timed out, 4 occurrences), 4af26ac5e3256c5f (GPU RoPE tests, proxy DNS failure while downloading HF models). This is the first occurrence of the 'httpx.ReadTimeout: timed out' signature."
+}

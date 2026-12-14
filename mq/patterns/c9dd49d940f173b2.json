@@ -1,0 +1,20 @@
+{
+  "schema_version": "1.0",
+  "signature": "httpx readtimeout timed out|Network",
+  "signature_hash": "c9dd49d940f173b2",
+  "title": "LLM accuracy CPU tests fail downloading TinyLlama from Hugging Face Hub (httpx ReadTimeout)",
+  "category": "Network",
+  "count": 1,
+  "first_seen": "2026-12-14T15:15:34Z",
+  "last_seen": "2026-12-14T15:15:34Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/49298120878"
+  ],
+  "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/39658"
+  ],
+  "recent_timestamps": [
+    "2026-12-14T15:15:34Z"
+  ],
+  "rerun_search_string": "httpx.ReadTimeout: timed out"
+}

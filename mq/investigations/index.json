@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 618,
+  "total": 619,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -6693,6 +6693,17 @@
       "category": "Code Issue",
       "signature_hash": "a28c280606e71e28",
       "pr_number": "39721"
+    },
+    {
+      "investigation_id": "2026-12-14-15-15-34-701-49298120878",
+      "run_id": "49298120878",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49298120878",
+      "workflow_name": "Linux (Ubuntu 24.04, Python 3.12)",
+      "timestamp": "2026-12-14T15:15:34Z",
+      "title": "LLM accuracy CPU tests fail downloading TinyLlama from Hugging Face Hub (httpx ReadTimeout)",
+      "category": "Network",
+      "signature_hash": "c9dd49d940f173b2",
+      "pr_number": "39658"
     }
   ]
 }
