@@ -158,9 +158,31 @@ private:
     ScaledDotProductAttentionWithKVCache::Config m_config;
 };
 
+class SDPAValidLengthsShapeInfer : public ShapeInferEmptyPads {
+public:
+    IShapeInfer::Result infer(const std::vector<std::reference_wrapper<const VectorDims>>& input_shapes,
+                              [[maybe_unused]] const std::unordered_map<size_t, MemoryPtr>& data_dependency) override {
+        OPENVINO_ASSERT(input_shapes.size() >= 4,
+                        "SDPAValidLengthsShapeInfer: expected at least 4 inputs, got ",
+                        input_shapes.size());
+        const auto& query_dims = input_shapes[0].get();
+        const auto& value_dims = input_shapes[2].get();
+        VectorDims output_dims = query_dims;
+        output_dims[3] = value_dims[3];
+        return {{std::move(output_dims)}, ShapeInferStatus::success};
+    }
+
+    [[nodiscard]] port_mask_t get_port_mask() const override {
+        return EMPTY_PORT_MASK;
+    }
+};
+
 ShapeInferPtr SDPAShapeInferFactory::makeShapeInfer() const {
     if (auto sdpa = ov::as_type_ptr<const ScaledDotProductAttentionWithKVCache>(m_op)) {
         const auto& config = sdpa->get_config();
+        if (config.has_valid_kv_lengths) {
+            return std::make_shared<SDPAValidLengthsShapeInfer>();
+        }
         if (!config.output_BLHxS) {
             return std::make_shared<SDPAShapeInfer>(config);
         }

@@ -375,6 +375,23 @@ INSTANTIATE_TEST_SUITE_P(CpuShapeInfer,
                          SDPACpuShapeInferenceCorrectSinkTest,
                          ValuesIn(correctSinkParams()),
                          SDPACpuShapeInferenceCorrectSinkTest::getTestCaseName);
+
+TEST(SDPAValidKVLengthsShapeInferenceTest, single_output_shape_inference) {
+    ov::intel_cpu::ScaledDotProductAttentionWithKVCache::Config config;
+    config.fuse_concat = false;
+    config.has_valid_kv_lengths = true;
+    const auto q = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{-1, 8, -1, 64});
+    const auto k = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{-1, 1, -1, 64});
+    const auto v = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{-1, 1, -1, 32});
+    const auto mask = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{-1, 1, -1, -1});
+    const auto valid_len = std::make_shared<op::v0::Parameter>(element::i32, PartialShape{-1});
+    const auto op =
+        std::make_shared<ov::intel_cpu::ScaledDotProductAttentionWithKVCache>(OutputVector{q, k, v, mask, valid_len},
+                                                                              config);
+    unit_test::ShapeVector input_shapes{{2, 8, 1, 64}, {2, 1, 16, 64}, {2, 1, 16, 32}, {2, 1, 1, 16}, {2}};
+    unit_test::ShapeVector output_shapes{{2, 8, 1, 32}};
+    unit_test::cpu_test_shape_infer(op.get(), input_shapes, output_shapes);
+}
 }  // namespace cpu_shape_infer
 }  // namespace unit_test
 }  // namespace intel_cpu
