@@ -23,6 +23,7 @@ struct stateless_kv_runtime_state {
     int64_t present_front_idx = 0;
     int64_t padded_front_idx = 0;
     int64_t sdpa_front_idx = 0;
+    int64_t min_present_len = 0;
 
     bool is_rolling() const {
         return present_front_idx > past_front_idx;
@@ -80,7 +81,7 @@ public:
     }
 
     std::vector<size_t> get_shape_infer_dependencies() const override {
-        if (get_primitive()->has_cur_len()) {
+        if (get_primitive()->has_cur_len() || get_primitive()->has_min_present_len) {
             return {2, 3};
         }
         return {2};
