@@ -13,6 +13,7 @@
 #include "openvino/op/avg_pool.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/reduce_mean.hpp"
+#include "openvino/pass/pattern/op/pattern.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "transformations/utils/utils.hpp"
 
@@ -22,11 +23,6 @@ namespace {
 bool is_single_window_with_oversized_kernel(const Output<Node>& output) {
     const auto pool = ov::as_type<const ov::op::util::AvgPoolBase>(output.get_node());
     OPENVINO_ASSERT(pool, "AvgPoolToReduce: matched node is expected to be an AvgPool");
-    // ReduceMean casts its divisor to integer input types and has no f64 reference evaluator.
-    const auto& type = pool->get_input_element_type(0);
-    if (type != element::f32 && type != element::f16 && type != element::bf16) {
-        return false;
-    }
     const auto auto_pad = pool->get_auto_pad();
     if (auto_pad == ov::op::PadType::SAME_UPPER || auto_pad == ov::op::PadType::SAME_LOWER) {
         return false;
@@ -55,7 +51,9 @@ bool is_single_window_with_oversized_kernel(const Output<Node>& output) {
 
 AvgPoolToReduce::AvgPoolToReduce() {
     MATCHER_SCOPE(AvgPoolToReduce);
-    auto pool_m = pattern::wrap_type<ov::op::v1::AvgPool, ov::op::v14::AvgPool>({pattern::any_input()},
+    // ReduceMean casts its divisor to integer input types and has no f64 reference evaluator.
+    auto data_m = pattern::any_input(pattern::type_matches_any({element::f32, element::f16, element::bf16}));
+    auto pool_m = pattern::wrap_type<ov::op::v1::AvgPool, ov::op::v14::AvgPool>({data_m},
                                                                                 is_single_window_with_oversized_kernel,
                                                                                 {{"exclude-pad", true}});
 
