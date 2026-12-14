@@ -103,7 +103,7 @@ WeightBuffer Extension::get_constant_source_buffer(const ov::op::v0::Constant& c
         const auto desc = aligned->get_descriptor();
         return desc ? desc->get_source_buffer() : nullptr;
     } else if (const auto mapped = std::dynamic_pointer_cast<ov::MappedMemory>(constant.m_data)) {
-        return ov::detail::create_mmap_descriptor(mapped)->get_source_buffer();
+        return mapped;
     }
     return nullptr;
 }

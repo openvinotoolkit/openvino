@@ -150,6 +150,23 @@ TEST_F(WeightShareExtensionTest, constant_from_mapped_memory_has_identity_of_sha
     EXPECT_NE(weight_sharing::Extension::get_constant_source_buffer(constant), nullptr);
 }
 
+TEST_F(WeightShareExtensionTest, constant_from_mapped_memory_source_outlives_lookup) {
+    const auto w_path = test_dir / "weights.bin";
+    create_test_weights_file(w_path, 16);
+    const auto w_buffer = ov::load_mmap_object(w_path);
+    const auto constant = std::make_shared<Constant>(element::f32, Shape{16}, w_buffer);
+    const auto model = std::make_shared<ov::Model>(constant->outputs(), ParameterVector{});
+    const auto source_id = wsh::Extension::get_constant_source_id(*constant);
+    wsh::Context ctx;
+
+    ASSERT_TRUE(wsh::set_weight_source(ctx, *constant));
+    EXPECT_EQ(wsh::get_source_buffer(ctx, source_id), w_buffer);
+
+    const auto sources = wsh::Extension::get_weight_sources(*model);
+    ASSERT_EQ(sources.count(source_id), 1);
+    EXPECT_EQ(sources.at(source_id).m_weights.lock(), w_buffer);
+}
+
 TEST_F(WeightShareExtensionTest, get_constant_sources_for_model_with_no_source_tags) {
     auto model = create_test_model();
     auto weight_sources = weight_sharing::Extension::get_weight_sources(*model);
