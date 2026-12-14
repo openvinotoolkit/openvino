@@ -1134,7 +1134,13 @@ bool ov::pass::ConvertGGUFFileWeights::run_on_model(const std::shared_ptr<Model>
     for (const auto& node : model->get_ordered_ops()) {
         changed |= op::util::process_subgraph(*this, node);
         if (const auto weight = as_type_ptr<op::internal::GGUFFileWeight>(node)) {
-            changed |= replace_node_update_name(weight, weight->materialize());
+            const auto replacement = weight->materialize();
+            NodeVector replacement_nodes;
+            traverse_nodes(NodeVector{replacement}, [&](const std::shared_ptr<Node>& created) {
+                replacement_nodes.push_back(created);
+            });
+            copy_runtime_info(weight, replacement_nodes);
+            changed |= replace_node_update_name(weight, replacement);
         }
     }
     return changed;

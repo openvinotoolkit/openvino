@@ -27,6 +27,7 @@
 
 #include "gtest/gtest.h"
 #include "op_test_utils.hpp"
+#include "openvino/core/graph_util.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/parameter.hpp"
@@ -131,6 +132,7 @@ TEST(GGUFDequant, FileWeightMaterializesSharedWeightOnClone) {
                                                                      GGUF_TYPE_Q8_0,
                                                                      "blk.0.ffn_down.weight");
     weight->set_friendly_name("shared");
+    weight->get_rt_info()["test_provenance"] = std::string("file_weight");
     ASSERT_EQ(weight->get_output_shape(0), (ov::Shape{1, 32}));
     ASSERT_EQ(weight->get_output_element_type(0), ov::element::f32);
     auto first = std::make_shared<ov::op::v0::Result>(weight);
@@ -146,6 +148,16 @@ TEST(GGUFDequant, FileWeightMaterializesSharedWeightOnClone) {
     EXPECT_EQ(converted, clone->get_results()[1]->get_input_node_shared_ptr(0));
     EXPECT_EQ(converted->get_friendly_name(), "shared");
     EXPECT_FALSE(ov::is_type<ov::op::internal::GGUFFileWeight>(converted));
+    size_t internal_nodes = 0;
+    ov::traverse_nodes(ov::NodeVector{converted}, [&](const std::shared_ptr<ov::Node>& created) {
+        internal_nodes += created != converted;
+        const auto& rt_info = created->get_rt_info();
+        const auto tag = rt_info.find("test_provenance");
+        ASSERT_NE(tag, rt_info.end()) << created->get_type_name();
+        EXPECT_EQ(tag->second.as<std::string>(), "file_weight");
+    });
+    EXPECT_GT(internal_nodes, 0);
+    EXPECT_EQ(bytes->get_rt_info().count("test_provenance"), 0);
     EXPECT_EQ(eval_as_f32(converted), std::vector<float>(32, 1.5f));
 }
 
