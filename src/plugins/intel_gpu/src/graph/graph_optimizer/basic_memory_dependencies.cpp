@@ -26,7 +26,8 @@ std::vector<program_node*> get_output_aliases(program_node& output) {
             const auto forwarded = node->as<condition>().get_inputs_forwarded_to_outputs();
             aliases.insert(aliases.end(), forwarded.begin(), forwarded.end());
         }
-        if ((!node->can_be_optimized() && !node->is_runtime_skippable()) || node->get_dependencies().empty()) {
+        const bool is_contig_crop = node->is_type<crop>() && node->as<crop>().can_runtime_contiguous_subbuffer();
+        if ((!node->can_be_optimized() && !node->is_runtime_skippable() && !is_contig_crop) || node->get_dependencies().empty()) {
             break;
         }
         node = &node->get_dependency(0);

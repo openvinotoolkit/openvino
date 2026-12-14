@@ -10,8 +10,11 @@
 #include "openvino/core/model.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/op/reshape.hpp"
 #include "openvino/op/result.hpp"
+#include "openvino/op/unsqueeze.hpp"
 #include "ov_ops/dynamic_quantize.hpp"
+#include "ov_ops/rms.hpp"
 #include "plugin/transformations/dynamic_quantize_fully_connected.hpp"
 
 using namespace testing;
@@ -281,6 +284,84 @@ INSTANTIATE_TEST_SUITE_P(smoke_TransformationTests_WeightLayouts,
                          DynamicQuantizeFullyConnectedLayoutTests,
                          ::testing::ValuesIn(dynamic_quantize_fc_layout_params),
                          DynamicQuantizeFullyConnectedLayoutTests::get_test_case_name);
+
+TEST_F(TransformationTestsF, DynamicQuantizeFullyConnected_RMSDynamicInnermostDim) {
+    constexpr size_t K = 4096;
+    constexpr size_t N = 256;
+    constexpr size_t group_size = 128;
+    {
+        auto embeddings = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, -1});
+        auto axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {1});
+        auto unsqueeze = std::make_shared<ov::op::v0::Unsqueeze>(embeddings, axis);
+        auto gamma = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{1, 1, K}, {1.0f});
+        auto rms = std::make_shared<ov::op::internal::RMS>(unsqueeze, gamma, 1e-6, ov::element::f16);
+        auto weights = ov::op::v0::Constant::create(ov::element::u4, ov::Shape{N, K}, {1});
+        auto bias = std::make_shared<ov::intel_gpu::op::Placeholder>();
+        auto scales = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{N, K / group_size}, {1.0f});
+        auto zero_points = ov::op::v0::Constant::create(ov::element::u4, ov::Shape{N, K / group_size}, {8});
+        auto fc = std::make_shared<ov::intel_gpu::op::FullyConnectedCompressed>(
+            rms, weights, bias, scales, zero_points);
+        model = std::make_shared<ov::Model>(ov::OutputVector{fc}, ov::ParameterVector{embeddings});
+        manager.register_pass<DynamicQuantizeFullyConnected>(group_size, false, false);
+    }
+    {
+        auto embeddings = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, -1});
+        auto axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {1});
+        auto unsqueeze = std::make_shared<ov::op::v0::Unsqueeze>(embeddings, axis);
+        auto shape_pattern = ov::op::v0::Constant::create(
+            ov::element::i64, ov::Shape{3}, std::vector<int64_t>{0, 0, static_cast<int64_t>(K)});
+        auto reshape = std::make_shared<ov::op::v1::Reshape>(unsqueeze, shape_pattern, true);
+        auto gamma = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{1, 1, K}, {1.0f});
+        auto rms = std::make_shared<ov::op::internal::RMS>(reshape, gamma, 1e-6, ov::element::f16);
+        DynamicQuantize::Attributes attributes;
+        attributes.quantization_type = DynamicQuantize::QuantizationType::Symmetric;
+        attributes.quantization_dt = ov::element::i8;
+        attributes.scale_dt = ov::element::f16;
+        attributes.group_sizes = {1, 1, group_size};
+        auto quantize = std::make_shared<DynamicQuantize>(rms, attributes);
+        auto weights = ov::op::v0::Constant::create(ov::element::u4, ov::Shape{N, K}, {1});
+        auto bias = std::make_shared<ov::intel_gpu::op::Placeholder>();
+        auto scales = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{N, K / group_size}, {1.0f});
+        auto zero_points = ov::op::v0::Constant::create(ov::element::u4, ov::Shape{N, K / group_size}, {8});
+        auto activation_zero_points = std::make_shared<ov::intel_gpu::op::Placeholder>();
+        auto precomputed = std::make_shared<ov::intel_gpu::op::Placeholder>();
+        auto fc = std::make_shared<ov::intel_gpu::op::FullyConnectedCompressed>(
+            quantize->output(0), weights, bias, scales, zero_points, quantize->output(1),
+            activation_zero_points, precomputed, ov::element::f16);
+        model_ref = std::make_shared<ov::Model>(ov::OutputVector{fc}, ov::ParameterVector{embeddings});
+    }
+    comparator.enable(FunctionsComparator::ATTRIBUTES);
+}
+
+TEST(DynamicQuantizeFullyConnectedTransformation, HoistsDQBeforeRMS2DTo3DReshape) {
+    constexpr size_t K = 4096;
+    constexpr size_t group_size = 128;
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, group_size});
+    auto gamma = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{group_size}, {1.0f});
+    auto rms = std::make_shared<ov::op::internal::RMS>(input, gamma, 1e-6, ov::element::f16);
+    auto pattern = ov::op::v0::Constant::create(
+        ov::element::i64, ov::Shape{3}, std::vector<int64_t>{-1, 1, static_cast<int64_t>(K)});
+    auto reshape = std::make_shared<ov::op::v1::Reshape>(rms, pattern, false);
+    auto weights = ov::op::v0::Constant::create(ov::element::i8, ov::Shape{64, K}, {1});
+    auto bias = std::make_shared<ov::intel_gpu::op::Placeholder>();
+    auto scales = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{64, K / group_size}, {1.0f});
+    auto fc = std::make_shared<ov::intel_gpu::op::FullyConnectedCompressed>(reshape, weights, bias, scales);
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{fc}, ov::ParameterVector{input});
+
+    ov::pass::Manager manager;
+    manager.register_pass<DynamicQuantizeFullyConnected>(group_size, false, false);
+    manager.run_passes(model);
+
+    std::shared_ptr<DynamicQuantize> quantize;
+    for (const auto& operation : model->get_ordered_ops()) {
+        if (auto current = ov::as_type_ptr<DynamicQuantize>(operation)) {
+            quantize = current;
+        }
+    }
+    ASSERT_NE(quantize, nullptr);
+    EXPECT_EQ(quantize->get_input_partial_shape(0), (ov::PartialShape{-1, group_size}));
+    EXPECT_EQ(quantize->get_group_sizes(), (std::vector<uint64_t>{1, group_size}));
+}
 
 }  // namespace intel_gpu
 }  // namespace test

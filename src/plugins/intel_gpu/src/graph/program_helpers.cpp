@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include "crop_inst.h"
 #include "data_inst.h"
 #include "fully_connected_inst.h"
 #include "gemm_inst.h"
@@ -162,12 +163,16 @@ static bool is_direct_ancestor(const program_node& child, const program_node& ta
 // input_layout::set_data replaces its buffer without rebinding static users (while dynamic
 // in-place binding would overwrite caller or state memory). Include is_type<reshape>() alongside
 // can_be_optimized() so calls before handle_reshape or prepare_buffer_fusing still walk reshapes.
+// Also disallow in-place writes into a runtime contiguous-subbuffer crop (which aliases a slice
+// inside its producer's USM buffer at T == 1).
 static bool dep_is_network_input_or_state(const program_node& dep_node) {
     const program_node* owner = &dep_node;
-    while ((owner->can_be_optimized() || owner->is_type<reshape>()) && !owner->is_type<read_value>() && !owner->get_dependencies().empty()) {
+    while ((owner->can_be_optimized() || owner->is_runtime_skippable() || owner->is_type<reshape>()) &&
+           !owner->is_type<read_value>() && !owner->get_dependencies().empty()) {
         owner = &owner->get_dependency(0);
     }
-    return owner->is_type<input_layout>() || owner->is_type<read_value>();
+    return owner->is_type<input_layout>() || owner->is_type<read_value>() ||
+           (owner->is_type<crop>() && owner->as<crop>().can_runtime_contiguous_subbuffer());
 }
 
 // oneDNN runs fully_connected and gemm as a matmul, which turns a sum post-op into GEMM beta = 1 and
