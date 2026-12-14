@@ -5,6 +5,7 @@
 #pragma once
 
 #include <optional>
+#include <utility>
 
 #include "openvino/core/axis_vector.hpp"
 #include "openvino/core/validation_util.hpp"
@@ -44,12 +45,12 @@ void validate_input_rank(const ov::op::util::FFTBase* op,
     if (fft_kind == FFTKind::RealInput) {
         NODE_SHAPE_INFER_CHECK(op,
                                input_shapes,
-                               ov::cmp::ge(input_rank, axes_shape[0].get_length()),
+                               std::cmp_greater_equal(input_rank, axes_shape[0].get_length()),
                                "The input rank must be greater than or equal to the number of axes. ");
     } else {
         NODE_SHAPE_INFER_CHECK(op,
                                input_shapes,
-                               ov::cmp::ge(input_rank, axes_shape[0].get_length() + 1),
+                               std::cmp_greater_equal(input_rank, axes_shape[0].get_length() + 1),
                                "The input rank must be greater than number of axes.");
     }
 }

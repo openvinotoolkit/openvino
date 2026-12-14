@@ -205,7 +205,7 @@ public:
             opp::wrap_type<ov::op::v1::Select>({expand_mask(forget), opp::any_input(), opp::any_input()});
         auto mask_select = opp::wrap_type<ov::op::v1::Select>({invalid, opp::any_input(), sliding_select});
 
-        auto callback = [OV_CAPTURE_CPY_AND_THIS](opp::Matcher& m) {
+        auto callback = [=](opp::Matcher& m) {
             const auto& values = m.get_pattern_value_map();
             const auto mask = values.at(mask_param);
             const auto k = values.at(key_row);
