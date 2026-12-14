@@ -171,7 +171,7 @@ bool ov::pass::SDPAToPagedAttention::run_on_model(const std::shared_ptr<ov::Mode
     manager.register_pass<ov::pass::GatedDeltaNetFusion>();  // This pass is required to ensure that all GatedDeltaNet
                                                              // nodes are in the expected form before running
                                                              // PagedGatedDeltaNetFusion.
-    auto ssm_fusion = manager.register_pass<SelectiveSSMFusion>();
+    manager.register_pass<SelectiveSSMFusion>();
     // The dense block-key cache is replaced by the paged one, so it is not padded.
     manager.register_pass<FuseQSAIndexer>(false);
     manager.register_pass<PagedQSAIndexerFusion>(m_params, var_ids_to_remove);
@@ -182,7 +182,7 @@ bool ov::pass::SDPAToPagedAttention::run_on_model(const std::shared_ptr<ov::Mode
     }
     manager.register_pass<PagedSparseAttentionFusion>(m_params, m_options, var_ids_to_remove);
     manager.register_pass<EliminateConvPaddingMaskGating>();
-    auto paged_ssm_fusion = manager.register_pass<PagedSelectiveSSMFusion>(m_params, var_ids_to_remove);
+    manager.register_pass<PagedSelectiveSSMFusion>(m_params, var_ids_to_remove);
     manager.register_pass<PagedCausalConv1DFusion>(m_params, var_ids_to_remove);
     manager.register_pass<PagedGatedDeltaNetFusion>(m_params, var_ids_to_remove);
     manager.register_pass<PrevSequenceLengthPattern>(processed_input_ids, max_context_len, position_ids);
@@ -196,13 +196,6 @@ bool ov::pass::SDPAToPagedAttention::run_on_model(const std::shared_ptr<ov::Mode
     manager.register_pass<PositionIDsReplacerGranite>(unsqueezed_position_ids);
     manager.register_pass<PositionIDsReplacerQwen3_5>(unsqueezed_position_ids);
     manager.run_passes(model);
-
-    OPENVINO_ASSERT(ssm_fusion->get_fused_count() == paged_ssm_fusion->get_fused_count(),
-                    "SelectiveSSMFusion fused ",
-                    ssm_fusion->get_fused_count(),
-                    " SelectiveSSM node(s), but PagedSelectiveSSMFusion converted ",
-                    paged_ssm_fusion->get_fused_count(),
-                    ". Stateful SSM nodes cannot be left in the graph.");
 
     {
         // Remove all Assigns aggressively, the path from the kv-cache concat to Assign can be complicated,

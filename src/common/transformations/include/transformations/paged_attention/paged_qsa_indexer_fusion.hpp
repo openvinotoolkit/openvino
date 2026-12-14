@@ -29,7 +29,8 @@ namespace ov::pass {
  * QSAIndexer for the existing consumers.
  * The paging inputs are shared with PagedAttention, block_indices included, and are added to pa_params if missing.
  * The caller must add the new parameters from pa_params.items() to the model. Each converted indexer gets its own
- * three caches, which share the main KV page table, so their page size is the PagedAttention block size.
+ * three caches with dynamic precision, which share the main KV page table, so their page size is the PagedAttention
+ * block size. The cache precision may differ from the floating-point activation precision; backend passes select it.
  * The dense states must be read from variables, directly or through the beam Gather, in the layout created by
  * FuseQSAIndexer. Their variable ids are added to var_ids_to_remove; the caller must remove the associated
  * Assign sinks.
