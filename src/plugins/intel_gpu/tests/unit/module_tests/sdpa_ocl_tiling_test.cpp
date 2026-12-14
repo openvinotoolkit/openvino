@@ -153,17 +153,31 @@ bool xe3_has_own_setting(const SDPAOclTilingRequest& r) {
 }
 }  // namespace
 
-// Every arch from xe3 on takes xe3's tilings, so xe3p resolves every request as xe3 does.
-TEST(SdpaOclTiling, LaterArchesTakeXe3Tilings) {
+// Xe3p takes Xe3's tilings except for its own PA PREFILL at d_max 128, 256 and 512 (at most 16 subgroups, 512 GRF).
+TEST(SdpaOclTiling, Xe3pTakesXe3TilingsExceptPaPrefill) {
+    constexpr uint32_t grf512_bit = 1U << 11;
+    size_t own = 0;
     for (const auto& r : stage_requests()) {
         SCOPED_TRACE(describe(r));
         SDPAOclTilingInfo xe3, xe3p;
         const bool ok3 = sdpa_ocl_describe_tiling(gpu_arch::xe3, r, xe3);
         ASSERT_EQ(ok3, sdpa_ocl_describe_tiling(gpu_arch::xe3p, r, xe3p));
-        if (ok3) {
+        if (!ok3) {
+            continue;
+        }
+        const size_t d_max = pow2_ceil(r.k_head_size);
+        if (r.stage == SDPAOclTilingStage::pa_prefill && (d_max == 128 || d_max == 256 || d_max == 512)) {
+            own++;
+            EXPECT_FALSE(same_tiling(xe3, xe3p)) << "Xe3p's own tiling should differ from Xe3's here";
+            EXPECT_NE(xe3p.flags & grf512_bit, 0U);
+            EXPECT_LE(xe3p.sg_per_wg, 16);
+            expect_valid_tiling(xe3p, d_max, 128u * 1024);
+        } else {
             EXPECT_TRUE(same_tiling(xe3, xe3p));
+            EXPECT_EQ(xe3p.flags & grf512_bit, 0U);
         }
     }
+    EXPECT_GT(own, 0u);
 }
 
 // Xe3 falls back to Xe2's tiling wherever it has none of its own, and xe_hpc takes Xe2's throughout.
