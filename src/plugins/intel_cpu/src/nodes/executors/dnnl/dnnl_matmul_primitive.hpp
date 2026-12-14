@@ -34,6 +34,8 @@ class DnnlMatMulPrimitive {
         bool transposeA = false;
         bool transposeB = false;
         bool fcSemantic = false;
+        bool sparseWeights = false;
+        dnnl::memory::dim sparseNnz = 0;
 
         [[nodiscard]] size_t hash() const;
         bool operator==(const Key& rhs) const;

@@ -139,6 +139,13 @@ private:
 
         originalMemDesc = Primitive::makeTransposedWeightDescriptor(originalMemDesc, newPrimMemDesc, m_attrs);
 
+        if (newPrimMemDesc->getDnnlDesc().get_format_kind() == dnnl::memory::format_kind::sparse) {
+            m_sparseWeightsMemory =
+                utils::prepareSparseWeightsMemory(originalMemDesc, newPrimMemDesc, memory, m_context);
+            m_primArgs[DNNL_ARG_WEIGHTS] = *m_sparseWeightsMemory;
+            return;
+        }
+
         const auto weiMemory = utils::prepareWeightsMemory(originalMemDesc, newPrimMemDesc, memory, m_context, true);
         m_primArgs[DNNL_ARG_WEIGHTS] = weiMemory->getPrimitive();
     }
@@ -208,6 +215,7 @@ private:
     bool resetSrcMemoryDataHandle = false;
     bool resetDstMemoryDataHandle = false;
     MemoryPtr m_scratchPadMemory;
+    std::shared_ptr<dnnl::memory> m_sparseWeightsMemory;
     PrimitivePtr m_primitive;
     int curNumaNode = -1;
     bool m_fc3Das2D = false;

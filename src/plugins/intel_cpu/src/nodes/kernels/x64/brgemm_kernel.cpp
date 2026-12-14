@@ -315,6 +315,11 @@ void BrgemmKernel::init_brgemm(brgemmCtx& ctx,
         }
     }
 
+    status = brgemm_desc_finalize(&brgDesc);
+    if (status != dnnl_success) {
+        THROW_ERROR("cannot be executed due to brgemm_desc_finalize failed");
+    }
+
     ctx.is_with_amx = use_amx;
     status = brgemm_init_tiles(brgDesc, ctx.palette);
     if (use_amx) {

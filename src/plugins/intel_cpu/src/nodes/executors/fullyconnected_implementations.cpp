@@ -158,7 +158,8 @@ static const TypeMapping dnnlMatMulTypeMapping {
     {{_u8 | _i8, _i8, _u8|_i8|_i32|_bf16|_f16|_f32|_dynamic, _u8|_i8|_i32|_bf16|_f16|_f32}, {bypass(), bypass(), bypass(),  bypass()}},
     {{_u8 | _i8, _i8, _any, _any},                            {bypass(), bypass(), just<f32>(), just<f32>()}},
     // compresses int weights
-    {{_f32 | _bf16 | _f16, _u8 | _i8, _any, _any},            {bypass(), bypass(), use<0>(), use<0>()}},
+    {{_f32 | _bf16 | _f16, _u8 | _i8 | _nf4 | _u4 | _i4 | _f4e2m1 | _u2, _any, _any},
+                                                                 {bypass(), bypass(), use<0>(), use<0>()}},
     // fp8 weights are decompressed inside the matmul kernel
     {{_bf16, _f8e4m3 | _f8e5m2, _any, _any},                  {bypass(), bypass(), use<0>(), use<0>()},
      []() { return hasFp8WeightsDecompressionSupport(ov::element::bf16); }},
@@ -197,6 +198,10 @@ static const TypeMapping dnnlMatMulTypeMapping {
     }
     // bf16/f16 activations with fp8 weights decompression
     if (any_of(weiType(config), f8e4m3, f8e5m2)) {
+        return DnnlMatMulPrimitive::useWeightsDecompressionImpl(srcType(config), weiType(config));
+    }
+    // support compressed integer weights through oneDNN matmul decompression
+    if (any_of(srcType(config), f32, f16, bf16) && any_of(weiType(config), u8, i8, u4, i4)) {
         return DnnlMatMulPrimitive::useWeightsDecompressionImpl(srcType(config), weiType(config));
     }
     // support integer type quantization matmul
@@ -423,11 +428,13 @@ const std::vector<ExecutorImplementation<FCAttrs>>& getImplementations() {
             []([[maybe_unused]] const FCConfig& config) -> bool {
                 CPU_DEBUG_CAP_ENABLE(
                     if (getEnvBool("OV_CPU_ENABLE_DNNL_MAMTUL_FOR_FC")) {
-                        VERIFY(noSparseDecompression(config), UNSUPPORTED_SPARSE_WEIGHTS);
                         return true;
                     })
                 VERIFY(dnnlMatMulSupportedPrecision(config), UNSUPPORTED_SRC_WEI_PRECISIONS);
-                VERIFY(noSparseDecompression(config), UNSUPPORTED_SPARSE_WEIGHTS);
+                if (config.attrs.sparseWeights ||
+                    DnnlMatMulPrimitive::useWeightsDecompressionImpl(srcType(config), weiType(config))) {
+                    return true;
+                }
                 // fp8 decompression uses rank-2 [OC, IC] weights
                 if (any_of(weiType(config), f8e4m3, f8e5m2)) {
                     VERIFY(weiRank(config) == 2U, UNSUPPORTED_WEI_RANK);
@@ -455,7 +462,7 @@ const std::vector<ExecutorImplementation<FCAttrs>>& getImplementations() {
                     true,
                     hasBias,
                     attrs.weightsNonTransposed,
-                    false,
+                    attrs.sparseWeights,
                     true,
                     true,
                     0,

@@ -19,6 +19,7 @@
 #include "dnnl_extension_utils.h"
 #include "memory_desc/cpu_memory_desc_utils.h"
 #include "memory_desc/dnnl_memory_desc.h"
+#include "nodes/common/reorder_prim.h"
 #include "nodes/executors/executor.hpp"
 #include "nodes/reorder.h"
 #include "openvino/core/except.hpp"
@@ -27,6 +28,24 @@
 #include "weights_cache.hpp"
 
 namespace ov::intel_cpu::utils {
+
+std::shared_ptr<dnnl::memory> prepareSparseWeightsMemory(const DnnlMemoryDescPtr& srcWeightDesc,
+                                                         const DnnlMemoryDescPtr& dstWeightDesc,
+                                                         const MemoryCPtr& weightsMem,
+                                                         const ExecutorContext::CPtr& context) {
+    auto srcMemory = dnnl::memory(srcWeightDesc->getDnnlDesc(),
+                                  context->getEngine(),
+                                  weightsMem->getData());
+    auto dstMemory = std::make_shared<dnnl::memory>(dstWeightDesc->getDnnlDesc(), context->getEngine());
+    auto reorder = getReorderPrim(context->getRuntimeCache(),
+                                  context->getEngine(),
+                                  srcMemory.get_desc(),
+                                  dstMemory->get_desc());
+    OPENVINO_ASSERT(reorder, "No sparse weights reorder available");
+    reorder.execute(make_stream(context->getEngine(), context->getThreadPool()),
+                    {{DNNL_ARG_FROM, srcMemory}, {DNNL_ARG_TO, *dstMemory}});
+    return dstMemory;
+}
 
 MemoryPtr prepareWeightsMemory(const DnnlMemoryDescPtr& srcWeightDesc,
                                const DnnlMemoryDescPtr& dstWeightDesc,

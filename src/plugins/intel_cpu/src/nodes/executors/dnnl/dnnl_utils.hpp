@@ -19,6 +19,11 @@
 #include "weights_cache.hpp"
 
 namespace ov::intel_cpu::utils {
+std::shared_ptr<dnnl::memory> prepareSparseWeightsMemory(const DnnlMemoryDescPtr& srcWeightDesc,
+                                                         const DnnlMemoryDescPtr& dstWeightDesc,
+                                                         const MemoryCPtr& weightsMem,
+                                                         const ExecutorContext::CPtr& context);
+
 MemoryPtr prepareWeightsMemory(const DnnlMemoryDescPtr& srcWeightDesc,
                                const DnnlMemoryDescPtr& dstWeightDesc,
                                const MemoryCPtr& weightsMem,
