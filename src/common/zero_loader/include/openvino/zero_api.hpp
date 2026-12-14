@@ -89,7 +89,9 @@ namespace ov {
     symbol_statement(zeCommandListAppendImageCopy)            \
     symbol_statement(zeCommandListAppendImageCopyFromMemory)  \
     symbol_statement(zeCommandListAppendImageCopyToMemory)    \
-    symbol_statement(zeDeviceGetStatus)
+    symbol_statement(zeDeviceGetStatus)                       \
+    symbol_statement(zeCommandListGetFlags)                   \
+    symbol_statement(zeCommandListIsImmediate)
 
 /**
  * @def weak_symbols_list
