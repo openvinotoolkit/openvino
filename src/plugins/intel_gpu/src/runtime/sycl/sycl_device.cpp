@@ -374,13 +374,12 @@ memory_capabilities init_memory_caps(const ::sycl::device& device, const device_
 constexpr uint64_t nvidia_reserved_local_mem_size = 256;
 
 // Finds the OpenCL device that is the same GPU as the SYCL device: the same vendor and UUID. An unknown (all-zero)
-// UUID matches nothing. Returns nullptr when there is no match, which does not keep the SYCL device from being
-// created: the kernel builder reports it once an OpenCL kernel is built.
-std::shared_ptr<ocl::ocl_device> find_matching_ocl_device(const device_info& info) {
+// UUID matches nothing. Returns nullptr when there is no match, with `error` set to the reason, which does not keep the
+// SYCL device from being created: the kernel builder reports it, with that reason, once an OpenCL kernel is built.
+std::shared_ptr<ocl::ocl_device> find_matching_ocl_device(const device_info& info, std::string& error) {
     const auto& uuid = info.uuid.uuid;
     if (std::all_of(uuid.begin(), uuid.end(), [](uint8_t byte) { return byte == 0; })) {
-        GPU_DEBUG_LOG << "[GPU] The SYCL device " << info.dev_name
-                      << " reports no UUID, so no OpenCL device can be matched to it" << std::endl;
+        error = "the SYCL device reports no UUID, so no OpenCL device can be matched to it";
         return nullptr;
     }
     try {
@@ -391,10 +390,9 @@ std::shared_ptr<ocl::ocl_device> find_matching_ocl_device(const device_info& inf
                 return ocl_dev;
             }
         }
-        GPU_DEBUG_LOG << "[GPU] No OpenCL device matches the SYCL device " << info.dev_name
-                      << ", so OpenCL kernels cannot be built for it" << std::endl;
+        error = "no OpenCL device has its vendor and UUID: is the NVIDIA OpenCL ICD installed?";
     } catch (const std::exception& e) {
-        GPU_DEBUG_LOG << "[GPU] OpenCL device lookup failed: " << e.what() << std::endl;
+        error = std::string("the OpenCL device lookup failed: ") + e.what();
     }
     return nullptr;
 }
@@ -412,7 +410,7 @@ sycl_device::sycl_device(const ::sycl::device dev, const ::sycl::context& ctx, c
 , _is_initialized(true){
 #ifdef OV_GPU_VENDOR_NVIDIA
     if (_info.vendor_id == NVIDIA_VENDOR_ID) {
-        _ocl_device = find_matching_ocl_device(_info);
+        _ocl_device = find_matching_ocl_device(_info, _ocl_device_error);
         if (_ocl_device) {
             // Use the OpenCL runtime's local memory size (48 KB): kernels size static __local arrays from it, and
             // CUDA caps static shared memory at 48 KB, whereas SYCL reports the opt-in limit for dynamic shared
@@ -421,6 +419,9 @@ sycl_device::sycl_device(const ::sycl::device dev, const ::sycl::context& ctx, c
             const auto ocl_local_mem_size = _ocl_device->get_info().max_local_mem_size;
             _info.max_local_mem_size = ocl_local_mem_size > nvidia_reserved_local_mem_size ?
                                        ocl_local_mem_size - nvidia_reserved_local_mem_size : 0;
+        } else {
+            GPU_DEBUG_LOG << "[GPU] No OpenCL device matches the SYCL device " << _info.dev_name << ", so OpenCL "
+                          << "kernels cannot be built for it: " << _ocl_device_error << std::endl;
         }
     }
 #endif

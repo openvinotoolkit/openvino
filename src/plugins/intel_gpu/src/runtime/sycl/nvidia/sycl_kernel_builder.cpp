@@ -121,8 +121,8 @@ std::string sycl_kernel_builder::get_cache_revision() const {
 void sycl_kernel_builder::init_ocl_builder() const {
     // The matching OpenCL device is looked up once per SYCL device (see sycl_device::get_ocl_device()).
     auto ocl_dev = _device.get_ocl_device();
-    OPENVINO_ASSERT(ocl_dev != nullptr,
-        "[GPU] Could not find a matching OCL device for the NVIDIA SYCL device");
+    OPENVINO_ASSERT(ocl_dev != nullptr, "[GPU] Could not find a matching OCL device for the NVIDIA SYCL device ",
+                    _device.get_info().dev_name, ": ", _device.get_ocl_device_error());
     _ocl_builder = std::make_shared<::cldnn::ocl::ocl_kernel_builder>(*ocl_dev);
 }
 
