@@ -184,6 +184,12 @@ CompiledModel::CompiledModel(cldnn::BinaryInputBuffer& ib,
     }
 
     {
+        std::string model_name;
+        ib >> model_name;
+        set_model_name(model_name);
+    }
+
+    {
         size_t num_params = 0;
         ib >> num_params;
 
@@ -301,6 +307,7 @@ std::shared_ptr<ov::IAsyncInferRequest> CompiledModel::create_infer_request() co
 //     [ ov::CacheMode ]
 //     [ compatibility-descriptor block:
 //           [ uint64 magic ][ uint32 descriptor layout version ][ descriptor string ] ]
+//     [ model name ]
 //     [ inputs:  count + per-input  records ]
 //     [ outputs: count + per-output records ]
 //     [ ov::intel_gpu::Graph ]
@@ -347,6 +354,8 @@ void CompiledModel::export_model(std::ostream& model) const {
 }
 
 void CompiledModel::export_payload(cldnn::BinaryOutputBuffer& ob) const {
+    ob << std::string(get_model_name());
+
     // Inputs
     {
         const auto& params = inputs();

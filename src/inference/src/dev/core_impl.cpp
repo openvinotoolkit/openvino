@@ -366,9 +366,9 @@ ov::SoPtr<ov::ICompiledModel> import_compiled_model(const ov::Plugin& plugin,
     return import_compiled_model(plugin, context, cfg);
 }
 
-// The friendly name falls back to the generated unique name; that default is no ID, so skip it.
-std::string itt_task_name(const std::string& task, const ov::Model& model) {
-    return ov::util::is_friendly_name_set(model) ? task + "::" + model.get_friendly_name() : task;
+// The model name is added to the task name when a model is available.
+std::string itt_task_name(const std::string& task, const std::shared_ptr<const ov::Model>& model) {
+    return model ? task + "::" + model->get_friendly_name() : task;
 }
 
 std::filesystem::path get_cache_model_path(const ov::AnyMap& config) {
@@ -1167,7 +1167,7 @@ ov::SoPtr<ov::ICompiledModel> ov::CoreImpl::compile_model(const std::shared_ptr<
                                                           const std::string& device_name,
                                                           const ov::AnyMap& config) const {
     OV_ITT_SCOPED_TASK_BASE(ov::itt::domains::LoadTime,
-                            openvino::itt::handle(itt_task_name("Core::compile_model::model", *model_)));
+                            openvino::itt::handle(itt_task_name("Core::compile_model::model", model_)));
     auto patched_device_name = device_name;
     auto config_with_batch = config;
     // if auto-batching is applicable, the below function will patch the device name and config accordingly:
@@ -1183,9 +1183,8 @@ ov::SoPtr<ov::ICompiledModel> ov::CoreImpl::compile_model(const std::shared_ptr<
     // Skip caching for proxy plugin. HW plugin will load network from the cache
     if (compiled_model) {
         // hint::compiled_blob is set and imported skip compilation
-        // The blob keeps the first compile's name; a generated default is no better, so rename only for an explicit
-        // one.
-        if (ov::util::is_friendly_name_set(*model)) {
+        // The blob keeps the first compile's name, so apply the caller's.
+        if (model) {
             compiled_model->set_model_name(model->get_friendly_name());
         }
     } else if (cache_manager && device_supports_model_caching(plugin, parsed.m_config) && !is_proxy_device(plugin)) {
@@ -1214,7 +1213,7 @@ ov::SoPtr<ov::ICompiledModel> ov::CoreImpl::compile_model(const std::shared_ptr<
                                                           const ov::SoPtr<ov::IRemoteContext>& context,
                                                           const ov::AnyMap& config) const {
     OV_ITT_SCOPED_TASK_BASE(ov::itt::domains::LoadTime,
-                            openvino::itt::handle(itt_task_name("Core::compile_model::RemoteContext", *model_)));
+                            openvino::itt::handle(itt_task_name("Core::compile_model::RemoteContext", model_)));
     if (!context)
         OPENVINO_THROW("Remote context is null");
     auto device_name = context->get_device_name();
@@ -1230,7 +1229,7 @@ ov::SoPtr<ov::ICompiledModel> ov::CoreImpl::compile_model(const std::shared_ptr<
     // Skip caching for proxy plugin. HW plugin will load network from the cache
     if (compiled_model) {
         // hint::compiled_blob is set and imported skip compilation
-        if (ov::util::is_friendly_name_set(*model)) {
+        if (model) {
             compiled_model->set_model_name(model->get_friendly_name());
         }
     } else if (cache_manager && device_supports_model_caching(plugin, parsed.m_config) && !is_proxy_device(plugin)) {
@@ -2114,8 +2113,8 @@ ov::SoPtr<ov::ICompiledModel> ov::CoreImpl::load_model_from_cache(
                                        : plugin.import_model(stream, update_config);
                     }};
                 compiled_model = std::visit(model_importer, compiled_blob);
-                // The blob keeps the first compile's name (not part of the cache key); rename only for an explicit one.
-                if (compiled_model && cache_content.model && ov::util::is_friendly_name_set(*cache_content.model)) {
+                // The blob keeps the first compile's name (not part of the cache key), so apply the caller's.
+                if (compiled_model && cache_content.model) {
                     compiled_model->set_model_name(cache_content.model->get_friendly_name());
                 }
             });
