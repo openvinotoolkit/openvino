@@ -16,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "common_test_utils/ov_test_utils.hpp"
 #include "common_test_utils/test_assertions.hpp"
 #include "infer_request_utils.hpp"
 #include "intel_npu/config/npuw.hpp"
@@ -24,6 +25,8 @@
 #include "moe_transformations/moe_topology.hpp"
 #include "npuw_transformations/insert_vocab_sub128.hpp"
 #include "openvino/core/version.hpp"
+#include "openvino/op/broadcast.hpp"
+#include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/gather.hpp"
@@ -32,7 +35,9 @@
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/relu.hpp"
 #include "openvino/op/reshape.hpp"
+#include "openvino/op/scaled_dot_product_attention.hpp"
 #include "openvino/op/subtract.hpp"
+#include "openvino/op/unsqueeze.hpp"
 #include "openvino/pass/stateful_to_stateless.hpp"
 #include "openvino/runtime/intel_npu/properties.hpp"
 #include "serialization.hpp"
@@ -67,6 +72,69 @@ bool has_transposed_value_matmul(const std::shared_ptr<ov::Model>& model, std::s
         }
     }
     return false;
+}
+
+std::shared_ptr<ov::Model> build_shared_kv_llm_model(bool with_per_layer_inputs) {
+    auto cfg = ov::test::npuw::make_test_model_config_gqa();
+    cfg.use_inputs_embeds = true;
+    cfg.force_gqa_broadcast = true;
+    auto model = with_per_layer_inputs ? ov::test::npuw::build_per_layer_inputs_probe_model(cfg)
+                                       : ov::test::npuw::build_llm_test_model(cfg);
+    std::vector<std::shared_ptr<ov::op::v13::ScaledDotProductAttention>> attentions;
+    for (const auto& op : model->get_ordered_ops()) {
+        if (auto sdpa = ov::as_type_ptr<ov::op::v13::ScaledDotProductAttention>(op)) {
+            attentions.push_back(sdpa);
+        }
+    }
+    OPENVINO_ASSERT(attentions.size() == 2);
+    for (const size_t port : {1u, 2u}) {
+        attentions[1]->input(port).replace_source_output(attentions[0]->input_value(port));
+    }
+    model->validate_nodes_and_infer_types();
+    return model;
+}
+
+std::vector<std::shared_ptr<ov::op::v1::Reshape>> past_kv_reshapes(const std::shared_ptr<ov::Model>& model) {
+    std::vector<std::shared_ptr<ov::op::v1::Reshape>> reshapes;
+    for (const auto& op : model->get_ops()) {
+        const auto reshape = ov::as_type_ptr<ov::op::v1::Reshape>(op);
+        if (!reshape) {
+            continue;
+        }
+        auto source = reshape->get_input_node_shared_ptr(0);
+        if (ov::is_type<ov::op::v1::Broadcast>(source) || ov::is_type<ov::op::v3::Broadcast>(source)) {
+            source = source->get_input_node_shared_ptr(0);
+        }
+        if (ov::is_type<ov::op::v0::Unsqueeze>(source)) {
+            source = source->get_input_node_shared_ptr(0);
+        }
+        const auto concat = ov::as_type_ptr<ov::op::v0::Concat>(source);
+        if (!concat || concat->get_input_size() < 2) {
+            continue;
+        }
+        bool has_past_kv = true;
+        for (size_t i = 0; i + 1 < concat->get_input_size(); ++i) {
+            auto input = concat->get_input_node_shared_ptr(i);
+            if (ov::is_type<ov::op::v0::Convert>(input)) {
+                input = input->get_input_node_shared_ptr(0);
+            }
+            const auto param = ov::as_type_ptr<ov::op::v0::Parameter>(input);
+            has_past_kv &= param && (ov::npuw::util::isPastKeyParam(param->get_friendly_name()) ||
+                                     ov::npuw::util::isPastValueParam(param->get_friendly_name()));
+        }
+        if (has_past_kv) {
+            reshapes.push_back(reshape);
+        }
+    }
+    return reshapes;
+}
+
+std::map<std::string, size_t> op_histogram(const std::shared_ptr<ov::Model>& model) {
+    std::map<std::string, size_t> histogram;
+    for (const auto& op : model->get_ops()) {
+        ++histogram[op->get_type_name()];
+    }
+    return histogram;
 }
 
 class ArchAwarePlugin final : public NullPlugin {
@@ -604,6 +672,88 @@ TEST_F(LLMCompiledModelFactoryOptionsTest, PrefillF16InputsSkipDanglingPerLayerI
     EXPECT_EQ(prefill.model->input("inputs_embeds").get_element_type(), ov::element::f16);
     EXPECT_EQ(prefill.model->input("per_layer_inputs").get_element_type(), ov::element::f32);
 }
+
+class LLMCompiledModelPrefillF16InputsTest : public LLMCompiledModelFactoryOptionsTest,
+                                             public ::testing::WithParamInterface<bool> {};
+
+TEST_P(LLMCompiledModelPrefillF16InputsTest, PreserveDuplicatedSharedKVChains) {
+    const bool with_per_layer_inputs = GetParam();
+    const auto model = build_shared_kv_llm_model(with_per_layer_inputs);
+    ov::AnyMap props{{"NPUW_LLM_SHARED_HEAD", "NO"},
+                     {"NPUW_LLM_PREFILL_HINT", "DYNAMIC"},
+                     {"NPUW_LLM_PREFILL_CHUNK_SIZE", "64"},
+                     {"NPUW_LLM_PREFILL_ATTENTION_HINT", "PYRAMID"},
+                     {"NPUW_F16IC", "NO"}};
+    RecordingFactory f32_recorder;
+    auto f32_compiled = create_compiled_model(model, props, f32_recorder);
+    const auto& f32_prefill = require_call(f32_recorder, "_prefill").model;
+    props["NPUW_F16IC"] = "YES";
+    RecordingFactory f16_recorder;
+    auto f16_compiled = create_compiled_model(model, props, f16_recorder);
+    const auto& f16_prefill = require_call(f16_recorder, "_prefill").model;
+
+    const auto f32_chains = past_kv_reshapes(f32_prefill);
+    const auto f16_chains = past_kv_reshapes(f16_prefill);
+    ASSERT_EQ(f32_chains.size(), 4u);
+    EXPECT_EQ(f16_chains.size(), f32_chains.size());
+    for (const auto& prefill : {f32_prefill, f16_prefill}) {
+        for (const auto& reshape : past_kv_reshapes(prefill)) {
+            const auto targets = reshape->output(0).get_target_inputs();
+            EXPECT_EQ(std::count_if(targets.begin(),
+                                    targets.end(),
+                                    [](const auto& target) {
+                                        return ov::is_type<ov::op::v0::MatMul>(target.get_node()) ||
+                                               ov::is_type<ov::op::v13::ScaledDotProductAttention>(target.get_node());
+                                    }),
+                      1)
+                << reshape->get_friendly_name();
+        }
+    }
+
+    auto expected_histogram = op_histogram(f32_prefill);
+    expected_histogram["Convert"] += with_per_layer_inputs ? 2u : 1u;
+    EXPECT_EQ(op_histogram(f16_prefill), expected_histogram);
+
+    auto normalized = f16_prefill->clone();
+    for (const auto* name : {"inputs_embeds", "per_layer_inputs"}) {
+        if (!with_per_layer_inputs && std::string(name) == "per_layer_inputs") {
+            continue;
+        }
+        const auto input = normalized->input(name);
+        EXPECT_EQ(input.get_names(), f32_prefill->input(name).get_names());
+        ASSERT_EQ(input.get_element_type(), ov::element::f16);
+        auto param = ov::as_type_ptr<ov::op::v0::Parameter>(input.get_node_shared_ptr());
+        ASSERT_NE(param, nullptr);
+        const auto targets = input.get_target_inputs();
+        ASSERT_EQ(targets.size(), 1u);
+        auto convert = ov::as_type_ptr<ov::op::v0::Convert>(targets.begin()->get_node()->shared_from_this());
+        ASSERT_NE(convert, nullptr);
+        EXPECT_EQ(convert->get_destination_type(), ov::element::f32);
+        EXPECT_EQ(convert->get_friendly_name(), std::string(name) + "/f16_to_f32");
+        param->set_element_type(ov::element::f32);
+        param->validate_and_infer_types();
+        for (auto target : convert->output(0).get_target_inputs()) {
+            target.replace_source_output(param->output(0));
+        }
+    }
+    normalized->validate_nodes_and_infer_types();
+    const auto comparison = FunctionsComparator::no_default()
+                                .enable(FunctionsComparator::NODES)
+                                .enable(FunctionsComparator::PRECISIONS)
+                                .enable(FunctionsComparator::ATTRIBUTES)
+                                .enable(FunctionsComparator::CONST_VALUES)
+                                .enable(FunctionsComparator::CONSUMERS_COUNT)
+                                .enable(FunctionsComparator::TENSOR_NAMES)
+                                .compare(normalized, f32_prefill);
+    EXPECT_TRUE(comparison.valid) << comparison.message;
+}
+
+INSTANTIATE_TEST_SUITE_P(SharedKV,
+                         LLMCompiledModelPrefillF16InputsTest,
+                         ::testing::Values(false, true),
+                         [](const ::testing::TestParamInfo<bool>& info) {
+                             return info.param ? "InputsEmbedsAndPerLayerInputs" : "InputsEmbeds";
+                         });
 
 TEST_F(LLMCompiledModelFactoryOptionsTest, SharedHeadEnabledBuildsPrefillGenerateAndHeadStages) {
     RecordingFactory recorder;

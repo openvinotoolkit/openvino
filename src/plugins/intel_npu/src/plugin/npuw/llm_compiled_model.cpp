@@ -43,7 +43,6 @@
 #include "npuw_transformations/shrink_sliding_window_kv_cache.hpp"
 #include "npuw_transformations/slice_out_embeds.hpp"
 #include "npuw_transformations/split_kvcache_into_blocks.hpp"
-#include "openvino/core/preprocess/pre_post_process.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/greater.hpp"
 #include "openvino/op/ops.hpp"
@@ -275,8 +274,7 @@ void convert_prefill_inputs_to_f16(std::shared_ptr<ov::Model>& model, const ov::
         return;
     }
 
-    ov::preprocess::PrePostProcessor ppp(model);
-    std::vector<std::string> converted_inputs;
+    bool changed = false;
     for (const auto* name : {ov::npuw::LLMInferRequest::layer_names::inputs_embeds,
                              ov::npuw::LLMInferRequest::layer_names::per_layer_inputs}) {
         const auto input = ov::npuw::util::find_port_by_name(std::as_const(*model).inputs(), name);
@@ -287,19 +285,20 @@ void convert_prefill_inputs_to_f16(std::shared_ptr<ov::Model>& model, const ov::
         if (std::find(shape.begin(), shape.end(), 0u) != shape.end()) {
             continue;
         }
-        ppp.input(name).tensor().set_element_type(ov::element::f16);
-        converted_inputs.emplace_back(name);
+        const auto param = ov::as_type_ptr<ov::op::v0::Parameter>(model->input(name).get_node_shared_ptr());
+        const auto targets = param->output(0).get_target_inputs();
+        param->set_element_type(ov::element::f16);
+        param->validate_and_infer_types();
+        auto convert = std::make_shared<ov::op::v0::Convert>(param, ov::element::f32);
+        convert->set_friendly_name(std::string(name) + "/f16_to_f32");
+        for (auto target : targets) {
+            target.replace_source_output(convert->output(0));
+        }
+        changed = true;
         LOG_INFO("Using f16 for prefill input " << name);
     }
-    if (!converted_inputs.empty()) {
-        model = ppp.build();
-        for (const auto& name : converted_inputs) {
-            for (const auto& target : model->input(name).get_target_inputs()) {
-                if (auto* convert = ov::as_type<ov::op::v0::Convert>(target.get_node())) {
-                    convert->set_friendly_name(name + "/f16_to_f32");
-                }
-            }
-        }
+    if (changed) {
+        model->validate_nodes_and_infer_types();
     }
 }
 
