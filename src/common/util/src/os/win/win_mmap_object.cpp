@@ -119,7 +119,7 @@ public:
 
 private:
     /**
-     * @brief Adopts the handle returned by util::vm_prefetch_async(), reaping already-finished ones
+     * @brief Adopts the handle returned by util::submit_page_toucher_tasks(), reaping already-finished ones
      * so the pending list doesn't grow unbounded across repeated hint_prefetch() calls.
      */
     void adopt_pending_prefetch(util::PrefetchToken task) noexcept;
@@ -305,9 +305,9 @@ void MapHolder::wait_for_pending_prefetch() noexcept {
 util::PrefetchToken MapHolder::hint_prefetch(size_t offset, size_t size) noexcept {
     if (const auto region = util::clamp_align_region(m_data, m_size, offset, size);
         region.m_length > util::default_parallel_io_threshold) {
-        auto future = util::vm_prefetch_async(reinterpret_cast<void*>(region.m_address),
-                                              region.m_length,
-                                              util::prefetch_thread_count(region.m_length));
+        auto future = util::submit_page_toucher_tasks(reinterpret_cast<void*>(region.m_address),
+                                                      region.m_length,
+                                                      util::prefetch_thread_count(region.m_length));
         adopt_pending_prefetch(future);
         return future;
     }
