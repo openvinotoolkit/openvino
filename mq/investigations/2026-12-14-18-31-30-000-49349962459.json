@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-14-18-31-30-000-49349962459",
+  "timestamp": "2026-12-14T18:31:30Z",
+  "run_id": "49349962459",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49349962459",
+  "workflow_name": "Linux ARM64 (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "40572",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40572",
+  "author": "AndreyPavlenko",
+  "category": "External Service",
+  "title": "HF proxy 429 rate limit fails PyTorch RoPE transformation model-hub tests",
+  "signature": "429 Client Error Too Many Requests for url|External Service",
+  "signature_hash": "5e7a2444064aaf30",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "PyTorch Models tests / PyTorch Models tests",
+      "conclusion": "failure",
+      "symptom": "RoPE Test step: 13 transformation_tests/test_transformations.py::test_transformations_precommit cases fail with HTTP 429 from hf-proxy followed by LocalEntryNotFoundError; 22 passed, 3 skipped"
+    },
+    {
+      "name": "ci/gha_overall_status_linux_arm64",
+      "conclusion": "failure",
+      "symptom": "Aggregate status step exits 1 because the PyTorch Models tests job failed"
+    }
+  ],
+  "key_errors": [
+    "E   requests.exceptions.HTTPError: 429 Client Error: Too Many Requests for url: http://hf-proxy.hf-proxy.svc.cluster.local/api/models/optimum-intel-internal-testing/tiny-random-qwen3moe/revision/main",
+    "E   huggingface_hub.errors.LocalEntryNotFoundError: An error happened while trying to locate the files on the Hub and we cannot find the appropriate snapshot folder for the specified revision on the local disk. Please check your internet connection and try again.",
+    "FAILED install/tests/model_hub_tests/transformation_tests/test_transformations.py::test_transformations_precommit[CPU-optimum-intel-internal-testing/tiny-random-exaone4-...] - huggingface_hub.errors.LocalEntryNotFoundError",
+    "=========== 13 failed, 22 passed, 3 skipped, 140 warnings in 46.47s ============"
+  ],
+  "root_cause": "The in-cluster Hugging Face proxy (hf-proxy.hf-proxy.svc.cluster.local) rate-limited the model revision lookups (GET /api/models/<repo>/revision/main) issued by the RoPE transformation tests with HTTP 429 Too Many Requests. huggingface_hub then looked for a local snapshot in the HF cache, found none, and raised LocalEntryNotFoundError, which pytest reports as the failure for 13 parametrizations (fxmarty/really-tiny-falcon-testing, Xenova/tiny-random-Phi3ForCausalLM and many optimum-intel-internal-testing/tiny-* models). The failure happens during model download, before any RoPE fusion logic runs, and the other 22 cases passed. The PR only touches src/plugins/intel_gpu MLIR MatMul conversion files, which are not on this path, so the PR is not causal.",
+  "reproduction_steps": "N/A: depends on the HF proxy rate limit being hit by parallel pytest workers (gw0/gw1); not reproducible deterministically outside CI.",
+  "recommended_actions": [
+    "Re-run the failed jobs (transient External Service failure); remediation is requested via remediate_transient_failure.",
+    "Pre-download the optimum-intel-internal-testing/tiny-* and other models used by transformation_tests into the runner HF cache (/mount/caches/huggingface) in a retried setup step so the test does not hit the proxy during the run.",
+    "Add retry with exponential backoff on HTTP 429 to the model download path used by the model-hub tests.",
+    "Review the open rerun-pattern PR for '429 Client Error: Too Many Requests for url' so such failures are re-run automatically."
+  ],
+  "prevention_strategies": "Warm the HF cache for every model-hub test model in a retried setup step and limit concurrent pytest workers that query the Hub revision API at the same time. Track the 429 signature across runs to decide whether a shared-cache or proxy-quota fix is needed.",
+  "historical_context": "Same signature 5e7a2444064aaf30 was first seen 2026-12-09 (PyTorch PagedAttention llava-next model-hub tests, PR 40863); this is its second occurrence. Related patterns: 391fe92c2ec33482 (HF Hub 429 on PyTorch model-hub tests, 6 occurrences), 77096fab85d0c146 (HF 429 on LLM accuracy GPU tests, 2 occurrences). The rerun candidate was already proposed for review in open PR 40917, so it is not proposed again."
+}

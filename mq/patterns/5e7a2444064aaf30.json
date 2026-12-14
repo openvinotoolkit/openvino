@@ -2,19 +2,21 @@
   "schema_version": "1.0",
   "signature": "429 Client Error Too Many Requests for url|External Service",
   "signature_hash": "5e7a2444064aaf30",
-  "title": "HF proxy 429 rate limit fails PyTorch PagedAttention llava-next model-hub tests",
+  "title": "HF proxy 429 rate limit fails PyTorch RoPE transformation model-hub tests",
   "category": "External Service",
-  "count": 1,
+  "count": 2,
   "first_seen": "2026-12-09T09:33:51Z",
-  "last_seen": "2026-12-09T09:33:51Z",
+  "last_seen": "2026-12-14T18:31:30Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/49349962459",
     "https://github.com/openvinotoolkit/openvino/actions/runs/48257958550"
   ],
   "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/40572",
     "https://github.com/openvinotoolkit/openvino/pull/40863"
   ],
   "recent_timestamps": [
-    "2026-12-09T09:33:51Z"
+    "2026-12-14T18:31:30Z"
   ],
   "rerun_search_string": "429 Client Error: Too Many Requests for url"
 }
