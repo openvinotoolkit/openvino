@@ -118,7 +118,9 @@ inline ov::OutputVector split_features(const ov::Output<ov::Node>& x, const std:
         return std::make_shared<ov::op::v1::Split>(x, axis, lengths.size())->outputs();
     case Fused::VARIADIC_SPLIT:
         return std::make_shared<ov::op::v1::VariadicSplit>(
-                   x, axis, ov::op::v0::Constant::create(ov::element::i64, ov::Shape{lengths.size()}, lengths))
+                   x,
+                   axis,
+                   ov::op::v0::Constant::create(ov::element::i64, ov::Shape{lengths.size()}, lengths))
             ->outputs();
     case Fused::SLICES: {
         ov::OutputVector parts;

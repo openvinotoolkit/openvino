@@ -22,7 +22,7 @@ OV_CONFIG_RELEASE_OPTION(ov::device, priorities, "", "Rank devices, one rank per
 OV_CONFIG_RELEASE_OPTION(ov::mp, parallelism, ov::mp::Parallelism::TENSOR, "Kind of parallelism; compile_model requires it. Values: TENSOR, PIPELINE, DATA; only TENSOR is supported")
 OV_CONFIG_RELEASE_OPTION(ov::mp, communication_backend, std::string{ov::mp::auto_backend}, "Collective implementation of the rank devices' plugin, passed to it unchanged; AUTO lets it choose")
 OV_CONFIG_RELEASE_OPTION(ov::mp, communication_timeout_ms, int64_t{5000}, "Milliseconds a rank waits inside a collective before the whole group is aborted. 0 waits indefinitely", [](int64_t v) { return v >= 0; })
-OV_CONFIG_RELEASE_OPTION(ov::mp, communication_buffer_size, size_t{0}, "Bytes of collective staging per rank, allocated once with the rank contexts; larger messages are split into chunks. 0 lets the staging grow with the largest message")
+OV_CONFIG_RELEASE_OPTION(ov::mp, communication_buffer_size, uint64_t{0}, "Bytes of collective staging per rank, allocated once with the rank contexts; larger messages are split into chunks. 0 lets the staging grow with the largest message")
 
 OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::mp, input_stage_max_bytes, uint64_t{4096}, "Size ceiling in bytes for staging a user input through plugin-owned host memory. 0 always stages on the device")
 OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::mp::tp, disable_lm_head_sharding, false, "Leave the vocabulary projection whole on every rank: less device memory when it shares its weight with the embedding, a slower decode step")

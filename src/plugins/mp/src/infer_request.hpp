@@ -10,10 +10,10 @@
 #include <mutex>
 #include <vector>
 
+#include "mp/mp_debug.hpp"
 #include "openvino/runtime/isync_infer_request.hpp"
 #include "openvino/runtime/ivariable_state.hpp"
 #include "openvino/runtime/tensor.hpp"
-#include "mp/mp_debug.hpp"
 
 namespace ov::mp {
 

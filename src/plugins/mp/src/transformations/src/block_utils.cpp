@@ -289,7 +289,8 @@ std::string walk_chain(ov::Input<ov::Node> input,
                    " features, which is not a whole number of the groups of " + std::to_string(span.trailing) +
                    " (quantization groups) that '" + node->get_friendly_name() +
                    "' forms. Use a number of devices that gives every rank whole groups, or a model compressed "
-                   "with a group size that divides " + share;
+                   "with a group size that divides " +
+                   share;
         }
         if (auto problem = walk_chain(node->input(0), span.axis, inner, strategy, world_size, block, annotate);
             !problem.empty())
@@ -310,8 +311,8 @@ std::string walk_chain(ov::Input<ov::Node> input,
         }
         return {};
     }
-    return std::string("its weight chain passes through ") + node->get_type_name() + " '" +
-           node->get_friendly_name() + "', which the plugin does not know how to cut";
+    return std::string("its weight chain passes through ") + node->get_type_name() + " '" + node->get_friendly_name() +
+           "', which the plugin does not know how to cut";
 }
 
 /// Fails on a weight of a packing TP cannot cut: anything below a byte but 4-bit elements.
@@ -523,14 +524,21 @@ void annotate_feature_parts(const ov::Output<ov::Node>& output,
                             const std::string& block) {
     const auto parts = feature_parts(output);
     OPENVINO_ASSERT(parts.size() == segments.size(),
-                    "[MP][TP] The fused projection output '", output.get_node()->get_friendly_name(),
-                    "' is split into ", parts.size()," parts where ", segments.size(), " are expected");
+                    "[MP][TP] The fused projection output '",
+                    output.get_node()->get_friendly_name(),
+                    "' is split into ",
+                    parts.size(),
+                    " parts where ",
+                    segments.size(),
+                    " are expected");
     const auto node = parts.front().get_node_shared_ptr();
     if (ov::is_type<ov::op::v1::Split>(node)) {
         // Equal chunks stay equal on every rank only if the segments split alike.
         for (const auto& segment : segments)
             OPENVINO_ASSERT(segment == segments.front(),
-                            "[MP][TP] '", node->get_friendly_name(), "' splits equal chunks of segments that do not split alike");
+                            "[MP][TP] '",
+                            node->get_friendly_name(),
+                            "' splits equal chunks of segments that do not split alike");
         return;
     }
     if (ov::is_type<ov::op::v1::VariadicSplit>(node)) {
@@ -538,7 +546,9 @@ void annotate_feature_parts(const ov::Output<ov::Node>& output,
         std::iota(elements.begin(), elements.end(), size_t{0});
         OPENVINO_ASSERT(
             annotate_shape_input(node, 2, elements, segments, block, ShardAnnotation::Elements::SEGMENT_SIZES),
-            "[MP][TP] The split lengths of '", node->get_friendly_name(), "' are not constant");
+            "[MP][TP] The split lengths of '",
+            node->get_friendly_name(),
+            "' are not constant");
         return;
     }
     for (const auto& part : parts) {

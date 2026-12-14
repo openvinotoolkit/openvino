@@ -9,8 +9,8 @@
 #include <string>
 #include <vector>
 
-#include "openvino/core/node.hpp"
 #include "mp_transformations/annotations.hpp"
+#include "openvino/core/node.hpp"
 
 namespace ov::mp::tp::blocks {
 

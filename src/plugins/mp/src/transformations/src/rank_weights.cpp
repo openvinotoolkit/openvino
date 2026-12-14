@@ -7,8 +7,8 @@
 #include <numeric>
 #include <unordered_map>
 
-#include "openvino/op/constant.hpp"
 #include "mp_transformations/annotations.hpp"
+#include "openvino/op/constant.hpp"
 
 namespace ov::mp::tp {
 namespace {
@@ -52,7 +52,7 @@ RankWeights rank_weights(const ov::Model& analyzed, uint32_t world_size) {
         for (uint32_t rank = 0; rank < world_size; ++rank)
             weights.per_rank[rank] += total == 0 ? bytes
                                                  : bytes / total * rank_length(segments, rank, world_size) +
-                                                   bytes % total * rank_length(segments, rank, world_size) / total;
+                                                       bytes % total * rank_length(segments, rank, world_size) / total;
     }
     for (auto& bytes : weights.per_rank)
         bytes += weights.replicated;

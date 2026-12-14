@@ -7,13 +7,13 @@
 
 #include "block_utils.hpp"
 #include "itt.hpp"
+#include "mp_transformations/analyzer.hpp"
 #include "openvino/core/except.hpp"
 #include "openvino/op/ops.hpp"
 #include "openvino/op/util/unary_elementwise_arithmetic.hpp"
 #include "openvino/pass/pattern/matcher.hpp"
 #include "openvino/pass/pattern/op/or.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
-#include "mp_transformations/analyzer.hpp"
 #include "transformations/utils/utils.hpp"
 
 namespace ov::mp::tp {
@@ -46,7 +46,8 @@ size_t shared_weight_bytes(const std::shared_ptr<ov::Node>& matmul) {
     for (auto* node : chain) {
         const auto* constant = ov::as_type<ov::op::v0::Constant>(node);
         // Shape constants (Reshape targets) may be shared by unrelated ops.
-        if (constant && (constant->get_element_type() == ov::element::i64 || constant->get_element_type() == ov::element::i32))
+        if (constant &&
+            (constant->get_element_type() == ov::element::i64 || constant->get_element_type() == ov::element::i32))
             continue;
         for (const auto& output : node->outputs()) {
             for (const auto& target : output.get_target_inputs())
@@ -73,11 +74,21 @@ Segment intermediate_split(int64_t size,
         unit = 1;
     const int64_t units = size / unit;
     OPENVINO_ASSERT(units % world_size == 0,
-                    "[MP][TP] '", down->get_friendly_name(), "' (", block, "): world size ", world_size,
-                    " does not divide the MLP's intermediate size ", size, " evenly",
-                    unit > 1 ? " in quantization groups of " + std::to_string(unit) : std::string{}, " (", units,
+                    "[MP][TP] '",
+                    down->get_friendly_name(),
+                    "' (",
+                    block,
+                    "): world size ",
+                    world_size,
+                    " does not divide the MLP's intermediate size ",
+                    size,
+                    " evenly",
+                    unit > 1 ? " in quantization groups of " + std::to_string(unit) : std::string{},
+                    " (",
+                    units,
                     " unit(s)). Every rank takes an equal share of the MLP; use a number of devices that divides ",
-                    units, ".");
+                    units,
+                    ".");
     return {static_cast<size_t>(size), static_cast<size_t>(unit)};
 }
 
@@ -104,7 +115,12 @@ void annotate_mlp(const std::vector<std::shared_ptr<ov::Node>>& columns,
 
     const std::vector<Segment> segments{intermediate_split(size, unit, down, config.world_size, block)};
     for (const auto& column : columns)
-        annotate_projection(column, ShardStrategy::COLUMN_PARALLEL, segments, Collective::NONE, config.world_size, block);
+        annotate_projection(column,
+                            ShardStrategy::COLUMN_PARALLEL,
+                            segments,
+                            Collective::NONE,
+                            config.world_size,
+                            block);
     annotate_projection(down, ShardStrategy::ROW_PARALLEL, segments, Collective::ALL_REDUCE, config.world_size, block);
 
     ++report.mlp_blocks;
@@ -188,8 +204,14 @@ bool TPFusedGateUpMLPBlock::run_on_model(const std::shared_ptr<ov::Model>& model
             const auto& shape = part.get_partial_shape();
             const auto& dim = shape[shape.rank().get_length() - 1];
             OPENVINO_ASSERT(dim.is_static() && dim.get_length() == size,
-                            "[MP][TP] '", gate_up->get_friendly_name(), "' is split into parts of ", dim, " features where '",
-                            d->get_friendly_name(), "' takes ", size);
+                            "[MP][TP] '",
+                            gate_up->get_friendly_name(),
+                            "' is split into parts of ",
+                            dim,
+                            " features where '",
+                            d->get_friendly_name(),
+                            "' takes ",
+                            size);
         }
         int64_t unit = 1;
         for (const auto& [matmul, axis, full] : {std::tuple{gate_up, weight_axes(gate_up).out_features, 2 * size},

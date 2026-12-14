@@ -9,11 +9,11 @@
 #include <string>
 #include <vector>
 
-#include "openvino/core/model.hpp"
-#include "openvino/op/ops.hpp"
 #include "mp_transformations/analyzer.hpp"
 #include "mp_transformations/annotations.hpp"
 #include "mp_transformations/rank_passes.hpp"
+#include "openvino/core/model.hpp"
+#include "openvino/op/ops.hpp"
 
 namespace ov::mp::tp::tests {
 

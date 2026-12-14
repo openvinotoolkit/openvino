@@ -156,7 +156,7 @@ Python in `openvino.properties.mp`.
 | `MP_PARALLELISM` (`ov::mp::parallelism`) | `ov::mp::Parallelism` | none, required | The kind of parallelism: `TENSOR`; `PIPELINE` and `DATA` are named but not supported yet. `compile_model` without it is rejected. Part of the cache key. |
 | `MP_COMMUNICATION_BACKEND` (`ov::mp::communication_backend`) | `string` | `AUTO` | Communication backend of the rank devices' plugin, passed to it unchanged. GPU: `L0_P2P`; a name the devices do not have is rejected with the ones they have. |
 | `MP_COMMUNICATION_TIMEOUT_MS` (`ov::mp::communication_timeout_ms`) | `int64_t` | `5000` | Longest a rank waits inside a collective before the group is aborted. `0` waits forever; a negative value is rejected. |
-| `MP_COMMUNICATION_BUFFER_SIZE` (`ov::mp::communication_buffer_size`) | `size_t` | `0` | Bytes of collective staging per rank, allocated once when the model is compiled. Larger messages are split into chunks. `0` lets the staging grow with the largest message. More than a device allocates at once is refused by name; the GPU rounds it down to a multiple of 512 bytes and refuses less than 512. |
+| `MP_COMMUNICATION_BUFFER_SIZE` (`ov::mp::communication_buffer_size`) | `uint64_t` | `0` | Bytes of collective staging per rank, allocated once when the model is compiled. Larger messages are split into chunks. `0` lets the staging grow with the largest message. More than a device allocates at once is refused by name; the GPU rounds it down to a multiple of 512 bytes and refuses less than 512. |
 
 A collective needs all ranks to participate. If one rank never arrives or its
 device work never completes, `MP_COMMUNICATION_TIMEOUT_MS` is what turns that into

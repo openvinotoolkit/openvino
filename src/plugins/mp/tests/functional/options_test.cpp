@@ -16,11 +16,11 @@
 
 #include "common_test_utils/ov_tensor_utils.hpp"
 #include "common_test_utils/test_assertions.hpp"
+#include "mp/internal_properties.hpp"
 #include "openvino/runtime/core.hpp"
 #include "openvino/runtime/internal_properties.hpp"
 #include "openvino/util/container_util.hpp"
 #include "rank_devices.hpp"
-#include "mp/internal_properties.hpp"
 #include "tp_test_models.hpp"
 
 namespace ov::mp::tp::tests {
@@ -133,17 +133,18 @@ TEST_F(MPOptionsOnDevicesTest, ACommBufferSizeReachesTheRankContexts) {
     const auto model = make_transformer_block(config);
     const auto input = make_block_input(config, 16);
     const auto whole = run(model, input);
-    const auto chunked = run(model, input, {{ov::mp::communication_buffer_size.name(), size_t{4096}}});
+    const auto chunked = run(model, input, {{ov::mp::communication_buffer_size.name(), uint64_t{4096}}});
     expect_same_bits(whole, chunked);
 }
 
 // A staging no device can allocate is refused by name before any context exists.
 TEST_F(MPOptionsOnDevicesTest, RejectsAStagingLargerThanADeviceAllocates) {
-    OV_EXPECT_THROW(core.compile_model(make_transformer_block(BlockConfig{}),
-                                       mp_device(world_size),
-                                       {tensor_parallel(), {ov::mp::communication_buffer_size.name(), size_t{1} << 60}}),
-                    ov::Exception,
-                    HasSubstr("MP_COMMUNICATION_BUFFER_SIZE of 1152921504606846976 bytes is more than"));
+    OV_EXPECT_THROW(
+        core.compile_model(make_transformer_block(BlockConfig{}),
+                           mp_device(world_size),
+                           {tensor_parallel(), {ov::mp::communication_buffer_size.name(), uint64_t{1} << 60}}),
+        ov::Exception,
+        HasSubstr("MP_COMMUNICATION_BUFFER_SIZE of 1152921504606846976 bytes is more than"));
 }
 
 // Inputs copied through plugin-owned host memory or handed over as they are: the same result.

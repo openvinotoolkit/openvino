@@ -35,9 +35,17 @@ std::shared_ptr<ov::op::v0::Constant> slice_constant(const std::shared_ptr<ov::o
     const auto& shape = c->get_shape();
     const auto et = c->get_element_type();
     OPENVINO_ASSERT(axis >= 0 && axis < static_cast<int64_t>(shape.size()),
-                    "[MP][TP] '", c->get_friendly_name(), "': axis ", axis, " out of range for ", shape);
+                    "[MP][TP] '",
+                    c->get_friendly_name(),
+                    "': axis ",
+                    axis,
+                    " out of range for ",
+                    shape);
     OPENVINO_ASSERT(et.bitwidth() >= 8 || ov::element::is_nibble_type(et),
-                    "[MP][TP] '", c->get_friendly_name(), "': cannot cut elements of type ", et);
+                    "[MP][TP] '",
+                    c->get_friendly_name(),
+                    "': cannot cut elements of type ",
+                    et);
 
     size_t outer = 1;
     for (int64_t d = 0; d < axis; ++d)
@@ -62,8 +70,14 @@ std::shared_ptr<ov::op::v0::Constant> slice_constant(const std::shared_ptr<ov::o
     out_shape[axis] = 0;
     for (const auto& range : ranges) {
         OPENVINO_ASSERT(range.offset + range.length <= shape[axis],
-                        "[MP][TP] '", c->get_friendly_name(), "': range [", range.offset, ", ",
-                        range.offset + range.length, ") out of bounds for ", shape[axis]);
+                        "[MP][TP] '",
+                        c->get_friendly_name(),
+                        "': range [",
+                        range.offset,
+                        ", ",
+                        range.offset + range.length,
+                        ") out of bounds for ",
+                        shape[axis]);
         out_shape[axis] += range.length;
     }
 
@@ -75,7 +89,10 @@ std::shared_ptr<ov::op::v0::Constant> slice_constant(const std::shared_ptr<ov::o
     const bool view = outer == 1 && ranges.size() == 1 && aligned;
     if (view) {
         const auto* data = static_cast<const char*>(c->get_data_ptr()) + elems_to_bytes(ranges[0].offset * inner);
-        sliced = std::make_shared<ov::op::v0::Constant>(et, out_shape, static_cast<const void*>(data), std::shared_ptr<void>(c));
+        sliced = std::make_shared<ov::op::v0::Constant>(et,
+                                                        out_shape,
+                                                        static_cast<const void*>(data),
+                                                        std::shared_ptr<void>(c));
     } else if (aligned) {
         const size_t row_bytes = elems_to_bytes(shape[axis] * inner);
         const size_t out_row_bytes = elems_to_bytes(out_shape[axis] * inner);
@@ -153,7 +170,12 @@ bool TPWeightShardingPass::run_on_model(const std::shared_ptr<ov::Model>& model)
         for (const auto& key : annotation->rt_keys) {
             auto& rt_info = node->get_rt_info();
             const auto it = rt_info.find(key);
-            OPENVINO_ASSERT(it != rt_info.end(), "[MP][TP] '", node->get_friendly_name(), "' has no rt_info '", key, "'");
+            OPENVINO_ASSERT(it != rt_info.end(),
+                            "[MP][TP] '",
+                            node->get_friendly_name(),
+                            "' has no rt_info '",
+                            key,
+                            "'");
             it->second = static_cast<size_t>(local);
         }
 

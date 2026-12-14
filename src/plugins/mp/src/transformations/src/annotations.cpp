@@ -114,10 +114,14 @@ bool ShardAnnotation::visit_attributes(ov::AttributeVisitor& visitor) {
     strategy = from_string(strategy_name);
     OPENVINO_ASSERT(lengths.size() == units.size() && lengths.size() == steps.size() && lengths.size() == counts.size(),
                     "[MP][TP] tp_shard: ",
-                    lengths.size(), " lengths, ",
-                    units.size(), " units, ",
-                    steps.size(), " steps, ",
-                    counts.size(), " counts");
+                    lengths.size(),
+                    " lengths, ",
+                    units.size(),
+                    " units, ",
+                    steps.size(),
+                    " steps, ",
+                    counts.size(),
+                    " counts");
     segments.clear();
     for (size_t i = 0; i < lengths.size(); ++i) {
         segments.push_back({static_cast<size_t>(lengths[i]),
@@ -126,7 +130,9 @@ bool ShardAnnotation::visit_attributes(ov::AttributeVisitor& visitor) {
                             static_cast<uint32_t>(counts[i])});
     }
     elements.assign(element_list.begin(), element_list.end());
-    OPENVINO_ASSERT(mode >= 0 && mode <= static_cast<int64_t>(Elements::BOUNDS), "[MP][TP] tp_shard: element mode ", mode);
+    OPENVINO_ASSERT(mode >= 0 && mode <= static_cast<int64_t>(Elements::BOUNDS),
+                    "[MP][TP] tp_shard: element mode ",
+                    mode);
     element_mode = static_cast<Elements>(mode);
     return true;
 }
@@ -228,7 +234,13 @@ std::vector<Range> rank_ranges(const std::vector<Segment>& segments, uint32_t ra
         const size_t units = segment.length / segment.unit;
         const uint32_t shares = segment.count ? segment.count : world_size;
         OPENVINO_ASSERT(segment.step > 0 && shares * segment.step <= world_size && world_size % segment.step == 0,
-                        "[MP][TP] ", shares, " shares of ", segment.step, " ranks each do not fit ", world_size, " ranks");
+                        "[MP][TP] ",
+                        shares,
+                        " shares of ",
+                        segment.step,
+                        " ranks each do not fit ",
+                        world_size,
+                        " ranks");
         OPENVINO_ASSERT(units % shares == 0,
                         "[MP][TP] cannot split ",
                         units,
@@ -273,7 +285,11 @@ int64_t localize(const ShardAnnotation& annotation, size_t listed, int64_t globa
             local += static_cast<int64_t>(rank_length({segments[k]}, rank, world_size));
         }
         // Past the end (INT64_MAX as "to the end"): clamped on the rank as well.
-        OPENVINO_ASSERT(global > boundary, "[MP][TP] ", global, " is not a boundary between the segments of ", annotation.to_string());
+        OPENVINO_ASSERT(global > boundary,
+                        "[MP][TP] ",
+                        global,
+                        " is not a boundary between the segments of ",
+                        annotation.to_string());
         return global;
     }
     }

@@ -13,11 +13,11 @@
 #include <string>
 
 #include "common_test_utils/test_assertions.hpp"
+#include "mp/internal_properties.hpp"
 #include "openvino/runtime/core.hpp"
 #include "openvino/util/common_util.hpp"
 #include "openvino/util/container_util.hpp"
 #include "rank_devices.hpp"
-#include "mp/internal_properties.hpp"
 #include "tp_test_models.hpp"
 
 namespace ov::mp::tp::tests {
@@ -111,10 +111,9 @@ TEST(MPDeviceNameTest, RejectsAParallelismItDoesNotRun) {
     for (const auto parallelism : {ov::mp::Parallelism::PIPELINE, ov::mp::Parallelism::DATA}) {
         std::ostringstream name;
         name << parallelism;
-        OV_EXPECT_THROW(
-            core.compile_model(model, "MP:" + named(0) + "," + named(1), ov::mp::parallelism(parallelism)),
-            ov::Exception,
-            HasSubstr("[MP] MP_PARALLELISM " + name.str() + " is not supported yet; supported: TENSOR"));
+        OV_EXPECT_THROW(core.compile_model(model, "MP:" + named(0) + "," + named(1), ov::mp::parallelism(parallelism)),
+                        ov::Exception,
+                        HasSubstr("[MP] MP_PARALLELISM " + name.str() + " is not supported yet; supported: TENSOR"));
     }
 }
 
@@ -212,8 +211,8 @@ TEST_F(MPDevicePropertiesTest, RejectsAGroupTheDevicePluginCannotServe) {
     OV_EXPECT_THROW(
         core.compile_model(model, mp_device(2), tensor_parallel(), ov::mp::communication_backend("NO_SUCH_BACKEND")),
         ov::Exception,
-        HasSubstr(unknown_backend + "; communication backends available for " + devices[0] + "," + devices[1] +
-                  ": " + ov::util::join(backends(core, devices), ",")));
+        HasSubstr(unknown_backend + "; communication backends available for " + devices[0] + "," + devices[1] + ": " +
+                  ov::util::join(backends(core, devices), ",")));
 
     const auto repeated = support(core, {rank_device(0), rank_device(0)}, ov::mp::auto_backend);
     if (repeated.empty())

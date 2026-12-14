@@ -351,11 +351,10 @@ TEST_F(MPSerializationTest, ImportRejectsADifferentParallelism) {
     std::stringstream blob;
     core.compile_model(make_transformer_block(BlockConfig{}), mp_device(world_size), tp_config()).export_model(blob);
 
-    OV_EXPECT_THROW(core.import_model(blob,
-                                      mp_device(world_size),
-                                      ov::mp::parallelism(ov::mp::Parallelism::PIPELINE)),
-                    ov::Exception,
-                    ::testing::HasSubstr("compiled blob was produced for MP_PARALLELISM TENSOR but PIPELINE was requested"));
+    OV_EXPECT_THROW(
+        core.import_model(blob, mp_device(world_size), ov::mp::parallelism(ov::mp::Parallelism::PIPELINE)),
+        ov::Exception,
+        ::testing::HasSubstr("compiled blob was produced for MP_PARALLELISM TENSOR but PIPELINE was requested"));
 }
 
 TEST_F(MPSerializationTest, ImportRejectsForeignBlob) {

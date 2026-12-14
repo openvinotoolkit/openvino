@@ -98,7 +98,7 @@ static constexpr Property<int64_t> communication_timeout_ms{"MP_COMMUNICATION_TI
  * split into chunks. 0 (the default) lets the staging grow with the largest message.
  * @ingroup ov_runtime_mp_prop_cpp_api
  */
-static constexpr Property<size_t> communication_buffer_size{"MP_COMMUNICATION_BUFFER_SIZE"};
+static constexpr Property<uint64_t> communication_buffer_size{"MP_COMMUNICATION_BUFFER_SIZE"};
 
 }  // namespace mp
 }  // namespace ov

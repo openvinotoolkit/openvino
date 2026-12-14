@@ -1178,13 +1178,13 @@ TEST_F(TPCollectivesTest, AlternatesPayloadSizesInOneSlot) {
     auto coord = std::make_shared<Collectives>(shared, ranks, 1);
 
     constexpr size_t large = 16 * 1024;
-    constexpr size_t small = 64;
+    constexpr size_t tiny = 64;
     CollectiveBuffers buffers(shared, ranks, large * sizeof(ov::float16));
 
     for (int cycle = 0; cycle < 5; ++cycle) {
         SCOPED_TRACE("cycle " + std::to_string(cycle));
         expect_allreduce_sum<ov::float16>(*coord, buffers, 0, large, ov::element::f16, f16_tolerance);
-        expect_allreduce_sum<ov::float16>(*coord, buffers, 0, small, ov::element::f16, f16_tolerance);
+        expect_allreduce_sum<ov::float16>(*coord, buffers, 0, tiny, ov::element::f16, f16_tolerance);
     }
 
     // The arena is sized by the largest payload ever seen and never shrinks, so

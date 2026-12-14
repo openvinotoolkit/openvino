@@ -333,16 +333,18 @@ std::vector<ov::CacheGroupInfo> Graph::get_cache_groups(const std::vector<ov::Ou
     using cldnn::paged_attention;
     std::map<cldnn::primitive_id, size_t> port_of;
     for (const auto& [port, ids] : inputPrimitiveIDs) {
-        for (const auto& id : ids)
+        for (const auto& id : ids) {
             port_of.emplace(id, port);
+        }
     }
 
     std::set<size_t> cache_ports;
     size_t block_size = 0;
     for (const auto& id : m_network->get_executed_primitive_ids()) {
         const auto prim = std::dynamic_pointer_cast<const paged_attention>(m_network->get_primitive(id)->desc());
-        if (!prim)
+        if (!prim) {
             continue;
+        }
         const size_t prim_block_size = prim->has_xattention ? paged_attention::block_size_xattn : paged_attention::block_size;
         OPENVINO_ASSERT(block_size == 0 || block_size == prim_block_size,
                         "[GPU][MP] the paged-attention operations of one model use different block sizes");
@@ -353,8 +355,9 @@ std::vector<ov::CacheGroupInfo> Graph::get_cache_groups(const std::vector<ov::Ou
             cache_ports.insert(it->second);
         }
     }
-    if (cache_ports.empty())
+    if (cache_ports.empty()) {
         return {};
+    }
 
     ov::CacheGroupInfo group;
     group.kind = ov::CacheKind::KEY_VALUE;
@@ -371,8 +374,9 @@ std::vector<ov::CacheGroupInfo> Graph::get_cache_groups(const std::vector<ov::Ou
         });
         OPENVINO_ASSERT(static_block, "[GPU][MP] paged-attention cache input ", input.get_any_name(), " has a dynamic dimension within a block: ", shape);
         size_t block_elements = 1;
-        for (size_t d = 1; d < shape.size(); ++d)
+        for (size_t d = 1; d < shape.size(); ++d) {
             block_elements *= static_cast<size_t>(shape[d].get_length());
+        }
         group.block_size_in_bytes += (block_elements * input.get_element_type().bitwidth() + 7) / 8;
 
         // SDPAToPagedAttention names a cache input <key|value>_cache.<layer>.

@@ -77,12 +77,20 @@ CompiledModel::CompiledModel(const std::shared_ptr<const ov::Model>& model,
       m_device_locks(std::move(device_keys)) {
     OPENVINO_ASSERT(!m_rank_compiled.empty(), "[MP] compiled model has no ranks");
     OPENVINO_ASSERT(m_rank_compiled.size() == m_device_names.size(),
-                    "[MP] ", m_rank_compiled.size(), " rank models against ",
-                    m_device_names.size(), " device names");
+                    "[MP] ",
+                    m_rank_compiled.size(),
+                    " rank models against ",
+                    m_device_names.size(),
+                    " device names");
     OPENVINO_ASSERT(inputs().size() == m_rank_compiled.front()->inputs().size() &&
                         outputs().size() == m_rank_compiled.front()->outputs().size(),
-                    "[MP] the model has ", inputs().size(), " inputs and ", outputs().size(),
-                    " outputs, its ranks ", m_rank_compiled.front()->inputs().size(), " and ",
+                    "[MP] the model has ",
+                    inputs().size(),
+                    " inputs and ",
+                    outputs().size(),
+                    " outputs, its ranks ",
+                    m_rank_compiled.front()->inputs().size(),
+                    " and ",
                     m_rank_compiled.front()->outputs().size());
 
     m_cache_controller = CacheController::create(m_rank_compiled, m_device_names, plugin->get_core(), m_state_replicas);

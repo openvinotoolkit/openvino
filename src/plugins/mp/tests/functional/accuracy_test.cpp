@@ -430,8 +430,7 @@ TEST_P(TPAccuracyTest, MatchesSingleDeviceOnAnIndivisibleVocabulary) {
 
 INSTANTIATE_TEST_SUITE_P(TP,
                          TPAccuracyTest,
-                         ::testing::Combine(::testing::ValuesIn(world_sizes),
-                                            ::testing::ValuesIn(precisions)),
+                         ::testing::Combine(::testing::ValuesIn(world_sizes), ::testing::ValuesIn(precisions)),
                          [](const ::testing::TestParamInfo<Param>& info) {
                              return "world" + std::to_string(std::get<0>(info.param)) + "_" +
                                     std::get<1>(info.param).get_type_name();

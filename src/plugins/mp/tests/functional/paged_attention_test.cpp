@@ -28,8 +28,8 @@
 
 #include "common_test_utils/ov_tensor_utils.hpp"
 #include "openvino/runtime/core.hpp"
-#include "openvino/runtime/plugin_managed_cache.hpp"
 #include "openvino/runtime/mp/collective_contract.hpp"
+#include "openvino/runtime/plugin_managed_cache.hpp"
 #include "rank_devices.hpp"
 #include "tp_test_models.hpp"
 

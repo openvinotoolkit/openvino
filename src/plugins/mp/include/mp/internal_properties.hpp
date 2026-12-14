@@ -10,9 +10,9 @@
 #include <string>
 
 #include "openvino/core/except.hpp"
-#include "openvino/runtime/properties.hpp"
 #include "openvino/runtime/mp/collective_contract.hpp"
 #include "openvino/runtime/mp/properties.hpp"
+#include "openvino/runtime/properties.hpp"
 
 namespace ov::mp {
 

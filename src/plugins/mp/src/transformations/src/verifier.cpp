@@ -4,8 +4,6 @@
 
 #include "mp_transformations/verifier.hpp"
 
-#include "itt.hpp"
-
 #include <algorithm>
 #include <map>
 #include <optional>
@@ -13,6 +11,8 @@
 #include <sstream>
 #include <unordered_map>
 
+#include "itt.hpp"
+#include "mp_transformations/annotations.hpp"
 #include "openvino/core/bound_evaluation_util.hpp"
 #include "openvino/core/except.hpp"
 #include "openvino/core/model.hpp"
@@ -26,7 +26,6 @@
 #include "openvino/op/util/binary_elementwise_logical.hpp"
 #include "openvino/op/util/logical_reduction_keep_dims.hpp"
 #include "openvino/op/util/unary_elementwise_arithmetic.hpp"
-#include "mp_transformations/annotations.hpp"
 
 namespace ov::mp::tp {
 
@@ -400,9 +399,9 @@ private:
         const auto state = input(node, port);
         if (state.kind == State::SIZES && state.elements.count(b)) {
             if (sizes(state.elements.at(b)) != sizes(expected))
-                fail(node, "the shape input gives output axis " + std::to_string(b) +
-                               " other rank sizes than its split: " + describe(state.elements.at(b)) + " against " +
-                               describe(expected));
+                fail(node,
+                     "the shape input gives output axis " + std::to_string(b) + " other rank sizes than its split: " +
+                         describe(state.elements.at(b)) + " against " + describe(expected));
             return;
         }
         if (state.kind != State::REPLICATED && state.kind != State::SIZES)
@@ -412,10 +411,13 @@ private:
             const auto v = *values[b];
             if (v == -1 || (v == 0 && zero_copies_split) || (v == 1 && one_keeps))
                 return;
-            fail(node, "the shape input holds " + std::to_string(v) + " for the split output axis " + std::to_string(b) +
-                           ": a global size that is not annotated to be adjusted per rank");
+            fail(node,
+                 "the shape input holds " + std::to_string(v) + " for the split output axis " + std::to_string(b) +
+                     ": a global size that is not annotated to be adjusted per rank");
         }
-        fail(node, "the size the shape input gives the split output axis " + std::to_string(b) + " is not known at compile time");
+        fail(node,
+             "the size the shape input gives the split output axis " + std::to_string(b) +
+                 " is not known at compile time");
     }
 
     /// Every rank-dependent element of a shape input must be one the op checked.
@@ -423,8 +425,9 @@ private:
         const auto state = input(node, port);
         for (const auto& [element, l] : state.elements) {
             if (!checked.count(element))
-                fail(node, "the shape input sets a rank-dependent size at element " + std::to_string(element) +
-                               ", which is not a split axis of the output");
+                fail(node,
+                     "the shape input sets a rank-dependent size at element " + std::to_string(element) +
+                         ", which is not a split axis of the output");
         }
     }
 
@@ -459,15 +462,17 @@ private:
         if (const auto* role = get_role(node)) {
             if (role->collective == Collective::ALL_REDUCE) {
                 if (result.at(0).kind != State::PARTIAL)
-                    fail(node, "a row-parallel projection must produce a Partial sum for its TPAllReduce, it produces " +
-                                   describe(result.at(0)));
+                    fail(node,
+                         "a row-parallel projection must produce a Partial sum for its TPAllReduce, it produces " +
+                             describe(result.at(0)));
                 result[0] = State{};
             } else if (role->collective == Collective::GATHER) {
                 const auto rank = rank_of(node.get_output_partial_shape(0));
                 if (result.at(0).kind != State::SPLIT || result[0].axes.size() != 1 ||
                     result[0].axes.begin()->first != rank - 1)
-                    fail(node, "a gathered projection must produce a Split of its last axis, it produces " +
-                                   describe(result.at(0)));
+                    fail(node,
+                         "a gathered projection must produce a Split of its last axis, it produces " +
+                             describe(result.at(0)));
                 result[0] = State{};
             }
         }
@@ -479,7 +484,8 @@ private:
             return {elementwise(node, in)};
         if (ov::is_type<ov::op::v0::MatMul>(&node))
             return {matmul(node, in)};
-        if (ov::is_type_any_of<ov::op::v1::Reshape, ov::op::v0::Squeeze, ov::op::v15::Squeeze, ov::op::v0::Unsqueeze>(&node))
+        if (ov::is_type_any_of<ov::op::v1::Reshape, ov::op::v0::Squeeze, ov::op::v15::Squeeze, ov::op::v0::Unsqueeze>(
+                &node))
             return {reshape(node, in)};
         if (ov::is_type<ov::op::v1::Transpose>(&node))
             return {transpose(node, in)};
@@ -495,7 +501,8 @@ private:
             return {broadcast(node, in)};
         if (ov::is_type_any_of<ov::op::v0::ShapeOf, ov::op::v3::ShapeOf>(&node))
             return {shape_of(node, in)};
-        if (ov::is_type_any_of<ov::op::util::ArithmeticReductionKeepDims, ov::op::util::LogicalReductionKeepDims>(&node))
+        if (ov::is_type_any_of<ov::op::util::ArithmeticReductionKeepDims, ov::op::util::LogicalReductionKeepDims>(
+                &node))
             return {reduction(node, in)};
         if (ov::is_type_any_of<ov::op::v1::Softmax, ov::op::v8::Softmax>(&node))
             return {softmax(node, in)};
@@ -545,7 +552,8 @@ private:
             if (in[i].kind == State::PARTIAL)
                 fail(node, "input " + std::to_string(i) + " is a Partial sum, which may only enter a TPAllReduce");
             if (in[i].kind == State::SIZES)
-                fail(node, "input " + std::to_string(i) + " holds rank-dependent sizes, which may only enter a shape input");
+                fail(node,
+                     "input " + std::to_string(i) + " holds rank-dependent sizes, which may only enter a shape input");
             for (const auto& [axis, l] : in[i].axes) {
                 const int64_t out_axis = axis + m - rank_of(node.get_input_partial_shape(i));
                 const auto it = axes.find(out_axis);
@@ -561,8 +569,9 @@ private:
             for (size_t i = 0; i < in.size(); ++i) {
                 const int64_t own = axis - (m - rank_of(node.get_input_partial_shape(i)));
                 if (in[i].axes.count(own) == 0 && !broadcasts(node, i, axis, m))
-                    fail(node, "input " + std::to_string(i) + " is not split along output axis " + std::to_string(axis) +
-                                   " and does not broadcast along it");
+                    fail(node,
+                         "input " + std::to_string(i) + " is not split along output axis " + std::to_string(axis) +
+                             " and does not broadcast along it");
             }
         }
         return State::split(axes, origin);
@@ -646,12 +655,18 @@ private:
 
         const auto mapped = map_reshape(in_shape, node.get_output_partial_shape(0), axis, l);
         if (!mapped)
-            fail(node, "the split axis " + std::to_string(axis) +
-                           " does not map to one output axis as its outermost component on whole elements");
+            fail(node,
+                 "the split axis " + std::to_string(axis) +
+                     " does not map to one output axis as its outermost component on whole elements");
         const auto& [out_axis, out_layout] = *mapped;
         if (is_reshape) {
             const auto special_zero = static_cast<const ov::op::v1::Reshape&>(node).get_special_zero();
-            check_size_input(node, 1, out_axis, out_layout, special_zero && out_axis == axis && data.axes.size() == 1, false);
+            check_size_input(node,
+                             1,
+                             out_axis,
+                             out_layout,
+                             special_zero && out_axis == axis && data.axes.size() == 1,
+                             false);
             check_no_other_sizes(node, 1, {out_axis});
         }
         return State::split(out_axis, out_layout, data.origin);
@@ -789,11 +804,13 @@ private:
             const auto held = static_cast<int64_t>(sizes(Layout{l[r]})[0]);
             const auto local_start = local_values(node, 1, r);
             const auto local_stop = local_values(node, 2, r);
-            const auto part = part_of(l[r], begin, end, clamp((*local_start)[position], held), clamp((*local_stop)[position], held));
+            const auto part =
+                part_of(l[r], begin, end, clamp((*local_start)[position], held), clamp((*local_stop)[position], held));
             if (!part)
-                fail(node, "rank " + std::to_string(r) + " slices other elements than its share of [" +
-                               std::to_string(begin) + ", " + std::to_string(end) + ") along the split axis " +
-                               std::to_string(axis));
+                fail(node,
+                     "rank " + std::to_string(r) + " slices other elements than its share of [" +
+                         std::to_string(begin) + ", " + std::to_string(end) + ") along the split axis " +
+                         std::to_string(axis));
             out[r] = *part;
         }
         auto state = in[0];
@@ -842,16 +859,18 @@ private:
                     v = v < 0 ? held - known : v;
             } else {
                 if (held % static_cast<int64_t>(outputs) != 0)
-                    fail(node, "rank " + std::to_string(r) + " holds " + std::to_string(held) +
-                                   " elements, which do not split into " + std::to_string(outputs) + " equal parts");
+                    fail(node,
+                         "rank " + std::to_string(r) + " holds " + std::to_string(held) +
+                             " elements, which do not split into " + std::to_string(outputs) + " equal parts");
                 lengths.assign(outputs, held / static_cast<int64_t>(outputs));
             }
             int64_t local = 0;
             for (size_t o = 0; o < outputs; ++o) {
                 const auto part = part_of(l[r], global_bounds[o], global_bounds[o + 1], local, local + lengths[o]);
                 if (!part)
-                    fail(node, "rank " + std::to_string(r) + "'s part " + std::to_string(o) +
-                                   " is not its share of the global part along the split axis " + std::to_string(axis));
+                    fail(node,
+                         "rank " + std::to_string(r) + "'s part " + std::to_string(o) +
+                             " is not its share of the global part along the split axis " + std::to_string(axis));
                 if (result[o].axes[axis].size() != l.size())
                     result[o].axes[axis] = Layout(l.size());
                 result[o].axes[axis][r] = *part;
@@ -972,8 +991,9 @@ private:
             if (checked.count(element))
                 continue;
             if (!broadcasts(node, 0, element, m))
-                fail(node, "the target gives output axis " + std::to_string(element) +
-                               " a rank-dependent size the data already has in full");
+                fail(node,
+                     "the target gives output axis " + std::to_string(element) +
+                         " a rank-dependent size the data already has in full");
             axes[element] = l;
             checked.insert(element);
         }
@@ -1030,7 +1050,12 @@ private:
     }
 
     /// Every rank's query heads use exactly the KV heads it holds.
-    void check_heads(const ov::Node& node, const Layout& q, size_t q_heads, const Layout& kv, size_t kv_heads, const std::string& what) const {
+    void check_heads(const ov::Node& node,
+                     const Layout& q,
+                     size_t q_heads,
+                     const Layout& kv,
+                     size_t kv_heads,
+                     const std::string& what) const {
         if (q_heads == 0 || kv_heads == 0 || q_heads % kv_heads != 0)
             fail(node, "the query and " + what + " head counts do not form groups");
         const size_t group = q_heads / kv_heads;
@@ -1039,8 +1064,9 @@ private:
             for (const auto h : elements_of(q[rank]))
                 used.insert(h / group);
             if (used != elements_of(kv[rank]))
-                fail(node, "rank " + std::to_string(rank) + " holds " + what + " heads " + describe(Layout{kv[rank]}) +
-                               " but its query heads " + describe(Layout{q[rank]}) + " use others");
+                fail(node,
+                     "rank " + std::to_string(rank) + " holds " + what + " heads " + describe(Layout{kv[rank]}) +
+                         " but its query heads " + describe(Layout{q[rank]}) + " use others");
         }
     }
 
@@ -1122,7 +1148,8 @@ private:
         const auto it = m_variables.find(assign.get_variable_id());
         const State expected = it == m_variables.end() ? State{} : it->second;
         if (!(in[0] == expected))
-            fail(node, "what one inference writes must be what the next one reads: the variable is " + describe(expected));
+            fail(node,
+                 "what one inference writes must be what the next one reads: the variable is " + describe(expected));
         return in[0];
     }
 };

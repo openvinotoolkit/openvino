@@ -101,7 +101,9 @@ TEST(TPShardingVerifierTest, DumpsEverySplitOrAnnotatedNode) {
     EXPECT_THAT(text, HasSubstr("\n    tp_role: COLUMN_PARALLEL NONE by test\n"));
     EXPECT_THAT(text, HasSubstr("Swish \"act\" [1,?,32]: Split(axis 2 r0:[0,16) r1:[16,32))"));
     // The row-parallel projection's Partial sum is Replicated past its TPAllReduce.
-    EXPECT_THAT(text, HasSubstr("MatMul \"row\" [1,?,16]: Replicated\n    tp_role: ROW_PARALLEL ALL_REDUCE group 0 id 0 by test\n"));
+    EXPECT_THAT(
+        text,
+        HasSubstr("MatMul \"row\" [1,?,16]: Replicated\n    tp_role: ROW_PARALLEL ALL_REDUCE group 0 id 0 by test\n"));
     EXPECT_THAT(text, HasSubstr("\n    tp_shard: COLUMN_PARALLEL axis 0 segments [32/8] by test\n"));
     // Parameter and Result.
     EXPECT_THAT(text, HasSubstr("# 2 other nodes are Replicated\n# Verified\n"));
@@ -229,7 +231,8 @@ TEST(TPShardingVerifierTest, RejectsAnAssignThatWritesAnotherState) {
     auto index = ov::op::v0::Constant::create(ov::element::i64, {}, {2});
     auto axis = ov::op::v0::Constant::create(ov::element::i64, {}, {0});
     auto length = std::make_shared<ov::op::v8::Gather>(sizes, index, axis);
-    auto model = std::make_shared<ov::Model>(ov::OutputVector{x, length}, ov::SinkVector{assign}, ov::ParameterVector{x});
+    auto model =
+        std::make_shared<ov::Model>(ov::OutputVector{x, length}, ov::SinkVector{assign}, ov::ParameterVector{x});
     OV_EXPECT_THROW(TPShardingVerifier(2).run_on_model(model),
                     ov::Exception,
                     HasSubstr("what one inference writes must be what the next one reads"));

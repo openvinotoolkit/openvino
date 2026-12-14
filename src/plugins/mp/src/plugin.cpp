@@ -155,14 +155,22 @@ void strip_collectives(const std::shared_ptr<ov::Model>& shard) {
             }
             OPENVINO_ASSERT(axis < 0 && in_shape[i].is_static() && out_shape[i].is_static() &&
                                 out_shape[i].get_length() % in_shape[i].get_length() == 0,
-                            "[MP] MP_TP_SHARD_ONLY cannot widen ", node->get_type_info().name,
+                            "[MP] MP_TP_SHARD_ONLY cannot widen ",
+                            node->get_type_info().name,
                             ": expected exactly one axis to grow by a whole factor, got ",
-                            in_shape, " -> ", out_shape);
+                            in_shape,
+                            " -> ",
+                            out_shape);
             axis = i;
             factor = out_shape[i].get_length() / in_shape[i].get_length();
         }
-        OPENVINO_ASSERT(axis >= 0, "[MP] MP_TP_SHARD_ONLY: ", node->get_type_info().name,
-                        " changes shape but no axis grew: ", in_shape, " -> ", out_shape);
+        OPENVINO_ASSERT(axis >= 0,
+                        "[MP] MP_TP_SHARD_ONLY: ",
+                        node->get_type_info().name,
+                        " changes shape but no axis grew: ",
+                        in_shape,
+                        " -> ",
+                        out_shape);
 
         ov::OutputVector copies(static_cast<std::size_t>(factor), node->input_value(0));
         auto concat = std::make_shared<ov::op::v0::Concat>(copies, axis);
@@ -172,20 +180,15 @@ void strip_collectives(const std::shared_ptr<ov::Model>& shard) {
     }
     shard->validate_nodes_and_infer_types();
 
-    MP_WARN_ALWAYS << "[MP] " << ov::mp::tp::shard_only.name() << ": " << dropped
-                   << " collectives short-circuited, " << widened
-                   << " replaced by a self-concat. Results of this model are meaningless.";
+    MP_WARN_ALWAYS << "[MP] " << ov::mp::tp::shard_only.name() << ": " << dropped << " collectives short-circuited, "
+                   << widened << " replaced by a self-concat. Results of this model are meaningless.";
 }
 
 void log_analysis(const tp::TPAnalysisReport& report, size_t num_collectives) {
-    MP_LOG_INFO << "[MP] Analysis: attention blocks=" << report.attention_blocks
-                << " mlp blocks=" << report.mlp_blocks
-                << " lm head=" << (report.lm_head ? "split" : "whole")
-                << " collectives=" << num_collectives
-                << " heads=" << report.num_heads
-                << " kv_heads=" << report.num_kv_heads
-                << " head_dim=" << report.head_dim
-                << " intermediate=" << report.intermediate_size
+    MP_LOG_INFO << "[MP] Analysis: attention blocks=" << report.attention_blocks << " mlp blocks=" << report.mlp_blocks
+                << " lm head=" << (report.lm_head ? "split" : "whole") << " collectives=" << num_collectives
+                << " heads=" << report.num_heads << " kv_heads=" << report.num_kv_heads
+                << " head_dim=" << report.head_dim << " intermediate=" << report.intermediate_size
                 << " sharded variables=" << report.sharded_variables.size() << std::endl;
     if (report.kv_replicas > 1) {
         MP_LOG_INFO << "[MP] " << report.num_kv_heads << " KV heads on " << report.num_kv_heads * report.kv_replicas
@@ -215,7 +218,13 @@ std::string sharding_states_file(const MPConfig& cfg, const ov::Model& model, ui
     if (directory.empty())
         return {};
     std::string name = model.get_friendly_name();
-    std::replace_if(name.begin(), name.end(), [](unsigned char c) { return !std::isalnum(c) && c != '-'; }, '_');
+    std::replace_if(
+        name.begin(),
+        name.end(),
+        [](unsigned char c) {
+            return !std::isalnum(c) && c != '-';
+        },
+        '_');
     std::filesystem::create_directories(directory);
     const auto file = std::filesystem::path(directory) /
                       ("tp_sharding_states_" + name + "_" + std::to_string(world_size) + "ranks.txt");
@@ -292,11 +301,12 @@ std::vector<ov::SoPtr<ov::IRemoteContext>> Plugin::create_rank_contexts(const st
     for (uint32_t rank = 0; rank < rank_count; ++rank) {
         ov::AnyMap params;
         params[ov::mp::internal::device_group.name()] = device_names;
-        params[ov::mp::internal::groups.name()] =
-            std::map<uint32_t, CollectiveGroup>{{0, CollectiveGroup{endpoints[rank], config.get_communication_backend()}}};
+        params[ov::mp::internal::groups.name()] = std::map<uint32_t, CollectiveGroup>{
+            {0, CollectiveGroup{endpoints[rank], config.get_communication_backend()}}};
         params[ov::mp::internal::communication_timeout_ms.name()] = timeout_ms;
-        if (const auto communication_buffer_size = config.get_communication_buffer_size(); communication_buffer_size != 0) {
-            params[ov::mp::internal::communication_buffer_size.name()] = communication_buffer_size;
+        if (const auto communication_buffer_size = config.get_communication_buffer_size();
+            communication_buffer_size != 0) {
+            params[ov::mp::internal::communication_buffer_size.name()] = static_cast<size_t>(communication_buffer_size);
         }
         contexts[rank] = get_core()->create_context(device_names[rank], params);
     }
@@ -337,7 +347,9 @@ void Plugin::check_collective_support(const std::vector<std::string>& device_nam
     const auto internal = get_core()->get_property(type, ov::internal::supported_properties);
     OPENVINO_ASSERT(ov::util::contains(internal, ov::mp::internal::communication_support.name()) &&
                         ov::util::contains(internal, ov::mp::internal::communication_backends.name()),
-                    "[MP] the ", type, " plugin does not support model-parallel collectives");
+                    "[MP] the ",
+                    type,
+                    " plugin does not support model-parallel collectives");
 
     // The device plugin decides what it can serve, distinct devices included.
     const ov::AnyMap group{{ov::mp::internal::device_group.name(), device_names}};

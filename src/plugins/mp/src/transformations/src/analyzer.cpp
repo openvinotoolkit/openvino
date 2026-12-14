@@ -9,10 +9,10 @@
 
 #include "block_utils.hpp"
 #include "itt.hpp"
+#include "mp_transformations/verifier.hpp"
 #include "openvino/core/except.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/pass/manager.hpp"
-#include "mp_transformations/verifier.hpp"
 #include "transformations/utils/utils.hpp"
 
 namespace ov::mp::tp {

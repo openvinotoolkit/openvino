@@ -40,7 +40,7 @@ public:
     }
     static std::string to_string(const tp_allreduce_node& node);
 
-    typed_primitive_inst(network& network, const tp_allreduce_node& desc);
+    typed_primitive_inst(network& network, const tp_allreduce_node& node);
 };
 
 using tp_allreduce_inst = typed_primitive_inst<tp_allreduce>;

@@ -36,7 +36,7 @@ public:
     static layout calc_output_layout(const tp_gather_node& node, const kernel_impl_params& impl_param);
     static std::string to_string(const tp_gather_node& node);
 
-    typed_primitive_inst(network& network, const tp_gather_node& desc);
+    typed_primitive_inst(network& network, const tp_gather_node& node);
 };
 
 using tp_gather_inst = typed_primitive_inst<tp_gather>;

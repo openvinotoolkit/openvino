@@ -8,9 +8,9 @@
 #include <string>
 #include <vector>
 
-#include "openvino/runtime/plugin_config.hpp"
 #include "mp/internal_properties.hpp"
 #include "mp/mp_debug.hpp"
+#include "openvino/runtime/plugin_config.hpp"
 
 #ifdef MP_DEBUG_CONFIG
 #    define OV_CONFIG_MP_DEBUG_OPTION(...)        OV_CONFIG_DEBUG_OPTION(__VA_ARGS__)

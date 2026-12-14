@@ -23,10 +23,12 @@ public:
     const std::string& name() const override {
         return m_name;
     }
-    std::string support(const DeviceGroup&) const override {
+    std::string support(const DeviceGroup& /*group*/) const override {
         return m_reason;
     }
-    std::shared_ptr<Communicator> create_communicator(const DeviceGroup&, const RankSetup&, const ov::intel_gpu::ExecutionConfig&) const override {
+    std::shared_ptr<Communicator> create_communicator(const DeviceGroup& /*group*/,
+                                                      const RankSetup& /*setup*/,
+                                                      const ov::intel_gpu::ExecutionConfig& /*config*/) const override {
         OPENVINO_THROW("[GPU][MP] ", m_reason);
     }
 
