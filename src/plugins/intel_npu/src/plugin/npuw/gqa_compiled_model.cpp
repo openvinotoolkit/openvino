@@ -1255,7 +1255,7 @@ ov::SoPtr<ov::ITensor> ov::npuw::GQAInferRequest::get_tensor(const ov::Output<co
     std::lock_guard<std::mutex> lock(m_mutex);
     ensure_inner_request_locked();
 
-    const auto& name = port.get_node()->get_friendly_name();
+    [[maybe_unused]] const auto& name = port.get_node()->get_friendly_name();
     GQA_TRACE("GQAInferRequest::get_tensor(port='" << name << "')");
     if (const auto input_it = m_dynamic_inputs.find(port); input_it != m_dynamic_inputs.end()) {
         // The inner tensor is the static-capacity buffer, not what the caller set; hand
