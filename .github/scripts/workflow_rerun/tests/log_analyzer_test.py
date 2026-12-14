@@ -99,6 +99,44 @@ class LogAnalyzerTest(unittest.TestCase):
                          'Network is unreachable')
         self.assertEqual(analyzer.matched_category, 'Network')
 
+    def test_apt_package_index_hash_sum_mismatch(self) -> None:
+        logs = (
+            'Err:11 http://archive.ubuntu.com/ubuntu noble-updates/main amd64 Packages\n'
+            '  Hash Sum mismatch\n'
+            'E: Failed to fetch http://archive.ubuntu.com/ubuntu/dists/noble-updates/main/binary-amd64/Packages.gz'
+            '  Hash Sum mismatch\n',
+            'E: Failed to fetch http://mirror.example.org/ubuntu/dists/jammy-updates/universe/binary-arm64/Packages.gz'
+            '  Hash Sum mismatch\n',
+        )
+        with TemporaryDirectory() as logs_dir:
+            log_path = Path(logs_dir, 'apt.txt')
+            for log in logs:
+                with self.subTest(log=log):
+                    log_path.write_text(log, encoding='utf-8')
+                    analyzer = LogAnalyzer(
+                        path_to_logs=Path(logs_dir),
+                        path_to_errors_file=self.errors_to_look_for_file,
+                    )
+                    analyzer.analyze()
+                    self.assertTrue(analyzer.found_matching_error)
+                    self.assertEqual(analyzer.found_error_ticket, 200747)
+                    self.assertEqual(analyzer.matched_category, 'Network')
+
+    def test_apt_index_download_failure_without_hash_mismatch(self) -> None:
+        with TemporaryDirectory() as logs_dir:
+            Path(logs_dir, 'apt.txt').write_text(
+                'E: Failed to fetch http://archive.ubuntu.com/ubuntu/dists/noble-updates/main/binary-amd64/Packages.gz'
+                '  404 Not Found\n'
+                'E: Some index files failed to download. They have been ignored, or old ones used instead.\n',
+                encoding='utf-8',
+            )
+            analyzer = LogAnalyzer(
+                path_to_logs=Path(logs_dir),
+                path_to_errors_file=self.errors_to_look_for_file,
+            )
+            analyzer.analyze()
+            self.assertFalse(analyzer.found_matching_error)
+
     def test_analyzer_wo_error(self) -> None:
         """
         Ensure LogAnalyzer does not find an error in the log files w/o errors

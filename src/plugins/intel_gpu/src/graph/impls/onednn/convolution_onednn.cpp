@@ -183,7 +183,7 @@ protected:
                 a_zp = a_zp_node.get_attached_memory_ptr();
                 // create() converts only the zero-points of its own node. Keep the s32 copy in this impl: the data node is shared
                 if (a_zp->get_layout().data_type != data_types::i32) {
-                    if (_azp_s32_src != a_zp) {
+                    if (_azp_s32_src != a_zp || !_azp_s32) {
                         _azp_s32 = onednn::convert_zp_data_to_s32(a_zp);
                         OPENVINO_ASSERT(_azp_s32 != nullptr, "[GPU] Unsupported activations zero-points type for oneDNN convolution ", instance.id());
                         _azp_s32_src = a_zp;
