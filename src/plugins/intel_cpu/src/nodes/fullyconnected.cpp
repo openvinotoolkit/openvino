@@ -799,7 +799,7 @@ void FullyConnected::needSplitMemoryForTensorParallel() {
             if (!deqDims.empty() && deqShape.getElementsCount() > 1U) {
                 CPU_NODE_ASSERT(deqDims.back() == fullOC && deqShape.getElementsCount() == fullOC,
                                 "Invalid tensor parallel ARG_DST_DEQ_SCALE shape: ",
-                                deqShape,
+                                deqShape.toString(),
                                 ", expected scalar or per-channel OC=",
                                 fullOC);
                 it->second = split_horizontal(context->getEngine(), it->second, -1, tp_cfg.w_rank, tp_cfg.w_size);
