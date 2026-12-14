@@ -2903,9 +2903,19 @@ TEST(RemoteTensor, smoke_EmptyRoiTensor) {
                                   "Cannot create RoiRemoteTensor on top of empty tensor");
 }
 
-TEST(RemoteTensor, smoke_RejectRoiCopyToInsufficientShape) {
-    ov::Core core;
-    auto context = core.get_default_context(ov::test::utils::DEVICE_GPU);
+class RemoteTensorCopy : public testing::Test {
+protected:
+    void SetUp() override {
+        if (m_core.get_property(ov::test::utils::DEVICE_GPU, "GPU_RUNTIME_TYPE").as<std::string>() == "SYCL") {
+            GTEST_SKIP() << "Remote tensors are unavailable with the SYCL runtime";
+        }
+    }
+
+    ov::Core m_core;
+};
+
+TEST_F(RemoteTensorCopy, smoke_RejectRoiCopyToInsufficientShape) {
+    auto context = m_core.get_default_context(ov::test::utils::DEVICE_GPU);
     const auto type = ov::element::u8;
     const ov::Shape shape{2, 4};
     std::vector<uint8_t> input{11, 22, 33, 44, 55, 66, 77, 88};
@@ -2943,9 +2953,8 @@ TEST(RemoteTensor, smoke_RejectRoiCopyToInsufficientShape) {
     EXPECT_EQ(expanded_output, (std::vector<uint8_t>{22, 33, 66, 77}));
 }
 
-TEST(RemoteTensor, smoke_CopyRoiToRemoteWithLeadingSingleton) {
-    ov::Core core;
-    auto context = core.get_default_context(ov::test::utils::DEVICE_GPU);
+TEST_F(RemoteTensorCopy, smoke_CopyRoiToRemoteWithLeadingSingleton) {
+    auto context = m_core.get_default_context(ov::test::utils::DEVICE_GPU);
     const auto type = ov::element::f32;
     const ov::Shape owner_shape{2, 4};
     std::vector<float> input{1.25f, 2.5f, 3.75f, 4.5f, 5.25f, 6.5f, 7.75f, 8.5f};
@@ -2976,9 +2985,8 @@ TEST(RemoteTensor, smoke_CopyRoiToRemoteWithLeadingSingleton) {
     EXPECT_EQ(output, expected);
 }
 
-TEST(RemoteTensor, smoke_CopyRoiWithStridedHostTensor) {
-    ov::Core core;
-    auto context = core.get_default_context(ov::test::utils::DEVICE_GPU);
+TEST_F(RemoteTensorCopy, smoke_CopyRoiWithStridedHostTensor) {
+    auto context = m_core.get_default_context(ov::test::utils::DEVICE_GPU);
     const auto type = ov::element::u8;
     const ov::Shape shape{2, 2};
     const ov::Strides host_strides{4, 2};
@@ -3003,9 +3011,8 @@ TEST(RemoteTensor, smoke_CopyRoiWithStridedHostTensor) {
     EXPECT_EQ(strided_output, (std::vector<uint8_t>{31, 99, 33, 99, 41, 99, 43, 99}));
 }
 
-TEST(RemoteTensor, smoke_CopyPackedRowsWithHostStride) {
-    ov::Core core;
-    auto context = core.get_default_context(ov::test::utils::DEVICE_GPU);
+TEST_F(RemoteTensorCopy, smoke_CopyPackedRowsWithHostStride) {
+    auto context = m_core.get_default_context(ov::test::utils::DEVICE_GPU);
     const auto type = ov::element::u4;
     const ov::Shape shape{2, 4};
     const ov::Strides host_strides{3, 1};
@@ -3026,9 +3033,8 @@ TEST(RemoteTensor, smoke_CopyPackedRowsWithHostStride) {
     EXPECT_EQ(strided_output, (std::vector<uint8_t>{0x87, 0x65, 0x99, 0x43, 0x21, 0x99}));
 }
 
-TEST(RemoteTensor, smoke_RejectPackedRemoteRoiCopies) {
-    ov::Core core;
-    auto context = core.get_default_context(ov::test::utils::DEVICE_GPU);
+TEST_F(RemoteTensorCopy, smoke_RejectPackedRemoteRoiCopies) {
+    auto context = m_core.get_default_context(ov::test::utils::DEVICE_GPU);
     auto owner = context.create_tensor(ov::element::u4, {3, 4});
     ov::RemoteTensor roi(owner, {1, 0}, {2, 4});
     ov::Tensor host(ov::element::u4, roi.get_shape());
@@ -3036,9 +3042,8 @@ TEST(RemoteTensor, smoke_RejectPackedRemoteRoiCopies) {
     OV_EXPECT_THROW_HAS_SUBSTRING(roi.copy_from(host), ov::Exception, "ROI copy is not supported for sub-byte element type");
 }
 
-TEST(RemoteTensor, smoke_CopyEmptyRoiWithoutHostBuffer) {
-    ov::Core core;
-    auto context = core.get_default_context(ov::test::utils::DEVICE_GPU);
+TEST_F(RemoteTensorCopy, smoke_CopyEmptyRoiWithoutHostBuffer) {
+    auto context = m_core.get_default_context(ov::test::utils::DEVICE_GPU);
     const auto type = ov::element::u8;
     const ov::Shape shape{2, 2};
     std::vector<uint8_t> initial{11, 13, 21, 23};
@@ -3056,9 +3061,8 @@ TEST(RemoteTensor, smoke_CopyEmptyRoiWithoutHostBuffer) {
     EXPECT_EQ(output, initial);
 }
 
-TEST(RemoteTensor, smoke_CopyEmptyTensorWithoutHostBuffer) {
-    ov::Core core;
-    auto context = core.get_default_context(ov::test::utils::DEVICE_GPU);
+TEST_F(RemoteTensorCopy, smoke_CopyEmptyTensorWithoutHostBuffer) {
+    auto context = m_core.get_default_context(ov::test::utils::DEVICE_GPU);
     const auto type = ov::element::f32;
     const ov::Shape shape{2, 0, 3};
     auto remote = context.create_tensor(type, shape);
