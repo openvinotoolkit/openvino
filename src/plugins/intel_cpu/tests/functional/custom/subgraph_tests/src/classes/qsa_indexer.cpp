@@ -13,7 +13,6 @@
 #include <vector>
 
 #include "common_test_utils/ov_tensor_utils.hpp"
-#include "openvino/core/type/float16.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/qsa_prepare.hpp"
@@ -67,10 +66,6 @@ const char* scenario_name(QSAIndexerScenario scenario) {
         return "OverflowScores";
     case QSAIndexerScenario::kTinyScores:
         return "TinyScores";
-    case QSAIndexerScenario::kQueryEpsilonRounded:
-        return "QueryEpsilonRounded";
-    case QSAIndexerScenario::kQueryEpsilonUnderflow:
-        return "QueryEpsilonUnderflow";
     case QSAIndexerScenario::kStateBatchMismatch:
         return "StateBatchMismatch";
     }
@@ -111,8 +106,7 @@ std::vector<ov::Tensor> calculate_qsa_indexer_refs(const std::map<std::shared_pt
                                                    const std::shared_ptr<ov::Model>& function,
                                                    size_t block_topk,
                                                    bool query_norm,
-                                                   bool query_rope,
-                                                   float query_epsilon) {
+                                                   bool query_rope) {
     const auto& params = function->get_parameters();
     const auto to_f32 = [&](size_t input) {
         return read_tensor_to_f32(inputs.at(params[input]));
@@ -219,7 +213,7 @@ std::vector<ov::Tensor> calculate_qsa_indexer_refs(const std::map<std::shared_pt
                               q_norm_weight.data(),
                               d_idx,
                               rotary_dim,
-                              query_epsilon,
+                              eps,
                               rope_cos_buf.data(),
                               rope_sin_buf.data(),
                               query_norm,
@@ -409,9 +403,6 @@ void QSAIndexerSubgraphTest::SetUp() {
                    query_fusion_type == QSAIndexerQueryFusionType::kNormOnly;
     m_query_rope = query_fusion_type == QSAIndexerQueryFusionType::kNormAndRope ||
                    query_fusion_type == QSAIndexerQueryFusionType::kRopeOnly;
-    m_query_epsilon = scenario == QSAIndexerScenario::kQueryEpsilonRounded
-                          ? static_cast<float>(ov::float16(kEpsilon))
-                          : scenario == QSAIndexerScenario::kQueryEpsilonUnderflow ? 0.0F : kEpsilon;
     m_mismatch_share =
         query_fusion_type != QSAIndexerQueryFusionType::kNormAndRope && data_precision != ov::element::f32 ? 0.1 : 0.0;
     rel_threshold = 1e-3F;
@@ -509,8 +500,7 @@ void QSAIndexerSubgraphTest::SetUp() {
     };
     ov::Output<ov::Node> query = params[kQuery];
     if (m_query_norm) {
-        query = std::make_shared<ov::op::internal::RMS>(
-            query, params[kQNormWeight], m_query_epsilon, data_precision, -1);
+        query = std::make_shared<ov::op::internal::RMS>(query, params[kQNormWeight], kEpsilon, data_precision, -1);
     }
     if (m_query_rope) {
         ov::op::internal::RoPE::Config rope_config;
@@ -573,14 +563,6 @@ void QSAIndexerSubgraphTest::generate_inputs(const std::vector<ov::Shape>& targe
     const auto call_seed = static_cast<uint32_t>(10 + m_call * 4);
     std::vector<ov::Tensor> tensors(kInputCount);
     tensors[kQuery] = make_data(targetInputStaticShapes[kQuery], call_seed + 1);
-    if (m_scenario == QSAIndexerScenario::kQueryEpsilonRounded ||
-        m_scenario == QSAIndexerScenario::kQueryEpsilonUnderflow) {
-        auto query_values = read_tensor_to_f32(tensors[kQuery]);
-        for (auto& value : query_values) {
-            value *= 1e-4F;
-        }
-        write_f32_to_tensor(tensors[kQuery], query_values);
-    }
     tensors[kRawKeys] = make_data(targetInputStaticShapes[kRawKeys], call_seed + 2);
 
     if (m_scenario == QSAIndexerScenario::kNaNScores) {
@@ -671,7 +653,7 @@ void QSAIndexerSubgraphTest::generate_inputs(const std::vector<ov::Shape>& targe
 }
 
 std::vector<ov::Tensor> QSAIndexerSubgraphTest::calculate_refs() {
-    return calculate_qsa_indexer_refs(host_inputs, function, m_block_topk, m_query_norm, m_query_rope, m_query_epsilon);
+    return calculate_qsa_indexer_refs(host_inputs, function, m_block_topk, m_query_norm, m_query_rope);
 }
 
 void QSAIndexerSubgraphTest::compare(const std::vector<ov::Tensor>& expected, const std::vector<ov::Tensor>& actual) {
@@ -682,8 +664,7 @@ void QSAIndexerSubgraphTest::compare(const std::vector<ov::Tensor>& expected, co
 }
 
 bool QSAIndexerSubgraphTest::is_degenerate_scores_scenario() const {
-    return m_scenario == QSAIndexerScenario::kNaNScores || m_scenario == QSAIndexerScenario::kOverflowScores ||
-           m_scenario == QSAIndexerScenario::kTinyScores;
+    return m_scenario != QSAIndexerScenario::kReference;
 }
 
 void QSAIndexerSubgraphTest::check_selection_invariants(const std::vector<ov::Tensor>& outs) const {

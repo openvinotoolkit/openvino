@@ -128,16 +128,6 @@ INSTANTIATE_TEST_SUITE_P(smoke_QSAIndexer_Subgraph_DegenerateScores_OverflowAndT
                                                    {ov::element::f32, ov::element::bf16})),
                          QSAIndexerSubgraphTest::getTestCaseName);
 
-INSTANTIATE_TEST_SUITE_P(smoke_QSAIndexer_Subgraph_QueryEpsilonMismatch,
-                         QSAIndexerSubgraphTest,
-                         testing::ValuesIn(combine({2},
-                                                   {long_prefill},
-                                                   {QSAIndexerQueryFusionType::kNormAndRope},
-                                                   {QSAIndexerScenario::kQueryEpsilonRounded,
-                                                    QSAIndexerScenario::kQueryEpsilonUnderflow},
-                                                   {ov::element::f16})),
-                         QSAIndexerSubgraphTest::getTestCaseName);
-
 // A state with another batch than the query: the node rejects it (the kernels index every tensor by the query batch).
 INSTANTIATE_TEST_SUITE_P(smoke_QSAIndexer_Subgraph_StateBatchMismatch,
                          QSAIndexerSubgraphTest,

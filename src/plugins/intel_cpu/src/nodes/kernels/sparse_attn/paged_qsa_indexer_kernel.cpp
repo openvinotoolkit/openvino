@@ -230,7 +230,7 @@ void select_blocks(const PagedIndexerArgs& call, const Config& c, const Scratch<
                              scratch.q_norm_w,
                              D_idx,
                              rotary_dim,
-                             c.query_eps,
+                             c.eps,
                              cos_row,
                              sin_row,
                              c.query_norm,

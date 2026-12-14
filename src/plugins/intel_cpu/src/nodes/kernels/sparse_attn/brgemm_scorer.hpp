@@ -726,7 +726,7 @@ private:
                                          source.q_norm_weight(),
                                          dim,
                                          m_config.rotary_dim,
-                                         m_config.query_eps,
+                                         m_config.eps,
                                          cos_row,
                                          sin_row,
                                          m_config.query_norm,

@@ -397,14 +397,14 @@ inline void FUNC(qsa_q_store_codes)(__global uchar* cache, const uint row_off, c
 #    define QSA_NE (QSA_IDX_HEAD_DIM / QSA_SG)
 
 // RMSNorm with f32 accumulation; the gain is applied exactly as stored.
-inline void FUNC(qsa_rms_norm)(__private float* v, const __global half* weight, const float eps) {
+inline void FUNC(qsa_rms_norm)(__private float* v, const __global half* weight) {
     const uint lane = get_sub_group_local_id();
     float sumsq = 0.0f;
     unroll_for (uint j = 0; j < QSA_NE; j++) {
         sumsq += v[j] * v[j];
     }
     sumsq = sub_group_reduce_add(sumsq);
-    const float denom = sumsq / (float)QSA_IDX_HEAD_DIM + eps;
+    const float denom = sumsq / (float)QSA_IDX_HEAD_DIM + (float)QSA_IDX_NORM_EPS;
     const float inv = native_rsqrt(denom);
     unroll_for (uint j = 0; j < QSA_NE; j++) {
         v[j] = v[j] * inv * convert_float(weight[lane + QSA_SG * j]);

@@ -35,7 +35,6 @@ size_t QsaExecutorKey::hash() const {
         seed = dnnl::impl::hash_combine(seed, value);
     }
     seed = dnnl::impl::hash_combine(seed, c.eps);
-    seed = dnnl::impl::hash_combine(seed, c.query_eps);
     seed = dnnl::impl::hash_combine(seed, c.scale);
     seed = dnnl::impl::hash_combine(seed, c.precision.hash());
     seed = dnnl::impl::hash_combine(seed, c.query_norm);
@@ -54,7 +53,6 @@ bool QsaExecutorKey::operator==(const QsaExecutorKey& rhs) const {
                     l.rotary_dim,
                     l.num_threads,
                     l.eps,
-                    l.query_eps,
                     l.scale,
                     l.precision,
                     l.query_norm,
@@ -67,7 +65,6 @@ bool QsaExecutorKey::operator==(const QsaExecutorKey& rhs) const {
                                               r.rotary_dim,
                                               r.num_threads,
                                               r.eps,
-                                              r.query_eps,
                                               r.scale,
                                               r.precision,
                                               r.query_norm,

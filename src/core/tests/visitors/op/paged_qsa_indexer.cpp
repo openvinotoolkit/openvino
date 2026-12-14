@@ -51,7 +51,6 @@ TEST(attributes, paged_qsa_indexer) {
     config.indexer_rotary_dim = 2;
     config.indexer_head_dim = 4;
     config.epsilon = 1e-5f;
-    config.query_epsilon = 2e-8f;
     config.scale = 0.5f;
     config.query_norm = false;
     config.query_rope = false;
@@ -67,7 +66,6 @@ TEST(attributes, paged_qsa_indexer) {
     EXPECT_EQ(restored_config.indexer_rotary_dim, config.indexer_rotary_dim);
     EXPECT_EQ(restored_config.indexer_head_dim, config.indexer_head_dim);
     EXPECT_EQ(restored_config.epsilon, config.epsilon);
-    EXPECT_EQ(restored_config.query_epsilon, config.query_epsilon);
     EXPECT_EQ(restored_config.scale, config.scale);
     EXPECT_EQ(restored_config.query_norm, config.query_norm);
     EXPECT_EQ(restored_config.query_rope, config.query_rope);
@@ -76,7 +74,6 @@ TEST(attributes, paged_qsa_indexer) {
     ASSERT_NE(clone, nullptr);
     EXPECT_EQ(clone->get_config().query_norm, config.query_norm);
     EXPECT_EQ(clone->get_config().query_rope, config.query_rope);
-    EXPECT_EQ(clone->get_config().query_epsilon, config.query_epsilon);
 }
 
 TEST(serialize, paged_qsa_indexer_legacy_query_flags) {
