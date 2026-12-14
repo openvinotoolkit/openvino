@@ -56,7 +56,8 @@ void patch_ptx_local(std::string& ptx) {
 //     %envreg9    work_dim                 (get_work_dim)
 // The offsets are always 0 in OpenVINO and the group counts are what cuLaunchKernel puts in %nctaid.x/y/z, so
 // %envreg0-5 become 0 and %envreg6-8 become %nctaid.x/y/z. %envreg9 is left in place: sycl_ptx_kernel.cpp replaces it
-// with 3 when it loads the PTX and refuses to launch a kernel that reads it with an NDRange of another rank.
+// with 3 when it loads the PTX and refuses to launch a kernel that reads it with an NDRange of another rank. Any other
+// %envreg is left as well, and ptx_program refuses the PTX that reads it, so the build fails.
 void patch_ptx_envreg(std::string& ptx) {
     // One pass for all nine registers. (?!\d) keeps them whole: %envreg1 is not the start of %envreg10.
     static const std::regex envreg_re(R"(%envreg([0-8])(?!\d))");

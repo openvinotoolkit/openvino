@@ -384,12 +384,29 @@ std::shared_ptr<cuda_function> get_cuda_function(const std::shared_ptr<cuda_modu
     return function;
 }
 
-// Whether ptx[first, last) reads %envreg9, the register NVVM reads for get_work_dim(), as a whole register name.
+// Where the first %envreg register that ptx[first, last) reads starts, or std::string::npos, with `name` set to the
+// whole register name: %envreg9 and %envreg90 are different registers.
+size_t find_envreg(const std::string& ptx, size_t first, size_t last, std::string& name) {
+    static constexpr char prefix[] = "%envreg";
+    static constexpr size_t len = sizeof(prefix) - 1;
+    const size_t pos = ptx.find(prefix, first);
+    if (pos == std::string::npos || pos + len > last) {
+        return std::string::npos;
+    }
+    size_t end = pos + len;
+    while (end < ptx.size() && std::isdigit(static_cast<unsigned char>(ptx[end]))) {
+        ++end;
+    }
+    name = ptx.substr(pos, end - pos);
+    return pos;
+}
+
+// Whether ptx[first, last) reads %envreg9 (work_dim_register), the register NVVM reads for get_work_dim().
 bool ptx_reads_work_dim(const std::string& ptx, size_t first, size_t last) {
-    static constexpr char reg[] = "%envreg9";
-    static constexpr size_t len = sizeof(reg) - 1;
-    for (size_t pos = ptx.find(reg, first); pos != std::string::npos && pos + len <= last; pos = ptx.find(reg, pos + len)) {
-        if (pos + len == ptx.size() || !std::isdigit(static_cast<unsigned char>(ptx[pos + len]))) {
+    std::string name;
+    for (size_t pos = find_envreg(ptx, first, last, name); pos != std::string::npos;
+         pos = find_envreg(ptx, pos + name.size(), last, name)) {
+        if (name == work_dim_register) {
             return true;
         }
     }
@@ -670,6 +687,27 @@ ptx_program::ptx_program(std::string ptx, int cu_device) : _ptx(std::move(ptx)),
     }
     if (func_reads_work_dim) {
         _work_dim_entry_points.insert(_entry_points.begin(), _entry_points.end());
+    }
+
+    // patch_ptx_envreg() replaces %envreg0-8 and apply_grid_layout() %envreg9, a mapping read from NVVM's output rather
+    // than documented. cuLaunchKernel sets no %envreg, so a kernel that read any other one would compute with whatever
+    // the register holds. Refuse such PTX instead, naming the register: a build fails before kernels_cache stores the
+    // PTX, and a cached binary written by another version fails when it loads.
+    std::string reg;
+    for (size_t pos = find_envreg(_ptx, 0, _ptx.size(), reg); pos != std::string::npos;
+         pos = find_envreg(_ptx, pos + reg.size(), _ptx.size(), reg)) {
+        if (reg == work_dim_register) {
+            continue;
+        }
+        // The definition the register is in: the last .entry or .func that starts before it.
+        const auto next_def = std::upper_bound(starts.begin(), starts.end(), pos);
+        std::smatch m;
+        const bool in_entry = next_def != starts.begin() &&
+                              std::regex_search(_ptx.cbegin() + *(next_def - 1), _ptx.cend(), m, entry_name_re,
+                                                std::regex_constants::match_continuous);
+        OPENVINO_THROW("[GPU] PTX ", in_entry ? "entry point '" + m[1].str() + "'" : std::string("function"),
+                       " reads ", reg, ", which a CUDA launch does not set: only %envreg0-8 (patch_ptx_envreg) and ",
+                       work_dim_register, " (apply_grid_layout) are mapped");
     }
 
     // The primary context is the one the SYCL CUDA backend runs the device's queues in. Retaining it needs no current
