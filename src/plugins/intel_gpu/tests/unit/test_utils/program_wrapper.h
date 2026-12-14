@@ -54,8 +54,7 @@ namespace cldnn
         {
             p.transfer_memory_to_device();
         }
-        static void validate_partial_buffers(const program& p)
-        {
+        static void validate_partial_buffers(const program& p) {
             validate_moe_partial_buffers(p);
         }
         static void update_configs_properties(program& p, const ov::AnyMap& properties) {

@@ -14,8 +14,7 @@
 
 namespace ov::intel_gpu {
 
-using WeightlessConstantMap =
-    std::unordered_map<size_t, std::pair<std::shared_ptr<ov::op::v0::Constant>, ov::WeightlessCacheAttribute>>;
+using WeightlessConstantMap = std::unordered_map<size_t, std::pair<std::shared_ptr<ov::op::v0::Constant>, ov::WeightlessCacheAttribute>>;
 
 /**
  * Records original constants before OTD graph transformations. Constants with shared
