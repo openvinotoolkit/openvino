@@ -1747,7 +1747,7 @@ public:
     Stage::Ptr pa_sdpa_ocl_decode = make_stage<SDPAOclDecodeGenerator>();
 #ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
     // The DPAS PREFILL/MIXED kernel (sdpa_ocl). Its stages exist in every impl, because a loaded or cloned impl is
-    // default-constructed and only gets _order (indices into _stages) back; the params ctor adds the pair
+    // default-constructed and only gets _order (indices into _stages) back; the params ctor adds compatible stages
     // (choose_sdpa_ocl) and everything after that reads has_stage() (sdpa_ocl_staged), never the environment.
     // Indices 13/14.
     Stage::Ptr pa_sdpa_ocl = make_stage<SDPAOclGenerator>(true);
@@ -1764,7 +1764,17 @@ public:
 #ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
         if (choose_sdpa_ocl(params)) {
             add_stage(pa_sdpa_ocl, params);
-            add_stage(pa_sdpa_ocl_mixed, params);
+            // Uncompressed DPAS cache loads require f16 Q and cache; BF16 uses the generic path without narrowing Q.
+            const auto compatible_cache_type = [&params](size_t input_idx) {
+                const auto type = params.get_input_layout(input_idx).data_type;
+                return (type == data_types::f16 &&
+                        params.get_input_layout(PagedAttentionInputIdx::QUERY).data_type == data_types::f16) ||
+                       data_type_traits::is_i8_u8(type) || data_type_traits::is_i4_u4(type);
+            };
+            if (compatible_cache_type(PagedAttentionInputIdx::KEY_CACHE) &&
+                compatible_cache_type(PagedAttentionInputIdx::VALUE_CACHE)) {
+                add_stage(pa_sdpa_ocl_mixed, params);
+            }
         }
 #endif
 

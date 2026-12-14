@@ -17,6 +17,7 @@
 #include <intel_gpu/primitives/softmax.hpp>
 #include <intel_gpu/runtime/debug_configuration.hpp>
 #include <openvino/core/except.hpp>
+#include <openvino/core/type/bfloat16.hpp>
 #include <openvino/reference/adaptive_rkv_diversity.hpp>
 #include <openvino/reference/xattention.hpp>
 #include <cmath>
@@ -387,14 +388,20 @@ struct PagedAttentionManager {
         return memory;
     }
 
-    // Writes f16 source values into a memory whose data type is f16 or f32.
+    // Writes f16 source values into floating-point memory.
     static void set_values_typed(cldnn::stream& stream, cldnn::memory::ptr mem, const ov::float16* vals, size_t size, size_t dst_offset) {
         const auto data_type = mem->get_layout().data_type;
-        OPENVINO_ASSERT(data_type == cldnn::data_types::f16 || data_type == cldnn::data_types::f32, "Unsupported data type: ", data_type);
+        OPENVINO_ASSERT(data_type == cldnn::data_types::f16 || data_type == cldnn::data_types::f32 || data_type == cldnn::data_types::bf16,
+                        "Unsupported data type: ", data_type);
         if (data_type == cldnn::data_types::f32) {
             cldnn::mem_lock<float> mem_ptr(mem, stream);
             for (size_t i = 0; i < size; i++) {
                 mem_ptr[dst_offset + i] = static_cast<float>(vals[i]);
+            }
+        } else if (data_type == cldnn::data_types::bf16) {
+            cldnn::mem_lock<ov::bfloat16> mem_ptr(mem, stream);
+            for (size_t i = 0; i < size; i++) {
+                mem_ptr[dst_offset + i] = ov::bfloat16(static_cast<float>(vals[i]));
             }
         } else {
             cldnn::mem_lock<ov::float16> mem_ptr(mem, stream);
@@ -411,7 +418,9 @@ struct PagedAttentionManager {
     // Token-major K cache ([.., block_size, k_head_size], paged_attention.hpp). A compressed page keeps scale / zp after the
     // data: per-token arrays (BY_TOKEN, i8 only) or one (inv_scale, zp) pair per channel (BY_CHANNEL; u4: 2 channels/byte).
     cldnn::memory::ptr get_key_cache_memory() {
-        auto key_cache_dt = kv_cache_precision == ov::element::f32 ? cldnn::data_types::f32 : cldnn::data_types::f16;
+        auto key_cache_dt = kv_cache_precision == ov::element::f32 || kv_cache_precision == ov::element::bf16
+                                ? static_cast<cldnn::data_types>(kv_cache_precision)
+                                : cldnn::data_types::f16;
         auto adjusted_head_size = k_head_size;
         auto adjusted_block_size = block_size;
         if (kv_cache_compression) {
@@ -557,7 +566,9 @@ struct PagedAttentionManager {
     }
 
     cldnn::memory::ptr get_value_cache_memory() {
-        auto value_cache_dt = kv_cache_precision == ov::element::f32 ? cldnn::data_types::f32 : cldnn::data_types::f16;
+        auto value_cache_dt = kv_cache_precision == ov::element::f32 || kv_cache_precision == ov::element::bf16
+                                  ? static_cast<cldnn::data_types>(kv_cache_precision)
+                                  : cldnn::data_types::f16;
         const int head_size = v_head_size;
         int scale_zp_bytes = 0;
         if (kv_cache_compression) {

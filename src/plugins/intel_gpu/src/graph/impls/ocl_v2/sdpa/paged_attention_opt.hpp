@@ -102,11 +102,8 @@ struct PagedAttentionOpt : public ImplementationManager {
             return false;
         }
 
-        // A bf16 uncompressed KV cache needs bf16 K/V and vice versa (mixed bf16 K/V + f16 cache is unsupported).
-        auto bf16_mismatch = [](ov::element::Type cache, ov::element::Type data) {
-            return data_type_traits::is_floating_point(cache) && cache != data && (cache == ov::element::bf16 || data == ov::element::bf16);
-        };
-        if (bf16_mismatch(kc_layout.data_type, k_layout.data_type) || bf16_mismatch(vc_layout.data_type, v_layout.data_type)) {
+        if ((kc_layout.data_type == data_types::bf16 && k_layout.data_type != data_types::bf16) ||
+            (vc_layout.data_type == data_types::bf16 && v_layout.data_type != data_types::bf16)) {
             return false;
         }
 

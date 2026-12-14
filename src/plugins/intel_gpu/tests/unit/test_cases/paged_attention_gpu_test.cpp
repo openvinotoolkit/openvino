@@ -1302,8 +1302,7 @@ INSTANTIATE_TEST_SUITE_P(regression_paged_attention,
                          ::testing::Values(make_zero_key_regression_params(ov::element::u8),
                                            make_zero_key_regression_params(ov::element::u4)));
 
-// Uncompressed KV cache whose precision differs from the inference precision (f32 inference + f16 cache,
-// f16 inference + f32 cache). Scores disabled and static query padding, so no extra stage or padded-query writer.
+// Uncompressed KV cache whose precision differs from the inference precision.
 static paged_attention_test_params make_mixed_precision_params(const std::vector<SubsequenceDescriptor>& subsequences,
                                                                bool disable_flashattn_v2,
                                                                const ov::element::Type& qkv_precision,
@@ -1332,6 +1331,47 @@ INSTANTIATE_TEST_SUITE_P(regression_paged_attention_mixed_precision,
                                            make_mixed_precision_params({{40, 0}}, ENABLE_FA_V2, ov::element::f16, ov::element::f32),     // 1st token
                                            make_mixed_precision_params({{1, 40}}, DISABLE_FA_V2, ov::element::f32, ov::element::f16),    // 2nd token
                                            make_mixed_precision_params({{1, 40}}, DISABLE_FA_V2, ov::element::f16, ov::element::f32)));  // 2nd token
+
+class paged_attention_bf16_cache_test : public PagedAttentionTest<paged_attention_test_params> {};
+
+TEST_P(paged_attention_bf16_cache_test, preserves_bf16_query_and_converts_cache_writes) {
+    auto p = GetParam();
+    ASSERT_TRUE(this->pam.has_value());
+    auto& pam = *this->pam;
+    for (auto& sequence : pam.query_data) {
+        std::fill(sequence.begin(), sequence.end(), ov::float16{0.25f});
+    }
+    for (auto& sequence : pam.key_data) {
+        std::fill(sequence.begin(), sequence.end(), ov::float16{0.5f});
+    }
+    for (auto& sequence : pam.value_data) {
+        for (size_t i = 0; i < sequence.size(); ++i) {
+            sequence[i] = ov::float16{static_cast<float>(static_cast<int>(i % 7) - 3) * 0.25f};
+        }
+    }
+    auto result = run_gpu_inference(pam, p);
+    auto pa = result.network->get_primitive("paged_attention");
+    ASSERT_NE(pa, nullptr);
+    EXPECT_EQ(pa->get_impl_params()->get_input_layout(0).data_type, cldnn::data_types::bf16);
+    EXPECT_EQ(pa->get_impl_params()->get_output_layout(0).data_type, cldnn::data_types::bf16);
+    EXPECT_EQ(ov::element::Type(pa->get_impl_params()->get_input_layout(3).data_type), p.kv_cache_precision);
+    EXPECT_EQ(ov::element::Type(pa->get_impl_params()->get_input_layout(4).data_type), p.kv_cache_precision);
+    auto reference = PagedAttentionReference(pam).get_reference(result.key_cache_mem);
+    compare(result.outputs.at("output_data").get_memory(), nullptr, nullptr, reference);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    regression_paged_attention_bf16_cache,
+    paged_attention_bf16_cache_test,
+    ::testing::Values(make_mixed_precision_params({{40, 0}}, ENABLE_FA_V2, ov::element::bf16, ov::element::f16),
+                      make_mixed_precision_params({{1, 40}}, DISABLE_FA_V2, ov::element::bf16, ov::element::f16),
+                      make_mixed_precision_params({{8, 40}}, DISABLE_FA_V2, ov::element::bf16, ov::element::f16),
+                      make_mixed_precision_params({{40, 0}}, ENABLE_FA_V2, ov::element::bf16, ov::element::f32),
+                      make_mixed_precision_params({{1, 40}}, DISABLE_FA_V2, ov::element::bf16, ov::element::f32),
+                      make_mixed_precision_params({{8, 40}}, DISABLE_FA_V2, ov::element::bf16, ov::element::f32),
+                      make_mixed_precision_params({{40, 0}}, ENABLE_FA_V2, ov::element::bf16, ov::element::bf16),
+                      make_mixed_precision_params({{1, 40}}, DISABLE_FA_V2, ov::element::bf16, ov::element::bf16),
+                      make_mixed_precision_params({{8, 40}}, DISABLE_FA_V2, ov::element::bf16, ov::element::bf16)));
 
 INSTANTIATE_TEST_SUITE_P(smoke_paged_attention, paged_attention_test, ::testing::ValuesIn(std::vector<paged_attention_test_params>{
     /* with scores output, use SnapKV */

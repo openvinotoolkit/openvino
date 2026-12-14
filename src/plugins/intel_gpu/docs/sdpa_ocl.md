@@ -393,12 +393,20 @@ checks the alignment at run time and falls back to a per-lane gather. On SG16, K
 
 ## Paged-attention cache layouts
 
+The OpenCL PA path can keep BF16 Q/K/V and BF16 output with an explicitly
+selected FP16 or FP32 KV cache. Only cache writes convert to the selected cache
+precision; the operation is not converted to FP16. BF16 inputs use FP32
+computation in the non-DPAS OpenCL kernels.
+For uncompressed caches, the DPAS MIXED reader requires FP16 Q and cache.
+BF16 Q uses the generic kernels, including with a BF16 cache, without
+narrowing Q. Compatible PREFILL stages can still use DPAS.
+
 A K cache page is token-major, `[block_size, head_size]` like V, on every device and for every cache kind.
 `transformations_pipeline.cpp` gives the key cache the dim order `{0, 1, 2, 3}`. `graph/paged_attention.cpp` reads the
 (adjusted) block size at dim 2, and `ops/paged_attention.cpp` reads the head size at dim 3. There is no layout switch: a
 cache that an application allocates itself in the old d-major shape fails the block-size check ("Incorrect block size").
 
-The page kinds are f16, f32 (f32 inference; the opt kernels only), i8 BY_TOKEN, i8 BY_CHANNEL and u4 BY_CHANNEL:
+The page kinds are f16, bf16, f32 (the opt kernels only), i8 BY_TOKEN, i8 BY_CHANNEL and u4 BY_CHANNEL:
 
 - The execution config maps a u8 cache to i8 and an i4 cache to u4.
 - A 4-bit K is BY_CHANNEL only. The config, the writer, the readers (`#error`) and `PA_KV_reorder::validate_impl()` all
@@ -933,8 +941,12 @@ heads, subsequences {70, 200}, a dynamic Q / K / V padding of 8 (the fixup tier)
 
 ### Test coverage gaps
 
-- No test reaches paged-attention bf16, qq_bias with an f16 / u4 / BY_TOKEN cache, a compressed cache with
-  token_type_ids, or the u4 scalar page arms (heads 48, 96, 112).
+- `PagedAttentionPrecisionTest.smoke_BF16InferenceWithFP16Cache` covers BF16
+  PA precision and numerical output while reusing an FP16 cache through
+  prefill, mixed and two decode steps. The test also uses a query value outside
+  the FP16 range. The BF16 PA unit matrix covers three uncompressed cache types.
+- No test reaches qq_bias with an f16 / u4 / BY_TOKEN cache, a compressed cache
+  with token_type_ids, or the u4 scalar page arms (heads 48, 96, 112).
 - The harness cannot build a u4 case with a V head of 48 / 80 / 112 (see the harness issue above).
 - The low-register decode layout at `Q_PER_WG = 8` (basic/186-189) is caught only by the `sharp_softmax` rows.
 - Lower-right causal masking is checked element-wise only by `sdpa_gpu_causal_mask`. Several suites check only

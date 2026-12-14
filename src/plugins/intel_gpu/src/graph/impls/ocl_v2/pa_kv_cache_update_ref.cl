@@ -9,6 +9,17 @@
 
 #define UINT4_RANGE 15
 
+#if INPUT0_IS_BF16 != OUTPUT_IS_BF16
+#define KEY_CACHE_VALUE(x) TO_OUTPUT_TYPE(DECODE_INPUT0_COMPUTE_TYPE(x))
+#else
+#define KEY_CACHE_VALUE(x) (x)
+#endif
+#if INPUT1_IS_BF16 != OUTPUT1_IS_BF16
+#define VALUE_CACHE_VALUE(x) TO_OUTPUT1_TYPE(DECODE_INPUT1_COMPUTE_TYPE(x))
+#else
+#define VALUE_CACHE_VALUE(x) (x)
+#endif
+
 // The K page is token-major (paged_attention.hpp): [PAGED_ATTENTION_BLOCK_SIZE tokens][k_head_size] data rows. The
 // uncompressed and i8 BY_TOKEN pages are written through this stride pair; the i8 BY_TOKEN scale/zp are two f16 arrays
 // after the data region, so KEY_HIDDEN_STRIDE is also the out_data_pitch passed to quantize_and_save_per_token for the
@@ -604,9 +615,9 @@ KERNEL(pa_kv_cache_update)(
             unroll_for (uint i = 0; i < READ_K_BLOCK_SIZE; i++) {
                 uint key_offset = key_out_offset + (head_idx_index + sglid + SUBGROUP_SIZE * i) * KEY_HIDDEN_STRIDE;
                 #if READ_K_BLOCK_SIZE == 1
-                    key_cache_data[key_offset] = input_data;
+                    key_cache_data[key_offset] = KEY_CACHE_VALUE(input_data);
                 #else
-                    key_cache_data[key_offset] = input_data[i];
+                    key_cache_data[key_offset] = KEY_CACHE_VALUE(input_data[i]);
                 #endif
             }
         }
@@ -621,9 +632,9 @@ KERNEL(pa_kv_cache_update)(
             unroll_for (uint i = 0; i < READ_V_BLOCK_SIZE; i++) {
                 uint value_offset = value_out_offset + head_idx_index + sglid + SUBGROUP_SIZE * i;
                 #if READ_V_BLOCK_SIZE == 1
-                    value_cache_data[value_offset] = input_data;
+                    value_cache_data[value_offset] = VALUE_CACHE_VALUE(input_data);
                 #else
-                    value_cache_data[value_offset] = input_data[i];
+                    value_cache_data[value_offset] = VALUE_CACHE_VALUE(input_data[i]);
                 #endif
             }
         }
@@ -816,7 +827,7 @@ KERNEL(pa_kv_cache_update)(
 
                     unroll_for (uint i = 0; i < READ_BLOCK_SIZE; i++) {
                         uint key_offset = key_out_offset + (head_idx_index + sglid + SUBGROUP_SIZE * i) * KEY_HIDDEN_STRIDE;
-                        key_cache_data[key_offset] = input_data[i];
+                        key_cache_data[key_offset] = KEY_CACHE_VALUE(input_data[i]);
                     }
                 }
 
@@ -829,7 +840,7 @@ KERNEL(pa_kv_cache_update)(
 
                     unroll_for (uint i = 0; i < READ_BLOCK_SIZE; i++) {
                         uint key_offset = key_out_offset + (head_idx_index + sglid + SUBGROUP_SIZE * i) * KEY_HIDDEN_STRIDE;
-                        key_cache_data[key_offset] = input_data[i];
+                        key_cache_data[key_offset] = KEY_CACHE_VALUE(input_data[i]);
                     }
                 }
 
@@ -842,7 +853,7 @@ KERNEL(pa_kv_cache_update)(
 
                     unroll_for (uint i = 0; i < READ_BLOCK_SIZE; i++) {
                         uint key_offset = key_out_offset + (head_idx_index + sglid + SUBGROUP_SIZE * i) * KEY_HIDDEN_STRIDE;
-                        key_cache_data[key_offset] = input_data[i];
+                        key_cache_data[key_offset] = KEY_CACHE_VALUE(input_data[i]);
                     }
                 }
 
@@ -855,7 +866,7 @@ KERNEL(pa_kv_cache_update)(
 
                     unroll_for (uint i = 0; i < READ_BLOCK_SIZE; i++) {
                         uint key_offset = key_out_offset + (head_idx_index + sglid + SUBGROUP_SIZE * i) * KEY_HIDDEN_STRIDE;
-                        key_cache_data[key_offset] = input_data;
+                        key_cache_data[key_offset] = KEY_CACHE_VALUE(input_data);
                     }
                 }
             }
@@ -872,7 +883,7 @@ KERNEL(pa_kv_cache_update)(
 
                     unroll_for (uint i = 0; i < READ_BLOCK_SIZE; i++) {
                         uint value_offset = value_out_offset + v_head_idx_index + sglid + SUBGROUP_SIZE * i;
-                        value_cache_data[value_offset] = input_data[i];
+                        value_cache_data[value_offset] = VALUE_CACHE_VALUE(input_data[i]);
                     }
                 }
 
@@ -885,7 +896,7 @@ KERNEL(pa_kv_cache_update)(
 
                     unroll_for (uint i = 0; i < READ_BLOCK_SIZE; i++) {
                         uint value_offset = value_out_offset + v_head_idx_index + sglid + SUBGROUP_SIZE * i;
-                        value_cache_data[value_offset] = input_data[i];
+                        value_cache_data[value_offset] = VALUE_CACHE_VALUE(input_data[i]);
                     }
                 }
 
@@ -898,7 +909,7 @@ KERNEL(pa_kv_cache_update)(
 
                     unroll_for (uint i = 0; i < READ_BLOCK_SIZE; i++) {
                         uint value_offset = value_out_offset + v_head_idx_index + sglid + SUBGROUP_SIZE * i;
-                        value_cache_data[value_offset] = input_data[i];
+                        value_cache_data[value_offset] = VALUE_CACHE_VALUE(input_data[i]);
                     }
                 }
 
@@ -912,7 +923,7 @@ KERNEL(pa_kv_cache_update)(
 
                     unroll_for (uint i = 0; i < READ_BLOCK_SIZE; i++) {
                         uint value_offset = value_out_offset + v_head_idx_index + sglid + SUBGROUP_SIZE * i;
-                        value_cache_data[value_offset] = input_data;
+                        value_cache_data[value_offset] = VALUE_CACHE_VALUE(input_data);
                     }
                 }
             }
@@ -1025,7 +1036,7 @@ KERNEL(pa_kv_cache_update)(
 
                     unroll_for (uint i = 0; i < READ_BLOCK_SIZE; i++) {
                         uint key_offset = key_out_offset + (head_idx_index + sglid + SUBGROUP_SIZE * i) * KEY_HIDDEN_STRIDE;
-                        key_cache_data[key_offset] = input_data;
+                        key_cache_data[key_offset] = KEY_CACHE_VALUE(input_data);
                     }
                 }
 
@@ -1034,7 +1045,7 @@ KERNEL(pa_kv_cache_update)(
 
                     unroll_for (uint i = 0; i < READ_BLOCK_SIZE; i++) {
                         uint value_offset = value_out_offset + head_idx_index + sglid + SUBGROUP_SIZE * i;
-                        value_cache_data[value_offset] = input_data;
+                        value_cache_data[value_offset] = VALUE_CACHE_VALUE(input_data);
                     }
                 }
 
@@ -1060,3 +1071,6 @@ KERNEL(pa_kv_cache_update)(
         }
     }
 }
+
+#undef KEY_CACHE_VALUE
+#undef VALUE_CACHE_VALUE
