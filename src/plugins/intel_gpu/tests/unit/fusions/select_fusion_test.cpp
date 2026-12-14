@@ -194,6 +194,7 @@ public:
 #define CASE_SELECT_ELTW_F32_0  {2, 16, 17, 4}, {2, 16, 1, 4},  data_types::f32, data_types::i8, format::bfyx
 #define CASE_SELECT_ELTW_BF16_0 {2, 16, 17, 4}, {2, 16, 1, 4},  data_types::bf16, data_types::i8, format::bfyx
 #define CASE_SELECT_ELTW_F16_5D {2, 16, 3, 5, 4}, {2, 1, 3, 5, 4}, data_types::f16, data_types::u8, format::bfzyx
+#define CASE_SELECT_ELTW_F16_BYXF {2, 16, 17, 4}, {2, 1, 17, 4}, data_types::f16, data_types::u8, format::byxf
 
 // select -> multiply by a scalar constant, the pattern ActivationsScaling leaves before an attention P x V MatMul.
 class select_eltwise_scale : public SelectEltwiseFusingTest {};
@@ -349,6 +350,7 @@ TEST_P(select_eltwise_rank0_scale, dynamic_shape) {
 INSTANTIATE_TEST_SUITE_P(fusings_gpu, select_eltwise_rank0_scale, ::testing::ValuesIn(std::vector<select_eltwise_test_params>{
     select_eltwise_test_params{ CASE_SELECT_ELTW_F16_0, 4, 5 },
     select_eltwise_test_params{ CASE_SELECT_ELTW_F16_5D, 4, 5 },
+    select_eltwise_test_params{ CASE_SELECT_ELTW_F16_BYXF, 4, 5 },
 }));
 
 namespace {
@@ -637,4 +639,124 @@ TEST(select_eltwise_fusion_regression, shape_changing_broadcast_is_not_fused_int
     const auto outputs = net.execute();
     const auto values = get_output_values_to_float(net, outputs.begin()->second);
     EXPECT_EQ(values, std::vector<float>({11.0f, 22.0f, 31.0f, 42.0f, 13.0f, 24.0f, 33.0f, 44.0f}));
+}
+
+// Reordering a lower-rank bfyx peer to match a byxf select pads the shape from the back ({2,2,2} -> {2,2,2,1}),
+// while select extends fused inputs from the front ({1,2,2,2}), scrambling the peer axes.
+TEST(select_eltwise_fusion_regression, byxf_lower_rank_peer_is_not_fused_into_select) {
+    auto& engine = get_test_engine();
+    const layout select_layout{ov::Shape{2, 2, 2, 2}, data_types::f32, format::byxf};
+    const layout mask_layout{ov::Shape{2, 2, 2, 2}, data_types::i8, format::byxf};
+    const layout peer_layout{ov::Shape{2, 2, 2}, data_types::f32, format::bfyx};
+    auto mask = engine.allocate_memory(mask_layout);
+    auto lhs = engine.allocate_memory(select_layout);
+    auto other = engine.allocate_memory(select_layout);
+    auto peer = engine.allocate_memory(peer_layout);
+    set_values(mask, std::vector<int8_t>(16, 1));
+    set_values(lhs, std::vector<float>(16, 0.0f));
+    set_values(other, std::vector<float>(16, 0.0f));
+    set_values(peer, std::vector<float>{0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f});
+
+    topology topology(input_layout("mask", mask_layout),
+                      input_layout("lhs", select_layout),
+                      input_layout("other", select_layout),
+                      data("peer", peer),
+                      cldnn::select("select", input_info("mask"), input_info("lhs"), input_info("other")),
+                      eltwise("arithmetic", {input_info("select"), input_info("peer")}, eltwise_mode::sum, data_types::f32),
+                      reorder("out", input_info("arithmetic"), format::bfyx, data_types::f32));
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    network net(engine, topology, config);
+    net.set_input_data("mask", mask);
+    net.set_input_data("lhs", lhs);
+    net.set_input_data("other", other);
+
+    EXPECT_FALSE(is_fused_into_select(net, "arithmetic"));
+
+    const auto outputs = net.execute();
+    const auto values = get_output_values_to_float(net, outputs.begin()->second);
+    EXPECT_EQ(values, std::vector<float>({0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f}));
+}
+
+// Same axis-alignment mismatch on the dynamic runtime-peer path via reorder_inputs (bfyx -> byxf).
+TEST(select_eltwise_fusion_regression, dynamic_byxf_lower_rank_peer_is_not_fused_into_select) {
+    auto& engine = get_test_engine();
+    const layout dyn_select_layout{ov::PartialShape::dynamic(4), data_types::f32, format::byxf};
+    const layout dyn_mask_layout{ov::PartialShape::dynamic(4), data_types::i8, format::byxf};
+    const layout dyn_peer_layout{ov::PartialShape::dynamic(3), data_types::f32, format::bfyx};
+    const layout select_layout{ov::Shape{2, 2, 2, 2}, data_types::f32, format::byxf};
+    const layout mask_layout{ov::Shape{2, 2, 2, 2}, data_types::i8, format::byxf};
+    const layout peer_layout{ov::Shape{2, 2, 2}, data_types::f32, format::bfyx};
+    auto mask = engine.allocate_memory(mask_layout);
+    auto lhs = engine.allocate_memory(select_layout);
+    auto other = engine.allocate_memory(select_layout);
+    auto peer = engine.allocate_memory(peer_layout);
+    set_values(mask, std::vector<int8_t>(16, 1));
+    set_values(lhs, std::vector<float>(16, 0.0f));
+    set_values(other, std::vector<float>(16, 0.0f));
+    set_values(peer, std::vector<float>{0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f});
+
+    topology topology(input_layout("mask", dyn_mask_layout),
+                      input_layout("lhs", dyn_select_layout),
+                      input_layout("other", dyn_select_layout),
+                      input_layout("peer", dyn_peer_layout),
+                      cldnn::select("select", input_info("mask"), input_info("lhs"), input_info("other")),
+                      eltwise("arithmetic", {input_info("select"), input_info("peer")}, eltwise_mode::sum, data_types::f32),
+                      reorder("out", input_info("arithmetic"), format::bfyx, data_types::f32));
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    network net(engine, topology, config);
+    net.set_input_data("mask", mask);
+    net.set_input_data("lhs", lhs);
+    net.set_input_data("other", other);
+    net.set_input_data("peer", peer);
+
+    EXPECT_FALSE(is_fused_into_select(net, "arithmetic"));
+
+    const auto outputs = net.execute();
+    const auto values = get_output_values_to_float(net, outputs.begin()->second);
+    EXPECT_EQ(values, std::vector<float>({0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f}));
+}
+
+// Same axis-alignment mismatch for yxfb select with a 2D runtime peer ({2,2} -> {2,2,1,1} vs {1,1,2,2}).
+TEST(select_eltwise_fusion_regression, yxfb_lower_rank_peer_is_not_fused_into_select) {
+    auto& engine = get_test_engine();
+    const layout select_layout{ov::Shape{2, 2, 2, 2}, data_types::f32, format::yxfb};
+    const layout mask_layout{ov::Shape{2, 2, 2, 2}, data_types::i8, format::yxfb};
+    const layout peer_layout{ov::Shape{2, 2}, data_types::f32, format::bfyx};
+    auto mask = engine.allocate_memory(mask_layout);
+    auto lhs = engine.allocate_memory(select_layout);
+    auto other = engine.allocate_memory(select_layout);
+    auto peer = engine.allocate_memory(peer_layout);
+    set_values(mask, std::vector<int8_t>(16, 1));
+    set_values(lhs, std::vector<float>(16, 0.0f));
+    set_values(other, std::vector<float>(16, 0.0f));
+    set_values(peer, std::vector<float>{10.0f, 20.0f, 30.0f, 40.0f});
+
+    topology topology(input_layout("mask", mask_layout),
+                      input_layout("lhs", select_layout),
+                      input_layout("other", select_layout),
+                      input_layout("peer", peer_layout),
+                      cldnn::select("select", input_info("mask"), input_info("lhs"), input_info("other")),
+                      eltwise("arithmetic", {input_info("select"), input_info("peer")}, eltwise_mode::sum, data_types::f32),
+                      reorder("out", input_info("arithmetic"), format::bfyx, data_types::f32));
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    network net(engine, topology, config);
+    net.set_input_data("mask", mask);
+    net.set_input_data("lhs", lhs);
+    net.set_input_data("other", other);
+    net.set_input_data("peer", peer);
+
+    EXPECT_FALSE(is_fused_into_select(net, "arithmetic"));
+
+    const auto outputs = net.execute();
+    const auto values = get_output_values_to_float(net, outputs.begin()->second);
+    EXPECT_EQ(values, std::vector<float>({10.0f, 20.0f, 30.0f, 40.0f, 10.0f, 20.0f, 30.0f, 40.0f, 10.0f, 20.0f, 30.0f, 40.0f, 10.0f, 20.0f, 30.0f, 40.0f}));
 }

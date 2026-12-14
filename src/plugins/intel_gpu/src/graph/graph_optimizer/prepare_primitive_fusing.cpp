@@ -961,12 +961,16 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
             }
 
             // The select output shape is inferred from the select inputs only, so the eltwise must keep the select shape.
-            // Fused inputs are extended from the front, which matches the legacy peer alignment only at the same rank.
+            // Fused inputs are extended from the front, while inserted layout reorders (e.g. bfyx -> byxf/yxfb) and
+            // legacy shape inference extend lower-rank peers from the back. Allow only same-rank peers, or rank-0
+            // scalars under new shape inference.
             const auto select_shape = node.get_output_pshape();
             const auto eltwise_shape = post_op.get_output_pshape();
+            const auto peer_rank = peer.get_output_pshape().rank();
             const auto rank = select_shape.rank();
-            if (rank.is_dynamic() || rank != eltwise_shape.rank() || (select_shape.is_static() && eltwise_shape.is_static() && select_shape != eltwise_shape) ||
-                (!p.is_new_shape_infer() && rank != peer.get_output_pshape().rank())) {
+            if (rank.is_dynamic() || peer_rank.is_dynamic() || rank != eltwise_shape.rank() ||
+                (peer_rank != rank && !(p.is_new_shape_infer() && peer_rank == 0)) ||
+                (select_shape.is_static() && eltwise_shape.is_static() && select_shape != eltwise_shape)) {
                 return false;
             }
 
