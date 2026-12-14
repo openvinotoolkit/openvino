@@ -89,8 +89,7 @@ namespace ov {
     symbol_statement(zeCommandListAppendImageCopy)            \
     symbol_statement(zeCommandListAppendImageCopyFromMemory)  \
     symbol_statement(zeCommandListAppendImageCopyToMemory)    \
-    symbol_statement(zeDeviceGetStatus)                       \
-    symbol_statement(zeCommandListIsImmediate)
+    symbol_statement(zeDeviceGetStatus)
 
 /**
  * @def weak_symbols_list
@@ -111,7 +110,8 @@ namespace ov {
     symbol_statement(zeCommandQueueGetQosExt)                 \
     symbol_statement(zeCommandListImmediateAppendCommandListsWithParameters) \
     symbol_statement(zeImageGetAllocPropertiesExt)            \
-    symbol_statement(zeCommandListImmediateGetFlags)
+    symbol_statement(zeCommandListImmediateGetFlags)          \
+    symbol_statement(zeCommandListIsImmediate)
 // clang-format on
 
 /**
