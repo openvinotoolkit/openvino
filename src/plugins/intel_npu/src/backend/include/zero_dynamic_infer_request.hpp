@@ -19,12 +19,11 @@ public:
     void infer_async() override;
 
 protected:
-    // Predicts the real output shapes (via the lazily created VM execution context, independent of the pipeline)
-    // and allocates each output at its predicted shape, before the pipeline is created.
-    void allocate_output_tensors(const std::optional<size_t>& batchSize) override;
-
     void create_pipeline_impl() override;
 
+    // Base class's allocate_output_tensors() allocates outputs that are not yet allocated using this override, which
+    // picks the shape already predicted by infer_async() (predict_output_shapes() runs before setup_pipeline()),
+    // instead of the compiler's max shape.
     std::shared_ptr<ZeroTensor> allocate_tensor(
         const size_t index,
         const bool isInput,

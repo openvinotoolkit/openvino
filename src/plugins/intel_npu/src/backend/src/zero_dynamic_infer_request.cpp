@@ -22,30 +22,11 @@ ZeroDynamicInferRequest::ZeroDynamicInferRequest(const std::shared_ptr<ZeroInitS
     _logger.setName("ZeroDynamicInferRequest");
 }
 
-void ZeroDynamicInferRequest::allocate_output_tensors(const std::optional<size_t>&) {
-    // Predict the real output shapes before allocating any output tensor, so the very first allocation is sized
-    // according to the current inputs instead of the compiler's absolute max shape, which can exhaust host memory
-    // (ZE_RESULT_ERROR_OUT_OF_HOST_MEMORY). This only needs the lazily created VM execution context and the graph
-    // handle (see ensure_execution_context()), not the pipeline, which does not exist yet at this point.
-    predict_output_shapes(_predictedShapes);
-
-    for (size_t outputIndex = 0; outputIndex < _levelZeroOutputTensors.size(); ++outputIndex) {
-        auto& levelZeroTensor = _levelZeroOutputTensors.at(outputIndex);
-        if (levelZeroTensor != nullptr) {
-            continue;
-        }
-
-        // allocate_tensor() picks up the predicted shape from _predictedShapes filled above (or falls back to the
-        // compiler's max shape if prediction did not run, e.g. no input was set yet).
-        levelZeroTensor = allocate_tensor(outputIndex, OUTPUT, std::nullopt);
-        OPENVINO_ASSERT(levelZeroTensor->data(), "Empty buffer");
-    }
-}
-
 void ZeroDynamicInferRequest::create_pipeline_impl() {
     _logger.debug("create_pipeline_impl - constructing pipeline");
-    // Outputs were already allocated and predicted in allocate_output_tensors(), so the pipeline constructor wires
-    // them into the graph arguments directly; no post-construction update_graph_arguments() loop is needed.
+    // Outputs were already allocated and predicted by the base class's allocate_output_tensors()/allocate_tensor(),
+    // so the pipeline constructor wires them into the graph arguments directly; no post-construction
+    // update_graph_arguments() loop is needed.
     _pipeline = std::make_unique<DynamicPipeline>(_initStructs,
                                                   _graph,
                                                   _config,
@@ -237,8 +218,10 @@ void ZeroDynamicInferRequest::infer_async() {
         });
     // Only outputs known to be static in IR metadata can skip the optional VM output_shape entrypoint.
     if (requiresOutputShapePrediction) {
-        // Runs before prepare_inputs(), so an undersized user output is rejected before any input is copied or the
-        // pipeline is created. prepare_outputs() then resizes the Level Zero output buffers to the predicted shapes.
+        // Runs before prepare_inputs(), and therefore before setup_pipeline() (which allocates outputs using the
+        // predicted shapes via allocate_tensor()), so an undersized user output is rejected before any input is
+        // copied or the pipeline is created. prepare_outputs() then resizes the Level Zero output buffers to the
+        // predicted shapes.
         predict_output_shapes(_predictedShapes);
         check_tensor_and_predicted_shapes(_predictedShapes);
     }
