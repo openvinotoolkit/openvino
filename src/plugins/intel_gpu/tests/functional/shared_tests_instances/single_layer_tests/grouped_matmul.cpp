@@ -185,6 +185,23 @@ INSTANTIATE_TEST_SUITE_P(smoke_GroupedMatMul_Compressed_2d3d,
                                             ::testing::Values(ov::AnyMap{})),
                          GroupedMatMulCompressedLayerTest_GPU::getTestCaseName);
 
+// Check inference and the uncompressed primitive without asserting compressed weight metadata.
+INSTANTIATE_TEST_SUITE_P(smoke_GroupedMatMul_ScalarZeroPoint_2d3d,
+                         GroupedMatMulCompressedLayerTest,
+                         ::testing::Combine(::testing::ValuesIn(shapes_2d_3d),
+                                            ::testing::Values(ov::element::f16),
+                                            ::testing::ValuesIn(weights_precisions),
+                                            ::testing::ValuesIn(decompression_precisions),
+                                            ::testing::Values(ov::element::f16),
+                                            ::testing::Values(DecompressionType::full),
+                                            ::testing::Values(DecompressionType::scalar),
+                                            ::testing::Values(true),
+                                            ::testing::Values(-1, 128),
+                                            ::testing::Values(ov::test::utils::DEVICE_GPU),
+                                            ::testing::Values(expected_primitive("GroupedMatMul", "")),
+                                            ::testing::Values(ov::AnyMap{})),
+                         GroupedMatMulCompressedLayerTest::getTestCaseName);
+
 INSTANTIATE_TEST_SUITE_P(smoke_GroupedMatMul_Compressed_2d3d_static,
                          GroupedMatMulCompressedLayerTest_GPU,
                          ::testing::Combine(::testing::ValuesIn(shapes_2d_3d_static),

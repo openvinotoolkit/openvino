@@ -1156,8 +1156,13 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                                                                                     ov::element::i8,
                                                                                     ov::element::u8,
                                                                                     ov::element::u3};
-            manager.register_pass<ov::pass::ConvertGroupedMatMulToGroupedMatMulCompressed>(
-                supported_compressed_weights_types);
+            // oneDNN grouped_gemm requires more than one zero point. Keep the original decompression
+            // for scalar zero points. The 3Dx3D form uses batched FullyConnected, which supports them.
+            auto supports_grouped_compression = [](const std::shared_ptr<ov::op::internal::GroupedMatMulCompressed>& op, size_t, size_t, size_t) {
+                constexpr size_t zp_idx = 4;
+                return !op->has_offsets() || op->get_input_size() <= zp_idx || ov::shape_size(op->get_input_shape(zp_idx)) > 1;
+            };
+            manager.register_pass<ov::pass::ConvertGroupedMatMulToGroupedMatMulCompressed>(supported_compressed_weights_types, supports_grouped_compression);
 
             // With f16 inference precision, f32 and bf16 activations are also supported: the MoE passes run before ConvertPrecision,
             // which converts them to f16. With dynamic inference precision, the model activation types are kept as is.
