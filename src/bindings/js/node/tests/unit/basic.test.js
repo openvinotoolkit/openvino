@@ -346,11 +346,16 @@ describe("ov basic tests.", () => {
 
       input.setNames(["replacement_input"]);
       assert.strictEqual(input.anyName, "replacement_input");
+      assert.throws(() => model.input("renamed_input"), /renamed_input/);
+
+      input.setNames([]);
+      assert.throws(() => input.anyName);
     });
 
     it("validates model input names", () => {
       assert.throws(() => model.input().setNames("renamed_input"), /must be of type Array/);
       assert.throws(() => model.input().setNames(["valid", 1]), /must contain only strings/);
+      assert.throws(() => model.input().setNames(["a"], 1), /expects exactly one array argument/);
     });
 
     it("input() methods/properties", () => {
