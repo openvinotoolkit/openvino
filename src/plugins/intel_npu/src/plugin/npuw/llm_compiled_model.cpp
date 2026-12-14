@@ -1641,7 +1641,7 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
     }
 
     // Check if we can apply u8->i8 conversion on LMHead and configure it if that's the case
-    bool lm_head_wai = lm_head_model && vocab_is_closure(lm_head_config) &&
+    const bool lm_head_wai = lm_head_model && vocab_is_closure(lm_head_config) &&
                              lm_head_supports_asym_wai(plugin, npudesc, lm_head_config) &&
                              !lm_head_has_f16_subnormal_scale(lm_head_model);
     // The embedding Gather in the prefill and generate models is shifted only if it reads the LM head vocabulary.
@@ -1651,7 +1651,6 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
         LOG_INFO("NPUW_LLM_VOCAB_ASYM_SHARED is turned off: it needs the LM head weights-as-inputs, and NPUW_FOLD, "
                  "NPUW_FUNCALL_FOR_ALL and NPUW_HOST_GATHER in every stage.");
         m_cfg.update({{"NPUW_LLM_VOCAB_ASYM_SHARED", "NO"}});
-        lm_head_wai = false;
     }
     if (lm_head_wai) {
         std::vector<ov::npuw::Vocab> lm_head_vocabs;
