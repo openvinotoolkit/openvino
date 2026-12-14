@@ -58,6 +58,62 @@ TEST(ze_command_recorder, check_if_command_list_is_immediate) {
     EXPECT_FALSE(ze::is_command_list_immediate(regular_list->resource()));
 }
 
+TEST(ze_command_recorder, detects_immediate_command_list_queue_type) {
+    auto ctx = create_ze_test_context();
+    auto engine = std::dynamic_pointer_cast<ze::ze_engine>(ctx.ze_test_engine);
+    ASSERT_NE(engine, nullptr);
+    auto config = ::tests::get_test_default_config(*engine);
+
+    for (const auto expected_type : {QueueTypes::in_order, QueueTypes::out_of_order}) {
+        SCOPED_TRACE(expected_type == QueueTypes::in_order ? "in_order" : "out_of_order");
+        ze_command_queue_desc_t desc = {};
+        desc.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC;
+        desc.ordinal = engine->get_device_info().compute_queue_group_ordinal;
+        desc.flags = expected_type == QueueTypes::in_order ? ZE_COMMAND_QUEUE_FLAG_IN_ORDER : 0;
+        desc.mode = ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS;
+        desc.priority = ZE_COMMAND_QUEUE_PRIORITY_NORMAL;
+
+        ze_command_list_handle_t handle = nullptr;
+        ASSERT_EQ(ze::zeCommandListCreateImmediate(engine->get_context().handle(),
+                                                    engine->get_device().handle(),
+                                                    &desc,
+                                                    &handle),
+                  ZE_RESULT_SUCCESS);
+        ASSERT_NE(handle, nullptr);
+        ze::ze_command_list_resource command_list(handle);
+        ze::ze_stream stream(*engine, config, command_list);
+        EXPECT_EQ(stream.get_queue_type(), expected_type);
+    }
+}
+
+TEST(ze_command_recorder, detects_command_list_queue_type) {
+    auto ctx = create_ze_test_context();
+    auto engine = std::dynamic_pointer_cast<ze::ze_engine>(ctx.ze_test_engine);
+    ASSERT_NE(engine, nullptr);
+    auto config = ::tests::get_test_default_config(*engine);
+
+    for (const auto expected_type : {QueueTypes::in_order, QueueTypes::out_of_order}) {
+        SCOPED_TRACE(expected_type == QueueTypes::in_order ? "in_order" : "out_of_order");
+        ze_command_list_desc_t desc = {};
+        desc.stype = ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC;
+        desc.commandQueueGroupOrdinal = engine->get_device_info().compute_queue_group_ordinal;
+        desc.flags = expected_type == QueueTypes::in_order
+                 ? ZE_COMMAND_LIST_FLAG_IN_ORDER
+                 : 0;
+
+        ze_command_list_handle_t handle = nullptr;
+        ASSERT_EQ(ze::zeCommandListCreate(engine->get_context().handle(),
+                                                    engine->get_device().handle(),
+                                                    &desc,
+                                                    &handle),
+                  ZE_RESULT_SUCCESS);
+        ASSERT_NE(handle, nullptr);
+        ze::ze_command_list_resource command_list(handle);
+        ze::ze_stream stream(*engine, config, command_list);
+        EXPECT_EQ(stream.get_queue_type(), expected_type);
+    }
+}
+
 TEST(ze_command_recorder, recording_swaps_stream_command_list) {
     auto ctx = create_ze_test_context();
     auto& ze_test_stream = downcast<ze::ze_stream>(*ctx.ze_test_stream);

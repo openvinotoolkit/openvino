@@ -200,15 +200,15 @@ void set_arguments_impl(ze_kernel_handle_t kernel,
 }
 
 QueueTypes detect_queue_type(ze_command_list_resource cmd_list) {
-    // zeCommandListImmediateGetFlags
-    OPENVINO_ASSERT(cmd_list.has_ocl_handle<ocl_resource_type::command_queue>(), "[GPU] Queue type detection requires OpenCL handle");
-    auto* queue = cmd_list.ocl_handle<ocl_resource_type::command_queue>();
-    cl_command_queue_properties properties;
+    if (is_command_list_immediate(cmd_list)) {
+        ze_command_queue_flags_t p_flags;
+        OV_ZE_EXPECT(ze::zeCommandListImmediateGetFlags(cmd_list.handle(), &p_flags));
+        return (p_flags & ZE_COMMAND_QUEUE_FLAG_IN_ORDER) ? QueueTypes::in_order : QueueTypes::out_of_order;
+    }
 
-    auto status = clGetCommandQueueInfo(queue, CL_QUEUE_PROPERTIES, sizeof(cl_command_queue_properties), &properties, nullptr);
-    OPENVINO_ASSERT(status == CL_SUCCESS, "[GPU] clGetCommandQueueInfo failed with error: ", status);
-
-    return (properties & CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE) ? QueueTypes::out_of_order : QueueTypes::in_order;
+    ze_command_list_flags_t p_flags;
+    OV_ZE_EXPECT(ze::zeCommandListGetFlags(cmd_list.handle(), &p_flags));
+    return (p_flags & ZE_COMMAND_LIST_FLAG_IN_ORDER) ? QueueTypes::in_order : QueueTypes::out_of_order;
 }
 
 }  // namespace
