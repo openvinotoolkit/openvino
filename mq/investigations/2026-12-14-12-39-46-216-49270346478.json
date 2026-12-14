@@ -1,0 +1,47 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-14-12-39-46-216-49270346478",
+  "timestamp": "2026-12-14T12:39:46.216Z",
+  "run_id": "49270346478",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49270346478",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "39721",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/39721",
+  "author": "riverlijunjie",
+  "category": "Code Issue",
+  "title": "Bidirectional paged attention fails iGPU reference comparison",
+  "signature": "smoke_paged_attention_feature_bidir paged_attention_feature_test matches_reference exceeds tolerance at index|Code Issue",
+  "signature_hash": "a28c280606e71e28",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "iGPU Tests (unit) / GPU",
+      "conclusion": "failure",
+      "symptom": "Attempt 1; OpenVINO GPU unit Tests, step 13: 1 failed, 30,471 passed, 2,414 skipped (32,886 enabled); runner exit 255."
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Aggregate check reports the failed iGPU result; no independent failure."
+    }
+  ],
+  "key_errors": [
+    "[ RUN      ] smoke_paged_attention_feature_bidir/paged_attention_feature_test.matches_reference/6",
+    "src/plugins/intel_gpu/tests/unit/test_cases/paged_attention_gpu_test.h:2553: Failure",
+    "The difference between mem_ptr[i] and std::get<0>(ref_data)[i] is 0.002239227294921875, which exceeds tolerance, where",
+    "mem_ptr[i] evaluates to 0.00051593780517578125,",
+    "std::get<0>(ref_data)[i] evaluates to -0.0017232894897460938, and",
+    "tolerance evaluates to 0.0020000000949949026.",
+    " at index=164609",
+    "##[error]Process completed with exit code 255."
+  ],
+  "root_cause": "The GPU test produces an FP16 output that disagrees with PagedAttentionReference computed using the run KV cache. The GPU-output comparison in paged_attention_gpu_test.h:2536-2553 fails with an absolute error of 0.0022392273 against a 0.002 tolerance (first failing element 164609). The same bidirectional case includes an image group wider than its sliding window according to the prior investigation; compare mask semantics and kernel selection for that boundary before attributing the difference to FP16 rounding. The earlier conformance bin-directory message did not stop test discovery or execution. Tests ran on Intel UHD Graphics 730, driver 24.05.28454.6. Prior failures on unrelated changes predate this PR, and the changed-file snapshot does not list the failing test header. A PR interaction, driver-specific path, or nondeterministic implementation remains unconfirmed; cross-commit failures do not show a same-build retry passing. No automated remediation or rerun pattern requested.",
+  "reproduction_steps": "On Intel UHD Graphics 730 with OpenCL driver 24.05.28454.6, build ov_gpu_unit_tests at merge-group SHA 8cb70f00221898707175361ccce0793d4c334a7e and on its base with the same configuration. Run ./ov_gpu_unit_tests --gtest_filter='smoke_paged_attention_feature_bidir/paged_attention_feature_test.matches_reference/6' --gtest_repeat=20 on both. Reproduction not run during the investigation.",
+  "recommended_actions": [
+    "Compare the base and merge-group builds on the same iGPU/driver, recording the failing indices and pass rate; if isolation passes, run the full bidirectional suite under the CI batching configuration.",
+    "If reproducible, compare the selected GPU kernel and its attention mask and softmax against PagedAttentionReference at the bidirectional image-group/window boundary. Capture the selected kernels and intermediate tensors in an ENABLE_DEBUG_CAPS=ON build if needed; do not widen the tolerance without an error analysis.",
+    "If only the merge group fails under controlled comparison, isolate GPU and shared test-helper changes in the PR; if the base also fails, track as a GPU correctness issue rather than attributing it to the PR."
+  ],
+  "prevention_strategies": "Add a small seeded reference case with an image group wider than the sliding window and cover the boundary on the same iGPU/device family in PR CI. Capture the case parameters, selected kernel, driver, token/head position and absolute error when the assertion fails.",
+  "historical_context": "Matches pattern a28c280606e71e28. Prior runs 48497220365 (PR #38866) and 48771403555 (PR #40597) failed the same /6 case at different first failing indices (147840 and 131872) and with absolute errors 0.0030174 and 0.1337882. Neither prior record documents a fix or a passing retry on the same SHA. GitHub issue search for the exact suite and method found no match."
+}
