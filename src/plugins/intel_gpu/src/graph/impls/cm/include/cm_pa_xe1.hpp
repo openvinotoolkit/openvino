@@ -14,22 +14,20 @@ void pa_lsc_u8(uint slm_K,
                int kv_stop,
                int q_tokens_in_tile,
                int kv_len,
-               SurfaceIndex q_gather,
-               uint32_t q_gather_offset_bytes,
-               svmptr_t k_cache_base [[type("svmptr_t")]],
-               SurfaceIndex v_cache_stateful [[type("buffer_t")]],
-               uint32_t v_cache_stateful_offset_bytes,
+               svmptr_t q_base,
+               svmptr_t k_cache_base,
+               svmptr_t v_cache_base,
 #        if SPARSE_BLOCK_SIZE > 1
-               svmptr_t sparse_mask_base [[type("svmptr_t")]],
-               svmptr_t wg_sparse_mask_base [[type("svmptr_t")]],
+               svmptr_t sparse_mask_base,
+               svmptr_t wg_sparse_mask_base,
 #        endif
 #        if HAS_QQ_BIAS
-               svmptr_t qq_bias_base [[type("svmptr_t")]],
+               svmptr_t qq_bias_base,
                int32_t qq_bias_spec_num,
 #        endif
-               svmptr_t o_base [[type("svmptr_t")]],
+               svmptr_t o_base,
                int32_t past_lens,
-               int32_t* block_indices [[type("svmptr_t")]]) {
+               int32_t* block_indices) {
 
     constexpr uint o_pitch = (num_heads * head_size * sizeof(half));
     constexpr uint q_pitch = is_q_fused ? ((num_heads + num_kv_heads * 2) * head_size * sizeof(half)) : o_pitch;
@@ -84,7 +82,7 @@ void pa_lsc_u8(uint slm_K,
 #        pragma unroll
             for (int col = 0; col < REG_N; col++) {
                 bool active = (col < q_tokens_in_tile);
-                uint token_base = q_gather_offset_bytes + col * q_pitch;
+                uint token_base = col * q_pitch;
 
 #        pragma unroll
                 for (int row = 0; row < q_tile_uints; row++) {
@@ -96,7 +94,9 @@ void pa_lsc_u8(uint slm_K,
             }
 
             rQ[ri] = 0;
-            auto gathered = cm_load<uint, VectorSize::N1, DataSize::U32, CacheHint::Cached, CacheHint::Cached>(q_gather, gather_offsets, gather_pred);
+            auto gathered = cm_ptr_load<uint, VectorSize::N1, DataSize::U32, CacheHint::Cached, CacheHint::Cached>(reinterpret_cast<const uint*>(q_base),
+                                                                                                                   gather_offsets,
+                                                                                                                   gather_pred);
             rQ[ri].format<uint>() = gathered;
             rQ[ri].format<half>() = cm_mul<half>(rQ[ri].format<half>(), (half)q_prescale);
         }
@@ -149,8 +149,9 @@ void pa_lsc_u8(uint slm_K,
                                        (kv_pos % CMPA_BLOCK_SZ) / SUB_BLOCK_SIZE * head_size * sizeof(half);
             uint32_t k_zp_offset = k_dscale_offset + CMPA_BLOCK_SZ / SUB_BLOCK_SIZE * head_size * sizeof(half);
 #        endif
-            uint32_t v_dscale_offset = cur_block_id * v_quan_blk_stride + CMPA_BLOCK_SZ * head_size * sizeof(uint8_t) + kv_pos % CMPA_BLOCK_SZ * sizeof(half);
-            uint32_t v_zp_offset = v_dscale_offset + CMPA_BLOCK_SZ * sizeof(half);
+            uint64_t v_dscale_offset =
+                static_cast<uint64_t>(cur_block_id) * v_quan_blk_stride + CMPA_BLOCK_SZ * head_size * sizeof(uint8_t) + kv_pos % CMPA_BLOCK_SZ * sizeof(half);
+            uint64_t v_zp_offset = v_dscale_offset + CMPA_BLOCK_SZ * sizeof(half);
 
             uint slm_offset = (slm_buff_id_write & 3) * slm_buff_size;
             vector<half, kv_step> dscale;
@@ -204,10 +205,8 @@ void pa_lsc_u8(uint slm_K,
                 // dscale/zp are half[kv_step] => 32 bytes each when kv_step=16
                 constexpr int half16_bytes = 16 * sizeof(half);              // 32
                 constexpr int u32_per_half16 = half16_bytes / sizeof(uint);  // 8
-                uint ds_off = v_cache_stateful_offset_bytes + v_dscale_offset;
-                uint zp_off = v_cache_stateful_offset_bytes + v_zp_offset;
-                auto ds_u32 = cm_load<uint, u32_per_half16>(v_cache_stateful, ds_off);
-                auto zp_u32 = cm_load<uint, u32_per_half16>(v_cache_stateful, zp_off);
+                auto ds_u32 = cm_ptr_load<uint, u32_per_half16>(reinterpret_cast<const uint*>(v_cache_base + v_dscale_offset), 0);
+                auto zp_u32 = cm_ptr_load<uint, u32_per_half16>(reinterpret_cast<const uint*>(v_cache_base + v_zp_offset), 0);
                 dscale.format<uint>() = ds_u32;
                 zp.format<uint>() = zp_u32;
 
@@ -220,9 +219,9 @@ void pa_lsc_u8(uint slm_K,
                     constexpr int v_row_u32 = REG_N / 4;  // 4
 #        pragma unroll
                     for (int r = 0; r < REG_K; r++) {
-                        uint elem_off_bytes = cur_block_id * v_quan_blk_stride + (kv_pos % CMPA_BLOCK_SZ) * kv_pitch + r * kv_pitch + k;
-                        uint cur_off = v_cache_stateful_offset_bytes + elem_off_bytes;
-                        auto row_u32 = cm_load<uint, v_row_u32>(v_cache_stateful, cur_off);
+                        uint64_t elem_off_bytes =
+                            static_cast<uint64_t>(cur_block_id) * v_quan_blk_stride + (kv_pos % CMPA_BLOCK_SZ) * kv_pitch + r * kv_pitch + k;
+                        auto row_u32 = cm_ptr_load<uint, v_row_u32>(reinterpret_cast<const uint*>(v_cache_base + elem_off_bytes), 0);
                         quanVmat.row(r).format<uint>() = row_u32;
                     }
 /*@bug: cm compiler in the tail process.
@@ -392,22 +391,20 @@ void pa_kernel_lsc_prefetch_f16(int wg_local_id,
                                 int kv_stop,           //
                                 int q_tokens_in_tile,  // number of valid query tokens in this q_step tile
                                 int kv_len,            // not used for now
-                                SurfaceIndex q_gather,
-                                uint32_t q_gather_offset_bytes,
-                                svmptr_t k_cache_base [[type("svmptr_t")]],
-                                SurfaceIndex v_cache_stateful,
-                                uint32_t v_cache_stateful_offset_bytes,
+                                svmptr_t q_base,
+                                svmptr_t k_cache_base,
+                                svmptr_t v_cache_base,
 #        if SPARSE_BLOCK_SIZE > 1
-                                svmptr_t sparse_mask_base [[type("svmptr_t")]],
-                                svmptr_t wg_sparse_mask_base [[type("svmptr_t")]],
+                                svmptr_t sparse_mask_base,
+                                svmptr_t wg_sparse_mask_base,
 #        endif
 #        if HAS_QQ_BIAS
-                                svmptr_t qq_bias_base [[type("svmptr_t")]],
+                                svmptr_t qq_bias_base,
                                 int32_t qq_bias_spec_num,
 #        endif
-                                svmptr_t o_base [[type("svmptr_t")]],
+                                svmptr_t o_base,
                                 int32_t past_lens,
-                                int32_t* block_indices [[type("svmptr_t")]]) {
+                                int32_t* block_indices) {
     constexpr uint o_pitch = (num_heads * head_size * sizeof(half));
     constexpr uint q_pitch = is_qkv_fused ? ((num_heads + num_kv_heads * 2) * head_size * sizeof(half)) : o_pitch;
     // constexpr uint k_pitch = is_qkv_fused ? q_pitch : (num_kv_heads * head_size * sizeof(half));
@@ -466,7 +463,7 @@ void pa_kernel_lsc_prefetch_f16(int wg_local_id,
 #        pragma unroll
             for (int col = 0; col < REG_N; col++) {
                 bool active = (col < q_tokens_in_tile);
-                uint token_base = q_gather_offset_bytes + col * q_pitch;
+                uint token_base = col * q_pitch;
 #        pragma unroll
                 for (int row = 0; row < q_tile_uints; row++) {
                     int idx = row * REG_N + col;
@@ -476,7 +473,9 @@ void pa_kernel_lsc_prefetch_f16(int wg_local_id,
                 }
             }
             rQ[ri] = 0;
-            auto gathered = cm_load<uint, VectorSize::N1, DataSize::U32, CacheHint::Cached, CacheHint::Cached>(q_gather, gather_offsets, gather_pred);
+            auto gathered = cm_ptr_load<uint, VectorSize::N1, DataSize::U32, CacheHint::Cached, CacheHint::Cached>(reinterpret_cast<const uint*>(q_base),
+                                                                                                                   gather_offsets,
+                                                                                                                   gather_pred);
             rQ[ri].format<uint>() = gathered;
             rQ[ri].format<half>() = cm_mul<half>(rQ[ri].format<half>(), (half)q_prescale);
         }
@@ -587,9 +586,8 @@ void pa_kernel_lsc_prefetch_f16(int wg_local_id,
             constexpr int value_row_u32 = (REG_N * VALUE_TILE_NUM * sizeof(half)) / sizeof(uint);
 #            pragma unroll
             for (int Vr = 0; Vr < REG_K; Vr++) {
-                uint elem_offset = cur_block_id * blk_stride + (kv_pos % CMPA_BLOCK_SZ) * head_size + Vr * head_size + k;
-                uint cur_row_offset = v_cache_stateful_offset_bytes + elem_offset * elem_size;
-                auto row_vec_u32 = cm_load<uint, value_row_u32>(v_cache_stateful, cur_row_offset);
+                uint64_t elem_offset = static_cast<uint64_t>(cur_block_id) * blk_stride + (kv_pos % CMPA_BLOCK_SZ) * head_size + Vr * head_size + k;
+                auto row_vec_u32 = cm_ptr_load<uint, value_row_u32>(reinterpret_cast<const uint*>(v_cache_base + elem_offset * elem_size), 0);
                 Vmat_tmp.row(Vr).format<uint>() = row_vec_u32;
             }
             if ((kv_pos + kv_step) > kv_stop) {
@@ -636,9 +634,8 @@ void pa_kernel_lsc_prefetch_f16(int wg_local_id,
             constexpr int value_row_u32 = (REG_N * VALUE_TILE_NUM * sizeof(half)) / sizeof(uint);
 #            pragma unroll
             for (int Vr = 0; Vr < REG_K; Vr++) {
-                uint elem_offset = cur_block_id * blk_stride + (kv_pos % CMPA_BLOCK_SZ) * head_size + Vr * head_size + k;
-                uint cur_row_offset = v_cache_stateful_offset_bytes + elem_offset * elem_size;
-                auto row_vec_u32 = cm_load<uint, value_row_u32>(v_cache_stateful, cur_row_offset);
+                uint64_t elem_offset = static_cast<uint64_t>(cur_block_id) * blk_stride + (kv_pos % CMPA_BLOCK_SZ) * head_size + Vr * head_size + k;
+                auto row_vec_u32 = cm_ptr_load<uint, value_row_u32>(reinterpret_cast<const uint*>(v_cache_base + elem_offset * elem_size), 0);
                 Vmat_tmp.row(Vr).format<uint>() = row_vec_u32;
             }
             if ((kv_pos + kv_step) > kv_stop) {
@@ -689,9 +686,8 @@ void pa_kernel_lsc_prefetch_f16(int wg_local_id,
             constexpr int value_row_u32 = (REG_N * VALUE_TILE_NUM * sizeof(half)) / sizeof(uint);
 #            pragma unroll
             for (int Vr = 0; Vr < REG_K; Vr++) {
-                uint elem_offset = cur_block_id * blk_stride + (kv_pos % CMPA_BLOCK_SZ) * head_size + Vr * head_size + k;
-                uint cur_row_offset = v_cache_stateful_offset_bytes + elem_offset * elem_size;
-                auto row_vec_u32 = cm_load<uint, value_row_u32>(v_cache_stateful, cur_row_offset);
+                uint64_t elem_offset = static_cast<uint64_t>(cur_block_id) * blk_stride + (kv_pos % CMPA_BLOCK_SZ) * head_size + Vr * head_size + k;
+                auto row_vec_u32 = cm_ptr_load<uint, value_row_u32>(reinterpret_cast<const uint*>(v_cache_base + elem_offset * elem_size), 0);
                 Vmat_tmp.row(Vr).format<uint>() = row_vec_u32;
             }
             if ((kv_pos + kv_step) > kv_stop) {
