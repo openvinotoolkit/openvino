@@ -194,6 +194,7 @@ void QSAIndexer::createPrimitive() {
     config.index_key_heads = m_index_key_heads;
     config.num_threads = static_cast<size_t>(context->getCpuParallel()->get_num_worker_threads());
     config.eps = c.epsilon;
+    config.query_eps = ov::op::internal::QSAIndexer::effective_query_epsilon(c);
     config.scale = ov::op::internal::QSAIndexer::effective_scale(c);
     config.precision = precision;
     config.query_norm = c.query_norm;

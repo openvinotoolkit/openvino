@@ -872,6 +872,9 @@ std::shared_ptr<Model> getQueryModelRef(const QueryOptions& o) {
     auto config = graph.indexer->get_config();
     config.query_norm = o.indexer_query_norm || (o.with_norm && o.absorb_norm);
     config.query_rope = o.indexer_query_rope || (o.with_rope && o.absorb_rope);
+    if (o.with_norm && o.absorb_norm) {
+        config.query_epsilon = o.norm_epsilon;
+    }
     if (o.affine && o.with_norm && o.absorb_norm) {
         graph.inputs[In::Q_NORM_WEIGHT] = v0::Constant::create(o.data_type, Shape{head_size}, {0.5f});
     } else if (o.non_unit_unused_weight && !o.absorb_norm) {
@@ -946,9 +949,10 @@ const std::vector<QueryOptions> query_cases = [] {
     for (const auto& name : {"wrong_epsilon", "wrong_axis", "affine", "changes_precision"}) {
         o = QueryOptions{name};
         o.absorb_norm = false;
-        if (o.name == "wrong_epsilon")
+        if (o.name == "wrong_epsilon") {
             o.norm_epsilon = 2 * epsilon;
-        else if (o.name == "wrong_axis")
+            o.absorb_norm = true;
+        } else if (o.name == "wrong_axis")
             o.norm_axis = -2;
         else if (o.name == "affine") {
             o.affine = true;
@@ -965,7 +969,10 @@ const std::vector<QueryOptions> query_cases = [] {
     cases.push_back(o);
     o.name = "f16_wrong_epsilon";
     o.norm_epsilon = static_cast<float>(ov::float16(2 * epsilon));
-    o.absorb_norm = false;
+    cases.push_back(o);
+    o = QueryOptions{"f16_underflow_epsilon"};
+    o.data_type = element::f16;
+    o.norm_epsilon = 0.0f;
     cases.push_back(o);
     // The RMS stage runs after the RoPE stage, so a RoPE after the RMS stays outside.
     o = QueryOptions{"rope_before_norm"};

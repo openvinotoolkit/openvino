@@ -29,6 +29,7 @@ struct paged_qsa_indexer : public primitive_base<paged_qsa_indexer> {
           indexer_rotary_dim(config.indexer_rotary_dim),
           indexer_head_dim(config.indexer_head_dim),
           epsilon(config.epsilon),
+          query_epsilon(ov::op::internal::PagedQSAIndexer::effective_query_epsilon(config)),
           scale(config.scale) {}
 
     size_t key_block_size = 0;
@@ -37,6 +38,7 @@ struct paged_qsa_indexer : public primitive_base<paged_qsa_indexer> {
     size_t indexer_rotary_dim = 0;
     size_t indexer_head_dim = 0;
     float epsilon = 1e-6F;
+    float query_epsilon = 1e-6F;
     float scale = 0.0F;
 
     ov::op::internal::PagedQSAIndexer::Config get_config() const {
@@ -47,6 +49,7 @@ struct paged_qsa_indexer : public primitive_base<paged_qsa_indexer> {
         config.indexer_rotary_dim = indexer_rotary_dim;
         config.indexer_head_dim = indexer_head_dim;
         config.epsilon = epsilon;
+        config.query_epsilon = query_epsilon;
         config.scale = scale;
         return config;
     }
@@ -59,6 +62,7 @@ struct paged_qsa_indexer : public primitive_base<paged_qsa_indexer> {
         seed = hash_combine(seed, indexer_rotary_dim);
         seed = hash_combine(seed, indexer_head_dim);
         seed = hash_combine(seed, epsilon);
+        seed = hash_combine(seed, query_epsilon);
         seed = hash_combine(seed, scale);
         return seed;
     }
@@ -69,17 +73,20 @@ struct paged_qsa_indexer : public primitive_base<paged_qsa_indexer> {
         }
         auto r = downcast<const paged_qsa_indexer>(rhs);
         return key_block_size == r.key_block_size && block_topk == r.block_topk && num_selection_heads == r.num_selection_heads &&
-               indexer_rotary_dim == r.indexer_rotary_dim && indexer_head_dim == r.indexer_head_dim && epsilon == r.epsilon && scale == r.scale;
+               indexer_rotary_dim == r.indexer_rotary_dim && indexer_head_dim == r.indexer_head_dim && epsilon == r.epsilon &&
+               query_epsilon == r.query_epsilon && scale == r.scale;
     }
 
     void save(BinaryOutputBuffer& ob) const override {
         primitive_base<paged_qsa_indexer>::save(ob);
-        ob << key_block_size << block_topk << num_selection_heads << indexer_rotary_dim << indexer_head_dim << epsilon << scale;
+        ob << key_block_size << block_topk << num_selection_heads << indexer_rotary_dim << indexer_head_dim << epsilon
+           << query_epsilon << scale;
     }
 
     void load(BinaryInputBuffer& ib) override {
         primitive_base<paged_qsa_indexer>::load(ib);
-        ib >> key_block_size >> block_topk >> num_selection_heads >> indexer_rotary_dim >> indexer_head_dim >> epsilon >> scale;
+        ib >> key_block_size >> block_topk >> num_selection_heads >> indexer_rotary_dim >> indexer_head_dim >> epsilon >>
+            query_epsilon >> scale;
     }
 };
 

@@ -8,7 +8,8 @@
 // is t = b * seq_len + l, and the staged incomplete block / its first-token rope row live in distinct input and output
 // state buffers (the host has already copied every state input into its output).
 //
-// JIT: QSA_IDX_QUERY_HEADS, QSA_IDX_HEAD_DIM, QSA_IDX_ROTARY_DIM, QSA_COMPRESS_RATIO, QSA_IDX_NORM_EPS, SUBGROUP_SIZE
+// JIT: QSA_IDX_QUERY_HEADS, QSA_IDX_HEAD_DIM, QSA_IDX_ROTARY_DIM, QSA_COMPRESS_RATIO, QSA_IDX_NORM_EPS,
+//      QSA_IDX_QUERY_NORM_EPS, SUBGROUP_SIZE
 // Dispatch: gws = [SG, HIQ + 1, num_wg], lws = [SG, 1, 1]
 
 #define QSA_INDEXER_HELPERS
@@ -68,7 +69,7 @@ KERNEL(qsa_indexer_prepare_dense)(const __global half* q_idx,           // [B, L
             const uint token_idx = seq_begin + (p - past_len);
             float q[QSA_NE];
             FUNC_CALL(qsa_rd_f32)(q_idx + (token_idx * HIQ + role) * DI, q, QSA_NE);
-            FUNC_CALL(qsa_rms_norm)(q, q_norm_weight);
+            FUNC_CALL(qsa_rms_norm)(q, q_norm_weight, (float)QSA_IDX_QUERY_NORM_EPS);
 #if QSA_IDX_ROTARY_DIM > 0
             FUNC_CALL(qsa_rope)(q, rope_cos + token_idx * ROT, rope_sin + token_idx * ROT, 1);
 #endif
@@ -116,7 +117,7 @@ KERNEL(qsa_indexer_prepare_dense)(const __global half* q_idx,           // [B, L
     unroll_for (uint j = 0; j < QSA_NE; j++) {
         acc[j] = convert_float(convert_half_rte(acc[j] * (1.0f / (float)R)));
     }
-    FUNC_CALL(qsa_rms_norm)(acc, k_norm_weight);
+    FUNC_CALL(qsa_rms_norm)(acc, k_norm_weight, (float)QSA_IDX_NORM_EPS);
     __global half* summary_row = summary_cache + (batch * summary_stride + qsa_block) * DI;
 #if QSA_IDX_ROTARY_DIM > 0
     // Each branch stores its own result: a store after the join miscompiles with IGC 2.41.5 (see qsa_rope in

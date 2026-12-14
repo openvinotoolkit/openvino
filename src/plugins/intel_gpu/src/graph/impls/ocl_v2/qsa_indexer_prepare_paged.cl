@@ -10,7 +10,7 @@
 // barrier is needed: the pooled rows of this call are read from the input, older rows from the raw key cache.
 //
 // JIT: QSA_IDX_QUERY_HEADS, QSA_IDX_HEAD_DIM, QSA_IDX_ROTARY_DIM, QSA_COMPRESS_RATIO, QSA_PAGE_SIZE,
-//      QSA_IDX_NORM_EPS, SUBGROUP_SIZE
+//      QSA_IDX_NORM_EPS, QSA_IDX_QUERY_NORM_EPS, SUBGROUP_SIZE
 // Dispatch: gws = [SG, HIQ + 1, num_wg], lws = [SG, 1, 1]
 
 #define QSA_INDEXER_HELPERS
@@ -88,7 +88,7 @@ KERNEL(qsa_indexer_prepare_paged)(const __global half* q_idx,                  /
             const uint token_idx = seq_begin + (p - past_len);
             float q[QSA_NE];
             FUNC_CALL(qsa_rd_f32)(q_idx + (token_idx * HIQ + role) * DI, q, QSA_NE);
-            FUNC_CALL(qsa_rms_norm)(q, q_norm_weight);
+            FUNC_CALL(qsa_rms_norm)(q, q_norm_weight, (float)QSA_IDX_QUERY_NORM_EPS);
 #if QSA_IDX_ROTARY_DIM > 0
             FUNC_CALL(qsa_rope)(q, rope_cos + token_idx * ROT, rope_sin + token_idx * ROT, 1);
 #endif
@@ -143,7 +143,7 @@ KERNEL(qsa_indexer_prepare_paged)(const __global half* q_idx,                  /
     unroll_for (uint j = 0; j < QSA_NE; j++) {
         acc[j] = convert_float(convert_half_rte(acc[j] * (1.0f / (float)R)));
     }
-    FUNC_CALL(qsa_rms_norm)(acc, k_norm_weight);
+    FUNC_CALL(qsa_rms_norm)(acc, k_norm_weight, (float)QSA_IDX_NORM_EPS);
     const uint page = (uint)block_indices[page_begin + qsa_block / SPP];
     __global half* summary_row = summary_cache + (page * SPP + qsa_block % SPP) * DI;
 #if QSA_IDX_ROTARY_DIM > 0

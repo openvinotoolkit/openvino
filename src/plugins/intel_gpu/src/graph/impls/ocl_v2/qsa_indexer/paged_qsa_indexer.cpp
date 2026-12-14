@@ -54,6 +54,7 @@ JitConstants make_jit(JitConstants jit, const std::shared_ptr<const paged_qsa_in
     jit.make("QSA_BLOCK_TOPK", desc->block_topk);
     jit.make("QSA_ADDRESS_MODE", 0);
     jit.add(qsa::float_constant("QSA_IDX_NORM_EPS", desc->epsilon));
+    jit.add(qsa::float_constant("QSA_IDX_QUERY_NORM_EPS", desc->query_epsilon));
     jit.add(qsa::float_constant("QSA_IDX_SCALE", ov::op::internal::PagedQSAIndexer::effective_scale(desc->get_config())));
     return jit;
 }

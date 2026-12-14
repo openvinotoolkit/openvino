@@ -98,7 +98,7 @@ struct GraphOptions {
     int64_t rms_axis = -1;
     int64_t query_rope_axis = 1;
     int64_t query_rotary_dim = 0;
-    float query_epsilon = 0;  // 0 is the QSAPrepare epsilon
+    float query_epsilon = 1e-6F;
     int64_t rotary_dim = 0;   // 0 is the whole head
     bool dynamic_query_heads = false;
     bool dynamic_head_size = false;
@@ -190,7 +190,7 @@ SharedGraph make_shared_graph(const GraphOptions& o) {
     if (o.add_index_weights) {
         g.index_weights = parameter(o.precision, PartialShape{batch, query_sequence, heads});
     }
-    const auto rms_epsilon = o.query_epsilon != 0 ? o.query_epsilon : epsilon;
+    const auto rms_epsilon = o.query_epsilon;
     const auto rms =
         o.decomposed_query ? decomposed_rms(g.raw_query, o.rms_axis, rms_epsilon)
         : o.affine_query
@@ -389,6 +389,9 @@ std::shared_ptr<Model> getModelRef(const GraphOptions& o) {
     config.epsilon = epsilon;
     config.scale = 1.0f / std::sqrt(static_cast<float>(head_size));
     config.query_norm = o.query_fusion == QueryFusion::Full;
+    if (config.query_norm) {
+        config.query_epsilon = o.query_epsilon;
+    }
     config.query_rope = o.query_fusion != QueryFusion::None;
     const auto fused = std::make_shared<op_internal::QSAIndexer>(inputs, config);
     Output<Node> block_keys = std::make_shared<v0::Squeeze>(fused->output(QSAIndexerOutputIdx::BLOCK_INDEX_KEYS_CACHE),
@@ -646,13 +649,18 @@ const std::vector<GraphOptions> partially_fused_cases{
          }),
     with("distinct_query_epsilon",
          [](GraphOptions& o) {
-             o.query_fusion = QueryFusion::RoPE;
+             o.query_fusion = QueryFusion::Full;
              o.query_epsilon = 2 * epsilon;
          }),
     with("nearly_equal_query_epsilon",
          [](GraphOptions& o) {
-             o.query_fusion = QueryFusion::RoPE;
+             o.query_fusion = QueryFusion::Full;
              o.query_epsilon = std::nextafter(epsilon, 2 * epsilon);
+         }),
+    with("zero_query_epsilon",
+         [](GraphOptions& o) {
+             o.precision = element::f16;
+             o.query_epsilon = 0.0f;
          }),
 };
 

@@ -2771,11 +2771,12 @@ TEST_P(QSAIndexerPluginTest, AbsorbsDecomposedQueryPreprocessingBeforeLowering) 
     }
 
     split_dims d;
-    // The f16 RMSNorm epsilon is rounded to f16: it equals the indexer one only if it is exactly representable.
+    // The fused query norm must retain the f16-rounded RMS epsilon independently of the key epsilon.
     d.eps = std::ldexp(1.0f, -14);
+    constexpr float query_eps = 1e-6f;
     ASSERT_LT(d.rotary, d.Di);
     const auto model = make_indexer_model_with_query_preprocessing(GetParam(), d, [&d](const auto& query, const auto& cos, const auto& sin) {
-        return exported_query_preprocessing(query, cos, sin, d.Di, d.rotary, d.eps);
+        return exported_query_preprocessing(query, cos, sin, d.Di, d.rotary, query_eps);
     });
     ov::Core core;
     EXPECT_NO_THROW(core.compile_model(model, "GPU", ov::hint::inference_precision(ov::element::f16)));

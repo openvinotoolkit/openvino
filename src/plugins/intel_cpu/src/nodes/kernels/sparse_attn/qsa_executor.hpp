@@ -33,7 +33,8 @@ struct Config {
     size_t index_key_heads = 0;      ///< heads of the index keys
     size_t rotary_dim = 0;           ///< channels rotated by RoPE
     size_t num_threads = 0;          ///< worker threads of the node (sizes the scratch)
-    float eps = 0.0F;                ///< RMSNorm epsilon
+    float eps = 0.0F;                ///< key RMSNorm epsilon
+    float query_eps = 0.0F;           ///< query RMSNorm epsilon
     float scale = 0.0F;              ///< multiplier of the scores
     ov::element::Type precision;     ///< of the floating-point ports (f32, f16 or bf16)
     bool query_norm = true;          ///< the op applies the RMSNorm to the query (else it is done in front of the op)

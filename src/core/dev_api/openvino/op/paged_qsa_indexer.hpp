@@ -54,7 +54,8 @@ public:
         size_t num_selection_heads = 1;  ///< 1 or H_ik
         size_t indexer_rotary_dim = 0;   ///< <= indexer_head_dim, even
         size_t indexer_head_dim = 0;     ///< D_idx
-        float epsilon = 1e-6f;           ///< RMSNorm epsilon
+        float epsilon = 1e-6f;           ///< Key RMSNorm epsilon
+        float query_epsilon = -1.0f;    ///< Query RMSNorm epsilon; -1 uses epsilon.
         float scale = 0.0f;      ///< positive score multiplier; 0 is resolved to 1 / sqrt(indexer_head_dim) by the op
         bool query_norm = true;  ///< Query RMSNorm is fused; false is an intermediate fusion state only.
         bool query_rope = true;  ///< Query RoPE is fused; false is an intermediate fusion state only.
@@ -76,6 +77,8 @@ public:
 
     /// `scale`, or its 1 / sqrt(indexer_head_dim) default when unset (0).
     static float effective_scale(const Config& config);
+    /// `query_epsilon`, or `epsilon` when unset (-1).
+    static float effective_query_epsilon(const Config& config);
 
     /// H_iq, derived from index_query's static shape (last dim / indexer_head_dim). Never cached.
     size_t get_index_query_heads() const;

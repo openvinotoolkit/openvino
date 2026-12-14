@@ -41,11 +41,19 @@ bool PagedQSAIndexer::validate_config(const Config& c, std::string& reason) {
         reason = "scale must be positive (0 selects the default 1 / sqrt(indexer_head_dim))";
         return false;
     }
+    if (!std::isfinite(c.query_epsilon) || (c.query_epsilon < 0.0f && c.query_epsilon != -1.0f)) {
+        reason = "query_epsilon must be non-negative, or -1 to use epsilon";
+        return false;
+    }
     return true;
 }
 
 float PagedQSAIndexer::effective_scale(const Config& c) {
     return c.scale > 0.0f ? c.scale : 1.0f / std::sqrt(static_cast<float>(c.indexer_head_dim));
+}
+
+float PagedQSAIndexer::effective_query_epsilon(const Config& c) {
+    return c.query_epsilon >= 0.0f ? c.query_epsilon : c.epsilon;
 }
 
 size_t PagedQSAIndexer::get_index_query_heads() const {
@@ -72,6 +80,7 @@ bool PagedQSAIndexer::visit_attributes(ov::AttributeVisitor& visitor) {
     visitor.on_attribute("indexer_rotary_dim", m_config.indexer_rotary_dim);
     visitor.on_attribute("indexer_head_dim", m_config.indexer_head_dim);
     visitor.on_attribute("epsilon", m_config.epsilon);
+    visitor.on_attribute("query_epsilon", m_config.query_epsilon);
     visitor.on_attribute("scale", m_config.scale);
     visitor.on_attribute("query_norm", m_config.query_norm);
     visitor.on_attribute("query_rope", m_config.query_rope);

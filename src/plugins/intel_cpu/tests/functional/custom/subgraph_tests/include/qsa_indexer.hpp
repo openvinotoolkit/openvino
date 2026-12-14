@@ -27,6 +27,9 @@ enum class QSAIndexerScenario {
     kOverflowScores,
     // query norm weights that make the scores of a row differ by less than 256 / FLT_MAX
     kTinyScores,
+    // Query RMSNorm epsilon differs from key RMSNorm epsilon after f16 conversion.
+    kQueryEpsilonRounded,
+    kQueryEpsilonUnderflow,
     // the incomplete-rope state has one row more than the batch: the node must throw instead of writing out of bounds
     kStateBatchMismatch
 };
@@ -83,6 +86,7 @@ private:
     size_t m_block_topk = 2;
     bool m_query_norm = true;
     bool m_query_rope = true;
+    float m_query_epsilon = 1e-6F;
     QSAIndexerScenario m_scenario = QSAIndexerScenario::kReference;
     // Share of output elements that may differ: 16-bit types can flip the score order of near-equal blocks.
     double m_mismatch_share = 0.0;
