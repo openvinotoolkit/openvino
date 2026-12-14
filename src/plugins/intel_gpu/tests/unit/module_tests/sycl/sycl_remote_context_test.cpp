@@ -485,4 +485,31 @@ TEST_F(sycl_remote_shared_context, rejects_invalid_params) {
                  ov::Exception);
 }
 
+TEST_F(sycl_remote_shared_context, context_device_id) {
+    const auto n_devices = static_cast<int>(user_context->get_devices().size());
+    const auto& device = get_user_device();
+    int own_index = -1;
+    for (int i = 0; i < n_devices; i++) {
+        if (user_context->get_devices()[i] == device) {
+            own_index = i;
+        }
+    }
+    ASSERT_GE(own_index, 0);
+
+    // An explicit index selects the device at that position of the context
+    auto params = shared_context_params();
+    params.insert(ov::intel_gpu::ocl_context_device_id(own_index));
+    auto shared = create_shared_context(params);
+    const auto& engine = cldnn::downcast<const cldnn::sycl::sycl_engine>(shared->get_engine());
+    EXPECT_TRUE(engine.get_sycl_device() == device);
+
+    // Out-of-range indices are rejected
+    for (int bad_id : {n_devices, n_devices + 1, -1}) {
+        SCOPED_TRACE(bad_id);
+        auto bad_params = shared_context_params();
+        bad_params.insert(ov::intel_gpu::ocl_context_device_id(bad_id));
+        EXPECT_THROW(create_shared_context(bad_params), ov::Exception);
+    }
+}
+
 #endif  // OV_GPU_WITH_SYCL_RT

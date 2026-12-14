@@ -93,6 +93,10 @@ static constexpr Property<gpu_handle_param> ocl_context{"OCL_CONTEXT"};
 /**
  * @brief This key identifies ID of device in OpenCL context
  * if multiple devices are present in the context
+ *
+ * This is a zero-based index into the list of devices of the user context (the devices of the cl_context for OpenCL,
+ * sycl::context::get_devices() for SYCL). Devices that are not GPUs are counted as well. The default is 0.
+ * An index that is out of range, or that refers to a device which is not a supported GPU, is rejected.
  * @ingroup ov_runtime_ocl_gpu_cpp_api
  */
 static constexpr Property<int> ocl_context_device_id{"OCL_CONTEXT_DEVICE_ID"};
