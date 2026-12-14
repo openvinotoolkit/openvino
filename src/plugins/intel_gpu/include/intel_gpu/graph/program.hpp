@@ -374,6 +374,7 @@ private:
 
     ptr _const_program;
     std::vector<std::pair<primitive_id, memory::ptr>> _const_program_inputs;
+    bool _is_const_program = false;
 
     primitives_info get_current_stage_info() const;
     /*
