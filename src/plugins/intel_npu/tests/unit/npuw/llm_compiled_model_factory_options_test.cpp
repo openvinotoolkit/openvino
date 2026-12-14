@@ -1545,10 +1545,10 @@ TEST_F(LLMCompiledModelSharedVocabularyTest, SharedVocabularyIsNotUsedWithoutSha
     }
 }
 
-// The LM head is still a weights-as-inputs closure, only the embedding is not shared.
+// A shared vocabulary that cannot be shifted in every stage keeps the LM head off weights-as-inputs too.
 TEST_F(LLMCompiledModelSharedVocabularyTest, SharedVocabularyIsNotUsedIfOneStageHasNoFunctions) {
     const auto shifts = compile_llm({{"++NPUW_LLM_GENERATE_CONFIG", ov::AnyMap{{"NPUW_FUNCALL_FOR_ALL", "NO"}}}});
-    EXPECT_EQ(shifts.lm_head, 2u);
+    EXPECT_EQ(shifts.lm_head, 0u);
     EXPECT_EQ(shifts.prefill, 0u);
     EXPECT_EQ(shifts.generate, 0u);
 }
@@ -1682,8 +1682,7 @@ public:
 // The vocabulary is shared only with a separate LM head model (NPUW_LLM_SHARED_HEAD) and only if it is a
 // closure in every stage: NPUW_FOLD, NPUW_FUNCALL_FOR_ALL and NPUW_HOST_GATHER in the prefill, generate and
 // LM head configs. Any of them turned off, for all stages or in one stage config, keeps the Sub128 shifts out
-// of the prefill and generate models, also with an explicit NPUW_LLM_VOCAB_ASYM_SHARED=YES. The LM head is
-// not part of this all-or-none rule: it is shifted (weights-as-inputs) whenever its own config allows it.
+// of the prefill, generate and LM head models, also with an explicit NPUW_LLM_VOCAB_ASYM_SHARED=YES.
 TEST_P(LLMCompiledModelVocabGateOptionsTest, ShiftsEmbeddingInAllStagesOrNone) {
     const auto opts = options(GetParam());
     const auto yes_no = [](bool value) {
@@ -1718,9 +1717,7 @@ TEST_P(LLMCompiledModelVocabGateOptionsTest, ShiftsEmbeddingInAllStagesOrNone) {
     ASSERT_EQ(shifts.lm_head_models, opts.shared_head ? 1u : 0u);
     ASSERT_GE(shifts.generate_models, 1u);
     const bool closure = opts.fold && opts.funcall_for_all && opts.host_gather;
-    const bool head_closure =
-        closure || opts.scope == VocabOptionScope::Prefill || opts.scope == VocabOptionScope::Generate;
-    EXPECT_EQ(shifts.lm_head, opts.shared_head && head_closure ? 2u : 0u);
+    EXPECT_EQ(shifts.lm_head, opts.shared_head && closure ? 2u : 0u);
     if (opts.shared_head && closure) {
         EXPECT_EQ(shifts.prefill, 2u);
         EXPECT_EQ(shifts.generate, 2u * shifts.generate_models);
