@@ -3221,6 +3221,26 @@ class TestConvertModelDynamo:
                 "__module.encoder.1.activation/aten::relu/Relu",
             }
 
+    @pytest.mark.precommit
+    @pytest.mark.parametrize("groups", [1, 2])
+    @pytest.mark.parametrize("bias", [True, False])
+    def test_conv_transpose_friendly_names(self, groups, bias):
+        from openvino import convert_model
+
+        class Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.upsample = torch.nn.ConvTranspose2d(4, 4, 2, 2, groups=groups, bias=bias)
+
+            def forward(self, x):
+                return self.upsample(x)
+
+        converted = convert_model(Model().eval(), example_input=(torch.rand(1, 4, 8, 8),), dynamo=True)
+        conv_type = "ConvolutionBackpropData" if groups == 1 else "GroupConvolutionBackpropData"
+        names = [node.get_friendly_name() for node in converted.get_ordered_ops()
+                 if node.get_type_name() == conv_type]
+        assert names == [f"upsample/conv_transpose2d/aten.conv_transpose2d.input/{conv_type}"]
+
     def test_basic(self):
         from openvino import convert_model, compile_model
 

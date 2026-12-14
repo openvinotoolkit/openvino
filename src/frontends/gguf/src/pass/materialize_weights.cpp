@@ -377,7 +377,10 @@ void gather_packed_rows(const std::shared_ptr<ov::Model>& model) {
     }
 }
 
-bool prepare_weights(const std::shared_ptr<ov::Model>& model, ov::pass::ModelPass& pass, bool preserve) {
+bool prepare_weights(const std::shared_ptr<ov::Model>& model,
+                     ov::pass::ModelPass& pass,
+                     bool preserve,
+                     const MaterializeGGUFWeights::Materializer& materializer = {}) {
     bool changed = false;
     for (const auto& node : model->get_ordered_ops())
         changed |= ov::op::util::process_subgraph(pass, node);
@@ -399,7 +402,16 @@ bool prepare_weights(const std::shared_ptr<ov::Model>& model, ov::pass::ModelPas
             roots.emplace_back(node, &*plan);
     }
     for (const auto& [node, plan] : roots) {
-        auto materialized = materialize_plan(*plan, preserve);
+        std::shared_ptr<ov::Node> materialized;
+        if (materializer) {
+            std::vector<MaterializeGGUFWeights::SourceRows> sources;
+            for (const auto& run : plan->runs)
+                sources.push_back({run.source(), run.first, run.count});
+            materialized = materializer(node, sources, plan->columns);
+        } else {
+            materialized = materialize_plan(*plan, preserve);
+        }
+        OPENVINO_ASSERT(materialized, "GGUF weight materializer returned no node");
         OPENVINO_ASSERT(materialized->get_output_shape(0) == node->get_output_shape(0) &&
                             materialized->get_output_element_type(0) == node->get_output_element_type(0),
                         "Folded GGUF weight has unexpected shape or type");
@@ -410,7 +422,11 @@ bool prepare_weights(const std::shared_ptr<ov::Model>& model, ov::pass::ModelPas
         if (const auto weight = ov::as_type_ptr<GGUFConstant>(node)) {
             const auto& source = weight->source();
             std::shared_ptr<ov::Node> materialized;
-            if (preserve && can_preserve(source)) {
+            if (materializer) {
+                const std::vector<MaterializeGGUFWeights::SourceRows> rows{
+                    {source, 0, source.shape.empty() ? 1 : source.shape.front()}};
+                materialized = materializer(weight, rows, {});
+            } else if (preserve && can_preserve(source)) {
                 auto bytes = std::make_shared<ov::op::v0::Constant>(source.data);
                 materialized = std::make_shared<ov::op::internal::GGUFFileWeight>(bytes,
                                                                                 source.shape,
@@ -419,6 +435,7 @@ bool prepare_weights(const std::shared_ptr<ov::Model>& model, ov::pass::ModelPas
             } else {
                 materialized = weight->materialize();
             }
+            OPENVINO_ASSERT(materialized, "GGUF weight materializer returned no node");
             OPENVINO_ASSERT(materialized->get_output_partial_shape(0) == weight->get_output_partial_shape(0) &&
                                 materialized->get_output_element_type(0) == weight->get_output_element_type(0),
                             "Materialized GGUF weight has unexpected shape or type: ",
@@ -438,7 +455,7 @@ bool PreserveGGUFFileWeights::run_on_model(const std::shared_ptr<ov::Model>& mod
 }
 
 bool MaterializeGGUFWeights::run_on_model(const std::shared_ptr<ov::Model>& model) {
-    return prepare_weights(model, *this, false);
+    return prepare_weights(model, *this, false, m_materializer);
 }
 
 }  // namespace ov::frontend::gguf::pass

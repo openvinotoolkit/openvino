@@ -2,10 +2,37 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <numeric>
+#include <sstream>
 #include <string>
 #include <vector>
 
+#include "openvino/core/op_extension.hpp"
+#include "openvino/op/add.hpp"
+#include "openvino/op/atan.hpp"
+#include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/divide.hpp"
+#include "openvino/op/equal.hpp"
+#include "openvino/op/greater.hpp"
+#include "openvino/op/greater_eq.hpp"
+#include "openvino/op/if.hpp"
+#include "openvino/op/loop.hpp"
+#include "openvino/op/lstm_cell.hpp"
+#include "openvino/op/multiply.hpp"
+#include "openvino/op/negative.hpp"
+#include "openvino/op/relu.hpp"
+#include "openvino/op/select.hpp"
+#include "openvino/op/sign.hpp"
+#include "openvino/op/softplus.hpp"
+#include "openvino/op/subtract.hpp"
+#include "openvino/pass/serialize.hpp"
 #include "openvino/runtime/core.hpp"
 #include "openvino/runtime/exec_model_info.hpp"
 #include "openvino/runtime/properties.hpp"
@@ -16,6 +43,611 @@ using namespace ::testing;
 namespace ov {
 namespace test {
 namespace intel_gpu {
+
+class CacheConcat : public ov::op::Op {
+public:
+    OPENVINO_OP("CacheConcat", "cache_test_extension");
+
+    CacheConcat() = default;
+    CacheConcat(const ov::OutputVector& inputs, int64_t axis) : Op(inputs), m_axis(axis) {
+        constructor_validate_and_infer_types();
+    }
+
+    bool visit_attributes(ov::AttributeVisitor& visitor) override {
+        visitor.on_attribute("axis", m_axis);
+        return true;
+    }
+
+    void validate_and_infer_types() override {
+        ov::op::v0::Concat concat(input_values(), m_axis);
+        set_output_type(0, concat.get_output_element_type(0), concat.get_output_partial_shape(0));
+    }
+
+    std::shared_ptr<ov::Node> clone_with_new_inputs(const ov::OutputVector& inputs) const override {
+        return std::make_shared<CacheConcat>(inputs, m_axis);
+    }
+
+private:
+    int64_t m_axis = 1;
+};
+
+class StaticInputWorkSize : public ov::op::Op {
+public:
+    OPENVINO_OP("StaticInputWorkSize", "cache_test_extension");
+
+    StaticInputWorkSize() = default;
+    explicit StaticInputWorkSize(const ov::Output<ov::Node>& input) : Op({input}) {
+        constructor_validate_and_infer_types();
+    }
+
+    void validate_and_infer_types() override {
+        set_output_type(0, get_input_element_type(0), ov::Shape{1, 1, 1, 4});
+    }
+
+    std::shared_ptr<ov::Node> clone_with_new_inputs(const ov::OutputVector& inputs) const override {
+        return std::make_shared<StaticInputWorkSize>(inputs.at(0));
+    }
+};
+
+class CacheBoundary : public ov::op::Op {
+public:
+    OPENVINO_OP("CacheBoundary", "cache_test_extension");
+
+    CacheBoundary() = default;
+    CacheBoundary(const ov::OutputVector& inputs, bool two_outputs) : Op(inputs), m_two_outputs(two_outputs) {
+        constructor_validate_and_infer_types();
+    }
+
+    bool visit_attributes(ov::AttributeVisitor& visitor) override {
+        visitor.on_attribute("two_outputs", m_two_outputs);
+        return true;
+    }
+
+    void validate_and_infer_types() override {
+        set_output_size(m_two_outputs ? 2 : 1);
+        for (size_t i = 0; i < get_output_size(); ++i) {
+            set_output_type(i, get_input_element_type(i), get_input_partial_shape(i));
+        }
+    }
+
+    std::shared_ptr<ov::Node> clone_with_new_inputs(const ov::OutputVector& inputs) const override {
+        return std::make_shared<CacheBoundary>(inputs, m_two_outputs);
+    }
+
+private:
+    bool m_two_outputs = false;
+};
+
+namespace {
+
+enum class CacheCase { Path, Precision, Axis, If, Loop, LoopInvariant, LoopTripProducer, Extension };
+
+class CustomCacheFiles : public ::testing::Test {
+protected:
+    void SetUp() override {
+        auto path = ov::test::utils::generateTestFilePrefix() + "_dynamic_custom_cache";
+        ASSERT_TRUE(std::filesystem::create_directory(path));
+        directory = std::move(path);
+    }
+
+    void TearDown() override {
+        if (!directory.empty()) {
+            std::error_code error;
+            std::filesystem::remove_all(directory, error);
+            EXPECT_FALSE(error);
+        }
+    }
+
+    std::filesystem::path directory;
+};
+
+class CustomCacheBoundary : public CustomCacheFiles {
+protected:
+    void write_custom_config(const char* layer,
+                             const char* source,
+                             size_t num_inputs,
+                             size_t num_outputs,
+                             const char* work_sizes = R"(global="B*F*Y*X,1,1" local="1,1,1")") {
+        std::ofstream kernel(directory / "custom.cl");
+        kernel << source;
+        ASSERT_TRUE(kernel.good());
+        std::ofstream xml(directory / "custom.xml");
+        xml << "<CustomLayer name=\"" << layer << R"(" type="SimpleGPU" version="1"><Kernel entry="custom"><Source filename="custom.cl"/></Kernel><Buffers>)";
+        for (size_t i = 0; i < num_inputs; ++i) {
+            xml << "<Tensor arg-index=\"" << i << "\" type=\"input\" port-index=\"" << i << "\" format=\"BFYX\"/>";
+        }
+        for (size_t i = 0; i < num_outputs; ++i) {
+            xml << "<Tensor arg-index=\"" << num_inputs + i << "\" type=\"output\" port-index=\"" << i << "\" format=\"BFYX\"/>";
+        }
+        xml << "</Buffers><WorkSizes " << work_sizes << "/></CustomLayer>";
+        ASSERT_TRUE(xml.good());
+    }
+
+    template <typename Check>
+    void check_round_trip(ov::Core& core, const std::shared_ptr<ov::Model>& model, Check check) {
+        const auto* device = ov::test::utils::DEVICE_GPU;
+        const ov::AnyMap config{ov::hint::inference_precision(ov::element::f32), {"CONFIG_FILE", (directory / "custom.xml").string()}};
+        auto cache_config = config;
+        cache_config.insert(ov::cache_dir((directory / "cache").string()));
+        auto cold = core.compile_model(model, device, cache_config);
+        ASSERT_FALSE(cold.get_property(ov::loaded_from_cache));
+        ASSERT_NO_FATAL_FAILURE(check(cold.create_infer_request()));
+        std::stringstream blob(std::ios::in | std::ios::out | std::ios::binary);
+        cold.export_model(blob);
+        blob.seekg(0);
+        auto imported = core.import_model(blob, device, config);
+        ASSERT_NO_FATAL_FAILURE(check(imported.create_infer_request()));
+        auto warm = core.compile_model(model, device, cache_config);
+        ASSERT_TRUE(warm.get_property(ov::loaded_from_cache));
+        ASSERT_NO_FATAL_FAILURE(check(warm.create_infer_request()));
+    }
+
+    static ov::Tensor make_input(const ov::Shape& shape, float start) {
+        ov::Tensor input(ov::element::f32, shape);
+        auto* values = input.data<float>();
+        std::iota(values, values + input.get_size(), start);
+        return input;
+    }
+
+    static void check_output(const ov::Tensor& output, const ov::Tensor& input, float offset = 0.f) {
+        ASSERT_EQ(output.get_shape(), input.get_shape());
+        ASSERT_EQ(output.get_element_type(), ov::element::f32);
+        for (size_t i = 0; i < output.get_size(); ++i) {
+            EXPECT_FLOAT_EQ(output.data<const float>()[i], input.data<const float>()[i] + offset) << "index " << i;
+        }
+    }
+};
+
+TEST_F(CustomCacheBoundary, smoke_KeepsSelectedStaticInputForDynamicOutput) {
+    ASSERT_NO_FATAL_FAILURE(write_custom_config("CacheBoundary",
+                                                R"(
+__kernel void custom(__global const float* values, __global const float* fixed, __global float* output) {
+    for (size_t i = get_global_id(0); i < OUTPUT0_DIMS[3]; i += get_global_size(0)) {
+        output[i] = values[i] + get_global_size(0);
+    }
+})",
+                                                2,
+                                                1,
+                                                R"(dim="input,1" global="X,1,1" local="1,1,1")"));
+    auto values = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 1, 1, -1});
+    auto fixed = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 4});
+    auto custom = std::make_shared<CacheBoundary>(ov::OutputVector{values, fixed}, false);
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{custom}, ov::ParameterVector{values, fixed});
+    ov::Core core;
+    core.add_extension(std::make_shared<ov::OpExtension<CacheBoundary>>());
+    check_round_trip(core, model, [](ov::InferRequest request) {
+        for (const size_t width : {8, 12}) {
+            const auto input = make_input({1, 1, 1, width}, 0.f);
+            request.set_input_tensor(0, input);
+            request.set_input_tensor(1, make_input({1, 4}, 0.f));
+            request.infer();
+            ASSERT_NO_FATAL_FAILURE(check_output(request.get_output_tensor(), input, 4.f));
+        }
+    });
+}
+
+TEST_F(CustomCacheBoundary, smoke_RestoresIndependentMixedShapeOutputs) {
+    ASSERT_NO_FATAL_FAILURE(write_custom_config("CacheBoundary",
+                                                R"(
+__kernel void custom(__global const float* values, __global const float* fixed,
+                     __global float* dynamic_output, __global float* fixed_output) {
+    const size_t i = get_global_id(0);
+    dynamic_output[i] = values[i];
+    if (i < 4) {
+        fixed_output[i] = fixed[i];
+    }
+})",
+                                                2,
+                                                2));
+    ov::ParameterVector parameters;
+    ov::OutputVector outputs;
+    for (size_t i = 0; i < 2; ++i) {
+        auto values = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{-1, 4});
+        auto fixed = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{4});
+        auto custom = std::make_shared<CacheBoundary>(ov::OutputVector{values, fixed}, true);
+        parameters.insert(parameters.end(), {values, fixed});
+        outputs.insert(outputs.end(), {custom->output(0), custom->output(1)});
+    }
+    auto model = std::make_shared<ov::Model>(outputs, parameters);
+    ov::Core core;
+    core.add_extension(std::make_shared<ov::OpExtension<CacheBoundary>>());
+    check_round_trip(core, model, [](ov::InferRequest request) {
+        for (const size_t batch : {1, 3, 2}) {
+            const ov::TensorVector inputs{make_input({batch, 4}, 0.f), make_input({4}, 20.f), make_input({4 - batch, 4}, 40.f), make_input({4}, 60.f)};
+            for (size_t i = 0; i < inputs.size(); ++i) {
+                request.set_input_tensor(i, inputs[i]);
+            }
+            request.infer();
+            for (size_t i = 0; i < inputs.size(); ++i) {
+                ASSERT_NO_FATAL_FAILURE(check_output(request.get_output_tensor(i), inputs[i]));
+            }
+        }
+    });
+}
+
+TEST_F(CustomCacheBoundary, smoke_RestoresPrivateAtan2) {
+    ASSERT_NO_FATAL_FAILURE(write_custom_config("Atan2",
+                                                R"(
+__kernel void custom(__global const float* y, __global const float* x, __global float* output) {
+    const size_t i = get_global_id(0);
+    output[i] = atan2(y[i], x[i]) + 1.0f;
+})",
+                                                2,
+                                                1));
+    using namespace ov::op;
+    auto y = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{-1, 4});
+    auto x = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{-1, 4});
+    const auto pi_value = std::acos(-1.f);
+    auto zero = v0::Constant::create(ov::element::f32, {}, {0.f});
+    auto pi = v0::Constant::create(ov::element::f32, {}, {pi_value});
+    auto half_pi = v0::Constant::create(ov::element::f32, {}, {pi_value / 2.f});
+    auto angle = std::make_shared<v0::Atan>(std::make_shared<v1::Divide>(y, x));
+    auto negative = std::make_shared<v1::Select>(std::make_shared<v1::GreaterEqual>(y, zero),
+                                                 std::make_shared<v1::Add>(angle, pi),
+                                                 std::make_shared<v1::Subtract>(angle, pi));
+    auto nonzero = std::make_shared<v1::Select>(std::make_shared<v1::Greater>(x, zero), angle, negative);
+    auto result =
+        std::make_shared<v1::Select>(std::make_shared<v1::Equal>(x, zero), std::make_shared<v1::Multiply>(std::make_shared<v0::Sign>(y), half_pi), nonzero);
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{result}, ov::ParameterVector{y, x});
+    ov::Core core;
+    ASSERT_NO_FATAL_FAILURE(check_round_trip(core, model, [](ov::InferRequest request) {
+        auto y = make_input({3, 4}, -5.f);
+        auto x = make_input({3, 4}, -5.5f);
+        request.set_input_tensor(0, y);
+        request.set_input_tensor(1, x);
+        request.infer();
+        const auto output = request.get_output_tensor();
+        ASSERT_EQ(output.get_shape(), y.get_shape());
+        // The offset distinguishes the custom kernel from ordinary Atan2 execution.
+        for (size_t i = 0; i < output.get_size(); ++i) {
+            EXPECT_NEAR(output.data<const float>()[i], std::atan2(y.data<float>()[i], x.data<float>()[i]) + 1.f, 1e-6f);
+        }
+    }));
+
+    std::ostringstream ir;
+    std::ostringstream weights;
+    ov::pass::Serialize(ir, weights).run_on_model(model);
+    auto xml = ir.str();
+    auto weights_data = weights.str();
+    const ov::Tensor weights_tensor(ov::element::u8, {weights_data.size()}, weights_data.data());
+    ASSERT_NO_THROW(core.read_model(xml, weights_tensor));
+    const std::string public_op = "type=\"Add\" version=\"opset1\"";
+    const auto offset = xml.find(public_op);
+    ASSERT_NE(offset, std::string::npos);
+    xml.replace(offset, public_op.size(), "type=\"Atan2\" version=\"ie_internal_opset\"");
+    EXPECT_THROW(core.read_model(xml, weights_tensor), ov::Exception);
+}
+
+TEST_F(CustomCacheBoundary, smoke_RestoresPrivateSwoosh) {
+    ASSERT_NO_FATAL_FAILURE(write_custom_config("Swoosh",
+                                                R"(
+__kernel void custom(__global const float* input, __global float* output) {
+    const size_t i = get_global_id(0);
+    output[i] = input[i] + 1.0f;
+})",
+                                                1,
+                                                1));
+    using namespace ov::op;
+    auto input = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{-1, 4});
+    auto shift = v0::Constant::create(ov::element::f32, {}, {-4.f});
+    auto limit = v0::Constant::create(ov::element::f32, {}, {std::numeric_limits<float>::infinity()});
+    auto slope = v0::Constant::create(ov::element::f32, {}, {0.08f});
+    auto bias = v0::Constant::create(ov::element::f32, {}, {-0.035f});
+    auto shifted = std::make_shared<v1::Add>(input, shift);
+    auto softplus = std::make_shared<v4::SoftPlus>(shifted);
+    auto selected = std::make_shared<v1::Select>(std::make_shared<v1::Equal>(softplus, limit), shifted, softplus);
+    auto scaled = std::make_shared<v1::Multiply>(input, slope);
+    auto result = std::make_shared<v1::Add>(std::make_shared<v1::Subtract>(selected, scaled), bias);
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{result}, ov::ParameterVector{input});
+    ov::Core core;
+    check_round_trip(core, model, [](ov::InferRequest request) {
+        for (const size_t batch : {1, 3}) {
+            const auto input = make_input({batch, 4}, 0.f);
+            request.set_input_tensor(input);
+            request.infer();
+            ASSERT_NO_FATAL_FAILURE(check_output(request.get_output_tensor(), input, 1.f));
+        }
+    });
+}
+
+TEST_F(CustomCacheBoundary, smoke_RestoresLstmPeepholeInput) {
+    ASSERT_NO_FATAL_FAILURE(write_custom_config("LSTMCell",
+                                                R"(
+__kernel void custom(__global const float* x, __global const float* h, __global const float* c,
+                     __global const float* w, __global const float* r, __global const float* b,
+                     __global const float* p, __global float* output_h, __global float* output_c) {
+    const size_t i = get_global_id(0);
+    output_h[i] = x[i] + p[0];
+    output_c[i] = c[i] + p[1];
+})",
+                                                7,
+                                                2));
+    const std::vector<ov::PartialShape> shapes{{-1, 2}, {-1, 2}, {-1, 2}, {8, 2}, {8, 2}, {8}, {6}};
+    ov::ParameterVector inputs;
+    for (const auto& shape : shapes) {
+        inputs.push_back(std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape));
+    }
+    auto lstm = std::make_shared<ov::op::v0::LSTMCell>(inputs[0], inputs[1], inputs[2], inputs[3], inputs[4], inputs[5], inputs[6], 2);
+    auto model = std::make_shared<ov::Model>(lstm->outputs(), inputs);
+    ov::Core core;
+    check_round_trip(core, model, [&](ov::InferRequest request) {
+        for (const size_t batch : {1, 3}) {
+            for (size_t i = 0; i < shapes.size(); ++i) {
+                const auto shape = shapes[i].is_dynamic() ? ov::Shape{batch, 2} : shapes[i].to_shape();
+                request.set_input_tensor(i, make_input(shape, 5.f));
+            }
+            request.infer();
+            ASSERT_NO_FATAL_FAILURE(check_output(request.get_output_tensor(0), request.get_input_tensor(0), 5.f));
+            ASSERT_NO_FATAL_FAILURE(check_output(request.get_output_tensor(1), request.get_input_tensor(2), 6.f));
+        }
+    });
+}
+
+TEST_F(CustomCacheFiles, smoke_StaticInputWorkSizesKeepLogicalAxis) {
+    {
+        std::ofstream kernel(directory / "custom.cl");
+        kernel << R"(
+__kernel void copy_input(__global const float* input, __global float* output) {
+    const size_t index = get_global_id(0);
+    output[index] = input[index];
+})";
+        ASSERT_TRUE(kernel.good());
+        std::ofstream xml(directory / "custom.xml");
+        xml << R"(
+<CustomLayer name="StaticInputWorkSize" type="SimpleGPU" version="1">
+    <Kernel entry="copy_input"><Source filename="custom.cl"/></Kernel>
+    <Buffers>
+        <Tensor arg-index="0" type="input" port-index="0" format="BFYX"/>
+        <Tensor arg-index="1" type="output" port-index="0" format="BFYX"/>
+    </Buffers>
+    <WorkSizes dim="input" global="X,1,1" local="X,1,1"/>
+</CustomLayer>)";
+        ASSERT_TRUE(xml.good());
+    }
+
+    const ov::Shape input_shape{1, 4};
+    const auto parameter = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, input_shape);
+    const auto custom = std::make_shared<StaticInputWorkSize>(parameter);
+    const auto model = std::make_shared<ov::Model>(ov::OutputVector{custom}, ov::ParameterVector{parameter});
+    ov::Core core;
+    auto compiled = core.compile_model(model,
+                                       ov::test::utils::DEVICE_GPU,
+                                       {{"CONFIG_FILE", (directory / "custom.xml").string()}});
+    auto request = compiled.create_infer_request();
+    ov::Tensor input(ov::element::f32, input_shape);
+    const std::vector<float> expected{1.f, 2.f, 3.f, 4.f};
+    std::copy(expected.begin(), expected.end(), input.data<float>());
+    request.set_input_tensor(input);
+    request.infer();
+
+    const auto output = request.get_output_tensor();
+    ASSERT_EQ(output.get_shape(), (ov::Shape{1, 1, 1, 4}));
+    const auto* data = output.data<const float>();
+    EXPECT_EQ(std::vector<float>(data, data + output.get_size()), expected);
+}
+
+class DynamicCustomCache : public CustomCacheFiles, public ::testing::WithParamInterface<CacheCase> {
+protected:
+    void write_kernel_config(const char* layer, bool concat, bool half) {
+        std::ofstream kernel(directory / "custom.cl");
+        if (concat) {
+            kernel << R"(
+__kernel void custom(__global const float* x, __global const float* y, __global float* z) {
+    const size_t index = get_global_id(0);
+    const size_t width = get_global_size(0) / 2;
+    z[index] = index < width ? x[index] : y[index - width];
+})";
+        } else {
+            if (half) {
+                kernel << "#pragma OPENCL EXTENSION cl_khr_fp16 : enable\n";
+            }
+            const char* type = half ? "half" : "float";
+            kernel << "__kernel void custom(__global const " << type << "* x, __global " << type
+                   << "* y) { size_t i = get_global_id(0); y[i] = fmax(x[i], (" << type << ")0); }\n";
+        }
+        ASSERT_TRUE(kernel.good());
+        std::ofstream xml(directory / "custom.xml");
+        xml << "<CustomLayer name=\"" << layer
+            << R"(" type="SimpleGPU" version="1">
+    <Kernel entry="custom"><Source filename="custom.cl"/></Kernel>
+    <Buffers><Tensor arg-index="0" type="input" port-index="0" format="BFYX"/>)";
+        if (concat) {
+            xml << R"(<Tensor arg-index="1" type="input" port-index="1" format="BFYX"/>
+             <Tensor arg-index="2" type="output" port-index="0" format="BFYX"/>)";
+        } else {
+            xml << R"(<Tensor arg-index="1" type="output" port-index="0" format="BFYX"/>)";
+        }
+        xml << R"(</Buffers>
+    <WorkSizes global="B*F*Y*X,1,1" local="1,1,1"/>
+</CustomLayer>)";
+        ASSERT_TRUE(xml.good());
+    }
+};
+
+TEST_P(DynamicCustomCache, RestoresCachedAndExportedPrograms) {
+    const auto mode = GetParam();
+    const bool concat = mode == CacheCase::Axis || mode == CacheCase::Extension;
+    const bool half = mode == CacheCase::Precision;
+    const bool loop = mode == CacheCase::Loop || mode == CacheCase::LoopInvariant || mode == CacheCase::LoopTripProducer;
+    const auto* device = ov::test::utils::DEVICE_GPU;
+    ov::Core core;
+    if (half) {
+        const auto capabilities = core.get_property(device, ov::device::capabilities);
+        if (std::find(capabilities.begin(), capabilities.end(), "FP16") == capabilities.end()) {
+            GTEST_SKIP() << "The precision cache case requires FP16 support";
+        }
+    }
+    const char* layer = mode == CacheCase::Extension ? "CacheConcat" : (concat ? "Concat" : "Relu");
+    ASSERT_NO_FATAL_FAILURE(write_kernel_config(layer, concat, half));
+
+    const ov::PartialShape shape{-1, concat ? -1 : 4};
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
+    ov::ParameterVector parameters{input};
+    ov::Output<ov::Node> result;
+    const auto one = ov::op::v0::Constant::create(ov::element::f32, {}, {1.0f});
+    const auto relu = [](const ov::Output<ov::Node>& value) {
+        auto node = std::make_shared<ov::op::v0::Relu>(value);
+        node->set_friendly_name("custom_op");
+        return node;
+    };
+    const auto concat_op = [&](int64_t axis) -> std::shared_ptr<ov::Node> {
+        ov::OutputVector values{parameters[0], parameters[1]};
+        std::shared_ptr<ov::Node> node;
+        if (mode == CacheCase::Extension) {
+            node = std::make_shared<CacheConcat>(values, axis);
+        } else {
+            node = std::make_shared<ov::op::v0::Concat>(values, axis);
+        }
+        node->set_friendly_name("custom_op");
+        return node;
+    };
+
+    if (concat) {
+        parameters.push_back(std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape));
+        result = concat_op(0);
+    } else if (mode == CacheCase::If) {
+        auto condition = std::make_shared<ov::op::v0::Parameter>(ov::element::boolean, ov::Shape{});
+        parameters.push_back(condition);
+        auto then_input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
+        auto else_input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
+        auto then_body = std::make_shared<ov::Model>(ov::OutputVector{relu(then_input)}, ov::ParameterVector{then_input});
+        auto else_body = std::make_shared<ov::Model>(ov::OutputVector{std::make_shared<ov::op::v0::Negative>(else_input)},
+                                                    ov::ParameterVector{else_input});
+        auto branch = std::make_shared<ov::op::v8::If>(condition);
+        branch->set_then_body(then_body);
+        branch->set_else_body(else_body);
+        branch->set_input(input, then_input, else_input);
+        result = branch->set_output(then_body->get_results().at(0), else_body->get_results().at(0));
+        branch->validate_and_infer_types();
+    } else if (loop) {
+        auto trip = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::Shape{});
+        parameters.push_back(trip);
+        auto body_input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
+        ov::Output<ov::Node> activation = relu(body_input);
+        ov::Output<ov::Node> trip_count = trip;
+        if (mode == CacheCase::LoopTripProducer) {
+            activation = std::make_shared<ov::op::v1::Add>(activation, one);
+            auto increment = ov::op::v0::Constant::create(ov::element::i64, {}, {int64_t{1}});
+            trip_count = std::make_shared<ov::op::v1::Add>(trip_count, increment);
+        }
+        auto condition = ov::op::v0::Constant::create(ov::element::boolean, {}, {true});
+        auto body = std::make_shared<ov::Model>(ov::OutputVector{condition, activation}, ov::ParameterVector{body_input});
+        auto operation = std::make_shared<ov::op::v5::Loop>(trip_count, condition);
+        operation->set_function(body);
+        if (mode == CacheCase::LoopInvariant) {
+            operation->set_invariant_input(body_input, input);
+        } else {
+            operation->set_merged_input(body_input, input, activation);
+        }
+        operation->set_special_body_ports({-1, 0});
+        result = operation->get_iter_value(activation, -1);
+        operation->validate_and_infer_types();
+    } else if (half) {
+        auto shifted = std::make_shared<ov::op::v1::Add>(input, one);
+        auto two = ov::op::v0::Constant::create(ov::element::f32, {}, {2.0f});
+        result = std::make_shared<ov::op::v1::Multiply>(relu(shifted), two);
+    } else {
+        result = relu(input);
+    }
+
+    const auto model = std::make_shared<ov::Model>(ov::OutputVector{result}, parameters, "CustomLayerCacheRestoration");
+    const auto xml = directory / "model.xml";
+    ov::pass::Serialize(xml, directory / "model.bin").run_on_model(model);
+    ov::AnyMap config{ov::cache_dir((directory / "cache").string()),
+                      ov::hint::inference_precision(half ? ov::element::f16 : ov::element::f32),
+                      ov::num_streams(1),
+                      {"CONFIG_FILE", (directory / "custom.xml").string()}};
+    const auto compile = [&](ov::Core& compiler) {
+        if (mode == CacheCase::Extension) {
+            compiler.add_extension(std::make_shared<ov::OpExtension<CacheConcat>>());
+        }
+        return mode == CacheCase::Path ? compiler.compile_model(xml, device, config)
+                                       : compiler.compile_model(model, device, config);
+    };
+
+    std::stringstream blob(std::ios::in | std::ios::out | std::ios::binary);
+    {
+        ov::Core cold_core;
+        auto cold = compile(cold_core);
+        ASSERT_FALSE(cold.get_property(ov::loaded_from_cache));
+        cold.export_model(blob);
+    }
+    const auto warm = compile(core);
+    ASSERT_TRUE(warm.get_property(ov::loaded_from_cache));
+    config.erase(ov::cache_dir.name());
+    if (concat) {
+        const auto conflicting_model = std::make_shared<ov::Model>(ov::OutputVector{concat_op(1)}, parameters);
+        config.insert(ov::hint::model(conflicting_model));
+    }
+    blob.seekg(0);
+    const auto imported = core.import_model(blob, device, config);
+
+    for (auto compiled : {warm, imported}) {
+        auto request = compiled.create_infer_request();
+        for (const size_t batch : {1, 3, 2}) {
+            const size_t width = concat ? 3 : 4;
+            ov::Tensor values(ov::element::f32, {batch, width});
+            for (size_t i = 0; i < values.get_size(); ++i) {
+                values.data<float>()[i] = static_cast<float>(i) - 4.0f;
+            }
+            request.set_input_tensor(0, values);
+            if (concat) {
+                ov::Tensor second(ov::element::f32, {batch, width});
+                for (size_t i = 0; i < values.get_size(); ++i) {
+                    second.data<float>()[i] = values.data<const float>()[i] + 20.0f;
+                }
+                request.set_input_tensor(1, second);
+            } else if (loop) {
+                ov::Tensor trip(ov::element::i64, {});
+                *trip.data<int64_t>() = 3;
+                request.set_input_tensor(1, trip);
+            }
+            const auto check = [&](bool then_branch) {
+                if (mode == CacheCase::If) {
+                    ov::Tensor condition(ov::element::boolean, {});
+                    *condition.data<bool>() = then_branch;
+                    request.set_input_tensor(1, condition);
+                }
+                request.infer();
+                const auto output = request.get_output_tensor();
+                ASSERT_EQ(output.get_shape(), (ov::Shape{concat ? batch * 2 : batch, width}));
+                ASSERT_EQ(output.get_element_type(), ov::element::f32);
+                for (size_t i = 0; i < output.get_size(); ++i) {
+                    const float value = values.data<const float>()[i % values.get_size()];
+                    float expected = std::max(value, 0.0f);
+                    if (concat) {
+                        expected = value + (i < values.get_size() ? 0.0f : 20.0f);
+                    } else if (!then_branch) {
+                        expected = -value;
+                    } else if (half) {
+                        expected = std::max(value + 1.0f, 0.0f) * 2.0f;
+                    } else if (mode == CacheCase::LoopTripProducer) {
+                        expected += 4.0f;
+                    }
+                    EXPECT_EQ(std::memcmp(output.data<const float>() + i, &expected, sizeof(float)), 0)
+                        << "batch=" << batch << ", i=" << i;
+                }
+            };
+            ASSERT_NO_FATAL_FAILURE(check(true));
+            if (mode == CacheCase::If) {
+                ASSERT_NO_FATAL_FAILURE(check(false));
+            }
+        }
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke_GPU,
+                         DynamicCustomCache,
+                         ::testing::Values(CacheCase::Path,
+                                           CacheCase::Precision,
+                                           CacheCase::Axis,
+                                           CacheCase::If,
+                                           CacheCase::Loop,
+                                           CacheCase::LoopInvariant,
+                                           CacheCase::LoopTripProducer,
+                                           CacheCase::Extension));
+
+}  // namespace
 
 class CustomAddOp : public ov::op::Op {
 private:

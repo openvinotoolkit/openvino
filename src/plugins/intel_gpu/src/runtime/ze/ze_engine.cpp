@@ -152,7 +152,8 @@ memory::ptr ze_engine::reinterpret_handle(const layout& new_layout, shared_mem_p
     }
     if (params.mem_type == shared_mem_type::shared_mem_image) {
         auto* ocl_image = static_cast<cl_mem>(params.mem);
-        auto imported_image = ze_import_image(ocl_image);
+        auto device = get_device();
+        auto imported_image = ze_import_image(ocl_image, device.handle());
         return std::make_shared<ze::gpu_image2d>(this, new_layout, imported_image, nullptr);
     }
     if (params.mem_type == shared_mem_type::shared_mem_vasurface) {
@@ -214,52 +215,46 @@ memory_ptr ze_engine::create_hostbuffer_impl(void* cpu_address,
                     "[GPU] shared buffer pointer must be ",
                     minimal_alignment,
                     "-byte aligned");
-    OPENVINO_ASSERT((data_size % minimal_alignment) == 0,
+        OPENVINO_ASSERT((data_size % minimal_alignment) == 0,
                     "[GPU] shared buffer size must be a multiple of ",
                     minimal_alignment,
                     " bytes");
-    const auto page_size = static_cast<size_t>(ov::util::get_system_page_size());
-    OPENVINO_ASSERT(page_size > 0, "[GPU] system page size must be > 0 for host pointer import");
-    OPENVINO_ASSERT((reinterpret_cast<std::uintptr_t>(cpu_address) % page_size) == 0,
-                    "[GPU] shared buffer pointer must be ",
-                    page_size,
-                    "-byte page aligned");
-    OPENVINO_ASSERT((data_size % page_size) == 0,
-                    "[GPU] shared buffer size must be a multiple of ",
-                    page_size,
-                    " bytes");
-
     auto ctx = get_context();
+    const auto& device_info = get_device_info();
 
-    // Prefer mapping the host pointer directly via the native ZE_extension_external_memmap_sysmem
-    // extension: it avoids the OpenCL interop round-trip (ze_export_ocl_context + clCreateBuffer +
-    // ze_import_usm) entirely. The extension requires the pointer and size to be page-aligned.
-    if (get_device_info().supports_external_memmap_sysmem) {
-        ze_external_memmap_sysmem_ext_desc_t sysmem_desc = {};
-        sysmem_desc.stype = ZE_STRUCTURE_TYPE_EXTERNAL_MEMMAP_SYSMEM_EXT_DESC;
-        sysmem_desc.pSystemMemory = cpu_address;
-        sysmem_desc.size = data_size;
+    // The native system-memory mapping requires page-aligned input. Keep the OpenCL fallback for
+    // host pointers that satisfy the cacheline requirements but not the native mapping requirements.
+    if (device_info.supports_external_memmap_sysmem) {
+        const auto page_size = static_cast<size_t>(ov::util::get_system_page_size());
+        const auto address = reinterpret_cast<std::uintptr_t>(cpu_address);
+        const bool page_aligned = page_size > 0 && address % page_size == 0 && data_size % page_size == 0;
+        if (page_aligned) {
+            ze_external_memmap_sysmem_ext_desc_t sysmem_desc = {};
+            sysmem_desc.stype = ZE_STRUCTURE_TYPE_EXTERNAL_MEMMAP_SYSMEM_EXT_DESC;
+            sysmem_desc.pSystemMemory = cpu_address;
+            sysmem_desc.size = data_size;
 
-        ze_host_mem_alloc_desc_t host_desc = {};
-        host_desc.stype = ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC;
-        host_desc.pNext = &sysmem_desc;
-        host_desc.flags = (access_flags & CL_MEM_READ_ONLY) ? ZE_HOST_MEM_ALLOC_FLAG_MEM_READ_ONLY : 0;
+            ze_host_mem_alloc_desc_t host_desc = {};
+            host_desc.stype = ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC;
+            host_desc.pNext = &sysmem_desc;
+            host_desc.flags = (access_flags & CL_MEM_READ_ONLY) ? ZE_HOST_MEM_ALLOC_FLAG_MEM_READ_ONLY : 0;
 
-        ov_ze_usm_handle usm_handle{ctx.handle(), nullptr};
-        OV_ZE_EXPECT(ze::zeMemAllocHost(usm_handle.context, &host_desc, data_size, 0, &usm_handle.ptr));
-        ze_usm_resource usm_resource(usm_handle);
-        OPENVINO_ASSERT(usm_handle.ptr == cpu_address,
-                        "[GPU] zeMemAllocHost with external system memory mapping returned a different pointer than requested");
-        auto mem_tracker = std::make_shared<MemoryTracker>(nullptr, usm_handle.ptr, data_size, allocation);
-        auto memory = std::make_shared<ze::gpu_usm>(
-            this, output_layout, std::move(usm_resource), allocation, mem_tracker);
-        return memory;
+            ov_ze_usm_handle usm_handle{ctx.handle(), nullptr};
+            OV_ZE_EXPECT(ze::zeMemAllocHost(usm_handle.context, &host_desc, data_size, 0, &usm_handle.ptr));
+            ze_usm_resource usm_resource(usm_handle);
+            OPENVINO_ASSERT(usm_handle.ptr == cpu_address,
+                            "[GPU] zeMemAllocHost with external system memory mapping returned a different pointer than requested");
+            auto mem_tracker = std::make_shared<MemoryTracker>(nullptr, usm_handle.ptr, data_size, allocation);
+            auto memory = std::make_shared<ze::gpu_usm>(
+                this, output_layout, std::move(usm_resource), allocation, mem_tracker);
+            return memory;
+        }
     }
 
-    OPENVINO_ASSERT(get_device_info().supports_leo,
-                    "[GPU] Cannot import a host pointer: the device supports neither the native "
-                    "ZE_extension_external_memory_mapping extension nor Level Zero - OpenCL interoperability (LEO), "
-                    "which the OpenCL fallback path requires");
+    OPENVINO_ASSERT(device_info.supports_leo,
+                    "[GPU] Cannot import this host pointer: the native ZE system-memory mapping requires a page-aligned "
+                    "pointer and size, and the OpenCL fallback requires Level Zero - OpenCL interoperability (LEO)");
+
 
     ze_export_ocl_context(ctx, get_device());
     cl_int err = CL_SUCCESS;

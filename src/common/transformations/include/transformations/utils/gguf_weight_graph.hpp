@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -43,7 +44,10 @@ struct GgufBlockLayout {
 OPENVINO_API GgufBlockLayout gguf_block_layout(uint32_t type);
 OPENVINO_API size_t gguf_packed_byte_size(GgufTensorType type, const Shape& shape);
 OPENVINO_API std::optional<QuantLayout> quant_layout(uint32_t type, const std::string& name);
-OPENVINO_API WeightTensors allocate_gguf_weight(const GgufWeightView& source, const Shape& shape);
+using WeightTensorAllocator = std::function<Tensor(const element::Type&, const Shape&)>;
+OPENVINO_API WeightTensors allocate_gguf_weight(const GgufWeightView& source,
+                                              const Shape& shape,
+                                              const WeightTensorAllocator& allocator = {});
 OPENVINO_API void unpack_gguf_weight_into(const GgufWeightView& source, WeightTensors& destination);
 OPENVINO_API bool gguf_is_q2_0_family(GgufTensorType type);
 

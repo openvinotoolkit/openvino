@@ -266,6 +266,7 @@ set(OP_CONVERSIONS_HEADERS
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/gelu7_downgrade.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/group_normalization_decomposition.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/group_query_attention_decomposition.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/multi_head_latent_attention_decomposition.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/gru_cell_decomposition.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/hard_sigmoid_decomposition.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/hsigmoid_decomposition.hpp

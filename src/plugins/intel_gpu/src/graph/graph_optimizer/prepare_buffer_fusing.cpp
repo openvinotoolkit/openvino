@@ -26,6 +26,9 @@
 #include "lstm_seq_inst.h"
 #include "border_inst.h"
 #include "lora_inst.h"
+#ifdef ENABLE_MLIR_FOR_GPU
+#include "mlir_primitive_inst.h"
+#endif
 #include "mvn_inst.h"
 #include "paged_qsa_indexer_inst.h"
 #include "qsa_indexer_inst.h"
@@ -87,6 +90,10 @@ bool concat_in_place_optimization::match(const program_node& concat_node,
                                          std::vector<kernel_impl_params>& pred_params,
                                          bool is_runtime) {
     if (concat_node.is_output() || !concat_params.fused_desc.empty() || concat_node.is_in_shape_of_subgraph()) {
+        return false;
+    }
+    // do not optimize concat, that must be calculated in propagate_constants
+    if (concat_node.is_constant()) {
         return false;
     }
     bool do_runtime_buffer_fusing = true;
@@ -423,11 +430,23 @@ static bool is_optimizable_padding_for_crop(const crop_node& node,
         (input_layout.spatial(0) - offsets.spatial[0] - output_layout.get_tensor().spatial[0]) != 0 ||
         (input_layout.spatial(1) - offsets.spatial[1] - output_layout.get_tensor().spatial[1]) != 0));
 
-    if (is_input_lower_pad || is_input_upper_pad) {
-        for (const auto* user : node.get_users()) {
-            if (user->is_type<gemm>() && user->get_dependency_index(node) < 2) {
-                return false;
-            }
+    // gemm_inst::transform_input_layouts() prepends 1s to a gemm input of rank < 4 ([b, f] -> [1, 1, b, f],
+    // [b, f, y] -> [1, b, f, y]). Padding on the batch axis of such an input then lands on the feature or y axis
+    // of the gemm, which the opt kernel does not support either.
+    bool is_batch_pad =
+        offsets.batch[0] != 0 || (output_layout.is_static() && (input_layout.batch() - offsets.batch[0] - output_layout.get_tensor().batch[0]) != 0);
+
+    for (const auto* user : node.get_users()) {
+        if (!user->is_type<gemm>() || user->get_dependency_index(node) >= 2) {
+            continue;
+        }
+        if (is_input_lower_pad || is_input_upper_pad) {
+            return false;
+        }
+        const auto& gemm_desc = user->as<gemm>().get_primitive();
+        size_t gemm_input_rank = user->get_dependency_index(node) == 0 ? gemm_desc->input_rank : gemm_desc->weight_rank;
+        if (is_batch_pad && gemm_input_rank < 4) {
+            return false;
         }
     }
 
@@ -617,6 +636,12 @@ bool crop_in_place_optimization::match(const program_node& node,
         if (user->is_type<qsa_indexer>() || user->is_type<paged_qsa_indexer>() || user->is_type<sparse_pa>() || user->is_type<sparse_sdpa>()) {
             return false;
         }
+#ifdef ENABLE_MLIR_FOR_GPU
+        // MLIR kernels require dense inputs
+        if (user->is_type<mlir_primitive>()) {
+            return false;
+        }
+#endif
         // MVN canonicalizes the input shape and reads with contiguous pitches; a strided
         // sub-view from in-place crop would be read incorrectly.
         if (user->is_type<mvn>()) {
@@ -1144,27 +1169,6 @@ void prepare_buffer_fusing::run(program& p) {
                 }
                 if (user_info.first) {
                     node.get_users().front()->set_output_layout(user_info.second);
-                }
-
-                // In case that the rank of weight node of gemm is less than 4 and,
-                // it transforms to extend to 4 dims by adding 1 to begin().
-                // Therefore, the padding of crop_layout should be shifted properly.
-                const size_t TDIM = 4;
-                auto* user = node.get_users().front();
-                bool allow_new_shape_infer = node.get_program().is_new_shape_infer();
-                if (!allow_new_shape_infer && user->is_type<gemm>() && user->get_dependency(1).id() == node.id()) {
-                    auto input_rank = user->get_kernel_impl_params()->typed_desc<gemm>()->weight_rank;
-                    if (input_rank < TDIM) {
-                        std::vector<ov::Dimension::value_type> l_pad = {0, 0, 0, 0};
-                        std::vector<ov::Dimension::value_type> u_pad = {0, 0, 0, 0};
-
-                        //shift right
-                        size_t shift_right = TDIM - input_rank;
-                        std::copy_n(crop_layout.data_padding._lower_size.begin(), l_pad.size() - shift_right, l_pad.begin() + shift_right);
-                        std::copy_n(crop_layout.data_padding._upper_size.begin(), u_pad.size() - shift_right, u_pad.begin() + shift_right);
-
-                        crop_layout.data_padding = padding(l_pad, u_pad);
-                    }
                 }
             }
             node.set_output_layout(crop_layout);

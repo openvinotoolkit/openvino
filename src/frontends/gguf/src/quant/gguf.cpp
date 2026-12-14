@@ -260,8 +260,12 @@ GgufWeight::GgufWeight(const ov::Tensor& tensor) : data(tensor), shape(tensor.ge
     OPENVINO_THROW("Unsupported generated GGUF weight element type ", tensor.get_element_type());
 }
 
-WeightTensors allocate_gguf_weight(const GgufWeight& source, const ov::Shape& shape) {
-    return allocate_gguf_weight({source.data, source.shape, source.qtype, source.source_name}, shape);
+WeightTensors allocate_gguf_weight(const GgufWeight& source,
+                                   const ov::Shape& shape,
+                                   const WeightTensorAllocator& allocator) {
+    return allocate_gguf_weight(GgufWeightView{source.data, source.shape, source.qtype, source.source_name},
+                                shape,
+                                allocator);
 }
 
 void unpack_gguf_weight_into(const GgufWeight& source, WeightTensors& destination) {

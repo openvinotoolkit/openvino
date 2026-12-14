@@ -15,7 +15,7 @@
 
 #include "openvino/runtime/tensor.hpp"
 #include "openvino/util/mmap_object.hpp"
-#include "transformations/utils/gguf_quants.hpp"
+#include "transformations/utils/gguf_weight_graph.hpp"
 
 namespace ov::frontend::gguf {
 
@@ -61,9 +61,9 @@ using GGUFLoad = std::tuple<std::unordered_map<std::string, GGUFMetaData>,
                             GgufWeightTable,
                             std::vector<std::shared_ptr<ov::MappedMemory>>>;
 
-struct WeightTensors;
-
-WeightTensors allocate_gguf_weight(const GgufWeight& source, const ov::Shape& shape);
+WeightTensors allocate_gguf_weight(const GgufWeight& source,
+                                   const ov::Shape& shape,
+                                   const WeightTensorAllocator& allocator = {});
 void unpack_gguf_weight_into(const GgufWeight& source, WeightTensors& destination);
 WeightTensors unpack_gguf_weight(const GgufWeight& source);
 bool gguf_column_groups_are_aligned(const GgufWeight& source, const std::vector<int64_t>& columns);

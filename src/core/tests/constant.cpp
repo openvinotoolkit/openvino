@@ -2703,9 +2703,9 @@ TEST(constant, lazy_bitwise_identical) {
     auto type = element::i32;
     auto byte_size = shape_size(shape) * sizeof(int32_t);
     auto aligned_weights_buffer = std::make_shared<ov::AlignedBuffer>(byte_size);
-    std::memset(aligned_weights_buffer->get_ptr<char>(), 1, byte_size);
+    std::memset(aligned_weights_buffer->data_as<char>(), 1, byte_size);
     auto weights =
-        std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(aligned_weights_buffer->get_ptr<char>(),
+        std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(aligned_weights_buffer->data_as<char>(),
                                                                                aligned_weights_buffer->size(),
                                                                                aligned_weights_buffer);
 
