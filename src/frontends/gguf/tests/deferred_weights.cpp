@@ -116,7 +116,7 @@ TEST(GGUFWeightNormalization, RawMetadataAndClonesRetainSourceStorage) {
     EXPECT_FALSE(pass::MaterializeGGUFWeights().run_on_model(model));
 }
 
-TEST(GGUFWeightNormalization, PreserveFileWeightsUsesRowViewsAndKeepsPackedU2Eager) {
+TEST(GGUFWeightNormalization, PreserveFileWeightsUsesRowViewsAndKeepsPackedU2Native) {
     using Constant = ov::op::v0::Constant;
     using FileWeight = ov::op::internal::GGUFFileWeight;
     constexpr size_t row_bytes = 68;
@@ -151,7 +151,8 @@ TEST(GGUFWeightNormalization, PreserveFileWeightsUsesRowViewsAndKeepsPackedU2Eag
     ASSERT_TRUE(pass::PreserveGGUFFileWeights().run_on_model(model));
     EXPECT_FALSE(pass::PreserveGGUFFileWeights().run_on_model(model));
     EXPECT_EQ(count_ops_of_type<GGUFConstant>(model), 0);
-    EXPECT_EQ(count_ops_of_type<FileWeight>(model), 1);
+    EXPECT_EQ(count_ops_of_type<FileWeight>(model), 2);
+    EXPECT_TRUE(model->get_results().back()->get_input_node_shared_ptr(0)->get_input_element_type(0).is_gguf_block());
     EXPECT_EQ(count_ops_of_type<ov::op::v8::Gather>(model), 0);
     const auto weight = ov::as_type_ptr<FileWeight>(model->get_results().front()->get_input_node_shared_ptr(0));
     ASSERT_NE(weight, nullptr);

@@ -21,7 +21,7 @@ constexpr size_t idx(Type_t e) noexcept {
 }
 
 // Update it when new type is added
-constexpr size_t enum_types_size = idx(gguf_iq3_s) + 1;
+constexpr size_t enum_types_size = idx(gguf_mxfp4) + 1;
 
 template <class Array>
 constexpr TypeInfo type_info(size_t bitwidth,
@@ -67,10 +67,16 @@ constexpr auto gguf_q5_k_aliases = util::make_array("GGUF_Q5_K");
 constexpr auto gguf_q6_k_aliases = util::make_array("GGUF_Q6_K");
 constexpr auto gguf_q8_0_aliases = util::make_array("GGUF_Q8_0");
 constexpr auto gguf_q3_k_aliases = util::make_array("GGUF_Q3_K");
-constexpr auto gguf_iq2_xs_aliases = util::make_array("GGUF_IQ2_XS");
-constexpr auto gguf_iq2_s_aliases = util::make_array("GGUF_IQ2_S");
-constexpr auto gguf_iq3_xxs_aliases = util::make_array("GGUF_IQ3_XXS");
-constexpr auto gguf_iq3_s_aliases = util::make_array("GGUF_IQ3_S");
+constexpr auto gguf_q2_k_aliases = util::make_array("GGUF_Q2_K");
+constexpr auto gguf_q5_0_aliases = util::make_array("GGUF_Q5_0");
+constexpr auto gguf_q5_1_aliases = util::make_array("GGUF_Q5_1");
+constexpr auto gguf_q8_1_aliases = util::make_array("GGUF_Q8_1");
+constexpr auto gguf_q8_k_aliases = util::make_array("GGUF_Q8_K");
+constexpr auto gguf_q1_0_aliases = util::make_array("GGUF_Q1_0");
+constexpr auto gguf_q2_0_aliases = util::make_array("GGUF_Q2_0");
+constexpr auto gguf_pq2_0_aliases = util::make_array("GGUF_PQ2_0");
+constexpr auto gguf_ptq1_0_aliases = util::make_array("GGUF_PTQ1_0");
+constexpr auto gguf_mxfp4_aliases = util::make_array("GGUF_MXFP4");
 
 static constexpr std::array<TypeInfo, enum_types_size> types_info = {
     type_info(0, false, false, false, "dynamic", "dynamic", dynamic_aliases),                     // dynamic
@@ -106,10 +112,16 @@ static constexpr std::array<TypeInfo, enum_types_size> types_info = {
     type_info(7, false, true, true, "gguf_q6_k", "gguf_q6_k", gguf_q6_k_aliases),
     type_info(9, false, true, true, "gguf_q8_0", "gguf_q8_0", gguf_q8_0_aliases),
     type_info(4, false, true, true, "gguf_q3_k", "gguf_q3_k", gguf_q3_k_aliases),
-    type_info(3, false, true, true, "gguf_iq2_xs", "gguf_iq2_xs", gguf_iq2_xs_aliases),
-    type_info(3, false, true, true, "gguf_iq2_s", "gguf_iq2_s", gguf_iq2_s_aliases),
-    type_info(4, false, true, true, "gguf_iq3_xxs", "gguf_iq3_xxs", gguf_iq3_xxs_aliases),
-    type_info(4, false, true, true, "gguf_iq3_s", "gguf_iq3_s", gguf_iq3_s_aliases)
+    type_info(3, false, false, true, "gguf_q2_k", "gguf_q2_k", gguf_q2_k_aliases),
+    type_info(6, false, true, true, "gguf_q5_0", "gguf_q5_0", gguf_q5_0_aliases),
+    type_info(6, false, false, true, "gguf_q5_1", "gguf_q5_1", gguf_q5_1_aliases),
+    type_info(9, false, true, true, "gguf_q8_1", "gguf_q8_1", gguf_q8_1_aliases),
+    type_info(10, false, true, true, "gguf_q8_k", "gguf_q8_k", gguf_q8_k_aliases),
+    type_info(2, false, true, true, "gguf_q1_0", "gguf_q1_0", gguf_q1_0_aliases),
+    type_info(3, false, true, true, "gguf_q2_0", "gguf_q2_0", gguf_q2_0_aliases),
+    type_info(3, false, true, true, "gguf_pq2_0", "gguf_pq2_0", gguf_pq2_0_aliases),
+    type_info(2, false, true, true, "gguf_ptq1_0", "gguf_ptq1_0", gguf_ptq1_0_aliases),
+    type_info(5, false, true, true, "gguf_mxfp4", "gguf_mxfp4", gguf_mxfp4_aliases)
 };
 
 constexpr bool validate_types_info(decltype(types_info)& info, size_t i = 0) {
@@ -277,10 +289,16 @@ OPENVINO_API EnumNames<element::Type_t>& EnumNames<element::Type_t>::get() {
                                     {"gguf_q6_k", element::Type_t::gguf_q6_k},
                                     {"gguf_q8_0", element::Type_t::gguf_q8_0},
                                     {"gguf_q3_k", element::Type_t::gguf_q3_k},
-                                    {"gguf_iq2_xs", element::Type_t::gguf_iq2_xs},
-                                    {"gguf_iq2_s", element::Type_t::gguf_iq2_s},
-                                    {"gguf_iq3_xxs", element::Type_t::gguf_iq3_xxs},
-                                    {"gguf_iq3_s", element::Type_t::gguf_iq3_s}});
+                                    {"gguf_q2_k", element::gguf_q2_k},
+                                    {"gguf_q5_0", element::gguf_q5_0},
+                                    {"gguf_q5_1", element::gguf_q5_1},
+                                    {"gguf_q8_1", element::gguf_q8_1},
+                                    {"gguf_q8_k", element::gguf_q8_k},
+                                    {"gguf_q1_0", element::gguf_q1_0},
+                                    {"gguf_q2_0", element::gguf_q2_0},
+                                    {"gguf_pq2_0", element::gguf_pq2_0},
+                                    {"gguf_ptq1_0", element::gguf_ptq1_0},
+                                    {"gguf_mxfp4", element::gguf_mxfp4}});
     return enum_names;
 }
 

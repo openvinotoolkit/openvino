@@ -204,11 +204,10 @@ GgufWeight source_rows(const GgufWeight& source, size_t first, size_t count) {
 }
 
 bool can_preserve(const GgufWeight& source) {
-    if (!source.native || source.shape.size() != 2 || !source.shape[0] || !source.shape[1] ||
-        source.data.get_element_type() != ov::element::u8 || source.data.get_shape().size() != 1)
-        return false;
-    const auto layout = quant_layout(source.qtype, source.source_name);
-    return layout && gguf_native_element_type(source.qtype).is_gguf_block() && layout->weight_type != ov::element::u2;
+    return source.native && !source.shape.empty() && source.shape.size() <= 4 &&
+           std::none_of(source.shape.begin(), source.shape.end(), [](size_t extent) { return extent == 0; }) &&
+           source.data.get_element_type() == ov::element::u8 && source.data.get_shape().size() == 1 &&
+           gguf_native_element_type(source.qtype).is_gguf_block() && quant_layout(source.qtype, source.source_name);
 }
 
 std::shared_ptr<ov::op::v0::Constant> native_constant(const GgufWeight& source) {
@@ -402,6 +401,12 @@ bool prepare_weights(const std::shared_ptr<ov::Model>& model,
             continue;
         const auto& plan = plan_weight(node, plans);
         if (!plan)
+            continue;
+        if (preserve && std::any_of(plan->runs.begin(), plan->runs.end(), [](const RowRun& run) {
+                return can_preserve(run.source());
+            }) && !std::all_of(plan->runs.begin(), plan->runs.end(), [&](const RowRun& run) {
+                return run.source().qtype == plan->runs.front().source().qtype;
+            }))
             continue;
         bool root = false;
         for (const auto& consumer : node->output(0).get_target_inputs())

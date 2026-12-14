@@ -141,6 +141,45 @@ TEST_F(GGUFParser, FileWeightEagerDeferredCpuParity) {
     check_file_weight_parity(core, "CPU");
 }
 
+TEST_F(GGUFParser, AllRecognizedBlockFormatsSurviveDefaultConversion) {
+    using namespace ov::frontend::gguf;
+    size_t tested = 0;
+    for (uint32_t id = 0; id < GGUF_TYPE_COUNT; ++id) {
+        const auto layout = gguf_block_layout(id);
+        if (layout.items_per_block <= 1)
+            continue;
+        SCOPED_TRACE(id);
+        const auto type = static_cast<GgufTensorType>(id);
+        const auto element = gguf_native_element_type(id);
+        ASSERT_TRUE(element.is_gguf_block());
+        ASSERT_EQ(element.block_elem_count(), layout.items_per_block);
+        ASSERT_EQ(element.block_byte_size(), layout.bytes_per_block);
+        const ov::Shape shape{1, layout.items_per_block};
+        std::vector<uint8_t> bytes(layout.bytes_per_block);
+        for (size_t index = 0; index < bytes.size(); ++index)
+            bytes[index] = static_cast<uint8_t>(id + index);
+        ASSERT_NO_FATAL_FAILURE(write_tensor("projection.weight", type, shape.back(), 1, bytes));
+        const auto source = std::get<1>(get_gguf_data(m_path)).at("projection.weight");
+        auto decoder = std::make_shared<SingleOpDecoder>("GGML_OP_NONE",
+                                                         std::vector<TensorDesc>{},
+                                                         std::vector<TensorDesc>{},
+                                                         TensorDesc{"weight", ov::element::f32, shape},
+                                                         std::map<std::string, ov::Any>{{"gguf_source", source}});
+        FrontEnd frontend;
+        const auto model = frontend.convert(frontend.load(std::shared_ptr<GgufDecoder>(decoder)));
+        const auto weight = model->get_results().front()->get_input_node_shared_ptr(0);
+        ASSERT_TRUE(ov::is_type<ov::op::internal::GGUFFileWeight>(weight));
+        const auto block = ov::as_type_ptr<ov::op::v0::Constant>(weight->get_input_node_shared_ptr(0));
+        ASSERT_TRUE(block);
+        EXPECT_EQ(block->get_element_type(), element);
+        EXPECT_EQ(block->get_shape(), shape);
+        ASSERT_EQ(block->get_byte_size(), bytes.size());
+        EXPECT_EQ(std::memcmp(block->get_data_ptr(), bytes.data(), bytes.size()), 0);
+        ++tested;
+    }
+    EXPECT_GE(tested, 17u);
+}
+
 TEST_F(GGUFParser, DefaultConversionKeepsFileBackedQ4KConstant) {
     const auto bytes = load_npy<uint8_t>("q4_k_qbytes");
     const auto reference = load_npy<float>("q4_k_deq");
