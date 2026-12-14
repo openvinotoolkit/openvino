@@ -258,23 +258,28 @@ void ov::template_plugin::InferRequest::infer_postprocess() {
         const auto& result = get_template_model()->m_model->get_results()[i];
         const auto& host_tensor = m_backend_output_tensors[i];
         auto tensor = get_tensor(get_outputs()[i]);
-        // The outer tensor may have been allocated earlier from a still-dynamic shape, before this
-        // plugin's post-transform model resolved it to static - so is_dynamic() alone can wrongly
-        // skip the copy below. Also copy whenever the shapes don't already match.
-        if (result->get_output_partial_shape(0).is_dynamic() || tensor->get_shape() != host_tensor.get_shape()) {
-            ov::Output<const ov::Node> output{result->output(0).get_node(), result->output(0).get_index()};
-            allocate_tensor(output, [&host_tensor](ov::SoPtr<ov::ITensor>& tensor) {
-                allocate_tensor_impl(tensor, host_tensor.get_element_type(), host_tensor.get_shape());
+        const auto input_idx = get_passthrough_input(i);
+        // an output which is the input tensor already holds the result
+        const bool has_own_tensor = !input_idx || tensor._ptr != get_tensor(get_inputs()[*input_idx])._ptr;
+        if (has_own_tensor) {
+            // The outer tensor may have been allocated earlier from a still-dynamic shape, before this
+            // plugin's post-transform model resolved it to static - so is_dynamic() alone can wrongly
+            // skip the copy below. Also copy whenever the shapes don't already match.
+            if (result->get_output_partial_shape(0).is_dynamic() || tensor->get_shape() != host_tensor.get_shape()) {
+                ov::Output<const ov::Node> output{result->output(0).get_node(), result->output(0).get_index()};
+                allocate_tensor(output, [&host_tensor](ov::SoPtr<ov::ITensor>& tensor) {
+                    allocate_tensor_impl(tensor, host_tensor.get_element_type(), host_tensor.get_shape());
+                    host_tensor.copy_to(ov::make_tensor(tensor));
+                });
+            } else if (!tensor->is_continuous()) {
                 host_tensor.copy_to(ov::make_tensor(tensor));
-            });
-        } else if (!tensor->is_continuous()) {
-            host_tensor.copy_to(ov::make_tensor(tensor));
-        } else if (std::dynamic_pointer_cast<ov::IRemoteTensor>(tensor._ptr)) {
-            auto vector_tensor = std::dynamic_pointer_cast<ov::template_plugin::VectorImpl>(tensor._ptr);
-            OPENVINO_ASSERT(vector_tensor, "Template plugin supports only VectorTensor with remote context.");
-            void* data = vector_tensor->get_data();
-            // Copy to vector
-            std::memcpy(data, host_tensor.data(), tensor->get_byte_size());
+            } else if (std::dynamic_pointer_cast<ov::IRemoteTensor>(tensor._ptr)) {
+                auto vector_tensor = std::dynamic_pointer_cast<ov::template_plugin::VectorImpl>(tensor._ptr);
+                OPENVINO_ASSERT(vector_tensor, "Template plugin supports only VectorTensor with remote context.");
+                void* data = vector_tensor->get_data();
+                // Copy to vector
+                std::memcpy(data, host_tensor.data(), tensor->get_byte_size());
+            }
         }
     }
     m_durations[Postprocess] = Time::now() - start;

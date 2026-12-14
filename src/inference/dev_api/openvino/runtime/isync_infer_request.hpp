@@ -9,8 +9,10 @@
 
 #pragma once
 
+#include <atomic>
 #include <exception>
 #include <memory>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 
@@ -158,16 +160,37 @@ protected:
                          const std::function<void(ov::SoPtr<ov::ITensor>& tensor)>& allocate_callback);
 
     std::unordered_map<std::shared_ptr<ov::descriptor::Tensor>, std::vector<ov::SoPtr<ov::ITensor>>> m_batched_tensors;
+
+    /**
+     * @brief Gets reference to the tensor slot of the port.
+     * @note For a pass-through output (see get_passthrough_input) without own tensor, the input slot is returned.
+     */
     ov::SoPtr<ov::ITensor>& get_tensor_ptr(const ov::Output<const ov::Node>& port) const;
 
+    /**
+     * @brief Gets index of the input which is directly connected to the output (Parameter -> Result).
+     * @param output_idx Index of the output.
+     * @return Input index, or std::nullopt if the output is not a pass-through.
+     */
+    std::optional<size_t> get_passthrough_input(size_t output_idx) const;
+
 private:
+    struct PassThroughOutput {
+        size_t input_idx;
+        ov::SoPtr<ov::ITensor> tensor;  // set only if user set a separate output tensor
+    };
+
     std::shared_ptr<const ov::ICompiledModel> m_compiled_model;
     // Mutable to return reference to ov::Tensor
+    // Ports with the same descriptor share one slot (e.g. several Results of one operation output)
     mutable std::unordered_map<std::shared_ptr<descriptor::Tensor>,
                                ov::SoPtr<ov::ITensor>,
                                descriptor::TensorExtension::Hasher,
                                descriptor::TensorExtension::Equal>
         m_tensors;
+    // Outputs connected directly to input (Parameter -> Result) by output index; share the input slot in m_tensors
+    mutable std::unordered_map<size_t, PassThroughOutput> m_passthrough_outputs;
+    mutable std::atomic_bool m_passthrough_copy_reported;
     // Cache ports
     mutable std::unordered_map<size_t, FoundPort> m_cached_ports;
     mutable std::mutex m_cache_mutex;

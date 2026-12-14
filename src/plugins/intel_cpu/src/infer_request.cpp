@@ -90,6 +90,23 @@ void SyncInferRequest::redefine_memory_for_input_nodes(Graph& graph) {
     }
 }
 
+void SyncInferRequest::update_passthrough_outputs() {
+    for (const auto& [output_index, output_port] : m_output_ports_map) {
+        if (const auto input_index = get_passthrough_input(output_index)) {
+            // resolves to the input tensor unless the output tensor was set by the user
+            if (const auto& tensor = get_tensor_ptr(output_port); m_outputs[output_index]._ptr != tensor._ptr) {
+                m_outputs[output_index] = tensor;
+                const auto input_ext = m_input_external_ptr.find(*input_index);
+                if (input_ext != m_input_external_ptr.end() && input_ext->second._ptr == tensor._ptr) {
+                    m_output_external_ptr[output_index] = tensor;
+                } else {
+                    m_output_external_ptr.erase(output_index);
+                }
+            }
+        }
+    }
+}
+
 void SyncInferRequest::update_external_tensor_ptrs() {
     // Update it due to batched_tensors case will update input tensor
     for (const auto& input : m_input_ports_map) {
@@ -123,6 +140,7 @@ void SyncInferRequest::infer() {
         redefine_memory_for_input_nodes(graph);
     }
 
+    update_passthrough_outputs();
     change_default_ptr(graph);
 
     throw_if_canceled();
@@ -594,7 +612,7 @@ void SyncInferRequest::init_tensor(const std::size_t& port_index, const ov::ISyn
             }
             // update tensors in case of multiple output ports with the same name
             for (const auto& out : m_output_ports_map) {
-                if ((out.first == port_index) && tensor) {
+                if ((out.first == port_index) && tensor && !get_passthrough_input(port_index)) {
                     ov::ISyncInferRequest::set_tensor(out.second, tensor);
                 }
             }
