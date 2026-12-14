@@ -10,6 +10,7 @@
 
 #include "../primitive_ocl_base.hpp"
 #include "intel_gpu/primitives/moe_3gemm_fused_compressed.hpp"
+#include "intel_gpu/runtime/memory.hpp"
 
 namespace ov::intel_gpu::ocl {
 
@@ -80,6 +81,11 @@ inline bool has_shared_expert(const RuntimeParams& params) {
 // Whether a GEMM has a zero point: symmetric GEMMs keep an empty placeholder while the others of the layer may be asymmetric
 inline bool gemm_has_zp(bool config_has_zp, const cldnn::layout& zp) {
     return config_has_zp && zp.data_type != ov::element::Type_t::dynamic && zp.count() != 0;
+}
+
+// The same for a bound zero point buffer, which is absent for a GEMM without zero point input
+inline bool gemm_has_zp(bool config_has_zp, const cldnn::memory::ptr& zp) {
+    return zp && gemm_has_zp(config_has_zp, zp->get_layout());
 }
 
 // Weight group size of a projection with K = k. group_size == SIZE_MAX means per-channel compression: a single group

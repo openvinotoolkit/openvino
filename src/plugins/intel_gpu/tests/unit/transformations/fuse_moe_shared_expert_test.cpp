@@ -12,6 +12,7 @@
 #include <utility>
 
 #include "common_test_utils/ov_test_utils.hpp"
+#include "graph/impls/ocl_v2/moe/moe_3gemm_expert_check.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
@@ -681,6 +682,20 @@ TEST_F(TransformationTestsF, FuseMOECompressedSharedExpertDifferentHiddenStates)
     params.push_back(other_hidden);
     model = std::make_shared<ov::Model>(add, params);
     manager.register_pass<FuseMOESharedExpert>();
+}
+
+// The u3 kernels take 8-bit zero points only: a u3 expert with a 4-bit one is rejected by the primitive, which validates the
+// routed and the shared experts with this check
+TEST(MoeExpertCompression, U3TakesEightBitZeroPointsOnly) {
+    const auto u3_expert = [](element::Type zp) {
+        const ocl::MoeGemmCompression gemm{element::u3, element::f16, zp};
+        return ocl::is_supported_expert_compression({gemm, gemm, gemm});
+    };
+    EXPECT_TRUE(u3_expert(element::u8));
+    EXPECT_TRUE(u3_expert(element::i8));
+    EXPECT_TRUE(u3_expert(element::dynamic));  // symmetric
+    EXPECT_FALSE(u3_expert(element::u4));
+    EXPECT_FALSE(u3_expert(element::i4));
 }
 
 }  // namespace intel_gpu

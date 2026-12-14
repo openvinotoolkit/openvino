@@ -512,7 +512,8 @@ void add_common_consts(const RuntimeParams& params, JitConstants& jit, bool down
 
     ov::element::Type weight_dt = params.get_input_layout(static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_0)).data_type;
     const auto own_weight_dt = params.get_input_layout(static_cast<size_t>(down ? MOE3GemmInputIndex::WEIGHT_2 : MOE3GemmInputIndex::WEIGHT_0)).data_type;
-    bool is_signed_weight = (own_weight_dt == ov::element::i4 || own_weight_dt == ov::element::i8);
+    // The compressed weight types: only i4 and i8 are signed
+    const bool is_signed_weight = ov::element::Type(own_weight_dt).is_signed();
     jit.make("WEIGHT_IS_SIGNED", is_signed_weight ? 1 : 0);
     // auto scale_dt = params.get_input_layout(static_cast<size_t>(MOE3GemmInputIndex::SCALE_0)).data_type;
     // auto zp_dt = params.get_input_layout(static_cast<size_t>(MOE3GemmInputIndex::ZP_0)).data_type;
@@ -1261,9 +1262,10 @@ public:
         return is_grouped_gemm(decode_impl) || (is_grouped_gemm(prefill_impl) && force_gpu_mask_gen_prefill);
     }
 
-    // Resident single-token decode on the batched GEMV path uses none of the gather/scatter scratch buffers
+    // Resident single-token decode on the batched GEMV path uses none of the gather/scatter scratch buffers, unless the shared
+    // expert has its own GEMV dispatches (they write to scratch.gate and scratch.x) or runs on OneDNN (scratch.gate)
     bool needs_gather_scratch(size_t token_num) const {
-        return token_num > 1 || is_grouped_gemm(decode_impl) || (token_num == 1 && _weight_provider->is_offloaded());
+        return token_num > 1 || is_grouped_gemm(decode_impl) || (token_num == 1 && _weight_provider->is_offloaded()) || shared_gemv != SharedGemv::routed;
     }
 
     // The batched GEMV kernels decode every weight type the primitive takes but u3, which has kernels of its own
@@ -1405,20 +1407,17 @@ public:
                 check_gemv_shape(routed_params);
                 add_stage(mlp_gate_up, routed_params);
                 add_stage(mlp_down, routed_params);
-            } else {
+            } else if (decode_impl == MoeGemmImpl::int3_batched_gemv) {
                 add_stage(int3_gemv_gate_up, routed_params);
                 add_stage(int3_gemv_down, routed_params);
             }
             const bool shared_own_gemv = shared_gemv == SharedGemv::batched_gemv || shared_gemv == SharedGemv::int3_gemv;
             add_stage(shared_own_gemv ? mlp_reduce_shared_input : mlp_reduce, routed_params);
-            if (shared_gemv == SharedGemv::batched_gemv) {
+            if (shared_own_gemv) {
                 const auto shared_params = make_shared_params(params);
-                add_stage(mlp_gate_up_shared, shared_params);
-                add_stage(mlp_down_shared, shared_params);
-            } else if (shared_gemv == SharedGemv::int3_gemv) {
-                const auto shared_params = make_shared_params(params);
-                add_stage(int3_gemv_gate_up_shared, shared_params);
-                add_stage(int3_gemv_down_shared, shared_params);
+                const bool int3 = shared_gemv == SharedGemv::int3_gemv;
+                add_stage(int3 ? int3_gemv_gate_up_shared : mlp_gate_up_shared, shared_params);
+                add_stage(int3 ? int3_gemv_down_shared : mlp_down_shared, shared_params);
             }
         }
         if (is_grouped_gemm(prefill_impl) || is_grouped_gemm(decode_impl)) {
@@ -1550,7 +1549,7 @@ public:
                                         " (scale shape=",
                                         sshape,
                                         ")");
-                        if (moe_fusion_wei_addr.zp[i] && gemm_has_zp(cur_moe->_config.has_zp, moe_fusion_wei_addr.zp[i]->get_layout())) {
+                        if (gemm_has_zp(cur_moe->_config.has_zp, moe_fusion_wei_addr.zp[i])) {
                             const auto& zshape = moe_fusion_wei_addr.zp[i]->get_layout().get_shape();
                             OPENVINO_ASSERT(zshape == sshape, "moe_3gemm GEMM ", i, " scale shape ", sshape, " does not match zp shape ", zshape);
                         }
@@ -1588,7 +1587,7 @@ public:
         }
     }
 
-    void init_shared_primitives(cldnn::engine& engine, const struct moe_fusion_weights_base_addr& addr, int batch) {
+    void init_shared_primitives(cldnn::engine& engine, const struct moe_fusion_weights_base_addr& addr, int batch, bool config_has_zp) {
         if (_shared_gate_proj && _shared_gate_proj->m_batch == batch) {
             return;
         }
@@ -1602,9 +1601,9 @@ public:
         auto eng = engine.get_onednn_engine();
         using t = onednn_matmul::type;
 
-        // Helper: returns true if the memory is a real ZP buffer (not a dynamic placeholder used for symmetric quantization).
-        auto is_valid_zp = [](const memory::ptr& m) {
-            return m && m->get_layout().data_type != data_types::dynamic;
+        // A symmetric GEMM has a dynamic placeholder instead of the zero point
+        const auto is_valid_zp = [&](const memory::ptr& m) {
+            return gemm_has_zp(config_has_zp, m);
         };
 
         // 1. Up (Standard Linear)
@@ -1902,9 +1901,7 @@ public:
         scratch.y = intermediates_memories[MOE_INTERNAL_BUFFER_DOWN_OUTPUT];
         // Routing weights scratch buffer (used in prefill paths and reused as shared_gate_vals in batched GEMV)
         scratch.routing_weights = intermediates_memories[MOE_INTERNAL_BUFFER_ROUTING_WEIGHTS];
-        // The shared expert's own GEMV dispatches write to scratch.gate and scratch.x, and OneDNN uses scratch.gate, which the
-        // GEMV paths leave unused
-        if (needs_gather_scratch(token_num) || shared_gemv != SharedGemv::routed) {
+        if (needs_gather_scratch(token_num)) {
             scratch.x = intermediates_memories[MOE_INTERNAL_BUFFER_GATE_UP_INPUT];
             scratch.gate = intermediates_memories[MOE_INTERNAL_BUFFER_GATE_OUTPUT];
         }
@@ -2241,7 +2238,10 @@ public:
             // The shared expert's down projection adds to the output: the in-order queue runs it after the reduction, as on
             // the prefill paths
             auto& stream = instance.get_network().get_stream();
-            init_shared_primitives(instance.get_network().get_engine(), scratch.moe_fusion_wei_addr, static_cast<int>(token_num));
+            init_shared_primitives(instance.get_network().get_engine(),
+                                   scratch.moe_fusion_wei_addr,
+                                   static_cast<int>(token_num),
+                                   instance.get_typed_desc<moe_3gemm_fused_compressed>()->_config.has_zp);
             execute_shared_expert(stream.get_onednn_stream(),
                                   static_cast<int>(token_num),
                                   instance.input_memory_ptr(static_cast<size_t>(MOE3GemmInputIndex::HIDDEN_STATES)),
@@ -2284,7 +2284,10 @@ public:
         auto ret_event = exec_per_expert_onednn_linear(events, stream, instance, scratch);
         if (_has_shared_expert) {
             // The shared expert's down projection adds to the output: the in-order queue runs it after the experts
-            init_shared_primitives(instance.get_network().get_engine(), scratch.moe_fusion_wei_addr, static_cast<int>(token_num));
+            init_shared_primitives(instance.get_network().get_engine(),
+                                   scratch.moe_fusion_wei_addr,
+                                   static_cast<int>(token_num),
+                                   instance.get_typed_desc<moe_3gemm_fused_compressed>()->_config.has_zp);
             execute_shared_expert(stream.get_onednn_stream(),
                                   static_cast<int>(token_num),
                                   instance.input_memory_ptr(static_cast<size_t>(MOE3GemmInputIndex::HIDDEN_STATES)),
@@ -3417,7 +3420,10 @@ public:
 
         if (_has_shared_expert) {
             auto& engine = instance.get_network().get_engine();
-            init_shared_primitives(engine, scratch.moe_fusion_wei_addr, static_cast<int>(token_num));
+            init_shared_primitives(engine,
+                                   scratch.moe_fusion_wei_addr,
+                                   static_cast<int>(token_num),
+                                   instance.get_typed_desc<moe_3gemm_fused_compressed>()->_config.has_zp);
             // Shared expert's down_proj uses sum post-op (output += result), so the
             // scatter_reduce must have written the MoE output first.  Both are on the
             // same in-order OCL queue, so submission order guarantees execution order.
