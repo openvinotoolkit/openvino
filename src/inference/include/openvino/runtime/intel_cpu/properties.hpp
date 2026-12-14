@@ -146,6 +146,9 @@ static constexpr Property<float> sparse_weights_decompression_rate{"CPU_SPARSE_W
  * @note CPU pinning defaults to false with this property, since inline inference would otherwise
  * change the caller thread's own affinity. Explicitly passing ov::hint::enable_cpu_pinning(true)
  * together with this property is rejected with an exception at compile_model() time.
+ * @note Denormals (FTZ/DAZ) isolation of the calling thread is x86-64 only. On other architectures the
+ * calling thread's floating-point state is neither modified nor restored, which matches the platform
+ * scope of ov::intel_cpu::denormals_optimization.
  * @note Each call runs on a free internal graph slot. Up to NUM_STREAMS concurrent application threads
  * run in parallel. Beyond that, extra threads wait for a slot to free up. Results stay correct, but
  * parallelism is capped at NUM_STREAMS.
