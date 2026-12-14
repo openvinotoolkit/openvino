@@ -9,7 +9,7 @@
 
 ### Ready for Review:
 Make sure the items below are done before marking this PR as ready for review.
-Leave non-applicable or incomplete items unchecked and explain them in "Exceptions and Remaining Validation".
+Leave non-applicable or incomplete items unchecked and explain the applicable incomplete items in "Exceptions and Remaining Validation".
 
 - [ ] Implementation and relevant validation are finalized.
 - [ ] I used AI to generate code or prepare this PR and followed the [AI Usage Policy](https://github.com/openvinotoolkit/openvino/blob/master/AI_USAGE_POLICY.md).
