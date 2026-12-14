@@ -91,14 +91,15 @@ std::vector<size_t> js_to_cpp<std::vector<size_t>>(const Napi::CallbackInfo& inf
         if (truncated) {
             const auto env = info.Env();
             const auto process = env.Global().Get("process").As<Napi::Object>();
-            process.Get("emitWarning").As<Napi::Function>().Call(
-                process,
-                {Napi::String::New(env,
-                                   "Passing fractional shape dimensions is deprecated. "
-                                   "Pass integers instead; fractional dimensions will be rejected starting with "
-                                   "OpenVINO 2028.0."),
-                 Napi::String::New(env, "DeprecationWarning"),
-                 Napi::String::New(env, "OPENVINO_FRACTIONAL_SHAPE")});
+            process.Get("emitWarning")
+                .As<Napi::Function>()
+                .Call(process,
+                      {Napi::String::New(env,
+                                         "Passing fractional shape dimensions is deprecated. "
+                                         "Pass integers instead; fractional dimensions will be rejected starting with "
+                                         "OpenVINO 2028.0."),
+                       Napi::String::New(env, "DeprecationWarning"),
+                       Napi::String::New(env, "OPENVINO_FRACTIONAL_SHAPE")});
         }
         return nativeArray;
 
