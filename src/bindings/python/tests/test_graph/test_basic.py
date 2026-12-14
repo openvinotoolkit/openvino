@@ -369,6 +369,33 @@ def test_positional_name_sets_friendly_name():
     # keyword names keep working
     assert ops.relu(param, name="keyword_relu").friendly_name == "keyword_relu"
 
+    # Constants generated from NumPy inputs get the positional name as a prefix
+    data = np.array([1.0, -1.0], dtype=np.float32)
+    unary = ops.relu(data, "positional_array_relu")
+    assert unary.friendly_name == "positional_array_relu"
+    assert unary.input_value(0).get_node().friendly_name.startswith("positional_array_relu/")
+
+    binary = ops.add(data, data, "numpy", "positional_array_add")
+    assert binary.friendly_name == "positional_array_add"
+    for node_input in binary.inputs():
+        generated_node = node_input.get_source_output().get_node()
+        assert generated_node.friendly_name.startswith("positional_array_add/")
+
+
+def test_positional_name_on_overloaded_factories():
+    data = np.array([1.0], dtype=np.float32)
+    numeric_const = ov.opset13.constant(data, np.float32, "positional_const")
+    assert numeric_const.friendly_name == "positional_const"
+    tensor_const = ov.opset13.constant(Tensor(data), True, "positional_tensor_const")
+    assert tensor_const.friendly_name == "positional_tensor_const"
+
+    var_info = VariableInfo()
+    var_info.data_shape = PartialShape([1])
+    var_info.data_type = Type.f32
+    var_info.variable_id = "positional_variable"
+    variable = Variable(var_info)
+    assert ops.read_value(variable, "positional_read").friendly_name == "positional_read"
+
 
 def test_positional_non_string_name_is_ignored():
     # Values that are not strings in the name position were always ignored; keep it that way.
