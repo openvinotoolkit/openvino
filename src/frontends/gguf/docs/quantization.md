@@ -33,18 +33,20 @@ The loader retains one raw descriptor per original tensor, including its logical
 GGUF format and mapped payload. Builders emit frontend-only `GGUFConstant` leaves and ordinary
 `Concat`, `Slice` and `Gather` operations; they do not unpack or concatenate packed components.
 Normalization folds compatible weight-only row concatenations, slices and gathers before
-repacking directly into the final code, scale and zero-point buffers. It also combines
-compatible two-bit projections sharing an activation. No `GGUFConstant` survives conversion.
+producing the final weight nodes. It also combines compatible two-bit projections sharing
+an activation. No `GGUFConstant` survives conversion.
 
-Compatible matrix row patterns use the existing native unpacker for each format; plain
-row patterns also fold.
-Inputs must share their format and conversion policy. Aligned column permutations move complete
-quantization groups and may use packed intermediate buffers. Unsupported views, including
-unaligned column gathers, retain ordinary graph operations after leaf materialization.
+By default, conversion preserves supported file-backed blocks in typed `gguf_*` Constants
+wrapped by `GGUFFileWeight`, including in target/draft conversion. Compatible row views and
+aligned column selections can be recorded without unpacking the blocks. Unsupported views,
+including unaligned column gathers, retain ordinary graph operations over the weight leaves.
 Supplied-decoder weights materialize individually using their existing conversion policy.
-Embedding/output policies, quantization groups and zero points are preserved.
 
-The tables below describe the **native `.gguf` input path before device compilation**. The
+CPU, GPU and NPU run `ConvertGGUFFileWeights` to lower the deferred nodes to compatible weight
+graphs before device-specific compilation. `GGUFFileWeight` has no direct evaluator; callers
+that evaluate the uncompiled graph must run this conversion first.
+
+The tables below describe the **compatibility representation after unpacking file-backed weights**. The
 [supplied-decoder path](#supplied-decoder-and-raw-byte-differences) has additional conversions.
 Mixed checkpoint labels such as `Q4_K_M` select different formats for different tensors; they
 do not define another block layout.
@@ -52,8 +54,7 @@ do not define another block layout.
 For a logical weight shape `[..., K]` and group size `G`, the decompression graph views codes
 as `[..., K/G, G]` and scales/zero points as `[..., K/G, 1]`. It computes
 `weight = (code - zero_point) * scale`, or `code * scale` for symmetric formats, then reshapes
-back to `[..., K]`. Codes, scales and zero points are separate Constants. GGUF type identifiers
-select the import algorithm; they do not become new OpenVINO element types.
+back to `[..., K]`. Codes, scales and zero points are separate Constants in the compatibility graph.
 
 Sub-byte Constants remain packed: `u1` holds eight binary codes per byte, with the first element
 in the most significant bit. `u2` holds four codes per byte, and `i4`/`u4` hold two per byte,
