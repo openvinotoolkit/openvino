@@ -27,7 +27,7 @@ protected:
 
     void create_pipeline_impl() override;
 
-    // Base class's allocate_output_tensors() allocates outputs that are not yet allocated using this override, which
+    // Base class's setup_pipeline() allocates outputs that are not yet allocated using this override, which
     // picks the shape already predicted by infer_async() (predict_output_shapes() runs before setup_pipeline()),
     // instead of the compiler's max shape.
     std::shared_ptr<ZeroTensor> allocate_tensor(

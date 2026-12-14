@@ -117,8 +117,8 @@ void ZeroDynamicInferRequest::check_tensor_and_predicted_shapes(const std::vecto
 
 void ZeroDynamicInferRequest::create_pipeline_impl() {
     _logger.debug("create_pipeline_impl - constructing pipeline");
-    // Outputs were already allocated and predicted by the base class's allocate_output_tensors()/allocate_tensor(),
-    // so the pipeline constructor wires them into the graph arguments directly; no post-construction
+    // Outputs were already allocated and predicted by the base class's setup_pipeline()/allocate_tensor(), so the
+    // pipeline constructor wires them into the graph arguments directly; no post-construction
     // update_graph_arguments() loop is needed.
     _pipeline = std::make_unique<DynamicPipeline>(_initStructs,
                                                   _graph,
