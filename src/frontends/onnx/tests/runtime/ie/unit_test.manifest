@@ -399,6 +399,9 @@ IE_CPU.onnx_model_attention_qkv_hidden_sizes
 IE_CPU.onnx_model_attention_opset24_qk_mode3_softmax_precision_float16
 IE_CPU.onnx_model_attention_opset23_softmax_precision_float16_overflow
 
+# CPU plugin without native BF16 support computes the BFLOAT16 softmax_precision round-trip in f32
+IE_CPU.onnx_model_attention_opset23_softmax_precision_bfloat16_bool_mask
+
 # Accuracy issues on ARM CPU - Ticket 122663
 IE_CPU.onnx_model_bias_gelu
 IE_CPU.onnx_model_embed_layer_normalization_diff_seq_len_pos_embed_len
