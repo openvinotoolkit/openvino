@@ -54,8 +54,8 @@ TEST(ze_command_recorder, check_if_command_list_is_immediate) {
     auto regular_list = std::dynamic_pointer_cast<ze::ze_command_list>(recorded_list);
     ASSERT_NE(regular_list, nullptr);
 
-    EXPECT_TRUE(ze::command_list_check_if_immediate(stream.get_immediate_command_list()));
-    EXPECT_FALSE(ze::command_list_check_if_immediate(regular_list->resource()));
+    EXPECT_TRUE(ze::is_command_list_immediate(stream.get_immediate_command_list()));
+    EXPECT_FALSE(ze::is_command_list_immediate(regular_list->resource()));
 }
 
 TEST(ze_command_recorder, recording_swaps_stream_command_list) {

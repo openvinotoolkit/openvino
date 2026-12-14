@@ -70,7 +70,7 @@ private:
 };
 
 
-inline ze_bool_t command_list_check_if_immediate(ze_command_list_resource cmd_list) {
+inline ze_bool_t is_command_list_immediate(ze_command_list_resource cmd_list) {
     ze_bool_t is_immediate = false;
     OV_ZE_EXPECT(ze::zeCommandListIsImmediate(cmd_list.handle(), &is_immediate));
     return is_immediate;
