@@ -23,6 +23,8 @@ reference implementations, and tests.
   floating-point inputs) unless the op semantics require it. Check the real execution precisions: caches or weights
   may be `f16`/`bf16`/quantized while activations are `f32`. Only inputs that must match should be constrained, with
   separate type placeholders in the spec.
+- For ops that provide counts or sums check that the accumulator can hold the result within the expected range.
+- The spec must define behavior for every edge case, for example `min == max` or empty inputs if applicable.
 
 ## Registration and class structure
 
