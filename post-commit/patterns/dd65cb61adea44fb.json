@@ -1,0 +1,19 @@
+{
+  "schema_version": "1.0",
+  "signature": "torchvision pretrained weights download: RuntimeError invalid hash value (expected <hex>, got <sha256>) in torch.hub download_url_to_file|External Service",
+  "signature_hash": "dd65cb61adea44fb",
+  "title": "NPU PyTorch model hub compile-only test fails: torchvision vgg19 weight hash mismatch on download",
+  "category": "External Service",
+  "count": 1,
+  "first_seen": "2026-12-14T12:10:27Z",
+  "last_seen": "2026-12-14T12:10:27Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/49267146643"
+  ],
+  "affected_commits": [
+    "0445aad0790902f4b510e2727aa9648c36efd8c2"
+  ],
+  "recent_timestamps": [
+    "2026-12-14T12:10:27Z"
+  ]
+}

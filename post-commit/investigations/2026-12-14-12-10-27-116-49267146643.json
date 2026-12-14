@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-14-12-10-27-116-49267146643",
+  "timestamp": "2026-12-14T12:10:27Z",
+  "run_id": "49267146643",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49267146643",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "commit_sha": "0445aad0790902f4b510e2727aa9648c36efd8c2",
+  "pr_number": "40914",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40914",
+  "author": "andrew-k-park",
+  "category": "External Service",
+  "title": "NPU PyTorch model hub compile-only test fails: torchvision vgg19 weight hash mismatch on download",
+  "signature": "torchvision pretrained weights download: RuntimeError invalid hash value (expected <hex>, got <sha256>) in torch.hub download_url_to_file|External Service",
+  "signature_hash": "dd65cb61adea44fb",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "NPU Models Tests / 4000",
+      "conclusion": "failure",
+      "symptom": "1 failed, 39 passed, 6 skipped: test_compile_model[NPU-False-vgg19] fails while torchvision downloads VGG19 weights (hash check rejects the file)"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Aggregate status gate fails because NPU Models Tests / 4000 failed (downstream consequence, not a separate cause)"
+    }
+  ],
+  "key_errors": [
+    "install\\tests\\model_hub_tests\\pytorch\\test_npu_models.py: FAILED TestNpuModels::test_compile_model[NPU-False-vgg19] - multiprocessing.context.ProcessError: vgg19 running failed\n  File \"...\\models_hub_common\\test_convert_model.py\", line 118, in _run: fw_model = self.load_model(model_name, model_link)\n  File \"...\\pytorch\\test_npu_models.py\", line 248, in _load_torchvision: model = get_model(case[\"repo\"], weights=\"DEFAULT\")\n  File \"...\\torchvision\\models\\vgg.py\", line 105, in _vgg: model.load_state_dict(weights.get_state_dict(progress=progress, check_hash=True))\n  File \"...\\torch\\hub.py\", line 780, in download_url_to_file: raise RuntimeError(",
+    "RuntimeError: invalid hash value (expected \"dcbb9e9d\", got \"27d096ca19a801f25af6573cd56856f74b2ece5eddd5d3fad601c06d2037b2c7\")\n============ 1 failed, 39 passed, 6 skipped in 2037.58s (0:33:57) ============",
+    "##[error]Process completed with exit code 1. (job ci/gha_overall_status_windows, step: Check status of all jobs)"
+  ],
+  "root_cause": "The test loads torchvision vgg19 with weights=\"DEFAULT\". torchvision then calls torch.hub.load_state_dict_from_url with check_hash=True. The downloaded file's SHA-256 starts with 27d096ca, but torchvision pins the weights to the prefix dcbb9e9d (the upstream filename is vgg19-dcbb9e9d.pth), so torch rejects it before any OpenVINO conversion or NPU compile runs. The file was fetched successfully, so this is not a timeout or connection failure. Most likely causes: the upstream artifact changed, or a proxy or mirror on the runner network returned a different payload for the weights URL. The failure happens in load_model(), before any OpenVINO code runs, so commit 0445aad0790902f4b510e2727aa9648c36efd8c2 (GPU activation pow change, PR #40914) is not the cause.",
+  "reproduction_steps": "On a Windows machine with the same Python 3.11 environment and internet access: python -c \"from torchvision.models import get_model; get_model('vgg19', weights='DEFAULT')\". A hash mismatch that reproduces only on the runner points to the network path (proxy or mirror) rather than upstream. Then run pytest install\\tests\\model_hub_tests\\pytorch\\test_npu_models.py -k \"test_compile_model and vgg19\" with the NPU device.",
+  "recommended_actions": [
+    "Re-run the NPU Models Tests / 4000 job once to confirm the failure is not transient.",
+    "Check whether the torchvision weights URL for vgg19 (download.pytorch.org, file vgg19-dcbb9e9d.pth) returns different content through the runner's network path; if it does, fix the proxy or mirror.",
+    "If the upstream file has changed, update the expected hash in torchvision or pin the model to a verified weight cache. Avoid skipping the case unless the owners agree.",
+    "Do not change production OpenVINO code for this failure; the error occurs in the test harness before OpenVINO runs."
+  ],
+  "prevention_strategies": "Pre-stage pretrained torchvision and other third-party weights as verified artifacts with pinned SHA-256 checks, the same way HF models are cached via HF_HUB_CACHE. Add a retry-with-re-download for hash-check failures in the model hub test loaders, and report a clear message when the failure is a checksum mismatch rather than a test regression.",
+  "historical_context": "No existing pattern has this exact signature (first occurrence recorded here). Related pretrained-weight download failures from external hosts: 4014ef1f5a5e54e7 (Detectron2 weights, expired SSL certificate on dl.fbaipublicfiles.com), c63673cc03e8c537 (easyocr weights, HTTP 504), 30a2eda292a88eb7 (Keras ResNet50 weights, DNS failure), 4dd69b5f0be10a15 (HF Hub 429 rate limit). This one is different because the download succeeded but the content failed the hash check."
+}

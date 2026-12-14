@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 223,
+  "total": 224,
   "entries": [
     {
       "investigation_id": "2026-09-23-19-32-29-000-35899229472",
@@ -2267,6 +2267,17 @@
       "title": "smoke_paged_attention_feature_bidir matches_reference fails on single-element fp16 tolerance miss (iGPU unit tests)",
       "category": "Code Issue",
       "signature_hash": "d7351e5a6091884e",
+      "commit_sha": "0445aad0790902f4b510e2727aa9648c36efd8c2"
+    },
+    {
+      "investigation_id": "2026-12-14-12-10-27-116-49267146643",
+      "run_id": "49267146643",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49267146643",
+      "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+      "timestamp": "2026-12-14T12:10:27Z",
+      "title": "NPU PyTorch model hub compile-only test fails: torchvision vgg19 weight hash mismatch on download",
+      "category": "External Service",
+      "signature_hash": "dd65cb61adea44fb",
       "commit_sha": "0445aad0790902f4b510e2727aa9648c36efd8c2"
     }
   ]
