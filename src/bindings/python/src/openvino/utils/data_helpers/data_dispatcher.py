@@ -79,13 +79,13 @@ def _scalar_target_shape(tensor: Tensor, value: np.ndarray) -> tuple:
 
 def _make_bf16_tensor(value: np.ndarray, tensor_type: Type, shape: tuple) -> Tensor:
     """Create a bf16 Tensor with the given shape from a numeric or raw-16bit numpy array."""
-    bf16_tensor = Tensor(tensor_type, shape)
     if _is_bf16_convertible(value):
         bf16_data = _to_bf16_view(value)
     elif _is_bf16_bits(value):
         bf16_data = _bf16_bits_view(value)
     else:
-        bf16_data = value.view(tensor_type.to_dtype())
+        raise TypeError(f"Unsupported dtype {value.dtype} for bf16 tensor.")
+    bf16_tensor = Tensor(tensor_type, shape)
     bf16_tensor.data[()] = bf16_data.reshape(shape)
     return bf16_tensor
 

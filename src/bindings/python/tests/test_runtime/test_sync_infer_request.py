@@ -480,6 +480,17 @@ def test_infer_bf16_scalar_16bit_keeps_raw_bits(device, shape, numpy_dtype, shar
     assert np.array_equal(result[0], np.full(expected_shape, 1.5, dtype=np.float32))
 
 
+@pytest.mark.parametrize("shape", [[], [1]])
+@pytest.mark.parametrize("value", [b"12", b"123", np.array(b"12"), "12"])
+@pytest.mark.parametrize("share_inputs", [True, False])
+def test_infer_bf16_non_numeric_scalar_raises(device, shape, value, share_inputs):
+    param = ops.parameter(shape, Type.bf16)
+    request = Core().compile_model(Model([param], [param]), device).create_infer_request()
+
+    with pytest.raises((TypeError, RuntimeError)):
+        request.infer(value, share_inputs=share_inputs)
+
+
 @pytest.mark.parametrize(("ov_type", "numpy_dtype"), [
     (Type.f32, np.float32),
     (Type.f64, np.float64),
