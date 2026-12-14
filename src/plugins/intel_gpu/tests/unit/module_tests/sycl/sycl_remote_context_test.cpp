@@ -25,7 +25,6 @@
 #include <numeric>
 #include <optional>
 #include <string>
-#include <utility>
 #include <vector>
 
 using namespace sycl_tests;
@@ -642,12 +641,12 @@ TEST_F(sycl_remote_shared_context, multi_device_context) {
 // sharing a context of the root device fail. Skipped when no GPU of the platform can be partitioned.
 TEST_F(sycl_remote_shared_context, shares_context_of_partitionable_device) {
     using namespace ::sycl::info;
-    const auto is_partitionable = [](const ::sycl::device& device) {
-        if (device.get_info<device::partition_max_sub_devices>() == 0) {
+    const auto is_partitionable = [](const ::sycl::device& gpu) {
+        if (gpu.get_info<device::partition_max_sub_devices>() == 0) {
             return false;
         }
-        const auto props = device.get_info<device::partition_properties>();
-        const auto domains = device.get_info<device::partition_affinity_domains>();
+        const auto props = gpu.get_info<device::partition_properties>();
+        const auto domains = gpu.get_info<device::partition_affinity_domains>();
         const auto has_domain = [&](partition_affinity_domain domain) {
             return std::find(domains.begin(), domains.end(), domain) != domains.end();
         };
@@ -657,9 +656,9 @@ TEST_F(sycl_remote_shared_context, shares_context_of_partitionable_device) {
 
     const auto& test_device = get_user_device();
     std::optional<::sycl::device> root;
-    for (const auto& device : test_device.get_platform().get_devices()) {
-        if (device.is_gpu() && device.get_backend() == test_device.get_backend() && is_partitionable(device)) {
-            root = device;
+    for (const auto& candidate : test_device.get_platform().get_devices()) {
+        if (candidate.is_gpu() && candidate.get_backend() == test_device.get_backend() && is_partitionable(candidate)) {
+            root = candidate;
             break;
         }
     }
