@@ -10,6 +10,7 @@
 #include "utils/arch_macros.h"
 
 #if defined(OV_CPU_WITH_DNNL) && defined(OPENVINO_ARCH_X86_64)
+#    include <cstdint>
 #    include <optional>
 
 #    include "cpu/x64/cpu_isa_traits.hpp"
@@ -17,6 +18,7 @@
 #    include "implementation_utils.hpp"
 #    include "memory_desc/cpu_memory_desc.h"
 #    include "nodes/executors/dnnl/dnnl_gathermatmul_executor.hpp"
+#    include "nodes/executors/dnnl/dnnl_inner_product_gemm.hpp"
 #    include "nodes/executors/executor.hpp"
 #    include "nodes/executors/executor_config.hpp"
 #    include "nodes/executors/memory_arguments.hpp"
@@ -57,6 +59,7 @@ struct Require {
 };
 
 // clang-format off
+static const uint64_t compressed_weights = utils::supported_compressed_weights_mask();
 static const TypeMapping dnnlGatherMatmulTypeMapping {
     // {src, wei, bia, dst}                                      pt<src, wei, bias, dst>
     // float precision paths
@@ -67,10 +70,10 @@ static const TypeMapping dnnlGatherMatmulTypeMapping {
     // compresses float weights which do not match input data precision
     {{_f32, _half_float, _any, _any},                           {bypass(), bypass(), use<0>(), use<0>()}},
     // compressed int weights with float activations
-    {{_f32,  _u8 | _i8 | _u4 | _i4 | _u3, _any, _any},          {bypass(), bypass(), use<0>(), use<0>()}},
-    {{_bf16, _u8 | _i8 | _u4 | _i4 | _u3, _any, _any},          {bypass(), bypass(), use<0>(), use<0>()},
+    {{_f32,  compressed_weights, _any, _any},          {bypass(), bypass(), use<0>(), use<0>()}},
+    {{_bf16, compressed_weights, _any, _any},          {bypass(), bypass(), use<0>(), use<0>()},
      Require<dnnl::impl::cpu::x64::avx512_core_bf16>()},
-    {{_bf16, _u8 | _i8 | _u4 | _i4 | _u3, _any, _any},          {just<f32>(), bypass(), just<f32>(), just<f32>()}},
+    {{_bf16, compressed_weights, _any, _any},          {just<f32>(), bypass(), just<f32>(), just<f32>()}},
     // fallback
     {{_any,  _any, _any, _any},                                 {just<f32>(), just<f32>(), just<f32>(), just<f32>()}},
 };
