@@ -120,7 +120,12 @@ struct SlicedTensor {
 /// Loads slice `index` of each tensor into slot `slot` of its slot buffer.
 /// Slices are read from the weights file as stored, or copied on the device from `source`. The file reads are complete on return;
 /// the device copies are not waited for on an in-order queue, where the kernels that read the slots are enqueued after them.
-void fill_weights_memory(cldnn::stream& exec_stream, ParallelWeightReader& weight_reader, const std::vector<SlicedTensor>& tensors, size_t index, size_t slot);
+void fill_weights_memory(cldnn::stream& exec_stream,
+                         ParallelWeightReader& weight_reader,
+                         const std::vector<SlicedTensor>& tensors,
+                         size_t index,
+                         size_t slot,
+                         cldnn::memory::ptr& staging);
 
 struct LookaheadStagingPool {
     struct Chunk {

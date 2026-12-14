@@ -20,6 +20,25 @@
 
 namespace ov::intel_gpu::ocl::moe_otd {
 
+namespace {
+
+bool can_read_weights_directly(const cldnn::memory& slots) {
+    static const bool enabled = [] {
+        const auto* value = std::getenv("MOE_LES_IGPU_DIRECT_READ");
+        return value == nullptr || std::strcmp(value, "0") != 0;
+    }();
+    return enabled && slots.get_allocation_type() == cldnn::allocation_type::usm_host &&
+           slots.get_engine()->get_device_info().dev_type == cldnn::device_type::integrated_gpu;
+}
+
+cldnn::memory::ptr allocate_weight_staging(cldnn::engine& engine, size_t bytes) {
+    const auto type = engine.supports_allocation(cldnn::allocation_type::usm_host) ? cldnn::allocation_type::usm_host
+                                                                                   : engine.get_lockable_preferred_memory_allocation_type();
+    return engine.allocate_memory(cldnn::layout{cldnn::data_types::u8, cldnn::format::bfyx, {1, 1, 1, static_cast<int64_t>(bytes)}}, type, false);
+}
+
+}  // namespace
+
 #ifdef OV_GPU_WITH_OCL_RT
 cl::CommandQueue create_copy_queue(cldnn::stream& compute_stream) {
     const auto& queue = dynamic_cast<cldnn::ocl::ocl_stream&>(compute_stream).get_cl_queue();
@@ -143,13 +162,21 @@ OtdPerfCounters* get_perf_counters() {
     return &counters;
 }
 
-void fill_weights_memory(cldnn::stream& exec_stream, ParallelWeightReader& weight_reader, const std::vector<SlicedTensor>& tensors, size_t index, size_t slot) {
+void fill_weights_memory(cldnn::stream& exec_stream,
+                         ParallelWeightReader& weight_reader,
+                         const std::vector<SlicedTensor>& tensors,
+                         size_t index,
+                         size_t slot,
+                         cldnn::memory::ptr& staging) {
     auto* perf = get_perf_counters();
     // Sources and slots outlive the device copies
     const bool blocking = exec_stream.get_queue_type() != cldnn::QueueTypes::in_order;
-    std::vector<uint8_t> payload;
+    bool stream_finished = false;
 
     for (const auto& tensor : tensors) {
+        if (tensor.slice_size == 0) {
+            continue;
+        }
         if (tensor.source) {
             tensor.slots->copy_from(exec_stream, *tensor.source, index * tensor.slice_size, slot * tensor.slice_size, tensor.slice_size, blocking);
             continue;
@@ -165,16 +192,38 @@ void fill_weights_memory(cldnn::stream& exec_stream, ParallelWeightReader& weigh
                         weight_file_size,
                         ", index=",
                         index);
-        payload.resize(tensor.slice_size);
-        const auto t0 = std::chrono::steady_clock::now();
-        weight_reader.read(reinterpret_cast<char*>(payload.data()), tensor.slice_size, src_offset);
-        const auto t1 = std::chrono::steady_clock::now();
-        tensor.slots->copy_from(exec_stream, payload.data(), 0, slot * tensor.slice_size, tensor.slice_size, true);
+        OPENVINO_ASSERT(slot < tensor.slots->size() / tensor.slice_size, "OTD upload outside physical slot buffer");
+        const size_t dst_offset = slot * tensor.slice_size;
+        std::chrono::nanoseconds read_time{};
+        std::chrono::nanoseconds copy_time{};
+        if (can_read_weights_directly(*tensor.slots)) {
+            if (!stream_finished) {
+                exec_stream.finish();
+                stream_finished = true;
+            }
+            const auto start = std::chrono::steady_clock::now();
+            weight_reader.read(static_cast<char*>(tensor.slots->buffer_ptr()) + dst_offset, tensor.slice_size, src_offset);
+            read_time = std::chrono::steady_clock::now() - start;
+        } else {
+            const auto chunk_size = std::min(tensor.slice_size, LookaheadStagingPool::chunk_bytes);
+            if (!staging || staging->size() < chunk_size) {
+                staging = allocate_weight_staging(*tensor.slots->get_engine(), chunk_size);
+            }
+            cldnn::mem_lock<char, cldnn::mem_lock_type::write> payload(staging, exec_stream);
+            for (size_t offset = 0; offset < tensor.slice_size;) {
+                const auto bytes = std::min(chunk_size, tensor.slice_size - offset);
+                const auto start = std::chrono::steady_clock::now();
+                weight_reader.read(payload.data(), bytes, src_offset + offset);
+                const auto read_done = std::chrono::steady_clock::now();
+                tensor.slots->copy_from(exec_stream, payload.data(), 0, dst_offset + offset, bytes, true);
+                read_time += read_done - start;
+                copy_time += std::chrono::steady_clock::now() - read_done;
+                offset += bytes;
+            }
+        }
         if (perf) {
-            const auto t2 = std::chrono::steady_clock::now();
-            perf->disk_io_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count()), std::memory_order_relaxed);
-            perf->gpu_copy_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(t2 - t1).count()),
-                                        std::memory_order_relaxed);
+            perf->disk_io_ns.fetch_add(static_cast<uint64_t>(read_time.count()), std::memory_order_relaxed);
+            perf->gpu_copy_ns.fetch_add(static_cast<uint64_t>(copy_time.count()), std::memory_order_relaxed);
             perf->tensor_load_count.fetch_add(1, std::memory_order_relaxed);
         }
     }
@@ -189,7 +238,7 @@ std::vector<cldnn::event::ptr> fill_weights_memory_async(cldnn::stream& transfer
                                                          LookaheadStagingPool* staging_pool,
                                                          bool defer_completion,
                                                          const cl::CommandQueue* copy_queue) {
-    OPENVINO_ASSERT(!defer_completion || staging_pool, "Deferred LES uploads require persistent staging");
+    OPENVINO_ASSERT(!defer_completion || staging_pool != nullptr, "Deferred LES uploads require persistent staging");
     constexpr size_t chunk_bytes = LookaheadStagingPool::chunk_bytes;
     struct ReadPlan {
         cldnn::memory::ptr memory;
@@ -216,17 +265,14 @@ std::vector<cldnn::event::ptr> fill_weights_memory_async(cldnn::stream& transfer
         }
     }
     LookaheadStagingPool local_pool;
-    auto& pool = staging_pool ? *staging_pool : local_pool;
+    auto& pool = staging_pool != nullptr ? *staging_pool : local_pool;
     auto& staging = pool.chunks;
     std::vector<cldnn::event::ptr> events;
     std::vector<cldnn::event::ptr> device_uploads;
     auto& cursor = pool.cursor;
     std::exception_ptr error;
     auto* perf = get_perf_counters();
-#ifdef OV_GPU_WITH_OCL_RT
-    const auto* direct_read_env = std::getenv("MOE_LES_IGPU_DIRECT_READ");
-    const bool direct_read = copy_queue && !defer_completion && direct_read_env && std::strcmp(direct_read_env, "1") == 0;
-#endif
+    bool stream_finished = false;
     const auto read = [&](char* destination, size_t bytes, size_t source) {
         const auto read_start = les_trace_enabled() ? les_device_time(transfer_stream) : 0;
         const auto host_read_start = perf ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -242,7 +288,7 @@ std::vector<cldnn::event::ptr> fill_weights_memory_async(cldnn::stream& transfer
     };
     const auto flush = [&] {
 #ifdef OV_GPU_WITH_OCL_RT
-        if (copy_queue) {
+        if (copy_queue != nullptr) {
             copy_queue->flush();
             return;
         }
@@ -251,7 +297,7 @@ std::vector<cldnn::event::ptr> fill_weights_memory_async(cldnn::stream& transfer
     };
     const auto copy = [&](const ReadPlan& plan, const void* host, size_t source, size_t destination, size_t bytes) -> cldnn::event::ptr {
 #ifdef OV_GPU_WITH_OCL_RT
-        if (copy_queue) {
+        if (copy_queue != nullptr) {
             const auto& usm = dynamic_cast<const cldnn::ocl::ocl_stream&>(transfer_stream).get_usm_helper();
             const auto* src_buffer = dynamic_cast<const cldnn::ocl::gpu_buffer*>(plan.source_memory.get());
             const auto* dst_buffer = dynamic_cast<const cldnn::ocl::gpu_buffer*>(plan.memory.get());
@@ -300,9 +346,11 @@ std::vector<cldnn::event::ptr> fill_weights_memory_async(cldnn::stream& transfer
                 flush();
                 continue;
             }
-#ifdef OV_GPU_WITH_OCL_RT
-            if (direct_read && plan.memory->get_allocation_type() == cldnn::allocation_type::usm_host &&
-                plan.memory->get_engine()->get_device_info().dev_type == cldnn::device_type::integrated_gpu) {
+            if (can_read_weights_directly(*plan.memory)) {
+                if (copy_queue == nullptr && !stream_finished) {
+                    transfer_stream.finish();
+                    stream_finished = true;
+                }
                 read(static_cast<char*>(plan.memory->buffer_ptr()) + plan.destination, plan.bytes, plan.source);
                 if (uploaded_bytes) {
                     *uploaded_bytes += plan.bytes;
@@ -312,7 +360,6 @@ std::vector<cldnn::event::ptr> fill_weights_memory_async(cldnn::stream& transfer
                 }
                 continue;
             }
-#endif
             for (size_t offset = 0; offset < plan.bytes;) {
                 auto& buffer = staging[cursor++ % staging.size()];
                 if (buffer.upload) {
@@ -321,10 +368,7 @@ std::vector<cldnn::event::ptr> fill_weights_memory_async(cldnn::stream& transfer
                 }
                 auto bytes = std::min(chunk_bytes, plan.bytes - offset);
                 if (!buffer.memory) {
-                    buffer.memory = plan.memory->get_engine()->allocate_memory(
-                        cldnn::layout{cldnn::data_types::u8, cldnn::format::bfyx, {1, 1, 1, static_cast<int32_t>(chunk_bytes)}},
-                        cldnn::allocation_type::usm_host,
-                        false);
+                    buffer.memory = allocate_weight_staging(*plan.memory->get_engine(), chunk_bytes);
                 }
                 cldnn::mem_lock<uint8_t, cldnn::mem_lock_type::write> payload(buffer.memory, transfer_stream);
                 read(reinterpret_cast<char*>(payload.data()), bytes, plan.source + offset);

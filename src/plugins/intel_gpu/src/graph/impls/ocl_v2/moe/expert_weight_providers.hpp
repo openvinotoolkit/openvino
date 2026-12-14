@@ -122,6 +122,7 @@ private:
     std::shared_ptr<LRUCache> _cache;
     std::string _metrics_name;
     moe_otd::ParallelWeightReader _weight_reader;
+    cldnn::memory::ptr _inline_staging;
     cldnn::moe_weights* _resident = nullptr;
     std::vector<moe_otd::SlicedTensor> _load_tensors;
     bool _bound = false;

@@ -107,7 +107,7 @@ void OffloadExpertWeightProvider::load(uint32_t expert, size_t slot, const Route
             }
         }
     }
-    moe_otd::fill_weights_memory(stream, _weight_reader, tensors, expert, slot);
+    moe_otd::fill_weights_memory(stream, _weight_reader, tensors, expert, slot, _inline_staging);
 }
 
 void OffloadExpertWeightProvider::configure_routed_views(const RoutedWeightViews& inputs, const RoutedWeightViews& slots) {
