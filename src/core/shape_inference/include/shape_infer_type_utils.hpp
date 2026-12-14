@@ -8,7 +8,6 @@
 #include <type_traits>
 #include <utility>
 
-#include "compare.hpp"
 #include "openvino/core/except.hpp"
 
 namespace ov {

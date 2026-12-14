@@ -5,7 +5,6 @@
 #include "openvino/op/clamp.hpp"
 
 #include "bound_evaluate.hpp"
-#include "compare.hpp"
 #include "element_visitor.hpp"
 #include "itt.hpp"
 #include "openvino/reference/clamp.hpp"

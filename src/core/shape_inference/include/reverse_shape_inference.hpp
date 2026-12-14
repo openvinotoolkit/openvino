@@ -5,6 +5,7 @@
 
 #include <openvino/op/reverse.hpp>
 
+#include "compare.hpp"
 #include "utils.hpp"
 
 namespace ov {

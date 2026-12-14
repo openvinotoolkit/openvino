@@ -6,7 +6,6 @@
 
 #include <utility>
 
-#include "compare.hpp"
 #include "dimension_util.hpp"
 #include "openvino/op/reorg_yolo.hpp"
 #include "utils.hpp"

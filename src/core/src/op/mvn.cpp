@@ -6,7 +6,6 @@
 
 #include <utility>
 
-#include "compare.hpp"
 #include "itt.hpp"
 #include "openvino/core/type/element_type_traits.hpp"
 #include "openvino/core/validation_util.hpp"

@@ -6,6 +6,7 @@
 
 #include <utility>
 
+#include "compare.hpp"
 #include "dimension_util.hpp"
 #include "openvino/op/adaptive_avg_pool.hpp"
 #include "openvino/op/adaptive_max_pool.hpp"
