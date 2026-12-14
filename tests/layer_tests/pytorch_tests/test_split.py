@@ -148,3 +148,31 @@ class TestSplitWithSizesComplex(PytorchLayerTest):
         self._test(*self.create_model(),
                    ie_device, precision, ir_version, trace_model=True,
                    fx_kind="aten.split_with_sizes.default")
+
+
+class TestSplitWithSizesSplitComplex(PytorchLayerTest):
+    # torch.complex is converted to a ComplexTypeMark with separate real and imaginary inputs
+    def _prepare_input(self):
+        return (self.random.randn(20, 3), self.random.randn(20, 3))
+
+    def create_model(self, dim):
+        class aten_split_with_sizes(torch.nn.Module):
+            def __init__(self, dim):
+                super().__init__()
+                self.dim = dim
+                self.sizes = [5, 5, 10] if dim == 0 else [1, 2]
+
+            def forward(self, x, y):
+                parts = torch.complex(x, y).split(self.sizes, dim=self.dim)
+                return tuple(torch.view_as_real(part) for part in parts)
+
+        return aten_split_with_sizes(dim), ["aten::complex", "aten::split_with_sizes"]
+
+    @pytest.mark.parametrize("dim", [0, 1, -1])
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
+    def test_split_with_sizes_split_complex(self, dim, ie_device, precision, ir_version):
+        self._test(*self.create_model(dim),
+                   ie_device, precision, ir_version, trace_model=True,
+                   fx_kind=["aten.complex", "aten.split_with_sizes.default"])

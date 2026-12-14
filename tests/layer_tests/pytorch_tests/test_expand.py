@@ -192,3 +192,32 @@ class TestComplexExpand(PytorchLayerTest):
     @pytest.mark.precommit_fx_backend
     def test_complex_expand(self, dims, ie_device, precision, ir_version):
         self._test(*self.create_model(dims), ie_device, precision, ir_version)
+
+
+class TestExpandSplitComplex(PytorchLayerTest):
+    # torch.complex is converted to a ComplexTypeMark with separate real and imaginary inputs
+    def _prepare_input(self):
+        return (self.random.randn(1, 3), self.random.randn(1, 3))
+
+    def create_model(self, dims):
+        import torch
+
+        class aten_expand(torch.nn.Module):
+            def __init__(self, dims):
+                super().__init__()
+                self.dims = dims
+
+            def forward(self, x, y):
+                return torch.view_as_real(torch.complex(x, y).expand(self.dims))
+
+        return aten_expand(dims), ["aten::complex", "aten::expand"]
+
+    @pytest.mark.parametrize("dims", [(4, 3),
+                                      (-1, -1),
+                                      (1, 2, 3),
+                                      (1, 2, 2, 3)])
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
+    def test_expand_split_complex(self, dims, ie_device, precision, ir_version):
+        self._test(*self.create_model(dims), ie_device, precision, ir_version)
