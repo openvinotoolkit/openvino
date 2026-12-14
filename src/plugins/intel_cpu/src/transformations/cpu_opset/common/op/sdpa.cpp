@@ -33,6 +33,50 @@ void ov::intel_cpu::ScaledDotProductAttentionWithKVCache::validate_and_infer_typ
     auto input_num = get_input_size();
     // [B, H, L1, S]
     auto q_ps = get_input_partial_shape(0);
+
+    if (m_config.has_valid_kv_lengths) {
+        NODE_VALIDATION_CHECK(this, !m_config.fuse_concat, "has_valid_kv_lengths cannot be combined with fuse_concat");
+        NODE_VALIDATION_CHECK(this, !m_config.input_BLHxS && !m_config.output_BLHxS);
+        NODE_VALIDATION_CHECK(this, m_config.permute_axes.empty());
+        NODE_VALIDATION_CHECK(this,
+                              input_num >= 4 && input_num <= 7,
+                              "Unexpected input count for SDPA with valid KV lengths: ",
+                              input_num);
+        const auto& k_ps = get_input_partial_shape(1);
+        const auto& v_ps = get_input_partial_shape(2);
+        const auto& valid_len_ps = get_input_partial_shape(input_num - 1);
+        NODE_VALIDATION_CHECK(this, q_ps.rank().is_static() && q_ps.size() == 4);
+        NODE_VALIDATION_CHECK(this, valid_len_ps.rank().is_static());
+        NODE_VALIDATION_CHECK(this, get_input_element_type(input_num - 1).is_integral_number());
+        if (k_ps.rank().is_static()) {
+            NODE_VALIDATION_CHECK(this, k_ps.size() == 4);
+            if (q_ps[1].is_static() && k_ps[1].is_static()) {
+                NODE_VALIDATION_CHECK(this,
+                                      k_ps[1].get_length() > 0 && q_ps[1].get_length() % k_ps[1].get_length() == 0,
+                                      "key head count is incompatible with query head count");
+            }
+        }
+        if (v_ps.rank().is_static()) {
+            NODE_VALIDATION_CHECK(this, v_ps.size() == 4);
+            if (q_ps[1].is_static() && v_ps[1].is_static()) {
+                NODE_VALIDATION_CHECK(this,
+                                      v_ps[1].get_length() > 0 && q_ps[1].get_length() % v_ps[1].get_length() == 0,
+                                      "value head count is incompatible with query head count");
+            }
+        }
+        if (k_ps.rank().is_static() && v_ps.rank().is_static() && k_ps[1].is_static() && v_ps[1].is_static()) {
+            NODE_VALIDATION_CHECK(this,
+                                  k_ps[1].get_length() == v_ps[1].get_length(),
+                                  "key and value head counts must match");
+        }
+        auto output_logits = q_ps;
+        if (v_ps.rank().is_static()) {
+            output_logits[3] = v_ps[3];
+        }
+        set_output_type(0, get_input_element_type(0), output_logits);
+        return;
+    }
+
     // [B, H, L0, S]
     auto past_k_ps = get_input_partial_shape(input_num - 2);
     auto past_v_ps = get_input_partial_shape(input_num - 1);
@@ -106,6 +150,7 @@ bool ov::intel_cpu::ScaledDotProductAttentionWithKVCache::visit_attributes(ov::A
     visitor.on_attribute("fuse_causal_attn", m_config.fuse_causal_attn);
     visitor.on_attribute("is_causal", m_config.is_causal);
     visitor.on_attribute("fuse_concat", m_config.fuse_concat);
+    visitor.on_attribute("has_valid_kv_lengths", m_config.has_valid_kv_lengths);
     visitor.on_attribute("permute_axes", m_config.permute_axes);
     visitor.finish_structure();
     return true;
