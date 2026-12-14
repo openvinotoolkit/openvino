@@ -109,6 +109,8 @@ ov::Output<ov::Node> build_causal_mask(const ov::Output<ov::Node>& Q,
 ///                              semantics (finite mask_filter_value, no zero-row guard).
 /// \param softmax_precision     When static and different from the score type, the softmax is computed in
 ///                              this type and its result is cast back to the score type.
+/// \param scale_inputs          When true (ONNX Attention), Q and K are each scaled by sqrt(scale) before
+///                              Q @ K^T; otherwise (ONNX Runtime MultiHeadAttention) the product is scaled.
 /// \return A two-element OutputVector: {attention_output, qk_intermediate_or_empty}.
 ov::OutputVector build_manual_attention(const ov::Output<ov::Node>& Q,
                                         const ov::Output<ov::Node>& K,
@@ -118,6 +120,7 @@ ov::OutputVector build_manual_attention(const ov::Output<ov::Node>& Q,
                                         float softcap,
                                         int64_t qk_matmul_output_mode,
                                         bool include_safe_softmax = true,
-                                        const ov::element::Type& softmax_precision = ov::element::dynamic);
+                                        const ov::element::Type& softmax_precision = ov::element::dynamic,
+                                        bool scale_inputs = false);
 
 }  // namespace ov::frontend::onnx::attention

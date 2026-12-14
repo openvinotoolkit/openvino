@@ -392,7 +392,8 @@ static ov::OutputVector attention_common(const ov::frontend::onnx::Node& node, i
                                               softcap,
                                               qk_matmul_output_mode,
                                               true /*include_safe_softmax*/,
-                                              softmax_precision);
+                                              softmax_precision,
+                                              true /*scale_inputs*/);
         Y = results[0];
         if (results[1].get_node())
             qk_debug_output = results[1];
