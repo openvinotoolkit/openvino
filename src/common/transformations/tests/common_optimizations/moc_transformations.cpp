@@ -61,7 +61,7 @@ std::shared_ptr<ov::Node> make_dq_weights(const ov::element::Type& quant_type,
     return mul;
 }
 
-// Oversized-kernel pooling as lowered from PyTorch nn.AvgPool2d(9, ceil_mode=True) over a 7x7 input.
+// nn.AvgPool2d(9, ceil_mode=True) over a 7x7 input, padded at the end to fit the kernel.
 std::shared_ptr<Model> make_oversized_avg_pool_model() {
     auto input = std::make_shared<v0::Parameter>(element::f32, Shape{1, 3, 7, 7});
     auto pool = std::make_shared<ov::op::v14::AvgPool>(input,

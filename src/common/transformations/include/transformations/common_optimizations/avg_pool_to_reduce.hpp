@@ -15,10 +15,11 @@ class TRANSFORMATIONS_API AvgPoolToReduce;
  * @ingroup ov_transformation_common_api
  * @brief Replaces an AvgPool whose single window covers the whole input with an oversized kernel by ReduceMean.
  *
- * Frameworks such as PyTorch clip a pooling kernel larger than the input to the input, so their frontends extend
- * the AvgPool with excluded end padding to make the kernel fit. With static spatial dimensions the result is one
- * window averaging every input element, which ReduceMean computes without scanning kernel positions that only
- * cover padding. The replacement holds only for the current input shape, so MOC applies it only with use_shapes.
+ * Targets graphs where excluded end padding already makes a kernel larger than the input fit, which is how a
+ * clipped oversized kernel (e.g. PyTorch ceil-mode pooling) can be expressed with AvgPool. With static spatial
+ * dimensions the result is one window averaging every input element, which ReduceMean computes without scanning
+ * kernel positions that only cover padding. The replacement holds only for the current input shape, so MOC applies
+ * it only with use_shapes.
  *
  * Before:                                      After:
  *
