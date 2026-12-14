@@ -36,6 +36,7 @@
 #include "openvino/pass/manager.hpp"
 #include "transformations/convert_precision.hpp"
 #include "transformations/fp16_compression/align_mixed_fp32_fp16_types.hpp"
+#include "transformations/fp16_compression/mark_floatpoint_range.hpp"
 #include "transformations/fp16_compression/mark_subgraphs_to_keep_in_mixed_precision.hpp"
 #include "transformations/rt_info/disable_precision_conversion.hpp"
 
@@ -1404,56 +1405,110 @@ protected:
         manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
         manager.register_pass<pass::AlignMixedFP32FP16Types>();
     }
-};
 
-// TensorIterator, because FunctionsComparator compares the bodies of SubGraphOp only
-std::shared_ptr<Model> wrapIntoTensorIterator(const std::shared_ptr<Parameter>& body_param,
-                                              const std::shared_ptr<Result>& body_result,
-                                              bool is_marked) {
-    auto input = make_shared<Parameter>(element::f32, Shape{2, 1, 4});
-    auto tensor_iterator = make_shared<TensorIterator>();
-    tensor_iterator->set_body(make_shared<Model>(OutputVector{body_result}, ParameterVector{body_param}));
-    tensor_iterator->set_sliced_input(body_param, input, 0, 1, 1, -1, 0);
-    auto output = tensor_iterator->get_concatenated_slices(body_result, 0, 1, 1, -1, 0);
-    if (is_marked) {
-        // ConvertPrecision still enters the body of such a node, when another conversion pair is left for it
-        disable_conversion(tensor_iterator, element::f32, element::f16);
+    // Exp -> ReduceMean is a precision-sensitive path
+    static std::shared_ptr<Model> getModel(bool is_marked) {
+        auto param = make_shared<Parameter>(element::f32, Shape{1, 1, 4});
+        auto exp = make_shared<Exp>(param);
+        auto mean = make_shared<ReduceMean>(exp, Constant::create(element::i64, Shape{1}, {2}), true);
+        return wrapIntoTensorIterator(param, make_shared<Result>(mean), is_marked);
     }
-    return make_shared<Model>(OutputVector{make_shared<Result>(output)}, ParameterVector{input});
-}
 
-// Exp -> ReduceMean is a precision-sensitive path
-std::shared_ptr<Model> getTensorIteratorModel(bool is_marked) {
-    auto param = make_shared<Parameter>(element::f32, Shape{1, 1, 4});
-    auto exp = make_shared<Exp>(param);
-    auto mean = make_shared<ReduceMean>(exp, Constant::create(element::i64, Shape{1}, {2}), true);
-    return wrapIntoTensorIterator(param, make_shared<Result>(mean), is_marked);
-}
+    static std::shared_ptr<Model> getModelRef(bool is_marked) {
+        auto param = make_shared<Parameter>(element::f32, Shape{1, 1, 4});
+        auto decompressed_to_f32 = make_shared<Convert>(param, element::f32);
+        disable_conversion(decompressed_to_f32, element::f16);
+        pass::disable_constant_folding(decompressed_to_f32);
+        auto exp = make_shared<Exp>(decompressed_to_f32);
+        disable_conversion(exp, element::f16);
+        auto mean = make_shared<ReduceMean>(exp, Constant::create(element::i64, Shape{1}, {2}), true);
+        disable_conversion(mean, element::f16);
+        auto compressed_to_f16 = make_shared<Convert>(mean, element::f32);
+        pass::disable_constant_folding(compressed_to_f16);
+        return wrapIntoTensorIterator(param, make_shared<Result>(compressed_to_f16), is_marked);
+    }
 
-std::shared_ptr<Model> getTensorIteratorModelRef(bool is_marked) {
-    auto param = make_shared<Parameter>(element::f32, Shape{1, 1, 4});
-    auto decompressed_to_f32 = make_shared<Convert>(param, element::f32);
-    disable_conversion(decompressed_to_f32, element::f16);
-    pass::disable_constant_folding(decompressed_to_f32);
-    auto exp = make_shared<Exp>(decompressed_to_f32);
-    disable_conversion(exp, element::f16);
-    auto mean = make_shared<ReduceMean>(exp, Constant::create(element::i64, Shape{1}, {2}), true);
-    disable_conversion(mean, element::f16);
-    auto compressed_to_f16 = make_shared<Convert>(mean, element::f32);
-    pass::disable_constant_folding(compressed_to_f16);
-    return wrapIntoTensorIterator(param, make_shared<Result>(compressed_to_f16), is_marked);
-}
+private:
+    // TensorIterator, because FunctionsComparator compares the bodies of SubGraphOp only
+    static std::shared_ptr<Model> wrapIntoTensorIterator(const std::shared_ptr<Parameter>& body_param,
+                                                         const std::shared_ptr<Result>& body_result,
+                                                         bool is_marked) {
+        auto input = make_shared<Parameter>(element::f32, Shape{2, 1, 4});
+        auto tensor_iterator = make_shared<TensorIterator>();
+        tensor_iterator->set_body(make_shared<Model>(OutputVector{body_result}, ParameterVector{body_param}));
+        tensor_iterator->set_sliced_input(body_param, input, 0, 1, 1, -1, 0);
+        auto output = tensor_iterator->get_concatenated_slices(body_result, 0, 1, 1, -1, 0);
+        if (is_marked) {
+            // ConvertPrecision still enters the body of such a node, when another conversion pair is left for it
+            disable_conversion(tensor_iterator, element::f32, element::f16);
+        }
+        return make_shared<Model>(OutputVector{make_shared<Result>(output)}, ParameterVector{input});
+    }
+};
 
 }  // namespace
 
 TEST_F(MarkAndAlignTests, ProcessBodyOfTensorIterator) {
-    model = getTensorIteratorModel(false);
-    model_ref = getTensorIteratorModelRef(false);
+    model = getModel(false);
+    model_ref = getModelRef(false);
 }
 
 TEST_F(MarkAndAlignTests, ProcessBodyOfMarkedTensorIterator) {
-    model = getTensorIteratorModel(true);
-    model_ref = getTensorIteratorModelRef(true);
+    model = getModel(true);
+    model_ref = getModelRef(true);
+}
+
+namespace {
+
+class MarkSugraphsTests : public TransformationTestsF {
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+    }
+
+    void TearDown() override {
+        TransformationTestsF::TearDown();
+        // FunctionsComparator reports only the rt_info keys of model_ref that are missing in model,
+        // so a temporary key left in the transformed body is not detected by the comparison
+        for (const auto& node : model->get_ops()) {
+            if (const auto tensor_iterator = as_type_ptr<TensorIterator>(node)) {
+                for (const auto& body_node : tensor_iterator->get_function()->get_ops()) {
+                    EXPECT_FALSE(pass::is_range_path(body_node)) << body_node;
+                }
+            }
+        }
+    }
+
+    // The body has no f32, but the parent has
+    static std::shared_ptr<Model> getModel(bool is_marked) {
+        auto body_param = make_shared<Parameter>(element::bf16, Shape{1, 1, 4});
+        auto begin = Constant::create(element::bf16, Shape{}, {0.f});
+        auto end = Constant::create(element::bf16, Shape{}, {8.f});
+        auto step = Constant::create(element::bf16, Shape{}, {1.f});
+        auto range = make_shared<op::v4::Range>(begin, end, step, element::bf16);
+        if (is_marked) {
+            for (const auto& node : NodeVector{begin, end, step, range}) {
+                disable_conversion(node, element::f16);
+            }
+        }
+        auto body_result = make_shared<Result>(range);
+        auto tensor_iterator = make_shared<TensorIterator>();
+        tensor_iterator->set_body(make_shared<Model>(OutputVector{body_result}, ParameterVector{body_param}));
+        auto input = make_shared<Parameter>(element::bf16, Shape{2, 1, 4});
+        tensor_iterator->set_sliced_input(body_param, input, 0, 1, 1, -1, 0);
+        auto output = tensor_iterator->get_iter_value(body_result, -1);
+        auto f32_param = make_shared<Parameter>(element::f32, Shape{1});
+        return make_shared<Model>(OutputVector{make_shared<Result>(output), make_shared<Result>(f32_param)},
+                                  ParameterVector{input, f32_param});
+    }
+};
+
+}  // namespace
+
+TEST_F(MarkSugraphsTests, ErasesTemporaryMarkersInBodyWithoutF32) {
+    model = getModel(false);
+    model_ref = getModel(true);
 }
 
 struct NoF32Case {
