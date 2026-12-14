@@ -577,6 +577,68 @@ TEST(GroupQueryAttentionValues, padded_query_empty_past_keeps_total_sequence_len
     EXPECT_EQ(model->get_results()[2]->get_output_partial_shape(0), expected_shape);
 }
 
+namespace {
+// A plugin whose KV cache only writes a preallocated past in place.
+struct InPlaceOnlyDecomposition : pass::GroupQueryAttentionDecomposition {
+    op::internal::GroupQueryAttentionPresentKV present_kv_mode(
+        const std::shared_ptr<GroupQueryAttention>&) const override {
+        return op::internal::GroupQueryAttentionPresentKV::AUTO;
+    }
+};
+
+std::shared_ptr<Model> make_present_kv_model(op::internal::GroupQueryAttentionPresentKV present_kv) {
+    const auto query = std::make_shared<op::v0::Parameter>(element::f32, Shape{1, 4, 2, 8});
+    const auto key = std::make_shared<op::v0::Parameter>(element::f32, Shape{1, 2, 2, 8});
+    const auto value = std::make_shared<op::v0::Parameter>(element::f32, Shape{1, 2, 2, 8});
+    const auto past_key = std::make_shared<op::v0::Parameter>(element::f32, Shape{1, 2, 5, 8});
+    const auto past_value = std::make_shared<op::v0::Parameter>(element::f32, Shape{1, 2, 5, 8});
+    const auto seqlens_k = std::make_shared<op::v0::Parameter>(element::i32, Shape{1});
+    const auto total_length = std::make_shared<op::v0::Parameter>(element::i32, Shape{});
+    const auto empty = op::v0::Constant::create(element::dynamic, Shape{0}, {});
+    OutputVector args{query, key, value, past_key, past_value, seqlens_k, total_length};
+    args.resize(16, empty);
+    const auto gqa = std::make_shared<GroupQueryAttention>(args,
+                                                           4,
+                                                           2,
+                                                           0.0f,
+                                                           false,
+                                                           false,
+                                                           0,
+                                                           op::internal::GroupQueryAttentionQuantType::NONE,
+                                                           op::internal::GroupQueryAttentionQuantType::NONE,
+                                                           -1,
+                                                           false,
+                                                           false,
+                                                           true,
+                                                           0.0f,
+                                                           1e-6f,
+                                                           op::internal::GroupQueryAttentionQKOutput::NONE,
+                                                           present_kv);
+    return std::make_shared<Model>(gqa->outputs(),
+                                   ParameterVector{query, key, value, past_key, past_value, seqlens_k, total_length});
+}
+}  // namespace
+
+TEST(GroupQueryAttentionValues, present_kv_mode_sizes_present_and_is_overridable) {
+    using op::internal::GroupQueryAttentionPresentKV;
+    auto growing = make_present_kv_model(GroupQueryAttentionPresentKV::GROWING);
+    decompose(growing);
+    EXPECT_EQ(growing->get_results()[1]->get_output_partial_shape(0), (PartialShape{1, 2, 7, 8}));
+    EXPECT_EQ(growing->get_results()[2]->get_output_partial_shape(0), (PartialShape{1, 2, 7, 8}));
+
+    auto runtime = make_present_kv_model(GroupQueryAttentionPresentKV::RUNTIME);
+    decompose(runtime);
+    EXPECT_TRUE(runtime->get_results()[1]->get_output_partial_shape(0)[2].is_dynamic());
+    EXPECT_GT(count_ops_of_type<op::v8::Slice>(runtime), 0u);
+
+    auto in_place = make_present_kv_model(GroupQueryAttentionPresentKV::GROWING);
+    pass::Manager manager;
+    manager.register_pass<InPlaceOnlyDecomposition>();
+    manager.run_passes(in_place);
+    EXPECT_EQ(in_place->get_results()[1]->get_output_partial_shape(0), (PartialShape{1, 2, 5, 8}));
+    EXPECT_EQ(in_place->get_results()[2]->get_output_partial_shape(0), (PartialShape{1, 2, 5, 8}));
+}
+
 TEST(GroupQueryAttentionValues, absent_past_returns_current_kv_as_present) {
     const auto query = std::make_shared<op::v0::Parameter>(element::f32, Shape{1, 4, 3, 8});
     const auto key = std::make_shared<op::v0::Parameter>(element::f32, Shape{1, 2, 3, 8});

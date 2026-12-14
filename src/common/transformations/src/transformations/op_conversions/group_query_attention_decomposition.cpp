@@ -65,6 +65,7 @@ namespace v3 = ov::op::v3;
 namespace v4 = ov::op::v4;
 namespace v5 = ov::op::v5;
 namespace v8 = ov::op::v8;
+namespace v12 = ov::op::v12;
 namespace v13 = ov::op::v13;
 namespace v15 = ov::op::v15;
 
@@ -90,6 +91,10 @@ ov::pass::GroupQueryAttentionDecomposition::GroupQueryAttentionDecomposition() {
         if (node == nullptr || transformation_callback(node)) {
             return false;
         }
+        if (const auto present_kv = present_kv_mode(node); present_kv != node->get_effective_present_kv()) {
+            node->set_present_kv(present_kv);
+            node->validate_and_infer_types();
+        }
 
         auto new_output_node = decompose(node);
         ov::replace_node(node, new_output_node);
@@ -98,6 +103,11 @@ ov::pass::GroupQueryAttentionDecomposition::GroupQueryAttentionDecomposition() {
 
     auto m = std::make_shared<Matcher>(pattern_node, matcher_name);
     register_matcher(m, callback);
+}
+
+ov::op::internal::GroupQueryAttentionPresentKV ov::pass::GroupQueryAttentionDecomposition::present_kv_mode(
+    const std::shared_ptr<ov::op::internal::GroupQueryAttention>& node) const {
+    return node->get_effective_present_kv();
 }
 
 std::unique_ptr<ov::pass::GroupQueryAttentionDecomposition::KVCacheMetadata>
@@ -143,6 +153,19 @@ ov::OutputVector ov::pass::GroupQueryAttentionDecomposition::decompose(
         past_value = get_input(GQAInputs::PAST_VALUE);
     }
     auto seqlens_k = get_input(GQAInputs::SEQLENS_K);
+
+    // A present longer than the preallocated past: give the past kv_sequence_length zero rows of headroom so the
+    // in-place write below stays on a static buffer; RUNTIME trims present to its runtime length afterwards.
+    const auto present_kv = node->get_effective_present_kv();
+    if (present_kv != ov::op::internal::GroupQueryAttentionPresentKV::AUTO) {
+        const auto headroom =
+            node->get_output_partial_shape(1)[2].get_max_length() - past_key.get_partial_shape()[2].get_length();
+        const auto pads_begin = register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{4}, {0, 0, 0, 0}));
+        const auto pads_end = register_new_node(
+            v0::Constant::create(ov::element::i64, ov::Shape{4}, std::vector<int64_t>{0, 0, headroom, 0}));
+        past_key = register_new_node<v12::Pad>(past_key, pads_begin, pads_end, ov::op::PadMode::CONSTANT);
+        past_value = register_new_node<v12::Pad>(past_value, pads_begin, pads_end, ov::op::PadMode::CONSTANT);
+    }
 
     const auto metadata = create_metadata();
 
@@ -383,6 +406,19 @@ ov::OutputVector ov::pass::GroupQueryAttentionDecomposition::decompose(
         present_v = cache.present_value;
         mask_past_seqlen = cache.mask_past_seqlen;
         bias_col_offset = cache.bias_col_offset;
+    }
+    if (present_kv == ov::op::internal::GroupQueryAttentionPresentKV::RUNTIME) {
+        const auto one = register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{1}, {1}));
+        const auto total = register_new_node<v1::Reshape>(
+            register_new_node<v0::Convert>(get_input(GQAInputs::TOTAL_SEQUENCE_LENGTH), ov::element::i64),
+            one,
+            false);
+        const auto past_rows = register_new_node(v0::Constant::create(
+            ov::element::i64,
+            ov::Shape{1},
+            {node->get_input_partial_shape(static_cast<size_t>(GQAInputs::PAST_KEY))[2].get_length()}));
+        present_k = resize_kv_to_capacity(past_rows, present_k, total);
+        present_v = resize_kv_to_capacity(past_rows, present_v, total);
     }
 
     // The explicit attention chain consumes plain (dequantized) K/V, so plugins must not keep a compressed KV for it.

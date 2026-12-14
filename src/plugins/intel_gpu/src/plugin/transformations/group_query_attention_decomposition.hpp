@@ -18,6 +18,7 @@ protected:
     struct StatelessKVMetadata;
 
     std::unique_ptr<KVCacheMetadata> create_metadata() override;
+    ov::op::internal::GroupQueryAttentionPresentKV present_kv_mode(const std::shared_ptr<ov::op::internal::GroupQueryAttention>& node) const override;
     KVCacheOutputs construct_kvcache(const std::shared_ptr<ov::op::internal::GroupQueryAttention>& node,
                                      const ov::Output<ov::Node>& past_key,
                                      const ov::Output<ov::Node>& past_value,

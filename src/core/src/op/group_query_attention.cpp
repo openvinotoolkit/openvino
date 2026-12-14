@@ -22,6 +22,10 @@ std::ostream& operator<<(std::ostream& s, const GroupQueryAttentionQKOutput& qk_
     return s << as_string(qk_output);
 }
 
+std::ostream& operator<<(std::ostream& s, const GroupQueryAttentionPresentKV& present_kv) {
+    return s << as_string(present_kv);
+}
+
 }  // namespace ov::op::internal
 
 namespace ov {
@@ -52,6 +56,19 @@ EnumNames<op::internal::GroupQueryAttentionQKOutput>::get() {
 
 AttributeAdapter<op::internal::GroupQueryAttentionQKOutput>::~AttributeAdapter() = default;
 
+template <>
+OPENVINO_API EnumNames<op::internal::GroupQueryAttentionPresentKV>&
+EnumNames<op::internal::GroupQueryAttentionPresentKV>::get() {
+    static auto enum_names = EnumNames<op::internal::GroupQueryAttentionPresentKV>(
+        "op::internal::GroupQueryAttentionPresentKV",
+        {{"AUTO", op::internal::GroupQueryAttentionPresentKV::AUTO},
+         {"GROWING", op::internal::GroupQueryAttentionPresentKV::GROWING},
+         {"RUNTIME", op::internal::GroupQueryAttentionPresentKV::RUNTIME}});
+    return enum_names;
+}
+
+AttributeAdapter<op::internal::GroupQueryAttentionPresentKV>::~AttributeAdapter() = default;
+
 }  // namespace ov
 
 namespace ov::op::internal {
@@ -71,7 +88,8 @@ GroupQueryAttention::GroupQueryAttention(const OutputVector& args,
                                          bool causal,
                                          float softcap,
                                          float qk_norm_epsilon,
-                                         GroupQueryAttentionQKOutput qk_output)
+                                         GroupQueryAttentionQKOutput qk_output,
+                                         GroupQueryAttentionPresentKV present_kv)
     : Op(args),
       m_num_heads(num_heads),
       m_kv_num_heads(kv_num_heads),
@@ -87,7 +105,8 @@ GroupQueryAttention::GroupQueryAttention(const OutputVector& args,
       m_causal(causal),
       m_softcap(softcap),
       m_qk_norm_epsilon(qk_norm_epsilon),
-      m_qk_output(qk_output) {
+      m_qk_output(qk_output),
+      m_present_kv(present_kv) {
     constructor_validate_and_infer_types();
 }
 
@@ -528,13 +547,24 @@ void GroupQueryAttention::validate_and_infer_types() {
             if (total_len_const && output_kv_len.is_static()) {
                 output_kv_len =
                     Dimension(std::max(output_kv_len.get_length(), total_len_const->cast_vector<int64_t>().at(0)));
-            } else if (!has_fixed_kv_capacity() || !ov::util::is_empty_constant_tensor(total_len_input)) {
-                // Without total_sequence_length a preallocated past is the whole capacity: present keeps its rows.
+            } else {
                 output_kv_len = Dimension::dynamic();
             }
         } else {
             output_kv_len += dynamic_kv_len ? key_ps[2] : sequence_len;
         }
+    } else if (const auto present_kv = get_effective_present_kv(); present_kv != GroupQueryAttentionPresentKV::AUTO) {
+        // ONNX Runtime's total_sequence_length is either <= past_rows or past_rows + kv_sequence_length here
+        // (CheckInputs in group_query_attention_helper.h), so past_rows + kv_sequence_length bounds the runtime length.
+        NODE_VALIDATION_CHECK(this,
+                              present_kv != GroupQueryAttentionPresentKV::RUNTIME ||
+                                  !ov::util::is_empty_constant_tensor(input_value(
+                                      static_cast<size_t>(GroupQueryAttentionInputs::TOTAL_SEQUENCE_LENGTH))),
+                              "GroupQueryAttention: a runtime-sized present requires total_sequence_length.");
+        const auto past_rows = output_kv_len.get_length();
+        const auto grown = past_rows + (key_ps.rank().is_static() ? key_ps[2] : sequence_len).get_length();
+        output_kv_len =
+            present_kv == GroupQueryAttentionPresentKV::GROWING ? Dimension(grown) : Dimension(past_rows, grown);
     }
     // ORT's CheckQuerySeqlens: a non-windowed cache must hold the whole padded chunk (output_kv_len is this op's
     // present/cache_capacity at this point).
@@ -584,6 +614,11 @@ bool GroupQueryAttention::has_fixed_kv_capacity() const {
     return past_ps[2].is_static() && past_ps[2].get_length() > 0 && query_ps[2].is_static() && static_key_len;
 }
 
+GroupQueryAttentionPresentKV GroupQueryAttention::get_effective_present_kv() const {
+    const bool applies = !m_sliding_window_cache && !has_query_seqlens() && !is_shared_kv() && has_fixed_kv_capacity();
+    return applies ? m_present_kv : GroupQueryAttentionPresentKV::AUTO;
+}
+
 bool GroupQueryAttention::has_qk_norm() const {
     const auto pos = static_cast<size_t>(GroupQueryAttentionInputs::Q_NORM_WEIGHT);
     return pos < get_input_size() && !ov::util::is_empty_constant_tensor(input_value(pos));
@@ -611,6 +646,7 @@ bool GroupQueryAttention::visit_attributes(AttributeVisitor& visitor) {
     visitor.on_attribute("smooth_softmax", m_smooth_softmax);
     visitor.on_attribute("softcap", m_softcap);
     visitor.on_attribute("v_quant_type", m_v_quant_type);
+    visitor.on_attribute("present_kv", m_present_kv);
     return true;
 }
 
@@ -632,7 +668,8 @@ std::shared_ptr<ov::Node> GroupQueryAttention::clone_with_new_inputs(const ov::O
                                                  m_causal,
                                                  m_softcap,
                                                  m_qk_norm_epsilon,
-                                                 m_qk_output);
+                                                 m_qk_output,
+                                                 m_present_kv);
 }
 
 }  // namespace ov::op::internal

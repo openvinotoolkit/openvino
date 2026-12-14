@@ -41,6 +41,10 @@ protected:
     };
 
     ov::OutputVector decompose(std::shared_ptr<ov::op::internal::GroupQueryAttention> node);
+    // Present KV mode this decomposition realizes for `node`; the op is re-inferred with it before decomposing.
+    // A plugin whose KV cache cannot honor a mode yet returns the one it implements.
+    virtual ov::op::internal::GroupQueryAttentionPresentKV present_kv_mode(
+        const std::shared_ptr<ov::op::internal::GroupQueryAttention>& node) const;
     virtual std::unique_ptr<KVCacheMetadata> create_metadata();
     virtual KVCacheOutputs construct_kvcache(const std::shared_ptr<ov::op::internal::GroupQueryAttention>& node,
                                              const ov::Output<ov::Node>& past_key,
