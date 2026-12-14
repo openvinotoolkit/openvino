@@ -33,7 +33,8 @@ MemoryPtr prepareWeightsMemory(const DnnlMemoryDescPtr& srcWeightDesc,
                                const WeightsSharing::Ptr& globalWeightCache,
                                const std::shared_ptr<std::unordered_map<std::string, MemoryPtr>>& privateWeightCache,
                                const std::shared_ptr<ThreadPool>& threadPool,
-                               bool needShiftSignedToUnsigned = false);
+                               bool needShiftSignedToUnsigned = false,
+                               bool* repacked = nullptr);
 
 bool isNonNegativeI8(const IMemory& mem);
 
