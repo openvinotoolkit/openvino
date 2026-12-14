@@ -19,6 +19,12 @@ public:
     void infer_async() override;
 
 protected:
+    // Predicts the real output shapes via the lazily created VM execution context (independent of the pipeline).
+    // Called from infer_async(), before setup_pipeline()/create_pipeline_impl(), so allocate_tensor() below can use
+    // the predicted shape right away.
+    void predict_output_shapes(std::vector<ov::Shape>& predictedShapes);
+    void check_tensor_and_predicted_shapes(const std::vector<ov::Shape>& predictedShapes);
+
     void create_pipeline_impl() override;
 
     // Base class's allocate_output_tensors() allocates outputs that are not yet allocated using this override, which
@@ -38,9 +44,6 @@ protected:
     // Overrides the base allocation-only implementation to also resize Level Zero output buffers to the
     // predicted shapes (merging the former update_tensor step) and refresh the graph arguments in one pass.
     void prepare_outputs() override;
-
-    void predict_output_shapes(std::vector<ov::Shape>& predictedShapes);
-    void check_tensor_and_predicted_shapes(const std::vector<ov::Shape>& predictedShapes);
 
     bool _isTensorChanged = false;
 

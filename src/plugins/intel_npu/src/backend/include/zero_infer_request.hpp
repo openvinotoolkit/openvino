@@ -74,7 +74,7 @@ protected:
      */
     ZeroInferRequest::FoundPort find_port(const ov::Output<const ov::Node>& port) const;
 
-    virtual void setup_pipeline();
+    void setup_pipeline();
     virtual void create_pipeline_impl();
 
     /**
