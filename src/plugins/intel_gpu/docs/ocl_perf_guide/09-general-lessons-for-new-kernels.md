@@ -101,7 +101,7 @@ Once a kernel is faster than its reference, the last 10% can sit at the large-si
 | `--device_suffix` missing on 2 GPUs | The iGPU (possibly with another implementation) runs, so it is not a measurement of your kernel | Select the dGPU (`--device_suffix=<n>`), check the dispatch name |
 | `setupvars.sh` wipes `"$@"` | Script arguments disappear | Save the arguments in a variable before sourcing |
 | `ocloc compile` writes `*.bin`/`*.spv` into the cwd | Stray files in the repository | Run it in a temporary directory |
-| GTPin without `-allow_sregs` exits 0 + no data | Mistaken for a successful collection | After collecting, confirm that events/PCs exist |
+| GTPin without `-allow_sregs 1` can exit 0 with no data (seen on low-spill variants) | Mistaken for a successful collection | After collecting, confirm that events/PCs exist |
 | Parent of the VTune result dir missing | The redirection fails before the GPU starts | `mkdir -p` |
 | Editing a running script | bash resumes at the old byte offset | Check whether it is running before editing |
 | Debug host + DEBUG_CAPS | e2e/host overhead values are unreliable | Use only device kernel time, or re-measure with Release |

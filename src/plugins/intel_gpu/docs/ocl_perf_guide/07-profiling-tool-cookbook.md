@@ -58,7 +58,7 @@ OV_GPU_DUMP_SOURCES_PATH=/abs/dir/ OV_GPU_MAX_KERNELS_PER_BATCH=1 \
   $BIN --device_suffix=<n> --gtest_filter=...
 ```
 
-- The path must be an **absolute path + trailing slash**. With `MAX_KERNELS_PER_BATCH=1` each kernel gets its own `.cl`/binary, which makes comparison easy.
+- Any directory works: the plugin appends a missing trailing `/`. An absolute path keeps the dump location independent of the working directory. While the path is set, OpenCL batches are built with an extra `-g -s <dumped file>` option. With `MAX_KERNELS_PER_BATCH=1` each kernel gets its own `.cl`/binary, which makes comparison easy.
 - **A kernel built on oneDNN microkernels cannot be reproduced from the OpenCL source alone.** Recompiling the source wrapper drops the fused GEMM that nGEN splices in, and accuracy FAILs. The first binary that CLIntercept saves right after `clBuildProgram` is also from before the splice and FAILs. The comparison baseline is the **final-linked native binary** of the exact kernel (`*_<hash>_GPU.bin`, empty build options).
 - Two kernels of one primitive (e.g. a prefill and a decode variant) can share the same hash file. Do not trust the hash alone; check the **kernel name inside the ELF** (`<kernel_name>`). Using the wrong one gave an argument error (`argument-52`) or invalid timing. Make the harness refuse to launch when the expected kernel's bytes are missing.
 

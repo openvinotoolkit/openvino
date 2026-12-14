@@ -236,7 +236,8 @@ holds elements (2i, 2i + 1) of one channel; the 16 element positions are the wor
 - **4 B address alignment is required.** DG2 (MEASURED): `block_read uint` with an odd row pitch gave wrong results (error 49), and
   `block_read_us` at a 2 B offset was also wrong.
 - Use the block read only when the pitch is even and the address 4 B aligned (and the tile is whole); otherwise fall back to a dword
-  load at `addr & ~3` followed by a shift. A fallback that loaded two `ushort`s was once compiled wrong for one tile on DG2.
+  load at `addr & ~3` followed by a shift. A fallback that loaded two `ushort`s was miscompiled on DG2 for some pitches / views
+  (the second row block was wrong, chapter 01 §11.2).
 
 ### 5.2 1D whole-tile read for rows shorter than 64 B (`intel_sub_group_block_read_uc16`)
 
