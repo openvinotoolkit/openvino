@@ -1,9 +1,13 @@
 // Copyright (C) 2018-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
+// Copyright (C) 2026 FUJITSU LIMITED
+//
 
 #pragma once
 
+#include <cmath>
+#include <cstring>
 #include <intel_gpu/primitives/activation.hpp>
 #include <intel_gpu/primitives/concatenation.hpp>
 #include <intel_gpu/primitives/data.hpp>
@@ -19,9 +23,8 @@
 #include <openvino/core/except.hpp>
 #include <openvino/reference/adaptive_rkv_diversity.hpp>
 #include <openvino/reference/xattention.hpp>
-#include <cmath>
-#include <cstring>
 #include <optional>
+#include <string>
 
 #include "common_utils/device_queries.hpp"
 #include "openvino/runtime/properties.hpp"
@@ -36,12 +39,18 @@
 #    define XATTENTION_DEBUG_VERBOSE 0
 #endif
 
+// The cuDNN backend is only configured for NVIDIA SYCL builds (see ENABLE_CUDNN_FOR_GPU); without
+// it no cuDNN implementation manager is registered, so the cuDNN suites have to skip.
+#ifndef OV_GPU_WITH_CUDNN
+#    define OV_GPU_WITH_CUDNN 0
+#endif
+
 /*
  * PagedAttention inputs:
  * [0]: query, shape: [batch_size_in_tokens, num_heads * head_size], type: f16
  * [1]: key, shape: [batch_size_in_tokens, num_kv_heads * head_size], type: f16
  * [2]: value, shape: [batch_size_in_tokens, num_kv_heads * head_size], type: f16
- * [3]: key_cache, shape: [num_blocks, num_kv_heads, head_size, block_size], type: f16 or i8
+ * [3]: key_cache, shape: [num_blocks, num_kv_heads, block_size, head_size], type: f16 or i8
  * [4]: value_cache, shape: [num_blocks, num_kv_heads, block_size, head_size], type: f16 or i8
  * [5]: past_lens, shape: [batch_size_in_sequences], type: i32
  * [6]: subsequence_begins, shape: [batch_size_in_sequences + 1], type: i32
@@ -2033,8 +2042,13 @@ public:
 
     struct gpu_outputs {
         std::map<cldnn::primitive_id, cldnn::network_output> outputs;
+        cldnn::memory::ptr key_mem;
+        cldnn::memory::ptr value_mem;
         cldnn::memory::ptr key_cache_mem;
         cldnn::memory::ptr value_cache_mem;
+        // Cache snapshot taken before the execution (used to check what an implementation wrote).
+        std::vector<ov::float16> key_cache_before;
+        std::vector<ov::float16> value_cache_before;
         cldnn::network::ptr network;
     };
 
@@ -2076,7 +2090,67 @@ public:
         }
     }
 
-    gpu_outputs run_gpu_inference(PagedAttentionManager& pam, T& p) {
+    // The cuDNN implementation is registered first, so it runs every configuration it accepts, on any
+    // device: it does not need a 16-wide sub-group. It rejects scores output, rotation, xattention,
+    // qq_bias, adaptive_rkv, sinks, token_type_ids, data padding, a non-f16 cache and a non-f16
+    // Q/K/V, and it needs scale_val, which a runtime scale (and omit_scale_val) leaves unset (see
+    // cudnn::PagedAttentionImplementationManager::validate_impl).
+    bool is_handled_by_cudnn(const T& p) const {
+        if (!OV_GPU_WITH_CUDNN)
+            return false;
+        if (tests::get_test_engine().get_device_info().vendor_id != cldnn::NVIDIA_VENDOR_ID)
+            return false;
+        if (p.scores_mode != ScoresMode::DISABLED || p.rotation_config.apply_rotation || p.has_xattention || p.has_qq_bias || p.has_adaptive_rkv ||
+            p.has_sink_input || p.token_type_ids.has_value() || p.dynamic_paddings || p.kv_cache_compression || p.runtime_scale_multiplier.has_value())
+            return false;
+        const auto qkv_precision = p.qkv_precision == ov::element::dynamic ? ov::element::f16 : p.qkv_precision;
+        const auto kv_cache_precision = p.kv_cache_precision == ov::element::dynamic ? ov::element::f16 : p.kv_cache_precision;
+        return qkv_precision == ov::element::f16 && kv_cache_precision == ov::element::f16 && !p.omit_scale_val;
+    }
+
+    // The OCL paged attention kernels need the Intel GPU kernel compiler, which this branch builds only
+    // for the Intel target. On the NVIDIA target the cuDNN implementation is the only one that can run.
+    static bool has_ocl_paged_attention() {
+        return tests::get_test_engine().get_device_info().vendor_id == cldnn::INTEL_VENDOR_ID;
+    }
+
+    bool has_runnable_implementation(const T& p) const {
+        return has_ocl_paged_attention() || is_handled_by_cudnn(p);
+    }
+
+    // Empty when an implementation can run this configuration, otherwise the reason to skip. Callers skip
+    // in the test body: GTEST_SKIP() only returns from the function that calls it, so a skip inside
+    // execute() would let the rest of the body run against outputs that were never produced.
+    std::string unrunnable_reason(const T& p) const {
+        if (has_runnable_implementation(p)) {
+            return {};
+        }
+        return "No paged_attention implementation available on this device: the optimized kernel requires a "
+               "16-wide sub-group and cuDNN does not support this configuration.";
+    }
+
+    // Binds the same data as a SYCL buffer, which a remote tensor can be.
+    cldnn::memory::ptr as_sycl_buffer(const cldnn::memory::ptr& src) {
+        auto buffer_mem = engine.allocate_memory(src->get_layout(), cldnn::allocation_type::sycl_buffer, false);
+        buffer_mem->copy_from(tests::get_test_stream(), *src, true);
+        return buffer_mem;
+    }
+
+    // XAttention keeps its cache in the CM layout; every other implementation uses the generic page order.
+    virtual cldnn::memory::ptr prepare_key_cache_memory(PagedAttentionManager& pam) {
+        if (pam.has_xattention) {
+            return pam.get_key_cache_memory_cm();
+        }
+        return pam.get_key_cache_memory();
+    }
+
+    virtual std::tuple<std::vector<ov::float16>, std::vector<ov::float16>, std::vector<ov::float16>> get_reference(PagedAttentionManager& pam,
+                                                                                                                   cldnn::memory::ptr key_cache_mem,
+                                                                                                                   cldnn::memory::ptr value_cache_mem) {
+        return PagedAttentionReference(pam).get_reference(key_cache_mem, value_cache_mem);
+    }
+
+    gpu_outputs run_gpu_inference(PagedAttentionManager& pam, T& p, size_t kv_input_byte_offset = 0, bool snapshot_cache = false, bool skip_execution = false) {
         gpu_outputs result;
 
         ov::element::Type kv_cache_precision = p.kv_cache_precision;
@@ -2167,23 +2241,56 @@ public:
             tolerance = (int4 && !p.reference_past_from_cache) ? 75e-3 : 25e-3;
         }
 
+        if (p.extra_block_indices > 0 && !pam.block_indices.empty()) {
+            // A shared prefix makes block_indices longer than the physical page count. The copies sit past
+            // the last sequence, so they are never referenced but the input does grow.
+            pam.block_indices.insert(pam.block_indices.end(), static_cast<size_t>(p.extra_block_indices), pam.block_indices.back());
+        }
+
         auto query_mem = pam.get_query_memory();
+        if (p.buffer_backed_query) {
+            query_mem = as_sycl_buffer(query_mem);
+        }
         auto key_mem = pam.get_key_memory();
         auto value_mem = pam.get_value_memory();
 
-        if (p.has_xattention) {
-            result.key_cache_mem = pam.get_key_cache_memory_cm();
-        } else {
-            result.key_cache_mem = pam.get_key_cache_memory();
+        if (kv_input_byte_offset != 0) {
+            // Cover an input buffer that is only element aligned, not 16-byte aligned.
+            auto make_offset_usm = [&](const cldnn::memory::ptr& source) {
+                const auto parent_layout =
+                    cldnn::layout{{static_cast<int64_t>(source->size() + kv_input_byte_offset)}, cldnn::data_types::u8, cldnn::format::bfyx};
+                auto parent = engine.allocate_memory(parent_layout, cldnn::allocation_type::usm_device, false);
+                auto subbuffer = engine.create_subbuffer(*parent, source->get_layout(), kv_input_byte_offset);
+                subbuffer->copy_from(tests::get_test_stream(), *source, true);
+                return subbuffer;
+            };
+            key_mem = make_offset_usm(key_mem);
+            value_mem = make_offset_usm(value_mem);
         }
+
+        result.key_cache_mem = prepare_key_cache_memory(pam);
         result.value_cache_mem = pam.get_value_cache_memory();
         if (p.poison_cache_tail)
             pam.poison_unwritten_cache_slots(result.key_cache_mem, result.value_cache_mem);
+
+        result.key_mem = key_mem;
+        result.value_mem = value_mem;
+
+        if (snapshot_cache) {
+            cldnn::mem_lock<ov::float16, cldnn::mem_lock_type::read> key_cache(result.key_cache_mem, tests::get_test_stream());
+            cldnn::mem_lock<ov::float16, cldnn::mem_lock_type::read> value_cache(result.value_cache_mem, tests::get_test_stream());
+            result.key_cache_before.assign(key_cache.begin(), key_cache.end());
+            result.value_cache_before.assign(value_cache.begin(), value_cache.end());
+        }
 
         auto past_lens_mem = pam.get_past_lens_memory();
         auto subsequence_begins_mem = pam.get_subsequence_begins_memory();
         auto block_indices_mem = pam.get_block_indices_memory();
         auto block_indices_begins_mem = pam.get_block_indices_begins_memory();
+        if (p.buffer_backed_metadata) {
+            block_indices_mem = as_sycl_buffer(block_indices_mem);
+            block_indices_begins_mem = as_sycl_buffer(block_indices_begins_mem);
+        }
 
         auto scale_mem = pam.get_scale_memory();
         auto sliding_window_mem = pam.get_sliding_window_memory();
@@ -2362,7 +2469,7 @@ public:
         pa_prim.kv_heads_num = p.num_kv_heads;
         pa_prim.heads_num = p.num_heads;
         // Left unset for a runtime-scale case, so that the kernels read the scale memory (f16) instead of a jit literal.
-        if (p.runtime_scale_multiplier.has_value()) {
+        if (p.runtime_scale_multiplier.has_value() || p.omit_scale_val) {
             pa_prim.scale_val = std::nullopt;
         } else {
             pa_prim.scale_val = pam.get_default_scale();
@@ -2487,6 +2594,11 @@ public:
         last_block_indices = pam.block_indices;
         last_block_indices_begins = pam.block_indices_begins;
 
+        result.network = network;
+        if (skip_execution) {
+            return result;
+        }
+
         // Perf cases queue the network several times back to back: one isolated call leaves an iGPU at a low clock (PTL-H:
         // 7.1-19 ms for one 4907-token PREFILL that takes 8.3 ms inside a model). Same inputs every time, so the stage and
         // the cache contents do not change; read the minimum / average per kernel from cliloader -d -dv.
@@ -2496,7 +2608,6 @@ public:
             }
         }
         result.outputs = network->execute();
-        result.network = network;
 
         last_output_data_mem = result.outputs.at("output_data").get_memory();
 
@@ -2504,6 +2615,8 @@ public:
     }
 
     void execute(T& p, bool run_reference = true) {
+        ASSERT_TRUE(has_runnable_implementation(p)) << "The caller must skip with unrunnable_reason()";
+
         ASSERT_TRUE(this->pam.has_value());
         auto& pam = *this->pam;
 
@@ -2534,7 +2647,7 @@ public:
         // because they use different layouts (key cache is [N,K,H,B] in OCL vs [N,K,B,H] in CM)
         verify_cm_kv_cache_write(p);
 
-        auto ref_data = PagedAttentionReference(pam).get_reference(result.key_cache_mem, result.value_cache_mem);
+        auto ref_data = get_reference(pam, result.key_cache_mem, result.value_cache_mem);
         if (p.has_xattention) {
             compare_xattention(output_data_mem, output_scores_mem, ref_data, p.num_heads, p.k_head_size);
         } else {
@@ -3313,6 +3426,8 @@ struct paged_attention_test_params {
     bool force_flashattn_v2 = false;
     // When true, disables micro SDPA (GPU_ENABLE_SDPA_MICRO=false) so the OCL kernels run.
     bool disable_sdpa_micro = false;
+    // When true, the paged_attention primitive is created without scale_val, so cuDNN must reject it.
+    bool omit_scale_val = false;
 
     // Replaces generated Key inputs with zeros and validates BY_CHANNEL cache scales.
     bool zero_key_data = false;
@@ -3343,6 +3458,13 @@ struct paged_attention_test_params {
     // Fails on the SG16 arms for a documented reason ("Known issues" in docs/sdpa_ocl.md), so it is skipped there; xe_hpg
     // still runs it.
     bool sg16_known_issue = false;
+
+    // Allocates the query as a SYCL buffer instead of USM memory.
+    bool buffer_backed_query = false;
+    // Allocates block_indices and block_indices_begins as SYCL buffers instead of USM memory.
+    bool buffer_backed_metadata = false;
+    // Appends this many copies of the last block index, as a shared prefix does.
+    int extra_block_indices = 0;
 };
 
 const auto ENABLE_CACHE_COMPRESSION = true;

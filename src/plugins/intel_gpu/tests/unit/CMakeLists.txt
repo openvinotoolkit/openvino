@@ -86,6 +86,12 @@ ov_add_test_target(
 ov_set_threading_interface_for(${TARGET_NAME})
 ov_gpu_set_runtime_interface_for(${TARGET_NAME} RUNTIME ${OV_GPU_TESTS_RT})
 
+# The cuDNN paged attention cases are only meaningful when the cuDNN backend is part of this build;
+# without this switch they skip instead of failing in a build that has no cuDNN manager registered.
+if(OV_GPU_WITH_CUDNN)
+    target_compile_definitions(${TARGET_NAME} PRIVATE OV_GPU_WITH_CUDNN=1)
+endif()
+
 set_target_properties(${TARGET_NAME} PROPERTIES INTERPROCEDURAL_OPTIMIZATION_RELEASE ${ENABLE_LTO})
 
 if(WIN32)
