@@ -36,8 +36,8 @@
 #include "onnx_utils.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert_like.hpp"
-#include "openvino/op/less_eq.hpp"
 #include "openvino/op/less.hpp"
+#include "openvino/op/less_eq.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/prelu.hpp"
 #include "openvino/op/random_uniform.hpp"
@@ -10255,6 +10255,31 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_attention_opset23_softmax_precision_fl
     test_case.add_input<ov::float16>(shape, std::vector<ov::float16>(64, ov::float16(32.f)));  // K
     test_case.add_input<ov::float16>(shape, std::vector<ov::float16>(64, ov::float16(1.f)));   // V
     test_case.add_expected_output<ov::float16>(shape, std::vector<ov::float16>(64, ov::float16(1.f)));
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_attention_opset23_softmax_precision_float16_fully_masked_row) {
+    // Row 0 attends both keys; row 1 has every key masked out and must yield a zero row instead of NaN.
+    auto model = convert_model("attention_opset23_softmax_precision_float16_masked_rows.onnx");
+    auto test_case = test::TestCase(model, s_device);
+    test_case.add_input<float>({1.0f, 1.0f});               // Q: (1, 1, 2, 1)
+    test_case.add_input<float>({1.0f, 0.0f});               // K: (1, 1, 2, 1)
+    test_case.add_input<float>({1.0f, 2.0f});               // V: (1, 1, 2, 1)
+    test_case.add_input<bool>({true, true, false, false});  // M: (1, 1, 2, 2)
+    test_case.add_expected_output<float>(Shape{1, 1, 2, 1}, {1.268941f, 0.0f});
+    test_case.run_with_tolerance_as_fp(1e-3f);
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_attention_opset23_softmax_precision_float16_overflow) {
+    // The f32 score 70000 overflows FLOAT16 to inf, so row 0 is NaN like in the ONNX reference even though both
+    // keys are visible; only the fully masked row 1 is zeroed.
+    auto model = convert_model("attention_opset23_softmax_precision_float16_masked_rows.onnx");
+    auto test_case = test::TestCase(model, s_device);
+    test_case.add_input<float>({1.0f, 1.0f});               // Q: (1, 1, 2, 1)
+    test_case.add_input<float>({70000.0f, 0.0f});           // K: (1, 1, 2, 1)
+    test_case.add_input<float>({1.0f, 2.0f});               // V: (1, 1, 2, 1)
+    test_case.add_input<bool>({true, true, false, false});  // M: (1, 1, 2, 2)
+    test_case.add_expected_output<float>(Shape{1, 1, 2, 1}, {std::numeric_limits<float>::quiet_NaN(), 0.0f});
     test_case.run();
 }
 

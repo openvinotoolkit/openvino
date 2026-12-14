@@ -397,6 +397,7 @@ IE_CPU.onnx_model_attention_qkv_hidden_sizes
 
 # CPU plugin computes the FLOAT16 softmax_precision round-trip in f32, so the reduced-precision probabilities differ
 IE_CPU.onnx_model_attention_opset24_qk_mode3_softmax_precision_float16
+IE_CPU.onnx_model_attention_opset23_softmax_precision_float16_overflow
 
 # Accuracy issues on ARM CPU - Ticket 122663
 IE_CPU.onnx_model_bias_gelu

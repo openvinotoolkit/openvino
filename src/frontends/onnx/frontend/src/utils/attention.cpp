@@ -15,13 +15,15 @@
 #include "openvino/op/divide.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/greater_eq.hpp"
-#include "openvino/op/is_nan.hpp"
+#include "openvino/op/is_inf.hpp"
 #include "openvino/op/less_eq.hpp"
 #include "openvino/op/logical_and.hpp"
+#include "openvino/op/logical_or.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/power.hpp"
 #include "openvino/op/range.hpp"
+#include "openvino/op/reduce_logical_and.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
 #include "openvino/op/select.hpp"
@@ -203,18 +205,21 @@ ov::OutputVector build_manual_attention(const ov::Output<ov::Node>& Q,
     std::shared_ptr<ov::Node> softmax_out = std::make_shared<v8::Softmax>(softmax_in, -1);
 
     if (include_safe_softmax) {
-        bool non_empty_attn_mask = true;
-        if (auto mask_const = ov::as_type_ptr<v0::Constant>(attn_mask.get_node_shared_ptr())) {
-            if (ov::shape_size(mask_const->get_shape()) == 1 && mask_const->cast_vector<float>()[0] == 0.0f)
-                non_empty_attn_mask = false;
+        // Zero rows without an attendable key, as the ONNX reference does: all softmax inputs or all additive
+        // bias values are -inf. A NaN from overflowing scores of visible keys is kept.
+        auto last_axis = v0::Constant::create(ov::element::i64, ov::Shape{1}, {-1});
+        const auto all_neg_inf = [&last_axis](const ov::Output<ov::Node>& x) -> ov::Output<ov::Node> {
+            auto is_neg_inf = std::make_shared<v10::IsInf>(x, v10::IsInf::Attributes{true, false});
+            return std::make_shared<v1::ReduceLogicalAnd>(is_neg_inf, last_axis, true);
+        };
+        auto no_key = all_neg_inf(softmax_in);
+        const auto mask_rank = attn_mask.get_partial_shape().rank();
+        if (mask_rank.is_dynamic() || mask_rank.get_length() > 0) {
+            no_key = std::make_shared<v1::LogicalOr>(no_key, all_neg_inf(attn_mask));
         }
-
-        if (non_empty_attn_mask) {
-            auto zero_f32 = v0::Constant::create(ov::element::f32, ov::Shape{}, {0.0f});
-            auto zero = std::make_shared<v1::ConvertLike>(zero_f32, softmax_out);
-            auto is_nan = std::make_shared<v10::IsNaN>(softmax_out);
-            softmax_out = std::make_shared<v1::Select>(is_nan, zero, softmax_out);
-        }
+        auto zero_f32 = v0::Constant::create(ov::element::f32, ov::Shape{}, {0.0f});
+        auto zero = std::make_shared<v1::ConvertLike>(zero_f32, softmax_out);
+        softmax_out = std::make_shared<v1::Select>(no_key, zero, softmax_out);
     }
 
     if (cast_softmax)
