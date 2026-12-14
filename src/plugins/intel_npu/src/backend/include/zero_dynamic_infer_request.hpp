@@ -19,9 +19,8 @@ public:
     void infer_async() override;
 
 protected:
-    // The real output shape is only known after the first VM-runtime prediction, which itself requires the
-    // pipeline to exist. Leave the output tensors as nullptr here; create_pipeline_impl() predicts the shapes
-    // right after constructing the pipeline and allocates each output at its predicted shape before returning.
+    // Predicts the real output shapes (via the lazily created VM execution context, independent of the pipeline)
+    // and allocates each output at its predicted shape, before the pipeline is created.
     void allocate_output_tensors(const std::optional<size_t>& batchSize) override;
 
     void create_pipeline_impl() override;
@@ -47,6 +46,11 @@ protected:
     bool _isTensorChanged = false;
 
 private:
+    npu_vm_runtime_execution_context_handle_t ensure_execution_context();
+
+    // Created on the first shape prediction, before the pipeline exists, and then handed over to the pipeline.
+    std::shared_ptr<VMExecutionContext> _executionContext = std::make_shared<VMExecutionContext>();
+
     // Predicted output shapes for the current inference. Filled by predict_output_shapes(), consumed by
     // check_tensor_and_predicted_shapes() and prepare_outputs().
     std::vector<ov::Shape> _predictedShapes;
