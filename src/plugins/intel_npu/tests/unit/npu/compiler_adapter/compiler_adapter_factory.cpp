@@ -7,6 +7,7 @@
 #include <gtest/gtest.h>
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -233,6 +234,152 @@ INSTANTIATE_TEST_SUITE_P(OfflinePlatforms,
                          ::testing::Values(std::string(kDriverOnlyPlatform), std::string(kPluginPlatform)),
                          [](const testing::TestParamInfo<std::string>& info) {
                              return "NPU" + info.param;
+                         });
+
+// A described device (ov::compilation_device_descriptor) of platform kPluginPlatform. Its device ID differs from the
+// one of FakeDevice, so the descriptor the compiler receives tells which of the two it was created for.
+const IDevice::DeviceProperties kTargetDevice{0x643E, 4, 6};
+
+std::shared_ptr<FakeEngineBackend> backendWith(std::string_view platform) {
+    return std::make_shared<FakeEngineBackend>(std::vector<std::string>{std::string(platform)});
+}
+
+void expectCompilerCreatedFor(const fake_vcl::FakeVcl& fake, const IDevice::DeviceProperties& expected) {
+    ASSERT_EQ(fake.deviceDescs.size(), 1u);
+    EXPECT_EQ(fake.deviceDescs.back().deviceID, expected.deviceId);
+    EXPECT_EQ(static_cast<uint32_t>(fake.deviceDescs.back().revision), expected.subdeviceId);
+    EXPECT_EQ(fake.deviceDescs.back().tileCount, expected.numSlices);
+}
+
+TEST(CompilerAdapterFactoryTargetDeviceTests, GetCompilerPreferPluginCreatesPluginCompilerForTheTargetDevice) {
+    fake_vcl::FakeVcl fake;
+    const CompilerAdapterFactory factory({}, fake.provider());
+    auto type = CompilerType::PREFER_PLUGIN;
+
+    EXPECT_NE(factory.getCompiler(type, kPluginPlatform, kTargetDevice), nullptr);
+
+    EXPECT_EQ(type, CompilerType::PLUGIN);
+    expectCompilerCreatedFor(fake, kTargetDevice);
+}
+
+TEST(CompilerAdapterFactoryTargetDeviceTests, GetCompilerPrefersTheTargetDeviceToTheBackendDevice) {
+    fake_vcl::FakeVcl fake;
+    // Without a target device this is an online compilation, which would hand the backend device to the compiler
+    const CompilerAdapterFactory factory(ov::SoPtr<IEngineBackend>(backendWith(kPluginPlatform)), fake.provider());
+    auto type = CompilerType::PLUGIN;
+
+    EXPECT_NE(factory.getCompiler(type, kPluginPlatform, kTargetDevice), nullptr);
+
+    EXPECT_EQ(type, CompilerType::PLUGIN);
+    expectCompilerCreatedFor(fake, kTargetDevice);
+}
+
+TEST(CompilerAdapterFactoryTargetDeviceTests, PreferPluginIgnoresABackendDeviceServedByTheDriverCompiler) {
+    fake_vcl::FakeVcl fake;
+    const CompilerAdapterFactory factory(ov::SoPtr<IEngineBackend>(backendWith(kDriverOnlyPlatform)), fake.provider());
+
+    auto decided = CompilerType::PREFER_PLUGIN;
+    factory.decideCompilerType(decided, deviceOf(kDriverOnlyPlatform), kPluginPlatform, kTargetDevice);
+    EXPECT_EQ(decided, CompilerType::PLUGIN);
+    EXPECT_EQ(fake.callCount(fake_vcl::kCompilerCreate), 0u);
+
+    auto type = CompilerType::PREFER_PLUGIN;
+    EXPECT_NE(factory.getCompiler(type, kPluginPlatform, kTargetDevice), nullptr);
+    EXPECT_EQ(type, CompilerType::PLUGIN);
+    expectCompilerCreatedFor(fake, kTargetDevice);
+}
+
+TEST(CompilerAdapterFactoryTargetDeviceTests, DriverIsRejectedWithoutInvokingProvider) {
+    const CompilerAdapterFactory factory(
+        ov::SoPtr<IEngineBackend>(backendWith(kPluginPlatform)),
+        vcl_provider::forbidden("A target device with the driver compiler must not request VCL entry points"));
+
+    auto decided = CompilerType::DRIVER;
+    OV_EXPECT_THROW_HAS_SUBSTRING(
+        factory.decideCompilerType(decided, deviceOf(kPluginPlatform), kPluginPlatform, kTargetDevice),
+        ov::Exception,
+        "requires the compiler-in-plugin");
+
+    auto type = CompilerType::DRIVER;
+    OV_EXPECT_THROW_HAS_SUBSTRING(factory.getCompiler(type, kPluginPlatform, kTargetDevice),
+                                  ov::Exception,
+                                  "requires the compiler-in-plugin");
+}
+
+TEST(CompilerAdapterFactoryTargetDeviceTests, PreferPluginDoesNotFallBackToDriverWhenProviderIsUnavailable) {
+    // Online, an unavailable provider falls back to the driver compiler of the backend device
+    const CompilerAdapterFactory factory(ov::SoPtr<IEngineBackend>(backendWith(kPluginPlatform)),
+                                         vcl_provider::unavailable());
+
+    auto decided = CompilerType::PREFER_PLUGIN;
+    OV_EXPECT_THROW_HAS_SUBSTRING(
+        factory.decideCompilerType(decided, deviceOf(kPluginPlatform), kPluginPlatform, kTargetDevice),
+        ov::Exception,
+        "Failed to load VCL function table");
+
+    auto type = CompilerType::PREFER_PLUGIN;
+    OV_EXPECT_THROW_HAS_SUBSTRING(factory.getCompiler(type, kPluginPlatform, kTargetDevice),
+                                  ov::Exception,
+                                  "Failed to load VCL function table");
+}
+
+TEST(CompilerAdapterFactoryTargetDeviceTests, ExplicitPluginFailsWhenProviderIsUnavailable) {
+    const CompilerAdapterFactory factory(ov::SoPtr<IEngineBackend>(backendWith(kPluginPlatform)),
+                                         vcl_provider::unavailable());
+    auto type = CompilerType::PLUGIN;
+
+    OV_EXPECT_THROW_HAS_SUBSTRING(factory.getCompiler(type, kPluginPlatform, kTargetDevice),
+                                  ov::Exception,
+                                  "VCL compiler loading failed");
+    EXPECT_EQ(type, CompilerType::PLUGIN);
+}
+
+// Platforms an online compilation serves with the driver compiler: those of the driver-only devices, and AUTO_DETECT,
+// the platform of a device ID the plugin does not know.
+class CompilerAdapterFactoryDriverOnlyTargetDeviceTests : public ::testing::TestWithParam<std::string> {
+protected:
+    // A device of the platform under test
+    IDevice::DeviceProperties targetDevice() const {
+        return {GetParam() == kDriverOnlyPlatform ? 0x7D1Du : 0x1234u, 4, 2};
+    }
+};
+
+TEST_P(CompilerAdapterFactoryDriverOnlyTargetDeviceTests, PreferPluginIsRejectedWithoutInvokingProvider) {
+    const CompilerAdapterFactory factory(
+        {},
+        vcl_provider::forbidden("A rejected PREFER_PLUGIN must not request VCL entry points"));
+    const auto targetDevice = this->targetDevice();
+
+    auto decided = CompilerType::PREFER_PLUGIN;
+    OV_EXPECT_THROW_HAS_SUBSTRING(factory.decideCompilerType(decided, nullptr, GetParam(), targetDevice),
+                                  ov::Exception,
+                                  "uses the driver compiler");
+
+    auto type = CompilerType::PREFER_PLUGIN;
+    OV_EXPECT_THROW_HAS_SUBSTRING(factory.getCompiler(type, GetParam(), targetDevice),
+                                  ov::Exception,
+                                  "uses the driver compiler");
+}
+
+TEST_P(CompilerAdapterFactoryDriverOnlyTargetDeviceTests, ExplicitPluginCreatesPluginCompilerForTheTargetDevice) {
+    fake_vcl::FakeVcl fake;
+    const CompilerAdapterFactory factory({}, fake.provider());
+    const auto targetDevice = this->targetDevice();
+    auto type = CompilerType::PLUGIN;
+
+    EXPECT_NE(factory.getCompiler(type, GetParam(), targetDevice), nullptr);
+
+    EXPECT_EQ(type, CompilerType::PLUGIN);
+    expectCompilerCreatedFor(fake, targetDevice);
+}
+
+INSTANTIATE_TEST_SUITE_P(TargetDevicePlatforms,
+                         CompilerAdapterFactoryDriverOnlyTargetDeviceTests,
+                         ::testing::Values(std::string(kDriverOnlyPlatform),
+                                           std::string(ov::intel_npu::Platform::AUTO_DETECT)),
+                         [](const testing::TestParamInfo<std::string>& info) {
+                             return info.param == ov::intel_npu::Platform::AUTO_DETECT ? std::string("UnknownDevice")
+                                                                                       : "NPU" + info.param;
                          });
 
 }  // namespace
