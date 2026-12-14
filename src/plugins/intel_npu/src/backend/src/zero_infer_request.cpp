@@ -487,6 +487,37 @@ void ZeroInferRequest::setup_pipeline() {
                       get_level_zero_input(inputIndex)->get_byte_size());
     }
 
+    allocate_output_tensors(batchSize);
+    _logger.debug("setup_pipeline - initialization completed");
+
+    // Set new tensors and reset variable state flag if memory updated before creating the pipeline
+    _logger.debug("setup_pipeline - set new tensors and reset variable state flag if memory updated "
+                  "before creating the pipeline");
+    for (const auto& variableState : _variableStates) {
+        auto zeroState = std::dynamic_pointer_cast<ZeroVariableState>(variableState._ptr);
+        OPENVINO_ASSERT(zeroState != nullptr, "State is not compatible with NPU plugin");
+
+        if (zeroState->state_update_pending()) {
+            _logger.debug("setup_pipeline - user state tensor should be updated");
+
+            get_user_input(zeroState->get_tensor_index()) = zeroState->get_user_state();
+            _userOutputTensors.at(zeroState->get_related_tensor_index()) = zeroState->get_user_state();
+            zeroState->clear_state_update_pending();
+
+            if (zeroState->zero_state_update_pending()) {
+                _logger.debug("setup_pipeline - level zero state tensor should be updated");
+
+                get_level_zero_input(zeroState->get_tensor_index()) = zeroState->get_zero_state();
+                _levelZeroOutputTensors.at(zeroState->get_related_tensor_index()) = zeroState->get_zero_state();
+                zeroState->clear_zero_state_update_pending();
+            }
+        }
+    }
+
+    create_pipeline_impl();
+}
+
+void ZeroInferRequest::allocate_output_tensors(const std::optional<size_t>& batchSize) {
     for (size_t outputIndex = 0; outputIndex < _metadata.outputs.size(); ++outputIndex) {
         if (_levelZeroOutputTensors.at(outputIndex)) {
             if (_dynamicBatchValueChanged) {
@@ -523,33 +554,6 @@ void ZeroInferRequest::setup_pipeline() {
                       _metadata.outputs.at(outputIndex).nodeFriendlyName.c_str(),
                       _levelZeroOutputTensors.at(outputIndex)->get_byte_size());
     }
-    _logger.debug("setup_pipeline - initialization completed");
-
-    // Set new tensors and reset variable state flag if memory updated before creating the pipeline
-    _logger.debug("setup_pipeline - set new tensors and reset variable state flag if memory updated "
-                  "before creating the pipeline");
-    for (const auto& variableState : _variableStates) {
-        auto zeroState = std::dynamic_pointer_cast<ZeroVariableState>(variableState._ptr);
-        OPENVINO_ASSERT(zeroState != nullptr, "State is not compatible with NPU plugin");
-
-        if (zeroState->state_update_pending()) {
-            _logger.debug("setup_pipeline - user state tensor should be updated");
-
-            get_user_input(zeroState->get_tensor_index()) = zeroState->get_user_state();
-            _userOutputTensors.at(zeroState->get_related_tensor_index()) = zeroState->get_user_state();
-            zeroState->clear_state_update_pending();
-
-            if (zeroState->zero_state_update_pending()) {
-                _logger.debug("setup_pipeline - level zero state tensor should be updated");
-
-                get_level_zero_input(zeroState->get_tensor_index()) = zeroState->get_zero_state();
-                _levelZeroOutputTensors.at(zeroState->get_related_tensor_index()) = zeroState->get_zero_state();
-                zeroState->clear_zero_state_update_pending();
-            }
-        }
-    }
-
-    create_pipeline_impl();
 }
 
 void ZeroInferRequest::create_pipeline_impl() {
