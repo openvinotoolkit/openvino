@@ -7,7 +7,6 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
-#include <cstring>
 #include <iostream>
 #include <limits>
 #include <map>
@@ -113,10 +112,9 @@ static void merge_tensor_params(std::optional<ov::AnyMap>& stored_params,
     // host.
     const auto tensor_type = ov::intel_npu::tensor_type.name();
     if (new_params.count(tensor_type) == 0) {
-        if (stored_params->count(tensor_type)) {
-            LOG_DEBUG("Removing intel_npu::tensor_type from stored_params for device: " << alloc_device);
-            stored_params->erase(tensor_type);
-        }
+        LOG_WARN("Removing intel_npu::tensor_type from stored_params for device: "
+                 << alloc_device << " will not affect the existing allocations that have already been made");
+        stored_params->erase(tensor_type);
     } else {
         // If the stored_params hasn't had the parameter from the very beginning,
         // we must not set the tensor type in stored_params from new_params,
@@ -155,7 +153,7 @@ int64_t Bank::register_tensor(DeviceBank& device_bank,
         return uid;
     };
     if (device != "CPU") {
-        const auto reshape_source = tensor.reshape_source();
+        const auto reshape_source = tensor.get_source_of_reshape();
         if (reshape_source) {
             const auto owner_uid = register_tensor(device_bank, reshape_source, device, params);
             return remember(register_view(device_bank, tensor, owner_uid, device, params));
@@ -189,34 +187,12 @@ int64_t Bank::register_tensor(DeviceBank& device_bank,
         const auto range = device_bank.registered_tensors.equal_range(key);
         for (auto iter = range.first; iter != range.second; ++iter) {
             auto& stored = device_bank.storage.at(iter->second);
-            const auto* data = tensor.const_data_ptr();
-            bool immutable_source_match = false;
-            if (data && stored.tensor) {
-                const auto meta = tensor.eval_meta();
-                if (stored.tensor.get_element_type() != meta.type ||
-                    stored.tensor.get_size() != ov::shape_size(meta.shape) ||
-                    stored.tensor.get_shape() != stored.lt.eval_meta().shape) {
-                    continue;
-                }
-                immutable_source_match = tensor.shares_immutable_source(stored.lt);
-                // A detached source address may later be reused for different weights.
-                if (!immutable_source_match && data != stored.tensor.data()) {
-                    auto& stats = m_statistics[device].values;
-                    ++stats["source_compare_count"];
-                    stats["source_compare_candidate_bytes"] += stored.tensor.get_byte_size();
-                    if (std::memcmp(data, stored.tensor.data(), stored.tensor.get_byte_size())) {
-                        continue;
-                    }
-                }
+            if (!tensor.has_same_source_as(stored.lt, stored.tensor)) {
+                continue;
             }
             if (stored.is_evaluated() && !compatible_with_consumer(stored.params, params, device)) {
                 copy_from_uid = iter->second;
                 continue;
-            }
-            if (immutable_source_match) {
-                auto& stats = m_statistics[device].values;
-                ++stats["immutable_source_matches"];
-                stats["immutable_source_match_bytes"] += stored.tensor.get_byte_size();
             }
             merge_tensor_params(stored.params, params, device);
             device_bank.duplicates.push_back(tensor);
@@ -252,10 +228,11 @@ int64_t Bank::register_view(DeviceBank& device_bank,
                             int64_t owner_uid,
                             const std::string& device,
                             const ov::AnyMap& params) {
+    const auto root_uid = ids_mapper.get_shared_source_owner(owner_uid).value_or(owner_uid);
     const auto range = device_bank.registered_tensors.equal_range(tensor);
     for (auto iter = range.first; iter != range.second; ++iter) {
         auto& stored = device_bank.storage.at(iter->second);
-        if (stored.owner_uid == owner_uid &&
+        if (ids_mapper.get_shared_source_owner(iter->second) == root_uid &&
             (!stored.is_evaluated() || compatible_with_consumer(stored.params, params, device))) {
             merge_tensor_params(stored.params, params, device);
             device_bank.duplicates.push_back(tensor);
@@ -264,10 +241,10 @@ int64_t Bank::register_view(DeviceBank& device_bank,
     }
     NPUW_ASSERT(uid_count < std::numeric_limits<int64_t>::max() && "Weights bank uid space exhausted");
     const auto uid = uid_count++;
+    ids_mapper.set_shared_source(uid, root_uid);
     device_bank.registered_tensors.emplace(tensor, uid);
     auto& stored = device_bank.storage[uid];
     stored.lt = tensor;
-    stored.owner_uid = owner_uid;
     merge_tensor_params(stored.params, params, device);
     return uid;
 }
@@ -316,7 +293,7 @@ void Bank::bind_views(DeviceBank& device_bank, const Views& views, const std::st
         const auto& owner = device_bank.storage.at(owner_uid);
         NPUW_ASSERT(owner.tensor && "Owner of a shared tensor should be allocated first!");
         auto& stored = device_bank.storage.at(uid);
-        auto view = stored.lt.reshape_view(owner.tensor);
+        auto view = stored.lt.get_reshaped_view_tensor(owner.tensor);
         register_tensor_as_shared_weight_source(uid, device, view);
         stored.tensor = std::move(view);
         if (stored.params && (!owner.params || owner.params->count(ov::intel_npu::tensor_type.name()) == 0)) {
@@ -360,7 +337,6 @@ static bool wc_weights_requested() {
 void Bank::evaluate_and_allocate() {
     std::unique_lock guard(m_mutex);
     std::vector<LazyTensor> to_detach;
-    // Live constants can be shared by multiple transformations or device banks.
     bool defer_detach = false;
     for (const auto& bank : m_device_banks) {
         for (const auto& entry : bank.second.storage) {
@@ -466,7 +442,7 @@ void Bank::evaluate_and_allocate_on_device(Bank::DeviceBank& device_bank,
     });
     Views views;
     for (const auto& [uid, lt] : to_process) {
-        const auto& owner_uid = device_bank.storage.at(uid).owner_uid;
+        const auto owner_uid = ids_mapper.get_shared_source_owner(uid);
         if (owner_uid) {
             views.emplace(uid, *owner_uid);
         }
@@ -507,7 +483,9 @@ void Bank::evaluate_and_allocate_on_device(Bank::DeviceBank& device_bank,
             if (owner.get_shape() == allocated.meta.shape) {
                 owner.copy_to(allocated.allocated_tensor);
             } else {
-                stored_tensor.lt.reshape(allocated.meta.shape).reshape_view(owner).copy_to(allocated.allocated_tensor);
+                stored_tensor.lt.reshape(allocated.meta.shape)
+                    .get_reshaped_view_tensor(owner)
+                    .copy_to(allocated.allocated_tensor);
             }
         } else {
             auto transformed = stored_tensor.lt.eval();

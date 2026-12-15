@@ -79,7 +79,6 @@ private:
         LazyTensor lt;
         ov::Tensor tensor;
         std::optional<ov::AnyMap> params;
-        std::optional<int64_t> owner_uid;
         std::optional<int64_t> copy_from_uid;
         bool is_evaluated() const;
     };

@@ -49,6 +49,8 @@ public:
     UID_Type get_transformation_uid(const WSContextIDs& context_ids) const;
     WSContextIDs set_ov_context_ids(UID_Type uid);
     UID_Type set_transformation_uid(const WSContextIDs& context_ids);
+    void set_shared_source(UID_Type uid, UID_Type owner_uid);
+    std::optional<UID_Type> get_shared_source_owner(UID_Type uid) const;
 
 private:
     static WSContextIDs create_ov_context_ids(UID_Type uid);
@@ -122,7 +124,8 @@ private:
                                        UID_Type transformation_uid,
                                        const std::string& device,
                                        const element::Type& type,
-                                       const ov::Shape& shape);
+                                       const ov::Shape& shape,
+                                       bool register_metadata = true);
     std::shared_ptr<ov::weight_sharing::Context> m_context = nullptr;
     std::unordered_map<ov::weight_sharing::DataID, ov::weight_sharing::WeightBuffer> m_shared_sources;
 

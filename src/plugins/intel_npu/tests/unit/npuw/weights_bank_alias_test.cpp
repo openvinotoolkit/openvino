@@ -191,6 +191,15 @@ private:
     std::shared_ptr<std::atomic_size_t> m_data_accesses;
 };
 
+class InspectableWeightsBank final : public Bank {
+public:
+    using Bank::Bank;
+
+    auto context_ids(int64_t uid) const {
+        return ids_mapper.get_ov_context_ids(uid);
+    }
+};
+
 }  // namespace
 
 TEST(LazyTensorReshapeTest, CreatesViewWithoutCopyingOwner) {
@@ -204,11 +213,28 @@ TEST(LazyTensorReshapeTest, CreatesViewWithoutCopyingOwner) {
     EXPECT_TRUE(serialized.str().empty());
 
     ov::Tensor owner(ov::element::u8, {4, 8});
-    auto view = reshape.reshape_view(owner);
+    auto view = reshape.get_reshaped_view_tensor(owner);
     EXPECT_EQ(view.get_shape(), (ov::Shape{2, 16}));
     EXPECT_EQ(view.data(), owner.data());
     owner = {};
     EXPECT_NE(view.data(), nullptr);
+}
+
+TEST(LazyTensorReshapeTest, SourceComparisonDistinguishesLayoutAndContent) {
+    const LazyTensor source(make_u8_const({4, 8}));
+    EXPECT_TRUE(source.has_same_source_as(source, {}));
+
+    ov::Tensor other_type(ov::element::i8, {4, 8});
+    EXPECT_FALSE(source.has_same_source_as(source, other_type));
+
+    ov::Tensor same_address(ov::element::u8, {4, 8}, const_cast<void*>(source.const_data_ptr()));
+    EXPECT_TRUE(source.has_same_source_as(source, same_address));
+
+    ov::Tensor copy(ov::element::u8, {4, 8});
+    std::memcpy(copy.data(), source.const_data_ptr(), copy.get_byte_size());
+    EXPECT_TRUE(source.has_same_source_as(source, copy));
+    static_cast<uint8_t*>(copy.data())[0] ^= 0xFF;
+    EXPECT_FALSE(source.has_same_source_as(source, copy));
 }
 
 class WeightsBankAliasTest : public ::testing::Test {
@@ -391,6 +417,10 @@ TEST_F(WeightsBankAliasTest, ReadOnlyMappedSourceDoesNotReadOwnerWhenRegisteredA
     }
     auto source_buffer = ov::weight_sharing::Extension::get_constant_source_buffer(*bases.front());
     ASSERT_TRUE(source_buffer);
+    const auto source_id = ov::weight_sharing::Extension::get_constant_source_id(*bases.front());
+    ASSERT_NE(source_id, ov::weight_sharing::invalid_source_id);
+    ASSERT_TRUE(source_buffer->get_id());
+    EXPECT_EQ(*source_buffer->get_id(), source_id);
     std::weak_ptr<ov::AlignedBuffer> source_lifetime = source_buffer;
     source_buffer.reset();
 
@@ -433,6 +463,8 @@ TEST_F(WeightsBankAliasTest, MutableDescribedSourceStillChecksChangedContents) {
         source,
         ov::create_base_descriptor(42, 0, source));
     const auto base = std::make_shared<ov::op::v0::Constant>(ov::element::u8, ov::Shape{4, 8}, buffer);
+    EXPECT_EQ(ov::weight_sharing::Extension::get_constant_source_id(*base), 42u);
+    EXPECT_FALSE(source->get_id());
     m_context->observe_data_accesses();
     const auto owner = m_bank->registerLT(LazyTensor(base), "NPU");
     m_bank->evaluate_and_allocate();
@@ -655,7 +687,7 @@ TEST_F(WeightsBankAliasTest, PartialContextRegistrationCanBeRetried) {
     EXPECT_EQ(shared_context->m_runtime_sources.size(), 1u);
 
     ASSERT_NO_THROW(bank.evaluate_and_allocate());
-    EXPECT_EQ(shared_context->m_runtime_sources.size(), 3u);
+    EXPECT_EQ(shared_context->m_runtime_sources.size(), 2u);
     EXPECT_EQ(bank.get(first, "NPU").data(), bank.get(view, "NPU").data());
     EXPECT_NE(bank.get(first, "NPU").data(), bank.get(second, "NPU").data());
     EXPECT_EQ(static_cast<const uint8_t*>(bank.get(second, "NPU").data())[0], 1);
@@ -824,14 +856,39 @@ TEST_F(WeightsBankAliasTest, FullBankRoundTripPreservesValuesWithOrWithoutSharin
     for (const bool with_context : {false, true}) {
         SCOPED_TRACE(with_context);
         auto context = with_context ? std::make_shared<ov::weight_sharing::Context>() : nullptr;
-        Bank original(m_core, "", "round-trip-original", context);
+        InspectableWeightsBank original(m_core, "", "round-trip-original", context);
         const auto base = make_u8_const({4, 8});
         const auto owner_uid = original.registerLT(LazyTensor(base), "NPU");
         const auto view_uid = original.registerLT(LazyTensor(reshape_const(base, {2, 16})), "NPU");
+        const auto allocations_before = m_context->host_allocations();
         original.evaluate_and_allocate();
-        ASSERT_EQ(original.get(owner_uid, "NPU").data(), original.get(view_uid, "NPU").data());
+        const auto owner_tensor = original.get(owner_uid, "NPU");
+        const auto view_tensor = original.get(view_uid, "NPU");
+        ASSERT_EQ(m_context->host_allocations(), allocations_before + 1);
+        ASSERT_EQ(owner_tensor.data(), view_tensor.data());
         if (context) {
-            EXPECT_EQ(context->m_runtime_sources.size(), 2u);
+            ASSERT_EQ(context->m_runtime_sources.size(), 1u);
+            const auto owner_ids = original.context_ids(owner_uid);
+            const auto view_ids = original.context_ids(view_uid);
+            ASSERT_TRUE(owner_ids);
+            ASSERT_TRUE(view_ids);
+            ASSERT_EQ(*owner_ids, *view_ids);
+            const auto owner_source = context->m_runtime_sources.find(owner_ids->first);
+            const auto view_source = context->m_runtime_sources.find(view_ids->first);
+            ASSERT_NE(owner_source, context->m_runtime_sources.end());
+            ASSERT_NE(view_source, context->m_runtime_sources.end());
+            const auto owner_buffer = owner_source->second.m_weights.lock();
+            const auto view_buffer = view_source->second.m_weights.lock();
+            ASSERT_TRUE(owner_buffer);
+            ASSERT_TRUE(view_buffer);
+            EXPECT_EQ(owner_buffer, view_buffer);
+            EXPECT_EQ(owner_buffer->data(), view_buffer->data());
+            EXPECT_EQ(static_cast<const void*>(owner_buffer->data()), owner_tensor.data());
+            EXPECT_EQ(owner_buffer->size(), owner_tensor.get_byte_size());
+            EXPECT_EQ(view_buffer->size(), view_tensor.get_byte_size());
+            EXPECT_EQ(original.request_shared_weight_source_buffer(view_uid, ov::element::u8, {2, 16}, "NPU"),
+                      owner_buffer);
+            EXPECT_EQ(m_context->host_allocations(), allocations_before + 1);
         }
 
         std::stringstream stream;
@@ -851,5 +908,50 @@ TEST_F(WeightsBankAliasTest, FullBankRoundTripPreservesValuesWithOrWithoutSharin
         EXPECT_EQ(view.get_shape(), (ov::Shape{2, 16}));
         EXPECT_EQ(std::memcmp(owner.data(), expected.data(), expected.size()), 0);
         EXPECT_EQ(std::memcmp(view.data(), expected.data(), expected.size()), 0);
+    }
+}
+
+TEST_F(WeightsBankAliasTest, SharedSourcesPreserveInterleavedUIDsInLegacyPayload) {
+    auto context = std::make_shared<ov::weight_sharing::Context>();
+    InspectableWeightsBank shared(m_core, "", "shared", context);
+    Bank legacy(m_core, "", "legacy");
+    const auto first = make_u8_const({4, 8});
+    const auto second = make_u8_const({4, 8});
+    std::memset(const_cast<void*>(second->get_data_ptr()), 0xAB, second->get_byte_size());
+    const std::vector<std::shared_ptr<ov::op::v0::Constant>> constants{
+        first,
+        second,
+        reshape_const(first, {2, 16}),
+        reshape_const(second, {8, 4}),
+    };
+    std::vector<int64_t> uids;
+    for (const auto& constant : constants) {
+        const auto uid = shared.registerLT(LazyTensor(constant), "NPU");
+        EXPECT_EQ(legacy.registerLT(LazyTensor(constant), "NPU"), uid);
+        uids.push_back(uid);
+    }
+    shared.evaluate_and_allocate();
+    legacy.evaluate_and_allocate();
+    ASSERT_EQ(context->m_runtime_sources.size(), 2u);
+    EXPECT_EQ(shared.context_ids(uids[0]), shared.context_ids(uids[2]));
+    EXPECT_EQ(shared.context_ids(uids[1]), shared.context_ids(uids[3]));
+    EXPECT_NE(shared.context_ids(uids[0]), shared.context_ids(uids[1]));
+
+    std::stringstream shared_payload;
+    std::stringstream legacy_payload;
+    ov::npuw::s11n::write(shared_payload, shared);
+    ov::npuw::s11n::write(legacy_payload, legacy);
+    EXPECT_EQ(shared_payload.str(), legacy_payload.str());
+    for (const bool with_context : {false, true}) {
+        SCOPED_TRACE(with_context);
+        auto restored_context = with_context ? std::make_shared<ov::weight_sharing::Context>() : nullptr;
+        Bank restored(m_core, "", "restored", restored_context);
+        std::stringstream input(shared_payload.str());
+        ov::npuw::s11n::read(input, restored);
+        for (std::size_t i = 0; i < uids.size(); ++i) {
+            const auto tensor = restored.get(uids[i], "NPU");
+            EXPECT_EQ(tensor.get_shape(), constants[i]->get_shape());
+            EXPECT_EQ(std::memcmp(tensor.data(), constants[i]->get_data_ptr(), tensor.get_byte_size()), 0);
+        }
     }
 }

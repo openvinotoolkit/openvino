@@ -68,8 +68,8 @@ public:
     LazyTensor subtract_128();
     // Bank-internal views are not part of the serialized model format.
     LazyTensor reshape(const ov::Shape& shape) const;
-    LazyTensor reshape_source() const;
-    ov::Tensor reshape_view(const ov::Tensor& owner) const;
+    LazyTensor get_source_of_reshape() const;
+    ov::Tensor get_reshaped_view_tensor(const ov::Tensor& owner) const;
     LazyTensor canonical_source() const;
 
     bool operator==(const LazyTensor& other) const;
@@ -88,7 +88,7 @@ public:
     Meta eval_meta() const;
 
     const void* const_data_ptr() const;
-    bool shares_immutable_source(const LazyTensor& other) const;
+    bool has_same_source_as(const LazyTensor& other, const ov::Tensor& allocated) const;
 
     void read_weight(const ov::npuw::s11n::WeightsContext& ctx);
     operator bool() const;
@@ -116,7 +116,7 @@ public:
     std::size_t hash() const;
     bool operator==(const Const& other) const;
     const void* data_ptr() const;
-    bool shares_immutable_source(const Const& other) const;
+    bool has_shared_immutable_source_with(const Const& other) const;
     ov::Tensor eval() const;
     LazyTensor::Meta eval_meta() const;
     void read_weight(const ov::npuw::s11n::WeightsContext& ctx);
