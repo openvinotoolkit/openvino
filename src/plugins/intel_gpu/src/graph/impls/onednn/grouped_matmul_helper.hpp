@@ -21,6 +21,12 @@
 namespace cldnn {
 namespace onednn {
 
+// relu(x)^2 as post-ops: the up activation of gate-less MoE experts (Nemotron-H)
+inline void append_relu_squared(dnnl::post_ops& post_ops) {
+    post_ops.append_eltwise(dnnl::algorithm::eltwise_relu, 0.0F, 0.0F);
+    post_ops.append_eltwise(dnnl::algorithm::eltwise_square, 0.0F, 0.0F);
+}
+
 struct onednn_matmul {
     dnnl::matmul m_prim;
     dnnl::memory::desc m_wei_md;
@@ -150,6 +156,7 @@ struct onednn_matmul {
         with_gate_act_bin_mul,
         with_sigmoid,
         with_bin_mul_sum,
+        with_relu_squared,
     };
     int bin_post_id = -1;
     bool bin_per_row = false;
@@ -195,6 +202,9 @@ struct onednn_matmul {
             bin_post_id = 1;
             post_op_gate_activation(activation_algo);
             post_op_bin_mul(true);
+        }
+        if (t == type::with_relu_squared) {
+            append_relu_squared(postops);
         }
 
         create(eng);

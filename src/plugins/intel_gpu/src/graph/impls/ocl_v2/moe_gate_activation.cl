@@ -27,3 +27,10 @@ inline float FUNC(moe_mlp_fast_erf)(float x) {
 #else
 #    define MOE_GATE_ACT(x) ((x) / (1.0f + exp(-(x))))
 #endif
+
+// Activation stored with the up projection, MOE_UP_ACT(x): none when a gate follows, relu(x)^2 for gate-less experts
+#ifdef UP_ACT_RELU_SQUARED
+#    define MOE_UP_ACT(x) (fmax((x), 0.0f) * fmax((x), 0.0f))
+#else
+#    define MOE_UP_ACT(x) (x)
+#endif

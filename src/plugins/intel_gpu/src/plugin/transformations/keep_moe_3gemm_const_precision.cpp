@@ -17,9 +17,10 @@ namespace ov::intel_gpu {
 using namespace ov::pass::pattern;
 
 KeepMOE3GemmConstPrecision::KeepMOE3GemmConstPrecision() {
-    auto wei_0_m = wrap_type<ov::op::v0::Constant>(type_matches_any({ov::element::u4, ov::element::i4}));
-    auto wei_1_m = wrap_type<ov::op::v0::Constant>(type_matches_any({ov::element::u4, ov::element::i4}));
-    auto wei_2_m = wrap_type<ov::op::v0::Constant>(type_matches_any({ov::element::u4, ov::element::i4}));
+    // Any weight type: GEMM2_ACT has an empty gate, and the GEMMs may mix 4- and 8-bit weights
+    auto wei_0_m = wrap_type<ov::op::v0::Constant>();
+    auto wei_1_m = wrap_type<ov::op::v0::Constant>();
+    auto wei_2_m = wrap_type<ov::op::v0::Constant>();
     // Zero points may be wider than the weights (u8 for GGUF Q4_1/Q4_K) or a dynamic placeholder when symmetric.
     auto zp_0_m = wrap_type<ov::op::v0::Constant>();
     auto zp_1_m = wrap_type<ov::op::v0::Constant>();
@@ -51,8 +52,8 @@ KeepMOE3GemmConstPrecision::KeepMOE3GemmConstPrecision() {
         if (!moe_compressed || transformation_callback(moe_compressed)) {
             return false;
         }
-        // Only apply to GEMM3_SWIGLU (the 3-GEMM fused path)
-        if (moe_compressed->get_config().expert_type != ov::op::internal::MOE::Expert_type::GEMM3_SWIGLU) {
+        // Only apply to the 3-GEMM fused path
+        if (!ov::op::internal::MOE::uses_gemm3_layout(moe_compressed->get_config().expert_type)) {
             return false;
         }
 
@@ -61,8 +62,8 @@ KeepMOE3GemmConstPrecision::KeepMOE3GemmConstPrecision() {
                  ov::enable_keep_const_precision(pattern_map.at(pattern_node).get_node_shared_ptr());
             }
         };
-        // ConvertPrecision unpacks only 4-bit constants, so wider zero points need no protection.
-        auto enable_zp_if_4bit = [&](const std::shared_ptr<Node>& pattern_node) {
+        // ConvertPrecision unpacks only 4-bit constants, so wider weights and zero points need no protection.
+        auto enable_if_4bit = [&](const std::shared_ptr<Node>& pattern_node) {
             if (pattern_map.count(pattern_node) == 0) {
                 return;
             }
@@ -73,18 +74,18 @@ KeepMOE3GemmConstPrecision::KeepMOE3GemmConstPrecision() {
             }
         };
 
-        enable_if_present(wei_0_m);
-        enable_if_present(wei_1_m);
-        enable_if_present(wei_2_m);
-        enable_zp_if_4bit(zp_0_m);
-        enable_zp_if_4bit(zp_1_m);
-        enable_zp_if_4bit(zp_2_m);
+        enable_if_4bit(wei_0_m);
+        enable_if_4bit(wei_1_m);
+        enable_if_4bit(wei_2_m);
+        enable_if_4bit(zp_0_m);
+        enable_if_4bit(zp_1_m);
+        enable_if_4bit(zp_2_m);
         enable_if_present(sh_gate_wei_m);
-        enable_zp_if_4bit(sh_gate_zp_m);
+        enable_if_4bit(sh_gate_zp_m);
         enable_if_present(sh_up_wei_m);
-        enable_zp_if_4bit(sh_up_zp_m);
+        enable_if_4bit(sh_up_zp_m);
         enable_if_present(sh_down_wei_m);
-        enable_zp_if_4bit(sh_down_zp_m);
+        enable_if_4bit(sh_down_zp_m);
 
         return true;
     };

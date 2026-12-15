@@ -79,9 +79,14 @@ struct moe_3gemm_swiglu_opt : public ImplementationManager {
         static constexpr std::array weights = {Idx::WEIGHT_0, Idx::WEIGHT_1, Idx::WEIGHT_2};
         static constexpr std::array scales = {Idx::SCALE_0, Idx::SCALE_1, Idx::SCALE_2};
         static constexpr std::array zps = {Idx::ZP_0, Idx::ZP_1, Idx::ZP_2};
-        for (size_t i = 0; i < weights.size(); ++i) {
+        const auto first = first_gemm(config);
+        for (size_t i = first; i < weights.size(); ++i) {
             const auto wei_dt = dt_of(weights[i]);
             if (!one_of(wei_dt, supported_wei_type) || !one_of(dt_of(scales[i]), supported_scale_type)) {
+                return false;
+            }
+            // The u3 kernels compute act(gate) * up
+            if (first != 0 && wei_dt == ov::element::u3) {
                 return false;
             }
             // Signedness and zero points are per GEMV kernel: gate and up share one, down has its own
@@ -89,7 +94,7 @@ struct moe_3gemm_swiglu_opt : public ImplementationManager {
                 return gemm_has_zp(config.has_zp, node.get_input_layout(static_cast<size_t>(idx)));
             };
             const bool has_zp = has_zp_of(zps[i]);
-            if (i == 1 && (is_signed(wei_dt) != is_signed(dt_of(weights[0])) || has_zp != has_zp_of(zps[0]))) {
+            if (i == 1 && first == 0 && (is_signed(wei_dt) != is_signed(dt_of(weights[0])) || has_zp != has_zp_of(zps[0]))) {
                 return false;
             }
             if (has_zp) {

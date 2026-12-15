@@ -262,8 +262,8 @@ inline void gate_up_gemv_n2x_u4(const __global uchar* weight,
                 y[n] *= MOE_GATE_ACT(sum_all0);
                 y[n + 1] *= MOE_GATE_ACT(sum_all1);
             } else {
-                y[n] = sum_all0;
-                y[n + 1] = sum_all1;
+                y[n] = MOE_UP_ACT(sum_all0);
+                y[n + 1] = MOE_UP_ACT(sum_all1);
             }
         }
     }
@@ -408,8 +408,8 @@ inline void gate_up_gemv_n2x_u8(const __global uchar* weight,
                 y[n] *= MOE_GATE_ACT(sum_all0);
                 y[n + 1] *= MOE_GATE_ACT(sum_all1);
             } else {
-                y[n] = sum_all0;
-                y[n + 1] = sum_all1;
+                y[n] = MOE_UP_ACT(sum_all0);
+                y[n + 1] = MOE_UP_ACT(sum_all1);
             }
         }
     }
@@ -500,8 +500,8 @@ inline void gate_up_gemv_n2x_f16(const __global half* weight, __global half* y, 
                 y[n] *= MOE_GATE_ACT(sum_all0);
                 y[n + 1] *= MOE_GATE_ACT(sum_all1);
             } else {
-                y[n] = sum_all0;
-                y[n + 1] = sum_all1;
+                y[n] = MOE_UP_ACT(sum_all0);
+                y[n + 1] = MOE_UP_ACT(sum_all1);
             }
         }
     }
@@ -600,7 +600,7 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_gate_up)(
     __local float shared_gate_partial[SUBGROUP_NUM];  // one slot per subgroup for scalar gate reduction
 #    endif
 
-#    if GATE_WEIGHT_DT == 0
+#    if (MOE_HAS_GATE && GATE_WEIGHT_DT == 0) || (!MOE_HAS_GATE && UP_WEIGHT_DT == 0)
     //# interleaving x into x2
     int id_sg = get_sub_group_id();
     int num_sg = get_num_sub_groups();
@@ -699,7 +699,9 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_gate_up)(
 #    elif UP_WEIGHT_DT == 2
     gate_up_gemv_n2x_f16(up_weight, up_zp, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, false);
 #    endif
-#    if GATE_WEIGHT_DT == 0
+#    if !MOE_HAS_GATE
+    // Without a gate the up GEMV already stored MOE_UP_ACT(up)
+#    elif GATE_WEIGHT_DT == 0
     gate_up_gemv_n2x_u4(gate_weight, gate_scale, gate_zp, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, xg_sum, true, GATE_ZP_INT4);
 #    elif GATE_WEIGHT_DT == 1
     gate_up_gemv_n2x_u8(gate_weight, gate_scale, gate_zp, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, xg_sum, true);
