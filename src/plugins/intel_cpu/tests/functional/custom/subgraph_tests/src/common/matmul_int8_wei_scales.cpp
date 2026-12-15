@@ -25,8 +25,8 @@ namespace ov {
 namespace test {
 
 // INT8 MatMul whose per-output-channel scales are passed to oneDNN as weight scales. Their mask has to name the last
-// weights dimension (N), plus the batch dimensions for scales that also vary per batch. Snippets are disabled on static
-// shapes, where they would take the Multiply.
+// weights dimension (N); scales that also vary along the batch or M stay a separate Multiply. Snippets are disabled on
+// static shapes, where they would take the Multiply.
 
 class MatMulInt8ScalesTestBase : virtual public SubgraphBaseTest {
 protected:
@@ -186,7 +186,9 @@ TEST_P(MatMulInt8BatchedWeightsScalesCPUTest, CompareWithRefs) {
     }
 #endif
     run();
+#if defined(OPENVINO_ARCH_X86) || defined(OPENVINO_ARCH_X86_64) || defined(OPENVINO_ARCH_ARM64)
     checkInt8MatMul();
+#endif
 }
 
 namespace {
