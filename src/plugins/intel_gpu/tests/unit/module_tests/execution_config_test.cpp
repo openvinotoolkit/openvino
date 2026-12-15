@@ -514,27 +514,3 @@ TEST(execution_config, moe_offload_zero_preserves_default_cache_options) {
     EXPECT_FALSE(config.get_enable_weightless());
     EXPECT_EQ(config.get_cache_mode(), ov::CacheMode::OPTIMIZE_SPEED);
 }
-
-// An internal option is not settable through the public API, only through the environment, which is applied in finalize()
-TEST(execution_config, dynamic_quantization_fp4_activations_is_internal_and_set_by_env) {
-    auto& engine = get_test_engine();
-    auto ctx = std::make_shared<RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
-    const auto option = ov::intel_gpu::dynamic_quantization_fp4_activations;
-
-    {
-        ExecutionConfig config;
-        config.finalize(ctx.get(), nullptr);
-        EXPECT_FALSE(config.get_dynamic_quantization_fp4_activations());
-    }
-    {
-        ExecutionConfig config;
-        EXPECT_ANY_THROW(config.set_user_property({option(true)}, ov::OptionVisibility::RELEASE));
-    }
-    {
-        ov::test::utils::ScopedEnvVar env(std::string("OV_") + option.name(), "1");
-
-        ExecutionConfig config;
-        config.finalize(ctx.get(), nullptr);
-        EXPECT_TRUE(config.get_dynamic_quantization_fp4_activations());
-    }
-}

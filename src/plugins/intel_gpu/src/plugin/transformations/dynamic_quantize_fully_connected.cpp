@@ -65,6 +65,12 @@ DynamicQuantizeFullyConnected::DynamicQuantizeFullyConnected(uint64_t group_size
             adj_group_size = 128;
         }
 
+        // MX formats define one e8m0 scale per 32 elements
+        const bool is_mxfp = m_fc->get_input_element_type(3) == element::f8e8m0;
+        if (is_mxfp && adj_group_size != 0) {
+            adj_group_size = 32;
+        }
+
         // Add precomputed_reduction connection, if possible
         if (precomputed_reduction && !is_wei_sub_byte && adj_group_size != UINT64_MAX && adj_group_size > 0 && has_static_wzp) {
             auto weight_zp_shape = m_fc->get_input_partial_shape(4);
@@ -110,7 +116,6 @@ DynamicQuantizeFullyConnected::DynamicQuantizeFullyConnected(uint64_t group_size
         shape_group_size.back() = adj_group_size;
 
         auto weight_dtype = m_fc->get_input_element_type(1);
-        auto scale_dtype = m_fc->get_input_element_type(3);
         if (weight_dtype.is_integral()) {
             config.quantization_dt = element::i8;
         } else if (cldnn::one_of(weight_dtype, {element::f8e4m3, element::f8e5m2})) {
@@ -120,7 +125,6 @@ DynamicQuantizeFullyConnected::DynamicQuantizeFullyConnected(uint64_t group_size
         } else {
             OPENVINO_THROW("Unexpected weight data type: ", weight_dtype);
         }
-        const bool is_mxfp = scale_dtype == element::f8e8m0;
 
         config.quantization_type = QuantizationType::Symmetric;
         config.scale_dt = is_mxfp ? element::f8e8m0 : element::f16;

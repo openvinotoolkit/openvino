@@ -49,6 +49,7 @@ protected:
     static constexpr size_t N = 256;
     static constexpr size_t wei_group_size = 64;
     static constexpr uint64_t dyn_quan_group_size = 128;
+    static constexpr uint64_t mx_group_size = 32;
 
     void SetUp() override {
         TransformationTestsF::SetUp();
@@ -79,7 +80,9 @@ protected:
             attrs.quantization_type = DynamicQuantize::QuantizationType::Symmetric;
             attrs.quantization_dt = p.expected_act_type;
             attrs.scale_dt = p.scale_type;  // the pass takes the activation scale type from the FC scale
-            attrs.group_sizes = {1, 1, p.expect_precomputed_reduction ? wei_group_size : dyn_quan_group_size};
+            // MX formats (f8e8m0 scales) always use group size 32
+            const uint64_t expected_gs = p.scale_type == ov::element::f8e8m0 ? mx_group_size : dyn_quan_group_size;
+            attrs.group_sizes = {1, 1, p.expect_precomputed_reduction ? wei_group_size : expected_gs};
             if (p.expect_precomputed_reduction) {
                 attrs.precomputed_reduction = true;
                 attrs.precomputed_reduction_dt = ov::element::i32;
