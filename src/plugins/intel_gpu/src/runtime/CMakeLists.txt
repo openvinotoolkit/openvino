@@ -50,6 +50,9 @@ endif()
 
 add_library(${TARGET_NAME} STATIC ${LIBRARY_SOURCES_ALL})
 
+# Runtime implementation selection; oneDNN capabilities propagate separately from its target.
+target_compile_definitions(${TARGET_NAME} PRIVATE OV_GPU_VENDOR_${GPU_VENDOR})
+
 if(NOT BUILD_SHARED_LIBS)
     target_compile_definitions(${TARGET_NAME} PUBLIC OPENVINO_STATIC_LIBRARY)
 endif()

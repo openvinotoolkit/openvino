@@ -579,6 +579,14 @@ if(ENABLE_ONEDNN_FOR_GPU)
     list(APPEND GPU_UNIT_TESTS_SRCS ${GPU_UNIT_TESTS_ONEDNN_SRCS})
 endif()
 
+# Tests specific to the NVIDIA backend; runtime support is checked by the tests.
+set(GPU_UNIT_TESTS_NVIDIA_SRCS
+    ${CMAKE_CURRENT_LIST_DIR}/module_tests/nvidia/onednn_runtime_test.cpp
+)
+if(GPU_VENDOR STREQUAL "NVIDIA")
+    list(APPEND GPU_UNIT_TESTS_SRCS ${GPU_UNIT_TESTS_NVIDIA_SRCS})
+endif()
+
 # MLIR (Graph Compiler) tests - only compiled when ENABLE_MLIR_FOR_GPU is ON.
 set(GPU_UNIT_TESTS_MLIR_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/mlir/mlir_primitive_layouts_test.cpp
