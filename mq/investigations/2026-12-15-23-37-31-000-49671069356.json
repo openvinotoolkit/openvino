@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-15-23-37-31-000-49671069356",
+  "timestamp": "2026-12-15T23:37:31Z",
+  "run_id": "49671069356",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49671069356",
+  "workflow_name": "Linux ARM64 (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "40495",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40495",
+  "author": "clemlesne",
+  "category": "Code Issue",
+  "title": "Build fails: undeclared OV_CAPTURE_CPY_AND_THIS lambda capture (macro removed from master)",
+  "signature": "'OV_CAPTURE_CPY_AND_THIS' was not declared in this scope|Code Issue",
+  "signature_hash": "dd17ac9a421ab56a",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build / Build",
+      "conclusion": "failure",
+      "symptom": "GCC 11 aarch64: decompose_reduce_l2_f16.cpp fails to compile ('OV_CAPTURE_CPY_AND_THIS' was not declared in this scope); ninja stopped at Cmake build - OpenVINO"
+    },
+    {
+      "name": "ci/gha_overall_status_linux_arm64",
+      "conclusion": "failure",
+      "symptom": "Aggregate status check failed because Build / Build failed"
+    }
+  ],
+  "key_errors": [
+    "src/plugins/intel_cpu/src/transformations/cpu_opset/arm/pass/decompose_reduce_l2_f16.cpp:34:43: error: 'OV_CAPTURE_CPY_AND_THIS' was not declared in this scope",
+    "src/plugins/intel_cpu/src/transformations/cpu_opset/arm/pass/decompose_reduce_l2_f16.cpp:36:80: error: 'reduce_l2_m' is not captured",
+    "src/plugins/intel_cpu/src/transformations/cpu_opset/arm/pass/decompose_reduce_l2_f16.cpp:51:41: error: no matching function for call to 'std::vector<std::shared_ptr<ov::Node> >::vector(<brace-enclosed initializer list>)'",
+    "src/plugins/intel_cpu/src/transformations/cpu_opset/arm/pass/decompose_reduce_l2_f16.cpp:55:30: error: no matching function for call to 'copy_runtime_info(ov::NodeVector&, <brace-enclosed initializer list>)'",
+    "ninja: build stopped: subcommand failed."
+  ],
+  "root_cause": "PR #40495 adds a new file, src/plugins/intel_cpu/src/transformations/cpu_opset/arm/pass/decompose_reduce_l2_f16.cpp, whose MatcherPass callback is declared as [OV_CAPTURE_CPY_AND_THIS](ov::pass::pattern::Matcher& m) at line 34. PR #40805 ([Transformations] Remove OV_CAPTURE_CPY_AND_THIS workaround macro, commit a125f742efeff1a03ab620dfab1470451e2a676d) was merged to master on 2026-12-15 at 08:30 UTC and removed the macro (it was defined in src/common/util/include/openvino/util/pp.hpp) and rewrote all existing lambda captures; the local master checkout (245d6792) contains no occurrence of the macro. The PR branch was written before that change, so the merge-group tree (master + PR) combines the new file with a master that no longer defines the macro. GCC treats the identifier as a capture variable, reports it as undeclared, and the lambda then has no capture default, so the pattern node reduce_l2_m is reported as not captured; the NodeVector initializer and copy_runtime_info errors at lines 51 and 55 are knock-on effects of the failed lambda body (reduce_l2 resolves to an invalid type). The failure is deterministic and sits in a file added by this PR (a semantic merge conflict with master), not in an unrelated queued change. The PR source could not be read through the GitHub tools (integrity filter); the line numbers and code come from the compiler log.",
+  "reproduction_steps": "Rebase or merge PR #40495 onto current master (which includes a125f742), then build the CPU plugin for aarch64: cmake --build <build-dir> --target openvino_intel_cpu_plugin (or compile src/plugins/intel_cpu/src/transformations/cpu_opset/arm/pass/decompose_reduce_l2_f16.cpp).",
+  "recommended_actions": [
+    "PR author: rebase PR #40495 on current master and replace [OV_CAPTURE_CPY_AND_THIS] at decompose_reduce_l2_f16.cpp:34 with an explicit capture list that matches the convention introduced by #40805 (for example capturing reduce_l2_m by copy, plus this only if the body uses it) instead of the removed macro.",
+    "Re-check decompose_reduce_l2_f16.cpp:51-55 (NodeVector sources{reduce_l2}; copy_runtime_info) after the capture fix; these errors are expected to disappear once the lambda compiles.",
+    "Grep the PR for any other use of OV_CAPTURE_CPY_AND_THIS (including the new unit tests under src/plugins/intel_cpu/tests/unit/transformations/arm/) before re-queueing.",
+    "Re-queue PR #40495 after the fix and a green PR build on Linux ARM64; no automatic remediation requested because this is a deterministic Code Issue."
+  ],
+  "prevention_strategies": "After a repository-wide API or macro removal such as #40805, PRs that add new users of the symbol must be rebased and re-built before entering the merge queue; enable a required up-to-date-with-base check, or have the removal PR announce the new capture convention. The updated transformation skills in #40805 should be consulted when writing new MatcherPass lambdas.",
+  "historical_context": "Signature dd17ac9a421ab56a was first recorded 2026-12-09T10:08:22Z while PR #40805 was queued, and kept firing against many unrelated PRs (GCC, MSVC and clang-tidy variants collapse into it) because the merge-group tree combined the macro removal with files still using the macro. #40805 merged on 2026-12-15 at 08:30 UTC, after which only PRs adding new macro users, such as #40495, fail. Earlier records attributed the stale macro uses to intel_gpu files (fuse_moe_shared_expert.cpp, fuse_moe_scatter_reduce.cpp); here the failing file is listed in the changed files of PR #40495 itself. This run raises the count to 17; 11 hits (including this one) fall in the last 12 hours."
+}
