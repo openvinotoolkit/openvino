@@ -239,6 +239,150 @@ inline float2 FUNC(shared_u8_rows2)(const __global uchar* w,
 // barrier). 4-bit: lane l holds K-elements k0 + 8l .. k0 + 8l + 7 (nibble j = element j); 8-bit (the SHARED_MIXED slot):
 // k0 + 4l .. k0 + 4l + 3. A lane's elements lie in one quantization group, so the zero point term uses the lane's own x sum.
 // The K loop is unrolled MOE_W_UNR times: fully unrolled (all weight loads hoisted) the gate_up GEMV ran 2.7x slower.
+// MOE_W_VEC / MOE_S_VEC: dwords of a 4-bit routed / 8-bit shared row a lane reads per K step. 1: one subgroup block read
+// (128 B of the row, the lane's elements as above); 2: a lane-contiguous vload2 (256 B of the row, 16 4-bit or 8 8-bit
+// K-elements per lane, still in one group). With MOE_W_VEC 2 the 8-bit per-channel scale and zero point are applied once per
+// row after the K loop. MOE_W_UNR: unroll of the K loops. Both GEMVs ran faster with MOE_W_VEC 2 (gate_up with MOE_W_UNR 1, down
+// with MOE_S_VEC 2 too); 4 dwords, or 2 with the K loop unrolled 4 times, spilled and ran slower.
+#    ifndef MOE_W_VEC
+#        define MOE_W_VEC 1
+#    endif
+#    ifndef MOE_S_VEC
+#        define MOE_S_VEC 1
+#    endif
+#    if MOE_W_VEC != 1 && MOE_W_VEC != 2
+#        error "MOE_W_VEC must be 1 or 2"
+#    endif
+#    if MOE_S_VEC != 1 && (MOE_S_VEC != 2 || MOE_W_VEC == 1)
+#        error "MOE_S_VEC must be 1, or 2 with MOE_W_VEC 2"
+#    endif
+
+#    if MOE_W_VEC > 1
+#        define MOE_W_CH4 (8 * MOE_W_VEC)
+#        define MOE_W_CH8 (4 * MOE_S_VEC)
+#        define MOE_W_KS4 (SUBGROUP_SIZE * MOE_W_CH4)
+#        define MOE_W_KS8 (SUBGROUP_SIZE * MOE_W_CH8)
+#        ifndef MOE_W_UNR
+#            define MOE_W_UNR 4
+#        endif
+#        if WEIGHT_IS_SIGNED
+#            define MOE_W_LO4(b) convert_half4(as_char4(select((b) & (uchar4)0x0F, (b) | (uchar4)0xF0, as_char4(((b) & (uchar4)0x08) != (uchar4)0))))
+#            define MOE_W_HI4(b) MOE_W_LO4((b) >> (uchar4)4)
+#        else
+#            define MOE_W_LO4(b) convert_half4((b) & (uchar4)0x0F)
+#            define MOE_W_HI4(b) convert_half4((b) >> (uchar4)4)
+#        endif
+
+inline float FUNC(moe_w_zp)(const __global uchar* z, int i, bool zp_int4) {
+#        if HAS_ZP
+    if (zp_int4) {
+        const uchar zb = z[i / 2];
+        return (float)((i & 1) ? (zb >> 4) : (zb & 0xf));
+    }
+    return (float)z[i];
+#        else
+    return 0.0f;
+#        endif
+}
+
+// A . q over 8 K-elements of a 4-bit row (nibble j = element j)
+inline float FUNC(moe_w_dot4)(uint w, half8 a) {
+    const uchar4 b = as_uchar4(w);
+    const half4 p = fma(a.odd, MOE_W_HI4(b), a.even * MOE_W_LO4(b));
+    return (float)p.s0 + (float)p.s1 + (float)p.s2 + (float)p.s3;
+}
+
+#        if SHARED_EXPERT_ENABLE && SHARED_MIXED
+#            if SHARED_WEIGHT_IS_SIGNED
+#                define MOE_W_Q8(b) convert_float4(as_char4(b))
+#            else
+#                define MOE_W_Q8(b) convert_float4(b)
+#            endif
+// Rows n .. n + MOE_SHARED_ROWS - 1 of an 8-bit [N, K] weight with gs-wide groups (u8 zero points if SHARED_HAS_ZP), partial per lane
+inline void FUNC(moe_w_rows8)(const __global uchar* w, const __global half* s, const __global uchar* z, int n0, int N, int K, int gs,
+                              const __global half* xv, float* acc) {
+    const int lane = get_sub_group_local_id();
+    const bool per_channel = gs >= K;
+    float dsum[MOE_SHARED_ROWS];
+    unroll_for(int r = 0; r < MOE_SHARED_ROWS; r++) {
+        dsum[r] = 0.0f;
+    }
+    float xsum = 0.0f;
+    __attribute__((opencl_unroll_hint(MOE_W_UNR))) for (int k0 = 0; k0 < K; k0 += MOE_W_KS8) {
+        const int kl = k0 + MOE_W_CH8 * lane;
+        float4 a[MOE_S_VEC];
+        float xs = 0.0f;
+        unroll_for(int j = 0; j < MOE_S_VEC; j++) {
+            a[j] = convert_float4(vload4(0, xv + kl + 4 * j));
+            xs += a[j].s0 + a[j].s1 + a[j].s2 + a[j].s3;
+        }
+        const int g = kl / gs;
+        unroll_for(int r = 0; r < MOE_SHARED_ROWS; r++) {
+            const int n = n0 + r;
+#            if MOE_S_VEC == 1
+            const uint wv[1] = {intel_sub_group_block_read((const __global uint*)(w + n * K + k0))};
+#            else
+            const uint2 w2 = vload2(0, (const __global uint*)(w + n * K + kl));
+            const uint wv[2] = {w2.s0, w2.s1};
+#            endif
+            float d = 0.0f;
+            unroll_for(int j = 0; j < MOE_S_VEC; j++) {
+                const float4 q = MOE_W_Q8(as_uchar4(wv[j]));
+                d += a[j].s0 * q.s0 + a[j].s1 * q.s1 + a[j].s2 * q.s2 + a[j].s3 * q.s3;
+            }
+            if (per_channel) {
+                dsum[r] += d;
+            } else {
+#            if SHARED_HAS_ZP
+                d -= xs * (float)z[g * N + n];
+#            endif
+                acc[r] = fma(d, (float)s[g * N + n], acc[r]);
+            }
+        }
+        xsum += xs;
+    }
+    if (per_channel) {
+        unroll_for(int r = 0; r < MOE_SHARED_ROWS; r++) {
+            const int n = n0 + r;
+#            if SHARED_HAS_ZP
+            dsum[r] -= xsum * (float)z[n];
+#            endif
+            acc[r] = fma(dsum[r], (float)s[n], acc[r]);
+        }
+    }
+}
+#        endif
+
+// Rows n .. n + N_BLOCK - 1 of a 4-bit [N, K] weight with gs-wide groups, partial per lane
+inline void FUNC(moe_w_rows4)(const __global uchar* w, const __global half* s, const __global uchar* z, int n0, int N, int K, int gs,
+                              bool zp_int4, const __global half* xv, float* acc) {
+    const int lane = get_sub_group_local_id();
+    __attribute__((opencl_unroll_hint(MOE_W_UNR))) for (int k0 = 0; k0 < K; k0 += MOE_W_KS4) {
+        const int kl = k0 + MOE_W_CH4 * lane;
+        half8 a[MOE_W_VEC];
+        float xs = 0.0f;
+        unroll_for(int j = 0; j < MOE_W_VEC; j++) {
+            a[j] = vload8(0, xv + kl + 8 * j);
+            const float4 af = convert_float4(a[j].even) + convert_float4(a[j].odd);
+            xs += af.s0 + af.s1 + af.s2 + af.s3;
+        }
+        const int g = kl / gs;
+        unroll_for(int r = 0; r < N_BLOCK; r++) {
+            const int n = n0 + r;
+            const uint2 w2 = vload2(0, (const __global uint*)(w + n * (K / 2) + kl / 2));
+            const uint wv[2] = {w2.s0, w2.s1};
+            float d = 0.0f;
+            unroll_for(int j = 0; j < MOE_W_VEC; j++) {
+                d += FUNC_CALL(moe_w_dot4)(wv[j], a[j]);
+            }
+            const float sv = (float)s[g * N + n];
+            const float zv = FUNC_CALL(moe_w_zp)(z, g * N + n, zp_int4);
+            acc[r] += (d - xs * zv) * sv;
+        }
+    }
+}
+
+#    else  // MOE_W_VEC == 1
 #    define MOE_W_KS4 (SUBGROUP_SIZE * 8)
 #    define MOE_W_KS8 (SUBGROUP_SIZE * 4)
 #    define MOE_W_UNR 4
@@ -313,6 +457,7 @@ inline void FUNC(moe_w_rows4)(const __global uchar* w, const __global half* s, c
         }
     }
 }
+#    endif  // MOE_W_VEC
 #endif
 
 #if GATE_UP_ENABLE

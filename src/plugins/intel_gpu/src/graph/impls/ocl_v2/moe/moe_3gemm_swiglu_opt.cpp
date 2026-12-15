@@ -529,6 +529,15 @@ void add_common_consts(const RuntimeParams& params, JitConstants& jit, bool down
     jit.make("INTERMEDIATE_SIZE", desc->_config.inter_size);
     jit.make("N_BLOCK", get_gemv_n_block(params, down, has_shared_expert(params)));
     jit.make("MOE_WIDE", use_moe_wide(params) ? 1 : 0);
+    if (use_moe_wide(params)) {
+        // MOE_W_VEC / MOE_W_UNR: 2 dwords of a 4-bit row per lane and K step where the K size and the groups allow it; gate_up
+        // then runs its K loop not unrolled (unrolled 4 times it spilled and ran slower)
+        const size_t k = down ? desc->_config.inter_size : desc->_config.hidden_size;
+        const size_t gs = down ? down_group_size : gate_up_group_size;
+        const bool vec2 = k % (16 * get_gemv_subgroup_size(params)) == 0 && gs % 16 == 0;
+        jit.make("MOE_W_VEC", vec2 ? 2 : 1);
+        jit.make("MOE_W_UNR", vec2 && !down ? 1 : 4);
+    }
     jit.make("SUBGROUP_SIZE", get_gemv_subgroup_size(params));
     jit.make("FAKE_GROUP_SIZE", get_gemv_iteration_size(params));
     jit.make("SUBGROUP_NUM", SUBGROUP_NUM);
@@ -721,6 +730,11 @@ void add_shared_mixed_consts(const RuntimeParams& params, JitConstants& jit, boo
     jit.make("SHARED_MIXED", 1);
     jit.make("SHARED_GATE_UP_GROUP_SIZE", get_group_size(shared_config, config.hidden_size));
     jit.make("SHARED_DOWN_GROUP_SIZE", get_group_size(shared_config, config.inter_size));
+    // MOE_S_VEC: 2 dwords of an 8-bit shared row per lane and K step in down (gate_up was not faster with it)
+    const size_t shared_down_gs = get_group_size(shared_config, config.inter_size);
+    const bool svec2 = down && use_moe_wide(params) && config.inter_size % (8 * get_gemv_subgroup_size(params)) == 0 &&
+                       (shared_down_gs >= config.inter_size || shared_down_gs % 8 == 0);
+    jit.make("MOE_S_VEC", svec2 ? 2 : 1);
     jit.make("SHARED_WEIGHT_IS_SIGNED", params.get_input_layout(moe_weight_input(gemm, true)).data_type == ov::element::i8 ? 1 : 0);
     jit.make("SHARED_HAS_ZP", gemm_has_zp(config.has_zp, params.get_input_layout(moe_weight_input(gemm, true) + 2)) ? 1 : 0);
 }
