@@ -1444,11 +1444,16 @@ TEST_F(AutoDynamicInactiveDeviceReleaseTest, cpu_cache_key_is_computed_once_acro
 
     std::shared_ptr<ov::ICompiledModel> compiled_model;
     OV_ASSERT_NO_THROW(compiled_model = plugin->compile_model(model, config));
+    // CPU warm-up computes its own keys before it compiles; exclude them from the count
+    ASSERT_TRUE(wait_until([this] {
+        return m_cpu_warmup_compile_count.load() > 0;
+    }));
+    const int warmup_key_count = m_cpu_cache_key_compute_count.load();
     run_inferences(compiled_model, 4);
 
     EXPECT_EQ(m_cpu_compile_count.load(), 2);
     // Two CPU compiles write the mock cache entry; the release probe computes the key only once.
-    EXPECT_EQ(m_cpu_cache_key_compute_count.load(), 3);
+    EXPECT_EQ(m_cpu_cache_key_compute_count.load() - warmup_key_count, 3);
 }
 
 TEST_F(AutoDynamicInactiveDeviceReleaseTest, profiling_does_not_keep_the_inactive_device_alive) {
