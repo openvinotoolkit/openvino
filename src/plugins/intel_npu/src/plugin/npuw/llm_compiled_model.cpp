@@ -375,17 +375,10 @@ std::map<std::string, std::string> any_copy(const ov::AnyMap& params) {
     return result;
 }
 
-// Partitioning turns the Sub128 shifts of a shared vocabulary into one i8 closure only in function
-// subgraphs that go through Partitioner::optimize(): NPUW_FOLD and NPUW_FUNCALL_FOR_ALL, with
-// NPUW_HOST_GATHER on. NPUW_CWAI is not enough: it is used only without NPUW_FOLD, and its pipeline does not
-// run optimize(), so the shifts would stay in the function body. Without a closure the shifts reach the
-// compiler as they are: no memory is saved, and the LM head becomes several times slower.
-// The options are read with the option set of the stage itself, to get the same defaults and values.
-bool vocab_is_closure(const ov::AnyMap& stage_config) {
+template <typename... Options>
+bool stage_options_enabled(const ov::AnyMap& stage_config) {
     ov::AnyMap selected;
-    for (const auto key : {::intel_npu::NPUW_FOLD::key(),
-                           ::intel_npu::NPUW_FUNCALL_FOR_ALL::key(),
-                           ::intel_npu::NPUW_HOST_GATHER::key()}) {
+    for (const auto key : {Options::key()...}) {
         if (const auto it = stage_config.find(std::string(key)); it != stage_config.end()) {
             selected.insert(*it);
         }
@@ -394,8 +387,19 @@ bool vocab_is_closure(const ov::AnyMap& stage_config) {
     ::intel_npu::registerNPUWOptions(*options_desc);
     ::intel_npu::Config stage_cfg(options_desc);
     stage_cfg.update(any_copy(selected));
-    return stage_cfg.get<::intel_npu::NPUW_FOLD>() && stage_cfg.get<::intel_npu::NPUW_FUNCALL_FOR_ALL>() &&
-           stage_cfg.get<::intel_npu::NPUW_HOST_GATHER>();
+    return (stage_cfg.get<Options>() && ...);
+}
+
+// Partitioning turns the Sub128 shifts of a shared vocabulary into one i8 closure only in function
+// subgraphs that go through Partitioner::optimize(): NPUW_FOLD and NPUW_FUNCALL_FOR_ALL, with
+// NPUW_HOST_GATHER on. NPUW_CWAI is not enough: it is used only without NPUW_FOLD, and its pipeline does not
+// run optimize(), so the shifts would stay in the function body. Without a closure the shifts reach the
+// compiler as they are: no memory is saved, and the LM head becomes several times slower.
+// The options are read with the option set of the stage itself, to get the same defaults and values.
+bool vocab_is_closure(const ov::AnyMap& stage_config) {
+    return stage_options_enabled<::intel_npu::NPUW_FOLD,
+                                 ::intel_npu::NPUW_FUNCALL_FOR_ALL,
+                                 ::intel_npu::NPUW_HOST_GATHER>(stage_config);
 }
 
 // Detect Gemma-4 E2B/E4B by a consumed "per_layer_inputs" input with nonzero PLE dim.
@@ -1184,24 +1188,21 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
     const bool optimize_v_tensors = m_cfg.get<::intel_npu::NPUW_LLM_OPTIMIZE_V_TENSORS>();
     bool prefill_host_mask = false;
     if (prefill_attn_hfa && m_use_chunk_prefill && !m_is_embedding) {
-        bool host_mask = ::intel_npu::NPUW_ATTN_HFA_HOST_MASK::defaultValue();
-        auto read_host_mask = [&](const ov::AnyMap& config) {
-            const auto it = config.find("NPUW_ATTN_HFA_HOST_MASK");
-            if (it != config.end()) {
-                host_mask = it->second.as<bool>();
-            }
-        };
-        if (prefill_config_opt) {
-            read_host_mask(prefill_config_opt->as<ov::AnyMap>());
-        }
-        read_host_mask(other_props);
+        auto effective_prefill_config =
+            prefill_config_opt.value_or(get_default_prefill_config(prefill_model, npudesc)).as<ov::AnyMap>();
+        merge_config_with(effective_prefill_config, other_props);
         if (prefill_config_addition) {
-            read_host_mask(prefill_config_addition->as<ov::AnyMap>());
+            merge_config_with(effective_prefill_config, prefill_config_addition->as<ov::AnyMap>());
         }
+        const bool host_mask = stage_options_enabled<::intel_npu::NPUW_ATTN_HFA_HOST_MASK>(effective_prefill_config);
         if (host_mask && optimize_v_tensors) {
-            ov::npuw::ReplaceHFAHostMask pass;
-            prefill_host_mask = pass.run_on_model(prefill_model);
-            m_prefill_host_mask_inputs = pass.host_mask_inputs();
+            if (stage_options_enabled<::intel_npu::NPUW_FOLD>(effective_prefill_config)) {
+                ov::npuw::ReplaceHFAHostMask pass;
+                prefill_host_mask = pass.run_on_model(prefill_model);
+                m_prefill_host_mask_inputs = pass.host_mask_inputs();
+            } else {
+                LOG_INFO("NPUW_ATTN_HFA_HOST_MASK is off for prefill because NPUW_FOLD is off.");
+            }
         }
     }
 

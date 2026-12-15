@@ -2612,6 +2612,25 @@ TEST_F(HFAHostMaskBindingTest, OptimizeVTensorsOffKeepsGraphMask) {
     EXPECT_FALSE(ov::npuw::util::find_port_by_name(model->prefill()->inputs(), host_name).has_value());
 }
 
+TEST_F(HFAHostMaskBindingTest, PrefillFoldOffKeepsGraphMaskAndMatchesOptionOff) {
+    const std::vector<ov::AnyMap> configs{
+        {{"NPUW_LLM_PREFILL_CONFIG", ov::AnyMap{{"NPUW_FOLD", "NO"}}}},
+        {{"NPUW_LLM_PREFILL_CONFIG", ov::AnyMap{{"NPUW_FOLD", "YES"}}}, {"NPUW_FOLD", "NO"}},
+        {{"NPUW_FOLD", "YES"}, {"++NPUW_LLM_PREFILL_CONFIG", ov::AnyMap{{"NPUW_FOLD", false}}}}};
+    const auto host_name = ov::npuw::hfa_host_mask_input_name(ov::element::f32, chunk_size);
+    for (size_t i = 0; i < configs.size(); ++i) {
+        SCOPED_TRACE(i);
+        std::shared_ptr<HFAHostMaskLLMCompiledModel> on;
+        ASSERT_NO_THROW(on = compile_llm(true, configs[i]));
+        EXPECT_FALSE(ov::npuw::util::find_port_by_name(on->prefill()->inputs(), host_name).has_value());
+        EXPECT_TRUE(on->prefill()->get_property("NPUW_ONLINE_KEEP_BLOCKS_TAGGED").as<std::string>().empty());
+        auto off = compile_llm(false, configs[i]);
+        ov::SoPtr<ov::IAsyncInferRequest> request;
+        ASSERT_NO_THROW(request = on->create_infer_request());
+        ASSERT_NO_FATAL_FAILURE(compare(request, off->create_infer_request(), 2 * chunk_size + 3));
+    }
+}
+
 // With the option off, a user input that has a reserved host-mask name stays a normal input.
 TEST_F(HFAHostMaskBindingTest, OptionOffDoesNotBindUserInputWithGeneratedName) {
     const auto host_port =
@@ -3208,6 +3227,7 @@ std::shared_ptr<ov::Model> host_mask_reference(const std::shared_ptr<ov::Model>&
             if (!mask) {
                 const auto name = ov::npuw::hfa_host_mask_input_name(dtype, shape[2]);
                 mask = ov::test::utils::make_param(dtype, shape, name);
+                mask->get_rt_info()[ov::npuw::NPUW_HFA_HOST_MASK_RT_KEY] = true;
                 reference->add_parameters({mask});
             }
             sdpa->input(3).replace_source_output(mask);
@@ -3291,6 +3311,26 @@ TEST(HFAHostMaskTest, PassRejectsExactNameParameterWithUnrelatedConsumer) {
         {std::make_shared<ov::op::v0::Result>(std::make_shared<ov::op::v1::Add>(sdpa->input_value(3), bias))});
     model->validate_nodes_and_infer_types();
     expect_host_mask_rejected(model, sdpa);
+}
+
+TEST(HFAHostMaskTest, PassRejectsUnusedUserParameterWithExactGeneratedName) {
+    std::shared_ptr<ov::Model> model;
+    auto sdpa = make_host_pass_model(model, ov::npuw::NPUW_SDPA_MASK_CAUSAL);
+    auto user = ov::test::utils::make_param(ov::element::f32,
+                                            ov::Shape{1, 1, 8, 24},
+                                            ov::npuw::hfa_host_mask_input_name(ov::element::f32, 8));
+    model->add_parameters({user});
+    model->validate_nodes_and_infer_types();
+    const auto parameters = model->get_parameters();
+    const auto original_mask = sdpa->input_value(3);
+    ov::npuw::ReplaceHFAHostMask pass;
+    EXPECT_FALSE(pass.run_on_model(model));
+    EXPECT_TRUE(pass.host_mask_inputs().empty());
+    EXPECT_EQ(model->get_parameters(), parameters);
+    EXPECT_EQ(sdpa->input_value(3), original_mask);
+    EXPECT_TRUE(user->output(0).get_target_inputs().empty());
+    EXPECT_TRUE(user->get_rt_info().empty());
+    EXPECT_FALSE(ov::npuw::has_hfa_host_mask(model));
 }
 
 TEST(HFAHostMaskTest, PassSharesParametersByDtypeAndShapeAndReusesThem) {
@@ -3427,6 +3467,7 @@ protected:
         auto mask = ov::test::utils::make_param(element::f32,
                                                 Shape{1, 1, 8, 24},
                                                 npuw::hfa_host_mask_input_name(element::f32, 8));
+        mask->get_rt_info()[npuw::NPUW_HFA_HOST_MASK_RT_KEY] = true;
         auto sdpa = std::make_shared<op::v13::ScaledDotProductAttention>(q, k, v, mask, false);
         sdpa->get_rt_info()[npuw::NPUW_SDPA_MASK_RT_KEY] = annotation;
         sdpa->get_rt_info()[npuw::NPUW_HFA_HOST_MASK_RT_KEY] = true;
@@ -3471,14 +3512,19 @@ TEST(HFAHostMaskTest, RegularMaskedTileFromHistory) {
 
 TEST(HFAHostMaskTest, PassOnReplacesCausalAndCloneKeepsAnnotation) {
     std::shared_ptr<ov::Model> original;
-    make_host_pass_model(original, ov::npuw::NPUW_SDPA_MASK_CAUSAL);
+    auto original_sdpa = make_host_pass_model(original, ov::npuw::NPUW_SDPA_MASK_CAUSAL);
+    original_sdpa->get_input_node_shared_ptr(3)->get_rt_info()[ov::npuw::NPUW_HFA_HOST_MASK_RT_KEY] = false;
     auto model = original->clone();
     EXPECT_TRUE(ov::npuw::ReplaceHFAHostMask().run_on_model(model));
+    EXPECT_TRUE(ov::npuw::has_hfa_host_mask(model));
+    model = model->clone();
     EXPECT_TRUE(ov::npuw::has_hfa_host_mask(model));
     for (const auto& node : model->get_ops()) {
         EXPECT_NE(node->get_friendly_name(), "old_full_mask");
         if (auto sdpa = ov::as_type_ptr<ov::op::v13::ScaledDotProductAttention>(node)) {
             EXPECT_TRUE(sdpa->get_rt_info().at(ov::npuw::NPUW_HFA_HOST_MASK_RT_KEY).as<bool>());
+            EXPECT_TRUE(
+                sdpa->get_input_node_shared_ptr(3)->get_rt_info().at(ov::npuw::NPUW_HFA_HOST_MASK_RT_KEY).as<bool>());
             EXPECT_EQ(sdpa->input_value(3).get_shape(), (ov::Shape{1, 1, 8, 24}));
         }
     }
@@ -3486,6 +3532,10 @@ TEST(HFAHostMaskTest, PassOnReplacesCausalAndCloneKeepsAnnotation) {
     rewrite.add_matcher<ov::pass::ScaledDotProductAttentionDecomposition>();
     rewrite.run_on_model(model);
     EXPECT_TRUE(ov::npuw::has_hfa_host_mask(model));
+    EXPECT_EQ(model->get_parameters().front()->get_rt_info().count(ov::npuw::NPUW_HFA_HOST_MASK_RT_KEY), 0u);
+    auto parameter_only = std::make_shared<ov::Model>(ov::OutputVector{model->get_parameters().back()},
+                                                      ov::ParameterVector{model->get_parameters().back()});
+    EXPECT_FALSE(ov::npuw::has_hfa_host_mask(parameter_only));
 }
 
 TEST(HFAHostMaskTest, PassLeavesSlidingWindowProducer) {

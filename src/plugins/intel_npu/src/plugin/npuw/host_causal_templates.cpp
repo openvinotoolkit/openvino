@@ -743,7 +743,9 @@ bool ReplaceHFAHostMask::run_on_model(const std::shared_ptr<ov::Model>& model) {
                     continue;
                 }
                 const auto consumers = param->output(0).get_target_inputs();
-                if (param->get_element_type() != dtype || !param->get_partial_shape().is_static() ||
+                const auto marker = param->get_rt_info().find(NPUW_HFA_HOST_MASK_RT_KEY);
+                if (marker == param->get_rt_info().end() || !marker->second.as<bool>() ||
+                    param->get_element_type() != dtype || !param->get_partial_shape().is_static() ||
                     param->get_shape() != full_shape ||
                     !std::all_of(consumers.begin(), consumers.end(), [](const ov::Input<ov::Node>& input) {
                         const auto* consumer = input.get_node();
@@ -767,6 +769,7 @@ bool ReplaceHFAHostMask::run_on_model(const std::shared_ptr<ov::Model>& model) {
                 mask->set_friendly_name(name);
                 mask->output(0).get_tensor().set_names({name});
                 ov::copy_runtime_info(sdpa->get_input_node_shared_ptr(3), mask);
+                mask->get_rt_info()[NPUW_HFA_HOST_MASK_RT_KEY] = true;
                 model->add_parameters({mask});
             }
             m_host_mask_inputs.push_back(name);
