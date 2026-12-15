@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-15-20-32-00-893-49635158154",
+  "timestamp": "2026-12-15T20:32:00Z",
+  "run_id": "49635158154",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49635158154",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "40406",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40406",
+  "author": "v-Golubev",
+  "category": "Code Issue",
+  "title": "Build fails: undeclared OV_CAPTURE_CPY_AND_THIS lambda capture (macro not defined on master)",
+  "signature": "'OV_CAPTURE_CPY_AND_THIS' was not declared in this scope|Code Issue",
+  "signature_hash": "dd17ac9a421ab56a",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build / Build",
+      "conclusion": "failure",
+      "symptom": "CMake build of openvino_intel_gpu_plugin fails (MSVC C3481) compiling fuse_moe_scatter_reduce.cpp: 'OV_CAPTURE_CPY_AND_THIS' lambda capture variable not found"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Aggregate status job fails because Build / Build failed"
+    }
+  ],
+  "key_errors": [
+    "fuse_moe_scatter_reduce.cpp(40): error C3481: 'OV_CAPTURE_CPY_AND_THIS': lambda capture variable not found",
+    "fuse_moe_scatter_reduce.cpp(42): error C3493: 'this' cannot be implicitly captured because no default capture mode has been specified",
+    "fuse_moe_scatter_reduce.cpp(46): error C3493: 'data_m' cannot be implicitly captured because no default capture mode has been specified",
+    "fuse_moe_scatter_reduce.cpp(42): error C2352: 'ov::pass::PassBase::transformation_callback': a call of a non-static member function requires an object",
+    "fuse_moe_scatter_reduce.cpp(46): error C2326: 'bool ov::intel_gpu::FuseMoEScatterReduce::{ctor}::<lambda_1>::operator ()(ov::pass::pattern::Matcher &) const': function cannot access 'data_m'",
+    "ninja: build stopped: subcommand failed."
+  ],
+  "root_cause": "PR #40406 adds src/plugins/intel_gpu/src/plugin/transformations/fuse_moe_scatter_reduce.cpp whose MatcherPass callback (line 40) uses the capture list [OV_CAPTURE_CPY_AND_THIS]. That macro is not defined anywhere in the master checkout (git grep over HEAD finds no definition or use), so MSVC reports C3481 for the unknown capture identifier. Because the lambda then has no capture-default, the implicit captures of this (C3493), data_m, weights_m, row_lut_m, rows_m, weighted_m and split_m are rejected, and the lambda cannot convert to ov::matcher_pass_callback (C2326/C2352). The macro is a leftover from the PoC branch the PR was cherry-picked from. The same root cause already broke Android builds of this PR earlier today (investigation 2026-12-15-20-10-42-354-49631641268); this is the MSVC wording of that failure, not a new defect.",
+  "reproduction_steps": "On the PR head run `git grep -n OV_CAPTURE_CPY_AND_THIS -- src` (matches fuse_moe_scatter_reduce.cpp:40); on master the same grep returns nothing. Then build the target with MSVC (VS 2022, Release): `cmake --build build --config Release --target openvino_intel_gpu_plugin`.",
+  "recommended_actions": [
+    "In src/plugins/intel_gpu/src/plugin/transformations/fuse_moe_scatter_reduce.cpp line 40, replace the capture list [OV_CAPTURE_CPY_AND_THIS] with [=, this], the convention used by dynamic_quantize_fully_connected.cpp:39 and convert_fc_to_compressed.cpp:153.",
+    "Confirm `git grep -n OV_CAPTURE_CPY_AND_THIS` returns nothing on the PR branch before re-queuing.",
+    "Build the GPU plugin with MSVC (Windows) and the Android/Linux toolchains, then re-add PR #40406 to the merge queue."
+  ],
+  "prevention_strategies": "When cherry-picking code from a PoC branch, grep the changed files for macros and helpers that do not exist on master, and compile the GPU plugin with MSVC as well as GCC/Clang before enqueueing.",
+  "historical_context": "Signature dd17ac9a421ab56a now has 12 occurrences (first seen 2026-12-09T10:08:22Z) across PRs 40406, 41017, 41000, 40644, 40805, 40680 and 40590 and across Linux, Windows, Manylinux, RISC-V, WebAssembly, Android and clang-tidy workflows. Investigation 2026-12-15-20-10-42-354-49631641268 (Android, PR 40406) diagnosed the same cause. The MSVC message is folded into this pattern so recurrence counts reflect one root cause."
+}
