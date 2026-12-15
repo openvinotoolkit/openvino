@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-15-21-56-50-140-49652985323",
+  "timestamp": "2026-12-15T21:56:50Z",
+  "run_id": "49652985323",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49652985323",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "39987",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/39987",
+  "author": "yasharth-0910",
+  "category": "Code Issue",
+  "title": "Build fails: undeclared OV_CAPTURE_CPY_AND_THIS lambda capture (macro not defined on master)",
+  "signature": "'OV_CAPTURE_CPY_AND_THIS' was not declared in this scope|Code Issue",
+  "signature_hash": "dd17ac9a421ab56a",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build / Build",
+      "conclusion": "failure",
+      "symptom": "MSVC C3481/C3493/C2326 while compiling fuse_moe_scatter_reduce.cpp: OV_CAPTURE_CPY_AND_THIS lambda capture is not defined; CMake build stopped"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Aggregate status check failed because Build / Build failed"
+    }
+  ],
+  "key_errors": [
+    "src/plugins/intel_gpu/src/plugin/transformations/fuse_moe_scatter_reduce.cpp(40): error C3481: 'OV_CAPTURE_CPY_AND_THIS': lambda capture variable not found",
+    "src/plugins/intel_gpu/src/plugin/transformations/fuse_moe_scatter_reduce.cpp(42): error C3493: 'this' cannot be implicitly captured because no default capture mode has been specified",
+    "src/plugins/intel_gpu/src/plugin/transformations/fuse_moe_scatter_reduce.cpp(46): error C2326: 'bool ov::intel_gpu::FuseMoEScatterReduce::{ctor}::<lambda_1>::operator ()(ov::pass::pattern::Matcher &) const': function cannot access 'data_m'",
+    "ninja: build stopped: subcommand failed."
+  ],
+  "root_cause": "fuse_moe_scatter_reduce.cpp, added by an open PR in the merge-queue batch and not by PR #39987 (its changed files are under src/plugins/intel_cpu only), uses the capture list [OV_CAPTURE_CPY_AND_THIS] in a MatcherPass lambda at line 40. That macro is not defined anywhere in the tree: git grep finds no hits in the local checkout (30827665) and no commit in local history defines or uses it. MSVC therefore rejects the capture (C3481). Because the lambda then has no capture-default, the implicit captures of this and of the pattern nodes data_m, weights_m, row_lut_m, rows_m, weighted_m and split_m are rejected (C3493, C2326), and the lambda cannot convert to ov::matcher_pass_callback. The failure is deterministic. It has the same root cause as the 12 earlier hits of signature dd17ac9a421ab56a. Earlier records attribute the file to PR #40406; that was not re-verified here because the PR file-list read was blocked by the integrity policy. The merge-group commit b1596b90 is not in the local checkout, so the file content is taken from the compiler log.",
+  "reproduction_steps": "git grep -n OV_CAPTURE_CPY_AND_THIS -- src (expect no output), then build the openvino_intel_gpu_plugin target with MSVC 2022 in Release on Windows.",
+  "recommended_actions": [
+    "In the PR that adds src/plugins/intel_gpu/src/plugin/transformations/fuse_moe_scatter_reduce.cpp (earlier records: PR #40406), replace the capture list [OV_CAPTURE_CPY_AND_THIS] at line 40 with [=, this], the convention used at src/plugins/intel_gpu/src/plugin/transformations/bcast_and_pad_zp_buffers.cpp:124.",
+    "Confirm that git grep -n OV_CAPTURE_CPY_AND_THIS -- src returns nothing on that PR branch, and build the GPU plugin with MSVC (Windows) and Android before re-queuing.",
+    "No change to PR #39987 is needed. Re-queue it after the offending PR is fixed or removed from the batch."
+  ],
+  "prevention_strategies": "Build the intel_gpu plugin with MSVC in pre-merge checks for PRs that add MatcherPass lambdas. Check for undefined capture macros during review and use the [=, this] convention already used in intel_gpu transformations.",
+  "historical_context": "Signature dd17ac9a421ab56a has 12 earlier hits from 2026-12-09 to 2026-12-15 on Windows, Android, Linux RISC-V and WebAssembly runs. The most recent earlier Windows hit is investigation 2026-12-15-20-32-00-893-49635158154, with the same root cause. This run is occurrence 13."
+}
