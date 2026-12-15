@@ -245,8 +245,6 @@ struct SectionTag {
  * from a bare #SectionTag (reserved bytes default to zero), so existing #IWriter::add_section() callers
  * are unaffected - only a caller whose `(device, tag)` pair redefines #ManifestEntry::tag_reserved's
  * meaning needs to construct one explicitly.
- * @note Never part of `(device, tag)` dispatch - see #SectionTag's unknown-tag rule; opaque sub-dispatch
- * data for the handler that already owns the pair, nothing more.
  */
 struct SectionTagReserved {
     SectionTag tag;
