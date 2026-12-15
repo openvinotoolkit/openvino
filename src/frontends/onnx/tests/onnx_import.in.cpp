@@ -2575,6 +2575,16 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_resize13_up_scales_cubic_asymmetric_exclude_
     test_case.run_with_tolerance_as_fp(2.0e-5f);
 }
 
+// Last 4 of 2048 samples (scale 512): the far tap weight is ~0 here and the weight sum is small
+OPENVINO_TEST(${BACKEND_NAME}, onnx_resize13_up_scales_cubic_asymmetric_exclude_outside_right_border) {
+    const auto model = convert_model("resize13_up_scales_cubic_asymmetric_exclude_outside_right_border.onnx");
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>(Shape{1, 1, 1, 4}, {1.f, 2.f, 3.f, 4.f});
+    test_case.add_expected_output<float>(Shape{1, 1, 1, 4}, {4.00769169f, 4.00579124f, 4.00387589f, 4.00194552f});
+    test_case.run_with_tolerance_as_fp(2.0e-6f);
+}
+
 OPENVINO_TEST(${BACKEND_NAME}, onnx_resize13_up_sizes_cubic_pytorch_half_pixel_single_row_exclude_outside) {
     const auto model = convert_model("resize13_up_sizes_cubic_pytorch_half_pixel_single_row_exclude_outside.onnx");
 

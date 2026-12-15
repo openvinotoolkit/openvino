@@ -143,10 +143,13 @@ ov::Output<ov::Node> cubic_kernel(const ov::Output<ov::Node>& d, float a, bool n
         auto sq = std::make_shared<v1::Multiply>(d, d);
         return std::make_shared<v1::Add>(std::make_shared<v1::Multiply>(poly, sq), f32_scalar(1.f));
     }
-    // ((a * d - 5a) * d + 8a) * d - 4a
-    auto p1 = std::make_shared<v1::Subtract>(std::make_shared<v1::Multiply>(f32_scalar(a), d), f32_scalar(5.f * a));
-    auto p2 = std::make_shared<v1::Add>(std::make_shared<v1::Multiply>(p1, d), f32_scalar(8.f * a));
-    return std::make_shared<v1::Subtract>(std::make_shared<v1::Multiply>(p2, d), f32_scalar(4.f * a));
+    // a * (d - 1) * (d - 2) * (d - 2): the expanded polynomial loses precision near d = 2, where the weight is ~0
+    // and the renormalisation at the borders divides by a small sum
+    auto d_minus_1 = std::make_shared<v1::Subtract>(d, f32_scalar(1.f));
+    auto d_minus_2 = std::make_shared<v1::Subtract>(d, f32_scalar(2.f));
+    return std::make_shared<v1::Multiply>(
+        std::make_shared<v1::Multiply>(std::make_shared<v1::Multiply>(f32_scalar(a), d_minus_1), d_minus_2),
+        d_minus_2);
 }
 
 // Resizes `data` along one axis with the cubic kernel, dropping the taps outside of [0, in_size - 1] and
