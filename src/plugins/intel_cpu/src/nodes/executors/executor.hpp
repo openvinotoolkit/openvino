@@ -150,6 +150,12 @@ public:
         return false;
     }
 
+#if defined(OV_CPU_WITH_ACL)
+    // Update tensor addresses after the graph finishes preparing its buffers.
+    struct MemoryUpdate {};
+    virtual void update([[maybe_unused]] MemoryUpdate mode) {}
+#endif
+
     virtual void execute() const {
         OPENVINO_THROW_NOT_IMPLEMENTED("This version of the 'execute' method is not implemented by executor");
     }

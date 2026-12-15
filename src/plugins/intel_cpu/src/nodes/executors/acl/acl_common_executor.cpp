@@ -12,7 +12,6 @@
 #include <array>
 #include <memory>
 #include <unordered_map>
-#include <utility>
 
 #include "acl_utils.hpp"
 #include "cpu_memory.h"
@@ -106,34 +105,36 @@ bool ACLCommonExecutor::update(const MemoryArgs& memory) {
     }
 
     // Destroy the previous function before replacing the tensors it uses.
+    m_tensorMemory.clear();
     iFunction.reset();
     for (int i = 0; i < ACLArgs::COUNT_OF_ARGS; i++) {
         aclMemoryTensors[i] = initTensor(aclMemoryInfos[i]);
         aclTensorAttrs.memoryUsageIndicator[i] = static_cast<bool>(aclMemoryTensors[i]);
     }
 
-    ACLFunction function;
     configureThreadSafe([&] {
-        function = configureFunction(aclMemoryTensors);
+        iFunction = configureFunction(aclMemoryTensors);
     });
-    // Shape inference can resize shared buffers while dynamic parameters are updated.
-    if (function && !m_isDynamic) {
-        bindMemory(memory);
+    if (iFunction) {
+        for (const auto& [arg, cpuMemory] : memory) {
+            const auto index = argConvert.at(arg);
+            if (aclTensorAttrs.memoryUsageIndicator[index]) {
+                m_tensorMemory.push_back({arg, aclMemoryTensors[index].get(), cpuMemory});
+            }
+        }
+        // Shape inference can resize shared buffers while dynamic parameters are updated.
+        if (!m_isDynamic) {
+            update(MemoryUpdate{});
+        }
     }
-    iFunction = std::move(function);
     return true;
 }
 
-void ACLCommonExecutor::bindMemory(const MemoryArgs& memory) {
-    for (const auto& [arg, cpuMemory] : memory) {
-        const ACLArgs index = argConvert.at(arg);
-        if (!aclTensorAttrs.memoryUsageIndicator[index]) {
-            continue;
-        }
-
-        auto& tensor = *aclMemoryTensors[index];
-        if (auto* data = cpuMemory->getData(); data != tensor.buffer()) {
-            const auto status = tensor.allocator()->import_memory(data);
+void ACLCommonExecutor::update([[maybe_unused]] MemoryUpdate mode) {
+    OPENVINO_ASSERT(iFunction, "ACLCommonExecutor: function is not configured");
+    for (const auto& [arg, tensor, cpuMemory] : m_tensorMemory) {
+        if (auto* data = cpuMemory->getData(); data != tensor->buffer()) {
+            const auto status = tensor->allocator()->import_memory(data);
             OPENVINO_ASSERT(status,
                             "ACLCommonExecutor: Failed to import argument ",
                             arg,
@@ -143,10 +144,7 @@ void ACLCommonExecutor::bindMemory(const MemoryArgs& memory) {
     }
 }
 
-void ACLCommonExecutor::execute(const MemoryArgs& memory) {
-    OPENVINO_ASSERT(iFunction, "ACLCommonExecutor: function is not configured");
-    // An infer request can replace a buffer without changing the tensor shape.
-    bindMemory(memory);
+void ACLCommonExecutor::execute([[maybe_unused]] const MemoryArgs& memory) {
     iFunction->run();
 }
 

@@ -4,9 +4,12 @@
 
 #pragma once
 
+#include <vector>
+
 #include "arm_compute/runtime/NEON/NEFunctions.h"
 #include "cpu_memory.h"
 #include "nodes/executors/executor.hpp"
+#include "nodes/executors/memory_arguments.hpp"
 
 namespace ov::intel_cpu {
 
@@ -46,6 +49,7 @@ public:
     }
     void execute(const MemoryArgs& memory) override;
     bool update(const MemoryArgs& memory) override;
+    void update(MemoryUpdate mode) override;
     arm_compute::TensorInfo& getTensorInfo(ACLArgs index) {
         return *aclMemoryInfos[index].get();
     }
@@ -58,11 +62,16 @@ protected:
                                                                     const arm_compute::DataLayout& dataLayout);
 
 private:
-    void bindMemory(const MemoryArgs& memory);
+    struct TensorMemory {
+        int arg;
+        arm_compute::Tensor* tensor;
+        MemoryPtr memory;
+    };
 
     const bool m_isDynamic;
     ACLTensors aclMemoryTensors;
     ACLInfos aclMemoryInfos;
+    std::vector<TensorMemory> m_tensorMemory;
     ACLFunction iFunction = nullptr;
 };
 

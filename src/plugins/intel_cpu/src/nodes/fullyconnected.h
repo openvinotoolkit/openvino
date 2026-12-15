@@ -85,6 +85,9 @@ public:
     }
 
     void prepareParams() override;
+#if defined(OV_CPU_WITH_ACL)
+    void updateExecutorMemory() override;
+#endif
     void executeDynamicImpl(const dnnl::stream& strm) override;
     bool canBeExecutedInInt8() const override;
     void keepWeightsNonTransposed(bool weightsNonTransposed) {

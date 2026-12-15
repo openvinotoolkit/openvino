@@ -107,6 +107,9 @@ private:
     ExecutorPtr createFallbackExecutor();
 
     void prepareParams() override;
+#if defined(OV_CPU_WITH_ACL)
+    void updateExecutorMemory() override;
+#endif
     void execute(const dnnl::stream& strm) override;
     void executeDynamicImpl(const dnnl::stream& strm) override;
     void filterSupportedDescriptors();

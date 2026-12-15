@@ -384,6 +384,14 @@ void FullyConnected::prepareParams() {
     getSelectedPrimitiveDescriptor()->setImplementationType(executor->implType());
 }
 
+#if defined(OV_CPU_WITH_ACL)
+void FullyConnected::updateExecutorMemory() {
+    if (!isDynamicNode() || isExecutable()) {
+        executor->update(Executor::MemoryUpdate{});
+    }
+}
+#endif
+
 void FullyConnected::initTensorParallelSync() {
     if (tp_cfg.enable_tensor_parallel) {
         tp_cfg.id = tp_cfg.sub_memory->get_memory_id(tp_cfg.w_rank);

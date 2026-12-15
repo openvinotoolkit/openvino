@@ -776,6 +776,15 @@ void Convolution::prepareParams() {
     executor->update(m_memory);
 }
 
+#if defined(OV_CPU_WITH_ACL)
+void Convolution::updateExecutorMemory() {
+    if (!isDynamicNode() || isExecutable()) {
+        const auto& executor = withSumBroadcast ? fallbackExecutor : m_executor;
+        executor->update(Executor::MemoryUpdate{});
+    }
+}
+#endif
+
 void Convolution::redefineOutputMemory(const std::vector<VectorDims>& newOutputShapes) {
     if (!withSum) {  // fast path
         Node::redefineOutputMemory(newOutputShapes);
