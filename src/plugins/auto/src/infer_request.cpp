@@ -62,12 +62,16 @@ ov::auto_plugin::InferRequest::InferRequest(const std::shared_ptr<const ov::auto
             }
             ov::ISyncInferRequest::set_tensor(input, tensor);
         }
-        for (const auto& output : get_outputs()) {
-            auto tensor = m_shared_request->get_tensor(output);
-            if (!tensor._so) {
-                tensor._so = m_shared_request._so;
+        const auto& outputs = get_outputs();
+        for (size_t i = 0; i < outputs.size(); ++i) {
+            // an output connected to an input is the input tensor unless it is set by the user
+            if (!get_passthrough_input(i)) {
+                auto tensor = m_shared_request->get_tensor(outputs[i]);
+                if (!tensor._so) {
+                    tensor._so = m_shared_request._so;
+                }
+                ov::ISyncInferRequest::set_tensor(outputs[i], tensor);
             }
-            ov::ISyncInferRequest::set_tensor(output, tensor);
         }
     }
 }
