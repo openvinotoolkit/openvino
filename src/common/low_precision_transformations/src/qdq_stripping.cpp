@@ -27,6 +27,7 @@
 #include "openvino/op/equal.hpp"
 #include "openvino/op/fake_quantize.hpp"
 #include "openvino/op/gather.hpp"
+#include "openvino/op/identity.hpp"
 #include "openvino/op/less.hpp"
 #include "openvino/op/logical_or.hpp"
 #include "openvino/op/matmul.hpp"
@@ -39,10 +40,13 @@
 #include "openvino/op/softmax.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/transpose.hpp"
+#include "openvino/pass/manager.hpp"
 #include "openvino/pass/pattern/matcher.hpp"
 #include "openvino/pass/pattern/op/block.hpp"
 #include "openvino/pass/pattern/op/optional.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
+#include "transformations/common_optimizations/convert_quantize_dequantize.hpp"
+#include "transformations/common_optimizations/shared_ops_optimization.hpp"
 #include "transformations/utils/utils.hpp"
 
 namespace ov {
@@ -194,6 +198,19 @@ private:
 };
 }  // namespace
 
+// Strips FakeQuantize operations with specified levels by replacing them with Clamp operations.
+// FakeQuantize which can't be removed without losing a model output name is replaced with Identity.
+class FQStrippingTransformation : public ov::pass::ModelPass {
+public:
+    OPENVINO_MODEL_PASS_RTTI("low_precision::FQStrippingTransformation");
+    FQStrippingTransformation(const std::set<size_t>& levels_to_strip, bool need_weights_adjustment);
+    bool run_on_model(const std::shared_ptr<ov::Model>& m) override;
+
+private:
+    const std::set<size_t> levels_to_strip;
+    const bool need_weights_adjustment;
+};
+
 FQStrippingTransformation::FQStrippingTransformation(const std::set<size_t>& levels_to_strip,
                                                      bool need_weights_adjustment)
     : levels_to_strip(levels_to_strip),
@@ -281,13 +298,40 @@ bool FQStrippingTransformation::run_on_model(const std::shared_ptr<ov::Model>& f
             adjuster.adjust();
         }
 
-        OPENVINO_ASSERT(replace_output_update_name(fq->output(0), fq->input_value(0)), "FQ stripping failed");
+        // If FQ input can't take the model output name (e.g. Parameter, multi-output node or another
+        // model output), replace FQ with Identity, so the output keeps its name
+        if (!replace_output_update_name(fq->output(0), fq->input_value(0))) {
+            const auto identity = std::make_shared<ov::op::v16::Identity>(fq->input_value(0));
+            OPENVINO_ASSERT(replace_output_update_name(fq->output(0), identity), "FQ stripping failed");
+        }
         model_changed = true;
     }
 
     return model_changed;
 }
 
+QDQStripping::QDQStripping(const ov::element::TypeVector& quantization_precisions,
+                           const std::set<size_t>& levels_to_strip,
+                           bool need_weights_adjustment)
+    : quantization_precisions(quantization_precisions),
+      levels_to_strip(levels_to_strip),
+      need_weights_adjustment(need_weights_adjustment) {}
+
+bool QDQStripping::run_on_model(const std::shared_ptr<ov::Model>& f) {
+    RUN_ON_FUNCTION_SCOPE(QDQStripping);
+    ov::pass::Manager manager(get_pass_config(), "LPT:QDQStripping");
+    // 1. Fuse FQ->Convert->DQ chains into a single FQ while each chain still has its own nodes:
+    //    SharedOpOptimization can merge identical chains only up to the DQ Multiply (e.g. when both Multiplies feed
+    //    model outputs), and ConvertQuantizeDequantize doesn't match chains whose nodes have several consumers
+    manager.register_pass<ov::pass::ConvertQuantizeDequantize>(quantization_precisions);
+    // 2. Deduplicate identical DQ subgraphs sharing a common Convert node
+    manager.register_pass<ov::pass::SharedOpOptimization>();
+    // 3. Fuse the chains which have single-consumer nodes only after the deduplication
+    manager.register_pass<ov::pass::ConvertQuantizeDequantize>(quantization_precisions);
+    // 4. Strip FQ layers with the specified levels
+    manager.register_pass<FQStrippingTransformation>(levels_to_strip, need_weights_adjustment);
+    return manager.run_passes(f);
+}
 }  // namespace low_precision
 }  // namespace pass
 }  // namespace ov

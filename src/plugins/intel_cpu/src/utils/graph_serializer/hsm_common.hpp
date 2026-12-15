@@ -52,7 +52,7 @@ inline constexpr SectionId model_id{runtime::hsm::any_device_id, runtime::hsm::m
 // CVS-196450: replace with the common Model Struct section once its payload is defined.
 // CVS-196452: add the common Compiled Options section; CPU keeps its options in the model rt_info until then.
 inline constexpr SectionId model_struct{device_id, runtime::hsm::model_tag};
-// CVS-196451: replace with the common Weights section once its payload is defined.
+/// The weights in the IR .bin layout, see openvino/runtime/hsm_weights.hpp.
 inline constexpr SectionId weights{device_id, runtime::hsm::weights_tag};
 
 }  // namespace ov::intel_cpu::hsm

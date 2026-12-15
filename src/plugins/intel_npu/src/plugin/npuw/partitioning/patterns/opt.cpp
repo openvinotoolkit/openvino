@@ -26,6 +26,32 @@ bool is_subtract_128(const std::shared_ptr<ov::Node>& node) {
     return subtract != nullptr && subtract->get_rt_info().count(ov::npuw::NPUW_SUB128_SHIFT_RT_INFO) > 0;
 }
 
+std::shared_ptr<ov::op::v0::Parameter> find_matched_param(const ov::pass::pattern::PatternValueMap& matched,
+                                                          const std::shared_ptr<ov::Node>& pattern) {
+    const auto it = matched.find(pattern);
+    return it == matched.end() ? nullptr
+                               : std::static_pointer_cast<ov::op::v0::Parameter>(it->second.get_node_shared_ptr());
+}
+
+// Group-wise weights are i4 without a zero point, or u2 with a zero point of the same type and the scale
+// shape. The split-by-groups (full) mode has no zero point support.
+bool is_group_quantized_weight(const std::shared_ptr<ov::op::v0::Parameter>& weight,
+                               const std::shared_ptr<ov::op::v0::Parameter>& zerop,
+                               const ov::Shape& coeff_shape,
+                               const bool mm_dq_full) {
+    if (!zerop) {
+        return weight->get_element_type() == ov::element::i4;
+    }
+    return !mm_dq_full && weight->get_element_type() == ov::element::u2 &&
+           zerop->get_element_type() == ov::element::u2 && zerop->get_shape() == coeff_shape;
+}
+
+// Only the split-by-groups (full) mode reshapes the activation and requires rank 3. The permute-only mode
+// does not depend on the activation, so the rank-4 layout of GGUF frontend models is accepted there.
+bool is_supported_act_rank(const ov::Shape& act_shape, const bool mm_dq_full) {
+    return act_shape.size() == 3 || (act_shape.size() == 4 && !mm_dq_full);
+}
+
 }  // namespace
 
 Context::Context(std::shared_ptr<const ov::Model> model, std::size_t param_base_idx)
@@ -541,9 +567,12 @@ DQMatMulGQi::DQMatMulGQi(Context::Ref ctx) {
 
 DQMatMulGQ2i::DQMatMulGQ2i(Context::Ref ctx) {
     auto qweight = opp::wrap_type<ov::op::v0::Parameter>();
+    auto qzerop = opp::wrap_type<ov::op::v0::Parameter>();
     auto qcoeff = opp::wrap_type<ov::op::v0::Parameter>();
     auto qcvtw = opp::wrap_type<ov::op::v0::Convert>({qweight});
-    auto qmuls = opp::wrap_type<ov::op::v1::Multiply>({qcvtw, qcoeff});
+    auto qcvtz = opp::wrap_type<ov::op::v0::Convert>({qzerop});
+    auto qsubt = opp::optional<ov::op::v1::Subtract>({qcvtw->output(0), qcvtz->output(0)});
+    auto qmuls = opp::wrap_type<ov::op::v1::Multiply>({qsubt, qcoeff});
     auto qcvtm = opp::optional<ov::op::v0::Convert>({qmuls->output(0)});
     auto qreshp = opp::wrap_type<ov::op::v1::Reshape>({qcvtm, opp::any_input()});
     auto qcvtr = opp::optional<ov::op::v0::Convert>({qreshp->output(0)});
@@ -574,15 +603,20 @@ DQMatMulGQ2i::DQMatMulGQ2i(Context::Ref ctx) {
         auto act_shape = matched_out_mmi.get_shape();
         auto out_shape = matched_node_matmul->output(0).get_shape();
 
-        if (ov::element::i4 == matched_qweight->get_element_type() && qweight_shape.size() == 3 &&
-            ov::element::f16 == matched_qcoeff->get_element_type() && qcoeff_shape.size() == 3 &&
-            act_shape.size() == 3 && act_shape[0] == 1 && act_shape[1] == 1 && qcoeff_shape[0] == qweight_shape[0] &&
-            qcoeff_shape[2] == 1 && qcoeff_shape[1] == qweight_shape[1] && !matched_matmul->get_transpose_a() &&
+        if (const auto matched_qzerop = find_matched_param(node_to_output, qzerop);
+            is_group_quantized_weight(matched_qweight, matched_qzerop, qcoeff_shape, ctx.get().mm_dq_full) &&
+            qweight_shape.size() == 3 && ov::element::f16 == matched_qcoeff->get_element_type() &&
+            qcoeff_shape.size() == 3 && is_supported_act_rank(act_shape, ctx.get().mm_dq_full) && act_shape[0] == 1 &&
+            act_shape[1] == 1 && qcoeff_shape[0] == qweight_shape[0] && qcoeff_shape[2] == 1 &&
+            qcoeff_shape[1] == qweight_shape[1] && !matched_matmul->get_transpose_a() &&
             matched_matmul->get_transpose_b()) {
             if (!ctx.get().mm_dq_full) {
                 // Transpose weight and coeff
                 ctx.get().permute(matched_qweight, {1, 0, 2});
                 ctx.get().permute(matched_qcoeff, {1, 0, 2});
+                if (matched_qzerop) {
+                    ctx.get().permute(matched_qzerop, {1, 0, 2});
+                }
 
                 // Add Transpose and insert it
                 std::vector<std::size_t> new_transpose_order = {1, 0, 2};
@@ -826,9 +860,12 @@ DQMatMulGQiP::DQMatMulGQiP(Context::Ref ctx) {
 //     S* : [32,    1,11008]
 DQMatMulGQ2iP::DQMatMulGQ2iP(Context::Ref ctx) {
     auto qweight = opp::wrap_type<ov::op::v0::Parameter>();
+    auto qzerop = opp::wrap_type<ov::op::v0::Parameter>();
     auto qcoeff = opp::wrap_type<ov::op::v0::Parameter>();
     auto qcvtw = opp::wrap_type<ov::op::v0::Convert>({qweight});
-    auto qmuls = opp::wrap_type<ov::op::v1::Multiply>({qcvtw, qcoeff});
+    auto qcvtz = opp::wrap_type<ov::op::v0::Convert>({qzerop});
+    auto qsubt = opp::optional<ov::op::v1::Subtract>({qcvtw->output(0), qcvtz->output(0)});
+    auto qmuls = opp::wrap_type<ov::op::v1::Multiply>({qsubt, qcoeff});
     auto qcvtm = opp::optional<ov::op::v0::Convert>({qmuls->output(0)});
     auto qreshp = opp::wrap_type<ov::op::v1::Reshape>({qcvtm, opp::any_input()});
     auto qcvtr = opp::optional<ov::op::v0::Convert>({qreshp->output(0)});
@@ -862,15 +899,20 @@ DQMatMulGQ2iP::DQMatMulGQ2iP(Context::Ref ctx) {
             return (a == 1 && b > 1) || (a > 1 && b == 1);
         };
 
-        if (ov::element::i4 == matched_qweight->get_element_type() && qweight_shape.size() == 3 &&
-            ov::element::f16 == matched_qcoeff->get_element_type() && qcoeff_shape.size() == 3 &&
-            act_shape.size() == 3 && just_one(act_shape[0], act_shape[1]) &&  // multi-token case
+        if (const auto matched_qzerop = find_matched_param(node_to_output, qzerop);
+            is_group_quantized_weight(matched_qweight, matched_qzerop, qcoeff_shape, ctx.get().mm_dq_full) &&
+            qweight_shape.size() == 3 && ov::element::f16 == matched_qcoeff->get_element_type() &&
+            qcoeff_shape.size() == 3 && act_shape.size() == 3 &&
+            just_one(act_shape[0], act_shape[1]) &&  // multi-token case
             qcoeff_shape[0] == qweight_shape[0] && qcoeff_shape[1] == qweight_shape[1] && qcoeff_shape[2] == 1 &&
             !matched_matmul->get_transpose_a() && matched_matmul->get_transpose_b()) {
             if (!ctx.get().mm_dq_full) {
                 // Transpose weight and coeff
                 ctx.get().permute(matched_qweight, {1, 0, 2});
                 ctx.get().permute(matched_qcoeff, {1, 0, 2});
+                if (matched_qzerop) {
+                    ctx.get().permute(matched_qzerop, {1, 0, 2});
+                }
 
                 // Add Transpose and insert it
                 std::vector<std::size_t> new_transpose_order = {1, 0, 2};
@@ -1269,14 +1311,17 @@ DQLiftGatherCW::DQLiftGatherCW() {
     register_matcher(std::make_shared<opp::Matcher>(gather, "DQGatherCW"), std::move(callback));
 }
 
-// Identify a Gather+DQ Sym GQ MatMul pattern, lift Gather up
+// Identify a Gather+DQ GQ MatMul pattern (only a u2 zero point is optional), lift Gather up
 // Note(1): this pattern is applied on the full model before any partitioning
-// Note(2): here's a difference, the new lifted Gathers stay behind Convert(W) & Convert(S)
+// Note(2): here's a difference, the new lifted Gathers stay behind Convert(W) & Convert(Z)
 DQLiftGatherSymGQ::DQLiftGatherSymGQ() {
     auto qweight = opp::wrap_type<ov::op::v0::Constant>();
+    auto qzerop = opp::wrap_type<ov::op::v0::Constant>(opp::type_matches(ov::element::u2));
     auto qcoeff = opp::wrap_type<ov::op::v0::Constant>();
     auto qcvtw = opp::wrap_type<ov::op::v0::Convert>({qweight});
-    auto qmuls = opp::wrap_type<ov::op::v1::Multiply>({qcvtw, qcoeff});
+    auto qcvtz = opp::wrap_type<ov::op::v0::Convert>({qzerop});
+    auto qsubz = opp::optional<ov::op::v1::Subtract>({qcvtw->output(0), qcvtz->output(0)});
+    auto qmuls = opp::wrap_type<ov::op::v1::Multiply>({qsubz, qcoeff});
     auto qreshp = opp::wrap_type<ov::op::v1::Reshape>({qmuls, opp::any_input()});
     auto qcvtm = opp::wrap_type<ov::op::v0::Convert>({qreshp});
 
@@ -1303,7 +1348,18 @@ DQLiftGatherSymGQ::DQLiftGatherSymGQ() {
         auto new_g_w = std::make_shared<ov::op::v8::Gather>(new_cvt_w, matched_out_ids, gather_c);
         auto new_g_s = std::make_shared<ov::op::v8::Gather>(matched_out_s, matched_out_ids, gather_c);
 
-        auto new_mul = std::make_shared<ov::op::v1::Multiply>(new_g_w, new_g_s);
+        std::shared_ptr<ov::Node> new_dq = new_g_w;
+        if (node_to_output.count(qzerop)) {
+            const auto matched_out_z = node_to_output.at(qzerop);
+            std::shared_ptr<ov::Node> new_z = std::make_shared<ov::op::v0::Convert>(matched_out_z, ov::element::f16);
+            // A zero point broadcast over the vocab rows (a scalar or a single row) has no rows to gather
+            if (matched_out_z.get_shape().size() == matched_out_w.get_shape().size() &&
+                matched_out_z.get_shape()[0] == matched_out_w.get_shape()[0]) {
+                new_z = std::make_shared<ov::op::v8::Gather>(new_z, matched_out_ids, gather_c);
+            }
+            new_dq = std::make_shared<ov::op::v1::Subtract>(new_g_w, new_z);
+        }
+        auto new_mul = std::make_shared<ov::op::v1::Multiply>(new_dq, new_g_s);
 
         auto new_rshp_c = std::make_shared<ov::op::v0::Constant>(ov::element::i32,
                                                                  ov::Shape{matched_gather_shape.size()},
@@ -1548,8 +1604,9 @@ HostGatherQuantAsymm<WType>::HostGatherQuantAsymm(Context::Ref ctx, bool verify_
             return readers.begin()->get_node();
         };
 
-        if (out_len >= 2048 && (matched_out_mul.get_target_inputs().size() > 1 ||
-                                ov::is_type<ov::op::v0::Convert>(sole_reader(matched_out_mul)))) {
+        if (out_len >= MIN_HOST_GATHER_HIDDEN_SIZE &&
+            (matched_out_mul.get_target_inputs().size() > 1 ||
+             ov::is_type<ov::op::v0::Convert>(sole_reader(matched_out_mul)))) {
             if (verify_only) {
                 // No transformations needed, just set dummy QuantizedGather
                 ctx.get().params_to_quant_gather_unpack = Context::QuantizedGather{};
@@ -1649,7 +1706,7 @@ HostGatherQuantSymm<WType>::HostGatherQuantSymm(Context::Ref ctx, bool verify_on
             return readers.begin()->get_node();
         };
 
-        if (out_len >= 2048 &&
+        if (out_len >= MIN_HOST_GATHER_HIDDEN_SIZE &&
             (qweight_type == ov::element::i4 || qweight_type == ov::element::i8 ||
              qweight_type == ov::element::f8e4m3 || qweight_type == ov::element::f8e5m2 ||
              qweight_type == ov::element::f8e8m0) &&
@@ -1725,7 +1782,8 @@ HostGather::HostGather(Context::Ref ctx) {
 
         // NB: Only a closure can be the vocab. A function input (an output of
         // another subgraph) is not a weight and stays unchanged.
-        if (out_shape.back() >= 2048 && (qweight_type == ov::element::f16 || qweight_type == ov::element::f32) &&
+        if (out_shape.back() >= MIN_HOST_GATHER_HIDDEN_SIZE &&
+            (qweight_type == ov::element::f16 || qweight_type == ov::element::f32) &&
             ctx.get().is_closure(matched_qweight) &&
             (matched_out_gather.get_target_inputs().size() > 1 ||
              ov::is_type<ov::op::v0::Convert>(sole_reader(matched_out_gather)))) {
@@ -1755,7 +1813,8 @@ HostGather::HostGather(Context::Ref ctx) {
 }
 
 // Identify the case* where the gather is applied on a compressed
-// (symmetric) vocab tensor. Both CW and GQ paths are supported.
+// vocab tensor. Both CW and GQ paths are supported. The zero point is
+// only supported for u2 GQ weights.
 //
 // FIXME: This may be inefficient: 4x-es the memory consumption
 // due to i4-to-fp16 conversion.
@@ -1767,12 +1826,17 @@ HostGatherDQ::HostGatherDQ(Context::Ref ctx) {
     auto qweight = opp::wrap_type<ov::op::v0::Parameter>();
     auto qcvtw = opp::wrap_type<ov::op::v0::Convert>({qweight});
 
+    auto qzerop = opp::wrap_type<ov::op::v0::Parameter>();
+    auto qcvtz = opp::wrap_type<ov::op::v0::Convert>({qzerop});
+
     auto qcoeff = opp::wrap_type<ov::op::v0::Parameter>();
     auto qcvtc = opp::optional<ov::op::v0::Convert>({qcoeff->output(0)});
 
     auto qgthrw = opp::wrap_type<ov::op::v8::Gather>({qcvtw, ids.minids, opp::any_input()});
+    auto qgthrz = opp::wrap_type<ov::op::v8::Gather>({qcvtz, ids.minids, opp::any_input()});
     auto qgthrc = opp::wrap_type<ov::op::v8::Gather>({qcvtc, ids.minids, opp::any_input()});
-    auto qmul = opp::wrap_type<ov::op::v1::Multiply>({qgthrw, qgthrc});
+    auto qsubz = opp::optional<ov::op::v1::Subtract>({qgthrw->output(0), qgthrz->output(0)});
+    auto qmul = opp::wrap_type<ov::op::v1::Multiply>({qsubz, qgthrc});
 
     auto callback = [=](ov::pass::pattern::Matcher& m) {
         auto& node_to_output = m.get_pattern_value_map();
@@ -1796,9 +1860,25 @@ HostGatherDQ::HostGatherDQ(Context::Ref ctx) {
         // were Hs = hidden size, G is # of groups, N is the prompt size.
         auto out_len = out_shape.size() == 3 ? out_shape[2] : out_shape[2] * out_shape[3];
 
-        if (out_len >= 2048 && (qweight_type == ov::element::i4 || qweight_type == ov::element::i8 ||
-                                qweight_type == ov::element::nf4 || qweight_type == ov::element::f8e4m3 ||
-                                qweight_type == ov::element::f8e5m2 || qweight_type == ov::element::f8e8m0)) {
+        const auto matched_qzerop = find_matched_param(node_to_output, qzerop);
+        const auto& matched_qweight_shape = matched_out_qweight.get_shape();
+        const auto& matched_qcoeff_shape = node_to_output.at(qcoeff).get_shape();
+        // util::unpack of u2 weights asserts f16 scales of the [V, G, 1] layout
+        const bool is_supported_weight =
+            matched_qzerop
+                ? is_group_quantized_weight(
+                      std::static_pointer_cast<ov::op::v0::Parameter>(matched_out_qweight.get_node_shared_ptr()),
+                      matched_qzerop,
+                      matched_qcoeff_shape,
+                      false) &&
+                      matched_qweight_shape.size() == 3 &&
+                      matched_qcoeff_shape == ov::Shape{matched_qweight_shape[0], matched_qweight_shape[1], 1} &&
+                      node_to_output.at(qcoeff).get_element_type() == ov::element::f16
+                : (qweight_type == ov::element::i4 || qweight_type == ov::element::i8 ||
+                   qweight_type == ov::element::nf4 || qweight_type == ov::element::f8e4m3 ||
+                   qweight_type == ov::element::f8e5m2 || qweight_type == ov::element::f8e8m0);
+
+        if (out_len >= MIN_HOST_GATHER_HIDDEN_SIZE && is_supported_weight) {
             auto matched_node_qweight = node_to_output.at(qweight).get_node_shared_ptr();
             auto matched_node_qcoeff = node_to_output.at(qcoeff).get_node_shared_ptr();
             auto matched_node_ids = node_to_output.at(pids).get_node_shared_ptr();
@@ -1807,7 +1887,9 @@ HostGatherDQ::HostGatherDQ(Context::Ref ctx) {
             auto matched_qcoeff = std::static_pointer_cast<ov::op::v0::Parameter>(matched_node_qcoeff);
             auto matched_ids = std::static_pointer_cast<ov::op::v0::Parameter>(matched_node_ids);
 
-            auto fp16vocab = ctx.get().unpack(matched_qweight, matched_qcoeff, ov::element::f16);
+            auto fp16vocab = matched_qzerop
+                                 ? ctx.get().unpack(matched_qweight, matched_qzerop, matched_qcoeff, ov::element::f16)
+                                 : ctx.get().unpack(matched_qweight, matched_qcoeff, ov::element::f16);
             auto new_param = ctx.get().host_gather(fp16vocab, matched_ids);
             for (auto&& r : matched_out_mul.get_target_inputs()) {
                 r.replace_source_output(new_param);
@@ -2492,6 +2574,38 @@ void untangleConst(std::shared_ptr<ov::Model> model) {
                 new_const->set_friendly_name(util::Unique<Untangled_Const>::name());
                 it->replace_source_output(new_const);
             }
+        }
+    }
+}
+
+void untangleWeightConverts(const std::shared_ptr<ov::Model>& model) {
+    for (const auto& node : model->get_ordered_ops()) {
+        if (!ov::is_type<ov::op::v0::Convert>(node) ||
+            !ov::op::util::is_constant(node->input_value(0).get_node_shared_ptr())) {
+            continue;
+        }
+        const auto targets = node->output(0).get_target_inputs();
+        if (targets.size() <= 1) {
+            continue;
+        }
+        std::vector<std::pair<ov::Node*, std::size_t>> readers;
+        for (const auto& target : targets) {
+            readers.emplace_back(target.get_node(), target.get_index());
+        }
+        std::sort(readers.begin(), readers.end(), [](const auto& lhs, const auto& rhs) {
+            return std::make_pair(lhs.first->get_friendly_name(), lhs.second) <
+                   std::make_pair(rhs.first->get_friendly_name(), rhs.second);
+        });
+        // Function creation replaces the Constant input with a closure Parameter.
+        // Keep these mutable Converts private to their readers, not shared across submodels.
+        // Stable names also allow a dumped partitioning plan to be reused.
+        auto reader = readers.begin();
+        while (++reader != readers.end()) {
+            auto copy = node->clone_with_new_inputs(node->input_values());
+            copy->set_friendly_name(node->get_friendly_name() + "_npuw_reader_" + reader->first->get_friendly_name() +
+                                    "_" + std::to_string(reader->second));
+            ov::copy_runtime_info(node, copy);
+            reader->first->input(reader->second).replace_source_output(copy);
         }
     }
 }

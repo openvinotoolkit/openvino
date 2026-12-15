@@ -28,6 +28,7 @@
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/unsqueeze.hpp"
+#include "openvino/pass/manager.hpp"
 #include "openvino/pass/visualize_tree.hpp"
 #include "transformations/op_conversions/scaled_dot_product_attention_decomposition.hpp"
 
@@ -426,4 +427,107 @@ TEST_F(TransformationTestsF, ScaledDotProductAttentionDecomposition_Sinks) {
         model_ref = std::make_shared<ov::Model>(OutputVector{ref},
                                                 ParameterVector{query, key, value, attention_mask, scale, sinks});
     }
+}
+
+TEST_F(TransformationTestsF, ScaledDotProductAttentionDecompositionIntegerKeyValue) {
+    const auto query = std::make_shared<v0::Parameter>(element::f16, PartialShape{1, 32, 32});
+    const auto key = std::make_shared<v0::Parameter>(element::i8, PartialShape{1, 32, 32});
+    const auto value = std::make_shared<v0::Parameter>(element::u4, PartialShape{1, 32, 32});
+    const auto attention_mask = std::make_shared<v0::Parameter>(element::f16, PartialShape{1, 32, 32});
+    const auto scale = std::make_shared<v0::Parameter>(element::f16, PartialShape{1});
+    {
+        const auto sdpa =
+            std::make_shared<v13::ScaledDotProductAttention>(query, key, value, attention_mask, scale, false);
+        model =
+            std::make_shared<ov::Model>(OutputVector{sdpa}, ParameterVector{query, key, value, attention_mask, scale});
+        manager.register_pass<ov::pass::ScaledDotProductAttentionDecomposition>();
+    }
+    {
+        const auto ref = scaled_dot_product_attention_decomposition(query,
+                                                                    std::make_shared<v1::ConvertLike>(key, query),
+                                                                    std::make_shared<v1::ConvertLike>(value, query),
+                                                                    attention_mask,
+                                                                    scale,
+                                                                    false);
+        model_ref =
+            std::make_shared<ov::Model>(OutputVector{ref}, ParameterVector{query, key, value, attention_mask, scale});
+    }
+}
+
+// Not in an anonymous namespace: GCC rejects the hidden visibility that the RTTI macro gives to an internal type.
+namespace sdpa_decomposition_test {
+// Sets the parameter types of the model after the decomposition, as when a model is decomposed before they are
+// known. Validation fails if a MatMul of the decomposition then gets operands of different types.
+class RefineParameterTypes : public ov::pass::ModelPass {
+public:
+    OPENVINO_MODEL_PASS_RTTI("RefineParameterTypes");
+    explicit RefineParameterTypes(std::vector<element::Type> types) : m_types(std::move(types)) {}
+
+    bool run_on_model(const std::shared_ptr<ov::Model>& model) override {
+        const auto& parameters = model->get_parameters();
+        for (size_t i = 0; i < m_types.size(); ++i) {
+            parameters[i]->set_element_type(m_types[i]);
+        }
+        model->validate_nodes_and_infer_types();
+        return true;
+    }
+
+private:
+    std::vector<element::Type> m_types;
+};
+}  // namespace sdpa_decomposition_test
+
+namespace {
+// Query, key, value, attention mask and scale, of the given types.
+ParameterVector make_sdpa_parameters(const std::vector<element::Type>& types) {
+    const std::vector<PartialShape> shapes{{1, 32, 32}, {1, 32, 32}, {1, 32, 32}, {1, 32, 32}, {1}};
+    ParameterVector parameters;
+    for (size_t i = 0; i < shapes.size(); ++i) {
+        parameters.push_back(std::make_shared<v0::Parameter>(types[i], shapes[i]));
+    }
+    return parameters;
+}
+
+// Decomposes an SDPA with the `before` types, then refines them to `after`. The reference is the decomposition of
+// an SDPA with the `after` types whose key and value both go through a ConvertLike to the query.
+void decompose_then_refine(std::shared_ptr<ov::Model>& model,
+                           std::shared_ptr<ov::Model>& model_ref,
+                           ov::pass::Manager& manager,
+                           const std::vector<element::Type>& before,
+                           const std::vector<element::Type>& after) {
+    const auto p = make_sdpa_parameters(before);
+    const auto sdpa = std::make_shared<v13::ScaledDotProductAttention>(p[0], p[1], p[2], p[3], p[4], false);
+    model = std::make_shared<ov::Model>(OutputVector{sdpa}, p);
+    manager.register_pass<ov::pass::ScaledDotProductAttentionDecomposition>();
+    manager.register_pass<sdpa_decomposition_test::RefineParameterTypes>(after);
+
+    const auto r = make_sdpa_parameters(after);
+    const auto ref = scaled_dot_product_attention_decomposition(r[0],
+                                                                std::make_shared<v1::ConvertLike>(r[1], r[0]),
+                                                                std::make_shared<v1::ConvertLike>(r[2], r[0]),
+                                                                r[3],
+                                                                r[4],
+                                                                false);
+    model_ref = std::make_shared<ov::Model>(OutputVector{ref}, r);
+}
+}  // namespace
+
+// The integer key follows the query's type when that type is only set after the decomposition.
+TEST_F(TransformationTestsF, ScaledDotProductAttentionDecompositionIntegerKeyFollowsRefinedQueryType) {
+    const auto dyn = element::dynamic;
+    decompose_then_refine(model,
+                          model_ref,
+                          manager,
+                          {dyn, element::i8, dyn, dyn, dyn},
+                          {element::f32, element::i8, element::f32, element::f32, element::f32});
+}
+
+// A key and a value of dynamic type may be refined to integer types after the decomposition.
+TEST_F(TransformationTestsF, ScaledDotProductAttentionDecompositionDynamicKeyValueRefinedToInteger) {
+    const auto dyn = element::dynamic;
+    decompose_then_refine(model,
+                          model_ref,
+                          manager,
+                          {element::f32, dyn, dyn, element::f32, element::f32},
+                          {element::f32, element::i8, element::u4, element::f32, element::f32});
 }
