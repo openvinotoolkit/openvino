@@ -25,6 +25,11 @@ on:
         type: string
         required: false
         default: ''
+      python-version:
+        description: 'Python version to setup. E.g., "3.14"'
+        type: string
+        required: false
+        default: '3.14'
 
 permissions: read-all
 
@@ -139,10 +144,10 @@ jobs:
         timeout-minutes: 5
         run: clinfo
 
-      - name: Setup Python 3.11
+      - name: Setup Python ${{ inputs.python-version }}
         uses: ./.github/actions/setup_python
         with:
-          version: '3.11'
+          version: ${{ inputs.python-version }}
           set-pip-install-path: 'false'
           self-hosted-runner: 'true'
 
