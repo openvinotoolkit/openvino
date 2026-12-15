@@ -2381,6 +2381,11 @@ void Reduce::executeDynamicImpl(const dnnl::stream& strm) {
     execute(strm);
 }
 
+static float reduce_max_ref_initial_value(ov::element::Type precision) {
+    return precision == ov::element::f16 ? static_cast<float>(std::numeric_limits<ov::float16>::lowest())
+                                         : std::numeric_limits<float>::lowest();
+}
+
 void Reduce::execute([[maybe_unused]] const dnnl::stream& strm) {
     auto dstMemPtr = getDstMemoryAtPort(0);
     auto srcMemPtr = getSrcMemoryAtPort(REDUCE_DATA);
@@ -2397,7 +2402,14 @@ void Reduce::execute([[maybe_unused]] const dnnl::stream& strm) {
             reduce_kernel_post_process(dst_data);
         }
 #else
-        init_dst_data(dst_data, dst_size);
+        if (output_prec == ov::element::f16 && dstMemPtr->getDesc().getPrecision() == ov::element::f32 &&
+            (algorithm == Algorithm::ReduceMin || algorithm == Algorithm::ReduceMax)) {
+            const auto initial_value = algorithm == Algorithm::ReduceMin ? std::numeric_limits<float>::infinity()
+                                                                        : reduce_max_ref_initial_value(output_prec);
+            std::fill_n(dstMemPtr->getDataAs<float>(), dst_size / sizeof(float), initial_value);
+        } else {
+            init_dst_data(dst_data, dst_size);
+        }
 #endif
         return;
     }
@@ -3517,7 +3529,7 @@ inline void Reduce::reduce_ref(const float* in_ptr, float* out_ptr) {
         });
         break;
     case Algorithm::ReduceMax:
-        reduce_ref_process(in_ptr, out_ptr, std::numeric_limits<float>::lowest(), [](float x, float y) -> float {
+        reduce_ref_process(in_ptr, out_ptr, reduce_max_ref_initial_value(output_prec), [](float x, float y) -> float {
             return std::max(x, y);
         });
         break;

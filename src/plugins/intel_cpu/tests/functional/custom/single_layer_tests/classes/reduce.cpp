@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <limits>
 #include <string>
+#include <type_traits>
 
 #include "common_test_utils/node_builders/reduce.hpp"
 #include "common_test_utils/test_enums.hpp"
@@ -177,19 +178,26 @@ void ReduceNaNLayerTest::runAndCheck() {
 }
 
 void ReduceNaNLayerTest::generate_inputs(const std::vector<ov::Shape>& shapes) {
-    auto input = ov::Tensor(ov::element::f32, shapes.at(0));
-    auto* data = input.data<float>();
+    auto input = ov::Tensor(function->input().get_element_type(), shapes.at(0));
     constexpr float nan = std::numeric_limits<float>::quiet_NaN();
-    if (shapes[0].size() == 6) {
-        // Along axes {0, 2}, the first group is {8, NaN, NaN, 5} and the second is all NaN.
-        const float values[] = {8.0F, nan, nan, nan, nan, 5.0F, nan, nan};
-        ASSERT_EQ(input.get_size(), 8U);
-        std::copy_n(values, input.get_size(), data);
-    } else {
-        const float values[] = {2.0F, 8.0F, nan, 5.0F, 6.0F};
-        for (size_t i = 0; i < input.get_size(); ++i) {
-            data[i] = values[i % 5];
+    const auto fill = [&](auto* data) {
+        using Value = std::remove_pointer_t<decltype(data)>;
+        if (shapes[0].size() == 6) {
+            // Along axes {0, 2}, the first group is {8, NaN, NaN, 5} and the second is all NaN.
+            const float values[] = {8.0F, nan, nan, nan, nan, 5.0F, nan, nan};
+            ASSERT_EQ(input.get_size(), 8U);
+            std::copy_n(values, input.get_size(), data);
+        } else {
+            const float values[] = {nan, 2.0F, 8.0F, nan, 5.0F, 6.0F};
+            for (size_t index = 0; index < input.get_size(); ++index) {
+                data[index] = static_cast<Value>(values[index % 6]);
+            }
         }
+    };
+    if (input.get_element_type() == ov::element::f16) {
+        fill(input.data<ov::float16>());
+    } else {
+        fill(input.data<float>());
     }
     inputs = {{function->get_parameters().front(), input}};
 }
@@ -198,18 +206,33 @@ void ReduceNaNLayerTest::compare(const std::vector<ov::Tensor>& expected, const 
     ASSERT_EQ(expected.size(), 1U);
     ASSERT_EQ(actual.size(), 1U);
     ASSERT_EQ(actual[0].get_shape(), expected[0].get_shape());
+    ASSERT_EQ(actual[0].get_element_type(), expected[0].get_element_type());
     for (size_t i = 0; i < actual[0].get_size(); ++i) {
-        EXPECT_EQ(actual[0].data<const float>()[i], expected[0].data<const float>()[i]) << "Output index: " << i;
+        if (actual[0].get_element_type() == ov::element::f16) {
+            EXPECT_EQ(static_cast<float>(actual[0].data<const ov::float16>()[i]),
+                      static_cast<float>(expected[0].data<const ov::float16>()[i])) << "Output index: " << i;
+        } else {
+            EXPECT_EQ(actual[0].data<const float>()[i], expected[0].data<const float>()[i]) << "Output index: " << i;
+        }
     }
 }
 
 void ReduceNonFiniteLayerTest::generate_inputs(const std::vector<ov::Shape>& shapes) {
-    auto input = ov::Tensor(ov::element::f32, shapes.at(0));
-    auto* data = input.data<float>();
-    std::fill_n(data, input.get_size(), std::numeric_limits<float>::quiet_NaN());
-    // Only the second reduction group contains an infinity.
+    auto input = ov::Tensor(function->input().get_element_type(), shapes.at(0));
     constexpr float inf = std::numeric_limits<float>::infinity();
-    data[input.get_size() - 1] = reductionType == utils::ReductionType::Min ? inf : -inf;
+    const auto extreme = reductionType == utils::ReductionType::Min ? inf : -inf;
+    const auto fill = [&](auto* data) {
+        using Value = std::remove_pointer_t<decltype(data)>;
+        std::fill_n(data, input.get_size(), std::numeric_limits<Value>::quiet_NaN());
+        data[input.get_size() - 1] = static_cast<Value>(extreme);
+    };
+    if (input.get_size() > 0) {
+        if (input.get_element_type() == ov::element::f16) {
+            fill(input.data<ov::float16>());
+        } else {
+            fill(input.data<float>());
+        }
+    }
     inputs = {{function->get_parameters().front(), input}};
 }
 
@@ -225,18 +248,19 @@ ReduceLayerCPUTestParamSet reduceNaNParams(utils::ReductionType type,
                                            const ov::Shape& shape,
                                            const std::vector<int>& axes,
                                            const std::vector<cpu_memory_format_t>& formats,
-                                           const std::string& impl) {
+                                           const std::string& impl,
+                                           ov::element::Type precision) {
     return {basicReduceParams{axes,
                               ov::test::utils::OpType::VECTOR,
                               true,
                               type,
-                              ElementType::f32,
+                              precision,
                               ElementType::dynamic,
                               ElementType::dynamic,
                               {{ov::PartialShape(shape), {shape}}}},
             CPUSpecificParams{formats, formats, {}, impl},
             emptyFusingSpec,
-            {{ov::hint::inference_precision.name(), ov::element::f32}}};
+            {{ov::hint::inference_precision.name(), precision}}};
 }
 
 const std::vector<bool>& keepDims() {

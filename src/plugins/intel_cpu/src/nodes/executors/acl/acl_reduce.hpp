@@ -46,6 +46,13 @@ public:
             DEBUG_LOG("ACL has no reduction primitive for an empty axes list");
             return false;
         }
+#ifndef OV_ACL_NAN_SAFE_REDUCE
+        if ((reduceAttrs.operation == Algorithm::ReduceMin || reduceAttrs.operation == Algorithm::ReduceMax) &&
+            srcDescs[0]->getPrecision().is_real()) {
+            DEBUG_LOG("External ACL floating-point min/max may not match OpenVINO NaN reduction semantics");
+            return false;
+        }
+#endif
         if (!aclSupported({srcDescs[0], dstDescs[0]})) {
             DEBUG_LOG("ACL common preconditions are not met");
             return false;

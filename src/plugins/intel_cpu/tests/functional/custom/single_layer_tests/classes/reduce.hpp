@@ -60,12 +60,12 @@ protected:
     void generate_inputs(const std::vector<ov::Shape>& shapes) override;
 };
 
-// f32 Reduce case with keep_dims=true, used by the NaN / non-finite tests.
 ReduceLayerCPUTestParamSet reduceNaNParams(utils::ReductionType type,
                                            const ov::Shape& shape,
                                            const std::vector<int>& axes,
                                            const std::vector<cpu_memory_format_t>& formats,
-                                           const std::string& impl);
+                                           const std::string& impl,
+                                           ov::element::Type precision = ov::element::f32);
 
 const std::vector<bool>& keepDims();
 const std::vector<std::vector<int>>& axes();

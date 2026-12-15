@@ -142,22 +142,29 @@ INSTANTIATE_TEST_SUITE_P(
 
 using ReductionType = ov::test::utils::ReductionType;
 
-// Single-axis f32 Min/Max (rank < 6) is executed by ACL.
-// Multi-axis cases are split into single-axis reductions by ConvertReduceMultiAxis.
-const auto reduceNaNAclCases = [] {
+#ifdef OV_ACL_NAN_SAFE_REDUCE
+constexpr auto extremaImpl = "acl";
+#else
+constexpr auto extremaImpl = "ref";
+#endif
+
+const auto reduceNaNCases = [] {
     std::vector<ReduceLayerCPUTestParamSet> cases;
     for (const auto type : {ReductionType::Min, ReductionType::Max}) {
-        cases.push_back(reduceNaNParams(type, {5}, {0}, {}, "acl"));
-        cases.push_back(reduceNaNParams(type, {33}, {0}, {}, "acl"));
-        cases.push_back(reduceNaNParams(type, {1, 3, 2, 3}, {3}, {nchw}, "acl"));
-        cases.push_back(reduceNaNParams(type, {1, 19, 2, 17}, {1, 2, 3}, {nchw}, "acl"));
+                for (const auto precision : {ov::element::f32, ov::element::f16}) {
+                        cases.push_back(reduceNaNParams(type, {2}, {0}, {}, extremaImpl, precision));
+                        cases.push_back(reduceNaNParams(type, {33}, {0}, {}, extremaImpl, precision));
+                        cases.push_back(reduceNaNParams(type, {2, 17}, {0}, {}, extremaImpl, precision));
+                }
+                cases.push_back(reduceNaNParams(type, {1, 3, 2, 3}, {3}, {nchw}, extremaImpl));
+                cases.push_back(reduceNaNParams(type, {1, 19, 2, 17}, {1, 2, 3}, {nchw}, extremaImpl));
     }
     return cases;
 }();
 
-INSTANTIATE_TEST_SUITE_P(smoke_ReduceNaN_ACL,
+INSTANTIATE_TEST_SUITE_P(smoke_ReduceNaN,
                          ReduceNaNLayerTest,
-                         testing::ValuesIn(reduceNaNAclCases),
+                         testing::ValuesIn(reduceNaNCases),
                          ReduceNaNLayerTest::getTestCaseName);
 
 // 6D input is not supported by ACL, so the reference implementation is used.
@@ -166,12 +173,23 @@ INSTANTIATE_TEST_SUITE_P(smoke_ReduceMaxNaN_ref,
                          testing::Values(reduceNaNParams(ReductionType::Max, {2, 2, 2, 1, 1, 1}, {0, 2}, {}, "ref")),
                          ReduceNaNLayerTest::getTestCaseName);
 
+const auto reduceNonFiniteCases = [] {
+        std::vector<ReduceLayerCPUTestParamSet> cases{
+                reduceNaNParams(ReductionType::Min, {2, 2, 2, 1, 1, 1}, {0, 2}, {}, "ref")};
+        for (const auto type : {ReductionType::Min, ReductionType::Max}) {
+                for (const auto precision : {ov::element::f32, ov::element::f16}) {
+                        cases.push_back(reduceNaNParams(type, {2, 17}, {1}, {}, extremaImpl, precision));
+                        cases.push_back(reduceNaNParams(type, {2, 17}, {0}, {}, extremaImpl, precision));
+                }
+                cases.push_back(reduceNaNParams(type, {2, 0}, {1}, {}, "ref", ov::element::f16));
+        }
+        return cases;
+}();
+
 INSTANTIATE_TEST_SUITE_P(smoke_ReduceNonFinite,
-                         ReduceNonFiniteLayerTest,
-                         testing::Values(reduceNaNParams(ReductionType::Min, {2, 17}, {1}, {}, "acl"),
-                                         reduceNaNParams(ReductionType::Max, {2, 17}, {1}, {}, "acl"),
-                                         reduceNaNParams(ReductionType::Min, {2, 2, 2, 1, 1, 1}, {0, 2}, {}, "ref")),
-                         ReduceNonFiniteLayerTest::getTestCaseName);
+                                                 ReduceNonFiniteLayerTest,
+                                                 testing::ValuesIn(reduceNonFiniteCases),
+                                                 ReduceNonFiniteLayerTest::getTestCaseName);
 
 }  // namespace
 }  // namespace Reduce

@@ -1,0 +1,186 @@
+diff --git a/src/cpu/kernels/reduction_layer/generic/neon/impl.h b/src/cpu/kernels/reduction_layer/generic/neon/impl.h
+index 0c4a7c70c0..e819be5b5b 100644
+--- a/src/cpu/kernels/reduction_layer/generic/neon/impl.h
++++ b/src/cpu/kernels/reduction_layer/generic/neon/impl.h
+@@ -33,9 +33,76 @@
+ #include "support/SaturateCast.h"
+ 
+ #include <arm_neon.h>
++#include <algorithm>
++#include <limits>
++#include <type_traits>
+ 
+ namespace arm_compute
+ {
++template <typename T>
++constexpr bool is_floating_extrema_type = std::is_same<T, float>::value;
++#ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
++template <>
++constexpr bool is_floating_extrema_type<float16_t> = true;
++#endif
++
++template <typename T>
++T extrema_initial_value(T first, ReductionOperation op)
++{
++    if (is_floating_extrema_type<T>)
++    {
++        if (op == ReductionOperation::MIN)
++        {
++            return static_cast<T>(std::numeric_limits<float>::infinity());
++        }
++        return static_cast<T>(std::is_same<T, float>::value ? std::numeric_limits<float>::lowest() : -65504.f);
++    }
++    return first;
++}
++
++template <bool IsMin, typename Vector>
++Vector accumulate_extrema(Vector accumulator, Vector elements)
++{
++    return IsMin ? wrapper::vmin(elements, accumulator) : wrapper::vmax(elements, accumulator);
++}
++
++template <bool IsMin>
++float32x4_t accumulate_extrema(float32x4_t accumulator, float32x4_t elements)
++{
++    const auto magnitude = vandq_u32(vreinterpretq_u32_f32(elements), vdupq_n_u32(0x7fffffff));
++    const auto numbers   = vcleq_u32(magnitude, vdupq_n_u32(0x7f800000));
++    const auto update    = IsMin ? vcltq_f32(elements, accumulator) : vcgtq_f32(elements, accumulator);
++    return vbslq_f32(vandq_u32(update, numbers), elements, accumulator);
++}
++
++#ifdef __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
++template <bool IsMin>
++float16x8_t accumulate_extrema(float16x8_t accumulator, float16x8_t elements)
++{
++    const auto magnitude = vandq_u16(vreinterpretq_u16_f16(elements), vdupq_n_u16(0x7fff));
++    const auto numbers   = vcleq_u16(magnitude, vdupq_n_u16(0x7c00));
++    const auto update    = IsMin ? vcltq_f16(elements, accumulator) : vcgtq_f16(elements, accumulator);
++    return vbslq_f16(vandq_u16(update, numbers), elements, accumulator);
++}
++#endif
++
++template <typename T>
++T preserve_first_zero(T result, const T *begin, const T *end)
++{
++    if (is_floating_extrema_type<T>)
++    {
++        if (result == T{0})
++        {
++            const auto first_zero = std::find(begin, end, T{0});
++            if (first_zero != end)
++            {
++                return *first_zero;
++            }
++        }
++    }
++    return result;
++}
++
+ // Helper function that calls vqmovun/vqmvn, vcombine and vstore, allows templating of RedOpYZW_quantized
+ template <typename T>
+ void combine_and_store(int16x8_t t1, int16x8_t t2, Iterator &output, int offset = 0)
+@@ -409,10 +476,14 @@ struct RedOpX
+                 {
+                     case ReductionOperation::ARG_IDX_MAX:
+                     case ReductionOperation::ARG_IDX_MIN:
++                    {
++                        init_res_value = *input_ptr;
++                        break;
++                    }
+                     case ReductionOperation::MIN:
+                     case ReductionOperation::MAX:
+                     {
+-                        init_res_value = static_cast<T>(*input_ptr);
++                        init_res_value = extrema_initial_value(*input_ptr, op);
+                         break;
+                     }
+                     case ReductionOperation::PROD:
+@@ -461,12 +532,12 @@ struct RedOpX
+                         }
+                         case ReductionOperation::MIN:
+                         {
+-                            vec_res_value = wrapper::vmin(vec_elements, vec_res_value);
++                            vec_res_value = accumulate_extrema<true>(vec_res_value, vec_elements);
+                             break;
+                         }
+                         case ReductionOperation::MAX:
+                         {
+-                            vec_res_value = wrapper::vmax(vec_elements, vec_res_value);
++                            vec_res_value = accumulate_extrema<false>(vec_res_value, vec_elements);
+                             break;
+                         }
+                         default:
+@@ -582,7 +653,8 @@ struct RedOpX
+                         {
+                             res = *(input_ptr + x) < res ? *(input_ptr + x) : res;
+                         }
+-                        *(reinterpret_cast<T *>(output.ptr())) = res;
++                        *(reinterpret_cast<T *>(output.ptr())) =
++                            preserve_first_zero(res, input_ptr + window_start_x, input_ptr + window_end_x);
+                         break;
+                     }
+                     case ReductionOperation::MAX:
+@@ -594,7 +666,8 @@ struct RedOpX
+                         {
+                             res = *(input_ptr + x) > res ? *(input_ptr + x) : res;
+                         }
+-                        *(reinterpret_cast<T *>(output.ptr())) = res;
++                        *(reinterpret_cast<T *>(output.ptr())) =
++                            preserve_first_zero(res, input_ptr + window_start_x, input_ptr + window_end_x);
+                         break;
+                     }
+                     default:
+@@ -939,10 +1012,21 @@ struct RedOpYZW
+                     {
+                         case ReductionOperation::ARG_IDX_MAX:
+                         case ReductionOperation::ARG_IDX_MIN:
++                        {
++                            vec_res_value = wrapper::vloadq(input_ptr + x);
++                            break;
++                        }
+                         case ReductionOperation::MIN:
+                         case ReductionOperation::MAX:
+                         {
+-                            vec_res_value = wrapper::vloadq(input_ptr + x);
++                            if (is_floating_extrema_type<T>)
++                            {
++                                vec_res_value = wrapper::vdup_n(extrema_initial_value(T{}, op), ExactTagType{});
++                            }
++                            else
++                            {
++                                vec_res_value = wrapper::vloadq(input_ptr + x);
++                            }
+                             break;
+                         }
+                         case ReductionOperation::PROD:
+@@ -993,12 +1077,12 @@ struct RedOpYZW
+                             }
+                             case ReductionOperation::MIN:
+                             {
+-                                vec_res_value = wrapper::vmin(vec_elements, vec_res_value);
++                                vec_res_value = accumulate_extrema<true>(vec_res_value, vec_elements);
+                                 break;
+                             }
+                             case ReductionOperation::MAX:
+                             {
+-                                vec_res_value = wrapper::vmax(vec_elements, vec_res_value);
++                                vec_res_value = accumulate_extrema<false>(vec_res_value, vec_elements);
+                                 break;
+                             }
+                             default:
+@@ -1037,10 +1121,14 @@ struct RedOpYZW
+                     {
+                         case ReductionOperation::ARG_IDX_MAX:
+                         case ReductionOperation::ARG_IDX_MIN:
++                        {
++                            res_value = *(input_ptr + x);
++                            break;
++                        }
+                         case ReductionOperation::MIN:
+                         case ReductionOperation::MAX:
+                         {
+-                            res_value = *(input_ptr + x);
++                            res_value = extrema_initial_value(input_ptr[x], op);
+                             break;
+                         }
+                         case ReductionOperation::PROD:
