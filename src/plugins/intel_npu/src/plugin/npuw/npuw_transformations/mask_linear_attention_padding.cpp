@@ -9,6 +9,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -125,8 +126,9 @@ bool is_writeback_edge(const ov::Input<ov::Node>& target, const char* kind, cons
 }
 
 // Concat(past conv state, x) along the last axis. The state may reach the Concat directly or through a
-// Transpose which re-lays it out. Only the convolution and state write-back consumers are matched so
-// unrelated branches reading the history keep their original values.
+// Transpose which re-lays it out. For `ple_conv`, only the convolution and state write-back consumers are
+// matched so unrelated branches reading the history keep their original values; `conv` preserves its
+// existing full-consumer coverage.
 std::optional<ConvSite> match_conv(const std::shared_ptr<ov::Node>& node) {
     const auto concat = ov::as_type_ptr<opv0::Concat>(node);
     if (!concat || concat->get_input_size() != 2) {
@@ -167,26 +169,31 @@ std::optional<ConvSite> match_conv(const std::shared_ptr<ov::Node>& node) {
         }
     }
 
+    const auto kernel = static_cast<size_t>(history[kSeqAxis].get_length());
+    const auto seq_len = static_cast<size_t>(tokens[kSeqAxis].get_length());
+
     std::vector<ov::Input<ov::Node>> targets;
-    bool has_conv = false;
-    bool has_writeback = false;
-    for (const auto& target : concat->output(0).get_target_inputs()) {
-        if (is_conv_edge(target)) {
-            has_conv = true;
-            targets.push_back(target);
-        } else if (is_writeback_edge(target, kind, *key)) {
-            has_writeback = true;
+    if (std::string_view(kind) == "ple_conv") {
+        bool has_conv = false;
+        bool has_writeback = false;
+        for (const auto& target : concat->output(0).get_target_inputs()) {
+            if (is_conv_edge(target)) {
+                has_conv = true;
+                targets.push_back(target);
+            } else if (is_writeback_edge(target, kind, *key)) {
+                has_writeback = true;
+                targets.push_back(target);
+            }
+        }
+        if (!has_conv || !has_writeback) {
+            return std::nullopt;
+        }
+    } else {
+        for (const auto& target : concat->output(0).get_target_inputs()) {
             targets.push_back(target);
         }
     }
-    if (!has_conv || !has_writeback) {
-        return std::nullopt;
-    }
-    return ConvSite{concat,
-                    std::move(targets),
-                    static_cast<size_t>(history[kSeqAxis].get_length()),
-                    static_cast<size_t>(tokens[kSeqAxis].get_length()),
-                    state_param};
+    return ConvSite{concat, std::move(targets), kernel, seq_len, state_param};
 }
 
 // The only consumer of `output`, when it is of type T.

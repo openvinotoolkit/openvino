@@ -26,12 +26,14 @@
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/exp.hpp"
+#include "openvino/op/gather.hpp"
 #include "openvino/op/loop.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/negative.hpp"
 #include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/result.hpp"
 #include "openvino/op/scatter_update.hpp"
+#include "openvino/op/slice.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/openvino.hpp"
 #include "openvino/pass/stateful_to_stateless.hpp"
@@ -683,6 +685,69 @@ TEST_F(MaskLinearAttentionPaddingTest, PleConvUnrelatedConsumersKeepOriginalValu
         ASSERT_TRUE(reference.count("cache_params.present.ple_conv.0"));
         EXPECT_LT(max_abs_diff(reference.at("cache_params.present.ple_conv.0"),
                                after.at("cache_params.present.ple_conv.0")),
+                  1e-4f);
+    }
+}
+
+// An equivalent tail write-back using Gather-8 with negative indices [-K, ..., -1] on axis 2
+// must keep conv and SSM padding protection active on partial chunks with carried history.
+TEST_F(MaskLinearAttentionPaddingTest, GatherTailWritebackWithCarriedHistoryMatchesUnpadded) {
+    const uint32_t chunk = 8u;
+    const uint32_t padding = 5u;
+
+    const auto replace_tail_slice_with_gather = [](const std::shared_ptr<ov::Model>& model) {
+        const auto param = find_param(model, "cache_params.past.conv.0");
+        ASSERT_TRUE(param);
+        const auto concat = state_consumer<ov::op::v0::Concat>(param).get_node()->shared_from_this();
+        const auto kernel = static_cast<int64_t>(concat->get_input_shape(0)[2]);
+
+        std::shared_ptr<ov::Node> slice;
+        for (const auto& target : concat->output(0).get_target_inputs()) {
+            if (ov::is_type<ov::op::v8::Slice>(target.get_node())) {
+                slice = target.get_node()->shared_from_this();
+                break;
+            }
+        }
+        ASSERT_TRUE(slice);
+
+        std::vector<int64_t> idx(static_cast<size_t>(kernel));
+        for (int64_t i = 0; i < kernel; ++i) {
+            idx[static_cast<size_t>(i)] = i - kernel;
+        }
+        const auto gather = std::make_shared<ov::op::v8::Gather>(
+            concat->output(0),
+            ov::op::v0::Constant::create(ov::element::i64, ov::Shape{idx.size()}, idx),
+            ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {2}));
+        gather->output(0).set_names(slice->output(0).get_names());
+        slice->output(0).replace(gather->output(0));
+        ASSERT_NO_THROW(model->validate_nodes_and_infer_types());
+    };
+
+    const auto base = stateless(ov::test::npuw::build_hybrid_llm_test_model());
+    auto reference_model = make_static(base, chunk - padding);
+    auto padded_model = make_static(base, chunk);
+    replace_tail_slice_with_gather(reference_model);
+    replace_tail_slice_with_gather(padded_model);
+
+    const auto scatters_before = count_ops<ov::op::v3::ScatterUpdate>(padded_model);
+    const auto past = make_lincache_past(padded_model);
+    const auto reference = cpu_available() ? run(reference_model, chunk - padding, 0u, past)
+                                           : std::map<std::string, ov::Tensor>{};
+    const auto unmasked =
+        cpu_available() ? run(padded_model, chunk, padding, past) : std::map<std::string, ov::Tensor>{};
+
+    ASSERT_TRUE(ov::npuw::MaskLinearAttentionPadding().run_on_model(padded_model));
+    ASSERT_NO_THROW(padded_model->validate_nodes_and_infer_types());
+    EXPECT_EQ(count_ops<ov::op::v3::ScatterUpdate>(padded_model) - scatters_before,
+              count_inputs(base, "cache_params.past.conv"));
+    EXPECT_EQ(count_masked_loop_inputs(padded_model), 2u * count_inputs(base, "cache_params.past.ssm"));
+
+    if (cpu_available()) {
+        const auto padded = run(padded_model, chunk, padding, past);
+        const auto& exp_conv = reference.at("cache_params.present.conv.0");
+        EXPECT_LT(max_abs_diff(exp_conv, padded.at("cache_params.present.conv.0")), 1e-4f);
+        EXPECT_GT(max_abs_diff(exp_conv, unmasked.at("cache_params.present.conv.0")), 1e-3f);
+        EXPECT_LT(max_abs_diff(reference.at("cache_params.present.ssm.0"), padded.at("cache_params.present.ssm.0")),
                   1e-4f);
     }
 }
