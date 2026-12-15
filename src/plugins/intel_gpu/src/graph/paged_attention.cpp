@@ -43,13 +43,26 @@ std::vector<layout> paged_attention_inst::calc_output_layouts(paged_attention_no
     bool key_cache_compressed = impl_param.get_input_layout(key_cache_idx).data_type == ov::element::i8 ||
                                 impl_param.get_input_layout(key_cache_idx).data_type == ov::element::u8 ||
                                 data_type_traits::is_i4_u4(key_cache_dt);
+    const auto key_type = impl_param.get_input_layout(cldnn::paged_attention::PagedAttentionInputIdx::KEY).data_type;
+    if (key_cache_compressed) {
+        const auto value_type = impl_param.get_input_layout(cldnn::paged_attention::PagedAttentionInputIdx::VALUE).data_type;
+        // The writer uses K's type for metadata, but the generic reader decodes it as Q's type.
+        OPENVINO_ASSERT(q_layout.data_type == key_type && value_type == key_type,
+                        "[GPU] Compressed PagedAttention requires Q, K, and V to have the same element type; got ",
+                        q_layout.data_type,
+                        ", ",
+                        key_type,
+                        ", ",
+                        value_type);
+    }
+
     auto expected_block_size = desc->get_block_size();
     // INT4 and INT8 BY_CHANNEL grow the block dim (dim[2] of the token-major page) by the per-channel (scale, zp) rows.
     const bool is_int4 = data_type_traits::is_i4_u4(key_cache_dt);
     if (key_cache_compressed && key_cache_quant_mode == ov::internal::CacheQuantMode::BY_CHANNEL) {
+        const auto scale_zp_size = ov::element::Type(key_type).size() * 2;
         if (is_int4) {
-            // INT4 BY_CHANNEL: block_size dim is packed (u4→u8) + scale/zp = block_size/2 + sizeof(fp16)*2
-            expected_block_size = expected_block_size / 2 + 4;
+            expected_block_size = expected_block_size / 2 + scale_zp_size;
         } else {
             constexpr size_t kv_sub_block_size = 16;
             OPENVINO_ASSERT(expected_block_size % kv_sub_block_size == 0,
@@ -57,7 +70,7 @@ std::vector<layout> paged_attention_inst::calc_output_layouts(paged_attention_no
                             expected_block_size,
                             ". Expected multiple of ",
                             kv_sub_block_size);
-            expected_block_size += expected_block_size / kv_sub_block_size * 4;
+            expected_block_size += expected_block_size / kv_sub_block_size * scale_zp_size;
         }
     }
 

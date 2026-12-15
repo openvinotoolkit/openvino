@@ -1478,34 +1478,33 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
             kv_cache_config.valueCacheQuantBychannel = false;
             kv_cache_config.valueCacheGroupSize = 0;
 
-            manager.register_pass<ov::pass::ConvertPagedAttnInputs>(kv_cache_config,
-                [&infer_precision](const ov::element::Type& precision,
-                const bool bychannel,
-                const size_t group_num,
-                int64_t& head_size,
-                int64_t& block_size) {
+            manager.register_pass<ov::pass::ConvertPagedAttnInputs>(
+                kv_cache_config,
+                [](ov::element::Type precision, ov::element::Type key_type, bool bychannel, size_t group_num, int64_t& head_size, int64_t& block_size) {
                     OPENVINO_ASSERT(precision != ov::element::dynamic, "[GPU] kv_cache precision should be specified.");
+                    const bool int8_cache = precision == ov::element::i8 || precision == ov::element::u8;
+                    const bool int4_cache = precision == ov::element::i4 || precision == ov::element::u4;
+                    if (!int8_cache && !int4_cache) {
+                        return;
+                    }
+                    OPENVINO_ASSERT(key_type.is_static(), "[GPU] Compressed PagedAttention requires a static K element type.");
+                    const auto scale_zp_size = static_cast<int64_t>(key_type.size()) * 2;
                     if (bychannel) {
                         // TODO: need to handle group size != block size case
-                        if (precision == ov::element::i8 || precision == ov::element::u8) {
+                        if (int8_cache) {
                             constexpr int64_t kv_sub_block_size = 16;
                             OPENVINO_ASSERT(block_size % kv_sub_block_size == 0,
                                             "[GPU] Invalid key cache block size for BY_CHANNEL quantization: ",
                                             block_size);
-                            block_size += (block_size / kv_sub_block_size) * infer_precision.size() * 2;
-                        } else if (precision == ov::element::i4 || precision == ov::element::u4) {
-                            // INT4 BY_CHANNEL: a channel's 16 u4 tokens take 8 bytes, plus its scale/zp (4 bytes in f16):
-                            // the page is [16 tokens][head_size / 2] bytes, then the per-channel pairs (paged_attention.hpp)
-                            block_size = block_size / 2 + infer_precision.size() * 2;
+                            block_size += (block_size / kv_sub_block_size) * scale_zp_size;
+                        } else {
+                            // INT4 packs two tokens per byte before the per-channel scale/zp pairs.
+                            block_size = block_size / 2 + scale_zp_size;
                         }
+                    } else if (int8_cache) {
+                        head_size += scale_zp_size * group_num;
                     } else {
-                        if (precision == ov::element::i8 || precision == ov::element::u8) {
-                            head_size += infer_precision.size() * 2 * group_num;
-                        } else if (precision == ov::element::i4 || precision == ov::element::u4) {
-                            head_size = align_to(head_size / 2, 16);
-                            // INT4 per-token quantization: always need scale + zp per token row
-                            head_size += infer_precision.size() * 2;  // fp16 scale + fp16 zp = 4 bytes
-                        }
+                        head_size = align_to(head_size / 2, 16) + scale_zp_size;
                     }
                 },
                 [&] (ov::element::Type& precision) {

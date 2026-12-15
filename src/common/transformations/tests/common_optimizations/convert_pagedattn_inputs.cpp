@@ -352,6 +352,7 @@ TEST_P(ConvertPagedAttnInputsTest, checkPrecisionAndShape) {
         cacheConfig.valueCacheGroupSize = valueCacheGroupSize;
     }
     auto update_paged_attention_shape_func = [](const ov::element::Type& precision,
+                                                ov::element::Type,
                                                 const bool bychannel,
                                                 const size_t group_num,
                                                 int64_t& head_size,
@@ -463,7 +464,7 @@ TEST_F(ConvertPagedAttnInputsStateTableTest, ConvertPagedCausalConv1DInputsPreci
                                                             /*store_original_precision_as_rt_attribute*/ true);
 
     auto update_paged_attention_shape_func =
-        [](const ov::element::Type&, const bool, const size_t, int64_t&, int64_t&) {};
+        [](ov::element::Type, ov::element::Type, bool, size_t, int64_t&, int64_t&) {};
     local_manager.register_pass<ov::pass::ConvertPagedAttnInputs>(cacheConfig, update_paged_attention_shape_func);
     local_manager.run_passes(local_model);
 
@@ -533,7 +534,7 @@ TEST_F(ConvertPagedAttnInputsStateTableTest, ConvertPagedGatedDeltaNetPrecision)
                                                             /*store_original_precision_as_rt_attribute*/ true);
 
     auto update_paged_attention_shape_func =
-        [](const ov::element::Type&, const bool, const size_t, int64_t&, int64_t&) {};
+        [](ov::element::Type, ov::element::Type, bool, size_t, int64_t&, int64_t&) {};
     local_manager.register_pass<ov::pass::ConvertPagedAttnInputs>(cacheConfig, update_paged_attention_shape_func);
     local_manager.run_passes(local_model);
 
@@ -603,7 +604,7 @@ TEST_F(ConvertPagedAttnInputsStateTableTest, ConvertPagedSelectiveSSMPrecision) 
                                                             /*store_original_precision_as_rt_attribute*/ true);
 
     auto update_paged_attention_shape_func =
-        [](const ov::element::Type&, const bool, const size_t, int64_t&, int64_t&) {};
+        [](ov::element::Type, ov::element::Type, bool, size_t, int64_t&, int64_t&) {};
     local_manager.register_pass<ov::pass::ConvertPagedAttnInputs>(cacheConfig, update_paged_attention_shape_func);
     local_manager.run_passes(local_model);
 
@@ -674,7 +675,7 @@ TEST_F(ConvertPagedAttnInputsStateTableTest, ConvertPagedSelectiveSSMIndependent
                                                             /*store_original_precision_as_rt_attribute*/ true);
 
     auto update_paged_attention_shape_func =
-        [](const ov::element::Type&, const bool, const size_t, int64_t&, int64_t&) {};
+        [](ov::element::Type, ov::element::Type, bool, size_t, int64_t&, int64_t&) {};
     local_manager.register_pass<ov::pass::ConvertPagedAttnInputs>(cacheConfig, update_paged_attention_shape_func);
     local_manager.run_passes(local_model);
 
@@ -747,7 +748,7 @@ TEST(ConvertPagedAttnInputsSparseTest, PagedSparseAttentionQuantizedCaches) {
     cacheConfig.keyCacheBlockSize = key_block_size;
     cacheConfig.valueCacheBlockSize = value_block_size;
     // u8 by-token: scale and zero point are appended to the head size.
-    auto update_shape = [](const ov::element::Type& precision, const bool, const size_t, int64_t& head_size, int64_t&) {
+    auto update_shape = [](ov::element::Type precision, ov::element::Type, bool, size_t, int64_t& head_size, int64_t&) {
         if (precision == ov::element::u8) {
             head_size += 2 * sizeof(float);
         }
@@ -796,7 +797,7 @@ protected:
         ov::pass::ConvertPagedAttnInputs::KVCacheConfig cache_config;
         cache_config.inferencePrecision = hint;
         cache_config.keyCacheBlockSize = kv_block_size;
-        auto no_shape_update = [](const ov::element::Type&, const bool, const size_t, int64_t&, int64_t&) {};
+        auto no_shape_update = [](ov::element::Type, ov::element::Type, bool, size_t, int64_t&, int64_t&) {};
         manager.register_pass<ov::pass::ConvertPagedAttnInputs>(cache_config, no_shape_update);
 
         model = getModel(data_precision, key_block_size);
