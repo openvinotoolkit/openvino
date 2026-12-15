@@ -243,6 +243,16 @@ TEST(HsmMultiBlobReaderTest, rejects_a_truncated_shared_context_blob) {
     EXPECT_EQ(read(file), std::nullopt);
 }
 
+TEST(HsmMultiBlobReaderTest, rejects_a_shared_context_blob_declaring_a_huge_manifest) {
+    auto blob = make_context_blob({});
+    auto header = hsm::Header::view(blob.data());
+    header.manifest_size = sizeof(hsm::ManifestEntry) << 45;  // ~1 PiB: allocating it would throw
+    header.container_size = header.manifest_offset + header.manifest_size;
+    std::memcpy(blob.data(), &header, sizeof(header));
+
+    EXPECT_EQ(read(make_file({make_model_blob(), blob})), std::nullopt);
+}
+
 TEST(HsmMultiBlobReaderTest, stops_at_a_truncated_model_blob) {
     auto file = make_file({make_context_blob({context("ctx")}), make_model_blob()});
     file.pop_back();

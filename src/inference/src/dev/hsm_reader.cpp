@@ -114,7 +114,7 @@ std::optional<Reader> Reader::open(std::istream& stream) {
     if (start == std::streampos(-1) || !stream.read(reinterpret_cast<char*>(&header), sizeof(header)) ||
         !is_valid_header_fields(header) ||
         !is_valid_offset(static_cast<std::streamoff>(start), header.container_size) ||
-        !read_manifest(stream, start, header, manifest) || !has_container_size_bytes(stream, start, header) ||
+        !has_container_size_bytes(stream, start, header) || !read_manifest(stream, start, header, manifest) ||
         !std::all_of(manifest.begin(), manifest.end(), [&header](const ManifestEntry& entry) {
             return is_valid_section_bounds(entry, header) && section_size_fits_size_t(entry);
         })) {
