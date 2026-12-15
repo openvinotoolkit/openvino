@@ -385,7 +385,7 @@ GemvInnerProduct prepare_gemv_inner_product(const MemoryArgs& memory,
     const auto& scales_mem = memory.at(ARG_SRC_3);
     const auto& zp_mem = memory.at(ARG_SRC_4);
     const VectorDims scale_shape = per_group_shape(scales_mem);
-    const VectorDims zp_shape = scale_shape.empty() || !zp_mem ? VectorDims{} : per_group_shape(zp_mem);
+    const VectorDims zp_shape = scale_shape.empty() ? VectorDims{} : per_group_shape(zp_mem);
 
     ov::element::Type zp_precision = ov::element::dynamic;
     bool zp_non_negative_i8 = false;
@@ -448,7 +448,7 @@ GemvInnerProduct prepare_gemv_inner_product(const MemoryArgs& memory,
     if (!scale_shape.empty()) {
         result.scales = prepare_decompression_memory(scales_mem, result.impl->get_scale_md(), eng);
     }
-    if (zp_mem && !zp_shape.empty()) {
+    if (!zp_shape.empty()) {
         result.zp = prepare_decompression_memory(zp_mem, result.impl->get_zp_md(), eng);
     }
     return result;
