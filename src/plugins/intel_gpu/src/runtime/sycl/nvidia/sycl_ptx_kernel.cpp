@@ -280,6 +280,9 @@ std::shared_ptr<cuda_module> load_cuda_module(const std::string& ptx,
         options.push_back(CU_JIT_THREADS_PER_BLOCK);
         values.push_back(reinterpret_cast<void*>(static_cast<uintptr_t>(min_threads)));
     }
+    // Allocate the owner before loading, so nothing can throw between loading the module and handing it over;
+    // any later failure leaves the module to the owner's destructor.
+    auto module = std::make_shared<cuda_module>();
     CUmodule mod = nullptr;
     const CUresult load_res = cuModuleLoadDataEx(&mod, ptx.c_str(), static_cast<unsigned int>(options.size()),
                                                  options.data(), values.data());
@@ -294,7 +297,6 @@ std::shared_ptr<cuda_module> load_cuda_module(const std::string& ptx,
         }
         throw_cuda_error(load_res, what);
     }
-    auto module = std::make_shared<cuda_module>();
     module->cu_module = mod;
 
     // The module is unloaded from the context current here (ptx_program::context(), which the caller makes current). A
