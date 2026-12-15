@@ -7,8 +7,8 @@
 // are partitioned over QSA_SPLIT_PARTITIONS work-groups that emit partial (max, sum, acc) state for
 // sparse_attention_split_reduce.cl.
 //
-// One work-group = 4 subgroups = ONE token x ONE KV head. A KV step is 16 rows (16 / r selected blocks); each subgroup
-// owns a Dh / 4 slice of the QK reduction and a Dv / 4 slice of the output.
+// One work-group = QSA_GQA_WORKERS subgroups = ONE token x ONE KV head. A KV step is 16 rows (16 / r selected blocks); each subgroup
+// owns a Dh / QSA_GQA_WORKERS slice of the QK reduction and a Dv / QSA_GQA_WORKERS slice of the output.
 //   QK: A = K rows of the step (2D block reads), B = Q with lane = query head of the KV group (the remaining lanes
 //       carry zero Q); the score tile has lane = head, so the softmax is in-lane. Worker partials meet in SLM.
 //   PV: A = P with lane = KV row (transposed through a per-worker SLM tile), B = V in VNNI form, so the accumulator
@@ -29,12 +29,12 @@
 // one.
 //
 // JIT: QSA_HEADS, QSA_KV_HEADS, QSA_K_HEAD_SIZE, QSA_V_HEAD_SIZE, QSA_COMPRESS_RATIO, QSA_BLOCK_TOPK, QSA_SCALE,
-//      QSA_IS_CAUSAL, QSA_ADDRESS_MODE, SUBGROUP_SIZE, (split) QSA_GQA_SPLIT, QSA_SPLIT_PARTITIONS, (paged) QSA_PAGE_SIZE,
+//      QSA_IS_CAUSAL, QSA_GQA_WORKERS, QSA_ADDRESS_MODE, SUBGROUP_SIZE, (split) QSA_GQA_SPLIT, QSA_SPLIT_PARTITIONS, (paged) QSA_PAGE_SIZE,
 //      QSA_{K,V}_{MODE,BITS,SYM,GROUP,ROW_BYTES,PAGE_BYTES,PARAM_OFFSET}, (dense) QSA_DENSE_QUANT,
 //      QSA_{K,V}_{SIGNED,ZP_F16}
-// Dispatch: gws = [tokens * 4 * SG, QSA_KV_HEADS, P (split) | 1], lws = [4 * SG, 1, 1]
+// Dispatch: gws = [tokens * QSA_GQA_WORKERS * SG, QSA_KV_HEADS, P (split) | 1], lws = [QSA_GQA_WORKERS * SG, 1, 1]
 
-#define QSA_XMX_WORKERS 4
+#define QSA_XMX_WORKERS QSA_GQA_WORKERS
 #define QSA_ATTENTION_HELPERS
 #include "qsa_common.cl"
 
@@ -131,14 +131,14 @@
 inline void FUNC(gqa_rec_row)(const __global uchar* p, const uint nc, const uint E, __private half4* out) {
     if (E == 2) {
         if (nc == 1) {
-            out[0] = (half4)(as_half2(intel_sub_group_block_read((const __global uint*)p)), 0.0h, 0.0h);
+            out[0] = (half4)(as_half2(BLOCK_READN(uint, 1, p, 0)), 0.0h, 0.0h);
         } else if (nc == 2) {
-            const uint2 d = intel_sub_group_block_read2((const __global uint*)p);
+            const uint2 d = BLOCK_READN(uint, 2, p, 0);
             out[0] = (half4)(as_half2(d.s0), 0.0h, 0.0h);
             out[1] = (half4)(as_half2(d.s1), 0.0h, 0.0h);
         } else {
             unroll_for (uint c = 0; c < nc; c += 4) {
-                const uint4 d = intel_sub_group_block_read4((const __global uint*)p + c * 16);
+                const uint4 d = BLOCK_READN(uint, 4, p, c * 16);
                 out[c + 0] = (half4)(as_half2(d.s0), 0.0h, 0.0h);
                 out[c + 1] = (half4)(as_half2(d.s1), 0.0h, 0.0h);
                 out[c + 2] = (half4)(as_half2(d.s2), 0.0h, 0.0h);
@@ -148,10 +148,10 @@ inline void FUNC(gqa_rec_row)(const __global uchar* p, const uint nc, const uint
     } else {
 #    ifdef cl_intel_subgroups_long
         if (nc == 1) {
-            out[0] = as_half4(intel_sub_group_block_read_ul((const __global ulong*)p));
+            out[0] = as_half4(BLOCK_READN(ulong, 1, p, 0));
         } else {
             unroll_for (uint c = 0; c < nc; c += 2) {
-                const ulong2 d = intel_sub_group_block_read_ul2((const __global ulong*)p + c * 16);
+                const ulong2 d = BLOCK_READN(ulong, 2, p, c * 16);
                 out[c + 0] = as_half4(d.s0);
                 out[c + 1] = as_half4(d.s1);
             }
@@ -611,12 +611,7 @@ inline void FUNC(gqa_step)(QSA_QP_DECL const __global QSA_KC_T* key_cache,
 #endif
     unroll_for (uint hh = 0; hh < GQA_HH; hh++) {
         const __local ushort* pt = (const __local ushort*)slm_p + hh * 128;
-#ifdef cl_intel_subgroup_local_block_io
-        const short8 pa = as_short8(intel_sub_group_block_read_us8(pt));
-#else
-        const short8 pa = (short8)((short)pt[lane], (short)pt[16 + lane], (short)pt[32 + lane], (short)pt[48 + lane],
-                                   (short)pt[64 + lane], (short)pt[80 + lane], (short)pt[96 + lane], (short)pt[112 + lane]);
-#endif
+        const short8 pa = BLOCK_READN_SLM(short, 8, pt, 0);
         unroll_for (uint t = 0; t < GQA_VT; t++) {
             ro[hh][t] = intel_sub_group_f16_f16_matrix_mad_k16(pa, vb[t], ro[hh][t]);
         }
@@ -837,7 +832,7 @@ KERNEL(sparse_attention_gqa_dpas)(QSA_ATT_INPUT_ARGS,
 #    if GQA_VE == 1
         __global uint* dst = (__global uint*)(partial_acc + (GQA_OUT_ROW(h) * P + part) * DV + worker * QSA_XDV);
         unroll_for (uint t = 0; t < GQA_VT; t++) {
-            intel_sub_group_block_write(dst + t * 16, as_uint(ro[h / 8][t][h % 8]));
+            BLOCK_WRITEN(float, 1, dst, t * 16, ro[h / 8][t][h % 8]);
         }
 #    else
         // Tile c E + q holds column c * 16 E + E lane + q: each lane stores its E adjacent columns.
@@ -860,7 +855,7 @@ KERNEL(sparse_attention_gqa_dpas)(QSA_ATT_INPUT_ARGS,
 #    if GQA_VE == 1
         __global ushort* dst = (__global ushort*)(output + GQA_OUT_ROW(h) * DV + worker * QSA_XDV);
         unroll_for (uint t = 0; t < GQA_VT; t++) {
-            intel_sub_group_block_write_us(dst + t * 16, as_ushort(convert_half_rte(ro[h / 8][t][h % 8] * ih)));
+            BLOCK_WRITEN(half, 1, dst, t * 16, convert_half_rte(ro[h / 8][t][h % 8] * ih));
         }
 #    else
         __global half* dst = output + GQA_OUT_ROW(h) * DV + worker * QSA_XDV;

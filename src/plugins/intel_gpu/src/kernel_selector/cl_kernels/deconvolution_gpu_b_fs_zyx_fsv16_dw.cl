@@ -143,14 +143,13 @@ KERNEL(deconvolution_gpu_b_fs_zyx_fsv16_dw)(
                 uint preload_input_offset = input_offset + fixed_input_offset_z * input_z_pitch +
                                                            fixed_input_offset_y * input_y_pitch;
 
-                if (first_input_x >= 0) {
-                    FUNC_CALL(preload_input)(input, preload_input_offset + first_input_x * input_x_pitch, INPUT_BLOCK_SIZE_X, input_line);
+                if (first_input_x >= 0 && first_input_x + (int)INPUT_BLOCK_SIZE_X <= (int)INPUT0_SIZE_X) {
+                    FUNC_CALL(preload_input)(input, preload_input_offset + (uint)first_input_x * input_x_pitch, INPUT_BLOCK_SIZE_X, input_line);
                 } else {
                     unroll_for (uint xi = 0; xi < INPUT_BLOCK_SIZE_X; ++xi) {
-                        if (first_input_x + xi >= 0) {
-                            input_line[xi] = DT_INPUT_BLOCK_READ(input, preload_input_offset + first_input_x * input_x_pitch + xi * input_x_pitch);
-                        } else {
-                            input_line[xi] = 0;
+                        const int in_x = first_input_x + (int)xi;
+                        if (in_x >= 0 && in_x < (int)INPUT0_SIZE_X) {
+                            input_line[xi] = DT_INPUT_BLOCK_READ(input, preload_input_offset + (uint)in_x * input_x_pitch);
                         }
                     }
                 }

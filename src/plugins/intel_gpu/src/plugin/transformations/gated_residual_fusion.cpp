@@ -6,8 +6,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <memory>
 #include <optional>
+#include <unordered_set>
 #include <vector>
 
 #include "compressed_weights_pattern.hpp"
@@ -22,12 +24,14 @@
 #include "openvino/op/divide.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/multiply.hpp"
+#include "openvino/op/parameter.hpp"
 #include "openvino/op/power.hpp"
 #include "openvino/op/reduce_mean.hpp"
 #include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/sigmoid.hpp"
 #include "openvino/op/sqrt.hpp"
+#include "openvino/op/squeeze.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/swish.hpp"
 #include "openvino/op/transpose.hpp"
@@ -37,6 +41,7 @@
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "openvino/util/pp.hpp"
 #include "ov_ops/rms.hpp"
+#include "transformations/utils/utils.hpp"
 
 namespace ov::intel_gpu {
 
@@ -135,6 +140,36 @@ bool has_same_leading_dims(const ov::PartialShape& ps, const ov::PartialShape& r
         }
     }
     return true;
+}
+
+/// Shape of the [*, D] (or [*, C]) input the WRITE kernel reads for a broadcast view [*, 1, D] (or [*, C, 1]): the source if it has
+/// the residual's rank, else the view without its singleton axis. Ranks of `src` and `residual_ps` must be static.
+ov::PartialShape write_source_shape(const ov::Output<ov::Node>& src,
+                                    const ov::Output<ov::Node>& view,
+                                    int64_t singleton_axis,
+                                    const ov::PartialShape& residual_ps) {
+    const auto& src_ps = src.get_partial_shape();
+    if (src_ps.size() == residual_ps.size()) {
+        return src_ps;
+    }
+    std::vector<ov::Dimension> dims(view.get_partial_shape().begin(), view.get_partial_shape().end());
+    dims.erase(dims.begin() + (static_cast<std::ptrdiff_t>(dims.size()) + singleton_axis));
+    return ov::PartialShape(dims);
+}
+
+/// The input described by write_source_shape(): the source itself, or a Squeeze of the view (the same rows).
+ov::Output<ov::Node> write_source(const ov::Output<ov::Node>& src,
+                                  const ov::Output<ov::Node>& view,
+                                  int64_t singleton_axis,
+                                  const ov::PartialShape& residual_ps) {
+    if (src.get_partial_shape().size() == residual_ps.size()) {
+        return src;
+    }
+    auto axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {singleton_axis});
+    auto squeeze = std::make_shared<ov::op::v0::Squeeze>(view, axis);
+    squeeze->set_friendly_name(view.get_node()->get_friendly_name() + "/gr_write_source");
+    ov::copy_runtime_info(view.get_node_shared_ptr(), squeeze);
+    return squeeze;
 }
 
 /// The kernels are f16-only; fusing an f32 (or other) subgraph would produce a node with
@@ -776,8 +811,6 @@ GatedResidualWriteFusion::GatedResidualWriteFusion() {
         }
 
         ov::Output<ov::Node> residual_out;
-        const ov::Output<ov::Node> y_out = pm.at(y_src);
-        const ov::Output<ov::Node> gate_out = pm.at(write_gate);
 
         if (pm.count(result_a) != 0) {
             // Case A: residual_3d's own split additionally proves the geometry matches
@@ -801,9 +834,12 @@ GatedResidualWriteFusion::GatedResidualWriteFusion() {
         }
 
         // The kernel walks the residual's rows, so Y and the gate must share its leading dimensions.
-        if (!has_same_leading_dims(y_src_ps, residual_ps) || !has_same_leading_dims(gate_src_ps, residual_ps)) {
+        if (!has_same_leading_dims(write_source_shape(pm.at(y_src), pm.at(y_3d), -2, residual_ps), residual_ps) ||
+            !has_same_leading_dims(write_source_shape(pm.at(write_gate), pm.at(gate_3d), -1, residual_ps), residual_ps)) {
             return false;
         }
+        const auto y_out = write_source(pm.at(y_src), pm.at(y_3d), -2, residual_ps);
+        const auto gate_out = write_source(pm.at(write_gate), pm.at(gate_3d), -1, residual_ps);
 
         auto gr = std::make_shared<op::GatedResidual>(ov::OutputVector{residual_out, y_out, gate_out},
                                                       op::GatedResidual::Mode::WRITE,
@@ -824,6 +860,87 @@ GatedResidualWriteFusion::GatedResidualWriteFusion() {
 
     auto matcher = std::make_shared<ov::pass::pattern::Matcher>(root_pattern, "GatedResidualWriteFusion");
     this->register_matcher(matcher, callback);
+}
+
+// ===========================================================================
+// GR WRITE + READ
+// ===========================================================================
+namespace {
+
+// Visits everything `value` is computed from, stopping at `target` (visited, not expanded), graph inputs and constants.
+void visit_producers(const ov::Output<ov::Node>& value, const ov::Node* target, std::unordered_set<ov::Node*>& visited) {
+    ov::op::util::visit_path(
+        value.get_node(),
+        visited,
+        [](ov::Node*) {},
+        [target](ov::Node* node) {
+            return node == target || ov::is_type<ov::op::v0::Parameter>(node) || ov::is_type<ov::op::v0::Constant>(node);
+        });
+}
+
+}  // namespace
+
+bool GatedResidualWriteReadFusion::run_on_model(const std::shared_ptr<ov::Model>& model) {
+    using Mode = op::GatedResidual::Mode;
+    constexpr size_t RESIDUAL_IDX = op::GatedResidual::ReadInputIdx::RESIDUAL;
+
+    bool changed = false;
+    for (const auto& node : model->get_ordered_ops()) {
+        const auto read_node = ov::as_type_ptr<op::GatedResidual>(node);
+        if (!read_node || read_node->get_mode() != Mode::READ || transformation_callback(read_node)) {
+            continue;
+        }
+        // A READ has several input forms, so its WRITE producer is found by the residual input.
+        const auto residual = read_node->input_value(RESIDUAL_IDX);
+        const auto write_node = ov::as_type_ptr<op::GatedResidual>(residual.get_node_shared_ptr());
+        if (!write_node || write_node->get_mode() != Mode::WRITE || residual.get_index() != 0 || write_node->get_hc_count() != read_node->get_hc_count() ||
+            write_node->get_hidden_size() != read_node->get_hidden_size()) {
+            continue;
+        }
+
+        // The merged node takes over the consumers of the WRITE, so a READ input computed from R' (e.g. a reshaped gain)
+        // would make the merged node its own producer. Walked on the current graph: earlier fusions rewire consumers.
+        std::unordered_set<ov::Node*> producers;
+        for (size_t i = 0; i < read_node->get_input_size(); ++i) {
+            if (i != RESIDUAL_IDX) {
+                visit_producers(read_node->input_value(i), write_node.get(), producers);
+            }
+        }
+        if (producers.count(write_node.get()) != 0) {
+            continue;
+        }
+
+        ov::OutputVector inputs = read_node->input_values();
+        inputs[RESIDUAL_IDX] = write_node->input_value(op::GatedResidual::WriteInputIdx::RESIDUAL);
+        inputs.push_back(write_node->input_value(op::GatedResidual::WriteInputIdx::SUBLAYER_Y));
+        inputs.push_back(write_node->input_value(op::GatedResidual::WriteInputIdx::WRITE_GATE));
+
+        auto fused = std::make_shared<op::GatedResidual>(inputs,
+                                                         Mode::WRITE_READ,
+                                                         read_node->get_hc_count(),
+                                                         read_node->get_hidden_size(),
+                                                         read_node->get_lowrank(),
+                                                         read_node->get_epsilon(),
+                                                         read_node->get_produce_write_gate(),
+                                                         read_node->get_scale_gn());
+        const auto residual_idx = op::GatedResidual::residual_output_idx(read_node->get_produce_write_gate());
+        if (!fused->get_output_partial_shape(0).compatible(read_node->get_output_partial_shape(0)) ||
+            !fused->get_output_partial_shape(residual_idx).compatible(write_node->get_output_partial_shape(0))) {
+            continue;
+        }
+        fused->set_friendly_name(read_node->get_friendly_name());
+        ov::copy_runtime_info({read_node, write_node}, fused);
+
+        ov::OutputVector read_outputs;
+        for (size_t i = 0; i < read_node->get_output_size(); ++i) {
+            read_outputs.push_back(fused->output(i));
+        }
+        ov::replace_node(read_node, read_outputs);
+        // The other consumers of the WRITE's result (e.g. the next WRITE) read R' from the merged node.
+        write_node->output(0).replace(fused->output(residual_idx));
+        changed = true;
+    }
+    return changed;
 }
 
 }  // namespace ov::intel_gpu

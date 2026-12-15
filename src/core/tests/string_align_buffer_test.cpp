@@ -48,7 +48,7 @@ void tamper_with_elements_count(std::vector<uint8_t>& tensor, const header_eleme
 TEST_F(StringAlignedBufferTest, default_ctor) {
     StringAlignedBuffer buffer;
 
-    ASSERT_EQ(buffer.get_ptr(), nullptr);
+    ASSERT_EQ(buffer.data(), nullptr);
     EXPECT_EQ(buffer.get_num_elements(), 0);
     EXPECT_EQ(buffer.size(), 0);
 }
@@ -57,12 +57,12 @@ TEST_F(StringAlignedBufferTest, create_not_initialized_but_init_before_destructi
     constexpr size_t exp_size = 4 * sizeof(std::string) + 1;
     StringAlignedBuffer buffer{4, exp_size, 64, false};
 
-    ASSERT_NE(buffer.get_ptr(), nullptr);
+    ASSERT_NE(buffer.data(), nullptr);
     EXPECT_EQ(buffer.get_num_elements(), 4);
     EXPECT_EQ(buffer.size(), exp_size);
 
     // uninitialized buffer must be initialized by user before dtor call to avoid segfault
-    std::uninitialized_fill_n(buffer.get_ptr<std::string>(), buffer.get_num_elements(), std::string{});
+    std::uninitialized_fill_n(buffer.data_as<std::string>(), buffer.get_num_elements(), std::string{});
 }
 
 TEST_F(StringAlignedBufferTest, create_initialized) {
@@ -70,7 +70,7 @@ TEST_F(StringAlignedBufferTest, create_initialized) {
 
     StringAlignedBuffer buffer(5, exp_size, 8, true);
 
-    ASSERT_NE(buffer.get_ptr(), nullptr);
+    ASSERT_NE(buffer.data(), nullptr);
     EXPECT_EQ(buffer.get_num_elements(), 5);
     EXPECT_EQ(buffer.size(), exp_size);
 }
@@ -100,35 +100,35 @@ protected:
 };
 
 TEST_F(SharedStringAlignedBufferTest, dtor_not_destroy_input_buffer) {
-    *buffer.get_ptr<std::string>() = msg_at_0;
+    *buffer.data_as<std::string>() = msg_at_0;
 
     {
-        SharedStringAlignedBuffer shared_buffer(buffer.get_ptr<char>(), buffer.size());
+        SharedStringAlignedBuffer shared_buffer(buffer.data_as<char>(), buffer.size());
 
-        ASSERT_EQ(shared_buffer.get_ptr(), buffer.get_ptr());
+        ASSERT_EQ(shared_buffer.data(), buffer.data());
         EXPECT_EQ(shared_buffer.get_num_elements(), buffer.get_num_elements());
         EXPECT_EQ(shared_buffer.size(), exp_size);
-        EXPECT_EQ(shared_buffer.get_ptr<const std::string>()[0], msg_at_0);
+        EXPECT_EQ(shared_buffer.data_as<const std::string>()[0], msg_at_0);
     }
 
-    ASSERT_NE(buffer.get_ptr(), nullptr);
+    ASSERT_NE(buffer.data(), nullptr);
     EXPECT_EQ(buffer.get_num_elements(), 11);
     EXPECT_EQ(buffer.size(), exp_size);
-    EXPECT_EQ(buffer.get_ptr<const std::string>()[0], msg_at_0);
+    EXPECT_EQ(buffer.data_as<const std::string>()[0], msg_at_0);
 }
 
 TEST_F(SharedStringAlignedBufferTest, create_with_smaller_size_than_input_buffer) {
-    buffer.get_ptr<std::string>()[0] = msg_at_0;
+    buffer.data_as<std::string>()[0] = msg_at_0;
 
-    const SharedStringAlignedBuffer shared_buffer{buffer.get_ptr<char>(), sizeof(std::string)};
+    const SharedStringAlignedBuffer shared_buffer{buffer.data_as<char>(), sizeof(std::string)};
 
-    ASSERT_EQ(shared_buffer.get_ptr(), buffer.get_ptr());
+    ASSERT_EQ(shared_buffer.data(), buffer.data());
     EXPECT_EQ(shared_buffer.get_num_elements(), 1);
     EXPECT_EQ(shared_buffer.size(), sizeof(std::string));
-    EXPECT_EQ(shared_buffer.get_ptr<std::string>()[0], msg_at_0);
+    EXPECT_EQ(shared_buffer.data_as<std::string>()[0], msg_at_0);
 
-    ASSERT_NE(buffer.get_ptr(), nullptr);
-    EXPECT_EQ(*buffer.get_ptr<const std::string>(), msg_at_0);
+    ASSERT_NE(buffer.data(), nullptr);
+    EXPECT_EQ(*buffer.data_as<const std::string>(), msg_at_0);
 }
 
 TEST(StringUnpackTensorTest, ZeroNumberOfStringsYieldsEmptyBuffer) {

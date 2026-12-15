@@ -17,6 +17,11 @@
 using namespace cldnn;  // TODO: Remove once namespaces are aligned
 namespace ov::intel_gpu::ocl {
 
+// Symmetric GEMMs keep an empty placeholder zero point while the others of the layer may be asymmetric
+inline bool gemm_has_zp(bool config_has_zp, const layout& zp) {
+    return config_has_zp && zp.data_type != data_types::dynamic && zp.count() != 0;
+}
+
 struct moe_3gemm_swiglu_opt : public ImplementationManager {
     OV_GPU_PRIMITIVE_IMPL("ocl::moe::moe_3gemm_swiglu_opt")
     explicit moe_3gemm_swiglu_opt(shape_types shape_type, ValidateFunc vf = nullptr) : ImplementationManager(impl_types::ocl, shape_type, std::move(vf)) {}
@@ -49,8 +54,8 @@ struct moe_3gemm_swiglu_opt : public ImplementationManager {
             return dt == ov::element::i4 || dt == ov::element::i8;
         };
 
-        // Only support weight: u4, i4, u8, i8, u3 (u3 prefill runs on OneDNN grouped GEMM, and so does its decode where the
-        // u3 batched GEMV doesn't apply)
+        // Only support weight: u4, i4, u8, i8, u3 (u3 runs prefill, and decode where the u3 batched GEMV doesn't apply, on the
+        // grouped GEMM path)
         static constexpr std::array supported_wei_type = {
             ov::element::u4,
             ov::element::i4,
@@ -79,11 +84,15 @@ struct moe_3gemm_swiglu_opt : public ImplementationManager {
             if (!one_of(wei_dt, supported_wei_type) || !one_of(dt_of(scales[i]), supported_scale_type)) {
                 return false;
             }
-            // WEIGHT_IS_SIGNED is derived from WEIGHT_0 and applied to all three GEMMs.
-            if (is_signed(wei_dt) != is_signed(dt_of(weights[0]))) {
+            // Signedness and zero points are per GEMV kernel: gate and up share one, down has its own
+            const auto has_zp_of = [&](Idx idx) {
+                return gemm_has_zp(config.has_zp, node.get_input_layout(static_cast<size_t>(idx)));
+            };
+            const bool has_zp = has_zp_of(zps[i]);
+            if (i == 1 && (is_signed(wei_dt) != is_signed(dt_of(weights[0])) || has_zp != has_zp_of(zps[0]))) {
                 return false;
             }
-            if (config.has_zp) {
+            if (has_zp) {
                 const auto zp_dt = dt_of(zps[i]);
                 // The batched GEMV reads 4-bit zero points packed and 8-bit ones unpacked, but only the 4-bit GEMV
                 // takes both: 4-bit weights accept 4-bit or u8 zero points (GGUF Q4_1/Q4_K), 8-bit weights 8-bit ones.

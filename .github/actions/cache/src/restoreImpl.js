@@ -57,10 +57,9 @@ async function restore() {
         await fs.mkdir(cacheLocalPath);
       }
       core.info(`Extracting ${cacheFile} to ${cacheLocalPath}`);
-      tar.x({
+      tar.extractSync({
         file: path.join(tempDir, cacheFile),
-        cwd: cacheLocalPath,
-        sync: true
+        cwd: cacheLocalPath
       });
       core.info(`Cache extracted to ${cacheLocalPath}`);
 

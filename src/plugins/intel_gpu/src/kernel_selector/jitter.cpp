@@ -45,6 +45,11 @@ public:
         return jit_term;
     }
 
+    JitTerm ne(const JitTerm& rhs) const {
+        JitTerm jit_term {"(" + text + "!=" + rhs.str() + ")"};
+        return jit_term;
+    }
+
     JitTerm lt(const JitTerm& rhs) const {
         JitTerm jit_term {"(" + text + "<" + rhs.str() + ")"};
         return jit_term;
@@ -85,11 +90,6 @@ JitTerm ternary(const JitTerm& condition,
     JitTerm jit_term{"(" + condition.str() + " ? " + true_expr.str() + " : " + false_expr.str() + ")"};
     return jit_term;
 }
-JitTerm isinf(const JitTerm& arg) {
-    JitTerm jit_term{"(isinf(" + arg.str() + "))"};
-    return jit_term;
-}
-
 JitTerm isnan(const JitTerm& arg) {
     JitTerm jit_term{"(isnan(" + arg.str() + "))"};
     return jit_term;
@@ -125,7 +125,7 @@ JitTerm fabs(const JitTerm& arg) {
     return jit_term;
 }
 
-JitTerm operator"" _jit(const char* str, size_t /*unused*/) {
+JitTerm operator""_jit(const char* str, size_t /*unused*/) {
     JitTerm jit_term{str};
     return jit_term;
 }
@@ -1227,16 +1227,14 @@ JitConstants MakeActivationJitConstants(ActivationFunction activation_function,
             break;
         case ActivationFunction::RELU_NEGATIVE_SLOPE: {
             const JitTerm slope = disable_type_conversion ? "m"_jit : to_type("m"_jit);
-            // OpenCL fmax/fmin return the non-NaN operand, so the naive
-            // fmax(x, 0) + slope * fmin(x, 0) form silently turns a NaN input
-            // into zero. Select on the input explicitly to keep NaN propagating.
+            // Match the reference `x < 0 ? x * slope : x` so a NaN slope cannot
+            // contaminate non-negative inputs through a NaN * 0 term.
+            // Select on the input to keep a NaN input propagating.
             // A ternary is used for the NaN branch instead of select(): select()
             // requires the condition to be a signed integer of the same width as
             // the operands (short for half), while isnan() returns int, so f16
             // kernels do not compile with select().
-            const JitTerm prelu_body = ternary(isinf(slope),
-                                               ternary(input.ge(zero), input, neg(slope)),
-                                               max_func(input, zero) + (slope * min_func(input, zero)));
+            const JitTerm prelu_body = ternary(input.ge(zero), input, input * slope);
             jitConstants.AddConstant(MakeJitConstant(macro_def, ternary(isnan(input), input, prelu_body).str()));
             break;
         }
@@ -1365,7 +1363,8 @@ JitConstants MakeActivationJitConstants(ActivationFunction activation_function,
         case ActivationFunction::SIGN:
             jitConstants.AddConstant(MakeJitConstant(
                     macro_def,
-                    ternary(input.gt(zero), one, ternary(input.eq(zero), zero, neg(one))).str()));
+                    ternary(input.ne(input), input,
+                            ternary(input.gt(zero), one, ternary(input.eq(zero), zero, neg(one)))).str()));
             break;
         case ActivationFunction::RECIPROCAL:
             jitConstants.AddConstant(MakeJitConstant(macro_def, (one / input).str()));

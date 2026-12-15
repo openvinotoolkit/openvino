@@ -17,7 +17,6 @@
 #include "behavior/ov_infer_request/inference.hpp"
 #include "common/npu_test_env_cfg.hpp"
 #include "common/utils.hpp"
-#include "common/zero_init_mock.hpp"
 #include "common_test_utils/ov_tensor_utils.hpp"
 #include "intel_npu/npu_private_properties.hpp"
 #include "intel_npu/utils/zero/zero_init.hpp"
@@ -2177,8 +2176,9 @@ void runSequentialChainWithChangingBatch(std::vector<ov::CompiledModel>& compile
             bindTensors();
         }
 
-        // Every sample gets its own value (run * 100 + sample), so a sample written to (or read from) the wrong position
-        // of the batch, or skipped, is detected. It also changes with every run, so a stale result is detected as well.
+        // Every sample gets its own value (run * 100 + sample), so a sample written to (or read from) the wrong
+        // position of the batch, or skipped, is detected. It also changes with every run, so a stale result is detected
+        // as well.
         const size_t sampleSize = tensors[0].get_size() / batch;
         auto sampleValue = [&](const size_t sample) {
             return static_cast<float>(run * 100 + sample);

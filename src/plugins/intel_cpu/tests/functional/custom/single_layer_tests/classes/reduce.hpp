@@ -58,9 +58,6 @@ protected:
 class ReduceNonFiniteLayerTest : public ReduceNaNLayerTest {
 protected:
     void generate_inputs(const std::vector<ov::Shape>& shapes) override;
-
-private:
-    bool isMin() const;
 };
 
 // f32 Reduce case with keep_dims=true, used by the NaN / non-finite tests.
