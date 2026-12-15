@@ -131,6 +131,10 @@ public:
         return _context->getTotalMemSize();
     }
 
+    inline bool isTotalMemSizeAggregateBudget() const {
+        return _context->isTotalMemSizeAggregateBudget();
+    }
+
     /**
      * @brief The driver-reported maximum size, in bytes, of a single memory allocation.
      */
