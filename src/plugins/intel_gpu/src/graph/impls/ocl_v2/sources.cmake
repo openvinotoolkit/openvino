@@ -30,6 +30,8 @@ set(GPU_OCL_V2_IMPL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/group_normalization_fsv16.hpp
     ${CMAKE_CURRENT_LIST_DIR}/group_normalization_ref.cpp
     ${CMAKE_CURRENT_LIST_DIR}/group_normalization_ref.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/histc.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/histc.hpp
     ${CMAKE_CURRENT_LIST_DIR}/lora.cpp
     ${CMAKE_CURRENT_LIST_DIR}/lora.hpp
     ${CMAKE_CURRENT_LIST_DIR}/moe/expert_weight_provider.hpp
@@ -132,6 +134,7 @@ set(GPU_OCL_V2_IMPL_SOURCES
 set(GPU_OCL_V2_KERNEL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/col2im.cl
     ${CMAKE_CURRENT_LIST_DIR}/ctc_loss.cl
+    ${CMAKE_CURRENT_LIST_DIR}/debug_buffer_inspect_stats.cl
     ${CMAKE_CURRENT_LIST_DIR}/expert_gemm_common.cl
     ${CMAKE_CURRENT_LIST_DIR}/expert_gemm_compute.cl
     ${CMAKE_CURRENT_LIST_DIR}/gated_delta_net_ref.cl
@@ -143,6 +146,7 @@ set(GPU_OCL_V2_KERNEL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/group_normalization_bfyx_opt.cl
     ${CMAKE_CURRENT_LIST_DIR}/group_normalization_fsv16.cl
     ${CMAKE_CURRENT_LIST_DIR}/group_normalization_ref.cl
+    ${CMAKE_CURRENT_LIST_DIR}/histc.cl
     ${CMAKE_CURRENT_LIST_DIR}/gr_common.cl
     ${CMAKE_CURRENT_LIST_DIR}/gr_read.cl
     ${CMAKE_CURRENT_LIST_DIR}/gr_read_dpas.cl

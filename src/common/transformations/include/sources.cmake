@@ -78,6 +78,7 @@ set(COMMON_OPTIMIZATIONS_HEADERS
     ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/dropout_with_random_uniform_replacer.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/eliminate_duplicate_ti_inputs.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/eliminate_loop_inputs_outputs.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/eliminate_nop_sdpa_mask.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/eliminate_unsqueeze_gather.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/enable_shapeof_constant_folding.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/fold_subgraph_empty_inputs.hpp
@@ -266,6 +267,7 @@ set(OP_CONVERSIONS_HEADERS
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/gelu7_downgrade.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/group_normalization_decomposition.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/group_query_attention_decomposition.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/multi_head_latent_attention_decomposition.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/gru_cell_decomposition.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/hard_sigmoid_decomposition.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/hsigmoid_decomposition.hpp

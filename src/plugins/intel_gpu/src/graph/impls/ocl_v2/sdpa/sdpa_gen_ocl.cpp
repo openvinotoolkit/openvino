@@ -226,7 +226,13 @@ sdpa_ocl_config_t choose_config_kq_only(gpu_arch arch, size_t d_max) {
         }
         config.kq_sg_per_wg_queries = 2;
         config.micro_math = false;
-        solve_sv_split(config, d_max);
+        if (!solve_sv_split(config, d_max)) {
+            // Leave the S*V split unset so solve_tiling() can try its fallback KQ layout.
+            config.sv_sg_tile_values = 0;
+            config.sv_sg_tile_scores = 0;
+            config.sv_sg_per_wg_values = 0;
+            config.sv_sg_per_wg_scores = 0;
+        }
         return config;
     }
 
@@ -1127,7 +1133,7 @@ const layout* runtime_scale_layout(const kernel_impl_params& params);  // with t
 bool per_channel_kv_supported(const kernel_impl_params& params);       // with supported() below
 
 // The same kernel serves plain SDPA PREFILL (q > 1) at the hpg_plain_head_ok() heads, causal (either alignment) only
-// without a mask, and without a runtime scalar mask, a runtime scale, a sink, a sliding window or a compressed KV
+// without a tensor mask, and without a runtime scalar mask, a runtime scale, a sink, a sliding window or a compressed KV
 // cache but the per-channel one (HPG_PC), when Q, K, V and the output are rank-4 tensors (f16; K / V of that cache i8,
 // or 4-bit in i8 / u8 bytes) whose head dimension is innermost and unpadded (every row starts at a multiple of the head
 // size), or V transposed (value order {..,3,2}, transposed_v_reader_ok(): read by value rows, whose start the kernel
@@ -1145,10 +1151,11 @@ bool hpg_plain_prefill_ok(const kernel_impl_params& params, size_t k_head_size, 
         return false;
     }
     const auto desc = params.typed_desc<scaled_dot_product_attention>();
-    // Causal with a mask is not taken: the kernel's mask row is the query's key position, which the lower-right
-    // alignment shifts. Nor a sliding window: the plain window with that shift is not covered by the xe_hpg tests.
+    // Causal with a tensor mask is not taken: the kernel's mask row is the query's key position, which the lower-right
+    // alignment shifts. A const scalar mask under is_causal (the placeholder before an explicit scale) is dropped by
+    // add_mask_jit(). Nor a sliding window: the plain window with that shift is not covered by the xe_hpg tests.
     // A compressed K / V only per channel (HPG_PC, per_channel_kv_supported()): i8 or 4-bit, transposed V included.
-    const bool causal_with_mask = desc->is_causal && (desc->attn_mask_val.has_value() || sdpa_has_runtime_attn_mask_input(params));
+    const bool causal_with_mask = desc->is_causal && sdpa_has_runtime_attn_mask_input(params);
     const bool pc = desc->is_kv_compressed && SDPABase::has_per_channel_compressed_kv(params) && per_channel_kv_supported(params);
     if (causal_with_mask || (desc->attn_mask_val.has_value() && !std::isfinite(*desc->attn_mask_val)) || has_scalar_runtime_attn_mask_input(params) ||
         runtime_scale_layout(params) != nullptr || desc->has_sink_input || (desc->is_kv_compressed && !pc) || desc->sliding_window != 0) {
@@ -1851,7 +1858,9 @@ void add_mask_jit(JitConstants& jit, const jit_inputs& in) {
         jit.make("WITH_ATTN_MASK", 0);
     } else if (config.has_const_attn_mask_val) {
         jit.make("WITH_ATTN_MASK", 0);
-        jit.make("STATIC_SCALAR_ATTN_MASK_VALUE", config.attn_mask_val);
+        if (config.attn_mask_val != 0.0F) {
+            jit.make("STATIC_SCALAR_ATTN_MASK_VALUE", config.attn_mask_val);
+        }
     } else if (has_scalar_runtime_attn_mask_input(in.params)) {
         jit.make("WITH_ATTN_MASK", 0);
         jit.make("HAS_SCALAR_ATTN_MASK", 1);

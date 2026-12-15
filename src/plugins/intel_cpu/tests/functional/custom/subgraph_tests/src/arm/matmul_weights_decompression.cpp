@@ -4,6 +4,14 @@
 
 #include "custom/subgraph_tests/src/classes/matmul_weights_decompression.hpp"
 
+#include <algorithm>
+#include <sstream>
+#include <string>
+
+#include "common_test_utils/node_builders/activation.hpp"
+#include "internal_properties.hpp"
+#include "openvino/op/convert.hpp"
+#include "openvino/runtime/exec_model_info.hpp"
 #include "openvino/util/env_util.hpp"
 
 using namespace CPUTestUtils;
@@ -40,6 +48,150 @@ INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_Kleidiai,
                        ::testing::Values(false),
                        ::testing::Values(enable_dyn_quant_config_kleidiai),
                        ::testing::ValuesIn(fusing_params),
+                       ::testing::Values(true)),
+    MatmulWeightsDecompression::getTestCaseName);
+
+// The KleidiAI executor runs a single supported activation after a compressed FullyConnected.
+// The fused ops of the fusing params must be inside the FullyConnected and the other post-ops must stay outside it.
+// The FullyConnected must keep its compressed weights.
+class MatmulWeightsDecompressionPostOps : public MatmulWeightsDecompression {
+protected:
+    void check_post_ops() {
+        const auto& test_param = GetParam();
+        const ov::element::Type compressed_weights_precision = std::get<1>(test_param);
+        const auto& [post_op_mgr, fused_ops] = std::get<9>(test_param);
+
+        std::shared_ptr<ov::Node> fc;
+        for (const auto& node : compiledModel.get_runtime_model()->get_ops()) {
+            if (node->get_rt_info().at(ov::exec_model_info::LAYER_TYPE).as<std::string>() == "FullyConnected") {
+                ASSERT_EQ(fc, nullptr) << "Expected a single FullyConnected";
+                fc = node;
+            }
+        }
+        ASSERT_NE(fc, nullptr) << "FullyConnected was not found";
+        EXPECT_EQ(fc->get_input_element_type(1), compressed_weights_precision);
+
+        const auto fc_names = fc->get_rt_info().at(ov::exec_model_info::ORIGINAL_NAMES).as<std::string>();
+        std::istringstream post_ops(post_op_mgr->getFusedOpsNames());
+        for (std::string post_op; std::getline(post_ops, post_op, '.');) {
+            const bool expect_fused = std::find(fused_ops.begin(), fused_ops.end(), post_op) != fused_ops.end();
+            EXPECT_EQ(fc_names.find(post_op) != std::string::npos, expect_fused)
+                << post_op << (expect_fused ? " is not fused into " : " is fused into ") << fc_names;
+        }
+    }
+};
+
+TEST_P(MatmulWeightsDecompressionPostOps, CompareWithRefs) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED()
+    run();
+    check_post_ops();
+}
+
+// A static activation can run in a separate Snippets subgraph instead of the FullyConnected,
+// so the check that the activation is fused needs dynamic shapes.
+const std::vector<MatMulDecompressionShapeParams> input_shapes_kleidiai_activations = {
+    {{{-1, -1, -1}, {{1, 4, 16}, {10, 16, 16}}}, {16, 32}},
+    {{{-1, -1, -1}, {{1, 4, 48}, {2, 3, 48}}}, {48, 256}},
+};
+const std::vector<fusingSpecificParams> fusing_params_kleidiai_activations{fusingRelu,
+                                                                           fusingSigmoid,
+                                                                           fusingTanh,
+                                                                           fusingElu,
+                                                                           fusingClamp,
+                                                                           fusingSoftPlus,
+                                                                           fusingSqrt};
+
+INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_Kleidiai_Activations,
+    MatmulWeightsDecompressionPostOps,
+    ::testing::Combine(::testing::ValuesIn(input_shapes_kleidiai_activations),
+                       ::testing::ValuesIn(weights_precisions_kleidiai),
+                       ::testing::ValuesIn(decompression_precisions),
+                       ::testing::Values(ov::element::dynamic),
+                       ::testing::Values(true),
+                       ::testing::Values(DecompressionType::full),
+                       ::testing::Values(DecompressionType::empty),
+                       ::testing::Values(false),
+                       ::testing::Values(enable_dyn_quant_config_kleidiai),
+                       ::testing::ValuesIn(fusing_params_kleidiai_activations),
+                       ::testing::Values(true)),
+    MatmulWeightsDecompression::getTestCaseName);
+
+const auto unfusedAbs = fusingSpecificParams{std::get<0>(fusingAbs), {}};
+const auto fusedReluUnfusedSigmoid =
+    fusingSpecificParams{std::make_shared<postNodesMgr>(std::vector<postNodeBuilder>{
+                             {[](postNodeConfig& cfg) {
+                                  return utils::make_activation(cfg.input, cfg.type, utils::Relu);
+                              },
+                              "Relu"},
+                             {[](postNodeConfig& cfg) {
+                                  return utils::make_activation(cfg.input, cfg.type, utils::Sigmoid);
+                              },
+                              "Sigmoid"}}),
+                         {"Relu"}};
+
+INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_Kleidiai_UnfusedPostOps,
+    MatmulWeightsDecompressionPostOps,
+    ::testing::Combine(::testing::ValuesIn(input_shapes_kleidiai_activations),
+                       ::testing::ValuesIn(weights_precisions_kleidiai),
+                       ::testing::ValuesIn(decompression_precisions),
+                       ::testing::Values(ov::element::dynamic),
+                       ::testing::Values(true),
+                       ::testing::Values(DecompressionType::full),
+                       ::testing::Values(DecompressionType::empty),
+                       ::testing::Values(false),
+                       ::testing::Values(enable_dyn_quant_config_kleidiai),
+                       ::testing::Values(unfusedAbs, fusedReluUnfusedSigmoid),
+                       ::testing::Values(true)),
+    MatmulWeightsDecompression::getTestCaseName);
+
+// MatMul -> Convert(i32) -> Relu. Without Snippets, ARM folds the Convert into the Relu, so the Relu has an i32
+// output, which the KleidiAI executor cannot write. The output is an integer, so the dynamic quantization error
+// can change it by one.
+class MatmulWeightsDecompressionIntegerPostOps : public MatmulWeightsDecompressionPostOps {
+protected:
+    void SetUp() override {
+        MatmulWeightsDecompressionPostOps::SetUp();
+        abs_threshold = 1.5;
+    }
+};
+
+TEST_P(MatmulWeightsDecompressionIntegerPostOps, CompareWithRefs) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED()
+    run();
+    check_post_ops();
+}
+
+const auto unfusedConvertI32Relu =
+    fusingSpecificParams{std::make_shared<postNodesMgr>(std::vector<postNodeBuilder>{
+                             {[](postNodeConfig& cfg) {
+                                  auto convert = std::make_shared<ov::op::v0::Convert>(cfg.input, ov::element::i32);
+                                  convert->set_friendly_name("ConvertI32");
+                                  return convert;
+                              },
+                              "ConvertI32"},
+                             {[](postNodeConfig& cfg) {
+                                  return utils::make_activation(cfg.input, cfg.type, utils::Relu);
+                              },
+                              "Relu"}}),
+                         {}};
+
+const ov::AnyMap dyn_quant_f32_no_snippets_config_kleidiai = {
+    ov::hint::dynamic_quantization_group_size(UINT64_MAX),
+    ov::hint::inference_precision(ov::element::f32),
+    ov::intel_cpu::snippets_mode(ov::intel_cpu::SnippetsMode::DISABLE)};
+
+INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_Kleidiai_IntegerPostOps,
+    MatmulWeightsDecompressionIntegerPostOps,
+    ::testing::Combine(::testing::ValuesIn(input_shapes_kleidiai_activations),
+                       ::testing::ValuesIn(weights_precisions_kleidiai),
+                       ::testing::ValuesIn(decompression_precisions),
+                       ::testing::Values(ov::element::dynamic),
+                       ::testing::Values(true),
+                       ::testing::Values(DecompressionType::full),
+                       ::testing::Values(DecompressionType::empty),
+                       ::testing::Values(false),
+                       ::testing::Values(dyn_quant_f32_no_snippets_config_kleidiai),
+                       ::testing::Values(unfusedConvertI32Relu),
                        ::testing::Values(true)),
     MatmulWeightsDecompression::getTestCaseName);
 
