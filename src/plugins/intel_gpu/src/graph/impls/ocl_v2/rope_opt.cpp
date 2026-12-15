@@ -54,13 +54,20 @@ size_t get_vec_size(const RuntimeParams& params) {
 // RotateHalf and RotateInterleaved take the head width from the data: fusions such as RoPEFusionGPTNEOX set
 // config.head_size to rotary_ndims, and RoPEFusionIOSlicing keeps it while widening the input to the whole head.
 size_t get_head_size(const RuntimeParams& params) {
-    const auto& config = params.typed_desc<rope>()->config;
+    const auto desc = params.typed_desc<rope>();
+    const auto& config = desc->config;
     if (config.is_qwen || config.is_chatglm || config.is_ltx_video) {
         return config.head_size;
     }
     const auto& out_shape = params.get_output_layout(0).get_partial_shape();
     if (out_shape.rank().is_static() && out_shape.size() > 0 && out_shape[out_shape.size() - 1].is_static()) {
         return static_cast<size_t>(out_shape[out_shape.size() - 1].get_length());
+    }
+    if (desc->fuse_rms_norm && params.input_layouts.size() >= 4) {
+        const auto& gamma_shape = params.get_input_layout(3).get_partial_shape();
+        if (gamma_shape.is_static()) {
+            return ov::shape_size(gamma_shape.to_shape());
+        }
     }
     return config.head_size;
 }
@@ -71,10 +78,18 @@ constexpr size_t rms_sub_group_size = 16;
 
 // The fused RMSNorm reduction relies on the non-reversed GWS layout, which is only used when VEC_SIZE > 1.
 bool fused_rms_enabled(const RuntimeParams& params) {
-    if (!params.typed_desc<rope>()->fuse_rms_norm) {
+    const auto desc = params.typed_desc<rope>();
+    if (!desc->fuse_rms_norm) {
         return false;
     }
+    const auto& cfg = desc->config;
+    OPENVINO_ASSERT(!cfg.is_qwen && !cfg.is_chatglm && !cfg.is_ltx_video && !cfg.is_interleaved && !cfg.input_interleaved &&
+                        !cfg.output_trans0213 && !cfg.support_2d_rope && !cfg.support_3d_rope && cfg.slice_start == 0 &&
+                        cfg.slice_stop == 0 && cfg.gather_position_arg_id == 0,
+                    "[GPU] rope: fused RMSNorm is only supported for RotateHalf RoPE");
     OPENVINO_ASSERT(get_vec_size(params) > 1, "[GPU] rope: a fused RMSNorm needs the vectorized RoPE kernel");
+    OPENVINO_ASSERT(cfg.rotary_ndims > 0 && get_head_size(params) >= cfg.rotary_ndims,
+                    "[GPU] rope: fused RMSNorm requires head_size >= rotary_ndims > 0");
     return true;
 }
 

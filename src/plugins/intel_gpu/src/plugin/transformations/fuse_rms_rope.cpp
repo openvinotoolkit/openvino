@@ -8,6 +8,7 @@
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/rt_info.hpp"
 #include "openvino/core/shape.hpp"
+#include "openvino/op/constant.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/transpose.hpp"
 #include "ov_ops/rms.hpp"
@@ -27,55 +28,98 @@ bool FuseRMSRoPE::run_on_model(const std::shared_ptr<ov::Model>& model) {
         const auto& config = rope->get_config();
 
         if (rope->get_input_size() != 3 || config.gather_position_arg_id != 0 || config.is_qwen || config.is_chatglm || config.is_ltx_video ||
-            config.is_interleaved || config.input_interleaved || config.output_trans0213 || config.slice_start != 0 || config.slice_stop != 0 ||
-            rope->get_input_element_type(0) != ov::element::f16) {
+            config.is_interleaved || config.input_interleaved || config.output_trans0213 || config.support_2d_rope || config.support_3d_rope ||
+            config.slice_start != 0 || config.slice_stop != 0 || rope->get_input_element_type(0) != ov::element::f16) {
             continue;
         }
 
-        // Full-head RotateHalf only: the fused kernel normalizes exactly the rotated elements.
+        // Full- or partial-head RotateHalf: rope_opt reduces the head only on its 16-wide f16 path
+        // (f16 cos/sin and rotary_ndims % 32 == 0).
         const auto& rope_shape = rope->get_input_partial_shape(0);
         if (rope_shape.rank().is_dynamic() || rope_shape.rank().get_length() != 4 || !rope_shape[3].is_static()) {
             continue;
         }
         const auto head_size = static_cast<size_t>(rope_shape[3].get_length());
-        // rope_opt reduces the head only on its 16-wide f16 path: f16 cos/sin and head_size % 32 == 0.
-        if (head_size != config.rotary_ndims || head_size % 32 != 0 || rope->get_input_element_type(1) != ov::element::f16 ||
-            rope->get_input_element_type(2) != ov::element::f16) {
+        if (config.rotary_ndims == 0 || config.rotary_ndims > head_size || config.rotary_ndims % 32 != 0 ||
+            rope->get_input_element_type(1) != ov::element::f16 || rope->get_input_element_type(2) != ov::element::f16) {
             continue;
         }
 
-        // The RMSNorm either feeds RoPE directly (transpose already absorbed) or through a single view.
-        const auto producer = rope->get_input_node_shared_ptr(0);
-        auto rms = ov::as_type_ptr<ov::op::internal::RMS>(producer);
-        std::shared_ptr<ov::Node> view;
-        if (!rms) {
-            if ((!ov::is_type<ov::op::v1::Reshape>(producer) && !ov::is_type<ov::op::v1::Transpose>(producer)) ||
-                producer->output(0).get_target_inputs().size() != 1) {
-                continue;
+        // The RMSNorm either feeds RoPE directly (transpose already absorbed) or through a chain of
+        // single-consumer Reshape/Transpose views that preserve the normalized last dimension (head_size).
+        std::shared_ptr<ov::Node> cur = rope->get_input_node_shared_ptr(0);
+        ov::NodeVector views;
+        while (cur && !ov::is_type<ov::op::internal::RMS>(cur)) {
+            if (cur->output(0).get_target_inputs().size() != 1) {
+                cur.reset();
+                break;
             }
-            view = producer;
-            rms = ov::as_type_ptr<ov::op::internal::RMS>(view->get_input_node_shared_ptr(0));
+            if (auto reshape = ov::as_type_ptr<ov::op::v1::Reshape>(cur)) {
+                const auto& in_ps = reshape->get_input_partial_shape(0);
+                const auto& out_ps = reshape->get_output_partial_shape(0);
+                if (in_ps.rank().is_dynamic() || in_ps.rank().get_length() == 0 ||
+                    !in_ps[in_ps.rank().get_length() - 1].is_static() ||
+                    static_cast<size_t>(in_ps[in_ps.rank().get_length() - 1].get_length()) != head_size ||
+                    out_ps.rank().is_dynamic() || out_ps.rank().get_length() == 0 ||
+                    !out_ps[out_ps.rank().get_length() - 1].is_static() ||
+                    static_cast<size_t>(out_ps[out_ps.rank().get_length() - 1].get_length()) != head_size) {
+                    cur.reset();
+                    break;
+                }
+            } else if (auto transpose = ov::as_type_ptr<ov::op::v1::Transpose>(cur)) {
+                const auto perm_const = ov::as_type_ptr<ov::op::v0::Constant>(transpose->get_input_node_shared_ptr(1));
+                if (!perm_const) {
+                    cur.reset();
+                    break;
+                }
+                const auto perm = perm_const->cast_vector<int64_t>();
+                if (perm.empty() || perm.back() != static_cast<int64_t>(perm.size() - 1)) {
+                    cur.reset();
+                    break;
+                }
+            } else {
+                cur.reset();
+                break;
+            }
+            views.push_back(cur);
+            cur = cur->get_input_node_shared_ptr(0);
         }
+        auto rms = ov::as_type_ptr<ov::op::internal::RMS>(cur);
 
         if (!rms || !rms->get_elementwise_affine() || rms->get_input_size() != 2 || rms->output(0).get_target_inputs().size() != 1 ||
-            rms->get_output_element_type(0) != ov::element::f16 || rms->get_input_element_type(1) != ov::element::f16) {
+            rms->get_input_element_type(0) != ov::element::f16 || rms->get_output_element_type(0) != ov::element::f16 ||
+            rms->get_input_element_type(1) != ov::element::f16) {
+            continue;
+        }
+
+        const auto& rms_in_shape = rms->get_input_partial_shape(0);
+        if (rms_in_shape.rank().is_dynamic() || rms_in_shape.rank().get_length() == 0) {
+            continue;
+        }
+        const int64_t rms_axis = rms->get_axis();
+        if (rms_axis != -1 && rms_axis != rms_in_shape.rank().get_length() - 1) {
             continue;
         }
 
         const auto gamma_shape = rms->get_input_partial_shape(1);
-        if (!gamma_shape.is_static() || ov::shape_size(gamma_shape.to_shape()) != head_size) {
+        if (!gamma_shape.is_static() || gamma_shape.size() == 0 ||
+            static_cast<size_t>(gamma_shape[gamma_shape.size() - 1].get_length()) != head_size ||
+            ov::shape_size(gamma_shape.to_shape()) != head_size) {
             continue;
         }
 
-        const ov::Output<ov::Node> rope_data = view ? view->output(0) : rms->input_value(0);
+        const ov::Output<ov::Node> rope_data = !views.empty() ? views.front()->output(0) : rms->input_value(0);
         ov::OutputVector inputs{rope_data, rope->input_value(1), rope->input_value(2), rms->input_value(1)};
-        auto fused_rope = std::make_shared<ov::op::internal::RoPE>(inputs, config);
+        auto fused_config = config;
+        fused_config.head_size = head_size;
+        auto fused_rope = std::make_shared<ov::op::internal::RoPE>(inputs, fused_config);
         fused_rope->set_friendly_name(rope->get_friendly_name());
-        if (view) {
-            ov::copy_runtime_info({rms, view, rope}, fused_rope);
-            view->input(0).replace_source_output(rms->input_value(0));
-        } else {
-            ov::copy_runtime_info({rms, rope}, fused_rope);
+        ov::NodeVector from_nodes{rms};
+        from_nodes.insert(from_nodes.end(), views.begin(), views.end());
+        from_nodes.push_back(rope);
+        ov::copy_runtime_info(from_nodes, fused_rope);
+        if (!views.empty()) {
+            views.back()->input(0).replace_source_output(rms->input_value(0));
         }
         fused_rope->get_rt_info()[fuse_rms_rope_epsilon_key] = static_cast<float>(rms->get_epsilon());
 
