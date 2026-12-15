@@ -1,3 +1,6 @@
+# Copyright (C) 2018-2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+
 ARG REGISTRY="docker.io"
 FROM ${REGISTRY}/library/ubuntu:26.04
 
@@ -21,17 +24,16 @@ RUN apt-get update && \
     apt-get install \
         curl \
         git \
-        git-lfs \
         libze-dev \
         libze1 \
+        git-lfs \
         ca-certificates \
         gpg-agent \
         tzdata \
         lcov \
         pigz \
         clang \
-        python3.14-dev \
-        python3.14-venv \
+        python3-full \
         libhdf5-dev \
         xvfb \
         libgtk-3-0 \
@@ -66,18 +68,24 @@ RUN wget https://raw.githubusercontent.com/google/gtest-parallel/master/gtest_pa
     chmod +x /usr/local/bin/gtest_parallel.py
 
 # Install igpu drivers
-RUN wget https://github.com/intel/intel-graphics-compiler/releases/download/igc-1.0.15985.7/intel-igc-core_1.0.15985.7_amd64.deb && \
-    wget https://github.com/intel/intel-graphics-compiler/releases/download/igc-1.0.15985.7/intel-igc-opencl_1.0.15985.7_amd64.deb && \
-    wget https://github.com/intel/compute-runtime/releases/download/24.05.28454.6/intel-level-zero-gpu_1.3.28454.6_amd64.deb && \
-    wget https://github.com/intel/compute-runtime/releases/download/24.05.28454.6/intel-opencl-icd_24.05.28454.6_amd64.deb && \
-    wget https://github.com/intel/compute-runtime/releases/download/24.05.28454.6/libigdgmm12_22.3.11_amd64.deb && \
+RUN wget https://github.com/intel/intel-graphics-compiler/releases/download/v2.42.6/intel-igc-core-2_2.42.6+23070_amd64.deb && \
+    wget https://github.com/intel/intel-graphics-compiler/releases/download/v2.42.6/intel-igc-opencl-2_2.42.6+23070_amd64.deb && \
+    wget https://github.com/intel/compute-runtime/releases/download/26.40.40196.8/intel-ocloc-dbgsym_26.40.40196.8-0_amd64.ddeb && \
+    wget https://github.com/intel/compute-runtime/releases/download/26.40.40196.8/intel-ocloc_26.40.40196.8-0_amd64.deb && \
+    wget https://github.com/intel/compute-runtime/releases/download/26.40.40196.8/intel-opencl-icd-dbgsym_26.40.40196.8-0_amd64.ddeb && \
+    wget https://github.com/intel/compute-runtime/releases/download/26.40.40196.8/intel-opencl-icd_26.40.40196.8-0_amd64.deb && \
+    wget https://github.com/intel/compute-runtime/releases/download/26.40.40196.8/libigdgmm12_22.10.2_amd64.deb && \
+    wget https://github.com/intel/compute-runtime/releases/download/26.40.40196.8/libze-intel-gpu1-dbgsym_26.40.40196.8-0_amd64.ddeb && \
+    wget https://github.com/intel/compute-runtime/releases/download/26.40.40196.8/libze-intel-gpu1_26.40.40196.8-0_amd64.deb && \
     dpkg -i *.deb && \
     rm -f *.deb
 
-RUN python3.14 -m venv venv
+# Create a virtual environment for the system Python as Python in Ubuntu 26 complains about installing
+# packages into the system Python
+RUN python3 -m venv venv
 ENV PATH="/venv/bin:$PATH"
 
 ENV PIP_VERSION="24.0"
 RUN python3 -m pip install --no-cache-dir --upgrade pip==${PIP_VERSION}
 
-ENV PIP_INSTALL_PATH=/venv/lib/python3.14/site-packages
+ENV PIP_INSTALL_PATH=/venv/lib/python3/site-packages
