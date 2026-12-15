@@ -203,9 +203,11 @@ TEST(GGUFWeightNormalization, NativeTernaryCodeThreeGroupsSharedProjectionsAfter
         ASSERT_TRUE(ov::pass::ConvertGGUFFileWeights().run_on_model(model));
         EXPECT_EQ(count_ops_of_type<MatMul>(model), code_three ? 2 : 3);
         ASSERT_EQ(count_ops_of_type<ov::op::v1::Subtract>(model), 2);
-        for (const auto& node : model->get_ops())
-            if (ov::is_type<ov::op::v1::Subtract>(node))
+        for (const auto& node : model->get_ops()) {
+            if (ov::is_type<ov::op::v1::Subtract>(node)) {
                 EXPECT_EQ(node->get_input_shape(1).empty(), !code_three);
+            }
+        }
         ov::Tensor data(ov::element::f32, {1, width});
         std::fill_n(data.data<float>(), width, 0.f);
         data.data<float>()[0] = 1.f;
