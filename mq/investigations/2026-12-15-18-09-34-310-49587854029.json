@@ -1,0 +1,42 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-15-18-09-34-310-49587854029",
+  "timestamp": "2026-12-15T18:09:34Z",
+  "run_id": "49587854029",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49587854029",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "40433",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40433",
+  "author": "Achyut0617",
+  "category": "Code Issue",
+  "title": "GGUFOps precision tests fail under f16 ConvertPrecision after implicit Mark+Align removal",
+  "signature": "gguf ops mulmatprecf32survivesf16compression im2colmatmulfusionpreservesprecisiondisable failed|Code Issue",
+  "signature_hash": "7cf4fe2abe6df4ea",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "C++ unit tests / C++ unit tests",
+      "conclusion": "failure",
+      "symptom": "GGUF frontend tests step exits 1: GGUFOps.MulMatPrecF32SurvivesF16Compression (matmul is f16, expected f32 for prec_f32=1) and GGUFOps.Im2colMatMulFusionPreservesPrecisionDisable (constant_folding.cpp:71 check)"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Aggregate status gate exits 1 because the C++ unit tests job failed"
+    }
+  ],
+  "key_errors": [
+    "C:\\actions-runner\\_work\\openvino\\openvino\\openvino\\src\\frontends\\gguf\\tests\\test_ops.cpp(4783): error: Expected equality of these values:\n  matmul->get_output_element_type(0)\n    Which is: f16\n  expected\n    Which is: f32\nprec_f32=1",
+    "unknown file: error: C++ exception with description \"Check 'convert->constant_fold(replacements, convert->input_values())' failed at openvino\\openvino\\src\\core\\src\\pass\\constant_folding.cpp:71 \" thrown in the test body.",
+    "[  FAILED  ] 2 tests, listed below:\n[  FAILED  ] GGUFOps.MulMatPrecF32SurvivesF16Compression\n[  FAILED  ] GGUFOps.Im2colMatMulFusionPreservesPrecisionDisable\n 2 FAILED TESTS\n##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "Not caused by PR #40433, which only edits a docstring in src/bindings/python/src/openvino/opset5/ops.py and cannot change C++ GGUF test results. The failing merge-group run includes other queued changes. The two GGUF tests expect ConvertPrecision(keep_precision_sensitive_in_fp32=true) to keep the MatMul in f32 for prec_f32=1, but it stays f16 (test_ops.cpp:4783-4784), and the Im2col fusion test trips the constant_fold check in ConvertPrecision. Repo memory (5 prior occurrences of this signature, all on merge-queue runs for PRs #41000, #41041 and #40433) attributes this to a queued change that removes the implicit MarkSugraphsToKeepInMixedPrecision and AlignMixedFP32FP16Types steps from ConvertPrecision without updating these two tests. This run could not verify that attribution: the local checkout (30827665) does not contain merge-group commit ff8725221, and GitHub reads of that commit and of PR #41000 files were blocked by the integrity policy. The ci/gha_overall_status_windows failure is only the aggregate gate reporting the C++ job failure.",
+  "reproduction_steps": "Build ov_gguf_frontend_tests on a tree that contains the merge-group base for PR #40433 (including the queued ConvertPrecision change) and run: ov_gguf_frontend_tests --gtest_filter=GGUFOps.MulMatPrecF32SurvivesF16Compression:GGUFOps.Im2colMatMulFusionPreservesPrecisionDisable. Not reproduced locally in this run.",
+  "recommended_actions": [
+    "Owner of the queued ConvertPrecision / Mark+Align change (repo memory points to PR #41000): update GGUFOps.MulMatPrecF32SurvivesF16Compression and GGUFOps.Im2colMatMulFusionPreservesPrecisionDisable in src/frontends/gguf/tests/test_ops.cpp to run the marking and alignment passes explicitly, or fix the pass so the expected precision holds. Then confirm both tests pass.",
+    "Do not treat as transient: a rerun will not change the result until the queued change or its tests are fixed, or the change is dequeued.",
+    "No change to PR #40433 is needed; re-queue it after the GGUF tests pass on the queue base."
+  ],
+  "prevention_strategies": "When a shared transformation drops an implicit step, update every caller that depends on it, including frontend tests under src/frontends/*/tests, in the same PR. Run ov_gguf_frontend_tests for any change to ConvertPrecision or the FP16 compression pass order.",
+  "historical_context": "Signature 7cf4fe2abe6df4ea was at 5 occurrences before this run (first seen 2026-12-15T15:46:32Z). This run makes it 6. Other GGUF signatures on record (563208c7fd43433e, 60c87e1ef4d6a044) are different failures. Signature 775671ee3ec5e7e4 (SparsePA InvalidInputs) is unrelated to this run."
+}

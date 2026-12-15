@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 637,
+  "total": 638,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -6892,6 +6892,17 @@
       "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49587855124",
       "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
       "timestamp": "2026-12-15T17:43:30Z",
+      "title": "GGUFOps precision tests fail under f16 ConvertPrecision after implicit Mark+Align removal",
+      "category": "Code Issue",
+      "signature_hash": "7cf4fe2abe6df4ea",
+      "pr_number": "40433"
+    },
+    {
+      "investigation_id": "2026-12-15-18-09-34-310-49587854029",
+      "run_id": "49587854029",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49587854029",
+      "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+      "timestamp": "2026-12-15T18:09:34Z",
       "title": "GGUFOps precision tests fail under f16 ConvertPrecision after implicit Mark+Align removal",
       "category": "Code Issue",
       "signature_hash": "7cf4fe2abe6df4ea",
