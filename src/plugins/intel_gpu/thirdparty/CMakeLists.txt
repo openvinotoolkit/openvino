@@ -264,6 +264,9 @@ if(ENABLE_ONEDNN_FOR_GPU)
             list(APPEND LIB_DEFINITIONS NGEN_LINK_OPENCL)
         endif()
 
+        # Expose the GPU vendor that oneDNN is built for to its consumers.
+        list(APPEND LIB_DEFINITIONS OV_GPU_ONEDNN_${GPU_VENDOR})
+
         # gemmstone microkernels are built into oneDNN for Intel GPUs only
         if(GPU_VENDOR STREQUAL "INTEL")
             list(APPEND LIB_DEFINITIONS OV_GPU_WITH_ONEDNN_MICROKERNELS)
