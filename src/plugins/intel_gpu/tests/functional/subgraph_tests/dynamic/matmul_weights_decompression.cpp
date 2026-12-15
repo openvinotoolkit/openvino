@@ -265,12 +265,12 @@ protected:
         // (IP versions 20 and 30) with oneDNN only
         if (weights_precision == ov::element::u2 && !param_weights) {
             const auto arch = core->get_property(targetDevice, ov::device::architecture);
+#ifdef ENABLE_ONEDNN_FOR_GPU
             const auto pos = arch.find("arch=v");
             const int ip_major = pos == std::string::npos ? 0 : std::stoi(arch.substr(pos + 6));
             const bool grouped_zp = std::get<5>(test_param) == ov::test::utils::DecompressionType::full && shape_params.weights_group_size > 0 &&
                                     shape_params.weights_group_size % 32 == 0;
             const bool per_token = std::get<10>(test_param) == std::numeric_limits<uint64_t>::max();
-#ifdef ENABLE_ONEDNN_FOR_GPU
             const bool expect_dq = grouped_zp && per_token && (ip_major == 20 || ip_major == 30);
 #else
             const bool expect_dq = false;
