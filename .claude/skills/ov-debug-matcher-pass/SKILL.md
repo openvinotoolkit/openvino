@@ -1,7 +1,7 @@
 ---
 name: ov-debug-matcher-pass
 description: >
-  Debug why an OpenVINO MatcherPass transformation is not firing. Use this skill immediately when a user says a transformation is "not applied", a "pass has no effect", a "matcher never triggers", a pattern "doesn't match", a "callback never fires", "WrapType predicate is too strict", a subgraph "not fused" despite the pass being registered, or they see "END: PATTERN DIDN'T MATCH" in matcher logs. Also trigger when a MatcherPass works on one model but silently skips another, when the user wants to add a reproducer test for a transformation that should fire but doesn't, or when they suspect an opset version mismatch preventing a match. Do NOT trigger for: writing a new MatcherPass from scratch, debugging a pass that fires but produces wrong numerical results, crashes in pass registration, or general questions about what MatcherPass is.
+  In-depth diagnosis of why a registered OpenVINO MatcherPass does not fire on a specific model, using matcher logs from an ENABLE_DEBUG_CAPS build (it may reconfigure and rebuild) and ending with a reproducer test added to the pass's unit tests. Use it when the user asks for this diagnosis or a reproducer test, or when reading the pattern, its predicates and the graph has not explained the mismatch. Do not use it when a transformation not applying is incidental to other work, or when the cause is visible from the code or graph (a missing registration, an unsupported type or opset, a pass disabled by configuration). Not for writing a new MatcherPass, passes that fire but give wrong results, crashes in pass registration, or general questions about MatcherPass.
 ---
 
 # Debug MatcherPass Skill

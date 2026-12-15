@@ -40,6 +40,7 @@ struct ConvAttrs {
     PostOps postOps;
 
     int32_t inputZeroPoint = 0;  // per-tensor activation zero point
+    bool hasCustomImplPriorities = false;
 };
 
 using ConvConfig = executor::Config<ConvAttrs>;

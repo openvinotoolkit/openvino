@@ -64,7 +64,8 @@ get_lib_name("OpenCL" OPENCL_LIB_NAME)
 
 set(OpenCL_INCLUDE_DIR "${OPENCL_ICD_LOADER_HEADERS_DIR}" PARENT_SCOPE)
 set(OpenCL_LIBRARY "${OPENCL_LIB_DIR}/${OPENCL_LIB_NAME}" PARENT_SCOPE)
-set(opencl_root_hints "${OpenCL_INCLUDE_DIR}" PARENT_SCOPE)
+set(opencl_root_hints "${CMAKE_CURRENT_SOURCE_DIR}/cl_headers"
+                      "${CMAKE_CURRENT_SOURCE_DIR}/clhpp_headers/include" PARENT_SCOPE)
 
 # installation
 

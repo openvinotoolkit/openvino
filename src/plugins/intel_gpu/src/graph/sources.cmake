@@ -14,6 +14,8 @@ set(GPU_GRAPH_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/broadcast.cpp
     ${CMAKE_CURRENT_LIST_DIR}/bucketize.cpp
     ${CMAKE_CURRENT_LIST_DIR}/col2im.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/common_utils/device_queries.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/common_utils/device_queries.hpp
     ${CMAKE_CURRENT_LIST_DIR}/common_utils/dispatch_utils.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_utils/dispatch_utils.hpp
     ${CMAKE_CURRENT_LIST_DIR}/common_utils/jit_term.hpp
@@ -36,6 +38,10 @@ set(GPU_GRAPH_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/cum_sum.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom_gpu_primitive.cpp
     ${CMAKE_CURRENT_LIST_DIR}/data.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/debug_buffer_inspect.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/debug_buffer_inspect.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/debug_buffer_inspect_gpu.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/debug_buffer_inspect_gpu.hpp
     ${CMAKE_CURRENT_LIST_DIR}/debug_helper.cpp
     ${CMAKE_CURRENT_LIST_DIR}/debug_helper.hpp
     ${CMAKE_CURRENT_LIST_DIR}/deconvolution.cpp
@@ -100,6 +106,7 @@ set(GPU_GRAPH_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/group_normalization.cpp
     ${CMAKE_CURRENT_LIST_DIR}/grouped_matmul.cpp
     ${CMAKE_CURRENT_LIST_DIR}/gru_seq.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/histc.cpp
     ${CMAKE_CURRENT_LIST_DIR}/include/activation_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/adaptive_pooling_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/allocation_order.hpp
@@ -150,6 +157,7 @@ set(GPU_GRAPH_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/include/group_normalization_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/grouped_matmul_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/gru_seq_inst.h
+    ${CMAKE_CURRENT_LIST_DIR}/include/histc_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/input_layout_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/istft_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/json_object.h
@@ -318,6 +326,7 @@ set(GPU_GRAPH_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/registry/group_normalization_impls.cpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/grouped_matmul_impls.cpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/gru_seq_impls.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/registry/histc_impls.cpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/implementation_manager.cpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/implementation_manager.hpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/implementation_map.hpp
@@ -350,6 +359,7 @@ set(GPU_GRAPH_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/registry/registry.hpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/reorder_impls.cpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/reshape_impls.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/registry/resample_impls.cpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/rms_impls.cpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/rope_impls.cpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/scatter_elements_update_impls.cpp
