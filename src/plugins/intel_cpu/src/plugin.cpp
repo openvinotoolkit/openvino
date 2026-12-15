@@ -703,11 +703,12 @@ ov::Any Plugin::get_ro_property(const std::string& name, [[maybe_unused]] const 
         // One cache entry per CPU model, so that CPUs sharing a cache directory do not overwrite each other's blob and
         // a blob of a less capable CPU is not reused silently. The blob itself is not bound to the CPU model: on
         // import, only the runtime requirements stored in it decide whether it can run on the current CPU.
-        // The precision hints are part of the key as well: an imported blob keeps the inference precision it was
-        // compiled with, so a compilation with other hints must not reuse it
+        // The precision and dynamic quantization hints are part of the key as well: an imported blob keeps the
+        // inference precision and group size it was compiled with, so a compilation with other hints must not reuse it
         std::vector<ov::PropertyName> cachingProperties = {ov::device::full_name,
                                                            ov::hint::inference_precision,
-                                                           ov::hint::execution_mode};
+                                                           ov::hint::execution_mode,
+                                                           ov::hint::dynamic_quantization_group_size};
         return decltype(ov::internal::caching_properties)::value_type(std::move(cachingProperties));
     }
     if (name == ov::intel_cpu::denormals_optimization) {
@@ -974,6 +975,14 @@ std::shared_ptr<ov::ICompiledModel> Plugin::deserialize_model(ModelDeserializerB
             << "[CPU] The requested inference precision " << ignored.value()
             << " is ignored for the imported compiled model: it was compiled for inference precision "
             << conf.inferencePrecision << ", which is used. Compile the model with the requested precision instead.";
+    }
+    if (const auto ignored = apply_producer_dynamic_quantization(*model, conf);
+        ignored.has_value() && conf.logLevel >= ov::log::Level::WARNING) {
+        ov::util::LogHelper(ov::util::LOG_TYPE::_LOG_TYPE_WARNING, __FILE__, __LINE__).stream()
+            << "[CPU] The requested dynamic quantization group size " << ignored.value()
+            << " is ignored for the imported compiled model: it was compiled with group size "
+            << conf.fcDynamicQuantizationGroupSize
+            << ", which is used. Compile the model with the requested group size instead.";
     }
     if (const auto missing = capabilities_missing_on_producer(*model);
         !missing.empty() && conf.logLevel >= ov::log::Level::WARNING) {

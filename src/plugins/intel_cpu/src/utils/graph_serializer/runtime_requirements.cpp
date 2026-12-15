@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <optional>
@@ -22,6 +23,7 @@
 #include "nodes/gathermatmul.h"
 #include "nodes/grouped_matmul.hpp"
 #include "nodes/llm_mlp.h"
+#include "nodes/paged_attn.h"
 #include "nodes/qkv_proj.h"
 #include "nodes/rms_norm.h"
 #include "nodes/subgraph.h"
@@ -99,7 +101,7 @@ bool is_known_op(const ov::Node& node) {
            });
 }
 
-Capabilities low_precision_capabilities([[maybe_unused]] Type type, const ov::element::Type& precision) {
+Capabilities low_precision_capabilities(Type type, const ov::element::Type& precision) {
     Capabilities hardware{precision == ov::element::bf16 ? capability::bf16 : capability::f16};
 #if defined(OPENVINO_ARCH_X86_64)
     switch (type) {
@@ -146,8 +148,56 @@ Capabilities low_precision_capabilities([[maybe_unused]] Type type, const ov::el
     default:
         return hardware;
     }
+#elif defined(OPENVINO_ARCH_ARM64)
+    switch (type) {
+    case Type::Input:
+    case Type::Output:
+    case Type::Convert:
+    case Type::Reshape:
+    case Type::Transpose:
+    case Type::Concatenation:
+    case Type::Split:
+    case Type::StridedSlice:
+    case Type::Gather:
+    case Type::GatherElements:
+    case Type::GatherND:
+    case Type::Broadcast:
+    case Type::Tile:
+    case Type::Pad:
+    case Type::Roll:
+    case Type::DepthToSpace:
+    case Type::SpaceToDepth:
+    case Type::ShuffleChannels:
+    case Type::BatchToSpace:
+    case Type::SpaceToBatch:
+    case Type::ReverseSequence:
+    case Type::ExtractImagePatches:
+    case Type::ScatterUpdate:
+    case Type::ScatterNDUpdate:
+    case Type::ScatterElementsUpdate:
+    case Type::TopK:
+    case Type::CumSum:
+    case Type::NormalizeL2:
+    case Type::GRN:
+    case Type::Interpolate:
+    case Type::FakeQuantize:
+    case Type::Eltwise:
+    case Type::Lrn:
+    case Type::RNNSeq:
+    case Type::Subgraph:
+        return {};
+    default:
+        return hardware;
+    }
 #else
-    return hardware;
+    switch (type) {
+    case Type::Input:
+    case Type::Output:
+    case Type::Convert:
+        return {};
+    default:
+        return hardware;
+    }
 #endif
 }
 
@@ -237,6 +287,9 @@ private:
             if (ov::is_type<ov::op::internal::GroupedMatMulCompressed>(node)) {
                 add(node::GroupedMatMul::requiredCompressedCapabilities(node, m_config));
             }
+            break;
+        case Type::PagedAttention:
+            add(node::PagedAttention::requiredCapabilities());
             break;
 #if defined(OPENVINO_ARCH_X86_64)
         case Type::GatedResidual:
@@ -353,7 +406,6 @@ private:
         case Type::Ngram:
         case Type::NgramHash:
         case Type::ScaledDotProductAttention:
-        case Type::PagedAttention:
         case Type::PaKVReorder:
         case Type::RoPE:
         case Type::CausalMaskPreprocess:
@@ -464,6 +516,7 @@ namespace {
 
 constexpr const char* producer_info_key = "intel_cpu_producer_info";
 constexpr const char* producer_precision_key = "INFERENCE_PRECISION_HINT";
+constexpr const char* producer_dynamic_quantization_key = "DYNAMIC_QUANTIZATION_GROUP_SIZE";
 constexpr const char* producer_capabilities_key = "HOST_CAPABILITIES";
 
 std::optional<std::string> producer_info(const ov::Model& model, const char* key) {
@@ -485,9 +538,33 @@ void store_producer_info(ov::Model& model, const Config& config) {
     for (const auto& cap : host_capabilities()) {
         caps << (caps.tellp() == 0 ? "" : ",") << cap;
     }
-    model.set_rt_info(ov::AnyMap{{producer_precision_key, config.inferencePrecision.to_string()},
-                                 {producer_capabilities_key, caps.str()}},
-                      producer_info_key);
+    model.set_rt_info(
+        ov::AnyMap{{producer_precision_key, config.inferencePrecision.to_string()},
+                   {producer_dynamic_quantization_key, std::to_string(config.fcDynamicQuantizationGroupSize)},
+                   {producer_capabilities_key, caps.str()}},
+        producer_info_key);
+}
+
+std::optional<uint64_t> apply_producer_dynamic_quantization(const ov::Model& model, Config& config) {
+    const auto stored = producer_info(model, producer_dynamic_quantization_key);
+    if (!stored.has_value()) {
+        return std::nullopt;
+    }
+    uint64_t group_size = 0;
+    try {
+        size_t pos = 0;
+        group_size = std::stoull(stored.value(), &pos);
+        OPENVINO_ASSERT(pos == stored->size());
+    } catch (...) {
+        OPENVINO_THROW("[CPU] Cannot import compiled blob: invalid stored dynamic quantization group size ",
+                       stored.value());
+    }
+    const auto requested = config.fcDynamicQuantizationGroupSize;
+    config.fcDynamicQuantizationGroupSize = group_size;
+    if (config.fcDynamicQuantizationGroupSizeSetExplicitly && requested != group_size) {
+        return requested;
+    }
+    return std::nullopt;
 }
 
 std::optional<ov::element::Type> apply_producer_precision(const ov::Model& model, Config& config) {

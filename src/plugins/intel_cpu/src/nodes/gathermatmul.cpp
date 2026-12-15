@@ -16,8 +16,6 @@
 #if defined(OPENVINO_ARCH_ARM64)
 #    include <cstdint>
 #    include <limits>
-
-#    include "utils/arm_isa_support.h"
 #endif
 #include "graph_context.h"
 #include "memory_desc/cpu_memory_desc.h"
@@ -93,8 +91,10 @@ bool GatherMatmul::isSupportedOperation(const std::shared_ptr<const ov::Node>& o
 
 Capabilities GatherMatmul::requiredCompressedCapabilities([[maybe_unused]] const std::shared_ptr<const ov::Node>& op,
                                                           [[maybe_unused]] const Config& config) {
-#ifdef OPENVINO_ARCH_X86_64
+#if defined(OPENVINO_ARCH_X86_64)
     return {capability::dnnl_avx2};
+#elif defined(OPENVINO_ARCH_ARM64)
+    return {capability::ov_dotprod};
 #else
     return {};
 #endif
@@ -129,7 +129,7 @@ bool GatherMatmul::isSupportedCompressedOperation([[maybe_unused]] const std::sh
         if (!isSupportedOperation(op, errorMessage)) {
             return false;
         }
-        if (!hasArmISASupport(ArmISA::DOTPROD) && !hasArmISASupport(ArmISA::I8MM)) {
+        if (!missing_capabilities(requiredCompressedCapabilities(op, config)).empty()) {
             return false;
         }
         if (config.fcDynamicQuantizationGroupSize != std::numeric_limits<uint64_t>::max()) {

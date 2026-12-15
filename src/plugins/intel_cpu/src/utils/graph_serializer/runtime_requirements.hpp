@@ -32,11 +32,12 @@ static constexpr uint64_t runtime_requirements_max_size = 4096;
  * - caps - host capabilities the graph needs to load and run, derived per CPU node type of each op; each op requires
  *          only what it really uses. "ov." capabilities are checked with the OpenVINO CPU feature detection, "dnnl."
  *          capabilities with oneDNN. Examples: ov.avx2 for RMS and GatedResidual, ov.amx_bf16 for LLMMLP and
- *          QKVProjection, dnnl.avx2 for compressed matmuls (plus ov.avx2 for FullyConnectedCompressed, ov.dotprod for
- *          it on arm64), bf16 / f16 for bf16 / f16 data of a node that can not handle it without that hardware
- *          support (e.g. Convolution, MatMul, Softmax; not e.g. Gather, Reshape or Reduce). A snippets Subgraph needs
- *          dnnl.avx2 on x86_64, dnnl.asimd on arm64 and ov.rvv on riscv64. Ops unknown to the plugin (custom extension
- *          ops) need dnnl.exact_isa.<hash>: exactly the producer's oneDNN ISA.
+ *          QKVProjection, dnnl.avx2 for compressed matmuls on x86_64 (plus ov.avx2 for FullyConnectedCompressed),
+ *          ov.dotprod for compressed matmuls and int8 snippets matmuls on arm64, ov.sve for PagedAttention on arm64,
+ *          bf16 / f16 for bf16 / f16 data of a node that can not handle it without that hardware support (e.g.
+ *          Convolution, MatMul, Softmax, an f16 snippets matmul; not e.g. Input, Convert, Gather or Reshape). A
+ *          snippets Subgraph needs dnnl.avx2 on x86_64, dnnl.asimd on arm64 and ov.rvv on riscv64. Ops unknown to the
+ *          plugin (custom extension ops) need dnnl.exact_isa.<hash>: exactly the producer's oneDNN ISA.
  *
  * The blob carries no platform identity: a blob produced on another CPU is accepted whenever the requirements are met.
  *
@@ -54,8 +55,8 @@ std::string check_runtime_requirements(const std::string& requirements);
 bool is_runtime_requirements_compatible(const std::string& requirements);
 
 /**
- * @brief Stores the producer's resolved inference precision and host capabilities in the rt_info of the model that is
- * serialized into the blob.
+ * @brief Stores the producer's resolved inference precision, dynamic quantization group size and host capabilities in
+ * the rt_info of the model that is serialized into the blob.
  */
 void store_producer_info(ov::Model& model, const Config& config);
 
@@ -70,6 +71,17 @@ void store_producer_info(ov::Model& model, const Config& config);
  *         the caller can warn that the request is ignored; std::nullopt otherwise.
  */
 std::optional<ov::element::Type> apply_producer_precision(const ov::Model& model, Config& config);
+
+/**
+ * @brief Applies the dynamic quantization group size stored by store_producer_info() to the import config.
+ *
+ * It shapes the transformed graph (e.g. compressed FullyConnected kept for KleidiAI on arm64 only with per-token
+ * quantization), so it wins over the import config, as the stored inference precision does. No-op for blobs without
+ * the stored value.
+ *
+ * @return The explicitly requested group size if it differs from the applied one; std::nullopt otherwise.
+ */
+std::optional<uint64_t> apply_producer_dynamic_quantization(const ov::Model& model, Config& config);
 
 /**
  * @brief Capabilities of the current host that the producer of the blob did not have. Non-empty means that the blob
