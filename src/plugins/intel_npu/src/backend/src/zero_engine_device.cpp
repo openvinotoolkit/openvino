@@ -14,6 +14,10 @@ ZeroEngineDevice::ZeroEngineDevice(const std::shared_ptr<ZeroInitStructsHolder>&
     : _initStructs(initStructs),
       _device(initStructs->getZeroDevice()) {}
 
+void* ZeroEngineDevice::getHandle() const {
+    return _device->getHandle();
+}
+
 std::string ZeroEngineDevice::getName() const {
     return _device->getName();
 }
@@ -58,6 +62,26 @@ ov::device::Type ZeroEngineDevice::getDeviceType() const {
     return _device->getDeviceType();
 }
 
+uint32_t ZeroEngineDevice::getCommandQueueGroupOrdinal() const {
+    return _device->getCommandQueueGroupOrdinal();
+}
+
+bool ZeroEngineDevice::isExternalMemoryStandardAllocationSupported() const {
+    return _device->isExternalMemoryStandardAllocationSupported();
+}
+
+bool ZeroEngineDevice::isExternalMemoryFdWin32Supported() const {
+    return _device->isExternalMemoryFdWin32Supported();
+}
+
+bool ZeroEngineDevice::isLost() const {
+    return _device->isLost();
+}
+
+IDevice::CompilerProperties ZeroEngineDevice::getCompilerProperties() const {
+    return _device->getCompilerProperties();
+}
+
 std::shared_ptr<InferRequest> ZeroEngineDevice::createInferRequest(
     const std::shared_ptr<const ICompiledModel>& compiledModel,
     const Config& config) {
@@ -74,6 +98,5 @@ bool ZeroEngineDevice::validateCompatibilityDescriptor(const std::string& compat
 }
 
 IDevice::DeviceProperties ZeroEngineDevice::getDeviceProperties() const {
-    const auto properties = _device->getProperties();
-    return {properties.deviceId, properties.subdeviceId, properties.numSlices};
+    return _device->getDeviceProperties();
 }
