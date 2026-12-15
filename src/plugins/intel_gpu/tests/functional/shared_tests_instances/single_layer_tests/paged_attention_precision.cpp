@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <initializer_list>
 #include <numeric>
 
@@ -12,6 +13,7 @@
 #include "openvino/op/constant.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/runtime/core.hpp"
+#include "openvino/runtime/internal_properties.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "openvino/runtime/remote_context.hpp"
 #include "shared_test_classes/single_op/paged_attention.hpp"
@@ -28,49 +30,17 @@ protected:
     }
 };
 
-TEST_F(PagedAttentionPrecisionTest, smoke_BF16InferenceWithFP16Cache) {
-    const auto capabilities = core->get_property(targetDevice, ov::device::capabilities);
-    if (std::find(capabilities.begin(), capabilities.end(), ov::device::capability::BF16) == capabilities.end()) {
-        GTEST_SKIP() << "Device does not support BF16";
-    }
+constexpr int32_t head_size = 64;
+constexpr int32_t block_size = 16;
+constexpr int32_t cache_blocks = 4;
 
-    constexpr int32_t head_size = 64;
-    constexpr int32_t block_size = 16;
-    constexpr int32_t cache_blocks = 4;
-    function = make_paged_attn_model(ov::element::bf16,
-                                     /*enable_xattn=*/false,
-                                     head_size,
-                                     /*head_num=*/1,
-                                     /*use_sink_input=*/false,
-                                     /*sliding_window=*/0,
-                                     /*use_alibi=*/false,
-                                     /*max_ctx_len=*/cache_blocks * block_size,
-                                     /*use_rotation=*/false,
-                                     block_size,
-                                     /*adaptive_rkv_eviction_size=*/0,
-                                     /*score_window_val=*/0);
-    const auto& params = function->get_parameters();
-    params[0]->set_partial_shape({-1, head_size});
-    const auto pa = function->get_results()[0]->get_input_node_shared_ptr(0);
-    function->remove_result(function->get_results()[1]);
+bool supports_bf16(ov::Core& core, const std::string& device) {
+    const auto capabilities = core.get_property(device, ov::device::capabilities);
+    return std::find(capabilities.begin(), capabilities.end(), ov::device::capability::BF16) != capabilities.end();
+}
 
-    // A reshape aliases the cache and bypasses ConvertPagedAttnInputs. Keep BF16 conversion off both nodes.
-    const ov::Shape cache_shape{cache_blocks, 1, block_size * head_size};
-    auto page_shape = ov::op::v0::Constant::create(ov::element::i64, {4}, {cache_blocks, 1, block_size, head_size});
-    for (size_t cache_input : {3, 4}) {
-        const auto& cache = params[cache_input];
-        cache->set_element_type(ov::element::f16);
-        cache->set_partial_shape(cache_shape);
-        cache->validate_and_infer_types();
-        ov::disable_conversion(cache, ov::element::bf16);
-        auto pages = std::make_shared<ov::op::v1::Reshape>(cache, page_shape, false);
-        ov::disable_conversion(pages, ov::element::bf16);
-        pa->input(cache_input).replace_source_output(pages);
-    }
-    function->validate_nodes_and_infer_types();
-
-    auto compiled =
-        core->compile_model(function, targetDevice, ov::hint::inference_precision(ov::element::bf16), ov::hint::kv_cache_precision(ov::element::f16));
+// Runs prefill, mixed and two decode steps through one cache and checks the attention output.
+void check_bf16_steps(ov::CompiledModel& compiled, ov::element::Type cache_type, const std::array<ov::Shape, 2>& cache_shapes, double tolerance) {
     const auto pa_nodes = ov::test::GetNodesWithTypes(compiled.get_runtime_model(), {"paged_attention", "PagedAttention"});
     ASSERT_EQ(pa_nodes.size(), 1);
     const auto& runtime_pa = pa_nodes.front();
@@ -79,15 +49,16 @@ TEST_F(PagedAttentionPrecisionTest, smoke_BF16InferenceWithFP16Cache) {
     }
     EXPECT_EQ(runtime_pa->get_output_element_type(0), ov::element::bf16);
     for (size_t cache_input : {3, 4}) {
-        ASSERT_EQ(runtime_pa->get_input_element_type(cache_input), ov::element::f16) << "PA cache input " << cache_input;
+        ASSERT_EQ(runtime_pa->get_input_element_type(cache_input), cache_type) << "PA cache input " << cache_input;
     }
 
     auto request = compiled.create_infer_request();
     auto context = compiled.get_context();
-    ov::Tensor empty_cache(ov::element::f16, cache_shape);
-    std::fill_n(empty_cache.data<ov::float16>(), empty_cache.get_size(), ov::float16(0.f));
     for (size_t cache_input : {3, 4}) {
-        auto cache = context.create_tensor(ov::element::f16, cache_shape);
+        const auto& cache_shape = cache_shapes[cache_input - 3];
+        ov::Tensor empty_cache(cache_type, cache_shape);
+        std::memset(empty_cache.data(), 0, empty_cache.get_byte_size());
+        auto cache = context.create_tensor(cache_type, cache_shape);
         cache.copy_from(empty_cache);
         request.set_input_tensor(cache_input, cache);
     }
@@ -146,11 +117,92 @@ TEST_F(PagedAttentionPrecisionTest, smoke_BF16InferenceWithFP16Cache) {
             weight_sum += weight;
             for (int32_t d = 0; d < head_size; ++d) {
                 weighted_values[d] += weight * value(past + t, d);
-                ASSERT_NEAR(static_cast<float>(actual[t * head_size + d]), weighted_values[d] / weight_sum, 0.01) << "token " << t << ", head dimension " << d;
+                ASSERT_NEAR(static_cast<float>(actual[t * head_size + d]), weighted_values[d] / weight_sum, tolerance)
+                    << "token " << t << ", head dimension " << d;
             }
         }
         past += tokens;
     }
+}
+
+TEST_F(PagedAttentionPrecisionTest, smoke_BF16InferenceWithFP16Cache) {
+    if (!supports_bf16(*core, targetDevice)) {
+        GTEST_SKIP() << "Device does not support BF16";
+    }
+
+    function = make_paged_attn_model(ov::element::bf16,
+                                     /*enable_xattn=*/false,
+                                     head_size,
+                                     /*head_num=*/1,
+                                     /*use_sink_input=*/false,
+                                     /*sliding_window=*/0,
+                                     /*use_alibi=*/false,
+                                     /*max_ctx_len=*/cache_blocks * block_size,
+                                     /*use_rotation=*/false,
+                                     block_size,
+                                     /*adaptive_rkv_eviction_size=*/0,
+                                     /*score_window_val=*/0);
+    const auto& params = function->get_parameters();
+    params[0]->set_partial_shape({-1, head_size});
+    const auto pa = function->get_results()[0]->get_input_node_shared_ptr(0);
+    function->remove_result(function->get_results()[1]);
+
+    // A reshape aliases the cache and bypasses ConvertPagedAttnInputs. Keep BF16 conversion off both nodes.
+    const ov::Shape cache_shape{cache_blocks, 1, block_size * head_size};
+    auto page_shape = ov::op::v0::Constant::create(ov::element::i64, {4}, {cache_blocks, 1, block_size, head_size});
+    for (size_t cache_input : {3, 4}) {
+        const auto& cache = params[cache_input];
+        cache->set_element_type(ov::element::f16);
+        cache->set_partial_shape(cache_shape);
+        cache->validate_and_infer_types();
+        ov::disable_conversion(cache, ov::element::bf16);
+        auto pages = std::make_shared<ov::op::v1::Reshape>(cache, page_shape, false);
+        ov::disable_conversion(pages, ov::element::bf16);
+        pa->input(cache_input).replace_source_output(pages);
+    }
+    function->validate_nodes_and_infer_types();
+
+    auto compiled =
+        core->compile_model(function, targetDevice, ov::hint::inference_precision(ov::element::bf16), ov::hint::kv_cache_precision(ov::element::f16));
+    check_bf16_steps(compiled, ov::element::f16, {cache_shape, cache_shape}, 0.01);
+}
+
+// The compressed cache stores BF16 scales, so MIXED must not read them as FP16.
+TEST_F(PagedAttentionPrecisionTest, smoke_BF16InferenceWithInt8Cache) {
+    if (!supports_bf16(*core, targetDevice)) {
+        GTEST_SKIP() << "Device does not support BF16";
+    }
+
+    function = make_paged_attn_model(ov::element::bf16,
+                                     /*enable_xattn=*/false,
+                                     head_size,
+                                     /*head_num=*/1,
+                                     /*use_sink_input=*/false,
+                                     /*sliding_window=*/0,
+                                     /*use_alibi=*/false,
+                                     /*max_ctx_len=*/cache_blocks * block_size,
+                                     /*use_rotation=*/false,
+                                     block_size,
+                                     /*adaptive_rkv_eviction_size=*/0,
+                                     /*score_window_val=*/0);
+    function->get_parameters()[0]->set_partial_shape({-1, head_size});
+    function->remove_result(function->get_results()[1]);
+    function->validate_nodes_and_infer_types();
+
+    auto compiled = core->compile_model(function,
+                                        targetDevice,
+                                        ov::hint::inference_precision(ov::element::bf16),
+                                        ov::hint::kv_cache_precision(ov::element::i8),
+                                        ov::internal::key_cache_quant_mode(ov::internal::CacheQuantMode::BY_CHANNEL));
+    std::array<ov::Shape, 2> cache_shapes;
+    for (size_t cache_input : {3, 4}) {
+        auto shape = compiled.input(cache_input).get_partial_shape();
+        ASSERT_TRUE(shape.rank().is_static()) << "PA cache input " << cache_input;
+        shape[0] = cache_blocks;
+        ASSERT_TRUE(shape.is_static()) << "PA cache input " << cache_input << ": " << shape;
+        cache_shapes[cache_input - 3] = shape.to_shape();
+    }
+    check_bf16_steps(compiled, ov::element::i8, cache_shapes, 0.03);
 }
 
 }  // namespace
