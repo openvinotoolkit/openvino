@@ -8,7 +8,7 @@
 #include <memory>
 #include <string>
 
-#include "dsl/include/npudsl_device_ops.h"
+#include "npudsl_runner_abi.h"
 #include "openvino/runtime/iplugin.hpp"
 #include "openvino/runtime/icore.hpp"
 

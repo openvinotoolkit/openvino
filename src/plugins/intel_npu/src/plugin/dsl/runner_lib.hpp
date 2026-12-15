@@ -7,7 +7,7 @@
 #include <filesystem>
 #include <memory>
 
-#include "dsl/include/npudsl_runner_api.h"
+#include "npudsl_runner_abi.h"
 
 namespace intel_npu::dsl {
 

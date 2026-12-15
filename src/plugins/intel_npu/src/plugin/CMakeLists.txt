@@ -25,6 +25,7 @@ ov_add_plugin(NAME ${NPU_PLUGIN_TARGET}
 
 if(ENABLE_INTEL_NPU_DSL)
     target_compile_definitions(${TARGET_NAME} PRIVATE ENABLE_INTEL_NPU_DSL)
+    target_include_directories(${TARGET_NAME} SYSTEM PRIVATE "${NPU_DSL_INCLUDE_DIR}")
 endif()
 
 set_target_properties(${TARGET_NAME} PROPERTIES INTERPROCEDURAL_OPTIMIZATION_RELEASE ${ENABLE_LTO})
