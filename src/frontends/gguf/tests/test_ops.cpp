@@ -4767,6 +4767,8 @@ TEST(GGUFOps, MulMatPrecF32SurvivesF16Compression) {
         matmul->input(1).replace_source_output(upstream);
         model->validate_nodes_and_infer_types();
         EXPECT_FALSE(ov::is_conversion_disabled(upstream, ov::element::f16)) << "before ConvertPrecision";
+        ov::pass::MarkSugraphsToKeepInMixedPrecision().run_on_model(model);
+        ov::pass::AlignMixedFP32FP16Types().run_on_model(model);
         ov::pass::ConvertPrecision({{ov::element::f32, ov::element::f16}}, {}, true, false, true).run_on_model(model);
         ASSERT_NO_THROW(model->validate_nodes_and_infer_types());
         std::shared_ptr<ov::Node> converted_upstream;
@@ -5415,6 +5417,8 @@ TEST(GGUFOps, Im2colMatMulFusionPreservesPrecisionDisable) {
     EXPECT_TRUE(ov::is_conversion_disabled(conv, ov::element::f16));
     EXPECT_TRUE(ov::is_conversion_disabled(conv, ov::element::bf16));
 
+    ov::pass::MarkSugraphsToKeepInMixedPrecision().run_on_model(model);
+    ov::pass::AlignMixedFP32FP16Types().run_on_model(model);
     ov::pass::ConvertPrecision({{ov::element::f32, ov::element::f16}}, {}, true, false, true).run_on_model(model);
     EXPECT_EQ(conv->get_output_element_type(0), ov::element::f32);
 }
