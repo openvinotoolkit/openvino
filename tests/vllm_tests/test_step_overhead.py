@@ -16,7 +16,7 @@ import torch
 
 from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
 
-from openvino.frontend.pytorch.torchdynamo.vllm import fused_head, host_cores, side_channel
+from openvino.frontend.pytorch.torchdynamo.vllm import fused_head, host_cores, plugin, side_channel
 
 from conftest import new_openvino_llm
 
@@ -232,6 +232,29 @@ def test_int8_lm_head_decompresses_in_the_model_dtype():
     dense = (stored.bfloat16() - zero_point.bfloat16()) * scale.bfloat16()
     assert torch.equal(lm_head.quant_method.apply(lm_head, inputs), torch.nn.functional.linear(inputs, dense))
     assert lm_head.quant_method.embedding == "dense lookup", "everything but the matmul stays the base method's"
+
+
+@pytest.mark.precommit
+def test_gdn_rows_dropped_after_worker_warmup(monkeypatch):
+    from vllm.v1.worker.cpu_worker import CPUWorker
+    monkeypatch.setattr(side_channel, "_gdn_state", side_channel._GdnOwnedState())
+    monkeypatch.setattr(CPUWorker, "compile_or_warm_up_model", lambda self: "warmed up")
+    monkeypatch.setattr(CPUWorker, "_ov_gdn_reset_patched", False, raising=False)
+    plugin._patch_gdn_warmup_reset()
+    side_channel._gdn_state.assign(list(range(160)), [True] * 160)  # the warmup's dummy requests
+    assert CPUWorker.compile_or_warm_up_model(None) == "warmed up"
+    assert not side_channel._gdn_state.rows, "served requests must not inherit the warmup's rows"
+
+
+@pytest.mark.precommit
+def test_fused_head_skips_a_model_without_compute_logits(monkeypatch):
+    monkeypatch.setenv("OV_FUSED_HEAD", "1")
+    torch._dynamo.reset()
+    model = torch.nn.Linear(8, 8)
+    model._ov_eager_forward = model.forward
+    plugin._compile_ov_forward(model, {"device": "CPU"})
+    assert getattr(model, "_ov_fused_step", None) is None
+    assert model.forward(torch.randn(4, 8)).shape == (4, 8)
 
 
 def _generate(monkeypatch, fused, params):

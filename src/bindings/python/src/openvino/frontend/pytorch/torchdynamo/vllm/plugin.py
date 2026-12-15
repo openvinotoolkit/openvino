@@ -279,7 +279,7 @@ def _compile_ov_forward(model: "torch.nn.Module", options: dict[str, Any]) -> No
     from openvino.frontend.pytorch.torchdynamo.vllm import fused_head
     if os.environ.get("OV_DYNAMO_FULL_GUARDS", "0") == "0":
         options = dict(options, guard_filter_fn=_drop_self_guards)
-    fused = fused_head.enabled() and _fused_head_supported(model)
+    fused = fused_head.enabled() and hasattr(model, "compute_logits") and _fused_head_supported(model)
     compiled = torch.compile(
         fused_head.fused_forward(model) if fused else model._ov_eager_forward,
         backend="openvino",
@@ -470,7 +470,6 @@ def _scope_mrv2_host_threads() -> None:
     try:
         import torch
         from vllm.v1.worker.gpu.model_runner import GPUModelRunner
-        from vllm.v1.worker.gpu.sample.sampler import Sampler
     except ImportError:
         return  # Model Runner V1
     if getattr(GPUModelRunner, "_ov_host_threads_scoped", False):
@@ -490,8 +489,11 @@ def _scope_mrv2_host_threads() -> None:
         return wrapper
 
     for owner, name in ((GPUModelRunner, "prepare_inputs"), (GPUModelRunner, "prepare_attn"),
-                        (GPUModelRunner, "postprocess_sampled"), (Sampler, "__call__")):
+                        (GPUModelRunner, "postprocess_sampled")):
         setattr(owner, name, scoped(getattr(owner, name)))
+    # Only the fused head's [n, K] sampling: vLLM's Sampler sorts the whole vocab and keeps vLLM's thread count.
+    from openvino.frontend.pytorch.torchdynamo.vllm import fused_head
+    fused_head._mrv2_sample = scoped(fused_head._mrv2_sample)
     GPUModelRunner._ov_host_threads_scoped = True
 
 
@@ -535,6 +537,26 @@ def _patch_gc_freeze() -> None:
     CPUModelRunner.warming_up_model = warming_up_model
     CPUModelRunner.execute_model = execute_model
     CPUModelRunner._ov_gc_freeze_patched = True
+
+
+def _patch_gdn_warmup_reset() -> None:
+    """Drop the OV-owned GDN rows after the worker's warmup: its dummy requests aren't served ones."""
+    try:
+        from vllm.v1.worker.cpu_worker import CPUWorker
+    except Exception:
+        return
+    if getattr(CPUWorker, "_ov_gdn_reset_patched", False):
+        return
+    _orig = CPUWorker.compile_or_warm_up_model
+
+    def compile_or_warm_up_model(self: Any, *args: Any, **kwargs: Any) -> Any:
+        out = _orig(self, *args, **kwargs)
+        from openvino.frontend.pytorch.torchdynamo.vllm import side_channel
+        side_channel._gdn_state.reset()
+        return out
+
+    CPUWorker.compile_or_warm_up_model = compile_or_warm_up_model
+    CPUWorker._ov_gdn_reset_patched = True
 
 
 def _patch_reload_weights() -> None:
@@ -801,6 +823,7 @@ def register() -> None:
     _patch_omp_wait_policy()
     _patch_cpu_model_runner()
     _patch_gc_freeze()
+    _patch_gdn_warmup_reset()
     _patch_reload_weights()
     _patch_worker_update_weights()
     _patch_lazy_kv_cache()
