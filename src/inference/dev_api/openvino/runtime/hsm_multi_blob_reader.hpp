@@ -30,7 +30,8 @@ public:
     /**
      * @brief Opens a multi-blob file whose first container starts at the current position of @p stream.
      * @param stream Must be seekable and stay valid for the lifetime of the reader.
-     * @return std::nullopt if @p stream is not usable, or a shared-context container is corrupt.
+     * @return std::nullopt if @p stream is not usable or fails while scanning, or a shared-context container is
+     * corrupt.
      */
     static std::optional<MultiBlobReader> open(std::istream& stream);
 

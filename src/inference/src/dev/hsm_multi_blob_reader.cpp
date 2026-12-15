@@ -61,7 +61,8 @@ std::optional<MultiBlobReader> MultiBlobReader::open(std::istream& stream) {
             stream.seekg(start + static_cast<std::streamoff>(offset));
             return Reader::open(stream);
         });
-    return contexts ? std::optional(MultiBlobReader{std::move(*contexts)}) : std::nullopt;
+    // A failed stream here is an I/O error, not the end of the data: the bytes were known to exist.
+    return contexts && stream ? std::optional(MultiBlobReader{std::move(*contexts)}) : std::nullopt;
 }
 
 std::optional<MultiBlobReader> MultiBlobReader::open(const std::byte* data, size_t size) {

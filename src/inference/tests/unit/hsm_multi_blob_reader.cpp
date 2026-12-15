@@ -243,6 +243,12 @@ TEST(HsmMultiBlobReaderTest, rejects_a_truncated_shared_context_blob) {
     EXPECT_EQ(read(file), std::nullopt);
 }
 
+TEST(HsmMultiBlobReaderTest, stops_at_a_truncated_model_blob) {
+    auto file = make_file({make_context_blob({context("ctx")}), make_model_blob()});
+    file.pop_back();
+    EXPECT_EQ(read(file), Texts({"ctx"}));
+}
+
 // --- stream specifics ---
 
 TEST(HsmMultiBlobReaderTest, open_stream_starts_at_the_current_position) {
@@ -253,6 +259,28 @@ TEST(HsmMultiBlobReaderTest, open_stream_starts_at_the_current_position) {
     stream.seekg(alignment);
 
     EXPECT_EQ(read(MultiBlobReader::open(stream)), Texts({"ctx"}));
+}
+
+TEST(HsmMultiBlobReaderTest, open_stream_rejects_a_read_error_while_scanning) {
+    // Reports its full size, but reads past `limit` fail, like an I/O error.
+    class FailingReadBuf final : public std::stringbuf {
+    public:
+        FailingReadBuf(const std::string& bytes, size_t limit) : std::stringbuf(bytes, std::ios::in), m_limit{limit} {}
+
+    protected:
+        std::streamsize xsgetn(char* s, std::streamsize n) override {
+            const auto position = static_cast<size_t>(pubseekoff(0, std::ios::cur, std::ios::in));
+            return position < m_limit ? std::stringbuf::xsgetn(s, n) : 0;
+        }
+
+    private:
+        size_t m_limit;
+    };
+    const auto file = make_file({make_model_blob(), make_context_blob({context("ctx")})});
+    FailingReadBuf buf(std::string(file.begin(), file.end()), alignment);
+    std::istream stream(&buf);
+
+    EXPECT_FALSE(MultiBlobReader::open(stream).has_value());
 }
 
 }  // namespace ov::test
