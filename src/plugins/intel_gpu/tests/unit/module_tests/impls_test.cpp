@@ -281,8 +281,9 @@ TEST(impls_test, existing_onednn_managers_are_intel_only) {
         for (const auto& manager : onednn_managers)
             EXPECT_STREQ(manager->get_type_info().name, registration.name);
         EXPECT_EQ(onednn_managers[0]->get_shape_type(), shape_types::static_shape);
-        if (registration.has_dynamic)
+        if (registration.has_dynamic) {
             EXPECT_EQ(onednn_managers[1]->get_shape_type(), shape_types::dynamic_shape);
+        }
 #else
         EXPECT_TRUE(onednn_managers.empty());
 #endif
