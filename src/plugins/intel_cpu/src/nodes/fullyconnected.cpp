@@ -56,8 +56,12 @@
 #    include "utils/precision_support.h"
 #endif
 #if defined(OV_CPU_WITH_KLEIDIAI)
+#    include "nodes/executors/kleidiai/kleidiai_mm.hpp"
 #    include "openvino/core/shape.hpp"
 #    include "utils/arm_isa_support.h"
+#endif
+#if defined(OV_CPU_WITH_ACL)
+#    include "nodes/executors/common/common_utils.hpp"
 #endif
 
 using namespace dnnl;
@@ -504,12 +508,33 @@ void FullyConnected::executeDynamicImpl(const dnnl::stream& strm) {
 }
 
 bool FullyConnected::canFuse(const NodePtr& node) const {
+#if defined(OV_CPU_WITH_KLEIDIAI)
+    // Compressed weights are executed only by the KleidiAI executor, which supports a single fused activation
+    // that keeps the output type. Fusing anything else would leave no executor that can run the node.
+    if (getAlgorithm() == Algorithm::FullyConnectedCompressed &&
+        (!fusedWith.empty() || node->getType() != Type::Eltwise ||
+         !MatMulKleidiAIExecutor::isSupportedActivation(node->getAlgorithm()) ||
+         node->getOriginalOutputPrecisionAtPort(0) != getOriginalOutputPrecisionAtPort(0))) {
+        return false;
+    }
+#endif
     if (node->getType() == Type::FakeQuantize) {
         auto* fq = dynamic_cast<FakeQuantize*>(node.get());
         if (!fq) {
             DEBUG_LOG("Invalid dynamic_cast FakeQuantize pointer");
             return false;
         }
+#if defined(OV_CPU_WITH_ACL)
+        // ACL int8 FullyConnected (u8/i8 activations) takes a FakeQuantize with per-tensor input scale/shift and
+        // applies it only through the destination scale and zero point, so such a FakeQuantize is fused only if its
+        // output scale/shift folds into them (see ACLLowpFullyConnectedExecutor). Other FakeQuantize post-ops
+        // (floating-point FullyConnected, per-channel input ranges) are applied by oneDNN.
+        if (any_of(getOriginalInputPrecisionAtPort(DATA), ov::element::u8, ov::element::i8) &&
+            fq->getInputScale().size() == 1 && fq->getInputShift().size() <= 1 &&
+            !canFoldFakeQuantizeOutputShift(fq->getOutputScale(), fq->getOutputShift())) {
+            return false;
+        }
+#endif
         if (fq->getBroadcastingPolicy() != FakeQuantize::BroadcastingPolicy::PerTensor) {
             const auto& dstShape = getOutputShapeAtPort(0);
             auto dataRanks = dstShape.getRank();

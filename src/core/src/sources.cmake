@@ -174,6 +174,7 @@ set(LIBRARY_SRC
     ${CMAKE_CURRENT_LIST_DIR}/op/moe.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/multiclass_nms.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/multinomial.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/op/multi_head_latent_attention.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/multiply.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/mvn.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/negative.cpp
@@ -190,7 +191,6 @@ set(LIBRARY_SRC
     ${CMAKE_CURRENT_LIST_DIR}/op/pa_kv_reorder.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/pad.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/paged_attention.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/op/paged_sparse_attention.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/paged_causal_conv1d.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/paged_gated_delta_net.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/paged_qsa_indexer.cpp
