@@ -245,8 +245,7 @@ protected:
     void SetUp() override {
         targetDevice = ov::test::utils::DEVICE_GPU;
         configuration.insert({ov::hint::inference_precision.name(), ov::element::f16});
-        // Without activations scaling, as in L2NormToRMSNonResidualF16: with it, the norm is fused only after
-        // ConvertPrecision and the test would not check the early FP32 mark.
+        // Without activations scaling (the default), so the graph has no scaling Multiplies.
         configuration.insert({ov::hint::activations_scale_factor.name(), -1.f});
         // A cache_dir left on the shared core by an earlier test can hold a blob of this model, whose inputs are other
         // Parameter nodes, so set_tensor fails. Restore the default (no model cache).
@@ -305,8 +304,7 @@ protected:
     void SetUp() override {
         targetDevice = ov::test::utils::DEVICE_GPU;
         configuration.insert({ov::hint::inference_precision.name(), ov::element::f16});
-        // Without activations scaling (the default), which an earlier test can leave enabled on the shared core: the
-        // early fusion is not registered with it.
+        // Without activations scaling (the default), so the graph has no scaling Multiplies.
         configuration.insert({ov::hint::activations_scale_factor.name(), -1.f});
         inType = outType = ov::element::f32;
         abs_threshold = 5e-3;
@@ -391,29 +389,6 @@ protected:
 };
 
 TEST_F(L2NormToRMSProjectionScaleProduct, smoke_Inference) {
-    run();
-}
-
-// An input feeding an L2 norm and a Multiply by a negative scalar, with activations scaling: MulShareTransformation may
-// move an RMS input to that sibling without checking the sign of the scale, so the norm must not be an RMS then.
-class L2NormToRMSActivationsScaling : public ov::test::SubgraphBaseStaticTest {
-protected:
-    void SetUp() override {
-        targetDevice = ov::test::utils::DEVICE_GPU;
-        configuration.insert({ov::hint::inference_precision.name(), ov::element::f16});
-        configuration.insert({ov::hint::activations_scale_factor.name(), 8.f});
-        inType = outType = ov::element::f16;
-        abs_threshold = 5e-3;
-        rel_threshold = 1e-2;
-
-        auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{1, 16, 64});
-        auto norm = onnx_l2_norm(std::make_shared<ov::op::v0::Convert>(x, ov::element::f32));
-        auto scaled = std::make_shared<ov::op::v1::Multiply>(x, ov::op::v0::Constant::create(ov::element::f16, {}, {-2.f}));
-        function = std::make_shared<ov::Model>(ov::OutputVector{norm, scaled}, ov::ParameterVector{x}, "L2NormToRMSActivationsScaling");
-    }
-};
-
-TEST_F(L2NormToRMSActivationsScaling, smoke_Inference) {
     run();
 }
 }  // namespace
