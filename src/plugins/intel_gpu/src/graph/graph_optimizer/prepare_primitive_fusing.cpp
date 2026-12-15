@@ -63,6 +63,36 @@
 
 using namespace cldnn;
 
+#ifdef ENABLE_ONEDNN_FOR_GPU
+namespace {
+// The oneDNN FullyConnected kernel is the only implementation that executes the non-transposed (KN)
+// weight layout, and for uncompressed f16/bf16 weights it only produces {f16, f32, i8} output
+// (fully_connected_onednn.hpp f16f16_case / bf16bf16_case). The OCL FC implementations do accept u8
+// output, but they reject non-transposed weights (fully_connected_impls.cpp requires weights_transposed).
+// Hence an uncompressed f16/bf16 FC with weights_transposed == false and a final u8 output has no
+// executable implementation. Declining the quantize fusion keeps the FC on its float output type and
+// leaves the u8 conversion to the separate quantize primitive, which is executable on every backend and
+// leaves the KN layout selection untouched.
+//
+// The predicate is deliberately narrow: only the impossible intersection is rejected. f32 and i8/u8
+// inputs keep u8-output fusion (oneDNN f32f32_case has no output restriction and u8s8_case accepts u8),
+// transposed (NK) f16 FCs keep it on the OCL path, and compressed/WOQ FCs run their own kernels with
+// their own post-op admission.
+bool fc_output_dtype_is_executable(const program_node& fc, const data_types out_dt) {
+    if (!fc.is_type<fully_connected>() || out_dt != data_types::u8) {
+        return true;
+    }
+    const auto& prim = fc.as<fully_connected>().get_primitive();
+    if (prim->compressed_weights || prim->weights_transposed) {
+        return true;
+    }
+    const auto in_dt = fc.get_input_layout(0).data_type;
+    const bool uncompressed_half = in_dt == data_types::f16 || in_dt == data_types::bf16;
+    return !uncompressed_half;
+}
+}  // namespace
+#endif  // ENABLE_ONEDNN_FOR_GPU
+
 void prepare_primitive_fusing::run(program& p) {
     GPU_DEBUG_IF(p.get_config().get_disable_post_ops_fusions() != 0) {
         size_t value = GPU_DEBUG_VALUE_OR(p.get_config().get_disable_post_ops_fusions(), 0);
@@ -1144,6 +1174,16 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
             should_fuse |= input_data.is_type<fully_connected>() && quantize_node.get_scale_shift_opt() &&
                            !input_data.as<fully_connected>().get_primitive()->decompression_zero_point_after_scale;
 
+#ifdef ENABLE_ONEDNN_FOR_GPU
+            // A non-transposed (KN) f16/bf16 FullyConnected has no implementation that both executes the
+            // layout and produces u8 output: oneDNN covers KN but not u8 out, OCL covers u8 out but not KN.
+            // Do not fuse u8-typed quantize into the FC; keep it a separate primitive (float FC output).
+            if (input_data.is_type<fully_connected>() && should_fuse &&
+                !fc_output_dtype_is_executable(input_data, out_dt)) {
+                return;
+            }
+#endif
+
             should_fuse |= input_data.is_type<lrn>() && quantize_node.get_scale_shift_opt();
 
             should_fuse |= input_data.is_type<gemm>() && gemm_supports_fusings(input_data.as<gemm>()) &&
@@ -1558,6 +1598,15 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
             if (!merge_allowed) {
                 return;
             }
+
+#ifdef ENABLE_ONEDNN_FOR_GPU
+            // An eltwise fusion installs its own output dtype on the producer (program::fuse_nodes ->
+            // set_output_layouts). Reject the same impossible KN + u8 combination the quantize path
+            // rejects, so a non-transposed f16/bf16 FC cannot acquire a u8 output it cannot execute.
+            if (!fc_output_dtype_is_executable(*fused_node, node.get_output_layout().data_type)) {
+                return;
+            }
+#endif
 
             if (p.get_processing_order().get_processing_number(fused_node) < p.get_processing_order().get_processing_number(peer_node)) {
                 recalc_processing_order = true;

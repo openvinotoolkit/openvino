@@ -235,6 +235,18 @@ JitConstants ResampleKernelBase::GetJitConstants(const resample_params& params, 
         MakeJitConstant("CUBE_COEFF", params.cube_coeff),
     });
 
+    if (params.resampleType == ResampleType::CUBIC) {
+        // Defined for every axis as 0 or 1, so test them with #if, not #ifdef. Unlike the AXES_USED array, they are
+        // compile-time constants in the kernel (resample_ref's cubic tap loops)
+        jit.AddConstants({
+            MakeJitConstant("AXES_USED_B", axesUsed[0]),
+            MakeJitConstant("AXES_USED_F", axesUsed[1]),
+            MakeJitConstant("AXES_USED_Z", axesUsed[2]),
+            MakeJitConstant("AXES_USED_Y", axesUsed[3]),
+            MakeJitConstant("AXES_USED_X", axesUsed[4]),
+        });
+    }
+
     if (params.resampleType == ResampleType::CAFFE_BILINEAR_INTERP) {
         if (axesUsed[0] == 1) {
             jit.AddConstant(MakeJitConstant("AXES_USED_B", 1));
