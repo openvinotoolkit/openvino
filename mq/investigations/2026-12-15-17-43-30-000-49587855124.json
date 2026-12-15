@@ -1,0 +1,42 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-15-17-43-30-000-49587855124",
+  "timestamp": "2026-12-15T17:43:30Z",
+  "run_id": "49587855124",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49587855124",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "40433",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40433",
+  "author": "Achyut0617",
+  "category": "Code Issue",
+  "title": "GGUFOps precision tests fail under f16 ConvertPrecision after implicit Mark+Align removal",
+  "signature": "gguf ops mulmatprecf32survivesf16compression im2colmatmulfusionpreservesprecisiondisable failed|Code Issue",
+  "signature_hash": "7cf4fe2abe6df4ea",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "C++ unit tests / C++ unit tests",
+      "conclusion": "failure",
+      "symptom": "GGUF frontend tests: GGUFOps.MulMatPrecF32SurvivesF16Compression (f16 instead of f32) and GGUFOps.Im2colMatMulFusionPreservesPrecisionDisable (constant_folding.cpp:71 check)"
+    },
+    {
+      "name": "CPU functional tests / CPU functional tests",
+      "conclusion": "failure",
+      "symptom": "3 smoke_SparsePA_CPU_InvalidInputs cases fail with 'the invalid input was accepted' (sparse_pa.cpp:785); known pre-existing signature 775671ee3ec5e7e4"
+    }
+  ],
+  "key_errors": [
+    "src/frontends/gguf/tests/test_ops.cpp:4783: Failure\nExpected equality of these values:\n  matmul->get_output_element_type(0)\n    Which is: f16\n  expected\n    Which is: f32\nprec_f32=1",
+    "unknown file: Failure\nC++ exception with description \"Check 'convert->constant_fold(replacements, convert->input_values())' failed at src/core/src/pass/constant_folding.cpp:71\" thrown in the test body.",
+    "src/plugins/intel_cpu/tests/functional/custom/single_layer_tests/classes/sparse_pa.cpp:785: Failure\nFailed\nthe invalid input was accepted"
+  ],
+  "root_cause": "Not caused by PR #40433, which only edits a docstring in src/bindings/python/src/openvino/opset5/ops.py. Failure 1: the same GGUFOps precision failures seen on runs for PRs #41000 and #41041. The merge group stacks on queued PR #41000 (Run Mark+Align explicitly before ConvertPrecision), which removes the implicit MarkSugraphsToKeepInMixedPrecision + AlignMixedFP32FP16Types from ConvertPrecision but does not update GGUFOps.MulMatPrecF32SurvivesF16Compression and GGUFOps.Im2colMatMulFusionPreservesPrecisionDisable in src/frontends/gguf/tests/test_ops.cpp (introduced by #40955), so the MatMul stays f16. Failure 2: smoke_SparsePA_CPU_InvalidInputs (BlockIdOutOfRange, NegativeBlockId, SubsequenceBeginsShort) is the pre-existing CPU plugin validation regression (signature 775671ee3ec5e7e4) recorded on many unrelated PRs since 2026-12-03; it was not caused by this PR.",
+  "reproduction_steps": "Build ov_gguf_frontend_tests on a tree containing #41000 and run --gtest_filter=GGUFOps.MulMatPrecF32SurvivesF16Compression:GGUFOps.Im2colMatMulFusionPreservesPrecisionDisable. For SparsePA: ov_cpu_func_tests --gtest_filter=smoke_SparsePA_CPU_InvalidInputs/*.",
+  "recommended_actions": [
+    "PR #41000 owner: run Mark+Align before ConvertPrecision in the two GGUFOps tests in src/frontends/gguf/tests/test_ops.cpp (as already done for DivKeepsOnlyItselfInF32), or dequeue #41000 until fixed.",
+    "CPU plugin owners: fix or update SparsePA invalid-input validation (src/plugins/intel_cpu/src/nodes/sparse_pa.cpp; test at sparse_pa.cpp:785) - recurring on master since 2026-12-03.",
+    "No change to PR #40433 is needed; re-queue it after the above are resolved."
+  ],
+  "prevention_strategies": "When a shared transformation drops an implicit step, update all callers including frontend tests in the same PR. Do not let known-failing CPU functional tests sit un-triaged on master.",
+  "historical_context": "Signature 7cf4fe2abe6df4ea now at 5 occurrences (all today, 15:46-17:43 UTC) across PRs #41000, #41041 and #40433. Signature 775671ee3ec5e7e4 (SparsePA InvalidInputs) now at 9 occurrences since 2026-12-03."
+}
