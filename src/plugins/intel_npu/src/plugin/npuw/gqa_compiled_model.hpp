@@ -39,17 +39,25 @@ public:
     static void copy_kv_cache_prefix(const ov::SoPtr<ov::ITensor>& src, const ov::SoPtr<ov::ITensor>& dst, size_t axis);
 
 private:
+    static void zero_kv_cache_range(const ov::SoPtr<ov::ITensor>& dst, size_t axis, size_t start_idx, size_t end_idx);
     void ensure_inner_request_locked() const;
     const ov::Output<const ov::Node>& map_port_locked(const ov::Output<const ov::Node>& port) const;
 
     std::shared_ptr<const GQACompiledModel> m_compiled_model;
     mutable std::mutex m_mutex;
     mutable std::shared_ptr<ov::IAsyncInferRequest> m_inner_request;
+    mutable std::unordered_map<const ov::Node*, size_t> m_outer_input_indices;
+    mutable std::unordered_map<const ov::Node*, size_t> m_outer_output_indices;
+    mutable std::unordered_map<std::string, size_t> m_outer_input_indices_by_name;
+    mutable std::unordered_map<std::string, size_t> m_outer_output_indices_by_name;
     // Outer-facing tensor for dynamic KV-cache/attention-bias ports, keyed by port name.
     mutable std::unordered_map<std::string, ov::SoPtr<ov::ITensor>> m_dynamic_kv_cache_tensors;
     // Static-capacity fallback buffers, allocated only when inference needs padding.
     // Released when a full-capacity caller tensor replaces the fallback.
     mutable std::unordered_map<std::string, ov::SoPtr<ov::ITensor>> m_dynamic_kv_cache_private_buffers;
+    // Valid sequence length copied into each private buffer on the previous infer() call;
+    // used to zero only the stale [src_len, dirty_len) tail when src_len shrinks.
+    mutable std::unordered_map<std::string, size_t> m_dynamic_kv_cache_private_dirty_lens;
     // Outer-facing tensors for dynamic present_key/present_value outputs; allocated
     // lazily and refreshed from the inner static buffer after every infer().
     mutable std::unordered_map<std::string, ov::SoPtr<ov::ITensor>> m_dynamic_kv_cache_output_tensors;
@@ -67,12 +75,15 @@ private:
     mutable std::unordered_set<std::string> m_dynamic_kv_cache_output_caller_sized;
 
     ov::SoPtr<ov::ITensor> get_present_tensor_locked(const std::string& name) const;
-    // Reads the live TOTAL_SEQUENCE_LENGTH Parameter value; see gqa_compiled_model.cpp.
-    std::optional<size_t> read_total_sequence_length_locked() const;
+    // Reads the live value of a specific TOTAL_SEQUENCE_LENGTH Parameter; see gqa_compiled_model.cpp.
+    std::optional<size_t> read_total_sequence_length_locked(const std::string& param_name) const;
     void refresh_present_tensors_locked() const;
     // Copies each dynamic-axis input into the inner request's static buffer right before
     // infer(). No-op for ports already aliased.
     void sync_dynamic_kv_cache_tensors_locked() const;
+    // Rejects runtime total_sequence_length values that exceed the compiled static KV
+    // capacity of non-rolling caches.
+    void validate_total_sequence_length_capacity_locked() const;
     // Diagnostic-only: traces sequence-length-style inputs before infer().
     void trace_sequence_length_inputs_locked() const;
     // Diagnostic-only: traces attention bias/mask stats before infer().
@@ -95,7 +106,7 @@ public:
 
     static constexpr ov::npuw::orc::TypeId kOrcType =
         static_cast<ov::npuw::orc::TypeId>(ov::npuw::orc::schema_npuw::GQAModel::ID);
-    static constexpr ov::npuw::orc::Version kOrcVersion = 0u;
+    static constexpr ov::npuw::orc::Version kOrcVersion = 1u;
 
     static std::shared_ptr<ov::npuw::ICompiledModel> make_compiled_model(
         const std::shared_ptr<ov::Model>& model,
@@ -122,6 +133,30 @@ public:
     // rewriting, which breaks for dot-style naming). Exposed for testing.
     static std::unordered_map<std::string, std::string> find_present_to_past_param_names(
         const std::shared_ptr<const ov::Model>& model);
+
+    // Maps each present_key/present_value Result's name to its owning GQA op's
+    // TOTAL_SEQUENCE_LENGTH Parameter's name. Exposed for testing.
+    static std::unordered_map<std::string, std::string> find_present_to_total_seq_len_param_names(
+        const std::shared_ptr<const ov::Model>& model);
+
+    // Collects present_key/present_value Result names owned by rolling
+    // (sliding_window_cache=true) GQA ops. Exposed for testing.
+    static std::unordered_set<std::string> find_rolling_kv_cache_output_names(
+        const std::shared_ptr<const ov::Model>& model);
+
+    // Exposed for testing ORC export/import round-trip of per-present/per-layer metadata.
+    const std::unordered_map<std::string, std::string>& present_to_total_seq_len_param_names() const {
+        return m_present_to_total_seq_len_param_names;
+    }
+    const std::unordered_set<std::string>& rolling_kv_cache_output_names() const {
+        return m_rolling_kv_cache_outputs;
+    }
+    const std::unordered_set<std::string>& rolling_kv_cache_input_names() const {
+        return m_rolling_kv_cache_inputs;
+    }
+    const std::unordered_map<std::string, uint64_t>& total_seq_len_max_capacities() const {
+        return m_total_seq_len_max_capacities;
+    }
 
     // Writes/reads outer-facing port metadata for export_model()/import_model(), keyed by
     // friendly name (GQAInferRequest's dynamic-axis lookups key off it too).
@@ -160,6 +195,12 @@ private:
         uint32_t effective_sliding_window_length = 0;
         // NPUW_LLM_SWA_HEADROOM as configured, 0 if unset. Also stripped from the inner properties.
         uint32_t effective_sliding_window_headroom = 0;
+        // Rolling (sliding_window_cache=true) past KV Parameter names & present Result names.
+        std::unordered_set<std::string> rolling_kv_cache_inputs;
+        std::unordered_set<std::string> rolling_kv_cache_outputs;
+        // Resolved scalar TOTAL_SEQUENCE_LENGTH Parameter name -> minimum compiled static
+        // KV capacity across non-rolling GQA ops consuming it.
+        std::unordered_map<std::string, uint64_t> total_seq_len_max_capacities;
     };
 
     static PreparedState prepare(const std::shared_ptr<ov::Model>& model, const ov::AnyMap& properties);
@@ -181,8 +222,14 @@ private:
                      uint32_t effective_sliding_window_length,
                      uint32_t effective_sliding_window_headroom,
                      std::optional<std::string> total_seq_len_param_name,
-                     std::unordered_map<std::string, std::string> present_to_past_param_names);
+                     std::unordered_map<std::string, std::string> present_to_past_param_names,
+                     std::unordered_map<std::string, std::string> present_to_total_seq_len_param_names,
+                     std::unordered_set<std::string> rolling_kv_cache_outputs,
+                     std::unordered_set<std::string> rolling_kv_cache_inputs,
+                     std::unordered_map<std::string, uint64_t> total_seq_len_max_capacities,
+                     bool imported_v0_meta);
 
+    bool needs_v1_meta() const;
     std::shared_ptr<ov::ISyncInferRequest> create_sync_infer_request() const override;
 
     friend class GQAInferRequest;
@@ -195,9 +242,9 @@ private:
     // present_key/present_value outer output name -> axis. Not serialized: cheaply
     // re-derivable from the outer output ports on both compile and import paths.
     std::unordered_map<std::string, size_t> m_dynamic_kv_cache_output_axes;
-    // TOTAL_SEQUENCE_LENGTH Parameter name, if resolved. Used to compute an accurate
-    // present_key/present_value length instead of mirroring past_key/past_value's own
-    // (stale) length. Derived from the real model on first compile and serialized across
+    // Legacy fallback TOTAL_SEQUENCE_LENGTH Parameter name (from the first valid GQA op).
+    // Used when m_present_to_total_seq_len_param_names has no entry (e.g. v0 blobs).
+    // Derived from the real model on first compile and serialized across
     // export_model()/import_model() -- NOT re-derivable from m_outer_model on import,
     // since the import path's outer_model is a dummy carcass with no real GQA ops.
     std::optional<std::string> m_total_seq_len_param_name;
@@ -205,6 +252,23 @@ private:
     // name (see find_present_to_past_param_names()). Same as above: derived once from the
     // real model, serialized, and passed through on import rather than re-derived.
     std::unordered_map<std::string, std::string> m_present_to_past_param_names;
+    // present_key/present_value outer Result name -> its owning GQA op's
+    // TOTAL_SEQUENCE_LENGTH Parameter name. Serialized in ORC v1+ when needed.
+    std::unordered_map<std::string, std::string> m_present_to_total_seq_len_param_names;
+    // present_key/present_value outer Result names owned by rolling
+    // (sliding_window_cache=true) GQA ops whose logical total_sequence_length can
+    // legitimately exceed physical ring capacity. Serialized in ORC v1+ when needed.
+    std::unordered_set<std::string> m_rolling_kv_cache_outputs;
+    // past_key/past_value Parameter names owned by rolling (sliding_window_cache=true)
+    // GQA ops whose runtime ring length must exactly match compiled capacity.
+    std::unordered_set<std::string> m_rolling_kv_cache_inputs;
+    // Resolved scalar TOTAL_SEQUENCE_LENGTH Parameter name -> minimum compiled static KV
+    // capacity across non-rolling GQA ops consuming it. Discovered directly from GQA ops
+    // (independently of output publication) and serialized in ORC v1+ when needed.
+    std::unordered_map<std::string, uint64_t> m_total_seq_len_max_capacities;
+    // True when reconstructed from a legacy ORC v0 blob (which lacked v1 rolling-cache
+    // and per-layer capacity metadata); preserves old-v0 behavior without guessing.
+    bool m_imported_v0_meta = false;
     // Effective static KV-cache capacity; returned from get_property(NPUW_LLM_MAX_CONTEXT_LEN)
     // since the inner CompiledModel no longer carries this property. Serialized across
     // export_model()/import_model().
