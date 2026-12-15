@@ -56,13 +56,21 @@ public:
     uint64_t getAllocMemSize() const override;
 
     /**
-     * @brief The biggest allocation the driver accepts on this context.
+     * @brief The total DDR memory budget for this context, as reported by the driver. For drivers whose
+     * graph_extension does not report a real aggregate value, this falls back to a hardcoded 2GB figure that is
+     * actually a single-allocation limit, not an aggregate budget; check isTotalMemSizeAggregateBudget() before
+     * using this value to gate an aggregate allocation.
      */
     uint64_t getTotalMemSize() const override;
 
     void setOptions(const uint32_t options) override;
     void clearOptions(const uint32_t options) override;
-
+    /**
+     * @brief Whether getTotalMemSize() reflects a real aggregate memory budget for this context (reported by
+     * drivers with graph_extension >= 1.9, or == 1.8 on Windows), as opposed to the hardcoded legacy fallback used
+     * for older drivers, which is only meaningful as a single-allocation limit.
+     */
+    bool isTotalMemSizeAggregateBudget() const;
     /**
      * @brief Clears the memory pool and destroys the level zero context. Does nothing if it is already destroyed.
      */

@@ -66,6 +66,20 @@ uint64_t ZeroContext::getTotalMemSize() const {
     return LEGACY_MAX_MEM_ALLOC_SIZE_BYTES;
 }
 
+bool ZeroContext::isTotalMemSizeAggregateBudget() const {
+    const uint32_t graph_ext_version = _driver->getExtensionVersion(ZE_GRAPH_EXT_NAME);
+    if (graph_ext_version >= ZE_MAKE_VERSION(1, 9)) {
+        return true;
+    }
+#if defined(_WIN32) || defined(__CYGWIN__)
+    if (graph_ext_version == ZE_MAKE_VERSION(1, 8)) {
+        return true;
+    }
+#endif
+    // Older drivers: getTotalMemSize() returns a hardcoded single-allocation limit, not a real aggregate budget.
+    return false;
+}
+
 void ZeroContext::setProperties() {
     ze_context_properties_npu_ext_t context_properties_npu_ext = {ZE_STRUCTURE_TYPE_CONTEXT_PROPERTIES_NPU_EXT,
                                                                   nullptr,

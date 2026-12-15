@@ -29,19 +29,25 @@ ZeroMem::ZeroMem(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
 
     const uint64_t totalMemSize = _init_structs->getTotalMemSize();
     const uint64_t allocMemSize = _init_structs->getAllocMemSize();
-    const uint64_t remainingMemSize = totalMemSize > allocMemSize ? totalMemSize - allocMemSize : 0;
     _logger.debug("ZeroMem::ZeroMem - requested size: %zu bytes, totalMemSize: %llu bytes, allocMemSize: %llu bytes",
                   _size,
                   totalMemSize,
                   allocMemSize);
-    OPENVINO_ASSERT(_size <= remainingMemSize,
-                    "Cannot allocate ",
-                    _size,
-                    " bytes: only ",
-                    remainingMemSize,
-                    " bytes remain available out of a total of ",
-                    totalMemSize,
-                    " bytes in the level zero context");
+    // Some drivers only report a hardcoded single-allocation limit here, not a real aggregate context budget; in
+    // that case subtracting allocMemSize would incorrectly reject valid requests (e.g. a request that fits within
+    // the limit on its own, submitted after other allocations already consumed part of it), so leave it to
+    // zeMemAllocHost to determine actual availability.
+    if (_init_structs->isTotalMemSizeAggregateBudget()) {
+        const uint64_t remainingMemSize = totalMemSize > allocMemSize ? totalMemSize - allocMemSize : 0;
+        OPENVINO_ASSERT(_size <= remainingMemSize,
+                        "Cannot allocate ",
+                        _size,
+                        " bytes: only ",
+                        remainingMemSize,
+                        " bytes remain available out of a total of ",
+                        totalMemSize,
+                        " bytes in the level zero context");
+    }
 
     uint32_t zero_memory_flag = 0;
     if (is_input) {
