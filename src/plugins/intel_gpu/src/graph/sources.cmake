@@ -322,6 +322,7 @@ set(GPU_GRAPH_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/registry/gated_delta_net_impls.cpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/gated_residual_impls.cpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/gather_impls.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/registry/gather_gguf_impls.cpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/gather_matmul_impls.cpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/gather_nd_impls.cpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/gemm_impls.cpp
