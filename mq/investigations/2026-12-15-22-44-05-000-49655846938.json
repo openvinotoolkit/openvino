@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-15-22-44-05-000-49655846938",
+  "timestamp": "2026-12-15T22:44:05Z",
+  "run_id": "49655846938",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49655846938",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "40495",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40495",
+  "author": "clemlesne",
+  "category": "Code Issue",
+  "title": "Build fails: undeclared OV_CAPTURE_CPY_AND_THIS lambda capture (macro not defined on master)",
+  "signature": "'OV_CAPTURE_CPY_AND_THIS' was not declared in this scope|Code Issue",
+  "signature_hash": "dd17ac9a421ab56a",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build / Build",
+      "conclusion": "failure",
+      "symptom": "MSVC C3481 'OV_CAPTURE_CPY_AND_THIS': lambda capture variable not found in intel_gpu fuse_moe_scatter_reduce.cpp; ninja stopped at Cmake build - OpenVINO"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Aggregate status check failed because Build / Build failed"
+    }
+  ],
+  "key_errors": [
+    "C:\\actions-runner\\_work\\openvino\\openvino\\openvino\\src\\plugins\\intel_gpu\\src\\plugin\\transformations\\fuse_moe_scatter_reduce.cpp(40): error C3481: 'OV_CAPTURE_CPY_AND_THIS': lambda capture variable not found",
+    "C:\\actions-runner\\_work\\openvino\\openvino\\openvino\\src\\plugins\\intel_gpu\\src\\plugin\\transformations\\fuse_moe_scatter_reduce.cpp(42): error C3493: 'this' cannot be implicitly captured because no default capture mode has been specified",
+    "C:\\actions-runner\\_work\\openvino\\openvino\\openvino\\src\\plugins\\intel_gpu\\src\\plugin\\transformations\\fuse_moe_scatter_reduce.cpp(46): error C3493: 'data_m' cannot be implicitly captured because no default capture mode has been specified",
+    "C:\\actions-runner\\_work\\openvino\\openvino\\openvino\\src\\plugins\\intel_gpu\\src\\plugin\\transformations\\fuse_moe_scatter_reduce.cpp(48): error C2326: function cannot access 'split_m'",
+    "ninja: build stopped: subcommand failed."
+  ],
+  "root_cause": "src/plugins/intel_gpu/src/plugin/transformations/fuse_moe_scatter_reduce.cpp (not in PR #40495's diff, which touches only src/plugins/intel_cpu and src/inference) uses the capture list [OV_CAPTURE_CPY_AND_THIS] in a MatcherPass lambda at line 40. The file itself is absent from master (GitHub read of master and the local checkout at HEAD 30827665 both miss it), and a GitHub code search of the default branch returns 0 hits for the macro. So the file and its macro come from another change in this merge-group batch that is not on master, and MSVC rejects the capture (C3481). With no valid capture list, the implicit captures of this and of the pattern nodes data_m, weights_m, row_lut_m, rows_m, weighted_m and split_m fail (C3493, C2326), and the lambda cannot convert to ov::matcher_pass_callback. The failure is deterministic and is identical in substance to the GCC error of the same signature (dd17ac9a421ab56a); MSVC variants were already collapsed into this pattern by earlier investigations. The merge-group commit 5c1113a47295dc634b815ad6471e04f3b13cc094 is not in the local clone, so the file content is taken from the compiler log and the GitHub search, not from a direct read of the file at that SHA.",
+  "reproduction_steps": "N/A (Windows MSVC 14.42 build of openvino_intel_gpu_plugin; reproduce by building master at or after the commit that introduced fuse_moe_scatter_reduce.cpp: cmake --build on the Release configuration, then compile src/plugins/intel_gpu/src/plugin/transformations/fuse_moe_scatter_reduce.cpp)",
+  "recommended_actions": [
+    "Owner of the PR that adds fuse_moe_scatter_reduce.cpp to the merge-group batch (a PR queued ahead of #40495; earlier records point at #40406, not re-verified): define OV_CAPTURE_CPY_AND_THIS in a header the file includes, or replace it at lines 40-48 with explicit captures (this, data_m, weights_m, row_lut_m, rows_m, weighted_m, split_m).",
+    "Verify that the macro definition is present in the PR that introduces the file before it is queued again.",
+    "No change to PR #40495 is needed; its diff does not touch intel_gpu.",
+    "After the default branch is fixed, re-queue PR #40495 (no automatic remediation was requested: deterministic Code Issue)."
+  ],
+  "prevention_strategies": "Require a compile of intel_gpu transformations on both GCC and MSVC before a macro or capture-list change lands on master, and fail merge-queue builds on undefined-macro errors early. Check that any macro used in a lambda capture list is defined in the same change.",
+  "historical_context": "Signature dd17ac9a421ab56a has been recorded 15 times since first_seen 2026-12-09T10:08:22Z (GCC and MSVC variants both collapse into it). Before this run, 8 hits fell in the last 12 hours (runs 49530871621, 49552485192, 49562300797, 49567219611, 49631641268, 49635158154, 49652985323, 49655847023). Affected PRs include 40495, 39987, 40406, 41017, 41000, 40644, 40805, 40680 and 40590. No resolution is recorded in memory. Earlier records attribute the file to PR #40406; this was not re-verified. Adjacent but distinct: ccd816b048b85b86 (implicit this capture deprecated in C++20 GPU matcher callbacks)."
+}
