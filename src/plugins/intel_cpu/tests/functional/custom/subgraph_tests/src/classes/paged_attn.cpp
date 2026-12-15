@@ -497,17 +497,23 @@ void PagedAttnTestBase::generate(int idx,
                         bool extendBlockIndices,
                         bool use_sink_input) {
     inputs.clear();
-    auto create_input = [this](std::shared_ptr<ov::op::v0::Parameter> param, ov::Shape shape, float val) {
+    auto create_input = [this, &targetInputStaticShapes](std::shared_ptr<ov::op::v0::Parameter> param,
+                                                         ov::Shape shape,
+                                                         float val) {
         auto fill = [&](auto* data, size_t size) {
             if (targetStaticShapes[0].size() == 4 &&
                 (param->get_friendly_name() == "q" || param->get_friendly_name() == "k" ||
                  param->get_friendly_name() == "v")) {
                 const auto width = shape.back() * (shape.size() == 4 ? shape[2] : 1);
+                const auto head_size =
+                    param->get_friendly_name() == "v" ? targetInputStaticShapes[2][3] : targetInputStaticShapes[0][3];
                 for (size_t i = 0; i < size; ++i) {
-                    const auto token = i / width;
+                    const auto token = i / width + static_cast<size_t>(past_len_count);
                     const auto channel = i % width;
+                    const auto head = channel / head_size;
                     // Every token and full cache block spans all 16 quantization levels.
-                    const auto level = (token * 5 + channel * 7 + static_cast<size_t>(val) * 3) % 16;
+                    const auto level =
+                        (token * 5 + channel * 7 + head * 3 + token / 32 * 7 + static_cast<size_t>(val) * 3) % 16;
                     data[i] = static_cast<float>(static_cast<int>(level) - 8) / 32.f;
                 }
             } else {
@@ -969,6 +975,7 @@ std::vector<ov::Tensor> PagedAttnVSMatmulTest::run_test(std::shared_ptr<ov::Mode
 }
 
 std::vector<ov::Tensor> PagedAttnVSMatmulTest::run_ref_test(std::shared_ptr<ov::Model> model) {
+    past_len_count = 0;
     configuration[ov::hint::inference_precision.name()] = ov::element::f32;
     function = model;
     prepare();
@@ -1365,37 +1372,52 @@ TEST_P(PagedAttnVSMatmulTest, MixedPrecisionNodesMatchMatmul) {
     valueHeadSize = 64;
     const auto model2 = get_model(ov::element::f32, false, 64, 8, false);
     const auto reference2 = get_ref_model(ov::element::f32, 64, 8, false);
+    auto shapes3 = shapes2;
+    for (auto& shapes : shapes3) {
+        shapes[0][2] = 16;
+    }
+    const auto model3 = get_model(ov::element::f32, false, 64, 16, false);
+    const auto reference3 = get_ref_model(ov::element::f32, 64, 16, false);
     configuration[ov::hint::inference_precision.name()] = ov::element::f32;
     const auto expected1 = run_ref_test(reference1);
     targetStaticShapes = shapes2;
     const auto expected2 = run_ref_test(reference2);
+    targetStaticShapes = shapes3;
+    const auto expected3 = run_ref_test(reference3);
     targetStaticShapes = shapes1;
 
     const auto pa1 = model1->get_results()[0]->input_value(0).get_node_shared_ptr();
     const auto pa2 = model2->get_results()[0]->input_value(0).get_node_shared_ptr();
     pa2->add_control_dependency(pa1);
-    ov::ParameterVector parameters = model1->get_parameters();
-    for (const auto& param : model2->get_parameters()) {
-        if (param->get_friendly_name() == "key_cache.0") {
-            param->set_friendly_name("key_cache.1");
-        } else if (param->get_friendly_name() == "value_cache.0") {
-            param->set_friendly_name("value_cache.1");
+    const auto pa3 = model3->get_results()[0]->input_value(0).get_node_shared_ptr();
+    pa3->add_control_dependency(pa2);
+    const std::array<std::shared_ptr<ov::Model>, 3> models{model1, model2, model3};
+    const std::array<std::vector<std::vector<ov::Shape>>, 3> all_shapes{shapes1, shapes2, shapes3};
+    ov::ParameterVector parameters;
+    for (size_t node = 0; node < models.size(); ++node) {
+        for (const auto& param : models[node]->get_parameters()) {
+            if (param->get_friendly_name() == "key_cache.0") {
+                param->set_friendly_name("key_cache." + std::to_string(node));
+            } else if (param->get_friendly_name() == "value_cache.0") {
+                param->set_friendly_name("value_cache." + std::to_string(node));
+            }
+            parameters.push_back(param);
         }
-        parameters.push_back(param);
     }
     for (size_t i = 0; i < parameters.size(); ++i) {
         parameters[i]->output(0).get_tensor().set_names({"input_" + std::to_string(i)});
     }
     // Query feature dimensions remain dynamic when executors are created.
-    model1->get_parameters()[0]->set_partial_shape({-1, -1});
-    model2->get_parameters()[0]->set_partial_shape({-1, -1});
-    auto combined = std::make_shared<ov::Model>(ov::OutputVector{pa1, pa2}, parameters);
+    for (const auto& model : models) {
+        model->get_parameters()[0]->set_partial_shape({-1, -1});
+    }
+    auto combined = std::make_shared<ov::Model>(ov::OutputVector{pa1, pa2, pa3}, parameters);
     ov::Core core;
     auto compiled = core.compile_model(combined, targetDevice, actual_config);
     auto request = compiled.create_infer_request();
-    std::array<ov::Tensor, 2> keys, values;
+    std::array<ov::Tensor, 3> keys, values;
     const auto ports_per_node = model1->get_parameters().size();
-    for (size_t node = 0; node < 2; ++node) {
+    for (size_t node = 0; node < models.size(); ++node) {
         for (size_t port = 3; port < 5; ++port) {
             const auto input = compiled.input(node * ports_per_node + port);
             auto shape = input.get_partial_shape();
@@ -1406,11 +1428,11 @@ TEST_P(PagedAttnVSMatmulTest, MixedPrecisionNodesMatchMatmul) {
         }
     }
     for (size_t step = 0; step < shapes1.size(); ++step) {
-        for (size_t node = 0; node < 2; ++node) {
-            function = node == 0 ? model1 : model2;
+        for (size_t node = 0; node < models.size(); ++node) {
+            function = models[node];
             key_cache = keys[node];
             value_cache = values[node];
-            const auto& shapes = node == 0 ? shapes1[step] : shapes2[step];
+            const auto& shapes = all_shapes[node][step];
             past_len_count = static_cast<int32_t>(shapes[1][0]);
             generate(static_cast<int>(step), true, shapes, false, false);
             for (size_t port = 0; port < ports_per_node; ++port) {
@@ -1420,6 +1442,7 @@ TEST_P(PagedAttnVSMatmulTest, MixedPrecisionNodesMatchMatmul) {
         request.infer();
         ov::test::utils::compare(expected1[step], request.get_output_tensor(0), abs_threshold, rel_threshold);
         ov::test::utils::compare(expected2[step], request.get_output_tensor(1), abs_threshold, rel_threshold);
+        ov::test::utils::compare(expected3[step], request.get_output_tensor(2), abs_threshold, rel_threshold);
     }
 }
 
