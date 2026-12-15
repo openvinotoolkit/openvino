@@ -508,7 +508,7 @@ TEST_P(InferWithHostCompileTests, CompileAndInferWithZeroTensor) {
     std::memcpy(zeroOutputTensorForFifthInfer.data(),
                 hostTensorSourceForOutputForFifthInfer.data(),
                 hostTensorSourceForOutputForFifthInfer.get_byte_size());
-    OV_ASSERT_NO_THROW(reqDynamic1.set_output_tensor(zeroOutputTensorForFifthInfer));
+    OV_ASSERT_NO_THROW(reqDynamic1.set_tensor(model->output(), zeroOutputTensorForFifthInfer));
     inferAndCompare(model, reqDynamic1, reqReference1, "CompileAndInferWithZeroTensor_fifth");
 
     logCapture.clear();
@@ -528,7 +528,7 @@ TEST_P(InferWithHostCompileTests, CompileAndInferWithZeroTensor) {
     std::memcpy(zeroOutputTensorForSixthInfer.data(),
                 hostTensorSourceForOutputForSixthInfer.data(),
                 hostTensorSourceForOutputForSixthInfer.get_byte_size());
-    OV_ASSERT_NO_THROW(reqDynamic1.set_output_tensor(zeroOutputTensorForSixthInfer));
+    OV_ASSERT_NO_THROW(reqDynamic1.set_tensor(model->output(), zeroOutputTensorForSixthInfer));
     setInputInferAndCompare(model,
                             reqDynamic1,
                             reqReference1,
@@ -686,7 +686,7 @@ TEST_P(InferWithHostCompileTests, SharedCommonQueue_ZeroTensorInputOutputSet) {
 
         const auto outputShape = ctx.reqDynamic.get_tensor(model->output()).get_shape();
         auto zeroOutput = zeroContext.create_host_tensor(model->output().get_element_type(), outputShape);
-        OV_ASSERT_NO_THROW(ctx.reqDynamic.set_output_tensor(zeroOutput));
+        OV_ASSERT_NO_THROW(ctx.reqDynamic.set_tensor(model->output(), zeroOutput));
         OV_ASSERT_NO_THROW(inferAndCompare(model, ctx.reqDynamic, ctx.reqReference, tag + "_zero_output"));
 
         const ov::Shape shape2 = makeInputShape(model, 1, false);
@@ -697,7 +697,7 @@ TEST_P(InferWithHostCompileTests, SharedCommonQueue_ZeroTensorInputOutputSet) {
         std::memcpy(zeroInput2.data(), zeroInputSource2.data(), zeroInputSource2.get_byte_size());
         auto zeroOutput2 = zeroContext.create_host_tensor(model->output().get_element_type(),
                                                           makeOutputShape(selectedModelName, shape2));
-        OV_ASSERT_NO_THROW(ctx.reqDynamic.set_output_tensor(zeroOutput2));
+        OV_ASSERT_NO_THROW(ctx.reqDynamic.set_tensor(model->output(), zeroOutput2));
         OV_ASSERT_NO_THROW(setInputInferAndCompare(model,
                                                    ctx.reqDynamic,
                                                    ctx.reqReference,
@@ -1002,7 +1002,7 @@ TEST_P(InferWithHostCompileTests, SetProperty_Priority_RetryAfterUndersizedOutpu
                                                 100,
                                                 0);
     OV_ASSERT_NO_THROW(ctx.reqDynamic.set_input_tensor(0, inTensor));
-    OV_ASSERT_NO_THROW(ctx.reqDynamic.set_output_tensor(undersizedOutput));
+    OV_ASSERT_NO_THROW(ctx.reqDynamic.set_tensor(model->output(), undersizedOutput));
     ASSERT_ANY_THROW(ctx.reqDynamic.infer());
 
     // Second switch HIGH->MEDIUM, then retry with a correctly sized output tensor. The retry's Execute2
@@ -1012,7 +1012,7 @@ TEST_P(InferWithHostCompileTests, SetProperty_Priority_RetryAfterUndersizedOutpu
                                                                      makeOutputShape(selectedModelName, shape),
                                                                      100,
                                                                      0);
-    OV_ASSERT_NO_THROW(ctx.reqDynamic.set_output_tensor(validOutput));
+    OV_ASSERT_NO_THROW(ctx.reqDynamic.set_tensor(model->output(), validOutput));
     OV_ASSERT_NO_THROW(
         setInputInferAndCompare(model, ctx.reqDynamic, ctx.reqReference, inTensor, "RetryUndersized_retry_medium"));
 }
@@ -1052,7 +1052,7 @@ TEST_P(InferWithHostCompileTests, UndersizedOutputRejectedBeforePipelineCreation
                                                 100,
                                                 0);
     OV_ASSERT_NO_THROW(ctx.reqDynamic.set_input_tensor(0, largeInTensor));
-    OV_ASSERT_NO_THROW(ctx.reqDynamic.set_output_tensor(undersizedOutput));
+    OV_ASSERT_NO_THROW(ctx.reqDynamic.set_tensor(model->output(), undersizedOutput));
     ASSERT_ANY_THROW(ctx.reqDynamic.infer());
 
     const std::string rejectionLog = logCapture.str();
@@ -1074,7 +1074,7 @@ TEST_P(InferWithHostCompileTests, UndersizedOutputRejectedBeforePipelineCreation
                                                                      makeOutputShape(selectedModelName, largeShape),
                                                                      100,
                                                                      0);
-    OV_ASSERT_NO_THROW(ctx.reqDynamic.set_output_tensor(validOutput));
+    OV_ASSERT_NO_THROW(ctx.reqDynamic.set_tensor(model->output(), validOutput));
     OV_ASSERT_NO_THROW(setInputInferAndCompare(model,
                                                ctx.reqDynamic,
                                                ctx.reqReference,
@@ -1518,7 +1518,7 @@ TEST_P(InferWithHostCompileTests, MemRefReuse_OutputPtrChange) {
         const auto outputShape = ctx.reqDynamic.get_tensor(model->output()).get_shape();
         auto zeroCtx = core.get_default_context(target_device);
         auto newOutputTensor = zeroCtx.create_host_tensor(model->output().get_element_type(), outputShape);
-        OV_ASSERT_NO_THROW(ctx.reqDynamic.set_output_tensor(newOutputTensor));
+        OV_ASSERT_NO_THROW(ctx.reqDynamic.set_tensor(model->output(), newOutputTensor));
         OV_ASSERT_NO_THROW(inferAndCompare(model, ctx.reqDynamic, ctx.reqReference, tag + "_v2out_output_ptr_change"));
 
         // 4th inference: same output tensor again → reuse (validates output dirty bits are cleared)
