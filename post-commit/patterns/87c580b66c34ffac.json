@@ -1,0 +1,19 @@
+{
+  "schema_version": "1.0",
+  "signature": "permute_fused_eltwise_rank_mismatch.new_shape_infer_5d_peer_and_5d_host: Add_target was not fused into Transpose_target under new shape-infer (ASSERT_TRUE target.found)|Code Issue",
+  "signature_hash": "87c580b66c34ffac",
+  "title": "permute_fused_eltwise_rank_mismatch new_shape_infer test fails: Add not fused into Transpose under GPU new shape-infer (iGPU unit tests)",
+  "category": "Code Issue",
+  "count": 1,
+  "first_seen": "2026-12-15T09:32:01Z",
+  "last_seen": "2026-12-15T09:32:01Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/49494356065"
+  ],
+  "affected_commits": [
+    "1a18c100e435b81f4ca6a521c018825978fe82b1"
+  ],
+  "recent_timestamps": [
+    "2026-12-15T09:32:01Z"
+  ]
+}

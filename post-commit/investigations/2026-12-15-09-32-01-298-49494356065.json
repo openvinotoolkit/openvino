@@ -1,0 +1,47 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-15-09-32-01-298-49494356065",
+  "timestamp": "2026-12-15T09:32:01Z",
+  "run_id": "49494356065",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49494356065",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "commit_sha": "1a18c100e435b81f4ca6a521c018825978fe82b1",
+  "pr_number": "39852",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/39852",
+  "author": "ThatKJ",
+  "category": "Code Issue",
+  "title": "permute_fused_eltwise_rank_mismatch new_shape_infer test fails: Add not fused into Transpose under GPU new shape-infer (iGPU unit tests)",
+  "signature": "permute_fused_eltwise_rank_mismatch.new_shape_infer_5d_peer_and_5d_host: Add_target was not fused into Transpose_target under new shape-infer (ASSERT_TRUE target.found)|Code Issue",
+  "signature_hash": "87c580b66c34ffac",
+  "confidence": "Low",
+  "failed_jobs": [
+    {
+      "name": "iGPU Tests (unit) / GPU",
+      "conclusion": "failure",
+      "symptom": "OpenVINO GPU unit Tests ran 53449 tests (30559 passed, 2418 skipped, 1 failed); exit code 255 caused by permute_fused_eltwise_rank_mismatch.new_shape_infer_5d_peer_and_5d_host"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Step 'Check status of all jobs' runs 'exit 1' because the iGPU Tests (unit) / GPU job failed"
+    }
+  ],
+  "key_errors": [
+    "ERROR:test_parallel_runner:Printing [1/1] failed tests",
+    "src/plugins/intel_gpu/tests/unit/fusions/permute_fusion_test.cpp:1190: Failure\nValue of: target.found\n  Actual: false\nExpected: true\nAdd_target was not fused into Transpose_target under new shape-infer.",
+    "[  FAILED  ] permute_fused_eltwise_rank_mismatch.new_shape_infer_5d_peer_and_5d_host (1692 ms)",
+    "ERROR:test_parallel_runner:Run is not successful",
+    "##[error]Process completed with exit code 255.",
+    "##[error]Process completed with exit code 1. (job ci/gha_overall_status, step 'Check status of all jobs')"
+  ],
+  "root_cause": "Assertion failure in a GPU fusion test, not a crash or a harness failure. At permute_fusion_test.cpp:1190 the test expects Add_target to be fused into Transpose_target when GPU new shape-infer is enabled (the log confirms GPU_ALLOW_NEW_SHAPE_INFER = 1 was set), but the fused runtime graph does not contain the Add under that Transpose, so target.found is false. The check is structural and runs before the numeric CPU-vs-GPU comparison, so the GPU output values were never compared. The failing test was reported as the only failure among 30559 passed tests. The triggering commit 1a18c100 (PR #39852, merged 2026-12-15, '[Core] Fix ReverseSequence dynamic rank axis normalization', 3 changed files under src/core) does not touch intel_gpu graph fusion or shape-inference code, so no direct causal link is shown. Whether this is a deterministic regression or a flaky fusion result cannot be told from one run. Needs human triage by the intel_gpu owners.",
+  "reproduction_steps": "1. Build the GPU unit test binary: cmake --build <build> --target ov_gpu_unit_tests (with ENABLE_INTEL_GPU=ON and a GPU device available).\n2. Run: OV_GPU_ALLOW_NEW_SHAPE_INFER=1 ./ov_gpu_unit_tests --gtest_filter='permute_fused_eltwise_rank_mismatch.new_shape_infer_5d_peer_and_5d_host'\n3. Repeat 10 or more times to separate a deterministic failure from a flaky one.\n4. To test the causal link, check out the parent of 1a18c100 and run the same filter; compare with 1a18c100.",
+  "recommended_actions": [
+    "Run permute_fused_eltwise_rank_mismatch.new_shape_infer_5d_peer_and_5d_host repeatedly on the failing commit and on its parent to decide between a deterministic regression and a flaky fusion result.",
+    "Check whether the same test passed on earlier master runs; the post-commit pattern database has no earlier record for this test name.",
+    "Route to the intel_gpu fusion owners, since the test covers prepare_primitive_fusing and the new shape-infer path; the triggering PR #39852 only touches src/core ReverseSequence, so do not revert it on this evidence alone.",
+    "If the failure is confirmed flaky, mark the test with a tracked skip or quarantine entry that references this signature, rather than changing the fusion logic blindly."
+  ],
+  "prevention_strategies": "Keep the GPU new shape-infer tests in the GPU unit job and run them on master, so structural fusion regressions surface on the commit that causes them. Where a test depends on a RELEASE_INTERNAL environment flag, record the flag state in the failure output so the first failing run can be triaged without a rerun.",
+  "historical_context": "No earlier investigation names this test. Related iGPU signatures in the pattern database are infrastructure (a5c3320815892838 no GPU devices, a9c74b1ea2c2e7f5 job timeout, efec781c56f4b549 runner shutdown) and d7351e5a6091884e (a fp16 tolerance miss in smoke_paged_attention_feature_bidir on 2026-12-14). None of them match this assertion. PR #39852 was checked through the GitHub API: 3 changed files, merged 2026-12-15T08:07:55Z. Its PR author login is ThatKJ, shown here as author."
+}
