@@ -16,6 +16,7 @@ namespace ov::intel_cpu::kernel {
 // precisions are not supported. Not cached: Fp8SrcQuantizer keeps the kernels in the runtime cache.
 std::shared_ptr<const JitQuantFp8> createJitQuantFp8(ov::element::Type srcPrecision,
                                                      ov::element::Type dstPrecision,
-                                                     size_t groupSize);
+                                                     size_t groupSize,
+                                                     bool staticScale);
 
 }  // namespace ov::intel_cpu::kernel

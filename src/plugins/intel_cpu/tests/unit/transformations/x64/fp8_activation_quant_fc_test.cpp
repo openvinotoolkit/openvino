@@ -2,22 +2,29 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include "transformations/cpu_opset/x64/pass/fp8_activation_quant_fc.hpp"
+
 #include <gtest/gtest.h>
 
+#include <cstdint>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "common_test_utils/ov_test_utils.hpp"
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/model.hpp"
+#include "openvino/op/add.hpp"
 #include "openvino/op/clamp.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/op/slice.hpp"
+#include "openvino/op/strided_slice.hpp"
+#include "openvino/op/subtract.hpp"
 #include "openvino/pass/manager.hpp"
 #include "ov_ops/fully_connected_compressed.hpp"
-#include "transformations/cpu_opset/x64/pass/fp8_activation_quant_fc.hpp"
 
 using namespace ov;
 using namespace ov::intel_cpu;
@@ -63,6 +70,35 @@ std::shared_ptr<Node> makeFakeConvert(const Output<Node>& x, float s, float c = 
     return out;
 }
 
+// x -> Multiply(s) -> Clamp(lo, hi) -> Convert(f8e4m3) -> Convert -> Multiply(1 / s): a Clamp other than the fp8 range
+std::shared_ptr<Node> makeClampedFakeConvert(const Output<Node>& x, float s, double lo, double hi) {
+    const auto type = x.get_element_type();
+    auto mul = std::make_shared<op::v1::Multiply>(x, scalar(type, s));
+    auto clamp = std::make_shared<op::v0::Clamp>(mul, lo, hi);
+    auto back = std::make_shared<op::v0::Convert>(std::make_shared<op::v0::Convert>(clamp, element::f8e4m3), type);
+    return std::make_shared<op::v1::Multiply>(back, scalar(type, 1.0F / s));
+}
+
+// [B, L, IC] -> [B, 1, IC]: the last token, as GenAI slices the lm_head src
+std::shared_ptr<Node> makeLastTokenSlice(const Output<Node>& x) {
+    auto i64 = [](int64_t v) {
+        return op::v0::Constant::create(element::i64, Shape{1}, {v});
+    };
+    return std::make_shared<op::v8::Slice>(x, i64(-1), i64(-2), i64(-1), i64(1));
+}
+
+std::shared_ptr<Node> makeLastTokenStridedSlice(const Output<Node>& x) {
+    auto i64 = [](std::vector<int64_t> v) {
+        return op::v0::Constant::create(element::i64, Shape{v.size()}, v);
+    };
+    return std::make_shared<op::v1::StridedSlice>(x,
+                                                  i64({0, -1, 0}),
+                                                  i64({0, 0, 0}),
+                                                  i64({1, 1, 1}),
+                                                  std::vector<int64_t>{1, 0, 1},
+                                                  std::vector<int64_t>{1, 1, 1});
+}
+
 std::shared_ptr<Model> makeModel(const OutputVector& outputs, const std::shared_ptr<op::v0::Parameter>& x) {
     // the src first, then the weights Parameters in topological order
     ParameterVector params{x};
@@ -82,16 +118,36 @@ class Fp8ActivationQuantizationFCTest : public TransformationTestsF {
 protected:
     void SetUp() override {
         TransformationTestsF::SetUp();
-        // The values of the dequantization scale and of the bias are checked by Fp8ActivationQuantizationFCValues:
-        // the comparator can't compare the empty bias constant by value.
-        // no reference inference: fp8 inputs can't be generated
-        comparator.disable(FunctionsComparator::CmpValues::ACCURACY);
+        // e.g. the rescale Multiply(x, s * d) of the dynamic quantization. The static scales in the FC rt_info are
+        // compared as RUNTIME_KEYS values.
+        comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
+    }
+
+    void TearDown() override {
+        TransformationTestsF::TearDown();
+        // RUNTIME_KEYS only compares the keys of model_ref: the dynamic (and unchanged) results must not have the
+        // static quantization either
+        if (!HasFatalFailure() && model && model_ref) {
+            EXPECT_EQ(countStaticQuantizedFcs(model), countStaticQuantizedFcs(model_ref));
+        }
+    }
+
+private:
+    static size_t countStaticQuantizedFcs(const std::shared_ptr<Model>& m) {
+        size_t count = 0;
+        for (const auto& node : m->get_ops()) {
+            if (getFp8StaticSrcQuantization(node).has_value()) {
+                count++;
+            }
+        }
+        return count;
     }
 };
 
 }  // namespace
 
-TEST_F(Fp8ActivationQuantizationFCTest, Static) {
+// Static, quantized by the FC: the FC takes x, the scales go to its rt_info
+TEST_F(Fp8ActivationQuantizationFCTest, StaticInFC) {
     manager.register_pass<Fp8ActivationQuantizationFC>(true);
     {
         auto x = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{-1, -1, IC});
@@ -100,14 +156,16 @@ TEST_F(Fp8ActivationQuantizationFCTest, Static) {
     }
     {
         auto x = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{-1, -1, IC});
-        auto fc = makeFc(makeQuantize(x, 4.0F), noBias(), element::f32);
-        auto dequantize = std::make_shared<op::v1::Multiply>(fc, scalar(element::f32, 0.25F));
-        model_ref = makeModel(OutputVector{dequantize}, x);
+        auto fc = makeFc(x, noBias(), element::f32);
+        // the comparator checks the rt_info values of the reference
+        setFp8StaticSrcQuantization(fc, {element::f8e4m3, 4.0F, 0.25F});
+        model_ref = makeModel(OutputVector{fc}, x);
     }
 }
 
-// The scale-down Multiply of ActivationsScaling (f16) folds into the dequantization, the bias is divided by it
-TEST_F(Fp8ActivationQuantizationFCTest, StaticWithScaleDownAndBias) {
+// The scale-down Multiply of ActivationsScaling (f16) goes to the dequantization scale: the FC takes x, the bias is
+// unchanged, no Multiply is added
+TEST_F(Fp8ActivationQuantizationFCTest, StaticInFCWithScaleDownAndBias) {
     manager.register_pass<Fp8ActivationQuantizationFC>(true);
     {
         auto x = std::make_shared<op::v0::Parameter>(element::f16, PartialShape{-1, IC});
@@ -117,11 +175,50 @@ TEST_F(Fp8ActivationQuantizationFCTest, StaticWithScaleDownAndBias) {
     }
     {
         auto x = std::make_shared<op::v0::Parameter>(element::f16, PartialShape{-1, IC});
-        // d = 0.25 * 0.125
-        auto bias = op::v0::Constant::create(element::f16, Shape{1, OC}, std::vector<float>(OC, 16.0F));
-        auto fc = makeFc(makeQuantize(x, 4.0F), bias, element::f16);
-        auto dequantize = std::make_shared<op::v1::Multiply>(fc, scalar(element::f16, 0.03125F));
-        model_ref = makeModel(OutputVector{dequantize}, x);
+        auto bias = op::v0::Constant::create(element::f16, Shape{1, OC}, std::vector<float>(OC, 0.5F));
+        auto fc = makeFc(x, bias, element::f16);
+        // q = x * s, d = 0.25 * 0.125
+        setFp8StaticSrcQuantization(fc, {element::f8e4m3, 4.0F, 0.03125F});
+        model_ref = makeModel(OutputVector{fc}, x);
+    }
+}
+
+// One quantized activation shared by several FCs (q / k / v projections): every FC takes x and quantizes it
+TEST_F(Fp8ActivationQuantizationFCTest, StaticInFCSharedActivation) {
+    manager.register_pass<Fp8ActivationQuantizationFC>(true);
+    {
+        auto x = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{-1, IC});
+        auto fq = makeFakeConvert(x, 2.0F);
+        auto fc0 = makeFc(fq, noBias(), element::f32);
+        auto fc1 = makeFc(fq, noBias(), element::f32);
+        model = makeModel(OutputVector{fc0, fc1}, x);
+    }
+    {
+        auto x = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{-1, IC});
+        auto fc0 = makeFc(x, noBias(), element::f32);
+        auto fc1 = makeFc(x, noBias(), element::f32);
+        setFp8StaticSrcQuantization(fc0, {element::f8e4m3, 2.0F, 0.5F});
+        setFp8StaticSrcQuantization(fc1, {element::f8e4m3, 2.0F, 0.5F});
+        model_ref = makeModel(OutputVector{fc0, fc1}, x);
+    }
+}
+
+// A Clamp narrower than the fp8 range clips outliers: it stays on x (Clamp(x * s, lo, hi) == Clamp(x, lo / s, hi / s) *
+// s), the FC quantizes the clipped x with the static scale
+TEST_F(Fp8ActivationQuantizationFCTest, StaticInFCNarrowClamp) {
+    manager.register_pass<Fp8ActivationQuantizationFC>(true);
+    comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
+    {
+        auto x = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{-1, IC});
+        auto fc = makeFc(makeClampedFakeConvert(x, 4.0F, -240.0, 240.0), noBias(), element::f32);
+        model = makeModel(OutputVector{fc}, x);
+    }
+    {
+        auto x = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{-1, IC});
+        auto clamp = std::make_shared<op::v0::Clamp>(x, -60.0, 60.0);
+        auto fc = makeFc(clamp, noBias(), element::f32);
+        setFp8StaticSrcQuantization(fc, {element::f8e4m3, 4.0F, 0.25F});
+        model_ref = makeModel(OutputVector{fc}, x);
     }
 }
 
@@ -154,22 +251,130 @@ TEST_F(Fp8ActivationQuantizationFCTest, DynamicWithScaleDown) {
     }
 }
 
-// One quantized activation shared by several FCs (q / k / v projections): every FC is rewired
-TEST_F(Fp8ActivationQuantizationFCTest, StaticSharedActivation) {
-    manager.register_pass<Fp8ActivationQuantizationFC>(true);
+// f16 graph: 1 / s rounded to f16 makes s * d slightly differ from 1 (here 120 * f16(1 / 120) = 0.99976), which is
+// within the f16 rounding: no Multiply is added
+TEST_F(Fp8ActivationQuantizationFCTest, DynamicF16RoundedScale) {
+    manager.register_pass<Fp8ActivationQuantizationFC>(false);
+    {
+        auto x = std::make_shared<op::v0::Parameter>(element::f16, PartialShape{-1, IC});
+        auto fc = makeFc(makeFakeConvert(x, 120.0F), noBias(), element::f16);
+        model = makeModel(OutputVector{fc}, x);
+    }
+    {
+        auto x = std::make_shared<op::v0::Parameter>(element::f16, PartialShape{-1, IC});
+        auto fc = makeFc(x, noBias(), element::f16);
+        model_ref = makeModel(OutputVector{fc}, x);
+    }
+}
+
+// Dynamic: a Clamp narrower than the fp8 range clips outliers, which the runtime quantization would not do: it stays
+// on x, the rest of the FakeConvert is removed
+TEST_F(Fp8ActivationQuantizationFCTest, DynamicNarrowClamp) {
+    manager.register_pass<Fp8ActivationQuantizationFC>(false);
+    comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
     {
         auto x = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{-1, IC});
-        auto fq = makeFakeConvert(x, 2.0F);
-        auto fc0 = makeFc(fq, noBias(), element::f32);
-        auto fc1 = makeFc(fq, noBias(), element::f32);
-        model = makeModel(OutputVector{fc0, fc1}, x);
+        auto fc = makeFc(makeClampedFakeConvert(x, 4.0F, 0.0, 240.0), noBias(), element::f32);
+        model = makeModel(OutputVector{fc}, x);
     }
     {
         auto x = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{-1, IC});
-        auto q = makeQuantize(x, 2.0F);
-        auto fc0 = std::make_shared<op::v1::Multiply>(makeFc(q, noBias(), element::f32), scalar(element::f32, 0.5F));
-        auto fc1 = std::make_shared<op::v1::Multiply>(makeFc(q, noBias(), element::f32), scalar(element::f32, 0.5F));
-        model_ref = makeModel(OutputVector{fc0, fc1}, x);
+        auto clamp = std::make_shared<op::v0::Clamp>(x, 0.0, 60.0);
+        auto fc = makeFc(clamp, noBias(), element::f32);
+        model_ref = makeModel(OutputVector{fc}, x);
+    }
+}
+
+// A Clamp beyond the fp8 range: the Convert to fp8 is not a saturation the FC reproduces, unchanged
+TEST_F(Fp8ActivationQuantizationFCTest, WideClampUnchanged) {
+    manager.register_pass<Fp8ActivationQuantizationFC>(false);
+    auto x = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{-1, IC});
+    auto fc = makeFc(makeClampedFakeConvert(x, 4.0F, -1000.0, 1000.0), noBias(), element::f32);
+    model = makeModel(OutputVector{fc}, x);
+}
+
+// A narrow Clamp with a negative scale (the bounds on x would swap, not handled): unchanged
+TEST_F(Fp8ActivationQuantizationFCTest, NarrowClampNegativeScaleUnchanged) {
+    manager.register_pass<Fp8ActivationQuantizationFC>(true);
+    auto x = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{-1, IC});
+    auto fc = makeFc(makeClampedFakeConvert(x, -4.0F, -240.0, 240.0), noBias(), element::f32);
+    model = makeModel(OutputVector{fc}, x);
+}
+
+// FakeConvert with a shift (Add / Subtract in the decomposition): unchanged
+TEST_F(Fp8ActivationQuantizationFCTest, NegativeShift) {
+    manager.register_pass<Fp8ActivationQuantizationFC>(true);
+    auto x = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{-1, IC});
+    auto mul = std::make_shared<op::v1::Multiply>(x, scalar(element::f32, 4.0F));
+    auto sub = std::make_shared<op::v1::Subtract>(mul, scalar(element::f32, 1.0F));
+    auto clamp = std::make_shared<op::v0::Clamp>(sub, -448.0, 448.0);
+    auto back =
+        std::make_shared<op::v0::Convert>(std::make_shared<op::v0::Convert>(clamp, element::f8e4m3), element::f32);
+    auto add = std::make_shared<op::v1::Add>(back, scalar(element::f32, 1.0F));
+    auto dq = std::make_shared<op::v1::Multiply>(add, scalar(element::f32, 0.25F));
+    auto fc = makeFc(dq, noBias(), element::f32);
+    model = makeModel(OutputVector{fc}, x);
+}
+
+// A not shared Slice between the chain and the FC stays on x, the FC quantizes x with the static scale
+TEST_F(Fp8ActivationQuantizationFCTest, StaticInFCThroughSlice) {
+    manager.register_pass<Fp8ActivationQuantizationFC>(true);
+    {
+        auto x = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{-1, -1, IC});
+        auto fc = makeFc(makeLastTokenSlice(makeFakeConvert(x, 4.0F)), noBias(), element::f32);
+        model = makeModel(OutputVector{fc}, x);
+    }
+    {
+        auto x = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{-1, -1, IC});
+        auto fc = makeFc(makeLastTokenSlice(x), noBias(), element::f32);
+        setFp8StaticSrcQuantization(fc, {element::f8e4m3, 4.0F, 0.25F});
+        model_ref = makeModel(OutputVector{fc}, x);
+    }
+}
+
+TEST_F(Fp8ActivationQuantizationFCTest, DynamicThroughStridedSlice) {
+    manager.register_pass<Fp8ActivationQuantizationFC>(false);
+    {
+        auto x = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{-1, -1, IC});
+        auto fc = makeFc(makeLastTokenStridedSlice(makeFakeConvert(x, 4.0F)), noBias(), element::f32);
+        model = makeModel(OutputVector{fc}, x);
+    }
+    {
+        auto x = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{-1, -1, IC});
+        auto fc = makeFc(makeLastTokenStridedSlice(x), noBias(), element::f32);
+        model_ref = makeModel(OutputVector{fc}, x);
+    }
+}
+
+// The Slice output or the chain output is shared: unchanged
+TEST_F(Fp8ActivationQuantizationFCTest, SliceSharedUnchanged) {
+    manager.register_pass<Fp8ActivationQuantizationFC>(true);
+    auto x = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{-1, -1, IC});
+    auto fq = makeFakeConvert(x, 4.0F);
+    // the chain output also goes to the model output
+    auto fc0 = makeFc(makeLastTokenSlice(fq), noBias(), element::f32);
+    // the Slice output goes to two FCs
+    auto slice = makeLastTokenSlice(makeFakeConvert(x, 2.0F));
+    auto fc1 = makeFc(slice, noBias(), element::f32);
+    auto fc2 = makeFc(slice, noBias(), element::f32);
+    model = makeModel(OutputVector{fc0, fq, fc1, fc2}, x);
+}
+
+// A narrow Clamp in front of a not shared Slice: the Clamp stays on x, in front of the Slice
+TEST_F(Fp8ActivationQuantizationFCTest, StaticInFCNarrowClampThroughSlice) {
+    manager.register_pass<Fp8ActivationQuantizationFC>(true);
+    {
+        auto x = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{-1, -1, IC});
+        auto fq = makeClampedFakeConvert(x, 4.0F, -240.0, 240.0);
+        auto fc = makeFc(makeLastTokenSlice(fq), noBias(), element::f32);
+        model = makeModel(OutputVector{fc}, x);
+    }
+    {
+        auto x = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{-1, -1, IC});
+        auto clamp = std::make_shared<op::v0::Clamp>(x, -60.0, 60.0);
+        auto fc = makeFc(makeLastTokenSlice(clamp), noBias(), element::f32);
+        setFp8StaticSrcQuantization(fc, {element::f8e4m3, 4.0F, 0.25F});
+        model_ref = makeModel(OutputVector{fc}, x);
     }
 }
 
@@ -199,48 +404,186 @@ TEST_F(Fp8ActivationQuantizationFCTest, NegativeNoFakeConvert) {
     model = makeModel(OutputVector{fc}, x);
 }
 
-// The scalar of the moved dequantization and the rescaled bias
-TEST(Fp8ActivationQuantizationFCValues, StaticScaleAndBias) {
-    auto x = std::make_shared<op::v0::Parameter>(element::f16, PartialShape{-1, IC});
-    auto bias = op::v0::Constant::create(element::f16, Shape{1, OC}, std::vector<float>(OC, 0.5F));
-    auto fc = makeFc(makeFakeConvert(x, 4.0F, 0.125F), bias, element::f16);
-    auto model = makeModel(OutputVector{fc}, x);
-
-    ov::pass::Manager manager;
+// The FC keeps the static scales as f32: a dequantization scale below the f16 normal range is fine
+TEST_F(Fp8ActivationQuantizationFCTest, StaticInFCSmallDequantScale) {
     manager.register_pass<Fp8ActivationQuantizationFC>(true);
-    manager.run_passes(model);
-
-    const auto dequantize = ov::as_type_ptr<op::v1::Multiply>(model->get_results()[0]->get_input_node_shared_ptr(0));
-    ASSERT_NE(dequantize, nullptr);
-    const auto newFc = ov::as_type_ptr<op::internal::FullyConnectedCompressed>(dequantize->get_input_node_shared_ptr(0));
-    ASSERT_NE(newFc, nullptr);
-    EXPECT_EQ(newFc->get_input_element_type(0), element::f8e4m3);
-    EXPECT_EQ(newFc->get_output_element_type(0), element::f16);
-
-    const auto scale = ov::as_type_ptr<op::v0::Constant>(dequantize->get_input_node_shared_ptr(1));
-    ASSERT_NE(scale, nullptr);
-    EXPECT_EQ(scale->get_element_type(), element::f16);
-    EXPECT_FLOAT_EQ(scale->cast_vector<float>()[0], 0.03125F);  // 0.25 * 0.125
-
-    const auto newBias = ov::as_type_ptr<op::v0::Constant>(newFc->get_input_node_shared_ptr(2));
-    ASSERT_NE(newBias, nullptr);
-    for (const auto v : newBias->cast_vector<float>()) {
-        EXPECT_FLOAT_EQ(v, 16.0F);  // 0.5 / 0.03125
+    {
+        auto x = std::make_shared<op::v0::Parameter>(element::f16, PartialShape{-1, IC});
+        // 1 / s = 2^-15 is an f16 subnormal
+        auto fc = makeFc(makeFakeConvert(x, 32768.0F), noBias(), element::f16);
+        model = makeModel(OutputVector{fc}, x);
+    }
+    {
+        auto x = std::make_shared<op::v0::Parameter>(element::f16, PartialShape{-1, IC});
+        auto fc = makeFc(x, noBias(), element::f16);
+        setFp8StaticSrcQuantization(fc, {element::f8e4m3, 32768.0F, 0x1p-15F});
+        model_ref = makeModel(OutputVector{fc}, x);
     }
 }
 
-// A dequantization scale that does not fit in the f16 output keeps the graph unchanged
-TEST(Fp8ActivationQuantizationFCValues, StaticScaleOutOfF16Range) {
-    auto x = std::make_shared<op::v0::Parameter>(element::f16, PartialShape{-1, IC});
-    // 1 / s = 2^-15 is below the smallest normal f16 (2^-14)
-    auto fc = makeFc(makeFakeConvert(x, 32768.0F), noBias(), element::f16);
-    auto model = makeModel(OutputVector{fc}, x);
-
-    ov::pass::Manager manager;
+// A static dequantization scale beyond f32 (here 1e-30 * 1e-10): the FakeConvert is removed, the FC quantizes per
+// token, x * (s * d) = x * 1e-10
+TEST_F(Fp8ActivationQuantizationFCTest, StaticScaleBeyondF32FallsBackToDynamic) {
     manager.register_pass<Fp8ActivationQuantizationFC>(true);
-    manager.run_passes(model);
+    {
+        auto x = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{-1, IC});
+        auto fc = makeFc(makeFakeConvert(x, 1e30F, 1e-10F), noBias(), element::f32);
+        model = makeModel(OutputVector{fc}, x);
+    }
+    {
+        auto x = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{-1, IC});
+        auto scaled = std::make_shared<op::v1::Multiply>(x, scalar(element::f32, 1e-10F));
+        auto fc = makeFc(scaled, noBias(), element::f32);
+        model_ref = makeModel(OutputVector{fc}, x);
+    }
+}
 
-    EXPECT_NE(ov::as_type_ptr<op::internal::FullyConnectedCompressed>(
-                  model->get_results()[0]->get_input_node_shared_ptr(0)),
-              nullptr);
+// e5m2 activations with e4m3 weights: the activation type in the FC rt_info comes from the FakeConvert
+TEST_F(Fp8ActivationQuantizationFCTest, StaticInFCE5M2Activation) {
+    manager.register_pass<Fp8ActivationQuantizationFC>(true);
+    {
+        auto x = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{-1, IC});
+        auto mul = std::make_shared<op::v1::Multiply>(x, scalar(element::f32, 8.0F));
+        auto clamp = std::make_shared<op::v0::Clamp>(mul, -57344.0, 57344.0);
+        auto back =
+            std::make_shared<op::v0::Convert>(std::make_shared<op::v0::Convert>(clamp, element::f8e5m2), element::f32);
+        auto dq = std::make_shared<op::v1::Multiply>(back, scalar(element::f32, 0.125F));
+        model = makeModel(OutputVector{makeFc(dq, noBias(), element::f32, element::f8e4m3)}, x);
+    }
+    {
+        auto x = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{-1, IC});
+        auto fc = makeFc(x, noBias(), element::f32, element::f8e4m3);
+        setFp8StaticSrcQuantization(fc, {element::f8e5m2, 8.0F, 0.125F});
+        model_ref = makeModel(OutputVector{fc}, x);
+    }
+}
+
+// A widening Convert in the chain (f16 dequantization, f32 FC src) is absorbed: the FC takes x converted to f32
+TEST_F(Fp8ActivationQuantizationFCTest, StaticInFCWideningConvert) {
+    manager.register_pass<Fp8ActivationQuantizationFC>(true);
+    {
+        auto x = std::make_shared<op::v0::Parameter>(element::f16, PartialShape{-1, IC});
+        auto toF32 = std::make_shared<op::v0::Convert>(makeFakeConvert(x, 4.0F), element::f32);
+        model = makeModel(OutputVector{makeFc(toF32, noBias(), element::f32)}, x);
+    }
+    {
+        auto x = std::make_shared<op::v0::Parameter>(element::f16, PartialShape{-1, IC});
+        auto fc = makeFc(std::make_shared<op::v0::Convert>(x, element::f32), noBias(), element::f32);
+        setFp8StaticSrcQuantization(fc, {element::f8e4m3, 4.0F, 0.25F});
+        model_ref = makeModel(OutputVector{fc}, x);
+    }
+}
+
+// A narrowing Convert in the chain can change values (here 1e-8 underflows in f16): unchanged
+TEST_F(Fp8ActivationQuantizationFCTest, NegativeNarrowingConvert) {
+    manager.register_pass<Fp8ActivationQuantizationFC>(true);
+    auto x = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{-1, IC});
+    auto back = std::make_shared<op::v0::Convert>(makeQuantize(x, 4.0F), element::f32);
+    auto tiny = std::make_shared<op::v1::Multiply>(back, scalar(element::f32, 1e-8F));
+    auto toF16 = std::make_shared<op::v0::Convert>(tiny, element::f16);
+    auto toF32 = std::make_shared<op::v0::Convert>(toF16, element::f32);
+    model = makeModel(OutputVector{makeFc(toF32, noBias(), element::f32)}, x);
+}
+
+// A single-element constant of a higher rank broadcasts [-1, IC] to [1, -1, IC]: removing the Multiply would change
+// the FC output rank, unchanged
+TEST_F(Fp8ActivationQuantizationFCTest, NegativeRankPromotingScale) {
+    manager.register_pass<Fp8ActivationQuantizationFC>(true);
+    auto x = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{-1, IC});
+    auto back = std::make_shared<op::v0::Convert>(makeQuantize(x, 4.0F), element::f32);
+    auto dq = std::make_shared<op::v1::Multiply>(back, op::v0::Constant::create(element::f32, Shape{1, 1, 1}, {0.25F}));
+    model = makeModel(OutputVector{makeFc(dq, noBias(), element::f32)}, x);
+}
+
+// The same in the quantization: x [-1, IC] * [1, 1, 1] is [1, -1, IC], unchanged
+TEST_F(Fp8ActivationQuantizationFCTest, NegativeRankPromotingQuantizeScale) {
+    manager.register_pass<Fp8ActivationQuantizationFC>(true);
+    auto x = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{-1, IC});
+    auto mul = std::make_shared<op::v1::Multiply>(x, op::v0::Constant::create(element::f32, Shape{1, 1, 1}, {4.0F}));
+    auto clamp = std::make_shared<op::v0::Clamp>(mul, -448.0, 448.0);
+    auto back =
+        std::make_shared<op::v0::Convert>(std::make_shared<op::v0::Convert>(clamp, element::f8e4m3), element::f32);
+    auto dq = std::make_shared<op::v1::Multiply>(back, scalar(element::f32, 0.25F));
+    model = makeModel(OutputVector{makeFc(dq, noBias(), element::f32)}, x);
+}
+
+// The dequantization in another precision than x (f16 here, x f32): the Convert of x to f16 would not have the Clamp of
+// x * s, unchanged
+TEST_F(Fp8ActivationQuantizationFCTest, NegativeDequantizationTypeDiffersFromX) {
+    manager.register_pass<Fp8ActivationQuantizationFC>(true);
+    auto x = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{-1, IC});
+    auto back = std::make_shared<op::v0::Convert>(makeQuantize(x, 4.0F), element::f16);
+    auto dq = std::make_shared<op::v1::Multiply>(back, scalar(element::f16, 0.25F));
+    model = makeModel(OutputVector{makeFc(dq, noBias(), element::f16)}, x);
+}
+
+// The scale as the first input of the quantization Multiply
+TEST_F(Fp8ActivationQuantizationFCTest, StaticInFCScaleFirst) {
+    manager.register_pass<Fp8ActivationQuantizationFC>(true);
+    {
+        auto x = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{-1, IC});
+        auto mul = std::make_shared<op::v1::Multiply>(scalar(element::f32, 4.0F), x);
+        auto clamp = std::make_shared<op::v0::Clamp>(mul, -448.0, 448.0);
+        auto back =
+            std::make_shared<op::v0::Convert>(std::make_shared<op::v0::Convert>(clamp, element::f8e4m3), element::f32);
+        auto dq = std::make_shared<op::v1::Multiply>(back, scalar(element::f32, 0.25F));
+        model = makeModel(OutputVector{makeFc(dq, noBias(), element::f32)}, x);
+    }
+    {
+        auto x = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{-1, IC});
+        auto fc = makeFc(x, noBias(), element::f32);
+        setFp8StaticSrcQuantization(fc, {element::f8e4m3, 4.0F, 0.25F});
+        model_ref = makeModel(OutputVector{fc}, x);
+    }
+}
+
+// A Slice without the axes input (it only stays so when the start shape is dynamic)
+TEST_F(Fp8ActivationQuantizationFCTest, StaticInFCThroughSliceWithoutAxes) {
+    manager.register_pass<Fp8ActivationQuantizationFC>(true);
+    const auto makeSlice = [](const Output<Node>& src) {
+        auto start = std::make_shared<op::v0::Parameter>(element::i64, PartialShape{-1});
+        auto stop = std::make_shared<op::v0::Parameter>(element::i64, PartialShape{-1});
+        auto step = std::make_shared<op::v0::Parameter>(element::i64, PartialShape{-1});
+        auto slice = std::make_shared<op::v8::Slice>(src, start, stop, step);
+        EXPECT_EQ(slice->get_input_size(), 4);
+        return slice;
+    };
+    {
+        auto x = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{-1, -1, IC});
+        auto fc = makeFc(makeSlice(makeFakeConvert(x, 4.0F)), noBias(), element::f32);
+        model = makeModel(OutputVector{fc}, x);
+    }
+    {
+        auto x = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{-1, -1, IC});
+        auto fc = makeFc(makeSlice(x), noBias(), element::f32);
+        setFp8StaticSrcQuantization(fc, {element::f8e4m3, 4.0F, 0.25F});
+        model_ref = makeModel(OutputVector{fc}, x);
+    }
+}
+
+// The rt_info value is a string (survives the model cache) and round trips exactly
+TEST(Fp8StaticSrcQuantizationRtInfo, RoundTrip) {
+    auto x = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{-1, IC});
+    auto fc = makeFc(x, noBias(), element::f32);
+    EXPECT_FALSE(getFp8StaticSrcQuantization(fc).has_value());
+
+    const Fp8StaticSrcQuantization quantization{element::f8e5m2, 74.6666717529296875F, 0.0133928572F};
+    setFp8StaticSrcQuantization(fc, quantization);
+    EXPECT_TRUE(fc->get_rt_info().begin()->second.is<std::string>());
+    // as read back from a serialized model
+    const auto value = fc->get_rt_info().begin()->second.as<std::string>();
+    fc->get_rt_info().begin()->second = ov::Any(value);
+    const auto restored = getFp8StaticSrcQuantization(fc);
+    ASSERT_TRUE(restored.has_value());
+    EXPECT_EQ(restored->type, element::f8e5m2);
+    EXPECT_EQ(restored->scale, quantization.scale);
+    EXPECT_EQ(restored->dequantScale, quantization.dequantScale);
+
+    // the IEEE bits as hexadecimal integers: no decimal separator, so the locale can't change the value
+    EXPECT_EQ(value, "f8e5m2;42955556;3c5b6db7");
+
+    fc->get_rt_info().begin()->second = std::string("f8e4m3;garbage");
+    EXPECT_FALSE(getFp8StaticSrcQuantization(fc).has_value());
+    fc->get_rt_info().begin()->second = std::string("f8e4m3;40800000;3e80000g");
+    EXPECT_FALSE(getFp8StaticSrcQuantization(fc).has_value());
 }

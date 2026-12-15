@@ -255,6 +255,13 @@ static DnnlPrimitiveAttrs createPrimitiveAttrs(const MatMulAttrs& attrs,
         const int srcScaleMask = (1 << srcRank) - 1;
         const auto groupSize = static_cast<dnnl::memory::dim>(attrs.dynamicQuantizationGroupSize);
         primAttrs.attr.set_scales(DNNL_ARG_SRC, srcScaleMask, {1, groupSize}, dnnl::memory::data_type::f32);
+    } else if (DnnlMatMulPrimitive::useSrcCommonScale(attrs)) {
+        // Native fp8 matmul with the static quantization of the model: one constant src (dequantization) scale
+        primAttrs.attr.set_scales_mask(DNNL_ARG_SRC, 0);
+        dnnl::memory srcScale(dnnl::memory::desc({1}, dnnl::memory::data_type::f32, dnnl::memory::format_tag::a),
+                              context->getEngine());
+        *static_cast<float*>(srcScale.get_data_handle()) = attrs.fp8SrcScale;
+        primAttrs.dnnlArgs[DNNL_ARG_ATTR_SCALES | DNNL_ARG_SRC] = srcScale;
     }
     // by default fp16 matmul ACL kernels accumulate into fp32
     // the default behaviour is changed by using f16 accumulator to improve performance
@@ -637,7 +644,7 @@ DnnlShapeAgnosticDataPtr DnnlMatMulPrimitive::createShapeAgnosticData(const MatM
     auto dstDesc = memory.at(ARG_DST)->getDescPtr();
     const auto& biasDesc = memory.at(ARG_BIAS)->getDescPtr();
 
-    if (useSrcGroupScales(attrs)) {
+    if (useSrcGroupScales(attrs) || useSrcCommonScale(attrs)) {
         OPENVINO_ASSERT(
             any_of(srcDesc->getPrecision(), f8e4m3, f8e5m2) && any_of(weiDesc->getPrecision(), f8e4m3, f8e5m2),
             "DnnlMatMulPrimitive: src scales are implemented for the native fp8 matmul only");

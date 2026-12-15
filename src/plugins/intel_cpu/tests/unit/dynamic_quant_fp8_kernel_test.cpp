@@ -354,7 +354,7 @@ TEST_P(Fp8QuantizeTest, JitMatchesRef) {
     constexpr size_t guard = 64;
     std::vector<uint8_t> qJit(M * K + guard, 0xa5);
     std::vector<float> scalesJit(M * K / groupSize + guard, -7.0F);
-    const Fp8SrcQuantizer quantizer(srcPrecision, dstPrecision, groupSize, runtimeCache());
+    const Fp8SrcQuantizer quantizer(srcPrecision, dstPrecision, groupSize, false, runtimeCache());
     quantizer.quantize(srcBuffer.data(),
                        qJit.data(),
                        scalesJit.data(),
@@ -431,5 +431,95 @@ INSTANTIATE_TEST_SUITE_P(smoke_DynamicQuantFp8_PerToken,
                                             ::testing::Values(Layout{1, 32}),
                                             ::testing::Values(DataPattern::Uniform)),
                          Fp8QuantizeTest::getTestCaseName);
+
+// Static mode: a fixed multiplier (the calibrated scale of the model), no amax and no scales written.
+using StaticQuantParams = std::tuple<ov::element::Type,  // src precision
+                                     ov::element::Type,  // dst precision
+                                     size_t,             // K (one row)
+                                     size_t,             // rows
+                                     float>;             // multiplier
+
+class Fp8StaticQuantizeTest : public ::testing::TestWithParam<StaticQuantParams> {
+public:
+    static std::string getTestCaseName(const ::testing::TestParamInfo<StaticQuantParams>& info) {
+        const auto& [src, dst, K, rows, scale] = info.param;
+        std::ostringstream name;
+        name << "src_" << src << "_dst_" << dst << "_K" << K << "_M" << rows << "_scale"
+             << static_cast<int>(scale * 1000);
+        return name.str();
+    }
+};
+
+TEST_P(Fp8StaticQuantizeTest, JitMatchesRef) {
+    if (!jitSupported()) {
+        GTEST_SKIP() << "AVX10.2 is not supported";
+    }
+    const auto& [srcPrecision, dstPrecision, K, M, scale] = GetParam();
+    // uniform in [-3, 3]: with the large multipliers part of the values saturate
+    const auto data =
+        makeData(M, K, K, DataPattern::Uniform, srcPrecision, dstPrecision, static_cast<uint32_t>(K * 17 + M));
+    const auto srcBuffer = toSrcBuffer(data, srcPrecision);
+
+    std::vector<uint8_t> qRef(M * K, 0);
+    for (size_t i = 0; i < data.size(); i++) {
+        qRef[i] = refF32ToFp8(data[i] * scale, dstPrecision);
+    }
+
+    constexpr size_t guard = 64;
+    std::vector<uint8_t> qJit(M * K + guard, 0xa5);
+    const Fp8SrcQuantizer quantizer(srcPrecision, dstPrecision, K, true, runtimeCache());
+    quantizer.quantizeStatic(srcBuffer.data(),
+                             qJit.data(),
+                             scale,
+                             M,
+                             K,
+                             std::make_shared<CpuParallel>(ov::intel_cpu::TbbPartitioner::STATIC));
+
+    for (size_t i = 0; i < qRef.size(); i++) {
+        ASSERT_EQ(static_cast<int>(qRef[i]), static_cast<int>(qJit[i])) << "element " << i << " value " << data[i];
+    }
+    for (size_t i = 0; i < guard; i++) {
+        ASSERT_EQ(qJit[M * K + i], 0xa5) << "write past the end of the quantized data";
+    }
+}
+
+// The dynamic API is rejected by a static quantizer and vice versa
+TEST(Fp8StaticQuantizeModeTest, ModeMismatchThrows) {
+    if (!jitSupported()) {
+        GTEST_SKIP() << "AVX10.2 is not supported";
+    }
+    const auto parallel = std::make_shared<CpuParallel>(ov::intel_cpu::TbbPartitioner::STATIC);
+    std::vector<float> src(32, 1.0F);
+    std::vector<uint8_t> q(32);
+    float scale = 0.0F;
+    const Fp8SrcQuantizer staticQuantizer(ov::element::f32, ov::element::f8e4m3, 32, true, runtimeCache());
+    EXPECT_ANY_THROW(staticQuantizer.quantize(src.data(), q.data(), &scale, 1, 32, parallel));
+    const Fp8SrcQuantizer dynamicQuantizer(ov::element::f32, ov::element::f8e4m3, 32, false, runtimeCache());
+    EXPECT_ANY_THROW(dynamicQuantizer.quantizeStatic(src.data(), q.data(), 1.0F, 1, 32, parallel));
+}
+
+// K must be a multiple of the group size
+TEST(Fp8QuantizeGroupTest, KNotMultipleOfGroupThrows) {
+    if (!jitSupported()) {
+        GTEST_SKIP() << "AVX10.2 is not supported";
+    }
+    const auto parallel = std::make_shared<CpuParallel>(ov::intel_cpu::TbbPartitioner::STATIC);
+    std::vector<float> src(48, 1.0F);
+    std::vector<uint8_t> q(48);
+    std::vector<float> scales(2);
+    const Fp8SrcQuantizer quantizer(ov::element::f32, ov::element::f8e4m3, 32, false, runtimeCache());
+    EXPECT_ANY_THROW(quantizer.quantize(src.data(), q.data(), scales.data(), 1, 48, parallel));
+}
+
+// K covers the convert loops and tails; the multipliers: e4m3 / e5m2 scales of LLM activations (some saturate),
+// 1 / 3 (inexact), a power of two, and 1e5: x * s goes beyond the f16 range of the conversion (must saturate)
+INSTANTIATE_TEST_SUITE_P(smoke_StaticQuantFp8,
+                         Fp8StaticQuantizeTest,
+                         ::testing::Combine(::testing::ValuesIn(srcPrecisions),
+                                            ::testing::ValuesIn(dstPrecisions),
+                                            ::testing::Values(7, 17, 100, 3072),
+                                            ::testing::Values(1, 5),
+                                            ::testing::Values(0.3333333F, 4.0F, 74.6666717F, 20000.0F, 100000.0F)),
+                         Fp8StaticQuantizeTest::getTestCaseName);
 
 }  // namespace

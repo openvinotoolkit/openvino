@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "executor_config.hpp"
+#include "openvino/core/type/element_type.hpp"
 #include "post_ops.hpp"
 
 namespace ov::intel_cpu {
@@ -28,6 +29,10 @@ struct MatMulAttrs {
 
     // Post-operations for fused operations
     PostOps postOps;
+
+    // Native fp8 matmul with a fp8 src quantized with the static scale of the model (see DnnlFp8MatMulExecutor): the
+    // common src scale of the primitive. 0: none.
+    float fp8SrcScale = 0.0F;
 };
 
 using MatMulConfig = executor::Config<MatMulAttrs>;
