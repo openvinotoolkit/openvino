@@ -2,22 +2,22 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "include/batch_headers/common.cl"
-#include "include/batch_headers/sub_group_block_read.cl"
-#include "include/batch_headers/int4_utils.cl"
 #include "include/batch_headers/bf16_utils.cl"
+#include "include/batch_headers/common.cl"
+#include "include/batch_headers/int4_utils.cl"
+#include "include/batch_headers/sub_group_block_read.cl"
 
 #define UINT4_RANGE 15
 
 #if INPUT0_IS_BF16 != OUTPUT_IS_BF16
-#define KEY_CACHE_VALUE(x) TO_OUTPUT_TYPE(DECODE_INPUT0_COMPUTE_TYPE(x))
+#    define KEY_CACHE_VALUE(x) TO_OUTPUT_TYPE(DECODE_INPUT0_COMPUTE_TYPE(x))
 #else
-#define KEY_CACHE_VALUE(x) (x)
+#    define KEY_CACHE_VALUE(x) (x)
 #endif
 #if INPUT1_IS_BF16 != OUTPUT1_IS_BF16
-#define VALUE_CACHE_VALUE(x) TO_OUTPUT1_TYPE(DECODE_INPUT1_COMPUTE_TYPE(x))
+#    define VALUE_CACHE_VALUE(x) TO_OUTPUT1_TYPE(DECODE_INPUT1_COMPUTE_TYPE(x))
 #else
-#define VALUE_CACHE_VALUE(x) (x)
+#    define VALUE_CACHE_VALUE(x) (x)
 #endif
 
 // The K page is token-major (paged_attention.hpp): [PAGED_ATTENTION_BLOCK_SIZE tokens][k_head_size] data rows. The
@@ -32,42 +32,42 @@
 // (scale, zp) as two arrays after the data, where the i8 BY_TOKEN V page keeps them, so every V row pitch is
 // phys_v_head_size and a 2D block read can take it. The page SIZE is that of a pair at the end of every row.
 #if IS_INT4_COMPRESSED && !defined(IS_KEY_BY_CHANNEL)
-    #error "pa_kv_cache_update_ref.cl: a 4-bit K cache is BY_CHANNEL only"
+#    error "pa_kv_cache_update_ref.cl: a 4-bit K cache is BY_CHANNEL only"
 #endif
-#define V_ROW_STRIDE  phys_v_head_size
+#define V_ROW_STRIDE phys_v_head_size
 
 // Which workgroups along gws[2] do the K work and which do the V work. V is quantized BY_TOKEN over all of its head dims
 // (sub_group_reduce_min/max), so it cannot be split across workgroups; under HAS_SEPARATE_V_WG_PREFILL (host: compressed
 // BY_CHANNEL only) PREFILL group 0 does K and group 1 does V. GENERATE keeps V on group 0, after its K partition.
 #ifndef HAS_SEPARATE_V_WG_PREFILL
-    #define HAS_SEPARATE_V_WG_PREFILL 0
+#    define HAS_SEPARATE_V_WG_PREFILL 0
 #endif
 // Guard the CALLS with these, never the helper bodies and never via a loop bound: either of those stops the helpers'
 // loops from unrolling.
-#define PA_DO_V_GENERATE  (get_group_id(2) == 0)
+#define PA_DO_V_GENERATE (get_group_id(2) == 0)
 #if HAS_SEPARATE_V_WG_PREFILL
-    #define PA_SKIP_K_PREFILL (get_group_id(2) != 0)
-    #define PA_DO_V_PREFILL   (get_group_id(2) == 1)
+#    define PA_SKIP_K_PREFILL (get_group_id(2) != 0)
+#    define PA_DO_V_PREFILL   (get_group_id(2) == 1)
 #else
-    #define PA_SKIP_K_PREFILL 0
-    #define PA_DO_V_PREFILL   1
+#    define PA_SKIP_K_PREFILL 0
+#    define PA_DO_V_PREFILL   1
 #endif
 
-inline void FUNC(quantize_and_save_per_token)(__global const INPUT0_TYPE* in_data,
-                                    const uint in_data_offset,
-                                    __global OUTPUT_TYPE* out_data,
-                                    const uint out_data_offset,
-                                    const uint out_data_pitch,
-                                    const uint comp_offset,
-                                    const uint token_pos_in_block,
-                                    const uint sglid,
-                                    const uint num_groups,
-                                    INPUT0_COMPUTE_TYPE* input_data) {
+inline void FUNC(quantize_and_save_per_token)(const __global INPUT0_TYPE* in_data,
+                                              const uint in_data_offset,
+                                              __global OUTPUT_TYPE* out_data,
+                                              const uint out_data_offset,
+                                              const uint out_data_pitch,
+                                              const uint comp_offset,
+                                              const uint token_pos_in_block,
+                                              const uint sglid,
+                                              const uint num_groups,
+                                              INPUT0_COMPUTE_TYPE* input_data) {
     INPUT0_COMPUTE_TYPE grp_max = 0.004;
     INPUT0_COMPUTE_TYPE max_value = INPUT0_VAL_MIN;
     INPUT0_COMPUTE_TYPE min_value = INPUT0_VAL_MAX;
 
-    unroll_for (uint i = 0; i < num_groups; i++) {
+    unroll_for(uint i = 0; i < num_groups; i++) {
         input_data[i] = DECODE_INPUT0_COMPUTE_TYPE(BLOCK_READN(INPUT0_TYPE, 1, in_data, in_data_offset + i * SUBGROUP_SIZE));
         max_value = fmax(max_value, input_data[i]);
         min_value = fmin(min_value, input_data[i]);
@@ -76,114 +76,113 @@ inline void FUNC(quantize_and_save_per_token)(__global const INPUT0_TYPE* in_dat
     min_value = sub_group_reduce_min(min_value);
     max_value = sub_group_reduce_max(max_value);
 
-    // If the range of input data is zero, it is adjusted to the minimum value(0.004).
-    #define ACCUMULATOR_TYPE float
+// If the range of input data is zero, it is adjusted to the minimum value(0.004).
+#define ACCUMULATOR_TYPE float
     ACCUMULATOR_TYPE diff_value = max_value == min_value ? (grp_max) : (max_value - min_value);
 
-    #if IS_INT4_COMPRESSED
+#if IS_INT4_COMPRESSED
     ACCUMULATOR_TYPE scale_tmp = (ACCUMULATOR_TYPE)((UINT4_RANGE) / diff_value);
     ACCUMULATOR_TYPE zp_tmp = (ACCUMULATOR_TYPE)(-min_value * scale_tmp);
-    #else
+#else
     ACCUMULATOR_TYPE scale_tmp = (ACCUMULATOR_TYPE)((CHAR_MAX - CHAR_MIN) / diff_value);
     ACCUMULATOR_TYPE zp_tmp = (ACCUMULATOR_TYPE)(-min_value * scale_tmp) + CHAR_MIN;
-    #endif
+#endif
     INPUT0_COMPUTE_TYPE scale = TO_INPUT0_COMPUTE_TYPE(scale_tmp);
     INPUT0_COMPUTE_TYPE zp = TO_INPUT0_COMPUTE_TYPE(zp_tmp);
 
-    #undef ACCUMULATOR_TYPE
+#undef ACCUMULATOR_TYPE
 
-    #if IS_INT4_COMPRESSED
-        // Quantize all groups first (clamp to [0, UINT4_RANGE] before packing)
-        char quant_data[(K_HEAD_SIZE+V_HEAD_SIZE) / SUBGROUP_SIZE];
-        unroll_for (uint i = 0; i < num_groups; i++) {
-            quant_data[i] = (char)clamp(convert_int_rte((float)(input_data[i] * scale + zp)), 0, UINT4_RANGE);
-        }
-        // SPLIT packing, V only (a 4-bit key goes through the by-channel helpers): byte b holds head dim b in the low
-        // nibble and b + PACKED_V_HEAD_SIZE in the high one, which keeps lane == head dim after the reader's VNNI
-        // transform ("u4 K: the permuted depth axis" in the docs).
-        const uint n_lo = PACKED_V_HEAD_SIZE / SUBGROUP_SIZE;
-        unroll_for (uint i = 0; i < n_lo; i++) {
-            const char lo = quant_data[i];
-            // Zero when v_head_size/2 is not a multiple of 16: those high nibbles are page padding that no head dim maps to.
-            const char hi = (i + n_lo < num_groups) ? quant_data[i + n_lo] : (char)0;
-            char2 res_vec = {lo, hi};
-            out_data[out_data_offset + i * SUBGROUP_SIZE + sglid] = cvt_int8x2_to_uint4x2(res_vec);
-        }
-        // Trailing per-token scale and zp arrays, as i8 BY_TOKEN.
-        INPUT0_TYPE* comp_ptr = (INPUT0_TYPE*)(out_data + comp_offset);
-        if (sglid == 0) {
-            comp_ptr[token_pos_in_block] = TO_INPUT0_TYPE(1.0f / scale);
-            comp_ptr[PAGED_ATTENTION_BLOCK_SIZE + token_pos_in_block] = TO_INPUT0_TYPE(zp);
-        }
-    #else  // !IS_INT4_COMPRESSED
-        unroll_for (uint i = 0; i < num_groups; i++) {
-            OUTPUT_TYPE res = convert_char_rte(input_data[i] * scale + zp);
+#if IS_INT4_COMPRESSED
+    // Quantize all groups first (clamp to [0, UINT4_RANGE] before packing)
+    char quant_data[(K_HEAD_SIZE + V_HEAD_SIZE) / SUBGROUP_SIZE];
+    unroll_for(uint i = 0; i < num_groups; i++) {
+        quant_data[i] = (char)clamp(convert_int_rte((float)(input_data[i] * scale + zp)), 0, UINT4_RANGE);
+    }
+    // SPLIT packing, V only (a 4-bit key goes through the by-channel helpers): byte b holds head dim b in the low
+    // nibble and b + PACKED_V_HEAD_SIZE in the high one, which keeps lane == head dim after the reader's VNNI
+    // transform ("u4 K: the permuted depth axis" in the docs).
+    const uint n_lo = PACKED_V_HEAD_SIZE / SUBGROUP_SIZE;
+    unroll_for(uint i = 0; i < n_lo; i++) {
+        const char lo = quant_data[i];
+        // Zero when v_head_size/2 is not a multiple of 16: those high nibbles are page padding that no head dim maps to.
+        const char hi = (i + n_lo < num_groups) ? quant_data[i + n_lo] : (char)0;
+        char2 res_vec = {lo, hi};
+        out_data[out_data_offset + i * SUBGROUP_SIZE + sglid] = cvt_int8x2_to_uint4x2(res_vec);
+    }
+    // Trailing per-token scale and zp arrays, as i8 BY_TOKEN.
+    INPUT0_TYPE* comp_ptr = (INPUT0_TYPE*)(out_data + comp_offset);
+    if (sglid == 0) {
+        comp_ptr[token_pos_in_block] = TO_INPUT0_TYPE(1.0f / scale);
+        comp_ptr[PAGED_ATTENTION_BLOCK_SIZE + token_pos_in_block] = TO_INPUT0_TYPE(zp);
+    }
+#else   // !IS_INT4_COMPRESSED
+    unroll_for(uint i = 0; i < num_groups; i++) {
+        OUTPUT_TYPE res = convert_char_rte(input_data[i] * scale + zp);
 
-            uint offset = out_data_offset + (i * SUBGROUP_SIZE + sglid) * out_data_pitch;
-            out_data[offset] = res;
-        }
+        uint offset = out_data_offset + (i * SUBGROUP_SIZE + sglid) * out_data_pitch;
+        out_data[offset] = res;
+    }
 
-        INPUT0_TYPE* comp_ptr = (INPUT0_TYPE*)(out_data + comp_offset);
-        if (sglid == 0) {
-            comp_ptr[token_pos_in_block] = TO_INPUT0_TYPE(1.0f / scale);
-            comp_ptr[PAGED_ATTENTION_BLOCK_SIZE + token_pos_in_block] = TO_INPUT0_TYPE(zp);
-        }
-    #endif  // !IS_INT4_COMPRESSED
+    INPUT0_TYPE* comp_ptr = (INPUT0_TYPE*)(out_data + comp_offset);
+    if (sglid == 0) {
+        comp_ptr[token_pos_in_block] = TO_INPUT0_TYPE(1.0f / scale);
+        comp_ptr[PAGED_ATTENTION_BLOCK_SIZE + token_pos_in_block] = TO_INPUT0_TYPE(zp);
+    }
+#endif  // !IS_INT4_COMPRESSED
 }
 
 #ifdef IS_KEY_BY_CHANNEL
-#define NUM_HEAD_SIZE_GROUPS K_HEAD_SIZE / SUBGROUP_SIZE
+#    define NUM_HEAD_SIZE_GROUPS K_HEAD_SIZE / SUBGROUP_SIZE
 
 // Where channel `c`'s data and its (scale, zp) pair live inside a K page, as BYTE offsets from the page base: the page
 // is [block_size rows][k_head_size] (rows 0..block_size-1 are the tokens with a k_head_size pitch -- exactly the
 // BY_TOKEN data geometry), then the pairs as one per-channel array. Every consumer reads it (this kernel, kv_cache_rotate,
 // pa_kv_cache_reorder, the R-KV diversity kernel, sdpa_ocl_decode, pa_small_q, sdpa_ocl MIXED and
 // paged_attention_opt.cl). The page SIZE is k_head_size * (block_size + 4) (f16 comp).
-#if IS_INT4_COMPRESSED
-    // INT4 packs two CHANNELS per byte in ADJACENT order (byte b: channel 2b low nibble, 2b + 1 high), not the V cache's
-    // split order: NUM_K_HEAD_SIZE_PARTITIONS splits channels across workgroups at multiples of SUBGROUP_SIZE, so a byte
-    // is never written by two workgroups (a split at K_HEAD_SIZE / 2 would race), and the transposed K read whose lane is
-    // the token keeps the natural DPAS depth order. Page size: 16 * (K_HEAD_SIZE/2) data + 4 * K_HEAD_SIZE comp.
-    #define BC_DATA_OFF(page, c)  ((page) + ((c) / U4_ELEMS_PER_BYTE))
-    #define BC_TOKEN_STRIDE       (K_HEAD_SIZE / U4_ELEMS_PER_BYTE)
-    #define BC_COMP_OFF(page, c)  ((page) + (K_HEAD_SIZE / U4_ELEMS_PER_BYTE) * PAGED_ATTENTION_BLOCK_SIZE + 2 * (c) * (uint)sizeof(INPUT0_TYPE))
-#else
-    #define BC_DATA_OFF(page, c)  ((page) + (c))
-    #define BC_TOKEN_STRIDE       K_HEAD_SIZE
-    #define BC_COMP_OFF(page, c)  ((page) + K_HEAD_SIZE * PAGED_ATTENTION_BLOCK_SIZE + 2 * (c) * (uint)sizeof(INPUT0_TYPE))
-#endif
-inline void FUNC(quantize_and_save_by_channel_block_with_requantize)(__global const INPUT0_TYPE* in_data,
-                                    const uint in_data_offset,
-                                    const uint in_data_pitch,
-                                    __global OUTPUT_TYPE* out_data,
-                                    const uint out_data_offset,
-                                    const uint token_pos_in_block,
-                                    const uint new_tokens_num,
-                                    const uint sglid,
-                                    const uint is_prefill_stage) {
+#    if IS_INT4_COMPRESSED
+// INT4 packs two CHANNELS per byte in ADJACENT order (byte b: channel 2b low nibble, 2b + 1 high), not the V cache's
+// split order: NUM_K_HEAD_SIZE_PARTITIONS splits channels across workgroups at multiples of SUBGROUP_SIZE, so a byte
+// is never written by two workgroups (a split at K_HEAD_SIZE / 2 would race), and the transposed K read whose lane is
+// the token keeps the natural DPAS depth order. Page size: 16 * (K_HEAD_SIZE/2) data + 4 * K_HEAD_SIZE comp.
+#        define BC_DATA_OFF(page, c) ((page) + ((c) / U4_ELEMS_PER_BYTE))
+#        define BC_TOKEN_STRIDE      (K_HEAD_SIZE / U4_ELEMS_PER_BYTE)
+#        define BC_COMP_OFF(page, c) ((page) + (K_HEAD_SIZE / U4_ELEMS_PER_BYTE) * PAGED_ATTENTION_BLOCK_SIZE + 2 * (c) * (uint)sizeof(INPUT0_TYPE))
+#    else
+#        define BC_DATA_OFF(page, c) ((page) + (c))
+#        define BC_TOKEN_STRIDE      K_HEAD_SIZE
+#        define BC_COMP_OFF(page, c) ((page) + K_HEAD_SIZE * PAGED_ATTENTION_BLOCK_SIZE + 2 * (c) * (uint)sizeof(INPUT0_TYPE))
+#    endif
+inline void FUNC(quantize_and_save_by_channel_block_with_requantize)(const __global INPUT0_TYPE* in_data,
+                                                                     const uint in_data_offset,
+                                                                     const uint in_data_pitch,
+                                                                     __global OUTPUT_TYPE* out_data,
+                                                                     const uint out_data_offset,
+                                                                     const uint token_pos_in_block,
+                                                                     const uint new_tokens_num,
+                                                                     const uint sglid,
+                                                                     const uint is_prefill_stage) {
     int num_head_size_groups = is_prefill_stage ? NUM_HEAD_SIZE_GROUPS : NUM_HEAD_SIZE_GROUPS / NUM_K_HEAD_SIZE_PARTITIONS;
     int head_size_offset = SUBGROUP_SIZE * get_group_id(2) * num_head_size_groups;
     for (int h_sub = 0; h_sub < num_head_size_groups; h_sub++) {
         const int hidden_idx = head_size_offset + h_sub * SUBGROUP_SIZE + sglid;
         const uint data_off = BC_DATA_OFF(out_data_offset, (uint)hidden_idx);
         // Read original scale and zp
-        INPUT0_TYPE* comp_ptr = (INPUT0_TYPE*) (&out_data[BC_COMP_OFF(out_data_offset, (uint)hidden_idx)]);
+        INPUT0_TYPE* comp_ptr = (INPUT0_TYPE*)(&out_data[BC_COMP_OFF(out_data_offset, (uint)hidden_idx)]);
         const INPUT0_COMPUTE_TYPE orig_scale = DECODE_INPUT0_COMPUTE_TYPE(comp_ptr[0]);
         const INPUT0_COMPUTE_TYPE orig_zp = DECODE_INPUT0_COMPUTE_TYPE(comp_ptr[1]);
         INPUT0_COMPUTE_TYPE max_value = INPUT0_VAL_MIN;
         INPUT0_COMPUTE_TYPE min_value = INPUT0_VAL_MAX;
-        // Read new input
-        #define READ_SIZE 16
-        #define OUT_DATA_VEC MAKE_VECTOR_TYPE(OUTPUT_TYPE, READ_SIZE)
-        #define IN_DATA_VEC MAKE_VECTOR_TYPE(INPUT0_COMPUTE_TYPE, READ_SIZE)
-        #define VLOAD CAT(vload, READ_SIZE)
+// Read new input
+#    define READ_SIZE    16
+#    define OUT_DATA_VEC MAKE_VECTOR_TYPE(OUTPUT_TYPE, READ_SIZE)
+#    define IN_DATA_VEC  MAKE_VECTOR_TYPE(INPUT0_COMPUTE_TYPE, READ_SIZE)
+#    define VLOAD        CAT(vload, READ_SIZE)
         IN_DATA_VEC cache_data_vec_decompressed;
         for (int j = 0; j < new_tokens_num; ++j) {
             INPUT0_COMPUTE_TYPE new_token = DECODE_INPUT0_COMPUTE_TYPE(BLOCK_READN(INPUT0_TYPE, 1, in_data, in_data_offset + j * in_data_pitch + hidden_idx));
             cache_data_vec_decompressed[token_pos_in_block + j] = new_token;
             max_value = fmax(max_value, new_token);
             min_value = fmin(min_value, new_token);
-
         }
         // Read a hidden dim of the previously quantized cache => decompress
         // TODO : current block size is 16 (same as PA block size),
@@ -191,12 +190,12 @@ inline void FUNC(quantize_and_save_by_channel_block_with_requantize)(__global co
         // A channel's tokens are K_HEAD_SIZE bytes apart: PAGED_ATTENTION_BLOCK_SIZE reads, each contiguous across the
         // subgroup (lane == channel).
         OUT_DATA_VEC prev_cache_data_vec;
-        unroll_for (uint t = 0; t < PAGED_ATTENTION_BLOCK_SIZE; ++t) {
+        unroll_for(uint t = 0; t < PAGED_ATTENTION_BLOCK_SIZE; ++t) {
             prev_cache_data_vec[t] = out_data[data_off + t * BC_TOKEN_STRIDE];
         }
-        #undef READ_SIZE
-        #undef VLOAD
-        #undef DATA_VEC
+#    undef READ_SIZE
+#    undef VLOAD
+#    undef DATA_VEC
         for (int j = 0; j < token_pos_in_block + new_tokens_num; ++j) {
             if (j < token_pos_in_block) {
                 INPUT0_COMPUTE_TYPE decompressed_cache_val = (TO_INPUT0_COMPUTE_TYPE(prev_cache_data_vec[j]) - orig_zp) * orig_scale;
@@ -207,7 +206,7 @@ inline void FUNC(quantize_and_save_by_channel_block_with_requantize)(__global co
         }
         // requantize and store
         {
-            #define ACCUMULATOR_TYPE float
+#    define ACCUMULATOR_TYPE float
             ACCUMULATOR_TYPE range = (max_value == min_value) ? (0.004) : (max_value - min_value);
             const ACCUMULATOR_TYPE min_range = fabs(max_value * 0.1f);
             if (range <= min_range) {
@@ -218,7 +217,7 @@ inline void FUNC(quantize_and_save_by_channel_block_with_requantize)(__global co
             ACCUMULATOR_TYPE zp_tmp = (ACCUMULATOR_TYPE)(-min_value * scale_tmp) + CHAR_MIN;
             INPUT0_COMPUTE_TYPE scale = TO_INPUT0_COMPUTE_TYPE(scale_tmp);
             INPUT0_COMPUTE_TYPE zp = TO_INPUT0_COMPUTE_TYPE(zp_tmp);
-            #undef ACCUMULATOR_TYPE
+#    undef ACCUMULATOR_TYPE
 
             for (uint token = 0; token < token_pos_in_block + new_tokens_num; ++token) {
                 OUTPUT_TYPE quantized = convert_char_rte(cache_data_vec_decompressed[token] * scale + zp);
@@ -230,33 +229,32 @@ inline void FUNC(quantize_and_save_by_channel_block_with_requantize)(__global co
     }
 }
 
-#if IS_INT4_COMPRESSED
-inline void FUNC(quantize_and_save_by_channel_block_with_requantize_int4)(__global const INPUT0_TYPE* in_data,
-                                    const uint in_data_offset,
-                                    const uint in_data_pitch,
-                                    __global OUTPUT_TYPE* out_data,
-                                    const uint out_data_offset,
-                                    const uint token_pos_in_block,
-                                    const uint new_tokens_num,
-                                    const uint sglid,
-                                    const uint is_prefill_stage) {
+#    if IS_INT4_COMPRESSED
+inline void FUNC(quantize_and_save_by_channel_block_with_requantize_int4)(const __global INPUT0_TYPE* in_data,
+                                                                          const uint in_data_offset,
+                                                                          const uint in_data_pitch,
+                                                                          __global OUTPUT_TYPE* out_data,
+                                                                          const uint out_data_offset,
+                                                                          const uint token_pos_in_block,
+                                                                          const uint new_tokens_num,
+                                                                          const uint sglid,
+                                                                          const uint is_prefill_stage) {
     // The page packs two ADJACENT CHANNELS per byte, so a lane owns one byte column (a channel pair) and one TOKEN
     // PARITY: 16 lanes cover 8 byte columns x 2 token rows, and both parity lanes of a column compute the same scale/zp.
     // Every loop bound must be subgroup-uniform and every index into token_vals[] a compile-time constant (a runtime
     // index puts the array in scratch): hence the guarded full-range loops, and a value whose slot is known only at run
     // time goes through a select over every slot ("The u4 token-major K writer (IGC 2.41)" in the docs).
     const uint half_sg = SUBGROUP_SIZE / U4_ELEMS_PER_BYTE;
-    const uint col = sglid % half_sg;                          // byte column inside the group
-    const uint par = sglid / half_sg;                          // token parity owned by this lane
+    const uint col = sglid % half_sg;  // byte column inside the group
+    const uint par = sglid / half_sg;  // token parity owned by this lane
     const uint total = token_pos_in_block + new_tokens_num;
-    const uint npo = token_pos_in_block / U4_ELEMS_PER_BYTE;   // uniform: whole old-token pairs
-    const uint np = total / U4_ELEMS_PER_BYTE;                 // uniform: whole pairs overall
+    const uint npo = token_pos_in_block / U4_ELEMS_PER_BYTE;  // uniform: whole old-token pairs
+    const uint np = total / U4_ELEMS_PER_BYTE;                // uniform: whole pairs overall
     // A leftover last token exists only when `total` is odd, and it is then always a NEW token
     // (total - 1 >= token_pos_in_block whenever new_tokens_num >= 1) with parity 0.
     const uint odd_tail = total % U4_ELEMS_PER_BYTE;
 
-    const int num_head_size_groups_tm = is_prefill_stage ? NUM_HEAD_SIZE_GROUPS
-                                                        : NUM_HEAD_SIZE_GROUPS / NUM_K_HEAD_SIZE_PARTITIONS;
+    const int num_head_size_groups_tm = is_prefill_stage ? NUM_HEAD_SIZE_GROUPS : NUM_HEAD_SIZE_GROUPS / NUM_K_HEAD_SIZE_PARTITIONS;
     const int head_size_offset_tm = SUBGROUP_SIZE * get_group_id(2) * num_head_size_groups_tm;
 
     for (int h_sub = 0; h_sub < num_head_size_groups_tm; h_sub++) {
@@ -268,24 +266,24 @@ inline void FUNC(quantize_and_save_by_channel_block_with_requantize_int4)(__glob
 
         INPUT0_COMPUTE_TYPE orig_scale[U4_ELEMS_PER_BYTE], orig_zp[U4_ELEMS_PER_BYTE];
         INPUT0_COMPUTE_TYPE max_value[U4_ELEMS_PER_BYTE], min_value[U4_ELEMS_PER_BYTE];
-        unroll_for (uint n = 0; n < U4_ELEMS_PER_BYTE; n++) {
+        unroll_for(uint n = 0; n < U4_ELEMS_PER_BYTE; n++) {
             orig_scale[n] = DECODE_INPUT0_COMPUTE_TYPE(comp_ptr[2 * n]);
             orig_zp[n] = DECODE_INPUT0_COMPUTE_TYPE(comp_ptr[2 * n + 1]);
             max_value[n] = INPUT0_VAL_MIN;
             min_value[n] = INPUT0_VAL_MAX;
         }
-        // Slot t >> 1 holds the value of token t, and this lane only ever touches tokens of its own
-        // parity, so the slot index is the uniform loop counter. One extra slot for the odd tail.
-        #define TM_PAIRS (PAGED_ATTENTION_BLOCK_SIZE / U4_ELEMS_PER_BYTE)
-        #define TM_SLOTS (TM_PAIRS + 1)
+// Slot t >> 1 holds the value of token t, and this lane only ever touches tokens of its own
+// parity, so the slot index is the uniform loop counter. One extra slot for the odd tail.
+#        define TM_PAIRS (PAGED_ATTENTION_BLOCK_SIZE / U4_ELEMS_PER_BYTE)
+#        define TM_SLOTS (TM_PAIRS + 1)
         INPUT0_COMPUTE_TYPE token_vals[U4_ELEMS_PER_BYTE][TM_SLOTS];
 
         // Previously quantized tokens: one byte carries BOTH of this lane's channels, so a pair of
         // token rows is consumed per iteration and no cross-lane traffic is needed.
-        unroll_for (uint it = 0; it < TM_PAIRS; ++it) {
+        unroll_for(uint it = 0; it < TM_PAIRS; ++it) {
             if (it < npo) {
                 const uchar packed_byte = (uchar)out_data[data_off + (U4_ELEMS_PER_BYTE * it + par) * BC_TOKEN_STRIDE];
-                unroll_for (uint n = 0; n < U4_ELEMS_PER_BYTE; n++) {
+                unroll_for(uint n = 0; n < U4_ELEMS_PER_BYTE; n++) {
                     // The shift must be on an UNSIGNED byte or the high nibble sign-extends.
                     const char u4_val = (char)((packed_byte >> (4 * n)) & 0x0F);
                     const INPUT0_COMPUTE_TYPE v = (TO_INPUT0_COMPUTE_TYPE(u4_val) - orig_zp[n]) * orig_scale[n];
@@ -299,10 +297,10 @@ inline void FUNC(quantize_and_save_by_channel_block_with_requantize_int4)(__glob
             // One old token left over, at even index token_pos_in_block - 1: both parity lanes read and range-scan it and
             // park it in slot npo; parity 1 overwrites that slot below iff the first new token (its own) lands there.
             const uchar packed_byte = (uchar)out_data[data_off + (token_pos_in_block - 1) * BC_TOKEN_STRIDE];
-            unroll_for (uint n = 0; n < U4_ELEMS_PER_BYTE; n++) {
+            unroll_for(uint n = 0; n < U4_ELEMS_PER_BYTE; n++) {
                 const char u4_val = (char)((packed_byte >> (4 * n)) & 0x0F);
                 const INPUT0_COMPUTE_TYPE v = (TO_INPUT0_COMPUTE_TYPE(u4_val) - orig_zp[n]) * orig_scale[n];
-                unroll_for (uint s = 0; s < TM_SLOTS; ++s) {
+                unroll_for(uint s = 0; s < TM_SLOTS; ++s) {
                     if (s == npo)
                         token_vals[n][s] = v;
                 }
@@ -316,9 +314,9 @@ inline void FUNC(quantize_and_save_by_channel_block_with_requantize_int4)(__glob
             const MAKE_VECTOR_TYPE(INPUT0_TYPE, 2) nv = vload2(0, in_data + in_data_offset + j * in_data_pitch + c_lo);
             // Every lane range-scans every new token, but only the owning parity keeps it; both lanes keep the odd tail.
             const bool mine = ((t % U4_ELEMS_PER_BYTE) == par) || (odd_tail && t == total - 1);
-            unroll_for (uint n = 0; n < U4_ELEMS_PER_BYTE; n++) {
+            unroll_for(uint n = 0; n < U4_ELEMS_PER_BYTE; n++) {
                 const INPUT0_COMPUTE_TYPE v = DECODE_INPUT0_COMPUTE_TYPE((n == 0) ? nv.s0 : nv.s1);
-                unroll_for (uint s = 0; s < TM_SLOTS; ++s) {
+                unroll_for(uint s = 0; s < TM_SLOTS; ++s) {
                     if (mine && s == t / U4_ELEMS_PER_BYTE)
                         token_vals[n][s] = v;
                 }
@@ -328,7 +326,7 @@ inline void FUNC(quantize_and_save_by_channel_block_with_requantize_int4)(__glob
         }
         // Union the two parity lanes' ranges. fmax/fmin are commutative and associative over these finite values, so the
         // result is bit-identical to a single lane scanning all tokens.
-        unroll_for (uint n = 0; n < U4_ELEMS_PER_BYTE; n++) {
+        unroll_for(uint n = 0; n < U4_ELEMS_PER_BYTE; n++) {
             max_value[n] = fmax(max_value[n], intel_sub_group_shuffle(max_value[n], sglid ^ half_sg));
             min_value[n] = fmin(min_value[n], intel_sub_group_shuffle(min_value[n], sglid ^ half_sg));
         }
@@ -336,8 +334,8 @@ inline void FUNC(quantize_and_save_by_channel_block_with_requantize_int4)(__glob
         // Requantize and store, expression-for-expression as the i8 requantize helper: `max_value - min_value` is a HALF
         // subtraction that is only then widened; computing it in float would change the result.
         float q_scale[U4_ELEMS_PER_BYTE], q_zp[U4_ELEMS_PER_BYTE];
-        unroll_for (uint n = 0; n < U4_ELEMS_PER_BYTE; n++) {
-            #define ACCUMULATOR_TYPE float
+        unroll_for(uint n = 0; n < U4_ELEMS_PER_BYTE; n++) {
+#        define ACCUMULATOR_TYPE float
             ACCUMULATOR_TYPE range = (max_value[n] == min_value[n]) ? (0.004) : (max_value[n] - min_value[n]);
             const ACCUMULATOR_TYPE min_range = fabs(max_value[n] * 0.1f);
             if (range <= min_range) {
@@ -345,51 +343,51 @@ inline void FUNC(quantize_and_save_by_channel_block_with_requantize_int4)(__glob
             }
             q_scale[n] = (ACCUMULATOR_TYPE)((UINT4_RANGE) / range);
             q_zp[n] = (ACCUMULATOR_TYPE)(-min_value[n] * q_scale[n]);
-            #undef ACCUMULATOR_TYPE
+#        undef ACCUMULATOR_TYPE
         }
 
         // Both parity lanes derived identical scale/zp from identical inputs, so these comp writes and the odd-tail data
         // write below are duplicate stores of the same bytes with the same values, not a race.
-        unroll_for (uint n = 0; n < U4_ELEMS_PER_BYTE; n++) {
+        unroll_for(uint n = 0; n < U4_ELEMS_PER_BYTE; n++) {
             comp_ptr[2 * n] = TO_INPUT0_TYPE(1.0f / TO_INPUT0_COMPUTE_TYPE(q_scale[n]));
             comp_ptr[2 * n + 1] = TO_INPUT0_TYPE(q_zp[n]);
         }
-#if NUM_HEAD_SIZE_GROUPS == NUM_K_HEAD_SIZE_PARTITIONS && BC_TOKEN_STRIDE >= 128 && TM_PAIRS == 8
+#        if NUM_HEAD_SIZE_GROUPS == NUM_K_HEAD_SIZE_PARTITIONS && BC_TOKEN_STRIDE >= 128 && TM_PAIRS == 8
         // GENERATE, one channel group per partition workgroup and rows of 128 bytes or more: every partition writes the
         // same lines, so each starts its stores at pair (partition % 8), read from a uchar8 with a uniform index. PREFILL
         // runs this on group 0 only, where the rotation is 0.
         uchar8 qb;
-        unroll_for (uint it = 0; it < TM_PAIRS; ++it) {
+        unroll_for(uint it = 0; it < TM_PAIRS; ++it) {
             char q[U4_ELEMS_PER_BYTE];
-            unroll_for (uint n = 0; n < U4_ELEMS_PER_BYTE; n++) {
+            unroll_for(uint n = 0; n < U4_ELEMS_PER_BYTE; n++) {
                 q[n] = (char)clamp(convert_int_rte((float)(token_vals[n][it] * q_scale[n] + q_zp[n])), 0, UINT4_RANGE);
             }
             char2 res_vec = {q[0], q[1]};
             qb[it] = cvt_int8x2_to_uint4x2(res_vec);
         }
         const uint rot = get_group_id(2) % TM_PAIRS;
-        unroll_for (uint k = 0; k < TM_PAIRS; ++k) {
+        unroll_for(uint k = 0; k < TM_PAIRS; ++k) {
             const uint itr = (k + rot) % TM_PAIRS;
             if (itr < np)
                 out_data[data_off + (U4_ELEMS_PER_BYTE * itr + par) * BC_TOKEN_STRIDE] = qb[itr];
         }
-#else
-        unroll_for (uint it = 0; it < TM_PAIRS; ++it) {
+#        else
+        unroll_for(uint it = 0; it < TM_PAIRS; ++it) {
             if (it < np) {
                 char q[U4_ELEMS_PER_BYTE];
-                unroll_for (uint n = 0; n < U4_ELEMS_PER_BYTE; n++) {
+                unroll_for(uint n = 0; n < U4_ELEMS_PER_BYTE; n++) {
                     q[n] = (char)clamp(convert_int_rte((float)(token_vals[n][it] * q_scale[n] + q_zp[n])), 0, UINT4_RANGE);
                 }
                 char2 res_vec = {q[0], q[1]};
                 out_data[data_off + (U4_ELEMS_PER_BYTE * it + par) * BC_TOKEN_STRIDE] = cvt_int8x2_to_uint4x2(res_vec);
             }
         }
-#endif
+#        endif
         if (odd_tail) {
             char q[U4_ELEMS_PER_BYTE];
-            unroll_for (uint n = 0; n < U4_ELEMS_PER_BYTE; n++) {
+            unroll_for(uint n = 0; n < U4_ELEMS_PER_BYTE; n++) {
                 INPUT0_COMPUTE_TYPE tail_val = token_vals[n][0];
-                unroll_for (uint s = 1; s < TM_SLOTS; ++s) {
+                unroll_for(uint s = 1; s < TM_SLOTS; ++s) {
                     if (s == np)
                         tail_val = token_vals[n][s];
                 }
@@ -398,21 +396,21 @@ inline void FUNC(quantize_and_save_by_channel_block_with_requantize_int4)(__glob
             char2 res_vec = {q[0], q[1]};
             out_data[data_off + (total - 1) * BC_TOKEN_STRIDE] = cvt_int8x2_to_uint4x2(res_vec);
         }
-        #undef TM_SLOTS
-        #undef TM_PAIRS
+#        undef TM_SLOTS
+#        undef TM_PAIRS
     }
 }
-#endif  // IS_INT4_COMPRESSED
+#    endif  // IS_INT4_COMPRESSED
 
-inline void FUNC(quantize_and_save_by_channel_prefill)(__global const INPUT0_TYPE* in_data,
-                                    const uint in_data_offset,
-                                    const uint in_data_pitch,
-                                    __global OUTPUT_TYPE* out_data,
-                                    const uint out_data_offset,
-                                    const uint tokens_num,
-                                    //const uint token_start_pos_key,
-                                    const uint sglid)  {
-#if IS_INT4_COMPRESSED
+inline void FUNC(quantize_and_save_by_channel_prefill)(const __global INPUT0_TYPE* in_data,
+                                                       const uint in_data_offset,
+                                                       const uint in_data_pitch,
+                                                       __global OUTPUT_TYPE* out_data,
+                                                       const uint out_data_offset,
+                                                       const uint tokens_num,
+                                                       // const uint token_start_pos_key,
+                                                       const uint sglid) {
+#    if IS_INT4_COMPRESSED
     // Same byte-column x token-parity lane mapping and constant-index rule as
     // quantize_and_save_by_channel_block_with_requantize_int4 (hence the odd tail in its own variable). The arithmetic
     // mirrors THIS function's i8 arm: scale/zp are narrowed to INPUT0_TYPE before use, unlike the requantize helper.
@@ -429,16 +427,15 @@ inline void FUNC(quantize_and_save_by_channel_prefill)(__global const INPUT0_TYP
         INPUT0_COMPUTE_TYPE input_data[U4_ELEMS_PER_BYTE][PAGED_ATTENTION_BLOCK_SIZE / U4_ELEMS_PER_BYTE];
         INPUT0_COMPUTE_TYPE tail_val[U4_ELEMS_PER_BYTE];
         INPUT0_COMPUTE_TYPE max_value[U4_ELEMS_PER_BYTE], min_value[U4_ELEMS_PER_BYTE];
-        unroll_for (uint n = 0; n < U4_ELEMS_PER_BYTE; n++) {
+        unroll_for(uint n = 0; n < U4_ELEMS_PER_BYTE; n++) {
             max_value[n] = INPUT0_VAL_MIN;
             min_value[n] = INPUT0_VAL_MAX;
         }
         // One half2 of in_data is exactly this lane's channel pair (vload2 needs 16-bit alignment only).
-        unroll_for (uint it = 0; it < PAGED_ATTENTION_BLOCK_SIZE / U4_ELEMS_PER_BYTE; ++it) {
+        unroll_for(uint it = 0; it < PAGED_ATTENTION_BLOCK_SIZE / U4_ELEMS_PER_BYTE; ++it) {
             if (it < np) {
-                const MAKE_VECTOR_TYPE(INPUT0_TYPE, 2) nv =
-                    vload2(0, in_data + in_data_offset + (U4_ELEMS_PER_BYTE * it + par) * in_data_pitch + c_lo);
-                unroll_for (uint n = 0; n < U4_ELEMS_PER_BYTE; n++) {
+                const MAKE_VECTOR_TYPE(INPUT0_TYPE, 2) nv = vload2(0, in_data + in_data_offset + (U4_ELEMS_PER_BYTE * it + par) * in_data_pitch + c_lo);
+                unroll_for(uint n = 0; n < U4_ELEMS_PER_BYTE; n++) {
                     const INPUT0_COMPUTE_TYPE v = DECODE_INPUT0_COMPUTE_TYPE((n == 0) ? nv.s0 : nv.s1);
                     input_data[n][it] = v;
                     max_value[n] = fmax(max_value[n], v);
@@ -449,9 +446,8 @@ inline void FUNC(quantize_and_save_by_channel_prefill)(__global const INPUT0_TYP
         if (odd_tail) {
             // Last token when tokens_num is odd: parity 0 owns it, but both lanes read, range-scan and store it (a duplicate
             // store of the same byte and value).
-            const MAKE_VECTOR_TYPE(INPUT0_TYPE, 2) nv =
-                vload2(0, in_data + in_data_offset + (tokens_num - 1) * in_data_pitch + c_lo);
-            unroll_for (uint n = 0; n < U4_ELEMS_PER_BYTE; n++) {
+            const MAKE_VECTOR_TYPE(INPUT0_TYPE, 2) nv = vload2(0, in_data + in_data_offset + (tokens_num - 1) * in_data_pitch + c_lo);
+            unroll_for(uint n = 0; n < U4_ELEMS_PER_BYTE; n++) {
                 const INPUT0_COMPUTE_TYPE v = DECODE_INPUT0_COMPUTE_TYPE((n == 0) ? nv.s0 : nv.s1);
                 tail_val[n] = v;
                 max_value[n] = fmax(max_value[n], v);
@@ -459,14 +455,14 @@ inline void FUNC(quantize_and_save_by_channel_prefill)(__global const INPUT0_TYP
             }
         }
         // Union the two parity lanes' ranges (bit-identical to a single lane scanning all tokens).
-        unroll_for (uint n = 0; n < U4_ELEMS_PER_BYTE; n++) {
+        unroll_for(uint n = 0; n < U4_ELEMS_PER_BYTE; n++) {
             max_value[n] = fmax(max_value[n], intel_sub_group_shuffle(max_value[n], sglid ^ half_sg));
             min_value[n] = fmin(min_value[n], intel_sub_group_shuffle(min_value[n], sglid ^ half_sg));
         }
 
         INPUT0_COMPUTE_TYPE scale[U4_ELEMS_PER_BYTE], zp[U4_ELEMS_PER_BYTE];
-        unroll_for (uint n = 0; n < U4_ELEMS_PER_BYTE; n++) {
-            #define ACCUMULATOR_TYPE float
+        unroll_for(uint n = 0; n < U4_ELEMS_PER_BYTE; n++) {
+#        define ACCUMULATOR_TYPE float
             // `max_value - min_value` is a HALF subtraction that is only then widened, as in the i8 arm.
             ACCUMULATOR_TYPE range = max_value[n] == min_value[n] ? 0.004 : max_value[n] - min_value[n];
             const ACCUMULATOR_TYPE min_range = fabs(max_value[n] * 0.1f);
@@ -475,18 +471,18 @@ inline void FUNC(quantize_and_save_by_channel_prefill)(__global const INPUT0_TYP
             ACCUMULATOR_TYPE zp_tmp = (ACCUMULATOR_TYPE)(-min_value[n] * scale_tmp);
             scale[n] = TO_INPUT0_COMPUTE_TYPE(scale_tmp);
             zp[n] = TO_INPUT0_COMPUTE_TYPE(zp_tmp);
-            #undef ACCUMULATOR_TYPE
+#        undef ACCUMULATOR_TYPE
         }
 
         // Both parity lanes derived identical scale/zp, so these are duplicate stores of the same values, not a race.
-        unroll_for (uint n = 0; n < U4_ELEMS_PER_BYTE; n++) {
+        unroll_for(uint n = 0; n < U4_ELEMS_PER_BYTE; n++) {
             comp_ptr[2 * n] = TO_INPUT0_TYPE(1.0f / scale[n]);
             comp_ptr[2 * n + 1] = TO_INPUT0_TYPE(zp[n]);
         }
-        unroll_for (uint it = 0; it < PAGED_ATTENTION_BLOCK_SIZE / U4_ELEMS_PER_BYTE; ++it) {
+        unroll_for(uint it = 0; it < PAGED_ATTENTION_BLOCK_SIZE / U4_ELEMS_PER_BYTE; ++it) {
             if (it < np) {
                 char q[U4_ELEMS_PER_BYTE];
-                unroll_for (uint n = 0; n < U4_ELEMS_PER_BYTE; n++) {
+                unroll_for(uint n = 0; n < U4_ELEMS_PER_BYTE; n++) {
                     q[n] = (char)clamp(convert_int_rte((float)(input_data[n][it] * scale[n] + zp[n])), 0, UINT4_RANGE);
                 }
                 char2 res_vec = {q[0], q[1]};
@@ -495,27 +491,27 @@ inline void FUNC(quantize_and_save_by_channel_prefill)(__global const INPUT0_TYP
         }
         if (odd_tail) {
             char q[U4_ELEMS_PER_BYTE];
-            unroll_for (uint n = 0; n < U4_ELEMS_PER_BYTE; n++) {
+            unroll_for(uint n = 0; n < U4_ELEMS_PER_BYTE; n++) {
                 q[n] = (char)clamp(convert_int_rte((float)(tail_val[n] * scale[n] + zp[n])), 0, UINT4_RANGE);
             }
             char2 res_vec = {q[0], q[1]};
             out_data[data_off + (tokens_num - 1) * BC_TOKEN_STRIDE] = cvt_int8x2_to_uint4x2(res_vec);
         }
     }
-#else
+#    else
     for (uint i = 0; i < NUM_HEAD_SIZE_GROUPS; i++) {
         uint key_in_offset_tmp = in_data_offset + i * SUBGROUP_SIZE;
         INPUT0_COMPUTE_TYPE input_data[PAGED_ATTENTION_BLOCK_SIZE];
         INPUT0_COMPUTE_TYPE max_value = INPUT0_VAL_MIN;
         INPUT0_COMPUTE_TYPE min_value = INPUT0_VAL_MAX;
         // Read 16 tokens x 16 hidden
-        unroll_for (uint token_num = 0; token_num < tokens_num; token_num++) {
+        unroll_for(uint token_num = 0; token_num < tokens_num; token_num++) {
             input_data[token_num] = DECODE_INPUT0_COMPUTE_TYPE(BLOCK_READN(INPUT0_TYPE, 1, in_data, key_in_offset_tmp + sglid));
             max_value = fmax(max_value, input_data[token_num]);
             min_value = fmin(min_value, input_data[token_num]);
             key_in_offset_tmp += in_data_pitch;
         }
-        #define ACCUMULATOR_TYPE float
+#        define ACCUMULATOR_TYPE float
         ACCUMULATOR_TYPE range = max_value == min_value ? 0.004 : max_value - min_value;
         const ACCUMULATOR_TYPE min_range = fabs(max_value * 0.1f);
         // When the range is very small, expand the range to avoid zp overflow
@@ -525,12 +521,12 @@ inline void FUNC(quantize_and_save_by_channel_prefill)(__global const INPUT0_TYP
         ACCUMULATOR_TYPE zp_tmp = (ACCUMULATOR_TYPE)(-min_value * scale_tmp) + CHAR_MIN;
         INPUT0_COMPUTE_TYPE scale = TO_INPUT0_COMPUTE_TYPE(scale_tmp);
         INPUT0_COMPUTE_TYPE zp = TO_INPUT0_COMPUTE_TYPE(zp_tmp);
-        #undef ACCUMULATOR_TYPE
+#        undef ACCUMULATOR_TYPE
 
         // Quantize and save each hidden dim: this lane's channel is i * SUBGROUP_SIZE + sglid.
         const uint channel_idx = i * SUBGROUP_SIZE + sglid;
         // store comp_data
-        INPUT0_TYPE* comp_ptr = (INPUT0_TYPE*) (&out_data[BC_COMP_OFF(out_data_offset, channel_idx)]);
+        INPUT0_TYPE* comp_ptr = (INPUT0_TYPE*)(&out_data[BC_COMP_OFF(out_data_offset, channel_idx)]);
         comp_ptr[0] = TO_INPUT0_TYPE(1.0f / scale);
         comp_ptr[1] = TO_INPUT0_TYPE(zp);
 
@@ -540,27 +536,23 @@ inline void FUNC(quantize_and_save_by_channel_prefill)(__global const INPUT0_TYP
             out_data[data_off + token_num * BC_TOKEN_STRIDE] = res;
         }
     }
-#endif  // IS_INT4_COMPRESSED
+#    endif  // IS_INT4_COMPRESSED
 }
 #endif  // IS_KEY_BY_CHANNEL
 
 REQD_SUB_GROUP_SIZE(SUBGROUP_SIZE)
-__attribute__((reqd_work_group_size(1, 1, SUBGROUP_SIZE)))
-KERNEL(pa_kv_cache_update)(
-    OPTIONAL_SHAPE_INFO_ARG
-    __global const INPUT0_TYPE* key_data,
-    __global const INPUT1_TYPE* value_data,
-    __global const INPUT2_TYPE* past_lens,
-    __global const INPUT3_TYPE* block_indices,
-    __global const INPUT4_TYPE* block_indices_begins,
-    __global const INPUT5_TYPE* subsequence_begins,
-    __global OUTPUT_TYPE* key_cache_data,
-    __global OUTPUT1_TYPE* value_cache_data,
-    const __global int* blocked_indexes_start,
-    const __global int* blocked_indexes_end,
-    const __global int* gws_seq_indexes_correspondence,
-    const int is_prefill_stage
-) {
+__attribute__((reqd_work_group_size(1, 1, SUBGROUP_SIZE))) KERNEL(pa_kv_cache_update)(OPTIONAL_SHAPE_INFO_ARG const __global INPUT0_TYPE* key_data,
+                                                                                      const __global INPUT1_TYPE* value_data,
+                                                                                      const __global INPUT2_TYPE* past_lens,
+                                                                                      const __global INPUT3_TYPE* block_indices,
+                                                                                      const __global INPUT4_TYPE* block_indices_begins,
+                                                                                      const __global INPUT5_TYPE* subsequence_begins,
+                                                                                      __global OUTPUT_TYPE* key_cache_data,
+                                                                                      __global OUTPUT1_TYPE* value_cache_data,
+                                                                                      const __global int* blocked_indexes_start,
+                                                                                      const __global int* blocked_indexes_end,
+                                                                                      const __global int* gws_seq_indexes_correspondence,
+                                                                                      const int is_prefill_stage) {
     // If the the number of new tokens equals to the number of past_lens elements,
     // then it's the 2nd+ iteration
     const uint KEY_IN_STRIDE = KV_HEADS_NUM * K_HEAD_SIZE + INPUT0_PAD_AFTER_FEATURE_NUM + INPUT0_PAD_BEFORE_FEATURE_NUM;
@@ -594,101 +586,117 @@ KERNEL(pa_kv_cache_update)(
         uint key_in_offset = INPUT0_OFFSET + seq_idx * KEY_IN_STRIDE + head_idx * K_HEAD_SIZE;
         uint value_in_offset = INPUT1_OFFSET + seq_idx * VAL_IN_STRIDE + head_idx * V_HEAD_SIZE;
 
-        #ifdef IS_KEY_BY_CHANNEL
-        uint block_k_base_offset = block_idx * KV_HEADS_NUM * phys_adjusted_k_head_size * ADJUSTED_PAGED_ATTENTION_BLOCK_SIZE + head_idx * phys_adjusted_k_head_size * ADJUSTED_PAGED_ATTENTION_BLOCK_SIZE;
-        #else // can it be shared?
-        uint block_k_base_offset = block_idx * KV_HEADS_NUM * phys_adjusted_k_head_size * PAGED_ATTENTION_BLOCK_SIZE + head_idx * phys_adjusted_k_head_size * PAGED_ATTENTION_BLOCK_SIZE;
-        #endif
-        uint block_v_base_offset = block_idx * KV_HEADS_NUM * phys_adjusted_v_head_size * PAGED_ATTENTION_BLOCK_SIZE + head_idx * phys_adjusted_v_head_size * PAGED_ATTENTION_BLOCK_SIZE;
+#ifdef IS_KEY_BY_CHANNEL
+        uint block_k_base_offset = block_idx * KV_HEADS_NUM * phys_adjusted_k_head_size * ADJUSTED_PAGED_ATTENTION_BLOCK_SIZE +
+                                   head_idx * phys_adjusted_k_head_size * ADJUSTED_PAGED_ATTENTION_BLOCK_SIZE;
+#else  // can it be shared?
+        uint block_k_base_offset = block_idx * KV_HEADS_NUM * phys_adjusted_k_head_size * PAGED_ATTENTION_BLOCK_SIZE +
+                                   head_idx * phys_adjusted_k_head_size * PAGED_ATTENTION_BLOCK_SIZE;
+#endif
+        uint block_v_base_offset = block_idx * KV_HEADS_NUM * phys_adjusted_v_head_size * PAGED_ATTENTION_BLOCK_SIZE +
+                                   head_idx * phys_adjusted_v_head_size * PAGED_ATTENTION_BLOCK_SIZE;
         // Key: the token's row of the uncompressed / i8 BY_TOKEN page (the BY_CHANNEL helpers address the page themselves)
         uint key_out_offset = block_k_base_offset + current_token_pos_in_block * KEY_TOKEN_STRIDE;
         uint value_out_offset = block_v_base_offset + current_token_pos_in_block * V_ROW_STRIDE;
 
 #if !IS_KV_COMPRESSED
-        #define READ_K_BLOCK_SIZE GENERATE_STAGE_K_BLOCK_SIZE
+#    define READ_K_BLOCK_SIZE GENERATE_STAGE_K_BLOCK_SIZE
         for (uint head_idx_index = 0; head_idx_index < K_HEAD_SIZE; head_idx_index += SUBGROUP_SIZE * READ_K_BLOCK_SIZE) {
-            #define BLOCK_READ(ptr, offset) BLOCK_READN(INPUT0_TYPE, READ_K_BLOCK_SIZE, ptr, offset);
-            #define DATA_VEC MAKE_VECTOR_TYPE(INPUT0_TYPE, READ_K_BLOCK_SIZE)
+#    define BLOCK_READ(ptr, offset) BLOCK_READN(INPUT0_TYPE, READ_K_BLOCK_SIZE, ptr, offset);
+#    define DATA_VEC                MAKE_VECTOR_TYPE(INPUT0_TYPE, READ_K_BLOCK_SIZE)
 
             DATA_VEC input_data = BLOCK_READ(key_data, key_in_offset + head_idx_index);
 
-            unroll_for (uint i = 0; i < READ_K_BLOCK_SIZE; i++) {
+            unroll_for(uint i = 0; i < READ_K_BLOCK_SIZE; i++) {
                 uint key_offset = key_out_offset + (head_idx_index + sglid + SUBGROUP_SIZE * i) * KEY_HIDDEN_STRIDE;
-                #if READ_K_BLOCK_SIZE == 1
-                    key_cache_data[key_offset] = KEY_CACHE_VALUE(input_data);
-                #else
-                    key_cache_data[key_offset] = KEY_CACHE_VALUE(input_data[i]);
-                #endif
+#    if READ_K_BLOCK_SIZE == 1
+                key_cache_data[key_offset] = KEY_CACHE_VALUE(input_data);
+#    else
+                key_cache_data[key_offset] = KEY_CACHE_VALUE(input_data[i]);
+#    endif
             }
         }
 
-        #define READ_V_BLOCK_SIZE GENERATE_STAGE_V_BLOCK_SIZE
+#    define READ_V_BLOCK_SIZE GENERATE_STAGE_V_BLOCK_SIZE
         for (uint head_idx_index = 0; head_idx_index < V_HEAD_SIZE; head_idx_index += SUBGROUP_SIZE * READ_V_BLOCK_SIZE) {
-            #define BLOCK_READ(ptr, offset) BLOCK_READN(INPUT0_TYPE, READ_V_BLOCK_SIZE, ptr, offset);
-            #define DATA_VEC MAKE_VECTOR_TYPE(INPUT0_TYPE, READ_V_BLOCK_SIZE)
+#    define BLOCK_READ(ptr, offset) BLOCK_READN(INPUT0_TYPE, READ_V_BLOCK_SIZE, ptr, offset);
+#    define DATA_VEC                MAKE_VECTOR_TYPE(INPUT0_TYPE, READ_V_BLOCK_SIZE)
 
             DATA_VEC input_data = BLOCK_READ(value_data, value_in_offset + head_idx_index);
 
-            unroll_for (uint i = 0; i < READ_V_BLOCK_SIZE; i++) {
+            unroll_for(uint i = 0; i < READ_V_BLOCK_SIZE; i++) {
                 uint value_offset = value_out_offset + head_idx_index + sglid + SUBGROUP_SIZE * i;
-                #if READ_V_BLOCK_SIZE == 1
-                    value_cache_data[value_offset] = VALUE_CACHE_VALUE(input_data);
-                #else
-                    value_cache_data[value_offset] = VALUE_CACHE_VALUE(input_data[i]);
-                #endif
+#    if READ_V_BLOCK_SIZE == 1
+                value_cache_data[value_offset] = VALUE_CACHE_VALUE(input_data);
+#    else
+                value_cache_data[value_offset] = VALUE_CACHE_VALUE(input_data[i]);
+#    endif
             }
         }
-#else // IS_KV_COMPRESSED
-        #ifdef IS_KEY_BY_CHANNEL
+#else  // IS_KV_COMPRESSED
+#    ifdef IS_KEY_BY_CHANNEL
         // key by channel
         {
-            #if IS_INT4_COMPRESSED
-                // INT4 BY_CHANNEL K: requantize existing block with new token
-                FUNC_CALL(quantize_and_save_by_channel_block_with_requantize_int4)(key_data,
-                                                                            key_in_offset,
-                                                                            KEY_IN_STRIDE,
-                                                                            key_cache_data,
-                                                                            block_k_base_offset,
-                                                                            current_token_pos_in_block,
-                                                                            1,
-                                                                            sglid,
-                                                                            0);
-            #else
-                FUNC_CALL(quantize_and_save_by_channel_block_with_requantize)(key_data,
-                                                                            key_in_offset,
-                                                                            KEY_IN_STRIDE,
-                                                                            key_cache_data,
-                                                                            block_k_base_offset,
-                                                                            current_token_pos_in_block,
-                                                                            1,
-                                                                            sglid,
-                                                                            0);
-            #endif
+#        if IS_INT4_COMPRESSED
+            // INT4 BY_CHANNEL K: requantize existing block with new token
+            FUNC_CALL(quantize_and_save_by_channel_block_with_requantize_int4)
+            (key_data, key_in_offset, KEY_IN_STRIDE, key_cache_data, block_k_base_offset, current_token_pos_in_block, 1, sglid, 0);
+#        else
+            FUNC_CALL(quantize_and_save_by_channel_block_with_requantize)
+            (key_data, key_in_offset, KEY_IN_STRIDE, key_cache_data, block_k_base_offset, current_token_pos_in_block, 1, sglid, 0);
+#        endif
         }
 
         // value per token
         if (PA_DO_V_GENERATE) {
             const uint comp_v_offset = block_v_base_offset + phys_v_head_size * PAGED_ATTENTION_BLOCK_SIZE;
             INPUT0_COMPUTE_TYPE input_data[V_HEAD_SIZE / SUBGROUP_SIZE];
-            FUNC_CALL(quantize_and_save_per_token)(value_data, value_in_offset, value_cache_data, value_out_offset, 1, comp_v_offset,
-                current_token_pos_in_block, sglid, V_HEAD_SIZE / SUBGROUP_SIZE, &input_data[0]);
+            FUNC_CALL(quantize_and_save_per_token)
+            (value_data,
+             value_in_offset,
+             value_cache_data,
+             value_out_offset,
+             1,
+             comp_v_offset,
+             current_token_pos_in_block,
+             sglid,
+             V_HEAD_SIZE / SUBGROUP_SIZE,
+             &input_data[0]);
         }
-        #else
+#    else
         // IS_KEY_BY_CHANNEL false
         {
             const uint comp_k_offset = block_k_base_offset + phys_k_head_size * PAGED_ATTENTION_BLOCK_SIZE;
             // key processing
             INPUT0_COMPUTE_TYPE input_k_data[K_HEAD_SIZE / SUBGROUP_SIZE];
-            FUNC_CALL(quantize_and_save_per_token)(key_data, key_in_offset, key_cache_data, key_out_offset, KEY_HIDDEN_STRIDE, comp_k_offset,
-                current_token_pos_in_block, sglid, K_HEAD_SIZE / SUBGROUP_SIZE, &input_k_data[0]);
+            FUNC_CALL(quantize_and_save_per_token)
+            (key_data,
+             key_in_offset,
+             key_cache_data,
+             key_out_offset,
+             KEY_HIDDEN_STRIDE,
+             comp_k_offset,
+             current_token_pos_in_block,
+             sglid,
+             K_HEAD_SIZE / SUBGROUP_SIZE,
+             &input_k_data[0]);
 
             const uint comp_v_offset = block_v_base_offset + phys_v_head_size * PAGED_ATTENTION_BLOCK_SIZE;
             INPUT0_COMPUTE_TYPE input_v_data[V_HEAD_SIZE / SUBGROUP_SIZE];
-            FUNC_CALL(quantize_and_save_per_token)(value_data, value_in_offset, value_cache_data, value_out_offset, 1, comp_v_offset,
-                current_token_pos_in_block, sglid, V_HEAD_SIZE / SUBGROUP_SIZE, &input_v_data[0]);
+            FUNC_CALL(quantize_and_save_per_token)
+            (value_data,
+             value_in_offset,
+             value_cache_data,
+             value_out_offset,
+             1,
+             comp_v_offset,
+             current_token_pos_in_block,
+             sglid,
+             V_HEAD_SIZE / SUBGROUP_SIZE,
+             &input_v_data[0]);
         }
-        #endif
-#endif // IS_KV_COMPRESSED
+#    endif
+#endif  // IS_KV_COMPRESSED
     } else {
         // 1st token
         const uint block_idx = get_global_id(0);
@@ -718,356 +726,376 @@ KERNEL(pa_kv_cache_update)(
 
         const uint block_offset = block_indices_begins[subsequence_idx] + current_block_idx;
 
-        #if defined(IS_KV_COMPRESSED) && defined(IS_KEY_BY_CHANNEL)
-            uint block_k_base_offset = block_indices[block_offset] * KV_HEADS_NUM * phys_adjusted_k_head_size * ADJUSTED_PAGED_ATTENTION_BLOCK_SIZE +
-                                    head_idx * phys_adjusted_k_head_size * ADJUSTED_PAGED_ATTENTION_BLOCK_SIZE;
-            uint key_out_offset = block_k_base_offset;
-        #else
-            uint block_k_base_offset = block_indices[block_offset] * KV_HEADS_NUM * phys_adjusted_k_head_size * PAGED_ATTENTION_BLOCK_SIZE +
-                                    head_idx * phys_adjusted_k_head_size * PAGED_ATTENTION_BLOCK_SIZE;
-            uint key_out_offset = block_k_base_offset;
-            const uint comp_k_offset = block_k_base_offset + phys_k_head_size * PAGED_ATTENTION_BLOCK_SIZE;
-            key_out_offset += token_start_pos_key * KEY_TOKEN_STRIDE;
-        #endif
+#if defined(IS_KV_COMPRESSED) && defined(IS_KEY_BY_CHANNEL)
+        uint block_k_base_offset = block_indices[block_offset] * KV_HEADS_NUM * phys_adjusted_k_head_size * ADJUSTED_PAGED_ATTENTION_BLOCK_SIZE +
+                                   head_idx * phys_adjusted_k_head_size * ADJUSTED_PAGED_ATTENTION_BLOCK_SIZE;
+        uint key_out_offset = block_k_base_offset;
+#else
+        uint block_k_base_offset = block_indices[block_offset] * KV_HEADS_NUM * phys_adjusted_k_head_size * PAGED_ATTENTION_BLOCK_SIZE +
+                                   head_idx * phys_adjusted_k_head_size * PAGED_ATTENTION_BLOCK_SIZE;
+        uint key_out_offset = block_k_base_offset;
+        const uint comp_k_offset = block_k_base_offset + phys_k_head_size * PAGED_ATTENTION_BLOCK_SIZE;
+        key_out_offset += token_start_pos_key * KEY_TOKEN_STRIDE;
+#endif
 
         uint block_v_base_offset = block_indices[block_offset] * KV_HEADS_NUM * phys_adjusted_v_head_size * PAGED_ATTENTION_BLOCK_SIZE +
-                                 head_idx * phys_adjusted_v_head_size * PAGED_ATTENTION_BLOCK_SIZE;
+                                   head_idx * phys_adjusted_v_head_size * PAGED_ATTENTION_BLOCK_SIZE;
         uint value_out_offset = block_v_base_offset + token_start_pos_val * V_ROW_STRIDE;
         const uint comp_v_offset = block_v_base_offset + phys_v_head_size * PAGED_ATTENTION_BLOCK_SIZE;
 
         if (tokens_num == PAGED_ATTENTION_BLOCK_SIZE) {
-        // block is full
-        #if defined(IS_KV_COMPRESSED) && defined(IS_KEY_BY_CHANNEL)
-            #if IS_INT4_COMPRESSED
+// block is full
+#if defined(IS_KV_COMPRESSED) && defined(IS_KEY_BY_CHANNEL)
+#    if IS_INT4_COMPRESSED
             // INT4 BY_CHANNEL: use by-channel prefill or requantize (same as INT8 BY_CHANNEL)
             {
                 if (PA_SKIP_K_PREFILL) {
                     // this workgroup only does V (test at the call site, see PA_SKIP_K_PREFILL)
                 } else if (token_start_pos_key != 0) {
                     // mixed mode: need requantize with previous tokens
-                    FUNC_CALL(quantize_and_save_by_channel_block_with_requantize_int4)(key_data,
-                                                                                key_in_offset,
-                                                                                KEY_IN_STRIDE,
-                                                                                key_cache_data,
-                                                                                block_k_base_offset,
-                                                                                token_start_pos_key,
-                                                                                tokens_num,
-                                                                                sglid,
-                                                                                1);
+                    FUNC_CALL(quantize_and_save_by_channel_block_with_requantize_int4)
+                    (key_data, key_in_offset, KEY_IN_STRIDE, key_cache_data, block_k_base_offset, token_start_pos_key, tokens_num, sglid, 1);
                 } else {
-                    FUNC_CALL(quantize_and_save_by_channel_prefill)(key_data,
-                                                                    key_in_offset,
-                                                                    KEY_IN_STRIDE,
-                                                                    key_cache_data,
-                                                                    key_out_offset,
-                                                                    tokens_num,
-                                                                    sglid);
+                    FUNC_CALL(quantize_and_save_by_channel_prefill)(key_data, key_in_offset, KEY_IN_STRIDE, key_cache_data, key_out_offset, tokens_num, sglid);
                 }
             }
             // Value per token
             // Guarded outside the loop: a test around the call would put a branch in every unrolled body.
             if (PA_DO_V_PREFILL) {
-            for (uint token_num = 0; token_num < tokens_num; token_num++) {
-                INPUT0_COMPUTE_TYPE input_data[V_HEAD_SIZE / SUBGROUP_SIZE];
-                const uint comp_v = block_v_base_offset + phys_v_head_size * PAGED_ATTENTION_BLOCK_SIZE;
-                FUNC_CALL(quantize_and_save_per_token)(value_data, value_in_offset, value_cache_data, value_out_offset, 1,
-                    comp_v, token_start_pos_val + token_num, sglid, V_HEAD_SIZE / SUBGROUP_SIZE, &input_data[0]);
-                value_in_offset += (KV_HEADS_NUM * V_HEAD_SIZE + INPUT1_PAD_AFTER_FEATURE_NUM + INPUT1_PAD_BEFORE_FEATURE_NUM);
-                value_out_offset += V_ROW_STRIDE;
+                for (uint token_num = 0; token_num < tokens_num; token_num++) {
+                    INPUT0_COMPUTE_TYPE input_data[V_HEAD_SIZE / SUBGROUP_SIZE];
+                    const uint comp_v = block_v_base_offset + phys_v_head_size * PAGED_ATTENTION_BLOCK_SIZE;
+                    FUNC_CALL(quantize_and_save_per_token)
+                    (value_data,
+                     value_in_offset,
+                     value_cache_data,
+                     value_out_offset,
+                     1,
+                     comp_v,
+                     token_start_pos_val + token_num,
+                     sglid,
+                     V_HEAD_SIZE / SUBGROUP_SIZE,
+                     &input_data[0]);
+                    value_in_offset += (KV_HEADS_NUM * V_HEAD_SIZE + INPUT1_PAD_AFTER_FEATURE_NUM + INPUT1_PAD_BEFORE_FEATURE_NUM);
+                    value_out_offset += V_ROW_STRIDE;
+                }
             }
-            }
-            #else
+#    else
             // Key by channel
             if (PA_SKIP_K_PREFILL) {
                 // this workgroup only does V (test at the call site, see PA_SKIP_K_PREFILL)
             } else if (token_start_pos_key != 0) {
                 // mixed mode => need requantize with prev tokens
-                FUNC_CALL(quantize_and_save_by_channel_block_with_requantize)(key_data,
-                                                                            key_in_offset,
-                                                                            KEY_IN_STRIDE,
-                                                                            key_cache_data,
-                                                                            block_k_base_offset,
-                                                                            token_start_pos_key,
-                                                                            tokens_num,
-                                                                            sglid,
-                                                                            1);
+                FUNC_CALL(quantize_and_save_by_channel_block_with_requantize)
+                (key_data, key_in_offset, KEY_IN_STRIDE, key_cache_data, block_k_base_offset, token_start_pos_key, tokens_num, sglid, 1);
             } else {
-                FUNC_CALL(quantize_and_save_by_channel_prefill)(key_data,
-                                                                key_in_offset,
-                                                                KEY_IN_STRIDE,
-                                                                key_cache_data,
-                                                                key_out_offset,
-                                                                tokens_num,
-                                                                sglid);
+                FUNC_CALL(quantize_and_save_by_channel_prefill)(key_data, key_in_offset, KEY_IN_STRIDE, key_cache_data, key_out_offset, tokens_num, sglid);
             }
             // Value per token
             // Guarded outside the loop: a test around the call would put a branch in every unrolled body.
             if (PA_DO_V_PREFILL) {
-            unroll_for (uint token_num = 0; token_num < tokens_num; token_num++) {
-                INPUT0_COMPUTE_TYPE input_data[V_HEAD_SIZE / SUBGROUP_SIZE];
-                FUNC_CALL(quantize_and_save_per_token)(value_data, value_in_offset, value_cache_data, value_out_offset, 1,
-                    comp_v_offset, token_num, sglid, V_HEAD_SIZE / SUBGROUP_SIZE, &input_data[0]);
-                value_in_offset += (KV_HEADS_NUM * V_HEAD_SIZE + INPUT1_PAD_AFTER_FEATURE_NUM + INPUT1_PAD_BEFORE_FEATURE_NUM);
-                value_out_offset += phys_v_head_size;
-            }
-            }
-            #endif
-        #else // !(defined(IS_KV_COMPRESSED) && defined(IS_KEY_BY_CHANNEL))
-            unroll_for (uint token_num = 0; token_num < PAGED_ATTENTION_BLOCK_SIZE; token_num++) {
-            #if !IS_KV_COMPRESSED
-            {
-                uint head_idx_index = 0;
-
-                #define READ_BLOCK_SIZE 8
-                for (; head_idx_index + (READ_BLOCK_SIZE * SUBGROUP_SIZE) <= K_HEAD_SIZE; head_idx_index += SUBGROUP_SIZE * READ_BLOCK_SIZE) {
-                    #define BLOCK_READ(ptr, offset) BLOCK_READN(INPUT0_TYPE, READ_BLOCK_SIZE, ptr, offset);
-                    #define DATA_VEC MAKE_VECTOR_TYPE(INPUT0_TYPE, READ_BLOCK_SIZE)
-
-                    DATA_VEC input_data = BLOCK_READ(key_data, key_in_offset + head_idx_index);
-
-                    unroll_for (uint i = 0; i < READ_BLOCK_SIZE; i++) {
-                        uint key_offset = key_out_offset + (head_idx_index + sglid + SUBGROUP_SIZE * i) * KEY_HIDDEN_STRIDE;
-                        key_cache_data[key_offset] = KEY_CACHE_VALUE(input_data[i]);
-                    }
-                }
-
-                #define READ_BLOCK_SIZE 4
-                for (; head_idx_index + (READ_BLOCK_SIZE * SUBGROUP_SIZE) <= K_HEAD_SIZE; head_idx_index += SUBGROUP_SIZE * READ_BLOCK_SIZE) {
-                    #define BLOCK_READ(ptr, offset) BLOCK_READN(INPUT0_TYPE, READ_BLOCK_SIZE, ptr, offset);
-                    #define DATA_VEC MAKE_VECTOR_TYPE(INPUT0_TYPE, READ_BLOCK_SIZE)
-
-                    DATA_VEC input_data = BLOCK_READ(key_data, key_in_offset + head_idx_index);
-
-                    unroll_for (uint i = 0; i < READ_BLOCK_SIZE; i++) {
-                        uint key_offset = key_out_offset + (head_idx_index + sglid + SUBGROUP_SIZE * i) * KEY_HIDDEN_STRIDE;
-                        key_cache_data[key_offset] = KEY_CACHE_VALUE(input_data[i]);
-                    }
-                }
-
-                #define READ_BLOCK_SIZE 2
-                for (; head_idx_index + (READ_BLOCK_SIZE * SUBGROUP_SIZE) <= K_HEAD_SIZE; head_idx_index += SUBGROUP_SIZE * READ_BLOCK_SIZE) {
-                    #define BLOCK_READ(ptr, offset) BLOCK_READN(INPUT0_TYPE, READ_BLOCK_SIZE, ptr, offset);
-                    #define DATA_VEC MAKE_VECTOR_TYPE(INPUT0_TYPE, READ_BLOCK_SIZE)
-
-                    DATA_VEC input_data = BLOCK_READ(key_data, key_in_offset + head_idx_index);
-
-                    unroll_for (uint i = 0; i < READ_BLOCK_SIZE; i++) {
-                        uint key_offset = key_out_offset + (head_idx_index + sglid + SUBGROUP_SIZE * i) * KEY_HIDDEN_STRIDE;
-                        key_cache_data[key_offset] = KEY_CACHE_VALUE(input_data[i]);
-                    }
-                }
-
-                #define READ_BLOCK_SIZE 1
-                for (; head_idx_index + (READ_BLOCK_SIZE * SUBGROUP_SIZE) <= K_HEAD_SIZE; head_idx_index += SUBGROUP_SIZE * READ_BLOCK_SIZE) {
-                    #define BLOCK_READ(ptr, offset) BLOCK_READN(INPUT0_TYPE, READ_BLOCK_SIZE, ptr, offset);
-                    #define DATA_VEC MAKE_VECTOR_TYPE(INPUT0_TYPE, READ_BLOCK_SIZE)
-
-                    DATA_VEC input_data = BLOCK_READ(key_data, key_in_offset + head_idx_index);
-
-                    unroll_for (uint i = 0; i < READ_BLOCK_SIZE; i++) {
-                        uint key_offset = key_out_offset + (head_idx_index + sglid + SUBGROUP_SIZE * i) * KEY_HIDDEN_STRIDE;
-                        key_cache_data[key_offset] = KEY_CACHE_VALUE(input_data);
-                    }
+                unroll_for(uint token_num = 0; token_num < tokens_num; token_num++) {
+                    INPUT0_COMPUTE_TYPE input_data[V_HEAD_SIZE / SUBGROUP_SIZE];
+                    FUNC_CALL(quantize_and_save_per_token)
+                    (value_data,
+                     value_in_offset,
+                     value_cache_data,
+                     value_out_offset,
+                     1,
+                     comp_v_offset,
+                     token_num,
+                     sglid,
+                     V_HEAD_SIZE / SUBGROUP_SIZE,
+                     &input_data[0]);
+                    value_in_offset += (KV_HEADS_NUM * V_HEAD_SIZE + INPUT1_PAD_AFTER_FEATURE_NUM + INPUT1_PAD_BEFORE_FEATURE_NUM);
+                    value_out_offset += phys_v_head_size;
                 }
             }
-            {
+#    endif
+#else  // !(defined(IS_KV_COMPRESSED) && defined(IS_KEY_BY_CHANNEL))
+            unroll_for(uint token_num = 0; token_num < PAGED_ATTENTION_BLOCK_SIZE; token_num++) {
+#    if !IS_KV_COMPRESSED
+                {
+                    uint head_idx_index = 0;
 
-                uint v_head_idx_index = 0;
+#        define READ_BLOCK_SIZE         8
+                    for (; head_idx_index + (READ_BLOCK_SIZE * SUBGROUP_SIZE) <= K_HEAD_SIZE; head_idx_index += SUBGROUP_SIZE * READ_BLOCK_SIZE) {
+#        define BLOCK_READ(ptr, offset) BLOCK_READN(INPUT0_TYPE, READ_BLOCK_SIZE, ptr, offset);
+#        define DATA_VEC                MAKE_VECTOR_TYPE(INPUT0_TYPE, READ_BLOCK_SIZE)
 
-                #define READ_BLOCK_SIZE 8
-                for (; v_head_idx_index + (READ_BLOCK_SIZE * SUBGROUP_SIZE) <= V_HEAD_SIZE; v_head_idx_index += SUBGROUP_SIZE * READ_BLOCK_SIZE) {
-                    #define BLOCK_READ(ptr, offset) BLOCK_READN(INPUT0_TYPE, READ_BLOCK_SIZE, ptr, offset);
-                    #define DATA_VEC MAKE_VECTOR_TYPE(INPUT0_TYPE, READ_BLOCK_SIZE)
+                        DATA_VEC input_data = BLOCK_READ(key_data, key_in_offset + head_idx_index);
 
-                    DATA_VEC input_data = BLOCK_READ(value_data, value_in_offset + v_head_idx_index);
+                        unroll_for(uint i = 0; i < READ_BLOCK_SIZE; i++) {
+                            uint key_offset = key_out_offset + (head_idx_index + sglid + SUBGROUP_SIZE * i) * KEY_HIDDEN_STRIDE;
+                            key_cache_data[key_offset] = KEY_CACHE_VALUE(input_data[i]);
+                        }
+                    }
 
-                    unroll_for (uint i = 0; i < READ_BLOCK_SIZE; i++) {
-                        uint value_offset = value_out_offset + v_head_idx_index + sglid + SUBGROUP_SIZE * i;
-                        value_cache_data[value_offset] = VALUE_CACHE_VALUE(input_data[i]);
+#        define READ_BLOCK_SIZE         4
+                    for (; head_idx_index + (READ_BLOCK_SIZE * SUBGROUP_SIZE) <= K_HEAD_SIZE; head_idx_index += SUBGROUP_SIZE * READ_BLOCK_SIZE) {
+#        define BLOCK_READ(ptr, offset) BLOCK_READN(INPUT0_TYPE, READ_BLOCK_SIZE, ptr, offset);
+#        define DATA_VEC                MAKE_VECTOR_TYPE(INPUT0_TYPE, READ_BLOCK_SIZE)
+
+                        DATA_VEC input_data = BLOCK_READ(key_data, key_in_offset + head_idx_index);
+
+                        unroll_for(uint i = 0; i < READ_BLOCK_SIZE; i++) {
+                            uint key_offset = key_out_offset + (head_idx_index + sglid + SUBGROUP_SIZE * i) * KEY_HIDDEN_STRIDE;
+                            key_cache_data[key_offset] = KEY_CACHE_VALUE(input_data[i]);
+                        }
+                    }
+
+#        define READ_BLOCK_SIZE         2
+                    for (; head_idx_index + (READ_BLOCK_SIZE * SUBGROUP_SIZE) <= K_HEAD_SIZE; head_idx_index += SUBGROUP_SIZE * READ_BLOCK_SIZE) {
+#        define BLOCK_READ(ptr, offset) BLOCK_READN(INPUT0_TYPE, READ_BLOCK_SIZE, ptr, offset);
+#        define DATA_VEC                MAKE_VECTOR_TYPE(INPUT0_TYPE, READ_BLOCK_SIZE)
+
+                        DATA_VEC input_data = BLOCK_READ(key_data, key_in_offset + head_idx_index);
+
+                        unroll_for(uint i = 0; i < READ_BLOCK_SIZE; i++) {
+                            uint key_offset = key_out_offset + (head_idx_index + sglid + SUBGROUP_SIZE * i) * KEY_HIDDEN_STRIDE;
+                            key_cache_data[key_offset] = KEY_CACHE_VALUE(input_data[i]);
+                        }
+                    }
+
+#        define READ_BLOCK_SIZE         1
+                    for (; head_idx_index + (READ_BLOCK_SIZE * SUBGROUP_SIZE) <= K_HEAD_SIZE; head_idx_index += SUBGROUP_SIZE * READ_BLOCK_SIZE) {
+#        define BLOCK_READ(ptr, offset) BLOCK_READN(INPUT0_TYPE, READ_BLOCK_SIZE, ptr, offset);
+#        define DATA_VEC                MAKE_VECTOR_TYPE(INPUT0_TYPE, READ_BLOCK_SIZE)
+
+                        DATA_VEC input_data = BLOCK_READ(key_data, key_in_offset + head_idx_index);
+
+                        unroll_for(uint i = 0; i < READ_BLOCK_SIZE; i++) {
+                            uint key_offset = key_out_offset + (head_idx_index + sglid + SUBGROUP_SIZE * i) * KEY_HIDDEN_STRIDE;
+                            key_cache_data[key_offset] = KEY_CACHE_VALUE(input_data);
+                        }
                     }
                 }
+                {
+                    uint v_head_idx_index = 0;
 
-                #define READ_BLOCK_SIZE 4
-                for (; v_head_idx_index + (READ_BLOCK_SIZE * SUBGROUP_SIZE) <= V_HEAD_SIZE; v_head_idx_index += SUBGROUP_SIZE * READ_BLOCK_SIZE) {
-                    #define BLOCK_READ(ptr, offset) BLOCK_READN(INPUT0_TYPE, READ_BLOCK_SIZE, ptr, offset);
-                    #define DATA_VEC MAKE_VECTOR_TYPE(INPUT0_TYPE, READ_BLOCK_SIZE)
+#        define READ_BLOCK_SIZE         8
+                    for (; v_head_idx_index + (READ_BLOCK_SIZE * SUBGROUP_SIZE) <= V_HEAD_SIZE; v_head_idx_index += SUBGROUP_SIZE * READ_BLOCK_SIZE) {
+#        define BLOCK_READ(ptr, offset) BLOCK_READN(INPUT0_TYPE, READ_BLOCK_SIZE, ptr, offset);
+#        define DATA_VEC                MAKE_VECTOR_TYPE(INPUT0_TYPE, READ_BLOCK_SIZE)
 
-                    DATA_VEC input_data = BLOCK_READ(value_data, value_in_offset + v_head_idx_index);
+                        DATA_VEC input_data = BLOCK_READ(value_data, value_in_offset + v_head_idx_index);
 
-                    unroll_for (uint i = 0; i < READ_BLOCK_SIZE; i++) {
-                        uint value_offset = value_out_offset + v_head_idx_index + sglid + SUBGROUP_SIZE * i;
-                        value_cache_data[value_offset] = VALUE_CACHE_VALUE(input_data[i]);
+                        unroll_for(uint i = 0; i < READ_BLOCK_SIZE; i++) {
+                            uint value_offset = value_out_offset + v_head_idx_index + sglid + SUBGROUP_SIZE * i;
+                            value_cache_data[value_offset] = VALUE_CACHE_VALUE(input_data[i]);
+                        }
+                    }
+
+#        define READ_BLOCK_SIZE         4
+                    for (; v_head_idx_index + (READ_BLOCK_SIZE * SUBGROUP_SIZE) <= V_HEAD_SIZE; v_head_idx_index += SUBGROUP_SIZE * READ_BLOCK_SIZE) {
+#        define BLOCK_READ(ptr, offset) BLOCK_READN(INPUT0_TYPE, READ_BLOCK_SIZE, ptr, offset);
+#        define DATA_VEC                MAKE_VECTOR_TYPE(INPUT0_TYPE, READ_BLOCK_SIZE)
+
+                        DATA_VEC input_data = BLOCK_READ(value_data, value_in_offset + v_head_idx_index);
+
+                        unroll_for(uint i = 0; i < READ_BLOCK_SIZE; i++) {
+                            uint value_offset = value_out_offset + v_head_idx_index + sglid + SUBGROUP_SIZE * i;
+                            value_cache_data[value_offset] = VALUE_CACHE_VALUE(input_data[i]);
+                        }
+                    }
+
+#        define READ_BLOCK_SIZE         2
+                    for (; v_head_idx_index + (READ_BLOCK_SIZE * SUBGROUP_SIZE) <= V_HEAD_SIZE; v_head_idx_index += SUBGROUP_SIZE * READ_BLOCK_SIZE) {
+#        define BLOCK_READ(ptr, offset) BLOCK_READN(INPUT0_TYPE, READ_BLOCK_SIZE, ptr, offset);
+#        define DATA_VEC                MAKE_VECTOR_TYPE(INPUT0_TYPE, READ_BLOCK_SIZE)
+
+                        DATA_VEC input_data = BLOCK_READ(value_data, value_in_offset + v_head_idx_index);
+
+                        unroll_for(uint i = 0; i < READ_BLOCK_SIZE; i++) {
+                            uint value_offset = value_out_offset + v_head_idx_index + sglid + SUBGROUP_SIZE * i;
+                            value_cache_data[value_offset] = VALUE_CACHE_VALUE(input_data[i]);
+                        }
+                    }
+
+#        define READ_BLOCK_SIZE         1
+                    for (; v_head_idx_index + (READ_BLOCK_SIZE * SUBGROUP_SIZE) <= V_HEAD_SIZE; v_head_idx_index += SUBGROUP_SIZE * READ_BLOCK_SIZE) {
+#        define BLOCK_READ(ptr, offset) BLOCK_READN(INPUT0_TYPE, READ_BLOCK_SIZE, ptr, offset);
+#        define DATA_VEC                MAKE_VECTOR_TYPE(INPUT0_TYPE, READ_BLOCK_SIZE)
+
+                        DATA_VEC input_data = BLOCK_READ(value_data, value_in_offset + v_head_idx_index);
+
+                        unroll_for(uint i = 0; i < READ_BLOCK_SIZE; i++) {
+                            uint value_offset = value_out_offset + v_head_idx_index + sglid + SUBGROUP_SIZE * i;
+                            value_cache_data[value_offset] = VALUE_CACHE_VALUE(input_data);
+                        }
                     }
                 }
+#    else   // IS_KV_COMPRESSED
+                {
+                    // Key per token
+                    INPUT0_COMPUTE_TYPE input_k_data[K_HEAD_SIZE / SUBGROUP_SIZE];
+                    FUNC_CALL(quantize_and_save_per_token)
+                    (key_data,
+                     key_in_offset,
+                     key_cache_data,
+                     key_out_offset,
+                     KEY_HIDDEN_STRIDE,
+                     comp_k_offset,
+                     token_num,
+                     sglid,
+                     K_HEAD_SIZE / SUBGROUP_SIZE,
+                     &input_k_data[0]);
 
-                #define READ_BLOCK_SIZE 2
-                for (; v_head_idx_index + (READ_BLOCK_SIZE * SUBGROUP_SIZE) <= V_HEAD_SIZE; v_head_idx_index += SUBGROUP_SIZE * READ_BLOCK_SIZE) {
-                    #define BLOCK_READ(ptr, offset) BLOCK_READN(INPUT0_TYPE, READ_BLOCK_SIZE, ptr, offset);
-                    #define DATA_VEC MAKE_VECTOR_TYPE(INPUT0_TYPE, READ_BLOCK_SIZE)
-
-                    DATA_VEC input_data = BLOCK_READ(value_data, value_in_offset + v_head_idx_index);
-
-                    unroll_for (uint i = 0; i < READ_BLOCK_SIZE; i++) {
-                        uint value_offset = value_out_offset + v_head_idx_index + sglid + SUBGROUP_SIZE * i;
-                        value_cache_data[value_offset] = VALUE_CACHE_VALUE(input_data[i]);
-                    }
+                    // Value per token
+                    INPUT0_COMPUTE_TYPE input_v_data[V_HEAD_SIZE / SUBGROUP_SIZE];
+                    FUNC_CALL(quantize_and_save_per_token)
+                    (value_data,
+                     value_in_offset,
+                     value_cache_data,
+                     value_out_offset,
+                     1,
+                     comp_v_offset,
+                     token_num,
+                     sglid,
+                     V_HEAD_SIZE / SUBGROUP_SIZE,
+                     &input_v_data[0]);
                 }
-
-
-                #define READ_BLOCK_SIZE 1
-                for (; v_head_idx_index + (READ_BLOCK_SIZE * SUBGROUP_SIZE) <= V_HEAD_SIZE; v_head_idx_index += SUBGROUP_SIZE * READ_BLOCK_SIZE) {
-                    #define BLOCK_READ(ptr, offset) BLOCK_READN(INPUT0_TYPE, READ_BLOCK_SIZE, ptr, offset);
-                    #define DATA_VEC MAKE_VECTOR_TYPE(INPUT0_TYPE, READ_BLOCK_SIZE)
-
-                    DATA_VEC input_data = BLOCK_READ(value_data, value_in_offset + v_head_idx_index);
-
-                    unroll_for (uint i = 0; i < READ_BLOCK_SIZE; i++) {
-                        uint value_offset = value_out_offset + v_head_idx_index + sglid + SUBGROUP_SIZE * i;
-                        value_cache_data[value_offset] = VALUE_CACHE_VALUE(input_data);
-                    }
-                }
-            }
-            #else // IS_KV_COMPRESSED
-            {
-                // Key per token
-                INPUT0_COMPUTE_TYPE input_k_data[K_HEAD_SIZE / SUBGROUP_SIZE];
-                FUNC_CALL(quantize_and_save_per_token)(key_data, key_in_offset, key_cache_data, key_out_offset, KEY_HIDDEN_STRIDE,
-                    comp_k_offset, token_num, sglid, K_HEAD_SIZE / SUBGROUP_SIZE, &input_k_data[0]);
-
-                // Value per token
-                INPUT0_COMPUTE_TYPE input_v_data[V_HEAD_SIZE / SUBGROUP_SIZE];
-                FUNC_CALL(quantize_and_save_per_token)(value_data, value_in_offset, value_cache_data, value_out_offset, 1,
-                    comp_v_offset, token_num, sglid, V_HEAD_SIZE / SUBGROUP_SIZE, &input_v_data[0]);
-            }
-            #endif // IS_KV_COMPRESSED
+#    endif  // IS_KV_COMPRESSED
                 key_in_offset += (KV_HEADS_NUM * K_HEAD_SIZE + INPUT0_PAD_AFTER_FEATURE_NUM + INPUT0_PAD_BEFORE_FEATURE_NUM);
                 key_out_offset += KEY_TOKEN_STRIDE;
                 value_in_offset += (KV_HEADS_NUM * V_HEAD_SIZE + INPUT1_PAD_AFTER_FEATURE_NUM + INPUT1_PAD_BEFORE_FEATURE_NUM);
                 value_out_offset += V_ROW_STRIDE;
             }
-        #endif // !(defined(IS_KV_COMPRESSED) && defined(IS_KEY_BY_CHANNEL))
+#endif      // !(defined(IS_KV_COMPRESSED) && defined(IS_KEY_BY_CHANNEL))
         } else {
-        #if defined(IS_KV_COMPRESSED) && defined(IS_KEY_BY_CHANNEL)
-            #if IS_INT4_COMPRESSED
+#if defined(IS_KV_COMPRESSED) && defined(IS_KEY_BY_CHANNEL)
+#    if IS_INT4_COMPRESSED
             // INT4 BY_CHANNEL: use by-channel requantize (same as INT8 BY_CHANNEL path)
             {
                 if (PA_SKIP_K_PREFILL) {
                     // this workgroup only does V (test at the call site, see PA_SKIP_K_PREFILL)
                 } else if (token_start_pos_key != 0) {
-                    FUNC_CALL(quantize_and_save_by_channel_block_with_requantize_int4)(key_data,
-                                                                                key_in_offset,
-                                                                                KEY_IN_STRIDE,
-                                                                                key_cache_data,
-                                                                                block_k_base_offset,
-                                                                                token_start_pos_key,
-                                                                                tokens_num,
-                                                                                sglid,
-                                                                                1);
+                    FUNC_CALL(quantize_and_save_by_channel_block_with_requantize_int4)
+                    (key_data, key_in_offset, KEY_IN_STRIDE, key_cache_data, block_k_base_offset, token_start_pos_key, tokens_num, sglid, 1);
                 } else {
-                    FUNC_CALL(quantize_and_save_by_channel_prefill)(key_data,
-                                                                    key_in_offset,
-                                                                    KEY_IN_STRIDE,
-                                                                    key_cache_data,
-                                                                    key_out_offset,
-                                                                    tokens_num,
-                                                                    sglid);
+                    FUNC_CALL(quantize_and_save_by_channel_prefill)(key_data, key_in_offset, KEY_IN_STRIDE, key_cache_data, key_out_offset, tokens_num, sglid);
                 }
             }
 
             // value processing per token
             // Guarded outside the loop: a test around the call would put a branch in every unrolled body.
             if (PA_DO_V_PREFILL) {
-            for (uint token_num = 0; token_num < tokens_num; token_num++) {
-                INPUT0_COMPUTE_TYPE input_data[V_HEAD_SIZE / SUBGROUP_SIZE];
-                const uint comp_v = block_v_base_offset + phys_v_head_size * PAGED_ATTENTION_BLOCK_SIZE;
-                FUNC_CALL(quantize_and_save_per_token)(value_data, value_in_offset, value_cache_data, value_out_offset, 1,
-                    comp_v, token_start_pos_val + token_num, sglid, V_HEAD_SIZE / SUBGROUP_SIZE, &input_data[0]);
-                value_in_offset += (KV_HEADS_NUM * V_HEAD_SIZE + INPUT1_PAD_AFTER_FEATURE_NUM + INPUT1_PAD_BEFORE_FEATURE_NUM);
-                value_out_offset += V_ROW_STRIDE;
+                for (uint token_num = 0; token_num < tokens_num; token_num++) {
+                    INPUT0_COMPUTE_TYPE input_data[V_HEAD_SIZE / SUBGROUP_SIZE];
+                    const uint comp_v = block_v_base_offset + phys_v_head_size * PAGED_ATTENTION_BLOCK_SIZE;
+                    FUNC_CALL(quantize_and_save_per_token)
+                    (value_data,
+                     value_in_offset,
+                     value_cache_data,
+                     value_out_offset,
+                     1,
+                     comp_v,
+                     token_start_pos_val + token_num,
+                     sglid,
+                     V_HEAD_SIZE / SUBGROUP_SIZE,
+                     &input_data[0]);
+                    value_in_offset += (KV_HEADS_NUM * V_HEAD_SIZE + INPUT1_PAD_AFTER_FEATURE_NUM + INPUT1_PAD_BEFORE_FEATURE_NUM);
+                    value_out_offset += V_ROW_STRIDE;
+                }
             }
-            }
-            #else
+#    else
             // key processing by channel
             if (PA_SKIP_K_PREFILL) {
                 // this workgroup only does V (test at the call site, see PA_SKIP_K_PREFILL)
             } else if (token_start_pos_key != 0) {
                 // mixed mode => need requantize with prev tokens
-                FUNC_CALL(quantize_and_save_by_channel_block_with_requantize)(key_data,
-                                                                            key_in_offset,
-                                                                            KEY_IN_STRIDE,
-                                                                            key_cache_data,
-                                                                            block_k_base_offset,
-                                                                            token_start_pos_key,
-                                                                            tokens_num,
-                                                                            sglid,
-                                                                            1);
+                FUNC_CALL(quantize_and_save_by_channel_block_with_requantize)
+                (key_data, key_in_offset, KEY_IN_STRIDE, key_cache_data, block_k_base_offset, token_start_pos_key, tokens_num, sglid, 1);
             } else {
-                FUNC_CALL(quantize_and_save_by_channel_prefill)(key_data,
-                                                                key_in_offset,
-                                                                KEY_IN_STRIDE,
-                                                                key_cache_data,
-                                                                key_out_offset,
-                                                                tokens_num,
-                                                                sglid);
+                FUNC_CALL(quantize_and_save_by_channel_prefill)(key_data, key_in_offset, KEY_IN_STRIDE, key_cache_data, key_out_offset, tokens_num, sglid);
             }
 
             // value processing per token
             // Guarded outside the loop: a test around the call would put a branch in every unrolled body.
             if (PA_DO_V_PREFILL) {
-            for (uint token_num = 0; token_num < tokens_num; token_num++) {
-                INPUT0_COMPUTE_TYPE input_data[V_HEAD_SIZE / SUBGROUP_SIZE];
-                FUNC_CALL(quantize_and_save_per_token)(value_data, value_in_offset, value_cache_data, value_out_offset, 1,
-                    comp_v_offset, token_start_pos_val + token_num, sglid, V_HEAD_SIZE / SUBGROUP_SIZE, &input_data[0]);
-                value_in_offset += (KV_HEADS_NUM * V_HEAD_SIZE + INPUT1_PAD_AFTER_FEATURE_NUM + INPUT1_PAD_BEFORE_FEATURE_NUM);
-                value_out_offset += phys_v_head_size;
+                for (uint token_num = 0; token_num < tokens_num; token_num++) {
+                    INPUT0_COMPUTE_TYPE input_data[V_HEAD_SIZE / SUBGROUP_SIZE];
+                    FUNC_CALL(quantize_and_save_per_token)
+                    (value_data,
+                     value_in_offset,
+                     value_cache_data,
+                     value_out_offset,
+                     1,
+                     comp_v_offset,
+                     token_start_pos_val + token_num,
+                     sglid,
+                     V_HEAD_SIZE / SUBGROUP_SIZE,
+                     &input_data[0]);
+                    value_in_offset += (KV_HEADS_NUM * V_HEAD_SIZE + INPUT1_PAD_AFTER_FEATURE_NUM + INPUT1_PAD_BEFORE_FEATURE_NUM);
+                    value_out_offset += phys_v_head_size;
+                }
             }
-            }
-            #endif
-        #else // defined(IS_KV_COMPRESSED) && defined(IS_KEY_BY_CHANNEL)
+#    endif
+#else  // defined(IS_KV_COMPRESSED) && defined(IS_KEY_BY_CHANNEL)
             for (uint token_num = 0; token_num < tokens_num; token_num++) {
                 uint head_idx_index = 0;
 
-            #if !IS_KV_COMPRESSED
-                #define READ_BLOCK_SIZE 1
-                #define BLOCK_READ(ptr, offset) BLOCK_READN(INPUT0_TYPE, READ_BLOCK_SIZE, ptr, offset);
-                #define DATA_VEC MAKE_VECTOR_TYPE(INPUT0_TYPE, READ_BLOCK_SIZE)
-                for (uint head_idx_index = 0; head_idx_index + (READ_BLOCK_SIZE * SUBGROUP_SIZE) <= K_HEAD_SIZE; head_idx_index += SUBGROUP_SIZE * READ_BLOCK_SIZE) {
+#    if !IS_KV_COMPRESSED
+#        define READ_BLOCK_SIZE         1
+#        define BLOCK_READ(ptr, offset) BLOCK_READN(INPUT0_TYPE, READ_BLOCK_SIZE, ptr, offset);
+#        define DATA_VEC                MAKE_VECTOR_TYPE(INPUT0_TYPE, READ_BLOCK_SIZE)
+                for (uint head_idx_index = 0; head_idx_index + (READ_BLOCK_SIZE * SUBGROUP_SIZE) <= K_HEAD_SIZE;
+                     head_idx_index += SUBGROUP_SIZE * READ_BLOCK_SIZE) {
                     DATA_VEC input_data = BLOCK_READ(key_data, key_in_offset + head_idx_index);
 
-                    unroll_for (uint i = 0; i < READ_BLOCK_SIZE; i++) {
+                    unroll_for(uint i = 0; i < READ_BLOCK_SIZE; i++) {
                         uint key_offset = key_out_offset + (head_idx_index + sglid + SUBGROUP_SIZE * i) * KEY_HIDDEN_STRIDE;
                         key_cache_data[key_offset] = KEY_CACHE_VALUE(input_data);
                     }
                 }
 
-                for (uint head_idx_index = 0; head_idx_index + (READ_BLOCK_SIZE * SUBGROUP_SIZE) <= V_HEAD_SIZE; head_idx_index += SUBGROUP_SIZE * READ_BLOCK_SIZE) {
+                for (uint head_idx_index = 0; head_idx_index + (READ_BLOCK_SIZE * SUBGROUP_SIZE) <= V_HEAD_SIZE;
+                     head_idx_index += SUBGROUP_SIZE * READ_BLOCK_SIZE) {
                     DATA_VEC input_data = BLOCK_READ(value_data, value_in_offset + head_idx_index);
 
-                    unroll_for (uint i = 0; i < READ_BLOCK_SIZE; i++) {
+                    unroll_for(uint i = 0; i < READ_BLOCK_SIZE; i++) {
                         uint value_offset = value_out_offset + head_idx_index + sglid + SUBGROUP_SIZE * i;
                         value_cache_data[value_offset] = VALUE_CACHE_VALUE(input_data);
                     }
                 }
 
-            #else // IS_KV_COMPRESSED
+#    else   // IS_KV_COMPRESSED
                 {
                     // key processing
                     INPUT0_COMPUTE_TYPE input_k_data[K_HEAD_SIZE / SUBGROUP_SIZE];
-                    FUNC_CALL(quantize_and_save_per_token)(key_data, key_in_offset, key_cache_data, key_out_offset, KEY_HIDDEN_STRIDE,
-                        comp_k_offset, token_start_pos_key + token_num, sglid, K_HEAD_SIZE / SUBGROUP_SIZE, &input_k_data[0]);
+                    FUNC_CALL(quantize_and_save_per_token)
+                    (key_data,
+                     key_in_offset,
+                     key_cache_data,
+                     key_out_offset,
+                     KEY_HIDDEN_STRIDE,
+                     comp_k_offset,
+                     token_start_pos_key + token_num,
+                     sglid,
+                     K_HEAD_SIZE / SUBGROUP_SIZE,
+                     &input_k_data[0]);
 
                     // value processing
                     INPUT0_COMPUTE_TYPE input_v_data[V_HEAD_SIZE / SUBGROUP_SIZE];
-                    FUNC_CALL(quantize_and_save_per_token)(value_data, value_in_offset, value_cache_data, value_out_offset, 1,
-                        comp_v_offset, token_start_pos_val + token_num, sglid, V_HEAD_SIZE / SUBGROUP_SIZE, &input_v_data[0]);
+                    FUNC_CALL(quantize_and_save_per_token)
+                    (value_data,
+                     value_in_offset,
+                     value_cache_data,
+                     value_out_offset,
+                     1,
+                     comp_v_offset,
+                     token_start_pos_val + token_num,
+                     sglid,
+                     V_HEAD_SIZE / SUBGROUP_SIZE,
+                     &input_v_data[0]);
                 }
-            #endif // IS_KV_COMPRESSED
+#    endif  // IS_KV_COMPRESSED
                 key_in_offset += (KV_HEADS_NUM * K_HEAD_SIZE + INPUT0_PAD_AFTER_FEATURE_NUM + INPUT0_PAD_BEFORE_FEATURE_NUM);
                 key_out_offset += KEY_TOKEN_STRIDE;
                 value_in_offset += (KV_HEADS_NUM * V_HEAD_SIZE + INPUT1_PAD_AFTER_FEATURE_NUM + INPUT1_PAD_BEFORE_FEATURE_NUM);
                 value_out_offset += V_ROW_STRIDE;
             }
-        #endif // defined(IS_KV_COMPRESSED) && defined(IS_KEY_BY_CHANNEL)
+#endif      // defined(IS_KV_COMPRESSED) && defined(IS_KEY_BY_CHANNEL)
         }
     }
 }

@@ -2,14 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "include/batch_headers/fetch_data.cl"
 #include "include/batch_headers/bf16_utils.cl"
+#include "include/batch_headers/fetch_data.cl"
 
 // SINK_DATA_T of a bf16 sink is ushort (its bits); widen it to float instead of converting the integer.
 #if SINK_IS_BF16
-#  define SINK_VAL(x) as_float(((uint)(x)) << 16)
+#    define SINK_VAL(x) as_float(((uint)(x)) << 16)
 #else
-#  define SINK_VAL(x) (x)
+#    define SINK_VAL(x) (x)
 #endif
 
 // For bf16 the raw storage is ushort and requires bit-reinterpretation (not a numeric convert)
@@ -21,39 +21,39 @@
 // pair (TYPE_SIZE == 2 && !IS_FP) uniquely identifies bf16 without matching fp16.
 
 #if INPUT0_TYPE_SIZE == 2 && !INPUT0_IS_FP
-    #define INPUT0_COMPUTE_T   ACCUMULATOR_TYPE
-    #define LOAD_INPUT0(v)     _convert_as_bfloat16_float(v)
+#    define INPUT0_COMPUTE_T ACCUMULATOR_TYPE
+#    define LOAD_INPUT0(v)   _convert_as_bfloat16_float(v)
 #else
-    #define INPUT0_COMPUTE_T   INPUT0_TYPE
-    #define LOAD_INPUT0(v)     (v)
+#    define INPUT0_COMPUTE_T INPUT0_TYPE
+#    define LOAD_INPUT0(v)   (v)
 #endif
 
 #if INPUT1_TYPE_SIZE == 2 && !INPUT1_IS_FP
-    #define INPUT1_COMPUTE_T   ACCUMULATOR_TYPE
-    #define LOAD_INPUT1(v)     _convert_as_bfloat16_float(v)
+#    define INPUT1_COMPUTE_T ACCUMULATOR_TYPE
+#    define LOAD_INPUT1(v)   _convert_as_bfloat16_float(v)
 #else
-    #define INPUT1_COMPUTE_T   INPUT1_TYPE
-    #define LOAD_INPUT1(v)     (v)
+#    define INPUT1_COMPUTE_T INPUT1_TYPE
+#    define LOAD_INPUT1(v)   (v)
 #endif
 
 #if INPUT2_TYPE_SIZE == 2 && !INPUT2_IS_FP
-    #define INPUT2_COMPUTE_T   ACCUMULATOR_TYPE
-    #define LOAD_INPUT2(v)     _convert_as_bfloat16_float(v)
+#    define INPUT2_COMPUTE_T ACCUMULATOR_TYPE
+#    define LOAD_INPUT2(v)   _convert_as_bfloat16_float(v)
 #else
-    #define INPUT2_COMPUTE_T   INPUT2_TYPE
-    #define LOAD_INPUT2(v)     (v)
+#    define INPUT2_COMPUTE_T INPUT2_TYPE
+#    define LOAD_INPUT2(v)   (v)
 #endif
 
 // attn_mask input (INPUT3) - same treatment as Q/K/V: bit-reinterpret bf16 storage,
 // identity load for the remaining supported (numerically usable) mask types.
 #ifdef INPUT3_TYPE
-#if INPUT3_TYPE_SIZE == 2 && !INPUT3_IS_FP
-    #define INPUT3_COMPUTE_T   ACCUMULATOR_TYPE
-    #define LOAD_INPUT3(v)     _convert_as_bfloat16_float(v)
-#else
-    #define INPUT3_COMPUTE_T   INPUT3_TYPE
-    #define LOAD_INPUT3(v)     (v)
-#endif
+#    if INPUT3_TYPE_SIZE == 2 && !INPUT3_IS_FP
+#        define INPUT3_COMPUTE_T ACCUMULATOR_TYPE
+#        define LOAD_INPUT3(v)   _convert_as_bfloat16_float(v)
+#    else
+#        define INPUT3_COMPUTE_T INPUT3_TYPE
+#        define LOAD_INPUT3(v)   (v)
+#    endif
 #endif
 
 // Output store: for bf16 we bit-reinterpret the float accumulator into a ushort payload; for
@@ -62,19 +62,19 @@
 // INPUTi_COMPUTE_T pattern above). TO_OUTPUT_COMPUTE_T() is the corresponding numeric convert
 // for scalar/literal values populating an OUTPUT_COMPUTE_T variable.
 #if OUTPUT_TYPE_SIZE == 2 && !OUTPUT_IS_FP
-    #define OUTPUT_COMPUTE_T          ACCUMULATOR_TYPE
-    #define TO_OUTPUT_COMPUTE_T(v)    convert_float(v)
-    #define STORE_OUTPUT(v)           _convert_bfloat16_as_ushort(v)
-    #define OUTPUT_COMPUTE_VAL_ZERO   ACCUMULATOR_VAL_ZERO
-    #define OUTPUT_COMPUTE_VAL_ONE    ACCUMULATOR_VAL_ONE
-    #define OUTPUT_COMPUTE_VAL_MIN    ACCUMULATOR_VAL_MIN
+#    define OUTPUT_COMPUTE_T        ACCUMULATOR_TYPE
+#    define TO_OUTPUT_COMPUTE_T(v)  convert_float(v)
+#    define STORE_OUTPUT(v)         _convert_bfloat16_as_ushort(v)
+#    define OUTPUT_COMPUTE_VAL_ZERO ACCUMULATOR_VAL_ZERO
+#    define OUTPUT_COMPUTE_VAL_ONE  ACCUMULATOR_VAL_ONE
+#    define OUTPUT_COMPUTE_VAL_MIN  ACCUMULATOR_VAL_MIN
 #else
-    #define OUTPUT_COMPUTE_T          OUTPUT_TYPE
-    #define TO_OUTPUT_COMPUTE_T(v)    TO_OUTPUT_TYPE(v)
-    #define STORE_OUTPUT(v)           TO_OUTPUT_TYPE(v)
-    #define OUTPUT_COMPUTE_VAL_ZERO   OUTPUT_VAL_ZERO
-    #define OUTPUT_COMPUTE_VAL_ONE    OUTPUT_VAL_ONE
-    #define OUTPUT_COMPUTE_VAL_MIN    OUTPUT_VAL_MIN
+#    define OUTPUT_COMPUTE_T        OUTPUT_TYPE
+#    define TO_OUTPUT_COMPUTE_T(v)  TO_OUTPUT_TYPE(v)
+#    define STORE_OUTPUT(v)         TO_OUTPUT_TYPE(v)
+#    define OUTPUT_COMPUTE_VAL_ZERO OUTPUT_VAL_ZERO
+#    define OUTPUT_COMPUTE_VAL_ONE  OUTPUT_VAL_ONE
+#    define OUTPUT_COMPUTE_VAL_MIN  OUTPUT_VAL_MIN
 #endif
 
 // query_input   [batch, heads_num, q_len, head_size]
@@ -92,15 +92,15 @@ inline uint FUNC(get_input0_index_nt)(OPTIONAL_SHAPE_INFO_ARG uint b, uint f, ui
 #if INPUT0_SIMPLE
     return GET_DATA_INDEX_6D_SAFE(INPUT0, b, f, w, z, y, x);
 #else
-#if INPUT0_DIMS == 4
+#    if INPUT0_DIMS == 4
     return INPUT0_GET_INDEX_SAFE(b, f, y, x);
-#elif INPUT0_DIMS == 5
+#    elif INPUT0_DIMS == 5
     return INPUT0_GET_INDEX_SAFE(b, f, z, y, x);
-#elif INPUT0_DIMS == 6
+#    elif INPUT0_DIMS == 6
     return INPUT0_GET_INDEX_SAFE(b, f, w, z, y, x);
-#else
-#   error sdpa_ref.cl : Unsupported input 0 format
-#endif
+#    else
+#        error sdpa_ref.cl : Unsupported input 0 format
+#    endif
 #endif
 }
 
@@ -119,15 +119,15 @@ inline uint FUNC(get_input1_index_nt)(OPTIONAL_SHAPE_INFO_ARG uint b, uint f, ui
 #if INPUT1_SIMPLE
     return GET_DATA_INDEX_6D_SAFE(INPUT1, b, f, w, z, y, x);
 #else
-#if INPUT1_DIMS == 4
+#    if INPUT1_DIMS == 4
     return INPUT1_GET_INDEX_SAFE(b, f, y, x);
-#elif INPUT1_DIMS == 5
+#    elif INPUT1_DIMS == 5
     return INPUT1_GET_INDEX_SAFE(b, f, z, y, x);
-#elif INPUT1_DIMS == 6
+#    elif INPUT1_DIMS == 6
     return INPUT1_GET_INDEX_SAFE(b, f, w, z, y, x);
-#else
-#   error sdpa_ref.cl : Unsupported input 1 format
-#endif
+#    else
+#        error sdpa_ref.cl : Unsupported input 1 format
+#    endif
 #endif
 }
 
@@ -146,15 +146,15 @@ inline uint FUNC(get_input2_index_nt)(OPTIONAL_SHAPE_INFO_ARG uint b, uint f, ui
 #if INPUT2_SIMPLE
     return GET_DATA_INDEX_6D_SAFE(INPUT2, b, f, w, z, y, x);
 #else
-#if INPUT2_DIMS == 4
+#    if INPUT2_DIMS == 4
     return INPUT2_GET_INDEX_SAFE(b, f, y, x);
-#elif INPUT2_DIMS == 5
+#    elif INPUT2_DIMS == 5
     return INPUT2_GET_INDEX_SAFE(b, f, z, y, x);
-#elif INPUT2_DIMS == 6
+#    elif INPUT2_DIMS == 6
     return INPUT2_GET_INDEX_SAFE(b, f, w, z, y, x);
-#else
-#   error sdpa_ref.cl : Unsupported input 1 format
-#endif
+#    else
+#        error sdpa_ref.cl : Unsupported input 1 format
+#    endif
 #endif
 }
 
@@ -168,11 +168,11 @@ inline uint FUNC(get_input2_index)(OPTIONAL_SHAPE_INFO_ARG uint b, uint f, uint 
 
 #ifdef BEAM_TABLE_TYPE
 inline uint FUNC(get_bt_index_nt)(OPTIONAL_SHAPE_INFO_ARG uint b, uint f, uint w, uint z, uint y, uint x) {
-#if BEAM_TABLE_SIMPLE
+#    if BEAM_TABLE_SIMPLE
     return GET_DATA_INDEX_6D_SAFE(BEAM_TABLE, b, f, w, z, y, x);
-#else
-#   error sdpa_ref.cl : Unsupported beam table format
-#endif
+#    else
+#        error sdpa_ref.cl : Unsupported beam table format
+#    endif
 }
 
 inline uint FUNC(get_bt_index_key)(OPTIONAL_SHAPE_INFO_ARG uint b, uint f, uint w, uint z, uint y, uint x) {
@@ -189,58 +189,55 @@ inline uint FUNC(get_bt_index_value)(OPTIONAL_SHAPE_INFO_ARG uint b, uint f, uin
 // are indexed at channel / 2 and the nibble is unpacked (i4: two's complement). INPUT1_SIZE_X is head_size / 2 there.
 #define PER_CHANNEL_INT4 (IS_KV_COMPRESSED && COMPRESSED_PER_CHANNEL && IS_INT4_COMPRESSED)
 #if PER_CHANNEL_INT4
-    #define KV_INT4_VALUE(packed, ch) \
+#    define KV_INT4_VALUE(packed, ch) \
         (IS_INT4_SIGNED ? ((int)(((uint)(uchar)(packed) >> (((ch) & 1) * 4)) & 0xFu) ^ 8) - 8 : (int)(((uint)(uchar)(packed) >> (((ch) & 1) * 4)) & 0xFu))
 #endif
 #define HAS_KV_CACHE_ZP_INPUT USE_ASYMMETRIC_QUANTIZATION && !COMBINE_SCALES_AND_ZP
 
 #if IS_KV_COMPRESSED
-#if COMPRESSED_PER_CHANNEL
-    // [B or 1, KV heads or 1, 1, head size]: the channel x of this batch and KV head (0 where that dim is 1).
-    #define GET_COMPRESSION_INDEX(INPUT, b, f, y, x) \
-        GET_DATA_INDEX(INPUT, ((INPUT##_BATCH_NUM == 1) ? 0 : (b)), ((INPUT##_FEATURE_NUM == 1) ? 0 : (f)), 0, (x))
-#elif COMPRESSED_PER_HEAD
-    #define GET_COMPRESSION_INDEX(INPUT, b, f, y, x) GET_DATA_INDEX(INPUT, (b), (f), (y), (0));
-#else
-    #define GET_COMPRESSION_INDEX(INPUT, b, f, y, x) GET_DATA_INDEX(INPUT, (b), (0), (y), (0));
-#endif
+#    if COMPRESSED_PER_CHANNEL
+// [B or 1, KV heads or 1, 1, head size]: the channel x of this batch and KV head (0 where that dim is 1).
+#        define GET_COMPRESSION_INDEX(INPUT, b, f, y, x) \
+            GET_DATA_INDEX(INPUT, ((INPUT##_BATCH_NUM == 1) ? 0 : (b)), ((INPUT##_FEATURE_NUM == 1) ? 0 : (f)), 0, (x))
+#    elif COMPRESSED_PER_HEAD
+#        define GET_COMPRESSION_INDEX(INPUT, b, f, y, x) GET_DATA_INDEX(INPUT, (b), (f), (y), (0));
+#    else
+#        define GET_COMPRESSION_INDEX(INPUT, b, f, y, x) GET_DATA_INDEX(INPUT, (b), (0), (y), (0));
+#    endif
 #endif
 #if HAS_SCALE_INPUT
 // Scale always occupies the fixed SCALE input slot (index 4) of the SDPA primitive,
 // regardless of whether the attention-mask input is actually used at runtime
 // (a placeholder attn_mask input is still present whenever scale is provided).
-#define SCALE_TYPE INPUT4_TYPE
+#    define SCALE_TYPE INPUT4_TYPE
 #endif
 
-KERNEL(sdpa_ref)(
-    OPTIONAL_SHAPE_INFO_ARG
-    const __global INPUT0_TYPE* query_input,
-    const __global INPUT1_TYPE* key_input,
-    const __global INPUT2_TYPE* value_input,
+KERNEL(sdpa_ref)
+(OPTIONAL_SHAPE_INFO_ARG const __global INPUT0_TYPE* query_input,
+ const __global INPUT1_TYPE* key_input,
+ const __global INPUT2_TYPE* value_input,
 #if HAS_ATTN_MASK_INPUT
-    const __global INPUT3_TYPE* attn_mask,
+ const __global INPUT3_TYPE* attn_mask,
 #endif
 #if HAS_SCALE_INPUT
-    const __global half* scale,
+ const __global half* scale,
 #endif
 #ifdef HAS_SINK_INPUT
-    global SINK_DATA_T *sink_ptr,
+ global SINK_DATA_T* sink_ptr,
 #endif
-    __global OUTPUT_TYPE* output,
+ __global OUTPUT_TYPE* output,
 #if IS_KV_COMPRESSED
-    const __global KEY_COMPRESSION_SCALE_TYPE* key_scale,
-    const __global VALUE_COMPRESSION_SCALE_TYPE* val_scale,
-#if HAS_KV_CACHE_ZP_INPUT
-    const __global KEY_COMPRESSION_ZP_TYPE* key_zp,
-    const __global VALUE_COMPRESSION_ZP_TYPE* val_zp,
-#endif
+ const __global KEY_COMPRESSION_SCALE_TYPE* key_scale,
+ const __global VALUE_COMPRESSION_SCALE_TYPE* val_scale,
+#    if HAS_KV_CACHE_ZP_INPUT
+ const __global KEY_COMPRESSION_ZP_TYPE* key_zp,
+ const __global VALUE_COMPRESSION_ZP_TYPE* val_zp,
+#    endif
 #endif
 #ifdef BEAM_TABLE_TYPE
-    const __global BEAM_TABLE_TYPE* beam_table,
+ const __global BEAM_TABLE_TYPE* beam_table,
 #endif
-    __global OUTPUT_COMPUTE_T* tmp_buf
-)
-{
+ __global OUTPUT_COMPUTE_T* tmp_buf) {
     const uint batch_idx = get_global_id(0);
     const uint b0 = batch_idx / NUM_HEADS; /* BATCH dim */
     const uint b1 = batch_idx % NUM_HEADS; /* HEADS_NUM dim */
@@ -286,18 +283,18 @@ KERNEL(sdpa_ref)(
                 const uint comp_offset = GET_COMPRESSION_INDEX(KEY_COMPRESSION_SCALE, b_idx, b1 / BROADCAST_GROUP_SIZE, s, h);
                 KEY_COMPRESSION_SCALE_COMPUTE_TYPE comp_scale = DECODE_KEY_COMPRESSION_SCALE_COMPUTE_TYPE(key_scale[comp_offset]);
 
-#if USE_ASYMMETRIC_QUANTIZATION && HAS_KV_CACHE_ZP_INPUT
+#    if USE_ASYMMETRIC_QUANTIZATION && HAS_KV_CACHE_ZP_INPUT
                 KEY_COMPRESSION_SCALE_COMPUTE_TYPE comp_zp = TO_KEY_COMPRESSION_SCALE_COMPUTE_TYPE(DECODE_KEY_COMPRESSION_ZP_COMPUTE_TYPE(key_zp[comp_offset]));
-#elif USE_ASYMMETRIC_QUANTIZATION
+#    elif USE_ASYMMETRIC_QUANTIZATION
                 KEY_COMPRESSION_SCALE_COMPUTE_TYPE comp_zp = DECODE_KEY_COMPRESSION_SCALE_COMPUTE_TYPE(key_scale[comp_offset + 1]);
-#else
+#    else
                 KEY_COMPRESSION_SCALE_COMPUTE_TYPE comp_zp = 0;
-#endif
-#if PER_CHANNEL_INT4
+#    endif
+#    if PER_CHANNEL_INT4
                 KEY_COMPRESSION_SCALE_COMPUTE_TYPE k_val = (KV_INT4_VALUE(k_val_packed, h) - comp_zp) * comp_scale;
-#else
+#    else
                 KEY_COMPRESSION_SCALE_COMPUTE_TYPE k_val = (k_val_packed - comp_zp) * comp_scale;
-#endif
+#    endif
 
 #else
                 INPUT1_COMPUTE_T k_val = LOAD_INPUT1(k_val_packed);
@@ -309,29 +306,27 @@ KERNEL(sdpa_ref)(
             acc *= scale_val;
 #endif
 
-            uint tmp_buf_offset = b0 * (NUM_HEADS * TARGET_SEQ_LEN * SOURCE_SEQ_LEN) +
-                                  b1 * (TARGET_SEQ_LEN * SOURCE_SEQ_LEN) +
-                                  target_seq_idx * (SOURCE_SEQ_LEN) + s;
+            uint tmp_buf_offset =
+                b0 * (NUM_HEADS * TARGET_SEQ_LEN * SOURCE_SEQ_LEN) + b1 * (TARGET_SEQ_LEN * SOURCE_SEQ_LEN) + target_seq_idx * (SOURCE_SEQ_LEN) + s;
             tmp_buf[tmp_buf_offset] = acc;
         }
 
         ACCUMULATOR_TYPE qk_max = ACCUMULATOR_VAL_MIN;
         for (uint s = 0; s < SOURCE_SEQ_LEN /* seq_len */; s++) {
-            uint tmp_buf_offset = b0 * (NUM_HEADS * TARGET_SEQ_LEN * SOURCE_SEQ_LEN) +
-                                  b1 * (TARGET_SEQ_LEN * SOURCE_SEQ_LEN) +
-                                  target_seq_idx * (SOURCE_SEQ_LEN) + s;
+            uint tmp_buf_offset =
+                b0 * (NUM_HEADS * TARGET_SEQ_LEN * SOURCE_SEQ_LEN) + b1 * (TARGET_SEQ_LEN * SOURCE_SEQ_LEN) + target_seq_idx * (SOURCE_SEQ_LEN) + s;
 #if IS_CAUSAL
-            #if !IS_PAGED_ATTENTION && CAUSAL_MASK_LOWER_RIGHT
-                const uint causal_offset = max(0, (int)SOURCE_SEQ_LEN - (int)TARGET_SEQ_LEN);
-            #else
-                const uint causal_offset = 0;
-            #endif
-            #if SLIDING_WINDOW_SIZE != 0
-                const bool masked = s > target_seq_idx + causal_offset ||
-                                    (target_seq_idx + causal_offset >= SLIDING_WINDOW_SIZE && s < target_seq_idx + causal_offset - SLIDING_WINDOW_SIZE + 1);
-            #else
-                const bool masked = s > target_seq_idx + causal_offset;
-            #endif
+#    if !IS_PAGED_ATTENTION && CAUSAL_MASK_LOWER_RIGHT
+            const uint causal_offset = max(0, (int)SOURCE_SEQ_LEN - (int)TARGET_SEQ_LEN);
+#    else
+            const uint causal_offset = 0;
+#    endif
+#    if SLIDING_WINDOW_SIZE != 0
+            const bool masked = s > target_seq_idx + causal_offset ||
+                                (target_seq_idx + causal_offset >= SLIDING_WINDOW_SIZE && s < target_seq_idx + causal_offset - SLIDING_WINDOW_SIZE + 1);
+#    else
+            const bool masked = s > target_seq_idx + causal_offset;
+#    endif
             OUTPUT_COMPUTE_T attn_mask_val = masked ? OUTPUT_COMPUTE_VAL_MIN : OUTPUT_COMPUTE_VAL_ZERO;
 #elif !IS_CAUSAL && HAS_ATTN_MASK_INPUT
             uint attn_mask_offset = INPUT3_GET_INDEX_SAFE(b0, b1, target_seq_idx, s);
@@ -346,16 +341,15 @@ KERNEL(sdpa_ref)(
             tmp_buf[tmp_buf_offset] = qk_val;
 
             qk_max = ACCUMULATOR_MAX_FUNC(qk_max, TO_ACCUMULATOR_TYPE(qk_val));
-            #ifdef HAS_SINK_INPUT
+#ifdef HAS_SINK_INPUT
             qk_max = ACCUMULATOR_MAX_FUNC(qk_max, TO_ACCUMULATOR_TYPE(SINK_VAL(sink_ptr[b1])));
-            #endif
+#endif
         }
 
         ACCUMULATOR_TYPE exp_sum = ACCUMULATOR_VAL_ZERO;
         for (uint s = 0; s < SOURCE_SEQ_LEN /* seq_len */; s++) {
-            uint tmp_buf_offset = b0 * (NUM_HEADS * TARGET_SEQ_LEN * SOURCE_SEQ_LEN) +
-                                  b1 * (TARGET_SEQ_LEN * SOURCE_SEQ_LEN) +
-                                  target_seq_idx * (SOURCE_SEQ_LEN) + s;
+            uint tmp_buf_offset =
+                b0 * (NUM_HEADS * TARGET_SEQ_LEN * SOURCE_SEQ_LEN) + b1 * (TARGET_SEQ_LEN * SOURCE_SEQ_LEN) + target_seq_idx * (SOURCE_SEQ_LEN) + s;
 
             ACCUMULATOR_TYPE qk_val = tmp_buf[tmp_buf_offset];
             ACCUMULATOR_TYPE val = native_exp(qk_val - qk_max);
@@ -363,20 +357,19 @@ KERNEL(sdpa_ref)(
 
             tmp_buf[tmp_buf_offset] = val;
         }
-        #ifdef HAS_SINK_INPUT
+#ifdef HAS_SINK_INPUT
         ACCUMULATOR_TYPE val = native_exp(TO_ACCUMULATOR_TYPE(SINK_VAL(sink_ptr[b1]) - qk_max));
         exp_sum += val;
-        #endif
+#endif
 
         const ACCUMULATOR_TYPE inv_sum = ACCUMULATOR_VAL_ONE / exp_sum;
 #if OUTPUT_TYPE_SIZE == 2 && OUTPUT_IS_FP
-        // Work around observed FP16 scratch normalization errors in unrolled code.
-        #pragma unroll 1
+// Work around observed FP16 scratch normalization errors in unrolled code.
+#    pragma unroll 1
 #endif
         for (uint s = 0; s < SOURCE_SEQ_LEN /* seq_len */; s++) {
-            uint tmp_buf_offset = b0 * (NUM_HEADS * TARGET_SEQ_LEN * SOURCE_SEQ_LEN) +
-                                  b1 * (TARGET_SEQ_LEN * SOURCE_SEQ_LEN) +
-                                  target_seq_idx * (SOURCE_SEQ_LEN) + s;
+            uint tmp_buf_offset =
+                b0 * (NUM_HEADS * TARGET_SEQ_LEN * SOURCE_SEQ_LEN) + b1 * (TARGET_SEQ_LEN * SOURCE_SEQ_LEN) + target_seq_idx * (SOURCE_SEQ_LEN) + s;
 
             ACCUMULATOR_TYPE qk_val = tmp_buf[tmp_buf_offset];
             ACCUMULATOR_TYPE val = qk_val * inv_sum;
@@ -388,9 +381,8 @@ KERNEL(sdpa_ref)(
 
     OUTPUT_COMPUTE_T acc = OUTPUT_COMPUTE_VAL_ZERO;
     for (uint s = 0; s < SOURCE_SEQ_LEN /* seq_len */; s++) {
-        uint tmp_buf_offset = b0 * (NUM_HEADS * TARGET_SEQ_LEN * SOURCE_SEQ_LEN) +
-                              b1 * (TARGET_SEQ_LEN * SOURCE_SEQ_LEN) +
-                              target_seq_idx * (SOURCE_SEQ_LEN) + s;
+        uint tmp_buf_offset =
+            b0 * (NUM_HEADS * TARGET_SEQ_LEN * SOURCE_SEQ_LEN) + b1 * (TARGET_SEQ_LEN * SOURCE_SEQ_LEN) + target_seq_idx * (SOURCE_SEQ_LEN) + s;
 
 #ifdef BEAM_TABLE_TYPE
         uint b_idx = beam_table[FUNC_CALL(get_bt_index_value)(OPTIONAL_SHAPE_INFO_TENSOR b0, b1, 0, 0, s, head_size_idx)];
@@ -408,18 +400,18 @@ KERNEL(sdpa_ref)(
         const uint comp_offset = GET_COMPRESSION_INDEX(VALUE_COMPRESSION_SCALE, b_idx, b1 / BROADCAST_GROUP_SIZE, s, head_size_idx);
         VALUE_COMPRESSION_SCALE_COMPUTE_TYPE comp_scale = DECODE_VALUE_COMPRESSION_SCALE_COMPUTE_TYPE(val_scale[comp_offset]);
 
-#if USE_ASYMMETRIC_QUANTIZATION && HAS_KV_CACHE_ZP_INPUT
+#    if USE_ASYMMETRIC_QUANTIZATION && HAS_KV_CACHE_ZP_INPUT
         VALUE_COMPRESSION_SCALE_COMPUTE_TYPE comp_zp = TO_VALUE_COMPRESSION_SCALE_COMPUTE_TYPE(DECODE_VALUE_COMPRESSION_ZP_COMPUTE_TYPE(val_zp[comp_offset]));
-#elif USE_ASYMMETRIC_QUANTIZATION
+#    elif USE_ASYMMETRIC_QUANTIZATION
         VALUE_COMPRESSION_SCALE_COMPUTE_TYPE comp_zp = DECODE_VALUE_COMPRESSION_SCALE_COMPUTE_TYPE(val_scale[comp_offset + 1]);
-#else
+#    else
         VALUE_COMPRESSION_SCALE_COMPUTE_TYPE comp_zp = 0;
-#endif
-#if PER_CHANNEL_INT4
+#    endif
+#    if PER_CHANNEL_INT4
         VALUE_COMPRESSION_SCALE_COMPUTE_TYPE value = (KV_INT4_VALUE(value_packed, head_size_idx) - comp_zp) * comp_scale;
-#else
+#    else
         VALUE_COMPRESSION_SCALE_COMPUTE_TYPE value = (value_packed - comp_zp) * comp_scale;
-#endif
+#    endif
 #else
         INPUT2_COMPUTE_T value = LOAD_INPUT2(value_packed);
 #endif
