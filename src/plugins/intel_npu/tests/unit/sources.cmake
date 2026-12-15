@@ -100,7 +100,7 @@ set(OV_NPU_UNIT_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/vm/virtual_machine_parse.cpp
     ${CMAKE_CURRENT_LIST_DIR}/vm/vm_value_helpers.hpp
     ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/backend/src/zero_backend.cpp
-    ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/backend/src/zero_device.cpp
+    ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/backend/src/zero_engine_device.cpp
     ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/backend/src/zero_dynamic_infer_request.cpp
     ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/backend/src/zero_dynamic_pipeline.cpp
     ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/backend/src/zero_infer_request.cpp

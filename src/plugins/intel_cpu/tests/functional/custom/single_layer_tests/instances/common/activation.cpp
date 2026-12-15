@@ -93,6 +93,21 @@ const auto basicCasesSnippets5D = ::testing::Combine(
 
 INSTANTIATE_TEST_SUITE_P(smoke_Activation5D_Snippets_CPU, ActivationLayerCPUTest, basicCasesSnippets5D, ActivationLayerCPUTest::getTestCaseName);
 
+const auto scalarToVectorSnippetsCases =
+    ::testing::Combine(::testing::Values(std::vector<InputShape>{{{1, -1}, {{1, 1}, {1, 29}}}}),
+                       ::testing::Values(activationShapes()),
+                       ::testing::Values(std::make_pair(utils::ActivationTypes::Abs, std::vector<float>{})),
+                       ::testing::Values(ov::element::f32),
+                       ::testing::Values(ov::element::f32),
+                       ::testing::Values(ov::element::f32),
+                       ::testing::Values(emptyCPUSpec),
+                       ::testing::Values(true));
+
+INSTANTIATE_TEST_SUITE_P(smoke_Activation_SnippetsScalarToVector,
+                         ActivationLayerCPUTest,
+                         scalarToVectorSnippetsCases,
+                         ActivationLayerCPUTest::getTestCaseName);
+
 const auto dynamicMathBasicCases = ::testing::Combine(
     ::testing::ValuesIn(dynamicMathBasic()),
     ::testing::Values(activationShapes()),

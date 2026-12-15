@@ -76,6 +76,7 @@ set(GPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/mem_reset_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/memory_dependency_set_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/nodes_ordering_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/module_tests/ocl_v2_impl_base_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/primitive_comparison_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/command_list_and_recorder_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/remote_tensor_test.cpp
@@ -222,6 +223,7 @@ set(GPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/grid_sample_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/group_normalization_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/hash_key_gpu_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/test_cases/histc_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/istft_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/loop_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/lrn_gpu_test.cpp
@@ -356,6 +358,7 @@ set(GPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/transformations/fuse_avg_down_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/fuse_atan2_decomposed_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/fuse_grouped_depth_to_space_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/transformations/fuse_hadamard_fc_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/fuse_moe_router_scale_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/fuse_moe_router_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/fuse_moe_shared_expert_test.cpp
