@@ -111,7 +111,7 @@ jobs:
             --ignore=${INSTALL_TEST_DIR}/pyopenvino/tests/test_utils/test_utils.py
 
       - name: Python API Tests -- numpy<2.0.0
-        if: ${{ fromJSON(inputs.affected-components).Python_API.test && inputs.python-version != '3.14t' && inputs.python-version != '3.15' && inputs.python-version != '3.15t' }} # Explanation for `3.14t` is in the 178162 ticket; numpy 1.26 has no Python 3.15 wheels
+        if: ${{ fromJSON(inputs.affected-components).Python_API.test && inputs.python-version!= '3.14' && inputs.python-version != '3.14t' && inputs.python-version != '3.15' && inputs.python-version != '3.15t' }} # Explanation for `3.14t` is in the 178162 ticket; numpy 1.26 has no Python 3.15 wheels
         run: |
           python3 -m pip uninstall -y numpy
           python3 -m pip install "numpy~=1.26.0"

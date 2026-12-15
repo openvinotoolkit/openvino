@@ -695,7 +695,7 @@ jobs:
     defaults:
       run:
         shell: powershell
-    runs-on: [ self-hosted, Windows, ov-dmz-59 ]
+    runs-on: [ self-hosted, Windows, ov-dmz-31 ]
     env:
       INSTALL_DIR: "${{ github.workspace }}\\install"
       INSTALL_TEST_DIR: "${{ github.workspace }}\\install\\tests"
