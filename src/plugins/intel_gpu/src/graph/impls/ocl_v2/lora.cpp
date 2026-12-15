@@ -970,6 +970,14 @@ public:
             return {};
         }
 
+        // The buffer holds intermediate results of the optimized kernels, sized for their work-groups. The reference
+        // kernels, which run whenever is_optimized_kernel_supported() is false (always on a device without sub-groups),
+        // use none, and a rank they run may not fit that sizing: max_work_group_size / (rank * LoRA count) below is 0
+        // once the fused ranks exceed max_work_group_size.
+        if (!is_optimized_kernel_supported(params)) {
+            return {};
+        }
+
         size_t lora_count = LoraRefBase<>::get_lora_count(params);
 
         if (LoraOptBase<>::is_first_token(params)) {
