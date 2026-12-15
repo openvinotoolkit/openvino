@@ -195,7 +195,8 @@ def _structural_key(gm, args, options=None):
             # Counted separately from placeholders, which reorder across traces.
             node_id[node] = f"n{op_i}"
             op_i += 1
-        parts.append(f"nph={ph_i}")
+        # Shape-agnostic: int placeholders are stripped, and re-traces may lift one per equal-size tensor or share one.
+        parts.append(f"nph={sum(1 for v in ph_label.values() if v != 'phI') if ph_label else ph_i}")
     except Exception:
         parts = [str(id(gm))]
     # Scope reuse to one model: same-architecture models differ only in weights.
