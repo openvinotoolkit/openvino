@@ -108,6 +108,7 @@ std::optional<MemoryPtr> acl_fc_executor::convertWeightPrecision(const MemoryPtr
 
     auto aclWeightsConverter = std::make_shared<acl_fc_executor::ACLWeightsConverter>();
     if (aclWeightsConverter->update(memoryArgs)) {
+        aclWeightsConverter->update();
         aclWeightsConverter->execute(memoryArgs);
         return memoryArgs.at(ARG_DST);
     }
@@ -404,7 +405,7 @@ arm_compute::Status acl_fc_executor::ACLWeightFormatGenerator::validateTensorsIn
 
 ACLFunction acl_fc_executor::ACLWeightFormatGenerator::configureFunction(
     [[maybe_unused]] const ACLTensors& aclMemoryTensors) {
-    return nullptr;
+    return std::make_unique<arm_compute::NEFullyConnectedLayer>();
 }
 
 }  // namespace ov::intel_cpu

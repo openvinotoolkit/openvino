@@ -64,11 +64,9 @@ public:
         return false;
     }
 
-#if defined(OV_CPU_WITH_ACL)
-    void update(MemoryUpdate mode) override {
-        m_executors[m_implId]->update(mode);
+    void update() override {
+        m_executors[m_implId]->update();
     }
-#endif
 
     void execute(const MemoryArgs& memory) override {
         m_executors[m_implId]->execute(memory);

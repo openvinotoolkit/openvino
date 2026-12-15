@@ -507,7 +507,6 @@ void Convolution::initSupportedPrimitiveDescriptors() {
     }
 
     m_attrs.isGraphQuantized = context->isGraphQuantized();
-    m_attrs.isDynamic = isDynamicNode();
     m_attrs.fcSemantic = false;
     m_attrs.constantWeights = getParentEdgeAt(WEIGHTS)->getParent()->isConstant();
     m_attrs.hasCustomImplPriorities = !customImplPriorities.empty();
@@ -776,15 +775,6 @@ void Convolution::prepareParams() {
     executor->update(m_memory);
 }
 
-#if defined(OV_CPU_WITH_ACL)
-void Convolution::updateExecutorMemory() {
-    if (!isDynamicNode() || isExecutable()) {
-        const auto& executor = withSumBroadcast ? fallbackExecutor : m_executor;
-        executor->update(Executor::MemoryUpdate{});
-    }
-}
-#endif
-
 void Convolution::redefineOutputMemory(const std::vector<VectorDims>& newOutputShapes) {
     if (!withSum) {  // fast path
         Node::redefineOutputMemory(newOutputShapes);
@@ -814,6 +804,7 @@ void Convolution::redefineOutputMemory(const std::vector<VectorDims>& newOutputS
 void Convolution::execute([[maybe_unused]] const dnnl::stream& strm) {
     const auto& executor = withSumBroadcast ? fallbackExecutor : m_executor;
     assert(executor);
+    executor->update();
     executor->execute(m_memory);
 }
 

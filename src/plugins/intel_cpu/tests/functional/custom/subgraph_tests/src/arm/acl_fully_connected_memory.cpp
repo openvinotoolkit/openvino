@@ -2,22 +2,20 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#ifdef OV_CPU_WITH_ACL
+#include <gmock/gmock.h>
 
-#    include <gmock/gmock.h>
+#include <algorithm>
+#include <cstddef>
+#include <memory>
+#include <string>
+#include <vector>
 
-#    include <algorithm>
-#    include <cstddef>
-#    include <memory>
-#    include <string>
-#    include <vector>
-
-#    include "openvino/op/add.hpp"
-#    include "openvino/op/constant.hpp"
-#    include "openvino/op/matmul.hpp"
-#    include "openvino/op/parameter.hpp"
-#    include "openvino/openvino.hpp"
-#    include "openvino/runtime/exec_model_info.hpp"
+#include "openvino/op/add.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/matmul.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/openvino.hpp"
+#include "openvino/runtime/exec_model_info.hpp"
 
 namespace ov::test {
 namespace {
@@ -134,5 +132,3 @@ TEST(smoke_AclFullyConnectedMemory, RebindsDynamicInputWithAndWithoutReshape) {
 
 }  // namespace
 }  // namespace ov::test
-
-#endif  // OV_CPU_WITH_ACL

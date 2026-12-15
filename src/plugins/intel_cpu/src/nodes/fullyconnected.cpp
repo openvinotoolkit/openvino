@@ -384,14 +384,6 @@ void FullyConnected::prepareParams() {
     getSelectedPrimitiveDescriptor()->setImplementationType(executor->implType());
 }
 
-#if defined(OV_CPU_WITH_ACL)
-void FullyConnected::updateExecutorMemory() {
-    if (!isDynamicNode() || isExecutable()) {
-        executor->update(Executor::MemoryUpdate{});
-    }
-}
-#endif
-
 void FullyConnected::initTensorParallelSync() {
     if (tp_cfg.enable_tensor_parallel) {
         tp_cfg.id = tp_cfg.sub_memory->get_memory_id(tp_cfg.w_rank);
@@ -506,6 +498,7 @@ void FullyConnected::execTensorParallelSync() {
 void FullyConnected::execute([[maybe_unused]] const dnnl::stream& strm) {
     initTensorParallelSync();
 
+    executor->update();
     executor->execute(memory);
 
     execTensorParallelSync();
@@ -675,7 +668,6 @@ void FullyConnected::initSupportedPrimitiveDescriptors() {
                                                         context->getConfig().fcSparseWeiDecompressionRate);
     attrs.dynamicQuantizationGroupSize = context->getConfig().fcDynamicQuantizationGroupSize;
     attrs.modelType = context->getConfig().modelType;
-    attrs.isDynamic = isDynamicNode();
 
     attrs.dqScales = getDQScales();
     attrs.postOps = getPostOps(fusedWith);

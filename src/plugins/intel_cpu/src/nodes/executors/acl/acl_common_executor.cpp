@@ -70,8 +70,6 @@ static std::shared_ptr<arm_compute::Tensor> initTensor(const std::shared_ptr<arm
     return aclMemory;
 }
 
-ACLCommonExecutor::ACLCommonExecutor(bool isDynamic) : m_isDynamic(isDynamic) {}
-
 bool ACLCommonExecutor::update(const MemoryArgs& memory) {
     // Initialize ACL tensors params
     ACLShapes aclMemoryShapes;
@@ -115,22 +113,16 @@ bool ACLCommonExecutor::update(const MemoryArgs& memory) {
     configureThreadSafe([&] {
         iFunction = configureFunction(aclMemoryTensors);
     });
-    if (iFunction) {
-        for (const auto& [arg, cpuMemory] : memory) {
-            const auto index = argConvert.at(arg);
-            if (aclTensorAttrs.memoryUsageIndicator[index]) {
-                m_tensorMemory.push_back({arg, aclMemoryTensors[index].get(), cpuMemory});
-            }
-        }
-        // Shape inference can resize shared buffers while dynamic parameters are updated.
-        if (!m_isDynamic) {
-            update(MemoryUpdate{});
+    for (const auto& [arg, cpuMemory] : memory) {
+        const auto index = argConvert.at(arg);
+        if (aclTensorAttrs.memoryUsageIndicator[index]) {
+            m_tensorMemory.push_back({arg, aclMemoryTensors[index].get(), cpuMemory});
         }
     }
     return true;
 }
 
-void ACLCommonExecutor::update([[maybe_unused]] MemoryUpdate mode) {
+void ACLCommonExecutor::update() {
     OPENVINO_ASSERT(iFunction, "ACLCommonExecutor: function is not configured");
     for (const auto& [arg, tensor, cpuMemory] : m_tensorMemory) {
         if (auto* data = cpuMemory->getData(); data != tensor->buffer()) {

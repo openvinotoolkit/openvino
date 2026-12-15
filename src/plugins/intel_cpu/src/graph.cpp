@@ -1616,9 +1616,6 @@ inline void Graph::ExecuteNode(const NodePtr& node, SyncInferRequest* request, i
         request->throw_if_canceled();
     }
 
-#if defined(OV_CPU_WITH_ACL)
-    node->updateExecutorMemory();
-#endif
     node->execute(m_stream, numaId);
 }
 

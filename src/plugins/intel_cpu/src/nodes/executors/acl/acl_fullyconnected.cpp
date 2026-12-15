@@ -68,8 +68,7 @@ static void initFCAttrs(const FCAttrs& attrs,
 
 ACLFullyConnectedExecutor::ACLFullyConnectedExecutor(const FCAttrs& attrs,
                                                      const MemoryArgs& memory,
-                                                     const ExecutorContext::CPtr& context)
-    : ACLCommonExecutor(attrs.isDynamic) {
+                                                     const ExecutorContext::CPtr& context) {
     initFCAttrs(attrs, aclTensorAttrs, aclfcAttrs, memory, fullyConnectedLayerInfo);
     packedWeights =
         acl_fc_executor::prepareWeightMemory(memory, context, attrs, aclfcAttrs, expectedWeightFormat, weiTensorInfo);

@@ -39,17 +39,15 @@ struct ACLTensorAttrs {
 
 class ACLCommonExecutor : public Executor {
 public:
-    explicit ACLCommonExecutor(bool isDynamic = false);
     virtual void updateTensorsShapes(ACLShapes& aclMemoryShapes) = 0;
     virtual arm_compute::Status validateTensorsInfo(const ACLInfos& aclMemoryInfos) = 0;
-    // Return nullptr when update only prepares tensor metadata.
     virtual ACLFunction configureFunction(const ACLTensors& aclMemoryTensors) = 0;
     [[nodiscard]] impl_desc_type implType() const override {
         return impl_desc_type::acl;
     }
     void execute(const MemoryArgs& memory) override;
     bool update(const MemoryArgs& memory) override;
-    void update(MemoryUpdate mode) override;
+    void update() override;
     arm_compute::TensorInfo& getTensorInfo(ACLArgs index) {
         return *aclMemoryInfos[index].get();
     }
@@ -68,7 +66,6 @@ private:
         MemoryPtr memory;
     };
 
-    const bool m_isDynamic;
     ACLTensors aclMemoryTensors;
     ACLInfos aclMemoryInfos;
     std::vector<TensorMemory> m_tensorMemory;

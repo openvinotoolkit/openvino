@@ -492,9 +492,6 @@ public:
     void executeStatic(const dnnl::stream& strm, int numaId = -1);
     void updateShapes();
     void updateDynamicParams();
-#if defined(OV_CPU_WITH_ACL)
-    virtual void updateExecutorMemory() {}
-#endif
     void executeDynamic(const dnnl::stream& strm, int numaId = -1);
     virtual void redefineOutputMemory(const std::vector<VectorDims>& newOutputShapes);
     void redefineOutputMemory(size_t port, const VectorDims& new_output_shape) const;
