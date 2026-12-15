@@ -3,13 +3,12 @@
 //
 #include "transformations/fp16_compression/mark_math_before_discontinuous_ops_to_keep_f16_rounding.hpp"
 
-#include <gtest/gtest.h>
-
 #include <functional>
 #include <string>
 #include <tuple>
 #include <vector>
 
+#include "common_test_utils/ov_test_utils.hpp"
 #include "openvino/core/model.hpp"
 #include "openvino/op/acos.hpp"
 #include "openvino/op/acosh.hpp"
@@ -35,7 +34,6 @@
 #include "openvino/op/softplus.hpp"
 #include "openvino/op/softsign.hpp"
 #include "openvino/op/tan.hpp"
-#include "openvino/pass/manager.hpp"
 #include "transformations/rt_info/keep_f16_rounding.hpp"
 
 namespace {
@@ -98,8 +96,6 @@ const std::vector<NodeBuilder> math_builders = {
     unary<ov::op::v3::Atanh>(),
     unary<ov::op::v0::Tan>(),
     unary<ov::op::v0::Sign>(),
-    unary<ov::op::v4::SoftPlus>(),
-    unary<ov::op::v9::SoftSign>(),
     with_two_constants<ov::op::v0::Selu>(1.67326f, 1.0507f),
     with_two_constants<ov::op::v0::HardSigmoid>(0.2f, 0.5f),
 };
@@ -121,34 +117,63 @@ std::string math_name(const NodeBuilder& build_math) {
     return build_math(input)->get_type_name();
 }
 
-// Builds Parameter -> Producer -> Consumer, runs the pass and tells whether the Producer was marked.
-// No other node may be marked, and the pass must not change any element type.
-bool producer_marked(const NodeBuilder& build_producer,
-                     const NodeBuilder& build_consumer,
-                     ov::element::Type type = ov::element::f16) {
+// SoftPlus and SoftSign run in the CPU Eltwise node, which does not read the attribute, so they are not marked.
+const std::vector<NodeBuilder> non_math_builders = {
+    unary<ov::op::v0::Relu>(),
+    unary<ov::op::v4::SoftPlus>(),
+    unary<ov::op::v9::SoftSign>(),
+};
+
+struct Chain {
+    std::shared_ptr<ov::Model> model;
+    std::shared_ptr<ov::Node> producer;
+};
+
+// Parameter -> Producer -> Consumer
+Chain make_chain(const NodeBuilder& build_producer, const NodeBuilder& build_consumer, ov::element::Type type) {
     auto input = std::make_shared<ov::op::v0::Parameter>(type, ov::Shape{1});
     auto producer = build_producer(input);
     auto consumer = build_consumer(producer);
-    auto model = std::make_shared<ov::Model>(ov::OutputVector{consumer}, ov::ParameterVector{input});
+    return {std::make_shared<ov::Model>(ov::OutputVector{consumer}, ov::ParameterVector{input}), producer};
+}
 
-    ov::pass::Manager manager;
-    manager.register_pass<ov::pass::MarkMathBeforeDiscontinuousOpsToKeepF16Rounding>();
-    manager.run_passes(model);
+class KeepF16RoundingMarkerTest : public TransformationTestsF {
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        manager.register_pass<ov::pass::MarkMathBeforeDiscontinuousOpsToKeepF16Rounding>();
+    }
 
-    for (const auto& node : model->get_ops()) {
-        if (node != producer) {
-            EXPECT_FALSE(ov::is_keep_f16_rounding(node)) << node->get_friendly_name();
+    // The reference is the same graph, with the producer marked when `marked` is set.
+    void build(const NodeBuilder& build_producer,
+               const NodeBuilder& build_consumer,
+               bool marked,
+               ov::element::Type type = ov::element::f16) {
+        auto chain = make_chain(build_producer, build_consumer, type);
+        model = chain.model;
+        expected_marked = marked ? chain.producer : nullptr;
+        auto ref = make_chain(build_producer, build_consumer, type);
+        if (marked) {
+            ov::mark_keep_f16_rounding(ref.producer);
         }
-        for (const auto& output : node->outputs()) {
-            EXPECT_EQ(output.get_element_type(), type) << node->get_friendly_name();
+        model_ref = ref.model;
+    }
+
+    void TearDown() override {
+        TransformationTestsF::TearDown();
+        // RUNTIME_KEYS only checks the keys of the reference, so an extra marker would pass unnoticed.
+        for (const auto& node : model->get_ops()) {
+            EXPECT_EQ(ov::is_keep_f16_rounding(node), node == expected_marked) << node->get_friendly_name();
         }
     }
-    return ov::is_keep_f16_rounding(producer);
-}
+
+    std::shared_ptr<ov::Node> expected_marked;
+};
 
 using MathAndConsumer = std::tuple<NodeBuilder, ConsumerCase>;
 
-class MathFeedingDiscontinuousOpTest : public testing::TestWithParam<MathAndConsumer> {
+class MathFeedingDiscontinuousOpTest : public KeepF16RoundingMarkerTest,
+                                       public testing::WithParamInterface<MathAndConsumer> {
 public:
     static std::string get_test_case_name(const testing::TestParamInfo<MathAndConsumer>& obj) {
         const auto& [build_math, consumer] = obj.param;
@@ -158,12 +183,12 @@ public:
 
 TEST_P(MathFeedingDiscontinuousOpTest, F16MathIsMarked) {
     const auto& [build_math, consumer] = GetParam();
-    EXPECT_TRUE(producer_marked(build_math, consumer.build));
+    build(build_math, consumer.build, true);
 }
 
 TEST_P(MathFeedingDiscontinuousOpTest, F32MathIsNotMarked) {
     const auto& [build_math, consumer] = GetParam();
-    EXPECT_FALSE(producer_marked(build_math, consumer.build, ov::element::f32));
+    build(build_math, consumer.build, false, ov::element::f32);
 }
 
 INSTANTIATE_TEST_SUITE_P(TransformationTests,
@@ -171,7 +196,8 @@ INSTANTIATE_TEST_SUITE_P(TransformationTests,
                          testing::Combine(testing::ValuesIn(math_builders), testing::ValuesIn(consumer_cases)),
                          MathFeedingDiscontinuousOpTest::get_test_case_name);
 
-class MathNotFeedingDiscontinuousOpTest : public testing::TestWithParam<NodeBuilder> {
+class MathNotFeedingDiscontinuousOpTest : public KeepF16RoundingMarkerTest,
+                                          public testing::WithParamInterface<NodeBuilder> {
 public:
     static std::string get_test_case_name(const testing::TestParamInfo<NodeBuilder>& obj) {
         return math_name(obj.param);
@@ -179,7 +205,7 @@ public:
 };
 
 TEST_P(MathNotFeedingDiscontinuousOpTest, MathIsNotMarked) {
-    EXPECT_FALSE(producer_marked(GetParam(), unary<ov::op::v0::Relu>()));
+    build(GetParam(), unary<ov::op::v0::Relu>(), false);
 }
 
 INSTANTIATE_TEST_SUITE_P(TransformationTests,
@@ -187,20 +213,25 @@ INSTANTIATE_TEST_SUITE_P(TransformationTests,
                          testing::ValuesIn(math_builders),
                          MathNotFeedingDiscontinuousOpTest::get_test_case_name);
 
-class NonMathFeedingDiscontinuousOpTest : public testing::TestWithParam<ConsumerCase> {
+using ProducerAndConsumer = std::tuple<NodeBuilder, ConsumerCase>;
+
+class NonMathFeedingDiscontinuousOpTest : public KeepF16RoundingMarkerTest,
+                                          public testing::WithParamInterface<ProducerAndConsumer> {
 public:
-    static std::string get_test_case_name(const testing::TestParamInfo<ConsumerCase>& obj) {
-        return obj.param.name;
+    static std::string get_test_case_name(const testing::TestParamInfo<ProducerAndConsumer>& obj) {
+        const auto& [build_producer, consumer] = obj.param;
+        return math_name(build_producer) + "_" + consumer.name;
     }
 };
 
 TEST_P(NonMathFeedingDiscontinuousOpTest, ProducerIsNotMarked) {
-    EXPECT_FALSE(producer_marked(unary<ov::op::v0::Relu>(), GetParam().build));
+    const auto& [build_producer, consumer] = GetParam();
+    build(build_producer, consumer.build, false);
 }
 
 INSTANTIATE_TEST_SUITE_P(TransformationTests,
                          NonMathFeedingDiscontinuousOpTest,
-                         testing::ValuesIn(consumer_cases),
+                         testing::Combine(testing::ValuesIn(non_math_builders), testing::ValuesIn(consumer_cases)),
                          NonMathFeedingDiscontinuousOpTest::get_test_case_name);
 
 }  // namespace

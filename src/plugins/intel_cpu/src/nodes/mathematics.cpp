@@ -108,14 +108,13 @@ void Math::execute([[maybe_unused]] const dnnl::stream& strm) {
     auto* dst_data = getDstDataAtPortAs<float>(0);
     const auto& cpu_parallel = context->getCpuParallel();
 
-    // A marked op computes in f16 in the original model: its input is an f16 value even when the producer ran in f32
-    std::vector<float> roundedSrc;
+    // A marked op computes in f16 in the original model: its input is an f16 value even when the producer ran in f32.
+    // The rounded input is written to the output buffer: every algorithm below reads and writes only element i.
     if (keepF16Rounding) {
-        roundedSrc.resize(dataSize);
         cpu_parallel->parallel_for(dataSize, [&](size_t i) {
-            roundedSrc[i] = static_cast<float>(ov::float16(src_data[i]));
+            dst_data[i] = static_cast<float>(ov::float16(src_data[i]));
         });
-        src_data = roundedSrc.data();
+        src_data = dst_data;
     }
 
     switch (getAlgorithm()) {

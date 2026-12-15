@@ -91,7 +91,6 @@ const std::vector<MathDiscontinuousOpF16Case>& MathDiscontinuousOpF16Test::all_c
         {ActivationTypes::Atanh, Op::Floor, -0.76171875f, 0.0f},          // -1.00030 -> -1 / -2
         {ActivationTypes::Tan, Op::Floor, 1.2490234375f, 0.0f},           // 2.99978  -> 3 / 2
         {ActivationTypes::Sign, Op::Floor, 0.0001f, 0.0001f},             // sign(1.0e-8) = 1 -> 0 / 1
-        {ActivationTypes::SoftPlus, Op::Floor, 4.9921875f, 0.0f},         // 4.99896  -> 5 / 4
         {ActivationTypes::Selu, Op::Floor, 4.7578125f, 0.0f},             // 4.99940  -> 5 / 4
         {ActivationTypes::HardSigmoid, Op::Floor, 2.5f, 0.0f},            // 0.99988  -> 1 / 0
 
@@ -106,7 +105,6 @@ const std::vector<MathDiscontinuousOpF16Case>& MathDiscontinuousOpF16Test::all_c
         {ActivationTypes::Atan, Op::Ceiling, -1.556640625f, 0.0f},
         {ActivationTypes::Atanh, Op::Ceiling, 0.76171875f, 0.0f},
         {ActivationTypes::Tan, Op::Ceiling, -1.6162109375f, 0.0f},
-        {ActivationTypes::SoftPlus, Op::Ceiling, 7.0f, 0.0f},
         {ActivationTypes::Selu, Op::Ceiling, 2.85546875f, 0.0f},
 
         // RoundHalfToEven: e.g. asin(0.4795) = 0.50008 -> 0 / 1, the f16 value is exactly 0.5.
@@ -120,7 +118,6 @@ const std::vector<MathDiscontinuousOpF16Case>& MathDiscontinuousOpF16Test::all_c
         {ActivationTypes::Atanh, Op::RoundHalfToEven, 0.462158203125f, 0.0f},
         {ActivationTypes::Tan, Op::RoundHalfToEven, 1.5927734375f, 0.0f},
         {ActivationTypes::Sign, Op::RoundHalfToEven, 6.103515625e-05f, 0.0001f},
-        {ActivationTypes::SoftPlus, Op::RoundHalfToEven, 3.46875f, 0.0f},
         {ActivationTypes::Selu, Op::RoundHalfToEven, 7.13671875f, 0.0f},
         {ActivationTypes::HardSigmoid, Op::RoundHalfToEven, 0.0006103515625f, 0.0f},
 
@@ -134,7 +131,6 @@ const std::vector<MathDiscontinuousOpF16Case>& MathDiscontinuousOpF16Test::all_c
         {ActivationTypes::Atan, Op::RoundHalfAwayFromZero, 7.02734375f, 2.0f},
         {ActivationTypes::Tan, Op::RoundHalfAwayFromZero, 1.6015625f, 0.0f},
         {ActivationTypes::Sign, Op::RoundHalfAwayFromZero, 6.103515625e-05f, 0.0001f},
-        {ActivationTypes::SoftPlus, Op::RoundHalfAwayFromZero, 3.46875f, 0.0f},
         {ActivationTypes::Selu, Op::RoundHalfAwayFromZero, 7.13671875f, 0.0f},
         {ActivationTypes::HardSigmoid, Op::RoundHalfAwayFromZero, -0.0006103515625f, 0.0f},
 
@@ -147,7 +143,6 @@ const std::vector<MathDiscontinuousOpF16Case>& MathDiscontinuousOpF16Test::all_c
         {ActivationTypes::Atanh, Op::Sign, 0.0001f, 0.0001f},
         {ActivationTypes::Tan, Op::Sign, 0.0001f, 0.0001f},
         {ActivationTypes::Sign, Op::Sign, 6.103515625e-05f, 0.0001f},
-        {ActivationTypes::SoftSign, Op::Sign, 0.0001f, 0.0001f},
         {ActivationTypes::Selu, Op::Sign, 0.0001f, 0.0001f},
 
         // Mod: e.g. cos(0.0221) = 0.99976 -> 0 / 0.99976.
@@ -160,7 +155,6 @@ const std::vector<MathDiscontinuousOpF16Case>& MathDiscontinuousOpF16Test::all_c
         {ActivationTypes::Asinh, Op::Mod, 6.81640625f, 4.0f},
         {ActivationTypes::Atan, Op::Mod, 1.556640625f, 0.0f},
         {ActivationTypes::Tan, Op::Mod, 1.892578125f, 0.0f},
-        {ActivationTypes::SoftPlus, Op::Mod, 4.9921875f, 0.0f},
         {ActivationTypes::Selu, Op::Mod, 4.7578125f, 0.0f},
         {ActivationTypes::HardSigmoid, Op::Mod, 2.5f, 0.0f},
 
@@ -175,7 +169,6 @@ const std::vector<MathDiscontinuousOpF16Case>& MathDiscontinuousOpF16Test::all_c
         {ActivationTypes::Atan, Op::FloorMod, 1.556640625f, 0.0f},
         {ActivationTypes::Atanh, Op::FloorMod, -0.76171875f, 0.0f},
         {ActivationTypes::Tan, Op::FloorMod, 1.6162109375f, 0.0f},
-        {ActivationTypes::SoftPlus, Op::FloorMod, 4.9921875f, 0.0f},
         {ActivationTypes::Selu, Op::FloorMod, 4.7578125f, 0.0f},
         {ActivationTypes::HardSigmoid, Op::FloorMod, 2.5f, 0.0f},
     };
