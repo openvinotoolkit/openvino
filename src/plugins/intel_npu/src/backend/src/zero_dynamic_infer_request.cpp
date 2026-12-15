@@ -39,6 +39,11 @@ void ZeroDynamicInferRequest::create_pipeline_impl() {
 
 npu_vm_runtime_execution_context_handle_t ZeroDynamicInferRequest::ensure_execution_context() {
     if (_executionContext->handle() == nullptr) {
+        // Serialize against concurrent first inferences from other requests sharing this graph: ensure() calls
+        // npuVMRuntimeCreateExecutionContext2(), which writes shared runtime fields without locking. Use the same
+        // mutex that prepare_inputs() holds while calling setup_pipeline()/create_pipeline_impl().
+        std::lock_guard<std::mutex> lock(_graph->get_mutex());
+
         const auto commandQueueDesc = _graph->get_command_queue_desc();
         // The pool hands the same queue to the pipeline created later, as long as the context keeps it alive.
         const auto commandQueue = commandQueueDesc.sharedCommonQueue()
