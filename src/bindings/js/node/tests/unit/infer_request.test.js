@@ -117,27 +117,36 @@ describe("ov.InferRequest tests", () => {
       );
     });
 
+    it("rejects a second inferAsync on a busy request", async () => {
+      const first = inferRequest.inferAsync({ data: tensor });
+      await assert.rejects(inferRequest.inferAsync({ data: tensor }), /Infer Request is busy/i);
+      await first;
+    });
+
     it("Test inferAsync rejects on incompatible tensor shape", async () => {
       const incompatibleTensor = new ov.Tensor(ov.element.f32, [1, 3, 32, 31]);
 
-      await assert.rejects(
-        async () => await inferRequest.inferAsync([incompatibleTensor]),
-        /are incompatible/,
-      );
+      await assert.rejects(inferRequest.inferAsync([incompatibleTensor]), /are incompatible/);
     });
 
-    it("Test inferAsync([data]) throws", async () => {
-      await assert.rejects(
-        async () => await inferRequest.inferAsync(["string"]),
-        /Cannot create a tensor from the passed Napi::Value./,
-      );
+    it("inferAsync returns rejected promises for invalid arguments", async () => {
+      const wrongArity = /takes as an argument an array or an object/;
+      const invalidTensor = /Cannot create a tensor from the passed Napi::Value/;
+      await assert.rejects(inferRequest.inferAsync(), wrongArity);
+      await assert.rejects(inferRequest.inferAsync([tensor], [tensor]), wrongArity);
+      await assert.rejects(inferRequest.inferAsync(42), Error);
+      await assert.rejects(inferRequest.inferAsync(["string"]), invalidTensor);
+      await assert.rejects(inferRequest.inferAsync({ data: "string" }), invalidTensor);
     });
 
-    it('Test inferAsync({ data: "string"}) throws', async () => {
-      await assert.rejects(
-        async () => await inferRequest.inferAsync({ data: "string" }),
-        /Cannot create a tensor from the passed Napi::Value./,
-      );
+    it("inferAsync rejects with the original error from an input getter", async () => {
+      const cause = new TypeError("Failed to read input");
+      const inputs = {
+        get data() {
+          throw cause;
+        },
+      };
+      await assert.rejects(inferRequest.inferAsync(inputs), (error) => error === cause);
     });
   });
 
@@ -479,22 +488,21 @@ describe("GC safety infer() / inferAsync()", () => {
   });
 
   it("original TypedArray is alive during inferAsync()", async () => {
-    async function testInferAsync() {
-      const inputData = new Float32Array(elementCount).fill(128.0);
+    function testInferAsync(value) {
+      const inputData = new Float32Array(elementCount).fill(value);
       const tensor = new ov.Tensor(ov.element.f32, reluLargeModel.inputShape, inputData);
-      return inferRequest.inferAsync({ [reluLargeModel.inputName]: tensor });
+      return compiledModel.createInferRequest().inferAsync({ [reluLargeModel.inputName]: tensor });
     }
 
-    const promises = [];
-    for (let i = 0; i < iterationCount; i++) {
-      promises.push(testInferAsync());
-    }
+    const promises = Array.from({ length: iterationCount }, (_, index) =>
+      testInferAsync(index + 1),
+    );
     if (typeof global.gc === "function") global.gc();
     const results = await Promise.all(promises);
-    for (const result of results) {
+    for (const [index, result] of results.entries()) {
       const data = result["relu_out"].getData();
-      assert.strictEqual(data[0], 128.0, "First element should be 128");
-      assert.strictEqual(data[elementCount - 1], 128.0, "Last element should be 128");
+      assert.strictEqual(data[0], index + 1);
+      assert.strictEqual(data[elementCount - 1], index + 1);
     }
   });
 

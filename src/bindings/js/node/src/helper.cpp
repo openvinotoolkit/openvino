@@ -26,6 +26,22 @@ void release_tsfn_after_blocking_call(const Napi::ThreadSafeFunction& tsfn, napi
     }
 }
 
+void reject_promise(Napi::Env env, const Napi::Promise::Deferred& deferred, std::exception_ptr error) {
+    if (env.IsExceptionPending()) {
+        deferred.Reject(env.GetAndClearPendingException().Value());
+        return;
+    }
+    try {
+        std::rethrow_exception(error);
+    } catch (const Napi::Error& e) {
+        deferred.Reject(e.Value());
+    } catch (const std::exception& e) {
+        deferred.Reject(Napi::Error::New(env, e.what()).Value());
+    } catch (...) {
+        deferred.Reject(Napi::Error::New(env, "Unknown asynchronous operation error").Value());
+    }
+}
+
 const std::vector<std::string>& get_supported_types() {
     static const std::vector<std::string> supported_element_types =
         {"i8", "u8", "i16", "u16", "i32", "u32", "f32", "f64", "i64", "u64", "string"};
