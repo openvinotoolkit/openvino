@@ -616,18 +616,41 @@ TEST_F(sycl_remote_shared_context, multi_device_context) {
     const auto engine_device = [](RemoteContextImpl& context) {
         return cldnn::downcast<const cldnn::sycl::sycl_engine>(context.get_engine()).get_sycl_device();
     };
+    // Compiles and runs a small model, which builds its kernels in the shared context for the selected device
+    const auto run_relu = [](cldnn::engine& engine) {
+        const cldnn::layout layout{ov::PartialShape{1, 1, 2, 4}, cldnn::data_types::f32, cldnn::format::bfyx};
+        cldnn::topology topology(cldnn::input_layout("input", layout),
+                                 cldnn::activation("relu", cldnn::input_info("input"), cldnn::activation_func::relu));
+        cldnn::network network(engine, topology, ::tests::get_test_default_config(engine));
+
+        auto input = engine.allocate_memory(layout);
+        {
+            const std::vector<float> values{-2.0f, -1.0f, 0.0f, 1.0f, 2.0f, -3.0f, 3.0f, -4.0f};
+            cldnn::mem_lock<float, cldnn::mem_lock_type::write> lock(input, network.get_stream());
+            std::copy(values.begin(), values.end(), lock.begin());
+        }
+        network.set_input_data("input", input);
+        auto output = network.execute().at("relu").get_memory();
+        cldnn::mem_lock<float, cldnn::mem_lock_type::read> lock(output, network.get_stream());
+        return std::vector<float>(lock.begin(), lock.end());
+    };
+    const std::vector<float> expected_relu{0.0f, 0.0f, 0.0f, 1.0f, 2.0f, 0.0f, 3.0f, 0.0f};
 
     // Without an index, the first device of the context is selected
     auto first = create_shared_context(params_with(std::nullopt));
     EXPECT_TRUE(engine_device(*first) == context_devices.front());
     EXPECT_TRUE(cldnn::downcast<const cldnn::sycl::sycl_engine>(first->get_engine()).get_sycl_context() == multi_context);
 
-    // Each index selects the device at that position, and the device name follows the matching default context
+    // Each index selects the device at that position, the device name follows the matching default context, and a
+    // model compiles and runs on that device
     for (size_t index = 0; index < context_devices.size(); index++) {
         SCOPED_TRACE(index);
         auto shared = create_shared_context(params_with(static_cast<int>(index)));
         EXPECT_TRUE(engine_device(*shared) == context_devices[index]);
         EXPECT_EQ(shared->get_device_name(), context_devices[index] == test_device ? "GPU.0" : "GPU");
+        std::vector<float> actual;
+        OV_ASSERT_NO_THROW(actual = run_relu(shared->get_engine()));
+        EXPECT_EQ(actual, expected_relu);
     }
 
     // A queue of another device of the same context is rejected when the stream is created
