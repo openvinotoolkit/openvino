@@ -259,7 +259,7 @@ CompiledModel (ICompiledModel)
   ├── rank_compiled[N]                 intel_gpu ICompiledModel per rank; each
   │                                    holds its rank context
   ├── CacheController                  paged-attention cache, one per model
-  │                                    (ov::plugin_managed_cache); binds the
+  │                                    (ov::AttentionCache); binds the
   │                                    cache to every registered request
   ├── sharded_state_ids[]              which variables hold a KV-cache slice
   │                                    rather than a replica
@@ -692,9 +692,10 @@ without knowing the GPU's layout.
 
 The paged-attention cache of an MP model is split by KV head across the rank
 devices, so the application cannot allocate it through one remote context.
-The compiled model offers `ov::plugin_managed_cache` instead (absent when the
-rank models report no cache groups), an
-`ov::PluginManagedCache` facade over the `CacheController`:
+The compiled model offers the internal property `ov::internal::attention_cache`
+instead (absent when the rank models report no cache groups): the
+`CacheController`, an `ov::IAttentionCache`, which `ov::AttentionCache::from()`
+wraps for the application:
 
 - **One KEY_VALUE group, model-level.** The tensors, layers, precisions and
   tokens per block the rank devices report through `MP_CACHE_GROUPS`, with the
@@ -715,14 +716,15 @@ rank models report no cache groups), an
   creation (unregisters on destruction) and is bound when it registers and on
   every allocation change; `infer()` only checks that a cache is allocated.
   `set_tensor` / `get_tensor` on a cache input are refused.
-- **Lifetime.** The facade holds the MP library (`ov::CompiledModel` attaches
-  it, as it does to a context or a tensor it hands out), and the controller
-  holds every rank context with its device plugin's library and the core. The
-  facade may outlive the compiled model; what it allocates then binds to no
-  request.
+- **Lifetime.** The facade holds the MP library (the `ov::Any` that
+  `ov::CompiledModel::get_property` returns carries it, and the facade keeps
+  that `ov::Any`), and the controller holds every rank context with its device
+  plugin's library and the core. The facade may outlive the compiled model;
+  what it allocates then binds to no request.
 
-GenAI's continuous batching asks for the property before looking for cache
-inputs and takes its memory budget from `get_available_memory()`.
+GenAI's continuous batching asks for the cache with `ov::AttentionCache::from()`
+before looking for cache inputs and takes its memory budget from
+`get_available_memory()`.
 
 ## Compiled Blob
 

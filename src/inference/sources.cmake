@@ -10,10 +10,10 @@ set(OV_RUNTIME_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/src/shared_context_manager.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/single_file_storage.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/system_conf.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/cpp/attention_cache.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/cpp/compiled_model.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/cpp/core.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/cpp/infer_request.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/src/cpp/plugin_managed_cache.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/cpp/remote_context.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/cpp/remote_tensor.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/cpp/variable_state.cpp
@@ -69,6 +69,7 @@ set(OV_RUNTIME_HEADERS
 
 set(OV_RUNTIME_PUBLIC_HEADERS
     ${CMAKE_CURRENT_LIST_DIR}/include/openvino/openvino.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/include/openvino/runtime/attention_cache.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/openvino/runtime/auto/properties.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/openvino/runtime/common.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/openvino/runtime/compiled_model.hpp
@@ -86,7 +87,6 @@ set(OV_RUNTIME_PUBLIC_HEADERS
     ${CMAKE_CURRENT_LIST_DIR}/include/openvino/runtime/intel_npu/properties.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/openvino/runtime/intel_npu/remote_properties.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/openvino/runtime/mp/properties.hpp
-    ${CMAKE_CURRENT_LIST_DIR}/include/openvino/runtime/plugin_managed_cache.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/openvino/runtime/profiling_info.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/openvino/runtime/properties.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/openvino/runtime/remote_context.hpp

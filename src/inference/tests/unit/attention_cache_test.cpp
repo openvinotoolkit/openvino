@@ -2,24 +2,26 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "openvino/runtime/plugin_managed_cache.hpp"
+#include "openvino/runtime/attention_cache.hpp"
 
 #include <gtest/gtest.h>
 
 #include "common_test_utils/test_assertions.hpp"
 #include "openvino/core/any.hpp"
-#include "openvino/runtime/iplugin_managed_cache.hpp"
+#include "openvino/runtime/compiled_model.hpp"
+#include "openvino/runtime/iattention_cache.hpp"
+#include "openvino/runtime/internal_properties.hpp"
 
 namespace {
 
 using ::testing::HasSubstr;
 
 /// One KEY_VALUE group over a block counter; records the calls.
-class FakeCache : public ov::IPluginManagedCache {
+class FakeCache : public ov::IAttentionCache {
 public:
     std::vector<ov::CacheGroupInfo> get_groups() const override {
         ov::CacheGroupInfo group;
-        group.kind = ov::CacheKind::KEY_VALUE;
+        group.kind = ov::CacheGroupInfo::GroupKind::KEY_VALUE;
         group.tensors = {{"key_cache.0", 0, ov::element::u8, ov::PartialShape{-1, 8, 16, 64}},
                          {"value_cache.0", 0, ov::element::u8, ov::PartialShape{-1, 8, 16, 64}}};
         group.block_size = 16;
@@ -68,14 +70,20 @@ private:
     }
 };
 
-TEST(PluginManagedCacheTest, ForwardsEveryCallToTheImplementation) {
+/// What a plugin returns for ov::internal::attention_cache, wrapped the way AttentionCache::from() does it.
+class WrappedCache : public ov::AttentionCache {
+public:
+    explicit WrappedCache(std::shared_ptr<ov::IAttentionCache> impl) : ov::AttentionCache(ov::Any(std::move(impl))) {}
+};
+
+TEST(AttentionCacheTest, ForwardsEveryCallToTheImplementation) {
     auto impl = std::make_shared<FakeCache>();
-    ov::PluginManagedCache cache(impl);
+    ov::AttentionCache cache = WrappedCache(impl);
     ASSERT_TRUE(static_cast<bool>(cache));
 
     const auto groups = cache.get_groups();
     ASSERT_EQ(groups.size(), 1u);
-    EXPECT_EQ(groups[0].kind, ov::CacheKind::KEY_VALUE);
+    EXPECT_EQ(groups[0].kind, ov::CacheGroupInfo::GroupKind::KEY_VALUE);
     EXPECT_EQ(groups[0].tensors.at(1).name, "value_cache.0");
     EXPECT_EQ(cache.get_available_memory(), 1u << 20);
 
@@ -92,28 +100,32 @@ TEST(PluginManagedCacheTest, ForwardsEveryCallToTheImplementation) {
     EXPECT_EQ(cache.get_num_allocated_blocks(0), 0u);
 }
 
-TEST(PluginManagedCacheTest, ReportsImplementationErrorsAsOvExceptions) {
-    ov::PluginManagedCache cache(std::make_shared<FakeCache>());
+TEST(AttentionCacheTest, ReportsImplementationErrorsAsOvExceptions) {
+    ov::AttentionCache cache = WrappedCache(std::make_shared<FakeCache>());
     cache.allocate(0, 4, false);
     OV_EXPECT_THROW(cache.allocate(0, 4, false), ov::Exception, HasSubstr("already allocated"));
     OV_EXPECT_THROW(cache.get_num_allocated_blocks(1), ov::Exception, HasSubstr("no cache group 1"));
 }
 
-TEST(PluginManagedCacheTest, AnEmptyFacadeRefusesEveryCall) {
-    ov::PluginManagedCache cache;
+TEST(AttentionCacheTest, AnEmptyObjectRefusesEveryCall) {
+    ov::AttentionCache cache;
     EXPECT_FALSE(static_cast<bool>(cache));
-    OV_EXPECT_THROW(cache.get_groups(), ov::Exception, HasSubstr("PluginManagedCache was not initialized"));
-    OV_EXPECT_THROW(cache.deallocate(0), ov::Exception, HasSubstr("PluginManagedCache was not initialized"));
-    OV_EXPECT_THROW(ov::PluginManagedCache(nullptr), ov::Exception, HasSubstr("was not initialized"));
+    OV_EXPECT_THROW(cache.get_groups(), ov::Exception, HasSubstr("AttentionCache was not initialized"));
+    OV_EXPECT_THROW(cache.deallocate(0), ov::Exception, HasSubstr("AttentionCache was not initialized"));
+    OV_EXPECT_THROW(WrappedCache(nullptr), ov::Exception, HasSubstr("was not initialized"));
 }
 
-TEST(PluginManagedCacheTest, TravelsAsAPropertyValue) {
-    auto impl = std::make_shared<FakeCache>();
-    ov::Any value = ov::PluginManagedCache(impl);
-    auto cache = value.as<ov::PluginManagedCache>();
-    cache.allocate(0, 3, false);
-    EXPECT_EQ(impl->blocks, 3u);
-    EXPECT_EQ(std::string(ov::plugin_managed_cache.name()), "PLUGIN_MANAGED_CACHE");
+TEST(AttentionCacheTest, NeedsAnInitializedCompiledModel) {
+    OV_EXPECT_THROW(ov::AttentionCache::from(ov::CompiledModel{}),
+                    ov::Exception,
+                    HasSubstr("needs an initialized CompiledModel"));
+}
+
+// The kinds cross the library boundary as their values.
+TEST(AttentionCacheTest, GroupKindsKeepTheirValues) {
+    EXPECT_EQ(static_cast<uint8_t>(ov::CacheGroupInfo::GroupKind::KEY_VALUE), 0);
+    EXPECT_EQ(static_cast<uint8_t>(ov::CacheGroupInfo::GroupKind::LINEAR_ATTENTION_STATE), 1);
+    EXPECT_EQ(std::string(ov::internal::attention_cache.name()), "ATTENTION_CACHE");
 }
 
 }  // namespace

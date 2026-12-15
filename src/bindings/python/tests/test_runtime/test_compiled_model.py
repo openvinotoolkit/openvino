@@ -19,7 +19,7 @@ from tests.utils.helpers import (
     create_filenames_for_ir,
     create_filename_for_test)
 from openvino import Model, Shape, Core, Tensor, serialize
-from openvino import ConstOutput
+from openvino import AttentionCache, CacheGroupInfo, ConstOutput
 
 import openvino.properties as props
 import openvino.properties.hint as hints
@@ -31,6 +31,16 @@ def test_get_property(device):
     compiled_model = core.compile_model(model, device, {})
     network_name = compiled_model.get_property(props.model_name)
     assert network_name == "test_model"
+
+
+def test_attention_cache_is_none_when_the_plugin_manages_none(device):
+    compiled_model = generate_relu_compiled_model(device)
+    assert AttentionCache.from_compiled_model(compiled_model) is None
+
+
+def test_attention_cache_group_kinds():
+    assert CacheGroupInfo.GroupKind.KEY_VALUE.value == 0
+    assert CacheGroupInfo.GroupKind.LINEAR_ATTENTION_STATE.value == 1
 
 
 def test_get_runtime_model(device):

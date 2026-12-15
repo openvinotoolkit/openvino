@@ -19,7 +19,7 @@
 #include "intel_gpu/graph/network.hpp"
 #include "intel_gpu/plugin/program_builder.hpp"
 #include "intel_gpu/plugin/remote_context.hpp"
-#include "openvino/runtime/plugin_managed_cache.hpp"
+#include "openvino/runtime/attention_cache.hpp"
 
 namespace ov::intel_gpu {
 struct HostTimeProfilingEntry {

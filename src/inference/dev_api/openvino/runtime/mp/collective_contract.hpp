@@ -25,7 +25,7 @@
 #include <vector>
 
 #include "openvino/core/except.hpp"
-#include "openvino/runtime/plugin_managed_cache.hpp"
+#include "openvino/runtime/attention_cache.hpp"
 #include "openvino/runtime/properties.hpp"
 
 namespace ov {

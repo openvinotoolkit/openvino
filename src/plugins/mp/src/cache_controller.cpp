@@ -9,6 +9,7 @@
 #include <limits>
 
 #include "openvino/core/except.hpp"
+#include "openvino/core/memory_util.hpp"
 #include "openvino/runtime/iremote_tensor.hpp"
 #include "openvino/runtime/make_tensor.hpp"
 #include "openvino/runtime/mp/collective_contract.hpp"
@@ -19,10 +20,6 @@ namespace {
 
 /// Dimension of a KEY_VALUE cache tensor that counts the KV heads, by the collective contract.
 constexpr size_t kHeadsAxis = 1;
-
-size_t bytes_of(const ov::element::Type& type, size_t elements) {
-    return (elements * type.bitwidth() + 7) / 8;
-}
 
 /// Elements of one block: every dimension but the block count.
 size_t block_elements(const ov::Shape& shape) {
@@ -65,7 +62,7 @@ std::shared_ptr<CacheController> CacheController::create(
     for (size_t r = 0; r < rank_compiled.size(); ++r) {
         const auto groups =
             rank_compiled[r]->get_property(ov::mp::internal::cache_groups.name()).as<std::vector<ov::CacheGroupInfo>>();
-        OPENVINO_ASSERT(groups.size() <= 1 && (groups.empty() || groups.front().kind == ov::CacheKind::KEY_VALUE),
+        OPENVINO_ASSERT(groups.size() <= 1 && (groups.empty() || groups.front().kind == ov::CacheGroupInfo::GroupKind::KEY_VALUE),
                         "[MP] Only a paged-attention KV cache can be split across the ranks; ",
                         device_names.at(r),
                         " reports ",
@@ -112,7 +109,7 @@ std::shared_ptr<CacheController> CacheController::create(
                                 "; everything but the block count has to be known to size a block");
                 shape[d] = static_cast<size_t>(pshape[d].get_length());
             }
-            const auto bytes = bytes_of(tensor.element_type, block_elements(shape));
+            const auto bytes = ov::util::get_memory_size(tensor.element_type, block_elements(shape));
             rank.ports.push_back(input_named(*rank_compiled[r], tensor.name));
             rank.precisions.push_back(tensor.element_type);
             rank.shapes.push_back(shape);
@@ -129,7 +126,7 @@ std::shared_ptr<CacheController> CacheController::create(
     // The group in the model-level representation: every rank's KV heads, each shared head counted once.
     const auto& first = controller->m_ranks.front();
     auto& group = controller->m_group;
-    group.kind = ov::CacheKind::KEY_VALUE;
+    group.kind = ov::CacheGroupInfo::GroupKind::KEY_VALUE;
     group.block_size = rank_groups.front().block_size;
     for (size_t i = 0; i < first.ports.size(); ++i) {
         size_t heads = 0;
@@ -142,14 +139,14 @@ std::shared_ptr<CacheController> CacheController::create(
         tensor.shape[0] = ov::Dimension::dynamic();
         tensor.shape[kHeadsAxis] = static_cast<int64_t>(model_heads);
         group.block_size_in_bytes +=
-            bytes_of(tensor.element_type, model_heads * block_elements(shape) / shape[kHeadsAxis]);
+            ov::util::get_memory_size(tensor.element_type, model_heads * block_elements(shape) / shape[kHeadsAxis]);
         group.tensors.push_back(std::move(tensor));
     }
     return controller;
 }
 
 void CacheController::check_group(size_t group) const {
-    OPENVINO_ASSERT(group == 0, "[MP] The model has one plugin-managed cache group (KEY_VALUE), not group ", group);
+    OPENVINO_ASSERT(group == 0, "[MP] The model has one attention cache group (KEY_VALUE), not group ", group);
 }
 
 std::vector<ov::CacheGroupInfo> CacheController::get_groups() const {
@@ -180,8 +177,8 @@ size_t CacheController::get_num_allocated_blocks(size_t group) const {
 void CacheController::check_allocated() const {
     std::lock_guard<std::mutex> lock(m_mutex);
     OPENVINO_ASSERT(m_num_blocks > 0,
-                    "[MP] The paged-attention cache has not been allocated. Allocate it through the compiled "
-                    "model's ov::plugin_managed_cache before inferring.");
+                    "[MP] The paged-attention cache has not been allocated. Allocate it through "
+                    "ov::AttentionCache::from(compiled_model) before inferring.");
 }
 
 void CacheController::zero(const ov::SoPtr<ov::ITensor>& tensor, size_t first_block, size_t num_blocks) const {

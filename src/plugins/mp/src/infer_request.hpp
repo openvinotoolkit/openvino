@@ -32,7 +32,7 @@ public:
     void infer() override;
 
     /// Outputs go to rank 0's request; the paged-attention cache ports are bound by the plugin
-    /// (ov::plugin_managed_cache) and refused here.
+    /// (ov::AttentionCache) and refused here.
     void set_tensor(const ov::Output<const ov::Node>& port, const ov::SoPtr<ov::ITensor>& tensor) override;
     ov::SoPtr<ov::ITensor> get_tensor(const ov::Output<const ov::Node>& port) const override;
 
@@ -46,7 +46,7 @@ public:
     std::vector<ov::ProfilingInfo> get_profiling_info() const override;
 
 private:
-    /// Throws unless the plugin-managed cache, if the model has one, is allocated.
+    /// Throws unless the attention cache, if the model has one, is allocated.
     void bind_cache();
 
     bool is_cache_port(const ov::Output<const ov::Node>& port) const;

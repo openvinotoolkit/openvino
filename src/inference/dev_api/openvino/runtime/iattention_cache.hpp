@@ -3,26 +3,24 @@
 //
 
 /**
- * @brief Interface a plugin implements to manage cache storage itself.
- * @file openvino/runtime/iplugin_managed_cache.hpp
+ * @brief Interface a plugin implements to manage the attention-state storage of its compiled models itself.
+ * @file openvino/runtime/iattention_cache.hpp
  */
 
 #pragma once
 
-#include "openvino/runtime/plugin_managed_cache.hpp"
+#include "openvino/runtime/attention_cache.hpp"
 
 namespace ov {
 
 /**
- * @brief Plugin side of ov::PluginManagedCache; called only by the facade.
+ * @brief Plugin side of ov::AttentionCache; called only through it.
  *
- * A plugin returns its implementation wrapped in the facade as the value of ov::plugin_managed_cache, and
- * ov::CompiledModel attaches the plugin library to it.
- * The semantics of every method are those of the facade method of the same name; errors are thrown.
+ * The semantics of every method are those of the ov::AttentionCache method of the same name; errors are thrown.
  */
-class OPENVINO_RUNTIME_API IPluginManagedCache {
+class OPENVINO_RUNTIME_API IAttentionCache {
 public:
-    virtual ~IPluginManagedCache();
+    virtual ~IAttentionCache();
 
     virtual std::vector<CacheGroupInfo> get_groups() const = 0;
     virtual size_t get_available_memory() const = 0;

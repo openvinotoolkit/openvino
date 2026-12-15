@@ -251,21 +251,22 @@ Things to know:
 ## Paged Attention and Continuous Batching
 
 The KV cache of a paged-attention model is split across the GPUs, so the
-application does not allocate it. The compiled model offers
-`ov::plugin_managed_cache` instead; OpenVINO GenAI's continuous-batching
+application does not allocate it. The plugin manages it instead, and
+`ov::AttentionCache::from(compiled)` hands it out (an empty object for a model
+whose plugin manages no cache); OpenVINO GenAI's continuous-batching
 pipeline uses it on its own. Everything it reports is about the model as if it
 were not split:
 
 ```cpp
-auto cache = compiled.get_property(ov::plugin_managed_cache);
-auto group = cache.get_groups()[0];                   // KEY_VALUE: key_cache.N / value_cache.N
+auto cache = ov::AttentionCache::from(compiled);      // false: the application allocates the cache itself
+auto group = cache.get_groups()[0];                   // GroupKind::KEY_VALUE: key_cache.N / value_cache.N
 size_t blocks = cache.get_available_memory() / group.block_size_in_bytes;
 cache.allocate(0, blocks, /*zero_initialize=*/false);  // bound to every infer request
 // ... reallocate(), copy_blocks(), zero_blocks(), deallocate()
 ```
 
-In Python, `compiled.get_property(openvino.properties.plugin_managed_cache())`
-returns the same object.
+In Python, `openvino.AttentionCache.from_compiled_model(compiled)` returns the
+same object, or `None`.
 
 - The cache inputs cannot be set or read through the infer request.
 - Inference before `allocate()` (or after `deallocate()`) fails.

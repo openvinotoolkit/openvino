@@ -13,7 +13,7 @@
 #include "openvino/runtime/iasync_infer_request.hpp"
 #include "openvino/runtime/icompiled_model.hpp"
 #include "openvino/runtime/icore.hpp"
-#include "openvino/runtime/iplugin_managed_cache.hpp"
+#include "openvino/runtime/iattention_cache.hpp"
 #include "openvino/runtime/iremote_context.hpp"
 #include "openvino/runtime/so_ptr.hpp"
 
@@ -25,7 +25,7 @@ namespace ov::mp {
 /// count. Each rank holds the slice of its KV heads in its own device memory; block indices mean the same blocks
 /// on every rank, so every operation is the same request repeated per rank and layer. The cache is bound to every
 /// infer request of the compiled model as soon as it exists, and unbound when it is freed.
-class CacheController : public ov::IPluginManagedCache {
+class CacheController : public ov::IAttentionCache {
 public:
     /// Null when the rank models have no cache ports (no paged attention).
     /// \param kv_replicas Consecutive ranks holding the same KV heads (fewer KV heads than ranks).

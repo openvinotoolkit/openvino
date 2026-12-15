@@ -62,7 +62,7 @@ src/plugins/mp/
 │   ├── rank_workers.hpp               ← the persistent worker thread per rank
 │   ├── device_locks.hpp               ← process-wide per-device locks
 │   ├── remote_context.{hpp,cpp}       ← the MP context: host tensors only
-│   ├── cache_controller.{hpp,cpp}     ← ov::plugin_managed_cache: the paged-attention cache on every rank
+│   ├── cache_controller.{hpp,cpp}     ← ov::IAttentionCache: the paged-attention cache on every rank
 │   ├── hsm_common.hpp                 ← the sections of the compiled blob and their content
 │   ├── hsm_section_io.{hpp,cpp}       ← streams over HSM sections and tensors read from them
 │   ├── hsm_writer_handler.{hpp,cpp}   ← export: adds the sections to the HSM container
@@ -326,7 +326,7 @@ support reasons come from the device plugin's own queries
 | `TP/TPAccuracyTest`       | Compiles the same synthetic block on one rank device and on MP, feeds both the same input and compares outputs.                          |
 |                           | Parametrized over world size {2, 3, 4} and precision {f16, f32};                                                                         |
 |                           | Precision is pinned on both sides, because left alone the GPU picks f16 and one ULP there is the same magnitude as a real sharding error |
-| `TPPagedAttentionTest`    | PagedAttention path at world size 2 through `ov::plugin_managed_cache`: offered only for PA models, the model-level group,                |
+| `TPPagedAttentionTest`    | PagedAttention path at world size 2 through `ov::AttentionCache`: offered only for PA models, the model-level group,                      |
 |                           | allocate/reallocate/deallocate, available memory following the allocation, a failed reallocation keeping the cache, cache ports          |
 |                           | refused, no inference without a cache; prefill and two-step accuracy against a single device (requests created before and after the    |
 |                           | allocation, a reallocation in between), copy_blocks and zero_blocks checked through decode numerics                                    |

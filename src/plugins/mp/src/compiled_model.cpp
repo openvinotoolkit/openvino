@@ -12,8 +12,8 @@
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/result.hpp"
 #include "openvino/runtime/hsm_deferred_writer.hpp"
+#include "openvino/runtime/iattention_cache.hpp"
 #include "openvino/runtime/internal_properties.hpp"
-#include "openvino/runtime/plugin_managed_cache.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "remote_context.hpp"
 
@@ -163,9 +163,6 @@ ov::Any CompiledModel::get_property(const std::string& name) const {
             ov::PropertyName{ov::execution_devices.name(), ov::PropertyMutability::RO},
             ov::PropertyName{ov::runtime_requirements.name(), ov::PropertyMutability::RO},
         };
-        if (m_cache_controller) {
-            properties.emplace_back(ov::plugin_managed_cache.name(), ov::PropertyMutability::RO);
-        }
 
         const auto rank_properties = m_rank_compiled.front()->get_property(name);
         for (const auto& property : rank_properties.as<std::vector<ov::PropertyName>>()) {
@@ -194,15 +191,19 @@ ov::Any CompiledModel::get_property(const std::string& name) const {
     }
 
     if (name == ov::internal::supported_properties.name()) {
-        return std::vector<ov::PropertyName>{
+        std::vector<ov::PropertyName> properties{
             ov::PropertyName{ov::mp::internal::world_size.name(), ov::PropertyMutability::RO}};
+        if (m_cache_controller) {
+            properties.emplace_back(ov::internal::attention_cache.name(), ov::PropertyMutability::RO);
+        }
+        return properties;
     }
 
-    if (name == ov::plugin_managed_cache.name()) {
+    if (name == ov::internal::attention_cache.name()) {
         // Absent on models that do not use a paged-attention cache: a caller
         // finding nothing here has to keep allocating the cache itself.
         OPENVINO_ASSERT(m_cache_controller, "[MP] This model has no paged-attention cache to hand over");
-        return ov::PluginManagedCache(m_cache_controller);
+        return decltype(ov::internal::attention_cache)::value_type{m_cache_controller};
     }
 
     return m_rank_compiled.front()->get_property(name);

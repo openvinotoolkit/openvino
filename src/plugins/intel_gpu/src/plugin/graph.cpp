@@ -360,7 +360,7 @@ std::vector<ov::CacheGroupInfo> Graph::get_cache_groups(const std::vector<ov::Ou
     }
 
     ov::CacheGroupInfo group;
-    group.kind = ov::CacheKind::KEY_VALUE;
+    group.kind = ov::CacheGroupInfo::GroupKind::KEY_VALUE;
     group.block_size = block_size;
     for (const auto port : cache_ports) {
         const auto& input = inputs.at(port);

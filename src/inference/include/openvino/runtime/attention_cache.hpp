@@ -3,13 +3,15 @@
 //
 
 /**
- * @brief Caches whose storage a plugin manages, and the compiled-model property that hands them out.
- * @file openvino/runtime/plugin_managed_cache.hpp
+ * @brief Plugin-owned paged storage for attention state: the paged-attention KV cache and the linear-attention
+ * state tables of a compiled model whose plugin manages them.
+ * @file openvino/runtime/attention_cache.hpp
  */
 
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <list>
 #include <map>
 #include <memory>
@@ -17,21 +19,15 @@
 #include <string>
 #include <vector>
 
+#include "openvino/core/any.hpp"
 #include "openvino/core/partial_shape.hpp"
 #include "openvino/core/type/element_type.hpp"
 #include "openvino/runtime/common.hpp"
-#include "openvino/runtime/properties.hpp"
 
 namespace ov {
 
-/**
- * @brief Kind of a plugin-managed cache group.
- * @ingroup ov_runtime_cpp_api
- */
-enum class CacheKind {
-    KEY_VALUE,               ///< paged-attention KV cache: key_cache.N / value_cache.N
-    LINEAR_ATTENTION_STATE,  ///< fixed-size per-sequence state: <prefix>_state_table.N
-};
+class CompiledModel;
+class IAttentionCache;
 
 /**
  * @brief One model input whose storage the plugin manages, in the model-level representation.
@@ -45,24 +41,30 @@ struct CacheTensorInfo {
 };
 
 /**
- * @brief One cache kind with its own block pool.
+ * @brief One kind of attention state with its own block pool.
  * @ingroup ov_runtime_cpp_api
  */
 struct CacheGroupInfo {
-    CacheKind kind = CacheKind::KEY_VALUE;
+    /// @brief Kind of a group. Later versions may add kinds: a consumer must handle a kind it does not know, e.g.
+    /// by rejecting the model.
+    enum class GroupKind : uint8_t {
+        KEY_VALUE = 0,               ///< paged-attention KV cache: key_cache.N / value_cache.N
+        LINEAR_ATTENTION_STATE = 1,  ///< fixed-size per-sequence state: <prefix>_state_table.N
+    };
+
+    GroupKind kind = GroupKind::KEY_VALUE;
     std::vector<CacheTensorInfo> tensors;  ///< all tensors of the group
     size_t block_size = 0;                 ///< tokens per block (KEY_VALUE); 1 for LINEAR_ATTENTION_STATE
     size_t block_size_in_bytes = 0;        ///< one block of all tensors of the group, model-level
 };
 
-class IPluginManagedCache;
-
 /**
- * @brief Caches whose storage the plugin manages, e.g. because they are split across devices.
+ * @brief Paged storage for attention state that the plugin of a compiled model manages, e.g. because it splits
+ * the state across devices.
  *
- * Returned by the compiled-model property ov::plugin_managed_cache, present only if the plugin manages the
- * caches; otherwise the application allocates and binds the cache inputs itself. The facade keeps the plugin
- * loaded and may outlive the compiled model; what it allocates then is bound to no infer request.
+ * Obtained with from(); when the plugin does not manage the storage, the application allocates and binds the cache
+ * inputs itself. The object keeps the plugin loaded and may outlive the compiled model; what it allocates then is
+ * bound to no infer request.
  *
  * Everything is model-level: layouts, sizes and block indices refer to the model as if it were not split. A
  * block index addresses the same tokens (KEY_VALUE) or the same sequence slot (LINEAR_ATTENTION_STATE) in every
@@ -70,22 +72,15 @@ class IPluginManagedCache;
  * the next inference when it returns; operations must not overlap an inference.
  * @ingroup ov_runtime_cpp_api
  */
-class OPENVINO_RUNTIME_API PluginManagedCache {
+class OPENVINO_RUNTIME_API AttentionCache {
 public:
-    PluginManagedCache() = default;
+    /// @brief The storage the plugin of @p compiled_model manages; an empty object if the plugin manages none.
+    static AttentionCache from(const CompiledModel& compiled_model);
 
-    /// @brief Wraps a plugin's implementation (dev API type).
-    explicit PluginManagedCache(std::shared_ptr<IPluginManagedCache> impl);
+    /// @brief An empty object.
+    AttentionCache() = default;
 
-    PluginManagedCache(const PluginManagedCache&) = default;
-    PluginManagedCache& operator=(const PluginManagedCache&) = default;
-    PluginManagedCache(PluginManagedCache&&) = default;
-    PluginManagedCache& operator=(PluginManagedCache&&) = default;
-
-    /// @brief Releases the implementation before the library that holds its code.
-    ~PluginManagedCache();
-
-    /// @brief Whether the facade holds an implementation.
+    /// @brief Whether the object holds a plugin's storage.
     explicit operator bool() const noexcept;
 
     /// @brief The groups the plugin manages, model-level.
@@ -114,17 +109,13 @@ public:
     /// @brief Zeroes the listed blocks of a group.
     void zero_blocks(size_t group, const std::set<size_t>& block_indices);
 
+protected:
+    /// @brief Wraps the value of the compiled-model property ov::internal::attention_cache (dev API).
+    explicit AttentionCache(const ov::Any& value);
+
 private:
-    friend class CompiledModel;
-
-    std::shared_ptr<IPluginManagedCache> _impl;
-    std::shared_ptr<void> _so;  ///< the library of the plugin that implements it
+    ov::Any _value;                          ///< the plugin's implementation and the library that holds its code
+    std::shared_ptr<IAttentionCache> _impl;  ///< declared last: released before _value unloads the library
 };
-
-/**
- * @brief Read-only compiled-model property, present only when the plugin manages the caches.
- * @ingroup ov_runtime_cpp_prop_api
- */
-static constexpr Property<PluginManagedCache, PropertyMutability::RO> plugin_managed_cache{"PLUGIN_MANAGED_CACHE"};
 
 }  // namespace ov

@@ -330,7 +330,7 @@ void InferRequest::set_tensor(const ov::Output<const ov::Node>& port, const ov::
                     "[MP] '",
                     port.get_any_name(),
                     "' is a paged-attention cache input managed by the plugin: allocate it through "
-                    "ov::plugin_managed_cache instead of setting a tensor");
+                    "ov::AttentionCache::from(compiled_model) instead of setting a tensor");
     ov::ISyncInferRequest::set_tensor(port, tensor);
 }
 

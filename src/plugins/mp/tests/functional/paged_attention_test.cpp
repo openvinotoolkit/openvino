@@ -6,7 +6,7 @@
 //
 // Under tensor parallelism the KV cache is split by head across the rank
 // devices, so the pipeline cannot allocate it through one remote context. The
-// plugin manages it instead (ov::plugin_managed_cache), and these cases pin
+// plugin manages it instead (ov::AttentionCache), and these cases pin
 // down both halves of that contract: what the facade reports and does, and
 // that a model running on the resulting cache computes what a single rank
 // device computes.
@@ -27,9 +27,9 @@
 #include <vector>
 
 #include "common_test_utils/ov_tensor_utils.hpp"
+#include "openvino/runtime/attention_cache.hpp"
 #include "openvino/runtime/core.hpp"
 #include "openvino/runtime/mp/collective_contract.hpp"
-#include "openvino/runtime/plugin_managed_cache.hpp"
 #include "rank_devices.hpp"
 #include "tp_test_models.hpp"
 
@@ -77,16 +77,11 @@ protected:
         return core.compile_model(model, rank_device(0), reference_config());
     }
 
-    static ov::PluginManagedCache cache_of(const ov::CompiledModel& compiled) {
-        return compiled.get_property(ov::plugin_managed_cache);
+    static ov::AttentionCache cache_of(const ov::CompiledModel& compiled) {
+        return ov::AttentionCache::from(compiled);
     }
 
-    static bool offers_cache(const ov::CompiledModel& compiled) {
-        const auto supported = compiled.get_property(ov::supported_properties);
-        return std::find(supported.begin(), supported.end(), ov::plugin_managed_cache.name()) != supported.end();
-    }
-
-    static size_t block_size_of(const ov::PluginManagedCache& cache) {
+    static size_t block_size_of(const ov::AttentionCache& cache) {
         return cache.get_groups().at(kv_group).block_size;
     }
 
@@ -182,8 +177,8 @@ protected:
 // ---------------------------------------------------------------------------
 
 TEST_F(TPPagedAttentionTest, OffersTheCacheOnlyForPagedAttentionModels) {
-    auto paged = core.compile_model(make_paged_attention_block(BlockConfig{}), mp_device(world_size), tp_config());
-    EXPECT_TRUE(offers_cache(paged));
+    const auto model = make_paged_attention_block(BlockConfig{});
+    auto paged = core.compile_model(model, mp_device(world_size), tp_config());
     EXPECT_TRUE(static_cast<bool>(cache_of(paged)));
 
     // A stateful model keeps its cache in variables, which the pipeline never
@@ -192,7 +187,10 @@ TEST_F(TPPagedAttentionTest, OffersTheCacheOnlyForPagedAttentionModels) {
     BlockConfig stateful;
     stateful.stateful = true;
     auto sdpa = core.compile_model(make_transformer_block(stateful), mp_device(world_size), tp_config());
-    EXPECT_FALSE(offers_cache(sdpa));
+    EXPECT_FALSE(static_cast<bool>(cache_of(sdpa)));
+
+    // A device that manages no cache reports no internal properties at all.
+    EXPECT_FALSE(static_cast<bool>(cache_of(compile_reference(model))));
 }
 
 TEST_F(TPPagedAttentionTest, ReportsTheModelLevelGroup) {
@@ -211,7 +209,7 @@ TEST_F(TPPagedAttentionTest, ReportsTheModelLevelGroup) {
         ASSERT_EQ(groups.size(), 1u);
         const auto& group = groups[kv_group];
         const auto expected = device_cache(reference);
-        EXPECT_EQ(group.kind, ov::CacheKind::KEY_VALUE);
+        EXPECT_EQ(group.kind, ov::CacheGroupInfo::GroupKind::KEY_VALUE);
         EXPECT_EQ(group.block_size, expected.block_size);
         EXPECT_EQ(group.block_size_in_bytes, expected.block_size_in_bytes);
 
@@ -254,7 +252,7 @@ TEST_F(TPPagedAttentionTest, AllocatesReallocatesAndDeallocates) {
 }
 
 TEST_F(TPPagedAttentionTest, TheCacheOutlivesItsCompiledModelAndCore) {
-    ov::PluginManagedCache cache;
+    ov::AttentionCache cache;
     {
         ov::Core local;
         auto compiled =
