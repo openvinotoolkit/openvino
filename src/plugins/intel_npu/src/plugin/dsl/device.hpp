@@ -20,7 +20,7 @@ struct DeviceSpec {
     ov::ICore* core = nullptr;  // the host's core: the blobs are imported through it as NPU models
 };
 
-// The NPU as the model runner library sees it (npudsl_device_ops.h, version 2): shared memory with the NPU's view of it, and ready blobs run as one inference each.
+// The NPU as the model runner library sees it (npudsl_device_ops.h, version 2): shared memory with the NPU's view of it, and patched template blobs run as one inference each.
 // What a blob contains and how a kernel is launched through it is the library's business, not the plugin's.
 class DslDevice final {
 public:

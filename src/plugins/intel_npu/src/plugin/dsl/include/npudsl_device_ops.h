@@ -4,9 +4,9 @@
  * and needs no OpenVINO. The host passes the table as npudsl_runner_options::device_ctx (a pointer to a npudsl_device_ops, copied during npudsl_runner_create;
  * `user` and what the functions return must stay valid until the runner is freed).
  *
- * A kernel is launched from a ready blob: generic_compute's template blob with the kernel's code patched in (the package's npu<key>_<kernel>.blob, made by
- * npudsl_bundle.py --blobs). The host imports it and runs it as one inference; the runner fills the blob's launch block and the kernel's runtime memory itself, so the
- * host knows nothing of what is inside the blob.
+ * A kernel is launched from generic_compute's template blob of the package's geometry (npu<key>_<tiles>_<shaves>.blob, carried by the package or bundle, made by
+ * npudsl_bundle.py --blobs): the runner patches the kernel's code into it, so the blob handed to load_template is ready to run. The host loads it and runs it as one
+ * inference; the runner fills the blob's launch block and the kernel's runtime memory itself, so the host knows nothing of what is inside the blob.
  *
  * Every function that can fail returns 0, or a negative value with a message in err (err_size bytes, always terminated). No function may throw. Threads: the runner
  * calls one function at a time per runner; the table must be callable from the thread that uses the runner.
@@ -38,11 +38,11 @@ typedef struct npudsl_device_ops {
     void (*free_shared)(void * user, void * p);
     void * (*device_view)(void * user, void * p);
 
-    /* import_blob makes a model of a ready NPU blob (the bytes stay valid until destroy_model). create_launch makes a request on it with its one input and one output,
+    /* load_template loads a patched template blob onto the NPU as a model (the bytes stay valid until unload_template). create_launch makes a request on it with its one input and one output,
        both host-visible buffers of the model's ports (`in_bytes`, `out_bytes`), valid until destroy_launch. run_launch runs the request on what is in the input and returns when it
        is finished (the output is then written). */
-    int (*import_blob)(void * user, const uint8_t * blob, size_t blob_size, void ** out, char * err, size_t err_size);
-    void (*destroy_model)(void * user, void * model);
+    int (*load_template)(void * user, const uint8_t * blob, size_t blob_size, void ** out, char * err, size_t err_size);
+    void (*unload_template)(void * user, void * model);
     int (*create_launch)(void * user, void * model, void ** out, void ** in_buf, size_t * in_bytes, void ** out_buf, size_t * out_bytes, char * err, size_t err_size);
     void (*destroy_launch)(void * user, void * launch);
     int (*run_launch)(void * user, void * launch, char * err, size_t err_size);

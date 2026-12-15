@@ -177,13 +177,13 @@ void* deviceView(void* user, void* p) {
     return dev(user).deviceView(p);
 }
 
-int importBlob(void* user, const std::uint8_t* blob, std::size_t size, void** out, char* err, std::size_t errSize) {
+int loadTemplate(void* user, const std::uint8_t* blob, std::size_t size, void** out, char* err, std::size_t errSize) {
     return guard(err, errSize, [&] {
         *out = dev(user).importBlob(blob, size);
     });
 }
 
-void destroyModel(void*, void* model) noexcept {
+void unloadTemplate(void*, void* model) noexcept {
     delete static_cast<Impl::Model*>(model);
 }
 
@@ -227,8 +227,8 @@ DslDevice::DslDevice(DeviceSpec spec) : m_impl(std::make_unique<Impl>(std::move(
     m_ops.malloc_shared = &mallocShared;
     m_ops.free_shared = &freeShared;
     m_ops.device_view = &deviceView;
-    m_ops.import_blob = &importBlob;
-    m_ops.destroy_model = &destroyModel;
+    m_ops.load_template = &loadTemplate;
+    m_ops.unload_template = &unloadTemplate;
     m_ops.create_launch = &createLaunch;
     m_ops.destroy_launch = &destroyLaunch;
     m_ops.run_launch = &runLaunch;

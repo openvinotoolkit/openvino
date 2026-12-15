@@ -12,6 +12,10 @@
 
 namespace intel_npu::dsl {
 
+// Selects the DSL path: a model package (a directory or an NPUDSL bundle) of the npu_dsl compiler, run by the model runner library (npudsl) on the plugin's
+// own device instead of NPUW and the NPU compiler. DSL_MODEL names the package of a bundle that holds several.
+constexpr const char* package_key = "DSL_PACKAGE";
+
 // A package loaded on the device: the model (device, kernels, weights) that its infer requests share. Each request has a session of its own on it.
 class CompiledModel final : public ov::ICompiledModel {
 public:

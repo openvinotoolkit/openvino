@@ -10,7 +10,7 @@
 #include "blob_format_importers.hpp"
 #include "compiled_model.hpp"
 #ifdef ENABLE_INTEL_NPU_DSL
-#    include "dsl/dsl_path.hpp"
+#    include "dsl/compiled_model.hpp"
 #endif
 #include "intel_npu/common/compiler_adapter_factory.hpp"
 #include "intel_npu/common/device_helpers.hpp"
@@ -273,8 +273,8 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
 
 #ifdef ENABLE_INTEL_NPU_DSL
     // The DSL path is chosen by its own property, before NPUW: GenAI sets NPU_USE_NPUW and NPUW_LLM for every LLM on NPU
-    if (dsl::requested(properties)) {
-        return dsl::compile(model, shared_from_this(), properties);
+    if (properties.count(dsl::package_key)) {
+        return std::make_shared<dsl::CompiledModel>(model, shared_from_this(), properties);
     }
 #endif
 

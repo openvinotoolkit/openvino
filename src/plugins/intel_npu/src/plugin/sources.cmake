@@ -40,12 +40,8 @@ set(DSL_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/dsl/device.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dsl/dsl_model.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dsl/dsl_model.hpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/dsl/dsl_path.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/dsl/dsl_path.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dsl/infer_request.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dsl/infer_request.hpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/dsl/package_files.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/dsl/package_files.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dsl/runner_lib.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dsl/runner_lib.hpp
 )

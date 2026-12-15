@@ -41,10 +41,10 @@
 extern "C" {
 #endif
 
-#define NPUDSL_RUNNER_API_VERSION 6   /* 2: the source_* fields of npudsl_model_info are npudsl_sources.h's npudsl_sources_info; 3: package files,
+#define NPUDSL_RUNNER_API_VERSION 7   /* 2: the source_* fields of npudsl_model_info are npudsl_sources.h's npudsl_sources_info; 3: package files,
                                          step / fill / logits on demand, rewind checks, snapshots, npudsl_model_info::prefill_tokens;
                                          4: npudsl_model_info::cmx_budget_bytes; 5: npudsl_runner_options::device_ctx;
-                                         6: npudsl_runner_options::share_model_with (sessions) */
+                                         6: npudsl_runner_options::share_model_with (sessions); 7: npudsl_model_open in the shared library's runner table */
 
 enum {
     NPUDSL_OK = 0,

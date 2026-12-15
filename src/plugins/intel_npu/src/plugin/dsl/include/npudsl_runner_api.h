@@ -83,6 +83,9 @@ typedef struct npudsl_runner_api {
     int64_t (*runner_last_token)(const npudsl_runner *);
     uint32_t (*runner_state_count)(const npudsl_runner *);
     int (*runner_state)(const npudsl_runner *, uint32_t, npudsl_state_info *);
+
+    /* (runner_version 7) a package directory or a bundle file by path; see npudsl_host.h */
+    int (*model_open)(const char *, const char *, npudsl_model **, char *, size_t);
 } npudsl_runner_api;
 
 NPUDSL_EXPORT const npudsl_runner_api * npudsl_get_runner_api(void);

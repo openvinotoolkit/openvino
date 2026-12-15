@@ -6,7 +6,6 @@
 
 #include <cstdint>
 
-#include "dsl/dsl_path.hpp"
 #include "dsl/infer_request.hpp"
 #include "openvino/runtime/properties.hpp"
 
@@ -62,8 +61,7 @@ CompiledModel::CompiledModel(const std::shared_ptr<const ov::Model>& model,
 
     const auto core = plugin->get_core();
     OPENVINO_ASSERT(core, "DSL: the plugin has no core (it must be loaded by an ov::Core)");
-    auto files = PackageFiles::open(std::filesystem::path(package), text("DSL_MODEL"));
-    m_dslModel = std::make_shared<DslModel>(RunnerLib::load(), std::move(files), core.get());
+    m_dslModel = std::make_shared<DslModel>(RunnerLib::load(), package, text("DSL_MODEL"), core.get());
 
     const auto& info = m_dslModel->info();
     const std::size_t portVocab = checkPorts(*model);

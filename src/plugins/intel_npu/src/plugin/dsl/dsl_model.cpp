@@ -6,42 +6,19 @@
 
 namespace intel_npu::dsl {
 
-namespace {
-
-struct FilesHandle {
-    std::shared_ptr<PackageFiles> files;
-};
-
-int getFile(void* ctx, const char* name, const void** data, std::uint64_t* bytes) {
-    return static_cast<FilesHandle*>(ctx)->files->find(name, *data, *bytes) ? NPUDSL_OK : NPUDSL_ENOTFOUND;
-}
-
-void releaseFiles(void* ctx) {
-    delete static_cast<FilesHandle*>(ctx);
-}
-
-}  // namespace
-
-DslModel::DslModel(std::shared_ptr<const RunnerLib> lib, std::shared_ptr<PackageFiles> files, ov::ICore* core)
+DslModel::DslModel(std::shared_ptr<const RunnerLib> lib, const std::string& path, const std::string& package, ov::ICore* core)
     : m_lib(std::move(lib)) {
     const auto& api = m_lib->api();
     char err[1024] = {};
 
-    // the runner reads model.json, the kernel ELFs and blobs and the weights from the package's own files
-    npudsl_files hostFiles{};
-    hostFiles.struct_size = sizeof(hostFiles);
-    hostFiles.ctx = new FilesHandle{files};
-    hostFiles.get = &getFile;
-    hostFiles.release = &releaseFiles;
-    const std::string label = files->label();
-    hostFiles.label = label.c_str();
+    // the library opens the package directory or bundle itself and keeps it mapped while the model and its runners live
     npudsl_model* manifest = nullptr;
-    if (api.model_load_files(&hostFiles, &manifest, err, sizeof(err)) != NPUDSL_OK) {
-        OPENVINO_THROW("DSL: ", label, ": ", err);
+    if (api.model_open(path.c_str(), package.c_str(), &manifest, err, sizeof(err)) != NPUDSL_OK) {
+        OPENVINO_THROW("DSL: ", path, ": ", err);
     }
     try {
         m_info.struct_size = sizeof(m_info);
-        OPENVINO_ASSERT(api.model_get_info(manifest, &m_info) == NPUDSL_OK, "DSL: ", label, ": no model info");
+        OPENVINO_ASSERT(api.model_get_info(manifest, &m_info) == NPUDSL_OK, "DSL: ", path, ": no model info");
         if (!m_info.prefill_tokens) {
             m_info.prefill_tokens = m_info.max_tokens;
         }

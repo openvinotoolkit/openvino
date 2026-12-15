@@ -8,7 +8,6 @@
 #include <string>
 
 #include "dsl/device.hpp"
-#include "dsl/package_files.hpp"
 #include "dsl/runner_lib.hpp"
 #include "openvino/core/except.hpp"
 
@@ -23,7 +22,7 @@ inline void checkRunner(const RunnerLib& lib, npudsl_runner* runner, int rc, con
 // A package loaded on the device: the device, the kernels and the weights, once per compiled model. Its sessions are the conversations on it.
 class DslModel final {
 public:
-    DslModel(std::shared_ptr<const RunnerLib> lib, std::shared_ptr<PackageFiles> files, ov::ICore* core);
+    DslModel(std::shared_ptr<const RunnerLib> lib, const std::string& path, const std::string& package, ov::ICore* core);
     ~DslModel();
     DslModel(const DslModel&) = delete;
     DslModel& operator=(const DslModel&) = delete;
