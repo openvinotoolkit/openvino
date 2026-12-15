@@ -79,13 +79,13 @@ void run_discovery(const std::shared_ptr<ov::Model>& model, bool disabled = fals
     manager.run_passes(model);
 }
 
-void expect_fp32_pair(const std::shared_ptr<ov::Model>& model) {
+void expect_fp32_pair(const std::shared_ptr<ov::Model>& model, ov::element::Type low_precision = ov::element::f16) {
     ASSERT_NO_THROW(model->validate_nodes_and_infer_types());
     ov::OutputVector angles;
     for (size_t i = 0; i < 2; ++i) {
         auto boundary = model->get_results()[i]->input_value(0).get_node_shared_ptr();
         ASSERT_TRUE(ov::is_type<ov::op::v0::Convert>(boundary));
-        EXPECT_EQ(boundary->get_output_element_type(0), ov::element::f16);
+        EXPECT_EQ(boundary->get_output_element_type(0), low_precision);
         const auto trig = boundary->input_value(0).get_node_shared_ptr();
         if (i == 0) {
             ASSERT_TRUE(ov::is_type<ov::op::v0::Sin>(trig));
@@ -127,8 +127,7 @@ void expect_fp32_pair(const std::shared_ptr<ov::Model>& model) {
         }
         for (const auto& input : output.get_node()->input_values()) {
             if (input.get_element_type().is_real()) {
-                if (input.get_element_type() == ov::element::f16 &&
-                    ov::is_type<ov::op::v0::Parameter>(input.get_node())) {
+                if (input.get_element_type() == low_precision && ov::is_type<ov::op::v0::Parameter>(input.get_node())) {
                     EXPECT_TRUE(ov::is_type<ov::op::v0::Convert>(output.get_node()));
                     continue;
                 }
@@ -177,8 +176,16 @@ TEST(IncreasePositionIdsLTXVideoDiscoveryTest, TimeEmbeddingAndLayoutVariantsWit
 }
 
 TEST(IncreasePositionIdsLTXVideoDiscoveryTest, IneligiblePairsAndFP32PathsStayUnchanged) {
-    for (const std::string mode : {"different", "different_port", "missing", "ambiguous", "ambiguous_sin",
-                                   "no_arithmetic", "fp32", "fp32_convert", "disabled", "cos_disabled", "bf16",
+    for (const std::string mode : {"different",
+                                   "different_port",
+                                   "missing",
+                                   "ambiguous",
+                                   "ambiguous_sin",
+                                   "no_arithmetic",
+                                   "fp32",
+                                   "fp32_convert",
+                                   "disabled",
+                                   "cos_disabled",
                                    "fixed_gemm"}) {
         SCOPED_TRACE(mode);
         auto type = mode == "fp32" || mode == "fp32_convert" ? ov::element::f32 : ov::element::f16;
@@ -189,9 +196,6 @@ TEST(IncreasePositionIdsLTXVideoDiscoveryTest, IneligiblePairsAndFP32PathsStayUn
             angle = input;
         } else if (mode == "fp32_convert") {
             angle = std::make_shared<ov::op::v0::Convert>(angle, ov::element::f32);
-        } else if (mode == "bf16") {
-            angle = std::make_shared<ov::op::v0::Convert>(angle, ov::element::bf16);
-            angle = std::make_shared<ov::op::v0::Convert>(angle, ov::element::f16);
         } else if (mode == "fixed_gemm") {
             angle = std::make_shared<ov::intel_gpu::op::Gemm>(
                 input, constant, std::vector<int64_t>{0}, std::vector<int64_t>{0}, std::vector<int64_t>{},
@@ -232,21 +236,22 @@ TEST(IncreasePositionIdsLTXVideoDiscoveryTest, IneligiblePairsAndFP32PathsStayUn
 TEST(IncreasePositionIdsLTXVideoDiscoveryTest, PreservesInputBoundariesAndIsIdempotent) {
     struct Case {
         ov::element::Type angle_type;
-        bool fp16_parameter;
+        bool float_parameter;
         bool enclosing;
     };
     for (const auto& config : {Case{ov::element::f16, false, true},
                                Case{ov::element::f32, false, true},
                                Case{ov::element::f16, true, false},
-                               Case{ov::element::f16, true, true}}) {
-        SCOPED_TRACE(::testing::Message() << "angle_type=" << config.angle_type
-                                        << ", fp16_parameter=" << config.fp16_parameter
-                                        << ", enclosing=" << config.enclosing);
-        const auto input_type = config.fp16_parameter ? ov::element::f16 : ov::element::i64;
+                               Case{ov::element::f16, true, true},
+                               Case{ov::element::bf16, false, true},
+                               Case{ov::element::bf16, true, true}}) {
+        SCOPED_TRACE(::testing::Message() << "angle_type=" << config.angle_type << ", float_parameter=" << config.float_parameter
+                                          << ", enclosing=" << config.enclosing);
+        const auto input_type = config.float_parameter ? config.angle_type : ov::element::i64;
         auto input = std::make_shared<ov::op::v0::Parameter>(input_type, ov::Shape{2});
         auto coefficient = ov::op::v0::Constant::create(config.angle_type, ov::Shape{2}, {2});
         std::shared_ptr<ov::Node> angle;
-        if (config.fp16_parameter) {
+        if (config.float_parameter) {
             angle = std::make_shared<ov::op::v1::Add>(input, coefficient);
         } else {
             auto converted = std::make_shared<ov::op::v0::Convert>(input, config.angle_type);
@@ -261,8 +266,8 @@ TEST(IncreasePositionIdsLTXVideoDiscoveryTest, PreservesInputBoundariesAndIsIdem
             manager.register_pass<ov::intel_gpu::IncreasePositionIdsPrecisionForLtxVideo>();
         }
         manager.run_passes(model);
-        if (config.angle_type == ov::element::f16) {
-            expect_fp32_pair(model);
+        if (config.angle_type != ov::element::f32) {
+            expect_fp32_pair(model, config.angle_type);
         } else {
             EXPECT_EQ(original, model->get_ordered_ops());
         }
