@@ -799,7 +799,9 @@ select_operand_fusion_result run_select_eltwise_operand(cldnn::eltwise_mode mode
         config.set_property(ov::intel_gpu::optimize_data(optimize));
         config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
         network net(engine, topo, config);
-        net.set_input_data("mask", mask); net.set_input_data("lhs", lhs); net.set_input_data("other", other);
+        net.set_input_data("mask", mask);
+        net.set_input_data("lhs", lhs);
+        net.set_input_data("other", other);
         const bool fused = optimize && is_fused_into_select(net, "arithmetic");
         const auto outputs = net.execute();
         return std::make_pair(fused, get_output_values_to_float(net, outputs.begin()->second));
@@ -845,9 +847,9 @@ TEST(select_eltwise_fusion_regression, select_first_operand_sub_div) {
     EXPECT_EQ(div.optimized, div.reference);
 }
 
-// A lower-rank, non-scalar bfyx peer must NOT fuse under the same-rank guard, and the (unfused)
-// result must match the non-optimized reference. The peer is asymmetric in y vs x so that any axis scramble
-// from re-enabling fusion would flip this comparison.
+// A lower-rank, non-scalar bfyx peer must NOT fuse under the same-rank guard; EXPECT_FALSE(fused) is the
+// real check here. For a bfyx host the front-extended peer already aligns with NumPy broadcasting, so the
+// value comparison alone would not catch an axis scramble -- the byxf/yxfb regression tests cover that path.
 TEST(select_eltwise_fusion_regression, lower_rank_nonscalar_peer_not_fused_bfyx) {
     auto& engine = get_test_engine();
     const layout sel_layout{ov::Shape{2, 16, 17, 4}, data_types::f32, format::bfyx};
@@ -880,7 +882,10 @@ TEST(select_eltwise_fusion_regression, lower_rank_nonscalar_peer_not_fused_bfyx)
         config.set_property(ov::intel_gpu::optimize_data(optimize));
         config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
         network net(engine, topo, config);
-        net.set_input_data("mask", mask); net.set_input_data("lhs", lhs); net.set_input_data("other", other); net.set_input_data("peer", peer);
+        net.set_input_data("mask", mask);
+        net.set_input_data("lhs", lhs);
+        net.set_input_data("other", other);
+        net.set_input_data("peer", peer);
         const bool fused = optimize && is_fused_into_select(net, "arithmetic");
         const auto outputs = net.execute();
         return std::make_pair(fused, get_output_values_to_float(net, outputs.begin()->second));
@@ -892,8 +897,8 @@ TEST(select_eltwise_fusion_regression, lower_rank_nonscalar_peer_not_fused_bfyx)
     EXPECT_EQ(opt.second, ref.second);              // fused-graph output matches unfused execution
 }
 
-// Boundary control: a same-rank, non-scalar per-channel peer still fuses and matches unfused,
-// confirming the same-rank guard declines only *lower-rank* peers, not per-channel broadcast.
+// Boundary control: a same-rank, non-scalar spatial peer (broadcast over y, x) still fuses and matches
+// unfused, confirming the guard declines only *lower-rank* peers, not same-rank non-scalar broadcast.
 TEST(select_eltwise_fusion_regression, same_rank_nonscalar_peer_fused_bfyx) {
     auto& engine = get_test_engine();
     const layout sel_layout{ov::Shape{2, 16, 17, 4}, data_types::f32, format::bfyx};
@@ -926,7 +931,10 @@ TEST(select_eltwise_fusion_regression, same_rank_nonscalar_peer_fused_bfyx) {
         config.set_property(ov::intel_gpu::optimize_data(optimize));
         config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
         network net(engine, topo, config);
-        net.set_input_data("mask", mask); net.set_input_data("lhs", lhs); net.set_input_data("other", other); net.set_input_data("peer", peer);
+        net.set_input_data("mask", mask);
+        net.set_input_data("lhs", lhs);
+        net.set_input_data("other", other);
+        net.set_input_data("peer", peer);
         const bool fused = optimize && is_fused_into_select(net, "arithmetic");
         const auto outputs = net.execute();
         return std::make_pair(fused, get_output_values_to_float(net, outputs.begin()->second));
