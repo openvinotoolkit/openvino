@@ -50,7 +50,7 @@ TEST_F(RemoteTensorStridesTest, get_strides_unaligned_sub_byte_shape_is_empty) {
 // The SYCL context type and SYCL buffers can be shared only with the SYCL runtime.
 TEST(RemoteContextWithoutSyclTest, rejects_sycl_context_type) {
     const ov::AnyMap params{ov::intel_gpu::context_type(ov::intel_gpu::ContextType::SYCL)};
-    OV_EXPECT_THROW(std::make_shared<RemoteContextImpl>(std::map<std::string, RemoteContextImpl::Ptr>{}, params),
+    OV_EXPECT_THROW((void)std::make_shared<RemoteContextImpl>(std::map<std::string, RemoteContextImpl::Ptr>{}, params),
                     ov::Exception,
                     testing::HasSubstr("ContextType::SYCL can be shared only with the SYCL runtime"));
 }
