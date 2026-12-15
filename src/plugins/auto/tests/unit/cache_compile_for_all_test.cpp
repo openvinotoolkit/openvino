@@ -1162,6 +1162,7 @@ TEST_F(AutoCachePrecompileTest, degradesWhenNoAutoSelectedDeviceSupportsModelCac
 
 TEST_F(AutoCachePrecompileTest, degradesWhenOneDeviceHasNoCacheLocationAndOthersLackCachingSupport) {
     set_global_cache("test_cache_dir");
+    // The device without a cache location must stay: it is what made the old code report a missing cache_dir.
     set_device_cache("GPU.0", "");
     ON_CALL(*core, device_supports_model_caching(_)).WillByDefault(Return(false));
     ON_CALL(*core, get_available_devices())
@@ -1169,9 +1170,19 @@ TEST_F(AutoCachePrecompileTest, degradesWhenOneDeviceHasNoCacheLocationAndOthers
     set_devices({cpu_device, "GPU.0", actual_device});
     config.erase(ov::device::priorities.name());
     use_default_startup_compilation();
+    std::atomic<int> cpu_count{0};
+    on_compile(cpu_device, [&]() -> ov::SoPtr<ov::ICompiledModel> {
+        cpu_count++;
+        return {mockIExeNet, {}};
+    });
     config.insert(ov::intel_auto::compile_for_all(true));
 
-    OV_ASSERT_NO_THROW(plugin->compile_model(model, config));
+    std::shared_ptr<ov::ICompiledModel> compiled_model;
+    OV_ASSERT_NO_THROW(compiled_model = plugin->compile_model(model, config));
+    // compile_for_all is off, so the startup fallback is not disabled and the CPU helper runs
+    EXPECT_TRUE(wait_until([&] {
+        return cpu_count.load() == 1;
+    }));
 }
 
 TEST_F(AutoCachePrecompileTest, throwsForAutoSelectedDevicesWhenNoCacheLocationIsSet) {

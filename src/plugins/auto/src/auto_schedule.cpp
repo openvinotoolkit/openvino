@@ -559,7 +559,7 @@ bool AutoSchedule::schedule_to_worker_infer_request(ov::threading::Task pipeline
         if (!preferred_device.empty() && (instance.device != preferred_device)) {
             continue;
         }
-        if (run_pipeline_task(pipeline_task, get_device_context(instance).pool())) {
+        if (run_pipeline_task(pipeline_task, get_device_context(instance).pool()) != DispatchResult::NotStarted) {
             return true;
         }
     }
@@ -680,12 +680,13 @@ void AutoSchedule::dispatch_dynamic_task(ov::threading::Task& pipeline_task, con
             }
         }
         m_dynamic_infer_count++;
-        const bool dispatched =
+        const auto dispatch_result =
             run_pipeline_task(pipeline_task, get_device_context(device_name).pool());
-        OPENVINO_ASSERT(dispatched, get_log_tag(), ": no idle infer request available on device ", device_name);
+        OPENVINO_ASSERT(dispatch_result != DispatchResult::NotStarted, get_log_tag(),
+                        ": no idle infer request available on device ", device_name);
         // a failure to start the request is swallowed by the pipeline: run_pipeline_task() returned the worker
         // already, only the execution slot its callback would have freed must be opened here
-        if (m_this_dispatch_failed) {
+        if (dispatch_result == DispatchResult::FailedToStart) {
             release_execution_slot();
         }
         // off the critical path: the next dispatch runs on this single stream executor, so it waits for the release

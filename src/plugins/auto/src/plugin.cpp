@@ -510,8 +510,8 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model_impl(const std::filesy
                                " requires ov::cache_dir or ov::cache_path to be set");
             }
             // none of the discovered devices supports model caching: there is nothing to pre-compile
-            LOG_INFO_TAG("compile_for_all is disabled: no discovered device supports model caching (%s)",
-                         no_caching_devices.c_str());
+            LOG_WARNING_TAG("compile_for_all is disabled: no discovered device supports model caching (%s)",
+                            no_caching_devices.c_str());
             load_config.set_property(ov::intel_auto::compile_for_all(false));
         } else {
             support_devices = std::move(reloadable_devices);

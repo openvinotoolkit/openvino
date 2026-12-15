@@ -252,7 +252,8 @@ bool CumuSchedule::schedule_to_worker_infer_request(ov::threading::Task pipeline
         }
         auto selected_device_name =
             preferred_device.empty() ? schedule_to_next_device(devices, current_device_index) : preferred_device;
-        if (run_pipeline_task(pipeline_task, get_device_context(selected_device_name).pool())) {
+        if (run_pipeline_task(pipeline_task, get_device_context(selected_device_name).pool()) !=
+            DispatchResult::NotStarted) {
             return true;
         } else {
             current_device_index++;

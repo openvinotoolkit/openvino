@@ -216,8 +216,10 @@ the following setup options:
 |                                              | releases its compiled model, which is compiled again, or loaded    |
 |                                              | from the cache, when it is selected again.                         |
 |                                              |                                                                    |
-|                                              | Requires ``ov::cache_dir`` or ``ov::cache_path``. Without them,    |
-|                                              | compiling the model throws on every host.                          |
+|                                              | Requires ``ov::cache_dir`` or ``ov::cache_path``. Compiling the    |
+|                                              | model throws when no candidate device has one; when candidates     |
+|                                              | have one but none supports model caching, the option is ignored    |
+|                                              | and the model is compiled normally.                                |
 |                                              |                                                                    |
 |                                              | Every candidate device must be reloadable from the cache: it must  |
 |                                              | support model caching, and ``ov::cache_dir`` or ``ov::cache_path`` |

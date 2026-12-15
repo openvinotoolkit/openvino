@@ -61,10 +61,10 @@ void Schedule::run(ov::threading::Task pipeline_task) {
     schedule_to_worker_infer_request(std::move(pipeline_task), m_this_preferred_device_name);
 }
 
-bool Schedule::run_pipeline_task(ov::threading::Task& pipeline_task, WorkerPool& pool) {
+DispatchResult Schedule::run_pipeline_task(ov::threading::Task& pipeline_task, WorkerPool& pool) {
     auto lease = pool.try_acquire();
     if (!lease) {
-        return false;
+        return DispatchResult::NotStarted;
     }
     m_this_worker_infer_request = lease.get();
     m_this_dispatch_failed = false;
@@ -79,11 +79,11 @@ bool Schedule::run_pipeline_task(ov::threading::Task& pipeline_task, WorkerPool&
         if (worker->m_start_times.size() > worker->m_end_times.size()) {
             worker->m_start_times.pop_back();
         }
-        return true;
+        return DispatchResult::FailedToStart;
     }
     // the inference has been started, its completion callback gives the worker back
     lease.detach();
-    return true;
+    return DispatchResult::Started;
 }
 
 void Schedule::capture_hw_metadata(const SoCompiledModel& first_compiled_model) {
