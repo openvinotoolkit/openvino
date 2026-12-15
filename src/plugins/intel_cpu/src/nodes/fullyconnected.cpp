@@ -40,7 +40,6 @@
 #include "openvino/core/type.hpp"
 #include "openvino/core/type/element_type.hpp"
 #include "openvino/op/constant.hpp"
-#include "openvino/op/transpose.hpp"
 #include "openvino/runtime/system_conf.hpp"
 #include "openvino/runtime/threading/cpu_message.hpp"
 #include "ov_ops/fully_connected.hpp"
@@ -59,6 +58,7 @@
 #if defined(OV_CPU_WITH_KLEIDIAI)
 #    include "nodes/executors/kleidiai/kleidiai_mm.hpp"
 #    include "openvino/core/shape.hpp"
+#    include "openvino/op/transpose.hpp"
 #    include "utils/arm_isa_support.h"
 #endif
 

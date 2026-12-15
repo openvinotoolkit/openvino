@@ -8,7 +8,6 @@
 #include "nodes/executors/executor_implementation.hpp"
 #include "nodes/executors/gathermatmul_config.hpp"
 #include "nodes/executors/implementations.hpp"
-#include "openvino/core/type/element_type.hpp"
 #include "utils/arch_macros.h"
 
 #if defined(OV_CPU_WITH_DNNL) && defined(OPENVINO_ARCH_X86_64)
