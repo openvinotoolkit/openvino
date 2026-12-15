@@ -109,6 +109,21 @@ const std::vector<ClampTransformationTestValues> testValues = {
      {ov::element::u8, {{ov::element::f32}, {128.f}, {3.f}}},
      // ExpectedValues: not transformed, mapped clamp bounds (128, 131.33) are not integral (issue #41134)
      {ov::element::u8, {{ov::element::f32}, {128.f}, {3.f}}, ov::element::f32, {{}, {}, {}}}},
+    // U8 per tensor quantization, mapped upper bound just below a grid point:
+    // 10 / 5.0001 + 128 = 129.99996. Not transformed: truncating the bound in
+    // an integer Clamp would change the quantized result (issue #41134 review).
+    {LayerTransformation::createParamsU8I8(),
+     // ActualValues
+     {ov::element::u8, {{ov::element::f32}, {128.f}, {5.0001f}}},
+     // ExpectedValues: not transformed, floating-point Clamp is kept
+     {ov::element::u8, {{ov::element::f32}, {128.f}, {5.0001f}}, ov::element::f32, {{}, {}, {}}}},
+    // U8 per tensor quantization, mapped bounds exactly on the grid:
+    // 0 / 5 + 128 = 128 and 10 / 5 + 128 = 130. Transformed as before.
+    {LayerTransformation::createParamsU8I8(),
+     // ActualValues
+     {ov::element::u8, {{ov::element::f32}, {128.f}, {5.f}}},
+     // ExpectedValues: transformed, dequantization moved after Clamp
+     {ov::element::u8, {{}, {}, {}}, ov::element::f32, {{}, {128.f}, {5.f}}}},
     // U8 per tensor quantization
     {LayerTransformation::createParamsU8I8(),
      // ActualValues

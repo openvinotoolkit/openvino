@@ -70,6 +70,15 @@ bool ClampTransformation::transform(ov::pass::pattern::Matcher& m) {
             max += shift;
         }
 
+        if (dequantization.data.get_element_type().is_integral()) {
+            // canBeTransformed() has verified the mapped bounds are integral
+            // up to floating-point representation error. Snap them to the
+            // exact grid values so a bound like 129.9999999 is not truncated
+            // to 129 by the integer Clamp.
+            min = std::round(min);
+            max = std::round(max);
+        }
+
         replacement = std::make_shared<ov::opset1::Clamp>(newClamp->input_value(0), min, max);
     }
 
@@ -118,8 +127,13 @@ bool ClampTransformation::canBeTransformed(const std::shared_ptr<Node>& op) cons
             NetworkHelper::isScalarLike(dequantization.subtractConstant)) {
             shift = dequantization.subtractConstant->cast_vector<double>()[0];
         }
+        // The tolerance must only absorb floating-point representation
+        // error. Anything larger lets a fractional bound such as 129.99996
+        // (scale 0.25, zero point 128, upper bound 0.49999) through, where
+        // truncation in the integer Clamp changes the quantized result;
+        // such bounds must keep the floating-point Clamp instead.
         const auto isIntegral = [](double value) {
-            return std::abs(value - std::round(value)) <= 1e-4;
+            return std::abs(value - std::round(value)) <= 1e-6;
         };
         if (!isIntegral(clamp->get_min() / scale + shift) || !isIntegral(clamp->get_max() / scale + shift)) {
             return false;
