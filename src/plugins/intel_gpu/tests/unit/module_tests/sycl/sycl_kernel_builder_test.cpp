@@ -8,6 +8,7 @@
 
 #include "sycl_test_context.hpp"
 
+#include "common_test_utils/test_assertions.hpp"
 #include "intel_gpu/runtime/engine.hpp"
 #include "intel_gpu/runtime/event.hpp"
 #include "intel_gpu/runtime/kernel_args.hpp"
@@ -259,6 +260,46 @@ INSTANTIATE_TEST_SUITE_P(sycl_kernel_builder,
                          sycl_kernel_builder_grid_axes,
                          ::testing::Combine(::testing::ValuesIn(grid_axes_cases), ::testing::Bool()),
                          grid_axes_param_name);
+
+// Only grid.x takes more than 65535 work-groups, so an NDRange with more than that along two dimensions fits no grid
+// axis exchange. The NVIDIA backend refuses such a launch when it is recorded, before the kernel runs. Other backends
+// would run its 2^32 work-items, so the test is NVIDIA only.
+TEST(sycl_kernel_builder_grid_axes_nvidia, refuses_two_dimensions_beyond_65535) {
+    auto ctx = create_sycl_test_context();
+    auto& engine = *ctx.sycl_test_engine;
+    auto& stream = *ctx.sycl_test_stream;
+    if (engine.get_device_info().vendor_id != NVIDIA_VENDOR_ID) {
+        GTEST_SKIP() << "Checks the error the NVIDIA backend gives";
+    }
+    const std::string source = R"__cl(
+        __kernel void two_large_dimensions(__global uint* out) {
+            out[0] = 1;
+        }
+    )__cl";
+    const std::array<std::array<size_t, 3>, 3> globals = {{{65536, 65536, 1}, {65536, 1, 65536}, {1, 65536, 65536}}};
+
+    const layout out_layout = {{1}, data_types::i32, format::bfyx};
+    auto out = engine.allocate_memory(out_layout);
+    for (const bool from_cached_binary : {false, true}) {
+        SCOPED_TRACE(from_cached_binary ? "cached binary" : "source");
+        kernel::ptr kern;
+        ASSERT_NO_THROW(kern = build_single_kernel(engine, source, from_cached_binary));
+        for (const auto& global : globals) {
+            SCOPED_TRACE("global (" + std::to_string(global[0]) + ", " + std::to_string(global[1]) + ", " +
+                         std::to_string(global[2]) + ")");
+            kernel_arguments_desc args_desc;
+            args_desc.workGroups.global = {global[0], global[1], global[2]};
+            args_desc.workGroups.local = {1, 1, 1};
+            args_desc.arguments = {{argument_desc::Types::OUTPUT, 0}};
+            kernel_arguments_data args;
+            args.outputs = {out};
+            ASSERT_NO_THROW(stream.set_arguments(*kern, args_desc, args));
+            OV_EXPECT_THROW(stream.enqueue_kernel(*kern, args_desc, args, {}, true),
+                            ov::Exception,
+                            ::testing::HasSubstr("does not fit a CUDA grid"));
+        }
+    }
+}
 
 namespace {
 

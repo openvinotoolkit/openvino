@@ -1011,7 +1011,8 @@ cuda_dispatch choose_cuda_dispatch(const std::vector<size_t>& gws,
 
     // CUDA caps grid.y and grid.z at 65535, and OpenCL has no query for that limit. A work-group count above it along
     // dimension 1 or 2 is moved to x, and apply_grid_layout renames %ctaid/%nctaid to match. Work-groups are
-    // independent, so their order does not matter and any exchange will do.
+    // independent, so their order does not matter and any exchange will do. Only x takes more than 65535, so a count
+    // above it along two dimensions fits no exchange and is refused below; such a shape has 2^32 work-groups or more.
     cuda_dispatch dispatch;
     if (grid_extent[1] > CUDA_MAX_GRID_YZ) {
         dispatch.layout = grid_layout::swap_x_y;
