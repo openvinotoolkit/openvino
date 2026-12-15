@@ -217,7 +217,7 @@ TEST(moe_offload_constant, shared_expert_not_cropped_by_partial_upload) {
     }
 }
 
-TEST(moe_offload_constant, partial_upload_uses_preferred_allocation_type) {
+TEST(moe_offload_constant, partial_upload_uses_expert_slot_allocation_type) {
     auto& engine = tests::get_test_engine();
     auto config = tests::get_test_default_config(engine);
     config.set_property(ov::intel_gpu::offload_ratio(20));
@@ -238,7 +238,9 @@ TEST(moe_offload_constant, partial_upload_uses_preferred_allocation_type) {
 
     ASSERT_TRUE(desc.enabled);
     EXPECT_LT(desc.upload_bytes, layout.bytes_count());
-    EXPECT_EQ(desc.memory->get_allocation_type(), engine.get_preferred_memory_allocation_type());
+    const auto slot_type =
+        engine.get_device_info().dev_type == cldnn::device_type::integrated_gpu ? cldnn::allocation_type::usm_host : cldnn::allocation_type::usm_device;
+    EXPECT_EQ(desc.memory->get_allocation_type(), engine.supports_allocation(slot_type) ? slot_type : engine.get_preferred_memory_allocation_type());
 }
 
 TEST(moe_offload_constant, gemm2_moe_is_not_otd_capable_and_not_discounted) {

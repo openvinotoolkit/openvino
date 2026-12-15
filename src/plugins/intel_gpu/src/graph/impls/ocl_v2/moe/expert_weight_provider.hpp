@@ -51,9 +51,8 @@ cldnn::layout get_slot_layout(const cldnn::layout& input, size_t capacity, size_
 class IExpertWeightProvider {
 public:
     virtual ~IExpertWeightProvider() = default;
-
-    // Releases any pinning established by the most recent acquisition.
-    virtual void release() = 0;
+    virtual std::shared_ptr<IExpertWeightProvider> clone() const = 0;
+    virtual void configure_routed_views(const RoutedWeightViews& /*inputs*/, const RoutedWeightViews& /*slots*/) {}
 
     // Number of device-resident expert slots. 0 means fully resident (no bound on
     // how many experts can be addressed at once).

@@ -34,6 +34,7 @@ struct ExecutionConfig : public ov::PluginConfig {
     using ov::PluginConfig::finalize;
 
     const ov::AnyMap& get_user_properties() const { return m_user_properties; }
+    void clear_les_predictor();
     void apply_weightless_options();
 
     // The GPU graph codec visits ExecutionConfig directly; PluginConfig's visitor is non-virtual.

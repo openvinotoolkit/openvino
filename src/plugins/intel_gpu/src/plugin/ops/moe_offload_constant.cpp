@@ -395,7 +395,10 @@ PartialUploadDesc try_prepare_partial_upload(cldnn::engine& engine,
     desc.upload_shape[0] = std::min<size_t>(const_shape[0], resident_expert_num);
 
     auto upload_layout = cldnn::layout(desc.upload_shape, out_dtype, const_format);
-    auto upload_mem = engine.allocate_memory(upload_layout, engine.get_preferred_memory_allocation_type(), false);
+    const auto slot_type =
+        engine.get_device_info().dev_type == cldnn::device_type::integrated_gpu ? cldnn::allocation_type::usm_host : cldnn::allocation_type::usm_device;
+    const auto allocation_type = engine.supports_allocation(slot_type) ? slot_type : engine.get_preferred_memory_allocation_type();
+    auto upload_mem = engine.allocate_memory(upload_layout, allocation_type, false);
     // Reinterpret the smaller physical allocation as the full constant layout so the
     // graph sees the expected shape/layout. This is safe because:
     // 1. constant.cpp marks this data node with skip_device_transfer=true (partial_upload.enabled),

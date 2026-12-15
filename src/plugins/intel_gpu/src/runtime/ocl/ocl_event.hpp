@@ -51,6 +51,9 @@ public:
     }
 
     cl::Event& get() override { return _last_ocl_event; }
+    const std::vector<event::ptr>& get_events() const {
+        return _events;
+    }
 
     void reset() override {
         event::reset();

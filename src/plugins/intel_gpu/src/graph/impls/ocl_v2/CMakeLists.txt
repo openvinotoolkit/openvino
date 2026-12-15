@@ -20,6 +20,12 @@ set(CODEGEN_CACHE_SOURCES "${CODEGEN_INCDIR}/${KERNEL_SOURCES}"
                           "${CODEGEN_INCDIR}/${KERNEL_HEADERS}")
 
 include(${CMAKE_CURRENT_LIST_DIR}/sources.cmake)
+if(OV_GPU_RT STREQUAL "OCL")
+    list(APPEND GPU_OCL_V2_IMPL_SOURCES
+        ${CMAKE_CURRENT_SOURCE_DIR}/moe/residency/moe_lookahead_prefetcher.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/moe/residency/moe_lookahead_registry.cpp
+    )
+endif()
 set(KERNELS ${GPU_OCL_V2_KERNEL_SOURCES})
 
 set_property(SOURCE ${CODEGEN_CACHE_SOURCES} PROPERTY GENERATED TRUE)
@@ -31,7 +37,7 @@ add_custom_command(OUTPUT "${CODEGEN_CACHE_DIR}/${KERNEL_SOURCES}"
                                                       -in_kernels_dir "${CMAKE_CURRENT_SOURCE_DIR}/"
                                                       -in_headers_dir "${MAIN_DIR}/src/kernel_selector/cl_kernels/include"
                                                       -lang "ocl"
-  DEPENDS ${KERNELS} "${CODEGEN_SCRIPT}"
+    DEPENDS ${KERNELS} "${CODEGEN_SCRIPT}" "${CMAKE_CURRENT_LIST_DIR}/sources.cmake"
   COMMENT "Generating ${CODEGEN_CACHE_DIR}/${KERNEL_SOURCES} ..."
 )
 

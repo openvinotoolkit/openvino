@@ -219,6 +219,13 @@ Graph::~Graph() {
     }
 }
 
+void Graph::clear_les_predictor() {
+    m_config.clear_les_predictor();
+    if (m_network) {
+        m_network->get_program()->clear_les_predictor();
+    }
+}
+
 void Graph::build(std::shared_ptr<cldnn::program> program) {
     OV_ITT_SCOPED_TASK(itt::domains::intel_gpu_plugin, "Graph::build");
 
@@ -245,6 +252,17 @@ void Graph::build(std::shared_ptr<cldnn::program> program) {
         m_network = std::make_shared<cldnn::network>(program, engine.create_stream(m_config, external_queue), m_stream_id);
     } else {
         m_network = std::make_shared<cldnn::network>(program, m_stream_id);
+    }
+
+    if (m_config.get_les_predictor() && !program->get_les_moe_links().empty()) {
+#ifdef OV_GPU_WITH_OCL_RT
+        m_les_context = ocl::moe::LookaheadRegistry::acquire(*m_network);
+        m_external_les_predictor_bound = static_cast<bool>(m_les_context);
+#else
+        if (m_config.get_moe_lookahead_prefetch() && m_config.get_offload_ratio() > 0) {
+            OPENVINO_THROW("LES lookahead prefetch requires the OpenCL runtime");
+        }
+#endif
     }
 
     std::vector<cldnn::tensor_conversion_key> conversion_keys;

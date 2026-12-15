@@ -326,6 +326,16 @@ network::~network() {
         _program->cancel_compilation_context();
     }
 
+    // Let subsystems release event dependencies before draining the compute queue.
+    if (_shutdown_callback) {
+        try {
+            _shutdown_callback();
+        } catch (...) {
+            GPU_DEBUG_INFO << "Network shutdown callback failed" << std::endl;
+        }
+        _shutdown_callback = {};
+    }
+
     // Clear the command queue to prevent errors caused by remaining tasks.
     if (_stream != nullptr) {
         _stream->finish();
