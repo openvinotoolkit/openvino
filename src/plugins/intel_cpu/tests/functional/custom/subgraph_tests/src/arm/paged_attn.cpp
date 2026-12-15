@@ -1,6 +1,7 @@
-// Copyright (C)  2026 FUJITSU LIMITED
+// Copyright (C) 2018-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
+// Copyright (C)  2026 FUJITSU LIMITED
 
 #include "common_test_utils/include/common_test_utils/ov_tensor_utils.hpp"
 #include "internal_properties.hpp"
