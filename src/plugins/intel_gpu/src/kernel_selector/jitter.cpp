@@ -1378,8 +1378,8 @@ JitConstants MakeActivationJitConstants(ActivationFunction activation_function,
             break;
         }
         case ActivationFunction::SOFTPLUS: {
-            const auto threshold = (out_dt == Datatype::F32) ? "20.0f"_jit : "11.0h"_jit;
-            jitConstants.AddConstant(MakeJitConstant(macro_def, ternary(input.lt(threshold), log(exp(input) + one), input).str()));
+            const JitTerm log1p{"log1p(" + exp(neg(abs_func(input))).str() + ")"};
+            jitConstants.AddConstant(MakeJitConstant(macro_def, (max_func(input, zero) + log1p).str()));
             break;
         }
         case ActivationFunction::SWOOSH: {

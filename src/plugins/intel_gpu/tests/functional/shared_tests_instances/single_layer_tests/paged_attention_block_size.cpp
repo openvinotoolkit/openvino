@@ -101,7 +101,7 @@ TEST_F(PagedAttentionBlockSizeTest, smoke_StandardBlockSize) {
     check_block_size(ov::element::f16, /*enable_xattn=*/false, /*block_size=*/16, /*expected=*/16);
 }
 
-TEST_F(PagedAttentionBlockSizeTest, smoke_XAttentionBlockSize) {
+TEST_F(PagedAttentionBlockSizeTest, smoke_cm_XAttentionBlockSize) {
     check_block_size(ov::element::f16, /*enable_xattn=*/true, /*block_size=*/256, /*expected=*/256);
 }
 

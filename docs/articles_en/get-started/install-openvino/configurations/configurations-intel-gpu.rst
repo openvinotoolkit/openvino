@@ -12,6 +12,8 @@ Configurations for Intel® Processor Graphics (GPU) with OpenVINO™
 
 To use the OpenVINO™ GPU plug-in and transfer the inference to the graphics of the Intel® processor (GPU), the Intel® graphics driver must be properly configured on the system.
 
+To use Level Zero runtime, GPU plug-in requires a Level Zero loader (``ze_loader``) version newer than 1.32.
+
 Linux
 #####
 
