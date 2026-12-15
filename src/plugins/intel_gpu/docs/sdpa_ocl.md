@@ -397,9 +397,15 @@ The OpenCL PA path can keep BF16 Q/K/V and BF16 output with an explicitly
 selected FP16 or FP32 KV cache. Only cache writes convert to the selected cache
 precision; the operation is not converted to FP16. BF16 inputs use FP32
 computation in the non-DPAS OpenCL kernels.
-For uncompressed caches, the DPAS MIXED reader requires FP16 Q and cache.
-BF16 Q uses the generic kernels, including with a BF16 cache, without
-narrowing Q. Compatible PREFILL stages can still use DPAS.
+DPAS MIXED requires FP16 Q, including for compressed caches. Its page
+dequantization reads scales and zero points as FP16, but the cache writer stores
+them in the K input type. The DPAS MIXED kernel also folds V scales into FP16
+softmax values. With BF16 Q, MIXED uses the generic multi-token kernel or the
+GQA fallback without narrowing Q. Compatible PREFILL stages keep BF16 DPAS
+(`intel_sub_group_bf16_bf16_matrix_mad_k16`, FP32 accumulation) in the generic
+`sdpa_ocl.cl` body. On xe_hpg, the xe_hpg PA PREFILL kernel
+(`sdpa_ocl_hpg_pa_prefill.cl`) is FP16-only (`hpg_pa_prefill_ok()`), so BF16
+PREFILL uses the generic SG8 kernel. Both run as `sdpa_ocl_prefill`.
 
 A K cache page is token-major, `[block_size, head_size]` like V, on every device and for every cache kind.
 `transformations_pipeline.cpp` gives the key cache the dim order `{0, 1, 2, 3}`. `graph/paged_attention.cpp` reads the
@@ -840,8 +846,6 @@ A negative control that passes its suite means the suite does not observe the fe
 
 ### Latent
 
-- `SDPAOclGenerator::supported()` admits bf16 for paged attention, but every compressed-cache path assumes f16 (e.g.
-  `as_half8(pA)` in `pa_v_comp_fold()`). Only `PagedAttentionOpt::validate_impl()` keeps bf16 away.
 - The plain-SDPA i8 bias trick is exact only for an integer zero point. That holds today, but dispatching plain int4
   (zp in the query type) would round the zp, and the 0.1 tolerance of the kv_cache_sdpa tests would not notice.
 - Plain-SDPA int4 KV compiles an `sdpa_ocl` stage that `execute()` never dispatches.
@@ -944,7 +948,9 @@ heads, subsequences {70, 200}, a dynamic Q / K / V padding of 8 (the fixup tier)
 - `PagedAttentionPrecisionTest.smoke_BF16InferenceWithFP16Cache` covers BF16
   PA precision and numerical output while reusing an FP16 cache through
   prefill, mixed and two decode steps. The test also uses a query value outside
-  the FP16 range. The BF16 PA unit matrix covers three uncompressed cache types.
+  the FP16 range. `smoke_BF16InferenceWithInt8Cache` runs the same steps on an
+  8-bit compressed cache with per-channel K quantization.
+  The BF16 PA unit matrix covers three uncompressed cache types.
 - No test reaches qq_bias with an f16 / u4 / BY_TOKEN cache, a compressed cache
   with token_type_ids, or the u4 scalar page arms (heads 48, 96, 112).
 - The harness cannot build a u4 case with a V head of 48 / 80 / 112 (see the harness issue above).
