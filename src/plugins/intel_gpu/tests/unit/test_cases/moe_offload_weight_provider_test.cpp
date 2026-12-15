@@ -126,6 +126,27 @@ TEST(moe_expert_weight_provider, offload_bind_accepts_absent_and_scalar_zero_poi
     }
 }
 
+TEST(moe_expert_weight_provider, offload_bind_accepts_mixed_quantization_zero_points) {
+    auto& engine = get_test_engine();
+    MOECompressed::Config config{};
+    config.num_expert = 4;
+    config.has_zp = true;
+    OffloadExpertWeightProvider provider(/*capacity=*/2, config, {}, "/nonexistent");
+
+    const layout zp_layout({4, 1, 1, 8}, data_types::u8, format::bfyx);
+    auto zp_memory = engine.allocate_memory(zp_layout, true);
+    const layout missing_zp_layout(ov::PartialShape{0}, data_types::dynamic, format::bfyx);
+    cldnn::moe_weights resident{};
+    resident.gate_z = zp_memory;
+    resident.up_z = zp_memory;
+    resident.down_z = engine.reinterpret_buffer(*zp_memory, missing_zp_layout);
+
+    ASSERT_TRUE(resident.down_z);
+    EXPECT_NO_THROW(provider.bind(resident));
+    EXPECT_TRUE(provider.is_bound());
+    EXPECT_TRUE(provider.cache().is_initialized());
+}
+
 TEST(moe_expert_weight_provider, offload_bind_validates_per_expert_zero_points) {
     auto& engine = get_test_engine();
     MOECompressed::Config config{};
