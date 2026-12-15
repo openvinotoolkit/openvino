@@ -54,7 +54,7 @@ struct BlobMagic {
     }
 
     static const BlobMagic single;  //!< "OVBLS": container holds exactly one model blob.
-    static const BlobMagic multi;   //!< "OVWSH": shared-context container - see #MultiBlobView.
+    static const BlobMagic multi;   //!< "OVWSH": shared-context container - see #MultiBlobReader.
 };
 
 inline constexpr BlobMagic BlobMagic::single{ov::util::make_array<uint8_t>('O', 'V', 'B', 'L', 'S')};
@@ -466,12 +466,10 @@ private:
  * @brief View over a multi-blob HSM file, providing access to individual blob containers.
  *
  * This class allows iterating over and accessing the #BlobMagic::single containers within a multi-blob HSM file,
- * skipping over shared-context containers.
-
+ * skipping over shared-context containers; those are read by #MultiBlobReader.
  */
 class OPENVINO_RUNTIME_API MultiBlobView {
 public:
-    // CVS-191965: finalize this class (multi-blob/shared-context implementation).
     /// Constructs a view over `[data, data + size)` - no copy, no validation of its contents.
     explicit constexpr MultiBlobView(const std::byte* data, size_t size) noexcept : m_view{data, size} {}
 
