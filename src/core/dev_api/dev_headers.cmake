@@ -21,6 +21,7 @@ set(DEV_HEADERS
     ${CMAKE_CURRENT_LIST_DIR}/openvino/core/type/element_type_info.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/core/type/float_util.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/core/type/nf4.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/openvino/op/dsa_prepare.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/op/gated_delta_net.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/op/gated_residual.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/op/group_query_attention.hpp

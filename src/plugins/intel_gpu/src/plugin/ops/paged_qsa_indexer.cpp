@@ -51,6 +51,18 @@ static void CreatePagedQSAIndexerOp(ProgramBuilder& p, const std::shared_ptr<ov:
                         op->get_input_element_type(idx));
     }
 
+    if (op->get_config().dsa_kpool) {
+        for (size_t idx : {In::POOL_APE, In::HEAD_WEIGHTS}) {
+            OPENVINO_ASSERT(op->get_input_element_type(idx) == ov::element::f16,
+                            "[GPU] PagedQSAIndexer '",
+                            layer_name,
+                            "': input ",
+                            idx,
+                            " must be f16, got ",
+                            op->get_input_element_type(idx));
+        }
+    }
+
     cldnn::paged_qsa_indexer prim(layer_name, inputs, op->get_config());
     p.add_primitive(*op, prim);
 }
