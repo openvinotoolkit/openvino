@@ -15,29 +15,23 @@ struct ScatterElementsUpdateImplementationManager : public ImplementationManager
     ScatterElementsUpdateImplementationManager(shape_types shape_type, ValidateFunc vf = nullptr) : ImplementationManager(impl_types::ocl, shape_type, vf) {}
     std::unique_ptr<primitive_impl> create_impl(const program_node& node, const kernel_impl_params& params) const override;
     bool validate_impl(const program_node& node) const override {
-        static const std::vector<format> supported_fmts = {
-            format::bfyx,
-            format::b_fs_yx_fsv16,
-            format::b_fs_yx_fsv32,
-            format::bs_fs_yx_bsv16_fsv16,
-            format::bs_fs_yx_bsv32_fsv16,
-            format::bs_fs_yx_bsv16_fsv32,
-            format::bs_fs_yx_bsv32_fsv32,
-            format::bfzyx,
-            format::b_fs_zyx_fsv16,
-            format::b_fs_zyx_fsv32,
-            format::bs_fs_zyx_bsv16_fsv32,
-            format::bs_fs_zyx_bsv16_fsv16,
-            format::bs_fs_zyx_bsv32_fsv32,
-            format::bs_fs_zyx_bsv32_fsv16,
-            format::bfwzyx
-        };
+        static const std::vector<format> supported_fmts = {format::bfyx,
+                                                           format::b_fs_yx_fsv16,
+                                                           format::b_fs_yx_fsv32,
+                                                           format::bs_fs_yx_bsv16_fsv16,
+                                                           format::bs_fs_yx_bsv32_fsv16,
+                                                           format::bs_fs_yx_bsv16_fsv32,
+                                                           format::bs_fs_yx_bsv32_fsv32,
+                                                           format::bfzyx,
+                                                           format::b_fs_zyx_fsv16,
+                                                           format::b_fs_zyx_fsv32,
+                                                           format::bs_fs_zyx_bsv16_fsv32,
+                                                           format::bs_fs_zyx_bsv16_fsv16,
+                                                           format::bs_fs_zyx_bsv32_fsv32,
+                                                           format::bs_fs_zyx_bsv32_fsv16,
+                                                           format::bfwzyx};
 
-        static const std::vector<ov::element::Type_t> supported_in_types = {
-            ov::element::f32,
-            ov::element::f16,
-            ov::element::i32
-        };
+        static const std::vector<ov::element::Type_t> supported_in_types = {ov::element::f32, ov::element::f16, ov::element::i32};
 
         static const std::vector<ov::element::Type_t> supported_out_types = {
             ov::element::f32,

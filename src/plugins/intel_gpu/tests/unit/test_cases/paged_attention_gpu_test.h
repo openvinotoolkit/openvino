@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <cmath>
+#include <cstring>
 #include <intel_gpu/primitives/activation.hpp>
 #include <intel_gpu/primitives/concatenation.hpp>
 #include <intel_gpu/primitives/data.hpp>
@@ -20,8 +22,6 @@
 #include <openvino/core/type/bfloat16.hpp>
 #include <openvino/reference/adaptive_rkv_diversity.hpp>
 #include <openvino/reference/xattention.hpp>
-#include <cmath>
-#include <cstring>
 #include <optional>
 
 #include "common_utils/device_queries.hpp"
@@ -392,7 +392,8 @@ struct PagedAttentionManager {
     static void set_values_typed(cldnn::stream& stream, cldnn::memory::ptr mem, const ov::float16* vals, size_t size, size_t dst_offset) {
         const auto data_type = mem->get_layout().data_type;
         OPENVINO_ASSERT(data_type == cldnn::data_types::f16 || data_type == cldnn::data_types::f32 || data_type == cldnn::data_types::bf16,
-                        "Unsupported data type: ", data_type);
+                        "Unsupported data type: ",
+                        data_type);
         if (data_type == cldnn::data_types::f32) {
             cldnn::mem_lock<float> mem_ptr(mem, stream);
             for (size_t i = 0; i < size; i++) {
@@ -424,8 +425,7 @@ struct PagedAttentionManager {
         auto adjusted_head_size = k_head_size;
         auto adjusted_block_size = block_size;
         if (kv_cache_compression) {
-            OPENVINO_ASSERT(!is_int4_kv_cache() || key_cache_quant_mode == ov::internal::CacheQuantMode::BY_CHANNEL,
-                            "a 4-bit K cache is BY_CHANNEL only");
+            OPENVINO_ASSERT(!is_int4_kv_cache() || key_cache_quant_mode == ov::internal::CacheQuantMode::BY_CHANNEL, "a 4-bit K cache is BY_CHANNEL only");
             key_cache_dt = is_int4_kv_cache() ? cldnn::data_types::u8 : cldnn::data_types::i8;
             const int scale_zp_bytes = 4;  // 2 fp16 values (scale + zp) = 4 bytes
             if (key_cache_quant_mode == ov::internal::CacheQuantMode::BY_CHANNEL) {
@@ -501,7 +501,10 @@ struct PagedAttentionManager {
                                     page_comp[2 * d + 1] = fp16_zp;
                                 }
                                 set_values(test_stream, memory, page.data(), page.size(), block_offset);
-                                set_values(test_stream, memory, page_comp.data(), page_comp.size(),
+                                set_values(test_stream,
+                                           memory,
+                                           page_comp.data(),
+                                           page_comp.size(),
                                            (block_offset + static_cast<size_t>(packed_head) * block_size) / 2);
                             }
                         } else {
@@ -520,11 +523,14 @@ struct PagedAttentionManager {
                                     auto [quantized_data, scale, zp] = quantize_data(token_block.data(), last_token_idx, true);
                                     // A channel's tokens are k_head_size apart, so they go one at a time.
                                     for (int token_idx = 0; token_idx < last_token_idx; ++token_idx) {
-                                        set_values(test_stream, memory, quantized_data.data() + token_idx, 1,
+                                        set_values(test_stream,
+                                                   memory,
+                                                   quantized_data.data() + token_idx,
+                                                   1,
                                                    output_block_offset + static_cast<size_t>(token_idx) * k_head_size + k_head_size_idx);
                                     }
-                                    const size_t comp_offset = (output_block_offset + static_cast<size_t>(k_head_size) * block_size) / 2 +
-                                                               2 * static_cast<size_t>(k_head_size_idx);
+                                    const size_t comp_offset =
+                                        (output_block_offset + static_cast<size_t>(k_head_size) * block_size) / 2 + 2 * static_cast<size_t>(k_head_size_idx);
                                     set_values(test_stream, memory, &scale, 1, comp_offset);
                                     set_values(test_stream, memory, &zp, 1, comp_offset + 1);
                                 }
@@ -542,7 +548,10 @@ struct PagedAttentionManager {
                                     size_t output_block_offset = (start_block_idx + block_idx) * num_kv_heads * adjusted_head_size * block_size +
                                                                  head_idx * adjusted_head_size * block_size;
                                     auto [quantized_data, scale, zp] = quantize_data(data_ptr, k_head_size);
-                                    set_values(test_stream, memory, quantized_data.data(), k_head_size,
+                                    set_values(test_stream,
+                                               memory,
+                                               quantized_data.data(),
+                                               k_head_size,
                                                output_block_offset + static_cast<size_t>(token_idx) * k_head_size);
                                     size_t comp_offset = (output_block_offset + k_head_size * block_size) / 2;
                                     set_values(test_stream, memory, &scale, 1, comp_offset + token_idx);
@@ -735,7 +744,6 @@ struct PagedAttentionManager {
         return nan_count;
     }
 
-
     cldnn::memory::ptr get_past_lens_memory() {
         return get_memory_from_vec(past_lens);
     }
@@ -861,9 +869,7 @@ struct PagedAttentionManager {
             // "[B_token | 0]": count() == 0 while has_token_type_ids stays declared. The backing allocation is [B_token]
             // of 1 ("all image tokens") with only the layout shrunk to [0], so a kernel that reads it anyway must fail
             // against the plain-causal reference; a zeroed store would let it pass by luck.
-            auto poison_layout = cldnn::layout{ov::PartialShape{static_cast<int>(std::max<size_t>(total_tokens, 1))},
-                                               ov::element::i32,
-                                               cldnn::format::bfyx};
+            auto poison_layout = cldnn::layout{ov::PartialShape{static_cast<int>(std::max<size_t>(total_tokens, 1))}, ov::element::i32, cldnn::format::bfyx};
             auto memory = test_engine.allocate_memory(poison_layout);
             std::vector<int> poison(std::max<size_t>(total_tokens, 1), 1);
             set_values(test_stream, memory, poison.data(), poison.size(), 0);
@@ -1342,8 +1348,7 @@ private:
             value_with_sink.resize(src.size() + static_cast<size_t>(num_kv_heads) * v_head_size, ov::float16(0.f));
             value_shape[num_heads == num_kv_heads ? 1 : 0] = ov::Dimension(num_keys + 1);
         }
-        const std::vector<ov::float16>& value_src =
-            sinks != nullptr ? value_with_sink : (do_gqa_expand ? expanded_value_data : value_data);
+        const std::vector<ov::float16>& value_src = sinks != nullptr ? value_with_sink : (do_gqa_expand ? expanded_value_data : value_data);
 
         auto query_layout = cldnn::layout{query_shape, cldnn::data_types::f16, cldnn::format::bfyx};
         auto key_layout = cldnn::layout{key_shape, cldnn::data_types::f16, cldnn::format::bfyx};
@@ -1419,10 +1424,13 @@ private:
         cldnn::memory::ptr sink_mem = nullptr;
         if (sinks != nullptr) {
             OPENVINO_ASSERT(sinks->size() == static_cast<size_t>(num_heads),
-                            "reference expects one sink per q-head, got ", sinks->size(), " for ", num_heads, " heads");
-            const ov::PartialShape sink_shape = (num_heads == num_kv_heads)
-                                                    ? ov::PartialShape{1, num_heads, num_queries, 1}
-                                                    : ov::PartialShape{num_kv_heads, num_heads / num_kv_heads, num_queries, 1};
+                            "reference expects one sink per q-head, got ",
+                            sinks->size(),
+                            " for ",
+                            num_heads,
+                            " heads");
+            const ov::PartialShape sink_shape = (num_heads == num_kv_heads) ? ov::PartialShape{1, num_heads, num_queries, 1}
+                                                                            : ov::PartialShape{num_kv_heads, num_heads / num_kv_heads, num_queries, 1};
             sink_mem = test_engine.allocate_memory(cldnn::layout{sink_shape, cldnn::data_types::f16, cldnn::format::bfyx});
             cldnn::mem_lock<ov::float16> sink_lock(sink_mem, test_stream);
             for (int h = 0; h < num_heads; h++)
@@ -1474,9 +1482,7 @@ private:
             // The LAST key column: the softmax normalises over {keys, sink}; its zero V row (value_with_sink) keeps the
             // numerator unchanged.
             topology.add(cldnn::data("sink_col", sink_mem),
-                         cldnn::concatenation("eltwise_sink",
-                                              {cldnn::input_info("eltwise"), cldnn::input_info("sink_col")},
-                                              3));
+                         cldnn::concatenation("eltwise_sink", {cldnn::input_info("eltwise"), cldnn::input_info("sink_col")}, 3));
         }
 
         ov::intel_gpu::ExecutionConfig config = tests::get_test_default_config(test_engine);
@@ -1494,12 +1500,15 @@ private:
         auto output_scores_mem = outputs.at("scores_data").get_memory();
 
         return {get_output_data_vec(output_data_mem, num_queries, v_head_size, num_heads),
-                get_output_scores_vec(output_scores_mem, window_size, num_queries, num_keys, num_heads,
-                                      num_keys + (sinks != nullptr ? 1 : 0))};
+                get_output_scores_vec(output_scores_mem, window_size, num_queries, num_keys, num_heads, num_keys + (sinks != nullptr ? 1 : 0))};
     }
 
     // keys_stride is the softmax row length (num_keys + 1 with a sink column); only the first num_keys are key scores.
-    std::vector<ov::float16> get_output_scores_vec(cldnn::memory::ptr scores_output, int window_size, int num_queries, int num_keys, int num_heads,
+    std::vector<ov::float16> get_output_scores_vec(cldnn::memory::ptr scores_output,
+                                                   int window_size,
+                                                   int num_queries,
+                                                   int num_keys,
+                                                   int num_heads,
                                                    int keys_stride) {
         OPENVINO_ASSERT(scores_output->count() == static_cast<size_t>(num_heads * num_queries * keys_stride));
 
@@ -1719,8 +1728,15 @@ public:
                                int k_head_size,
                                int block_size,
                                bool per_block) {
-        rotate_block(cache_data, rotation_deltas, rotation_trig_lut_mem, rotated_block_idx, subsequence_rotated_block_idx,
-                     num_heads, k_head_size, block_size, per_block);
+        rotate_block(cache_data,
+                     rotation_deltas,
+                     rotation_trig_lut_mem,
+                     rotated_block_idx,
+                     subsequence_rotated_block_idx,
+                     num_heads,
+                     k_head_size,
+                     block_size,
+                     per_block);
     }
 
     // The past rows (tokens [0, past_len), [token][kv_head][head]) as the caches hold them after the run, i.e. as the kernels
@@ -1838,8 +1854,7 @@ public:
 
                             for (int d = 0; d < pam.k_head_size; d++) {
                                 // Read inv_scale and zp from comp region
-                                const size_t comp_byte_off =
-                                    cache_base + static_cast<size_t>(packed_head_size) * pam.block_size + 4 * static_cast<size_t>(d);
+                                const size_t comp_byte_off = cache_base + static_cast<size_t>(packed_head_size) * pam.block_size + 4 * static_cast<size_t>(d);
                                 const ov::float16* comp = reinterpret_cast<const ov::float16*>(&cache_ptr[comp_byte_off]);
                                 float inv_scale = static_cast<float>(comp[0]);
                                 float zp_val = static_cast<float>(comp[1]);
@@ -1874,8 +1889,7 @@ public:
 
                             for (int dim = 0; dim < pam.k_head_size; dim++) {
                                 // Read scale and zero-point for this dimension
-                                const size_t scale_offset =
-                                    cache_base + static_cast<size_t>(pam.k_head_size) * pam.block_size + 4 * static_cast<size_t>(dim);
+                                const size_t scale_offset = cache_base + static_cast<size_t>(pam.k_head_size) * pam.block_size + 4 * static_cast<size_t>(dim);
                                 ov::float16 scale = *reinterpret_cast<const ov::float16*>(&cache_ptr[scale_offset]);
                                 ov::float16 zp = *reinterpret_cast<const ov::float16*>(&cache_ptr[scale_offset + 2]);
 
@@ -2059,29 +2073,23 @@ public:
         const size_t adjusted_block_size = quantized_values + 2 * sizeof(ov::float16);
         const float expected_inv_scale = zero_range / (is_int4 ? 15.0f : 255.0f);
         const float tolerance = is_int4 ? 1e-5f : 1e-6f;
-        cldnn::mem_lock<uint8_t, cldnn::mem_lock_type::read> cache_bytes(key_cache_mem,
-                                                                         tests::get_test_stream());
+        cldnn::mem_lock<uint8_t, cldnn::mem_lock_type::read> cache_bytes(key_cache_mem, tests::get_test_stream());
 
         for (const int physical_block : pam->block_indices) {
             for (size_t head = 0; head < static_cast<size_t>(p.num_kv_heads); ++head) {
-                const size_t block_head_offset =
-                    (static_cast<size_t>(physical_block) * p.num_kv_heads + head) * p.k_head_size * adjusted_block_size;
+                const size_t block_head_offset = (static_cast<size_t>(physical_block) * p.num_kv_heads + head) * p.k_head_size * adjusted_block_size;
                 // BY_CHANNEL keeps the pairs in a per-channel array after the data. INT4 packs two channels per data
                 // byte, while INT8 stores one.
-                const size_t token_major_data_bytes =
-                    static_cast<size_t>(p.block_size) * (is_int4 ? p.k_head_size / 2 : p.k_head_size);
+                const size_t token_major_data_bytes = static_cast<size_t>(p.block_size) * (is_int4 ? p.k_head_size / 2 : p.k_head_size);
                 for (size_t dim = 0; dim < static_cast<size_t>(p.k_head_size); ++dim) {
                     const size_t scale_offset = block_head_offset + token_major_data_bytes + 4 * dim;
                     ov::float16 stored_inv_scale;
                     std::memcpy(&stored_inv_scale, cache_bytes.data() + scale_offset, sizeof(stored_inv_scale));
                     const float inv_scale = static_cast<float>(stored_inv_scale);
 
-                    EXPECT_TRUE(std::isfinite(inv_scale))
-                        << "block=" << physical_block << ", head=" << head << ", dim=" << dim;
-                    EXPECT_GT(inv_scale, 0.0f)
-                        << "block=" << physical_block << ", head=" << head << ", dim=" << dim;
-                    EXPECT_NEAR(inv_scale, expected_inv_scale, tolerance)
-                        << "block=" << physical_block << ", head=" << head << ", dim=" << dim;
+                    EXPECT_TRUE(std::isfinite(inv_scale)) << "block=" << physical_block << ", head=" << head << ", dim=" << dim;
+                    EXPECT_GT(inv_scale, 0.0f) << "block=" << physical_block << ", head=" << head << ", dim=" << dim;
+                    EXPECT_NEAR(inv_scale, expected_inv_scale, tolerance) << "block=" << physical_block << ", head=" << head << ", dim=" << dim;
                 }
             }
         }
@@ -2161,8 +2169,7 @@ public:
             pam.token_type_ids.assign(total_scheduled_tokens, 0);
         }
 
-        OPENVINO_ASSERT(!(p.empty_token_type_ids && p.token_type_ids.has_value()),
-                        "empty_token_type_ids and token_type_ids are mutually exclusive");
+        OPENVINO_ASSERT(!(p.empty_token_type_ids && p.token_type_ids.has_value()), "empty_token_type_ids and token_type_ids are mutually exclusive");
         pam.empty_token_type_ids = p.empty_token_type_ids;
 
         if (p.has_sink_input) {
@@ -2380,8 +2387,7 @@ public:
         }
         pa_prim.has_alibi = false;
         // The FA_V2 sink cases (PREFILL only) also declare has_token_type_ids, with all-zero ids; plain sink cases do not.
-        pa_prim.has_token_type_ids =
-            p.token_type_ids.has_value() || p.empty_token_type_ids || (p.has_sink_input && p.force_flashattn_v2);
+        pa_prim.has_token_type_ids = p.token_type_ids.has_value() || p.empty_token_type_ids || (p.has_sink_input && p.force_flashattn_v2);
         pa_prim.has_sink_input = p.has_sink_input;
 
         int num_outputs = 1;
