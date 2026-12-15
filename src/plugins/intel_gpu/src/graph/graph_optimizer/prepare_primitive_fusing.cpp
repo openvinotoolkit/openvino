@@ -969,7 +969,7 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
             const auto peer_rank = peer.get_output_pshape().rank();
             const auto rank = select_shape.rank();
             if (rank.is_dynamic() || peer_rank.is_dynamic() || rank != eltwise_shape.rank() ||
-                (peer_rank != rank && !(p.is_new_shape_infer() && peer_rank == 0)) ||
+                (peer_rank != rank && (!p.is_new_shape_infer() || peer_rank != 0)) ||
                 (select_shape.is_static() && eltwise_shape.is_static() && select_shape != eltwise_shape)) {
                 return false;
             }
