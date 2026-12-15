@@ -30,9 +30,7 @@ ZeroMem::ZeroMem(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
     const uint64_t totalMemSize = _init_structs->getTotalMemSize();
     const uint64_t allocMemSize = _init_structs->getAllocMemSize();
     const uint64_t remainingMemSize = totalMemSize > allocMemSize ? totalMemSize - allocMemSize : 0;
-    _logger.debug("ZeroMem::ZeroMem - totalMemSize: %llu bytes, allocMemSize: %llu bytes",
-                  totalMemSize,
-                  allocMemSize);
+    _logger.debug("ZeroMem::ZeroMem - totalMemSize: %llu bytes, allocMemSize: %llu bytes", totalMemSize, allocMemSize);
     OPENVINO_ASSERT(_size <= remainingMemSize,
                     "Cannot allocate ",
                     _size,
