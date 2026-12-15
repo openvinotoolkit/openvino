@@ -30,6 +30,36 @@
 
 namespace ov::frontend::gguf::blocks {
 
+std::optional<ov::Output<ov::Node>> optimum_moe(const ov::Output<ov::Node>& x,
+                                                int64_t width,
+                                                const std::array<ov::Output<ov::Node>, 3>& experts,
+                                                ov::Output<ov::Node> ids,
+                                                const ov::Output<ov::Node>& weights,
+                                                int64_t used,
+                                                const OptimumGlu& glu) {
+    if (!has_nonnegative_indices(ids))
+        return std::nullopt;
+    using namespace ov::op;
+    const auto ints = [](std::vector<int64_t> values) {
+        return v0::Constant::create(ov::element::i64, {values.size()}, values);
+    };
+    ids = std::make_shared<v1::Reshape>(ids, ints({-1, used}), false);
+    if (ids.get_element_type() != ov::element::i32)
+        ids = std::make_shared<v0::Convert>(ids, ov::element::i32);
+    ov::Output<ov::Node> tokens = std::make_shared<v1::Reshape>(x, ints({-1, width}), false);
+    if (tokens.get_element_type() != ov::element::f32)
+        tokens = std::make_shared<v0::Convert>(tokens, ov::element::f32);
+    tokens = std::make_shared<v0::Unsqueeze>(tokens, ints({0}));
+    const auto gate = std::make_shared<ov::op::internal::GatherMatmul>(tokens, experts[0], ids);
+    const auto up = std::make_shared<ov::op::internal::GatherMatmul>(tokens, experts[1], ids);
+    ov::Output<ov::Node> slot_weights = std::make_shared<v0::Unsqueeze>(
+        std::make_shared<v1::Transpose>(std::make_shared<v1::Reshape>(weights, ints({-1, used}), false), ints({1, 0})),
+        ints({-1}));  // [K, T, 1]
+    const auto down = std::make_shared<ov::op::internal::GatherMatmul>(glu(gate, up, slot_weights), experts[2], ids);
+    return std::make_shared<v1::ReduceSum>(std::make_shared<v1::Multiply>(down, slot_weights), ints({0}), false)
+        ->output(0);
+}
+
 namespace {
 
 std::string gated_gate_up(GraphEmitter& e,
@@ -74,8 +104,7 @@ std::string gated_gate_up(GraphEmitter& e,
     return glu;
 }
 
-// Routed experts in the layout of Optimum MoE IRs (see ConvertTiledMoeBlockTo3GatherMatmuls), so
-// plugins fuse them as they do for Optimum models. Blocks of another form keep MUL_MAT_ID.
+// Blocks of another form than optimum_moe keep MUL_MAT_ID.
 std::optional<std::string> optimum_routed_experts(GraphEmitter& e,
                                                   const DecoderConfig& cfg,
                                                   const std::string& p,
@@ -107,50 +136,40 @@ std::optional<std::string> optimum_routed_experts(GraphEmitter& e,
                 false);
         experts[i] = value;
     }
-    auto ids = e.value(selected);
-    if (!has_nonnegative_indices(ids))
+    const auto combined = optimum_moe(
+        e.value(ffn_norm),
+        cfg.n_embd,
+        experts,
+        e.value(selected),
+        e.value(weights),
+        cfg.n_expert_used,
+        [&](const ov::Output<ov::Node>& gate, const ov::Output<ov::Node>& up, ov::Output<ov::Node>& slot_weights) {
+            ov::Output<ov::Node> up_out = up;
+            if (cfg.moe_rescale_down_input) {
+                // Same F16 bound as the MUL_MAT_ID form below. The extra ops keep the GPU MoE fusion away, since the
+                // fused kernel stores the gate * up product in F16 without this rescale.
+                const auto amax = [&](const ov::Output<ov::Node>& value) {
+                    const auto reduced =
+                        std::make_shared<v1::ReduceMax>(std::make_shared<v0::Abs>(value), ints({-1}), true);
+                    return std::make_shared<v1::Multiply>(reduced,
+                                                          v0::Constant::create(ov::element::f32, {}, {1.0f / 32.0f}));
+                };
+                const auto factor =
+                    std::make_shared<v0::Clamp>(std::make_shared<v1::Multiply>(amax(gate), amax(up)), 1.0, 65504.0);
+                up_out = std::make_shared<v1::Divide>(up, factor);
+                slot_weights = std::make_shared<v1::Multiply>(slot_weights, factor);
+            }
+            std::shared_ptr<ov::Node> activation;
+            if (cfg.is_geglu)
+                activation = std::make_shared<v7::Gelu>(gate, ov::op::GeluApproximationMode::TANH);
+            else
+                activation = std::make_shared<v4::Swish>(gate);
+            return std::make_shared<v1::Multiply>(activation, up_out)->output(0);
+        });
+    if (!combined)
         return std::nullopt;
-    const int64_t used = cfg.n_expert_used;
-    ids = std::make_shared<v1::Reshape>(ids, ints({-1, used}), false);
-    if (ids.get_element_type() != ov::element::i32)
-        ids = std::make_shared<v0::Convert>(ids, ov::element::i32);
-
-    ov::Output<ov::Node> x = std::make_shared<v1::Reshape>(e.value(ffn_norm), ints({-1, cfg.n_embd}), false);
-    if (x.get_element_type() != ov::element::f32)
-        x = std::make_shared<v0::Convert>(x, ov::element::f32);
-    const auto tokens = std::make_shared<v0::Unsqueeze>(x, ints({0}));
-    const auto gate = std::make_shared<ov::op::internal::GatherMatmul>(tokens, experts[0], ids);
-    const auto up = std::make_shared<ov::op::internal::GatherMatmul>(tokens, experts[1], ids);
-    ov::Output<ov::Node> up_out = up;
-    ov::Output<ov::Node> slot_weights = std::make_shared<v0::Unsqueeze>(
-        std::make_shared<v1::Transpose>(std::make_shared<v1::Reshape>(e.value(weights), ints({-1, used}), false),
-                                        ints({1, 0})),
-        ints({-1}));  // [K, T, 1]
-    if (cfg.moe_rescale_down_input) {
-        // Same F16 bound as the MUL_MAT_ID form below. The extra ops keep the GPU MoE fusion away, since the fused
-        // kernel stores the gate * up product in F16 without this rescale.
-        const auto amax = [&](const ov::Output<ov::Node>& value) {
-            const auto reduced = std::make_shared<v1::ReduceMax>(std::make_shared<v0::Abs>(value), ints({-1}), true);
-            return std::make_shared<v1::Multiply>(reduced, v0::Constant::create(ov::element::f32, {}, {1.0f / 32.0f}));
-        };
-        const auto factor =
-            std::make_shared<v0::Clamp>(std::make_shared<v1::Multiply>(amax(gate), amax(up)), 1.0, 65504.0);
-        up_out = std::make_shared<v1::Divide>(up, factor);
-        slot_weights = std::make_shared<v1::Multiply>(slot_weights, factor);
-    }
-    std::shared_ptr<ov::Node> activation;
-    if (cfg.is_geglu)
-        activation = std::make_shared<v7::Gelu>(gate, ov::op::GeluApproximationMode::TANH);
-    else
-        activation = std::make_shared<v4::Swish>(gate);
-    const auto down =
-        std::make_shared<ov::op::internal::GatherMatmul>(std::make_shared<v1::Multiply>(activation, up_out),
-                                                         experts[2],
-                                                         ids);  // [K, T, n_embd]
-    const auto combined =
-        std::make_shared<v1::ReduceSum>(std::make_shared<v1::Multiply>(down, slot_weights), ints({0}), false);
     const auto name = p + "moe_out";
-    e.add_extra_input_node(name, std::make_shared<v1::Reshape>(combined, ints({1, 1, -1, cfg.n_embd}), false));
+    e.add_extra_input_node(name, std::make_shared<v1::Reshape>(*combined, ints({1, 1, -1, cfg.n_embd}), false));
     return name;
 }
 

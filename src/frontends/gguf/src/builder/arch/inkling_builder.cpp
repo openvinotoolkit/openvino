@@ -5,12 +5,19 @@
 #include "inkling_builder.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
+#include <map>
+#include <optional>
 
 #include "builder/api/metadata_store.hpp"
+#include "builder/blocks/ffn.hpp"
 #include "builder/graph_emitter.hpp"
 #include "builder/metadata_checks.hpp"
+#include "helper_ops/gguf_constant.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/slice.hpp"
 
 namespace ov::frontend::gguf {
 namespace {
@@ -438,6 +445,45 @@ private:
         return convolve(out, weight(p + "attn_post_conv.weight", {width, kernel}), state + "_attn");
     }
 
+    // Needs whole GGUF expert tensors, so other weights keep MUL_MAT_ID.
+    std::optional<Value> routed_experts(const Value& cur,
+                                        const std::string& p,
+                                        int64_t hidden,
+                                        int64_t used,
+                                        const Value& selected,
+                                        const Value& weights) {
+        const auto gate_up = weight(p + "ffn_gate_up_exps.weight", {1, experts, 2 * hidden, width});
+        const auto down = weight(p + "ffn_down_exps.weight", {1, experts, width, hidden});
+        for (const auto& w : {gate_up, down})
+            if (!ov::is_type<GGUFConstant>(w.get_node()) || w.get_partial_shape().size() != 3)
+                return std::nullopt;
+        // One split per physical layer, so loop passes share its weights.
+        auto& halves = gate_up_halves[p];
+        for (int64_t i = 0; i < 2 && !halves[i].get_node(); ++i) {
+            const auto ints = [](int64_t value) {
+                return ov::op::v0::Constant::create(ov::element::i64, {1}, {value});
+            };
+            halves[i] = std::make_shared<ov::op::v8::Slice>(gate_up,
+                                                            ints(i * hidden),
+                                                            ints((i + 1) * hidden),
+                                                            ints(1),
+                                                            ints(1));
+        }
+        const auto combined = blocks::optimum_moe(cur,
+                                                  width,
+                                                  {halves[0], halves[1], down},
+                                                  selected,
+                                                  weights,
+                                                  used,
+                                                  [&](const Value& gate, const Value& up, Value&) {
+                                                      return mul(mul(softcap(gate, gate_cap), unary("SIGMOID", gate)),
+                                                                 softcap(up, up_cap));
+                                                  });
+        if (!combined)
+            return std::nullopt;
+        return operation("GGML_OP_RESHAPE", {*combined, cur});
+    }
+
     Value ffn(const Value& cur, const std::string& p, int64_t layer) {
         const auto hidden = per_layer("expert_feed_forward_length", layer);
         const auto used = per_layer("expert_used_count", layer);
@@ -457,6 +503,15 @@ private:
         // Expert-major [K, T, *] throughout: the activation is elementwise, so neither expert
         // product needs a transpose back to token-major.
         auto ids = cast(reshape(selected, {-1, used}), ov::element::i32);
+        if (e.has_weight(p + "ffn_down_exps.scale")) {
+            auto scales = operation("GGML_OP_GET_ROWS",
+                                    {reshape(weight(p + "ffn_down_exps.scale"), {1, 1, 1, experts}), selected},
+                                    10,
+                                    {{"shared_row", true}});
+            weights = mul(weights, scales);
+        }
+        if (const auto out = routed_experts(cur, p, hidden, used, selected, weights))
+            return *out;
         const auto experts_value = [&](const std::string& name, const std::vector<int64_t>& shape) {
             Value w = weight(name, shape);
             if (w.get_partial_shape().size() == 4)
@@ -472,13 +527,6 @@ private:
         auto up = slice(joint, 2, hidden, hidden);
         auto activation = mul(mul(softcap(gate, gate_cap), unary("SIGMOID", gate)), softcap(up, up_cap));
         auto out = expert_mm(experts_value(p + "ffn_down_exps.weight", {1, experts, width, hidden}), activation);
-        if (e.has_weight(p + "ffn_down_exps.scale")) {
-            auto scales = operation("GGML_OP_GET_ROWS",
-                                    {reshape(weight(p + "ffn_down_exps.scale"), {1, 1, 1, experts}), selected},
-                                    10,
-                                    {{"shared_row", true}});
-            weights = mul(weights, scales);
-        }
         auto slot_weights = reshape(transpose(reshape(weights, {-1, used}), {1, 0}), {0, -1, 1}, true);
         auto combined = operation("GGML_OP_SUM_ROWS",
                                   {mul(out, slot_weights)},
@@ -537,6 +585,7 @@ private:
     int64_t layers = 0, width = 0, kernel = 0, block_size = 0, relative = 0, extent = 0, window = 0;
     int64_t experts = 0, serial = 0;
     float eps = 0, qk_clip = 0, rel_clip = 0, gate_cap = 0, up_cap = 0;
+    std::map<std::string, std::array<Value, 2>> gate_up_halves;
     float route_scale = 1;
     std::vector<int64_t> sliding;
     Value tau, distance;

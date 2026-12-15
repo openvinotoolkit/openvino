@@ -257,6 +257,8 @@ struct Moe3GemmConfig {
     bool is_u4;
     bool is_signed = false;
     bool has_shared_expert = false;
+    float situ_gate_cap = 0.0f;  // > 0: SiTU instead of SwiGLU
+    float situ_up_cap = 0.0f;
 };
 
 struct Moe3GemmReference {
@@ -613,11 +615,12 @@ private:
                 up[i] = up_val;
             }
 
-            // SwiGLU
+            // SwiGLU or SiTU
             std::vector<float> act(inter_size);
+            const float gate_cap = config.situ_gate_cap, up_cap = config.situ_up_cap;
             for (size_t i = 0; i < inter_size; ++i) {
-                float silu = gate[i] / (1.0f + std::exp(-gate[i]));
-                act[i] = silu * up[i];
+                const float sigmoid = 1.0f / (1.0f + std::exp(-gate[i]));
+                act[i] = gate_cap > 0.0f ? gate_cap * std::tanh(gate[i] / gate_cap) * sigmoid * up_cap * std::tanh(up[i] / up_cap) : gate[i] * sigmoid * up[i];
             }
 
             // Compute out = act @ w2
@@ -664,6 +667,8 @@ struct Moe3GemmTestParams {
     uint64_t dq_group_size = UINT64_MAX;
     uint64_t dq_group_size_max = UINT64_MAX;
     size_t dq_threshold = 32;  // GPU_MOE_DYNAMIC_QUANTIZATION_THRESHOLD
+    float situ_gate_cap = 0.0f;  // > 0: SiTU instead of SwiGLU
+    float situ_up_cap = 0.0f;
 };
 
 class moe_3gemm_compressed_gpu_random : public ::testing::TestWithParam<std::tuple<cldnn::MoERouterFused::RoutingType, Moe3GemmTestParams>> {};
@@ -685,6 +690,8 @@ TEST_P(moe_3gemm_compressed_gpu_random, moe_accuracy_test_random) {
     config.top_k = param.top_k;
     config.group_size = param.group_size;
     config.is_u4 = param.is_u4;
+    config.situ_gate_cap = param.situ_gate_cap;
+    config.situ_up_cap = param.situ_up_cap;
 
     Moe3GemmReference ref(config, rg);
 
@@ -819,6 +826,11 @@ TEST_P(moe_3gemm_compressed_gpu_random, moe_accuracy_test_random) {
     moe_config.group_size = config.group_size;
     moe_config.out_type = data_types::f16;
     moe_config.has_zp = true;
+    if (config.situ_gate_cap > 0.0f) {
+        moe_config.activation_type = ov::op::internal::MOE::Activation_type::SITU;
+        moe_config.gate_cap = config.situ_gate_cap;
+        moe_config.up_cap = config.situ_up_cap;
+    }
 
     std::vector<input_info> moe_inputs{input_info("hidden_states"),
                                        input_info("router", 0),  // topk_weights
@@ -958,6 +970,22 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                                                               Moe3GemmTestParams{48, false, 128, 256, 4, 2, 128},
                                                               // u4 prefill on f16 activations
                                                               Moe3GemmTestParams{48, true, 128, 256, 4, 2, 128, false, 0, 1, 0})));
+
+static Moe3GemmTestParams situ(Moe3GemmTestParams param) {
+    param.situ_gate_cap = 0.5f;
+    param.situ_up_cap = 0.75f;
+    return param;
+}
+
+// SiTU (Inkling 2): decode on the batched GEMV, prefill on the grouped GEMM with the separate activation kernel
+INSTANTIATE_TEST_SUITE_P(smoke_situ,
+                         moe_3gemm_compressed_gpu_random,
+                         ::testing::Combine(::testing::Values(cldnn::MoERouterFused::RoutingType::SIGMOID_BIAS),
+                                            ::testing::Values(situ({1, true, 128, 256, 4, 2, 128}),
+                                                              situ({48, true, 128, 256, 4, 2, 128}),
+                                                              situ({48, false, 128, 256, 4, 2, 128}),
+                                                              situ({1, false, 128, 256, 4, 2, 32}),
+                                                              situ({48, false, 128, 256, 4, 2, 32, false, 0, 2}))));
 
 // Sub-128 weight quantization group size (e.g. trinity-mini afmoe uses group_size=64
 // with SIGMOID_BIAS routing). Limited to SIGMOID_BIAS to mirror real model usage and

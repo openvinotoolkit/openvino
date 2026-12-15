@@ -98,7 +98,7 @@ JitConstants MoE3GemmInt3Gemv::get_jit_constants(const RuntimeParams& params) co
     jit.make("SHARED_EXPERT", has_shared_expert(params) ? 1 : 0);
     jit.make("SGN", SGN);
     jit.make("NB", get_nb(params, m_proj));
-    add_gate_activation_jit(jit, config.activation_type);
+    add_gate_activation_jit(jit, config);
     return jit;
 }
 

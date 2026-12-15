@@ -27,6 +27,7 @@
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/reshape.hpp"
+#include "openvino/op/slice.hpp"
 #include "openvino/op/split.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/unsqueeze.hpp"
@@ -391,6 +392,51 @@ TEST(GGUFWeight, DeferredTernaryRowsKeepCompressedDictionaryAndTiedProjection) {
                     EXPECT_FLOAT_EQ(output.data<float>()[i * kCols + j], reference[selected[i] * kCols + j]);
             }
         }
+    }
+}
+
+// Row halves of a 3D expert tensor (the gate and up halves of fused gate_up experts) stay compressed, and the
+// whole tensor is not unpacked.
+TEST(GGUFWeight, ExpertRowSlicesKeepCompressedWeights) {
+    constexpr size_t experts = 3, rows = 4, cols = 64;
+    std::vector<float> values(experts * rows * cols);
+    for (size_t i = 0; i < values.size(); ++i)
+        values[i] = std::sin(0.37f * static_cast<float>(i)) * (1.f + static_cast<float>(i % 7));
+    GgufWeightTable weights{{"w", make_f32_tensor({experts, rows, cols}, values)}};
+    ov_gguf_test::quantize_weight(weights, "w", GGUF_TYPE_Q8_0);
+    weights.at("w").source_name = "blk.0.ffn_gate_up_exps.weight";
+    const auto leaf = std::make_shared<GGUFConstant>(weights.at("w"));
+    const auto i64 = [](int64_t value) {
+        return ov::op::v0::Constant::create(ov::element::i64, {1}, {value});
+    };
+    ov::OutputVector halves;
+    for (int64_t start : {0, 2})
+        halves.push_back(std::make_shared<ov::op::v8::Slice>(leaf, i64(start), i64(start + 2), i64(1), i64(1)));
+    auto model = std::make_shared<ov::Model>(halves, ov::ParameterVector{});
+    ASSERT_TRUE(pass::MaterializeGGUFWeights().run_on_model(model));
+    size_t codes = 0;
+    for (const auto& node : model->get_ops()) {
+        EXPECT_FALSE(ov::is_type<ov::op::v8::Slice>(node));
+        const auto constant = ov::as_type_ptr<ov::op::v0::Constant>(node);
+        if (constant && constant->get_element_type() == ov::element::i8) {
+            ++codes;
+            EXPECT_EQ(constant->get_shape(), (ov::Shape{experts, 2, cols / 32, 32}));
+        }
+    }
+    EXPECT_EQ(codes, 2);
+    ov::Core core;
+    auto request =
+        core.compile_model(model, "CPU", ov::hint::inference_precision(ov::element::f32)).create_infer_request();
+    request.infer();
+    for (size_t half = 0; half < 2; ++half) {
+        const auto output = request.get_output_tensor(half);
+        ASSERT_EQ(output.get_shape(), (ov::Shape{experts, 2, cols}));
+        for (size_t e = 0; e < experts; ++e)
+            for (size_t r = 0; r < 2; ++r)
+                for (size_t c = 0; c < cols; ++c) {
+                    const auto expected = values[(e * rows + half * 2 + r) * cols + c];
+                    EXPECT_NEAR(output.data<float>()[(e * 2 + r) * cols + c], expected, 0.06f);
+                }
     }
 }
 
