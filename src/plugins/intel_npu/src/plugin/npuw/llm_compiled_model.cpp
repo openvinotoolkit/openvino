@@ -11,7 +11,7 @@
 #include "embedding/prepare_embedding_model.hpp"
 #include "embedding/redirect_new_kv_to_output.hpp"
 #include "embedding/remove_empty_kv_inputs.hpp"
-#include "host_mask_templates.hpp"
+#include "host_causal_templates.hpp"
 #include "infer_request_utils.hpp"
 #include "intel_npu/config/npuw.hpp"
 #include "intel_npu/npu_private_properties.hpp"
@@ -1199,7 +1199,9 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
             read_host_mask(prefill_config_addition->as<ov::AnyMap>());
         }
         if (host_mask && optimize_v_tensors) {
-            prefill_host_mask = ov::npuw::ReplaceHFAHostMask().run_on_model(prefill_model);
+            ov::npuw::ReplaceHFAHostMask pass;
+            prefill_host_mask = pass.run_on_model(prefill_model);
+            m_prefill_host_mask_inputs = pass.host_mask_inputs();
         }
     }
 
@@ -1782,7 +1784,8 @@ void ov::npuw::LLMCompiledModel::serialize(std::ostream& raw_stream, const ov::n
             m_kvcache_desc.v_tensors_transposed_gen & m_prefill_chunk_size & m_use_chunk_prefill & m_max_lora_rank &
             m_enable_prefix_caching & m_prefix_caching_block_size & m_prefix_caching_max_num_blocks &
             m_longrope_context_limit & m_is_whisper & m_eos_token_id & m_decomposed_sdpa_size & m_is_eagle &
-            m_is_embedding & m_is_block_kv_cache & m_is_encoder_embedding & m_swa_window_size;
+            m_is_embedding & m_is_block_kv_cache & m_is_encoder_embedding & m_swa_window_size &
+            m_prefill_host_mask_inputs;
 
         // LongRoPE cos/sin tables: the transformed graphs have npuw_lr_cos/npuw_lr_sin
         // inputs the host must fill every call, but deserialization imports already-
@@ -1998,7 +2001,8 @@ std::shared_ptr<ov::npuw::LLMCompiledModel> ov::npuw::LLMCompiledModel::deserial
             compiled->m_prefix_caching_block_size & compiled->m_prefix_caching_max_num_blocks &
             compiled->m_longrope_context_limit & compiled->m_is_whisper & compiled->m_eos_token_id &
             compiled->m_decomposed_sdpa_size & compiled->m_is_eagle & compiled->m_is_embedding &
-            compiled->m_is_block_kv_cache & compiled->m_is_encoder_embedding & compiled->m_swa_window_size;
+            compiled->m_is_block_kv_cache & compiled->m_is_encoder_embedding & compiled->m_swa_window_size &
+            compiled->m_prefill_host_mask_inputs;
 
         // Not serialized: derived from the restored inputs, the same way as at compile time.
         compiled->m_attention_mask_is_4d_float = is_4d_float_attention_mask(ov_model);

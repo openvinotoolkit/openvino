@@ -15,7 +15,7 @@
 #include "attn/attn_subgraph.hpp"
 #include "flux2_compiled_model.hpp"
 #include "gqa_compiled_model.hpp"
-#include "host_mask_templates.hpp"
+#include "host_causal_templates.hpp"
 #include "intel_npu/npu_private_properties.hpp"
 #include "just_sync_infer_request.hpp"
 #include "logging.hpp"
@@ -717,6 +717,9 @@ ov::npuw::CompiledModel::CompiledModel(const std::shared_ptr<ov::Model>& model,
                                                                          subgraph._sinks,
                                                                          subgraph._parameters,
                                                                          m_name + '_' + std::to_string(id));
+            // HFA is created only for functions.
+            OPENVINO_ASSERT(!has_hfa_host_mask(m_compiled_submodels[id].model),
+                            "NPUW_ATTN_HFA_HOST_MASK: an attention subgraph was not converted to HFA");
             m_compiled_submodels[id].pipeline.registration = subgraph._pipeline.registration;
             m_compiled_submodels[id].pipeline.context = subgraph._pipeline.context;
             if (subgraph._pipeline.compile_stage) {
@@ -726,8 +729,6 @@ ov::npuw::CompiledModel::CompiledModel(const std::shared_ptr<ov::Model>& model,
         } else {
             LOG_BLOCK();
             auto& fcn_template = partitioning.functions.at(subgraph._funcall);
-            OPENVINO_ASSERT(!has_hfa_host_mask(fcn_template._model) || fcn_template._host_flash_attention,
-                            "NPUW_ATTN_HFA_HOST_MASK: attention function was not converted to HFA");
             auto compiled_fcn_iter = compiledFunctions.find(subgraph._funcall);
             if (compiled_fcn_iter == compiledFunctions.end()) {
                 // A function call: store the model for function call only once...
@@ -758,6 +759,8 @@ ov::npuw::CompiledModel::CompiledModel(const std::shared_ptr<ov::Model>& model,
                     }
                     m_compiled_submodels[id].model = hfa._final_tile_model;
                 } else {
+                    OPENVINO_ASSERT(!has_hfa_host_mask(fcn_template._model),
+                                    "NPUW_ATTN_HFA_HOST_MASK: attention function was not converted to HFA");
                     m_compiled_submodels[id].model = fcn_template._model;
                 }
 
@@ -800,10 +803,6 @@ ov::npuw::CompiledModel::CompiledModel(const std::shared_ptr<ov::Model>& model,
             m_compiled_submodels[id].forced_to_fcall = subgraph._forced_to_fcall;
             closure_desc.is_remote.resize(subgraph._closure.size(), false);
         }  // if(!funcall)
-
-        OPENVINO_ASSERT(!m_compiled_submodels[id].model || !has_hfa_host_mask(m_compiled_submodels[id].model) ||
-                            ov::npuw::attn::get_compiled_hfa(m_compiled_submodels[id].pipeline.context),
-                        "NPUW_ATTN_HFA_HOST_MASK: an attention subgraph was not converted to HFA");
 
         if (!m_compiled_submodels[id].model && !m_compiled_submodels[id].replaced_by) {
             OPENVINO_THROW("Fatal: submodel ", id, " is neither a model nor a function call!");

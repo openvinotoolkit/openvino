@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "host_mask_tensor.hpp"
+#include "host_causal_mask_tensor.hpp"
 
 #include <algorithm>
+#include <vector>
 
 #include "openvino/core/except.hpp"
 
@@ -53,11 +54,11 @@ void validate_host_row_shape(const ov::ITensor& row) {
 
 }  // namespace
 
-HostMaskTensor::HostMaskTensor(const ov::element::Type& dtype,
-                               const ov::Shape& shape,
-                               size_t chunk_length,
-                               RowProvider row,
-                               HistoryProvider history)
+HostCausalMaskTensor::HostCausalMaskTensor(const ov::element::Type& dtype,
+                                           const ov::Shape& shape,
+                                           size_t chunk_length,
+                                           RowProvider row,
+                                           HistoryProvider history)
     : m_dtype(dtype),
       m_shape(shape),
       m_chunk_length(chunk_length),
@@ -73,33 +74,33 @@ HostMaskTensor::HostMaskTensor(const ov::element::Type& dtype,
                     "NPUW_ATTN_HFA_HOST_MASK: invalid tensor shape or providers");
 }
 
-void HostMaskTensor::set_shape(ov::Shape) {
+void HostCausalMaskTensor::set_shape(ov::Shape) {
     OPENVINO_THROW("NPUW_ATTN_HFA_HOST_MASK: the host mask shape is fixed");
 }
 
-const ov::element::Type& HostMaskTensor::get_element_type() const {
+const ov::element::Type& HostCausalMaskTensor::get_element_type() const {
     return m_dtype;
 }
 
-const ov::Shape& HostMaskTensor::get_shape() const {
+const ov::Shape& HostCausalMaskTensor::get_shape() const {
     return m_shape;
 }
 
-const ov::Strides& HostMaskTensor::get_strides() const {
+const ov::Strides& HostCausalMaskTensor::get_strides() const {
     return m_strides;
 }
 
-const ov::AnyMap& HostMaskTensor::get_properties() const {
+const ov::AnyMap& HostCausalMaskTensor::get_properties() const {
     static const ov::AnyMap properties;
     return properties;
 }
 
-const std::string& HostMaskTensor::get_device_name() const {
+const std::string& HostCausalMaskTensor::get_device_name() const {
     static const std::string device = "NPUW_HOST_MASK";
     return device;
 }
 
-ov::SoPtr<ov::ITensor> HostMaskTensor::current_row() const {
+ov::SoPtr<ov::ITensor> HostCausalMaskTensor::current_row() const {
     auto row = m_row();
     OPENVINO_ASSERT(row, "NPUW_ATTN_HFA_HOST_MASK: missing attention_mask row");
     validate_host_row_shape(*row);
@@ -107,53 +108,51 @@ ov::SoPtr<ov::ITensor> HostMaskTensor::current_row() const {
     return row;
 }
 
-size_t HostMaskTensor::history_length() const {
+size_t HostCausalMaskTensor::history_length() const {
     const auto history = m_history();
     OPENVINO_ASSERT(history >= 0, "NPUW_ATTN_HFA_HOST_MASK: invalid history size");
     return static_cast<size_t>(history);
 }
 
 template <typename T>
-void HostMaskTensor::fill_region(T* data,
-                                 size_t r0,
-                                 size_t c0,
-                                 size_t rows,
-                                 size_t columns,
-                                 size_t history,
-                                 size_t padding) const {
+void HostCausalMaskTensor::fill_region(T* data,
+                                       size_t r0,
+                                       size_t c0,
+                                       size_t rows,
+                                       size_t columns,
+                                       const std::vector<bool>& visible,
+                                       size_t first_visible,
+                                       bool past_visible) const {
     const auto past = m_shape[3] - m_chunk_length;
+    const auto end = c0 + columns;
+    std::vector<T> base(columns);
+    for (size_t c = 0; c < columns; ++c) {
+        base[c] = visible[c] ? T(0) : T(host_mask_hidden_value);
+    }
+    const auto past_end = std::clamp(past, c0, end);
     for (size_t r = 0; r < rows; ++r) {
         const auto position = m_chunk_length - m_shape[2] + r0 + r;
         auto* row = data + r * columns;
-        const auto fill_part = [&](size_t begin, size_t end, size_t visible_begin, size_t visible_end) {
-            begin = std::max(begin, c0);
-            end = std::min(end, c0 + columns);
-            if (begin >= end) {
-                return;
-            }
-            visible_begin = std::clamp(visible_begin, begin, end);
-            visible_end = std::clamp(visible_end, visible_begin, end);
-            std::fill(row + (begin - c0), row + (visible_begin - c0), T(host_mask_hidden_value));
-            std::fill(row + (visible_begin - c0), row + (visible_end - c0), T(0));
-            std::fill(row + (visible_end - c0), row + (end - c0), T(host_mask_hidden_value));
-        };
-        fill_part(0, past, 0, history);
-        const bool unmask_current = history == 0 && padding > position;
-        fill_part(past,
-                  m_shape[3],
-                  unmask_current ? past : past + padding,
-                  unmask_current ? m_shape[3] : past + std::max(padding, position + 1));
+        if (!past_visible && first_visible > position) {
+            // A query row must not be fully masked: it sees the whole current chunk.
+            std::copy(base.begin(), base.begin() + (past_end - c0), row);
+            std::fill(row + (past_end - c0), row + columns, T(0));
+            continue;
+        }
+        const auto causal_end = std::clamp(past + position + 1, c0, end);
+        std::copy(base.begin(), base.begin() + (causal_end - c0), row);
+        std::fill(row + (causal_end - c0), row + columns, T(host_mask_hidden_value));
     }
 }
 
-void HostMaskTensor::copy_to(const std::shared_ptr<ov::ITensor>& dst) const {
+void HostCausalMaskTensor::copy_to(const std::shared_ptr<ov::ITensor>& dst) const {
     copy_to(dst, 0, 0, m_shape);
 }
 
-void HostMaskTensor::copy_to(const std::shared_ptr<ov::ITensor>& dst,
-                             size_t src_offset,
-                             size_t dst_offset,
-                             const ov::Shape& roi_shape) const {
+void HostCausalMaskTensor::copy_to(const std::shared_ptr<ov::ITensor>& dst,
+                                   size_t src_offset,
+                                   size_t dst_offset,
+                                   const ov::Shape& roi_shape) const {
     const auto& region = roi_shape.empty() ? m_shape : roi_shape;
     OPENVINO_ASSERT(dst && dst_offset == 0 && dst->is_continuous() && dst->get_element_type() == m_dtype &&
                         src_offset % m_dtype.size() == 0 && region.size() == 4 && region[0] == 1 && region[1] == 1 &&
@@ -169,28 +168,39 @@ void HostMaskTensor::copy_to(const std::shared_ptr<ov::ITensor>& dst,
         "NPUW_ATTN_HFA_HOST_MASK: invalid mask region coordinates");
     const auto past = m_shape[3] - m_chunk_length;
     const auto history = std::min(history_length(), past);
-    size_t padding = 0;
+    const auto row = current_row();
+    const auto column_visible = [&](size_t c) {
+        return (c >= past || c < history) && host_column_visible(*row, c);
+    };
+    std::vector<bool> visible(columns);
+    for (size_t c = 0; c < columns; ++c) {
+        visible[c] = column_visible(c0 + c);
+    }
+    // The fallback for a fully hidden query row changes only chunk columns.
+    size_t first_visible = 0;
     if (c0 + columns > past) {
-        const auto row = current_row();
-        bool seen_visible = false;
-        for (size_t c = past; c < m_shape[3]; ++c) {
-            const bool visible = host_column_visible(*row, c);
-            OPENVINO_ASSERT(
-                !seen_visible || visible,
-                "NPUW_ATTN_HFA_HOST_MASK requires left padding in the current chunk; disable the option with "
-                "NPUW_ATTN_HFA_HOST_MASK=NO");
-            seen_visible |= visible;
-            padding += !visible;
+        first_visible = m_chunk_length;
+        for (size_t j = 0; j < m_chunk_length; ++j) {
+            if (column_visible(past + j)) {
+                first_visible = j;
+                break;
+            }
+        }
+    }
+    bool past_visible = false;
+    if (first_visible > m_chunk_length - m_shape[2] + r0) {
+        for (size_t c = 0; c < history && !past_visible; ++c) {
+            past_visible = column_visible(c);
         }
     }
     if (m_dtype == ov::element::f16)
-        fill_region(dst->data<ov::float16>(), r0, c0, rows, columns, history, padding);
+        fill_region(dst->data<ov::float16>(), r0, c0, rows, columns, visible, first_visible, past_visible);
     else if (m_dtype == ov::element::f32)
-        fill_region(dst->data<float>(), r0, c0, rows, columns, history, padding);
+        fill_region(dst->data<float>(), r0, c0, rows, columns, visible, first_visible, past_visible);
     else if (m_dtype == ov::element::bf16)
-        fill_region(dst->data<ov::bfloat16>(), r0, c0, rows, columns, history, padding);
+        fill_region(dst->data<ov::bfloat16>(), r0, c0, rows, columns, visible, first_visible, past_visible);
     else if (m_dtype == ov::element::f64)
-        fill_region(dst->data<double>(), r0, c0, rows, columns, history, padding);
+        fill_region(dst->data<double>(), r0, c0, rows, columns, visible, first_visible, past_visible);
     else
         OPENVINO_THROW("NPUW_ATTN_HFA_HOST_MASK: unsupported tile dtype ", m_dtype);
 }

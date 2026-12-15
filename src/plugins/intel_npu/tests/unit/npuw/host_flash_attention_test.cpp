@@ -25,9 +25,10 @@
 
 #include "common_test_utils/graph_comparator.hpp"
 #include "common_test_utils/node_builders/constant.hpp"
+#include "common_test_utils/ov_test_utils.hpp"
+#include "host_causal_mask_tensor.hpp"
+#include "host_causal_templates.hpp"
 #include "host_mask_catalogue_models.hpp"
-#include "host_mask_templates.hpp"
-#include "host_mask_tensor.hpp"
 #include "infer_request_utils.hpp"
 #include "intel_npu/ops/flash_attention_tile.hpp"
 #include "model_builder_masks.hpp"
@@ -61,9 +62,9 @@
 #include "openvino/pass/graph_rewrite.hpp"
 #include "openvino/runtime/make_tensor.hpp"
 #include "openvino/runtime/threading/itask_executor.hpp"
+#include "pyramid_attention.hpp"
 #include "serialization.hpp"
 #include "transformations/op_conversions/scaled_dot_product_attention_decomposition.hpp"
-#include "pyramid_attention.hpp"
 #include "unit_test_utils/mocks/openvino/runtime/mock_icore.hpp"
 
 namespace {
@@ -2247,7 +2248,7 @@ protected:
         for (const auto& port : compiled->inputs()) {
             const auto name = port.get_any_name();
             if (name.find(ov::npuw::NPUW_HFA_HOST_MASK_INPUT) != 0 ||
-                dynamic_cast<ov::npuw::runtime::host_flash_attention::HostMaskTensor*>(
+                dynamic_cast<ov::npuw::runtime::host_flash_attention::HostCausalMaskTensor*>(
                     request->get_tensor(port)._ptr.get())) {
                 continue;
             }
@@ -2258,7 +2259,7 @@ protected:
             ASSERT_TRUE(row_port.has_value());
             const auto row_tensor = request->get_tensor(*row_port);
             request->set_tensor(port,
-                                {std::make_shared<ov::npuw::runtime::host_flash_attention::HostMaskTensor>(
+                                {std::make_shared<ov::npuw::runtime::host_flash_attention::HostCausalMaskTensor>(
                                      port.get_element_type(),
                                      port.get_shape(),
                                      QUERY_SIZE,
@@ -2418,15 +2419,17 @@ protected:
         EXPECT_GT(hfa_count, 0u);
     }
 
-    void compare(size_t tokens, size_t history = 0, int64_t seed = 1) {
-        compare(m_on_request, m_off_request, tokens, history, seed);
+    // `hidden`: absolute token positions with a zero in attention_mask
+    void compare(size_t tokens, size_t history = 0, int64_t seed = 1, const std::vector<size_t>& hidden = {}) {
+        compare(m_on_request, m_off_request, tokens, history, seed, hidden);
     }
 
     void compare(const ov::SoPtr<ov::IAsyncInferRequest>& on_request,
                  const ov::SoPtr<ov::IAsyncInferRequest>& off_request,
                  size_t tokens,
                  size_t history = 0,
-                 int64_t seed = 1) {
+                 int64_t seed = 1,
+                 const std::vector<size_t>& hidden = {}) {
         ov::Tensor ids(ov::element::i64, {1, tokens});
         ov::Tensor mask(ov::element::i64, {1, history + tokens});
         ov::Tensor positions(ov::element::i64, {1, tokens});
@@ -2434,6 +2437,9 @@ protected:
             ids.data<int64_t>()[i] = seed + static_cast<int64_t>((history + i) % 17);
         }
         std::fill_n(mask.data<int64_t>(), mask.get_size(), int64_t{1});
+        for (const auto position : hidden) {
+            mask.data<int64_t>()[position] = 0;
+        }
         std::iota(positions.data<int64_t>(), positions.data<int64_t>() + tokens, history);
         for (const auto& request : {on_request, off_request}) {
             const auto& inputs = request->get_inputs();
@@ -2496,6 +2502,11 @@ protected:
 
 TEST_F(HFAHostMaskBindingTest, BindingMultiChunkPrefillMatchesOff) {
     compare(2 * chunk_size + 3);
+}
+
+// Zeros in attention_mask hide their columns also in the stored history and inside the current chunk.
+TEST_F(HFAHostMaskBindingTest, BindingZerosInAttentionMaskMatchOff) {
+    compare(2 * chunk_size + 3, 0, 1, {0, 5, chunk_size + 7, 2 * chunk_size + 1});
 }
 
 #ifdef NPU_PLUGIN_DEVELOPER_BUILD
@@ -2599,6 +2610,47 @@ TEST_F(HFAHostMaskBindingTest, OptimizeVTensorsOffKeepsGraphMask) {
     const auto host_name = ov::npuw::hfa_host_mask_input_name(ov::element::f32, chunk_size);
     ASSERT_TRUE(ov::npuw::util::find_port_by_name(m_on->prefill()->inputs(), host_name).has_value());
     EXPECT_FALSE(ov::npuw::util::find_port_by_name(model->prefill()->inputs(), host_name).has_value());
+}
+
+// With the option off, a user input that has a reserved host-mask name stays a normal input.
+TEST_F(HFAHostMaskBindingTest, OptionOffDoesNotBindUserInputWithGeneratedName) {
+    const auto host_port =
+        ov::npuw::util::find_port_by_name(m_on->prefill()->inputs(),
+                                          ov::npuw::hfa_host_mask_input_name(ov::element::f32, chunk_size));
+    ASSERT_TRUE(host_port.has_value());
+    const auto context = host_port->get_shape()[3];
+    // reshape_to_static sets the past length in axis 2 of an unknown input.
+    const auto name = ov::npuw::hfa_host_mask_input_name(ov::element::f32, context - chunk_size);
+    auto model = m_source_model->clone();
+    auto user = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{-1, 1, -1, 1});
+    user->set_friendly_name(name);
+    user->output(0).set_names({name});
+    ov::Output<ov::Node> embeddings;
+    for (const auto& input : model->input("input_ids").get_target_inputs()) {
+        const auto output = input.get_node()->output(0);
+        if (ov::is_type<ov::op::v8::Gather>(input.get_node()) && output.get_element_type() == ov::element::f32) {
+            embeddings = output;
+        }
+    }
+    ASSERT_NE(embeddings.get_node(), nullptr);
+    const auto consumers = embeddings.get_target_inputs();
+    auto sum = std::make_shared<ov::op::v1::ReduceSum>(
+        user,
+        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{4}, {0, 1, 2, 3}),
+        false);
+    auto add = std::make_shared<ov::op::v1::Add>(embeddings, sum);
+    for (const auto& input : consumers) {
+        input.replace_source_output(add);
+    }
+    model->add_parameters({user});
+    model->validate_nodes_and_infer_types();
+    m_source_model = model;
+    auto off = compile_llm(false);
+    const auto port = ov::npuw::util::find_port_by_name(off->prefill()->inputs(), name);
+    ASSERT_TRUE(port.has_value());
+    ASSERT_EQ(port->get_shape(), (ov::Shape{1, 1, context - chunk_size, 1}));
+    ov::SoPtr<ov::IAsyncInferRequest> request;
+    EXPECT_NO_THROW(request = off->create_infer_request());
 }
 
 TEST_F(HFAHostMaskBindingTest, BindingSecondConversationAfterResetMatchesOff) {
@@ -2982,7 +3034,7 @@ void check_host_tile_reference(size_t query_size,
     const size_t offset = final ? context - query_size : 16;
     const size_t columns = final ? query_size : 8;
     const auto dtype = ov::element::from<T>();
-    ov::SoPtr<ov::ITensor> mask{std::make_shared<hfa::HostMaskTensor>(
+    ov::SoPtr<ov::ITensor> mask{std::make_shared<hfa::HostCausalMaskTensor>(
         dtype,
         ov::Shape{1, 1, physical_rows, context},
         query_size,
@@ -3329,8 +3381,8 @@ TEST(HFAHostMaskTest, FinalTilesMatchFullReferenceF16) {
 
 TEST(HFAHostMaskTest, HiddenColumnsUseFiniteF16SentinelForEveryTileType) {
     for (const auto dtype : {ov::element::f16, ov::element::f32, ov::element::bf16, ov::element::f64}) {
-        auto row = make_host_row(24);
-        ov::SoPtr<ov::ITensor> mask{std::make_shared<hfa::HostMaskTensor>(
+        auto row = make_host_row(24, 3);
+        ov::SoPtr<ov::ITensor> mask{std::make_shared<hfa::HostCausalMaskTensor>(
             dtype,
             ov::Shape{1, 1, 8, 24},
             8,
@@ -3355,11 +3407,17 @@ TEST(HFAHostMaskTest, HiddenColumnsUseFiniteF16SentinelForEveryTileType) {
     }
 }
 
-TEST(HFAHostMaskTest, CatalogueReplacementMatchesCompleteReferenceGraph) {
-    using namespace ov;
-    for (auto family : {catalogue::Family::F1, catalogue::Family::F2}) {
+class HFAHostMaskPassTest : public TransformationTestsF {
+protected:
+    HFAHostMaskPassTest() {
+        comparator.enable(FunctionsComparator::CONST_VALUES)
+            .enable(FunctionsComparator::ATTRIBUTES)
+            .enable(FunctionsComparator::CONSUMERS_COUNT);
+    }
+
+    void set_catalogue_models(catalogue::Family family) {
+        using namespace ov;
         const int64_t annotation = family == catalogue::Family::F2 ? 25 : npuw::NPUW_SDPA_MASK_CAUSAL;
-        std::shared_ptr<Model> model;
         make_host_pass_model(model, annotation, family);
         auto q = std::make_shared<op::v0::Parameter>(element::f32, Shape{1, 2, 8, 4});
         auto past = ov::test::utils::make_param(element::f32, Shape{1, 2, 16, 4}, "past_key_values.0.key");
@@ -3376,16 +3434,23 @@ TEST(HFAHostMaskTest, CatalogueReplacementMatchesCompleteReferenceGraph) {
         if (family == catalogue::Family::F2)
             params.push_back(ov::test::utils::make_param(element::i64, Shape{1, 8}, "position_ids"));
         params.push_back(mask);
-        auto reference = std::make_shared<Model>(OutputVector{sdpa}, params);
-        ASSERT_TRUE(npuw::ReplaceHFAHostMask().run_on_model(model));
-        auto comparator = FunctionsComparator::with_default();
-        comparator.enable(FunctionsComparator::CONST_VALUES)
-            .enable(FunctionsComparator::ATTRIBUTES)
-            .enable(FunctionsComparator::RUNTIME_KEYS)
-            .enable(FunctionsComparator::CONSUMERS_COUNT);
-        const auto compared = comparator.compare(model, reference);
-        EXPECT_TRUE(compared.valid) << compared.message;
+        model_ref = std::make_shared<Model>(OutputVector{sdpa}, params);
+        manager.register_pass<npuw::ReplaceHFAHostMask>();
     }
+};
+
+TEST_F(HFAHostMaskPassTest, CatalogueF1ReplacementMatchesReferenceGraph) {
+    set_catalogue_models(catalogue::Family::F1);
+}
+
+TEST_F(HFAHostMaskPassTest, CatalogueF2ReplacementMatchesReferenceGraph) {
+    set_catalogue_models(catalogue::Family::F2);
+}
+
+TEST_F(HFAHostMaskPassTest, SlidingWindowMaskIsKept) {
+    make_host_pass_model(model, 8);
+    model_ref = model->clone();
+    manager.register_pass<ov::npuw::ReplaceHFAHostMask>();
 }
 
 TEST(HFAHostMaskTest, SlicedQueryUsesLastRows) {
@@ -4555,7 +4620,7 @@ TEST(HFAHostMaskTest, FinalTileUnmasksOnlyRowsWithoutPastOrPresent) {
                     auto row = make_host_row(context, history);
                     std::fill_n(row.data<int64_t>() + context - n, n, 1);
                     const bool has_past = history > 0;
-                    ov::SoPtr<ov::ITensor> mask{std::make_shared<hfa::HostMaskTensor>(
+                    ov::SoPtr<ov::ITensor> mask{std::make_shared<hfa::HostCausalMaskTensor>(
                         dtype,
                         ov::Shape{1, 1, query, context},
                         query,
@@ -4617,7 +4682,7 @@ TEST(HFAHostMaskTest, CpuFinalTileIsFiniteWithF16StateAndF32Mask) {
         }
         auto row = make_host_row(24);
         std::fill_n(row.data<int64_t>() + 24 - n, n, 1);
-        ov::SoPtr<ov::ITensor> mask{std::make_shared<hfa::HostMaskTensor>(
+        ov::SoPtr<ov::ITensor> mask{std::make_shared<hfa::HostCausalMaskTensor>(
             element::f32,
             ov::Shape{1, 1, 8, 24},
             8,
@@ -4639,12 +4704,13 @@ TEST(HFAHostMaskTest, CpuFinalTileIsFiniteWithF16StateAndF32Mask) {
     }
 }
 
-TEST(HFAHostMaskTest, RowValidationRejectsNonLeftPadding) {
+TEST(HFAHostMaskTest, RowZerosHideOnlyTheirColumns) {
     for (size_t hole : {1u, 7u}) {
         auto row = make_host_row(64, 24);
+        row.data<int64_t>()[5] = 0;
         std::fill_n(row.data<int64_t>() + 56, 8, 1);
         row.data<int64_t>()[56 + hole] = 0;
-        ov::SoPtr<ov::ITensor> mask{std::make_shared<hfa::HostMaskTensor>(
+        ov::SoPtr<ov::ITensor> mask{std::make_shared<hfa::HostCausalMaskTensor>(
             ov::element::f32,
             ov::Shape{1, 1, 8, 64},
             8,
@@ -4654,8 +4720,13 @@ TEST(HFAHostMaskTest, RowValidationRejectsNonLeftPadding) {
             []() {
                 return 24;
             })};
-        EXPECT_NO_THROW(read_host_region(mask, 0, 8));
-        EXPECT_THROW(read_host_region(mask, 56, 1), ov::Exception);
+        const auto past = read_host_region(mask, 0, 8);
+        const auto present = read_host_region(mask, 56, 8);
+        for (size_t r = 0; r < 8; ++r)
+            for (size_t c = 0; c < 8; ++c) {
+                EXPECT_EQ(past->data<float>()[r * 8 + c], c == 5 ? -65504.0f : 0.0f);
+                EXPECT_EQ(present->data<float>()[r * 8 + c], c <= r && c != hole ? 0.0f : -65504.0f);
+            }
     }
 }
 
@@ -4665,7 +4736,7 @@ TEST(HFAHostMaskTest, PresentRowValidationRejectsNonBinaryValues) {
         std::fill_n(row.data<double>(), 24, 0);
         std::fill_n(row.data<double>(), 13, 1);
         row.data<double>()[23] = value;
-        ov::SoPtr<ov::ITensor> mask{std::make_shared<hfa::HostMaskTensor>(
+        ov::SoPtr<ov::ITensor> mask{std::make_shared<hfa::HostCausalMaskTensor>(
             ov::element::f32,
             ov::Shape{1, 1, 8, 24},
             8,
@@ -4684,7 +4755,7 @@ TEST(HFAHostMaskTest, CurrentRegionFollowsHistoryChange) {
     auto row = make_host_row(24);
     row.data<int64_t>()[23] = 1;
     size_t history = 0;
-    ov::SoPtr<ov::ITensor> mask{std::make_shared<hfa::HostMaskTensor>(
+    ov::SoPtr<ov::ITensor> mask{std::make_shared<hfa::HostCausalMaskTensor>(
         ov::element::f32,
         ov::Shape{1, 1, 8, 24},
         8,
@@ -4711,7 +4782,7 @@ void check_virtual_mask_regions() {
                 const auto past = context - query;
                 auto row = make_host_row(context);
                 size_t history = 0;
-                ov::SoPtr<ov::ITensor> mask{std::make_shared<hfa::HostMaskTensor>(
+                ov::SoPtr<ov::ITensor> mask{std::make_shared<hfa::HostCausalMaskTensor>(
                     dtype,
                     ov::Shape{1, 1, rows, context},
                     query,
@@ -4783,7 +4854,7 @@ TEST(HFAHostMaskTest, QuerySuffixKeepsOriginalChunkPositionWithAndWithoutHistory
         for (size_t history : {0u, 3u}) {
             auto row = make_host_row(24, history);
             std::fill_n(row.data<int64_t>() + 16, 8, 1);
-            ov::SoPtr<ov::ITensor> mask{std::make_shared<hfa::HostMaskTensor>(
+            ov::SoPtr<ov::ITensor> mask{std::make_shared<hfa::HostCausalMaskTensor>(
                 dtype,
                 ov::Shape{1, 1, 1, 24},
                 8,
@@ -4804,7 +4875,7 @@ TEST(HFAHostMaskTest, QuerySuffixKeepsOriginalChunkPositionWithAndWithoutHistory
 
 TEST(HFAHostMaskTest, VirtualTensorHasNoHostPointer) {
     auto row = make_host_row(24);
-    hfa::HostMaskTensor mask(
+    hfa::HostCausalMaskTensor mask(
         ov::element::f32,
         {1, 1, 8, 24},
         8,
@@ -4825,7 +4896,7 @@ TEST(HFAHostMaskTest, VirtualTensorHasNoHostPointer) {
 TEST(HFAHostMaskTest, VirtualTensorRejectsInvalidRowShapeAndHistory) {
     auto row = ov::Tensor(ov::element::i64, {2, 12});
     int64_t history = 0;
-    ov::SoPtr<ov::ITensor> mask{std::make_shared<hfa::HostMaskTensor>(
+    ov::SoPtr<ov::ITensor> mask{std::make_shared<hfa::HostCausalMaskTensor>(
         ov::element::f32,
         ov::Shape{1, 1, 8, 24},
         8,

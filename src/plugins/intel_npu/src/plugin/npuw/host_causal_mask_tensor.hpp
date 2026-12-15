@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <vector>
 
 #include "openvino/runtime/iremote_tensor.hpp"
 #include "openvino/runtime/so_ptr.hpp"
@@ -17,16 +18,16 @@ namespace runtime {
 namespace host_flash_attention {
 
 // One instance per infer request and mask shape/dtype. Not thread-safe.
-class HostMaskTensor final : public ov::IRemoteTensor {
+class HostCausalMaskTensor final : public ov::IRemoteTensor {
 public:
     using RowProvider = std::function<ov::SoPtr<ov::ITensor>()>;
     using HistoryProvider = std::function<int64_t()>;
 
-    HostMaskTensor(const ov::element::Type& dtype,
-                   const ov::Shape& shape,
-                   size_t chunk_length,
-                   RowProvider row,
-                   HistoryProvider history);
+    HostCausalMaskTensor(const ov::element::Type& dtype,
+                         const ov::Shape& shape,
+                         size_t chunk_length,
+                         RowProvider row,
+                         HistoryProvider history);
 
     void set_shape(ov::Shape shape) override;
     const ov::element::Type& get_element_type() const override;
@@ -42,7 +43,14 @@ public:
 
 private:
     template <typename T>
-    void fill_region(T* data, size_t r0, size_t c0, size_t rows, size_t columns, size_t history, size_t padding) const;
+    void fill_region(T* data,
+                     size_t r0,
+                     size_t c0,
+                     size_t rows,
+                     size_t columns,
+                     const std::vector<bool>& visible,
+                     size_t first_visible,
+                     bool past_visible) const;
     ov::SoPtr<ov::ITensor> current_row() const;
     size_t history_length() const;
 

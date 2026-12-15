@@ -10,8 +10,8 @@
 #include <limits>
 #include <regex>
 
-#include "host_mask_templates.hpp"
-#include "host_mask_tensor.hpp"
+#include "host_causal_mask_tensor.hpp"
+#include "host_causal_templates.hpp"
 #include "infer_request_utils.hpp"
 #include "kv_cache_sliding_window_manager.hpp"
 #include "llm_block_kvcache_strategy.hpp"
@@ -611,17 +611,16 @@ ov::npuw::LLMInferRequest::LLMInferRequest(const std::shared_ptr<ov::npuw::LLMCo
     }
 
     bool host_row_initialized = false;
-    for (const auto& input_port : m_prefill_request->get_compiled_model()->inputs()) {
+    for (const auto& name : compiled_model->m_prefill_host_mask_inputs) {
+        const auto port = m_prefill_in_ports.find(name);
+        OPENVINO_ASSERT(port != m_prefill_in_ports.end(), "NPUW_ATTN_HFA_HOST_MASK: missing prefill input ", name);
+        const auto& input_port = port->second;
         const auto dtype = input_port.get_element_type();
-        const auto& partial_shape = input_port.get_partial_shape();
-        if ((dtype != ov::element::f16 && dtype != ov::element::f32) || !partial_shape.is_static() ||
-            partial_shape.rank().get_length() != 4) {
-            continue;
-        }
+        OPENVINO_ASSERT(
+            (dtype == ov::element::f16 || dtype == ov::element::f32) && input_port.get_partial_shape().is_static(),
+            "NPUW_ATTN_HFA_HOST_MASK: invalid host mask input ",
+            name);
         const auto& shape = input_port.get_shape();
-        if (!input_port.get_names().count(hfa_host_mask_input_name(dtype, shape[2]))) {
-            continue;
-        }
         const auto chunk_length = compiled_model->m_prefill_chunk_size;
         const auto row = m_prefill_request->get_tensor(m_prefill_in_ports.at(layer_names::attention_mask));
         OPENVINO_ASSERT(shape.size() == 4 && shape[0] == 1 && shape[1] == 1 && shape[2] > 0 &&
@@ -631,7 +630,7 @@ ov::npuw::LLMInferRequest::LLMInferRequest(const std::shared_ptr<ov::npuw::LLMCo
             ov::npuw::util::fill_tensor_bytes(row, 0u);
             host_row_initialized = true;
         }
-        auto tensor = std::make_shared<runtime::host_flash_attention::HostMaskTensor>(
+        auto tensor = std::make_shared<runtime::host_flash_attention::HostCausalMaskTensor>(
             dtype,
             shape,
             chunk_length,

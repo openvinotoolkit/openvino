@@ -18,8 +18,8 @@
 
 #include "common_test_utils/ov_test_utils.hpp"
 #include "common_test_utils/test_assertions.hpp"
+#include "host_causal_templates.hpp"
 #include "host_mask_catalogue_models.hpp"
-#include "host_mask_templates.hpp"
 #include "infer_request_utils.hpp"
 #include "intel_npu/config/npuw.hpp"
 #include "llm_compiled_model_utils.hpp"

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "host_mask_templates.hpp"
+#include "host_causal_templates.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -13,6 +13,7 @@
 
 #include "logging.hpp"
 #include "npuw_transformations/detect_causal_mask.hpp"
+#include "openvino/core/rt_info.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/bitwise_and.hpp"
 #include "openvino/op/bitwise_or.hpp"
@@ -39,6 +40,12 @@
 #include "openvino/op/squeeze.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/unsqueeze.hpp"
+
+// The NPU plugin is not linked with openvino::conditional_compilation, so openvino/cc/pass/itt.hpp is not
+// available here. Same definition as its default (not selective build) branch.
+#ifndef RUN_ON_MODEL_SCOPE
+#    define RUN_ON_MODEL_SCOPE(region)
+#endif
 
 namespace ov::npuw::detail {
 
@@ -664,6 +671,8 @@ bool has_hfa_host_mask(const std::shared_ptr<ov::Model>& model) {
 }
 
 bool ReplaceHFAHostMask::run_on_model(const std::shared_ptr<ov::Model>& model) {
+    RUN_ON_MODEL_SCOPE(ReplaceHFAHostMask);
+    m_host_mask_inputs.clear();
     std::shared_ptr<ov::op::v0::Parameter> row;
     for (const auto& param : model->get_parameters()) {
         if (param->output(0).get_names().count("attention_mask") || param->get_friendly_name() == "attention_mask") {
@@ -757,8 +766,10 @@ bool ReplaceHFAHostMask::run_on_model(const std::shared_ptr<ov::Model>& model) {
                 mask = std::make_shared<ov::op::v0::Parameter>(dtype, full_shape);
                 mask->set_friendly_name(name);
                 mask->output(0).get_tensor().set_names({name});
+                ov::copy_runtime_info(sdpa->get_input_node_shared_ptr(3), mask);
                 model->add_parameters({mask});
             }
+            m_host_mask_inputs.push_back(name);
         }
         sdpa->input(3).replace_source_output(mask);
         sdpa->set_causal(false);

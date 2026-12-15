@@ -143,10 +143,6 @@ bool ov::npuw::IBaseInferRequest::is_stored(const ov::Output<const ov::Node>& po
 
 void ov::npuw::IBaseInferRequest::handle_set_remote_input(const ov::Output<const ov::Node>& port,
                                                           const ov::SoPtr<ov::ITensor>& tensor) {
-    // Remote tensors do not expose a host pointer for allocation checks.
-    if (std::dynamic_pointer_cast<ov::IRemoteTensor>(tensor._ptr)) {
-        return;
-    }
     for (std::size_t i = 0; i < m_npuw_model->inputs().size(); ++i) {
         if (m_npuw_model->inputs()[i] == port) {
             // This is a tricky case:
@@ -157,7 +153,8 @@ void ov::npuw::IBaseInferRequest::handle_set_remote_input(const ov::Output<const
             // is properly allocated externally, to prevent runtime copy as well.
             // Also we can get a strided remote tensor. The copy can be avoided only if the port
             // is listed among "strided" in the compilation parameters (NPU_ENABLE_STRIDES_FOR).
-            if (m_is_npu_global_mem) {
+            // A remote tensor has no host memory to look up.
+            if (m_is_npu_global_mem && !std::dynamic_pointer_cast<ov::IRemoteTensor>(tensor._ptr)) {
                 auto remote_ctx =
                     m_npuw_model->get_plugin()->get_core()->get_default_context(m_npuw_model->global_mem_device())._ptr;
                 auto zrh = remote_ctx->get_property().at(ov::intel_npu::l0_context.name());
