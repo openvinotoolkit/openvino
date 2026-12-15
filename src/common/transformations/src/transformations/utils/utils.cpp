@@ -736,8 +736,8 @@ bool process_subgraph(ov::pass::ModelPass& model_pass, const std::shared_ptr<Nod
 
 bool has_element_type(const std::shared_ptr<const ov::Model>& model, const element::Type& type) {
     for (const auto& node : model->get_ops()) {
-        for (const auto& output : node->outputs()) {
-            if (output.get_element_type() == type) {
+        for (size_t i = 0; i < node->get_output_size(); ++i) {
+            if (node->get_output_element_type(i) == type) {
                 return true;
             }
         }
