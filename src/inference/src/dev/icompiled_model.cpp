@@ -68,6 +68,11 @@ ov::ICompiledModel::ICompiledModel(const std::shared_ptr<const ov::Model>& model
                            descriptor::TensorExtension::Hasher,
                            descriptor::TensorExtension::Equal>
             tensor_map;
+        std::unordered_map<std::shared_ptr<descriptor::Tensor>,
+                           ov::Output<ov::Node>,
+                           descriptor::TensorExtension::Hasher,
+                           descriptor::TensorExtension::Equal>
+            result_sources;
         for (const auto& param : model->get_parameters()) {
             const auto& param_name = param->get_friendly_name();
             auto new_param = ov::as_type_ptr<ov::op::v0::Parameter>(param->copy_with_new_inputs({}));
@@ -89,20 +94,27 @@ ov::ICompiledModel::ICompiledModel(const std::shared_ptr<const ov::Model>& model
                 new_param->output(0).set_tensor_ptr(tensor_map[old_tensor]);
             } else {
                 tensor_map[old_tensor] = new_param->output(0).get_tensor_ptr();
+                result_sources.emplace(old_tensor, new_param->output(0));
             }
             new_param->validate_and_infer_types();
             m_inputs.emplace_back(new_param->output(0));
         }
         for (const auto& result : model->get_results()) {
-            auto fake_param = std::make_shared<ov::op::v0::Parameter>(result->get_output_element_type(0),
-                                                                      result->get_output_partial_shape(0));
             const std::string res_name = add_operation_names
                                              ? make_ir_v10_tensor_name(result->input_value(0))
                                              : ov::util::make_default_tensor_name(result->input_value(0));
-            fake_param->set_friendly_name(res_name);
-            fake_param->set_element_type(result->get_element_type());
-            fake_param->validate_and_infer_types();
-            auto new_result = result->copy_with_new_inputs({fake_param});
+            // Results reading the same tensor share one source, so they share a tensor but keep own names.
+            auto source = result_sources.find(result->output(0).get_tensor_ptr());
+            if (source == result_sources.end()) {
+                auto fake_param = std::make_shared<ov::op::v0::Parameter>(result->get_output_element_type(0),
+                                                                          result->get_output_partial_shape(0));
+                fake_param->set_friendly_name(res_name);
+                fake_param->set_element_type(result->get_element_type());
+                fake_param->validate_and_infer_types();
+                source = result_sources.emplace(result->output(0).get_tensor_ptr(), fake_param->output(0)).first;
+            }
+            auto new_result = result->clone_with_new_inputs({source->second});
+            new_result->output(0).get_tensor().set_names(result->output(0).get_names());
             new_result->set_friendly_name(result->get_friendly_name());
             if (add_operation_names) {
                 OPENVINO_ASSERT(leaf_names.find(res_name) == leaf_names.end() ||
@@ -116,12 +128,6 @@ ov::ICompiledModel::ICompiledModel(const std::shared_ptr<const ov::Model>& model
             auto r = ov::as_type_ptr<ov::op::v0::Result>(new_result);
             r->set_layout(result->get_layout());
             new_result->output(0).get_rt_info() = result->output(0).get_rt_info();
-            auto old_tensor = result->output(0).get_tensor_ptr();
-            if (tensor_map.count(old_tensor)) {
-                new_result->output(0).set_tensor_ptr(tensor_map[old_tensor]);
-            } else {
-                tensor_map[old_tensor] = new_result->output(0).get_tensor_ptr();
-            }
             m_outputs.emplace_back(new_result->output(0));
         }
     }

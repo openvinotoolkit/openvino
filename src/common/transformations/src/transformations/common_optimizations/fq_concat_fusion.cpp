@@ -7,7 +7,6 @@
 #include <memory>
 #include <vector>
 
-#include "compare.hpp"
 #include "itt.hpp"
 #include "openvino/core/rt_info.hpp"
 #include "openvino/op/concat.hpp"
