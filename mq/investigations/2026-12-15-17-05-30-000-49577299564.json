@@ -1,0 +1,41 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-15-17-05-30-000-49577299564",
+  "timestamp": "2026-12-15T17:05:30Z",
+  "run_id": "49577299564",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49577299564",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "41041",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41041",
+  "author": "bumbosiepsak",
+  "category": "Code Issue",
+  "title": "GGUFOps precision tests fail under f16 ConvertPrecision after implicit Mark+Align removal",
+  "signature": "gguf ops mulmatprecf32survivesf16compression im2colmatmulfusionpreservesprecisiondisable failed|Code Issue",
+  "signature_hash": "7cf4fe2abe6df4ea",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "C++ unit tests / C++ unit tests",
+      "conclusion": "failure",
+      "symptom": "GGUF frontend tests step fails: GGUFOps.MulMatPrecF32SurvivesF16Compression (f16 instead of f32) and GGUFOps.Im2colMatMulFusionPreservesPrecisionDisable (constant_folding.cpp:71 check failed)"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Aggregate status gate exits 1 because the C++ unit tests job failed"
+    }
+  ],
+  "key_errors": [
+    "src/frontends/gguf/tests/test_ops.cpp:4783: Failure  Expected equality: matmul->get_output_element_type(0) Which is: f16  expected Which is: f32  prec_f32=1",
+    "C++ exception with description \"Check 'convert->constant_fold(replacements, convert->input_values())' failed at src/core/src/pass/constant_folding.cpp:71",
+    "[  FAILED  ] 2 tests, listed below: GGUFOps.MulMatPrecF32SurvivesF16Compression GGUFOps.Im2colMatMulFusionPreservesPrecisionDisable"
+  ],
+  "root_cause": "The two failing GGUF frontend tests are unrelated to PR 41041 (ONNX Celu-28 f16/bf16/f64, none of its 21 changed files touch GGUF or ConvertPrecision). They are the same two tests, with the same messages, already recorded today for PR 41000 (Run Mark+Align explicitly before ConvertPrecision), which removes the implicit MarkSugraphsToKeepInMixedPrecision + AlignMixedFP32FP16Types run from ConvertPrecision. The GGUF tests (test_ops.cpp:4783) call ConvertPrecision directly and now see f16 where f32 is expected, and the Im2col test hits the constant_folding.cpp:71 check. PR 41041 was most likely tested in a merge group that also contains PR 41000 queued ahead of it, so the failure was inherited from that change and not caused by PR 41041. Medium confidence: the merge group composition was not verified.",
+  "reproduction_steps": "Build the GGUF frontend unit tests on a tree including PR 41000 and run the gtest filter GGUFOps.MulMatPrecF32SurvivesF16Compression:GGUFOps.Im2colMatMulFusionPreservesPrecisionDisable.",
+  "recommended_actions": [
+    "PR 41000 must update the GGUF frontend tests (src/frontends/gguf/tests/test_ops.cpp ~line 4783 and the Im2colMatMulFusionPreservesPrecisionDisable test) to run Mark+Align explicitly before ConvertPrecision, or fix the pipeline order.",
+    "Hold or dequeue PR 41000 until the GGUF tests pass; re-queue PR 41041 afterwards (no change to PR 41041 is needed)."
+  ],
+  "prevention_strategies": "Run all frontend test suites that call ConvertPrecision directly (GGUF) when changing ConvertPrecision semantics; the GGUF FE label should trigger the GGUF tests on PRs touching transformations.",
+  "historical_context": "Signature 7cf4fe2abe6df4ea was first recorded at 15:46 UTC today on Linux ARM64 run 49568228698 and again at 16:09 UTC on run 49568228932, both for PR 41000. This is the third occurrence and the first time it hit a different PR."
+}
