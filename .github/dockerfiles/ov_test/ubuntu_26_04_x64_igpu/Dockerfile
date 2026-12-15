@@ -77,8 +77,8 @@ RUN wget https://github.com/intel/intel-graphics-compiler/releases/download/v2.4
     wget https://github.com/intel/compute-runtime/releases/download/26.40.40196.8/libigdgmm12_22.10.2_amd64.deb && \
     wget https://github.com/intel/compute-runtime/releases/download/26.40.40196.8/libze-intel-gpu1-dbgsym_26.40.40196.8-0_amd64.ddeb && \
     wget https://github.com/intel/compute-runtime/releases/download/26.40.40196.8/libze-intel-gpu1_26.40.40196.8-0_amd64.deb && \
-    dpkg -i *.deb && \
-    rm -f *.deb
+    dpkg -i *.deb *.ddeb && \
+    rm -f *.deb *.ddeb
 
 # Create a virtual environment for the system Python as Python in Ubuntu 26 complains about installing
 # packages into the system Python
