@@ -22,11 +22,11 @@ jobs:
     steps:
       - name: Send test message to Teams
         env:
-          TEAMS_WEBHOOK_URL: ${{ secrets.TEAMS_WEBHOOK_URL }}
+          TEAMS_WEBHOOK_URL: ${{ secrets.GHA_NIGHTLY_WEBHOOK }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           if [[ -z "${TEAMS_WEBHOOK_URL}" ]]; then
-            echo "::error::TEAMS_WEBHOOK_URL secret is empty or not available in this context."
+            echo "::error::GHA_NIGHTLY_WEBHOOK secret is empty or not available in this context."
             exit 1
           fi
           payload=$(jq -n --arg url "${RUN_URL}" --arg event "${GITHUB_EVENT_NAME}" --arg ts "$(date -u +%FT%TZ)" '{
