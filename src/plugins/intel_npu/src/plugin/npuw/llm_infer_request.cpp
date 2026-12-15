@@ -851,10 +851,10 @@ std::shared_ptr<ov::IAsyncInferRequest> ov::npuw::LLMInferRequest::select_genera
     }
 
     auto& kvcache_desc = m_npuw_llm_compiled_model->m_kvcache_desc;
-    // Calculate expected total tokens: prompt + min_response_len
-    // min_response_len = total_size - max_prompt_size
-    uint32_t min_response_len = kvcache_desc.total_size - kvcache_desc.max_prompt_size;
-    int64_t expected_total_tokens = prompt_length + min_response_len;
+    // kvcache_sizes are total sizes (past capacity + max_generation_token_len).
+    uint32_t min_response_len =
+        kvcache_desc.total_size - kvcache_desc.max_prompt_size - kvcache_desc.max_generation_token_len;
+    int64_t expected_total_tokens = prompt_length + min_response_len + kvcache_desc.max_generation_token_len;
 
     const auto& kvcache_sizes = m_npuw_llm_compiled_model->m_kvcache_sizes;
     // Defence in depth: kvcache_sizes and m_generate_requests are parallel containers (one size per
@@ -1918,14 +1918,16 @@ void ov::npuw::LLMInferRequest::infer_generate(ov::SoPtr<ov::ITensor> input_ids,
                        ".\nPlease adjust it.");
     }
 
-    // Lazy variant switch: if the previous step exhausted the active variant's capacity,
-    // switch now before preparing inputs for this step. Guarded by m_generate_initialized
-    // because on the first step KV data is still in the prefill model and hasn't been
-    // copied to the generate model yet by on_generate_kv_init().
-    if (m_generate_initialized && kvcache_desc.num_stored_tokens >= get_current_variant_capacity()) {
+    // Lazy variant switch: if this step's input would not fit in the active variant's past capacity,
+    // switch now before preparing inputs. Guarded by m_generate_initialized because on the first step
+    // KV data is still in the prefill model and hasn't been copied to the generate model yet.
+    if (m_generate_initialized &&
+        kvcache_desc.num_stored_tokens + input_tokens_len > get_current_variant_capacity()) {
         if (!try_switch_to_larger_variant()) {
             OPENVINO_THROW("KV-Cache is full: num_stored_tokens=",
                            kvcache_desc.num_stored_tokens,
+                           " input_tokens_len=",
+                           input_tokens_len,
                            " capacity=",
                            get_current_variant_capacity());
         }
@@ -1969,7 +1971,7 @@ void ov::npuw::LLMInferRequest::infer_generate(ov::SoPtr<ov::ITensor> input_ids,
         }
 
         // NB: KV-cache is full, further generation is impossible
-        if (kvcache_desc.num_stored_tokens + input_tokens_len > kvcache_desc.total_size) {
+        if (kvcache_desc.num_stored_tokens + input_tokens_len > get_current_variant_capacity()) {
             OPENVINO_THROW("KV-Cache is full.");
         }
 

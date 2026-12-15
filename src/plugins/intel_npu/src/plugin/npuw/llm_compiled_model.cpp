@@ -614,15 +614,16 @@ std::vector<std::shared_ptr<ov::Model>> ov::npuw::LLMCompiledModel::create_gener
     const std::shared_ptr<ov::Model>& generate_model,
     const KVAxesPosition& axes,
     const uint32_t whisper_lhs_seq_size) {
+    const uint32_t max_generation_token_len = m_kvcache_desc.max_generation_token_len;
     const uint32_t total_kv_size = m_kvcache_desc.total_size;
-    OPENVINO_ASSERT(total_kv_size >= m_kvcache_desc.max_prompt_size,
+    OPENVINO_ASSERT(total_kv_size >= m_kvcache_desc.max_prompt_size + max_generation_token_len,
                     "KV cache total size ",
                     total_kv_size,
-                    " is smaller than max_prompt_size ",
-                    m_kvcache_desc.max_prompt_size,
+                    " is smaller than max_prompt_size + max_generation_token_len ",
+                    m_kvcache_desc.max_prompt_size + max_generation_token_len,
                     ".");
-    const uint32_t min_response_len = total_kv_size - m_kvcache_desc.max_prompt_size;
-    const uint32_t max_generation_token_len = m_kvcache_desc.max_generation_token_len;
+    // total = past capacity + max_generation_token_len; past capacity = max_prompt_size + min_response_len.
+    const uint32_t min_response_len = total_kv_size - m_kvcache_desc.max_prompt_size - max_generation_token_len;
     const bool enable_generate_pyramid = m_cfg.get<::intel_npu::NPUW_LLM_GENERATE_PYRAMID>();
 
     // Check if generate pyramid feature is enabled
@@ -634,8 +635,9 @@ std::vector<std::shared_ptr<ov::Model>> ov::npuw::LLMCompiledModel::create_gener
         // Determine KV cache size steps: (1K + min_response_len), (2K + min_response_len), (4K + min_response_len), (8K
         // + min_response_len), etc.
         std::vector<uint32_t> kv_size_steps;
-        for (uint32_t base_size = 1024; base_size + min_response_len <= total_kv_size; base_size *= 2) {
-            kv_size_steps.push_back(base_size + min_response_len);
+        for (uint32_t base_size = 1024; base_size + min_response_len + max_generation_token_len <= total_kv_size;
+             base_size *= 2) {
+            kv_size_steps.push_back(base_size + min_response_len + max_generation_token_len);
         }
         // Always include the total size if it's not already in the list
         if (kv_size_steps.empty() || kv_size_steps.back() < total_kv_size) {
@@ -1055,8 +1057,11 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
     auto prefill_model = kvcache_model->clone();
     prefill_model->set_friendly_name(kvcache_model->get_friendly_name() + "_prefill");
 
-    m_kvcache_desc =
-        KVCacheDesc{max_prompt_len, max_prompt_len + min_response_len, 0u, seq_len_dim, max_generation_token_len};
+    m_kvcache_desc = KVCacheDesc{max_prompt_len,
+                                 max_prompt_len + min_response_len + max_generation_token_len,
+                                 0u,
+                                 seq_len_dim,
+                                 max_generation_token_len};
 
     uint32_t whisper_lhs_seq_size = 0;  // Not applicable for LLMs/VLMs
     if (m_is_whisper) {
