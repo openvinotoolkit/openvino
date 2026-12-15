@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-15-08-14-43-117-49479708123",
+  "timestamp": "2026-12-15T08:14:43Z",
+  "run_id": "49479708123",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49479708123",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "commit_sha": "e3c5e9875ed5371701c3c70bc79765ae109bb701",
+  "pr_number": "41076",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41076",
+  "author": "davidsnam-intel",
+  "category": "Code Issue",
+  "title": "smoke_ScatterUpdateGeneralPathOutOfRangeIndices and smoke_SparsePA_CPU_InvalidInputs tests fail: expected exceptions not raised on CPU",
+  "signature": "test smoke_ScatterUpdateGeneralPathOutOfRangeIndices/ScatterUpdateLayerCPUErrorConditionTest.ThrowsOnOutOfRangeIndices failed: Expected exception ov::Exception was not thrown in scatter_update.cpp ThrowsOnOutOfRangeIndices CompareWithRefs|Code Issue",
+  "signature_hash": "c7d3b823733ac934",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "CPU functional tests",
+      "conclusion": "failure",
+      "symptom": "7 of 180745 tests failed: 4 smoke_ScatterUpdateGeneralPathOutOfRangeIndices cases (scatter_update.cpp:145 expected ov::Exception, not thrown) and 3 smoke_SparsePA_CPU_InvalidInputs cases (sparse_pa.cpp:785 'the invalid input was accepted')"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Aggregate gate job; fails because CPU functional tests failed"
+    }
+  ],
+  "key_errors": [
+    "C:\\actions-runner\\_work\\openvino\\openvino\\openvino\\src\\plugins\\intel_cpu\\tests\\functional\\custom\\single_layer_tests\\scatter_update.cpp(145): error: Failed\nExpected exception ov::Exception\n[  FAILED  ] smoke_ScatterUpdateGeneralPathOutOfRangeIndices/ScatterUpdateLayerCPUErrorConditionTest.ThrowsOnOutOfRangeIndices/i32_IS=[8.4]_[2.4]_..._idx_precision=i32",
+    "C:\\actions-runner\\_work\\openvino\\openvino\\openvino\\src\\plugins\\intel_cpu\\tests\\functional\\custom\\single_layer_tests\\classes\\sparse_pa.cpp(785): error: Failed\nthe invalid input was accepted\n[  FAILED  ] smoke_SparsePA_CPU_InvalidInputs/SparsePALayerCPUTest.CompareWithRefs/Prc=f32_Hint=dynamic_..._Invalid=BlockIdOutOfRange",
+    "ERROR:test_parallel_runner:Printing [7/7] failed tests\nINFO:test_parallel_runner:passed test counter is: 164520\nINFO:test_parallel_runner:failed test counter is: 7",
+    "ERROR:test_parallel_runner:Run is not successful\n##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "Not caused by the triggering commit. e3c5e98 (PR #41076, GPU gru_seq constants) changes only src/plugins/intel_gpu/src/graph/include/gru_seq_inst.h and src/plugins/intel_gpu/tests/unit/test_cases/data_gpu_test.cpp, while all 7 failures are negative tests in the intel_cpu functional suite. The same signatures were already recorded on earlier master commits (ScatterUpdate out-of-range since 2026-11-13, SparsePA invalid inputs since 2026-12-03), so this is a pre-existing recurring CPU defect. Likely mechanisms, NOT verified (no build or run performed): (a) SparsePA: check_paged_page_table (src/plugins/intel_cpu/src/nodes/kernels/sparse_attn/paged_page_table_check.hpp), called from SparsePA::execute at src/plugins/intel_cpu/src/nodes/sparse_pa.cpp:345, should reject BlockIdOutOfRange, NegativeBlockId and SubsequenceBeginsShort, yet infer() returns normally on the dynamic-shape path. (b) ScatterUpdate: the constant-axis node sets axisRelaxed (scatter_update.cpp:119-123), so the range check at scatter_update.cpp:914-930 should throw for index 100000, yet get_plugin_outputs() (test line 145) does not throw; the path that bypasses it is not identified.",
+  "reproduction_steps": "CPU: build ov_cpu_func_tests (Release), then run install/tests/ov_cpu_func_tests --gtest_filter='smoke_SparsePA_CPU_InvalidInputs*:smoke_ScatterUpdateGeneralPathOutOfRangeIndices*'. Expect the 7 listed cases to fail. Not reproduced in this investigation.",
+  "recommended_actions": [
+    "Do not revert PR #41076 based on this run: the failing tests are CPU-only and the signatures predate that commit.",
+    "Owners of intel_cpu SparsePA (sparse_pa.cpp, paged_page_table_check.hpp) reproduce smoke_SparsePA_CPU_InvalidInputs locally and confirm whether check_paged_page_table runs on the dynamic-shape path.",
+    "Owners of intel_cpu ScatterUpdate determine why get_plugin_outputs() does not throw for indices {0, 100000} on a [8,4] data tensor with axis 0, although scatter_update.cpp:914-930 should reject them.",
+    "If a fix will take time, track the cases in a ticket and disable them only with an explicit reference to it."
+  ],
+  "prevention_strategies": "Gate negative (ThrowsOn*) CPU tests so that a missing validation fails in pre-merge CI, not only post-commit. Add a note to the owning PR template when a CPU test is known-failing.",
+  "historical_context": "Signature c7d3b823733ac934 (ScatterUpdate out-of-range, Expected exception not thrown) recorded 5 times since 2026-11-13, including Linux and Windows runs. Signature 649975162c29f361 (SparsePA invalid input accepted) recorded 6 times since 2026-12-03, including runs 47053455463, 47106150327, 47217545497, 47413671164 and 47417982592. A related ScatterElementsUpdate / GatherND8 out-of-range signature c679b29f4fb1c2b4 was recorded 3 times (2026-11-20 to 2026-11-22). No resolution is recorded for any of them."
+}
