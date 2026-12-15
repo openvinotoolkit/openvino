@@ -15,7 +15,9 @@
 #    include <string>
 
 #    include "intel_gpu/runtime/itt.hpp"
+#    include "intel_gpu/runtime/utils.hpp"
 #    include "openvino/core/except.hpp"
+#    include "openvino/util/math_util.hpp"
 #    include "tp_common.hpp"
 
 namespace ov::intel_gpu::ocl {
@@ -27,14 +29,10 @@ using cldnn::ze::mp::ze_api;
 
 namespace {
 
-std::size_t align_up(std::size_t value, std::size_t alignment) {
-    return (value + alignment - 1) / alignment * alignment;
-}
-
 // Distance between the two pair staging sets: the reduce kernel's vector loads
 // need every set to start aligned, whatever the payload size.
 std::size_t pair_stride(std::size_t payload_bytes) {
-    return align_up(payload_bytes, 256);
+    return cldnn::align_to(payload_bytes, 256);
 }
 
 // Element granularity of a ring chunk: 256 bytes for f16, 512 for f32, which
@@ -53,7 +51,9 @@ std::size_t collective_payload_bytes(std::size_t n, ov::element::Type dtype) {
                     dtype);
     OPENVINO_ASSERT(n > 0, "[GPU][TP][L0] zero-sized AllReduce is not supported");
     OPENVINO_ASSERT(n <= std::numeric_limits<uint32_t>::max(), "[GPU][TP][L0] AllReduce element count exceeds Level Zero launch range: ", n);
-    return checked_multiply(n, dtype.size(), "collective payload");
+    std::size_t bytes = 0;
+    OPENVINO_ASSERT(!ov::util::mul_overflow(n, dtype.size(), bytes), "[GPU][TP][L0] collective payload byte count overflow: ", n, " ", dtype, " elements");
+    return bytes;
 }
 
 // Launches the model's reduction kernel (ocl_v2/tp_allreduce.cl):
@@ -62,8 +62,8 @@ void append_reduce(ze_command_list_handle_t list, ze_kernel_handle_t kernel, voi
     constexpr std::size_t elems_per_item = 8;
     constexpr uint32_t group_size = 256;
     const uint64_t n = count;
-    const std::size_t items = (count + elems_per_item - 1) / elems_per_item;
-    const ze_group_count_t groups{static_cast<uint32_t>((items + group_size - 1) / group_size), 1, 1};
+    const std::size_t items = cldnn::ceil_div(count, elems_per_item);
+    const ze_group_count_t groups{static_cast<uint32_t>(cldnn::ceil_div(items, group_size)), 1, 1};
     OV_ZE_EXPECT(ze_api()->zeKernelSetGroupSize(kernel, group_size, 1, 1));
     OV_ZE_EXPECT(ze_api()->zeKernelSetArgumentValue(kernel, 0, sizeof(dst), &dst));
     OV_ZE_EXPECT(ze_api()->zeKernelSetArgumentValue(kernel, 1, sizeof(src0), &src0));
@@ -97,9 +97,9 @@ uint32_t halving_levels(uint32_t world_size) {
 std::size_t halving_region_bytes(std::size_t payload_bytes, uint32_t level) {
     std::size_t span = payload_bytes;
     for (uint32_t j = 0; j < level; ++j) {
-        span = (span + 1) / 2 + kHalvingSlackBytes;
+        span = cldnn::ceil_div(span, 2) + kHalvingSlackBytes;
     }
-    return align_up((span + 1) / 2 + kHalvingSlackBytes, 256);
+    return cldnn::align_to(cldnn::ceil_div(span, 2) + kHalvingSlackBytes, 256);
 }
 
 void barrier(ze_command_list_handle_t list) {
@@ -201,11 +201,21 @@ std::size_t TPAllReduceRecorder::chunk_stride(std::size_t payload_bytes, bool ha
     // may add; halving lays its regions out inside the same N slots.
     const std::size_t need = staging_bytes(payload_bytes, halving);
     const std::size_t N = m_world_size;
-    return align_up((need + N - 1) / N + kHalvingSlackBytes, 256);
+    return cldnn::align_to(cldnn::ceil_div(need, N) + kHalvingSlackBytes, 256);
 }
 
 std::size_t TPAllReduceRecorder::half_bytes(std::size_t payload_bytes, bool halving) const {
-    return m_world_size > 2 ? checked_multiply(chunk_stride(payload_bytes, halving), m_world_size, "ring staging") : pair_stride(payload_bytes);
+    if (m_world_size <= 2) {
+        return pair_stride(payload_bytes);
+    }
+    std::size_t bytes = 0;
+    OPENVINO_ASSERT(!ov::util::mul_overflow(chunk_stride(payload_bytes, halving), std::size_t{m_world_size}, bytes),
+                    "[GPU][TP][L0] ring staging byte count overflow: ",
+                    payload_bytes,
+                    " bytes on ",
+                    m_world_size,
+                    " ranks");
+    return bytes;
 }
 
 void TPAllReduceRecorder::ring_chunk(std::size_t n, uint32_t chunk, std::size_t& offset, std::size_t& count) const {
@@ -214,7 +224,7 @@ void TPAllReduceRecorder::ring_chunk(std::size_t n, uint32_t chunk, std::size_t&
     // elements at its head. Trailing chunks may come out empty.
     const std::size_t N = m_world_size;
     const std::size_t c = chunk;
-    const std::size_t units = (n + kRingAlignElems - 1) / kRingAlignElems;
+    const std::size_t units = cldnn::ceil_div(n, kRingAlignElems);
     const std::size_t base = units / N;
     const std::size_t rem = units % N;
     const std::size_t unit_off = c * base + std::min(c, rem);
@@ -283,7 +293,7 @@ TPAllReduceRecorder::ChunkPlan TPAllReduceRecorder::plan_chunks(std::size_t n, o
             if (need <= limit) {
                 break;
             }
-            c -= std::min(c, align_up((need - limit + elem - 1) / elem, kRingAlignElems));
+            c -= std::min(c, cldnn::align_to(cldnn::ceil_div(need - limit, elem), kRingAlignElems));
         }
         OPENVINO_ASSERT(c > 0,
                         "[GPU][TP][L0] the fixed staging of ",
@@ -297,8 +307,8 @@ TPAllReduceRecorder::ChunkPlan TPAllReduceRecorder::plan_chunks(std::size_t n, o
                         " ranks");
         max_elems = c;
     }
-    plan.count = (n + max_elems - 1) / max_elems;
-    plan.chunk_elems = std::min(max_elems, align_up((n + plan.count - 1) / plan.count, kRingAlignElems));
+    plan.count = cldnn::ceil_div(n, max_elems);
+    plan.chunk_elems = std::min(max_elems, cldnn::align_to(cldnn::ceil_div(n, plan.count), kRingAlignElems));
     return plan;
 }
 

@@ -12,6 +12,7 @@
 
 #    include "intel_gpu/runtime/itt.hpp"
 #    include "openvino/core/except.hpp"
+#    include "openvino/util/math_util.hpp"
 #    include "tp_common.hpp"
 
 namespace ov::intel_gpu::ocl {
@@ -28,8 +29,17 @@ void TPGatherRecorder::record(uint32_t parity) {
     auto& ready = *m_call.ready;
     const uint32_t rank = m_rec.rank();
     const uint32_t world_size = group.world_size();
-    const std::size_t slice_bytes = checked_multiply(sig.slice_elems, sig.dtype.size(), "gather slice");
-    const std::size_t full_bytes = checked_multiply(slice_bytes, world_size, "gather row");
+    std::size_t slice_bytes = 0;
+    std::size_t full_bytes = 0;
+    OPENVINO_ASSERT(
+        !ov::util::mul_overflow(sig.slice_elems, sig.dtype.size(), slice_bytes) && !ov::util::mul_overflow(slice_bytes, std::size_t{world_size}, full_bytes),
+        "[GPU][TP][L0] gather byte count overflow: ",
+        sig.slice_elems,
+        " ",
+        sig.dtype,
+        " elements on ",
+        world_size,
+        " ranks");
 
     m_rec.reset(parity, false);
     ze_command_list_handle_t list = m_rec.list(parity);
@@ -173,7 +183,8 @@ void TPGatherRecorder::run(const cldnn::ze::mp::Channel& channel,
             st.gather_spliced[rank].bump();
         }
         if (g_dev) {
-            splice.bytes = checked_multiply(checked_multiply(rows, slice_elems, "gather slice"), dtype.size(), "gather bytes");
+            // The bytes of this rank's input.
+            splice.bytes = rows * slice_elems * dtype.size();
         }
     } else {
         record_if_stale();

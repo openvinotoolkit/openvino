@@ -147,7 +147,7 @@ public:
     std::map<std::string, uint64_t> get_memory_statistics() const;
 
     /// The same, summed over every live engine on @p device, whichever context created it.
-    static std::map<std::string, uint64_t> get_device_memory_statistics(const device::ptr& device);
+    static std::map<std::string, uint64_t> get_device_memory_statistics(device::ptr device);
 
     /// Adds @p bytes count to currently used memory size of the specified allocation @p type
     void add_memory_used(uint64_t bytes, allocation_type type);

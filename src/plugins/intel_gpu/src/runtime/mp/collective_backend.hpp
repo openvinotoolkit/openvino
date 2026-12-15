@@ -33,7 +33,7 @@ struct RankSetup {
     std::shared_ptr<ov::mp::IExchange> exchange;
     uint32_t channels = 1;  // one per stream of the models bound to the context
     std::chrono::milliseconds timeout{0};
-    std::size_t communication_buffer_size = 0;
+    uint64_t communication_buffer_size = 0;
 };
 
 /// A way to run the collectives of a group.

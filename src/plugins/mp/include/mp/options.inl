@@ -19,7 +19,7 @@
 
 // Namespace, property name, default value, [validator], description
 OV_CONFIG_RELEASE_OPTION(ov::device, priorities, "", "Rank devices, one rank per entry in rank order; set through the device name, e.g. \"MP:GPU.0,GPU.1\"")
-OV_CONFIG_RELEASE_OPTION(ov::mp, parallelism, ov::mp::Parallelism::TENSOR, "Kind of parallelism; compile_model requires it. Values: TENSOR, PIPELINE, DATA; only TENSOR is supported")
+OV_CONFIG_RELEASE_OPTION(ov::mp, parallelism, ov::mp::Parallelism::TENSOR, "Kind of parallelism, compile_model requires it. Values: TENSOR, PIPELINE, DATA; only TENSOR is supported")
 OV_CONFIG_RELEASE_OPTION(ov::mp, communication_backend, std::string{ov::mp::auto_backend}, "Collective implementation of the rank devices' plugin, passed to it unchanged; AUTO lets it choose")
 OV_CONFIG_RELEASE_OPTION(ov::mp, communication_timeout_ms, int64_t{5000}, "Milliseconds a rank waits inside a collective before the whole group is aborted. 0 waits indefinitely", [](int64_t v) { return v >= 0; })
 OV_CONFIG_RELEASE_OPTION(ov::mp, communication_buffer_size, uint64_t{0}, "Bytes of collective staging per rank, allocated once with the rank contexts; larger messages are split into chunks. 0 lets the staging grow with the largest message")

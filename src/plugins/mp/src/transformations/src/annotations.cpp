@@ -9,6 +9,7 @@
 #include "openvino/core/attribute_visitor.hpp"
 #include "openvino/core/except.hpp"
 #include "openvino/core/model.hpp"
+#include "openvino/util/common_util.hpp"
 
 namespace ov::mp::tp {
 
@@ -149,11 +150,7 @@ std::string ShardAnnotation::to_string() const {
     }
     out << "]";
     if (!elements.empty()) {
-        out << " elements [";
-        for (size_t i = 0; i < elements.size(); ++i) {
-            out << (i ? ", " : "") << elements[i];
-        }
-        out << "]";
+        out << " elements [" << ov::util::join(elements) << "]";
         if (element_mode == Elements::SEGMENT_SIZES)
             out << " (segment sizes)";
         else if (element_mode == Elements::BOUNDS)

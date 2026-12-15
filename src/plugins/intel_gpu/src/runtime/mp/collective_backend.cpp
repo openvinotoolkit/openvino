@@ -6,6 +6,7 @@
 
 #include "intel_gpu/runtime/engine_configuration.hpp"
 #include "openvino/core/except.hpp"
+#include "openvino/util/common_util.hpp"
 
 #ifdef OV_GPU_WITH_ZE_RT
 #    include "ze/mp/l0_p2p_backend.hpp"
@@ -63,14 +64,6 @@ std::string support_of(const DeviceGroup& group, const Backend& backend) {
     return group.problem.empty() ? backend.support(group) : group.problem;
 }
 
-std::string join(const std::vector<std::string>& names) {
-    std::string out;
-    for (const auto& name : names) {
-        out += (out.empty() ? "" : ",") + name;
-    }
-    return out;
-}
-
 }  // namespace
 
 std::vector<std::string> supported_backends(const DeviceGroup& group) {
@@ -102,9 +95,9 @@ const Backend& resolve_backend(const DeviceGroup& group, const std::string& requ
         OPENVINO_THROW("[GPU][MP] ",
                        reason,
                        "; communication backends available for ",
-                       join(group.names),
+                       ov::util::join(group.names, ","),
                        ": ",
-                       supported.empty() ? std::string("none") : join(supported));
+                       supported.empty() ? std::string("none") : ov::util::join(supported, ","));
     }
     return *find_backend(requested == ov::mp::auto_backend ? supported_backends(group).front() : requested);
 }

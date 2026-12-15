@@ -123,7 +123,7 @@ TEST_P(GPUMPContextTest, RejectsASecondModelOnTheChannel) {
 TEST_P(GPUMPContextTest, ExplainsAStagingItCannotAllocate) {
     const auto group = make_group();
     auto params = rank_params(group, 0);
-    params[ov::mp::internal::communication_buffer_size.name()] = size_t{1} << 60;
+    params[ov::mp::internal::communication_buffer_size.name()] = uint64_t{1} << 60;
     OV_EXPECT_THROW(m_core.create_context(m_devices[0], params),
                     ov::Exception,
                     HasSubstr("rank 0 cannot allocate its collective staging of 1152921504606846976 bytes"));
@@ -133,10 +133,10 @@ TEST_P(GPUMPContextTest, ExplainsAStagingItCannotAllocate) {
 TEST_P(GPUMPContextTest, RejectsRanksThatDisagreeOnTheStagingSize) {
     const auto group = make_group();
     auto params = rank_params(group, 0);
-    params[ov::mp::internal::communication_buffer_size.name()] = size_t{8192};
+    params[ov::mp::internal::communication_buffer_size.name()] = uint64_t{8192};
     auto rank0 = m_core.create_context(m_devices[0], params);
     params = rank_params(group, 1);
-    params[ov::mp::internal::communication_buffer_size.name()] = size_t{16384};
+    params[ov::mp::internal::communication_buffer_size.name()] = uint64_t{16384};
     auto rank1 = m_core.create_context(m_devices[1], params);
     OV_EXPECT_THROW(m_core.compile_model(make_allreduce_model(0, ranks()), rank0),
                     ov::Exception,
@@ -153,7 +153,7 @@ TEST_P(GPUMPContextTest, DeviceMemoryStatisticsCountTheMPContexts) {
         m_core.get_default_context(device);
     const auto before = usm_device();
 
-    constexpr size_t staging = size_t{8} << 20;
+    constexpr uint64_t staging = uint64_t{8} << 20;
     {
         auto contexts = create_contexts([&](ov::AnyMap& params) {
             params[ov::mp::internal::communication_buffer_size.name()] = staging;

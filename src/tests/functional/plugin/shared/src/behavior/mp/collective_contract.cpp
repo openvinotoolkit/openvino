@@ -689,7 +689,7 @@ TEST_P(MPCollectiveContractTest, RankLocalTensorsAreReadAndWrittenInPlace) {
 // A fixed staging is allocated before the first inference and counted as used device memory while the
 // contexts live.
 TEST_P(MPCollectiveContractTest, DeviceMemoryCountsTheCollectiveMemoryBeforeTheFirstInference) {
-    constexpr size_t staging = size_t{8} << 20;
+    constexpr uint64_t staging = uint64_t{8} << 20;
     for (const auto& device : m_devices)
         m_core.get_default_context(device);
     const auto before = device_memory(m_core, m_devices[0]);
@@ -710,7 +710,7 @@ TEST_P(MPCollectiveContractTest, DeviceMemoryCountsTheCollectiveMemoryBeforeTheF
 // 8 KiB of staging is smaller than the 16 KiB message, which therefore goes in chunks.
 TEST_P(MPCollectiveContractTest, AMessageLargerThanTheStagingIsReducedExactly) {
     auto contexts = create_contexts([](ov::AnyMap& params) {
-        params[ov::mp::internal::communication_buffer_size.name()] = size_t{8192};
+        params[ov::mp::internal::communication_buffer_size.name()] = uint64_t{8192};
     });
     auto requests = compile_allreduce(contexts);
     expect_exact_sum(requests);

@@ -281,7 +281,7 @@ std::map<std::string, uint64_t> engine::get_memory_statistics() const {
     return statistics;
 }
 
-std::map<std::string, uint64_t> engine::get_device_memory_statistics(const device::ptr& device) {
+std::map<std::string, uint64_t> engine::get_device_memory_statistics(device::ptr device) {
     std::map<std::string, uint64_t> statistics;
     for (const auto type : {allocation_type::unknown,
                             allocation_type::cl_mem,

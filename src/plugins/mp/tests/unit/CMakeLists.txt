@@ -4,6 +4,11 @@
 
 set(TARGET_NAME ov_mp_unit_tests)
 
+# A static OpenVINO links the MP plugin, these helpers included, into every test.
+if(BUILD_SHARED_LIBS)
+    set(MP_PLUGIN_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/../../src/hsm_section_io.cpp)
+endif()
+
 ov_add_test_target(
     NAME ${TARGET_NAME}
     SOURCES
@@ -13,7 +18,7 @@ ov_add_test_target(
         ${CMAKE_CURRENT_SOURCE_DIR}/rank_passes_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/rank_weights_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/verifier_test.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/../../src/hsm_section_io.cpp
+        ${MP_PLUGIN_SOURCES}
     INCLUDES
         ${CMAKE_CURRENT_SOURCE_DIR}/../common
         ${CMAKE_CURRENT_SOURCE_DIR}/../../include

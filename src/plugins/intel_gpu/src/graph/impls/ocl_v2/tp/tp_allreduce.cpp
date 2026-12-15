@@ -8,8 +8,8 @@
 
 #    include <mutex>
 
-#    include "../primitive_ocl_base.hpp"
-#    include "../utils/kernel_generator.hpp"
+#    include "impls/ocl_v2/primitive_ocl_base.hpp"
+#    include "impls/ocl_v2/utils/kernel_generator.hpp"
 #    include "tp_allreduce_inst.h"
 #    include "tp_allreduce_recorder.hpp"
 #    include "tp_common.hpp"

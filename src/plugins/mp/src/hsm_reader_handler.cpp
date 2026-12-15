@@ -70,11 +70,11 @@ void HsmReaderHandler::check_structure() const {
 
 void check_hsm_runtime_requirements(const runtime::hsm::Reader& reader) {
     const auto& id = hsm::runtime_requirements;
-    const auto count = reader.count(id.device, id.tag.id());
+    const auto count = reader.count(id.device, id.tag);
     OPENVINO_ASSERT(count == 1,
                     "[MP] Cannot import compiled blob: expected one runtime requirements section, found ",
                     count);
-    const auto section = reader.section(id.device, id.tag.id());
+    const auto section = reader.section(id.device, id.tag);
     OPENVINO_ASSERT(section->tag().is_pointer(), "[MP] Cannot import compiled blob: unexpected inline section");
     const auto requirements = read_hsm_section_string(*section);
     OPENVINO_ASSERT(hsm::is_runtime_requirements_compatible(requirements),

@@ -62,12 +62,13 @@ std::shared_ptr<CacheController> CacheController::create(
     for (size_t r = 0; r < rank_compiled.size(); ++r) {
         const auto groups =
             rank_compiled[r]->get_property(ov::mp::internal::cache_groups.name()).as<std::vector<ov::CacheGroupInfo>>();
-        OPENVINO_ASSERT(groups.size() <= 1 && (groups.empty() || groups.front().kind == ov::CacheGroupInfo::GroupKind::KEY_VALUE),
-                        "[MP] Only a paged-attention KV cache can be split across the ranks; ",
-                        device_names.at(r),
-                        " reports ",
-                        groups.size(),
-                        " cache groups");
+        OPENVINO_ASSERT(
+            groups.size() <= 1 && (groups.empty() || groups.front().kind == ov::CacheGroupInfo::GroupKind::KEY_VALUE),
+            "[MP] Only a paged-attention KV cache can be split across the ranks; ",
+            device_names.at(r),
+            " reports ",
+            groups.size(),
+            " cache groups");
         OPENVINO_ASSERT(r == 0 || groups.empty() == rank_groups.empty(),
                         "[MP] Rank models disagree on whether they use a paged-attention cache");
         if (!groups.empty()) {

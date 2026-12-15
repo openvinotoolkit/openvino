@@ -48,6 +48,7 @@
 #include "openvino/runtime/plugin_config.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "openvino/runtime/shared_buffer.hpp"
+#include "openvino/util/container_util.hpp"
 #include "openvino/util/env_util.hpp"
 #include "openvino/util/file_util.hpp"
 #include "openvino/util/mmap_object.hpp"
@@ -461,7 +462,7 @@ cldnn::mp::DeviceGroup Plugin::describe_mp_device_group(const std::vector<std::s
             group.problem = "device " + name + " of the group does not exist";
             return group;
         }
-        if (std::find(ids.begin(), ids.end(), id) != ids.end()) {
+        if (ov::util::contains(ids, id)) {
             group.problem = "device " + name + " appears in the group more than once";
             return group;
         }

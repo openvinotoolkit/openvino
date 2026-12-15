@@ -74,21 +74,24 @@ inline std::istream& operator>>(std::istream& is, Parallelism& parallelism) {
 /** @endcond */
 
 /**
- * @brief The kind of parallelism. compile_model requires it; only Parallelism::TENSOR is supported today.
+ * @brief The kind of parallelism. It has no default: compile_model() throws unless it is set, and the plugin's
+ * get_property() returns an empty value until then. Only Parallelism::TENSOR is supported today.
  * @ingroup ov_runtime_mp_prop_cpp_api
  */
 static constexpr Property<Parallelism> parallelism{"MP_PARALLELISM"};
 
 /**
- * @brief Transport of the collectives between the devices. The device plugin defines the names and rejects the
- * ones it does not have; "AUTO" (the default) lets it choose.
+ * @brief Transport of the collectives between the devices. "AUTO" (the default) lets the device plugin choose; any
+ * other name must be one the device plugin offers for the devices.
+ * The names of each device plugin are listed in section "Communication Backends" of the MP plugin user
+ * guide, src/plugins/mp/docs/USER_GUIDE.md.
  * @ingroup ov_runtime_mp_prop_cpp_api
  */
 static constexpr Property<std::string> communication_backend{"MP_COMMUNICATION_BACKEND"};
 
 /**
- * @brief Milliseconds a device waits inside a collective before the whole group is aborted; 0 waits
- * indefinitely. An aborted group fails this and every later call on the compiled model.
+ * @brief Milliseconds a device waits inside a collective before the whole group is aborted; 5000 by default. 0 waits
+ * indefinitely; a negative value is rejected. An aborted group fails this and every later call on the compiled model.
  * @ingroup ov_runtime_mp_prop_cpp_api
  */
 static constexpr Property<int64_t> communication_timeout_ms{"MP_COMMUNICATION_TIMEOUT_MS"};

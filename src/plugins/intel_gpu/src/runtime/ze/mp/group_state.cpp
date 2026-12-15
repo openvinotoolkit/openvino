@@ -17,6 +17,7 @@
 #include <utility>
 
 #include "openvino/core/except.hpp"
+#include "openvino/util/math_util.hpp"
 #include "mp_l0_shared_context.hpp"
 
 // Verbosity travels with the options, so the collectives log the same way whoever created the context.
@@ -47,12 +48,6 @@ uint64_t alloc_id_of(ze_context_handle_t context, void* ptr) {
 }
 
 namespace {
-
-std::size_t checked_multiply(std::size_t lhs, std::size_t rhs, const char* what) {
-    OPENVINO_ASSERT(rhs == 0 || lhs <= std::numeric_limits<std::size_t>::max() / rhs,
-                    "[GPU][MP][L0] ", what, " byte count overflow: ", lhs, " * ", rhs);
-    return lhs * rhs;
-}
 
 void select_compute_ordinal(ze_device_handle_t dev, uint32_t& ordinal) {
     uint32_t qg_count = 0;
@@ -459,7 +454,9 @@ void GroupState::ensure_staging(Staging& s,
                                 std::size_t payload_bytes,
                                 std::size_t half_bytes,
                                 uint64_t collective_id) {
-    const std::size_t need = checked_multiply(half_bytes, 2, "staging");
+    std::size_t need = 0;
+    OPENVINO_ASSERT(!ov::util::mul_overflow(half_bytes, std::size_t{2}, need),
+                    "[GPU][MP][L0] staging byte count overflow: twice ", half_bytes);
     if (m_fixed_staging_bytes != 0) {
         OPENVINO_ASSERT(s.fixed != nullptr, "[GPU][MP][L0] rank ", rank, " has not been given its fixed staging");
         OPENVINO_ASSERT(need <= s.bytes,
@@ -672,7 +669,9 @@ void GroupState::begin_allreduce(uint32_t rank,
     auto& seq = m_allreduce_seq[rank];
     call.parity = static_cast<uint32_t>(seq & 1u);
     seq += chunks;
-    const std::size_t payload_bytes = checked_multiply(n, dtype.size(), "collective payload");
+    std::size_t payload_bytes = 0;
+    OPENVINO_ASSERT(!ov::util::mul_overflow(n, dtype.size(), payload_bytes),
+                    "[GPU][MP][L0] collective payload byte count overflow: ", n, " ", dtype, " elements");
     auto& staging = m_staging[rank];
     try {
         ensure_staging(staging, rank, payload_bytes, half_bytes, collective_id);

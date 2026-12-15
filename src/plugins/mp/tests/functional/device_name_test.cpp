@@ -105,6 +105,14 @@ TEST(MPDeviceNameTest, RequiresTheParallelism) {
                     HasSubstr("[MP] compile_model needs the kind of parallelism: set MP_PARALLELISM"));
 }
 
+// Nor does the plugin report one until the caller chooses it.
+TEST(MPDeviceNameTest, ReportsNoParallelismUntilSet) {
+    ov::Core core;
+    EXPECT_TRUE(core.get_property("MP", ov::mp::parallelism.name()).empty());
+    core.set_property("MP", ov::mp::parallelism(ov::mp::Parallelism::TENSOR));
+    EXPECT_EQ(core.get_property("MP", ov::mp::parallelism), ov::mp::Parallelism::TENSOR);
+}
+
 TEST(MPDeviceNameTest, RejectsAParallelismItDoesNotRun) {
     ov::Core core;
     const auto model = make_transformer_block(BlockConfig{});

@@ -11,9 +11,9 @@
 #include <vector>
 
 #include "openvino/runtime/iasync_infer_request.hpp"
+#include "openvino/runtime/iattention_cache.hpp"
 #include "openvino/runtime/icompiled_model.hpp"
 #include "openvino/runtime/icore.hpp"
-#include "openvino/runtime/iattention_cache.hpp"
 #include "openvino/runtime/iremote_context.hpp"
 #include "openvino/runtime/so_ptr.hpp"
 

@@ -14,7 +14,7 @@ using ov::mp::Payload;
 
 namespace {
 Payload payload_of(uint32_t rank, uint32_t round) {
-    return Payload{static_cast<uint8_t>(rank), static_cast<uint8_t>(round)};
+    return Payload{static_cast<std::byte>(rank), static_cast<std::byte>(round)};
 }
 }  // namespace
 
@@ -101,7 +101,7 @@ TEST(MPCollectiveContractTest, RejectsInvalidGroups) {
 TEST(MPCollectiveContractTest, PayloadHeaderLayout) {
     ov::mp::PayloadHeader header;
     EXPECT_EQ(header.magic, 0x504D564Fu);
-    EXPECT_EQ(header.backend[0], '\0');
+    EXPECT_EQ(header.backend, (std::array<char, 32>{}));
     EXPECT_EQ(header.version, 0u);
 }
 

@@ -6,7 +6,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -16,12 +15,6 @@
 #include "ze/ze_stream.hpp"
 
 namespace ov::intel_gpu::ocl {
-
-/// `lhs * rhs` bytes; throws naming `what` when the product overflows.
-inline std::size_t checked_multiply(std::size_t lhs, std::size_t rhs, const char* what) {
-    OPENVINO_ASSERT(rhs == 0 || lhs <= std::numeric_limits<std::size_t>::max() / rhs, "[GPU][TP][L0] ", what, " byte count overflow: ", lhs, " * ", rhs);
-    return lhs * rhs;
-}
 
 /// Duration between two kernel timestamps of one device, in nanoseconds.
 inline uint64_t ticks_to_ns(uint64_t start, uint64_t end, uint64_t mask, uint64_t ns_per_tick) {

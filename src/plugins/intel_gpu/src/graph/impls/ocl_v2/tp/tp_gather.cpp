@@ -6,7 +6,7 @@
 
 #    include "tp_gather.hpp"
 
-#    include "../primitive_ocl_base.hpp"
+#    include "impls/ocl_v2/primitive_ocl_base.hpp"
 #    include "tp_common.hpp"
 #    include "tp_gather_inst.h"
 #    include "tp_gather_recorder.hpp"

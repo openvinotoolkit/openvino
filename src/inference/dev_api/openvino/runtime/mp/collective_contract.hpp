@@ -14,8 +14,10 @@
  */
 #pragma once
 
+#include <array>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -33,7 +35,7 @@ namespace mp {
 
 /// What one rank publishes at setup: a PayloadHeader followed by a backend-specific body. Owned bytes, because the
 /// exchange copies them to every rank and may carry them between processes; they hold no pointers or handles.
-using Payload = std::vector<uint8_t>;
+using Payload = std::vector<std::byte>;
 
 /// The only backend name the contract defines; the device plugin resolves it to one of its own names.
 inline constexpr const char* auto_backend = "AUTO";
@@ -178,9 +180,9 @@ inline std::ostream& operator<<(std::ostream& os, const CollectiveGroup& group) 
  * of all ranks -- same magic, same resolved backend, a known and equal version -- before parsing the body.
  */
 struct PayloadHeader {
-    uint32_t magic = 0x504D564F;  // "OVMP"
-    char backend[32] = {};        // resolved backend name, NUL-padded (at most 31 characters)
-    uint32_t version = 0;         // version of the backend-specific body
+    uint32_t magic = 0x504D564F;     // "OVMP"
+    std::array<char, 32> backend{};  // resolved backend name, NUL-padded (at most 31 characters)
+    uint32_t version = 0;            // version of the backend-specific body
 };
 static_assert(sizeof(PayloadHeader) == 40, "PayloadHeader is exchanged as raw bytes and must keep its layout");
 
@@ -198,7 +200,7 @@ static constexpr ov::Property<std::map<uint32_t, CollectiveGroup>> groups{"MP_GR
 static constexpr ov::Property<uint32_t> channels{"MP_CHANNELS"};
 
 /// Optional fixed size of the per-channel collective buffers; larger messages are chunked.
-static constexpr ov::Property<size_t> communication_buffer_size{"MP_COMMUNICATION_BUFFER_SIZE"};
+static constexpr ov::Property<uint64_t> communication_buffer_size{"MP_COMMUNICATION_BUFFER_SIZE"};
 
 /// Timeout of the setup rendezvous, the per-call rendezvous, and of collectives that do not complete.
 static constexpr ov::Property<int64_t> communication_timeout_ms{"MP_COMMUNICATION_TIMEOUT_MS"};

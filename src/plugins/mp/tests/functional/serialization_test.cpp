@@ -297,7 +297,7 @@ TEST_F(MPSerializationTest, CacheEntryIsAnHsmContainer) {
         std::ifstream file(entry.path(), std::ios::binary);
         auto reader = hsm::Reader::open(file);
         ASSERT_TRUE(reader) << entry.path();
-        EXPECT_EQ(reader->count(hsm::mp_device_id, hsm::model), 1u) << entry.path();
+        EXPECT_EQ(reader->count(hsm::mp_device_id, hsm::model_tag), 1u) << entry.path();
     }
 
     const auto reference = infer_to_host(first, input);
@@ -389,12 +389,12 @@ TEST_F(MPSerializationTest, ExportWritesAnHsmContainer) {
 
     auto reader = hsm::Reader::open(blob);
     ASSERT_TRUE(reader);
-    const auto requirements = reader->section(hsm::runtime_requirements);
+    const auto requirements = reader->section(hsm::runtime_requirements_tag);
     ASSERT_TRUE(requirements);
     const auto bytes = requirements->to_bytes().value();
     EXPECT_EQ(std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size()),
               compiled.get_property(ov::runtime_requirements));
-    EXPECT_EQ(reader->count(hsm::mp_device_id, hsm::model), 1u);
+    EXPECT_EQ(reader->count(hsm::mp_device_id, hsm::model_tag), 1u);
 
     std::vector<uint32_t> ranks;
     for (const auto& entry : reader->entries()) {

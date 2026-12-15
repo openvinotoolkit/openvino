@@ -26,6 +26,7 @@
 #include "openvino/op/util/binary_elementwise_logical.hpp"
 #include "openvino/op/util/logical_reduction_keep_dims.hpp"
 #include "openvino/op/util/unary_elementwise_arithmetic.hpp"
+#include "openvino/util/container_util.hpp"
 
 namespace ov::mp::tp {
 
@@ -771,7 +772,7 @@ private:
             fail(node, "no sharding rule for slicing a Partial sum");
         std::vector<int64_t> sliced;
         for (const auto& [axis, l] : in[0].axes) {
-            if (std::find(axes.begin(), axes.end(), axis) != axes.end())
+            if (ov::util::contains(axes, axis))
                 sliced.push_back(axis);
         }
         for (size_t i = 1; i < in.size(); ++i) {
@@ -1025,11 +1026,12 @@ private:
             keep_dims = r->get_keep_dims();
         std::map<int64_t, Layout> axes;
         for (const auto& [axis, l] : in[0].axes) {
-            if (std::find(reduced->begin(), reduced->end(), axis) != reduced->end())
+            if (ov::util::contains(*reduced, axis))
                 fail(node, "a reduction over the split axis " + std::to_string(axis));
-            const auto removed = keep_dims ? 0 : std::count_if(reduced->begin(), reduced->end(), [&](int64_t a) {
-                return a < axis;
-            });
+            const auto removed =
+                keep_dims ? 0 : std::count_if(reduced->begin(), reduced->end(), [axis = axis](int64_t a) {
+                    return a < axis;
+                });
             axes[axis - removed] = l;
         }
         return State::split(axes, in[0].origin);

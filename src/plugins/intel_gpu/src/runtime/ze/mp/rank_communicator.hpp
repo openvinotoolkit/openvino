@@ -79,7 +79,7 @@ public:
                      MPL0SharedContextPtr shared,
                      std::chrono::milliseconds timeout,
                      const CollectiveOptions& options,
-                     std::size_t communication_buffer_size = 0);
+                     uint64_t communication_buffer_size = 0);
 
     RankCommunicator(const RankCommunicator&) = delete;
     RankCommunicator& operator=(const RankCommunicator&) = delete;

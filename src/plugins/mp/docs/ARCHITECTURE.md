@@ -609,7 +609,10 @@ any other parameter is an error.
 ### Communication backends
 
 A backend is a name the GPU plugin owns; today there is one, `L0_P2P` (peer
-copies between the devices of one Level Zero context). It serves a device
+copies between the devices of one Level Zero context). The names each device
+plugin offers, with what they need, are listed for users in section
+"Communication Backends" of the [User Guide](USER_GUIDE.md#communication-backends).
+`L0_P2P` serves a device
 group if every device appears once, all share a Level Zero driver, and
 `zeDeviceCanAccessPeer` holds for every ordered pair. Two queries answer for a
 device group (argument `MP_DEVICE_GROUP`) without throwing:

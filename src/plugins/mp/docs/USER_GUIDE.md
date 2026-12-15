@@ -153,8 +153,8 @@ Python in `openvino.properties.mp`.
 
 | Property                       | Type          | Default | Description |
 |--------------------------------|---------------|---------|-------------|
-| `MP_PARALLELISM` (`ov::mp::parallelism`) | `ov::mp::Parallelism` | none, required | The kind of parallelism: `TENSOR`; `PIPELINE` and `DATA` are named but not supported yet. `compile_model` without it is rejected. Part of the cache key. |
-| `MP_COMMUNICATION_BACKEND` (`ov::mp::communication_backend`) | `string` | `AUTO` | Communication backend of the rank devices' plugin, passed to it unchanged. GPU: `L0_P2P`; a name the devices do not have is rejected with the ones they have. |
+| `MP_PARALLELISM` (`ov::mp::parallelism`) | `ov::mp::Parallelism` | none, required | The kind of parallelism: `TENSOR`; `PIPELINE` and `DATA` are named but not supported yet. `compile_model` without it is rejected, and the plugin's `get_property` reports no value until it is set. Part of the cache key. |
+| `MP_COMMUNICATION_BACKEND` (`ov::mp::communication_backend`) | `string` | `AUTO` | Communication backend of the rank devices' plugin, passed to it unchanged. The names each device plugin offers are listed in [Communication Backends](#communication-backends); a name the devices do not have is rejected with the ones they have. |
 | `MP_COMMUNICATION_TIMEOUT_MS` (`ov::mp::communication_timeout_ms`) | `int64_t` | `5000` | Longest a rank waits inside a collective before the group is aborted. `0` waits forever; a negative value is rejected. |
 | `MP_COMMUNICATION_BUFFER_SIZE` (`ov::mp::communication_buffer_size`) | `uint64_t` | `0` | Bytes of collective staging per rank, allocated once when the model is compiled. Larger messages are split into chunks. `0` lets the staging grow with the largest message. More than a device allocates at once is refused by name; the GPU rounds it down to a multiple of 512 bytes and refuses less than 512. |
 
@@ -197,6 +197,19 @@ The compiled model's context (`compiled.get_context()`) gives out host tensors
 rejected, because an MP model has no single device. The compiled model reports
 the rank devices as `ov::execution_devices` and the rank count as `MP_WORLD_SIZE`;
 any other property it answers is rank 0's.
+
+### Communication Backends
+
+`MP_COMMUNICATION_BACKEND` names how the rank devices run the collectives. The
+device plugin owns the names; `AUTO`, the default, lets it choose a backend that
+serves the devices. A name the devices do not have is rejected, and every refusal
+names the backends that do serve them, e.g.
+`; communication backends available for GPU.0,GPU.1: L0_P2P`. A backend a device
+plugin adds is listed here.
+
+| Device plugin | Backend | Requirements |
+|---|---|---|
+| GPU | `L0_P2P` | intel_gpu built on the Level Zero runtime (`GPU_RT_TYPE=ZE`); devices of one driver with peer access between every pair, each listed once |
 
 ## Profiling
 

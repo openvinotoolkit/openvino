@@ -5,6 +5,7 @@
 #include "intel_gpu/graph/serialization/helpers.hpp"
 #include "intel_gpu/runtime/layout.hpp"
 #include "openvino/core/any.hpp"
+#include "openvino/core/memory_util.hpp"
 #include "openvino/runtime/plugin_config.hpp"
 #include "openvino/runtime/threading/executor_manager.hpp"
 #include "openvino/runtime/exec_model_info.hpp"
@@ -377,7 +378,7 @@ std::vector<ov::CacheGroupInfo> Graph::get_cache_groups(const std::vector<ov::Ou
         for (size_t d = 1; d < shape.size(); ++d) {
             block_elements *= static_cast<size_t>(shape[d].get_length());
         }
-        group.block_size_in_bytes += (block_elements * input.get_element_type().bitwidth() + 7) / 8;
+        group.block_size_in_bytes += ov::util::get_memory_size(input.get_element_type(), block_elements);
 
         // SDPAToPagedAttention names a cache input <key|value>_cache.<layer>.
         const auto name = input.get_any_name();

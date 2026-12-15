@@ -9,6 +9,7 @@
 
 #include "mp_transformations/annotations.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/util/math_util.hpp"
 
 namespace ov::mp::tp {
 namespace {
@@ -63,7 +64,7 @@ size_t min_world_size(const RankWeights& weights, size_t free_bytes) {
     if (weights.replicated >= free_bytes)
         return 0;
     const size_t room = free_bytes - weights.replicated;
-    return std::max<size_t>(1, (weights.split + room - 1) / room);
+    return std::max<size_t>(1, ov::util::ceil_div<size_t>(weights.split, room));
 }
 
 }  // namespace ov::mp::tp

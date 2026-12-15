@@ -51,7 +51,8 @@ uint64_t next_communicator_id() {
 
 ov::mp::Payload make_payload(const std::string& backend, const PayloadBody& body) {
     ov::mp::PayloadHeader header;
-    std::strncpy(header.backend, backend.c_str(), sizeof(header.backend) - 1);
+    // The header comes zeroed: the name keeps a terminating zero.
+    std::copy_n(backend.begin(), std::min(backend.size(), header.backend.size() - 1), header.backend.begin());
     header.version = payload_version;
 
     ov::mp::Payload payload(sizeof(header) + sizeof(body));
@@ -69,7 +70,7 @@ PayloadBody parse_payload(const ov::mp::Payload& payload, uint32_t from_rank, co
     std::memcpy(&header, payload.data(), sizeof(header));
     const ov::mp::PayloadHeader expected;
     OPENVINO_ASSERT(header.magic == expected.magic, "[GPU][MP] rank ", from_rank, " published a foreign payload");
-    const std::string backend(header.backend, strnlen(header.backend, sizeof(header.backend)));
+    const std::string backend(header.backend.begin(), std::find(header.backend.begin(), header.backend.end(), '\0'));
     OPENVINO_ASSERT(backend == own_backend,
                     "[GPU][MP] rank ", from_rank, " resolved communication backend \"", backend, "\", this rank \"",
                     own_backend, "\"");
@@ -95,7 +96,7 @@ RankCommunicator::RankCommunicator(std::shared_ptr<ov::mp::IExchange> exchange,
                                    MPL0SharedContextPtr shared,
                                    std::chrono::milliseconds timeout,
                                    const CollectiveOptions& options,
-                                   std::size_t communication_buffer_size)
+                                   uint64_t communication_buffer_size)
     : m_exchange(std::move(exchange)),
       m_backend(backend),
       m_shared(std::move(shared)),

@@ -306,7 +306,7 @@ std::vector<ov::SoPtr<ov::IRemoteContext>> Plugin::create_rank_contexts(const st
         params[ov::mp::internal::communication_timeout_ms.name()] = timeout_ms;
         if (const auto communication_buffer_size = config.get_communication_buffer_size();
             communication_buffer_size != 0) {
-            params[ov::mp::internal::communication_buffer_size.name()] = static_cast<size_t>(communication_buffer_size);
+            params[ov::mp::internal::communication_buffer_size.name()] = communication_buffer_size;
         }
         contexts[rank] = get_core()->create_context(device_names[rank], params);
     }
@@ -639,6 +639,9 @@ ov::Any Plugin::get_property(const std::string& name, const ov::AnyMap& argument
         ov::AnyMap forwarded;
         build_call_config(arguments, cfg, forwarded);
         return cfg.get_disable_lm_head_sharding();
+    } else if (name == ov::mp::parallelism.name() && m_config.user_properties().count(name) == 0) {
+        // No default: compile_model() refuses a call that does not choose it.
+        return {};
     } else if (m_config.owns(name)) {
         // Unset options answer with their default rather than refusing: the
         // cache hash queries every caching property before any topology has
@@ -738,9 +741,8 @@ std::shared_ptr<ov::ICompiledModel> Plugin::import_container(const ov::runtime::
         OPENVINO_ASSERT(section.size() != 0, "[MP] compiled blob has an empty payload for rank ", rank);
         if (container && device_imports_tensor(get_core(), metadata.device_names[rank])) {
             // A view of the mapped container: the rank blob is not copied before its device reads it.
-            rank_compiled[rank] = get_core()->import_model(hsm::section_tensor(section, container),
-                                                           rank_contexts[rank],
-                                                           config);
+            rank_compiled[rank] =
+                get_core()->import_model(hsm::section_tensor(section, container), rank_contexts[rank], config);
         } else {
             hsm::SectionStreamBuf buffer{section};
             std::istream payload{&buffer};
