@@ -21,6 +21,7 @@
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/result.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
+#include "openvino/op/shape_of.hpp"
 #include "openvino/pass/manager.hpp"
 #include "openvino/runtime/tensor.hpp"
 #include "transformations/op_conversions/scaled_dot_product_attention_decomposition.hpp"
@@ -156,6 +157,8 @@ std::vector<MlaCase> mla_cases() {
             MlaCase{"first_prompt_right_padded_single_past", 1, 5, 8, {1}, 5},
             MlaCase{"first_prompt_right_padded", 2, 5, 0, {4, 2}, 5},
             MlaCase{"first_prompt_preallocated", 2, 4, 16, {3, 1}, 4},
+            MlaCase{"first_prompt_preallocated_long_index", 1, 1, 8, {5}, 1},
+            MlaCase{"decode_preallocated_long_index", 2, 1, 8, {4, 6}, 3},
             MlaCase{"decode_preallocated", 1, 1, 16, {9}, 10},
             MlaCase{"decode_preallocated_const_total", 1, 1, 16, {9}, 10, 3, 12, 8, 3, true},
             MlaCase{"decode_ragged_batch", 3, 1, 16, {9, 3, 15}, 16},
@@ -240,7 +243,8 @@ void check_against_reference(const MlaCase& c, const std::shared_ptr<Model>& mod
             const size_t idx = b * c.seq * N * c.v_head_size + i;
             ASSERT_NEAR(out[idx], ref_out[idx], 1e-5f) << "output batch " << b << " element " << i;
         }
-        for (size_t i = 0; i < total_rows * D; ++i) {
+        const auto written_rows = c.seq == static_cast<size_t>(c.total) ? std::min(total_rows, c.seq) : total_rows;
+        for (size_t i = 0; i < written_rows * D; ++i) {
             const size_t idx = b * present_len * D + i;
             ASSERT_EQ(present[idx], ref_present[idx]) << "present batch " << b << " element " << i;
         }
@@ -259,6 +263,100 @@ TEST_P(MlaDecompositionValues, MatchesOrtReference) {
 }
 
 INSTANTIATE_TEST_SUITE_P(MultiHeadLatentAttention, MlaDecompositionValues, ::testing::ValuesIn(mla_cases()), case_name);
+
+class MlaDecompositionStructureTestsF : public TransformationTestsF {
+protected:
+    void TearDown() override {
+        TransformationTestsF::TearDown();
+        if (!HasFailure() && check_model) {
+            check_model(model);
+        }
+    }
+    std::function<void(const std::shared_ptr<Model>&)> check_model;
+};
+
+TEST_F(MlaDecompositionStructureTestsF, BatchedAttentionReadsTheValidPrefixNotTheAllocation) {
+    MlaCase c{"short_decode", 2, 1, 64, {1, 4}, 64};
+    c.constant_total = true;
+    const auto build_with_const_lengths = [&]() {
+        auto built = build_mla(c, element::f32);
+        auto lengths = op::v0::Constant::create(element::i32, Shape{c.batch}, c.seqlens_k);
+        built.mla->input(3).replace_source_output(lengths);
+        return built;
+    };
+    {
+        auto built = build_with_const_lengths();
+        model = std::make_shared<Model>(built.mla->outputs(), built.params);
+    }
+    {
+        struct ReferencePass : pass::MultiHeadLatentAttentionDecomposition {
+            using pass::MultiHeadLatentAttentionDecomposition::decompose;
+        };
+        auto built = build_with_const_lengths();
+        auto outputs = ReferencePass().decompose(built.mla);
+        outputs[0].get_node_shared_ptr()->set_friendly_name("mla");
+        outputs[1].get_node_shared_ptr()->set_friendly_name("mla.1");
+        model_ref = std::make_shared<Model>(outputs, built.params);
+    }
+    manager.register_pass<pass::MultiHeadLatentAttentionDecomposition>();
+    check_model = [](const std::shared_ptr<Model>& transformed) {
+        for (const auto& node : transformed->get_ordered_ops()) {
+            if (auto sdpa = as_type_ptr<op::v13::ScaledDotProductAttention>(node)) {
+                EXPECT_EQ(sdpa->get_input_partial_shape(1)[2], Dimension(5));
+                EXPECT_EQ(sdpa->get_input_partial_shape(2)[2], Dimension(5));
+                return;
+            }
+        }
+        FAIL() << "Expected an SDPA over the five valid rows";
+    };
+}
+
+TEST_F(MlaDecompositionStructureTestsF, StaticWholeRowReachesSdpaWithoutSliceOrShapeQueries) {
+    struct InspectInputs : pass::MultiHeadLatentAttentionDecomposition {
+        bool called = false;
+        Output<Node> make_sdpa(const Output<Node>& q,
+                               const Output<Node>& k,
+                               const Output<Node>& v,
+                               const Output<Node>& mask,
+                               float scale) override {
+            called = true;
+            EXPECT_EQ(k, v);
+            return MultiHeadLatentAttentionDecomposition::make_sdpa(q, k, v, mask, scale);
+        }
+    };
+    const MlaCase c{"whole_row", 2, 3, 0, {2, 2}, 3, 2, 8, 8, 0};
+    const auto build_static = [&]() {
+        auto built = build_mla(c, element::f32);
+        built.params[0]->set_partial_shape(Shape{c.batch, c.seq, c.num_heads * c.head_size});
+        built.params[1]->set_partial_shape(Shape{c.batch, c.seq, c.head_size});
+        return built;
+    };
+    {
+        auto built = build_static();
+        model = std::make_shared<Model>(built.mla->outputs(), built.params);
+        model->validate_nodes_and_infer_types();
+    }
+    {
+        struct ReferencePass : pass::MultiHeadLatentAttentionDecomposition {
+            using pass::MultiHeadLatentAttentionDecomposition::decompose;
+        };
+        auto built = build_static();
+        built.params[0]->validate_and_infer_types();
+        built.params[1]->validate_and_infer_types();
+        built.mla->validate_and_infer_types();
+        auto outputs = ReferencePass().decompose(built.mla);
+        outputs[0].get_node_shared_ptr()->set_friendly_name("mla");
+        outputs[1].get_node_shared_ptr()->set_friendly_name("mla.1");
+        model_ref = std::make_shared<Model>(outputs, built.params);
+    }
+    auto probe = manager.register_pass<InspectInputs>();
+    check_model = [probe](const std::shared_ptr<Model>& transformed) {
+        EXPECT_TRUE(probe->called);
+        for (const auto& op : transformed->get_ordered_ops()) {
+            EXPECT_FALSE(is_type<op::v3::ShapeOf>(op)) << op->get_friendly_name();
+        }
+    };
+}
 
 // A masked key must be excluded outright: with a finite f16 fill, a large logit on a future key outweighs a masked
 // key's -65504 and the query would attend to the future.

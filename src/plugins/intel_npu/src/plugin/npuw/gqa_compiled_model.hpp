@@ -50,6 +50,14 @@ private:
     // Static-capacity fallback buffers, allocated only when inference needs padding.
     // Released when a full-capacity caller tensor replaces the fallback.
     mutable std::unordered_map<std::string, ov::SoPtr<ov::ITensor>> m_dynamic_kv_cache_private_buffers;
+    // Highest copied row count along `axis` in each private buffer (used to zero shrunk MLA tails).
+    mutable std::unordered_map<std::string, size_t> m_dynamic_kv_cache_private_valid_lens;
+    struct ResolvedMLALayer {
+        std::optional<ov::Output<const ov::Node>> seqlens_port;
+        std::optional<ov::Output<const ov::Node>> total_port;
+        std::optional<ov::Output<const ov::Node>> static_past_port;
+    };
+    mutable std::vector<ResolvedMLALayer> m_resolved_mla_layers;
     // Outer-facing tensors for dynamic present_key/present_value outputs; allocated
     // lazily and refreshed from the inner static buffer after every infer().
     mutable std::unordered_map<std::string, ov::SoPtr<ov::ITensor>> m_dynamic_kv_cache_output_tensors;
@@ -67,12 +75,15 @@ private:
     mutable std::unordered_set<std::string> m_dynamic_kv_cache_output_caller_sized;
 
     ov::SoPtr<ov::ITensor> get_present_tensor_locked(const std::string& name) const;
-    // Reads the live TOTAL_SEQUENCE_LENGTH Parameter value; see gqa_compiled_model.cpp.
-    std::optional<size_t> read_total_sequence_length_locked() const;
+    // Reads a live scalar/1-element TOTAL_SEQUENCE_LENGTH Parameter value; see gqa_compiled_model.cpp.
+    std::optional<size_t> read_total_sequence_length_locked(const std::optional<std::string>& param_name) const;
     void refresh_present_tensors_locked() const;
     // Copies each dynamic-axis input into the inner request's static buffer right before
     // infer(). No-op for ports already aliased.
     void sync_dynamic_kv_cache_tensors_locked() const;
+    // Validates runtime MLA sequence lengths and past-cache bounds strictly before inner
+    // device execution so capacity overflows and missing-past rows never run silently.
+    void validate_mla_inputs_locked() const;
     // Diagnostic-only: traces sequence-length-style inputs before infer().
     void trace_sequence_length_inputs_locked() const;
     // Diagnostic-only: traces attention bias/mask stats before infer().
@@ -93,9 +104,31 @@ public:
         V2,
     };
 
+    struct MLALayerSpec {
+        std::string op_name;
+        std::string seqlens_k_param_name;
+        std::optional<std::vector<int64_t>> const_seqlens_k;
+        std::string total_seq_len_param_name;
+        std::optional<int64_t> const_total_seq_len;
+        std::optional<std::string> past_kv_param_name;
+        std::vector<std::string> present_kv_result_names;
+        bool has_past = false;
+        bool past_is_dynamic = false;
+        size_t outer_past_len = 0;
+        size_t batch_size = 0;
+        size_t seq_len = 0;
+        size_t capacity = 0;
+
+        void serialize(ov::npuw::orc::Stream& stream) {
+            stream & op_name & seqlens_k_param_name & const_seqlens_k & total_seq_len_param_name & const_total_seq_len &
+                past_kv_param_name & present_kv_result_names & has_past & past_is_dynamic & outer_past_len &
+                batch_size & seq_len & capacity;
+        }
+    };
+
     static constexpr ov::npuw::orc::TypeId kOrcType =
         static_cast<ov::npuw::orc::TypeId>(ov::npuw::orc::schema_npuw::GQAModel::ID);
-    static constexpr ov::npuw::orc::Version kOrcVersion = 0u;
+    static constexpr ov::npuw::orc::Version kOrcVersion = 1u;
 
     static std::shared_ptr<ov::npuw::ICompiledModel> make_compiled_model(
         const std::shared_ptr<ov::Model>& model,
@@ -117,10 +150,16 @@ public:
     static std::unordered_map<std::string, size_t> find_dynamic_kv_cache_output_axes(
         const std::vector<ov::Output<const ov::Node>>& outer_outputs);
 
-    // Maps each present_key/present_value Result's name to its past_key/past_value
-    // Parameter's name, derived from each GQA op's own graph connections (not string
-    // rewriting, which breaks for dot-style naming). Exposed for testing.
+    // Maps each present_key/present_value/present_kv Result's name to its past
+    // Parameter's name, derived from each GQA/MLA op's own graph connections (not string
+    // rewriting, which breaks for dot-style or arbitrary user naming). Exposed for testing.
     static std::unordered_map<std::string, std::string> find_present_to_past_param_names(
+        const std::shared_ptr<const ov::Model>& model);
+
+    // Maps each present Result's name to its owning GQA/MLA op's TOTAL_SEQUENCE_LENGTH
+    // Parameter name so hybrid or multi-layer models with independent lengths never share
+    // one global total. Exposed for testing.
+    static std::unordered_map<std::string, std::string> find_present_to_total_seq_len_param_names(
         const std::shared_ptr<const ov::Model>& model);
 
     // Writes/reads outer-facing port metadata for export_model()/import_model(), keyed by
@@ -140,6 +179,8 @@ public:
 
     void export_model(std::ostream& stream) const override;
     std::shared_ptr<const ov::Model> get_runtime_model() const override;
+    bool is_mla_present_output(const std::string& name) const;
+    bool mla_present_is_statically_capacity(const std::string& name, size_t capacity) const;
 
     void set_property(const ov::AnyMap& properties) override;
     ov::Any get_property(const std::string& name) const override;
@@ -160,6 +201,8 @@ private:
         uint32_t effective_sliding_window_length = 0;
         // NPUW_LLM_SWA_HEADROOM as configured, 0 if unset. Also stripped from the inner properties.
         uint32_t effective_sliding_window_headroom = 0;
+        // Per-MLA-op validation specs for the exact MLA nodes lowered to fixed capacity in compiled_model.
+        std::vector<MLALayerSpec> mla_layer_specs;
     };
 
     static PreparedState prepare(const std::shared_ptr<ov::Model>& model, const ov::AnyMap& properties);
@@ -169,19 +212,22 @@ private:
                      CompiledModelFactory factory);
 
     // Used by import_model() to reconstruct a GQACompiledModel from a deserialized inner
-    // compiled model. total_seq_len_param_name/present_to_past_param_names are passed in
-    // (not re-derived from outer_model): on import, outer_model is a dummy carcass with
-    // no actual GroupQueryAttention ops, so the graph-walking find_*() helpers would
-    // silently find nothing.
+    // compiled model. Per-op metadata is passed in (not re-derived from outer_model): on
+    // import, outer_model is a dummy carcass with no actual GQA/MLA ops, so the
+    // graph-walking find_*() helpers would silently find nothing.
     GQACompiledModel(const std::shared_ptr<ov::Model>& outer_model,
                      const std::shared_ptr<const ov::IPlugin>& plugin,
                      std::shared_ptr<ov::npuw::ICompiledModel> inner_compiled_model,
                      std::unordered_map<std::string, size_t> dynamic_kv_cache_axes,
+                     std::unordered_map<std::string, size_t> dynamic_kv_cache_output_axes,
                      uint32_t effective_max_context_len,
                      uint32_t effective_sliding_window_length,
                      uint32_t effective_sliding_window_headroom,
                      std::optional<std::string> total_seq_len_param_name,
-                     std::unordered_map<std::string, std::string> present_to_past_param_names);
+                     std::unordered_map<std::string, std::string> present_to_past_param_names,
+                     std::unordered_map<std::string, std::string> present_to_total_seq_len_param_names,
+                     std::unordered_map<std::string, size_t> present_to_const_total_seq_len,
+                     std::vector<MLALayerSpec> mla_layer_specs);
 
     std::shared_ptr<ov::ISyncInferRequest> create_sync_infer_request() const override;
 
@@ -192,19 +238,20 @@ private:
     // as-is from get_runtime_model(); callers care about the outer contract.
     std::shared_ptr<const ov::Model> m_outer_model;
     std::unordered_map<std::string, size_t> m_dynamic_kv_cache_axes;
-    // present_key/present_value outer output name -> axis. Not serialized: cheaply
-    // re-derivable from the outer output ports on both compile and import paths.
+    // Dynamic present_key/present_value/present_kv outer output name -> axis. Serialized
+    // in ORC v1 so arbitrary user Result names survive export_model()/import_model().
     std::unordered_map<std::string, size_t> m_dynamic_kv_cache_output_axes;
-    // TOTAL_SEQUENCE_LENGTH Parameter name, if resolved. Used to compute an accurate
-    // present_key/present_value length instead of mirroring past_key/past_value's own
-    // (stale) length. Derived from the real model on first compile and serialized across
-    // export_model()/import_model() -- NOT re-derivable from m_outer_model on import,
-    // since the import path's outer_model is a dummy carcass with no real GQA ops.
+    // Legacy single TOTAL_SEQUENCE_LENGTH Parameter name (v0 fallback when
+    // m_present_to_total_seq_len_param_names has no entry for an output).
     std::optional<std::string> m_total_seq_len_param_name;
-    // present_key/present_value outer Result name -> its past_key/past_value Parameter
-    // name (see find_present_to_past_param_names()). Same as above: derived once from the
-    // real model, serialized, and passed through on import rather than re-derived.
+    // present Result name -> its past Parameter name (see find_present_to_past_param_names()).
     std::unordered_map<std::string, std::string> m_present_to_past_param_names;
+    // present Result name -> its owning op's TOTAL_SEQUENCE_LENGTH Parameter name.
+    std::unordered_map<std::string, std::string> m_present_to_total_seq_len_param_names;
+    // present Result name -> constant TOTAL_SEQUENCE_LENGTH when not fed by a Parameter.
+    std::unordered_map<std::string, size_t> m_present_to_const_total_seq_len;
+    // Per-MLA-op runtime validation descriptors; serialized across export/import.
+    std::vector<MLALayerSpec> m_mla_layer_specs;
     // Effective static KV-cache capacity; returned from get_property(NPUW_LLM_MAX_CONTEXT_LEN)
     // since the inner CompiledModel no longer carries this property. Serialized across
     // export_model()/import_model().
