@@ -5,6 +5,7 @@
 #include "openvino/runtime/threading/istreams_executor.hpp"
 
 #include <algorithm>
+#include <array>
 #include <future>
 #include <string>
 #include <thread>
@@ -95,7 +96,8 @@ int IStreamsExecutor::Config::get_default_num_streams() {
     if (proc_type_table.empty()) {
         return 1;
     }
-    const auto num_cores = proc_type_table[0][MAIN_CORE_PROC] + proc_type_table[0][EFFICIENT_CORE_PROC];
+    const auto num_cores = proc_type_table[0][MAIN_CORE_PROC] + proc_type_table[0][EFFICIENT_CORE_PROC] +
+                           proc_type_table[0][LP_EFFICIENT_CORE_PROC];
     if (0 == num_cores % 4)
         return std::max(4, num_cores / 4);
     else if (0 == num_cores % 5)
@@ -117,34 +119,39 @@ IStreamsExecutor::Config IStreamsExecutor::Config::make_default_multi_threaded(
 
     int num_cores = proc_type_table[0][ALL_PROC];
 
-    if (proc_type_table[0][EFFICIENT_CORE_PROC] > 0 && proc_type_table[0][MAIN_CORE_PROC] > 0) {
+    if ((proc_type_table[0][EFFICIENT_CORE_PROC] > 0 || proc_type_table[0][LP_EFFICIENT_CORE_PROC] > 0) &&
+        proc_type_table[0][MAIN_CORE_PROC] > 0) {
         if (streamConfig._thread_preferred_core_type == ov::hint::SchedulingCoreType::ANY_CORE) {
             num_cores = proc_type_table[0][ALL_PROC];
         } else if (streamConfig._thread_preferred_core_type == ov::hint::SchedulingCoreType::PCORE_ONLY) {
             num_cores = proc_type_table[0][MAIN_CORE_PROC];
         } else if (streamConfig._thread_preferred_core_type == ov::hint::SchedulingCoreType::ECORE_ONLY) {
-            num_cores = proc_type_table[0][EFFICIENT_CORE_PROC];
+            num_cores = proc_type_table[0][EFFICIENT_CORE_PROC] + proc_type_table[0][LP_EFFICIENT_CORE_PROC];
         }
     }
 
     const auto threads = streamConfig._threads ? streamConfig._threads : num_cores;
     int threads_per_stream = streamConfig._streams ? std::max(1, threads / streamConfig._streams) : threads;
-    if (proc_type_table[0][EFFICIENT_CORE_PROC] > 0 && proc_type_table[0][MAIN_CORE_PROC] > 0 &&
+    if ((proc_type_table[0][EFFICIENT_CORE_PROC] > 0 || proc_type_table[0][LP_EFFICIENT_CORE_PROC] > 0) &&
+        proc_type_table[0][MAIN_CORE_PROC] > 0 &&
         streamConfig._thread_preferred_core_type == ov::hint::SchedulingCoreType::ANY_CORE) {
         if (streamConfig._streams > 1) {
             threads_per_stream =
-                std::min(std::min(proc_type_table[0][MAIN_CORE_PROC], proc_type_table[0][EFFICIENT_CORE_PROC]),
+                std::min(std::min(proc_type_table[0][MAIN_CORE_PROC],
+                                  proc_type_table[0][EFFICIENT_CORE_PROC] + proc_type_table[0][LP_EFFICIENT_CORE_PROC]),
                          threads_per_stream);
             while (1) {
                 int streams_num = proc_type_table[0][MAIN_CORE_PROC] / threads_per_stream +
                                   proc_type_table[0][HYPER_THREADING_PROC] / threads_per_stream +
-                                  proc_type_table[0][EFFICIENT_CORE_PROC] / threads_per_stream;
+                                  proc_type_table[0][EFFICIENT_CORE_PROC] / threads_per_stream +
+                                  proc_type_table[0][LP_EFFICIENT_CORE_PROC] / threads_per_stream;
                 if (streams_num >= streamConfig._streams) {
                     break;
+                } else if (threads_per_stream > 1) {
+                    threads_per_stream--;
                 } else {
-                    if (threads_per_stream > 1) {
-                        threads_per_stream--;
-                    }
+                    // No further reduction can increase the number of streams.
+                    break;
                 }
             }
         }
@@ -196,7 +203,8 @@ void IStreamsExecutor::Config::update_executor_config() {
 
         const auto total_num_cores = proc_type_table[0][ALL_PROC];
         const auto total_num_big_cores = proc_type_table[0][MAIN_CORE_PROC] + proc_type_table[0][HYPER_THREADING_PROC];
-        const auto total_num_little_cores = proc_type_table[0][EFFICIENT_CORE_PROC];
+        const auto total_num_little_cores =
+            proc_type_table[0][EFFICIENT_CORE_PROC] + proc_type_table[0][LP_EFFICIENT_CORE_PROC];
 
         if ((total_num_little_cores == 0 && _thread_preferred_core_type == ov::hint::SchedulingCoreType::ECORE_ONLY) ||
             (total_num_big_cores == 0 && _thread_preferred_core_type == ov::hint::SchedulingCoreType::PCORE_ONLY) ||
@@ -233,43 +241,124 @@ void IStreamsExecutor::Config::update_executor_config() {
         stream_info[STREAM_NUMA_NODE_ID] = 0;
         stream_info[STREAM_SOCKET_ID] = 0;
         int cur_threads = _streams * _threads_per_stream;
+        const int start = proc_type_table.size() > 1 ? 1 : 0;
         if (_thread_preferred_core_type == ov::hint::SchedulingCoreType::ECORE_ONLY) {
-            stream_info[PROC_TYPE] = EFFICIENT_CORE_PROC;
-            stream_info[NUMBER_OF_STREAMS] = _streams;
-            _streams_info_table.push_back(std::move(stream_info));
+            const std::array<int, 2> ecore_types{EFFICIENT_CORE_PROC, LP_EFFICIENT_CORE_PROC};
+            auto stream_slots = [&](int threads_per_stream) {
+                int slots = 0;
+                for (int core_type : ecore_types) {
+                    for (size_t i = start; i < proc_type_table.size(); ++i) {
+                        slots += proc_type_table[i][core_type] / threads_per_stream;
+                    }
+                }
+                return slots;
+            };
+            int available_slots = stream_slots(_threads_per_stream);
+            if (available_slots == 0) {
+                int largest_pool = 0;
+                for (int core_type : ecore_types) {
+                    for (size_t i = start; i < proc_type_table.size(); ++i) {
+                        largest_pool = std::max(largest_pool, proc_type_table[i][core_type]);
+                    }
+                }
+                if (largest_pool == 0) {
+                    set_config_zero_stream();
+                    return;
+                }
+                _threads_per_stream = largest_pool;
+                available_slots = stream_slots(_threads_per_stream);
+            }
+            _streams = std::min(_streams, available_slots);
+            cur_threads = _streams * _threads_per_stream;
+            int streams_remaining = _streams;
+            int slots_remaining = available_slots;
+            for (const int core_type : ecore_types) {
+                int type_slots = 0;
+                for (size_t i = start; i < proc_type_table.size(); ++i) {
+                    type_slots += proc_type_table[i][core_type] / _threads_per_stream;
+                }
+                if (type_slots == 0 || streams_remaining == 0 || slots_remaining == 0) {
+                    continue;
+                }
+                int type_streams = std::min(streams_remaining,
+                                            (streams_remaining * type_slots + slots_remaining / 2) / slots_remaining);
+                if (type_streams == 0) {
+                    type_streams = 1;
+                }
+                int type_streams_remaining = type_streams;
+                for (size_t i = start; i < proc_type_table.size() && type_streams_remaining > 0; ++i) {
+                    const int capacity = proc_type_table[i][core_type];
+                    const int row_slots = capacity / _threads_per_stream;
+                    if (row_slots == 0) {
+                        continue;
+                    }
+                    auto row_info = stream_info;
+                    row_info[THREADS_PER_STREAM] = _threads_per_stream;
+                    row_info[NUMBER_OF_STREAMS] = std::min(type_streams_remaining, row_slots);
+                    row_info[PROC_TYPE] = core_type;
+                    row_info[STREAM_NUMA_NODE_ID] = proc_type_table[i][PROC_NUMA_NODE_ID];
+                    row_info[STREAM_SOCKET_ID] = proc_type_table[i][PROC_SOCKET_ID];
+                    const int allocated_streams = row_info[NUMBER_OF_STREAMS];
+                    cur_threads -= allocated_streams * _threads_per_stream;
+                    type_streams_remaining -= allocated_streams;
+                    _streams_info_table.push_back(std::move(row_info));
+                }
+                const int allocated_streams = type_streams - type_streams_remaining;
+                streams_remaining -= allocated_streams;
+                slots_remaining -= type_slots;
+            }
         } else {
-            int start = proc_type_table.size() > 1 ? 1 : 0;
             std::vector<int> core_types;
-            // Using cores crossed sockets or hyper threads when streams = 1
-            if (_streams == 1 && _threads_per_stream > proc_type_table[start][ov::MAIN_CORE_PROC]) {
+            // A composite stream is needed when its first available pool cannot cover it alone.
+            int first_pool_capacity = 0;
+            for (size_t i = start; i < proc_type_table.size() && first_pool_capacity == 0; ++i) {
+                for (const int core_type :
+                     {MAIN_CORE_PROC, EFFICIENT_CORE_PROC, LP_EFFICIENT_CORE_PROC, HYPER_THREADING_PROC}) {
+                    if (proc_type_table[i][core_type] > 0) {
+                        first_pool_capacity = proc_type_table[i][core_type];
+                        break;
+                    }
+                }
+            }
+            const bool has_all_proc_composite = _streams == 1 && _threads_per_stream > first_pool_capacity;
+            if (has_all_proc_composite) {
                 stream_info[NUMBER_OF_STREAMS] = _streams;
                 stream_info[PROC_TYPE] = ALL_PROC;
                 stream_info[STREAM_NUMA_NODE_ID] = proc_type_table.size() > 1 ? -1 : 0;
                 stream_info[STREAM_SOCKET_ID] = proc_type_table.size() > 1 ? -1 : 0;
                 _streams_info_table.push_back(stream_info);
-                stream_info[NUMBER_OF_STREAMS] = 0;
             }
             if (_thread_preferred_core_type == ov::hint::SchedulingCoreType::PCORE_ONLY &&
-                proc_type_table[0][EFFICIENT_CORE_PROC] > 0) {
+                (proc_type_table[0][EFFICIENT_CORE_PROC] > 0 || proc_type_table[0][LP_EFFICIENT_CORE_PROC] > 0)) {
                 core_types = {MAIN_CORE_PROC, HYPER_THREADING_PROC};
             } else {
-                core_types = {MAIN_CORE_PROC, EFFICIENT_CORE_PROC, HYPER_THREADING_PROC};
+                core_types = {MAIN_CORE_PROC, EFFICIENT_CORE_PROC, LP_EFFICIENT_CORE_PROC, HYPER_THREADING_PROC};
             }
             for (int j : core_types) {
                 for (size_t i = start; i < proc_type_table.size(); i++) {
-                    if (proc_type_table[i][j] > 0 && cur_threads > 0) {
-                        if (_threads_per_stream > proc_type_table[i][j]) {
-                            stream_info[THREADS_PER_STREAM] = std::min(proc_type_table[i][j], cur_threads);
-                            cur_threads -= stream_info[THREADS_PER_STREAM];
-                        } else {
-                            stream_info[NUMBER_OF_STREAMS] =
-                                std::min(proc_type_table[i][j], cur_threads) / _threads_per_stream;
-                            cur_threads -= stream_info[NUMBER_OF_STREAMS] * _threads_per_stream;
-                        }
-                        stream_info[PROC_TYPE] = j;
-                        stream_info[STREAM_NUMA_NODE_ID] = proc_type_table[i][PROC_NUMA_NODE_ID];
-                        stream_info[STREAM_SOCKET_ID] = proc_type_table[i][PROC_SOCKET_ID];
-                        _streams_info_table.push_back(stream_info);
+                    const int capacity = proc_type_table[i][j];
+                    if (capacity <= 0 || cur_threads <= 0) {
+                        continue;
+                    }
+                    auto row_info = stream_info;
+                    row_info[NUMBER_OF_STREAMS] = 0;
+                    row_info[THREADS_PER_STREAM] = _threads_per_stream;
+                    if (has_all_proc_composite) {
+                        row_info[THREADS_PER_STREAM] = std::min(capacity, cur_threads);
+                    } else if (_threads_per_stream > capacity || cur_threads < _threads_per_stream) {
+                        row_info[NUMBER_OF_STREAMS] = 1;
+                        row_info[THREADS_PER_STREAM] = std::min(capacity, cur_threads);
+                    } else {
+                        row_info[NUMBER_OF_STREAMS] = std::min(capacity, cur_threads) / _threads_per_stream;
+                    }
+                    cur_threads -= row_info[NUMBER_OF_STREAMS] > 0
+                                       ? row_info[NUMBER_OF_STREAMS] * row_info[THREADS_PER_STREAM]
+                                       : row_info[THREADS_PER_STREAM];
+                    row_info[PROC_TYPE] = j;
+                    row_info[STREAM_NUMA_NODE_ID] = proc_type_table[i][PROC_NUMA_NODE_ID];
+                    row_info[STREAM_SOCKET_ID] = proc_type_table[i][PROC_SOCKET_ID];
+                    if (row_info[NUMBER_OF_STREAMS] > 0 || has_all_proc_composite) {
+                        _streams_info_table.push_back(std::move(row_info));
                     }
                 }
             }
@@ -346,7 +435,10 @@ void IStreamsExecutor::Config::set_config_zero_stream() {
     if (proc_type_table.size() > 0) {
         core_type = proc_type_table[0][MAIN_CORE_PROC] > 0
                         ? MAIN_CORE_PROC
-                        : (proc_type_table[0][EFFICIENT_CORE_PROC] > 0 ? EFFICIENT_CORE_PROC : HYPER_THREADING_PROC);
+                        : (proc_type_table[0][EFFICIENT_CORE_PROC] > 0
+                               ? EFFICIENT_CORE_PROC
+                               : (proc_type_table[0][LP_EFFICIENT_CORE_PROC] > 0 ? LP_EFFICIENT_CORE_PROC
+                                                                                 : HYPER_THREADING_PROC));
         numa_id = std::max(0, proc_type_table[0][PROC_NUMA_NODE_ID]);
         socket_id = std::max(0, proc_type_table[0][PROC_SOCKET_ID]);
     }
