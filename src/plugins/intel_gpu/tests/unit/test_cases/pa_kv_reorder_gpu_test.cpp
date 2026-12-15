@@ -15,7 +15,7 @@
 #include <type_traits>
 #include <vector>
 
-#include "graph/impls/ocl/kernel_selector_helper.h"  // check_cm_jit_support
+#include "common_utils/device_queries.hpp"
 #include "ocl_v2/primitive_ocl_base.hpp"
 #include "test_utils.h"
 

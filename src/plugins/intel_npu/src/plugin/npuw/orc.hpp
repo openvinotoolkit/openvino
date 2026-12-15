@@ -400,8 +400,10 @@ void with_leaf_section(std::ostream& stream, TypeId type, Version version, Write
 class ScopedReadSection {
 public:
     explicit ScopedReadSection(std::istream& stream);
+    ScopedReadSection(std::istream& stream, std::size_t available);
 
     const SectionHeader& header() const;
+    Stream reader() const;
     bool done() const;
     std::size_t remaining() const;
     void expect_end() const;

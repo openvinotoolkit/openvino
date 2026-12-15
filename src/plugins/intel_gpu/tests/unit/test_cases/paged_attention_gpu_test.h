@@ -23,6 +23,7 @@
 #include <cstring>
 #include <optional>
 
+#include "common_utils/device_queries.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "openvino/runtime/tensor.hpp"
 #include "primitive_inst.h"
