@@ -228,9 +228,9 @@ public:
     util::PrefetchToken hint_prefetch(size_t offset, size_t size) noexcept override {
         if (const auto region = util::clamp_align_region(m_data, m_size, offset, size);
             region.m_length > util::default_parallel_io_threshold) {
-            auto future = util::vm_prefetch_async(reinterpret_cast<void*>(region.m_address),
-                                                  region.m_length,
-                                                  util::prefetch_thread_count(region.m_length));
+            auto future = util::submit_page_toucher_tasks(reinterpret_cast<void*>(region.m_address),
+                                                          region.m_length,
+                                                          util::prefetch_thread_count(region.m_length));
             adopt_pending_prefetch(future);
             return future;
         } else {
