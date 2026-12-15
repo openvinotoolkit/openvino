@@ -53,7 +53,7 @@ parse_and_evaluate_runtime_requirements(
     OPENVINO_ASSERT(section_readers.contains(SectionTypeCode::RUNTIME_REQUIREMENTS),
                     "No reader found for the runtime requirements section");
     const auto decode_result = base_reader.decode(ov::runtime::hsm::npu_device_id,
-                                                  RUNTIME_REQUIREMENTS_TAG.id(),
+                                                  ov::runtime::hsm::SectionTagReserved{RUNTIME_REQUIREMENTS_TAG},
                                                   section_readers.at(SectionTypeCode::RUNTIME_REQUIREMENTS));
     if (!decode_result.has_value()) {
         logger.warning(
@@ -136,7 +136,8 @@ std::pair<HSMSectionsRegistry, std::optional<RuntimeRequirements>> read_from(
     std::optional<RuntimeRequirements> runtime_requirements;
     std::optional<RuntimeRequirementsEvaluationResult> runtime_requirements_evaluation_result;
     const size_t n_runtime_requirements =
-        base_reader.count(ov::runtime::hsm::npu_device_id, RUNTIME_REQUIREMENTS_TAG.id());
+        base_reader.count(ov::runtime::hsm::npu_device_id,
+                          ov::runtime::hsm::SectionTagReserved{RUNTIME_REQUIREMENTS_TAG});
     OPENVINO_ASSERT(n_runtime_requirements < 2, "Found more than one runtime requirements section");
 
     if (n_runtime_requirements) {
