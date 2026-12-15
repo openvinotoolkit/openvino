@@ -173,11 +173,6 @@ bool has_nonnegative_indices(const ov::Output<ov::Node>& output) {
     }
 }
 
-namespace {
-constexpr char hadamard_marker[] = "gguf_hadamard_block";
-
-}  // namespace
-
 Output<Node>* NodeContext::get_hadamard_cache_entry(const Output<Node>& input,
                                                     int64_t block,
                                                     bool inverse,
@@ -269,7 +264,7 @@ ov::Output<ov::Node> apply_hadamard(const NodeContext& context, ov::Output<ov::N
                                              context.get_hadamard_matrix(input.get_element_type(), block),
                                              false,
                                              false);
-        input.get_node_shared_ptr()->get_rt_info()[hadamard_marker] = block;
+        mark_hadamard_block(*input.get_node(), block);
         std::vector<int64_t> restored_shape(shape.size(), 0);
         restored_shape.back() = width;
         input = std::make_shared<v1::Reshape>(input, pattern(restored_shape), true);

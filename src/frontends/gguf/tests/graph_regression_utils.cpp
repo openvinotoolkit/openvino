@@ -538,6 +538,16 @@ Json runtime_keys(const ov::RTMap& info, bool node = false) {
                                                 "gguf_model_contract"};
     Json result = Json::object();
     for (const auto& [name, value] : info) {
+        if (name == "user_datagguf.hadamard_block") {
+            const auto marker = info.find("gguf_hadamard_block");
+            if (marker == info.end()) {
+                result["gguf_hadamard_block"] = Json::parse(value.as<std::string>());
+            } else {
+                OPENVINO_ASSERT(value.as<std::string>() == std::to_string(marker->second.as<int64_t>()),
+                                "Inconsistent GGUF Hadamard block markers");
+            }
+            continue;
+        }
         if (name.compare(0, 4, "gguf") != 0) {
             const auto marker = marker_name(name);
             if (!node || ignored_markers.count(marker))

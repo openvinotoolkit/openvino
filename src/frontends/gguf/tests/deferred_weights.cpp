@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <limits>
 #include <numeric>
+#include <sstream>
 #include <tuple>
 
 #include "common_test_utils/common_utils.hpp"
@@ -28,6 +29,7 @@
 #include "openvino/op/slice.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/swish.hpp"
+#include "openvino/pass/serialize.hpp"
 #include "openvino/runtime/core.hpp"
 #include "pass/materialize_weights.hpp"
 #include "quant/weights.hpp"
@@ -186,7 +188,7 @@ TEST(GGUFWeightNormalization, NativeTernaryCodeThreeGroupsSharedProjectionsAfter
                     matrix[row * width + col] *= -1;
     for (const bool code_three : {false, true}) {
         auto rotation = std::make_shared<MatMul>(input, Constant::create(ov::element::f32, {width, width}, matrix));
-        rotation->get_rt_info()["gguf_hadamard_block"] = static_cast<int64_t>(width);
+        mark_hadamard_block(*rotation, width);
         ov::OutputVector outputs;
         std::vector<float> expected;
         for (size_t branch = 0; branch < 2; ++branch) {
@@ -199,6 +201,13 @@ TEST(GGUFWeightNormalization, NativeTernaryCodeThreeGroupsSharedProjectionsAfter
             expected.push_back(std::accumulate(source.values.begin(), source.values.end(), 0.f) / 16);
         }
         auto model = std::make_shared<ov::Model>(outputs, ov::ParameterVector{input});
+        ASSERT_EQ(count_ops_of_type<ov::op::internal::GGUFFileWeight>(model), 2);
+        std::ostringstream xml, bin;
+        ov::pass::Serialize(xml, bin).run_on_model(model);
+        const auto payload = bin.str();
+        ov::Tensor weights(ov::element::u8, {payload.size()});
+        std::memcpy(weights.data(), payload.data(), payload.size());
+        model = ov::Core().read_model(xml.str(), weights);
         ASSERT_EQ(count_ops_of_type<ov::op::internal::GGUFFileWeight>(model), 2);
         ASSERT_TRUE(ov::pass::ConvertGGUFFileWeights().run_on_model(model));
         EXPECT_EQ(count_ops_of_type<MatMul>(model), code_three ? 2 : 3);
