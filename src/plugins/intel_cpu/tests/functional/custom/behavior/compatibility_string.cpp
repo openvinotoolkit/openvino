@@ -12,6 +12,7 @@
 #include <functional>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -651,9 +652,145 @@ TEST_F(RuntimeRequirementsCPU, smoke_LowPrecisionRequirementIsPerNode) {
     if (!tested) {
         GTEST_SKIP() << "the bf16 / f16 tensors are converted to f32 without bf16 / f16 support";
     }
+#elif defined(OPENVINO_ARCH_ARM64)
+    if (!ov::with_cpu_neon_fp16()) {
+        GTEST_SKIP() << "the f16 tensors are converted to f32 without f16 support";
+    }
+    const auto caps_of = [&](const std::function<ov::Output<ov::Node>(const ov::Output<ov::Node>&)>& body) {
+        auto data = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 3, 8, 8});
+        auto f16_model = std::make_shared<ov::Model>(ov::OutputVector{body(data)}, ov::ParameterVector{data});
+        const auto requirements = core.compile_model(f16_model,
+                                                     ov::test::utils::DEVICE_CPU,
+                                                     ov::hint::inference_precision(ov::element::f16),
+                                                     ov::intel_cpu::snippets_mode(ov::intel_cpu::SnippetsMode::DISABLE))
+                                      .get_property(ov::runtime_requirements);
+        return "," + get_field(requirements, "caps") + ",";
+    };
+    const auto softmax = caps_of([](const ov::Output<ov::Node>& data) {
+        return std::make_shared<ov::op::v8::Softmax>(data, 1);
+    });
+    const auto concat = caps_of([](const ov::Output<ov::Node>& data) {
+        return std::make_shared<ov::op::v0::Concat>(ov::OutputVector{data, data}, 1);
+    });
+    const auto relu = caps_of([](const ov::Output<ov::Node>& data) {
+        return std::make_shared<ov::op::v0::Relu>(data);
+    });
+    EXPECT_NE(softmax.find(",f16,"), std::string::npos) << softmax;
+    EXPECT_EQ(concat.find(",f16,"), std::string::npos) << concat;
+    EXPECT_EQ(relu.find(",f16,"), std::string::npos) << relu;
 #else
-    GTEST_SKIP() << "x86_64 only";
+    GTEST_SKIP() << "x86_64 and arm64 only";
 #endif
+}
+
+TEST_F(RuntimeRequirementsCPU, smoke_ConvertedLowPrecisionInputNeedsNoHardware) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    const std::string cache_dir = ov::test::utils::generateTestFilePrefix() + "_cpu_converted_input_cache";
+    for (const auto& precision : {ov::element::bf16, ov::element::f16}) {
+        SCOPED_TRACE(precision.to_string());
+        auto data = std::make_shared<ov::op::v0::Parameter>(precision, ov::Shape{1, 3, 8, 8});
+        auto convert = std::make_shared<ov::op::v0::Convert>(data, ov::element::f32);
+        auto relu = std::make_shared<ov::op::v0::Relu>(convert);
+        auto converted_model = std::make_shared<ov::Model>(ov::OutputVector{relu}, ov::ParameterVector{data});
+        const ov::AnyMap config{ov::hint::inference_precision(ov::element::f32)};
+
+        auto compiled = core.compile_model(converted_model, ov::test::utils::DEVICE_CPU, config);
+        const auto requirements = compiled.get_property(ov::runtime_requirements);
+        const auto caps = "," + get_field(requirements, "caps") + ",";
+        EXPECT_EQ(caps.find("," + precision.to_string() + ","), std::string::npos) << requirements;
+        std::stringstream blob;
+        compiled.export_model(blob);
+        EXPECT_NO_THROW(core.import_model(blob, ov::test::utils::DEVICE_CPU, config));
+
+        ov::test::utils::removeFilesWithExt(cache_dir, "blob");
+        ov::Core cache_core;
+        cache_core.set_property(ov::cache_dir(cache_dir));
+        cache_core.compile_model(converted_model, ov::test::utils::DEVICE_CPU, config);
+        EXPECT_TRUE(cache_core.compile_model(converted_model, ov::test::utils::DEVICE_CPU, config)
+                        .get_property(ov::loaded_from_cache));
+    }
+    ov::test::utils::removeFilesWithExt(cache_dir, "blob");
+    ov::test::utils::removeDir(cache_dir);
+}
+
+TEST_F(RuntimeRequirementsCPU, smoke_SnippetsMatMulRequirementIsPerPrecision) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+#if defined(OPENVINO_ARCH_ARM64)
+    if (!ov::with_cpu_neon_fp16()) {
+        GTEST_SKIP() << "the f16 tensors are converted to f32 without f16 support";
+    }
+    const auto caps_of = [&](bool with_matmul) {
+        auto data = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 4, 16, 32});
+        std::shared_ptr<ov::Node> result;
+        if (with_matmul) {
+            auto scores = std::make_shared<ov::op::v0::MatMul>(data, data, false, true);
+            auto softmax = std::make_shared<ov::op::v8::Softmax>(scores, -1);
+            result = std::make_shared<ov::op::v0::MatMul>(softmax, data);
+        } else {
+            result = std::make_shared<ov::op::v1::Add>(std::make_shared<ov::op::v0::Relu>(data), data);
+        }
+        auto f16_model = std::make_shared<ov::Model>(ov::OutputVector{result}, ov::ParameterVector{data});
+        const auto requirements =
+            core.compile_model(f16_model, ov::test::utils::DEVICE_CPU, ov::hint::inference_precision(ov::element::f16))
+                .get_property(ov::runtime_requirements);
+        return "," + get_field(requirements, "caps") + ",";
+    };
+    const auto mha = caps_of(true);
+    const auto eltwise = caps_of(false);
+    EXPECT_NE(mha.find(",f16,"), std::string::npos) << mha;
+    EXPECT_EQ(eltwise.find(",f16,"), std::string::npos) << eltwise;
+#else
+    GTEST_SKIP() << "arm64 only";
+#endif
+}
+
+TEST_F(RuntimeRequirementsCPU, smoke_ArmCapabilitiesFollowTheHost) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+#if defined(OPENVINO_ARCH_ARM64)
+    const auto with_caps = [&](const std::string& caps) {
+        return requirements.substr(0, requirements.find(";caps=")) + ";caps=" + caps;
+    };
+    const auto supported = ov::CompatibilityCheck::SUPPORTED;
+    EXPECT_EQ(check_requirements(core, with_caps("ov.sve")) == supported, ov::with_cpu_sve());
+    EXPECT_EQ(check_requirements(core, with_caps("ov.dotprod")) == supported, ov::with_cpu_arm_dotprod());
+    EXPECT_EQ(check_requirements(core, with_caps("f16")) == supported, ov::with_cpu_neon_fp16());
+#else
+    GTEST_SKIP() << "arm64 only";
+#endif
+}
+
+TEST_F(RuntimeRequirementsCPU, smoke_DynamicQuantizationGroupSizeIsKeptOnImport) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    constexpr auto per_token = std::numeric_limits<uint64_t>::max();
+    // i8 weights with per-channel f32 scales, becomes FullyConnectedCompressed (KleidiAI on arm64 with per-token
+    // dynamic quantization)
+    constexpr size_t ic = 64;
+    constexpr size_t oc = 32;
+    auto data = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{4, ic});
+    auto weights = ov::op::v0::Constant::create(ov::element::i8, {oc, ic}, std::vector<int8_t>(ic * oc, 3));
+    auto convert = std::make_shared<ov::op::v0::Convert>(weights, ov::element::f32);
+    auto scale = ov::op::v0::Constant::create(ov::element::f32, {oc, 1}, std::vector<float>(oc, 0.01f));
+    auto decompressed = std::make_shared<ov::op::v1::Multiply>(convert, scale);
+    auto matmul = std::make_shared<ov::op::v0::MatMul>(data, decompressed, false, true);
+    auto fc_model = std::make_shared<ov::Model>(ov::OutputVector{matmul}, ov::ParameterVector{data});
+
+    auto compiled = core.compile_model(fc_model,
+                                       ov::test::utils::DEVICE_CPU,
+                                       plain_blob_config({ov::hint::inference_precision(ov::element::f32),
+                                                          ov::hint::dynamic_quantization_group_size(per_token)}));
+    const auto blob = export_blob(compiled);
+    for (const auto& import_config : {ov::AnyMap{}, ov::AnyMap{ov::hint::dynamic_quantization_group_size(32)}}) {
+        std::stringstream stream(blob);
+        auto imported = core.import_model(stream, ov::test::utils::DEVICE_CPU, plain_blob_config(import_config));
+        EXPECT_EQ(imported.get_property(ov::hint::dynamic_quantization_group_size), per_token);
+        auto request = imported.create_infer_request();
+        EXPECT_NO_THROW(request.infer());
+    }
+    const auto caching_properties = core.get_property(ov::test::utils::DEVICE_CPU, ov::internal::caching_properties);
+    EXPECT_NE(std::find(caching_properties.begin(),
+                        caching_properties.end(),
+                        ov::hint::dynamic_quantization_group_size.name()),
+              caching_properties.end());
 }
 
 TEST_F(RuntimeRequirementsCPU, smoke_ExactIsaCapabilityChecksTheHost) {
@@ -770,15 +907,17 @@ TEST_F(RuntimeRequirementsCPU, smoke_ConflictingImportPrecisionWarns) {
     }
 }
 
-#if defined(OPENVINO_ARCH_X86_64)
-// Golden blobs: compiled model blobs stored in the repository as data/blobs/*.blob, produced once by an earlier build.
+#if defined(OPENVINO_ARCH_X86_64) || defined(OPENVINO_ARCH_ARM64)
+// Golden blobs: compiled model blobs stored in the repository as data/blobs/<arch>/*.blob, produced once by an earlier
+// build.
 // They check that the current runtime still reads such blobs: blob layout, requirements descriptor and the serialized
 // graph with its internal operations. The blobs are used as they were stored, they are compatible as long as the build
 // under test has the same major OpenVINO version as the build which produced them.
 //
-// To regenerate the blobs only for a major version change, on a host with bf16 and f16 support:
+// To regenerate the blobs only for a major version change, per architecture: on an x86_64 host with bf16 and f16
+// support, on an arm64 host with f16 and dot product support:
 // OV_CPU_GOLDEN_BLOBS_GENERATE=<dir> ov_cpu_func_tests --gtest_filter=GoldenBlobsCPU.*, then copy <dir>/*.blob to
-// data/blobs/.
+// data/blobs/<arch>/.
 std::vector<float> make_values(size_t size, float scale) {
     std::vector<float> values(size);
     for (size_t i = 0; i < size; ++i) {
@@ -813,8 +952,8 @@ std::shared_ptr<ov::Model> make_eltwise_chain_model() {
     return std::make_shared<ov::Model>(ov::OutputVector{result}, ov::ParameterVector{data});
 }
 
-// u8 weights with f16 decompression, becomes FullyConnectedCompressed
-std::shared_ptr<ov::Model> make_compressed_fc_model() {
+// u8 weights with f16 decompression, becomes FullyConnectedCompressed on x86_64
+[[maybe_unused]] std::shared_ptr<ov::Model> make_compressed_fc_model() {
     constexpr size_t size = 128;
     auto data = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 4, size});
     std::vector<uint8_t> raw(size * size);
@@ -836,10 +975,38 @@ std::shared_ptr<ov::Model> make_compressed_fc_model() {
         ov::ParameterVector{data});
 }
 
-// bf16 / f16 data that is only moved and reduced, by nodes that handle it without the bf16 / f16 hardware support
-// (low_precision_capabilities() in runtime_requirements.cpp): the blob does not require that support and also runs
-// on hosts without it
-std::shared_ptr<ov::Model> make_movement_model(const ov::element::Type& precision) {
+// symmetric i8 weights with per-channel f32 scales, becomes FullyConnectedCompressed on arm64 (KleidiAI) with per-token
+// dynamic quantization
+[[maybe_unused]] std::shared_ptr<ov::Model> make_compressed_fc_i8_model() {
+    constexpr size_t size = 128;
+    auto data = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{4, size});
+    std::vector<int8_t> raw(size * size);
+    for (size_t i = 0; i < raw.size(); ++i) {
+        raw[i] = static_cast<int8_t>(static_cast<int>((i * 13) % 251) - 125);
+    }
+    auto weights =
+        std::make_shared<ov::op::v0::Convert>(ov::op::v0::Constant::create(ov::element::i8, {size, size}, raw),
+                                              ov::element::f32);
+    auto scale = ov::op::v0::Constant::create(ov::element::f32, {size, 1}, std::vector<float>(size, 0.01f));
+    auto decompressed = std::make_shared<ov::op::v1::Multiply>(weights, scale);
+    return std::make_shared<ov::Model>(
+        ov::OutputVector{std::make_shared<ov::op::v0::MatMul>(data, decompressed, false, true)},
+        ov::ParameterVector{data});
+}
+
+// attention-like MatMul -> Softmax -> MatMul, becomes a snippets Subgraph with MatMuls in its body
+[[maybe_unused]] std::shared_ptr<ov::Model> make_mha_model() {
+    auto data = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 4, 16, 32});
+    auto scores = std::make_shared<ov::op::v0::MatMul>(data, data, false, true);
+    auto softmax = std::make_shared<ov::op::v8::Softmax>(scores, -1);
+    return std::make_shared<ov::Model>(ov::OutputVector{std::make_shared<ov::op::v0::MatMul>(softmax, data)},
+                                       ov::ParameterVector{data});
+}
+
+// bf16 / f16 data that is only moved (and reduced, where the reduction handles it), by nodes that handle it without the
+// bf16 / f16 hardware support (low_precision_capabilities() in runtime_requirements.cpp): the blob does not require
+// that support and also runs on hosts without it
+std::shared_ptr<ov::Model> make_movement_model(const ov::element::Type& precision, bool reduce = true) {
     auto data = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 8, 16, 16});
     auto low_precision = std::make_shared<ov::op::v0::Convert>(data, precision);
     auto gathered = std::make_shared<ov::op::v8::Gather>(low_precision,
@@ -849,12 +1016,14 @@ std::shared_ptr<ov::Model> make_movement_model(const ov::element::Type& precisio
     auto transposed =
         std::make_shared<ov::op::v1::Transpose>(concat,
                                                 ov::op::v0::Constant::create(ov::element::i32, {4}, {0, 2, 3, 1}));
-    auto reduced = std::make_shared<ov::op::v1::ReduceSum>(transposed,
-                                                           ov::op::v0::Constant::create(ov::element::i32, {1}, {3}),
-                                                           true);
-    return std::make_shared<ov::Model>(
-        ov::OutputVector{std::make_shared<ov::op::v0::Convert>(reduced, ov::element::f32)},
-        ov::ParameterVector{data});
+    ov::Output<ov::Node> moved = transposed;
+    if (reduce) {
+        moved = std::make_shared<ov::op::v1::ReduceSum>(transposed,
+                                                        ov::op::v0::Constant::create(ov::element::i32, {1}, {3}),
+                                                        true);
+    }
+    return std::make_shared<ov::Model>(ov::OutputVector{std::make_shared<ov::op::v0::Convert>(moved, ov::element::f32)},
+                                       ov::ParameterVector{data});
 }
 
 struct GoldenBlob {
@@ -868,7 +1037,30 @@ struct GoldenBlob {
 
 std::vector<GoldenBlob> golden_blobs() {
     const ov::AnyMap f32 = {ov::hint::inference_precision(ov::element::f32)};
+    const ov::AnyMap f16 = {ov::hint::inference_precision(ov::element::f16)};
     const ov::AnyMap accuracy = {ov::hint::execution_mode(ov::hint::ExecutionMode::ACCURACY)};
+#    if defined(OPENVINO_ARCH_ARM64)
+    return {
+        {"conv_relu_f32", make_conv_relu_model, f32, "", 1e-4f},
+        {"conv_relu_f16", make_conv_relu_model, f16, "dnnl.asimd,f16", 1e-2f, ov::element::f16},
+        {"eltwise_chain_f32", make_eltwise_chain_model, f32, "dnnl.asimd", 1e-4f},
+        {"compressed_fc_i8_f32",
+         make_compressed_fc_i8_model,
+         {ov::hint::inference_precision(ov::element::f32),
+          ov::hint::dynamic_quantization_group_size(std::numeric_limits<uint64_t>::max())},
+         "ov.dotprod",
+         1e-3f},
+        {"movement_f16_accuracy",
+         [] {
+             return make_movement_model(ov::element::f16, false);
+         },
+         accuracy,
+         "dnnl.asimd",
+         1e-2f,
+         ov::element::f16},
+        {"mha_f16", make_mha_model, f16, "dnnl.asimd,f16", 1e-2f, ov::element::f16},
+    };
+#    else
     return {
         {"conv_relu_f32", make_conv_relu_model, f32, "", 1e-4f},
         {"conv_relu_f16",
@@ -897,6 +1089,15 @@ std::vector<GoldenBlob> golden_blobs() {
          1e-2f,
          ov::element::f16},
     };
+#    endif
+}
+
+constexpr std::string_view golden_architecture() {
+#    if defined(OPENVINO_ARCH_ARM64)
+    return "arm64";
+#    else
+    return "x86_64";
+#    endif
 }
 
 std::string blob_requirements(const std::string& blob) {
@@ -950,12 +1151,13 @@ TEST(GoldenBlobsCPU, smoke_StoredBlobsAreImportedOrRejectedByCapabilities) {
             continue;
         }
 
-        const auto path = ov::test::utils::getExecutableDirectory() + "/cpu_golden_blobs/" + golden.name + ".blob";
+        const auto path = ov::test::utils::getExecutableDirectory() + "/cpu_golden_blobs/" +
+                          std::string(golden_architecture()) + "/" + golden.name + ".blob";
         const auto blob = read_file(path);
         ASSERT_FALSE(blob.empty()) << "cannot read " << path;
         const auto stored = blob_requirements(blob);
         EXPECT_EQ(stored.rfind("meta=2.0;", 0), 0u) << stored;
-        EXPECT_EQ(get_field(stored, "arch"), "x86_64") << stored;
+        EXPECT_EQ(get_field(stored, "arch"), golden_architecture()) << stored;
         EXPECT_EQ(get_field(stored, "caps"), golden.caps) << stored;
         const auto stored_version = get_field(stored, "ov");
         ASSERT_EQ(stored_version.substr(0, stored_version.find('.')), std::to_string(OPENVINO_VERSION_MAJOR))
@@ -978,6 +1180,6 @@ TEST(GoldenBlobsCPU, smoke_StoredBlobsAreImportedOrRejectedByCapabilities) {
         }
     }
 }
-#endif  // OPENVINO_ARCH_X86_64
+#endif  // OPENVINO_ARCH_X86_64 || OPENVINO_ARCH_ARM64
 
 }  // namespace

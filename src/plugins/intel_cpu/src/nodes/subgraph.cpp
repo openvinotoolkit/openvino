@@ -60,9 +60,11 @@
 #    include "cache/cache_entry.h"
 #    include "emitters/snippets/aarch64/cpu_generator.hpp"
 #    include "executors/aarch64/subgraph.hpp"
+#    include "openvino/op/matmul.hpp"
 #    include "snippets/lowered/pass/init_loops.hpp"
 #    include "snippets/lowered/pass/insert_buffers.hpp"
 #    include "snippets/lowered/pass/insert_loops.hpp"
+#    include "snippets/op/brgemm.hpp"
 #    include "transformations/snippets/aarch64/pass/brgemm_to_gemm_cpu.hpp"
 #    include "transformations/snippets/aarch64/pass/eliminate_gemm_copy_b.hpp"
 #    include "transformations/snippets/aarch64/pass/lowered/adjust_gemm_copy_b_loop_ports.hpp"
@@ -260,6 +262,22 @@ Capabilities Subgraph::requiredCapabilities([[maybe_unused]] const std::shared_p
             for (const auto& input : node->inputs()) {
                 if (const auto cap = brgemm_utils::required_capability(input.get_element_type()); !cap.empty()) {
                     caps.push_back(cap);
+                }
+            }
+        }
+    }
+#elif defined(OPENVINO_ARCH_ARM64)
+    if (const auto subgraph = ov::as_type_ptr<const ov::snippets::op::Subgraph>(op)) {
+        for (const auto& node : subgraph->body_ptr()->get_ordered_ops()) {
+            if (!ov::is_type<ov::op::v0::MatMul>(node) && !ov::is_type<ov::snippets::op::Brgemm>(node)) {
+                continue;
+            }
+            for (const auto& input : node->inputs()) {
+                const auto precision = input.get_element_type();
+                if (precision == ov::element::f16) {
+                    caps.push_back(capability::f16);
+                } else if (any_of(precision, ov::element::i8, ov::element::u8)) {
+                    caps.push_back(capability::ov_dotprod);
                 }
             }
         }

@@ -72,6 +72,7 @@ const std::map<std::string_view, Predicate, std::less<>>& predicates() {
              return dnnl::impl::cpu::aarch64::mayiuse(dnnl::impl::cpu::aarch64::asimd);
          }},
         {capability::ov_dotprod, ov::with_cpu_arm_dotprod},
+        {capability::ov_sve, ov::with_cpu_sve},
 #elif defined(OPENVINO_ARCH_RISCV64)
         {capability::ov_rvv,
          [] {
