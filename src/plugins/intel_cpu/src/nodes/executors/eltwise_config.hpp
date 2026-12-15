@@ -18,6 +18,11 @@ namespace ov::intel_cpu {
 
 enum class EltwiseImplType : uint8_t { reference = 0, optimized = 1, optimizedShapeAgnostic = 2 };
 
+inline bool wrapsSignedByte(Algorithm algo) {
+    // Negative can reach the CPU kernel as Multiply by -1.
+    return algo == Algorithm::EltwiseAbs || algo == Algorithm::EltwiseNegative || algo == Algorithm::EltwiseMultiply;
+}
+
 enum class EltwiseBroadcastingPolicy : uint8_t {
     PerChannel,
     PerTensor,
