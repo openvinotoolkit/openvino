@@ -818,29 +818,6 @@ ov::Tensor loadInput(const ov::element::Type& modelPrecision,
     }
 }
 
-// For outputs with a dynamic first dimension (e.g. matches), the reference file may hold a different number of
-// rows than the device output. Return the shape implied by the file size (first dimension only); fall back to the
-// device shape when the file size is not a whole number of rows.
-ov::Shape shapeFromReferenceFile(const ov::element::Type& precision, const ov::Shape& deviceShape,
-                                 const std::string& filePath) {
-    if (deviceShape.empty()) {
-        return deviceShape;
-    }
-    size_t rowElements = 1;
-    for (size_t i = 1; i < deviceShape.size(); ++i) {
-        rowElements *= deviceShape[i];
-    }
-    const size_t rowBytes = rowElements * precision.size();
-    std::error_code ec;
-    const auto fileBytes = std::filesystem::file_size(filePath, ec);
-    if (ec || rowBytes == 0 || fileBytes % rowBytes != 0) {
-        return deviceShape;
-    }
-    ov::Shape shape = deviceShape;
-    shape[0] = static_cast<size_t>(fileBytes / rowBytes);
-    return shape;
-}
-
 ov::Tensor loadTensor(const ov::element::Type& precision, const ov::Shape& shape, const std::string& filePath) {
     ov::Tensor tensor(precision, shape);
 
@@ -1747,27 +1724,6 @@ static Parsed parseSide(const ov::Tensor& kp, const ov::Tensor& mt, const ov::Te
     return p;
 }
 
-static double pearson(const std::vector<double>& a, const std::vector<double>& b) {
-    const size_t n = a.size();
-    if (n < 2) {
-        return 0.0;
-    }
-    double ma = 0.0, mb = 0.0;
-    for (size_t i = 0; i < n; ++i) {
-        ma += a[i];
-        mb += b[i];
-    }
-    ma /= static_cast<double>(n);
-    mb /= static_cast<double>(n);
-    double sab = 0.0, saa = 0.0, sbb = 0.0;
-    for (size_t i = 0; i < n; ++i) {
-        sab += (a[i] - ma) * (b[i] - mb);
-        saa += (a[i] - ma) * (a[i] - ma);
-        sbb += (b[i] - mb) * (b[i] - mb);
-    }
-    return (saa == 0.0 || sbb == 0.0) ? 0.0 : sab / std::sqrt(saa * sbb);
-}
-
 static size_t percentile(std::vector<size_t> v, double q) {
     std::sort(v.begin(), v.end());
     return v.empty() ? 0 : v[static_cast<size_t>(q * static_cast<double>(v.size() - 1))];
@@ -1926,17 +1882,11 @@ bool alignLightGlueOutputs(TensorMap& outputs, TensorMap& references, LayoutMap&
     ov::Tensor mtAligned(ov::element::i64, ov::Shape{common.size(), 4});
     ov::Tensor scOutAligned(ov::element::f32, ov::Shape{common.size()});
     ov::Tensor scRefAligned(ov::element::f32, ov::Shape{common.size()});
-    std::vector<double> a, b;
     for (size_t i = 0; i < common.size(); ++i) {
         std::copy(common[i].begin(), common[i].end(), mtAligned.data<int64_t>() + i * 4);
         scRefAligned.data<float>()[i] = refKeyed.at(common[i]);
         scOutAligned.data<float>()[i] = outKeyed.at(common[i]);
-        a.push_back(refKeyed.at(common[i]));
-        b.push_back(outKeyed.at(common[i]));
     }
-    std::cout << "Align stage 3 - scores of the " << common.size() << " common matches: Pearson r = " << std::fixed
-              << std::setprecision(6) << pearson(a, b) << std::defaultfloat
-              << " (cosine is high for any positive scores, use this with the metric below)" << std::endl;
 
     outputs[names[0]] = kpAligned;
     references[names[0]] = kpAligned;
@@ -3267,15 +3217,7 @@ static int runSingleImageTest() {
                     std::cout << "Load reference output #" << outputInd << " from " << blobFileFullPath << " as "
                               << precision << std::endl;
 
-                    // With --align_outputs the reference may have a different row count than the device output
-                    ov::Shape referenceShape = shape;
-                    if (!FLAGS_align_outputs.empty()) {
-                        const auto alignNames = splitStringList(FLAGS_align_outputs, ';');
-                        if (std::find(alignNames.begin(), alignNames.end(), tensorName) != alignNames.end()) {
-                            referenceShape = shapeFromReferenceFile(precision, shape, blobFileFullPath);
-                        }
-                    }
-                    referenceTensors.emplace(tensorName, loadTensor(precision, referenceShape, blobFileFullPath));
+                    referenceTensors.emplace(tensorName, loadTensor(precision, shape, blobFileFullPath));
 
                     // Determine the output layout
                     outputLayouts.emplace(
@@ -3418,27 +3360,30 @@ static int runSingleImageTest() {
 
                 auto testFunc = testMethodsIt->second;
 
-                // Optional alignment of keypoints / matches / match scores before the metric is applied
-                bool alignOk = true;
-                bool alignedTensorsReady = true;
-                if (!FLAGS_align_outputs.empty()) {
-                    if (mode != "nrmse" && mode != "cosim") {
-                        std::cout << "--align_outputs is supported with '--mode nrmse' or '--mode cosim' only"
-                                  << std::endl;
-                        return EXIT_FAILURE;
-                    }
-                    alignOk = alignLightGlueOutputs(filteredOutputTensors, filteredReferenceTensors,
-                                                    filteredOutputLayouts, alignedTensorsReady);
+                if (FLAGS_align_outputs.empty()) {
+                    auto [message, exitCode] = resultStatuses[testFunc(filteredOutputTensors, filteredReferenceTensors, filteredOutputLayouts)];
+                    std::cout << message << std::endl;
+                    return exitCode;
                 }
+
+                // --align_outputs: align keypoints / matches / match scores, then run the metric on the aligned tensors
+                if (mode != "nrmse" && mode != "cosim") {
+                    std::cout << "--align_outputs is supported with '--mode nrmse' or '--mode cosim' only"
+                              << std::endl;
+                    return EXIT_FAILURE;
+                }
+                bool alignedTensorsReady = true;
+                const bool alignOk = alignLightGlueOutputs(filteredOutputTensors, filteredReferenceTensors,
+                                                           filteredOutputLayouts, alignedTensorsReady);
 
                 // The metric is reported whenever it can run on the aligned tensors, even if the overlap check
                 // failed, so that the numbers are visible. If the alignment could not be built there is nothing
                 // meaningful to compare.
                 const bool metricOk = alignedTensorsReady &&
                                       testFunc(filteredOutputTensors, filteredReferenceTensors, filteredOutputLayouts);
-                auto [message, exitCode] = resultStatuses[alignOk && metricOk];
-                std::cout << message << std::endl;
-                return exitCode;
+                auto [alignMessage, alignExitCode] = resultStatuses[alignOk && metricOk];
+                std::cout << alignMessage << std::endl;
+                return alignExitCode;
             } else {
                 size_t outputInd = 0;
                 for (const auto& out : compiledModel.outputs()) {
