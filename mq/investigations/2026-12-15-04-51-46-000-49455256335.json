@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-15-04-51-46-000-49455256335",
+  "timestamp": "2026-12-15T04:51:46Z",
+  "run_id": "49455256335",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49455256335",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "41015",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41015",
+  "author": "andrew-k-park",
+  "category": "Code Issue",
+  "title": "Bidirectional paged attention fails iGPU reference comparison",
+  "signature": "smoke_paged_attention_feature_bidir paged_attention_feature_test matches_reference exceeds tolerance at index|Code Issue",
+  "signature_hash": "a28c280606e71e28",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "iGPU Tests (unit) / GPU",
+      "conclusion": "failure",
+      "symptom": "OpenVINO GPU unit Tests step: 1 failed, 30556 passed, 2417 skipped; runner exit 255."
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Aggregate status check exits 1 because the iGPU job failed; no independent failure."
+    }
+  ],
+  "key_errors": [
+    "[ RUN      ] smoke_paged_attention_feature_bidir/paged_attention_feature_test.matches_reference/6",
+    "src/plugins/intel_gpu/tests/unit/test_cases/paged_attention_gpu_test.h:2553: Failure",
+    "The difference between mem_ptr[i] and std::get<0>(ref_data)[i] is 0.0088043212890625, which exceeds tolerance, where",
+    "mem_ptr[i] evaluates to 0.0081329345703125, std::get<0>(ref_data)[i] evaluates to 0.016937255859375, and tolerance evaluates to 0.0020000000949949026. at index=147552",
+    "ERROR:test_parallel_runner:Run is not successful",
+    "##[error]Process completed with exit code 255."
+  ],
+  "root_cause": "The GPU output for smoke_paged_attention_feature_bidir/paged_attention_feature_test.matches_reference/6 (FP16) differs from PagedAttentionReference by 0.0088 at index 147552, against a 0.002 tolerance. The same case and assertion failed on PRs 38866, 40597 and 39721 with different magnitudes and indices. PR 41015 changes the rope_opt RoPE kernel (ocl_v2) and rope_gpu_test.cpp; neither the failing test header nor the paged-attention SDPA path references rope_opt, so no direct causal link from the diff is visible. The root cause is not confirmed. The most likely explanation is a pre-existing numerical or kernel-selection issue in bidirectional paged attention on iGPU that predates this PR.",
+  "reproduction_steps": "On an Intel iGPU, build ov_gpu_unit_tests at merge-group SHA bd4b7029ac430ee25972705b4c42e7a829ee48d4 and on master base. Run ./ov_gpu_unit_tests --gtest_filter='smoke_paged_attention_feature_bidir/paged_attention_feature_test.matches_reference/6' --gtest_repeat=20 on both. Not run during this investigation.",
+  "recommended_actions": [
+    "Run the failing case in isolation with --gtest_repeat on the merge-group SHA and on the master base to determine whether the failure is deterministic and whether it predates PR 41015.",
+    "Track this as a GPU correctness issue for bidirectional paged attention rather than a PR-specific regression, since the case has failed on four PRs. Do not widen the 0.002 tolerance without error analysis.",
+    "If it reproduces, capture the selected kernel and intermediate tensors around failing index 147552 in an ENABLE_DEBUG_CAPS build."
+  ],
+  "prevention_strategies": "Add a small, seeded bidirectional paged-attention reference case to PR CI on iGPU that logs the failing index, selected kernel and absolute error on mismatch. Keep the case deterministic.",
+  "historical_context": "Matches pattern a28c280606e71e28. Prior hits: run 49270346478 (PR 39721, 2026-12-14, index 164609, abs error 0.0022), run 48771403555 (PR 40597, 2026-12-11) and run 48497220365 (PR 38866, 2026-12-10). No prior record documents a fix or a passing same-SHA retry. Only this run falls in the 12-hour recurrence window, so no recurring escalation."
+}
