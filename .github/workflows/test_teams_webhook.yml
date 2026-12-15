@@ -1,0 +1,43 @@
+name: TEMP Teams webhook token test
+
+# Temporary workflow: remove after verifying the Teams token propagation.
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/test_teams_webhook.yml'
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  send-teams-message:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Send test message to Teams
+        env:
+          TEAMS_WEBHOOK_URL: ${{ secrets.TEAMS_WEBHOOK_URL }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [[ -z "${TEAMS_WEBHOOK_URL}" ]]; then
+            echo "::error::TEAMS_WEBHOOK_URL secret is empty or not available in this context."
+            exit 1
+          fi
+          payload=$(jq -n --arg url "${RUN_URL}" --arg event "${GITHUB_EVENT_NAME}" --arg ts "$(date -u +%FT%TZ)" '{
+            "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+            type: "AdaptiveCard",
+            version: "1.4",
+            body: [
+              {type: "TextBlock", weight: "Bolder", text: "Teams webhook token test"},
+              {type: "TextBlock", wrap: true, text: ("Event: " + $event + ", time: " + $ts)}
+            ],
+            actions: [{type: "Action.OpenUrl", title: "View run", url: $url}]
+          }')
+          curl --fail-with-body --silent --show-error --max-time 30 \
+            -H "Content-Type: application/json" -d "${payload}" "${TEAMS_WEBHOOK_URL}"
