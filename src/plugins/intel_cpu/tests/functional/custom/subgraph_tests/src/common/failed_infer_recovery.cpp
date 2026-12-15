@@ -6,13 +6,16 @@
 
 #include <algorithm>
 #include <memory>
+#include <string>
 
 #include "common_test_utils/ov_tensor_utils.hpp"
 #include "common_test_utils/test_constants.hpp"
+#include "openvino/core/except.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/multiply.hpp"
+#include "openvino/op/op.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/relu.hpp"
@@ -21,6 +24,40 @@
 #include "openvino/op/softmax.hpp"
 #include "openvino/runtime/core.hpp"
 #include "openvino/runtime/exception.hpp"
+#include "openvino/runtime/properties.hpp"
+
+namespace ov::test {
+
+constexpr char execution_failure[] = "Injected failure after evaluating the dynamic prefix";
+constexpr float failing_input_sum = 36.0f;
+
+class ThrowOnSum : public ov::op::Op {
+public:
+    OPENVINO_OP("ThrowOnSum");
+
+    explicit ThrowOnSum(const ov::Output<ov::Node>& input) : Op({input}) {
+        constructor_validate_and_infer_types();
+    }
+
+    void validate_and_infer_types() override {
+        set_output_type(0, get_input_element_type(0), get_input_partial_shape(0));
+    }
+
+    std::shared_ptr<ov::Node> clone_with_new_inputs(const ov::OutputVector& inputs) const override {
+        check_new_args_count(this, inputs);
+        return std::make_shared<ThrowOnSum>(inputs[0]);
+    }
+
+    bool has_evaluate() const override {
+        return true;
+    }
+
+    bool evaluate(ov::TensorVector& outputs, const ov::TensorVector& inputs) const override {
+        OPENVINO_ASSERT(inputs[0].data<const float>()[0] != failing_input_sum, execution_failure);
+        inputs[0].copy_to(outputs[0]);
+        return true;
+    }
+};
 
 namespace {
 
@@ -52,12 +89,16 @@ std::shared_ptr<ov::Model> make_model(bool parallel_update) {
     return std::make_shared<ov::Model>(ov::OutputVector{output}, ov::ParameterVector{data, trigger});
 }
 
-ov::Tensor infer(ov::InferRequest& request, size_t rows) {
+void set_data(ov::InferRequest& request, size_t rows) {
     auto data = request.get_input_tensor(0);
     data.set_shape({rows, 4});
     for (size_t index = 0; index < data.get_size(); ++index) {
         data.data<float>()[index] = static_cast<float>(index + 1);
     }
+}
+
+ov::Tensor infer(ov::InferRequest& request, size_t rows) {
+    set_data(request, rows);
     auto trigger = request.get_input_tensor(1);
     trigger.set_shape({rows, 1});
     std::fill_n(trigger.data<float>(), rows, 0.0f);
@@ -84,6 +125,45 @@ TEST_P(FailedInferRecoveryCPUTest, ValidInferenceAfterShapeInferenceFailure) {
     ov::test::utils::compare(expected, infer(new_request, 1), 0.0, 0.0);
 }
 
+TEST_P(FailedInferRecoveryCPUTest, ValidInferenceAfterExecutionFailure) {
+    ov::Core core;
+    auto data = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{-1, 4});
+    auto relu = std::make_shared<ov::op::v0::Relu>(data);
+    auto checked_sum = std::make_shared<ThrowOnSum>(sum(relu));
+    ov::Output<ov::Node> output = std::make_shared<ov::op::v1::Add>(data, checked_sum);
+    if (GetParam()) {
+        for (size_t index = 0; index < 12; ++index) {
+            output = std::make_shared<ov::op::v8::Softmax>(output, 1);
+        }
+    }
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{output}, ov::ParameterVector{data});
+    const ov::AnyMap config{ov::hint::inference_precision(ov::element::f32),
+                            ov::inference_num_threads(2),
+                            ov::streams::num(1)};
+    auto request = core.compile_model(model, ov::test::utils::DEVICE_CPU, config).create_infer_request();
+    auto reference = core.compile_model(model, ov::test::utils::DEVICE_CPU, config).create_infer_request();
+    set_data(reference, 1);
+    reference.infer();
+    const auto expected = reference.get_output_tensor();
+
+    set_data(request, 1);
+    request.infer();
+    ov::test::utils::compare(expected, request.get_output_tensor(), 0.0, 0.0);
+
+    set_data(request, 2);
+    try {
+        request.infer();
+        FAIL() << "Expected an execution failure";
+    } catch (const ov::Exception& error) {
+        ASSERT_NE(std::string(error.what()).find(execution_failure), std::string::npos) << error.what();
+    }
+
+    set_data(request, 1);
+    request.infer();
+    ASSERT_EQ(expected.get_shape(), request.get_output_tensor().get_shape());
+    ov::test::utils::compare(expected, request.get_output_tensor(), 0.0, 0.0);
+}
+
 INSTANTIATE_TEST_SUITE_P(smoke_FailedInferRecovery,
                          FailedInferRecoveryCPUTest,
                          testing::Bool(),
@@ -92,3 +172,4 @@ INSTANTIATE_TEST_SUITE_P(smoke_FailedInferRecovery,
                          });
 
 }  // namespace
+}  // namespace ov::test
