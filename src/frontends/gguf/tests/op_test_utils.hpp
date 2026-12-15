@@ -87,11 +87,13 @@ public:
                     std::vector<TensorDesc> inputs,
                     std::vector<TensorDesc> extra_inputs,
                     TensorDesc output,
-                    std::map<std::string, ov::Any> attributes)
+                    std::map<std::string, ov::Any> attributes,
+                    std::vector<std::string> extra_outputs = {})
         : m_op_type(std::move(op_type)),
           m_inputs(std::move(inputs)),
           m_output(std::move(output)),
-          m_attributes(std::move(attributes)) {
+          m_attributes(std::move(attributes)),
+          m_extra_outputs(std::move(extra_outputs)) {
         converted_op_types().insert(m_op_type);
         for (const auto& in : m_inputs) {
             m_input_names.push_back(in.name);
@@ -135,7 +137,9 @@ public:
     }
 
     std::vector<std::string> get_output_names() const override {
-        return {m_output.name};
+        std::vector<std::string> names{m_output.name};
+        names.insert(names.end(), m_extra_outputs.begin(), m_extra_outputs.end());
+        return names;
     }
 
     const std::string& get_op_type() const override {
@@ -156,7 +160,7 @@ public:
         return m_model_extra_inputs;
     }
     std::vector<std::string> get_model_output_names() const override {
-        return {m_output.name};
+        return get_output_names();
     }
 
     // The optional model-scope accessors (get_model_extra_inputs, get_tokenizer_config) both
@@ -177,6 +181,7 @@ private:
     std::vector<TensorDesc> m_inputs;
     TensorDesc m_output;
     std::map<std::string, ov::Any> m_attributes;
+    std::vector<std::string> m_extra_outputs;
     std::vector<std::string> m_input_names;
     std::map<std::string, std::shared_ptr<ov::Node>> m_model_inputs;
     std::map<std::string, std::shared_ptr<ov::Node>> m_model_extra_inputs;
@@ -201,6 +206,11 @@ public:
         m_output = {name, type, shape};
         return *this;
     }
+    // Further outputs of a multi-output op, in order after `output`.
+    SingleOpBuilder& extra_output(const std::string& name) {
+        m_extra_outputs.push_back(name);
+        return *this;
+    }
     // Set a typed operation attribute (e.g. "scale", "eps", "swapped"), the way a real
     // decoder exposes ggml op_params to the translators.
     template <typename T>
@@ -219,7 +229,7 @@ public:
     std::shared_ptr<GgufDecoder> decoder() const {
         auto attrs = m_attributes;
         attrs.emplace("output_type", ov::Any(m_output.type));
-        return std::make_shared<SingleOpDecoder>(m_op_type, m_inputs, m_extra_inputs, m_output, attrs);
+        return std::make_shared<SingleOpDecoder>(m_op_type, m_inputs, m_extra_inputs, m_output, attrs, m_extra_outputs);
     }
 
     std::shared_ptr<ov::Model> build() const {
@@ -243,6 +253,7 @@ private:
     std::vector<TensorDesc> m_extra_inputs;
     TensorDesc m_output;
     std::map<std::string, ov::Any> m_attributes;
+    std::vector<std::string> m_extra_outputs;
 };
 
 // ── inference / comparison helpers ──────────────────────────────────────────────
@@ -267,12 +278,13 @@ inline ov::Tensor make_i64_tensor(const ov::Shape& shape, const std::vector<int6
     return tensor;
 }
 
-// Compile on CPU and run one inference with the given named inputs; return the single output.
+// Compile on CPU and run one inference with the given named inputs; return every output.
 //
 // Inference precision is requested as f32: these tests validate the converted graph against an fp32
 // reference, so request fp32 regardless of the plugin's performance-mode default
 // (e.g. bf16 on avx512_core_bf16 hosts or fp16 on ARM).
-inline ov::Tensor run_on_cpu(const std::shared_ptr<ov::Model>& model, const std::map<std::string, ov::Tensor>& inputs) {
+inline std::vector<ov::Tensor> run_all_on_cpu(const std::shared_ptr<ov::Model>& model,
+                                              const std::map<std::string, ov::Tensor>& inputs) {
     ov::Core core;
     auto compiled = core.compile_model(model, "CPU", ov::hint::inference_precision(ov::element::f32));
     auto req = compiled.create_infer_request();
@@ -280,7 +292,15 @@ inline ov::Tensor run_on_cpu(const std::shared_ptr<ov::Model>& model, const std:
         req.set_tensor(kv.first, kv.second);
     }
     req.infer();
-    return req.get_output_tensor(0);
+    std::vector<ov::Tensor> outputs;
+    for (const auto& output : compiled.outputs())
+        outputs.push_back(req.get_tensor(output));
+    return outputs;
+}
+
+// As run_all_on_cpu, returning the single output.
+inline ov::Tensor run_on_cpu(const std::shared_ptr<ov::Model>& model, const std::map<std::string, ov::Tensor>& inputs) {
+    return run_all_on_cpu(model, inputs).front();
 }
 
 // Default relative tolerance accounts for differences in platform-specific FP32 math kernels.
@@ -459,5 +479,17 @@ struct TemporaryGguf {
         std::filesystem::remove(path);
     }
 };
+
+// The block-sparse attention ops have plugin kernels on some platforms only (not on ARM CPUs).
+inline std::string unsupported_sparse_attention_op(const std::shared_ptr<ov::Model>& model,
+                                                   const std::string& device = "CPU") {
+    const auto supported = ov::Core().query_model(model, device);
+    for (const auto& node : model->get_ops()) {
+        const std::string type = node->get_type_name();
+        if ((type == "QSAIndexer" || type == "SparseAttention") && !supported.count(node->get_friendly_name()))
+            return type;
+    }
+    return {};
+}
 
 }  // namespace ov_gguf_test
