@@ -42,6 +42,12 @@ std::map<std::string, std::string> to_string_map(const ov::AnyMap& params) {
     for (const auto& [key, value] : params) {
         if (value.is<bool>()) {
             result.emplace(key, value.as<bool>() ? "YES" : "NO");
+        } else if (value.is<uint64_t>()) {
+            result.emplace(key, std::to_string(value.as<uint64_t>()));
+        } else if (value.is<int64_t>()) {
+            result.emplace(key, std::to_string(value.as<int64_t>()));
+        } else if (value.is<int>()) {
+            result.emplace(key, std::to_string(value.as<int>()));
         } else {
             result.emplace(key, value.as<std::string>());
         }
@@ -49,7 +55,7 @@ std::map<std::string, std::string> to_string_map(const ov::AnyMap& params) {
     return result;
 }
 
-std::vector<std::size_t> parse_buckets(const std::string& csv, const char* option) {
+std::vector<std::size_t> parse_buckets(const std::string& csv, const char* option, bool allow_empty = false) {
     std::vector<std::size_t> buckets;
     std::stringstream ss(csv);
     std::string item;
@@ -74,7 +80,7 @@ std::vector<std::size_t> parse_buckets(const std::string& csv, const char* optio
                         "'");
         buckets.push_back(static_cast<std::size_t>(value));
     }
-    OPENVINO_ASSERT(!buckets.empty(), option, " must list at least one size, got '", csv, "'");
+    OPENVINO_ASSERT(allow_empty || !buckets.empty(), option, " must list at least one size, got '", csv, "'");
     std::sort(buckets.begin(), buckets.end());
     return buckets;
 }
@@ -228,6 +234,51 @@ std::size_t fold_key_padding_mask(const std::shared_ptr<ov::Model>& model) {
     return count;
 }
 
+// Redirects present.* Results from Concat(past_key_values.*, new_kv) to new_kv alone: the past rows are
+// already held by the caller and reassembled on crop, avoiding [1, K, P+S, D] device output buffers
+std::size_t output_new_kv_only(const std::shared_ptr<ov::Model>& model) {
+    std::size_t count = 0;
+    for (const auto& result : model->get_results()) {
+        auto out = result->input_value(0);
+        if (!ov::npuw::bagel::port_has_prefix(out, "present.")) {
+            continue;
+        }
+        const auto concat = ov::as_type_ptr<ov::op::v0::Concat>(out.get_node_shared_ptr());
+        if (!concat || concat->get_input_size() != 2) {
+            continue;
+        }
+        const auto& rank = concat->get_output_partial_shape(0).rank();
+        if (rank.is_dynamic() || rank.get_length() != 4) {
+            continue;
+        }
+        const auto axis = concat->get_axis() < 0 ? concat->get_axis() + 4 : concat->get_axis();
+        if (axis != 2) {
+            continue;
+        }
+        const auto past = concat->input_value(0);
+        if (!ov::as_type_ptr<ov::op::v0::Parameter>(past.get_node_shared_ptr()) ||
+            !ov::npuw::bagel::port_has_prefix(past, "past_key_values.")) {
+            continue;
+        }
+        auto new_kv = concat->input_value(1);
+        std::unordered_set<std::string> moved_names;
+        std::unordered_set<std::string> kept_names;
+        for (const auto& name : out.get_names()) {
+            if (name.rfind("present.", 0) == 0) {
+                moved_names.insert(name);
+            } else {
+                kept_names.insert(name);
+            }
+        }
+        out.get_tensor().set_names(kept_names);
+        new_kv.get_tensor().add_names(moved_names);
+        result->input(0).replace_source_output(new_kv);
+        result->validate_and_infer_types();
+        ++count;
+    }
+    return count;
+}
+
 std::size_t pick_bucket(const std::vector<std::size_t>& buckets, std::size_t n, const char* what) {
     const auto it = std::lower_bound(buckets.begin(), buckets.end(), n);
     OPENVINO_ASSERT(it != buckets.end(), "NPUW_BAGEL: ", what, " ", n, " exceeds the largest bucket ", buckets.back());
@@ -301,9 +352,13 @@ ov::npuw::BagelCompiledModel::BagelCompiledModel(const std::shared_ptr<ov::Model
     m_inner_props.insert(defaults.begin(), defaults.end());
     m_cfg.parseEnvVars();
     m_cfg.update(to_string_map(bagel_props));
-    m_seq_buckets = parse_buckets(m_cfg.get<::intel_npu::NPUW_BAGEL_SEQ_BUCKETS>(), "NPUW_BAGEL_SEQ_BUCKETS");
-    const auto decode_bucket = std::lower_bound(m_seq_buckets.begin(), m_seq_buckets.end(), 2);
-    m_decode_seq_bucket = decode_bucket == m_seq_buckets.end() ? m_seq_buckets.back() : *decode_bucket;
+    m_seq_buckets = parse_buckets(m_cfg.get<::intel_npu::NPUW_BAGEL_SEQ_BUCKETS>(), "NPUW_BAGEL_SEQ_BUCKETS", true);
+    if (m_seq_buckets.empty()) {
+        m_decode_seq_bucket = 2;
+    } else {
+        const auto decode_bucket = std::lower_bound(m_seq_buckets.begin(), m_seq_buckets.end(), 2);
+        m_decode_seq_bucket = decode_bucket == m_seq_buckets.end() ? m_seq_buckets.back() : *decode_bucket;
+    }
     m_kv_buckets = parse_buckets(m_cfg.get<::intel_npu::NPUW_BAGEL_KV_BUCKETS>(), "NPUW_BAGEL_KV_BUCKETS");
     m_fold_mask = m_cfg.get<::intel_npu::NPUW_BAGEL_FOLD_MASK>();
     LOG_INFO("BagelCompiledModel: " << model->get_friendly_name() << " in "
@@ -312,10 +367,23 @@ ov::npuw::BagelCompiledModel::BagelCompiledModel(const std::shared_ptr<ov::Model
 }
 
 std::size_t ov::npuw::BagelCompiledModel::seq_bucket(std::size_t n) const {
+    if (m_seq_buckets.empty()) {
+        // Shape-agnostic auto-alignment: keep decode at 2 (with logits), coalesce short text prefills
+        // into 256, and align larger bidirectional blocks (ViT) to 128 so any image resolution fits tightly
+        if (n <= 2) {
+            return 2;
+        }
+        if (n <= 256) {
+            return 256;
+        }
+        constexpr std::size_t kAlign = 128;
+        return ((n + kAlign - 1) / kAlign) * kAlign;
+    }
     return pick_bucket(m_seq_buckets, n, "sequence length");
 }
 
 std::size_t ov::npuw::BagelCompiledModel::kv_bucket(std::size_t n) const {
+    std::lock_guard<std::mutex> lock(m_mutex);
     return pick_bucket(m_kv_buckets, n, "KV length");
 }
 
@@ -331,6 +399,9 @@ ov::SoPtr<ov::ICompiledModel> ov::npuw::BagelCompiledModel::compile_variant(
         const auto converted = convert_index_copy_to_scatter_update(model);
         LOG_INFO("BagelCompiledModel: converted " << converted << " index_copy ScatterElementsUpdate ops of variant "
                                                   << tag << " to ScatterUpdate");
+        const auto trimmed = output_new_kv_only(model);
+        LOG_INFO("BagelCompiledModel: trimmed " << trimmed << " present KV outputs of variant " << tag
+                                                << " to new tokens only");
     }
     if (fold_mask) {
         const auto folded = fold_key_padding_mask(model);
@@ -429,7 +500,14 @@ void ov::npuw::BagelCompiledModel::set_property(const ov::AnyMap& properties) {
     // Variants are NPUW compiled models, which accept only a few properties after compilation. The check comes
     // first and works the same before and after a variant exists, so a rejected value never changes the
     // properties later variants are compiled with
+    std::optional<std::vector<std::size_t>> new_kv_buckets;
+    ov::AnyMap inner_updates;
+    const auto kv_buckets_key = ov::intel_npu::npuw::bagel::kv_buckets.name();
     for (const auto& item : properties) {
+        if (item.first == kv_buckets_key) {
+            new_kv_buckets = parse_buckets(item.second.as<std::string>(), kv_buckets_key);
+            continue;
+        }
         OPENVINO_ASSERT(ov::npuw::CompiledModel::is_runtime_mutable_property(item.first),
                         "NPUW_BAGEL: '",
                         item.first,
@@ -437,16 +515,22 @@ void ov::npuw::BagelCompiledModel::set_property(const ov::AnyMap& properties) {
         if (item.first == ov::hint::model_priority.name()) {
             static_cast<void>(item.second.as<ov::hint::Priority>());
         }
+        inner_updates.emplace(item.first, item.second);
     }
     std::lock_guard<std::mutex> lock(m_mutex);
-    for (auto& item : m_lm_variants) {
-        item.second->set_property(properties);
+    if (new_kv_buckets) {
+        m_kv_buckets = std::move(*new_kv_buckets);
     }
-    for (auto& item : m_shape_variants) {
-        item.second->set_property(properties);
-    }
-    for (const auto& [key, value] : properties) {
-        m_inner_props[key] = value;
+    if (!inner_updates.empty()) {
+        for (auto& item : m_lm_variants) {
+            item.second->set_property(inner_updates);
+        }
+        for (auto& item : m_shape_variants) {
+            item.second->set_property(inner_updates);
+        }
+        for (const auto& [key, value] : inner_updates) {
+            m_inner_props[key] = value;
+        }
     }
 }
 

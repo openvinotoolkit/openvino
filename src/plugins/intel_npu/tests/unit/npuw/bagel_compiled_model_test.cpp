@@ -418,6 +418,18 @@ TEST_F(BagelCompiledModelTest, LengthsAreRoundedUpToTheConfiguredBuckets) {
     EXPECT_ANY_THROW(compiled->kv_bucket(17));
 }
 
+TEST_F(BagelCompiledModelTest, EmptySeqBucketsAutoAlignToShape) {
+    RecordingFactory recorder;
+    const auto compiled = create_compiled_model(make_lm_model(), {{kSeqBuckets, ""}}, recorder);
+
+    EXPECT_EQ(compiled->seq_bucket(1), 2u);
+    EXPECT_EQ(compiled->seq_bucket(2), 2u);
+    EXPECT_EQ(compiled->seq_bucket(9), 256u);
+    EXPECT_EQ(compiled->seq_bucket(256), 256u);
+    EXPECT_EQ(compiled->seq_bucket(1027), 1152u);  // 448x448 ViT
+    EXPECT_EQ(compiled->seq_bucket(1370), 1408u);  // 512x512 ViT
+}
+
 TEST_F(BagelCompiledModelTest, MaskFoldingNeedsSeveralGenerationTokens) {
     RecordingFactory recorder;
     const auto enabled = create_compiled_model(make_lm_model(), {{"NPUW_BAGEL_FOLD_MASK", "YES"}}, recorder);
