@@ -1,0 +1,20 @@
+{
+  "schema_version": "1.0",
+  "signature": "rpc failed curl 56 gnutls recv error in the pull function|Network",
+  "signature_hash": "11195d7784997a2f",
+  "title": "PyTorch Models tests fail: git clone of Shiaoming/ALIKED aborted by GnuTLS recv error (RPC failed, early EOF)",
+  "category": "Network",
+  "count": 1,
+  "first_seen": "2026-12-15T16:09:28Z",
+  "last_seen": "2026-12-15T16:09:28Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/49568228932"
+  ],
+  "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/41000"
+  ],
+  "recent_timestamps": [
+    "2026-12-15T16:09:28Z"
+  ],
+  "rerun_search_string": "RPC failed; curl 56 GnuTLS recv error"
+}

@@ -1,0 +1,50 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-15-16-09-28-193-49568228932",
+  "timestamp": "2026-12-15T16:09:28Z",
+  "run_id": "49568228932",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49568228932",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "41000",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41000",
+  "author": "v-Golubev",
+  "category": "Code Issue",
+  "title": "GGUFOps precision tests fail under f16 ConvertPrecision after implicit Mark+Align removal",
+  "signature": "gguf ops mulmatprecf32survivesf16compression im2colmatmulfusionpreservesprecisiondisable failed|Code Issue",
+  "signature_hash": "7cf4fe2abe6df4ea",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "C++ unit tests / C++ unit tests",
+      "conclusion": "failure",
+      "symptom": "GGUF frontend tests step fails: GGUFOps.MulMatPrecF32SurvivesF16Compression (f16 instead of f32) and GGUFOps.Im2colMatMulFusionPreservesPrecisionDisable (constant_folding.cpp:71 assert)"
+    },
+    {
+      "name": "PyTorch Models tests / PyTorch Models tests",
+      "conclusion": "failure",
+      "symptom": "PyTorch Models Tests Not Timm or Torchvision: git clone of Shiaoming/ALIKED from GitHub fails with GnuTLS recv error (transient network)"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Aggregate status gate exits 1 because the upstream jobs failed"
+    }
+  ],
+  "key_errors": [
+    "src/frontends/gguf/tests/test_ops.cpp:4783: Failure  Expected equality: matmul->get_output_element_type(0) Which is: f16  expected Which is: f32  prec_f32=1",
+    "C++ exception with description \"Check 'convert->constant_fold(replacements, convert->input_values())' failed at src/core/src/pass/constant_folding.cpp:71",
+    "[  FAILED  ] 2 tests, listed below: GGUFOps.MulMatPrecF32SurvivesF16Compression GGUFOps.Im2colMatMulFusionPreservesPrecisionDisable",
+    "error: RPC failed; curl 56 GnuTLS recv error (-54): Error in the pull function.",
+    "fatal: early EOF  fatal: fetch-pack: invalid index-pack output",
+    "FAILED install/tests/model_hub_tests/pytorch/test_keypoint_detectors.py::TestKeypointDetectorsConvertModel::test_convert_model[CPU-aliked-n16rot-3ch-256x320-trace]"
+  ],
+  "root_cause": "PR 41000 runs Mark+Align explicitly before ConvertPrecision. The GGUF precision test MulMatPrecF32SurvivesF16Compression observes f16 where f32 is expected, and Im2colMatMulFusionPreservesPrecisionDisable hits the OPENVINO_ASSERT at src/core/src/pass/constant_folding.cpp:71, which fires when Convert::constant_fold returns false inside the original-input-precision restore path. The likely cause is that the restore path now sees a non-constant input, but this was not verified against the PR diff. Both symptoms match the same signature recorded earlier today on Linux ARM64 run 49568228698 for this PR. Confidence is Medium because the PR diff was filtered by the integrity policy and the merge commit is not in the local clone, so the exact transformation line was not verified. The PyTorch failure is a separate transient network error: the git clone of Shiaoming/ALIKED dropped mid-transfer (GnuTLS recv error -54).",
+  "reproduction_steps": "Build the OpenVINO GGUF frontend unit tests at PR 41000 head fab51dfd8f5098c6d66863380990ff1acf9ce460 and run the gtest filter GGUFOps.MulMatPrecF32SurvivesF16Compression:GGUFOps.Im2colMatMulFusionPreservesPrecisionDisable. The test binary name was not verified in this run. The PyTorch failure needs GitHub network access to clone Shiaoming/ALIKED and is not reproducible offline.",
+  "recommended_actions": [
+    "Fix the GGUF precision regression in PR 41000: confirm that running Mark+Align before ConvertPrecision keeps matmul subgraphs in f32 (test GGUFOps.MulMatPrecF32SurvivesF16Compression), and that the original-input-precision restore path in constant_folding.cpp never calls constant_fold on a non-constant Convert input (GGUFOps.Im2colMatMulFusionPreservesPrecisionDisable).",
+    "After the GGUF fix, rerun the failed PyTorch job. The ALIKED clone failure is a transient GitHub/network error.",
+    "Do not propose a new rerunner pattern: GnuTLS recv error is already listed in .github/scripts/workflow_rerun/errors_to_look_for.json."
+  ],
+  "prevention_strategies": "Run the GGUF frontend and low-precision transformation tests locally before enqueueing PRs that change ConvertPrecision or Mark/Align ordering. Remove the runtime GitHub clone from the PyTorch model-hub ALIKED test path (pin or vendor the model code) so transient GitHub network errors stop failing unrelated PRs.",
+  "historical_context": "GGUF signature 7cf4fe2abe6df4ea was first recorded at 15:46 UTC today on Linux ARM64 run 49568228698 for PR 41000; this run is its second occurrence. Earlier ALIKED clone failures are recorded under bba899b95ab90f76 (SSL certificate verification, PR 37085). Related curl/RPC network signatures are 2b01e13eb8c2761f and a34cf8b1555a33e4. The GnuTLS recv error signature 11195d7784997a2f is new in this run, but its rerun string is already approved."
+}
