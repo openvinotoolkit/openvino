@@ -489,7 +489,7 @@ L2NormToRMSLastAxis::L2NormToRMSLastAxis(size_t max_work_group_size, const ov::e
     const bool f16_inference = inference_precision == ov::element::f16;
     const auto norm = last_axis_pattern(max_work_group_size, f16_inference ? ov::pass::pattern::consumers_count(1) : Predicate());
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](ov::pass::pattern::Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](ov::pass::pattern::Matcher& m) {
         if (transformation_callback(m.get_match_root()) || !keeps_x_shape(m, norm)) {
             return false;
         }
@@ -526,7 +526,7 @@ DisableFP16CompForL2NormRMS::DisableFP16CompForL2NormRMS() {
         "is_fused_l2_norm");
     auto rms_m = wrap_type<ov::op::internal::RMS>({any_input(), any_input()}, is_fused_l2_norm);
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](ov::pass::pattern::Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](ov::pass::pattern::Matcher& m) {
         const auto rms = ov::as_type_ptr<ov::op::internal::RMS>(m.get_match_root());
         auto& rt_info = rms->get_rt_info();
         const bool f16_candidate = rt_info.at(fused_l2_norm_key).as<bool>();
@@ -579,7 +579,7 @@ L2NormToRMSChannelAxis::L2NormToRMSChannelAxis(const ov::element::Type& inferenc
     auto zero_m = optional<v0::Convert>({wrap_type<v0::Constant>(is_uniform_constant(true))});
     auto root_m = optional<v1::Add>({weighted_m, zero_m}, applies_per_channel(), numpy);
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](Matcher& m) {
         const auto& pm = m.get_pattern_value_map();
         const auto root = m.get_match_root();
         if (transformation_callback(root)) {
