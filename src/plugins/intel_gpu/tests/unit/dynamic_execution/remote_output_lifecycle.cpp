@@ -11,6 +11,7 @@
 #include <intel_gpu/primitives/input_layout.hpp>
 #include <intel_gpu/primitives/reorder.hpp>
 #include <intel_gpu/primitives/resample.hpp>
+#include <intel_gpu/primitives/reshape.hpp>
 #include <intel_gpu/primitives/shape_of.hpp>
 
 namespace {
@@ -26,6 +27,12 @@ public:
                 : network(network), engine(network.get_engine()), output_allocation(output_allocation),
                     require_direct_output(require_direct_output), operation_id(operation_id) {}
 
+    template <typename T>
+    void set_values(const cldnn::memory::ptr& memory, const std::vector<T>& values) {
+        cldnn::mem_lock<T, cldnn::mem_lock_type::write> ptr(memory, network.get_stream());
+        std::copy(values.begin(), values.end(), ptr.begin());
+    }
+
     void run(const ov::Shape& input_shape,
              const ov::Shape& output_shape,
              const std::vector<float>& input_values,
@@ -35,14 +42,14 @@ public:
                bool is_remote = true) {
         SCOPED_TRACE("iteration " + std::to_string(iteration++));
            auto input = engine.allocate_memory({input_shape, cldnn::data_types::f32, cldnn::format::bfyx});
-        tests::set_values(input, input_values);
+        set_values(input, input_values);
         network.set_input_data("input", input);
 
         const auto output_layout = cldnn::layout{output_shape, cldnn::data_types::f32, cldnn::format::bfyx};
         auto destination = reuse_output ? engine.reinterpret_buffer(*last_output, output_layout)
                                         : engine.allocate_memory(output_layout, output_allocation);
         if (!reuse_output)
-            tests::set_values(destination, std::vector<float>(expected.size(), -99.f));
+            set_values(destination, std::vector<float>(expected.size(), -99.f));
         network.set_output_memory("output", destination, is_remote);
         auto outputs = network.execute();
         auto result = outputs.at("output").get_memory();
@@ -113,15 +120,15 @@ TEST_P(remote_output_lifecycle, gather) {
     auto indices = engine.allocate_memory({{6}, cldnn::data_types::i32, cldnn::format::bfyx});
     network.set_input_data("indices", indices);
     RemoteOutputLifecycle lifecycle(network, GetParam(), false);
-    tests::set_values(indices, std::vector<int32_t>{0, 1, 2, 3, 4, 5});
+    lifecycle.set_values(indices, std::vector<int32_t>{0, 1, 2, 3, 4, 5});
     lifecycle.run({1, 6}, {1, 6}, {1, 2, 3, 4, 5, 6}, {1, 2, 3, 4, 5, 6}, true);
-    tests::set_values(indices, std::vector<int32_t>{5, 4, 3, 2, 1, 0});
+    lifecycle.set_values(indices, std::vector<int32_t>{5, 4, 3, 2, 1, 0});
     lifecycle.run({1, 6}, {1, 6}, {7, 8, 9, 10, 11, 12}, {12, 11, 10, 9, 8, 7}, false);
-    tests::set_values(indices, std::vector<int32_t>{0, 1, 2, 3, 4, 5});
+    lifecycle.set_values(indices, std::vector<int32_t>{0, 1, 2, 3, 4, 5});
     lifecycle.run({1, 6}, {1, 6}, {2, 3, 4, 5, 6, 7}, {2, 3, 4, 5, 6, 7}, true, true);
-    tests::set_values(indices, std::vector<int32_t>{5, 4, 3, 2, 1, 0});
+    lifecycle.set_values(indices, std::vector<int32_t>{5, 4, 3, 2, 1, 0});
     lifecycle.run({1, 6}, {1, 6}, {3, 4, 5, 6, 7, 8}, {8, 7, 6, 5, 4, 3}, false, true);
-    tests::set_values(indices, std::vector<int32_t>{0, 1, 2, 3, 4, 5});
+    lifecycle.set_values(indices, std::vector<int32_t>{0, 1, 2, 3, 4, 5});
     lifecycle.run({1, 6}, {1, 6}, {4, 5, 6, 7, 8, 9}, {4, 5, 6, 7, 8, 9}, true, false, false);
 }
 
@@ -200,6 +207,45 @@ TEST_P(remote_output_lifecycle, resample) {
     lifecycle.run({1, 1, 2, 3}, {1, 1, 2, 3}, {2, 3, 4, 5, 6, 7}, {2, 3, 4, 5, 6, 7}, true, true);
     lifecycle.run({1, 1, 1, 6}, {1, 1, 2, 3}, {3, 4, 5, 6, 7, 8}, {3, 5, 7, 3, 5, 7}, false, true);
     lifecycle.run({1, 1, 2, 3}, {1, 1, 2, 3}, {4, 5, 6, 7, 8, 9}, {4, 5, 6, 7, 8, 9}, true, false, false);
+}
+
+// The first inference runs without bound output memory, the second binds remote memory to the output. The reshape is
+// skipped in both and only views the producer's output, so the producer has to write into the remote memory directly.
+TEST_P(remote_output_lifecycle, reshape_after_unbound_inference) {
+    auto& engine = tests::get_test_engine();
+    if (!engine.supports_allocation(GetParam())) {
+        GTEST_SKIP() << "Output allocation type is not supported";
+    }
+    const auto input_layout = cldnn::layout{ov::PartialShape{1, ov::Dimension(1, 6)}, cldnn::data_types::f32, cldnn::format::bfyx};
+    cldnn::topology topology(cldnn::input_layout("input", input_layout),
+                            cldnn::activation("producer", cldnn::input_info("input"), cldnn::activation_func::relu),
+                            cldnn::reshape("operation", cldnn::input_info("producer"), false, std::vector<int64_t>{1, -1, 1},
+                                           ov::PartialShape{1, ov::Dimension::dynamic(), 1}),
+                            cldnn::reorder("output", cldnn::input_info("operation"), cldnn::format::bfyx, cldnn::data_types::f32));
+    auto config = tests::get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    cldnn::network network(engine, topology, config);
+    ASSERT_TRUE(network.get_primitive("operation")->get_node().is_runtime_skippable());
+
+    auto input = engine.allocate_memory({{1, 6}, cldnn::data_types::f32, cldnn::format::bfyx});
+    const std::vector<float> values{1, 2, 3, 4, 5, 6};
+    tests::set_values(input, values);
+    network.set_input_data("input", input);
+    network.execute();
+    ASSERT_TRUE(network.get_primitive("operation")->can_be_optimized());
+
+    auto destination = engine.allocate_memory({{1, 6, 1}, cldnn::data_types::f32, cldnn::format::bfyx}, GetParam());
+    tests::set_values(destination, std::vector<float>(values.size(), -99.f));
+    network.set_output_memory("output", destination, true);
+    auto result = network.execute().at("output").get_memory();
+    EXPECT_TRUE(network.get_primitive("operation")->can_be_optimized());
+    EXPECT_TRUE(engine.is_the_same_buffer(*result, *destination));
+    EXPECT_TRUE(engine.is_the_same_buffer(network.get_primitive("producer")->output_memory(), *destination));
+    cldnn::mem_lock<float, cldnn::mem_lock_type::read> output(destination, network.get_stream());
+    for (size_t index = 0; index < values.size(); ++index) {
+        EXPECT_FLOAT_EQ(output[index], values[index]) << "index " << index;
+    }
 }
 
 INSTANTIATE_TEST_SUITE_P(smoke,

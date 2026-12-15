@@ -17,6 +17,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -24,6 +25,7 @@
 #include <map>
 #include <memory>
 #include <set>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -34,14 +36,18 @@
 #include "op_table.hpp"
 #include "openvino/core/model.hpp"
 #include "openvino/core/partial_shape.hpp"
+#include "openvino/core/type/bfloat16.hpp"
 #include "openvino/core/type/element_type.hpp"
+#include "openvino/core/type/float16.hpp"
 #include "openvino/core/visibility.hpp"
 #include "openvino/frontend/gguf/frontend.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/pass/serialize.hpp"
 #include "openvino/runtime/core.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "openvino/runtime/tensor.hpp"
 #include "openvino/util/file_util.hpp"
+#include "quant/gguf.hpp"
 
 // TEST_DATA_DIR is injected by CMakeLists.txt as an absolute path to the source-tree
 // test_data/ directory; used as a fallback when running from the build tree.
@@ -81,11 +87,13 @@ public:
                     std::vector<TensorDesc> inputs,
                     std::vector<TensorDesc> extra_inputs,
                     TensorDesc output,
-                    std::map<std::string, ov::Any> attributes)
+                    std::map<std::string, ov::Any> attributes,
+                    std::vector<std::string> extra_outputs = {})
         : m_op_type(std::move(op_type)),
           m_inputs(std::move(inputs)),
           m_output(std::move(output)),
-          m_attributes(std::move(attributes)) {
+          m_attributes(std::move(attributes)),
+          m_extra_outputs(std::move(extra_outputs)) {
         converted_op_types().insert(m_op_type);
         for (const auto& in : m_inputs) {
             m_input_names.push_back(in.name);
@@ -129,7 +137,9 @@ public:
     }
 
     std::vector<std::string> get_output_names() const override {
-        return {m_output.name};
+        std::vector<std::string> names{m_output.name};
+        names.insert(names.end(), m_extra_outputs.begin(), m_extra_outputs.end());
+        return names;
     }
 
     const std::string& get_op_type() const override {
@@ -150,7 +160,7 @@ public:
         return m_model_extra_inputs;
     }
     std::vector<std::string> get_model_output_names() const override {
-        return {m_output.name};
+        return get_output_names();
     }
 
     // The optional model-scope accessors (get_model_extra_inputs, get_tokenizer_config) both
@@ -171,6 +181,7 @@ private:
     std::vector<TensorDesc> m_inputs;
     TensorDesc m_output;
     std::map<std::string, ov::Any> m_attributes;
+    std::vector<std::string> m_extra_outputs;
     std::vector<std::string> m_input_names;
     std::map<std::string, std::shared_ptr<ov::Node>> m_model_inputs;
     std::map<std::string, std::shared_ptr<ov::Node>> m_model_extra_inputs;
@@ -195,6 +206,11 @@ public:
         m_output = {name, type, shape};
         return *this;
     }
+    // Further outputs of a multi-output op, in order after `output`.
+    SingleOpBuilder& extra_output(const std::string& name) {
+        m_extra_outputs.push_back(name);
+        return *this;
+    }
     // Set a typed operation attribute (e.g. "scale", "eps", "swapped"), the way a real
     // decoder exposes ggml op_params to the translators.
     template <typename T>
@@ -213,7 +229,7 @@ public:
     std::shared_ptr<GgufDecoder> decoder() const {
         auto attrs = m_attributes;
         attrs.emplace("output_type", ov::Any(m_output.type));
-        return std::make_shared<SingleOpDecoder>(m_op_type, m_inputs, m_extra_inputs, m_output, attrs);
+        return std::make_shared<SingleOpDecoder>(m_op_type, m_inputs, m_extra_inputs, m_output, attrs, m_extra_outputs);
     }
 
     std::shared_ptr<ov::Model> build() const {
@@ -237,6 +253,7 @@ private:
     std::vector<TensorDesc> m_extra_inputs;
     TensorDesc m_output;
     std::map<std::string, ov::Any> m_attributes;
+    std::vector<std::string> m_extra_outputs;
 };
 
 // ── inference / comparison helpers ──────────────────────────────────────────────
@@ -261,12 +278,13 @@ inline ov::Tensor make_i64_tensor(const ov::Shape& shape, const std::vector<int6
     return tensor;
 }
 
-// Compile on CPU and run one inference with the given named inputs; return the single output.
+// Compile on CPU and run one inference with the given named inputs; return every output.
 //
 // Inference precision is requested as f32: these tests validate the converted graph against an fp32
 // reference, so request fp32 regardless of the plugin's performance-mode default
 // (e.g. bf16 on avx512_core_bf16 hosts or fp16 on ARM).
-inline ov::Tensor run_on_cpu(const std::shared_ptr<ov::Model>& model, const std::map<std::string, ov::Tensor>& inputs) {
+inline std::vector<ov::Tensor> run_all_on_cpu(const std::shared_ptr<ov::Model>& model,
+                                              const std::map<std::string, ov::Tensor>& inputs) {
     ov::Core core;
     auto compiled = core.compile_model(model, "CPU", ov::hint::inference_precision(ov::element::f32));
     auto req = compiled.create_infer_request();
@@ -274,7 +292,15 @@ inline ov::Tensor run_on_cpu(const std::shared_ptr<ov::Model>& model, const std:
         req.set_tensor(kv.first, kv.second);
     }
     req.infer();
-    return req.get_output_tensor(0);
+    std::vector<ov::Tensor> outputs;
+    for (const auto& output : compiled.outputs())
+        outputs.push_back(req.get_tensor(output));
+    return outputs;
+}
+
+// As run_all_on_cpu, returning the single output.
+inline ov::Tensor run_on_cpu(const std::shared_ptr<ov::Model>& model, const std::map<std::string, ov::Tensor>& inputs) {
+    return run_all_on_cpu(model, inputs).front();
 }
 
 // Default relative tolerance accounts for differences in platform-specific FP32 math kernels.
@@ -336,6 +362,37 @@ inline const cnpy::NpyArray& npz_array(const cnpy::npz_t& arrays, const std::str
     return it->second;
 }
 
+inline void quantize_weight(GgufWeightTable& weights, const std::string& name, GgufTensorType type) {
+    const auto source = weights.at(name).data;
+    OPENVINO_ASSERT(source.get_element_type() == ov::element::f32);
+    const auto* values = source.data<const float>();
+    GgufWeight result;
+    result.shape = source.get_shape();
+    result.qtype = type;
+    result.source_name = name;
+    if (type == GGUF_TYPE_BF16) {
+        ov::Tensor converted(ov::element::bf16, source.get_shape());
+        std::transform(values, values + source.get_size(), converted.data<ov::bfloat16>(), [](float value) {
+            return ov::bfloat16(value);
+        });
+        result.data = std::move(converted);
+    } else {
+        OPENVINO_ASSERT(type == GGUF_TYPE_Q8_0 && !source.get_shape().empty() && source.get_shape().back() % 32 == 0);
+        ov::Tensor packed(ov::element::u8, {source.get_size() / 32 * 34});
+        for (size_t group = 0; group < source.get_size() / 32; ++group) {
+            std::array<int8_t, 32> codes;
+            ov::float16 scale;
+            quantize_row_q8_0_c(values + group * 32, codes.size(), codes.data(), scale);
+            const auto bits = scale.to_bits();
+            auto* block = packed.data<uint8_t>() + group * 34;
+            std::memcpy(block, &bits, sizeof(bits));
+            std::memcpy(block + sizeof(bits), codes.data(), codes.size());
+        }
+        result.data = std::move(packed);
+    }
+    weights.at(name) = std::move(result);
+}
+
 // Normalized MSE, the acceptance metric for the accuracy fixtures: sum((a-e)^2) / sum(e^2).
 class Nmse {
 public:
@@ -360,6 +417,18 @@ private:
     bool m_finite = true;
 };
 
+// Last-position logits of each sequence: [batch, seq, vocab] -> batch * vocab values.
+inline std::vector<float> last_position_logits(const ov::Tensor& logits) {
+    const auto& shape = logits.get_shape();
+    const size_t seq = shape[1], vocab = shape[2];
+    std::vector<float> rows;
+    for (size_t b = 0; b < shape[0]; ++b) {
+        const float* row = logits.data<const float>() + (b * seq + seq - 1) * vocab;
+        rows.insert(rows.end(), row, row + vocab);
+    }
+    return rows;
+}
+
 inline Nmse nmse(const float* actual, const float* expected, size_t count) {
     Nmse result;
     for (size_t i = 0; i < count; ++i)
@@ -371,6 +440,28 @@ inline void expect_nmse_below(const Nmse& metric, double limit, const std::strin
     ASSERT_TRUE(metric.all_finite()) << context;
     ASSERT_GT(metric.reference_norm(), 1e-12) << context;
     EXPECT_LT(metric.value(), limit) << context;
+}
+
+// Round-trips a model through in-memory IR serialization.
+inline std::shared_ptr<ov::Model> reload_ir_model(const std::shared_ptr<ov::Model>& model) {
+    std::stringstream xml, weights;
+    ov::pass::Serialize(xml, weights).run_on_model(model);
+    const auto bytes = weights.str();
+    ov::Tensor constants(ov::element::u8, {bytes.size()});
+    if (!bytes.empty())
+        std::memcpy(constants.data(), bytes.data(), bytes.size());
+    return ov::Core{}.read_model(xml.str(), constants);
+}
+
+// GGUFMakeStateful keeps extra leading convolution taps; returns the trailing `taps` per channel.
+inline ov::Tensor trailing_conv_taps(const ov::Tensor& state, size_t channels, size_t taps) {
+    const auto stride = state.get_size() / channels;
+    ov::Tensor logical(ov::element::f32, {channels, taps});
+    for (size_t channel = 0; channel < channels; ++channel)
+        std::copy_n(state.data<const float>() + channel * stride + stride - taps,
+                    taps,
+                    logical.data<float>() + channel * taps);
+    return logical;
 }
 
 // The GGUF bytes a reference npz stores as "model", written to a temporary file for its lifetime.
@@ -388,5 +479,17 @@ struct TemporaryGguf {
         std::filesystem::remove(path);
     }
 };
+
+// The block-sparse attention ops have plugin kernels on some platforms only (not on ARM CPUs).
+inline std::string unsupported_sparse_attention_op(const std::shared_ptr<ov::Model>& model,
+                                                   const std::string& device = "CPU") {
+    const auto supported = ov::Core().query_model(model, device);
+    for (const auto& node : model->get_ops()) {
+        const std::string type = node->get_type_name();
+        if ((type == "QSAIndexer" || type == "SparseAttention") && !supported.count(node->get_friendly_name()))
+            return type;
+    }
+    return {};
+}
 
 }  // namespace ov_gguf_test

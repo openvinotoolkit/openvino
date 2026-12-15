@@ -5,6 +5,9 @@
 #include "intel_gpu/plugin/program_builder.hpp"
 #include "transformations/utils/utils.hpp"
 
+#include <cstdint>
+#include <limits>
+
 #include "openvino/op/tanh.hpp"
 #include "openvino/op/elu.hpp"
 #include "openvino/op/sigmoid.hpp"
@@ -45,6 +48,7 @@
 #include "openvino/op/round.hpp"
 
 #include "intel_gpu/primitives/activation.hpp"
+#include "intel_gpu/primitives/reshape.hpp"
 
 namespace ov::intel_gpu {
 
@@ -88,6 +92,26 @@ static void CreatePReluOp(ProgramBuilder& p, const std::shared_ptr<ov::op::v0::P
     } else if (out_shape.size() >= 2) {
         auto inputs = p.GetInputInfo(op);
         std::string layerName = layer_type_name_ID(op);
+        // Align a runtime slope to the output rank as ops/constant.cpp does for constant slopes; a [C] slope stays per channel
+        if (!slope_node && slope_shape.is_static() && out_shape.rank().is_static() && slope_shape.size() < out_shape.size()) {
+            const auto slope_dims = slope_shape.to_shape();
+            ov::Shape aligned_slope_shape(out_shape.size(), 1);
+            const bool is_per_channel_vector =
+                slope_dims.size() == 1 && out_shape[1].is_static() && slope_dims[0] == static_cast<size_t>(out_shape[1].get_length());
+            if (is_per_channel_vector) {
+                aligned_slope_shape[1] = slope_dims[0];
+            } else {
+                const auto offset = aligned_slope_shape.size() - slope_dims.size();
+                for (size_t i = 0; i < slope_dims.size(); ++i) {
+                    aligned_slope_shape[offset + i] = slope_dims[i];
+                }
+            }
+
+            const auto reshape_name = layerName + "_slope_reshape";
+            const std::vector<int64_t> pattern(aligned_slope_shape.begin(), aligned_slope_shape.end());
+            p.add_primitive(*op, cldnn::reshape(reshape_name, inputs[1], false, pattern, ov::PartialShape(aligned_slope_shape)));
+            inputs[1].pid = reshape_name;
+        }
         auto activationPrimitive = cldnn::activation(layerName,
                                                      inputs[0],
                                                      inputs[1].pid,
@@ -100,6 +124,9 @@ static void CreateClampOp(ProgramBuilder& p, const std::shared_ptr<ov::op::v0::C
     double min = op->get_min();
     double max = op->get_max();
     if (op->get_output_element_type(0) == ov::element::i32) {
+        // Precision conversion preserves Clamp attributes, including i64 lower bounds.
+        // INT32_MIN is exactly representable as float and avoids an out-of-range convert_int.
+        min = std::max<double>(std::numeric_limits<int32_t>::lowest(), min);
         // Currently jitter saves all compile time constant as floats
         // and we have a code like that: (int)(as_float(0x4f000000))
         // So values in range (2147483583.0, 2147483647.0] are converted to  2147483648.0 due to fp32 representation error
@@ -255,7 +282,7 @@ static void CreateSwishOp(ProgramBuilder& p, const std::shared_ptr<ov::op::v4::S
             OPENVINO_THROW("Unsupported parameter type in ", op->get_friendly_name(), " (", op->get_type_name(), ")");
         }
     } else {
-        CreateUnaryEltwiseOp(p, op, cldnn::activation_func::swish, {1.0f});
+        CreateUnaryEltwiseOp(p, op, cldnn::activation_func::swish, {1.0F});
     }
 }
 
