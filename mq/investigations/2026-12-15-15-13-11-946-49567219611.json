@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-15-15-13-11-946-49567219611",
+  "timestamp": "2026-12-15T15:13:11Z",
+  "run_id": "49567219611",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49567219611",
+  "workflow_name": "Linux (Ubuntu 24.04, Python 3.12)",
+  "pr_number": "41017",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41017",
+  "author": "tiger100256-hu",
+  "category": "Code Issue",
+  "title": "Build fails: undeclared OV_CAPTURE_CPY_AND_THIS lambda capture (macro not defined on master)",
+  "signature": "'OV_CAPTURE_CPY_AND_THIS' was not declared in this scope|Code Issue",
+  "signature_hash": "dd17ac9a421ab56a",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build / Build",
+      "conclusion": "failure",
+      "symptom": "CMake build of openvino_transformations_obj fails: avg_pool_to_reduce.cpp uses undeclared OV_CAPTURE_CPY_AND_THIS and an uncaptured this"
+    },
+    {
+      "name": "ci/gha_overall_status_ubuntu_24",
+      "conclusion": "failure",
+      "symptom": "Aggregate status job fails because Build / Build failed"
+    }
+  ],
+  "key_errors": [
+    "avg_pool_to_reduce.cpp:60:43: error: 'OV_CAPTURE_CPY_AND_THIS' was not declared in this scope",
+    "avg_pool_to_reduce.cpp:62:36: error: 'this' was not captured for this lambda function",
+    "avg_pool_to_reduce.cpp:62:36: error: cannot call member function 'bool ov::pass::PassBase::transformation_callback(const std::shared_ptr<const ov::Node>&)' without object",
+    "ninja: build stopped: subcommand failed."
+  ],
+  "root_cause": "Merge-queue head fe15b8ea (master plus PR #41017) contains src/common/transformations/src/transformations/common_optimizations/avg_pool_to_reduce.cpp. Its AvgPoolToReduce constructor uses the lambda capture [OV_CAPTURE_CPY_AND_THIS] (line 60) and calls transformation_callback (line 62). The compiler reports the identifier as undeclared in this translation unit, so the lambda capture is invalid and the callback cannot call a member without this. A grep of the local checkout (13db25af, which predates the file) and a GitHub code search both found no definition of the macro; earlier investigations recorded it as undefined on master. PR #41017 only changes src/plugins/intel_cpu/src/nodes/executors/dnnl/dnnl_inner_product_gemm.cpp, so the defect is not introduced by this PR. The same signature has been recorded on PRs 40590, 40644, 40680, 40805 and 41000 since 2026-12-09, which points to a master-level breakage. The commit that introduced the macro use was not verified: the GitHub file read was blocked by the integrity policy and fetching the commit failed on SSL trust.",
+  "reproduction_steps": "Check out fe15b8ea8b9d894156c1c2e2fefb94545dc9b4e6, run grep -rn OV_CAPTURE_CPY_AND_THIS src (expect no definition), then build the openvino_transformations_obj target with -Werror on Linux with GCC to reproduce the errors at avg_pool_to_reduce.cpp:60-62.",
+  "recommended_actions": [
+    "On master, replace [OV_CAPTURE_CPY_AND_THIS] in avg_pool_to_reduce.cpp (around line 60) with an explicit [this] capture, after grepping whether the macro is meant to exist in a shared header.",
+    "Rebuild openvino_transformations_obj with -Werror to confirm the fix.",
+    "After the master fix lands, re-queue PR #41017. This PR's diff does not touch the failing file, so no change to it should be needed."
+  ],
+  "prevention_strategies": "Build the modified transformation target before merging changes to transformation sources. Capture this explicitly ([this]) in MatcherPass callbacks. Do not use macros that are not defined in the including translation unit or its headers.",
+  "historical_context": "Signature dd17ac9a421ab56a has 9 prior occurrences from 2026-12-09 to 2026-12-15 on PRs 40590, 40644, 40680, 40805 and 41000. Earlier records titled it 'macro not defined on master'. This run is occurrence 10."
+}

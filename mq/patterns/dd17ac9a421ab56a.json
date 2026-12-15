@@ -4,10 +4,11 @@
   "signature_hash": "dd17ac9a421ab56a",
   "title": "Build fails: undeclared OV_CAPTURE_CPY_AND_THIS lambda capture (macro not defined on master)",
   "category": "Code Issue",
-  "count": 9,
+  "count": 10,
   "first_seen": "2026-12-09T10:08:22Z",
-  "last_seen": "2026-12-15T14:46:24Z",
+  "last_seen": "2026-12-15T15:13:11Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/49567219611",
     "https://github.com/openvinotoolkit/openvino/actions/runs/49562300797",
     "https://github.com/openvinotoolkit/openvino/actions/runs/49552485192",
     "https://github.com/openvinotoolkit/openvino/actions/runs/49530871621",
@@ -19,6 +20,7 @@
     "https://github.com/openvinotoolkit/openvino/actions/runs/48274955918"
   ],
   "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/41017",
     "https://github.com/openvinotoolkit/openvino/pull/41000",
     "https://github.com/openvinotoolkit/openvino/pull/40644",
     "https://github.com/openvinotoolkit/openvino/pull/40805",
@@ -26,6 +28,7 @@
     "https://github.com/openvinotoolkit/openvino/pull/40590"
   ],
   "recent_timestamps": [
+    "2026-12-15T15:13:11Z",
     "2026-12-15T14:46:24Z",
     "2026-12-15T13:52:27Z",
     "2026-12-15T11:47:45Z"
