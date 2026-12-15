@@ -59,12 +59,15 @@ class CallerThreadStateGuard {
 public:
     // apply_mxcsr == false (no SSE on this host) skips both applying and restoring FTZ/DAZ.
     CallerThreadStateGuard(ov::intel_cpu::Config::DenormalsOptMode denormals_opt_mode,
-                           [[maybe_unused]] bool apply_mxcsr) {
+                           [[maybe_unused]] bool apply_mxcsr)
 #if OV_CPU_HAS_MXCSR_INTRINSICS
-        m_apply_mxcsr = apply_mxcsr;
+        // Snapshot MXCSR before the body mutates it.
+        : m_apply_mxcsr(apply_mxcsr),
+          m_mxcsr(apply_mxcsr ? _mm_getcsr() : 0U)
+#endif
+    {
+#if OV_CPU_HAS_MXCSR_INTRINSICS
         if (m_apply_mxcsr) {
-            // Snapshot before any mutation below.
-            m_mxcsr = _mm_getcsr();
             if (denormals_opt_mode == ov::intel_cpu::Config::DenormalsOptMode::DO_On) {
                 ov::intel_cpu::flush_to_zero(true);
                 ov::intel_cpu::denormals_as_zero(true);
@@ -98,8 +101,8 @@ public:
 
 private:
 #if OV_CPU_HAS_MXCSR_INTRINSICS
-    bool m_apply_mxcsr = false;
-    unsigned int m_mxcsr = 0;
+    bool m_apply_mxcsr;
+    unsigned int m_mxcsr;
 #endif
     // Member initializers run before the constructor body, so state is captured before any mutation.
 #if OV_THREAD == OV_THREAD_OMP
