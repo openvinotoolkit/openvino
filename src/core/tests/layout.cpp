@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include "layout_utils.hpp"
 #include "openvino/core/layout.hpp"
 
 #include "gtest/gtest.h"
@@ -202,4 +203,10 @@ TEST(layout, compare_string) {
     Layout l2 = l.to_string().c_str();
     EXPECT_EQ(l2, l);
     EXPECT_EQ("[H,W,C]", l2.to_string());
+}
+
+TEST(layout, find_permutation_fills_unnamed_dims) {
+    // Unnamed dims go through the "fill the rest" path of find_permutation
+    const auto perm = layout::utils::find_permutation(Layout("N?C?"), PartialShape{1, 2, 3, 4}, Layout("NC??"));
+    EXPECT_EQ(perm, (std::vector<int64_t>{0, 2, 1, 3}));
 }
