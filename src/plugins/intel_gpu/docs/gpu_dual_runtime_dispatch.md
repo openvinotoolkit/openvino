@@ -49,9 +49,9 @@ single-`location` registration.
 `ov::Core` asks each library which devices it can serve and how well, via a lightweight
 enumeration probe (no engine is constructed), then picks the best-scoring library per device:
 
-- **Level Zero** is preferred on **Xe2 and newer** GPUs that support ZE↔OCL interop
+- **Level Zero** is preferred on **Xe3 and newer** GPUs that support ZE↔OCL interop
   (`supports_leo`) — the better runtime there, without breaking OpenCL-interop applications.
-- **OpenCL** serves everything else: pre-Xe2 Intel GPUs (better runtime there), Xe2+ GPUs
+- **OpenCL** serves everything else: pre-Xe3 Intel GPUs (better runtime there), Xe3+ GPUs
   whose driver lacks interop, and all non-Intel GPUs. Level Zero is never selected for a
   non-Intel GPU.
 
