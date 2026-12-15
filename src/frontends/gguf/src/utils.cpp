@@ -451,6 +451,21 @@ int non_cont_dim(std::vector<size_t> ne, std::vector<size_t> nb) {
     return 0;
 }
 
+ov::Output<ov::Node> make_l2_norm_eps_under_sqrt(const ov::Output<ov::Node>& x, float eps) {
+    const auto axis = ov::op::v0::Constant::create(ov::element::i64, {1}, {-1});
+    ov::Output<ov::Node> value = x;
+    if (value.get_element_type() != ov::element::f32)
+        value = std::make_shared<ov::op::v0::Convert>(value, ov::element::f32);
+    const auto squares =
+        std::make_shared<ov::op::v1::ReduceSum>(std::make_shared<ov::op::v1::Multiply>(value, value), axis, true);
+    const auto norm = std::make_shared<ov::op::v0::Sqrt>(
+        std::make_shared<ov::op::v1::Add>(squares, ov::op::v0::Constant::create(ov::element::f32, {}, {eps})));
+    ov::Output<ov::Node> result = std::make_shared<ov::op::v1::Divide>(value, norm);
+    if (x.get_element_type() != ov::element::f32)
+        result = std::make_shared<ov::op::v0::Convert>(result, x.get_element_type());
+    return result;
+}
+
 ov::Output<ov::Node> make_l2_norm(const ov::Output<ov::Node>& x, float eps) {
     const auto axis = ov::op::v0::Constant::create(ov::element::i64, {1}, {-1});
     ov::Output<ov::Node> value = x;
@@ -495,6 +510,23 @@ std::shared_ptr<ov::Node> gather_dims(const ov::Output<ov::Node>& shape, const s
 
 std::shared_ptr<ov::Node> get_dimensions(const ov::Output<ov::Node>& output, const std::vector<int>& dims) {
     return gather_dims(std::make_shared<ov::op::v3::ShapeOf>(output), dims);
+}
+
+std::shared_ptr<ov::op::v0::Constant> i64s(const std::vector<int64_t>& values) {
+    return ov::op::v0::Constant::create(ov::element::i64, {values.size()}, values);
+}
+
+int64_t static_dim(const ov::Output<ov::Node>& value, int64_t axis, const char* what) {
+    const auto& shape = value.get_partial_shape();
+    FRONT_END_OP_CONVERSION_CHECK(shape.rank().is_static(), what, " requires a static rank");
+    const auto rank = shape.rank().get_length();
+    const auto dim = shape[axis < 0 ? rank + axis : axis];
+    FRONT_END_OP_CONVERSION_CHECK(dim.is_static(), what, " requires a static dimension ", axis);
+    return dim.get_length();
+}
+
+ov::Output<ov::Node> to_type(const ov::Output<ov::Node>& value, const ov::element::Type& type) {
+    return value.get_element_type() == type ? value : std::make_shared<ov::op::v0::Convert>(value, type)->output(0);
 }
 
 OutputVector rename_outputs_with_suffix(OutputVector outputs, const std::string& suffix) {
