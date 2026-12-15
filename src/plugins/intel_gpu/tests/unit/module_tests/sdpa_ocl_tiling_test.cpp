@@ -8,6 +8,7 @@
 #include <gtest/gtest.h>
 
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "test_utils.h"
@@ -172,11 +173,25 @@ bool xe3p_has_own_setting(const SDPAOclTilingRequest& r) {
 }  // namespace
 
 // Xe3p takes Xe3's tilings except for its own PA PREFILL and MIXED ones (at most 16 subgroups, 512 GRF); its MIXED
-// query tile follows the head count.
+// query tile follows the head count. d_max 32 and k != v keep Xe3's.
 TEST(SdpaOclTiling, Xe3pTakesXe3TilingsExceptPaPrefillAndMixed) {
     constexpr uint32_t grf512_bit = 1U << 11;
+    auto requests = stage_requests();
+    for (const auto& [k, v] : std::vector<std::pair<size_t, size_t>>{{32, 32}, {128, 64}, {64, 128}, {256, 128}, {512, 256}}) {
+        SDPAOclTilingRequest r;
+        r.k_head_size = k;
+        r.v_head_size = v;
+        r.stage = SDPAOclTilingStage::pa_prefill;
+        requests.push_back(r);
+        for (const int heads : {0, 1, 2}) {
+            r.stage = SDPAOclTilingStage::pa_mixed;
+            r.few_heads = heads == 1;
+            r.many_heads = heads == 2;
+            requests.push_back(r);
+        }
+    }
     size_t own = 0;
-    for (const auto& r : stage_requests()) {
+    for (const auto& r : requests) {
         SCOPED_TRACE(describe(r));
         SDPAOclTilingInfo xe3, xe3p;
         const bool ok3 = sdpa_ocl_describe_tiling(gpu_arch::xe3, r, xe3);
@@ -200,6 +215,37 @@ TEST(SdpaOclTiling, Xe3pTakesXe3TilingsExceptPaPrefillAndMixed) {
         }
     }
     EXPECT_GT(own, 0u);
+}
+
+// make_problem()'s PA MIXED head-count rules at their boundaries and one head above, and the Xe3p MIXED query tile they
+// give: few_heads while a 256-token chunk in 32-query workgroups of 16 subgroups is at most EUs * 4 threads, many_heads
+// once one in 128-query workgroups is more than EUs * 2.
+TEST(SdpaOclTiling, PaMixedHeadRuleBoundaries) {
+    struct boundary {
+        size_t eus, few_max, many_min;
+    };
+    for (const auto& b : std::vector<boundary>{{64, 2, 5}, {160, 5, 11}, {512, 16, 33}}) {
+        for (const size_t heads : {b.few_max, b.few_max + 1, b.many_min - 1, b.many_min}) {
+            SCOPED_TRACE("eus " + std::to_string(b.eus) + " heads " + std::to_string(heads));
+            SDPAOclTilingRequest r;
+            r.stage = SDPAOclTilingStage::pa_mixed;
+            r.few_heads = sdpa_ocl_pa_mixed_few_heads(heads, b.eus);
+            r.many_heads = sdpa_ocl_pa_mixed_many_heads(heads, b.eus);
+            EXPECT_EQ(r.few_heads, heads <= b.few_max);
+            EXPECT_EQ(r.many_heads, heads >= b.many_min);
+            for (const size_t h : {128, 256}) {
+                r.k_head_size = h;
+                r.v_head_size = h;
+                SDPAOclTilingInfo t;
+                ASSERT_TRUE(sdpa_ocl_describe_tiling(gpu_arch::xe3p, r, t));
+                if (h == 128) {
+                    EXPECT_EQ(t.kq_wg_tile_queries, heads >= b.many_min ? 128 : 64);
+                } else {
+                    EXPECT_EQ(t.kq_wg_tile_queries, heads <= b.few_max ? 32 : 64);
+                }
+            }
+        }
+    }
 }
 
 // Xe3 falls back to Xe2's tiling wherever it has none of its own, and xe_hpc takes Xe2's throughout.
