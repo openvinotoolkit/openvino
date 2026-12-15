@@ -46,6 +46,46 @@ TEST(ze_command_recorder, created_command_list_is_open) {
     ASSERT_EQ(cmd_list->get_status(), command_list_status::open);
 }
 
+TEST(ze_command_recorder, check_if_command_list_is_immediate) {
+    auto ctx = create_ze_test_context();
+    auto& stream = downcast<ze::ze_stream>(*ctx.ze_test_stream);
+    auto recorded_list = stream.get_recorder()->create_command_list();
+    ASSERT_NE(recorded_list, nullptr);
+    auto regular_list = std::dynamic_pointer_cast<ze::ze_command_list>(recorded_list);
+    ASSERT_NE(regular_list, nullptr);
+
+    EXPECT_TRUE(ze::is_command_list_immediate(stream.get_immediate_command_list()));
+    EXPECT_FALSE(ze::is_command_list_immediate(regular_list->resource()));
+}
+
+TEST(ze_command_recorder, detects_immediate_command_list_queue_type) {
+    auto ctx = create_ze_test_context();
+    auto engine = std::dynamic_pointer_cast<ze::ze_engine>(ctx.ze_test_engine);
+    ASSERT_NE(engine, nullptr);
+    auto config = ::tests::get_test_default_config(*engine);
+
+    for (const auto expected_type : {QueueTypes::in_order, QueueTypes::out_of_order}) {
+        SCOPED_TRACE(expected_type == QueueTypes::in_order ? "in_order" : "out_of_order");
+        ze_command_queue_desc_t desc = {};
+        desc.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC;
+        desc.ordinal = engine->get_device_info().compute_queue_group_ordinal;
+        desc.flags = expected_type == QueueTypes::in_order ? ZE_COMMAND_QUEUE_FLAG_IN_ORDER : 0;
+        desc.mode = ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS;
+        desc.priority = ZE_COMMAND_QUEUE_PRIORITY_NORMAL;
+
+        ze_command_list_handle_t handle = nullptr;
+        ASSERT_EQ(ze::zeCommandListCreateImmediate(engine->get_context().handle(),
+                                                    engine->get_device().handle(),
+                                                    &desc,
+                                                    &handle),
+                  ZE_RESULT_SUCCESS);
+        ASSERT_NE(handle, nullptr);
+        ze::ze_command_list_resource command_list(handle);
+        ze::ze_stream stream(*engine, config, command_list);
+        EXPECT_EQ(stream.get_queue_type(), expected_type);
+    }
+}
+
 TEST(ze_command_recorder, recording_swaps_stream_command_list) {
     auto ctx = create_ze_test_context();
     auto& ze_test_stream = downcast<ze::ze_stream>(*ctx.ze_test_stream);

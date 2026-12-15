@@ -78,6 +78,12 @@ converters; builders and validation differ. Registration or conversion alone nev
   Inspect tensor-type inventory rather than checkpoint names. Identical quantized weights do
   not rule out CPU arithmetic differences; exact expansions isolate them but do not waive the
   original parity gate. Shared exported-model layout does not imply identical media geometry.
+- **Graph regression catalog (every GGUF PR).** CI runs it non-blocking, so run
+  [graph_fingerprint.py](../../../src/frontends/gguf/tests/graph_regressions/README.md#check-and-update)
+  locally before opening or updating any PR that touches `src/frontends/gguf/` or transformations
+  used by `adapt_to_genai`, and after merging the base. Any changed case outside the intended
+  architectures/graphs is a defect to fix, not a reference to refresh. Report the changed groups
+  (or 0 changed) in the PR and follow the review policy for intended updates.
 - **Shared changes.** Translator, VIEW/`op_case` or shared block changes rerun
   `GGUFArchitectureAccuracy`, `GGUFArchConversion` and the mmproj suites, not just the target model.
 - **Long runs.** Redirect output to a file, keep the launched PID and stop only that process. Large quantized

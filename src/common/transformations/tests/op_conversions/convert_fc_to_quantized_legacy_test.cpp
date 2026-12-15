@@ -4,6 +4,8 @@
 
 #include "transformations/op_conversions/convert_fc_to_quantized_legacy.hpp"
 
+#include <gtest/gtest.h>
+
 #include <memory>
 #include <string>
 
@@ -13,8 +15,65 @@
 #include "openvino/op/constant.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/pass/manager.hpp"
 #include "ov_ops/fully_connected.hpp"
 #include "ov_ops/fully_connected_quantized_legacy.hpp"
+
+namespace {
+
+// X: [M, K] = [3, 4], W: [N, K] = [5, 4] (FullyConnected uses transpose_b), output: [M, N] = [3, 5].
+std::shared_ptr<ov::op::v0::Parameter> activations() {
+    return std::make_shared<ov::op::v0::Parameter>(ov::element::u8, ov::PartialShape{3, 4});
+}
+std::shared_ptr<ov::op::v0::Constant> weights() {
+    return ov::op::v0::Constant::create(ov::element::i8, ov::Shape{5, 4}, {1});
+}
+// Absent optional inputs (bias / zero-points) are passed as empty, dynamic-typed constants.
+std::shared_ptr<ov::op::v0::Constant> empty_dyn() {
+    return std::make_shared<ov::op::v0::Constant>(ov::element::dynamic, ov::Shape{0});
+}
+
+class ConvertFCToFCQuantizedLegacyTest : public TransformationTestsF {
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        manager.register_pass<ov::pass::ConvertFCToFCQuantizedLegacy>();
+    }
+};
+
+}  // namespace
+
+TEST_F(ConvertFCToFCQuantizedLegacyTest, RealScales) {
+    {
+        auto x = activations();
+        auto fc = std::make_shared<ov::op::internal::FullyConnected>(x, weights(), empty_dyn(), ov::element::f32);
+        auto scales = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, 5}, {0.5f});
+        auto mul = std::make_shared<ov::op::v1::Multiply>(fc, scales);
+        model = std::make_shared<ov::Model>(ov::OutputVector{mul}, ov::ParameterVector{x});
+    }
+    {
+        auto x = activations();
+        auto scales = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, 5}, {0.5f});
+        auto fc = std::make_shared<ov::op::internal::FullyConnectedQuantizedLegacy>(x,
+                                                                                    weights(),
+                                                                                    empty_dyn(),
+                                                                                    scales,
+                                                                                    empty_dyn(),
+                                                                                    ov::element::f32);
+        model_ref = std::make_shared<ov::Model>(ov::OutputVector{fc}, ov::ParameterVector{x});
+    }
+}
+
+// A Multiply by a non-real constant is not a dequantization, so the pass must leave it alone.
+TEST_F(ConvertFCToFCQuantizedLegacyTest, IntegralScalesNotConverted) {
+    auto x = activations();
+    // With no output_type override the FullyConnected emits its activation type (u8), so a plain
+    // Multiply after it takes a u8 constant.
+    auto fc = std::make_shared<ov::op::internal::FullyConnected>(x, weights(), empty_dyn());
+    auto scales = ov::op::v0::Constant::create(ov::element::u8, ov::Shape{1, 5}, {2});
+    auto mul = std::make_shared<ov::op::v1::Multiply>(fc, scales);
+    model = std::make_shared<ov::Model>(ov::OutputVector{mul}, ov::ParameterVector{x});
+}
 
 namespace {
 
@@ -26,8 +85,8 @@ struct ConvertFCToFCQuantizedLegacyParams {
     bool converted;
 };
 
-class ConvertFCToFCQuantizedLegacyTest : public testing::WithParamInterface<ConvertFCToFCQuantizedLegacyParams>,
-                                         public TransformationTestsF {
+class ConvertFCToFCQuantizedLegacyShapeTest : public testing::WithParamInterface<ConvertFCToFCQuantizedLegacyParams>,
+                                              public TransformationTestsF {
 public:
     static std::string getTestCaseName(const testing::TestParamInfo<ConvertFCToFCQuantizedLegacyParams>& info) {
         const auto& p = info.param;
@@ -36,7 +95,7 @@ public:
     }
 };
 
-TEST_P(ConvertFCToFCQuantizedLegacyTest, CompareFunctions) {
+TEST_P(ConvertFCToFCQuantizedLegacyShapeTest, CompareFunctions) {
     const auto& [input_shape, scales_shape, converted] = GetParam();
     const auto make_inputs = [&]() {
         return std::make_tuple(std::make_shared<ov::op::v0::Parameter>(ov::element::u8, input_shape),
@@ -79,8 +138,8 @@ const std::vector<ConvertFCToFCQuantizedLegacyParams> params = {
 };
 
 INSTANTIATE_TEST_SUITE_P(TransformationTests,
-                         ConvertFCToFCQuantizedLegacyTest,
+                         ConvertFCToFCQuantizedLegacyShapeTest,
                          ::testing::ValuesIn(params),
-                         ConvertFCToFCQuantizedLegacyTest::getTestCaseName);
+                         ConvertFCToFCQuantizedLegacyShapeTest::getTestCaseName);
 
 }  // namespace
