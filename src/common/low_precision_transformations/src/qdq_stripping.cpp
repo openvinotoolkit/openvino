@@ -48,6 +48,7 @@
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "transformations/common_optimizations/convert_quantize_dequantize.hpp"
 #include "transformations/common_optimizations/shared_ops_optimization.hpp"
+#include "transformations/rt_info/disable_precision_conversion.hpp"
 #include "transformations/utils/utils.hpp"
 
 namespace ov {
@@ -297,6 +298,7 @@ bool FQStrippingTransformation::run_on_model(const std::shared_ptr<ov::Model>& f
         auto dq_scale_per_elem = ov::util::get_constant_from_source(
             std::make_shared<ov::op::v1::Divide>(abs_input_range, levels_minus_one_node));
         if (!dq_scale_per_elem) {
+            ov::disable_conversion(fq, ov::element::f16);
             continue;
         }
 
@@ -325,15 +327,19 @@ bool FQStrippingTransformation::run_on_model(const std::shared_ptr<ov::Model>& f
         const auto input_low = ov::util::get_constant_from_source(fq->input_value(1));
         const auto input_high = ov::util::get_constant_from_source(fq->input_value(2));
         if (!input_low || !input_high) {
+            ov::disable_conversion(fq, ov::element::f16);
             continue;
         }
         if (ov::shape_size(input_low->get_shape()) != 1 || ov::shape_size(input_high->get_shape()) != 1) {
-            // Clamp only supports scalar bounds: keep per-channel FakeQuantize as is.
+            // The 16-bit FakeQuantize decomposition needs to represent levels - 1 (65535).
+            if (fq->get_levels() == levels::int16)
+                ov::disable_conversion(fq, ov::element::f16);
             continue;
         }
         const auto low = input_low->cast_vector<double>()[0];
         const auto high = input_high->cast_vector<double>()[0];
         if (low > high) {
+            ov::disable_conversion(fq, ov::element::f16);
             continue;
         }
         const auto clamp = std::make_shared<ov::op::v0::Clamp>(fq->input_value(0), low, high);

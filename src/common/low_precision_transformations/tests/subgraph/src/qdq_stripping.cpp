@@ -7,7 +7,12 @@
 #include <gtest/gtest.h>
 
 #include "common_test_utils/ov_test_utils.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/convert.hpp"
+#include "openvino/op/fake_quantize.hpp"
+#include "openvino/op/parameter.hpp"
 #include "ov_lpt_models/qdq_stripping.hpp"
+#include "transformations/convert_precision.hpp"
 
 using namespace testing;
 using namespace ov::builder::subgraph;
@@ -184,4 +189,36 @@ TEST_F(QDQStrippingClampTest, KeepsSaturationAtZero) {
     const auto input_shape = ov::PartialShape{1, 3, 8, 8};
     model = QDQStrippingFunction::build_negative_clamp_pattern(input_shape, ov::element::u16);
     model_ref = QDQStrippingFunction::build_negative_clamp_pattern_ref(input_shape, ov::element::u16);
+}
+
+TEST_F(TransformationTestsF, QDQStrippingKeepsPerChannelU16FakeQuantizeInFP32) {
+    using namespace ov::element;
+
+    constexpr size_t levels = 65536;
+    const ov::Shape channel_shape{1, 2, 1, 1};
+    auto input = std::make_shared<ov::op::v0::Parameter>(f32, ov::Shape{1, 2, 1, 4});
+    // Fused u16 QDQ with scales {0.125, 0.25} and zero points {0, 2}.
+    auto low = ov::op::v0::Constant::create(f32, channel_shape, {0.f, -0.5f});
+    auto high = ov::op::v0::Constant::create(f32, channel_shape, {8191.875f, 16383.25f});
+    auto fq = std::make_shared<ov::op::v0::FakeQuantize>(input, low, high, low, high, levels);
+    auto output = std::make_shared<ov::op::v0::Convert>(fq, boolean);
+    model = std::make_shared<ov::Model>(ov::OutputVector{output}, ov::ParameterVector{input});
+
+    model_ref = model->clone();
+    auto ref_output = model_ref->output().get_node()->get_input_node_shared_ptr(0);
+    auto ref_fq = ref_output->get_input_node_shared_ptr(0);
+    // Precision alignment inserts converts at the boundary of the FP32 subgraph.
+    auto to_f32 = std::make_shared<ov::op::v0::Convert>(ref_fq->input_value(0), f32);
+    ref_fq->input(0).replace_source_output(to_f32);
+    auto to_f16 = std::make_shared<ov::op::v0::Convert>(ref_fq, f16);
+    ref_output->input(0).replace_source_output(to_f16);
+
+    // The CPU precision conversion must leave the FQ and its bounds in FP32 so
+    // Snippets can construct levels - 1, which exceeds the finite FP16 range.
+    comparator.enable(FunctionsComparator::CONST_VALUES);
+    comparator.enable(FunctionsComparator::ATTRIBUTES);
+    manager.register_pass<ov::pass::low_precision::QDQStripping>(TypeVector{i16, u16}, std::set<size_t>{levels}, true);
+    // ConvertPrecision can insert a parameter Convert without fused-names metadata.
+    disable_rt_info_check();
+    manager.register_pass<ov::pass::ConvertPrecision>(f32, f16, type_to_fuse_map{}, true, false);
 }
