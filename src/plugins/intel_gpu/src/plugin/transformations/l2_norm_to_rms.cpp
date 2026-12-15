@@ -495,8 +495,14 @@ L2NormToRMSLastAxis::L2NormToRMSLastAxis(size_t max_work_group_size, const ov::e
         }
         const auto& pm = m.get_pattern_value_map();
         if (!f16_inference) {
-            const auto& gamma = pm.at(norm.gamma);
-            fuse_last_axis(m, norm, ov::op::util::make_try_fold<v1::Multiply>(gamma, inv_sqrt_n(m, gamma.get_element_type())));
+            // gamma / sqrt(N) in the type ConvertPrecision gives the norm (e.g. f32 for an f16 model with f32 inference),
+            // so a small f16 gamma is not rounded to 0 before the conversion.
+            auto gamma = pm.at(norm.gamma);
+            const auto type = checked_type(gamma, inference_precision);
+            if (gamma.get_element_type() != type) {
+                gamma = ov::op::util::make_try_fold<v0::Convert>(gamma, type);
+            }
+            fuse_last_axis(m, norm, ov::op::util::make_try_fold<v1::Multiply>(gamma, inv_sqrt_n(m, type)));
             return true;
         }
         const bool removes_kept_node = std::any_of(norm.removed.begin(), norm.removed.end(), [&pm](const std::shared_ptr<ov::Node>& node) {

@@ -6,6 +6,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <functional>
@@ -858,6 +859,31 @@ TEST_F(L2NormToRMSTest, LastAxisInfiniteEps) {
     auto gamma = std::make_shared<v0::Parameter>(ov::element::f32, ov::Shape{hidden});
     auto out = l2_norm(x, gamma, -1, true, std::numeric_limits<float>::infinity());
     model = std::make_shared<ov::Model>(ov::OutputVector{out}, ov::ParameterVector{x, gamma});
+}
+
+// An f16 model with f32 inference: ConvertPrecision makes the norm f32 later, so gamma / sqrt(N) is folded in f32.
+// Folded in f16, the smallest f16 gamma 2^-24 / 8 would be rounded to 0.
+TEST_F(TransformationTestsF, L2NormToRMSLastAxisF16ModelF32InferenceGammaScaledInF32) {
+    comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
+    comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
+    const float eps = std::ldexp(1.f, -14);  // exact in f16
+    std::vector<float> gamma(hidden, 1.5f);
+    gamma[0] = std::ldexp(1.f, -24);
+    {
+        auto x = std::make_shared<v0::Parameter>(ov::element::f16, ov::Shape{1, 16, hidden});
+        model = std::make_shared<ov::Model>(ov::OutputVector{l2_norm(x, v0::Constant::create(ov::element::f16, {hidden}, gamma), -1, true, eps)},
+                                            ov::ParameterVector{x});
+        manager.register_pass<L2NormToRMS>(1024, ov::element::f32);
+    }
+    {
+        std::vector<float> scaled(gamma.size());
+        std::transform(gamma.begin(), gamma.end(), scaled.begin(), [](float g) {
+            return g / 8.f;  // sqrt(64)
+        });
+        auto x = std::make_shared<v0::Parameter>(ov::element::f16, ov::Shape{1, 16, hidden});
+        auto rms = std::make_shared<ov::op::internal::RMS>(x, v0::Constant::create(ov::element::f32, {hidden}, scaled), eps / static_cast<float>(hidden), ov::element::f16);
+        model_ref = std::make_shared<ov::Model>(ov::OutputVector{rms}, ov::ParameterVector{x});
+    }
 }
 
 namespace {
