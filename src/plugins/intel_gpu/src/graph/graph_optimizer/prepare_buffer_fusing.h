@@ -67,6 +67,9 @@ struct crop_in_place_optimization : pattern_match_optimization_typed<crop_in_pla
                                                     const layout& input_layout);
     static bool can_crop_be_optimized_simple_data_format(const layout& crop_layout,
                                                          const layout& input_layout);
+    // Whether the padded view of an in-place crop can reach a kernel that assumes contiguous input. Every node is expanded
+    // once; expanded_nodes, when given, receives how many nodes were expanded.
+    static bool feeds_contiguous_input_consumer(const program_node& node, size_t* expanded_nodes = nullptr);
     static bool match(crop_node& node);
     static bool match(const program_node& node,
                       kernel_impl_params& crop_params,

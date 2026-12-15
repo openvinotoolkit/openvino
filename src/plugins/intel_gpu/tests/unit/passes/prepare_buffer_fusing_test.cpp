@@ -11,6 +11,9 @@
 #include "vl_sdpa_inst.h"
 #include "common_utils/device_queries.hpp"
 #include "intel_gpu/primitives/scaled_dot_product_attention.hpp"
+#include "intel_gpu/primitives/scatter_elements_update.hpp"
+#include "graph_optimizer/prepare_buffer_fusing.h"
+#include "openvino/reference/scaled_dot_product_attention.hpp"
 
 #include "intel_gpu/runtime/engine.hpp"
 
@@ -44,7 +47,12 @@
 #include "loop_inst.h"
 #include "mutable_data_inst.h"
 
+#include <algorithm>
+#include <array>
+#include <cmath>
 #include <memory>
+#include <numeric>
+#include <tuple>
 
 using namespace cldnn;
 using namespace ::tests;
@@ -3448,6 +3456,382 @@ TEST(prepare_buffer_fusing, in_place_crop_split_axis1_three_crops_sdpa_consumer)
         << "crop1 (K->generic sdpa) must NOT be in-place";
     ASSERT_FALSE(net.get_primitive("crop2")->can_be_optimized())
         << "crop2 (V->generic sdpa) must NOT be in-place";
+}
+
+namespace {
+constexpr int64_t qkv_tokens = 16;
+constexpr int64_t qkv_heads = 4;
+constexpr int64_t qkv_head_size = 8;
+constexpr size_t qkv_slice_size = static_cast<size_t>(qkv_heads * qkv_head_size);
+
+// What sits between each crop of the packed QKV split and the consumer.
+enum class qkv_chain {
+    reshape,             // crop -> reshape -> consumer
+    reshape_unsqueeze,   // crop -> reshape -> unsqueeze -> consumer: the consumer is no direct user of the reshape
+    direct,              // crop -> consumer
+    reshape_activation,  // crop -> reshape -> relu -> consumer: relu is executed and reads the padded view
+    reshape_gather,      // crop -> reshape -> gather -> consumer: gather is skipped at runtime for identity indices
+    reshape_exported,    // crop -> reshape -> base reshape that is a network output and executes -> consumer
+};
+
+// The generic sdpa, or the gemm pair it is decomposed into for f32 (f16 picks a oneDNN gemm, which reshape_inst already blocks).
+enum class qkv_consumer { sdpa, gemm };
+
+using qkv_params = std::tuple<qkv_chain, qkv_consumer>;
+
+data_types qkv_data_type(qkv_consumer consumer) {
+    return consumer == qkv_consumer::gemm ? data_types::f32 : data_types::f16;
+}
+
+topology make_packed_qkv_topology(engine& engine, qkv_chain chain, qkv_consumer consumer) {
+    const auto dt = qkv_data_type(consumer);
+    auto axis_mem = engine.allocate_memory({{}, data_types::i64, format::bfyx});
+    auto splits_len_mem = engine.allocate_memory({{3}, data_types::i64, format::bfyx});
+    set_values<int64_t>(axis_mem, {1});
+    set_values<int64_t>(splits_len_mem, {1, 1, 1});
+
+    topology topo(input_layout("input", layout{ov::PartialShape{-1, 3, qkv_heads, qkv_head_size}, dt, format::bfyx}),
+                  data("axis", axis_mem),
+                  data("splits_len", splits_len_mem));
+    if (chain == qkv_chain::reshape_gather) {
+        topo.add(input_layout("indices", layout{ov::PartialShape{-1}, data_types::i32, format::bfyx}));
+    }
+    std::vector<input_info> qkv;
+    for (int64_t k = 0; k < 3; k++) {
+        const auto idx = std::to_string(k);
+        topo.add(crop("crop" + idx,
+                      {input_info("input"), input_info("axis"), input_info("splits_len")},
+                      cldnn::tensor(1),
+                      cldnn::tensor(0),
+                      cldnn::crop_ngraph_op_mode::variadic_split,
+                      k,
+                      1));
+        auto last = "crop" + idx;
+        if (chain != qkv_chain::direct) {
+            topo.add(reshape("reshape" + idx,
+                             input_info(last),
+                             false,
+                             std::vector<int64_t>{-1, qkv_heads, qkv_head_size},
+                             ov::PartialShape{-1, qkv_heads, qkv_head_size},
+                             cldnn::reshape::reshape_mode::base));
+            last = "reshape" + idx;
+        }
+        if (chain == qkv_chain::reshape_unsqueeze) {
+            topo.add(reshape("unsqueeze" + idx,
+                             input_info(last),
+                             false,
+                             std::vector<int64_t>{0},
+                             ov::PartialShape{1, -1, qkv_heads, qkv_head_size},
+                             cldnn::reshape::reshape_mode::unsqueeze));
+            last = "unsqueeze" + idx;
+        } else if (chain == qkv_chain::reshape_activation) {
+            topo.add(activation("relu" + idx, input_info(last), activation_func::relu));
+            last = "relu" + idx;
+        } else if (chain == qkv_chain::reshape_gather) {
+            topo.add(gather("gather" + idx, input_info(last), input_info("indices"), 0, 3, ov::Shape{}));
+            last = "gather" + idx;
+        } else if (chain == qkv_chain::reshape_exported) {
+            topo.add(reshape("exported" + idx,
+                             input_info(last),
+                             false,
+                             std::vector<int64_t>{1, -1, qkv_heads, qkv_head_size},
+                             ov::PartialShape{1, -1, qkv_heads, qkv_head_size},
+                             cldnn::reshape::reshape_mode::base));
+            last = "exported" + idx;
+        }
+        qkv.emplace_back(last);
+    }
+
+    const bool rank4 = chain == qkv_chain::reshape_unsqueeze || chain == qkv_chain::direct || chain == qkv_chain::reshape_exported;
+    const std::vector<int64_t> identity_order = rank4 ? std::vector<int64_t>{0, 1, 2, 3} : std::vector<int64_t>{0, 1, 2};
+    std::string result;
+    if (consumer == qkv_consumer::sdpa) {
+        topo.add(scaled_dot_product_attention("consumer", qkv, true, -1, identity_order, identity_order, identity_order, identity_order));
+        result = "consumer";
+    } else {
+        // Q x K^T: transpose the second matrix so the contraction is over the head size.
+        const std::vector<int64_t> transposed_order = rank4 ? std::vector<int64_t>{0, 1, 3, 2} : std::vector<int64_t>{0, 2, 1};
+        topo.add(gemm("qk", {qkv[0], qkv[1]}, dt, identity_order, transposed_order, identity_order));
+        topo.add(gemm("av", {input_info("qk"), qkv[2]}, dt, identity_order, identity_order, identity_order));
+        result = "av";
+    }
+    topo.add(reorder("output", input_info(result), format::bfyx, dt));
+    return topo;
+}
+
+memory::ptr make_packed_qkv_input(engine& engine, data_types dt, tests::random_generator& rg, int64_t tokens = qkv_tokens) {
+    auto input_mem = engine.allocate_memory({{tokens, 3, qkv_heads, qkv_head_size}, dt, format::bfyx});
+    if (dt == data_types::f16) {
+        set_values(input_mem, rg.generate_random_1d<ov::float16>(input_mem->count(), -1, 1));
+    } else {
+        set_values(input_mem, rg.generate_random_1d<float>(input_mem->count(), -1, 1));
+    }
+    return input_mem;
+}
+
+template <typename T>
+std::vector<T> read_memory(const memory::ptr& mem) {
+    cldnn::mem_lock<T, mem_lock_type::read> lock(mem, get_test_stream());
+    return std::vector<T>(lock.begin(), lock.end());
+}
+
+// One slot (0: Q, 1: K, 2: V) of the packed-QKV input as a dense [tokens, heads, head_size] tensor.
+template <typename T>
+std::vector<float> unpack_qkv_slot(const std::vector<T>& packed_qkv, size_t tokens, size_t slot) {
+    std::vector<float> out(tokens * qkv_slice_size);
+    for (size_t t = 0; t < tokens; t++) {
+        const size_t slice_start = ((t * 3) + slot) * qkv_slice_size;
+        for (size_t i = 0; i < qkv_slice_size; i++) {
+            out[(t * qkv_slice_size) + i] = static_cast<float>(packed_qkv[slice_start + i]);
+        }
+    }
+    return out;
+}
+
+// Causal attention over the head axis of every token, which is what the sdpa of the packed-QKV topologies computes.
+std::vector<float> causal_sdpa_reference(const std::vector<ov::float16>& packed_qkv, size_t tokens) {
+    const ov::Shape shape{tokens, static_cast<size_t>(qkv_heads), static_cast<size_t>(qkv_head_size)};
+    const auto q = unpack_qkv_slot(packed_qkv, tokens, 0);
+    const auto k = unpack_qkv_slot(packed_qkv, tokens, 1);
+    const auto v = unpack_qkv_slot(packed_qkv, tokens, 2);
+    std::vector<float> out(ov::shape_size(shape));
+    ov::reference::scaled_dot_product_attention<float, float>(q.data(),
+                                                              k.data(),
+                                                              v.data(),
+                                                              nullptr,
+                                                              nullptr,
+                                                              nullptr,
+                                                              out.data(),
+                                                              true,
+                                                              shape,
+                                                              shape,
+                                                              shape,
+                                                              {},
+                                                              {},
+                                                              shape);
+    return out;
+}
+
+// (Q x K^T) x V of every token, which is what the gemm pair of the packed-QKV topologies computes.
+std::vector<float> gemm_pair_reference(const std::vector<float>& packed_qkv, size_t tokens) {
+    const auto heads = static_cast<size_t>(qkv_heads);
+    const ov::Shape shape{tokens, heads, static_cast<size_t>(qkv_head_size)};
+    const ov::Shape qk_shape{tokens, heads, heads};
+    const auto q = unpack_qkv_slot(packed_qkv, tokens, 0);
+    const auto k = unpack_qkv_slot(packed_qkv, tokens, 1);
+    const auto v = unpack_qkv_slot(packed_qkv, tokens, 2);
+    std::vector<float> qk(ov::shape_size(qk_shape));
+    ov::reference::matmul<float>(q.data(), k.data(), qk.data(), shape, shape, qk_shape, false, true);
+    std::vector<float> out(ov::shape_size(shape));
+    ov::reference::matmul<float>(qk.data(), v.data(), out.data(), qk_shape, shape, shape, false, false);
+    return out;
+}
+
+ExecutionConfig make_in_place_crop_config(engine& engine) {
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    return config;
+}
+
+std::string qkv_param_name(const ::testing::TestParamInfo<qkv_params>& info) {
+    static constexpr std::array<const char*, 6> chains{"reshape", "reshape_unsqueeze", "direct", "reshape_activation", "reshape_gather", "reshape_exported"};
+    static constexpr std::array<const char*, 2> consumers{"sdpa", "gemm"};
+    const auto& [chain, consumer] = info.param;
+    return std::string(chains[static_cast<size_t>(chain)]) + "_" + consumers[static_cast<size_t>(consumer)];
+}
+}  // namespace
+
+// A padded in-place crop view is only resolved by the first consumer that is executed. Generic sdpa and gemm kernels do
+// not honor dynamic padding, so the crop must not stay in place when its view reaches one of them, directly or through
+// nodes that are optimized out as well.
+class in_place_crop_contiguous_consumer : public ::testing::TestWithParam<qkv_params> {
+protected:
+    void SetUp() override {
+        const auto& [chain, consumer] = GetParam();
+        auto& engine = get_test_engine();
+        tests::random_generator rg(GET_SUITE_NAME);
+        input_mem_ = make_packed_qkv_input(engine, qkv_data_type(consumer), rg);
+        net_ = std::make_unique<network>(engine, make_packed_qkv_topology(engine, chain, consumer), make_in_place_crop_config(engine));
+    }
+
+    memory::ptr input_mem_;
+    std::unique_ptr<network> net_;
+};
+
+TEST_P(in_place_crop_contiguous_consumer, crops_rejected_at_build_time_and_runtime) {
+    for (const auto* crop_id : {"crop0", "crop1", "crop2"}) {
+        ASSERT_FALSE(net_->get_primitive(crop_id)->can_be_optimized()) << crop_id << " must be rejected when the program is built";
+    }
+
+    net_->set_input_data("input", input_mem_);
+    net_->execute();
+    for (const auto* crop_id : {"crop0", "crop1", "crop2"}) {
+        ASSERT_FALSE(net_->get_primitive(crop_id)->can_be_optimized()) << crop_id << " must stay rejected at runtime";
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(prepare_buffer_fusing,
+                         in_place_crop_contiguous_consumer,
+                         ::testing::Values(qkv_params{qkv_chain::reshape, qkv_consumer::sdpa},
+                                           qkv_params{qkv_chain::reshape_unsqueeze, qkv_consumer::sdpa},
+                                           qkv_params{qkv_chain::direct, qkv_consumer::sdpa},
+                                           qkv_params{qkv_chain::direct, qkv_consumer::gemm},
+                                           qkv_params{qkv_chain::reshape_unsqueeze, qkv_consumer::gemm}),
+                         qkv_param_name);
+
+// The gather is marked as skippable after the crops are handled. The runtime crop check follows that flag whatever the
+// indices are; identity indices make the gather skip while other indices make it execute.
+TEST(prepare_buffer_fusing, in_place_crop_rejected_at_runtime_through_gather_marked_skippable) {
+    auto& engine = get_test_engine();
+    tests::random_generator rg(GET_SUITE_NAME);
+
+    network net(engine, make_packed_qkv_topology(engine, qkv_chain::reshape_gather, qkv_consumer::sdpa), make_in_place_crop_config(engine));
+    for (const auto* crop_id : {"crop0", "crop1", "crop2"}) {
+        ASSERT_TRUE(net.get_primitive(crop_id)->can_be_optimized()) << crop_id << " starts in place: the build cannot see the skippable gather";
+    }
+
+    // Two token counts in one network, each with skipped (identity) and executed (reversed) gathers.
+    for (const auto& [tokens, identity] : std::vector<std::pair<int64_t, bool>>{{16, true}, {9, false}, {16, false}, {9, true}}) {
+        const auto input_mem = make_packed_qkv_input(engine, data_types::f16, rg, tokens);
+        auto indices_mem = engine.allocate_memory({{tokens}, data_types::i32, format::bfyx});
+        std::vector<int32_t> indices(static_cast<size_t>(tokens));
+        std::iota(indices.begin(), indices.end(), 0);
+        if (!identity) {
+            std::reverse(indices.begin(), indices.end());
+        }
+        set_values(indices_mem, indices);
+        net.set_input_data("input", input_mem);
+        net.set_input_data("indices", indices_mem);
+        auto outputs = net.execute();
+
+        for (const auto* crop_id : {"crop0", "crop1", "crop2"}) {
+            ASSERT_FALSE(net.get_primitive(crop_id)->can_be_optimized()) << crop_id << " must be rejected by the runtime pass, tokens " << tokens;
+        }
+        ASSERT_EQ(net.get_primitive("gather0")->can_be_optimized(), identity) << "gather skip state, tokens " << tokens;
+
+        // Every token is attended on its own, so gathering the tokens of Q, K and V gathers the rows of the result.
+        const auto reference = causal_sdpa_reference(read_memory<ov::float16>(input_mem), static_cast<size_t>(tokens));
+        const auto output = read_memory<ov::float16>(outputs.at("output").get_memory());
+        ASSERT_EQ(output.size(), reference.size());
+        for (size_t token = 0; token < static_cast<size_t>(tokens); token++) {
+            const size_t source_row = static_cast<size_t>(indices[token]);
+            for (size_t i = 0; i < qkv_slice_size; i++) {
+                ASSERT_NEAR(static_cast<float>(output[(token * qkv_slice_size) + i]), reference[(source_row * qkv_slice_size) + i], 1e-2F)
+                    << "tokens " << tokens << ", identity " << identity << ", token " << token << ", element " << i;
+            }
+        }
+    }
+}
+
+// Skippable nodes can reconverge. Each layer reads its producer through the data and the updates input, so the number of
+// paths from the crop doubles per layer while the number of nodes grows by one: the walk behind the crop has to expand
+// every node once.
+TEST(prepare_buffer_fusing, in_place_crop_walk_expands_each_reconvergent_node_once) {
+    constexpr int reconvergent_layers = 12;
+    auto& engine = get_test_engine();
+
+    auto axis_mem = engine.allocate_memory({{}, data_types::i64, format::bfyx});
+    auto splits_len_mem = engine.allocate_memory({{3}, data_types::i64, format::bfyx});
+    set_values<int64_t>(axis_mem, {1});
+    set_values<int64_t>(splits_len_mem, {1, 1, 1});
+    topology topo(input_layout("input", layout{ov::PartialShape{-1, 3, qkv_heads, qkv_head_size}, data_types::f16, format::bfyx}),
+                  input_layout("indices", layout{ov::PartialShape{-1, qkv_heads, qkv_head_size}, data_types::i32, format::bfyx}),
+                  data("axis", axis_mem),
+                  data("splits_len", splits_len_mem),
+                  crop("crop0",
+                       {input_info("input"), input_info("axis"), input_info("splits_len")},
+                       cldnn::tensor(1),
+                       cldnn::tensor(0),
+                       cldnn::crop_ngraph_op_mode::variadic_split,
+                       0,
+                       1),
+                  reshape("reshape0",
+                          input_info("crop0"),
+                          false,
+                          std::vector<int64_t>{-1, qkv_heads, qkv_head_size},
+                          ov::PartialShape{-1, qkv_heads, qkv_head_size},
+                          cldnn::reshape::reshape_mode::base));
+    std::string producer = "reshape0";
+    for (int layer = 0; layer < reconvergent_layers; layer++) {
+        const auto id = "scatter" + std::to_string(layer);
+        topo.add(scatter_elements_update(id, input_info(producer), input_info("indices"), input_info(producer), 0));
+        producer = id;
+    }
+    topo.add(reorder("output", input_info(producer), format::bfyx, data_types::f16));
+
+    auto prog = program::build_program(engine, topo, make_in_place_crop_config(engine));
+    ASSERT_NE(prog, nullptr);
+    ASSERT_TRUE(prog->get_node("scatter0").can_be_optimized()) << "the scatters are marked as skippable once the program is built";
+
+    // The marked scatters forward the view and no sdpa or gemm is reachable behind them.
+    size_t expanded_nodes = 0;
+    ASSERT_FALSE(crop_in_place_optimization::feeds_contiguous_input_consumer(prog->get_node("crop0"), &expanded_nodes));
+    ASSERT_LE(expanded_nodes, prog->get_processing_order().size());
+}
+
+// The exported reshape is executed and writes an unpadded buffer whether or not the crop is in place, so it ends the
+// padded view and the crops keep their zero-copy in front of the gemm that reads the exported tensors.
+TEST(prepare_buffer_fusing, in_place_crop_kept_before_exported_materializing_reshape) {
+    auto& engine = get_test_engine();
+    tests::random_generator rg(GET_SUITE_NAME);
+
+    auto config = make_in_place_crop_config(engine);
+    config.set_property(ov::intel_gpu::custom_outputs(std::vector<std::string>{"exported0", "exported1", "exported2", "output"}));
+    network net(engine, make_packed_qkv_topology(engine, qkv_chain::reshape_exported, qkv_consumer::gemm), config);
+    for (const auto* crop_id : {"crop0", "crop1", "crop2"}) {
+        ASSERT_TRUE(net.get_primitive(crop_id)->can_be_optimized()) << crop_id << " should be in place after the program is built";
+    }
+
+    const auto input_mem = make_packed_qkv_input(engine, data_types::f32, rg);
+    net.set_input_data("input", input_mem);
+    auto outputs = net.execute();
+
+    const auto packed_qkv = read_memory<float>(input_mem);
+    for (size_t slot = 0; slot < 3; slot++) {
+        const auto crop_id = "crop" + std::to_string(slot);
+        const auto exported_id = "exported" + std::to_string(slot);
+        ASSERT_TRUE(net.get_primitive(crop_id)->can_be_optimized()) << crop_id << " should stay in place at runtime";
+        ASSERT_FALSE(net.get_primitive(exported_id)->can_be_optimized()) << exported_id << " is an output, so it is executed";
+        const auto& exported_padding = net.get_primitive(exported_id)->get_impl_params()->get_output_layout().data_padding;
+        ASSERT_FALSE(exported_padding) << exported_id << " writes an unpadded buffer";
+        ASSERT_FALSE(exported_padding.is_dynamic()) << exported_id << " has no dynamic output padding";
+
+        const auto exported = read_memory<float>(outputs.at(exported_id).get_memory());
+        ASSERT_EQ(exported.size(), static_cast<size_t>(qkv_tokens) * qkv_slice_size);
+        for (size_t token = 0; token < static_cast<size_t>(qkv_tokens); token++) {
+            const size_t slice_start = ((token * 3) + slot) * qkv_slice_size;
+            for (size_t i = 0; i < qkv_slice_size; i++) {
+                ASSERT_EQ(exported[(token * qkv_slice_size) + i], packed_qkv[slice_start + i]) << exported_id << " token " << token << ", element " << i;
+            }
+        }
+    }
+
+    const auto reference = gemm_pair_reference(packed_qkv, static_cast<size_t>(qkv_tokens));
+    const auto output = read_memory<float>(outputs.at("output").get_memory());
+    ASSERT_EQ(output.size(), reference.size());
+    for (size_t i = 0; i < reference.size(); i++) {
+        ASSERT_NEAR(output[i], reference[i], 1e-3F) << "gemm element " << i;
+    }
+}
+
+// The padded view is resolved by relu, which is executed, so sdpa never sees it and the crops keep their zero-copy.
+TEST(prepare_buffer_fusing, in_place_crop_kept_when_executed_node_precedes_sdpa) {
+    auto& engine = get_test_engine();
+    tests::random_generator rg(GET_SUITE_NAME);
+
+    auto input_mem = make_packed_qkv_input(engine, data_types::f16, rg);
+    network net(engine, make_packed_qkv_topology(engine, qkv_chain::reshape_activation, qkv_consumer::sdpa), make_in_place_crop_config(engine));
+
+    for (const auto* crop_id : {"crop0", "crop1", "crop2"}) {
+        ASSERT_TRUE(net.get_primitive(crop_id)->can_be_optimized()) << crop_id << " should be in place after the program is built";
+    }
+
+    net.set_input_data("input", input_mem);
+    net.execute();
+    for (const auto* crop_id : {"crop0", "crop1", "crop2"}) {
+        ASSERT_TRUE(net.get_primitive(crop_id)->can_be_optimized()) << crop_id << " should stay in place at runtime";
+    }
 }
 
 // Same packed-QKV pattern feeding the Gemm+SoftMax+Gemm that a non-f16 precision decomposes
