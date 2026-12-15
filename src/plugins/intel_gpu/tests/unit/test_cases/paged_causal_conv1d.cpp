@@ -8,6 +8,7 @@
 #include <intel_gpu/primitives/activation.hpp>
 #include <intel_gpu/primitives/input_layout.hpp>
 #include <intel_gpu/primitives/paged_causal_conv1d.hpp>
+#include <intel_gpu/primitives/reshape.hpp>
 #include <numeric>
 #include <vector>
 
@@ -896,6 +897,172 @@ TEST_F(paged_causal_conv1d_fused_activation_test, dynamic_prefill_then_decode_fu
     for (size_t i = 0; i < ref_state.size(); i++) {
         ASSERT_NEAR(static_cast<float>(state_ptr[i]), static_cast<float>(ref_state[i]), 0.03f) << " final state mismatch at index=" << i;
     }
+}
+
+TEST_F(paged_causal_conv1d_fused_activation_test, fuse_swish_through_rank_changing_unsqueeze) {
+    auto& engine = get_test_engine();
+    constexpr int32_t tokens = 8;
+    constexpr int32_t num_sequences = 2;
+    constexpr int32_t hidden_size = 32;
+    constexpr int32_t kernel_size = 4;
+    constexpr int32_t dilation = 1;
+    const data_types dt = data_types::f16;
+    const activation_additional_params act_params{1.0f, 0.0f};
+
+    const paged_causal_conv1d_test_params p{tokens, num_sequences, hidden_size, kernel_size, ov::element::f16, true, false, false, dilation};
+    const auto page = make_paging_desc(p);
+
+    const layout input_l(ov::PartialShape{tokens, hidden_size}, dt, format::bfyx);
+    const layout state_l(ov::PartialShape{page.num_blocks, hidden_size, kernel_size}, dt, format::bfyx);
+    const layout weight_l(ov::PartialShape{hidden_size, 1, kernel_size}, dt, format::bfyx);
+    const layout bias_l(ov::PartialShape{hidden_size}, dt, format::bfyx);
+    const layout subseq_l(ov::PartialShape{static_cast<int64_t>(page.subsequence_begins.size())}, data_types::i32, format::bfyx);
+    const layout block_idx_l(ov::PartialShape{static_cast<int64_t>(page.block_indices.size())}, data_types::i32, format::bfyx);
+    const layout block_idx_begins_l(ov::PartialShape{static_cast<int64_t>(page.block_indices_begins.size())}, data_types::i32, format::bfyx);
+    const layout past_lens_l(ov::PartialShape{static_cast<int64_t>(page.past_lens.size())}, data_types::i32, format::bfyx);
+    const layout cache_interval_l(ov::PartialShape{static_cast<int64_t>(page.cache_interval.size())}, data_types::i32, format::bfyx);
+
+    auto input_embeds = rg.generate_random_1d<ov::float16>(ov::shape_size(input_l.get_shape()), -1.0f, 1.0f, 256);
+    auto init_state = rg.generate_random_1d<ov::float16>(ov::shape_size(state_l.get_shape()), -1.0f, 1.0f, 256);
+    auto conv_weight = rg.generate_random_1d<ov::float16>(ov::shape_size(weight_l.get_shape()), -1.0f, 1.0f, 256);
+    auto conv_bias = rg.generate_random_1d<ov::float16>(ov::shape_size(bias_l.get_shape()), -0.5f, 0.5f, 256);
+
+    std::vector<ov::float16> ref_state = init_state;
+    std::vector<ov::float16> ref_output;
+    run_reference(input_embeds,
+                  conv_weight,
+                  conv_bias,
+                  ref_state,
+                  page.subsequence_begins,
+                  page.block_indices,
+                  page.block_indices_begins,
+                  page.past_lens,
+                  page.cache_interval,
+                  hidden_size,
+                  kernel_size,
+                  dilation,
+                  ref_output,
+                  activation_func::swish,
+                  act_params);
+
+    auto input_mem = engine.allocate_memory(input_l);
+    auto state_mem = engine.allocate_memory(state_l);
+    auto weight_mem = engine.allocate_memory(weight_l);
+    auto bias_mem = engine.allocate_memory(bias_l);
+    auto subseq_mem = engine.allocate_memory(subseq_l);
+    auto block_idx_mem = engine.allocate_memory(block_idx_l);
+    auto block_idx_begins_mem = engine.allocate_memory(block_idx_begins_l);
+    auto past_lens_mem = engine.allocate_memory(past_lens_l);
+    auto cache_interval_mem = engine.allocate_memory(cache_interval_l);
+    load_input(input_mem, input_embeds);
+    load_input(state_mem, init_state);
+    load_input(weight_mem, conv_weight);
+    load_input(bias_mem, conv_bias);
+    load_input(subseq_mem, page.subsequence_begins);
+    load_input(block_idx_mem, page.block_indices);
+    load_input(block_idx_begins_mem, page.block_indices_begins);
+    load_input(past_lens_mem, page.past_lens);
+    load_input(cache_interval_mem, page.cache_interval);
+
+    // Exact Qwen4 / PagedCausalConv1DFusion topology:
+    // paged_causal_conv1d [?, H] -> reshape (Unsqueeze axis=2) [?, H, 1] -> swish [?, H, 1] -> reshape [?, 1, H]
+    auto make_unsqueeze_topo = [&](bool multi_user_reshape) {
+        topology topo;
+        topo.add(input_layout("input_embeds", layout(ov::PartialShape{ov::Dimension::dynamic(), hidden_size}, dt, format::bfyx)));
+        topo.add(input_layout("conv_state_table", layout(ov::PartialShape{ov::Dimension::dynamic(), hidden_size, kernel_size}, dt, format::bfyx)));
+        topo.add(input_layout("conv_weight", weight_l));
+        topo.add(input_layout("conv_bias", bias_l));
+        topo.add(input_layout("subsequence_begins", layout(ov::PartialShape{ov::Dimension::dynamic()}, data_types::i32, format::bfyx)));
+        topo.add(input_layout("block_indices", layout(ov::PartialShape{ov::Dimension::dynamic()}, data_types::i32, format::bfyx)));
+        topo.add(input_layout("block_indices_begins", layout(ov::PartialShape{ov::Dimension::dynamic()}, data_types::i32, format::bfyx)));
+        topo.add(input_layout("past_lens", layout(ov::PartialShape{ov::Dimension::dynamic()}, data_types::i32, format::bfyx)));
+        topo.add(input_layout("cache_interval", layout(ov::PartialShape{ov::Dimension::dynamic()}, data_types::i32, format::bfyx)));
+
+        paged_causal_conv1d prim("paged_causal_conv1d",
+                                 {input_info("input_embeds"),
+                                  input_info("conv_state_table"),
+                                  input_info("conv_weight"),
+                                  input_info("conv_bias"),
+                                  input_info("subsequence_begins"),
+                                  input_info("block_indices"),
+                                  input_info("block_indices_begins"),
+                                  input_info("past_lens"),
+                                  input_info("cache_interval")});
+        prim.dilation = dilation;
+        topo.add(prim);
+        topo.add(reshape("conv_unsqueeze",
+                         input_info("paged_causal_conv1d"),
+                         false,
+                         std::vector<int64_t>{-1, hidden_size, 1},
+                         ov::PartialShape{ov::Dimension::dynamic(), hidden_size, 1}));
+        topo.add(activation("conv_act", input_info("conv_unsqueeze"), activation_func::swish, act_params));
+        topo.add(reshape("post_reshape",
+                         input_info("conv_act"),
+                         false,
+                         std::vector<int64_t>{-1, 1, hidden_size},
+                         ov::PartialShape{ov::Dimension::dynamic(), 1, hidden_size}));
+        topo.add(reorder("output", input_info("post_reshape"), format::bfyx, dt));
+        if (multi_user_reshape) {
+            topo.add(reorder("raw_unsqueeze", input_info("conv_unsqueeze"), format::bfyx, dt));
+        }
+        return topo;
+    };
+
+    auto fused_topo = make_unsqueeze_topo(false);
+    auto [out_mem, net] = run_network(fused_topo,
+                                      input_mem,
+                                      state_mem,
+                                      weight_mem,
+                                      bias_mem,
+                                      subseq_mem,
+                                      block_idx_mem,
+                                      block_idx_begins_mem,
+                                      past_lens_mem,
+                                      cache_interval_mem,
+                                      true,
+                                      true);
+
+    const auto executed = net->get_executed_primitives();
+    ASSERT_EQ(count_executed_by_type(*net, executed, paged_causal_conv1d::type_id()), 1u);
+    ASSERT_EQ(executed.count("conv_act"), 0u);
+    ASSERT_EQ(count_executed_by_type(*net, executed, activation::type_id()), 0u);
+    const auto conv_id = find_executed_conv_id(*net, executed);
+    ASSERT_FALSE(conv_id.empty());
+    ASSERT_TRUE(net->get_primitive(conv_id)->get_impl()->supports_replay());
+
+    ASSERT_EQ(out_mem->count(), ref_output.size());
+    {
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> out_ptr(out_mem, get_test_stream());
+        for (size_t i = 0; i < ref_output.size(); i++) {
+            ASSERT_NEAR(static_cast<float>(out_ptr[i]), static_cast<float>(ref_output[i]), 0.03f) << " at index=" << i;
+        }
+    }
+    {
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> state_ptr(state_mem, get_test_stream());
+        for (size_t i = 0; i < ref_state.size(); i++) {
+            ASSERT_NEAR(static_cast<float>(state_ptr[i]), static_cast<float>(ref_state[i]), 0.03f) << " state mismatch at index=" << i;
+        }
+    }
+
+    // Negative check: multi-user reshape must NOT raise or fuse activation
+    auto state_mem2 = engine.allocate_memory(state_l);
+    load_input(state_mem2, init_state);
+    auto multi_user_topo = make_unsqueeze_topo(true);
+    auto [out_mem2, net2] = run_network(multi_user_topo,
+                                        input_mem,
+                                        state_mem2,
+                                        weight_mem,
+                                        bias_mem,
+                                        subseq_mem,
+                                        block_idx_mem,
+                                        block_idx_begins_mem,
+                                        past_lens_mem,
+                                        cache_interval_mem,
+                                        true,
+                                        true);
+    const auto executed2 = net2->get_executed_primitives();
+    ASSERT_EQ(count_executed_by_type(*net2, executed2, paged_causal_conv1d::type_id()), 1u);
+    ASSERT_EQ(count_executed_by_type(*net2, executed2, activation::type_id()), 1u);
 }
 
 }  // namespace
