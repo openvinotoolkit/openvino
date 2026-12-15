@@ -173,26 +173,23 @@ static const TypeMapping dnnlMatMulTypeMapping {
     // @todo explicitly cover configuration limitations for oneDNN on ARM
 };
 
-// Native f8 x f8 matmul: src and weights keep their precision. A f32 / bf16 / f16 src is quantized to fp8 by the
-// executor (dynamic); a fp8 src is already quantized in the graph (see Fp8ActivationQuantizationFC).
+// Native f8 x f8 matmul: src and weights keep their precision, the f32 / bf16 / f16 src is quantized to fp8 by the
+// executor (dynamic or static scale, see Fp8ActivationQuantizationFC).
 static const TypeMapping dnnlMatMulFp8TypeMapping {
     // {src, wei, bia, dst}                                   pt<src, wei, bias, dst>
     {{_f32 | _bf16 | _f16, _f8e4m3 | _f8e5m2, _any, _any},    {bypass(), bypass(), use<0>(), use<0>()}},
-    // integer dst (fused FakeQuantize): f32 dst, converted afterwards
-    {{_f8e4m3 | _f8e5m2, _f8e4m3 | _f8e5m2, _any, _i8 | _u8}, {bypass(), bypass(), just<f32>(), just<f32>()}},
-    {{_f8e4m3 | _f8e5m2, _f8e4m3 | _f8e5m2, _any, _any},      {bypass(), bypass(), use<3>(), bypass()}},
     {{_any, _any, _any, _any},                                {just<f32>(), just<f32>(), just<f32>(), just<f32>()}},
 };
 // clang-format on
 
-// Native f8 x f8 matmul with fp8 weights: the src is either quantized to fp8 at runtime (dynamic) or is already fp8
-// (static quantization of the model)
+// Native f8 x f8 matmul with fp8 weights: the executor quantizes the src to fp8 at runtime (with the static scale of
+// the model or dynamically)
 [[maybe_unused]] static inline bool useFp8NativeMatmul(const FCConfig& config) {
     if (!hasFp8NativeMatmulSupport() || config.attrs.dynamicQuantizationGroupSize == 0 ||
         !any_of(weiType(config), f8e4m3, f8e5m2)) {
         return false;
     }
-    return any_of(srcType(config), f32, bf16, f16, f8e4m3, f8e5m2);
+    return any_of(srcType(config), f32, bf16, f16);
 }
 
 [[maybe_unused]] static inline bool noWeightsDecompression(const FCConfig& config) {
@@ -482,18 +479,19 @@ const std::vector<ExecutorImplementation<FCAttrs>>& getImplementations() {
                     {},
                     attrs.postOps
                 };
-                // fp8 src: quantized in the graph, a plain f8 x f8 matmul
-                if (any_of(memory.at(ARG_SRC)->getPrecision(), f8e4m3, f8e5m2)) {
-                    return CreateDnnlDefault<DnnlMatMulPrimitive, MatMulAttrs>{false, false}(matMulAttrs,
-                                                                                            memory,
-                                                                                            context);
-                }
-                // f32 / bf16 / f16 src: quantized by the executor. The fp8 weights have per-OC scales, so one activation
-                // scale per token (group = IC, the weights memory is [OC, IC]).
+                // f32 / bf16 / f16 src: quantized by the executor, with the static scale of the model or dynamically.
+                // Dynamic: the fp8 weights have per-OC scales, so one activation scale per token (group = IC).
                 DnnlFp8MatMulExecutor::SrcQuantization quantization;
-                quantization.type = f8e4m3;
-                quantization.groupSize = memory.at(ARG_WEI)->getDescPtr()->getShape().getStaticDims().back();
-                matMulAttrs.dynamicQuantizationGroupSize = quantization.groupSize;
+                if (any_of(attrs.fp8StaticSrcQuant.type, f8e4m3, f8e5m2)) {
+                    quantization.type = attrs.fp8StaticSrcQuant.type;
+                    quantization.scale = attrs.fp8StaticSrcQuant.scale;
+                    matMulAttrs.fp8SrcScale = attrs.fp8StaticSrcQuant.dequantScale;
+                } else {
+                    // the weights memory is [OC, IC]
+                    quantization.type = f8e4m3;
+                    quantization.groupSize = memory.at(ARG_WEI)->getDescPtr()->getShape().getStaticDims().back();
+                    matMulAttrs.dynamicQuantizationGroupSize = quantization.groupSize;
+                }
                 return std::make_shared<DnnlFp8MatMulExecutor>(matMulAttrs, quantization, memory, context);
             })
         OV_CPU_INSTANCE_DNNL(

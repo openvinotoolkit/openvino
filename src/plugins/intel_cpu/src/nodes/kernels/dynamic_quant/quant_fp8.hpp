@@ -20,7 +20,8 @@ namespace kernel {
 class JitQuantFp8 {
 public:
     virtual ~JitQuantFp8() = default;
-    // Quantizes numGroups consecutive groups of one dense row from src to dst, writes one scale per group to scales.
+    // Quantizes numGroups consecutive groups of one dense row from src to dst. Dynamic: also writes one scale
+    // per group to scales. Static: reads the multiplier from scales[0], does not write scales.
     virtual void operator()(const void* src, uint8_t* dst, float* scales, size_t numGroups) const = 0;
 };
 }  // namespace kernel
@@ -32,6 +33,8 @@ public:
 //   scale = a / FP8_MAX               (written to scales[m * K / group_size + g])
 //   q     = fp8_rne_satfinite(x * (FP8_MAX / a))
 // FP8_MAX is 448 for f8e4m3 and 57344 for f8e5m2.
+// Static mode (staticScale = true): no amax, a fixed multiplier s calibrated offline (the scale of the model's static
+// fp8 activation quantization) is used for every element: q = fp8_rne_satfinite(x * s), no scales are written.
 constexpr float fp8QuantMinAmax = 1e-30F;
 
 float fp8MaxValue(ov::element::Type fp8Type);
@@ -44,19 +47,38 @@ public:
     Fp8SrcQuantizer(ov::element::Type srcPrecision,
                     ov::element::Type dstPrecision,
                     size_t groupSize,
+                    bool staticScale,
                     const MultiCachePtr& runtimeCache);
 
-    // src: [M, K] dense, dst: [M, K] dense, scales: [M, K / groupSize] dense.
+    // Dynamic mode. src: [M, K] dense, dst: [M, K] dense, scales: [M, K / groupSize] dense.
     void quantize(const void* src, uint8_t* dst, float* scales, size_t M, size_t K, const CpuParallelPtr& cpuParallel)
         const;
+
+    // Static mode. src: [M, K] dense, dst: [M, K] dense, q = fp8_rne_satfinite(src * scale).
+    void quantizeStatic(const void* src,
+                        uint8_t* dst,
+                        float scale,
+                        size_t M,
+                        size_t K,
+                        const CpuParallelPtr& cpuParallel) const;
 
     [[nodiscard]] ov::element::Type srcPrecision() const {
         return m_srcPrecision;
     }
 
 private:
+    // quantizes M rows of K; the scales of row m are at scales + m * rowScaleStride (0: one shared multiplier)
+    void run(const void* src,
+             uint8_t* dst,
+             float* scales,
+             size_t rowScaleStride,
+             size_t M,
+             size_t K,
+             const CpuParallelPtr& cpuParallel) const;
+
     ov::element::Type m_srcPrecision;
     size_t m_groupSize;
+    bool m_staticScale;
     std::shared_ptr<const kernel::JitQuantFp8> m_jit;
 };
 

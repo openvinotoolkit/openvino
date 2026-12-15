@@ -20,18 +20,21 @@ namespace ov::intel_cpu {
 /// Native f8 x f8 FullyConnected (AMX-FP8) with a f32 / bf16 / f16 src (x86-64). Before every execution the src is
 /// quantized to fp8 by the JIT kernel (Fp8SrcQuantizer), then the fp8 matmul runs on it through a nested
 /// DnnlExecutor<DnnlMatMulPrimitive>, which handles the weights, bias, post-ops and the primitive scratchpad.
-/// The quantization is dynamic: one scale per (row, group of groupSize elements along K), computed at runtime and
-/// passed to the matmul as its src scales (ARG_SRC | ARG_ATTR_SCALES).
+///  - Dynamic: one scale per (row, group of groupSize elements along K), computed at runtime and passed to the matmul
+///    as its src scales (ARG_SRC | ARG_ATTR_SCALES).
+///  - Static: the scale of the model (q = fp8(src * scale)), the matmul has the constant src scale
+///    attrs.fp8SrcScale.
 /// Scratchpad: the quantized src and the src scales are in children of the context's pad, the nested executor uses
 /// the pad's own block (see DnnlScratchPad).
 class DnnlFp8MatMulExecutor : public Executor {
 public:
     struct SrcQuantization {
         ov::element::Type type;  // f8e4m3 / f8e5m2
-        size_t groupSize = 0;    // K elements per scale
+        size_t groupSize = 0;    // Dynamic: K elements per scale. 0: static
+        float scale = 0.0F;      // Static: the quantization multiplier
     };
 
-    // attrs: the nested matmul (FC semantic, src scales per group), memory: the node memory
+    // attrs: the nested matmul (FC semantic, fp8SrcScale set for the static quantization), memory: the node memory
     DnnlFp8MatMulExecutor(const MatMulAttrs& attrs,
                           const SrcQuantization& quantization,
                           const MemoryArgs& memory,
@@ -43,6 +46,10 @@ public:
     void moveMemToNumaNode(int numaNodeID) override;
 
 private:
+    [[nodiscard]] bool isStatic() const {
+        return m_quantization.groupSize == 0;
+    }
+
     ExecutorContext::CPtr m_context;
     SrcQuantization m_quantization;
     Fp8SrcQuantizer m_quantizer;
@@ -53,7 +60,7 @@ private:
     DnnlScratchPadPtr m_qsrcPad;
     DnnlScratchPadPtr m_srcScalesPad;
     MemoryPtr m_qsrc;
-    MemoryPtr m_srcScales;
+    MemoryPtr m_srcScales;  // dynamic only
     // the node memory with the quantized src (and its scales), passed to the nested executor
     MemoryArgs m_matmulArgs;
     ExecutorPtr m_matmul;

@@ -147,12 +147,14 @@ inline void ConvertToCPUSpecificOpset(std::shared_ptr<ov::Model>& model, const C
 
     CPU_REGISTER_PASS_X64(manager, pass::ConvertFCToFCQuantizedLegacy);
 #if defined(OPENVINO_ARCH_X86_64)
-    // Native f8 x f8 FC: feed the static fp8 activation (decomposed FakeConvert) to the FC, or drop it for runtime
-    // quantization if the DQ group size is set explicitly. Runs before ConvertToPowerStatic hides scalar Multiplies.
+    // Native f8 x f8 FC: move the static fp8 activation quantization of the model (decomposed FakeConvert) into the
+    // FC, which quantizes its src with the model scale, so the scalar FakeConvert chain is not executed. If a DQ group
+    // size is given (by the user or by the model rt_info runtime_options), the model scales are dropped and the FC
+    // quantizes its src at runtime (per token). Runs before ConvertToPowerStatic hides scalar Multiplies.
     if (hasFp8NativeMatmulSupport() && config.fcDynamicQuantizationGroupSize != 0) {
         const bool useStaticScale =
             !config.fcDynamicQuantizationGroupSizeSetExplicitly && !config.fcDynamicQuantizationGroupSizeFromRtInfo;
-        CPU_REGISTER_PASS_X64(manager, Fp8ActivationQuantizationFC, useStaticScale);
+        CPU_REGISTER_PASS_COMMON(manager, Fp8ActivationQuantizationFC, useStaticScale);
     }
 #endif
     CPU_REGISTER_PASS_COMMON(manager, ov::pass::MoveFCReshapeToWeights<ov::op::internal::FullyConnected>);
