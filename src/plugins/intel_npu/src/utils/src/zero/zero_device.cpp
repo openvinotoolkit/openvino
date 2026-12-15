@@ -183,12 +183,12 @@ ov::device::Type ZeroDevice::getDeviceType() const {
     return ov::device::Type::INTEGRATED;
 }
 
-ZeroDevice::Properties ZeroDevice::getProperties() const {
+IDevice::DeviceProperties ZeroDevice::getDeviceProperties() const {
     return {_device_properties.deviceId, _device_properties.subdeviceId, _device_properties.numSlices};
 }
 
 bool ZeroDevice::validateCompatibilityDescriptor(const std::string& compatibilityDescriptor) const {
-    if (_driver->getZeDrvApiVersion() < ZE_MAKE_VERSION(1, 16)) {
+    if (_driver->getApiVersion() < ZE_MAKE_VERSION(1, 16)) {
         OPENVINO_THROW("Compatibility descriptor validation is not supported by this driver");
     }
 
@@ -215,7 +215,7 @@ bool ZeroDevice::isLost() const {
     return zeDeviceGetStatus(_device_handle) == ZE_RESULT_ERROR_DEVICE_LOST;
 }
 
-ze_device_graph_properties_t ZeroDevice::getCompilerProperties() {
+IDevice::CompilerProperties ZeroDevice::getCompilerProperties() const {
     std::lock_guard<std::mutex> lock(_mutex);
     if (_compiler_properties.has_value()) {
         return _compiler_properties.value();
@@ -228,8 +228,10 @@ ze_device_graph_properties_t ZeroDevice::getCompilerProperties() {
         "pfnDeviceGetGraphProperties",
         _driver->getGraphDdiTable().pfnDeviceGetGraphProperties(_device_handle, &compiler_properties));
 
-    _compiler_properties = compiler_properties;
-    return compiler_properties;
+    _compiler_properties = CompilerProperties{compiler_properties.compilerVersion.major,
+                                              compiler_properties.compilerVersion.minor,
+                                              compiler_properties.maxOVOpsetVersionSupported};
+    return _compiler_properties.value();
 }
 
 }  // namespace intel_npu

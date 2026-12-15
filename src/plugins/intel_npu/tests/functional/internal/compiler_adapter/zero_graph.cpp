@@ -138,13 +138,16 @@ protected:
     }
 
     void serializeIR() {
-        auto compilerProperties = zeroInitStruct->getCompilerProperties();
-        const auto maxOpsetVersion = compilerProperties.maxOVOpsetVersionSupported;
+        const auto compilerProperties = zeroInitStruct->getCompilerProperties();
+        ze_graph_compiler_version_info_t compilerVersion = {};
+        compilerVersion.major = compilerProperties.versionMajor;
+        compilerVersion.minor = compilerProperties.versionMinor;
+        const auto maxOpsetVersion = compilerProperties.maxOpsetVersionSupported;
         // The test is not concerned with validating the serialization algorithm. Choose the "all-weights-copy" as the
         // safest version.
         serializedIR =
             ::intel_npu::compiler_utils::serializeIR(model,
-                                                     compilerProperties.compilerVersion,
+                                                     compilerVersion,
                                                      maxOpsetVersion,
                                                      ov::intel_npu::ModelSerializerVersion::ALL_WEIGHTS_COPY,
                                                      [](const std::string&, const std::optional<std::string>&) {
