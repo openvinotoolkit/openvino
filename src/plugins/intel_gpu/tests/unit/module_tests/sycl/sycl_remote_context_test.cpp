@@ -13,6 +13,10 @@
 #include "intel_gpu/plugin/remote_tensor.hpp"
 #include "intel_gpu/runtime/memory_caps.hpp"
 #include "intel_gpu/runtime/utils.hpp"
+#include "openvino/core/model.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/op/relu.hpp"
+#include "openvino/runtime/core.hpp"
 #include "openvino/runtime/intel_gpu/remote_properties.hpp"
 #include "openvino/runtime/make_tensor.hpp"
 #include "runtime/sycl/sycl_engine.hpp"
@@ -515,6 +519,52 @@ TEST_F(sycl_remote_shared_context, shares_user_usm_allocation) {
     user_queue->memcpy(actual.data(), user_mem.get(), count * sizeof(float)).wait();
 
     const std::vector<float> expected(src_data, src_data + count);
+    EXPECT_EQ(expected, actual);
+}
+
+// A model compiled in a shared SYCL context with the user queue reads a shared SYCL buffer and writes a USM allocation of
+// the application, which the application reads back through its own queue.
+TEST_F(sycl_remote_shared_context, infers_on_user_queue) {
+    if (!ctx.sycl_test_engine->use_unified_shared_memory()) {
+        GTEST_SKIP() << "USM is not supported on this device";
+    }
+
+    const ov::Shape shape{2, 3, 4};
+    const auto count = ov::shape_size(shape);
+    // The allocations of the application are declared first, so that they outlive the compiled model.
+    ::sycl::buffer<std::byte, 1> user_input{::sycl::range<1>(count * sizeof(float))};
+    std::unique_ptr<float, std::function<void(float*)>> user_output(::sycl::malloc_device<float>(count, *user_queue),
+                                                                    [this](float* ptr) {
+                                                                        ::sycl::free(ptr, *user_context);
+                                                                    });
+    ASSERT_NE(user_output, nullptr);
+
+    ov::Core core;
+    auto context = core.create_context("GPU", shared_context_params(&*user_queue));
+    auto param = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
+    auto relu = std::make_shared<ov::op::v0::Relu>(param);
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{relu}, ov::ParameterVector{param});
+    auto compiled_model = core.compile_model(model, context, ov::hint::inference_precision(ov::element::f32));
+    auto request = compiled_model.create_infer_request();
+
+    std::vector<float> input_values(count);
+    std::iota(input_values.begin(), input_values.end(), -10.0f);
+    write_buffer(user_input, input_values);
+    request.set_input_tensor(context.create_tensor(ov::element::f32, shape, sycl_buffer_params(&user_input)));
+    request.set_output_tensor(context.create_tensor(
+        ov::element::f32,
+        shape,
+        {ov::intel_gpu::shared_mem_type(ov::intel_gpu::SharedMemType::USM_USER_BUFFER),
+         ov::intel_gpu::mem_handle(static_cast<ov::intel_gpu::gpu_handle_param>(user_output.get()))}));
+    OV_ASSERT_NO_THROW(request.infer());
+
+    std::vector<float> actual(count, -1.0f);
+    user_queue->memcpy(actual.data(), user_output.get(), count * sizeof(float)).wait();
+
+    std::vector<float> expected(count);
+    std::transform(input_values.begin(), input_values.end(), expected.begin(), [](float value) {
+        return std::max(value, 0.0f);
+    });
     EXPECT_EQ(expected, actual);
 }
 
