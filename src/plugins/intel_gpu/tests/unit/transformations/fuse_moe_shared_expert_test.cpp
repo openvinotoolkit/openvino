@@ -396,7 +396,8 @@ static std::shared_ptr<ov::op::internal::MOECompressed> make_moe_compressed(cons
                                                                             const ov::Output<ov::Node>& routing_idx,
                                                                             ov::element::Type out_type,
                                                                             const SharedExpertConfig& cfg,
-                                                                            bool fused_shared) {
+                                                                            bool fused_shared,
+                                                                            bool rescale_down_input = false) {
     const size_t inter = cfg.inter;
     ov::OutputVector inputs{hidden, routing, routing_idx};
     // Weights, scale and zero point (or the symmetric placeholder) of each GEMM of the experts.
@@ -439,6 +440,7 @@ static std::shared_ptr<ov::op::internal::MOECompressed> make_moe_compressed(cons
     config.group_size = 128;
     config.top_k = 2;
     config.out_type = out_type;
+    config.rescale_down_input = rescale_down_input;
     return std::make_shared<ov::op::internal::MOECompressed>(inputs, config);
 }
 
@@ -457,6 +459,16 @@ struct MoeParams {
         return {hidden, routing, routing_idx};
     }
 };
+
+TEST_F(TransformationTestsF, FuseMOECompressedSharedExpertProtectedNotFused) {
+    SharedExpertConfig cfg;
+    MoeParams p(element::f32, Shape{8, 512});
+    auto moe = make_moe_compressed(p.hidden, p.routing, p.routing_idx, element::f32, cfg, false, true);
+    auto shared = make_shared_expert(p.hidden, cfg);
+    model = std::make_shared<ov::Model>(std::make_shared<ov::op::v1::Add>(moe, shared), p.all());
+    model_ref = model->clone();
+    manager.register_pass<FuseMOESharedExpert>();
+}
 
 // Shared expert with a plain f32 gate on the MOE input, Add(Reshape(shared), MOE)
 TEST_F(TransformationTestsF, FuseMOECompressedSharedExpertWithSigmoidGating) {

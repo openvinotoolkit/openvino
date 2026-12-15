@@ -127,8 +127,7 @@ std::optional<std::string> optimum_routed_experts(GraphEmitter& e,
                                         ints({1, 0})),
         ints({-1}));  // [K, T, 1]
     if (cfg.moe_rescale_down_input) {
-        // Same F16 bound as the MUL_MAT_ID form below. The extra ops keep the GPU MoE fusion away, since the fused
-        // kernel stores the gate * up product in F16 without this rescale.
+        // The fused GPU MoE preserves this activation-dependent protection without changing weight scales.
         const auto amax = [&](const ov::Output<ov::Node>& value) {
             const auto reduced = std::make_shared<v1::ReduceMax>(std::make_shared<v0::Abs>(value), ints({-1}), true);
             return std::make_shared<v1::Multiply>(reduced, v0::Constant::create(ov::element::f32, {}, {1.0f / 32.0f}));

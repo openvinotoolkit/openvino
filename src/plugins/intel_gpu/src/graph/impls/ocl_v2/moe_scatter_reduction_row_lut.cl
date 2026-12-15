@@ -20,13 +20,20 @@ KERNEL(moe_scatter_reduction_row_lut)(
     const __global INPUT0_TYPE* input,
     const __global INPUT1_TYPE* expert_weights,
     const __global INPUT2_TYPE* row_lut,
+#if RESCALE_DOWN_INPUT
+    const __global float* routing_scale,
+#endif
     __global OUTPUT_TYPE* output
 )
 {
     const uint token = (uint)get_group_id(0);
     const uint lane_base = (uint)get_local_id(0) * VEC_BLK_SIZE * BATCHES_PER_THREAD;
 
+#if RESCALE_DOWN_INPUT
+    float4 acc[BATCHES_PER_THREAD];
+#else
     OUTPUT_VEC_TYPE acc[BATCHES_PER_THREAD];
+#endif
     for (uint j = 0; j < BATCHES_PER_THREAD; j++) {
         acc[j] = TO_OUTPUT_TYPE(0);
     }
@@ -36,18 +43,30 @@ KERNEL(moe_scatter_reduction_row_lut)(
         if (row < 0)
             continue;
 
+#if RESCALE_DOWN_INPUT
+        const float expert_weight = convert_float(expert_weights[token * ACTIVE_EXPERTS + k]) * routing_scale[row];
+#else
         const INPUT1_TYPE expert_weight = expert_weights[token * ACTIVE_EXPERTS + k];
+#endif
         const uint in_base = (uint)row * HIDDEN_SIZE + lane_base;
 
         for (uint j = 0; j < BATCHES_PER_THREAD; j++) {
             INPUT_VEC_TYPE input_data = VLOAD(0, &input[in_base + j * VEC_BLK_SIZE]);
+#if RESCALE_DOWN_INPUT
+            acc[j] += convert_float4(input_data) * expert_weight;
+#else
             input_data *= expert_weight;
             acc[j] += input_data;
+#endif
         }
     }
 
     const uint out_base = token * HIDDEN_SIZE + lane_base;
     for (uint j = 0; j < BATCHES_PER_THREAD; j++) {
+#if RESCALE_DOWN_INPUT
+        VSTORE(convert_half4_rte(acc[j]), 0, &output[out_base + j * VEC_BLK_SIZE]);
+#else
         VSTORE(acc[j], 0, &output[out_base + j * VEC_BLK_SIZE]);
+#endif
     }
 }

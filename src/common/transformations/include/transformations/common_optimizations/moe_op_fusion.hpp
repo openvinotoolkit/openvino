@@ -30,6 +30,7 @@ public:
     OPENVINO_MATCHER_PASS_RTTI("Convert3GatherMatmulMoeBlockToMoeOp");
     // group_size_alignment: weight scale groups that are not a multiple of it keep GatherMatmul. The default 32 is what
     // the fused GPU MoE kernels need (e.g. not GGUF Q3_K's 16-weight groups).
+    // Also preserves the paired per-row up/factor and routing*factor pattern in MOECompressed::rescale_down_input.
     explicit Convert3GatherMatmulMoeBlockToMoeOp(size_t group_size_alignment = 32);
 };
 

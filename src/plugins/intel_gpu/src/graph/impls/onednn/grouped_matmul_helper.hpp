@@ -33,6 +33,8 @@ struct onednn_matmul {
 
     dnnl::primitive_attr attr;
     dnnl::post_ops postops;
+    dnnl::memory::data_type dst_type = dnnl::memory::data_type::undef;
+    dnnl::memory::data_type binary_type = dnnl::memory::data_type::undef;
 
     // zp_dtype == undef means no weight zero-point
     onednn_matmul(dnnl::memory::data_type act_dtype,
@@ -109,7 +111,8 @@ struct onednn_matmul {
             batch_size = 1024 * 1024;  // big enough fake static batch
         }
 
-        dnnl::memory::desc bin_mul_md = dnnl::memory::desc(dnnl::memory::dims({batch_size, per_oc ? m_N : 1}), m_a_type, dnnl::memory::format_tag::ab);
+        const auto dt = binary_type == dnnl::memory::data_type::undef ? m_a_type : binary_type;
+        dnnl::memory::desc bin_mul_md = dnnl::memory::desc(dnnl::memory::dims({batch_size, per_oc ? m_N : 1}), dt, dnnl::memory::format_tag::ab);
         postops.append_binary(dnnl::algorithm::binary_mul, bin_mul_md);
         return *this;
     }
@@ -125,7 +128,8 @@ struct onednn_matmul {
         }
 
         dnnl::memory::desc src_md = dnnl::memory::desc(dnnl::memory::dims({m_M, m_K}), m_a_type, dnnl::memory::format_tag::ab);
-        dnnl::memory::desc dst_md = dnnl::memory::desc(dnnl::memory::dims({m_M, m_N}), m_a_type, dnnl::memory::format_tag::ab);
+        const auto dt = dst_type == dnnl::memory::data_type::undef ? m_a_type : dst_type;
+        dnnl::memory::desc dst_md = dnnl::memory::desc(dnnl::memory::dims({m_M, m_N}), dt, dnnl::memory::format_tag::ab);
 
         // use fixed weight-layout to prevent shape-dependent weight-layout changes
         dnnl::memory::desc wei_md = dnnl::memory::desc(dnnl::memory::dims({m_K, m_N}), m_w_type, dnnl::memory::format_tag::ba);
@@ -163,8 +167,12 @@ struct onednn_matmul {
                   type t,
                   dnnl::memory::data_type zp_dtype = dnnl::memory::data_type::undef,
                   dnnl::algorithm activation_algo = dnnl::algorithm::eltwise_swish,
-                  bool common_zp = false)
+                  bool common_zp = false,
+                  dnnl::memory::data_type dst_dt = dnnl::memory::data_type::undef,
+                  dnnl::memory::data_type bin_dt = dnnl::memory::data_type::undef)
         : onednn_matmul(act_dtype, weight_dtype, batch, ic, oc, ic_group_size, zp_dtype, common_zp) {
+        dst_type = dst_dt;
+        binary_type = bin_dt;
         if (t == type::with_bin_mul) {
             bin_post_id = 0;
             post_op_bin_mul(true);
@@ -269,12 +277,15 @@ struct onednn_linear {
                                 dnnl::memory weight,  // external weight
                                 dnnl::memory scale,
                                 dnnl::memory zp,
-                                dnnl::algorithm activation_algo = dnnl::algorithm::eltwise_swish) {
+                                dnnl::algorithm activation_algo = dnnl::algorithm::eltwise_swish,
+                                dnnl::memory::data_type dst_dt = dnnl::memory::data_type::undef,
+                                dnnl::memory::data_type bin_dt = dnnl::memory::data_type::undef) {
         OV_ITT_SCOPED_TASK(ov::intel_gpu::itt::domains::intel_gpu_plugin, openvino::itt::handle("onednn_linear::create()"));
         // The zp dtype may differ from the weight dtype (u3 weights have u8 zp)
         const auto zp_dtype = zp ? zp.get_desc().get_data_type() : dnnl::memory::data_type::undef;
         const bool common_zp = zp && zp.get_desc().get_dims() == dnnl::memory::dims{1};
-        auto mm = make_cacheable<onednn_matmul>(eng, act_dtype, weight_dtype, batch, ic, oc, ic_group_size, t, zp_dtype, activation_algo, common_zp);
+        auto mm =
+            make_cacheable<onednn_matmul>(eng, act_dtype, weight_dtype, batch, ic, oc, ic_group_size, t, zp_dtype, activation_algo, common_zp, dst_dt, bin_dt);
         onednn_linear linear;
         linear.mm = mm;
         linear.bin_post_id = mm->bin_post_id;

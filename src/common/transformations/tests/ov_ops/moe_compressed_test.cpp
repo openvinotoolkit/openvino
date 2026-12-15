@@ -85,6 +85,8 @@ std::shared_ptr<ov::Model> build_moe_compressed_model(MOECompressed::Config& con
     config.group_size = kHiddenSize;
     config.has_zp = false;
     config.out_type = ov::element::dynamic;
+    config.rescale_down_input = true;
+    config.rescale_scale = 0.0625f;
 
     auto moe = std::make_shared<MOECompressed>(args, config);
     config_out = config;
@@ -142,6 +144,8 @@ TEST(MOECompressedConfigTest, SurvivesSerializeDeserializeRoundTrip) {
     ASSERT_NE(loaded_moe, nullptr);
 
     expect_config_eq(loaded_moe->get_config(), original_config);
+    EXPECT_EQ(loaded_moe->get_config().rescale_down_input, original_config.rescale_down_input);
+    EXPECT_EQ(loaded_moe->get_config().rescale_scale, original_config.rescale_scale);
     // MOE::get_config() is a different, non-virtual override reading a separate storage; it must agree too.
     expect_config_eq(static_cast<const MOE&>(*loaded_moe).get_config(), original_config);
 }
@@ -167,5 +171,6 @@ TEST(MOECompressedConfigTest, SurvivesCloneAfterDeserialize) {
     ASSERT_NE(cloned_moe, nullptr);
 
     expect_config_eq(cloned_moe->get_config(), original_config);
+    EXPECT_EQ(cloned_moe->get_config().rescale_down_input, original_config.rescale_down_input);
     expect_config_eq(static_cast<const MOE&>(*cloned_moe).get_config(), original_config);
 }
