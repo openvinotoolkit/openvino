@@ -108,6 +108,18 @@ void run_lora_test(size_t rank, const std::vector<size_t>& outs) {
 
 }  // namespace
 
+// One LoRA of rank max_work_group_size - 1, the largest odd rank the reference kernels can run (as a work-group of rank
+// work-items), far above 256, the rank the optimized kernels size their buffers by. Odd, so no multiple of a sub-group
+// size, and the reference kernels run on every device. They keep one value per work-item in local memory, which has to
+// hold every rank the device can launch.
+TEST(lora_gpu, rank_beyond_256) {
+    const size_t rank = static_cast<size_t>(get_test_engine().get_device_info().max_work_group_size) - 1;
+    if (rank <= 256) {
+        GTEST_SKIP() << "the device cannot launch a work-group of more than 256 work-items";
+    }
+    run_lora_test(rank, {64});
+}
+
 // Three horizontally fused LoRAs decoding one token, with a rank the reference kernels can run (at most
 // max_work_group_size, their work-group size along dim 1) but whose total over the three exceeds max_work_group_size,
 // which leaves no room for the work-group shape of the optimized kernels: e.g. three rank-512 LoRAs on NVIDIA, which
