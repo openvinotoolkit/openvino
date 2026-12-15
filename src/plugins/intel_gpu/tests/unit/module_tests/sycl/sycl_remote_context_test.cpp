@@ -586,26 +586,32 @@ TEST_F(sycl_remote_shared_context, rejects_queue_of_another_context) {
     ::sycl::queue other_queue(other_context, get_user_device(), ::sycl::property::queue::in_order{});
 
     auto shared = create_shared_context(shared_context_params(&other_queue));
-    EXPECT_THROW(shared->get_engine().create_stream(::tests::get_test_default_config(shared->get_engine()), shared->get_external_queue()),
-                 ov::Exception);
+    OV_EXPECT_THROW(shared->get_engine().create_stream(::tests::get_test_default_config(shared->get_engine()), shared->get_external_queue()),
+                    ov::Exception,
+                    testing::HasSubstr("does not belong to the SYCL context of the engine"));
 }
 
 TEST_F(sycl_remote_shared_context, rejects_invalid_params) {
     const auto user_handle = static_cast<ov::intel_gpu::gpu_handle_param>(&*user_context);
 
     // Missing or null context handle
-    EXPECT_THROW(create_shared_context({ov::intel_gpu::context_type(ov::intel_gpu::ContextType::SYCL)}), ov::Exception);
-    EXPECT_THROW(create_shared_context({ov::intel_gpu::context_type(ov::intel_gpu::ContextType::SYCL),
-                                        ov::intel_gpu::ocl_context(static_cast<ov::intel_gpu::gpu_handle_param>(nullptr))}),
-                 ov::Exception);
+    OV_EXPECT_THROW(create_shared_context({ov::intel_gpu::context_type(ov::intel_gpu::ContextType::SYCL)}),
+                    ov::Exception,
+                    testing::HasSubstr("No parameter OCL_CONTEXT found"));
+    OV_EXPECT_THROW(create_shared_context({ov::intel_gpu::context_type(ov::intel_gpu::ContextType::SYCL),
+                                           ov::intel_gpu::ocl_context(static_cast<ov::intel_gpu::gpu_handle_param>(nullptr))}),
+                    ov::Exception,
+                    testing::HasSubstr("Can't create shared SYCL context as user handle is nullptr"));
     // Only a SYCL context can be shared with the SYCL runtime
-    EXPECT_THROW(create_shared_context({ov::intel_gpu::context_type(ov::intel_gpu::ContextType::OCL), ov::intel_gpu::ocl_context(user_handle)}),
-                 ov::Exception);
+    OV_EXPECT_THROW(create_shared_context({ov::intel_gpu::context_type(ov::intel_gpu::ContextType::OCL), ov::intel_gpu::ocl_context(user_handle)}),
+                    ov::Exception,
+                    testing::HasSubstr("Only ContextType::SYCL can be shared with the SYCL runtime"));
     // A tile of the user context can't be selected
-    EXPECT_THROW(create_shared_context({ov::intel_gpu::context_type(ov::intel_gpu::ContextType::SYCL),
-                                        ov::intel_gpu::ocl_context(user_handle),
-                                        ov::intel_gpu::tile_id(0)}),
-                 ov::Exception);
+    OV_EXPECT_THROW(create_shared_context({ov::intel_gpu::context_type(ov::intel_gpu::ContextType::SYCL),
+                                           ov::intel_gpu::ocl_context(user_handle),
+                                           ov::intel_gpu::tile_id(0)}),
+                    ov::Exception,
+                    testing::HasSubstr("tile_id is not supported for a shared context with the SYCL runtime"));
 }
 
 TEST_F(sycl_remote_shared_context, context_device_id) {
@@ -631,7 +637,9 @@ TEST_F(sycl_remote_shared_context, context_device_id) {
         SCOPED_TRACE(bad_id);
         auto bad_params = shared_context_params();
         bad_params.insert(ov::intel_gpu::ocl_context_device_id(bad_id));
-        EXPECT_THROW(create_shared_context(bad_params), ov::Exception);
+        OV_EXPECT_THROW(create_shared_context(bad_params),
+                        ov::Exception,
+                        testing::HasSubstr("User defined context does not have supported GPU device"));
     }
 }
 
@@ -706,8 +714,9 @@ TEST_F(sycl_remote_shared_context, multi_device_context) {
     // A queue of another device of the same context is rejected when the stream is created
     ::sycl::queue other_queue(multi_context, context_devices[1], ::sycl::property::queue::in_order{});
     auto shared = create_shared_context(params_with(0, &other_queue));
-    EXPECT_THROW(shared->get_engine().create_stream(::tests::get_test_default_config(shared->get_engine()), shared->get_external_queue()),
-                 ov::Exception);
+    OV_EXPECT_THROW(shared->get_engine().create_stream(::tests::get_test_default_config(shared->get_engine()), shared->get_external_queue()),
+                    ov::Exception,
+                    testing::HasSubstr("does not belong to the SYCL device of the engine"));
 }
 
 // A GPU that can be partitioned into NUMA tiles reports its sub-devices in addition to itself, which must not make
