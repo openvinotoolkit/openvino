@@ -4,6 +4,8 @@
 
 #include "fc_horizontal_fusion.hpp"
 
+#include <algorithm>
+#include <numeric>
 #include <string_view>
 #include <vector>
 
@@ -17,7 +19,11 @@
 #include "openvino/core/weight_sharing_util.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/concat.hpp"
+#include "openvino/op/convert.hpp"
+#include "openvino/op/gelu.hpp"
 #include "openvino/op/multiply.hpp"
+#include "openvino/op/reshape.hpp"
+#include "openvino/op/swish.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/variadic_split.hpp"
 #include "openvino/opsets/opset1_decl.hpp"
@@ -40,51 +46,165 @@ void evict_fold_inputs(const ov::Output<ov::Node>& source) {
     }
 }
 
+bool is_constant_node(const std::shared_ptr<ov::Node>& node) {
+    if (ov::as_type_ptr<ov::op::v0::Constant>(node)) {
+        return true;
+    }
+    if (ov::as_type_ptr<ov::op::v0::Convert>(node) && ov::as_type_ptr<ov::op::v0::Constant>(node->get_input_node_shared_ptr(0))) {
+        return true;
+    }
+    return ov::as_type_ptr<ov::op::v1::Transpose>(node) && ov::as_type_ptr<ov::op::v0::Constant>(node->get_input_node_shared_ptr(0));
+}
+
+bool is_scalar_const_output(const ov::Output<ov::Node>& output) {
+    if (!ov::is_type<ov::op::v0::Constant>(output.get_node())) {
+        return false;
+    }
+    const auto shape = output.get_partial_shape();
+    return shape.is_static() && ov::shape_size(shape.to_shape()) == 1;
+}
+
+// Walks a single-consumer chain of transparent ops between an FC output (or gate activation)
+// and the gating Multiply. Before the activation/multiply, allows constant bias Add,
+// scalar-constant Multiply (per-layer activation scaling), real-to-real Convert, and Reshape.
+// After the gate activation, allows only real-to-real Convert and Reshape.
+ov::Output<ov::Node> walk_gated_mlp_transparent(ov::Output<ov::Node> cur, bool allow_bias_and_scale) {
+    while (cur.get_target_inputs().size() == 1) {
+        auto* user = cur.get_target_inputs().begin()->get_node();
+        if (ov::is_type<ov::op::v1::Reshape>(user)) {
+            if (user->input_value(0) != cur) {
+                break;
+            }
+            cur = user->output(0);
+        } else if (ov::is_type<ov::op::v0::Convert>(user)) {
+            if (!user->get_input_element_type(0).is_real() || !user->get_output_element_type(0).is_real()) {
+                break;
+            }
+            cur = user->output(0);
+        } else if (allow_bias_and_scale && ov::is_type<ov::op::v1::Add>(user)) {
+            const size_t other_idx = (user->input_value(0) == cur) ? 1 : 0;
+            if (!is_constant_node(user->get_input_node_shared_ptr(other_idx))) {
+                break;
+            }
+            cur = user->output(0);
+        } else if (allow_bias_and_scale && ov::is_type<ov::op::v1::Multiply>(user)) {
+            const size_t other_idx = (user->input_value(0) == cur) ? 1 : 0;
+            if (!is_scalar_const_output(user->input_value(other_idx))) {
+                break;
+            }
+            cur = user->output(0);
+        } else {
+            break;
+        }
+    }
+    return cur;
+}
+
+bool is_gated_mlp_activation(const ov::Node* node, const ov::Output<ov::Node>& expected_input) {
+    if (ov::is_type<ov::op::v4::Swish>(node)) {
+        if (node->input_value(0) != expected_input) {
+            return false;
+        }
+        return node->get_input_size() == 1 || is_constant_node(node->get_input_node_shared_ptr(1));
+    }
+    if (ov::is_type<ov::op::v7::Gelu>(node)) {
+        return node->input_value(0) == expected_input;
+    }
+    return false;
+}
+
+bool matches_gated_mlp_order(const ov::Output<ov::Node>& gate_end, const ov::Output<ov::Node>& up_end) {
+    if (gate_end.get_target_inputs().size() != 1 || up_end.get_target_inputs().size() != 1) {
+        return false;
+    }
+    auto* act = gate_end.get_target_inputs().begin()->get_node();
+    if (!is_gated_mlp_activation(act, gate_end)) {
+        return false;
+    }
+    const auto gate_out = walk_gated_mlp_transparent(act->output(0), /*allow_bias_and_scale=*/false);
+    if (gate_out.get_target_inputs().size() != 1) {
+        return false;
+    }
+    auto* mul = gate_out.get_target_inputs().begin()->get_node();
+    if (!ov::is_type<ov::op::v1::Multiply>(mul)) {
+        return false;
+    }
+    if (up_end.get_target_inputs().begin()->get_node() != mul) {
+        return false;
+    }
+    const auto in0 = mul->input_value(0);
+    const auto in1 = mul->input_value(1);
+    return (in0 == gate_out && in1 == up_end) || (in0 == up_end && in1 == gate_out);
+}
+
+bool is_gated_mlp_pair(const std::shared_ptr<op::FullyConnectedCompressed>& fc0,
+                       const std::shared_ptr<op::FullyConnectedCompressed>& fc1) {
+    const auto& w0_ps = fc0->get_input_partial_shape(1);
+    const auto& w1_ps = fc1->get_input_partial_shape(1);
+    if (!w0_ps.is_static() || !w1_ps.is_static() || w0_ps.size() != 2 || w1_ps.size() != 2) {
+        return false;
+    }
+    if (fc0->get_transpose_b() != fc1->get_transpose_b()) {
+        return false;
+    }
+    const size_t n_axis = fc0->get_transpose_b() ? 0 : 1;
+    if (w0_ps[n_axis].get_length() != w1_ps[n_axis].get_length()) {
+        return false;
+    }
+    const auto& out0_ps = fc0->get_output_partial_shape(0);
+    const auto& out1_ps = fc1->get_output_partial_shape(0);
+    if (out0_ps.rank().is_dynamic() || out1_ps.rank().is_dynamic() || out0_ps.size() != out1_ps.size() || out0_ps.size() > 5) {
+        return false;
+    }
+
+    const auto end0 = walk_gated_mlp_transparent(fc0->output(0), /*allow_bias_and_scale=*/true);
+    const auto end1 = walk_gated_mlp_transparent(fc1->output(0), /*allow_bias_and_scale=*/true);
+    return matches_gated_mlp_order(end0, end1) || matches_gated_mlp_order(end1, end0);
+}
+
 }  // namespace
 
-FullyConnectedHorizontalFusion::FullyConnectedHorizontalFusion(bool fuse_mlp_swiglu, bool evict_folded_weights) {
+FullyConnectedHorizontalFusion::FullyConnectedHorizontalFusion(bool fuse_mlp_swiglu,
+                                                               bool evict_folded_weights,
+                                                               bool fuse_2fc_gated_mlp) {
     using namespace ov::pass::pattern;
 
     // Three FCs connected to the same input
     size_t min_num_fcs_to_fuse = 3;
     // Note:
-    // For cldnn, two fcs in mlp will be fused at horizontal fc fusion, and then swiglu will be fused at prepare_primitive_fusion
-    // i.e., eltwise((fc + swish), fc) => fused_fc + swiglu => fused_fc_swilgu
-    // Onednn gemms are to be handled in a different way (TBD)
+    // - When fuse_mlp_swiglu is true (non-XMX cldnn FC+SwiGLU fusion or TernOCL int2), any 2-FC group is allowed.
+    // - When fuse_2fc_gated_mlp is true (XMX/oneDNN GPUs), only 2-FC gated-MLP pairs (Multiply(Swish/Gelu(fc_a), fc_b))
+    //   are merged so GLUFusion collapses VariadicSplit + activation + Multiply into a single OpenCL SwiGLU primitive
+    //   without introducing non-optimizable VariadicSplit/crop copies for arbitrary 2-FC groups.
     if (fuse_mlp_swiglu) {
         min_num_fcs_to_fuse = 2;
     }
-    auto is_target_pattern = [min_num_fcs_to_fuse](const Output<Node>& output) {
-        const int max_num_fcs_to_fuse = 3;
-        // Currently this pass targets only compressed FCs (QKV) on dynamic generative models
+    auto is_target_pattern = [min_num_fcs_to_fuse, fuse_2fc_gated_mlp](const Output<Node>& output) {
+        const size_t max_num_fcs_to_fuse = 3;
+        // Currently this pass targets only compressed FCs (QKV / gated MLP) on dynamic generative models
         // inputs: input, weight, bias, scale, [zp]
         // Bias/scale/zp are constant or none
-        // if it is not constant, the only allowed cases are Constant => convert
+        // if it is not constant, the only allowed cases are Constant => convert/transpose
         // All FCs have same # of valid inputs (e.g., if one of the fc has zp, all fcs have zp)
-        auto is_constant = [](const std::shared_ptr<ov::Node> node) {
-            if (ov::as_type_ptr<ov::op::v0::Constant>(node)) {
-                return true;
-            }
-            if (ov::as_type_ptr<ov::op::v0::Convert>(node) && ov::as_type_ptr<ov::op::v0::Constant>(node->get_input_node_shared_ptr(0))) {
-                return true;
-            }
-            return ov::as_type_ptr<ov::op::v1::Transpose>(node) && ov::as_type_ptr<ov::op::v0::Constant>(node->get_input_node_shared_ptr(0));
-        };
         auto is_placeholder = [](const std::shared_ptr<ov::Node> node) {
             return ov::as_type_ptr<op::Placeholder>(node);
         };
 
         const auto& fc = ov::as_type_ptr<op::FullyConnectedCompressed>(output.get_node_shared_ptr());
+        if (!fc || fc->get_output_target_inputs(0).empty()) {
+            return false;
+        }
         const auto input = fc->input_value(0);
         if (!fc->get_input_partial_shape(0).is_dynamic()) {
             return false;
         }
-        size_t user_fc_count = 0;
+        std::vector<std::shared_ptr<op::FullyConnectedCompressed>> user_fcs;
+        user_fcs.reserve(max_num_fcs_to_fuse);
         int32_t nodes_with_bias = 0;
         int32_t nodes_with_zp = 0;
         for (const auto& u : input.get_node_shared_ptr()->get_users()) {
             const auto& fc_user = ov::as_type_ptr<op::FullyConnectedCompressed>(u);
-            if (!fc_user || fc_user->input_value(0) != input) {
+            if (!fc_user || fc_user->input_value(0) != input || fc_user->get_output_target_inputs(0).empty()) {
                 continue;
             }
 
@@ -93,7 +213,7 @@ FullyConnectedHorizontalFusion::FullyConnectedHorizontalFusion(bool fuse_mlp_swi
             // weight (e.g. weights provided as runtime inputs) it cannot fold, survives to program
             // build, and may hit formats/types without a Concat implementation. Even when a Concat
             // impl exists, concatenating weights on every inference is pure overhead with no benefit.
-            if (!is_constant(fc_user->get_input_node_shared_ptr(1))) {
+            if (!is_constant_node(fc_user->get_input_node_shared_ptr(1))) {
                 return false;
             }
 
@@ -103,16 +223,19 @@ FullyConnectedHorizontalFusion::FullyConnectedHorizontalFusion(bool fuse_mlp_swi
             }
             for (size_t i = 2; i < num_inputs; ++i) {
                 const auto& fc_input = fc_user->get_input_node_shared_ptr(i);
-                if (!is_constant(fc_input) && !is_placeholder(fc_input)) {
+                if (!is_constant_node(fc_input) && !is_placeholder(fc_input)) {
                     return false;
                 }
                 if (i == 2 && !is_placeholder(fc_input)) {
                     nodes_with_bias++;
                 }
             }
-            user_fc_count++;
+            user_fcs.push_back(fc_user);
         }
-        return (user_fc_count >= min_num_fcs_to_fuse) && (user_fc_count <= max_num_fcs_to_fuse) &&
+        const size_t user_fc_count = user_fcs.size();
+        const bool valid_fc_count = (user_fc_count >= min_num_fcs_to_fuse && user_fc_count <= max_num_fcs_to_fuse) ||
+                                    (fuse_2fc_gated_mlp && user_fc_count == 2 && is_gated_mlp_pair(user_fcs[0], user_fcs[1]));
+        return valid_fc_count &&
                (nodes_with_bias == static_cast<int32_t>(user_fc_count) || nodes_with_bias == 0) &&
                (nodes_with_zp == static_cast<int32_t>(user_fc_count) || nodes_with_zp == 0);
     };
@@ -134,7 +257,7 @@ FullyConnectedHorizontalFusion::FullyConnectedHorizontalFusion(bool fuse_mlp_swi
         int32_t bias_rank = -1;
         for (auto user : input_node->get_users()) {
             auto fc_user = ov::as_type_ptr<op::FullyConnectedCompressed>(user);
-            if (fc_user && fc_user->input_value(0) == input) {
+            if (fc_user && fc_user->input_value(0) == input && !fc_user->get_output_target_inputs(0).empty()) {
                 OPENVINO_ASSERT(fc_user->inputs().size() >= 4, "Compressed FC should have at least 4 inputs");
                 fc_nodes.push_back(fc_user);
                 fc_nodes_vec.push_back(fc_user);
@@ -157,7 +280,8 @@ FullyConnectedHorizontalFusion::FullyConnectedHorizontalFusion(bool fuse_mlp_swi
         // Weight layout depends on transpose_b: [N, K] when transpose_b=true (default),
         // [K, N] when transpose_b=false.
         const size_t weight_idx = 1;
-        if (fc_nodes[0]->get_input_shape(weight_idx).size() != 2) {
+        const auto& weight0_ps = fc_nodes[0]->get_input_partial_shape(weight_idx);
+        if (!weight0_ps.is_static() || weight0_ps.size() != 2) {
             return false;
         }
         const bool transpose_b = fc_nodes[0]->get_transpose_b();
@@ -166,6 +290,7 @@ FullyConnectedHorizontalFusion::FullyConnectedHorizontalFusion(bool fuse_mlp_swi
         const size_t k_axis = transpose_b ? 1 : 0;
         auto weight_dtype = fc_nodes[0]->get_input_element_type(weight_idx);
         auto k_size = fc_nodes[0]->get_input_shape(weight_idx)[k_axis];
+        const auto output_type = fc_nodes[0]->get_output_type();
         const bool transpose_b_scale = fc_nodes[0]->get_transpose_b_scale();
         const bool transpose_b_zp = fc_nodes[0]->get_transpose_b_zp();
         // Scale/ZP are [N, groups] when transposed, [groups, N] otherwise.
@@ -176,10 +301,14 @@ FullyConnectedHorizontalFusion::FullyConnectedHorizontalFusion(bool fuse_mlp_swi
         std::vector<int64_t> orig_n_sizes;
         // merge weights, scale, zp
         for (auto fc : fc_nodes) {
+            const auto& weight_ps = fc->get_input_partial_shape(weight_idx);
+            if (!weight_ps.is_static() || weight_ps.size() != 2) {
+                return false;
+            }
             if (k_size != fc->get_input_shape(weight_idx)[k_axis]) {
                 return false;
             }
-            if (weight_dtype != fc->get_input_element_type(weight_idx)) {
+            if (weight_dtype != fc->get_input_element_type(weight_idx) || output_type != fc->get_output_type()) {
                 return false;
             }
             if (transpose_b != fc->get_transpose_b() || transpose_b_scale != fc->get_transpose_b_scale() ||
@@ -339,19 +468,12 @@ FullyConnectedHorizontalFusion::FullyConnectedHorizontalFusion(bool fuse_mlp_swi
                 GPU_DEBUG_TRACE_DETAIL << "Set Add op user " << bias_node->get_friendly_name() << " as the FC " << orig_fc->get_friendly_name()
                                        << "'s bias input" << std::endl;
                 auto bias_const = orig_fc->get_users()[0]->input_value(1);
-                auto orig_users_of_bias_user = bias_node->get_users();
                 ov::OutputVector fc_inputs = orig_fc->input_values();
                 fc_inputs[2] = bias_const;
                 auto new_fc = orig_fc->clone_with_new_inputs(fc_inputs);
                 new_fc->set_friendly_name(orig_fc->get_friendly_name() + "_with_bias");
                 ov::copy_runtime_info(orig_fc, new_fc);
-                for (auto u : orig_users_of_bias_user) {
-                    for (size_t idx = 0; idx < u->inputs().size(); ++idx) {
-                        if (u->get_input_node_shared_ptr(idx) == bias_node) {
-                            u->input(idx).replace_source_output(new_fc->output(0));
-                        }
-                    }
-                }
+                bias_node->output(0).replace(new_fc->output(0));
                 fc_nodes[i] = ov::as_type_ptr<op::FullyConnectedCompressed>(new_fc);
                 bias_node->clear_control_dependencies();
                 orig_fc->clear_control_dependencies();
@@ -395,13 +517,7 @@ FullyConnectedHorizontalFusion::FullyConnectedHorizontalFusion(bool fuse_mlp_swi
         output_split->set_friendly_name(split_name);
         for (size_t i = 0; i < fc_nodes.size(); ++i) {
             auto org_fc = fc_nodes[i];
-            for (auto u : org_fc->get_users()) {
-                for (size_t idx = 0; idx < u->inputs().size(); ++idx) {
-                    if (u->get_input_node_shared_ptr(idx) == org_fc) {
-                        u->input(idx).replace_source_output(output_split->output(i));
-                    }
-                }
-            }
+            org_fc->output(0).replace(output_split->output(i));
             org_fc->clear_control_dependencies();
         }
 
@@ -413,17 +529,6 @@ FullyConnectedHorizontalFusion::FullyConnectedHorizontalFusion(bool fuse_mlp_swi
         //      /      |      \                    |
         //    Mul     Mul     Mul            VariadicSplit
         //     |       |       |             |     |     |
-        const auto is_scalar_const = [](const ov::Output<ov::Node>& output) -> bool {
-            if (!ov::is_type<ov::op::v0::Constant>(output.get_node())) {
-                return false;
-            }
-            const auto shape = output.get_partial_shape();
-            if (shape.is_dynamic()) {
-                return false;
-            }
-            return ov::shape_size(shape.to_shape()) == 1;
-        };
-
         std::vector<float> const_values;
         bool can_be_merged = true;
         std::shared_ptr<ov::op::v0::Constant> const_node = nullptr;
@@ -440,7 +545,7 @@ FullyConnectedHorizontalFusion::FullyConnectedHorizontalFusion(bool fuse_mlp_swi
 
             for (auto& input : target_node->inputs()) {
                 if (input.get_source_output() != output) {
-                    if (is_scalar_const(input.get_source_output())) {
+                    if (is_scalar_const_output(input.get_source_output())) {
                         const_node = ov::as_type_ptr<ov::op::v0::Constant>(input.get_source_output().get_node_shared_ptr());
                         const_values.emplace_back(const_node->cast_vector<float>()[0]);
                     } else {
