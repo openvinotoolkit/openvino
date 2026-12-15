@@ -478,8 +478,12 @@ static std::pair<VectorDims, VectorDims> makeDummyInputDims(const Shape& in0,
     // fill batches
     for (size_t i = 0; i < inDims0.size() - 2; i++) {
         if (outDims[i] != Shape::UNDEFINED_DIM) {
-            inDims0[i] = outDims[i];
-            inDims1[i] = outDims[i];
+            if (inDims0[i] == Shape::UNDEFINED_DIM) {
+                inDims0[i] = outDims[i];
+            }
+            if (inDims1[i] == Shape::UNDEFINED_DIM) {
+                inDims1[i] = outDims[i];
+            }
         } else {
             fillDummy(i, i);
         }
