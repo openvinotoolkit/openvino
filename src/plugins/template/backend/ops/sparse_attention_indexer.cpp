@@ -11,15 +11,6 @@
 #include "openvino/reference/sparse_attention_indexer.hpp"
 #include "sparse_attention_indexer_shape_inference.hpp"
 using namespace ov;
-// Named (not anonymous) so the helpers of the two ops do not collide in unity builds.
-namespace ov::op::sparse_attention_indexer {
-std::vector<int64_t> key_lengths(const ov::Tensor& t) {
-    std::vector<int64_t> v(t.get_size());
-    for (size_t i = 0; i < v.size(); i++)
-        v[i] = t.get_element_type() == ov::element::i32 ? t.data<const int32_t>()[i] : t.data<const int64_t>()[i];
-    return v;
-}
-}  // namespace ov::op::sparse_attention_indexer
 
 template <>
 bool evaluate_node<ov::op::v17::SparseAttentionIndexer>(std::shared_ptr<ov::Node> node,
@@ -45,7 +36,7 @@ bool evaluate_node<ov::op::v17::SparseAttentionIndexer>(std::shared_ptr<ov::Node
     const size_t N = qs[0], Hi = qs[1], L = qs[2], Di = qs[3], B = ks[1];
     const size_t R = static_cast<size_t>(op->get_key_block_size());
     const size_t KB = outputs[0].get_shape()[3];
-    const auto kl = ov::op::sparse_attention_indexer::key_lengths(inputs[2]);
+    const auto kl = ov::get_tensor_data_as<int64_t>(inputs[2]);
     auto run = [&](auto tag) {
         using T = decltype(tag);
         ov::reference::sparse_attention_indexer<T>(inputs[0].data<const T>(),

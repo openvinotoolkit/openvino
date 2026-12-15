@@ -13,11 +13,12 @@
 #include <vector>
 
 #include "openvino/core/except.hpp"
+#include "openvino/core/shape.hpp"
 
 namespace ov::reference {
 
-/// Reference for v17::SparseAttention. q [N, H, L, E], k [N, Hkv, S, E], v [N, Hkv, S, Ev],
-/// block_indices [N, Hs, Lq, KB], block_count [N, Hs, Lq]; key_length[N or 1] (nullptr: S);
+/// Reference for v17::SparseAttention. q_shape [N, H, L, E], k_shape [N, Hkv, S, E], v_shape [N, Hkv, S, Ev],
+/// indices_shape [N, Hs, Lq, KB], block_count [N, Hs, Lq]; key_length[N or 1] (nullptr: S);
 /// scale (nullptr: 1/sqrt(E)); sinks [H] or nullptr. Query l of sequence n is at p = K - L + l and uses
 /// selection row l / query_block_size of selection head h * Hs / H; it attends the tokens of its selected
 /// blocks that are < K (and <= p when causal), plus the incomplete block [((p + 1) / R) * R, p] for causal calls.
@@ -34,19 +35,16 @@ void sparse_attention(const T* q,
                       const T* scale,
                       const std::common_type_t<TSink>* sinks,
                       T* out,
-                      size_t N,
-                      size_t H,
-                      size_t Hkv,
-                      size_t L,
-                      size_t S,
-                      size_t E,
-                      size_t Ev,
-                      size_t Hs,
-                      size_t Lq,
-                      size_t KB,
+                      const Shape& q_shape,
+                      const Shape& k_shape,
+                      const Shape& v_shape,
+                      const Shape& indices_shape,
                       size_t key_block_size,
                       size_t query_block_size,
                       bool causal) {
+    const size_t N = q_shape[0], H = q_shape[1], L = q_shape[2], E = q_shape[3];
+    const size_t Hkv = k_shape[1], S = k_shape[2], Ev = v_shape[3];
+    const size_t Hs = indices_shape[1], Lq = indices_shape[2], KB = indices_shape[3];
     const float sc = scale ? static_cast<float>(scale[0]) : 1.0f / std::sqrt(static_cast<float>(E));
     const size_t R = key_block_size;
     std::vector<size_t> cells;
