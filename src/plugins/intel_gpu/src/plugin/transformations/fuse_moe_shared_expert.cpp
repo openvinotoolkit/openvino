@@ -281,10 +281,6 @@ FuseMOECompressedSharedExpert::FuseMOECompressedSharedExpert() {
                 return false;
             }
             const auto zero_point = prepare_zero_point(zp, weight_type);
-            // The u3 -> u8 conversion is left unfolded if it can't be evaluated: the fused node takes constants only.
-            if (has_zp && !ov::as_type_ptr<ov::op::v0::Constant>(zero_point)) {
-                return false;
-            }
             groups[i] = w_shape[1];
             group_sizes[i] = w_shape[2];
             shared_compression[i] = {weight_type, scale->get_output_element_type(0), zero_point->get_output_element_type(0)};
