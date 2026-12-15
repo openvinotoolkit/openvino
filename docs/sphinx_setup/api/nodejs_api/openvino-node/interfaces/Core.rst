@@ -434,8 +434,8 @@ Methods
 
       queryModel(model: Model, deviceName: string, properties?: Record<string, OVAny>): { [key: string]: string }
 
-  It queries the device if it supports specified model with the specified
-    properties.
+   It queries the device if it supports specified model with the specified
+   properties.
 
    * **Parameters:**
 

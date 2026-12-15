@@ -95,7 +95,7 @@ Enumeration element
 
    .. code-block:: ts
 
-      string: number
+      string: string
 
    * **Defined in:**
      `addon.ts:780 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L780>`__
