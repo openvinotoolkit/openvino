@@ -12,6 +12,20 @@
 
 namespace ov::frontend::gguf::pass {
 
+/**
+ * @brief Preserves eligible GGUF weights in their original packed format so
+ * decoding can be deferred until backend compilation.
+ *
+ * Before: GGUFConstant -> [weight-only views or concatenation] -> consumers.
+ * After: typed GGUF block Constant fragments -> GGUFFileWeight -> consumers.
+ * Defers native sources with a supported GGUF block type and quantization
+ * layout, a one-dimensional u8 payload, and a rank 1-4 logical shape with no
+ * zero extents. Compatible matrix row views and column selections that cover
+ * complete aligned quantization groups can be folded into the deferred weight.
+ * Concatenated fragments must have the same quantization type and feature width.
+ * Ineligible sources materialize eagerly; views that cannot be folded remain
+ * ordinary graph operations. The pass also recurses into nested subgraphs.
+ */
 class PreserveGGUFFileWeights : public ov::pass::ModelPass {
 public:
     OPENVINO_MODEL_PASS_RTTI("ov::frontend::gguf::pass::PreserveGGUFFileWeights");

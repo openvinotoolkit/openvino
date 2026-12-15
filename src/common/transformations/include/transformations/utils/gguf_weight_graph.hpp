@@ -145,6 +145,20 @@ private:
 
 namespace ov::pass {
 
+/**
+ * @brief Lowers deferred GGUF file weights to graphs that backends can compile.
+ *
+ * Before: packed Constant fragments -> GGUFFileWeight -> consumers.
+ * After: compatibility weight graph -> consumers. The graph can contain decoded
+ * codes, scales, and optional zero points, depending on the weight format.
+ * The pass applies to GGUFFileWeight nodes, including those in nested subgraphs,
+ * and honors their stored conversion policy and row/column selections.
+ * When u2 weights are lowered, the pass also rewrites packed gathers, folds
+ * Hadamard input signs, and normalizes ternary zero points.
+ *
+ * Set mark_decoded_constants to let NPUW retain the generated Constant buffers
+ * for export through owning tensor views rather than making snapshot copies.
+ */
 class OPENVINO_API ConvertGGUFFileWeights : public ModelPass {
 public:
     OPENVINO_MODEL_PASS_RTTI("ConvertGGUFFileWeights");
