@@ -2,19 +2,19 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "transformations/utils/gguf_weight_graph.hpp"
-
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <functional>
 #include <map>
-#include <cmath>
 #include <set>
 #include <tuple>
 #include <vector>
 
 #include "openvino/core/except.hpp"
+#include "openvino/core/graph_util.hpp"
 #include "openvino/core/model.hpp"
+#include "openvino/core/rt_info.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
@@ -26,13 +26,12 @@
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/split.hpp"
+#include "openvino/op/squeeze.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/transpose.hpp"
-#include "openvino/core/graph_util.hpp"
-#include "openvino/core/rt_info.hpp"
-#include "openvino/op/squeeze.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "transformations/rt_info/disable_precision_conversion.hpp"
+#include "transformations/utils/gguf_weight_graph.hpp"
 
 namespace ov::frontend::gguf {
 
@@ -193,10 +192,7 @@ void normalize_u2_zero_points(const std::shared_ptr<ov::Model>& model) {
     }
 }
 
-Output<Node> hadamard_butterfly(Output<Node> input,
-                                int64_t block,
-                                bool keep_fp32,
-                                const HadamardConstant& constant) {
+Output<Node> hadamard_butterfly(Output<Node> input, int64_t block, bool keep_fp32, const HadamardConstant& constant) {
     using namespace ov::op;
     const auto original_type = input.get_element_type();
     if (keep_fp32 && original_type != ov::element::f32)
@@ -255,9 +251,10 @@ void decompose_hadamard(Output<Node> input) {
             ov::op::v0::Constant::create<int64_t>(ov::element::i64, {2}, {-1, block}),
             false);
     }
-    ov::Output<ov::Node> replacement = hadamard_butterfly(input, block, true, [](auto type, const auto& dims, const auto& values) {
-        return ov::op::v0::Constant::create(type, dims, values);
-    });
+    ov::Output<ov::Node> replacement =
+        hadamard_butterfly(input, block, true, [](auto type, const auto& dims, const auto& values) {
+            return ov::op::v0::Constant::create(type, dims, values);
+        });
     if (flatten)
         replacement = std::make_shared<ov::op::v1::Reshape>(replacement, shape, false);
     rotation->get_rt_info().erase(marker);

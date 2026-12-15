@@ -13,7 +13,6 @@
 #include <unordered_set>
 
 #include "builder/gguf_builder_decoder.hpp"
-#include "transformations/utils/gguf_weight_graph.hpp"
 #include "input_model.hpp"
 #include "model_adapter_attribute.hpp"
 #include "model_contract.hpp"
@@ -55,6 +54,7 @@
 #include "transformations/common_optimizations/optimize_strided_slice.hpp"
 #include "transformations/fp16_compression/mark_decompression_convert_constant_folding.hpp"
 #include "transformations/op_conversions/convert_convertlike.hpp"
+#include "transformations/utils/gguf_weight_graph.hpp"
 #include "utils.hpp"
 
 namespace ov::frontend::gguf {

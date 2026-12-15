@@ -6,7 +6,6 @@
 #include <limits>
 
 #include "gtest/gtest.h"
-#include "transformations/utils/gguf_weight_graph.hpp"
 #include "op_test_utils.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
@@ -21,6 +20,7 @@
 #include "openvino/op/swish.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "transformations/rt_info/decompression.hpp"
+#include "transformations/utils/gguf_weight_graph.hpp"
 
 namespace {
 using Constant = ov::op::v0::Constant;
