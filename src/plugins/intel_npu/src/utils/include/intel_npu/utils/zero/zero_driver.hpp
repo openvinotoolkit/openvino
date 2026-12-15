@@ -10,6 +10,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "intel_npu/utils/logger/logger.hpp"
 #include "intel_npu/utils/zero/zero_api.hpp"
@@ -51,6 +52,12 @@ public:
 
     ~ZeroDriver() = default;
 
+    /**
+     * @brief The handles of all the NPU devices of the driver.
+     * @details The list is empty if the driver reports no device.
+     */
+    std::vector<ze_device_handle_t> getDeviceHandles() const;
+
     inline ze_driver_handle_t getDriver() const {
         return _driver_handle;
     }
@@ -66,17 +73,14 @@ public:
     inline ze_context_npu_dditable_ext_curr_t& getContextDdiTable() const {
         return *_context_npu_dditable_ext_decorator;
     }
+    inline ze_api_version_t getZeDrvApiVersion() const {
+        return _ze_drv_api_version;
+    }
     inline uint32_t getDriverVersion() const {
         return _driver_properties.driverVersion;
     }
-    inline uint32_t getGraphExtVersion() const {
-        return _graph_dditable_ext_decorator->version();
-    }
     inline uint32_t getMutableCommandListExtVersion() const {
         return getExtensionVersion(ZE_MUTABLE_COMMAND_LIST_EXP_NAME);
-    }
-    inline ze_api_version_t getZeDrvApiVersion() const {
-        return _ze_drv_api_version;
     }
     inline bool isCommandQueueExtSupported() const {
         return isExtensionSupported(ZE_COMMAND_QUEUE_NPU_EXT_NAME);
@@ -94,7 +98,7 @@ public:
         return isExtensionSupported(ZE_COMMAND_QUEUE_QOS_EXT_NAME);
     }
     inline bool isExternalMemoryMappingSupported() const {
-        return _external_memory_mapping_supported;
+        return isExtensionSupported(ZE_EXTERNAL_MEMORY_MAPPING_EXT_NAME);
     }
 
     // Returns the version negotiated between plugin and driver for <ext_name>, or 0 if the extension is not supported
@@ -113,8 +117,6 @@ private:
     // keep zero_api alive until the driver is not used anymore
     std::shared_ptr<ZeroApi> _zero_api;
 
-    Logger _log;
-
     ze_driver_handle_t _driver_handle = nullptr;
 
     // Extensions supported by both plugin and driver, keyed by the canonical extension name (without version suffix).
@@ -130,7 +132,7 @@ private:
     ze_api_version_t _ze_drv_api_version = {};
     ze_driver_properties_t _driver_properties = {};
 
-    bool _external_memory_mapping_supported = false;
+    Logger _log;
 };
 
 }  // namespace intel_npu
