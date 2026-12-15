@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 
-"""Keep vLLM's busy host threads off OV's cores (OV_RESERVED_HOST_CORES, default 2; 0 disables).
+"""Keep vLLM's busy host threads off OV's cores (OV_RESERVED_HOST_CORES, default 0: off; 2 reserves two cores).
 
 Two vLLM threads stay busy while OV infers: the worker's main thread, which calls infer(), and the EngineCore's
 scheduler. On an OV core either one makes that core's OV thread a straggler in every parallel op. The main thread is
@@ -94,7 +94,7 @@ def install() -> None:
     """Size OV's thread pool to the worker's cores minus the reserved ones; call before OV's first use."""
     if "OV_INFERENCE_NUM_THREADS" in os.environ:
         return  # the user sized OV's pool themselves
-    reserve = int(os.environ.get("OV_RESERVED_HOST_CORES", "2"))
+    reserve = int(os.environ.get("OV_RESERVED_HOST_CORES", "0"))
     try:
         result = plan(_bind_list(), reserve)
     except Exception as e:

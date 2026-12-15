@@ -8,6 +8,7 @@ The fused head's math is checked against torch and vLLM's own top-k/top-p; gener
 """
 
 import gc
+import os
 from types import SimpleNamespace
 
 import numpy as np
@@ -188,6 +189,14 @@ def test_host_cores_prefers_e_cores_on_hybrid(monkeypatch):
 def test_host_cores_skip_when_it_would_not_pay(monkeypatch, cores, reserve):
     _fake_topology(monkeypatch, cores)
     assert host_cores.plan(list(range(cores)), reserve) is None
+
+
+@pytest.mark.precommit
+def test_host_cores_off_by_default(monkeypatch):
+    monkeypatch.delenv("OV_RESERVED_HOST_CORES", raising=False)
+    monkeypatch.delenv("OV_INFERENCE_NUM_THREADS", raising=False)
+    host_cores.install()
+    assert "OV_INFERENCE_NUM_THREADS" not in os.environ, "OV keeps all of the worker's cores unless asked"
 
 
 @pytest.mark.precommit
