@@ -4,16 +4,19 @@
   "signature_hash": "87c580b66c34ffac",
   "title": "permute_fused_eltwise_rank_mismatch new_shape_infer test fails: Add not fused into Transpose under GPU new shape-infer (iGPU unit tests)",
   "category": "Code Issue",
-  "count": 1,
+  "count": 2,
   "first_seen": "2026-12-15T09:32:01Z",
-  "last_seen": "2026-12-15T09:32:01Z",
+  "last_seen": "2026-12-15T11:30:11Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/49512461530",
     "https://github.com/openvinotoolkit/openvino/actions/runs/49494356065"
   ],
   "affected_commits": [
+    "8bfb82090f5fd58e18256f5a3fa4d00735366886",
     "1a18c100e435b81f4ca6a521c018825978fe82b1"
   ],
   "recent_timestamps": [
+    "2026-12-15T11:30:11Z",
     "2026-12-15T09:32:01Z"
   ]
 }

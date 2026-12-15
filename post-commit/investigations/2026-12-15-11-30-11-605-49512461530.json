@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-15-11-30-11-605-49512461530",
+  "timestamp": "2026-12-15T11:30:11Z",
+  "run_id": "49512461530",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49512461530",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "commit_sha": "8bfb82090f5fd58e18256f5a3fa4d00735366886",
+  "pr_number": "40484",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40484",
+  "author": "almilosz",
+  "category": "Code Issue",
+  "title": "permute_fused_eltwise_rank_mismatch new_shape_infer test fails: Add not fused into Transpose under GPU new shape-infer (iGPU unit tests)",
+  "signature": "permute_fused_eltwise_rank_mismatch.new_shape_infer_5d_peer_and_5d_host: Add_target was not fused into Transpose_target under new shape-infer (ASSERT_TRUE target.found)|Code Issue",
+  "signature_hash": "87c580b66c34ffac",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "iGPU Tests (unit) / GPU",
+      "conclusion": "failure",
+      "symptom": "GoogleTest permute_fused_eltwise_rank_mismatch.new_shape_infer_5d_peer_and_5d_host fails at permute_fusion_test.cpp:1190 (1 failed of 32978 tests), runner exits 255"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Aggregate status job exits 1 because the iGPU unit job failed; downstream effect, not a root cause"
+    }
+  ],
+  "key_errors": [
+    "src/plugins/intel_gpu/tests/unit/fusions/permute_fusion_test.cpp:1190: Failure\nValue of: target.found\n  Actual: false\nExpected: true\nAdd_target was not fused into Transpose_target under new shape-infer.",
+    "[  FAILED  ] permute_fused_eltwise_rank_mismatch.new_shape_infer_5d_peer_and_5d_host (1947 ms)",
+    "INFO:test_parallel_runner:passed test counter is: 30559\nINFO:test_parallel_runner:failed test counter is: 1\nERROR:test_parallel_runner:Run is not successful\n##[error]Process completed with exit code 255."
+  ],
+  "root_cause": "The failing check is a structural assertion (target.found) that runs before the numeric GPU-vs-CPU comparison. Under the GPU new shape-infer path (the log shows GPU_ALLOW_NEW_SHAPE_INFER = 1 as a non-default env value), the Add_target node is not fused into Transpose_target, so the runtime-graph probe reports found=false. The same test and assertion already failed on an earlier master commit, 1a18c100 (run 49494356065, pattern 87c580b66c34ffac), so this failure is not new with commit 8bfb8209. The triggering commit touches only src/bindings/js (JS API size_t conversion helper), which is not on the GPU fusion path. The most likely cause is a pre-existing fusion gap in the GPU new shape-infer path that is now visible on master. The introducing commit is not identified: intel_gpu commit history between the two runs could not be retrieved (integrity filter, shallow checkout).",
+  "reproduction_steps": "Build the GPU unit tests with the iGPU runner setup, then run: OV_GPU_ALLOW_NEW_SHAPE_INFER=1 ./ov_gpu_unit_tests --gtest_filter='permute_fused_eltwise_rank_mismatch.new_shape_infer_5d_peer_and_5d_host'. The test needs both GPU and CPU plugins discoverable, otherwise it skips. Repeat on 8bfb8209, its parent, and 1a18c100 to separate a deterministic regression from a flaky result.",
+  "recommended_actions": [
+    "Reproduce locally with OV_GPU_ALLOW_NEW_SHAPE_INFER=1 on 8bfb82090f5fd58e18256f5a3fa4d00735366886, its parent, and 1a18c100e435b81f4ca6a521c018825978fe82b1 to confirm whether the failure is deterministic.",
+    "Bisect the intel_gpu commits between 1a18c100 and 8bfb8209 to identify the commit that introduced the missing fusion.",
+    "Route to the intel_gpu fusion owners; do not revert the JS commit 8bfb8209 on this evidence alone.",
+    "If the gap is confirmed pre-existing, quarantine the test with a tracked skip that references signature 87c580b66c34ffac instead of changing fusion logic blindly."
+  ],
+  "prevention_strategies": "Gate new shape-infer test assertions behind the same environment setup the CI job uses, and add a per-test quarantine entry with a tracking reference when a structural fusion check fails on master. Keep the iGPU unit job's failure list tied to the pattern signature so repeat failures are counted together.",
+  "historical_context": "Pattern 87c580b66c34ffac first recorded in run 49494356065 on commit 1a18c100 (2026-12-15T09:32:01Z), with the identical assertion at permute_fusion_test.cpp:1190. This run is its second recorded occurrence and the first on commit 8bfb8209. The prior investigation suggested checking the test on earlier master runs and routing to intel_gpu fusion owners, both still open."
+}

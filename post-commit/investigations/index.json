@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 231,
+  "total": 232,
   "entries": [
     {
       "investigation_id": "2026-09-23-19-32-29-000-35899229472",
@@ -2356,6 +2356,17 @@
       "category": "Code Issue",
       "signature_hash": "87c580b66c34ffac",
       "commit_sha": "1a18c100e435b81f4ca6a521c018825978fe82b1"
+    },
+    {
+      "investigation_id": "2026-12-15-11-30-11-605-49512461530",
+      "run_id": "49512461530",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49512461530",
+      "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+      "timestamp": "2026-12-15T11:30:11Z",
+      "title": "permute_fused_eltwise_rank_mismatch new_shape_infer test fails: Add not fused into Transpose under GPU new shape-infer (iGPU unit tests)",
+      "category": "Code Issue",
+      "signature_hash": "87c580b66c34ffac",
+      "commit_sha": "8bfb82090f5fd58e18256f5a3fa4d00735366886"
     }
   ]
 }
