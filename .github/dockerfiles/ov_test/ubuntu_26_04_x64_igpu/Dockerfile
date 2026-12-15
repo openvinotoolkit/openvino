@@ -68,15 +68,15 @@ RUN wget https://raw.githubusercontent.com/google/gtest-parallel/master/gtest_pa
     chmod +x /usr/local/bin/gtest_parallel.py
 
 # Install igpu drivers
-RUN wget https://github.com/intel/intel-graphics-compiler/releases/download/v2.43.9/intel-igc-core-2_2.43.9+23453_amd64.deb && \
-    wget https://github.com/intel/intel-graphics-compiler/releases/download/v2.43.9/intel-igc-opencl-2_2.43.9+23453_amd64.deb && \
-    wget https://github.com/intel/compute-runtime/releases/download/26.44.40734.8/intel-ocloc-dbgsym_26.44.40734.8-0_amd64.ddeb && \
-    wget https://github.com/intel/compute-runtime/releases/download/26.44.40734.8/intel-ocloc_26.44.40734.8-0_amd64.deb && \
-    wget https://github.com/intel/compute-runtime/releases/download/26.44.40734.8/intel-opencl-icd-dbgsym_26.44.40734.8-0_amd64.ddeb && \
-    wget https://github.com/intel/compute-runtime/releases/download/26.44.40734.8/intel-opencl-icd_26.44.40734.8-0_amd64.deb && \
-    wget https://github.com/intel/compute-runtime/releases/download/26.44.40734.8/libigdgmm12_22.10.2_amd64.deb && \
-    wget https://github.com/intel/compute-runtime/releases/download/26.44.40734.8/libze-intel-gpu1-dbgsym_26.44.40734.8-0_amd64.ddeb && \
-    wget https://github.com/intel/compute-runtime/releases/download/26.44.40734.8/libze-intel-gpu1_26.44.40734.8-0_amd64.deb && \
+RUN wget https://github.com/intel/intel-graphics-compiler/releases/download/v2.42.6/intel-igc-core-2_2.42.6+23070_amd64.deb && \
+    wget https://github.com/intel/intel-graphics-compiler/releases/download/v2.42.6/intel-igc-opencl-2_2.42.6+23070_amd64.deb && \
+    wget https://github.com/intel/compute-runtime/releases/download/26.40.40196.8/intel-ocloc-dbgsym_26.40.40196.8-0_amd64.ddeb && \
+    wget https://github.com/intel/compute-runtime/releases/download/26.40.40196.8/intel-ocloc_26.40.40196.8-0_amd64.deb && \
+    wget https://github.com/intel/compute-runtime/releases/download/26.40.40196.8/intel-opencl-icd-dbgsym_26.40.40196.8-0_amd64.ddeb && \
+    wget https://github.com/intel/compute-runtime/releases/download/26.40.40196.8/intel-opencl-icd_26.40.40196.8-0_amd64.deb && \
+    wget https://github.com/intel/compute-runtime/releases/download/26.40.40196.8/libigdgmm12_22.10.2_amd64.deb && \
+    wget https://github.com/intel/compute-runtime/releases/download/26.40.40196.8/libze-intel-gpu1-dbgsym_26.40.40196.8-0_amd64.ddeb && \
+    wget https://github.com/intel/compute-runtime/releases/download/26.40.40196.8/libze-intel-gpu1_26.40.40196.8-0_amd64.deb && \
     dpkg -i *.deb && \
     rm -f *.deb
 
