@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-15-21-25-04-043-49635149452",
+  "timestamp": "2026-12-15T21:25:04Z",
+  "run_id": "49635149452",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49635149452",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "41096",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41096",
+  "author": "alvoron",
+  "category": "Flaky Test",
+  "title": "TestKerasLSTM test_keras_lstm_flags_float32 numerical accuracy mismatch with dropout",
+  "signature": "test keras lstm flags numerical mismatch with dropout float32|Flaky Test",
+  "signature_hash": "a284d27dfee44614",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "TensorFlow Layer Tests / TensorFlow Layer Tests",
+      "conclusion": "failure",
+      "symptom": "1 failed, 2113 passed: TestKerasLSTM::test_keras_lstm_flags_float32 (input [4,8,3], dropouts 0.1/0.3, relu, use_bias False, flags True) fails 'Comparing with Framework failed' in step 'TensorFlow 2 Layer Tests - TF FE'"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Aggregate status step exits 1 because the TensorFlow Layer Tests job failed"
+    }
+  ],
+  "key_errors": [
+    "[gw0] [ 90%] FAILED ../../../home/runner/_work/openvino/openvino/install/tests/layer_tests/tensorflow2_keras_tests/test_tf2_keras_lstm.py::TestKerasLSTM::test_keras_lstm_flags_float32[ ie_device:CPU - precision: - params:{'input_names': ['x'], 'input_shapes': [[4, 8, 3]], 'input_type': tf.float32, 'dropouts': (0.1, 0.3), 'units': 3, 'activation': 'relu', 'use_bias': False, 'recurrent_activation': 'tanh', 'flags': True} ]",
+    "E       AssertionError: Comparing with Framework failed: ie_res={'output_0': array([[-0.        , -0.        ,  0.48325795], ... [-8.079316  ,  2.9129484 ,  1.2408472 ], ...]}; framework_res=... [[-0. , -0. , 0.5512931], ... [-8.07984  ,  2.9070404,  1.2485793], ...]",
+    "/home/runner/_work/openvino/openvino/install/tests/layer_tests/common/layer_test_class.py:111: AssertionError",
+    "= 1 failed, 2113 passed, 111 skipped, 6 xfailed, 27 xpassed, 245 warnings in 584.70s (0:09:44) ="
+  ],
+  "root_cause": "Known flaky Keras LSTM parameterization (flags=True, dropouts=(0.1, 0.3), relu, use_bias=False) with unseeded random weights: the CPU output differs from the TF FP32 reference by about 0.07 on one element (0.48325795 vs 0.5512931; -8.079316 vs -8.07984) against a 1e-4 FP32 tolerance. tests/layer_tests/tensorflow2_keras_tests/test_tf2_keras_lstm.py sets no random seed. The same test has failed 19 times since 2026-08-27 on unrelated PRs (pattern a284d27dfee44614). PR #41096 adds an FP16 accumulation fallback and ARM-scoped ref_any selection; this FP32 case does not exercise the FP16 fallback path and the job ran on the non-ARM runner aks-linux-4-cores-16gb. The PR diff could not be read through the integrity-filtered GitHub tool and the local checkout is at a different commit, so this conclusion rests on the logs, the test source, and recurrence history.",
+  "reproduction_steps": "Run repeatedly: pytest tests/layer_tests/tensorflow2_keras_tests/test_tf2_keras_lstm.py -k test_keras_lstm_flags_float32 --ie_device=CPU (intermittent; random weights differ per run).",
+  "recommended_actions": [
+    "Re-run failed jobs via remediate_transient_failure (requested; the job decides re-run versus re-queue).",
+    "Seed Keras LSTM weights and dropout in tests/layer_tests/tensorflow2_keras_tests/test_tf2_keras_lstm.py, or justify a looser FP32 tolerance for the dropout parameterizations (needs test owner review).",
+    "No change to PR #41096 is required based on this failure."
+  ],
+  "prevention_strategies": "Seed all random weights and dropout in Keras layer tests, and use deterministic inputs for framework accuracy comparisons so flakes do not look like regressions.",
+  "historical_context": "Pattern a284d27dfee44614 has 19 occurrences since 2026-08-27 across PRs 39842, 40975, 40947, 40400, 40557 and others; prior investigation 2026-12-10-21-40-00-000-48635505706 reached the same conclusion. Older pattern 134f01149f41adcc covers the same test (3 occurrences, 2026-06-26 to 2026-07-01). Teams statistics_json was truncated to 42 of 231 patterns because the tool caps that field at 10240 bytes; the repo-memory patterns directory holds the full set."
+}
