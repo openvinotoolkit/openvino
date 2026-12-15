@@ -579,14 +579,6 @@ TEST(GroupQueryAttentionValues, padded_query_empty_past_keeps_total_sequence_len
 }
 
 namespace {
-// A plugin whose KV cache only writes a preallocated past in place.
-struct InPlaceOnlyDecomposition : pass::GroupQueryAttentionDecomposition {
-    op::internal::GroupQueryAttentionPresentKV present_kv_mode(
-        const std::shared_ptr<GroupQueryAttention>& /*node*/) const override {
-        return op::internal::GroupQueryAttentionPresentKV::AUTO;
-    }
-};
-
 std::shared_ptr<Model> make_present_kv_model(op::internal::GroupQueryAttentionPresentKV present_kv) {
     const auto query = std::make_shared<op::v0::Parameter>(element::f32, Shape{1, 4, 2, 8});
     const auto key = std::make_shared<op::v0::Parameter>(element::f32, Shape{1, 2, 2, 8});
@@ -620,7 +612,7 @@ std::shared_ptr<Model> make_present_kv_model(op::internal::GroupQueryAttentionPr
 }
 }  // namespace
 
-TEST(GroupQueryAttentionValues, present_kv_mode_sizes_present_and_is_overridable) {
+TEST(GroupQueryAttentionValues, present_kv_mode_sizes_present) {
     using op::internal::GroupQueryAttentionPresentKV;
     auto growing = make_present_kv_model(GroupQueryAttentionPresentKV::GROWING);
     decompose(growing);
@@ -634,13 +626,6 @@ TEST(GroupQueryAttentionValues, present_kv_mode_sizes_present_and_is_overridable
     // Present is the padded past itself: one Pad per cache, no trimming copy.
     EXPECT_EQ(count_ops_of_type<op::v12::Pad>(runtime), 2u);
     EXPECT_TRUE(ov::is_type<op::v3::ScatterUpdate>(runtime->get_results()[1]->get_input_node_shared_ptr(0)));
-
-    auto in_place = make_present_kv_model(GroupQueryAttentionPresentKV::GROWING);
-    pass::Manager manager;
-    manager.register_pass<InPlaceOnlyDecomposition>();
-    manager.run_passes(in_place);
-    EXPECT_EQ(in_place->get_results()[1]->get_output_partial_shape(0), (PartialShape{1, 2, 5, 8}));
-    EXPECT_EQ(in_place->get_results()[2]->get_output_partial_shape(0), (PartialShape{1, 2, 5, 8}));
 }
 
 TEST(GroupQueryAttentionValues, present_kv_padding_has_expected_values_wiring_and_metadata) {

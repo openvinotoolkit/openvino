@@ -91,10 +91,6 @@ ov::pass::GroupQueryAttentionDecomposition::GroupQueryAttentionDecomposition() {
         if (node == nullptr || transformation_callback(node)) {
             return false;
         }
-        if (const auto present_kv = present_kv_mode(node); present_kv != node->get_effective_present_kv()) {
-            node->set_present_kv(present_kv);
-            node->validate_and_infer_types();
-        }
 
         auto new_output_node = decompose(node);
         ov::copy_runtime_info(node, get_new_nodes());
@@ -104,11 +100,6 @@ ov::pass::GroupQueryAttentionDecomposition::GroupQueryAttentionDecomposition() {
 
     auto m = std::make_shared<Matcher>(pattern_node, matcher_name);
     register_matcher(m, callback);
-}
-
-ov::op::internal::GroupQueryAttentionPresentKV ov::pass::GroupQueryAttentionDecomposition::present_kv_mode(
-    const std::shared_ptr<ov::op::internal::GroupQueryAttention>& node) const {
-    return node->get_effective_present_kv();
 }
 
 std::unique_ptr<ov::pass::GroupQueryAttentionDecomposition::KVCacheMetadata>

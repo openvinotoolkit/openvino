@@ -74,12 +74,6 @@ std::unique_ptr<ov::pass::GroupQueryAttentionDecomposition::KVCacheMetadata> Gro
     return std::make_unique<StatelessKVMetadata>();
 }
 
-// StatelessKV writes a preallocated past in place and must feed the present outputs directly: no growth or trim yet.
-ov::op::internal::GroupQueryAttentionPresentKV GroupQueryAttentionDecomposition::present_kv_mode(
-    const std::shared_ptr<ov::op::internal::GroupQueryAttention>& /*node*/) const {
-    return ov::op::internal::GroupQueryAttentionPresentKV::AUTO;
-}
-
 ov::Output<ov::Node> GroupQueryAttentionDecomposition::make_qk_norm(const ov::Output<ov::Node>& input, const ov::Output<ov::Node>& weight, float epsilon) {
     return register_new_node<ov::op::internal::RMS>(input, weight, epsilon, input.get_element_type());
 }
