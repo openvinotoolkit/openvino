@@ -92,33 +92,15 @@ bool evaluate_manifold(const std::shared_ptr<GatedResidual>& op,
     }
     const size_t rows = row_count(inputs[0].get_shape(), 1);
 
-    if (config.mode == GatedResidual::Mode::WRITE) {
-        using Input = GatedResidual::ManifoldWriteInput;
-        ov::reference::gated_residual_manifold_write<float>(in[Input::RESIDUAL].data(),
-                                                            in[Input::SUBLAYER_Y].data(),
-                                                            in[Input::POST].data(),
-                                                            in[Input::COMB].data(),
-                                                            out[0].data(),
-                                                            rows,
-                                                            config.hc_count,
-                                                            config.hidden_size);
-    } else {
-        using Input = GatedResidual::ManifoldReadInput;
-        ov::reference::gated_residual_manifold_read<float>(in[Input::RESIDUAL].data(),
-                                                           in[Input::NORM_WEIGHT].data(),
-                                                           in[Input::FN].data(),
-                                                           in[Input::SCALE].data(),
-                                                           in[Input::BASE].data(),
-                                                           out[0].data(),
-                                                           out[1].data(),
-                                                           out[2].data(),
-                                                           rows,
-                                                           config.hc_count,
-                                                           config.hidden_size,
-                                                           config.sinkhorn_iterations,
-                                                           config.epsilon,
-                                                           config.mix_eps);
+    std::vector<const float*> in_ptrs;
+    for (const auto& v : in) {
+        in_ptrs.push_back(v.data());
     }
+    std::vector<float*> out_ptrs;
+    for (auto& v : out) {
+        out_ptrs.push_back(v.data());
+    }
+    ov::reference::gated_residual_manifold<float>(config, in_ptrs, out_ptrs, rows);
     for (size_t i = 0; i < outputs.size(); ++i) {
         from_float(out[i], outputs[i]);
     }

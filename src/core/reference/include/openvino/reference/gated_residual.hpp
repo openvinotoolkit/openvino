@@ -9,6 +9,9 @@
 #include <cstddef>
 #include <vector>
 
+#include "openvino/core/except.hpp"
+#include "openvino/op/gated_residual.hpp"
+
 namespace ov::reference {
 
 /// Reference for ov::op::internal::GatedResidual, kind MANIFOLD, mode READ. Per row of C branches of width D:
@@ -146,6 +149,56 @@ void gated_residual_manifold_write(const T* residual,
                 out[(r * c + dst) * d + e] = static_cast<T>(acc);
             }
         }
+    }
+}
+
+/// Reference for ov::op::internal::GatedResidual, kind MANIFOLD, dispatching on the mode. inputs and outputs are in
+/// the node's port order (ManifoldReadInput for READ, ManifoldWriteInput for WRITE); rows is the product of the
+/// residual's leading dimensions.
+template <typename T>
+void gated_residual_manifold(const ov::op::internal::GatedResidual::Config& config,
+                             const std::vector<const T*>& inputs,
+                             const std::vector<T*>& outputs,
+                             size_t rows) {
+    using GatedResidual = ov::op::internal::GatedResidual;
+    switch (config.mode) {
+    case GatedResidual::Mode::READ: {
+        using Input = GatedResidual::ManifoldReadInput;
+        OPENVINO_ASSERT(inputs.size() == 5 && outputs.size() == 3,
+                        "GatedResidual (MANIFOLD READ) expects 5 inputs and 3 outputs");
+        gated_residual_manifold_read<T>(inputs[Input::RESIDUAL],
+                                        inputs[Input::NORM_WEIGHT],
+                                        inputs[Input::FN],
+                                        inputs[Input::SCALE],
+                                        inputs[Input::BASE],
+                                        outputs[0],
+                                        outputs[1],
+                                        outputs[2],
+                                        rows,
+                                        config.hc_count,
+                                        config.hidden_size,
+                                        config.sinkhorn_iterations,
+                                        config.epsilon,
+                                        config.mix_eps);
+        break;
+    }
+    case GatedResidual::Mode::WRITE: {
+        using Input = GatedResidual::ManifoldWriteInput;
+        OPENVINO_ASSERT(inputs.size() == 4 && outputs.size() == 1,
+                        "GatedResidual (MANIFOLD WRITE) expects 4 inputs and 1 output");
+        gated_residual_manifold_write<T>(inputs[Input::RESIDUAL],
+                                         inputs[Input::SUBLAYER_Y],
+                                         inputs[Input::POST],
+                                         inputs[Input::COMB],
+                                         outputs[0],
+                                         rows,
+                                         config.hc_count,
+                                         config.hidden_size);
+        break;
+    }
+    default:
+        OPENVINO_THROW("GatedResidual (MANIFOLD) supports the READ and WRITE modes only, got mode ",
+                       static_cast<int>(config.mode));
     }
 }
 
