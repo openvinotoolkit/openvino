@@ -48,30 +48,26 @@ protected:
     void validate() override;
 };
 
-class ActivationsScalingFeatureAxisRMS : public testing::WithParamInterface<std::string>,
-                                         public ActivationsScalingTestBase {
+// tests parameterized by the device only
+class ActivationsScalingDeviceTest : public testing::WithParamInterface<std::string>,
+                                     public ActivationsScalingTestBase {
 public:
     static std::string getTestCaseName(const testing::TestParamInfo<std::string>& obj);
+};
 
+class ActivationsScalingFeatureAxisRMS : public ActivationsScalingDeviceTest {
 protected:
     void SetUp() override;
     void generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) override;
 };
 
-class ActivationsScalingF32Norm : public testing::WithParamInterface<std::string>, public ActivationsScalingTestBase {
-public:
-    static std::string getTestCaseName(const testing::TestParamInfo<std::string>& obj);
-
+class ActivationsScalingF32Norm : public ActivationsScalingDeviceTest {
 protected:
     void SetUp() override;
     void generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) override;
 };
 
-class ActivationsScalingFakeQuantizeSDPA : public testing::WithParamInterface<std::string>,
-                                           public ActivationsScalingTestBase {
-public:
-    static std::string getTestCaseName(const testing::TestParamInfo<std::string>& obj);
-
+class ActivationsScalingFakeQuantizeSDPA : public ActivationsScalingDeviceTest {
 protected:
     void SetUp() override;
     void generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) override;

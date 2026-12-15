@@ -83,6 +83,14 @@ void ActivationsScalingTestBase::run_cached() {
     remove_cache();
 }
 
+std::string ActivationsScalingResidualRMS::getTestCaseName(
+    const testing::TestParamInfo<ActivationsScalingResidualRMSParams>& obj) {
+    const auto& [scale_factor, with_gamma, device] = obj.param;
+    std::ostringstream result;
+    result << "scale_factor=" << scale_factor << "_gamma=" << with_gamma << "_device=" << device;
+    return result.str();
+}
+
 // T5-like block, the second MatMul output exceeds the f16 range. Like T5's attention mask, a Broadcast
 // takes its target shape from ShapeOf(RMSNorm), so ActivationsScaling also processes the shape subgraph.
 //
@@ -102,14 +110,6 @@ void ActivationsScalingTestBase::run_cached() {
 //      RMSNorm
 //         │
 //       Result
-std::string ActivationsScalingResidualRMS::getTestCaseName(
-    const testing::TestParamInfo<ActivationsScalingResidualRMSParams>& obj) {
-    const auto& [scale_factor, with_gamma, device] = obj.param;
-    std::ostringstream result;
-    result << "scale_factor=" << scale_factor << "_gamma=" << with_gamma << "_device=" << device;
-    return result.str();
-}
-
 void ActivationsScalingResidualRMS::SetUp() {
     const auto& [scale_factor, with_gamma, device] = GetParam();
     init_config(device, scale_factor);
@@ -165,6 +165,24 @@ void ActivationsScalingResidualRMS::generate_inputs(const std::vector<ov::Shape>
     inputs.insert({param.get_node_shared_ptr(), tensor});
 }
 
+std::string ActivationsScalingQKV::getTestCaseName(const testing::TestParamInfo<ActivationsScalingQKVParams>& obj) {
+    const auto& [input_shape, weights_shapes, device] = obj.param;
+    std::ostringstream result;
+    result << "IS=" << ov::test::utils::partialShape2str({input_shape.first}) << "_TS=";
+    for (const auto& shape : input_shape.second) {
+        result << ov::test::utils::vec2str(shape) << "_";
+    }
+    result << "WS=";
+    for (const auto& shape : weights_shapes) {
+        result << ov::test::utils::vec2str(shape) << "_";
+    }
+    result << "device=" << device;
+    return result.str();
+}
+
+// Q/K/V-like projections: with scaling, every layer must still run in f16. The activations fit the f16 range, since
+// this pattern restores their scale before the output and has no normalization to absorb it.
+//
 //                input
 //               /     \_
 //         MatMul      MatMul
@@ -187,21 +205,6 @@ void ActivationsScalingResidualRMS::generate_inputs(const std::vector<ov::Shape>
 //          Add
 //           |
 //        Output
-std::string ActivationsScalingQKV::getTestCaseName(const testing::TestParamInfo<ActivationsScalingQKVParams>& obj) {
-    const auto& [input_shape, weights_shapes, device] = obj.param;
-    std::ostringstream result;
-    result << "IS=" << ov::test::utils::partialShape2str({input_shape.first}) << "_TS=";
-    for (const auto& shape : input_shape.second) {
-        result << ov::test::utils::vec2str(shape) << "_";
-    }
-    result << "WS=";
-    for (const auto& shape : weights_shapes) {
-        result << ov::test::utils::vec2str(shape) << "_";
-    }
-    result << "device=" << device;
-    return result.str();
-}
-
 void ActivationsScalingQKV::SetUp() {
     const auto& [input_shape, weights_shapes, device] = GetParam();
     init_config(device, 4.3F);
@@ -261,12 +264,12 @@ void ActivationsScalingQKV::validate() {
     }
 }
 
-// Convolution followed by an RMS norm over the feature axis, as in the Gemma 3n vision embedding:
-// the convolution output exceeds the f16 range
-std::string ActivationsScalingFeatureAxisRMS::getTestCaseName(const testing::TestParamInfo<std::string>& obj) {
+std::string ActivationsScalingDeviceTest::getTestCaseName(const testing::TestParamInfo<std::string>& obj) {
     return "device=" + obj.param;
 }
 
+// Convolution followed by an RMS norm over the feature axis, as in the Gemma 3n vision embedding:
+// the convolution output exceeds the f16 range
 void ActivationsScalingFeatureAxisRMS::SetUp() {
     init_config(GetParam(), 8.F);
     init_input_shapes({{{-1, 3, -1, -1}, {{1, 3, 16, 16}}}});
@@ -306,6 +309,11 @@ void ActivationsScalingFeatureAxisRMS::generate_inputs(const std::vector<ov::Sha
     inputs.insert({param.get_node_shared_ptr(), tensor});
 }
 
+namespace {
+constexpr size_t f32_norm_hidden_size = 64;
+constexpr size_t f32_norm_vocab_size = 512;
+}  // namespace
+
 // Gemma3-like layer: with the post norms kept in f32 (e.g. by DisableFP16CompForGemma3RMSPattern on GPU), the
 // embedding normalizer and the residual Adds stay in f32 while the following input norms run in f16, so the graph
 // has Multiply(f32) -> Convert(f16) -> RMS. EliminateScalarMul must drop that Multiply: the embedding times the
@@ -313,15 +321,6 @@ void ActivationsScalingFeatureAxisRMS::generate_inputs(const std::vector<ov::Sha
 //
 //   ids -> Gather -> Multiply ─┬─> RMS -> MatMul -> RMS -> Add ─┬─> RMS -> MatMul -> RMS -> Add -> RMS
 //                              └──────────────────────────────┘ └──────────────────────────────┘
-namespace {
-constexpr size_t f32_norm_hidden_size = 64;
-constexpr size_t f32_norm_vocab_size = 512;
-}  // namespace
-
-std::string ActivationsScalingF32Norm::getTestCaseName(const testing::TestParamInfo<std::string>& obj) {
-    return "device=" + obj.param;
-}
-
 void ActivationsScalingF32Norm::SetUp() {
     init_config(GetParam(), 8.F);
     abs_threshold = 0.05;
@@ -368,9 +367,15 @@ void ActivationsScalingF32Norm::generate_inputs(const std::vector<ov::Shape>& ta
     inputs.insert({ids, tensor});
 }
 
+namespace {
+constexpr int64_t sdpa_num_heads = 2;
+constexpr int64_t sdpa_head_size = 64;
+constexpr int64_t sdpa_hidden_size = sdpa_num_heads * sdpa_head_size;
+}  // namespace
+
 // FakeQuantize layers kept by the INT8 LPT run (Q/K quantization in front of SDPA, as in INT8 hybrid quantized
 // diffusion transformers) must keep their intervals when activations scaling runs LPT again. Decomposing them with
-// the f16 DataPrecision interval overflows f16 and SDPA returns NaN.
+// the f16 DataPrecision interval overflows f16 and SDPA returns NaN. The activations themselves fit the f16 range.
 //
 //                      input
 //                        |
@@ -395,16 +400,6 @@ void ActivationsScalingF32Norm::generate_inputs(const std::vector<ov::Shape>& ta
 //                     Reshape
 //                        |
 //                     MatMul
-namespace {
-constexpr int64_t sdpa_num_heads = 2;
-constexpr int64_t sdpa_head_size = 64;
-constexpr int64_t sdpa_hidden_size = sdpa_num_heads * sdpa_head_size;
-}  // namespace
-
-std::string ActivationsScalingFakeQuantizeSDPA::getTestCaseName(const testing::TestParamInfo<std::string>& obj) {
-    return "device=" + obj.param;
-}
-
 void ActivationsScalingFakeQuantizeSDPA::SetUp() {
     init_config(GetParam(), 8.F);
     init_input_shapes({{{-1, -1, sdpa_hidden_size}, {{1, 32, sdpa_hidden_size}}},
