@@ -47,7 +47,7 @@ int guard(char* err, std::size_t errSize, F&& f) noexcept {
 
 class DslDevice::Impl final {
 public:
-    // A ready blob imported as an NPU model.
+    // A patched template blob loaded as an NPU model.
     struct Model {
         ov::SoPtr<ov::ICompiledModel> compiled;
     };
@@ -94,7 +94,7 @@ public:
         m_allocs.erase(reinterpret_cast<std::uintptr_t>(p));
     }
 
-    Model* importBlob(const std::uint8_t* blob, std::size_t size) {
+    Model* loadTemplate(const std::uint8_t* blob, std::size_t size) {
         ov::SharedStreamBuffer buffer(blob, size);
         std::istream stream(&buffer);
         auto model = std::make_unique<Model>();
@@ -179,7 +179,7 @@ void* deviceView(void* user, void* p) {
 
 int loadTemplate(void* user, const std::uint8_t* blob, std::size_t size, void** out, char* err, std::size_t errSize) {
     return guard(err, errSize, [&] {
-        *out = dev(user).importBlob(blob, size);
+        *out = dev(user).loadTemplate(blob, size);
     });
 }
 

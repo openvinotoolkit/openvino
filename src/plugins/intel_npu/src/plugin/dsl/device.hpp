@@ -17,7 +17,7 @@ namespace intel_npu::dsl {
 struct DeviceSpec {
     std::string deviceKey;    // the platform's device id: the model's device_key
     std::size_t tiles = 0;    // the tiles every kernel launches on (the model's)
-    ov::ICore* core = nullptr;  // the host's core: the blobs are imported through it as NPU models
+    ov::ICore* core = nullptr;  // the host's core: the patched template blobs are loaded through it as NPU models
 };
 
 // The NPU as the model runner library sees it (npudsl_device_ops.h, version 2): shared memory with the NPU's view of it, and patched template blobs run as one inference each.
