@@ -31,6 +31,7 @@
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/util/common_util.hpp"
+#include "transformations/rt_info/fused_names_attribute.hpp"
 #include "transformations/utils/utils.hpp"
 
 namespace ov::frontend::gguf {
@@ -1173,6 +1174,11 @@ bool ov::pass::ConvertGGUFFileWeights::run_on_model(const std::shared_ptr<Model>
                 }
                 replacement_nodes.push_back(created);
             });
+            auto& rt_info = weight->get_rt_info();
+            const auto& fused_names_key = FusedNames::get_type_info_static();
+            if (rt_info.count(fused_names_key) == 0) {
+                rt_info.emplace(fused_names_key, FusedNames{weight->get_friendly_name()});
+            }
             copy_runtime_info(weight, replacement_nodes);
             changed |= replace_node_update_name(weight, replacement);
         }

@@ -31,6 +31,7 @@
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/rt_info/weightless_caching_attributes.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/convert.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/result.hpp"
@@ -190,6 +191,22 @@ TEST(GGUFDequant, FileWeightQueryMapsMaterializedNodesToOriginalNames) {
 
     const std::unordered_set<std::string> original_names{"packed", "native_weight", "result"};
     EXPECT_EQ(supported, original_names);
+
+    size_t rejected_internal_nodes = 0;
+    const auto partially_supported = ov::get_supported_nodes(
+        model,
+        [](std::shared_ptr<ov::Model>& transformed) {
+            ov::pass::ConvertGGUFFileWeights().run_on_model(transformed);
+        },
+        [&](const std::shared_ptr<ov::Node>& node) {
+            if (node->get_friendly_name() != "native_weight" && ov::is_type<ov::op::v0::Convert>(node)) {
+                ++rejected_internal_nodes;
+                return false;
+            }
+            return true;
+        });
+    EXPECT_GT(rejected_internal_nodes, 0);
+    EXPECT_EQ(partially_supported.count("native_weight"), 0);
 }
 
 TEST(GGUFDequant, FileWeightDoesNotReusePackedWeightlessOffset) {
