@@ -17,10 +17,23 @@ All procedures, tool commands and measured cases are in the guide
 (chapters 01-09, "ch06 §6.4" = chapter 06, section 6.4). This skill only routes to them: read the section
 before applying it, and treat its numbers as valid only for the device and conditions stated there.
 
+Chapter files:
+
+- ch01 [01-dpas-and-tiling.md](../../../src/plugins/intel_gpu/docs/ocl_perf_guide/01-dpas-and-tiling.md)
+- ch02 [02-memory-io-prefetch-barriers.md](../../../src/plugins/intel_gpu/docs/ocl_perf_guide/02-memory-io-prefetch-barriers.md)
+- ch03 [03-numerics-quantization.md](../../../src/plugins/intel_gpu/docs/ocl_perf_guide/03-numerics-quantization.md)
+- ch04 [04-spill-isa-profiling.md](../../../src/plugins/intel_gpu/docs/ocl_perf_guide/04-spill-isa-profiling.md)
+- ch05 [05-methodology-and-pitfalls.md](../../../src/plugins/intel_gpu/docs/ocl_perf_guide/05-methodology-and-pitfalls.md)
+- ch06 [06-performance-gap-investigation.md](../../../src/plugins/intel_gpu/docs/ocl_perf_guide/06-performance-gap-investigation.md)
+- ch07 [07-profiling-tool-cookbook.md](../../../src/plugins/intel_gpu/docs/ocl_perf_guide/07-profiling-tool-cookbook.md)
+- ch08 [08-inline-visa-asm.md](../../../src/plugins/intel_gpu/docs/ocl_perf_guide/08-inline-visa-asm.md)
+- ch09 [09-general-lessons-for-new-kernels.md](../../../src/plugins/intel_gpu/docs/ocl_perf_guide/09-general-lessons-for-new-kernels.md)
+
 1. Make the comparison valid before measuring anything: ch06 §6.1.
 2. Follow the investigation procedure, ch06 §6.4, with the decision tree in ch09 §9.1. Pick one tool per
    question: ch07 §7.0, ch06 §6.5.
-3. Read the sections for the symptom:
+3. This is a routing table: pick the rows that match the symptom and read only their sections; if no row
+   matches, pick the chapter from the guide README.
 
    | Symptom or question | Sections |
    |---|---|
