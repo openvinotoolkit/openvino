@@ -67,13 +67,8 @@ private:
         }
     };
 
-    struct ContextMapping {
-        WSContextIDs ids;
-        bool registered_view = false;
-    };
-
-    std::unordered_map<UID_Type, ContextMapping> m_ov_context_ids;
-    std::unordered_map<WSContextIDs, UID_Type, ContextIDsHash> m_transformation_uids;
+    std::unordered_map<UID_Type, WSContextIDs> m_ov_context_ids;
+    std::unordered_multimap<WSContextIDs, UID_Type, ContextIDsHash> m_transformation_uids;
 };
 
 // Adapts an OpenVINO weight-sharing context for NPUW transformed weights.

@@ -14,13 +14,17 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <optional>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "lazy_tensor.hpp"
+#include "logging.hpp"
+#include "openvino/core/log_util.hpp"
 #include "openvino/core/rt_info/weightless_caching_attributes.hpp"
 #include "openvino/core/weight_sharing_util.hpp"
 #include "openvino/op/constant.hpp"
@@ -283,6 +287,51 @@ TEST_F(WeightsBankAliasTest, ReshapedViewsShareOneAllocation) {
     EXPECT_EQ(flat_tensor.data(), base_tensor.data());
     EXPECT_EQ(std::memcmp(view_tensor.data(), expected.data(), expected.size()), 0);
     EXPECT_EQ(std::memcmp(flat_tensor.data(), expected.data(), expected.size()), 0);
+}
+
+TEST_F(WeightsBankAliasTest, SharedViewStatisticsCountAvoidedAllocationsAcrossPasses) {
+    if (ov::npuw::get_log_level() < ov::npuw::LogLevel::Info) {
+        GTEST_SKIP() << "requires OPENVINO_NPUW_LOG_LEVEL=INFO";
+    }
+
+    std::mutex log_mutex;
+    std::vector<std::string> summaries;
+    ov::util::set_log_callback([&](std::string_view message) {
+        if (message.find("[NPUW_WC_WEIGHTS]") != std::string_view::npos) {
+            std::lock_guard<std::mutex> guard(log_mutex);
+            summaries.emplace_back(message);
+        }
+    });
+    struct ResetLogCallback {
+        ~ResetLogCallback() {
+            ov::util::reset_log_callback();
+        }
+    } reset_log_callback;
+    const auto expect_stats = [&](std::size_t count, std::size_t weights, std::size_t mebibytes) {
+        std::lock_guard<std::mutex> guard(log_mutex);
+        ASSERT_EQ(summaries.size(), count);
+        EXPECT_NE(summaries.back().find("shared_mem_weights: " + std::to_string(weights) + "\n"), std::string::npos);
+        EXPECT_NE(summaries.back().find("shared_mem_bytes: " + std::to_string(mebibytes) + " MiB\n"),
+                  std::string::npos);
+    };
+
+    const auto base = make_u8_const({1024, 1024});
+    const LazyTensor first_view(reshape_const(base, {512, 2048}));
+    const auto owner_uid = m_bank->registerLT(LazyTensor(base), "NPU");
+    const auto first_uid = m_bank->registerLT(first_view, "NPU");
+    m_bank->evaluate_and_allocate();
+    expect_stats(1, 1, 1);
+
+    EXPECT_EQ(m_bank->registerLT(first_view, "NPU"), first_uid);
+    m_bank->evaluate_and_allocate();
+    expect_stats(2, 1, 1);
+
+    const auto second_uid = m_bank->registerLT(LazyTensor(reshape_const(base, {256, 4096})), "NPU");
+    m_bank->evaluate_and_allocate();
+    expect_stats(3, 2, 2);
+    EXPECT_EQ(m_context->host_allocations(), 1u);
+    EXPECT_EQ(m_bank->get(owner_uid, "NPU").data(), m_bank->get(first_uid, "NPU").data());
+    EXPECT_EQ(m_bank->get(owner_uid, "NPU").data(), m_bank->get(second_uid, "NPU").data());
 }
 
 TEST_F(WeightsBankAliasTest, SeparateBuffersAreAllocatedSeparately) {

@@ -289,6 +289,9 @@ struct TensorToAllocate {
 };
 
 void Bank::bind_views(DeviceBank& device_bank, const Views& views, const std::string& device) {
+    auto& stats = m_statistics[device].values;
+    stats.try_emplace("shared_mem_weights", 0);
+    stats.try_emplace("shared_mem_bytes", 0);
     std::size_t shared_bytes = 0u;
     for (const auto& [uid, owner_uid] : views) {
         const auto& owner = device_bank.storage.at(owner_uid);
@@ -300,7 +303,10 @@ void Bank::bind_views(DeviceBank& device_bank, const Views& views, const std::st
         if (stored.params && (!owner.params || owner.params->count(ov::intel_npu::tensor_type.name()) == 0)) {
             stored.params->erase(ov::intel_npu::tensor_type.name());
         }
-        shared_bytes += owner.tensor.get_byte_size();
+        const auto bytes = stored.tensor.get_byte_size();
+        ++stats["shared_mem_weights"];
+        stats["shared_mem_bytes"] += bytes;
+        shared_bytes += bytes;
     }
     if (!views.empty()) {
         LOG_INFO("WeightsBank: shared " << views.size() << " tensors with existing allocations on " << device
@@ -506,10 +512,9 @@ void Bank::evaluate_and_allocate_on_device(Bank::DeviceBank& device_bank,
         stored.params = std::move(allocated.params);
         stored.copy_from_uid.reset();
     }
+    bind_views(device_bank, views, device);
     LOG_INFO("[NPUW_WC_WEIGHTS] bank '" << m_bank_name << "' on " << device << ": WC weights requested: "
                                         << (use_wc ? "yes" : "no") << m_statistics[device].to_string());
-
-    bind_views(device_bank, views, device);
 }
 
 bool Bank::is_remote(int64_t uid) const {

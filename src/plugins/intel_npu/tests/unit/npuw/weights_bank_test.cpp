@@ -196,6 +196,8 @@ TEST(TransformationWeightContextIDMapperTest, MapsViewsToTheOriginalSource) {
     mapper.mark_shared_view_registered(4);
     mapper.mark_shared_view_registered(3);
     mapper.mark_shared_view_registered(3);
+    EXPECT_EQ(mapper.get_transformation_uid(*owner_ids), 0);
+    EXPECT_EQ(mapper.set_ov_context_ids(0), *owner_ids);
     const auto registered_views = mapper.get_registered_shared_views();
     ASSERT_EQ(registered_views.size(), 1u);
     EXPECT_EQ(registered_views.at(*owner_ids), (std::set<UID_Type>{3, 4}));
@@ -206,6 +208,14 @@ TEST(TransformationWeightContextIDMapperTest, MapsViewsToTheOriginalSource) {
     EXPECT_THROW(mapper.set_shared_source(0, 3), ov::Exception);
     EXPECT_THROW(mapper.set_shared_source(-1, 0), ov::Exception);
     EXPECT_EQ(mapper.get_ov_context_ids(3), owner_ids);
+
+    mapper.set_shared_source(1, 42);
+    mapper.mark_shared_view_registered(1);
+    const auto second_owner_ids = mapper.get_ov_context_ids(42);
+    ASSERT_TRUE(second_owner_ids);
+    EXPECT_EQ(mapper.get_transformation_uid(*second_owner_ids), 42);
+    EXPECT_EQ(mapper.get_shared_source_owner(1), 42);
+    EXPECT_EQ(mapper.get_registered_shared_views().at(*second_owner_ids), (std::set<UID_Type>{1}));
 }
 
 TEST(WeightSharingContextAccessorTest, HasNoTransformationBufferWithoutContext) {
