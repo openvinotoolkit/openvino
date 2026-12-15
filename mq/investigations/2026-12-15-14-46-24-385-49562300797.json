@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-15-14-46-24-385-49562300797",
+  "timestamp": "2026-12-15T14:46:24Z",
+  "run_id": "49562300797",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49562300797",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Debug)",
+  "pr_number": "41000",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41000",
+  "author": "v-Golubev",
+  "category": "Code Issue",
+  "title": "Build fails: undeclared OV_CAPTURE_CPY_AND_THIS lambda capture (macro not defined on master)",
+  "signature": "'OV_CAPTURE_CPY_AND_THIS' was not declared in this scope|Code Issue",
+  "signature_hash": "dd17ac9a421ab56a",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build / Build",
+      "conclusion": "failure",
+      "symptom": "ninja fails compiling avg_pool_to_reduce.cpp (openvino_transformations_obj) with MSVC C3481 on line 60 (undefined OV_CAPTURE_CPY_AND_THIS capture); build stops with exit code 1"
+    },
+    {
+      "name": "ci/gha_overall_status_windows_debug",
+      "conclusion": "failure",
+      "symptom": "Check status of all jobs exits 1 because the Build job failed (no independent failure)"
+    }
+  ],
+  "key_errors": [
+    "avg_pool_to_reduce.cpp(60): error C3481: 'OV_CAPTURE_CPY_AND_THIS': lambda capture variable not found",
+    "avg_pool_to_reduce.cpp(62): error C3493: 'this' cannot be implicitly captured because no default capture mode has been specified",
+    "avg_pool_to_reduce.cpp(62): error C2352: 'ov::pass::PassBase::transformation_callback': a call of a non-static member function requires an object",
+    "ninja: build stopped: subcommand failed."
+  ],
+  "root_cause": "The failing file src/common/transformations/src/transformations/common_optimizations/avg_pool_to_reduce.cpp is not part of PR #41000 (its 19 changed files do not include it). It was added by open PR #40644, which captures [OV_CAPTURE_CPY_AND_THIS] at line 60. That macro is not defined anywhere in the tree: git grep for OV_CAPTURE_CPY_AND_THIS and for '#define OV_CAPTURE' under src returns zero hits on the local master checkout (13db25af, 12:36 UTC). MSVC reports the unknown capture as C3481, so 'this' is not captured, which produces C3493 and C2352 at line 62 where transformation_callback() is called. The failure is deterministic and is not transient. The merge-group commit e236d201 could not be read from the sandbox, so the attribution to PR #40644 (most likely queued ahead of #41000) is inferred from the file history and is not verified.",
+  "reproduction_steps": "On master, run `git grep -n OV_CAPTURE_CPY_AND_THIS -- src` (expect no hits). Then check out a commit that contains avg_pool_to_reduce.cpp (e.g. PR #40644 head b214f1a09b40f466bba6bfe8c63797a97193e44c) and build the target openvino_transformations_obj with MSVC (VS 2022) or GCC/Clang. Expect the error at avg_pool_to_reduce.cpp:60 and 62.",
+  "recommended_actions": [
+    "Fix the source that introduced the file (PR #40644): in avg_pool_to_reduce.cpp line 60, change the capture [OV_CAPTURE_CPY_AND_THIS] to [=, this], the idiom used in activations_scaling.cpp, because the callback calls transformation_callback().",
+    "Rebase PR #40644 onto current master and confirm `git grep -n OV_CAPTURE -- src` has no unexpected hits before re-queueing.",
+    "Check the contents of merge group gh-readonly-queue/master/pr-41000-b7ffa81f5cad5f020dadff5e9396c4767ab6bc99 to confirm which PR brought avg_pool_to_reduce.cpp into the queue. PR #41000 does not modify this file.",
+    "Do not re-run this job: the failure is deterministic and a restart cannot fix it."
+  ],
+  "prevention_strategies": "Before writing or changing a MatcherPass lambda, check which capture macros exist on the current master (for example OV_CAPTURE_*). Merge-queue groups can combine PRs whose individual branches compile, so rebase before entering the queue and check every capture macro used in changed files against the base.",
+  "historical_context": "Pattern dd17ac9a421ab56a now has 9 recorded occurrences: 6 on 2026-12-09 (PRs 40680, 40805, 40590; Windows MSVC, Linux clang-tidy and manylinux, including MSVC C3481 runs 48276129416, 48311471102, 48311471358), 1 on 2026-12-15 11:47 (investigation 2026-12-15-11-47-45-023-49530871621, RISC-V build, PR 40644), 1 on 2026-12-15 13:52 (investigation 2026-12-15-13-52-27-164-49552485192, Webassembly, PR 40644), and this run (Windows, PR 41000). No resolution is recorded: the same fix is still missing from master."
+}
