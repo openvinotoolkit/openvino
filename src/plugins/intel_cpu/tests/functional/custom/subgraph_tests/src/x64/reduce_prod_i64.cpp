@@ -90,6 +90,20 @@ protected:
         inputs.insert({funcInput.get_node_shared_ptr(), tensor});
     }
 
+    // The default comparator converts values to double, which cannot represent every i64 above 2^53 exactly.
+    void compare(const std::vector<ov::Tensor>& expected, const std::vector<ov::Tensor>& actual) override {
+        ASSERT_EQ(expected.size(), 1U);
+        ASSERT_EQ(actual.size(), 1U);
+        ASSERT_EQ(expected[0].get_element_type(), ov::element::i64);
+        ASSERT_EQ(actual[0].get_element_type(), ov::element::i64);
+        ASSERT_EQ(actual[0].get_shape(), expected[0].get_shape());
+        const auto* expected_data = expected[0].data<const int64_t>();
+        const auto* actual_data = actual[0].data<const int64_t>();
+        for (size_t i = 0; i < expected[0].get_size(); ++i) {
+            EXPECT_EQ(actual_data[i], expected_data[i]) << "Output index: " << i;
+        }
+    }
+
     void check_reduce_runs_in_i64() {
         for (const auto& node : compiledModel.get_runtime_model()->get_ops()) {
             const auto& rt_info = node->get_rt_info();
