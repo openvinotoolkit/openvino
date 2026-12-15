@@ -2423,22 +2423,23 @@ void VMEngine::execute(CallFrame entryFrame) {
             break;
         }
         case OpCode::CMD_LIST_CREATE: {
-            ze_command_list_handle_t handle = nullptr;
-            if (_state.getExecutionContext().createCmdList(handle) != ZE_RESULT_SUCCESS) {
+            uint32_t cmdListIndex = CMD_LIST_INDEX_UNSPECIFIED;
+            if (_state.getExecutionContext().createCmdList(cmdListIndex) != ZE_RESULT_SUCCESS) {
                 _state.setExecState(ExecState::Halted);
                 break;
             }
 
             const auto dstRegNum = getOperand(pc, 0);
-            // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
-            frame.setReg(dstRegNum, static_cast<int64_t>(reinterpret_cast<uint64_t>(handle)));
+            frame.setReg(dstRegNum, static_cast<int64_t>(cmdListIndex));
             break;
         }
         case OpCode::CMD_LIST_CLOSE: {
             const auto srcRegNum = getOperand(pc, 0);
-            // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
-            auto cmdListHandle = reinterpret_cast<ze_command_list_handle_t>(frame.getReg(srcRegNum));
-            if (_state.getExecutionContext().closeCmdList(cmdListHandle) != ZE_RESULT_SUCCESS) {
+            auto& executionContext = _state.getExecutionContext();
+            ze_command_list_handle_t cmdListHandle = nullptr;
+            if (!executionContext.resolveCmdListIndex(frame.getReg(srcRegNum), cmdListHandle) ||
+                executionContext.closeCmdList(cmdListHandle) != ZE_RESULT_SUCCESS) {
+                NPU_VM_LOG_ERROR("cmd_list.close received an invalid command list index");
                 _state.setExecState(ExecState::Halted);
             }
             break;
@@ -2446,9 +2447,14 @@ void VMEngine::execute(CallFrame entryFrame) {
         case OpCode::CMD_LIST_EXEC: {
             const auto srcRegNum = getOperand(pc, 0);
             const auto hostSyncFlag = getOperand(pc, 1);
-            // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
-            auto cmdListHandle = reinterpret_cast<ze_command_list_handle_t>(frame.getReg(srcRegNum));
-            if (submitCmdList(_state.getExecutionContext(), cmdListHandle, hostSyncFlag != 0) != ZE_RESULT_SUCCESS) {
+            auto& executionContext = _state.getExecutionContext();
+            ze_command_list_handle_t cmdListHandle = nullptr;
+            if (!executionContext.resolveCmdListIndex(frame.getReg(srcRegNum), cmdListHandle)) {
+                NPU_VM_LOG_ERROR("cmd_list.exec received an invalid command list index");
+                _state.setExecState(ExecState::Halted);
+                break;
+            }
+            if (submitCmdList(executionContext, cmdListHandle, hostSyncFlag != 0) != ZE_RESULT_SUCCESS) {
                 _state.setExecState(ExecState::Halted);
             }
             break;
@@ -2470,11 +2476,30 @@ void VMEngine::execute(CallFrame entryFrame) {
                 break;
             }
 
-            // NOLINTBEGIN(cppcoreguidelines-pro-type-reinterpret-cast)
-            auto cmdListHandle = reinterpret_cast<ze_command_list_handle_t>(frame.getReg(cmdListHandleRegNum));
+            auto& executionContext = _state.getExecutionContext();
+            ze_command_list_handle_t cmdListHandle = nullptr;
+            if (!executionContext.resolveCmdListIndex(frame.getReg(cmdListHandleRegNum), cmdListHandle)) {
+                NPU_VM_LOG_ERROR("cmd_list.add_kernel received an invalid command list index");
+                _state.setExecState(ExecState::Halted);
+                break;
+            }
+
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
             auto graphHandle = reinterpret_cast<ze_graph_handle_t>(frame.getReg(kernelHandleRegNum));
-            // NOLINTEND(cppcoreguidelines-pro-type-reinterpret-cast)
-            if (executeGraph(_state.getExecutionContext(), cmdListHandle, graphHandle, nullptr) != ZE_RESULT_SUCCESS) {
+            bool graphHandleOwned = false;
+            for (const auto& kernelInfoEntry : _state.getKernelInfos()) {
+                if (kernelInfoEntry.second.getGraphHandle() == graphHandle) {
+                    graphHandleOwned = true;
+                    break;
+                }
+            }
+            if (!graphHandleOwned) {
+                NPU_VM_LOG_ERROR("cmd_list.add_kernel received an invalid graph handle");
+                _state.setExecState(ExecState::Halted);
+                break;
+            }
+
+            if (executeGraph(executionContext, cmdListHandle, graphHandle, nullptr) != ZE_RESULT_SUCCESS) {
                 _state.setExecState(ExecState::Halted);
             }
             break;

@@ -614,15 +614,14 @@ bool ExecutionContext::CmdListPool::destroy() {
     return success;
 }
 
-result_t ExecutionContext::createCmdList(ze_command_list_handle_t& cmdListHandle) {
+result_t ExecutionContext::createCmdList(uint32_t& cmdListIndex) {
+    cmdListIndex = CMD_LIST_INDEX_UNSPECIFIED;
     switch (_executionMode) {
     case ExecutionMode::TILE_AGNOSTIC_IMMEDIATE_CMD_LIST: {
-        cmdListHandle = _immediateCmdList;
         break;
     };
     case ExecutionMode::TILE_AGNOSTIC_CMDLIST_POOL: {
-        // For command list pool, we don't need to return a command list handle
-        cmdListHandle = nullptr;
+        // The execution context selects command lists internally in this mode.
         break;
     };
     case ExecutionMode::TILE_AGNOSTIC_ROUND_ROBIN_CMDLIST:
@@ -652,14 +651,10 @@ result_t ExecutionContext::createCmdList(ze_command_list_handle_t& cmdListHandle
         _currentCmdListIndex = _nextCmdListIndex;
 
         if (_concurrentJobCount > 1) {
-            // return nullptr here
-            // the caller should use getCmdList() to get the command list handle for execution
-            cmdListHandle = nullptr;
-
             // specifies that all command lists in the current group have not been used for execution
             _allCmdListsUsedInGroup = false;
         } else {
-            cmdListHandle = getCmdList(_currentCmdListIndex);
+            cmdListIndex = _currentCmdListIndex;
         }
 
         // increases the next command list index

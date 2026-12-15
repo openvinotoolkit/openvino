@@ -169,6 +169,12 @@ bool intel_npu::vm::BufferType::parseFrom(intel_npu::vm::Span<uint8_t>& buffer) 
         NPU_VM_LOG_ERROR("Failed to parse BufferType rank from buffer");
         return false;
     }
+    const auto rankSize = static_cast<size_t>(rank);
+    constexpr size_t bytesPerDimension = 2 * sizeof(int64_t);
+    if (rankSize > buffer.size() / bytesPerDimension) {
+        NPU_VM_LOG_ERROR("BufferType rank {} exceeds the available shape and stride data", rankSize);
+        return false;
+    }
     shape.resize(rank);
     strides.resize(rank);
     for (int64_t i = 0; i < rank; ++i) {
