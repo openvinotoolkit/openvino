@@ -219,31 +219,44 @@ void GatherMatMulKleidiAIExecutor::execute(const MemoryArgs& memory) {
     auto dst_offset = OffsetHelper::createOffsetHelper(dstMem);
     auto index_offset = OffsetHelper::createOffsetHelper(indexMem);
 
-    // (m, i) of the rows of every expert; an expert gets at most one row per m.
-    std::vector<std::pair<int32_t, int32_t>> gather_idx_map(weightDim.gatherDims * M);
+    // Count the rows of every expert first: an expert can get several rows of the same m, e.g. when a frontend
+    // maps masked ids to one valid expert.
     std::vector<size_t> elements_per_gather_indx(weightDim.gatherDims, 0);
     std::vector<size_t> valid_gather_indices;  // experts that got rows
     for (size_t m = 0; m < M; m++) {
         const auto* gather_ids = static_cast<const int32_t*>(index_offset(m));
         for (size_t i = 0; i < indices_size; i++) {
             const int32_t gather_axis_index = gather_ids[i];
-            OPENVINO_ASSERT(gather_axis_index >= 0 && static_cast<size_t>(gather_axis_index) < weightDim.gatherDims &&
-                                elements_per_gather_indx[gather_axis_index] < M,
+            OPENVINO_ASSERT(gather_axis_index >= 0 && static_cast<size_t>(gather_axis_index) < weightDim.gatherDims,
                             "Invalid gather_id ",
                             gather_axis_index,
                             " for m ",
                             m);
-            auto& index = elements_per_gather_indx[gather_axis_index];
-            if (index == 0) {
+            if (elements_per_gather_indx[gather_axis_index]++ == 0) {
                 valid_gather_indices.push_back(gather_axis_index);
             }
-            gather_idx_map[gather_axis_index * M + index] = {static_cast<int32_t>(m), static_cast<int32_t>(i)};
-            index++;
         }
     }
 
     if (valid_gather_indices.empty()) {
         return;
+    }
+
+    // (m, i) of the rows of every expert, grouped by expert from first_row_per_gather_indx
+    std::vector<size_t> first_row_per_gather_indx(weightDim.gatherDims, 0);
+    size_t num_rows_total = 0;
+    for (const size_t gather_axis_index : valid_gather_indices) {
+        first_row_per_gather_indx[gather_axis_index] = num_rows_total;
+        num_rows_total += elements_per_gather_indx[gather_axis_index];
+    }
+    std::vector<std::pair<int32_t, int32_t>> gather_idx_map(num_rows_total);
+    std::vector<size_t> next_row_per_gather_indx = first_row_per_gather_indx;
+    for (size_t m = 0; m < M; m++) {
+        const auto* gather_ids = static_cast<const int32_t*>(index_offset(m));
+        for (size_t i = 0; i < indices_size; i++) {
+            gather_idx_map[next_row_per_gather_indx[gather_ids[i]]++] = {static_cast<int32_t>(m),
+                                                                         static_cast<int32_t>(i)};
+        }
     }
     createSlotViews();
 
@@ -252,7 +265,7 @@ void GatherMatMulKleidiAIExecutor::execute(const MemoryArgs& memory) {
     cpu_parallel->parallel_for(valid_gather_indices.size(), [&](size_t v) {
         const size_t gather_axis_index = valid_gather_indices[v];
         const size_t num_valid_rows = elements_per_gather_indx[gather_axis_index];
-        const auto* gather_idx = gather_idx_map.data() + gather_axis_index * M;
+        const auto* gather_idx = gather_idx_map.data() + first_row_per_gather_indx[gather_axis_index];
         workItem.lhs_scratch[gather_axis_index] = scratchpad.lhs[v];
         auto& args = workItem.innerArgs[gather_axis_index];
         args[ARG_SRC] = scratchpad.src[v];
