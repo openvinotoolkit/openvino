@@ -501,7 +501,13 @@ void Transformations::PreLpt(const std::vector<ov::element::Type>& defaultPrecis
     decompression_handling_manager.set_per_pass_validation(false);
     CPU_REGISTER_PASS_COMMON(decompression_handling_manager, ov::pass::InitNodeInfo);
     const bool useLpt = !defaultPrecisions.empty();
-    CPU_REGISTER_PASS_COMMON(decompression_handling_manager, ov::pass::CompressedGatherTransformation);
+    CPU_REGISTER_PASS_COMMON(decompression_handling_manager,
+                             ov::pass::CompressedGatherTransformation,
+                             std::vector<ov::element::Type>{ov::element::u8,
+                                                            ov::element::i8,
+                                                            ov::element::u4,
+                                                            ov::element::i4,
+                                                            ov::element::u3});
     CPU_REGISTER_PASS_COMMON(decompression_handling_manager, ov::pass::MarkShapeOfSubgraphs);
     // We need to fuse Transpose to MatMul to have a simpler callback for the next transformation
     CPU_REGISTER_PASS_X64(decompression_handling_manager, ov::pass::TransposeMatMul);
