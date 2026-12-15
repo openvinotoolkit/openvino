@@ -9,6 +9,7 @@
 
 #include "hsm_common.hpp"
 #include "hsm_writer_handler.hpp"
+#include "openvino/core/coordinate.hpp"
 #include "openvino/core/except.hpp"
 
 namespace ov::hetero {
@@ -39,6 +40,28 @@ std::string read_hsm_string(const runtime::hsm::Section& section) {
     return value;
 }
 
+ov::Tensor read_hsm_tensor(const HsmLocatedSection& located, const HsmBlobSource& source) {
+    const auto size = located.section.size();
+    if (size == 0) {
+        return {};
+    }
+
+    const auto& parent = source.tensor;
+    if (parent && parent.get_element_type() == ov::element::u8 && parent.get_shape().size() == 1) {
+        const auto view = located.section.view();
+        const auto base = static_cast<const std::byte*>(parent.data());
+        if (!view.empty() && view.data() >= base && view.data() + view.size() <= base + parent.get_byte_size()) {
+            const auto begin = static_cast<size_t>(view.data() - base);
+            return ov::Tensor(parent, ov::Coordinate{begin}, ov::Coordinate{begin + view.size()});
+        }
+    }
+
+    ov::Tensor tensor(ov::element::u8, ov::Shape{size});
+    OPENVINO_ASSERT(located.section.read(tensor.data()),
+                    "[HETERO] Cannot import compiled blob: failed to read a section.");
+    return tensor;
+}
+
 void check_hsm_runtime_requirements(const runtime::hsm::Reader& reader) {
     const auto& id = hsm::runtime_requirements;
     const auto count = reader.count(id.device, id.tag);
@@ -53,19 +76,19 @@ void check_hsm_runtime_requirements(const runtime::hsm::Reader& reader) {
 bool HsmReaderHandler::handle_section(const runtime::hsm::ManifestEntry& entry, const runtime::hsm::Section& section) {
     const auto key = hsm::section_key(entry.device, entry.tag.id());
     const auto index = hsm::decode_section_index(entry.tag_reserved);
-    const auto pointer_section = [&entry, &section] {
+    const auto located = [&entry, &section] {
         OPENVINO_ASSERT(entry.tag.is_pointer(), "[HETERO] Cannot import compiled blob: unexpected inline section.");
-        return section;
+        return HsmLocatedSection{entry, section};
     };
 
     if (key == hsm::section_key(hsm::metadata)) {
-        hsm_store_unique(m_metadata, pointer_section(), "metadata");
+        hsm_store_unique(m_metadata, located(), "metadata");
     } else if (key == hsm::section_key(hsm::submodel_blob)) {
-        hsm_store_unique(m_submodels[index].blob, pointer_section(), "submodel blob");
+        hsm_store_unique(m_submodels[index].blob, located(), "submodel blob");
     } else if (key == hsm::section_key(hsm::submodel_ir_xml)) {
-        hsm_store_unique(m_submodels[index].ir_xml, pointer_section(), "submodel IR xml");
+        hsm_store_unique(m_submodels[index].ir_xml, located(), "submodel IR xml");
     } else if (key == hsm::section_key(hsm::submodel_ir_weights)) {
-        hsm_store_unique(m_submodels[index].ir_weights, pointer_section(), "submodel IR weights");
+        hsm_store_unique(m_submodels[index].ir_weights, located(), "submodel IR weights");
     } else {
         return false;
     }

@@ -9,8 +9,8 @@
 #include <utility>
 #include <vector>
 
+#include "hsm_section_io.hpp"
 #include "openvino/core/except.hpp"
-#include "openvino/runtime/hsm_section_io.hpp"
 
 namespace ov::mp {
 
@@ -85,7 +85,7 @@ void check_hsm_runtime_requirements(const runtime::hsm::Reader& reader) {
 }
 
 hsm::Metadata read_hsm_metadata(const runtime::hsm::Section& section) {
-    runtime::hsm::SectionStreamBuf buffer{section};
+    hsm::SectionStreamBuf buffer{section};
     std::istream metadata{&buffer};
 
     hsm::Metadata fields;

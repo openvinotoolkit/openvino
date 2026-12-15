@@ -12,6 +12,7 @@ set(SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/src/cache_controller.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/compiled_model.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/hsm_reader_handler.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/hsm_section_io.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/hsm_writer_handler.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/infer_request.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/mp_config.cpp
@@ -29,6 +30,7 @@ set(HEADERS
     ${CMAKE_CURRENT_SOURCE_DIR}/src/device_locks.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/hsm_common.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/hsm_reader_handler.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/hsm_section_io.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/hsm_writer_handler.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/infer_request.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/plugin.hpp

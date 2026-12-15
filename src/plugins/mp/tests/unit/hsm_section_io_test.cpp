@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "openvino/runtime/hsm_section_io.hpp"
+#include "hsm_section_io.hpp"
 
 #include <gtest/gtest.h>
 
@@ -17,7 +17,10 @@
 #include "openvino/runtime/hsm_deferred_writer.hpp"
 
 namespace ov::test {
-namespace hsm = ov::runtime::hsm;
+namespace hsm {
+using namespace ov::runtime::hsm;
+using namespace ov::mp::hsm;
+}  // namespace hsm
 namespace {
 
 constexpr hsm::DeviceId fake_device_id = hsm::private_device_id_range_start + 7;

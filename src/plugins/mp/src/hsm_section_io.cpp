@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "openvino/runtime/hsm_section_io.hpp"
+#include "hsm_section_io.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -11,8 +11,10 @@
 #include "openvino/core/coordinate.hpp"
 #include "openvino/core/except.hpp"
 
-namespace ov::runtime::hsm {
-inline namespace v1 {
+namespace ov::mp::hsm {
+
+using ov::runtime::hsm::Section;
+using ov::runtime::hsm::SectionSink;
 
 namespace {
 
@@ -108,7 +110,7 @@ void OstreamSectionEncoder::encode(const SectionSink& sink) const {
     SectionWindowBuf window{m_destination, sink};
     std::ostream stream{&window};
     m_producer(stream);
-    OPENVINO_ASSERT(stream && m_destination, "HSM writer: failed to write a section through a std::ostream");
+    OPENVINO_ASSERT(stream && m_destination, "[MP] HSM writer: failed to write a section through a std::ostream");
 }
 
 SectionStreamBuf::SectionStreamBuf(const Section& section) : m_section(section) {
@@ -216,9 +218,8 @@ ov::Tensor section_tensor(const Section& section, const ov::Tensor& container) {
         }
     }
     ov::Tensor tensor(ov::element::u8, ov::Shape{size});
-    OPENVINO_ASSERT(section.read(tensor.data()), "HSM reader: failed to read a section");
+    OPENVINO_ASSERT(section.read(tensor.data()), "[MP] HSM reader: failed to read a section");
     return tensor;
 }
 
-}  // namespace v1
-}  // namespace ov::runtime::hsm
+}  // namespace ov::mp::hsm

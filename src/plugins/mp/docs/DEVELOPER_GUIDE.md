@@ -64,6 +64,7 @@ src/plugins/mp/
 │   ├── remote_context.{hpp,cpp}       ← the MP context: host tensors only
 │   ├── cache_controller.{hpp,cpp}     ← ov::plugin_managed_cache: the paged-attention cache on every rank
 │   ├── hsm_common.hpp                 ← the sections of the compiled blob and their content
+│   ├── hsm_section_io.{hpp,cpp}       ← streams over HSM sections and tensors read from them
 │   ├── hsm_writer_handler.{hpp,cpp}   ← export: adds the sections to the HSM container
 │   ├── hsm_reader_handler.{hpp,cpp}   ← import: finds and checks the sections, reads the metadata
 │   ├── mp_config.cpp                  ← device-name resolution and validation
@@ -311,6 +312,7 @@ own suites in intel_gpu.
 | `TPRankPassesNibbleTest`                  | A packed 4-bit weight cut where a rank's range starts or ends inside a byte                                                              | no         |
 | `TPRankWeightsTest`                       | The rank weights read off the analyzed model against the built rank models, the fewest devices that fit                                 | no         |
 | `TPAnalyzerModels`                        | Real IRs listed in `OV_MP_TEST_MODELS` (paths separated by `:`): every rank model on 2 and 4 ranks; skipped without the variable      | no         |
+| `HsmOstreamSectionEncoderTest`, `HsmSectionStreamBufTest`, `HsmSectionTensorTest` | The HSM section streams and tensors of `src/hsm_section_io.{hpp,cpp}`: patching what was written, reads bounded by the section, views and copies | no |
 
 ### `ov_mp_func_tests`
 

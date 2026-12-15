@@ -17,6 +17,7 @@
 
 #include "compiled_model.hpp"
 #include "hsm_reader_handler.hpp"
+#include "hsm_section_io.hpp"
 #include "mp/itt.hpp"
 #include "mp/mp_config.hpp"
 #include "mp/mp_debug.hpp"
@@ -33,7 +34,6 @@
 #include "openvino/op/util/mp_collective_base.hpp"
 #include "openvino/pass/manager.hpp"
 #include "openvino/runtime/hsm_reader.hpp"
-#include "openvino/runtime/hsm_section_io.hpp"
 #include "openvino/runtime/icore.hpp"
 #include "openvino/runtime/internal_properties.hpp"
 #include "openvino/runtime/mp/collective_contract.hpp"
@@ -738,11 +738,11 @@ std::shared_ptr<ov::ICompiledModel> Plugin::import_container(const ov::runtime::
         OPENVINO_ASSERT(section.size() != 0, "[MP] compiled blob has an empty payload for rank ", rank);
         if (container && device_imports_tensor(get_core(), metadata.device_names[rank])) {
             // A view of the mapped container: the rank blob is not copied before its device reads it.
-            rank_compiled[rank] = get_core()->import_model(ov::runtime::hsm::section_tensor(section, container),
+            rank_compiled[rank] = get_core()->import_model(hsm::section_tensor(section, container),
                                                            rank_contexts[rank],
                                                            config);
         } else {
-            ov::runtime::hsm::SectionStreamBuf buffer{section};
+            hsm::SectionStreamBuf buffer{section};
             std::istream payload{&buffer};
             rank_compiled[rank] = get_core()->import_model(payload, rank_contexts[rank], config);
         }

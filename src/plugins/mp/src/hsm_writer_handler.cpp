@@ -8,8 +8,8 @@
 #include <utility>
 
 #include "hsm_common.hpp"
+#include "hsm_section_io.hpp"
 #include "openvino/core/except.hpp"
-#include "openvino/runtime/hsm_section_io.hpp"
 #include "openvino/util/memory.hpp"
 
 namespace ov::mp {
@@ -43,7 +43,7 @@ void HsmWriterHandler::handle_section(runtime::hsm::IWriter& writer) const {
             compiled->export_model(stream);
         };
         // Unsized: the size is whatever the rank's device plugin writes.
-        auto encoder = std::make_shared<runtime::hsm::OstreamSectionEncoder>(m_destination, export_rank);
+        auto encoder = std::make_shared<hsm::OstreamSectionEncoder>(m_destination, export_rank);
         OPENVINO_ASSERT(writer.add_section(hsm::rank_blob.device, tag, std::move(encoder), rank_section_alignment),
                         "[MP] Cannot add the section of rank ",
                         rank);
