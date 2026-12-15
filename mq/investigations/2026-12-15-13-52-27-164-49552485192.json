@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-15-13-52-27-164-49552485192",
+  "timestamp": "2026-12-15T13:52:27Z",
+  "run_id": "49552485192",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49552485192",
+  "workflow_name": "Webassembly",
+  "pr_number": "40644",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40644",
+  "author": "bumbosiepsak",
+  "category": "Code Issue",
+  "title": "Build fails: undeclared OV_CAPTURE_CPY_AND_THIS lambda capture (macro not defined on master)",
+  "signature": "'OV_CAPTURE_CPY_AND_THIS' was not declared in this scope|Code Issue",
+  "signature_hash": "dd17ac9a421ab56a",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build",
+      "conclusion": "failure",
+      "symptom": "cmake --build fails in the Emscripten (clang) build of avg_pool_to_reduce.cpp: undeclared identifier 'OV_CAPTURE_CPY_AND_THIS' at line 60; build stops with exit code 2"
+    },
+    {
+      "name": "ci/gha_overall_status_webassembly",
+      "conclusion": "failure",
+      "symptom": "Check status of all jobs exits 1 because the Build job failed (no independent failure)"
+    }
+  ],
+  "key_errors": [
+    "avg_pool_to_reduce.cpp:60:43: error: use of undeclared identifier 'OV_CAPTURE_CPY_AND_THIS'",
+    "avg_pool_to_reduce.cpp:62:13: error: 'this' cannot be implicitly captured in this context",
+    "avg_pool_to_reduce.cpp:60:31: error: no viable conversion from '(lambda)' to 'ov::matcher_pass_callback' (aka 'function<bool (pass::pattern::Matcher &)>')",
+    "gmake[3]: *** [src/common/transformations/CMakeFiles/openvino_transformations_obj.dir/build.make:212: .../avg_pool_to_reduce.cpp.o] Error 1"
+  ],
+  "root_cause": "PR #40644 adds src/common/transformations/src/transformations/common_optimizations/avg_pool_to_reduce.cpp. The AvgPoolToReduce constructor (line 60) builds its callback with the capture list [OV_CAPTURE_CPY_AND_THIS]. That macro is not defined anywhere in the tree: git grep for OV_CAPTURE under src returns zero hits on the merge-queue base checkout (129a68c6). The undeclared identifier makes the capture list invalid, so 'this' is not captured (error at line 62, where transformation_callback is called) and the lambda cannot convert to ov::matcher_pass_callback. The failure is deterministic and reproduces on every build of this PR head; it is not transient.",
+  "reproduction_steps": "Check out PR #40644 head b214f1a09b40f466bba6bfe8c63797a97193e44c on current master, run `git grep -n OV_CAPTURE -- src` (expect zero hits), then build the target openvino_transformations_obj (Emscripten or GCC/Clang) and expect the error at avg_pool_to_reduce.cpp:60.",
+  "recommended_actions": [
+    "In src/common/transformations/src/transformations/common_optimizations/avg_pool_to_reduce.cpp line 60, change the capture [OV_CAPTURE_CPY_AND_THIS] to [=, this], the idiom used in activations_scaling.cpp:91, because the callback calls transformation_callback().",
+    "Rebase PR #40644 onto current master and confirm `git grep -n OV_CAPTURE -- src` has no hits before re-queueing.",
+    "Rebuild openvino_transformations_obj and run the avg_pool_to_reduce unit tests in src/common/transformations/tests/common_optimizations/avg_pool_to_reduce.cpp."
+  ],
+  "prevention_strategies": "Before writing or changing a MatcherPass lambda, check which capture macros exist on current master (for example OV_CAPTURE_*). A PR branch created before a macro removal compiles on its own base but breaks after a merge-queue merge, so rebase before entering the queue.",
+  "historical_context": "Pattern dd17ac9a421ab56a (undeclared OV_CAPTURE_CPY_AND_THIS) has now been recorded 8 times: 6 on 2026-12-09 (PRs 40805, 40680, 40590; Windows MSVC, Linux clang-tidy, manylinux), 1 on 2026-12-15 11:47 (investigation 2026-12-15-11-47-45-023-49530871621, RISC-V build, PR 40644), and this run (Webassembly/Emscripten, PR 40644). No resolution has been recorded in the pattern file, so the same fix (rebase and use [=, this]) is recommended again."
+}
