@@ -2093,11 +2093,26 @@ struct MoeMixedDtypeParams {
     // A shared expert compressed alike in its GEMMs, and its group size (0: the routed one, SIZE_MAX: per channel)
     std::optional<MoeGemmDtype> shared;
     size_t shared_group_size = 0;
+    // The hidden size (0: 256 with a shared expert, 128 otherwise), and the inter size is twice it
+    size_t hidden_size = 0;
+    // On Xe2+ (subgroup 32), the decode GEMV dispatches of the routed experts compute the 8-bit shared expert as their extra slot
+    // (SHARED_MIXED), so the shared expert has no GEMV stages of its own. Below Xe2 its iterations are too wide for that.
+    bool shared_in_routed_slot = false;
 
     MoeMixedDtypeParams with_shared(MoeGemmDtype dtype, size_t group_size) const {
         auto p = *this;
         p.shared = dtype;
         p.shared_group_size = group_size;
+        return p;
+    }
+    MoeMixedDtypeParams with_hidden(size_t hidden) const {
+        auto p = *this;
+        p.hidden_size = hidden;
+        return p;
+    }
+    MoeMixedDtypeParams in_routed_slot() const {
+        auto p = *this;
+        p.shared_in_routed_slot = true;
         return p;
     }
 };
@@ -2113,6 +2128,9 @@ public:
         if (p.shared) {
             const size_t shared_group_size = p.shared_group_size == 0 ? p.group_size : p.shared_group_size;
             name += "_shared_" + type_name(*p.shared) + (shared_group_size == SIZE_MAX ? "_per_channel" : "_g" + std::to_string(shared_group_size));
+        }
+        if (p.hidden_size != 0) {
+            name += "_hidden" + std::to_string(p.hidden_size);
         }
         return name + "_seq" + std::to_string(p.seq_len);
     }
@@ -2130,7 +2148,7 @@ TEST_P(moe_3gemm_compressed_gpu_mixed_dtype, per_gemm_decode_accuracy) {
     config.batch_size = 1;
     config.seq_len = param.seq_len;
     // With a shared expert, K spans 2 routed groups, so a per-channel shared expert is compressed otherwise in every GEMM
-    config.hidden_size = param.shared ? 256 : 128;
+    config.hidden_size = param.hidden_size != 0 ? param.hidden_size : (param.shared ? 256 : 128);
     config.inter_size = 2 * config.hidden_size;
     config.num_experts = 4;
     config.top_k = 2;
@@ -2242,6 +2260,14 @@ TEST_P(moe_3gemm_compressed_gpu_mixed_dtype, per_gemm_decode_accuracy) {
     get_test_stream().flush();
     cldnn::mem_lock<ov::float16, mem_lock_type::read> output_ptr(output_prim, get_test_stream());
 
+    if (param.shared_in_routed_slot && engine.get_device_info().arch >= gpu_arch::xe2) {
+        const auto moe_inst = network.get_primitive("moe");
+        const auto executed_kernels = moe_inst->get_impl()->get_kernels_dump_info(*moe_inst->get_impl_params()).get_entries();
+        for (const char* kernel_name : {"moe_3gemm_swiglu_mlp_shared_gate_up", "moe_3gemm_swiglu_mlp_shared_down"}) {
+            ASSERT_EQ(executed_kernels.find(kernel_name), std::string::npos) << kernel_name << ", executed kernels: " << executed_kernels;
+        }
+    }
+
     Moe3GemmReference ref(config, rg);
     auto ref_output = ref.run_reference_softmax(hidden_states, routing_weights, w0_qdq, w1_qdq, w2_qdq, s_qdq[0], s_qdq[1], s_qdq[2], gate_gate);
     const float tolerance = param.shared ? 0.25F : 0.15F;
@@ -2270,7 +2296,11 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                              MoeMixedDtypeParams{1, {true}, {false, true}, 32},
                              MoeMixedDtypeParams{33, {true}, {false, true}, 32},
                              // Shared expert compressed otherwise. 8-bit shared expert next to 4-bit routed experts
-                             MoeMixedDtypeParams{1, {true}, {true}}.with_shared({false}, SIZE_MAX),
+                             MoeMixedDtypeParams{1, {true}, {true}}.with_shared({false}, SIZE_MAX).in_routed_slot(),
+                             // hidden 384 is not a multiple of the 256 K-elements of a MOE_WIDE step on Xe2: the same slot, on the
+                             // plain SHARED_MIXED code (shared_u8_rows2) instead of the wide one (moe_w_rows8)
+                             MoeMixedDtypeParams{1, {true}, {true}}.with_shared({false}, SIZE_MAX).with_hidden(384).in_routed_slot(),
+                             MoeMixedDtypeParams{1, {true}, {true}}.with_shared({false}, 0).with_hidden(384).in_routed_slot(),
                              MoeMixedDtypeParams{4, {true}, {true}}.with_shared({false}, SIZE_MAX),
                              MoeMixedDtypeParams{33, {true}, {true}}.with_shared({false}, SIZE_MAX),
                              MoeMixedDtypeParams{1, {true, true}, {true, true}}.with_shared({false, true}, SIZE_MAX),

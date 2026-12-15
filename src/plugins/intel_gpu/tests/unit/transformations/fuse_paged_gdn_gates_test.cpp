@@ -157,4 +157,54 @@ TEST_F(TransformationTestsF, FusePagedGatedDeltaNetGates_ConstantsOfHigherRankNo
     manager.register_pass<FusePagedGatedDeltaNetGates>();
 }
 
+// The constants are read as NumPy-broadcast along the last axis, so another broadcast mode is not fused
+TEST_F(TransformationTestsF, FusePagedGatedDeltaNetGates_NonNumpyBroadcastNotFused) {
+    {
+        auto in = make_inputs();
+        const ov::op::AutoBroadcastSpec pdpd(ov::op::AutoBroadcastType::PDPD);
+        auto add = std::make_shared<ov::op::v1::Add>(in.a, bias_const(), pdpd);
+        auto softplus = std::make_shared<ov::op::v4::SoftPlus>(add);
+        auto mul = std::make_shared<ov::op::v1::Multiply>(softplus, scale_const());
+        auto sigmoid = std::make_shared<ov::op::v0::Sigmoid>(in.b);
+        auto gdn = std::make_shared<ov::op::internal::PagedGatedDeltaNet>(gdn_args(in, to_heads(mul), to_heads(sigmoid)), true, 1e-6F, 1e-6F);
+        model = std::make_shared<ov::Model>(ov::OutputVector{gdn}, in.params);
+    }
+    manager.register_pass<FusePagedGatedDeltaNetGates>();
+}
+
+static ov::OutputVector gated_args(const GdnInputs& in, const ov::Output<ov::Node>& gate, const ov::Output<ov::Node>& beta) {
+    auto args = gdn_args(in, gate, beta);
+    args.push_back(bias_const());
+    args.push_back(scale_const());
+    return args;
+}
+
+TEST(PagedGatedDeltaNetGatedValidation, ValidInputs) {
+    auto in = make_inputs();
+    EXPECT_NO_THROW(std::make_shared<ov::intel_gpu::op::PagedGatedDeltaNetGated>(gated_args(in, to_heads(in.a), to_heads(in.b)), true, 1e-6F, 1e-6F));
+}
+
+// The raw gate and beta projections are floating-point
+TEST(PagedGatedDeltaNetGatedValidation, IntegerGateRejected) {
+    auto in = make_inputs();
+    auto gate = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::PartialShape{-1, heads});
+    EXPECT_THROW(std::make_shared<ov::intel_gpu::op::PagedGatedDeltaNetGated>(gated_args(in, gate, to_heads(in.b)), true, 1e-6F, 1e-6F),
+                 ov::NodeValidationFailure);
+}
+
+TEST(PagedGatedDeltaNetGatedValidation, IntegerBetaRejected) {
+    auto in = make_inputs();
+    auto beta = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::PartialShape{-1, heads});
+    EXPECT_THROW(std::make_shared<ov::intel_gpu::op::PagedGatedDeltaNetGated>(gated_args(in, to_heads(in.a), beta), true, 1e-6F, 1e-6F),
+                 ov::NodeValidationFailure);
+}
+
+// A value input of rank 1 has no head axis: it is a validation error, not an out-of-range read
+TEST(PagedGatedDeltaNetGatedValidation, ValueWithoutHeadAxisRejected) {
+    auto in = make_inputs();
+    in.others[2] = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1});
+    EXPECT_THROW(std::make_shared<ov::intel_gpu::op::PagedGatedDeltaNetGated>(gated_args(in, to_heads(in.a), to_heads(in.b)), true, 1e-6F, 1e-6F),
+                 ov::NodeValidationFailure);
+}
+
 }  // namespace ov::test::intel_gpu

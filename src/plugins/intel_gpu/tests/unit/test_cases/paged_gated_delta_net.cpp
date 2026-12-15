@@ -30,6 +30,9 @@ struct paged_gated_delta_net_test_params {
     ov::element::Type precision;              // Data precision for query/key/value/state tensors
     bool is_caching_test = false;
     bool fused_gate = false;  // raw a / b at the gate / beta inputs, see paged_gated_delta_net::fused_gate
+    // gate and beta are views of wider buffers, as crops of the horizontally fused projection are: padded on the heads axis, with
+    // another pad and so another token pitch and first element for each
+    bool padded_gate_beta = false;
 };
 
 struct paged_gated_delta_net_gpu_test : public ::testing::TestWithParam<paged_gated_delta_net_test_params> {
@@ -229,8 +232,12 @@ struct paged_gated_delta_net_gpu_test : public ::testing::TestWithParam<paged_ga
         layout k_layout({tokens, qk_heads, head_size}, p.precision, format::bfyx);
         layout v_layout({tokens, v_heads, head_size}, p.precision, format::bfyx);
         layout state_layout({static_cast<int32_t>(block_indices.size()), v_heads, head_size, head_size}, p.precision, format::bfyx);
-        layout gate_layout({tokens, v_heads}, p.precision, format::bfyx);
-        layout beta_layout({tokens, v_heads}, p.precision, format::bfyx);
+        constexpr int32_t gate_pad_lower = 3, gate_pad_upper = 2, beta_pad_lower = 5, beta_pad_upper = 7;
+        const auto heads_padding = [&](int32_t lower, int32_t upper) {
+            return p.padded_gate_beta ? padding({0, lower, 0, 0}, {0, upper, 0, 0}) : padding();
+        };
+        layout gate_layout({tokens, v_heads}, p.precision, format::bfyx, heads_padding(gate_pad_lower, gate_pad_upper));
+        layout beta_layout({tokens, v_heads}, p.precision, format::bfyx, heads_padding(beta_pad_lower, beta_pad_upper));
         layout seq_begins_layout({static_cast<int32_t>(subsequence_begins.size())}, data_types::i32, format::bfyx);
         layout block_indices_layout({static_cast<int32_t>(block_indices.size())}, data_types::i32, format::bfyx);
         layout block_indices_begins_layout({static_cast<int32_t>(block_indices_begins.size())}, data_types::i32, format::bfyx);
@@ -273,8 +280,24 @@ struct paged_gated_delta_net_gpu_test : public ::testing::TestWithParam<paged_ga
         set_values(q_mem, query);
         set_values(k_mem, key);
         set_values(v_mem, value);
-        set_values(gate_mem, gate);
-        set_values(beta_mem, beta);
+        // The padding holds a value a wrong stride or first element would read, instead of zeros
+        const auto set_gate_values = [&](const cldnn::memory::ptr& mem, const std::vector<T>& dense, int32_t lower, int32_t upper) {
+            if (!p.padded_gate_beta) {
+                set_values(mem, dense);
+                return;
+            }
+            const size_t pitch = static_cast<size_t>(v_heads + lower + upper);
+            cldnn::mem_lock<T, mem_lock_type::write> lock(mem, get_test_stream());
+            ASSERT_GE(lock.size(), static_cast<size_t>(tokens) * pitch);
+            std::fill(lock.begin(), lock.end(), static_cast<T>(50));
+            for (size_t t = 0; t < static_cast<size_t>(tokens); t++) {
+                for (size_t h = 0; h < static_cast<size_t>(v_heads); h++) {
+                    lock[t * pitch + static_cast<size_t>(lower) + h] = dense[t * static_cast<size_t>(v_heads) + h];
+                }
+            }
+        };
+        set_gate_values(gate_mem, gate, gate_pad_lower, gate_pad_upper);
+        set_gate_values(beta_mem, beta, beta_pad_lower, beta_pad_upper);
         set_values(state_mem, state);
         set_values(seq_begins_mem, subsequence_begins);
         set_values(block_indices_mem, block_indices);
@@ -428,6 +451,9 @@ struct paged_gated_delta_net_gpu_test : public ::testing::TestWithParam<paged_ga
         if (info.param.fused_gate) {
             result += "_fused_gate";
         }
+        if (info.param.padded_gate_beta) {
+            result += "_padded_gate_beta";
+        }
         return result;
     }
 };
@@ -483,7 +509,14 @@ INSTANTIATE_TEST_SUITE_P(smoke_paged_gated_delta_net_gpu_test,
                              paged_gated_delta_net_test_params{{16, 32, 48, 64}, {1, 17, 33, 49}, {16, 16, 16, 16}, 2, 2, 64, ov::element::f16, false, true},
                              paged_gated_delta_net_test_params{{2, 3, 2}, {1, 2, 4}, {2, 3, 2}, 2, 2, 64, ov::element::f32, false, true},
                              paged_gated_delta_net_test_params{{300, 5}, {0, 7}, {64, 4}, 2, 2, 64, ov::element::f16, false, true},
-                             paged_gated_delta_net_test_params{{3, 3}, {2, 3}, {2, 3}, 2, 2, 16, ov::element::f16, true, true}),
+                             paged_gated_delta_net_test_params{{3, 3}, {2, 3}, {2, 3}, 2, 2, 16, ov::element::f16, true, true},
+                             // gate and beta as padded views: the short and the general stage (a sequence longer than the short
+                             // calls), with the gate inside the kernel or not
+                             paged_gated_delta_net_test_params{{1, 2, 3, 2}, {1, 3, 2, 4}, {2, 2, 3, 4}, 2, 4, 128, ov::element::f16, false, false, true},
+                             paged_gated_delta_net_test_params{{1, 2, 3, 2}, {1, 3, 2, 4}, {2, 2, 3, 4}, 2, 4, 128, ov::element::f16, false, true, true},
+                             paged_gated_delta_net_test_params{{2, 3, 2}, {1, 2, 4}, {2, 3, 2}, 2, 2, 64, ov::element::f32, false, true, true},
+                             paged_gated_delta_net_test_params{{300, 5}, {0, 7}, {64, 4}, 2, 2, 64, ov::element::f16, false, false, true},
+                             paged_gated_delta_net_test_params{{300, 5}, {0, 7}, {64, 4}, 2, 2, 64, ov::element::f16, false, true, true}),
                          paged_gated_delta_net_gpu_test::PrintToStringParamName);
 
 }  // namespace

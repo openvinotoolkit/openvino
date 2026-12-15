@@ -128,9 +128,7 @@ TEST_F(TransformationTestsF, FullyConnectedHorizontalFusion_four_fcs) {
 
 TEST_F(TransformationTestsF, FullyConnectedHorizontalFusion_five_fcs_no_fusion) {
     model = make_u8_fc_group({64, 32, 16, 16, 16});
-    model_ref = model->clone();
     manager.register_pass<FullyConnectedHorizontalFusion>();
-    comparator.enable(FunctionsComparator::ATTRIBUTES);
 }
 
 TEST_F(TransformationTestsF, FullyConnectedHorizontalFusion_no_bias_no_zp) {

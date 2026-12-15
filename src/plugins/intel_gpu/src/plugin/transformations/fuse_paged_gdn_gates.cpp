@@ -27,10 +27,11 @@ FusePagedGatedDeltaNetGates::FusePagedGatedDeltaNetGates() {
 
     auto a = any_input();
     auto gate_bias = wrap_type<ov::op::v0::Constant>();
-    auto add = wrap_type<ov::op::v1::Add>({a, gate_bias}, consumers_count(1));
+    // the callback reads the constants as NumPy-broadcast along the last axis
+    auto add = wrap_type<ov::op::v1::Add>({a, gate_bias}, consumers_count(1), {{"auto_broadcast", "numpy"}});
     auto softplus = wrap_type<ov::op::v4::SoftPlus>({add}, consumers_count(1));
     auto gate_scale = wrap_type<ov::op::v0::Constant>();
-    auto mul = wrap_type<ov::op::v1::Multiply>({softplus, gate_scale}, consumers_count(1));
+    auto mul = wrap_type<ov::op::v1::Multiply>({softplus, gate_scale}, consumers_count(1), {{"auto_broadcast", "numpy"}});
     auto gate_reshape = optional<ov::op::v1::Reshape>({mul, any_input()}, consumers_count(1));
 
     auto b = any_input();

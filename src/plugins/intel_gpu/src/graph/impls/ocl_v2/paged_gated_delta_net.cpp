@@ -103,23 +103,12 @@ int32_t layout_pitch(const cldnn::layout& layout, size_t idx) {
     return idx < pitches.size() ? static_cast<int32_t>(pitches[idx]) : 1;
 }
 
-// Element offset of the first element of a (padded) gate / beta input
-int32_t first_element_offset(const cldnn::layout& layout) {
-    const auto& pitches = layout.get_pitches();
-    const auto& lower_pads = layout.data_padding._lower_size;
-    int64_t offset = 0;
-    for (size_t i = 0; i < pitches.size() && i < lower_pads.size(); ++i) {
-        offset += static_cast<int64_t>(lower_pads[i]) * static_cast<int64_t>(pitches[i]);
-    }
-    return static_cast<int32_t>(offset);
-}
-
 // The token stride and first element of the gate and beta inputs, which are crops of a fused projection with fused_gate
 void push_gate_beta_scalars(const RuntimeParams& params, std::vector<int32_t>& scalars) {
     for (const auto idx : {paged_gated_delta_net::GATE, paged_gated_delta_net::BETA}) {
         const auto& layout = params.input_layouts[idx];
         scalars.push_back(layout_pitch(layout, 0));
-        scalars.push_back(first_element_offset(layout));
+        scalars.push_back(static_cast<int32_t>(layout.get_linear_offset()));
     }
 }
 
@@ -199,20 +188,12 @@ protected:
             const auto& q_layout = params.input_layouts[paged_gated_delta_net::QUERY];
             const auto& k_layout = params.input_layouts[paged_gated_delta_net::KEY];
             const auto& v_layout = params.input_layouts[paged_gated_delta_net::VALUE];
-            auto read_pitch = [](const cldnn::layout& layout, size_t idx) -> int32_t {
-                const auto& pitches = layout.get_pitches();
-                if (idx < pitches.size()) {
-                    return static_cast<int32_t>(pitches[idx]);
-                }
-                return 1;
-            };
-
-            const int32_t q_token_stride = read_pitch(q_layout, 0);
-            const int32_t q_head_stride = read_pitch(q_layout, 1);
-            const int32_t k_token_stride = read_pitch(k_layout, 0);
-            const int32_t k_head_stride = read_pitch(k_layout, 1);
-            const int32_t v_token_stride = read_pitch(v_layout, 0);
-            const int32_t v_head_stride = read_pitch(v_layout, 1);
+            const int32_t q_token_stride = layout_pitch(q_layout, 0);
+            const int32_t q_head_stride = layout_pitch(q_layout, 1);
+            const int32_t k_token_stride = layout_pitch(k_layout, 0);
+            const int32_t k_head_stride = layout_pitch(k_layout, 1);
+            const int32_t v_token_stride = layout_pitch(v_layout, 0);
+            const int32_t v_head_stride = layout_pitch(v_layout, 1);
 
             const int32_t query_head_offset = static_cast<int32_t>(get_head_offset(q_layout, 1));
             const int32_t key_head_offset = static_cast<int32_t>(get_head_offset(k_layout, 1));
@@ -333,13 +314,6 @@ protected:
             const auto& q_layout = params.input_layouts[paged_gated_delta_net::QUERY];
             const auto& k_layout = params.input_layouts[paged_gated_delta_net::KEY];
             const auto& v_layout = params.input_layouts[paged_gated_delta_net::VALUE];
-            auto read_pitch = [](const cldnn::layout& layout, size_t idx) -> int32_t {
-                const auto& pitches = layout.get_pitches();
-                if (idx < pitches.size()) {
-                    return static_cast<int32_t>(pitches[idx]);
-                }
-                return 1;
-            };
 
             kd.params.scalars.clear();
             std::vector<int32_t> scalars{
@@ -347,12 +321,12 @@ protected:
                 static_cast<int32_t>(get_head_offset(q_layout, 1)),
                 static_cast<int32_t>(get_head_offset(k_layout, 1)),
                 static_cast<int32_t>(get_head_offset(v_layout, 1)),
-                read_pitch(q_layout, 0),
-                read_pitch(q_layout, 1),
-                read_pitch(k_layout, 0),
-                read_pitch(k_layout, 1),
-                read_pitch(v_layout, 0),
-                read_pitch(v_layout, 1),
+                layout_pitch(q_layout, 0),
+                layout_pitch(q_layout, 1),
+                layout_pitch(k_layout, 0),
+                layout_pitch(k_layout, 1),
+                layout_pitch(v_layout, 0),
+                layout_pitch(v_layout, 1),
             };
             push_gate_beta_scalars(params, scalars);
 

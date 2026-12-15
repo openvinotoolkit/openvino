@@ -2345,25 +2345,22 @@ public:
             return execute_stage({ret_event}, instance, *int3_gemv_down_shared, down_args, {scratch.x}, gws(Projection::DOWN), {simd, sgn, 1});
         }
         const size_t subgroup_size = get_gemv_subgroup_size(*instance.get_impl_params());
-        // the stages are compiled with make_shared_params(), whose weights decide MOE_WIDE and which keeps the shared expert,
-        // so add_common_consts() gives them the shared-slot N_BLOCK
-        const auto shared_params = make_shared_params(*instance.get_impl_params());
-        auto ret_event = execute_stage(
-            {dep},
-            instance,
-            *mlp_gate_up_shared,
-            gate_up_args,
-            {scratch.gate},
-            {token_num, subgroup_size, static_cast<size_t>(_intermediate_size) / get_gemv_n_block(shared_params, false, has_shared_expert(shared_params))},
-            {1, subgroup_size, SUBGROUP_NUM});
-        return execute_stage(
-            {ret_event},
-            instance,
-            *mlp_down_shared,
-            down_args,
-            {scratch.x},
-            {token_num, subgroup_size, static_cast<size_t>(_hidden_size) / get_gemv_n_block(shared_params, true, has_shared_expert(shared_params))},
-            {1, subgroup_size, SUBGROUP_NUM});
+        // the stages are compiled with make_shared_params(), which keeps the shared expert, so add_common_consts() gives them
+        // the shared-slot N_BLOCK
+        auto ret_event = execute_stage({dep},
+                                       instance,
+                                       *mlp_gate_up_shared,
+                                       gate_up_args,
+                                       {scratch.gate},
+                                       {token_num, subgroup_size, static_cast<size_t>(_intermediate_size) / N_BLOCK},
+                                       {1, subgroup_size, SUBGROUP_NUM});
+        return execute_stage({ret_event},
+                             instance,
+                             *mlp_down_shared,
+                             down_args,
+                             {scratch.x},
+                             {token_num, subgroup_size, static_cast<size_t>(_hidden_size) / N_BLOCK},
+                             {1, subgroup_size, SUBGROUP_NUM});
     }
 
     // The end of the GEMV decode paths: the shared expert where shared_gemv puts it, and the per-token reduction

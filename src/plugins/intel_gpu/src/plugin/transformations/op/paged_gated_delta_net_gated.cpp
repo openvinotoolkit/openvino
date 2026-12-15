@@ -20,10 +20,19 @@ PagedGatedDeltaNetGated::PagedGatedDeltaNetGated(const ov::OutputVector& args, b
 void PagedGatedDeltaNetGated::validate_and_infer_types() {
     NODE_VALIDATION_CHECK(this, get_input_size() == 13, "PagedGatedDeltaNetGated: expected 13 inputs, got ", get_input_size());
     auto input_shapes = ov::util::get_node_input_partial_shapes(*this);
+    // the raw gate and beta projections take the place of the activations, which are floating-point
+    for (const size_t i : {4, 5}) {
+        const auto& type = get_input_element_type(i);
+        NODE_VALIDATION_CHECK(this, type.is_dynamic() || type.is_real(), "PagedGatedDeltaNetGated: gate and beta inputs must be floating-point, got ", type);
+    }
+    const auto& value_shape = input_shapes[2];
+    NODE_VALIDATION_CHECK(this,
+                          value_shape.rank().is_dynamic() || value_shape.size() >= 2,
+                          "PagedGatedDeltaNetGated: value input must have at least 2 dimensions");
     for (size_t i = 11; i < 13; ++i) {
         NODE_VALIDATION_CHECK(this,
-                              input_shapes[i].is_dynamic() || input_shapes[2].rank().is_dynamic() || input_shapes[2][1].is_dynamic() ||
-                                  static_cast<int64_t>(ov::shape_size(input_shapes[i].to_shape())) == input_shapes[2][1].get_length(),
+                              input_shapes[i].is_dynamic() || value_shape.rank().is_dynamic() || value_shape[1].is_dynamic() ||
+                                  static_cast<int64_t>(ov::shape_size(input_shapes[i].to_shape())) == value_shape[1].get_length(),
                               "PagedGatedDeltaNetGated: gate_bias and gate_scale need one value per value head");
     }
     input_shapes.resize(11);

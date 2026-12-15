@@ -238,6 +238,38 @@ std::vector<std::string> pipeline_stages() {
     return {"RBAR", "DOWN_PROJ", "UP_PROJ"};
 }
 
+/// The gemv tier (up to 8 rows) of compressed weights folds RBAR into DOWN_PROJ when the K range of a subgroup, C*D split over the
+/// subgroups of a work-group, is at most 256 values and inside one branch. The split is that of gr_down_tiling().
+bool runs_fused_rbar(size_t rows, size_t D, size_t L, bool u4, bool write_gate) {
+    constexpr size_t gemv_rows = 8, C = 4, dpas_k_step = 32, dpas_n = 16, subgroup = 16;
+    if (rows > gemv_rows) {
+        return false;
+    }
+    const auto largest_divisor_up_to = [](size_t n, size_t cap) {
+        for (size_t d = std::min(n, cap); d > 1; d--) {
+            if (n % d == 0) {
+                return d;
+            }
+        }
+        return size_t{1};
+    };
+    const auto& info = get_test_engine().get_device_info();
+    const size_t cd = C * D;
+    const size_t cd_steps = cd / dpas_k_step;
+    const size_t column_tiles = L / dpas_n + (write_gate ? 1 : 0);
+    size_t ksplit = largest_divisor_up_to(cd_steps, 16);
+    if (!u4 && column_tiles < info.execution_units_count / 8 && 32 * subgroup <= info.max_work_group_size) {
+        ksplit = largest_divisor_up_to(cd_steps, 32);
+    } else if (u4) {
+        const size_t resident = 4 * static_cast<size_t>(info.execution_units_count);
+        if (4 * column_tiles * ksplit > 3 * resident) {
+            ksplit = largest_divisor_up_to(cd_steps, std::max<size_t>(1, 2 * resident / (3 * column_tiles)));
+        }
+    }
+    const size_t k_per_subgroup = cd / ksplit;
+    return k_per_subgroup <= 256 && D % k_per_subgroup == 0;
+}
+
 /// One token of 8-bit per-channel weights runs the plain GEMV pair, whose DOWN_PROJ applies RBAR (and a fused WRITE) itself.
 bool runs_gemv_pair(size_t rows, size_t D, size_t L, bool u8_per_channel) {
     return rows == 1 && u8_per_channel && D % 256 == 0 && (L == 128 || L == 256 || L == 512);
@@ -661,7 +693,7 @@ TEST_P(gated_residual_quant_test, matches_decompressed_f16_path) {
         expected_q = {"READ_DPAS"};
     } else if (runs_gemv_pair(p.rows, p.D, p.L, !tc.u4 && (tc.group == 0 || tc.group == kPerChannel))) {
         expected_q = {"DOWN_GEMV", "UP_GEMV"};
-    } else if (p.rows <= 8 && !(tc.u4 && p.D % 128 == 0) && q_run.stages.size() == 2) {
+    } else if (!(tc.u4 && p.D % 128 == 0) && runs_fused_rbar(p.rows, p.D, p.L, tc.u4, tc.write_gate)) {
         // gemv: DOWN_PROJ may normalize the residual itself (no RBAR dispatch) when a subgroup's K range is short and inside one
         // branch, never for the K-permuted 4-bit Rbar
         expected_q = {"DOWN_PROJ", "UP_PROJ"};
