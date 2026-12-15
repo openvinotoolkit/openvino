@@ -22,12 +22,15 @@
 #include "npuw_transformations/kv_axes_position.hpp"
 #include "npuw_transformations/optimize_lincache_layout.hpp"
 #include "npuw_transformations/reshape_to_static.hpp"
+#include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/exp.hpp"
 #include "openvino/op/loop.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/negative.hpp"
+#include "openvino/op/reduce_sum.hpp"
+#include "openvino/op/result.hpp"
 #include "openvino/op/scatter_update.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/openvino.hpp"
@@ -94,7 +97,8 @@ protected:
         std::map<std::string, ov::Tensor> outputs;
         for (const auto& output : compiled.outputs()) {
             const auto name = output.get_any_name();
-            if (name.find("cache_params.present") != std::string::npos || name == "logits") {
+            if (name.find("cache_params.present") != std::string::npos || name == "logits" ||
+                name.find("aux_") == 0) {
                 ov::Tensor copy(output.get_element_type(), output.get_shape());
                 request.get_tensor(output).copy_to(copy);
                 outputs[name] = copy;
@@ -612,6 +616,75 @@ TEST_F(MaskLinearAttentionPaddingTest, PaddedChunkWithPleConvHistoryMatchesUnpad
     }
     // The comparison is only meaningful if the unmasked model is actually wrong on the returned PLE history.
     EXPECT_GT(ple_conv_diff_without_pass, 1e-3f) << "the returned PLE history must differ without the rewrite";
+}
+
+// Only the convolution and state write-back edges are shifted: an auxiliary Concat(history, zeros)
+// and an unrelated consumer attached directly to the conv Concat must keep their original values.
+TEST_F(MaskLinearAttentionPaddingTest, PleConvUnrelatedConsumersKeepOriginalValues) {
+    const uint32_t chunk = 8u;
+    const uint32_t padding = 2u;
+
+    auto base = stateless(ov::test::npuw::build_hybrid_llm_test_model());
+    rename_conv_states_to_ple_conv(base);
+    auto model = make_static(base, chunk);
+
+    const auto ple_past = find_param(model, "cache_params.past.ple_conv.0");
+    ASSERT_TRUE(ple_past);
+    const auto conv_concat_input = state_consumer<ov::op::v0::Concat>(ple_past);
+    const auto conv_concat = conv_concat_input.get_node()->shared_from_this();
+    const auto tokens_shape = conv_concat->get_input_shape(1);
+    const auto tokens_type = conv_concat->get_input_element_type(1);
+
+    // 1) A second Concat(history, zeros_like(tokens)) feeding an auxiliary ReduceSum.
+    const auto zeros = ov::op::v0::Constant::create(tokens_type,
+                                                    tokens_shape,
+                                                    std::vector<float>(ov::shape_size(tokens_shape), 0.f));
+    const auto aux_concat = std::make_shared<ov::op::v0::Concat>(
+        ov::OutputVector{conv_concat->input_value(0), zeros->output(0)},
+        2);
+    const auto reduce_axes = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{3}, {0, 1, 2});
+    const auto aux_sum = std::make_shared<ov::op::v1::ReduceSum>(aux_concat, reduce_axes, false);
+    const auto aux_result = std::make_shared<ov::op::v0::Result>(aux_sum);
+    aux_result->output(0).set_names({"aux_concat_sum"});
+
+    // 2) An unrelated ReduceSum consuming the convolution Concat directly.
+    const auto direct_sum = std::make_shared<ov::op::v1::ReduceSum>(conv_concat, reduce_axes, false);
+    const auto direct_result = std::make_shared<ov::op::v0::Result>(direct_sum);
+    direct_result->output(0).set_names({"aux_direct_sum"});
+
+    model->add_results(ov::ResultVector{aux_result, direct_result});
+    ASSERT_NO_THROW(model->validate_nodes_and_infer_types());
+
+    const auto n_ple = count_inputs(model, "cache_params.past.ple_conv");
+    const auto scatters_before = count_ops<ov::op::v3::ScatterUpdate>(model);
+
+    const auto past = make_lincache_past(model);
+    std::map<std::string, ov::Tensor> before;
+    if (cpu_available()) {
+        before = run(model, chunk, padding, past);
+    }
+
+    ASSERT_TRUE(ov::npuw::MaskLinearAttentionPadding().run_on_model(model));
+    ASSERT_NO_THROW(model->validate_nodes_and_infer_types());
+
+    // The auxiliary Concat is not rewritten, and the direct unrelated consumer still reads conv_concat.
+    EXPECT_EQ(count_ops<ov::op::v3::ScatterUpdate>(model) - scatters_before, n_ple);
+    EXPECT_EQ(aux_sum->input_value(0).get_node(), aux_concat.get());
+    EXPECT_EQ(direct_sum->input_value(0).get_node(), conv_concat.get());
+
+    if (cpu_available()) {
+        const auto after = run(model, chunk, padding, past);
+        ASSERT_TRUE(before.count("aux_concat_sum") && after.count("aux_concat_sum"));
+        ASSERT_TRUE(before.count("aux_direct_sum") && after.count("aux_direct_sum"));
+        EXPECT_LT(max_abs_diff(before.at("aux_concat_sum"), after.at("aux_concat_sum")), 1e-5f);
+        EXPECT_LT(max_abs_diff(before.at("aux_direct_sum"), after.at("aux_direct_sum")), 1e-5f);
+
+        const auto reference = run(make_static(base, chunk - padding), chunk - padding, 0u, past);
+        ASSERT_TRUE(reference.count("cache_params.present.ple_conv.0"));
+        EXPECT_LT(max_abs_diff(reference.at("cache_params.present.ple_conv.0"),
+                               after.at("cache_params.present.ple_conv.0")),
+                  1e-4f);
+    }
 }
 
 TEST_F(MaskLinearAttentionPaddingTest, FullChunkIsUnchanged) {

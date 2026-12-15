@@ -19,13 +19,17 @@
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/convolution.hpp"
 #include "openvino/op/exp.hpp"
+#include "openvino/op/group_conv.hpp"
 #include "openvino/op/loop.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/reduce_sum.hpp"
+#include "openvino/op/result.hpp"
 #include "openvino/op/scatter_update.hpp"
 #include "openvino/op/slice.hpp"
+#include "openvino/op/strided_slice.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/unsqueeze.hpp"
@@ -40,10 +44,11 @@ namespace opv8 = ov::op::v8;
 constexpr size_t kSeqAxis = 2;
 
 struct ConvSite {
-    std::shared_ptr<opv0::Concat> concat;    // Concat(past [B,C,K], x [B,C,L]) along the sequence axis
-    size_t kernel;                           // K, the width of the carried history
-    size_t seq_len;                          // L, the number of tokens of the chunk
-    std::shared_ptr<opv0::Parameter> state;  // the past conv state parameter the history comes from
+    std::shared_ptr<opv0::Concat> concat;      // Concat(past [B,C,K], x [B,C,L]) along the sequence axis
+    std::vector<ov::Input<ov::Node>> targets;  // convolution and state write-back edges consuming `concat`
+    size_t kernel;                             // K, the width of the carried history
+    size_t seq_len;                            // L, the number of tokens of the chunk
+    std::shared_ptr<opv0::Parameter> state;    // the past conv state parameter the history comes from
 };
 
 struct SsmSite {
@@ -54,11 +59,21 @@ struct SsmSite {
     std::shared_ptr<opv0::Parameter> state;  // the past ssm state parameter the recurrence starts from
 };
 
-bool has_name(const ov::descriptor::Tensor& tensor, const char* kind, const std::string& past_or_present) {
+std::optional<std::string> state_key(const ov::descriptor::Tensor& tensor,
+                                     const char* kind,
+                                     const std::string& past_or_present) {
     const std::string needle = std::string(".") + kind + ".";
-    return std::any_of(tensor.get_names().begin(), tensor.get_names().end(), [&](const std::string& name) {
-        return name.find(needle) != std::string::npos && ov::npuw::util::matchLinCacheString(name, past_or_present);
-    });
+    for (const auto& name : tensor.get_names()) {
+        const auto pos = name.find(needle);
+        if (pos != std::string::npos && ov::npuw::util::matchLinCacheString(name, past_or_present)) {
+            return name.substr(pos + 1);
+        }
+    }
+    return std::nullopt;
+}
+
+bool has_name(const ov::descriptor::Tensor& tensor, const char* kind, const std::string& past_or_present) {
+    return state_key(tensor, kind, past_or_present).has_value();
 }
 
 bool is_past_state(const ov::Output<ov::Node>& output, const char* kind) {
@@ -66,8 +81,52 @@ bool is_past_state(const ov::Output<ov::Node>& output, const char* kind) {
     return param && has_name(param->get_output_tensor(0), kind, "past");
 }
 
+bool is_conv_edge(const ov::Input<ov::Node>& target) {
+    if (target.get_index() != 0) {
+        return false;
+    }
+    const auto* node = target.get_node();
+    if (ov::is_type<opv1::GroupConvolution>(node) || ov::is_type<opv1::Convolution>(node)) {
+        return true;
+    }
+    if (ov::is_type<opv0::Convert>(node)) {
+        const auto next = node->output(0).get_target_inputs();
+        return next.size() == 1 && next.begin()->get_index() == 0 &&
+               (ov::is_type<opv1::GroupConvolution>(next.begin()->get_node()) ||
+                ov::is_type<opv1::Convolution>(next.begin()->get_node()));
+    }
+    return false;
+}
+
+bool is_writeback_edge(const ov::Input<ov::Node>& target, const char* kind, const std::string& key) {
+    if (target.get_index() != 0) {
+        return false;
+    }
+    const auto* node = target.get_node();
+    if (!ov::is_type<opv8::Slice>(node) && !ov::is_type<opv1::StridedSlice>(node)) {
+        return false;
+    }
+    // Follow a single-consumer chain of optional layout/precision adapters to the matching present state Result.
+    while (true) {
+        const auto next = node->output(0).get_target_inputs();
+        if (next.size() != 1) {
+            return false;
+        }
+        const auto* consumer = next.begin()->get_node();
+        if (const auto* result = ov::as_type<const opv0::Result>(consumer)) {
+            return state_key(result->get_output_tensor(0), kind, "present") == key;
+        }
+        if (ov::is_type<opv0::Convert>(consumer) || ov::is_type<opv1::Transpose>(consumer)) {
+            node = consumer;
+            continue;
+        }
+        return false;
+    }
+}
+
 // Concat(past conv state, x) along the last axis. The state may reach the Concat directly or through a
-// Transpose which re-lays it out.
+// Transpose which re-lays it out. Only the convolution and state write-back consumers are matched so
+// unrelated branches reading the history keep their original values.
 std::optional<ConvSite> match_conv(const std::shared_ptr<ov::Node>& node) {
     const auto concat = ov::as_type_ptr<opv0::Concat>(node);
     if (!concat || concat->get_input_size() != 2) {
@@ -83,10 +142,21 @@ std::optional<ConvSite> match_conv(const std::shared_ptr<ov::Node>& node) {
     if (const auto transpose = ov::as_type_ptr<opv1::Transpose>(state.get_node_shared_ptr())) {
         state = transpose->input_value(0);
     }
-    if (!is_past_state(state, "conv") && !is_past_state(state, "ple_conv")) {
+    const auto state_param = ov::as_type_ptr<opv0::Parameter>(state.get_node_shared_ptr());
+    if (!state_param) {
         return std::nullopt;
     }
-    const auto state_param = ov::as_type_ptr<opv0::Parameter>(state.get_node_shared_ptr());
+    const char* kind = nullptr;
+    std::optional<std::string> key;
+    for (const char* candidate : {"conv", "ple_conv"}) {
+        if ((key = state_key(state_param->get_output_tensor(0), candidate, "past"))) {
+            kind = candidate;
+            break;
+        }
+    }
+    if (!kind) {
+        return std::nullopt;
+    }
 
     // The output rank does not prove the input ranks: one rank-dynamic input is enough to infer it.
     const auto& history = concat->get_input_partial_shape(0);
@@ -96,7 +166,24 @@ std::optional<ConvSite> match_conv(const std::shared_ptr<ov::Node>& node) {
             return std::nullopt;
         }
     }
+
+    std::vector<ov::Input<ov::Node>> targets;
+    bool has_conv = false;
+    bool has_writeback = false;
+    for (const auto& target : concat->output(0).get_target_inputs()) {
+        if (is_conv_edge(target)) {
+            has_conv = true;
+            targets.push_back(target);
+        } else if (is_writeback_edge(target, kind, *key)) {
+            has_writeback = true;
+            targets.push_back(target);
+        }
+    }
+    if (!has_conv || !has_writeback) {
+        return std::nullopt;
+    }
     return ConvSite{concat,
+                    std::move(targets),
                     static_cast<size_t>(history[kSeqAxis].get_length()),
                     static_cast<size_t>(tokens[kSeqAxis].get_length()),
                     state_param};
@@ -372,14 +459,14 @@ bool ov::npuw::MaskLinearAttentionPadding::run_on_model(const std::shared_ptr<ov
         }
 
         // The history [B, C, K] is written over K columns of the Concat, nothing else of it is touched.
-        const auto consumers = site.concat->output(0).get_target_inputs();
+        // Only the matched convolution and write-back edges are redirected.
         const auto reordered = std::make_shared<ov::op::v3::ScatterUpdate>(site.concat,
                                                                            columns_it->second,
                                                                            site.concat->input_value(0),
                                                                            seq_axis);
         reordered->set_friendly_name(site.concat->get_friendly_name() + "/pad_aware");
-        for (auto consumer : consumers) {
-            consumer.replace_source_output(reordered);
+        for (auto target : site.targets) {
+            target.replace_source_output(reordered);
         }
     }
 
