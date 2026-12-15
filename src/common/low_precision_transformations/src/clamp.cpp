@@ -4,6 +4,7 @@
 
 #include "low_precision/clamp.hpp"
 #include <algorithm>
+#include <cmath>
 #include <memory>
 
 #include "itt.hpp"
@@ -94,7 +95,38 @@ bool ClampTransformation::canBeTransformed(const std::shared_ptr<Node>& op) cons
         return false;
     }
 
-    return NetworkHelper::isScalarLike(dequantization.multiplyConstant);
+    if (!NetworkHelper::isScalarLike(dequantization.multiplyConstant)) {
+        return false;
+    }
+
+    // Moving dequantization after Clamp maps the bounds onto the quantized
+    // grid (bound / scale + zero point). If the mapped bounds are not
+    // integral, an integer Clamp cannot represent them and they get
+    // truncated, silently clipping at wrong values (issue #41134).
+    // Keep the original floating-point Clamp in that case.
+    if (dequantization.data.get_element_type().is_integral()) {
+        const auto clamp = ov::as_type_ptr<ov::opset1::Clamp>(op);
+        if (clamp == nullptr) {
+            return false;
+        }
+        const double scale = dequantization.multiplyConstant->cast_vector<double>()[0];
+        if (scale == 0.0) {
+            return false;
+        }
+        double shift = 0.0;
+        if (dequantization.subtract != nullptr && dequantization.subtractConstant != nullptr &&
+            NetworkHelper::isScalarLike(dequantization.subtractConstant)) {
+            shift = dequantization.subtractConstant->cast_vector<double>()[0];
+        }
+        const auto isIntegral = [](double value) {
+            return std::abs(value - std::round(value)) <= 1e-4;
+        };
+        if (!isIntegral(clamp->get_min() / scale + shift) || !isIntegral(clamp->get_max() / scale + shift)) {
+            return false;
+        }
+    }
+
+    return true;
 }
 
 bool ClampTransformation::isPrecisionPreserved(std::shared_ptr<Node> layer) const noexcept {

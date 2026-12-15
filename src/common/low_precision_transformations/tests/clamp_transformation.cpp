@@ -107,8 +107,8 @@ const std::vector<ClampTransformationTestValues> testValues = {
     {LayerTransformation::createParamsU8I8(),
      // ActualValues
      {ov::element::u8, {{ov::element::f32}, {128.f}, {3.f}}},
-     // ExpectedValues
-     {ov::element::u8, {{}, {}, {}}, ov::element::f32, {{}, {128.f}, {3.f}}}},
+     // ExpectedValues: not transformed, mapped clamp bounds (128, 131.33) are not integral (issue #41134)
+     {ov::element::u8, {{ov::element::f32}, {128.f}, {3.f}}, ov::element::f32, {{}, {}, {}}}},
     // U8 per tensor quantization
     {LayerTransformation::createParamsU8I8(),
      // ActualValues
@@ -116,9 +116,9 @@ const std::vector<ClampTransformationTestValues> testValues = {
       {{ov::element::f32}, {{128.f}, ov::element::f32, {}, false, 1, ov::element::u8, true}, {3.f}}},
      // ExpectedValues
      {ov::element::u8,
-      {{}, {}, {}},
+      {{ov::element::f32}, {{128.f}, ov::element::f32, {}, false, 1, ov::element::u8, true}, {3.f}},
       ov::element::f32,
-      {{}, {{128.f}, ov::element::f32, {}, false, 1, ov::element::u8, true}, {3.f}}}},
+      {{}, {}, {}}}},
     // I8 per tensor quantization
     {LayerTransformation::createParamsI8I8(),
      {ov::element::i8, {{ov::element::f32}, {128.f}, {-5.f}}},
@@ -134,11 +134,11 @@ const std::vector<ClampTransformationTestValues> testValues = {
     // U8 without subtract
     {LayerTransformation::createParamsU8I8(),
      {ov::element::u8, {{ov::element::f32}, {}, {3.f}}},
-     {ov::element::u8, {{}, {}, {}}, ov::element::f32, {{}, {}, {3.f}}}},
+     {ov::element::u8, {{ov::element::f32}, {}, {3.f}}, ov::element::f32, {{}, {}, {}}}},
     // I8 without subtract
     {LayerTransformation::createParamsI8I8(),
      {ov::element::i8, {{ov::element::f32}, {}, {3.f}}},
-     {ov::element::i8, {{}, {}, {}}, ov::element::f32, {{}, {}, {3.f}}}},
+     {ov::element::i8, {{ov::element::f32}, {}, {3.f}}, ov::element::f32, {{}, {}, {}}}},
     // U8 per channel quantization with different values
     {LayerTransformation::createParamsU8I8(),
      {ov::element::u8, {{ov::element::f32}, {{128.f, 0.f, 128.f / 2}}, {{3.f, 1.f, 2.f}}}},
@@ -158,18 +158,18 @@ const std::vector<ClampTransformationTestValues> testValues = {
      {ov::element::u8, {{ov::element::f32}, {{128.f, 128.f, 128.f}}, {{3.f, 3.f, 3.f}}}},
      {
          ov::element::u8,
-         {{}, {}, {}},
+         {{ov::element::f32}, {{128.f, 128.f, 128.f}}, {{3.f, 3.f, 3.f}}},
          ov::element::f32,
-         {{}, {{128.f, 128.f, 128.f}}, {{3.f, 3.f, 3.f}}},
+         {{}, {}, {}},
      }},
     // I8 per channel quantization with the same values
     {LayerTransformation::createParamsI8I8(),
      {ov::element::i8, {{ov::element::f32}, {{128.f, 128.f, 128.f}}, {{3.f, 3.f, 3.f}}}},
      {
          ov::element::i8,
-         {{}, {}, {}},
+         {{ov::element::f32}, {{128.f, 128.f, 128.f}}, {{3.f, 3.f, 3.f}}},
          ov::element::f32,
-         {{}, {{128.f, 128.f, 128.f}}, {{3.f, 3.f, 3.f}}},
+         {{}, {}, {}},
      }},
     // U8 asymmetric quantization
     {LayerTransformation::createParamsU8I8().setSupportAsymmetricQuantization(true),
