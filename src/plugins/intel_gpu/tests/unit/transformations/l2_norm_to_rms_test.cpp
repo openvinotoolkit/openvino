@@ -21,6 +21,7 @@
 #include "intel_gpu/plugin/transformations_pipeline.hpp"
 #include "openvino/core/model.hpp"
 #include "openvino/core/type/float16.hpp"
+#include "openvino/op/abs.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/clamp.hpp"
@@ -1293,6 +1294,63 @@ TEST_F(L2NormToRMSEarlyTest, MarkedDivideFromF32FusedInFP32) {
     {
         auto in = matmul_output();
         model_ref = make_model(next_matmul(rms_kept_in_fp32(in.x, constant_gamma(), last_axis_eps)), in.params);
+    }
+}
+
+namespace {
+// x / Broadcast(min(max(ReduceL2(x), 1e-12), FLT_MAX)) of f32 x behind an Abs: with f16 inference a fused RMS would
+// get eps 0 (1e-12 rounded to f16).
+struct MarkedChannelNorm {
+    std::shared_ptr<ov::Model> model;
+    std::shared_ptr<ov::Node> input, eps, minimum, divide;
+};
+
+MarkedChannelNorm marked_channel_norm_parts() {
+    auto x = std::make_shared<v0::Parameter>(ov::element::f32, channel_shape(4));
+    auto input = std::make_shared<v0::Abs>(x);
+    auto norm = std::make_shared<v4::ReduceL2>(input, v0::Constant::create(ov::element::i64, {1}, {1}), true);
+    auto eps = v0::Constant::create(ov::element::f32, {}, {1e-12f});
+    auto minimum = std::make_shared<v1::Minimum>(std::make_shared<v1::Maximum>(norm, eps),
+                                                 v0::Constant::create(ov::element::f32, {}, {std::numeric_limits<float>::max()}));
+    auto divide = std::make_shared<v1::Divide>(input, std::make_shared<v3::Broadcast>(minimum, std::make_shared<v3::ShapeOf>(input)));
+    return {std::make_shared<ov::Model>(ov::OutputVector{divide}, ov::ParameterVector{x}), input, eps, minimum, divide};
+}
+}  // namespace
+
+// A channel-axis norm is left decomposed with f16 inference if a node of it, or the producer of one of its inputs, is
+// already marked to stay in FP32: ConvertPrecision would keep the chain in FP32 (eps 1e-12), the RMS could not keep
+// the mark. The same chain without a mark is fused (ChannelUnmarkedFused).
+TEST_F(L2NormToRMSEarlyTest, ChannelMarkedMinimumLeftDecomposed) {
+    const auto norm = marked_channel_norm_parts();
+    ov::disable_conversion(norm.minimum, ov::element::f16);
+    model = norm.model;
+}
+
+TEST_F(L2NormToRMSEarlyTest, ChannelMarkedDivideLeftDecomposed) {
+    const auto norm = marked_channel_norm_parts();
+    ov::disable_conversion(norm.divide, ov::element::f16);
+    model = norm.model;
+}
+
+TEST_F(L2NormToRMSEarlyTest, ChannelMarkedInputLeftDecomposed) {
+    const auto norm = marked_channel_norm_parts();
+    ov::disable_conversion(norm.input, ov::element::f16);
+    model = norm.model;
+}
+
+TEST_F(L2NormToRMSEarlyTest, ChannelMarkedEpsLeftDecomposed) {
+    const auto norm = marked_channel_norm_parts();
+    ov::disable_conversion(norm.eps, ov::element::f16);
+    model = norm.model;
+}
+
+// The same chain without a mark: fused (the positive control of the tests above).
+TEST_F(L2NormToRMSEarlyTest, ChannelUnmarkedFused) {
+    model = marked_channel_norm_parts().model;
+    {
+        auto x = std::make_shared<v0::Parameter>(ov::element::f32, channel_shape(4));
+        auto input = std::make_shared<v0::Abs>(x);
+        model_ref = std::make_shared<ov::Model>(ov::OutputVector{channel_rms(input, fused_gamma(std::nullopt, std::nullopt), 0.0)}, ov::ParameterVector{x});
     }
 }
 

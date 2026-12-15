@@ -605,6 +605,21 @@ L2NormToRMSChannelAxis::L2NormToRMSChannelAxis(const ov::element::Type& inferenc
                 }
             }
         }
+        // With f16 inference, ConvertPrecision would keep the chain in FP32 if a matched node or the direct producer of
+        // one of its inputs (x, eps, clip, scale, gamma) is already marked, e.g. so that eps is not rounded to f16. The
+        // RMS could not keep such a mark, so the norm is left decomposed.
+        if (inference_precision == ov::element::f16) {
+            for (const auto& node : matched) {
+                if (is_kept_in_fp32(node.get())) {
+                    return false;
+                }
+                for (const auto& input : node->input_values()) {
+                    if (is_kept_in_fp32(input.get_node())) {
+                        return false;
+                    }
+                }
+            }
+        }
         const auto channels = static_cast<size_t>(x.get_partial_shape()[1].get_length());
 
         double eps = 0.0;
