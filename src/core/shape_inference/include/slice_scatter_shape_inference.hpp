@@ -5,6 +5,7 @@
 #pragma once
 
 #include <array>
+#include <utility>
 
 #include "openvino/core/validation_util.hpp"
 #include "openvino/op/slice_scatter.hpp"
@@ -49,13 +50,13 @@ std::vector<TRShape> shape_infer(const SliceScatter* op,
                                shape_rank);
 
         if (output_shape.rank().is_static()) {
-            NODE_SHAPE_INFER_CHECK(
-                op,
-                input_shapes,
-                shape_rank.is_dynamic() || ov::cmp::le(shape[0].get_min_length(), output_shape.rank().get_length()),
-                "SliceScatter `",
-                slice::shape_names[i - 2],
-                "` input dim size can't be bigger than `data` or `updates` rank.");
+            NODE_SHAPE_INFER_CHECK(op,
+                                   input_shapes,
+                                   shape_rank.is_dynamic() ||
+                                       std::cmp_less_equal(shape[0].get_min_length(), output_shape.rank().get_length()),
+                                   "SliceScatter `",
+                                   slice::shape_names[i - 2],
+                                   "` input dim size can't be bigger than `data` or `updates` rank.");
         }
     }
 

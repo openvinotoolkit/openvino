@@ -22,6 +22,7 @@
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/convert_like.hpp"
 #include "openvino/op/cos.hpp"
 #include "openvino/op/divide.hpp"
 #include "openvino/op/einsum.hpp"
@@ -717,6 +718,221 @@ static std::shared_ptr<Node> wrap_fake_convert(const std::shared_ptr<Node>& inpu
     auto scale = makeConst(element::f32, {}, {1.0f});
     auto shift = makeConst(element::f32, {}, {0.0f});
     return makeOP<v13::FakeConvert>({input, scale, shift}, {{"destination_type", "f8e4m3"}});
+}
+
+// An i8 KV cache built the same way as the f32 one above, so the i8 layer matches the
+// StateManagementPattern like the f32 one.
+static CacheInfo gen_i8_cache(const std::shared_ptr<Node>& input_ids,
+                              const std::shared_ptr<Node>& beam_idx,
+                              const std::string& name,
+                              int num_heads,
+                              int head_size) {
+    auto shape_of = makeOP<v3::ShapeOf>({input_ids}, {{"output_type", "i64"}});
+    auto gather = makeOP<v8::Gather>({shape_of, {0}, 0}, {{"batch_dims", 0}});
+    auto concat =
+        makeOP<v0::Concat>({gather, {static_cast<long long>(num_heads)}, {0ll}, {static_cast<long long>(head_size)}},
+                           {{"axis", 0}});
+    auto init_f32 = makeOP<v1::Broadcast>({0.000000f, concat}, {{"mode", "numpy"}});
+    auto init_i8 = makeOP<v0::Convert>({init_f32}, {{"destination_type", "i8"}});
+    auto var = std::make_shared<ov::op::util::Variable>(
+        ov::op::util::VariableInfo{PartialShape{DYN, num_heads, DYN, head_size}, element::i8, name});
+    std::shared_ptr<Node> cache = std::make_shared<v6::ReadValue>(init_i8, var);
+    auto past = makeOP<v8::Gather>({cache, beam_idx, 0}, {{"batch_dims", 0}});
+    return CacheInfo{past, var};
+}
+
+static KVNodes gen_i8_KV(const CacheInfo& cache, const Output<Node>& proj, int num_heads, int head_size) {
+    auto reshape = makeOP<v1::Reshape>({proj, {0, 0, num_heads, head_size}}, {special_zero_true});
+    auto transpose = makeOP<v1::Transpose>({reshape, {0, 2, 1, 3}});
+    auto to_i8 = makeOP<v0::Convert>({transpose}, {{"destination_type", "i8"}});
+    std::shared_ptr<Node> concat = makeOP<v0::Concat>({cache.past_gathered, to_i8}, {{"axis", -2}});
+    auto assign = std::make_shared<v6::Assign>(concat, cache.variable);
+    return KVNodes{concat, assign};
+}
+
+// Two attention layers, the second with an i8 K/V cache, and the K and V projections of that second layer.
+struct I8KVTwoLayerModel {
+    std::shared_ptr<ov::Model> model;
+    std::shared_ptr<Node> k_proj1;
+    std::shared_ptr<Node> v_proj1;
+};
+
+static I8KVTwoLayerModel gen_i8_kv_two_layer_model() {
+    auto beam_idx = ov::test::utils::make_param(element::i32, PartialShape{DYN}, "beam_idx");
+    auto position_ids = ov::test::utils::make_param(element::i64, PartialShape{DYN, DYN}, "position_ids");
+    auto attention_mask = ov::test::utils::make_param(element::i64, PartialShape{DYN, DYN}, "attention_mask");
+    auto input_ids = ov::test::utils::make_param(element::i64, PartialShape{DYN, DYN}, "input_ids");
+    ParameterVector params{position_ids, input_ids, attention_mask, beam_idx};
+
+    auto embeddings = Opt125mSDPA::gen_embeddings(input_ids, position_ids);
+    auto cur_len = Opt125mSDPA::gen_cur_len(input_ids);
+    auto scale = makeConst(element::f32, {}, {1.0f});
+
+    auto k_cache0 = Opt125mSDPA::gen_cache(input_ids, beam_idx, "K_cache.0");
+    auto v_cache0 = Opt125mSDPA::gen_cache(input_ids, beam_idx, "V_cache.0");
+    auto past_len0 = Opt125mSDPA::gen_past_len(k_cache0.past_gathered);
+    auto total_len0 = Opt125mSDPA::gen_total_len(past_len0, cur_len);
+    auto Q0 = Opt125mSDPA::gen_Q(Opt125mSDPA::gen_proj(embeddings));
+    auto [k_concat0, k_assign0] = Opt125mSDPA::gen_KV(k_cache0, Opt125mSDPA::gen_proj(embeddings));
+    auto [v_concat0, v_assign0] = Opt125mSDPA::gen_KV(v_cache0, Opt125mSDPA::gen_proj(embeddings));
+    auto mask0 = Opt125mSDPA::gen_attention_mask(attention_mask, past_len0, total_len0);
+    auto sdpa0 = makeOP<v13::ScaledDotProductAttention>({Q0, k_concat0, v_concat0, mask0, scale}, {{"causal", false}});
+
+    auto k_cache1 = gen_i8_cache(input_ids, beam_idx, "K_cache.1", 12, 64);
+    auto v_cache1 = gen_i8_cache(input_ids, beam_idx, "V_cache.1", 12, 64);
+    auto past_len1 = Opt125mSDPA::gen_past_len(k_cache1.past_gathered);
+    auto total_len1 = Opt125mSDPA::gen_total_len(past_len1, cur_len);
+    auto layer1_in = makeOP<v1::Transpose>({sdpa0, {0, 2, 1, 3}});
+    layer1_in = makeOP<v1::Reshape>({layer1_in, {0, 0, 768}}, {special_zero_true});
+    auto Q1 = Opt125mSDPA::gen_Q(Opt125mSDPA::gen_proj(layer1_in));
+    auto k_proj1 = Opt125mSDPA::gen_proj(layer1_in);
+    auto v_proj1 = Opt125mSDPA::gen_proj(layer1_in);
+    auto [k_concat1, k_assign1] = gen_i8_KV(k_cache1, k_proj1, 12, 64);
+    auto [v_concat1, v_assign1] = gen_i8_KV(v_cache1, v_proj1, 12, 64);
+    auto mask1 = Opt125mSDPA::gen_attention_mask(attention_mask, past_len1, total_len1);
+    auto sdpa1 = makeOP<v13::ScaledDotProductAttention>({Q1, k_concat1, v_concat1, mask1, scale}, {{"causal", false}});
+
+    auto model = std::make_shared<ov::Model>(OutputVector{makeOP<v0::Result>({sdpa1})},
+                                             SinkVector{k_assign0, v_assign0, k_assign1, v_assign1},
+                                             params);
+    return I8KVTwoLayerModel{model, k_proj1, v_proj1};
+}
+
+// Whether `target` is reached from `output` by following first inputs.
+static bool comes_from(Output<Node> output, const std::shared_ptr<Node>& target) {
+    while (output.get_node_shared_ptr() != target) {
+        if (output.get_node()->get_input_size() == 0)
+            return false;
+        output = output.get_node()->input_value(0);
+    }
+    return true;
+}
+
+// K or V path of the i8 layer after the conversion: Opt125mPA's path with gen_i8_KV's Convert to i8, then a
+// ConvertLike to the PagedAttentionExtension's query.
+static std::shared_ptr<Node> gen_i8_pa_KV(const std::shared_ptr<Node>& proj,
+                                          const std::shared_ptr<Node>& pa_query,
+                                          std::shared_ptr<Node>* head_size = nullptr) {
+    auto reshape = makeOP<v1::Reshape>({proj, {0, 0, 12, 64}}, {special_zero_true});
+    auto transpose_orig = makeOP<v1::Transpose>({reshape, {0, 2, 1, 3}});
+    auto to_i8 = makeOP<v0::Convert>({transpose_orig}, {{"destination_type", "i8"}});
+    auto transpose_pa = makeOP<v1::Transpose>({to_i8, {0, 2, 1, 3}});
+    if (head_size) {
+        auto shape_of = makeOP<v3::ShapeOf>({transpose_pa}, {{"output_type", "i64"}});
+        auto gather_dim = makeOP<v8::Gather>({shape_of, -1ll, 0ll}, {{"batch_dims", 0}});
+        *head_size = makeOP<v0::Unsqueeze>({gather_dim, 0});
+    }
+    auto flat = makeOP<v1::Reshape>({transpose_pa, {0, -1}}, {special_zero_true});
+    return makeOP<v1::ConvertLike>({flat, pa_query});
+}
+
+// SDPA defines an integer key or value as converted to the query's type, so the second
+// PagedAttentionExtension takes its key and value through a ConvertLike from i8 to its own query.
+// The graph comparison of SDPAToPA_Opt125m_IntegerKeyValue sees neither which node is the ConvertLike's
+// second input nor a swap of the key and value, whose paths have the same structure.
+TEST(SDPAToPAQuantizedKVTest, IntegerKeyValueConvertedLikeQuery) {
+    const auto built = gen_i8_kv_two_layer_model();
+    ov::pass::Manager manager;
+    manager.register_pass<ov::pass::SDPAToPagedAttention>();
+    manager.run_passes(built.model);
+
+    std::vector<std::string> kv_feeds;
+    for (const auto& op : built.model->get_ordered_ops()) {
+        if (!ov::as_type_ptr<ov::op::PagedAttentionExtension>(op))
+            continue;
+        for (size_t i : {1, 2}) {
+            const auto producer = op->get_input_node_shared_ptr(i);
+            std::string feed =
+                ov::as_type_ptr<v1::ConvertLike>(producer) && producer->input_value(1) == op->input_value(0)
+                    ? "ConvertLike like query"
+                    : producer->get_type_name();
+            feed += comes_from(op->input_value(i), built.k_proj1) ? " from K projection" : "";
+            feed += comes_from(op->input_value(i), built.v_proj1) ? " from V projection" : "";
+            kv_feeds.push_back(feed);
+        }
+    }
+    const std::vector<std::string> expected{"Reshape",
+                                            "Reshape",
+                                            "ConvertLike like query from K projection",
+                                            "ConvertLike like query from V projection"};
+    EXPECT_EQ(kv_feeds, expected);
+}
+
+TEST_F(TransformationTestsF, SDPAToPA_Opt125m_IntegerKeyValue) {
+    model = gen_i8_kv_two_layer_model().model;
+    manager.register_pass<ov::pass::SDPAToPagedAttention>();
+    {
+        auto max_context_len = ov::test::utils::make_param(element::i32, PartialShape{});
+        auto block_indices_begins = ov::test::utils::make_param(element::i32, PartialShape{DYN});
+        auto block_indices = ov::test::utils::make_param(element::i32, PartialShape{DYN});
+        auto subsequence_begins = ov::test::utils::make_param(element::i32, PartialShape{DYN});
+        auto past_lens = ov::test::utils::make_param(element::i32, PartialShape{DYN});
+        auto input_ids = ov::test::utils::make_param(element::i64, PartialShape{DYN});
+        auto position_ids = ov::test::utils::make_param(element::i64, PartialShape{DYN});
+        auto score_aggregation_window = ov::test::utils::make_param(element::i32, PartialShape{DYN});
+        ParameterVector caches;
+
+        auto layer = [&](const std::shared_ptr<Node>& input, bool i8_kv) -> std::shared_ptr<Node> {
+            auto value_cache = ov::test::utils::make_param(element::dynamic, PartialShape{DYN, DYN, DYN, DYN});
+            auto key_cache = ov::test::utils::make_param(element::dynamic, PartialShape{DYN, DYN, DYN, DYN});
+            caches.insert(caches.end(), {value_cache, key_cache});
+            auto Q = Opt125mPA::gen_Q(Opt125mPA::gen_proj(input));
+            std::shared_ptr<Node> head_size;
+            auto K = i8_kv ? gen_i8_pa_KV(Opt125mPA::gen_proj(input), Q) : Opt125mPA::gen_K(Opt125mPA::gen_proj(input));
+            auto V = i8_kv ? gen_i8_pa_KV(Opt125mPA::gen_proj(input), Q, &head_size)
+                           : Opt125mPA::gen_V(Opt125mPA::gen_proj(input), head_size);
+            auto pa = std::make_shared<op::PagedAttentionExtension>(
+                OutputVector{Q,
+                             K,
+                             V,
+                             key_cache,
+                             value_cache,
+                             past_lens,
+                             subsequence_begins,
+                             block_indices,
+                             block_indices_begins,
+                             makeConst(element::f32, {}, {1.0f}),
+                             makeConst(element::i32, Shape{}, {0}),
+                             makeConst(element::f32, Shape{0}, std::vector<float>{}),
+                             max_context_len,
+                             makeConst(element::i32, Shape{0}, {0}),
+                             makeConst(element::i32, Shape{0}, {0}),
+                             makeConst(element::i32, Shape{0}, {0}),
+                             makeConst(element::f32, Shape{0}, {0}),
+                             makeConst(element::f32, Shape{0}, {0}),
+                             makeConst(element::i32, Shape{}, MOCK_VALUE),
+                             makeConst(element::i32, Shape{}, MOCK_VALUE),
+                             v0::Constant::create(element::f32, Shape{0, 0, 0, 0}, {}),
+                             makeConst(element::i32, Shape{}, MOCK_VALUE),
+                             makeConst(element::i32, Shape{0}, {0}),
+                             makeConst(element::i32, Shape{0}, {0}),
+                             makeConst(element::i32, Shape{0}, {0}),
+                             v0::Constant::create(element::i32, Shape{0}, {}),
+                             v0::Constant::create(element::u8, Shape{0}, {}),
+                             v0::Constant::create(element::i32, Shape{0}, {})});
+            return Opt125mPA::align_pa_layout(pa, head_size);
+        };
+
+        auto input_ids_unsqueezed = makeOP<v0::Unsqueeze>({input_ids, 1});
+        auto position_ids_unsqueezed = makeOP<v0::Unsqueeze>({position_ids, -1});
+        auto layer0 = layer(Opt125mPA::gen_embeddings(input_ids_unsqueezed, position_ids_unsqueezed), false);
+        auto layer1_in = makeOP<v1::Transpose>({layer0, {0, 2, 1, 3}});
+        layer1_in = makeOP<v1::Reshape>({layer1_in, {0, 0, 768}}, {special_zero_true});
+        auto layer1 = layer(layer1_in, true);
+
+        ParameterVector params{score_aggregation_window,
+                               max_context_len,
+                               block_indices_begins,
+                               block_indices,
+                               subsequence_begins,
+                               past_lens};
+        params.insert(params.end(), caches.begin(), caches.end());
+        params.insert(params.end(), {input_ids, position_ids});
+        model_ref = std::make_shared<ov::Model>(OutputVector{makeOP<v0::Result>({layer1})}, params);
+    }
+    // The reference builds its shape and order constants as i32 where the pass makes i64.
+    comparator.disable(FunctionsComparator::PRECISIONS);
+    disable_rt_info_check();
 }
 
 TEST_F(TransformationTestsF, SDPAToPA_Opt125m_General) {

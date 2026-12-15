@@ -60,6 +60,11 @@
 #    include "nodes/executors/aarch64/int8_convolution_executor.hpp"
 #endif
 
+#if defined(OV_CPU_WITH_ACL)
+#    include "fake_quantize.h"
+#    include "nodes/executors/common/common_utils.hpp"
+#endif
+
 using namespace dnnl;
 
 namespace ov::intel_cpu::node {
@@ -602,10 +607,16 @@ bool Convolution::canFuse(const NodePtr& node) const {
                 return false;
             }
         } else {
-            const bool feedsU8FakeQuantize =
-                node->getChildEdges().size() == 1 &&
-                node->getChildEdgeAt(0)->getChild()->getType() == Type::FakeQuantize &&
-                node->getChildEdgeAt(0)->getChild()->getOriginalOutputPrecisionAtPort(0) == ov::element::u8;
+            const auto child = node->getChildEdges().size() == 1 ? node->getChildEdgeAt(0)->getChild() : nullptr;
+            bool feedsU8FakeQuantize = child != nullptr && child->getType() == Type::FakeQuantize &&
+                                       child->getOriginalOutputPrecisionAtPort(0) == ov::element::u8;
+#    if defined(OV_CPU_WITH_ACL)
+            if (feedsU8FakeQuantize) {
+                const auto* fq = dynamic_cast<const FakeQuantize*>(child.get());
+                feedsU8FakeQuantize =
+                    fq != nullptr && canFoldFakeQuantizeOutputShift(fq->getOutputScale(), fq->getOutputShift());
+            }
+#    endif
             if (!feedsU8FakeQuantize) {
                 return false;
             }
@@ -613,6 +624,16 @@ bool Convolution::canFuse(const NodePtr& node) const {
     }
 #endif
 #if defined(OV_CPU_WITH_ACL)
+    // ACL int8 convolution (u8/i8 activations) applies a fused FakeQuantize only through the destination scale and
+    // zero point, so only a FakeQuantize whose output scale/shift folds into them can be fused
+    // (see ACLConvolutionExecutor). Floating-point convolutions keep the generic FakeQuantize post-op.
+    if (const auto* fq = dynamic_cast<const FakeQuantize*>(node.get())) {
+        if (any_of(getOriginalInputPrecisionAtPort(0), ov::element::u8, ov::element::i8) &&
+            !canFoldFakeQuantizeOutputShift(fq->getOutputScale(), fq->getOutputShift())) {
+            return false;
+        }
+    }
+
     // A Multiply by a constant is not fused: Eltwise::fuseInto() fills its scales only where
     // canBePerformedAsScaleShift() holds (x86 only), and a post-op with empty scales fails to compose.
     auto isSwish = [](const NodePtr& n) -> bool {
