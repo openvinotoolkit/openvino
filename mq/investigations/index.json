@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 644,
+  "total": 645,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -6973,6 +6973,17 @@
       "category": "Code Issue",
       "signature_hash": "dd17ac9a421ab56a",
       "pr_number": "40495"
+    },
+    {
+      "investigation_id": "2026-12-15-23-07-00-000-49664958885",
+      "run_id": "49664958885",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49664958885",
+      "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+      "timestamp": "2026-12-15T23:07:00Z",
+      "title": "Build fails: undeclared OV_CAPTURE_CPY_AND_THIS lambda capture (macro not defined on master)",
+      "category": "Code Issue",
+      "signature_hash": "dd17ac9a421ab56a",
+      "pr_number": "38941"
     }
   ]
 }
