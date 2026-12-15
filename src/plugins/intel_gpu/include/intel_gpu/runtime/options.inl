@@ -73,6 +73,7 @@ OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, enable_sdpa_micro, true, "Enabl
 OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, use_cm, true, "Enable/Disable CM for usage for particular model/platform")
 OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, max_kernels_per_batch, 8, "Controls how many kernels we combine into batch for more efficient ocl compilation")
 OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, impls_cache_capacity, 300, "Controls capacity of LRU implementations cache that is created for each program object for dynamic models")
+OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, runtime_impl_creation_threads, 2, "Number of threads that create the static oneDNN convolution/deconvolution impls of a dynamic model ahead for a new input shape; values below 2 disable it")
 OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, output_reclaim_min_size, 32 * 1024 * 1024, "Output buffers of dynamic primitives up to this many bytes are kept when the shape shrinks instead of being reallocated")
 OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, asym_dynamic_quantization, false, "Enforce asymmetric mode for dynamically quantized activations")
 OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, could_use_flashattn_v2, true, "Enable/Disable SDPA primitive executing with FlashAttenV2 online softmax tricks.")
@@ -144,3 +145,5 @@ OV_CONFIG_DEBUG_OPTION(ov::intel_gpu, gr_kernel_selection, std::string("auto"), 
 OV_CONFIG_DEBUG_OPTION(ov::intel_gpu, record_replay_dynamic, false, "Enable level-zero command list through record and replay for all (static and dynamic) models. Feature is work in progress and may produce incorrect results.")
 OV_CONFIG_DEBUG_OPTION(ov::intel_gpu, force_fp32_layer_types, std::vector<std::string>{}, "Space separated list of layer types to force FP32 precision; PASSTHROUGH_OPS selects data movement types (no automatic propagation)")
 OV_CONFIG_DEBUG_OPTION(ov::intel_gpu, force_fp32_layer_names, std::vector<std::string>{}, "Space separated list of layer name substrings to force FP32 precision (AND with layer_types if both set)")
+OV_CONFIG_DEBUG_OPTION(ov::intel_gpu, qsa_ocl_disable_xmx, false, "QSA OCL: route every stage to the scalar kernels, as on a device without XMX")
+OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, qsa_score_budget_bytes, 0, "QSA OCL: override the BLOCK_SCORES scratch budget (bytes) shared by the decode and prefill scorers, to force the multi-chunk path with small shapes; 0 keeps the default")

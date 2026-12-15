@@ -33,7 +33,7 @@ public:
      */
     CompiledModel(const std::shared_ptr<const ov::Model>& model,
                   const std::shared_ptr<const ov::IPlugin>& plugin,
-                  const std::shared_ptr<IDevice>& device,
+                  const std::shared_ptr<IEngineDevice>& device,
                   const std::shared_ptr<IGraph>& graph,
                   HSMSectionsRegistry hsmSectionsRegistry,
                   const Config& config,
@@ -70,7 +70,7 @@ private:
 
     Logger _logger;
 
-    const std::shared_ptr<IDevice> _device;
+    const std::shared_ptr<IEngineDevice> _device;
     std::shared_ptr<IGraph> _graph;
     /**
      * @brief Contains the information required to export the compiled model and provides the API to do so

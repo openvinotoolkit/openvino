@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-// CPU-only reference; see gen_mtp_accuracy.py for the pinned llama.cpp revision.
+// CPU-only reference; see gen_mtp_accuracy.py for the pinned llama.cpp revisions.
 #include <cmath>
 #include <fstream>
 #include <stdexcept>
@@ -26,7 +26,7 @@ int main(int argc, char** argv) {
     auto* model = llama_model_load_from_file(argv[1], mp);
     if (!model)
         return 3;
-    const auto width = llama_model_n_embd(model);
+    const auto width = llama_model_n_embd_out(model);
     const auto vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
     std::ofstream out(argv[2], std::ios::binary);
     // MTP draft rows, then target rows with logits for the last token and unmasked hidden states.
