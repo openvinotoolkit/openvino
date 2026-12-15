@@ -215,9 +215,7 @@ print(pipe.generate("Explain photosynthesis in two sentences.", config))
 The 4B and 9B `-MTP-Q8_0` files embed a NextN draft block. The GGUF frontend
 converts the target and its draft from the same file (see
 [MTP](../../../frontends/gguf/docs/runtime.md#multi-token-prediction-mtp) in the GGUF
-frontend docs), and GenAI runs the draft with
-[openvino.genai#4842](https://github.com/openvinotoolkit/openvino.genai/pull/4842)
-(not merged yet):
+frontend docs), and GenAI runs the draft:
 
 ```python
 pipe = og.LLMPipeline("bonsai2-gguf/Ternary-Bonsai-2-9B-PQ2_0-MTP-Q8_0.gguf", "GPU",
