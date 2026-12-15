@@ -119,7 +119,7 @@ TEST(sycl_remote_context, rejects_unsupported_shared_mem_types) {
     for (const auto mem_type : unsupported_types) {
         SCOPED_TRACE(ov::Any(mem_type).as<std::string>());
         OV_EXPECT_THROW(context->create_tensor(ov::element::f32, ov::Shape{2, 3}, {ov::intel_gpu::shared_mem_type(mem_type)}),
-                        ov::NotImplemented,
+                        ov::Exception,
                         testing::HasSubstr("is not supported on the SYCL runtime"));
     }
 }

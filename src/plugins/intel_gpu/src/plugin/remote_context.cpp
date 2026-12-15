@@ -204,10 +204,10 @@ ov::SoPtr<ov::IRemoteTensor> RemoteContextImpl::create_tensor(const ov::element:
         // handle is used or any file is mapped. OCL_BUFFER in particular must not reach the SYCL engine, which takes a
         // shared buffer handle as a sycl::buffer*.
         if (!is_usm && mem_type != ov::intel_gpu::SharedMemType::SYCL_BUFFER) {
-            OPENVINO_THROW_NOT_IMPLEMENTED("[GPU] Shared memory type ",
-                                           mem_type,
-                                           " is not supported on the SYCL runtime. Supported types are USM_USER_BUFFER, "
-                                           "USM_HOST_BUFFER, USM_DEVICE_BUFFER and SYCL_BUFFER");
+            OPENVINO_THROW("[GPU] Shared memory type ",
+                           mem_type,
+                           " is not supported on the SYCL runtime. Supported types are USM_USER_BUFFER, "
+                           "USM_HOST_BUFFER, USM_DEVICE_BUFFER and SYCL_BUFFER");
         }
 #endif
 
