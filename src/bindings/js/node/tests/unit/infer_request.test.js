@@ -117,12 +117,6 @@ describe("ov.InferRequest tests", () => {
       );
     });
 
-    it("rejects a second inferAsync on a busy request", async () => {
-      const first = inferRequest.inferAsync({ data: tensor });
-      await assert.rejects(inferRequest.inferAsync({ data: tensor }), /Infer Request is busy/i);
-      await first;
-    });
-
     it("Test inferAsync rejects on incompatible tensor shape", async () => {
       const incompatibleTensor = new ov.Tensor(ov.element.f32, [1, 3, 32, 31]);
 
@@ -147,7 +141,22 @@ describe("ov.InferRequest tests", () => {
         },
       };
       await assert.rejects(inferRequest.inferAsync(inputs), (error) => error === cause);
+      await inferRequest.inferAsync([tensor]);
     });
+  });
+
+  it("preserves earlier outputs when a request is reused after await", async () => {
+    const core = new ov.Core();
+    const model = core.readModelSync(testModels.addModel.xml);
+    const request = core.compileModelSync(model, "CPU").createInferRequest();
+    const input = new ov.Tensor(ov.element.f32, [2, 1], Float32Array.of(1, 2));
+
+    const [first] = Object.values(await request.inferAsync([input, input]));
+    input.data = Float32Array.of(3, 4);
+    const [second] = Object.values(await request.inferAsync([input, input]));
+
+    assert.deepStrictEqual(first.data, Float32Array.of(2, 4));
+    assert.deepStrictEqual(second.data, Float32Array.of(6, 8));
   });
 
   it("inferAsync() assigns object inputs by name", async () => {
