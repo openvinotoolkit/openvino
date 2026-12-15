@@ -54,15 +54,6 @@ bool AclPoolingExecutor::isSupported(const TensorInfo& srcTensorInfo,
                                      PoolingLayerInfo* pool_info,
                                      Pooling3dLayerInfo* pool3d_info,
                                      bool ignoreOutShapeErrors) {
-    // ACL pooling has no dilation parameter, so it would pool as if there were none. The output-shape check
-    // below misses this when the dilated and undilated output sizes are equal, so reject dilation explicitly.
-    const bool hasDilation = std::any_of(poolingAttrs.dilation.begin(), poolingAttrs.dilation.end(), [](ptrdiff_t d) {
-        return d != 1;
-    });
-    if (hasDilation) {
-        DEBUG_LOG("ACL pooling does not support dilation");
-        return false;
-    }
     unsigned int pad_left =
         (poolingAttrs.data_pad_begin.size() >= 2U) ? poolingAttrs.data_pad_begin[1] : poolingAttrs.data_pad_begin[0];
     unsigned int pad_right =
@@ -90,6 +81,14 @@ bool AclPoolingExecutor::isSupported(const TensorInfo& srcTensorInfo,
     const auto pool_type = poolTypeOpt.value();
     const bool exclude_padding =
         (pool_type == PoolingType::MAX) ? (poolingAttrs.pad_type != op::PadType::EXPLICIT) : poolingAttrs.exclude_pad;
+
+    // ACL pooling has no dilation parameter, so a dilated pooling would silently be computed without dilation.
+    if (std::any_of(poolingAttrs.dilation.begin(), poolingAttrs.dilation.end(), [](const ptrdiff_t d) {
+            return d != 1;
+        })) {
+        DEBUG_LOG("ACL pooling does not support dilation. ACL executor will not be created.");
+        return false;
+    }
 
     // The combination of parameters: NCHW + CEIL gives an accuracy problem in AvgPool.
     // One workaround is to disable the ACL executor for these parameters.
