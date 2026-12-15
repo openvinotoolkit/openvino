@@ -444,12 +444,10 @@ TEST(sycl_kernel_builder_reqd_work_group_size_nvidia, refuses_other_local_size) 
         SCOPED_TRACE(from_cached_binary ? "cached binary" : "source");
         kernel::ptr kern;
         ASSERT_NO_THROW(kern = build_single_kernel(*ctx.sycl_test_engine, reqd_size_source({16, 1, 1}), from_cached_binary));
-        try {
-            run_reqd_size_kernel(*ctx.sycl_test_engine, *ctx.sycl_test_stream, *kern, {1024, 1, 1}, {32, 1, 1});
-            ADD_FAILURE() << "A launch with a local size other than the required one succeeded";
-        } catch (const std::exception& e) {
-            EXPECT_NE(std::string(e.what()).find("reqd_work_group_size"), std::string::npos) << e.what();
-        }
+        OV_EXPECT_THROW(
+            run_reqd_size_kernel(*ctx.sycl_test_engine, *ctx.sycl_test_stream, *kern, {1024, 1, 1}, {32, 1, 1}),
+            ov::Exception,
+            ::testing::HasSubstr("reqd_work_group_size"));
     }
 }
 
@@ -579,14 +577,10 @@ TEST(sycl_kernel_builder_local_memory_nvidia, refuses_local_sizes_that_wrap) {
     args.outputs = {out};
     args.local_memory_args = &args_desc.local_memory_args;
 
-    try {
-        stream.set_arguments(*kern, args_desc, args);
-        stream.enqueue_kernel(*kern, args_desc, args, {}, true)->wait();
-        ADD_FAILURE() << "A launch whose __local argument sizes wrap the shared memory offsets succeeded";
-    } catch (const std::exception& e) {
-        EXPECT_NE(std::string(e.what()).find("__local arguments need more than 2^64 bytes"), std::string::npos)
-            << e.what();
-    }
+    ASSERT_NO_THROW(stream.set_arguments(*kern, args_desc, args));
+    OV_EXPECT_THROW(stream.enqueue_kernel(*kern, args_desc, args, {}, true)->wait(),
+                    ov::Exception,
+                    ::testing::HasSubstr("__local arguments need more than 2^64 bytes"));
 }
 
 #endif  // OV_GPU_WITH_SYCL_RT
