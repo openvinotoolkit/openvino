@@ -31,6 +31,7 @@
 #include "lrn_inst.h"
 #include "mvn_inst.h"
 #include "normalize_inst.h"
+#include "paged_causal_conv1d_inst.h"
 #include "pass_manager.h"
 #include "permute_inst.h"
 #include "pooling_inst.h"
@@ -1109,6 +1110,10 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
             should_fuse |= input.is_type<strided_slice>();
 
             should_fuse |= input.is_type<lora>() && lora_supports_fusings(input.as<lora>());
+
+            should_fuse |= input.is_type<paged_causal_conv1d>() && activation_node.get_dependencies().size() == 1 && !input.can_be_optimized() &&
+                           !input.is_output() && !activation_node.has_fused_primitives() &&
+                           cldnn::one_of(activation_node.get_output_layout().data_type, {data_types::f16, data_types::f32});
 
             bool legacy_fusion = activation_node.get_dependencies().size() == 1 &&
                                  !input.can_be_optimized() &&
