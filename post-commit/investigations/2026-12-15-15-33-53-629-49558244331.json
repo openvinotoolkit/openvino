@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-15-15-33-53-629-49558244331",
+  "timestamp": "2026-12-15T15:33:53Z",
+  "run_id": "49558244331",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49558244331",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "commit_sha": "13db25afc80762fb2393d10f52d5ab42689cd8be",
+  "pr_number": "40910",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40910",
+  "author": "e-ddykim",
+  "category": "Code Issue",
+  "title": "permute_fused_eltwise_rank_mismatch new_shape_infer test fails: Add not fused into Transpose under GPU new shape-infer (iGPU unit tests)",
+  "signature": "permute_fused_eltwise_rank_mismatch.new_shape_infer_5d_peer_and_5d_host: Add_target was not fused into Transpose_target under new shape-infer (ASSERT_TRUE target.found)|Code Issue",
+  "signature_hash": "87c580b66c34ffac",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "iGPU Tests (unit) / GPU",
+      "conclusion": "failure",
+      "symptom": "GoogleTest permute_fused_eltwise_rank_mismatch.new_shape_infer_5d_peer_and_5d_host fails at permute_fusion_test.cpp:1190 (1 failed of 33022 enabled tests); runner exits 255"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Aggregate status job exits 1 because the iGPU unit job failed; downstream effect, not a root cause"
+    }
+  ],
+  "key_errors": [
+    "src/plugins/intel_gpu/tests/unit/fusions/permute_fusion_test.cpp:1190: Failure\nValue of: target.found\n  Actual: false\nExpected: true\nAdd_target was not fused into Transpose_target under new shape-infer.",
+    "[  FAILED  ] permute_fused_eltwise_rank_mismatch.new_shape_infer_5d_peer_and_5d_host (1820 ms)",
+    "INFO:test_parallel_runner:passed test counter is: 30602\nINFO:test_parallel_runner:failed test counter is: 1\nERROR:test_parallel_runner:Run is not successful\n##[error]Process completed with exit code 255."
+  ],
+  "root_cause": "Assertion failure in a GPU fusion test, not a crash or harness failure. At permute_fusion_test.cpp:1190 the test expects Add_target to be fused into Transpose_target while the new shape-infer path is enabled (the test sets OV_GPU_ALLOW_NEW_SHAPE_INFER via scoped_env_var; the log shows GPU_ALLOW_NEW_SHAPE_INFER = 1), but the runtime graph has no fused Add under that Transpose, so target.found is false. The check is structural and runs before the numeric GPU-vs-CPU comparison. The triggering commit 13db25af (PR 40910, eltwise post-op fusion into select) does not explain it: its new fusion branch in prepare_primitive_fusing.cpp is gated on the parent being a select, its layout_optimizer.cpp change is gated on prev.is_type<select>(), and the test graph (Transpose_target and Transpose_peer feeding Add_target, then Reshape) contains no Select node. The same signature already failed on 1a18c100 (run 49494356065) and 8bfb8209 (run 49512461530), both before this commit, so this is a recurring failure on master rather than a regression introduced here. The introducing commit is not identified; intel_gpu permute and gemm kernel changes merged 2026-12-14 to 2026-12-15 (for example c032e6a431 permute_f_y_axes, 7f99c72251 gemm z/w fusion indexing) are unverified bisect candidates.",
+  "reproduction_steps": "Build the GPU unit tests (ov_gpu_unit_tests) on a host where both the GPU and CPU plugins are discoverable, then run: ./ov_gpu_unit_tests --gtest_filter='permute_fused_eltwise_rank_mismatch.new_shape_infer_5d_peer_and_5d_host'. The test sets OV_GPU_ALLOW_NEW_SHAPE_INFER itself and skips if GPU or CPU is missing. Repeat the run, and run it on 13db25af and on 1a18c100 to separate a deterministic regression from a flaky result.",
+  "recommended_actions": [
+    "Reproduce on 13db25afc80762fb2393d10f52d5ab42689cd8be and on its direct parent. If the parent passes and 13db25af fails deterministically, re-open this analysis and treat 13db25af as the suspect.",
+    "Bisect intel_gpu commits from 1a18c100e435b81f4ca6a521c018825978fe82b1 forward to find the commit that first produced the missed fusion, and route the result to intel_gpu fusion owners.",
+    "Do not revert 13db25af on this evidence alone: its new code paths only apply when a select node is involved, and the failing graph has none.",
+    "If the gap is confirmed pre-existing and cannot be fixed quickly, quarantine the test with a tracked skip that references signature 87c580b66c34ffac instead of changing fusion logic blindly."
+  ],
+  "prevention_strategies": "Keep the iGPU unit job failure list tied to this signature so recurrences are counted together. Add a quarantine entry with a tracking reference when a structural fusion check fails on master, and gate new shape-infer structural assertions behind the CI environment that matches the job.",
+  "historical_context": "Signature 87c580b66c34ffac first recorded in run 49494356065 on 1a18c100 (2026-12-15T09:32:01Z, PR 39852) and second in run 49512461530 on 8bfb8209 (2026-12-15T11:30:11Z, PR 40484). This run (49558244331) is the third occurrence, on 13db25af (PR 40910). The assertion at permute_fusion_test.cpp:1190 is identical in all three. Earlier investigations left the introducing commit unidentified and recommended bisecting and routing to intel_gpu fusion owners; both remain open."
+}
