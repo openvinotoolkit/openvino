@@ -25,10 +25,6 @@ set(CPU_FUNC_TESTS_ARM64_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/instances/common/eltwise_chain.cpp
 )
 
-set(CPU_FUNC_TESTS_ACL_SRCS
-    ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/arm/acl_fully_connected_memory.cpp
-)
-
 set(CPU_FUNC_TESTS_RISCV64_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/instances/riscv64/eltwise.cpp
     ${CMAKE_CURRENT_LIST_DIR}/utils/riscv64/filter_cpu_info.cpp
@@ -777,6 +773,7 @@ set(TMP_LIST_OF_ARM_TEST_INSTANCES
 )
 
 set(TMP_LIST_OF_ARM_SUBGRAPH_TESTS
+    ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/arm/acl_fully_connected_memory.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/arm/concat_sdp.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/arm/concat_sdp_gqa.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/arm/conv_fq.cpp
@@ -923,12 +920,6 @@ if(AARCH64)
     list(APPEND CPU_FUNC_TESTS_SRCS ${CPU_FUNC_TESTS_ARM64_SRCS})
 else()
     list(APPEND CPU_FUNC_TESTS_CHECK_SOURCES_EXCLUDE_FILES ${CPU_FUNC_TESTS_ARM64_SRCS})
-endif()
-
-if(OV_CPU_WITH_ACL)
-    list(APPEND CPU_FUNC_TESTS_SRCS ${CPU_FUNC_TESTS_ACL_SRCS})
-else()
-    list(APPEND CPU_FUNC_TESTS_CHECK_SOURCES_EXCLUDE_FILES ${CPU_FUNC_TESTS_ACL_SRCS})
 endif()
 
 if(ARM OR AARCH64)
