@@ -418,9 +418,14 @@ The page kinds are f16, bf16, f32 (the opt kernels only), i8 BY_TOKEN, i8 BY_CHA
 - A 4-bit K is BY_CHANNEL only. The config, the writer, the readers (`#error`) and `PA_KV_reorder::validate_impl()` all
   refuse a 4-bit BY_TOKEN K.
 
-A page is a data region followed by a comp region that holds the dequantization parameters. The host jits
-`ADJUSTED_K_HEAD_SIZE` and `ADJUSTED_PAGED_ATTENTION_BLOCK_SIZE`. In the table, `h` is the head size and the block size
-is 16:
+A page is a data region followed by a comp region that holds the dequantization
+parameters. The layout reserves space for the scale and zero point in the
+transformed K input type, even when `INFERENCE_PRECISION_HINT` is `dynamic`.
+Compressed PA requires Q, K, and V to have the same type because the writer and
+the generic reader use that type to store and decode the parameters. The host
+jits `ADJUSTED_K_HEAD_SIZE` and `ADJUSTED_PAGED_ATTENTION_BLOCK_SIZE`. The table
+shows the FP16 metadata layout with head size `h` and block size 16; BF16
+metadata has the same width.
 
 | Cache | Data row pitch (bytes) | Comp region | K page stride (bytes) |
 |---|---|---|---|

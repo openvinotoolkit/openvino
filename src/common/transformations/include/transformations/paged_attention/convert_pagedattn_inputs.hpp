@@ -19,7 +19,8 @@ class TRANSFORMATIONS_API ConvertPagedAttnInputs;
 
 class ConvertPagedAttnInputs : public ov::pass::MatcherPass {
 public:
-    using UpdateShapeFunc = std::function<void(const ov::element::Type, const bool, const size_t, int64_t&, int64_t&)>;
+    // Both cache shape callbacks receive the K input type, independently of the cache storage type.
+    using UpdateShapeFunc = std::function<void(ov::element::Type, ov::element::Type, bool, size_t, int64_t&, int64_t&)>;
     using UpdatePrecisionFunc = std::function<void(ov::element::Type&)>;
 
     struct KVCacheConfig {

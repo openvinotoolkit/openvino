@@ -84,8 +84,12 @@ ConvertPagedAttnInputs::ConvertPagedAttnInputs(const KVCacheConfig& config,
                     }
                 }
                 size_t group_num = _head_size / _group_size;
-                // Update head_size and block_size by precision and quantizing channel mode
-                m_update_shape_func(precision, bychannel, group_num, _head_size, _block_size);
+                m_update_shape_func(precision,
+                                    pa_op->get_input_element_type(1),
+                                    bychannel,
+                                    group_num,
+                                    _head_size,
+                                    _block_size);
 
                 auto block_shape = ov::PartialShape::dynamic(4);
                 block_shape[orders[0]] = -1;
