@@ -38,7 +38,7 @@ TEST_F(CompatibilityStringGPU, RuntimeRequirementsIsSupportedAndNonEmpty) {
     std::string requirements;
     OV_ASSERT_NO_THROW(requirements = compiled_model.get_property(ov::runtime_requirements));
     ASSERT_FALSE(requirements.empty());
-    ASSERT_NE(requirements.find(";blob=3;"), std::string::npos);
+    ASSERT_NE(requirements.find(";blob=4;"), std::string::npos);
     std::cout << "[ INFO     ] GPU ov::runtime_requirements = " << requirements << std::endl;
 }
 
@@ -216,7 +216,7 @@ TEST_F(CompatibilityStringGPU, ImportRejectsCorruptedDescriptorHeader) {
     ASSERT_GE(original.size(), version_offset + sizeof(uint32_t));
     uint32_t current_version = 0;
     std::memcpy(&current_version, original.data() + version_offset, sizeof(current_version));
-    ASSERT_EQ(current_version, 3u);
+    ASSERT_EQ(current_version, 4u);
 
     // Sanity: the untouched blob imports cleanly (guards the offsets used below).
     {
