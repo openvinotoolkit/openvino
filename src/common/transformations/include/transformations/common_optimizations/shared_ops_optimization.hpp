@@ -11,6 +11,7 @@ namespace ov {
 namespace pass {
 
 class TRANSFORMATIONS_API SharedOpOptimization;
+class TRANSFORMATIONS_API DeduplicateAliasedBooleanConstants;
 
 }  // namespace pass
 }  // namespace ov
@@ -23,5 +24,16 @@ class TRANSFORMATIONS_API SharedOpOptimization;
 class ov::pass::SharedOpOptimization : public ov::pass::ModelPass {
 public:
     OPENVINO_MODEL_PASS_RTTI("SharedOpOptimization");
+    bool run_on_model(const std::shared_ptr<ov::Model>& m) override;
+};
+
+/**
+ * @ingroup ov_transformation_common_api
+ * @brief Prevents duplicate precision conversion of boolean Constants that view
+ * the same memory with the same shape and strides, when their metadata permits replacement.
+ */
+class ov::pass::DeduplicateAliasedBooleanConstants : public ov::pass::ModelPass {
+public:
+    OPENVINO_MODEL_PASS_RTTI("DeduplicateAliasedBooleanConstants");
     bool run_on_model(const std::shared_ptr<ov::Model>& m) override;
 };
