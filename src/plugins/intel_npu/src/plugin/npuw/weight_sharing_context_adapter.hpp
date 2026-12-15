@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -43,6 +44,7 @@ public:
     using SourceID_Type = ov::weight_sharing::DataID;
     using ConstantID_Type = ov::weight_sharing::DataID;
     using WSContextIDs = std::pair<SourceID_Type, ConstantID_Type>;
+    using RegisteredViews = std::map<WSContextIDs, std::set<UID_Type>>;
 
     std::optional<WSContextIDs> get_ov_context_ids(UID_Type uid) const;
     std::tuple<bool, WSContextIDs> get_or_create_ov_context_ids(UID_Type uid);
@@ -51,6 +53,8 @@ public:
     UID_Type set_transformation_uid(const WSContextIDs& context_ids);
     void set_shared_source(UID_Type uid, UID_Type owner_uid);
     std::optional<UID_Type> get_shared_source_owner(UID_Type uid) const;
+    void mark_shared_view_registered(UID_Type uid);
+    RegisteredViews get_registered_shared_views() const;
 
 private:
     static WSContextIDs create_ov_context_ids(UID_Type uid);
@@ -63,7 +67,12 @@ private:
         }
     };
 
-    std::unordered_map<UID_Type, WSContextIDs> m_ov_context_ids;
+    struct ContextMapping {
+        WSContextIDs ids;
+        bool registered_view = false;
+    };
+
+    std::unordered_map<UID_Type, ContextMapping> m_ov_context_ids;
     std::unordered_map<WSContextIDs, UID_Type, ContextIDsHash> m_transformation_uids;
 };
 

@@ -164,6 +164,7 @@ int64_t Bank::register_tensor(DeviceBank& device_bank,
     const auto& key = source ? source : tensor;
 
     std::optional<int64_t> copy_from_uid;
+    // A canonical source without a data pointer was detached, so its former address cannot identify its owner.
     if (source && !tensor.const_data_ptr()) {
         const auto instance = device_bank.registered_instances.find(tensor.identity());
         OPENVINO_ASSERT(instance != device_bank.registered_instances.end(),

@@ -908,6 +908,13 @@ TEST_F(WeightsBankAliasTest, FullBankRoundTripPreservesValuesWithOrWithoutSharin
         EXPECT_EQ(view.get_shape(), (ov::Shape{2, 16}));
         EXPECT_EQ(std::memcmp(owner.data(), expected.data(), expected.size()), 0);
         EXPECT_EQ(std::memcmp(view.data(), expected.data(), expected.size()), 0);
+        if (context) {
+            const auto context_ids = original.context_ids(owner_uid);
+            ASSERT_TRUE(context_ids);
+            context->m_runtime_sources.erase(context_ids->first);
+            std::stringstream invalid;
+            EXPECT_THROW(ov::npuw::s11n::write(invalid, original), ov::Exception);
+        }
     }
 }
 
@@ -954,4 +961,67 @@ TEST_F(WeightsBankAliasTest, SharedSourcesPreserveInterleavedUIDsInLegacyPayload
             EXPECT_EQ(std::memcmp(tensor.data(), constants[i]->get_data_ptr(), tensor.get_byte_size()), 0);
         }
     }
+}
+
+TEST_F(WeightsBankAliasTest, ContextSerializationSortsDevicesAndSharedUIDs) {
+    auto context = std::make_shared<ov::weight_sharing::Context>();
+    InspectableWeightsBank bank(m_core, "", "sorted-context", context);
+    const auto first = make_u8_const({4, 8});
+    const auto second = make_u8_const({4, 8});
+    const auto first_uid = bank.registerLT(LazyTensor(first), "NPU.1");
+    const auto second_uid = bank.registerLT(LazyTensor(second), "NPU.0");
+    const auto first_view_uid = bank.registerLT(LazyTensor(reshape_const(first, {2, 16})), "NPU.1");
+    const auto second_view_uid = bank.registerLT(LazyTensor(reshape_const(second, {8, 4})), "NPU.0");
+    bank.evaluate_and_allocate();
+    ASSERT_EQ(context->m_runtime_sources.size(), 2u);
+
+    std::stringstream serialized;
+    ov::npuw::s11n::write(serialized, bank);
+    auto stream = ov::npuw::orc::Stream::reader(serialized);
+    std::size_t device_count = 0;
+    stream & device_count;
+    ASSERT_EQ(device_count, 2u);
+    for (const auto& expected :
+         {std::make_pair(std::string("NPU.0"), std::vector<int64_t>{second_uid, second_view_uid}),
+          std::make_pair(std::string("NPU.1"), std::vector<int64_t>{first_uid, first_view_uid})}) {
+        std::string device;
+        std::size_t count = 0;
+        stream & device & count;
+        EXPECT_EQ(device, expected.first);
+        ASSERT_EQ(count, expected.second.size());
+        for (const auto expected_uid : expected.second) {
+            int64_t uid = -1;
+            ov::Tensor tensor;
+            stream & uid & tensor;
+            EXPECT_EQ(uid, expected_uid);
+            EXPECT_EQ(tensor.get_shape(), bank.get(uid, device).get_shape());
+            EXPECT_EQ(std::memcmp(tensor.data(), bank.get(uid, device).data(), tensor.get_byte_size()), 0);
+        }
+    }
+}
+
+TEST_F(WeightsBankAliasTest, PendingViewIsNotSerializedUntilItIsRegisteredInContext) {
+    auto context = std::make_shared<ov::weight_sharing::Context>();
+    Bank bank(m_core, "", "pending-view", context);
+    const auto base = make_u8_const({4, 8});
+    const auto owner_uid = bank.registerLT(LazyTensor(base), "NPU");
+    bank.evaluate_and_allocate();
+    const auto view_uid = bank.registerLT(LazyTensor(reshape_const(base, {2, 16})), "NPU");
+
+    const auto serialized_count = [&] {
+        std::stringstream serialized;
+        ov::npuw::s11n::write(serialized, bank);
+        auto stream = ov::npuw::orc::Stream::reader(serialized);
+        std::size_t devices = 0;
+        std::string device;
+        std::size_t count = 0;
+        stream & devices & device & count;
+        EXPECT_EQ(devices, 1u);
+        EXPECT_EQ(device, "NPU");
+        return count;
+    };
+    EXPECT_EQ(serialized_count(), 1u);
+    bank.evaluate_and_allocate();
+    EXPECT_EQ(serialized_count(), 2u);
+    EXPECT_EQ(bank.get(owner_uid, "NPU").data(), bank.get(view_uid, "NPU").data());
 }
