@@ -1,4 +1,3 @@
-//
 // Copyright (C) 2018-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
@@ -8,13 +7,13 @@
 
 cv::GProtoArgs InferCall::operator()(const cv::GProtoArgs& inputs) {
     cv::GInferInputs infer_inputs;
-    for (int i = 0; i < inputs.size(); ++i) {
+    for (size_t i = 0; i < inputs.size(); ++i) {
         auto gmat = cv::util::get<cv::GMat>(inputs[i]);
         infer_inputs[input_names[i]] = gmat;
     }
     auto infer_outputs = cv::gapi::infer(tag, infer_inputs);
     cv::GProtoArgs outputs;
-    for (int i = 0; i < output_names.size(); ++i) {
+    for (size_t i = 0; i < output_names.size(); ++i) {
         outputs.emplace_back(infer_outputs.at(output_names[i]));
     }
     return outputs;
@@ -32,7 +31,7 @@ std::vector<cv::GMat> GDummyM::on(const std::vector<cv::GMat>& ins, const uint64
     gargs.emplace_back(delay_in_us);
     gargs.emplace_back(disable_copy);
 
-    for (int i = 0; i < ins.size(); ++i) {
+    for (size_t i = 0; i < ins.size(); ++i) {
         auto shape = cv::detail::GTypeTraits<cv::GMat>::shape;
         shapes.push_back(shape);
         auto op_kind = cv::detail::GTypeTraits<cv::GMat>::op_kind;
@@ -42,7 +41,7 @@ std::vector<cv::GMat> GDummyM::on(const std::vector<cv::GMat>& ins, const uint64
     }
 
     const size_t num_outputs = providers.size();
-    for (int i = 0; i < num_outputs; ++i) {
+    for (size_t i = 0; i < num_outputs; ++i) {
         auto op_kind = cv::detail::GTypeTraits<cv::GMat>::op_kind;
         out_kinds.push_back(op_kind);
     }
@@ -61,8 +60,8 @@ std::vector<cv::GMat> GDummyM::on(const std::vector<cv::GMat>& ins, const uint64
 
     std::vector<cv::GMat> outs;
     outs.reserve(num_outputs);
-    for (int i = 0; i < num_outputs; ++i) {
-        outs.push_back(call.yield(i));
+    for (size_t i = 0; i < num_outputs; ++i) {
+        outs.push_back(call.yield(static_cast<int>(i)));
     }
 
     return outs;

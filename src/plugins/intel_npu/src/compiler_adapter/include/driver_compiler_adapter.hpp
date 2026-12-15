@@ -50,7 +50,8 @@ private:
     ScopedOptionSupportCache _optionSupportCache;
     std::shared_ptr<ZeGraphExtWrappers> _zeGraphExt;
 
-    ze_device_graph_properties_t _compilerProperties = {};
+    ze_graph_compiler_version_info_t _compilerVersion = {};
+    uint32_t _maxOpsetVersion = 0;
 
     Logger _logger;
 };

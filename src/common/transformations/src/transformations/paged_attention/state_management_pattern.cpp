@@ -9,12 +9,14 @@
 
 #include "openvino/cc/pass/itt.hpp"
 #include "openvino/core/graph_util.hpp"
+#include "openvino/core/rt_info.hpp"
 #include "openvino/op/abs.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/bitwise_and.hpp"
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/convert_like.hpp"
 #include "openvino/op/divide.hpp"
 #include "openvino/op/fake_convert.hpp"
 #include "openvino/op/fake_quantize.hpp"
@@ -37,11 +39,11 @@
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/unsqueeze.hpp"
+#include "openvino/op/util/sdpa_util.hpp"
 #include "openvino/op/variadic_split.hpp"
 #include "openvino/pass/pattern/op/optional.hpp"
 #include "openvino/pass/pattern/op/or.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
-#include "openvino/util/pp.hpp"
 #include "transformations/paged_attention/rt_info_keys.hpp"
 #include "transformations/rt_info/keep_const_precision.hpp"
 #include "transformations/utils/utils.hpp"
@@ -503,8 +505,7 @@ ov::pass::StateManagementPattern::StateManagementPattern(PaParams& pa_params,
 
     auto sdpa_variants = std::make_shared<Or>(OutputVector{sdpa_with_4_inputs, sdpa_with_5_inputs, sdpa_with_6_inputs});
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS, &pa_params, &results, &var_ids_to_remove](
-                                             Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this, &pa_params, &results, &var_ids_to_remove](Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         const auto& real_q = pattern_map.at(q_inner);
 
@@ -659,6 +660,15 @@ ov::pass::StateManagementPattern::StateManagementPattern(PaParams& pa_params,
         reapply_quant(q, q_to_pa, q_seen);
         reapply_quant(k_to_sdpa, k_to_pa, k_seen);
         reapply_quant(v_to_sdpa, v_to_pa, v_seen);
+
+        // SDPA converts an integer key or value to the query's type; PagedAttentionExtension expects both in it.
+        for (const auto& [input_idx, kv_to_pa] : {std::pair{size_t{1}, &k_to_pa}, std::pair{size_t{2}, &v_to_pa}}) {
+            if (ov::op::util::is_sdpa_integer_kv_type(sdpa_node->get_input_element_type(input_idx))) {
+                const auto convert = std::make_shared<v1::ConvertLike>(*kv_to_pa, q_to_pa);
+                ov::copy_runtime_info(sdpa_node->shared_from_this(), convert);
+                *kv_to_pa = convert;
+            }
+        }
 
         std::shared_ptr<ov::Node> scale;
         if (pattern_map.count(scale_input)) {

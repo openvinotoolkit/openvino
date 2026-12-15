@@ -10,8 +10,10 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "intel_npu/utils/logger/logger.hpp"
+#include "intel_npu/utils/zero/idriver.hpp"
 #include "intel_npu/utils/zero/zero_api.hpp"
 #include "intel_npu/utils/zero/zero_types.hpp"
 
@@ -42,7 +44,7 @@ struct ZeroTargetVersions {
  * the extension tables.
  * @details It does not create any device or context, see ZeroContext for those.
  */
-class ZeroDriver final {
+class ZeroDriver final : public IDriver {
 public:
     explicit ZeroDriver(const ZeroTargetVersions& targets = {});
 
@@ -51,8 +53,17 @@ public:
 
     ~ZeroDriver() = default;
 
-    inline ze_driver_handle_t getDriver() const {
+    /**
+     * @brief The handles of all the NPU devices of the driver.
+     * @details The list is empty if the driver reports no device.
+     */
+    std::vector<ze_device_handle_t> getDeviceHandles() const;
+
+    void* getHandle() const override {
         return _driver_handle;
+    }
+    uint32_t getApiVersion() const override {
+        return static_cast<uint32_t>(_ze_drv_api_version);
     }
     inline ze_graph_dditable_ext_curr_t& getGraphDdiTable() const {
         return *_graph_dditable_ext_decorator;
@@ -66,35 +77,29 @@ public:
     inline ze_context_npu_dditable_ext_curr_t& getContextDdiTable() const {
         return *_context_npu_dditable_ext_decorator;
     }
-    inline uint32_t getDriverVersion() const {
+    inline uint32_t getDriverVersion() const override {
         return _driver_properties.driverVersion;
     }
-    inline uint32_t getGraphExtVersion() const {
-        return _graph_dditable_ext_decorator->version();
-    }
-    inline uint32_t getMutableCommandListExtVersion() const {
+    inline uint32_t getMutableCommandListExtVersion() const override {
         return getExtensionVersion(ZE_MUTABLE_COMMAND_LIST_EXP_NAME);
     }
-    inline ze_api_version_t getZeDrvApiVersion() const {
-        return _ze_drv_api_version;
-    }
-    inline bool isCommandQueueExtSupported() const {
+    inline bool isCommandQueueExtSupported() const override {
         return isExtensionSupported(ZE_COMMAND_QUEUE_NPU_EXT_NAME);
     }
-    inline bool isLUIDExtSupported() const {
+    inline bool isLUIDExtSupported() const override {
         return isExtensionSupported(ZE_DEVICE_LUID_EXT_NAME);
     }
-    inline bool isContextExtSupported() const {
+    inline bool isContextExtSupported() const override {
         return isExtensionSupported(ZE_CONTEXT_NPU_EXT_NAME);
     }
-    inline bool isCommandQueueSetPrioritySupported() const {
+    inline bool isCommandQueueSetPrioritySupported() const override {
         return isExtensionSupported(ZE_COMMAND_QUEUE_SET_PRIORITY_EXT_NAME);
     }
-    inline bool isCommandQueueQosSupported() const {
+    inline bool isCommandQueueQosSupported() const override {
         return isExtensionSupported(ZE_COMMAND_QUEUE_QOS_EXT_NAME);
     }
-    inline bool isExternalMemoryMappingSupported() const {
-        return _external_memory_mapping_supported;
+    inline bool isExternalMemoryMappingSupported() const override {
+        return isExtensionSupported(ZE_EXTERNAL_MEMORY_MAPPING_EXT_NAME);
     }
 
     // Returns the version negotiated between plugin and driver for <ext_name>, or 0 if the extension is not supported
@@ -113,8 +118,6 @@ private:
     // keep zero_api alive until the driver is not used anymore
     std::shared_ptr<ZeroApi> _zero_api;
 
-    Logger _log;
-
     ze_driver_handle_t _driver_handle = nullptr;
 
     // Extensions supported by both plugin and driver, keyed by the canonical extension name (without version suffix).
@@ -130,7 +133,7 @@ private:
     ze_api_version_t _ze_drv_api_version = {};
     ze_driver_properties_t _driver_properties = {};
 
-    bool _external_memory_mapping_supported = false;
+    Logger _log;
 };
 
 }  // namespace intel_npu
