@@ -1,0 +1,20 @@
+{
+  "schema_version": "1.0",
+  "signature": "gguf ops mulmatprecf32survivesf16compression im2colmatmulfusionpreservesprecisiondisable failed|Code Issue",
+  "signature_hash": "7cf4fe2abe6df4ea",
+  "title": "GGUFOps precision tests fail under f16 ConvertPrecision after implicit Mark+Align removal",
+  "category": "Code Issue",
+  "count": 1,
+  "first_seen": "2026-12-15T15:46:32Z",
+  "last_seen": "2026-12-15T15:46:32Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/49568228698"
+  ],
+  "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/41000"
+  ],
+  "recent_timestamps": [
+    "2026-12-15T15:46:32Z"
+  ],
+  "rerun_search_string": null
+}

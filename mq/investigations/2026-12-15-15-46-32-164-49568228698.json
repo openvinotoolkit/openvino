@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-15-15-46-32-164-49568228698",
+  "timestamp": "2026-12-15T15:46:32Z",
+  "run_id": "49568228698",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49568228698",
+  "workflow_name": "Linux ARM64 (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "41000",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41000",
+  "author": "v-Golubev",
+  "category": "Code Issue",
+  "title": "GGUFOps precision tests fail under f16 ConvertPrecision after implicit Mark+Align removal",
+  "signature": "gguf ops mulmatprecf32survivesf16compression im2colmatmulfusionpreservesprecisiondisable failed|Code Issue",
+  "signature_hash": "7cf4fe2abe6df4ea",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "C++ unit tests / C++ unit tests",
+      "conclusion": "failure",
+      "symptom": "GGUF frontend tests (ov_gguf_frontend_tests) report 2 failed GGUFOps tests and the step exits with code 1"
+    },
+    {
+      "name": "ci/gha_overall_status_linux_arm64",
+      "conclusion": "failure",
+      "symptom": "Aggregate status check fails because the C++ unit tests job failed"
+    }
+  ],
+  "key_errors": [
+    "2026-12-15T15:24:41.7836093Z src/frontends/gguf/tests/test_ops.cpp:4783: Failure\nExpected equality of these values:\n  matmul->get_output_element_type(0)\n    Which is: f16\n  expected\n    Which is: f32\nprec_f32=1",
+    "2026-12-15T15:24:41.7838148Z src/frontends/gguf/tests/test_ops.cpp:4784: Failure\nExpected equality of these values:\n  matmul->get_input_element_type(0)\n    Which is: f16\n  expected\n    Which is: f32\nprec_f32=1",
+    "2026-12-15T15:24:42.7276918Z unknown file: Failure\nC++ exception with description \"Check 'convert->constant_fold(replacements, convert->input_values())' failed at src/core/src/pass/constant_folding.cpp:71\" thrown in the test body.",
+    "2026-12-15T15:25:56.8930268Z [  FAILED  ] 2 tests, listed below:\n[  FAILED  ] GGUFOps.MulMatPrecF32SurvivesF16Compression\n[  FAILED  ] GGUFOps.Im2colMatMulFusionPreservesPrecisionDisable\n 2 FAILED TESTS\n##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "Two GGUF op tests in ov_gguf_frontend_tests fail on the merge-group commit efc48812 (PR #41000 on top of master). GGUFOps.MulMatPrecF32SurvivesF16Compression fails at test_ops.cpp:4783-4784: the MatMul input and output element types are f16 where the test expects f32. GGUFOps.Im2colMatMulFusionPreservesPrecisionDisable throws 'Check convert->constant_fold(...) failed at src/core/src/pass/constant_folding.cpp:71' inside the test body. PR #41000 removes the implicit MarkSugraphsToKeepInMixedPrecision + AlignMixedFP32FP16Types run from ConvertPrecision and makes callers run them explicitly; its PR body lists external keep_precision_sensitive_in_fp32=true users as losing automatic marking. A plausible hypothesis is that these tests relied on the implicit marking, so the f32 MatMul is no longer kept in f32. This is unverified: the PR diff and the PR-head test_ops.cpp could not be read (GitHub MCP integrity filter blocked reads and git fetch failed on TLS trust), and the local checkout f06bc5f0 predates these tests.",
+  "reproduction_steps": "Build the ov_gguf_frontend_tests target at PR head fab51dfd8f5098c6d66863380990ff1acf9ce460 (or merge-group commit efc48812) and run: ov_gguf_frontend_tests --gtest_filter=GGUFOps.MulMatPrecF32SurvivesF16Compression:GGUFOps.Im2colMatMulFusionPreservesPrecisionDisable. Run the same filter on master before PR 41000 to confirm the regression comes from the PR.",
+  "recommended_actions": [
+    "Reproduce both GGUFOps tests on the PR head and on master (before PR 41000) to confirm the failure is introduced by the PR.",
+    "For each failing test that calls ConvertPrecision with keep_precision_sensitive_in_fp32=true, run MarkSugraphsToKeepInMixedPrecision and AlignMixedFP32FP16Types explicitly before ConvertPrecision, as the PR does in other tests; if the test expectation is wrong, fix the expectation instead.",
+    "For Im2colMatMulFusionPreservesPrecisionDisable, check why the Convert on a constant is not folded under ConvertPrecision (constant_folding.cpp:71) and whether the disable-fp16 marking covers that constant path before changing production code.",
+    "Audit other callers of ConvertPrecision with keep_precision_sensitive_in_fp32=true outside the GPU and CPU pipelines, including the GGUF frontend production path, since they no longer get automatic marking.",
+    "Do not skip or suppress the two tests; change production code only if the expectation is correct."
+  ],
+  "prevention_strategies": "Make the prerequisite passes explicit in one shared helper used by all ConvertPrecision callers, or add a transformations test that asserts ConvertPrecision with keep_precision_sensitive_in_fp32=true matches the explicit Mark+Align sequence. Run ov_gguf_frontend_tests in pre-merge validation for PRs that touch src/common/transformations/src/transformations/convert_precision.cpp or the fp16_compression passes.",
+  "historical_context": "No prior investigation or pattern records mention MulMatPrecF32SurvivesF16Compression, Im2colMatMulFusionPreservesPrecisionDisable or constant_folding.cpp:71. The closest GGUF pattern, 563208c7fd43433e (GGUFOps.GetRowsMoeWeights Windows crash, PR 39441), is a different failure."
+}
