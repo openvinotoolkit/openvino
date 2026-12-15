@@ -760,3 +760,180 @@ TEST(select_eltwise_fusion_regression, yxfb_lower_rank_peer_is_not_fused_into_se
     const auto values = get_output_values_to_float(net, outputs.begin()->second);
     EXPECT_EQ(values, std::vector<float>({10.0f, 20.0f, 30.0f, 40.0f, 10.0f, 20.0f, 30.0f, 40.0f, 10.0f, 20.0f, 30.0f, 40.0f, 10.0f, 20.0f, 30.0f, 40.0f}));
 }
+
+namespace {
+// Shared helper: build a f32 bfyx `Select -> eltwise(peer OP select)` topology where the Select
+// operand is placed at the requested input index, run it optimized (fusion on) and unoptimized (reference),
+// and report whether the arithmetic landed in Select's fused IDs together with both outputs.
+struct select_operand_fusion_result {
+    bool fused;
+    std::vector<float> reference;
+    std::vector<float> optimized;
+};
+select_operand_fusion_result run_select_eltwise_operand(cldnn::eltwise_mode mode, size_t select_operand_index) {
+    auto& engine = get_test_engine();
+    const layout val_layout{ov::Shape{1, 1, 1, 1}, data_types::f32, format::bfyx};
+    const layout mask_layout{ov::Shape{1, 1, 1, 1}, data_types::i8, format::bfyx};
+    auto mask = engine.allocate_memory(mask_layout);
+    auto lhs = engine.allocate_memory(val_layout);
+    auto other = engine.allocate_memory(val_layout);
+    set_values(mask, std::vector<int8_t>{1});
+    set_values(lhs, std::vector<float>{3.0f});    // selected value (mask == 1) -> select == 3
+    set_values(other, std::vector<float>{0.0f});
+
+    auto make_topology = [&]() {
+        auto peer = engine.allocate_memory(val_layout);
+        set_values(peer, std::vector<float>{12.0f});   // peer value
+        std::vector<input_info> deps = {input_info("peer_data"), input_info("select")};
+        if (select_operand_index == 0)
+            deps = {input_info("select"), input_info("peer_data")};
+        return topology(input_layout("mask", mask_layout), input_layout("lhs", val_layout), input_layout("other", val_layout),
+                        data("peer_data", peer),
+                        cldnn::select("select", input_info("mask"), input_info("lhs"), input_info("other")),
+                        eltwise("arithmetic", deps, mode, data_types::f32),
+                        reorder("out", input_info("arithmetic"), format::bfyx, data_types::f32));
+    };
+    auto run = [&](bool optimize) {
+        auto topo = make_topology();
+        auto config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::optimize_data(optimize));
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        network net(engine, topo, config);
+        net.set_input_data("mask", mask); net.set_input_data("lhs", lhs); net.set_input_data("other", other);
+        const bool fused = optimize && is_fused_into_select(net, "arithmetic");
+        const auto outputs = net.execute();
+        return std::make_pair(fused, get_output_values_to_float(net, outputs.begin()->second));
+    };
+    auto ref = run(false);
+    auto opt = run(true);
+    return {opt.first, ref.second, opt.second};
+}
+}  // namespace
+
+// Select as the SECOND operand of a non-commutative op (peer - select) must fuse and match unfused.
+TEST(select_eltwise_fusion_regression, select_second_operand_sub) {
+    auto r = run_select_eltwise_operand(cldnn::eltwise_mode::sub, 1);   // 12 - 3 = 9
+    EXPECT_TRUE(r.fused);
+    ASSERT_FALSE(r.optimized.empty());
+    ASSERT_FALSE(r.reference.empty());
+    EXPECT_FLOAT_EQ(r.optimized[0], 9.0f);
+    EXPECT_EQ(r.optimized, r.reference);
+}
+
+// Select as the SECOND operand of a non-commutative op (peer / select) must fuse and match unfused.
+TEST(select_eltwise_fusion_regression, select_second_operand_div) {
+    auto r = run_select_eltwise_operand(cldnn::eltwise_mode::div, 1);   // 12 / 3 = 4
+    EXPECT_TRUE(r.fused);
+    ASSERT_FALSE(r.optimized.empty());
+    ASSERT_FALSE(r.reference.empty());
+    EXPECT_FLOAT_EQ(r.optimized[0], 4.0f);
+    EXPECT_EQ(r.optimized, r.reference);
+}
+
+// The FIRST-operand non-commutative case (select - peer, select / peer) must also fuse and match unfused.
+TEST(select_eltwise_fusion_regression, select_first_operand_sub_div) {
+    auto sub = run_select_eltwise_operand(cldnn::eltwise_mode::sub, 0);   // 3 - 12 = -9
+    EXPECT_TRUE(sub.fused);
+    ASSERT_FALSE(sub.optimized.empty());
+    EXPECT_FLOAT_EQ(sub.optimized[0], -9.0f);
+    EXPECT_EQ(sub.optimized, sub.reference);
+
+    auto div = run_select_eltwise_operand(cldnn::eltwise_mode::div, 0);   // 3 / 12 = 0.25
+    EXPECT_TRUE(div.fused);
+    ASSERT_FALSE(div.optimized.empty());
+    EXPECT_FLOAT_EQ(div.optimized[0], 0.25f);
+    EXPECT_EQ(div.optimized, div.reference);
+}
+
+// A lower-rank, non-scalar bfyx peer must NOT fuse under the same-rank guard, and the (unfused)
+// result must match the non-optimized reference. The peer is asymmetric in y vs x so that any axis scramble
+// from re-enabling fusion would flip this comparison.
+TEST(select_eltwise_fusion_regression, lower_rank_nonscalar_peer_not_fused_bfyx) {
+    auto& engine = get_test_engine();
+    const layout sel_layout{ov::Shape{2, 16, 17, 4}, data_types::f32, format::bfyx};
+    const layout mask_layout{ov::Shape{2, 16, 17, 4}, data_types::i8, format::bfyx};
+    const layout peer_layout{ov::Shape{17, 4}, data_types::f32, format::bfyx};   // rank-2, non-scalar
+    auto mask = engine.allocate_memory(mask_layout);
+    auto lhs = engine.allocate_memory(sel_layout);
+    auto other = engine.allocate_memory(sel_layout);
+    std::vector<float> peer_vals;
+    peer_vals.reserve(17 * 4);
+    for (int y = 0; y < 17; ++y)
+        for (int x = 0; x < 4; ++x)
+            peer_vals.push_back(static_cast<float>(100 * y + x));   // asymmetric in y vs x
+    auto peer = engine.allocate_memory(peer_layout);
+    set_values(mask, std::vector<int8_t>(2 * 16 * 17 * 4, 1));
+    set_values(lhs, std::vector<float>(2 * 16 * 17 * 4, 1.0f));     // select == 1
+    set_values(other, std::vector<float>(2 * 16 * 17 * 4, 0.0f));
+    set_values(peer, peer_vals);
+
+    auto make_topology = [&]() {
+        return topology(input_layout("mask", mask_layout), input_layout("lhs", sel_layout), input_layout("other", sel_layout),
+                        input_layout("peer", peer_layout),
+                        cldnn::select("select", input_info("mask"), input_info("lhs"), input_info("other")),
+                        eltwise("arithmetic", {input_info("select"), input_info("peer")}, eltwise_mode::sum, data_types::f32),
+                        reorder("out", input_info("arithmetic"), format::bfyx, data_types::f32));
+    };
+    auto run = [&](bool optimize) {
+        auto topo = make_topology();
+        auto config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::optimize_data(optimize));
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        network net(engine, topo, config);
+        net.set_input_data("mask", mask); net.set_input_data("lhs", lhs); net.set_input_data("other", other); net.set_input_data("peer", peer);
+        const bool fused = optimize && is_fused_into_select(net, "arithmetic");
+        const auto outputs = net.execute();
+        return std::make_pair(fused, get_output_values_to_float(net, outputs.begin()->second));
+    };
+    auto ref = run(false);
+    auto opt = run(true);
+    EXPECT_FALSE(opt.first);                        // lower-rank non-scalar peer is declined
+    ASSERT_FALSE(opt.second.empty());
+    EXPECT_EQ(opt.second, ref.second);              // fused-graph output matches unfused execution
+}
+
+// Boundary control: a same-rank, non-scalar per-channel peer still fuses and matches unfused,
+// confirming the same-rank guard declines only *lower-rank* peers, not per-channel broadcast.
+TEST(select_eltwise_fusion_regression, same_rank_nonscalar_peer_fused_bfyx) {
+    auto& engine = get_test_engine();
+    const layout sel_layout{ov::Shape{2, 16, 17, 4}, data_types::f32, format::bfyx};
+    const layout mask_layout{ov::Shape{2, 16, 17, 4}, data_types::i8, format::bfyx};
+    const layout peer_layout{ov::Shape{1, 1, 17, 4}, data_types::f32, format::bfyx};   // rank-4, non-scalar
+    std::vector<float> peer_vals;
+    peer_vals.reserve(17 * 4);
+    for (int y = 0; y < 17; ++y)
+        for (int x = 0; x < 4; ++x)
+            peer_vals.push_back(static_cast<float>(100 * y + x));
+    auto mask = engine.allocate_memory(mask_layout);
+    auto lhs = engine.allocate_memory(sel_layout);
+    auto other = engine.allocate_memory(sel_layout);
+    auto peer = engine.allocate_memory(peer_layout);
+    set_values(mask, std::vector<int8_t>(2 * 16 * 17 * 4, 1));
+    set_values(lhs, std::vector<float>(2 * 16 * 17 * 4, 1.0f));
+    set_values(other, std::vector<float>(2 * 16 * 17 * 4, 0.0f));
+    set_values(peer, peer_vals);
+
+    auto make_topology = [&]() {
+        return topology(input_layout("mask", mask_layout), input_layout("lhs", sel_layout), input_layout("other", sel_layout),
+                        input_layout("peer", peer_layout),
+                        cldnn::select("select", input_info("mask"), input_info("lhs"), input_info("other")),
+                        eltwise("arithmetic", {input_info("select"), input_info("peer")}, eltwise_mode::sum, data_types::f32),
+                        reorder("out", input_info("arithmetic"), format::bfyx, data_types::f32));
+    };
+    auto run = [&](bool optimize) {
+        auto topo = make_topology();
+        auto config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::optimize_data(optimize));
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        network net(engine, topo, config);
+        net.set_input_data("mask", mask); net.set_input_data("lhs", lhs); net.set_input_data("other", other); net.set_input_data("peer", peer);
+        const bool fused = optimize && is_fused_into_select(net, "arithmetic");
+        const auto outputs = net.execute();
+        return std::make_pair(fused, get_output_values_to_float(net, outputs.begin()->second));
+    };
+    auto ref = run(false);
+    auto opt = run(true);
+    EXPECT_TRUE(opt.first);                         // same-rank non-scalar peer fuses
+    ASSERT_FALSE(opt.second.empty());
+    EXPECT_EQ(opt.second, ref.second);              // and matches unfused execution
+}
