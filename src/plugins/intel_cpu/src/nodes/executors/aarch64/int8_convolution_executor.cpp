@@ -77,8 +77,7 @@ bool isSupportedArmInputZeroPoint(const ConvAttrs& attrs, bool allowPerTensor) {
     if (attrs.inputZeroPointsType == ZeroPointsType::None) {
         return attrs.inputZeroPoint == 0;
     }
-    return allowPerTensor && attrs.inputZeroPointsType == ZeroPointsType::PerTensor && attrs.inputZeroPoint >= 0 &&
-           attrs.inputZeroPoint <= 255;
+    return allowPerTensor && attrs.inputZeroPointsType == ZeroPointsType::PerTensor;
 }
 
 bool hasSupportedF32Bias(const ConvConfig& config, size_t outChannels) {
@@ -106,9 +105,9 @@ bool supportsU8Oc16(const ConvConfig& config) {
     const auto& weights = *config.descs.at(ARG_WEI);
     const auto& dst = *config.descs.at(ARG_DST);
     if (!isDense3x3UnitStrideDilation(attrs) || !hasSymmetricPadOne(attrs) || !attrs.postOps.empty() ||
-        attrs.inputZeroPointsType != ZeroPointsType::None || attrs.inputZeroPoint != 0 ||
-        src.getPrecision() != ov::element::u8 || weights.getPrecision() != ov::element::i8 ||
-        dst.getPrecision() != ov::element::f32 || !hasStatic4DConvShapes(src, weights, dst)) {
+        !isSupportedArmInputZeroPoint(attrs, false) || src.getPrecision() != ov::element::u8 ||
+        weights.getPrecision() != ov::element::i8 || dst.getPrecision() != ov::element::f32 ||
+        !hasStatic4DConvShapes(src, weights, dst)) {
         return false;
     }
 

@@ -56,6 +56,8 @@
 
 #if defined(OPENVINO_ARCH_ARM64)
 #    include <cpu/aarch64/cpu_isa_traits.hpp>
+
+#    include "nodes/executors/aarch64/int8_convolution_executor.hpp"
 #endif
 
 using namespace dnnl;
@@ -593,10 +595,8 @@ static MemoryPtr memoryViewToVector(const std::vector<T>& vec, const dnnl::engin
 
 bool Convolution::canFuse(const NodePtr& node) const {
 #if defined(OPENVINO_ARCH_ARM64)
-    // Native ARM64 INT8 U8->F32 executors consume scalar PerTensor zero points without fused post-ops,
-    // while ACL only handles U8 PerTensor zero points when ending in a U8 FakeQuantize.
-    if (m_attrs.inputZeroPointsType == ZeroPointsType::PerTensor &&
-        getOriginalInputPrecisionAtPort(0) == ov::element::u8) {
+    if (aarch64::Int8ConvolutionExecutor::hasU8PerTensorZeroPoint(getOriginalInputPrecisionAtPort(0),
+                                                                  m_attrs.inputZeroPointsType)) {
         if (node->getType() == Type::FakeQuantize) {
             if (node->getOriginalOutputPrecisionAtPort(0) != ov::element::u8) {
                 return false;

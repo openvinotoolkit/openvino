@@ -30,7 +30,6 @@
 #endif
 #if defined(OPENVINO_ARCH_ARM64)
 #    include "nodes/executors/aarch64/int8_convolution_executor.hpp"
-#    include "nodes/executors/convolution_config.hpp"
 #endif
 
 #include "cpu_types.h"
@@ -1537,11 +1536,9 @@ void GraphOptimizer::FuseConvolutionAndSimpleOperationThroughMaxPool(Graph& grap
 #endif
 
 #if defined(OPENVINO_ARCH_ARM64)
-        // Native ARM64 U8->F32 executors consume scalar PerTensor zero points without fused post-ops,
-        // and ACL does not support U8->F32 with PerTensor zero points.
         if (const auto conv = std::dynamic_pointer_cast<Convolution>(parentNode);
-            conv && conv->getInputZeroPointsType() == ZeroPointsType::PerTensor &&
-            conv->getOriginalInputPrecisionAtPort(0) == ov::element::u8) {
+            conv && aarch64::Int8ConvolutionExecutor::hasU8PerTensorZeroPoint(conv->getOriginalInputPrecisionAtPort(0),
+                                                                              conv->getInputZeroPointsType())) {
             parent++;
             continue;
         }

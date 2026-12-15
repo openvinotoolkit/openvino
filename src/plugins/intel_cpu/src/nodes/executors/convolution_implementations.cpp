@@ -320,10 +320,9 @@ const std::vector<ExecutorImplementation<ConvAttrs>>& getImplementations() {
             // supports
             [](const ConvConfig& config, const MemoryFormatFilter& memoryFormatFilter) -> bool {
 #if defined(OPENVINO_ARCH_ARM64)
-                // This fallback does not consume ARM's scalar input zero point for U8 -> FP32.
-                VERIFY(config.attrs.inputZeroPointsType != ZeroPointsType::PerTensor ||
-                           srcType(config) != ov::element::u8 ||
-                           config.descs.at(ARG_DST)->getPrecision() != ov::element::f32,
+                VERIFY(!aarch64::Int8ConvolutionExecutor::hasU8PerTensorZeroPoint(srcType(config),
+                                                                                  config.attrs.inputZeroPointsType) ||
+                           dstType(config) != ov::element::f32,
                        UNSUPPORTED_BY_EXECUTOR);
 #endif
                 VERIFY(MatchesMemoryFormatFilter(config.descs, LayoutConfig{LayoutType::nspc, LayoutType::ncsp, LayoutType::nspc, LayoutType::nspc},

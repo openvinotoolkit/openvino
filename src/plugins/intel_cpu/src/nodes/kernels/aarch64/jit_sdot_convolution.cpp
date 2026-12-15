@@ -454,47 +454,18 @@ Oc1DotKernel::Oc1DotKernel(size_t channels, bool unsignedInput, bool useI8mm) : 
 
             // Load 6 consecutive input pixels and reuse shared taps across the 4 output pixels.
             // Note: ldr s/d zero-extends upper lanes, so upper weight bytes are 0 and contribute 0 even after eor.
-            loadVec(3, rowReg, 0 * channels + c, bytes);
-            if (rebaseWithEor) {
-                eor(v3.b, v3.b, v7.b);
+            for (size_t p = 0; p < 6; ++p) {
+                const auto act = static_cast<uint32_t>(3 + p % 3);
+                loadVec(act, rowReg, p * channels + c, bytes);
+                if (rebaseWithEor) {
+                    eor(VReg16B(act), VReg16B(act), v7.b);
+                }
+                for (size_t k = 3; k-- > 0;) {
+                    if (p >= k && p - k < mr) {
+                        emitDot(static_cast<uint32_t>(16 + p - k), act, static_cast<uint32_t>(k));
+                    }
+                }
             }
-            emitDot(16, 3, 0);
-
-            loadVec(4, rowReg, 1 * channels + c, bytes);
-            if (rebaseWithEor) {
-                eor(v4.b, v4.b, v7.b);
-            }
-            emitDot(16, 4, 1);
-            emitDot(17, 4, 0);
-
-            loadVec(5, rowReg, 2 * channels + c, bytes);
-            if (rebaseWithEor) {
-                eor(v5.b, v5.b, v7.b);
-            }
-            emitDot(16, 5, 2);
-            emitDot(17, 5, 1);
-            emitDot(18, 5, 0);
-
-            loadVec(3, rowReg, 3 * channels + c, bytes);
-            if (rebaseWithEor) {
-                eor(v3.b, v3.b, v7.b);
-            }
-            emitDot(17, 3, 2);
-            emitDot(18, 3, 1);
-            emitDot(19, 3, 0);
-
-            loadVec(4, rowReg, 4 * channels + c, bytes);
-            if (rebaseWithEor) {
-                eor(v4.b, v4.b, v7.b);
-            }
-            emitDot(18, 4, 2);
-            emitDot(19, 4, 1);
-
-            loadVec(5, rowReg, 5 * channels + c, bytes);
-            if (rebaseWithEor) {
-                eor(v5.b, v5.b, v7.b);
-            }
-            emitDot(19, 5, 2);
 
             c += bytes;
         }
