@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-15-22-20-42-122-49655847023",
+  "timestamp": "2026-12-15T22:20:42Z",
+  "run_id": "49655847023",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49655847023",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "40495",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40495",
+  "author": "clemlesne",
+  "category": "Code Issue",
+  "title": "Build fails: undeclared OV_CAPTURE_CPY_AND_THIS lambda capture (macro not defined on master)",
+  "signature": "'OV_CAPTURE_CPY_AND_THIS' was not declared in this scope|Code Issue",
+  "signature_hash": "dd17ac9a421ab56a",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build / Build",
+      "conclusion": "failure",
+      "symptom": "GCC error while compiling fuse_moe_scatter_reduce.cpp: undeclared OV_CAPTURE_CPY_AND_THIS lambda capture; ninja stopped at Cmake build - OpenVINO"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Aggregate status check failed because Build / Build failed"
+    }
+  ],
+  "key_errors": [
+    "/home/runner/_work/openvino/openvino/openvino/src/plugins/intel_gpu/src/plugin/transformations/fuse_moe_scatter_reduce.cpp:40:43: error: 'OV_CAPTURE_CPY_AND_THIS' was not declared in this scope",
+    "/home/runner/_work/openvino/openvino/openvino/src/plugins/intel_gpu/src/plugin/transformations/fuse_moe_scatter_reduce.cpp:42:36: error: 'this' was not captured for this lambda function",
+    "/home/runner/_work/openvino/openvino/openvino/src/plugins/intel_gpu/src/plugin/transformations/fuse_moe_scatter_reduce.cpp:46:84: error: 'data_m' is not captured",
+    "/home/runner/_work/openvino/openvino/openvino/src/plugins/intel_gpu/src/plugin/transformations/fuse_moe_scatter_reduce.cpp:48:38: error: 'rows_m' is not captured",
+    "ninja: build stopped: subcommand failed."
+  ],
+  "root_cause": "src/plugins/intel_gpu/src/plugin/transformations/fuse_moe_scatter_reduce.cpp (not in PR #40495's diff, which touches only src/plugins/intel_cpu and src/inference) uses the capture list [OV_CAPTURE_CPY_AND_THIS] in a MatcherPass lambda at line 40. The macro is not defined anywhere in the tree (git grep finds no hits in the local checkout 30827665), so GCC rejects the capture. Because the lambda then has no capture-default, the implicit captures of this and of the pattern nodes data_m, weights_m, row_lut_m, rows_m, weighted_m and split_m fail (lines 42, 46, 48), and the lambda cannot convert to ov::matcher_pass_callback. The failure is deterministic. It has the same root cause as the 13 earlier hits of signature dd17ac9a421ab56a. Earlier records attribute the file to PR #40406; that was not re-verified because PR file reads were blocked by the integrity policy. The merge-group commit 5c1113a47295dc634b815ad6471e04f3b13cc094 is not in the local checkout, so the file content is taken from the compiler log.",
+  "reproduction_steps": "Check out merge-group commit 5c1113a47295dc634b815ad6471e04f3b13cc094 (not present in the local checkout), run git grep -n OV_CAPTURE_CPY_AND_THIS -- src (expect no output), then build the openvino_intel_gpu_plugin target with GCC (-Werror) on Linux.",
+  "recommended_actions": [
+    "In the PR that adds src/plugins/intel_gpu/src/plugin/transformations/fuse_moe_scatter_reduce.cpp (earlier records: PR #40406), replace the capture list [OV_CAPTURE_CPY_AND_THIS] at line 40 with [=, this], the convention used at src/plugins/intel_gpu/src/plugin/transformations/bcast_and_pad_zp_buffers.cpp:124.",
+    "Confirm that git grep -n OV_CAPTURE_CPY_AND_THIS -- src returns nothing on that PR branch, and build the GPU plugin before re-queuing.",
+    "No change to PR #40495 is needed. Re-queue it after the offending PR is fixed or removed from the batch."
+  ],
+  "prevention_strategies": "Build the intel_gpu plugin in pre-merge checks for PRs that add MatcherPass lambdas. Check for undefined capture macros during review and use the [=, this] convention already used in intel_gpu transformations.",
+  "historical_context": "Signature dd17ac9a421ab56a has 13 earlier hits from 2026-12-09 to 2026-12-15 on Windows, Linux, Android, Linux RISC-V and WebAssembly runs. The most recent earlier hit is investigation 2026-12-15-21-56-50-140-49652985323 (Windows, PR #39987), with the same root cause. This run is occurrence 14. Eight hits fall within the last 12 hours, which triggers the recurring escalation."
+}
