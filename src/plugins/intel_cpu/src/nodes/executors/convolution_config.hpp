@@ -41,6 +41,7 @@ struct ConvAttrs {
 
     int32_t inputZeroPoint = 0;  // per-tensor activation zero point
     bool hasCustomImplPriorities = false;
+    bool isDynamic = false;
 };
 
 using ConvConfig = executor::Config<ConvAttrs>;

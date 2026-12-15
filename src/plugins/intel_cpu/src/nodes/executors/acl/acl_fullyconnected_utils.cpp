@@ -404,7 +404,7 @@ arm_compute::Status acl_fc_executor::ACLWeightFormatGenerator::validateTensorsIn
 
 ACLFunction acl_fc_executor::ACLWeightFormatGenerator::configureFunction(
     [[maybe_unused]] const ACLTensors& aclMemoryTensors) {
-    return std::make_unique<arm_compute::NEFullyConnectedLayer>();
+    return nullptr;
 }
 
 }  // namespace ov::intel_cpu

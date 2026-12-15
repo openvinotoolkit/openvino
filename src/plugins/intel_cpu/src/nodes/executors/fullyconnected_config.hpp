@@ -25,6 +25,7 @@ struct FCAttrs {
     std::vector<float> dqScales;
 
     PostOps postOps;
+    bool isDynamic = false;
 };
 
 using FCConfig = executor::Config<FCAttrs>;

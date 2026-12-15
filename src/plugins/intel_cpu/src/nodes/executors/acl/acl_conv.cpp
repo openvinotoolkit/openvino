@@ -37,7 +37,8 @@ namespace ov::intel_cpu {
 ACLConvolutionExecutor::ACLConvolutionExecutor(const ConvAttrs& attrs,
                                                const MemoryArgs& memory,
                                                [[maybe_unused]] const ExecutorContext::CPtr& context)
-    : srcZeroPoint(attrs.inputZeroPoint),
+    : ACLCommonExecutor(attrs.isDynamic),
+      srcZeroPoint(attrs.inputZeroPoint),
       weightScale(attrs.dqScales) {
     aclTensorAttrs.hasLayoutTypeNHWC = memory.at(ARG_SRC)->getDescPtr()->hasLayoutType(LayoutType::nspc);
 

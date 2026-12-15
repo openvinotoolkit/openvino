@@ -667,6 +667,7 @@ void FullyConnected::initSupportedPrimitiveDescriptors() {
                                                         context->getConfig().fcSparseWeiDecompressionRate);
     attrs.dynamicQuantizationGroupSize = context->getConfig().fcDynamicQuantizationGroupSize;
     attrs.modelType = context->getConfig().modelType;
+    attrs.isDynamic = isDynamicNode();
 
     attrs.dqScales = getDQScales();
     attrs.postOps = getPostOps(fusedWith);
