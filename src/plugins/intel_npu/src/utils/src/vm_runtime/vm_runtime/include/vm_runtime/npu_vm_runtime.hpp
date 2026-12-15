@@ -191,6 +191,7 @@ NPU_VM_RUNTIME_APIEXPORT npu_vm_runtime_result_t NPU_VM_RUNTIME_APICALL npuVMRun
 
 ///////////////////////////////////////////////////////////////////////////////
 /// @brief Create MemRef handle
+/// @details dimsCount 0 creates a rank-0 MemRef. It describes one element and has no sizes or strides.
 NPU_VM_RUNTIME_APIEXPORT npu_vm_runtime_result_t NPU_VM_RUNTIME_APICALL
 npuVMRuntimeCreateMemRef(int64_t dimsCount,                           ///< [in] value of tensor rank
                          npu_vm_runtime_mem_ref_handle_t* phMemRef);  ///< [out] handle of VM runtime MemRef object
@@ -212,7 +213,9 @@ npuVMRuntimeSetMemRef(npu_vm_runtime_mem_ref_handle_t hMemRef,  ///< [in] handle
                       int64_t dimsCount);                       ///< [in] value of tensor rank
 
 ///////////////////////////////////////////////////////////////////////////////
-/// @brief Set new value to MemRef
+/// @brief Read the values of a MemRef
+/// @details pSizes and pStrides receive dimsCount values each. They may be null for a rank-0 MemRef, which has no sizes
+/// or strides to copy out.
 NPU_VM_RUNTIME_APIEXPORT npu_vm_runtime_result_t NPU_VM_RUNTIME_APICALL
 npuVMRuntimeParseMemRef(npu_vm_runtime_mem_ref_handle_t hMemRef,  ///< [in] handle of VM runtime MemRef object
                         const void** pBasePtr,                    ///< [out] pointer to basePtr

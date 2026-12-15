@@ -81,7 +81,7 @@ def test_torch_metadata_mutation_after_unrelated_append():
 
     model = torch.jit.script(Model())
     inputs = ([torch.ones(2, 3), torch.full((2, 3), 2.0)], torch.full((2, 3), 3.0), torch.arange(6.0).reshape(2, 3))
-    converted = ov.convert_model(model, example_input=deepcopy(inputs))
+    converted = ov.convert_model(model, dynamo=False, example_input=deepcopy(inputs))
     compiled = ov.Core().compile_model(converted, "CPU", {"INFERENCE_PRECISION_HINT": "f32"})
     results = list(compiled([value.numpy() for value in (*inputs[0], *inputs[1:])]).values())
     assert len(results) == 3
@@ -110,7 +110,7 @@ def test_torch_tensor_metadata_identity(mutate_clone, operation):
 
     model = torch.jit.script(Model())
     source = torch.arange(6, dtype=torch.float32).reshape(2, 3)
-    converted = ov.convert_model(model, example_input=source)
+    converted = ov.convert_model(model, dynamo=False, example_input=source)
     compiled = ov.Core().compile_model(converted, "CPU", {"INFERENCE_PRECISION_HINT": "f32"})
     results = list(compiled([source.numpy()]).values())
     expected = model(source.clone())
@@ -125,7 +125,7 @@ def test_torch_tensor_metadata_identity(mutate_clone, operation):
 def test_torch_list_member_metadata_preserves_views(operation):
     inputs = [torch.arange(6, dtype=torch.float32).reshape(2, 3), torch.ones(2, 3)]
     model = torch.jit.script(ListMetadataMutation(operation))
-    converted = ov.convert_model(model, example_input=(deepcopy(inputs),))
+    converted = ov.convert_model(model, dynamo=False, example_input=(deepcopy(inputs),))
     compiled = ov.Core().compile_model(converted, "CPU", {"INFERENCE_PRECISION_HINT": "f32"})
     cache, left, view = model(deepcopy(inputs))
     results = list(compiled([x.numpy() for x in inputs]).values())
@@ -181,7 +181,7 @@ def test_torch_container_metadata_mutation(mutation, right, update_other, nested
     inputs = (inputs,) if nested else inputs
     module = NestedContainerMetadataMutation if nested else ContainerMetadataMutation
     model = torch.jit.script(module(mutation, right, update_other))
-    converted = ov.convert_model(model, example_input=(deepcopy(inputs),))
+    converted = ov.convert_model(model, dynamo=False, example_input=(deepcopy(inputs),))
     compiled = ov.Core().compile_model(converted, "CPU", {"INFERENCE_PRECISION_HINT": "f32"})
     for columns in (3, 5):
         inputs = tuple(torch.randn(rows, columns, generator=generator) for _ in range(2))
@@ -237,7 +237,7 @@ def test_torch_container_input_mutation(container, nested, mutation):
     inputs = make_inputs(1)
     model = torch.jit.trace(ContainerMutation(nested, mutation), deepcopy(inputs),
                            strict=False, check_trace=False)
-    converted = ov.convert_model(model, example_input=deepcopy(inputs))
+    converted = ov.convert_model(model, dynamo=False, example_input=deepcopy(inputs))
     assert len(converted.inputs) == 3
     compiled = ov.Core().compile_model(converted, "CPU", {"INFERENCE_PRECISION_HINT": "f32"})
     for batch in (1, 2):
@@ -299,7 +299,7 @@ def test_torch_sequence_base_mutation(operation):
     generator = torch.Generator().manual_seed(42)
     data = torch.randn(2, 4, 3, generator=generator)
     model = torch.jit.trace(SequenceBaseMutation(operation), data)
-    converted = ov.convert_model(model, example_input=data)
+    converted = ov.convert_model(model, dynamo=False, example_input=data)
     converted.reshape({converted.input(0): ov.PartialShape([-1, 4, 3])})
     compiled = ov.Core().compile_model(converted, "CPU", {"INFERENCE_PRECISION_HINT": "f32"})
     for batch in (1, 2):
@@ -320,11 +320,11 @@ def test_torch_sequence_view_mutation(operation, capture):
     model = SequenceViewMutation(operation)
     if capture == "torchscript":
         model = torch.jit.trace(model, deepcopy(inputs))
-        converted = ov.convert_model(model, example_input=deepcopy(inputs))
+        converted = ov.convert_model(model, dynamo=False, example_input=deepcopy(inputs))
     else:
         batch = torch.export.Dim("batch", min=1)
         exported = torch.export.export(model, deepcopy(inputs), dynamic_shapes=({0: batch}, {0: batch}))
-        converted = ov.convert_model(exported)
+        converted = ov.convert_model(exported, dynamo=True)
     compiled = ov.Core().compile_model(converted, "CPU", {"INFERENCE_PRECISION_HINT": "f32"})
     for batch in (1, 2):
         inputs = (torch.randn(batch, 2, 3, generator=generator), torch.randn(batch, 4, 3, generator=generator))
@@ -343,7 +343,7 @@ def test_torch_chunk_cache_mutation():
     cache = [torch.randn(1, 4, 3, generator=generator) for _ in range(2)]
     inputs = source, cache
     model = torch.jit.trace(ChunkCacheMutation(), deepcopy(inputs), strict=False, check_trace=False)
-    converted = ov.convert_model(model, example_input=deepcopy(inputs))
+    converted = ov.convert_model(model, dynamo=False, example_input=deepcopy(inputs))
     compiled = ov.Core().compile_model(converted, "CPU", {"INFERENCE_PRECISION_HINT": "f32"})
     for batch in (1, 2):
         source = torch.randn(batch, 12, 3, generator=generator)

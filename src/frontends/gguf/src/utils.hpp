@@ -5,6 +5,7 @@
 #pragma once
 
 #include <memory>
+#include <string>
 #include <utility>
 
 #include "node_context.hpp"
@@ -20,6 +21,7 @@ class Model;
 
 namespace ov::op {
 namespace v0 {
+class Constant;
 class Parameter;
 }  // namespace v0
 namespace v3 {
@@ -29,6 +31,10 @@ class ShapeOf;
 
 namespace ov::frontend::gguf {
 
+inline constexpr char genai_soft_cap_removal_key[] = "gguf.allow_attention_soft_cap_removal";
+// IR serialization preserves node user-data strings.
+inline constexpr char genai_soft_cap_removal_rt_key[] = "user_datagguf.allow_attention_soft_cap_removal";
+
 void num_inputs_check(const NodeContext& context, size_t min_inputs, size_t max_inputs);
 
 /// \brief Resolve one combined or two explicit GLU inputs and apply the decoder's swapped flag.
@@ -37,6 +43,10 @@ std::pair<ov::Output<ov::Node>, ov::Output<ov::Node>> get_glu_inputs(const NodeC
 /// \brief Find a Parameter whose friendly name or output tensor names include `name`.
 /// Returns nullptr if the model has no such Parameter.
 std::shared_ptr<ov::op::v0::Parameter> find_parameter(const std::shared_ptr<ov::Model>& model, const std::string& name);
+
+void namespace_model_variables(const std::shared_ptr<ov::Model>& model, const std::string& prefix, bool restore);
+
+void namespace_model_boundaries(const std::shared_ptr<ov::Model>& model, const std::string& prefix, bool restore);
 
 /// \brief Read an integer string attribute from the model's `gguf_mmproj` rt_info; must be >= `minimum`.
 int64_t mmproj_int_metadata(const std::shared_ptr<ov::Model>& model, const std::string& key, int64_t minimum = 1);
@@ -63,8 +73,17 @@ std::shared_ptr<ov::Node> get_dimensions(const std::shared_ptr<ov::op::v3::Shape
 // Takes the Output rather than the node so a producer with several outputs keeps the right port.
 std::shared_ptr<ov::Node> get_dimensions(const ov::Output<ov::Node>& output, const std::vector<int>& dims);
 
+std::shared_ptr<ov::op::v0::Constant> i64s(const std::vector<int64_t>& values);
+
+// The static length of `axis` (negative counts from the end); fails conversion naming `what` otherwise.
+int64_t static_dim(const ov::Output<ov::Node>& value, int64_t axis, const char* what);
+
+ov::Output<ov::Node> to_type(const ov::Output<ov::Node>& value, const ov::element::Type& type);
+
 // x / max(sqrt(sum(x^2, -1)), eps), matching ggml's l2_norm.
 ov::Output<ov::Node> make_l2_norm(const ov::Output<ov::Node>& x, float eps);
+// x / sqrt(sum(x^2) + eps) over the last axis.
+ov::Output<ov::Node> make_l2_norm_eps_under_sqrt(const ov::Output<ov::Node>& x, float eps);
 
 ov::Output<ov::Node> apply_hadamard(const NodeContext& context, ov::Output<ov::Node> input, bool matrix_form = false);
 void decompose_hadamard(ov::Output<ov::Node> input);
