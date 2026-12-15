@@ -4,11 +4,13 @@
 
 #include <algorithm>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <vector>
 
 #include "assign_inst.h"
 #include "concatenation_inst.h"
+#include "condition_inst.h"
 #include "convert_color_inst.h"
 #include "fully_connected_inst.h"
 #include "mvn_inst.h"
@@ -18,34 +20,46 @@
 using namespace cldnn;
 
 namespace {
+// True if some user of the node is a concatenation optimized to work in place (the node is then a slot of its buffer).
+bool has_in_place_concat_user(const program_node& n) {
+    return std::ranges::any_of(n.get_users(), [](const program_node* u) {
+        return u->is_type<concatenation>() && u->can_be_optimized();
+    });
+}
+
 // oneDNN reads a padded input as a dense memory descriptor plus a start offset (onednn::get_offset).
 // Returns true if that can't describe the input's feature padding. The oneDNN reader needs a dense copy.
 bool onednn_reader_needs_copy(const program_node& reader, const layout& l, const engine& eng) {
     // OCL kernels read feature padding directly.
-    if (reader.get_preferred_impl_type() != impl_types::onednn)
+    if (reader.get_preferred_impl_type() != impl_types::onednn) {
         return false;
+    }
 
     // Dynamic shapes keep the padding.
-    if (l.is_dynamic() || l.data_padding.is_dynamic())
+    if (l.is_dynamic() || l.data_padding.is_dynamic()) {
         return false;
+    }
 
     // Without USM, gpu_buffer::get_onednn_memory() ignores the offset.
     // With batch > 1 the dense descriptor gives the wrong batch stride.
-    if (!eng.use_unified_shared_memory() || l.batch() > 1)
+    if (!eng.use_unified_shared_memory() || l.batch() > 1) {
         return true;
+    }
 
     // The slice is contiguous only if feature is the outermost dim after batch.
     const auto& dims_order = l.format.dims_order();
     auto outer_dim = std::find_if(dims_order.begin(), dims_order.end(), [](size_t dim) {
         return dim != 0;
     });
-    if (outer_dim == dims_order.end() || *outer_dim != 1)
+    if (outer_dim == dims_order.end() || *outer_dim != 1) {
         return true;
+    }
 
     // A block on any dim but feature that interleaves batch items breaks the offset.
     for (const auto& block : l.format.block_sizes()) {
-        if (block.first != 1)
+        if (block.first != 1) {
             return true;
+        }
     }
 
     // oneDNN needs a 64-byte aligned start.
@@ -57,18 +71,9 @@ bool onednn_reader_needs_copy(const program_node& reader, const layout& l, const
     return offset_bits % (64 * 8) != 0;
 }
 
-// An in-place concat writes this node's output into its buffer, which gives the output feature padding.
-bool writes_into_in_place_concat(const program_node& node) {
-    const auto& users = node.get_users();
-    return std::any_of(users.begin(), users.end(), [](const program_node* user) {
-        return user->is_type<concatenation>() && user->can_be_optimized();
-    });
-}
-
-// Users that are optimized out share this node's buffer and rely on its padding.
+// Optimized-out users can share this node's buffer and rely on its padding.
 bool has_in_place_user(const program_node& node) {
-    const auto& users = node.get_users();
-    return std::any_of(users.begin(), users.end(), [](const program_node* user) {
+    return std::ranges::any_of(node.get_users(), [](const program_node* user) {
         return user->can_be_optimized();
     });
 }
@@ -132,7 +137,7 @@ void eliminate_pad_for_onednn_impl(program& p, program_node& node) {
                 }
 
                 const bool remove_feature_padding =
-                    feature_padding && writes_into_in_place_concat(input) && onednn_reader_needs_copy(node, in_layout, p.get_engine());
+                    feature_padding && has_in_place_concat_user(input) && onednn_reader_needs_copy(node, in_layout, p.get_engine());
 
                 if (spatial_padding || batch_padding || remove_feature_padding) {
                     cldnn::layout layout_wo_padding = in_layout;
@@ -141,6 +146,7 @@ void eliminate_pad_for_onednn_impl(program& p, program_node& node) {
                         layout_wo_padding.data_padding._lower_size[1] = in_layout.data_padding._lower_size[1];
                         layout_wo_padding.data_padding._upper_size[1] = in_layout.data_padding._upper_size[1];
                     }
+                    // In-place users rely on the producer padding to address the shared buffer.
                     if (input.is_type<reorder>() && !has_in_place_user(input)) {
                         input.set_output_padding(padding());
                         input.set_output_layout(layout_wo_padding, false, port);
@@ -155,6 +161,62 @@ void eliminate_pad_for_onednn_impl(program& p, program_node& node) {
         }
 
         return;
+    }
+}
+
+// condition passes its input buffers as they are to the parameters of the branch programs, and input_layout_inst::set_data()
+// requires them to be in the layout of the parameter. Reorder each input to the format and padding of the branch parameter it
+// is mapped to (the default format without padding for bodies built by the plugin), e.g. an output in a blocked format or
+// padded for another user.
+void reorder_condition_inputs(program& p, condition_node& node) {
+    for (size_t idx = 0; idx < node.get_dependencies().size(); idx++) {
+        const auto [input, port] = node.get_dependency_with_port(idx);
+        const auto& in_layout = input->get_output_layout(false, port);
+        if (in_layout.is_dynamic()) {
+            continue;
+        }
+
+        // Layout of the static branch parameters the input is mapped to: set_data() doesn't check dynamic ones, and the
+        // predicate is not mapped.
+        std::optional<layout> param_layout;
+        for (const auto* branch : {&node.get_branch_true(), &node.get_branch_false()}) {
+            const auto it = branch->input_map.find(input->id());
+            if (it == branch->input_map.end() || !branch->inner_program->has_node(it->second)) {
+                continue;
+            }
+            const auto& branch_layout = branch->inner_program->get_node(it->second).get_output_layout();
+            if (branch_layout.is_dynamic()) {
+                continue;
+            }
+            if (param_layout) {
+                OPENVINO_ASSERT(param_layout->format == branch_layout.format && param_layout->data_padding == branch_layout.data_padding,
+                                "[GPU] Input ",
+                                input->id(),
+                                " of condition ",
+                                node.id(),
+                                " is mapped to branch parameters with different layouts: ",
+                                param_layout->to_short_string(),
+                                " and ",
+                                branch_layout.to_short_string());
+            }
+            param_layout = branch_layout;
+        }
+        if (!param_layout) {
+            continue;
+        }
+
+        auto expected_layout = in_layout;
+        expected_layout.format = param_layout->format;
+        expected_layout.data_padding = param_layout->data_padding;
+        if (in_layout == expected_layout) {
+            continue;
+        }
+
+        auto new_reorder =
+            std::make_shared<reorder>(input->id() + "_reorder_" + node.id() + "_p" + std::to_string(idx), input_info(input->id(), port), expected_layout);
+        auto& new_reorder_node = p.get_or_create(new_reorder);
+        p.add_intermediate(new_reorder_node, node, idx);
+        new_reorder_node.recalc_output_layouts(false);
     }
 }
 }  // namespace
@@ -245,14 +307,16 @@ void add_required_reorders::run(program& p) {
         // If usr is assign and input and output data types are different
         // add reorder with usr's output data type between dep and usr
         if (usr->is_type<assign>()) {
-            auto& dep = usr->get_dependency(0);
-            auto dep_layout = dep.get_output_layout();
+            // The assigned value can be any output of a multi-output producer (e.g. a QSA indexer state).
+            const auto [dep, port] = usr->get_dependency_with_port(0);
+            auto dep_layout = dep->get_output_layout(true, port);
             auto out_layout = usr->get_output_layout();
             bool required_reorder = out_layout.data_type != dep_layout.data_type;
             if (required_reorder) {
-                auto new_reorder = std::make_shared<reorder>(dep.id() + "_reorder_" + usr->id(), dep.id(), out_layout.format, out_layout.data_type);
+                auto new_reorder =
+                    std::make_shared<reorder>(dep->id() + "_reorder_" + usr->id(), input_info(dep->id(), port), out_layout.format, out_layout.data_type);
                 auto& new_reorder_node = p.get_or_create(new_reorder);
-                p.add_intermediate(new_reorder_node, *usr, dep);
+                p.add_intermediate(new_reorder_node, *usr, 0);
                 new_reorder_node.recalc_output_layouts(false);
             }
         }
@@ -317,6 +381,10 @@ void add_required_reorders::run(program& p) {
                     new_reorder_node.recalc_output_layout(false);
                 }
             }
+        }
+
+        if (usr->is_type<condition>()) {
+            reorder_condition_inputs(p, usr->as<condition>());
         }
 
         // Remove padded-inputs in spatial axes not to use ref kernel which causes huge perf drop

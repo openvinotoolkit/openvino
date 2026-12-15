@@ -360,7 +360,7 @@ class TestMaxPoolDynamicKernel(PytorchLayerTest):
         # kernel reaches the frontend and the conversion guard fires (a static axis would const-fold
         # to [3, 20] and hit the static MaxPool path). The guard raises OpConversionFailure.
         with pytest.raises(ov.frontend.OpConversionFailure):
-            ov.convert_model(scripted, example_input=(example,),
+            ov.convert_model(scripted, dynamo=False, example_input=(example,),
                              input=[ov.PartialShape([1, 8, 15, -1])])
 
     @pytest.mark.nightly
@@ -381,7 +381,7 @@ class TestMaxPoolDynamicKernel(PytorchLayerTest):
         # Dynamic last axis keeps both the kernel and the stride runtime values, so the non-default
         # dynamic stride reaches the frontend and the conversion guard fires.
         with pytest.raises(ov.frontend.OpConversionFailure):
-            ov.convert_model(scripted, example_input=(example,),
+            ov.convert_model(scripted, dynamo=False, example_input=(example,),
                              input=[ov.PartialShape([1, 8, 15, -1])])
 
     @pytest.mark.nightly
@@ -400,7 +400,7 @@ class TestMaxPoolDynamicKernel(PytorchLayerTest):
         example = torch.randn(1, 128, 40, 64, dtype=torch.float32)
         scripted = torch.jit.trace(aten_max_pool_partial(), example)
         # Dynamic last axis keeps the kernel a runtime value, so the dynamic-kernel guard is emitted.
-        ov_model = ov.convert_model(scripted, example_input=(example,),
+        ov_model = ov.convert_model(scripted, dynamo=False, example_input=(example,),
                                     input=[ov.PartialShape([1, 128, 40, -1])])
         op_types = [n.get_type_name() for n in ov_model.get_ordered_ops()]
         assert "ReduceMax" in op_types, f"expected the dynamic-kernel branch; ops: {op_types}"
@@ -424,7 +424,7 @@ class TestMaxPoolDynamicKernel(PytorchLayerTest):
         example = torch.randn(1, 128, 40, 64, dtype=torch.float32)
         scripted = torch.jit.trace(aten_max_pool_dyn(), example)
         # Dynamic last axis -> the kernel stays a runtime ShapeOf value at conversion time.
-        ov_model = ov.convert_model(scripted, example_input=(example,),
+        ov_model = ov.convert_model(scripted, dynamo=False, example_input=(example,),
                                     input=[ov.PartialShape([1, 128, 40, -1])])
         op_types = [n.get_type_name() for n in ov_model.get_ordered_ops()]
         assert "ReduceMax" in op_types, f"expected the dynamic-kernel ReduceMax branch; ops: {op_types}"
@@ -451,7 +451,7 @@ class TestMaxPoolDynamicKernel(PytorchLayerTest):
         # Pass the module (not a pre-traced ScriptModule) with a fully static input so the shape
         # propagates to x.size(3); the deferred resolver must then produce a plain MaxPool.
         ov_model = ov.convert_model(model, example_input=example,
-                                    input=[ov.PartialShape([1, 128, 40, 64])])
+                                    input=[ov.PartialShape([1, 128, 40, 64])], dynamo=False)
         op_types = [n.get_type_name() for n in ov_model.get_ordered_ops()]
         assert "MaxPool" in op_types, f"expected the folded static MaxPool; ops: {op_types}"
         assert "ReduceMax" not in op_types, f"ReduceMax fallback must not be present; ops: {op_types}"
@@ -482,7 +482,7 @@ class TestMaxPoolDynamicKernel(PytorchLayerTest):
         example = torch.randn(1, 8, 12, 16, dtype=torch.float32)
         model = aten_max_pool_dyn_stride().eval()
         ov_model = ov.convert_model(model, example_input=example,
-                                    input=[ov.PartialShape([1, 8, 12, 16])])
+                                    input=[ov.PartialShape([1, 8, 12, 16])], dynamo=False)
         op_types = [n.get_type_name() for n in ov_model.get_ordered_ops()]
         assert "MaxPool" in op_types, f"expected the folded static MaxPool; ops: {op_types}"
         assert "ReduceMax" not in op_types, f"ReduceMax fallback must not be present; ops: {op_types}"

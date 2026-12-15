@@ -34,6 +34,9 @@ set(GPU_UNIT_TESTS_CHECK_SOURCES_EXCLUDE_FILES)
 if(NOT ENABLE_ONEDNN_FOR_GPU)
     list(APPEND GPU_UNIT_TESTS_CHECK_SOURCES_EXCLUDE_FILES ${GPU_UNIT_TESTS_ONEDNN_SRCS})
 endif()
+if(NOT ENABLE_MLIR_FOR_GPU)
+    list(APPEND GPU_UNIT_TESTS_CHECK_SOURCES_EXCLUDE_FILES ${GPU_UNIT_TESTS_MLIR_SRCS})
+endif()
 if(NOT OV_GPU_TESTS_RT STREQUAL "OCL")
     list(APPEND GPU_UNIT_TESTS_CHECK_SOURCES_EXCLUDE_FILES ${GPU_UNIT_TESTS_OCL_RT_SRCS})
 endif()
@@ -66,6 +69,7 @@ ov_add_test_target(
         ${TEST_COMMON_INCLUDE_DIR}
     LINK_LIBRARIES
         openvino_intel_gpu_graph
+        openvino::pugixml
         gtest
         gtest_main
         gflags
@@ -81,11 +85,6 @@ ov_add_test_target(
 
 ov_set_threading_interface_for(${TARGET_NAME})
 ov_gpu_set_runtime_interface_for(${TARGET_NAME} RUNTIME ${OV_GPU_TESTS_RT})
-
-# Workaround to avoid warnings during LTO build
-if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-    set_target_properties(${TARGET_NAME} PROPERTIES LINK_FLAGS_RELEASE "-Wno-error=maybe-uninitialized -Wno-maybe-uninitialized -Wno-stringop-overflow")
-endif()
 
 set_target_properties(${TARGET_NAME} PROPERTIES INTERPROCEDURAL_OPTIMIZATION_RELEASE ${ENABLE_LTO})
 

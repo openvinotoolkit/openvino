@@ -5,13 +5,17 @@
 #include "op_table.hpp"
 #include "openvino/op/abs.hpp"
 #include "openvino/op/add.hpp"
+#include "openvino/op/broadcast.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/convert_like.hpp"
 #include "openvino/op/convolution.hpp"
 #include "openvino/op/divide.hpp"
 #include "openvino/op/floor_mod.hpp"
 #include "openvino/op/gather.hpp"
+#include "openvino/op/gather_elements.hpp"
 #include "openvino/op/greater.hpp"
+#include "openvino/op/greater_eq.hpp"
 #include "openvino/op/group_conv.hpp"
 #include "openvino/op/interpolate.hpp"
 #include "openvino/op/less.hpp"
@@ -30,6 +34,7 @@
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/unsqueeze.hpp"
+#include "transformations/rt_info/disable_precision_conversion.hpp"
 #include "utils.hpp"
 
 namespace ov::frontend::gguf::op {
@@ -94,6 +99,37 @@ ov::Output<ov::Node> antialiased_bilinear(const ov::Output<ov::Node>& input,
 }
 }  // namespace
 
+OutputVector translate_unary_step(const NodeContext& context) {
+    num_inputs_check(context, 1, 1);
+    const auto input = context.get_input(0);
+    auto zero = ov::op::v0::Constant::create(input.get_element_type(), {}, {0});
+    auto result = std::make_shared<ov::op::v0::Convert>(std::make_shared<ov::op::v1::Greater>(input, zero),
+                                                        input.get_element_type());
+    return rename_outputs_with_suffix({result}, context.get_name());
+}
+
+OutputVector translate_conv_transpose_1d(const NodeContext& context) {
+    num_inputs_check(context, 2, 2);
+    const auto stride = context.get_attribute<int64_t>("stride");
+    FRONT_END_OP_CONVERSION_CHECK(stride > 0, "CONV_TRANSPOSE_1D requires a positive stride");
+    auto w = context.get_input(0), x = context.get_input(1);
+    FRONT_END_OP_CONVERSION_CHECK(w.get_partial_shape().rank() == 3 && x.get_partial_shape().rank() == 3,
+                                  "CONV_TRANSPOSE_1D expects [IC,OC,K] weights and [B,IC,T] input");
+    if (w.get_element_type() != x.get_element_type())
+        w = std::make_shared<ov::op::v1::ConvertLike>(w, x);
+    // The ARM CPU 1D decomposition loses kernel reversal; see openvinotoolkit/openvino#39000.
+    const auto axis = i64_const({2});
+    auto convolution =
+        std::make_shared<ov::op::v1::ConvolutionBackpropData>(std::make_shared<ov::op::v0::Unsqueeze>(x, axis),
+                                                              std::make_shared<ov::op::v0::Unsqueeze>(w, axis),
+                                                              ov::Strides{1, size_t(stride)},
+                                                              ov::CoordinateDiff{0, 0},
+                                                              ov::CoordinateDiff{0, 0},
+                                                              ov::Strides{1, 1});
+    auto result = std::make_shared<ov::op::v0::Squeeze>(convolution, axis);
+    return rename_outputs_with_suffix({result}, context.get_name());
+}
+
 OutputVector translate_upscale(const NodeContext& context) {
     num_inputs_check(context, 2, 2);
     const int flags = context.get_attribute<int>("interpolation_mode", 1);
@@ -138,24 +174,34 @@ OutputVector translate_conv_2d(const NodeContext& context) {
         w = std::make_shared<ov::op::v0::Convert>(w, ov::element::f32);
     if (x.get_element_type() != ov::element::f32)
         x = std::make_shared<ov::op::v0::Convert>(x, ov::element::f32);
+    const auto strides = ov::Strides{size_t(p[1]), size_t(p[0])};
+    const auto pads = ov::CoordinateDiff{std::ptrdiff_t(p[3]), std::ptrdiff_t(p[2])};
+    const auto dilation = ov::Strides{size_t(p[5]), size_t(p[4])};
+    const auto auto_pad =
+        context.get_attribute<bool>("same_padding", false) ? ov::op::PadType::SAME_UPPER : ov::op::PadType::EXPLICIT;
     if (context.get_attribute<bool>("depthwise", false)) {
-        w = std::make_shared<ov::op::v0::Unsqueeze>(w, i64_const({1}));
-        return rename_outputs_with_suffix({std::make_shared<ov::op::v1::GroupConvolution>(
-                                              x,
-                                              w,
-                                              ov::Strides{size_t(p[1]), size_t(p[0])},
-                                              ov::CoordinateDiff{std::ptrdiff_t(p[3]), std::ptrdiff_t(p[2])},
-                                              ov::CoordinateDiff{std::ptrdiff_t(p[3]), std::ptrdiff_t(p[2])},
-                                              ov::Strides{size_t(p[5]), size_t(p[4])})},
-                                          context.get_name());
+        const auto shape = w.get_partial_shape();
+        FRONT_END_OP_CONVERSION_CHECK(shape.rank() == 4 && shape[1] == 1,
+                                      "Depthwise CONV_2D expects [channels, 1, height, width] weights");
+        w = std::make_shared<ov::op::v0::Unsqueeze>(w, i64_const({2}));
+        return rename_outputs_with_suffix(
+            {std::make_shared<ov::op::v1::GroupConvolution>(x, w, strides, pads, pads, dilation, auto_pad)},
+            context.get_name());
+    }
+    const auto weight_type = context.get_input(0).get_element_type();
+    if (context.get_attribute<bool>("im2col_precision_f16", false) &&
+        (weight_type == ov::element::f32 || weight_type == ov::element::f16)) {
+        const auto round_operand = [](const ov::Output<ov::Node>& operand) {
+            auto narrow = std::make_shared<ov::op::v0::Convert>(operand, ov::element::f16);
+            // ggml's F16 im2col rounds both operands before the F32 dot product.
+            ov::disable_conversion(narrow, ov::element::f16, ov::element::f32);
+            return std::make_shared<ov::op::v0::Convert>(narrow, ov::element::f32);
+        };
+        x = round_operand(x);
+        w = round_operand(w);
     }
     return rename_outputs_with_suffix(
-        {std::make_shared<ov::op::v1::Convolution>(x,
-                                                   w,
-                                                   ov::Strides{size_t(p[1]), size_t(p[0])},
-                                                   ov::CoordinateDiff{std::ptrdiff_t(p[3]), std::ptrdiff_t(p[2])},
-                                                   ov::CoordinateDiff{std::ptrdiff_t(p[3]), std::ptrdiff_t(p[2])},
-                                                   ov::Strides{size_t(p[5]), size_t(p[4])})},
+        {std::make_shared<ov::op::v1::Convolution>(x, w, strides, pads, pads, dilation, auto_pad)},
         context.get_name());
 }
 
@@ -221,8 +267,32 @@ OutputVector translate_win_unpart(const NodeContext& context) {
 
 OutputVector translate_get_rel_pos(const NodeContext& context) {
     num_inputs_check(context, 2, 2);
-    FRONT_END_OP_CONVERSION_CHECK(context.get_op_case() == 1, "Indexed relative positions require case 1");
     using namespace ov::op;
+    if (context.get_op_case() == 2) {
+        // Per-query distance table [B, H, T, extent + 1] gathered by query-key distance [B, 1, T, K]:
+        // distances outside [0, extent) select the fallback column `extent`.
+        const auto table = context.get_input(0);
+        auto distance = context.get_input(1);
+        if (distance.get_element_type() != ov::element::i64)
+            distance = std::make_shared<v0::Convert>(distance, ov::element::i64);
+        const auto& table_shape = table.get_partial_shape();
+        FRONT_END_OP_CONVERSION_CHECK(table_shape.rank() == 4 && table_shape[1].is_static(),
+                                      "Relative distance gather requires a rank-4 table with static heads");
+        const auto extent = i64_const({context.get_attribute<int64_t>("relative_extent")});
+        auto valid = std::make_shared<v1::LogicalAnd>(std::make_shared<v1::GreaterEqual>(distance, i64_const({0})),
+                                                      std::make_shared<v1::Less>(distance, extent));
+        auto indices = std::make_shared<v1::Select>(valid, distance, extent);
+        auto distance_shape = std::make_shared<v3::ShapeOf>(distance);
+        auto shape = std::make_shared<v0::Concat>(
+            OutputVector{std::make_shared<v8::Gather>(distance_shape, i64_const({0}), i64_const({0})),
+                         i64_const({table_shape[1].get_length()}),
+                         std::make_shared<v8::Gather>(distance_shape, i64_const({2, 3}), i64_const({0}))},
+            0);
+        return rename_outputs_with_suffix(
+            {std::make_shared<v6::GatherElements>(table, std::make_shared<v3::Broadcast>(indices, shape), 3)},
+            context.get_name());
+    }
+    FRONT_END_OP_CONVERSION_CHECK(context.get_op_case() == 1, "Indexed relative positions require case 1 or 2");
     auto table = context.get_input(0), indices = context.get_input(1);
     const auto& c = i64_const;
     // The table is a weight, so its width is known at conversion time.

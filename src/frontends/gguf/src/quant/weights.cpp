@@ -2,16 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-// Weight node construction for the native GGUF path. Quantized weights become a
-// low-bitness compressed decompression subgraph (u4 for 4-bit, u8 for 8-bit; OpenVINO
-// supports every GGUF bitness used here except 3-bit). Adapted from the genai gguf_utils
-// make_int4/int8_weights helpers, working from the parser's compressed tensors
-// (.weight u32-packed + .scales f16 + .biases f16).
+// Weight node construction and decompression for native and supplied-cgraph GGUF weights.
 
 #include "weights.hpp"
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -87,7 +84,7 @@ WeightFormat get_weight_format(GgufTensorType qtype) {
     case GGUF_TYPE_Q4_0:
         return {FillKind::SYMMETRIC, 32, ov::element::i4};
     case GGUF_TYPE_Q3_K:
-        return {FillKind::SYMMETRIC, 16, ov::element::i4};
+        return {FillKind::SYMMETRIC, 16, ov::element::u3};
     case GGUF_TYPE_Q5_0:
     case GGUF_TYPE_Q8_0:
     case GGUF_TYPE_Q8_1:
@@ -123,6 +120,9 @@ WeightFormat get_weight_format(GgufTensorType qtype,
                                const ov::Tensor& zero_point,
                                const std::string& name) {
     const auto format = get_weight_format(qtype);
+    if (qtype == GGUF_TYPE_Q3_K && weight.get_element_type() == ov::element::i4) {
+        return WeightFormat{FillKind::SYMMETRIC, 16, ov::element::i4};
+    }
     if (qtype != GGUF_TYPE_Q5_K) {
         return format;
     }
@@ -182,7 +182,8 @@ std::shared_ptr<ov::Node> make_compressed(const WeightTensors& tensors, ov::elem
     // Tensor copies share their shape metadata. View each buffer through a Constant
     // without reshaping the caller's tensors: tied K/V projections reuse them.
     auto scales_node = make_shared_constant(tensors.scales.get_element_type(), scale_shape, tensors.scales);
-    auto zp_node = tensors.zero_point
+    auto zp_node = et == ov::element::u3 ? ov::op::v0::Constant::create(ov::element::u8, {}, {4})
+                   : tensors.zero_point
                        ? make_shared_constant(tensors.zero_point.get_element_type(), scale_shape, tensors.zero_point)
                        : nullptr;
     if (et == ov::element::u2 && tensors.zero_point) {
@@ -330,7 +331,7 @@ void dequant_extracted_row_to_f32(const WeightTensors& tensors, size_t r, size_t
             }
         } else {
             // u32-packed 4-bit, 8 nibbles per u32. With a zero-point (Q4_1/Q4_K) the nibbles are
-            // unsigned u4; without one (Q4_0 XOR-encoded, Q3_K centered) they are signed i4.
+            // unsigned u4; without one (Q4_0 XOR-encoded) they are signed i4.
             const auto* packed = static_cast<const uint32_t*>(weight.data()) + r * (cols / 8) + (g * group) / 8;
             for (size_t k = 0; k < group; ++k) {
                 const int nib = static_cast<int>((packed[k / 8] >> ((k % 8) * 4)) & 0xF);
@@ -372,13 +373,12 @@ bool is_embedding_or_output(const std::string& name) {
 // Decide whether a weight is requantized to Q8_0_C, mirroring llama.cpp's
 // ggml_openvino_get_requant_type for the CPU/GPU (non-NPU) path.
 bool needs_q8_0_c_requant(const std::string& name, GgufTensorType qtype) {
-    return qtype != GGUF_TYPE_Q1_0 && qtype != GGUF_TYPE_Q8_1 &&
+    return qtype != GGUF_TYPE_Q1_0 && qtype != GGUF_TYPE_Q3_K && qtype != GGUF_TYPE_Q8_1 &&
            (is_embedding_or_output(name) || qtype == GGUF_TYPE_Q5_K);
 }
 
-// Keep an exact-decode escape hatch for strict validation against ggml's original Q4_K / Q4_1 values.
-// Production leaves this unset and uses the compressed-FC-friendly u4 requantization.
-bool q4_k_f16_zero_point_enabled() {
+// Keep fractional zero points for strict Q4_K / Q4_1 / Q5_K validation.
+bool fractional_zero_point_enabled() {
     // Read once: this sits on a per-tensor path (gguf_zero_point_type is consulted for every
     // asymmetric weight, twice per tensor during parsing).
     static const bool enabled = [] {
@@ -626,7 +626,7 @@ void normalize_u2_zero_points(const std::shared_ptr<ov::Model>& model) {
 }
 
 bool native_q5_k_is_symmetric(const std::string& name) {
-    return !is_embedding_or_output(name) && ov::util::ends_with(name, ".weight");
+    return !fractional_zero_point_enabled() && !is_embedding_or_output(name) && ov::util::ends_with(name, ".weight");
 }
 
 void notify_lossy_weight_approximation(LossyWeightApproximation kind) {
@@ -641,6 +641,7 @@ void notify_lossy_weight_approximation(LossyWeightApproximation kind) {
     static std::once_flag zero_point_once;
     static std::once_flag q5_k_zero_point_once;
     static std::once_flag q5_k_symmetric_once;
+    static std::once_flag expert_q8_0_once;
 
     switch (kind) {
     case LossyWeightApproximation::Q8_0_C_REQUANT:
@@ -670,6 +671,15 @@ void notify_lossy_weight_approximation(LossyWeightApproximation kind) {
                       << std::endl;
         });
         break;
+    case LossyWeightApproximation::EXPERT_Q8_0_REQUANT:
+        std::call_once(expert_q8_0_once, [] {
+            std::cerr << "[GGUF] accuracy notice: Q6_K / Q5_1 MoE expert weights are faithfully decoded and "
+                         "requantized to symmetric int8 with one f16 scale per 32 weights, the grouping GPU expert "
+                         "matmuls require. This adds quantization error, so results may differ slightly from the "
+                         "original GGUF weights. Reported once per process."
+                      << std::endl;
+        });
+        break;
     case LossyWeightApproximation::Q5_K_REQUANT:
         std::call_once(q5_k_zero_point_once, [] {
             std::cerr << "[GGUF] accuracy notice: Q5_K weights are faithfully decoded and requantized group-wise "
@@ -683,25 +693,84 @@ void notify_lossy_weight_approximation(LossyWeightApproximation kind) {
 }
 
 ov::element::Type gguf_zero_point_type(const std::string& name, GgufTensorType qtype) {
+    return gguf_zero_point_type(name, qtype, fractional_zero_point_enabled());
+}
+
+ov::element::Type gguf_zero_point_type(const std::string& name, GgufTensorType qtype, bool fractional_zero_point) {
     // The CPU compressed-FullyConnected fast path only folds the dequant when the zero-point is an
     // INTEGER constant; a fractional f16 one leaves a ~2x slower kernel, and the GPU oneDNN FC
     // rejects it. Q4_K and Q4_1 matmul weights are decoded and requantized to an OpenVINO u4 grid
     // and Q5_K ones to a u8 grid, all with an integer zero-point. Strict oracle validation can
-    // request the faithful f16 zero-point of both u4 formats via OV_GGUF_Q4_K_ZP_F16. Q2_0's zero-point is exactly
+    // request fractional f16 zero-points for these formats via OV_GGUF_Q4_K_ZP_F16. Q2_0's zero-point is exactly
     // 1, so u8 is faithful there. Other asymmetric formats keep f16 because their zero-point can
     // exceed u8 range. token_embd/output keep a faithful f16 zero-point.
     if (qtype == GGUF_TYPE_Q2_0) {
         return ov::element::u8;
     }
-    const bool requantized = qtype == GGUF_TYPE_Q5_K ||
-                             ((qtype == GGUF_TYPE_Q4_K || qtype == GGUF_TYPE_Q4_1) && !q4_k_f16_zero_point_enabled());
+    const bool requantized =
+        (qtype == GGUF_TYPE_Q4_K || qtype == GGUF_TYPE_Q4_1 || qtype == GGUF_TYPE_Q5_K) && !fractional_zero_point;
     return requantized && !is_embedding_or_output(name) ? ov::element::u8 : ov::element::f16;
 }
+
+namespace {
+
+// GPU GatherMatmul runs non-4-bit expert weights through oneDNN grouped matmul, which needs
+// scale groups that are multiples of 32 and integer zero points. Q6_K (group 16) and Q5_1
+// (fractional f16 zero point) experts are re-quantized to Q8_0 (i8, group 32).
+bool needs_expert_q8_0_requant(const WeightTensors& t, GgufTensorType qtype, const std::string& name) {
+    if (name.find("_exps") == std::string::npos || !t.weight || !t.scales)
+        return false;
+    const auto et = t.weight.get_element_type();
+    if (et != ov::element::i8 && et != ov::element::u8)
+        return false;
+    const bool fractional_zp = t.zero_point && t.zero_point.get_element_type() == ov::element::f16;
+    return qtype == GGUF_TYPE_Q6_K || (qtype == GGUF_TYPE_Q5_1 && fractional_zp);
+}
+
+WeightTensors requantize_extracted_q8_0_groups(const WeightTensors& t) {
+    notify_lossy_weight_approximation(LossyWeightApproximation::EXPERT_Q8_0_REQUANT);
+    const auto& shape = t.weight.get_shape();
+    const size_t cols = shape.back();
+    const size_t rows = ov::shape_size(shape) / cols;
+    OPENVINO_ASSERT(cols % 32 == 0, "[GGUF] Q8_0 expert requant needs cols divisible by 32");
+    auto scale_shape = shape;
+    scale_shape.back() = cols / 32;
+    WeightTensors out;
+    out.weight = ov::Tensor(ov::element::i8, shape);
+    out.scales = ov::Tensor(ov::element::f16, scale_shape);
+    auto* w = out.weight.data<int8_t>();
+    auto* s = out.scales.data<ov::float16>();
+    ov::parallel_for(rows, [&](size_t r) {
+        thread_local std::vector<float> rowf;
+        rowf.resize(cols);
+        dequant_extracted_row_to_f32(t, r, cols, rowf.data());
+        for (size_t g = 0; g < cols / 32; ++g) {
+            const float* x = rowf.data() + g * 32;
+            float amax = 0.0f;
+            for (size_t k = 0; k < 32; ++k)
+                amax = std::max(amax, std::abs(x[k]));
+            const float d = amax / 127.0f;
+            const float id = d != 0.0f ? 1.0f / d : 0.0f;
+            s[r * (cols / 32) + g] = ov::float16(d);
+            for (size_t k = 0; k < 32; ++k)
+                w[r * cols + g * 32 + k] = static_cast<int8_t>(std::lround(x[k] * id));
+        }
+    });
+    return out;
+}
+
+}  // namespace
 
 std::shared_ptr<ov::Node> make_weight_node(const WeightTensors& tensors,
                                            GgufTensorType qtype,
                                            const std::string& name) {
     OPENVINO_ASSERT(tensors.weight, "[GGUF] missing weight tensor: ", name);
+    if (needs_expert_q8_0_requant(tensors, qtype, name)) {
+        // Keep the source's explicit f32 arithmetic: an f16 multiply can overflow finite weights.
+        auto node = make_compressed(requantize_extracted_q8_0_groups(tensors), ov::element::i8, true);
+        node->set_friendly_name(name);
+        return node;
+    }
     const auto format = get_weight_format(qtype, tensors.weight, tensors.zero_point, name);
     OPENVINO_ASSERT(!format.has_scales() || tensors.scales, "[GGUF] missing scales tensor: ", name);
     OPENVINO_ASSERT(!format.has_zero_point() || tensors.zero_point, "[GGUF] missing zero-point tensor: ", name);
@@ -731,13 +800,13 @@ std::shared_ptr<ov::Node> make_weight_node(const WeightTensors& tensors,
     } else {
         const auto node_et = format.node_element_type();
         // Explicit f32 arithmetic instead of the low-precision decomposition when:
-        //  - Q6_K/Q8_1, to preserve the reference dequantization accuracy; or
+        //  - Q3_K/Q6_K/Q8_1, to preserve the reference dequantization accuracy; or
         //  - a 4-/8-bit weight carries a FRACTIONAL f16 zero-point, which cannot fold into a
         //    compressed FullyConnected anyway, so the exact f32 form costs nothing.
         // The 2-bit formats (Q2_K/Q2_0) always stay on the decomposition.
         const bool fractional_zp = tensors.zero_point && tensors.zero_point.get_element_type() == ov::element::f16;
-        const bool explicit_f32 =
-            qtype == GGUF_TYPE_Q6_K || qtype == GGUF_TYPE_Q8_1 || (fractional_zp && node_et.bitwidth() >= 4);
+        const bool explicit_f32 = node_et == ov::element::u3 || qtype == GGUF_TYPE_Q6_K || qtype == GGUF_TYPE_Q8_1 ||
+                                  (fractional_zp && node_et.bitwidth() >= 4);
         node = make_compressed(tensors, node_et, explicit_f32);
     }
     node->set_friendly_name(name);
@@ -870,7 +939,9 @@ std::shared_ptr<ov::Node> make_weight_node(const ov::Tensor& data,
         return build_q8_0_c_node(rq_weights, rq_scales, rows, cols);
     }
 
-    const auto format = get_weight_format(qtype);
+    const auto format = qtype == GGUF_TYPE_Q3_K && q3_k_keeps_i4(name)
+                            ? WeightFormat{FillKind::SYMMETRIC, 16, ov::element::i4}
+                            : get_weight_format(qtype);
     switch (format.fill) {
     case FillKind::MXFP4: {
         // 2D here means a bare MXFP4 tensor from the llama.cpp cgraph path (e.g. test-backend-ops
