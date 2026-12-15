@@ -9,7 +9,9 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <sstream>
+#include <unordered_set>
 
 #include "bagel_infer_request.hpp"
 #include "intel_npu/config/npuw.hpp"
@@ -234,8 +236,6 @@ std::size_t fold_key_padding_mask(const std::shared_ptr<ov::Model>& model) {
     return count;
 }
 
-// Redirects present.* Results from Concat(past_key_values.*, new_kv) to new_kv alone: the past rows are
-// already held by the caller and reassembled on crop, avoiding [1, K, P+S, D] device output buffers
 std::size_t output_new_kv_only(const std::shared_ptr<ov::Model>& model) {
     std::size_t count = 0;
     for (const auto& result : model->get_results()) {

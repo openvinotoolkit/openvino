@@ -331,8 +331,8 @@ TEST_F(BagelInferRequestTest, AttentionMaskIsRemappedToThePaddedLayout) {
         std::size_t seq, kv, gen, padded_seq, padded_kv;
         bool fold;
     };
-    // Several generation tokens get the mask folded (including with padded KV slots, masked with -kFoldedMaskBiasLimit).
-    // A dummy token keeps the variant with the mask input
+    // Several generation tokens get the mask folded (including with padded KV slots, masked with
+    // -kFoldedMaskBiasLimit). A dummy token keeps the variant with the mask input
     for (const auto& c : {Case{2, 3, 0, 4, 4, false}, Case{3, 6, 2, 3, 8, true}, Case{4, 4, 2, 4, 4, true}}) {
         const auto inputs = make_lm_inputs(c.seq, c.kv, c.gen);
         run(inputs);

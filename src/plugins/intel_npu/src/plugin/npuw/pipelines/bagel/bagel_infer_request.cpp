@@ -276,8 +276,8 @@ void ov::npuw::BagelInferRequest::infer_language_model() {
 
     // Generation variants fold the mask into the attention whenever the real mask entries fit without clamping;
     // padded KV slots have zeroed keys/values, so -kFoldedMaskBiasLimit suppresses them cleanly in softmax
-    const bool fold = m_compiled_model->folds_mask(n_gen) &&
-                      ov::npuw::bagel::mask_can_be_folded(mask->data<const float>(), S, P + S);
+    const bool fold =
+        m_compiled_model->folds_mask(n_gen) && ov::npuw::bagel::mask_can_be_folded(mask->data<const float>(), S, P + S);
     auto& variant = variant_for(m_compiled_model->lm_variant({Sb, n_gen, Pb, fold}));
 
     const auto zero = [](const ov::SoPtr<ov::ITensor>& t) {
