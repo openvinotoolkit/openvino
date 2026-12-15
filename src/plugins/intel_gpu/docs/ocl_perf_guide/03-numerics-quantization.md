@@ -264,7 +264,9 @@ vb[cd][u*2+0] = as_int(deq4.lo);  vb[cd][u*2+1] = as_int(deq4.hi);
 - bf16 has no trick: the only ulp=1 range is `[128,256)` (7-bit mantissa → 128 slots), so the 256 signed byte values do not
   fit in one binade. Reading the same bits as bf16 gives ~2^74, not 1152.
   A hybrid (f16 widen → float → bf16 encode) was rejected: it cannot fill the DPAS operand with those bits, and it adds converts.
-- **Use `as_char((uchar)b)`**: `(char)(uchar)b` is OpenCL `convert_char`, so 128–255 **saturate to 127** (silent wrong answer).
+- **Use `as_char((uchar)b)`** to read a stored byte as signed: it states the bit reinterpretation. A plain cast `(char)(uchar)b`
+  (= `convert_char`) is not saturating (OpenCL leaves out-of-range integer conversion to the C99 rules, and the compiler truncates),
+  but `convert_char_sat` (the i8 `TO_*_TYPE_SAT` jitter macro) **saturates 128–255 to 127** (silent wrong answer).
 - Scalar bf16 load: **no numeric `ushort→half` conversion**; copy the bits with `as_ushort(x)`.
 - A compile-time bf16 branch must leave the f16 preprocessed output byte-identical; check it.
 - A host `supported()` gate that lets bf16 through is not arithmetic support: a kernel can still treat the 16-bit payload as
@@ -353,7 +355,7 @@ score" is not the signature of a defect but the signature of a correct kernel. C
 | 2 | NaN in never-written memory or its scale / zp | not erased by `+ -inf` or a zero weight | clamp the read height, force scale = zp = 0, assign instead of add | §0.1, §5.2 |
 | 3 | folding +1152 into a non-integer zp | zp rounded to an integer | keep the bias as its own step or remove it in float | §4.5, §4.8 |
 | 4 | correction term from the f32 product | error 2.3x, tests still pass | use the f16-rounded `A*sc` | §5.3 |
-| 5 | `(char)(uchar)b` | 128-255 → 127 saturate | `as_char((uchar)b)` | §8 |
+| 5 | `convert_char_sat((uchar)b)` (a `_SAT` conversion macro on a stored byte) | 128-255 → 127 saturate | `as_char((uchar)b)` | §8 |
 | 6 | B scale folded into A leaking into a normalizer of A | output scale error | the normalizer sums the unscaled A | §5 |
 | 7 | runtime scale dtype hardcoded | bf16 scale misread (3.55) | dtype from the layout, bf16 via `<< 16` | §8.1 |
 | 8 | bf16 accepted by the host gate | 16-bit payload treated as f16 | audit load / convert / store per dtype | §8 |

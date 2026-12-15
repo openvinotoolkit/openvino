@@ -344,11 +344,13 @@ registers and the DPAS order is unchanged. Whether it pays is regime-dependent:
   lanes of the workgroup, row indices clamped so no address leaves the tensor (the byte form needs no alignment).
 - It helps against an L3-capacity knee (time per unit of work rising once the working set exceeds L3). Where the data already fits
   L3 it only adds requests.
-- **Declaring the builtin in a kernel file**: `tile_ops.cl` declares `__builtin_IB_lsc_prefetch_global_*` with `enum LSC_LDCC`. The OCL
-  codegen (`primitive_db_gen.py` `append_undefs`) appends an `#undef` for every `#define` of a kernel file after each kernel, and a
-  batch puts several kernels of one file into one program, so a guarded `enum` there fails with "redefinition of 'LSC_LDCC'" in the
-  second kernel. Declare the cache control as `uint` (the enum is compatible with `unsigned int`; ocloc compiles both prototypes in
-  one translation unit) and guard with `!defined(GPU_OCL_TILE_OPS_H)`.
+- **Declaring the builtin in a kernel file**: the batch header `tile_ops.cl` declares `__builtin_IB_lsc_prefetch_global_*` with
+  `enum LSC_LDCC`. In a kernel file that does not include it, declare the cache control as `uint` (the enum is compatible with
+  `unsigned int`; ocloc compiles both prototypes in one translation unit) and guard with `!defined(GPU_OCL_TILE_OPS_H)`. Defining
+  the enum there needs its own bodyless include guard: the `ocl_v2` codegen (`kernels_db_gen.py` `add_missing_undefs`) `#undef`s
+  every other macro of a kernel file after each kernel, and a batch puts several kernels of one file into one program, so an `enum`
+  under `#if PREFETCH_V_L3 && !defined(GPU_OCL_TILE_OPS_H)` alone failed with "redefinition of 'LSC_LDCC'" in the second kernel
+  (guard rules: chapter 04 §4.7).
 
 > **Case (attention kernel, B70 1800 MHz, MEASURED):** address prefetch of one tile's 1 KiB rows, per call vs none at 8K / 32K keys: 64 B stride (4 requests per line) `L1UC_L3C` +17.0% / +4.5%, `L1C_L3C` +15.0% / +4.4%; 128 B +4.4% / -5.8%; 256 B (one request per line) -0.5% / -11.0%, with `L1C_L3C` +1.2% / -8.9%; 512 B -0.1% / -3.5%. Demand reads with 4x fewer messages for the same lines (32-row x 2-block) were 4-14% slower (one run).
 
