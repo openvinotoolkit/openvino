@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 627,
+  "total": 628,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -6792,6 +6792,17 @@
       "category": "Code Issue",
       "signature_hash": "a28c280606e71e28",
       "pr_number": "40906"
+    },
+    {
+      "investigation_id": "2026-12-15-11-47-45-023-49530871621",
+      "run_id": "49530871621",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49530871621",
+      "workflow_name": "Linux RISC-V (Ubuntu 24.04, Python 3.12)",
+      "timestamp": "2026-12-15T11:47:45Z",
+      "title": "Build fails: undeclared OV_CAPTURE_CPY_AND_THIS lambda capture (macro not defined on master)",
+      "category": "Code Issue",
+      "signature_hash": "dd17ac9a421ab56a",
+      "pr_number": "40644"
     }
   ]
 }

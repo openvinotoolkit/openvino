@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-15-11-47-45-023-49530871621",
+  "timestamp": "2026-12-15T11:47:45Z",
+  "run_id": "49530871621",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49530871621",
+  "workflow_name": "Linux RISC-V (Ubuntu 24.04, Python 3.12)",
+  "pr_number": "40644",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40644",
+  "author": "bumbosiepsak",
+  "category": "Code Issue",
+  "title": "Build fails: undeclared OV_CAPTURE_CPY_AND_THIS lambda capture (macro not defined on master)",
+  "signature": "'OV_CAPTURE_CPY_AND_THIS' was not declared in this scope|Code Issue",
+  "signature_hash": "dd17ac9a421ab56a",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build (RVV 1.0)",
+      "conclusion": "failure",
+      "symptom": "GCC 13 error: 'OV_CAPTURE_CPY_AND_THIS' was not declared in avg_pool_to_reduce.cpp:60; ninja build stopped; the package upload steps then find no archives."
+    },
+    {
+      "name": "ci/gha_overall_status_linux_riscv",
+      "conclusion": "failure",
+      "symptom": "Check status of all jobs exits 1 because Build failed; no independent failure."
+    }
+  ],
+  "key_errors": [
+    "avg_pool_to_reduce.cpp:60:43: error: 'OV_CAPTURE_CPY_AND_THIS' was not declared in this scope (lambda [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m))",
+    "avg_pool_to_reduce.cpp:62:36: error: 'this' was not captured for this lambda function",
+    "avg_pool_to_reduce.cpp:62:36: error: cannot call member function 'bool ov::pass::PassBase::transformation_callback(const std::shared_ptr<const ov::Node>&)' without object",
+    "ninja: build stopped: subcommand failed.",
+    "##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "PR #40644 adds src/common/transformations/src/transformations/common_optimizations/avg_pool_to_reduce.cpp. Its AvgPoolToReduce constructor (line 60) captures the lambda with [OV_CAPTURE_CPY_AND_THIS], a macro that is not defined on current master (git grep for OV_CAPTURE under src returns zero hits). Earlier investigations of pattern dd17ac9a421ab56a (PR #40805, 2026-12-09) report the same macro missing on master; the removal commit was not verified in this run. The most likely explanation (not verified) is that the PR branch was based on an older master that still defined the macro, and merge-queue commit 0d9c4ddd merges it into current master, so GCC 13 rejects the undeclared identifier. The lambda also calls transformation_callback(), so it needs this captured, which is why the compiler reports the follow-on errors at line 62. Sibling passes use [=, this] (for example activations_scaling.cpp). The source line comes from the compiler caret output in the log, because the PR head file could not be read through the GitHub integrity filter and the merge-queue commit is not in the local checkout. The failure is deterministic and not caused by the runner, so a retry cannot fix it.",
+  "reproduction_steps": "Check out PR #40644 head b214f1a09b40f466bba6bfe8c63797a97193e44c rebased on current master, run git grep -n OV_CAPTURE -- src (expect zero hits on master), then build the target openvino_transformations_obj with GCC 13 and expect the error at avg_pool_to_reduce.cpp:60.",
+  "recommended_actions": [
+    "In avg_pool_to_reduce.cpp line 60, change the lambda capture [OV_CAPTURE_CPY_AND_THIS] to [=, this], the form used in activations_scaling.cpp, because the callback calls transformation_callback().",
+    "Rebase PR #40644 onto current master and confirm that git grep -n OV_CAPTURE -- src returns zero hits before re-queuing.",
+    "Re-queue PR #40644 after the fix. Do not rely on a rerun, because the failure is deterministic."
+  ],
+  "prevention_strategies": "Before writing or changing a MatcherPass lambda, check which capture macros exist on current master (for example OV_CAPTURE_*). A PR branch created before a macro removal compiles on its own base but breaks after a merge-queue merge, so rebase before entering the queue.",
+  "historical_context": "Pattern dd17ac9a421ab56a (undeclared OV_CAPTURE_CPY_AND_THIS) occurred 6 times on 2026-12-09 on PRs 40805, 40680 and 40590 across Windows MSVC, Linux clang-tidy and manylinux builds (fuse_moe_shared_expert.cpp). This run is occurrence 7 and the first on PR 40644 and on RISC-V. No resolution was recorded for the earlier runs."
+}
