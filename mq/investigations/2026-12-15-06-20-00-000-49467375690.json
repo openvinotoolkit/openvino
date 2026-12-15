@@ -1,0 +1,46 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-15-06-20-00-000-49467375690",
+  "timestamp": "2026-12-15T06:20:00Z",
+  "run_id": "49467375690",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49467375690",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "40906",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40906",
+  "author": "davidsnam-intel",
+  "category": "Code Issue",
+  "title": "Bidirectional paged attention fails iGPU reference comparison",
+  "signature": "smoke_paged_attention_feature_bidir paged_attention_feature_test matches_reference exceeds tolerance at index|Code Issue",
+  "signature_hash": "a28c280606e71e28",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "iGPU Tests (unit) / GPU",
+      "conclusion": "failure",
+      "symptom": "OpenVINO GPU unit Tests step: 1 failed, 30581 passed, 2418 skipped; test_parallel_runner exits 255."
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Aggregate status check exits 1 because the iGPU job failed; no independent failure."
+    }
+  ],
+  "key_errors": [
+    "[ RUN      ] smoke_paged_attention_feature_bidir/paged_attention_feature_test.matches_reference/6",
+    "src/plugins/intel_gpu/tests/unit/test_cases/paged_attention_gpu_test.h:2553: Failure",
+    "The difference between mem_ptr[i] and std::get<0>(ref_data)[i] is 0.0071849822998046875, which exceeds tolerance, where",
+    "mem_ptr[i] evaluates to 0.003467559814453125, std::get<0>(ref_data)[i] evaluates to -0.0037174224853515625, and tolerance evaluates to 0.0020000000949949026. at index=131330",
+    "ERROR:test_parallel_runner:Run is not successful",
+    "##[error]Process completed with exit code 255."
+  ],
+  "root_cause": "The FP16 output of smoke_paged_attention_feature_bidir/paged_attention_feature_test.matches_reference/6 differs from PagedAttentionReference by 0.0072 at index 131330, against a 0.002 tolerance. The same case and assertion failed on PRs 38866, 40597, 39721 and 41015 with different indices and magnitudes (pattern a28c280606e71e28). PR 40906 changes the activation macro parenthesization in jitter.cpp, the winograd layout selection in layout_optimizer.cpp and the winograd kernel validation. The logs do not link the failure to those files, and it was not verified whether the paged-attention kernels consume MakeActivationJitConstants. Because the failure recurs across unrelated PRs, it is most likely pre-existing in the merge-queue base. The exact kernel-level cause is not confirmed.",
+  "reproduction_steps": "Build ov_gpu_unit_tests on an Intel iGPU (the prior investigation reports Intel UHD Graphics 730, OpenCL driver 24.05.28454.6). Run ./ov_gpu_unit_tests --gtest_filter=\"smoke_paged_attention_feature_bidir/paged_attention_feature_test.matches_reference/6\" --gtest_repeat=20 at the merge-group SHA and on the master base. Not run during this investigation.",
+  "recommended_actions": [
+    "Reproduce the failing case in isolation with --gtest_repeat=20 at the merge-group SHA and on the master base to check determinism and whether the failure predates PR 40906.",
+    "Track this as a GPU correctness issue for bidirectional paged attention rather than a PR-specific regression, since it has failed on five PRs. Do not widen the 0.002 tolerance without error analysis.",
+    "If it reproduces, capture the selected kernel and intermediate tensors around failing index 131330 in an ENABLE_DEBUG_CAPS build.",
+    "For PR 40906, confirm that the jitter.cpp activation-macro change does not reach the paged-attention kernels."
+  ],
+  "prevention_strategies": "Add a small, seeded bidirectional paged-attention reference case to iGPU PR CI that logs the failing index, selected kernel and absolute error on mismatch.",
+  "historical_context": "Matches pattern a28c280606e71e28 (count 5 including this run). Prior hits: run 48497220365 (PR 38866, 2026-12-10), run 48771403555 (PR 40597, 2026-12-11), run 49270346478 (PR 39721, 2026-12-14) and run 49455256335 (PR 41015, 2026-12-15 04:51Z). No prior record documents a fix or a passing same-SHA retry. The 12-hour recurrence count is 2 (04:51Z and this run), below the escalation threshold of 3."
+}
