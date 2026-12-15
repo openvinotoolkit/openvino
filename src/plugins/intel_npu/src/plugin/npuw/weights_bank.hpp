@@ -96,6 +96,8 @@ private:
     void deserialize_without_weight_context_impl(ov::npuw::orc::Stream& stream);
     void read_and_add_tensor(ov::npuw::orc::Stream& stream, int64_t uid, const std::string& device);
 
+    // Experimental: pools of in-place weights (NPUW_WEIGHTS_POOL) that the bank tensors are views into
+    std::vector<std::shared_ptr<void>> m_inplace_keepalive;
     mutable std::mutex m_mutex;
     std::mutex m_weight_sharing_mutex;
     std::shared_ptr<const ov::ICore> m_core = nullptr;

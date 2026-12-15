@@ -7,6 +7,7 @@
 #include "intel_npu/config/npuw.hpp"
 #include "openvino/runtime/file_handle.hpp"
 #include "openvino/runtime/intel_npu/properties.hpp"
+#include "openvino/runtime/tensor.hpp"
 
 namespace ov::intel_npu::detail {
 
@@ -21,6 +22,9 @@ inline constexpr NPUWProperty<Option> npuw_property{::intel_npu::NPUWOptionMeta<
 namespace ov::intel_npu::npuw {
 
 inline constexpr ov::Property<ov::FileHandleProvider> weights_handle_provider{"NPUW_WEIGHTS_HANDLE_PROVIDER"};
+// Experimental. An NPU remote tensor that already holds the weights file (created by the caller from an externally
+// allocated buffer). NPUW uses the weights in place: no mmap of the file and no copy into NPUW allocated memory.
+inline constexpr ov::Property<ov::Tensor> weights_pool{"NPUW_WEIGHTS_POOL"};
 
 }  // namespace ov::intel_npu::npuw
 

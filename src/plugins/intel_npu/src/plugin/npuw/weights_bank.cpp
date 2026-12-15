@@ -305,6 +305,21 @@ void Bank::evaluate_and_allocate_on_device(Bank::DeviceBank& device_bank,
         NPUW_ASSERT(iter_device_registered != device_bank.registered_tensors.end() &&
                     "Tensor should be registered first!");
         auto uid = iter_device_registered->second;
+        if (const auto pool = lt.inplace_pool()) {
+            // In-place weight: the bank tensor is a view into the externally provided pool (an NPU remote tensor),
+            // nothing to allocate or copy.
+            auto& stored = device_bank.storage.at(uid);
+            stored.tensor = lt.eval();
+            // Same as for the tensors the bank allocates itself: register it as a shared weight source (no-op without a
+            // weight sharing context)
+            this->register_tensor_as_shared_weight_source(uid, device, stored.tensor);
+            if (std::find(m_inplace_keepalive.begin(), m_inplace_keepalive.end(), pool->keepalive) ==
+                m_inplace_keepalive.end()) {
+                m_inplace_keepalive.push_back(pool->keepalive);
+            }
+            const_cast<LazyTensor&>(stored.lt).detach();
+            continue;
+        }
         uids_to_allocated.push_back(
             {lt.eval_meta(), ov::Tensor(), uid, device_bank.storage.at(uid).params.value_or(ov::AnyMap{})});
     }
