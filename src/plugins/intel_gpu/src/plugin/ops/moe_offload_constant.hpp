@@ -57,8 +57,9 @@ struct PartialUploadDesc {
     size_t upload_bytes = 0;
 
     uint32_t get_resident_expert_num() const {
-        if (!enabled)
+        if (!enabled) {
             return 0;
+        }
 
         OPENVINO_ASSERT(!upload_shape.empty() && upload_shape[0] > 0 && upload_shape[0] <= std::numeric_limits<uint32_t>::max(),
                         "Enabled partial upload requires a positive resident expert count representable as uint32_t");
