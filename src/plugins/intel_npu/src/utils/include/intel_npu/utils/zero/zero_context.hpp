@@ -9,6 +9,7 @@
 #include <mutex>
 
 #include "intel_npu/utils/logger/logger.hpp"
+#include "intel_npu/utils/zero/icontext.hpp"
 #include "intel_npu/utils/zero/zero_driver.hpp"
 #include "intel_npu/utils/zero/zero_mem_pool.hpp"
 #include "intel_npu/utils/zero/zero_types.hpp"
@@ -20,7 +21,7 @@ namespace intel_npu {
  * memory allocated on it.
  * @details The context is destroyed together with this object, or earlier through destroy().
  */
-class ZeroContext final {
+class ZeroContext final : public IContext {
 public:
     explicit ZeroContext(const std::shared_ptr<ZeroDriver>& driver);
 
@@ -29,7 +30,7 @@ public:
 
     ~ZeroContext();
 
-    inline ze_context_handle_t getHandle() const {
+    void* getHandle() const override {
         return _context.load();
     }
 
@@ -44,15 +45,15 @@ public:
     /**
      * @brief The memory allocated by the driver on the DDR, queried on this context.
      */
-    uint64_t getAllocMemSize() const;
+    uint64_t getAllocMemSize() const override;
 
     /**
      * @brief The biggest allocation the driver accepts on this context.
      */
-    uint64_t getTotalMemSize() const;
+    uint64_t getTotalMemSize() const override;
 
-    void setOptions(const uint32_t options);
-    void clearOptions(const uint32_t options);
+    void setOptions(const uint32_t options) override;
+    void clearOptions(const uint32_t options) override;
 
     /**
      * @brief Clears the memory pool and destroys the level zero context. Does nothing if it is already destroyed.
