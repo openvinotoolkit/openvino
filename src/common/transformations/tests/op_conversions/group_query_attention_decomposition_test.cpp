@@ -1494,6 +1494,71 @@ TEST(GroupQueryAttentionValues, padded_query_batched_static_capacity_sanitizes_u
         << "batched writer must also zero the unwritten capacity tail so NaN filler can't leak through softmax";
 }
 
+// Batched growth without query_seqlens: unused past rows of a shorter batch must not reach attention, while
+// present keeps the buffer as written.
+TEST(GroupQueryAttentionValues, batched_present_growth_sanitizes_attention_inputs_only) {
+    using op::internal::GroupQueryAttentionPresentKV;
+    const auto f32 = element::f32;
+    constexpr int64_t past_rows = 4;
+
+    auto q = std::make_shared<op::v0::Parameter>(f32, PartialShape{Dimension::dynamic(), NUM_HEADS, 1, HEAD_SIZE});
+    auto k = std::make_shared<op::v0::Parameter>(f32, PartialShape{Dimension::dynamic(), KV_NUM_HEADS, 1, HEAD_SIZE});
+    auto v = std::make_shared<op::v0::Parameter>(f32, PartialShape{Dimension::dynamic(), KV_NUM_HEADS, 1, HEAD_SIZE});
+    auto past_key =
+        std::make_shared<op::v0::Parameter>(f32,
+                                            PartialShape{Dimension::dynamic(), KV_NUM_HEADS, past_rows, HEAD_SIZE});
+    auto past_value =
+        std::make_shared<op::v0::Parameter>(f32,
+                                            PartialShape{Dimension::dynamic(), KV_NUM_HEADS, past_rows, HEAD_SIZE});
+    auto seqlens_k = std::make_shared<op::v0::Parameter>(element::i32, PartialShape{Dimension::dynamic()});
+    auto total_seq = std::make_shared<op::v0::Parameter>(element::i32, Shape{});
+    const auto empty = op::v0::Constant::create(element::dynamic, Shape{0}, {});
+    OutputVector args{q, k, v, past_key, past_value, seqlens_k, total_seq};
+    args.resize(16, empty);
+
+    auto gqa = std::make_shared<GroupQueryAttention>(args,
+                                                     NUM_HEADS,
+                                                     KV_NUM_HEADS,
+                                                     0.0f,
+                                                     false,
+                                                     false,
+                                                     0,
+                                                     op::internal::GroupQueryAttentionQuantType::NONE,
+                                                     op::internal::GroupQueryAttentionQuantType::NONE,
+                                                     -1,
+                                                     false,
+                                                     false,
+                                                     true,
+                                                     0.0f,
+                                                     1e-6f,
+                                                     op::internal::GroupQueryAttentionQKOutput::NONE,
+                                                     GroupQueryAttentionPresentKV::RUNTIME);
+    ASSERT_FALSE(gqa->has_query_seqlens());
+    ASSERT_EQ(gqa->get_effective_present_kv(), GroupQueryAttentionPresentKV::RUNTIME);
+
+    ResultVector results{std::make_shared<op::v0::Result>(gqa->output(0)),
+                         std::make_shared<op::v0::Result>(gqa->output(1)),
+                         std::make_shared<op::v0::Result>(gqa->output(2))};
+    auto model = std::make_shared<Model>(results, ParameterVector{q, k, v, past_key, past_value, seqlens_k, total_seq});
+    decompose(model);
+
+    const auto is_sanitize_select = [](const std::shared_ptr<Node>& node) {
+        const auto select = as_type_ptr<op::v1::Select>(node);
+        if (!select) {
+            return false;
+        }
+        const auto zero_const = as_type_ptr<op::v0::Constant>(select->get_input_node_shared_ptr(2));
+        return zero_const && zero_const->get_shape().empty();
+    };
+    bool found_sanitize_select = false;
+    for (const auto& op : model->get_ordered_ops()) {
+        found_sanitize_select |= is_sanitize_select(op);
+    }
+    EXPECT_TRUE(found_sanitize_select) << "unused cache rows of a shorter batch must be zeroed before attention";
+    EXPECT_FALSE(is_sanitize_select(model->get_results()[1]->get_input_node_shared_ptr(0)));
+    EXPECT_FALSE(is_sanitize_select(model->get_results()[2]->get_input_node_shared_ptr(0)));
+}
+
 TEST(GroupQueryAttentionValues, padded_query_batched_dynamic_capacity_sanitizes_unwritten_tail) {
     const auto f32 = element::f32;
     constexpr int64_t S = 4;

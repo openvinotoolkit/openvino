@@ -953,7 +953,12 @@ ov::pass::GroupQueryAttentionDecomposition::construct_batched_kvcache(
     };
     outputs.sdpa_key = write(past_key, key);
     outputs.sdpa_value = write(past_value, value);
-    if (node->has_query_seqlens()) {
+    // A grown or runtime-sized present leaves unwritten rows past each batch's total, so attention reads sanitized
+    // copies while present keeps the buffer as written.
+    const bool grows_present = node->get_effective_present_kv() != ov::op::internal::GroupQueryAttentionPresentKV::AUTO;
+    const auto written_key = outputs.sdpa_key;
+    const auto written_value = outputs.sdpa_value;
+    if (node->has_query_seqlens() || grows_present) {
         // Same unwritten-capacity-tail NaN hazard as the non-batched writer (see construct_kvcache above), per
         // batch: zero columns at or beyond that batch's running valid total (total_b). Applies to both the
         // static (preallocated, grown-before-scatter) and dynamic (Concat-grown) buffers above -- a dynamic
@@ -980,6 +985,9 @@ ov::pass::GroupQueryAttentionDecomposition::construct_batched_kvcache(
         outputs.present_value = resize_kv_to_capacity(get_dimensions(register_new_node<v3::ShapeOf>(past_value), {2}),
                                                       outputs.sdpa_value,
                                                       total_sequence_length);
+    } else if (grows_present) {
+        outputs.present_key = written_key;
+        outputs.present_value = written_value;
     } else {
         outputs.present_key = outputs.sdpa_key;
         outputs.present_value = outputs.sdpa_value;
