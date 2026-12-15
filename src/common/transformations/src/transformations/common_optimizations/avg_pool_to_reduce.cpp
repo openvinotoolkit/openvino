@@ -57,7 +57,7 @@ AvgPoolToReduce::AvgPoolToReduce() {
                                                                                 is_single_window_with_oversized_kernel,
                                                                                 {{"exclude-pad", true}});
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](pattern::Matcher& m) {
         const auto pool = m.get_match_root();
         if (transformation_callback(pool)) {
             return false;
