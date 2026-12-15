@@ -18,6 +18,7 @@
 #include "openvino/op/paged_gated_delta_net.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/result.hpp"
+#include "openvino/runtime/properties.hpp"
 #include "openvino/runtime/remote_context.hpp"
 #include "openvino/runtime/remote_tensor.hpp"
 #include "openvino/runtime/tensor.hpp"
@@ -262,8 +263,13 @@ void PagedGatedDeltaNetLayerTest::SetUp() {
         if ((data_type == ov::element::bf16) && !with_cpu_x86_avx512_core_amx_bf16()) {
             GTEST_SKIP();
         }
-        if ((data_type == ov::element::f16) && !with_cpu_x86_avx512_core_fp16()) {
-            GTEST_SKIP();
+        // Ask the plugin rather than check an x86 feature, so ARM64 FP16 also runs these cases.
+        if (data_type == ov::element::f16) {
+            const auto capabilities = core->get_property(device, ov::device::capabilities);
+            if (std::find(capabilities.begin(), capabilities.end(), ov::device::capability::FP16) ==
+                capabilities.end()) {
+                GTEST_SKIP();
+            }
         }
     }
 
