@@ -66,6 +66,9 @@ private:
 
     Variant* m_last = nullptr;
     LMCall m_call;
+    // Ref-counted handles to past_key_values.* bound during the last infer(), so lazy present.* crops
+    // remain valid even if the caller rebinds inputs before reading outputs (without forcing eager crops)
+    std::unordered_map<std::string, ov::SoPtr<ov::ITensor>> m_last_past;
     // Language-model outputs are cropped on first read, so unread outputs (e.g. the KV cache
     // during diffusion steps) cost nothing
     std::vector<bool> m_pending;

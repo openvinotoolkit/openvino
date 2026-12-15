@@ -48,8 +48,10 @@ std::map<std::string, std::string> to_string_map(const ov::AnyMap& params) {
             result.emplace(key, std::to_string(value.as<uint64_t>()));
         } else if (value.is<int64_t>()) {
             result.emplace(key, std::to_string(value.as<int64_t>()));
-        } else if (value.is<int>()) {
-            result.emplace(key, std::to_string(value.as<int>()));
+        } else if (value.is<uint32_t>()) {
+            result.emplace(key, std::to_string(value.as<uint32_t>()));
+        } else if (value.is<int32_t>()) {
+            result.emplace(key, std::to_string(value.as<int32_t>()));
         } else {
             result.emplace(key, value.as<std::string>());
         }
@@ -560,11 +562,23 @@ ov::Any ov::npuw::BagelCompiledModel::get_property(const std::string& name) cons
         return 1u;
     }
     if (name == ov::supported_properties.name()) {
-        return std::vector<ov::PropertyName>{ov::model_name,
-                                             ov::optimal_number_of_infer_requests,
-                                             ov::supported_properties};
+        return std::vector<ov::PropertyName>{
+            ov::model_name,
+            ov::optimal_number_of_infer_requests,
+            ov::supported_properties,
+            ov::PropertyName(ov::intel_npu::npuw::bagel::kv_buckets.name(), ov::PropertyMutability::RW)};
     }
     std::lock_guard<std::mutex> lock(m_mutex);
+    if (name == ov::intel_npu::npuw::bagel::kv_buckets.name()) {
+        std::stringstream ss;
+        for (std::size_t i = 0; i < m_kv_buckets.size(); ++i) {
+            if (i > 0) {
+                ss << ',';
+            }
+            ss << m_kv_buckets[i];
+        }
+        return ss.str();
+    }
     if (auto it = m_inner_props.find(name); it != m_inner_props.end()) {
         return it->second;
     }

@@ -103,6 +103,7 @@ void ov::npuw::BagelInferRequest::evict_oldest_variant() {
     });
     if (m_last == &oldest->second) {
         m_last = nullptr;
+        m_last_past.clear();
         std::fill(m_pending.begin(), m_pending.end(), false);
     }
     m_variants.erase(oldest);
@@ -365,6 +366,7 @@ void ov::npuw::BagelInferRequest::infer_language_model() {
         copy_rows(input("vae_position_ids"), in_vae_pos, call.gen);
     }
 
+    m_last_past.clear();
     for (const auto& item : m_input_idx) {
         const auto& name = item.first;
         if (name.rfind("past_key_values.", 0) != 0) {
@@ -374,7 +376,9 @@ void ov::npuw::BagelInferRequest::infer_language_model() {
         // variant must not leave rows of an earlier call behind, and an exact bucket clears nothing
         auto in_past = inner_input(variant, name);
         if (P > 0) {
-            copy_seq_block(input(name), 0, in_past, 0, P);
+            auto past_tensor = input(name);
+            copy_seq_block(past_tensor, 0, in_past, 0, P);
+            m_last_past.emplace(name, std::move(past_tensor));
         }
         zero_seq_block(in_past, P, Pb - P);
     }
@@ -445,7 +449,7 @@ void ov::npuw::BagelInferRequest::crop_output(std::size_t idx) {
     }
     if (is_present) {
         if (src->get_shape()[2] == c.seq_padded) {
-            // Variant returned only the new KV rows; prepend the real past rows from the outer input
+            // Variant returned only the new KV rows; prepend the real past rows captured at infer()
             if (c.kv > 0) {
                 std::string past_name;
                 for (const auto& n : port.get_names()) {
@@ -454,7 +458,9 @@ void ov::npuw::BagelInferRequest::crop_output(std::size_t idx) {
                         break;
                     }
                 }
-                copy_seq_block(input(past_name), 0, dst, 0, c.kv);
+                const auto it = m_last_past.find(past_name);
+                const auto past_tensor = it != m_last_past.end() ? it->second : input(past_name);
+                copy_seq_block(past_tensor, 0, dst, 0, c.kv);
             }
             copy_seq_block(src, 0, dst, c.kv, c.seq);
         } else {
@@ -471,27 +477,9 @@ void ov::npuw::BagelInferRequest::crop_output(std::size_t idx) {
 
 void ov::npuw::BagelInferRequest::set_tensor(const ov::Output<const ov::Node>& port,
                                              const ov::SoPtr<ov::ITensor>& tensor) {
+    ov::ISyncInferRequest::set_tensor(port, tensor);
     // The caller's port may come from the original model, so it is resolved the way the base lookup does
     auto found = find_port(port);
-    if (found.found() && found.is_input()) {
-        // If replacing a past_key_values.* input while its corresponding present.* output is still pending
-        // a lazy crop, materialize that output first while the old past tensor is still bound
-        const auto& in_port = m_compiled_model->inputs()[found.idx];
-        for (const auto& n : in_port.get_names()) {
-            if (n.rfind("past_key_values.", 0) == 0) {
-                const auto present_name = "present." + n.substr(16);
-                const auto& outputs = m_compiled_model->outputs();
-                for (std::size_t i = 0; i < outputs.size(); ++i) {
-                    if (m_pending[i] && bagel::port_has_name(outputs[i], present_name)) {
-                        crop_output(i);
-                        break;
-                    }
-                }
-                break;
-            }
-        }
-    }
-    ov::ISyncInferRequest::set_tensor(port, tensor);
     if (found.found() && found.is_output()) {
         m_bound[found.idx] = true;
         // A result already computed goes into the new buffer right away
