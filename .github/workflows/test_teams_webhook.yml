@@ -5,6 +5,9 @@ on:
   schedule:
     - cron: '*/5 * * * *'
   workflow_dispatch:
+  push:
+    branches:
+      - nightly_webhook_test
   pull_request:
     paths:
       - '.github/workflows/test_teams_webhook.yml'
