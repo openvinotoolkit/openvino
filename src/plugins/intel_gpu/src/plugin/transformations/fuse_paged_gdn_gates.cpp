@@ -53,12 +53,21 @@ FusePagedGatedDeltaNetGates::FusePagedGatedDeltaNetGates() {
         if (transformation_callback(gdn_node)) {
             return false;
         }
-        // The kernels index gate_bias / gate_scale by value head
+        // The kernels index gate_bias / gate_scale by value head, and a, b are [.., heads] in the heads axis. So the constants
+        // must be one value per head along the last axis (the others 1), and must not broadcast a (which has the head count last).
         const auto heads = static_cast<size_t>(gdn_node->get_input_partial_shape(2)[1].get_length());
-        for (const auto& c : {gate_bias, gate_scale}) {
-            if (ov::shape_size(pm.at(c).get_shape()) != heads) {
-                return false;
-            }
+        const auto per_head_on_last_axis = [&](const std::shared_ptr<ov::Node>& constant, const std::shared_ptr<ov::Node>& activation) {
+            const auto& cs = pm.at(constant).get_shape();
+            const auto& ps = pm.at(activation).get_partial_shape();
+            return !cs.empty() && cs.back() == heads && ov::shape_size(cs) == heads && ps.rank().is_static() && cs.size() <= ps.size() &&
+                   ps[ps.size() - 1].is_static() && ps[ps.size() - 1].get_length() == static_cast<int64_t>(heads);
+        };
+        if (!per_head_on_last_axis(gate_bias, a)) {
+            return false;
+        }
+        // the Multiply takes SoftPlus(Add(a, bias)), which has the shape of a, as the bias does not broadcast it
+        if (!per_head_on_last_axis(gate_scale, a)) {
+            return false;
         }
         // a and b take the place of the gate / beta inputs, which have the query's type
         const auto float_type = gdn_node->get_input_element_type(0);

@@ -36,7 +36,7 @@ struct GdnInputs {
     std::shared_ptr<ov::op::v0::Parameter> b;
 };
 
-GdnInputs make_inputs() {
+GdnInputs make_inputs(const ov::PartialShape& a_shape = ov::PartialShape{-1, 1, heads}) {
     GdnInputs in;
     const auto f16 = ov::element::f16;
     const auto i32 = ov::element::i32;
@@ -46,7 +46,7 @@ GdnInputs make_inputs() {
                            ov::PartialShape{-1, heads, head_size, head_size}}) {
         in.params.push_back(std::make_shared<ov::op::v0::Parameter>(f16, ps));
     }
-    in.a = std::make_shared<ov::op::v0::Parameter>(f16, ov::PartialShape{-1, 1, heads});
+    in.a = std::make_shared<ov::op::v0::Parameter>(f16, a_shape);
     in.b = std::make_shared<ov::op::v0::Parameter>(f16, ov::PartialShape{-1, 1, heads});
     for (size_t i = 0; i < 5; ++i) {
         in.params.push_back(std::make_shared<ov::op::v0::Parameter>(i32, ov::PartialShape{-1}));
@@ -67,20 +67,25 @@ ov::OutputVector gdn_args(const GdnInputs& in, const ov::Output<ov::Node>& gate,
     return {in.others[0], in.others[1], in.others[2], in.others[3], gate, beta, in.others[4], in.others[5], in.others[6], in.others[7], in.others[8]};
 }
 
-std::shared_ptr<ov::op::v0::Constant> bias_const() {
-    return ov::op::v0::Constant::create(ov::element::f16, ov::Shape{static_cast<size_t>(heads)}, std::vector<float>{0.5F, -0.25F, 1.0F, 0.0F});
+const ov::Shape per_head{static_cast<size_t>(heads)};
+
+std::shared_ptr<ov::op::v0::Constant> bias_const(const ov::Shape& shape = per_head) {
+    return ov::op::v0::Constant::create(ov::element::f16, shape, std::vector<float>{0.5F, -0.25F, 1.0F, 0.0F});
 }
 
-std::shared_ptr<ov::op::v0::Constant> scale_const() {
-    return ov::op::v0::Constant::create(ov::element::f16, ov::Shape{static_cast<size_t>(heads)}, std::vector<float>{-1.0F, -0.5F, -2.0F, -0.125F});
+std::shared_ptr<ov::op::v0::Constant> scale_const(const ov::Shape& shape = per_head) {
+    return ov::op::v0::Constant::create(ov::element::f16, shape, std::vector<float>{-1.0F, -0.5F, -2.0F, -0.125F});
 }
 
 // gate = Multiply(SoftPlus(Add(a, bias)), scale) and beta = Sigmoid(b), each reshaped to [tokens, heads]
-std::shared_ptr<ov::Model> make_unfused(bool extra_gate_consumer = false) {
-    auto in = make_inputs();
-    auto add = std::make_shared<ov::op::v1::Add>(in.a, bias_const());
+std::shared_ptr<ov::Model> make_unfused(bool extra_gate_consumer = false,
+                                        const ov::PartialShape& a_shape = ov::PartialShape{-1, 1, heads},
+                                        const ov::Shape& bias_shape = per_head,
+                                        const ov::Shape& scale_shape = per_head) {
+    auto in = make_inputs(a_shape);
+    auto add = std::make_shared<ov::op::v1::Add>(in.a, bias_const(bias_shape));
     auto softplus = std::make_shared<ov::op::v4::SoftPlus>(add);
-    auto mul = std::make_shared<ov::op::v1::Multiply>(softplus, scale_const());
+    auto mul = std::make_shared<ov::op::v1::Multiply>(softplus, scale_const(scale_shape));
     auto sigmoid = std::make_shared<ov::op::v0::Sigmoid>(in.b);
     auto gdn = std::make_shared<ov::op::internal::PagedGatedDeltaNet>(gdn_args(in, to_heads(mul), to_heads(sigmoid)), true, 1e-6F, 1e-6F);
     ov::OutputVector results{gdn};
@@ -108,6 +113,47 @@ TEST_F(TransformationTestsF, FusePagedGatedDeltaNetGates) {
 
 TEST_F(TransformationTestsF, FusePagedGatedDeltaNetGates_GateUsedElsewhereNotFused) {
     model = make_unfused(true);
+    manager.register_pass<FusePagedGatedDeltaNetGates>();
+}
+
+// A constant that is one value per head on the last axis fuses whatever leading 1s it has
+TEST_F(TransformationTestsF, FusePagedGatedDeltaNetGates_LeadingOnesInConstants) {
+    const ov::Shape shape{1, 1, static_cast<size_t>(heads)};
+    model = make_unfused(false, ov::PartialShape{-1, 1, heads}, shape, shape);
+    {
+        auto in = make_inputs();
+        auto args = gdn_args(in, to_heads(in.a), to_heads(in.b));
+        args.push_back(bias_const(shape));
+        args.push_back(scale_const(shape));
+        auto gdn = std::make_shared<ov::intel_gpu::op::PagedGatedDeltaNetGated>(args, true, 1e-6F, 1e-6F);
+        model_ref = std::make_shared<ov::Model>(ov::OutputVector{gdn}, in.params);
+    }
+    manager.register_pass<FusePagedGatedDeltaNetGates>();
+    comparator.enable(FunctionsComparator::ATTRIBUTES);
+    comparator.enable(FunctionsComparator::CONST_VALUES);
+}
+
+// A bias with as many elements as heads but indexed by token (the heads axis is not the last one) is not a per-head bias
+TEST_F(TransformationTestsF, FusePagedGatedDeltaNetGates_BiasOnOtherAxisNotFused) {
+    model = make_unfused(false, ov::PartialShape{heads, heads}, ov::Shape{static_cast<size_t>(heads), 1});
+    manager.register_pass<FusePagedGatedDeltaNetGates>();
+}
+
+TEST_F(TransformationTestsF, FusePagedGatedDeltaNetGates_ScaleOnOtherAxisNotFused) {
+    model = make_unfused(false, ov::PartialShape{heads, heads}, per_head, ov::Shape{static_cast<size_t>(heads), 1});
+    manager.register_pass<FusePagedGatedDeltaNetGates>();
+}
+
+// The constants broadcast a, whose last axis is not the head count
+TEST_F(TransformationTestsF, FusePagedGatedDeltaNetGates_BroadcastedInputNotFused) {
+    model = make_unfused(false, ov::PartialShape{-1, 1, 1});
+    manager.register_pass<FusePagedGatedDeltaNetGates>();
+}
+
+// The constants have a higher rank than a, which they would give their rank
+TEST_F(TransformationTestsF, FusePagedGatedDeltaNetGates_ConstantsOfHigherRankNotFused) {
+    const ov::Shape shape{1, 1, 1, static_cast<size_t>(heads)};
+    model = make_unfused(false, ov::PartialShape{-1, heads}, shape, shape);
     manager.register_pass<FusePagedGatedDeltaNetGates>();
 }
 

@@ -48,8 +48,10 @@ inline bool is_supported_expert_compression(const std::array<MoeGemmCompression,
             return false;
         }
         const bool has_zp = gemm.zp != ov::element::dynamic;
-        // Signedness and zero points are per GEMV kernel: gate and up share one, down has its own
-        if (i == 1 && (is_signed(gemm.weight) != is_signed(gemms[0].weight) || has_zp != (gemms[0].zp != ov::element::dynamic))) {
+        // Weight width, signedness and zero points are per GEMV kernel: gate and up share one, down has its own. The gate_up GEMV
+        // reorders the activations once, for the gate's weight width, so an up GEMM of another width would read them wrongly.
+        if (i == 1 && (gemm.weight.bitwidth() != gemms[0].weight.bitwidth() || is_signed(gemm.weight) != is_signed(gemms[0].weight) ||
+                       has_zp != (gemms[0].zp != ov::element::dynamic))) {
             return false;
         }
         if (has_zp) {
