@@ -727,6 +727,28 @@ bool ExecutionContext::initialize(uint32_t cmdListCount, uint32_t /*numNetworkAr
     return true;
 }
 
+result_t ExecutionContext::initializeExecutionObjects(std::shared_ptr<intel_npu::ZeroInitStructsHolder> initStructs,
+                                                      std::shared_ptr<intel_npu::CommandQueue> commandQueue,
+                                                      bool useInternalCmdQueue) {
+    if (initStructs == nullptr) {
+        return failure(ZE_RESULT_ERROR_INVALID_NULL_POINTER, "Invalid null pointer for Level Zero init structs");
+    }
+
+    const auto context = initStructs->getContext();
+    const auto device = initStructs->getDevice();
+    auto* const graphDdiTable = initStructs->getGraphDdiTable().getImpl();
+    auto* const cmdQueueDdiTable = initStructs->getCommandQueueDdiTable().getImpl();
+    const auto commandQueueHandle = commandQueue != nullptr ? commandQueue->handle() : nullptr;
+
+    // Retain shared ownership of initStructs and commandQueue before creating any Level Zero objects that depend on
+    // them.
+    _initStructs = std::move(initStructs);
+    _commandQueueHolder = std::move(commandQueue);
+
+    return initializeExecutionObjects(context, device, commandQueueHandle, graphDdiTable, cmdQueueDdiTable,
+                                      useInternalCmdQueue);
+}
+
 result_t ExecutionContext::initializeExecutionObjects(ze_context_handle_t context, ze_device_handle_t device,
                                                       ze_command_queue_handle_t commandQueue,
                                                       ze_graph_dditable_ext_t* graphDdiTable,
@@ -983,19 +1005,17 @@ result_t ExecutionContext::prepareSubmission(ze_command_list_handle_t commandLis
 }
 
 result_t ExecutionContext::hostSync() {
-    if (_executeParamsV2) {
-        if (_hostSyncFence != nullptr) {
-            auto pfnFenceHostSynchronize = _levelZeroDdiTable->zeFenceHostSynchronize;
-            auto result = pfnFenceHostSynchronize(_hostSyncFence, UINT64_MAX);
-            if (result != ZE_RESULT_SUCCESS) {
-                return failure(result, "Failed to synchronize host with fence");
-            }
-        } else if (_hostSyncEvent != nullptr) {
-            auto pfnEventHostSynchronize = _levelZeroDdiTable->zeEventHostSynchronize;
-            auto result = pfnEventHostSynchronize(_hostSyncEvent, UINT64_MAX);
-            if (result != ZE_RESULT_SUCCESS) {
-                return failure(result, "Failed to synchronize host with event");
-            }
+    if (_hostSyncFence != nullptr) {
+        auto pfnFenceHostSynchronize = _levelZeroDdiTable->zeFenceHostSynchronize;
+        auto result = pfnFenceHostSynchronize(_hostSyncFence, UINT64_MAX);
+        if (result != ZE_RESULT_SUCCESS) {
+            return failure(result, "Failed to synchronize host with fence");
+        }
+    } else if (_hostSyncEvent != nullptr) {
+        auto pfnEventHostSynchronize = _levelZeroDdiTable->zeEventHostSynchronize;
+        auto result = pfnEventHostSynchronize(_hostSyncEvent, UINT64_MAX);
+        if (result != ZE_RESULT_SUCCESS) {
+            return failure(result, "Failed to synchronize host with event");
         }
     }
     return ZE_RESULT_SUCCESS;

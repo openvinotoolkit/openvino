@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <intel_npu/utils/zero/zero_init.hpp>
+#include <intel_npu/utils/zero/zero_wrappers.hpp>
 #include <openvino/zero_api.hpp>
 
 #include "buffer.hpp"
@@ -13,6 +15,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -356,6 +359,11 @@ public:
     };
 
 protected:
+    // Shared owners of Level Zero driver/device/context and command queue (v2).
+    // Declared before sync objects and command list pools so they outlive all L0 handles destroyed in ~ExecutionContext.
+    std::shared_ptr<intel_npu::ZeroInitStructsHolder> _initStructs;
+    std::shared_ptr<intel_npu::CommandQueue> _commandQueueHolder;
+
     // CmdList index to get the next command list from an array of command lists,
     // used for tracking the current command list
     // Stores index to get the next command list from an array of command lists
@@ -393,8 +401,6 @@ protected:
 
     // Stores event for host sync
     ze_event_handle_t _hostSyncEvent{nullptr};
-
-    npu_vm_runtime_execute_params2_t* _executeParamsV2{nullptr};
 
     CmdListPool _cmdListPool;
     ze_command_list_handle_t _immediateCmdList{nullptr};
@@ -497,6 +503,10 @@ public:
                                         ze_command_queue_npu_dditable_ext_t* cmdQueueDdiTable,
                                         bool useInternalCmdQueue);
 
+    result_t initializeExecutionObjects(std::shared_ptr<intel_npu::ZeroInitStructsHolder> initStructs,
+                                        std::shared_ptr<intel_npu::CommandQueue> commandQueue,
+                                        bool useInternalCmdQueue);
+
     // Returns the current command list index,
     // which is the index of the command list that was most recently returned by createCommandList.
     uint32_t getCurrentCmdListIndex() const {
@@ -529,7 +539,7 @@ public:
     // Returns a command list handle from the array of command lists in the execution parameters
     // based on the given command list index.
     // In the case of concurrent execution, it will return the command list handle based on the round index.
-    ze_command_list_handle_t getCmdList(const npu_vm_runtime_execute_params2_t&, uint32_t cmdListIndex) {
+    ze_command_list_handle_t getCmdList(uint32_t cmdListIndex) {
         if (_concurrentJobCount == 1) {
             return _cmdListPool.getCmdList(cmdListIndex);
         }
@@ -562,19 +572,10 @@ public:
         return nullptr;
     }
 
-    ze_command_list_handle_t getCmdList(uint32_t cmdListIndex) {
-        if (_executeParamsV2 != nullptr) {
-            return getCmdList(*_executeParamsV2, cmdListIndex);
-        }
-        return nullptr;
-    }
-
     // Returns a pointer to the array of command list handles in the execution parameters
     ze_command_list_handle_t* getCmdListArrayPtr() {
-        if (_executeParamsV2 != nullptr) {
-            if ((_currentCmdListIndex + _concurrentJobCount) <= _cmdListPool.size()) {
-                return _cmdListPool.getCmdListArrayPtr(_currentCmdListIndex);
-            }
+        if ((_currentCmdListIndex + _concurrentJobCount) <= _cmdListPool.size()) {
+            return _cmdListPool.getCmdListArrayPtr(_currentCmdListIndex);
         }
         return nullptr;
     }
@@ -612,15 +613,23 @@ public:
     // Sets the execution parameters for the executor, which will be used for executing the graph.
     result_t setParams(npu_vm_runtime_execute_params2_t* params) {
         if (params != nullptr && params->commandQueue != nullptr) {
-            if (_commandQueue != params->commandQueue) {
-                _commandQueue = params->commandQueue;
-                if (auto result = createHostSyncObject(params->commandQueue)) {
+            const auto newQueueHandle = params->commandQueue->handle();
+            if (_commandQueue != newQueueHandle) {
+                // Keep the previous _commandQueueHolder alive while createHostSyncObject destroys the old fence
+                // and creates the new fence against the incoming command queue.
+                auto result = createHostSyncObject(newQueueHandle);
+                if (result != ZE_RESULT_SUCCESS) {
+                    if (_hostSyncFence == nullptr) {
+                        _commandQueueHolder.reset();
+                        _commandQueue = nullptr;
+                    }
                     return result;
                 }
+                _commandQueueHolder = params->commandQueue;
+                _commandQueue = newQueueHandle;
             }
         }
 
-        _executeParamsV2 = params;
         return ZE_RESULT_SUCCESS;
     }
 
