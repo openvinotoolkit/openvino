@@ -46,6 +46,7 @@
 #include "scatter_elements_update_inst.h"
 #include "scatter_nd_update_inst.h"
 #include "scatter_update_inst.h"
+#include "select_inst.h"
 #include "shuffle_channels_inst.h"
 #include "softmax_inst.h"
 #include "space_to_batch_inst.h"
@@ -969,6 +970,41 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
             return false;
         };
 
+        auto select_supports_fusings = [&p](select_node& node, eltwise_node& post_op, program_node& peer) -> bool {
+            // The fused eltwise code computes in floating point and ignores per-input coefficients, so integer arithmetic
+            // and weighted sums stay in a standalone eltwise. Keeping the select type also keeps the eltwise accumulator type.
+            const auto data_type = node.get_output_layout().data_type;
+            if (!cldnn::one_of(data_type, {data_types::f32, data_types::f16, data_types::bf16}) || post_op.get_output_layout().data_type != data_type) {
+                return false;
+            }
+            const auto& coefficients = post_op.get_primitive()->coefficients;
+            if (std::any_of(coefficients.begin(), coefficients.end(), [](float c) {
+                    return c != 1.0F;
+                })) {
+                return false;
+            }
+
+            // The select output shape is inferred from the select inputs only, so the eltwise must keep the select shape.
+            // Fused inputs are extended from the front, while inserted layout reorders (e.g. bfyx -> byxf/yxfb) and
+            // legacy shape inference extend lower-rank peers from the back. Allow only same-rank peers, or rank-0
+            // scalars under new shape inference.
+            const auto select_shape = node.get_output_pshape();
+            const auto eltwise_shape = post_op.get_output_pshape();
+            const auto peer_rank = peer.get_output_pshape().rank();
+            const auto rank = select_shape.rank();
+            if (rank.is_dynamic() || peer_rank.is_dynamic() || rank != eltwise_shape.rank() ||
+                (peer_rank != rank && (!p.is_new_shape_infer() || peer_rank != 0)) ||
+                (select_shape.is_static() && eltwise_shape.is_static() && select_shape != eltwise_shape)) {
+                return false;
+            }
+
+            // The fused-op code skips a fused reorder, so an eltwise fused after it would miss its type conversion.
+            const auto& fused_prims = node.get_fused_primitives();
+            return std::none_of(fused_prims.begin(), fused_prims.end(), [](const fused_primitive_desc& fd) {
+                return fd.is_type<reorder>();
+            });
+        };
+
         auto fuse_activation_f = [&](activation_node& activation_node) {
             GPU_DEBUG_IF(p.get_config().get_disable_post_ops_fusions() != 0) {
                 GPU_DEBUG_IF(p.get_config().get_disable_post_ops_fusions() != 11)
@@ -1344,7 +1380,9 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
                                       (parents[i].first->is_type<lora>() &&
                                        lora_supports_fusings(parents[i].first->as<lora>())) ||
                                        (parents[i].first->is_type<broadcast>() &&
-                                       broadcast_supports_fusings(parents[i].first->as<broadcast>()));
+                                       broadcast_supports_fusings(parents[i].first->as<broadcast>())) ||
+                                      (parents[i].first->is_type<select>() &&
+                                       select_supports_fusings(parents[i].first->as<select>(), node, *parents[parents.size() - 1 - i].first));
             }
 
             // Disable fusion to a node on constant path when second input is in data flow
