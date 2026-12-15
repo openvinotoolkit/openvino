@@ -742,6 +742,9 @@ bool applyJump(EngineState& engineState, int64_t jumpOffset, const uint8_t* func
 }
 
 class VMEngine {
+    // Declared first so Level Zero driver/device/context stay alive until after _state (graphs, execution context,
+    // buffers) and _constantPool release all Level Zero allocations.
+    std::shared_ptr<intel_npu::ZeroInitStructsHolder> _initStructs;
     std::shared_ptr<BytecodeModule> _bytecodeModule;
     ConstantPool _constantPool;
     EngineState _state{};
@@ -836,14 +839,25 @@ bool VMEngine::loadModule(std::shared_ptr<BytecodeModule> bytecodeModule, npu_vm
 
     uint32_t concurrentJobCount = 1;
     npu_vm_runtime_create_execution_context_params_t* params = nullptr;
+    ze_context_handle_t context = nullptr;
+    std::shared_ptr<intel_npu::ZeroInitStructsHolder> previousInitStructs;
     if (loadParams != nullptr) {
         if (loadParams->create_execution_context_params) {
             params = loadParams->create_execution_context_params;
-            setLevelZeroObjects(params->ctx, params->graphDdiTableExt);
+            if (params->initStructs == nullptr) {
+                NPU_VM_LOG_ERROR("Cannot load module with null Level Zero init structs");
+                return false;
+            }
+            // Keep the previous _initStructs alive until ensureConstantPool and execution context re-initialization
+            // finish releasing any resources allocated against the previous context.
+            previousInitStructs = std::move(_initStructs);
+            _initStructs = params->initStructs;
+            context = _initStructs->getContext();
+            setLevelZeroObjects(context, _initStructs->getGraphDdiTable().getImpl());
         }
         concurrentJobCount = loadParams->concurrentJobCount;
     }
-    ensureConstantPool(params ? params->ctx : nullptr);
+    ensureConstantPool(context);
 
     if (metadata.has_value()) {
         auto& executionContext = _state.getExecutionContext();
@@ -863,9 +877,8 @@ bool VMEngine::loadModule(std::shared_ptr<BytecodeModule> bytecodeModule, npu_vm
         }
 
         if (params) {
-            auto initResult = executionContext.initializeExecutionObjects(
-                    params->ctx, params->device, params->commandQueue, params->graphDdiTableExt,
-                    params->commandQueueDdiTableExt, loadParams->internalCommandQueue);
+            auto initResult = executionContext.initializeExecutionObjects(params->initStructs, params->commandQueue,
+                                                                          loadParams->internalCommandQueue);
             if (initResult != ZE_RESULT_SUCCESS) {
                 NPU_VM_LOG_ERROR("Failed to initialize execution context");
                 return false;
@@ -895,7 +908,10 @@ bool VMEngine::hostSync() {
 
 bool VMEngine::submitRecordedCmdLists(npu_vm_runtime_execute_params2_t* params) {
     auto& executionContext = _state.getExecutionContext();
-    executionContext.setParams(params);
+    if (executionContext.setParams(params) != ZE_RESULT_SUCCESS) {
+        NPU_VM_LOG_ERROR("Failed to update execution parameters before submitting recorded command lists");
+        return false;
+    }
     return executionContext.submitRecordedCmdLists() == ZE_RESULT_SUCCESS;
 }
 
@@ -1212,7 +1228,10 @@ bool VMEngine::inferImpl(std::string_view functionName, Span<npu_vm_runtime_mem_
 
 bool VMEngine::infer(npu_vm_runtime_execute_params2_t* params) {
     auto& executionContext = _state.getExecutionContext();
-    executionContext.setParams(params);
+    if (executionContext.setParams(params) != ZE_RESULT_SUCCESS) {
+        NPU_VM_LOG_ERROR("Failed to update execution parameters before inference");
+        return false;
+    }
 
     auto result = inferImpl(NPU_VM_MAIN_INFERENCE_FUNCTION_NAME,
                             Span<npu_vm_runtime_mem_ref_handle_t>(params->pInputs, params->numOfInputs),

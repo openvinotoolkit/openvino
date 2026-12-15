@@ -104,17 +104,10 @@ VMExecutionContext::~VMExecutionContext() {
 
 npu_vm_runtime_execution_context_handle_t VMExecutionContext::ensure(
     npu_vm_runtime_handle_t vmRuntime,
-    ze_context_handle_t ctx,
-    ze_device_handle_t device,
-    ze_command_queue_handle_t commandQueue,
-    ze_graph_dditable_ext_t* graphDdiTableExt,
-    ze_command_queue_npu_dditable_ext_t* queueDdiTableExt) {
+    const std::shared_ptr<ZeroInitStructsHolder>& initStructs,
+    const std::shared_ptr<CommandQueue>& commandQueue) {
     if (_handle == nullptr) {
-        npu_vm_runtime_create_execution_context_params_t params = {ctx,
-                                                                   device,
-                                                                   commandQueue,
-                                                                   graphDdiTableExt,
-                                                                   queueDdiTableExt};
+        npu_vm_runtime_create_execution_context_params_t params = {initStructs, commandQueue};
         const npu_vm_runtime_result_t result = npuVMRuntimeCreateExecutionContext2(vmRuntime, &params, &_handle);
         OPENVINO_ASSERT(result == NPU_VM_RUNTIME_RESULT_SUCCESS, "Failed to create a VM execution context (v2)");
     }
@@ -169,15 +162,7 @@ DynamicPipeline::DynamicPipeline(const std::shared_ptr<ZeroInitStructsHolder>& i
 
     const npu_vm_runtime_handle_t vmRuntime = static_cast<npu_vm_runtime_handle_t>(_graph->get_handle());
     const auto commandQueueDesc = _graph->get_command_queue_desc();
-    _executionContext.ensure(vmRuntime,
-                             init_structs->getContext(),
-                             init_structs->getDevice(),
-                             commandQueueDesc.sharedCommonQueue() ? _command_queue->handle() : nullptr,
-                             _init_structs->getGraphDdiTable().getImpl(),
-                             _init_structs->getCommandQueueDdiTable().getImpl());
-    if (commandQueueDesc.sharedCommonQueue()) {
-        _vm_referenced_command_queues.push_back(_command_queue);
-    }
+    _executionContext.ensure(vmRuntime, _init_structs, commandQueueDesc.sharedCommonQueue() ? _command_queue : nullptr);
     _runtime_config_command_queue_desc = commandQueueDesc;
     _runtime_config_command_queue_desc_valid = true;
 
@@ -233,8 +218,8 @@ void DynamicPipeline::push() {
     const npu_vm_runtime_config_desc_t* runtimeConfig = nullptr;
 
     if (commandQueueVersionChanged && commandQueueDesc.sharedCommonQueue()) {
-        // The outgoing queue stays alive in _vm_referenced_command_queues until Execute2 rebinds off it.
-        _command_queue = ZeroCmdQueuePool::getInstance().getCommandQueue(_context, _device, commandQueueDesc);
+        // The VM execution context retains shared ownership of the outgoing queue until Execute2 rebinds.
+    _command_queue = ZeroCmdQueuePool::getInstance().getCommandQueue(_context, _device, commandQueueDesc);
     }
 
     if (_runtime_config_command_queue_desc_valid) {
@@ -244,7 +229,7 @@ void DynamicPipeline::push() {
         _runtime_config_command_queue_desc_valid = true;
     }
 
-    const auto commandQueueHandle = commandQueueDesc.sharedCommonQueue() ? _command_queue->handle() : nullptr;
+    const auto commandQueue = commandQueueDesc.sharedCommonQueue() ? _command_queue : nullptr;
     OV_ITT_TASK_CHAIN(ZERO_PIPELINE_IP_PUSH, itt::domains::LevelZeroBackend, "Pipeline", "push");
     auto& commandLists = _command_list_group;
     auto& dynamicArguments = commandLists->getArguments();
@@ -261,7 +246,7 @@ void DynamicPipeline::push() {
 
     // Keep the v2 execute parameters in DynamicArguments because HostSync uses
     // the same parameter structure after push() returns.
-    execute_vm_runtime(vmRuntime, dynamicArguments, commandQueueHandle, runtimeConfig);
+    execute_vm_runtime(vmRuntime, dynamicArguments, commandQueue, runtimeConfig);
     _runtime_config_command_queue_desc = commandQueueDesc;
     _runtime_config_command_queue_desc_valid = true;
 
@@ -290,7 +275,7 @@ const npu_vm_runtime_config_desc_t* DynamicPipeline::update_runtime_config(
 
 void DynamicPipeline::execute_vm_runtime(npu_vm_runtime_handle_t vmRuntime,
                                          DynamicArguments& args,
-                                         ze_command_queue_handle_t commandQueue,
+                                         const std::shared_ptr<CommandQueue>& commandQueue,
                                          const npu_vm_runtime_config_desc_t* pConfig) {
     _logger.debug("execute_vm_runtime - started");
 
@@ -325,14 +310,6 @@ void DynamicPipeline::execute_vm_runtime(npu_vm_runtime_handle_t vmRuntime,
 
     _logger.debug("execute_vm_runtime - calling npuVMRuntimeExecute2");
     const auto result = npuVMRuntimeExecute2(vmRuntime, &params);
-    if (commandQueue != nullptr) {
-        auto& queues = _vm_referenced_command_queues;
-        if (result == NPU_VM_RUNTIME_RESULT_SUCCESS) {
-            queues.assign(1, _command_queue);
-        } else if (std::find(queues.begin(), queues.end(), _command_queue) == queues.end()) {
-            queues.push_back(_command_queue);
-        }
-    }
     OPENVINO_ASSERT(result == NPU_VM_RUNTIME_RESULT_SUCCESS,
                     "Failed to execute VM runtime engine (v2), error code: ",
                     result);

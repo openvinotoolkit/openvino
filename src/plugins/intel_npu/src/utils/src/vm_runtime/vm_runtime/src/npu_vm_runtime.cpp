@@ -15,7 +15,9 @@
 #include <openvino/core/type/element_type.hpp>
 
 #include <ze_graph_ext.h>
+#include <intel_npu/utils/zero/zero_init.hpp>
 #include <intel_npu/utils/zero/zero_utils.hpp>
+#include <intel_npu/utils/zero/zero_wrappers.hpp>
 #include <openvino/zero_api.hpp>
 
 #include <algorithm>
@@ -26,23 +28,34 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
+
+namespace {
+struct EngineDeleter {
+    void operator()(npu_vm_engine* engine) const noexcept {
+        if (engine != nullptr && npu_vm_destroy_engine(engine) != NPU_VM_SUCCESS) {
+            NPU_VM_LOG_ERROR("Failed to destroy VM execution engine");
+        }
+    }
+};
+
+using EnginePtr = std::unique_ptr<npu_vm_engine, EngineDeleter>;
+}  // namespace
 
 /// Opaque runtime object holding the VirtualMachine instance.
 struct _npu_vm_runtime_handle_t {
     intel_npu::vm::NetworkMetadata metadata;
     npu_vm_module* module{};
-    // Ze command queue handle for executing the graph.
-    // A command queue will be created when npuVMRuntimeCreateExecutionContext2 is called with
-    // a null command queue
-    ze_device_handle_t device{};
-    ze_context_handle_t context{};
+    // Level Zero holder and internally managed command queues.
+    // A command queue is created when npuVMRuntimeCreateExecutionContext2 is called with
+    // a null command queue.
+    std::shared_ptr<intel_npu::ZeroInitStructsHolder> initStructs;
     npu_vm_command_queue_desc commandQueueDesc{};
-    ze_command_queue_handle_t commandQueue{};
-    std::vector<ze_command_queue_handle_t> commandQueues;
-    ze_command_queue_npu_dditable_ext_t* commandQueueDdiTableExt{nullptr};
+    std::shared_ptr<intel_npu::CommandQueue> commandQueue;
+    std::vector<std::shared_ptr<intel_npu::CommandQueue>> commandQueues;
     npu_vm_batch_mode batchMode = npu_vm_batch_mode_none;
     uint64_t batchSize = 1;
     std::mutex mutex;
@@ -89,52 +102,20 @@ void copyString(char* dst, size_t dstSize, const std::string& src) {
     dst[dstSize - 1] = '\0';  // NOLINT(cppcoreguidelines-pro-bounds-pointer-arithmetic)
 }
 
-ze_result_t createCmdQueue(npu_vm_runtime_handle_t hRuntime, ze_command_queue_handle_t* commandQueue) {
-    auto context = hRuntime->context;
-    auto device = hRuntime->device;
-    auto& desc = hRuntime->commandQueueDesc;
-    auto commandQueueDdiTableExt = hRuntime->commandQueueDdiTableExt;
-
-    if (context == nullptr || device == nullptr) {
-        return ZE_RESULT_ERROR_INVALID_NULL_POINTER;
-    }
-
-    if (desc.workload_type != ZE_WORKLOAD_TYPE_DEFAULT) {
-        if (commandQueueDdiTableExt == nullptr || commandQueueDdiTableExt->pfnSetWorkloadType == nullptr) {
-            return ZE_RESULT_ERROR_INVALID_NULL_POINTER;
-        }
-    }
-
-    auto groupOrdinal =
-            intel_npu::zeroUtils::findCommandQueueGroupOrdinal(device, ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COMPUTE);
-
-    ze_command_queue_desc_t ze_queue_desc = {ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC, nullptr,      groupOrdinal, 0, 0,
-                                             ZE_COMMAND_QUEUE_MODE_DEFAULT,        desc.priority};
-    ze_command_queue_desc_npu_ext_2_t command_queue_desc = {};
-
-    if (desc.option_flags) {
-        command_queue_desc.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC_NPU_EXT_2;
-        command_queue_desc.options = desc.option_flags;
-        ze_queue_desc.pNext = &command_queue_desc;
-    }
-
-    auto handle = ::intel_npu::zeCommandQueueCreate(context, device, &ze_queue_desc, commandQueue);
-
-    if (desc.workload_type != ZE_WORKLOAD_TYPE_DEFAULT) {
-        auto result = commandQueueDdiTableExt->pfnSetWorkloadType(
-                *commandQueue, static_cast<ze_command_queue_workload_type_t>(desc.workload_type));
-
-        if (ZE_RESULT_SUCCESS != result) {
-            ::intel_npu::zeCommandQueueDestroy(*commandQueue);
-            *commandQueue = nullptr;
-            return result;
-        }
-    }
-
-    return handle;
+std::shared_ptr<intel_npu::CommandQueue> createCmdQueue(
+        const std::shared_ptr<intel_npu::ZeroInitStructsHolder>& initStructs, const npu_vm_command_queue_desc& desc,
+        const void* ownerTag) {
+    const auto workload = desc.workload_type == ZE_WORKLOAD_TYPE_DEFAULT
+                                  ? std::nullopt
+                                  : std::make_optional(desc.workload_type);
+    const intel_npu::CommandQueueDesc queueDesc(desc.priority, workload, std::nullopt, desc.option_flags, ownerTag,
+                                                false);
+    return std::make_shared<intel_npu::CommandQueue>(initStructs->getZeroContext(),
+                                                     initStructs->getZeroDevice(),
+                                                     queueDesc);
 }
 
-ze_result_t configCmdQueue(npu_vm_runtime_handle_t hRuntime, const npu_vm_runtime_config_desc_t* pConfig) {
+npu_vm_runtime_result_t configCmdQueue(npu_vm_runtime_handle_t hRuntime, const npu_vm_runtime_config_desc_t* pConfig) {
     const npu_vm_runtime_config_desc_t* config = pConfig;
     auto& desc = hRuntime->commandQueueDesc;
 
@@ -144,14 +125,14 @@ ze_result_t configCmdQueue(npu_vm_runtime_handle_t hRuntime, const npu_vm_runtim
         if (config->type == NPU_VM_RUNTIME_CONFIG_TYPE_QUEUE_PRIORITY) {
             if (config->value >= MAX_COMMAND_QUEUE_PRIORITIES) {
                 NPU_VM_LOG_ERROR("Invalid queue priority value: {}", config->value);
-                return ZE_RESULT_ERROR_INVALID_ARGUMENT;
+                return NPU_VM_RUNTIME_RESULT_ERROR_INVALID_VALUE;
             }
             priority = static_cast<ze_command_queue_priority_t>(config->value);
         } else if (config->type == NPU_VM_RUNTIME_CONFIG_TYPE_WORKLOAD_TYPE) {
             workloadType = static_cast<ze_command_queue_workload_type_t>(config->value);
         } else if (config->type == NPU_VM_RUNTIME_CONFIG_TYPE_QUEUE_OPTIONS) {
             NPU_VM_LOG_ERROR("NPU_VM_RUNTIME_CONFIG_TYPE_QUEUE_OPTIONS is not supported");
-            return ZE_RESULT_ERROR_INVALID_ARGUMENT;
+            return NPU_VM_RUNTIME_RESULT_ERROR_INVALID_VALUE;
         } else {
             NPU_VM_LOG_WARN("Unknown config type: {}", config->type);
         }
@@ -162,44 +143,40 @@ ze_result_t configCmdQueue(npu_vm_runtime_handle_t hRuntime, const npu_vm_runtim
     if (priority != desc.priority || workloadType != desc.workload_type) {
         std::lock_guard<std::mutex> lock(hRuntime->mutex);
         if (priority != desc.priority) {
-            desc.priority = priority;
-            if (hRuntime->commandQueues[static_cast<uint32_t>(priority)] != nullptr) {
-                hRuntime->commandQueue = hRuntime->commandQueues[static_cast<uint32_t>(priority)];
-            } else {
-                // Create an internal command queue if none is provided in the parameters and none is stored in
-                // the runtime handle
-                ze_command_queue_handle_t commandQueue = nullptr;
-                auto result = createCmdQueue(hRuntime, &commandQueue);
-                if (result != ZE_RESULT_SUCCESS) {
-                    return result;
+            auto& queue = hRuntime->commandQueues.at(static_cast<size_t>(priority));
+            if (queue == nullptr) {
+                if (hRuntime->initStructs == nullptr) {
+                    NPU_VM_LOG_ERROR("Cannot create internal command queue without Level Zero init structs");
+                    return NPU_VM_RUNTIME_RESULT_ERROR_INVALID_NULL_POINTER;
                 }
-                // Stores the command queue according to priority [0..2]
-                hRuntime->commandQueues[static_cast<uint32_t>(hRuntime->commandQueueDesc.priority)] = commandQueue;
-                hRuntime->commandQueue = commandQueue;
+                auto nextDesc = desc;
+                nextDesc.priority = priority;
+                try {
+                    queue = createCmdQueue(hRuntime->initStructs, nextDesc, hRuntime);
+                } catch (const std::exception& e) {
+                    NPU_VM_LOG_ERROR("Failed to create internal command queue: {}", e.what());
+                    return NPU_VM_RUNTIME_RESULT_ERROR_UNKNOWN;
+                }
             }
+            desc.priority = priority;
+            hRuntime->commandQueue = queue;
         }
         if (hRuntime->commandQueue == nullptr) {
             NPU_VM_LOG_ERROR("Invalid null command queue pointer");
-            return ZE_RESULT_ERROR_INVALID_NULL_POINTER;
+            return NPU_VM_RUNTIME_RESULT_ERROR_INVALID_NULL_POINTER;
         }
         if (workloadType != desc.workload_type) {
-            auto commandQueueDdiTableExt = hRuntime->commandQueueDdiTableExt;
-            if (commandQueueDdiTableExt == nullptr || commandQueueDdiTableExt->pfnSetWorkloadType == nullptr) {
-                NPU_VM_LOG_ERROR("pfnSetWorkloadType is not supported");
-                return ZE_RESULT_ERROR_INVALID_NULL_POINTER;
+            try {
+                hRuntime->commandQueue->setWorkloadType(workloadType);
+            } catch (const std::exception& e) {
+                NPU_VM_LOG_ERROR("Failed to set workload type: {}", e.what());
+                return NPU_VM_RUNTIME_RESULT_ERROR_UNKNOWN;
             }
-
-            auto commandQueue = hRuntime->commandQueue;
             desc.workload_type = workloadType;
-            auto result = commandQueueDdiTableExt->pfnSetWorkloadType(commandQueue, workloadType);
-            if (result != ZE_RESULT_SUCCESS) {
-                NPU_VM_LOG_ERROR("Failed to set workload type: {}", result);
-                return result;
-            }
         }
     }
 
-    return ZE_RESULT_SUCCESS;
+    return NPU_VM_RUNTIME_RESULT_SUCCESS;
 }
 
 std::pair<npu_vm_batch_mode, uint64_t> getBatchMode(const npu_vm_runtime_handle_t hRuntime) {
@@ -337,17 +314,9 @@ DLLEXPORT npu_vm_runtime_result_t NPU_VM_RUNTIME_APICALL npuVMRuntimeDestroy(npu
         }
     }
 
-    for (auto& commandQueue : hRuntime->commandQueues) {
-        if (commandQueue != nullptr) {
-            auto cmdQueueDestroyResult = ::intel_npu::zeCommandQueueDestroy(commandQueue);
-            if (cmdQueueDestroyResult != ZE_RESULT_SUCCESS) {
-                NPU_VM_LOG_ERROR("Failed to destroy command queue: {}", cmdQueueDestroyResult);
-                result = NPU_VM_RUNTIME_RESULT_ERROR_UNKNOWN;
-            } else {
-                commandQueue = nullptr;
-            }
-        }
-    }
+    // Release command queues before initStructs is destroyed with hRuntime.
+    hRuntime->commandQueue.reset();
+    hRuntime->commandQueues.clear();
 
     // NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
     delete hRuntime;
@@ -680,101 +649,98 @@ npuVMRuntimeCreate2(const npu_vm_runtime_blob_desc_t* desc, const npu_vm_runtime
 DLLEXPORT npu_vm_runtime_result_t NPU_VM_RUNTIME_APICALL npuVMRuntimeCreateExecutionContext2(
         npu_vm_runtime_handle_t hRuntime, npu_vm_runtime_create_execution_context_params_t* pParams,
         npu_vm_runtime_execution_context_handle_t* phExecutionHandle) {
-    if (hRuntime == nullptr || hRuntime->module == nullptr || pParams == nullptr || phExecutionHandle == nullptr) {
+    if (hRuntime == nullptr || hRuntime->module == nullptr || pParams == nullptr || pParams->initStructs == nullptr ||
+        phExecutionHandle == nullptr) {
         return NPU_VM_RUNTIME_RESULT_ERROR_INVALID_NULL_POINTER;
     }
 
-    hRuntime->device = pParams->device;
-    hRuntime->context = pParams->ctx;
-    hRuntime->commandQueueDdiTableExt = pParams->commandQueueDdiTableExt;
-
-    if (pParams->commandQueue == nullptr && hRuntime->commandQueue == nullptr) {
-        std::lock_guard<std::mutex> lock(hRuntime->mutex);
-        // check if command queue was created again
-        if (hRuntime->commandQueue == nullptr) {
-            // Create an internal command queue if none is provided in the parameters and none is stored in the runtime
-            // handle
-            ze_command_queue_handle_t commandQueue = nullptr;
-            if (createCmdQueue(hRuntime, &commandQueue) != ZE_RESULT_SUCCESS) {
-                return NPU_VM_RUNTIME_RESULT_ERROR_UNKNOWN;
+    try {
+        std::shared_ptr<intel_npu::CommandQueue> queue = pParams->commandQueue;
+        {
+            std::lock_guard<std::mutex> lock(hRuntime->mutex);
+            if (hRuntime->initStructs == nullptr) {
+                hRuntime->initStructs = pParams->initStructs;
             }
-            // Stores the command queue according to priority [0..2]
-            hRuntime->commandQueues[static_cast<uint32_t>(hRuntime->commandQueueDesc.priority)] = commandQueue;
-            hRuntime->commandQueue = commandQueue;
+            if (queue == nullptr) {
+                if (hRuntime->commandQueue == nullptr) {
+                    // Create an internal command queue if none is provided in the parameters and none is stored in the
+                    // runtime handle
+                    auto createdQueue = createCmdQueue(pParams->initStructs, hRuntime->commandQueueDesc, hRuntime);
+                    // Stores the command queue according to priority [0..2]
+                    hRuntime->commandQueues.at(static_cast<size_t>(hRuntime->commandQueueDesc.priority)) = createdQueue;
+                    hRuntime->commandQueue = std::move(createdQueue);
+                }
+                queue = hRuntime->commandQueue;
+            }
         }
-    }
 
-    bool counterBasedEventSupported = false;
-    // The counter based event is supported only on Windows platform for now.
-    // Once all function calls replaced with openvino::zero_loader functions,
-    // the counter based event will be supported on Linux platform as well.
-    auto graphDdiTableExt = pParams->graphDdiTableExt;
-    if (graphDdiTableExt != nullptr && graphDdiTableExt->pfnCompilerIsOptionSupported != nullptr) {
-        counterBasedEventSupported = graphDdiTableExt->pfnCompilerIsOptionSupported(
-                                                pParams->device, ZE_NPU_DRIVER_OPTIONS, "COUNTER_BASED_EVENTS",
-                                                nullptr) == ZE_RESULT_SUCCESS;
-    }
+        const auto device = pParams->initStructs->getDevice();
+        auto* const graphDdiTableExt = pParams->initStructs->getGraphDdiTable().getImpl();
+
+        bool counterBasedEventSupported = false;
+        // The counter based event is supported only on Windows platform for now.
+        // Once all function calls replaced with openvino::zero_loader functions,
+        // the counter based event will be supported on Linux platform as well.
+        if (graphDdiTableExt != nullptr && graphDdiTableExt->pfnCompilerIsOptionSupported != nullptr) {
+            counterBasedEventSupported =
+                    graphDdiTableExt->pfnCompilerIsOptionSupported(device, ZE_NPU_DRIVER_OPTIONS,
+                                                                   "COUNTER_BASED_EVENTS", nullptr) == ZE_RESULT_SUCCESS;
+        }
 
 #if defined(NPU_PLUGIN_DEVELOPER_BUILD)
-    const char* envVar = std::getenv("NPU_VM_RUNTIME_DISABLE_COUNTER_BASED_EVENT");
-    if (envVar != nullptr && counterBasedEventSupported) {
-        counterBasedEventSupported = !::intel_npu::OptionParser<bool>::parse(envVar);
-    }
+        const char* envVar = std::getenv("NPU_VM_RUNTIME_DISABLE_COUNTER_BASED_EVENT");
+        if (envVar != nullptr && counterBasedEventSupported) {
+            counterBasedEventSupported = !::intel_npu::OptionParser<bool>::parse(envVar);
+        }
 #endif
 
-    // The execution context is represented by an instance of the VM engine, whose lifetime is managed by the
-    // npuVMRuntimeCreateExecutionContext2 and npuVMRuntimeDestroyExecutionContext functions. In the end-to-end flow, the
-    // engine is created once per inference request, then reused for subsequent inferences
-    npu_vm_engine* engine = nullptr;
-    if (npu_vm_new_engine(&engine) != NPU_VM_SUCCESS) {
-        return NPU_VM_RUNTIME_RESULT_ERROR_UNKNOWN;
-    }
-
-    npu_vm_result result = {};
-    npu_vm_module_load_params module_load_params = {};
-    module_load_params.concurrentJobCount = 1;
-    ze_device_properties_t deviceProperties{};
-    ::intel_npu::zeDeviceGetProperties(pParams->device, &deviceProperties);
-    module_load_params.tileCount = deviceProperties.numSlices;
-    // The reason for checking numStream != 0, there was a bug to set numStream to 0 in the metadata,
-    // which is not correct. The correct value should be 1 for single tile and >1 for multi-tile.
-    if (hRuntime->metadata.numStreams != 0) {
-        // Checks whether a blob is compiled for single tile.
-        if (deviceProperties.numSlices > 1 && hRuntime->metadata.numStreams == 1) {
-            // The blob is compiled for single tile, but the device has multiple slices.
-            // In this case, we need to set the number of tiles to concurrentJobCount
-            // for concurrent execution.
-            module_load_params.concurrentJobCount = deviceProperties.numSlices;
-
-            NPU_VM_LOG_INFO("Concurrent job count: {}", module_load_params.concurrentJobCount);
+        // The execution context is represented by an instance of the VM engine, whose lifetime is managed by the
+        // npuVMRuntimeCreateExecutionContext2 and npuVMRuntimeDestroyExecutionContext functions. In the end-to-end flow,
+        // the engine is created once per inference request, then reused for subsequent inferences
+        npu_vm_engine* rawEngine = nullptr;
+        if (npu_vm_new_engine(&rawEngine) != NPU_VM_SUCCESS) {
+            return NPU_VM_RUNTIME_RESULT_ERROR_UNKNOWN;
         }
-    }
+        EnginePtr engine(rawEngine);
 
-    module_load_params.counterBasedEventSupported = counterBasedEventSupported;
-    module_load_params.batchMode = hRuntime->batchMode;
-    module_load_params.batchSize = hRuntime->batchSize;
-    if (pParams->commandQueue == nullptr) {
-        // need to use an internally created command queue.
-        npu_vm_runtime_create_execution_context_params_t params = *pParams;
-        params.commandQueue = hRuntime->commandQueue;
-        module_load_params.create_execution_context_params = &params;
-        module_load_params.internalCommandQueue = true;
-        result = npu_vm_load_module(engine, &module_load_params, hRuntime->module);
-    } else {
-        // when command queue is shared, npu plugin will pass a valid command queue in pParams,
-        // so we can use it directly.
-        module_load_params.create_execution_context_params = pParams;
-        module_load_params.internalCommandQueue = false;
-        result = npu_vm_load_module(engine, &module_load_params, hRuntime->module);
-    }
+        npu_vm_module_load_params module_load_params = {};
+        module_load_params.concurrentJobCount = 1;
+        ze_device_properties_t deviceProperties{};
+        ::intel_npu::zeDeviceGetProperties(device, &deviceProperties);
+        module_load_params.tileCount = deviceProperties.numSlices;
+        // The reason for checking numStream != 0, there was a bug to set numStream to 0 in the metadata,
+        // which is not correct. The correct value should be 1 for single tile and >1 for multi-tile.
+        if (hRuntime->metadata.numStreams != 0) {
+            // Checks whether a blob is compiled for single tile.
+            if (deviceProperties.numSlices > 1 && hRuntime->metadata.numStreams == 1) {
+                // The blob is compiled for single tile, but the device has multiple slices.
+                // In this case, we need to set the number of tiles to concurrentJobCount
+                // for concurrent execution.
+                module_load_params.concurrentJobCount = deviceProperties.numSlices;
 
-    if (result != NPU_VM_SUCCESS) {
-        npu_vm_destroy_engine(engine);
+                NPU_VM_LOG_INFO("Concurrent job count: {}", module_load_params.concurrentJobCount);
+            }
+        }
+
+        npu_vm_runtime_create_execution_context_params_t executionParams = *pParams;
+        executionParams.commandQueue = std::move(queue);
+
+        module_load_params.counterBasedEventSupported = counterBasedEventSupported;
+        module_load_params.batchMode = hRuntime->batchMode;
+        module_load_params.batchSize = hRuntime->batchSize;
+        module_load_params.create_execution_context_params = &executionParams;
+        module_load_params.internalCommandQueue = pParams->commandQueue == nullptr;
+
+        if (npu_vm_load_module(engine.get(), &module_load_params, hRuntime->module) != NPU_VM_SUCCESS) {
+            return NPU_VM_RUNTIME_RESULT_ERROR_UNKNOWN;
+        }
+
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+        *phExecutionHandle = reinterpret_cast<npu_vm_runtime_execution_context_handle_t>(engine.release());
+    } catch (const std::exception& e) {
+        NPU_VM_LOG_ERROR("Exception while creating execution context: {}", e.what());
         return NPU_VM_RUNTIME_RESULT_ERROR_UNKNOWN;
     }
-
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
-    *phExecutionHandle = reinterpret_cast<npu_vm_runtime_execution_context_handle_t>(engine);
     return NPU_VM_RUNTIME_RESULT_SUCCESS;
 }
 
@@ -786,26 +752,30 @@ npuVMRuntimeExecute2(npu_vm_runtime_handle_t hRuntime, npu_vm_runtime_execute_pa
 
     bool recordingRequired = true;
     try {
-        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
-        const bool useInternalCmdQueue = pParams->commandQueue == nullptr;
-        if (useInternalCmdQueue) {
-            if (pParams->pConfig) {
+        npu_vm_runtime_execute_params2_t execParams = *pParams;
+        if (execParams.commandQueue == nullptr) {
+            if (pParams->pConfig != nullptr) {
                 // update configuration of an internal command queue
-                configCmdQueue(hRuntime, pParams->pConfig);
+                const auto configResult = configCmdQueue(hRuntime, pParams->pConfig);
+                if (configResult != NPU_VM_RUNTIME_RESULT_SUCCESS) {
+                    return configResult;
+                }
             }
 
-            pParams->commandQueue = hRuntime->commandQueue;
+            std::lock_guard<std::mutex> lock(hRuntime->mutex);
+            execParams.commandQueue = hRuntime->commandQueue;
         }
 
-        auto engine = reinterpret_cast<npu_vm_engine*>(pParams->executionContext);
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+        auto* engine = reinterpret_cast<npu_vm_engine*>(pParams->executionContext);
         // checks whether the command list needs to be recorded or not.
         // If the command list is already recorded, we can skip the recording step
         // and directly submit the recorded command list for execution.
-        recordingRequired = npu_vm_host_code_execution_required(engine, pParams);
+        recordingRequired = npu_vm_host_code_execution_required(engine, &execParams);
         auto result = NPU_VM_RUNTIME_RESULT_SUCCESS;
         if (recordingRequired) {
             if (npu_vm_reset_state(engine, /*resetExecutionContext=*/true) == NPU_VM_SUCCESS) {
-                if (npu_vm_infer2(engine, pParams) != NPU_VM_SUCCESS) {
+                if (npu_vm_infer2(engine, &execParams) != NPU_VM_SUCCESS) {
                     NPU_VM_LOG_ERROR("Inference failed for the given parameters");
                     result = NPU_VM_RUNTIME_RESULT_ERROR_UNKNOWN;
                 }
@@ -815,15 +785,10 @@ npuVMRuntimeExecute2(npu_vm_runtime_handle_t hRuntime, npu_vm_runtime_execute_pa
             }
         } else {
             // submit recorded command lists
-            if (npu_vm_submit_recorded_command_lists(engine, pParams) != NPU_VM_SUCCESS) {
+            if (npu_vm_submit_recorded_command_lists(engine, &execParams) != NPU_VM_SUCCESS) {
                 NPU_VM_LOG_ERROR("Failed to submit recorded command lists for the given parameters");
                 result = NPU_VM_RUNTIME_RESULT_ERROR_UNKNOWN;
             }
-        }
-
-        if (useInternalCmdQueue) {
-            // reset command queue handle
-            pParams->commandQueue = nullptr;
         }
 
         if (result != NPU_VM_RUNTIME_RESULT_SUCCESS) {

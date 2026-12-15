@@ -405,54 +405,6 @@ protected:
         }
     }
 
-    // Initialises a command queue, graph extension table, command lists, and a fence.
-    void setupZEInfrastructure(const std::shared_ptr<intel_npu::ZeroInitStructsHolder>& initStruct,
-                               const npu_vm_runtime_properties_t& props,
-                               std::shared_ptr<intel_npu::CommandQueue>& commandQueue,
-                               ze_graph_dditable_ext_t*& graphDdiTableExt,
-                               ze_command_queue_npu_dditable_ext_t*& commandQueueDdiTableExt,
-                               std::vector<std::shared_ptr<intel_npu::CommandList>>& commandLists,
-                               std::vector<ze_command_list_handle_t>& commandListHandles,
-                               std::shared_ptr<intel_npu::Fence>& fence) {
-        const intel_npu::CommandQueueDesc commandQueueDesc{
-            ZE_COMMAND_QUEUE_PRIORITY_NORMAL,  // priority
-            std::nullopt,                      // workload
-            std::nullopt,                      // qos
-            0,                                 // options
-            nullptr,                           // owner_tag
-            true,                              // shared_common_queue
-        };
-
-        commandQueue = std::make_shared<intel_npu::CommandQueue>(initStruct->getZeroContext(),
-                                                                 initStruct->getZeroDevice(),
-                                                                 commandQueueDesc);
-
-        graphDdiTableExt = nullptr;
-        checkStatus("zeDriverGetExtensionFunctionAddress",
-                    intel_npu::zeDriverGetExtensionFunctionAddress(initStruct->getDriver(),
-                                                                   ZE_GRAPH_EXT_NAME,
-                                                                   reinterpret_cast<void**>(&graphDdiTableExt)));
-
-        commandQueueDdiTableExt = nullptr;
-        checkStatus("zeDriverGetExtensionFunctionAddress",
-                    intel_npu::zeDriverGetExtensionFunctionAddress(initStruct->getDriver(),
-                                                                   ZE_COMMAND_QUEUE_NPU_EXT_NAME,
-                                                                   reinterpret_cast<void**>(&commandQueueDdiTableExt)));
-
-        commandLists.reserve(props.numOfSubGraphs);
-        for (size_t i = 0; i < props.numOfSubGraphs; ++i) {
-            commandLists.emplace_back(
-                std::make_shared<intel_npu::CommandList>(initStruct->getZeroContext(), initStruct->getZeroDevice()));
-        }
-
-        commandListHandles.reserve(commandLists.size());
-        for (const auto& cl : commandLists) {
-            commandListHandles.push_back(cl->handle());
-        }
-
-        fence = std::make_shared<intel_npu::Fence>(commandQueue);
-    }
-
     void destroyMemRefs(const std::vector<npu_vm_runtime_mem_ref_handle_t>& handles) {
         for (const auto h : handles) {
             EXPECT_EQ(fntbl.npuVMRuntimeDestroyMemRef(h), NPU_VM_RUNTIME_RESULT_SUCCESS);
@@ -469,7 +421,7 @@ protected:
         ASSERT_NE(handle, nullptr);
     }
 
-    // Builds execution parameters from the provided ZE handles and memref arg arrays.
+    // Builds execution parameters from the provided shared command queue and memref arg arrays.
     static npu_vm_runtime_execute_params2_t buildExecParams_v2(
         std::vector<npu_vm_runtime_mem_ref_handle_t>& inputArgs,
         std::vector<npu_vm_runtime_mem_ref_handle_t>& outputArgs,
@@ -481,7 +433,7 @@ protected:
         execParams.pInputs = inputArgs.data();
         execParams.numOfOutputs = static_cast<uint32_t>(outputArgs.size());
         execParams.pOutputs = outputArgs.data();
-        execParams.commandQueue = commandQueue->handle();
+        execParams.commandQueue = commandQueue;
         execParams.pConfig = pConfig;
         execParams.executionContext = executionContext;
         return execParams;
@@ -624,28 +576,11 @@ TEST_P(NPUVMRuntimeCAPITest, DISABLED_PredictShape2) {
     ASSERT_NO_FATAL_FAILURE(createRuntimeHandle_v2(handle, props));
 
     auto initStruct = std::make_shared<intel_npu::ZeroInitStructsHolder>();
-    std::shared_ptr<intel_npu::CommandQueue> commandQueue;
-    ze_graph_dditable_ext_t* graphDdiTableExt = nullptr;
-    ze_command_queue_npu_dditable_ext_t* commandQueueDdiTableExt = nullptr;
-    std::vector<std::shared_ptr<intel_npu::CommandList>> commandLists;
-    std::vector<ze_command_list_handle_t> commandListHandles;
-    std::shared_ptr<intel_npu::Fence> fence;
-    setupZEInfrastructure(initStruct,
-                          props,
-                          commandQueue,
-                          graphDdiTableExt,
-                          commandQueueDdiTableExt,
-                          commandLists,
-                          commandListHandles,
-                          fence);
 
     npu_vm_runtime_execution_context_handle_t executionContextHandle = nullptr;
     npu_vm_runtime_create_execution_context_params_t createContextParams;
+    createContextParams.initStructs = initStruct;
     createContextParams.commandQueue = nullptr;
-    createContextParams.ctx = initStruct->getContext();
-    createContextParams.device = initStruct->getDevice();
-    createContextParams.graphDdiTableExt = graphDdiTableExt;
-    createContextParams.commandQueueDdiTableExt = commandQueueDdiTableExt;
     ASSERT_EQ(fntbl.npuVMRuntimeCreateExecutionContext2(handle, &createContextParams, &executionContextHandle),
               NPU_VM_RUNTIME_RESULT_SUCCESS);
     ASSERT_NE(executionContextHandle, nullptr);
@@ -849,38 +784,20 @@ TEST_P(NPUVMRuntimeCAPITest, ExecuteCompiledModel_v2) {
     extractHandles(inputs, inputArgs);
     extractHandles(outputs, outputArgs);
 
-    std::shared_ptr<intel_npu::CommandQueue> commandQueue;
-    ze_graph_dditable_ext_t* graphDdiTableExt = nullptr;
-    ze_command_queue_npu_dditable_ext_t* commandQueueDdiTableExt = nullptr;
-    std::vector<std::shared_ptr<intel_npu::CommandList>> commandLists;
-    std::vector<ze_command_list_handle_t> commandListHandles;
-    std::shared_ptr<intel_npu::Fence> fence;
-    setupZEInfrastructure(initStruct,
-                          props,
-                          commandQueue,
-                          graphDdiTableExt,
-                          commandQueueDdiTableExt,
-                          commandLists,
-                          commandListHandles,
-                          fence);
-
     npu_vm_runtime_execution_context_handle_t executionContextHandle = nullptr;
     npu_vm_runtime_create_execution_context_params_t createContextParams;
+    createContextParams.initStructs = initStruct;
     createContextParams.commandQueue = nullptr;
-    createContextParams.ctx = initStruct->getContext();
-    createContextParams.device = initStruct->getDevice();
-    createContextParams.graphDdiTableExt = graphDdiTableExt;
-    createContextParams.commandQueueDdiTableExt = commandQueueDdiTableExt;
     ASSERT_EQ(fntbl.npuVMRuntimeCreateExecutionContext2(handle, &createContextParams, &executionContextHandle),
               NPU_VM_RUNTIME_RESULT_SUCCESS);
     ASSERT_NE(executionContextHandle, nullptr);
 
-    auto execParams =
-        buildExecParams_v2(inputArgs, outputArgs, commandQueue, /*pConfig*/ nullptr, executionContextHandle);
+    auto execParams = buildExecParams_v2(inputArgs, outputArgs, nullptr, /*pConfig*/ nullptr, executionContextHandle);
     EXPECT_EQ(fntbl.npuVMRuntimeExecute2(handle, &execParams), NPU_VM_RUNTIME_RESULT_SUCCESS);
     EXPECT_EQ(fntbl.npuVMRuntimeHostSync(handle, &execParams), NPU_VM_RUNTIME_RESULT_SUCCESS);
 
     // TODO: dump output to check accuracy once more models are supported
+    EXPECT_EQ(fntbl.npuVMRuntimeDestroyExecutionContext(executionContextHandle), NPU_VM_RUNTIME_RESULT_SUCCESS);
     EXPECT_EQ(fntbl.npuVMRuntimeDestroy(handle), NPU_VM_RUNTIME_RESULT_SUCCESS);
     destroyMemRefs(inputArgs);
     destroyMemRefs(outputArgs);
@@ -914,29 +831,22 @@ TEST_P(NPUVMRuntimeCAPITest, ExecuteCompiledModelWithSharedCmdQueue_v2) {
     extractHandles(inputs, inputArgs);
     extractHandles(outputs, outputArgs);
 
-    std::shared_ptr<intel_npu::CommandQueue> commandQueue;
-    ze_graph_dditable_ext_t* graphDdiTableExt = nullptr;
-    ze_command_queue_npu_dditable_ext_t* commandQueueDdiTableExt = nullptr;
-    std::vector<std::shared_ptr<intel_npu::CommandList>> commandLists;
-    std::vector<ze_command_list_handle_t> commandListHandles;
-    std::shared_ptr<intel_npu::Fence> fence;
-    setupZEInfrastructure(initStruct,
-                          props,
-                          commandQueue,
-                          graphDdiTableExt,
-                          commandQueueDdiTableExt,
-                          commandLists,
-                          commandListHandles,
-                          fence);
+    const intel_npu::CommandQueueDesc commandQueueDesc{
+        ZE_COMMAND_QUEUE_PRIORITY_NORMAL,  // priority
+        std::nullopt,                      // workload
+        std::nullopt,                      // qos
+        0,                                 // options
+        nullptr,                           // owner_tag
+        true,                              // shared_common_queue
+    };
+    auto commandQueue = std::make_shared<intel_npu::CommandQueue>(initStruct->getZeroContext(),
+                                                                  initStruct->getZeroDevice(),
+                                                                  commandQueueDesc);
 
     npu_vm_runtime_execution_context_handle_t executionContextHandle = nullptr;
     npu_vm_runtime_create_execution_context_params_t createContextParams;
-    createContextParams.commandQueue = commandQueue->handle();
-
-    createContextParams.ctx = initStruct->getContext();
-    createContextParams.device = initStruct->getDevice();
-    createContextParams.graphDdiTableExt = graphDdiTableExt;
-    createContextParams.commandQueueDdiTableExt = commandQueueDdiTableExt;
+    createContextParams.initStructs = initStruct;
+    createContextParams.commandQueue = commandQueue;
     ASSERT_EQ(fntbl.npuVMRuntimeCreateExecutionContext2(handle, &createContextParams, &executionContextHandle),
               NPU_VM_RUNTIME_RESULT_SUCCESS);
     ASSERT_NE(executionContextHandle, nullptr);
@@ -947,6 +857,7 @@ TEST_P(NPUVMRuntimeCAPITest, ExecuteCompiledModelWithSharedCmdQueue_v2) {
     EXPECT_EQ(fntbl.npuVMRuntimeHostSync(handle, &execParams), NPU_VM_RUNTIME_RESULT_SUCCESS);
 
     // TODO: dump output to check accuracy once more models are supported
+    EXPECT_EQ(fntbl.npuVMRuntimeDestroyExecutionContext(executionContextHandle), NPU_VM_RUNTIME_RESULT_SUCCESS);
     EXPECT_EQ(fntbl.npuVMRuntimeDestroy(handle), NPU_VM_RUNTIME_RESULT_SUCCESS);
     destroyMemRefs(inputArgs);
     destroyMemRefs(outputArgs);
@@ -980,41 +891,23 @@ TEST_P(NPUVMRuntimeCAPITest, ExecuteCompiledModelWithCmdQueueConfig_v2) {
     extractHandles(inputs, inputArgs);
     extractHandles(outputs, outputArgs);
 
-    std::shared_ptr<intel_npu::CommandQueue> commandQueue;
-    ze_graph_dditable_ext_t* graphDdiTableExt = nullptr;
-    ze_command_queue_npu_dditable_ext_t* commandQueueDdiTableExt = nullptr;
-    std::vector<std::shared_ptr<intel_npu::CommandList>> commandLists;
-    std::vector<ze_command_list_handle_t> commandListHandles;
-    std::shared_ptr<intel_npu::Fence> fence;
-    setupZEInfrastructure(initStruct,
-                          props,
-                          commandQueue,
-                          graphDdiTableExt,
-                          commandQueueDdiTableExt,
-                          commandLists,
-                          commandListHandles,
-                          fence);
-
     npu_vm_runtime_execution_context_handle_t executionContextHandle = nullptr;
     npu_vm_runtime_create_execution_context_params_t createContextParams;
+    createContextParams.initStructs = initStruct;
     createContextParams.commandQueue = nullptr;
-    createContextParams.ctx = initStruct->getContext();
-    createContextParams.device = initStruct->getDevice();
-    createContextParams.graphDdiTableExt = graphDdiTableExt;
-    createContextParams.commandQueueDdiTableExt = commandQueueDdiTableExt;
 
     npu_vm_runtime_config_desc_t configDesc[2];
     configDesc[0].type = NPU_VM_RUNTIME_CONFIG_TYPE_QUEUE_PRIORITY;
     configDesc[0].value = ZE_COMMAND_QUEUE_PRIORITY_PRIORITY_LOW;
     configDesc[0].pNext = &configDesc[1];
     configDesc[1].type = NPU_VM_RUNTIME_CONFIG_TYPE_WORKLOAD_TYPE;
-    configDesc[1].type = ZE_WORKLOAD_TYPE_BACKGROUND;
+    configDesc[1].value = ZE_WORKLOAD_TYPE_BACKGROUND;
     configDesc[1].pNext = nullptr;
     ASSERT_EQ(fntbl.npuVMRuntimeCreateExecutionContext2(handle, &createContextParams, &executionContextHandle),
               NPU_VM_RUNTIME_RESULT_SUCCESS);
     ASSERT_NE(executionContextHandle, nullptr);
 
-    auto execParams = buildExecParams_v2(inputArgs, outputArgs, commandQueue, &configDesc[0], executionContextHandle);
+    auto execParams = buildExecParams_v2(inputArgs, outputArgs, nullptr, &configDesc[0], executionContextHandle);
     EXPECT_EQ(fntbl.npuVMRuntimeExecute2(handle, &execParams), NPU_VM_RUNTIME_RESULT_SUCCESS);
     EXPECT_EQ(fntbl.npuVMRuntimeHostSync(handle, &execParams), NPU_VM_RUNTIME_RESULT_SUCCESS);
 
@@ -1025,6 +918,7 @@ TEST_P(NPUVMRuntimeCAPITest, ExecuteCompiledModelWithCmdQueueConfig_v2) {
     EXPECT_EQ(fntbl.npuVMRuntimeExecute2(handle, &execParams), NPU_VM_RUNTIME_RESULT_SUCCESS);
     EXPECT_EQ(fntbl.npuVMRuntimeHostSync(handle, &execParams), NPU_VM_RUNTIME_RESULT_SUCCESS);
     // TODO: dump output to check accuracy once more models are supported
+    EXPECT_EQ(fntbl.npuVMRuntimeDestroyExecutionContext(executionContextHandle), NPU_VM_RUNTIME_RESULT_SUCCESS);
     EXPECT_EQ(fntbl.npuVMRuntimeDestroy(handle), NPU_VM_RUNTIME_RESULT_SUCCESS);
     destroyMemRefs(inputArgs);
     destroyMemRefs(outputArgs);

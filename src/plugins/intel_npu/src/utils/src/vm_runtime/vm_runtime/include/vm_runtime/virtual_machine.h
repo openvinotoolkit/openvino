@@ -7,6 +7,8 @@
 
 #include "vm_runtime/npu_vm_runtime.hpp"
 
+#include <ze_command_queue_npu_ext.h>
+
 #if defined(__cplusplus)
 #include <cstdint>
 #else

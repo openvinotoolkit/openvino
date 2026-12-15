@@ -2,29 +2,23 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#ifndef NPU_VM_RUNTIME_H
-#define NPU_VM_RUNTIME_H
-
-#if defined(__cplusplus)
 #pragma once
-#endif
 
 #include <level_zero/ze_api.h>
 
-#include <ze_command_queue_npu_ext.h>
-#include "ze_graph_ext.h"
-
-#if defined(__cplusplus)
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
-#else
-#include <stdint.h>
-#include <stdlib.h>
-#endif
+#include <memory>
 
-#if defined(__cplusplus)
+#include "ze_graph_ext.h"
+
+namespace intel_npu {
+class ZeroInitStructsHolder;
+class CommandQueue;
+}  // namespace intel_npu
+
 extern "C" {
-#endif
 
 ///////////////////////////////////////////////////////////////////////////////
 #ifndef NPU_VM_RUNTIME_APICALL
@@ -259,36 +253,22 @@ NPU_VM_RUNTIME_APIEXPORT npu_vm_runtime_result_t NPU_VM_RUNTIME_APICALL npuVMRun
         npu_vm_runtime_properties_t* pProperties  ///< [out] pointer to properties of the runtime
 );
 
-///////////////////////////////////////////////////////////////////////////////
-/// @brief Init VM runtime execution context with Level Zero handles (v2.0)
-typedef struct _npu_vm_runtime_create_execution_context_params_t {
-    /// @brief Level Zero context. Used by interpreter to create command lists in vm runtime.
-    ze_context_handle_t ctx;
+}  // extern "C"
 
-    /// @brief Level Zero device. Used by interpreter to create command lists in vm runtime.
-    ze_device_handle_t device;
+///////////////////////////////////////////////////////////////////////////////
+/// @brief Init VM runtime execution context with Level Zero objects (v2.0)
+struct npu_vm_runtime_create_execution_context_params_t {
+    /// @brief Level Zero initialization structs holder (driver, device, context, and DDI extension tables).
+    std::shared_ptr<intel_npu::ZeroInitStructsHolder> initStructs;
 
     /// @brief Initial Level Zero command queue. Used by interpreter to create a fence for host synchronization.
     ///        Later npuVMRuntimeExecute2 calls may provide a different commandQueue.
-    ze_command_queue_handle_t commandQueue;
-
-    /// @brief Graph DDI table extension pointer.
-    ze_graph_dditable_ext_t* graphDdiTableExt;
-
-    ze_command_queue_npu_dditable_ext_t* commandQueueDdiTableExt;
-} npu_vm_runtime_create_execution_context_params_t;
-
-NPU_VM_RUNTIME_APIEXPORT npu_vm_runtime_result_t NPU_VM_RUNTIME_APICALL npuVMRuntimeCreateExecutionContext2(
-        npu_vm_runtime_handle_t hRuntime,  ///< [in] handle of VM runtime object
-        npu_vm_runtime_create_execution_context_params_t*
-                pParams,  ///< [in] pointer to execution context creation parameters
-        npu_vm_runtime_execution_context_handle_t*
-                phExecutionHandle  ///< [out] pointer to handle of VM runtime execution context created
-);
+    std::shared_ptr<intel_npu::CommandQueue> commandQueue;
+};
 
 ///////////////////////////////////////////////////////////////////////////////
 /// @brief Execute parameters for npuVMRuntimeExecute2
-/// @details Plugin provides Level Zero context handles and a commandQueue.
+/// @details Plugin provides a shared Level Zero commandQueue.
 ///          The interpreter creates and owns all internal command lists
 ///          based on current pConfig descriptors, storing them inside executionContext.
 ///          pConfig provides current per-execute runtime configuration and is valid
@@ -297,25 +277,35 @@ NPU_VM_RUNTIME_APIEXPORT npu_vm_runtime_result_t NPU_VM_RUNTIME_APICALL npuVMRun
 ///          If commandQueue differs from the one currently stored in executionContext,
 ///          runtime updates queue-dependent internal objects as needed.
 ///          Plugin never creates or manages command lists directly in this path.
-typedef struct _npu_vm_runtime_execute_params2_t {
+struct npu_vm_runtime_execute_params2_t {
     /// @brief Command queue for submitting command lists or configuring internal command lists.
-    ze_command_queue_handle_t commandQueue;
+    std::shared_ptr<intel_npu::CommandQueue> commandQueue;
 
     /// @brief Runtime configuration descriptor chain.
-    const npu_vm_runtime_config_desc_t* pConfig;
+    const npu_vm_runtime_config_desc_t* pConfig = nullptr;
 
     /// @brief Input tensor MemRef handles.
-    npu_vm_runtime_mem_ref_handle_t* pInputs;
-    uint32_t numOfInputs;
+    npu_vm_runtime_mem_ref_handle_t* pInputs = nullptr;
+    uint32_t numOfInputs = 0;
 
     /// @brief Output tensor MemRef handles.
-    npu_vm_runtime_mem_ref_handle_t* pOutputs;
-    uint32_t numOfOutputs;
+    npu_vm_runtime_mem_ref_handle_t* pOutputs = nullptr;
+    uint32_t numOfOutputs = 0;
 
     /// @brief Execution context. Interpreter stores its command lists created in vm_runtime here
     ///        and reuses them across Execute2 calls.
-    npu_vm_runtime_execution_context_handle_t executionContext;
-} npu_vm_runtime_execute_params2_t;
+    npu_vm_runtime_execution_context_handle_t executionContext = nullptr;
+};
+
+extern "C" {
+
+NPU_VM_RUNTIME_APIEXPORT npu_vm_runtime_result_t NPU_VM_RUNTIME_APICALL npuVMRuntimeCreateExecutionContext2(
+        npu_vm_runtime_handle_t hRuntime,  ///< [in] handle of VM runtime object
+        npu_vm_runtime_create_execution_context_params_t*
+                pParams,  ///< [in] pointer to execution context creation parameters
+        npu_vm_runtime_execution_context_handle_t*
+                phExecutionHandle  ///< [out] pointer to handle of VM runtime execution context created
+);
 
 ///////////////////////////////////////////////////////////////////////////////
 /// @brief Execute VM runtime (v2.0)
@@ -343,8 +333,4 @@ NPU_VM_RUNTIME_APIEXPORT npu_vm_runtime_result_t NPU_VM_RUNTIME_APICALL npuVMRun
         npu_vm_runtime_execute_params2_t* pParams  ///< [in] pointer to v2 execution parameters
 );
 
-#if defined(__cplusplus)
 }  // extern "C"
-#endif
-
-#endif  // NPU_VM_RUNTIME_H
