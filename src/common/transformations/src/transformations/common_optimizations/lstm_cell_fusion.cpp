@@ -244,7 +244,7 @@ ov::pass::LSTMCellFusionWithJointWeights::LSTMCellFusionWithJointWeights() {
     auto Co_activation_label = wrap_type<v0::Relu, v0::Sigmoid, v0::Tanh>({Co_label});
     auto Ho_label = wrap_type<v1::Multiply>({Co_activation_label, ot_label});
 
-    matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    matcher_pass_callback callback = [=, this](Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
 
         const auto& X = pattern_map.at(x_label);
@@ -562,7 +562,7 @@ ov::pass::LSTMCellFusionWithSplitWeights::LSTMCellFusionWithSplitWeights() {
     auto ct_activated_label = wrap_type<v0::Relu, v0::Sigmoid, v0::Tanh>({ct_label});
     auto ht_label = wrap_type<v1::Multiply>({ct_activated_label, ot_label});
 
-    matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    matcher_pass_callback callback = [=, this](Matcher& m) {
         NodeRegistry rg;
 
         const auto& pattern_map = m.get_pattern_value_map();

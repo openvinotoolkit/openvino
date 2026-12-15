@@ -54,6 +54,7 @@
 #include "openvino/op/group_conv.hpp"
 #include "openvino/op/gru_cell.hpp"
 #include "openvino/op/gru_sequence.hpp"
+#include "openvino/op/histc.hpp"
 #include "openvino/op/lstm_cell.hpp"
 #include "openvino/op/lstm_sequence.hpp"
 #include "openvino/op/multiply.hpp"
@@ -78,6 +79,7 @@
 #include "openvino/op/paged_sparse_attention.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/op/util/read_value_base.hpp"
+#include "openvino/op/util/sdpa_util.hpp"
 #include "openvino/op/util/sub_graph_base.hpp"
 #include "openvino/opsets/opset1_decl.hpp"
 #include "openvino/opsets/opset10_decl.hpp"
@@ -146,6 +148,7 @@
 #include "plugin/transformations/disable_fp16_comp_direct_multiply_sin_cos.hpp"
 #include "plugin/transformations/disable_fp16_comp_gated_residual.hpp"
 #include "plugin/transformations/scale_down_gated_mlp_input.hpp"
+#include "plugin/transformations/disable_fp16_comp_gaussian_topk.hpp"
 #include "plugin/transformations/disable_fp16_comp_rms.hpp"
 #include "plugin/transformations/swiglu_fusion_with_clamp.hpp"
 #include "plugin/transformations/disable_fp16_comp_cumsum_sin_gen.hpp"
@@ -1014,6 +1017,7 @@ void TransformationsPipeline::apply_activation_scaling_transformations(const std
         manager.register_pass<ov::intel_gpu::GatedResidualFusion>(cldnn::gated_residual_caps::uses_dpas_kernels(device_info, config));
         // The fusion keeps the scales / zero points in the operation layout [N, G]; the kernels read [G, N].
         manager.register_pass<ov::intel_gpu::ConvertGatedResidualScaleLayout>();
+        manager.register_pass<ov::intel_gpu::GatedResidualWriteReadFusion>();
     }
 
     // This Validate is needed for proper data type propagation after applying IncreasePositionIdsPrecision pass
@@ -1116,9 +1120,20 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         for (auto& node : func->get_ops()) {
             ov::enable_constant_folding(node);
             ov::disable_keep_const_precision(node);
+            // Histc counts above 2048 are not exact in f16 and overflow above 65504.
+            if (ov::is_type<ov::op::v17::Histc>(node)) {
+                ov::disable_conversion(node, ov::element::f16);
+            }
         }
 
         manager.register_pass<ov::pass::TransposeMatMul>();
+
+        // Without immad or oneDNN, GroupedMatMul has no native implementation and is decomposed into MatMuls.
+        // 2Dx3D ones with splittable compressed weights are decomposed here, before MarkDequantization, so that each expert
+        // keeps compressed weights; the rest are decomposed later by register_grouped_matmul_decomposition(), as before.
+        if ((!device_info.supports_immad || !config.get_use_onednn()) && !config.get_enable_mlir()) {
+            manager.register_pass<ov::pass::ConvertGroupedMatMul2Dx3DToMatMul>(/*only_compressed_split=*/true);
+        }
 
         manager.register_pass<ov::pass::MarkDequantization>(
             std::vector<ov::element::Type>{ov::element::i8, ov::element::u8, ov::element::i4, ov::element::u4, ov::element::u3, ov::element::u2},
@@ -1244,7 +1259,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
             return !is_decompression_multiply(node, device_info.supports_immad);
         });
 
-        pass_config->set_callback<ov::pass::RMSFusionMatcher>([OV_CAPTURE_CPY_AND_THIS](const_node_ptr& root) -> bool {
+        pass_config->set_callback<ov::pass::RMSFusionMatcher>([=, this](const_node_ptr& root) -> bool {
             if (!root->get_input_partial_shape(0).is_static()) {
                 return false;
             }
@@ -1263,6 +1278,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
             manager.register_pass<DisableFP16CompForQwenImageGatedResidualPattern>();
         }
         manager.register_pass<DisableFP16ComForGPTOSSROPEPattern>();
+        manager.register_pass<DisableFP16CompForGaussianTopK>();
         manager.register_pass<DisableFP16CompForDirectMultiplySinCos>();
         manager.register_pass<DisableFP16CompCumSumSinGen>();
         // HiFiGAN matches a strict suffix of the CumSumSinGen chain — skip
@@ -1466,6 +1482,14 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
             }
 
             auto sdpa = ov::as_type_ptr<const ov::op::v13::ScaledDotProductAttention>(node);
+
+            // The SDPA kernels take an integer key or value only as a compressed KV cache, which
+            // carries scale operands this op does not have. Decompose instead, which converts it
+            // to the query's type as the op specification defines.
+            if (ov::op::util::sdpa_has_integer_kv(*sdpa)) {
+                return false;
+            }
+
             // TODO: sdpa_opt is not supporting sink_input for 1st token case yet
             constexpr size_t sink_idx = cldnn::scaled_dot_product_attention::ScaledDotProductAttentionInputIdx::SINK;
             if (sdpa->get_input_size() > sink_idx && !device_info.supports_immad) {
