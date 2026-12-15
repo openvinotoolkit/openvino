@@ -199,6 +199,14 @@ bool FullyConnected::isSupportedCompressedOperation([[maybe_unused]] const std::
             return IC >= 4 && OC != 1;
         }
 
+        bool useMatmulPrim = false;
+        CPU_DEBUG_CAP_ENABLE(useMatmulPrim = getEnvBool("OV_CPU_ENABLE_DNNL_MAMTUL_FOR_FC");)
+        // Preserve native FP16 execution with decompressed weights on AMX-FP16 CPUs.
+        if (!useMatmulPrim && op->get_input_element_type(DATA) == ov::element::f16 &&
+            ov::with_cpu_x86_avx512_core_amx_fp16()) {
+            return false;
+        }
+
         if (ov::with_cpu_x86_avx512_core_amx() && config.inferencePrecision == ov::element::bf16) {
             // OneDNN AMX IP implementation has limited shapes support due to performance considerations. As a
             // current solution conditions below are copied from OneDNN to make sure correct IP impl will be

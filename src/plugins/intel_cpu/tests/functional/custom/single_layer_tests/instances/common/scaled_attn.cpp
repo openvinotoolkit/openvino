@@ -78,6 +78,33 @@ const std::vector<std::vector<InputShape>> shapes{
     },
 };
 
+// Q, K, V and mask shapes. The sequence and head-size tails exercise distinct K/V layouts.
+const std::vector<std::vector<InputShape>> fp16_shapes{
+    {
+        {{-1, 4, -1, 65}, {{2, 4, 33, 65}, {2, 4, 1, 65}}},
+        {{-1, 4, -1, 65}, {{2, 4, 65, 65}, {2, 4, 65, 65}}},
+        {{-1, 4, -1, 35}, {{2, 4, 65, 35}, {2, 4, 65, 35}}},
+        {{-1, 1, -1, -1}, {{2, 1, 33, 65}, {2, 1, 1, 65}}},
+    },
+    {
+        {{-1, 4, -1, 35}, {{2, 4, 33, 35}, {2, 4, 1, 35}}},
+        {{-1, 1, -1, 35}, {{2, 1, 65, 35}, {2, 1, 65, 35}}},
+        {{-1, 1, -1, 65}, {{2, 1, 65, 65}, {2, 1, 65, 65}}},
+        {{-1, 1, -1, -1}, {{2, 1, 33, 65}, {2, 1, 1, 65}}},
+    },
+};
+
+INSTANTIATE_TEST_SUITE_P(smoke_ScaledAttn_FP16_CPU,
+                         ScaledAttnLayerCPUTest,
+                         testing::Combine(testing::Values(ElementType::f16),
+                                          testing::ValuesIn(fp16_shapes),
+                                          testing::Values(true, false),
+                                          testing::Values(true, false),
+                                          testing::Values(true, false),
+                                          testing::Values(ov::test::utils::DEVICE_CPU),
+                                          testing::Values(cpuSpec)),
+                         ScaledAttnLayerCPUTest::getTestCaseName);
+
 const auto params = testing::Combine(testing::Values(ElementType::f32, ElementType::bf16),
                                                  testing::ValuesIn(shapes),
                                                  testing::Values(true, false),

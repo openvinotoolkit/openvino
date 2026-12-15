@@ -85,6 +85,10 @@ INSTANTIATE_TEST_SUITE_P(smoke_PagedAttnVSMatmulTest,
                                             ::testing::ValuesIn(additional_configs),
                                             ::testing::Values(false)),  // addSharedReader
                          PagedAttnTestBase::getTestCaseName);
+INSTANTIATE_TEST_SUITE_P(smoke_PagedAttnFP16Cache,
+                         PagedAttnVSMatmulTest,
+                         ::testing::ValuesIn(PagedAttnVSMatmulTest::getFP16TestParams()),
+                         PagedAttnTestBase::getTestCaseName);
 }  // namespace
 
 TEST_P(PagedAttnCacheCollisionTest, CompareWithRefs) {

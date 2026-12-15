@@ -44,6 +44,8 @@ public:
     ov::Tensor value_cache;
     int32_t past_len_count = 0;
     int32_t sliding_window = 0;
+    size_t valueHeadSize = 0;
+    size_t kvHeadNum = 0;
 };
 
 class PagedAttnVSSDPATest : public PagedAttnTestBase {
@@ -55,6 +57,7 @@ public:
 
 class PagedAttnVSMatmulTest : public PagedAttnTestBase {
 public:
+    static std::vector<PagedAttnTestParams> getFP16TestParams();
     std::shared_ptr<ov::Model> get_ref_model(ov::element::Type data_type,
                                              ov::Dimension::value_type head_size = 64,
                                              ov::Dimension::value_type head_num = 8,
