@@ -4,6 +4,9 @@
 
 #include "ov_ops/dynamic_quantize.hpp"
 
+#include <algorithm>
+#include <memory>
+#include <optional>
 #include <string>
 
 #include "dynamic_quantize_inst.h"
@@ -13,6 +16,37 @@
 
 namespace cldnn {
 GPU_DEFINE_PRIMITIVE_TYPE_ID(dynamic_quantize);
+
+std::optional<std::vector<layout>> get_fused_dynamic_quantize_output_layouts(const kernel_impl_params& impl_param,
+                                                                            const layout& input_layout) {
+    const auto& fused_desc = impl_param.fused_desc;
+    const auto dq_it = std::find_if(fused_desc.begin(), fused_desc.end(), [](const fused_primitive_desc& f) {
+        return f.is_type<dynamic_quantize>();
+    });
+    if (dq_it == fused_desc.end()) {
+        return {};
+    }
+
+    OPENVINO_ASSERT(std::addressof(*dq_it) == std::addressof(fused_desc.back()),
+                    "Dynamic quantize should be the last fused operation!");
+    const auto& dq_attrs = dq_it->template typed_desc<dynamic_quantize>()->attrs;
+    ov::op::internal::DynamicQuantize dq_op;
+    dq_op.set_attrs(dq_attrs);
+    const auto output_shapes = ov::op::internal::DynamicQuantize::shape_infer(&dq_op, {input_layout.get_partial_shape()});
+    std::vector<layout> output_layouts = {layout(output_shapes[0], dq_attrs.quantization_dt, input_layout.format),
+                                          layout(output_shapes[1], dq_attrs.scale_dt, input_layout.format)};
+    if (dq_attrs.quantization_type == ov::op::internal::DynamicQuantize::QuantizationType::Asymmetric &&
+        dq_attrs.output_storage_type == ov::op::internal::DynamicQuantize::OutputStorageType::Planar) {
+        output_layouts.emplace_back(layout(output_shapes[2], dq_attrs.zp_dt, input_layout.format));
+    }
+    if (dq_attrs.precomputed_reduction) {
+        OPENVINO_ASSERT(output_layouts.size() == 2,
+                        "Dynamic quantization is supposed to have 2 outputs in front of precomputed reduction, but got: ",
+                        output_layouts.size());
+        output_layouts.emplace_back(layout(output_shapes[2], dq_attrs.precomputed_reduction_dt, input_layout.format));
+    }
+    return output_layouts;
+}
 
 // We should skip dynamic_quantization execution for 2nd token of LLM because it does not show performance gain.
 // can_be_optimized flag will be turned on from primitive_inst::update_shape function
