@@ -430,6 +430,34 @@ TEST_F(BagelCompiledModelTest, EmptySeqBucketsAutoAlignToShape) {
     EXPECT_EQ(compiled->seq_bucket(1370), 1408u);  // 512x512 ViT
 }
 
+TEST_F(BagelCompiledModelTest, MaxLmVariantsEvictsLeastRecentlyUsed) {
+    RecordingFactory recorder;
+    const auto compiled =
+        create_compiled_model(make_lm_model(),
+                              {{kSeqBuckets, "2,4"}, {kKvBuckets, "4,8"}, {"NPUW_BAGEL_MAX_LM_VARIANTS", "2"}},
+                              recorder);
+
+    const ov::npuw::BagelCompiledModel::LMKey k1{2, 1, 4, false};
+    const ov::npuw::BagelCompiledModel::LMKey k2{4, 1, 4, false};
+    const ov::npuw::BagelCompiledModel::LMKey k3{4, 1, 8, false};
+
+    auto m1 = compiled->lm_variant(k1);
+    auto m2 = compiled->lm_variant(k2);
+    EXPECT_EQ(recorder.calls.size(), 2u);
+    // Touch k1 so k2 becomes the least recently used variant
+    EXPECT_EQ(compiled->lm_variant(k1)._ptr, m1._ptr);
+    EXPECT_EQ(recorder.calls.size(), 2u);
+
+    auto m3 = compiled->lm_variant(k3);
+    EXPECT_EQ(recorder.calls.size(), 3u);
+    EXPECT_TRUE(compiled->has_lm_variant(k1));
+    EXPECT_FALSE(compiled->has_lm_variant(k2));
+    EXPECT_TRUE(compiled->has_lm_variant(k3));
+    EXPECT_EQ(compiled->lm_variant(k1)._ptr, m1._ptr);
+    EXPECT_EQ(compiled->lm_variant(k3)._ptr, m3._ptr);
+    EXPECT_EQ(recorder.calls.size(), 3u);
+}
+
 TEST_F(BagelCompiledModelTest, MaskFoldingNeedsSeveralGenerationTokens) {
     RecordingFactory recorder;
     const auto enabled = create_compiled_model(make_lm_model(), {{"NPUW_BAGEL_FOLD_MASK", "YES"}}, recorder);
@@ -638,10 +666,13 @@ public:
 // The plain CompiledModel does not register the BAGEL options, so NPUW_BAGEL=NO (alone or with the
 // other BAGEL options) must compile exactly like the omitted option (the first, empty case).
 TEST(BagelDispatchTest, DisabledOptionsDoNotReachTheRegularCompiledModel) {
-    const std::vector<ov::AnyMap> extra_options = {
-        {},
-        {{"NPUW_BAGEL", "NO"}},
-        {{"NPUW_BAGEL", "NO"}, {kSeqBuckets, "4,8"}, {kKvBuckets, "4,8"}, {"NPUW_BAGEL_FOLD_MASK", "NO"}}};
+    const std::vector<ov::AnyMap> extra_options = {{},
+                                                   {{"NPUW_BAGEL", "NO"}},
+                                                   {{"NPUW_BAGEL", "NO"},
+                                                    {kSeqBuckets, "4,8"},
+                                                    {kKvBuckets, "4,8"},
+                                                    {"NPUW_BAGEL_FOLD_MASK", "NO"},
+                                                    {"NPUW_BAGEL_MAX_LM_VARIANTS", "2"}}};
     for (const auto& extra : extra_options) {
         auto plugin = std::make_shared<NullPlugin>();
         auto core = std::make_shared<testing::NiceMock<ov::MockICore>>();

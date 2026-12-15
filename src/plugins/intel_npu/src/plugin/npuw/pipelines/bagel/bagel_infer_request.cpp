@@ -88,6 +88,26 @@ ov::npuw::BagelInferRequest::BagelInferRequest(std::shared_ptr<const BagelCompil
     }
 }
 
+std::size_t ov::npuw::BagelInferRequest::max_live_requests() const noexcept {
+    constexpr std::size_t kMaxLiveRequests = 2;
+    const auto cap = m_compiled_model->max_lm_variants();
+    return cap > 0 ? std::min<std::size_t>(kMaxLiveRequests, cap) : kMaxLiveRequests;
+}
+
+void ov::npuw::BagelInferRequest::evict_oldest_variant() {
+    if (m_variants.empty()) {
+        return;
+    }
+    const auto oldest = std::min_element(m_variants.begin(), m_variants.end(), [](const auto& a, const auto& b) {
+        return a.second.last_use < b.second.last_use;
+    });
+    if (m_last == &oldest->second) {
+        m_last = nullptr;
+        std::fill(m_pending.begin(), m_pending.end(), false);
+    }
+    m_variants.erase(oldest);
+}
+
 ov::npuw::BagelInferRequest::Variant& ov::npuw::BagelInferRequest::variant_for(
     const ov::SoPtr<ov::ICompiledModel>& compiled) {
     auto& variant = create_variant(compiled);
@@ -95,16 +115,9 @@ ov::npuw::BagelInferRequest::Variant& ov::npuw::BagelInferRequest::variant_for(
 
     // Each request holds its own host buffers; only the most recently used ones are kept, the compiled
     // variants stay cached so a released request is only re-created, not recompiled
-    constexpr std::size_t kMaxLiveRequests = 2;
-    while (m_variants.size() > kMaxLiveRequests) {
-        const auto oldest = std::min_element(m_variants.begin(), m_variants.end(), [](const auto& a, const auto& b) {
-            return a.second.last_use < b.second.last_use;
-        });
-        if (m_last == &oldest->second) {
-            m_last = nullptr;
-            std::fill(m_pending.begin(), m_pending.end(), false);
-        }
-        m_variants.erase(oldest);
+    const auto limit = max_live_requests();
+    while (m_variants.size() > limit) {
+        evict_oldest_variant();
     }
     return variant;
 }
@@ -278,7 +291,13 @@ void ov::npuw::BagelInferRequest::infer_language_model() {
     // padded KV slots have zeroed keys/values, so -kFoldedMaskBiasLimit suppresses them cleanly in softmax
     const bool fold =
         m_compiled_model->folds_mask(n_gen) && ov::npuw::bagel::mask_can_be_folded(mask->data<const float>(), S, P + S);
-    auto& variant = variant_for(m_compiled_model->lm_variant({Sb, n_gen, Pb, fold}));
+    const BagelCompiledModel::LMKey key{Sb, n_gen, Pb, fold};
+    // Release the oldest live request before compiling a new variant so an evicted compiled model
+    // is not kept alive during compilation
+    if (!m_compiled_model->has_lm_variant(key) && m_variants.size() >= max_live_requests()) {
+        evict_oldest_variant();
+    }
+    auto& variant = variant_for(m_compiled_model->lm_variant(key));
 
     const auto zero = [](const ov::SoPtr<ov::ITensor>& t) {
         std::memset(t->data(), 0, t->get_byte_size());

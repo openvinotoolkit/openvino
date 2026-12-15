@@ -361,6 +361,7 @@ ov::npuw::BagelCompiledModel::BagelCompiledModel(const std::shared_ptr<ov::Model
     }
     m_kv_buckets = parse_buckets(m_cfg.get<::intel_npu::NPUW_BAGEL_KV_BUCKETS>(), "NPUW_BAGEL_KV_BUCKETS");
     m_fold_mask = m_cfg.get<::intel_npu::NPUW_BAGEL_FOLD_MASK>();
+    m_max_lm_variants = static_cast<std::size_t>(m_cfg.get<::intel_npu::NPUW_BAGEL_MAX_LM_VARIANTS>());
     LOG_INFO("BagelCompiledModel: " << model->get_friendly_name() << " in "
                                     << (m_mode == Mode::LANGUAGE_MODEL ? "language-model" : "per-shape")
                                     << " mode; variants are compiled on first use.");
@@ -420,10 +421,26 @@ ov::SoPtr<ov::ICompiledModel> ov::npuw::BagelCompiledModel::compile_variant(
     return ov::SoPtr<ov::ICompiledModel>(m_compiled_model_factory(model, get_plugin(), m_inner_props), nullptr);
 }
 
+bool ov::npuw::BagelCompiledModel::has_lm_variant(const LMKey& key) const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_lm_variants.find(key) != m_lm_variants.end();
+}
+
 ov::SoPtr<ov::ICompiledModel> ov::npuw::BagelCompiledModel::lm_variant(const LMKey& key) const {
     std::lock_guard<std::mutex> lock(m_mutex);
     if (auto it = m_lm_variants.find(key); it != m_lm_variants.end()) {
-        return it->second;
+        it->second.last_use = ++m_lm_use_count;
+        return it->second.model;
+    }
+    if (m_max_lm_variants > 0) {
+        // Evict the least recently used variants before compiling the next one to bound peak memory
+        while (m_lm_variants.size() >= m_max_lm_variants) {
+            const auto oldest =
+                std::min_element(m_lm_variants.begin(), m_lm_variants.end(), [](const auto& a, const auto& b) {
+                    return a.second.last_use < b.second.last_use;
+                });
+            m_lm_variants.erase(oldest);
+        }
     }
     const auto S = static_cast<int64_t>(key.seq);
     const auto G = static_cast<int64_t>(key.gen);
@@ -460,7 +477,7 @@ ov::SoPtr<ov::ICompiledModel> ov::npuw::BagelCompiledModel::lm_variant(const LMK
     tag << "S=" << S << " n_gen=" << G << " P=" << P << (key.fold ? " folded mask" : "");
     // Only decode-sized calls read logits; for longer sequences the LM head output costs gigabytes
     auto compiled = compile_variant(shapes, tag.str(), key.seq > m_decode_seq_bucket, key.fold);
-    m_lm_variants.emplace(key, compiled);
+    m_lm_variants.emplace(key, CachedLMVariant{compiled, ++m_lm_use_count});
     return compiled;
 }
 
@@ -523,7 +540,7 @@ void ov::npuw::BagelCompiledModel::set_property(const ov::AnyMap& properties) {
     }
     if (!inner_updates.empty()) {
         for (auto& item : m_lm_variants) {
-            item.second->set_property(inner_updates);
+            item.second.model->set_property(inner_updates);
         }
         for (auto& item : m_shape_variants) {
             item.second->set_property(inner_updates);

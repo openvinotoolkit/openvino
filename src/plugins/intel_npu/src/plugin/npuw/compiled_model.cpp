@@ -368,6 +368,7 @@ std::shared_ptr<ov::npuw::ICompiledModel> ov::npuw::ICompiledModel::create(
         config.erase(ov::intel_npu::npuw::bagel::seq_buckets.name());
         config.erase(ov::intel_npu::npuw::bagel::kv_buckets.name());
         config.erase(ov::intel_npu::npuw::bagel::fold_mask.name());
+        config.erase(ov::intel_npu::npuw::bagel::max_lm_variants.name());
     }
 
     const bool gqa_explicitly_set = properties.count(use_gqa_key) > 0;

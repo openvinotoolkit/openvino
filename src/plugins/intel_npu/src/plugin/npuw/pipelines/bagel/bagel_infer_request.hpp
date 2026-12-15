@@ -50,6 +50,8 @@ private:
 
     Variant& variant_for(const ov::SoPtr<ov::ICompiledModel>& compiled);
     Variant& create_variant(const ov::SoPtr<ov::ICompiledModel>& compiled);
+    std::size_t max_live_requests() const noexcept;
+    void evict_oldest_variant();
     ov::SoPtr<ov::ITensor> input(const std::string& name) const;
     ov::SoPtr<ov::ITensor> inner_input(const Variant& variant, const std::string& name) const;
     void infer_language_model();
