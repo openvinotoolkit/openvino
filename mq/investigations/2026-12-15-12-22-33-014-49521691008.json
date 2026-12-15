@@ -1,0 +1,41 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-15-12-22-33-014-49521691008",
+  "timestamp": "2026-12-15T12:22:33.014Z",
+  "run_id": "49521691008",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49521691008",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "39656",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/39656",
+  "author": "kwieloch-intel",
+  "category": "Network",
+  "title": "Artifact upload fails with ECONNREFUSED from GitHub artifact service on self-hosted runners",
+  "signature": "Failed to CreateArtifact: Unable to make request: ECONNREFUSED|Network",
+  "signature_hash": "b6957c2b9e09de1c",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "NPU Models Tests / 5020",
+      "conclusion": "failure",
+      "symptom": "Upload Test Results failed to create the artifact after the test steps completed successfully."
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Check status of all jobs exited 1 because the NPU Models Tests job failed."
+    }
+  ],
+  "key_errors": [
+    "2026-12-15T12:09:55.3383687Z ================= 40 passed, 6 skipped in 2103.61s (0:35:03) ==================",
+    "2026-12-15T12:09:56.7674351Z With the provided path, there will be 4 files uploaded",
+    "2026-12-15T12:09:58.8505282Z ##[error]Failed to CreateArtifact: Unable to make request: ECONNREFUSED"
+  ],
+  "root_cause": "In attempt 1, all NPU test steps succeeded. actions/upload-artifact found four files and validated the artifact name and root, but its CreateArtifact request failed with ECONNREFUSED before upload. This points to transient runner-to-artifact-service connectivity, not a missing file, digest mismatch, or test regression. The earlier model download resumed successfully. The suspect connection path is not localized further by the job log. The merge commit only changed GPU shape-inference allocation and its tests.",
+  "reproduction_steps": "N/A",
+  "recommended_actions": [
+    "Allow the already-started second attempt to finish; no GPU code change is indicated.",
+    "If the symptom repeats, compare GitHub Actions artifact service health and Windows runner reachability around the failed Upload Test Results step (attempt-1 job log lines 6307-6348)."
+  ],
+  "prevention_strategies": "Monitor artifact creation failures separately from NPU test results; retain a bounded retry for artifact-service connection refusals. The existing rerunner entry Unable to make request already covers this error.",
+  "historical_context": "Signature b6957c2b9e09de1c had 7 prior records. The latest prior run 49361397806 failed with the same error after building a Linux tokenizers wheel and succeeded on attempt 2. Run 49361403219 saw the same error uploading Linux build wheels. No matching OpenVINO issue was found in the repository issue search."
+}
