@@ -799,7 +799,12 @@ ov::pass::GroupQueryAttentionDecomposition::construct_kvcache(
         const auto scatter_axis = register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{1}, {2}));
         outputs.present_key = register_new_node<v3::ScatterUpdate>(base_key, scatter_idx, key, scatter_axis);
         outputs.present_value = register_new_node<v3::ScatterUpdate>(base_value, scatter_idx, value, scatter_axis);
-        if (node->has_query_seqlens()) {
+        // A grown or runtime-sized present keeps the buffer as written; only attention reads sanitized copies.
+        const bool grows_present =
+            node->get_effective_present_kv() != ov::op::internal::GroupQueryAttentionPresentKV::AUTO;
+        outputs.sdpa_key = outputs.present_key;
+        outputs.sdpa_value = outputs.present_value;
+        if (node->has_query_seqlens() || grows_present) {
             // Positions >= the valid total may hold never-written filler. Masking alone can't neutralize NaN
             // there (NaN + mask bias is still NaN), so zero it directly, mirroring the new-chunk padding above.
             const auto capacity = get_dimensions(register_new_node<v3::ShapeOf>(outputs.present_key), {2});
@@ -812,11 +817,13 @@ ov::pass::GroupQueryAttentionDecomposition::construct_kvcache(
                 false);
             const auto valid_cols = register_new_node<v1::Less>(rows, seqlens_1d);
             const auto zero_fill = register_new_node(v0::Constant::create(kv_cache_type, ov::Shape{}, {0}));
-            outputs.present_key = register_new_node<v1::Select>(valid_cols, outputs.present_key, zero_fill);
-            outputs.present_value = register_new_node<v1::Select>(valid_cols, outputs.present_value, zero_fill);
+            outputs.sdpa_key = register_new_node<v1::Select>(valid_cols, outputs.sdpa_key, zero_fill);
+            outputs.sdpa_value = register_new_node<v1::Select>(valid_cols, outputs.sdpa_value, zero_fill);
+            if (node->has_query_seqlens()) {
+                outputs.present_key = outputs.sdpa_key;
+                outputs.present_value = outputs.sdpa_value;
+            }
         }
-        outputs.sdpa_key = outputs.present_key;
-        outputs.sdpa_value = outputs.present_value;
     } else {
         auto construct_kv_cache = [&](const ov::Output<ov::Node>& past, const ov::Output<ov::Node>& current) {
             return register_new_node<v0::Concat>(ov::OutputVector{past, current}, 2);

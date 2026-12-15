@@ -628,6 +628,72 @@ TEST(GroupQueryAttentionValues, present_kv_mode_sizes_present) {
     EXPECT_TRUE(ov::is_type<op::v3::ScatterUpdate>(runtime->get_results()[1]->get_input_node_shared_ptr(0)));
 }
 
+// Static batch 1 (scalar writer): same sanitization as the batched writer, present stays unsanitized.
+TEST(GroupQueryAttentionValues, single_batch_present_growth_sanitizes_attention_inputs_only) {
+    for (const auto mode :
+         {op::internal::GroupQueryAttentionPresentKV::GROWING, op::internal::GroupQueryAttentionPresentKV::RUNTIME}) {
+        auto model = make_present_kv_model(mode);
+        decompose(model);
+        const auto is_sanitize_select = [](const std::shared_ptr<Node>& node) {
+            const auto select = as_type_ptr<op::v1::Select>(node);
+            const auto zero_const =
+                select ? as_type_ptr<op::v0::Constant>(select->get_input_node_shared_ptr(2)) : nullptr;
+            return zero_const && zero_const->get_shape().empty();
+        };
+        bool found = false;
+        for (const auto& op : model->get_ordered_ops()) {
+            found |= is_sanitize_select(op);
+        }
+        EXPECT_TRUE(found);
+        EXPECT_FALSE(is_sanitize_select(model->get_results()[1]->get_input_node_shared_ptr(0)));
+        EXPECT_FALSE(is_sanitize_select(model->get_results()[2]->get_input_node_shared_ptr(0)));
+    }
+}
+
+// NaN filler in the unused past rows must not reach attention (0 * NaN through the value product).
+TEST(GroupQueryAttentionValues, single_batch_present_growth_ignores_nan_unused_rows) {
+    constexpr float nan = std::numeric_limits<float>::quiet_NaN();
+    for (const auto mode :
+         {op::internal::GroupQueryAttentionPresentKV::GROWING, op::internal::GroupQueryAttentionPresentKV::RUNTIME}) {
+        auto model = make_present_kv_model(mode);
+        decompose(model);
+        // SDPA has no reference evaluate: check the K/V it consumes instead of its output.
+        std::shared_ptr<Node> sdpa;
+        for (const auto& op : model->get_ordered_ops()) {
+            if (ov::is_type<op::v13::ScaledDotProductAttention>(op)) {
+                sdpa = op;
+            }
+        }
+        ASSERT_NE(sdpa, nullptr);
+        model =
+            std::make_shared<Model>(OutputVector{sdpa->input_value(1), sdpa->input_value(2)}, model->get_parameters());
+
+        std::vector<float> q(1 * 4 * 2 * 8, 0.5f), kv(1 * 2 * 2 * 8, 0.25f), past(1 * 2 * 5 * 8, 0.1f);
+        for (size_t head = 0; head < 2; ++head) {
+            for (size_t row = 1; row < 5; ++row) {
+                std::fill_n(past.begin() + (head * 5 + row) * 8, 8, nan);
+            }
+        }
+        std::vector<int32_t> seqlens_k{2};
+        int32_t total = 3;
+        ov::TensorVector inputs{ov::Tensor(element::f32, Shape{1, 4, 2, 8}, q.data()),
+                                ov::Tensor(element::f32, Shape{1, 2, 2, 8}, kv.data()),
+                                ov::Tensor(element::f32, Shape{1, 2, 2, 8}, kv.data()),
+                                ov::Tensor(element::f32, Shape{1, 2, 5, 8}, past.data()),
+                                ov::Tensor(element::f32, Shape{1, 2, 5, 8}, past.data()),
+                                ov::Tensor(element::i32, Shape{1}, seqlens_k.data()),
+                                ov::Tensor(element::i32, Shape{}, &total)};
+        ov::TensorVector outputs(model->get_output_size());
+        ASSERT_TRUE(model->evaluate(outputs, inputs));
+        for (const auto& output : outputs) {
+            const auto* data = output.data<float>();
+            for (size_t i = 0; i < output.get_size(); ++i) {
+                ASSERT_TRUE(std::isfinite(data[i])) << "attention K/V must not carry NaN from unused cache rows";
+            }
+        }
+    }
+}
+
 TEST(GroupQueryAttentionValues, present_kv_padding_has_expected_values_wiring_and_metadata) {
     using op::internal::GroupQueryAttentionPresentKV;
     for (const auto mode : {GroupQueryAttentionPresentKV::GROWING, GroupQueryAttentionPresentKV::RUNTIME}) {
