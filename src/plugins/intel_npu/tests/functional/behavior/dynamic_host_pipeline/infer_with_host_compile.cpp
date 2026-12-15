@@ -392,6 +392,70 @@ TEST_P(InferWithHostCompileTests, CompileAndInferWithIncreasedSize) {
                             "CompileAndInferWithIncreasedSize_fourth");
 }
 
+// A fresh output tensor must be allocated from the shape predicted for the current (small) input, not from the
+// compiler's absolute max output shape, and a later larger input must safely grow that allocation to match.
+TEST_P(InferWithHostCompileTests, OutputAllocationUsesPredictedSizeThenGrowsForLargerInput) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED()
+    if (hasOnlyDynamicBatch(selectedModelName)) {
+        GTEST_SKIP() << "Model only has a dynamic batch dimension; batch=1 small/max input shapes are identical";
+    }
+
+    auto model = createModelByName(selectedModelName);
+    ScopedLogCapture logCapture;
+
+    core.set_property("NPU", ov::log::level(ov::log::Level::DEBUG));
+    auto setupResult = prepareRuntimeCompareContext(model);
+    if (setupResult.status == RuntimeCompareStatus::fail) {
+        FAIL() << setupResult.message;
+    }
+    if (setupResult.status == RuntimeCompareStatus::skip) {
+        GTEST_SKIP() << setupResult.message;
+    }
+    auto& ctx = setupResult.context;
+
+    const ov::Shape smallShape = makeInputShape(model, 1, false);
+    const ov::Shape maxShape = makeInputShape(model, 1, true);
+    const ov::Shape predictedOutputShape = makeOutputShape(selectedModelName, smallShape);
+    const ov::Shape maxOutputShape = makeOutputShape(selectedModelName, maxShape);
+    ASSERT_LT(ov::shape_size(predictedOutputShape), ov::shape_size(maxOutputShape))
+        << "Test requires the small input's output to be strictly smaller than the compiler's max output";
+
+    // First inference with the smallest declared input: the fresh output tensor must be allocated at the
+    // predicted (small) size, not at the compiler's absolute max.
+    ov::Tensor smallInTensor =
+        ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), smallShape, 100, 0);
+    OV_ASSERT_NO_THROW(setInputInferAndCompare(model,
+                                               ctx.reqDynamic,
+                                               ctx.reqReference,
+                                               smallInTensor,
+                                               "OutputAllocationUsesPredictedSizeForSmallInput_first"));
+
+    const std::string firstInferenceLog = logCapture.str();
+    EXPECT_NE(firstInferenceLog.find("allocate_tensor - update output descriptor with predicted shape"),
+             std::string::npos)
+        << "Expected the fresh output tensor to be allocated from the VM-predicted shape, not the compiler max "
+           "shape:\n"
+        << firstInferenceLog;
+    ASSERT_EQ(ctx.reqDynamic.get_tensor(model->output()).get_shape(), predictedOutputShape);
+
+    // A later, larger input must grow the output buffer to match, instead of being limited by the earlier
+    // (smaller) allocation.
+    logCapture.clear();
+    ov::Tensor largeInTensor =
+        ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), maxShape, 100, 50);
+    OV_ASSERT_NO_THROW(setInputInferAndCompare(model,
+                                               ctx.reqDynamic,
+                                               ctx.reqReference,
+                                               largeInTensor,
+                                               "OutputAllocationUsesPredictedSizeForSmallInput_grow"));
+
+    const std::string growInferenceLog = logCapture.str();
+    EXPECT_NE(growInferenceLog.find("prepare_outputs - reshape output tensor"), std::string::npos)
+        << "Expected the output buffer to be resized (grown) to the larger predicted shape:\n"
+        << growInferenceLog;
+    ASSERT_EQ(ctx.reqDynamic.get_tensor(model->output()).get_shape(), maxOutputShape);
+}
+
 // Exercise imported Level Zero tensors and verify output correctness and runtime state transitions for host-backed
 // input/output tensors.
 TEST_P(InferWithHostCompileTests, CompileAndInferWithZeroTensor) {
@@ -466,7 +530,7 @@ TEST_P(InferWithHostCompileTests, CompileAndInferWithZeroTensor) {
     std::memcpy(zeroOutputTensorForFifthInfer.data(),
                 hostTensorSourceForOutputForFifthInfer.data(),
                 hostTensorSourceForOutputForFifthInfer.get_byte_size());
-    OV_ASSERT_NO_THROW(reqDynamic1.set_tensor(model->output(), zeroOutputTensorForFifthInfer));
+    OV_ASSERT_NO_THROW(reqDynamic1.set_output_tensor(zeroOutputTensorForFifthInfer));
     inferAndCompare(model, reqDynamic1, reqReference1, "CompileAndInferWithZeroTensor_fifth");
 
     logCapture.clear();
@@ -486,7 +550,7 @@ TEST_P(InferWithHostCompileTests, CompileAndInferWithZeroTensor) {
     std::memcpy(zeroOutputTensorForSixthInfer.data(),
                 hostTensorSourceForOutputForSixthInfer.data(),
                 hostTensorSourceForOutputForSixthInfer.get_byte_size());
-    OV_ASSERT_NO_THROW(reqDynamic1.set_tensor(model->output(), zeroOutputTensorForSixthInfer));
+    OV_ASSERT_NO_THROW(reqDynamic1.set_output_tensor(zeroOutputTensorForSixthInfer));
     setInputInferAndCompare(model,
                             reqDynamic1,
                             reqReference1,
@@ -644,7 +708,7 @@ TEST_P(InferWithHostCompileTests, SharedCommonQueue_ZeroTensorInputOutputSet) {
 
         const auto outputShape = ctx.reqDynamic.get_tensor(model->output()).get_shape();
         auto zeroOutput = zeroContext.create_host_tensor(model->output().get_element_type(), outputShape);
-        OV_ASSERT_NO_THROW(ctx.reqDynamic.set_tensor(model->output(), zeroOutput));
+        OV_ASSERT_NO_THROW(ctx.reqDynamic.set_output_tensor(zeroOutput));
         OV_ASSERT_NO_THROW(inferAndCompare(model, ctx.reqDynamic, ctx.reqReference, tag + "_zero_output"));
 
         const ov::Shape shape2 = makeInputShape(model, 1, false);
@@ -655,7 +719,7 @@ TEST_P(InferWithHostCompileTests, SharedCommonQueue_ZeroTensorInputOutputSet) {
         std::memcpy(zeroInput2.data(), zeroInputSource2.data(), zeroInputSource2.get_byte_size());
         auto zeroOutput2 = zeroContext.create_host_tensor(model->output().get_element_type(),
                                                           makeOutputShape(selectedModelName, shape2));
-        OV_ASSERT_NO_THROW(ctx.reqDynamic.set_tensor(model->output(), zeroOutput2));
+        OV_ASSERT_NO_THROW(ctx.reqDynamic.set_output_tensor(zeroOutput2));
         OV_ASSERT_NO_THROW(setInputInferAndCompare(model,
                                                    ctx.reqDynamic,
                                                    ctx.reqReference,
@@ -960,7 +1024,7 @@ TEST_P(InferWithHostCompileTests, SetProperty_Priority_RetryAfterUndersizedOutpu
                                                 100,
                                                 0);
     OV_ASSERT_NO_THROW(ctx.reqDynamic.set_input_tensor(0, inTensor));
-    OV_ASSERT_NO_THROW(ctx.reqDynamic.set_tensor(model->output(), undersizedOutput));
+    OV_ASSERT_NO_THROW(ctx.reqDynamic.set_output_tensor(undersizedOutput));
     ASSERT_ANY_THROW(ctx.reqDynamic.infer());
 
     // Second switch HIGH->MEDIUM, then retry with a correctly sized output tensor. The retry's Execute2
@@ -970,9 +1034,79 @@ TEST_P(InferWithHostCompileTests, SetProperty_Priority_RetryAfterUndersizedOutpu
                                                                      makeOutputShape(selectedModelName, shape),
                                                                      100,
                                                                      0);
-    OV_ASSERT_NO_THROW(ctx.reqDynamic.set_tensor(model->output(), validOutput));
+    OV_ASSERT_NO_THROW(ctx.reqDynamic.set_output_tensor(validOutput));
     OV_ASSERT_NO_THROW(
         setInputInferAndCompare(model, ctx.reqDynamic, ctx.reqReference, inTensor, "RetryUndersized_retry_medium"));
+}
+
+// On a fresh infer request (no pipeline yet), an output tensor sized only for the model's smallest declared
+// output must be rejected before the pipeline is constructed, when paired with the largest declared input (whose
+// predicted output does not fit). A subsequent retry with a correctly sized output tensor must then succeed and
+// construct the pipeline for the first time.
+TEST_P(InferWithHostCompileTests, UndersizedOutputRejectedBeforePipelineCreationThenRetrySucceeds) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED()
+    if (hasOnlyDynamicBatch(selectedModelName)) {
+        GTEST_SKIP() << "Model only has a dynamic batch dimension; batch=1 small/max input shapes are identical. "
+                          "This test requires a model with at least one non-batch dimension that is dynamic.";
+    }
+    auto model = createModelByName(selectedModelName);
+    ScopedLogCapture logCapture;
+
+    core.set_property("NPU", ov::log::level(ov::log::Level::DEBUG));
+    auto setupResult = prepareRuntimeCompareContext(model);
+    if (setupResult.status == RuntimeCompareStatus::fail) {
+        FAIL() << setupResult.message;
+    }
+    if (setupResult.status == RuntimeCompareStatus::skip) {
+        GTEST_SKIP() << setupResult.message;
+    }
+    auto& ctx = setupResult.context;
+
+    // Largest declared input, paired with an output tensor sized only for the smallest declared output: the
+    // shape predicted for the large input does not fit, so inference must reject it up front.
+    const ov::Shape largeShape = makeInputShape(model, 1, true);
+    const ov::Shape smallShape = makeInputShape(model, 1, false);
+    ov::Tensor largeInTensor =
+        ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), largeShape, 100, 0);
+    ov::Tensor undersizedOutput =
+        ov::test::utils::create_and_fill_tensor(model->output().get_element_type(),
+                                                makeOutputShape(selectedModelName, smallShape),
+                                                100,
+                                                0);
+    OV_ASSERT_NO_THROW(ctx.reqDynamic.set_input_tensor(0, largeInTensor));
+    OV_ASSERT_NO_THROW(ctx.reqDynamic.set_output_tensor(undersizedOutput));
+    ASSERT_ANY_THROW(ctx.reqDynamic.infer());
+
+    const std::string rejectionLog = logCapture.str();
+    EXPECT_NE(rejectionLog.find("can not run inference"), std::string::npos)
+        << "Expected the rejection to be reported by check_tensor_and_predicted_shapes's undersized user output "
+           "tensor error, not just any debug line from that function:\n"
+        << rejectionLog;
+    EXPECT_EQ(rejectionLog.find("setup_pipeline - started"), std::string::npos)
+        << "Pipeline must not be constructed before the undersized output tensor is rejected:\n"
+        << rejectionLog;
+    EXPECT_EQ(rejectionLog.find("create_pipeline_impl - constructing pipeline"), std::string::npos)
+        << "Pipeline must not be constructed before the undersized output tensor is rejected:\n"
+        << rejectionLog;
+
+    // Retry with a correctly sized output tensor: the same large input must now infer successfully, constructing
+    // the pipeline for the first time on this retry.
+    logCapture.clear();
+    ov::Tensor validOutput = ov::test::utils::create_and_fill_tensor(model->output().get_element_type(),
+                                                                     makeOutputShape(selectedModelName, largeShape),
+                                                                     100,
+                                                                     0);
+    OV_ASSERT_NO_THROW(ctx.reqDynamic.set_output_tensor(validOutput));
+    OV_ASSERT_NO_THROW(setInputInferAndCompare(model,
+                                               ctx.reqDynamic,
+                                               ctx.reqReference,
+                                               largeInTensor,
+                                               "UndersizedOutputRejectedBeforePipelineCreationThenRetrySucceeds_retry"));
+
+    const std::string retryLog = logCapture.str();
+    EXPECT_NE(retryLog.find("create_pipeline_impl - constructing pipeline"), std::string::npos)
+        << "Expected the retry to construct the pipeline for the first time:\n"
+        << retryLog;
 }
 
 // ── V2: compiledModel.set_property(workload_type) → workload change ───────────
@@ -1406,7 +1540,7 @@ TEST_P(InferWithHostCompileTests, MemRefReuse_OutputPtrChange) {
         const auto outputShape = ctx.reqDynamic.get_tensor(model->output()).get_shape();
         auto zeroCtx = core.get_default_context(target_device);
         auto newOutputTensor = zeroCtx.create_host_tensor(model->output().get_element_type(), outputShape);
-        OV_ASSERT_NO_THROW(ctx.reqDynamic.set_tensor(model->output(), newOutputTensor));
+        OV_ASSERT_NO_THROW(ctx.reqDynamic.set_output_tensor(newOutputTensor));
         OV_ASSERT_NO_THROW(inferAndCompare(model, ctx.reqDynamic, ctx.reqReference, tag + "_v2out_output_ptr_change"));
 
         // 4th inference: same output tensor again → reuse (validates output dirty bits are cleared)
