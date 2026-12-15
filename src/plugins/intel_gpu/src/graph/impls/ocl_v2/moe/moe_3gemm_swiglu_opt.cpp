@@ -694,11 +694,26 @@ bool is_shared_mixed_supported(const RuntimeParams& params) {
     return gate_up_gs % fake_gs == 0 && config.hidden_size % gate_up_gs == 0 && down_gs % fake_gs == 0 && config.inter_size % down_gs == 0;
 }
 
+// Grid slots per token of the 8-bit shared expert in the routed experts' MOE_WIDE GEMV dispatches (MOE_SHARED_SPLIT of
+// moe_3gemm_swiglu_mlp.cl), 1 without SHARED_MIXED. Its u8 rows are twice the bytes of the u4 routed ones: gate_up, one wave of
+// work-groups, ran fastest with 4 parts and MOE_SHARED_FIRST, while down, several waves of work-groups, was fastest with one
+// part.
+size_t get_shared_split(const RuntimeParams& params, bool down) {
+    if (!has_shared_expert(params) || is_shared_compressed_as_routed(params) || !use_moe_wide(params)) {
+        return 1;
+    }
+    const size_t split = down ? 1 : 4;
+    return get_gemv_n_block(params, down, true) % split == 0 ? split : 1;
+}
+
 // SHARED_MIXED and the format of the 8-bit shared expert, for the routed experts' GEMV stage that computes it as its extra slot
 void add_shared_mixed_consts(const RuntimeParams& params, JitConstants& jit, bool down) {
     if (!has_shared_expert(params) || is_shared_compressed_as_routed(params)) {
         return;
     }
+    // The shared expert's work-groups first in dispatch order (MOE_SHARED_FIRST): its longer blocks then start first
+    jit.make("MOE_SHARED_SPLIT", get_shared_split(params, down));
+    jit.make("MOE_SHARED_FIRST", use_moe_wide(params) ? 1 : 0);
     const auto& config = params.typed_desc<moe_3gemm_fused_compressed>()->_config;
     const auto shared_params = make_shared_params(params);
     const auto& shared_config = shared_params.typed_desc<moe_3gemm_fused_compressed>()->_config;
@@ -2197,6 +2212,9 @@ public:
         event::ptr ret;
 
         size_t compute_experts = static_cast<size_t>(max_topk);
+        // grid slots per token of the two dispatches: the shared expert may take several (get_shared_split())
+        size_t gate_up_slots = compute_experts;
+        size_t down_slots = compute_experts;
         Stage* stage_gate_up = mlp_gate_up.get();
         Stage* stage_down = mlp_down.get();
 
@@ -2206,6 +2224,8 @@ public:
         // The shared expert takes one more slot per token of the routed experts' dispatches, unless it runs elsewhere
         if (_has_shared_expert && shared_in_routed_slot()) {
             compute_experts += 1;
+            gate_up_slots = static_cast<size_t>(max_topk) + get_shared_split(*instance.get_impl_params(), false);
+            down_slots = static_cast<size_t>(max_topk) + get_shared_split(*instance.get_impl_params(), true);
 
             extra_args_gate_up = {scratch.moe_fusion_wei_addr.shared_weight[0],
                                   scratch.moe_fusion_wei_addr.shared_scale[0],
@@ -2236,7 +2256,7 @@ public:
                                            *stage_gate_up,
                                            args_gate_up,
                                            {scratch.up},
-                                           {token_num * compute_experts,
+                                           {token_num * gate_up_slots,
                                             subgroup_size,
                                             static_cast<size_t>(_intermediate_size) /
                                                 get_gemv_n_block(*instance.get_impl_params(), false, compute_experts > static_cast<size_t>(max_topk))},
@@ -2256,7 +2276,7 @@ public:
                 *stage_down,
                 args_down,
                 {scratch.y},
-                {token_num * compute_experts,
+                {token_num * down_slots,
                  subgroup_size,
                  static_cast<size_t>(_hidden_size) / get_gemv_n_block(*instance.get_impl_params(), true, compute_experts > static_cast<size_t>(max_topk))},
                 {1, subgroup_size, SUBGROUP_NUM});

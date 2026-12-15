@@ -30,6 +30,51 @@
 #else
 #define EXPERTS_PER_TOKEN MAX_TOPK
 #endif
+// MOE_SHARED_SPLIT (MOE_WIDE + SHARED_MIXED): grid slots of the 8-bit shared expert per token. Part p of the shared expert
+// computes rows [p, p + 1) * N / MOE_SHARED_SPLIT with N_BLOCK / MOE_SHARED_SPLIT rows per subgroup: its rows are twice as
+// long in bytes as the 4-bit routed ones, so with one part its subgroups would be the slowest of the dispatch. The buffers
+// keep EXPERTS_PER_TOKEN slots per token: the parts write disjoint rows of the one shared slot.
+#ifndef MOE_SHARED_SPLIT
+#    define MOE_SHARED_SPLIT 1
+#endif
+#if SHARED_EXPERT_ENABLE && SHARED_MIXED && MOE_WIDE
+#    define MOE_GRID_SLOTS (MAX_TOPK + MOE_SHARED_SPLIT)
+#    define MOE_SHARED_ROWS (N_BLOCK / MOE_SHARED_SPLIT)
+#    if N_BLOCK % MOE_SHARED_SPLIT != 0
+#        error "MOE_SHARED_SPLIT must divide N_BLOCK"
+#    endif
+#else
+#    define MOE_GRID_SLOTS EXPERTS_PER_TOKEN
+#    define MOE_SHARED_ROWS N_BLOCK
+#endif
+// MOE_SHARED_FIRST (MOE_WIDE + SHARED_MIXED): a token's work-groups are assigned in dispatch order (group id 0 fastest) to
+// the shared expert's blocks first, then to the routed ones. The GPU starts the groups in order, so the longest blocks (u8
+// rows) now start first instead of last; this shortens the dispatch even when all its groups fit in one wave.
+#ifndef MOE_SHARED_FIRST
+#    define MOE_SHARED_FIRST 0
+#endif
+// (token, grid slot, block) of the work-group: block = the group id of dim 2 of the unmapped grid
+inline void FUNC(moe_grid_map)(int* token, int* slot, int* block) {
+    const int g0 = get_group_id(0);
+    const int g2 = get_group_id(2);
+#if MOE_SHARED_FIRST && MOE_WIDE && MOE_GRID_SLOTS > MAX_TOPK
+    const int parts = MOE_GRID_SLOTS - MAX_TOPK;
+    const int l = g0 % MOE_GRID_SLOTS + MOE_GRID_SLOTS * g2;  // the group's position among its token's groups
+    const int sh = parts * (int)get_num_groups(2);           // the shared expert's groups
+    *token = g0 / MOE_GRID_SLOTS;
+    if (l < sh) {
+        *slot = MAX_TOPK + l % parts;
+        *block = l / parts;
+    } else {
+        *slot = (l - sh) % MAX_TOPK;
+        *block = (l - sh) / MAX_TOPK;
+    }
+#else
+    *token = g0 / MOE_GRID_SLOTS;
+    *slot = g0 % MOE_GRID_SLOTS;
+    *block = g2;
+#endif
+}
 
 #include "moe_gate_activation.cl"
 
@@ -230,7 +275,7 @@ inline float FUNC(moe_w_term4)(uint w, half8 a, float xs, float s, float z) {
 #        else
 #            define MOE_W_Q8(b) convert_float4(b)
 #        endif
-// Rows n .. n + N_BLOCK - 1 of an 8-bit [N, K] weight with gs-wide groups (u8 zero points if SHARED_HAS_ZP), partial per lane
+// Rows n .. n + MOE_SHARED_ROWS - 1 of an 8-bit [N, K] weight with gs-wide groups (u8 zero points if SHARED_HAS_ZP), partial per lane
 inline void FUNC(moe_w_rows8)(const __global uchar* w, const __global half* s, const __global uchar* z, int n0, int N, int K, int gs,
                               const __global half* xv, float* acc) {
     const int lane = get_sub_group_local_id();
@@ -238,7 +283,7 @@ inline void FUNC(moe_w_rows8)(const __global uchar* w, const __global half* s, c
         const float4 a = convert_float4(vload4(0, xv + k0 + 4 * lane));
         const float xs = a.s0 + a.s1 + a.s2 + a.s3;
         const int g = (k0 + 4 * lane) / gs;
-        unroll_for(int r = 0; r < N_BLOCK; r++) {
+        unroll_for(int r = 0; r < MOE_SHARED_ROWS; r++) {
             const int n = n0 + r;
             const uint wv = intel_sub_group_block_read((const __global uint*)(w + n * K + k0));
             const float4 q = MOE_W_Q8(as_uchar4(wv));
@@ -683,9 +728,11 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_gate_up)(
     // global: [token_num*EXPERTS_PER_TOKEN, SUBGROUP_SIZE, N//N_BLOCK],[1, SUBGROUP_SIZE, SUBGROUP_NUM]
     // Batched GEMV: each workgroup handles one (token, expert) pair.
     // For single token (token_num=1), flat_id == expert_slot and token_idx == 0.
-    int flat_id = get_global_id(0);
-    int token_idx = flat_id / EXPERTS_PER_TOKEN;
-    int expert_slot = flat_id % EXPERTS_PER_TOKEN;
+    int token_idx, grid_slot, wg_block;
+    FUNC_CALL(moe_grid_map)(&token_idx, &grid_slot, &wg_block);
+    const int sub_id = wg_block * (int)get_local_size(2) + (int)get_local_id(2);  // get_global_id(2) of the unmapped grid
+    int expert_slot = min(grid_slot, EXPERTS_PER_TOKEN - 1);
+    int flat_id = token_idx * EXPERTS_PER_TOKEN + expert_slot;
     y += flat_id * INTERMEDIATE_SIZE;
 
     // Check if we are processing the Shared Expert
@@ -694,6 +741,7 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_gate_up)(
 #    else
     bool is_shared = false;
 #    endif
+    const int shared_part = grid_slot - expert_slot;  // 0 .. MOE_SHARED_SPLIT - 1 of the shared expert, else 0
 
     const int gate_expert_wei_size = MOE_EXPERT_WEI_BYTES(GATE_WEIGHT_DT);
     const int up_expert_wei_size = MOE_EXPERT_WEI_BYTES(UP_WEIGHT_DT);
@@ -817,7 +865,7 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_gate_up)(
     // Compute scalar gate for shared expert using all threads in the workgroup.
     // Only the N-block-0 workgroup writes shared_gate_out[token_idx]; other N-block workgroups
     // skip this entirely to avoid redundant work and races.
-    if (is_shared && get_group_id(2) == 0) {
+    if (is_shared && shared_part == 0 && wg_block == 0) {
         // Step 1: every thread accumulates a partial dot product over its slice of HIDDEN_SIZE.
         // With num_sg subgroups * SUBGROUP_SIZE threads, each thread handles ~14 elements
         // (HIDDEN_SIZE=3584 / 256 threads) instead of one thread doing all 3584.
@@ -851,7 +899,7 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_gate_up)(
 
 #    if MOE_WIDE
     {
-        const int n0 = get_global_id(2) * N_BLOCK;
+        const int n0 = sub_id * N_BLOCK;
         float au[N_BLOCK];
         float ag[N_BLOCK];
         unroll_for(int r = 0; r < N_BLOCK; r++) {
@@ -860,8 +908,17 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_gate_up)(
         }
 #        if SHARED_EXPERT_ENABLE && SHARED_MIXED
         if (is_shared) {
-            FUNC_CALL(moe_w_rows8)(up_weight, up_scale, up_zp, n0, INTERMEDIATE_SIZE, HIDDEN_SIZE, SHARED_GATE_UP_GROUP_SIZE, x + token_idx * HIDDEN_SIZE, au);
-            FUNC_CALL(moe_w_rows8)(gate_weight, gate_scale, gate_zp, n0, INTERMEDIATE_SIZE, HIDDEN_SIZE, SHARED_GATE_UP_GROUP_SIZE, x + token_idx * HIDDEN_SIZE, ag);
+            const int ns = shared_part * (INTERMEDIATE_SIZE / MOE_SHARED_SPLIT) + sub_id * MOE_SHARED_ROWS;
+            FUNC_CALL(moe_w_rows8)(up_weight, up_scale, up_zp, ns, INTERMEDIATE_SIZE, HIDDEN_SIZE, SHARED_GATE_UP_GROUP_SIZE, x + token_idx * HIDDEN_SIZE, au);
+            FUNC_CALL(moe_w_rows8)(gate_weight, gate_scale, gate_zp, ns, INTERMEDIATE_SIZE, HIDDEN_SIZE, SHARED_GATE_UP_GROUP_SIZE, x + token_idx * HIDDEN_SIZE, ag);
+            unroll_for(int r = 0; r < MOE_SHARED_ROWS; r++) {
+                const float u = sub_group_reduce_add(au[r]);
+                const float g = sub_group_reduce_add(ag[r]);
+                if (id_local == 0) {
+                    y[ns + r] = (half)((float)(half)u * MOE_GATE_ACT(g));
+                }
+            }
+            return;
         } else
 #        endif
         {
@@ -1299,9 +1356,11 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_down)(const
 #    endif
                                                                            __global MOE_DTYPE* y) {              // [token_num * EXPERTS_PER_TOKEN, HIDDEN_SIZE]
     // global: [token_num*EXPERTS_PER_TOKEN, SUBGROUP_SIZE, N//N_BLOCK],[1, SUBGROUP_SIZE, SUBGROUP_NUM]
-    int flat_id = get_global_id(0);
-    int token_idx = flat_id / EXPERTS_PER_TOKEN;
-    int expert_slot = flat_id % EXPERTS_PER_TOKEN;
+    int token_idx, grid_slot, wg_block;
+    FUNC_CALL(moe_grid_map)(&token_idx, &grid_slot, &wg_block);
+    const int sub_id = wg_block * (int)get_local_size(2) + (int)get_local_id(2);  // get_global_id(2) of the unmapped grid
+    int expert_slot = min(grid_slot, EXPERTS_PER_TOKEN - 1);
+    int flat_id = token_idx * EXPERTS_PER_TOKEN + expert_slot;
     x += flat_id * INTERMEDIATE_SIZE;
     y += flat_id * HIDDEN_SIZE;
 
@@ -1310,6 +1369,7 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_down)(const
 #    else
     bool is_shared = false;
 #    endif
+    const int shared_part = grid_slot - expert_slot;  // 0 .. MOE_SHARED_SPLIT - 1 of the shared expert, else 0
 
     const int expert_wei_size = MOE_EXPERT_WEI_BYTES(DOWN_WEIGHT_DT);
     const int expert_scale_size = INTERMEDIATE_SIZE * HIDDEN_SIZE / DOWN_GROUP_SIZE;  // f16 scale, dtype-independent
@@ -1423,14 +1483,22 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_down)(const
 
 #    if MOE_WIDE
     {
-        const int n0 = get_global_id(2) * N_BLOCK;
+        const int n0 = sub_id * N_BLOCK;
         float acc[N_BLOCK];
         unroll_for(int r = 0; r < N_BLOCK; r++) {
             acc[r] = 0.0f;
         }
 #        if SHARED_EXPERT_ENABLE && SHARED_MIXED
         if (is_shared) {
-            FUNC_CALL(moe_w_rows8)(weight, scales, zps, n0, HIDDEN_SIZE, INTERMEDIATE_SIZE, SHARED_DOWN_GROUP_SIZE, x, acc);
+            const int ns = shared_part * (HIDDEN_SIZE / MOE_SHARED_SPLIT) + sub_id * MOE_SHARED_ROWS;
+            FUNC_CALL(moe_w_rows8)(weight, scales, zps, ns, HIDDEN_SIZE, INTERMEDIATE_SIZE, SHARED_DOWN_GROUP_SIZE, x, acc);
+            unroll_for(int r = 0; r < MOE_SHARED_ROWS; r++) {
+                const float v = sub_group_reduce_add(acc[r]);
+                if (id_local == 0) {
+                    y[ns + r] = v * routing_weight_val;
+                }
+            }
+            return;
         } else
 #        endif
         {
