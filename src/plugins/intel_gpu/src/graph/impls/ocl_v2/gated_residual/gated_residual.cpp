@@ -467,7 +467,9 @@ bool gr_fused_rbar(const RuntimeParams& params, const ReadPlan& p) {
     return kpt <= 256 && desc->hidden_size % kpt == 0;
 }
 
-constexpr size_t gr_g1_seg = 512;  // K per subgroup of the one-token DOWN_PROJ (one 512 B block read per row)
+// K per subgroup of the one-token DOWN_PROJ (one 256 B block read per row): twice the subgroups of 512 B segments, each loading half
+// the activations next to its weights, which ran faster
+constexpr size_t gr_g1_seg = 256;
 constexpr size_t gr_g1_rpw = 4;    // its rows per work-group
 constexpr size_t gr_u1_dps = 2;    // channels per subgroup of the one-token UP_PROJ
 

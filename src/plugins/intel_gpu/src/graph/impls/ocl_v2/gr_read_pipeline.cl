@@ -146,9 +146,11 @@ KERNEL(gr_rbar)(const __global ushort* residual, const __global ushort* norm_wei
 #if GR_DOWN_GEMV1
 // ---------------------------------------------------------------------------------------------------------------
 // DOWN_PROJ of one token with 8-bit per-channel weights and RBAR (and the WRITE) folded in, as a plain GEMV: a work-group of
-// GR_G1_KS subgroups owns GR_G1_RPW rows of [W_down; W_inject], each subgroup one K segment of them read as contiguous 512 B
-// blocks (lane l holds k = 64 i + 4 l .. 64 i + 4 l + 3). All the rows are in flight while the segment of A = R * gain is built
-// in registers; the branch norms scale the row sums at the end. Work-group 0 stores R' (GR_FUSED_WRITE) and the inverse norms
+// GR_G1_KS subgroups owns GR_G1_RPW rows of [W_down; W_inject], each subgroup one K segment of them read as contiguous 128 / 256 /
+// 512 B blocks (lane l holds k = 64 i + 4 l .. 64 i + 4 l + 3). A subgroup first issues its loads of R, Y and the norm gain
+// (L2-resident), then the weight rows, and builds the segment of A = R * gain while the weights are in flight: a thread's loads
+// return in order, so behind the DRAM weight reads the activations would arrive last. The branch norms scale the row sums at the
+// end. Work-group 0 stores R' (GR_FUSED_WRITE) and the inverse norms
 // f32 [C] for UP_PROJ, which normalizes R itself. JIT: GR_LOWRANK, GR_G1_KS, GR_G1_RPW, GR_PRODUCE_WRITE_GATE, GR_FUSED_WRITE.
 // gws = [ceil((L + write-gate rows) / RPW) * KS * 16, 1, 1], lws = [KS * 16, 1, 1]
 // ---------------------------------------------------------------------------------------------------------------
@@ -157,8 +159,8 @@ KERNEL(gr_rbar)(const __global ushort* residual, const __global ushort* norm_wei
 #define G1_ROWS (GR_LOWRANK + (GR_PRODUCE_WRITE_GATE ? GR_BRANCHES : 0))
 #define G1_SPB (GR_HIDDEN / G1_SEG)  // subgroups per branch
 
-#if GR_W_TYPE != GR_WT_U8 || !GR_WQ_FOLD || GR_HIDDEN % G1_SEG != 0 || G1_NI % 8 != 0 || GR_G1_RPW > 16
-    #error "gr_read_pipeline.cl: the one-token DOWN_PROJ needs 8-bit per-channel weights and branch-aligned K segments of 512 B blocks"
+#if GR_W_TYPE != GR_WT_U8 || !GR_WQ_FOLD || GR_HIDDEN % G1_SEG != 0 || (G1_NI % 8 != 0 && G1_NI != 4 && G1_NI != 2) || GR_G1_RPW > 16
+    #error "gr_read_pipeline.cl: the one-token DOWN_PROJ needs 8-bit per-channel weights and branch-aligned K segments of 128, 256 or n * 512 B"
 #endif
 
 #if GR_W_SIGNED
@@ -196,6 +198,21 @@ KERNEL(gr_down_proj_gemv1)(const __global ushort* residual,
     const uint n0 = get_group_id(0) * GR_G1_RPW;
     const uint k0 = kid * G1_SEG;
 
+    // the activations first (see above); residual_out may alias them, so its stores follow all the loads
+    ushort4 ru[G1_NI];
+    ushort4 gu[G1_NI];
+#if GR_FUSED_WRITE
+    ushort4 yu[G1_NI];
+    const float wg = convert_float(as_half(write_gate_in[k0 / GR_HIDDEN]));
+#endif
+    unroll_for (uint i = 0; i < G1_NI; i++) {
+        ru[i] = vload4(16 * i + lane, residual + k0);
+#if GR_FUSED_WRITE
+        yu[i] = vload4(16 * i + lane, sublayer_y + k0 % GR_HIDDEN);
+#endif
+        gu[i] = vload4(16 * i + lane, norm_weight + k0);
+    }
+
     uint wv[GR_G1_RPW][G1_NI];
     unroll_for (uint r = 0; r < GR_G1_RPW; r++) {
         const uint n = min(n0 + r, (uint)(G1_ROWS - 1));
@@ -204,31 +221,38 @@ KERNEL(gr_down_proj_gemv1)(const __global ushort* residual,
 #else
         const __global uchar* p = w_down + (size_t)n * GR_CD + k0;
 #endif
+#if G1_NI >= 8
         unroll_for (uint v = 0; v < G1_NI / 8; v++) {
             vstore8(intel_sub_group_block_read8((const __global uint*)(p + 512 * v)), v, wv[r]);
         }
+#elif G1_NI == 4
+        vstore4(intel_sub_group_block_read4((const __global uint*)p), 0, wv[r]);
+#else
+        vstore2(intel_sub_group_block_read2((const __global uint*)p), 0, wv[r]);
+#endif
     }
 
     float4 a[G1_NI];
     float asum = 0.0f;
     float sq = 0.0f;
-#if GR_FUSED_WRITE
-    const float wg = convert_float(as_half(write_gate_in[k0 / GR_HIDDEN]));
-#endif
     unroll_for (uint i = 0; i < G1_NI; i++) {
-        float4 r4 = convert_float4(as_half4(vload4(16 * i + lane, residual + k0)));
+        float4 r4 = convert_float4(as_half4(ru[i]));
 #if GR_FUSED_WRITE
         // R' = R + S * Y as the WRITE stores it
-        const ushort4 ru = as_ushort4(convert_half4_rte(r4 + wg * convert_float4(as_half4(vload4(16 * i + lane, sublayer_y + k0 % GR_HIDDEN)))));
-        if (n0 == 0) {
-            vstore4(ru, 16 * i + lane, residual_out + k0);
-        }
-        r4 = convert_float4(as_half4(ru));
+        ru[i] = as_ushort4(convert_half4_rte(r4 + wg * convert_float4(as_half4(yu[i]))));
+        r4 = convert_float4(as_half4(ru[i]));
 #endif
         sq += dot(r4, r4);
-        a[i] = r4 * convert_float4(as_half4(vload4(16 * i + lane, norm_weight + k0)));
+        a[i] = r4 * convert_float4(as_half4(gu[i]));
         asum += a[i].s0 + a[i].s1 + a[i].s2 + a[i].s3;
     }
+#if GR_FUSED_WRITE
+    if (n0 == 0) {
+        unroll_for (uint i = 0; i < G1_NI; i++) {
+            vstore4(ru[i], 16 * i + lane, residual_out + k0);
+        }
+    }
+#endif
 
     unroll_for (uint r = 0; r < GR_G1_RPW; r++) {
         float x = 0.0f;

@@ -240,7 +240,7 @@ std::vector<std::string> pipeline_stages() {
 
 /// One token of 8-bit per-channel weights runs the plain GEMV pair, whose DOWN_PROJ applies RBAR (and a fused WRITE) itself.
 bool runs_gemv_pair(size_t rows, size_t D, size_t L, bool u8_per_channel) {
-    return rows == 1 && u8_per_channel && D % 512 == 0 && (L == 128 || L == 256 || L == 512);
+    return rows == 1 && u8_per_channel && D % 256 == 0 && (L == 128 || L == 256 || L == 512);
 }
 
 std::vector<std::string> expected_read_stages(size_t rows, size_t D, size_t L) {
@@ -756,6 +756,7 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                              gr_quant_case{1, 2048, 256, false, true},
                              gr_quant_case{1, 2048, 128, false, false, true, false},
                              gr_quant_case{1, 1024, 512, false, true, true},
+                             gr_quant_case{1, 768, 256, false, true},  // 256-element K segments: 3 subgroups per branch
                              gr_quant_case{8, 2560, 320, false},
                              gr_quant_case{17, 2560, 320, true, true},
                              gr_quant_case{17, 2560, 320, false},
