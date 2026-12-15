@@ -291,7 +291,8 @@ To tune a new arch:
 3. Write `solve_<arch>_tiling()` / `<arch>_decode_tuning()` with only the settings it changes.
 
 `SdpaOclTiling.Xe3pTakesXe3TilingsExceptPaPrefillAndMixed`, `Xe3FallsBackToXe2Tilings` and `DecodeTuningByArch` pin the
-rule. They are host-only tests in `sdpa_ocl_tiling_test.cpp`.
+rule. They are host-only tests in `sdpa_ocl_tiling_test.cpp`. On Xe3p hardware, the 64-head cases at the end of
+`smoke_paged_attention_mixed_tm` run the wide MIXED workgroups against the CPU reference; PR CI has no Xe3p runner.
 
 ### Stage tilings
 
