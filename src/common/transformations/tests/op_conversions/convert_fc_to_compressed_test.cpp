@@ -271,3 +271,22 @@ TEST_F(TransformationTestsF, ConvertFCToCompressedRank0ScaleZpWithTranspose) {
         model_ref = std::make_shared<ov::Model>(ov::OutputVector{fc_compressed}, ov::ParameterVector{input});
     }
 }
+
+// FullyConnectedCompressed requires real scales. The weights block also matches an integral scale behind a
+// Convert, which the pass would forward unconverted, so that subgraph must be left alone.
+TEST_F(TransformationTestsF, ConvertFCToCompressedIntegralScalesNotConverted) {
+    const auto compressed_type = ov::element::u8;
+    manager.register_pass<ov::pass::ConvertFullyConnectedToFullyConnectedCompressed>(
+        std::vector<ov::element::Type>{ov::element::f32},
+        std::vector<ov::element::Type>{compressed_type});
+
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{10, 32});
+    auto weights_const = ov::op::v0::Constant::create(compressed_type, ov::Shape{64, 32}, {1});
+    auto wei_convert = std::make_shared<ov::op::v0::Convert>(weights_const, ov::element::f32);
+    auto scale_const = ov::op::v0::Constant::create(ov::element::u8, ov::Shape{64, 1}, {2});
+    auto scale_convert = std::make_shared<ov::op::v0::Convert>(scale_const, ov::element::f32);
+    auto wei_scale = std::make_shared<ov::op::v1::Multiply>(wei_convert, scale_convert);
+    auto bias = std::make_shared<ov::op::v0::Constant>(ov::element::f32, ov::Shape{0});
+    auto fc = std::make_shared<ov::op::internal::FullyConnected>(input, wei_scale, bias);
+    model = std::make_shared<ov::Model>(ov::OutputVector{fc}, ov::ParameterVector{input});
+}
