@@ -111,7 +111,8 @@ inline void FUNC(get_cubic_coeff)(float* cubic_coef, float coord, float coef)
 
 #define TRIANGLE_COEFF(x) (ACCUMULATOR_MAX_FUNC(ACCUMULATOR_VAL_ZERO, ACCUMULATOR_VAL_ONE - ACCUMULATOR_ABS_FUNC(x)))
 
-KERNEL (resample_gpu_ref)(__global INPUT0_TYPE* input,
+KERNEL (resample_gpu_ref)(OPTIONAL_SHAPE_INFO_ARG
+                          __global INPUT0_TYPE* input,
                           __global OUTPUT_TYPE* output
 #if HAS_FUSED_OPS_DECLS
                           , FUSED_OPS_DECLS
@@ -157,8 +158,8 @@ KERNEL (resample_gpu_ref)(__global INPUT0_TYPE* input,
     }
 #endif
 
-    uint input_idx = FUNC_CALL(get_input_index)(safe_in_coords[0], safe_in_coords[1], 0, safe_in_coords[2], safe_in_coords[3], safe_in_coords[4]);
-    uint output_idx = FUNC_CALL(get_output_index)(out_coords[0], out_coords[1], 0, out_coords[2], out_coords[3], out_coords[4]);
+    uint input_idx = FUNC_CALL(get_input_index)(OPTIONAL_SHAPE_INFO_TENSOR safe_in_coords[0], safe_in_coords[1], 0, safe_in_coords[2], safe_in_coords[3], safe_in_coords[4]);
+    uint output_idx = FUNC_CALL(get_output_index)(OPTIONAL_SHAPE_INFO_TENSOR out_coords[0], out_coords[1], 0, out_coords[2], out_coords[3], out_coords[4]);
 
     in_pack_t interp_val_pack = ((const __global in_pack_t*)(input + input_idx))[0];
     out_pack_t res;
@@ -220,7 +221,7 @@ KERNEL (resample_gpu_ref)(__global INPUT0_TYPE* input,
 #endif
     }
 #endif
-    INPUT0_TYPE interp_val = input[FUNC_CALL(get_input_index)(safe_in_coords[0], safe_in_coords[1], 0, safe_in_coords[2], safe_in_coords[3], safe_in_coords[4])];
+    INPUT0_TYPE interp_val = input[FUNC_CALL(get_input_index)(OPTIONAL_SHAPE_INFO_TENSOR safe_in_coords[0], safe_in_coords[1], 0, safe_in_coords[2], safe_in_coords[3], safe_in_coords[4])];
 #if PADDING_USED == 1
     if (isOutOfBounds)
         interp_val = TO_INPUT0_TYPE(INPUT0_VAL_ZERO);
@@ -241,7 +242,7 @@ KERNEL (resample_gpu_ref)(__global INPUT0_TYPE* input,
 #else // HAS_FUSED_OPS
     OUTPUT_TYPE res = TO_OUTPUT_TYPE(ACTIVATION(TO_OUTPUT_COMPUTE_TYPE(DECODE_INPUT0_COMPUTE_TYPE(interp_val)), ACTIVATION_PARAMS));
 #endif // HAS_FUSED_OPS
-    output[FUNC_CALL(get_output_index)(out_coords[0], out_coords[1], 0, out_coords[2], out_coords[3], out_coords[4])] = res;
+    output[FUNC_CALL(get_output_index)(OPTIONAL_SHAPE_INFO_TENSOR out_coords[0], out_coords[1], 0, out_coords[2], out_coords[3], out_coords[4])] = res;
 #elif defined(SAMPLE_TYPE_CUBIC) // defined(SAMPLE_TYPE_NEAREST) && FEATURE_PACKED_MODE
     int out_coords[5];
     out_coords[4] = get_global_id(0);
@@ -285,17 +286,31 @@ KERNEL (resample_gpu_ref)(__global INPUT0_TYPE* input,
         }
     #endif
         in_coords[i] = floor(orig_coord);
-        orig_coord = (orig_coord - in_coords[i]) * AXES_USED[i];
-        FUNC_CALL(get_cubic_coeff)(cubic_coeff[i], orig_coord, CUBE_COEFF);
+        if (AXES_USED[i]) {
+            FUNC_CALL(get_cubic_coeff)(cubic_coeff[i], orig_coord - in_coords[i], CUBE_COEFF);
+        } else {
+            // The cubic weights {0, 1, 0, 0} of the fractional coordinate 0. Only tap 1 of an axis that is not
+            // interpolated is read below, but all four are set so that no tap can read an uninitialized weight
+            cubic_coeff[i][0] = 0.0f;
+            cubic_coeff[i][1] = 1.0f;
+            cubic_coeff[i][2] = 0.0f;
+            cubic_coeff[i][3] = 0.0f;
+        }
     }
 
+    // Like the reference, an axis that is not interpolated keeps its coordinate (tap 1) instead of reading 4 taps, so
+    // e.g. a 2D resize reads 4 x 4 instead of 4^5 inputs per output. The loop bounds come from the AXES_USED_<axis>
+    // flags, which unlike AXES_USED[] are compile-time constants: with constant trip counts the loops are unrolled,
+    // otherwise their code (and speed) depends on the other kernels compiled in the same program.
+    #define CUBIC_FIRST_TAP(axis_used) (1 - (axis_used))
+    #define CUBIC_LAST_TAP(axis_used) (1 + 2 * (axis_used))
     ACCUMULATOR_TYPE interp_val = ACCUMULATOR_VAL_ZERO;
     int index[5];
-    unroll_for (index[0] = 0; index[0] <= 3; ++index[0]) {
-        unroll_for (index[1] = 0; index[1] <= 3; ++index[1]) {
-            unroll_for (index[2] = 0; index[2] <= 3; ++index[2]) {
-                unroll_for (index[3] = 0; index[3] <= 3; ++index[3]) {
-                    unroll_for (index[4] = 0; index[4] <= 3; ++index[4]) {
+    unroll_for (index[0] = CUBIC_FIRST_TAP(AXES_USED_B); index[0] <= CUBIC_LAST_TAP(AXES_USED_B); ++index[0]) {
+        unroll_for (index[1] = CUBIC_FIRST_TAP(AXES_USED_F); index[1] <= CUBIC_LAST_TAP(AXES_USED_F); ++index[1]) {
+            unroll_for (index[2] = CUBIC_FIRST_TAP(AXES_USED_Z); index[2] <= CUBIC_LAST_TAP(AXES_USED_Z); ++index[2]) {
+                unroll_for (index[3] = CUBIC_FIRST_TAP(AXES_USED_Y); index[3] <= CUBIC_LAST_TAP(AXES_USED_Y); ++index[3]) {
+                    unroll_for (index[4] = CUBIC_FIRST_TAP(AXES_USED_X); index[4] <= CUBIC_LAST_TAP(AXES_USED_X); ++index[4]) {
                         int coords_sum[5] = { in_coords[0], in_coords[1], in_coords[2], in_coords[3], in_coords[4] };
                         float coeff_prod = 1.0f;
                         bool isOutOfBounds = false;
@@ -312,7 +327,7 @@ KERNEL (resample_gpu_ref)(__global INPUT0_TYPE* input,
 #endif
                         {
                             interp_val = fma((ACCUMULATOR_TYPE)coeff_prod,
-                                             (ACCUMULATOR_TYPE)DECODE_INPUT0_COMPUTE_TYPE(input[FUNC_CALL(get_input_index)(coords_sum[0], coords_sum[1], 0, coords_sum[2], coords_sum[3], coords_sum[4])]),
+                                             (ACCUMULATOR_TYPE)DECODE_INPUT0_COMPUTE_TYPE(input[FUNC_CALL(get_input_index)(OPTIONAL_SHAPE_INFO_TENSOR coords_sum[0], coords_sum[1], 0, coords_sum[2], coords_sum[3], coords_sum[4])]),
                                              interp_val);
                         }
                     }
@@ -320,6 +335,8 @@ KERNEL (resample_gpu_ref)(__global INPUT0_TYPE* input,
             }
         }
     }
+    #undef CUBIC_FIRST_TAP
+    #undef CUBIC_LAST_TAP
 
 #if HAS_FUSED_OPS
     #define batch (out_coords[0])
@@ -337,7 +354,7 @@ KERNEL (resample_gpu_ref)(__global INPUT0_TYPE* input,
 #else // HAS_FUSED_OPS
     OUTPUT_TYPE res = TO_OUTPUT_TYPE(ACTIVATION(TO_OUTPUT_COMPUTE_TYPE(interp_val), ACTIVATION_PARAMS));
 #endif // HAS_FUSED_OPS
-    output[FUNC_CALL(get_output_index)(out_coords[0], out_coords[1], 0, out_coords[2], out_coords[3], out_coords[4])] = res;
+    output[FUNC_CALL(get_output_index)(OPTIONAL_SHAPE_INFO_TENSOR out_coords[0], out_coords[1], 0, out_coords[2], out_coords[3], out_coords[4])] = res;
 #elif defined(SAMPLE_TYPE_LINEAR_ONNX) // defined(SAMPLE_TYPE_NEAREST) && FEATURE_PACKED_MODE
 
 #if OUTPUT_DIMS <= 4
@@ -600,10 +617,11 @@ KERNEL (resample_gpu_ref)(__global INPUT0_TYPE* input,
 #ifndef LEFTOVERS
     const int fp_max = FEATURE_BLOCK_SIZE;
 #else
-    const int fp_max = min(FEATURE_BLOCK_SIZE, FEATURE_LEFTOVER);
+    // Only the last feature block is partial.
+    const int fp_max = min(FEATURE_BLOCK_SIZE, OUTPUT_FEATURE_NUM - feature);
 #endif
-    ACCUMULATOR_TYPE sum[fp_max] = {0};
-    ACCUMULATOR_TYPE wsum[fp_max] = {0};
+    ACCUMULATOR_TYPE sum[FEATURE_BLOCK_SIZE] = {0};
+    ACCUMULATOR_TYPE wsum[FEATURE_BLOCK_SIZE] = {0};
 
     for (int b = b_init; b < b_max; b++) {
         for (int f = f_init; f < f_max; f++) {
@@ -640,7 +658,7 @@ KERNEL (resample_gpu_ref)(__global INPUT0_TYPE* input,
 #if PADDING_USED == 1
                                 if (!isOutOfBounds)
 #endif
-                                    sum[fp] += w * TO_ACCUMULATOR_TYPE(DECODE_INPUT0_COMPUTE_TYPE(input[FUNC_CALL(get_input_index)(b, f + fp, 0, z, y, x)]));
+                                    sum[fp] += w * TO_ACCUMULATOR_TYPE(DECODE_INPUT0_COMPUTE_TYPE(input[FUNC_CALL(get_input_index)(OPTIONAL_SHAPE_INFO_TENSOR b, f + fp, 0, z, y, x)]));
                             }
                         }
                     }
@@ -658,7 +676,7 @@ KERNEL (resample_gpu_ref)(__global INPUT0_TYPE* input,
 #else
         OUTPUT_TYPE res = TO_OUTPUT_TYPE(ACTIVATION(TO_OUTPUT_COMPUTE_TYPE(interp_val), ACTIVATION_PARAMS));
 #endif
-        output[FUNC_CALL(get_output_index)(batch, feature + f, 0, oz, oy, ox)] = res;
+        output[FUNC_CALL(get_output_index)(OPTIONAL_SHAPE_INFO_TENSOR batch, feature + f, 0, oz, oy, ox)] = res;
     }
 #endif // defined(SAMPLE_TYPE_NEAREST) && FEATURE_PACKED_MODE
 }

@@ -8,8 +8,11 @@
 #include "intel_gpu/runtime/utils.hpp"
 #include "registry/implementation_manager.hpp"
 #include "intel_gpu/runtime/debug_configuration.hpp"
+#include "intel_gpu/runtime/device.hpp"
+#include <algorithm>
 #include <memory>
 #include <cmath>
+#include <numeric>
 
 #define LOG_AND_RETURN_FALSE(node) do {                                         \
     GPU_DEBUG_TRACE << (node).id() << " :  Do not select onednn" << std::endl;  \
@@ -21,8 +24,61 @@ namespace onednn {
 
 struct FullyConnectedImplementationManager : public ImplementationManager {
     OV_GPU_PRIMITIVE_IMPL("onednn::fc")
-    FullyConnectedImplementationManager(shape_types shape_type) : ImplementationManager(impl_types::onednn, shape_type) {}
+    FullyConnectedImplementationManager(shape_types shape_type, ValidateFunc vf = nullptr) : ImplementationManager(impl_types::onednn, shape_type, vf) {}
     std::unique_ptr<primitive_impl> create_impl(const program_node& node, const kernel_impl_params& params) const override;
+
+    // On Intel GPUs oneDNN runs f32 activations with 8-bit integer weights through its f32 gemm kernel, which takes about the
+    // same time for any small M and is several times slower than OCL bf_tiled for GEMV-like shapes. bf_tiled time grows with
+    // M, so oneDNN wins from about 24 rows (4096x4096 FC on Xe3, per call: 0.97 vs 0.19 ms at M=1, 1.02 vs 0.72 ms at M=16,
+    // 1.02 vs 1.35 ms at M=32). Rows up to this count go to OCL.
+    static constexpr size_t max_ocl_rows_f32_int8 = 16;
+
+    // Whether an FC with f32 activations and compressed weights should run on OCL instead of oneDNN on Intel GPUs: for up to
+    // max_ocl_rows_f32_int8 rows with 8-bit weights, and only if OCL computes it the way oneDNN does
+    // (fc_f32_compressed_fits_ocl, which leaves out 4-bit weights). input_layout(i) returns the layout of input i and
+    // is_constant(i) tells whether it is a constant.
+    template <typename InputLayout, typename IsConstant>
+    static bool prefer_ocl_for_f32_compressed(const fully_connected& prim,
+                                              const layout& out_layout,
+                                              const InputLayout& input_layout,
+                                              const IsConstant& is_constant) {
+        if (!fc_f32_compressed_fits_ocl(prim, out_layout.data_type, input_layout, is_constant)) {
+            return false;
+        }
+        const auto& shape = input_layout(0).get_partial_shape();
+        const size_t rank = std::min(shape.size(), prim.input_size);
+        if (shape.is_dynamic() || rank < 2) {
+            return false;
+        }
+        size_t rows = 1;
+        for (size_t i = 0; i + 1 < rank; i++) {
+            rows *= static_cast<size_t>(shape[i].get_length());
+        }
+        return rows <= max_ocl_rows_f32_int8;
+    }
+
+    // Dynamic shapes have only per-shape static oneDNN impls on Intel GPUs, so the rows check is applied per runtime shape here.
+    bool support_shapes(const kernel_impl_params& params) const override {
+        if (params.get_device_info().vendor_id != INTEL_VENDOR_ID) {
+            return true;
+        }
+        const auto& prim = params.typed_desc<fully_connected>();
+        // A node forced to oneDNN has no other impl to fall back to
+        const auto& forcing = params.get_program().get_config().get_force_implementations();
+        const auto forced = forcing.find(prim->id);
+        if (forced != forcing.end() && forced->second.impl_type == impl_types::onednn) {
+            return true;
+        }
+        return !prefer_ocl_for_f32_compressed(
+            *prim,
+            params.get_output_layout(0),
+            [&](size_t idx) -> const layout& {
+                return params.get_input_layout(idx);
+            },
+            [&](size_t idx) {
+                return params.get_program().get_node(prim->id).get_dependency(idx).is_constant();
+            });
+    }
 
     bool validate_impl(const program_node& node) const override {
         assert(node.is_type<fully_connected>());
@@ -40,8 +96,8 @@ struct FullyConnectedImplementationManager : public ImplementationManager {
         auto out_dt = out_layout.data_type;
         auto fc_prim = fc_node.get_primitive();
 
-        // A fused Hadamard input transform is applied only by the TernOCL impl.
-        if (fc_prim->hadamard_block != 0) {
+
+        if (fc_prim->weights_layout == ov::intel_gpu::op::FcWeightsLayout::GNK || fc_prim->hadamard_block != 0) {
             LOG_AND_RETURN_FALSE(node);
         }
 
@@ -67,10 +123,21 @@ struct FullyConnectedImplementationManager : public ImplementationManager {
         bool u8s8_case = one_of(in0_dt, {data_types::i8, data_types::u8}) &&
                          one_of(wei_dt, {data_types::i8, data_types::u8}) &&
                          one_of(out_dt, {data_types::f16, data_types::bf16, data_types::f32, data_types::i32, data_types::i8, data_types::u8});
+        const auto input_layout_of = [&](size_t idx) -> const layout& {
+            return idx == 1 ? fc_node.weights().get_output_layout(false) : fc_node.get_input_layout(idx);
+        };
+        const auto is_constant_of = [&](size_t idx) {
+            return fc_node.get_dependency(idx).is_constant();
+        };
+        if (info.vendor_id == INTEL_VENDOR_ID && prefer_ocl_for_f32_compressed(*fc_prim, out_layout, input_layout_of, is_constant_of)) {
+            LOG_AND_RETURN_FALSE(node);
+        }
+
         bool compressed_case = fc_prim->compressed_weights &&
                                one_of(in0_dt, {data_types::f16, data_types::bf16, data_types::f32, data_types::i8, data_types::u8}) &&
-                               one_of(wei_dt, {data_types::u8, data_types::i8, data_types::u4, data_types::i4}) &&
-                               one_of(out_dt, {data_types::f16, data_types::bf16, data_types::f32, data_types::u8, data_types::i8});
+                               one_of(wei_dt, {data_types::u8, data_types::i8, data_types::u4, data_types::i4, data_types::u3, data_types::u2}) &&
+                               one_of(out_dt, {data_types::f16, data_types::bf16, data_types::f32, data_types::u8, data_types::i8}) &&
+                               (wei_dt != data_types::u2 || in0_dt == data_types::f16);  // u2 oneDNN kernel requires f16 activations
         const bool fp_compressed_case = fc_prim->compressed_weights && one_of(in0_dt, {data_types::f8e4m3, data_types::f4e2m1, data_types::f8e5m2}) &&
                                         one_of(wei_dt, {data_types::f8e4m3, data_types::f4e2m1, data_types::f8e5m2}) && one_of(out_dt, {data_types::f16, data_types::f32});
         if (!f16f16_case && !bf16bf16_case && !f32f32_case && !u8s8_case && !compressed_case && !fp_compressed_case) {
@@ -81,10 +148,49 @@ struct FullyConnectedImplementationManager : public ImplementationManager {
             if (fc_prim->decompression_zero_point.is_valid()) {
                 const auto decompression_zp_idx = fc_prim->bias.is_valid() ? 4 : 3;
                 const auto decompression_zp_dt = fc_node.get_input_layout(decompression_zp_idx).data_type;
-                const bool is_wei_compressed = one_of(wei_dt, {ov::element::Type_t::i4, ov::element::Type_t::u4, ov::element::Type_t::u8});
+                const bool is_wei_compressed = one_of(wei_dt, {ov::element::Type_t::i4, ov::element::Type_t::u4, ov::element::Type_t::u3, ov::element::Type_t::u8,
+                                                               ov::element::Type_t::u2});
+                // u2 zero-point excluded: oneDNN's u2 kernel cannot unpack a packed-u2 zero-point tensor
                 const bool is_zp_compressed = one_of(decompression_zp_dt, {ov::element::Type_t::i4, ov::element::Type_t::u4,
                                                     ov::element::Type_t::u8, ov::element::Type_t::i8});
-                if (!is_wei_compressed || !is_zp_compressed) {
+                // A floating-point zero point that prepare_quantization replaced by zp * scale for the static_sbzp mode
+                const bool is_zp_after_scale = fc_prim->decompression_zero_point_after_scale && decompression_zp_dt == in0_dt;
+                if (!is_wei_compressed || (!is_zp_compressed && !is_zp_after_scale)) {
+                    LOG_AND_RETURN_FALSE(node);
+                }
+                const auto& zero_point_layout = fc_node.get_input_layout(decompression_zp_idx);
+                const auto params = get_fc_decompression_params(*fc_prim, fc_node.weights().get_output_layout(false), zero_point_layout,
+                                                                fc_prim->transpose_b_zp, node.get_program().is_new_shape_infer());
+                if (!is_supported_scale_group(params.group_count, params.group_size)) {
+                    LOG_AND_RETURN_FALSE(node);
+                }
+            }
+
+            // oneDNN requires every non-unit stride of a sub-byte weights descriptor to hold a whole number of bytes.
+            // The row stride equals the innermost (padded) dimension, so reject weights whose innermost dimension
+            // doesn't fill whole bytes and let another FC implementation handle them.
+            // Constant u4/i4 weights are padded later by prepare_padding (only when oneDNN is preferred), so keep them here.
+            const auto& wei_node = fc_node.weights();
+            const bool padded_later = one_of(wei_dt, {data_types::u4, data_types::i4}) && wei_node.is_constant() && wei_node.is_type<data>();
+            if (const auto wei_bits = ov::element::Type(wei_dt).bitwidth(); wei_bits < 8 && !padded_later) {
+                const auto wei_layout = fc_node.weights().get_output_layout(false);
+                if (wei_layout.is_static()) {
+                    const auto elems_per_byte = std::lcm<size_t>(wei_bits, 8) / wei_bits;
+                    const auto last = fc_prim->weights_rank - 1;
+                    const auto& padding = wei_layout.data_padding;
+                    const size_t innermost = wei_layout.get_dim(last) + padding._lower_size[last] + padding._upper_size[last];
+                    if (innermost > 1 && innermost % elems_per_byte != 0) {
+                        LOG_AND_RETURN_FALSE(node);
+                    }
+                }
+            }
+
+            // Reject scale grouping oneDNN can't handle here, so another FC impl is selected instead.
+            if (fc_prim->decompression_scale.is_valid()) {
+                const auto& scale_layout = fc_node.get_input_layout(fc_prim->bias.is_valid() ? 3 : 2);
+                const auto params = get_fc_decompression_params(*fc_prim, fc_node.weights().get_output_layout(false), scale_layout,
+                                                                fc_prim->transpose_b_scale, node.get_program().is_new_shape_infer());
+                if (!is_supported_scale_group(params.group_count, params.group_size)) {
                     LOG_AND_RETURN_FALSE(node);
                 }
             }
@@ -102,17 +208,50 @@ struct FullyConnectedImplementationManager : public ImplementationManager {
             }
         }
 
+        if (get_shape_type() == shape_types::dynamic_shape && !supports_shape_agnostic_impl(node)) {
+            LOG_AND_RETURN_FALSE(node);
+        }
+
         return is_supported_post_ops(node);
+    }
+
+    // The shape-agnostic matmul is built once with runtime dims. oneDNN post-op attributes are not created for
+    // dynamic nodes, so fused ops would be dropped; compressed / >2D weights and padded tensors are not handled.
+    static bool supports_shape_agnostic_impl(const program_node& node) {
+        const auto& fc_node = node.as<fully_connected>();
+        const auto fc_prim = fc_node.get_primitive();
+        if (fc_prim->compressed_weights || fc_prim->weights_rank != 2 || !node.get_fused_primitives().empty()) {
+            return false;
+        }
+        // Dynamic padding (e.g. from runtime buffer fusing) is resolved only at execution time, so check it explicitly.
+        const auto& input_padding = fc_node.get_input_layout(0).data_padding;
+        const auto& output_padding = fc_node.get_output_layout(0).data_padding;
+        return !input_padding && !input_padding.is_dynamic() && !output_padding && !output_padding.is_dynamic();
     }
 
     in_out_fmts_t query_formats(const program_node& node) const override {
         assert(node.is_type<fully_connected>());
+        const auto& fc_node = node.as<fully_connected>();
+        const auto& fc_prim = fc_node.get_primitive();
         std::vector<format::type> in_fmts(node.get_dependencies().size(), format::any);
         std::vector<format::type> out_fmts(node.get_outputs_count(), format::any);
 
         size_t out_rank = node.get_output_layout().get_rank();
-        for (size_t idx = 0 ; idx < node.get_dependencies().size() ; idx++) {
+        for (size_t idx = 0; idx < node.get_dependencies().size(); idx++) {
             if (node.get_dependency(idx).is_constant()) {
+                continue;
+            }
+            const size_t scale_idx = fc_prim->bias.is_valid() ? 3 : 2;
+            const size_t zp_idx = scale_idx + 1;
+            const bool is_decompression_parameter =
+                ((fc_prim->decompression_scale.is_valid() && idx == scale_idx) || (fc_prim->decompression_zero_point.is_valid() && idx == zp_idx));
+            if (is_decompression_parameter) {
+                const auto& in_layout = node.get_input_layout(idx);
+                const bool is_blocked = format::is_blocked(in_layout.format);
+                // oneDNN binds scale/zp as a flat format_tag::a buffer, so only plain layouts can be passed through.
+                // Keep plain permutations (e.g. fbyx from prepare_quantization); reorder blocked layouts to plain.
+                in_fmts[idx] = is_blocked ? format::get_default_format(in_layout.get_rank()).value : in_layout.format.value;
+                GPU_DEBUG_LOG << node.id() << " : " << (is_blocked ? "Reorder blocked" : "Keep plain") << " scale/zp format at index " << idx << std::endl;
                 continue;
             }
 

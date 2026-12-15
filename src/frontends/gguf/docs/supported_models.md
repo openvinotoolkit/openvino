@@ -1,14 +1,13 @@
 # GGUF frontend supported models
 
-The frontend converts graphs from two paths that share operation converters but are validated
-separately:
+The frontend converts graphs from two paths that share operation converters:
 
 - **Native GGUF:** builds the graph from a `.gguf` file through the architecture catalog.
 - **llama.cpp cgraph:** converts graphs built by llama.cpp's OpenVINO backend.
 
-Validation applies to the tested checkpoint and configuration, not to every model, modality,
-context length or quantization sharing an architecture name. Acceptance limits are defined in
-[testing.md](testing.md#acceptance). Projector files (`mmproj-*.gguf`) are covered in [mmproj.md](mmproj.md).
+A listed checkpoint does not cover every model, modality, context length or quantization sharing
+its architecture name; acceptance limits are in [testing.md](testing.md#acceptance). Projector
+files (`mmproj-*.gguf`) are covered in [mmproj.md](mmproj.md).
 
 ## Native GGUF path
 
@@ -16,70 +15,60 @@ context length or quantization sharing an architecture name. Acceptance limits a
 `load()` unless an [extension](extensions.md) registers them on that frontend. `clip` selects the
 [mmproj coordinator](mmproj.md).
 
-The checkpoint column counts matching greedy choices over prefill plus twelve reference-token decode
-steps for the prompt `The capital of France is`, through `GGUFMakeStateful`, `AdaptToGenAI` and CPU
-with the [strict accuracy settings](quantization.md#accuracy-controls) (`OV_GGUF_Q4_K_ZP_F16=1` for Q4_K).
-`—` means no recorded real-checkpoint comparison.
+Tested models list real checkpoints and their quantization. `—` means no checkpoint is listed.
 
-| Architecture | Notes | Real checkpoint | Choices |
-|---|---|---|---|
-| `bailingmoe2` | Sigmoid routing, biased/grouped selection, shared experts | Ling-mini-2.0 Q2_K | 12/13 |
-| `deepseek2-ocr` | Language backbone: dense lead layers, shared/routed experts | DeepSeek-OCR-2 Q4_K_M | 13/13 |
-| `ernie4_5-moe` | Interleaved MoE, biased selection, normalized weights, shared experts | ERNIE-4.5-21B-A3B-PT Q4_K_M | 12/13 |
-| `exaone-moe` | Dense lead, shared/routed experts, RoPE on SWA layers only | K-EXAONE-236B-A23B Q2_K | 11/13 ¹ |
-| `exaone4` | Post-norm-only attention and FFN | EXAONE-4.0-1.2B Q4_K_M | 13/13 |
-| `gemma` | GeGLU, multi-query attention | gemma-2b Q4_K_M | 12/13 |
-| `gemma2` | Post-norms, SWA, attention and final soft-caps | gemma-2-2b-it Q4_K_M | 13/13 |
-| `gemma3` | Post-norms, final soft-cap, separate global/local RoPE scaling | — | |
-| `gemma4` | SWA, per-layer embeddings, shared KV, dense plus routed experts | — | |
-| `glm4moe` | Biased sigmoid selection, shared experts, optional QK-norm | GLM-4.5-Air REAP50 Q2_K | 12/13 |
-| `gpt-oss` | MoE, attention sinks, SWA, OAI gated activation; **no numerical fixture** | — | |
-| `hunyuan-dense` | Learned QK-norm after RoPE | Hunyuan-0.5B-Instruct Q8_0 | 13/13 |
-| `hunyuan-moe` | QK-norm after RoPE, routed and shared experts | Hunyuan-A13B-Instruct Q2_K | 13/13 |
-| `jais2` | Biased LayerNorm, ungated ReLU² FFN | Jais-2-8B-Chat Q4_K_M | 13/13 ² |
-| `lfm2` | LFM2 / LFM2.5 dense hybrid short convolution and GQA, QK-norm, tied head | LFM2-350M / LFM2.5-1.2B-Instruct Q4_0 | 13/13 each |
-| `lfm2.audio_vocoder` | Standalone speech component; accepts the existing publisher architecture string | LFM2.5-Audio-1.5B Q4_0 | [Component parity](mmproj.md#lfm2-audio-components) |
-| `lfm2moe` | LFM2 / LFM2.5 MoE hybrid, dense lead, biased normalized expert routing | LFM2.5-8B-A1B Q4_0 | 12/13 |
-| `llama` | llama-2 / llama-3, YaRN | Devstral Small 2507 24B Q4_K_M | 13/13 |
-| `llama-embed` | Per-token embeddings; mean/first/last pooling; causal or bidirectional | Llama-Nemotron-Embed-1B-v2 Q4_K_M | NMSE 3e-6 ² |
-| `maincoder` | NORMAL RoPE, QK-norm after RoPE | Maincoder-1B Q4_K_M | 13/13 |
-| `mamba2` | Mamba 2 mixer, tied or separate output; one-sequence greedy decoding | Mamba2-2.7B Q8_0 | 12/13 ³ |
-| `mellum` | MoE with normalized expert weights | Mellum2-12B-A2.5B-Instruct Q4_K_M | 12/13 |
-| `minicpm` | Embedding/residual scales, inverse logit scale | — | |
-| `minimax-m2` | Full-width QK-norm, partial RoPE, normalized experts | MiniMax-M2.1-REAP-50 Q2_K | 12/13 ⁴ |
-| `mistral3` | Dense, NORMAL RoPE, attention temperature | Devstral Small 2 24B; Ministral-3-3B-Instruct-2512 Q4_K_M | 13/13; 13/13 |
-| `muse-glimmer` | RoPE on SWA layers, attention output gate, pre/post norms | Muse-Glimmer-30B Q4_0 | 13/13 |
-| `nemotron_h` | Hybrid Mamba 2 / attention / ReLU² FFN; one-sequence greedy decoding | Nemotron-H-8B-Reasoning-128K Q4_K_M | 12/13 |
-| `olmoe` | Full-width QK-norm, MoE | — | |
-| `phi3` | Fused QKV | — | |
-| `plamo3` | Fused QKV and gate/up, bare post-norms, SWA | plamo-3-nict-2b-base Q4_K_M | 12/13 |
-| `qwen2` | qwen2 / qwen2.5 | — | |
-| `qwen3` | QK-norm before RoPE; also Bonsai-8B (Q1_0) | — | |
-| `qwen35` | Hybrid GatedDeltaNet + attention, interleaved M-RoPE; batching and beam search with SDPA and PA; also Bonsai-27B (Q1_0), Ternary-Bonsai-27B (Q2_0 g64) | — | |
-| `qwen35moe` | Hybrid GatedDeltaNet, separate or fused routed experts, shared expert | Qwen3.6-35B-A3B Q4_K_M / Q4_0 | 13/13 / 12/13 |
-| `qwen3moe` | NEOX RoPE, per-head QK-norm, normalized experts | Qwen3-0.9B-A0.6B Q4_K_M | 13/13 |
-| `smollm3` | NORMAL RoPE, skipped on every fourth layer | SmolLM3-3B Q4_K_M | 12/13 |
-
-1. Below the acceptance threshold (same first prediction, differences at steps 4–5). Its F32
-   fixtures, including NextN, pass. A staged CPU runner that compiles one layer at a time (u2 expert
-   weights expand) produced coherent chat answers; full-model compilation is not validated.
-2. Against llama.cpp F32 arithmetic on the represented weights. Against its quantized CPU kernels,
-   Jais gives 11/13 with the same first prediction; this remains a validation limitation.
-3. llama.cpp's Q8 path quantizes activations. Against F32 arithmetic on the same weights, Mamba2-130M
-   and 2.7B give 13/13; with OpenVINO dynamic quantization group size 32, both give 13/13 against Q8 CPU.
-4. Peaked at about 222 GiB RAM plus swap because u2 experts expand at CPU compilation; see
-   [memory limits](quantization.md#memory-and-packaging-limits).
-
-### Numerical regression coverage
-
-[`GGUFArchitectureAccuracy`](../tests/test_arch_accuracy.cpp) runs 40 small nonzero F32 decoder
-fixtures (every decoder above except `gpt-oss`, plus Devstral YaRN/temperature, Gemma4 MQA/MoE/PLE,
-Qwen3.5 mixed and fused variants) and `GGUFEmbeddingAccuracy` five embedding fixtures. Each compares
-complete logits with llama.cpp CPU through prefill, decode and a two-token cache append. Fixtures
-cover sliding-window boundaries, SmolLM3's NoPE layer, ERNIE without `expert_shared_count` and
-Bailing grouped routing; see the [fixture README](../tests/test_data/arch_accuracy/README.md).
-`GGUFMultimodalBackboneAdaptation` checks padded batches, beam reordering and PagedAttention for
-`qwen35`, `qwen35moe` and `gemma4`. Zero-weight fingerprints add structural coverage.
+| Architecture | Tested model | Notes |
+|---|---|---|
+| `afmoe` | Trinity-Nano-Preview BF16 | Dense lead, routed/shared experts, sigmoid gating, pre/post norms, three sliding layers then one global NoPE layer |
+| `bailingmoe2` | Ling-mini-2.0 Q2_K | Sigmoid routing, biased/grouped selection, shared experts |
+| `cohere2` | c4ai-command-r7b-12-2024 Q4_0 | Parallel LayerNorm attention/FFN; RoPE on local layers |
+| `deepseek2-ocr` | DeepSeek-OCR-2 Q4_K_M | Language backbone: dense lead layers, shared/routed experts |
+| `dflash` | Qwen3.6-35B-A3B Q4_K_M / DFlash BF16 | Context-only cache commits, noncausal noise block, optional post-norms/scales and shared V |
+| `eagle3` | Qwen3-8B Q8_0 / EAGLE3 F16 | Target feature fusion, optional pre-FC/residual norms and vocabulary mapping |
+| `ernie4_5-moe` | ERNIE-4.5-21B-A3B-PT Q4_K_M | Interleaved MoE, biased selection, normalized weights, shared experts |
+| `exaone-moe` | K-EXAONE-236B-A23B Q2_K | Dense lead, shared/routed experts, RoPE on SWA layers only |
+| `exaone4` | EXAONE-4.0-1.2B Q4_K_M | Post-norm-only attention and FFN |
+| `flint` | Flint Q4_0, requantized from unsloth/flint-GGUF Q8_0 | Dense lead, sigmoid-routed and shared experts, attention sinks, SWA, RoPE only on listed layers; routed activations are rescaled to stay within F16 range |
+| `gemma` | gemma-2b Q4_K_M | GeGLU, multi-query attention |
+| `gemma2` | gemma-2-2b-it Q4_K_M | Post-norms, SWA, attention and final soft-caps |
+| `gemma3` | gemma-3-1b-it Q4_0 | Post-norms, final soft-cap, separate global/local RoPE scaling |
+| `gemma3n` | Gemma3n E2B Q4_0 | AltUp, Laurel, sparse FFN, per-layer embeddings and shared KV |
+| `gemma4` | gemma-4-E2B-it Q4_0 | SWA, per-layer embeddings, shared KV, dense plus routed experts |
+| `glm4moe` | GLM-4.5-Air REAP50 Q2_K | Biased sigmoid selection, shared experts, optional QK-norm |
+| `gpt-oss` | gpt-oss-20b Q4_0 | MoE, attention sinks, SWA, OAI gated activation; CPU expands MXFP4 experts to F32 at compile time (about 120 GiB for 20B) |
+| `hunyuan-dense` | Hunyuan-0.5B-Instruct Q8_0 | Learned QK-norm after RoPE |
+| `hunyuan-moe` | Hunyuan-A13B-Instruct Q2_K | QK-norm after RoPE, routed and shared experts |
+| `inkling2` | — | Inkling 2 Small backbone; clipped NoPE attention, relative bias, short convolutions, depth mixing and SITU MoE; F32 CPU oracle fixture |
+| `inkling2_loop` | Inkling-2-Mini Q8_0 | Shared-weight gated loop with independent per-pass state; fixed/varying-pass F32 CPU oracle fixtures |
+| `jais2` | Jais-2-8B-Chat Q4_K_M | Biased LayerNorm, ungated ReLU² FFN |
+| `lfm2` | LFM2-350M / LFM2.5-1.2B-Instruct Q4_0; LFM2.5-Encoder-230M/350M, -Embedding-350M, -ColBERT-350M Q8_0 | LFM2 / LFM2.5 dense hybrid short convolution and GQA, QK-norm, tied head; noncausal encoders with pooling and `dense_2` projection |
+| `lfm2.audio_vocoder` | LFM2.5-Audio-1.5B Q4_0 ([audio components](mmproj.md#lfm2-audio-components)) | Standalone speech component; accepts the existing publisher architecture string |
+| `lfm2moe` | LFM2.5-8B-A1B Q4_0 | LFM2 / LFM2.5 MoE hybrid, dense lead, biased normalized expert routing |
+| `lfm3` | LFM3-1.7B / LFM3-VL-2B / LFM3-Audio-2B / LFM3-Omni-2B / D1-2B Q4_0 | Dense hybrid convolution/GQA, per-head output gates, paired optional post norms, tied output, mixed full/sliding RoPE; stateless D1 whole-prompt logits |
+| `llama` | Devstral Small 2507 24B Q4_K_M | llama-2 / llama-3, YaRN |
+| `llama-embed` | Llama-Nemotron-Embed-1B-v2 Q4_K_M | Per-token embeddings; mean/first/last pooling; causal or bidirectional |
+| `maincoder` | Maincoder-1B Q4_K_M | NORMAL RoPE, QK-norm after RoPE |
+| `mamba2` | Mamba2-2.7B Q8_0 | Mamba 2 mixer, tied or separate output; one-sequence greedy decoding |
+| `mellum` | Mellum2-12B-A2.5B-Instruct Q4_K_M; Mellum2.1-12B-A2.5B-Instruct Q4_K_M | MoE with normalized expert weights; YaRN on full-attention layers only, plain RoPE on sliding layers |
+| `minicpm` | MiniCPM-2B-sft Q4_0 | Embedding/residual scales, inverse logit scale |
+| `minimax-m2` | MiniMax-M2.1-REAP-50 Q2_K | Full-width QK-norm, partial RoPE, normalized experts; see [memory limits](quantization.md#memory-and-packaging-limits) |
+| `mistral3` | Devstral Small 2 24B; Ministral-3-3B-Instruct-2512 Q4_K_M | Dense, NORMAL RoPE, attention temperature |
+| `muse-glimmer` | Muse-Glimmer-30B Q4_0 | RoPE on SWA layers, attention output gate, pre/post norms |
+| `nemotron_h` | Nemotron-H-8B-Reasoning-128K Q4_K_M | Hybrid Mamba 2 / attention / ReLU² FFN; one-sequence greedy decoding |
+| `olmoe` | OLMoE-1B-7B-0924-Instruct Q4_0 | Full-width QK-norm, MoE |
+| `phi3` | Phi-3-mini-4k-instruct Q4_0 | Fused QKV |
+| `plamo3` | plamo-3-nict-2b-base Q4_K_M | Fused QKV and gate/up, bare post-norms, SWA |
+| `qwen2` | Qwen2.5-0.5B-Instruct Q4_0 | qwen2 / qwen2.5 |
+| `qwen3` | Qwen3-0.6B Q4_0 | QK-norm before RoPE |
+| `qwen3tts` | Qwen3TTS represented F32 | Speech decoder; projector and codec are separate components |
+| `qwen35` | Qwen3.5-4B Q4_0; Ternary-Bonsai-2-27B PQ2_0; Ternary-Bonsai-2-4B/9B PQ2_0-MTP-Q8_0; MiniCPM-OCR-Jev F16 / Q8_0 / Q4_K_M | Hybrid GatedDeltaNet + attention, interleaved M-RoPE, folded Hadamard weights, embedded NextN MTP draft; batching and beam search with SDPA and PA; `cls.output` classifier head (MiniCPM-OCR-Jev) |
+| `qwen35moe` | Qwen3.6-35B-A3B Q4_K_M / Q4_0 | Hybrid GatedDeltaNet, separate or fused routed experts, shared expert |
+| `qwen3moe` | Qwen3-0.9B-A0.6B Q4_K_M | NEOX RoPE, per-head QK-norm, normalized experts |
+| `qwen3vl` | Qwen3-VL-2B Q4_0 | Interleaved multimodal RoPE and DeepStack inputs |
+| `qwen3vlmoe` | Qwen3-Omni-30B-A3B Q4_K_M | Multimodal RoPE and routed experts |
+| `qwen4exp` | Qwen4-35B-A3B Q3_K_M / Q4_0 | Qwen4 text model: GatedDeltaNet + block-sparse attention (QSA), hyper-connection streams, hashed n-gram embeddings, shared-expert MoE; see [Qwen4](#qwen4) |
+| `smollm3` | SmolLM3-3B Q4_K_M | NORMAL RoPE, skipped on every fourth layer |
+| `spark2_5` | Spark-X2.5-1.7B Q4_K_M / Q8_0, Spark-X2.5-4B Q4_K_M | Fused QKV, per-head sigmoid output gate, GeGLU, three sliding layers then one global layer with partial RoPE |
 
 ### Runtime limitations
 
@@ -89,11 +78,17 @@ Bailing grouped routing; see the [fixture README](../tests/test_data/arch_accura
   `nemotron_h_moe` are not supported. See [runtime.md](runtime.md#stateful-and-genai-conversion).
 - **Multimodal:** a tested language backbone does not cover its vision or audio encoders,
   preprocessing or application pipeline.
+- **Model variants:** the `lfm3` builder supports causal autoregressive backbones and stateless D1
+  (`lfm3.attention.causal=false`) whole-prompt logits; the LFM2 Decision head
+  (`lfm2.decision.block_count`) is unsupported. D1 has no GenAI adaptation; its iterative denoising
+  sampler is left to the application.
+- **Classifier head:** the MiniCPM-OCR-Jev `cls.output` head returns class scores; a GGUF
+  application pipeline is not connected yet.
 - **Quantization and memory:** see [quantization.md](quantization.md).
 
 ## llama.cpp cgraph path
 
-Manually validated with the backend's stateful execution:
+Architectures run with the backend's stateful execution:
 
 | Architecture | Tested model | Notes |
 |---|---|---|
@@ -106,17 +101,98 @@ Manually validated with the backend's stateful execution:
 | `gemma4` | gemma-4-E4B-it Q4_K_M | Per-op RoPE, F16 KV cache |
 | `qwen35` | Qwen3.5-4B Q4_K_M | GatedDeltaNet, partial-rotary IMROPE, interleaved Q/gate; F16 KV cache |
 
-These runs record no llama.cpp revision. [llama.cpp compatibility CI](../../../../.github/workflows/job_gguf_llamacpp_validation.yml)
-pins the backend revision and runs its operator tests plus state scenarios on generated
-`llama`, `qwen2` and `qwen3` models only. A run passes when the output is coherent and consistent
-with the ggml CPU backend:
+The path also has converters for `LIGHTNING_INDEXER`, `TOP_K_MASK`, `DSV4_HC_PRE` (plain and
+gated) and `DSV4_HC_POST`, used by `qwen4exp`, without an end-to-end backend run.
+[llama.cpp compatibility CI](../../../../.github/workflows/job_gguf_llamacpp_validation.yml) pins
+the backend revision it is checked against.
 
-```sh
-GGML_OPENVINO_DEVICE=CPU GGML_OPENVINO_STATEFUL_EXECUTION=1 \
-  llama-completion -m <model>.gguf -p "The capital of France is" -n 12 -no-cnv --no-warmup
-```
+## Qwen4
 
-Checkpoints used `Q2_K`, `Q4_0`, `Q4_K_M`, `Q6_K` and `Q8_0`; other formats are covered by unit tests only.
+`qwen4exp` is the llama.cpp architecture of Qwen4 (`qwen4_exp` in Transformers), for example
+Qwen4-35B-A3B, and of its preview Qwen3.8-Flash-Next. The builder converts the text model:
+
+- Gated DeltaNet layers with a sigmoid output gate and q/k normalization `x / sqrt(sum(x^2) + eps)`;
+  packed (`attn_qkv_gate`, `ssm_beta_alpha`) and separate projections.
+- Qwen Sparse Attention layers as the internal `QSAIndexer` followed by opset17 `SparseAttention`:
+  blocks of `attention.compress_ratios` tokens, a budget of `attention.indexer.top_k` tokens and the
+  query's incomplete block, with a partially rotated RMS-normalized index query.
+- Four hyper-connection residual streams (fused or separate `down`/`inject` projections) in place
+  of every norm, including the output mixer. The streams are kept as one `[B,T,hc*n]` tensor, in
+  the form that the CPU `GatedResidualFusion` matches.
+- Hashed n-gram embeddings (PLE) before one layer, with a gated, dilated causal convolution. An FP8
+  table's per-tensor `per_layer_token_embd.scale` multiplies the gathered rows, and the convolution
+  kernel may be stored as `[K, C]` or `[K, 1, C]`.
+- Shared-expert MoE.
+- NextN (MTP) blocks, embedded or published as separate `mtp-*.gguf` heads; see
+  [Qwen4 MTP](runtime.md#qwen4-mtp).
+
+Design decisions:
+- The frontend emits `QSAIndexer`, with the index query norm and RoPE inside it, rather than the
+  public `QSAPrepare` and `SparseAttentionIndexer`, because the plugins only run the fused form.
+  Emitting it directly keeps the converted model independent of fusion patterns, which break when
+  other passes reshape the query or change its precision.
+- `QSAIndexer` follows the CPU cache contract: it takes the block-key cache as is and returns it
+  grown to `max(key_length) / block` blocks, so the graph needs no zero-block padding around it. A
+  plugin that keeps the cache at its input size instead never stores block keys and selects decode
+  blocks from an empty cache while still reporting the operation as supported.
+- The n-gram hash is the internal `NGramHashFunction`, which keeps the 64-bit multiply, XOR and
+  modulo inside one operation instead of thousands of exact i32 operations that plugins without
+  64-bit integer arithmetic would need. Its signed modulo equals llama.cpp's unsigned one because
+  conversion checks that every token product stays below 2^63.
+- `IDS_TO_LOGITS` and `EMBEDS_TO_LOGITS_TEXT` keep the n-gram lookup in the language model with the
+  token history as a state. `EMBEDS_TO_LOGITS` moves it into a separate model with explicit history
+  IO, as exported by optimum-intel (`input_ids`, `ngram_history` -> `ngram_embeddings`,
+  `new_ngram_history`), so the lookup can run on another device than the language model.
+  `split_ngram_embeddings` does the same for the token-input modes. The table is the input of a
+  plain row lookup, so keeping it in host memory costs only the copy of the selected rows.
+- The n-gram table is the largest tensor (about 10.7 GiB as Q4_0 for Qwen4-35B-A3B), so its type
+  decides whether a file converts compactly: `Q4_0` stays 4-bit, `Q5_0` expands to `i8`, and
+  i-quants such as `IQ4_NL` do not convert.
+
+Limitations:
+- Only `EMBEDS_TO_LOGITS` converts with `SDPAToPagedAttention`, to `PagedQSAIndexer` and
+  `PagedSparseAttention`: the other modes keep the n-gram token history as a state, which has no
+  paged form. The adapter pins the static widths of the embedding inputs, so the token axis stays
+  statically 1 in the paged layout and the paged sparse attention keeps static head widths.
+- The GPU plugin has no `NGramHashFunction` kernel, so on GPU the n-gram lookup must be split
+  (`EMBEDS_TO_LOGITS` or `split_ngram_embeddings`) and run on the CPU. The GPU `QSAIndexer` accepts only f16 inputs, and the
+  GPU does not fuse the hyper-connection mixer.
+- The vision projector is not covered.
+
+## Inkling 2
+
+Inkling 2 Small and Mini use `inkling2` and `inkling2_loop`. They share one builder: clipped
+NoPE attention with RMS-normalized V, a learned relative-position bias, a query-dependent
+attention sink, static and input-dependent short convolutions, depth-wise residual mixing,
+sigmoid-routed SITU experts and padded-vocabulary trimming. Mini unrolls the metadata loop
+count into one graph; the passes share weights and keep independent attention and convolution
+states.
+
+Design decisions:
+- The relative bias is gathered from a per-token table by clamped query-key distance. Key
+  positions are kept in an extra i32 state, so cached decode and reset need no extra inputs.
+- Sliding-window masks are halved before the bias is added, so masked logits stay finite in
+  F16.
+- Q/K/relative clipping uses `ReduceL2` and keeps llama.cpp's `1e-6` denominator epsilon only
+  for thresholds below 1. For larger thresholds, including the released models' 8 and 22.6,
+  it changes the clip factor by at most `1e-6 / threshold`, and dropping it keeps the chain
+  out of F32 on GPU.
+- Input-dependent convolution taps are extra one-hot channels of the same `SSM_CONV`, reusing
+  the regular convolution state.
+- Experts are emitted as a direct expert-major `GatherMatmul`.
+
+Limitations:
+- Inference uses the stateful SDPA model on CPU and GPU, single-sequence and greedy.
+  `SDPAToPagedAttention` does not support the model, so GenAI must use the SDPA attention
+  backend.
+- GPU decode is slow because the GPU plugin does not yet fuse SDPA with an attention sink.
+- GenAI raw-text input requires the Inkling pretokenizer and a Tokenizers build providing
+  `BPETokenizerIgnoreMerges`; otherwise supply pretokenized input. The published chat template
+  is not supported, so set `GenerationConfig.apply_chat_template` to `false`.
+- `IQ4_NL` is not supported; use a format such as `Q8_0` or `BF16`.
+- Speculative/MTP components are not supported.
+
+The `inkling2v` image encoder is described in [mmproj.md](mmproj.md#inkling-2-vision).
 
 ## LFM2 and LFM2.5 coverage
 
@@ -125,65 +201,35 @@ respectively. The builder detects each convolution or attention layer from its w
 it supports arbitrary layer ordering, separate or fused QKV, per-head QK normalization,
 dense leading layers, softmax/sigmoid expert routing with selection bias, tied output
 weights, and attention sliding windows. No model-size-specific layer schedule is hardcoded.
-LFM2.5 8B-A1B and LFM2 24B-A2B use the same MoE builder; the 24B checkpoint has not been
-replayed. LFM2-VL and LFM2.5-VL language backbones use `lfm2`; their separate SigLIP vision
+LFM2.5 8B-A1B and LFM2 24B-A2B use the same MoE builder. LFM2-VL and LFM2.5-VL language backbones use `lfm2`; their separate SigLIP vision
 projector is covered in [mmproj.md](mmproj.md).
-
-Six nonzero F32 llama.cpp fixtures cover mixed layer order, tied heads, a sliding-window
-boundary, fused QKV, dense-leading MoE, and all-routed sigmoid MoE. They compare full logits
-through prefill, cached one/multiple-token decode, and state reset with NMSE below `1e-5`.
-Batching, left padding, beam reordering, injected embeddings and structural conversion to
-PagedAttention/PagedCausalConv1D are covered separately. This does not establish a GenAI
-multimodal application or audio generation pipeline.
-
-Real CPU reference-token replay uses llama.cpp `03fa73cb27f5c251b9528489b18d303b1366aca4`,
-F32 inference, F16 KV, and disabled activation quantization. The prompt is
-`The capital of France is`. Quantized-CPU logit NMSE ranges are `2.32e-4..6.20e-3` for
-LFM2-350M, `3.99e-4..1.45e-3` for LFM2.5-1.2B-Instruct, and `2.98e-4..8.17e-2` for
-LFM2.5-8B-A1B. These pass the real-checkpoint greedy-choice gate above, not the F32
-fixture NMSE gate. Checkpoint revisions are `8fdc9d526b7ed346b19257551b05816c7912ecc2`,
-`8ed288026e23958ad9dfa92d53ed773a8eee7125`, and
-`49c14831707011e64d70b2ebd8462ba08d608434`, respectively, from LiquidAI's GGUF repositories.
 
 The standalone `lfm2.audio_vocoder` architecture loads LFM2.5 Audio depthformer and
 codec components; the existing publisher architecture string is also accepted.
 It consumes hidden states and codec codes rather than text tokens; see
 [audio component inputs and outputs](mmproj.md#lfm2-audio-components).
 
-Noncausal LFM2 embedding/encoder/ColBERT variants need centered convolution and their
-embedding/pooling output contracts and are rejected explicitly. LFM2.5-Audio's `lfm2a`
+Noncausal LFM2.5 encoder, embedding and ColBERT checkpoints (`lfm2.attention.causal=false`)
+convert to stateless models with one `embeddings` output: centered short convolutions,
+bidirectional attention, then mean/CLS/last pooling (`lfm2.pooling_type`) and the optional
+`dense_2` projection, matching llama.cpp. Without pooling they return per-token rows, one model
+call per sequence; inputs are `inp_tokens` and `inp_pos` (positions `0..T-1`). Noncausal
+attention is accepted only for `lfm2`, not `lfm2moe`. LFM3 D1 (`lfm3` with `lfm3.attention.causal=false`) reads a whole prompt with
+bidirectional full-attention layers and causal sliding-window layers. Its inputs are
+`inp_tokens`, `inp_pos`, `self_kq_mask_swa` and `inp_out_ids`; it returns logits for the rows
+selected by `inp_out_ids` (pass `0..T-1` for every token) and has no KV or convolution state.
+
+LFM2.5-Audio's `lfm2a`
 conformer projector and LFM2.5 speech components are supported as described in
 [mmproj.md](mmproj.md#lfm2-audio-components). GenAI waveform preprocessing and generation
 require the `gguf-frontend-mmproj` integration. Older Mimi-based LFM2 speech output
-requires a separate codec. Other sizes, quantizations, long contexts,
-and downstream fine-tunes require their own checkpoint validation.
-
-## Bonsai and Bonsai-2
-
-The native GGUF frontend supports the following model families and weight formats:
-
-| Family | Sizes | Architecture | Weight formats |
-|---|---|---|---|
-| Bonsai | 1.7B, 4B, 8B | `qwen3` | Q1_0 |
-| Bonsai | 27B | `qwen35` | Q1_0, F16 |
-| Ternary-Bonsai | 1.7B, 4B, 8B | `qwen3` | F16, Q2_0 per-64/per-128, PQ2_0 |
-| Ternary-Bonsai | 27B | `qwen35` | F16, Q2_0 per-64/per-128, PQ2_0 |
-| Ternary-Bonsai-2 | 27B | `qwen35` | F16, PQ2_0, PTQ1_0, development Q2_0 per-64 |
-
-Bonsai-2 uses folded Hadamard weights, including its F16 checkpoints. Supported metadata is
-version 1 or tied-output version 2, normalized Sylvester, input-last-dimension, identity or
-explicit ±1 signs, and blocks up to 4096. The frontend applies the input activation transform
-for annotated projections and the inverse transform after latent token lookup, preserving
-annotations when splitting QKV and Q/gate weights.
-
-The BF16 and Q8_0 multimodal projector variants are supported directly by the built-in
-`qwen3vl_merger`; see [supported projectors](mmproj.md#supported-projectors).
+requires a separate codec.
 
 ## Block drafters
 
-| Architecture | Supported models | Features |
-|---|---|---|
-| `dspark` | Bonsai-27B and Ternary-Bonsai-27B BF16/Q4_1 drafts | Noncausal block attention, captured target features, log-SNR conditioning, optional Markov/confidence outputs |
+| Architecture | Features |
+|---|---|
+| `dspark` | Noncausal block attention, captured target features, log-SNR conditioning, optional Markov/confidence outputs |
 
 DSpark accepts a fixed draft block in `inp_tokens` and captured target-layer features in
 `dspark_ctx_feat` (`[1,1,context_rows,capture_count*embedding_width]`). Positions and cache-write
