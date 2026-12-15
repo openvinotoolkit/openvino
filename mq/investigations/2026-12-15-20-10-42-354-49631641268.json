@@ -1,0 +1,48 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-15-20-10-42-354-49631641268",
+  "timestamp": "2026-12-15T20:10:42Z",
+  "run_id": "49631641268",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49631641268",
+  "workflow_name": "Android",
+  "pr_number": "40406",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40406",
+  "author": "v-Golubev",
+  "category": "Code Issue",
+  "title": "Build fails: undeclared OV_CAPTURE_CPY_AND_THIS lambda capture (macro not defined on master)",
+  "signature": "'OV_CAPTURE_CPY_AND_THIS' was not declared in this scope|Code Issue",
+  "signature_hash": "dd17ac9a421ab56a",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build arm64",
+      "conclusion": "failure",
+      "symptom": "CMake build of openvino_intel_gpu_plugin fails compiling fuse_moe_scatter_reduce.cpp: undeclared identifier OV_CAPTURE_CPY_AND_THIS in matcher callback lambda capture"
+    },
+    {
+      "name": "Build x64",
+      "conclusion": "failure",
+      "symptom": "Same compile error in fuse_moe_scatter_reduce.cpp (line 40 capture list)"
+    },
+    {
+      "name": "ci/gha_overall_status_android",
+      "conclusion": "failure",
+      "symptom": "Aggregate status job fails because the build jobs failed"
+    }
+  ],
+  "key_errors": [
+    "fuse_moe_scatter_reduce.cpp:40:43: error: use of undeclared identifier 'OV_CAPTURE_CPY_AND_THIS'",
+    "fuse_moe_scatter_reduce.cpp:40:31: error: no viable conversion from '(lambda ...)' to 'ov::matcher_pass_callback' (aka 'function<bool (pass::pattern::Matcher &)>')",
+    "fuse_moe_scatter_reduce.cpp:46:84: error: variable 'data_m' cannot be implicitly captured in a lambda with no capture-default specified",
+    "fuse_moe_scatter_reduce.cpp:42:13: error: 'this' cannot be implicitly captured in this context"
+  ],
+  "root_cause": "PR #40406 adds src/plugins/intel_gpu/src/plugin/transformations/fuse_moe_scatter_reduce.cpp with a MatcherPass callback whose capture list is [OV_CAPTURE_CPY_AND_THIS]. That macro is not defined anywhere in the checkout (git grep over HEAD 30827665 finds no definition or use), so the compiler reads the capture list as a single unknown identifier. Because the lambda then has no capture-default, the captures of data_m, weights_m, row_lut_m, rows_m, weighted_m, split_m and this are rejected, and the lambda cannot convert to ov::matcher_pass_callback. The macro is a leftover from the PoC branch the PR was cherry-picked from; memory shows the macro workaround was removed from pp.hpp by PR #40805, so master no longer provides it.",
+  "reproduction_steps": "On PR #40406 head, run `grep -rn OV_CAPTURE_CPY_AND_THIS src/` (matches the file), then build the GPU plugin: `cmake --build build --target openvino_intel_gpu_plugin` with ENABLE_INTEL_GPU=ON (or the Android NDK toolchain used by the Android workflow). The error reproduces at fuse_moe_scatter_reduce.cpp:40. On master, the same grep returns nothing.",
+  "recommended_actions": [
+    "In src/plugins/intel_gpu/src/plugin/transformations/fuse_moe_scatter_reduce.cpp line 40, replace [OV_CAPTURE_CPY_AND_THIS] with [=, this], the convention used by dynamic_quantize_fully_connected.cpp and convert_fc_to_compressed.cpp.",
+    "Confirm no PoC-branch leftovers remain: `grep -rn OV_CAPTURE_CPY_AND_THIS src/` must return nothing before re-running the Android build.",
+    "Rebuild Build arm64 and Build x64 for PR #40406 and re-queue the merge-queue entry."
+  ],
+  "prevention_strategies": "When cherry-picking code from a PoC branch, check for macros or helpers that no longer exist on master (grep the changed files for undefined identifiers before pushing). Prefer the repo's standard lambda capture forms over custom macros. Compile the GPU plugin locally before requesting merge.",
+  "historical_context": "Signature dd17ac9a421ab56a has 10 prior occurrences from 2026-12-09 to 2026-12-15 (Linux, Windows, Manylinux, RISC-V, WebAssembly, clang-tidy workflows) across PRs 40590, 40644, 40680, 40805, 41000 and 41017. Those runs failed on the same undefined macro in other GPU transformation files. This is the 11th occurrence. Its pattern record was updated in this run."
+}

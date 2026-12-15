@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 638,
+  "total": 639,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -6907,6 +6907,17 @@
       "category": "Code Issue",
       "signature_hash": "7cf4fe2abe6df4ea",
       "pr_number": "40433"
+    },
+    {
+      "investigation_id": "2026-12-15-20-10-42-354-49631641268",
+      "run_id": "49631641268",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49631641268",
+      "workflow_name": "Android",
+      "timestamp": "2026-12-15T20:10:42Z",
+      "title": "Build fails: undeclared OV_CAPTURE_CPY_AND_THIS lambda capture (macro not defined on master)",
+      "category": "Code Issue",
+      "signature_hash": "dd17ac9a421ab56a",
+      "pr_number": "40406"
     }
   ]
 }
