@@ -6,12 +6,17 @@
 #include <string>
 #include <vector>
 
+#include "intel_gpu/op/fully_connected_compressed.hpp"
+#include "intel_gpu/op/placeholder.hpp"
 #include "openvino/core/model.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/op/reshape.hpp"
+#include "openvino/op/result.hpp"
 #include "openvino/runtime/core.hpp"
+#include "ov_ops/gather_compressed.hpp"
 #include "transformations/utils/gguf_weight_graph.hpp"
 
 namespace ov::intel_gpu {
@@ -36,12 +41,15 @@ std::shared_ptr<GGUFFileWeight> make_weight(gguf::GgufTensorType type) {
     return std::make_shared<GGUFFileWeight>(packed, shape, type, "test.weight");
 }
 
-std::shared_ptr<Model> make_model(int64_t gather_axis = 0) {
-    const auto activation = std::make_shared<op::v0::Parameter>(element::f32, Shape{1, 256});
-    const auto projection = std::make_shared<op::v0::MatMul>(activation, make_weight(gguf::GGUF_TYPE_Q4_K), false, true);
+std::shared_ptr<Model> make_model(int64_t gather_axis = 0,
+                                  gguf::GgufTensorType projection_type = gguf::GGUF_TYPE_Q4_K,
+                                  gguf::GgufTensorType gather_type = gguf::GGUF_TYPE_Q8_0,
+                                  const PartialShape& activation_shape = {1, 256}) {
+    const auto activation = std::make_shared<ov::op::v0::Parameter>(element::f32, activation_shape);
+    const auto projection = std::make_shared<ov::op::v0::MatMul>(activation, make_weight(projection_type), false, true);
     const auto indices = Constant::create(element::i32, Shape{1}, {0});
     const auto axis = Constant::create(element::i64, Shape{}, {gather_axis});
-    const auto gather = std::make_shared<op::v8::Gather>(make_weight(gguf::GGUF_TYPE_Q8_0), indices, axis);
+    const auto gather = std::make_shared<ov::op::v8::Gather>(make_weight(gather_type), indices, axis);
     projection->set_friendly_name("gguf_projection");
     gather->set_friendly_name("gguf_gather");
     return std::make_shared<Model>(OutputVector{projection, gather}, ParameterVector{activation});
@@ -86,6 +94,71 @@ TEST(PrepareGGUFWeights, AppliesWholeModelCompatibilityWhileNativeIsDisabled) {
         const auto lowered = model->get_ordered_ops();
         prepare_gguf_weights(model);
         EXPECT_EQ(model->get_ordered_ops(), lowered);
+    }
+}
+
+TEST(PrepareGGUFWeights, NativeLoweringReusesPackedConstants) {
+    for (const auto type : {gguf::GGUF_TYPE_Q4_K, gguf::GGUF_TYPE_Q5_K, gguf::GGUF_TYPE_Q6_K, gguf::GGUF_TYPE_Q8_0}) {
+        SCOPED_TRACE(type);
+        const auto model = make_model(0, type, type);
+        const auto projection = model->get_results()[0]->get_input_node_shared_ptr(0);
+        const auto gather = model->get_results()[1]->get_input_node_shared_ptr(0);
+        const auto projection_payload = projection->get_input_node_ptr(1)->get_input_node_ptr(0);
+        const auto gather_payload = gather->get_input_node_ptr(0)->get_input_node_ptr(0);
+        const auto shared_projection =
+            std::make_shared<ov::op::v0::MatMul>(projection->input_value(0), projection->input_value(1), false, true);
+        model->add_results({std::make_shared<ov::op::v0::Result>(shared_projection)});
+        projection->output(0).set_names({"projection_out"});
+        const auto reference = model->clone();
+
+        ASSERT_TRUE(lower_native_gguf_weights(model));
+        const auto lowered_projection = model->get_results()[0]->get_input_node_shared_ptr(0);
+        const auto lowered_shared_projection = model->get_results()[2]->get_input_node_shared_ptr(0);
+        const auto converted_gather = model->get_results()[1]->get_input_node_shared_ptr(0);
+        const auto lowered_gather = converted_gather->get_input_node_shared_ptr(0);
+        ASSERT_TRUE(is_type<op::FullyConnectedCompressed>(lowered_projection));
+        ASSERT_TRUE(is_type<op::FullyConnectedCompressed>(lowered_shared_projection));
+        ASSERT_TRUE(is_type<ov::op::internal::GatherCompressed>(lowered_gather));
+        EXPECT_EQ(lowered_projection->get_input_node_ptr(1), projection_payload);
+        EXPECT_EQ(lowered_shared_projection->get_input_node_ptr(1), projection_payload);
+        EXPECT_EQ(lowered_gather->get_input_node_ptr(0), gather_payload);
+        EXPECT_EQ(lowered_projection->output(0).get_names(), projection->output(0).get_names());
+        EXPECT_EQ(converted_gather->get_friendly_name(), gather->get_friendly_name());
+        EXPECT_EQ(get_gguf_weight_eligibility(*model), GgufWeightEligibility::NoWeights);
+        for (size_t port = 0; port < model->get_output_size(); ++port) {
+            EXPECT_EQ(model->get_output_shape(port), reference->get_output_shape(port));
+            EXPECT_EQ(model->get_output_element_type(port), reference->get_output_element_type(port));
+        }
+    }
+}
+
+TEST(PrepareGGUFWeights, NativeLoweringDoesNotModifyIneligibleModels) {
+    const auto model = make_model(1);
+    const auto before = model->get_ordered_ops();
+    EXPECT_FALSE(lower_native_gguf_weights(model));
+    EXPECT_EQ(model->get_ordered_ops(), before);
+}
+
+TEST(PrepareGGUFWeights, NativeRankFourFcBindsRawBlockInputsAndRestoresShape) {
+    for (const PartialShape shape : {PartialShape{2, 1, 3, 256}, PartialShape{-1, 1, -1, 256}}) {
+        SCOPED_TRACE(shape);
+        const auto model = make_model(0, gguf::GGUF_TYPE_Q4_K, gguf::GGUF_TYPE_Q8_0, shape);
+        const auto expected = model->get_output_partial_shape(0);
+        ASSERT_TRUE(lower_native_gguf_weights(model));
+        const auto restore = as_type_ptr<ov::op::v1::Reshape>(model->get_results()[0]->get_input_node_shared_ptr(0));
+        ASSERT_TRUE(restore);
+        const auto fc = as_type_ptr<op::FullyConnectedCompressed>(restore->get_input_node_shared_ptr(0));
+        ASSERT_TRUE(fc);
+        EXPECT_EQ(fc->get_input_partial_shape(0).rank(), 2);
+        EXPECT_EQ(fc->get_weights_layout(), op::FcWeightsLayout::NK);
+        EXPECT_EQ(fc->get_input_element_type(1), gguf::gguf_native_element_type(gguf::GGUF_TYPE_Q4_K));
+        EXPECT_TRUE(is_type<op::Placeholder>(fc->get_input_node_shared_ptr(2)));
+        const auto scale = as_type_ptr<Constant>(fc->get_input_node_shared_ptr(3));
+        ASSERT_TRUE(scale);
+        EXPECT_EQ(scale->get_element_type(), element::f16);
+        EXPECT_EQ(scale->cast_vector<float>(), std::vector<float>{1.f});
+        EXPECT_TRUE(is_type<op::Placeholder>(fc->get_input_node_shared_ptr(4)));
+        EXPECT_EQ(model->get_output_partial_shape(0), expected);
     }
 }
 

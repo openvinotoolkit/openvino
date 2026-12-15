@@ -64,6 +64,7 @@ set(GPU_GRAPH_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/gated_delta_net.cpp
     ${CMAKE_CURRENT_LIST_DIR}/gated_residual.cpp
     ${CMAKE_CURRENT_LIST_DIR}/gather.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/gather_gguf.cpp
     ${CMAKE_CURRENT_LIST_DIR}/gather_elements.cpp
     ${CMAKE_CURRENT_LIST_DIR}/gather_matmul.cpp
     ${CMAKE_CURRENT_LIST_DIR}/gather_nd.cpp
@@ -147,6 +148,7 @@ set(GPU_GRAPH_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/include/gated_residual_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/gather_elements_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/gather_inst.h
+    ${CMAKE_CURRENT_LIST_DIR}/include/gather_gguf_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/gather_matmul_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/gather_nd_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/gather_tree_inst.h
