@@ -15,6 +15,42 @@ from enum import Enum
 import platform
 
 
+@pytest.mark.parametrize("type_name,block_bytes", [("gguf_q4_0", 18), ("gguf_q8_0", 34)])
+def test_gguf_packed_byte_access(type_name, block_bytes):
+    shape = [2, 32]
+    payload = np.arange(2 * block_bytes, dtype=np.uint8)
+    xml = f"""<net name="packed_weight" version="11">
+        <layers>
+            <layer id="0" name="weight" type="Const" version="opset1">
+                <data element_type="{type_name}" shape="2,32" offset="0" size="{payload.size}"/>
+                <output><port id="0" precision="{type_name.upper()}"><dim>2</dim><dim>32</dim></port></output>
+            </layer>
+            <layer id="1" name="result" type="Result" version="opset1">
+                <input><port id="0" precision="{type_name.upper()}"><dim>2</dim><dim>32</dim></port></input>
+            </layer>
+        </layers>
+        <edges><edge from-layer="0" from-port="0" to-layer="1" to-port="0"/></edges>
+    </net>"""
+    model = ov.Core().read_model(xml, Tensor(payload))
+    constant = model.get_results()[0].input_value(0).get_node()
+    assert list(constant.get_shape()) == shape
+    for data in (constant.data, constant.get_data(), constant.get_data(dtype=np.uint8)):
+        assert data.dtype == np.uint8
+        assert not data.flags.writeable
+        np.testing.assert_array_equal(data, payload)
+
+    copy = constant.get_data(copy=True)
+    assert copy.flags.writeable
+    np.testing.assert_array_equal(copy, payload)
+    copy[0] = 255
+    assert constant.data[0] == payload[0]
+
+    tensor = constant.get_tensor_view()
+    assert list(tensor.shape) == shape
+    assert tensor.data.dtype == np.uint8
+    np.testing.assert_array_equal(tensor.data, payload)
+
+
 class DataGetter(Enum):
     COPY = 1
     VIEW = 2

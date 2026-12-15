@@ -200,6 +200,7 @@ void regclass_graph_op_Constant(py::module m) {
                 }
                 // Otherwise always copy:
                 else {
+                    OPENVINO_ASSERT(!ov_type.is_gguf_block(), "GGUF block data is only available as packed uint8 bytes");
                     return Common::array_helpers::array_from_constant_copy(std::forward<ov::op::v0::Constant>(self),
                                                                            dst_dtype);
                 }
@@ -229,6 +230,9 @@ void regclass_graph_op_Constant(py::module m) {
             it returns linear array (as view) with uint8 / int8 numpy dtype.
             In such cases if `dtype` is used, function also creates a copy and
             unpacks the data.
+
+            GGUF block Constants return a flat uint8 array of packed bytes.
+            A different dtype is not supported for GGUF block data.
 
             Note: can be used to upcast BF16 data type to float32 or float64.
 
