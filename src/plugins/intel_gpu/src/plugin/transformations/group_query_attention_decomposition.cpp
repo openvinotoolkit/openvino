@@ -133,20 +133,32 @@ GroupQueryAttentionDecomposition::KVCacheOutputs GroupQueryAttentionDecompositio
     KVCacheOutputs outputs;
     const bool sliding_window = node->get_sliding_window_cache();
     const int64_t local_window_size = node->get_local_window_size();
+    using GQAInputs = ov::op::internal::GroupQueryAttentionInputs;
+    const auto total_seq_len = node->input_value(static_cast<size_t>(GQAInputs::TOTAL_SEQUENCE_LENGTH));
     const auto make_stateless_kv = [&](const ov::Output<ov::Node>& past, const ov::Output<ov::Node>& current, int64_t concat_axis) {
         if (query_seqlens) {
-            using GQAInputs = ov::op::internal::GroupQueryAttentionInputs;
             return register_new_node<op::StatelessKV>(past,
                                                       current,
                                                       seqlens_1d,
-                                                      node->input_value(static_cast<size_t>(GQAInputs::QUERY_SEQLENS)),
-                                                      node->input_value(static_cast<size_t>(GQAInputs::TOTAL_SEQUENCE_LENGTH)),
                                                       concat_axis,
                                                       true,
+                                                      total_seq_len,
+                                                      node->input_value(static_cast<size_t>(GQAInputs::QUERY_SEQLENS)),
                                                       local_window_size,
-                                                      sliding_window);
+                                                      sliding_window,
+                                                      true,
+                                                      op::StatelessKV::GrowthBehavior::ONNX);
         }
-        return register_new_node<op::StatelessKV>(past, current, seqlens_1d, concat_axis, true, local_window_size, sliding_window);
+        return register_new_node<op::StatelessKV>(past,
+                                                  current,
+                                                  seqlens_1d,
+                                                  concat_axis,
+                                                  true,
+                                                  total_seq_len,
+                                                  local_window_size,
+                                                  sliding_window,
+                                                  true,
+                                                  op::StatelessKV::GrowthBehavior::ONNX);
     };
 
     const auto value_transpose_order = register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{4}, transpose_v_order));

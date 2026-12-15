@@ -124,9 +124,31 @@ std::optional<stateless_kv_runtime_state> stateless_kv_inst::compute_runtime_sta
     OPENVINO_ASSERT(current_dim.is_static());
 
     const int64_t new_token_size = current_dim.get_length();
+    int64_t total_seq_len = -1;
+    if (desc.has_total_seq_len()) {
+        const auto total_len_mem_it = impl_param.memory_deps.find(3);
+        OPENVINO_ASSERT(total_len_mem_it != impl_param.memory_deps.end());
+
+        const auto total_seq_len_opt = read_len_value(total_len_mem_it->second, impl_param);
+        OPENVINO_ASSERT(total_seq_len_opt.has_value());
+        total_seq_len = *total_seq_len_opt;
+
+        if (desc.growth_behavior == stateless_kv::GrowthBehavior::ONNX && !desc.has_cur_len() && !desc.sliding_window_cache) {
+            const auto past_capacity = past_dim.get_length();
+            OPENVINO_ASSERT(total_seq_len <= past_capacity || total_seq_len - past_capacity == new_token_size,
+                            "[GPU] stateless_kv ONNX total_seq_len must be <= past capacity or equal past capacity + new token size: ",
+                            total_seq_len,
+                            " (past capacity: ",
+                            past_capacity,
+                            ", new token size: ",
+                            new_token_size,
+                            ")");
+        }
+    }
+
     int64_t new_seq_len = new_token_size;
     if (desc.has_cur_len()) {
-        const auto cur_len_mem_it = impl_param.memory_deps.find(3);
+        const auto cur_len_mem_it = impl_param.memory_deps.find(4);
         OPENVINO_ASSERT(cur_len_mem_it != impl_param.memory_deps.end());
 
         const auto cur_len_opt = read_len_value(cur_len_mem_it->second, impl_param);
@@ -155,6 +177,7 @@ std::optional<stateless_kv_runtime_state> stateless_kv_inst::compute_runtime_sta
     state.new_token_size = new_token_size;
     state.new_seq_len = new_seq_len;
     state.padded_seq_len = past_seq_len + new_token_size;
+    state.total_seq_len = total_seq_len;
 
     if (desc.window_size > 0) {
         OPENVINO_ASSERT(!desc.has_pos_idx, "[GPU] stateless_kv doesn't support window_size together with pos_idx");
@@ -251,16 +274,13 @@ std::vector<layout> stateless_kv_inst::calc_output_layouts(const stateless_kv_no
     op.set_concat_axis(concat_axis);
     op.set_window_size(desc->window_size);
     op.set_sliding_window_cache(desc->sliding_window_cache);
-    op.set_force_no_growth(desc->force_no_growth);
+    op.set_growth_behavior(desc->growth_behavior);
+    op.set_has_total_seq_len(desc->has_total_seq_len());
     const auto runtime_state = stateless_kv_inst::compute_runtime_state(impl_param, *desc);
     if (runtime_state) {
         op.set_past_seq_len(runtime_state->past_seq_len);
-    }
-    const bool has_query_seqlens = desc->has_cur_len();
-    op.set_has_query_seqlens(has_query_seqlens);
-    if (has_query_seqlens && !desc->sliding_window_cache) {
-        if (const auto total_len_mem = impl_param.memory_deps.find(4); total_len_mem != impl_param.memory_deps.end()) {
-            op.set_total_seq_len(read_len_value(total_len_mem->second, impl_param));
+        if (desc->has_total_seq_len() && !desc->sliding_window_cache) {
+            op.set_total_seq_len(runtime_state->total_seq_len);
         }
     }
 

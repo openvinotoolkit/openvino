@@ -19,7 +19,7 @@ StatelessKV::StatelessKV(const OutputVector& inputs,
                          bool has_pos_idx,
                          bool sliding_window_cache,
                          bool should_zero_tail,
-                         std::optional<bool> force_no_growth)
+                         GrowthBehavior growth_behavior)
     : Op(inputs),
       m_concat_axis(concat_axis),
       m_is_seq_len_present_len(is_seq_len_present_len),
@@ -27,7 +27,7 @@ StatelessKV::StatelessKV(const OutputVector& inputs,
       m_has_pos_idx(has_pos_idx),
       m_sliding_window_cache(sliding_window_cache),
       m_should_zero_tail(should_zero_tail),
-      m_force_no_growth(force_no_growth) {}
+      m_growth_behavior(growth_behavior) {}
 
 StatelessKV::StatelessKV(const Output<Node>& past,
                          const Output<Node>& new_token_data,
@@ -37,7 +37,7 @@ StatelessKV::StatelessKV(const Output<Node>& past,
                          int64_t window_size,
                          bool sliding_window_cache,
                          bool should_zero_tail,
-                         std::optional<bool> force_no_growth)
+                         GrowthBehavior growth_behavior)
     : StatelessKV({past, new_token_data, seq_len},
                   concat_axis,
                   is_seq_len_present_len,
@@ -45,29 +45,50 @@ StatelessKV::StatelessKV(const Output<Node>& past,
                   false,
                   sliding_window_cache,
                   should_zero_tail,
-                  force_no_growth) {
+                  growth_behavior) {
     validate_and_infer_types();
 }
 
 StatelessKV::StatelessKV(const Output<Node>& past,
                          const Output<Node>& new_token_data,
                          const Output<Node>& seq_len,
-                         const Output<Node>& cur_len,
-                         const Output<Node>& total_seq_len,
                          int64_t concat_axis,
                          bool is_seq_len_present_len,
+                         const Output<Node>& total_seq_len,
                          int64_t window_size,
                          bool sliding_window_cache,
                          bool should_zero_tail,
-                         std::optional<bool> force_no_growth)
-    : StatelessKV({past, new_token_data, seq_len, cur_len, total_seq_len},
+                         GrowthBehavior growth_behavior)
+    : StatelessKV({past, new_token_data, seq_len, total_seq_len},
                   concat_axis,
                   is_seq_len_present_len,
                   window_size,
                   false,
                   sliding_window_cache,
                   should_zero_tail,
-                  force_no_growth) {
+                  growth_behavior) {
+    validate_and_infer_types();
+}
+
+StatelessKV::StatelessKV(const Output<Node>& past,
+                         const Output<Node>& new_token_data,
+                         const Output<Node>& seq_len,
+                         int64_t concat_axis,
+                         bool is_seq_len_present_len,
+                         const Output<Node>& total_seq_len,
+                         const Output<Node>& cur_len,
+                         int64_t window_size,
+                         bool sliding_window_cache,
+                         bool should_zero_tail,
+                         GrowthBehavior growth_behavior)
+    : StatelessKV({past, new_token_data, seq_len, total_seq_len, cur_len},
+                  concat_axis,
+                  is_seq_len_present_len,
+                  window_size,
+                  false,
+                  sliding_window_cache,
+                  should_zero_tail,
+                  growth_behavior) {
     validate_and_infer_types();
 }
 
@@ -78,8 +99,8 @@ StatelessKV::StatelessKV(const Output<Node>& past,
                          int64_t concat_axis,
                          bool is_seq_len_present_len,
                          bool should_zero_tail,
-                         std::optional<bool> force_no_growth)
-    : StatelessKV({past, new_token_data, seq_len, pos_idx}, concat_axis, is_seq_len_present_len, -1, true, false, should_zero_tail, force_no_growth) {
+                         GrowthBehavior growth_behavior)
+    : StatelessKV({past, new_token_data, seq_len, pos_idx}, concat_axis, is_seq_len_present_len, -1, true, false, should_zero_tail, growth_behavior) {
     validate_and_infer_types();
 }
 
@@ -111,8 +132,8 @@ void StatelessKV::validate_and_infer_types() {
     if (m_has_pos_idx) {
         OPENVINO_ASSERT(input_count == 4, "[GPU] stateless_kv with pos_idx requires 4 inputs");
     } else {
-        OPENVINO_ASSERT(input_count == 3 || input_count == 5,
-                        "[GPU] stateless_kv without pos_idx requires 3 inputs or 5 inputs with both cur_len and total_seq_len");
+        OPENVINO_ASSERT(input_count >= 3 && input_count <= 5,
+                        "[GPU] stateless_kv without pos_idx requires 3 inputs, optionally followed by total_seq_len and then cur_len");
     }
     const auto input_type = get_input_element_type(0);
     const auto& input_shape = get_input_partial_shape(0);
@@ -135,14 +156,15 @@ void StatelessKV::validate_and_infer_types() {
                     "[GPU] stateless_kv window_size exceeds cache capacity");
     m_concat_axis = concat_axis;  // pre-compute normalized axis for later use
 
-    m_has_query_seqlens = input_count == 5;
-    const bool can_force_no_growth = !m_has_query_seqlens && input_shape.is_static() && append_shape.is_static() && input_shape[concat_axis].get_length() > 0;
-    if (!m_force_no_growth.has_value()) {
-        m_force_no_growth = can_force_no_growth;
-    } else if (*m_force_no_growth) {
-        OPENVINO_ASSERT(can_force_no_growth,
-                        "[GPU] stateless_kv force_no_growth on incompatible inputs: query_Seqlens=",
-                        m_has_query_seqlens,
+    m_has_total_seq_len = !m_has_pos_idx && input_count >= 4;
+    OPENVINO_ASSERT(m_growth_behavior != GrowthBehavior::ONNX || m_has_total_seq_len,
+                    "[GPU] stateless_kv ONNX growth behavior requires total_seq_len");
+    const bool fixed_growth = m_growth_behavior == GrowthBehavior::FIXED;
+    if (fixed_growth) {
+        const bool has_query_seqlens = input_count == 5;
+        OPENVINO_ASSERT(!has_query_seqlens && input_shape.is_static() && append_shape.is_static() && input_shape[concat_axis].get_length() > 0,
+                        "[GPU] stateless_kv FIXED growth behavior on incompatible inputs: has_query_seqlens=",
+                        has_query_seqlens,
                         " past_shape=",
                         input_shape,
                         " new_token_shape=",
@@ -150,15 +172,15 @@ void StatelessKV::validate_and_infer_types() {
     }
     m_past_seq_len.reset();
     m_total_seq_len.reset();
-    if (m_has_query_seqlens && !m_sliding_window_cache) {
-        const auto total_len_input = input_value(4);
+    if (m_has_total_seq_len && !m_sliding_window_cache) {
+        const auto total_len_input = input_value(3);
         m_total_seq_len = get_constant_length(total_len_input);
     }
 
     std::vector<ov::PartialShape> input_shapes = {input_shape, append_shape};
 
     auto shapes = shape_infer(this, input_shapes);
-    OPENVINO_ASSERT(!get_force_no_growth() || shapes[0].is_static(), "[GPU] stateless_kv force_no_growth requires a static present shape");
+    OPENVINO_ASSERT(!fixed_growth || shapes[0].is_static(), "[GPU] stateless_kv FIXED growth behavior requires a static present shape");
 
     set_output_type(0, input_type, shapes[0]);
     set_output_type(1, input_type, shapes[1]);
@@ -174,20 +196,32 @@ std::shared_ptr<Node> StatelessKV::clone_with_new_inputs(const ov::OutputVector&
                                              m_concat_axis,
                                              m_is_seq_len_present_len,
                                              m_should_zero_tail,
-                                             m_force_no_growth);
+                                             m_growth_behavior);
     }
     if (new_args.size() == 5) {
         return std::make_shared<StatelessKV>(new_args.at(0),
                                              new_args.at(1),
                                              new_args.at(2),
-                                             new_args.at(3),
-                                             new_args.at(4),
                                              m_concat_axis,
                                              m_is_seq_len_present_len,
+                                             new_args.at(3),
+                                             new_args.at(4),
                                              m_window_size,
                                              m_sliding_window_cache,
                                              m_should_zero_tail,
-                                             m_force_no_growth);
+                                             m_growth_behavior);
+    }
+    if (new_args.size() == 4) {
+        return std::make_shared<StatelessKV>(new_args.at(0),
+                                             new_args.at(1),
+                                             new_args.at(2),
+                                             m_concat_axis,
+                                             m_is_seq_len_present_len,
+                                             new_args.at(3),
+                                             m_window_size,
+                                             m_sliding_window_cache,
+                                             m_should_zero_tail,
+                                             m_growth_behavior);
     }
     return std::make_shared<StatelessKV>(new_args.at(0),
                                          new_args.at(1),
@@ -197,7 +231,7 @@ std::shared_ptr<Node> StatelessKV::clone_with_new_inputs(const ov::OutputVector&
                                          m_window_size,
                                          m_sliding_window_cache,
                                          m_should_zero_tail,
-                                         m_force_no_growth);
+                                         m_growth_behavior);
 }
 
 std::vector<ov::PartialShape> shape_infer(const StatelessKV* op, const std::vector<ov::PartialShape>& input_shapes) {
@@ -216,10 +250,10 @@ std::vector<ov::PartialShape> shape_infer(const StatelessKV* op, const std::vect
     const auto padded_seq_len = past_seq_len && append_dim.is_static() ? std::optional<int64_t>{*past_seq_len + append_dim.get_length()} : std::nullopt;
 
     if (!op->get_sliding_window_cache()) {
-        const auto capacity_target = op->has_query_seqlens() ? total_seq_len : padded_seq_len;
-        if (op->get_force_no_growth()) {
+        const auto capacity_target = op->has_total_seq_len() ? total_seq_len : padded_seq_len;
+        if (op->get_growth_behavior() == StatelessKV::GrowthBehavior::FIXED) {
             OPENVINO_ASSERT(!capacity_target || (past_dim.is_static() && *capacity_target <= past_dim.get_length()),
-                            "[GPU] stateless_kv force_no_growth: present actually grows: ",
+                            "[GPU] stateless_kv FIXED growth behavior: present actually grows: ",
                             *capacity_target,
                             " over ",
                             past_dim);

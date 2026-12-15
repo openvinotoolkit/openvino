@@ -19,6 +19,7 @@ struct stateless_kv_runtime_state {
     int64_t new_token_size = 0;
     int64_t new_seq_len = 0;
     int64_t padded_seq_len = 0;
+    int64_t total_seq_len = -1;
     int64_t past_front_idx = 0;
     int64_t present_front_idx = 0;
     int64_t padded_front_idx = 0;
@@ -82,8 +83,12 @@ public:
     }
 
     std::vector<size_t> get_shape_infer_dependencies() const override {
-        if (get_primitive()->has_cur_len()) {
+        const auto desc = get_primitive();
+        if (desc->has_cur_len()) {
             return {2, 3, 4};
+        }
+        if (desc->has_total_seq_len()) {
+            return {2, 3};
         }
         return {2};
     }

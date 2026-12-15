@@ -167,8 +167,8 @@ TEST_P(stateless_kv_runtime, output_memory_reuse) {
         stateless_kv_inputs.emplace_back("pos_idx");
     }
     if (has_cur_len) {
-        stateless_kv_inputs.emplace_back("cur_seq_len");
         stateless_kv_inputs.emplace_back("total_seq_len");
+        stateless_kv_inputs.emplace_back("cur_seq_len");
     }
     auto stateless_kv_prim = stateless_kv("stateless_kv", stateless_kv_inputs, 2, params.is_seq_len_present_len, -1, params.has_pos_idx);
     stateless_kv_prim.num_outputs = 2;
@@ -349,8 +349,8 @@ TEST_P(stateless_kv_swa_runtime, swa_memory) {
 
     std::vector<input_info> stateless_kv_inputs = {input_info("past"), input_info("new_token"), input_info("seq_len")};
     if (has_cur_len) {
-        stateless_kv_inputs.emplace_back("cur_seq_len");
         stateless_kv_inputs.emplace_back("total_seq_len");
+        stateless_kv_inputs.emplace_back("cur_seq_len");
     }
     auto stateless_kv_prim =
         stateless_kv("stateless_kv", stateless_kv_inputs, 2, params.is_seq_len_present_len, window_size, false, params.is_swc, params.should_zero_tail);

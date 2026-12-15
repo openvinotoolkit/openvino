@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <optional>
 
 #include "openvino/op/op.hpp"
@@ -16,7 +17,8 @@ class StatelessKV : public ov::op::Op {
 public:
     OPENVINO_OP("StatelessKV", "gpu_opset");
 
-    /// Set force_no_growth explicitly when using the default constructor without validation.
+    enum class GrowthBehavior : uint8_t { EXACT, FIXED, ONNX };
+
     StatelessKV() = default;
     StatelessKV(const Output<Node>& past,
                 const Output<Node>& new_token_data,
@@ -26,7 +28,7 @@ public:
                 int64_t window_size = -1,
                 bool sliding_window_cache = false,
                 bool should_zero_tail = true,
-                std::optional<bool> force_no_growth = std::nullopt);
+                GrowthBehavior growth_behavior = GrowthBehavior::EXACT);
     StatelessKV(const Output<Node>& past,
                 const Output<Node>& new_token_data,
                 const Output<Node>& seq_len,
@@ -34,18 +36,28 @@ public:
                 int64_t concat_axis,
                 bool is_seq_len_present_len,
                 bool should_zero_tail = true,
-                std::optional<bool> force_no_growth = std::nullopt);
+                GrowthBehavior growth_behavior = GrowthBehavior::EXACT);
     StatelessKV(const Output<Node>& past,
                 const Output<Node>& new_token_data,
                 const Output<Node>& seq_len,
-                const Output<Node>& cur_len,
-                const Output<Node>& total_seq_len,
                 int64_t concat_axis,
                 bool is_seq_len_present_len,
+                const Output<Node>& total_seq_len,
                 int64_t window_size = -1,
                 bool sliding_window_cache = false,
                 bool should_zero_tail = true,
-                std::optional<bool> force_no_growth = std::nullopt);
+                GrowthBehavior growth_behavior = GrowthBehavior::EXACT);
+    StatelessKV(const Output<Node>& past,
+                const Output<Node>& new_token_data,
+                const Output<Node>& seq_len,
+                int64_t concat_axis,
+                bool is_seq_len_present_len,
+                const Output<Node>& total_seq_len,
+                const Output<Node>& cur_len,
+                int64_t window_size = -1,
+                bool sliding_window_cache = false,
+                bool should_zero_tail = true,
+                GrowthBehavior growth_behavior = GrowthBehavior::EXACT);
 
     bool visit_attributes(ov::AttributeVisitor& visitor) override;
 
@@ -101,22 +113,22 @@ public:
         m_total_seq_len = total_seq_len;
     }
 
-    bool has_query_seqlens() const {
-        return m_has_query_seqlens;
+    bool has_total_seq_len() const {
+        return m_has_total_seq_len;
     }
-    void set_has_query_seqlens(bool has_query_seqlens) {
-        m_has_query_seqlens = has_query_seqlens;
+    void set_has_total_seq_len(bool has_total_seq_len) {
+        m_has_total_seq_len = has_total_seq_len;
     }
 
     bool get_has_pos_idx() const {
         return m_has_pos_idx;
     }
 
-    bool get_force_no_growth() const {
-        return *m_force_no_growth;
+    GrowthBehavior get_growth_behavior() const {
+        return m_growth_behavior;
     }
-    void set_force_no_growth(bool force_no_growth) {
-        m_force_no_growth = force_no_growth;
+    void set_growth_behavior(GrowthBehavior growth_behavior) {
+        m_growth_behavior = growth_behavior;
     }
 
 protected:
@@ -127,18 +139,18 @@ protected:
                 bool has_pos_idx,
                 bool sliding_window_cache = false,
                 bool should_zero_tail = false,
-                std::optional<bool> force_no_growth = std::nullopt);
+                GrowthBehavior growth_behavior = GrowthBehavior::EXACT);
 
     int64_t m_concat_axis = 0;
     std::optional<int64_t> m_past_seq_len;
     std::optional<int64_t> m_total_seq_len;
-    bool m_has_query_seqlens = false;
+    bool m_has_total_seq_len = false;
     bool m_is_seq_len_present_len = true;
     int64_t m_window_size = -1;
     bool m_has_pos_idx = false;
     bool m_sliding_window_cache = false;
     bool m_should_zero_tail = false;
-    std::optional<bool> m_force_no_growth;
+    GrowthBehavior m_growth_behavior = GrowthBehavior::EXACT;
 };
 
 std::vector<ov::PartialShape> shape_infer(const StatelessKV* op, const std::vector<ov::PartialShape>& input_shapes);

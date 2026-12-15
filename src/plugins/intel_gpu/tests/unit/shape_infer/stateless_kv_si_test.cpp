@@ -18,6 +18,8 @@ using namespace ::tests;
 
 namespace shape_infer_tests {
 
+using GrowthBehavior = stateless_kv::GrowthBehavior;
+
 struct stateless_kv_test_params {
     std::vector<layout> input_layouts;
     int64_t concat_axis;
@@ -30,7 +32,7 @@ struct stateless_kv_test_params {
     int32_t query_seq_len = -1;
     int32_t total_seq_len = -1;
     bool total_seq_len_is_constant = false;
-    bool force_no_growth = false;
+    GrowthBehavior growth_behavior = GrowthBehavior::EXACT;
 };
 
 class stateless_kv_test : public testing::TestWithParam<stateless_kv_test_params> {};
@@ -45,7 +47,7 @@ TEST_P(stateless_kv_test, shape_infer) {
     std::vector<input_info> input_prim_ids;
     for (size_t i = 0; i < p.input_layouts.size(); ++i) {
         const auto prim_id = "data" + std::to_string(i);
-        if (i == 4 && p.total_seq_len_is_constant) {
+        if (i == 3 && p.total_seq_len_is_constant) {
             auto total_seq_len_mem = engine.allocate_memory(p.input_layouts[i]);
             set_values<int32_t>(total_seq_len_mem, {p.total_seq_len});
             input_prims.push_back(std::make_shared<data>(prim_id, total_seq_len_mem));
@@ -64,7 +66,7 @@ TEST_P(stateless_kv_test, shape_infer) {
                                                             p.has_pos_idx,
                                                             p.window_size > 0 && p.is_swc,
                                                             false,
-                                                            p.force_no_growth);
+                                                            p.growth_behavior);
     stateless_kv_prim->num_outputs = 2;
     stateless_kv_prim->output_data_types = {p.input_layouts[0].data_type, p.input_layouts[0].data_type};
     auto& stateless_kv_node = prog.get_or_create(stateless_kv_prim);
@@ -80,14 +82,14 @@ TEST_P(stateless_kv_test, shape_infer) {
         params->memory_deps.emplace(2, seq_len_mem);
     }
     if (p.query_seq_len >= 0) {
-        auto query_seq_len_mem = engine.allocate_memory(p.input_layouts[3]);
+        auto query_seq_len_mem = engine.allocate_memory(p.input_layouts[4]);
         set_values<int32_t>(query_seq_len_mem, {p.query_seq_len});
-        params->memory_deps.emplace(3, query_seq_len_mem);
+        params->memory_deps.emplace(4, query_seq_len_mem);
     }
     if (p.total_seq_len >= 0 && !p.total_seq_len_is_constant) {
-        auto total_seq_len_mem = engine.allocate_memory(p.input_layouts[4]);
+        auto total_seq_len_mem = engine.allocate_memory(p.input_layouts[3]);
         set_values<int32_t>(total_seq_len_mem, {p.total_seq_len});
-        params->memory_deps.emplace(4, total_seq_len_mem);
+        params->memory_deps.emplace(3, total_seq_len_mem);
     }
     const auto result = stateless_kv_inst::calc_output_layouts<ov::PartialShape>(stateless_kv_node, *params);
 
@@ -118,7 +120,7 @@ INSTANTIATE_TEST_SUITE_P(
             -1,
             -1,
             false,
-            true,
+            GrowthBehavior::FIXED,
         },
         {
             {
@@ -156,7 +158,7 @@ INSTANTIATE_TEST_SUITE_P(
             -1,
             -1,
             false,
-            true,
+            GrowthBehavior::FIXED,
         },
         {
             {
@@ -351,8 +353,8 @@ INSTANTIATE_TEST_SUITE_P(
                 layout{ov::PartialShape{1, 2, 12, 4}, data_types::f16, format::bfyx},
                 layout{ov::PartialShape{1, 2, 6, 4}, data_types::f16, format::bfyx},
                 layout{ov::PartialShape{1}, data_types::i64, format::bfyx},
-                layout{ov::PartialShape{1}, data_types::i32, format::bfyx},
                 layout{ov::PartialShape{}, data_types::i32, format::bfyx},
+                layout{ov::PartialShape{1}, data_types::i32, format::bfyx},
             },
             2,
             true,
@@ -372,8 +374,8 @@ INSTANTIATE_TEST_SUITE_P(
                 layout{ov::PartialShape{1, 2, 12, 4}, data_types::f16, format::bfyx},
                 layout{ov::PartialShape{1, 2, 6, 4}, data_types::f16, format::bfyx},
                 layout{ov::PartialShape{1}, data_types::i64, format::bfyx},
-                layout{ov::PartialShape{1}, data_types::i32, format::bfyx},
                 layout{ov::PartialShape{}, data_types::i32, format::bfyx},
+                layout{ov::PartialShape{1}, data_types::i32, format::bfyx},
             },
             2,
             true,
@@ -393,8 +395,8 @@ INSTANTIATE_TEST_SUITE_P(
                 layout{ov::PartialShape{1, 2, 8, 4}, data_types::f16, format::bfyx},
                 layout{ov::PartialShape{1, 2, 6, 4}, data_types::f16, format::bfyx},
                 layout{ov::PartialShape{1}, data_types::i64, format::bfyx},
-                layout{ov::PartialShape{1}, data_types::i32, format::bfyx},
                 layout{ov::PartialShape{}, data_types::i32, format::bfyx},
+                layout{ov::PartialShape{1}, data_types::i32, format::bfyx},
             },
             2,
             true,
@@ -414,8 +416,8 @@ INSTANTIATE_TEST_SUITE_P(
                 layout{ov::PartialShape{1, 2, 4, 4}, data_types::f16, format::bfyx},
                 layout{ov::PartialShape{1, 2, 6, 4}, data_types::f16, format::bfyx},
                 layout{ov::PartialShape{1}, data_types::i64, format::bfyx},
-                layout{ov::PartialShape{1}, data_types::i32, format::bfyx},
                 layout{ov::PartialShape{}, data_types::i32, format::bfyx},
+                layout{ov::PartialShape{1}, data_types::i32, format::bfyx},
             },
             2,
             true,
@@ -429,6 +431,70 @@ INSTANTIATE_TEST_SUITE_P(
             true,
             2,
             10,
+        },
+        {
+            {
+                layout{ov::PartialShape{1, 2, 8, 4}, data_types::f16, format::bfyx},
+                layout{ov::PartialShape{1, 2, 6, 4}, data_types::f16, format::bfyx},
+                layout{ov::PartialShape{1}, data_types::i64, format::bfyx},
+                layout{ov::PartialShape{}, data_types::i32, format::bfyx},
+            },
+            2,
+            true,
+            {
+                layout{ov::PartialShape{1, 2, 16, 4}, data_types::f16, format::bfyx},
+                layout{ov::PartialShape{1, 2, 8, 4}, data_types::f16, format::bfyx, padding{{}, {0, 0, 8}, padding::DynamicDimsMask{"0100"}}},
+            },
+            -1,
+            8,
+            false,
+            false,
+            -1,
+            16,
+        },
+        {
+            {
+                layout{ov::PartialShape{1, 2, 5, 4}, data_types::f16, format::bfyx},
+                layout{ov::PartialShape{1, 2, 3, 4}, data_types::f16, format::bfyx},
+                layout{ov::PartialShape{1}, data_types::i64, format::bfyx},
+                layout{ov::PartialShape{}, data_types::i32, format::bfyx},
+            },
+            2,
+            true,
+            {
+                layout{ov::PartialShape{1, 2, 5, 4}, data_types::f16, format::bfyx},
+                layout{ov::PartialShape{1, 2, 4, 4}, data_types::f16, format::bfyx, padding{{}, {0, 0, 1}, padding::DynamicDimsMask{"0100"}}},
+            },
+            -1,
+            4,
+            false,
+            false,
+            -1,
+            4,
+            false,
+            GrowthBehavior::ONNX,
+        },
+        {
+            {
+                layout{ov::PartialShape{1, 2, 5, 4}, data_types::f16, format::bfyx},
+                layout{ov::PartialShape{1, 2, 3, 4}, data_types::f16, format::bfyx},
+                layout{ov::PartialShape{1}, data_types::i64, format::bfyx},
+                layout{ov::PartialShape{}, data_types::i32, format::bfyx},
+            },
+            2,
+            true,
+            {
+                layout{ov::PartialShape{1, 2, 8, 4}, data_types::f16, format::bfyx},
+                layout{ov::PartialShape{1, 2, 7, 4}, data_types::f16, format::bfyx, padding{{}, {0, 0, 1}, padding::DynamicDimsMask{"0100"}}},
+            },
+            -1,
+            7,
+            false,
+            false,
+            -1,
+            8,
+            false,
+            GrowthBehavior::ONNX,
         },
         {
             {
@@ -450,8 +516,8 @@ INSTANTIATE_TEST_SUITE_P(
                 layout{ov::PartialShape{1, 2, 8, 4}, data_types::f16, format::bfyx},
                 layout{ov::PartialShape{1, 2, 6, 4}, data_types::f16, format::bfyx},
                 layout{ov::PartialShape{1}, data_types::i64, format::bfyx},
-                layout{ov::PartialShape{1}, data_types::i32, format::bfyx},
                 layout{ov::PartialShape{}, data_types::i32, format::bfyx},
+                layout{ov::PartialShape{1}, data_types::i32, format::bfyx},
             },
             2,
             true,
@@ -465,13 +531,13 @@ INSTANTIATE_TEST_SUITE_P(
                 layout{ov::PartialShape{1, 2, 8, 4}, data_types::f16, format::bfyx},
                 layout{ov::PartialShape{1, 2, 6, 4}, data_types::f16, format::bfyx},
                 layout{ov::PartialShape{1}, data_types::i64, format::bfyx},
-                layout{ov::PartialShape{1}, data_types::i32, format::bfyx},
                 layout{ov::PartialShape{}, data_types::i32, format::bfyx},
+                layout{ov::PartialShape{1}, data_types::i32, format::bfyx},
             },
             2,
             true,
             {
-                layout{ov::PartialShape{1, 2, 16, 4}, data_types::f16, format::bfyx},
+                layout{ov::PartialShape{1, 2, -1, 4}, data_types::f16, format::bfyx},
                 layout{ov::PartialShape{1, 2, -1, 4}, data_types::f16, format::bfyx, padding{{}, {}, padding::DynamicDimsMask{"0100"}}},
             },
             -1,
@@ -516,7 +582,7 @@ INSTANTIATE_TEST_SUITE_P(
             -1,
             -1,
             false,
-            true,  // to match with current OV's GQA behavior
+            GrowthBehavior::FIXED,  // to match current OV's GQA behavior
         },
         {
             {
@@ -536,7 +602,6 @@ INSTANTIATE_TEST_SUITE_P(
             false,
             -1,
             -1,
-            false,
             false,
         },
         {
@@ -560,19 +625,20 @@ INSTANTIATE_TEST_SUITE_P(
                 layout{ov::PartialShape{1, 2, 6, 4}, data_types::f16, format::bfyx},
                 layout{ov::PartialShape{1}, data_types::i64, format::bfyx},
                 layout{ov::PartialShape{1}, data_types::i32, format::bfyx},
-                layout{ov::PartialShape{0}, data_types::i32, format::bfyx},
+                layout{ov::PartialShape{1}, data_types::i32, format::bfyx},
             },
             2,
             true,
             {
-                layout{ov::PartialShape{1, 2, -1, 4}, data_types::f16, format::bfyx},
-                layout{ov::PartialShape{1, 2, 12, 4}, data_types::f16, format::bfyx, padding{{}, {}, padding::DynamicDimsMask{"0100"}}},
+                layout{ov::PartialShape{1, 2, 14, 4}, data_types::f16, format::bfyx},
+                layout{ov::PartialShape{1, 2, 12, 4}, data_types::f16, format::bfyx, padding{{}, {0, 0, 2}, padding::DynamicDimsMask{"0100"}}},
             },
             -1,
             8,
             false,
             false,
             2,
+            14,
         },
     }));
 
