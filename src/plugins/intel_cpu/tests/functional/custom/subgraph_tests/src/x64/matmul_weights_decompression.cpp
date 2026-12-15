@@ -135,7 +135,7 @@ INSTANTIATE_TEST_SUITE_P(
                                          ov::AnyMap{ov::hint::inference_precision(ov::element::f16),
                                                     ov::hint::dynamic_quantization_group_size(32)}),
                        ::testing::ValuesIn(fusing_params),
-                       ::testing::Values(true)),
+                       ::testing::Values(!ov::with_cpu_x86_avx512_core_amx_fp16())),
     MatmulWeightsDecompression::getTestCaseName);
 
 INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_basic,

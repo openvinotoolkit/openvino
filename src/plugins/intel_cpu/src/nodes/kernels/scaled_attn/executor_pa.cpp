@@ -526,6 +526,14 @@ struct MHAHelper {
         //   aka: M:1~block_size, N:S, K:block_size
         // Because K and V are from cache, can use M2'=rnd_up(M2, block_size) to simplify logic
         auto in_type = precision_of<DATA_TYPE>::value;
+        const bool dimensions_changed =
+            this->H != H || this->S != S || this->SV != SV || this->Hk != Hk || _block_size != block_size;
+#    if defined(OPENVINO_ARCH_X86_64)
+        if (this->S != S || _block_size != block_size) {
+            _gemv.reset();
+            _fastpath_valid_prec = ov::element::dynamic;
+        }
+#    endif
         this->H = H;
         this->S = S;
         this->SV = SV;
@@ -556,7 +564,7 @@ struct MHAHelper {
         }
 
         // TODO: kernel supports stride
-        if (!AarchF16 && (_qk_gemm.empty() || prev_score_stride < _new_score_stride)) {
+        if (!AarchF16 && (dimensions_changed || _qk_gemm.empty() || prev_score_stride < _new_score_stride)) {
             _qk_gemm.resize(_block_size);
             _wv_gemm.resize(_block_size);
             _wv_gemm_acc.resize(_block_size);
@@ -668,7 +676,7 @@ struct MHAHelper {
         }
         if (AarchF16) {
             // It is required to keep kv_cache continuous in mem, as kleidi do not support accumulation
-            _wv_scratch_b.resize<DATA_TYPE>({batch, Hk, kv_len_in_blocks, _block_size * rnd_up(SV, _block_size)});
+            _wv_scratch_b.resize<DATA_TYPE>({batch, Hk, kv_len_in_blocks, _block_size * SV});
         } else {
             _wv_scratch_b.resize<DATA_TYPE>({batch, kv_len_in_blocks, Hk, _block_size * rnd_up(SV, _block_size)});
         }
@@ -2242,6 +2250,9 @@ struct AttentionExecutor : public PagedAttentionExecutor {
         // TODO: Support multiple batches. Currently only support B_seq is 1.
         if (xattention_threshold && q.size(0) > 1 && B_seq == 1) {
             sparse_attention_mask.resize(B_seq);
+            if (_helper.H != H || _helper.S != S || _helper.Hk != Hk) {
+                _xatt._xattn_gemm.clear();
+            }
             _xatt.init(B_token, H, 1, S, Hk, xattention_stride, xattention_block_size, q.m_dt);
             size_t seq_idx = 0;
             _xatt.estimate(q,

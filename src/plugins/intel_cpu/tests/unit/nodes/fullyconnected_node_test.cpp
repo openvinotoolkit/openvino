@@ -18,6 +18,7 @@
 #include "openvino/openvino.hpp"
 #include "openvino/runtime/exec_model_info.hpp"
 #include "openvino/runtime/intel_cpu/properties.hpp"
+#include "openvino/runtime/system_conf.hpp"
 #include "ov_ops/fully_connected_compressed.hpp"
 
 namespace ov::intel_cpu {
@@ -26,6 +27,9 @@ namespace {
 TEST(FullyConnectedCompressedFP16Test, IntegerOutputsPreserveCompressedWeightsAcrossShapeChanges) {
     if (!dnnl::impl::cpu::x64::mayiuse(dnnl::impl::cpu::x64::avx512_core_fp16)) {
         GTEST_SKIP() << "FP16 inference requires AVX512-FP16.";
+    }
+    if (ov::with_cpu_x86_avx512_core_amx_fp16()) {
+        GTEST_SKIP() << "Compressed FP16 fallback is used on CPUs without AMX-FP16.";
     }
     using Constant = ov::op::v0::Constant;
     ov::Core core;
