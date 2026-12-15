@@ -17,7 +17,7 @@ using namespace cldnn;
 
 const std::vector<std::shared_ptr<cldnn::ImplementationManager>>& Registry<pooling>::get_implementations() {
     static const std::vector<std::shared_ptr<ImplementationManager>> impls = {
-        OV_GPU_CREATE_INSTANCE_ONEDNN(onednn::PoolingImplementationManager, shape_types::static_shape, [](const program_node& node) {
+        OV_GPU_CREATE_INSTANCE_ONEDNN_INTEL(onednn::PoolingImplementationManager, shape_types::static_shape, [](const program_node& node) {
             const auto& in_layout = node.get_input_layout(0);
             const auto& out_layout = node.get_output_layout(0);
             // Disable this case due to sporadic hang for the following case:
