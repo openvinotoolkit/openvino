@@ -443,19 +443,19 @@ TEST_F(BagelCompiledModelTest, MaxLmVariantsEvictsLeastRecentlyUsed) {
 
     auto m1 = compiled->lm_variant(k1);
     auto m2 = compiled->lm_variant(k2);
-    EXPECT_EQ(recorder.calls.size(), 2u);
+    EXPECT_EQ(recorder.calls().size(), 2u);
     // Touch k1 so k2 becomes the least recently used variant
     EXPECT_EQ(compiled->lm_variant(k1)._ptr, m1._ptr);
-    EXPECT_EQ(recorder.calls.size(), 2u);
+    EXPECT_EQ(recorder.calls().size(), 2u);
 
     auto m3 = compiled->lm_variant(k3);
-    EXPECT_EQ(recorder.calls.size(), 3u);
+    EXPECT_EQ(recorder.calls().size(), 3u);
     EXPECT_TRUE(compiled->has_lm_variant(k1));
     EXPECT_FALSE(compiled->has_lm_variant(k2));
     EXPECT_TRUE(compiled->has_lm_variant(k3));
     EXPECT_EQ(compiled->lm_variant(k1)._ptr, m1._ptr);
     EXPECT_EQ(compiled->lm_variant(k3)._ptr, m3._ptr);
-    EXPECT_EQ(recorder.calls.size(), 3u);
+    EXPECT_EQ(recorder.calls().size(), 3u);
 }
 
 TEST_F(BagelCompiledModelTest, MaskFoldingNeedsSeveralGenerationTokens) {
