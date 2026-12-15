@@ -1055,7 +1055,7 @@ TEST(GroupQueryAttentionValues, padded_query_growing_cache_present_keeps_total_s
                                                      /*do_rotary*/ false,
                                                      /*rotary_interleaved*/ false);
     ASSERT_TRUE(gqa->has_query_seqlens());
-    ASSERT_FALSE(gqa->has_fixed_kv_capacity());
+    ASSERT_FALSE(gqa->has_static_kv_inputs());
 
     // Only present_key/present_value are checked, so only they are declared as Results: they don't depend on the
     // attention output, and Model::evaluate only evaluates a Result's ancestors.
@@ -1155,7 +1155,7 @@ TEST(GroupQueryAttentionValues, padded_query_growing_cache_present_keeps_total_s
                                                      /*do_rotary*/ false,
                                                      /*rotary_interleaved*/ false);
     ASSERT_TRUE(gqa->has_query_seqlens());
-    ASSERT_FALSE(gqa->has_fixed_kv_capacity());
+    ASSERT_FALSE(gqa->has_static_kv_inputs());
 
     ResultVector results{std::make_shared<op::v0::Result>(gqa->output(1)),
                          std::make_shared<op::v0::Result>(gqa->output(2))};
@@ -1368,7 +1368,7 @@ TEST(GroupQueryAttentionValues, padded_query_static_capacity_grows_and_sanitizes
 
     auto gqa = std::make_shared<GroupQueryAttention>(args, NUM_HEADS, KV_NUM_HEADS, 0.0f, false, false);
     ASSERT_TRUE(gqa->has_query_seqlens());
-    ASSERT_TRUE(gqa->has_fixed_kv_capacity());
+    ASSERT_TRUE(gqa->has_static_kv_inputs());
     ASSERT_EQ(gqa->get_output_partial_shape(1), (PartialShape{1, KV_NUM_HEADS, total_sequence_length, HEAD_SIZE}));
 
     ResultVector results{std::make_shared<op::v0::Result>(gqa->output(1)),
@@ -1425,7 +1425,7 @@ TEST(GroupQueryAttentionValues, padded_query_static_capacity_already_sufficient_
 
     auto gqa = std::make_shared<GroupQueryAttention>(args, NUM_HEADS, KV_NUM_HEADS, 0.0f, false, false);
     ASSERT_TRUE(gqa->has_query_seqlens());
-    ASSERT_TRUE(gqa->has_fixed_kv_capacity());
+    ASSERT_TRUE(gqa->has_static_kv_inputs());
     ASSERT_EQ(gqa->get_output_partial_shape(1), (PartialShape{1, KV_NUM_HEADS, past_rows, HEAD_SIZE}));
 
     ResultVector results{std::make_shared<op::v0::Result>(gqa->output(1)),
@@ -1475,7 +1475,7 @@ TEST(GroupQueryAttentionValues, padded_query_batched_static_capacity_sanitizes_u
 
     auto gqa = std::make_shared<GroupQueryAttention>(args, NUM_HEADS, KV_NUM_HEADS, 0.0f, false, false);
     ASSERT_TRUE(gqa->has_query_seqlens());
-    ASSERT_TRUE(gqa->has_fixed_kv_capacity());
+    ASSERT_TRUE(gqa->has_static_kv_inputs());
 
     ResultVector results{std::make_shared<op::v0::Result>(gqa->output(1)),
                          std::make_shared<op::v0::Result>(gqa->output(2))};
@@ -1517,7 +1517,7 @@ TEST(GroupQueryAttentionValues, padded_query_batched_dynamic_capacity_sanitizes_
 
     auto gqa = std::make_shared<GroupQueryAttention>(args, NUM_HEADS, KV_NUM_HEADS, 0.0f, false, false);
     ASSERT_TRUE(gqa->has_query_seqlens());
-    ASSERT_FALSE(gqa->has_fixed_kv_capacity());
+    ASSERT_FALSE(gqa->has_static_kv_inputs());
 
     ResultVector results{std::make_shared<op::v0::Result>(gqa->output(1)),
                          std::make_shared<op::v0::Result>(gqa->output(2))};
@@ -1539,7 +1539,7 @@ TEST(GroupQueryAttentionValues, padded_query_batched_dynamic_capacity_sanitizes_
 
 // resize_kv_to_capacity's no-op fold must trim an OVERSIZED buffer down to capacity, not just skip when the
 // buffer already covers it: batch 2 (triggers the batched writer) with a dynamic query sequence_length
-// (has_fixed_kv_capacity() is false even though K/V/past rows are all static) builds a 12-row Concat-grown
+// (has_static_kv_inputs() is false even though K/V/past rows are all static) builds a 12-row Concat-grown
 // buffer (8 past + 4 current) against a constant total_sequence_length=8, so present must still come out at
 // exactly 8 rows, not the unsliced 12.
 TEST(GroupQueryAttentionValues, padded_query_batched_oversized_buffer_still_trims_to_capacity) {
@@ -1563,7 +1563,7 @@ TEST(GroupQueryAttentionValues, padded_query_batched_oversized_buffer_still_trim
 
     auto gqa = std::make_shared<GroupQueryAttention>(args, NUM_HEADS, KV_NUM_HEADS, 0.0f, false, false);
     ASSERT_TRUE(gqa->has_query_seqlens());
-    ASSERT_FALSE(gqa->has_fixed_kv_capacity());
+    ASSERT_FALSE(gqa->has_static_kv_inputs());
 
     ResultVector results{std::make_shared<op::v0::Result>(gqa->output(1)),
                          std::make_shared<op::v0::Result>(gqa->output(2))};

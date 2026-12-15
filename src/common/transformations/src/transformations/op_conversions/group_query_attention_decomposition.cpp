@@ -674,7 +674,7 @@ ov::pass::GroupQueryAttentionDecomposition::construct_kvcache(
     // A preallocated cache (static capacity and step length, whatever the batch) is written in place. A
     // zero-capacity past (an absent ONNX past or an empty cache) has nothing to write into, so it grows by
     // concatenation instead. Same rule as the op's present shape inference.
-    const auto is_static_input = node->has_fixed_kv_capacity();
+    const auto is_static_input = node->has_static_kv_inputs();
 
     if (node->get_sliding_window_cache()) {
         // Windowed KV cache (capacity C, rolled with front eviction). end_before/end_after are the resident
@@ -873,7 +873,7 @@ ov::pass::GroupQueryAttentionDecomposition::construct_batched_kvcache(
     const auto one = register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{1}, {1}));
     const auto one_without_shape = register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{}, {1}));
     const auto kv_num_heads = node->get_kv_num_heads();
-    const auto is_static_input = node->has_fixed_kv_capacity();
+    const auto is_static_input = node->has_static_kv_inputs();
 
     KVCacheOutputs outputs;
     outputs.bias_col_offset = zero;

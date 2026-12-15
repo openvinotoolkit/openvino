@@ -530,7 +530,7 @@ void GroupQueryAttention::validate_and_infer_types() {
     const bool dynamic_kv_len = key_ps.rank().is_static() && key_ps[2].is_dynamic();
     // A fixed capacity still grows for query_seqlens if total_sequence_length exceeds it.
     if ((!m_sliding_window_cache || empty_past) && !is_shared_kv() &&
-        (!has_fixed_kv_capacity() || (!m_sliding_window_cache && has_query_seqlens()))) {
+        (!has_static_kv_inputs() || (!m_sliding_window_cache && has_query_seqlens()))) {
         if (!m_sliding_window_cache && has_query_seqlens()) {
             // present capacity is max(past_rows, total_sequence_length) for a padded chunk (CheckInputs in
             // onnxruntime/contrib_ops/cpu/bert/group_query_attention_helper.h), including an empty (0-row) past --
@@ -602,7 +602,7 @@ bool GroupQueryAttention::has_independent_kv_length() const {
     return !packed_qkv && key_ps.rank().is_static() && key_ps.rank().get_length() == 4 && key_ps[2].is_dynamic();
 }
 
-bool GroupQueryAttention::has_fixed_kv_capacity() const {
+bool GroupQueryAttention::has_static_kv_inputs() const {
     const auto& past_ps = get_input_partial_shape(static_cast<size_t>(GroupQueryAttentionInputs::PAST_KEY));
     const auto& query_ps = get_input_partial_shape(static_cast<size_t>(GroupQueryAttentionInputs::QUERY));
     const auto& key_ps = get_input_partial_shape(static_cast<size_t>(GroupQueryAttentionInputs::KEY));
@@ -615,7 +615,7 @@ bool GroupQueryAttention::has_fixed_kv_capacity() const {
 }
 
 GroupQueryAttentionPresentKV GroupQueryAttention::get_effective_present_kv() const {
-    const bool applies = !m_sliding_window_cache && !has_query_seqlens() && !is_shared_kv() && has_fixed_kv_capacity();
+    const bool applies = !m_sliding_window_cache && !has_query_seqlens() && !is_shared_kv() && has_static_kv_inputs();
     return applies ? m_present_kv : GroupQueryAttentionPresentKV::AUTO;
 }
 

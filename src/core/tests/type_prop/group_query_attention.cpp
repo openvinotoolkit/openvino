@@ -828,7 +828,7 @@ TEST(type_prop, group_query_attention_fixed_capacity_with_dynamic_batch) {
     args[3] = std::make_shared<Parameter>(element::f32, PartialShape{-1, 2, 5, 8});
     args[4] = std::make_shared<Parameter>(element::f32, PartialShape{-1, 2, 5, 8});
     const auto op = std::make_shared<op::internal::GroupQueryAttention>(args, 6, 2, 1.0f, false, false);
-    EXPECT_TRUE(op->has_fixed_kv_capacity());
+    EXPECT_TRUE(op->has_static_kv_inputs());
     EXPECT_EQ(op->get_output_partial_shape(1), (PartialShape{-1, 2, 5, 8}));
 }
 
@@ -893,11 +893,11 @@ TEST(type_prop, group_query_attention_growing_cache_has_no_fixed_capacity) {
     dynamic_past[3] = std::make_shared<Parameter>(element::f32, PartialShape{1, 2, -1, 8});
     dynamic_past[4] = std::make_shared<Parameter>(element::f32, PartialShape{1, 2, -1, 8});
     EXPECT_FALSE(std::make_shared<op::internal::GroupQueryAttention>(dynamic_past, 6, 2, 1.0f, false, false)
-                     ->has_fixed_kv_capacity());
+                     ->has_static_kv_inputs());
     auto dynamic_step = make_valid_gqa_args();
     dynamic_step[0] = std::make_shared<Parameter>(element::f32, PartialShape{1, 6, -1, 8});
     EXPECT_FALSE(std::make_shared<op::internal::GroupQueryAttention>(dynamic_step, 6, 2, 1.0f, false, false)
-                     ->has_fixed_kv_capacity());
+                     ->has_static_kv_inputs());
 }
 
 TEST(type_prop, group_query_attention_seqlens_k_must_match_batch) {
@@ -974,7 +974,7 @@ TEST(type_prop, group_query_attention_query_seqlens_fixed_capacity_grows_to_tota
     grows[4] = std::make_shared<Parameter>(element::f32, PartialShape{1, 2, 8, 8});
     grows[6] = Constant::create(element::i32, Shape{}, {12});
     const auto grown = std::make_shared<op::internal::GroupQueryAttention>(grows, 6, 2, 1.0f, false, false);
-    EXPECT_TRUE(grown->has_fixed_kv_capacity());
+    EXPECT_TRUE(grown->has_static_kv_inputs());
     EXPECT_EQ(grown->get_output_partial_shape(1), (PartialShape{1, 2, 12, 8}));
 
     auto fits = grows;

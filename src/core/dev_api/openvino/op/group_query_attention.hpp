@@ -192,7 +192,7 @@ public:
     // True when present keeps the past buffer's own capacity (a preallocated cache written in place): the past is
     // non-empty and the past, query and key sequence lengths are static. Batch and head dimensions do not matter.
     // Shape inference and the decomposition both use it, so the inferred and the decomposed present agree.
-    bool has_fixed_kv_capacity() const;
+    bool has_static_kv_inputs() const;
     // Logit soft-capping (Gemma-style): when > 0, scaled scores become softcap * tanh(score / softcap)
     // before the attention bias/mask and softmax. 0 disables it (the ONNX frontend maps ORT's "<= 0 disables" to 0).
     float get_softcap() const {
