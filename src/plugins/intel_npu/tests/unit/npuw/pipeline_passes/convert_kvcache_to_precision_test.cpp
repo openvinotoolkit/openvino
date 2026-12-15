@@ -1137,13 +1137,13 @@ TEST_F(ConvertKVCacheToPrecisionPassTest, IntegerKVCacheWithKeptSdpaIsRejected) 
     for (const auto kv_type : {ov::element::i8, ov::element::u8}) {
         RecordingFactory recorder;
         ov::AnyMap props = make_kv_precision_props(kv_type);
-        props["NPUW_ATTN_DECOMPOSE_SDPA"] = "NO";
+        props["NPUW_LLM_ATTN_DECOMPOSE_SDPA"] = "NO";
         try {
             create_compiled_model(props, recorder);
-            FAIL() << "Expected an exception for " << kv_type << " KV-cache with NPUW_ATTN_DECOMPOSE_SDPA=NO";
+            FAIL() << "Expected an exception for " << kv_type << " KV-cache with NPUW_LLM_ATTN_DECOMPOSE_SDPA=NO";
         } catch (const ov::Exception& ex) {
             const std::string msg = ex.what();
-            EXPECT_NE(msg.find("NPUW_ATTN_DECOMPOSE_SDPA"), std::string::npos) << msg;
+            EXPECT_NE(msg.find("NPUW_LLM_ATTN_DECOMPOSE_SDPA"), std::string::npos) << msg;
         }
     }
 }

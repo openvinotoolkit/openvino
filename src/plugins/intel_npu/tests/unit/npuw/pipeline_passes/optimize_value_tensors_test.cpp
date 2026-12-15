@@ -274,14 +274,14 @@ TEST_F(OptimizeValueTensorsPassTest, SharedGqaConcatGenerateValueIsTransposedOnc
     }
 }
 
-// With NPUW_ATTN_DECOMPOSE_SDPA=NO SDPA is kept in the generate model only; prefill is always decomposed.
+// With NPUW_LLM_ATTN_DECOMPOSE_SDPA=NO SDPA is kept in the generate model only; prefill is always decomposed.
 TEST_F(OptimizeValueTensorsPassTest, DecomposeSdpaOffKeepsSdpaInGenerateOnly) {
     RecordingFactory recorder;
     std::unique_ptr<ov::npuw::LLMCompiledModel> compiled;
 
-    ASSERT_NO_THROW(
-        compiled = create_compiled_model({{"NPUW_LLM_OPTIMIZE_V_TENSORS", "YES"}, {"NPUW_ATTN_DECOMPOSE_SDPA", "NO"}},
-                                         recorder));
+    ASSERT_NO_THROW(compiled = create_compiled_model(
+                        {{"NPUW_LLM_OPTIMIZE_V_TENSORS", "YES"}, {"NPUW_LLM_ATTN_DECOMPOSE_SDPA", "NO"}},
+                        recorder));
     ASSERT_NE(compiled, nullptr);
 
     const auto& generate = require_sub_model_containing(recorder, "_kv");
@@ -394,12 +394,12 @@ TEST_F(OptimizeValueTensorsPassTest, DecomposeSdpaOffIsRejectedForWhisper) {
     RecordingFactory recorder;
     try {
         create_whisper_compiled_model(
-            {{"NPUW_WHISPER", "YES"}, {"NPUW_WHISPER_EOS_TOKEN", "42"}, {"NPUW_ATTN_DECOMPOSE_SDPA", "NO"}},
+            {{"NPUW_WHISPER", "YES"}, {"NPUW_WHISPER_EOS_TOKEN", "42"}, {"NPUW_LLM_ATTN_DECOMPOSE_SDPA", "NO"}},
             recorder);
-        FAIL() << "Expected an exception for Whisper with NPUW_ATTN_DECOMPOSE_SDPA=NO";
+        FAIL() << "Expected an exception for Whisper with NPUW_LLM_ATTN_DECOMPOSE_SDPA=NO";
     } catch (const ov::Exception& ex) {
         const std::string msg = ex.what();
-        EXPECT_NE(msg.find("NPUW_ATTN_DECOMPOSE_SDPA"), std::string::npos) << msg;
+        EXPECT_NE(msg.find("NPUW_LLM_ATTN_DECOMPOSE_SDPA"), std::string::npos) << msg;
     }
 }
 

@@ -297,8 +297,7 @@ void convert_prefill_inputs_to_f16(std::shared_ptr<ov::Model>& model, const ov::
 
 void split_llm_properties(const ov::AnyMap& properties, ov::AnyMap& llm_properties, ov::AnyMap& other_properties) {
     for (auto it = properties.begin(); it != properties.end(); ++it) {
-        if (it->first.find("NPUW_LLM") != it->first.npos || it->first.find("NPUW_WHISPER") != it->first.npos ||
-            it->first == "NPUW_ATTN_DECOMPOSE_SDPA") {
+        if (it->first.find("NPUW_LLM") != it->first.npos || it->first.find("NPUW_WHISPER") != it->first.npos) {
             llm_properties.insert(*it);
         } else {
             other_properties.insert(*it);
@@ -1167,16 +1166,16 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
                     "Use a STATIC, PYRAMID or HFA attention hint, or an f16 KV-cache.");
 
     // TODO: integer KV-cache compression does not support SDPA kept as a single node yet.
-    const bool decompose_sdpa = m_cfg.get<::intel_npu::NPUW_ATTN_DECOMPOSE_SDPA>();
+    const bool decompose_sdpa = m_cfg.get<::intel_npu::NPUW_LLM_ATTN_DECOMPOSE_SDPA>();
     OPENVINO_ASSERT(!kv_cache_integer_storage || decompose_sdpa,
                     "KV-cache precision ",
                     kv_kache_storage_type,
-                    " is not supported with NPUW_ATTN_DECOMPOSE_SDPA=NO: integer KV-cache compression needs "
-                    "the unrolled (decomposed) SDPA. Enable NPUW_ATTN_DECOMPOSE_SDPA or use an f16 KV-cache.");
+                    " is not supported with NPUW_LLM_ATTN_DECOMPOSE_SDPA=NO: integer KV-cache compression needs "
+                    "the unrolled (decomposed) SDPA. Enable NPUW_LLM_ATTN_DECOMPOSE_SDPA or use an f16 KV-cache.");
 
     // TODO: Whisper does not support SDPA kept as a single node yet (cross-attention V layout).
     OPENVINO_ASSERT(!m_is_whisper || decompose_sdpa,
-                    "NPUW_ATTN_DECOMPOSE_SDPA=NO is not supported for Whisper models.");
+                    "NPUW_LLM_ATTN_DECOMPOSE_SDPA=NO is not supported for Whisper models.");
 
     const bool optimize_v_tensors = m_cfg.get<::intel_npu::NPUW_LLM_OPTIMIZE_V_TENSORS>();
     if (optimize_v_tensors) {
@@ -2283,7 +2282,7 @@ void ov::npuw::LLMCompiledModel::implement_properties() {
                           BIND(npuw::llm::generate_attn_hint, NPUW_LLM_GENERATE_ATTENTION_HINT, getString),
                           BIND(npuw::llm::shared_lm_head, NPUW_LLM_SHARED_HEAD, get),
                           BIND(npuw::llm::propagate_slice_up, NPUW_LLM_PROPAGATE_SLICE_UP, get),
-                          BIND(npuw::llm::decompose_sdpa, NPUW_ATTN_DECOMPOSE_SDPA, get),
+                          BIND(npuw::llm::decompose_sdpa, NPUW_LLM_ATTN_DECOMPOSE_SDPA, get),
                           BIND(npuw::llm::kv_cache_compression, NPUW_LLM_KV_CACHE_COMPRESSION, get),
                           BIND(npuw::whisper::enabled, NPUW_WHISPER, get),
                           BIND(npuw::whisper::whisper_eos_token, NPUW_WHISPER_EOS_TOKEN, get),
