@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-16-06-17-10-000-49730507566",
+  "timestamp": "2026-12-16T06:17:10Z",
+  "run_id": "49730507566",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49730507566",
+  "workflow_name": "Linux (Ubuntu 24.04, Python 3.12)",
+  "pr_number": "40406",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40406",
+  "author": "v-Golubev",
+  "category": "Code Issue",
+  "title": "Build fails: undeclared OV_CAPTURE_CPY_AND_THIS lambda capture (macro not defined in master)",
+  "signature": "'OV_CAPTURE_CPY_AND_THIS' was not declared in this scope|Code Issue",
+  "signature_hash": "dd17ac9a421ab56a",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build / Build",
+      "conclusion": "failure",
+      "symptom": "GCC fails compiling intel_gpu fuse_moe_scatter_reduce.cpp: OV_CAPTURE_CPY_AND_THIS undeclared, then cascading 'not captured' errors; ninja stops"
+    },
+    {
+      "name": "ci/gha_overall_status_ubuntu_24",
+      "conclusion": "failure",
+      "symptom": "Check status of all jobs exits 1 because Build failed (no independent failure)"
+    }
+  ],
+  "key_errors": [
+    "fuse_moe_scatter_reduce.cpp:40:43: error: ‘OV_CAPTURE_CPY_AND_THIS’ was not declared in this scope",
+    "fuse_moe_scatter_reduce.cpp:42:36: error: ‘this’ was not captured for this lambda function",
+    "fuse_moe_scatter_reduce.cpp:46:84: error: ‘data_m’ is not captured",
+    "ninja: build stopped: subcommand failed."
+  ],
+  "root_cause": "The PR adds src/plugins/intel_gpu/src/plugin/transformations/fuse_moe_scatter_reduce.cpp whose MatcherPass callback is declared with the capture [OV_CAPTURE_CPY_AND_THIS] (line 40). That macro is not defined anywhere on master (same signature as earlier recorded occurrences), so the capture list is parsed as an unknown identifier. As a result neither this nor the matcher locals are captured, which yields the cascading errors at lines 42-48. The failure is deterministic and a restart cannot fix it.",
+  "reproduction_steps": "Build target openvino_intel_gpu_plugin on the merge-group commit (ninja src/plugins/intel_gpu/CMakeFiles/openvino_intel_gpu_plugin.dir/src/plugin/transformations/fuse_moe_scatter_reduce.cpp.o) with GCC, C++20.",
+  "recommended_actions": [
+    "In fuse_moe_scatter_reduce.cpp line 40 replace [OV_CAPTURE_CPY_AND_THIS] with an explicit capture such as [=, this] (idiom used elsewhere on master) unless the PR that defines the macro is already merged.",
+    "Rebase the PR on current master and verify with git grep -n OV_CAPTURE_CPY_AND_THIS -- src that the macro is defined before re-queueing.",
+    "Do not re-run the failed job: the failure is deterministic."
+  ],
+  "prevention_strategies": "Before using capture helper macros in a MatcherPass callback, confirm they exist on the base branch. Rebase onto master before entering the merge queue.",
+  "historical_context": "Pattern dd17ac9a421ab56a has been recorded 25 times since 2026-12-09 across several PRs (including earlier merge-group runs for this same PR 40406). No fix is recorded on master yet."
+}
