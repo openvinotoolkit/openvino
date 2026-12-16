@@ -238,21 +238,19 @@ IODescriptor createIODescriptorFromLevelZero(const uint32_t indexUsedByDriver,
                        ZE_MAX_GRAPH_ARGUMENT_DIMENSIONS_SIZE);
     }
 
-    return createIODescriptor(indexUsedByDriver,
-                              {.name = safeStringFromFixedBuffer(arg.name,
-                                                                 ZE_MAX_GRAPH_ARGUMENT_NAME,
-                                                                 "name",
-                                                                 indexUsedByDriver),
-                               .debugFriendlyName = safeStringFromFixedBuffer(arg.debug_friendly_name,
-                                                                              ZE_MAX_GRAPH_ARGUMENT_NAME,
-                                                                              "debug_friendly_name",
-                                                                              indexUsedByDriver),
-                               .associatedTensorNames = std::move(associatedTensorNames),
-                               .precision = zeroUtils::toOVElementType(arg.devicePrecision),
-                               .shapeFromCompiler = ov::Shape(arg.dims, arg.dims + arg.dims_count),
-                               .isInput = arg.type == ZE_GRAPH_ARGUMENT_TYPE_INPUT,
-                               .supportsDynamicStrides = readSupportsDynamicStrides(arg.pNext)},
-                              getIrShapeView(metadata));
+    return createIODescriptor(
+        indexUsedByDriver,
+        {.name = safeStringFromFixedBuffer(arg.name, ZE_MAX_GRAPH_ARGUMENT_NAME, "name", indexUsedByDriver),
+         .debugFriendlyName = safeStringFromFixedBuffer(arg.debug_friendly_name,
+                                                        ZE_MAX_GRAPH_ARGUMENT_NAME,
+                                                        "debug_friendly_name",
+                                                        indexUsedByDriver),
+         .associatedTensorNames = std::move(associatedTensorNames),
+         .precision = zeroUtils::toOVElementType(arg.devicePrecision),
+         .shapeFromCompiler = ov::Shape(arg.dims, arg.dims + arg.dims_count),
+         .isInput = arg.type == ZE_GRAPH_ARGUMENT_TYPE_INPUT,
+         .supportsDynamicStrides = readSupportsDynamicStrides(arg.pNext)},
+        getIrShapeView(metadata));
 }
 
 IODescriptor createIODescriptorFromLevelZero(const uint32_t indexUsedByDriver,
@@ -847,8 +845,9 @@ void ZeGraphExtWrappers::getMetadataFromProperties3(ze_graph_handle_t graphHandl
             _logger.debug("getMetadataFromProperties3 - perform pfnGraphGetArgumentMetadata");
             ze_graph_argument_metadata_t metadata = {};
             metadata.stype = ZE_STRUCTURE_TYPE_GRAPH_ARGUMENT_METADATA;
-            const auto result =
-                _zeroInitStruct->getGraphDdiTable().pfnGraphGetArgumentMetadata(graphHandle, indexUsedByDriver, &metadata);
+            const auto result = _zeroInitStruct->getGraphDdiTable().pfnGraphGetArgumentMetadata(graphHandle,
+                                                                                                indexUsedByDriver,
+                                                                                                &metadata);
             THROW_ON_FAIL_FOR_LEVELZERO_EXT("pfnGraphGetArgumentMetadata", result, _zeroInitStruct->getGraphDdiTable());
             optionalMetadata = metadata;
         }
