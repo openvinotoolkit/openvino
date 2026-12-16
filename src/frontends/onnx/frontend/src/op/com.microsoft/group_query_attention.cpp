@@ -277,7 +277,8 @@ ov::OutputVector group_query_attention(const ov::frontend::onnx::Node& node) {
     // ORT sizes a preallocated past's present as max(past_rows, total_sequence_length): kept in place or grown by the
     // new rows, a runtime choice. The declared present_key length tells which one the model expects; any other declared
     // length gets ORT's runtime-sized present. The op applies it only where it matters (see
-    // GroupQueryAttentionPresentKV).
+    // GroupQueryAttentionPresentKV). An absent past is an empty rank-1 Constant by now, so static_rows() fails and
+    // the result is AUTO.
     const auto present_kv = [&] {
         using PresentKV = internal::GroupQueryAttentionPresentKV;
         const auto declared = node.get_output_partial_shape(1);

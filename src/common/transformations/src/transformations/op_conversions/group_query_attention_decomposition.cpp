@@ -146,39 +146,6 @@ ov::OutputVector ov::pass::GroupQueryAttentionDecomposition::decompose(
     }
     auto seqlens_k = get_input(GQAInputs::SEQLENS_K);
 
-    // A present longer than the preallocated past: pad the past to the present length, so the new rows are scattered
-    // in place below and the padded buffer is present itself (one copy, no trim). GROWING adds kv_sequence_length rows;
-    // RUNTIME adds max(total_sequence_length - past_rows, 0), i.e. ONNX Runtime's max(past_rows,
-    // total_sequence_length).
-    const auto present_kv = node->get_effective_present_kv();
-    if (present_kv != ov::op::internal::GroupQueryAttentionPresentKV::AUTO) {
-        const auto past_rows = past_key.get_partial_shape()[2].get_length();
-        const auto pads_begin = register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{4}, {0, 0, 0, 0}));
-        ov::Output<ov::Node> pads_end;
-        if (present_kv == ov::op::internal::GroupQueryAttentionPresentKV::GROWING) {
-            const auto headroom = node->get_output_partial_shape(1)[2].get_length() - past_rows;
-            pads_end = register_new_node(
-                v0::Constant::create(ov::element::i64, ov::Shape{4}, std::vector<int64_t>{0, 0, headroom, 0}));
-        } else {
-            const auto total = register_new_node<v1::Reshape>(
-                register_new_node<v0::Convert>(get_input(GQAInputs::TOTAL_SEQUENCE_LENGTH), ov::element::i64),
-                register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{1}, {1})),
-                false);
-            const auto headroom = register_new_node<v1::Maximum>(
-                register_new_node<v1::Subtract>(
-                    total,
-                    register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{1}, {past_rows}))),
-                register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{1}, {0})));
-            pads_end = register_new_node<v0::Concat>(
-                ov::OutputVector{register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{2}, {0, 0})),
-                                 headroom,
-                                 register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{1}, {0}))},
-                0);
-        }
-        past_key = register_new_node<v12::Pad>(past_key, pads_begin, pads_end, ov::op::PadMode::CONSTANT);
-        past_value = register_new_node<v12::Pad>(past_value, pads_begin, pads_end, ov::op::PadMode::CONSTANT);
-    }
-
     const auto metadata = create_metadata();
 
     // Quantized KV cache (com.microsoft spec): past/present KV are i8/u8/f8e4m3 and are dequantized before the
@@ -647,11 +614,52 @@ ov::Output<ov::Node> ov::pass::GroupQueryAttentionDecomposition::resize_kv_to_ca
     return register_new_node<v0::Concat>(ov::OutputVector{trimmed, filler}, 2)->output(0);
 }
 
+// A present longer than the preallocated past: pad the past to the present length, so the new rows are scattered
+// in place and the padded buffer is present itself (one copy, no trim). GROWING adds kv_sequence_length rows;
+// RUNTIME adds max(total_sequence_length - past_rows, 0), i.e. ONNX Runtime's max(past_rows, total_sequence_length).
+// Applied by the default KV-cache writers only, so a plugin override (e.g. StatelessKV) receives the unpadded past.
+std::pair<ov::Output<ov::Node>, ov::Output<ov::Node>> ov::pass::GroupQueryAttentionDecomposition::pad_past_to_present(
+    const std::shared_ptr<ov::op::internal::GroupQueryAttention>& node,
+    const ov::Output<ov::Node>& past_key,
+    const ov::Output<ov::Node>& past_value) {
+    const auto present_kv = node->get_effective_present_kv();
+    if (present_kv == ov::op::internal::GroupQueryAttentionPresentKV::AUTO) {
+        return {past_key, past_value};
+    }
+    const auto past_rows = past_key.get_partial_shape()[2].get_length();
+    const auto pads_begin = register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{4}, {0, 0, 0, 0}));
+    ov::Output<ov::Node> pads_end;
+    if (present_kv == ov::op::internal::GroupQueryAttentionPresentKV::GROWING) {
+        const auto headroom = node->get_output_partial_shape(1)[2].get_length() - past_rows;
+        pads_end = register_new_node(
+            v0::Constant::create(ov::element::i64, ov::Shape{4}, std::vector<int64_t>{0, 0, headroom, 0}));
+    } else {
+        const auto total = register_new_node<v1::Reshape>(
+            register_new_node<v0::Convert>(node->input_value(static_cast<size_t>(
+                                               ov::op::internal::GroupQueryAttentionInputs::TOTAL_SEQUENCE_LENGTH)),
+                                           ov::element::i64),
+            register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{1}, {1})),
+            false);
+        const auto headroom = register_new_node<v1::Maximum>(
+            register_new_node<v1::Subtract>(
+                total,
+                register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{1}, {past_rows}))),
+            register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{1}, {0})));
+        pads_end = register_new_node<v0::Concat>(
+            ov::OutputVector{register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{2}, {0, 0})),
+                             headroom,
+                             register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{1}, {0}))},
+            0);
+    }
+    return {register_new_node<v12::Pad>(past_key, pads_begin, pads_end, ov::op::PadMode::CONSTANT),
+            register_new_node<v12::Pad>(past_value, pads_begin, pads_end, ov::op::PadMode::CONSTANT)};
+}
+
 ov::pass::GroupQueryAttentionDecomposition::KVCacheOutputs
 ov::pass::GroupQueryAttentionDecomposition::construct_kvcache(
     const std::shared_ptr<ov::op::internal::GroupQueryAttention>& node,
-    const ov::Output<ov::Node>& past_key,
-    const ov::Output<ov::Node>& past_value,
+    const ov::Output<ov::Node>& orig_past_key,
+    const ov::Output<ov::Node>& orig_past_value,
     const ov::Output<ov::Node>& key,
     const ov::Output<ov::Node>& value,
     const ov::Output<ov::Node>& seqlens_1d,
@@ -659,6 +667,9 @@ ov::pass::GroupQueryAttentionDecomposition::construct_kvcache(
     const std::shared_ptr<ov::Node>& past_seqlen,
     const ov::Output<ov::Node>& current_seqlen_scalar,
     [[maybe_unused]] KVCacheMetadata& metadata) {
+    const auto padded_past = pad_past_to_present(node, orig_past_key, orig_past_value);
+    const auto& past_key = padded_past.first;
+    const auto& past_value = padded_past.second;
     const auto zero = register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{1}, {0}));
     const auto zero_without_shape = register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{}, {0}));
     const auto one = register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{1}, {1}));
@@ -867,14 +878,17 @@ ov::pass::GroupQueryAttentionDecomposition::construct_kvcache(
 ov::pass::GroupQueryAttentionDecomposition::KVCacheOutputs
 ov::pass::GroupQueryAttentionDecomposition::construct_batched_kvcache(
     const std::shared_ptr<ov::op::internal::GroupQueryAttention>& node,
-    const ov::Output<ov::Node>& past_key,
-    const ov::Output<ov::Node>& past_value,
+    const ov::Output<ov::Node>& orig_past_key,
+    const ov::Output<ov::Node>& orig_past_value,
     const ov::Output<ov::Node>& key,
     const ov::Output<ov::Node>& value,
     const std::shared_ptr<ov::Node>& kv_past_b,
     const std::shared_ptr<ov::Node>& kv_rows,
     const std::shared_ptr<ov::Node>& total_b,
     [[maybe_unused]] KVCacheMetadata& metadata) {
+    const auto padded_past = pad_past_to_present(node, orig_past_key, orig_past_value);
+    const auto& past_key = padded_past.first;
+    const auto& past_value = padded_past.second;
     const auto zero = register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{1}, {0}));
     const auto zero_without_shape = register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{}, {0}));
     const auto one = register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{1}, {1}));
