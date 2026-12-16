@@ -1006,9 +1006,12 @@ public:
             return false;
         }
 
-        dnn_stream.wait();
-
         auto& stream = instance.get_network().get_stream();
+        // An in-order queue orders the slot uploads after the kernels still reading the evicted slot
+        if (!moe_otd::optimized_load() || stream.get_queue_type() != QueueTypes::in_order) {
+            dnn_stream.wait();
+        }
+
         auto& dnnl_weights = _dnnl_weights[expert_no];
         auto lru_expert_no = static_cast<int64_t>(
             _weight_provider->acquire_one(static_cast<uint32_t>(expert_no), get_routed_inputs(instance), get_slot_views(instance), stream));
@@ -2563,6 +2566,18 @@ public:
         expert_mask_cpu expert_mask;
         get_expert_mask_from_gpu(config, topk_id_mem, stream, expert_mask, token_num);
 
+        // Experts with tokens, in execution order, so that the next ones can be read while one computes
+        std::vector<uint32_t> active;
+        const size_t read_ahead = _weight_provider->is_offloaded() && moe_otd::optimized_load() ? moe_otd::read_ahead_experts : 0;
+        if (read_ahead > 0) {
+            for (size_t e = 0; e < std::min<size_t>(config.num_expert, expert_mask.pred_flag.size()); e++) {
+                if (expert_mask.pred_flag[e] != 0) {
+                    active.push_back(static_cast<uint32_t>(e));
+                }
+            }
+        }
+        size_t active_pos = 0;
+
         for (size_t expert_no = 0; expert_no < config.num_expert; expert_no++) {
             if (expert_no >= expert_mask.pred_flag.size()) {
                 OPENVINO_THROW("expert_no=", expert_no, " is out of bounds");
@@ -2626,6 +2641,13 @@ public:
                                          {static_cast<size_t>(n_token), static_cast<size_t>(_hidden_size)},
                                          {1, lws_size},
                                          true /*instance.needs_completion_event()*/);
+
+            if (read_ahead > 0) {
+                ++active_pos;
+                for (size_t next = active_pos; next < std::min(active.size(), active_pos + read_ahead); next++) {
+                    _weight_provider->prefetch(active[next], get_routed_inputs(instance), get_slot_views(instance));
+                }
+            }
         }
 
         return result_event;

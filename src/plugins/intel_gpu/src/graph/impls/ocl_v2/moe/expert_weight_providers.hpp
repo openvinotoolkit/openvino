@@ -76,6 +76,7 @@ public:
                                                             const RoutedWeightViews& slot_buffers,
                                                             cldnn::stream& stream) override;
     size_t acquire_one(uint32_t expert, const RoutedWeightViews& inputs, const RoutedWeightViews& slots, cldnn::stream& stream) override;
+    void prefetch(uint32_t expert, const RoutedWeightViews& inputs, const RoutedWeightViews& slots) override;
 
     LRUCache& cache() {
         return *_cache;
@@ -88,7 +89,7 @@ public:
 private:
     // The engine may re-allocate an internal buffer, and then the experts loaded into it are gone
     void reset_cache_if_slots_changed(const RoutedWeightViews& slots);
-    void load(uint32_t expert, size_t slot, const RoutedWeightViews& inputs, const RoutedWeightViews& slots, cldnn::stream& stream);
+    std::vector<moe_otd::SlicedTensor> sliced_tensors(const RoutedWeightViews& inputs, const RoutedWeightViews& slots) const;
 
     size_t _capacity = 0;
     cldnn::MOECompressed::Config _config{};
@@ -96,6 +97,7 @@ private:
     std::filesystem::path _weights_path;
     std::shared_ptr<LRUCache> _cache;
     moe_otd::ParallelWeightReader _weight_reader;
+    moe_otd::ExpertLoader _loader{_weight_reader};
     bool _bound = false;
     // Handles of the slot buffers the LRU describes, compared only to detect a re-allocation
     std::vector<const void*> _slot_handles;

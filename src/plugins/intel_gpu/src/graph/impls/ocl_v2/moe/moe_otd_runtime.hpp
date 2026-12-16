@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -15,6 +16,8 @@
 #include "intel_gpu/runtime/stream.hpp"
 #include "lru_cache.hpp"
 #include "openvino/util/parallel_io.hpp"
+#include "openvino/util/weight_file_reader.hpp"
+#include "openvino/util/weight_read_queue.hpp"
 
 namespace ov::intel_gpu::ocl::moe_otd {
 
@@ -35,13 +38,22 @@ struct OtdPerfCounters {
 };
 
 OtdPerfCounters* get_perf_counters();
+// MOE_OTD_LOAD=default (unset) | optimized. Optimized loads experts through ExpertLoader and reads the file through
+// ov::util::WeightFileReader, tuned by MOE_OTD_WEIGHT_IO and MOE_OTD_READ_QUEUE, which the default mode ignores.
+bool optimized_load();
+// MOE_OTD_WEIGHT_IO=buffered (unset) | direct
+ov::util::WeightFileReader::Mode weight_io_mode();
+// MOE_OTD_READ_QUEUE=<concurrent reads>, 8 when unset; 0 reads on the calling thread
+size_t read_queue_depth();
+// Experts whose reads the per-expert loop starts while an earlier one computes, in optimized mode
+constexpr size_t read_ahead_experts = 2;
 
 class ParallelWeightReader {
 public:
     explicit ParallelWeightReader(const std::filesystem::path& weights_path) : _weights_path(weights_path) {}
 
     ~ParallelWeightReader() {
-        if (_opened) {
+        if (_opened && !_reader && !_queue) {
             ov::util::close_file_handle(_shared_handle);
         }
     }
@@ -60,22 +72,54 @@ public:
 
     void read(char* dst, size_t size, size_t file_offset) {
         ensure_open();
+        if (_queue) {
+            _queue->submit(dst, size, file_offset, ov::util::WeightReadQueue::Priority::URGENT).wait();
+            return;
+        }
+        if (_reader) {
+            _reader->read(dst, size, file_offset);
+            return;
+        }
         if (!ov::util::positional_read(_shared_handle, dst, size, file_offset)) {
             OPENVINO_THROW("Failed to read enough bytes from OTD weight file");
         }
     }
 
+    /// Without a queue the read completes before returning; @p dst must outlive the returned handle.
+    ov::util::WeightReadQueue::Handle submit(char* dst, size_t size, size_t file_offset, bool urgent) {
+        ensure_open();
+        if (_queue) {
+            return _queue->submit(dst, size, file_offset, urgent ? ov::util::WeightReadQueue::Priority::URGENT : ov::util::WeightReadQueue::Priority::NORMAL);
+        }
+        read(dst, size, file_offset);
+        return {};
+    }
+
 private:
     void ensure_open() {
-        if (!_opened) {
-            std::streamoff file_size = 0;
-            ov::util::get_file_handle_and_size(_weights_path, 0, _shared_handle, file_size);
-            _file_size = static_cast<size_t>(file_size);
+        std::call_once(_open_once, [this] {
+            if (!optimized_load()) {
+                std::streamoff file_size = 0;
+                ov::util::get_file_handle_and_size(_weights_path, 0, _shared_handle, file_size);
+                _file_size = static_cast<size_t>(file_size);
+            } else if (const auto depth = read_queue_depth()) {
+                ov::util::WeightReadQueue::Options options;
+                options.mode = weight_io_mode();
+                options.max_inflight = depth;
+                _queue = ov::util::WeightReadQueue::shared(_weights_path, options);
+                _file_size = _queue->size();
+            } else {
+                _reader = std::make_unique<ov::util::WeightFileReader>(_weights_path, weight_io_mode());
+                _file_size = _reader->size();
+            }
             _opened = true;
-        }
+        });
     }
 
     std::filesystem::path _weights_path;
+    std::once_flag _open_once;
+    std::unique_ptr<ov::util::WeightFileReader> _reader;
+    std::shared_ptr<ov::util::WeightReadQueue> _queue;
     ov::FileHandle _shared_handle{};
     size_t _file_size = 0;
     bool _opened = false;
@@ -93,5 +137,51 @@ struct SlicedTensor {
 /// Slices are read from the weights file as stored, or copied on the device from `source`. The file reads are complete on return;
 /// the device copies are not waited for on an in-order queue, where the kernels that read the slots are enqueued after them.
 void fill_weights_memory(cldnn::stream& exec_stream, ParallelWeightReader& weight_reader, const std::vector<SlicedTensor>& tensors, size_t index, size_t slot);
+
+/// Loads expert slices into slot buffers. File slices are read into reusable host staging chunks and uploaded from there.
+/// On an in-order stream uploads are not waited for, since the kernels enqueued later read the slots after them, and a
+/// chunk is reused only once its upload completed. On other streams every copy is waited for.
+class ExpertLoader {
+public:
+    explicit ExpertLoader(ParallelWeightReader& reader) : _reader(reader) {}
+    ~ExpertLoader();
+
+    ExpertLoader(const ExpertLoader&) = delete;
+    ExpertLoader& operator=(const ExpertLoader&) = delete;
+
+    /// Starts reading slice `index` of the file-backed tensors, so that a later load() of it only uploads.
+    void prefetch(const std::vector<SlicedTensor>& tensors, size_t index);
+
+    /// Loads slice `index` of each tensor into slot `slot` of its slot buffer for every {index, slot} pair.
+    /// The file reads of every pair are submitted before the first upload.
+    void load(cldnn::stream& stream, const std::vector<SlicedTensor>& tensors, const std::vector<std::pair<size_t, size_t>>& loads);
+
+private:
+    struct Chunk {
+        cldnn::memory::ptr memory;  // USM host, when the engine supports it
+        std::vector<uint8_t> host;
+        cldnn::event::ptr upload;  // last upload from the chunk
+        bool reserved = false;
+        uint8_t* data() {
+            return memory ? static_cast<uint8_t*>(memory->buffer_ptr()) : host.data();
+        }
+    };
+    struct Pending {
+        size_t index;
+        size_t chunk;
+        std::vector<ov::util::WeightReadQueue::Handle> reads;
+    };
+
+    Pending start(const std::vector<SlicedTensor>& tensors, size_t index, bool urgent);
+    size_t take_chunk(const std::vector<SlicedTensor>& tensors);
+    void finish_reads(std::vector<Pending>& pending) noexcept;
+
+    static constexpr size_t max_prefetched = 16;
+
+    ParallelWeightReader& _reader;
+    std::vector<Chunk> _chunks;
+    size_t _cursor = 0;
+    std::vector<Pending> _prefetched;
+};
 
 }  // namespace ov::intel_gpu::ocl::moe_otd

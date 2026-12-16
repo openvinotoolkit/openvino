@@ -59,6 +59,8 @@ target_sources(${TARGET_NAME}
         ${UTIL_INCLUDE_DIR}/openvino/util/shared_object.hpp
         ${UTIL_INCLUDE_DIR}/openvino/util/util.hpp
         ${UTIL_INCLUDE_DIR}/openvino/util/variant_visitor.hpp
+        ${UTIL_INCLUDE_DIR}/openvino/util/weight_file_reader.hpp
+        ${UTIL_INCLUDE_DIR}/openvino/util/weight_read_queue.hpp
         ${UTIL_INCLUDE_DIR}/openvino/util/wstring_convert_util.hpp
         ${UTIL_INCLUDE_DIR}/openvino/util/xml_parse_utils.hpp
 
@@ -75,6 +77,8 @@ target_sources(${TARGET_NAME}
         ${CMAKE_CURRENT_SOURCE_DIR}/src/native_stream.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/native_streambuf.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/parallel_read_streambuf.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/weight_file_reader.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/weight_read_queue.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/xml_parse_utils.cpp
         # Windows specific sources
         "$<$<BOOL:${WIN32}>:${WIN32_SOURCES}>"

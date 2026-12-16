@@ -76,6 +76,9 @@ public:
     // Acquires a single expert slot. Always succeeds (evicts LRU if needed).
     virtual size_t acquire_one(uint32_t expert, const RoutedWeightViews& inputs, const RoutedWeightViews& slots, cldnn::stream& stream) = 0;
 
+    // Hint that `expert` is acquired soon, letting an offloaded provider start reading it.
+    virtual void prefetch(uint32_t /*expert*/, const RoutedWeightViews& /*inputs*/, const RoutedWeightViews& /*slots*/) {}
+
     // Binds device-resident weight buffers. Called once on first execution.
     virtual void bind(cldnn::moe_weights& resident) = 0;
 

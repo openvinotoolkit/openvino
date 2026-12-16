@@ -17,6 +17,9 @@ public:
 
     std::pair<size_t, bool> get_lru_item(size_t expert);
 
+    // Whether the expert is loaded, without touching the recency order
+    bool is_resident(size_t expert) const;
+
     void evict_one();
 
     size_t size() const {
