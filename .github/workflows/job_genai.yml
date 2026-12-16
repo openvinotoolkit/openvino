@@ -93,7 +93,7 @@ jobs:
           self-hosted-runner: ${{ runner.os != 'macOS' }}
 
       - name: Download OpenVINO artifacts (wheels)
-        uses: akashchi/download-artifact@d59a9c15fec3fdb7c9adf09464124d00f9c11415 # main
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: 'openvino_{wheels,tokenizers_wheel}'
           path: ${{ env.INSTALL_WHEELS_DIR }}
@@ -139,7 +139,7 @@ jobs:
 
       - name: Upload OpenVINO GenAI wheel
         if: ${{ always() }}
-        uses: ababushk/upload-artifact@ebc7d74ace101c08868aed05dba2aaf274b9a2c7 # main
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: openvino_genai_wheel
           path: ${{ env.GENAI_BUILD_DIR }}/*.whl
@@ -147,7 +147,7 @@ jobs:
 
       - name: Upload WhoWhatBench wheel
         if: ${{ always() }}
-        uses: ababushk/upload-artifact@ebc7d74ace101c08868aed05dba2aaf274b9a2c7 # main
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: openvino_whowhatbench_wheel
           path: ${{ env.WHO_WHAT_BENCH_BUILD_DIR }}/*.whl
@@ -155,7 +155,7 @@ jobs:
 
       - name: Upload sccache log
         if: ${{ always() }}
-        uses: ababushk/upload-artifact@ebc7d74ace101c08868aed05dba2aaf274b9a2c7 # main
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: genai_sccache_log
           path: ${{ env.SCCACHE_ERROR_LOG }}
