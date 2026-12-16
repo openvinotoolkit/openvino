@@ -4,16 +4,18 @@
   "signature_hash": "f532434ad646f824",
   "title": "PyTorch keypoint model-hub test fails: git clone of external ALIKED repo aborts mid-transfer",
   "category": "Network",
-  "count": 1,
+  "count": 2,
   "first_seen": "2026-12-04T06:32:07Z",
-  "last_seen": "2026-12-04T06:32:07Z",
+  "last_seen": "2026-12-16T02:56:46Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/49697193286",
     "https://github.com/openvinotoolkit/openvino/actions/runs/47267156797"
   ],
   "affected_commits": [
+    "e9f63ef50b7e6f6bbcd6475ed0fa32b9d79e8eb2",
     "8a56a2336508720f17e0c80d2c996f3de41a13d4"
   ],
   "recent_timestamps": [
-    "2026-12-04T06:32:07Z"
+    "2026-12-16T02:56:46Z"
   ]
 }

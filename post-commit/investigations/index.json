@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 233,
+  "total": 234,
   "entries": [
     {
       "investigation_id": "2026-09-23-19-32-29-000-35899229472",
@@ -2378,6 +2378,17 @@
       "category": "Code Issue",
       "signature_hash": "87c580b66c34ffac",
       "commit_sha": "13db25afc80762fb2393d10f52d5ab42689cd8be"
+    },
+    {
+      "investigation_id": "2026-12-16-02-56-46-491-49697193286",
+      "run_id": "49697193286",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49697193286",
+      "workflow_name": "Linux ARM64 (Ubuntu 22.04, Python 3.11)",
+      "timestamp": "2026-12-16T02:56:46Z",
+      "title": "PyTorch Models tests fail: git clone of external ALIKED repo aborts mid-transfer",
+      "category": "Network",
+      "signature_hash": "f532434ad646f824",
+      "commit_sha": "e9f63ef50b7e6f6bbcd6475ed0fa32b9d79e8eb2"
     }
   ]
 }
