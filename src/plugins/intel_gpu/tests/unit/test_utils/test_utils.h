@@ -60,7 +60,6 @@
         } \
     } while (false)
 
-
 namespace tests {
 
 std::shared_ptr<cldnn::engine> create_test_engine();
