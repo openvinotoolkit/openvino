@@ -143,12 +143,31 @@ struct f5_graph {
     std::vector<std::pair<std::string, layout>> inputs;
     bool new_shape_infer = true;
     std::vector<std::string> extra_probe;     // node ids whose output buffer is compared after execute() (not network outputs)
+    // Host memory of the `data` primitives, kept to rebuild from the same topology more than once (see keep_data_alive()).
+    mutable std::map<primitive_id, memory::ptr> saved_data;
 };
+
+// program::transfer_memory_to_device() (run on discrete GPUs) resets the host memory of the topology's shared `data` primitives, so a
+// consumed topology must not feed a second build (null memory in data::calc_output_layouts). Remember the memory on the first build
+// and put it back before every further build of the same topology.
+void keep_data_alive(const f5_graph& g) {
+    const bool first = g.saved_data.empty();
+    for (const auto& kv : g.t.get_primitives()) {
+        if (auto dprim = std::dynamic_pointer_cast<data>(kv.second)) {
+            if (first) {
+                g.saved_data[kv.first] = dprim->mem;
+            } else {
+                const_cast<memory::ptr&>(dprim->mem) = g.saved_data.at(kv.first);
+            }
+        }
+    }
+}
 
 using hook_t = std::function<void(program&)>;
 
 // Same stages as program::build_program(), with a hook between the oneDNN attribute freeze + impl selection and post_optimize_graph.
 program::ptr build_staged(engine& eng, const f5_graph& g, const hook_t& hook, QueueTypes q = QueueTypes::in_order) {
+    keep_data_alive(g);
     auto cfg = opt_config(eng, g.forced, g.custom_outputs, q, g.new_shape_infer);
     auto prog = program::build_program(eng, g.t, cfg, /*is_internal=*/false, /*no_optimizations=*/true);
     program_wrapper::pre_optimize_graph(*prog, false);
@@ -199,6 +218,7 @@ result_map run_reference(engine& eng, const f5_graph& g, const std::vector<std::
             }
         }
     }
+    keep_data_alive(g);
     network net_ref(eng, g.t, ref_config(eng, outputs, g.new_shape_infer));
     return run_net(net_ref, eng, g, probes);
 }
