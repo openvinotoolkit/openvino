@@ -54,11 +54,12 @@ struct GatherGGUFRef : public ImplementationManager {
             return false;
         }
         const auto is_contiguous = [](const layout& value) {
-            return value.is_static() && !value.data_padding &&
+            return value.get_partial_shape().rank().is_static() && !value.data_padding &&
                    value.format == format::get_default_format(value.get_partial_shape().size());
         };
-        if (!is_contiguous(in0_layout) || !is_contiguous(in1_layout) || !is_contiguous(out_layout) ||
-            out_layout.count() > std::numeric_limits<uint32_t>::max()) {
+        if (!in0_layout.is_static() || !is_contiguous(in0_layout) || !is_contiguous(in1_layout) ||
+            !is_contiguous(out_layout) ||
+            (out_layout.is_static() && out_layout.count() > std::numeric_limits<uint32_t>::max())) {
             return false;
         }
         const auto desc = node.as<gather_gguf>().get_primitive();

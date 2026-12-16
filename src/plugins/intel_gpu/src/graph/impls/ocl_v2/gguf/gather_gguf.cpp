@@ -4,6 +4,7 @@
 #include "gather_gguf.hpp"
 
 #include <cstdint>
+#include <limits>
 
 #include "../primitive_ocl_base.hpp"
 #include "../utils/jitter.hpp"
@@ -53,6 +54,7 @@ public:
 protected:
     [[nodiscard]] JitConstants get_jit_constants(const RuntimeParams& params) const override {
         auto jit = make_base_jit_constants(params);
+        jit.make("OPTIONAL_SHAPE_INFO_ARG", "");
         jit.make("INPUT1_TYPE", to_ocl_type(params.get_input_layout(1).data_type));
         jit.make("OUTPUT_TYPE", "half");
         const auto& desc = params.typed_desc<gather_gguf>();
@@ -75,11 +77,8 @@ protected:
         return jit;
     }
 
-    [[nodiscard]] Arguments get_arguments_desc(const RuntimeParams& params) const override {
+    [[nodiscard]] Arguments get_arguments_desc(const RuntimeParams&) const override {
         Arguments args;
-        if (params.is_dynamic()) {
-            args.push_back({ArgumentDescriptor::Types::SHAPE_INFO, 0});
-        }
         args.push_back({ArgumentDescriptor::Types::INPUT, 0});  // raw gguf weight bytes
         args.push_back({ArgumentDescriptor::Types::INPUT, 1});  // token indices
         args.push_back({ArgumentDescriptor::Types::OUTPUT, 0});
@@ -92,6 +91,8 @@ protected:
             if (params.is_dynamic()) {
                 return;
             }
+            OPENVINO_ASSERT(params.get_output_layout(0).count() <= std::numeric_limits<uint32_t>::max(),
+                            "[GPU] gather_gguf: output exceeds the kernel's 32-bit addressing limit");
             const auto& desc = params.typed_desc<gather_gguf>();
             const auto geom = gguf_block_geometry(desc->weight_type);
             const size_t blocks_per_row = static_cast<size_t>(desc->hidden_size) / geom.block_elem;

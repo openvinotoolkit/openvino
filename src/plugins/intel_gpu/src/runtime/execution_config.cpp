@@ -18,6 +18,7 @@
 #include "openvino/core/any.hpp"
 #include "openvino/core/except.hpp"
 #include "openvino/core/model.hpp"
+#include "ov_ops/gather_compressed.hpp"
 #include "transformations/utils/gguf_weight_graph.hpp"
 #include "openvino/op/gated_delta_net.hpp"
 #include "openvino/op/grouped_matmul.hpp"
@@ -82,6 +83,10 @@ bool requires_new_shape_infer(const std::shared_ptr<ov::Node>& op) {
     }
 
     if (ov::is_type<ov::op::internal::DynamicQuantize>(op) || ov::is_type<ov::op::internal::RMS>(op)) {
+        return true;
+    }
+
+    if (ov::is_type<ov::op::internal::GatherCompressed>(op) && op->get_input_element_type(0).is_gguf_block()) {
         return true;
     }
 

@@ -16,6 +16,7 @@
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/result.hpp"
 #include "openvino/runtime/core.hpp"
+#include "openvino/runtime/properties.hpp"
 #include "ov_ops/gather_compressed.hpp"
 #include "transformations/utils/gguf_weight_graph.hpp"
 
@@ -32,9 +33,10 @@ std::shared_ptr<GGUFFileWeight> make_weight(gguf::GgufTensorType type) {
     std::vector<uint8_t> bytes(gguf::gguf_packed_byte_size(type, shape));
     if (type == gguf::GGUF_TYPE_Q8_0) {
         const auto block_size = gguf::gguf_block_layout(type).bytes_per_block;
+        const auto row_size = bytes.size() / shape.front();
         for (size_t offset = 0; offset < bytes.size(); offset += block_size) {
             bytes[offset + 1] = 0x3c;
-            std::fill_n(bytes.begin() + offset + 2, block_size - 2, 1);
+            std::fill_n(bytes.begin() + offset + 2, block_size - 2, static_cast<uint8_t>(1 + offset / row_size));
         }
     }
     const auto packed = std::make_shared<Constant>(gguf::gguf_native_element_type(type), shape, bytes.data());
@@ -198,6 +200,64 @@ TEST(PrepareGGUFWeights, GpuCompileAndQueryPreserveCompatibility) {
         }
         EXPECT_FLOAT_EQ(actual.get_output_tensor(1).data<const float>()[0], 1.f);
     }
+}
+
+TEST(PrepareGGUFWeights, NativeGatherCompilesPackedConstantAndMatchesCompatibility) {
+    Core core;
+    const auto devices = core.get_available_devices();
+    if (std::none_of(devices.begin(), devices.end(), [](const auto& device) { return device.rfind("GPU", 0) == 0; })) {
+        GTEST_SKIP() << "No OpenVINO GPU device";
+    }
+    const auto indices = std::make_shared<ov::op::v0::Parameter>(element::i32, PartialShape{-1});
+    const auto axis = Constant::create(element::i64, Shape{}, {0});
+    const auto gather = std::make_shared<ov::op::v8::Gather>(make_weight(gguf::GGUF_TYPE_Q8_0), indices, axis);
+    gather->set_friendly_name("native_gguf_embedding");
+    const auto model = std::make_shared<Model>(OutputVector{gather}, ParameterVector{indices});
+    const auto compatible = model->clone();
+    ASSERT_TRUE(pass::ConvertGGUFFileWeights().run_on_model(compatible));
+    ASSERT_TRUE(lower_native_gguf_weights(model));
+
+    auto actual = core.compile_model(model, "GPU", ov::enable_profiling(true)).create_infer_request();
+    auto expected = core.compile_model(compatible, "GPU").create_infer_request();
+    Tensor input(element::i32, {2});
+    input.data<int32_t>()[0] = 1;
+    input.data<int32_t>()[1] = 0;
+    actual.set_input_tensor(input);
+    expected.set_input_tensor(input);
+    actual.infer();
+    expected.infer();
+
+    const auto profile = actual.get_profiling_info();
+    EXPECT_TRUE(std::any_of(profile.begin(), profile.end(), [](const auto& entry) {
+        return entry.status == ProfilingInfo::Status::EXECUTED &&
+               entry.exec_type.find("gather_gguf") != std::string::npos;
+    }));
+    const auto output = actual.get_output_tensor();
+    const auto reference = expected.get_output_tensor();
+    ASSERT_EQ(output.get_element_type(), element::f32);
+    ASSERT_EQ(reference.get_element_type(), output.get_element_type());
+    ASSERT_EQ(output.get_shape(), (Shape{2, 256}));
+    ASSERT_EQ(reference.get_shape(), output.get_shape());
+    const auto* values = output.data<const float>();
+    EXPECT_TRUE(std::equal(values, values + output.get_size(), reference.data<const float>()));
+    EXPECT_FLOAT_EQ(values[0], 2.f);
+    EXPECT_FLOAT_EQ(values[256], 1.f);
+
+    Tensor repeated(element::i32, {3});
+    std::fill_n(repeated.data<int32_t>(), repeated.get_size(), -1);
+    actual.set_input_tensor(repeated);
+    expected.set_input_tensor(repeated);
+    actual.infer();
+    expected.infer();
+    const auto second_output = actual.get_output_tensor();
+    const auto second_reference = expected.get_output_tensor();
+    ASSERT_EQ(second_output.get_shape(), (Shape{3, 256}));
+    ASSERT_EQ(second_reference.get_shape(), second_output.get_shape());
+    const auto* second_values = second_output.data<const float>();
+    EXPECT_TRUE(std::equal(second_values,
+                           second_values + second_output.get_size(),
+                           second_reference.data<const float>()));
+    EXPECT_FLOAT_EQ(second_values[512], 2.f);
 }
 
 }  // namespace
