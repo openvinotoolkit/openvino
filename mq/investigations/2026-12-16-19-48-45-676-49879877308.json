@@ -1,0 +1,54 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-16-19-48-45-676-49879877308",
+  "timestamp": "2026-12-16T19:48:45Z",
+  "run_id": "49879877308",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49879877308",
+  "workflow_name": "Manylinux 2_28",
+  "pr_number": "40816",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40816",
+  "author": "adriancoltan",
+  "category": "Dependencies",
+  "title": "Docs Python snippets fail: convert_model needs example_input under torch 2.16 default dynamo",
+  "signature": "example_input is required when dynamo=True; pass dynamo=False to use TorchScript.|Dependencies",
+  "signature_hash": "114fc1f4eeeb0820",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Python API tests - Python 3.11 / Python API tests",
+      "conclusion": "failure",
+      "symptom": "Docs Python snippets: ov_extensions.py convert_model raises 'example_input is required when dynamo=True'"
+    },
+    {
+      "name": "Python API tests - Python 3.12 / Python API tests",
+      "conclusion": "failure",
+      "symptom": "Docs Python snippets: ov_extensions.py convert_model raises 'example_input is required when dynamo=True'"
+    },
+    {
+      "name": "Python API tests - Python 3.13 / Python API tests",
+      "conclusion": "failure",
+      "symptom": "Docs Python snippets: ov_extensions.py convert_model raises 'example_input is required when dynamo=True'"
+    },
+    {
+      "name": "ci/gha_overall_status_manylinux_2_28",
+      "conclusion": "failure",
+      "symptom": "Check status of all jobs: propagated failure of the Python API tests jobs"
+    }
+  ],
+  "key_errors": [
+    "Successfully installed ... torch-2.16.0+cpu torchvision-0.29.2+cpu ... (install step 'Docs Python snippets', unpinned requirements, no -c constraints.txt)",
+    "File \"/__w/openvino/openvino/docs/articles_en/assets/snippets/ov_extensions.py\", line 84, in <module>: ov_model = convert_model(input_model=model, extension=[hardtanh_ext])",
+    "File \"/venv/lib/python3.12/site-packages/openvino/tools/ovc/moc_frontend/pytorch_frontend_utils.py\", line 230, in get_pytorch_decoder: raise Error(\"example_input is required when dynamo=True; pass dynamo=False to use TorchScript.\")",
+    "openvino.tools.ovc.error.Error: example_input is required when dynamo=True; pass dynamo=False to use TorchScript."
+  ],
+  "root_cause": "The 'Docs Python snippets' step in .github/workflows/job_python_api_tests.yml installed python/preprocess/torchvision/requirements.txt and requirements_onnx without a constraints file (logged install command at 19:38:22Z has no '-c constraints.txt'). The unpinned torch>=2.7.0 requirement resolved to torch 2.16.0+cpu. With torch >= 2.16, ovc default_dynamo() (tools/ovc/openvino/tools/ovc/moc_frontend/pytorch_frontend_utils.py, lines 540-547) selects torch.export for torch.nn.Module, and docs/articles_en/assets/snippets/ov_extensions.py line 84 calls convert_model without example_input, so get_pytorch_decoder (line 230) raises. The merge-queue base commit 96dee8d7 (committed 2026-12-16T12:55Z) predates the fix commit 55eb24dc ('[GHA] Apply tests constraints in Docs Python snippets step (#41220)', 19:13Z on master), which adds -c ${INSTALL_TEST_DIR}/constraints.txt (torch==2.13.0) to that step, so this queue group never contained the pin. PR 40816 changes only src/plugins/intel_npu (tools, unit tests, docs), so the failure is unrelated to the PR.",
+  "reproduction_steps": "Create a Python 3.12 venv, run 'pip install torch==2.16.0 torchvision' (CPU wheels) plus the OpenVINO Python package from the build, then run: python docs/articles_en/assets/snippets/ov_extensions.py. It fails at line 84 with the example_input error. Installing with '-c tests/constraints.txt' (torch==2.13.0) avoids the failure.",
+  "recommended_actions": [
+    "Re-enqueue PR 40816 (or update its branch so the queue base includes 55eb24dc). No change to the PR is needed. Automatic remediation was not requested because the category is deterministic (Dependencies).",
+    "Keep the constraints pin from 55eb24dc (tests/constraints.txt, torch==2.13.0) on the Docs Python snippets step.",
+    "Follow-up for owners: pass example_input (for example torch.zeros(1, 3)) in docs/articles_en/assets/snippets/ov_extensions.py:84 and in the PyTorch docs (convert-model-pytorch.rst:24, convert-model-to-ir.rst:54) so the pin can be lifted.",
+    "Pin torch in the Windows workflows that install the same requirements file unpinned (windows_vs2022_release.yml:356, windows_arm64_vs2022_release.yml:274), as noted in the 55eb24dc description."
+  ],
+  "prevention_strategies": "Pin torch in every requirements set used by CI and docs-snippet jobs, and bump the pin deliberately. Run docs snippets against the newest torch in a scheduled job, not only in merge-queue runs.",
+  "historical_context": "Signature 114fc1f4eeeb0820 has been recorded 10 times (first seen 2026-12-16T15:33:49Z), across PRs 40974, 40776, 41000, 41157, 40834, 39813 and now 40816. All prior investigations pointed to the unpinned torch install, and fix commit 55eb24dc (#41220) is on master. This run's queue base predates that fix."
+}
