@@ -1,0 +1,19 @@
+{
+  "schema_version": "1.0",
+  "signature": "AutoDynamicDeviceSelectionTest.streams_are_not_forced_without_the_per_inference_selection: EXPECT_EQ(recorder.streams(GPU.0), -100) got -200 (no GPU.0 compile)|Code Issue",
+  "signature_hash": "84bb750d9a41099b",
+  "title": "AutoDynamicDeviceSelectionTest.streams_are_not_forced_without_the_per_inference_selection fails: GPU.0 never compiled",
+  "category": "Code Issue",
+  "count": 1,
+  "first_seen": "2026-12-16T10:56:38Z",
+  "last_seen": "2026-12-16T10:56:38Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/49764259100"
+  ],
+  "affected_commits": [
+    "44cc44d59a39f61f33420a0bdc882a17d126f52b"
+  ],
+  "recent_timestamps": [
+    "2026-12-16T10:56:38Z"
+  ]
+}

@@ -1,0 +1,38 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-16-10-56-38-752-49764259100",
+  "timestamp": "2026-12-16T10:56:38Z",
+  "run_id": "49764259100",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49764259100",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "commit_sha": "44cc44d59a39f61f33420a0bdc882a17d126f52b",
+  "pr_number": "40790",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40790",
+  "author": "davidsnam-intel",
+  "category": "Code Issue",
+  "title": "AutoDynamicDeviceSelectionTest.streams_are_not_forced_without_the_per_inference_selection fails: GPU.0 never compiled",
+  "signature": "AutoDynamicDeviceSelectionTest.streams_are_not_forced_without_the_per_inference_selection: EXPECT_EQ(recorder.streams(GPU.0), -100) got -200 (no GPU.0 compile)|Code Issue",
+  "signature_hash": "84bb750d9a41099b",
+  "confidence": "Low",
+  "failed_jobs": [
+    {
+      "name": "C++ unit tests / C++ unit tests",
+      "conclusion": "failure",
+      "symptom": "1 of 46 AutoDynamicDeviceSelectionTest cases fails at src/plugins/auto/tests/unit/dynamic_device_selection_test.cpp:1163; all other tests pass"
+    }
+  ],
+  "key_errors": [
+    "src/plugins/auto/tests/unit/dynamic_device_selection_test.cpp:1163: Failure\nExpected equality of these values:\n  recorder.streams(\"GPU.0\")\n    Which is: -200\n  -100\n[  FAILED  ] AutoDynamicDeviceSelectionTest.streams_are_not_forced_without_the_per_inference_selection (3 ms)",
+    "[  FAILED  ] 1 test, listed below:\n[  FAILED  ] AutoDynamicDeviceSelectionTest.streams_are_not_forced_without_the_per_inference_selection\n1 FAILED TEST"
+  ],
+  "root_cause": "Not localized. The assertion expects compile_model for GPU.0 to be called without NUM_STREAMS (-100), but the StreamsRecorder saw no compile_model call for GPU.0 at all (-200). The test sets no devices_utilization_threshold, low_power_device or perf_curve_table, so is_dynamic_candidate in plugin.cpp is false and the set_single_stream path is not reached. The failing commit 44cc44d5 (#40790) changes only intel_gpu permute kernels and tests and does not touch src/plugins/auto, so it is unlikely to be the direct cause. The most likely explanations are test-order or shared-state dependence within AutoDynamicDeviceSelectionTest, or the default select_device choosing a device other than GPU.0 under this fixture. Neither is verified. The text_format.cc 'Error parsing text-format tensorflow.GraphDef' lines in the log are unrelated noise.",
+  "reproduction_steps": "1. Check out 44cc44d59a39f61f33420a0bdc882a17d126f52b and build the AUTO unit test target (ov_auto_unit_tests, src/plugins/auto/tests/unit/CMakeLists.txt) per docs/dev/build.md.\n2. Run: ./ov_auto_unit_tests --gtest_filter=AutoDynamicDeviceSelectionTest.streams_are_not_forced_without_the_per_inference_selection (isolated).\n3. If it passes in isolation, run the full suite: ./ov_auto_unit_tests --gtest_filter=AutoDynamicDeviceSelectionTest.* and bisect the preceding tests that share state.",
+  "recommended_actions": [
+    "Run the test in isolation and then with the full AutoDynamicDeviceSelectionTest suite to decide between a deterministic failure and test-order dependence.",
+    "Log which device the default select_device returns for this fixture (priorities GPU.0,CPU, no thresholds) to confirm whether GPU.0 is ever compiled.",
+    "Rerun this job on master once to determine whether the failure is flaky; no rerun data is available to this investigation.",
+    "Needs human triage: the failing commit does not touch the AUTO plugin, so ownership of the AUTO test should be confirmed before changing any code."
+  ],
+  "prevention_strategies": "Pin select_device in this test (expect_selected_devices) so that the expected device no longer depends on the default selection path, and reset any shared priority state between AutoDynamicDeviceSelectionTest cases.",
+  "historical_context": "No prior investigation in this database matches signature 84bb750d9a41099b. This is recorded as a first occurrence."
+}
