@@ -106,7 +106,7 @@ struct CreateOptimalConfigAclLowp {
 static const TypeMapping arm64Int8ConvTypeMapping{
     // {src, wei, bia, dst}                    pt<src, wei, bias, dst>
     {{_u8 | _i8, _i8, _f32 | _dynamic, _f32}, {bypass(), bypass(), bypass(), bypass()}},
-    {{_u8, _i8, _i32, _u8}, {bypass(), bypass(), bypass(), bypass()}},
+    {{_u8, _i8, _i32 | _dynamic, _u8}, {bypass(), bypass(), bypass(), bypass()}},
 };
 
 struct CreateOptimalConfigArm64Int8 {
@@ -322,8 +322,7 @@ const std::vector<ExecutorImplementation<ConvAttrs>>& getImplementations() {
             [](const ConvConfig& config, const MemoryFormatFilter& memoryFormatFilter) -> bool {
 #if defined(OPENVINO_ARCH_ARM64)
                 VERIFY(!aarch64::Int8ConvolutionExecutor::hasU8PerTensorZeroPoint(srcType(config),
-                                                                                  config.attrs.inputZeroPointsType) ||
-                           dstType(config) != ov::element::f32,
+                                                                                  config.attrs.inputZeroPointsType),
                        UNSUPPORTED_BY_EXECUTOR);
 #endif
                 VERIFY(MatchesMemoryFormatFilter(config.descs, LayoutConfig{LayoutType::nspc, LayoutType::ncsp, LayoutType::nspc, LayoutType::nspc},

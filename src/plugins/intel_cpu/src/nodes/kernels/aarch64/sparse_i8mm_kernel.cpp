@@ -264,14 +264,16 @@ inline void requantize16(const int32_t* __restrict__ acc,
             r0 = vaddq_s32(r0, vld1q_s32(corr + o0));
             r1 = vaddq_s32(r1, vld1q_s32(corr + o1));
         }
-        r0 = vaddq_s32(r0, vld1q_s32(bias + o0));
-        r1 = vaddq_s32(r1, vld1q_s32(bias + o1));
+        if (bias != nullptr) {
+            r0 = vaddq_s32(r0, vld1q_s32(bias + o0));
+            r1 = vaddq_s32(r1, vld1q_s32(bias + o1));
+        }
         r0 = vqdmulhq_s32(r0, vld1q_s32(mult + o0));
         r1 = vqdmulhq_s32(r1, vld1q_s32(mult + o1));
         r0 = vrshlq_s32(r0, vld1q_s32(rsh + o0));
         r1 = vrshlq_s32(r1, vld1q_s32(rsh + o1));
-        r0 = vaddq_s32(r0, vzp);
-        r1 = vaddq_s32(r1, vzp);
+        r0 = vqaddq_s32(r0, vzp);
+        r1 = vqaddq_s32(r1, vzp);
         r0 = vminq_s32(vmaxq_s32(r0, vmin), vmax);
         r1 = vminq_s32(vmaxq_s32(r1, vmin), vmax);
         const uint16x8_t u16 = vcombine_u16(vmovn_u32(vreinterpretq_u32_s32(r0)), vmovn_u32(vreinterpretq_u32_s32(r1)));
@@ -420,6 +422,7 @@ void runStripU8(const SparseI8mmStripParams& params,
         for (size_t ob = 0; ob < params.ocBlocks; ++ob) {
             const size_t oc = ob * ocBlock;
             const int32_t* accRow = accBase + (ob * nRows + ly) * params.width * ocBlock;
+            const int32_t* biasOc = epilogue.bias != nullptr ? (epilogue.bias + oc) : nullptr;
             for (size_t x = 0; x < params.width; ++x) {
                 const int32_t* corr = nullptr;
                 if (params.inputZeroPoint != 0) {
@@ -427,7 +430,7 @@ void runStripU8(const SparseI8mmStripParams& params,
                     corr = params.borderCorr + (ym * 4 + xm) * params.outputChannels + oc;
                 }
                 requantize16(accRow + x * ocBlock,
-                             epilogue.bias + oc,
+                             biasOc,
                              corr,
                              epilogue.multiplier + oc,
                              epilogue.rightShift + oc,
@@ -476,7 +479,7 @@ void runStripF32(const SparseI8mmStripParams& params,
 }  // namespace
 
 ov::intel_cpu::aarch64::SparseI8mmKernels get_sparse_i8mm_kernels() {
-    return {&runStripU8, &runStripF32};
+    return {.runStripU8 = &runStripU8, .runStripF32 = &runStripF32};
 }
 
 }  // namespace ov::Extensions::Cpu::XARCH

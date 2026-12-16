@@ -435,6 +435,16 @@ if(BUILD_SHARED_LIBS)
     # LTO
     set_target_properties(${TARGET_NAME}_obj PROPERTIES INTERPROCEDURAL_OPTIMIZATION_RELEASE ${ENABLE_LTO})
 
+    if(AARCH64)
+        _remove_source_from_target(${TARGET_NAME}_obj src/nodes/kernels/aarch64/sparse_i8mm_kernel.cpp)
+        if(ENABLE_ARM_I8MM)
+            target_sources(${TARGET_NAME}_obj PRIVATE cross-compiled/ARM_I8MM/sparse_i8mm_kernel.cpp)
+        endif()
+        target_sources(${TARGET_NAME}_obj PRIVATE
+            cross-compiled/ANY/sparse_i8mm_kernel.cpp
+            cross-compiled/sparse_i8mm_kernel_disp.cpp)
+    endif()
+
     ov_build_target_faster(${TARGET_NAME}_obj PCH PCH_EXCLUDE ${PCH_EXCLUDE_FILES})
 endif()
 

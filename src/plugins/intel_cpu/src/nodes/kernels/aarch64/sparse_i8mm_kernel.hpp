@@ -13,6 +13,7 @@ namespace ov::intel_cpu::aarch64 {
 // Prepacked weights are laid out as [9 taps][OC/16][IC/4][64B]; skips exact-zero 4-pixel x 4-channel
 // activation blocks via branchless iy-outer packing (bit-exact for all inputZeroPoint in [0, 255]) and runs
 // direct S32 accumulation with integrated ACL-compatible U8 requantization or FP32 dequantization.
+// Preconditions: inputChannels % 16 == 0, outputChannels % 16 == 0, and k4PerTap == inputChannels / 4 <= UINT16_MAX.
 struct SparseI8mmStripParams {
     static constexpr size_t ocBlock = 16;
     static constexpr size_t mr = 4;

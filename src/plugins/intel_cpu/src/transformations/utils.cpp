@@ -157,6 +157,8 @@ bool is_arm64_oc1_conv(const std::shared_ptr<const ov::op::v1::Convolution>& con
                                                                  conv->get_pads_end());
 }
 
+// Shared input/attribute check for ARM64 SparseI8mm 3x3 convolutions (u8 activation with optional uniform zp,
+// symmetric i8 constant weights).
 bool has_arm64_sparse_i8mm_inputs(const std::shared_ptr<const ov::op::v1::Convolution>& conv) {
     if (conv->is_dynamic() || conv->get_strides() != ov::Strides{1, 1} || conv->get_dilations() != ov::Strides{1, 1} ||
         conv->get_pads_begin() != ov::CoordinateDiff{1, 1} || conv->get_pads_end() != ov::CoordinateDiff{1, 1}) {
@@ -176,6 +178,8 @@ bool has_arm64_sparse_i8mm_inputs(const std::shared_ptr<const ov::op::v1::Convol
     return true;
 }
 
+// Admits SparseI8mm F32-backed Conv->Add->PRelu chains and temporarily exempts them from match_conv_stride_oc_ic_limit.
+// TODO: Remove the match_conv_stride_oc_ic_limit exemption when match_conv_stride_oc_ic_limit is removed in #40778.
 bool is_arm64_sparse_i8mm_f32_conv(const std::shared_ptr<const ov::op::v1::Convolution>& conv) {
     return has_arm64_sparse_i8mm_inputs(conv) &&
            aarch64::Int8ConvolutionExecutor::supportsSparseI8mmF32Geometry(conv->get_input_shape(0),
@@ -183,6 +187,9 @@ bool is_arm64_sparse_i8mm_f32_conv(const std::shared_ptr<const ov::op::v1::Convo
                                                                            conv->get_output_shape(0));
 }
 
+// Temporarily exempts SparseI8mm U8-backed 3x3 convolutions with u8 FakeQuantize tails from
+// match_conv_stride_oc_ic_limit.
+// TODO: Remove when match_conv_stride_oc_ic_limit is removed in #40778.
 bool is_arm64_sparse_i8mm_u8_conv(const std::shared_ptr<const ov::op::v1::Convolution>& conv) {
     if (!has_arm64_sparse_i8mm_inputs(conv) ||
         !aarch64::Int8ConvolutionExecutor::supportsSparseI8mmU8Geometry(conv->get_input_shape(0),
@@ -191,8 +198,11 @@ bool is_arm64_sparse_i8mm_u8_conv(const std::shared_ptr<const ov::op::v1::Convol
         return false;
     }
     auto consumer = get_consumer(conv->output(0));
-    if (consumer && ov::is_type<ov::op::v1::Add>(consumer)) {
-        consumer = get_consumer(consumer->output(0));
+    if (const auto add = ov::as_type_ptr<const ov::op::v1::Add>(consumer)) {
+        if (!is_channel_bias_add(conv, add)) {
+            return false;
+        }
+        consumer = get_consumer(add->output(0));
     }
     if (consumer && ov::is_type<ov::op::v0::Relu>(consumer)) {
         consumer = get_consumer(consumer->output(0));

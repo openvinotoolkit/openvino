@@ -602,6 +602,10 @@ bool Convolution::canFuse(const NodePtr& node) const {
 #if defined(OPENVINO_ARCH_ARM64)
     if (aarch64::Int8ConvolutionExecutor::hasU8PerTensorZeroPoint(getOriginalInputPrecisionAtPort(0),
                                                                   m_attrs.inputZeroPointsType)) {
+        // Only ACL and SparseI8mm U8 consume U8 PerTensor zero points with fused post-ops, and both require i32 bias.
+        if (getOriginalInputsNumber() == 3 && getOriginalInputPrecisionAtPort(BIAS) != ov::element::i32) {
+            return false;
+        }
         if (node->getType() == Type::FakeQuantize) {
             if (node->getOriginalOutputPrecisionAtPort(0) != ov::element::u8) {
                 return false;

@@ -366,6 +366,7 @@ macro(ov_arm_i8mm_optimization_flags flags)
         message(FATAL_ERROR "Internal error: ENABLE_ARM_I8MM is OFF and 'ov_arm_i8mm_optimization_flags' must not be called")
     endif()
 
+    set(${flags} "")
     # Check for compiler ARM I8MM support
     ov_check_compiler_supports_arm_i8mm("-march=armv8.2-a+i8mm")
     if(OV_COMPILER_IS_INTEL_LLVM)

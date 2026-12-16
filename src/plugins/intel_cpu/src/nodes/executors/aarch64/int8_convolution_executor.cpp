@@ -19,6 +19,7 @@
 #    include <any>
 #    include <atomic>
 #    include <cmath>
+#    include <limits>
 #    include <optional>
 #    include <utility>
 #endif
@@ -99,7 +100,7 @@ bool isSupportedArmInputZeroPoint(const ConvAttrs& attrs, bool allowPerTensor) {
     return allowPerTensor && attrs.inputZeroPointsType == ZeroPointsType::PerTensor;
 }
 
-bool hasSupportedF32Bias(const ConvConfig& config, size_t outChannels) {
+bool hasSupportedBias(const ConvConfig& config, size_t outChannels, ov::element::Type precision) {
     if (!config.attrs.withBias) {
         return true;
     }
@@ -108,7 +109,7 @@ bool hasSupportedF32Bias(const ConvConfig& config, size_t outChannels) {
         return false;
     }
     const auto& bias = *biasIt->second;
-    return bias.getPrecision() == ov::element::f32 && bias.getShape().isStatic() &&
+    return bias.getPrecision() == precision && bias.getShape().isStatic() &&
            bias.getShape().getStaticDims() == VectorDims{outChannels};
 }
 
@@ -134,7 +135,7 @@ bool supportsU8Oc16(const ConvConfig& config) {
     if (!attrs.dqScales.empty() && attrs.dqScales.size() != 1 && attrs.dqScales.size() != outChannels) {
         return false;
     }
-    if (!hasSupportedF32Bias(config, outChannels)) {
+    if (!hasSupportedBias(config, outChannels, ov::element::f32)) {
         return false;
     }
 
@@ -347,7 +348,7 @@ bool supportsOc1(const ConvConfig& config) {
     const bool unsignedInput = src.getPrecision() == ov::element::u8 && isSupportedArmInputZeroPoint(attrs, true);
     return (signedInput || unsignedInput) && isDense3x3UnitStrideDilation(attrs) && attrs.postOps.empty() &&
            attrs.dqScales.size() <= 1 && weights.getPrecision() == ov::element::i8 &&
-           dst.getPrecision() == ov::element::f32 && hasSupportedF32Bias(config, 1) &&
+           dst.getPrecision() == ov::element::f32 && hasSupportedBias(config, 1, ov::element::f32) &&
            hasStatic4DConvShapes(src, weights, dst) &&
            Int8ConvolutionExecutor::supportsOc1Geometry(src.getShape().getStaticDims(),
                                                         weights.getShape().getStaticDims(),
@@ -552,7 +553,14 @@ struct SparseI8mmStripScratch {
     }
 
     [[nodiscard]] SparseI8mmScratchBuffers buffers() {
-        return {a4.data(), k4.data(), nz4.data(), a1.data(), k1.data(), nz1.data(), padPixel.data(), acc.data()};
+        return {.a4 = a4.data(),
+                .k4 = k4.data(),
+                .nz4 = nz4.data(),
+                .a1 = a1.data(),
+                .k1 = k1.data(),
+                .nz1 = nz1.data(),
+                .padPixel = padPixel.data(),
+                .acc = acc.data()};
     }
 };
 
@@ -577,7 +585,7 @@ size_t chooseSparseI8mmRowsPerStrip(size_t batch, size_t height, size_t width) {
 std::optional<SparseI8mmRequantization> buildSparseI8mmRequantization(const ConvAttrs& attrs, size_t outputChannels) {
     using FQ = FakeQuantizePostOp;
     if (attrs.postOps.empty() || attrs.postOps.size() > 2 ||
-        (attrs.dqScales.size() != 1 && attrs.dqScales.size() != outputChannels)) {
+        (!attrs.dqScales.empty() && attrs.dqScales.size() != 1 && attrs.dqScales.size() != outputChannels)) {
         return {};
     }
     if (attrs.postOps.size() == 2) {
@@ -609,7 +617,12 @@ std::optional<SparseI8mmRequantization> buildSparseI8mmRequantization(const Conv
     result.zeroPoint = dstQ.uniform().offset;
     result.min = attrs.postOps.size() == 2 ? static_cast<uint8_t>(result.zeroPoint) : 0;
     for (size_t oc = 0; oc < outputChannels; ++oc) {
-        const auto dq = attrs.dqScales.size() == 1 ? attrs.dqScales[0] : attrs.dqScales[oc];
+        float dq = 1.0F;
+        if (attrs.dqScales.size() == 1) {
+            dq = attrs.dqScales[0];
+        } else if (!attrs.dqScales.empty()) {
+            dq = attrs.dqScales[oc];
+        }
         const auto ratio = dq / scale;
         int32_t rightShift = 0;
         if (!std::isfinite(ratio) || ratio <= 0.F || ratio >= 1.F ||
@@ -648,13 +661,7 @@ bool supportsSparseI8mm(const ConvConfig& config) {
     const auto& dstDims = dst.getShape().getStaticDims();
 
     if (dst.getPrecision() == ov::element::u8) {
-        const auto biasIt = config.descs.find(ARG_BIAS);
-        if (!attrs.withBias || biasIt == config.descs.end() || biasIt->second->empty()) {
-            return false;
-        }
-        const auto& bias = *biasIt->second;
-        if (bias.getPrecision() != ov::element::i32 || !bias.getShape().isStatic() ||
-            bias.getShape().getStaticDims() != VectorDims{dstDims[1]}) {
+        if (!hasSupportedBias(config, dstDims[1], ov::element::i32)) {
             return false;
         }
         return Int8ConvolutionExecutor::supportsSparseI8mmU8Geometry(srcDims, weiDims, dstDims) &&
@@ -666,7 +673,7 @@ bool supportsSparseI8mm(const ConvConfig& config) {
             (!attrs.dqScales.empty() && attrs.dqScales.size() != 1 && attrs.dqScales.size() != dstDims[1])) {
             return false;
         }
-        if (!hasSupportedF32Bias(config, dstDims[1])) {
+        if (!hasSupportedBias(config, dstDims[1], ov::element::f32)) {
             return false;
         }
         return Int8ConvolutionExecutor::supportsSparseI8mmF32Geometry(srcDims, weiDims, dstDims);
@@ -690,7 +697,12 @@ public:
         m_params.width = srcDims[3];
         m_params.inputChannels = srcDims[1];
         m_params.outputChannels = dstDims[1];
+        OPENVINO_ASSERT(
+            m_params.inputChannels % 16 == 0 && m_params.outputChannels % SparseI8mmStripParams::ocBlock == 0,
+            "Int8ConvolutionExecutor: SparseI8mm requires 16-aligned input and output channels");
         m_params.k4PerTap = m_params.inputChannels / 4;
+        OPENVINO_ASSERT(m_params.k4PerTap <= std::numeric_limits<uint16_t>::max(),
+                        "Int8ConvolutionExecutor: SparseI8mm k4PerTap exceeds uint16_t index range");
         m_params.ocBlocks = m_params.outputChannels / SparseI8mmStripParams::ocBlock;
         m_params.groupsPerRow = m_params.width / SparseI8mmStripParams::mr;
         m_params.tailPixels = m_params.width % SparseI8mmStripParams::mr;
@@ -708,14 +720,12 @@ public:
                 m_dqScales.assign(m_params.outputChannels, scale);
             }
         }
+        packWeights(memory.at(ARG_WEI)->getDataAs<const int8_t>());
     }
 
     void execute(const MemoryArgs& memory) override {
         const auto& srcMemory = memory.at(ARG_SRC);
         const auto* src = srcMemory->getDataAs<const uint8_t>();
-        std::call_once(m_packWeights, [&] {
-            packWeights(memory.at(ARG_WEI)->getDataAs<const int8_t>());
-        });
 
         const size_t batch = srcMemory->getStaticDims()[0];
         const size_t height = m_params.height;
@@ -728,69 +738,59 @@ public:
         const size_t area = height * width;
         std::atomic<size_t> nextStrip{0};
 
+        uint8_t* dstU8 = nullptr;
+        float* dstF32 = nullptr;
+        SparseI8mmU8Epilogue u8Epilogue{};
+        SparseI8mmF32Epilogue f32Epilogue{};
         if (m_isU8Dst) {
-            auto* dst = memory.at(ARG_DST)->getDataAs<uint8_t>();
-            const SparseI8mmU8Epilogue epilogue{memory.at(ARG_BIAS)->getDataAs<const int32_t>(),
-                                                m_rq.multiplier.data(),
-                                                m_rq.rightShift.data(),
-                                                m_rq.zeroPoint,
-                                                m_rq.min,
-                                                m_rq.max};
-            ov::parallel_nt_static(m_parallel->get_num_worker_threads(), [&](const int /*ithr*/, const int /*nthr*/) {
-                thread_local std::unique_ptr<SparseI8mmStripScratch> scratch;
-                if (!scratch) {
-                    scratch = std::make_unique<SparseI8mmStripScratch>();
+            dstU8 = memory.at(ARG_DST)->getDataAs<uint8_t>();
+            u8Epilogue = {.bias = m_withBias ? memory.at(ARG_BIAS)->getDataAs<const int32_t>() : nullptr,
+                          .multiplier = m_rq.multiplier.data(),
+                          .rightShift = m_rq.rightShift.data(),
+                          .zeroPoint = m_rq.zeroPoint,
+                          .clampMin = m_rq.min,
+                          .clampMax = m_rq.max};
+        } else {
+            dstF32 = memory.at(ARG_DST)->getDataAs<float>();
+            f32Epilogue = {.bias = m_withBias ? memory.at(ARG_BIAS)->getDataAs<const float>() : nullptr,
+                           .dqScales = m_dqScales.empty() ? nullptr : m_dqScales.data()};
+        }
+
+        ov::parallel_nt_static(m_parallel->get_num_worker_threads(), [&](const int /*ithr*/, const int /*nthr*/) {
+            thread_local std::unique_ptr<SparseI8mmStripScratch> scratch;
+            if (!scratch) {
+                scratch = std::make_unique<SparseI8mmStripScratch>();
+            }
+            scratch->ensureCapacity(rowsPerStrip, width, ic, oc);
+            const auto scratchBufs = scratch->buffers();
+            while (true) {
+                const size_t task = nextStrip.fetch_add(1, std::memory_order_relaxed);
+                if (task >= totalStrips) {
+                    break;
                 }
-                scratch->ensureCapacity(rowsPerStrip, width, ic, oc);
-                const auto scratchBufs = scratch->buffers();
-                while (true) {
-                    const size_t task = nextStrip.fetch_add(1, std::memory_order_relaxed);
-                    if (task >= totalStrips) {
-                        break;
-                    }
-                    const size_t roi = task / stripsPerImg;
-                    const size_t strip = task % stripsPerImg;
-                    const size_t yStart = strip * rowsPerStrip;
-                    const size_t yEnd = std::min(height, yStart + rowsPerStrip);
+                const size_t roi = task / stripsPerImg;
+                const size_t strip = task % stripsPerImg;
+                const size_t yStart = strip * rowsPerStrip;
+                const size_t yEnd = std::min(height, yStart + rowsPerStrip);
+                if (m_isU8Dst) {
                     m_kernels.runStripU8(m_params,
                                          scratchBufs,
-                                         epilogue,
+                                         u8Epilogue,
                                          src + roi * area * ic,
-                                         dst + roi * area * oc,
+                                         dstU8 + roi * area * oc,
                                          yStart,
                                          yEnd);
-                }
-            });
-        } else {
-            auto* dst = memory.at(ARG_DST)->getDataAs<float>();
-            const SparseI8mmF32Epilogue epilogue{m_withBias ? memory.at(ARG_BIAS)->getDataAs<const float>() : nullptr,
-                                                 m_dqScales.empty() ? nullptr : m_dqScales.data()};
-            ov::parallel_nt_static(m_parallel->get_num_worker_threads(), [&](const int /*ithr*/, const int /*nthr*/) {
-                thread_local std::unique_ptr<SparseI8mmStripScratch> scratch;
-                if (!scratch) {
-                    scratch = std::make_unique<SparseI8mmStripScratch>();
-                }
-                scratch->ensureCapacity(rowsPerStrip, width, ic, oc);
-                const auto scratchBufs = scratch->buffers();
-                while (true) {
-                    const size_t task = nextStrip.fetch_add(1, std::memory_order_relaxed);
-                    if (task >= totalStrips) {
-                        break;
-                    }
-                    const size_t roi = task / stripsPerImg;
-                    const size_t strip = task % stripsPerImg;
-                    const size_t yStart = strip * rowsPerStrip;
-                    const size_t yEnd = std::min(height, yStart + rowsPerStrip);
+                } else {
                     m_kernels.runStripF32(m_params,
                                           scratchBufs,
-                                          epilogue,
+                                          f32Epilogue,
                                           src + roi * area * ic,
-                                          dst + roi * area * oc,
+                                          dstF32 + roi * area * oc,
                                           yStart,
                                           yEnd);
                 }
-            });
-        }
+            }
+        });
     }
 
 private:
@@ -866,7 +866,6 @@ private:
     std::vector<float> m_dqScales;
     std::vector<int8_t> m_packedWeights;
     std::vector<int32_t> m_borderCorr;
-    std::once_flag m_packWeights;
 };
 #endif
 
@@ -930,11 +929,13 @@ bool Int8ConvolutionExecutor::supportsSparseI8mmU8Geometry(const VectorDims& inp
                                                            const VectorDims& weights,
                                                            const VectorDims& output) {
 #if defined(OV_CPU_WITH_ACL)
-    // Sparse SUDOT amortizes sparse k4 packing and L1D weight blocking when IC >= 64 and
-    // spatial work is substantial (excludes tiny 7x7 / 13x13 spatial maps where ACL GEMM already wins).
+    // Kernel requirements: IC % 16 == 0 (NEON packs 4 k4 steps = 16 channels per iteration),
+    // IC <= 4096 (bounds worst-case int32_t accumulation: 9 * 4096 * 255 * 128 < INT32_MAX and fits k4 in uint16_t),
+    // and OC % 16 == 0 (Nr = 16 microkernel block size).
+    // Performance gates: IC >= 64, H * W >= 256, and N * H * W >= 1024 amortize sparse k4 packing and L1D weight
+    // blocking (excluding tiny 7x7 / 13x13 spatial maps where ACL GEMM already wins).
     constexpr size_t minInputChannels = 64;
-    constexpr size_t maxInputChannels =
-        4096;  // bounds worst-case int32_t accumulation: 9 * 4096 * 255 * 128 < INT32_MAX
+    constexpr size_t maxInputChannels = 4096;
     return isSparseI8mmAvailable() && input.size() == 4 && weights.size() == 4 && output.size() == 4 && input[0] > 0 &&
            input[2] > 0 && input[3] > 0 && input[0] == output[0] && input[2] == output[2] && input[3] == output[3] &&
            weights[0] == output[1] && weights[1] == input[1] && weights[2] == 3 && weights[3] == 3 &&
@@ -953,11 +954,12 @@ bool Int8ConvolutionExecutor::supportsSparseI8mmF32Geometry(const VectorDims& in
                                                             const VectorDims& weights,
                                                             const VectorDims& output) {
 #if defined(OV_CPU_WITH_ACL)
-    // FP32-destination sparse/direct SUDOT targets the ACL FP16 GEMM regime (IC < 64 or OC < 64)
-    // where ACL FP16 does not use Winograd and 64 MAC/cycle SUDOT beats 32 MAC/cycle FP16 GEMM
-    // even on dense inputs.
+    // Kernel requirements: IC >= 16, IC % 16 == 0, IC <= 4096 (int32_t accumulation and uint16_t k4 bound),
+    // and OC % 16 == 0.
+    // Performance gates: (IC < 64 || OC < 64) targets the ACL FP16 GEMM regime where ACL does not use Winograd
+    // and 64 MAC/cycle SUDOT beats 32 MAC/cycle FP16 GEMM; H * W >= 1024 amortizes strip packing and setup.
     constexpr size_t minInputChannels = 16;
-    constexpr size_t maxInputChannels = 4096;  // bounds worst-case int32_t accumulation
+    constexpr size_t maxInputChannels = 4096;
     return isSparseI8mmAvailable() && input.size() == 4 && weights.size() == 4 && output.size() == 4 && input[0] > 0 &&
            input[2] > 0 && input[3] > 0 && input[0] == output[0] && input[2] == output[2] && input[3] == output[3] &&
            weights[0] == output[1] && weights[1] == input[1] && weights[2] == 3 && weights[3] == 3 &&
