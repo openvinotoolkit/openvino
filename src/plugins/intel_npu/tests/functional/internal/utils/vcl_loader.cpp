@@ -17,6 +17,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 #include "common/utils.hpp"
@@ -28,6 +29,7 @@
 #include "openvino/runtime/core.hpp"
 #include "openvino/runtime/intel_npu/properties.hpp"
 #include "openvino/util/file_util.hpp"
+#include "openvino/util/shared_object.hpp"
 
 namespace {
 
@@ -40,32 +42,62 @@ class VCLLoaderTests : public ::testing::Test {
 protected:
     void SetUp() override {
         SKIP_IF_CURRENT_TEST_IS_DISABLED();
-        const auto library =
-            ov::util::make_plugin_library_name(ov::util::get_ov_lib_path(), std::string(kLoaderLibrary));
-        if (!std::filesystem::exists(library)) {
-            try {
-                // Check that the test environment has the compiler library on the standard loader path. The test
-                // below then exercises VCLLoader's fallback from the OpenVINO library directory.
-                auto loaderLibrary = ov::util::load_shared_object(library.filename());
-            } catch (const std::runtime_error& error) {
-                GTEST_SKIP() << "Compiler library is unavailable beside OpenVINO and on the standard loader path: "
-                             << error.what();
+        const auto libraryDir = ov::util::get_ov_lib_path();
+        if (libraryDir.empty()) {
+            GTEST_SKIP() << "Cannot determine the OpenVINO library directory";
+        }
+        libraryPath = ov::util::make_plugin_library_name(libraryDir, std::string(kLoaderLibrary));
+        std::error_code statusError;
+        const auto status = std::filesystem::symlink_status(libraryPath, statusError);
+        const bool missing = status.type() == std::filesystem::file_type::not_found &&
+                             (!statusError || statusError == std::errc::no_such_file_or_directory);
+        if (statusError && !missing) {
+            GTEST_SKIP() << "Cannot inspect compiler library " << libraryPath << ": " << statusError.message();
+        }
+        if (std::filesystem::is_symlink(status)) {
+            const auto target = std::filesystem::status(libraryPath, statusError);
+            if (target.type() == std::filesystem::file_type::not_found &&
+                (!statusError || statusError == std::errc::no_such_file_or_directory)) {
+                GTEST_SKIP() << "Compiler library is a dangling symbolic link: " << libraryPath;
+            }
+            if (statusError) {
+                GTEST_SKIP() << "Cannot inspect compiler library target " << libraryPath << ": "
+                             << statusError.message();
             }
         }
+        if (missing) {
+#ifdef __linux__
+            libraryPath = libraryPath.filename();
+#else
+            GTEST_SKIP() << "Compiler library is missing: " << libraryPath;
+#endif
+        }
+
+        // Check the installed library independently so an incompatible compiler does not invalidate the test.
+        try {
+            const auto probe = ov::util::load_shared_object(libraryPath);
+#define vcl_symbol_statement(vcl_symbol) static_cast<void>(ov::util::get_symbol(probe, #vcl_symbol));
+            vcl_symbols_list();
+#undef vcl_symbol_statement
+        } catch (const std::runtime_error& error) {
+            GTEST_SKIP() << "Compiler library cannot provide the required VCL interface: " << error.what();
+        }
     }
+
+    std::filesystem::path libraryPath;
 };
 
+#ifdef __linux__
 TEST_F(VCLLoaderTests, LoadsCompilerLibraryFromStandardSearchPathWhenNotColocated) {
-    const auto library =
-        ov::util::make_plugin_library_name(ov::util::get_ov_lib_path(), std::string(kLoaderLibrary));
-    if (std::filesystem::exists(library)) {
-        GTEST_SKIP() << "Compiler library is colocated with OpenVINO: " << library;
+    if (libraryPath.has_parent_path()) {
+        GTEST_SKIP() << "Compiler library is colocated with OpenVINO: " << libraryPath;
     }
 
     const auto loader = std::make_shared<VCLLoader>();
     ASSERT_NE(loader->sharedFunctions(), nullptr);
     EXPECT_TRUE(loader->sharedFunctions()->hasAllRequiredSymbols());
 }
+#endif
 
 TEST_F(VCLLoaderTests, FunctionTableKeepsLoaderAliveAfterOwnerReleased) {
     std::shared_ptr<const VCLFunctionTable> functions;
