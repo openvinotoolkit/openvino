@@ -151,7 +151,7 @@ jobs:
     name: Arc BMG dGPU hello_remote_tensor Sample Level Zero
     needs: [ Build, Docker, Smart_CI ]
     if: fromJSON(needs.smart_ci.outputs.affected_components).GPU.test || fromJSON(needs.smart_ci.outputs.affected_components).samples.test
-    timeout-minutes: 30
+    timeout-minutes: 40
     runs-on:
       group: 'Intel-GPU'
       labels: [ 'self-hosted', 'dgpu', 'BMG-precommit', 'Linux' ]
@@ -204,8 +204,9 @@ jobs:
           export IE_APP_PATH=$INSTALL_DIR/samples_bin
           python3 -m pip install -r $INSTALL_TEST_DIR/smoke_tests/requirements.txt pytest-timeout==2.4.0
           source ${INSTALL_DIR}/setupvars.sh
+          # Allow slow initial test-data downloads without timing out the sample tests.
           python3 -m pytest $INSTALL_TEST_DIR/smoke_tests/test_hello_remote_tensor.py \
-            -v -ra --timeout=180 \
+            -v -ra --timeout=360 \
             --junitxml=$INSTALL_TEST_DIR/TEST-hello_remote_tensor.xml
 
       - name: Upload Test Results

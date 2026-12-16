@@ -8,8 +8,8 @@
 #include <tuple>
 #include <vector>
 
-#include "shared_test_classes/base/ov_subgraph.hpp"
 #include "common_test_utils/subgraph_builders/weights_decompression_builders.hpp"
+#include "shared_test_classes/base/ov_subgraph.hpp"
 
 namespace ov {
 namespace test {
@@ -29,8 +29,8 @@ using TokensPerExpert = std::vector<std::vector<size_t>>;
 ///   rank 3 → 3D×3D: A:[G,M,K] x B:[G,N,K] → [G,M,N] (no offsets)
 struct GroupedMatMulShapeParams {
     ov::test::InputShape a_input_shape;  ///< Dynamic shape + static test shapes
-    ov::Shape            b_shape;        ///< Pre-transposed weight shape [G, N, K]
-    TokensPerExpert      tokens_per_expert;  ///< Per-iter routing; empty = even
+    ov::Shape b_shape;                   ///< Pre-transposed weight shape [G, N, K]
+    TokensPerExpert tokens_per_expert;   ///< Per-iter routing; empty = even
 };
 
 class GroupedMatMulTestBase : virtual public ov::test::SubgraphBaseTest {
@@ -39,6 +39,7 @@ protected:
     ov::element::Type act_type_;
     std::string model_name_;
     // ov op type name expected to appear in the executed network (via ProfilingInfo::node_type).
+    // Not a plugin specific primitive.
     // Empty = skip the check.
     std::string expected_primitive_;
 
@@ -48,56 +49,68 @@ protected:
     void generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) override;
 };
 
-using GroupedMatMulParams = std::tuple<
-    GroupedMatMulShapeParams,  // shape bundle
-    ov::element::Type,         // element type
-    std::string,               // target device
-    std::string                // expected ov op type in the executed network (empty = skip check)
->;
+/// Builds plain (uncompressed) weights in the activation precision. Not parameterized, so that
+/// both the shared and the plugin specific tests can reuse it.
+class GroupedMatMulPlainBase : virtual public GroupedMatMulTestBase {
+protected:
+    std::shared_ptr<ov::Node> build_weights() override;
+};
+
+/// Builds weights as a decompression subgraph. Not parameterized, so that both the shared and the
+/// plugin specific tests can reuse it. Derived classes fill the m_* members in their SetUp().
+class GroupedMatMulCompressedBase : virtual public GroupedMatMulTestBase {
+protected:
+    std::shared_ptr<ov::Node> build_weights() override;
+    // Dequantization adds rounding error on top of the uncompressed path. Call after
+    // GroupedMatMulTestBase::SetUp().
+    void set_compressed_thresholds();
+
+    ov::element::Type m_weights_prec;
+    ov::element::Type m_decomp_prec;
+    ov::element::Type m_scale_prec;
+    ov::test::utils::DecompressionType m_multiply_type = ov::test::utils::DecompressionType::full;
+    ov::test::utils::DecompressionType m_subtract_type = ov::test::utils::DecompressionType::full;
+    bool m_reshape_on_decomp = false;
+    int m_group_size = -1;
+};
+
+using GroupedMatMulParams = std::tuple<GroupedMatMulShapeParams,  // shape bundle
+                                       ov::element::Type,         // element type
+                                       std::string,               // target device
+                                       std::string  // expected ov op type in the executed network (empty = skip check)
+                                       >;
 
 class GroupedMatMulLayerTest : public testing::WithParamInterface<GroupedMatMulParams>,
-                               virtual public GroupedMatMulTestBase {
+                               virtual public GroupedMatMulPlainBase {
 public:
     static std::string getTestCaseName(const testing::TestParamInfo<GroupedMatMulParams>& obj);
 
 protected:
     void SetUp() override;
-    std::shared_ptr<ov::Node> build_weights() override;
 };
 
-using GroupedMatMulCompressedParams = std::tuple<
-    GroupedMatMulShapeParams,                // shape bundle
-    ov::element::Type,                       // activation element type
-    ov::element::Type,                       // weights (compressed) precision
-    ov::element::Type,                       // decompression precision
-    ov::element::Type,                       // scale precision
-    ov::test::utils::DecompressionType,      // multiply type (full/empty/scalar)
-    ov::test::utils::DecompressionType,      // subtract type (full/empty/scalar)
-    bool,                                    // reshape_on_decompression
-    int,                                     // decompression_group_size (-1 = per-OC)
-    std::string,                             // target device
-    std::string,                             // expected ov op type in the executed network (empty = skip check)
-    ov::AnyMap                               // additional plugin configuration (e.g. dynamic_quantization_group_size)
->;
+using GroupedMatMulCompressedParams =
+    std::tuple<GroupedMatMulShapeParams,            // shape bundle
+               ov::element::Type,                   // activation element type
+               ov::element::Type,                   // weights (compressed) precision
+               ov::element::Type,                   // decompression precision
+               ov::element::Type,                   // scale precision
+               ov::test::utils::DecompressionType,  // multiply type (full/empty/scalar)
+               ov::test::utils::DecompressionType,  // subtract type (full/empty/scalar)
+               bool,                                // reshape_on_decompression
+               int,                                 // decompression_group_size (-1 = per-OC)
+               std::string,                         // target device
+               std::string,                         // expected ov op type in the executed network (empty = skip check)
+               ov::AnyMap  // additional plugin configuration (e.g. dynamic_quantization_group_size)
+               >;
 
-class GroupedMatMulCompressedLayerTest
-    : public testing::WithParamInterface<GroupedMatMulCompressedParams>,
-      virtual public GroupedMatMulTestBase {
+class GroupedMatMulCompressedLayerTest : public testing::WithParamInterface<GroupedMatMulCompressedParams>,
+                                         virtual public GroupedMatMulCompressedBase {
 public:
     static std::string getTestCaseName(const testing::TestParamInfo<GroupedMatMulCompressedParams>& obj);
 
 protected:
     void SetUp() override;
-    std::shared_ptr<ov::Node> build_weights() override;
-
-private:
-    ov::element::Type weights_prec_;
-    ov::element::Type decomp_prec_;
-    ov::element::Type scale_prec_;
-    ov::test::utils::DecompressionType multiply_type_;
-    ov::test::utils::DecompressionType subtract_type_;
-    bool reshape_on_decomp_;
-    int group_size_;
 };
 
 }  // namespace test
