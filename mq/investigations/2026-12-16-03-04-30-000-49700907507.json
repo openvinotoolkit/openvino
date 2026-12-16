@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-16-03-04-30-000-49700907507",
+  "timestamp": "2026-12-16T03:04:30Z",
+  "run_id": "49700907507",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49700907507",
+  "workflow_name": "Clang-tidy static analysis (Ubuntu 24.04, Python 3.12, Clang-18, Clang-tidy-18)",
+  "pr_number": "40495",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40495",
+  "author": "clemlesne",
+  "category": "Code Issue",
+  "title": "Build fails: undeclared OV_CAPTURE_CPY_AND_THIS lambda capture (macro not defined in master)",
+  "signature": "'OV_CAPTURE_CPY_AND_THIS' was not declared in this scope|Code Issue",
+  "signature_hash": "dd17ac9a421ab56a",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build-aarch64 / Build",
+      "conclusion": "failure",
+      "symptom": "Cmake build with clang-tidy enabled fails on decompose_reduce_l2_f16.cpp: undeclared identifier OV_CAPTURE_CPY_AND_THIS, reduce_l2_m and this not captured, unused include pp.hpp (exit code 2)"
+    },
+    {
+      "name": "ci/gha_overall_status_clang_tidy",
+      "conclusion": "failure",
+      "symptom": "Aggregate status check failed because Build-aarch64 / Build failed"
+    }
+  ],
+  "key_errors": [
+    "decompose_reduce_l2_f16.cpp:27:1: error: included header pp.hpp is not used directly [misc-include-cleaner,-warnings-as-errors]",
+    "decompose_reduce_l2_f16.cpp:34:43: error: use of undeclared identifier 'OV_CAPTURE_CPY_AND_THIS' [clang-diagnostic-error]",
+    "decompose_reduce_l2_f16.cpp:36:80: error: variable 'reduce_l2_m' cannot be implicitly captured in a lambda with no capture-default specified [clang-diagnostic-error]",
+    "decompose_reduce_l2_f16.cpp:38:13: error: 'this' cannot be implicitly captured in this context [clang-diagnostic-error]",
+    "gmake[2]: *** [CMakeFiles/Makefile2:11686: src/plugins/intel_cpu/CMakeFiles/openvino_intel_cpu_plugin.dir/all] Error 2"
+  ],
+  "root_cause": "decompose_reduce_l2_f16.cpp, added by PR 40495, uses the macro OV_CAPTURE_CPY_AND_THIS as the lambda capture of the matcher callback and includes openvino/util/pp.hpp. The macro is not defined anywhere in the master tree (no match in src/), so clang parses it as an undeclared identifier, the lambda has no capture-default, and reduce_l2_m and this cannot be used inside the callback. The pp.hpp include is flagged by misc-include-cleaner because no symbol from it is used. The failure is deterministic and code-level, identical to the one already seen in the Linux ARM64 cross-compilation build of the same PR.",
+  "reproduction_steps": "Configure an aarch64 build with ENABLE_CLANG_TIDY=ON and CMAKE_COMPILE_WARNING_AS_ERROR=ON at the PR head, then build the openvino_intel_cpu_plugin target. The error reproduces when compiling src/plugins/intel_cpu/src/transformations/cpu_opset/arm/pass/decompose_reduce_l2_f16.cpp.",
+  "recommended_actions": [
+    "In decompose_reduce_l2_f16.cpp replace [OV_CAPTURE_CPY_AND_THIS] with an explicit capture (for example [this, reduce_l2_m]) or the capture form used by sibling passes in src/plugins/intel_cpu/src/transformations/cpu_opset/arm/pass/.",
+    "Remove the unused #include \"openvino/util/pp.hpp\" once the macro is gone.",
+    "Rebuild the aarch64 target with clang-tidy and -Werror and run the DecomposeReduceL2F16Test unit test added by the PR.",
+    "Push the fix to PR 40495 and re-queue it. Do not rerun the failed jobs; the failure is not transient."
+  ],
+  "prevention_strategies": "Build the changed plugin with clang-tidy and -Werror on aarch64 before pushing. Do not use macros that are not defined in the tree; check that a macro is available on the PR base branch. Use the same lambda capture forms as existing passes in the same directory.",
+  "historical_context": "Pattern dd17ac9a421ab56a already has 21 prior occurrences since 2026-12-09T10:08:22Z across several PRs. The previous occurrence for this PR was the Linux ARM64 cross-compilation run 49700907450 (about 25 minutes earlier) with the same file and macro. No resolution is recorded yet. rerun_search_string is null because the category is Code Issue."
+}
