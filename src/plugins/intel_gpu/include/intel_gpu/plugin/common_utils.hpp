@@ -102,6 +102,13 @@ inline ov::element::Type convert_to_supported_device_type(ov::element::Type et) 
 bool is_supported(ov::element::Type_t et);
 bool data_types_are_supported(const ov::Node* node);
 
+/// The activation type the paged ops of a model run in: the key of PagedAttentionExtension, input_embeds of
+/// PagedCausalConv1D, the query of PagedGatedDeltaNet or x of PagedSelectiveSSM. The first paged op with a static type
+/// wins (a hybrid model has one activation type). Returns `dynamic` when the model has no such op.
+/// In ACCURACY mode the inference precision is dynamic and the kernels use this type instead: call it once the model has
+/// its final types (after ConvertPrecision).
+ov::element::Type get_paged_ops_activation_type(const ov::Model& model);
+
 using PrecisionMap = std::map<ov::element::Type_t, ov::element::Type>;
 
 std::vector<cldnn::optional_data_type> get_output_data_types(const ov::Node* op, PrecisionMap precision_map = {});

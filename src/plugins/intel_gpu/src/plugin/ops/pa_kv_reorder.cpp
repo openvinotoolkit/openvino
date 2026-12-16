@@ -12,7 +12,6 @@
 #include "intel_gpu/primitives/paged_attention.hpp"
 #include "openvino/core/model.hpp"
 #include "openvino/runtime/internal_properties.hpp"
-#include "plugin/transformations/resolve_paged_attn_inference_precision.hpp"
 
 namespace ov {
 namespace op {
@@ -56,7 +55,7 @@ static void CreatePA_KV_ReorderOp(ProgramBuilder& p, const std::shared_ptr<ov::o
     // underlying cache layout is packed u4.
     const auto cache_type = config.get_kv_cache_precision();
     // The scale/zp of a compressed cache are stored in the activation type the kernels see. In ACCURACY mode the inference
-    // precision is dynamic, so take that type from the paged ops of the final model, as ResolvePagedAttnInferencePrecision does.
+    // precision is dynamic, so take that type from the paged ops of the final model, as the ConvertPagedAttnInputs callbacks do.
     auto infer_precision = config.get_inference_precision();
     if (infer_precision == ov::element::dynamic) {
         if (const auto model = p.get_model()) {

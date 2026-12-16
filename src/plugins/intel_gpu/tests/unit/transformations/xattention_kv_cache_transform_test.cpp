@@ -505,7 +505,7 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                          PagedStateTableAccuracyTest,
                          testing::Combine(testing::Values(StateOp::CONV, StateOp::GDN, StateOp::SSM), testing::Values(ov::element::f16, ov::element::f32)));
 
-// pa_kv_reorder and ResolvePagedAttnInferencePrecision take the activation type of a model from its paged ops.
+// pa_kv_reorder and the ConvertPagedAttnInputs callbacks take the activation type of a model from its paged ops.
 TEST(PagedOpsActivationTypeTest, FollowsTheActivationInputOfThePagedOp) {
     for (const auto type : {ov::element::f16, ov::element::f32, ov::element::bf16}) {
         EXPECT_EQ(ov::intel_gpu::get_paged_ops_activation_type(*create_xattention_paged_attention_model(false, type)), type);

@@ -11,10 +11,15 @@
 #include "intel_gpu/runtime/memory_caps.hpp"
 #include "intel_gpu/runtime/debug_configuration.hpp"
 
+#include "openvino/core/model.hpp"
 #include "openvino/core/type/element_type.hpp"
 #include "openvino/reference/convert.hpp"
 #include "openvino/runtime/tensor.hpp"
 #include "openvino/runtime/make_tensor.hpp"
+#include "openvino/op/paged_attention.hpp"
+#include "openvino/op/paged_causal_conv1d.hpp"
+#include "openvino/op/paged_gated_delta_net.hpp"
+#include "openvino/op/paged_selective_ssm.hpp"
 #include "openvino/op/util/op_types.hpp"
 
 #include <algorithm>
@@ -492,6 +497,23 @@ std::vector<cldnn::optional_data_type> get_output_data_types(const ov::Node* op,
         output_data_types.push_back(cldnn::element_type_to_data_type(type));
     }
     return output_data_types;
+}
+
+ov::element::Type get_paged_ops_activation_type(const ov::Model& model) {
+    for (const auto& op : model.get_ordered_ops()) {
+        ov::element::Type type = ov::element::dynamic;
+        if (ov::is_type<ov::op::PagedAttentionExtension>(op)) {
+            type = op->get_input_element_type(1);  // key
+        } else if (ov::is_type<ov::op::internal::PagedCausalConv1D>(op) || ov::is_type<ov::op::internal::PagedGatedDeltaNet>(op)) {
+            type = op->get_input_element_type(0);  // input_embeds / query
+        } else if (ov::is_type<ov::op::internal::PagedSelectiveSSM>(op)) {
+            type = op->get_input_element_type(3);  // x
+        }
+        if (type.is_static()) {
+            return type;
+        }
+    }
+    return ov::element::dynamic;
 }
 
 }  // namespace ov::intel_gpu
