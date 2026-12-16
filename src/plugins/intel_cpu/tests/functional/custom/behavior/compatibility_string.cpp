@@ -275,9 +275,9 @@ std::string with_major(const std::string& version, size_t major) {
 }
 
 std::string with_tweak(const std::string& build_number, const std::string& tweak = ".1") {
-    auto result = build_number;
-    result.insert(result.find('-'), tweak);
-    return result;
+    const auto build_info = build_number.find('-');
+    const auto patch_end = build_number.find('.', build_number.find('.', build_number.find('.') + 1) + 1);
+    return build_number.substr(0, std::min(patch_end, build_info)) + tweak + build_number.substr(build_info);
 }
 
 std::string replace_blob_requirements(const std::string& blob, const std::string& requirements) {
@@ -421,7 +421,8 @@ TEST_F(VersionCompatibilityCPU, CacheOfOtherPatchVersionIsReused) {
             content.replace(pos, from.size(), to);
         };
         const auto short_version = [](const std::string& build) {
-            return build.substr(0, build.find('-'));
+            const auto numbers = build.substr(0, build.find('-'));
+            return numbers.substr(0, numbers.find('.', numbers.find('.', numbers.find('.') + 1) + 1));
         };
         replace("OV_VERSION:" + cached_build_number, "OV_VERSION:" + other_build_number);
         replace("ov=" + short_version(cached_build_number) + ";", "ov=" + short_version(other_build_number) + ";");
