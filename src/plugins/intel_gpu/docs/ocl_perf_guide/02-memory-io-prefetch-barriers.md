@@ -235,9 +235,11 @@ holds elements (2i, 2i + 1) of one channel; the 16 element positions are the wor
 - `intel_sub_group_block_read_us8`, `intel_sub_group_block_read8` (e.g. a DPAS operand from SLM), `intel_sub_group_block_read(const global uint*)`.
 - **4 B address alignment is required.** DG2 (MEASURED): `block_read uint` with an odd row pitch gave wrong results (error 49), and
   `block_read_us` at a 2 B offset was also wrong.
-- Use the block read only when the pitch is even and the address 4 B aligned (and the tile is whole); otherwise fall back to a dword
-  load at `addr & ~3` followed by a shift. A fallback that loaded two `ushort`s was miscompiled on DG2 for some pitches / views
-  (the second row block was wrong, chapter 01 §11.2).
+- Use the block read only when the pitch is even and the address 4 B aligned (and the tile is whole); otherwise fall back to 4 B-aligned
+  dword loads. At an aligned address one dword holds both 16-bit halves. At a 2 B offset the halves straddle two dwords: take the high
+  half of the dword at `addr & ~3` and the low half of the next one (`p[0] >> 16 | p[1] << 16`); one load and a shift recover only the
+  first half. A half past the valid extent is masked to 0 or its dword is not loaded (chapter 01 §11.2). A fallback that loaded two
+  `ushort`s was miscompiled on DG2 for some pitches / views (the second row block was wrong, chapter 01 §11.2).
 
 ### 5.2 1D whole-tile read for rows shorter than 64 B (`intel_sub_group_block_read_uc16`)
 

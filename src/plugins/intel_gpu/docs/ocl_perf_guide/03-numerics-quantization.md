@@ -305,13 +305,17 @@ Reject unsupported dtypes on the host.
 
 In a chained network, **only the ops of the first layer** see identical inputs under the two configurations. Later layers
 receive already-perturbed inputs and measure `kernel error + propagation`.
-- Compare layer 0 against the output dtype's own granularity (f16: ~4.9e-4 relative = 1 ULP).
+- Compare layer 0 elementwise against the output dtype's rounding granularity: for f16 the unit roundoff is 2^-11 ≈ 4.9e-4
+  relative (one ULP is 2^-10 ≈ 9.8e-4 at 1.0). An aggregate (relative L2, mean) at that level only shows that the typical
+  difference is rounding-sized: swapping two values 8 ULP apart (1.0 and 1.0078125) in a 512-element f16 vector gives a
+  relative L2 of 4.9e-4. To exclude an indexing or coverage defect, check the maximum per-element difference, in ULP,
+  against the identical-input reference.
 - Self-consistency check: outputs that provably depend only on identical data must be bit-identical under both
   configurations (proof that the dumps are comparable).
 - End-to-end similarity (WWB) moves by ±0.05 on last-bit changes → **do not use it as a kernel regression gate**; use a
   per-op exact reference (gtest).
 
-> **Case (attention kernel, B70, MEASURED):** minicpm4-0.5b (24 attention layers, f16 output), relative L2 per (token, head) vs the reference kernel at layer 0: one tiling mean 1e-6 / max 5.07e-4, the default tiling 2.5e-5 / 6.82e-4 — max ≈ 1.0~1.4 ULP, mean ≈ 0.05 ULP, a level impossible for an indexing / coverage defect. Then `3e-5 (L0) → 7e-3 (L1) → 5e-2 (L2) → 0.08 plateau` (1600x amplification), reached by the correct and the buggy configurations alike. Tokens of the first tile depend only on themselves: their 24-layer mean was 0.0000. Lesson: the WWB −0.070 of this model was not a kernel bug.
+> **Case (attention kernel, B70, MEASURED):** minicpm4-0.5b (24 attention layers, f16 output), relative L2 per (token, head) vs the reference kernel at layer 0: one tiling mean 1e-6 / max 5.07e-4, the default tiling 2.5e-5 / 6.82e-4 — max ≈ 1.0~1.4 × 2^-11 (the f16 unit roundoff), mean ≈ 0.05 × 2^-11 or less: rounding-sized on aggregate, which alone does not exclude a defect confined to a few elements (the per-element check above does). Then `3e-5 (L0) → 7e-3 (L1) → 5e-2 (L2) → 0.08 plateau` (1600x amplification), reached by the correct and the buggy configurations alike. Tokens of the first tile depend only on themselves: their 24-layer mean was 0.0000. Lesson: the WWB −0.070 of this model was not evidence of a kernel bug.
 
 **Iterative models (e.g. diffusion):** the final output is the wrong oracle; any rounding change is amplified over the
 iterations. Use one step (one denoiser call) with identical fixed inputs against the CPU plugin in f32 and compare relative

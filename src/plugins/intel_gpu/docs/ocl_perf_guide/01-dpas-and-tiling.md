@@ -369,8 +369,11 @@ SG8 changes only the code that puts the DPAS K axis on the lanes, that is, the A
 elementwise stages) is shared. Designing the per-row state as lane = C column is what makes the port small. The pieces that change:
 1. **The stage-1 A-operand load**: SG16 `ushort8` (lane = one K element) → SG8 `int8` (lane = one dword = two K elements), component = row.
    Fast path: one `intel_sub_group_block_read((const __global uint *)row)` per row (8 lanes × 4 B = 32 B), guarded by an even pitch with a 4 B-aligned base
-   (proven once per WG) and by the whole tile lying inside the valid depth. Tails and misaligned views use a fallback that reads each lane's two halves as one
-   aligned dword: two separate `ushort` loads were **miscompiled** on DG2 for some pitches / views (MEASURED: the second row block was wrong).
+   (proven once per WG) and by the whole tile lying inside the valid depth. Tails and misaligned views use a fallback built from 4 B-aligned dword loads only.
+   When the lane's first half starts a dword, one load gives both halves, and the second half is masked to 0 if it lies past the valid depth. At a 2 B offset
+   the two halves straddle two dwords: the lane takes the high half of the dword at `addr & ~3` and the low half of the next one (`p[0] >> 16 | p[1] << 16`),
+   and skips the second load when that half lies past the valid depth. A lane whose first half lies past the valid depth gets 0. Two separate `ushort` loads
+   were **miscompiled** on DG2 for some pitches / views (MEASURED: the second row block was wrong).
    A quantized int8 A is dequantised `(q - zp) * scale` per element straight into the dword A (byte loads, no alignment assumption).
 2. **The stage-2 A read from SLM**: `intel_sub_group_block_read_us8` → `as_int8(intel_sub_group_block_read8((__local uint *)p))`. One SLM row = DPAS K halves
    = 8 dwords = one SG8 block-read row.
