@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 666,
+  "total": 667,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -7215,6 +7215,15 @@
       "category": "Infrastructure",
       "signature_hash": "32d3435950a13f58",
       "pr_number": "39755"
+    },
+    {
+      "investigation_id": "2026-12-16-12-07-19-395-49785989203",
+      "run_id": "49785989203",
+      "timestamp": "2026-12-16T12:07:19.395Z",
+      "title": "Windows build cannot publish artifacts: shared drive reports disk full (WinError 112)",
+      "category": "Infrastructure",
+      "signature_hash": "32d3435950a13f58",
+      "pr_number": "41196"
     }
   ]
 }

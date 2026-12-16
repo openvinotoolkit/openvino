@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-16-12-07-19-395-49785989203",
+  "timestamp": "2026-12-16T12:07:19.395Z",
+  "run_id": "49785989203",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49785989203",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "41196",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41196",
+  "author": "asukhobo",
+  "category": "Infrastructure",
+  "title": "Windows build cannot publish artifacts: shared drive reports disk full (WinError 112)",
+  "signature": "there is not enough space on the disk winerror 112|Infrastructure",
+  "signature_hash": "32d3435950a13f58",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build / Build",
+      "conclusion": "failure",
+      "symptom": "Store artifacts to a shared drive failed for every listed package, the manifest, and wheels."
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Check status of all jobs propagated the Build job failure."
+    }
+  ],
+  "key_errors": [
+    "Build job 153381355986 log L37290: 2026-12-16T11:55:38.7041477Z 12-16-2026 11:55:38 __main__        ERROR    Failed to copy C:\\actions-runner\\_work\\openvino\\openvino\\openvino_build/openvino_package.zip: [WinError 112] There is not enough space on the disk: 'C:\\\\mount\\\\build-artifacts\\\\dldt\\\\releases\\\\2026\\\\5.1\\\\commit\\\\29cfd50d8562346ea04cc9b79532dee24e73175d'",
+    "Build job 153381355986 log L37299: 2026-12-16T11:55:39.1306266Z 12-16-2026 11:55:39 __main__        ERROR    Failed to copy C:\\actions-runner\\_work\\openvino\\openvino\\manifest.yml: [WinError 112] There is not enough space on the disk: 'C:\\\\mount\\\\build-artifacts\\\\dldt\\\\releases\\\\2026\\\\5.1\\\\commit\\\\29cfd50d8562346ea04cc9b79532dee24e73175d'",
+    "Build job 153381355986 log L37312: 2026-12-16T11:55:39.9470846Z   File \"C:\\actions-runner\\_work\\openvino\\openvino\\./openvino/.github/actions/store_artifacts/store_artifacts.py\", line 138, in main",
+    "Build job 153381355986 log L37315: 2026-12-16T11:55:39.9473498Z FileNotFoundError: [Errno 2] No such file or directory: 'C:\\\\mount\\\\build-artifacts\\\\dldt\\\\releases\\\\2026\\\\5.1\\\\commit\\\\29cfd50d8562346ea04cc9b79532dee24e73175d\\\\public_windows_vs2022_release\\\\workflow_link.txt'"
+  ],
+  "root_cause": "Attempt 1 produced the build outputs locally, but all seven publish operations reported WinError 112 on the destination commit directory under C:\\mount\\build-artifacts. Even manifest.yml could not be published. The destination had insufficient writable capacity; logs do not distinguish backing volume exhaustion from a quota. The missing output directory then caused FileNotFoundError while writing workflow_link.txt at .github/actions/store_artifacts/store_artifacts.py:138, followed by the overall status failure. The merge-group commit only updates NPU compiler package metadata and does not change artifact publishing; the same failure affected a separate Debug run on master. A retry alone is unlikely to help, and the collected PR state is already merged.",
+  "reproduction_steps": "N/A for the live share outside CI. For a controlled regression test, mock directory creation or copy to raise an out-of-space OSError and verify the artifact action preserves that error and does not attempt to write workflow_link.txt.",
+  "recommended_actions": [
+    "Have CI storage owners check destination free space and applicable quotas around 11:55 UTC, then recover headroom with retention-policy cleanup or added capacity.",
+    "Confirm a fresh artifact upload succeeds before retrying any still-needed validation; do not requeue the merged PR.",
+    "At .github/actions/store_artifacts/store_artifacts.py:138, preserve the original capacity error and write workflow_link.txt only after successful publication."
+  ],
+  "prevention_strategies": "Alert on destination headroom and quotas, verify retention cleanup across branch prefixes, and fail early on destination capacity errors. Never mark incomplete artifact publication as successful.",
+  "historical_context": "Fourth recorded occurrence of 32d3435950a13f58. The most recent prior run was Windows Debug on master, 49780686910; two prior instances on November 4 were 41923824165 and 41923823854. No confirmed recovery is recorded. A scoped issue search returned no matches."
+}
