@@ -130,10 +130,8 @@ ov::OutputVector ov::pass::LinearAttentionDecomposition::decompose(
     const auto group = q_heads >= kv_heads ? q_heads / kv_heads : 1;
 
     const auto scale = node->get_scale() == 0.0f ? 1.0f / std::sqrt(static_cast<float>(dk)) : node->get_scale();
+    // The scale multiplies the completed readout, not the query, so a large scale cannot overflow the query.
     ov::Output<ov::Node> query = to_f32(input(LAInputs::QUERY));
-    if (scale != 1.0f) {
-        query = register_new_node<v1::Multiply>(query, v0::Constant::create(f32, ov::Shape{}, {scale}));
-    }
     if (q_heads < kv_heads) {
         query = expand_heads(reshape(query, {0, 0, q_heads, dk}), q_heads, kv_heads);
     }
@@ -184,7 +182,11 @@ ov::OutputVector ov::pass::LinearAttentionDecomposition::decompose(
     }
 
     const auto out_heads = std::max(q_heads, kv_heads);
-    ov::Output<ov::Node> output = reshape(recurrence[0], {0, 0, out_heads * dv});
+    ov::Output<ov::Node> output = recurrence[0];
+    if (scale != 1.0f) {
+        output = register_new_node<v1::Multiply>(output, v0::Constant::create(f32, ov::Shape{}, {scale}));
+    }
+    output = reshape(output, {0, 0, out_heads * dv});
     ov::Output<ov::Node> present = register_new_node<v15::Squeeze>(recurrence[1], la::i64_const({1}));
     const auto out_type = node->get_output_element_type(0);
     const auto state_type = node->get_output_element_type(1);

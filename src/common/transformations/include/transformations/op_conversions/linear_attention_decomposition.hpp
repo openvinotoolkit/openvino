@@ -21,7 +21,7 @@ class TRANSFORMATIONS_API LinearAttentionDecomposition;
  * @brief Lowers LinearAttention to a v5::Loop over the sequence that carries the [dk, dv] state of every kv head.
  *
  * Everything that does not depend on the recurrence runs once, vectorised, before the Loop: the f32 up-conversion,
- * the query scale, exp(decay) and the head expansion (query heads for inverse GQA, shared key heads). The tensors
+ * exp(decay) and the head expansion (query heads for inverse GQA, shared key heads). The tensors
  * are reshaped so that one token slice broadcasts against the state without any reshape in the Loop body:
  *   q [B, T, Hkv, G, dk], k [B, T, Hkv, dk, 1], v [B, T, Hkv, 1, dv], exp(decay) [B, T, Hkv, dk | 1, 1],
  *   beta [B, T, Hkv | 1, 1, 1], state [B, 1, Hkv, dk, dv]; G = q_num_heads / kv_num_heads query heads share a state.
@@ -34,7 +34,7 @@ class TRANSFORMATIONS_API LinearAttentionDecomposition;
  * Before:
  *   query, key, value, past_state, decay, beta -> LinearAttention -> output, present_state
  * After:
- *   output = Reshape(Loop.concat(o_t)) [B, T, max(Hq, Hkv) * dv], present_state = Squeeze(Loop.final(S))
+ *   output = Reshape(scale * Loop.concat(o_t)) [B, T, max(Hq, Hkv) * dv], present_state = Squeeze(Loop.final(S))
  *
  * The recurrence runs in f32 and the outputs are converted back to the query and state types. The rewrite needs
  * static hidden sizes and a concrete element type. A plugin that implements the op natively disables it through

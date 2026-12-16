@@ -39,6 +39,7 @@ struct GdnCase {
     bool per_dim_decay = false;
     bool shared_beta = false;
     float scale = 0.0f;
+    int64_t seq = -1;
     element::Type type = element::f32;
     element::Type state_type = element::f32;
 };
@@ -52,15 +53,15 @@ ParameterVector make_params(const GdnCase& c) {
         return std::make_shared<op::v0::Parameter>(t, s);
     };
     const auto decay = c.per_dim_decay ? c.kv_heads * c.dk : c.kv_heads;
-    ParameterVector params{p(c.type, {-1, -1, c.q_heads * c.dk}),
-                           p(c.type, {-1, -1, c.k_heads * c.dk}),
-                           p(c.type, {-1, -1, c.kv_heads * c.dv})};
+    ParameterVector params{p(c.type, {-1, c.seq, c.q_heads * c.dk}),
+                           p(c.type, {-1, c.seq, c.k_heads * c.dk}),
+                           p(c.type, {-1, c.seq, c.kv_heads * c.dv})};
     if (c.past)
         params.push_back(p(c.state_type, {-1, c.kv_heads, c.dk, c.dv}));
     if (c.rule == Rule::GATED || c.rule == Rule::GATED_DELTA)
-        params.push_back(p(c.type, {-1, -1, decay}));
+        params.push_back(p(c.type, {-1, c.seq, decay}));
     if (c.rule == Rule::DELTA || c.rule == Rule::GATED_DELTA)
-        params.push_back(p(c.type, {-1, -1, c.shared_beta ? 1 : c.kv_heads}));
+        params.push_back(p(c.type, {-1, c.seq, c.shared_beta ? 1 : c.kv_heads}));
     return params;
 }
 
@@ -169,13 +170,6 @@ INSTANTIATE_TEST_SUITE_P(LinearAttention,
                                            with("f16",
                                                 [](GdnCase& c) {
                                                     c.type = c.state_type = element::f16;
-                                                }),
-                                           // The scale goes on the output, so a large factor cannot overflow the
-                                           // f16 query.
-                                           with("f16_explicit_scale",
-                                                [](GdnCase& c) {
-                                                    c.type = c.state_type = element::f16;
-                                                    c.scale = 4.0f;
                                                 })),
                          case_name);
 
@@ -227,6 +221,18 @@ INSTANTIATE_TEST_SUITE_P(LinearAttention,
                                            with("f16_with_f32_state",
                                                 [](GdnCase& c) {
                                                     c.type = element::f16;
+                                                }),
+                                           // The fused f16 output is narrowed before the scale applies.
+                                           with("f16_explicit_scale",
+                                                [](GdnCase& c) {
+                                                    c.type = c.state_type = element::f16;
+                                                    c.scale = 0.125f;
+                                                }),
+                                           // The fused kernel is never run for T = 0; the decomposition passes the
+                                           // state through.
+                                           with("static_empty_sequence",
+                                                [](GdnCase& c) {
+                                                    c.seq = 0;
                                                 }),
                                            with("non_finite_scale_factor",
                                                 [](GdnCase& c) {

@@ -22,15 +22,17 @@ class TRANSFORMATIONS_API ConvertLinearAttentionToGatedDeltaNet;
  *
  * Applies to the gated_delta rule with a per-head decay, query heads equal to key heads, kv_num_heads a multiple of
  * them (GatedDeltaNet's value-head grouping), and an f32 or f16 query whose type the state shares (GatedDeltaNet
- * carries the state in the query type). Everything else is left to LinearAttentionDecomposition.
+ * carries the state in the query type; f16 only with the default scale) and a sequence that is not statically empty.
+ * Everything else is left to LinearAttentionDecomposition.
  *
  * Before:
  *   query [B, T, H * dk], key [B, T, H * dk], value [B, T, Hv * dv], past_state, decay [B, T, Hv], beta
  *       -> LinearAttention -> output, present_state
  * After:
- *   GatedDeltaNet(Reshape(query) [B, T, H, dk] (* scale * sqrt(dk) for a non-default scale), Reshape(key),
+ *   GatedDeltaNet(Reshape(query) [B, T, H, dk] Reshape(key),
  *                 Reshape(value) [B, T, Hv, dv], past_state or zeros, decay, beta broadcast to [B, T, Hv])
- *   output = Reshape(GatedDeltaNet.0) [B, T, Hv * dv], present_state = GatedDeltaNet.1
+ *   output = Reshape(GatedDeltaNet.0 (* scale * sqrt(dk) for a non-default f32 scale)) [B, T, Hv * dv], present_state =
+ * GatedDeltaNet.1
  */
 class ov::pass::ConvertLinearAttentionToGatedDeltaNet : public ov::pass::MatcherPass {
 public:

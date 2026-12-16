@@ -42,7 +42,7 @@ ov::pass::ConvertLinearAttentionToGatedDeltaNet::ConvertLinearAttentionToGatedDe
         return ps.rank().is_static() && ps[2].is_static() ? ps[2].get_length() : -1;
     };
     // GatedDeltaNet scales by 1 / sqrt(dk). The query only reads the state, so any other scale is applied to the
-    // output, which cannot overflow unless the result itself does (a rescaled f16 query could).
+    // f32 output (f16 keeps the decomposition, whose f32 readout is scaled before narrowing).
     const auto scale_factor = [](const ov::op::internal::LinearAttention* node, int64_t dk) {
         const auto default_scale = 1.0f / std::sqrt(static_cast<float>(dk));
         return node->get_scale() == 0.0f ? 1.0f : node->get_scale() / default_scale;
@@ -66,7 +66,15 @@ ov::pass::ConvertLinearAttentionToGatedDeltaNet::ConvertLinearAttentionToGatedDe
             hidden(node, LAInputs::DECAY) != v_heads) {
             return false;
         }
-        return std::isfinite(scale_factor(node, q_hidden / q_heads));
+        // A statically empty sequence keeps the decomposition's pass-through lowering: the fused kernel is not run.
+        const auto& seq = node->get_input_partial_shape(static_cast<size_t>(LAInputs::QUERY))[1];
+        if (seq.is_static() && seq.get_length() == 0) {
+            return false;
+        }
+        // The factor must be a usable multiplier, and an f16 output is already narrowed before it applies, so a
+        // non-default scale stays on the f32 decomposition, which scales the f32 readout.
+        const auto factor = scale_factor(node, q_hidden / q_heads);
+        return std::isfinite(factor) && factor != 0.0f && (factor == 1.0f || type == ov::element::f32);
     };
     auto pattern_node = ov::pass::pattern::wrap_type<ov::op::internal::LinearAttention>(expressible);
 

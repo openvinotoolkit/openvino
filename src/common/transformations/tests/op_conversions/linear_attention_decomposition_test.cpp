@@ -272,6 +272,25 @@ INSTANTIATE_TEST_SUITE_P(
         LaCase{"delta_bf16", Rule::DELTA, 2, 2, 2, 8, 8, 1, 4, true, false, false, 0.0f, element::bf16}),
     case_name);
 
+// The scale multiplies the f32 readout, so it cannot overflow the query: 1e30 * (1e30 * 1e-30) stays finite.
+TEST_F(LinearAttentionDecompositionTest, ScaleAppliesToReadoutNotQuery) {
+    const LaCase c{"scale_range", Rule::LINEAR, 1, 1, 1, 1, 1, 1, 1, true, false, false, 1.0e30f};
+    model = make_model(c);
+    model_ref = decomposed(model);
+    TensorVector inputs{Tensor(element::f32, Shape{1, 1, 1}),
+                        Tensor(element::f32, Shape{1, 1, 1}),
+                        Tensor(element::f32, Shape{1, 1, 1}),
+                        Tensor(element::f32, Shape{1, 1, 1, 1})};
+    inputs[0].data<float>()[0] = 1.0e30f;
+    inputs[1].data<float>()[0] = 0.0f;
+    inputs[2].data<float>()[0] = 0.0f;
+    inputs[3].data<float>()[0] = 1.0e-30f;
+    TensorVector outputs(2);
+    ASSERT_TRUE(model_ref->evaluate(outputs, inputs));
+    ASSERT_TRUE(std::isfinite(outputs[0].data<float>()[0]));
+    EXPECT_NEAR(outputs[0].data<float>()[0] / 1.0e30, 1.0, 1e-5);
+}
+
 // Every node the pass creates, including the Loop body, carries the LinearAttention runtime info, and the outputs
 // keep its name.
 TEST_F(LinearAttentionDecompositionTest, KeepsRuntimeInfoAndNames) {
