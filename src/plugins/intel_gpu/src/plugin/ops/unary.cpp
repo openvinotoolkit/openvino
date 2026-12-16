@@ -103,10 +103,15 @@ static void CreatePReluOp(ProgramBuilder& p, const std::shared_ptr<ov::op::v0::P
         if (align_slope) {
             const auto slope_dims = slope_shape.to_shape();
             ov::Shape aligned_slope_shape(out_shape.size(), 1);
-            // A [C] slope that matches the channel dimension is per channel. A constant [C] slope is also taken per channel
-            // when the channel dimension is dynamic, as ov::pass::ReshapePRelu does for CPU.
-            const bool is_per_channel_vector =
-                slope_dims.size() == 1 && (out_shape[1].is_static() ? slope_dims[0] == static_cast<size_t>(out_shape[1].get_length()) : slope_node != nullptr);
+            // A [C] slope that matches the channel dimension is per channel. A constant [C] slope is also taken per channel when the
+            // channel dimension is dynamic, as ov::pass::ReshapePRelu does for CPU, but only if the channel range can hold C: otherwise
+            // the slope cannot be per channel and is broadcast from the right, as in the PRelu reference.
+            bool is_per_channel_vector = false;
+            if (slope_dims.size() == 1) {
+                const auto slope_length = static_cast<int64_t>(slope_dims[0]);
+                is_per_channel_vector =
+                    out_shape[1].is_static() ? out_shape[1].get_length() == slope_length : slope_node != nullptr && out_shape[1].compatible(slope_length);
+            }
             if (is_per_channel_vector) {
                 aligned_slope_shape[1] = slope_dims[0];
             } else {
