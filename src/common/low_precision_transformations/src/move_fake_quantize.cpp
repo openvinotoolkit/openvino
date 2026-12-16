@@ -120,6 +120,11 @@ bool MoveFakeQuantize::transform(ov::pass::pattern::Matcher& m) {
     }
 
     const auto& dequantization = NetworkHelper::getDequantizationBelow(convert_q, true);
+    
+    // moveDequantizationBefore requires a Multiply, but it may already be fused into the next FakeQuantize
+    if (!dequantization.empty() && dequantization.multiply == nullptr){
+        return false; 
+    }
 
     std::vector<std::shared_ptr<ov::Node>> newNodes;
     for (size_t i = 0; i < concat->get_input_size(); ++i) {
