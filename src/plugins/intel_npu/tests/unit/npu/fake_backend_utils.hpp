@@ -30,9 +30,11 @@ public:
     static constexpr uint8_t kUuidByte = 0x5A;
 
     // @param reportsMaxNumSlices When false, getMaxNumSlices() fails like on a device that cannot report it.
-    explicit FakeDevice(std::string name, bool reportsMaxNumSlices = true)
+    // @param deviceId The PCI device ID reported through getDeviceProperties().
+    explicit FakeDevice(std::string name, bool reportsMaxNumSlices = true, uint32_t deviceId = kDeviceId)
         : _name(std::move(name)),
-          _reportsMaxNumSlices(reportsMaxNumSlices) {}
+          _reportsMaxNumSlices(reportsMaxNumSlices),
+          _deviceId(deviceId) {}
 
     void* getHandle() const override {
         return nullptr;
@@ -97,12 +99,13 @@ public:
         return true;
     }
     DeviceProperties getDeviceProperties() const override {
-        return {kDeviceId, kSubDevId, kMaxNumSlices};
+        return {_deviceId, kSubDevId, kMaxNumSlices};
     }
 
 private:
     std::string _name;
     bool _reportsMaxNumSlices;
+    uint32_t _deviceId;
 };
 
 struct FakeBackendOptions {

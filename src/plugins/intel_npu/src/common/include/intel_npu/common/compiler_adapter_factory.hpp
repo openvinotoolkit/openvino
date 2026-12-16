@@ -5,6 +5,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <string_view>
 #include <vector>
 
@@ -46,21 +47,37 @@ public:
     /**
      * @brief Creates the compiler adapter and writes the resolved type back to `compilerType`.
      *
+     * The compiler-in-plugin receives `deviceProperties`, or an empty device descriptor when there are none. The
+     * driver compiler always compiles for the backend device, which must be the one `deviceProperties` describes, if
+     * given.
+     *
      * PREFER_PLUGIN is resolved like in decideCompilerType(): resolution only loads the function table. If loading
-     * fails during online compilation, the request falls back to DRIVER. A later compiler creation failure, or an
-     * explicit PLUGIN request failure, throws without fallback. A provider that caches its load failure, like the one
-     * of the plugin, rethrows it on every later call.
+     * fails while `deviceProperties` are given, the request falls back to DRIVER. A later compiler creation failure,
+     * or an explicit PLUGIN request failure, throws without fallback. A provider that caches its load failure, like
+     * the one of the plugin, rethrows it on every later call.
      *
      * @param[in,out] compilerType The requested compiler type on input; the type of the returned adapter on output
      *        (never PREFER_PLUGIN).
-     * @param platform The compilation target platform. Empty means no explicit target, which is treated as online
-     *        compilation on the backend device.
+     * @param deviceProperties The properties of the device the model is compiled for, or nullopt for none.
      * @return The compiler adapter. Never null.
      * @throws ov::Exception if the requested compiler cannot be created, if the driver compiler is selected without a
-     *         device matching `platform`, or if `compilerType` is invalid.
+     *         backend device matching `deviceProperties`, or if `compilerType` is invalid.
      */
-    std::unique_ptr<ICompilerAdapter> getCompiler(ov::intel_npu::CompilerType& compilerType,
-                                                  std::string_view platform) const;
+    std::unique_ptr<ICompilerAdapter> getCompiler(
+        ov::intel_npu::CompilerType& compilerType,
+        const std::optional<IDevice::DeviceProperties>& deviceProperties) const;
+
+    /**
+     * @brief Creates the compiler-in-plugin for a platform, with no device data.
+     *
+     * Only the compiler-in-plugin can compile without a device; the caller is responsible for not requesting another
+     * compiler type. The platform reaches the compiler through the compilation config, not through this call.
+     *
+     * @param platform The compilation target platform. May be empty.
+     * @return The compiler adapter. Never null.
+     * @throws ov::Exception if the compiler-in-plugin cannot be created.
+     */
+    std::unique_ptr<ICompilerAdapter> getCompilerForPlatform(std::string_view platform) const;
 
     /** @brief Returns the shared compiler option cache, or null if caching is disabled. */
     std::shared_ptr<OptionSupportCache> getOptionSupportCache() const {
@@ -68,33 +85,25 @@ public:
     }
 
     /**
-     * @brief Resolves PREFER_PLUGIN to PLUGIN or DRIVER. Any other `compilerType` is left unchanged.
+     * @brief Resolves PREFER_PLUGIN to PLUGIN or DRIVER for a device. Any other `compilerType` is left unchanged.
      *
      * Meant for validating properties against the selected compiler type. Resolving PREFER_PLUGIN only loads the
-     * function table; it does not verify that a compiler can be created. An online function-table load failure falls
-     * back to DRIVER, while an offline or cross-compilation load failure throws. A platform that only the driver
-     * compiler serves resolves to DRIVER without loading VCL when compilation is online.
+     * function table; it does not verify that a compiler can be created. A function-table load failure falls back to
+     * DRIVER. A device that only the driver compiler serves resolves to DRIVER without loading VCL.
      *
      * @param[in,out] compilerType The requested compiler type on input; the resolved type on output.
-     * @param device The device that runs the compiled model. May be null for offline compilation.
-     * @param platform The compilation target platform. Empty means no explicit target, which is treated as online
-     *        compilation on `device`.
-     * @throws ov::Exception if loading the function table fails during offline (or cross) compilation, since only the
-     *         compiler-in-plugin can serve such a compilation.
+     * @param deviceProperties The properties of the device the model is compiled for.
      */
     void decideCompilerType(ov::intel_npu::CompilerType& compilerType,
-                            const std::shared_ptr<intel_npu::IDevice>& device,
-                            std::string_view platform) const;
+                            const IDevice::DeviceProperties& deviceProperties) const;
 
     const std::vector<ov::intel_npu::CompilerType>& getKnownCompilerTypes() const {
         return _knownCompilerTypes;
     }
 
 private:
-    ov::intel_npu::CompilerType determineAppropriateCompilerTypeBasedOnPlatform(std::string_view platform) const;
-
-    ov::intel_npu::CompilerType resolvePreferPluginCompiler(const std::shared_ptr<intel_npu::IDevice>& device,
-                                                            std::string_view platform) const;
+    ov::intel_npu::CompilerType resolvePreferPluginCompiler(
+        const std::optional<IDevice::DeviceProperties>& deviceProperties) const;
 
     ov::SoPtr<IEngineBackend> _engineBackend;
     VCLFunctionTableProvider _vclFunctionsProvider;

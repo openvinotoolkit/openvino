@@ -241,7 +241,7 @@ TEST_P(CompilerOptionSupportHelperFunctionalTests, BatchModeSupportMatchesDirect
     const CompilerAdapterFactory factory{backend, vclFunctionsProvider};
     auto adapterCompilerType = compilerType;
     std::unique_ptr<ICompilerAdapter> compilerAdapter;
-    OV_ASSERT_NO_THROW(compilerAdapter = factory.getCompiler(adapterCompilerType, ""));
+    OV_ASSERT_NO_THROW(compilerAdapter = factory.getCompiler(adapterCompilerType, std::nullopt));
 
     bool supportedByCompiler = false;
     OV_ASSERT_NO_THROW(supportedByCompiler = compilerAdapter->is_option_supported(batchModeOption));
