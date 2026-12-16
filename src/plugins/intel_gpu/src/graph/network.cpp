@@ -1641,7 +1641,9 @@ void network::allocate_primitive_instance(const program_node& node) {
         const auto& dependencies = node.get_dependencies();
         return std::any_of(dependencies.begin(), dependencies.end(), [&is_mutable_input](const auto& dep) {
             auto* const dep_node = dep.first;
+            // stateless_kv outputs the user's KV buffer, which may be reallocated at the same address.
             if (dep_node->template is_type<input_layout>() || dep_node->template is_type<mutable_data>() ||
+                dep_node->template is_type<stateless_kv>() ||
                 (dep_node->template is_type<read_value>() && !dep_node->can_be_optimized())) {
                 return true;
             }

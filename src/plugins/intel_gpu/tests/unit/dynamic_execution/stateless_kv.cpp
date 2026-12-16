@@ -600,7 +600,7 @@ TEST(stateless_kv_runtime, sdpa_with_reallocated_kv_same_shape) {
     topo.add(input_layout("new_v", token_layout));
     topo.add(input_layout("q_in", token_layout));
     topo.add(input_layout("present_len", seq_len_layout));
-    // A computed query keeps SDPA free of mutable (input_layout) inputs, which always rebind their arguments.
+    // A computed query keeps input_layout out of SDPA's inputs, so only stateless_kv can make them mutable.
     auto q_bias = engine.allocate_memory(token_layout);
     set_values(q_bias, std::vector<float>(token_layout.count(), 0.0f));
     topo.add(data("q_bias", q_bias));
@@ -628,6 +628,10 @@ TEST(stateless_kv_runtime, sdpa_with_reallocated_kv_same_shape) {
     config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
     config.set_property(ov::intel_gpu::optimize_data(true));
     network net(engine, topo, config);
+    // Rebinding must not depend on the driver returning a new address, so SDPA has to rebind on every execution.
+    const auto sdpa_inst = net.get_primitive("sdpa");
+    ASSERT_FALSE(sdpa_inst->is_output());
+    ASSERT_TRUE(sdpa_inst->has_mutable_input());
 
     auto new_k = engine.allocate_memory(token_layout);
     auto new_v = engine.allocate_memory(token_layout);
@@ -687,7 +691,7 @@ TEST(stateless_kv_runtime, sdpa_with_reallocated_kv_same_shape) {
         get_test_stream().finish();
     }
     if (!reused) {
-        GTEST_SKIP() << "The driver never reallocated a KV buffer at a freed address";
+        GTEST_LOG_(INFO) << "The driver never reallocated a KV buffer at a freed address";
     }
 }
 
