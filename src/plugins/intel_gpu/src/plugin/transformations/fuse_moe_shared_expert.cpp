@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <limits>
 #include <memory>
 #include <set>
 #include <unordered_set>
@@ -156,10 +157,24 @@ FuseMOECompressedSharedExpert::FuseMOECompressedSharedExpert() {
     // The routed experts must be ones the primitive takes.
     const auto routed_compression_matches = [](const ov::Output<ov::Node>& output) {
         const auto* moe = output.get_node();
+        const auto* compressed = ov::as_type<const ov::op::internal::MOECompressed>(moe);
+        if (!compressed) {
+            return false;
+        }
+        const auto& config = compressed->get_config();
+        // One group size for all the routed GEMMs, SIZE_MAX for per channel (a single group of K)
+        const auto routed_group_size = [&](size_t k) {
+            return config.group_size == std::numeric_limits<size_t>::max() ? k : config.group_size;
+        };
         std::array<ocl::MoeGemmCompression, 3> routed;
         for (size_t i = 0; i < routed.size(); ++i) {
             const auto first = kRoutedWeightInputs[i];
-            routed[i] = {moe->get_input_element_type(first), moe->get_input_element_type(first + 1), moe->get_input_element_type(first + 2)};
+            const size_t k = i == 2 ? config.inter_size : config.hidden_size;
+            routed[i] = {moe->get_input_element_type(first),
+                         moe->get_input_element_type(first + 1),
+                         moe->get_input_element_type(first + 2),
+                         routed_group_size(k),
+                         k};
         }
         return ocl::is_supported_expert_compression(routed);
     };
@@ -251,8 +266,6 @@ FuseMOECompressedSharedExpert::FuseMOECompressedSharedExpert() {
                                                             SharedWeight{shared_up_block, config.inter_size, config.hidden_size},
                                                             SharedWeight{shared_down_block, config.hidden_size, config.inter_size}};
         std::array<ocl::MoeGemmCompression, 3> shared_compression;
-        std::array<size_t, 3> group_sizes{};
-        std::array<size_t, 3> groups{};
         for (size_t i = 0; i < shared_weights.size(); ++i) {
             const auto& shared = shared_weights[i];
             // A Transpose would change the [N, groups, group_size] layout.
@@ -280,9 +293,7 @@ FuseMOECompressedSharedExpert::FuseMOECompressedSharedExpert() {
                 return false;
             }
             const auto zero_point = prepare_zero_point(zp, weight_type);
-            groups[i] = w_shape[1];
-            group_sizes[i] = w_shape[2];
-            shared_compression[i] = {weight_type, scale->get_output_element_type(0), zero_point->get_output_element_type(0)};
+            shared_compression[i] = {weight_type, scale->get_output_element_type(0), zero_point->get_output_element_type(0), w_shape[2], shared.in_features};
             config.has_zp = config.has_zp || has_zp;
             new_inputs.push_back(view(weights, w_shape));
             new_inputs.push_back(view(scale, s_shape));
@@ -304,14 +315,9 @@ FuseMOECompressedSharedExpert::FuseMOECompressedSharedExpert() {
         });
         const bool routed_u3 = moe->get_input_element_type(kRoutedWeightInputs.front()) == ov::element::u3;
         const bool u3_ok = shared_u3 == 0 || (shared_u3 == 3 && routed_u3);
-        // One group size for all the shared GEMMs, or a single group in each (per channel), as for the routed experts. The
-        // primitive decodes the shared expert on a GEMV kernel that takes it, on OneDNN otherwise.
-        const bool per_channel = std::all_of(groups.begin(), groups.end(), [](size_t n) {
-            return n == 1;
-        });
-        const bool same_group_size = group_sizes[0] == group_sizes[1] && group_sizes[1] == group_sizes[2];
-        const bool group_size_ok = per_channel || same_group_size;
-        if (!u3_ok || !group_size_ok) {
+        // The group sizes are checked by is_supported_expert_compression() too: one for all the shared GEMMs or a single group in
+        // each (per channel), of the sizes the OneDNN path takes, which decodes the shared expert where no GEMV kernel does.
+        if (!u3_ok) {
             return false;
         }
 

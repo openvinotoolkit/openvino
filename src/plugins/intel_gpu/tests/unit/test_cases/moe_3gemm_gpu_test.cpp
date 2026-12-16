@@ -2740,24 +2740,28 @@ TEST_P(moe_3gemm_unsupported_gemv_shape, per_channel_throws) {
 
     auto net_config = get_test_default_config(engine);
     net_config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
-    if (is_dynamic) {
-        // The model build succeeds for the dynamic shape case, even though there is no corresponding impl.
+    // Must throw an explicit compile failure instead of a silent segfault for unsupported shapes: from the GEMV shape check,
+    // or already when no implementation takes the primitive (a per-channel K that is not a multiple of 32 is no group size
+    // of the OneDNN path, see is_supported_expert_compression()).
+    const auto build_and_run = [&] {
         network net(engine, topology, net_config);
-        auto hidden_states_mem = make_data(data_types::f16, {1, tokens, h});
-        auto routing_weights_mem = make_data(data_types::f16, {1, tokens, e});
-        set_values(hidden_states_mem, std::vector<ov::float16>(tokens * h, ov::float16(0.1f)));
-        std::vector<ov::float16> routing_weights(tokens * e);
-        for (size_t i = 0; i < routing_weights.size(); ++i) {
-            routing_weights[i] = ov::float16(static_cast<float>(i % e));
+        if (is_dynamic) {
+            auto hidden_states_mem = make_data(data_types::f16, {1, tokens, h});
+            auto routing_weights_mem = make_data(data_types::f16, {1, tokens, e});
+            set_values(hidden_states_mem, std::vector<ov::float16>(tokens * h, ov::float16(0.1f)));
+            std::vector<ov::float16> routing_weights(tokens * e);
+            for (size_t i = 0; i < routing_weights.size(); ++i) {
+                routing_weights[i] = ov::float16(static_cast<float>(i % e));
+            }
+            set_values(routing_weights_mem, routing_weights);
+            net.set_input_data("hidden_states", hidden_states_mem);
+            net.set_input_data("routing_weights", routing_weights_mem);
+            net.execute();
         }
-        set_values(routing_weights_mem, routing_weights);
-        net.set_input_data("hidden_states", hidden_states_mem);
-        net.set_input_data("routing_weights", routing_weights_mem);
-        // Must throw an explicit compile failure instead of a silent segfault for unsupported shapes.
-        OV_EXPECT_THROW(net.execute(), ov::Exception, ::testing::HasSubstr("MoE GEMV kernel"));
-    } else {
-        OV_EXPECT_THROW(network net(engine, topology, net_config), ov::Exception, ::testing::HasSubstr("MoE GEMV kernel"));
-    }
+    };
+    OV_EXPECT_THROW(build_and_run(),
+                    ov::Exception,
+                    ::testing::AnyOf(::testing::HasSubstr("MoE GEMV kernel"), ::testing::HasSubstr("No layout format available for moe")));
 }
 
 INSTANTIATE_TEST_SUITE_P(smoke,

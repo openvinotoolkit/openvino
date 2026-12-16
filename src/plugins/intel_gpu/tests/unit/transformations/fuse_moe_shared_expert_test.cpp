@@ -596,6 +596,7 @@ INSTANTIATE_TEST_SUITE_P(
                     SharedExpertCase{"SharedUnsignedNextToSignedRouted", with_compression(symmetric, all_gemms({element::u4, false}))},
                     SharedExpertCase{"RoutedU8SharedU4", with_compression(all_gemms({element::u8}), {})},
                     SharedExpertCase{"SharedGroupSize64", with_compression({}, all_gemms(GemmCompression{element::u4, true, 64}))},
+                    SharedExpertCase{"SharedGroupSize32", with_compression({}, all_gemms(GemmCompression{element::u4, true, 32}))},
                     SharedExpertCase{"RoutedU3SharedU3", with_compression(routed_u3, all_gemms({element::u3}))},
                     SharedExpertCase{"RoutedU3SharedU3PerChannel", with_compression(routed_u3, all_gemms({element::u3, true, 0}))},
                     SharedExpertCase{"RoutedU3SharedU3ScalarZeroPoint", with_compression(routed_u3, all_gemms({element::u3, true, 128, element::u3, true}))},
@@ -653,6 +654,13 @@ INSTANTIATE_TEST_SUITE_P(
                          with_compression({}, {GemmCompression{element::u8}, GemmCompression{element::u4}, GemmCompression{element::u8}})},
         SharedExpertCase{"RoutedGateUpWeightWidth",
                          with_compression({GemmCompression{element::u4}, GemmCompression{element::u8}, GemmCompression{element::u4}}, {})},
+        // The OneDNN path that decodes the shared expert where no GEMV kernel does takes groups of a multiple of 32 values only
+        SharedExpertCase{"SharedGroupSize16", with_compression({}, all_gemms(GemmCompression{element::u4, true, 16}))},
+        SharedExpertCase{"SharedGroupSize8", with_compression({}, all_gemms(GemmCompression{element::u8, true, 8}))},
+        // one group size for the three shared GEMMs, or a single group in each
+        SharedExpertCase{"SharedDownGroupSizeDiffers", with_compression({}, {GemmCompression{}, GemmCompression{}, GemmCompression{element::u4, true, 64}})},
+        SharedExpertCase{"SharedGroupSizeNextToPerChannel",
+                         with_compression({}, {GemmCompression{}, GemmCompression{}, GemmCompression{element::u4, true, 0}})},
         SharedExpertCase{"SharedGateUpZeroPoint", with_compression({}, {GemmCompression{}, GemmCompression{element::u4, false}, GemmCompression{}})},
         SharedExpertCase{"SharedZeroPointWidth", with_compression({}, all_gemms({element::u8, true, 128, element::u4}))},
         SharedExpertCase{"SharedFloatingZeroPoint", with_compression({}, all_gemms({element::u8, true, 128, element::f8e4m3}))},
