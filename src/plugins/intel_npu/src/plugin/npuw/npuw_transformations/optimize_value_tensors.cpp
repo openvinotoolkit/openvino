@@ -150,8 +150,10 @@ protected:
             {opp::any_input(), opp::any_input(), v, opp::any_input()});
         auto sdpa_mask_scale = opp::wrap_type<ov::op::v13::ScaledDotProductAttention>(
             {opp::any_input(), opp::any_input(), v, opp::any_input(), opp::any_input()});
+        auto sdpa_mask_scale_sink = opp::wrap_type<ov::op::v13::ScaledDotProductAttention>(
+            {opp::any_input(), opp::any_input(), v, opp::any_input(), opp::any_input(), opp::any_input()});
         using ov::pass::operator|;
-        return matmul | sdpa | sdpa_mask | sdpa_mask_scale;
+        return matmul | sdpa | sdpa_mask | sdpa_mask_scale | sdpa_mask_scale_sink;
     }
 };
 

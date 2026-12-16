@@ -296,7 +296,8 @@ int64_t kv_heads(bool gqa) {
     return gqa ? 5 : 10;
 }
 
-// Past V cache [B,H,S,D] + new V token feeding a (kept or decomposed) SDPA with 3, 4 (mask) or 5 (mask, scale) inputs.
+// Past V cache [B,H,S,D] + new V token feeding a (kept or decomposed) SDPA with 3, 4 (mask), 5 (mask, scale)
+// or 6 (mask, scale, sink) inputs.
 std::shared_ptr<ov::Model> make_sdpa_model(bool gqa, size_t num_inputs) {
     // [B,H,S,D] past cache + a new chunk of the same length: 1024 past + 1024 new = 2048 keys
     const int64_t heads = kv_heads(gqa);
@@ -326,8 +327,11 @@ std::shared_ptr<ov::Model> make_sdpa_model(bool gqa, size_t num_inputs) {
         inputs.push_back(mask);
         params.push_back(mask);
     }
-    if (num_inputs == 5) {
+    if (num_inputs >= 5) {
         inputs.push_back(ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {0.5f}));
+    }
+    if (num_inputs == 6) {
+        inputs.push_back(ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, 10, 1, 1}, {0.1f}));
     }
 
     auto sdpa = std::make_shared<ov::op::v13::ScaledDotProductAttention>(inputs, false);
@@ -380,13 +384,13 @@ auto sdpa_inputs_name = [](const ::testing::TestParamInfo<OptimizeValueTensorsSd
 INSTANTIATE_TEST_SUITE_P(MHA,
                          OptimizeValueTensorsSdpaInputsTest,
                          ::testing::Combine(::testing::Values(false),
-                                            ::testing::Values(size_t{3}, size_t{4}, size_t{5})),
+                                            ::testing::Values(size_t{3}, size_t{4}, size_t{5}, size_t{6})),
                          sdpa_inputs_name);
 
 INSTANTIATE_TEST_SUITE_P(GQA,
                          OptimizeValueTensorsSdpaInputsTest,
                          ::testing::Combine(::testing::Values(true),
-                                            ::testing::Values(size_t{3}, size_t{4}, size_t{5})),
+                                            ::testing::Values(size_t{3}, size_t{4}, size_t{5}, size_t{6})),
                          sdpa_inputs_name);
 
 // Whisper is not supported yet with SDPA kept as a single node; turn into a positive test once it is.
