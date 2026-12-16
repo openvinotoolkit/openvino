@@ -35,6 +35,7 @@
 #    include "kernels/x64/mlp_utils.hpp"
 #    include "memory_desc/blocked_memory_desc.h"
 #    include "memory_desc/cpu_blocked_memory_desc.h"
+#    include "nodes/common/cpu_convert.h"
 #    include "openvino/core/shape.hpp"
 #    include "openvino/core/type/bfloat16.hpp"
 #    include "openvino/core/type/float16.hpp"
@@ -53,6 +54,19 @@ using namespace dnnl::impl::utils;
 namespace ov::intel_cpu::node {
 
 #if defined(OPENVINO_ARCH_X86_64)
+
+// bf16 weights are converted here, not by a Reorder in the graph, so the f16 copy is freed after the repack
+static void convert_bf16_weights_to_f16(PlainTensor& w) {
+    if (w.get_precision() != ov::element::bf16) {
+        return;
+    }
+    OPENVINO_ASSERT(w.is_dense());
+    PlainTensor w_f16;
+    w_f16.resize<ov::float16>(w.shape());
+    cpu_parallel_convert(w.ptr_v(), w_f16.ptr_v(), ov::element::bf16, ov::element::f16, shape_size(w.shape()));
+    w = w_f16;
+}
+
 static std::vector<int> allocate_workers(const std::vector<int>& grouped_works, int n_workers) {
     auto n_groups = grouped_works.size();
     // allocate 1 worker for each group
@@ -94,6 +108,11 @@ struct QKVProjection::Executor : public QKVProjection::ExecutorBase {
         PlainTensor w0(pnode->getSrcMemoryAtPort(1));
         PlainTensor w1(pnode->getSrcMemoryAtPort(2));
         PlainTensor w2(pnode->getSrcMemoryAtPort(3));
+        convert_bf16_weights_to_f16(w0);
+        if (!m_node->m_config.weights_combined) {
+            convert_bf16_weights_to_f16(w1);  // combined q/k/v is read from w0 only
+            convert_bf16_weights_to_f16(w2);
+        }
 
         // in quantized mode, weights are already quantized in per-OC mode into INT8
         // and activations will be dynamically per-token quantized and using AMX-INT8 to get the result
@@ -423,13 +442,16 @@ void QKVProjection::initSupportedPrimitiveDescriptors() {
         outPortConfigs.emplace_back(LayoutType::ncsp, rtPrecision, getOutputShapeAtPort(1), false, -1);
         outPortConfigs.emplace_back(LayoutType::ncsp, rtPrecision, getOutputShapeAtPort(2), false, -1);
     } else {
-        auto weightPrecision = ov::element::f16;
+        // bf16 weights are converted to f16 by the executor, other weights by a Reorder
+        auto weightPrecision = [&](size_t port) {
+            return getOriginalInputPrecisionAtPort(port) == ov::element::bf16 ? ov::element::bf16 : ov::element::f16;
+        };
 
         // initialize input ports
-        inPortConfigs.emplace_back(LayoutType::ncsp, rtPrecision, getInputShapeAtPort(0), false, -1);      // input
-        inPortConfigs.emplace_back(LayoutType::ncsp, weightPrecision, getInputShapeAtPort(1), false, -1);  // q_proj
-        inPortConfigs.emplace_back(LayoutType::ncsp, weightPrecision, getInputShapeAtPort(2), false, -1);  // k_proj
-        inPortConfigs.emplace_back(LayoutType::ncsp, weightPrecision, getInputShapeAtPort(3), false, -1);  // v_proj
+        inPortConfigs.emplace_back(LayoutType::ncsp, rtPrecision, getInputShapeAtPort(0), false, -1);         // input
+        inPortConfigs.emplace_back(LayoutType::ncsp, weightPrecision(1), getInputShapeAtPort(1), false, -1);  // q_proj
+        inPortConfigs.emplace_back(LayoutType::ncsp, weightPrecision(2), getInputShapeAtPort(2), false, -1);  // k_proj
+        inPortConfigs.emplace_back(LayoutType::ncsp, weightPrecision(3), getInputShapeAtPort(3), false, -1);  // v_proj
 
         // initialize output port
         outPortConfigs.emplace_back(LayoutType::ncsp, rtPrecision, getOutputShapeAtPort(0), false, -1);

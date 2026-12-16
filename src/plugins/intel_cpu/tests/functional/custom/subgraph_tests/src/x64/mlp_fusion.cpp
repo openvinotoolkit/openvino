@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "common_test_utils/ov_tensor_utils.hpp"
+#include "custom/subgraph_tests/include/weights_from_const.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/gelu.hpp"
 #include "openvino/op/matmul.hpp"
@@ -32,6 +33,9 @@ struct LLMMLPFusionParams {
     ov::element::Type split_lengths_type = ov::element::i32;
     bool use_positive_split_axis = false;  // rank - 1 instead of -1
     bool use_unequal_split = false;        // {up_size, 1} halves: must not fuse
+    // bf16 activations and separate bf16 gate/up/down Constants feeding the MatMuls directly, as vLLM models are
+    // converted
+    bool bf16_model = false;
 };
 
 class LLMMLPFusionTest : public testing::WithParamInterface<LLMMLPFusionParams>, public ov::test::SubgraphBaseTest {
@@ -49,6 +53,7 @@ public:
         result << "act_type=" << obj.param.act_type << "_";
         result << "use_dynamic_quant=" << obj.param.use_dynamic_quant << "_";
         result << "use_swapped_outputs=" << obj.param.use_swapped_outputs << "_";
+        result << "bf16_model=" << obj.param.bf16_model << "_";
         if (obj.param.use_combined_gate_up || obj.param.use_swapped_outputs) {
             result << "gate_up_weight_type=" << obj.param.gate_up_weight_type << "_";
             result << "split_lengths_type=" << obj.param.split_lengths_type << "_";
@@ -69,7 +74,30 @@ protected:
 
         init_input_shapes({param.inputShape});
 
-        auto src = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, inputDynamicShapes[0]);
+        auto src = std::make_shared<ov::op::v0::Parameter>(param.bf16_model ? ov::element::bf16 : ov::element::f32,
+                                                           inputDynamicShapes[0]);
+
+        if (param.bf16_model) {
+            // small weights keep the bf16 outputs of two chained projections near 1, where bf16 rounding is small
+            auto bf16_const = [](size_t OC, size_t IC) {
+                ov::test::utils::InputGenerateData in_data;
+                in_data.start_from = -0.05;
+                in_data.range = 0.1;
+                in_data.resolution = 1000;
+                return std::make_shared<ov::op::v0::Constant>(
+                    ov::test::utils::create_and_fill_tensor(ov::element::bf16, ov::Shape{OC, IC}, in_data));
+            };
+            auto gate_proj =
+                std::make_shared<ov::op::v0::MatMul>(src, bf16_const(param.up_size, param.down_size), false, true);
+            auto up_proj =
+                std::make_shared<ov::op::v0::MatMul>(src, bf16_const(param.up_size, param.down_size), false, true);
+            auto gate_act = std::make_shared<ov::op::v4::Swish>(gate_proj);
+            auto gate_up = std::make_shared<ov::op::v1::Multiply>(gate_act, up_proj);
+            auto output =
+                std::make_shared<ov::op::v0::MatMul>(gate_up, bf16_const(param.down_size, param.up_size), false, true);
+            function = std::make_shared<ov::Model>(ov::OutputVector{output}, ov::ParameterVector{src});
+            return;
+        }
 
         auto create_const = [&](size_t OC, size_t IC, int resolution) -> std::shared_ptr<ov::Node> {
             if (param.use_dynamic_quant) {
@@ -194,6 +222,8 @@ protected:
             ASSERT_EQ(fused_node_found, 1)
                 << "Fusion should occur with valid MLP patterns (both normal and swapped cases)";
         }
+        if (GetParam().bf16_model)
+            check_weights_from_const(exec_model, "LLMMLP", 1, 3);
     }
 };
 
@@ -233,6 +263,32 @@ const std::vector<LLMMLPFusionParams> mlp_params = {
     // Combined bf16 gate_up weights
     {ishape, 4096 / 4, 11008 / 4, "Swish", false, false, true, ov::element::bf16},
     {ishape_2d, 4096 / 4, 11008 / 4, "Swish", false, false, true, ov::element::bf16, ov::element::i64, true},
+
+    // bf16 weights without a Reorder
+    {ishape,
+     4096 / 4,
+     11008 / 4,
+     "Swish",
+     false,
+     false,
+     false,
+     ov::element::bf16,
+     ov::element::i32,
+     false,
+     false,
+     true},
+    {ishape_2d,
+     4096 / 4,
+     11008 / 4,
+     "Swish",
+     false,
+     false,
+     false,
+     ov::element::bf16,
+     ov::element::i32,
+     false,
+     false,
+     true},
 
     // Negative: unequal split halves must not fuse
     {ishape, 4096 / 4, 11008 / 4, "Swish", false, false, true, ov::element::f16, ov::element::i32, false, true},
