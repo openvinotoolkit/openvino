@@ -6,8 +6,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <memory>
 #include <oneapi/dnnl/dnnl.hpp>
+#include <optional>
 #include <vector>
 
 #include "dnnl_scratch_pad.h"
@@ -15,6 +17,7 @@
 #include "nodes/executors/fullyconnected_config.hpp"
 #include "nodes/executors/gated_residual_config.hpp"
 #include "nodes/executors/memory_arguments.hpp"
+#include "nodes/kernels/x64/gemv_jit_kernel.hpp"
 #include "onednn/iml_type_mapper.h"
 #include "openvino/core/type/element_type.hpp"
 #include "openvino/op/gated_residual.hpp"
@@ -93,8 +96,20 @@ private:
         ExecutorPtr part;  // m_part_m rows, created once a remainder differs from a full tile
         bool full_bound = false;
         size_t part_m = 0;
+        std::optional<kernel::jit_gemv_compile_params> gemv_params;
+        std::shared_ptr<kernel::gemv_jit_kernel> gemv;
+        std::shared_ptr<kernel::gemv_epilogue_jit_kernel> epilogue;
+        kernel::gemv_activation activation = kernel::gemv_activation::swish;
+        float activation_scale = 1.0F;
     };
     Projection m_proj[3];
+    bool m_gemv_available = false;
+    std::vector<float> m_gemv_partials;
+
+    [[nodiscard]] bool usesGemv(size_t rows) const;
+    void updateGemv(Projection& p, size_t rows);
+    void executeGemv(std::initializer_list<Projection*> stage, size_t rows);
+
     // Bind the projection's executors to the tile buffers, once per row count: an executor has no primitive until it is
     // updated.
     static void bindFull(Projection& p);

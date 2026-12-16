@@ -7,12 +7,15 @@
 #if defined(OPENVINO_ARCH_X86_64)
 
 #    include <algorithm>
+#    include <array>
 #    include <common/utils.hpp>
 #    include <cstddef>
 #    include <cstdint>
 #    include <cstring>
 #    include <functional>
+#    include <initializer_list>
 #    include <memory>
+#    include <optional>
 #    include <utility>
 #    include <vector>
 
@@ -33,6 +36,7 @@
 #    include "nodes/executors/implementation_utils.hpp"
 #    include "nodes/executors/memory_arguments.hpp"
 #    include "nodes/kernels/gated_residual_mix.hpp"
+#    include "nodes/kernels/x64/gemv_jit_kernel.hpp"
 #    include "nodes/kernels/x64/rms_kernel.hpp"
 #    include "onednn/iml_type_mapper.h"
 #    include "openvino/core/except.hpp"
@@ -65,6 +69,60 @@ size_t normalize_rows(size_t m) {
         return kDecodeRows;
     }
     return m <= kSmallRows ? kSmallRows : utils::normalizeRowsBucket(m);
+}
+
+std::optional<kernel::jit_gemv_compile_params> describeGemv(const MemoryArgs& args,
+                                                            ov::element::Type x_prc,
+                                                            size_t n,
+                                                            size_t k) {
+    const auto find_desc = [&](int argument) {
+        const auto it = args.find(argument);
+        return it == args.end() ? nullptr : it->second->getDescPtr();
+    };
+    const auto weights = find_desc(ARG_WEI);
+    const auto scales = find_desc(ARG_WEI | ARG_ATTR_SCALES);
+    const auto zero_points = find_desc(ARG_WEI | ARG_ATTR_ZERO_POINTS);
+    if (none_of(x_prc, ov::element::bf16, ov::element::f32) || !weights ||
+        weights->getShape().getStaticDims() != VectorDims{n, k}) {
+        return std::nullopt;
+    }
+    if (x_prc == ov::element::bf16 ? !ov::with_cpu_x86_bfloat16() : !ov::with_cpu_x86_avx512_core()) {
+        return std::nullopt;
+    }
+    kernel::jit_gemv_compile_params jcp;
+    jcp.k = k;
+    jcp.k_total = k;
+    jcp.x_row_elems = k;
+    jcp.weights_prc = weights->getPrecision();
+    jcp.x_prc = x_prc;
+    if (any_of(jcp.weights_prc, ov::element::f32, ov::element::f16, ov::element::bf16)) {
+        if (scales || zero_points) {
+            return std::nullopt;
+        }
+        return kernel::gemv_jit_kernel::supports(jcp) ? std::optional{jcp} : std::nullopt;
+    }
+    if (none_of(jcp.weights_prc, ov::element::u8, ov::element::i8, ov::element::u4, ov::element::i4) || !scales ||
+        none_of(scales->getPrecision(), ov::element::f32, ov::element::f16, ov::element::bf16)) {
+        return std::nullopt;
+    }
+    const auto& scale_dims = scales->getShape().getStaticDims();
+    jcp.scales_per_tensor = shape_size(scale_dims) == 1;
+    if (!jcp.scales_per_tensor &&
+        (scale_dims.size() != 2 || scale_dims[0] != n || scale_dims[1] == 0 || k % scale_dims[1] != 0)) {
+        return std::nullopt;
+    }
+    jcp.group_size = jcp.scales_per_tensor ? k : k / scale_dims[1];
+    jcp.scale_prc = scales->getPrecision();
+    if (zero_points) {
+        const auto& zero_point_dims = zero_points->getShape().getStaticDims();
+        jcp.has_zero_points = true;
+        jcp.zero_points_per_tensor = shape_size(zero_point_dims) == 1;
+        if (zero_points->getPrecision() != jcp.weights_prc ||
+            (!jcp.zero_points_per_tensor && (jcp.scales_per_tensor || zero_point_dims != scale_dims))) {
+            return std::nullopt;
+        }
+    }
+    return kernel::gemv_jit_kernel::supports(jcp) ? std::optional{jcp} : std::nullopt;
 }
 
 struct RmsKernelKey {
@@ -187,6 +245,8 @@ void GatedResidualDnnlExecutor::createProjections(const GatedResidualAttrs& attr
         DnnlScratchPadPtr dst_pad;
         ov::element::Type dst_prc;
         PostOps post_ops;
+        kernel::gemv_activation activation;
+        float activation_scale;
     };
     std::vector<Spec> specs;
     // down: T = silu(down(Rbar) / C), stored at the GEMM precision for the up GEMM.
@@ -199,7 +259,9 @@ void GatedResidualDnnlExecutor::createProjections(const GatedResidualAttrs& attr
                      gemm_src_pad,
                      t_pad,
                      m_precision,
-                     {act(Type::linear, inv_c), act(Type::swish, 1.0F)}});
+                     {act(Type::linear, inv_c), act(Type::swish, 1.0F)},
+                     kernel::gemv_activation::swish,
+                     inv_c});
     // up: gates = sigmoid(up(T)), in f32.
     specs.push_back({kUp,
                      L,
@@ -210,7 +272,9 @@ void GatedResidualDnnlExecutor::createProjections(const GatedResidualAttrs& attr
                      t_pad,
                      logit_pad,
                      ov::element::f32,
-                     {act(Type::logistic)}});
+                     {act(Type::logistic)},
+                     kernel::gemv_activation::sigmoid,
+                     1.0F});
     if (m_produce_write_gate) {
         // inject: write gate = 2 * sigmoid(inject(Rbar) / C), stored at the port precision.
         specs.push_back({kInject,
@@ -222,7 +286,9 @@ void GatedResidualDnnlExecutor::createProjections(const GatedResidualAttrs& attr
                          gemm_src_pad,
                          wg_gate_pad,
                          m_precision,
-                         {act(Type::linear, inv_c), act(Type::logistic), act(Type::linear, 2.0F)}});
+                         {act(Type::linear, inv_c), act(Type::logistic), act(Type::linear, 2.0F)},
+                         kernel::gemv_activation::twice_sigmoid,
+                         inv_c});
     }
 
     for (const auto& spec : specs) {
@@ -240,6 +306,8 @@ void GatedResidualDnnlExecutor::createProjections(const GatedResidualAttrs& attr
         p.attrs.postOps = spec.post_ops;
         p.attrs.dynamicQuantizationGroupSize = attrs.dynamic_quantization_group_size;
         p.attrs.modelType = attrs.model_type;
+        p.activation = spec.activation;
+        p.activation_scale = spec.activation_scale;
 
         p.args[ARG_WEI] = memory.at(gatedResidualSrcArg(spec.weights));
         p.args[ARG_BIAS] = std::make_shared<StaticMemory>(engine, MemoryDescUtils::makeEmptyDesc(), nullptr);
@@ -253,7 +321,127 @@ void GatedResidualDnnlExecutor::createProjections(const GatedResidualAttrs& attr
         p.args[ARG_SRC] = tileMemory(p.src_pad, p.src_prc, tile, p.k);
         p.args[ARG_DST] = tileMemory(p.dst_pad, p.dst_prc, tile, p.n);
         p.full = CreateDnnlDefault<DnnlFCPrimitive, FCAttrs>{true, false}(p.attrs, p.args, p.context);
+        p.gemv_params = describeGemv(p.args, m_precision, p.n, p.k);
     }
+
+    m_gemv_available = true;
+    for (const auto& spec : specs) {
+        m_gemv_available = m_gemv_available && m_proj[spec.idx].gemv_params.has_value();
+    }
+    size_t partial_floats = 0;
+    for (const auto& spec : specs) {
+        const auto& p = m_proj[spec.idx];
+        partial_floats += p.dst_prc == ov::element::f32 ? 0 : kernel::gemv_jit_kernel::max_rows * p.n;
+    }
+    m_gemv_partials.resize(partial_floats);
+}
+
+bool GatedResidualDnnlExecutor::usesGemv(size_t rows) const {
+    return m_gemv_available && rows <= kernel::gemv_jit_kernel::max_rows;
+}
+
+void GatedResidualDnnlExecutor::updateGemv(Projection& p, size_t rows) {
+    const auto cache = m_context->getRuntimeCache();
+    OPENVINO_ASSERT(p.gemv_params.has_value(), "GatedResidual: GEMV parameters are missing");
+    auto jcp = *p.gemv_params;
+    jcp.rows = rows;
+    p.gemv = cache
+                 ->getOrCreate(jcp,
+                               [](const kernel::jit_gemv_compile_params& params) {
+                                   auto created = std::make_shared<kernel::gemv_jit_kernel>(params);
+                                   created->create_kernel();
+                                   return created;
+                               })
+                 .first;
+    p.epilogue = cache
+                     ->getOrCreate(kernel::jit_gemv_epilogue_compile_params{p.activation, p.dst_prc},
+                                   [](const kernel::jit_gemv_epilogue_compile_params& jcp) {
+                                       auto created = std::make_shared<kernel::gemv_epilogue_jit_kernel>(jcp);
+                                       created->create_kernel();
+                                       return created;
+                                   })
+                     .first;
+}
+
+void GatedResidualDnnlExecutor::executeGemv(std::initializer_list<Projection*> stage, size_t rows) {
+    struct Job {
+        Projection* p;
+        const void* x;
+        const uint8_t* weights;
+        const uint8_t* scales;
+        const uint8_t* zero_points;
+        size_t weight_stride_bytes;
+        size_t scale_stride_bytes;
+        size_t zero_point_groups;
+        uint8_t* dst;
+        float* dot_products;
+        size_t tasks;
+    };
+    const size_t threads = static_cast<size_t>(std::max(1, CpuParallel::get_num_worker_threads()));
+    size_t stage_elements = 0;
+    for (const auto* p : stage) {
+        stage_elements += p->n * p->k;
+    }
+    std::array<Job, 2> jobs{};
+    size_t job_count = 0;
+    size_t total_tasks = 0;
+    size_t scratch_offset = 0;
+    for (auto* p : stage) {
+        const auto find_data = [&](int argument) {
+            const auto it = p->args.find(argument);
+            return it == p->args.end() ? nullptr : it->second->getData();
+        };
+        auto& job = jobs[job_count++];
+        job.p = p;
+        OPENVINO_ASSERT(p->gemv_params.has_value(), "GatedResidual: GEMV parameters are missing");
+        const auto& jcp = *p->gemv_params;
+        job.x = p->args.at(ARG_SRC)->getData();
+        job.weights = static_cast<const uint8_t*>(find_data(ARG_WEI));
+        job.scales = static_cast<const uint8_t*>(find_data(ARG_WEI | ARG_ATTR_SCALES));
+        job.zero_points = static_cast<const uint8_t*>(find_data(ARG_WEI | ARG_ATTR_ZERO_POINTS));
+        const size_t groups = jcp.group_size == 0 ? 0 : jcp.k / jcp.group_size;
+        job.weight_stride_bytes = jcp.k * jcp.weights_prc.bitwidth() / 8;
+        job.scale_stride_bytes = jcp.scales_per_tensor ? 0 : groups * jcp.scale_prc.size();
+        job.zero_point_groups = jcp.zero_points_per_tensor ? 0 : groups;
+        job.dst = static_cast<uint8_t*>(p->args.at(ARG_DST)->getData());
+        if (p->dst_prc == ov::element::f32) {
+            job.dot_products = reinterpret_cast<float*>(job.dst);
+        } else {
+            job.dot_products = m_gemv_partials.data() + scratch_offset;
+            scratch_offset += rows * p->n;
+        }
+        job.tasks = std::clamp<size_t>(threads * p->n * p->k / stage_elements, 1, p->n);
+        total_tasks += job.tasks;
+    }
+
+    m_context->getCpuParallel()->parallel_for(total_tasks, [&](size_t task) {
+        size_t job_index = 0;
+        while (task >= jobs[job_index].tasks) {
+            task -= jobs[job_index++].tasks;
+        }
+        const auto& job = jobs[job_index];
+        const auto& p = *job.p;
+        const size_t first = p.n * task / job.tasks;
+        const size_t count = p.n * (task + 1) / job.tasks - first;
+        kernel::jit_gemv_call_args call{};
+        call.x = job.x;
+        call.weights = job.weights + first * job.weight_stride_bytes;
+        call.scales = job.scales != nullptr ? job.scales + first * job.scale_stride_bytes : nullptr;
+        call.zero_points = job.zero_points;
+        call.zero_point_first = first * job.zero_point_groups;
+        call.dst = job.dot_products + first;
+        call.channels = count;
+        call.dst_stride_bytes = p.n * sizeof(float);
+        (*p.gemv)(&call);
+        for (size_t r = 0; r < rows; r++) {
+            const size_t offset = r * p.n + first;
+            kernel::jit_gemv_epilogue_call_args args{job.dot_products + offset,
+                                                     job.dst + offset * p.dst_prc.size(),
+                                                     count,
+                                                     p.activation_scale};
+            (*p.epilogue)(&args);
+        }
+    });
 }
 
 MemoryPtr GatedResidualDnnlExecutor::tileMemory(const DnnlScratchPadPtr& pad,
@@ -288,7 +476,7 @@ void GatedResidualDnnlExecutor::bindRemainder(Projection& p, size_t m) {
 
 impl_desc_type GatedResidualDnnlExecutor::implType() const {
     // The projections dominate: report the implementation chosen for the down GEMM.
-    if (m_proj[kDown].full) {
+    if (m_proj[kDown].full && !usesGemv(m_rows)) {
         return m_proj[kDown].full->implType();
     }
     return targetIsa() == dnnl::impl::cpu::x64::avx512_core ? impl_desc_type::jit_avx512 : impl_desc_type::jit_avx2;
@@ -346,11 +534,16 @@ bool GatedResidualDnnlExecutor::update(const MemoryArgs& memory) {
         }
     }
 
+    const bool gemv = usesGemv(m_rows);
     const size_t part_rows = m_rows % m_tile_rows;
     m_part_m = part_rows != 0 ? std::min(normalize_rows(part_rows), m_tile_rows) : 0;
     const bool part_is_full = m_part_m == m_tile_rows;
     for (auto& p : m_proj) {
         if (!p.full) {
+            continue;
+        }
+        if (gemv) {
+            updateGemv(p, m_rows);
             continue;
         }
         if (m_rows >= m_tile_rows || part_is_full) {
@@ -402,6 +595,7 @@ void GatedResidualDnnlExecutor::execute_read_or_final_mix(const MemoryArgs& memo
         const bool full_tile = cur_rows == tile_rows;
         const size_t gemm_rows = full_tile ? tile_rows : m_part_m;
         const bool on_full = full_tile || part_is_full;
+        const bool gemv = usesGemv(m_rows);
         const auto run = [&](Projection& p) {
             if (on_full) {
                 p.full->execute(p.args);
@@ -435,10 +629,22 @@ void GatedResidualDnnlExecutor::execute_read_or_final_mix(const MemoryArgs& memo
         }
 
         // Step 2: T[M,L] = silu(Rbar[M,CD] @ w_down[L,CD]^T / C).
-        run(m_proj[kDown]);
+        if (gemv) {
+            if (produce_write_gate) {
+                executeGemv({&m_proj[kDown], &m_proj[kInject]}, cur_rows);
+            } else {
+                executeGemv({&m_proj[kDown]}, cur_rows);
+            }
+        } else {
+            run(m_proj[kDown]);
+        }
 
         // Step 3: Gate[M,CD] = sigmoid(T[M,L] @ w_up[CD,L]^T).
-        run(m_proj[kUp]);
+        if (gemv) {
+            executeGemv({&m_proj[kUp]}, cur_rows);
+        } else {
+            run(m_proj[kUp]);
+        }
 
         // Step 4: out = (1/C) * sum_c gate_c * rbar_c, one kernel call per row, converted to the output precision.
         m_context->getCpuParallel()->parallel_for(cur_rows, [&](size_t row) {
@@ -454,7 +660,9 @@ void GatedResidualDnnlExecutor::execute_read_or_final_mix(const MemoryArgs& memo
         // Step 5: WriteGate[M,C] = 2 * sigmoid(Rbar @ w_inject^T / C). The GEMM writes a fixed scratch buffer; only the
         // valid rows are copied out.
         if (produce_write_gate) {
-            run(m_proj[kInject]);
+            if (!gemv) {
+                run(m_proj[kInject]);
+            }
             const size_t wg_elem_size = m_precision.size();
             std::memcpy(write_gate_out + tile_start * C * wg_elem_size,
                         m_wg_gate->getData(),

@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <random>
@@ -121,7 +122,10 @@ ov::Output<ov::Node> make_compressed_weight(size_t n,
     const auto range = quant_range_for(spec.weights_precision);
     const size_t group_width = k / groups;
     std::uniform_int_distribution<int32_t> q_dist(range.qmin, range.qmax);
-    std::uniform_real_distribution<float> scale_dist(0.001F, 0.01F);
+    // Scales of 4-bit weights give the projections about unit variance; 8-bit ones are 16 times smaller (16 times more
+    // levels). Outputs and gates then sit away from zero, so a wrong nibble order or a lost group scale shows.
+    const float unit = 16.0F / static_cast<float>(range.qmax - range.qmin + 1);
+    std::uniform_real_distribution<float> scale_dist(0.01F * unit, 0.05F * unit);
 
     ov::Tensor weight(spec.weights_precision, ov::Shape{n, groups, group_width});
     std::vector<int32_t> q_values(n * k);
@@ -172,7 +176,9 @@ ov::Output<ov::Node> make_weight(size_t n,
         return make_compressed_weight(n, k, groups, compression, data_type, rng);
     }
     ov::Tensor t(data_type, ov::Shape{n, k});
-    std::uniform_real_distribution<float> dist(-0.1F, 0.1F);
+    // Weights sized so the projections have unit variance.
+    const float bound = 1.7F / std::sqrt(static_cast<float>(k));
+    std::uniform_real_distribution<float> dist(-bound, bound);
     std::mt19937 local(static_cast<uint32_t>(n * 131 + k));
     for (size_t i = 0; i < n * k; i++) {
         write_float(t, i, dist(local));
@@ -388,7 +394,7 @@ void GatedResidualLayerCPUTest::generate_inputs(const std::vector<ov::Shape>& ta
 
     // Residual and norm weight are the only model inputs; the projection weights are constants of the graph.
     fill(params[0], targetInputStaticShapes[0], -1.0F, 1.0F);  // residual
-    fill(params[1], targetInputStaticShapes[1], -0.1F, 0.1F);  // norm weight
+    fill(params[1], targetInputStaticShapes[1], 0.5F, 1.5F);   // norm weight
 }
 
 void GatedResidualLayerCPUTest::compare(const std::vector<ov::Tensor>& expected,
@@ -409,14 +415,14 @@ void GatedResidualLayerCPUTest::compare(const std::vector<ov::Tensor>& expected,
         rel_threshold = 1e-4F;
     }
     if (m_compression.compressed) {
-        // Decompression rounding dominates the error for quantized weights, more so for 4-bit types; dynamic
-        // quantization (on by default) adds int8 activation error.
+        // With dynamic quantization (on unless the config disables it) the int8 activation error dominates; without,
+        // only the weight and activation rounding remain.
         const auto dq_group_size = configuration.find(ov::hint::dynamic_quantization_group_size.name());
         const bool dyn_quant = dq_group_size == configuration.end() || dq_group_size->second.as<uint64_t>() != 0;
-        const bool narrow = dyn_quant || m_compression.weights_precision == ov::element::u4 ||
-                            m_compression.weights_precision == ov::element::i4;
-        abs_threshold = std::max(abs_threshold, narrow ? 0.2 : 0.1);
-        rel_threshold = std::max(rel_threshold, narrow ? 0.2 : 0.1);
+        const bool bf16 = m_precision == ov::element::bf16 || inference_precision == ov::element::bf16;
+        const double tight = bf16 ? 2e-2 : 5e-3;
+        abs_threshold = dyn_quant ? 0.2 : std::max(abs_threshold, tight);
+        rel_threshold = dyn_quant ? 0.2 : std::max(rel_threshold, tight);
     }
     for (size_t i = 0; i < expected.size(); i++) {
         ov::test::utils::compare(expected[i], actual[i], abs_threshold, rel_threshold);
