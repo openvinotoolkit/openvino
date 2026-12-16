@@ -810,7 +810,6 @@ std::string case_name(const TestParamInfo<C>& info) {
 }
 
 using ProjectionCase = Case<std::function<NormInput(NormInput)>>;
-using ModelCase = Case<std::function<std::shared_ptr<ov::Model>()>>;
 
 // Projection outputs: a MatMul, possibly behind ops that only move or select elements.
 std::vector<ProjectionCase> projections() {
@@ -879,25 +878,6 @@ std::vector<KeptInFP32Case> kept_in_fp32_early() {
     };
 }
 
-// Norms that L2NormToRMS leaves decomposed.
-std::vector<ModelCase> not_fused_early() {
-    return {
-        // x^2 is also a model output: it would stay without the FP32 mark, and could overflow in f16
-        {"SharedPower",
-         [] {
-             auto in = matmul_output();
-             const auto norm = l2_norm(in.x, constant_gamma());
-             const auto power = ov::as_type_ptr<ov::op::v1::Power>(norm->get_input_node_ptr(0)  // Divide
-                                                                       ->get_input_node_ptr(1)  // Sqrt
-                                                                       ->get_input_node_ptr(0)  // Add
-                                                                       ->get_input_node_ptr(0)  // ReduceSum
-                                                                       ->get_input_node_shared_ptr(0));
-             OPENVINO_ASSERT(power, "l2_norm is expected to square x with Power");
-             return std::make_shared<ov::Model>(ov::OutputVector{norm, power}, in.params);
-         }},
-    };
-}
-
 // Also compares constant values and attributes. Runtime info is compared one way only (an extra FP32 mark passes), so
 // L2NormToRMSEarlyTest also checks the RMS marks both ways.
 class L2NormToRMSValuesTest : public TransformationTestsF {
@@ -939,8 +919,6 @@ class L2NormToRMSEarlyProjection : public L2NormToRMSEarlyTest, public WithParam
 
 class L2NormToRMSEarlyKeptInFP32 : public L2NormToRMSEarlyTest, public WithParamInterface<KeptInFP32Case> {};
 
-class L2NormToRMSEarlyNotFused : public L2NormToRMSEarlyTest, public WithParamInterface<ModelCase> {};
-
 }  // namespace
 
 // Before ConvertPrecision, the norm of a projection output is fused, without an FP32 mark on the RMS.
@@ -965,10 +943,16 @@ TEST_P(L2NormToRMSEarlyKeptInFP32, Fused) {
 
 INSTANTIATE_TEST_SUITE_P(smoke, L2NormToRMSEarlyKeptInFP32, ValuesIn(kept_in_fp32_early()), case_name<KeptInFP32Case>);
 
-// These norms stay decomposed, and with f16 inference MarkDivWithEps keeps them in FP32 as on master (which fused them
-// after ConvertPrecision).
-TEST_P(L2NormToRMSEarlyNotFused, LeftDecomposed) {
-    model = GetParam().make();
+// x^2 is also a model output: it would stay without the FP32 mark, and could overflow in f16. The norm stays decomposed,
+// and with f16 inference MarkDivWithEps keeps it in FP32 as on master (which fused it after ConvertPrecision).
+TEST_F(L2NormToRMSEarlyTest, SharedPowerLeftDecomposed) {
+    auto in = matmul_output();
+    const auto norm = l2_norm(in.x, constant_gamma());
+    const auto power = ov::as_type_ptr<ov::op::v1::Power>(norm->get_input_node_ptr(0)  // Divide
+                                                              ->get_input_node_ptr(1)  // Sqrt
+                                                              ->get_input_node_ptr(0)  // Add
+                                                              ->get_input_node_ptr(0)  // ReduceSum
+                                                              ->get_input_node_shared_ptr(0));
+    ASSERT_TRUE(power) << "l2_norm is expected to square x with Power";
+    model = std::make_shared<ov::Model>(ov::OutputVector{norm, power}, in.params);
 }
-
-INSTANTIATE_TEST_SUITE_P(smoke, L2NormToRMSEarlyNotFused, ValuesIn(not_fused_early()), case_name<ModelCase>);

@@ -9,7 +9,7 @@
 
 namespace ov::intel_gpu {
 
-// rt_info key that L2NormToRMSLastAxis sets on the RMS; DisableFP16CompForL2NormRMS reads and erases it.
+// rt_info key that L2NormToRMSLastAxis sets on the RMS, for DisableFP16CompForL2NormRMS.
 inline constexpr const char* fused_l2_norm_key = "fused_l2_norm";
 
 /**

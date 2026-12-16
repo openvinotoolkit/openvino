@@ -30,34 +30,25 @@ namespace v0 = ov::op::v0;
 namespace v1 = ov::op::v1;
 using ov::pass::pattern::op::Predicate;
 
-// Whether node is already marked to stay in FP32, also only for its own source type (disable_conversion(node, f32, f16)).
-bool is_kept_in_fp32(const ov::Node* node) {
-    return ov::is_conversion_disabled(node->shared_from_this(), node->get_output_element_type(0), ov::element::f16);
-}
-
-Predicate not_kept_in_fp32() {
-    return Predicate(
+// Whether x is the input of a q/k norm: a MatMul output, optionally split, viewed as heads, transposed and with one part
+// selected, with no node of the chain already marked to stay in FP32 (also only for its own source type,
+// disable_conversion(node, f32, f16)).
+bool is_projection_output(const ov::Output<ov::Node>& x) {
+    using namespace ov::pass::pattern;
+    const auto not_kept_in_fp32 = Predicate(
         [](const ov::Output<ov::Node>& out) {
-            return !is_kept_in_fp32(out.get_node());
+            const auto node = out.get_node_shared_ptr();
+            return !ov::is_conversion_disabled(node, node->get_output_element_type(0), ov::element::f16);
         },
         "not_kept_in_fp32");
-}
-
-// The input of a q/k norm: a MatMul output, optionally split, viewed as heads, transposed and with one part selected.
-// Every node must satisfy pred.
-std::shared_ptr<ov::Node> projection_output(const Predicate& pred) {
-    using namespace ov::pass::pattern;
-    auto matmul_m = wrap_type<v0::MatMul>(pred);
-    auto split_m = optional<v1::VariadicSplit>({matmul_m, any_input(), any_input()}, pred);
-    auto view_m = optional<v1::Reshape, v0::Squeeze, v0::Unsqueeze>({split_m, any_input()}, pred);
-    auto transpose_m = optional<v1::Transpose>({view_m, any_input()}, pred);
-    auto select_m = optional<ov::op::util::GatherBase>({transpose_m, any_input(), any_input()}, pred);
+    auto matmul_m = wrap_type<v0::MatMul>(not_kept_in_fp32);
+    auto split_m = optional<v1::VariadicSplit>({matmul_m, any_input(), any_input()}, not_kept_in_fp32);
+    auto view_m = optional<v1::Reshape, v0::Squeeze, v0::Unsqueeze>({split_m, any_input()}, not_kept_in_fp32);
+    auto transpose_m = optional<v1::Transpose>({view_m, any_input()}, not_kept_in_fp32);
+    auto select_m = optional<ov::op::util::GatherBase>({transpose_m, any_input(), any_input()}, not_kept_in_fp32);
     // A Label binds the matched output of the whole chain, whichever optional node it ends with.
-    return std::make_shared<ov::pass::pattern::op::Label>(ov::element::dynamic, ov::PartialShape::dynamic(), nullptr, ov::OutputVector{select_m});
-}
-
-bool is_projection_output(const ov::Output<ov::Node>& x) {
-    ov::pass::pattern::Matcher m(projection_output(not_kept_in_fp32()), "projection_output");
+    const auto chain_m = std::make_shared<ov::pass::pattern::op::Label>(ov::element::dynamic, ov::PartialShape::dynamic(), nullptr, ov::OutputVector{select_m});
+    Matcher m(chain_m, "projection_output");
     return m.match(x);
 }
 
@@ -74,7 +65,6 @@ DisableFP16CompForL2NormRMS::DisableFP16CompForL2NormRMS() {
 
     ov::matcher_pass_callback callback = [=, this](ov::pass::pattern::Matcher& m) {
         const auto rms = ov::as_type_ptr<ov::op::internal::RMS>(m.get_match_root());
-        rms->get_rt_info().erase(fused_l2_norm_key);
         if (transformation_callback(rms)) {
             return false;
         }

@@ -113,6 +113,12 @@ public:
 protected:
     L2NormCase l2_case = L2NormCase::Plain;
 
+    // The output comparison also passes when nothing is fused, so the fusion is checked too.
+    void validate() override {
+        ov::test::SubgraphBaseTest::validate();
+        ov::test::CheckNumberOfNodesWithType(compiledModel, "rms", l2_case == L2NormCase::Plain ? 1 : 0);
+    }
+
     void SetUp() override {
         targetDevice = ov::test::utils::DEVICE_GPU;
 
@@ -196,16 +202,14 @@ const std::vector<InputShape> input_shapes_plain = {
     {{48}, {{48}}},
 };
 
-// gamma {48,1} over x {1,48,48}: same element count as the last dim, so the pass fires,
-// but the original Multiply broadcasts gamma along axis 1 (per-row scale), while RMS
-// consumes gamma as a flat vector along the normalized axis (per-column scale).
+// gamma {48,1} over x {1,48,48}: the same element count as the last dim, but the Multiply broadcasts gamma along
+// axis 1 (a per-row scale), while RMS takes gamma as a vector along the normalized axis, so the pass must not fire.
 const std::vector<InputShape> input_shapes_gamma_column = {
     {{1, 48, 48}, {{1, 48, 48}}},
     {{48, 1}, {{48, 1}}},
 };
 
-// Rank-6 activations: rms has no bfwzyx implementation; the fused graph must still
-// compile (either the pass declines the pattern or the plugin falls back), and must match CPU.
+// Rank-6 activations: the rms primitive has no bfwzyx implementation, so the pass must not fire.
 const std::vector<InputShape> input_shapes_rank_six = {
     {{1, 1, 1, 1, 4, 16}, {{1, 1, 1, 1, 4, 16}}},
     {{16}, {{16}}},
@@ -270,22 +274,6 @@ std::shared_ptr<ov::Node> u16_dequantized_gamma(const std::vector<uint16_t>& q, 
     return std::make_shared<v1::Multiply>(std::make_shared<v1::Subtract>(weight, zp), v0::Constant::create(ov::element::f32, {}, {scale}));
 }
 
-// "rms=<count> in=<input types> out=<type>" of the RMS layers of the compiled model ("rms=0" when not fused). A constant
-// gamma is not an input of the runtime layer, so only a gamma computed at run time is shown.
-std::string describe_rms(const ov::CompiledModel& compiled_model) {
-    const auto rms = ov::test::GetNodesWithTypes(compiled_model.get_runtime_model(), {"rms"});
-    std::ostringstream out;
-    out << "rms=" << rms.size();
-    if (rms.size() == 1) {
-        out << " in=";
-        for (size_t i = 0; i < rms[0]->get_input_size(); ++i) {
-            out << (i == 0 ? "" : ",") << rms[0]->get_input_element_type(i);
-        }
-        out << " out=" << rms[0]->get_output_element_type(0);
-    }
-    return out.str();
-}
-
 // A static-shape model compiled for GPU with f16 inference precision (the plugin default; the test harness would select
 // f32 for an f32 model) and without activations scaling (the default).
 class L2NormToRMSStatic : public ov::test::SubgraphBaseStaticTest {
@@ -300,6 +288,17 @@ protected:
         abs_threshold = 5e-3;
         rel_threshold = 1e-2;
         function = model;
+    }
+
+    // The compiled model has count RMS layers, and every input of each has the given precision (a constant gamma is not
+    // an input of the runtime layer).
+    void check_rms(size_t count, ov::element::Type precision) {
+        ov::test::CheckNumberOfNodesWithType(compiledModel, "rms", count);
+        for (const auto& rms : ov::test::GetNodesWithTypes(compiledModel.get_runtime_model(), {"rms"})) {
+            for (size_t i = 0; i < rms->get_input_size(); ++i) {
+                EXPECT_EQ(rms->get_input_element_type(i), precision) << rms->get_friendly_name() << ", input " << i;
+            }
+        }
     }
 };
 
@@ -343,9 +342,7 @@ protected:
     void validate() override {
         ov::test::SubgraphBaseStaticTest::validate();
         // Comparing outputs alone also passes when the norm is not fused, so the fusion is checked too.
-        const auto rms = ov::test::GetNodesWithTypes(compiledModel.get_runtime_model(), {"rms"});
-        ASSERT_EQ(rms.size(), 1);
-        EXPECT_EQ(rms[0]->get_input_element_type(0), ov::element::f32);
+        check_rms(1, ov::element::f32);
     }
 };
 
@@ -376,7 +373,8 @@ protected:
         if (GetParam()) {
             std::vector<uint16_t> weights(hidden, 40000);
             weights[0] = 65535;
-            norm = l2_norm(q, u16_dequantized_gamma(weights, 127, 0.000855f));
+            // gamma ~1 to 1.6, as the constant gamma: a larger gamma scales up the f16 rounding of the norm output.
+            norm = l2_norm(q, u16_dequantized_gamma(weights, 127, 2.5e-5f));
         } else {
             norm = onnx_l2_norm(q);
         }
@@ -386,7 +384,7 @@ protected:
 
     void validate() override {
         ov::test::SubgraphBaseStaticTest::validate();
-        EXPECT_EQ(describe_rms(compiledModel), "rms=1 in=f16 out=f16");
+        check_rms(1, ov::element::f16);
     }
 };
 
@@ -410,7 +408,7 @@ protected:
 
     void validate() override {
         ov::test::SubgraphBaseStaticTest::validate();
-        EXPECT_EQ(describe_rms(compiledModel), "rms=1 in=f32 out=f32");
+        check_rms(1, ov::element::f32);
     }
 };
 
@@ -492,7 +490,7 @@ protected:
 
     void validate() override {
         ov::test::SubgraphBaseStaticTest::validate();
-        EXPECT_EQ(describe_rms(compiledModel), "rms=1 in=f32,f32 out=f32");
+        check_rms(1, ov::element::f32);
     }
 };
 
@@ -527,7 +525,7 @@ protected:
 
     void validate() override {
         ov::test::SubgraphBaseStaticTest::validate();
-        EXPECT_EQ(describe_rms(compiledModel), "rms=1 in=f32 out=f32");
+        check_rms(1, ov::element::f32);
     }
 };
 
@@ -543,7 +541,7 @@ struct ChannelCase {
     std::string name;
     Floor floor;
     ov::element::Type inference_precision;
-    std::string expected;  // see describe_rms
+    size_t rms_count;  // 1: fused into an RMS that runs in the inference precision; 0: not fused
     double clip = static_cast<double>(std::numeric_limits<float>::max());
     ov::element::Type model_type = ov::element::f32;
 };
@@ -579,7 +577,7 @@ protected:
 
     void validate() override {
         ov::test::SubgraphBaseStaticTest::validate();
-        EXPECT_EQ(describe_rms(compiledModel), GetParam().expected);
+        check_rms(GetParam().rms_count, GetParam().inference_precision);
     }
 };
 
@@ -591,15 +589,15 @@ INSTANTIATE_TEST_SUITE_P(smoke_L2NormToRMSChannel,
                          L2NormToRMSChannel,
                          ::testing::Values(
                              // ONNX Clip(min = eps) exports Minimum(max, Maximum(eps, x))
-                             ChannelCase{"MaxMin", Floor::MaxMin, ov::element::f16, "rms=1 in=f16 out=f16"},
+                             ChannelCase{"MaxMin", Floor::MaxMin, ov::element::f16, 1},
                              // a bare Maximum floor, which MarkDivWithEps would keep in FP32: fused before it, the RMS runs in f16
-                             ChannelCase{"Max", Floor::Max, ov::element::f16, "rms=1 in=f16 out=f16"},
-                             ChannelCase{"Clamp", Floor::Clamp, ov::element::f16, "rms=1 in=f16 out=f16"},
-                             ChannelCase{"MaxMinF32", Floor::MaxMin, ov::element::f32, "rms=1 in=f32 out=f32"},
+                             ChannelCase{"Max", Floor::Max, ov::element::f16, 1},
+                             ChannelCase{"Clamp", Floor::Clamp, ov::element::f16, 1},
+                             ChannelCase{"MaxMinF32", Floor::MaxMin, ov::element::f32, 1},
                              // the clip is checked against the type of the model (f32), not the inference precision
-                             ChannelCase{"MaxMinClip65500", Floor::MaxMin, ov::element::f16, "rms=0", 65500.0},
+                             ChannelCase{"MaxMinClip65500", Floor::MaxMin, ov::element::f16, 0, 65500.0},
                              // an f16 model: nothing is converted, so an FP32 mark does not keep the norm in f32
-                             ChannelCase{"NativeF16MaxMin", Floor::MaxMin, ov::element::f16, "rms=1 in=f16 out=f16", 65504.0, ov::element::f16}),
+                             ChannelCase{"NativeF16MaxMin", Floor::MaxMin, ov::element::f16, 1, 65504.0, ov::element::f16}),
                          L2NormToRMSChannel::getTestCaseName);
 
 }  // namespace

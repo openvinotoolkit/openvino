@@ -20,7 +20,7 @@ namespace ov::intel_gpu {
  *  - x is a q/k projection output, MatMul -> [VariadicSplit] -> [Reshape | Squeeze | Unsqueeze] -> [Transpose] ->
  *    [Gather], with no node marked to stay in FP32;
  *  - the scaled gamma (gamma / sqrt(N)) is known at compile time.
- * The RMS is found by the rt_info tag that L2NormToRMSLastAxis sets; the tag is erased here. Registered after
+ * The RMS is found by the rt_info tag that L2NormToRMSLastAxis sets. Registered after
  * FoldRMSTransposes, which rebuilds an RMS without the mark.
  */
 class DisableFP16CompForL2NormRMS : public ov::pass::MatcherPass {
