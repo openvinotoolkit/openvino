@@ -454,13 +454,13 @@ size_t get_gemv_iteration_size(const RuntimeParams& params) {
 }
 
 // N_BLOCK 16 of the batched GEMVs. Keep the default tile for other shapes. On Xe2+ the group-64, small-intermediate decode
-// shape benefits from amortizing the activation staging over more outputs. The dispatch {.., SG, N / 16} / {1, SG,
-// SUBGROUP_NUM} is uniform only for N a multiple of 16 * SUBGROUP_NUM.
+// shape benefits from amortizing the activation staging over more outputs. The tile only splits the output rows, so a
+// shared expert in the routed dispatches (one more expert slot of the same shape) takes it too. The dispatch {.., SG,
+// N / 16} / {1, SG, SUBGROUP_NUM} is uniform only for N a multiple of 16 * SUBGROUP_NUM.
 bool use_gemv_tile16(const RuntimeParams& params) {
     const auto& config = params.typed_desc<moe_3gemm_fused_compressed>()->_config;
     return params.get_device_info().arch >= gpu_arch::xe2 && config.hidden_size == 2048 && config.inter_size == 512 && config.group_size == 64 &&
-           config.top_k == 8 && config.num_expert == 256 && config.num_shared_expert == 0 && config.hidden_size % (16 * SUBGROUP_NUM) == 0 &&
-           config.inter_size % (16 * SUBGROUP_NUM) == 0;
+           config.top_k == 8 && config.num_expert == 256 && config.hidden_size % (16 * SUBGROUP_NUM) == 0 && config.inter_size % (16 * SUBGROUP_NUM) == 0;
 }
 
 // The shape constraints of the batched GEMV kernels (moe_3gemm_swiglu_mlp.cl). They come from the kernels, and they also

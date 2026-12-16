@@ -37,6 +37,8 @@ struct MoeTile16Params {
     data_types gate_up_type = data_types::u4;
     data_types down_type = data_types::u4;
     bool cached = false;
+    // A shared expert compressed as the routed ones, computed in the routed GEMV dispatches as one more expert slot
+    bool shared = false;
 };
 
 class moe_3gemm_tile16 : public ::testing::TestWithParam<MoeTile16Params> {
@@ -47,6 +49,8 @@ protected:
     static constexpr size_t experts = 256;
     static constexpr size_t top_k = 8;
     static constexpr size_t group = 64;
+    // Expert index of the shared expert in the value generators, distinct from the routed ones
+    static constexpr size_t shared_expert = experts;
 
     static uint8_t quantized(size_t p, size_t e, size_t n, size_t k) {
         // Distinguish adjacent nibbles, rows, 8-group batches, and experts (including 0 and 255).
@@ -82,6 +86,11 @@ protected:
         return result;
     }
 
+    // Weights of the shared expert's scalar gate: sigmoid(x . g) scales its output
+    static float shared_gate_weight(size_t k) {
+        return static_cast<float>(static_cast<int>((5 * k) % 17) - 8) / 256.0f;
+    }
+
     topology make_topology(const MoeTile16Params& param) {
         auto& engine = get_test_engine();
         const auto tokens = static_cast<int64_t>(param.tokens);
@@ -90,59 +99,76 @@ protected:
         topo.add(input_layout("routing", layout{ov::PartialShape{1, tokens, top_k}, data_types::f16, format::bfyx}));
         topo.add(input_layout("indices", layout{ov::PartialShape{1, tokens, top_k}, data_types::i32, format::bfyx}));
         std::vector<input_info> inputs{input_info("hidden"), input_info("routing"), input_info("indices")};
-        for (size_t p = 0; p < 3; ++p) {
-            const size_t n_size = p == 2 ? hidden : intermediate;
-            const size_t k_size = p == 2 ? intermediate : hidden;
-            const size_t groups = k_size / group;
-            const auto type = p == 2 ? param.down_type : param.gate_up_type;
-            const bool packed = type == data_types::u4 || type == data_types::i4;
-            auto weights = engine.allocate_memory(layout{ov::Shape{experts, n_size, group, groups}, type, format::bfyx});
-            {
-                // Generate packed constants directly; never allocate full float/qdq expert banks.
-                mem_lock<uint8_t, mem_lock_type::write> bytes(weights, get_test_stream());
-                for (size_t e = 0; e < experts; ++e) {
-                    for (size_t n = 0; n < n_size; ++n) {
-                        for (size_t k = 0; k < k_size; k += packed ? 2 : 1) {
-                            const auto q = quantized(p, e, n, k);
-                            const size_t offset = (e * n_size + n) * k_size + k;
-                            bytes[packed ? offset / 2 : offset] = packed ? q | (quantized(p, e, n, k + 1) << 4) : weight_value(q, type);
+        // The routed experts, then the shared expert (one expert of the same compression)
+        for (size_t part = 0; part < (param.shared ? 2U : 1U); ++part) {
+            const size_t count = part == 0 ? experts : 1;
+            const size_t first = part == 0 ? 0 : shared_expert;
+            for (size_t p = 0; p < 3; ++p) {
+                const size_t n_size = p == 2 ? hidden : intermediate;
+                const size_t k_size = p == 2 ? intermediate : hidden;
+                const size_t groups = k_size / group;
+                const auto type = p == 2 ? param.down_type : param.gate_up_type;
+                const bool packed = type == data_types::u4 || type == data_types::i4;
+                auto weights = engine.allocate_memory(layout{ov::Shape{count, n_size, group, groups}, type, format::bfyx});
+                {
+                    // Generate packed constants directly; never allocate full float/qdq expert banks.
+                    mem_lock<uint8_t, mem_lock_type::write> bytes(weights, get_test_stream());
+                    for (size_t i = 0; i < count; ++i) {
+                        const size_t e = first + i;
+                        for (size_t n = 0; n < n_size; ++n) {
+                            for (size_t k = 0; k < k_size; k += packed ? 2 : 1) {
+                                const auto q = quantized(p, e, n, k);
+                                const size_t offset = (i * n_size + n) * k_size + k;
+                                bytes[packed ? offset / 2 : offset] = packed ? q | (quantized(p, e, n, k + 1) << 4) : weight_value(q, type);
+                            }
                         }
                     }
                 }
-            }
-            const ov::Shape metadata_shape{experts, n_size, groups, 1};
-            auto scales = engine.allocate_memory(layout{metadata_shape, data_types::f16, format::byfx});
-            std::vector<ov::float16> scale_values(experts * groups * n_size);
-            std::vector<uint8_t> zp_values(scale_values.size());
-            for (size_t e = 0; e < experts; ++e) {
-                for (size_t g = 0; g < groups; ++g) {
-                    for (size_t n = 0; n < n_size; ++n) {
-                        const size_t offset = (e * groups + g) * n_size + n;
-                        scale_values[offset] = ov::float16(scale(p, e, n, g, type));
-                        zp_values[offset] = zero_point(p, e, n, g);
+                const ov::Shape metadata_shape{count, n_size, groups, 1};
+                auto scales = engine.allocate_memory(layout{metadata_shape, data_types::f16, format::byfx});
+                std::vector<ov::float16> scale_values(count * groups * n_size);
+                std::vector<uint8_t> zp_values(scale_values.size());
+                for (size_t i = 0; i < count; ++i) {
+                    const size_t e = first + i;
+                    for (size_t g = 0; g < groups; ++g) {
+                        for (size_t n = 0; n < n_size; ++n) {
+                            const size_t offset = (i * groups + g) * n_size + n;
+                            scale_values[offset] = ov::float16(scale(p, e, n, g, type));
+                            zp_values[offset] = zero_point(p, e, n, g);
+                        }
                     }
                 }
-            }
-            set_values(scales, scale_values);
-            memory::ptr zps;
-            if (param.zp_type == data_types::dynamic) {
-                auto storage = engine.allocate_memory(layout{ov::Shape{1}, data_types::u8, format::bfyx}, false);
-                zps = engine.reinterpret_buffer(*storage, layout{ov::Shape{0}, data_types::dynamic, format::bfyx});
-            } else {
-                zps = engine.allocate_memory(layout{metadata_shape, param.zp_type, format::byfx});
-                if (param.zp_type == data_types::u4) {
-                    for (size_t i = 0; i < zp_values.size() / 2; ++i) {
-                        zp_values[i] = zp_values[2 * i] | (zp_values[2 * i + 1] << 4);
+                set_values(scales, scale_values);
+                memory::ptr zps;
+                if (param.zp_type == data_types::dynamic) {
+                    auto storage = engine.allocate_memory(layout{ov::Shape{1}, data_types::u8, format::bfyx}, false);
+                    zps = engine.reinterpret_buffer(*storage, layout{ov::Shape{0}, data_types::dynamic, format::bfyx});
+                } else {
+                    zps = engine.allocate_memory(layout{metadata_shape, param.zp_type, format::byfx});
+                    if (param.zp_type == data_types::u4) {
+                        for (size_t i = 0; i < zp_values.size() / 2; ++i) {
+                            zp_values[i] = zp_values[2 * i] | (zp_values[2 * i + 1] << 4);
+                        }
+                        zp_values.resize(zp_values.size() / 2);
                     }
-                    zp_values.resize(zp_values.size() / 2);
+                    set_values(zps, zp_values);
                 }
-                set_values(zps, zp_values);
+                const auto prefix = (part == 0 ? "w" : "s") + std::to_string(p);
+                topo.add(data(prefix, weights));
+                topo.add(data(prefix + "_scale", scales));
+                topo.add(data(prefix + "_zp", zps));
+                inputs.insert(inputs.end(), {input_info(prefix), input_info(prefix + "_scale"), input_info(prefix + "_zp")});
             }
-            const auto prefix = "w" + std::to_string(p);
-            topo.add(data(prefix, weights));
-            topo.add(data(prefix + "_scale", scales));
-            topo.add(data(prefix + "_zp", zps));
-            inputs.insert(inputs.end(), {input_info(prefix), input_info(prefix + "_scale"), input_info(prefix + "_zp")});
+        }
+        if (param.shared) {
+            std::vector<ov::float16> gate_values(hidden);
+            for (size_t k = 0; k < hidden; ++k) {
+                gate_values[k] = ov::float16(shared_gate_weight(k));
+            }
+            auto gate = engine.allocate_memory(layout{ov::Shape{1, hidden}, data_types::f16, format::bfyx});
+            set_values(gate, gate_values);
+            topo.add(data("s_gate_scalar", gate));
+            inputs.emplace_back("s_gate_scalar");
         }
         MOECompressed::Config config{};
         config.hidden_size = hidden;
@@ -150,6 +176,7 @@ protected:
         config.num_expert = experts;
         config.top_k = top_k;
         config.group_size = group;
+        config.num_shared_expert = param.shared ? 1 : 0;
         config.out_type = data_types::f16;
         config.has_zp = param.zp_type != data_types::dynamic;
         topo.add(moe_3gemm_fused_compressed("moe", inputs, config));
@@ -186,6 +213,7 @@ TEST_P(moe_3gemm_tile16, accuracy_and_selected_path) {
         }
         EXPECT_NE(source->str.find("#define N_BLOCK 16\n"), std::string::npos);
         EXPECT_NE(source->str.find(std::string("#define U4_GROUP_LOAD8 ") + (load8 ? "1\n" : "0\n")), std::string::npos);
+        EXPECT_NE(source->str.find(std::string("#define SHARED_EXPERT_ENABLE ") + (param.shared ? "1\n" : "0\n")), std::string::npos);
         ++checked;
     }
     ASSERT_EQ(checked, 2u);
@@ -222,21 +250,35 @@ TEST_P(moe_3gemm_tile16, accuracy_and_selected_path) {
         for (const char* name : {"moe_3gemm_swiglu_mlp_gate_up", "moe_3gemm_swiglu_mlp_down", "moe_3gemm_swiglu_mlp_reduce"}) {
             ASSERT_NE(executed.find(name), std::string::npos) << executed;
         }
+        // The shared expert takes a slot of the routed dispatches, not dispatches of its own
+        ASSERT_EQ(executed.find("moe_3gemm_swiglu_mlp_shared_"), std::string::npos) << executed;
         std::vector<float> reference(param.tokens * hidden, 0.0f);
         if (run != 2) {
+            const bool has_zp = param.zp_type != data_types::dynamic;
             for (size_t t = 0; t < param.tokens; ++t) {
                 const std::vector<ov::float16> x(hidden_values.begin() + t * hidden, hidden_values.begin() + (t + 1) * hidden);
+                // Routed experts with their routing weights, then the shared expert with its scalar gate
+                std::vector<std::pair<size_t, ov::float16>> slots;
                 for (size_t j = 0; j < top_k; ++j) {
-                    const size_t e = static_cast<size_t>(indices[t * top_k + j]);
+                    slots.emplace_back(static_cast<size_t>(indices[t * top_k + j]), routing[t * top_k + j]);
+                }
+                if (param.shared) {
+                    double gate_dot = 0;
+                    for (size_t k = 0; k < hidden; ++k) {
+                        gate_dot += static_cast<float>(x[k]) * static_cast<float>(ov::float16(shared_gate_weight(k)));
+                    }
+                    slots.emplace_back(shared_expert, ov::float16(1.0 / (1.0 + std::exp(-gate_dot))));
+                }
+                for (const auto& [e, weight] : slots) {
                     std::vector<ov::float16> activated(intermediate);
                     for (size_t n = 0; n < intermediate; ++n) {
-                        const auto gate = dot(0, e, n, x, param.gate_up_type, param.zp_type != data_types::dynamic);
-                        const auto up = ov::float16(dot(1, e, n, x, param.gate_up_type, param.zp_type != data_types::dynamic));
+                        const auto gate = dot(0, e, n, x, param.gate_up_type, has_zp);
+                        const auto up = ov::float16(dot(1, e, n, x, param.gate_up_type, has_zp));
                         activated[n] = ov::float16(static_cast<float>(up) * gate / (1.0 + std::exp(-gate)));
                     }
                     for (size_t n = 0; n < hidden; ++n) {
-                        const auto down = dot(2, e, n, activated, param.down_type, param.zp_type != data_types::dynamic);
-                        reference[t * hidden + n] += static_cast<float>(ov::float16(down * static_cast<float>(routing[t * top_k + j])));
+                        const auto down = dot(2, e, n, activated, param.down_type, has_zp);
+                        reference[t * hidden + n] += static_cast<float>(ov::float16(down * static_cast<float>(weight)));
                     }
                 }
             }
@@ -271,7 +313,12 @@ INSTANTIATE_TEST_SUITE_P(target_shape,
                                            // Tile16 also applies to signed, byte and mixed weights, but load8 must stay off.
                                            MoeTile16Params{1, data_types::dynamic, data_types::i4, data_types::i4},
                                            MoeTile16Params{2, data_types::u8, data_types::u8, data_types::u8},
-                                           MoeTile16Params{1, data_types::u8, data_types::u4, data_types::u8}));
+                                           MoeTile16Params{1, data_types::u8, data_types::u4, data_types::u8},
+                                           // A shared expert in the routed dispatches keeps Tile16 and load8.
+                                           MoeTile16Params{1, data_types::u4, data_types::u4, data_types::u4, false, true},
+                                           MoeTile16Params{32, data_types::u4, data_types::u4, data_types::u4, false, true},
+                                           MoeTile16Params{2, data_types::dynamic, data_types::u4, data_types::u4, true, true},
+                                           MoeTile16Params{1, data_types::u8, data_types::u4, data_types::u8, false, true}));
 
 }  // namespace
 
