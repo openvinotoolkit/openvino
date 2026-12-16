@@ -105,7 +105,8 @@ struct CreateOptimalConfigAclLowp {
 #if defined(OPENVINO_ARCH_ARM64)
 static const TypeMapping arm64Int8ConvTypeMapping{
     // {src, wei, bia, dst}                    pt<src, wei, bias, dst>
-    {{_u8, _i8, _f32 | _dynamic, _f32}, {bypass(), bypass(), bypass(), bypass()}},
+    {{_u8 | _i8, _i8, _f32 | _dynamic, _f32}, {bypass(), bypass(), bypass(), bypass()}},
+    {{_u8, _i8, _i32, _u8}, {bypass(), bypass(), bypass(), bypass()}},
 };
 
 struct CreateOptimalConfigArm64Int8 {
@@ -282,7 +283,7 @@ const std::vector<ExecutorImplementation<ConvAttrs>>& getImplementations() {
             [](const ConvConfig& config, const MemoryFormatFilter& memoryFormatFilter) -> bool {
                 VERIFY(MatchesMemoryFormatFilter(config.descs, LayoutConfig{LayoutType::ncsp, LayoutType::nspc, LayoutType::ncsp, LayoutType::nspc},
                                                  memoryFormatFilter, dnnlConvolutionMappingNotation), MEMORY_FORMAT_MISMATCH);
-                VERIFY(aarch64::Int8ConvolutionExecutor::supports(config), UNSUPPORTED_BY_EXECUTOR);
+                VERIFY(aarch64::Int8ConvolutionExecutor::supports(config, LayoutType::ncsp), UNSUPPORTED_BY_EXECUTOR);
                 return true;
             },
             CreateOptimalConfigArm64Int8{{LayoutType::ncsp, LayoutType::nspc, LayoutType::ncsp, LayoutType::nspc}},
@@ -295,7 +296,7 @@ const std::vector<ExecutorImplementation<ConvAttrs>>& getImplementations() {
             [](const ConvConfig& config, const MemoryFormatFilter& memoryFormatFilter) -> bool {
                 VERIFY(MatchesMemoryFormatFilter(config.descs, LayoutConfig{LayoutType::nspc, LayoutType::nspc, LayoutType::ncsp, LayoutType::nspc},
                                                  memoryFormatFilter, dnnlConvolutionMappingNotation), MEMORY_FORMAT_MISMATCH);
-                VERIFY(aarch64::Int8ConvolutionExecutor::supports(config), UNSUPPORTED_BY_EXECUTOR);
+                VERIFY(aarch64::Int8ConvolutionExecutor::supports(config, LayoutType::nspc), UNSUPPORTED_BY_EXECUTOR);
                 return true;
             },
             CreateOptimalConfigArm64Int8{{LayoutType::nspc, LayoutType::nspc, LayoutType::ncsp, LayoutType::nspc}},
@@ -319,6 +320,12 @@ const std::vector<ExecutorImplementation<ConvAttrs>>& getImplementations() {
             "convolution_dnnl_nspc_nspc_unconditional_acl", ExecutorType::Dnnl, OperationType::Convolution,
             // supports
             [](const ConvConfig& config, const MemoryFormatFilter& memoryFormatFilter) -> bool {
+#if defined(OPENVINO_ARCH_ARM64)
+                VERIFY(!aarch64::Int8ConvolutionExecutor::hasU8PerTensorZeroPoint(srcType(config),
+                                                                                  config.attrs.inputZeroPointsType) ||
+                           dstType(config) != ov::element::f32,
+                       UNSUPPORTED_BY_EXECUTOR);
+#endif
                 VERIFY(MatchesMemoryFormatFilter(config.descs, LayoutConfig{LayoutType::nspc, LayoutType::ncsp, LayoutType::nspc, LayoutType::nspc},
                                                  memoryFormatFilter, dnnlConvolutionMappingNotation), MEMORY_FORMAT_MISMATCH);
                 return true;
