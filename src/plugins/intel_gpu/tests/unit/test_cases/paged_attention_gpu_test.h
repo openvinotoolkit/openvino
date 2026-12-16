@@ -1428,6 +1428,11 @@ private:
                     sink_lock[h * num_queries + qi] = (*sinks)[h];
         }
         const std::string softmax_src = sinks != nullptr ? "eltwise_sink" : "eltwise";
+        // Without sub-groups the selector picks the reference softmax kernel, whose half accumulator the NVIDIA driver
+        // fails to build for some shapes ("Error: unsupported operation"). Run the reference softmax in f32 there.
+        const bool f32_softmax = !test_engine.get_device_info().supports_intel_subgroups && !test_engine.get_device_info().supports_khr_subgroups;
+        const std::string softmax_in = f32_softmax ? "softmax_in_f32" : softmax_src;
+        const std::string softmax_out = f32_softmax ? "softmax_out_f16" : "softmax";
 
         cldnn::topology topology;
         if (num_heads == num_kv_heads) {
@@ -1443,11 +1448,11 @@ private:
                 cldnn::gemm("qk_gemm", {cldnn::input_info("query_transposed"), cldnn::input_info("key_transposed")}, cldnn::data_types::f16, false, false),
                 cldnn::eltwise("scale_div", {cldnn::input_info("qk_gemm"), cldnn::input_info("scale")}, cldnn::eltwise_mode::prod),
                 cldnn::eltwise("eltwise", {cldnn::input_info("scale_div"), cldnn::input_info("mask")}, cldnn::eltwise_mode::sum),
-                cldnn::softmax("softmax", cldnn::input_info(softmax_src), -1),
-                cldnn::gemm("qkv_gemm", {cldnn::input_info("softmax"), cldnn::input_info("value_transposed")}, cldnn::data_types::f16, false, false),
+                cldnn::softmax("softmax", cldnn::input_info(softmax_in), -1),
+                cldnn::gemm("qkv_gemm", {cldnn::input_info(softmax_out), cldnn::input_info("value_transposed")}, cldnn::data_types::f16, false, false),
                 cldnn::permute("qkv_gemm_transposed", cldnn::input_info("qkv_gemm"), {0, 2, 1, 3}),
                 cldnn::reorder("output_data", cldnn::input_info("qkv_gemm_transposed"), cldnn::format::bfyx, cldnn::data_types::f16),
-                cldnn::reorder("scores_data", cldnn::input_info("softmax"), cldnn::format::bfyx, cldnn::data_types::f16));
+                cldnn::reorder("scores_data", cldnn::input_info(softmax_out), cldnn::format::bfyx, cldnn::data_types::f16));
         } else {
             topology.add(
                 cldnn::input_layout("query", query_layout),
@@ -1461,12 +1466,16 @@ private:
                 cldnn::gemm("qk_gemm", {cldnn::input_info("query_transposed"), cldnn::input_info("key_transposed")}, cldnn::data_types::f16, false, false),
                 cldnn::eltwise("scale_div", {cldnn::input_info("qk_gemm"), cldnn::input_info("scale")}, cldnn::eltwise_mode::prod),
                 cldnn::eltwise("eltwise", {cldnn::input_info("scale_div"), cldnn::input_info("mask")}, cldnn::eltwise_mode::sum),
-                cldnn::softmax("softmax", cldnn::input_info(softmax_src), -1),
-                cldnn::gemm("qkv_gemm", {cldnn::input_info("softmax"), cldnn::input_info("value_transposed")}, cldnn::data_types::f16, false, false),
+                cldnn::softmax("softmax", cldnn::input_info(softmax_in), -1),
+                cldnn::gemm("qkv_gemm", {cldnn::input_info(softmax_out), cldnn::input_info("value_transposed")}, cldnn::data_types::f16, false, false),
                 cldnn::reshape("qkv_gemm_reshape", cldnn::input_info("qkv_gemm"), {1, num_heads, v_head_size, num_queries}),
                 cldnn::permute("qkv_gemm_transposed", cldnn::input_info("qkv_gemm_reshape"), {0, 2, 1, 3}),
                 cldnn::reorder("output_data", cldnn::input_info("qkv_gemm_transposed"), cldnn::format::bfyx, cldnn::data_types::f16),
-                cldnn::reorder("scores_data", cldnn::input_info("softmax"), cldnn::format::bfyx, cldnn::data_types::f16));
+                cldnn::reorder("scores_data", cldnn::input_info(softmax_out), cldnn::format::bfyx, cldnn::data_types::f16));
+        }
+        if (f32_softmax) {
+            topology.add(cldnn::reorder("softmax_in_f32", cldnn::input_info(softmax_src), cldnn::format::bfyx, cldnn::data_types::f32),
+                         cldnn::reorder("softmax_out_f16", cldnn::input_info("softmax"), cldnn::format::bfyx, cldnn::data_types::f16));
         }
         if (sinks != nullptr) {
             // The LAST key column: the softmax normalises over {keys, sink}; its zero V row (value_with_sink) keeps the
