@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-16-11-39-28-995-49780686910",
+  "timestamp": "2026-12-16T11:39:28Z",
+  "run_id": "49780686910",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49780686910",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Debug)",
+  "pr_number": "39755",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/39755",
+  "author": "AndreyPavlenko",
+  "category": "Infrastructure",
+  "title": "Windows Build fails storing artifacts to shared drive - disk full (WinError 112)",
+  "signature": "there is not enough space on the disk winerror 112|Infrastructure",
+  "signature_hash": "32d3435950a13f58",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build / Build",
+      "conclusion": "failure",
+      "symptom": "Store artifacts to a shared drive step fails copying all build artifacts to C:\\mount\\build-artifacts with WinError 112 (disk full); compile, install and packaging succeeded"
+    },
+    {
+      "name": "ci/gha_overall_status_windows_debug",
+      "conclusion": "failure",
+      "symptom": "Overall status check fails because the upstream Build job failed"
+    }
+  ],
+  "key_errors": [
+    "12-16-2026 11:27:51 __main__ ERROR Failed to copy C:\\actions-runner\\_work\\openvino\\openvino\\openvino_build/openvino_package.zip: [WinError 112] There is not enough space on the disk: 'C:\\mount\\build-artifacts\\dldt\\master\\commit\\17c4d3a42ba84212994b31277e3c95839f3fa892'",
+    "Traceback (most recent call last):\n  File \"...store_artifacts.py\", line 160, in <module>\n    main()\n  File \"...store_artifacts.py\", line 138, in main\n    with open(workflow_link_file, 'w') as file:\nFileNotFoundError: [Errno 2] No such file or directory: 'C:\\mount\\build-artifacts\\dldt\\master\\commit\\17c4d3a42ba84212994b31277e3c95839f3fa892\\public_windows_vs2022_debug\\workflow_link.txt'",
+    "##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "The Windows Debug build compiled, installed and packaged successfully. The final 'Store artifacts to a shared drive' step (.github/actions/store_artifacts/store_artifacts.py) copies the outputs to the network-mounted artifact share C:\\mount\\build-artifacts. Every copy failed with WinError 112 ('There is not enough space on the disk') on the commit folder, so the folder was never created. The FileNotFoundError on workflow_link.txt is a downstream effect of the same missing folder, and ci/gha_overall_status_windows_debug failed because the Build job failed. This is capacity exhaustion on the shared artifact volume, not a code defect. PR #39755 does not change the store_artifacts action.",
+  "reproduction_steps": "N/A - requires the shared CI artifact volume C:\\mount\\build-artifacts; not reproducible outside CI.",
+  "recommended_actions": [
+    "Infrastructure: free space on the C:\\mount\\build-artifacts share (remove old dldt/master/commit folders) and check its quota and retention policy; confirm free space before re-running",
+    "Infrastructure: add a free-space alert for the artifact share so exhaustion is caught before builds fail",
+    "Re-run the failed Build job once the share has free space",
+    "Optional code hardening in store_artifacts.py: stop after the first failed storage-directory creation with a clear error, instead of continuing to write workflow_link.txt and raising a secondary FileNotFoundError"
+  ],
+  "prevention_strategies": "Monitor free space and retention on the artifact share, and prune per-commit artifact folders on a schedule. Make the store step fail fast with an explicit storage-capacity message so the root cause is not hidden behind secondary exceptions.",
+  "historical_context": "Same signature 32d3435950a13f58 was recorded on 2026-11-04 (runs 41923823854 and 41923824165, PR #39101) with an identical WinError 112 on C:\\mount\\build-artifacts. No resolution is recorded in memory. Current count 3; recurrence in the last 12 hours is 1."
+}

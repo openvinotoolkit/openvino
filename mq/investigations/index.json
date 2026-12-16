@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 665,
+  "total": 666,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -7204,6 +7204,17 @@
       "category": "Code Issue",
       "signature_hash": "dd17ac9a421ab56a",
       "pr_number": "41101"
+    },
+    {
+      "investigation_id": "2026-12-16-11-39-28-995-49780686910",
+      "run_id": "49780686910",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49780686910",
+      "workflow_name": "Windows (VS 2022, Python 3.11, Debug)",
+      "timestamp": "2026-12-16T11:39:28Z",
+      "title": "Windows Build fails storing artifacts to shared drive - disk full (WinError 112)",
+      "category": "Infrastructure",
+      "signature_hash": "32d3435950a13f58",
+      "pr_number": "39755"
     }
   ]
 }
