@@ -628,6 +628,14 @@ void Transformations::PreLpt(const std::vector<ov::element::Type>& defaultPrecis
     CPU_REGISTER_PASS_X64(manager, SparseAttentionKVCacheFusion);
     CPU_REGISTER_PASS_COMMON(manager, ov::pass::GatedDeltaNetFusion);
     CPU_REGISTER_PASS_COMMON(manager, ov::pass::ConvertLinearAttentionToGatedDeltaNet);
+    // f16 survives ConvertPrecision only for native f16 execution, where the GatedDeltaNet JIT rounds the state per
+    // token; the decomposition keeps f32 accumulation.
+    CPU_SET_CALLBACK_COMMON(
+        manager,
+        [](const_node_ptr& node) -> bool {
+            return node->get_output_element_type(0) == ov::element::f16;
+        },
+        ov::pass::ConvertLinearAttentionToGatedDeltaNet);
     // Before CommonOptimizations, which folds the 1/C scalings of the READ pattern into the weights. The WRITE pattern
     // stays eltwise (its Add is moved next to the Multiply), so the CPU Eltwise fusion can take it.
     CPU_REGISTER_PASS_X64(manager, ov::pass::GatedResidualFusion, false /* fuse_write */);
