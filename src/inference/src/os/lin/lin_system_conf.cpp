@@ -7,9 +7,19 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
+#include <charconv>
+#include <cmath>
+#include <cstdint>
 #include <fstream>
+#include <sstream>
+#include <functional>
+#include <limits>
 #include <iostream>
 #include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "dev/threading/parallel_custom_arena.hpp"
@@ -295,6 +305,28 @@ CPU::CPU() {
     if (check_valid_cpu() < 0) {
         OPENVINO_THROW("CPU affinity check failed. No CPU is eligible to run inference.");
     };
+
+    const int cgroup_cpu_quota = parse_cgroup_cpu_quota_linux([](const std::string& path, std::string& out) {
+        std::ifstream file(path);
+        if (!file.is_open()) {
+            return false;
+        }
+        std::ostringstream ss;
+        ss << file.rdbuf();
+        out = ss.str();
+        return !file.bad();
+    });
+    if (cgroup_cpu_quota > 0) {
+        apply_cgroup_cpu_quota_linux(cgroup_cpu_quota,
+                                     _processors,
+                                     _sockets,
+                                     _numa_nodes,
+                                     _cores,
+                                     _numaid_mapping_table,
+                                     _socketid_mapping_table,
+                                     _proc_type_table,
+                                     _cpu_mapping_table);
+    }
 
     _org_proc_type_table = _proc_type_table;
 
@@ -958,5 +990,406 @@ void update_valid_processor_linux(const std::vector<int> phy_core_list,
     }
     return;
 };
+
+namespace {
+
+std::string_view trim_sv(std::string_view sv) {
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n')) {
+        sv.remove_prefix(1);
+    }
+    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' || sv.back() == '\n')) {
+        sv.remove_suffix(1);
+    }
+    return sv;
+}
+
+bool parse_int64_token(std::string_view sv, int64_t& value) {
+    sv = trim_sv(sv);
+    if (sv.empty()) {
+        return false;
+    }
+    const char* begin = sv.data();
+    const char* end = sv.data() + sv.size();
+    auto res = std::from_chars(begin, end, value);
+    return res.ec == std::errc() && res.ptr == end;
+}
+
+bool has_comma_token(std::string_view csv, std::string_view target) {
+    while (!csv.empty()) {
+        const size_t comma = csv.find(',');
+        const std::string_view token = csv.substr(0, comma);
+        if (token == target) {
+            return true;
+        }
+        if (comma == std::string_view::npos) {
+            break;
+        }
+        csv.remove_prefix(comma + 1);
+    }
+    return false;
+}
+
+std::string join_cgroup_subpath(std::string_view base, std::string_view rel) {
+    std::string result(base);
+    if (rel.empty() || rel == "/") {
+        return result;
+    }
+    if (!result.empty() && result.back() == '/' && rel.front() == '/') {
+        rel.remove_prefix(1);
+    } else if (!result.empty() && result.back() != '/' && rel.front() != '/') {
+        result.push_back('/');
+    }
+    result.append(rel.data(), rel.size());
+    return result;
+}
+
+std::vector<std::string> build_cgroup_hierarchy_dirs(const std::string& mount_root,
+                                                     const std::string& relpath,
+                                                     const std::string& mount_subroot) {
+    std::vector<std::string> dirs;
+    dirs.push_back(mount_root);
+
+    std::string_view rel(relpath);
+    if (!mount_subroot.empty() && mount_subroot != "/" && rel.rfind(mount_subroot, 0) == 0 &&
+        (rel.size() == mount_subroot.size() || rel[mount_subroot.size()] == '/')) {
+        rel.remove_prefix(mount_subroot.size());
+    }
+    if (rel.empty() || rel == "/") {
+        return dirs;
+    }
+
+    std::string current = mount_root;
+    while (!rel.empty()) {
+        if (rel.front() == '/') {
+            rel.remove_prefix(1);
+            continue;
+        }
+        const size_t slash = rel.find('/');
+        const std::string_view seg = rel.substr(0, slash);
+        if (!seg.empty() && seg != "." && seg != "..") {
+            current = join_cgroup_subpath(current, seg);
+            dirs.push_back(current);
+        }
+        if (slash == std::string_view::npos) {
+            break;
+        }
+        rel.remove_prefix(slash + 1);
+    }
+    return dirs;
+}
+
+bool find_cgroup_mount(const std::string& mountinfo,
+                       std::string_view target_fstype,
+                       std::string_view required_super_opt,
+                       std::string& mount_point,
+                       std::string& mount_subroot) {
+    std::istringstream mi_stream(mountinfo);
+    std::string mi_line;
+    while (std::getline(mi_stream, mi_line)) {
+        const size_t sep = mi_line.find(" - ");
+        if (sep == std::string::npos) {
+            continue;
+        }
+        std::istringstream pre(mi_line.substr(0, sep));
+        std::string mid, pid, majmin, root, mpoint;
+        if (!(pre >> mid >> pid >> majmin >> root >> mpoint)) {
+            continue;
+        }
+        std::istringstream post(mi_line.substr(sep + 3));
+        std::string fstype, msource, super_opts;
+        if (!(post >> fstype) || fstype != target_fstype) {
+            continue;
+        }
+        if (!required_super_opt.empty()) {
+            if (!(post >> msource >> super_opts) || !has_comma_token(super_opts, required_super_opt)) {
+                continue;
+            }
+        }
+        mount_point = std::move(mpoint);
+        mount_subroot = std::move(root);
+        return true;
+    }
+    return false;
+}
+
+void update_min_ratio(double& min_ratio, bool& has_limit, int64_t quota_us, int64_t period_us) {
+    if (quota_us <= 0 || period_us <= 0) {
+        return;
+    }
+    const double ratio = static_cast<double>(quota_us) / static_cast<double>(period_us);
+    if (!has_limit || ratio < min_ratio) {
+        min_ratio = ratio;
+        has_limit = true;
+    }
+}
+
+void check_cgroup_v2_dir(const std::string& dir,
+                         const std::function<bool(const std::string&, std::string&)>& read_file,
+                         double& min_ratio,
+                         bool& has_limit) {
+    std::string content;
+    if (!read_file(join_cgroup_subpath(dir, "cpu.max"), content)) {
+        return;
+    }
+    std::istringstream iss(content);
+    std::string quota_str;
+    std::string period_str;
+    if (!(iss >> quota_str >> period_str)) {
+        return;
+    }
+    if (quota_str == "max") {
+        return;
+    }
+    int64_t quota_us = 0;
+    int64_t period_us = 0;
+    if (parse_int64_token(quota_str, quota_us) && parse_int64_token(period_str, period_us)) {
+        update_min_ratio(min_ratio, has_limit, quota_us, period_us);
+    }
+}
+
+void check_cgroup_v1_dir(const std::string& dir,
+                         const std::function<bool(const std::string&, std::string&)>& read_file,
+                         double& min_ratio,
+                         bool& has_limit) {
+    std::string quota_content;
+    std::string period_content;
+    if (!read_file(join_cgroup_subpath(dir, "cpu.cfs_quota_us"), quota_content) ||
+        !read_file(join_cgroup_subpath(dir, "cpu.cfs_period_us"), period_content)) {
+        return;
+    }
+    int64_t quota_us = 0;
+    int64_t period_us = 0;
+    if (parse_int64_token(quota_content, quota_us) && parse_int64_token(period_content, period_us)) {
+        update_min_ratio(min_ratio, has_limit, quota_us, period_us);
+    }
+}
+
+}  // namespace
+
+int parse_cgroup_cpu_quota_linux(const std::function<bool(const std::string&, std::string&)>& read_file) {
+    if (!read_file) {
+        return -1;
+    }
+
+    std::string cgroup_content;
+    if (!read_file("/proc/self/cgroup", cgroup_content)) {
+        return -1;
+    }
+
+    bool has_v2 = false;
+    std::string v2_relpath;
+    bool has_v1 = false;
+    std::string v1_relpath;
+
+    std::istringstream cgroup_stream(cgroup_content);
+    std::string line;
+    while (std::getline(cgroup_stream, line)) {
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        const size_t c1 = line.find(':');
+        if (c1 == std::string::npos) {
+            continue;
+        }
+        const size_t c2 = line.find(':', c1 + 1);
+        if (c2 == std::string::npos) {
+            continue;
+        }
+        const std::string_view hid(line.data(), c1);
+        const std::string_view controllers(line.data() + c1 + 1, c2 - c1 - 1);
+        const std::string relpath = line.substr(c2 + 1);
+
+        if (hid == "0" && controllers.empty()) {
+            has_v2 = true;
+            v2_relpath = relpath;
+        } else if (has_comma_token(controllers, "cpu")) {
+            has_v1 = true;
+            v1_relpath = relpath;
+        }
+    }
+
+    std::string mountinfo;
+    const bool has_mountinfo = (has_v2 || has_v1) && read_file("/proc/self/mountinfo", mountinfo);
+
+    double min_ratio = std::numeric_limits<double>::infinity();
+    bool has_limit = false;
+
+    if (has_v2) {
+        std::string v2_mount = "/sys/fs/cgroup";
+        std::string v2_subroot;
+        if (has_mountinfo) {
+            find_cgroup_mount(mountinfo, "cgroup2", "", v2_mount, v2_subroot);
+        }
+        for (const auto& dir : build_cgroup_hierarchy_dirs(v2_mount, v2_relpath, v2_subroot)) {
+            check_cgroup_v2_dir(dir, read_file, min_ratio, has_limit);
+        }
+    }
+
+    if (has_v1) {
+        std::string v1_mount;
+        std::string v1_subroot;
+        if (has_mountinfo && find_cgroup_mount(mountinfo, "cgroup", "cpu", v1_mount, v1_subroot)) {
+            for (const auto& dir : build_cgroup_hierarchy_dirs(v1_mount, v1_relpath, v1_subroot)) {
+                check_cgroup_v1_dir(dir, read_file, min_ratio, has_limit);
+            }
+        } else {
+            for (const char* fallback_mount : {"/sys/fs/cgroup/cpu,cpuacct", "/sys/fs/cgroup/cpu"}) {
+                for (const auto& dir : build_cgroup_hierarchy_dirs(fallback_mount, v1_relpath, "")) {
+                    check_cgroup_v1_dir(dir, read_file, min_ratio, has_limit);
+                }
+            }
+        }
+    }
+
+    if (!has_limit) {
+        return -1;
+    }
+    const double ceiled = std::ceil(min_ratio);
+    if (ceiled >= static_cast<double>(std::numeric_limits<int>::max())) {
+        return -1;
+    }
+    return std::max(1, static_cast<int>(ceiled));
+}
+
+void apply_cgroup_cpu_quota_linux(int cpu_quota,
+                                  int& _processors,
+                                  int& _sockets,
+                                  int& _numa_nodes,
+                                  int& _cores,
+                                  std::map<int, int>& _numaid_mapping_table,
+                                  std::map<int, int>& _socketid_mapping_table,
+                                  std::vector<std::vector<int>>& _proc_type_table,
+                                  std::vector<std::vector<int>>& _cpu_mapping_table) {
+    if (cpu_quota <= 0 || _cpu_mapping_table.empty()) {
+        return;
+    }
+
+    int available_processors = 0;
+    for (const auto& row : _cpu_mapping_table) {
+        if (row[CPU_MAP_USED_FLAG] != CPU_BLOCKED) {
+            ++available_processors;
+        }
+    }
+    if (available_processors == 0 || cpu_quota >= available_processors) {
+        return;
+    }
+
+    constexpr std::array<int, 4> tier_priority = {
+        MAIN_CORE_PROC,
+        EFFICIENT_CORE_PROC,
+        LP_EFFICIENT_CORE_PROC,
+        HYPER_THREADING_PROC,
+    };
+
+    std::vector<size_t> selected_indices;
+    selected_indices.reserve(static_cast<size_t>(cpu_quota));
+    for (int tier : tier_priority) {
+        for (size_t i = 0; i < _cpu_mapping_table.size(); ++i) {
+            if (static_cast<int>(selected_indices.size()) >= cpu_quota) {
+                break;
+            }
+            if (_cpu_mapping_table[i][CPU_MAP_USED_FLAG] != CPU_BLOCKED &&
+                _cpu_mapping_table[i][CPU_MAP_CORE_TYPE] == tier) {
+                selected_indices.push_back(i);
+            }
+        }
+    }
+
+    if (selected_indices.empty()) {
+        return;
+    }
+
+    std::sort(selected_indices.begin(), selected_indices.end());
+
+    std::vector<std::vector<int>> filtered_mapping_table;
+    filtered_mapping_table.reserve(selected_indices.size());
+    std::unordered_set<int> selected_main_core_ids;
+    for (size_t idx : selected_indices) {
+        filtered_mapping_table.push_back(_cpu_mapping_table[idx]);
+        if (_cpu_mapping_table[idx][CPU_MAP_CORE_TYPE] == MAIN_CORE_PROC) {
+            selected_main_core_ids.insert(_cpu_mapping_table[idx][CPU_MAP_CORE_ID]);
+        }
+    }
+
+    int rebuilt_cores = 0;
+    std::vector<int> unique_sockets;
+    std::vector<int> unique_numas;
+    for (auto& row : filtered_mapping_table) {
+        if (row[CPU_MAP_CORE_TYPE] == HYPER_THREADING_PROC &&
+            selected_main_core_ids.find(row[CPU_MAP_CORE_ID]) == selected_main_core_ids.end()) {
+            row[CPU_MAP_CORE_TYPE] = MAIN_CORE_PROC;
+        }
+        if (row[CPU_MAP_CORE_TYPE] != HYPER_THREADING_PROC) {
+            ++rebuilt_cores;
+        }
+        unique_sockets.push_back(row[CPU_MAP_SOCKET_ID]);
+        unique_numas.push_back(row[CPU_MAP_NUMA_NODE_ID]);
+    }
+
+    std::sort(unique_sockets.begin(), unique_sockets.end());
+    unique_sockets.erase(std::unique(unique_sockets.begin(), unique_sockets.end()), unique_sockets.end());
+    std::sort(unique_numas.begin(), unique_numas.end());
+    unique_numas.erase(std::unique(unique_numas.begin(), unique_numas.end()), unique_numas.end());
+
+    const auto prev_socket_map = std::move(_socketid_mapping_table);
+    const auto prev_numa_map = std::move(_numaid_mapping_table);
+    _socketid_mapping_table.clear();
+    _numaid_mapping_table.clear();
+
+    std::unordered_map<int, int> socket_remap;
+    for (size_t i = 0; i < unique_sockets.size(); ++i) {
+        const int old_id = unique_sockets[i];
+        const int new_id = static_cast<int>(i);
+        socket_remap[old_id] = new_id;
+        auto it = prev_socket_map.find(old_id);
+        _socketid_mapping_table[new_id] = (it != prev_socket_map.end()) ? it->second : old_id;
+    }
+
+    std::unordered_map<int, int> numa_remap;
+    for (size_t i = 0; i < unique_numas.size(); ++i) {
+        const int old_id = unique_numas[i];
+        const int new_id = static_cast<int>(i);
+        numa_remap[old_id] = new_id;
+        auto it = prev_numa_map.find(old_id);
+        _numaid_mapping_table[new_id] = (it != prev_numa_map.end()) ? it->second : old_id;
+    }
+
+    _sockets = static_cast<int>(unique_sockets.size());
+    _numa_nodes = static_cast<int>(unique_numas.size());
+    _cores = rebuilt_cores;
+
+    const std::vector<int> zero_row(PROC_TYPE_TABLE_SIZE, 0);
+    if (_numa_nodes <= 1) {
+        _proc_type_table.assign(1, zero_row);
+        _proc_type_table[0][PROC_NUMA_NODE_ID] = 0;
+        _proc_type_table[0][PROC_SOCKET_ID] = 0;
+    } else {
+        _proc_type_table.assign(static_cast<size_t>(_numa_nodes) + 1, zero_row);
+        _proc_type_table[0][PROC_NUMA_NODE_ID] = -1;
+        _proc_type_table[0][PROC_SOCKET_ID] = (_sockets == 1) ? 0 : -1;
+        for (int n = 0; n < _numa_nodes; ++n) {
+            _proc_type_table[static_cast<size_t>(n) + 1][PROC_NUMA_NODE_ID] = n;
+        }
+    }
+
+    for (auto& row : filtered_mapping_table) {
+        const int new_socket = socket_remap[row[CPU_MAP_SOCKET_ID]];
+        const int new_numa = numa_remap[row[CPU_MAP_NUMA_NODE_ID]];
+        row[CPU_MAP_SOCKET_ID] = new_socket;
+        row[CPU_MAP_NUMA_NODE_ID] = new_numa;
+
+        ++_proc_type_table[0][ALL_PROC];
+        ++_proc_type_table[0][row[CPU_MAP_CORE_TYPE]];
+        if (_numa_nodes > 1) {
+            auto& numa_row = _proc_type_table[static_cast<size_t>(new_numa) + 1];
+            ++numa_row[ALL_PROC];
+            ++numa_row[row[CPU_MAP_CORE_TYPE]];
+            numa_row[PROC_SOCKET_ID] = new_socket;
+        }
+    }
+
+    _cpu_mapping_table.swap(filtered_mapping_table);
+    _processors = static_cast<int>(_cpu_mapping_table.size());
+}
 
 }  // namespace ov

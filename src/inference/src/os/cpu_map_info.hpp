@@ -8,6 +8,8 @@
  */
 #pragma once
 
+#include <functional>
+#include <map>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -190,6 +192,35 @@ void get_cpu_mapping_from_cores(const int _processors,
                                 const int _cores,
                                 std::vector<std::vector<int>>& _proc_type_table,
                                 std::vector<std::vector<int>>& _cpu_mapping_table);
+
+/**
+ * @brief      Parse Linux cgroup v1/v2 CPU bandwidth quota to compute the effective CPU limit.
+ * @param[in]  read_file Callback returning file contents for a given path (returns false if unreadable).
+ * @return     Positive integer CPU limit (rounded up for fractional quotas, minimum 1), or -1 if unlimited.
+ */
+int parse_cgroup_cpu_quota_linux(const std::function<bool(const std::string&, std::string&)>& read_file);
+
+/**
+ * @brief      Cap Linux CPU mapping and processor type tables to a cgroup CPU quota limit.
+ * @param[in]  cpu_quota Positive CPU limit from cgroup quota (no-op if <= 0 or >= available processors).
+ * @param[out] _processors Total number of available processors after applying quota.
+ * @param[out] _sockets Total number of sockets after applying quota.
+ * @param[out] _numa_nodes Total number of NUMA nodes after applying quota.
+ * @param[out] _cores Total number of physical CPU cores after applying quota.
+ * @param[out] _numaid_mapping_table Mapping table of NUMA node IDs.
+ * @param[out] _socketid_mapping_table Mapping table of socket IDs.
+ * @param[out] _proc_type_table Summary table of number of processors per type.
+ * @param[out] _cpu_mapping_table CPU mapping table for each processor.
+ */
+void apply_cgroup_cpu_quota_linux(int cpu_quota,
+                                  int& _processors,
+                                  int& _sockets,
+                                  int& _numa_nodes,
+                                  int& _cores,
+                                  std::map<int, int>& _numaid_mapping_table,
+                                  std::map<int, int>& _socketid_mapping_table,
+                                  std::vector<std::vector<int>>& _proc_type_table,
+                                  std::vector<std::vector<int>>& _cpu_mapping_table);
 
 #endif
 
