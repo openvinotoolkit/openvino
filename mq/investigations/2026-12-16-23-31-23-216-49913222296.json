@@ -1,0 +1,42 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-16-23-31-23-216-49913222296",
+  "timestamp": "2026-12-16T23:31:23Z",
+  "run_id": "49913222296",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49913222296",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "40816",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40816",
+  "author": "adriancoltan",
+  "category": "Flaky Test",
+  "title": "CachingTest LoadMultiWithConfig_race import_model call count mismatch on Windows",
+  "signature": "Actual function call count doesnt match EXPECT_CALL import_model Expected called times Actual called times unsatisfied and active|Flaky Test",
+  "signature_hash": "43e136cf67333978",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "C++ unit tests / C++ unit tests",
+      "conclusion": "failure",
+      "symptom": "OpenVINO Inference Functional Tests: CachingTest/CachingTest.LoadMultiWithConfig_race/ByModel_testCache gmock expected 7 import_model calls, got 6"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Check status of all jobs exited 1 because the C++ unit tests job failed"
+    }
+  ],
+  "key_errors": [
+    "caching_test.cpp(2673): error: Actual function call count doesn't match EXPECT_CALL(*mockPlugin, import_model(A<std::istream&>(), _))... Expected: to be called 7 times. Actual: called 6 times - unsatisfied and active",
+    "caching_test.cpp(318): error: Value of: Mock::VerifyAndClearExpectations(mockPlugin.get()) Actual: false Expected: true",
+    "[  FAILED  ] CachingTest/CachingTest.LoadMultiWithConfig_race/ByModel_testCache, where GetParam() = ((4-byte object <00-00 00-00>, \"ByModel\", false), \"testCache\") (2048 ms)"
+  ],
+  "root_cause": "Intermittent, timing-dependent failure in the 2-second loop of CachingTest.LoadMultiWithConfig_race (src/inference/tests/functional/caching_test.cpp:2644-2690). Each iteration loads a MULTI device with a varying number of mock devices and asserts the exact number of import_model calls. In this run one iteration recorded 6 import_model calls where 7 were expected. The test source is not changed by PR 40816, which only touches src/plugins/intel_npu tools and NPU unit tests (9 files). The same signature has been recorded 21 times since 2026-07-13 on unrelated PRs (pattern 43e136cf67333978), so this is the known flake and not a regression from the PR.",
+  "reproduction_steps": "N/A (timing-dependent; reproducible only under load). Locally: build the OpenVINO functional tests and run with --gtest_filter=*CachingTest.LoadMultiWithConfig_race* repeatedly, optionally raising TEST_DURATION_MS as the test comment suggests.",
+  "recommended_actions": [
+    "Rerun the failed merge-queue jobs; no change from PR 40816 is needed.",
+    "Open or update a tracking issue to make CachingTest.LoadMultiWithConfig_race deterministic (the count assertion races with the Multi-device load path).",
+    "Review open rerun-pattern proposal PR 40636 for this signature (the rerun string is not yet approved)."
+  ],
+  "prevention_strategies": "Make the Multi-device caching race test assert on final state instead of exact per-iteration import_model counts, or serialize the loop, so timing does not change the counts.",
+  "historical_context": "Pattern 43e136cf67333978 (CachingTest LoadMultiWithConfig_race import_model call count mismatch on Windows): 21 occurrences from 2026-07-13 to 2026-12-16 across unrelated PRs. Sibling patterns 5f5789b1a8659a47 and 0528d54ff68248cd cover the LoadMulti_race variant; 1bf590cbb88911b2 covers the teardown file-lock variant."
+}
