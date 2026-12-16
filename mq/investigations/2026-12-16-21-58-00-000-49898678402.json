@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-16-21-58-00-000-49898678402",
+  "timestamp": "2026-12-16T21:58:00Z",
+  "run_id": "49898678402",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49898678402",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "41000",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41000",
+  "author": "v-Golubev",
+  "category": "Code Issue",
+  "title": "SparsePA CPU InvalidInputs tests fail: invalid input accepted",
+  "signature": "the invalid input was accepted|Code Issue",
+  "signature_hash": "775671ee3ec5e7e4",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "CPU functional tests / CPU functional tests",
+      "conclusion": "failure",
+      "symptom": "3 of 180751 smoke tests fail: smoke_SparsePA_CPU_InvalidInputs (BlockIdOutOfRange, NegativeBlockId, SubsequenceBeginsShort) with 'the invalid input was accepted' (sparse_pa.cpp:785); run_parallel.py exits 255"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Aggregate gate step 'exit 1' because the CPU functional tests job failed"
+    }
+  ],
+  "key_errors": [
+    "src/plugins/intel_cpu/tests/functional/custom/single_layer_tests/classes/sparse_pa.cpp:785: Failure\nFailed\nthe invalid input was accepted",
+    "INFO:test_parallel_runner:passed test counter is: 164542 / skipped 16190 / failed test counter is: 3",
+    "ERROR:test_parallel_runner:Run is not successful\n##[error]Process completed with exit code 255."
+  ],
+  "root_cause": "The three smoke_SparsePA_CPU_InvalidInputs cases (Invalid=BlockIdOutOfRange, NegativeBlockId, SubsequenceBeginsShort) call infer() on a deliberately invalid page table / subsequence_begins input and expect an exception whose message contains 'block id' or 'must cover the tokens'. infer() returns normally, so ADD_FAILURE 'the invalid input was accepted' fires at sparse_pa.cpp:785. This is the pre-existing master-level signature 775671ee3ec5e7e4, first seen 2026-12-03 and recorded on 10 earlier runs across unrelated PRs (NPU-only, GPU-only, docs/CODEOWNERS-only). PR #41000 (Mark+Align before ConvertPrecision in src/common/transformations and the CPU f16 pipeline) does not touch SparsePA, and the failing cases run with Prc=f32. The two GGUFOps precision failures that earlier merge groups containing #41000 hit (signature 7cf4fe2abe6df4ea) are not present in this run: the PR now edits src/frontends/gguf/tests/test_ops.cpp and no GGUF failures remain. Why the exception does not reach infer() is still unverified; earlier investigations hypothesised that CPUStreamsExecutor::Defer() (src/inference/src/dev/threading/cpu_streams_executor.cpp) swallows exceptions via an empty catch (...), but this was never confirmed.",
+  "reproduction_steps": "Build ov_cpu_func_tests on current master and run: ov_cpu_func_tests --gtest_filter=smoke_SparsePA_CPU_InvalidInputs/*",
+  "recommended_actions": [
+    "Do not block or modify PR #41000 for this failure: it is unrelated to the PR changes and a plain re-run will not clear a deterministic failure.",
+    "intel_cpu SparsePA owners: confirm whether SparsePA::execute() (check_paged_page_table at src/plugins/intel_cpu/src/nodes/sparse_pa.cpp) throws on the CI runner and where the exception is lost before infer(); add a temporary log in the catch (...) of CPUStreamsExecutor::Defer and re-run the three cases.",
+    "Track signature 775671ee3ec5e7e4 as one open issue with an owner and quarantine the three InvalidInputs cases until fixed so unrelated merge-queue PRs stop being ejected.",
+    "Do not add a rerun pattern: the category is a deterministic Code Issue."
+  ],
+  "prevention_strategies": "Do not let a known-failing smoke suite stay un-triaged on master; quarantine it with a tracked ticket or fix it so merge-queue gating stays meaningful for unrelated PRs.",
+  "historical_context": "Signature 775671ee3ec5e7e4 now at 11 occurrences since 2026-12-03 (latest prior: run 49780785285 on 2026-12-16). Seen with PRs #38891, #40433, #37854, #40180, #40638, #40561, #38933, #39587, #38201, #40515 and now #41000. Earlier merge groups containing #41000 also failed on the separate GGUFOps signature 7cf4fe2abe6df4ea, which this run no longer shows."
+}
