@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -138,9 +139,43 @@ struct SlicedTensor {
 /// the device copies are not waited for on an in-order queue, where the kernels that read the slots are enqueued after them.
 void fill_weights_memory(cldnn::stream& exec_stream, ParallelWeightReader& weight_reader, const std::vector<SlicedTensor>& tensors, size_t index, size_t slot);
 
-/// Loads expert slices into slot buffers. File slices are read into reusable host staging chunks and uploaded from there.
-/// On an in-order stream uploads are not waited for, since the kernels enqueued later read the slots after them, and a
-/// chunk is reused only once its upload completed. On other streams every copy is waited for.
+/// Host staging chunks of one size, shared by the expert loaders of every layer on an engine.
+/// A free chunk is reused once its last upload completed; a new one is allocated only while all are reserved,
+/// so the pool stays as small as the reservations the loaders hold at once.
+class StagingPool {
+public:
+    static std::shared_ptr<StagingPool> shared(cldnn::engine& engine, size_t chunk_bytes);
+
+    StagingPool(cldnn::engine& engine, size_t chunk_bytes) : _engine(engine), _chunk_bytes(chunk_bytes) {}
+    ~StagingPool();
+
+    StagingPool(const StagingPool&) = delete;
+    StagingPool& operator=(const StagingPool&) = delete;
+
+    /// Reserves a chunk whose previous upload completed.
+    size_t reserve();
+    /// Releases a reserved chunk; `upload`, when set, must complete before the chunk is reused.
+    void release(size_t chunk, cldnn::event::ptr upload);
+    uint8_t* data(size_t chunk);
+
+private:
+    struct Chunk {
+        cldnn::memory::ptr memory;  // USM host, when the engine supports it
+        std::vector<uint8_t> host;
+        cldnn::event::ptr upload;
+        bool reserved = false;
+    };
+
+    cldnn::engine& _engine;
+    size_t _chunk_bytes;
+    std::mutex _mutex;
+    std::vector<std::unique_ptr<Chunk>> _chunks;
+    size_t _cursor = 0;
+};
+
+/// Loads expert slices into slot buffers. File slices are read into StagingPool chunks and uploaded from there.
+/// On an in-order stream uploads are not waited for, since the kernels enqueued later read the slots after them.
+/// On other streams every copy is waited for.
 class ExpertLoader {
 public:
     explicit ExpertLoader(ParallelWeightReader& reader) : _reader(reader) {}
@@ -153,19 +188,13 @@ public:
     void prefetch(const std::vector<SlicedTensor>& tensors, size_t index);
 
     /// Loads slice `index` of each tensor into slot `slot` of its slot buffer for every {index, slot} pair.
-    /// The file reads of every pair are submitted before the first upload.
+    /// The reads of up to max_inflight pairs overlap; the uploads follow in order.
     void load(cldnn::stream& stream, const std::vector<SlicedTensor>& tensors, const std::vector<std::pair<size_t, size_t>>& loads);
 
+    /// Finishes and drops the read-aheads no load() consumed, releasing their staging chunks.
+    void drop_prefetched() noexcept;
+
 private:
-    struct Chunk {
-        cldnn::memory::ptr memory;  // USM host, when the engine supports it
-        std::vector<uint8_t> host;
-        cldnn::event::ptr upload;  // last upload from the chunk
-        bool reserved = false;
-        uint8_t* data() {
-            return memory ? static_cast<uint8_t*>(memory->buffer_ptr()) : host.data();
-        }
-    };
     struct Pending {
         size_t index;
         size_t chunk;
@@ -173,15 +202,14 @@ private:
     };
 
     Pending start(const std::vector<SlicedTensor>& tensors, size_t index, bool urgent);
-    size_t take_chunk(const std::vector<SlicedTensor>& tensors);
-    void finish_reads(std::vector<Pending>& pending) noexcept;
+    void finish_reads(std::deque<Pending>& pending) noexcept;
 
-    static constexpr size_t max_prefetched = 16;
+    static constexpr size_t max_prefetched = 4;
+    static constexpr size_t max_inflight = 8;
 
     ParallelWeightReader& _reader;
-    std::vector<Chunk> _chunks;
-    size_t _cursor = 0;
-    std::vector<Pending> _prefetched;
+    std::shared_ptr<StagingPool> _pool;
+    std::deque<Pending> _prefetched;
 };
 
 }  // namespace ov::intel_gpu::ocl::moe_otd

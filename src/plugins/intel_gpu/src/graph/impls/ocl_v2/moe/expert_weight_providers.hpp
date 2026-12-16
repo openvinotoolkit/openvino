@@ -77,6 +77,9 @@ public:
                                                             cldnn::stream& stream) override;
     size_t acquire_one(uint32_t expert, const RoutedWeightViews& inputs, const RoutedWeightViews& slots, cldnn::stream& stream) override;
     void prefetch(uint32_t expert, const RoutedWeightViews& inputs, const RoutedWeightViews& slots) override;
+    void drop_prefetched() override {
+        _loader.drop_prefetched();
+    }
 
     LRUCache& cache() {
         return *_cache;

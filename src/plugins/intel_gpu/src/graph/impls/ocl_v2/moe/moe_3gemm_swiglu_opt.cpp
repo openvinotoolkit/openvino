@@ -2649,6 +2649,9 @@ public:
                 }
             }
         }
+        if (read_ahead > 0) {
+            _weight_provider->drop_prefetched();
+        }
 
         return result_event;
     }

@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 
 #include "intel_gpu/runtime/debug_configuration.hpp"
 
@@ -141,18 +142,9 @@ size_t staging_bytes(const std::vector<SlicedTensor>& tensors) {
 
 ExpertLoader::~ExpertLoader() {
     finish_reads(_prefetched);
-    // Uploads still read the staging chunks
-    for (auto& chunk : _chunks) {
-        if (chunk.upload) {
-            try {
-                chunk.upload->wait();
-            } catch (...) {
-            }
-        }
-    }
 }
 
-void ExpertLoader::finish_reads(std::vector<Pending>& pending) noexcept {
+void ExpertLoader::finish_reads(std::deque<Pending>& pending) noexcept {
     for (auto& item : pending) {
         for (auto& read : item.reads) {
             try {
@@ -160,47 +152,22 @@ void ExpertLoader::finish_reads(std::vector<Pending>& pending) noexcept {
             } catch (...) {
             }
         }
-        _chunks[item.chunk].reserved = false;
+        _pool->release(item.chunk, nullptr);
     }
     pending.clear();
 }
 
-size_t ExpertLoader::take_chunk(const std::vector<SlicedTensor>& tensors) {
-    const size_t bytes = staging_bytes(tensors);
-    size_t index = _chunks.size();
-    for (size_t i = 0; i < _chunks.size(); ++i) {
-        const size_t candidate = (_cursor + i) % _chunks.size();
-        if (!_chunks[candidate].reserved) {
-            index = candidate;
-            break;
-        }
-    }
-    if (index == _chunks.size()) {
-        Chunk chunk;
-        auto& engine = *tensors.front().slots->get_engine();
-        if (engine.supports_allocation(cldnn::allocation_type::usm_host)) {
-            const cldnn::layout layout({1, 1, 1, static_cast<ov::Dimension::value_type>(bytes)}, ov::element::u8, cldnn::format::bfyx);
-            chunk.memory = engine.allocate_memory(layout, cldnn::allocation_type::usm_host, false);
-        } else {
-            chunk.host.resize(bytes);
-        }
-        _chunks.push_back(std::move(chunk));
-    }
-    auto& chunk = _chunks[index];
-    OPENVINO_ASSERT((chunk.memory ? chunk.memory->size() : chunk.host.size()) >= bytes, "OTD staging chunk is too small");
-    if (chunk.upload) {
-        chunk.upload->wait();
-        chunk.upload.reset();
-    }
-    chunk.reserved = true;
-    _cursor = index + 1;
-    return index;
+void ExpertLoader::drop_prefetched() noexcept {
+    finish_reads(_prefetched);
 }
 
 ExpertLoader::Pending ExpertLoader::start(const std::vector<SlicedTensor>& tensors, size_t index, bool urgent) {
-    Pending pending{index, take_chunk(tensors), {}};
+    if (!_pool) {
+        _pool = StagingPool::shared(*tensors.front().slots->get_engine(), staging_bytes(tensors));
+    }
+    Pending pending{index, _pool->reserve(), {}};
     try {
-        auto* dst = _chunks[pending.chunk].data();
+        auto* dst = _pool->data(pending.chunk);
         for (const auto& tensor : tensors) {
             if (tensor.source) {
                 continue;
@@ -220,7 +187,8 @@ ExpertLoader::Pending ExpertLoader::start(const std::vector<SlicedTensor>& tenso
             dst += tensor.slice_size;
         }
     } catch (...) {
-        std::vector<Pending> failed{std::move(pending)};
+        std::deque<Pending> failed;
+        failed.push_back(std::move(pending));
         finish_reads(failed);
         throw;
     }
@@ -232,12 +200,11 @@ void ExpertLoader::prefetch(const std::vector<SlicedTensor>& tensors, size_t ind
         return p.index == index;
     });
     if (!known && staging_bytes(tensors) > 0) {
-        // Drops the oldest read-ahead, which an acquisition that hit the cache never consumed
         if (_prefetched.size() >= max_prefetched) {
-            std::vector<Pending> stale;
-            stale.push_back(std::move(_prefetched.front()));
-            _prefetched.erase(_prefetched.begin());
-            finish_reads(stale);
+            std::deque<Pending> oldest;
+            oldest.push_back(std::move(_prefetched.front()));
+            _prefetched.pop_front();
+            finish_reads(oldest);
         }
         _prefetched.push_back(start(tensors, index, false));
     }
@@ -247,65 +214,139 @@ void ExpertLoader::load(cldnn::stream& stream, const std::vector<SlicedTensor>& 
     auto* perf = get_perf_counters();
     const bool blocking = stream.get_queue_type() != cldnn::QueueTypes::in_order;
     const bool staged = staging_bytes(tensors) > 0;
-    std::vector<Pending> work;
-    work.reserve(loads.size());
+    std::deque<Pending> inflight;
+    size_t uploaded = 0;
+    // Uploads the oldest load in flight once its reads completed
+    const auto upload_next = [&] {
+        const auto [index, slot] = loads[uploaded];
+        const auto t0 = std::chrono::steady_clock::now();
+        if (staged) {
+            for (auto& read : inflight.front().reads) {
+                read.wait();
+            }
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        size_t chunk_offset = 0;
+        cldnn::event::ptr upload;
+        for (const auto& tensor : tensors) {
+            const size_t dst_offset = slot * tensor.slice_size;
+            if (tensor.source) {
+                tensor.slots->copy_from(stream, *tensor.source, index * tensor.slice_size, dst_offset, tensor.slice_size, blocking);
+                continue;
+            }
+            upload = tensor.slots->copy_from(stream, _pool->data(inflight.front().chunk) + chunk_offset, 0, dst_offset, tensor.slice_size, blocking);
+            chunk_offset += tensor.slice_size;
+        }
+        if (staged) {
+            _pool->release(inflight.front().chunk, blocking ? nullptr : upload);
+            inflight.pop_front();
+        }
+        ++uploaded;
+        if (perf) {
+            const auto t2 = std::chrono::steady_clock::now();
+            perf->disk_io_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count()), std::memory_order_relaxed);
+            perf->gpu_copy_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(t2 - t1).count()),
+                                        std::memory_order_relaxed);
+            perf->tensor_load_count.fetch_add(1, std::memory_order_relaxed);
+        }
+    };
     try {
         for (const auto& [index, slot] : loads) {
             if (!staged) {
                 continue;
             }
+            if (inflight.size() >= max_inflight) {
+                upload_next();
+            }
             const auto it = std::find_if(_prefetched.begin(), _prefetched.end(), [&](const Pending& p) {
                 return p.index == index;
             });
             if (it != _prefetched.end()) {
-                work.push_back(std::move(*it));
+                inflight.push_back(std::move(*it));
                 _prefetched.erase(it);
             } else {
-                work.push_back(start(tensors, index, true));
+                inflight.push_back(start(tensors, index, true));
             }
         }
-        for (size_t i = 0; i < loads.size(); ++i) {
-            const auto [index, slot] = loads[i];
-            const auto t0 = std::chrono::steady_clock::now();
-            if (staged) {
-                for (auto& read : work[i].reads) {
-                    read.wait();
-                }
-            }
-            const auto t1 = std::chrono::steady_clock::now();
-            size_t chunk_offset = 0;
-            for (const auto& tensor : tensors) {
-                const size_t dst_offset = slot * tensor.slice_size;
-                if (tensor.source) {
-                    tensor.slots->copy_from(stream, *tensor.source, index * tensor.slice_size, dst_offset, tensor.slice_size, blocking);
-                    continue;
-                }
-                auto& chunk = _chunks[work[i].chunk];
-                chunk.upload = tensor.slots->copy_from(stream, chunk.data() + chunk_offset, 0, dst_offset, tensor.slice_size, blocking);
-                chunk_offset += tensor.slice_size;
-            }
-            if (staged) {
-                auto& chunk = _chunks[work[i].chunk];
-                if (blocking) {
-                    chunk.upload.reset();
-                }
-                chunk.reserved = false;
-                work[i].reads.clear();
-            }
-            if (perf) {
-                const auto t2 = std::chrono::steady_clock::now();
-                perf->disk_io_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count()),
-                                           std::memory_order_relaxed);
-                perf->gpu_copy_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(t2 - t1).count()),
-                                            std::memory_order_relaxed);
-                perf->tensor_load_count.fetch_add(1, std::memory_order_relaxed);
-            }
+        while (uploaded < loads.size()) {
+            upload_next();
         }
     } catch (...) {
         // Reads still write into the staging chunks
-        finish_reads(work);
+        finish_reads(inflight);
         throw;
     }
+}
+
+std::shared_ptr<StagingPool> StagingPool::shared(cldnn::engine& engine, size_t chunk_bytes) {
+    static std::mutex registry_mutex;
+    static std::map<std::pair<const cldnn::engine*, size_t>, std::weak_ptr<StagingPool>> registry;
+    std::lock_guard<std::mutex> lock(registry_mutex);
+    auto& entry = registry[{&engine, chunk_bytes}];
+    auto pool = entry.lock();
+    if (!pool) {
+        pool = std::make_shared<StagingPool>(engine, chunk_bytes);
+        entry = pool;
+    }
+    return pool;
+}
+
+StagingPool::~StagingPool() {
+    // Uploads still read the chunks
+    for (auto& chunk : _chunks) {
+        if (chunk->upload) {
+            try {
+                chunk->upload->wait();
+            } catch (...) {
+            }
+        }
+    }
+}
+
+size_t StagingPool::reserve() {
+    size_t index = 0;
+    cldnn::event::ptr upload;
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        index = _chunks.size();
+        for (size_t i = 0; i < _chunks.size(); ++i) {
+            const size_t candidate = (_cursor + i) % _chunks.size();
+            if (!_chunks[candidate]->reserved) {
+                index = candidate;
+                break;
+            }
+        }
+        // Waiting for a reserved chunk could block on a reservation of a layer this thread runs later
+        if (index == _chunks.size()) {
+            auto chunk = std::make_unique<Chunk>();
+            if (_engine.supports_allocation(cldnn::allocation_type::usm_host)) {
+                const cldnn::layout layout({1, 1, 1, static_cast<ov::Dimension::value_type>(_chunk_bytes)}, ov::element::u8, cldnn::format::bfyx);
+                chunk->memory = _engine.allocate_memory(layout, cldnn::allocation_type::usm_host, false);
+            } else {
+                chunk->host.resize(_chunk_bytes);
+            }
+            _chunks.push_back(std::move(chunk));
+        }
+        _chunks[index]->reserved = true;
+        upload = std::move(_chunks[index]->upload);
+        _cursor = index + 1;
+    }
+    if (upload) {
+        upload->wait();
+    }
+    return index;
+}
+
+void StagingPool::release(size_t chunk, cldnn::event::ptr upload) {
+    std::lock_guard<std::mutex> lock(_mutex);
+    _chunks[chunk]->upload = std::move(upload);
+    _chunks[chunk]->reserved = false;
+}
+
+uint8_t* StagingPool::data(size_t chunk) {
+    std::lock_guard<std::mutex> lock(_mutex);
+    auto& entry = *_chunks[chunk];
+    return entry.memory ? static_cast<uint8_t*>(entry.memory->buffer_ptr()) : entry.host.data();
 }
 
 }  // namespace ov::intel_gpu::ocl::moe_otd

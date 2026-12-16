@@ -79,6 +79,9 @@ public:
     // Hint that `expert` is acquired soon, letting an offloaded provider start reading it.
     virtual void prefetch(uint32_t /*expert*/, const RoutedWeightViews& /*inputs*/, const RoutedWeightViews& /*slots*/) {}
 
+    // Drops prefetches that were not acquired.
+    virtual void drop_prefetched() {}
+
     // Binds device-resident weight buffers. Called once on first execution.
     virtual void bind(cldnn::moe_weights& resident) = 0;
 
