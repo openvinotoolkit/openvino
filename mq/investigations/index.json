@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 673,
+  "total": 674,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -7282,6 +7282,17 @@
       "category": "Dependencies",
       "signature_hash": "6832b11d6729e982",
       "pr_number": "41157"
+    },
+    {
+      "investigation_id": "2026-12-16-15-10-44-287-49808115841",
+      "run_id": "49808115841",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49808115841",
+      "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+      "timestamp": "2026-12-16T15:10:44Z",
+      "title": "ONNX backend tests fail with strict XPASS on bfloat16/float16",
+      "category": "Dependencies",
+      "signature_hash": "6832b11d6729e982",
+      "pr_number": "41058"
     }
   ]
 }

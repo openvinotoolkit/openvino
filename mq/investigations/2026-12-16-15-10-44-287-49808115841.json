@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-16-15-10-44-287-49808115841",
+  "timestamp": "2026-12-16T15:10:44Z",
+  "run_id": "49808115841",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49808115841",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "41058",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41058",
+  "author": "goyaladitya05",
+  "category": "Dependencies",
+  "title": "ONNX backend tests fail with strict XPASS on bfloat16/float16",
+  "signature": "xpass strict onnx backend bfloat16 float16 attention celu compress einsum onehot reversesequence unique|Dependencies",
+  "signature_hash": "6832b11d6729e982",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Python unit tests",
+      "conclusion": "failure",
+      "symptom": "Step 'Python ONNX operators tests' fails: 19 strict XPASS failures (9 Attention bf16, 3 Celu bf16/fp16, 7 Compress/Einsum/OneHot/ReverseSequence/Unique bf16); pytest exits 1."
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Aggregate status job exits 1 because 'Python unit tests' failed; no independent error."
+    }
+  ],
+  "key_errors": [
+    "FAILED install/tests/onnx/tests/tests_python/test_backend.py::OnnxBackendNodeModelTest::test_attention_3d_causal_bf16_cpu - [XPASS(strict)] OV ONNX FE Attention accuracy mismatch for bfloat16 and local/sliding-window variants exposed by ONNX 1.23",
+    "FAILED install/tests/onnx/tests/tests_python/test_backend.py::OnnxBackendNodeModelTest::test_celu_bfloat16_cpu - [XPASS(strict)] OV ONNX FE Celu-28 conversion fails for bfloat16/float16 inputs (ONNX opset 28)",
+    "FAILED install/tests/onnx/tests/tests_python/test_backend.py::OnnxBackendNodeModelTest::test_einsum_transpose_bfloat16_cpu - [XPASS(strict)] bfloat16 data-type handling / accuracy mismatch exposed by ONNX 1.23 (Compress, Einsum, OneHot, ReverseSequence, Unique)",
+    "Requirement already satisfied: onnx==1.23.2 in C:\\HostedTools\\Python\\3.11.9\\x64\\Lib\\site-packages (from -r C:\\actions-runner\\_work\\openvino\\openvino\\install\\tests/requirements_onnx (line 2)) (1.23.2)",
+    "= 19 failed, 1861 passed, 173 skipped, 2033 deselected, 465 xfailed, 3 xpassed, 11 warnings in 131.88s (0:02:11) ="
+  ],
+  "root_cause": "The Python ONNX backend suite runs with onnx==1.23.2 (installed first as an onnxscript dependency, then confirmed by install/tests/requirements_onnx line 2). Nineteen bfloat16/float16 node tests in test_backend.py are declared as strict xfail with reasons that cite ONNX 1.23 bugs (Attention bf16, Celu-28 opset, Compress/Einsum/OneHot/ReverseSequence/Unique bf16). With onnx 1.23.2 these cases now pass, so pytest reports XPASS(strict) and fails the step. The xfail expectations on the merge-queue base are stale relative to the installed ONNX version; this is test-expectation/dependency drift on master, not a regression from PR 41058, which only touches activations-scaling transformation/CPU/GPU functional tests. The identical 19-case set has failed on every merge-queue run since 2026-12-16T00:40Z across Linux and Windows (PRs 39987, 38891, 41058, 41101, 41157). The 'Windows fatal exception: code 0xc0000139' faulthandler dumps seen in the earlier layer-tests step are unrelated noise: that step did not fail.",
+  "reproduction_steps": "Create a Python 3.11 venv, install the OpenVINO wheels and install/tests/requirements_onnx at the merge-group commit (onnx==1.23.2), then run: python3 -m pytest install/tests/onnx -v -k \"not cuda\" --ignore=install/tests/onnx/test_python/test_zoo_models.py. Expect XPASS(strict) on the 19 listed bfloat16/float16 cases. Not run during this investigation.",
+  "recommended_actions": [
+    "Fix on master (not in PR 41058): for each of the 19 XPASS(strict) cases in src/frontends/onnx/tests/tests_python/test_backend.py, remove the stale xfail mark if the pass is correct under onnx==1.23.2, or make the mark version/dtype-conditional.",
+    "Align the ONNX pin in tests/requirements_onnx with the xfail expectations in the same change, and re-run the Python ONNX operators tests on Linux and Windows.",
+    "PR 41058 needs no change for this failure; its merge-queue entry can be retried only after the master-level ONNX test fix lands (a plain restart will fail identically)."
+  ],
+  "prevention_strategies": "Bump the ONNX pin and its xfail expectations in the same PR so they cannot drift apart; prefer non-strict or version-gated xfail for bfloat16/float16 backend cases that depend on the ONNX release. Run the Python ONNX tests in PR CI against the same ONNX version resolved in the merge queue (also account for onnx pulled transitively by onnxscript) so master breakage is caught before the queue.",
+  "historical_context": "Pattern 6832b11d6729e982 now has 8 occurrences, all on 2026-12-16 (runs 49671064848, 49780785285, 49786087358, 49788679424, 49793153795, 49802178261, 49804078899 and this one, 49808115841), on both Linux and Windows. A related earlier XPASS(strict) family after an onnx 1.22 bump is dfef425ba2a21c05 (run 29499356725, PR 36919, 2026-07-16). No fix PR was found in a PR search."
+}
