@@ -29,6 +29,7 @@
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/divide.hpp"
+#include "openvino/op/dsa_prepare.hpp"
 #include "openvino/op/equal.hpp"
 #include "openvino/op/gated_residual.hpp"
 #include "openvino/op/gather.hpp"
@@ -44,7 +45,6 @@
 #include "openvino/op/one_hot.hpp"
 #include "openvino/op/pad.hpp"
 #include "openvino/op/parameter.hpp"
-#include "openvino/op/qsa_prepare.hpp"
 #include "openvino/op/range.hpp"
 #include "openvino/op/reduce_max.hpp"
 #include "openvino/op/reduce_mean.hpp"
@@ -375,11 +375,11 @@ private:
         return val(written);
     }
 
-    // MLA + k-pool DSA through the public sparse-attention ops: QSAPrepare(softmax_gate) builds the pooled block
-    // keys and carries them (and the incomplete block's rows) as recurrent state, SparseAttentionIndexer picks the
-    // top blocks, SparseAttention attends to them plus the incomplete tail over the latent cache (k = v = latent).
-    // CB conversion turns these into PagedQSAIndexer + PagedSparseAttention (FuseQSAIndexer,
-    // PagedSparseAttentionFusion).
+    // MLA + k-pool DSA: the internal DSAPrepare builds the gated pooled block keys and carries them (and the
+    // incomplete block's rows) as recurrent state, SparseAttentionIndexer picks the top blocks, SparseAttention
+    // attends to them plus the incomplete tail over the latent cache (k = v = latent). FuseDSAIndexer fuses the first
+    // two into QSAIndexer, and CB conversion turns that into PagedQSAIndexer + PagedSparseAttention
+    // (PagedDSAIndexerFusion, PagedSparseAttentionFusion).
     // (B, T) of this call, from the positions: [1, 1, 1, T] as built, [B, 1, 1, T] after adapt_to_genai, and
     // [tokens, 1, 1, 1] after SDPAToPagedAttention. The builder's activations fold B * T into one row axis; the
     // attention ops need B and T apart so that the paged fusions see tokens on the batch axis.
@@ -445,16 +445,11 @@ private:
         const std::string sb = "idx_blocks_l" + std::to_string(il), si = "idx_incomplete_l" + std::to_string(il);
         m_emit.add_input(sb, f32, ps({1, D, Di}));
         m_emit.add_input(si, f32, ps({1, R - 1, 2 * Di}));
-        auto empty3 = ov::op::v0::Constant::create(f32, {1, 0, 0}, std::vector<float>{});
-        auto empty1 = ov::op::v0::Constant::create(f32, {0}, std::vector<float>{});
-        auto empty_rope = ov::op::v0::Constant::create(f32, {1, 0}, std::vector<float>{});
-        // GGUF ape is ne [Di, R], i.e. an OV [R, Di] tensor; QSAPrepare takes pool_bias [Di, R]
+        // GGUF ape is ne [Di, R], i.e. an OV [R, Di] tensor; DSAPrepare takes pool_bias [Di, R]
         auto bias = transpose(reshape(weight(p + "indexer_compressor_ape.weight"), {R, Di}), {1, 0});
-        auto prep = std::make_shared<ov::op::v17::QSAPrepare>(
-            ov::OutputVector{raw, val(sb), key_length, empty3, empty3, empty1, val(si), empty_rope, bias},
-            R,
-            1e-6f,
-            "softmax_gate");
+        auto prep = std::make_shared<ov::op::internal::DSAPrepare>(
+            ov::OutputVector{raw, val(sb), key_length, val(si), bias},
+            R);
         reg(sb + "_out", prep->output(0));
         reg(si + "_out", prep->output(1));
         for (const auto& st : {sb, si}) {
