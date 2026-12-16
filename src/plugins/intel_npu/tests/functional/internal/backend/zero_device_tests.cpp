@@ -14,6 +14,7 @@
 #include "common_test_utils/test_assertions.hpp"
 #include "functional_test_utils/skip_tests_config.hpp"
 #include "intel_npu/utils/zero/icontext.hpp"
+#include "intel_npu/utils/zero/iddi_tables.hpp"
 #include "intel_npu/utils/zero/idevice.hpp"
 #include "intel_npu/utils/zero/idriver.hpp"
 #include "intel_npu/utils/zero/zero_init.hpp"
@@ -98,6 +99,33 @@ TEST_P(ZeroDeviceTest, InterfaceHandlesMatchTheNativeHandles) {
 TEST_P(ZeroDeviceTest, DriverApiVersionIsTheSameThroughBothAccessors) {
     EXPECT_EQ(static_cast<uint32_t>(zeroInitStruct->getZeDrvApiVersion()),
               zeroInitStruct->getZeroDriver()->getApiVersion());
+}
+
+TEST_P(ZeroDeviceTest, DeviceAndContextReportTheDriverTheyBelongTo) {
+    const auto driverHandle = zeroInitStruct->getZeroDriver()->getHandle();
+
+    ASSERT_NE(zeroInitStruct->getZeroDevice()->getDriver(), nullptr);
+    ASSERT_NE(zeroInitStruct->getZeroContext()->getDriver(), nullptr);
+    EXPECT_EQ(zeroInitStruct->getZeroDevice()->getDriver()->getHandle(), driverHandle);
+    EXPECT_EQ(zeroInitStruct->getZeroContext()->getDriver()->getHandle(), driverHandle);
+    EXPECT_EQ(device->getDriver()->getHandle(), driverHandle);
+}
+
+TEST_P(ZeroDeviceTest, DeviceAndContextUseTheTablesOfTheDriver) {
+    const auto tables = zeroInitStruct->getDdiTables();
+    ASSERT_NE(tables, nullptr);
+
+    // one set of tables per driver, every component reaches it through the driver it belongs to
+    EXPECT_EQ(zeroInitStruct->getZeroDriver()->getDdiTables().get(), tables.get());
+    EXPECT_EQ(zeroInitStruct->getZeroDevice()->getDriver()->getDdiTables().get(), tables.get());
+    EXPECT_EQ(zeroInitStruct->getZeroContext()->getDriver()->getDdiTables().get(), tables.get());
+    EXPECT_EQ(device->getDriver()->getDdiTables().get(), tables.get());
+
+    // the tables agree with what the driver reports as negotiated
+    const auto driver = zeroInitStruct->getZeroDriver();
+    EXPECT_NE(tables->getGraph()->version(), 0u);
+    EXPECT_EQ(tables->getCommandQueue()->version() != 0, driver->isCommandQueueExtSupported());
+    EXPECT_EQ(tables->getContext()->version() != 0, driver->isContextExtSupported());
 }
 
 }  // namespace ov::test::behavior

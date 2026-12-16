@@ -6,11 +6,12 @@
 
 #include <ze_context_npu_ext.h>
 
+#include "intel_npu/utils/zero/iddi_tables.hpp"
 #include "intel_npu/utils/zero/zero_utils.hpp"
 
 namespace intel_npu {
 
-ZeroContext::ZeroContext(const std::shared_ptr<ZeroDriver>& driver)
+ZeroContext::ZeroContext(const std::shared_ptr<IDriver>& driver)
     : _driver(driver),
       _log("NPUZeroContext", Logger::global().level()) {
     _log.debug("Initialize");
@@ -26,10 +27,10 @@ ZeroContext::ZeroContext(const std::shared_ptr<ZeroDriver>& driver)
 }
 
 uint64_t ZeroContext::getAllocMemSize() const {
+    const auto graph_table = _driver->getDdiTables()->getGraph();
     ze_graph_memory_query_t query{};
-    ze_result_t result =
-        _driver->getGraphDdiTable().pfnQueryContextMemory(_context.load(), ZE_GRAPH_QUERY_MEMORY_DDR, &query);
-    THROW_ON_FAIL_FOR_LEVELZERO_EXT("pfnQueryContextMemory", result, _driver->getGraphDdiTable());
+    ze_result_t result = graph_table->pfnQueryContextMemory(_context.load(), ZE_GRAPH_QUERY_MEMORY_DDR, &query);
+    THROW_ON_FAIL_FOR_LEVELZERO_EXT("pfnQueryContextMemory", result, *graph_table);
 
     return query.allocated;
 }
@@ -37,14 +38,14 @@ uint64_t ZeroContext::getAllocMemSize() const {
 uint64_t ZeroContext::getTotalMemSize() const {
 #define LEGACY_MAX_MEM_ALLOC_SIZE_BYTES (2147483648)  // 2GB in base-2
 
+    const auto graph_table = _driver->getDdiTables()->getGraph();
     ze_graph_memory_query_t query{};
-    ze_result_t result =
-        _driver->getGraphDdiTable().pfnQueryContextMemory(_context.load(), ZE_GRAPH_QUERY_MEMORY_DDR, &query);
-    THROW_ON_FAIL_FOR_LEVELZERO_EXT("pfnQueryContextMemory", result, _driver->getGraphDdiTable());
+    ze_result_t result = graph_table->pfnQueryContextMemory(_context.load(), ZE_GRAPH_QUERY_MEMORY_DDR, &query);
+    THROW_ON_FAIL_FOR_LEVELZERO_EXT("pfnQueryContextMemory", result, *graph_table);
 
     // For drivers with graph_extension < 1.9 we report fixed 2GB max allocation size (old drivers don't support more)
     // For drivers with graph_extension > 1.9 we report the value they return
-    const uint32_t graph_ext_version = _driver->getExtensionVersion(ZE_GRAPH_EXT_NAME);
+    const uint32_t graph_ext_version = graph_table->version();
     if (graph_ext_version >= ZE_MAKE_VERSION(1, 9)) {
         // we are safe here, can return the value directly from driver
         return query.total;
@@ -68,7 +69,7 @@ void ZeroContext::setProperties() {
                                                                   _context_options};
     THROW_ON_FAIL_FOR_LEVELZERO(
         "pfnSetProperties",
-        _driver->getContextDdiTable().pfnSetProperties(_context.load(), &context_properties_npu_ext));
+        _driver->getDdiTables()->getContext()->pfnSetProperties(_context.load(), &context_properties_npu_ext));
 }
 
 void ZeroContext::clearOptions(const uint32_t options) {

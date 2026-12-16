@@ -5,13 +5,16 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 
 namespace intel_npu {
 
+class IDdiTables;
+
 /**
- * @brief What the plugin asks from the NPU driver, without any level zero type.
+ * @brief The NPU driver, described without any level zero type.
  * @details The handle is the native level zero handle behind a plain pointer. The versions are the ones negotiated
- * between the plugin and the driver, an extension that is not supported has the version 0.
+ * with the driver, an extension that is not supported has the version 0.
  */
 class IDriver {
 public:
@@ -27,6 +30,12 @@ public:
     virtual bool isCommandQueueSetPrioritySupported() const = 0;
     virtual bool isCommandQueueQosSupported() const = 0;
     virtual bool isExternalMemoryMappingSupported() const = 0;
+
+    /**
+     * @brief The extension tables of the driver. They are described by their own interface, which is the only place
+     * where the level zero types are needed, so this header stays free of them.
+     */
+    virtual std::shared_ptr<IDdiTables> getDdiTables() const = 0;
 
 protected:
     virtual ~IDriver() = default;

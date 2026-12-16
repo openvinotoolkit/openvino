@@ -10,7 +10,7 @@
 
 #include "intel_npu/utils/logger/logger.hpp"
 #include "intel_npu/utils/zero/icontext.hpp"
-#include "intel_npu/utils/zero/zero_driver.hpp"
+#include "intel_npu/utils/zero/idriver.hpp"
 #include "intel_npu/utils/zero/zero_mem_pool.hpp"
 #include "intel_npu/utils/zero/zero_types.hpp"
 
@@ -23,7 +23,7 @@ namespace intel_npu {
  */
 class ZeroContext final : public IContext {
 public:
-    explicit ZeroContext(const std::shared_ptr<ZeroDriver>& driver);
+    explicit ZeroContext(const std::shared_ptr<IDriver>& driver);
 
     ZeroContext(const ZeroContext&) = delete;
     ZeroContext& operator=(const ZeroContext&) = delete;
@@ -32,6 +32,9 @@ public:
 
     void* getHandle() const override {
         return _context.load();
+    }
+    std::shared_ptr<IDriver> getDriver() const override {
+        return _driver;
     }
 
     /**
@@ -64,7 +67,7 @@ private:
     void setProperties();
     void destroyLocked();
 
-    std::shared_ptr<ZeroDriver> _driver;
+    std::shared_ptr<IDriver> _driver;
 
     std::atomic<ze_context_handle_t> _context{nullptr};
     uint32_t _context_options = 0;

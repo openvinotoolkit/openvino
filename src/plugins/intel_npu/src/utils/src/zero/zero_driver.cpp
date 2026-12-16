@@ -145,6 +145,7 @@ void ZeroDriver::initNpuDriver(const ze_api_version_t zeApiVersion) {
 
 ZeroDriver::ZeroDriver(const ZeroTargetVersions& targets)
     : _zero_api(ZeroApi::get_instance()),
+      _ddi_tables(std::make_shared<ZeroDdiTables>(_zero_api)),
       _log("NPUZeroDriver", Logger::global().level()) {
     _log.debug("Initialize");
     initNpuDriver(targets.zeApiVersion);
@@ -199,8 +200,8 @@ ZeroDriver::ZeroDriver(const ZeroTargetVersions& targets)
                                                 reinterpret_cast<void**>(&driver_npu_dditable_ext)));
     }
 
-    _driver_npu_dditable_ext_decorator =
-        std::make_unique<ze_driver_npu_dditable_ext_decorator>(driver_npu_dditable_ext, driver_ext_version);
+    _ddi_tables->driver =
+        _ddi_tables->makeTable<ze_driver_npu_dditable_ext_decorator>(driver_npu_dditable_ext, driver_ext_version);
 
     // Query npu graph extension version
     std::string graph_ext_name;
@@ -257,8 +258,8 @@ ZeroDriver::ZeroDriver(const ZeroTargetVersions& targets)
     // Load npu graph extension
     ze_graph_dditable_ext_t* graph_ddi_table_ext = nullptr;
     getExtensionFunctionAddress(graph_ext_name, graph_ext_version, reinterpret_cast<void**>(&graph_ddi_table_ext));
-    _graph_dditable_ext_decorator =
-        std::make_unique<ze_graph_dditable_ext_decorator>(graph_ddi_table_ext, graph_ext_version);
+    _ddi_tables->graph =
+        _ddi_tables->makeTable<ze_graph_dditable_ext_decorator>(graph_ddi_table_ext, graph_ext_version);
 
     // Query npu command queue extension version
     std::string command_queue_ext_name;
@@ -282,9 +283,9 @@ ZeroDriver::ZeroDriver(const ZeroTargetVersions& targets)
                                     reinterpret_cast<void**>(&command_queue_npu_dditable_ext));
     }
 
-    _command_queue_npu_dditable_ext_decorator =
-        std::make_unique<ze_command_queue_npu_dditable_ext_decorator>(command_queue_npu_dditable_ext,
-                                                                      command_queue_ext_version);
+    _ddi_tables->commandQueue =
+        _ddi_tables->makeTable<ze_command_queue_npu_dditable_ext_decorator>(command_queue_npu_dditable_ext,
+                                                                            command_queue_ext_version);
 
     // Query the mutable command list version
     uint32_t mutable_command_list_ext_version = 0;
@@ -321,12 +322,15 @@ ZeroDriver::ZeroDriver(const ZeroTargetVersions& targets)
 
     // Load npu profiling extension
     ze_graph_profiling_dditable_ext_t* graph_profiling_ddi_table_ext = nullptr;
-    getExtensionFunctionAddress(profiling_ext_name,
-                                profiling_ext_version,
-                                reinterpret_cast<void**>(&graph_profiling_ddi_table_ext));
+    if (profiling_ext_version) {
+        getExtensionFunctionAddress(profiling_ext_name,
+                                    profiling_ext_version,
+                                    reinterpret_cast<void**>(&graph_profiling_ddi_table_ext));
+    }
 
-    _graph_profiling_npu_dditable_ext_decorator =
-        std::make_unique<ze_graph_profiling_dditable_ext_decorator>(graph_profiling_ddi_table_ext);
+    _ddi_tables->profiling =
+        _ddi_tables->makeTable<ze_graph_profiling_dditable_ext_decorator>(graph_profiling_ddi_table_ext,
+                                                                          profiling_ext_version);
 
     // Query npu context extension version
     std::string context_ext_name;
@@ -350,8 +354,8 @@ ZeroDriver::ZeroDriver(const ZeroTargetVersions& targets)
                                     reinterpret_cast<void**>(&context_npu_dditable_ext));
     }
 
-    _context_npu_dditable_ext_decorator =
-        std::make_unique<ze_context_npu_dditable_ext_decorator>(context_npu_dditable_ext, context_ext_version);
+    _ddi_tables->context =
+        _ddi_tables->makeTable<ze_context_npu_dditable_ext_decorator>(context_npu_dditable_ext, context_ext_version);
 
     uint32_t external_memory_mapping_ext_version = 0;
     std::tie(external_memory_mapping_ext_version, std::ignore) =
@@ -421,16 +425,15 @@ std::vector<ze_device_handle_t> ZeroDriver::getDeviceHandles() const {
 }
 
 void ZeroDriver::getExtensionFunctionAddress(const std::string& name, const uint32_t version, void** function_address) {
-    if (_driver_npu_dditable_ext_decorator->version()) {
+    if (_ddi_tables->driver->version()) {
         ze_driver_extension_npu_ext_t driver_extension = {ZE_STRUCTURE_TYPE_DRIVER_EXTENSION_NPU_EXT,
                                                           nullptr,
                                                           name.c_str(),
                                                           version,
                                                           function_address};
 
-        THROW_ON_FAIL_FOR_LEVELZERO(
-            "pfnGetExtension " + name,
-            _driver_npu_dditable_ext_decorator->pfnGetExtension(_driver_handle, &driver_extension));
+        THROW_ON_FAIL_FOR_LEVELZERO("pfnGetExtension " + name,
+                                    _ddi_tables->driver->pfnGetExtension(_driver_handle, &driver_extension));
     } else {
         THROW_ON_FAIL_FOR_LEVELZERO(
             "zeDriverGetExtensionFunctionAddress" + name,
