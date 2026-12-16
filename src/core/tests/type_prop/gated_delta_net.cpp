@@ -30,7 +30,48 @@ std::shared_ptr<op::internal::GatedDeltaNet> make_gdn(const element::Type& et,
         OutputVector{query, key, value, recurrent_state, gate_p, beta_p});
 }
 
+OutputVector make_gdn_replay_inputs(const PartialShape& state) {
+    const std::vector<PartialShape> shapes{{-1, -1, 2, 8},
+                                           {-1, -1, 2, 8},
+                                           {-1, -1, 4, 16},
+                                           state,
+                                           {-1, -1, 4, 8},
+                                           {-1, -1, 4, 1},
+                                           {-1, 3, 2, 8},
+                                           {-1, 3, 4, 16},
+                                           {-1, 3, 4, 8},
+                                           {-1, 3, 4, 1}};
+    OutputVector args;
+    for (const auto& shape : shapes) {
+        args.push_back(std::make_shared<op::v0::Parameter>(element::f32, shape));
+    }
+    args.push_back(std::make_shared<op::v0::Parameter>(element::i64, PartialShape{-1}));
+    args.push_back(std::make_shared<op::v0::Parameter>(element::boolean, PartialShape{}));
+    return args;
+}
+
 }  // namespace
+
+TEST(type_prop, gated_delta_net_replay_state_layout_and_clone) {
+    using Gdn = op::internal::GatedDeltaNet;
+    const PartialShape state{-1, 4, 16, 8};
+    const auto args = make_gdn_replay_inputs(state);
+    const auto gdn = std::make_shared<Gdn>(args, Gdn::HeadMapping::INTERLEAVED);
+    EXPECT_EQ(gdn->get_output_partial_shape(0), (PartialShape{-1, -1, 4, 16}));
+    EXPECT_EQ(gdn->get_output_partial_shape(1), state);
+    const auto clone = ov::as_type_ptr<Gdn>(gdn->clone_with_new_inputs(args));
+    ASSERT_TRUE(clone);
+    EXPECT_TRUE(clone->has_replay());
+    EXPECT_FALSE(clone->get_grouped_heads());
+}
+
+TEST(type_prop, gated_delta_net_replay_rejects_native_state_layout) {
+    using Gdn = op::internal::GatedDeltaNet;
+    const auto args = make_gdn_replay_inputs(PartialShape{-1, 4, 8, 16});
+    OV_EXPECT_THROW(std::ignore = std::make_shared<Gdn>(args, Gdn::HeadMapping::GROUPED),
+                    NodeValidationFailure,
+                    testing::HasSubstr("[B,Hv,Dv,Dk]"));
+}
 
 TEST(type_prop, gated_delta_net_static_f32) {
     const auto op = make_gdn(element::f32,

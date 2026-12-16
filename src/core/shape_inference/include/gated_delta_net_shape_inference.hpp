@@ -11,6 +11,58 @@
 namespace ov::op::internal {
 
 template <class T, class TRShape = result_shape_t<T>>
+std::vector<TRShape> shape_infer_replay(const GatedDeltaNet* op, const std::vector<T>& shapes) {
+    NODE_VALIDATION_CHECK(op, shapes.size() == 12);
+    const auto& q = shapes[0];
+    const auto& k = shapes[1];
+    const auto& v = shapes[2];
+    const auto& state = shapes[3];
+    const auto& gate = shapes[4];
+    const auto& beta = shapes[5];
+    const auto& pending_k = shapes[6];
+    const auto& batch = v[0];
+    const auto& tokens = v[1];
+    const auto& heads = v[2];
+    const auto& dk = k[3];
+    const auto& dv = v[3];
+    const auto& pending = pending_k[1];
+
+    NODE_SHAPE_INFER_CHECK(
+        op,
+        shapes,
+        q.compatible(TRShape{batch, tokens, k[2], dk}) && k.compatible(TRShape{batch, tokens, q[2], q[3]}),
+        "GatedDeltaNet replay Q, K and V must agree on batch and token dimensions. Q and K must have the same head "
+        "shape.");
+    NODE_SHAPE_INFER_CHECK(
+        op,
+        shapes,
+        q[2].is_dynamic() || (q[2].get_length() > 0 && ov::util::dim::is_divisible(heads, q[2].get_length())),
+        "GatedDeltaNet replay value heads must be a multiple of Q/K heads.");
+    NODE_SHAPE_INFER_CHECK(op,
+                           shapes,
+                           state.compatible(TRShape{batch, heads, dv, dk}),
+                           "GatedDeltaNet replay state must have layout [B,Hv,Dv,Dk].");
+    NODE_SHAPE_INFER_CHECK(op,
+                           shapes,
+                           gate.compatible(TRShape{batch, tokens, heads, gate[3]}) &&
+                               (gate[3].compatible(1) || gate[3].compatible(dk)) &&
+                               beta.compatible(TRShape{batch, tokens, heads, 1}),
+                           "GatedDeltaNet replay gate and beta dimensions do not match the live input.");
+    NODE_SHAPE_INFER_CHECK(op,
+                           shapes,
+                           pending_k.compatible(TRShape{batch, pending, k[2], dk}) &&
+                               shapes[7].compatible(TRShape{batch, pending, heads, dv}) &&
+                               shapes[8].compatible(TRShape{batch, pending, heads, gate[3]}) &&
+                               shapes[9].compatible(TRShape{batch, pending, heads, 1}),
+                           "GatedDeltaNet replay pending tensors must share a capacity and match the live input.");
+    NODE_SHAPE_INFER_CHECK(op,
+                           shapes,
+                           shapes[10][0].compatible(batch),
+                           "GatedDeltaNet replay requires one count per sequence.");
+    return {v, state};
+}
+
+template <class T, class TRShape = result_shape_t<T>>
 std::vector<TRShape> shape_infer(const GatedDeltaNet* op, const std::vector<T>& input_shapes) {
     NODE_VALIDATION_CHECK(op, input_shapes.size() == 6);
 

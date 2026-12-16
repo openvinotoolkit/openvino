@@ -122,6 +122,10 @@ bool GatedDeltaNet::isSupportedOperation(const std::shared_ptr<const ov::Node>& 
         errorMessage = "Node is not an instance of ov::op::internal::GatedDeltaNet.";
         return false;
     }
+    if (op->get_input_size() != 6) {
+        errorMessage = "GatedDeltaNet replay is not supported by the CPU plugin.";
+        return false;
+    }
     return true;
 }
 

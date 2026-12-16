@@ -323,6 +323,9 @@ ov::pass::FuseL2NormIntoGDN::FuseL2NormIntoGDN() {
     ov::matcher_pass_callback callback = [=](ov::pass::pattern::Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         auto gdn_node = ov::as_type_ptr<ov::op::internal::GatedDeltaNet>(pattern_map.at(gdn).get_node_shared_ptr());
+        if (gdn_node->has_replay()) {
+            return false;
+        }
 
         auto l2_norm_q_eps_node = pattern_map.at(eps_q_const).get_node_shared_ptr();
         auto l2_norm_k_eps_node = pattern_map.at(eps_k_const).get_node_shared_ptr();
@@ -470,7 +473,7 @@ ov::pass::FuseGroupedQueryIntoGDN::FuseGroupedQueryIntoGDN() {
     ov::matcher_pass_callback callback = [=](ov::pass::pattern::Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         auto gdn_node = ov::as_type_ptr<ov::op::internal::GatedDeltaNet>(pattern_map.at(gdn).get_node_shared_ptr());
-        if (!gdn_node) {
+        if (!gdn_node || gdn_node->has_replay()) {
             return false;
         }
 

@@ -40,6 +40,7 @@ template <>
 bool evaluate_node<ov::op::internal::GatedDeltaNet>(std::shared_ptr<ov::Node> node,
                                                     ov::TensorVector& outputs,
                                                     const ov::TensorVector& inputs) {
+    OPENVINO_ASSERT(inputs.size() == 6, "GatedDeltaNet replay is not supported by the template plugin.");
     const auto& element_type = node->get_input_element_type(0);
 
     switch (element_type) {
