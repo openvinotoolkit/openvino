@@ -35,6 +35,7 @@
 #include "primitive_inst.h"
 
 #include <cmath>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <sstream>
@@ -180,8 +181,11 @@ struct sum_case_opts {
 };
 
 // W (oneDNN) has a fused sum whose outer dep is `dep_id`. Returns via ASSERT_*.
-void run_sum_case(const f19_graph& g, const std::string& tag, const std::string& w_id, const std::string& dep_id,
-                  const sum_case_opts& o = {}) {
+// `make_graph` rebuilds an identical topology for the reference network: program::transfer_memory_to_device()
+// resets the shared `data` primitives' host memory (program.cpp, const_cast<...>(dprim->mem).reset()) after the
+// first build on dGPU, so a consumed topology must not be fed to a second build (null mem in data::calc_output_layouts).
+void run_sum_case(const f19_graph& g, const std::function<f19_graph()>& make_graph, const std::string& tag,
+                  const std::string& w_id, const std::string& dep_id, const sum_case_opts& o = {}) {
     auto& engine = get_test_engine();
     auto cfg = opt_config(engine, g.forced, g.custom_outputs, o.queue);
     if (o.legacy_shape_infer) {
@@ -211,8 +215,9 @@ void run_sum_case(const f19_graph& g, const std::string& tag, const std::string&
     if (o.legacy_shape_infer) {
         rcfg.set_property(ov::intel_gpu::allow_new_shape_infer(false));
     }
-    network net_ref(engine, g.t, rcfg);
-    auto ref = run_net(net_ref, engine, g);
+    auto gref = make_graph();
+    network net_ref(engine, gref.t, rcfg);
+    auto ref = run_net(net_ref, engine, gref);
     expect_match(res, ref, tag);
 }
 
@@ -263,29 +268,34 @@ TEST(inplace_alias_conflict_f19, F19_resample_view_bound_at_construction) {
         }
         set_values(weight_mem, v);
     }
-    f19_graph g;
-    auto& t = g.t;
-    t.add(input_layout("input", in_layout));
-    g.inputs = {{"input", in_layout.get_partial_shape()}};
-    t.add(data("weight", weight_mem));
-    t.add(convolution("conv1", input_info("input"), "weight", "", 1, {1, 1}, {1, 1}, {0, 0}, {0, 0}, false));
-    t.add(convolution("conv2", input_info("input"), "weight", "", 1, {1, 1}, {1, 1}, {0, 0}, {0, 0}, false));
-    t.add(convolution("conv2b", input_info("conv2"), "weight", "", 1, {1, 1}, {1, 1}, {0, 0}, {0, 0}, false));
-    t.add(convolution("conv3", input_info("conv2b"), "weight", "", 1, {1, 1}, {1, 1}, {0, 0}, {0, 0}, false));
-    t.add(resample("resample", input_info("conv1"), tensor(1, 16, 32, 32), 1, ov::op::v4::Interpolate::InterpolateMode::NEAREST));
-    t.add(eltwise("eltwise", input_info("conv3"), input_info("resample"), eltwise_mode::sum));
-    t.add(reorder("reorder", input_info("eltwise"), format::bfyx, data_types::f32));
-    g.outs = {"reorder"};
-    const auto fsv16 = format::b_fs_yx_fsv16;
-    g.forced = ov::intel_gpu::ImplForcingMap{{"conv1", {fsv16, "", impl_types::onednn}},
-                                             {"conv2", {fsv16, "", impl_types::onednn}},
-                                             {"conv2b", {fsv16, "", impl_types::onednn}},
-                                             {"resample", {fsv16, "", impl_types::ocl}},
-                                             {"conv3", {fsv16, "", impl_types::onednn}},
-                                             {"eltwise", {fsv16, "", impl_types::ocl}}};
+    // A consumed topology cannot feed a second build (see run_sum_case): keep a factory and rebuild for the reference.
+    auto make = [&]() {
+        f19_graph gg;
+        auto& t = gg.t;
+        t.add(input_layout("input", in_layout));
+        gg.inputs = {{"input", in_layout.get_partial_shape()}};
+        t.add(data("weight", weight_mem));
+        t.add(convolution("conv1", input_info("input"), "weight", "", 1, {1, 1}, {1, 1}, {0, 0}, {0, 0}, false));
+        t.add(convolution("conv2", input_info("input"), "weight", "", 1, {1, 1}, {1, 1}, {0, 0}, {0, 0}, false));
+        t.add(convolution("conv2b", input_info("conv2"), "weight", "", 1, {1, 1}, {1, 1}, {0, 0}, {0, 0}, false));
+        t.add(convolution("conv3", input_info("conv2b"), "weight", "", 1, {1, 1}, {1, 1}, {0, 0}, {0, 0}, false));
+        t.add(resample("resample", input_info("conv1"), tensor(1, 16, 32, 32), 1, ov::op::v4::Interpolate::InterpolateMode::NEAREST));
+        t.add(eltwise("eltwise", input_info("conv3"), input_info("resample"), eltwise_mode::sum));
+        t.add(reorder("reorder", input_info("eltwise"), format::bfyx, data_types::f32));
+        gg.outs = {"reorder"};
+        const auto fsv16 = format::b_fs_yx_fsv16;
+        gg.forced = ov::intel_gpu::ImplForcingMap{{"conv1", {fsv16, "", impl_types::onednn}},
+                                                 {"conv2", {fsv16, "", impl_types::onednn}},
+                                                 {"conv2b", {fsv16, "", impl_types::onednn}},
+                                                 {"resample", {fsv16, "", impl_types::ocl}},
+                                                 {"conv3", {fsv16, "", impl_types::onednn}},
+                                                 {"eltwise", {fsv16, "", impl_types::ocl}}};
+        return gg;
+    };
+    auto g = make();
     sum_case_opts o;
     o.legacy_shape_infer = true;
-    run_sum_case(g, "F19_resample", "conv3", "resample", o);
+    run_sum_case(g, make, "F19_resample", "conv3", "resample", o);
 }
 
 // 1b. strided_slice view of an internal producer (the F6h topology) in an independent form, plus the can_share_buffer guard
@@ -293,35 +303,39 @@ TEST(inplace_alias_conflict_f19, F19_resample_view_bound_at_construction) {
 TEST(inplace_alias_conflict_f19, F19_strided_slice_view_of_internal_producer) {
     SKIP_IF_NO_IMMAD();
     auto g = build_base(get_test_engine());
-    run_sum_case(g, "F19_ss_view", "W", "V");
+    run_sum_case(g, [&] { return build_base(get_test_engine()); }, "F19_ss_view", "W", "V");
 }
 
 // 3. view chain O -> RS1 (reshape to 3D) -> SS (no-op strided_slice) -> RS2 (reshape back to 2D) -> W (2D FC).
 TEST(inplace_alias_conflict_f19, F19_two_view_chain_reshape_of_strided_slice) {
     SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
-    f19_graph g;
-    auto& t = g.t;
     const ov::PartialShape shape3{2, 16, 16};
-    t.add(input_layout("in1", layout{kShape, data_types::f16, format::bfyx}));
-    t.add(input_layout("in3", layout{kShape, data_types::f16, format::bfyx}));
-    g.inputs = {{"in1", kShape}, {"in3", kShape}};
-    t.add(data("wO", make_weights(eng, 16, 16, 1)));
-    t.add(fully_connected("O", input_info("in3"), "wO"));
-    t.add(reshape("RS1", input_info("O"), false, std::vector<int64_t>{2, 16, 16}, shape3));
-    t.add(strided_slice("SS", input_info("RS1"), {0, 0, 0}, {2, 16, 16}, {1, 1, 1}, {}, {1, 1, 1}, {}, {}, {}, ov::Shape{2, 16, 16}));
-    t.add(reshape("RS2", input_info("SS"), false, std::vector<int64_t>{32, 16}, kShape));
-    t.add(data("wW", make_weights(eng, 16, 16, 0)));
-    t.add(fully_connected("W", input_info("in1"), "wW"));
-    t.add(eltwise("S", {input_info("W"), input_info("RS2")}, eltwise_mode::sum));
-    t.add(data("wZ", make_weights(eng, 16, 16, 2)));
-    t.add(fully_connected("Z", input_info("S"), "wZ"));
-    t.add(reorder("out_Z", input_info("Z"), format::bfyx, data_types::f32));
-    g.forced.emplace("O", impl_desc(impl_types::ocl));
-    g.forced.emplace("W", impl_desc(impl_types::onednn));
-    g.forced.emplace("Z", impl_desc(impl_types::ocl));
-    g.outs = {"out_Z"};
-    run_sum_case(g, "F19_two_view_chain", "W", "RS2");
+    auto make = [&]() {
+        f19_graph gg;
+        auto& t = gg.t;
+        t.add(input_layout("in1", layout{kShape, data_types::f16, format::bfyx}));
+        t.add(input_layout("in3", layout{kShape, data_types::f16, format::bfyx}));
+        gg.inputs = {{"in1", kShape}, {"in3", kShape}};
+        t.add(data("wO", make_weights(eng, 16, 16, 1)));
+        t.add(fully_connected("O", input_info("in3"), "wO"));
+        t.add(reshape("RS1", input_info("O"), false, std::vector<int64_t>{2, 16, 16}, shape3));
+        t.add(strided_slice("SS", input_info("RS1"), {0, 0, 0}, {2, 16, 16}, {1, 1, 1}, {}, {1, 1, 1}, {}, {}, {}, ov::Shape{2, 16, 16}));
+        t.add(reshape("RS2", input_info("SS"), false, std::vector<int64_t>{32, 16}, kShape));
+        t.add(data("wW", make_weights(eng, 16, 16, 0)));
+        t.add(fully_connected("W", input_info("in1"), "wW"));
+        t.add(eltwise("S", {input_info("W"), input_info("RS2")}, eltwise_mode::sum));
+        t.add(data("wZ", make_weights(eng, 16, 16, 2)));
+        t.add(fully_connected("Z", input_info("S"), "wZ"));
+        t.add(reorder("out_Z", input_info("Z"), format::bfyx, data_types::f32));
+        gg.forced.emplace("O", impl_desc(impl_types::ocl));
+        gg.forced.emplace("W", impl_desc(impl_types::onednn));
+        gg.forced.emplace("Z", impl_desc(impl_types::ocl));
+        gg.outs = {"out_Z"};
+        return gg;
+    };
+    auto g = make();
+    run_sum_case(g, make, "F19_two_view_chain", "W", "RS2");
 }
 
 // 4. Two writers through views, the result depends on the PO order of the rebinds:
@@ -329,30 +343,34 @@ TEST(inplace_alias_conflict_f19, F19_two_view_chain_reshape_of_strided_slice) {
 TEST(inplace_alias_conflict_f19, F19_two_writers_through_views_po_order) {
     SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
+    // rebuildable: a consumed topology cannot feed the reference build on dGPU (see run_sum_case)
+    auto make = [&](f19_graph& g) {
+        auto& t = g.t;
+        t.add(input_layout("in1", layout{kShape, data_types::f16, format::bfyx}));
+        t.add(input_layout("in3", layout{kShape, data_types::f16, format::bfyx}));
+        t.add(input_layout("in4", layout{kShape, data_types::f16, format::bfyx}));
+        g.inputs = {{"in1", kShape}, {"in3", kShape}, {"in4", kShape}};
+        t.add(data("wO", make_weights(eng, 16, 16, 1)));
+        t.add(fully_connected("O", input_info("in3"), "wO"));
+        t.add(strided_slice("V0", input_info("O"), {0, 0}, {32, 16}, {1, 1}, {}, {1, 1}, {}, {}, {}, ov::Shape{32, 16}));
+        t.add(data("wW2", make_weights(eng, 16, 16, 0)));
+        t.add(fully_connected("W2", input_info("in1"), "wW2"));
+        t.add(eltwise("S2", {input_info("W2"), input_info("V0")}, eltwise_mode::sum));
+        t.add(strided_slice("V1", input_info("S2"), {0, 0}, {32, 16}, {1, 1}, {}, {1, 1}, {}, {}, {}, ov::Shape{32, 16}));
+        t.add(data("wW1", make_weights(eng, 16, 16, 3)));
+        t.add(fully_connected("W1", input_info("in4"), "wW1"));
+        t.add(eltwise("S1", {input_info("W1"), input_info("V1")}, eltwise_mode::sum));
+        t.add(data("wZ", make_weights(eng, 16, 16, 2)));
+        t.add(fully_connected("Z", input_info("S1"), "wZ"));
+        t.add(reorder("out_Z", input_info("Z"), format::bfyx, data_types::f32));
+        g.forced.emplace("O", impl_desc(impl_types::ocl));
+        g.forced.emplace("W2", impl_desc(impl_types::onednn));
+        g.forced.emplace("W1", impl_desc(impl_types::onednn));
+        g.forced.emplace("Z", impl_desc(impl_types::ocl));
+        g.outs = {"out_Z"};
+    };
     f19_graph g;
-    auto& t = g.t;
-    t.add(input_layout("in1", layout{kShape, data_types::f16, format::bfyx}));
-    t.add(input_layout("in3", layout{kShape, data_types::f16, format::bfyx}));
-    t.add(input_layout("in4", layout{kShape, data_types::f16, format::bfyx}));
-    g.inputs = {{"in1", kShape}, {"in3", kShape}, {"in4", kShape}};
-    t.add(data("wO", make_weights(eng, 16, 16, 1)));
-    t.add(fully_connected("O", input_info("in3"), "wO"));
-    t.add(strided_slice("V0", input_info("O"), {0, 0}, {32, 16}, {1, 1}, {}, {1, 1}, {}, {}, {}, ov::Shape{32, 16}));
-    t.add(data("wW2", make_weights(eng, 16, 16, 0)));
-    t.add(fully_connected("W2", input_info("in1"), "wW2"));
-    t.add(eltwise("S2", {input_info("W2"), input_info("V0")}, eltwise_mode::sum));
-    t.add(strided_slice("V1", input_info("S2"), {0, 0}, {32, 16}, {1, 1}, {}, {1, 1}, {}, {}, {}, ov::Shape{32, 16}));
-    t.add(data("wW1", make_weights(eng, 16, 16, 3)));
-    t.add(fully_connected("W1", input_info("in4"), "wW1"));
-    t.add(eltwise("S1", {input_info("W1"), input_info("V1")}, eltwise_mode::sum));
-    t.add(data("wZ", make_weights(eng, 16, 16, 2)));
-    t.add(fully_connected("Z", input_info("S1"), "wZ"));
-    t.add(reorder("out_Z", input_info("Z"), format::bfyx, data_types::f32));
-    g.forced.emplace("O", impl_desc(impl_types::ocl));
-    g.forced.emplace("W2", impl_desc(impl_types::onednn));
-    g.forced.emplace("W1", impl_desc(impl_types::onednn));
-    g.forced.emplace("Z", impl_desc(impl_types::ocl));
-    g.outs = {"out_Z"};
+    make(g);
 
     auto& engine = get_test_engine();
     auto prog = program::build_program(engine, g.t, opt_config(engine, g.forced, g.custom_outputs));
@@ -371,8 +389,9 @@ TEST(inplace_alias_conflict_f19, F19_two_writers_through_views_po_order) {
     EXPECT_TRUE(engine.is_the_same_buffer(*w2->output_memory_ptr(), *o->output_memory_ptr())) << "W2 dst is not O's buffer";
     EXPECT_TRUE(engine.is_the_same_buffer(*w1->output_memory_ptr(), *w2->output_memory_ptr())) << "W1 dst is not W2's buffer";
     auto res = run_net(net, engine, g);
-    network net_ref(engine, g.t, ref_config(engine, g.custom_outputs));
-    expect_match(res, run_net(net_ref, engine, g), "F19_two_writers");
+    f19_graph gref; make(gref);
+    network net_ref(engine, gref.t, ref_config(engine, gref.custom_outputs));
+    expect_match(res, run_net(net_ref, engine, gref), "F19_two_writers");
 }
 
 // 5. Guard: binary_mul_inplace through a view of O, O has another reader after W. F19 must NOT bind W's dst to O. After F17 the
@@ -380,29 +399,33 @@ TEST(inplace_alias_conflict_f19, F19_two_writers_through_views_po_order) {
 TEST(inplace_alias_conflict_f19, F19_mul_inplace_into_view_guard) {
     SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
+    // rebuildable: a consumed topology cannot feed the reference build on dGPU (see run_sum_case)
+    auto make = [&](f19_graph& g) {
+        auto& t = g.t;
+        t.add(input_layout("in1", layout{kShape, data_types::f16, format::bfyx}));
+        t.add(input_layout("in3", layout{kShape, data_types::f16, format::bfyx}));
+        g.inputs = {{"in1", kShape}, {"in3", kShape}};
+        t.add(data("wO", make_weights(eng, 16, 16, 1)));
+        t.add(fully_connected("O", input_info("in3"), "wO"));
+        t.add(strided_slice("V", input_info("O"), {0, 0}, {32, 16}, {1, 1}, {}, {1, 1}, {}, {}, {}, ov::Shape{32, 16}));
+        t.add(data("wW", make_weights(eng, 16, 16, 0)));
+        t.add(fully_connected("W", input_info("in1"), "wW"));
+        t.add(eltwise("P", {input_info("W"), input_info("V")}, eltwise_mode::prod));
+        t.add(data("wZ", make_weights(eng, 16, 16, 2)));
+        t.add(fully_connected("Z", input_info("P"), "wZ"));
+        // second reader of O, executed after W
+        t.add(data("wQ", make_weights(eng, 16, 16, 4)));
+        t.add(fully_connected("Q", input_info("O"), "wQ"));
+        t.add(eltwise("R", {input_info("Z"), input_info("Q")}, eltwise_mode::sum));
+        t.add(reorder("out_R", input_info("R"), format::bfyx, data_types::f32));
+        g.forced.emplace("O", impl_desc(impl_types::ocl));
+        g.forced.emplace("W", impl_desc(impl_types::onednn));
+        g.forced.emplace("Z", impl_desc(impl_types::ocl));
+        g.forced.emplace("Q", impl_desc(impl_types::ocl));
+        g.outs = {"out_R"};
+    };
     f19_graph g;
-    auto& t = g.t;
-    t.add(input_layout("in1", layout{kShape, data_types::f16, format::bfyx}));
-    t.add(input_layout("in3", layout{kShape, data_types::f16, format::bfyx}));
-    g.inputs = {{"in1", kShape}, {"in3", kShape}};
-    t.add(data("wO", make_weights(eng, 16, 16, 1)));
-    t.add(fully_connected("O", input_info("in3"), "wO"));
-    t.add(strided_slice("V", input_info("O"), {0, 0}, {32, 16}, {1, 1}, {}, {1, 1}, {}, {}, {}, ov::Shape{32, 16}));
-    t.add(data("wW", make_weights(eng, 16, 16, 0)));
-    t.add(fully_connected("W", input_info("in1"), "wW"));
-    t.add(eltwise("P", {input_info("W"), input_info("V")}, eltwise_mode::prod));
-    t.add(data("wZ", make_weights(eng, 16, 16, 2)));
-    t.add(fully_connected("Z", input_info("P"), "wZ"));
-    // second reader of O, executed after W
-    t.add(data("wQ", make_weights(eng, 16, 16, 4)));
-    t.add(fully_connected("Q", input_info("O"), "wQ"));
-    t.add(eltwise("R", {input_info("Z"), input_info("Q")}, eltwise_mode::sum));
-    t.add(reorder("out_R", input_info("R"), format::bfyx, data_types::f32));
-    g.forced.emplace("O", impl_desc(impl_types::ocl));
-    g.forced.emplace("W", impl_desc(impl_types::onednn));
-    g.forced.emplace("Z", impl_desc(impl_types::ocl));
-    g.forced.emplace("Q", impl_desc(impl_types::ocl));
-    g.outs = {"out_R"};
+    make(g);
 
     auto& engine = get_test_engine();
     auto prog = program::build_program(engine, g.t, opt_config(engine, g.forced, g.custom_outputs));
@@ -428,8 +451,9 @@ TEST(inplace_alias_conflict_f19, F19_mul_inplace_into_view_guard) {
         EXPECT_EQ(net.get_primitive(n->id())->get_reused_eltw_dep_idx(), -1) << n->id();
     }
     auto res = run_net(net, engine, g);
-    network net_ref(engine, g.t, ref_config(engine, g.custom_outputs));
-    expect_match(res, run_net(net_ref, engine, g), "F19_mul_guard");
+    f19_graph gref; make(gref);
+    network net_ref(engine, gref.t, ref_config(engine, gref.custom_outputs));
+    expect_match(res, run_net(net_ref, engine, gref), "F19_mul_guard");
 }
 
 // 6. crop as the sum dependency. An in-place crop carries padding in its layout, which collides with the equal-padding
@@ -437,25 +461,29 @@ TEST(inplace_alias_conflict_f19, F19_mul_inplace_into_view_guard) {
 TEST(inplace_alias_conflict_f19, F19_crop_view_dep) {
     SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
-    f19_graph g;
-    auto& t = g.t;
     const ov::PartialShape big{64, 16};
-    t.add(input_layout("in1", layout{kShape, data_types::f16, format::bfyx}));
-    t.add(input_layout("in3", layout{big, data_types::f16, format::bfyx}));
-    g.inputs = {{"in1", kShape}, {"in3", big}};
-    t.add(data("wO", make_weights(eng, 16, 16, 1)));
-    t.add(fully_connected("O", input_info("in3"), "wO"));
-    t.add(crop("CR", input_info("O"), tensor(32, 16, 1, 1), tensor(0, 0, 0, 0)));
-    t.add(data("wW", make_weights(eng, 16, 16, 0)));
-    t.add(fully_connected("W", input_info("in1"), "wW"));
-    t.add(eltwise("S", {input_info("W"), input_info("CR")}, eltwise_mode::sum));
-    t.add(data("wZ", make_weights(eng, 16, 16, 2)));
-    t.add(fully_connected("Z", input_info("S"), "wZ"));
-    t.add(reorder("out_Z", input_info("Z"), format::bfyx, data_types::f32));
-    g.forced.emplace("O", impl_desc(impl_types::ocl));
-    g.forced.emplace("W", impl_desc(impl_types::onednn));
-    g.forced.emplace("Z", impl_desc(impl_types::ocl));
-    g.outs = {"out_Z"};
+    // rebuildable: a consumed topology cannot feed the reference build on dGPU (see run_sum_case)
+    auto make = [&](f19_graph& g) {
+        auto& t = g.t;
+        t.add(input_layout("in1", layout{kShape, data_types::f16, format::bfyx}));
+        t.add(input_layout("in3", layout{big, data_types::f16, format::bfyx}));
+        g.inputs = {{"in1", kShape}, {"in3", big}};
+        t.add(data("wO", make_weights(eng, 16, 16, 1)));
+        t.add(fully_connected("O", input_info("in3"), "wO"));
+        t.add(crop("CR", input_info("O"), tensor(32, 16, 1, 1), tensor(0, 0, 0, 0)));
+        t.add(data("wW", make_weights(eng, 16, 16, 0)));
+        t.add(fully_connected("W", input_info("in1"), "wW"));
+        t.add(eltwise("S", {input_info("W"), input_info("CR")}, eltwise_mode::sum));
+        t.add(data("wZ", make_weights(eng, 16, 16, 2)));
+        t.add(fully_connected("Z", input_info("S"), "wZ"));
+        t.add(reorder("out_Z", input_info("Z"), format::bfyx, data_types::f32));
+        g.forced.emplace("O", impl_desc(impl_types::ocl));
+        g.forced.emplace("W", impl_desc(impl_types::onednn));
+        g.forced.emplace("Z", impl_desc(impl_types::ocl));
+        g.outs = {"out_Z"};
+    };
+    f19_graph g;
+    make(g);
 
     auto& engine = get_test_engine();
     auto prog = program::build_program(engine, g.t, opt_config(engine, g.forced, g.custom_outputs));
@@ -473,8 +501,9 @@ TEST(inplace_alias_conflict_f19, F19_crop_view_dep) {
         EXPECT_TRUE(engine.is_the_same_buffer(*w->output_memory_ptr(), *net.get_primitive("CR")->output_memory_ptr()));
     }
     auto res = run_net(net, engine, g);
-    network net_ref(engine, g.t, ref_config(engine, g.custom_outputs));
-    expect_match(res, run_net(net_ref, engine, g), "F19_crop");
+    f19_graph gref; make(gref);
+    network net_ref(engine, gref.t, ref_config(engine, gref.custom_outputs));
+    expect_match(res, run_net(net_ref, engine, gref), "F19_crop");
 }
 
 // 7. Case 1 topology on an out-of-order queue.
@@ -483,7 +512,7 @@ TEST(inplace_alias_conflict_f19, F19_oooq_variant) {
     auto g = build_base(get_test_engine());
     sum_case_opts o;
     o.queue = QueueTypes::out_of_order;
-    run_sum_case(g, "F19_oooq", "W", "V", o);
+    run_sum_case(g, [&] { return build_base(get_test_engine()); }, "F19_oooq", "W", "V", o);
 }
 
 // 8. F19-b: a static view whose owner is a dynamic node. At construction the owner has no memory (dep_memory_ptr == nullptr),
@@ -529,29 +558,33 @@ TEST(inplace_alias_conflict_f19, F19b_static_view_of_dynamic_owner) {
 TEST(inplace_alias_conflict_f19, F19_view_of_inplace_concat_holder) {
     SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
-    f19_graph g;
-    auto& t = g.t;
     const ov::PartialShape half{16, 16};
-    t.add(input_layout("in1", layout{kShape, data_types::f16, format::bfyx}));
-    t.add(input_layout("in3", layout{half, data_types::f16, format::bfyx}));
-    t.add(input_layout("in4", layout{half, data_types::f16, format::bfyx}));
-    g.inputs = {{"in1", kShape}, {"in3", half}, {"in4", half}};
-    t.add(activation("P1", input_info("in3"), activation_func::abs));
-    t.add(activation("P2", input_info("in4"), activation_func::relu));
-    t.add(concatenation("C", {input_info("P1"), input_info("P2")}, 0));
-    t.add(strided_slice("V", input_info("C"), {0, 0}, {32, 16}, {1, 1}, {}, {1, 1}, {}, {}, {}, ov::Shape{32, 16}));
-    t.add(data("wW", make_weights(eng, 16, 16, 0)));
-    t.add(fully_connected("W", input_info("in1"), "wW"));
-    t.add(eltwise("S", {input_info("W"), input_info("V")}, eltwise_mode::sum));
-    t.add(data("wZ", make_weights(eng, 16, 16, 2)));
-    t.add(fully_connected("Z", input_info("S"), "wZ"));
-    t.add(reorder("out_Z", input_info("Z"), format::bfyx, data_types::f32));
-    g.forced.emplace("P1", impl_desc(impl_types::ocl));
-    g.forced.emplace("P2", impl_desc(impl_types::ocl));
-    g.forced.emplace("C", impl_desc(impl_types::ocl));
-    g.forced.emplace("W", impl_desc(impl_types::onednn));
-    g.forced.emplace("Z", impl_desc(impl_types::ocl));
-    g.outs = {"out_Z"};
+    // rebuildable: a consumed topology cannot feed the reference build on dGPU (see run_sum_case)
+    auto make = [&](f19_graph& g) {
+        auto& t = g.t;
+        t.add(input_layout("in1", layout{kShape, data_types::f16, format::bfyx}));
+        t.add(input_layout("in3", layout{half, data_types::f16, format::bfyx}));
+        t.add(input_layout("in4", layout{half, data_types::f16, format::bfyx}));
+        g.inputs = {{"in1", kShape}, {"in3", half}, {"in4", half}};
+        t.add(activation("P1", input_info("in3"), activation_func::abs));
+        t.add(activation("P2", input_info("in4"), activation_func::relu));
+        t.add(concatenation("C", {input_info("P1"), input_info("P2")}, 0));
+        t.add(strided_slice("V", input_info("C"), {0, 0}, {32, 16}, {1, 1}, {}, {1, 1}, {}, {}, {}, ov::Shape{32, 16}));
+        t.add(data("wW", make_weights(eng, 16, 16, 0)));
+        t.add(fully_connected("W", input_info("in1"), "wW"));
+        t.add(eltwise("S", {input_info("W"), input_info("V")}, eltwise_mode::sum));
+        t.add(data("wZ", make_weights(eng, 16, 16, 2)));
+        t.add(fully_connected("Z", input_info("S"), "wZ"));
+        t.add(reorder("out_Z", input_info("Z"), format::bfyx, data_types::f32));
+        g.forced.emplace("P1", impl_desc(impl_types::ocl));
+        g.forced.emplace("P2", impl_desc(impl_types::ocl));
+        g.forced.emplace("C", impl_desc(impl_types::ocl));
+        g.forced.emplace("W", impl_desc(impl_types::onednn));
+        g.forced.emplace("Z", impl_desc(impl_types::ocl));
+        g.outs = {"out_Z"};
+    };
+    f19_graph g;
+    make(g);
 
     auto& engine = get_test_engine();
     auto prog = program::build_program(engine, g.t, opt_config(engine, g.forced, g.custom_outputs));
@@ -571,8 +604,9 @@ TEST(inplace_alias_conflict_f19, F19_view_of_inplace_concat_holder) {
     }
     ASSERT_TRUE(is_sum) << flags;
     auto res = run_net(net, engine, g);
-    network net_ref(engine, g.t, ref_config(engine, g.custom_outputs));
-    expect_match(res, run_net(net_ref, engine, g), "F19_concat_holder");
+    f19_graph gref; make(gref);
+    network net_ref(engine, gref.t, ref_config(engine, gref.custom_outputs));
+    expect_match(res, run_net(net_ref, engine, gref), "F19_concat_holder");
 }
 
 // Sum-root guard on the base topology: the root O of the sum chain must stay out of the pool.
