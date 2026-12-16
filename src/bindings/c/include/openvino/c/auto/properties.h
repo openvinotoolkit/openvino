@@ -38,7 +38,8 @@ ov_property_key_intel_auto_enable_runtime_fallback;
  * devices. Pass the string value "YES" or "NO". Requires ov_property_key_cache_dir; the property is ignored in
  * cumulative throughput mode or when a cache blob ID is set. Cache requirements are validated first; if no other
  * candidate device exists, the property is then ignored and startup/runtime fallbacks remain unchanged.
- * When active, startup and runtime fallbacks are disabled for this compile.
+ * When active, startup and runtime fallbacks are disabled for this compile, so a warmed CPU cache blob is only
+ * consumed by later compile_model calls that select CPU.
  * @ingroup ov_property_c_api
  */
 OPENVINO_C_VAR(const char*)

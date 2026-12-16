@@ -248,7 +248,8 @@ string; plain ``AUTO`` uses its usual eligible devices.
   scheduling initialization. In the last case, cache settings are validated first and fallbacks remain unchanged.
 * When active, disables ``ov::intel_auto::enable_startup_fallback`` and ``ov::intel_auto::enable_runtime_fallback``
   at initialization, even if startup retries later remove all warm-up candidates. This may increase first-inference
-  latency and prevents retrying a failed inference on another device.
+  latency and prevents retrying a failed inference on another device. Because the startup-fallback CPU helper is
+  disabled, a warmed CPU cache blob is only consumed by later ``compile_model`` calls that select CPU.
 * Skips devices with caching disabled or a single-file cache path (``*.bin``). Failures of the background compilation
   are logged as warnings; a failure to snapshot the model is reported by ``compile_model``. Core reuses compatible
   cache blobs and may rebuild invalid ones.

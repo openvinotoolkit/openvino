@@ -33,9 +33,8 @@ static constexpr Property<bool> enable_runtime_fallback{"ENABLE_RUNTIME_FALLBACK
 /**
  * @brief Enables background cache warm-up for AUTO candidate devices other than the one AUTO serves inference on,
  * including CPU when it is a candidate. Warm-up fills the model cache for a later compile_model call; it does not
- * switch the current compiled model to another device. A warmed CPU cache blob speeds up later compile_model calls
- * that pick CPU as the actual device; it is not used by the AUTO startup-fallback CPU helper, which compiles with
- * caching disabled.
+ * switch the current compiled model to another device. When active, the startup-fallback CPU helper is disabled,
+ * so a warmed CPU cache blob is only consumed by later compile_model calls that select CPU.
  *
  * Requires ov::cache_dir or ov::cache_path; compiling the model throws if neither is set, except in cumulative
  * throughput mode or when ov::cache_blob_id is set, where the property is ignored. The property is also ignored
