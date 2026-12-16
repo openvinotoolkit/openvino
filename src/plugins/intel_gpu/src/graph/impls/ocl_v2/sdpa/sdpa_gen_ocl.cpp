@@ -36,6 +36,7 @@ struct sdpa_ocl_config_t {
     int sv_sg_per_wg_values = 0;
     int sv_sg_per_wg_scores = 0;
     bool large_grf = false;            // compile with 256 GRF (get_build_options())
+    bool grf512 = false;               // compile with 512 GRF instead of 256 (get_build_options()): 16 subgroups per WG at most
     bool prefill_pipeline = false;     // PA PREFILL loop changes (add_prefill_pipeline_jit())
     bool v_prefetch = false;           // PA PREFILL V tile prefetch (add_tensor_block_io_jit())
     bool v_prefetch_l3 = false;        // PA PREFILL V tile L3 prefetch (add_tensor_block_io_jit())
@@ -194,6 +195,11 @@ size_t max_wg_size_for(gpu_arch /*arch*/) {
 // and supported() (returns false) go through, so an override cannot pass one and fail the other.
 bool tiling_fits_device(gpu_arch arch, size_t d_max, const sdpa_ocl_config_t& t) {
     if (t.subgroup_size <= 0 || t.sg_per_wg() <= 0) {
+        return false;
+    }
+    // 512 GRF leaves 2 threads per EU on the Xe3p iGPU (4 on the dGPU), so a workgroup takes at most 16 subgroups (8 EUs per
+    // Xe-core) on every Xe3p part.
+    if (t.grf512 && t.sg_per_wg() > 16) {
         return false;
     }
     const auto wg_size = static_cast<size_t>(t.sg_per_wg()) * static_cast<size_t>(t.subgroup_size);
@@ -389,6 +395,7 @@ struct tiling_request {
     size_t vd_max = 0;
     tiling_stage stage = tiling_stage::base;
     bool few_heads = false;     // PA MIXED: a 256-token chunk fills one wave (make_problem())
+    bool many_heads = false;    // PA MIXED: Xe3p's 128-query workgroups pay off (sdpa_ocl_pa_mixed_many_heads())
     plain_prefill_shape shape;  // plain SDPA
 };
 
@@ -683,10 +690,90 @@ bool solve_xe3_tiling(gpu_arch arch, const tiling_request& r, sdpa_ocl_config_t&
     }
 }
 
+// Xe3p PA PREFILL at d_max 128 / 256 / 512: 32-key x 32-query subgroup tiles at 512 GRF with the PA PREFILL loop
+// changes, 4 x 4 subgroups (128 keys x 128 queries), or 4 x 2 (128 x 64) at d_max 512, where a 128-query Q_slm alone
+// would fill the local memory. Chosen by sweeps on an Xe3p dGPU, where these workgroups at 512 GRF beat Xe2's
+// 32-subgroup tiles at 256 GRF ("Tuning by arch" in the docs).
+bool solve_xe3p_pa_prefill_tiling(gpu_arch arch, size_t d_max, size_t vd_max, sdpa_ocl_config_t& config) {
+    if ((d_max != 128 && d_max != 256 && d_max != 512) || vd_max != d_max) {
+        return false;
+    }
+    const bool d512 = d_max == 512;
+    sdpa_ocl_config_t t;
+    t.subgroup_size = static_cast<int>(get_subgroup_size(arch));
+    t.kq_sg_tile_keys = 32;
+    t.kq_sg_tile_queries = 32;
+    t.kq_sg_per_wg_keys = 4;
+    t.kq_sg_per_wg_queries = d512 ? 2 : 4;
+    t.large_grf = true;  // the fallback when SDPA_OCL_512GRF=0
+    t.grf512 = true;
+    t.prefill_pipeline = true;
+    // d_max 512 takes no V prefetch, and no MICRO_MATH: one S*V accumulator already takes half of the 512 GRF there.
+    t.v_prefetch = !d512;
+    t.micro_math = !d512;
+    t.wide_reads = 1;
+    if (!solve_sv_split(t, vd_max) || !tiling_fits_device(arch, d_max, t)) {
+        return false;
+    }
+    config = t;
+    return true;
+}
+
+// Xe3p PA MIXED at 512 GRF: the widest workgroup query tile whose 256-token chunk gives more than EUs * 2 threads, as
+// MIXED does not split the keys across workgroups. d_max 64 / 128 with many_heads: 16-key x 64-query subgroup tiles,
+// 8 x 2 subgroups (128 x 128). d_max 256 / 512: 16 x 64, 16 x 1 (256 x 64), or 16 x 32, 16 x 1 (256 x 32) with few_heads.
+// The rest keeps Xe2's. Chosen by chunked-prefill sweeps on an Xe3p dGPU ("Tuning by arch" in the docs).
+bool solve_xe3p_pa_mixed_tiling(gpu_arch arch, size_t d_max, size_t vd_max, bool few_heads, bool many_heads, sdpa_ocl_config_t& config) {
+    if (vd_max != d_max) {
+        return false;
+    }
+    sdpa_ocl_config_t t;
+    t.subgroup_size = static_cast<int>(get_subgroup_size(arch));
+    t.kq_sg_tile_keys = 16;
+    if ((d_max == 64 || d_max == 128) && many_heads) {
+        t.kq_sg_tile_queries = 64;
+        t.kq_sg_per_wg_keys = 8;
+        t.kq_sg_per_wg_queries = 2;
+    } else if (d_max == 256 || d_max == 512) {
+        t.kq_sg_tile_queries = few_heads ? 32 : 64;
+        t.kq_sg_per_wg_keys = 16;
+        t.kq_sg_per_wg_queries = 1;
+    } else {
+        return false;
+    }
+    t.large_grf = true;  // the fallback when SDPA_OCL_512GRF=0
+    t.grf512 = true;
+    // The u4 page prefetches as on Xe2: V on every tiling, K where two query subgroups read each K page.
+    t.mixed_prefetch_v = true;
+    t.mixed_prefetch_k = t.kq_sg_per_wg_queries > 1;
+    if (!solve_sv_split(t, vd_max) || !tiling_fits_device(arch, d_max, t)) {
+        return false;
+    }
+    config = t;
+    return true;
+}
+
+// Xe3p's settings, per stage; the rest is Xe3's.
+bool solve_xe3p_tiling(gpu_arch arch, const tiling_request& r, sdpa_ocl_config_t& config) {
+    switch (r.stage) {
+    case tiling_stage::pa_prefill:
+        return solve_xe3p_pa_prefill_tiling(arch, r.d_max, r.vd_max, config);
+    case tiling_stage::pa_mixed:
+        return solve_xe3p_pa_mixed_tiling(arch, r.d_max, r.vd_max, r.few_heads, r.many_heads, config);
+    default:
+        return false;
+    }
+}
+
 // The tuned arch's setting for the request, else the previous tuned arch's, down to Xe2 ("Tuning by arch" in the docs).
 // A newly tuned arch adds its case above the newest one. False: no tuned setting, so the table tiling.
 bool solve_tuned_tiling(gpu_arch arch, const tiling_request& r, sdpa_ocl_config_t& config) {
     switch (get_tuned_arch(arch)) {
+    case tuned_arch::xe3p:
+        if (solve_xe3p_tiling(arch, r, config)) {
+            return true;
+        }
+        [[fallthrough]];
     case tuned_arch::xe3:
         if (solve_xe3_tiling(arch, r, config)) {
             return true;
@@ -738,9 +825,10 @@ bool kq_override_requested() {
 }
 
 void read_kq_override(sdpa_ocl_config_t& config) {
-    // An override takes the 256 GRF compile and the PREFILL loop changes only from their own switches, and MICRO_MATH
+    // An override takes the 256 / 512 GRF compile and the PREFILL loop changes only from their own switches, and MICRO_MATH
     // as the table tilings do.
     config.large_grf = false;
+    config.grf512 = false;
     config.prefill_pipeline = false;
     config.v_prefetch = false;
     config.v_prefetch_l3 = false;
@@ -758,6 +846,13 @@ void read_kq_override(sdpa_ocl_config_t& config) {
     config.kq_sg_per_wg_queries = env_int("SDPA_OCL_KQ_PER_WG_QUERIES", config.kq_sg_per_wg_queries);
 }
 
+// The GRF mode get_build_options() compiles with: the tiling's, or SDPA_OCL_512GRF / SDPA_OCL_256GRF's. Applied after the KQ
+// overrides, so tiling_fits_device() checks the workgroup against this mode. 512 GRF exists from Xe3p on only.
+void apply_grf_override(gpu_arch arch, sdpa_ocl_config_t& config) {
+    config.grf512 = arch >= gpu_arch::xe3p && env_int("SDPA_OCL_512GRF", config.grf512 ? 1 : 0) != 0;
+    config.large_grf = env_int("SDPA_OCL_256GRF", config.large_grf ? 1 : 0) != 0;
+}
+
 // choose_config() without the asserts: the tiling for these head sizes with the overrides applied, and whether it exists
 // and fits the device.
 bool resolve_tiling(gpu_arch arch, size_t d_max, size_t vd_max, sdpa_ocl_config_t& config) {
@@ -769,9 +864,12 @@ bool resolve_tiling(gpu_arch arch, size_t d_max, size_t vd_max, sdpa_ocl_config_
     }
     if (kq_override_requested()) {
         read_kq_override(config);
-        return solve_sv_split(config, vd_max) && tiling_fits_device(arch, d_max, config);
+        if (!solve_sv_split(config, vd_max)) {
+            return false;
+        }
     }
-    return true;
+    apply_grf_override(arch, config);
+    return tiling_fits_device(arch, d_max, config);
 }
 
 // d_max drives the KQ side (the Q/K contraction depth, hence DKS and the query tile), vd_max the S*V side.
@@ -813,12 +911,6 @@ sdpa_ocl_config_t choose_config(gpu_arch arch, const tiling_request& r) {
                         config.kq_sg_per_wg_queries,
                         ") admits no valid S*V split for vd_max=",
                         vd_max);
-        OPENVINO_ASSERT(tiling_fits_device(arch, d_max, config),
-                        "[GPU] sdpa_ocl: the SDPA_OCL_KQ_* override needs ",
-                        slm_bytes(config, d_max),
-                        " B of local memory and ",
-                        config.sg_per_wg() * config.subgroup_size,
-                        " work-items per group, over the device limits");
         // Opt-in: this also runs on every dispatch.
         if (trace_config) {
             std::cout << "[new config] config.kq_sg_tile_keys=" << config.kq_sg_tile_keys << " config.kq_sg_tile_queries=" << config.kq_sg_tile_queries
@@ -828,6 +920,17 @@ sdpa_ocl_config_t choose_config(gpu_arch arch, const tiling_request& r) {
                       << std::endl;
         }
     }
+    apply_grf_override(arch, config);
+    OPENVINO_ASSERT(tiling_fits_device(arch, d_max, config),
+                    "[GPU] sdpa_ocl: the SDPA_OCL_KQ_* / SDPA_OCL_512GRF overrides need ",
+                    slm_bytes(config, d_max),
+                    " B of local memory and ",
+                    config.sg_per_wg(),
+                    " subgroups of ",
+                    config.subgroup_size,
+                    " work-items per group (grf512 ",
+                    config.grf512,
+                    "), over the device limits");
 
     return config;
 }
@@ -1242,10 +1345,9 @@ sdpa_ocl_problem make_problem(const kernel_impl_params& params, bool is_prefill,
     p.d_max = get_d_max(p.k_head_size);
     p.vd_max = get_d_max(p.v_head_size);
     const bool is_pa = params.is_type<paged_attention>();
-    // A 256-token MIXED chunk in 256-key x 32-query workgroups of 16 subgroups is one wave of 256 GRF threads (4 per EU)
-    // up to this many heads.
     const auto& info = params.get_device_info();
-    const bool few_heads = is_pa && !is_prefill && qkv_heads_num(params, 0) * (256 / 32) * 16 <= static_cast<size_t>(info.execution_units_count) * 4;
+    const bool few_heads = is_pa && !is_prefill && sdpa_ocl_pa_mixed_few_heads(qkv_heads_num(params, 0), info.execution_units_count);
+    const bool many_heads = is_pa && !is_prefill && sdpa_ocl_pa_mixed_many_heads(qkv_heads_num(params, 0), info.execution_units_count);
     // Plain-SDPA prefill: a static stage's query / key counts steer the mirror-vs-table tiling policy.
     const bool plain_prefill = !is_pa && is_prefill;
 
@@ -1285,6 +1387,7 @@ sdpa_ocl_problem make_problem(const kernel_impl_params& params, bool is_prefill,
         r.stage = is_prefill ? tiling_stage::plain_prefill : tiling_stage::plain_decode;
     }
     r.few_heads = few_heads;
+    r.many_heads = many_heads;
     r.shape = plain_shape;
     p.tiling = choose_config(info.arch, r);
     return p;
@@ -1976,7 +2079,8 @@ void fill_tiling_info(const sdpa_ocl_config_t& config, size_t d_max, SDPAOclTili
                          config.noncausal_kq_branch,
                          config.plain_decode,
                          config.causal_skip_off,
-                         config.v_i8_convert};
+                         config.v_i8_convert,
+                         config.grf512};
     info.flags = 0;
     for (size_t i = 0; i < sizeof(bits) / sizeof(bits[0]); i++) {
         info.flags |= bits[i] ? (1U << i) : 0U;
@@ -1994,10 +2098,13 @@ std::string SDPAOclGenerator::get_build_options(const kernel_impl_params& params
     extra_options += " -Dcl_intel_global_float_atomic";
     extra_options += " -Dcl_intel_subgroup_matrix_multiply_accumulate";
     extra_options += " -Dcl_intel_subgroup_split_matrix_multiply_accumulate";
-    // 256 GRF halves the threads per EU, so only the tilings that ask for it take it ("Tiling" in the docs);
-    // SDPA_OCL_256GRF=0/1 overrides that. xe_hpg always takes it: its tiles spill at 128 GRF.
-    const bool large_grf = make_problem(params, m_is_prefill, params.is_dynamic()).tiling.large_grf;
-    if (env_int("SDPA_OCL_256GRF", large_grf ? 1 : 0) != 0 || params.get_device_info().arch == gpu_arch::xe_hpg) {
+    // 256 GRF halves the threads per EU, so only the tilings that ask for it take it ("Tiling" in the docs). xe_hpg always
+    // takes it: its tiles spill at 128 GRF. A grf512 tiling (Xe3p) takes 512 GRF instead. The tiling carries the
+    // SDPA_OCL_256GRF / SDPA_OCL_512GRF overrides (apply_grf_override()).
+    const auto tiling = make_problem(params, m_is_prefill, params.is_dynamic()).tiling;
+    if (tiling.grf512) {
+        extra_options += " -cl-intel-512-GRF-per-thread";
+    } else if (tiling.large_grf || params.get_device_info().arch == gpu_arch::xe_hpg) {
         extra_options += " -cl-intel-256-GRF-per-thread";
     }
 
@@ -2026,6 +2133,18 @@ bool SDPAOclGenerator::supports_head_sizes(gpu_arch arch, size_t k_head_size, si
     return solve_tiling(arch, r, config);
 }
 
+// A 256-token MIXED chunk in 256-key x 32-query workgroups of 16 subgroups is one wave of 256 GRF threads (4 per EU)
+// up to this many heads.
+bool sdpa_ocl_pa_mixed_few_heads(size_t heads, size_t eus) {
+    return heads * (256 / 32) * 16 <= eus * 4;
+}
+
+// The same chunk in 128-query workgroups of 16 subgroups gives more than EUs * 2 threads from this many heads on: where
+// sweeps on an Xe3p dGPU found them to pay off ("Tuning by arch" in the docs).
+bool sdpa_ocl_pa_mixed_many_heads(size_t heads, size_t eus) {
+    return heads * (256 / 128) * 16 > eus * 2;
+}
+
 bool sdpa_ocl_describe_tiling(gpu_arch arch, size_t k_head_size, size_t v_head_size, SDPAOclTilingInfo& info) {
     if (k_head_size == 0 || v_head_size == 0 || k_head_size > 512 || v_head_size > 512) {
         return false;
@@ -2050,6 +2169,7 @@ bool sdpa_ocl_describe_tiling(gpu_arch arch, const SDPAOclTilingRequest& request
     r.vd_max = get_d_max(v);
     r.stage = request.stage;
     r.few_heads = request.few_heads;
+    r.many_heads = request.many_heads;
     r.shape.shape_agnostic = request.shape_agnostic;
     r.shape.q_len = request.q_len;
     r.shape.n_keys = request.n_keys;
