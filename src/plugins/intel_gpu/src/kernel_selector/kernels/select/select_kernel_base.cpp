@@ -4,6 +4,7 @@
 
 #include "select_kernel_base.h"
 #include "kernel_selector_utils.h"
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -21,6 +22,12 @@ bool SelectKernelBase::Validate(const Params& p) const {
     }
 
     if (params.inputs.size() != 3) {
+        DO_NOT_USE_THIS_KERNEL(p.layerID);
+    }
+
+    if (std::any_of(params.fused_ops.begin(), params.fused_ops.end(), [this](const auto& fused_op) {
+            return !IsFusedPrimitiveSupported(fused_op);
+        })) {
         DO_NOT_USE_THIS_KERNEL(p.layerID);
     }
 
@@ -157,7 +164,7 @@ KernelsData SelectKernelBase::GetCommonKernelsData(const Params& params) const {
     FillCLKernelData(kernel, dispatchData, params.engineInfo, kernelName, jit, entry_point,
                      "", false, false,
                      (uint32_t)newParams.inputs.size(),
-                     0,
+                     GetFusedPrimitiveInputsCount(params),
                      1,
                      newParams.is_shape_agnostic);
 

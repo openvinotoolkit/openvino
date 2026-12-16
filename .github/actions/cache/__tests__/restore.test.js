@@ -57,12 +57,11 @@ describe('restore', () => {
     // Define test files
     const file1Path = path.join(cacheTmpPath, testFiles[0]);
     fs.writeFileSync(file1Path, 'File 1 contents');
-    tar.c(
+    tar.createSync(
       {
         gzip: true,
         file: cacheFiles[0],
-        cwd: cacheTmpPath,
-        sync: true
+        cwd: cacheTmpPath
       },
       ['.']
     );
@@ -76,12 +75,11 @@ describe('restore', () => {
     //
     const file2Path = path.join(cacheTmpPath, testFiles[1]);
     fs.writeFileSync(file2Path, 'File 2 contents');
-    tar.c(
+    tar.createSync(
       {
         gzip: true,
         file: cacheFiles[1],
-        cwd: cacheTmpPath,
-        sync: true
+        cwd: cacheTmpPath
       },
       ['.']
     );
@@ -94,12 +92,11 @@ describe('restore', () => {
     //
     const file3Path = path.join(cacheTmpPath, testFiles[2]);
     fs.writeFileSync(file3Path, 'File 3 contents');
-    tar.c(
+    tar.createSync(
       {
         gzip: true,
         file: cacheFiles[2],
-        cwd: cacheTmpPath,
-        sync: true
+        cwd: cacheTmpPath
       },
       ['.']
     );
