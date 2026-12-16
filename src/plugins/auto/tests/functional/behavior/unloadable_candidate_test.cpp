@@ -24,11 +24,11 @@ TEST_F(AutoFuncTests, compileSkipsUnloadableAutoCandidate) {
 
 TEST_F(AutoFuncTests, compileSkipsCandidateWithoutPluginEntryPoint) {
     const std::string no_entry_name{"NO_ENTRY_POINT"};
-    // The IR frontend library is loadable but does not export the plugin entry point.
-    OV_ASSERT_NO_THROW(
-        core.register_plugin(ov::util::make_plugin_library_name(ov::test::utils::getExecutableDirectory(),
-                                                                std::string("openvino_ir_frontend") + OV_BUILD_POSTFIX),
-                             no_entry_name));
+    // The core runtime library is always built, is loadable and exports no plugin entry point.
+    const auto lib_path = ov::util::make_plugin_library_name(ov::test::utils::getExecutableDirectory(),
+                                                             std::string("openvino") + OV_BUILD_POSTFIX);
+    ASSERT_TRUE(ov::util::file_exists(lib_path)) << lib_path;
+    OV_ASSERT_NO_THROW(core.register_plugin(lib_path, no_entry_name));
 
     OV_ASSERT_NO_THROW(core.compile_model(model_can_batch, "AUTO:" + no_entry_name + ",MOCK_CPU"));
 }

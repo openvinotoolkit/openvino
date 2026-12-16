@@ -67,7 +67,9 @@ public:
      * in this case, std::map contains multiple entries, each per device.
      * For an `AUTO:` device string, candidates whose plugin is unavailable (cannot be loaded,
      * created, or queried) are omitted from the result so that the remaining candidates are still
-     * reported. Other devices still report such failures.
+     * reported. Query the candidate directly, e.g. `get_versions("GPU")`, to obtain the failure
+     * reason. Other devices still report failures to load, create, or query their plugin; a device
+     * name that is not registered yields no entry.
      *
      * @param device_name Device name to identify a plugin.
      * @return A vector of versions.
