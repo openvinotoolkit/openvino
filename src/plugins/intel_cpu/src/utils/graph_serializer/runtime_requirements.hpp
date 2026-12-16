@@ -26,8 +26,8 @@ static constexpr uint64_t runtime_requirements_max_size = 4096;
  * The descriptor lists what the blob depends on, so that it can be reused on other CPUs when possible:
  *   meta=2.0;ov=<producer version>;arch=<cpu architecture>;caps=<host capabilities>
  *
- * - ov   - <major>.<minor>.<patch> version of the OpenVINO that produced the blob. The major version must equal the
- *          one of the runtime, the minor and patch versions may differ (see is_openvino_version_compatible()).
+ * - ov   - <major>.<minor>.<patch> version of the OpenVINO that produced the blob. The major and minor versions must
+ *          equal the ones of the runtime, the patch version may differ (see is_openvino_version_compatible()).
  * - arch - CPU architecture of the producer. Must match.
  * - caps - host capabilities the graph needs to load and run, derived per CPU node type of each op; each op requires
  *          only what it really uses. "ov." capabilities are checked with the OpenVINO CPU feature detection, "dnnl."
@@ -91,7 +91,7 @@ std::vector<std::string> capabilities_missing_on_producer(const ov::Model& model
 
 /**
  * @brief Checks that an OpenVINO version (<major>.<minor>.<patch>, or a build number
- * <major>.<minor>.<patch>[.<tweak>]-<build info>) has the same major version as the runtime.
+ * <major>.<minor>.<patch>[.<tweak>]-<build info>) has the same major and minor version as the runtime.
  */
 bool is_openvino_version_compatible(std::string_view version);
 
