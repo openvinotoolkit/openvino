@@ -4,7 +4,13 @@
 
 #include "dynamic_quantize_fully_connected.hpp"
 
+#include <algorithm>
+#include <functional>
+#include <limits>
+#include <numeric>
+
 #include "intel_gpu/op/fully_connected_compressed.hpp"
+#include "intel_gpu/primitives/dynamic_quantize.hpp"
 #include "intel_gpu/op/placeholder.hpp"
 #include "ov_ops/dynamic_quantize.hpp"
 
@@ -171,6 +177,48 @@ DynamicQuantizeFullyConnected::DynamicQuantizeFullyConnected(uint64_t group_size
     };
     auto m = std::make_shared<ov::pass::pattern::Matcher>(fully_connected_compressed, "DynamicQuantizeFullyConnected");
     this->register_matcher(m, callback);
+}
+
+// oneDNN has int8-activation kernels for u2 weights on Xe2 and Xe3, measured faster than f16 on both.
+// A u2 FC takes int8 activations only where oneDNN runs it (fully_connected_onednn.hpp): symmetric per-token quantization,
+// NK weights, and scales and zero points in groups along K whose size is a multiple of 32 (the K of one s8 DPAS). The other
+// u2 FC impls (TernOCL, CM, the reference OCL kernel) need f16 activations. Statically shaped small batches (a separate decode
+// model) keep f16 too, as the runtime threshold (dynamic_quantize.cpp) applies to dynamic shapes only.
+bool DynamicQuantizeFullyConnected::u2_fc_takes_int8_activations(const op::FullyConnectedCompressed& fc,
+                                                                 cldnn::gpu_arch arch,
+                                                                 uint64_t group_size,
+                                                                 bool asymmetric,
+                                                                 uint64_t threshold) {
+    if (!cldnn::one_of(arch, {cldnn::gpu_arch::xe2, cldnn::gpu_arch::xe3}) || asymmetric || group_size != std::numeric_limits<uint64_t>::max() ||
+        fc.get_weights_layout() != op::FcWeightsLayout::NK || fc.get_input_size() < 5) {
+        return false;
+    }
+    const auto& weights = fc.get_input_partial_shape(1);
+    if (!weights.is_static() || weights.size() != 2) {
+        return false;
+    }
+    const auto n = weights[0].get_length();
+    const auto k = weights[1].get_length();
+    // [N, G] when transposed, [G, N] otherwise
+    for (const auto& [idx, transposed] : {std::pair{3, fc.get_transpose_b_scale()}, std::pair{4, fc.get_transpose_b_zp()}}) {
+        const auto& param = fc.get_input_partial_shape(idx);
+        if (!param.is_static() || param.size() != 2 || param[transposed ? 0 : 1].get_length() != n) {
+            return false;
+        }
+        const auto groups = param[transposed ? 1 : 0].get_length();
+        if (groups < 2 || k % groups != 0 || (k / groups) % 32 != 0) {
+            return false;
+        }
+    }
+    const auto& activations = fc.get_input_partial_shape(0);
+    if (activations.is_static()) {
+        const auto shape = activations.to_shape();
+        const auto rows = std::accumulate(shape.begin(), shape.end() - 1, uint64_t{1}, std::multiplies<>());
+        if (rows <= std::max<uint64_t>(threshold, cldnn::u2_dynamic_quantization_threshold)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 }  // namespace ov::intel_gpu

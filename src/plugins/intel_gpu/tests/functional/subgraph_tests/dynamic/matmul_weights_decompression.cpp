@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include <cstdlib>
 #include <optional>
 
 #include "common_test_utils/ov_tensor_utils.hpp"
@@ -267,7 +268,8 @@ protected:
             const auto arch = core->get_property(targetDevice, ov::device::architecture);
 #ifdef ENABLE_ONEDNN_FOR_GPU
             const auto pos = arch.find("arch=v");
-            const int ip_major = pos == std::string::npos ? 0 : std::stoi(arch.substr(pos + 6));
+            // 0 for an unknown format: no DynamicQuantize is then expected, so the eligible cases fail on Xe2 and Xe3
+            const auto ip_major = pos == std::string::npos ? 0 : std::strtol(arch.c_str() + pos + 6, nullptr, 10);
             const bool grouped_zp = std::get<5>(test_param) == ov::test::utils::DecompressionType::full && shape_params.weights_group_size > 0 &&
                                     shape_params.weights_group_size % 32 == 0;
             const bool per_token = std::get<10>(test_param) == std::numeric_limits<uint64_t>::max();
