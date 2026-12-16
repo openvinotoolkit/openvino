@@ -13,7 +13,7 @@
 
 #include "intel_npu/utils/zero/zero_api.hpp"
 #include "intel_npu/utils/zero/zero_context.hpp"
-#include "intel_npu/utils/zero/zero_ddi_tables.hpp"
+#include "intel_npu/utils/zero/zero_ext_tables.hpp"
 
 // ZeroDriver talks to level zero through the ZeroApi instance. The tests put their own functions in the instance (and
 // put the original ones back), so the driver the plugin looks for, its extensions and the extension tables are all
@@ -187,22 +187,22 @@ protected:
 
 TEST_F(ZeroDriverStubbedTest, TablesAreCreatedForTheExtensionsTheDriverHas) {
     const ZeroDriver driver;
-    const auto tables = driver.getDdiTables();
+    const auto tables = driver.getExtTables();
 
     ASSERT_NE(tables, nullptr);
     EXPECT_EQ(driver.getHandle(), static_cast<void*>(kDriverHandle));
-    EXPECT_EQ(tables->getGraph()->getImpl(), &g.graphImpl);
-    EXPECT_EQ(tables->getCommandQueue()->getImpl(), &g.commandQueueImpl);
-    EXPECT_NE(tables->getProfiling(), nullptr);
+    EXPECT_EQ(tables->getGraphExt()->getImpl(), &g.graphImpl);
+    EXPECT_EQ(tables->getCommandQueueExt()->getImpl(), &g.commandQueueImpl);
+    EXPECT_NE(tables->getProfilingExt(), nullptr);
 }
 
 TEST_F(ZeroDriverStubbedTest, TablesGetTheNegotiatedVersions) {
     const ZeroDriver driver;
-    const auto tables = driver.getDdiTables();
+    const auto tables = driver.getExtTables();
 
     // the driver is behind the plugin: the table has what the driver has
-    EXPECT_EQ(tables->getGraph()->version(), ZE_MAKE_VERSION(1, 16));
-    EXPECT_EQ(tables->getCommandQueue()->version(), ZE_MAKE_VERSION(1, 0));
+    EXPECT_EQ(tables->getGraphExt()->version(), ZE_MAKE_VERSION(1, 16));
+    EXPECT_EQ(tables->getCommandQueueExt()->version(), ZE_MAKE_VERSION(1, 0));
     EXPECT_EQ(driver.getExtensionVersion(ZE_GRAPH_EXT_NAME), ZE_MAKE_VERSION(1, 16));
 }
 
@@ -214,14 +214,14 @@ TEST_F(ZeroDriverStubbedTest, TablesFollowTheVersionsTheTestAsksFor) {
     const ZeroDriver driver(targets);
 
     // the driver is ahead of the plugin: the table has what the plugin asked for
-    EXPECT_EQ(driver.getDdiTables()->getGraph()->version(), ZE_MAKE_VERSION(1, 11));
+    EXPECT_EQ(driver.getExtTables()->getGraphExt()->version(), ZE_MAKE_VERSION(1, 11));
 }
 
 TEST_F(ZeroDriverStubbedTest, MissingExtensionGetsATableWithVersionZero) {
     const ZeroDriver driver;
 
     EXPECT_FALSE(driver.isContextExtSupported());
-    EXPECT_EQ(driver.getDdiTables()->getContext()->version(), 0u);
+    EXPECT_EQ(driver.getContextExt()->version(), 0u);
     EXPECT_TRUE(driver.isCommandQueueExtSupported());
 }
 
@@ -230,7 +230,7 @@ TEST_F(ZeroDriverStubbedTest, MissingProfilingExtensionGetsATableWhoseFunctionsT
     ASSERT_EQ(std::string(g.extensions.back().name), std::string(ZE_COMMAND_QUEUE_NPU_EXT_NAME));
 
     const ZeroDriver driver;
-    const auto profiling = driver.getDdiTables()->getProfiling();
+    const auto profiling = driver.getExtTables()->getProfilingExt();
 
     EXPECT_EQ(profiling->version(), 0u);
     EXPECT_FALSE(driver.isExtensionSupported(ZE_PROFILING_DATA_EXT_NAME));
@@ -240,13 +240,13 @@ TEST_F(ZeroDriverStubbedTest, MissingProfilingExtensionGetsATableWhoseFunctionsT
 
 TEST_F(ZeroDriverStubbedTest, TablesStayValidAfterTheDriverIsGone) {
     auto driver = std::make_unique<ZeroDriver>();
-    const auto tables = driver->getDdiTables();
-    const auto graph = tables->getGraph();
+    const auto tables = driver->getExtTables();
+    const auto graph = tables->getGraphExt();
 
     driver.reset();
 
     EXPECT_EQ(graph->version(), ZE_MAKE_VERSION(1, 16));
-    EXPECT_EQ(tables->getCommandQueue()->version(), ZE_MAKE_VERSION(1, 0));
+    EXPECT_EQ(tables->getCommandQueueExt()->version(), ZE_MAKE_VERSION(1, 0));
 }
 
 TEST_F(ZeroDriverStubbedTest, EachTableKeepsTheLoaderLoaded) {
@@ -254,7 +254,7 @@ TEST_F(ZeroDriverStubbedTest, EachTableKeepsTheLoaderLoaded) {
     std::shared_ptr<ze_graph_dditable_ext_curr_t> graph;
     {
         const ZeroDriver driver;
-        graph = driver.getDdiTables()->getGraph();
+        graph = driver.getExtTables()->getGraphExt();
     }
 
     // only the graph table is left, and it still holds the loader
@@ -266,8 +266,8 @@ TEST_F(ZeroDriverStubbedTest, EachTableKeepsTheLoaderLoaded) {
 TEST_F(ZeroDriverStubbedTest, EveryAskGivesTheSameTables) {
     const ZeroDriver driver;
 
-    EXPECT_EQ(driver.getDdiTables(), driver.getDdiTables());
-    EXPECT_EQ(driver.getDdiTables()->getGraph(), driver.getDdiTables()->getGraph());
+    EXPECT_EQ(driver.getExtTables(), driver.getExtTables());
+    EXPECT_EQ(driver.getExtTables()->getGraphExt(), driver.getExtTables()->getGraphExt());
 }
 
 TEST_F(ZeroDriverStubbedTest, MissingGraphExtensionIsRejected) {
@@ -286,7 +286,7 @@ TEST_F(ZeroDriverStubbedTest, ContextIsCreatedOnTheDriverAndDestroyedWithIt) {
     g.extensions.push_back(makeExtension(ZE_CONTEXT_NPU_EXT_NAME, ZE_MAKE_VERSION(1, 0)));
     const auto driver = std::make_shared<ZeroDriver>();
     {
-        const intel_npu::ZeroContext context(driver);
+        const intel_npu::ZeroContext context(driver, driver->getContextExt());
 
         EXPECT_EQ(g.contextDriver, kDriverHandle);
         EXPECT_EQ(context.getHandle(), reinterpret_cast<void*>(0xC0));
@@ -299,7 +299,7 @@ TEST_F(ZeroDriverStubbedTest, ContextIsCreatedOnTheDriverAndDestroyedWithIt) {
 
 TEST_F(ZeroDriverStubbedTest, ContextReadsTheMemorySizesThroughTheGraphTable) {
     const auto driver = std::make_shared<ZeroDriver>();
-    const intel_npu::ZeroContext context(driver);
+    const intel_npu::ZeroContext context(driver, driver->getContextExt());
 
     EXPECT_EQ(context.getAllocMemSize(), 111u);
     EXPECT_EQ(context.getTotalMemSize(), 222u);
@@ -308,7 +308,7 @@ TEST_F(ZeroDriverStubbedTest, ContextReadsTheMemorySizesThroughTheGraphTable) {
 TEST_F(ZeroDriverStubbedTest, ContextReportsTheLegacyMemoryLimitForAnOldGraphExtension) {
     g.extensions[0] = makeExtension(ZE_GRAPH_EXT_NAME, ZE_MAKE_VERSION(1, 5));
     const auto driver = std::make_shared<ZeroDriver>();
-    const intel_npu::ZeroContext context(driver);
+    const intel_npu::ZeroContext context(driver, driver->getContextExt());
 
     EXPECT_EQ(context.getTotalMemSize(), 2147483648u);
 }
@@ -316,7 +316,7 @@ TEST_F(ZeroDriverStubbedTest, ContextReportsTheLegacyMemoryLimitForAnOldGraphExt
 TEST_F(ZeroDriverStubbedTest, ContextSetsTheOptionsThroughTheContextTable) {
     g.extensions.push_back(makeExtension(ZE_CONTEXT_NPU_EXT_NAME, ZE_MAKE_VERSION(1, 0)));
     const auto driver = std::make_shared<ZeroDriver>();
-    intel_npu::ZeroContext context(driver);
+    intel_npu::ZeroContext context(driver, driver->getContextExt());
 
     context.setOptions(0x5);
     EXPECT_EQ(g.contextOptions, 0x5u);

@@ -20,16 +20,14 @@ namespace intel_npu {
  * when it is called, it never calls a null pointer. Only the table of an extension that was never created (a test that
  * did not fill it) makes a getter throw.
  */
-class IDdiTables {
+class IExtTables {
 public:
-    virtual std::shared_ptr<ze_graph_dditable_ext_curr_t> getGraph() const = 0;
-    virtual std::shared_ptr<ze_command_queue_npu_dditable_ext_curr_t> getCommandQueue() const = 0;
-    virtual std::shared_ptr<ze_graph_profiling_dditable_ext_curr_t> getProfiling() const = 0;
-    virtual std::shared_ptr<ze_driver_npu_dditable_ext_curr_t> getDriver() const = 0;
-    virtual std::shared_ptr<ze_context_npu_dditable_ext_curr_t> getContext() const = 0;
+    virtual std::shared_ptr<ze_graph_dditable_ext_curr_t> getGraphExt() const = 0;
+    virtual std::shared_ptr<ze_command_queue_npu_dditable_ext_curr_t> getCommandQueueExt() const = 0;
+    virtual std::shared_ptr<ze_graph_profiling_dditable_ext_curr_t> getProfilingExt() const = 0;
 
 protected:
-    virtual ~IDdiTables() = default;
+    virtual ~IExtTables() = default;
 };
 
 }  // namespace intel_npu

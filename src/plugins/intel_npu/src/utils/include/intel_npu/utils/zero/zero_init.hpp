@@ -48,17 +48,17 @@ public:
     inline ze_context_handle_t getContext() const {
         return static_cast<ze_context_handle_t>(_context->getHandle());
     }
-    inline std::shared_ptr<IDdiTables> getDdiTables() const {
-        return _driver->getDdiTables();
+    inline std::shared_ptr<IExtTables> getExtTables() const {
+        return _driver->getExtTables();
     }
     inline ze_graph_dditable_ext_curr_t& getGraphDdiTable() const {
-        return *_driver->getDdiTables()->getGraph();
+        return *_driver->getExtTables()->getGraphExt();
     }
     inline ze_command_queue_npu_dditable_ext_curr_t& getCommandQueueDdiTable() const {
-        return *_driver->getDdiTables()->getCommandQueue();
+        return *_driver->getExtTables()->getCommandQueueExt();
     }
     inline ze_graph_profiling_dditable_ext_curr_t& getProfilingDdiTable() const {
-        return *_driver->getDdiTables()->getProfiling();
+        return *_driver->getExtTables()->getProfilingExt();
     }
     inline uint32_t getDriverVersion() const {
         return _driver->getDriverVersion();

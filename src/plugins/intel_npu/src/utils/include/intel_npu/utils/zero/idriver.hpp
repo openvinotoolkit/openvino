@@ -9,7 +9,7 @@
 
 namespace intel_npu {
 
-class IDdiTables;
+class IExtTables;
 
 /**
  * @brief The NPU driver, described without any level zero type.
@@ -35,7 +35,7 @@ public:
      * @brief The extension tables of the driver. They are described by their own interface, which is the only place
      * where the level zero types are needed, so this header stays free of them.
      */
-    virtual std::shared_ptr<IDdiTables> getDdiTables() const = 0;
+    virtual std::shared_ptr<IExtTables> getExtTables() const = 0;
 
 protected:
     virtual ~IDriver() = default;

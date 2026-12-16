@@ -11,7 +11,7 @@
 #include <string>
 
 #include "intel_npu/utils/logger/logger.hpp"
-#include "intel_npu/utils/zero/iddi_tables.hpp"
+#include "intel_npu/utils/zero/iext_tables.hpp"
 #include "intel_npu/utils/zero/idevice.hpp"
 #include "intel_npu/utils/zero/idriver.hpp"
 #include "intel_npu/utils/zero/zero_types.hpp"

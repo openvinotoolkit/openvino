@@ -11,7 +11,7 @@
 
 #include "intel_npu/utils/zero/idriver.hpp"
 #include "intel_npu/utils/zero/zero_api.hpp"
-#include "intel_npu/utils/zero/zero_ddi_tables.hpp"
+#include "intel_npu/utils/zero/zero_ext_tables.hpp"
 
 // ZeroDevice asks the driver through the IDriver interface and the extension tables it is given, and it calls the level
 // zero functions through the ZeroApi instance. The tests put their own functions in the instance (and put the original
@@ -19,7 +19,7 @@
 
 namespace {
 
-using ::intel_npu::ZeroDdiTables;
+using ::intel_npu::ZeroExtTables;
 using ::intel_npu::ZeroDevice;
 
 constexpr uint32_t kDeviceId3720 = 0x7D1D;
@@ -120,12 +120,12 @@ public:
         return false;
     }
 
-    std::shared_ptr<intel_npu::IDdiTables> getDdiTables() const override {
+    std::shared_ptr<intel_npu::IExtTables> getExtTables() const override {
         return tables;
     }
 
     uint32_t apiVersion = ZE_MAKE_VERSION(1, 11);
-    std::shared_ptr<intel_npu::IDdiTables> tables;
+    std::shared_ptr<intel_npu::IExtTables> tables;
 };
 
 class ZeroDeviceStubbedTest : public ::testing::Test {
@@ -151,7 +151,7 @@ protected:
         _driver = std::make_shared<FakeDriver>();
         _graphImpl = {};
         _graphImpl.pfnDeviceGetGraphProperties = stubGetGraphProperties;
-        _tables = std::make_shared<ZeroDdiTables>(_api);
+        _tables = std::make_shared<ZeroExtTables>(_api);
         _tables->graph = std::make_shared<ze_graph_dditable_ext_decorator>(&_graphImpl, ZE_MAKE_VERSION(1, 11));
         _driver->tables = _tables;
     }
@@ -174,7 +174,7 @@ protected:
 
     std::shared_ptr<FakeDriver> _driver;
     ze_graph_dditable_ext_t _graphImpl = {};
-    std::shared_ptr<ZeroDdiTables> _tables;
+    std::shared_ptr<ZeroExtTables> _tables;
 };
 
 }  // namespace

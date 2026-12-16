@@ -229,7 +229,7 @@ IDevice::CompilerProperties ZeroDevice::getCompilerProperties() const {
     compiler_properties.stype = ZE_STRUCTURE_TYPE_DEVICE_GRAPH_PROPERTIES;
     THROW_ON_FAIL_FOR_LEVELZERO(
         "pfnDeviceGetGraphProperties",
-        _driver->getDdiTables()->getGraph()->pfnDeviceGetGraphProperties(_device_handle, &compiler_properties));
+        _driver->getExtTables()->getGraphExt()->pfnDeviceGetGraphProperties(_device_handle, &compiler_properties));
 
     _compiler_properties = CompilerProperties{compiler_properties.compilerVersion.major,
                                               compiler_properties.compilerVersion.minor,

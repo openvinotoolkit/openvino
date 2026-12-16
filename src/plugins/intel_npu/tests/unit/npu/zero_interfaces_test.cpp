@@ -58,7 +58,7 @@ public:
     bool isExternalMemoryMappingSupported() const override {
         return false;
     }
-    std::shared_ptr<::intel_npu::IDdiTables> getDdiTables() const override {
+    std::shared_ptr<::intel_npu::IExtTables> getExtTables() const override {
         return nullptr;
     }
 

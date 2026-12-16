@@ -15,7 +15,7 @@
 #include "intel_npu/utils/logger/logger.hpp"
 #include "intel_npu/utils/zero/idriver.hpp"
 #include "intel_npu/utils/zero/zero_api.hpp"
-#include "intel_npu/utils/zero/zero_ddi_tables.hpp"
+#include "intel_npu/utils/zero/zero_ext_tables.hpp"
 #include "intel_npu/utils/zero/zero_types.hpp"
 
 namespace intel_npu {
@@ -69,8 +69,16 @@ public:
     /**
      * @brief The extension tables, shared with the components that call the extension functions.
      */
-    std::shared_ptr<IDdiTables> getDdiTables() const override {
-        return _ddi_tables;
+    std::shared_ptr<IExtTables> getExtTables() const override {
+        return _ext_tables;
+    }
+    /**
+     * @brief The context extension table. Only the context uses it, so it is not part of IExtTables, the creator of
+     * the context takes it from here and gives it to the context.
+     */
+    std::shared_ptr<ze_context_npu_dditable_ext_curr_t> getContextExt() const {
+        OPENVINO_ASSERT(_ext_tables->context != nullptr, "The context extension table is not available");
+        return _ext_tables->context;
     }
     inline uint32_t getDriverVersion() const override {
         return _driver_properties.driverVersion;
@@ -119,7 +127,7 @@ private:
     // The value is the negotiated version: the plugin target version, or an older version if the driver doesn't
     // support the target one. Extensions with a major version different from the plugin target are not stored.
     std::map<std::string, uint32_t, std::less<>> _supported_extensions;
-    std::shared_ptr<ZeroDdiTables> _ddi_tables;
+    std::shared_ptr<ZeroExtTables> _ext_tables;
 
     ze_api_version_t _ze_drv_api_version = {};
     ze_driver_properties_t _driver_properties = {};

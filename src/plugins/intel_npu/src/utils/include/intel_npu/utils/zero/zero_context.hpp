@@ -23,7 +23,12 @@ namespace intel_npu {
  */
 class ZeroContext final : public IContext {
 public:
-    explicit ZeroContext(const std::shared_ptr<IDriver>& driver);
+    /**
+     * @param driver The driver the context is created on. It gives the graph extension table.
+     * @param contextExtTable The table of the context extension, used to set the options of the context.
+     */
+    ZeroContext(const std::shared_ptr<IDriver>& driver,
+                const std::shared_ptr<ze_context_npu_dditable_ext_curr_t>& contextExtTable);
 
     ZeroContext(const ZeroContext&) = delete;
     ZeroContext& operator=(const ZeroContext&) = delete;
@@ -68,6 +73,7 @@ private:
     void destroyLocked();
 
     std::shared_ptr<IDriver> _driver;
+    std::shared_ptr<ze_context_npu_dditable_ext_curr_t> _context_ext_table;
 
     std::atomic<ze_context_handle_t> _context{nullptr};
     uint32_t _context_options = 0;
