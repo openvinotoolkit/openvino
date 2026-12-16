@@ -94,8 +94,8 @@ bool query_register_file_size_option_supported(cldnn::engine& e, const cldnn::Ex
 }
 
 bool check_cm_jit_support(cldnn::engine& e, const cldnn::ExecutionConfig& config) {
-    // HW-free compilation doesn't support CM kernels
-    if (e.is_hw_free())
+    // HW-free compilation doesn't support CM kernels, so its blob is imported without them too
+    if (e.is_hw_free() || config.get_offline_compile())
         return false;
 
     // Even though CM frontend is a component of Intel GPU driver on Windows, the version
