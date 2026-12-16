@@ -125,6 +125,18 @@ TEST_P(ZeroMemPoolTests, GetZeroMemoryData) {
     ::operator delete(data, std::align_val_t(4096));
 }
 
+TEST_P(ZeroMemPoolTests, AllocationExceedingMaxMemAllocSizeThrows) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED()
+
+    const uint64_t maxAllocSize = init_struct->getMaxMemAllocSize();
+    const size_t oversizedBytes = static_cast<size_t>(maxAllocSize) + 4096;
+
+    OV_EXPECT_THROW_HAS_SUBSTRING(
+        ::intel_npu::zero_mem::allocate_memory(init_struct, oversizedBytes, 4096),
+        ov::Exception,
+        "exceeds the driver's maximum single allocation size");
+}
+
 TEST_P(ZeroMemPoolTests, MultiThreadingReUseAlreadyAllocatedImportedMemory) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
 

@@ -31,6 +31,12 @@ ZeroContext::ZeroContext(const std::shared_ptr<IDriver>& driver,
 
 uint64_t ZeroContext::getAllocMemSize() const {
     const auto graph_table = _driver->getExtTables()->getGraphExt();
+    // pfnQueryContextMemory was only added to the graph extension in version 1.5; calling it on an older driver
+    // would invoke an unimplemented/null function pointer.
+    if (_driver->getExtensionVersion(ZE_GRAPH_EXT_NAME) < ZE_MAKE_VERSION(1, 5)) {
+        return 0;
+    }
+
     ze_graph_memory_query_t query{};
     ze_result_t result = graph_table->pfnQueryContextMemory(_context.load(), ZE_GRAPH_QUERY_MEMORY_DDR, &query);
     THROW_ON_FAIL_FOR_LEVELZERO_EXT("pfnQueryContextMemory", result, *graph_table);
@@ -42,13 +48,20 @@ uint64_t ZeroContext::getTotalMemSize() const {
 #define LEGACY_MAX_MEM_ALLOC_SIZE_BYTES (2147483648)  // 2GB in base-2
 
     const auto graph_table = _driver->getExtTables()->getGraphExt();
+    // For drivers with graph_extension < 1.9 we report fixed 2GB max allocation size (old drivers don't support more)
+    // For drivers with graph_extension > 1.9 we report the value they return
+    const uint32_t graph_ext_version = graph_table->version();
+
+    // pfnQueryContextMemory was only added to the graph extension in version 1.5; calling it on an older driver
+    // would invoke an unimplemented/null function pointer, so skip straight to the legacy fallback.
+    if (graph_ext_version < ZE_MAKE_VERSION(1, 5)) {
+        return LEGACY_MAX_MEM_ALLOC_SIZE_BYTES;
+    }
+
     ze_graph_memory_query_t query{};
     ze_result_t result = graph_table->pfnQueryContextMemory(_context.load(), ZE_GRAPH_QUERY_MEMORY_DDR, &query);
     THROW_ON_FAIL_FOR_LEVELZERO_EXT("pfnQueryContextMemory", result, *graph_table);
 
-    // For drivers with graph_extension < 1.9 we report fixed 2GB max allocation size (old drivers don't support more)
-    // For drivers with graph_extension > 1.9 we report the value they return
-    const uint32_t graph_ext_version = graph_table->version();
     if (graph_ext_version >= ZE_MAKE_VERSION(1, 9)) {
         // we are safe here, can return the value directly from driver
         return query.total;
@@ -67,7 +80,10 @@ uint64_t ZeroContext::getTotalMemSize() const {
 }
 
 bool ZeroContext::isTotalMemSizeAggregateBudget() const {
-    const uint32_t graph_ext_version = _driver->getExtensionVersion(ZE_GRAPH_EXT_NAME);
+    const auto graph_table = _driver->getExtTables()->getGraphExt();
+    // For drivers with graph_extension < 1.9 we report fixed 2GB max allocation size (old drivers don't support more)
+    // For drivers with graph_extension > 1.9 we report the value they return
+    const uint32_t graph_ext_version = graph_table->version();
     if (graph_ext_version >= ZE_MAKE_VERSION(1, 9)) {
         return true;
     }
