@@ -1189,7 +1189,8 @@ JitConstants MakeActivationJitConstants(ActivationFunction activation_function,
 
     const JitTerm one{type_handler("", "_VAL_ONE")};
     const JitTerm zero{type_handler("", "_VAL_ZERO")};
-    const JitTerm input{"input"};
+    // Parenthesized macro parameter: kernels pass expressions such as ACTIVATION(acc + bias, ...).
+    const JitTerm input{"(input)"};
     auto max_func = [type_handler](const JitTerm& lhs,
                                    const JitTerm& rhs) -> JitTerm {
         JitTerm jit_term{"(" + type_handler("", "_MAX_FUNC") + "(" + lhs.str() + ", " + rhs.str() + "))"};
@@ -1271,7 +1272,7 @@ JitConstants MakeActivationJitConstants(ActivationFunction activation_function,
             break;
         }
         case ActivationFunction::SQUARE:
-            jitConstants.AddConstant(MakeJitConstant(macro_def, "(input*input)"));
+            jitConstants.AddConstant(MakeJitConstant(macro_def, (input * input).str()));
             break;
         case ActivationFunction::SQRT:
             jitConstants.AddConstant(MakeJitConstant(macro_def, "(sqrt(input))"));
@@ -1338,7 +1339,7 @@ JitConstants MakeActivationJitConstants(ActivationFunction activation_function,
             }
             break;
         case ActivationFunction::NEGATIVE:
-            jitConstants.AddConstant(MakeJitConstant(macro_def, "(-input)"));
+            jitConstants.AddConstant(MakeJitConstant(macro_def, neg(input).str()));
             break;
         case ActivationFunction::ERF:
             jitConstants.AddConstant(MakeJitConstant(macro_def, erf(input).str()));
