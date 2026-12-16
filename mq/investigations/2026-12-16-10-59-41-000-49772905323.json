@@ -1,0 +1,46 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-16-10-59-41-000-49772905323",
+  "timestamp": "2026-12-16T10:59:41Z",
+  "run_id": "49772905323",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49772905323",
+  "workflow_name": "Clang-tidy static analysis (Ubuntu 24.04, Python 3.12, Clang-18, Clang-tidy-18)",
+  "pr_number": "41101",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41101",
+  "author": "PrashantTakale369",
+  "category": "Code Issue",
+  "title": "Build fails: undeclared OV_CAPTURE_CPY_AND_THIS lambda capture (fuse_moe_scatter_reduce.cpp)",
+  "signature": "'OV_CAPTURE_CPY_AND_THIS' was not declared in this scope|Code Issue",
+  "signature_hash": "dd17ac9a421ab56a",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build-gpu / Build",
+      "conclusion": "failure",
+      "symptom": "clang-tidy-enabled CMake build of openvino_intel_gpu_plugin fails in transformations/fuse_moe_scatter_reduce.cpp with undeclared OV_CAPTURE_CPY_AND_THIS and cascading cannot-be-implicitly-captured errors; ninja stops"
+    },
+    {
+      "name": "ci/gha_overall_status_clang_tidy",
+      "conclusion": "failure",
+      "symptom": "aggregate status job fails because Build-gpu / Build failed (exit code 1)"
+    }
+  ],
+  "key_errors": [
+    "/__w/openvino/openvino/openvino/src/plugins/intel_gpu/src/plugin/transformations/fuse_moe_scatter_reduce.cpp:40:43: error: use of undeclared identifier 'OV_CAPTURE_CPY_AND_THIS' [clang-diagnostic-error]",
+    "/__w/openvino/openvino/openvino/src/plugins/intel_gpu/src/plugin/transformations/fuse_moe_scatter_reduce.cpp:42:13: error: 'this' cannot be implicitly captured in this context [clang-diagnostic-error]",
+    "/__w/openvino/openvino/openvino/src/plugins/intel_gpu/src/plugin/transformations/fuse_moe_scatter_reduce.cpp:46:84: error: variable 'data_m' cannot be implicitly captured in a lambda with no capture-default specified [clang-diagnostic-error]",
+    "Error while processing /__w/openvino/openvino/openvino/src/plugins/intel_gpu/src/plugin/transformations/fuse_moe_scatter_reduce.cpp.",
+    "ninja: build stopped: cannot make progress due to previous errors.",
+    "##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "The failing file src/plugins/intel_gpu/src/plugin/transformations/fuse_moe_scatter_reduce.cpp is not part of PR #41101, whose two changed files are under src/plugins/intel_cpu. The file is absent from the local checkout (e2d6ccb1) and is not found on refs/heads/master through the GitHub contents API, so it entered this merge-queue batch through another change. Its matcher callback at line 40 uses the capture list [OV_CAPTURE_CPY_AND_THIS], a macro that is not defined anywhere in the source tree (grep of src/ finds no definition or use). Clang rejects the lambda, and the cascading cannot-be-implicitly-captured errors stop the -Werror build with clang-tidy enabled. The error is deterministic and not transient. It matches pattern dd17ac9a421ab56a, which now has 32 occurrences.",
+  "reproduction_steps": "Configure with -DENABLE_CLANG_TIDY=ON using clang-tidy-18 on Ubuntu 24.04 and build target openvino_intel_gpu_plugin from a tree that contains fuse_moe_scatter_reduce.cpp but no definition of OV_CAPTURE_CPY_AND_THIS. Check with: git grep -n OV_CAPTURE_CPY_AND_THIS -- src (no hits in the failing state).",
+  "recommended_actions": [
+    "Do not re-run the job or call remediate_transient_failure: the failure is a deterministic clang-diagnostic-error and a restart cannot fix it.",
+    "Identify the change that added src/plugins/intel_gpu/src/plugin/transformations/fuse_moe_scatter_reduce.cpp (the merge-group head 62f84424571532a2b41cf5b7822a1a7295384047 contains it; the sandbox cannot read its history) and replace the [OV_CAPTURE_CPY_AND_THIS] capture with an explicit capture list such as [=, this].",
+    "Rebase that change and re-queue it, or remove it from the merge-queue batch until fixed.",
+    "Before merging GPU transformation changes, run git grep -n OV_CAPTURE_CPY_AND_THIS -- src and confirm there are no hits."
+  ],
+  "prevention_strategies": "Run the clang-tidy GPU build on the merge-queue base as well as on each PR so that broken files from other queued PRs are caught early. Do not use undefined helper macros in matcher callbacks; use explicit capture lists.",
+  "historical_context": "Pattern dd17ac9a421ab56a has now recorded 32 occurrences, first seen 2026-12-09, on Windows, Linux clang-tidy, manylinux, RISC-V, WebAssembly and Android jobs across many PRs. No resolution is recorded in memory. Related patterns: ccd816b048b85b86 (implicit this capture in matcher_pass_callback lambdas in the GPU plugin, count 2) and a4282c65071120e2 (clang-tidy braces errors in GPU prepare_primitive_fusing, count 6)."
+}
