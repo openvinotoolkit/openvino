@@ -35,8 +35,8 @@ static constexpr Property<bool> enable_runtime_fallback{"ENABLE_RUNTIME_FALLBACK
  * after the actual device is ready, to populate their cache blobs for faster device switching.
  * Disables ov::intel_auto::enable_startup_fallback and ov::intel_auto::enable_runtime_fallback.
  * Requires ov::cache_dir or ov::cache_path: compiling the model throws when no candidate device has one.
- * Every candidate must have a cache location and must support model caching: a device listed in
- * ov::device::priorities or in the device string which is not makes compiling the model throw, an
+ * Every candidate must have a cache location and must support model caching. A device listed in
+ * ov::device::priorities or in the device string which does not makes compiling the model throw; an
  * AUTO-discovered one is dropped from the candidates, and the option has no effect when none is left.
  * Ignored in cumulative throughput mode, with a single candidate, or when ov::cache_blob_id is set.
  * In dynamic device selection, only the active device keeps its compiled model; an inactive device is reloaded from
