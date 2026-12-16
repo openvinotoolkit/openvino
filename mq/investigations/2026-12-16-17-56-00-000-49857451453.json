@@ -1,0 +1,33 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-16-17-56-00-000-49857451453",
+  "timestamp": "2026-12-16T17:56:00Z",
+  "run_id": "49857451453",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49857451453",
+  "workflow_name": "Manylinux 2_28",
+  "pr_number": "41000",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41000",
+  "author": "v-Golubev",
+  "category": "Dependencies",
+  "title": "Docs Python snippets fail: convert_model needs example_input under torch 2.16 default dynamo",
+  "signature": "example_input is required when dynamo=True; pass dynamo=False to use TorchScript.|Dependencies",
+  "signature_hash": "114fc1f4eeeb0820",
+  "confidence": "High",
+  "failed_jobs": [
+    {"name": "Python API tests - Python 3.13 / Python API tests", "conclusion": "failure", "symptom": "Docs Python snippets: ov_extensions.py convert_model raises example_input is required when dynamo=True"},
+    {"name": "Python API tests - Python 3.12 / Python API tests", "conclusion": "failure", "symptom": "Docs Python snippets: same error"},
+    {"name": "Python API tests - Python 3.11 / Python API tests", "conclusion": "failure", "symptom": "Docs Python snippets: same error"}
+  ],
+  "key_errors": [
+    "docs/articles_en/assets/snippets/ov_extensions.py, line 84: ov_model = convert_model(input_model=model, extension=[hardtanh_ext])",
+    "openvino.tools.ovc.error.Error: example_input is required when dynamo=True; pass dynamo=False to use TorchScript."
+  ],
+  "root_cause": "The docs snippets step pip-installs the latest torch (2.16.0+cpu), where torch.onnx/ovc defaults to dynamo=True. ov_extensions.py calls convert_model on a torch model without example_input, which ovc now rejects. Unrelated to PR changes (transformations/CPU/GPU/GGUF C++ files); same signature already seen on other PRs.",
+  "reproduction_steps": "pip install torch==2.16.0 and run docs/articles_en/assets/snippets/main.py against an OpenVINO build.",
+  "recommended_actions": [
+    "Pass example_input (or dynamo=False) in docs/articles_en/assets/snippets/ov_extensions.py line 84 convert_model call",
+    "Pin torch version in the docs snippets step until snippets are updated"
+  ],
+  "prevention_strategies": "Pin torch in CI docs snippets step and bump deliberately.",
+  "historical_context": "Pattern 114fc1f4eeeb0820 seen 4 times earlier today on other PRs."
+}
