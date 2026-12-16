@@ -209,20 +209,10 @@ jobs:
 
       - name: Install ccache (ARM64)
         if: ${{ inputs.target-arch == 'arm64' }}
-        env:
-          CCACHE_VERSION: '4.14.4'
-          CCACHE_ZIP_SHA256: e69a95ddc9772eb14dda60fd1e0cbb7b4b16f8a92f130654139f7f3edebc2b15
-        run: |
-          $archive = "ccache-$env:CCACHE_VERSION-windows-aarch64"
-          $zip = Join-Path $env:RUNNER_TEMP "$archive.zip"
-          Invoke-WebRequest -Uri "https://github.com/ccache/ccache/releases/download/v$env:CCACHE_VERSION/$archive.zip" -OutFile $zip
-          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash
-          if ($hash -ne $env:CCACHE_ZIP_SHA256) {
-            Write-Error "ccache zip SHA256 mismatch: $hash"
-            exit 1
-          }
-          Expand-Archive -Path $zip -DestinationPath $env:RUNNER_TEMP
-          Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $env:RUNNER_TEMP $archive)
+        uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af # v1.2.28
+        with:
+          save: false
+          restore: false
 
       - name: CMake configure
         env:
