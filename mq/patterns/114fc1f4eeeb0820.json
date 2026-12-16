@@ -4,16 +4,19 @@
   "signature_hash": "114fc1f4eeeb0820",
   "title": "Docs Python snippets fail: convert_model needs example_input under torch 2.16 default dynamo",
   "category": "Dependencies",
-  "count": 1,
+  "count": 2,
   "first_seen": "2026-12-16T15:33:49Z",
-  "last_seen": "2026-12-16T15:33:49Z",
+  "last_seen": "2026-12-16T16:12:27Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/49823844440",
     "https://github.com/openvinotoolkit/openvino/actions/runs/49825171343"
   ],
   "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/41157",
     "https://github.com/openvinotoolkit/openvino/pull/40834"
   ],
   "recent_timestamps": [
+    "2026-12-16T16:12:27Z",
     "2026-12-16T15:33:49Z"
   ],
   "rerun_search_string": null

@@ -1,0 +1,49 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-16-16-12-27-159-49823844440",
+  "timestamp": "2026-12-16T16:12:27Z",
+  "run_id": "49823844440",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49823844440",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "41157",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41157",
+  "author": "dmenig",
+  "category": "Dependencies",
+  "title": "ONNX backend tests fail with strict XPASS on bfloat16/float16",
+  "signature": "xpass strict onnx backend bfloat16 float16 attention celu compress einsum onehot reversesequence unique|Dependencies",
+  "signature_hash": "6832b11d6729e982",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Python unit tests / Python unit tests",
+      "conclusion": "failure",
+      "symptom": "19 ONNX backend bfloat16/float16 tests fail with XPASS(strict): pytest reports 19 failed, 1861 passed, 3 xpassed"
+    },
+    {
+      "name": "Python API tests / Python API tests",
+      "conclusion": "failure",
+      "symptom": "Docs Python snippets step fails in ov_extensions.py: convert_model without example_input raises 'example_input is required when dynamo=True' (second, separate signature 114fc1f4eeeb0820)"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Aggregate status job exits 1 because the jobs above failed; no independent error"
+    }
+  ],
+  "key_errors": [
+    "FAILED install/tests/onnx/tests/tests_python/test_backend.py::OnnxBackendNodeModelTest::test_einsum_transpose_bfloat16_cpu - [XPASS(strict)] bfloat16 data-type handling / accuracy mismatch exposed by ONNX 1.23 (Compress, Einsum, OneHot, ReverseSequence, Unique)",
+    "FAILED install/tests/onnx/tests/tests_python/test_backend.py::OnnxBackendNodeModelTest::test_celu_bfloat16_cpu - [XPASS(strict)] OV ONNX FE Celu-28 conversion fails for bfloat16/float16 inputs (ONNX opset 28)",
+    "Requirement already satisfied: onnx==1.23.2 in /venv/lib/python3.11/site-packages (from -r /__w/openvino/openvino/install/tests/requirements_onnx (line 2))",
+    "openvino.tools.ovc.error.Error: example_input is required when dynamo=True; pass dynamo=False to use TorchScript.",
+    "Installed torch-2.16.0+cpu torchvision-0.29.2+cpu (Python API tests, Docs Python snippets step)"
+  ],
+  "root_cause": "Version drift, not a defect in PR 41157 (docs-only: scaled-dot-product-attention.rst). ONNX job: the run installs onnx 1.23.2 (log line 16799). Nineteen bfloat16/float16 backend cases carry xfail(strict=True) markers whose reasons say they fail on ONNX 1.23 (Attention, Celu-28, Compress, Einsum, OneHot, ReverseSequence, Unique). With ONNX 1.23 those cases pass, and strict xfail turns each pass into a hard XPASS(strict) failure. Docs job: the unpinned spec torch>=2.7.0 (src/bindings/python/src/openvino/preprocess/torchvision/requirements.txt) resolved to torch 2.16.0+cpu. default_dynamo() (tools/ovc/.../pytorch_frontend_utils.py:540-547) returns True for any nn.Module on torch >= 2.16.0.dev0, and get_pytorch_decoder() raises at line 230 because example_input is None. The snippet docs/articles_en/assets/snippets/ov_extensions.py:84 still assumes the TorchScript default. Caveat: the local checkout (dbb05e98) pins onnx==1.22.0 in tests/requirements_onnx and contains no 'exposed by ONNX 1.23' xfail reasons. The failing run used the merge-group commit 6300c76, so the markers and pin were not verified against that commit.",
+  "reproduction_steps": "Build the OpenVINO Python package and install tests/requirements_onnx with onnx==1.23.2, then run: python -m pytest src/frontends/onnx/tests/tests_python/test_backend.py -k 'bfloat16 or celu or attention or compress or einsum or onehot or reversesequence or unique' -v. For the docs failure: install torch==2.16.0 (CPU) and run: python docs/articles_en/assets/snippets/ov_extensions.py. Not run locally in this investigation.",
+  "recommended_actions": [
+    "ONNX: confirm the onnx pin in tests/requirements_onnx at commit 6300c76, then remove strict=True or update the xfail markers for the 19 cases that now XPASS under ONNX 1.23, or pin onnx back to 1.22.0 until the markers are updated.",
+    "Docs: pin torch below 2.16 in src/bindings/python/src/openvino/preprocess/torchvision/requirements.txt, or pass example_input to convert_model in docs/articles_en/assets/snippets/ov_extensions.py:84 (torch.export path) and verify the aten::hardtanh extension still matches.",
+    "Treat this as master-wide, not PR-specific: the signature has 9 occurrences across PRs 38891, 39987, 41058, 41101 and 41157. Notify ONNX frontend and docs snippet owners. No change is needed in PR 41157."
+  ],
+  "prevention_strategies": "Pin ONNX and torch in the CI requirement files that gate merges, and run a strict-xfail sweep whenever a dependency bump lands. Do not use strict=True for xfail markers tied to a specific dependency version; use version-gated markers or strict=False. Add a CI check that exercises the docs snippets against the newest torch.",
+  "historical_context": "Pattern 6832b11d6729e982 first seen 2026-12-16T00:40Z and recorded 8 times before this run (runs 49671064848, 49780785285, 49786087358, 49788679424, 49793153795, 49802178261, 49804078899, 49808115841), so this is the 9th occurrence and the 8th in the last 12 hours. Pattern 114fc1f4eeeb0820 was first recorded in run 49825171343 (PR 40834) at 15:33Z; this is its second occurrence."
+}
