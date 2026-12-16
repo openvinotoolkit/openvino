@@ -960,6 +960,12 @@ TEST_F(WeightsBankAliasTest, FullBankRoundTripPreservesValuesWithOrWithoutSharin
         if (context) {
             const auto context_ids = original.context_ids(owner_uid);
             ASSERT_TRUE(context_ids);
+            auto& metadata = context->m_weight_registry.at(context_ids->first);
+            const auto saved_metadata = metadata;
+            metadata.clear();
+            std::stringstream missing_metadata;
+            EXPECT_THROW(ov::npuw::s11n::write(missing_metadata, original), ov::Exception);
+            metadata = saved_metadata;
             context->m_runtime_sources.erase(context_ids->first);
             std::stringstream invalid;
             EXPECT_THROW(ov::npuw::s11n::write(invalid, original), ov::Exception);

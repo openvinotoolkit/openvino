@@ -485,6 +485,8 @@ void Bank::evaluate_and_allocate_on_device(Bank::DeviceBank& device_bank,
         auto& allocated = uids_to_allocated[idx];
         auto& stored_tensor = device_bank.storage.at(allocated.uid);
 
+        // An incompatible allocation requires a new tensor. If the LazyTensor was detached, copy from
+        // the existing allocation instead, reshaping the source view if needed.
         if (stored_tensor.copy_from_uid && !stored_tensor.lt.const_data_ptr()) {
             const auto& owner = device_bank.storage.at(*stored_tensor.copy_from_uid).tensor;
             if (owner.get_shape() == allocated.meta.shape) {

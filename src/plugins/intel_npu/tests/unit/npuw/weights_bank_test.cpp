@@ -10,7 +10,6 @@
 #include <limits>
 #include <memory>
 #include <sstream>
-#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -163,13 +162,16 @@ TEST(TransformationWeightContextIDMapperTest, RegistersContextIDsInBothDirection
     EXPECT_EQ(mapper.get_or_create_ov_context_ids(42), std::make_tuple(true, context_ids));
     EXPECT_THROW(mapper.set_ov_context_ids(42), ov::Exception);
     EXPECT_EQ(mapper.get_ov_context_ids(42), context_ids);
-    EXPECT_THROW(mapper.get_transformation_uid({43, 0}), std::out_of_range);
+    EXPECT_THROW(mapper.get_transformation_uid({43, 0}), ov::Exception);
 }
 
 TEST(TransformationWeightContextIDMapperTest, RejectsUnknownIDsAndInvalidConversions) {
     TransformationWeightContextIDMapper mapper;
     EXPECT_FALSE(mapper.get_ov_context_ids(42).has_value());
-    EXPECT_THROW(mapper.get_transformation_uid({43, 0}), std::out_of_range);
+    EXPECT_THROW(mapper.get_transformation_uid({43, 0}), ov::Exception);
+    EXPECT_THROW(mapper.get_transformation_uid({0, 0}), ov::Exception);
+    EXPECT_THROW(mapper.get_transformation_uid({std::numeric_limits<ov::weight_sharing::DataID>::max(), 0}),
+                 ov::Exception);
     EXPECT_THROW(mapper.set_ov_context_ids(-1), ov::Exception);
     EXPECT_THROW(mapper.set_transformation_uid({0, 0}), ov::Exception);
     EXPECT_THROW(mapper.set_transformation_uid({std::numeric_limits<ov::weight_sharing::DataID>::max(), 0}),
@@ -216,6 +218,14 @@ TEST(TransformationWeightContextIDMapperTest, MapsViewsToTheOriginalSource) {
     EXPECT_EQ(mapper.get_transformation_uid(*second_owner_ids), 42);
     EXPECT_EQ(mapper.get_shared_source_owner(1), 42);
     EXPECT_EQ(mapper.get_registered_shared_views().at(*second_owner_ids), (std::set<UID_Type>{1}));
+
+    const auto max_uid = std::numeric_limits<UID_Type>::max();
+    mapper.set_shared_source(2, max_uid);
+    mapper.mark_shared_view_registered(2);
+    const auto max_owner_ids = mapper.get_ov_context_ids(max_uid);
+    ASSERT_TRUE(max_owner_ids);
+    EXPECT_EQ(mapper.get_transformation_uid(*max_owner_ids), max_uid);
+    EXPECT_EQ(mapper.get_shared_source_owner(2), max_uid);
 }
 
 TEST(WeightSharingContextAccessorTest, HasNoTransformationBufferWithoutContext) {

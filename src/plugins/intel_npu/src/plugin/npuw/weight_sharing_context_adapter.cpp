@@ -7,7 +7,6 @@
 #include <limits>
 #include <map>
 #include <numeric>
-#include <stdexcept>
 
 #include "logging.hpp"
 #include "openvino/core/memory_util.hpp"
@@ -142,17 +141,15 @@ ov::npuw::weights::TransformationWeightContextIDMapper::get_or_create_ov_context
 
 TransformationWeightContextIDMapper::UID_Type
 ov::npuw::weights::TransformationWeightContextIDMapper::get_transformation_uid(const WSContextIDs& context_ids) const {
-    if (context_ids.first > 0 &&
-        context_ids.first - 1 <= static_cast<SourceID_Type>(std::numeric_limits<UID_Type>::max())) {
-        const auto owner_uid = static_cast<UID_Type>(context_ids.first - 1);
-        const auto range = m_transformation_uids.equal_range(context_ids);
-        for (auto iter = range.first; iter != range.second; ++iter) {
-            if (iter->second == owner_uid) {
-                return owner_uid;
-            }
+    const auto range = m_transformation_uids.equal_range(context_ids);
+    auto iter = range.first;
+    for (; iter != range.second; ++iter) {
+        if (static_cast<SourceID_Type>(iter->second) + 1 == context_ids.first) {
+            break;
         }
     }
-    throw std::out_of_range("Unknown transformation context IDs");
+    NPUW_ASSERT(iter != range.second && "Unknown transformation context IDs");
+    return iter->second;
 }
 
 TransformationWeightContextIDMapper::WSContextIDs
@@ -226,11 +223,7 @@ TransformationWeightContextIDMapper::RegisteredViews TransformationWeightContext
     const {
     RegisteredViews views;
     for (const auto& [context_ids, uid] : m_transformation_uids) {
-        OPENVINO_ASSERT(context_ids.first > 0 &&
-                            context_ids.first - 1 <= static_cast<SourceID_Type>(std::numeric_limits<UID_Type>::max()),
-                        "Invalid shared source ID");
-        const auto owner_uid = static_cast<UID_Type>(context_ids.first - 1);
-        if (uid != owner_uid) {
+        if (static_cast<SourceID_Type>(uid) + 1 != context_ids.first) {
             views[context_ids].insert(uid);
         }
     }
@@ -473,12 +466,7 @@ bool ov::npuw::weights::WeightSharingContextAccessor::serialize_native_format(ov
         }
     }
 
-    const auto registered_views = ids_mapper.get_registered_shared_views();
-    for (const auto& [context_ids, views] : registered_views) {
-        const auto source = constant_ids_per_source_id_ordered.find(context_ids.first);
-        OPENVINO_ASSERT(source != constant_ids_per_source_id_ordered.end() && source->second.count(context_ids.second),
-                        "NPUW: Shared view source is missing from weight context");
-    }
+    auto registered_views = ids_mapper.get_registered_shared_views();
 
     // serialization
     std::size_t bank_size = weight_sources_per_device.size();
@@ -496,6 +484,7 @@ bool ov::npuw::weights::WeightSharingContextAccessor::serialize_native_format(ov
                                       [&device_source_ids = source_ids](size_t sum, const auto& pair) {
                                           return device_source_ids.count(pair.first) ? sum + pair.second.size() : sum;
                                       });
+        // Views are serialized as full tensors to preserve the legacy format.
         for (const auto& [context_ids, views] : registered_views) {
             if (source_ids.count(context_ids.first)) {
                 num_weights += views.size();
@@ -505,7 +494,8 @@ bool ov::npuw::weights::WeightSharingContextAccessor::serialize_native_format(ov
                                                                                                       << num_weights);
         stream & num_weights;
 
-        // serialize weights in the incrementing order
+        // Multiple UIDs can share one Context source. Collect owner and view UIDs in order so each is
+        // serialized as a full tensor.
         std::map<UID_Type, TransformationWeightContextIDMapper::WSContextIDs> weights;
         for (const auto& [source_id, constant_ids] : constant_ids_per_source_id_ordered) {
             if (!source_ids.count(source_id)) {
@@ -525,6 +515,7 @@ bool ov::npuw::weights::WeightSharingContextAccessor::serialize_native_format(ov
                     for (const auto uid : views->second) {
                         weights.emplace(uid, context_ids);
                     }
+                    registered_views.erase(views);
                 }
             }
         }
@@ -566,6 +557,7 @@ bool ov::npuw::weights::WeightSharingContextAccessor::serialize_native_format(ov
             stream.bytes(source_staging_buffer->data_as<char>() + weight_meta_map.m_offset, weight_meta_map.m_size);
         }
     }
+    NPUW_ASSERT(registered_views.empty() && "Shared view source is missing from weight context");
     return true;
 }
 
