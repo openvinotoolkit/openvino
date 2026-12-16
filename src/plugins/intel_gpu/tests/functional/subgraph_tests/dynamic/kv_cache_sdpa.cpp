@@ -4,10 +4,7 @@
 
 #include <gtest/gtest.h>
 
-#include <algorithm>
 #include <cstdlib>
-#include <string>
-#include <vector>
 
 #include "common_test_utils/common_utils.hpp"
 #include "common_test_utils/ov_tensor_utils.hpp"
@@ -19,7 +16,6 @@
 #include "openvino/op/result.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
 #include "openvino/runtime/intel_gpu/properties.hpp"
-#include "openvino/runtime/exec_model_info.hpp"
 #include "shared_test_classes/base/ov_subgraph.hpp"
 #include "shared_test_classes/base/utils/compare_results.hpp"
 #include "subgraphs_builders.hpp"
@@ -124,19 +120,8 @@ public:
 
         if (p.boolean_mask) {
             // A decomposed SDPA shows up as Gemm + SoftMax.
-            const auto runtime_model = compiled_model.get_runtime_model();
-            std::vector<std::string> layer_types;
-            for (const auto& op : runtime_model->get_ordered_ops()) {
-                const auto& rt_info = op->get_rt_info();
-                auto it = rt_info.find(ov::exec_model_info::LAYER_TYPE);
-                if (it != rt_info.end())
-                    layer_types.push_back(it->second.as<std::string>());
-            }
-            ov::test::CheckNumberOfNodesWithTypes(runtime_model, {"Gemm", "SoftMax"}, 0);
-            const auto fused = std::count_if(layer_types.cbegin(), layer_types.cend(), [](const std::string& t) {
-                return t.find("scaled_dot_product_attention") != std::string::npos;
-            });
-            ASSERT_EQ(1u, fused) << ov::test::utils::vec2str(layer_types);
+            ov::test::CheckNumberOfNodesWithType(compiled_model, "scaled_dot_product_attention", 1);
+            ov::test::CheckNumberOfNodesWithTypes(compiled_model, {"Gemm", "SoftMax"}, 0);
         }
 
         auto in_q = model->get_parameters().at(0);

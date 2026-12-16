@@ -57,17 +57,8 @@ SDPABooleanMaskToAdditive::SDPABooleanMaskToAdditive() {
     });
 
     // The kernels index the sink by head and read bf16 as raw bits, so only an f16 {1,H,1,1} sink is taken.
-    const auto sink_m = any_input(has_static_shape());
-    const auto per_head_sink = ov::pass::pattern::op::Predicate([](const ov::Output<ov::Node>& out) {
-        const auto node = out.get_node_shared_ptr();
-        const auto& query_ps = node->get_input_partial_shape(0);
-        const auto& sink_ps = node->get_input_partial_shape(5);
-        if (query_ps.rank().is_dynamic() || query_ps.size() != 4 || !query_ps[1].is_static() || !sink_ps.is_static()) {
-            return false;
-        }
-        const auto heads = query_ps[1].get_length();
-        return sink_ps.to_shape() == ov::Shape{1, static_cast<size_t>(heads), 1, 1};
-    });
+    const auto query_4d_m = any_input(shape_matches("?, H, ?, ?"));
+    const auto sink_m = any_input(has_static_shape() && shape_matches("1, H, 1, 1"));
 
     // wrap_type matches only nodes with the same input count: one alternative per arity with a mask.
     const auto sdpa_m_for = [](const ov::OutputVector& inputs, const ov::pass::pattern::op::Predicate& pred) {
@@ -76,8 +67,7 @@ SDPABooleanMaskToAdditive::SDPABooleanMaskToAdditive() {
 
     const auto sdpa_m = sdpa_m_for({any_input(), any_input(), any_input(), mask_m}, scores_et_m) |
                         sdpa_m_for({any_input(), any_input(), any_input(), mask_m, scale_m}, scores_et_m) |
-                        sdpa_m_for({any_input(), any_input(), any_input(), mask_m, scale_m, sink_m},
-                                   type_matches(ov::element::f16) && mask_keeps_query_rows && per_head_sink);
+                        sdpa_m_for({query_4d_m, any_input(), any_input(), mask_m, scale_m, sink_m}, type_matches(ov::element::f16) && mask_keeps_query_rows);
 
     ov::matcher_pass_callback callback = [=, this](Matcher& matcher) {
         const auto& pattern_map = matcher.get_pattern_value_map();
