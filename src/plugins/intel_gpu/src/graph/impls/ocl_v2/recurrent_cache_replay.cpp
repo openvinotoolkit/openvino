@@ -17,9 +17,7 @@ size_t subgroup_size(gpu_arch arch) {
 
 class ReplayGenerator : public KernelGenerator {
 public:
-    explicit ReplayGenerator(bool conv)
-        : KernelGenerator(conv ? "recurrent_conv_cache_replay" : "recurrent_gdn_cache_replay", "ref"),
-          m_conv(conv) {}
+    explicit ReplayGenerator(bool conv) : KernelGenerator(conv ? "recurrent_conv_cache_replay" : "recurrent_gdn_cache_replay", "ref"), m_conv(conv) {}
 
 protected:
     JitConstants get_jit_constants(const RuntimeParams& params) const override {

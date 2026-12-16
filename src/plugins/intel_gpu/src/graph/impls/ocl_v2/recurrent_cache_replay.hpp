@@ -33,7 +33,8 @@ struct RecurrentCacheReplay : public ImplementationManager {
             const auto& in_layout = node.get_input_layout(i);
             const bool data = i < data_inputs;
             if (in_layout.format != format::bfyx ||
-                (data ? !one_of(in_layout.data_type, supported_types) : !one_of(in_layout.data_type, {ov::element::i32, ov::element::i64, ov::element::boolean, ov::element::i8, ov::element::u8}))) {
+                (data ? !one_of(in_layout.data_type, supported_types)
+                      : !one_of(in_layout.data_type, {ov::element::i32, ov::element::i64, ov::element::boolean, ov::element::i8, ov::element::u8}))) {
                 return false;
             }
         }

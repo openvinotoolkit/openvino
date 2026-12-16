@@ -10,10 +10,7 @@ namespace cldnn {
 struct recurrent_cache_replay : primitive_base<recurrent_cache_replay> {
     CLDNN_DECLARE_PRIMITIVE(recurrent_cache_replay)
     recurrent_cache_replay() : primitive_base("", {}) {}
-    recurrent_cache_replay(const primitive_id& id,
-                           const std::vector<input_info>& inputs,
-                           int64_t history = 0,
-                           bool grouped_heads = true)
+    recurrent_cache_replay(const primitive_id& id, const std::vector<input_info>& inputs, int64_t history = 0, bool grouped_heads = true)
         : primitive_base(id, inputs, 2),
           history(history),
           grouped_heads(grouped_heads) {}
