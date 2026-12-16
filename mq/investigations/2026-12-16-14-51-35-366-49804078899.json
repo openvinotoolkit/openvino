@@ -1,0 +1,53 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-16-14-51-35-366-49804078899",
+  "timestamp": "2026-12-16T14:51:35Z",
+  "run_id": "49804078899",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49804078899",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "41157",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41157",
+  "author": "dmenig",
+  "category": "Dependencies",
+  "title": "ONNX backend tests fail with strict XPASS on bfloat16/float16",
+  "signature": "xpass strict onnx backend bfloat16 float16 attention celu compress einsum onehot reversesequence unique|Dependencies",
+  "signature_hash": "6832b11d6729e982",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Python unit tests / Python unit tests",
+      "conclusion": "failure",
+      "symptom": "Step 'Python ONNX operators tests' fails: 19 strict XPASS failures (9 Attention bf16, 3 Celu bf16/fp16, 7 Compress/Einsum/OneHot/ReverseSequence/Unique bf16); pytest exits 1."
+    },
+    {
+      "name": "iGPU Tests (unit) / GPU",
+      "conclusion": "failure",
+      "symptom": "Step 'OpenVINO GPU unit Tests': smoke_paged_attention_feature_bidir/matches_reference/6 exceeds tolerance, and worker log_15 aborted (exit -6) during matches_reference/8 after 940 of 1436 expected tests (secondary, pattern a28c280606e71e28)."
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Aggregate status job exits 1 because the jobs above failed; no independent error."
+    }
+  ],
+  "key_errors": [
+    "FAILED install/tests/onnx/tests/tests_python/test_backend.py::OnnxBackendNodeModelTest::test_einsum_transpose_bfloat16_cpu - [XPASS(strict)] bfloat16 data-type handling / accuracy mismatch exposed by ONNX 1.23 (Compress, Einsum, OneHot, ReverseSequence, Unique)",
+    "FAILED install/tests/onnx/tests/tests_python/test_backend.py::OnnxBackendNodeModelTest::test_celu_bfloat16_cpu - [XPASS(strict)] OV ONNX FE Celu-28 conversion fails for bfloat16/float16 inputs (ONNX opset 28)",
+    "Requirement already satisfied: onnx==1.23.2 in /venv/lib/python3.11/site-packages (from -r /__w/openvino/openvino/install/tests/requirements_onnx (line 2)) (1.23.2)",
+    "= 19 failed, 1861 passed, 173 skipped, 2033 deselected, 465 xfailed, 3 xpassed, 11 warnings in 78.89s (0:01:18) =",
+    "src/plugins/intel_gpu/tests/unit/test_cases/paged_attention_gpu_test.h:2553: Failure: The difference between mem_ptr[i] and std::get<0>(ref_data)[i] is 0.0057382583618164062, which exceeds tolerance 0.0020000000949949026 at index=164736",
+    "ERROR:test_parallel_runner:Process of log_15.log exited with code -6 during test: smoke_paged_attention_feature_bidir/paged_attention_feature_test.matches_reference/8",
+    "ERROR:test_parallel_runner:Number of tests started in /__w/openvino/openvino/install/tests/igpu_unit_tests/temp/log_15.log: 940. Expected: 1436"
+  ],
+  "root_cause": "Primary: the Python ONNX backend suite runs with onnx==1.23.2 (job log line 16798, requirements_onnx line 2). Nineteen bfloat16/float16 node tests in test_backend.py are declared as strict xfail with reasons that cite ONNX 1.23 bugs. With onnx 1.23.2 these cases pass, so pytest reports XPASS(strict) and fails the job. The xfail expectations are stale relative to the installed ONNX version; this is a test-expectation/dependency drift on the master base, not a regression from the PR, which only edits one docs .rst page (scaled-dot-product-attention.rst). The identical 19-case set has failed on every merge-queue run since 2026-12-16T00:40Z (PRs 39987, 38891, 41058, 41101). Secondary: iGPU unit test smoke_paged_attention_feature_bidir/paged_attention_feature_test.matches_reference/6 differs from the PagedAttentionReference by 0.0057 against a 0.002 tolerance at index 164736 (pattern a28c280606e71e28, previously seen on PRs 38866, 40597, 39721, 41015, 40906). New symptom this time: the gtest worker log_15 also aborted with exit code -6 (SIGABRT) during matches_reference/8, so about 496 tests of that shard never ran (940 of 1436 started). The abort cause is not visible in the downloaded logs. This failure is unrelated to a docs-only PR and is most likely pre-existing in the merge-queue base.",
+  "reproduction_steps": "ONNX: build OpenVINO with the ONNX frontend and Python bindings, create a Python 3.11 venv, install install/tests/requirements_onnx at the merge-group commit (onnx==1.23.2), then run: python3 -m pytest install/tests/onnx/tests/tests_python/test_backend.py -k 'bfloat16 or bf16 or celu_float16' -v. Expect XPASS(strict) on the 19 listed cases. GPU: on an Intel iGPU run ./ov_gpu_unit_tests --gtest_filter='smoke_paged_attention_feature_bidir/paged_attention_feature_test.matches_reference/*' --gtest_repeat=20 and check for tolerance failures and aborts. Not run during this investigation.",
+  "recommended_actions": [
+    "Fix on master (not in PR 41157): for each of the 19 XPASS(strict) cases in src/frontends/onnx/tests/tests_python/test_backend.py, remove the stale xfail mark if the pass is correct under onnx==1.23.2, or relax the mark with a version/dtype condition.",
+    "Align the ONNX pin in tests/requirements_onnx with the xfail expectations in the same change, then re-run the Python ONNX operators tests in both graph-iterator modes.",
+    "Track the bidirectional paged-attention iGPU failure as a GPU correctness issue (6 occurrences on 6 different PRs); capture the selected kernel and intermediate tensors around the failing index in an ENABLE_DEBUG_CAPS build. Do not widen the 0.002 tolerance without error analysis.",
+    "Investigate the new SIGABRT (exit -6) in matches_reference/8 on iGPU; collect the gtest log of log_15.log from the uploaded igpu_unit_tests artifact to find the abort message.",
+    "PR 41157 needs no change; its merge-queue entry can be retried only after the master-level ONNX test fix lands."
+  ],
+  "prevention_strategies": "Bump the ONNX pin and its xfail expectations in the same PR so they cannot drift apart, and prefer non-strict xfail (or version-gated xfail) for bfloat16/float16 backend cases that depend on the ONNX release. Run the Python ONNX tests in PR CI against the same pinned ONNX version used in the merge queue so master breakage is caught before the queue. For the iGPU suite, add a seeded bidirectional paged-attention reference check that logs the failing index, selected kernel and absolute error.",
+  "historical_context": "ONNX pattern 6832b11d6729e982 now has 7 occurrences (6 earlier today: runs 49671064848, 49780785285, 49786087358, 49788679424, 49793153795, 49802178261). Related earlier XPASS(strict) family after an onnx 1.22 bump is dfef425ba2a21c05 (run 29499356725, PR 36919, 2026-07-16). The iGPU bidir paged-attention pattern a28c280606e71e28 was also incremented to 6 by this run (previous hits 2026-12-10 to 2026-12-15); the exit -6 abort is new for that pattern."
+}
