@@ -376,7 +376,9 @@ void FullyConnected::needPrepareParamsForTensorParallel() {
 void FullyConnected::prepareParams() {
     needPrepareParamsForTensorParallel();
 
-    executor->update(memory);
+    if (executor->update(memory) && !isDynamicNode()) {
+        executor->update();
+    }
     // @todo avoid updating implementation type in scope of every prepareParams call.
     // Currently the tests are implemented in such way that the actual used implementation type is changed
     // based on a shape and the expected implementation type is determined by the last shape.
