@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <limits>
+#include <optional>
 
 #include "builder/api/metadata_store.hpp"
 #include "builder/blocks/common.hpp"
@@ -104,15 +105,15 @@ public:
         auto shexp = m_meta.get_float_array(m_arch + ".swiglu_clamp_shexp");
         if (shexp.empty())
             shexp = exp;
-        float limit = 0.0f;
+        std::optional<float> limit;
         for (const auto* arr : {&exp, &shexp})
             for (size_t il = 0; il < arr->size() && il < static_cast<size_t>(m_cfg.n_layer); ++il) {
                 const auto v = static_cast<float>((*arr)[il]);
-                OPENVINO_ASSERT(limit == 0.0f || v == limit,
+                OPENVINO_ASSERT(!limit || v == *limit,
                                 "[GGUF] glm5next: per-layer or per-kind SwiGLU clamp limits are not supported");
                 limit = v;
             }
-        m_cfg.swiglu_clamp = limit > 1e-6f ? limit : 0.0f;
+        m_cfg.swiglu_clamp = limit && *limit > 1e-6f ? *limit : 0.0f;
     }
 
     std::shared_ptr<GgufGraph> build() override {
