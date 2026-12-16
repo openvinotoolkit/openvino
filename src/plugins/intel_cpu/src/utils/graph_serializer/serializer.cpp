@@ -243,6 +243,7 @@ bool is_openvino_version_compatible(std::string_view version) {
         });
     };
     std::string_view major;
+    std::string_view minor;
     size_t count = 0;
     for (size_t begin = 0;; ++count) {
         const auto end = numbers.find('.', begin);
@@ -252,6 +253,8 @@ bool is_openvino_version_compatible(std::string_view version) {
         }
         if (count == 0) {
             major = number;
+        } else if (count == 1) {
+            minor = number;
         }
         if (end == std::string_view::npos) {
             break;
@@ -263,10 +266,10 @@ bool is_openvino_version_compatible(std::string_view version) {
     if (count < 2 || count > max_count) {
         return false;
     }
-    // Internal operations stay compatible across minor and patch versions of the same major version. Developers must
-    // not break the compatibility of internal operations within a major version: any incompatible change, including
-    // adding new internal operations, may only be introduced together with a major version change.
-    return major == std::to_string(OPENVINO_VERSION_MAJOR);
+    // Internal operations stay compatible across patch versions of the same major and minor version. Developers must
+    // not break the compatibility of internal operations within a minor version: any incompatible change, including
+    // adding new internal operations, may only be introduced together with a minor or major version change.
+    return major == std::to_string(OPENVINO_VERSION_MAJOR) && minor == std::to_string(OPENVINO_VERSION_MINOR);
 }
 
 bool is_runtime_requirements_compatible(const std::string& requirements) {

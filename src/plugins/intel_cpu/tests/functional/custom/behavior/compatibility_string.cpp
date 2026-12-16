@@ -263,6 +263,13 @@ std::string with_other_minor(const std::string& version) {
     return result;
 }
 
+std::string with_other_patch(const std::string& version) {
+    auto result = version;
+    auto& digit = result[std::min(result.find('-'), result.size()) - 1];
+    digit = digit == '0' ? '1' : static_cast<char>(digit - 1);
+    return result;
+}
+
 std::string with_major(const std::string& version, size_t major) {
     return std::to_string(major) + version.substr(version.find('.'));
 }
@@ -306,18 +313,19 @@ public:
     std::string version;
 };
 
-TEST_F(VersionCompatibilityCPU, DescriptorOfSameMajorVersionSupported) {
+TEST_F(VersionCompatibilityCPU, DescriptorOfOtherPatchVersionSupported) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED();
-    const auto major = std::to_string(OPENVINO_VERSION_MAJOR);
-    for (const auto& other : {with_other_minor(version), major + ".0.0", major + ".99.99"}) {
+    const auto major_minor = std::to_string(OPENVINO_VERSION_MAJOR) + "." + std::to_string(OPENVINO_VERSION_MINOR);
+    for (const auto& other : {with_other_patch(version), major_minor + ".0", major_minor + ".99"}) {
         EXPECT_EQ(check(replace_field(requirements, "ov", other)), ov::CompatibilityCheck::SUPPORTED) << other;
     }
 }
 
-TEST_F(VersionCompatibilityCPU, DescriptorOfOtherMajorVersionUnsupported) {
+TEST_F(VersionCompatibilityCPU, DescriptorOfOtherMinorOrMajorVersionUnsupported) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED();
-    for (const auto& other :
-         {with_major(version, OPENVINO_VERSION_MAJOR - 1), with_major(version, OPENVINO_VERSION_MAJOR + 1)}) {
+    for (const auto& other : {with_other_minor(version),
+                              with_major(version, OPENVINO_VERSION_MAJOR - 1),
+                              with_major(version, OPENVINO_VERSION_MAJOR + 1)}) {
         EXPECT_EQ(check(replace_field(requirements, "ov", other)), ov::CompatibilityCheck::UNSUPPORTED) << other;
     }
 }
@@ -325,12 +333,13 @@ TEST_F(VersionCompatibilityCPU, DescriptorOfOtherMajorVersionUnsupported) {
 TEST_F(VersionCompatibilityCPU, MalformedOrMismatchedDescriptorUnsupported) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED();
     const auto major = std::to_string(OPENVINO_VERSION_MAJOR);
+    const auto major_minor = major + "." + std::to_string(OPENVINO_VERSION_MINOR);
     const std::vector<std::string> incompatible = {
         replace_field(requirements, "ov", ""),
         replace_field(requirements, "ov", major),
-        replace_field(requirements, "ov", major + ".1"),
-        replace_field(requirements, "ov", major + ".1.0.1"),
-        replace_field(requirements, "ov", major + ".x.0"),
+        replace_field(requirements, "ov", major_minor),
+        replace_field(requirements, "ov", major_minor + ".0.1"),
+        replace_field(requirements, "ov", major_minor + ".x"),
         replace_field(requirements, "ov", "x" + version),
         replace_field(requirements, "isa", "unknown isa"),
         replace_field(requirements, "meta", "2.0"),
@@ -349,11 +358,15 @@ TEST_F(VersionCompatibilityCPU, ImportFollowsVersionCompatibility) {
     compiled_model.export_model(blob_stream);
     const auto blob = blob_stream.str();
 
-    std::stringstream same_major(
-        replace_blob_requirements(blob, replace_field(requirements, "ov", with_other_minor(version))));
+    std::stringstream other_patch(
+        replace_blob_requirements(blob, replace_field(requirements, "ov", with_other_patch(version))));
     ov::CompiledModel imported;
-    OV_ASSERT_NO_THROW(imported = core.import_model(same_major, ov::test::utils::DEVICE_CPU));
+    OV_ASSERT_NO_THROW(imported = core.import_model(other_patch, ov::test::utils::DEVICE_CPU));
     OV_ASSERT_NO_THROW(imported.create_infer_request().infer());
+
+    std::stringstream other_minor(
+        replace_blob_requirements(blob, replace_field(requirements, "ov", with_other_minor(version))));
+    EXPECT_THROW((void)core.import_model(other_minor, ov::test::utils::DEVICE_CPU), ov::Exception);
 
     std::stringstream other_major(
         replace_blob_requirements(blob,
@@ -361,7 +374,7 @@ TEST_F(VersionCompatibilityCPU, ImportFollowsVersionCompatibility) {
     EXPECT_THROW((void)core.import_model(other_major, ov::test::utils::DEVICE_CPU), ov::Exception);
 }
 
-TEST_F(VersionCompatibilityCPU, CacheHeaderOfSameMajorVersionSupported) {
+TEST_F(VersionCompatibilityCPU, CacheHeaderOfOtherPatchVersionSupported) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED();
     const std::string build_number = ov::get_openvino_version().buildNumber;
     const auto supported = [&](const std::string& other) {
@@ -372,17 +385,19 @@ TEST_F(VersionCompatibilityCPU, CacheHeaderOfSameMajorVersionSupported) {
             .as<bool>();
     };
     EXPECT_TRUE(supported(build_number));
-    EXPECT_TRUE(supported(with_other_minor(build_number)));
+    EXPECT_TRUE(supported(with_other_patch(build_number)));
+    EXPECT_FALSE(supported(with_other_minor(build_number)));
     EXPECT_FALSE(supported(with_major(build_number, OPENVINO_VERSION_MAJOR - 1)));
     EXPECT_FALSE(supported(with_major(build_number, OPENVINO_VERSION_MAJOR + 1)));
     EXPECT_FALSE(supported("x" + build_number));
     EXPECT_TRUE(supported(with_tweak(build_number)));
-    EXPECT_TRUE(supported(with_tweak(with_other_minor(build_number))));
+    EXPECT_TRUE(supported(with_tweak(with_other_patch(build_number))));
+    EXPECT_FALSE(supported(with_tweak(with_other_minor(build_number))));
     EXPECT_FALSE(supported(with_tweak(with_major(build_number, OPENVINO_VERSION_MAJOR + 1))));
     EXPECT_FALSE(supported(with_tweak(build_number, ".1.2")));
 }
 
-TEST_F(VersionCompatibilityCPU, CacheOfSameMajorVersionIsReused) {
+TEST_F(VersionCompatibilityCPU, CacheOfOtherPatchVersionIsReused) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED();
     const std::string cache_dir = ov::test::utils::generateTestFilePrefix() + "_cpu_version_cache";
     const std::string build_number = ov::get_openvino_version().buildNumber;
@@ -420,8 +435,13 @@ TEST_F(VersionCompatibilityCPU, CacheOfSameMajorVersionIsReused) {
     EXPECT_FALSE(compile());
     EXPECT_TRUE(compile());
 
-    rewrite_cache(with_other_minor(build_number));
+    rewrite_cache(with_other_patch(build_number));
     EXPECT_TRUE(compile());
+
+    rewrite_cache(with_other_minor(build_number));
+    EXPECT_FALSE(compile());
+    EXPECT_TRUE(compile());
+    cached_build_number = build_number;
 
     rewrite_cache(with_major(build_number, OPENVINO_VERSION_MAJOR + 1));
     EXPECT_FALSE(compile());
