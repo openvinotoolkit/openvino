@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-16-02-06-00-000-49683906943",
+  "timestamp": "2026-12-16T02:06:00Z",
+  "run_id": "49683906943",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49683906943",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "40495",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40495",
+  "author": "clemlesne",
+  "category": "Flaky Test",
+  "title": "CachingTest LoadMultiWithConfig_race import_model call count mismatch on Windows",
+  "signature": "Actual function call count doesnt match EXPECT_CALL import_model Expected called times Actual called times unsatisfied and active|Flaky Test",
+  "signature_hash": "43e136cf67333978",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "C++ unit tests / C++ unit tests",
+      "conclusion": "failure",
+      "symptom": "OpenVINO Inference Functional Tests: CachingTest/CachingTest.LoadMultiWithConfig_race/ByModelName_testCache fails, import_model called 4 times where 5 were expected"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Check status of all jobs fails because the C++ unit tests job failed"
+    }
+  ],
+  "key_errors": [
+    "C:\\actions-runner\\_work\\openvino\\openvino\\openvino\\src\\inference\\tests\\functional\\caching_test.cpp(2673): error: Actual function call count doesn't match EXPECT_CALL(*mockPlugin, import_model(A<std::istream&>(), _))...",
+    "Expected: to be called 5 times",
+    "Actual: called 4 times - unsatisfied and active",
+    "C:\\actions-runner\\_work\\openvino\\openvino\\openvino\\src\\inference\\tests\\functional\\caching_test.cpp(318): error: Value of: Mock::VerifyAndClearExpectations(mockPlugin.get())",
+    "[  FAILED  ] CachingTest/CachingTest.LoadMultiWithConfig_race/ByModelName_testCache, where GetParam() = ((4-byte object <02-00 00-00>, \"ByModelName\", false), \"testCache\") (2041 ms)"
+  ],
+  "root_cause": "CachingTest.LoadMultiWithConfig_race is a time-boxed loop (about 2 s) that compiles a MULTI model over 1 to 9 mock devices and expects exactly devCount-1 import_model calls per iteration. In one iteration the mock observed 4 import_model calls instead of 5. The test is timing-sensitive and runs on a 4-core, 8 GB Windows runner, so load-dependent ordering of the import calls is the most likely cause. The failure is classified as Flaky Test, consistent with the 19 earlier occurrences of this signature. The PR's changes are ARM/aarch64-specific (ACL Reduce, system_conf, CPU ARM transformations). None of the changed files lies on the mock caching or MULTI load path, so the PR is not the cause.",
+  "reproduction_steps": "On a Windows x64 Release build, run the Inference Functional Tests with --gtest_filter=*LoadMultiWithConfig_race* repeatedly on a 4-core runner under parallel load. The failure is intermittent.",
+  "recommended_actions": [
+    "Rerun the failed jobs (automated remediation requested for this run).",
+    "Add or link a tracking issue for the timing sensitivity of CachingTest.LoadMultiWithConfig_race on Windows (pattern 43e136cf67333978, 20 occurrences).",
+    "Check whether the MULTI import path can call import_model out of the expected count under contention; if it is a test-only timing issue, make the test wait for the load to finish before verifying the expectations."
+  ],
+  "prevention_strategies": "Keep race-style caching tests off the 4-core Windows runner, or give them a fixed iteration count instead of a time budget. Avoid merging unrelated ARM-only changes without rerunning the Windows x64 caching tests if they fail repeatedly.",
+  "historical_context": "Pattern 43e136cf67333978 (first seen 2026-07-13, 19 earlier occurrences, all Flaky Test, across many PRs such as #40547, #40981, #38802, #40863). Related patterns: 5f5789b1a8659a47 and 0528d54ff68248cd (LoadMulti_race import_model count mismatch), 18324e8563a426a9 (same test, earlier wording), 1bf590cbb88911b2 (CachingTest teardown sharing violation on Windows)."
+}
