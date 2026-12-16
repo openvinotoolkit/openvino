@@ -1,0 +1,47 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-16-13-02-35-261-49788651080",
+  "timestamp": "2026-12-16T13:02:35Z",
+  "run_id": "49788651080",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49788651080",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "commit_sha": "5fc37d6390f962a7fc3982850904b2914361eb60",
+  "pr_number": "41003",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41003",
+  "author": "azhai219",
+  "category": "External Service",
+  "title": "Model download from Hugging Face Hub fails with HTTP 429 rate limit (tests fail with LocalEntryNotFoundError)",
+  "signature": "huggingface_hub.errors.HfHubHTTPError: 429 Too Many Requests: you have reached your api rate limit|External Service",
+  "signature_hash": "4dd69b5f0be10a15",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "PyTorch Models tests / PyTorch Models tests",
+      "conclusion": "failure",
+      "symptom": "Step 'PagedAttention Test' failed: 1 failed, 105 passed; test_pa_precommit[CPU-no_opt-vlm-optimum-intel-internal-testing/tiny-random-minicpmv-2_6] raised LocalEntryNotFoundError after a Hub 429"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Aggregate status job exited 1 because the PyTorch Models tests job failed (consequence only)"
+    }
+  ],
+  "key_errors": [
+    "E   requests.exceptions.HTTPError: 429 Client Error: Too Many Requests for url: http://hf-proxy.hf-proxy.svc.cluster.local/api/models/optimum-intel-internal-testing/tiny-random-minicpmv-2_6/revision/main",
+    "E   huggingface_hub.errors.HfHubHTTPError: 429 Client Error: Too Many Requests for url: http://hf-proxy.hf-proxy.svc.cluster.local/api/models/optimum-intel-internal-testing/tiny-random-minicpmv-2_6/revision/main (Request ID: Root=1-6b2288fc-78f71cb907cd46a45ba96c23;054452c9-e248-49ba-92f4-c8c206d32527)",
+    "E   We had to rate limit you, you hit the quota of 1000 api requests per 5 minutes period. Upgrade to a PRO user or Team/Enterprise organization account (https://hf.co/pricing) to get higher limits.",
+    "E   huggingface_hub.errors.LocalEntryNotFoundError: An error happened while trying to locate the files on the Hub and we cannot find the appropriate snapshot folder for the specified revision on the local disk. Please check your internet connection and try again.",
+    "FAILED install/tests/model_hub_tests/transformation_tests/test_pa_transformation.py::test_pa_precommit[CPU-no_opt-vlm-optimum-intel-internal-testing/tiny-random-minicpmv-2_6] - huggingface_hub.errors.LocalEntryNotFoundError",
+    "=========== 1 failed, 105 passed, 714 warnings in 247.55s (0:04:07) ============"
+  ],
+  "root_cause": "The PagedAttention precommit suite (pytest-xdist, gw0/gw1) downloads each tiny model from the Hugging Face Hub through the cluster hf-proxy. The job issued about 113 GET /api/models/... revision lookups between 12:48 and 12:52, and the proxy answered the minicpmv-2_6 lookup with HTTP 429 (quota of 1000 API requests per 5 minutes). huggingface_hub then could not find a local snapshot for that revision and raised LocalEntryNotFoundError. The OpenVINO code under test is not implicated: the other 105 PagedAttention cases passed, and the failure is a transient quota response raised before any model is compiled. The changed files (src/plugins/intel_cpu) are not on the Hub download path. The sibling case test_pa_precommit[CPU-with_opt-vlm-...tiny-random-minicpmv-2_6] passed in the same job at 12:52:15, which supports a transient quota cause. The failure is not reproducible from the code alone; it depends on the proxy quota at the moment of the run.",
+  "reproduction_steps": "N/A - reproducing requires the Hugging Face proxy quota to be exhausted. Approximate locally by clearing HF_HUB_CACHE and running `python3 -m pytest install/tests/model_hub_tests/transformation_tests/test_pa_transformation.py -k minicpmv` while many other model-hub tests hit the Hub in parallel.",
+  "recommended_actions": [
+    "Retry the job; the 429 is transient and the other 105 cases in the same job passed.",
+    "Prefetch the test models into HF_HUB_CACHE once per job (or cache them between runs) so the tests stop issuing a revision lookup per test case.",
+    "Add retry with backoff around the Hub calls in the model_hub PagedAttention tests, or set HF_HUB_OFFLINE=1 after the prefetch step.",
+    "Track the rate-limit quota for the hf-proxy token used by PyTorch Models tests; compare against the number of api/models requests per 5-minute window."
+  ],
+  "prevention_strategies": "Make model-hub tests depend on a prefetched, cached set of models and not on live Hub API calls per test case. Treat HTTP 429 from the Hub as a retriable infrastructure error in the test harness instead of an immediate test failure.",
+  "historical_context": "Pattern 4dd69b5f0be10a15 (HF Hub 429 rate limit, External Service) first seen 2026-10-12T15:14:04Z; this is its 6th recorded occurrence. Related pattern 2927ab6a0a2f360e (HF hub proxy unreachable, ConnectionRefused, LocalEntryNotFoundError, Network) hit the PyTorch Models RoPE tests; that one is a connectivity failure rather than a quota failure."
+}

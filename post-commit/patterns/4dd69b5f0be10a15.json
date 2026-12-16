@@ -2,12 +2,13 @@
   "schema_version": "1.0",
   "signature": "huggingface_hub.errors.HfHubHTTPError: 429 Too Many Requests: you have reached your api rate limit|External Service",
   "signature_hash": "4dd69b5f0be10a15",
-  "title": "LLM accuracy GPU tests fail downloading model from HuggingFace Hub (429 rate limit)",
+  "title": "Model download from Hugging Face Hub fails with HTTP 429 rate limit (tests fail with LocalEntryNotFoundError)",
   "category": "External Service",
-  "count": 5,
+  "count": 6,
   "first_seen": "2026-10-12T15:14:04Z",
-  "last_seen": "2026-12-16T05:09:35Z",
+  "last_seen": "2026-12-16T13:02:35Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/49788651080",
     "https://github.com/openvinotoolkit/openvino/actions/runs/49711488663",
     "https://github.com/openvinotoolkit/openvino/actions/runs/48751132834",
     "https://github.com/openvinotoolkit/openvino/actions/runs/48627053579",
@@ -15,6 +16,7 @@
     "https://github.com/openvinotoolkit/openvino/actions/runs/38260834403"
   ],
   "affected_commits": [
+    "5fc37d6390f962a7fc3982850904b2914361eb60",
     "0a9781dc44680b3a1a51942745e1028b925b1aa5",
     "38e0cb69b25acd2de405eea2582024c2d7cd2f75",
     "561e6a0b8273e30459214563f63d127ed1770181",
@@ -22,6 +24,7 @@
     "64242771c11615bb7edf8a7557b47c8c89119b2f"
   ],
   "recent_timestamps": [
+    "2026-12-16T13:02:35Z",
     "2026-12-16T05:09:35Z"
   ]
 }

@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 243,
+  "total": 244,
   "entries": [
     {
       "investigation_id": "2026-09-23-19-32-29-000-35899229472",
@@ -2487,6 +2487,17 @@
       "title": "Build jobs fail to store artifacts: No space left on device on shared build-artifacts mount",
       "category": "Infrastructure",
       "signature_hash": "20bacf1a347a0b94",
+      "commit_sha": "5fc37d6390f962a7fc3982850904b2914361eb60"
+    },
+    {
+      "investigation_id": "2026-12-16-13-02-35-261-49788651080",
+      "run_id": "49788651080",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49788651080",
+      "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+      "timestamp": "2026-12-16T13:02:35Z",
+      "title": "Model download from Hugging Face Hub fails with HTTP 429 rate limit (tests fail with LocalEntryNotFoundError)",
+      "category": "External Service",
+      "signature_hash": "4dd69b5f0be10a15",
       "commit_sha": "5fc37d6390f962a7fc3982850904b2914361eb60"
     }
   ]
