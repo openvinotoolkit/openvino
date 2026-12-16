@@ -100,10 +100,11 @@ void jit_convert_vec<bfloat16, float16, true>(jit::Generator& gen, const Xbyak::
     auto upper_bound = gen.ymm5;
     auto lower_bound = gen.ymm6;
 
+    // bounds go first: vminps/vmaxps return the second source when either is NaN, so NaN passes through
     gen.vpmovzxwd(f32vec, gen.yword[src]);              // load bf16 into tmp
     gen.vpslld(f32vec, f32vec, 16);                     // convert bf16->f32 by bit shift
-    gen.vminps(f32vec, f32vec, upper_bound);            // clamp f16 max
-    gen.vmaxps(f32vec, f32vec, lower_bound);            // clamp f16 lowest
+    gen.vminps(f32vec, upper_bound, f32vec);            // clamp f16 max
+    gen.vmaxps(f32vec, lower_bound, f32vec);            // clamp f16 lowest
     gen.vcvtps2ph(f16vec, f32vec, kVcvtps2phRneNoExc);  // convert f32 -> f16
     gen.vmovdqu(gen.xword[dst], f16vec);                // move result to destination
 }
@@ -147,8 +148,9 @@ void jit_convert_vec<float, float16, true>(jit::Generator& gen, const Xbyak::Reg
     auto lower_bound = gen.ymm6;
 
     gen.vmovups(f32vec, gen.yword[src]);
-    gen.vminps(f32vec, f32vec, upper_bound);
-    gen.vmaxps(f32vec, f32vec, lower_bound);
+    // bounds go first: vminps/vmaxps return the second source when either is NaN, so NaN passes through
+    gen.vminps(f32vec, upper_bound, f32vec);
+    gen.vmaxps(f32vec, lower_bound, f32vec);
     gen.vcvtps2ph(f16vec, f32vec, kVcvtps2phRneNoExc);
     gen.vmovdqu(gen.xword[dst], f16vec);
 }
