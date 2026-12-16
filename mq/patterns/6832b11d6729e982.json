@@ -4,21 +4,24 @@
   "signature_hash": "6832b11d6729e982",
   "title": "ONNX backend tests fail with strict XPASS on bfloat16/float16",
   "category": "Dependencies",
-  "count": 4,
+  "count": 5,
   "first_seen": "2026-12-16T00:40:00Z",
-  "last_seen": "2026-12-16T13:23:56Z",
+  "last_seen": "2026-12-16T13:44:46Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/49793153795",
     "https://github.com/openvinotoolkit/openvino/actions/runs/49788679424",
     "https://github.com/openvinotoolkit/openvino/actions/runs/49786087358",
     "https://github.com/openvinotoolkit/openvino/actions/runs/49780785285",
     "https://github.com/openvinotoolkit/openvino/actions/runs/49671064848"
   ],
   "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/41101",
     "https://github.com/openvinotoolkit/openvino/pull/38891",
     "https://github.com/openvinotoolkit/openvino/pull/41058",
     "https://github.com/openvinotoolkit/openvino/pull/39987"
   ],
   "recent_timestamps": [
+    "2026-12-16T13:44:46Z",
     "2026-12-16T13:23:56Z",
     "2026-12-16T13:04:22Z",
     "2026-12-16T12:24:00.103Z",

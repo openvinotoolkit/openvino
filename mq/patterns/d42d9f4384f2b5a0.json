@@ -4,17 +4,19 @@
   "signature_hash": "d42d9f4384f2b5a0",
   "title": "TF model-hub convert tests fail: Hugging Face hf-proxy LocalEntryNotFoundError on revision lookup",
   "category": "Network",
-  "count": 1,
+  "count": 2,
   "first_seen": "2026-12-14T18:58:42Z",
-  "last_seen": "2026-12-14T18:58:42Z",
+  "last_seen": "2026-12-16T13:44:46Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/49793153795",
     "https://github.com/openvinotoolkit/openvino/actions/runs/49349962368"
   ],
   "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/41101",
     "https://github.com/openvinotoolkit/openvino/pull/40572"
   ],
   "recent_timestamps": [
-    "2026-12-14T18:58:42Z"
+    "2026-12-16T13:44:46Z"
   ],
   "rerun_search_string": "we cannot find the appropriate snapshot folder for the specified revision on the local disk"
 }
