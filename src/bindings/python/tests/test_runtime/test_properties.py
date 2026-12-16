@@ -493,7 +493,7 @@ def test_properties_ro(ov_property_ro, expected_value):
         (
             intel_npu.compilation_mode_params,
             "NPU_COMPILATION_MODE_PARAMS",
-            (("dummy-op-replacement=true", "dummy-op-replacement=true"),),
+            (("optimization-level=1", "optimization-level=1"),),
         ),
         (
             intel_npu.turbo,

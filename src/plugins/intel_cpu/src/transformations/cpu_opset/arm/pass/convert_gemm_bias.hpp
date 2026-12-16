@@ -4,9 +4,6 @@
 
 #pragma once
 
-#include <algorithm>
-#include <cstddef>
-#include <cstdint>
 #include <memory>
 
 #include "low_precision/network_helper.hpp"
@@ -15,7 +12,6 @@
 #include "openvino/core/node.hpp"
 #include "openvino/core/node_output.hpp"
 #include "openvino/core/rt_info.hpp"
-#include "openvino/core/shape.hpp"
 #include "openvino/core/type.hpp"
 #include "openvino/core/type/element_type.hpp"
 #include "openvino/op/add.hpp"
@@ -23,11 +19,11 @@
 #include "openvino/op/convert.hpp"
 #include "openvino/op/fake_quantize.hpp"
 #include "openvino/op/round.hpp"
-#include "openvino/op/util/attr_types.hpp"
 #include "openvino/opsets/opset1.hpp"
 #include "openvino/pass/matcher_pass.hpp"
 #include "openvino/pass/pattern/matcher.hpp"
 #include "openvino/pass/pattern/op/block.hpp"
+#include "openvino/pass/pattern/op/pattern.hpp"
 #include "ov_ops/type_relaxed.hpp"
 #include "transformations/rt_info/dequantization_node.hpp"
 
@@ -80,50 +76,12 @@ inline ov::matcher_pass_callback make_int8_bias_reorder_callback(
         }
 
         auto add_op = ov::as_type_ptr<ov::opset1::Add>(add);
-        if (!add_op) {
-            return false;
-        }
+        OPENVINO_ASSERT(add_op, "Matched bias must be an Add");
 
         const bool mul_is_in0 = add_op->get_input_node_ptr(0) == mul.get();
         OPENVINO_ASSERT(mul_is_in0 || add_op->get_input_node_ptr(1) == mul.get(),
                         "Matched Multiply must be an input of matched Add");
         const int multiply_branch = mul_is_in0 ? 0 : 1;
-
-        // NetworkHelper::swapMultiplyAndAdd constructs the replacement Add with default NUMPY broadcasting.
-        // Normalize PDPD-broadcast bias constants to an equivalent NUMPY-aligned shape before swapping so
-        // lower-rank channel biases (e.g. [OC] with axis=1) do not broadcast over trailing spatial axes.
-        const auto& autob = add_op->get_autob();
-        if (autob.m_type == ov::op::AutoBroadcastType::PDPD) {
-            if (multiply_branch != 0) {
-                return false;
-            }
-            const auto& out_pshape = add_op->get_output_partial_shape(0);
-            auto orig_bias = ov::as_type_ptr<ov::op::v0::Constant>(add_op->get_input_node_shared_ptr(1));
-            if (!out_pshape.rank().is_static() || !orig_bias) {
-                return false;
-            }
-            const auto out_rank = static_cast<size_t>(out_pshape.rank().get_length());
-            const auto& bias_shape = orig_bias->get_shape();
-            if (bias_shape.size() > out_rank) {
-                return false;
-            }
-            const size_t max_offset = out_rank - bias_shape.size();
-            if (autob.m_axis < -1 || autob.m_axis > static_cast<int64_t>(max_offset)) {
-                return false;
-            }
-            const size_t offset = autob.m_axis == -1 ? max_offset : static_cast<size_t>(autob.m_axis);
-            if (offset != max_offset) {
-                ov::Shape padded_shape(out_rank, 1);
-                std::copy(bias_shape.begin(),
-                          bias_shape.end(),
-                          padded_shape.begin() + static_cast<std::ptrdiff_t>(offset));
-                auto reshaped_bias = std::make_shared<ov::op::v0::Constant>(*orig_bias, padded_shape);
-                ov::copy_runtime_info(orig_bias, reshaped_bias);
-                add_op->input(1).replace_source_output(reshaped_bias);
-                add_op->set_autob(ov::op::AutoBroadcastType::NUMPY);
-                add_op->validate_and_infer_types();
-            }
-        }
 
         auto new_mul = ov::as_type_ptr<ov::opset1::Multiply>(
             ov::pass::low_precision::NetworkHelper::swapMultiplyAndAdd(add_op, multiply_branch));
@@ -164,7 +122,10 @@ class ConvertGemmBias : public ov::pass::MatcherPass {
 protected:
     template <class... BlockArgs>
     explicit ConvertGemmBias(const char* pass_name, BlockArgs... block_args) {
-        auto block = std::make_shared<GemmBlock>(true, block_args...);
+        // swapMultiplyAndAdd constructs the replacement Add with NUMPY broadcasting.
+        auto block = std::make_shared<GemmBlock>(true,
+                                                 ov::pass::pattern::attrs_match({{"auto_broadcast", "numpy"}}),
+                                                 block_args...);
         register_matcher(std::make_shared<ov::pass::pattern::Matcher>(block, pass_name),
                          make_int8_bias_reorder_callback(block));
     }

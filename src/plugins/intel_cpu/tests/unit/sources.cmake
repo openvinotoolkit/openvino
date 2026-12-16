@@ -62,7 +62,6 @@ set(CPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/shape_inference_test/broadcast_shape_inference.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shape_inference_test/bucketize_shape_inference_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shape_inference_test/col2im_shape_inference_test.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/shape_inference_test/compare_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shape_inference_test/concat_shape_inference_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shape_inference_test/convolution_backprop_shape_inference_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shape_inference_test/ctc_greedy_decoder_seq_len_shape_inference_test.cpp
@@ -196,6 +195,7 @@ set(CPU_UNIT_TESTS_X64_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/softmax_kernel_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/xattention_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/nodes/eltwise_node_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/nodes/executors/gathermatmul_dst_precision_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/nodes/kernels/x64/paged_page_table_check_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/nodes/kernels/x64/selective_ssm_jit_kernel_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/snippets_transformations/x64/brgemm_supported_precisions.cpp

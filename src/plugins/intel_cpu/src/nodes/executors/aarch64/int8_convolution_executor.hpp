@@ -4,9 +4,7 @@
 
 #pragma once
 
-#include <cstddef>
 #include <memory>
-#include <vector>
 
 #include "cpu_types.h"
 #include "memory_desc/cpu_memory_desc.h"
@@ -24,21 +22,8 @@ public:
     Int8ConvolutionExecutor(const ConvAttrs& attrs, const MemoryArgs& memory, const ExecutorContext::CPtr& context);
     ~Int8ConvolutionExecutor() override;
 
-    static bool supports(const ConvConfig& config, LayoutType srcLayout = LayoutType::nspc);
+    static bool supports(const ConvConfig& config);
     static bool supportsU8Oc16Geometry(const VectorDims& input, const VectorDims& weights, const VectorDims& output);
-    static bool supportsOc1Geometry(const VectorDims& src,
-                                    const VectorDims& weights,
-                                    const VectorDims& dst,
-                                    const std::vector<size_t>& strides,
-                                    const std::vector<size_t>& dilations,
-                                    const std::vector<ptrdiff_t>& padsBegin,
-                                    const std::vector<ptrdiff_t>& padsEnd);
-    static bool supportsSparseI8mmU8Geometry(const VectorDims& input,
-                                             const VectorDims& weights,
-                                             const VectorDims& output);
-    static bool supportsSparseI8mmF32Geometry(const VectorDims& input,
-                                              const VectorDims& weights,
-                                              const VectorDims& output);
 
     bool update(const MemoryArgs& /*memory*/) override {
         return true;

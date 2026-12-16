@@ -105,13 +105,6 @@ set(GPU_RUNTIME_ZE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/ze/ze_stream.hpp
 )
 
-set(GPU_RUNTIME_ZE_COMPUTE_RUNTIME_HEADERS
-    ${CMAKE_CURRENT_LIST_DIR}/ze/compute_runtime/ze_intel_gpu.h
-    ${CMAKE_CURRENT_LIST_DIR}/ze/compute_runtime/ze_stypes.h
-    ${CMAKE_CURRENT_LIST_DIR}/ze/compute_runtime/zex_common.h
-    ${CMAKE_CURRENT_LIST_DIR}/ze/compute_runtime/zex_event.h
-)
-
 set(GPU_RUNTIME_SYCL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/sycl/sycl_base_event.hpp
     ${CMAKE_CURRENT_LIST_DIR}/sycl/sycl_base_kernel.cpp
