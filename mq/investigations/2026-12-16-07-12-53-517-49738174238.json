@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-16-07-12-53-517-49738174238",
+  "timestamp": "2026-12-16T07:12:53Z",
+  "run_id": "49738174238",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49738174238",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "40790",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40790",
+  "author": "davidsnam-intel",
+  "category": "Code Issue",
+  "title": "Build fails: undeclared OV_CAPTURE_CPY_AND_THIS lambda capture (fuse_moe_scatter_reduce.cpp)",
+  "signature": "'OV_CAPTURE_CPY_AND_THIS' was not declared in this scope|Code Issue",
+  "signature_hash": "dd17ac9a421ab56a",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "Build / Build",
+      "conclusion": "failure",
+      "symptom": "GCC fails compiling intel_gpu fuse_moe_scatter_reduce.cpp: OV_CAPTURE_CPY_AND_THIS undeclared, then cascading 'not captured' errors on lines 42-48; ninja stops"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Check status of all jobs exits 1 because Build failed (no independent failure)"
+    }
+  ],
+  "key_errors": [
+    "src/plugins/intel_gpu/src/plugin/transformations/fuse_moe_scatter_reduce.cpp:40:43: error: 'OV_CAPTURE_CPY_AND_THIS' was not declared in this scope",
+    "src/plugins/intel_gpu/src/plugin/transformations/fuse_moe_scatter_reduce.cpp:42:36: error: 'this' was not captured for this lambda function",
+    "src/plugins/intel_gpu/src/plugin/transformations/fuse_moe_scatter_reduce.cpp:46:84: error: 'data_m' is not captured",
+    "src/plugins/intel_gpu/src/plugin/transformations/fuse_moe_scatter_reduce.cpp:48:38: error: 'rows_m' is not captured",
+    "ninja: build stopped: subcommand failed."
+  ],
+  "root_cause": "Merge-queue group pr-40790 (branch gh-readonly-queue/master/pr-40790-1ce87956, run head a33c9537) was built with src/plugins/intel_gpu/src/plugin/transformations/fuse_moe_scatter_reduce.cpp, whose MatcherPass lambda uses the capture list [OV_CAPTURE_CPY_AND_THIS] (line 40). The macro is undefined in the built tree, so GCC treats the capture as an unknown identifier and the lambda captures nothing; uses of this and of data_m, weights_m, row_lut_m, rows_m, weighted_m and split_m on lines 42-48 then fail. PR 40790 changes only six files (permute_ref.cl, permute_kernel_ref.cpp and permute tests) and does not touch fuse_moe_scatter_reduce.cpp (confirmed from commit a33c9537 file stats). The file is therefore inherited from the merge-group base, not from this PR. The local checkout (edecb0ef, 2026-12-16 05:30Z) is older than the triggering commit (a33c9537, 06:49Z), so its lack of the file is not evidence about current master. The file's origin and the macro's status on master could not be confirmed: GitHub content and commit reads were blocked by the integrity policy and code search was rate-limited.",
+  "reproduction_steps": "Configure as in the Linux (Ubuntu 22.04, Python 3.11) job (GCC, Ninja, -Werror, ENABLE_TESTS=ON) on a base that contains fuse_moe_scatter_reduce.cpp, then run: ninja src/plugins/intel_gpu/CMakeFiles/openvino_intel_gpu_plugin.dir/src/plugin/transformations/fuse_moe_scatter_reduce.cpp.o. Confirm the macro is missing with: git grep -n OV_CAPTURE_CPY_AND_THIS -- src (no matches on edecb0ef1f9d7f9dac3169de570015e9c5f99070).",
+  "recommended_actions": [
+    "Check on current master (not the stale local checkout) whether src/plugins/intel_gpu/src/plugin/transformations/fuse_moe_scatter_reduce.cpp exists and whether OV_CAPTURE_CPY_AND_THIS is defined (git grep -n OV_CAPTURE_CPY_AND_THIS -- src).",
+    "If master contains the file without the macro, the src/plugins/intel_gpu owners must replace the undefined [OV_CAPTURE_CPY_AND_THIS] capture at line 40 with explicit captures such as [=, this], or revert the change that added the file.",
+    "If the file is absent on current master, the merge-group base was stale; rebuild the queue group on current master.",
+    "Do not rebase or edit PR 40790 to fix this failure; its diff does not touch the failing file."
+  ],
+  "prevention_strategies": "Verify that lambda capture macros are defined on the base branch before merging matcher passes. Require a GCC -Werror build of openvino_intel_gpu_plugin for merge-queue groups that touch the plugin, and rebuild stale merge-queue groups after master changes that remove or rename shared macros.",
+  "historical_context": "Pattern dd17ac9a421ab56a, first seen 2026-12-09T10:08:22Z. Recent runs on 2026-12-15 and 2026-12-16 hit the same error across PRs 38941, 39987, 40406, 40433, 40495, 40644, 40965, 41000, 41017 and 41140. Earlier records state no fix is recorded on master. The current root cause on master is unverified; the earlier note that the macro was removed from master is not confirmed by this run."
+}

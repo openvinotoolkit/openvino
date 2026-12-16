@@ -2,12 +2,13 @@
   "schema_version": "1.0",
   "signature": "'OV_CAPTURE_CPY_AND_THIS' was not declared in this scope|Code Issue",
   "signature_hash": "dd17ac9a421ab56a",
-  "title": "Build fails: undeclared OV_CAPTURE_CPY_AND_THIS lambda capture (macro not defined in master)",
+  "title": "Build fails: undeclared OV_CAPTURE_CPY_AND_THIS lambda capture (fuse_moe_scatter_reduce.cpp)",
   "category": "Code Issue",
-  "count": 26,
+  "count": 27,
   "first_seen": "2026-12-09T10:08:22Z",
-  "last_seen": "2026-12-16T06:33:55Z",
+  "last_seen": "2026-12-16T07:12:53Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/49738174238",
     "https://github.com/openvinotoolkit/openvino/actions/runs/49733592116",
     "https://github.com/openvinotoolkit/openvino/actions/runs/49730507566",
     "https://github.com/openvinotoolkit/openvino/actions/runs/49710187305",
@@ -16,10 +17,10 @@
     "https://github.com/openvinotoolkit/openvino/actions/runs/49700907450",
     "https://github.com/openvinotoolkit/openvino/actions/runs/49683910791",
     "https://github.com/openvinotoolkit/openvino/actions/runs/49683907000",
-    "https://github.com/openvinotoolkit/openvino/actions/runs/49671076180",
-    "https://github.com/openvinotoolkit/openvino/actions/runs/49671069356"
+    "https://github.com/openvinotoolkit/openvino/actions/runs/49671076180"
   ],
   "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/40790",
     "https://github.com/openvinotoolkit/openvino/pull/40433",
     "https://github.com/openvinotoolkit/openvino/pull/40406",
     "https://github.com/openvinotoolkit/openvino/pull/40965",
@@ -28,10 +29,10 @@
     "https://github.com/openvinotoolkit/openvino/pull/38941",
     "https://github.com/openvinotoolkit/openvino/pull/39987",
     "https://github.com/openvinotoolkit/openvino/pull/41017",
-    "https://github.com/openvinotoolkit/openvino/pull/41000",
-    "https://github.com/openvinotoolkit/openvino/pull/40644"
+    "https://github.com/openvinotoolkit/openvino/pull/41000"
   ],
   "recent_timestamps": [
+    "2026-12-16T07:12:53Z",
     "2026-12-16T06:33:55Z",
     "2026-12-16T06:17:10Z",
     "2026-12-16T03:46:19Z",
