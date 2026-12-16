@@ -902,20 +902,6 @@ void Eltwise::selectOptimalPrimitiveDescriptor() {
     selectPreferPrimitiveDescriptor(getImplPriority(), true);
 }
 
-// Reshape uses its input's memory, so a chain of Reshapes shares a single buffer.
-// Walk up the chain (through the first input edge only) and report whether any
-// node in it has another consumer.
-static bool sharedMemoryHasOtherReaders(const NodePtr& node) {
-    NodePtr current = node;
-    while (current->getType() == Type::Reshape && !current->getParentEdges().empty()) {
-        current = current->getParentEdgeAt(0)->getParent();
-        if (current->getChildEdges().size() != 1) {
-            return true;
-        }
-    }
-    return false;
-}
-
 bool Eltwise::canBeInPlace() const {
     // Preserve cached constant results across inference calls.
     if (getParentEdgeAt(0)->getParent()->isConstant() && !isConstant()) {
@@ -941,12 +927,6 @@ bool Eltwise::canBeInPlace() const {
                 }
             }
         }
-    }
-
-    // Only the first input's memory is shared with the output,
-    // so only the chain above the first input needs checking.
-    if (sharedMemoryHasOtherReaders(getParentEdgeAt(0)->getParent())) {
-        return false;
     }
 
     return getInputShapeAtPort(0) == getOutputShapeAtPort(0);
