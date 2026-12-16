@@ -196,16 +196,31 @@ protected:
 
     // Compares every range in `dst` with an untimed buffered read of the same file bytes
     static void verify(const Step& step, const char* dst) {
-        static WeightFileReader reference(s_path, WeightFileReader::Mode::BUFFERED);
         std::vector<char> expected;
         for (const auto& range : step) {
             expected.resize(range.bytes);
-            reference.read(expected.data(), range.bytes, range.offset);
+            reference().read(expected.data(), range.bytes, range.offset);
             if (std::memcmp(expected.data(), dst, range.bytes) != 0) {
                 const auto mismatch = std::mismatch(expected.begin(), expected.end(), dst);
                 FAIL() << "Wrong bytes at file offset " << range.offset + (mismatch.first - expected.begin());
             }
             dst += range.bytes;
+        }
+    }
+
+    static WeightFileReader& reference() {
+        static WeightFileReader reader(s_path, WeightFileReader::Mode::BUFFERED);
+        return reader;
+    }
+
+    // Brings every range of `steps` into the page cache, so each warm measurement starts from the same state
+    static void preload(const std::vector<Step>& steps) {
+        std::vector<char> scratch;
+        for (const auto& step : steps) {
+            for (const auto& range : step) {
+                scratch.resize(range.bytes);
+                reference().read(scratch.data(), range.bytes, range.offset);
+            }
         }
     }
 
@@ -215,6 +230,9 @@ protected:
                         const std::vector<Step>& steps,
                         const Destination& destination,
                         const std::function<void(const Step&, char*)>& read_step) {
+        if (!cold) {
+            preload(steps);
+        }
         std::vector<double> step_ms;
         double total_seconds = 0;
         size_t total_bytes = 0;
