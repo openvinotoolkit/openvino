@@ -5,6 +5,7 @@
 #include "common.hpp"
 
 #include <unordered_map>
+#include <utility>
 
 #include "Python.h"
 #include "openvino/core/except.hpp"
@@ -136,7 +137,7 @@ py::array bytes_array_from_tensor(ov::Tensor&& t) {
     if (t.get_size() == 0) {
         return py::array(py::dtype("S1"), t.get_shape());
     }
-    auto data = t.data<std::string>();
+    const auto data = t.data<const std::string>();
 
     size_t max_stride = 1;
     for (size_t i = 0; i < t.get_size(); ++i) {
@@ -175,7 +176,7 @@ py::array string_array_from_tensor(ov::Tensor&& t) {
         return py::array(py::dtype("U1"), t.get_shape());
     }
     // Approach that is compact and faster than np.char.decode(tensor.data):
-    auto data = t.data<std::string>();
+    const auto data = t.data<const std::string>();
     py::list _list;
     for (size_t i = 0; i < t.get_size(); ++i) {
         PyObject* _unicode_obj = PyUnicode_DecodeUTF8(&data[i][0], data[i].length(), "replace");
@@ -339,8 +340,20 @@ py::array array_from_tensor(ov::Tensor&& t, bool is_shared) {
         }
     }
 
-    return is_shared ? py::array(dtype, shape, strides, t.data(), py::cast(t))
-                     : py::array(dtype, shape, strides, t.data());
+    // Tensors over read-only memory (e.g. Constant views) reject non-const access: expose them as read-only arrays.
+    const auto [ptr, read_only] = [&t]() -> std::pair<const void*, bool> {
+        try {
+            return {t.data(), false};
+        } catch (const ov::Exception&) {
+            return {std::as_const(t).data(), true};
+        }
+    }();
+
+    auto array = is_shared ? py::array(dtype, shape, strides, ptr, py::cast(t)) : py::array(dtype, shape, strides, ptr);
+    if (is_shared && read_only) {
+        array.attr("flags").attr("writeable") = false;
+    }
+    return array;
 }
 
 py::array array_from_constant_copy(ov::op::v0::Constant&& c) {
