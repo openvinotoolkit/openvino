@@ -139,7 +139,7 @@ bool FrontEnd::supported_impl(const std::vector<ov::Any>& variants) const {
         version = get_ir_version(local_model_stream);
         local_model_stream.close();
     } else if (model_buffer) {
-        version = get_ir_version(model_buffer->get_ptr<char>(), model_buffer->size());
+        version = get_ir_version(model_buffer->data_as<char>(), model_buffer->size());
     } else {
         return false;
     }
@@ -238,10 +238,10 @@ InputModel::Ptr FrontEnd::load_impl(const std::vector<ov::Any>& variants) const 
                 bin_stream.seekg(0, std::ios::beg);
 
                 auto aligned_weights_buffer = std::make_shared<ov::AlignedBuffer>(file_size);
-                bin_stream.read(aligned_weights_buffer->get_ptr<char>(), aligned_weights_buffer->size());
+                bin_stream.read(aligned_weights_buffer->data_as<char>(), aligned_weights_buffer->size());
 
                 auto weights = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(
-                    aligned_weights_buffer->get_ptr<char>(),
+                    aligned_weights_buffer->data_as<char>(),
                     aligned_weights_buffer->size(),
                     aligned_weights_buffer,
                     ov::create_base_descriptor(

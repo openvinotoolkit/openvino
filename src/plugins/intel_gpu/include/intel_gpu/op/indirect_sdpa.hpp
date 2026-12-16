@@ -25,7 +25,9 @@ public:
                  const std::vector<int64_t>& order_k,
                  const std::vector<int64_t>& order_v,
                  const std::vector<int64_t>& order_out,
-                 ov::element::Type output_type = ov::element::dynamic);
+                 ov::element::Type output_type = ov::element::dynamic,
+                 CausalMaskAlignment causal_mask_alignment = CausalMaskAlignment::UPPER_LEFT,
+                 int64_t sliding_window_size = 0);
 
     IndirectSDPA(const OutputVector& data_inputs,
                  const ov::Output<Node>& beam_table,
@@ -36,7 +38,9 @@ public:
                  const std::vector<int64_t>& order_v,
                  const std::vector<int64_t>& order_out,
                  const QuantizationAttribute& quantization_attribute,
-                 ov::element::Type output_type = ov::element::dynamic);
+                 ov::element::Type output_type = ov::element::dynamic,
+                 CausalMaskAlignment causal_mask_alignment = CausalMaskAlignment::UPPER_LEFT,
+                 int64_t sliding_window_size = 0);
 
     bool visit_attributes(ov::AttributeVisitor &visitor) override;
     void validate_and_infer_types() override;

@@ -25,6 +25,7 @@
 #include "openvino/core/type/float16.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/fake_quantize.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/cos.hpp"
@@ -1148,6 +1149,42 @@ TEST(IncreasePositionIdsLTXVideoCallbackTest, CollectsAndPreservesOriginalConsta
         EXPECT_NE(rounded->cast_vector<float>()[0], coefficient_values[0]);
         EXPECT_NO_THROW(graph.model->validate_nodes_and_infer_types());
     }
+}
+
+TEST(IncreasePositionIdsLTXVideoCallbackTest, DoesNotCollectUnpairedSinCosUpstreamFakeQuantizeRanges) {
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{4});
+    auto input_f32 = std::make_shared<ov::op::v0::Convert>(input, ov::element::f32);
+    auto input_low = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {-1.0f});
+    auto input_high = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {1.0f});
+    auto output_low = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {-1.0f});
+    auto output_high = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {1.0f});
+    auto fake_quantize = std::make_shared<ov::op::v0::FakeQuantize>(
+        input_f32,
+        input_low,
+        input_high,
+        output_low,
+        output_high,
+        256);
+    auto sin_input = std::make_shared<ov::op::v1::Add>(
+        fake_quantize,
+        ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {0.25f}));
+    auto cos_input = std::make_shared<ov::op::v1::Multiply>(
+        fake_quantize,
+        ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {2.0f}));
+    auto sin = std::make_shared<ov::op::v0::Sin>(sin_input);
+    auto cos = std::make_shared<ov::op::v0::Cos>(cos_input);
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{sin, cos}, ov::ParameterVector{input});
+
+    const auto constants = run_ltx_constant_precision_passes(model);
+    for (const auto& range : {input_low, input_high, output_low, output_high}) {
+        EXPECT_EQ(constants->count(range.get()), 0);
+    }
+    for (size_t port = 1; port <= 4; ++port) {
+        const auto range = ov::as_type_ptr<ov::op::v0::Constant>(fake_quantize->get_input_node_shared_ptr(port));
+        ASSERT_NE(range, nullptr);
+        EXPECT_EQ(range->get_element_type(), ov::element::f16);
+    }
+    EXPECT_NO_THROW(model->validate_nodes_and_infer_types());
 }
 
 TEST(IncreasePositionIdsLTXVideoCallbackTest, RestoresOriginalFP32Angles) {

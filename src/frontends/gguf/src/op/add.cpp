@@ -17,8 +17,12 @@ OutputVector translate_add(const NodeContext& context) {
     num_inputs_check(context, 2, 2);
     auto lhs = context.get_input(0);
     auto rhs = context.get_input(1);
-    const auto output_type = lhs.get_element_type();
-    if (output_type != rhs.get_element_type()) {
+    // ggml_add_cast writes a destination type that differs from src0.
+    auto output_type = context.get_attribute<ov::element::Type>("output_type", ov::element::dynamic);
+    if (output_type.is_dynamic()) {
+        output_type = lhs.get_element_type();
+    }
+    if (lhs.get_element_type() != rhs.get_element_type() || lhs.get_element_type() != output_type) {
         lhs = std::make_shared<ov::op::v0::Convert>(lhs, ov::element::f32);
         rhs = std::make_shared<ov::op::v0::Convert>(rhs, ov::element::f32);
     }

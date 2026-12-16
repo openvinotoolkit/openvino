@@ -59,6 +59,7 @@
 #include "pyopenvino/graph/ops/loop.hpp"
 #include "pyopenvino/graph/ops/paged_attention_extension.hpp"
 #include "pyopenvino/graph/ops/internal/gqa_extension.hpp"
+#include "pyopenvino/graph/ops/internal/mla_extension.hpp"
 #include "pyopenvino/graph/ops/parameter.hpp"
 #include "pyopenvino/graph/ops/read_value.hpp"
 #include "pyopenvino/graph/ops/result.hpp"
@@ -183,7 +184,7 @@ PYBIND11_MODULE(_pyopenvino, m) {
         R"(
             Save model into IR files (xml and bin). Floating point weights are compressed to FP16 by default.
             This method saves a model to IR applying all necessary transformations that usually applied
-            in model conversion flow provided by OVC tool. Paricularly, floatting point weights are
+            in model conversion flow provided by OVC tool. Particularly, floating point weights are
             compressed to FP16, debug information in model nodes are cleaned up, etc.
 
             :param model: model which will be converted to IR representation
@@ -246,6 +247,7 @@ PYBIND11_MODULE(_pyopenvino, m) {
     regclass_graph_op_Constant(m_op);
     regclass_graph_op_PagedAttentionExtension(m_op);
     regclass_graph_op_GroupQueryAttention(m_op);
+    regclass_graph_op_MultiHeadLatentAttention(m_op);
     regclass_graph_op_Parameter(m_op);
     regclass_graph_op_ReadValue(m_op);
     regclass_graph_op_Result(m_op);
