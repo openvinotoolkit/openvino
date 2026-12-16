@@ -202,7 +202,7 @@ ov_dependent_option (ENABLE_STRICT_DEPENDENCIES "Skip configuring \"convinient\"
 
 if(CMAKE_HOST_LINUX AND LINUX)
     # Debian packages are enabled on Ubuntu systems
-    # so, system TBB / pugixml / OpenCL can be tried for usage
+    # so, system TBB / pugixml can be tried for usage
     set(ENABLE_SYSTEM_LIBS_DEFAULT ON)
 else()
     set(ENABLE_SYSTEM_LIBS_DEFAULT OFF)
@@ -233,7 +233,7 @@ ov_dependent_option(ENABLE_SYSTEM_FLATBUFFERS "Enables use of system flatbuffers
 if(APPLE)
     set(ENABLE_SYSTEM_OPENCL_DEFAULT ON)
 else()
-    set(ENABLE_SYSTEM_OPENCL_DEFAULT ${ENABLE_SYSTEM_LIBS_DEFAULT})
+    set(ENABLE_SYSTEM_OPENCL_DEFAULT OFF)
 endif()
 ov_dependent_option (ENABLE_SYSTEM_OPENCL "Enables use of system OpenCL" ${ENABLE_SYSTEM_OPENCL_DEFAULT}
     "ENABLE_INTEL_GPU" OFF)
