@@ -247,6 +247,8 @@ INSTANTIATE_TEST_SUITE_P(
         LaCase{"gated_delta_no_past", Rule::GATED_DELTA, 4, 2, 2, 8, 8, 2, 4, false},
         LaCase{"gated_delta_explicit_scale", Rule::GATED_DELTA, 2, 2, 2, 8, 8, 1, 3, true, false, false, 0.7f},
         LaCase{"gated_delta_long", Rule::GATED_DELTA, 2, 2, 2, 32, 32, 1, 33},
+        LaCase{"gated_delta_empty_sequence", Rule::GATED_DELTA, 2, 2, 2, 4, 4, 1, 0},
+        LaCase{"linear_empty_sequence_no_past", Rule::LINEAR, 4, 2, 2, 4, 4, 2, 0, false},
         LaCase{"gated_delta_f16", Rule::GATED_DELTA, 4, 2, 2, 8, 8, 1, 4, true, false, false, 0.0f, element::f16},
         LaCase{"delta_bf16", Rule::DELTA, 2, 2, 2, 8, 8, 1, 4, true, false, false, 0.0f, element::bf16}),
     case_name);

@@ -162,7 +162,19 @@ ov::OutputVector ov::pass::LinearAttentionDecomposition::decompose(
         state = register_new_node<v3::Broadcast>(v0::Constant::create(f32, ov::Shape{}, {0.0f}), state_shape);
     }
 
-    const auto recurrence = make_recurrence(query, key, value, state, gate, beta);
+    // A statically empty sequence has no recurrence: the output is empty and the state passes through.
+    const auto& seq_dim = node->get_input_partial_shape(static_cast<size_t>(LAInputs::QUERY))[1];
+    ov::OutputVector recurrence;
+    if (seq_dim.is_static() && seq_dim.get_length() == 0) {
+        const auto batch = register_new_node<v8::Gather>(register_new_node<v3::ShapeOf>(query),
+                                                         la::i64_const({0}),
+                                                         la::i64_const({0}));
+        const auto shape =
+            register_new_node<v0::Concat>(ov::OutputVector{batch, la::i64_const({0, kv_heads, group, dv})}, 0);
+        recurrence = {register_new_node<v3::Broadcast>(v0::Constant::create(f32, ov::Shape{}, {0.0f}), shape), state};
+    } else {
+        recurrence = make_recurrence(query, key, value, state, gate, beta);
+    }
 
     const auto out_heads = std::max(q_heads, kv_heads);
     ov::Output<ov::Node> output = reshape(recurrence[0], {0, 0, out_heads * dv});
