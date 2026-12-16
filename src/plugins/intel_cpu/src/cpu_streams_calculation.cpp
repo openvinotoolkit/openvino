@@ -376,8 +376,9 @@ void determine_tbb_partitioner_and_threads(Config& config,
     bool static_case_5 = has_lp_ecores && is_static_partitioner_case_5(tolerance);
 
     if (is_static_partitioner_case_1(tolerance) || is_static_partitioner_case_2(tolerance) || static_case_3 ||
-        static_case_4 || static_case_5 || is_static_partitioner_low_compute_low_add_pressure_profile(tolerance) ||
-        is_static_partitioner_light_gemm_dominant_profile(tolerance)) {
+        static_case_4 || static_case_5 ||
+        (has_lp_ecores && (is_static_partitioner_low_compute_low_add_pressure_profile(tolerance) ||
+                           is_static_partitioner_light_gemm_dominant_profile(tolerance)))) {
         config.tbbPartitioner = TbbPartitioner::STATIC;
     } else {
         config.tbbPartitioner = TbbPartitioner::AUTO;
@@ -1283,13 +1284,14 @@ void configure_x86_hybrid_threads(Config& config,
                                   const std::vector<std::vector<int>>& proc_type_table,
                                   const ov::MemBandwidthPressure& tolerance,
                                   bool int8_intensive,
-                                  bool is_LLM) {
+                                  bool is_LLM,
+                                  bool has_blocked_cores) {
     const int main_cores = proc_type_table[0][MAIN_CORE_PROC];
     const int efficient_cores = proc_type_table[0][EFFICIENT_CORE_PROC];
     const int lp_efficient_cores = proc_type_table[0][LP_EFFICIENT_CORE_PROC];
 
     const bool is_hybrid_applicable = (main_cores < config.threads || config.threads == 0) &&
-                                      (ov::get_number_of_blocked_cores() != 0 || lp_efficient_cores > 0) &&
+                                      (has_blocked_cores || lp_efficient_cores > 0) &&
                                       efficient_cores <= 2 * main_cores;
 
     if (is_hybrid_applicable) {
@@ -1422,7 +1424,12 @@ int get_model_prefer_threads(const int num_streams,
         const int lp_efficient_cores = proc_type_table[0][LP_EFFICIENT_CORE_PROC];
 
         if (efficient_cores > 0 && main_cores > 0) {
-            configure_x86_hybrid_threads(config, proc_type_table, networkToleranceForLowCache, int8_intensive, is_LLM);
+            configure_x86_hybrid_threads(config,
+                                         proc_type_table,
+                                         networkToleranceForLowCache,
+                                         int8_intensive,
+                                         is_LLM,
+                                         ov::get_number_of_blocked_cores() != 0);
         } else if (efficient_cores == 0 && main_cores * 2 <= lp_efficient_cores) {
             configure_x86_hybrid_lp_threads(config, proc_type_table, networkToleranceForLowCache);
         } else {

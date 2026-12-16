@@ -658,6 +658,11 @@ TEST_F(ModelPreferThreadsIntegrationTest, direct_x86_hybrid_low_compute_low_add_
               proc_type_table[0][MAIN_CORE_PROC] + proc_type_table[0][EFFICIENT_CORE_PROC]);
     EXPECT_EQ(config.tbbPartitioner, TbbPartitioner::STATIC);
 
+    Config no_lp_config;
+    configure_x86_hybrid_threads(no_lp_config, {{24, 8, 16, 0, 0, 0, 0}}, tolerance, false, false, true);
+    EXPECT_EQ(no_lp_config.modelPreferThreadsLatency, 24);
+    EXPECT_EQ(no_lp_config.tbbPartitioner, TbbPartitioner::AUTO);
+
     tolerance.ratio_mem_limited_convs = 0.40f;
     Config near_miss_config;
     configure_x86_hybrid_threads(near_miss_config, proc_type_table, tolerance, false, false);
@@ -682,6 +687,11 @@ TEST_F(ModelPreferThreadsIntegrationTest, direct_x86_hybrid_light_gemm_dominant_
     EXPECT_EQ(config.modelPreferThreadsLatency,
               proc_type_table[0][MAIN_CORE_PROC] + proc_type_table[0][EFFICIENT_CORE_PROC]);
     EXPECT_EQ(config.tbbPartitioner, TbbPartitioner::STATIC);
+
+    Config no_lp_config;
+    configure_x86_hybrid_threads(no_lp_config, {{24, 8, 16, 0, 0, 0, 0}}, tolerance, false, false, true);
+    EXPECT_EQ(no_lp_config.modelPreferThreadsLatency, 24);
+    EXPECT_EQ(no_lp_config.tbbPartitioner, TbbPartitioner::AUTO);
 
     tolerance.total_light_gemms = 23;
     Config near_miss_config;
