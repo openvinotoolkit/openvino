@@ -147,6 +147,7 @@ void SetInternalBuffers(const arg_max_min_params& params, const ChunkConfig& con
 ParamsKey ArgMaxMinKernelTopKRadix::GetSupportedKey() const {
     ParamsKey k;
     k.EnableInputDataType(Datatype::F16);
+    k.EnableInputDataType(Datatype::BF16);
     k.EnableInputDataType(Datatype::F32);
     k.EnableAllOutputDataType();
     k.EnableInputLayout(DataLayout::bfyx);
@@ -176,7 +177,8 @@ bool ArgMaxMinKernelTopKRadix::Validate(const Params& p) const {
     const auto& params = static_cast<const arg_max_min_params&>(p);
 
     // Radix approach relies on bit manipulation of the IEEE-754 representation
-    if (params.inputs[0].GetDType() != Datatype::F16 && params.inputs[0].GetDType() != Datatype::F32) {
+    const auto input_type = params.inputs[0].GetDType();
+    if (input_type != Datatype::F16 && input_type != Datatype::BF16 && input_type != Datatype::F32) {
         DO_NOT_USE_THIS_KERNEL(p.layerID);
     }
 
@@ -249,7 +251,7 @@ JitConstants ArgMaxMinKernelTopKRadix::GetJitConstants(const arg_max_min_params&
     jit.AddConstant(MakeJitConstant("NUM_BUCKETS", kNumBuckets));
     jit.AddConstant(MakeJitConstant("BUCKET_GROUP_SIZE", kBucketGroupSize));
     jit.AddConstant(MakeJitConstant("TIE_GROUP_SIZE", kTieGroupSize));
-    jit.AddConstant(MakeJitConstant("SORTABLE_BITS", params.inputs[0].GetDType() == Datatype::F16 ? 16 : 32));
+    jit.AddConstant(MakeJitConstant("SORTABLE_BITS", params.inputs[0].GetDType() == Datatype::F32 ? 32 : 16));
 
     // PADDED_K: next power of 2 >= TOP_K (for bitonic sort)
     size_t padded_k = 1;

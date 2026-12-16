@@ -1131,7 +1131,7 @@ TEST(arg_max_min_test, check_second_output_data_type) {
 
 // =============================================================================
 // Tests for arg_max_min_topk_radix kernel
-// Conditions: f16/f32 input, N >= 2, SLM fits
+// Conditions: f16/bf16/f32 input, N >= 2, SLM fits
 // =============================================================================
 
 inline ExecutionConfig get_radix_topk_config(const cldnn::engine& engine, format::type fmt = format::bfyx) {
@@ -1950,6 +1950,63 @@ TEST(arg_max_gpu_topk_axis_bf16, internal_buffer_sort_indices) {
         [](size_t rows, size_t row_size) { return topk_radix_random_values(rows, row_size, 41); },
         ov::op::TopKSortType::SORT_INDICES,
         "arg_max_min_axis"));
+}
+
+// A dynamic sort axis selects the axis kernel by default.
+TEST(arg_max_gpu_topk_axis_bf16, dynamic_sort_axis) {
+    ASSERT_NO_FATAL_FAILURE(run_topk_radix_case<ov::bfloat16>(
+        ov::PartialShape{-1, -1, 1, 1},
+        {{2, 67, 1, 1}, {3, 257, 1, 1}, {1, 11, 1, 1}},
+        1,
+        ov::op::TopKMode::MIN,
+        5,
+        [](size_t rows, size_t row_size) {
+            return topk_radix_random_values(rows, row_size, 43);
+        },
+        ov::op::TopKSortType::SORT_INDICES,
+        "arg_max_min_axis",
+        false));
+}
+
+TEST(arg_max_gpu_topk_radix, bf16_static_special_values) {
+    for (const auto mode : {ov::op::TopKMode::MAX, ov::op::TopKMode::MIN}) {
+        SCOPED_TRACE(mode);
+        ASSERT_NO_FATAL_FAILURE(run_topk_radix_case<ov::bfloat16>(
+            ov::PartialShape{2, 512, 1, 1},
+            {{2, 512, 1, 1}},
+            1,
+            mode,
+            16,
+            [mode](size_t rows, size_t row_size) {
+                auto values = topk_radix_special_values(rows, row_size, mode);
+                for (size_t row = 0; row < rows; ++row) {
+                    const float sign = mode == ov::op::TopKMode::MAX ? 1.f : -1.f;
+                    values[row * row_size + 1] = sign * 0x1p20f;
+                    values[row * row_size + 2] = sign * 0x1p21f;
+                    values[row * row_size + 3] = sign * 0x1p-133f;
+                }
+                return values;
+            },
+            ov::op::TopKSortType::SORT_VALUES,
+            "arg_max_min_topk_radix",
+            false));
+    }
+}
+
+TEST(arg_max_gpu_topk_radix, bf16_chunked_dynamic_rows) {
+    constexpr int32_t sort_size = 17000;
+    ASSERT_NO_FATAL_FAILURE(run_topk_radix_case<ov::bfloat16>(
+        ov::PartialShape{-1, sort_size, 1, 1},
+        {{1, sort_size, 1, 1}, {4, sort_size, 1, 1}, {2, sort_size, 1, 1}},
+        1,
+        ov::op::TopKMode::MAX,
+        16,
+        [](size_t rows, size_t row_size) {
+            return topk_radix_tied_values(rows, row_size, 256, 47);
+        },
+        ov::op::TopKSortType::SORT_INDICES,
+        "arg_max_min_topk_radix",
+        false));
 }
 
 // Chunked mode with dynamic rows: the maximum level repeats in every chunk, so the first
