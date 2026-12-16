@@ -8,7 +8,7 @@ The B70 part of §7.3, §7.8, the probe calibration in §7.2 and the gemma-4 / r
 
 | Question | 1st-line tool | What this tool does not tell you |
 |---|---|---|
-| Which kernels actually ran, how many times, with what geometry? | cliloader `-d -dv`, `OV_VERBOSE=4` dispatch census | Why it is slow |
+| Which kernels actually ran, how many times, with what geometry? | cliloader `-d -dv`, `OV_VERBOSE=4` dispatch census (needs a `-DENABLE_DEBUG_CAPS=ON` build) | Why it is slow |
 | Pure GPU time of one call? | cliloader device time, the harness's OpenCL events | e2e latency, host overhead |
 | Is there register spill/scratch? | cliloader `SPILL=`/`TPM=`, ocloc `.zeinfo` | Whether the spill *is the bottleneck* |
 | Are the execution units idle, is DPAS used? | VTune GPU Hotspots `overview` (XVE active/stalled, XMX active, occupancy) | The source line/instruction of a stall |
@@ -58,6 +58,8 @@ OV_GPU_DUMP_SOURCES_PATH=/abs/dir/ OV_GPU_MAX_KERNELS_PER_BATCH=1 \
   $BIN --device_suffix=<n> --gtest_filter=...
 ```
 
+- `OV_GPU_DUMP_SOURCES_PATH` is a debug option: it needs a `-DENABLE_DEBUG_CAPS=ON` build (any build type) and is silently ignored
+  otherwise. `OV_GPU_MAX_KERNELS_PER_BATCH` works in every build.
 - Any directory works: the plugin appends a missing trailing `/`. An absolute path keeps the dump location independent of the working directory. While the path is set, OpenCL batches are built with an extra `-g -s <dumped file>` option. With `MAX_KERNELS_PER_BATCH=1` each kernel gets its own `.cl`/binary, which makes comparison easy.
 - **A kernel built on oneDNN microkernels cannot be reproduced from the OpenCL source alone.** Recompiling the source wrapper drops the fused GEMM that nGEN splices in, and accuracy FAILs. The first binary that CLIntercept saves right after `clBuildProgram` is also from before the splice and FAILs. The comparison baseline is the **final-linked native binary** of the exact kernel (`*_<hash>_GPU.bin`, empty build options).
 - Two kernels of one primitive (e.g. a prefill and a decode variant) can share the same hash file. Do not trust the hash alone; check the **kernel name inside the ELF** (`<kernel_name>`). Using the wrong one gave an argument error (`argument-52`) or invalid timing. Make the harness refuse to launch when the expected kernel's bytes are missing.
@@ -95,8 +97,10 @@ Traps the harness created (each one actually happened):
 
 ### Linux (Ubuntu) setup
 
-Before collecting on Ubuntu, allow GPU metric collection and process tracing. `sysctl` changes do not survive a reboot,
-so do this once per boot:
+Before collecting on Ubuntu, allow GPU metric collection and process tracing. These commands need root and relax system-wide
+security settings (`ptrace_scope=0` lets any process of a user attach to any other process of that user): **the user runs
+them; an agent runs them only after the user's explicit approval.** `sysctl` changes do not survive a reboot, so do this
+once per boot:
 
 ```bash
 sudo sysctl -w dev.i915.perf_stream_paranoid=0   # i915 driver: GPU metric streams for non-root users
@@ -106,8 +110,7 @@ sudo sysctl kernel.yama.ptrace_scope=0           # let VTune attach to and trace
 
 - A key exists only while its driver is loaded (a system with an i915 iGPU and an xe dGPU has both). `sysctl` reports an
   error for a missing key; ignore it.
-- These relax system security settings. Restore them after profiling: the two paranoid keys to 1, `ptrace_scope` to its
-  previous value (1 on a default Ubuntu).
+- Restore them after profiling: the two paranoid keys to 1, `ptrace_scope` to its previous value (1 on a default Ubuntu).
 
 ### Environment and basic commands
 
@@ -273,6 +276,6 @@ awk -F'\t' '$2>0{n++; s+=$2; if($3==1)t++} END{print n, s/n, t/n}' run.tsv   # b
   (the 32K rows above: 2321 vs 2238 MHz, `pl2` 68% vs 78%). Report it as such, with the `act_freq` of both arms. To attribute a
   difference to the kernel change, compare at matched clocks: check `act_freq` in both arms, or pin below the limit, which
   anything compared across sizes or across layers that run at different times needs anyway (two kernel variants of one model
-  differed 6-10% at 32K, 0.2% at a fixed clock). Changing the pin needs root: when lowering set `min_freq` first, when raising
-  `max_freq` first.
+  differed 6-10% at 32K, 0.2% at a fixed clock). Changing the pin needs root: the user changes it; an agent changes it only
+  after the user's explicit approval. When lowering set `min_freq` first, when raising `max_freq` first.
 - Power was capped by PL2 (`power1_cap` 230 W, package at most 64 C), not by temperature.

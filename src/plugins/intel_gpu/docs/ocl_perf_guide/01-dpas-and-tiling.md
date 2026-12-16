@@ -412,7 +412,7 @@ Failure modes to watch:
 3. **Filter candidates with a resource model**: the SLM formulas (§3.3), the GRF-aware work-item limit (§3.3), a live-register estimate (the float8 C count =
    the tile count, plus operand temporaries). Static prediction (ocloc spill) is **for reference only**; the runtime `SPILL=` is the final verdict (§7.3).
 4. **Build rebuild-free knobs first**: expose tiles / GRF mode / paths as JIT constants with env overrides and a trace of the config actually chosen. If release
-   builds compile the knobs out, sweep in a build that keeps them. Confirm with a source dump or the trace that the config was applied: identical results across
+   builds compile the knobs out, sweep in a build that keeps them. Confirm with a source dump (needs a `-DENABLE_DEBUG_CAPS=ON` build) or the trace that the config was applied: identical results across
    "different configs" mean the knob never reached the kernel. Trap: `setupvars.sh` wipes the positional arguments with `set --`, so an env passed that way was
    never applied (→ chapter 05). For ISA A/B, edit the `#define`s in a dumped source and compile with ocloc (→ chapter 04).
 5. **Candidate grid**: (total subgroup count, in the thousands) × (`wg_tile_s` 64 / 128) × (`wg_tile_r` 32 / 64) × (`sg_per_wg` 8 / 16) × (GRF 128 / 256).
