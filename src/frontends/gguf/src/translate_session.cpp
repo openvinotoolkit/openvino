@@ -45,6 +45,7 @@
 #include "openvino/op/transpose.hpp"
 #include "openvino/pass/constant_folding.hpp"
 #include "openvino/pass/manager.hpp"
+#include "pass/ggml_fusions.hpp"
 #include "pass/isolate_precision_sensitive_outputs.hpp"
 #include "pass/lower_set_rows_stateless.hpp"
 #include "pass/materialize_weights.hpp"
@@ -92,23 +93,32 @@ void add_rope_sin_cos(TensorMap& tensor_map, GgufDecoder& gguf_model_decoder) {
     const auto& rope_config = rope_config_any.as<RopeConfig>();
     // n_dims == 0 means the model uses no RoPE; per_op means each ROPE op builds its own sin/cos
     // (e.g. gemma4 where SWA and global layers differ), so skip the shared table entirely.
-    if (tensor_map.count("rope_cos") || !tensor_map.count("inp_pos") || rope_config.n_dims == 0 || rope_config.per_op) {
+    if (!tensor_map.count("inp_pos") || rope_config.n_dims == 0 || rope_config.per_op) {
         return;
     }
-    auto inp_pos = tensor_map.at("inp_pos").get_node_shared_ptr();
+    // The builder path calls this before every op, and rope_freqs.weight is emitted lazily, so a
+    // table with frequency factors is built once that weight appears.
     std::shared_ptr<ov::Node> rope_freqs_weight;
     if (tensor_map.find("rope_freqs.weight") != tensor_map.end()) {
         rope_freqs_weight = tensor_map.at("rope_freqs.weight").get_node_shared_ptr();
     }
+    const auto sections = rope_config.is_imrope ? RopeSections::INTERLEAVED : RopeSections::NONE;
+    const auto key = shared_rope_table_name(rope_config, sections, rope_freqs_weight != nullptr);
+    if (tensor_map.count(key + "/cos")) {
+        return;
+    }
+    auto inp_pos = tensor_map.at("inp_pos").get_node_shared_ptr();
 
-    auto sin_cos = make_sin_cos(rope_config, inp_pos, rope_freqs_weight, rope_config.is_imrope);
+    auto sin_cos = make_sin_cos(rope_config, inp_pos, rope_freqs_weight, sections);
     auto sin_theta = sin_cos.first;
     auto cos_theta = sin_cos.second;
 
     cos_theta.get_node_shared_ptr()->set_friendly_name("rope_cos");
     sin_theta.get_node_shared_ptr()->set_friendly_name("rope_sin");
-    tensor_map.insert({"rope_cos", cos_theta});
-    tensor_map.insert({"rope_sin", sin_theta});
+    tensor_map["rope_cos"] = cos_theta;
+    tensor_map["rope_sin"] = sin_theta;
+    tensor_map.insert({key + "/cos", cos_theta});
+    tensor_map.insert({key + "/sin", sin_theta});
 }
 
 }  // namespace
@@ -509,6 +519,9 @@ std::shared_ptr<Model> TranslateSession::apply_transformations(std::shared_ptr<M
     // StateManagementPattern, which admits no Convert between the KV-cache Concat and SDPA, and so
     // silently disables the PagedAttention backend for every GGUF model.
     manager.register_pass<ov::pass::EliminateConvert>();
+    manager.register_pass<pass::FuseIm2colMatMulToConvolution>();
+    // Before the Slice grouping below, which would hide the prefix Slices of an argsort.
+    manager.register_pass<pass::FuseArgsortTopK>();
     // ggml VIEWs of disjoint ranges of one tensor (fused q/k/v, z/beta/alpha) become Slices; as one
     // VariadicSplit the plugins can run them in place instead of as one copy kernel each.
     manager.register_pass<ov::pass::GroupedSliceToVSplitOptimization>();

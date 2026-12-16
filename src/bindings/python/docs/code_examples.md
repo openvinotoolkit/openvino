@@ -129,7 +129,7 @@ Keep in mind that in most real-life scenarios, modules and classes are registere
 When the module is created, classes can be added to it. Let's assume a class called `MyTensor` needs to be added in a new module. Here is a list of required features:
 
 * Handle construction from the `ov::Tensor` class and 1-D initialization from Python built-in list.
-* If there is a call upon `get_size`, return correct number of underlaying `Tensor` elements.
+* If there is a call upon `get_size`, return correct number of underlying `Tensor` elements.
 * If there is a call upon `say_hello`, the printed massage *"Hello there!"* and data held by `Tensor` should appear on the screen.
 
 Here is a simple blueprint for the `MyTensor` class. Notice how **not all** requirements are met:
