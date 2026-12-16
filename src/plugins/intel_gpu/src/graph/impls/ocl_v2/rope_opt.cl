@@ -545,8 +545,10 @@ uint cos_sin_p = p;
         // Mirror rms_gpu_bfyx_opt.cl arithmetic so the fused path matches the standalone RMSNorm.
         float partial = 0.0f;
         unroll_for (uint i = 0; i < VEC_SIZE; ++i) {
-            partial += native_powr(convert_float(in1[i]), 2);
-            partial += native_powr(convert_float(in2[i]), 2);
+            const float v1 = convert_float(in1[i]);
+            const float v2 = convert_float(in2[i]);
+            partial += v1 * v1;
+            partial += v2 * v2;
         }
         float total = 0.0f;
 #ifdef RMS_SUB_GROUP_SIZE
