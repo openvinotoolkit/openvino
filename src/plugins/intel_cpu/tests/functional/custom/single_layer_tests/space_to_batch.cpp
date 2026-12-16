@@ -168,7 +168,7 @@ std::vector<std::vector<ov::Shape>> staticInputShapes4D1 = {
 };
 
 std::vector<std::vector<InputShape>> dynamicInputShapes4D1 = {
-    {{{-1, -1, -1, -1}, {{1, 6, 4, 8}, {2, 4, 8, 10}, {1, 8, 4, 10}}},
+    {{{-1, -1, -1, -1}, {{1, 6, 4, 8}, {2, 4, 8, 10}, {2, 4, 8, 10}, {1, 8, 4, 10}}},
      {{4}, {{4}, {4}, {4}}},
      {{4}, {{4}, {4}, {4}}},
      {{4}, {{4}, {4}, {4}}}},
@@ -388,6 +388,34 @@ INSTANTIATE_TEST_SUITE_P(smoke_DynamicSpaceToBatchCPULayerTestCase_5D,
 INSTANTIATE_TEST_SUITE_P(smoke_DynamicSpaceToBatchCPULayerTestCaseWithBlocked_5D,
                          SpaceToBatchCPULayerTest,
                          dynamicSpaceToBatchParamsWithBlockedSet5D,
+                         SpaceToBatchCPULayerTest::getTestCaseName);
+
+const auto dynamicSpaceToBatchConstantAttrParamsSet4D1 =
+    ::testing::Combine(::testing::ValuesIn(dynamicInputShapes4D1),
+                       ::testing::ValuesIn(blockShape4D1),
+                       ::testing::ValuesIn(padsBegin4D1),
+                       ::testing::ValuesIn(padsEnd4D1),
+                       ::testing::Values(ov::element::f32),
+                       ::testing::Values(ov::test::utils::InputLayerType::CONSTANT),
+                       ::testing::ValuesIn(cpuParams_4D));
+
+INSTANTIATE_TEST_SUITE_P(smoke_DynamicSpaceToBatchConstantAttrCPULayerTestCase4D1,
+                         SpaceToBatchCPULayerTest,
+                         dynamicSpaceToBatchConstantAttrParamsSet4D1,
+                         SpaceToBatchCPULayerTest::getTestCaseName);
+
+const auto dynamicSpaceToBatchConstantAttrParamsSet5D =
+    ::testing::Combine(::testing::ValuesIn(dynamicInputShapes5D),
+                       ::testing::ValuesIn(blockShape5D),
+                       ::testing::ValuesIn(padsBegin5D),
+                       ::testing::ValuesIn(padsEnd5D),
+                       ::testing::Values(ov::element::f32),
+                       ::testing::Values(ov::test::utils::InputLayerType::CONSTANT),
+                       ::testing::ValuesIn(cpuParams_5D));
+
+INSTANTIATE_TEST_SUITE_P(smoke_DynamicSpaceToBatchConstantAttrCPULayerTestCase5D,
+                         SpaceToBatchCPULayerTest,
+                         dynamicSpaceToBatchConstantAttrParamsSet5D,
                          SpaceToBatchCPULayerTest::getTestCaseName);
 
 TEST(smoke_SpaceToBatchCPULayerTest, DynamicRuntimeAttrInputsRefresh) {

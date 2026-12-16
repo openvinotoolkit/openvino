@@ -500,6 +500,34 @@ INSTANTIATE_TEST_SUITE_P(smoke_DynamicBatchToSpaceCPULayerTestCaseOutputDimOne,
                          dynamicBatchToSpaceParamsSetOutputDimOne,
                          BatchToSpaceCPULayerTest::getTestCaseName);
 
+const auto dynamicBatchToSpaceConstantAttrParamsSet4D1 =
+    ::testing::Combine(::testing::ValuesIn(dynamicInputShapes4D1),
+                       ::testing::ValuesIn(blockShape4D1),
+                       ::testing::ValuesIn(cropsBegin4D1),
+                       ::testing::ValuesIn(cropsEnd4D1),
+                       ::testing::Values(ov::element::f32),
+                       ::testing::Values(ov::test::utils::InputLayerType::CONSTANT),
+                       ::testing::ValuesIn(cpuParams_4D));
+
+INSTANTIATE_TEST_SUITE_P(smoke_DynamicBatchToSpaceConstantAttrCPULayerTestCase4D1,
+                         BatchToSpaceCPULayerTest,
+                         dynamicBatchToSpaceConstantAttrParamsSet4D1,
+                         BatchToSpaceCPULayerTest::getTestCaseName);
+
+const auto dynamicBatchToSpaceConstantAttrParamsSet5D2 =
+    ::testing::Combine(::testing::ValuesIn(dynamicInputShapes5D2),
+                       ::testing::ValuesIn(blockShape5D2),
+                       ::testing::ValuesIn(cropsBegin5D2),
+                       ::testing::ValuesIn(cropsEnd5D2),
+                       ::testing::Values(ov::element::f32),
+                       ::testing::Values(ov::test::utils::InputLayerType::CONSTANT),
+                       ::testing::ValuesIn(cpuParams_5D));
+
+INSTANTIATE_TEST_SUITE_P(smoke_DynamicBatchToSpaceConstantAttrCPULayerTestCase5D2,
+                         BatchToSpaceCPULayerTest,
+                         dynamicBatchToSpaceConstantAttrParamsSet5D2,
+                         BatchToSpaceCPULayerTest::getTestCaseName);
+
 TEST(smoke_BatchToSpaceCPULayerTest, DynamicRuntimeAttrInputsRefresh) {
     auto core = ov::Core();
     auto data_param = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{-1, 1, -1, -1});
