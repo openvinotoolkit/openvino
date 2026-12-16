@@ -235,6 +235,7 @@ set(OP_CONVERSIONS_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/hard_sigmoid_decomposition.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/hsigmoid_decomposition.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/hswish_decomposition.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/linear_attention_decomposition.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/log_softmax_decomposition.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/lstm_cell_decomposition.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/op_conversions/mvn6_decomposition.cpp

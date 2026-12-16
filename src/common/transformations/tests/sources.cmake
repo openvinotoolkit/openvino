@@ -243,6 +243,7 @@ set(OP_CONVERSIONS_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/op_conversions/multi_head_latent_attention_decomposition_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op_conversions/hsigmoid_decomposition_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op_conversions/hswish_decomposition_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/op_conversions/linear_attention_decomposition_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op_conversions/log_softmax_decomposition_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op_conversions/mvn6_decomposition_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op_conversions/ngraph_depth_to_space_transform_test.cpp
