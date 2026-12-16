@@ -24,6 +24,7 @@ set(DEV_HEADERS
     ${CMAKE_CURRENT_LIST_DIR}/openvino/op/gated_delta_net.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/op/gated_residual.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/op/group_query_attention.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/openvino/op/linear_attention.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/op/moe.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/op/multi_head_latent_attention.hpp
     ${CMAKE_CURRENT_LIST_DIR}/openvino/op/ngram_hash_function.hpp
