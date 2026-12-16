@@ -4179,4 +4179,31 @@ TEST(constant_folding, loop_with_node_which_has_no_evaluate) {
     EXPECT_NO_THROW(pass::ConstantFolding().run_on_model(model));
     EXPECT_EQ(count_ops_of_type<op::v5::Loop>(model), 1);
 }
+
+// Needs the reference::loop fix: it increments the current iteration in place in its input (see Node::constant_fold).
+TEST(constant_folding, DISABLED_loop_with_constant_current_iteration_input_does_not_modify_the_constant) {
+    auto cur_iter = std::make_shared<op::v0::Parameter>(element::i64, Shape{});
+    auto one = op::v0::Constant::create(element::i64, Shape{}, {1});
+    auto sum = std::make_shared<op::v1::Add>(cur_iter, one);
+    auto body_condition = op::v0::Constant::create(element::boolean, Shape{1}, {true});
+    auto body = std::make_shared<Model>(OutputVector{body_condition, sum}, ParameterVector{cur_iter});
+
+    auto cur_iter_init = op::v0::Constant::create(element::i64, Shape{}, {5});
+    auto trip_count = op::v0::Constant::create(element::i64, Shape{1}, {2});
+    auto exec_condition = op::v0::Constant::create(element::boolean, Shape{1}, {true});
+    auto loop = std::make_shared<op::v5::Loop>(trip_count, exec_condition);
+    loop->set_function(body);
+    loop->set_special_body_ports({0, 0});
+    loop->set_invariant_input(cur_iter, cur_iter_init);
+    auto result = std::make_shared<op::v0::Result>(loop->get_iter_value(sum, -1));
+    auto model = std::make_shared<Model>(ResultVector{result}, ParameterVector{});
+
+    EXPECT_NO_THROW(pass::ConstantFolding().run_on_model(model));
+
+    ASSERT_EQ(count_ops_of_type<op::v5::Loop>(model), 0);
+    EXPECT_EQ(cur_iter_init->cast_vector<int64_t>(), std::vector<int64_t>{5});
+    const auto folded = get_result_constant(model);
+    ASSERT_TRUE(folded);
+    EXPECT_EQ(folded->cast_vector<int64_t>(), std::vector<int64_t>{2});
+}
 }  // namespace ov::test
