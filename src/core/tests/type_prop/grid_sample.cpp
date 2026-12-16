@@ -270,3 +270,13 @@ TEST(type_prop, grid_sample_dynamic_rank_of_data_and_grid) {
     const auto grid_sample = make_shared<op::v9::GridSample>(data, grid, op::v9::GridSample::Attributes{});
     EXPECT_EQ(grid_sample->get_output_partial_shape(0), PartialShape::dynamic());
 }
+
+TEST(type_prop, grid_sample_bicubic_dynamic_rank_of_data_and_grid) {
+    const auto data = make_shared<op::v0::Parameter>(element::f16, PartialShape::dynamic());
+    const auto grid = make_shared<op::v0::Parameter>(element::f32, PartialShape::dynamic());
+    const auto attrs = op::v9::GridSample::Attributes{false,
+                                                      op::v9::GridSample::InterpolationMode::BICUBIC,
+                                                      op::v9::GridSample::PaddingMode::ZEROS};
+    const auto grid_sample = make_shared<op::v9::GridSample>(data, grid, attrs);
+    EXPECT_EQ(grid_sample->get_output_partial_shape(0), PartialShape::dynamic(4));
+}

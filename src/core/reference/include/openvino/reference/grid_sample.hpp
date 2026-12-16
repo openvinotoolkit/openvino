@@ -9,6 +9,7 @@
 #include <cassert>
 #include <cfenv>
 #include <cmath>
+#include <type_traits>
 
 #include "openvino/core/parallel.hpp"
 #include "openvino/core/shape.hpp"
@@ -55,6 +56,19 @@ T& get_single_value(T* buffer, const Shape& shape, const std::array<size_t, N>& 
     return buffer[offset];
 }
 
+// Integer data is interpolated in floating point and rounded once at the end.
+template <typename DATA_ET>
+using calc_t = std::conditional_t<std::is_integral_v<DATA_ET>, double, DATA_ET>;
+
+template <typename DATA_ET, typename T>
+DATA_ET from_calc(const T value) {
+    if constexpr (std::is_integral_v<DATA_ET>) {
+        return static_cast<DATA_ET>(std::nearbyint(value));
+    } else {
+        return static_cast<DATA_ET>(value);
+    }
+}
+
 template <typename GRID_ET>
 GRID_ET rescale_align(GRID_ET value, size_t range) {
     return (value + 1) * (static_cast<GRID_ET>(range) - 1) / 2;
@@ -63,6 +77,30 @@ GRID_ET rescale_align(GRID_ET value, size_t range) {
 template <typename GRID_ET>
 GRID_ET rescale_noalign(GRID_ET value, size_t range) {
     return ((value + 1) * static_cast<GRID_ET>(range) - 1) / 2;
+}
+
+// Reflects a continuous coordinate into [low, low + span] and clamps it to the valid index range.
+inline double reflect_coordinate(double coord, const double low, const double span, const size_t range) {
+    if (span <= 0) {
+        return 0;
+    }
+    coord = std::abs(coord - low);
+    const auto extra = std::fmod(coord, span);
+    const auto flips = static_cast<long>(std::floor(coord / span));
+    coord = flips % 2 == 0 ? low + extra : low + span - extra;
+    return std::min(std::max(coord, 0.0), static_cast<double>(range - 1));
+}
+
+template <typename GRID_ET>
+GRID_ET rescale_reflect_align(GRID_ET value, size_t range) {
+    const auto coord = static_cast<double>(rescale_align(value, range));
+    return static_cast<GRID_ET>(reflect_coordinate(coord, 0.0, static_cast<double>(range) - 1, range));
+}
+
+template <typename GRID_ET>
+GRID_ET rescale_reflect_noalign(GRID_ET value, size_t range) {
+    const auto coord = static_cast<double>(rescale_noalign(value, range));
+    return static_cast<GRID_ET>(reflect_coordinate(coord, -0.5, static_cast<double>(range), range));
 }
 
 template <typename DATA_ET>
@@ -146,17 +184,18 @@ DATA_ET bilinear(const DATA_ET* data,
     const auto x_d = denormalize(x_n, data_shape[3]);
     const auto y_topleft = std::floor(y_d);
     const auto x_topleft = std::floor(x_d);
-    const auto dy = static_cast<DATA_ET>(y_d - y_topleft);
-    const auto dx = static_cast<DATA_ET>(x_d - x_topleft);
-    const auto v00 = get_padded(data, data_shape, n, c, static_cast<long>(y_topleft), static_cast<long>(x_topleft));
-    const auto v01 = get_padded(data, data_shape, n, c, static_cast<long>(y_topleft), static_cast<long>(x_topleft + 1));
-    const auto v10 = get_padded(data, data_shape, n, c, static_cast<long>(y_topleft + 1), static_cast<long>(x_topleft));
-    const auto v11 =
+    using T = calc_t<DATA_ET>;
+    const auto dy = static_cast<T>(y_d - y_topleft);
+    const auto dx = static_cast<T>(x_d - x_topleft);
+    const T v00 = get_padded(data, data_shape, n, c, static_cast<long>(y_topleft), static_cast<long>(x_topleft));
+    const T v01 = get_padded(data, data_shape, n, c, static_cast<long>(y_topleft), static_cast<long>(x_topleft + 1));
+    const T v10 = get_padded(data, data_shape, n, c, static_cast<long>(y_topleft + 1), static_cast<long>(x_topleft));
+    const T v11 =
         get_padded(data, data_shape, n, c, static_cast<long>(y_topleft + 1), static_cast<long>(x_topleft + 1));
 
     const auto q0 = (1 - dx) * v00 + dx * v01;
     const auto q1 = (1 - dx) * v10 + dx * v11;
-    return dy * q1 + (1 - dy) * q0;
+    return from_calc<DATA_ET>(dy * q1 + (1 - dy) * q0);
 }
 
 template <typename DATA_ET, typename GRID_ET>
@@ -230,11 +269,12 @@ DATA_ET bicubic(const DATA_ET* data,
 
     const auto cy = cubic_coeffs(dy);
     const auto cx = cubic_coeffs(dx);
-    vector_4_t<DATA_ET> p;
+    using T = calc_t<DATA_ET>;
+    vector_4_t<T> p;
     std::transform(s.begin(), s.end(), p.begin(), [&cx](const vector_4_t<DATA_ET>& v) {
-        return std::inner_product(cx.begin(), cx.end(), v.begin(), static_cast<DATA_ET>(0));
+        return std::inner_product(cx.begin(), cx.end(), v.begin(), static_cast<T>(0));
     });
-    return std::inner_product(cy.begin(), cy.end(), p.begin(), static_cast<DATA_ET>(0));
+    return from_calc<DATA_ET>(std::inner_product(cy.begin(), cy.end(), p.begin(), static_cast<T>(0)));
 }
 
 template <typename DATA_ET, typename GRID_ET>
@@ -330,22 +370,23 @@ DATA_ET trilinear(const DATA_ET* data,
     const auto z_topleft = std::floor(z_d);
     const auto y_topleft = std::floor(y_d);
     const auto x_topleft = std::floor(x_d);
-    const auto dz = static_cast<DATA_ET>(z_d - z_topleft);
-    const auto dy = static_cast<DATA_ET>(y_d - y_topleft);
-    const auto dx = static_cast<DATA_ET>(x_d - x_topleft);
+    using T = calc_t<DATA_ET>;
+    const auto dz = static_cast<T>(z_d - z_topleft);
+    const auto dy = static_cast<T>(y_d - y_topleft);
+    const auto dx = static_cast<T>(x_d - x_topleft);
 
     const auto z0 = static_cast<long>(z_topleft);
     const auto y0 = static_cast<long>(y_topleft);
     const auto x0 = static_cast<long>(x_topleft);
 
-    const auto v000 = get_padded(data, data_shape, n, c, z0, y0, x0);
-    const auto v001 = get_padded(data, data_shape, n, c, z0, y0, x0 + 1);
-    const auto v010 = get_padded(data, data_shape, n, c, z0, y0 + 1, x0);
-    const auto v011 = get_padded(data, data_shape, n, c, z0, y0 + 1, x0 + 1);
-    const auto v100 = get_padded(data, data_shape, n, c, z0 + 1, y0, x0);
-    const auto v101 = get_padded(data, data_shape, n, c, z0 + 1, y0, x0 + 1);
-    const auto v110 = get_padded(data, data_shape, n, c, z0 + 1, y0 + 1, x0);
-    const auto v111 = get_padded(data, data_shape, n, c, z0 + 1, y0 + 1, x0 + 1);
+    const T v000 = get_padded(data, data_shape, n, c, z0, y0, x0);
+    const T v001 = get_padded(data, data_shape, n, c, z0, y0, x0 + 1);
+    const T v010 = get_padded(data, data_shape, n, c, z0, y0 + 1, x0);
+    const T v011 = get_padded(data, data_shape, n, c, z0, y0 + 1, x0 + 1);
+    const T v100 = get_padded(data, data_shape, n, c, z0 + 1, y0, x0);
+    const T v101 = get_padded(data, data_shape, n, c, z0 + 1, y0, x0 + 1);
+    const T v110 = get_padded(data, data_shape, n, c, z0 + 1, y0 + 1, x0);
+    const T v111 = get_padded(data, data_shape, n, c, z0 + 1, y0 + 1, x0 + 1);
 
     // Interpolate along x, then y, then z.
     const auto c00 = (1 - dx) * v000 + dx * v001;
@@ -356,7 +397,7 @@ DATA_ET trilinear(const DATA_ET* data,
     const auto c0 = (1 - dy) * c00 + dy * c01;
     const auto c1 = (1 - dy) * c10 + dy * c11;
 
-    return (1 - dz) * c0 + dz * c1;
+    return from_calc<DATA_ET>((1 - dz) * c0 + dz * c1);
 }
 
 template <typename DATA_ET, typename GRID_ET>
@@ -466,7 +507,11 @@ void grid_sample_3d_spatial(DATA_ET* output,
         break;
     }
 
-    const auto denormalize_fn = align_corners ? rescale_align<GRID_ET> : rescale_noalign<GRID_ET>;
+    auto denormalize_fn = align_corners ? rescale_align<GRID_ET> : rescale_noalign<GRID_ET>;
+    if (interpolation_mode == ov::op::v9::GridSample::InterpolationMode::NEAREST &&
+        padding_mode == ov::op::v9::GridSample::PaddingMode::REFLECTION) {
+        denormalize_fn = align_corners ? rescale_reflect_align<GRID_ET> : rescale_reflect_noalign<GRID_ET>;
+    }
 
     interpolate_3d_fn_t<DATA_ET, GRID_ET> interpolate_fn;
     switch (interpolation_mode) {
@@ -480,6 +525,8 @@ void grid_sample_3d_spatial(DATA_ET* output,
     }
 
     ov::parallel_for3d(N, C, D_out, [&](size_t n, size_t c, size_t z) {
+        // The caller's rounding mode is not inherited by pool threads.
+        const RoundingGuard rounding_guard{FE_TONEAREST};
         for (size_t y = 0; y < H_out; ++y) {
             for (size_t x = 0; x < W_out; ++x) {
                 const auto x_n = get_single_value(grid, grid_shape, index_5D_t{n, z, y, x, 0});

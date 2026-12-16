@@ -22,10 +22,10 @@ std::vector<TRShape> shape_infer(const GridSample* op, const std::vector<TShape>
     const auto& grid_shape = input_shapes[1];
 
     NODE_VALIDATION_CHECK(op,
-                          data_shape.rank().compatible(4) || data_shape.rank().compatible(5),
+                          ov::util::is_rank_compatible_any_of(data_shape.rank(), {4, 5}),
                           "The supported shape of the input data tensor is 4D or 5D.");
     NODE_VALIDATION_CHECK(op,
-                          grid_shape.rank().compatible(4) || grid_shape.rank().compatible(5),
+                          ov::util::is_rank_compatible_any_of(grid_shape.rank(), {4, 5}),
                           "The supported shape of the grid tensor is 4D or 5D.");
 
     if (data_shape.rank().is_static() && grid_shape.rank().is_static()) {
@@ -35,7 +35,9 @@ std::vector<TRShape> shape_infer(const GridSample* op, const std::vector<TShape>
     }
 
     if (data_shape.rank().is_dynamic() && grid_shape.rank().is_dynamic()) {
-        return {PartialShape::dynamic()};
+        // Bicubic is defined only for 4D inputs.
+        return {op->get_attributes().mode == GridSample::InterpolationMode::BICUBIC ? PartialShape::dynamic(4)
+                                                                                    : PartialShape::dynamic()};
     }
     const size_t out_rank = data_shape.rank().is_static() ? data_shape.size() : grid_shape.size();
     const size_t spatial_rank = out_rank - 2;

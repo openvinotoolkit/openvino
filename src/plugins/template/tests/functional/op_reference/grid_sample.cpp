@@ -654,7 +654,26 @@ std::vector<GridSampleParams> generate5DParams() {
         reference_tests::Tensor{out2_shape, DATA_ET, std::vector<DT>{1.0, 8.0, 1.0, 0.0, 9.0, 16.0, 9.0, 0.0}},
         "nearest_zeros_noalign_multichannel_5d" + types_str);
 
+    // Reflection must happen before rounding: x = -1.5 reflects to 0.5, which rounds (ties-to-even) to voxel 0.
+    params.emplace_back(reference_tests::Tensor{{1, 1, 1, 1, 2}, DATA_ET, std::vector<DT>{1, 2}},
+                        reference_tests::Tensor{{1, 1, 1, 1, 3}, GRID_ET, std::vector<GT>{-2, 0, 0}},
+                        op::v9::GridSample::Attributes{false, GS_NEAREST, GS_REFLECTION},
+                        reference_tests::Tensor{{1, 1, 1, 1, 1}, DATA_ET, std::vector<DT>{1}},
+                        "nearest_reflection_noalign_half_boundary_5d" + types_str);
+
     return params;
+}
+
+// Integer data must be interpolated with fractional weights, not truncated ones.
+std::vector<GridSampleParams> generate5DIntegerParams() {
+    using namespace ov::element;
+    const reference_tests::Tensor data{{1, 1, 2, 2, 2}, i32, std::vector<int32_t>{2, 4, 6, 8, 10, 12, 14, 16}};
+    const reference_tests::Tensor grid{{1, 1, 1, 1, 3}, f32, std::vector<float>{0, 0, 0}};
+    return {GridSampleParams{data,
+                             grid,
+                             op::v9::GridSample::Attributes{false, GS_BILINEAR, GS_ZEROS},
+                             reference_tests::Tensor{{1, 1, 1, 1, 1}, i32, std::vector<int32_t>{9}},
+                             "trilinear_zeros_noalign_center_5d" + param_types_str(i32, f32)}};
 }
 
 std::vector<GridSampleParams> generateGridSampleParams() {
@@ -693,7 +712,8 @@ std::vector<GridSampleParams> generateGridSampleParams() {
 
                                                             generate5DParams<f32, f32>(),
                                                             generate5DParams<f32, f16>(),
-                                                            generate5DParams<f16, f32>()};
+                                                            generate5DParams<f16, f32>(),
+                                                            generate5DIntegerParams()};
     std::vector<GridSampleParams> test_params;
     for (auto& params : combo_params)
         std::move(params.begin(), params.end(), std::back_inserter(test_params));
