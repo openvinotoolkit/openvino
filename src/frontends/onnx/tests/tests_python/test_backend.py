@@ -69,7 +69,6 @@ from tests import (
     xfail_issue_onnx122_newdtype,
     xfail_issue_onnx122_accuracy,
     xfail_issue_onnx122_cast_infinity,
-    xfail_issue_onnx123_celu,
     xfail_issue_onnx123_mod,
     xfail_issue_onnx123_bfloat16,
     xfail_issue_onnx123_attention,
@@ -727,13 +726,6 @@ tests_expected_to_fail = [
         "OnnxBackendNodeModelTest.test_nonmaxsuppression_iou_threshold_boundary_cpu",
         "OnnxBackendNodeModelTest.test_range_bfloat16_type_positive_delta_cpu",
         "OnnxBackendNodeModelTest.test_range_bfloat16_type_positive_delta_expanded_cpu",
-    ),
-    (
-        xfail_issue_onnx123_celu,
-        # Celu-28 conversion fails for bfloat16/float16 inputs.
-        "OnnxBackendNodeModelTest.test_celu_bfloat16_cpu",
-        "OnnxBackendNodeModelTest.test_celu_bfloat16_expanded_cpu",
-        "OnnxBackendNodeModelTest.test_celu_float16_cpu",
     ),
     (
         xfail_issue_onnx123_mod,
