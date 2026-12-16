@@ -466,7 +466,9 @@ TEST(swiglu_gpu_test, swiglu_test_bfyx_dyn_f16_prefill_and_decode) {
     constexpr int32_t N = 128;
     constexpr int32_t two_N = 2 * N;
 
-    for (const auto glu_type : {ov::op::internal::GLU::GluType::Swish, ov::op::internal::GLU::GluType::Gelu}) {
+    for (const auto glu_type : {ov::op::internal::GLU::GluType::Swish,
+                                ov::op::internal::GLU::GluType::Gelu,
+                                ov::op::internal::GLU::GluType::Gelu_Tanh}) {
         for (const int32_t gate_idx : {0, 1}) {
             auto input_layout_dynamic = layout{ov::PartialShape{ov::Dimension::dynamic(), two_N}, data_types::f16, format::bfyx};
 

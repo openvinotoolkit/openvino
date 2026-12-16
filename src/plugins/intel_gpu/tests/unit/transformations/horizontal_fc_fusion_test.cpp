@@ -8,10 +8,12 @@
 #include "intel_gpu/op/fully_connected_compressed.hpp"
 #include "intel_gpu/op/placeholder.hpp"
 
+#include <algorithm>
 #include <string>
 #include <memory>
 #include <optional>
 #include <tuple>
+#include <utility>
 
 #include "openvino/core/model.hpp"
 #include "openvino/core/node_vector.hpp"
@@ -774,6 +776,8 @@ INSTANTIATE_TEST_SUITE_P(TransformationTests,
                          ::testing::Bool(),
                          FullyConnectedHorizontalFusionMatchingI8Group32::get_test_case_name);
 
+namespace ov::test::intel_gpu {
+
 namespace {
 
 std::shared_ptr<ov::intel_gpu::op::FullyConnectedCompressed> make_compressed_fc(
@@ -785,7 +789,8 @@ std::shared_ptr<ov::intel_gpu::op::FullyConnectedCompressed> make_compressed_fc(
     int8_t weight_val,
     float scale_val,
     std::optional<int32_t> scalar_zp = std::nullopt,
-    std::optional<float> bias_val = std::nullopt) {
+    std::optional<float> bias_val = std::nullopt,
+    ov::element::Type output_type = ov::element::dynamic) {
     auto weight = ov::op::v0::Constant::create(weight_dt, ov::Shape{n, k}, {weight_val});
     auto scale = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{n, groups}, {scale_val});
     std::shared_ptr<ov::Node> bias = std::make_shared<ov::intel_gpu::op::Placeholder>();
@@ -794,9 +799,50 @@ std::shared_ptr<ov::intel_gpu::op::FullyConnectedCompressed> make_compressed_fc(
     }
     if (scalar_zp.has_value()) {
         auto zp = ov::op::v0::Constant::create(weight_dt, ov::Shape{1}, {*scalar_zp});
-        return std::make_shared<ov::intel_gpu::op::FullyConnectedCompressed>(input, weight, bias, scale, zp);
+        return std::make_shared<ov::intel_gpu::op::FullyConnectedCompressed>(input, weight, bias, scale, zp, output_type);
     }
-    return std::make_shared<ov::intel_gpu::op::FullyConnectedCompressed>(input, weight, bias, scale);
+    return std::make_shared<ov::intel_gpu::op::FullyConnectedCompressed>(input, weight, bias, scale, output_type);
+}
+
+std::shared_ptr<ov::intel_gpu::op::FullyConnectedCompressed> make_fused_2fc_ref(
+    const ov::Output<ov::Node>& input,
+    size_t n0,
+    size_t n1,
+    size_t k,
+    ov::element::Type weight_dt,
+    size_t groups,
+    int8_t w0_val,
+    int8_t w1_val,
+    float s0_val,
+    float s1_val,
+    std::optional<int32_t> scalar_zp = std::nullopt,
+    std::optional<std::pair<float, float>> bias_vals = std::nullopt) {
+    const size_t total_n = n0 + n1;
+    std::shared_ptr<ov::op::v0::Constant> fused_weight;
+    if (weight_dt.is_signed()) {
+        std::vector<int8_t> weights_vals(total_n * k, w0_val);
+        std::fill(weights_vals.begin() + n0 * k, weights_vals.end(), w1_val);
+        fused_weight = ov::op::v0::Constant::create(weight_dt, ov::Shape{total_n, k}, weights_vals);
+    } else {
+        std::vector<uint8_t> weights_vals(total_n * k, static_cast<uint8_t>(w0_val));
+        std::fill(weights_vals.begin() + n0 * k, weights_vals.end(), static_cast<uint8_t>(w1_val));
+        fused_weight = ov::op::v0::Constant::create(weight_dt, ov::Shape{total_n, k}, weights_vals);
+    }
+    std::vector<float> scale_vals(total_n * groups, s0_val);
+    std::fill(scale_vals.begin() + n0 * groups, scale_vals.end(), s1_val);
+    auto fused_scale = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{total_n, groups}, scale_vals);
+
+    std::shared_ptr<ov::Node> fused_bias = std::make_shared<ov::intel_gpu::op::Placeholder>();
+    if (bias_vals.has_value()) {
+        std::vector<float> b_vals(total_n, bias_vals->first);
+        std::fill(b_vals.begin() + n0, b_vals.end(), bias_vals->second);
+        fused_bias = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{1, total_n}, b_vals);
+    }
+    if (scalar_zp.has_value()) {
+        auto zp = ov::op::v0::Constant::create(weight_dt, ov::Shape{1}, {*scalar_zp});
+        return std::make_shared<ov::intel_gpu::op::FullyConnectedCompressed>(input, fused_weight, fused_bias, fused_scale, zp);
+    }
+    return std::make_shared<ov::intel_gpu::op::FullyConnectedCompressed>(input, fused_weight, fused_bias, fused_scale);
 }
 
 std::shared_ptr<ov::Node> make_decompressed_weights(size_t n, size_t k, size_t group_size, int8_t weight_val, float scale_val) {
@@ -810,6 +856,31 @@ std::shared_ptr<ov::Node> make_decompressed_weights(size_t n, size_t k, size_t g
     auto mul = std::make_shared<ov::op::v1::Multiply>(sub, scale);
     auto reshape_shape = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, {static_cast<int64_t>(n), static_cast<int64_t>(k)});
     return std::make_shared<ov::op::v1::Reshape>(mul, reshape_shape, false);
+}
+
+std::shared_ptr<ov::Model> make_i8_fc_model_ref() {
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, 7, 256});
+    std::vector<int8_t> codes(8 * 256, 1);
+    std::fill(codes.begin() + 4 * 256, codes.begin() + 6 * 256, 2);
+    std::fill(codes.begin() + 6 * 256, codes.end(), 3);
+    auto weight = ov::op::v0::Constant::create(ov::element::i8, {8, 256}, codes);
+    std::vector<float> scales(8 * 8, 0.25f);
+    std::fill(scales.begin() + 4 * 8, scales.begin() + 6 * 8, 0.5f);
+    std::fill(scales.begin() + 6 * 8, scales.end(), 0.75f);
+    auto scale = ov::op::v0::Constant::create(ov::element::f16, {8, 8}, scales);
+    auto fc = std::make_shared<ov::intel_gpu::op::FullyConnectedCompressed>(
+        input, weight, std::make_shared<ov::intel_gpu::op::Placeholder>(), scale);
+    auto split = std::make_shared<ov::op::v1::VariadicSplit>(
+        fc,
+        ov::op::v0::Constant::create(ov::element::i64, {1}, {2}),
+        ov::op::v0::Constant::create(ov::element::i64, {3}, {4, 2, 2}));
+    ov::ResultVector results;
+    for (size_t i = 0; i < 3; ++i) {
+        auto reshape = std::make_shared<ov::op::v1::Reshape>(
+            split->output(i), ov::op::v0::Constant::create(ov::element::i64, {3}, {0, 0, -1}), true);
+        results.push_back(std::make_shared<ov::op::v0::Result>(reshape));
+    }
+    return std::make_shared<ov::Model>(results, ov::ParameterVector{input});
 }
 
 }  // namespace
@@ -828,14 +899,7 @@ TEST_F(TransformationTestsF, FullyConnectedHorizontalFusion_2fc_gated_mlp_swiglu
     }
     {
         auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, -1, 256});
-        std::vector<uint8_t> weights_vals(128 * 256, 1);
-        std::fill(weights_vals.begin() + 64 * 256, weights_vals.end(), 2);
-        auto fused_weight = ov::op::v0::Constant::create(ov::element::u4, ov::Shape{128, 256}, weights_vals);
-        std::vector<float> scale_vals(128 * 2, 0.25f);
-        std::fill(scale_vals.begin() + 64 * 2, scale_vals.end(), 0.5f);
-        auto fused_scale = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{128, 2}, scale_vals);
-        auto fc_fused = std::make_shared<ov::intel_gpu::op::FullyConnectedCompressed>(
-            input, fused_weight, std::make_shared<ov::intel_gpu::op::Placeholder>(), fused_scale);
+        auto fc_fused = make_fused_2fc_ref(input, 64, 64, 256, ov::element::u4, 2, 1, 2, 0.25f, 0.5f);
         auto split = std::make_shared<ov::op::v1::VariadicSplit>(
             fc_fused,
             ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {2}),
@@ -862,14 +926,7 @@ TEST_F(TransformationTestsF, FullyConnectedHorizontalFusion_2fc_gated_mlp_swiglu
     }
     {
         auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, 256});
-        std::vector<int8_t> weights_vals(128 * 256, 3);
-        std::fill(weights_vals.begin() + 64 * 256, weights_vals.end(), 1);
-        auto fused_weight = ov::op::v0::Constant::create(ov::element::i8, ov::Shape{128, 256}, weights_vals);
-        std::vector<float> scale_vals(128 * 2, 0.5f);
-        std::fill(scale_vals.begin() + 64 * 2, scale_vals.end(), 0.25f);
-        auto fused_scale = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{128, 2}, scale_vals);
-        auto fc_fused = std::make_shared<ov::intel_gpu::op::FullyConnectedCompressed>(
-            input, fused_weight, std::make_shared<ov::intel_gpu::op::Placeholder>(), fused_scale);
+        auto fc_fused = make_fused_2fc_ref(input, 64, 64, 256, ov::element::i8, 2, 3, 1, 0.5f, 0.25f);
         auto split = std::make_shared<ov::op::v1::VariadicSplit>(
             fc_fused,
             ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {1}),
@@ -897,16 +954,33 @@ TEST_F(TransformationTestsF, FullyConnectedHorizontalFusion_2fc_gated_mlp_geglu_
     }
     {
         auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, -1, 256});
-        std::vector<uint8_t> weights_vals(128 * 256, 1);
-        std::fill(weights_vals.begin() + 64 * 256, weights_vals.end(), 2);
-        auto fused_weight = ov::op::v0::Constant::create(ov::element::u4, ov::Shape{128, 256}, weights_vals);
-        std::vector<float> scale_vals(128 * 2, 0.25f);
-        std::fill(scale_vals.begin() + 64 * 2, scale_vals.end(), 0.5f);
-        auto fused_scale = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{128, 2}, scale_vals);
-        auto fc_fused = std::make_shared<ov::intel_gpu::op::FullyConnectedCompressed>(
-            input, fused_weight, std::make_shared<ov::intel_gpu::op::Placeholder>(), fused_scale);
+        auto fc_fused = make_fused_2fc_ref(input, 64, 64, 256, ov::element::u4, 2, 1, 2, 0.25f, 0.5f);
         auto glu = std::make_shared<ov::op::internal::GLU>(
             fc_fused, 2, 64, ov::op::internal::GLU::GluType::Gelu_Tanh, 0, ov::element::f16);
+        model_ref = std::make_shared<ov::Model>(ov::OutputVector{glu}, ov::ParameterVector{input});
+    }
+    comparator.enable(FunctionsComparator::ATTRIBUTES);
+    comparator.enable(FunctionsComparator::CONST_VALUES);
+}
+
+TEST_F(TransformationTestsF, FullyConnectedHorizontalFusion_2fc_gated_mlp_builtin_bias_and_glu_fusion) {
+    {
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, 256});
+        auto fc_gate = make_compressed_fc(input, 64, 256, ov::element::u4, 2, 1, 0.25f, std::nullopt, 0.125f);
+        auto fc_up = make_compressed_fc(input, 64, 256, ov::element::u4, 2, 2, 0.5f, std::nullopt, 0.25f);
+        auto swish = std::make_shared<ov::op::v4::Swish>(fc_gate);
+        auto mul = std::make_shared<ov::op::v1::Multiply>(swish, fc_up);
+        model = std::make_shared<ov::Model>(ov::OutputVector{mul}, ov::ParameterVector{input});
+        manager.register_pass<FullyConnectedHorizontalFusion>(/*fuse_mlp_swiglu=*/false,
+                                                              /*evict_folded_weights=*/false,
+                                                              /*fuse_2fc_gated_mlp=*/true);
+        manager.register_pass<ov::pass::GLUFusion>();
+    }
+    {
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, 256});
+        auto fc_fused = make_fused_2fc_ref(input, 64, 64, 256, ov::element::u4, 2, 1, 2, 0.25f, 0.5f, std::nullopt, std::pair{0.125f, 0.25f});
+        auto glu = std::make_shared<ov::op::internal::GLU>(
+            fc_fused, 1, 64, ov::op::internal::GLU::GluType::Swish, 0, ov::element::f16);
         model_ref = std::make_shared<ov::Model>(ov::OutputVector{glu}, ov::ParameterVector{input});
     }
     comparator.enable(FunctionsComparator::ATTRIBUTES);
@@ -932,16 +1006,7 @@ TEST_F(TransformationTestsF, FullyConnectedHorizontalFusion_2fc_gated_mlp_bias_a
     }
     {
         auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, 256});
-        std::vector<uint8_t> weights_vals(128 * 256, 1);
-        std::fill(weights_vals.begin() + 64 * 256, weights_vals.end(), 2);
-        auto fused_weight = ov::op::v0::Constant::create(ov::element::u4, ov::Shape{128, 256}, weights_vals);
-        std::vector<float> scale_vals(128 * 2, 0.25f);
-        std::fill(scale_vals.begin() + 64 * 2, scale_vals.end(), 0.5f);
-        auto fused_scale = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{128, 2}, scale_vals);
-        std::vector<float> bias_vals(128, 0.125f);
-        std::fill(bias_vals.begin() + 64, bias_vals.end(), 0.25f);
-        auto fused_bias = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{1, 128}, bias_vals);
-        auto fc_fused = std::make_shared<ov::intel_gpu::op::FullyConnectedCompressed>(input, fused_weight, fused_bias, fused_scale);
+        auto fc_fused = make_fused_2fc_ref(input, 64, 64, 256, ov::element::u4, 2, 1, 2, 0.25f, 0.5f, std::nullopt, std::pair{0.125f, 0.25f});
         auto glu = std::make_shared<ov::op::internal::GLU>(
             fc_fused, 1, 64, ov::op::internal::GLU::GluType::Swish, 0, ov::element::f16);
         model_ref = std::make_shared<ov::Model>(ov::OutputVector{glu}, ov::ParameterVector{input});
@@ -950,113 +1015,114 @@ TEST_F(TransformationTestsF, FullyConnectedHorizontalFusion_2fc_gated_mlp_bias_a
     comparator.enable(FunctionsComparator::CONST_VALUES);
 }
 
-TEST_F(TransformationTestsF, FullyConnectedHorizontalFusion_2fc_gated_mlp_transparent_convert_reshape) {
+TEST_F(TransformationTestsF, FullyConnectedHorizontalFusion_2fc_gated_mlp_scalar_mul_and_glu_fusion) {
     {
-        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, 1, 256});
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, 256});
         auto fc_gate = make_compressed_fc(input, 64, 256, ov::element::u4, 2, 1, 0.25f);
         auto fc_up = make_compressed_fc(input, 64, 256, ov::element::u4, 2, 2, 0.5f);
-        auto reshape_pat = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, {-1, 64});
-        auto gate_reshape = std::make_shared<ov::op::v1::Reshape>(fc_gate, reshape_pat, false);
-        auto up_reshape = std::make_shared<ov::op::v1::Reshape>(fc_up, reshape_pat, false);
-        auto gate_f32 = std::make_shared<ov::op::v0::Convert>(gate_reshape, ov::element::f32);
-        auto swish = std::make_shared<ov::op::v4::Swish>(gate_f32);
-        auto gate_f16 = std::make_shared<ov::op::v0::Convert>(swish, ov::element::f16);
-        auto mul = std::make_shared<ov::op::v1::Multiply>(gate_f16, up_reshape);
+        auto scale_gate = std::make_shared<ov::op::v1::Multiply>(fc_gate, ov::op::v0::Constant::create(ov::element::f16, ov::Shape{}, {0.5f}));
+        auto scale_up = std::make_shared<ov::op::v1::Multiply>(fc_up, ov::op::v0::Constant::create(ov::element::f16, ov::Shape{}, {0.5f}));
+        auto swish = std::make_shared<ov::op::v4::Swish>(scale_gate);
+        auto mul = std::make_shared<ov::op::v1::Multiply>(swish, scale_up);
         model = std::make_shared<ov::Model>(ov::OutputVector{mul}, ov::ParameterVector{input});
+        manager.register_pass<FullyConnectedHorizontalFusion>(/*fuse_mlp_swiglu=*/false,
+                                                              /*evict_folded_weights=*/false,
+                                                              /*fuse_2fc_gated_mlp=*/true);
+        manager.register_pass<ov::pass::GLUFusion>();
+    }
+    {
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, 256});
+        auto fc_fused = make_fused_2fc_ref(input, 64, 64, 256, ov::element::u4, 2, 1, 2, 0.25f, 0.5f);
+        auto hoisted_mul = std::make_shared<ov::op::v1::Multiply>(fc_fused, ov::op::v0::Constant::create(ov::element::f16, ov::Shape{}, {0.5f}));
+        auto glu = std::make_shared<ov::op::internal::GLU>(
+            hoisted_mul, 1, 64, ov::op::internal::GLU::GluType::Swish, 0, ov::element::f16);
+        model_ref = std::make_shared<ov::Model>(ov::OutputVector{glu}, ov::ParameterVector{input});
+    }
+    comparator.enable(FunctionsComparator::ATTRIBUTES);
+    comparator.enable(FunctionsComparator::CONST_VALUES);
+}
+
+TEST_F(TransformationTestsF, FullyConnectedHorizontalFusion_2fc_gated_mlp_idempotent) {
+    {
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, 256});
+        auto fc_gate = make_compressed_fc(input, 64, 256, ov::element::u4, 2, 1, 0.25f);
+        auto fc_up = make_compressed_fc(input, 64, 256, ov::element::u4, 2, 2, 0.5f);
+        auto swish = std::make_shared<ov::op::v4::Swish>(fc_gate);
+        auto mul = std::make_shared<ov::op::v1::Multiply>(swish, fc_up);
+        model = std::make_shared<ov::Model>(ov::OutputVector{mul}, ov::ParameterVector{input});
+        manager.register_pass<FullyConnectedHorizontalFusion>(/*fuse_mlp_swiglu=*/false,
+                                                              /*evict_folded_weights=*/false,
+                                                              /*fuse_2fc_gated_mlp=*/true);
         manager.register_pass<FullyConnectedHorizontalFusion>(/*fuse_mlp_swiglu=*/false,
                                                               /*evict_folded_weights=*/false,
                                                               /*fuse_2fc_gated_mlp=*/true);
     }
     {
-        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, 1, 256});
-        std::vector<uint8_t> weights_vals(128 * 256, 1);
-        std::fill(weights_vals.begin() + 64 * 256, weights_vals.end(), 2);
-        auto fused_weight = ov::op::v0::Constant::create(ov::element::u4, ov::Shape{128, 256}, weights_vals);
-        std::vector<float> scale_vals(128 * 2, 0.25f);
-        std::fill(scale_vals.begin() + 64 * 2, scale_vals.end(), 0.5f);
-        auto fused_scale = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{128, 2}, scale_vals);
-        auto fc_fused = std::make_shared<ov::intel_gpu::op::FullyConnectedCompressed>(
-            input, fused_weight, std::make_shared<ov::intel_gpu::op::Placeholder>(), fused_scale);
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, 256});
+        auto fc_fused = make_fused_2fc_ref(input, 64, 64, 256, ov::element::u4, 2, 1, 2, 0.25f, 0.5f);
         auto split = std::make_shared<ov::op::v1::VariadicSplit>(
             fc_fused,
-            ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {2}),
+            ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {1}),
             ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, {64, 64}));
-        auto reshape_pat = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, {-1, 64});
-        auto gate_reshape = std::make_shared<ov::op::v1::Reshape>(split->output(0), reshape_pat, false);
-        auto up_reshape = std::make_shared<ov::op::v1::Reshape>(split->output(1), reshape_pat, false);
-        auto gate_f32 = std::make_shared<ov::op::v0::Convert>(gate_reshape, ov::element::f32);
-        auto swish = std::make_shared<ov::op::v4::Swish>(gate_f32);
-        auto gate_f16 = std::make_shared<ov::op::v0::Convert>(swish, ov::element::f16);
-        auto mul = std::make_shared<ov::op::v1::Multiply>(gate_f16, up_reshape);
+        auto swish = std::make_shared<ov::op::v4::Swish>(split->output(0));
+        auto mul = std::make_shared<ov::op::v1::Multiply>(swish, split->output(1));
         model_ref = std::make_shared<ov::Model>(ov::OutputVector{mul}, ov::ParameterVector{input});
     }
     comparator.enable(FunctionsComparator::ATTRIBUTES);
     comparator.enable(FunctionsComparator::CONST_VALUES);
 }
 
-TEST(FullyConnectedHorizontalFusionGatedMLPTest, MiniPipeline_HorizontalFusion_ScaleDown_GLUFusion) {
-    for (const bool evict_folded_weights : {false, true}) {
+class FullyConnectedHorizontalFusionGatedMLPMiniPipeline : public testing::WithParamInterface<bool>, public TransformationTestsF {
+public:
+    FullyConnectedHorizontalFusionGatedMLPMiniPipeline() {
+        comparator.enable(FunctionsComparator::ATTRIBUTES);
+        comparator.enable(FunctionsComparator::CONST_VALUES);
+    }
+
+    static std::string get_test_case_name(const testing::TestParamInfo<bool>& info) {
+        return info.param ? "evict_folded_weights" : "keep_folded_weights";
+    }
+
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        manager.register_pass<FullyConnectedHorizontalFusion>(/*fuse_mlp_swiglu=*/false,
+                                                              /*evict_folded_weights=*/GetParam(),
+                                                              /*fuse_2fc_gated_mlp=*/true);
+        manager.register_pass<ScaleDownGatedMLPInput>();
+        manager.register_pass<ov::pass::GLUFusion>();
+    }
+
+    // Retains references to original FCs across TearDown/run_passes to verify dead-FC double-fusion prevention.
+    ov::NodeVector retained_nodes;
+};
+
+TEST_P(FullyConnectedHorizontalFusionGatedMLPMiniPipeline, HorizontalFusion_ScaleDown_GLUFusion) {
+    {
         auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, 256});
         auto fc_gate = make_compressed_fc(input, 64, 256, ov::element::u8, 1, 1, 1.0f, /*scalar_zp=*/1);
         auto fc_up = make_compressed_fc(input, 64, 256, ov::element::u8, 1, 2, 1.0f, /*scalar_zp=*/1);
+        retained_nodes = {fc_gate, fc_up};
         auto swish = std::make_shared<ov::op::v4::Swish>(fc_gate);
         auto product = std::make_shared<ov::op::v1::Multiply>(swish, fc_up);
         auto fc_down = make_compressed_fc(product, 256, 64, ov::element::u8, 1, 1, 2.0f, /*scalar_zp=*/1);
-        auto m = std::make_shared<ov::Model>(ov::OutputVector{fc_down}, ov::ParameterVector{input});
-
-        ov::pass::Manager pass_mgr;
-        pass_mgr.register_pass<FullyConnectedHorizontalFusion>(/*fuse_mlp_swiglu=*/false,
-                                                               evict_folded_weights,
-                                                               /*fuse_2fc_gated_mlp=*/true);
-        pass_mgr.register_pass<ScaleDownGatedMLPInput>();
-        pass_mgr.register_pass<ov::pass::GLUFusion>();
-        pass_mgr.run_passes(m);
-
-        std::vector<std::shared_ptr<ov::intel_gpu::op::FullyConnectedCompressed>> fcs;
-        size_t glu_count = 0;
-        size_t split_count = 0;
-        size_t swish_count = 0;
-        size_t mul_count = 0;
-        for (const auto& op : m->get_ordered_ops()) {
-            if (auto fc = ov::as_type_ptr<ov::intel_gpu::op::FullyConnectedCompressed>(op)) {
-                fcs.push_back(fc);
-            } else if (ov::is_type<ov::op::internal::GLU>(op)) {
-                ++glu_count;
-            } else if (ov::is_type<ov::op::v1::VariadicSplit>(op)) {
-                ++split_count;
-            } else if (ov::is_type<ov::op::v4::Swish>(op)) {
-                ++swish_count;
-            } else if (ov::is_type<ov::op::v1::Multiply>(op)) {
-                ++mul_count;
-            }
-        }
-        ASSERT_EQ(fcs.size(), size_t(2));
-        ASSERT_EQ(glu_count, size_t(1));
-        EXPECT_EQ(split_count, size_t(0));
-        EXPECT_EQ(swish_count, size_t(0));
-        EXPECT_EQ(mul_count, size_t(0));
-
-        // Merged gate|up FC has shape [128, 256]; ScaleDownGatedMLPInput scales only the up channels [64..128) by 1/8.
-        EXPECT_EQ(fcs[0]->get_input_shape(1), (ov::Shape{128, 256}));
-        const auto merged_scales = ov::as_type_ptr<ov::op::v0::Constant>(fcs[0]->get_input_node_shared_ptr(3));
-        ASSERT_NE(merged_scales, nullptr);
-        const auto merged_scale_vals = merged_scales->cast_vector<float>();
-        ASSERT_EQ(merged_scale_vals.size(), size_t(128));
-        for (size_t i = 0; i < 64; ++i) {
-            EXPECT_FLOAT_EQ(merged_scale_vals[i], 1.0f);
-        }
-        for (size_t i = 64; i < 128; ++i) {
-            EXPECT_FLOAT_EQ(merged_scale_vals[i], 0.125f);
-        }
-
-        // Down FC takes the factor back (* 8 -> 16.0f).
-        const auto down_scales = ov::as_type_ptr<ov::op::v0::Constant>(fcs[1]->get_input_node_shared_ptr(3));
-        ASSERT_NE(down_scales, nullptr);
-        for (const float v : down_scales->cast_vector<float>()) {
-            EXPECT_FLOAT_EQ(v, 16.0f);
-        }
+        model = std::make_shared<ov::Model>(ov::OutputVector{fc_down}, ov::ParameterVector{input});
+    }
+    {
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, 256});
+        // ScaleDownGatedMLPInput scales only the up channels [64..128) by 1/8 and multiplies down scales by 8.
+        auto fc_fused = make_fused_2fc_ref(input, 64, 64, 256, ov::element::u8, 1, 1, 2, 1.0f, 0.125f, /*scalar_zp=*/1);
+        auto glu = std::make_shared<ov::op::internal::GLU>(
+            fc_fused, 1, 64, ov::op::internal::GLU::GluType::Swish, 0, ov::element::f16);
+        auto fc_down = make_compressed_fc(glu, 256, 64, ov::element::u8, 1, 1, 16.0f, /*scalar_zp=*/1);
+        model_ref = std::make_shared<ov::Model>(ov::OutputVector{fc_down}, ov::ParameterVector{input});
     }
 }
+
+INSTANTIATE_TEST_SUITE_P(TransformationTests,
+                         FullyConnectedHorizontalFusionGatedMLPMiniPipeline,
+                         ::testing::Bool(),
+                         FullyConnectedHorizontalFusionGatedMLPMiniPipeline::get_test_case_name);
 
 TEST_F(TransformationTestsF, FullyConnectedHorizontalFusion_2fc_gated_mlp_non_gated_no_fusion) {
     ov::ParameterVector params;
@@ -1114,7 +1180,85 @@ TEST_F(TransformationTestsF, FullyConnectedHorizontalFusion_2fc_gated_mlp_non_ga
     }
 
     model = std::make_shared<ov::Model>(results, params);
-    model_ref = model->clone();
+    manager.register_pass<FullyConnectedHorizontalFusion>(/*fuse_mlp_swiglu=*/false,
+                                                          /*evict_folded_weights=*/false,
+                                                          /*fuse_2fc_gated_mlp=*/true);
+    comparator.enable(FunctionsComparator::ATTRIBUTES);
+}
+
+TEST_F(TransformationTestsF, FullyConnectedHorizontalFusion_2fc_gated_mlp_non_glu_fusable_no_fusion) {
+    ov::ParameterVector params;
+    ov::ResultVector results;
+
+    // (a) Reshape/Convert between FC and Swish/Multiply blocks GLUFusion.
+    {
+        auto in = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, 1, 256});
+        params.push_back(in);
+        auto fc_gate = make_compressed_fc(in, 64, 256, ov::element::u4, 2, 1, 0.25f);
+        auto fc_up = make_compressed_fc(in, 64, 256, ov::element::u4, 2, 2, 0.5f);
+        auto reshape_pat = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, {-1, 64});
+        auto gate_reshape = std::make_shared<ov::op::v1::Reshape>(fc_gate, reshape_pat, false);
+        auto up_reshape = std::make_shared<ov::op::v1::Reshape>(fc_up, reshape_pat, false);
+        auto gate_f32 = std::make_shared<ov::op::v0::Convert>(gate_reshape, ov::element::f32);
+        auto swish = std::make_shared<ov::op::v4::Swish>(gate_f32);
+        auto gate_f16 = std::make_shared<ov::op::v0::Convert>(swish, ov::element::f16);
+        results.push_back(std::make_shared<ov::op::v0::Result>(std::make_shared<ov::op::v1::Multiply>(gate_f16, up_reshape)));
+    }
+    // (b) 2-input Swish(x, beta) is not matched by GLUFusion.
+    {
+        auto in = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, 256});
+        params.push_back(in);
+        auto fc_gate = make_compressed_fc(in, 64, 256, ov::element::u4, 2, 1, 0.25f);
+        auto fc_up = make_compressed_fc(in, 64, 256, ov::element::u4, 2, 2, 0.5f);
+        auto beta = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{}, {1.702f});
+        auto swish = std::make_shared<ov::op::v4::Swish>(fc_gate, beta);
+        results.push_back(std::make_shared<ov::op::v0::Result>(std::make_shared<ov::op::v1::Multiply>(swish, fc_up)));
+    }
+    // (c) One-sided bias Add cannot be absorbed into the fused FC.
+    {
+        auto in = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, 256});
+        params.push_back(in);
+        auto fc_gate = make_compressed_fc(in, 64, 256, ov::element::u4, 2, 1, 0.25f);
+        auto fc_up = make_compressed_fc(in, 64, 256, ov::element::u4, 2, 2, 0.5f);
+        auto add_gate = std::make_shared<ov::op::v1::Add>(fc_gate, ov::op::v0::Constant::create(ov::element::f16, ov::Shape{1, 64}, {0.125f}));
+        results.push_back(std::make_shared<ov::op::v0::Result>(
+            std::make_shared<ov::op::v1::Multiply>(std::make_shared<ov::op::v4::Swish>(add_gate), fc_up)));
+    }
+    // (d) 0D scalar bias Add cannot be concatenated along N.
+    {
+        auto in = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, 256});
+        params.push_back(in);
+        auto fc_gate = make_compressed_fc(in, 64, 256, ov::element::u4, 2, 1, 0.25f);
+        auto fc_up = make_compressed_fc(in, 64, 256, ov::element::u4, 2, 2, 0.5f);
+        auto add_gate = std::make_shared<ov::op::v1::Add>(fc_gate, ov::op::v0::Constant::create(ov::element::f16, ov::Shape{}, {0.125f}));
+        auto add_up = std::make_shared<ov::op::v1::Add>(fc_up, ov::op::v0::Constant::create(ov::element::f16, ov::Shape{}, {0.25f}));
+        results.push_back(std::make_shared<ov::op::v0::Result>(
+            std::make_shared<ov::op::v1::Multiply>(std::make_shared<ov::op::v4::Swish>(add_gate), add_up)));
+    }
+    // (e) Broadcast [1, 1] bias Add (last dim 1 != N=64) cannot be concatenated to [1, 2N].
+    {
+        auto in = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, 256});
+        params.push_back(in);
+        auto fc_gate = make_compressed_fc(in, 64, 256, ov::element::u4, 2, 1, 0.25f);
+        auto fc_up = make_compressed_fc(in, 64, 256, ov::element::u4, 2, 2, 0.5f);
+        auto add_gate = std::make_shared<ov::op::v1::Add>(fc_gate, ov::op::v0::Constant::create(ov::element::f16, ov::Shape{1, 1}, {0.125f}));
+        auto add_up = std::make_shared<ov::op::v1::Add>(fc_up, ov::op::v0::Constant::create(ov::element::f16, ov::Shape{1, 1}, {0.25f}));
+        results.push_back(std::make_shared<ov::op::v0::Result>(
+            std::make_shared<ov::op::v1::Multiply>(std::make_shared<ov::op::v4::Swish>(add_gate), add_up)));
+    }
+    // (f) Mismatched scalar Multiply values cannot be hoisted above VariadicSplit.
+    {
+        auto in = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, 256});
+        params.push_back(in);
+        auto fc_gate = make_compressed_fc(in, 64, 256, ov::element::u4, 2, 1, 0.25f);
+        auto fc_up = make_compressed_fc(in, 64, 256, ov::element::u4, 2, 2, 0.5f);
+        auto scale_gate = std::make_shared<ov::op::v1::Multiply>(fc_gate, ov::op::v0::Constant::create(ov::element::f16, ov::Shape{}, {0.5f}));
+        auto scale_up = std::make_shared<ov::op::v1::Multiply>(fc_up, ov::op::v0::Constant::create(ov::element::f16, ov::Shape{}, {2.0f}));
+        results.push_back(std::make_shared<ov::op::v0::Result>(
+            std::make_shared<ov::op::v1::Multiply>(std::make_shared<ov::op::v4::Swish>(scale_gate), scale_up)));
+    }
+
+    model = std::make_shared<ov::Model>(results, params);
     manager.register_pass<FullyConnectedHorizontalFusion>(/*fuse_mlp_swiglu=*/false,
                                                           /*evict_folded_weights=*/false,
                                                           /*fuse_2fc_gated_mlp=*/true);
@@ -1170,9 +1314,17 @@ TEST_F(TransformationTestsF, FullyConnectedHorizontalFusion_2fc_gated_mlp_mismat
         results.push_back(std::make_shared<ov::op::v0::Result>(
             std::make_shared<ov::op::v1::Multiply>(std::make_shared<ov::op::v4::Swish>(fc_gate), fc_up)));
     }
+    // (f) Mismatched output_type attribute (f16 vs dynamic).
+    {
+        auto in = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, 256});
+        params.push_back(in);
+        auto fc_gate = make_compressed_fc(in, 64, 256, ov::element::u4, 2, 1, 0.25f, std::nullopt, std::nullopt, ov::element::f16);
+        auto fc_up = make_compressed_fc(in, 64, 256, ov::element::u4, 2, 2, 0.5f, std::nullopt, std::nullopt, ov::element::dynamic);
+        results.push_back(std::make_shared<ov::op::v0::Result>(
+            std::make_shared<ov::op::v1::Multiply>(std::make_shared<ov::op::v4::Swish>(fc_gate), fc_up)));
+    }
 
     model = std::make_shared<ov::Model>(results, params);
-    model_ref = model->clone();
     manager.register_pass<FullyConnectedHorizontalFusion>(/*fuse_mlp_swiglu=*/false,
                                                           /*evict_folded_weights=*/false,
                                                           /*fuse_2fc_gated_mlp=*/true);
@@ -1185,7 +1337,6 @@ TEST_F(TransformationTestsF, FullyConnectedHorizontalFusion_2fc_gated_mlp_disabl
     auto fc_up = make_compressed_fc(input, 64, 256, ov::element::u4, 2, 2, 0.5f);
     auto mul = std::make_shared<ov::op::v1::Multiply>(std::make_shared<ov::op::v4::Swish>(fc_gate), fc_up);
     model = std::make_shared<ov::Model>(ov::OutputVector{mul}, ov::ParameterVector{input});
-    model_ref = model->clone();
     manager.register_pass<FullyConnectedHorizontalFusion>(/*fuse_mlp_swiglu=*/false,
                                                           /*evict_folded_weights=*/false,
                                                           /*fuse_2fc_gated_mlp=*/false);
@@ -1208,14 +1359,7 @@ TEST_F(TransformationTestsF, FullyConnectedHorizontalFusion_2fc_non_gated_preser
     }
     {
         auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, 256});
-        std::vector<uint8_t> weights_vals(96 * 256, 1);
-        std::fill(weights_vals.begin() + 64 * 256, weights_vals.end(), 2);
-        auto fused_weight = ov::op::v0::Constant::create(ov::element::u4, ov::Shape{96, 256}, weights_vals);
-        std::vector<float> scale_vals(96 * 2, 0.25f);
-        std::fill(scale_vals.begin() + 64 * 2, scale_vals.end(), 0.5f);
-        auto fused_scale = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{96, 2}, scale_vals);
-        auto fc_fused = std::make_shared<ov::intel_gpu::op::FullyConnectedCompressed>(
-            input, fused_weight, std::make_shared<ov::intel_gpu::op::Placeholder>(), fused_scale);
+        auto fc_fused = make_fused_2fc_ref(input, 64, 32, 256, ov::element::u4, 2, 1, 2, 0.25f, 0.5f);
         auto split = std::make_shared<ov::op::v1::VariadicSplit>(
             fc_fused,
             ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {1}),
@@ -1232,33 +1376,12 @@ TEST_F(TransformationTestsF, FullyConnectedHorizontalFusion_2fc_non_gated_preser
 
 TEST_F(TransformationTestsF, FullyConnectedHorizontalFusion_3fc_still_fuses_with_gated_mlp_mode) {
     model = make_i8_fc_model({{4, 8}, {2, 8}, {2, 8}});
+    model_ref = make_i8_fc_model_ref();
     manager.register_pass<FullyConnectedHorizontalFusion>(/*fuse_mlp_swiglu=*/false,
                                                           /*evict_folded_weights=*/false,
                                                           /*fuse_2fc_gated_mlp=*/true);
     comparator.enable(FunctionsComparator::ATTRIBUTES);
     comparator.enable(FunctionsComparator::CONST_VALUES);
-    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, 7, 256});
-    std::vector<int8_t> codes(8 * 256, 1);
-    std::fill(codes.begin() + 4 * 256, codes.begin() + 6 * 256, 2);
-    std::fill(codes.begin() + 6 * 256, codes.end(), 3);
-    auto weight = ov::op::v0::Constant::create(ov::element::i8, {8, 256}, codes);
-    std::vector<float> scales(8 * 8, 0.25f);
-    std::fill(scales.begin() + 4 * 8, scales.begin() + 6 * 8, 0.5f);
-    std::fill(scales.begin() + 6 * 8, scales.end(), 0.75f);
-    auto scale = ov::op::v0::Constant::create(ov::element::f16, {8, 8}, scales);
-    auto fc = std::make_shared<ov::intel_gpu::op::FullyConnectedCompressed>(
-        input, weight, std::make_shared<ov::intel_gpu::op::Placeholder>(), scale);
-    auto split = std::make_shared<ov::op::v1::VariadicSplit>(
-        fc,
-        ov::op::v0::Constant::create(ov::element::i64, {1}, {2}),
-        ov::op::v0::Constant::create(ov::element::i64, {3}, {4, 2, 2}));
-    ov::ResultVector results;
-    for (size_t i = 0; i < 3; ++i) {
-        auto reshape = std::make_shared<ov::op::v1::Reshape>(
-            split->output(i), ov::op::v0::Constant::create(ov::element::i64, {3}, {0, 0, -1}), true);
-        results.push_back(std::make_shared<ov::op::v0::Result>(reshape));
-    }
-    model_ref = std::make_shared<ov::Model>(results, ov::ParameterVector{input});
 }
 
 TEST(FullyConnectedHorizontalFusionGatedMLPTest, TransformationsPipeline_GatingAndDisableKnob) {
@@ -1328,3 +1451,5 @@ TEST(FullyConnectedHorizontalFusionGatedMLPTest, TransformationsPipeline_GatingA
         EXPECT_EQ(glu_default, size_t(0));
     }
 }
+
+}  // namespace ov::test::intel_gpu
