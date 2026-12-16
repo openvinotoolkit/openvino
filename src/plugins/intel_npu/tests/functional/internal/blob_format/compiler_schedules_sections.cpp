@@ -6,18 +6,15 @@
 
 #include <gtest/gtest.h>
 
-#include <memory>
 #include <sstream>
 #include <string>
 
-#include "common/functions.hpp"
 #include "common/npu_test_env_cfg.hpp"
 #include "common_test_utils/test_assertions.hpp"
 #include "compiler_impl.hpp"
 #include "intel_npu/common/icompiler_adapter.hpp"
 #include "intel_npu/config/options.hpp"
 #include "intel_npu/utils/utils.hpp"
-#include "openvino/core/model_util.hpp"
 #include "openvino/core/rt_info/weightless_caching_attributes.hpp"
 #include "openvino/core/shape.hpp"
 #include "openvino/core/type/element_type.hpp"
@@ -63,8 +60,7 @@ class CompilerSchedulesSectionsTest : public OVPluginTestBase, public testing::W
 public:
     void SetUp() override {
         SKIP_IF_CURRENT_TEST_IS_DISABLED();
-        ov::AnyMap configuration;
-        graph_kind = this->GetParam();
+        GraphKind graph_kind = this->GetParam();
 
         auto options = std::make_shared<::intel_npu::OptionsDesc>();
         options->add<::intel_npu::PLATFORM>();
@@ -86,13 +82,10 @@ public:
             npu_config->update(ov::intel_npu::separate_weights_version.name(), ov::intel_npu::WSVersion::ONE_SHOT);
         }
 
-        ::intel_npu::ZeroTargetVersions targets;
-        auto zeroInitStruct = std::make_shared<::intel_npu::ZeroInitStructsHolder>(targets);
-
         std::shared_ptr<::intel_npu::ICompilerAdapter> compiler;
         try {
             compiler = std::make_shared<::intel_npu::PluginCompilerAdapter>(
-                zeroInitStruct,
+                std::make_shared<::intel_npu::ZeroInitStructsHolder>(ZeroTargetVersions()),
                 std::make_shared<::intel_npu::VCLCompilerImpl>(
                     std::make_shared<::intel_npu::VCLLoader>()->sharedFunctions()));
         } catch (...) {
@@ -128,7 +121,6 @@ public:
 
 protected:
     std::shared_ptr<IGraph> graph;
-    GraphKind graph_kind;
 };
 
 using ELFMainScheduleSectionTest = CompilerSchedulesSectionsTest;
