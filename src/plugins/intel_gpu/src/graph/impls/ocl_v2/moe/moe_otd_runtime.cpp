@@ -66,11 +66,24 @@ void fill_weights_memory(cldnn::stream& exec_stream, ParallelWeightReader& weigh
                         weight_file_size,
                         ", index=",
                         index);
+        const auto dst_offset = slot * tensor.slice_size;
+        if (tensor.slots->get_allocation_type() == cldnn::allocation_type::usm_host &&
+            tensor.slots->get_engine()->get_device_info().dev_type == cldnn::device_type::integrated_gpu) {
+            const auto start = std::chrono::steady_clock::now();
+            weight_reader.read(static_cast<char*>(tensor.slots->buffer_ptr()) + dst_offset, tensor.slice_size, src_offset);
+            if (perf) {
+                const auto elapsed = std::chrono::steady_clock::now() - start;
+                perf->disk_io_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count()),
+                                           std::memory_order_relaxed);
+                perf->tensor_load_count.fetch_add(1, std::memory_order_relaxed);
+            }
+            continue;
+        }
         payload.resize(tensor.slice_size);
         const auto t0 = std::chrono::steady_clock::now();
         weight_reader.read(reinterpret_cast<char*>(payload.data()), tensor.slice_size, src_offset);
         const auto t1 = std::chrono::steady_clock::now();
-        tensor.slots->copy_from(exec_stream, payload.data(), 0, slot * tensor.slice_size, tensor.slice_size, true);
+        tensor.slots->copy_from(exec_stream, payload.data(), 0, dst_offset, tensor.slice_size, true);
         if (perf) {
             const auto t2 = std::chrono::steady_clock::now();
             perf->disk_io_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count()), std::memory_order_relaxed);
