@@ -31,6 +31,13 @@ bool is_mapped(const void* address) {
     return msync(page, page_size, MS_ASYNC) == 0;
 }
 
+SigAltStackSetup* setup_to_destroy = nullptr;
+
+void destroy_setup(int) {
+    delete setup_to_destroy;
+    setup_to_destroy = nullptr;
+}
+
 class SigAltStackSetupTest : public ::testing::Test {
 protected:
     void SetUp() override {
@@ -76,6 +83,31 @@ TEST_F(SigAltStackSetupTest, KeepsCurrentStackMappedWhenOuterInstanceIsDestroyed
 
     const auto current = current_altstack();
     EXPECT_EQ(current.ss_sp, second_stack.ss_sp);
+    EXPECT_TRUE(is_mapped(current.ss_sp));
+}
+
+TEST_F(SigAltStackSetupTest, KeepsStackMappedWhenRestoreFails) {
+    auto* setup = new SigAltStackSetup();
+    const auto installed = current_altstack();
+    if ((installed.ss_flags & SS_DISABLE) || installed.ss_sp == initial.ss_sp) {
+        delete setup;
+        GTEST_SKIP() << "Alternate signal stack was not installed";
+    }
+
+    // Destroy the instance in a handler that runs on its stack: restoring the old stack fails with EPERM there,
+    // so the stack is still registered and must stay mapped.
+    struct sigaction action {};
+    struct sigaction previous {};
+    action.sa_handler = destroy_setup;
+    action.sa_flags = SA_ONSTACK;
+    sigemptyset(&action.sa_mask);
+    ASSERT_EQ(sigaction(SIGUSR1, &action, &previous), 0);
+    setup_to_destroy = setup;
+    raise(SIGUSR1);
+    sigaction(SIGUSR1, &previous, nullptr);
+
+    const auto current = current_altstack();
+    EXPECT_EQ(current.ss_sp, installed.ss_sp);
     EXPECT_TRUE(is_mapped(current.ss_sp));
 }
 

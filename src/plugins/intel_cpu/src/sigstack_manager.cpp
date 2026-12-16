@@ -45,11 +45,12 @@ SigAltStackSetup::SigAltStackSetup() {
 SigAltStackSetup::~SigAltStackSetup() {
     stack_t current_stack;
     if (new_stack.ss_sp) {
-        // Restore old stack and release new_stack only if new_stack is still the current one.
-        // Otherwise another instance installed its stack later and keeps new_stack as its old stack,
-        // so new_stack must stay mapped because that instance restores it on destruction.
-        if (sigaltstack(nullptr, &current_stack) == 0 && current_stack.ss_sp == new_stack.ss_sp) {
-            sigaltstack(&old_stack, nullptr);
+        // Restore old stack and release new_stack only if new_stack is still the current one and the
+        // restore succeeds. Otherwise new_stack must stay mapped: either another instance installed its
+        // stack later and restores new_stack on destruction, or the restore failed (for example, while
+        // running on new_stack) and new_stack is still registered.
+        if (sigaltstack(nullptr, &current_stack) == 0 && current_stack.ss_sp == new_stack.ss_sp &&
+            sigaltstack(&old_stack, nullptr) == 0) {
             munmap(new_stack.ss_sp, new_stack.ss_size);
         }
         new_stack.ss_sp = nullptr;
