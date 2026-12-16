@@ -4,6 +4,9 @@
 
 #include "opt.hpp"
 
+#include <algorithm>
+#include <initializer_list>
+
 #include "../../logging.hpp"
 #include "../../npuw_transformations/insert_vocab_sub128.hpp"
 #include "../../util.hpp"
@@ -59,6 +62,20 @@ bool is_single_token_act(const ov::Shape& act_shape, const bool mm_dq_full) {
 
 bool is_multi_token_act(const ov::Shape& act_shape, const bool mm_dq_full) {
     return (act_shape.size() == 3 && act_shape[1] > 1) || (act_shape.size() == 2 && act_shape[0] > 1 && !mm_dq_full);
+}
+
+// The permute-only rewrite makes the weight a rank-2 [OC, IC] RHS, so the MatMul output must stay [..., OC].
+bool keeps_matmul_output_shape(const ov::Shape& act_shape, const ov::Shape& out_shape, const ov::Shape& weight_shape) {
+    ov::Shape expected_shape(act_shape.begin(), act_shape.end() - 1);
+    expected_shape.push_back(weight_shape[2]);
+    return out_shape == expected_shape;
+}
+
+// The permute-only rewrite changes the layout of the whole weight chain, so no other node may read it.
+bool is_exclusive_weight_chain(std::initializer_list<std::shared_ptr<ov::Node>> chain) {
+    return std::all_of(chain.begin(), chain.end(), [](const std::shared_ptr<ov::Node>& node) {
+        return node->output(0).get_target_inputs().size() == 1;
+    });
 }
 
 }  // namespace
@@ -448,6 +465,7 @@ DQMatMulGQi::DQMatMulGQi(Context::Ref ctx) {
 
         auto matched_node_qweight = node_to_output.at(qweight).get_node_shared_ptr();
         auto matched_node_qcoeff = node_to_output.at(qcoeff).get_node_shared_ptr();
+        auto matched_node_qcvtw = node_to_output.at(qcvtw).get_node_shared_ptr();
         auto matched_node_qmuls = node_to_output.at(qmuls).get_node_shared_ptr();
         auto matched_node_matmul = node_to_output.at(qmm).get_node_shared_ptr();
         auto matched_node_qreshp = node_to_output.at(qreshp).get_node_shared_ptr();
@@ -469,6 +487,15 @@ DQMatMulGQi::DQMatMulGQi(Context::Ref ctx) {
             qcoeff_shape[0] == qweight_shape[0] && qcoeff_shape[1] == 1 && qcoeff_shape[2] == qweight_shape[2] &&
             !matched_matmul->get_transpose_a() && !matched_matmul->get_transpose_b()) {
             if (!ctx.get().mm_dq_full) {
+                if (!ctx.get().is_closure(matched_qweight) || !ctx.get().is_closure(matched_qcoeff) ||
+                    !keeps_matmul_output_shape(act_shape, out_shape, qweight_shape) ||
+                    !is_exclusive_weight_chain({matched_node_qweight,
+                                                matched_node_qcvtw,
+                                                matched_node_qcoeff,
+                                                matched_node_qmuls,
+                                                matched_node_qreshp})) {
+                    return false;  // did nothing here
+                }
                 // Transpose weight and coeff
                 ctx.get().permute(matched_qweight, {0, 2, 1});
                 ctx.get().permute(matched_qcoeff, {0, 2, 1});
@@ -749,6 +776,7 @@ DQMatMulGQiP::DQMatMulGQiP(Context::Ref ctx) {
 
         auto matched_node_qweight = node_to_output.at(qweight).get_node_shared_ptr();
         auto matched_node_qcoeff = node_to_output.at(qcoeff).get_node_shared_ptr();
+        auto matched_node_qcvtw = node_to_output.at(qcvtw).get_node_shared_ptr();
         auto matched_node_qmuls = node_to_output.at(qmuls).get_node_shared_ptr();
         auto matched_node_matmul = node_to_output.at(qmm).get_node_shared_ptr();
         auto matched_node_qreshp = node_to_output.at(qreshp).get_node_shared_ptr();
@@ -769,6 +797,15 @@ DQMatMulGQiP::DQMatMulGQiP(Context::Ref ctx) {
             qcoeff_shape[0] == qweight_shape[0] && qcoeff_shape[1] == 1 && qcoeff_shape[2] == qweight_shape[2] &&
             !matched_matmul->get_transpose_a() && !matched_matmul->get_transpose_b()) {
             if (!ctx.get().mm_dq_full) {
+                if (!ctx.get().is_closure(matched_qweight) || !ctx.get().is_closure(matched_qcoeff) ||
+                    !keeps_matmul_output_shape(act_shape, matched_matmul->get_output_shape(0), qweight_shape) ||
+                    !is_exclusive_weight_chain({matched_node_qweight,
+                                                matched_node_qcvtw,
+                                                matched_node_qcoeff,
+                                                matched_node_qmuls,
+                                                matched_node_qreshp})) {
+                    return false;  // did nothing here
+                }
                 // Transpose weight and coeff
                 ctx.get().permute(matched_qweight, {0, 2, 1});
                 ctx.get().permute(matched_qcoeff, {0, 2, 1});
