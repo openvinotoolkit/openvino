@@ -4,7 +4,6 @@
 
 #include "deconv_1d_decomposition.hpp"
 
-#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -65,8 +64,13 @@ Deconv1DDecomposition::Deconv1DDecomposition() {
             return false;
         }
 
-        auto input_shape = deconv->get_input_partial_shape(0);
-        auto weights_shape = deconv->get_input_partial_shape(1);
+        // A non-constant output_shape is left to the Deconvolution node, except with static input shapes:
+        // the node can't be compiled then, so output_shape is read at inference time by the Pad below.
+        const bool has_output_shape = deconv->get_input_size() > 2;
+        if (has_output_shape && !ov::util::get_constant_from_source(deconv->input_value(2)) &&
+            (deconv->get_input_partial_shape(0).is_dynamic() || deconv->get_input_partial_shape(1).is_dynamic())) {
+            return false;
+        }
 
         auto input = deconv->input_value(0);
         auto weights = deconv->input_value(1);
@@ -75,48 +79,19 @@ Deconv1DDecomposition::Deconv1DDecomposition() {
         auto pads_begin = deconv->get_pads_begin();
         auto pads_end = deconv->get_pads_end();
         auto dilations = deconv->get_dilations();
-        auto auto_pad = deconv->get_auto_pad();
-
-        bool is_auto_pad = (auto_pad != ov::op::PadType::EXPLICIT && auto_pad != ov::op::PadType::NOTSET);
-        bool can_calculate_padding = !input_shape.is_dynamic() && !weights_shape.is_dynamic();
-
-        if (is_auto_pad && can_calculate_padding) {
-            auto stride = strides[0];
-
-            if (auto_pad == ov::op::PadType::SAME_UPPER || auto_pad == ov::op::PadType::SAME_LOWER) {
-                auto total_padding = std::max<int64_t>(0, stride - 1);
-
-                if (auto_pad == ov::op::PadType::SAME_UPPER) {
-                    pads_begin[0] = total_padding / 2;
-                    pads_end[0] = total_padding - pads_begin[0];
-                } else {
-                    pads_end[0] = total_padding / 2;
-                    pads_begin[0] = total_padding - pads_end[0];
-                }
-            } else if (auto_pad == ov::op::PadType::VALID) {
-                pads_begin[0] = 0;
-                pads_end[0] = 0;
-            }
-
-            auto_pad = ov::op::PadType::EXPLICIT;
-        }
-        auto output_padding = deconv->get_output_padding();
+        const auto auto_pad = deconv->get_auto_pad();
+        const bool is_explicit = auto_pad == ov::op::PadType::EXPLICIT || auto_pad == ov::op::PadType::NOTSET;
+        const auto output_padding = deconv->get_output_padding();
 
         if (strides.size() != 1 || pads_begin.size() != 1 || pads_end.size() != 1 || dilations.size() != 1) {
             return false;
         }
         auto stride = strides[0];
-        auto pad_begin = pads_begin[0];
-        auto pad_end = pads_end[0];
         auto dilation = dilations[0];
-        auto out_pad = output_padding.empty() ? 0 : output_padding[0];
-
-        const auto& C_in = input_shape[1];
-        const auto& C_in_weights = weights_shape[0];
-
-        if (C_in != C_in_weights) {
-            return false;
-        }
+        // pads_begin and pads_end are ignored with auto_pad
+        auto pad_begin = is_explicit ? static_cast<int32_t>(pads_begin[0]) : 0;
+        auto pad_end = is_explicit ? static_cast<int32_t>(pads_end[0]) : 0;
+        auto out_pad = output_padding.empty() ? 0 : static_cast<int32_t>(output_padding[0]);
 
         auto result = input;
         std::vector<std::shared_ptr<ov::Node>> decomp_nodes;
@@ -224,63 +199,57 @@ Deconv1DDecomposition::Deconv1DDecomposition() {
             auto K_dyn = ov::op::util::make_try_fold<ov::op::v8::Gather>(shape_of_weights, two_scalar, zero_scalar);
             decomp_nodes.push_back(K_dyn);
 
-            ov::Output<ov::Node> pad_left_dyn, pad_right_dyn;
+            auto i32_scalar = [](int32_t value) {
+                return ov::op::v0::Constant::create(ov::element::i32, {}, {value});
+            };
+            auto add_node = [&](const ov::Output<ov::Node>& output) {
+                decomp_nodes.push_back(output.get_node_shared_ptr());
+                return output;
+            };
 
-            if (is_auto_pad && !can_calculate_padding) {
-                auto K_minus_1 = ov::op::util::make_try_fold<ov::op::v1::Add>(K_dyn, minus_one);
-                decomp_nodes.push_back(K_minus_1);
-                auto two_const = ov::op::v0::Constant::create(ov::element::i32, {}, {2});
-                auto pad_val = ov::op::util::make_try_fold<ov::op::v1::Divide>(K_minus_1, two_const, true);
-                decomp_nodes.push_back(pad_val);
+            auto K_minus_1 = add_node(ov::op::util::make_try_fold<ov::op::v1::Add>(K_dyn, minus_one));
+            // Distance between the first and the last tap of the dilated kernel
+            auto kernel_span =
+                add_node(ov::op::util::make_try_fold<ov::op::v1::Multiply>(K_minus_1,
+                                                                           i32_scalar(static_cast<int32_t>(dilation))));
 
-                if (auto_pad == ov::op::PadType::SAME_UPPER) {
-                    pad_left_dyn = pad_val;  // floor((K-1)/2)
-                    // pad_right = K - 1 - pad_left
-                    pad_right_dyn = ov::op::util::make_try_fold<ov::op::v1::Subtract>(K_minus_1, pad_left_dyn);
-                    decomp_nodes.push_back(pad_right_dyn.get_node_shared_ptr());
-                } else if (auto_pad == ov::op::PadType::SAME_LOWER) {
-                    // pad_left = ceil((K-1)/2) = floor(K/2)
-                    pad_left_dyn = ov::op::util::make_try_fold<ov::op::v1::Divide>(K_dyn, two_const, true);
-                    decomp_nodes.push_back(pad_left_dyn.get_node_shared_ptr());
-                    // pad_right = K - 1 - pad_left
-                    pad_right_dyn = ov::op::util::make_try_fold<ov::op::v1::Subtract>(K_minus_1, pad_left_dyn);
-                    decomp_nodes.push_back(pad_right_dyn.get_node_shared_ptr());
-                } else if (auto_pad == ov::op::PadType::VALID) {
-                    // No padding needed
-                    pad_left_dyn = zero_scalar;
-                    pad_right_dyn = zero_scalar;
+            // The output is full[begin : begin + output_size], where full is the unpadded transposed convolution.
+            // Negative paddings below crop the input.
+            ov::Output<ov::Node> begin = i32_scalar(pad_begin);
+            ov::Output<ov::Node> pad_right_dyn;
+            if (has_output_shape) {
+                auto output_shape_i32 = add_node(
+                    ov::op::util::make_try_fold<ov::op::v0::Convert>(deconv->input_value(2), ov::element::i32));
+                auto output_size = add_node(
+                    ov::op::util::make_try_fold<ov::op::v8::Gather>(output_shape_i32, zero_scalar, zero_scalar));
+
+                auto L_minus_1 = add_node(ov::op::util::make_try_fold<ov::op::v1::Add>(gather_l, minus_one));
+                auto L_minus_1_times_stride = add_node(
+                    ov::op::util::make_try_fold<ov::op::v1::Multiply>(L_minus_1,
+                                                                      i32_scalar(static_cast<int32_t>(stride))));
+                auto upsampled_L =
+                    add_node(ov::op::util::make_try_fold<ov::op::v1::Add>(L_minus_1_times_stride, one_scalar));
+
+                if (auto_pad == ov::op::PadType::SAME_UPPER || auto_pad == ov::op::PadType::SAME_LOWER) {
+                    auto full_size = add_node(ov::op::util::make_try_fold<ov::op::v1::Add>(upsampled_L, kernel_span));
+                    auto full_size_padded =
+                        add_node(ov::op::util::make_try_fold<ov::op::v1::Add>(full_size, i32_scalar(out_pad)));
+                    auto excess =
+                        add_node(ov::op::util::make_try_fold<ov::op::v1::Subtract>(full_size_padded, output_size));
+                    auto total = add_node(ov::op::util::make_try_fold<ov::op::v1::Maximum>(excess, zero_scalar));
+                    begin = add_node(ov::op::util::make_try_fold<ov::op::v1::Divide>(total, two_scalar, true));
+                    if (auto_pad == ov::op::PadType::SAME_UPPER) {
+                        begin = add_node(ov::op::util::make_try_fold<ov::op::v1::Subtract>(total, begin));
+                    }
                 }
 
-                // Reset auto_pad to EXPLICIT since we manually applied padding
-                auto_pad = ov::op::PadType::EXPLICIT;
+                auto end = add_node(ov::op::util::make_try_fold<ov::op::v1::Add>(begin, output_size));
+                pad_right_dyn = add_node(ov::op::util::make_try_fold<ov::op::v1::Subtract>(end, upsampled_L));
             } else {
-                // For explicit padding: pad_left = K - 1 - pad_begin, pad_right = K - 1 - pad_end + out_pad
-                auto pad_begin_const =
-                    ov::op::v0::Constant::create(ov::element::i32, {}, {static_cast<int32_t>(pad_begin)});
-                auto pad_end_const =
-                    ov::op::v0::Constant::create(ov::element::i32, {}, {static_cast<int32_t>(pad_end)});
-                auto out_pad_const =
-                    ov::op::v0::Constant::create(ov::element::i32, {}, {static_cast<int32_t>(out_pad)});
-
-                auto K_minus_1 = ov::op::util::make_try_fold<ov::op::v1::Add>(K_dyn, minus_one);
-                decomp_nodes.push_back(K_minus_1);
-
-                // pad_left = K - 1 - pad_begin
-                pad_left_dyn = ov::op::util::make_try_fold<ov::op::v1::Subtract>(K_minus_1, pad_begin_const);
-                decomp_nodes.push_back(pad_left_dyn.get_node_shared_ptr());
-
-                // pad_right = K - 1 - pad_end + out_pad
-                auto K_minus_1_minus_pad_end =
-                    ov::op::util::make_try_fold<ov::op::v1::Subtract>(K_minus_1, pad_end_const);
-                pad_right_dyn = ov::op::util::make_try_fold<ov::op::v1::Add>(K_minus_1_minus_pad_end, out_pad_const);
-                decomp_nodes.push_back(pad_right_dyn.get_node_shared_ptr());
+                pad_right_dyn =
+                    add_node(ov::op::util::make_try_fold<ov::op::v1::Add>(kernel_span, i32_scalar(out_pad - pad_end)));
             }
-
-            // Ensure non-negative padding using Maximum operation
-            pad_left_dyn = ov::op::util::make_try_fold<ov::op::v1::Maximum>(pad_left_dyn, zero_scalar);
-            pad_right_dyn = ov::op::util::make_try_fold<ov::op::v1::Maximum>(pad_right_dyn, zero_scalar);
-            decomp_nodes.push_back(pad_left_dyn.get_node_shared_ptr());
-            decomp_nodes.push_back(pad_right_dyn.get_node_shared_ptr());
+            auto pad_left_dyn = add_node(ov::op::util::make_try_fold<ov::op::v1::Subtract>(kernel_span, begin));
 
             // Create padding vectors [0, 0, pad_left, 0] and [0, 0, pad_right, 0]
             auto pad_left_1d = make_1d(pad_left_dyn);
@@ -294,11 +263,11 @@ Deconv1DDecomposition::Deconv1DDecomposition() {
             decomp_nodes.push_back(pads_end_dyn.get_node_shared_ptr());
 
             auto pad_value = ov::op::v0::Constant::create(result.get_element_type(), {}, {0});
-            auto pad_op = std::make_shared<ov::op::v1::Pad>(result,
-                                                            pads_begin_dyn,
-                                                            pads_end_dyn,
-                                                            pad_value,
-                                                            ov::op::PadMode::CONSTANT);
+            auto pad_op = std::make_shared<ov::op::v12::Pad>(result,
+                                                             pads_begin_dyn,
+                                                             pads_end_dyn,
+                                                             pad_value,
+                                                             ov::op::PadMode::CONSTANT);
             result = pad_op;
             decomp_nodes.push_back(pad_op);
         }
@@ -336,7 +305,7 @@ Deconv1DDecomposition::Deconv1DDecomposition() {
                                                               conv_pads_begin,
                                                               conv_pads_end,
                                                               conv_dilations,
-                                                              auto_pad);
+                                                              ov::op::PadType::EXPLICIT);
 
         result = conv;
         decomp_nodes.push_back(conv);
