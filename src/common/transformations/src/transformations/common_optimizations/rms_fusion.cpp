@@ -121,7 +121,7 @@ RMSFusionMatcher::RMSFusionMatcher(bool force_tail_convert,
         comp = pattern::wrap_type<v0::Convert>({rms_mul});
     }
 
-    matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
+    matcher_pass_callback callback = [=, this](pattern::Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         auto node = m.get_match_root();
         if (transformation_callback(node)) {

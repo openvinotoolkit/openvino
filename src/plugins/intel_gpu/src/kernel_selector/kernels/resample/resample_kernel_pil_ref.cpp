@@ -99,10 +99,17 @@ std::size_t GetKernelsNum(const resample_params& params) {
     return horizontal_kernels_num + vertical_kernels_num;
 }
 
+// Half-width of the filter in input pixels. On downscale both filters are stretched by filter_scale, so that every
+// input pixel contributes to the output (antialiasing).
+float GetFilterSupport(const resample_params& params, float filter_scale) {
+    const float base_support = params.resampleType == ResampleType::BILINEAR_PILLOW ? 1.F : 2.F;
+    return base_support * filter_scale;
+}
+
 std::size_t GetFirstRow(const resample_params& params) {
     float scale = static_cast<float>(getInputVerticalSize(params, true)) / static_cast<float>(getOutputVerticalSize(params));
     float filter_scale = std::max(1.F, scale);
-    float support = params.resampleType == ResampleType::BILINEAR_PILLOW ? 1.F : 2.F * filter_scale;
+    float support = GetFilterSupport(params, filter_scale);
     float center = 0.5F * scale;
     auto xmin = std::max(0, static_cast<int>(center - support + 0.5F));
     return xmin;
@@ -113,7 +120,7 @@ std::size_t GetLastRow(const resample_params& params) {
     auto outputVerticalSize = getOutputVerticalSize(params);
     float scale = static_cast<float>(inputVerticalSize) / static_cast<float>(outputVerticalSize);
     float filter_scale = std::max(1.F, scale);
-    float support = params.resampleType == ResampleType::BILINEAR_PILLOW ? 1.F : 2.F * filter_scale;
+    float support = GetFilterSupport(params, filter_scale);
     float center = (outputVerticalSize - 0.5F) * scale;
     auto xmax = std::min(inputVerticalSize, static_cast<std::size_t>(center + support + 0.5F));
     return xmax;
@@ -221,7 +228,7 @@ static void SetKernelArguments(const resample_params& params, ResampleKernelPilR
         auto outputHorizontalSize = getOutputHorizontalSize(params);
         float scale = static_cast<float>(inputHorizontalSizeWithPadding) / outputHorizontalSize;
         float filter_scale = std::max(1.F, scale);
-        float support = params.resampleType == ResampleType::BILINEAR_PILLOW ? 1.F : 2.F * filter_scale;
+        float support = GetFilterSupport(params, filter_scale);
         int ksize = static_cast<int>(std::ceil(support)) * 2 + 1;
 
         arguments.push_back({ArgumentDescriptor::Types::INTERNAL_BUFFER, 0}); // coefficients
@@ -252,7 +259,7 @@ static void SetKernelArguments(const resample_params& params, ResampleKernelPilR
         auto outputVerticalSize = getOutputVerticalSize(params);
         float scale = static_cast<float>(inputVerticalSizeWithPadding) / outputVerticalSize;
         float filter_scale = std::max(1.F, scale);
-        float support = params.resampleType == ResampleType::BILINEAR_PILLOW ? 1.F : 2.F * filter_scale;
+        float support = GetFilterSupport(params, filter_scale);
         int ksize = static_cast<int>(std::ceil(support)) * 2 + 1;
 
         internalBuffers.push_back(outputVerticalSize * ksize * sizeof(float)); // coefficients
@@ -308,7 +315,7 @@ JitConstants ResampleKernelPilRef::GetJitConstantsForKernel(KernelId id, const r
             auto outputHorizontalSize = getOutputHorizontalSize(params);
             float scale = static_cast<float>(inputHorizontalSizeWithPadding) / outputHorizontalSize;
             float filter_scale = std::max(1.F, scale);
-            float support = params.resampleType == ResampleType::BILINEAR_PILLOW ? 1.F : 2.F * filter_scale;
+            float support = GetFilterSupport(params, filter_scale);
             int ksize = static_cast<int>(std::ceil(support)) * 2 + 1;
             jit_constants.AddConstants({
                 MakeJitConstant("IN_DIM_BEGIN", 0.F),
@@ -328,7 +335,7 @@ JitConstants ResampleKernelPilRef::GetJitConstantsForKernel(KernelId id, const r
             auto outputHorizontalSize = getOutputHorizontalSize(params);
             float scale = static_cast<float>(inputHorizontalSizeWithPadding) / outputHorizontalSize;
             float filter_scale = std::max(1.F, scale);
-            float support = params.resampleType == ResampleType::BILINEAR_PILLOW ? 1.F : 2.F * filter_scale;
+            float support = GetFilterSupport(params, filter_scale);
             int ksize = static_cast<int>(std::ceil(support)) * 2 + 1;
             auto ybox_first = GetFirstRow(params);
             const bool needVerticalPass = NeedVerticalPass(params);
@@ -361,7 +368,7 @@ JitConstants ResampleKernelPilRef::GetJitConstantsForKernel(KernelId id, const r
             auto outputVerticalSize = getOutputVerticalSize(params);
             float scale = static_cast<float>(inputVerticalSizeWithPadding) / outputVerticalSize;
             float filter_scale = std::max(1.F, scale);
-            float support = params.resampleType == ResampleType::BILINEAR_PILLOW ? 1.F : 2.F * filter_scale;
+            float support = GetFilterSupport(params, filter_scale);
             int ksize = static_cast<int>(std::ceil(support)) * 2 + 1;
             jit_constants.AddConstants({
                 MakeJitConstant("IN_DIM_BEGIN", 0.F),
@@ -381,7 +388,7 @@ JitConstants ResampleKernelPilRef::GetJitConstantsForKernel(KernelId id, const r
             auto outputVerticalSize = getOutputVerticalSize(params);
             float scale = static_cast<float>(inputVerticalSizeWithPadding) / outputVerticalSize;
             float filter_scale = std::max(1.F, scale);
-            float support = params.resampleType == ResampleType::BILINEAR_PILLOW ? 1.F : 2.F * filter_scale;
+            float support = GetFilterSupport(params, filter_scale);
             int ksize = static_cast<int>(std::ceil(support)) * 2 + 1;
             const bool needHorizontalPass = NeedHorizontalPass(params);
             jit_constants.AddConstants({MakeJitConstant("INTERMEDIATE_BUF", GetIntermediateBufferSize(params)),

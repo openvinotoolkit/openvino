@@ -17,7 +17,6 @@
 #include "openvino/pass/pattern/op/optional.hpp"
 #include "openvino/pass/pattern/op/pattern.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
-#include "openvino/util/pp.hpp"
 #include "transformations/symbolic_transformations/symbolic_optimizations.hpp"
 
 namespace v0 = ov::op::v0;
@@ -47,7 +46,14 @@ SDPAScaleFusionPass::SDPAScaleFusionPass() {
     auto scale_k = pattern::any_input(pattern::shape_matches("[]") || pattern::shape_matches("[1]"));
 
     auto scaled_q = pattern::optional<v1::Multiply>({q, scale_q});
-    auto scaled_k = pattern::optional<v1::Multiply>({k, scale_k});
+    // A Multiply on an integer key wraps on overflow, so its factor cannot move into the floating-point scale.
+    // Such a Multiply is then matched as the key itself, and a scale on the query is still fused.
+    auto real_key_scale = pattern::op::Predicate(
+        [](const Output<ov::Node>& output) {
+            return output.get_element_type().is_real();
+        },
+        "real_key_scale");
+    auto scaled_k = pattern::optional<v1::Multiply>({k, scale_k}, real_key_scale);
     auto sdpa_mask_scale = pattern::wrap_type<v13::ScaledDotProductAttention>({scaled_q, scaled_k, v, mask, sdpa_scale},
                                                                               {{"causal", false}});
     auto sdpa_mask =
@@ -55,7 +61,7 @@ SDPAScaleFusionPass::SDPAScaleFusionPass() {
     auto sdpa_simple = pattern::wrap_type<v13::ScaledDotProductAttention>({scaled_q, scaled_k, v}, {{"causal", false}});
     auto sdpa = sdpa_simple | sdpa_mask | sdpa_mask_scale;
 
-    matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
+    matcher_pass_callback callback = [=, this](pattern::Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         if (transformation_callback(m.get_match_root())) {
             return false;

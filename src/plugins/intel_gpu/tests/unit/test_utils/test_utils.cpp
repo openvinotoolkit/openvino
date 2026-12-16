@@ -3,6 +3,8 @@
 //
 
 #include "test_utils.h"
+#include "primitive_inst.h"
+#include <cstdlib>
 #include <iostream>
 
 #include "openvino/runtime/core.hpp"
@@ -517,6 +519,30 @@ void print_profiling_all_exectimes(const std::map<cldnn::primitive_id, cldnn::ne
     std::cout << std::endl;
 }
 
+void rebind_impl_through_set_kernels(cldnn::network& net, const cldnn::primitive_id& id) {
+    auto inst = net.get_primitive(id);
+    const auto& params = *inst->get_impl_params();
+    ASSERT_FALSE(params.is_dynamic());
+    auto impl = inst->get_impl()->m_manager->create(inst->get_node(), params);
+    ASSERT_NE(impl, nullptr);
+    impl->set_node_params(inst->get_node());
+    const auto sources = impl->get_kernels_source();
+    std::vector<std::string> entry_points;
+    for (const auto& source : sources) {
+        entry_points.push_back(source->entry_point);
+    }
+    impl->set_kernels(net.get_program()->get_kernels_cache().compile(params, sources));
+    const auto kernels = impl->get_kernels();
+    ASSERT_EQ(kernels.size(), entry_points.size());
+    for (size_t i = 0; i < kernels.size(); i++) {
+        ASSERT_NE(kernels[i], nullptr) << id << ": stage " << i << " got no kernel";
+        EXPECT_EQ(kernels[i]->get_id(), entry_points[i]) << id << ": stage " << i << " got another stage's kernel";
+    }
+    inst->set_impl(std::move(impl));
+    // Same flags a fresh instance starts with: rebind the arguments and recompute the dispatch data of the new impl.
+    inst->set_flag(cldnn::ExecutionFlags::IMPL_CHANGED);
+    inst->set_flag(cldnn::ExecutionFlags::SHAPE_CHANGED);
+}
 
 std::string get_engine_gpu_device_name() {
     auto& engine = get_test_engine();
@@ -534,6 +560,32 @@ std::string get_engine_gpu_device_name() {
         }
     }
     return "GPU";
+}
+
+std::string get_kernels_jit(const cldnn::program_node& node, const cldnn::kernel_impl_params& params) {
+    auto impl_manager = node.type()->choose_impl(node, ImplementationManager::get_shape_type(params));
+    OPENVINO_ASSERT(impl_manager != nullptr, "No implementation for ", node.id());
+    std::string jit;
+    for (const auto& source : impl_manager->create(node, params)->get_kernels_source()) {
+        if (source) {
+            jit += source->jit;
+        }
+    }
+    return jit;
+}
+
+std::optional<int64_t> get_jit_int(const std::string& jit, const std::string& name) {
+    const std::string key = "#define " + name + " ";
+    const auto pos = jit.find(key);
+    if (pos == std::string::npos) {
+        return std::nullopt;
+    }
+    const auto begin = pos + key.size();
+    const auto value = jit.substr(begin, jit.find('\n', begin) - begin);
+    char* end = nullptr;
+    const int64_t result = std::strtoll(value.c_str(), &end, 10);
+    OPENVINO_ASSERT(!value.empty() && end == value.c_str() + value.size(), "#define ", name, " is not an integer: ", value);
+    return result;
 }
 
 }  // namespace tests
