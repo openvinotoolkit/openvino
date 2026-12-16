@@ -100,6 +100,19 @@ inline void FUNC(moe_grid_map)(int* token, int* slot, int* block) {
 #    define DEQUANT_8BIT(v)    convert_half(v)
 #endif
 
+inline float FUNC(moe_zp4_lo)(uchar zb, bool zp_signed) {
+    const uchar v = zb & 0x0F;
+    return zp_signed ? (float)(char)((v & 0x08) ? (v | 0xF0) : v) : (float)v;
+}
+
+inline float FUNC(moe_zp4_hi)(uchar zb, bool zp_signed) {
+    return FUNC_CALL(moe_zp4_lo)(zb >> 4, zp_signed);
+}
+
+inline float FUNC(moe_zp8)(uchar v, bool zp_signed) {
+    return zp_signed ? (float)as_char(v) : (float)v;
+}
+
 // Split iteration (see GATE_UP_SPLIT): the iteration holds FAKE_GROUP_SIZE / GS whole groups. E.g. SUBGROUP_SIZE 32, GS 32:
 //   K-elements:       0..31 | 32..63 | 64..95 | 96..127
 //   group:              g0  |   g1   |   g2   |   g3
@@ -109,18 +122,18 @@ inline void FUNC(moe_grid_map)(int* token, int* slot, int* block) {
 //   u8 element j:     lane l holds K 32j + l             -> g_j
 // Each lane then takes the scale/zero point of its own group from the loading lane (MOE_SPLIT_PICK_*).
 #if HAS_ZP
-#    define MOE_SPLIT_LOAD_ZP8(lg)         \
-        const float lz0_ = (float)Z[lg];   \
-        const float lz1_ = (float)Z[(lg) + 1];
-#    define MOE_SPLIT_LOAD_ZP4(lg)         \
-        float lz0_, lz1_;                  \
-        if (zp_int4) {                     \
-            const uchar zb_ = Z[(lg) / 2]; \
-            lz0_ = (float)(zb_ & 0xf);     \
-            lz1_ = (float)(zb_ >> 4);      \
-        } else {                           \
-            lz0_ = (float)Z[lg];           \
-            lz1_ = (float)Z[(lg) + 1];     \
+#    define MOE_SPLIT_LOAD_ZP8(lg)                                  \
+        const float lz0_ = FUNC_CALL(moe_zp8)(Z[lg], zp_signed);    \
+        const float lz1_ = FUNC_CALL(moe_zp8)(Z[(lg) + 1], zp_signed);
+#    define MOE_SPLIT_LOAD_ZP4(lg)                                      \
+        float lz0_, lz1_;                                               \
+        if (zp_int4) {                                                  \
+            const uchar zb_ = Z[(lg) / 2];                              \
+            lz0_ = FUNC_CALL(moe_zp4_lo)(zb_, zp_signed);               \
+            lz1_ = FUNC_CALL(moe_zp4_hi)(zb_, zp_signed);               \
+        } else {                                                        \
+            lz0_ = FUNC_CALL(moe_zp8)(Z[lg], zp_signed);                \
+            lz1_ = FUNC_CALL(moe_zp8)(Z[(lg) + 1], zp_signed);          \
         }
 #    define MOE_SPLIT_ZP(expr) (expr)
 #else
@@ -164,7 +177,7 @@ inline void FUNC(moe_grid_map)(int* token, int* slot, int* block) {
 
 // SHARED_MIXED: the shared expert is the extra slot of the routed experts' dispatches although its weights are 8-bit
 // (SHARED_WEIGHT_IS_SIGNED) with SHARED_GATE_UP_GROUP_SIZE / SHARED_DOWN_GROUP_SIZE groups, multiples of FAKE_GROUP_SIZE,
-// and u8 zero points if SHARED_HAS_ZP, while the routed ones are 4-bit. The group sums of x (xg_sum) also serve its zero points.
+// and 8-bit zero points if SHARED_HAS_ZP, while the routed ones are 4-bit. The group sums of x (xg_sum) also serve its zero points.
 #define GATE_UP_XG_SUM ((HAS_ZP || (SHARED_MIXED && SHARED_HAS_ZP)) && !GATE_UP_SPLIT)
 #define DOWN_XG_SUM    ((HAS_ZP || (SHARED_MIXED && SHARED_HAS_ZP)) && !DOWN_SPLIT)
 
@@ -180,7 +193,7 @@ inline void FUNC(moe_grid_map)(int* token, int* slot, int* block) {
 #    endif
 #    define SH_TERM(T, W, A_LO, A_HI) T = fma((float)(A_LO), SH_DQ((W) & 0xff), fma((float)(A_HI), SH_DQ((W) >> 8), T))
 
-// Rows n and n + 1 of an 8-bit weight [N, K] with gs-wide groups (f16 scales, u8 zero points [K / gs, N]), reduced
+// Rows n and n + 1 of an 8-bit weight [N, K] with gs-wide groups (f16 scales, 8-bit zero points [K / gs, N]), reduced
 inline float2 FUNC(shared_u8_rows2)(const __global uchar* w,
                                     const __global half* s,
                                     const __global uchar* z,
@@ -188,6 +201,7 @@ inline float2 FUNC(shared_u8_rows2)(const __global uchar* w,
                                     int N,
                                     int K,
                                     int gs,
+                                    bool zp_signed,
                                     const __local half* x2,
                                     const __local float* xg_sum) {
     const __global uchar* B0 = w + n * K;
@@ -222,8 +236,8 @@ inline float2 FUNC(shared_u8_rows2)(const __global uchar* w,
 #    endif
         }
 #    if SHARED_HAS_ZP
-        t0 -= xs * (float)z[gi * N + n];
-        t1 -= xs * (float)z[gi * N + n + 1];
+        t0 -= xs * FUNC_CALL(moe_zp8)(z[gi * N + n], zp_signed);
+        t1 -= xs * FUNC_CALL(moe_zp8)(z[gi * N + n + 1], zp_signed);
 #    endif
         acc0 = fma(t0, (float)s[gi * N + n], acc0);
         acc1 = fma(t1, (float)s[gi * N + n + 1], acc1);
@@ -274,14 +288,14 @@ inline float2 FUNC(shared_u8_rows2)(const __global uchar* w,
 #        endif
 #    endif
 
-// Zero point i of a 4-bit routed GEMM (packed two per byte if zp_int4), 0 without HAS_ZP
-inline float FUNC(moe_w_zp)(const __global uchar* z, int i, bool zp_int4) {
+// Zero point i of a 4-bit routed GEMM (packed two per byte if zp_int4, signed if zp_signed), 0 without HAS_ZP
+inline float FUNC(moe_w_zp)(const __global uchar* z, int i, bool zp_int4, bool zp_signed) {
 #    if HAS_ZP
     if (zp_int4) {
         const uchar zb = z[i / 2];
-        return (float)((i & 1) ? (zb >> 4) : (zb & 0xf));
+        return (i & 1) ? FUNC_CALL(moe_zp4_hi)(zb, zp_signed) : FUNC_CALL(moe_zp4_lo)(zb, zp_signed);
     }
-    return (float)z[i];
+    return FUNC_CALL(moe_zp8)(z[i], zp_signed);
 #    else
     return 0.0f;
 #    endif
@@ -304,9 +318,9 @@ inline float FUNC(moe_w_dot4)(uint w, half8 a) {
 }
 
 #        if SHARED_EXPERT_ENABLE && SHARED_MIXED
-// Rows n .. n + MOE_SHARED_ROWS - 1 of an 8-bit [N, K] weight with gs-wide groups (u8 zero points if SHARED_HAS_ZP), partial per lane
+// Rows n .. n + MOE_SHARED_ROWS - 1 of an 8-bit [N, K] weight with gs-wide groups (8-bit zero points if SHARED_HAS_ZP), partial per lane
 inline void FUNC(moe_w_rows8)(const __global uchar* w, const __global half* s, const __global uchar* z, int n0, int N, int K, int gs,
-                              const __global half* xv, float* acc) {
+                              bool zp_signed, const __global half* xv, float* acc) {
     const int lane = get_sub_group_local_id();
     const bool per_channel = gs >= K;
     float dsum[MOE_SHARED_ROWS];
@@ -340,7 +354,7 @@ inline void FUNC(moe_w_rows8)(const __global uchar* w, const __global half* s, c
                 dsum[r] += d;
             } else {
 #            if SHARED_HAS_ZP
-                d -= xs * (float)z[g * N + n];
+                d -= xs * FUNC_CALL(moe_zp8)(z[g * N + n], zp_signed);
 #            endif
                 acc[r] = fma(d, (float)s[g * N + n], acc[r]);
             }
@@ -351,7 +365,7 @@ inline void FUNC(moe_w_rows8)(const __global uchar* w, const __global half* s, c
         unroll_for(int r = 0; r < MOE_SHARED_ROWS; r++) {
             const int n = n0 + r;
 #            if SHARED_HAS_ZP
-            dsum[r] -= xsum * (float)z[n];
+            dsum[r] -= xsum * FUNC_CALL(moe_zp8)(z[n], zp_signed);
 #            endif
             acc[r] = fma(dsum[r], (float)s[n], acc[r]);
         }
@@ -361,7 +375,7 @@ inline void FUNC(moe_w_rows8)(const __global uchar* w, const __global half* s, c
 
 // Rows n .. n + N_BLOCK - 1 of a 4-bit [N, K] weight with gs-wide groups, partial per lane
 inline void FUNC(moe_w_rows4)(const __global uchar* w, const __global half* s, const __global uchar* z, int n0, int N, int K, int gs,
-                              bool zp_int4, const __global half* xv, float* acc) {
+                              bool zp_int4, bool zp_signed, const __global half* xv, float* acc) {
     const int lane = get_sub_group_local_id();
     __attribute__((opencl_unroll_hint(MOE_W_UNR))) for (int k0 = 0; k0 < K; k0 += MOE_W_KS4) {
         const int kl = k0 + MOE_W_CH4 * lane;
@@ -382,7 +396,7 @@ inline void FUNC(moe_w_rows4)(const __global uchar* w, const __global half* s, c
                 d += FUNC_CALL(moe_w_dot4)(wv[j], a[j]);
             }
             const float sv = (float)s[g * N + n];
-            const float zv = FUNC_CALL(moe_w_zp)(z, g * N + n, zp_int4);
+            const float zv = FUNC_CALL(moe_w_zp)(z, g * N + n, zp_int4, zp_signed);
             acc[r] += (d - xs * zv) * sv;
         }
     }
@@ -401,9 +415,9 @@ inline float FUNC(moe_w_term4)(uint w, half8 a, float xs, float s, float z) {
 }
 
 #    if SHARED_EXPERT_ENABLE && SHARED_MIXED
-// Rows n .. n + MOE_SHARED_ROWS - 1 of an 8-bit [N, K] weight with gs-wide groups (u8 zero points if SHARED_HAS_ZP), partial per lane
+// Rows n .. n + MOE_SHARED_ROWS - 1 of an 8-bit [N, K] weight with gs-wide groups (8-bit zero points if SHARED_HAS_ZP), partial per lane
 inline void FUNC(moe_w_rows8)(const __global uchar* w, const __global half* s, const __global uchar* z, int n0, int N, int K, int gs,
-                              const __global half* xv, float* acc) {
+                              bool zp_signed, const __global half* xv, float* acc) {
     const int lane = get_sub_group_local_id();
     __attribute__((opencl_unroll_hint(MOE_W_UNR))) for (int k0 = 0; k0 < K; k0 += MOE_W_KS8) {
         const float4 a = convert_float4(vload4(0, xv + k0 + 4 * lane));
@@ -415,7 +429,7 @@ inline void FUNC(moe_w_rows8)(const __global uchar* w, const __global half* s, c
             const float4 q = MOE_W_Q8(as_uchar4(wv));
             float d = a.s0 * q.s0 + a.s1 * q.s1 + a.s2 * q.s2 + a.s3 * q.s3;
 #        if SHARED_HAS_ZP
-            d -= xs * (float)z[g * N + n];
+            d -= xs * FUNC_CALL(moe_zp8)(z[g * N + n], zp_signed);
 #        endif
             acc[r] = fma(d, (float)s[g * N + n], acc[r]);
         }
@@ -425,7 +439,7 @@ inline void FUNC(moe_w_rows8)(const __global uchar* w, const __global half* s, c
 
 // Rows n .. n + N_BLOCK - 1 of a 4-bit [N, K] weight with gs-wide groups, partial per lane
 inline void FUNC(moe_w_rows4)(const __global uchar* w, const __global half* s, const __global uchar* z, int n0, int N, int K, int gs,
-                              bool zp_int4, const __global half* xv, float* acc) {
+                              bool zp_int4, bool zp_signed, const __global half* xv, float* acc) {
     const int lane = get_sub_group_local_id();
     __attribute__((opencl_unroll_hint(MOE_W_UNR))) for (int k0 = 0; k0 < K; k0 += MOE_W_KS4) {
         const half8 a = vload8(0, xv + k0 + 8 * lane);
@@ -435,7 +449,7 @@ inline void FUNC(moe_w_rows4)(const __global uchar* w, const __global half* s, c
         unroll_for(int r = 0; r < N_BLOCK; r++) {
             const int n = n0 + r;
             const uint wv = intel_sub_group_block_read((const __global uint*)(w + n * (K / 2) + k0 / 2));
-            acc[r] += FUNC_CALL(moe_w_term4)(wv, a, xs, (float)s[g * N + n], FUNC_CALL(moe_w_zp)(z, g * N + n, zp_int4));
+            acc[r] += FUNC_CALL(moe_w_term4)(wv, a, xs, (float)s[g * N + n], FUNC_CALL(moe_w_zp)(z, g * N + n, zp_int4, zp_signed));
         }
     }
 }
@@ -452,7 +466,8 @@ inline void FUNC(gate_up_gemv_n2x_u4)(const __global uchar* weight,
                                 half* x2,
                                 float* xg_sum,
                                 const bool silu,
-                                const bool zp_int4) {
+                                const bool zp_int4,
+                                const bool zp_signed) {
     int num_sg = get_num_sub_groups();
     int id_local = get_sub_group_local_id();
 
@@ -476,11 +491,11 @@ inline void FUNC(gate_up_gemv_n2x_u4)(const __global uchar* weight,
             half z_hf0, z_hf1;
             if (zp_int4) {
                 uchar z = Z[zp_offset / 2];
-                z_hf0 = convert_half(z & 0xf);
-                z_hf1 = convert_half(z >> 4);
+                z_hf0 = (half)FUNC_CALL(moe_zp4_lo)(z, zp_signed);
+                z_hf1 = (half)FUNC_CALL(moe_zp4_hi)(z, zp_signed);
             } else {
-                z_hf0 = convert_half(Z[zp_offset]);
-                z_hf1 = convert_half(Z[zp_offset + 1]);
+                z_hf0 = (half)FUNC_CALL(moe_zp8)(Z[zp_offset], zp_signed);
+                z_hf1 = (half)FUNC_CALL(moe_zp8)(Z[zp_offset + 1], zp_signed);
             }
 #endif
 #    endif
@@ -602,7 +617,8 @@ inline void FUNC(gate_up_gemv_n2x_u8)(const __global uchar* weight,
                                 int K,
                                 half* x2,
                                 float* xg_sum,
-                                const bool silu) {
+                                const bool silu,
+                                const bool zp_signed) {
     int num_sg = get_num_sub_groups();
     int id_local = get_sub_group_local_id();
 
@@ -623,8 +639,8 @@ inline void FUNC(gate_up_gemv_n2x_u8)(const __global uchar* weight,
             half s1 = S[scale_offset + 1];
 #if HAS_ZP
             int zp_offset = (gk * FAKE_GROUP_SIZE / GATE_UP_GROUP_SIZE) * N;
-            half z0 = convert_half(Z[zp_offset]);
-            half z1 = convert_half(Z[zp_offset + 1]);
+            half z0 = (half)FUNC_CALL(moe_zp8)(Z[zp_offset], zp_signed);
+            half z1 = (half)FUNC_CALL(moe_zp8)(Z[zp_offset + 1], zp_signed);
 #endif
 #    endif
 
@@ -1036,8 +1052,8 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_gate_up)(
 #        if SHARED_EXPERT_ENABLE && SHARED_MIXED
         if (is_shared) {
             const int ns = shared_part * (INTERMEDIATE_SIZE / MOE_SHARED_SPLIT) + sub_id * MOE_SHARED_ROWS;
-            FUNC_CALL(moe_w_rows8)(up_weight, up_scale, up_zp, ns, INTERMEDIATE_SIZE, HIDDEN_SIZE, SHARED_GATE_UP_GROUP_SIZE, x + token_idx * HIDDEN_SIZE, au);
-            FUNC_CALL(moe_w_rows8)(gate_weight, gate_scale, gate_zp, ns, INTERMEDIATE_SIZE, HIDDEN_SIZE, SHARED_GATE_UP_GROUP_SIZE, x + token_idx * HIDDEN_SIZE, ag);
+            FUNC_CALL(moe_w_rows8)(up_weight, up_scale, up_zp, ns, INTERMEDIATE_SIZE, HIDDEN_SIZE, SHARED_GATE_UP_GROUP_SIZE, SHARED_UP_ZP_SIGNED, x + token_idx * HIDDEN_SIZE, au);
+            FUNC_CALL(moe_w_rows8)(gate_weight, gate_scale, gate_zp, ns, INTERMEDIATE_SIZE, HIDDEN_SIZE, SHARED_GATE_UP_GROUP_SIZE, SHARED_GATE_ZP_SIGNED, x + token_idx * HIDDEN_SIZE, ag);
             unroll_for(int r = 0; r < MOE_SHARED_ROWS; r++) {
                 const float u = sub_group_reduce_add(au[r]);
                 const float g = sub_group_reduce_add(ag[r]);
@@ -1049,8 +1065,8 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_gate_up)(
         } else
 #        endif
         {
-            FUNC_CALL(moe_w_rows4)(up_weight, up_scale, up_zp, n0, INTERMEDIATE_SIZE, HIDDEN_SIZE, GATE_UP_GROUP_SIZE, UP_ZP_INT4, x + token_idx * HIDDEN_SIZE, au);
-            FUNC_CALL(moe_w_rows4)(gate_weight, gate_scale, gate_zp, n0, INTERMEDIATE_SIZE, HIDDEN_SIZE, GATE_UP_GROUP_SIZE, GATE_ZP_INT4, x + token_idx * HIDDEN_SIZE, ag);
+            FUNC_CALL(moe_w_rows4)(up_weight, up_scale, up_zp, n0, INTERMEDIATE_SIZE, HIDDEN_SIZE, GATE_UP_GROUP_SIZE, UP_ZP_INT4, UP_ZP_SIGNED, x + token_idx * HIDDEN_SIZE, au);
+            FUNC_CALL(moe_w_rows4)(gate_weight, gate_scale, gate_zp, n0, INTERMEDIATE_SIZE, HIDDEN_SIZE, GATE_UP_GROUP_SIZE, GATE_ZP_INT4, GATE_ZP_SIGNED, x + token_idx * HIDDEN_SIZE, ag);
         }
         unroll_for(int r = 0; r < N_BLOCK; r++) {
             const float u = sub_group_reduce_add(au[r]);
@@ -1068,8 +1084,8 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_gate_up)(
     if (is_shared) {
         const int n_start = get_global_id(2) * N_BLOCK;
         unroll_for(int n = n_start; n < n_start + N_BLOCK; n += 2) {
-            const float2 u = FUNC_CALL(shared_u8_rows2)(up_weight, up_scale, up_zp, n, INTERMEDIATE_SIZE, HIDDEN_SIZE, SHARED_GATE_UP_GROUP_SIZE, x2, xg_sum);
-            const float2 g = FUNC_CALL(shared_u8_rows2)(gate_weight, gate_scale, gate_zp, n, INTERMEDIATE_SIZE, HIDDEN_SIZE, SHARED_GATE_UP_GROUP_SIZE, x2, xg_sum);
+            const float2 u = FUNC_CALL(shared_u8_rows2)(up_weight, up_scale, up_zp, n, INTERMEDIATE_SIZE, HIDDEN_SIZE, SHARED_GATE_UP_GROUP_SIZE, SHARED_UP_ZP_SIGNED, x2, xg_sum);
+            const float2 g = FUNC_CALL(shared_u8_rows2)(gate_weight, gate_scale, gate_zp, n, INTERMEDIATE_SIZE, HIDDEN_SIZE, SHARED_GATE_UP_GROUP_SIZE, SHARED_GATE_ZP_SIGNED, x2, xg_sum);
             if (id_local == 0) {
                 // rounded as y[n] = up, then y[n] *= act(gate)
                 y[n] = (half)((float)(half)u.s0 * MOE_GATE_ACT(g.s0));
@@ -1081,16 +1097,16 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_gate_up)(
 #    endif
 
 #    if UP_WEIGHT_DT == 0
-    FUNC_CALL(gate_up_gemv_n2x_u4)(up_weight, up_scale, up_zp, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, xg_sum, false, UP_ZP_INT4);
+    FUNC_CALL(gate_up_gemv_n2x_u4)(up_weight, up_scale, up_zp, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, xg_sum, false, UP_ZP_INT4, UP_ZP_SIGNED);
 #    elif UP_WEIGHT_DT == 1
-    FUNC_CALL(gate_up_gemv_n2x_u8)(up_weight, up_scale, up_zp, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, xg_sum, false);
+    FUNC_CALL(gate_up_gemv_n2x_u8)(up_weight, up_scale, up_zp, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, xg_sum, false, UP_ZP_SIGNED);
 #    elif UP_WEIGHT_DT == 2
     FUNC_CALL(gate_up_gemv_n2x_f16)(up_weight, up_zp, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, false);
 #    endif
 #    if GATE_WEIGHT_DT == 0
-    FUNC_CALL(gate_up_gemv_n2x_u4)(gate_weight, gate_scale, gate_zp, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, xg_sum, true, GATE_ZP_INT4);
+    FUNC_CALL(gate_up_gemv_n2x_u4)(gate_weight, gate_scale, gate_zp, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, xg_sum, true, GATE_ZP_INT4, GATE_ZP_SIGNED);
 #    elif GATE_WEIGHT_DT == 1
-    FUNC_CALL(gate_up_gemv_n2x_u8)(gate_weight, gate_scale, gate_zp, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, xg_sum, true);
+    FUNC_CALL(gate_up_gemv_n2x_u8)(gate_weight, gate_scale, gate_zp, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, xg_sum, true, GATE_ZP_SIGNED);
 #    elif GATE_WEIGHT_DT == 2
     FUNC_CALL(gate_up_gemv_n2x_f16)(gate_weight, gate_zp, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, true);
 #    endif
@@ -1107,7 +1123,8 @@ inline void FUNC(down_gemv_n2x_u4)(const __global uchar* weight,
                              int K,
                              half* x2,
                              float* xg_sum,
-                             const bool zp_int4) {
+                             const bool zp_int4,
+                             const bool zp_signed) {
     int id_local = get_sub_group_local_id();
     int n_start = get_global_id(2) * N_BLOCK;
     int n_end = n_start + N_BLOCK;
@@ -1129,12 +1146,12 @@ inline void FUNC(down_gemv_n2x_u4)(const __global uchar* weight,
             int zp_offset = (gk * FAKE_GROUP_SIZE / DOWN_GROUP_SIZE) * N;
             half z_hf0, z_hf1;
             if (zp_int4) {
-                ushort z = Z[zp_offset / 2];
-                z_hf0 = convert_half(z & 0xf);
-                z_hf1 = convert_half(z >> 4);
+                uchar z = Z[zp_offset / 2];
+                z_hf0 = (half)FUNC_CALL(moe_zp4_lo)(z, zp_signed);
+                z_hf1 = (half)FUNC_CALL(moe_zp4_hi)(z, zp_signed);
             } else {
-                z_hf0 = convert_half(Z[zp_offset]);
-                z_hf1 = convert_half(Z[zp_offset + 1]);
+                z_hf0 = (half)FUNC_CALL(moe_zp8)(Z[zp_offset], zp_signed);
+                z_hf1 = (half)FUNC_CALL(moe_zp8)(Z[zp_offset + 1], zp_signed);
             }
 #endif
 #    endif
@@ -1250,7 +1267,8 @@ inline void FUNC(down_gemv_n2x_u8)(const __global uchar* weight,
                              int N,
                              int K,
                              half* x2,
-                             float* xg_sum) {
+                             float* xg_sum,
+                             const bool zp_signed) {
     int id_local = get_sub_group_local_id();
     int n_start = get_global_id(2) * N_BLOCK;
     int n_end = n_start + N_BLOCK;
@@ -1270,8 +1288,8 @@ inline void FUNC(down_gemv_n2x_u8)(const __global uchar* weight,
             half s1 = S[scale_offset + 1];
 #if HAS_ZP
             int zp_offset = (gk * FAKE_GROUP_SIZE / DOWN_GROUP_SIZE) * N;
-            half z0 = convert_half(Z[zp_offset]);
-            half z1 = convert_half(Z[zp_offset + 1]);
+            half z0 = (half)FUNC_CALL(moe_zp8)(Z[zp_offset], zp_signed);
+            half z1 = (half)FUNC_CALL(moe_zp8)(Z[zp_offset + 1], zp_signed);
 #endif
 #    endif
 
@@ -1619,7 +1637,7 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_down)(const
 #        if SHARED_EXPERT_ENABLE && SHARED_MIXED
         if (is_shared) {
             const int ns = shared_part * (HIDDEN_SIZE / MOE_SHARED_SPLIT) + sub_id * MOE_SHARED_ROWS;
-            FUNC_CALL(moe_w_rows8)(weight, scales, zps, ns, HIDDEN_SIZE, INTERMEDIATE_SIZE, SHARED_DOWN_GROUP_SIZE, x, acc);
+            FUNC_CALL(moe_w_rows8)(weight, scales, zps, ns, HIDDEN_SIZE, INTERMEDIATE_SIZE, SHARED_DOWN_GROUP_SIZE, SHARED_DOWN_ZP_SIGNED, x, acc);
             unroll_for(int r = 0; r < MOE_SHARED_ROWS; r++) {
                 const float v = sub_group_reduce_add(acc[r]);
                 if (id_local == 0) {
@@ -1630,7 +1648,7 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_down)(const
         } else
 #        endif
         {
-            FUNC_CALL(moe_w_rows4)(weight, scales, zps, n0, HIDDEN_SIZE, INTERMEDIATE_SIZE, DOWN_GROUP_SIZE, DOWN_ZP_INT4, x, acc);
+            FUNC_CALL(moe_w_rows4)(weight, scales, zps, n0, HIDDEN_SIZE, INTERMEDIATE_SIZE, DOWN_GROUP_SIZE, DOWN_ZP_INT4, DOWN_ZP_SIGNED, x, acc);
         }
         unroll_for(int r = 0; r < N_BLOCK; r++) {
             const float v = sub_group_reduce_add(acc[r]);
@@ -1646,7 +1664,7 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_down)(const
     if (is_shared) {
         const int n_start = get_global_id(2) * N_BLOCK;
         unroll_for(int n = n_start; n < n_start + N_BLOCK; n += 2) {
-            const float2 r = FUNC_CALL(shared_u8_rows2)(weight, scales, zps, n, HIDDEN_SIZE, INTERMEDIATE_SIZE, SHARED_DOWN_GROUP_SIZE, x2, xg_sum);
+            const float2 r = FUNC_CALL(shared_u8_rows2)(weight, scales, zps, n, HIDDEN_SIZE, INTERMEDIATE_SIZE, SHARED_DOWN_GROUP_SIZE, SHARED_DOWN_ZP_SIGNED, x2, xg_sum);
             if (id_local == 0) {
                 y[n] = r.s0 * routing_weight_val;
                 y[n + 1] = r.s1 * routing_weight_val;
@@ -1657,9 +1675,9 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_down)(const
 #    endif
 
 #    if DOWN_WEIGHT_DT == 0
-    FUNC_CALL(down_gemv_n2x_u4)(weight, scales, zps, routing_weight_val, y, N, K, x2, xg_sum, DOWN_ZP_INT4);
+    FUNC_CALL(down_gemv_n2x_u4)(weight, scales, zps, routing_weight_val, y, N, K, x2, xg_sum, DOWN_ZP_INT4, DOWN_ZP_SIGNED);
 #    elif DOWN_WEIGHT_DT == 1
-    FUNC_CALL(down_gemv_n2x_u8)(weight, scales, zps, routing_weight_val, y, N, K, x2, xg_sum);
+    FUNC_CALL(down_gemv_n2x_u8)(weight, scales, zps, routing_weight_val, y, N, K, x2, xg_sum, DOWN_ZP_SIGNED);
 #    elif DOWN_WEIGHT_DT == 2
     FUNC_CALL(down_gemv_n2x_f16)(weight, routing_weight_val, y, N, K, x2);
 #    endif
@@ -1679,17 +1697,18 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_reduce)(con
 #    else
 #        define REDUCE_COUNT MAX_TOPK
 #    endif
-    half sum[REDUCE_COUNT] = {0};
+    half vals[REDUCE_COUNT];
     __attribute__((opencl_unroll_hint(REDUCE_COUNT))) for (int i = 0; i < REDUCE_COUNT; i++) {
-        sum[i] = as_half(intel_sub_group_block_read_us((const __global ushort*)(x + (token_idx * REDUCE_COUNT + i) * HIDDEN_SIZE + n)));
+        vals[i] = as_half(intel_sub_group_block_read_us((const __global ushort*)(x + (token_idx * REDUCE_COUNT + i) * HIDDEN_SIZE + n)));
     }
-    for (int i = 1; i < REDUCE_COUNT; i++) {
-        sum[0] += sum[i];
+    float sum = 0.0f;
+    unroll_for(int i = 0; i < REDUCE_COUNT; i++) {
+        sum += (float)vals[i];
     }
 #    if SHARED_EXPERT_INPUT
     // The shared expert computed by its own dispatches
-    sum[0] += as_half(intel_sub_group_block_read_us((const __global ushort*)(shared_x + token_idx * HIDDEN_SIZE + n)));
+    sum += (float)as_half(intel_sub_group_block_read_us((const __global ushort*)(shared_x + token_idx * HIDDEN_SIZE + n)));
 #    endif
-    intel_sub_group_block_write_us((__global ushort*)(y + token_idx * HIDDEN_SIZE + n), as_ushort(sum[0]));
+    intel_sub_group_block_write_us((__global ushort*)(y + token_idx * HIDDEN_SIZE + n), as_ushort((half)sum));
 }
 #endif

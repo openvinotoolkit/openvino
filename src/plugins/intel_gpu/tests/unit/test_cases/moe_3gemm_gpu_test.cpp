@@ -2075,12 +2075,15 @@ TEST(moe_3gemm_expert_mask, shape_predictor_overflow_regression) {
 struct MoeGemmDtype {
     bool is_u4 = true;
     bool symmetric = false;
+    // Asymmetric with signed weights and zero points (i4/i8 both): the u-quantized values shifted by 8 / 128, so the zero
+    // points are negative
+    bool signed_zp = false;
 
     data_types weight_type() const {
         if (is_u4) {
-            return symmetric ? data_types::i4 : data_types::u4;
+            return symmetric || signed_zp ? data_types::i4 : data_types::u4;
         }
-        return symmetric ? data_types::i8 : data_types::u8;
+        return symmetric || signed_zp ? data_types::i8 : data_types::u8;
     }
 };
 
@@ -2137,7 +2140,7 @@ public:
     static std::string GetTestCaseName(const testing::TestParamInfo<MoeMixedDtypeParams>& obj) {
         const auto& p = obj.param;
         const auto type_name = [](const MoeGemmDtype& dtype) {
-            return ov::element::Type(dtype.weight_type()).get_type_name();
+            return std::string(ov::element::Type(dtype.weight_type()).get_type_name()) + (dtype.signed_zp ? "_zp" : "");
         };
         std::string name = "gate_up_" + type_name(p.gate_up) + "_down_" + type_name(p.down) + "_g" + std::to_string(p.group_size);
         if (p.shared) {
@@ -2191,18 +2194,32 @@ TEST_P(moe_3gemm_compressed_gpu_mixed_dtype, per_gemm_decode_accuracy) {
         gemm_config.is_u4 = dtype.is_u4;
         gemm_config.is_signed = dtype.symmetric;
         Moe3GemmReference ref(gemm_config, rg);
-        auto values = rg.generate_random_1d<float>(experts * k * n, -1.0F, 0.0F, 1000);
+        // Positive values quantize with zero points near 0, which the signed shift makes the most negative ones
+        auto values = rg.generate_random_1d<float>(experts * k * n, dtype.signed_zp ? 0.0F : -1.0F, dtype.signed_zp ? 1.0F : 0.0F, 1000);
         for (auto& value : values) {
             value /= divisor;
         }
         CompressedGemm gemm{dtype.weight_type()};
         std::vector<uint8_t> q;
         std::vector<uint8_t> zp;
+        std::vector<float> qdq;
         if (dtype.symmetric) {
             std::tie(q, gemm.scale) = ref.quantize_symmetric(values, experts, k, n, group_size);
         } else {
             std::tie(q, gemm.scale, zp) = ref.quantize(values, experts, k, n, group_size);
-            gemm.zp_type = dtype.is_u4 ? data_types::u4 : data_types::u8;
+            gemm.zp_type = dtype.signed_zp ? (dtype.is_u4 ? data_types::i4 : data_types::i8) : (dtype.is_u4 ? data_types::u4 : data_types::u8);
+            if (dtype.signed_zp) {
+                // (q - b) - (zp - b) = q - zp: the reference of the unsigned values stays exact
+                qdq = ref.dequantize(q, gemm.scale, zp, experts, k, n, group_size);
+                const int bias = dtype.is_u4 ? 8 : 128;
+                const auto shift = [&](std::vector<uint8_t>& v) {
+                    for (auto& x : v) {
+                        x = static_cast<uint8_t>(static_cast<int8_t>(static_cast<int>(x) - bias));
+                    }
+                };
+                shift(q);
+                shift(zp);
+            }
             gemm.zp = ref.pack(zp);
         }
         gemm.weights = ref.pack(q);
@@ -2215,7 +2232,7 @@ TEST_P(moe_3gemm_compressed_gpu_mixed_dtype, per_gemm_decode_accuracy) {
                                                 static_cast<int64_t>(n),
                                                 static_cast<int64_t>(group_size));
         moe_inputs.insert(moe_inputs.end(), inputs.begin(), inputs.end());
-        return ref.dequantize(q, gemm.scale, zp, experts, k, n, group_size);
+        return dtype.signed_zp ? qdq : ref.dequantize(q, gemm.scale, zp, experts, k, n, group_size);
     };
     const size_t hidden = config.hidden_size;
     const size_t inter = config.inter_size;
@@ -2365,6 +2382,22 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                              MoeMixedDtypeParams{33, {true, true}, {true, true}}.with_shared({false}, 0),
                              MoeMixedDtypeParams{1, {true}, {true}}.with_shared({false, true}, SIZE_MAX).in_routed_slot(),
                              MoeMixedDtypeParams{33, {true}, {true}}.with_shared({false, true}, SIZE_MAX),
+                             // Signed (i4 / i8) zero points, negative after the shift: the decode GEMVs and the prefill GEMMs decode them
+                             // with their sign. Routed experts alone, mixed per GEMM, and with a shared expert of each route.
+                             MoeMixedDtypeParams{1, {true, false, true}, {true, false, true}},
+                             MoeMixedDtypeParams{4, {true, false, true}, {true, false, true}},
+                             MoeMixedDtypeParams{33, {true, false, true}, {true, false, true}},
+                             MoeMixedDtypeParams{1, {false, false, true}, {false, false, true}},
+                             MoeMixedDtypeParams{4, {false, false, true}, {false, false, true}},
+                             MoeMixedDtypeParams{33, {false, false, true}, {false, false, true}},
+                             MoeMixedDtypeParams{1, {true, false, true}, {false, false, true}, 32},
+                             MoeMixedDtypeParams{1, {true}, {true}}.with_shared({false, false, true}, SIZE_MAX).in_routed_slot(),
+                             MoeMixedDtypeParams{1, {true}, {true}}.with_shared({false, false, true}, 0).in_routed_slot(),
+                             MoeMixedDtypeParams{1, {true, false, true}, {true, false, true}}.with_shared({false, false, true}, SIZE_MAX).in_routed_slot(),
+                             MoeMixedDtypeParams{1, {true}, {true}}.with_shared({false, false, true}, 64).on_own_gemv(),
+                             MoeMixedDtypeParams{1, {true}, {true}}.with_shared({true, false, true}, 64).on_own_gemv(),
+                             MoeMixedDtypeParams{1, {true, false, true}, {true, false, true}}.with_shared({true, false, true}, 64).on_own_gemv(),
+                             MoeMixedDtypeParams{33, {true, false, true}, {true, false, true}}.with_shared({false, false, true}, SIZE_MAX),
                              // Per-GEMM routed dtypes next to a shared expert of its own: SHARED_MIXED needs 4-bit routed experts with
                              // groups of whole GEMV iterations, here an 8-bit down and 32-value groups
                              MoeMixedDtypeParams{1, {true}, {false, true}, 32}.with_shared({false}, SIZE_MAX).on_own_gemv()),

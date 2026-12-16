@@ -599,7 +599,8 @@ void add_common_consts(const RuntimeParams& params, JitConstants& jit, bool down
     jit.make("UP_WEIGHT_DT", moe_weight_code(up_wdt));
     jit.make("DOWN_WEIGHT_DT", moe_weight_code(down_wdt));
 
-    // Zero points are packed only when they are 4-bit themselves: GGUF Q4_1/Q4_K pair u4 weights with u8 zero points.
+    // Zero points are packed only when they are 4-bit themselves (GGUF Q4_1/Q4_K pair u4 weights with u8 zero points),
+    // and signed when their element type is signed (i4/i8).
     const auto zp_int4 = [&](MOE3GemmInputIndex zp_idx) {
         const auto& zp_layout = params.get_input_layout(static_cast<size_t>(zp_idx));
         if (!gemm_has_zp(desc->_config.has_zp, zp_layout)) {
@@ -608,9 +609,16 @@ void add_common_consts(const RuntimeParams& params, JitConstants& jit, bool down
         const auto zp_dt = zp_layout.data_type;
         return zp_dt == ov::element::u4 || zp_dt == ov::element::i4;
     };
+    const auto zp_signed = [&](MOE3GemmInputIndex zp_idx) {
+        const auto& zp_layout = params.get_input_layout(static_cast<size_t>(zp_idx));
+        return gemm_has_zp(desc->_config.has_zp, zp_layout) && ov::element::Type(zp_layout.data_type).is_signed();
+    };
     jit.make("GATE_ZP_INT4", zp_int4(MOE3GemmInputIndex::ZP_0) ? 1 : 0);
     jit.make("UP_ZP_INT4", zp_int4(MOE3GemmInputIndex::ZP_1) ? 1 : 0);
     jit.make("DOWN_ZP_INT4", zp_int4(MOE3GemmInputIndex::ZP_2) ? 1 : 0);
+    jit.make("GATE_ZP_SIGNED", zp_signed(MOE3GemmInputIndex::ZP_0) ? 1 : 0);
+    jit.make("UP_ZP_SIGNED", zp_signed(MOE3GemmInputIndex::ZP_1) ? 1 : 0);
+    jit.make("DOWN_ZP_SIGNED", zp_signed(MOE3GemmInputIndex::ZP_2) ? 1 : 0);
 }
 
 // Whether each GEMM of the shared expert is compressed as that of the routed experts: the same weight, scale and zero point
@@ -742,6 +750,16 @@ void add_shared_mixed_consts(const RuntimeParams& params, JitConstants& jit, boo
     jit.make("MOE_S_VEC", svec2 ? 2 : 1);
     jit.make("SHARED_WEIGHT_IS_SIGNED", params.get_input_layout(moe_weight_input(gemm, true)).data_type == ov::element::i8 ? 1 : 0);
     jit.make("SHARED_HAS_ZP", gemm_has_zp(config.has_zp, params.get_input_layout(moe_weight_input(gemm, true) + 2)) ? 1 : 0);
+    const auto shared_zp_signed = [&](size_t matrix) {
+        const auto& zp_layout = params.get_input_layout(moe_weight_input(matrix, true) + 2);
+        return gemm_has_zp(config.has_zp, zp_layout) && ov::element::Type(zp_layout.data_type).is_signed();
+    };
+    if (down) {
+        jit.make("SHARED_DOWN_ZP_SIGNED", shared_zp_signed(2) ? 1 : 0);
+    } else {
+        jit.make("SHARED_GATE_ZP_SIGNED", shared_zp_signed(0) ? 1 : 0);
+        jit.make("SHARED_UP_ZP_SIGNED", shared_zp_signed(1) ? 1 : 0);
+    }
 }
 
 class MoE3GemmSwigluMLPGateUp : public KernelGenerator {
@@ -1850,13 +1868,23 @@ public:
                                                                                   down_z));
     }
 
-    void execute_shared_expert(dnnl::stream& stream, int batch, memory::ptr input_mem, memory::ptr output_mem, scratch_buffers& scratch) {
+    cldnn::event::ptr execute_shared_expert(cldnn::stream& stream,
+                                            typed_primitive_inst<moe_3gemm_fused_compressed>& instance,
+                                            scratch_buffers& scratch,
+                                            size_t token_num,
+                                            cldnn::event::ptr ret_event) {
+        const int batch = static_cast<int>(token_num);
+        init_shared_primitives(instance.get_network().get_engine(), scratch.moe_fusion_wei_addr, batch);
         if (!_shared_gate_proj || !_shared_up_proj || !_shared_down_proj || !_shared_gate_gate_proj) {
-            return;
+            on_after_exec_sync(stream);
+            return ret_event;
         }
 
-        auto input_dnnl = convert2dnnl(input_mem, {batch, _hidden_size}, dnnl::memory::format_tag::ab);
-        auto output_dnnl = convert2dnnl(output_mem, {batch, _hidden_size}, dnnl::memory::format_tag::ab);
+        auto& dnn_stream = stream.get_onednn_stream();
+        auto input_dnnl = convert2dnnl(instance.input_memory_ptr(static_cast<size_t>(MOE3GemmInputIndex::HIDDEN_STATES)),
+                                       {batch, _hidden_size},
+                                       dnnl::memory::format_tag::ab);
+        auto output_dnnl = convert2dnnl(instance.output_memory_ptr(0), {batch, _hidden_size}, dnnl::memory::format_tag::ab);
 
         auto up_mem_dnnl = convert2dnnl(scratch.up, {batch, _shared_intermediate_size}, dnnl::memory::format_tag::ab);
         auto gate_mem_dnnl = convert2dnnl(scratch.gate, {batch, _shared_intermediate_size}, dnnl::memory::format_tag::ab);
@@ -1865,16 +1893,23 @@ public:
         auto scalar_gate_dnnl = convert2dnnl(scalar_gate_mem, {batch, 1}, dnnl::memory::format_tag::ab);
 
         // 1. Up Proj
-        _shared_up_proj->forward(stream, batch, input_dnnl, up_mem_dnnl, dnnl::memory());
+        _shared_up_proj->forward(dnn_stream, batch, input_dnnl, up_mem_dnnl, dnnl::memory());
 
         // 2. Gate Proj (Fused with SiLU and BinMul(up))
-        _shared_gate_proj->forward(stream, batch, input_dnnl, gate_mem_dnnl, up_mem_dnnl);
+        _shared_gate_proj->forward(dnn_stream, batch, input_dnnl, gate_mem_dnnl, up_mem_dnnl);
 
         // 3. Scalar Gate Proj (Fused with Sigmoid)
-        _shared_gate_gate_proj->forward(stream, batch, input_dnnl, scalar_gate_dnnl, dnnl::memory());
+        _shared_gate_gate_proj->forward(dnn_stream, batch, input_dnnl, scalar_gate_dnnl, dnnl::memory());
 
         // 4. Down Proj (Fused with BinMul(Scalar) and Sum)
-        _shared_down_proj->forward(stream, batch, gate_mem_dnnl, output_dnnl, scalar_gate_dnnl);
+        _shared_down_proj->forward(dnn_stream, batch, gate_mem_dnnl, output_dnnl, scalar_gate_dnnl);
+
+        // Include the shared expert's OneDNN work in OTD sync and in the returned completion event.
+        on_after_exec_sync(stream);
+        if (instance.needs_completion_event() || stream.get_sync_method() == SyncMethods::events) {
+            ret_event = stream.enqueue_marker({}, instance.needs_completion_event());
+        }
+        return ret_event;
     }
 
     void save(BinaryOutputBuffer& ob) const override {
@@ -2416,17 +2451,12 @@ public:
             const auto shared_event = exec_shared_gemv(dep, instance, scratch, token_num, expert_ids);
             return exec_batched_gemv_reduce(shared_event, instance, scratch, token_num, scratch.x);
         }
-        auto ret_event = exec_batched_gemv_reduce(dep, instance, scratch, token_num);
-        if (shared_gemv == SharedGemv::onednn) {
+        const bool onednn_shared = shared_gemv == SharedGemv::onednn;
+        auto ret_event = exec_batched_gemv_reduce(dep, instance, scratch, token_num, nullptr, !onednn_shared);
+        if (onednn_shared) {
             // The shared expert's down projection adds to the output: the in-order queue runs it after the reduction, as on
             // the prefill paths
-            auto& stream = instance.get_network().get_stream();
-            init_shared_primitives(instance.get_network().get_engine(), scratch.moe_fusion_wei_addr, static_cast<int>(token_num));
-            execute_shared_expert(stream.get_onednn_stream(),
-                                  static_cast<int>(token_num),
-                                  instance.input_memory_ptr(static_cast<size_t>(MOE3GemmInputIndex::HIDDEN_STATES)),
-                                  instance.output_memory_ptr(0),
-                                  scratch);
+            return execute_shared_expert(instance.get_network().get_stream(), instance, scratch, token_num, ret_event);
         }
         return ret_event;
     }
@@ -2464,14 +2494,8 @@ public:
         auto ret_event = exec_per_expert_onednn_linear(events, stream, instance, scratch);
         if (_has_shared_expert) {
             // The shared expert's down projection adds to the output: the in-order queue runs it after the experts
-            init_shared_primitives(instance.get_network().get_engine(), scratch.moe_fusion_wei_addr, static_cast<int>(token_num));
-            execute_shared_expert(stream.get_onednn_stream(),
-                                  static_cast<int>(token_num),
-                                  instance.input_memory_ptr(static_cast<size_t>(MOE3GemmInputIndex::HIDDEN_STATES)),
-                                  final_hidden_states_mem_ptr,
-                                  scratch);
+            return execute_shared_expert(stream, instance, scratch, token_num, ret_event);
         }
-        // Include the shared expert and all OneDNN work before returning the completion event
         on_after_exec_sync(stream);
         return ret_event;
     }
@@ -2482,7 +2506,8 @@ public:
                                                typed_primitive_inst<moe_3gemm_fused_compressed>& instance,
                                                scratch_buffers& scratch,
                                                size_t token_num,
-                                               const memory::ptr& shared_x = nullptr) const {
+                                               const memory::ptr& shared_x = nullptr,
+                                               bool is_final_stage = true) const {
         const auto& info = instance.get_impl_params()->get_device_info();
         const size_t subgroup_size = get_gemv_subgroup_size(*instance.get_impl_params());
         // The local size must divide hidden_size: drivers may reject non-uniform work-groups (-54).
@@ -2503,7 +2528,7 @@ public:
                              {instance.output_memory_ptr(0)},
                              {token_num, hidden_size},
                              {1, reduce_lws},
-                             instance.needs_completion_event());
+                             is_final_stage && instance.needs_completion_event());
     }
 
     // Batched GEMV path of u3 weights (moe_3gemm_int3.cl): gate/up GEMV with the gate activation fused, down GEMV
@@ -3579,19 +3604,11 @@ public:
         if (is_grouped_gemm(impl)) {
             ret_env = use_gpu_mask_gen ? exec_grouped_gemm_gpu_mask_gen(events, stream, instance, scratch, impl)
                                        : exec_grouped_gemm_cpu_mask_gen(events, stream, instance, scratch, impl);
-            // In OTD mode the grouped_gemm path interleaves OCL kernels with OneDNN
-            // grouped matmul on the same in-order queue. The framework's event-based
-            // scheduling may proceed to subsequent graph nodes before scatter_reduce
-            // completes, causing multi-iteration inference to degrade.
-            // Flush the queue only in OTD mode to avoid impacting non-OTD perf.
-            on_after_exec_sync(stream);
         } else {
             ret_env = exec_per_expert_onednn_linear(events, stream, instance, scratch);
         }
 
         if (_has_shared_expert) {
-            auto& engine = instance.get_network().get_engine();
-            init_shared_primitives(engine, scratch.moe_fusion_wei_addr, static_cast<int>(token_num));
             // Shared expert's down_proj uses sum post-op (output += result), so the
             // scatter_reduce must have written the MoE output first.  Both are on the
             // same in-order OCL queue, so submission order guarantees execution order.
@@ -3607,8 +3624,11 @@ public:
                 // Force the scatter_reduce write to be visible before submitting the shared expert.
                 ret_env->wait();
             }
-            execute_shared_expert(stream.get_onednn_stream(), static_cast<int>(token_num), hidden_states_mem_ptr, final_hidden_states_mem_ptr, scratch);
+            return execute_shared_expert(stream, instance, scratch, token_num, ret_env);
         }
+        // In OTD mode the prefill paths interleave OCL kernels with OneDNN matmuls on the same
+        // in-order queue; flush only in OTD mode so subsequent graph nodes see completed writes.
+        on_after_exec_sync(stream);
         return ret_env;
     }
 };
