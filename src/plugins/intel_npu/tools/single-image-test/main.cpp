@@ -2677,14 +2677,8 @@ static int runSingleImageTest() {
 
             printInputAndOutputsInfoShort(*model);
 
-            model = ppp.build();
-
-            auto inputsInfo = model->inputs();
-            InputsInfo infoMap;
-
             std::cout << "Performing reshape" << std::endl;
-            reshape(std::move(inputsInfo), infoMap, model, FLAGS_shape,
-                    FLAGS_override_model_batch_size, FLAGS_device);
+            model = buildPreprocessingAndReshape(ppp, FLAGS_shape, FLAGS_override_model_batch_size, FLAGS_device);
 
             std::cout << "Compile model" << std::endl;
             printInputAndOutputsInfoShort(*model);
