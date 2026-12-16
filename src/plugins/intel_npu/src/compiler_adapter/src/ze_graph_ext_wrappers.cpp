@@ -25,13 +25,13 @@ namespace {
 // past the end of the buffer. Require an in-array terminator before building the string.
 std::string safeStringFromFixedBuffer(const char* buffer,
                                       size_t bufferSize,
-                                      const char* fieldName,
+                                      const char* fieldNameForError,
                                       uint32_t indexUsedByDriver) {
     if (std::memchr(buffer, '\0', bufferSize) == nullptr) {
         OPENVINO_THROW("Invalid Level Zero graph argument metadata for argument index ",
                        indexUsedByDriver,
                        ": ",
-                       fieldName,
+                       fieldNameForError,
                        " is not NUL-terminated within its ",
                        bufferSize,
                        "-byte buffer");
@@ -332,13 +332,13 @@ std::string getArgumentName(ze_graph_dditable_ext_curr_t& graphDdiTable,
                             ze_graph_handle_t graphHandle,
                             uint32_t indexUsedByDriver,
                             ze_graph_argument_name_type_t nameType,
-                            const char* fieldName) {
+                            const char* fieldNameForError) {
     const auto buffer = queryArgumentNames(graphDdiTable, graphHandle, indexUsedByDriver, nameType);
     if (buffer.empty()) {
         return {};
     }
 
-    return safeStringFromFixedBuffer(buffer.data(), buffer.size(), fieldName, indexUsedByDriver);
+    return safeStringFromFixedBuffer(buffer.data(), buffer.size(), fieldNameForError, indexUsedByDriver);
 }
 
 GraphDescriptor::GraphDescriptor(ze_graph_handle_t handle, bool memoryPersistent)

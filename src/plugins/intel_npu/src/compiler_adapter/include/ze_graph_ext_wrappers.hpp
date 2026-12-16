@@ -204,7 +204,7 @@ std::vector<char> queryArgumentNames(ze_graph_dditable_ext_curr_t& graphDdiTable
 
 /**
  * @brief Queries a single name of a graph argument through "pfnGetArgumentNames" (graph ext 1.20+).
- * @param fieldName Only used for reporting a malformed driver answer.
+ * @param fieldNameForError Only used for reporting a malformed driver answer.
  * @return The name, or an empty string if the driver has none.
  * @throws ov::Exception if the answer is not NUL-terminated within its size.
  */
@@ -212,7 +212,7 @@ std::string getArgumentName(ze_graph_dditable_ext_curr_t& graphDdiTable,
                             ze_graph_handle_t graphHandle,
                             uint32_t indexUsedByDriver,
                             ze_graph_argument_name_type_t nameType,
-                            const char* fieldName);
+                            const char* fieldNameForError);
 
 // Parse the result string of query from format <name_0><name_1><name_2> to unordered_set of string
 std::unordered_set<std::string> parseQueryResult(std::vector<char>& data);
