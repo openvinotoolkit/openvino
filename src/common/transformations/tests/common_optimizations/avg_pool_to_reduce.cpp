@@ -115,6 +115,7 @@ INSTANTIATE_TEST_SUITE_P(
         P{"DynamicBatch", {-1, 3, 7, 7}, {9, 9}, {9, 9}, {0, 0}, {8, 8}, true, CEIL_TORCH, false},
         P{"KernelLargerOnOneAxis", {1, 3, 7, 7}, {9, 7}, {9, 7}, {0, 0}, {8, 0}, true, CEIL_TORCH, false},
         P{"Pool1d", {2, 3, 7}, {8}, {8}, {0}, {7}, true, FLOOR, true},
+        P{"Pool3d", {1, 2, 3, 3, 3}, {4, 4, 4}, {4, 4, 4}, {0, 0, 0}, {1, 1, 1}, true, FLOOR, true},
         P{"PadsBeginInsideWindow", {1, 3, 7, 7}, {9, 9}, {9, 9}, {1, 1}, {1, 1}, true, FLOOR, true},
         P{"F16Input", {-1, 3, 7, 7}, {9, 9}, {9, 9}, {0, 0}, {8, 8}, true, CEIL_TORCH, false, element::f16},
         P{"BF16Input", {-1, 3, 7, 7}, {9, 9}, {9, 9}, {0, 0}, {8, 8}, true, CEIL_TORCH, false, element::bf16}),
