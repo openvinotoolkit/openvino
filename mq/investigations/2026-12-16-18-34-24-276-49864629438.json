@@ -1,0 +1,37 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-16-18-34-24-276-49864629438",
+  "timestamp": "2026-12-16T18:34:24Z",
+  "run_id": "49864629438",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49864629438",
+  "workflow_name": "Manylinux 2_28",
+  "pr_number": "40974",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40974",
+  "author": "ankitm3k",
+  "category": "Dependencies",
+  "title": "Docs Python snippets fail: convert_model needs example_input under torch 2.16 default dynamo",
+  "signature": "example_input is required when dynamo=True; pass dynamo=False to use TorchScript.|Dependencies",
+  "signature_hash": "114fc1f4eeeb0820",
+  "confidence": "High",
+  "failed_jobs": [
+    {"name": "Python API tests - Python 3.13 / Python API tests", "conclusion": "failure", "symptom": "Docs Python snippets: ov_extensions.py convert_model raises 'example_input is required when dynamo=True'"},
+    {"name": "Python API tests - Python 3.11 / Python API tests", "conclusion": "failure", "symptom": "Docs Python snippets: ov_extensions.py convert_model raises 'example_input is required when dynamo=True'"},
+    {"name": "Python API tests - Python 3.12 / Python API tests", "conclusion": "failure", "symptom": "Docs Python snippets: ov_extensions.py convert_model raises 'example_input is required when dynamo=True'"},
+    {"name": "ci/gha_overall_status_manylinux_2_28", "conclusion": "failure", "symptom": "Check status of all jobs: propagated failure of the Python API test jobs"}
+  ],
+  "key_errors": [
+    "File \"/__w/openvino/openvino/docs/articles_en/assets/snippets/ov_extensions.py\", line 84, in <module>: ov_model = convert_model(input_model=model, extension=[hardtanh_ext])",
+    "File \"/venv/lib/python3.13/site-packages/openvino/tools/ovc/moc_frontend/pytorch_frontend_utils.py\", line 230, in get_pytorch_decoder: raise Error(\"example_input is required when dynamo=True; pass dynamo=False to use TorchScript.\")",
+    "openvino.tools.ovc.error.Error: example_input is required when dynamo=True; pass dynamo=False to use TorchScript.",
+    "Successfully installed ... numpy-2.1.3 ... torch-2.16.0+cpu torchvision-0.29.2+cpu ..."
+  ],
+  "root_cause": "The Python API tests job installs torch unpinned (torch>=2.7.0), which resolves to torch 2.16.0+cpu. In that version ovc's default_dynamo() returns True (tools/ovc/openvino/tools/ovc/moc_frontend/pytorch_frontend_utils.py, lines 540-547), so convert_model takes the torch.export path. docs/articles_en/assets/snippets/ov_extensions.py line 84 passes a torch.nn.Module to convert_model without example_input, which get_pytorch_decoder rejects at line 230. The failure is unrelated to PR 40974, whose changed files (MLA op, TEMPLATE plugin, NPU extension, docs table) do not touch ovc or the docs snippets. The same signature has already failed on PRs 40776, 40834, 41000 and 41157 today.",
+  "reproduction_steps": "Create a Python 3.11+ venv, pip install 'torch>=2.16' (CPU wheel) and the OpenVINO Python package from the build, then run: python docs/articles_en/assets/snippets/ov_extensions.py. The script fails at line 84 with the example_input error.",
+  "recommended_actions": [
+    "In docs/articles_en/assets/snippets/ov_extensions.py line 84, pass example_input and dynamo=False (for example convert_model(input_model=model, example_input=torch.zeros(1, 3), dynamo=False, extension=[hardtanh_ext])) so the snippet keeps the TorchScript aten::hardtanh extension path it documents.",
+    "Alternatively pin torch below 2.16 for the Python API tests docs-snippets environment until the snippet is migrated to torch.export.",
+    "Apply the same fix in any other docs snippet that calls convert_model on a torch.nn.Module without example_input."
+  ],
+  "prevention_strategies": "Pin torch in the docs-snippets and Python API test requirements and bump it deliberately, and add a CI check that runs docs/articles_en/assets/snippets against the latest torch as a non-blocking job so default-behaviour changes surface before they block merge-queue runs.",
+  "historical_context": "Pattern 114fc1f4eeeb0820 was seen 6 times earlier today (runs 49823844440, 49825171343, 49834255992, 49834368793, 49857451453, 49857705012) across PRs 40776, 40834, 41000 and 41157. This is the 7th occurrence (run 49864629438, PR 40974). No prior resolution is recorded; the fix is still open."
+}
