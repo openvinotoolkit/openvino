@@ -1201,7 +1201,6 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         register_grouped_matmul_decomposition(manager, device_info, config, infer_precision);
 
         manager.register_pass<ov::pass::GatedDeltaNetFusion>();
-        manager.register_pass<ov::pass::ConvertLinearAttentionToGatedDeltaNet>();
         manager.register_pass<ov::pass::InitNodeInfo>();
         manager.register_pass<EinsumDecomposition>();
 
@@ -1339,6 +1338,10 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                                                           keep_precision_sensitive_in_fp32_1,
                                                           convert_input_output_precision,
                                                           store_original_precision_as_rt_attribute);
+
+        // After ConvertPrecision, so the mapper sees the final inference type (its f16 scale guard) and not the
+        // f32 model type; before CommonOptimizations, which decomposes the LinearAttention left unmapped.
+        manager.register_pass<ov::pass::ConvertLinearAttentionToGatedDeltaNet>();
 
         // The one_hot primitive takes on/off as compile time values,
         // so OneHot ops fed by a runtime scalar are turned into a boolean mask + Select.
