@@ -207,7 +207,7 @@ FullyConnected_bf_tiled_dyn_b::DispatchData FullyConnected_bf_tiled_dyn_b::SetDe
     auto dispatchData = Parent::SetDefault(params);
     auto tparams = GetTuneParams(params);
 
-    const size_t max_tile_b = should_limit_compressed_tile_b(params) ? 4 : 8;
+    const size_t max_tile_b = should_limit_fp16_tile_b(params) ? 4 : 8;
     auto bf_size = get_output_aligned_bf_size(params, false);
     size_t batch = bf_size.first;
     size_t tile_b = (batch > 0) ? SelectTileB(batch, max_tile_b) : max_tile_b;
@@ -298,7 +298,7 @@ JitConstants FullyConnected_bf_tiled_dyn_b::GetJitConstants(const fully_connecte
     jit.AddConstant(MakeJitConstant("DYNAMIC_QUANTIZE", 0));
     jit.AddConstant(MakeJitConstant("IFM_SIZE", get_input_bf_size(params).second));
     jit.AddConstant(MakeJitConstant("SIMD", simd));
-    jit.AddConstant(MakeJitConstant("DYN_B_MAX_TILE_B", should_limit_compressed_tile_b(params) ? 4 : 8));
+    jit.AddConstant(MakeJitConstant("DYN_B_MAX_TILE_B", should_limit_fp16_tile_b(params) ? 4 : 8));
 
     // TILE_B is not used directly in the kernel dispatch,
     // but needed for CONST_LOOP unroll generation (max tile = 8).
