@@ -34,6 +34,7 @@ RUN apt-get update && \
         pigz \
         clang \
         python3-full \
+        python3-dev \
         libhdf5-dev \
         xvfb \
         libgtk-3-0 \

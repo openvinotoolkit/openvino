@@ -37,6 +37,7 @@ RUN apt-get update && \
         clang \
         # Python
         python3-full \
+        python3-dev \
         libhdf5-dev \
         # JS API
         xvfb \
