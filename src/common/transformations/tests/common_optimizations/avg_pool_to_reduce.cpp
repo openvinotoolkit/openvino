@@ -110,8 +110,8 @@ INSTANTIATE_TEST_SUITE_P(
     TransformationTests,
     AvgPoolToReduceApplied,
     Values(
-        // EfficientNet-b0's nn.AvgPool2d(1280, ceil_mode=True) over a 7x7 map, padded at the end to fit the kernel.
-        P{"EfficientNetB0", {1, 3, 7, 7}, {1280, 1280}, {1280, 1280}, {0, 0}, {1279, 1279}, true, CEIL_TORCH, false},
+        // Synthetic IR: a kernel far larger than the input, already padded at the end to fit it.
+        P{"HugeKernel", {1, 3, 7, 7}, {1280, 1280}, {1280, 1280}, {0, 0}, {1279, 1279}, true, CEIL_TORCH, false},
         P{"DynamicBatch", {-1, 3, 7, 7}, {9, 9}, {9, 9}, {0, 0}, {8, 8}, true, CEIL_TORCH, false},
         P{"KernelLargerOnOneAxis", {1, 3, 7, 7}, {9, 7}, {9, 7}, {0, 0}, {8, 0}, true, CEIL_TORCH, false},
         P{"Pool1d", {2, 3, 7}, {8}, {8}, {0}, {7}, true, FLOOR, true},
