@@ -103,8 +103,9 @@ std::shared_ptr<Model> make_model_ref(const GdnCase& c) {
     Output<Node> output = gdn->output(0);
     const auto default_scale = 1.0f / std::sqrt(static_cast<float>(c.dk));
     if (c.scale != 0.0f && c.scale != default_scale)
-        output = std::make_shared<op::v1::Multiply>(output,
-                                                    op::v0::Constant::create(c.type, Shape{}, {c.scale / default_scale}));
+        output =
+            std::make_shared<op::v1::Multiply>(output,
+                                               op::v0::Constant::create(c.type, Shape{}, {c.scale / default_scale}));
     output = reshape(output, {0, 0, c.kv_heads * c.dv});
     return std::make_shared<Model>(OutputVector{output, gdn->output(1)}, params);
 }
