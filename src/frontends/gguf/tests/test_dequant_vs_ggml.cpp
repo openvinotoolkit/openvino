@@ -361,8 +361,8 @@ TEST(GGUFDequant, FileWeightSelectsCompatibilityGroupsFromReorderedRowFragments)
 }
 
 void check_file_weight_query_and_compile(ov::Core& core,
-                                        const std::string& device,
-                                        const ov::AnyMap& cache_config = {}) {
+                                         const std::string& device,
+                                         const ov::AnyMap& cache_config = {}) {
     constexpr size_t rows = 64;
     constexpr size_t columns = 128;
     const ov::Shape weight_shape{rows, columns};
