@@ -1065,22 +1065,26 @@ public:
         auto& fc_node = body->get_node("fc");
         ASSERT_EQ(fc_node.get_preferred_impl_type(), impl_types::onednn);
         const auto reused_idx = onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(fc_node);
-        if (reused_idx == -1) {
-            // F17 rejects binary_mul_inplace for this topology (condition output -> FC+mul whose result is a body output): M3b/M3c (the
-            // forward view chain reaches a network output) and M7 (condition is a host impl). The scenario this test guards cannot occur.
-            GTEST_SKIP() << "binary_mul_inplace into a condition output is rejected by F17 (M3b/M3c, M7); nothing to guard";
+        // F17 may reject binary_mul_inplace for this topology (condition output -> FC+mul whose result is a body output): M3b/M3c (the
+        // forward view chain reaches a network output) and M7 (condition is a host impl). Then the multiply writes into its own buffer
+        // and no buffer is forwarded through the condition, so only the buffer-sharing checks are specific to the in-place case; the
+        // numerical comparison with the pool-less reference network runs either way.
+        const bool mul_in_place = reused_idx != -1;
+        if (mul_in_place) {
+            ASSERT_EQ(fc_node.get_dependency(reused_idx).id(), "body_cond");
         }
-        ASSERT_EQ(fc_node.get_dependency(reused_idx).id(), "body_cond");
         ASSERT_FALSE(body->can_be_optimized());
 
         const auto& abs_node = net->get_primitive("abs")->get_node();
         const auto& scale_node = net->get_primitive("scale")->get_node();
-        if (!is_caching_test) {
-            const auto forwarded = net->get_primitive("cond")->get_node().as<condition>().get_inputs_forwarded_to_outputs();
-            EXPECT_NE(std::find(forwarded.begin(), forwarded.end(), &abs_node), forwarded.end());
+        if (mul_in_place) {
+            if (!is_caching_test) {
+                const auto forwarded = net->get_primitive("cond")->get_node().as<condition>().get_inputs_forwarded_to_outputs();
+                EXPECT_NE(std::find(forwarded.begin(), forwarded.end(), &abs_node), forwarded.end());
+            }
+            EXPECT_TRUE(scale_node.has_memory_dependency(static_cast<uint32_t>(abs_node.get_unique_id())));
+            EXPECT_TRUE(abs_node.has_memory_dependency(static_cast<uint32_t>(scale_node.get_unique_id())));
         }
-        EXPECT_TRUE(scale_node.has_memory_dependency(static_cast<uint32_t>(abs_node.get_unique_id())));
-        EXPECT_TRUE(abs_node.has_memory_dependency(static_cast<uint32_t>(scale_node.get_unique_id())));
 
         auto predicate_mem = engine.allocate_memory({ov::PartialShape{1}, data_types::u8, format::bfyx});
         const std::vector<int64_t> batches = {4, 8, 2};
@@ -1101,10 +1105,12 @@ public:
 
             const auto& abs_mem = *net->get_primitive("abs")->output_memory_ptr();
             // A loaded program does not keep the ov::Symbols, so binary_mul_inplace only runs without caching
-            if (!is_caching_test) {
+            if (mul_in_place && !is_caching_test) {
                 ASSERT_TRUE(engine.is_the_same_buffer(*net->get_primitive("cond")->output_memory_ptr(), abs_mem)) << "batch=" << b;
             }
-            EXPECT_FALSE(engine.is_the_same_buffer(*net->get_primitive("scale")->output_memory_ptr(), abs_mem)) << "batch=" << b;
+            if (mul_in_place) {
+                EXPECT_FALSE(engine.is_the_same_buffer(*net->get_primitive("scale")->output_memory_ptr(), abs_mem)) << "batch=" << b;
+            }
             ASSERT_EQ(out_ref->count(), out->count());
             cldnn::mem_lock<ov::float16> ref_ptr(out_ref, get_test_stream());
             cldnn::mem_lock<ov::float16> out_ptr(out, get_test_stream());
