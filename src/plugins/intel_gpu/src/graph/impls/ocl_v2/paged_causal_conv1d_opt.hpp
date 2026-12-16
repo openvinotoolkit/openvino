@@ -42,8 +42,9 @@ struct PagedCausalConv1DOpt : public ImplementationManager {
             return false;
         }
         for (const auto& fd : fused_prims) {
-            if (fd.has_outer_dep() || !fd.deps.empty() || fd.inputs.size() != 1 || fd.typed_desc<activation>()->additional_params_input.is_valid() ||
-                !one_of(fd.get_output_layout().data_type, supported_real_types)) {
+            const auto act_desc = fd.typed_desc<activation>();
+            if (fd.has_outer_dep() || !fd.deps.empty() || fd.inputs.size() != 1 || act_desc->additional_params_input.is_valid() ||
+                act_desc->activation_function == activation_func::sign || !one_of(fd.get_output_layout().data_type, supported_real_types)) {
                 return false;
             }
         }

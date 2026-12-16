@@ -111,10 +111,11 @@ void prepare_primitive_fusing_through::run(program& p) {
 
             const auto& act_node = node->as<activation>();
             const auto& act_layout = node->get_output_layout();
+            const auto act_func = act_node.get_primitive()->activation_function;
             input_node = &node->get_dependency(0);
             allow_pcc_rank_changing_reshape =
                 !act_node.is_parameterized() && !node->has_fused_primitives() && !node->is_in_shape_of_subgraph() &&
-                act_node.get_primitive()->activation_function != activation_func::swoosh &&
+                act_func != activation_func::swoosh && act_func != activation_func::sign &&
                 !static_cast<bool>(act_layout.data_padding) && !act_layout.data_padding.is_dynamic() &&
                 cldnn::one_of(act_layout.data_type, {data_types::f16, data_types::f32});
         } else if (node->is_type<quantize>()) {

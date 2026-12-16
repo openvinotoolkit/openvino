@@ -1009,8 +1009,10 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
         auto paged_causal_conv1d_supports_fusings = [](const program_node& input, const activation_node& activation_node) -> bool {
             const auto& input_layout = input.get_output_layout();
             const auto act_dt = activation_node.get_output_layout().data_type;
+            // ocl_v2's fused Sign generator maps NaN to -1 instead of preserving NaN like standalone Sign.
             return input.get_users().size() == 1 && !input.can_be_optimized() && !input.is_output() &&
                    activation_node.get_dependencies().size() == 1 && !activation_node.is_parameterized() && !activation_node.has_fused_primitives() &&
+                   activation_node.get_primitive()->activation_function != activation_func::sign &&
                    input_layout.format == format::bfyx && cldnn::one_of(act_dt, {data_types::f16, data_types::f32}) &&
                    input_layout.data_type == act_dt;
         };

@@ -307,6 +307,14 @@ TEST(prepare_primitive_fusing_through, dont_raise_parameterized_or_swoosh_activa
         program_wrapper::apply_opt_pass<prepare_primitive_fusing_through>(*prog);
         ASSERT_EQ(prog->get_node("act").get_dependency(0).id(), "unsqueeze");
     }
+
+    // Sign is not fused into paged_causal_conv1d (ocl_v2 fused Sign does not preserve NaN) and must not be raised
+    {
+        auto topo = build_pcc_unsqueeze_activation_topology(engine, activation_func::sign);
+        auto prog = program::build_program(engine, topo, config, false, true);
+        program_wrapper::apply_opt_pass<prepare_primitive_fusing_through>(*prog);
+        ASSERT_EQ(prog->get_node("act").get_dependency(0).id(), "unsqueeze");
+    }
 }
 
 TEST(prepare_primitive_fusing_through, dont_raise_activation_through_rank_changing_reshape_after_fc) {
