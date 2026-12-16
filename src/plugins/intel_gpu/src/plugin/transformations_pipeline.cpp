@@ -1421,15 +1421,16 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
             // of a compressed cache and the state table types follow it, as the kernels use that type.
             auto kv_infer_precision = std::make_shared<ov::element::Type>(infer_precision);
 
-            auto convert_paged_attn_inputs = std::make_shared<ov::pass::ConvertPagedAttnInputs>(kv_cache_config,
+            auto convert_paged_attn_inputs = std::make_shared<ov::pass::ConvertPagedAttnInputs>(
+                kv_cache_config,
                 [kv_infer_precision](const ov::element::Type& precision,
-                const bool bychannel,
-                const size_t group_num,
-                int64_t& head_size,
-                int64_t& block_size) {
+                                     const bool bychannel,
+                                     const size_t group_num,
+                                     int64_t& head_size,
+                                     int64_t& block_size) {
                     OPENVINO_ASSERT(precision != ov::element::dynamic, "[GPU] kv_cache precision should be specified.");
-                    const bool is_compressed = precision == ov::element::i8 || precision == ov::element::u8 ||
-                                               precision == ov::element::i4 || precision == ov::element::u4;
+                    const bool is_compressed =
+                        precision == ov::element::i8 || precision == ov::element::u8 || precision == ov::element::i4 || precision == ov::element::u4;
                     OPENVINO_ASSERT(!is_compressed || kv_infer_precision->is_static(),
                                     "[GPU] Can't resolve the activation type for the scale/zp of a compressed KV cache.");
                     if (bychannel) {
@@ -1455,7 +1456,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                         }
                     }
                 },
-                [&] (ov::element::Type& precision) {
+                [&](ov::element::Type& precision) {
                     // Use u8/i8 for cache even if the inference precision is i4/u4,
                     // to avoid issue that u4-type cache is called by ov::RemoteTensor in genai.
                     if (precision == ov::element::i4 || precision == ov::element::u4) {
@@ -1464,8 +1465,8 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                 });
             if (infer_precision == ov::element::dynamic) {
                 manager.register_pass<ov::intel_gpu::ResolvePagedAttnInferencePrecision>(
-                    [kv_infer_precision, weak_pass = std::weak_ptr<ov::pass::ConvertPagedAttnInputs>(convert_paged_attn_inputs)](
-                        const ov::element::Type& type) {
+                    [kv_infer_precision,
+                     weak_pass = std::weak_ptr<ov::pass::ConvertPagedAttnInputs>(convert_paged_attn_inputs)](const ov::element::Type& type) {
                         *kv_infer_precision = type;
                         if (const auto pass = weak_pass.lock()) {
                             auto cache_config = pass->getKVCacheConfig();
