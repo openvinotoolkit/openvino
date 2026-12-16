@@ -147,4 +147,79 @@ TEST(GGUFOps, GatedDeltaNetFusesQkNormWithSquaredEps) {
     EXPECT_EQ(gdn->input_value(1), values->at("k"));
 }
 
+TEST(GGUFOps, GatedDeltaNetSplitOutputsIRRoundTrip) {
+    using namespace ov_gguf_test;
+    const auto f32 = ov::element::f32;
+    const ov::PartialShape vectors{1, -1, 1, 2};
+    const ov::PartialShape scalars{1, -1, 1, 1};
+    const auto builder = SingleOpBuilder()
+                             .op("GGML_OP_GATED_DELTA_NET")
+                             .input("q", f32, vectors)
+                             .input("k", f32, vectors)
+                             .input("v", f32, vectors)
+                             .input("g", f32, scalars)
+                             .input("beta", f32, scalars)
+                             .input("state", f32, {1, 1, 2, 2})
+                             .attr<bool>("split_outputs", true)
+                             .output("attention", f32, vectors)
+                             .extra_output("new_state");
+    const auto fused = builder.build();
+    EXPECT_TRUE(ov::is_type<internal::GatedDeltaNet>(fused->output(0).get_node()->input_value(0).get_node()));
+
+    const auto model = builder.build_with_extensions({ov::frontend::gguf::make_gated_delta_net_decomposition()});
+    const auto loaded = reload_ir_model(model);
+    for (const auto& node : loaded->get_ops())
+        EXPECT_FALSE(ov::is_type<internal::GatedDeltaNet>(node));
+    ASSERT_EQ(loaded->outputs().size(), 2u);
+
+    // Distinct rows and columns detect a missing transpose on either side of the scan.
+    const ov::Shape seq{1, 2, 1, 2}, gate{1, 2, 1, 1}, state{1, 1, 2, 2};
+    const std::map<std::string, ov::Tensor> data{{"q", make_f32_tensor(seq, {0, 1, 1, 0})},
+                                                 {"k", make_f32_tensor(seq, {1, 0, 0, 1})},
+                                                 {"v", make_f32_tensor(seq, {5, 8, 7, 9})},
+                                                 {"g", make_f32_tensor(gate, {0, 0})},
+                                                 {"beta", make_f32_tensor(gate, {0.5f, 1})},
+                                                 {"state", make_f32_tensor(state, {1, 2, 3, 4})}};
+    ov::TensorVector inputs;
+    for (const auto& input : loaded->inputs())
+        inputs.push_back(data.at(input.get_any_name()));
+    ov::TensorVector outputs{ov::Tensor(f32, seq), ov::Tensor(f32, state)};
+    ASSERT_TRUE(loaded->evaluate(outputs, inputs));
+    EXPECT_EQ(outputs[0].get_shape(), seq);
+    EXPECT_EQ(outputs[1].get_shape(), state);
+    const float scale = 1.f / std::sqrt(2.f);
+    expect_near(outputs[0], {3 * scale, 4 * scale, 3 * scale, 5 * scale});
+    expect_near(outputs[1], {3, 5, 7, 9});
+}
+
+TEST(GGUFOps, GatedDeltaNetPackedIRRoundTrip) {
+    using namespace ov_gguf_test;
+    const auto f32 = ov::element::f32;
+    const auto model = SingleOpBuilder()
+                           .op("GGML_OP_GATED_DELTA_NET")
+                           .input("q", f32, {1, 1, 1, 2})
+                           .input("k", f32, {1, 1, 1, 2})
+                           .input("v", f32, {1, 1, 1, 2})
+                           .input("g", f32, {1, 1, 1, 1})
+                           .input("beta", f32, {1, 1, 1, 1})
+                           .input("state", f32, {1, 1, 2, 2})
+                           .output("out", f32, {1, 1, 3, 2})
+                           .build_with_extensions({ov::frontend::gguf::make_gated_delta_net_decomposition()});
+    const auto loaded = reload_ir_model(model);
+    const ov::Shape seq{1, 1, 1, 2}, gate{1, 1, 1, 1};
+    const std::map<std::string, ov::Tensor> data{{"q", make_f32_tensor(seq, {0, 1})},
+                                                 {"k", make_f32_tensor(seq, {1, 0})},
+                                                 {"v", make_f32_tensor(seq, {5, 8})},
+                                                 {"g", make_f32_tensor(gate, {0})},
+                                                 {"beta", make_f32_tensor(gate, {0.5f})},
+                                                 {"state", make_f32_tensor({1, 1, 2, 2}, {1, 3, 2, 4})}};
+    ov::TensorVector inputs;
+    for (const auto& input : loaded->inputs())
+        inputs.push_back(data.at(input.get_any_name()));
+    ov::TensorVector outputs{ov::Tensor(f32, {1, 1, 3, 2})};
+    ASSERT_TRUE(loaded->evaluate(outputs, inputs));
+    const float scale = 1.f / std::sqrt(2.f);
+    expect_near(outputs[0], {3 * scale, 4 * scale, 3, 3, 5, 4});
+}
+
 }  // namespace
