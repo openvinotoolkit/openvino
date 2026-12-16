@@ -7,9 +7,13 @@
 #include "shared_test_classes/base/ov_subgraph.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/broadcast.hpp"
+#include "openvino/op/floor_mod.hpp"
+#include "openvino/op/gather.hpp"
+#include "openvino/op/gather_nd.hpp"
 #include "openvino/op/mvn.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/shape_of.hpp"
+#include "openvino/op/transpose.hpp"
 
 namespace ov {
 namespace test {
@@ -139,6 +143,68 @@ protected:
 };
 
 TEST_F(InPlaceReshapeShareInputCheck, smoke_CPU_InPlaceReshapeShareInputCheck) {
+    run();
+}
+
+/* Case 3:
+ * Subgraph
+ *
+ *       constant   constant
+ *             \     /
+ *             GatherND
+ *                |
+ *            Transpose          (converted to an in-place Reshape on CPU)
+ *             /      \
+ *   param    /      Reshape
+ *       \   /          |
+ *       Gather      FloorMod
+ *           \        /
+ *             Gather
+ *               |
+ *             result
+ *
+ *  On CPU the Transpose is converted to a Reshape, so the GatherND output, the
+ *  Transpose output and the Reshape output share one buffer. The Transpose output
+ *  has a second consumer (the first Gather), so the FloorMod eltwise must not run
+ *  in place on the Reshape output, or that Gather reads the FloorMod result.
+ *  See https://github.com/openvinotoolkit/openvino/issues/40894
+ */
+
+class InPlaceEltwiseAfterReshapeChainCheck : public SubgraphBaseTest {
+protected:
+    void SetUp() override {
+        targetDevice = ov::test::utils::DEVICE_CPU;
+        const ov::Shape idxShape = {1};
+        targetStaticShapes = {{idxShape}};
+
+        auto param = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, idxShape);
+        auto base = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1, 1}, {-3});
+        auto gatherIdx = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{3, 1}, {0, 0, 0});
+        auto gatherND = std::make_shared<ov::op::v8::GatherND>(base, gatherIdx);
+        auto order = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, {1, 0});
+        auto transpose = std::make_shared<ov::op::v1::Transpose>(gatherND, order);
+        auto axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {1});
+        auto gather1 = std::make_shared<ov::op::v8::Gather>(transpose, param, axis);
+        auto flatShape = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {3});
+        auto reshape = std::make_shared<ov::op::v1::Reshape>(transpose, flatShape, false);
+        auto divisor = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {3});
+        auto floorMod = std::make_shared<ov::op::v1::FloorMod>(reshape, divisor);
+        auto gather2 = std::make_shared<ov::op::v8::Gather>(gather1, floorMod, axis);
+
+        function = std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ov::op::v0::Result>(gather2)},
+                                               ov::ParameterVector{param},
+                                               "eltwise_after_reshape_chain_check");
+    }
+    void generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) override {
+        inputs.clear();
+        // Random values would mostly be out of range for Gather, so use a fixed valid index.
+        ov::Tensor tensor{ov::element::i64, targetInputStaticShapes[0]};
+        tensor.data<int64_t>()[0] = 0;
+        inputs.insert({function->inputs()[0].get_node_shared_ptr(), tensor});
+    }
+};
+
+TEST_F(InPlaceEltwiseAfterReshapeChainCheck, smoke_CPU_InPlaceEltwiseAfterReshapeChainCheck) {
     run();
 }
 
