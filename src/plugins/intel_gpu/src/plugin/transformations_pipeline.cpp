@@ -17,6 +17,7 @@
 #include <type_traits>
 
 #include "common_utils/device_queries.hpp"
+#include "graph/impls/ocl_v2/moe/moe_3gemm_expert_check.hpp"
 #include "intel_gpu/runtime/debug_configuration.hpp"
 #include "intel_gpu/runtime/itt.hpp"
 #include "intel_gpu/primitives/paged_attention.hpp"
@@ -54,6 +55,7 @@
 #include "openvino/op/group_conv.hpp"
 #include "openvino/op/gru_cell.hpp"
 #include "openvino/op/gru_sequence.hpp"
+#include "openvino/op/histc.hpp"
 #include "openvino/op/lstm_cell.hpp"
 #include "openvino/op/lstm_sequence.hpp"
 #include "openvino/op/multiply.hpp"
@@ -78,6 +80,7 @@
 #include "openvino/op/paged_sparse_attention.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/op/util/read_value_base.hpp"
+#include "openvino/op/util/sdpa_util.hpp"
 #include "openvino/op/util/sub_graph_base.hpp"
 #include "openvino/opsets/opset1_decl.hpp"
 #include "openvino/opsets/opset10_decl.hpp"
@@ -146,6 +149,7 @@
 #include "plugin/transformations/disable_fp16_comp_direct_multiply_sin_cos.hpp"
 #include "plugin/transformations/disable_fp16_comp_gated_residual.hpp"
 #include "plugin/transformations/scale_down_gated_mlp_input.hpp"
+#include "plugin/transformations/disable_fp16_comp_gaussian_topk.hpp"
 #include "plugin/transformations/disable_fp16_comp_rms.hpp"
 #include "plugin/transformations/swiglu_fusion_with_clamp.hpp"
 #include "plugin/transformations/disable_fp16_comp_cumsum_sin_gen.hpp"
@@ -783,7 +787,8 @@ bool TransformationsPipeline::fuse_type_to_convert(const std::shared_ptr<ov::Nod
         // Thus an Abs, Ceil and Clamp nodes should be added before the Convert node for this scenario.
         ov::pass::NodeRegistry reg;
         const auto& in_prec = convert->get_input_element_type(0);
-        auto parent_node = convert->input_value(0).get_node_shared_ptr();
+        // Keep the producer port: input may be a non-default output (e.g. TopK indices).
+        ov::Output<ov::Node> parent_node = convert->input_value(0);
         auto item = precisions.find(in_prec);
         if (item != precisions.end()) {
             // Add convert node for unsupported precision, such as FP64 or INT64
@@ -1117,6 +1122,10 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         for (auto& node : func->get_ops()) {
             ov::enable_constant_folding(node);
             ov::disable_keep_const_precision(node);
+            // Histc counts above 2048 are not exact in f16 and overflow above 65504.
+            if (ov::is_type<ov::op::v17::Histc>(node)) {
+                ov::disable_conversion(node, ov::element::f16);
+            }
         }
 
         manager.register_pass<ov::pass::TransposeMatMul>();
@@ -1144,11 +1153,8 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         // Also gated on inference precision: GatherMatmul and fused MoE kernels support only f16 activations.
         const bool f16_activations_possible = infer_precision == ov::element::f16 || infer_precision == ov::element::dynamic;
         if (device_info.supports_immad && config.get_use_onednn() && f16_activations_possible) {
-            const std::vector<ov::element::Type> supported_compressed_weights_types{ov::element::u4,
-                                                                                    ov::element::i4,
-                                                                                    ov::element::i8,
-                                                                                    ov::element::u8,
-                                                                                    ov::element::u3};
+            // The weight types the fused MoE primitive takes
+            const auto& supported_compressed_weights_types = ocl::get_moe_compressed_weight_types();
             manager.register_pass<ov::pass::ConvertGroupedMatMulToGroupedMatMulCompressed>(
                 supported_compressed_weights_types);
 
@@ -1252,7 +1258,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
             return !is_decompression_multiply(node, device_info.supports_immad);
         });
 
-        pass_config->set_callback<ov::pass::RMSFusionMatcher>([OV_CAPTURE_CPY_AND_THIS](const_node_ptr& root) -> bool {
+        pass_config->set_callback<ov::pass::RMSFusionMatcher>([=, this](const_node_ptr& root) -> bool {
             if (!root->get_input_partial_shape(0).is_static()) {
                 return false;
             }
@@ -1271,6 +1277,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
             manager.register_pass<DisableFP16CompForQwenImageGatedResidualPattern>();
         }
         manager.register_pass<DisableFP16ComForGPTOSSROPEPattern>();
+        manager.register_pass<DisableFP16CompForGaussianTopK>();
         manager.register_pass<DisableFP16CompForDirectMultiplySinCos>();
         manager.register_pass<DisableFP16CompCumSumSinGen>();
         // HiFiGAN matches a strict suffix of the CumSumSinGen chain — skip
@@ -1474,6 +1481,14 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
             }
 
             auto sdpa = ov::as_type_ptr<const ov::op::v13::ScaledDotProductAttention>(node);
+
+            // The SDPA kernels take an integer key or value only as a compressed KV cache, which
+            // carries scale operands this op does not have. Decompose instead, which converts it
+            // to the query's type as the op specification defines.
+            if (ov::op::util::sdpa_has_integer_kv(*sdpa)) {
+                return false;
+            }
+
             // TODO: sdpa_opt is not supporting sink_input for 1st token case yet
             constexpr size_t sink_idx = cldnn::scaled_dot_product_attention::ScaledDotProductAttentionInputIdx::SINK;
             if (sdpa->get_input_size() > sink_idx && !device_info.supports_immad) {

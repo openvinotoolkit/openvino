@@ -171,7 +171,7 @@ pass::MatMulMultiplyFusion::MatMulMultiplyFusion() {
         wrap_type<v0::MatMul>({input_pattern, weights_pattern}, ov::pass::pattern::consumers_count(1));
     auto mul_pattern = wrap_type<v1::Multiply>({matmul_pattern, mul_const_pattern});
 
-    matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    matcher_pass_callback callback = [=, this](Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         const auto& weights = pattern_map.at(weights_pattern);
         auto mul = pattern_map.at(mul_pattern).get_node_shared_ptr();

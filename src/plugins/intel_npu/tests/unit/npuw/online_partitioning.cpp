@@ -9,6 +9,7 @@
 #include "intel_npu/config/config.hpp"
 #include "intel_npu/config/npuw.hpp"
 #include "model_builder.hpp"
+#include "openvino/core/preprocess/pre_post_process.hpp"
 #include "openvino/op/ops.hpp"
 #include "openvino/op/util/op_types.hpp"
 #include "openvino/openvino.hpp"
@@ -16,6 +17,7 @@
 #include "partitioning/online/compiler.hpp"
 #include "partitioning/online/group.hpp"
 #include "partitioning/online/snapshot.hpp"
+#include "partitioning/partitioning.hpp"
 
 using ov::test::npuw::LLMConfig;
 using ov::test::npuw::ModelBuilder;
@@ -29,6 +31,62 @@ namespace {
     std::map<std::string, std::string> cfg_map = {{"NPUW_ONLINE_KEEP_BLOCK_SIZE", std::to_string(size)}};
     cfg.update(cfg_map);
     return cfg;
+}
+
+std::shared_ptr<ov::Model> buildStaticPrefillModelWithInputsEmbeds(const LLMConfig& config) {
+    ModelBuilder mb;
+    auto model = mb.build_llm(config);
+
+    // Partitioning requires a static-shape stateless model, matching the real
+    // production path in LLMCompiledModel before getPartitioning() is called.
+    ov::pass::StatefulToStateless().run_on_model(model);
+    // StatefulToStateless removes Assign nodes from model sinks but does NOT sever
+    // their incoming edges (Concat → Assign).  clone() rebuilds the model from
+    // get_ordered_ops(), which no longer includes the dangling Assigns, producing a
+    // clean graph.  This mirrors LLMCompiledModel's kvcache_model->clone() → prefill_model.
+    model = model->clone();
+
+    // Resolve dynamic dimensions using the same name-aware logic as the production
+    // LLMCompiledModel::reshape_to_static():
+    //   - inputs_embeds   -> [1, seq_len, hidden_size]   (hidden_size stays static)
+    //   - attention_mask  -> [1, kvcache_size]            (covers full past + current)
+    //   - position_ids    -> [1, seq_len]
+    //   - past KV tensors -> [1, kv_heads, past_kv_len, head_dim]
+    //                        (axes 1 and 3 are already static in the model builder)
+    const int64_t seq_len = 8;
+    const int64_t past_kv_len = 8;
+    const int64_t kvcache_size = seq_len + past_kv_len;
+    std::map<std::string, ov::PartialShape> new_shapes;
+    for (const auto& input : model->inputs()) {
+        const auto& name = input.get_any_name();
+        const auto& pshape = input.get_partial_shape();
+        ov::PartialShape new_shape;
+        if (name.find("inputs_embeds") != std::string::npos) {
+            new_shape = {1, seq_len, pshape[2]};  // hidden_size is static
+        } else if (name.find("attention_mask") != std::string::npos) {
+            new_shape = {1, kvcache_size};
+        } else if (name.find("position_ids") != std::string::npos) {
+            new_shape = {1, seq_len};
+        } else {
+            // Past KV tensors: [batch, kv_heads, past_kv_len, head_dim]
+            // (axes 1 and 3 are already static; set batch=1 and past_kv_len)
+            new_shape = pshape;
+            new_shape[0] = 1;
+            new_shape[2] = past_kv_len;
+        }
+        new_shapes[name] = new_shape;
+    }
+    model->reshape(new_shapes);
+    return model;
+}
+
+std::shared_ptr<ov::Model> buildStaticPrefillModelWithInputsEmbeds() {
+    LLMConfig config;
+    config.num_layers = 4;
+    config.hidden_size = 64;
+    config.use_inputs_embeds = true;  // layer 0's residual Add reads inputs_embeds (ov::Parameter)
+    config.use_kv_cache = true;
+    return buildStaticPrefillModelWithInputsEmbeds(config);
 }
 
 bool isEqualEns(ov::npuw::Ensemble& ens1, ov::npuw::Ensemble& ens2);
@@ -678,55 +736,7 @@ INSTANTIATE_TEST_SUITE_P(OnlinePartitioningTest,
 // always exposes its boundary Add in getInputs(), detects the mask mismatch, and
 // correctly sets irregular_io=true regardless of hash order.
 TEST(OnlinePartitioningTest, IsRegularParameterCase_PrefillModel_InputsEmbeds) {
-    LLMConfig config;
-    config.num_layers = 4;
-    config.hidden_size = 64;
-    config.use_inputs_embeds = true;  // layer 0's residual Add reads inputs_embeds (ov::Parameter)
-    config.use_kv_cache = true;
-
-    ModelBuilder mb;
-    auto model = mb.build_llm(config);
-
-    // Partitioning requires a static-shape stateless model, matching the real
-    // production path in LLMCompiledModel before getPartitioning() is called.
-    ov::pass::StatefulToStateless().run_on_model(model);
-    // StatefulToStateless removes Assign nodes from model sinks but does NOT sever
-    // their incoming edges (Concat → Assign).  clone() rebuilds the model from
-    // get_ordered_ops(), which no longer includes the dangling Assigns, producing a
-    // clean graph.  This mirrors LLMCompiledModel's kvcache_model->clone() → prefill_model.
-    model = model->clone();
-
-    // Resolve dynamic dimensions using the same name-aware logic as the production
-    // LLMCompiledModel::reshape_to_static():
-    //   - inputs_embeds   -> [1, seq_len, hidden_size]   (hidden_size stays static)
-    //   - attention_mask  -> [1, kvcache_size]            (covers full past + current)
-    //   - position_ids    -> [1, seq_len]
-    //   - past KV tensors -> [1, kv_heads, past_kv_len, head_dim]
-    //                        (axes 1 and 3 are already static in the model builder)
-    const int64_t seq_len = 8;
-    const int64_t past_kv_len = 8;
-    const int64_t kvcache_size = seq_len + past_kv_len;
-    std::map<std::string, ov::PartialShape> new_shapes;
-    for (const auto& input : model->inputs()) {
-        const auto& name = input.get_any_name();
-        const auto& pshape = input.get_partial_shape();
-        ov::PartialShape new_shape;
-        if (name.find("inputs_embeds") != std::string::npos) {
-            new_shape = {1, seq_len, pshape[2]};  // hidden_size is static
-        } else if (name.find("attention_mask") != std::string::npos) {
-            new_shape = {1, kvcache_size};
-        } else if (name.find("position_ids") != std::string::npos) {
-            new_shape = {1, seq_len};
-        } else {
-            // Past KV tensors: [batch, kv_heads, past_kv_len, head_dim]
-            // (axes 1 and 3 are already static; set batch=1 and past_kv_len)
-            new_shape = pshape;
-            new_shape[0] = 1;
-            new_shape[2] = past_kv_len;
-        }
-        new_shapes[name] = new_shape;
-    }
-    model->reshape(new_shapes);
+    auto model = buildStaticPrefillModelWithInputsEmbeds();
 
     auto cfg = createConfigWithKeepBlockSize(4);
     auto ens = ov::npuw::online::buildPartitioning(model, cfg);
@@ -735,6 +745,50 @@ TEST(OnlinePartitioningTest, IsRegularParameterCase_PrefillModel_InputsEmbeds) {
     // Layer 0 reads inputs_embeds (ov::Parameter); layers 1+ read from prior computation.
     // isRegularParameterCase must detect this structural asymmetry and set irregular_io=true.
     EXPECT_TRUE(ens.irregular_io);
+}
+
+// Layer 0 reads a Convert after the f16 input, so all layers have matching producer masks.
+TEST(OnlinePartitioningTest, IsRegularParameterCase_PrefillModel_F16InputsEmbeds) {
+    // Eight RMSNorm layers form full decoder blocks without the small residual/norm tail family.
+    LLMConfig config;
+    config.num_layers = 8;
+    config.hidden_size = 64;
+    config.use_inputs_embeds = true;
+    config.use_kv_cache = true;
+    config.norm = ov::test::npuw::RMSNorm(config.hidden_size);
+    auto model = buildStaticPrefillModelWithInputsEmbeds(config);
+    ov::preprocess::PrePostProcessor ppp(model);
+    ppp.input("inputs_embeds").tensor().set_element_type(ov::element::f16);
+    model = ppp.build();
+
+    auto cfg = createConfigWithKeepBlockSize(4);
+    auto ens = ov::npuw::online::buildPartitioning(model, cfg);
+
+    EXPECT_GE(ens.repeated.size(), 1u);
+    EXPECT_FALSE(ens.irregular_io);
+
+    cfg.update({{"NPUW_F16IC", "YES"}, {"NPUW_FOLD", "YES"}});
+    const auto partitioning = ov::npuw::getPartitioning(model, cfg);
+    bool found_repeated_link = false;
+    for (const auto& [to, from] : partitioning.input_to_prev_output) {
+        const auto& to_subgraph = partitioning.subgraphs.at(to.first);
+        const auto& from_subgraph = partitioning.subgraphs.at(from.first);
+        if (to_subgraph._funcall.empty()) {
+            continue;
+        }
+        const auto& function = partitioning.functions.at(to_subgraph._funcall)._model;
+        const auto& results = from_subgraph._funcall.empty()
+                                  ? from_subgraph._results
+                                  : partitioning.functions.at(from_subgraph._funcall)._model->get_results();
+        const auto& result = results.at(from.second);
+        if (!result->get_output_element_type(0).is_real()) {
+            continue;
+        }
+        found_repeated_link = true;
+        EXPECT_EQ(function->input(to.second).get_element_type(), ov::element::f16);
+        EXPECT_EQ(result->get_output_element_type(0), ov::element::f16);
+    }
+    EXPECT_TRUE(found_repeated_link);
 }
 
 TEST_P(IsRegularCrossGroupConsumerCaseParametrized, CheckForDifferentCrossGroupConsumerConfigs) {
