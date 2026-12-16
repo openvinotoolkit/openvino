@@ -262,6 +262,10 @@ void AclDeconvExecutor::copyFromScratch(const std::vector<MemoryCPtr>& src, cons
         }
         const auto begin = std::clamp(offsetW, ptrdiff_t{0}, W);
         const auto end = std::clamp(offsetW + srcW, begin, W);
+        if (begin == end) {
+            fill(0, W);
+            return;
+        }
         const auto* srcData =
             scratch.data() + ((static_cast<ptrdiff_t>(plane) * srcH + srcRow) * srcW + begin - offsetW) * pixelSize;
         fill(0, begin);

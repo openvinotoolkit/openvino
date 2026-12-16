@@ -105,7 +105,9 @@ std::vector<DeconvLayerCPUTestParamsSet> makeOutputShapeParams(ElementType prec,
     struct Case {
         size_t kernel;
         InputShape inputShape;
-        int32_t outputSize;
+        int32_t outputSize;  // 0 for no output_shape
+        ptrdiff_t padBeginW = 0;
+        ptrdiff_t padEndW = 0;
     };
     const std::vector<Case> cases = {
         // output_shape - natural size is a multiple of input size - 1
@@ -117,6 +119,9 @@ std::vector<DeconvLayerCPUTestParamsSet> makeOutputShapeParams(ElementType prec,
         {3, InputShape{{}, {{1, 3, 4, 4}}}, 10},
         // the first shape has to be extended to output_shape, the second one cropped by more than kernel - 1
         {3, InputShape{{-1, 3, -1, -1}, {{1, 3, 5, 5}, {1, 3, 8, 8}}}, 12},
+        // no horizontal overlap between the ACL output and the real output, on either side
+        {3, InputShape{{}, {{1, 3, 2, 2}}}, 0, 6, -6},
+        {3, InputShape{{}, {{1, 3, 2, 2}}}, 0, -6, 6},
     };
 
     // snippets would otherwise take the Add, and it has to be fused as a bias
@@ -129,15 +134,17 @@ std::vector<DeconvLayerCPUTestParamsSet> makeOutputShapeParams(ElementType prec,
     for (const auto& c : cases) {
         const DeconvSpecParams specParams{std::vector<size_t>{c.kernel, c.kernel},
                                           std::vector<size_t>{2, 2},
-                                          std::vector<ptrdiff_t>{0, 0},
-                                          std::vector<ptrdiff_t>{0, 0},
+                                          std::vector<ptrdiff_t>{0, c.padBeginW},
+                                          std::vector<ptrdiff_t>{0, c.padEndW},
                                           std::vector<size_t>{1, 1},
                                           6,
                                           ov::op::PadType::EXPLICIT,
                                           std::vector<ptrdiff_t>{}};
-        const DeconvInputData inputData{c.inputShape,
-                                        ov::test::utils::InputLayerType::CONSTANT,
-                                        {{c.outputSize, c.outputSize}}};
+        std::vector<std::vector<int32_t>> outputShape;
+        if (c.outputSize > 0) {
+            outputShape = {{c.outputSize, c.outputSize}};
+        }
+        const DeconvInputData inputData{c.inputShape, ov::test::utils::InputLayerType::CONSTANT, outputShape};
         for (const auto& cpuParams : filterCPUInfo({conv_gemm_acl_2D, conv_gemm_acl_2D_nspc})) {
             for (const auto& [fusingParams, variantConfig] : variants) {
                 // fusing with stride > kernel size is not supported
