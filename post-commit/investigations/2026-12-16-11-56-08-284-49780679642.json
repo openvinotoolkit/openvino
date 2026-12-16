@@ -1,0 +1,47 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-16-11-56-08-284-49780679642",
+  "timestamp": "2026-12-16T11:56:08Z",
+  "run_id": "49780679642",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49780679642",
+  "workflow_name": "Linux (Ubuntu 24.04, Python 3.12)",
+  "commit_sha": "6d8e384e361095774ea41f703f26282aba5c7418",
+  "pr_number": "41011",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41011",
+  "author": null,
+  "category": "Infrastructure",
+  "title": "Build jobs fail to store artifacts: No space left on device on shared build-artifacts mount",
+  "signature": "Failed to copy build artifacts: [Errno 28] No space left on device on shared build-artifacts mount|Infrastructure",
+  "signature_hash": "20bacf1a347a0b94",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build / Build",
+      "conclusion": "failure",
+      "symptom": "Step 'Store artifacts to a shared drive' fails: every copy to /mount/build-artifacts returns [Errno 28] No space left on device, then store_artifacts.py crashes on the unguarded workflow_link.txt write (FileNotFoundError)."
+    },
+    {
+      "name": "ci/gha_overall_status_ubuntu_24",
+      "conclusion": "failure",
+      "symptom": "Step 'Check status of all jobs' exits 1 because the Build job failed (downstream of the store-artifacts failure)."
+    }
+  ],
+  "key_errors": [
+    "12-16-2026 11:50:26 __main__ ERROR    Failed to copy /home/runner/_work/openvino/openvino/openvino/openvino_build/openvino_package.tar.gz: [Errno 28] No space left on device: '/mount/build-artifacts/dldt/master/commit/6d8e384e361095774ea41f703f26282aba5c7418/public_linux_ubuntu_24_04_x86_64_release'",
+    "12-16-2026 11:50:27 __main__ ERROR    Failed to copy /home/runner/_work/openvino/openvino/openvino/openvino_build/deb: [Errno 28] No space left on device: '/mount/build-artifacts/dldt/master/commit/6d8e384e361095774ea41f703f26282aba5c7418/public_linux_ubuntu_24_04_x86_64_release'",
+    "12-16-2026 11:50:28 __main__ ERROR    Failed to copy /home/runner/_work/openvino/openvino/openvino/install/wheels/wheels: [Errno 28] No space left on device: '/mount/build-artifacts/dldt/master/commit/6d8e384e361095774ea41f703f26282aba5c7418/public_linux_ubuntu_24_04_x86_64_release'",
+    "Traceback (most recent call last):\n  File \"/__w/openvino/openvino/./openvino/.github/actions/store_artifacts/store_artifacts.py\", line 138, in main\n    with open(workflow_link_file, 'w') as file:\nFileNotFoundError: [Errno 2] No such file or directory: '/mount/build-artifacts/dldt/master/commit/6d8e384e361095774ea41f703f26282aba5c7418/public_linux_ubuntu_24_04_x86_64_release/workflow_link.txt'",
+    "##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "The shared build-artifacts volume mounted at /mount/build-artifacts is out of space. The Build job compiled and packaged successfully, but the store_artifacts action could not create the per-commit storage directory (ENOSPC on mkdir/copy) and so no artifact was persisted. Because store_artifacts.py only guards the copy loop with try/except and not the subsequent workflow_link.txt write, the missing directory caused an unhandled FileNotFoundError, which made the step exit 1 with a traceback instead of a clean error summary. The Overall Status job failed as a consequence. The failure is infrastructure capacity, not a defect in the changed code: the head commit only touches src/plugins/intel_gpu, and the same ENOSPC also hit runs 49780679389 (Android) and 49780679499 (Linux ARM64 cross-compilation) on the same commit earlier today.",
+  "reproduction_steps": "N/A",
+  "recommended_actions": [
+    "Infra/CI owners: check free space and inode usage on the shared /mount/build-artifacts volume and reclaim space (prune old dldt/master/commit/<sha> directories per the retention policy).",
+    "Re-run the failed Build job (Build / Build) after capacity is restored; the build itself did not fail.",
+    "Add a retention or quota check to the store-artifacts flow so the volume cannot reach 100% without alerting.",
+    "In .github/actions/store_artifacts/store_artifacts.py, guard the workflow_link.txt write (or create the storage directory) so a missing directory produces a clean, reported error instead of an unhandled FileNotFoundError traceback.",
+    "Do not treat this as a code regression for the GPU change in PR #41011."
+  ],
+  "prevention_strategies": "Monitor free space on the shared artifact mount and alert well before it is full. Prune artifacts for superseded commits on a schedule. Make the store step fail fast with a clear message when the destination is not writable, and keep the overall status gate reporting the storage cause rather than a generic failure.",
+  "historical_context": "Pattern 20bacf1a347a0b94 ('Build jobs fail to store artifacts: No space left on device on shared build-artifacts mount', Infrastructure) was first seen 2026-11-04 (runs 41921789891, 41921791285, 41921791744, 41921791947) and recurred today on runs 49780679389 (Android) and 49780679499 (Linux ARM64 cross-compilation) on the same commit 6d8e384. This run makes the seventh recorded occurrence. Recurrence across unrelated jobs on one shared volume points to capacity, not to a specific test or code change."
+}

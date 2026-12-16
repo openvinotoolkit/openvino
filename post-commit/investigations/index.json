@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 241,
+  "total": 242,
   "entries": [
     {
       "investigation_id": "2026-09-23-19-32-29-000-35899229472",
@@ -2462,6 +2462,17 @@
       "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49780679499",
       "workflow_name": "Linux (Ubuntu 22.04, ARM64 cross-compilation, Python 3.11)",
       "timestamp": "2026-12-16T11:32:52Z",
+      "title": "Build jobs fail to store artifacts: No space left on device on shared build-artifacts mount",
+      "category": "Infrastructure",
+      "signature_hash": "20bacf1a347a0b94",
+      "commit_sha": "6d8e384e361095774ea41f703f26282aba5c7418"
+    },
+    {
+      "investigation_id": "2026-12-16-11-56-08-284-49780679642",
+      "run_id": "49780679642",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49780679642",
+      "workflow_name": "Linux (Ubuntu 24.04, Python 3.12)",
+      "timestamp": "2026-12-16T11:56:08Z",
       "title": "Build jobs fail to store artifacts: No space left on device on shared build-artifacts mount",
       "category": "Infrastructure",
       "signature_hash": "20bacf1a347a0b94",

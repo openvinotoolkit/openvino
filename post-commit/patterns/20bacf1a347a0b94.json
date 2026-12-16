@@ -4,10 +4,11 @@
   "signature_hash": "20bacf1a347a0b94",
   "title": "Build jobs fail to store artifacts: No space left on device on shared build-artifacts mount",
   "category": "Infrastructure",
-  "count": 6,
+  "count": 7,
   "first_seen": "2026-11-04T22:24:44Z",
-  "last_seen": "2026-12-16T11:32:52Z",
+  "last_seen": "2026-12-16T11:56:08Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/49780679642",
     "https://github.com/openvinotoolkit/openvino/actions/runs/49780679499",
     "https://github.com/openvinotoolkit/openvino/actions/runs/49780679389",
     "https://github.com/openvinotoolkit/openvino/actions/runs/41921791285",
@@ -20,6 +21,7 @@
     "98a58dac99b6dda19f91cf7f06158c1644a5c820"
   ],
   "recent_timestamps": [
+    "2026-12-16T11:56:08Z",
     "2026-12-16T11:32:52Z",
     "2026-12-16T11:19:26Z"
   ]
