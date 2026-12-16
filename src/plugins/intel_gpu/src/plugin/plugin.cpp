@@ -246,7 +246,6 @@ std::shared_ptr<ov::Model> Plugin::clone_and_transform_model(const std::shared_p
 
     auto cloned_model = model->clone();
     OPENVINO_ASSERT(cloned_model != nullptr, "[GPU] Failed to clone model!");
-    ov::pass::ConvertGGUFFileWeights().run_on_model(cloned_model);
 
     // Here we create a copy of the config to finalize it and ensure that transformation pipe can use correct options values
     // This is manily needed to correctly update lower level properties when higher level option is set by user

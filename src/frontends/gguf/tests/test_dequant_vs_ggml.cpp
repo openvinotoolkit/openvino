@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <limits>
 #include <sstream>
 #include <string>
@@ -41,6 +42,7 @@
 #include "openvino/runtime/compilation_context.hpp"
 #include "openvino/runtime/core.hpp"
 #include "openvino/runtime/iplugin.hpp"
+#include "openvino/runtime/properties.hpp"
 #include "quant/gguf.hpp"
 #include "quant/weights.hpp"
 
@@ -358,26 +360,48 @@ TEST(GGUFDequant, FileWeightSelectsCompatibilityGroupsFromReorderedRowFragments)
                  ov::Exception);
 }
 
-void check_file_weight_query_and_compile(ov::Core& core, const std::string& device) {
-    std::vector<uint8_t> payload(34, 3);
-    payload[0] = 0;
-    payload[1] = 0x38;
-    auto bytes = ov::op::v0::Constant::create(ov::element::u8, {payload.size()}, payload);
+void check_file_weight_query_and_compile(ov::Core& core,
+                                        const std::string& device,
+                                        const ov::AnyMap& cache_config = {}) {
+    constexpr size_t rows = 64;
+    constexpr size_t columns = 128;
+    const ov::Shape weight_shape{rows, columns};
+    std::vector<uint8_t> payload(rows * (columns / 32) * 34, 3);
+    for (size_t block = 0; block < payload.size(); block += 34) {
+        payload[block] = 0;
+        payload[block + 1] = 0x38;
+    }
+    auto bytes = std::make_shared<ov::op::v0::Constant>(ov::element::gguf_q8_0, weight_shape, payload.data());
     auto weight = std::make_shared<ov::op::internal::GGUFFileWeight>(bytes,
-                                                                     ov::Shape{1, 32},
+                                                                     weight_shape,
                                                                      GGUF_TYPE_Q8_0,
                                                                      "blk.0.ffn_down.weight");
-    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 32});
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, columns});
     auto projection = std::make_shared<ov::op::v0::MatMul>(input, weight, false, true);
     projection->set_friendly_name("projection");
     auto model = std::make_shared<ov::Model>(ov::OutputVector{projection}, ov::ParameterVector{input});
     EXPECT_EQ(core.query_model(model, device).count("projection"), 1);
     EXPECT_EQ(projection->get_input_node_shared_ptr(1), weight);
-    auto request = core.compile_model(model, device).create_infer_request();
-    auto input_tensor = request.get_input_tensor();
-    std::fill_n(input_tensor.data<float>(), 32, 1.f);
-    request.infer();
-    EXPECT_FLOAT_EQ(request.get_output_tensor().data<const float>()[0], 48.f);
+    auto compile_and_infer = [&](bool expect_cache_hit) {
+        auto compiled = core.compile_model(model, device, cache_config);
+        if (!cache_config.empty()) {
+            EXPECT_EQ(compiled.get_property(ov::loaded_from_cache), expect_cache_hit);
+        }
+        auto request = compiled.create_infer_request();
+        auto input_tensor = request.get_input_tensor();
+        std::fill_n(input_tensor.data<float>(), columns, 1.f);
+        request.infer();
+        const auto output = request.get_output_tensor();
+        ASSERT_EQ(output.get_size(), rows);
+        const auto* values = output.data<const float>();
+        for (size_t row = 0; row < rows; ++row) {
+            EXPECT_FLOAT_EQ(values[row], 192.f);
+        }
+    };
+    compile_and_infer(false);
+    if (!cache_config.empty()) {
+        compile_and_infer(true);
+    }
     EXPECT_EQ(projection->get_input_node_shared_ptr(1), weight);
 }
 
@@ -394,6 +418,23 @@ TEST(GGUFDequant, GpuQueriesAndCompilesFileWeightWithoutMutatingModel) {
         }))
         GTEST_SKIP() << "GPU device is not available";
     check_file_weight_query_and_compile(core, "GPU");
+}
+
+TEST(GGUFDequant, GpuReloadsFileWeightFromWeightlessCache) {
+    ov::Core core;
+    const auto devices = core.get_available_devices();
+    if (std::none_of(devices.begin(), devices.end(), [](const auto& device) {
+            return device == "GPU" || device.find("GPU.") == 0;
+        }))
+        GTEST_SKIP() << "GPU device is not available";
+
+    const auto cache_dir = std::filesystem::temp_directory_path() / ov::test::utils::generateTestFilePrefix();
+    ASSERT_TRUE(std::filesystem::create_directory(cache_dir));
+    EXPECT_NO_THROW(check_file_weight_query_and_compile(
+        core,
+        "GPU",
+        {ov::cache_dir(cache_dir.string()), ov::cache_mode(ov::CacheMode::OPTIMIZE_SIZE)}));
+    std::filesystem::remove_all(cache_dir);
 }
 
 // Map the test's ggml type id to the quant-type name string the frontend API expects.
