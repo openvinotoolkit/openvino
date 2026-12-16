@@ -1,0 +1,52 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-16-16-49-00-000-49834255992",
+  "timestamp": "2026-12-16T16:49:00Z",
+  "run_id": "49834255992",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49834255992",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "40834",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40834",
+  "author": "esmirno",
+  "category": "Dependencies",
+  "title": "Docs Python snippets fail: convert_model needs example_input under torch 2.16 default dynamo",
+  "signature": "example_input is required when dynamo=True; pass dynamo=False to use TorchScript.|Dependencies",
+  "signature_hash": "114fc1f4eeeb0820",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Python API tests / Python API tests",
+      "conclusion": "failure",
+      "symptom": "Docs Python snippets step fails in ov_extensions.py: example_input is required when dynamo=True (deterministic, primary failure)"
+    },
+    {
+      "name": "PyTorch Models tests / PyTorch Models tests",
+      "conclusion": "failure",
+      "symptom": "Install deps for HF Transformers/LLM step fails: pip git clone of Parskatt/DaD aborted by GnuTLS recv error (RPC failed, early EOF); separate transient signature 11195d7784997a2f"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Aggregate status job exits 1 because the jobs above failed; no independent error"
+    }
+  ],
+  "key_errors": [
+    "File \"/__w/openvino/openvino/docs/articles_en/assets/snippets/ov_extensions.py\", line 84, in <module>: ov_model = convert_model(input_model=model, extension=[hardtanh_ext])",
+    "File \"/venv/lib/python3.11/site-packages/openvino/tools/ovc/moc_frontend/pytorch_frontend_utils.py\", line 230, in get_pytorch_decoder: raise Error(\"example_input is required when dynamo=True; pass dynamo=False to use TorchScript.\")",
+    "openvino.tools.ovc.error.Error: example_input is required when dynamo=True; pass dynamo=False to use TorchScript.",
+    "Successfully installed ... torch-2.16.0+cpu torchvision-0.29.2+cpu (Docs Python snippets step, pip install -r preprocess/torchvision/requirements.txt)",
+    "Running command git clone --filter=blob:none --quiet https://github.com/Parskatt/DaD.git ...",
+    "error: RPC failed; curl 56 GnuTLS recv error (-54): Error in the pull function.",
+    "fatal: early EOF / fatal: index-pack failed / error: subprocess-exited-with-error"
+  ],
+  "root_cause": "Primary (deterministic): docs/articles_en/assets/snippets/ov_extensions.py calls convert_model() on a torch.nn.Module without example_input. In tools/ovc/openvino/tools/ovc/moc_frontend/pytorch_frontend_utils.py, default_dynamo() returns True for any nn.Module on torch >= 2.16.0.dev0, so get_pytorch_decoder() raises at line 230 because example_input is None. The Docs Python snippets step installs the unpinned torch>=2.7.0 from src/bindings/python/src/openvino/preprocess/torchvision/requirements.txt, which now resolves to torch-2.16.0+cpu. The snippet still assumes the TorchScript default. PR 40834 only changes NPU plugin files (src/plugins/intel_npu) and is not involved; every merge-queue run that installs torch 2.16 hits this. Secondary (transient, independent): the PyTorch Models tests job failed while pip cloned https://github.com/Parskatt/DaD.git for keypoints.txt; GitHub closed the connection mid-fetch (curl 56 GnuTLS recv error, early EOF). A plain rerun normally clears it, but the deterministic Python API tests failure above keeps the run red regardless.",
+  "reproduction_steps": "Primary: create a venv, install torch==2.16.0 (CPU wheel) and the built OpenVINO Python package, then run PYTHONPATH=docs/articles_en/assets python3 docs/articles_en/assets/snippets/main.py (or run docs/articles_en/assets/snippets/ov_extensions.py directly). Secondary: N/A (transient GitHub connection error).",
+  "recommended_actions": [
+    "Fix docs snippet: update the convert_model call in docs/articles_en/assets/snippets/ov_extensions.py to pass example_input (torch.export path) and verify the aten::hardtanh ConversionExtension still matches the exported graph; note TorchScript is removed in torch 2.16, so dynamo=False is not a reliable fallback.",
+    "Alternative unblock: bound torch in src/bindings/python/src/openvino/preprocess/torchvision/requirements.txt (e.g. torch<2.16) so the docs snippet job keeps the TorchScript default until the snippet is migrated.",
+    "Notify docs snippets and Python API / PyTorch frontend owners that the Docs Python snippets step is failing on every merge-queue run since torch 2.16.0 was released.",
+    "The PyTorch Models git-clone failure needs no code action; the existing rerunner string GnuTLS recv error already covers it."
+  ],
+  "prevention_strategies": "Bound or pin torch in the docs/preprocess requirements and add a CI check that exercises doc snippets against the newest torch before the default conversion path changes. Prefer pinning git-based pip requirements (keypoints.txt) to a mirror or cache to avoid direct GitHub clones.",
+  "historical_context": "Pattern 114fc1f4eeeb0820 was first recorded 2026-12-16T15:33Z (run 49825171343, PR 40834) and again at 16:12Z (run 49823844440, PR 41157); this run is the 3rd occurrence in about 75 minutes, so escalation threshold (3 in 12h) is reached. Pattern 11195d7784997a2f (GnuTLS recv error during git clone of Shiaoming/ALIKED) was first seen 2026-12-15T16:09Z in run 49568228932; this is its 2nd occurrence. Run attempt 2 of this workflow run had already started and its Python API tests job failed again with the same snippet error at 16:44Z."
+}
