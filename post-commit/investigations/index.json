@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 239,
+  "total": 240,
   "entries": [
     {
       "investigation_id": "2026-09-23-19-32-29-000-35899229472",
@@ -2444,6 +2444,17 @@
       "category": "Code Issue",
       "signature_hash": "84bb750d9a41099b",
       "commit_sha": "44cc44d59a39f61f33420a0bdc882a17d126f52b"
+    },
+    {
+      "investigation_id": "2026-12-16-11-19-26-000-49780679389",
+      "run_id": "49780679389",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49780679389",
+      "workflow_name": "Android",
+      "timestamp": "2026-12-16T11:19:26Z",
+      "title": "Android x64/arm64 builds fail to store artifacts: No space left on device on shared build-artifacts mount",
+      "category": "Infrastructure",
+      "signature_hash": "20bacf1a347a0b94",
+      "commit_sha": "6d8e384e361095774ea41f703f26282aba5c7418"
     }
   ]
 }

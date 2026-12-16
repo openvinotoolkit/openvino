@@ -1,0 +1,53 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-16-11-19-26-000-49780679389",
+  "timestamp": "2026-12-16T11:19:26Z",
+  "run_id": "49780679389",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49780679389",
+  "workflow_name": "Android",
+  "commit_sha": "6d8e384e361095774ea41f703f26282aba5c7418",
+  "pr_number": "41011",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41011",
+  "author": null,
+  "category": "Infrastructure",
+  "title": "Android x64/arm64 builds fail to store artifacts: No space left on device on shared build-artifacts mount",
+  "signature": "Failed to copy build artifacts: [Errno 28] No space left on device on shared build-artifacts mount|Infrastructure",
+  "signature_hash": "20bacf1a347a0b94",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build x64",
+      "conclusion": "failure",
+      "symptom": "Store artifacts step fails with Errno 28 ENOSPC copying openvino_package.tar.gz, openvino_tests.tar.gz and manifest.yml to /mount/build-artifacts/.../public_android_x64_release, then FileNotFoundError writing workflow_link.txt"
+    },
+    {
+      "name": "Build arm64",
+      "conclusion": "failure",
+      "symptom": "Store artifacts step fails with Errno 28 ENOSPC copying openvino_package.tar.gz to /mount/build-artifacts/.../public_android_arm64_release, then FileNotFoundError writing workflow_link.txt"
+    },
+    {
+      "name": "ci/gha_overall_status_android",
+      "conclusion": "failure",
+      "symptom": "Overall status check exits 1 because the upstream Build x64 and Build arm64 jobs failed"
+    }
+  ],
+  "key_errors": [
+    "12-16-2026 11:12:10 __main__ ERROR Failed to copy /__w/openvino/openvino/build/openvino_package.tar.gz: [Errno 28] No space left on device: '/mount/build-artifacts/dldt/master/commit/6d8e384e361095774ea41f703f26282aba5c7418/public_android_x64_release'",
+    "12-16-2026 11:12:10 __main__ ERROR Failed to copy /__w/openvino/openvino/build/openvino_tests.tar.gz: [Errno 28] No space left on device: '/mount/build-artifacts/dldt/master/commit/6d8e384e361095774ea41f703f26282aba5c7418/public_android_x64_release'",
+    "12-16-2026 11:12:10 __main__ ERROR Failed to copy /home/runner/_work/openvino/openvino/openvino/manifest.yml: [Errno 28] No space left on device: '/mount/build-artifacts/dldt/master/commit/6d8e384e361095774ea41f703f26282aba5c7418/public_android_x64_release'",
+    "12-16-2026 11:11:41 __main__ ERROR Failed to copy /__w/openvino/openvino/build/openvino_package.tar.gz: [Errno 28] No space left on device: '/mount/build-artifacts/dldt/master/commit/6d8e384e361095774ea41f703f26282aba5c7418/public_android_arm64_release'",
+    "FileNotFoundError: [Errno 2] No such file or directory: '/mount/build-artifacts/dldt/master/commit/6d8e384e361095774ea41f703f26282aba5c7418/public_android_x64_release/workflow_link.txt'",
+    "##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "Both Android build jobs compiled, packaged (tar + pigz) and uploaded their intermediate artifacts successfully. The failure occurs only in the final 'Store artifacts to a shared drive' step (.github/actions/store_artifacts/store_artifacts.py, --storage_root /mount/build-artifacts). Every copy into /mount/build-artifacts/dldt/master/commit/<sha>/public_android_*_release returned ENOSPC, meaning the shared build-artifacts storage target was out of capacity at about 11:11 UTC. The script then tried to write workflow_link.txt into a destination directory that was never created, which raised the secondary FileNotFoundError. The same signature was recorded four times on 2026-11-04 (pattern 20bacf1a347a0b94) across Android, Linux Ubuntu 24.04 and Windows. The runner's local df at 11:06 UTC reported 546G available on the /mount overlay, so the exhausted resource is most likely the remote shared artifact backend or its quota, which the runner cannot inspect. That attribution is inferred from the recurring signature, not measured. The commit's GPU RoPE change is not implicated: the GPU plugin compiled successfully in cmake --build.",
+  "reproduction_steps": "N/A - the failure depends on free space on the external shared build-artifacts storage at run time and cannot be reproduced by re-running the same code locally. To confirm, check capacity and quota of the backend mounted at /mount/build-artifacts around 2026-12-16T11:11 UTC.",
+  "recommended_actions": [
+    "Free space on the shared build-artifacts storage backend (prune old or expired directories under dldt/master/commit/) or increase its capacity or quota.",
+    "Add a scheduled retention job that removes artifact directories for commits older than N days on the shared mount, across branches and platforms.",
+    "Add a disk-space pre-check or alert in .github/actions/store_artifacts that fails early with one clear message, instead of failing every build job at the same time.",
+    "Make store_artifacts.py create the destination directory before copying, and stop on the first ENOSPC, so it does not leave a partial directory behind that causes the secondary FileNotFoundError.",
+    "Re-run the Android workflow for this commit once the storage backend has free space. No code change is required."
+  ],
+  "prevention_strategies": "Monitor free space on the shared build-artifacts storage and add retention or cleanup so it does not reach capacity. Centralize the disk-full check in the store_artifacts action so one storage exhaustion event is diagnosed once instead of per platform.",
+  "historical_context": "Fifth occurrence of the shared-storage 'No space left on device' signature (pattern 20bacf1a347a0b94). Previous occurrences were on 2026-11-04 for commit 98a58dac99b6dda19f91cf7f06158c1644a5c820: Android x64/arm64 (investigation 2026-11-04-22-24-44-391-41921789891), Linux Ubuntu 24.04 (2026-11-04-22-36-17-481-41921791947), Windows VS2022 Release (2026-11-04-23-01-00-000-41921791744) and Windows VS2022 Debug (2026-11-04-23-16-18-000-41921791285). Those records show that the outage affected multiple platforms at once. This run is the first recorded occurrence for commit 6d8e384e361095774ea41f703f26282aba5c7418."
+}
