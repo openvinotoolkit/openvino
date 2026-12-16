@@ -1,0 +1,19 @@
+{
+  "schema_version": "1.0",
+  "signature": "example_input is required when dynamo=True; pass dynamo=False to use TorchScript.|Dependencies",
+  "signature_hash": "114fc1f4eeeb0820",
+  "title": "Docs Python snippet ov_extensions.py fails: convert_model requires example_input once torch 2.16 defaults to dynamo",
+  "category": "Dependencies",
+  "count": 1,
+  "first_seen": "2026-12-16T15:31:34Z",
+  "last_seen": "2026-12-16T15:31:34Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/49826392296"
+  ],
+  "affected_commits": [
+    "dbb05e983403c870b00359cf81cdbd5cc8e95568"
+  ],
+  "recent_timestamps": [
+    "2026-12-16T15:31:34Z"
+  ]
+}
