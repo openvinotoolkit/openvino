@@ -129,3 +129,26 @@ TEST(inplace_alias_conflict_f6_f13, F6_external_buffer_root_types) {
     EXPECT_FALSE(program_helpers::is_external_buffer_root(prog->get_node("e")));
 }
 
+
+// S1: after the oneDNN freeze only reorders that keep the data type can become views (remove_redundant_reorders needs
+// layout::compatible() or the fsv16 -> bfyx spatial-1 case, and both require identical data types). A converting reorder always
+// computes, so treating it as a view would reject safe sums.
+TEST(inplace_alias_conflict_f6_f13, S1_post_freeze_reorder_candidate_requires_same_data_type) {
+    auto& engine = get_test_engine();
+    topology t;
+    t.add(input_layout("in", layout{kShape, data_types::f16, format::bfyx}));
+    t.add(activation("D", input_info("in"), activation_func::relu));
+    t.add(reorder("r_same", input_info("D"), layout{kShape, data_types::f16, format::bfyx}));
+    t.add(reorder("r_conv", input_info("D"), layout{kShape, data_types::f32, format::bfyx}));
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::custom_outputs(std::vector<std::string>{"r_same", "r_conv"}));
+    auto prog = program::build_program(engine, t, config, false, /*no_optimizations=*/true);
+    const auto& r_same = prog->get_node("r_same");
+    const auto& r_conv = prog->get_node("r_conv");
+    ASSERT_FALSE(r_same.can_be_optimized());
+    ASSERT_FALSE(r_conv.can_be_optimized());
+    EXPECT_FALSE(program_helpers::is_buffer_view_of_input0(r_same, program_helpers::view_resolution::settled_only));
+    EXPECT_TRUE(program_helpers::is_buffer_view_of_input0(r_same, program_helpers::view_resolution::include_post_freeze_candidates));
+    EXPECT_FALSE(program_helpers::is_buffer_view_of_input0(r_conv, program_helpers::view_resolution::include_post_freeze_candidates))
+        << "a data-type converting reorder is never a view";
+}
