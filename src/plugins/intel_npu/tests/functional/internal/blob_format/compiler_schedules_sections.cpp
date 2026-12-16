@@ -2,197 +2,266 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-// #include "hsm_format/compiler_schedules_sections.hpp"
+#include "hsm_format/compiler_schedules_sections.hpp"
 
-// #include <gtest/gtest.h>
+#include <gtest/gtest.h>
 
-// #include <memory>
-// #include <sstream>
-// #include <string>
-// #include <unordered_map>
+#include <memory>
+#include <sstream>
+#include <string>
 
-// #include "common/functions.hpp"
-// #include "common/npu_test_env_cfg.hpp"
-// #include "intel_npu/utils/utils.hpp"
-// #include "openvino/core/model_util.hpp"
-// #include "openvino/core/rt_info/weightless_caching_attributes.hpp"
-// #include "openvino/core/shape.hpp"
-// #include "openvino/core/type/element_type.hpp"
-// #include "openvino/op/add.hpp"
-// #include "openvino/op/parameter.hpp"
-// #include "openvino/util/codec_xor.hpp"
-// #include "shared_test_classes/base/ov_behavior_test_utils.hpp"
+#include "common/functions.hpp"
+#include "common/npu_test_env_cfg.hpp"
+#include "common_test_utils/test_assertions.hpp"
+#include "compiler_impl.hpp"
+#include "intel_npu/common/icompiler_adapter.hpp"
+#include "intel_npu/config/options.hpp"
+#include "intel_npu/utils/utils.hpp"
+#include "openvino/core/model_util.hpp"
+#include "openvino/core/rt_info/weightless_caching_attributes.hpp"
+#include "openvino/core/shape.hpp"
+#include "openvino/core/type/element_type.hpp"
+#include "openvino/op/add.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/util/codec_xor.hpp"
+#include "plugin_compiler_adapter.hpp"
+#include "shared_test_classes/base/ov_behavior_test_utils.hpp"
 
-// namespace {
+using namespace ::intel_npu;
+using testing::_;
 
-// // duplicate from tests/functional/behavior/weights_separation.hpp
-// // should we move it to common/utils?
-// std::shared_ptr<ov::Model> createTestModelWithWCA() {
-//     using namespace ov;
+namespace {
 
-//     constexpr auto precision = element::f32;
-//     const float weightsValue = 1.0f;
-//     auto weights = std::make_shared<op::v0::Constant>(precision, Shape{5}, std::vector<float>{weightsValue});
-//     auto input = std::make_shared<op::v0::Parameter>(precision, Shape{1});
-//     auto add = std::make_shared<op::v1::Add>(input, weights);
+// duplicate from tests/functional/behavior/weights_separation.hpp
+// should we move it to common/utils?
+std::shared_ptr<ov::Model> createTestModelWithWCA() {
+    using namespace ov;
 
-//     weights->set_friendly_name("weights");
-//     input->set_friendly_name("input");
-//     add->set_friendly_name("add");
+    constexpr auto precision = element::f32;
+    const float weightsValue = 1.0f;
+    auto weights = std::make_shared<op::v0::Constant>(precision, Shape{5}, std::vector<float>{weightsValue});
+    auto input = std::make_shared<op::v0::Parameter>(precision, Shape{1});
+    auto add = std::make_shared<op::v1::Add>(input, weights);
 
-//     weights->get_rt_info()[WeightlessCacheAttribute::get_type_info_static()] =
-//         WeightlessCacheAttribute(weights->get_byte_size(), 0, weights->get_element_type());
+    weights->set_friendly_name("weights");
+    input->set_friendly_name("input");
+    add->set_friendly_name("add");
 
-//     auto model = std::make_shared<ov::Model>(OutputVector{add}, ParameterVector{input}, "Simple with WCA");
-//     ov::util::set_tensors_names(AUTO, *model, {}, {{0, {"add"}}});
-//     return model;
-// }
+    weights->get_rt_info()[WeightlessCacheAttribute::get_type_info_static()] =
+        WeightlessCacheAttribute(weights->get_byte_size(), 0, weights->get_element_type());
 
-// }  // namespace
+    auto model = std::make_shared<ov::Model>(OutputVector{add}, ParameterVector{input}, "Simple with WCA");
+    ov::util::set_tensors_names(AUTO, *model, {}, {{0, {"add"}}});
+    return model;
+}
 
-// namespace ov::test::behavior {
-// using namespace ::intel_npu;
+}  // namespace
 
-// class CompilerSchedulesSectionsTest : public OVPluginTestBase,
-//                                       public testing::WithParamInterface<std::tuple<std::string, ov::AnyMap, bool>> {
-// public:
-//     // maybe we can use SetUpTestSuite() for the compilation part
-//     void SetUp() override {
-//         SKIP_IF_CURRENT_TEST_IS_DISABLED();
-//         std::pair<uint32_t, uint32_t> graphExtMutableCommandListExtPair;
-//         std::string target_device;
-//         ov::AnyMap configuration;
-//         std::tie(target_device, configuration, is_dynamic) = this->GetParam();
-//         zeGraphNpuExtVersion = graphExtMutableCommandListExtPair.first;
-//         zeMutableCommandListExtVersion = graphExtMutableCommandListExtPair.second;
+namespace ov::test::behavior {
 
-//         auto options = std::make_shared<::intel_npu::OptionsDesc>();
-//         options->add<::intel_npu::PLATFORM>();
-//         options->add<::intel_npu::COMPILER_TYPE>();
-//         options->add<::intel_npu::BATCH_MODE>();
-//         options->add<::intel_npu::MODEL_SERIALIZER_VERSION>();
-//         npu_config = std::make_unique<::intel_npu::Config>(options);
-//         for (const auto& [propertyName, propertyValue] : configuration) {
-//             npu_config->update(propertyName, propertyValue.as<std::string>());
-//         }
+class CompilerSchedulesSectionsTest : public OVPluginTestBase, public testing::WithParamInterface<GraphKind> {
+public:
+    // maybe we can use SetUpTestSuite() for the compilation part
+    void SetUp() override {
+        SKIP_IF_CURRENT_TEST_IS_DISABLED();
+        ov::AnyMap configuration;
+        graph_kind = this->GetParam();
 
-//         if (is_dynamic) {
-//             npu_config->update(ov::intel_npu::compilation_mode.name(), "HostCompile_Interpreter");
-//         }
+        auto options = std::make_shared<::intel_npu::OptionsDesc>();
+        options->add<::intel_npu::PLATFORM>();
+        options->add<::intel_npu::COMPILER_TYPE>();
+        options->add<::intel_npu::COMPILATION_MODE>();
+        options->add<::intel_npu::MODEL_SERIALIZER_VERSION>();
+        options->add<::intel_npu::ENABLE_WEIGHTLESS>();
+        options->add<::intel_npu::SEPARATE_WEIGHTS_VERSION>();
 
-//         auto zeroInitMock = std::make_shared<::intel_npu::ZeroInitStructsMock>(
-//             ::intel_npu::test_constants::TARGET_ZE_DRIVER_NPU_EXT_VERSION,
-//             intel_npu::test_constants::TARGET_ZE_GRAPH_NPU_EXT_VERSION,
-//             ::intel_npu::test_constants::TARGET_ZE_COMMAND_QUEUE_NPU_EXT_VERSION,
-//             ::intel_npu::test_constants::TARGET_ZE_PROFILING_NPU_EXT_VERSION,
-//             ::intel_npu::test_constants::TARGET_ZE_CONTEXT_NPU_EXT_VERSION,
-//             intel_npu::test_constants::TARGET_ZE_MUTABLE_COMMAND_LIST_EXT_VERSION);
-//         zeroInitStruct = std::reinterpret_pointer_cast<::intel_npu::ZeroInitStructsHolder>(zeroInitMock);
+        auto npu_config = std::make_unique<::intel_npu::Config>(options);
+        npu_config->update(ov::intel_npu::compiler_type.name(), ov::intel_npu::CompilerType::PLUGIN);
+        npu_config->update(ov::intel_npu::platform.name(),
+                           ov::intel_npu::Platform::standardize(
+                               ov::test::utils::getTestsPlatformFromEnvironmentOr(ov::test::utils::DEVICE_NPU)));
+        if (graph_kind == GraphKind::Dynamic) {
+            npu_config->update(ov::intel_npu::compilation_mode.name(), "HostCompile_Interpreter");
+        } else if (graph_kind == GraphKind::Weightless) {
+            npu_config->update(ov::enable_weightless.name(), true);
+            npu_config->update(ov::intel_npu::separate_weights_version.name(), ov::intel_npu::WSVersion::ONE_SHOT);
+        }
 
-//         std::shared_ptr<ICompilerAdapter> compiler;
-//         try {
-//             compiler = npu_config->get<::intel_npu::COMPILER_TYPE>() == ov::intel_npu::CompilerType::DRIVER
-//                            ? std::dynamic_pointer_cast<::intel_npu::ICompilerAdapter>(
-//                                  std::make_shared<::intel_npu::DriverCompilerAdapter>(zeroInitStruct))
-//                            : std::dynamic_pointer_cast<::intel_npu::ICompilerAdapter>(
-//                                  std::make_shared<::intel_npu::PluginCompilerAdapter>(zeroInitStruct,
-//                                                                                       ::intel_npu::makeVCLCompiler()));
-//         } catch (...) {
-//             GTEST_SKIP() << "Couldn't load compiler library";
-//         }
+        ::intel_npu::ZeroTargetVersions targets;
+        auto zeroInitStruct = std::make_shared<::intel_npu::ZeroInitStructsHolder>(targets);
 
-//         graph = compiler->compile(createTestModelWithWCA(), *npu_config, ::intel_npu::AdapterDescriptor{});
+        std::shared_ptr<::intel_npu::ICompilerAdapter> compiler;
+        try {
+            compiler = std::make_shared<::intel_npu::PluginCompilerAdapter>(
+                zeroInitStruct,
+                std::make_shared<::intel_npu::VCLCompilerImpl>(
+                    std::make_shared<::intel_npu::VCLLoader>()->sharedFunctions()));
+        } catch (...) {
+            GTEST_SKIP() << "Couldn't load compiler library";
+        }
 
-//         OVPluginTestBase::SetUp();
-//     }
+        if (graph_kind != GraphKind::Weightless) {
+            graph = compiler->compile(createTestModelWithWCA(), *npu_config, ::intel_npu::AdapterDescriptor{});
+        } else {
+            graph = compiler->compileWS(createTestModelWithWCA(), *npu_config, ::intel_npu::AdapterDescriptor{});
+        }
 
-//     static std::string getTestCaseName(const testing::TestParamInfo<std::tuple<std::string, ov::AnyMap, bool>>& obj)
-//     {
-//         std::string targetDevice;
-//         ov::AnyMap configuration;
-//         bool is_dynamic;
-//         std::tie(targetDevice, configuration, is_dynamic) = obj.param;
-//         std::replace(targetDevice.begin(), targetDevice.end(), ':', '.');
-//         std::ostringstream result;
-//         result << "targetDevice=" << targetDevice << "_";
-//         result << "targetPlatform=" << ov::test::utils::getTestsPlatformFromEnvironmentOr(targetDevice) << "_";
-//         if (!configuration.empty()) {
-//             for (auto& configItem : configuration) {
-//                 result << "configItem=" << configItem.first << "_";
-//                 configItem.second.print(result);
-//             }
-//         }
-//         result << "_isDynamic=" << is_dynamic;
-//         return result.str();
-//     }
+        OVPluginTestBase::SetUp();
+    }
 
-// protected:
-//     std::shared_ptr<IGraph> graph;
-//     bool is_dynamic;
-// };
+    static std::string getTestCaseName(const testing::TestParamInfo<GraphKind>& obj) {
+        GraphKind graph_kind = obj.param;
+        std::string graph_kind_string;
 
-// using ELFMainScheduleSectionTest = CompilerSchedulesSectionsTest;
+        switch (graph_kind) {
+        case GraphKind::Weightful:
+            graph_kind_string = "weightful";
+            break;
+        case GraphKind::Weightless:
+            graph_kind_string = "weightless";
+            break;
+        default:
+            graph_kind_string = "dynamic";
+        }
 
-// TEST_P(ELFMainScheduleSectionTest, DecryptThrowsIfSectionHasGraph) {
-//     const auto section = std::make_shared<ELFMainScheduleSection>(graph);
-//     OV_EXPECT_THROW(section->decrypt(ov::util::codec_xor), ov::Exception, _);
-// }
+        return "graphKind=" + graph_kind_string;
+    }
 
-// TEST_P(ELFMainScheduleSectionTest, GetScheduleThrowsIfSectionHasGraph) {
-//     const auto section = std::make_shared<ELFMainScheduleSection>(graph);
-//     OV_EXPECT_THROW(section->get_schedule(), ov::Exception, _);
-// }
+protected:
+    std::shared_ptr<IGraph> graph;
+    GraphKind graph_kind;
+};
 
-// TEST_P(ELFMainScheduleSectionTest, GetIndividualRuntimeRequirements) {
-//     const auto section = std::make_shared<ELFMainScheduleSection>(graph);
-//     std::optional<std::string> requirements;
-//     OV_ASSERT_NO_THROW(requirements = section->get_individual_runtime_requirements());
-//     ASSERT_TRUE(requirements.has_value());
-//     ASSERT_TRUE(requirements->size() >= 2);
-//     ASSERT_EQ(requirements->front(), '[');
-//     ASSERT_EQ(requirements->back(), ']');
-// }
+using ELFMainScheduleSectionTest = CompilerSchedulesSectionsTest;
 
-// TEST_P(ELFMainScheduleSectionTest, GetIndividualRuntimeRequirementsInvalidState) {
-//     const auto section = std::make_shared<ELFMainScheduleSection>(ov::Tensor());
-//     OV_EXPECT_THROW(section->get_individual_runtime_requirements(), ov::Exception, _);
-// }
+TEST_P(ELFMainScheduleSectionTest, DecryptThrowsIfSectionHasGraph) {
+    const auto section = std::make_shared<ELFMainScheduleSection>(graph);
+    OV_EXPECT_THROW(section->decrypt(ov::util::codec_xor), ov::Exception, _);
+}
 
-// TEST_P(ELFMainScheduleSectionTest, SetGraph) {
-//     const auto section = std::make_shared<ELFMainScheduleSection>(graph);
-//     OV_ASSERT_NO_THROW(section->set_graph(graph));
-//     std::optional<std::string> requirements;
-//     OV_ASSERT_NO_THROW(requirements = section->get_individual_runtime_requirements());
-//     ASSERT_TRUE(requirements.has_value());
-// }
+TEST_P(ELFMainScheduleSectionTest, GetScheduleThrowsIfSectionHasGraph) {
+    const auto section = std::make_shared<ELFMainScheduleSection>(graph);
+    OV_EXPECT_THROW(section->get_schedule(), ov::Exception, _);
+}
 
-// TEST_P(ELFMainScheduleSectionTest, SetGraphFailures) {
-//     const auto section = std::make_shared<ELFMainScheduleSection>(graph);
-//     OV_EXPECT_THROW(section->set_graph(graph), ov::Exception, _);
-//     OV_EXPECT_THROW(section->set_graph(nullptr), ov::Exception, _);
-// }
+TEST_P(ELFMainScheduleSectionTest, GetIndividualRuntimeRequirements) {
+    const auto section = std::make_shared<ELFMainScheduleSection>(graph);
+    std::optional<std::string> requirements;
+    OV_ASSERT_NO_THROW(requirements = section->get_individual_runtime_requirements());
+    ASSERT_TRUE(requirements.has_value());
+    ASSERT_TRUE(requirements->size() >= 2);
+    ASSERT_EQ(requirements->front(), '[');
+    ASSERT_EQ(requirements->back(), ']');
+}
 
-// using InitSchedulesSectionTest = CompilerSchedulesSectionsTest;
+TEST_P(ELFMainScheduleSectionTest, GetIndividualRuntimeRequirementsInvalidState) {
+    const auto section = std::make_shared<ELFMainScheduleSection>(ov::Tensor());
+    OV_EXPECT_THROW(section->get_individual_runtime_requirements(), ov::Exception, _);
+}
 
-// }  // namespace ov::test::behavior
+TEST_P(ELFMainScheduleSectionTest, SetGraph) {
+    const auto section = std::make_shared<ELFMainScheduleSection>(graph);
 
-// using namespace ov::test::behavior;
+    std::optional<std::string> requirements;
+    OV_ASSERT_NO_THROW(requirements = section->get_individual_runtime_requirements());
+    ASSERT_TRUE(requirements.has_value());
 
-// // TODO do we need these configs?
+    OV_ASSERT_NO_THROW(section->set_graph(graph));
+    ASSERT_EQ(requirements, section->get_individual_runtime_requirements());
+}
 
-// const std::vector<ov::AnyMap> emptyConfig = {{}};
+TEST_P(ELFMainScheduleSectionTest, SetNullptrGraph) {
+    const auto section = std::make_shared<ELFMainScheduleSection>(graph);
+    OV_EXPECT_THROW(section->set_graph(nullptr), ov::Exception, _);
+}
 
-// const std::vector<ov::AnyMap> weightsSeparationConfig = {
-//     {{ov::intel_npu::compiler_type.name(), ov::intel_npu::CompilerType::PLUGIN}, {ov::enable_weightless.name(),
-//     true}}};
+using DynamicScheduleSectionTest = CompilerSchedulesSectionsTest;
 
-// const std::vector<ov::AnyMap> nonWeightsSeparationConfig = {
-//     {{ov::intel_npu::compiler_type.name(), ov::intel_npu::CompilerType::PLUGIN},
-//      {ov::enable_weightless.name(), false}}};
+TEST_P(DynamicScheduleSectionTest, DecryptThrowsIfSectionHasGraph) {
+    const auto section = std::make_shared<DynamicScheduleSection>(graph);
+    OV_EXPECT_THROW(section->decrypt(ov::util::codec_xor), ov::Exception, _);
+}
 
-// INSTANTIATE_TEST_SUITE_P(smoke_BehaviorTest,
-//                          CompilerSchedulesSectionsTest,
-//                          ::testing::Combine(::testing::Values(ov::test::utils::DEVICE_NPU),
-//                                             ::testing::ValuesIn(emptyConfig),
-//                                             ::testing::ValuesIn(std::vector<bool>{true, false})),
-//                          CompilerSchedulesSectionsTest::getTestCaseName);
+TEST_P(DynamicScheduleSectionTest, GetScheduleThrowsIfSectionHasGraph) {
+    const auto section = std::make_shared<DynamicScheduleSection>(graph);
+    OV_EXPECT_THROW(section->get_schedule(), ov::Exception, _);
+}
+
+TEST_P(DynamicScheduleSectionTest, GetIndividualRuntimeRequirements) {
+    const auto section = std::make_shared<DynamicScheduleSection>(graph);
+    std::optional<std::string> requirements;
+    OV_ASSERT_NO_THROW(requirements = section->get_individual_runtime_requirements());
+    ASSERT_FALSE(requirements.has_value());
+}
+
+TEST_P(DynamicScheduleSectionTest, GetIndividualRuntimeRequirementsInvalidState) {
+    const auto section = std::make_shared<DynamicScheduleSection>(ov::Tensor());
+    OV_EXPECT_THROW(section->get_individual_runtime_requirements(), ov::Exception, _);
+}
+
+TEST_P(DynamicScheduleSectionTest, SetGraph) {
+    const auto section = std::make_shared<DynamicScheduleSection>(graph);
+    OV_ASSERT_NO_THROW(section->set_graph(graph));
+
+    std::optional<std::string> requirements;
+    OV_ASSERT_NO_THROW(requirements = section->get_individual_runtime_requirements());
+    ASSERT_FALSE(requirements.has_value());
+}
+
+TEST_P(DynamicScheduleSectionTest, SetNullptrGraph) {
+    const auto section = std::make_shared<DynamicScheduleSection>(graph);
+    OV_EXPECT_THROW(section->set_graph(nullptr), ov::Exception, _);
+}
+
+using ELFInitSchedulesSectionTest = CompilerSchedulesSectionsTest;
+
+TEST_P(ELFInitSchedulesSectionTest, DecryptThrowsIfSectionHasGraph) {
+    const auto section = std::make_shared<ELFInitSchedulesSection>(graph);
+    OV_EXPECT_THROW(section->decrypt(ov::util::codec_xor), ov::Exception, _);
+}
+
+TEST_P(ELFInitSchedulesSectionTest, GetSchedulesThrowsIfSectionHasGraph) {
+    const auto section = std::make_shared<ELFInitSchedulesSection>(graph);
+    OV_EXPECT_THROW(section->get_schedules(), ov::Exception, _);
+}
+
+TEST_P(ELFInitSchedulesSectionTest, GetIndividualRuntimeRequirements) {
+    auto section = std::make_shared<ELFInitSchedulesSection>(graph);
+    std::optional<std::string> requirements;
+    OV_ASSERT_NO_THROW(requirements = section->get_individual_runtime_requirements());
+    ASSERT_FALSE(requirements.has_value());
+
+    section = std::make_shared<ELFInitSchedulesSection>(std::vector<ov::Tensor>{});
+    OV_ASSERT_NO_THROW(requirements = section->get_individual_runtime_requirements());
+    ASSERT_FALSE(requirements.has_value());
+}
+
+TEST_P(ELFInitSchedulesSectionTest, SetGraph) {
+    const auto section = std::make_shared<ELFInitSchedulesSection>(graph);
+    OV_ASSERT_NO_THROW(section->set_graph(graph));
+
+    std::optional<std::string> requirements;
+    OV_ASSERT_NO_THROW(requirements = section->get_individual_runtime_requirements());
+    ASSERT_FALSE(requirements.has_value());
+}
+
+TEST_P(ELFInitSchedulesSectionTest, SetNullptrGraph) {
+    const auto section = std::make_shared<ELFInitSchedulesSection>(graph);
+    OV_EXPECT_THROW(section->set_graph(nullptr), ov::Exception, _);
+}
+
+}  // namespace ov::test::behavior
+
+INSTANTIATE_TEST_SUITE_P(smoke_BehaviorTest,
+                         ELFMainScheduleSectionTest,
+                         ::testing::Values(GraphKind::Weightful),
+                         CompilerSchedulesSectionsTest::getTestCaseName);
+INSTANTIATE_TEST_SUITE_P(smoke_BehaviorTest,
+                         DynamicScheduleSectionTest,
+                         ::testing::Values(GraphKind::Dynamic),
+                         CompilerSchedulesSectionsTest::getTestCaseName);
+INSTANTIATE_TEST_SUITE_P(smoke_BehaviorTest,
+                         ELFInitSchedulesSectionTest,
+                         ::testing::Values(GraphKind::Weightless),
+                         CompilerSchedulesSectionsTest::getTestCaseName);

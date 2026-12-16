@@ -90,7 +90,6 @@ void ELFMainScheduleSection::encode(const ov::runtime::hsm::SectionSink& sink) c
 
 void ELFMainScheduleSection::set_graph(const std::shared_ptr<IGraph>& graph) {
     OPENVINO_ASSERT(graph, NULL_GRAPH_MESSAGE);
-    OPENVINO_ASSERT(std::holds_alternative<ov::Tensor>(m_graph_or_schedule), INVALID_STATE_MESSAGE);
     m_graph_or_schedule = graph;
 }
 
@@ -234,7 +233,6 @@ void ELFInitSchedulesSection::encode(const ov::runtime::hsm::SectionSink& sink) 
 void ELFInitSchedulesSection::set_graph(const std::shared_ptr<IGraph>& weightless_graph) {
     OPENVINO_ASSERT(weightless_graph, NULL_GRAPH_MESSAGE);
     OPENVINO_ASSERT(weightless_graph->get_kind() == GraphKind::Weightless);
-    OPENVINO_ASSERT(std::holds_alternative<std::vector<ov::Tensor>>(m_graph_or_schedules), INVALID_STATE_MESSAGE);
     m_graph_or_schedules = weightless_graph;
 }
 
