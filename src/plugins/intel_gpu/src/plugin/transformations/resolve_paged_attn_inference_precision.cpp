@@ -36,13 +36,20 @@ ov::element::Type activation_type(const std::shared_ptr<ov::Node>& op) {
 ResolvePagedAttnInferencePrecision::ResolvePagedAttnInferencePrecision(std::function<void(const ov::element::Type&)> on_resolved)
     : m_on_resolved(std::move(on_resolved)) {}
 
-bool ResolvePagedAttnInferencePrecision::run_on_model(const std::shared_ptr<ov::Model>& model) {
-    for (const auto& op : model->get_ordered_ops()) {
+ov::element::Type get_paged_ops_activation_type(const ov::Model& model) {
+    for (const auto& op : model.get_ordered_ops()) {
         const auto type = activation_type(op);
         if (type.is_static()) {
-            m_on_resolved(type);
-            break;
+            return type;
         }
+    }
+    return ov::element::dynamic;
+}
+
+bool ResolvePagedAttnInferencePrecision::run_on_model(const std::shared_ptr<ov::Model>& model) {
+    const auto type = get_paged_ops_activation_type(*model);
+    if (type.is_static()) {
+        m_on_resolved(type);
     }
     return false;
 }

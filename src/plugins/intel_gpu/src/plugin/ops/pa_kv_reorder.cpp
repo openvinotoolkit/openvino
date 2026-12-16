@@ -12,6 +12,7 @@
 #include "intel_gpu/primitives/paged_attention.hpp"
 #include "openvino/core/model.hpp"
 #include "openvino/runtime/internal_properties.hpp"
+#include "plugin/transformations/resolve_paged_attn_inference_precision.hpp"
 
 namespace ov {
 namespace op {
@@ -54,7 +55,18 @@ static void CreatePA_KV_ReorderOp(ProgramBuilder& p, const std::shared_ptr<ov::o
     // ConvertPagedAttnInputs rewrites to i8/u8 for RemoteTensor compatibility even when the
     // underlying cache layout is packed u4.
     const auto cache_type = config.get_kv_cache_precision();
-    const auto infer_precision = config.get_inference_precision();
+    // The scale/zp of a compressed cache are stored in the activation type the kernels see. In ACCURACY mode the inference
+    // precision is dynamic, so take that type from the paged ops of the final model, as ResolvePagedAttnInferencePrecision does.
+    auto infer_precision = config.get_inference_precision();
+    if (infer_precision == ov::element::dynamic) {
+        if (const auto model = p.get_model()) {
+            infer_precision = get_paged_ops_activation_type(*model);
+        }
+    }
+    OPENVINO_ASSERT(infer_precision.is_static() || !is_compressed_cache_type(cache_type),
+                    "[GPU] pa_kv_reorder: can't resolve the activation type for the scale/zp of a compressed KV cache (",
+                    cache_type,
+                    "): the inference precision is dynamic and the model has no paged op to take it from");
     const auto key_cache_quant_mode = config.get_key_cache_quant_mode();
 
     prim.cache_dt = cldnn::element_type_to_data_type(cache_type);

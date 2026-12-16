@@ -505,6 +505,24 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                          PagedStateTableAccuracyTest,
                          testing::Combine(testing::Values(StateOp::CONV, StateOp::GDN, StateOp::SSM), testing::Values(ov::element::f16, ov::element::f32)));
 
+// pa_kv_reorder and ResolvePagedAttnInferencePrecision take the activation type of a model from its paged ops.
+TEST(PagedOpsActivationTypeTest, FollowsTheActivationInputOfThePagedOp) {
+    for (const auto type : {ov::element::f16, ov::element::f32, ov::element::bf16}) {
+        EXPECT_EQ(ov::intel_gpu::get_paged_ops_activation_type(*create_xattention_paged_attention_model(false, type)), type);
+        for (const auto op : {StateOp::CONV, StateOp::GDN, StateOp::SSM}) {
+            std::shared_ptr<v0::Parameter> state_table;
+            const auto model = create_state_op_model(op, type, state_table);
+            EXPECT_EQ(ov::intel_gpu::get_paged_ops_activation_type(*model), type);
+        }
+    }
+}
+
+TEST(PagedOpsActivationTypeTest, IsDynamicWithoutPagedOps) {
+    const auto input = std::make_shared<v0::Parameter>(element::f16, PartialShape{-1, 8});
+    const auto model = std::make_shared<Model>(OutputVector{input}, ParameterVector{input});
+    EXPECT_EQ(ov::intel_gpu::get_paged_ops_activation_type(*model), ov::element::dynamic);
+}
+
 static std::optional<ov::Shape> infer_reshape(const ov::Shape& data_shape, const std::vector<int64_t>& target, bool special_zero) {
     try {
         const auto data = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, data_shape);

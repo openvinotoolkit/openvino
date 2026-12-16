@@ -9,7 +9,16 @@
 #include "openvino/core/type/element_type.hpp"
 #include "openvino/pass/pass.hpp"
 
+namespace ov {
+class Model;
+}  // namespace ov
+
 namespace ov::intel_gpu {
+
+/// The activation type the paged ops of a model run in: the key of PagedAttentionExtension, input_embeds of
+/// PagedCausalConv1D, the query of PagedGatedDeltaNet or x of PagedSelectiveSSM. The first paged op with a static type
+/// wins (a hybrid model has one activation type). Returns `dynamic` when the model has no such op.
+ov::element::Type get_paged_ops_activation_type(const ov::Model& model);
 
 /// Finds the activation type the paged ops of a model run in, once the model has its final types.
 ///
@@ -19,9 +28,8 @@ namespace ov::intel_gpu {
 /// This pass reports that type to `on_resolved`, so that both agree. It runs right before ConvertPagedAttnInputs,
 /// after ConvertPrecision, so unsupported types are already converted.
 ///
-/// The activation input is the key of PagedAttentionExtension, input_embeds of PagedCausalConv1D, the query of
-/// PagedGatedDeltaNet and x of PagedSelectiveSSM. The first paged op with a static type wins (a hybrid model has one
-/// activation type). The model is not changed; `on_resolved` is not called when no such op is found.
+/// The type is get_paged_ops_activation_type(). The model is not changed; `on_resolved` is not called when no such op is
+/// found.
 class ResolvePagedAttnInferencePrecision : public ov::pass::ModelPass {
 public:
     OPENVINO_MODEL_PASS_RTTI("ResolvePagedAttnInferencePrecision");
