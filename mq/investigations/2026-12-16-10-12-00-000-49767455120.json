@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-16-10-12-00-000-49767455120",
+  "timestamp": "2026-12-16T10:12:00Z",
+  "run_id": "49767455120",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49767455120",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Debug)",
+  "pr_number": "39755",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/39755",
+  "author": "AndreyPavlenko",
+  "category": "Code Issue",
+  "title": "Build fails: undeclared OV_CAPTURE_CPY_AND_THIS lambda capture (fuse_moe_scatter_reduce.cpp)",
+  "signature": "'OV_CAPTURE_CPY_AND_THIS' was not declared in this scope|Code Issue",
+  "signature_hash": "dd17ac9a421ab56a",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build / Build",
+      "conclusion": "failure",
+      "symptom": "MSVC fails to compile intel_gpu fuse_moe_scatter_reduce.cpp: C3481 OV_CAPTURE_CPY_AND_THIS lambda capture variable not found, cascading C3493/C2326 errors; ninja stopped"
+    },
+    {
+      "name": "ci/gha_overall_status_windows_debug",
+      "conclusion": "failure",
+      "symptom": "Aggregate status check failed because Build / Build failed"
+    }
+  ],
+  "key_errors": [
+    "src\\plugins\\intel_gpu\\src\\plugin\\transformations\\fuse_moe_scatter_reduce.cpp(40): error C3481: 'OV_CAPTURE_CPY_AND_THIS': lambda capture variable not found",
+    "fuse_moe_scatter_reduce.cpp(42): error C3493: 'this' cannot be implicitly captured because no default capture mode has been specified",
+    "fuse_moe_scatter_reduce.cpp(46): error C3493: 'data_m' cannot be implicitly captured because no default capture mode has been specified",
+    "ninja: build stopped: subcommand failed."
+  ],
+  "root_cause": "Line 40 of fuse_moe_scatter_reduce.cpp uses the capture list [OV_CAPTURE_CPY_AND_THIS], a macro that is not defined in the queue base tree, so MSVC treats it as a capture variable and the lambda errors cascade to the implicit captures of this and the pattern nodes. PR 39755 changes only CI workflows, graph-compiler cmake and MLIR GPU files and does not touch fuse_moe_scatter_reduce.cpp, so it is not the cause. The same deterministic signature has failed many merge-queue runs for PRs since 2026-12-09.",
+  "reproduction_steps": "Build the intel_gpu plugin on Windows (VS 2022, Debug) at the merge-group commit d3efc8ea29cb48d748f7b106c2889839edfc8574, or compile src/plugins/intel_gpu/src/plugin/transformations/fuse_moe_scatter_reduce.cpp alone. The error is deterministic.",
+  "recommended_actions": [
+    "Owner of fuse_moe_scatter_reduce.cpp: define OV_CAPTURE_CPY_AND_THIS in an included header or replace the capture list at lines 40-48 with explicit captures (this, data_m, weights_m, row_lut_m, rows_m, ...).",
+    "Land the fix in master so the merge-queue base builds again, then re-queue PR 39755.",
+    "No change to PR 39755 is needed."
+  ],
+  "prevention_strategies": "Do not use OV_* capture macros in lambdas. When a macro is removed from master, check in-flight changes for uses of it, and build new plugin files on all targets before queueing.",
+  "historical_context": "Signature dd17ac9a421ab56a had 29 recorded occurrences before this run (first seen 2026-12-09T10:08:22Z, 23 within the last 24 hours, many within 12 hours). No resolution recorded in memory."
+}

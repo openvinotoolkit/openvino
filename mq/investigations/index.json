@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 662,
+  "total": 663,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -7171,6 +7171,17 @@
       "category": "Infrastructure",
       "signature_hash": "c0a049cd23cea298",
       "pr_number": "41028"
+    },
+    {
+      "investigation_id": "2026-12-16-10-12-00-000-49767455120",
+      "run_id": "49767455120",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49767455120",
+      "workflow_name": "Windows (VS 2022, Python 3.11, Debug)",
+      "timestamp": "2026-12-16T10:12:00Z",
+      "title": "Build fails: undeclared OV_CAPTURE_CPY_AND_THIS lambda capture (fuse_moe_scatter_reduce.cpp)",
+      "category": "Code Issue",
+      "signature_hash": "dd17ac9a421ab56a",
+      "pr_number": "39755"
     }
   ]
 }
