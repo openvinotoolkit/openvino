@@ -14,6 +14,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -42,10 +43,29 @@ protected:
         const auto library =
             ov::util::make_plugin_library_name(ov::util::get_ov_lib_path(), std::string(kLoaderLibrary));
         if (!std::filesystem::exists(library)) {
-            GTEST_SKIP() << "Compiler library not installed: " << library;
+            try {
+                // Check that the test environment has the compiler library on the standard loader path. The test
+                // below then exercises VCLLoader's fallback from the OpenVINO library directory.
+                auto loaderLibrary = ov::util::load_shared_object(library.filename());
+            } catch (const std::runtime_error& error) {
+                GTEST_SKIP() << "Compiler library is unavailable beside OpenVINO and on the standard loader path: "
+                             << error.what();
+            }
         }
     }
 };
+
+TEST_F(VCLLoaderTests, LoadsCompilerLibraryFromStandardSearchPathWhenNotColocated) {
+    const auto library =
+        ov::util::make_plugin_library_name(ov::util::get_ov_lib_path(), std::string(kLoaderLibrary));
+    if (std::filesystem::exists(library)) {
+        GTEST_SKIP() << "Compiler library is colocated with OpenVINO: " << library;
+    }
+
+    const auto loader = std::make_shared<VCLLoader>();
+    ASSERT_NE(loader->sharedFunctions(), nullptr);
+    EXPECT_TRUE(loader->sharedFunctions()->hasAllRequiredSymbols());
+}
 
 TEST_F(VCLLoaderTests, FunctionTableKeepsLoaderAliveAfterOwnerReleased) {
     std::shared_ptr<const VCLFunctionTable> functions;
