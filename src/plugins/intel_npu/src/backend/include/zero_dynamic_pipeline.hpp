@@ -152,7 +152,8 @@ private:
 };
 
 // Predicts VM runtime output shapes for the given input/output tensors. A nullptr tensor entry falls back to the
-// metadata max shape. Pass the execution context of the pipeline that runs the inference, so the VM reuses it.
+// metadata max shape. Pass the execution context owned by the ZeroDynamicInferRequest (created lazily, before the
+// pipeline exists, and later handed over to it), so the VM reuses it.
 std::vector<ov::Shape> predict_vm_output_shapes(npu_vm_runtime_handle_t vmRuntime,
                                                 npu_vm_runtime_execution_context_handle_t executionContext,
                                                 const NetworkMetadata& metadata,
