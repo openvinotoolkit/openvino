@@ -25,10 +25,13 @@ private:
             FusedOpType::ACTIVATION,
             FusedOpType::QUANTIZE,
             FusedOpType::ELTWISE,
-            FusedOpType::REORDER
+            FusedOpType::REORDER,
+            FusedOpType::DYNAMIC_QUANTIZE
         };
     }
+    bool Validate(const Params& p) const override;
     DispatchData SetDefault(const mvn_params& params) const override;
     JitConstants GetJitConstants(const mvn_params& params, MVNKernelBase::DispatchData dispatchData) const override;
+    DeviceFeaturesKey get_required_device_features_key(const Params& params) const override;
 };
 }  // namespace kernel_selector
