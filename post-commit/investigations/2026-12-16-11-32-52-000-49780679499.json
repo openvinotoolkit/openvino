@@ -1,0 +1,47 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-16-11-32-52-000-49780679499",
+  "timestamp": "2026-12-16T11:32:52Z",
+  "run_id": "49780679499",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49780679499",
+  "workflow_name": "Linux (Ubuntu 22.04, ARM64 cross-compilation, Python 3.11)",
+  "commit_sha": "6d8e384e361095774ea41f703f26282aba5c7418",
+  "pr_number": "41011",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41011",
+  "author": null,
+  "category": "Infrastructure",
+  "title": "Build jobs fail to store artifacts: No space left on device on shared build-artifacts mount",
+  "signature": "Failed to copy build artifacts: [Errno 28] No space left on device on shared build-artifacts mount|Infrastructure",
+  "signature_hash": "20bacf1a347a0b94",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build / Build",
+      "conclusion": "failure",
+      "symptom": "Store artifacts to a shared drive step fails with Errno 28 ENOSPC copying openvino_package.tar.gz, developer_package.tar.gz, openvino_tests.tar.gz, deb, manifest.yml, JS packages and wheels to /mount/build-artifacts/dldt/master/commit/6d8e384e361095774ea41f703f26282aba5c7418/public_linux_ubuntu_22_04_arm64_cross_compile_release, then FileNotFoundError writing workflow_link.txt"
+    },
+    {
+      "name": "ci/gha_overall_status_ubuntu_22_arm64_cross_compilation",
+      "conclusion": "failure",
+      "symptom": "Overall status check exits 1 because the upstream Build job failed"
+    }
+  ],
+  "key_errors": [
+    "12-16-2026 11:24:48 __main__ ERROR Failed to copy /home/runner/_work/openvino/openvino/openvino/openvino_build/openvino_package.tar.gz: [Errno 28] No space left on device: '/mount/build-artifacts/dldt/master/commit/6d8e384e361095774ea41f703f26282aba5c7418/public_linux_ubuntu_22_04_arm64_cross_compile_release'",
+    "12-16-2026 11:24:49 __main__ ERROR Failed to copy /home/runner/_work/openvino/openvino/openvino/openvino_build/openvino_tests.tar.gz: [Errno 28] No space left on device: '/mount/build-artifacts/dldt/master/commit/6d8e384e361095774ea41f703f26282aba5c7418/public_linux_ubuntu_22_04_arm64_cross_compile_release'",
+    "12-16-2026 11:24:49 __main__ ERROR Failed to copy /home/runner/_work/openvino/openvino/openvino/openvino_build/deb: [Errno 28] No space left on device",
+    "FileNotFoundError: [Errno 2] No such file or directory: '/mount/build-artifacts/dldt/master/commit/6d8e384e361095774ea41f703f26282aba5c7418/public_linux_ubuntu_22_04_arm64_cross_compile_release/workflow_link.txt'",
+    "##[error]Process completed with exit code 1.",
+    "mv: cannot stat '*.deb': No such file or directory (non-fatal: step 'Prepare debian packages for storage on share' has continue-on-error: true)"
+  ],
+  "root_cause": "The ARM64 cross-compile build compiled, packaged and uploaded its artifacts; the failure occurs only in the final 'Store artifacts to a shared drive' step (.github/actions/store_artifacts/store_artifacts.py, --storage_root /mount/build-artifacts). Every copy into /mount/build-artifacts/dldt/master/commit/6d8e384e361095774ea41f703f26282aba5c7418/public_linux_ubuntu_22_04_arm64_cross_compile_release returned ENOSPC (Errno 28), so the shared build-artifacts storage was out of capacity at about 11:24 UTC. The script then raised a secondary FileNotFoundError on workflow_link.txt because the destination directory was never created. The runner's local df at 11:05 UTC showed 546G available on the /mount overlay, so the exhausted resource is most likely the remote shared artifact backend or its quota, which the runner cannot inspect. This attribution is inferred, not measured. The same commit's Android run 49780679389 failed with the identical signature at 11:11-11:12 UTC, which points to a shared-storage capacity event, not to this commit's code. The 'mv: cannot stat *.deb' error is not causal: it comes from a continue-on-error step.",
+  "reproduction_steps": "N/A - the failure depends on free space on the external shared build-artifacts storage at run time and cannot be reproduced by re-running the same code locally. To confirm, check capacity and quota of the backend mounted at /mount/build-artifacts around 2026-12-16T11:24 UTC.",
+  "recommended_actions": [
+    "Free space on the shared build-artifacts storage backend (prune old or expired directories under dldt/master/commit/) or increase its capacity or quota.",
+    "Re-run the failed Linux ARM64 cross-compile workflow for commit 6d8e384e361095774ea41f703f26282aba5c7418 once the storage backend has free space. No code change is required.",
+    "Add a scheduled retention job that removes artifact directories for commits older than N days on the shared mount, across branches and platforms.",
+    "Make store_artifacts.py create the destination directory before copying and stop on the first ENOSPC, so it does not leave a partial directory behind that causes the secondary FileNotFoundError."
+  ],
+  "prevention_strategies": "Monitor free space on the shared build-artifacts storage and add retention or cleanup so it does not reach capacity. Centralize the disk-full check in the store_artifacts action so one storage exhaustion event is diagnosed once instead of per platform and per pipeline.",
+  "historical_context": "Sixth occurrence of the shared-storage 'No space left on device' signature (pattern 20bacf1a347a0b94). Prior occurrences: 2026-11-04 for commit 98a58dac99b6dda19f91cf7f06158c1644a5c820 (Android x64/arm64, Linux Ubuntu 24.04, Windows VS2022 Release and Debug) and 2026-12-16 11:19 UTC for the Android run 49780679389 on commit 6d8e384e361095774ea41f703f26282aba5c7418 (investigation 2026-12-16-11-19-26-000-49780679389). This run is the second pipeline to hit the same exhaustion for the same commit within about 13 minutes, which indicates the shared storage stayed full across pipelines."
+}
