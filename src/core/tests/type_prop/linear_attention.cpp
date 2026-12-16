@@ -144,6 +144,34 @@ TEST_F(LinearAttentionTypeProp, head_sizes_from_past_state) {
     EXPECT_EQ(op->get_output_partial_shape(1), (PartialShape{2, HKV, DK, DV}));
 }
 
+TEST_F(LinearAttentionTypeProp, past_state_head_sizes_validate_key_and_decay) {
+    Args bad_decay;
+    bad_decay.q = bad_decay.v = {2, 5, -1};
+    bad_decay.decay = {2, 5, 3};
+    OV_EXPECT_THROW(make_op(bad_decay.make(), cfg()),
+                    NodeValidationFailure,
+                    HasSubstr("`decay` last dimension must be"));
+    Args bad_key;
+    bad_key.q = bad_key.v = {2, 5, -1};
+    bad_key.k = {2, 5, DK + 1};
+    OV_EXPECT_THROW(make_op(bad_key.make(), cfg()), NodeValidationFailure, HasSubstr("`key` hidden size"));
+}
+
+TEST_F(LinearAttentionTypeProp, empty_gate_constants_are_present) {
+    Args a;
+    a.q = {1, 0, HQ * DK};
+    a.k = {1, 0, HKV * DK};
+    a.v = {1, 0, HKV * DV};
+    a.past = {1, HKV, DK, DV};
+    auto args = a.make();
+    args[4] = Constant::create(element::f32, Shape{1, 0, HKV}, {});
+    args[5] = Constant::create(element::f32, Shape{1, 0, 1}, {});
+    const auto op = make_op(args, cfg());
+    EXPECT_TRUE(op->has_decay());
+    EXPECT_TRUE(op->has_beta());
+    EXPECT_EQ(op->get_output_partial_shape(0), (PartialShape{1, 0, HQ * DV}));
+}
+
 TEST_F(LinearAttentionTypeProp, dynamic_rank) {
     Args a;
     a.q = a.k = a.v = a.past = a.decay = a.beta = PartialShape::dynamic();

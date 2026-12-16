@@ -65,6 +65,26 @@ std::vector<TRShape> shape_infer(const LinearAttention* op, const std::vector<T>
     if (v_ps.rank().is_static()) {
         dv = head_size(v_ps[2], kv_heads, "value");
     }
+    // Merged before the dk-dependent key and decay checks: dk may come from past_state alone.
+    if (op->has_past_state()) {
+        NODE_SHAPE_INFER_CHECK(op, input_shapes, past_ps.rank().compatible(4), "`past_state` must be rank 4");
+        if (past_ps.rank().is_static()) {
+            NODE_SHAPE_INFER_CHECK(op,
+                                   input_shapes,
+                                   TDim::merge(batch, batch, past_ps[0]) && past_ps[1].compatible(kv_heads) &&
+                                       TDim::merge(dk, dk, past_ps[2]) && TDim::merge(dv, dv, past_ps[3]),
+                                   "`past_state` shape ",
+                                   past_ps,
+                                   " must be [batch, kv_num_heads, dk, dv]");
+            // With dynamic query/value hidden sizes the head sizes come from past_state alone.
+            NODE_SHAPE_INFER_CHECK(op,
+                                   input_shapes,
+                                   dk.get_max_length() != 0 && dv.get_max_length() != 0,
+                                   "`past_state` head sizes must be positive, got ",
+                                   past_ps);
+        }
+    }
+
     if (k_ps.rank().is_static() && k_ps[2].is_static() && dk.is_static()) {
         const auto k_hidden = k_ps[2].get_length();
         const auto k_heads = k_hidden / dk.get_length();
@@ -113,25 +133,6 @@ std::vector<TRShape> shape_infer(const LinearAttention* op, const std::vector<T>
     }
     if (op->has_beta()) {
         check_gate(beta_ps, "beta", TDim(kv_heads), TDim(1));
-    }
-
-    if (op->has_past_state()) {
-        NODE_SHAPE_INFER_CHECK(op, input_shapes, past_ps.rank().compatible(4), "`past_state` must be rank 4");
-        if (past_ps.rank().is_static()) {
-            NODE_SHAPE_INFER_CHECK(op,
-                                   input_shapes,
-                                   TDim::merge(batch, batch, past_ps[0]) && past_ps[1].compatible(kv_heads) &&
-                                       TDim::merge(dk, dk, past_ps[2]) && TDim::merge(dv, dv, past_ps[3]),
-                                   "`past_state` shape ",
-                                   past_ps,
-                                   " must be [batch, kv_num_heads, dk, dv]");
-            // With dynamic query/value hidden sizes the head sizes come from past_state alone.
-            NODE_SHAPE_INFER_CHECK(op,
-                                   input_shapes,
-                                   dk.get_max_length() != 0 && dv.get_max_length() != 0,
-                                   "`past_state` head sizes must be positive, got ",
-                                   past_ps);
-        }
     }
 
     const auto out_heads = std::max(q_heads, kv_heads);

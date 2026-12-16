@@ -8,7 +8,7 @@
 
 #include "itt.hpp"
 #include "linear_attention_shape_inference.hpp"
-#include "openvino/core/validation_util.hpp"
+#include "openvino/op/constant.hpp"
 
 namespace ov::op::internal {
 
@@ -47,7 +47,12 @@ LinearAttention::LinearAttention(const ov::OutputVector& args, const Config& con
 
 bool LinearAttention::is_present(Inputs input) const {
     const auto pos = static_cast<size_t>(input);
-    return pos < get_input_size() && !ov::util::is_empty_constant_tensor(input_value(pos));
+    if (pos >= get_input_size()) {
+        return false;
+    }
+    // Only the Shape{0} placeholder marks an absent input; an empty [B, 0, H] tensor is present.
+    const auto constant = ov::as_type<const ov::op::v0::Constant>(get_input_node_ptr(pos));
+    return constant == nullptr || constant->get_shape() != ov::Shape{0};
 }
 
 bool LinearAttention::has_past_state() const {
