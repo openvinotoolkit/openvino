@@ -126,6 +126,7 @@
 #include "plugin/transformations/indirect_kv_cache.hpp"
 #include "plugin/transformations/keep_gqa_kv_scale_precision.hpp"
 #include "plugin/transformations/keep_moe_3gemm_const_precision.hpp"
+#include "plugin/transformations/weightless_cache_attributes.hpp"
 #include "plugin/transformations/keep_xattention_threshold_precision.hpp"
 #include "plugin/transformations/preserve_single_selective_ssm_output.hpp"
 #include "plugin/transformations/kv_cache_compression.hpp"
@@ -1042,6 +1043,16 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
     OV_ITT_SCOPED_TASK(itt::domains::intel_gpu_plugin, "TransformationsPipeline::apply");
     using const_node_ptr = const std::shared_ptr<const ov::Node>;
 
+    const bool otd_enabled = config.get_offload_ratio() > 0 && config.get_offload_ratio() <= 100;
+    std::shared_ptr<WeightlessConstantMap> original_constants;
+    if (otd_enabled) {
+        original_constants = std::make_shared<WeightlessConstantMap>();
+        ov::pass::Manager manager("GPU:MarkWeightlessCacheAttributes");
+        manager.set_per_pass_validation(false);
+        manager.register_pass<MarkWeightlessCacheAttributes>(original_constants);
+        manager.run_passes(func);
+    }
+
     const auto& defaultPrecisions = ov::pass::low_precision::precision_set::get_int8_support();
     const ov::element::TypeVector supported_woq_types =
         {ov::element::u8, ov::element::i8, ov::element::u4, ov::element::i4, ov::element::u3, ov::element::u2};
@@ -1176,7 +1187,11 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                 // queue stays out-of-order and the oneDNN stream creation may assert.
                 manager.register_pass<ov::intel_gpu::NormalizeMoEOutputReshape>();
                 manager.register_pass<ov::pass::MoeOpFusion>();
-                manager.register_pass<ov::intel_gpu::FuseMoERouterScale>();
+                // OTD reloads routed constants from their original backing source on an LRU miss.
+                // Supporting this fusion requires persisting the transformed down-scale as that source.
+                if (!otd_enabled) {
+                    manager.register_pass<ov::intel_gpu::FuseMoERouterScale>();
+                }
                 manager.register_pass<ov::intel_gpu::FuseMOESharedExpert>();
             }
         }
@@ -2253,5 +2268,12 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         }
     }
 #endif
+
+    if (otd_enabled) {
+        ov::pass::Manager manager("GPU:RestoreWeightlessCacheAttributes");
+        manager.set_per_pass_validation(false);
+        manager.register_pass<RestoreWeightlessCacheAttributes>(original_constants);
+        manager.run_passes(func);
+    }
 }
 }  // namespace ov::intel_gpu

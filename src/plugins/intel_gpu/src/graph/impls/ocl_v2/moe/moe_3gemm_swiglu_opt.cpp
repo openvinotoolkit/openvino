@@ -843,9 +843,6 @@ public:
     int _shared_gate_up_group_size = 0;
     int _shared_down_group_size = 0;
     std::shared_ptr<IExpertWeightProvider> _weight_provider;
-    // OTD slot ids read by kernels that are still in flight when execute() returns,
-    // so the buffer must outlive the per-call scratch_buffers.
-    memory::ptr _expert_index_buffer;
 
     // --- OTD helper methods (used when _weight_provider->is_offloaded()) ---
 
@@ -982,17 +979,18 @@ public:
 
         // Write remapped slot IDs to GPU buffer
         auto& engine = instance.get_network().get_engine();
+        auto& expert_index_buffer = instance._expert_index_buffer;
         const size_t topk_bytes = topk_count * sizeof(uint32_t);
-        if (!_expert_index_buffer || _expert_index_buffer->size() < topk_bytes) {
+        if (!expert_index_buffer || expert_index_buffer->size() < topk_bytes) {
             auto layout = cldnn::layout({1, 1, 1, static_cast<ov::Dimension::value_type>(topk_bytes)}, ov::element::i8, cldnn::format::bfyx);
-            _expert_index_buffer = engine.allocate_memory(layout, allocation_type::usm_host, false);
+            expert_index_buffer = engine.allocate_memory(layout, allocation_type::usm_host, false);
         }
         std::vector<uint32_t> slots_u32(lease->size());
         for (size_t i = 0; i < lease->size(); i++) {
             slots_u32[i] = static_cast<uint32_t>((*lease)[i]);
         }
-        _expert_index_buffer->copy_from(stream, slots_u32.data(), 0, 0, topk_bytes, true);
-        scratch._expert_index_buffer = _expert_index_buffer;
+        expert_index_buffer->copy_from(stream, slots_u32.data(), 0, 0, topk_bytes, true);
+        scratch._expert_index_buffer = expert_index_buffer;
 
         set_otd_weight_pointers(instance, scratch);
         needs_fallback = false;
@@ -1023,17 +1021,18 @@ public:
 
         // Write remapped slot IDs to GPU buffer
         auto& engine = instance.get_network().get_engine();
+        auto& expert_index_buffer = instance._expert_index_buffer;
         const size_t topk_bytes = topk_count * sizeof(uint32_t);
-        if (!_expert_index_buffer || _expert_index_buffer->size() < topk_bytes) {
+        if (!expert_index_buffer || expert_index_buffer->size() < topk_bytes) {
             auto layout = cldnn::layout({1, 1, 1, static_cast<ov::Dimension::value_type>(topk_bytes)}, ov::element::i8, cldnn::format::bfyx);
-            _expert_index_buffer = engine.allocate_memory(layout, allocation_type::usm_host, false);
+            expert_index_buffer = engine.allocate_memory(layout, allocation_type::usm_host, false);
         }
         std::vector<uint32_t> slots_u32(lease->size());
         for (size_t i = 0; i < lease->size(); i++) {
             slots_u32[i] = static_cast<uint32_t>((*lease)[i]);
         }
-        _expert_index_buffer->copy_from(stream, slots_u32.data(), 0, 0, topk_bytes, true);
-        batch_mem_ptr = _expert_index_buffer;
+        expert_index_buffer->copy_from(stream, slots_u32.data(), 0, 0, topk_bytes, true);
+        batch_mem_ptr = expert_index_buffer;
         needs_fallback = false;
     }
 
