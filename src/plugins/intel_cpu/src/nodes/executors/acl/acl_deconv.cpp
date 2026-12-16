@@ -11,7 +11,9 @@
 #include <arm_compute/core/Utils.h>
 #include <arm_compute/runtime/NEON/functions/NEDeconvolutionLayer.h>
 
+#include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <oneapi/dnnl/dnnl.hpp>
 #include <string>
@@ -37,9 +39,6 @@ using namespace arm_compute;
 ACLDeconvTensorInfo getACLDeconvTensorInfo(const DeconvAttrs& deconvAttrs,
                                            const std::vector<MemoryDescPtr>& srcDescs,
                                            const std::vector<MemoryDescPtr>& dstDescs) {
-    auto func_mod = [](int64_t a) -> unsigned int {
-        return a < 0 ? 0 : a;
-    };
     auto pad_l = deconvAttrs.paddingL.size() > 1 ? deconvAttrs.paddingL.at(1) : deconvAttrs.paddingL.at(0);
     auto pad_r = deconvAttrs.paddingR.size() > 1 ? deconvAttrs.paddingR.at(1) : deconvAttrs.paddingR.at(0);
     auto pad_t = deconvAttrs.paddingL.at(0);
@@ -47,39 +46,41 @@ ACLDeconvTensorInfo getACLDeconvTensorInfo(const DeconvAttrs& deconvAttrs,
 
     unsigned int stride_x = (deconvAttrs.stride.size() > 1) ? deconvAttrs.stride.at(1) : deconvAttrs.stride.at(0);
     unsigned int stride_y = deconvAttrs.stride.at(0);
-    auto deconv_info = PadStrideInfo(stride_x,
-                                     stride_y,
-                                     func_mod(pad_l),
-                                     func_mod(pad_r),
-                                     func_mod(pad_t),
-                                     func_mod(pad_b),
-                                     DimensionRoundingType::FLOOR);
 
     auto srcDims = srcDescs[0]->getShape().getDims();
     auto weiDims = srcDescs[1]->getShape().getDims();
     auto dstDims = dstDescs[0]->getShape().getDims();
 
-    // ACL can't work with custom output shape, this we make WA for that problem
-    if (pad_l < 0 || pad_r < 0 || pad_t < 0 || pad_b < 0) {
-        auto out_dims = deconvolution_output_dimensions(srcDims[3], srcDims[2], weiDims[3], weiDims[2], deconv_info);
-        stride_x += (out_dims.first - dstDims[3] - 2 * (pad_l + pad_r)) / (srcDims[3] - 1);
-        stride_y += (out_dims.second - dstDims[2] - 2 * (pad_t + pad_b)) / (srcDims[2] - 1);
-        deconv_info = PadStrideInfo(stride_x,
-                                    stride_y,
-                                    func_mod(pad_l),
-                                    func_mod(pad_r),
-                                    func_mod(pad_t),
-                                    func_mod(pad_b),
-                                    DimensionRoundingType::FLOOR);
-    }
+    // ACL only takes pads in [0, kernel - 1]. A custom output shape can give pads outside of this range, so ACL gets
+    // the clamped pads and writes into a scratch tensor, which exec() then crops or extends into the real output.
+    auto clampPad = [](ptrdiff_t pad, size_t kernel) {
+        return std::clamp(pad, ptrdiff_t{0}, static_cast<ptrdiff_t>(kernel) - 1);
+    };
+    const auto acl_pad_l = clampPad(pad_l, weiDims[3]);
+    const auto acl_pad_r = clampPad(pad_r, weiDims[3]);
+    const auto acl_pad_t = clampPad(pad_t, weiDims[2]);
+    const auto acl_pad_b = clampPad(pad_b, weiDims[2]);
+    auto deconv_info = PadStrideInfo(stride_x,
+                                     stride_y,
+                                     static_cast<unsigned int>(acl_pad_l),
+                                     static_cast<unsigned int>(acl_pad_r),
+                                     static_cast<unsigned int>(acl_pad_t),
+                                     static_cast<unsigned int>(acl_pad_b),
+                                     DimensionRoundingType::FLOOR);
+
+    const bool useScratch = acl_pad_l != pad_l || acl_pad_r != pad_r || acl_pad_t != pad_t || acl_pad_b != pad_b;
+    auto aclDstDims = dstDims;
+    aclDstDims[2] = static_cast<ptrdiff_t>(dstDims[2]) + pad_t + pad_b - acl_pad_t - acl_pad_b;
+    aclDstDims[3] = static_cast<ptrdiff_t>(dstDims[3]) + pad_l + pad_r - acl_pad_l - acl_pad_r;
 
     std::swap(weiDims[0], weiDims[1]);
     arm_compute::TensorShape srcVecDims = shapeCast(srcDims);
     arm_compute::TensorShape weiVecDims = shapeCast(weiDims);
-    arm_compute::TensorShape dstVecDims = shapeCast(dstDims);
+    arm_compute::TensorShape dstVecDims = shapeCast(aclDstDims);
     arm_compute::TensorShape biasVecDims;
     if (deconvAttrs.withBiasesParam) {
-        biasVecDims = shapeCast(srcDescs[2]->getShape().getDims());
+        // bias is the last input, it comes after 'output_shape' if there is one
+        biasVecDims = shapeCast(srcDescs.back()->getShape().getDims());
     }
     if (srcDescs[0]->hasLayoutType(LayoutType::nspc)) {
         if (deconvAttrs.withBiasesParam) {
@@ -107,11 +108,19 @@ ACLDeconvTensorInfo getACLDeconvTensorInfo(const DeconvAttrs& deconvAttrs,
     if (deconvAttrs.withBiasesParam) {
         biasTensorInfo = TensorInfo(biasVecDims,
                                     1,
-                                    precisionToAclDataType(srcDescs[2]->getPrecision()),
-                                    getAclDataLayoutByMemoryDesc(srcDescs[2]));
+                                    precisionToAclDataType(srcDescs.back()->getPrecision()),
+                                    getAclDataLayoutByMemoryDesc(srcDescs.back()));
     }
 
-    return ACLDeconvTensorInfo{srcTensorInfo, weiTensorInfo, biasTensorInfo, dstTensorInfo, deconv_info};
+    return ACLDeconvTensorInfo{srcTensorInfo,
+                               weiTensorInfo,
+                               biasTensorInfo,
+                               dstTensorInfo,
+                               deconv_info,
+                               useScratch,
+                               std::move(aclDstDims),
+                               acl_pad_t - pad_t,
+                               acl_pad_l - pad_l};
 }
 
 AclDeconvExecutor::AclDeconvExecutor(ExecutorContext::CPtr context) : DeconvExecutor(std::move(context)) {}
@@ -130,6 +139,11 @@ bool AclDeconvExecutor::init(const DeconvAttrs& deconvAttrs,
     if (!AclDeconvExecutorBuilder::customIsSupported(deconvAttrs, srcDescs, dstDescs)) {
         return false;
     }
+
+    scratch.resize(aclDeconvTensorInfo.useScratch ? dstTensorInfo.total_size() : 0);
+    scratchDims = aclDeconvTensorInfo.aclDstDims;
+    offsetH = aclDeconvTensorInfo.offsetH;
+    offsetW = aclDeconvTensorInfo.offsetW;
 
     srcTensor.allocator()->init(srcTensorInfo);
     weiTensor.allocator()->init(weiTensorInfo);
@@ -210,6 +224,52 @@ static MemoryPtr prepareWeightMemory(const std::vector<MemoryCPtr>& src, const E
     return create();
 }
 
+// Copies the ACL output into dst at (offsetH, offsetW). Whatever falls outside of dst is dropped, and the part of dst
+// that ACL did not produce is filled with the bias, or with zeros if there is none.
+void AclDeconvExecutor::copyFromScratch(const std::vector<MemoryCPtr>& src, const MemoryPtr& dst) const {
+    const auto& dims = dst->getStaticDims();
+    const auto C = dims[1];
+    const auto H = dims[2];
+    const auto W = static_cast<ptrdiff_t>(dims[3]);
+    const auto srcH = static_cast<ptrdiff_t>(scratchDims[2]);
+    const auto srcW = static_cast<ptrdiff_t>(scratchDims[3]);
+
+    const bool isNCHW = dst->getDescPtr()->hasLayoutType(LayoutType::ncsp);
+    const auto elemSize = dst->getDescPtr()->getPrecision().size();
+    const auto pixelSize = static_cast<ptrdiff_t>(isNCHW ? elemSize : C * elemSize);
+    const auto planes = isNCHW ? dims[0] * C : dims[0];
+
+    auto* dstData = dst->getDataAs<uint8_t>();
+    const auto* biasData = deconvAttrs.withBiasesParam ? src.back()->getDataAs<const uint8_t>() : nullptr;
+
+    parallel_for2d(planes, H, [&](const size_t plane, const size_t h) {
+        auto* row = dstData + static_cast<ptrdiff_t>(plane * H + h) * W * pixelSize;
+        auto fill = [&](ptrdiff_t from, ptrdiff_t to) {
+            if (biasData == nullptr) {
+                std::memset(row + from * pixelSize, 0, (to - from) * pixelSize);
+                return;
+            }
+            const auto* value = biasData + (isNCHW ? (plane % C) * elemSize : 0);
+            for (auto w = from; w < to; ++w) {
+                std::memcpy(row + w * pixelSize, value, pixelSize);
+            }
+        };
+
+        const auto srcRow = static_cast<ptrdiff_t>(h) - offsetH;
+        if (srcRow < 0 || srcRow >= srcH) {
+            fill(0, W);
+            return;
+        }
+        const auto begin = std::clamp(offsetW, ptrdiff_t{0}, W);
+        const auto end = std::clamp(offsetW + srcW, begin, W);
+        const auto* srcData =
+            scratch.data() + ((static_cast<ptrdiff_t>(plane) * srcH + srcRow) * srcW + begin - offsetW) * pixelSize;
+        fill(0, begin);
+        std::memcpy(row + begin * pixelSize, srcData, (end - begin) * pixelSize);
+        fill(end, W);
+    });
+}
+
 void AclDeconvExecutor::exec(const std::vector<MemoryCPtr>& src,
                              const std::vector<MemoryPtr>& dst,
                              [[maybe_unused]] const void* post_ops_data_) {
@@ -218,11 +278,14 @@ void AclDeconvExecutor::exec(const std::vector<MemoryCPtr>& src,
 
     srcTensor.allocator()->import_memory(src[0]->getData());
     weiTensor.allocator()->import_memory(newWei->getData());
-    dstTensor.allocator()->import_memory(dst[0]->getData());
+    dstTensor.allocator()->import_memory(scratch.empty() ? dst[0]->getData() : static_cast<void*>(scratch.data()));
     if (deconvAttrs.withBiasesParam) {
-        biasTensor.allocator()->import_memory(src[2]->getData());
+        biasTensor.allocator()->import_memory(src.back()->getData());
     }
     deconv->run();
+    if (!scratch.empty()) {
+        copyFromScratch(src, dst[0]);
+    }
 
     srcTensor.allocator()->free();
     dstTensor.allocator()->free();
@@ -261,8 +324,8 @@ bool AclDeconvExecutorBuilder::customIsSupported(const DeconvAttrs& deconvAttrs,
         return false;
     }
 
-    if (deconvAttrs.withBiasesParam && srcDescs[2]->getPrecision() != srcDescs[0]->getPrecision()) {
-        DEBUG_LOG("AclDeconvExecutor does not support precisions:", " src[2]=", srcDescs[2]->getPrecision());
+    if (deconvAttrs.withBiasesParam && srcDescs.back()->getPrecision() != srcDescs[0]->getPrecision()) {
+        DEBUG_LOG("AclDeconvExecutor does not support precisions:", " bias=", srcDescs.back()->getPrecision());
         return false;
     }
 
@@ -281,15 +344,15 @@ bool AclDeconvExecutorBuilder::customIsSupported(const DeconvAttrs& deconvAttrs,
         return false;
     }
 
-    if (deconvAttrs.withBiasesParam && !(srcDescs[2]->hasLayoutType(LayoutType::ncsp)) &&
-        !(srcDescs[2]->hasLayoutType(LayoutType::nspc))) {
+    if (deconvAttrs.withBiasesParam && !(srcDescs.back()->hasLayoutType(LayoutType::ncsp)) &&
+        !(srcDescs.back()->hasLayoutType(LayoutType::nspc))) {
         DEBUG_LOG("AclDeconvExecutor does not support layouts:",
                   " src[0]=",
                   srcDescs[0]->serializeFormat(),
                   " src[1]=",
                   srcDescs[1]->serializeFormat(),
-                  " src[2]=",
-                  srcDescs[2]->serializeFormat(),
+                  " bias=",
+                  srcDescs.back()->serializeFormat(),
                   " dst=",
                   dstDescs[0]->serializeFormat());
         return false;
