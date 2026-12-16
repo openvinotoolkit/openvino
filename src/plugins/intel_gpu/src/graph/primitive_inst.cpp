@@ -339,7 +339,7 @@ void primitive_inst::rebind_reused_eltw_output() {
     const auto dep_inst = _network.get_primitive(dep_port.first->id());
     if (dep_port.second != 0) {
         GPU_DEBUG_TRACE_DETAIL << id() << ": F19 reused eltw dep " << dep_port.first->id() << " has output port " << dep_port.second
-                               << "; keep the constructor binding (F18/P1-M)" << std::endl;
+                               << "; keep the constructor binding (unreachable: the sum predicate rejects a dependency on output port != 0)" << std::endl;
         return;
     }
     if (!dep_inst || !dep_inst->outputs_allocated() || dep_inst->_outputs.empty() || !dep_inst->_outputs[0]) {
