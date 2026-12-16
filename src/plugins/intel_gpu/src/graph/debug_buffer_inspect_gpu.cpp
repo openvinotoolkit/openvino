@@ -299,12 +299,8 @@ void buffer_stats_merge_partials(const buffer_stats_partial* partials, int64_t n
     int64_t first_bad = buffer_stats_partial::none;
     for (int64_t g = 0; g < n_groups; ++g) {
         const auto& p = partials[g];
-        if (p.val_min < res.val_min) {
-            res.val_min = p.val_min;
-        }
-        if (p.val_max > res.val_max) {
-            res.val_max = p.val_max;
-        }
+        res.val_min = std::min(res.val_min, p.val_min);
+        res.val_max = std::max(res.val_max, p.val_max);
         res.inf_count += p.inf_count;
         res.nan_count += p.nan_count;
         if (p.first_bad < first_bad) {

@@ -36,7 +36,7 @@ on:
       - "Windows Conditional Compilation (VS 2022, Python 3.11)"
       - "Webassembly"
       - "Manylinux 2_28"
-      - "Clang-tidy static analysis (Ubuntu 24.04, Python 3.12, Clang-18, Clang-tidy-18)"
+      - "Clang-tidy static analysis"
     types:
       - completed
     branches:

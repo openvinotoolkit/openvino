@@ -6,6 +6,7 @@
 
 #ifdef GPU_DEBUG_CONFIG
 
+#    include <algorithm>
 #    include <cmath>
 #    include <cstddef>
 #    include <cstdint>
@@ -237,12 +238,8 @@ struct buffer_range_accum {
             ++inf_count;
             return false;
         }
-        if (val > val_max) {
-            val_max = val;
-        }
-        if (val < val_min) {
-            val_min = val;
-        }
+        val_max = std::max(val_max, val);
+        val_min = std::min(val_min, val);
         return true;
     }
     void to_result(buffer_range_result& res) const {
