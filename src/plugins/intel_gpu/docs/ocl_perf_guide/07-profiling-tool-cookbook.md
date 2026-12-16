@@ -269,7 +269,10 @@ awk -F'\t' '$2>0{n++; s+=$2; if($3==1)t++} END{print n, s/n, t/n}' run.tsv   # b
 
 - `act_freq` = 0 means idle (RC6); count busy samples only. Whole-run means mix kernels (MLP, attention) and say nothing about the
   clock during one kernel.
-- A kernel A/B at one length stays fair at the pin (both arms throttle alike), but anything compared across sizes or across
-  layers that run at different times (two kernel variants of one model differed 6-10% at 32K, 0.2% at a fixed clock) needs a
-  fixed clock below the limit. Changing the pin needs root: when lowering set `min_freq` first, when raising `max_freq` first.
+- At a pin above the power limit, a same-length A/B measures power-limited performance: the two arms can throttle differently
+  (the 32K rows above: 2321 vs 2238 MHz, `pl2` 68% vs 78%). Report it as such, with the `act_freq` of both arms. To attribute a
+  difference to the kernel change, compare at matched clocks: check `act_freq` in both arms, or pin below the limit, which
+  anything compared across sizes or across layers that run at different times needs anyway (two kernel variants of one model
+  differed 6-10% at 32K, 0.2% at a fixed clock). Changing the pin needs root: when lowering set `min_freq` first, when raising
+  `max_freq` first.
 - Power was capped by PL2 (`power1_cap` 230 W, package at most 64 C), not by temperature.

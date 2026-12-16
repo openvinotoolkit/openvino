@@ -84,7 +84,7 @@ All must pass before adding a new 2D block path or changing a gate.
 | 4 | width >= 64 B, multiple of 4 for 8b/16b | row-byte computation | UB |
 | 5 | Pitch a multiple of 16 B (the row stride including padding) | §2, §3.5 | **silent wrong result** (B70 measured) |
 | 6 | 64 B base alignment proven, or base fixup on (round down, x shift, width widening) with `width + prem <= pitch` still proven | §3.2 | wrong result, or (on B70) correct by chance; widened width > pitch is undefined behaviour |
-| 7 | With base fixup on a 32b (transpose) read, is the remainder `prem % 4 == 0` provable (x shifts in dwords) | host proof; otherwise no fixup and the strict gate | WRONG result, not a performance problem |
+| 7 | With base fixup, is the remainder `prem % 4 == 0` (a 4 B-aligned base) provable for every read width: §2 needs `coord.x` a multiple of 4 for 8b and of 2 for 16b and the widened width a multiple of 4; a 32b (transpose) read shifts x in dwords | host proof; otherwise no fixup and the strict gate | WRONG result (32b) or undefined behaviour (8b / 16b), not a performance problem |
 | 8 | Unit of `coord.x` (8b = byte, 16b = half, 32b = dword) | code review | columns off by 1/2x |
 | 9 | Surface height clamped to the rows actually valid (unwritten rows, last tile) | height = valid rows | NaN from unwritten memory leaks into the output |
 | 10 | No read issued with height <= 0 | guard + zero-fill | illegal read |
@@ -123,7 +123,9 @@ const int x0 = (int)(prem / sizeof(T));                            // shift in e
 - Prove that `base - prem` stays inside the allocation: true when the allocation base is 64 B aligned and the view base is
   `alloc_base + m * row`.
 - Cost: 2 ANDs hoisted out of the loop (MEASURED, B70 / B580: within 0.7%).
-- 32b reads need `prem % 4 == 0` (§2.1 #7). A read without fixup keeps the strict 64 B gate.
+- Every read width needs `prem % 4 == 0`, that is a 4 B-aligned base (§2.1 #7): `x0` must stay a multiple of 4 elements for 8b
+  and of 2 for 16b, and `width_bytes + prem` a multiple of 4 (§2); a 32b read shifts in dwords. A 16-bit view that starts 2 B
+  off a dword keeps the fallback. A read without fixup keeps the strict 64 B gate.
 - Derive the fixup flag **after** any override that forces the 2D path; then the override is a safe A/B lever without a rebuild.
 
 > **Case (attention kernel, B70, MEASURED):** f16 rows of 144 B (head size 72) failed a `% 64` gate only on base alignment (width 144 B and pitch 2304 B were legal), so two operands fell back to 256 per-lane scalar gathers per subgroup per loop iteration; `% 16` plus the base fixup made that prefill 6.96x faster, and skipping the all-zero depth tiles past the row end added 1.33x (9,570,971 -> 1,030,869 ns, 9.28x): check width, pitch and base separately before accepting a gather fallback.
