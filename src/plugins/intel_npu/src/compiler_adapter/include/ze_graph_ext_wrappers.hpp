@@ -135,14 +135,6 @@ private:
                                     std::vector<IODescriptor>& inputs,
                                     std::vector<IODescriptor>& outputs) const;
 
-    /**
-     * @brief Queries the IR metadata of a graph argument.
-     * @return `std::nullopt` for the arguments added by the compiler, which have no counterpart in the IR.
-     */
-    std::optional<ze_graph_argument_metadata_t> getArgumentMetadata(ze_graph_handle_t graphHandle,
-                                                                    uint32_t indexUsedByDriver,
-                                                                    std::string_view name) const;
-
     void initializeGraphThroughCommandList(ze_graph_handle_t graphHandle) const;
 
     bool canCpuVaBeImported(const void* data, size_t size) const;

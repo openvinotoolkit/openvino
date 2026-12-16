@@ -838,34 +838,26 @@ void ZeGraphExtWrappers::getMetadataFromProperties3(ze_graph_handle_t graphHandl
             _zeroInitStruct->getGraphDdiTable().pfnGetArgumentProperties3(graphHandle, indexUsedByDriver, &arg);
         THROW_ON_FAIL_FOR_LEVELZERO_EXT("pfnGetArgumentProperties3", result, _zeroInitStruct->getGraphDdiTable());
 
-        // getArgumentMetadata scans arg.name as a string_view, ahead of the NUL-termination check of the descriptor
         safeStringFromFixedBuffer(arg.name, ZE_MAX_GRAPH_ARGUMENT_NAME, "name", indexUsedByDriver);
 
-        const auto optionalMetadata = getArgumentMetadata(graphHandle, indexUsedByDriver, arg.name);
+        std::optional<ze_graph_argument_metadata_t> optionalMetadata;
+        if (!isStateInputName(arg.name) && !isStateOutputName(arg.name) && !isShapeTensorName(arg.name) &&
+            !isInitInputWeightsName(arg.name) && !isInitOutputWeightsName(arg.name) &&
+            !isMainInputWeightsName(arg.name)) {
+            _logger.debug("getMetadataFromProperties3 - perform pfnGraphGetArgumentMetadata");
+            ze_graph_argument_metadata_t metadata = {};
+            metadata.stype = ZE_STRUCTURE_TYPE_GRAPH_ARGUMENT_METADATA;
+            const auto result =
+                _zeroInitStruct->getGraphDdiTable().pfnGraphGetArgumentMetadata(graphHandle, indexUsedByDriver, &metadata);
+            THROW_ON_FAIL_FOR_LEVELZERO_EXT("pfnGraphGetArgumentMetadata", result, _zeroInitStruct->getGraphDdiTable());
+            optionalMetadata = metadata;
+        }
 
         addDescriptor(arg.type,
                       createIODescriptorFromLevelZero(indexUsedByDriver, arg, optionalMetadata),
                       inputs,
                       outputs);
     }
-}
-
-std::optional<ze_graph_argument_metadata_t> ZeGraphExtWrappers::getArgumentMetadata(ze_graph_handle_t graphHandle,
-                                                                                    uint32_t indexUsedByDriver,
-                                                                                    std::string_view name) const {
-    if (isStateInputName(name) || isStateOutputName(name) || isShapeTensorName(name) || isInitInputWeightsName(name) ||
-        isInitOutputWeightsName(name) || isMainInputWeightsName(name)) {
-        return std::nullopt;
-    }
-
-    _logger.debug("getArgumentMetadata - perform pfnGraphGetArgumentMetadata");
-    ze_graph_argument_metadata_t metadata = {};
-    metadata.stype = ZE_STRUCTURE_TYPE_GRAPH_ARGUMENT_METADATA;
-    const auto result =
-        _zeroInitStruct->getGraphDdiTable().pfnGraphGetArgumentMetadata(graphHandle, indexUsedByDriver, &metadata);
-    THROW_ON_FAIL_FOR_LEVELZERO_EXT("pfnGraphGetArgumentMetadata", result, _zeroInitStruct->getGraphDdiTable());
-
-    return metadata;
 }
 
 std::optional<std::string> ZeGraphExtWrappers::getCompatibilityDescriptor(ze_graph_handle_t graphHandle) const {
