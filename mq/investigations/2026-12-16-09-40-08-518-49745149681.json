@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-16-09-40-08-518-49745149681",
+  "timestamp": "2026-12-16T09:40:08Z",
+  "run_id": "49745149681",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49745149681",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "41028",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41028",
+  "author": "aniyow07",
+  "category": "Infrastructure",
+  "title": "CPU functional tests fail with Not enough CPU resources on tensor-parallel MatMul tests",
+  "signature": "not enough cpu resources|Infrastructure",
+  "signature_hash": "c0a049cd23cea298",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "CPU functional tests",
+      "conclusion": "failure",
+      "symptom": "8 smoke_Model_Distribution_MatMul_FirstTranspose TENSOR_PARALLEL cases failed with Not enough CPU resources! from istreams_executor.cpp:189 on aks-win-8-cores-16gb-test"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Aggregate status gate exits 1 because CPU functional tests failed (downstream consequence, not a root cause)"
+    }
+  ],
+  "key_errors": [
+    "ov_subgraph.cpp(97): error: Exception from openvino\\openvino\\src\\inference\\src\\cpp\\core.cpp:120:\nException from openvino\\openvino\\src\\inference\\src\\dev\\plugin.cpp:54:\nException from openvino\\openvino\\src\\inference\\src\\dev\\threading\\istreams_executor.cpp:189:\nNot enough CPU resources!",
+    "[  FAILED  ] smoke_Model_Distribution_MatMul_FirstTranspose/MatMulLayerTest.Inference/IS=([]_[])_TS={(5.1)_(5.1)}_transpose_a=1_transpose_b=0_secondary_input_type=PARAMETER_modelType=f32_trgDev=CPUconfig=(ENABLE_TENSOR_PARALLEL, true;INFERENCE_NUM_THREADS, 1;MODEL_DISTRIBUTION_POLICY, TENSOR_PARALLEL;NUM_STREAMS, 1;)",
+    "ERROR:test_parallel_runner:Run is not successful\n##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "All 8 failed tests are MatMulLayerTest cases configured with MODEL_DISTRIBUTION_POLICY=TENSOR_PARALLEL, ENABLE_TENSOR_PARALLEL=true, INFERENCE_NUM_THREADS=1 and NUM_STREAMS=1 on trgDev=CPU. Each throws Not enough CPU resources! from IStreamsExecutor::Config::update_executor_config (src/inference/src/dev/threading/istreams_executor.cpp:189). That check fires when the stream table requests more threads on a processor type than the runner's processor-type table reports as available; the likely trigger is the 8 parallel test workers on an 8-core Windows runner, which is a hypothesis not verified here. The stack (core.cpp:120, plugin.cpp:54, istreams_executor.cpp:189) does not pass through the Convert(bool) decomposition changed by PR 41028, so the PR is not the cause. Attribution to the runner is Medium confidence: the log is consistent and the identical signature was recorded 4 times before on other PRs, but it was not reproduced locally.",
+  "reproduction_steps": "Environment-dependent: needs an 8-core Windows runner (aks-win-8-cores-16gb-test) with parallel test workers. Locally, try one case on a host with a similar core topology: ov_cpu_func_tests --gtest_filter=*smoke_Model_Distribution_MatMul_FirstTranspose*TENSOR_PARALLEL*",
+  "recommended_actions": [
+    "No change to PR 41028 is needed. Re-run the failed CPU functional tests job; a second attempt of that job was already queued.",
+    "Infrastructure: check the aks-win-8-cores-16gb-test runner CPU availability, or run TENSOR_PARALLEL MatMul tests with fewer parallel workers on this runner class.",
+    "Owners of src/inference/src/dev/threading/istreams_executor.cpp: check why the available processor-type counts fall below the stream table under concurrent workers.",
+    "If the count keeps rising, open a tracking issue for the 8-core Windows runner CPU-resource check."
+  ],
+  "prevention_strategies": "Run TENSOR_PARALLEL distribution tests with one worker on 8-core Windows runners, or reserve cores for them. The rerun string Not enough CPU resources is already approved in .github/scripts/workflow_rerun/errors_to_look_for.json (line 418).",
+  "historical_context": "Same signature c0a049cd23cea298 (Infrastructure) recorded 4 times before: PRs 37073, 38080, 40680 and 40868. Earlier runs reported smoke_Model_Distribution_MatMul_BothTranspose cases; this run reports FirstTranspose cases with the same error and the same runner class."
+}
