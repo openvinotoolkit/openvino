@@ -38,12 +38,15 @@
 /src/core/include/openvino/pass/ @openvinotoolkit/openvino-ie-transformations-maintainers
 
 # OpenVINO Operators
+/src/bindings/python/src/openvino/opset*/ops.py @openvinotoolkit/openvino-operators
 /src/core/include/openvino/op/ @openvinotoolkit/openvino-operators
 /src/core/src/op/ @openvinotoolkit/openvino-operators
 /src/core/shape_inference/ @openvinotoolkit/openvino-operators
 /src/core/reference/ @openvinotoolkit/openvino-operators
 /src/core/include/openvino/opsets/ @openvinotoolkit/openvino-operators
 /src/core/dev_api/openvino/op/ @openvinotoolkit/openvino-operators
+/src/core/tests/type_prop/ @openvinotoolkit/openvino-operators
+/src/core/tests/visitors/op/ @openvinotoolkit/openvino-operators
 /src/common/transformations/include/ov_ops/ @openvinotoolkit/openvino-operators
 /src/common/transformations/src/ov_ops/ @openvinotoolkit/openvino-operators
 
