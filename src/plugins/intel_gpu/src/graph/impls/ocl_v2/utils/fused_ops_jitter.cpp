@@ -372,9 +372,15 @@ JitConstants FusedOpsCodeGenerator::make_op_jit_constants(const FusedOpsConfigur
             }
             return get_input_var_name(dep.m_idx, is_shuffled, shuffle_var);
         }();
-        auto input_type = (dep.m_type == FusedInputType::ORIGINAL)
-                              ? in_type
-                              : (dep.m_type == FusedInputType::INTERNAL ? dep.m_element_type : params.get_input_layout(dep.m_idx).data_type);
+        const auto input_type = [&]() -> ov::element::Type {
+            if (dep.m_type == FusedInputType::ORIGINAL) {
+                return in_type;
+            }
+            if (dep.m_type == FusedInputType::INTERNAL) {
+                return dep.m_element_type;
+            }
+            return params.get_input_layout(dep.m_idx).data_type;
+        }();
         auto acc_t = get_acc_t();
 
         if (input_type != acc_t) {
