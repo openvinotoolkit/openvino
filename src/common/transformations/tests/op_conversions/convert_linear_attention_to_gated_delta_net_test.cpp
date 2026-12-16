@@ -82,12 +82,7 @@ std::shared_ptr<Model> make_model_ref(const GdnCase& c) {
     const auto reshape = [](const Output<Node>& x, const std::vector<int64_t>& dims) {
         return std::make_shared<op::v1::Reshape>(x, i64(dims), true);
     };
-    Output<Node> query = reshape(params[0], {0, 0, c.q_heads, c.dk});
-    const auto default_scale = 1.0f / std::sqrt(static_cast<float>(c.dk));
-    if (c.scale != 0.0f && c.scale != default_scale)
-        query =
-            std::make_shared<op::v1::Multiply>(query,
-                                               op::v0::Constant::create(c.type, Shape{}, {c.scale / default_scale}));
+    const auto query = reshape(params[0], {0, 0, c.q_heads, c.dk});
     const auto key = reshape(params[1], {0, 0, c.q_heads, c.dk});
     const auto value = reshape(params[2], {0, 0, c.kv_heads, c.dv});
     size_t next = 3;
@@ -105,7 +100,12 @@ std::shared_ptr<Model> make_model_ref(const GdnCase& c) {
     if (c.shared_beta && c.kv_heads != 1)
         beta = std::make_shared<op::v3::Broadcast>(beta, std::make_shared<op::v3::ShapeOf>(decay));
     const auto gdn = std::make_shared<GatedDeltaNet>(query, key, value, state, decay, beta);
-    const auto output = reshape(gdn->output(0), {0, 0, c.kv_heads * c.dv});
+    Output<Node> output = gdn->output(0);
+    const auto default_scale = 1.0f / std::sqrt(static_cast<float>(c.dk));
+    if (c.scale != 0.0f && c.scale != default_scale)
+        output = std::make_shared<op::v1::Multiply>(output,
+                                                    op::v0::Constant::create(c.type, Shape{}, {c.scale / default_scale}));
+    output = reshape(output, {0, 0, c.kv_heads * c.dv});
     return std::make_shared<Model>(OutputVector{output, gdn->output(1)}, params);
 }
 
@@ -115,6 +115,8 @@ protected:
     void SetUp() override {
         TransformationTestsF::SetUp();
         manager.register_pass<pass::ConvertLinearAttentionToGatedDeltaNet>();
+        comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
+        comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
     }
 };
 
@@ -166,6 +168,13 @@ INSTANTIATE_TEST_SUITE_P(LinearAttention,
                                            with("f16",
                                                 [](GdnCase& c) {
                                                     c.type = c.state_type = element::f16;
+                                                }),
+                                           // The scale goes on the output, so a large factor cannot overflow the
+                                           // f16 query.
+                                           with("f16_explicit_scale",
+                                                [](GdnCase& c) {
+                                                    c.type = c.state_type = element::f16;
+                                                    c.scale = 4.0f;
                                                 })),
                          case_name);
 
@@ -217,6 +226,10 @@ INSTANTIATE_TEST_SUITE_P(LinearAttention,
                                            with("f16_with_f32_state",
                                                 [](GdnCase& c) {
                                                     c.type = element::f16;
+                                                }),
+                                           with("non_finite_scale_factor",
+                                                [](GdnCase& c) {
+                                                    c.scale = 3.0e38f;
                                                 })),
                          case_name);
 
