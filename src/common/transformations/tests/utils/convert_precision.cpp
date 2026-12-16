@@ -1924,6 +1924,52 @@ TEST(TransformationTests, ConvertPrecision_keep_precission_sensitive_fp32_with_e
     ASSERT_TRUE(result.valid) << result.message;
 }
 
+TEST_F(TransformationTestsF, ConvertPrecisionClampsSharedConstantOnF16Branch) {
+    const Shape input_shape{2, 8};
+    const Shape constant_shape{2, 1};
+    const auto& weightless_key = WeightlessCacheAttribute::get_type_info_static();
+    std::shared_ptr<opset10::Multiply> side_multiply;
+    std::shared_ptr<opset10::Constant> shared_constant;
+
+    {
+        auto x = make_shared<opset10::Parameter>(element::f32, input_shape);
+        auto side = make_shared<opset10::Parameter>(element::f32, input_shape);
+        shared_constant = opset10::Constant::create(element::f32, constant_shape, {100000.0f, -100000.0f});
+        shared_constant->get_rt_info()[weightless_key] = WeightlessCacheAttribute{2 * sizeof(float), 0, element::f32};
+        side_multiply = make_shared<opset10::Multiply>(side, shared_constant);
+        auto exp = make_shared<opset10::Exp>(make_shared<opset10::Multiply>(x, shared_constant));
+        auto axes = opset10::Constant::create(element::i64, Shape{1}, {1});
+        auto sum = make_shared<opset10::ReduceSum>(exp, axes);
+        auto zero = opset10::Constant::create(element::f32, Shape{}, {0.0f});
+        auto positive_sum = make_shared<opset10::Greater>(sum, zero);
+        model = make_shared<Model>(OutputVector{side_multiply, positive_sum}, ParameterVector{x, side});
+    }
+
+    {
+        auto x = make_shared<opset10::Parameter>(element::f16, input_shape);
+        auto side = make_shared<opset10::Parameter>(element::f16, input_shape);
+        auto constant = opset10::Constant::create(element::f32, constant_shape, {100000.0f, -100000.0f});
+        auto clamped = opset10::Constant::create(element::f16, constant_shape, {65504.0f, -65504.0f});
+        auto side_product = make_shared<opset10::Multiply>(side, clamped);
+        auto x_f32 = make_shared<opset10::Convert>(x, element::f32);
+        auto exp = make_shared<opset10::Exp>(make_shared<opset10::Multiply>(x_f32, constant));
+        auto axes = opset10::Constant::create(element::i64, Shape{1}, {1});
+        auto sum = make_shared<opset10::ReduceSum>(exp, axes);
+        auto sum_f16 = make_shared<opset10::Convert>(sum, element::f16);
+        auto zero = opset10::Constant::create(element::f16, Shape{}, {0.0f});
+        auto positive_sum = make_shared<opset10::Greater>(sum_f16, zero);
+        model_ref = make_shared<Model>(OutputVector{side_product, positive_sum}, ParameterVector{x, side});
+    }
+
+    comparator.enable(FunctionsComparator::CONST_VALUES);
+    manager.register_pass<pass::ConvertPrecision>(element::f32, element::f16, type_to_fuse_map{}, true);
+    manager.register_pass<pass::InjectionPass>(
+        [side_multiply, shared_constant, weightless_key](const std::shared_ptr<Model>&) {
+            EXPECT_EQ(side_multiply->get_input_node_ptr(1)->get_rt_info().count(weightless_key), 0);
+            EXPECT_EQ(shared_constant->get_rt_info().count(weightless_key), 1);
+        });
+}
+
 TEST(TransformationTests, ConvertPrecision_keep_precission_sensitive_fp32_with_reducemean) {
     shared_ptr<Model> model, model_ref;
     pass::Manager manager;
