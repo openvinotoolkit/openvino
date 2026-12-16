@@ -563,7 +563,8 @@ void add_common_consts(const RuntimeParams& params, JitConstants& jit, bool down
 
     ov::element::Type weight_dt = params.get_input_layout(static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_0)).data_type;
     const auto own_weight_dt = params.get_input_layout(static_cast<size_t>(down ? MOE3GemmInputIndex::WEIGHT_2 : MOE3GemmInputIndex::WEIGHT_0)).data_type;
-    bool is_signed_weight = (own_weight_dt == ov::element::i4 || own_weight_dt == ov::element::i8);
+    // The compressed weight types: only i4 and i8 are signed
+    const bool is_signed_weight = ov::element::Type(own_weight_dt).is_signed();
     jit.make("WEIGHT_IS_SIGNED", is_signed_weight ? 1 : 0);
     // auto scale_dt = params.get_input_layout(static_cast<size_t>(MOE3GemmInputIndex::SCALE_0)).data_type;
     // auto zp_dt = params.get_input_layout(static_cast<size_t>(MOE3GemmInputIndex::ZP_0)).data_type;
@@ -1580,20 +1581,17 @@ public:
                     gemv_n_blocks[gemv] = get_gemv_n_block(routed_params, down, shared_slot);
                     gemv_shared_slots[gemv] = shared_slot ? get_shared_split(routed_params, down) : 0;
                 }
-            } else {
+            } else if (decode_impl == MoeGemmImpl::int3_batched_gemv) {
                 add_stage(int3_gemv_gate_up, routed_params);
                 add_stage(int3_gemv_down, routed_params);
             }
             const bool shared_own_gemv = shared_gemv == SharedGemv::batched_gemv || shared_gemv == SharedGemv::int3_gemv;
             add_stage(shared_own_gemv ? mlp_reduce_shared_input : mlp_reduce, routed_params);
-            if (shared_gemv == SharedGemv::batched_gemv) {
+            if (shared_own_gemv) {
                 const auto shared_params = make_shared_params(params);
-                add_stage(mlp_gate_up_shared, shared_params);
-                add_stage(mlp_down_shared, shared_params);
-            } else if (shared_gemv == SharedGemv::int3_gemv) {
-                const auto shared_params = make_shared_params(params);
-                add_stage(int3_gemv_gate_up_shared, shared_params);
-                add_stage(int3_gemv_down_shared, shared_params);
+                const bool int3 = shared_gemv == SharedGemv::int3_gemv;
+                add_stage(int3 ? int3_gemv_gate_up_shared : mlp_gate_up_shared, shared_params);
+                add_stage(int3 ? int3_gemv_down_shared : mlp_down_shared, shared_params);
             }
         }
         if (is_grouped_gemm(prefill_impl) || is_grouped_gemm(decode_impl)) {
@@ -1732,7 +1730,7 @@ public:
                                         " (scale shape=",
                                         sshape,
                                         ")");
-                        if (moe_fusion_wei_addr.zp[i] && gemm_has_zp(cur_moe->_config.has_zp, moe_fusion_wei_addr.zp[i]->get_layout())) {
+                        if (gemm_has_zp(cur_moe->_config.has_zp, moe_fusion_wei_addr.zp[i])) {
                             const auto& zshape = moe_fusion_wei_addr.zp[i]->get_layout().get_shape();
                             OPENVINO_ASSERT(zshape == sshape, "moe_3gemm GEMM ", i, " scale shape ", sshape, " does not match zp shape ", zshape);
                         }
@@ -1770,20 +1768,23 @@ public:
         }
     }
 
-    void init_shared_primitives(cldnn::engine& engine, const struct moe_fusion_weights_base_addr& addr, int batch) {
+    void init_shared_primitives(cldnn::engine& engine, const struct moe_fusion_weights_base_addr& addr, int batch, bool config_has_zp) {
         if (_shared_gate_proj && _shared_gate_proj->m_batch == batch) {
             return;
         }
 
         OPENVINO_ASSERT(addr.shared_weight[0], "MoE shared expert enabled (num_shared_expert > 0) but shared weight buffers are not bound");
+        // Set by init_shared_expert() for a primitive with all the shared expert inputs
+        OPENVINO_ASSERT(_shared_gate_up_group_size > 0 && _shared_down_group_size > 0,
+                        "MoE shared expert group sizes are not initialized: the primitive lacks shared expert inputs");
 
         _shared_intermediate_size = static_cast<int>(addr.shared_weight[0]->get_layout().count() / _hidden_size);
         auto eng = engine.get_onednn_engine();
         using t = onednn_matmul::type;
 
-        // Helper: returns true if the memory is a real ZP buffer (not a dynamic placeholder used for symmetric quantization).
-        auto is_valid_zp = [](const memory::ptr& m) {
-            return m && m->get_layout().data_type != data_types::dynamic;
+        // A symmetric GEMM has a dynamic placeholder instead of the zero point
+        const auto is_valid_zp = [&](const memory::ptr& m) {
+            return gemm_has_zp(config_has_zp, m);
         };
 
         // 1. Up (Standard Linear)
@@ -1874,7 +1875,10 @@ public:
                                             size_t token_num,
                                             cldnn::event::ptr ret_event) {
         const int batch = static_cast<int>(token_num);
-        init_shared_primitives(instance.get_network().get_engine(), scratch.moe_fusion_wei_addr, batch);
+        init_shared_primitives(instance.get_network().get_engine(),
+                               scratch.moe_fusion_wei_addr,
+                               batch,
+                               instance.get_typed_desc<moe_3gemm_fused_compressed>()->_config.has_zp);
         if (!_shared_gate_proj || !_shared_up_proj || !_shared_down_proj || !_shared_gate_gate_proj) {
             on_after_exec_sync(stream);
             return ret_event;

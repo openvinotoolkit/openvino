@@ -677,6 +677,8 @@ INSTANTIATE_TEST_SUITE_P(
                          with_compression({}, {GemmCompression{}, GemmCompression{}, GemmCompression{element::u4, true, 0}})},
         SharedExpertCase{"SharedGateUpZeroPoint", with_compression({}, {GemmCompression{}, GemmCompression{element::u4, false}, GemmCompression{}})},
         SharedExpertCase{"SharedZeroPointWidth", with_compression({}, all_gemms({element::u8, true, 128, element::u4}))},
+        // The u3 kernels take 8-bit zero points only
+        SharedExpertCase{"SharedU3ZeroPointWidth", with_compression(routed_u3, all_gemms({element::u3, true, 128, element::u4}))},
         SharedExpertCase{"SharedFloatingZeroPoint", with_compression({}, all_gemms({element::u8, true, 128, element::f8e4m3}))},
         SharedExpertCase{"RoutedGateUpSignedness",
                          with_compression({symmetric[0], GemmCompression{element::u4, false}, GemmCompression{element::u4, false}}, {})},

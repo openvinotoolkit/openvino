@@ -3148,6 +3148,11 @@ std::vector<paged_attention_test_params> mixed_hpg_heads_cases() {
         const auto head_cases = mixed_hpg_cases(head);
         cases.insert(cases.end(), head_cases.begin(), head_cases.end());
     }
+    // Xe3p's wide MIXED workgroups: 64 heads are many_heads below 1024 EUs (128 queries at heads 64 / 96 / 128, 64 at 256 /
+    // 512), and 129 / 300 new tokens pass a full query tile. Appended so the indices above stay.
+    for (const int head : {64, 128, 256, 96, 512}) {
+        cases.push_back(sharp_softmax(feature_case({{129, 70}, {300, 40}}, 64, 8, head, head)));
+    }
     return cases;
 }
 }  // namespace

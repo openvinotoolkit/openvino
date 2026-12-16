@@ -244,12 +244,13 @@ FuseMOECompressedSharedExpert::FuseMOECompressedSharedExpert() {
         }
 
         // The shared expert takes 10 more inputs: weights [1, N, groups, group_size], scale / zp [1, N, groups, 1], then the
-        // gate. Its weight types, zero point forms and group size are its own, as it runs on GEMV dispatches of its own if
-        // they differ from the routed ones.
+        // gate. Its weight types, zero point forms and group size are its own: if they differ from the routed ones, the
+        // primitive computes it on GEMV dispatches of its own, or on OneDNN where no GEMV kernel takes it.
         auto config = moe->get_config();
         OutputVector new_inputs = moe->input_values();
         const auto view = [](const std::shared_ptr<ov::Node>& node, ov::Shape shape) {
             const auto constant = ov::as_type_ptr<ov::op::v0::Constant>(node);
+            OPENVINO_ASSERT(constant, "FuseMOECompressedSharedExpert: ", node->get_friendly_name(), " is expected to be a Constant");
             shape.insert(shape.begin(), 1);
             auto result = std::make_shared<ov::op::v0::Constant>(*constant, shape);
             ov::copy_weightless_cache_attr(constant, result);
