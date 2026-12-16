@@ -10193,7 +10193,8 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_attention_opset25_window_nonpad) {
                                           -0.256206f,
                                           0.196508f,
                                           -0.610694f});
-    test_case.run_with_tolerance_as_fp(1e-4f);
+    // The absolute-tolerance comparison accepts NaN, which would hide a NaN zero row.
+    test_case.run(10);
 }
 
 OPENVINO_TEST(${BACKEND_NAME}, onnx_model_attention_opset24_qk_mode3_softmax_precision_float16) {
@@ -10267,7 +10268,8 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_attention_opset23_softmax_precision_fl
     test_case.add_input<float>({1.0f, 2.0f});               // V: (1, 1, 2, 1)
     test_case.add_input<bool>({true, true, false, false});  // M: (1, 1, 2, 2)
     test_case.add_expected_output<float>(Shape{1, 1, 2, 1}, {1.268941f, 0.0f});
-    test_case.run_with_tolerance_as_fp(1e-3f);
+    // 13 bits cover the FLOAT16 softmax rounding; unlike run_with_tolerance_as_fp, NaN is rejected.
+    test_case.run(13);
 }
 
 OPENVINO_TEST(${BACKEND_NAME}, onnx_model_attention_opset23_softmax_precision_float16_overflow) {
@@ -10379,7 +10381,8 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_attention_opset25_window_past_fully_ma
     // Y: (1, 1, 3, 2)
     test_case.add_expected_output<float>(Shape{1, 1, 3, 2},
                                          {0.052830f, -1.184392f, 0.000000f, 0.000000f, 0.000000f, 0.000000f});
-    test_case.run_with_tolerance_as_fp(1e-4f);
+    // The visible row copies V exactly; unlike run_with_tolerance_as_fp, NaN zero rows are rejected.
+    test_case.run();
 }
 
 OPENVINO_TEST(${BACKEND_NAME}, onnx_model_attention_opset25_window_large) {
