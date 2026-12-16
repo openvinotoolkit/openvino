@@ -31,7 +31,6 @@
 #include "openvino/pass/pattern/op/or.hpp"
 #include "openvino/pass/pattern/op/pattern.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
-#include "openvino/util/pp.hpp"
 #include "transformations/utils/utils.hpp"
 
 namespace ov::intel_gpu {
@@ -109,7 +108,7 @@ FuseMoEExpertSort::FuseMoEExpertSort(size_t max_num_experts) {
     auto counts_m = wrap_type<v12::ScatterElementsUpdate>({zeros_m, sorted_ids_cvt_m, updates_m, 0}, {{"reduction", "sum"}, {"use_init_val", true}});
     auto offsets_m = wrap_type<v0::CumSum>({counts_m, 0}, {{"exclusive", false}, {"reverse", false}});
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](Matcher& m) {
         if (transformation_callback(m.get_match_root())) {
             return false;
         }
