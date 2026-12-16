@@ -37,4 +37,11 @@ protected:
     void SetUp() override;
 };
 
+// GatedDeltaNet op built directly with a per-key gate [B, T, v_head_nums, qk_head_size] (Kimi Delta
+// Attention); the reference comes from the template plugin.
+class GatedDeltaNetPerKeyGate : public GatedDeltaNet {
+protected:
+    void SetUp() override;
+};
+
 }  // namespace ov::test

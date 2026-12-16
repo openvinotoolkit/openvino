@@ -127,8 +127,9 @@ OutputVector translate_gated_delta_net(const NodeContext& context) {
     // [B, H_v, key_dim, value_dim] layout; ggml graphs pack both in ggml's state layout.
     const bool split_outputs = context.get_attribute<bool>("split_outputs", false);
 
-    // kda needs the Loop path; "force_ref" lets tests exercise the Loop path's multi-head packing
-    // against the ggml-CPU oracle for the scalar-gate case too.
+    // The fused op takes a per-key gate only when its width matches the key head size; any other
+    // kda gate uses the Loop path. "force_ref" lets tests exercise the Loop path's multi-head
+    // packing against the ggml-CPU oracle for the scalar-gate and per-key cases too.
     const int64_t S_k = q_shape[3].get_length();
     if ((kda && S_k != S_v) || context.get_attribute<bool>("force_ref", false)) {
         FRONT_END_OP_CONVERSION_CHECK(!split_outputs, "GATED_DELTA_NET split outputs require the fused path");

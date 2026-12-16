@@ -12,4 +12,8 @@ TEST_P(PagedGatedDeltaNetLayerTest, Inference) {
     run();
 }
 
+TEST_P(PagedGatedDeltaNetPerKeyGateLayerTest, Inference) {
+    run();
+}
+
 }  // namespace ov::test
