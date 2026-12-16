@@ -223,8 +223,11 @@ bool program_helpers::is_buffer_view_of_input0(const program_node& n, view_resol
     }
     if (n.is_type<reorder>()) {
         // The post-freeze remove_redundant_reorders rewrites reorders freely (chain shrinking, padding merges,
-        // duplicate merges), so any plain single-input reorder may end up as a view of its input.
-        return n.get_dependencies().size() == 1 && !n.as<reorder>().get_primitive()->has_surface_input();
+        // duplicate merges), but it only ever turns a reorder into a view when layout::compatible() holds or in the
+        // fsv16 -> bfyx spatial-1 case, and both require identical data types. A reorder that converts the data type
+        // always computes, so it is never a candidate (treating it as a view would reject safe sums).
+        return n.get_dependencies().size() == 1 && !n.as<reorder>().get_primitive()->has_surface_input() &&
+               n.get_input_layout(0).data_type == n.get_output_layout().data_type;
     }
     return false;
 }
