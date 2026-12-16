@@ -142,8 +142,9 @@ protected:
 
 using Gen = qsa::AttentionGenerator<sparse_pa>;
 
-// Subgroups of a BY_CHANNEL key write work-group: one per row of a quantization group, so that appending a token to a
-// group does not walk its cached rows one after the other. Their per-channel ranges meet in SLM (8 bytes per channel each).
+// Subgroups of a BY_CHANNEL key write work-group: up to one per row of a quantization group (at most 16, and as many as the SLM
+// limit allows), so that appending a token to a group does not walk its cached rows one after the other; with fewer subgroups
+// than rows each takes several. Their per-channel ranges meet in SLM (8 bytes per channel each).
 size_t kchannel_subgroups(const sparse_pa& desc) {
     const size_t slm_limit = (32 * 1024) / (8 * std::max<size_t>(1, desc.k_head_size));
     return std::clamp<size_t>(std::min<size_t>(desc.key_quant.group_size, slm_limit), 1, 16);

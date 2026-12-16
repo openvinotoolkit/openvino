@@ -199,6 +199,23 @@ TEST(PagedGatedDeltaNetGatedValidation, IntegerBetaRejected) {
                  ov::NodeValidationFailure);
 }
 
+// gate_bias and gate_scale are added to and multiplied with the gate, so they have its type
+TEST(PagedGatedDeltaNetGatedValidation, GateBiasOfAnotherTypeRejected) {
+    auto in = make_inputs();
+    auto args = gdn_args(in, to_heads(in.a), to_heads(in.b));
+    args.push_back(ov::op::v0::Constant::create(ov::element::f32, per_head, std::vector<float>{0.5F, -0.25F, 1.0F, 0.0F}));
+    args.push_back(scale_const());
+    EXPECT_THROW(std::make_shared<ov::intel_gpu::op::PagedGatedDeltaNetGated>(args, true, 1e-6F, 1e-6F), ov::NodeValidationFailure);
+}
+
+// The index inputs (subsequence begins, block indices, ...) are i32, as for PagedGatedDeltaNet
+TEST(PagedGatedDeltaNetGatedValidation, IndexInputOfAnotherTypeRejected) {
+    auto in = make_inputs();
+    in.others[4] = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{-1});
+    EXPECT_THROW(std::make_shared<ov::intel_gpu::op::PagedGatedDeltaNetGated>(gated_args(in, to_heads(in.a), to_heads(in.b)), true, 1e-6F, 1e-6F),
+                 ov::NodeValidationFailure);
+}
+
 // A value input of rank 1 has no head axis: it is a validation error, not an out-of-range read
 TEST(PagedGatedDeltaNetGatedValidation, ValueWithoutHeadAxisRejected) {
     auto in = make_inputs();

@@ -57,7 +57,8 @@ KeepMOE3GemmConstPrecision::KeepMOE3GemmConstPrecision() {
             return false;
         }
 
-        // ConvertPrecision unpacks only 4-bit constants, so wider weights and zero points need no protection.
+        // ConvertPrecision unpacks only 4-bit constants (to 8 bits), so weights and zero points of the other types (8-bit, u3)
+        // need no protection.
         auto enable_if_4bit = [&](const std::shared_ptr<Node>& pattern_node) {
             if (pattern_map.count(pattern_node) == 0) {
                 return;

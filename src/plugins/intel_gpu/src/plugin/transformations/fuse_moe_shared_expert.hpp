@@ -58,7 +58,8 @@ public:
  *
  * [ ] marks optional nodes; the Convert / Reshape after the MOE stay in the graph. sh_gate, sh_up and sh_down are
  * group-compressed or per-channel compressed decompression chains: their constants are passed as
- * [1, N, groups, group_size] weights and [1, N, groups, 1] scale / zp (one group for per-channel), and gate_gate is
+ * [1, N, groups, group_size] weights and [1, N, groups, 1] scale / zp (one group for per-channel, and a [1, 1, 1, 1] zp for
+ * one zero point of all the weights), and gate_gate is
  * folded into a dense f16 [hidden] vector. The fused primitive computes the shared expert next to the routed ones,
  * which removes four FullyConnected and the eltwise ops per layer. The rewrite requires:
  *  - the shared expert reads the MOE input x: the fused node feeds it the same tensor;

@@ -238,11 +238,44 @@ std::vector<std::string> pipeline_stages() {
     return {"RBAR", "DOWN_PROJ", "UP_PROJ"};
 }
 
+size_t scratch_limit_bytes() {
+    return GPU_DEBUG_VALUE_OR(finalized_test_config().get_gr_scratch_limit_mb(), size_t{256}) << 20;
+}
+
+size_t pd_min_rows() {
+    const int64_t rows = GPU_DEBUG_VALUE_OR(finalized_test_config().get_gr_pd_row_threshold(), int64_t{-1});
+    return rows >= 0 ? static_cast<size_t>(rows) : 5 * static_cast<size_t>(get_test_engine().get_device_info().execution_units_count);
+}
+
+/// The regime of a compressed READ of `rows` rows, as read_plan() picks it before the tier-specific stages.
+struct gr_q_plan {
+    bool predequant;  // both matrices (and W_inject) are dequantized into f16 scratch and the f16 routing runs on them
+    bool single;      // one gr_read_dpas dispatch: the compressed one, or the f16 one on the predequantized weights
+};
+
+gr_q_plan q_read_plan(size_t rows, size_t D, bool write_gate) {
+    const bool single_q = D % 32 == 0 && rows * kBranches * D * 2 > scratch_limit_bytes();
+    // The compressed single kernel has no write-gate tile: with a write gate that regime predequantizes as well.
+    const bool predequant = rows > pd_min_rows() || (write_gate && single_q);
+    if (!predequant) {
+        return {false, single_q};
+    }
+    const size_t eu = get_test_engine().get_device_info().execution_units_count;
+    return {true, D % 32 == 0 && rows > 4 * eu};
+}
+
 /// The gemv tier (up to 8 rows) of compressed weights folds RBAR into DOWN_PROJ when the K range of a subgroup, C*D split over the
-/// subgroups of a work-group, is at most 256 values and inside one branch. The split is that of gr_down_tiling().
+/// subgroups of a work-group, is at most 256 values and inside one branch. The split is that of gr_down_tiling(). Never with the
+/// K-permuted Rbar of 4-bit weights, which the decode GEMMs read when D % 128 == 0 and 32 rows take neither the predequantized
+/// nor the single-kernel path.
 bool runs_fused_rbar(size_t rows, size_t D, size_t L, bool u4, bool write_gate) {
-    constexpr size_t gemv_rows = 8, C = 4, dpas_k_step = 32, dpas_n = 16, subgroup = 16;
-    if (rows > gemv_rows) {
+    constexpr size_t gemv_rows = 8, decode_rows = 32, dpas_k_step = 32, dpas_n = 16, subgroup = 16;
+    const auto plan = q_read_plan(rows, D, write_gate);
+    if (rows > gemv_rows || plan.predequant || plan.single) {
+        return false;
+    }
+    const auto decode_plan = q_read_plan(decode_rows, D, write_gate);
+    if (u4 && D % 128 == 0 && !decode_plan.predequant && !decode_plan.single) {
         return false;
     }
     const auto largest_divisor_up_to = [](size_t n, size_t cap) {
@@ -254,7 +287,7 @@ bool runs_fused_rbar(size_t rows, size_t D, size_t L, bool u4, bool write_gate) 
         return size_t{1};
     };
     const auto& info = get_test_engine().get_device_info();
-    const size_t cd = C * D;
+    const size_t cd = kBranches * D;
     const size_t cd_steps = cd / dpas_k_step;
     const size_t column_tiles = L / dpas_n + (write_gate ? 1 : 0);
     size_t ksplit = largest_divisor_up_to(cd_steps, 16);
@@ -270,9 +303,18 @@ bool runs_fused_rbar(size_t rows, size_t D, size_t L, bool u4, bool write_gate) 
     return k_per_subgroup <= 256 && D % k_per_subgroup == 0;
 }
 
-/// One token of 8-bit per-channel weights runs the plain GEMV pair, whose DOWN_PROJ applies RBAR (and a fused WRITE) itself.
-bool runs_gemv_pair(size_t rows, size_t D, size_t L, bool u8_per_channel) {
-    return rows == 1 && u8_per_channel && D % 256 == 0 && (L == 128 || L == 256 || L == 512);
+/// One token of 8-bit per-channel weights runs the plain GEMV pair, whose DOWN_PROJ applies RBAR (and a fused WRITE) itself. Its
+/// work-group holds one subgroup per 256-element K segment of C*D.
+bool runs_gemv_pair(size_t rows, size_t D, size_t L, bool u8_per_channel, bool write_gate) {
+    constexpr size_t segment = 256, subgroup = 16;
+    if (rows != 1 || !u8_per_channel || D % segment != 0 || (L != 128 && L != 256 && L != 512)) {
+        return false;
+    }
+    if ((kBranches * D / segment) * subgroup > get_test_engine().get_device_info().max_work_group_size) {
+        return false;
+    }
+    const auto plan = q_read_plan(rows, D, write_gate);
+    return !plan.predequant && !plan.single;
 }
 
 std::vector<std::string> expected_read_stages(size_t rows, size_t D, size_t L) {
@@ -601,15 +643,6 @@ struct gr_quant_case {
     bool is_caching_test = false;
 };
 
-size_t scratch_limit_bytes() {
-    return GPU_DEBUG_VALUE_OR(finalized_test_config().get_gr_scratch_limit_mb(), size_t{256}) << 20;
-}
-
-size_t pd_min_rows() {
-    const int64_t rows = GPU_DEBUG_VALUE_OR(finalized_test_config().get_gr_pd_row_threshold(), int64_t{-1});
-    return rows >= 0 ? static_cast<size_t>(rows) : 5 * static_cast<size_t>(get_test_engine().get_device_info().execution_units_count);
-}
-
 class gated_residual_quant_test : public ::testing::TestWithParam<gr_quant_case> {};
 
 /// Largest |a - b| over two equally long vectors.
@@ -675,25 +708,23 @@ TEST_P(gated_residual_quant_test, matches_decompressed_f16_path) {
     // compressed weights use the 3-dispatch pipeline unless its Rbar scratch exceeds the limit
     const auto expected = tc.scalar ? std::vector<std::string>{"READ"} : expected_read_stages(p.rows, p.D, p.L);
     EXPECT_EQ(f16_run.stages, expected);
-    const bool single_q = p.D % 32 == 0 && p.rows * p.C * p.D * 2 > scratch_limit_bytes();
-    // The compressed single kernel has no write-gate tile: with a write gate that regime predequantizes as well.
-    const bool predequant = p.rows > pd_min_rows() || (tc.write_gate && single_q);
+    const auto plan = q_read_plan(p.rows, p.D, tc.write_gate);
     std::vector<std::string> expected_q;
     if (tc.scalar) {
         // one kernel, the weights are dequantized in registers
         expected_q = expected;
-    } else if (predequant) {
+    } else if (plan.predequant) {
         // both matrices (and W_inject) are dequantized into f16 scratch and the f16 kernels (f16 routing) run on them
         expected_q = {"DEQUANT", "DEQUANT"};
         if (tc.write_gate) {
             expected_q.emplace_back("DEQUANT");
         }
         expected_q.insert(expected_q.end(), expected.begin(), expected.end());
-    } else if (single_q) {
+    } else if (plan.single) {
         expected_q = {"READ_DPAS"};
-    } else if (runs_gemv_pair(p.rows, p.D, p.L, !tc.u4 && (tc.group == 0 || tc.group == kPerChannel))) {
+    } else if (runs_gemv_pair(p.rows, p.D, p.L, !tc.u4 && wd.G == 1 && wu.G == 1 && (!tc.write_gate || wi.G == 1), tc.write_gate)) {
         expected_q = {"DOWN_GEMV", "UP_GEMV"};
-    } else if (!(tc.u4 && p.D % 128 == 0) && runs_fused_rbar(p.rows, p.D, p.L, tc.u4, tc.write_gate)) {
+    } else if (runs_fused_rbar(p.rows, p.D, p.L, tc.u4, tc.write_gate)) {
         // gemv: DOWN_PROJ may normalize the residual itself (no RBAR dispatch) when a subgroup's K range is short and inside one
         // branch, never for the K-permuted 4-bit Rbar
         expected_q = {"DOWN_PROJ", "UP_PROJ"};
@@ -788,7 +819,8 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                              gr_quant_case{1, 2048, 256, false, true},
                              gr_quant_case{1, 2048, 128, false, false, true, false},
                              gr_quant_case{1, 1024, 512, false, true, true},
-                             gr_quant_case{1, 768, 256, false, true},  // 256-element K segments: 3 subgroups per branch
+                             gr_quant_case{1, 768, 256, false, true},                    // 256-element K segments: 3 subgroups per branch
+                             gr_quant_case{1, 256, 128, false, false, false, true, 64},  // grouped 8-bit weights: not the GEMV pair
                              gr_quant_case{8, 2560, 320, false},
                              gr_quant_case{17, 2560, 320, true, true},
                              gr_quant_case{17, 2560, 320, false},
@@ -1242,23 +1274,35 @@ TEST_P(gated_residual_write_read_test, matches_separate_write_and_read) {
     const auto read_inst = separate_net->get_primitive("read");
     ASSERT_EQ(fused_inst->outputs_memory_count(), tc.write_gate ? 3U : 2U);
 
-    // one node, the WRITE kernel first and then the stages of the READ; the decode DOWN_PROJs that fold RBAR in apply the WRITE
-    // themselves (R' may then differ by one f16 rounding, which carries into the READ)
-    auto expected_stages = executed_stages(*separate_net, "read");
-    const bool write_in_read = expected_stages.size() == 2 && (expected_stages[0] == "DOWN_PROJ" || expected_stages[0] == "DOWN_GEMV");
-    if (!write_in_read) {
+    // One node: the WRITE kernel first and then the stages of the READ, unless the READ's DOWN_PROJ folds RBAR in (the one-token
+    // GEMV pair or the gemv-tier fused RBAR) and then applies the WRITE itself.
+    const bool gemv_pair = tc.wtype == 8 && runs_gemv_pair(p.rows, p.D, p.L, true, tc.write_gate);
+    const bool fused_rbar = !gemv_pair && tc.wtype != 0 && runs_fused_rbar(p.rows, p.D, p.L, tc.wtype == 4, tc.write_gate);
+    const bool write_in_read = gemv_pair || fused_rbar;
+    const auto read_stages = executed_stages(*separate_net, "read");
+    std::vector<std::string> expected_stages;
+    if (gemv_pair) {
+        expected_stages = {"DOWN_GEMV", "UP_GEMV"};
+    } else if (fused_rbar) {
+        expected_stages = {"DOWN_PROJ", "UP_PROJ"};
+    } else {
+        expected_stages = read_stages;
         expected_stages.insert(expected_stages.begin(), "WRITE");
     }
+    if (write_in_read) {
+        EXPECT_EQ(read_stages, expected_stages) << "the separate READ takes the same route";
+    }
     EXPECT_EQ(executed_stages(*fused_net, "fused"), expected_stages);
-    const auto expect_same = [&](float got, float ref, float tol, const char* what, size_t i) {
-        if (write_in_read) {
-            ASSERT_NEAR(got, ref, tol * std::max(1.0F, std::abs(ref))) << what << " mismatch at " << i;
-        } else {
-            ASSERT_EQ(got, ref) << what << " differs at " << i;
+    // Equal outputs; when the READ applies the WRITE, R' may differ by one f16 rounding, which carries into the READ.
+    const auto same = [&](float got, float ref, float tol) -> ::testing::AssertionResult {
+        const bool ok = write_in_read ? std::abs(got - ref) <= tol * std::max(1.0F, std::abs(ref)) : got == ref;
+        if (ok) {
+            return ::testing::AssertionSuccess();
         }
+        return ::testing::AssertionFailure() << got << " vs " << ref;
     };
 
-    // the same kernels run on the same data: the results agree exactly
+    // R' matches the WRITE reference, and the outputs of the merged node match those of the separate WRITE and READ nodes
     const auto expected_r = reference_write(p.rows, C, p.D, residual, y, prev_gate);
     const auto r_new = read_back(fused_inst->output_memory_ptr(tc.write_gate ? 2 : 1));
     ASSERT_EQ(r_new.size(), expected_r.size());
@@ -1270,17 +1314,17 @@ TEST_P(gated_residual_write_read_test, matches_separate_write_and_read) {
     const auto fused_mixed = read_back(fused_inst->output_memory_ptr(0));
     ASSERT_EQ(fused_mixed.size(), separate_mixed.size());
     for (size_t i = 0; i < separate_r.size(); i++) {
-        expect_same(static_cast<float>(r_new[i]), static_cast<float>(separate_r[i]), 1e-3F, "R'", i);
+        ASSERT_TRUE(same(static_cast<float>(r_new[i]), static_cast<float>(separate_r[i]), 1e-3F)) << "R' differs at " << i;
     }
     for (size_t i = 0; i < separate_mixed.size(); i++) {
-        expect_same(static_cast<float>(fused_mixed[i]), static_cast<float>(separate_mixed[i]), 4e-3F, "mixed", i);
+        ASSERT_TRUE(same(static_cast<float>(fused_mixed[i]), static_cast<float>(separate_mixed[i]), 4e-3F)) << "mixed differs at " << i;
     }
     if (tc.write_gate) {
         const auto separate_gate = read_back(read_inst->output_memory_ptr(1));
         const auto fused_gate = read_back(fused_inst->output_memory_ptr(1));
         ASSERT_EQ(fused_gate.size(), separate_gate.size());
         for (size_t i = 0; i < separate_gate.size(); i++) {
-            expect_same(static_cast<float>(fused_gate[i]), static_cast<float>(separate_gate[i]), 4e-3F, "write gate", i);
+            ASSERT_TRUE(same(static_cast<float>(fused_gate[i]), static_cast<float>(separate_gate[i]), 4e-3F)) << "write gate differs at " << i;
         }
     }
 }
@@ -1293,8 +1337,8 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                                            gr_write_read_case{37, 64, 32, true, 0},    // mid / wide tiling
                                            gr_write_read_case{0, 64, 32, true, 0},     // single kernel: rows > 4 * EUs
                                            gr_write_read_case{37, 64, 16, true, 0},    // scalar gr_read
-                                           gr_write_read_case{1, 64, 32, true, 4},     // compressed decode
-                                           gr_write_read_case{3, 64, 32, false, 4},    // compressed gemv
+                                           gr_write_read_case{1, 64, 32, true, 4},     // 4-bit gemv: fused-RBAR DOWN_PROJ applies the WRITE
+                                           gr_write_read_case{3, 64, 32, false, 4},    // the same without a write gate
                                            gr_write_read_case{0, 64, 32, true, 4},     // compressed predequantized single kernel: rows > 5 * EUs
                                            gr_write_read_case{7, 128, 32, true, 8},    // 8-bit gemv: DOWN_PROJ applies the WRITE
                                            gr_write_read_case{1, 2048, 256, true, 8},  // one token: the GEMV pair applies the WRITE

@@ -23,8 +23,8 @@
 #    error "Split GEMV iterations require the group size to be SUBGROUP_SIZE"
 #endif
 
-// Experts per token: MAX_TOPK for non-shared, MAX_TOPK+1 with shared expert.
-// Used by batched GEMV to decompose flat workgroup ID into (token_idx, expert_slot).
+// Expert slots per token of the batched GEMV buffers: MAX_TOPK, plus one with the shared expert. The work-groups map to
+// them through moe_grid_map().
 #if SHARED_EXPERT_ENABLE
 #define EXPERTS_PER_TOKEN (MAX_TOPK + 1)
 #else
@@ -257,6 +257,36 @@ inline float2 FUNC(shared_u8_rows2)(const __global uchar* w,
 #        error "MOE_S_VEC must be 1, or 2 with MOE_W_VEC 2"
 #    endif
 
+// The 4 low / high nibbles of 4 bytes of a 4-bit row as half4, sign-extended for i4
+#    if WEIGHT_IS_SIGNED
+#        define MOE_W_LO4(b) convert_half4(as_char4(select((b) & (uchar4)0x0F, (b) | (uchar4)0xF0, as_char4(((b) & (uchar4)0x08) != (uchar4)0))))
+#        define MOE_W_HI4(b) MOE_W_LO4((b) >> (uchar4)4)
+#    else
+#        define MOE_W_LO4(b) convert_half4((b) & (uchar4)0x0F)
+#        define MOE_W_HI4(b) convert_half4((b) >> (uchar4)4)
+#    endif
+#    if SHARED_EXPERT_ENABLE && SHARED_MIXED
+// 4 bytes of an 8-bit shared row as float4
+#        if SHARED_WEIGHT_IS_SIGNED
+#            define MOE_W_Q8(b) convert_float4(as_char4(b))
+#        else
+#            define MOE_W_Q8(b) convert_float4(b)
+#        endif
+#    endif
+
+// Zero point i of a 4-bit routed GEMM (packed two per byte if zp_int4), 0 without HAS_ZP
+inline float FUNC(moe_w_zp)(const __global uchar* z, int i, bool zp_int4) {
+#    if HAS_ZP
+    if (zp_int4) {
+        const uchar zb = z[i / 2];
+        return (float)((i & 1) ? (zb >> 4) : (zb & 0xf));
+    }
+    return (float)z[i];
+#    else
+    return 0.0f;
+#    endif
+}
+
 #    if MOE_W_VEC > 1
 #        define MOE_W_CH4 (8 * MOE_W_VEC)
 #        define MOE_W_CH8 (4 * MOE_S_VEC)
@@ -265,25 +295,6 @@ inline float2 FUNC(shared_u8_rows2)(const __global uchar* w,
 #        ifndef MOE_W_UNR
 #            define MOE_W_UNR 4
 #        endif
-#        if WEIGHT_IS_SIGNED
-#            define MOE_W_LO4(b) convert_half4(as_char4(select((b) & (uchar4)0x0F, (b) | (uchar4)0xF0, as_char4(((b) & (uchar4)0x08) != (uchar4)0))))
-#            define MOE_W_HI4(b) MOE_W_LO4((b) >> (uchar4)4)
-#        else
-#            define MOE_W_LO4(b) convert_half4((b) & (uchar4)0x0F)
-#            define MOE_W_HI4(b) convert_half4((b) >> (uchar4)4)
-#        endif
-
-inline float FUNC(moe_w_zp)(const __global uchar* z, int i, bool zp_int4) {
-#        if HAS_ZP
-    if (zp_int4) {
-        const uchar zb = z[i / 2];
-        return (float)((i & 1) ? (zb >> 4) : (zb & 0xf));
-    }
-    return (float)z[i];
-#        else
-    return 0.0f;
-#        endif
-}
 
 // A . q over 8 K-elements of a 4-bit row (nibble j = element j)
 inline float FUNC(moe_w_dot4)(uint w, half8 a) {
@@ -293,11 +304,6 @@ inline float FUNC(moe_w_dot4)(uint w, half8 a) {
 }
 
 #        if SHARED_EXPERT_ENABLE && SHARED_MIXED
-#            if SHARED_WEIGHT_IS_SIGNED
-#                define MOE_W_Q8(b) convert_float4(as_char4(b))
-#            else
-#                define MOE_W_Q8(b) convert_float4(b)
-#            endif
 // Rows n .. n + MOE_SHARED_ROWS - 1 of an 8-bit [N, K] weight with gs-wide groups (u8 zero points if SHARED_HAS_ZP), partial per lane
 inline void FUNC(moe_w_rows8)(const __global uchar* w, const __global half* s, const __global uchar* z, int n0, int N, int K, int gs,
                               const __global half* xv, float* acc) {
@@ -386,25 +392,6 @@ inline void FUNC(moe_w_rows4)(const __global uchar* w, const __global half* s, c
 #    define MOE_W_KS4 (SUBGROUP_SIZE * 8)
 #    define MOE_W_KS8 (SUBGROUP_SIZE * 4)
 #    define MOE_W_UNR 4
-#    if WEIGHT_IS_SIGNED
-#        define MOE_W_LO4(b) convert_half4(as_char4(select((b) & (uchar4)0x0F, (b) | (uchar4)0xF0, as_char4(((b) & (uchar4)0x08) != (uchar4)0))))
-#        define MOE_W_HI4(b) MOE_W_LO4((b) >> (uchar4)4)
-#    else
-#        define MOE_W_LO4(b) convert_half4((b) & (uchar4)0x0F)
-#        define MOE_W_HI4(b) convert_half4((b) >> (uchar4)4)
-#    endif
-
-inline float FUNC(moe_w_zp)(const __global uchar* z, int i, bool zp_int4) {
-#    if HAS_ZP
-    if (zp_int4) {
-        const uchar zb = z[i / 2];
-        return (float)((i & 1) ? (zb >> 4) : (zb & 0xf));
-    }
-    return (float)z[i];
-#    else
-    return 0.0f;
-#    endif
-}
 
 // (A . (q - zp)) * scale over the lane's 8 K-elements of a 4-bit row
 inline float FUNC(moe_w_term4)(uint w, half8 a, float xs, float s, float z) {
@@ -414,11 +401,6 @@ inline float FUNC(moe_w_term4)(uint w, half8 a, float xs, float s, float z) {
 }
 
 #    if SHARED_EXPERT_ENABLE && SHARED_MIXED
-#        if SHARED_WEIGHT_IS_SIGNED
-#            define MOE_W_Q8(b) convert_float4(as_char4(b))
-#        else
-#            define MOE_W_Q8(b) convert_float4(b)
-#        endif
 // Rows n .. n + MOE_SHARED_ROWS - 1 of an 8-bit [N, K] weight with gs-wide groups (u8 zero points if SHARED_HAS_ZP), partial per lane
 inline void FUNC(moe_w_rows8)(const __global uchar* w, const __global half* s, const __global uchar* z, int n0, int N, int K, int gs,
                               const __global half* xv, float* acc) {
@@ -870,9 +852,9 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_gate_up)(
 #    endif
     __global MOE_DTYPE* x,    // [token_num, HIDDEN_SIZE]
     __global MOE_DTYPE* y) {  // [token_num * EXPERTS_PER_TOKEN, INTERMEDIATE_SIZE]
-    // global: [token_num*EXPERTS_PER_TOKEN, SUBGROUP_SIZE, N//N_BLOCK],[1, SUBGROUP_SIZE, SUBGROUP_NUM]
-    // Batched GEMV: each workgroup handles one (token, expert) pair.
-    // For single token (token_num=1), flat_id == expert_slot and token_idx == 0.
+    // global: [token_num * MOE_GRID_SLOTS, SUBGROUP_SIZE, N / N_BLOCK], local: [1, SUBGROUP_SIZE, SUBGROUP_NUM]
+    // Batched GEMV: moe_grid_map() gives the work-group's (token, grid slot, row block); the order follows MOE_SHARED_FIRST.
+    // The MOE_SHARED_SPLIT grid slots of the shared expert all map to its one expert slot (MAX_TOPK) and write disjoint rows.
     int token_idx, grid_slot, wg_block;
     FUNC_CALL(moe_grid_map)(&token_idx, &grid_slot, &wg_block);
     const int sub_id = wg_block * (int)get_local_size(2) + (int)get_local_id(2);  // get_global_id(2) of the unmapped grid
@@ -918,8 +900,8 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_gate_up)(
     }
 #    if SHARED_EXPERT_ENABLE
     else {
-        // Use shared expert pointers directly
-        // [HIDDEN_SIZE, SHARED_INTERMEDIATE_SIZE] - assume layout/size match sparse experts for now
+        // The shared expert's own weights, [HIDDEN_SIZE, INTERMEDIATE_SIZE] as the routed ones (the host checks the size):
+        // compressed as the routed slots, or with SHARED_MIXED 8-bit with SHARED_GATE_UP_GROUP_SIZE groups
         gate_weight = (__global MOE_WEI_DT*)shared_gate_weight;
         gate_scale = (__global MOE_SCALE_DT*)shared_gate_scale;
         gate_zp = (__global MOE_ZP_DT*)shared_gate_zp;
@@ -1500,7 +1482,8 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_down)(const
                                                                            const __global MOE_DTYPE* shared_gate_in,   // [token_num] separate shared expert gate values
 #    endif
                                                                            __global MOE_DTYPE* y) {              // [token_num * EXPERTS_PER_TOKEN, HIDDEN_SIZE]
-    // global: [token_num*EXPERTS_PER_TOKEN, SUBGROUP_SIZE, N//N_BLOCK],[1, SUBGROUP_SIZE, SUBGROUP_NUM]
+    // global: [token_num * MOE_GRID_SLOTS, SUBGROUP_SIZE, N / N_BLOCK], local: [1, SUBGROUP_SIZE, SUBGROUP_NUM]; the grid
+    // slots map to the expert slots as in mlp_gate_up
     int token_idx, grid_slot, wg_block;
     FUNC_CALL(moe_grid_map)(&token_idx, &grid_slot, &wg_block);
     const int sub_id = wg_block * (int)get_local_size(2) + (int)get_local_id(2);  // get_global_id(2) of the unmapped grid

@@ -11,8 +11,9 @@ namespace ov::intel_gpu::op {
 /// gate = gate_scale * softplus(a + gate_bias) and beta = sigmoid(b), so they need no kernels of their own.
 ///
 /// Inputs: those of PagedGatedDeltaNet with a at the gate input (4) and b at the beta input (5), then
-///   11: gate_bias  [num_v_heads]
-///   12: gate_scale [num_v_heads]
+///   11: gate_bias  num_v_heads values on the last axis ([num_v_heads], or with leading axes of 1)
+///   12: gate_scale num_v_heads values on the last axis
+/// a, b, gate_bias and gate_scale have the type of query, key and value.
 class PagedGatedDeltaNetGated : public ov::op::Op {
 public:
     OPENVINO_OP("PagedGatedDeltaNetGated", "gpu_opset");

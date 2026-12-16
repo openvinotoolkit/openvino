@@ -158,7 +158,13 @@ cldnn::event::ptr run_score_chunks(RuntimeParams& rtp,
     return last;
 }
 
-/// Most subgroups of a top-k work-group (sizes its SLM) and the count used by the longest rows.
+/// Blocks per partition of qsa_indexer_score_partition.cl, the decode scorer and the scorer of the prefill without XMX: one
+/// QSA_U chunk (8 blocks) per subgroup, so that a decode row of a long context spreads over enough subgroups to stream the
+/// summaries.
+constexpr size_t score_partition_blocks = 8;
+
+/// Most subgroups of a prefill top-k work-group, whose size depends on the row length (topk_wg_subgroups()): the longest rows
+/// take this many, and it sizes that kernel's SLM. The decode work-group has topk_decode_subgroups.
 constexpr size_t topk_max_subgroups = 16;
 
 /// Subgroups of the decode top-k work-group (one latency-bound work-group per row): 32 hide more of the per-probe latency

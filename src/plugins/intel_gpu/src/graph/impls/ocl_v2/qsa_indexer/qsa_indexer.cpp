@@ -93,8 +93,6 @@ JitConstants make_jit(JitConstants jit, const std::shared_ptr<const qsa_indexer>
 constexpr size_t max_slm_bytes = 64 * 1024;
 // Subgroups per score work-group (lane = query, so 16 SIMD16 subgroups = 256 work-items); each takes 8 block rows per pass.
 constexpr size_t score_wg_size = 16;
-// One QSA_U chunk per subgroup: a decode row of a long context spreads over enough subgroups to stream the summaries
-constexpr size_t score_partition_blocks = 8;
 
 bool is_decode_shape(const kernel_impl_params& params) {
     const auto& index_query_layout = params.get_input_layout(QSAIn::INDEX_QUERY);
@@ -306,7 +304,7 @@ public:
 protected:
     [[nodiscard]] JitConstants get_jit_constants(const RuntimeParams& params) const override {
         auto jit = make_jit(QsaGenerator::get_jit_constants(params), params.typed_desc<qsa_indexer>(), params);
-        jit.make("QSA_SCORE_PARTITION_BLOCKS", score_partition_blocks);
+        jit.make("QSA_SCORE_PARTITION_BLOCKS", qsa::score_partition_blocks);
         jit.make("QSA_DENSE_SCORE_BYPASS", 1);
         return jit;
     }
@@ -475,7 +473,7 @@ public:
         rtp->prepare_wg_count = batch * rtp->prepare_blocks_per_row;
         const size_t max_blocks = std::max<size_t>(1, cache_blocks(cache_layout));
         rtp->pitch = qsa::score_pitch(max_blocks);
-        rtp->num_partitions = std::max<size_t>(1, (max_blocks + score_partition_blocks - 1) / score_partition_blocks);
+        rtp->num_partitions = std::max<size_t>(1, (max_blocks + qsa::score_partition_blocks - 1) / qsa::score_partition_blocks);
         rtp->chunk_rows = qsa::score_chunk_rows(rtp->num_tokens, score_scratch_elems(params, *desc) / rtp->pitch, use_dpas_prefill(params));
         rtp->chunk_row_begin = 0;
         rtp->chunk_row_end = rtp->num_tokens;

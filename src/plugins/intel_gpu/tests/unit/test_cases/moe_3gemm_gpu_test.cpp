@@ -2084,6 +2084,14 @@ struct MoeGemmDtype {
     }
 };
 
+// Where the batched GEMV decode computes a shared expert compressed otherwise than the routed experts: in an extra slot of
+// the routed experts' dispatches (SHARED_MIXED), or on dispatches of its own
+enum class MoeSharedRoute : uint8_t {
+    unchecked,
+    routed_slot,
+    own_gemv,
+};
+
 struct MoeMixedDtypeParams {
     size_t seq_len;
     MoeGemmDtype gate_up;
@@ -2093,11 +2101,12 @@ struct MoeMixedDtypeParams {
     // A shared expert compressed alike in its GEMMs, and its group size (0: the routed one, SIZE_MAX: per channel)
     std::optional<MoeGemmDtype> shared;
     size_t shared_group_size = 0;
-    // The hidden size (0: 256 with a shared expert, 128 otherwise), and the inter size is twice it
+    // The hidden size (0: 256 with a shared expert, 128 otherwise) and the inter size (0: twice the hidden size)
     size_t hidden_size = 0;
-    // On Xe2+ (subgroup 32), the decode GEMV dispatches of the routed experts compute the 8-bit shared expert as their extra slot
-    // (SHARED_MIXED), so the shared expert has no GEMV stages of its own. Below Xe2 its iterations are too wide for that.
-    bool shared_in_routed_slot = false;
+    size_t inter_size = 0;
+    // The shared expert's decode route with 32-wide subgroups (gpu_arch::xe2 and later), from the case's sizes and
+    // compression; not checked with 16-wide subgroups, whose GEMV iterations differ, nor for prefill
+    MoeSharedRoute shared_route = MoeSharedRoute::unchecked;
 
     MoeMixedDtypeParams with_shared(MoeGemmDtype dtype, size_t group_size) const {
         auto p = *this;
@@ -2105,14 +2114,20 @@ struct MoeMixedDtypeParams {
         p.shared_group_size = group_size;
         return p;
     }
-    MoeMixedDtypeParams with_hidden(size_t hidden) const {
+    MoeMixedDtypeParams with_sizes(size_t hidden, size_t inter = 0) const {
         auto p = *this;
         p.hidden_size = hidden;
+        p.inter_size = inter;
         return p;
     }
     MoeMixedDtypeParams in_routed_slot() const {
         auto p = *this;
-        p.shared_in_routed_slot = true;
+        p.shared_route = MoeSharedRoute::routed_slot;
+        return p;
+    }
+    MoeMixedDtypeParams on_own_gemv() const {
+        auto p = *this;
+        p.shared_route = MoeSharedRoute::own_gemv;
         return p;
     }
 };
@@ -2132,6 +2147,9 @@ public:
         if (p.hidden_size != 0) {
             name += "_hidden" + std::to_string(p.hidden_size);
         }
+        if (p.inter_size != 0) {
+            name += "_inter" + std::to_string(p.inter_size);
+        }
         return name + "_seq" + std::to_string(p.seq_len);
     }
 };
@@ -2148,8 +2166,12 @@ TEST_P(moe_3gemm_compressed_gpu_mixed_dtype, per_gemm_decode_accuracy) {
     config.batch_size = 1;
     config.seq_len = param.seq_len;
     // With a shared expert, K spans 2 routed groups, so a per-channel shared expert is compressed otherwise in every GEMM
-    config.hidden_size = param.hidden_size != 0 ? param.hidden_size : (param.shared ? 256 : 128);
-    config.inter_size = 2 * config.hidden_size;
+    size_t default_hidden = 128;
+    if (param.shared) {
+        default_hidden = 256;
+    }
+    config.hidden_size = param.hidden_size != 0 ? param.hidden_size : default_hidden;
+    config.inter_size = param.inter_size != 0 ? param.inter_size : 2 * config.hidden_size;
     config.num_experts = 4;
     config.top_k = 2;
     config.group_size = param.group_size;
@@ -2260,11 +2282,17 @@ TEST_P(moe_3gemm_compressed_gpu_mixed_dtype, per_gemm_decode_accuracy) {
     get_test_stream().flush();
     cldnn::mem_lock<ov::float16, mem_lock_type::read> output_ptr(output_prim, get_test_stream());
 
-    if (param.shared_in_routed_slot && engine.get_device_info().arch >= gpu_arch::xe2) {
+    if (param.shared_route != MoeSharedRoute::unchecked && engine.get_device_info().arch >= gpu_arch::xe2) {
         const auto moe_inst = network.get_primitive("moe");
         const auto executed_kernels = moe_inst->get_impl()->get_kernels_dump_info(*moe_inst->get_impl_params()).get_entries();
+        // The routed experts decode on the batched GEMV either way (not on OneDNN). Their stage names are no substrings of the
+        // shared expert's ("moe_3gemm_swiglu_mlp_shared_gate_up").
+        for (const char* kernel_name : {"moe_3gemm_swiglu_mlp_gate_up", "moe_3gemm_swiglu_mlp_down"}) {
+            ASSERT_NE(executed_kernels.find(kernel_name), std::string::npos) << kernel_name << ", executed kernels: " << executed_kernels;
+        }
+        const bool own_gemv = param.shared_route == MoeSharedRoute::own_gemv;
         for (const char* kernel_name : {"moe_3gemm_swiglu_mlp_shared_gate_up", "moe_3gemm_swiglu_mlp_shared_down"}) {
-            ASSERT_EQ(executed_kernels.find(kernel_name), std::string::npos) << kernel_name << ", executed kernels: " << executed_kernels;
+            ASSERT_EQ(executed_kernels.find(kernel_name) != std::string::npos, own_gemv) << kernel_name << ", executed kernels: " << executed_kernels;
         }
     }
 
@@ -2295,41 +2323,51 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                              // GGUF Q4_K gate/up next to a Q8_0 (symmetric i8) down, 32-weight groups: decode and prefill.
                              MoeMixedDtypeParams{1, {true}, {false, true}, 32},
                              MoeMixedDtypeParams{33, {true}, {false, true}, 32},
-                             // Shared expert compressed otherwise. 8-bit shared expert next to 4-bit routed experts
+                             // Shared expert compressed otherwise. Decode (up to 32 tokens) checks the shared expert's route with
+                             // 32-wide subgroups, prefill (33 tokens) runs it on OneDNN.
+                             // 8-bit shared expert next to 4-bit routed experts, groups of whole GEMV iterations (128 values): the
+                             // routed experts' dispatches compute it as their extra slot (SHARED_MIXED)
                              MoeMixedDtypeParams{1, {true}, {true}}.with_shared({false}, SIZE_MAX).in_routed_slot(),
-                             // hidden 384 is not a multiple of the 256 K-elements of a MOE_WIDE step on Xe2: the same slot, on the
-                             // plain SHARED_MIXED code (shared_u8_rows2) instead of the wide one (moe_w_rows8)
-                             MoeMixedDtypeParams{1, {true}, {true}}.with_shared({false}, SIZE_MAX).with_hidden(384).in_routed_slot(),
-                             MoeMixedDtypeParams{1, {true}, {true}}.with_shared({false}, 0).with_hidden(384).in_routed_slot(),
-                             MoeMixedDtypeParams{4, {true}, {true}}.with_shared({false}, SIZE_MAX),
+                             // hidden 384 is not a multiple of the 256 K-elements of a MOE_WIDE step with 32-wide subgroups: the same
+                             // slot, on the plain SHARED_MIXED code (shared_u8_rows2) instead of the wide one (moe_w_rows8)
+                             MoeMixedDtypeParams{1, {true}, {true}}.with_shared({false}, SIZE_MAX).with_sizes(384).in_routed_slot(),
+                             MoeMixedDtypeParams{1, {true}, {true}}.with_shared({false}, 0).with_sizes(384).in_routed_slot(),
+                             // inter 768 on the wide path: the down K steps of one dword per lane (768 is no multiple of 512), which
+                             // the 8-bit shared rows then follow too
+                             MoeMixedDtypeParams{1, {true}, {true}}.with_shared({false}, SIZE_MAX).with_sizes(256, 768).in_routed_slot(),
+                             MoeMixedDtypeParams{4, {true}, {true}}.with_shared({false}, SIZE_MAX).in_routed_slot(),
                              MoeMixedDtypeParams{33, {true}, {true}}.with_shared({false}, SIZE_MAX),
-                             MoeMixedDtypeParams{1, {true, true}, {true, true}}.with_shared({false, true}, SIZE_MAX),
+                             MoeMixedDtypeParams{1, {true, true}, {true, true}}.with_shared({false, true}, SIZE_MAX).in_routed_slot(),
                              MoeMixedDtypeParams{33, {true, true}, {true, true}}.with_shared({false, true}, SIZE_MAX),
-                             MoeMixedDtypeParams{1, {true}, {true}}.with_shared({false}, 0),
+                             MoeMixedDtypeParams{1, {true}, {true}}.with_shared({false}, 0).in_routed_slot(),
                              MoeMixedDtypeParams{33, {true}, {true}}.with_shared({false}, 0),
-                             // 64-value groups: an iteration of the shared expert's own, smaller than the routed one
-                             MoeMixedDtypeParams{1, {true}, {true}}.with_shared({false}, 64),
-                             MoeMixedDtypeParams{4, {true}, {true}}.with_shared({false}, 64),
+                             // 64-value groups: an iteration of the shared expert's own, smaller than the routed one, which SHARED_MIXED
+                             // can't take (nor 4-bit shared experts): its own GEMV dispatches
+                             MoeMixedDtypeParams{1, {true}, {true}}.with_shared({false}, 64).on_own_gemv(),
+                             MoeMixedDtypeParams{4, {true}, {true}}.with_shared({false}, 64).on_own_gemv(),
                              MoeMixedDtypeParams{33, {true}, {true}}.with_shared({false}, 64),
-                             MoeMixedDtypeParams{1, {true}, {true}}.with_shared({true}, 64),
-                             MoeMixedDtypeParams{1, {true, true}, {true, true}}.with_shared({true, true}, 64),
-                             // 4-bit per-channel shared expert next to group-compressed 4-bit routed experts
-                             MoeMixedDtypeParams{1, {true}, {true}}.with_shared({true}, SIZE_MAX),
+                             MoeMixedDtypeParams{1, {true}, {true}}.with_shared({true}, 64).on_own_gemv(),
+                             MoeMixedDtypeParams{1, {true, true}, {true, true}}.with_shared({true, true}, 64).on_own_gemv(),
+                             // 4-bit per-channel shared expert next to group-compressed 4-bit routed experts: other scale counts, and
+                             // SHARED_MIXED takes 8-bit shared experts only, so its own GEMV dispatches
+                             MoeMixedDtypeParams{1, {true}, {true}}.with_shared({true}, SIZE_MAX).on_own_gemv(),
                              MoeMixedDtypeParams{33, {true}, {true}}.with_shared({true}, SIZE_MAX),
-                             MoeMixedDtypeParams{1, {true, true}, {true, true}}.with_shared({true, true}, SIZE_MAX),
+                             MoeMixedDtypeParams{1, {true, true}, {true, true}}.with_shared({true, true}, SIZE_MAX).on_own_gemv(),
                              MoeMixedDtypeParams{33, {true, true}, {true, true}}.with_shared({true, true}, SIZE_MAX),
-                             // 4-bit shared expert next to 8-bit routed experts
-                             MoeMixedDtypeParams{1, {false}, {false}}.with_shared({true}, SIZE_MAX),
-                             MoeMixedDtypeParams{1, {false}, {false}}.with_shared({true}, 0),
-                             MoeMixedDtypeParams{1, {false, true}, {false, true}}.with_shared({true, true}, SIZE_MAX),
+                             // 4-bit shared expert next to 8-bit routed experts: SHARED_MIXED needs 4-bit routed experts, so its own
+                             // GEMV dispatches
+                             MoeMixedDtypeParams{1, {false}, {false}}.with_shared({true}, SIZE_MAX).on_own_gemv(),
+                             MoeMixedDtypeParams{1, {false}, {false}}.with_shared({true}, 0).on_own_gemv(),
+                             MoeMixedDtypeParams{1, {false, true}, {false, true}}.with_shared({true, true}, SIZE_MAX).on_own_gemv(),
                              // Other signedness and zero point form: asymmetric shared expert next to symmetric routed
-                             // experts, and the other way round
-                             MoeMixedDtypeParams{1, {true, true}, {true, true}}.with_shared({false}, 0),
+                             // experts, and the other way round. 8-bit next to 4-bit with whole-iteration groups: the routed slot.
+                             MoeMixedDtypeParams{1, {true, true}, {true, true}}.with_shared({false}, 0).in_routed_slot(),
                              MoeMixedDtypeParams{33, {true, true}, {true, true}}.with_shared({false}, 0),
-                             MoeMixedDtypeParams{1, {true}, {true}}.with_shared({false, true}, SIZE_MAX),
+                             MoeMixedDtypeParams{1, {true}, {true}}.with_shared({false, true}, SIZE_MAX).in_routed_slot(),
                              MoeMixedDtypeParams{33, {true}, {true}}.with_shared({false, true}, SIZE_MAX),
-                             // Per-GEMM routed dtypes next to a shared expert of its own
-                             MoeMixedDtypeParams{1, {true}, {false, true}, 32}.with_shared({false}, SIZE_MAX)),
+                             // Per-GEMM routed dtypes next to a shared expert of its own: SHARED_MIXED needs 4-bit routed experts with
+                             // groups of whole GEMV iterations, here an 8-bit down and 32-value groups
+                             MoeMixedDtypeParams{1, {true}, {false, true}, 32}.with_shared({false}, SIZE_MAX).on_own_gemv()),
                          moe_3gemm_compressed_gpu_mixed_dtype::GetTestCaseName);
 
 // u3 experts: decode on the moe_3gemm_int3 batched GEMV, prefill on the moe_3gemm_int3_gemm int8 GEMMs where dynamic
@@ -2681,8 +2719,9 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                              Moe3GemmU3TestParams{1, 1536, 1536, 4, 2, 128}.with_shared(data_types::u8, 96, false)));
 
 // The batched GEMV kernels walk K in chunks of min(group sizes, 128) and run N in blocks of N_BLOCK * SUBGROUP_NUM (32).
-// Per-channel quantization makes the group size equal to K, so an unaligned hidden_size or inter_size has no correct
-// kernel path and would also enqueue a non-uniform mlp_gate_up / mlp_down work-group. Such shapes must fail to compile.
+// Per-channel quantization makes the group size equal to K. A size of 96 is a group size the OneDNN path takes, so the
+// primitive accepts it, but a chunk of 96 values is 3 (or 6) per lane, which no GEMV kernel has, and N = 96 would enqueue a
+// non-uniform mlp_gate_up / mlp_down work-group. Such shapes must fail to compile.
 class moe_3gemm_unsupported_gemv_shape : public ::testing::TestWithParam<std::tuple<size_t, size_t, bool>> {};
 
 TEST_P(moe_3gemm_unsupported_gemv_shape, per_channel_throws) {
@@ -2740,33 +2779,29 @@ TEST_P(moe_3gemm_unsupported_gemv_shape, per_channel_throws) {
 
     auto net_config = get_test_default_config(engine);
     net_config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
-    // Must throw an explicit compile failure instead of a silent segfault for unsupported shapes: from the GEMV shape check,
-    // or already when no implementation takes the primitive (a per-channel K that is not a multiple of 32 is no group size
-    // of the OneDNN path, see is_supported_expert_compression()).
-    const auto build_and_run = [&] {
+    if (is_dynamic) {
+        // The model build succeeds for the dynamic shape case, even though there is no corresponding impl.
         network net(engine, topology, net_config);
-        if (is_dynamic) {
-            auto hidden_states_mem = make_data(data_types::f16, {1, tokens, h});
-            auto routing_weights_mem = make_data(data_types::f16, {1, tokens, e});
-            set_values(hidden_states_mem, std::vector<ov::float16>(tokens * h, ov::float16(0.1f)));
-            std::vector<ov::float16> routing_weights(tokens * e);
-            for (size_t i = 0; i < routing_weights.size(); ++i) {
-                routing_weights[i] = ov::float16(static_cast<float>(i % e));
-            }
-            set_values(routing_weights_mem, routing_weights);
-            net.set_input_data("hidden_states", hidden_states_mem);
-            net.set_input_data("routing_weights", routing_weights_mem);
-            net.execute();
+        auto hidden_states_mem = make_data(data_types::f16, {1, tokens, h});
+        auto routing_weights_mem = make_data(data_types::f16, {1, tokens, e});
+        set_values(hidden_states_mem, std::vector<ov::float16>(tokens * h, ov::float16(0.1F)));
+        std::vector<ov::float16> routing_weights(tokens * e);
+        for (size_t i = 0; i < routing_weights.size(); ++i) {
+            routing_weights[i] = ov::float16(static_cast<float>(i % e));
         }
-    };
-    OV_EXPECT_THROW(build_and_run(),
-                    ov::Exception,
-                    ::testing::AnyOf(::testing::HasSubstr("MoE GEMV kernel"), ::testing::HasSubstr("No layout format available for moe")));
+        set_values(routing_weights_mem, routing_weights);
+        net.set_input_data("hidden_states", hidden_states_mem);
+        net.set_input_data("routing_weights", routing_weights_mem);
+        // Must throw an explicit compile failure instead of a silent segfault for unsupported shapes.
+        OV_EXPECT_THROW(net.execute(), ov::Exception, ::testing::HasSubstr("MoE GEMV kernel"));
+    } else {
+        OV_EXPECT_THROW(network net(engine, topology, net_config), ov::Exception, ::testing::HasSubstr("MoE GEMV kernel"));
+    }
 }
 
 INSTANTIATE_TEST_SUITE_P(smoke,
                          moe_3gemm_unsupported_gemv_shape,
-                         ::testing::Values(std::make_tuple(size_t{128}, size_t{1000}, false),   // mlp_gate_up N = inter_size
-                                           std::make_tuple(size_t{128}, size_t{1000}, true),    // dynamic tokens
-                                           std::make_tuple(size_t{1000}, size_t{128}, false),   // mlp_down N = hidden_size
-                                           std::make_tuple(size_t{1000}, size_t{128}, true)));  // dynamic tokens
+                         ::testing::Values(std::make_tuple(size_t{128}, size_t{96}, false),   // mlp_gate_up N = inter_size
+                                           std::make_tuple(size_t{128}, size_t{96}, true),    // dynamic tokens
+                                           std::make_tuple(size_t{96}, size_t{128}, false),   // mlp_down N = hidden_size
+                                           std::make_tuple(size_t{96}, size_t{128}, true)));  // dynamic tokens

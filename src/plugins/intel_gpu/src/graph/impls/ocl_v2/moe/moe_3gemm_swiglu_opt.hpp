@@ -59,11 +59,12 @@ struct moe_3gemm_swiglu_opt : public ImplementationManager {
             for (size_t gemm = 0; gemm < gemms.size(); ++gemm) {
                 const auto first = moe_weight_input(gemm, shared);
                 const auto zp = layout_of(first + 2);
-                // scales [experts, N, groups, 1], static as the weights are constants
+                const bool has_zp = gemm_has_zp(config.has_zp, zp);
+                // Scales [experts, N, groups, 1] of constant weights; the group size of a dynamic one is not checked
                 const auto scale_layout = layout_of(first + 1);
                 const size_t k = gemm == 2 ? config.inter_size : config.hidden_size;
                 const auto scale_shape = scale_layout.get_partial_shape();
-                size_t group_size = 0;  // not checked
+                size_t group_size = 0;
                 if (scale_shape.is_static()) {
                     const size_t groups = scale_shape.size() >= 3 ? static_cast<size_t>(scale_shape[2].get_length()) : 1;
                     // a K that the groups do not divide is no group size
@@ -71,11 +72,12 @@ struct moe_3gemm_swiglu_opt : public ImplementationManager {
                 }
                 gemms[gemm] = {layout_of(first).data_type,
                                scale_layout.data_type,
-                               gemm_has_zp(config.has_zp, zp) ? ov::element::Type(zp.data_type) : ov::element::Type(ov::element::dynamic),
+                               has_zp ? ov::element::Type(zp.data_type) : ov::element::Type(ov::element::dynamic),
                                group_size,
-                               k};
+                               k,
+                               has_zp && zp.is_static() && zp.count() == 1};
             }
-            if (!is_supported_expert_compression(gemms)) {
+            if (!is_supported_expert_compression(gemms, ov::element::f16)) {
                 return false;
             }
         }

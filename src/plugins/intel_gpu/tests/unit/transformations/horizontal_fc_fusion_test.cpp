@@ -86,14 +86,16 @@ TEST_F(TransformationTestsF, FullyConnectedHorizontalFusion_same_nonzero_output_
 }
 
 namespace {
-// `widths.size()` u8 per-channel FCs with zero points (e.g. a linear-attention qkv/z/a/b projection) on one input
+// `widths.size()` u8 per-channel FCs with zero points (e.g. a linear-attention qkv/z/a/b projection) on one input. FC i has
+// weights i + 1, scales 0.125 * (i + 1) and zero points 128 + i, so that the fused constants show the concatenation order.
 std::shared_ptr<ov::Model> make_u8_fc_group(const std::vector<size_t>& widths) {
     auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, -1, 256});
     ov::OutputVector outputs;
-    for (size_t width : widths) {
-        auto weights = ov::op::v0::Constant::create(ov::element::u8, ov::Shape{width, 256}, {1});
-        auto scales = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{width, 1}, {0.125F});
-        auto zps = ov::op::v0::Constant::create(ov::element::u8, ov::Shape{width, 1}, {128});
+    for (size_t i = 0; i < widths.size(); ++i) {
+        const auto value = static_cast<float>(i + 1);
+        auto weights = ov::op::v0::Constant::create(ov::element::u8, ov::Shape{widths[i], 256}, {value});
+        auto scales = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{widths[i], 1}, {0.125F * value});
+        auto zps = ov::op::v0::Constant::create(ov::element::u8, ov::Shape{widths[i], 1}, {127.0F + value});
         auto bias = std::make_shared<ov::intel_gpu::op::Placeholder>();
         auto fc = std::make_shared<ov::intel_gpu::op::FullyConnectedCompressed>(input, weights, bias, scales, zps);
         outputs.push_back(std::make_shared<ov::op::v0::Convert>(fc, ov::element::f32));
@@ -103,17 +105,28 @@ std::shared_ptr<ov::Model> make_u8_fc_group(const std::vector<size_t>& widths) {
 }  // namespace
 
 TEST_F(TransformationTestsF, FullyConnectedHorizontalFusion_four_fcs) {
-    const std::vector<int64_t> widths = {64, 32, 16, 16};
-    model = make_u8_fc_group({64, 32, 16, 16});
+    const std::vector<size_t> widths = {64, 32, 16, 16};
+    model = make_u8_fc_group(widths);
     {
+        // The fused constants: the rows of each FC in order
+        std::vector<float> weights_values;
+        std::vector<float> scale_values;
+        std::vector<float> zp_values;
+        for (size_t i = 0; i < widths.size(); ++i) {
+            const auto value = static_cast<float>(i + 1);
+            weights_values.insert(weights_values.end(), widths[i] * 256, value);
+            scale_values.insert(scale_values.end(), widths[i], 0.125F * value);
+            zp_values.insert(zp_values.end(), widths[i], 127.0F + value);
+        }
+        const size_t rows = scale_values.size();
         auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, -1, 256});
-        auto weights = ov::op::v0::Constant::create(ov::element::u8, ov::Shape{128, 256}, {1});
-        auto scales = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{128, 1}, {0.125F});
-        auto zps = ov::op::v0::Constant::create(ov::element::u8, ov::Shape{128, 1}, {128});
+        auto weights = ov::op::v0::Constant::create(ov::element::u8, ov::Shape{rows, 256}, weights_values);
+        auto scales = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{rows, 1}, scale_values);
+        auto zps = ov::op::v0::Constant::create(ov::element::u8, ov::Shape{rows, 1}, zp_values);
         auto bias = std::make_shared<ov::intel_gpu::op::Placeholder>();
         auto fused = std::make_shared<ov::intel_gpu::op::FullyConnectedCompressed>(input, weights, bias, scales, zps);
         auto axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {2});
-        auto lengths = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{4}, widths);
+        auto lengths = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{widths.size()}, widths);
         auto split = std::make_shared<ov::op::v1::VariadicSplit>(fused, axis, lengths);
         ov::OutputVector outputs;
         for (const auto& output : split->outputs()) {

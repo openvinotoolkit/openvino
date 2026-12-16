@@ -261,7 +261,8 @@ ArgumentDescriptor gr_residual_arg(const gated_residual& desc) {
     return gr_input(GrOp::ReadInputIdx::RESIDUAL);
 }
 
-/// Y, S_prev and R' of a WRITE_READ whose DOWN_PROJ applies the WRITE itself.
+/// Y, S_prev and R' of a WRITE_READ whose DOWN_PROJ applies the WRITE itself. R' is its own output and must not alias the residual
+/// input: work-group 0 of the DOWN_PROJ stores R' while the other work-groups still read R, with no ordering between work-groups.
 void push_fused_write_args(const RuntimeParams& params, Arguments& args) {
     const auto desc = params.typed_desc<gated_residual>();
     const size_t input_count = params.get_input_layout_size();
@@ -470,8 +471,8 @@ bool gr_fused_rbar(const RuntimeParams& params, const ReadPlan& p) {
 // K per subgroup of the one-token DOWN_PROJ (one 256 B block read per row): twice the subgroups of 512 B segments, each loading half
 // the activations next to its weights, which ran faster
 constexpr size_t gr_g1_seg = 256;
-constexpr size_t gr_g1_rpw = 4;    // its rows per work-group
-constexpr size_t gr_u1_dps = 2;    // channels per subgroup of the one-token UP_PROJ
+constexpr size_t gr_g1_rpw = 4;  // its rows per work-group
+constexpr size_t gr_u1_dps = 2;  // channels per subgroup of the one-token UP_PROJ
 
 /// One token with 8-bit per-channel weights runs a plain GEMV pair instead of the dpas pipeline (GR_DOWN_GEMV1 / GR_UP_GEMV1): its DOWN_PROJ
 /// reads every weight row as contiguous blocks over more work-groups and has RBAR (and the WRITE) folded in without waiting for
@@ -484,7 +485,7 @@ bool gr_gemv1(const RuntimeParams& params, size_t rows) {
     const size_t cd = desc->hc_count * desc->hidden_size;
     const auto lr = desc->lowrank;
     if (desc->hidden_size % gr_g1_seg != 0 || (cd / gr_g1_seg) * gr_sg > params.get_device_info().max_work_group_size ||
-        (lr != 128 && lr != 256 && lr != 512) || desc->hidden_size % gr_u1_dps != 0) {
+        (lr != 128 && lr != 256 && lr != 512)) {
         return false;
     }
     const auto p = read_plan(params, rows);
@@ -1145,7 +1146,11 @@ protected:
         jit.make("GR_G1_RPW", gr_g1_rpw);
         jit.make("GR_PRODUCE_WRITE_GATE", desc->produce_write_gate ? 1 : 0);
         jit.make("GR_FUSED_WRITE", gr_fused_write(params) ? 1 : 0);
-        jit.make("GR_WQ_FOLD", 1);
+        // the kernel takes per-channel 8-bit weights only (gr_gemv1) and rejects anything else at compile time
+        const size_t cd = desc->hc_count * desc->hidden_size;
+        const size_t gs_down = gr_group_size(params, GrOp::ReadInputIdx::SCALE_DOWN, cd);
+        const size_t gs_inject = desc->produce_write_gate ? gr_group_size(params, gr_read_layout(params).scale_inject, cd) : cd;
+        jit.make("GR_WQ_FOLD", gr_weight_type(params) == GrWType::u8 && gs_down == cd && gs_inject == cd ? 1 : 0);
         add_wq_format_constants(jit, params);
         add_norm_constants(jit, *desc);
         return jit;
@@ -1201,11 +1206,13 @@ public:
 protected:
     [[nodiscard]] JitConstants get_jit_constants(const RuntimeParams& params) const override {
         auto jit = GrGenerator::get_jit_constants(params);
+        const size_t lr = params.typed_desc<gated_residual>()->lowrank;
         jit.make("GR_PIPELINE_STAGE", 2);
         jit.make("GR_UP_GEMV1", 1);
-        jit.make("GR_LOWRANK", params.typed_desc<gated_residual>()->lowrank);
+        jit.make("GR_LOWRANK", lr);
         jit.make("GR_U1_DPS", gr_u1_dps);
-        jit.make("GR_WQ_FOLD", 1);
+        // the kernel takes per-channel 8-bit weights only (gr_gemv1) and rejects anything else at compile time
+        jit.make("GR_WQ_FOLD", gr_weight_type(params) == GrWType::u8 && gr_group_size(params, GrOp::ReadInputIdx::SCALE_UP, lr) == lr ? 1 : 0);
         add_wq_format_constants(jit, params);
         return jit;
     }
@@ -1232,7 +1239,8 @@ protected:
             const size_t sgs = desc->hidden_size / gr_u1_dps;
             auto& wgs = kd.params.workGroups;
             wgs.global = {sgs * gr_sg, 1, 1};
-            wgs.local = {(sgs % 8 == 0 ? 8 : 1) * gr_sg, 1, 1};
+            // 8 subgroups divide the D / DPS ones, since D % 256 == 0 (gr_gemv1)
+            wgs.local = {8 * gr_sg, 1, 1};
             push_num_rows(kd, rows_of(params, *desc));
         }};
     }

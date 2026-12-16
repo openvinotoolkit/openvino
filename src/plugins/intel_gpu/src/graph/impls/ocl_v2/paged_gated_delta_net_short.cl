@@ -176,8 +176,6 @@ KERNEL(paged_gated_delta_net_short)
         int q_base = token * q_token_stride + q_head_base;
         int k_base = token * k_token_stride + k_head_base;
         int v_base = token * v_token_stride + v_head_base;
-        int g_idx = token * g_token_stride + g_offset + h;
-        int b_idx = token * b_token_stride + b_offset + h;
 
 #if PGDN_FUSED_GATE
         while (token < chunk_end) {
@@ -196,7 +194,7 @@ KERNEL(paged_gated_delta_net_short)
 #else
         const int seg_end = chunk_end;
 #endif
-        for (; token < seg_end; token++, q_base += q_token_stride, k_base += k_token_stride, v_base += v_token_stride, g_idx += g_token_stride, b_idx += b_token_stride) {
+        for (; token < seg_end; token++, q_base += q_token_stride, k_base += k_token_stride, v_base += v_token_stride) {
 #if (K_VEC_SIZE == 8) && (K_VEC_COUNT == 1)
             q_norm[0] = K_VEC_LOAD_Q(query, q_base);
             k_norm[0] = K_VEC_LOAD_K(key, k_base);
@@ -233,8 +231,8 @@ KERNEL(paged_gated_delta_net_short)
             const float b_g = slm_g[token - tile_begin];
             const float b_beta = slm_beta[token - tile_begin];
 #else
-            const float b_g = exp(PGDN_GATE_VAL(gate[g_idx], h));
-            const float b_beta = PGDN_BETA_VAL(beta[b_idx]);
+            const float b_g = exp(PGDN_GATE_VAL(gate[token * g_token_stride + g_offset + h], h));
+            const float b_beta = PGDN_BETA_VAL(beta[token * b_token_stride + b_offset + h]);
 #endif
 
             float b_v_block[V_BLOCK_SIZE];

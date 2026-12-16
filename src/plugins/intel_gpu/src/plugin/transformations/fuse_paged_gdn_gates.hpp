@@ -27,7 +27,10 @@ namespace ov::intel_gpu {
 ///
 /// Applies when:
 ///  - Add, SoftPlus, Multiply, Sigmoid and the Reshapes have no other consumer (they are removed);
-///  - gate_bias and gate_scale are constants with one value per value head (the kernels index them by head);
+///  - the value input has a static head count, and gate_bias and gate_scale are constants with one value per value head on
+///    the last axis (the kernels index them by head);
+///  - Add and Multiply broadcast NumPy-style, and the constants do not broadcast a (no higher rank than a, whose last axis
+///    is the head count), so that a keeps its shape and the Reshape it is given stays valid;
 ///  - a and b have the GDN's floating-point type (the kernels read them as the gate / beta inputs).
 class FusePagedGatedDeltaNetGates : public ov::pass::MatcherPass {
 public:
