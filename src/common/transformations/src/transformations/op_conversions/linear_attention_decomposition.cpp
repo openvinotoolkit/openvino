@@ -55,27 +55,34 @@ std::shared_ptr<v0::Parameter> token_param(const ov::Output<ov::Node>& outer) {
 
 ov::pass::LinearAttentionDecomposition::LinearAttentionDecomposition() {
     MATCHER_SCOPE(LinearAttentionDecomposition);
-    auto pattern_node = ov::pass::pattern::wrap_type<ov::op::internal::LinearAttention>();
-
-    matcher_pass_callback callback = [=, this](Matcher& m) {
-        const auto node = ov::as_type_ptr<ov::op::internal::LinearAttention>(
-            m.get_pattern_value_map().at(pattern_node).get_node_shared_ptr());
-        OPENVINO_ASSERT(node, "LinearAttentionDecomposition: matched node is expected to be LinearAttention");
-        // Constants need a concrete type and the head reshapes need static hidden sizes (the decay and beta
-        // layouts are told apart by theirs).
+    // Constants need a concrete type and the head reshapes need static hidden sizes (the decay and beta layouts are
+    // told apart by theirs).
+    const auto decomposable = [](const ov::Output<ov::Node>& output) {
+        const auto node = ov::as_type<const ov::op::internal::LinearAttention>(output.get_node());
         const auto static_hidden = [&](LAInputs input) {
             const auto& ps = node->get_input_partial_shape(static_cast<size_t>(input));
             return ps.rank().is_static() && ps[2].is_static();
         };
-        if (transformation_callback(node) || node->get_output_element_type(0).is_dynamic() ||
-            node->get_output_element_type(1).is_dynamic() || !static_hidden(LAInputs::QUERY) ||
-            !static_hidden(LAInputs::KEY) || !static_hidden(LAInputs::VALUE) ||
-            (node->uses_decay() && !static_hidden(LAInputs::DECAY)) ||
-            (node->uses_beta() && !static_hidden(LAInputs::BETA))) {
+        return node && node->get_output_element_type(0).is_static() && node->get_output_element_type(1).is_static() &&
+               static_hidden(LAInputs::QUERY) && static_hidden(LAInputs::KEY) && static_hidden(LAInputs::VALUE) &&
+               (!node->uses_decay() || static_hidden(LAInputs::DECAY)) &&
+               (!node->uses_beta() || static_hidden(LAInputs::BETA));
+    };
+    auto pattern_node = ov::pass::pattern::wrap_type<ov::op::internal::LinearAttention>(decomposable);
+
+    matcher_pass_callback callback = [=, this](Matcher& m) {
+        const auto node = ov::as_type_ptr<ov::op::internal::LinearAttention>(
+            m.get_pattern_value_map().at(pattern_node).get_node_shared_ptr());
+        if (!node || transformation_callback(node)) {
             return false;
         }
         auto outputs = decompose(node);
         ov::copy_runtime_info(node, get_new_nodes());
+        for (const auto& new_node : get_new_nodes()) {
+            if (const auto loop = ov::as_type_ptr<v5::Loop>(new_node)) {
+                ov::copy_runtime_info(node, loop->get_function()->get_ops());
+            }
+        }
         for (size_t i = 0; i < outputs.size(); ++i) {
             outputs[i].get_node_shared_ptr()->set_friendly_name(
                 i == 0 ? node->get_friendly_name() : node->get_friendly_name() + "." + std::to_string(i));

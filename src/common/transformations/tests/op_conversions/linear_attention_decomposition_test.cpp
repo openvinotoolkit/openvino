@@ -181,16 +181,35 @@ float read(const Tensor& t, size_t i) {
     return t.data<float>()[i];
 }
 
-class LinearAttentionDecompositionValues : public ::testing::TestWithParam<LaCase> {};
+// The expected graph is the pass's own decomposition; the numeric oracle validates it and the fixture checks that
+// the pass reproduces it.
+std::shared_ptr<Model> decomposed(const std::shared_ptr<Model>& model) {
+    auto ref = model->clone();
+    pass::Manager ref_manager;
+    ref_manager.register_pass<pass::LinearAttentionDecomposition>();
+    ref_manager.run_passes(ref);
+    for (const auto& op : ref->get_ops())
+        OPENVINO_ASSERT(!ov::is_type<LinearAttention>(op), "LinearAttention was not decomposed");
+    return ref;
+}
+
+class LinearAttentionDecompositionTest : public TransformationTestsF {
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        manager.register_pass<pass::LinearAttentionDecomposition>();
+        comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
+        comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
+    }
+};
+
+class LinearAttentionDecompositionValues : public LinearAttentionDecompositionTest,
+                                           public ::testing::WithParamInterface<LaCase> {};
 
 TEST_P(LinearAttentionDecompositionValues, MatchesOrtReference) {
     const auto& c = GetParam();
-    auto model = make_model(c);
-    pass::Manager manager;
-    manager.register_pass<pass::LinearAttentionDecomposition>();
-    manager.run_passes(model);
-    for (const auto& op : model->get_ops())
-        ASSERT_FALSE(ov::is_type<LinearAttention>(op)) << "LinearAttention was not decomposed";
+    model = make_model(c);
+    model_ref = decomposed(model);
 
     std::mt19937 gen(static_cast<unsigned>(std::hash<std::string>{}(c.name)));
     const size_t B = c.batch, T = c.seq;
@@ -211,7 +230,7 @@ TEST_P(LinearAttentionDecompositionValues, MatchesOrtReference) {
     if (uses_beta(c.rule))
         inputs.push_back(make_tensor(c.type, Shape{B, T, beta_hidden(c)}, beta));
     TensorVector outputs(2);
-    ASSERT_TRUE(model->evaluate(outputs, inputs));
+    ASSERT_TRUE(model_ref->evaluate(outputs, inputs));
 
     std::vector<double> ref_out, ref_state;
     reference(c, q, k, v, past, decay, beta, ref_out, ref_state);
@@ -253,43 +272,45 @@ INSTANTIATE_TEST_SUITE_P(
         LaCase{"delta_bf16", Rule::DELTA, 2, 2, 2, 8, 8, 1, 4, true, false, false, 0.0f, element::bf16}),
     case_name);
 
-// Every node the pass creates carries the LinearAttention runtime info, and the outputs keep its name.
-TEST(LinearAttentionDecomposition, KeepsRuntimeInfoAndNames) {
+// Every node the pass creates, including the Loop body, carries the LinearAttention runtime info, and the outputs
+// keep its name.
+TEST_F(LinearAttentionDecompositionTest, KeepsRuntimeInfoAndNames) {
     const LaCase c{"rt", Rule::GATED_DELTA, 4, 2, 2, 8, 8, 1, 3, false};
-    auto model = make_model(c);
+    model = make_model(c);
     for (const auto& op : model->get_ops()) {
         if (ov::is_type<LinearAttention>(op))
             op->get_rt_info()["la_marker"] = std::string("kept");
     }
-    pass::Manager manager;
-    manager.register_pass<pass::LinearAttentionDecomposition>();
-    manager.run_passes(model);
+    model_ref = decomposed(model);
 
+    const auto check_marker = [](const std::shared_ptr<Model>& m) {
+        for (const auto& op : m->get_ops()) {
+            if (ov::is_type<op::v0::Parameter>(op) || ov::is_type<op::v0::Result>(op))
+                continue;
+            EXPECT_EQ(op->get_rt_info().count("la_marker"), 1u)
+                << op->get_type_name() << " " << op->get_friendly_name();
+        }
+    };
     size_t loops = 0;
-    for (const auto& op : model->get_ops()) {
-        if (ov::is_type<op::v0::Parameter>(op) || ov::is_type<op::v0::Result>(op))
-            continue;
-        loops += ov::is_type<op::v5::Loop>(op);
-        EXPECT_EQ(op->get_rt_info().count("la_marker"), 1u) << op->get_type_name() << " " << op->get_friendly_name();
+    check_marker(model_ref);
+    for (const auto& op : model_ref->get_ops()) {
+        if (const auto loop = ov::as_type_ptr<op::v5::Loop>(op)) {
+            ++loops;
+            check_marker(loop->get_function());
+        }
     }
     EXPECT_EQ(loops, 1u);
-    EXPECT_EQ(model->output(0).get_node_shared_ptr()->input_value(0).get_node()->get_friendly_name(), "la");
-    EXPECT_EQ(model->output(1).get_node_shared_ptr()->input_value(0).get_node()->get_friendly_name(), "la.1");
+    EXPECT_EQ(model_ref->output(0).get_node_shared_ptr()->input_value(0).get_node()->get_friendly_name(), "la");
+    EXPECT_EQ(model_ref->output(1).get_node_shared_ptr()->input_value(0).get_node()->get_friendly_name(), "la.1");
 }
 
-// A plugin that implements the op natively keeps it through the transformation callback.
-TEST(LinearAttentionDecomposition, SkippedByCallback) {
-    auto model = make_model({"cb", Rule::LINEAR, 2, 2, 2, 4, 4, 1, 3});
-    pass::Manager manager;
-    manager.register_pass<pass::LinearAttentionDecomposition>();
+// A plugin that implements the op natively keeps it through the transformation callback; with model_ref unset the
+// whole graph is compared with its original clone.
+TEST_F(LinearAttentionDecompositionTest, SkippedByCallback) {
+    model = make_model({"cb", Rule::LINEAR, 2, 2, 2, 4, 4, 1, 3});
     manager.get_pass_config()->set_callback<pass::LinearAttentionDecomposition>([](const std::shared_ptr<const Node>&) {
         return true;
     });
-    manager.run_passes(model);
-    size_t remaining = 0;
-    for (const auto& op : model->get_ops())
-        remaining += ov::is_type<LinearAttention>(op);
-    EXPECT_EQ(remaining, 1u);
 }
 
 }  // namespace
