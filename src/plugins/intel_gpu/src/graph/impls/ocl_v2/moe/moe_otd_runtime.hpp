@@ -202,6 +202,8 @@ private:
     };
 
     Pending start(const std::vector<SlicedTensor>& tensors, size_t index, bool urgent);
+    // Unconsumed read-aheads skip the pieces not yet read
+    static void cancel_reads(const std::deque<Pending>& pending) noexcept;
     void finish_reads(std::deque<Pending>& pending) noexcept;
 
     static constexpr size_t max_prefetched = 4;

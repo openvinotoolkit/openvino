@@ -25,6 +25,8 @@ struct WeightReadState {
     std::condition_variable done;
     size_t remaining = 0;
     std::exception_ptr error;
+    bool canceled = false;
+    uint64_t group = 0;
     std::weak_ptr<WeightReadQueue::Impl> queue;
 };
 }  // namespace detail
@@ -84,6 +86,79 @@ struct WeightReadQueue::Impl {
             }
             execute(piece);
         }
+    }
+
+    // Drops the queued pieces `matches` selects; returns the number of requests that lost pieces
+    template <typename Match>
+    size_t cancel(const Match& matches) {
+        std::vector<std::pair<std::shared_ptr<detail::WeightReadState>, size_t>> dropped;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            for (auto* source : {&urgent, &normal}) {
+                auto kept = source->begin();
+                for (auto it = source->begin(); it != source->end(); ++it) {
+                    if (!matches(*it)) {
+                        if (kept != it) {
+                            *kept = std::move(*it);
+                        }
+                        ++kept;
+                        continue;
+                    }
+                    const auto entry = std::find_if(dropped.begin(), dropped.end(), [&](const auto& d) {
+                        return d.first == it->state;
+                    });
+                    if (entry == dropped.end()) {
+                        dropped.emplace_back(it->state, 1);
+                    } else {
+                        ++entry->second;
+                    }
+                }
+                source->erase(kept, source->end());
+            }
+        }
+        for (const auto& [state, pieces] : dropped) {
+            bool finished = false;
+            {
+                std::lock_guard<std::mutex> lock(state->mutex);
+                state->canceled = true;
+                state->remaining -= pieces;
+                finished = state->remaining == 0;
+            }
+            if (finished) {
+                state->done.notify_all();
+            }
+        }
+        return dropped.size();
+    }
+
+    // Moves the queued pieces `matches` selects to the back of `priority`; returns the number of requests moved
+    template <typename Match>
+    size_t reprioritize(const Match& matches, Priority priority) {
+        std::vector<const detail::WeightReadState*> moved;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            auto& target = priority == Priority::URGENT ? urgent : normal;
+            auto& source = priority == Priority::URGENT ? normal : urgent;
+            auto kept = source.begin();
+            for (auto it = source.begin(); it != source.end(); ++it) {
+                if (!matches(*it)) {
+                    if (kept != it) {
+                        *kept = std::move(*it);
+                    }
+                    ++kept;
+                    continue;
+                }
+                if (std::find(moved.begin(), moved.end(), it->state.get()) == moved.end()) {
+                    moved.push_back(it->state.get());
+                }
+                target.push_back(std::move(*it));
+            }
+            source.erase(kept, source.end());
+        }
+        if (!moved.empty()) {
+            ready.notify_all();
+        }
+        return moved.size();
     }
 
     void run() {
@@ -171,6 +246,25 @@ void WeightReadQueue::Handle::wait() const {
     if (m_state->error) {
         std::rethrow_exception(m_state->error);
     }
+    if (m_state->canceled) {
+        throw WeightReadCanceled("Weight read was cancelled");
+    }
+}
+
+bool WeightReadQueue::Handle::cancel() const {
+    const auto queue = m_state ? m_state->queue.lock() : nullptr;
+    return queue && queue->cancel([this](const Piece& piece) {
+        return piece.state == m_state;
+    }) > 0;
+}
+
+bool WeightReadQueue::Handle::reprioritize(Priority priority) const {
+    const auto queue = m_state ? m_state->queue.lock() : nullptr;
+    return queue && queue->reprioritize(
+                        [this](const Piece& piece) {
+                            return piece.state == m_state;
+                        },
+                        priority) > 0;
 }
 
 WeightReadQueue::WeightReadQueue(const std::filesystem::path& path, const Options& options) {
@@ -205,7 +299,11 @@ const WeightReadQueue::Options& WeightReadQueue::options() const noexcept {
     return m_impl->options;
 }
 
-WeightReadQueue::Handle WeightReadQueue::submit(void* dst, size_t bytes, size_t offset, Priority priority) {
+WeightReadQueue::Handle WeightReadQueue::submit(void* dst,
+                                                size_t bytes,
+                                                size_t offset,
+                                                Priority priority,
+                                                uint64_t group) {
     const size_t file_size = m_impl->reader.size();
     if (offset > file_size || bytes > file_size - offset) {
         throw std::out_of_range("Weight read [" + std::to_string(offset) + ", +" + std::to_string(bytes) +
@@ -219,6 +317,7 @@ WeightReadQueue::Handle WeightReadQueue::submit(void* dst, size_t bytes, size_t 
     std::vector<Piece> pieces;
     auto state = std::make_shared<detail::WeightReadState>();
     state->queue = m_impl;
+    state->group = group;
     for (size_t position = offset; position < end;) {
         // Larger requests are cut on multiples of the request size, keeping interior O_DIRECT pieces aligned.
         const size_t next = bytes <= step ? end : std::min(end, (position / step + 1) * step);
@@ -236,6 +335,26 @@ WeightReadQueue::Handle WeightReadQueue::submit(void* dst, size_t bytes, size_t 
         m_impl->ready.notify_one();
     }
     return Handle(std::move(state));
+}
+
+size_t WeightReadQueue::cancel_group(uint64_t group) {
+    if (group == no_group) {
+        return 0;
+    }
+    return m_impl->cancel([group](const Piece& piece) {
+        return piece.state->group == group;
+    });
+}
+
+size_t WeightReadQueue::reprioritize_group(uint64_t group, Priority priority) {
+    if (group == no_group) {
+        return 0;
+    }
+    return m_impl->reprioritize(
+        [group](const Piece& piece) {
+            return piece.state->group == group;
+        },
+        priority);
 }
 
 std::shared_ptr<WeightReadQueue> WeightReadQueue::shared(const std::filesystem::path& path, const Options& options) {

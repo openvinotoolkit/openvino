@@ -158,7 +158,16 @@ void ExpertLoader::finish_reads(std::deque<Pending>& pending) noexcept {
 }
 
 void ExpertLoader::drop_prefetched() noexcept {
+    cancel_reads(_prefetched);
     finish_reads(_prefetched);
+}
+
+void ExpertLoader::cancel_reads(const std::deque<Pending>& pending) noexcept {
+    for (const auto& item : pending) {
+        for (const auto& read : item.reads) {
+            read.cancel();
+        }
+    }
 }
 
 ExpertLoader::Pending ExpertLoader::start(const std::vector<SlicedTensor>& tensors, size_t index, bool urgent) {
@@ -204,6 +213,7 @@ void ExpertLoader::prefetch(const std::vector<SlicedTensor>& tensors, size_t ind
             std::deque<Pending> oldest;
             oldest.push_back(std::move(_prefetched.front()));
             _prefetched.pop_front();
+            cancel_reads(oldest);
             finish_reads(oldest);
         }
         _prefetched.push_back(start(tensors, index, false));

@@ -6,6 +6,8 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -194,6 +196,127 @@ TEST(WeightReadQueue, RejectsReservationWithoutNormalCapacity) {
     options.max_inflight = 2;
     options.urgent_reserved = 2;
     EXPECT_THROW(WeightReadQueue("unused_weight_queue.bin", options), std::invalid_argument);
+}
+
+// One I/O thread behind a long backlog, so requests submitted after it are still queued when cancelled or moved
+class WeightReadQueueControlTest : public ::testing::Test {
+protected:
+    static constexpr size_t backlog_requests = 64;
+
+    std::filesystem::path m_path;
+    std::unique_ptr<WeightReadQueue> m_queue;
+    std::vector<std::vector<char>> m_backlog_data;
+    std::vector<WeightReadQueue::Handle> m_backlog;
+
+    void SetUp() override {
+        m_path = ov::test::utils::generateTestFilePrefix() + "_weight_queue_control.bin";
+        std::vector<char> data(file_bytes);
+        for (size_t i = 0; i < data.size(); ++i) {
+            data[i] = pattern(i);
+        }
+        std::ofstream(m_path, std::ios::binary | std::ios::trunc)
+            .write(data.data(), static_cast<std::streamsize>(data.size()));
+        WeightReadQueue::Options options;
+        options.max_inflight = 1;
+        options.max_request_bytes = request_bytes;
+        m_queue = std::make_unique<WeightReadQueue>(m_path, options);
+        m_backlog_data.assign(backlog_requests, std::vector<char>(file_bytes));
+        for (auto& out : m_backlog_data) {
+            m_backlog.push_back(m_queue->submit(out.data(), out.size(), 0));
+        }
+    }
+
+    void TearDown() override {
+        m_queue.reset();
+        std::filesystem::remove(m_path);
+    }
+
+    static void expect_read(const std::vector<char>& out, size_t offset) {
+        for (size_t i = 0; i < out.size(); ++i) {
+            ASSERT_EQ(out[i], pattern(offset + i)) << "byte " << i;
+        }
+    }
+
+    size_t backlog_done() const {
+        return static_cast<size_t>(std::count_if(m_backlog.begin(), m_backlog.end(), [](const auto& handle) {
+            return handle.ready();
+        }));
+    }
+
+    void finish_backlog() {
+        for (size_t i = 0; i < m_backlog.size(); ++i) {
+            m_backlog[i].wait();
+            expect_read(m_backlog_data[i], 0);
+        }
+    }
+};
+
+TEST_F(WeightReadQueueControlTest, CancelDropsQueuedRead) {
+    std::vector<char> out(file_bytes, '\x5a');
+    auto handle = m_queue->submit(out.data(), out.size(), 0);
+    EXPECT_TRUE(handle.cancel());
+    EXPECT_THROW(handle.wait(), ov::util::WeightReadCanceled);
+    EXPECT_TRUE(handle.ready());
+    EXPECT_FALSE(handle.cancel()) << "nothing is left to drop";
+    finish_backlog();
+}
+
+TEST_F(WeightReadQueueControlTest, CancelAfterCompletionHasNoEffect) {
+    finish_backlog();
+    std::vector<char> out(4096);
+    auto handle = m_queue->submit(out.data(), out.size(), 100);
+    handle.wait();
+    EXPECT_FALSE(handle.cancel());
+    EXPECT_NO_THROW(handle.wait());
+    expect_read(out, 100);
+    EXPECT_FALSE(WeightReadQueue::Handle().cancel());
+    EXPECT_FALSE(WeightReadQueue::Handle().reprioritize(WeightReadQueue::Priority::URGENT));
+}
+
+TEST_F(WeightReadQueueControlTest, ReprioritizedReadOvertakesBacklog) {
+    std::vector<char> out(file_bytes);
+    auto handle = m_queue->submit(out.data(), out.size(), 0);
+    EXPECT_TRUE(handle.reprioritize(WeightReadQueue::Priority::URGENT));
+    // Polls instead of wait(), which would read the request on this thread whatever its priority
+    while (!handle.ready()) {
+        std::this_thread::yield();
+    }
+    EXPECT_LT(backlog_done(), backlog_requests);
+    handle.wait();
+    expect_read(out, 0);
+    finish_backlog();
+}
+
+TEST_F(WeightReadQueueControlTest, GroupsAreCancelledAndReprioritizedTogether) {
+    constexpr uint64_t dropped_group = 7;
+    constexpr uint64_t promoted_group = 8;
+    constexpr size_t per_group = 4;
+    std::vector<std::vector<char>> outs(2 * per_group, std::vector<char>(request_bytes));
+    std::vector<WeightReadQueue::Handle> dropped;
+    std::vector<WeightReadQueue::Handle> promoted;
+    for (size_t i = 0; i < per_group; ++i) {
+        dropped.push_back(m_queue->submit(outs[i].data(),
+                                          request_bytes,
+                                          i * request_bytes,
+                                          WeightReadQueue::Priority::NORMAL,
+                                          dropped_group));
+        promoted.push_back(m_queue->submit(outs[per_group + i].data(),
+                                           request_bytes,
+                                           i * request_bytes,
+                                           WeightReadQueue::Priority::NORMAL,
+                                           promoted_group));
+    }
+    EXPECT_EQ(m_queue->cancel_group(WeightReadQueue::no_group), 0u);
+    EXPECT_EQ(m_queue->cancel_group(dropped_group), per_group);
+    EXPECT_EQ(m_queue->reprioritize_group(promoted_group, WeightReadQueue::Priority::URGENT), per_group);
+    for (const auto& handle : dropped) {
+        EXPECT_THROW(handle.wait(), ov::util::WeightReadCanceled);
+    }
+    for (size_t i = 0; i < per_group; ++i) {
+        promoted[i].wait();
+        expect_read(outs[per_group + i], i * request_bytes);
+    }
+    finish_backlog();
 }
 
 }  // namespace ov::test
