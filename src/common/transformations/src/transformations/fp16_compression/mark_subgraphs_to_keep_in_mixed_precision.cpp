@@ -9,6 +9,8 @@
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/cos.hpp"
+#include "openvino/op/cum_sum.hpp"
 #include "openvino/op/depth_to_space.hpp"
 #include "openvino/op/divide.hpp"
 #include "openvino/op/exp.hpp"
@@ -33,6 +35,7 @@
 #include "openvino/op/relu.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/shuffle_channels.hpp"
+#include "openvino/op/sin.hpp"
 #include "openvino/op/slice.hpp"
 #include "openvino/op/split.hpp"
 #include "openvino/op/sqrt.hpp"
@@ -315,6 +318,58 @@ public:
     }
 };
 
+class MarkCumulativeTrig : public ModelPass {
+public:
+    OPENVINO_MODEL_PASS_RTTI("MarkCumulativeTrig");
+
+    bool run_on_model(const std::shared_ptr<Model>& model) override {
+        RUN_ON_MODEL_SCOPE(MarkCumulativeTrig);
+        const auto is_scale = [](const Output<Node>& value) {
+            const auto* node = value.get_node();
+            return is_type<v0::Constant>(node) ||
+                   (is_type<v0::Convert>(node) && is_type<v0::Constant>(node->get_input_node_ptr(0)));
+        };
+        const auto add_scale_to_path = [](NodeVector& path, const Output<Node>& scale) {
+            path.push_back(scale.get_node_shared_ptr());
+            if (is_type<v0::Convert>(scale.get_node()) && scale.get_node()->get_input_element_type(0) == element::f32) {
+                path.push_back(scale.get_node()->get_input_node_shared_ptr(0));
+            }
+        };
+
+        for (const auto& trig : model->get_ordered_ops()) {
+            if (!is_type_any_of<v0::Sin, v0::Cos>(trig) || trig->get_output_element_type(0) != element::f32) {
+                continue;
+            }
+
+            NodeVector path{trig};
+            auto input = trig->input_value(0);
+            while (input.get_element_type() == element::f32) {
+                const auto& node = input.get_node_shared_ptr();
+                path.push_back(node);
+                if (is_type<v0::CumSum>(node)) {
+                    // Use an FP32-specific mark so the phase is protected without seeding generic propagation.
+                    for (const auto& phase_node : path) {
+                        disable_conversion(phase_node, element::f32, element::f16);
+                    }
+                    break;
+                }
+                if (is_type_any_of<v0::Interpolate, op::util::InterpolateBase, v1::Transpose, v1::Reshape>(node)) {
+                    input = node->input_value(0);
+                } else if (is_type<v1::Multiply>(node) && is_scale(node->input_value(1))) {
+                    add_scale_to_path(path, node->input_value(1));
+                    input = node->input_value(0);
+                } else if (is_type<v1::Multiply>(node) && is_scale(node->input_value(0))) {
+                    add_scale_to_path(path, node->input_value(0));
+                    input = node->input_value(1);
+                } else {
+                    break;
+                }
+            }
+        }
+        return false;
+    }
+};
+
 /* MarkDivWithEps martk pattern that matches the patterns input_1/Maximum(input_2, eps); input_1/Add(input_2, eps);
  * and input_1*Pow(Maximum[Add](input_2, eps), -z) and marks subgraph root to be kept in fp32.
  *
@@ -478,6 +533,7 @@ bool MarkSugraphsToKeepInMixedPrecision::run_on_model(const shared_ptr<ov::Model
 
     auto propagate_up = manager.register_pass<BackwardGraphRewrite>();
     ADD_MATCHER(propagate_up, PropagateUpMarkToKeepInMixedPrecision)
+    REGISTER_PASS(manager, MarkCumulativeTrig)
 
     // Mark nodes in ShapeOf subgraphs to keep in FP32
     REGISTER_PASS(manager, MarkPrecisionSensitiveShapeOfSubgraphs)

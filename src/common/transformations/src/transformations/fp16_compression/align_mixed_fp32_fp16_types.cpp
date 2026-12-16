@@ -36,7 +36,7 @@ bool ov::pass::AlignMixedFP32FP16Types::run_on_model(const std::shared_ptr<ov::M
                 const auto& incoming_output = input.get_source_output();
                 const auto& incoming_node = incoming_output.get_node_shared_ptr();
 
-                if (is_conversion_disabled(incoming_node, element::f16))
+                if (is_conversion_disabled(incoming_node, element::f32, element::f16))
                     continue;  // we are in the middle
 
                 if (!incoming_output.get_element_type().is_real())
@@ -60,7 +60,8 @@ bool ov::pass::AlignMixedFP32FP16Types::run_on_model(const std::shared_ptr<ov::M
             for (const auto& output : node->outputs()) {
                 for (const auto& out_inputs : output.get_target_inputs()) {
                     auto out_node = out_inputs.get_node()->shared_from_this();
-                    if (is_conversion_disabled(out_node, ov::element::f16) || is_precision_sensitive(out_inputs))
+                    if (is_conversion_disabled(out_node, element::f32, element::f16) ||
+                        is_precision_sensitive(out_inputs))
                         continue;
                     if (!out_inputs.get_element_type().is_real())
                         continue;
@@ -81,7 +82,7 @@ bool ov::pass::AlignMixedFP32FP16Types::run_on_model(const std::shared_ptr<ov::M
 
     bool is_changed = false;
     for (auto& node : model->get_ordered_ops()) {
-        if (!is_conversion_disabled(node, element::f16))
+        if (!is_conversion_disabled(node, element::f32, element::f16))
             continue;
 
         is_changed = insert_converts_before_if_needed(node) || is_changed;
