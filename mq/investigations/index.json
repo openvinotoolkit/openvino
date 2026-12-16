@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 668,
+  "total": 669,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -7233,6 +7233,15 @@
       "category": "Dependencies",
       "signature_hash": "6832b11d6729e982",
       "pr_number": "38891"
+    },
+    {
+      "investigation_id": "2026-12-16-13-04-22-781-49786087358",
+      "run_id": "49786087358",
+      "timestamp": "2026-12-16T13:04:22Z",
+      "title": "ONNX backend tests fail with strict XPASS on bfloat16/float16",
+      "category": "Dependencies",
+      "signature_hash": "6832b11d6729e982",
+      "pr_number": "41058"
     }
   ]
 }

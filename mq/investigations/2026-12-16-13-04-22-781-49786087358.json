@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-16-13-04-22-781-49786087358",
+  "timestamp": "2026-12-16T13:04:22Z",
+  "run_id": "49786087358",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49786087358",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "41058",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41058",
+  "author": "goyaladitya05",
+  "category": "Dependencies",
+  "title": "ONNX backend tests fail with strict XPASS on bfloat16/float16",
+  "signature": "xpass strict onnx backend bfloat16 float16 attention celu compress einsum onehot reversesequence unique|Dependencies",
+  "signature_hash": "6832b11d6729e982",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "Python unit tests / Python unit tests",
+      "conclusion": "failure",
+      "symptom": "Python ONNX operators tests: 19 strict XPASS failures (9 Attention, 3 Celu, 7 other bfloat16/float16 cases); pytest exits 1."
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Aggregate status check exits 1 after the failed test job; not a separate root cause."
+    }
+  ],
+  "key_errors": [
+    "FAILED install/tests/onnx/tests/tests_python/test_backend.py::OnnxBackendNodeModelTest::test_attention_3d_causal_bf16_cpu - [XPASS(strict)] OV ONNX FE Attention accuracy mismatch for bfloat16 and local/sliding-window variants exposed by ONNX 1.23",
+    "FAILED install/tests/onnx/tests/tests_python/test_backend.py::OnnxBackendNodeModelTest::test_celu_bfloat16_cpu - [XPASS(strict)] OV ONNX FE Celu-28 conversion fails for bfloat16/float16 inputs (ONNX opset 28)",
+    "FAILED install/tests/onnx/tests/tests_python/test_backend.py::OnnxBackendNodeModelTest::test_compress_bfloat16_cpu - [XPASS(strict)] bfloat16 data-type handling / accuracy mismatch exposed by ONNX 1.23 (Compress, Einsum, OneHot, ReverseSequence, Unique)",
+    "Downloading onnx-1.23.2-cp311-cp311-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+    "= 19 failed, 1861 passed, 173 skipped, 2033 deselected, 465 xfailed, 3 xpassed, 11 warnings in 95.06s (0:01:35) ="
+  ],
+  "root_cause": "The 19 failing cases are ONNX backend node tests for bfloat16/float16 that are declared xfail(strict=True) (strict is the default in src/frontends/onnx/tests/__init__.py). Under the ONNX version installed by this job (onnx==1.23.2, per the pip log), their conversion or accuracy now succeeds, so pytest reports XPASS(strict) and fails the job. The xfail reasons reference ONNX 1.23 behaviour, so the expectations were written for a different ONNX version than the stale ones still in the tree. The same signature was recorded earlier today on unrelated PRs 38891 and 39987, so the cause is master-level test-expectation drift rather than PR 41058. PR 41058 touches lin_op_sequence_fusion.cpp (MultiplyMultiplyFusion type check) and activation-scaling tests; its changes are not evidently on the path of the XPASS set (Attention, Celu-28, Compress, Einsum, OneHot, ReverseSequence, Unique), but this was not verified against the diff. Confidence is Medium because the PR diff and the failing commit could not be fetched (integrity filter, shallow local checkout), so the xfail declarations could not be located locally (local tests/requirements_onnx pins onnx==1.22.0).",
+  "reproduction_steps": "Install onnx==1.23.2 in the test venv, build OpenVINO with the ONNX frontend and Python bindings, then run: python3 -m pytest -sv install/tests/onnx/tests/tests_python/test_backend.py -k 'bfloat16 or bf16 or celu_float16'. Expect XPASS(strict) on the 19 cases listed in key_errors.",
+  "recommended_actions": [
+    "Confirm on master whether the ONNX pin is 1.23.2 (CI log) or 1.22.0 (tests/requirements_onnx at 5fc37d63) and align the pin with the xfail expectations.",
+    "For each of the 19 XPASS(strict) cases in src/frontends/onnx/tests/tests_python/test_backend.py, either remove the stale xfail mark (if the pass is correct) or gate it on the ONNX version (for example skipif on onnx.__version__) instead of an unconditional strict xfail.",
+    "Keep the PR 41058 change separate: re-run the merge-queue entry after the master fix lands, and only investigate PR-specific causes if the XPASS set changes."
+  ],
+  "prevention_strategies": "Gate version-dependent xfail marks on the ONNX version rather than using unconditional strict xfail, and bump the ONNX pin and its xfail expectations in the same PR so the test expectations and the installed version cannot drift apart.",
+  "historical_context": "Same signature (6832b11d6729e982) recorded on run 49671064848 (PR 39987) and run 49780785285 (PR 38891) earlier on 2026-12-16; this run is the third occurrence. Related earlier XPASS(strict) failure on ONNX 1.22 (signature dfef425ba2a21c05, PR 36919, 2026-07-16) shows the same pattern of stale strict xfail marks after an ONNX bump."
+}
