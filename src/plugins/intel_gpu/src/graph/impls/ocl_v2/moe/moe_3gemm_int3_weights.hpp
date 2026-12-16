@@ -26,10 +26,14 @@ struct Int3MatrixDesc {
     size_t n;
     size_t weight_group_size;  // 0 if the weights, scales or zero point don't suit the u3 kernels
     bool zp_scalar;
-    ov::element::Type zp_type;
+    ov::element::Type zp_type;  // dynamic without a zero point
+
+    [[nodiscard]] bool has_zp() const {
+        return zp_type != ov::element::dynamic;
+    }
 };
 
-// matrix: 0 gate, 1 up, 2 down. u3 weights with f16 scales and, if the MoE has one, a u8/i8 zero point that is shared
+// matrix: 0 gate, 1 up, 2 down. u3 weights with f16 scales and, if the matrix has one, a u8/i8 zero point that is shared
 // by all the experts or has the scales' shape.
 inline Int3MatrixDesc get_int3_matrix_desc(const RuntimeParams& params, size_t matrix, bool shared = false) {
     const auto& config = params.typed_desc<cldnn::moe_3gemm_fused_compressed>()->_config;
@@ -47,8 +51,8 @@ inline Int3MatrixDesc get_int3_matrix_desc(const RuntimeParams& params, size_t m
     if (weight_groups == 0 || scale.count() != experts * n * weight_groups || k % weight_groups != 0) {
         return desc;
     }
-    if (config.has_zp) {
-        const auto& zp = params.get_input_layout(moe_weight_input(matrix, shared) + 2);
+    const auto& zp = params.get_input_layout(moe_weight_input(matrix, shared) + 2);
+    if (gemm_has_zp(config.has_zp, zp)) {
         desc.zp_scalar = zp.count() == 1;
         desc.zp_type = zp.data_type;
         if (!cldnn::one_of(zp.data_type, {ov::element::u8, ov::element::i8}) || (!desc.zp_scalar && zp.count() != scale.count())) {

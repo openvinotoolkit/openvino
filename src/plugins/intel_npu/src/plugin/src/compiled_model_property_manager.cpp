@@ -117,6 +117,32 @@ Config CompiledModelPropertyManager::getConfig() const {
     return _config;
 }
 
+Config CompiledModelPropertyManager::getConfigForExport() const {
+    std::lock_guard<std::mutex> lock(_mutex);
+    if (_config.get<EXPORT_RAW_BLOB>()) {
+        checkRawBlobExportSupported();
+    }
+    return _config;
+}
+
+void CompiledModelPropertyManager::checkRawBlobExportSupported() const {
+    OPENVINO_ASSERT(_graph != nullptr, "Missing graph");
+    OPENVINO_ASSERT(_graph->get_blob_type() == BlobType::ELF,
+                    "Cannot export a raw blob (",
+                    ov::intel_npu::export_raw_blob.name(),
+                    "): the compiled model does not contain an ELF blob.");
+    OPENVINO_ASSERT(_graph->get_kind() == GraphKind::Weightful,
+                    "Cannot export a raw blob (",
+                    ov::intel_npu::export_raw_blob.name(),
+                    "): the compiled model is a ",
+                    to_string(_graph->get_kind()),
+                    " one and requires metadata to be exported.");
+    OPENVINO_ASSERT(!_batchSize.has_value(),
+                    "Cannot export a raw blob (",
+                    ov::intel_npu::export_raw_blob.name(),
+                    "): the compiled model holds batch information that requires metadata to be exported.");
+}
+
 void CompiledModelPropertyManager::registerProperties() {
     _properties.clear();
 
@@ -172,7 +198,6 @@ void CompiledModelPropertyManager::registerProperties() {
     registerConfigProperty(DYNAMIC_SHAPE_TO_STATIC{}, false, true);
     registerConfigProperty(ENABLE_STRIDES_FOR{}, true, true);
     registerConfigProperty(ENABLE_WEIGHTLESS{}, true, true);
-    registerConfigProperty(EXPORT_RAW_BLOB{}, true, true);
     registerConfigProperty(IMPORT_RAW_BLOB{}, true, true);
     registerConfigProperty(PERF_COUNT{}, true, true);
     registerConfigProperty(PLATFORM{}, true, true);
@@ -243,6 +268,21 @@ void CompiledModelPropertyManager::registerProperties() {
             }
         }
     );
+    register_property(ov::intel_npu::export_raw_blob.name(), false, ov::PropertyMutability::RW,
+        [this](const ov::AnyMap&) {
+            return _config.hasOpt(ov::intel_npu::export_raw_blob.name());
+        },
+        [this](const ov::AnyMap&) {
+            return _config.get<EXPORT_RAW_BLOB>();
+        },
+        [this](const ov::Any& value) {
+            const bool enableRawBlobExport = value.as<bool>();
+            if (enableRawBlobExport) {
+                checkRawBlobExportSupported();
+            }
+            _config.update(ov::intel_npu::export_raw_blob.name(), enableRawBlobExport);
+        }
+    );
     register_property(ov::cache_encryption_callbacks.name(), true, ov::PropertyMutability::WO,
         [this](const ov::AnyMap&) {
             return _config.hasOpt(ov::cache_encryption_callbacks.name());
@@ -253,6 +293,41 @@ void CompiledModelPropertyManager::registerProperties() {
         [this](const ov::Any& value) {
             _config.update(ov::cache_encryption_callbacks.name(), value);
         }
+    );
+    // QoS is not supported yet for dynamic graphs
+    const auto isQosSupportedByGraph = [this] {
+        return _graph == nullptr || _graph->get_kind() != GraphKind::Dynamic;
+    };
+    register_property(ov::qos.name(), true, ov::PropertyMutability::WO,
+        [this, isQosSupportedByGraph](const ov::AnyMap&) {
+            return _config.hasOpt(ov::qos.name()) && isQosSupportedByGraph();
+        },
+        [](const ov::AnyMap&) {
+            return ov::Any{};
+        },
+        [this](const ov::Any& value) {
+            _config.update(ov::qos.name(), value);
+            if (_graph != nullptr) {
+                _graph->set_qos(value.as<ov::QoS>());
+            }
+        }
+    );
+
+    // QOS_INFO is reported by the command queue the graph uses for execution, so a deferred graph initialization
+    // (DEFER_WEIGHTS_LOAD or CREATE_EXECUTOR disabled) must be completed before querying it
+    register_property(ov::qos_info.name(), true, ov::PropertyMutability::RO,
+        [this, isQosSupportedByGraph](const ov::AnyMap&) {
+            // The QOS option is registered only when the driver supports the command queue QoS extension
+            return _config.hasOpt(ov::qos.name()) && _device != nullptr && isQosSupportedByGraph();
+        },
+        [this](const ov::AnyMap&) -> ov::Any {
+            OPENVINO_ASSERT(_graph != nullptr, "QOS is not available because the graph was not created");
+            if (!_graph->init_completed()) {
+                _graph->initialize(_config);
+            }
+            return _graph->get_qos_info();
+        },
+        readOnlySetter
     );
     register_property(ov::hint::model.name(), true, ov::PropertyMutability::RO,
         [](const ov::AnyMap&) {

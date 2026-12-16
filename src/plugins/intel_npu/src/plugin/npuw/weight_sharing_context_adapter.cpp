@@ -91,7 +91,7 @@ ov::Tensor ov::npuw::weights::tensor_factory(std::shared_ptr<ov::IRemoteContext>
                                              const ov::Shape& shape,
                                              std::shared_ptr<ov::AlignedBuffer> staging_buffer_ptr) {
     if (!remote_ctx) {
-        return staging_buffer_ptr ? ov::Tensor(type, shape, staging_buffer_ptr->get_ptr<char>())
+        return staging_buffer_ptr ? ov::Tensor(type, shape, staging_buffer_ptr->data_as<char>())
                                   : ov::Tensor(type, shape);
     }
 
@@ -190,7 +190,7 @@ ov::weight_sharing::WeightBuffer ov::npuw::weights::WeightSharingContextAccessor
     // Create page aligned buffer to satisfy further GPU-NPU memory sharing requirements
     auto raw = std::make_shared<ov::AlignedBuffer>(size, ov::util::get_system_page_size());
     return std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(
-        raw->get_ptr<char>(),
+        raw->data_as<char>(),
         raw->size(),
         raw,
         ov::create_base_descriptor(source_id, 0, raw));
@@ -423,7 +423,7 @@ bool ov::npuw::weights::WeightSharingContextAccessor::serialize_native_format(ov
                 LOG_VERB("WeightSharingContextAccessor::serialize_native_format - serializing weight data for uid: "
                          << uid << ", source_id: " << source_staging_buffer_descriptor->get_id()
                          << ", size: " << source_staging_buffer->size());
-                stream.bytes(source_staging_buffer->get_ptr(weight_meta_map.m_offset), weight_meta_map.m_size);
+                stream.bytes(source_staging_buffer->data_as<char>() + weight_meta_map.m_offset, weight_meta_map.m_size);
             }
         }
     }
@@ -479,7 +479,7 @@ std::set<WeightSharingContextAccessor::UID_Type> ov::npuw::weights::WeightSharin
                 NPUW_ASSERT(buffer && "Buffer allocator returned an empty buffer");
                 NPUW_ASSERT(buffer->size() == byte_size &&
                             "Buffer allocator returned buffer with unexpected byte size");
-                stream.bytes(buffer->get_ptr<char>(), byte_size);
+                stream.bytes(buffer->data_as<char>(), byte_size);
             }
             deserialized_uids.insert(uid);
             LOG_DEBUG("WeightSharingContextAccessor::consume_from - weight data restored, uid: "

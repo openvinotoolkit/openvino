@@ -248,7 +248,7 @@ L2NormToRMSLastAxis::L2NormToRMSLastAxis(size_t max_work_group_size) {
     auto mul_m = wrap_type<v1::Multiply>({div_m, gamma_m}, numpy);
     auto root_m = optional<v0::Convert>({mul_m}, converts_sole_consumer);
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](Matcher& m) {
         const auto& pm = m.get_pattern_value_map();
         const auto root = m.get_match_root();
         if (transformation_callback(root)) {
@@ -312,7 +312,7 @@ L2NormToRMSChannelAxis::L2NormToRMSChannelAxis() {
     auto zero_m = optional<v0::Convert>({wrap_type<v0::Constant>(is_uniform_constant(true))});
     auto root_m = optional<v1::Add>({weighted_m, zero_m}, applies_per_channel(), numpy);
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](Matcher& m) {
         const auto& pm = m.get_pattern_value_map();
         const auto root = m.get_match_root();
         if (transformation_callback(root)) {

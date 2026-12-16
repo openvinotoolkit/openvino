@@ -6,6 +6,7 @@
 
 #include <cstdint>
 
+#include "compare.hpp"
 #include "dimension_util.hpp"
 #include "openvino/op/batch_to_space.hpp"
 #include "utils.hpp"
