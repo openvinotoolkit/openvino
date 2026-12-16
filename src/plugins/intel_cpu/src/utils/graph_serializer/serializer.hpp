@@ -65,14 +65,14 @@ std::string build_runtime_requirements();
 /**
  * @brief Checks the runtime requirements descriptor of a blob against the current runtime and host.
  *
- * The blob is compatible if it was produced by OpenVINO of the same major version, any minor and patch version, and
+ * The blob is compatible if it was produced by OpenVINO of the same major and minor version, any patch version, and
  * the ISA matches the host.
  */
 bool is_runtime_requirements_compatible(const std::string& requirements);
 
 /**
  * @brief Checks that an OpenVINO version (<major>.<minor>.<patch>, or a build number
- * <major>.<minor>.<patch>[.<tweak>]-<build info>) has the same major version as the runtime.
+ * <major>.<minor>.<patch>[.<tweak>]-<build info>) has the same major and minor version as the runtime.
  */
 bool is_openvino_version_compatible(std::string_view version);
 
