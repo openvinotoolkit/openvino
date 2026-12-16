@@ -1,3 +1,7 @@
+// Copyright (C) 2018-2026 Intel Corporation
+// SPDX-License-Identifier: Apache-2.0
+//
+
 #include "plugin/transformations/prepare_gguf_weights.hpp"
 
 #include <gtest/gtest.h>
@@ -141,6 +145,44 @@ TEST(PrepareGGUFWeights, NativeLoweringDoesNotModifyIneligibleModels) {
     EXPECT_EQ(model->get_ordered_ops(), before);
 }
 
+TEST(PrepareGGUFWeights, ExecutionGateMatchesCurrentFcAndGatherSupport) {
+    const auto model = make_model(0, gguf::GGUF_TYPE_Q8_0);
+    EXPECT_TRUE(can_execute_native_gguf_weights(*model, true, true));
+    EXPECT_FALSE(can_execute_native_gguf_weights(*model, false, true));
+    EXPECT_FALSE(can_execute_native_gguf_weights(*model, true, false));
+    for (const auto& unsupported : {make_model(),
+                                   make_model(0, gguf::GGUF_TYPE_Q8_0, gguf::GGUF_TYPE_Q8_0, {-1, 256}),
+                                   make_model(0, gguf::GGUF_TYPE_Q8_0, gguf::GGUF_TYPE_Q8_0, {1, 1, 256})}) {
+        EXPECT_EQ(get_gguf_weight_eligibility(*unsupported), GgufWeightEligibility::NativeCandidate);
+        EXPECT_FALSE(can_execute_native_gguf_weights(*unsupported, true, true));
+    }
+    const auto gather = model->get_results()[1]->get_input_node_shared_ptr(0);
+    gather->get_rt_info()["dontReverseIndices"] = true;
+    const auto before = model->get_ordered_ops();
+    EXPECT_FALSE(can_execute_native_gguf_weights(*model, true, true));
+    EXPECT_FALSE(lower_native_gguf_weights(model));
+    EXPECT_EQ(model->get_ordered_ops(), before);
+}
+
+TEST(PrepareGGUFWeights, NativeLoweringLeavesOtherModelsSharingWeightsUnchanged) {
+    const auto model = make_model(0, gguf::GGUF_TYPE_Q8_0);
+    const auto projection = model->get_results()[0]->get_input_node_shared_ptr(0);
+    const auto weight = projection->input_value(1);
+    const auto indices = Constant::create(element::i32, Shape{1}, {0});
+    const auto axis = Constant::create(element::i64, Shape{}, {1});
+    const auto external_gather = std::make_shared<ov::op::v8::Gather>(weight, indices, axis);
+    const auto other = std::make_shared<Model>(OutputVector{external_gather}, ParameterVector{});
+    auto other_result = std::make_shared<ov::op::v0::Result>(projection);
+    const auto before = model->get_ordered_ops();
+    EXPECT_FALSE(lower_native_gguf_weights(model));
+    EXPECT_EQ(model->get_ordered_ops(), before);
+    other_result.reset();
+
+    ASSERT_TRUE(lower_native_gguf_weights(model));
+    EXPECT_EQ(other->get_results()[0]->get_input_node_ptr(0), external_gather.get());
+    EXPECT_EQ(external_gather->input_value(0), weight);
+}
+
 TEST(PrepareGGUFWeights, NativeRankFourFcBindsRawBlockInputsAndRestoresShape) {
     for (const PartialShape shape : {PartialShape{2, 1, 3, 256}, PartialShape{-1, 1, -1, 256}}) {
         SCOPED_TRACE(shape);
@@ -202,19 +244,21 @@ TEST(PrepareGGUFWeights, GpuCompileAndQueryPreserveCompatibility) {
     }
 }
 
-TEST(PrepareGGUFWeights, NativeGatherCompilesPackedConstantAndMatchesCompatibility) {
+void check_native_gather(bool dynamic) {
     Core core;
     const auto devices = core.get_available_devices();
     if (std::none_of(devices.begin(), devices.end(), [](const auto& device) { return device.rfind("GPU", 0) == 0; })) {
         GTEST_SKIP() << "No OpenVINO GPU device";
     }
-    const auto indices = std::make_shared<ov::op::v0::Parameter>(element::i32, PartialShape{-1});
+    const auto indices = std::make_shared<ov::op::v0::Parameter>(element::i32,
+                                                               dynamic ? PartialShape{-1} : PartialShape{2});
     const auto axis = Constant::create(element::i64, Shape{}, {0});
     const auto gather = std::make_shared<ov::op::v8::Gather>(make_weight(gguf::GGUF_TYPE_Q8_0), indices, axis);
     gather->set_friendly_name("native_gguf_embedding");
     const auto model = std::make_shared<Model>(OutputVector{gather}, ParameterVector{indices});
     const auto compatible = model->clone();
     ASSERT_TRUE(pass::ConvertGGUFFileWeights().run_on_model(compatible));
+    ASSERT_TRUE(can_execute_native_gguf_weights(*model, true, false));
     ASSERT_TRUE(lower_native_gguf_weights(model));
 
     auto actual = core.compile_model(model, "GPU", ov::enable_profiling(true)).create_infer_request();
@@ -243,6 +287,9 @@ TEST(PrepareGGUFWeights, NativeGatherCompilesPackedConstantAndMatchesCompatibili
     EXPECT_FLOAT_EQ(values[0], 2.f);
     EXPECT_FLOAT_EQ(values[256], 1.f);
 
+    if (!dynamic) {
+        return;
+    }
     Tensor repeated(element::i32, {3});
     std::fill_n(repeated.data<int32_t>(), repeated.get_size(), -1);
     actual.set_input_tensor(repeated);
@@ -260,20 +307,45 @@ TEST(PrepareGGUFWeights, NativeGatherCompilesPackedConstantAndMatchesCompatibili
     EXPECT_FLOAT_EQ(second_values[512], 2.f);
 }
 
+TEST(PrepareGGUFWeights, NativeStaticGatherCompilesPackedConstantAndMatchesCompatibility) {
+    check_native_gather(false);
+}
+
+TEST(PrepareGGUFWeights, NativeGatherCompilesPackedConstantAndMatchesCompatibility) {
+    check_native_gather(true);
+}
+
 TEST(PrepareGGUFWeights, NativeFcCompilesPackedConstantAndMatchesCompatibility) {
     Core core;
     const auto devices = core.get_available_devices();
     if (std::none_of(devices.begin(), devices.end(), [](const auto& device) { return device.rfind("GPU", 0) == 0; })) {
         GTEST_SKIP() << "No OpenVINO GPU device";
     }
-    const auto activation = std::make_shared<ov::op::v0::Parameter>(element::f32, Shape{1, 256});
-    const auto projection = std::make_shared<ov::op::v0::MatMul>(activation,
-                                                               make_weight(gguf::GGUF_TYPE_Q8_0),
-                                                               false,
-                                                               true);
+    constexpr size_t rows = 3;
+    constexpr size_t channels = 2;
+    constexpr size_t width = 256;
+    constexpr size_t block_elements = 32;
+    constexpr size_t block_bytes = 34;
+    const Shape weight_shape{channels, width};
+    std::vector<uint8_t> bytes(channels * width / block_elements * block_bytes);
+    std::vector<float> dense_weights(channels * width);
+    for (size_t block = 0; block < dense_weights.size() / block_elements; ++block) {
+        const auto scale = block % 2 == 0 ? 0.5f : 1.5f;
+        bytes[block * block_bytes + 1] = block % 2 == 0 ? 0x38 : 0x3e;
+        for (size_t index = 0; index < block_elements; ++index) {
+            const auto quant = static_cast<int>((11 * block + 7 * index) % 29) - 14;
+            bytes[block * block_bytes + 2 + index] = static_cast<uint8_t>(quant);
+            dense_weights[block * block_elements + index] = scale * quant;
+        }
+    }
+    const auto packed = std::make_shared<Constant>(element::gguf_q8_0, weight_shape, bytes.data());
+    const auto weight = std::make_shared<GGUFFileWeight>(packed, weight_shape, gguf::GGUF_TYPE_Q8_0, "fc.weight");
+    const auto activation = std::make_shared<ov::op::v0::Parameter>(element::f32, Shape{rows, width});
+    const auto projection = std::make_shared<ov::op::v0::MatMul>(activation, weight, false, true);
     const auto model = std::make_shared<Model>(OutputVector{projection}, ParameterVector{activation});
     const auto compatible = model->clone();
     ASSERT_TRUE(pass::ConvertGGUFFileWeights().run_on_model(compatible));
+    ASSERT_TRUE(can_execute_native_gguf_weights(*model, true, true));
     ASSERT_TRUE(lower_native_gguf_weights(model));
 
     InferRequest actual;
@@ -282,8 +354,11 @@ TEST(PrepareGGUFWeights, NativeFcCompilesPackedConstantAndMatchesCompatibility) 
                                                 ov::hint::inference_precision(element::f32)).create_infer_request());
     ASSERT_NO_THROW(expected = core.compile_model(compatible, "GPU", ov::hint::inference_precision(element::f32))
                                    .create_infer_request());
-    Tensor input(element::f32, {1, 256});
-    std::fill_n(input.data<float>(), input.get_size(), 1.f);
+    Tensor input(element::f32, {rows, width});
+    auto* activation_values = input.data<float>();
+    for (size_t index = 0; index < input.get_size(); ++index) {
+        activation_values[index] = 0.25f * (static_cast<int>((5 * index + 3 * (index / width)) % 23) - 11);
+    }
     actual.set_input_tensor(input);
     expected.set_input_tensor(input);
     actual.infer();
@@ -297,12 +372,19 @@ TEST(PrepareGGUFWeights, NativeFcCompilesPackedConstantAndMatchesCompatibility) 
     const auto reference = expected.get_output_tensor();
     ASSERT_EQ(output.get_element_type(), element::f32);
     ASSERT_EQ(reference.get_element_type(), output.get_element_type());
-    ASSERT_EQ(output.get_shape(), (Shape{1, 2}));
+    ASSERT_EQ(output.get_shape(), (Shape{rows, channels}));
     ASSERT_EQ(reference.get_shape(), output.get_shape());
     const auto* values = output.data<const float>();
     EXPECT_TRUE(std::equal(values, values + output.get_size(), reference.data<const float>()));
-    EXPECT_FLOAT_EQ(values[0], 256.f);
-    EXPECT_FLOAT_EQ(values[1], 512.f);
+    for (size_t row = 0; row < rows; ++row) {
+        for (size_t channel = 0; channel < channels; ++channel) {
+            float dot = 0.f;
+            for (size_t index = 0; index < width; ++index) {
+                dot += activation_values[row * width + index] * dense_weights[channel * width + index];
+            }
+            EXPECT_FLOAT_EQ(values[row * channels + channel], dot);
+        }
+    }
 
     const auto unsupported = model->clone();
     const auto fc = as_type_ptr<op::FullyConnectedCompressed>(unsupported->get_results()[0]->get_input_node_shared_ptr(0));

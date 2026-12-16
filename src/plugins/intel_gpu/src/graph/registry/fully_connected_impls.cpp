@@ -12,8 +12,10 @@
     #include "impls/onednn/fully_connected_onednn.hpp"
 #endif
 #if OV_GPU_WITH_OCL
-    #include "impls/ocl_v2/gguf/fc_gguf_opt.hpp"
     #include "impls/ocl_v2/ternocl_int2/fully_connected_ternocl_int2.hpp"
+#endif
+#if OV_GPU_WITH_OCL && defined(OV_GPU_WITH_OCL_RT)
+    #include "impls/ocl_v2/gguf/fc_gguf_opt.hpp"
 #endif
 
 #if OV_GPU_WITH_CM
@@ -37,7 +39,14 @@ const std::vector<std::shared_ptr<cldnn::ImplementationManager>>& Registry<fully
     };
 
     static const std::vector<std::shared_ptr<ImplementationManager>> impls = {
-        OV_GPU_CREATE_INSTANCE_OCL(ocl::FCGGUFOpt, shape_types::static_shape)
+    #if OV_GPU_WITH_OCL && defined(OV_GPU_WITH_OCL_RT)
+        OV_GPU_CREATE_INSTANCE_OCL(ocl::FCGGUFOpt, shape_types::static_shape,
+            [](const program_node& node) {
+                const auto& device = node.get_program().get_engine().get_device_info();
+                return node.get_dependency(1).is_constant() && device.supports_fp16 &&
+                       device.supports_intel_required_subgroup_size;
+            })
+    #endif
         OV_GPU_CREATE_INSTANCE_OCL(cldnn::ocl::TernoclInt2FCImplementationManager, shape_types::dynamic_shape)
         OV_GPU_CREATE_INSTANCE_OCL(cldnn::ocl::TernoclInt2FCImplementationManager, shape_types::static_shape)
         OV_GPU_CREATE_INSTANCE_CM(cm::FullyConnectedWoqU2ImplementationManager, shape_types::any)
@@ -50,11 +59,12 @@ const std::vector<std::shared_ptr<cldnn::ImplementationManager>>& Registry<fully
         })
         OV_GPU_GET_INSTANCE_OCL(fully_connected, shape_types::static_shape,
             [](const program_node& node) {
-                return ocl_supports_weights_layout(node) && no_hadamard_input(node);
+                  return !element::is_gguf_block(node.get_input_layout(1).data_type) &&
+                      ocl_supports_weights_layout(node) && no_hadamard_input(node);
         })
         OV_GPU_GET_INSTANCE_OCL(fully_connected, shape_types::dynamic_shape,
             [](const program_node& node) {
-                if (node.can_use(impl_types::onednn))
+                if (element::is_gguf_block(node.get_input_layout(1).data_type) || node.can_use(impl_types::onednn))
                     return false;
                 if (!ocl_supports_weights_layout(node) || !no_hadamard_input(node))
                     return false;

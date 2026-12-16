@@ -1,7 +1,13 @@
+// Copyright (C) 2018-2026 Intel Corporation
+// SPDX-License-Identifier: Apache-2.0
+//
+
 #include "prepare_gguf_weights.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <set>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -27,6 +33,16 @@ namespace {
 
 namespace gguf = ov::frontend::gguf;
 using ov::op::internal::GGUFFileWeight;
+using ModelNodes = std::unordered_set<const Node*>;
+
+ModelNodes index_nodes(const NodeVector& ops) {
+    ModelNodes nodes;
+    nodes.reserve(ops.size());
+    for (const auto& node : ops) {
+        nodes.insert(node.get());
+    }
+    return nodes;
+}
 
 bool supports_file_type(int64_t type) {
     return type == gguf::GGUF_TYPE_Q4_K || type == gguf::GGUF_TYPE_Q5_K || type == gguf::GGUF_TYPE_Q6_K ||
@@ -51,7 +67,8 @@ bool supports_consumer(const Input<Node>& weight, size_t width) {
         const auto indices = gather->get_input_element_type(1);
         const auto rank = gather->get_input_partial_shape(1).rank();
         const auto* axis = as_type<const ov::op::v0::Constant>(gather->get_input_node_ptr(2));
-        return weight.get_index() == 0 && gather->get_batch_dims() == 0 &&
+         return weight.get_index() == 0 && gather->get_batch_dims() == 0 &&
+             !gather->get_rt_info().count("dontReverseIndices") &&
                (indices == element::i32 || indices == element::i64) && rank.is_static() &&
                (rank.get_length() == 1 || rank.get_length() == 2) && axis && shape_size(axis->get_shape()) == 1 &&
                axis->cast_vector<int64_t>().front() == 0;
@@ -59,7 +76,7 @@ bool supports_consumer(const Input<Node>& weight, size_t width) {
     return false;
 }
 
-bool supports_weight(const GGUFFileWeight& weight) {
+bool supports_weight(const GGUFFileWeight& weight, const ModelNodes& nodes) {
     const auto type = weight.get_gguf_type();
     if (!supports_file_type(type) || weight.get_input_size() != 1 || weight.has_column_selection()) {
         return false;
@@ -73,9 +90,24 @@ bool supports_weight(const GGUFFileWeight& weight) {
         return false;
     }
     const auto consumers = weight.output(0).get_target_inputs();
-    return !consumers.empty() && std::all_of(consumers.begin(), consumers.end(), [&](const auto& consumer) {
-        return supports_consumer(consumer, shape.back());
-    });
+    bool has_local_consumer = false;
+    for (const auto& input : consumers) {
+        const auto* consumer = input.get_node();
+        if (!nodes.count(consumer)) {
+            continue;
+        }
+        const auto downstream = consumer->output(0).get_target_inputs();
+        const auto& controls = consumer->get_control_dependents();
+        if (!supports_consumer(input, shape.back()) ||
+            std::any_of(downstream.begin(), downstream.end(), [&](const auto& target) {
+                return !nodes.count(target.get_node());
+            }) ||
+            std::any_of(controls.begin(), controls.end(), [&](const auto* target) { return !nodes.count(target); })) {
+            return false;
+        }
+        has_local_consumer = true;
+    }
+    return has_local_consumer;
 }
 
 bool supports_file_metadata(const Model& model, const std::set<int64_t>& visible_types) {
@@ -132,9 +164,14 @@ std::shared_ptr<Node> make_native_fc(const std::shared_ptr<Node>& matmul, const 
 
 GgufWeightEligibility get_gguf_weight_eligibility(const Model& model) {
     std::set<int64_t> visible_types;
-    for (const auto& node : model.get_ordered_ops()) {
+    const auto ops = model.get_ordered_ops();
+    ModelNodes nodes;
+    for (const auto& node : ops) {
         if (const auto weight = as_type_ptr<GGUFFileWeight>(node)) {
-            if (!supports_weight(*weight)) {
+            if (nodes.empty()) {
+                nodes = index_nodes(ops);
+            }
+            if (!supports_weight(*weight, nodes)) {
                 return GgufWeightEligibility::Compatibility;
             }
             visible_types.insert(weight->get_gguf_type());
@@ -153,6 +190,35 @@ GgufWeightEligibility get_gguf_weight_eligibility(const Model& model) {
                                                         : GgufWeightEligibility::Compatibility;
 }
 
+bool can_execute_native_gguf_weights(const Model& model, bool opencl_fp16, bool required_subgroup_size) {
+    if (!opencl_fp16 || get_gguf_weight_eligibility(model) != GgufWeightEligibility::NativeCandidate) {
+        return false;
+    }
+    for (const auto& node : model.get_ordered_ops()) {
+        if (const auto matmul = as_type_ptr<ov::op::v0::MatMul>(node)) {
+            const auto weight = as_type_ptr<GGUFFileWeight>(matmul->get_input_node_shared_ptr(1));
+            if (!weight) {
+                continue;
+            }
+            const auto& activation = matmul->get_input_partial_shape(0);
+            if (!required_subgroup_size || weight->get_gguf_type() != gguf::GGUF_TYPE_Q8_0 ||
+                !activation.is_static() || activation.rank() != 2 || activation[0].get_length() == 0 ||
+                shape_size(activation.to_shape()) > std::numeric_limits<int>::max() ||
+                shape_size(weight->get_output_shape(0)) > std::numeric_limits<int>::max() ||
+                shape_size(matmul->get_output_shape(0)) > std::numeric_limits<int>::max()) {
+                return false;
+            }
+        } else if (const auto gather = as_type_ptr<ov::op::v8::Gather>(node);
+                   gather && is_type<GGUFFileWeight>(gather->get_input_node_shared_ptr(0))) {
+            const auto& output = gather->get_output_partial_shape(0);
+            if (output.is_static() && shape_size(output.to_shape()) > std::numeric_limits<uint32_t>::max()) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 bool lower_native_gguf_weights(const std::shared_ptr<Model>& model) {
     if (get_gguf_weight_eligibility(*model) != GgufWeightEligibility::NativeCandidate) {
         return false;
@@ -161,13 +227,18 @@ bool lower_native_gguf_weights(const std::shared_ptr<Model>& model) {
     using ov::op::internal::GatherCompressed;
     using ov::op::v0::Constant;
     std::vector<std::pair<std::shared_ptr<Node>, std::shared_ptr<Node>>> replacements;
-    for (const auto& node : model->get_ordered_ops()) {
+    const auto ops = model->get_ordered_ops();
+    const auto nodes = index_nodes(ops);
+    for (const auto& node : ops) {
         const auto weight = as_type_ptr<GGUFFileWeight>(node);
         if (!weight) {
             continue;
         }
         const auto packed = weight->input_value(0);
         for (const auto& input : weight->output(0).get_target_inputs()) {
+            if (!nodes.count(input.get_node())) {
+                continue;
+            }
             const auto consumer = input.get_node()->shared_from_this();
             std::shared_ptr<Node> replacement;
             if (is_type<ov::op::v0::MatMul>(consumer)) {
