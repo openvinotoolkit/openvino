@@ -20,9 +20,12 @@
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/util/attr_types.hpp"
 #include "openvino/runtime/exec_model_info.hpp"
-#include "openvino/runtime/system_conf.hpp"
 #include "openvino/runtime/tensor.hpp"
 #include "shared_test_classes/base/ov_subgraph.hpp"
+
+#if defined(OPENVINO_ARCH_X86_64)
+#    include <cpu/x64/cpu_isa_traits.hpp>
+#endif
 
 namespace ov {
 namespace test {
@@ -139,7 +142,7 @@ TEST_P(AvgPoolFakeQuantizeTest, CompareWithRefs) {
     for (size_t i = 2; i < in_dims.size(); i++) {
         work *= std::min(at_least_one(in_dims[i]), at_least_one(out_dims[i]));
     }
-    const bool fused = !dilated && (ov::with_cpu_x86_avx512_core() || work >= 16);
+    const bool fused = !dilated && (dnnl::impl::cpu::x64::mayiuse(dnnl::impl::cpu::x64::avx512_core) || work >= 16);
     CheckNumberOfNodesWithType(compiledModel, "FakeQuantize", fused ? 0 : 1);
 #endif
 }
