@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 684,
+  "total": 685,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -7403,6 +7403,17 @@
       "category": "Dependencies",
       "signature_hash": "114fc1f4eeeb0820",
       "pr_number": "40816"
+    },
+    {
+      "investigation_id": "2026-12-16-21-43-45-122-49896421478",
+      "run_id": "49896421478",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49896421478",
+      "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+      "timestamp": "2026-12-16T21:43:45Z",
+      "title": "apt-get update fails: Packages.gz unexpected size, Ubuntu mirror sync in progress",
+      "category": "External Service",
+      "signature_hash": "67f78f7589950fa6",
+      "pr_number": "41155"
     }
   ]
 }

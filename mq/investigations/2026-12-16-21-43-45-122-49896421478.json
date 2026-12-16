@@ -1,0 +1,41 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-16-21-43-45-122-49896421478",
+  "timestamp": "2026-12-16T21:43:45Z",
+  "run_id": "49896421478",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49896421478",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "41155",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41155",
+  "author": "ababushk",
+  "category": "External Service",
+  "title": "apt-get update fails: Packages.gz unexpected size, Ubuntu mirror sync in progress",
+  "signature": "failed to fetch packages gz file has unexpected size mirror sync in progress|External Service",
+  "signature_hash": "67f78f7589950fa6",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Debian Packages / Debian Packages",
+      "conclusion": "failure",
+      "symptom": "apt-get update exit 100: security.ubuntu.com jammy-security/main Packages.gz unexpected size (mirror sync in progress)"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Propagated failure of Debian Packages job"
+    }
+  ],
+  "key_errors": [
+    "E: Failed to fetch http://security.ubuntu.com/ubuntu/dists/jammy-security/main/binary-amd64/Packages.gz  File has unexpected size (4660959 != 4662510). Mirror sync in progress? [IP: 91.189.91.81 80]",
+    "E: Some index files failed to download. They have been ignored, or old ones used instead.",
+    "##[error]Process completed with exit code 100."
+  ],
+  "root_cause": "The Install debian packages & check conflicts step runs apt-get update -y inside an ubuntu:22.04 container. security.ubuntu.com served a jammy-security/main Packages.gz whose size did not match the Release file (created 18:57:08Z) because the Ubuntu mirror was mid-sync, so apt exited 100. The PR only changes .github/workflows/cleanup_caches.yml and is unrelated. Same signature as an earlier occurrence on the same day (run 49834368793).",
+  "reproduction_steps": "N/A - transient upstream mirror inconsistency; re-running apt-get update after the mirror finishes syncing succeeds.",
+  "recommended_actions": [
+    "Re-run the failed jobs / re-enqueue the PR; the failure is transient.",
+    "Consider making apt-get update retry on mirror-sync size mismatches in the Debian Packages job."
+  ],
+  "prevention_strategies": "Wrap apt-get update in a retry loop with a short delay, or use a mirror/proxy cache with consistent snapshots.",
+  "historical_context": "Signature 67f78f7589950fa6 now recorded 2 times; first seen 2026-12-16T17:14:12Z."
+}
