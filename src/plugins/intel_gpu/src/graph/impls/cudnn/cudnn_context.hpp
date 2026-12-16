@@ -33,7 +33,7 @@ namespace cudnn {
 /// same mutex guards both, so both rules hold by construction. Implementations and the device
 /// callables hold a shared_ptr: the object is destroyed by the last user, so plans are released while
 /// their context is still alive instead of at process exit.
-class cudnn_context {
+class cudnn_context : public std::enable_shared_from_this<cudnn_context> {
 public:
     static std::shared_ptr<cudnn_context> get(const engine& eng);
 
@@ -58,9 +58,10 @@ public:
     /// reports the comparison once. Work submitted to another context would use the wrong plan.
     void check_native_context(CUcontext ctx);
 
-    /// @brief Number of graphs kept per CUDA context. A long-lived model produces a distinct decode
-    /// descriptor per KV bucket and per batch/head shape, so the cache is bounded and the least
-    /// recently used plans that no prepared step holds are released under the owning context.
+    /// @brief Maximum number of graphs cached per CUDA context. A long-lived model produces a distinct
+    /// decode descriptor per KV bucket and per batch/head shape, so the least recently used plans that
+    /// no prepared step holds are released under the owning context. When every cached plan is held, a
+    /// new graph is returned without being cached.
     static constexpr size_t max_cached_graphs = 64;
 
 private:
@@ -73,7 +74,8 @@ private:
 
     void ensure_handle();
 
-    void evict_locked();
+    /// @brief Makes room for one entry; returns false when every cached plan is held by a prepared step.
+    bool evict_locked();
 
     CUcontext m_cu_ctx = nullptr;
     cudnnHandle_t m_handle = nullptr;

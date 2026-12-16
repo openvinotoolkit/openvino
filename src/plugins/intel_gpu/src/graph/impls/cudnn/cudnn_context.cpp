@@ -118,14 +118,29 @@ std::shared_ptr<const cached_graph> cudnn_context::get_or_build(const sdpa_graph
     GPU_DEBUG_LOG << "[cudnn_context] built graph salt=" << desc.hash() << " q=" << desc.q << " k=" << desc.k << " v=" << desc.v << " o=" << desc.o
                   << " mask=" << static_cast<int>(desc.mask) << " sliding_window=" << desc.sliding_window << " workspace=" << graph->workspace_bytes
                   << std::endl;
-    evict_locked();
+    if (!evict_locked()) {
+        // Every cached plan is held by a prepared step, so this one is handed out uncached to keep the bound.
+        // Its last holder may be on any thread: the release takes the mutex and the owning context like an
+        // eviction, and keeps this object, whose handle built the plan, alive until then.
+        GPU_DEBUG_LOG << "[cudnn_context] cache full of held graphs, not caching salt=" << desc.hash() << std::endl;
+        const cached_graph* raw = graph.get();
+        return std::shared_ptr<const cached_graph>(raw, [self = shared_from_this(), graph = std::move(graph)](const cached_graph*) mutable {
+            try {
+                std::lock_guard<std::mutex> lock(self->m_mutex);
+                cu_context_guard guard(self->m_cu_ctx);
+                graph.reset();
+            } catch (...) {
+                // A deleter must not throw; the plan is then released when the capture goes away.
+            }
+        });
+    }
     auto& entry = m_cache[desc];
     entry.graph = std::move(graph);
     entry.last_use = ++m_use_counter;
     return entry.graph;
 }
 
-void cudnn_context::evict_locked() {
+bool cudnn_context::evict_locked() {
     // Only host-side holders are visible here: the runtime may drop a submitted callable, and its plan
     // reference, right after the enqueue. Device work stays valid because releasing a plan waits for it.
     while (m_cache.size() >= max_cached_graphs) {
@@ -140,13 +155,12 @@ void cudnn_context::evict_locked() {
             }
         }
         if (victim == m_cache.end()) {
-            // Every cached plan is held by a prepared step, so the cache stays past the bound until a
-            // later build can evict.
-            return;
+            return false;
         }
         GPU_DEBUG_LOG << "[cudnn_context] evict graph salt=" << victim->first.hash() << std::endl;
         m_cache.erase(victim);
     }
+    return true;
 }
 
 void cudnn_context::execute(cudaStream_t stream, const cached_graph& graph, std::unordered_map<int64_t, void*>& variant_pack, void* workspace) {
