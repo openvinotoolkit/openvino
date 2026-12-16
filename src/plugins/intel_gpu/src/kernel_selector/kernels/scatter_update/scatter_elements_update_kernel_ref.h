@@ -4,6 +4,9 @@
 
 #pragma once
 
+#include <string>
+#include <vector>
+
 #include "kernel_base_opencl.h"
 
 namespace kernel_selector {
@@ -21,6 +24,9 @@ struct scatter_elements_update_params : public base_params {
     // the shape handled by ScatterElementsUpdateKernelRowReduce.
     bool indices_uniform_along_non_scatter_axis{false};
 };
+
+size_t GetScatterElementsUpdateChannelIndex(const scatter_elements_update_params& params);
+std::vector<std::string> GetScatterElementsUpdateDefaultOrder(size_t size);
 
 class ScatterElementsUpdateKernelRef : public KernelBaseOpenCL {
 public:

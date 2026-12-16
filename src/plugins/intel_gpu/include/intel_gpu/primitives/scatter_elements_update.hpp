@@ -47,7 +47,7 @@ struct scatter_elements_update : public primitive_base<scatter_elements_update> 
     /// @brief Use initial value for reduction
     bool use_init_val{true};
     /// @brief True when the indices hold one repeated value along every dimension except @p axis;
-    ///        selects the row-reduce kernel for the SUM, MEAN, MIN and MAX reductions.
+    ///        selects the row-reduce kernel for scatter reductions.
     bool indices_uniform_along_non_scatter_axis{false};
 
     size_t hash() const override {

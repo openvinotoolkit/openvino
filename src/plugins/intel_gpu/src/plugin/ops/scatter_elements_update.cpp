@@ -9,7 +9,7 @@
 #include "openvino/core/validation_util.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/scatter_elements_update.hpp"
-#include "scatter_elements_update_utils.hpp"
+#include "plugin/transformations/mark_uniform_scatter_indices.hpp"
 
 namespace ov::intel_gpu {
 
@@ -32,7 +32,7 @@ static void CreateScatterElementsUpdateOp(ProgramBuilder& p, const std::shared_p
         use_init_val = op_v12->get_use_init_val();
     }
 
-    const bool indices_uniform = has_uniform_indices_along_non_scatter_axes(op->input_value(1), axis);
+    const bool indices_uniform = op->get_rt_info().count(SCATTER_UNIFORM_INDICES_KEY) > 0;
 
     auto primitive = cldnn::scatter_elements_update(layerName, inputs[0], inputs[1], inputs[2], axis, mode, use_init_val, indices_uniform);
 
