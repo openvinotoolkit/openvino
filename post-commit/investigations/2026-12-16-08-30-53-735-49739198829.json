@@ -1,0 +1,50 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-16-08-30-53-735-49739198829",
+  "timestamp": "2026-12-16T08:30:53Z",
+  "run_id": "49739198829",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49739198829",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "commit_sha": "edecb0ef1f9d7f9dac3169de570015e9c5f99070",
+  "pr_number": "40905",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40905",
+  "author": "riverlijunjie",
+  "category": "Code Issue",
+  "title": "smoke_ScatterUpdateGeneralPathOutOfRangeIndices tests fail - expected ov::Exception not thrown",
+  "signature": "test smoke_ScatterUpdateGeneralPathOutOfRangeIndices/ScatterUpdateLayerCPUErrorConditionTest.ThrowsOnOutOfRangeIndices failed: Expected exception ov::Exception was not thrown in scatter_update.cpp ThrowsOnOutOfRangeIndices CompareWithRefs|Code Issue",
+  "signature_hash": "c7d3b823733ac934",
+  "confidence": "Low",
+  "failed_jobs": [
+    {
+      "name": "CPU functional tests",
+      "conclusion": "failure",
+      "symptom": "8 of about 181k gtest cases failed: 4x smoke_ScatterUpdateGeneralPathOutOfRangeIndices and 4x smoke_ScatterElementsUpdateOutOfRangeIndices expected ov::Exception not thrown"
+    },
+    {
+      "name": "Samples",
+      "conclusion": "failure",
+      "symptom": "1 failed, 205 passed: test_benchmark_app_sub_ms_console_output_only[False-C++] asserts avg latency 1.18697 < 1.0 ms"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Aggregate status gate failed because the two jobs above failed"
+    }
+  ],
+  "key_errors": [
+    "[ FAILED  ] smoke_ScatterUpdateGeneralPathOutOfRangeIndices/ScatterUpdateLayerCPUErrorConditionTest.ThrowsOnOutOfRangeIndices/f32_IS=[8.4]_[2.4]_TS=((8.4)_)_((2.4)_)_indices_shape=[2]_indices_values=(0.100000)axis=0_idx_precision=i64 (40 ms)\nC:\\actions-runner\\_work\\openvino\\openvino\\openvino\\src\\plugins\\intel_cpu\\tests\\functional\\custom\\single_layer_tests\\scatter_update.cpp(145): error: Failed\nExpected exception ov::Exception",
+    "[ FAILED  ] smoke_ScatterElementsUpdateOutOfRangeIndices/ScatterElementsUpdateLayerCPUErrorConditionTest.ThrowsOnOutOfRangeIndices/i32_IS=[?.?]_[?.?]_[?.?]_TS=((2.2)_)_((2.2)_)_((2.2)_)__indices_values=(_1000.1.0.0)axis=0_idx_precision=i32 (180 ms)\nC:\\actions-runner\\_work\\openvino\\openvino\\openvino\\src\\plugins\\intel_cpu\\tests\\functional\\custom\\single_layer_tests\\scatter_elements_update.cpp(183): error: Failed\nExpected exception ov::Exception",
+    "INFO:test_parallel_runner:passed test counter is: 164519\nINFO:test_parallel_runner:failed test counter is: 8\nERROR:test_parallel_runner:Run is not successful",
+    "[gw2] [ 79%] FAILED tests/smoke_tests/test_benchmark_app.py::test_benchmark_app_sub_ms_console_output_only[False-C++]\nE       AssertionError: assert 1.18697 < 1.0\ntests\\smoke_tests\\test_benchmark_app.py:536: AssertionError\n============ 1 failed, 205 passed, 13 skipped in 163.87s (0:02:43) ============"
+  ],
+  "root_cause": "The CPU plugin scatter out-of-range tests (ScatterUpdate GeneralPath and ScatterElementsUpdate) expect get_plugin_outputs() to throw ov::Exception for out-of-range indices, but on this Windows Release run 8 cases returned without throwing. The source tree has explicit index validation (src/plugins/intel_cpu/src/nodes/scatter_update.cpp, pre-loop check near lines 910-935 and per-tuple CPU_NODE_ASSERT near lines 1083-1100), so the path that bypasses the throw for these shape/precision combinations under Release is not localized within the investigation budget. The commit (PR #40905) changes only src/plugins/intel_gpu files and does not touch the failing CPU code. The Samples failure is a wall-clock latency assertion (1.18697 ms vs 1.0 ms) on a shared runner and is timing-dependent.",
+  "reproduction_steps": "Windows Release build with CPU func tests: install\\tests\\ov_cpu_func_tests.exe --gtest_filter=\"*smoke_ScatterUpdateGeneralPathOutOfRangeIndices*:*smoke_ScatterElementsUpdateOutOfRangeIndices*\". Samples: run pytest tests/smoke_tests/test_benchmark_app.py -k sub_ms_console_output_only from the samples test directory on a shared Windows runner.",
+  "recommended_actions": [
+    "CPU scatter (Code Issue): reproduce on Windows Release with the gtest filter above and trace which validation branch in src/plugins/intel_cpu/src/nodes/scatter_update.cpp returns without throwing for the failing shapes and precisions.",
+    "Verify whether the pre-loop out-of-range check (scatter_update.cpp near lines 910-935) and the per-tuple CPU_NODE_ASSERT (near lines 1083-1100) run for these combinations under Release, and whether an exception from the parallel path is being swallowed.",
+    "Assign CPU plugin scatter owners: the failure recurred in 5 prior recorded occurrences of the ScatterUpdate pattern and 3 of the ScatterElementsUpdate pattern, and is not caused by the intel_gpu-only commit.",
+    "Samples (Flaky Test): make the sub-ms latency assertion at tests/smoke_tests/test_benchmark_app.py:536 non-blocking or use a robust threshold; this is the third recorded occurrence (pattern 2d113551d2accd3b)."
+  ],
+  "prevention_strategies": "Keep wall-clock latency bounds out of blocking smoke tests on shared Windows runners. Add out-of-range index assertions that are verified in Release builds and do not depend on exception propagation from OpenMP worker threads.",
+  "historical_context": "Pattern c7d3b823733ac934 (smoke_ScatterUpdateGeneralPathOutOfRangeIndices, first seen 2026-11-13, 5 prior occurrences). Pattern c679b29f4fb1c2b4 (smoke_ScatterElementsUpdateOutOfRangeIndices, first seen 2026-11-20, 3 prior occurrences). Pattern 2d113551d2accd3b (Samples sub-ms latency, first seen 2026-12-07, 2 prior occurrences). Sibling pattern b878ff5ddae8734f covers the us-vs-ms unit assertion of the same Samples test."
+}
