@@ -68,6 +68,7 @@ public:
     ov::Tensor eval() const;
     // Non-null only for a plain weight that lives in an imported in-place pool (no transformations).
     ov::npuw::s11n::InplacePoolPtr inplace_pool() const;
+    std::size_t inplace_offset() const;
     std::size_t get_hash() const;
     std::vector<Transform> get_transformations() const;
     void detach();
@@ -106,6 +107,9 @@ public:
     void read_weight(const ov::npuw::s11n::WeightsContext& ctx);
     void detach();
     void serialize(ov::npuw::orc::Stream& stream);
+    std::size_t inplace_offset() const {
+        return m_offset;
+    }
     ov::npuw::s11n::InplacePoolPtr inplace_pool() const {
         return m_inplace_pool;
     }

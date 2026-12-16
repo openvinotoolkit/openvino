@@ -226,6 +226,22 @@ std::string ov::npuw::IBaseInferRequest::profile_tag(std::size_t idx) const {
 }
 
 void ov::npuw::IBaseInferRequest::infer() {
+    try {
+        infer_once();
+    } catch (...) {
+        // The weights may be in a pool that was reclaimed (NPUW_WEIGHTS_POOL_PROVIDER): recover it, bind the
+        // weights again and run once more.
+        if (!m_npuw_model->recover_inplace_weights()) {
+            throw;
+        }
+        LOG_WARN("In-place weights were reclaimed: binding the recovered weights and retrying the inference");
+        m_now_idx.reset();
+        rebind_closures();
+        infer_once();
+    }
+}
+
+void ov::npuw::IBaseInferRequest::infer_once() {
     m_now_idx.reset();
     prepare_for_infer();
     for (std::size_t idx = 0u; idx < m_num_submodels; idx++) {

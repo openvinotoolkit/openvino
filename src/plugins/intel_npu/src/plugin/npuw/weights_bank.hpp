@@ -61,6 +61,11 @@ public:
 
     bool is_remote(int64_t uid) const;
 
+    // In-place weights (views into an external pool) can be replaced when the pool was replaced after a reclaim.
+    bool is_inplace(int64_t uid) const;
+    // Make every in-place weight of `pool` a view of the pool's current base address.
+    void refresh_inplace(const ov::npuw::s11n::InplacePoolPtr& pool);
+
     std::string get_name() const;
 
     struct Statistics {
@@ -73,11 +78,16 @@ private:
     friend class ov::npuw::CompiledModel;
     friend void ov::npuw::orc::serialize(ov::npuw::orc::Stream& stream, ov::npuw::weights::Bank& var);
 
+    struct InplaceRef {
+        ov::npuw::s11n::InplacePoolPtr pool;
+        std::size_t offset = 0;
+    };
     struct StoredTensor {
         LazyTensor lt;
         ov::Tensor tensor;
         std::optional<ov::AnyMap> params;
         bool is_evaluated() const;
+        InplaceRef inplace;  // set for in-place weights: the tensor is a view at pool->base + offset
     };
     // Bank for specified device and their allocated memory
     struct DeviceBank {

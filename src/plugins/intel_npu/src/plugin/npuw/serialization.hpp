@@ -11,6 +11,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <tuple>
@@ -23,6 +24,7 @@
 #include "host_flash_attention.hpp"
 #include "openvino/core/shape.hpp"
 #include "openvino/runtime/file_handle.hpp"
+#include "openvino/runtime/tensor.hpp"
 #include "orc.hpp"
 #include "pyramid_attention.hpp"
 #include "spatial.hpp"
@@ -163,6 +165,11 @@ struct InplacePool {
     std::uint8_t* base = nullptr;
     std::size_t size = 0;
     std::shared_ptr<void> keepalive;  // keeps the pool (the remote tensor) alive
+
+    // Reclaimable pool (NPUW_WEIGHTS_POOL_PROVIDER). Without it the pool is fixed.
+    std::function<ov::Tensor()> acquire;
+    std::mutex mutex;              // serializes recoveries
+    std::uint64_t generation = 0;  // changes every time the pool was replaced
 };
 using InplacePoolPtr = std::shared_ptr<InplacePool>;
 

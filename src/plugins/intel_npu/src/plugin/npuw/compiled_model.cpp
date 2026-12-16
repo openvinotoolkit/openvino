@@ -4,6 +4,7 @@
 #include "compiled_model.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <memory>
 #include <set>
@@ -155,7 +156,7 @@ private:
 // The pool is an NPU remote tensor created by the caller from an externally allocated buffer that holds the weights
 // file (e.g. ZeroContext::create_tensor(type, shape, fd)). NPUW does not know what kind of buffer it is, only its host
 // address and size. The weights are views into it.
-ov::npuw::s11n::InplacePoolPtr pool_from_remote_tensor(const ov::Tensor& pool_tensor) {
+void set_pool_from_remote_tensor(ov::npuw::s11n::InplacePool& pool, const ov::Tensor& pool_tensor) {
     auto tensor_impl = ov::get_tensor_impl(pool_tensor);
     auto remote = std::dynamic_pointer_cast<ov::IRemoteTensor>(tensor_impl._ptr);
     NPUW_ASSERT(remote && "NPUW_WEIGHTS_POOL must be a remote tensor");
@@ -165,12 +166,40 @@ ov::npuw::s11n::InplacePoolPtr pool_from_remote_tensor(const ov::Tensor& pool_te
     auto* base = static_cast<std::uint8_t*>(handle->second.as<void*>());
     NPUW_ASSERT(base && "The NPUW_WEIGHTS_POOL remote tensor has no host address");
 
+    pool.base = base;
+    pool.size = remote->get_byte_size();
+    pool.keepalive = tensor_impl._ptr;
+    LOG_INFO("NPUW in-place weights: using a remote tensor pool of " << pool.size << " bytes");
+}
+
+// Compiled models that import the same remote tensor share one pool object: the weights bank is shared between them
+// and refers to the pool, and a recovery done through one model has to be seen by the others.
+std::mutex g_pools_mutex;
+std::unordered_map<const void*, std::weak_ptr<ov::npuw::s11n::InplacePool>> g_pools;
+
+const void* tensor_identity(const ov::Tensor& tensor) {
+    return ov::get_tensor_impl(tensor)._ptr.get();
+}
+
+ov::npuw::s11n::InplacePoolPtr pool_from_remote_tensor(const ov::Tensor& pool_tensor) {
+    const void* identity = tensor_identity(pool_tensor);
+    std::lock_guard<std::mutex> guard(g_pools_mutex);
+    if (const auto it = g_pools.find(identity); it != g_pools.end()) {
+        if (auto pool = it->second.lock()) {
+            return pool;
+        }
+    }
     auto pool = std::make_shared<ov::npuw::s11n::InplacePool>();
-    pool->base = base;
-    pool->size = remote->get_byte_size();
-    pool->keepalive = tensor_impl._ptr;
-    LOG_INFO("NPUW in-place weights: using a remote tensor pool of " << pool->size << " bytes");
+    set_pool_from_remote_tensor(*pool, pool_tensor);
+    g_pools[identity] = pool;
     return pool;
+}
+
+// The pool got a new remote tensor: models imported later must still find this pool object.
+void rekey_pool(const void* old_identity, const void* new_identity, const ov::npuw::s11n::InplacePoolPtr& pool) {
+    std::lock_guard<std::mutex> guard(g_pools_mutex);
+    g_pools.erase(old_identity);
+    g_pools[new_identity] = pool;
 }
 
 ov::npuw::s11n::WeightsContext make_import_weights_ctx(const ov::AnyMap& properties,
@@ -186,6 +215,16 @@ ov::npuw::s11n::WeightsContext make_import_weights_ctx(const ov::AnyMap& propert
         if (const auto pool_it = properties.find(ov::intel_npu::npuw::weights_pool.name());
             pool_it != properties.end()) {
             inplace_pool = pool_from_remote_tensor(pool_it->second.as<ov::Tensor>());
+        }
+        // A pool that can be reclaimed: NPUW asks the provider for the memory, now and after a failed inference.
+        if (const auto provider_it = properties.find(ov::intel_npu::npuw::weights_pool_provider.name());
+            provider_it != properties.end()) {
+            auto acquire = provider_it->second.as<ov::intel_npu::npuw::WeightsPoolProviderFn>();
+            inplace_pool = pool_from_remote_tensor(acquire());
+            std::lock_guard<std::mutex> pool_guard(inplace_pool->mutex);
+            if (!inplace_pool->acquire) {
+                inplace_pool->acquire = std::move(acquire);
+            }
         }
         if (const auto handle_it = properties.find(ov::intel_npu::npuw::weights_handle_provider.name());
             handle_it != properties.end()) {
@@ -1770,6 +1809,7 @@ std::shared_ptr<ov::npuw::CompiledModel> ov::npuw::CompiledModel::deserialize_or
     }
 
     compiled->m_import_weights_ctx = make_import_weights_ctx(properties, is_weightless, compiled->m_bf16_consts);
+    compiled->m_inplace_pool = compiled->m_import_weights_ctx.inplace_pool;
     bool have_weights = false;
     auto consume_submodel = [&](ov::npuw::orc::ScopedReadSection& child) {
         if (child.header().version != CompiledModelDesc::kOrcVersion) {
@@ -3122,6 +3162,61 @@ std::string ov::npuw::CompiledModel::submodel_device(const std::size_t idx) cons
     const auto exec_devs =
         comp_subm_desc.compiled_model->get_property(ov::execution_devices.name()).as<std::vector<std::string>>();
     return exec_devs.empty() ? "" : exec_devs.front();
+}
+
+void ov::npuw::CompiledModel::refresh_inplace_closures() {
+    // The closures hold copies of the bank's tensors: take the views of the current pool again.
+    for (std::size_t idx = 0; idx < m_compiled_submodels.size(); ++idx) {
+        auto& comp_model_desc = m_compiled_submodels[idx];
+        if (!comp_model_desc.compiled_model && !comp_model_desc.replaced_by) {
+            continue;
+        }
+        const auto real_idx = comp_model_desc.replaced_by.value_or(idx);
+        auto& desc_closure = comp_model_desc.closure.unsafe_get();
+        for (std::size_t tidx = 0; tidx < desc_closure.closure.size(); ++tidx) {
+            const auto uid = desc_closure.closure_uid[tidx];
+            if (uid == -1 || !m_weights_bank->is_inplace(uid)) {
+                continue;
+            }
+            desc_closure.closure[tidx] = m_weights_bank->get(uid, submodel_device(real_idx));
+        }
+    }
+}
+
+bool ov::npuw::CompiledModel::recover_inplace_weights() {
+    if (!m_inplace_pool || !m_inplace_pool->acquire) {
+        return false;
+    }
+    std::lock_guard<std::mutex> model_guard(m_inplace_recover_mutex);
+    try {
+        // Compiled models that share the pool (and the bank) recover it once.
+        std::lock_guard<std::mutex> pool_guard(m_inplace_pool->mutex);
+        // The provider returns the same tensor while the memory was not reclaimed, and restores the memory and returns
+        // a new tensor after a reclaim.
+        const auto current = m_inplace_pool->acquire();
+        const void* old_identity = m_inplace_pool->keepalive.get();
+        if (tensor_identity(current) != old_identity) {
+            LOG_WARN("NPUW in-place weights: the pool was replaced, taking the new pool");
+            const auto start = std::chrono::steady_clock::now();
+            set_pool_from_remote_tensor(*m_inplace_pool, current);
+            rekey_pool(old_identity, tensor_identity(current), m_inplace_pool);
+            m_weights_bank->refresh_inplace(m_inplace_pool);
+            ++m_inplace_pool->generation;
+            LOG_WARN("NPUW in-place weights: pool recovered in "
+                     << std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start)
+                            .count()
+                     << " ms");
+        }
+    } catch (const std::exception& e) {
+        LOG_ERROR("NPUW in-place weights: the provider failed: " << e.what());
+        return false;
+    }
+    if (m_inplace_seen_generation == m_inplace_pool->generation) {
+        return false;  // the pool is the same, the failure has another cause
+    }
+    refresh_inplace_closures();
+    m_inplace_seen_generation = m_inplace_pool->generation;
+    return true;
 }
 
 bool ov::npuw::CompiledModel::unpack_required(const std::size_t idx) const {

@@ -846,6 +846,15 @@ ov::Tensor LazyTensor::eval() const {
     return m_impl->eval();
 }
 
+std::size_t LazyTensor::inplace_offset() const {
+    if (m_impl) {
+        if (const auto* c = std::get_if<op::Const>(&m_impl->m_transform)) {
+            return c->inplace_offset();
+        }
+    }
+    return 0;
+}
+
 ov::npuw::s11n::InplacePoolPtr LazyTensor::inplace_pool() const {
     if (!m_impl) {
         return nullptr;
