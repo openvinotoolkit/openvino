@@ -30,7 +30,9 @@ namespace pass {
  *   v2, i2 = Slice(v, 1:2, axis), Slice(i, 1:2, axis)
  *
  * The selection and all other users of the two steps (the routing-weight math) then read the same TopK, so
- * experts and weights pair the same way whatever tie rule the backend uses for TopK.
+ * experts and weights pair the same way whatever tie rule the backend uses for TopK. When several selections
+ * read the same two steps (directly or through index Converts, e.g. one per expert boundary), all of them are
+ * replaced, so each one keeps its top-k metadata.
  *
  * The result equals the original when no logit equals the masking value: the stable TopK keeps the lower
  * index first for equal logits, as the two argmax steps do in the reference. When a logit equals the masking

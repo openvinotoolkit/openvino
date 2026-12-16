@@ -6,7 +6,9 @@
 
 #include <gtest/gtest.h>
 
+#include <functional>
 #include <limits>
+#include <optional>
 #include <random>
 #include <string>
 #include <vector>
@@ -15,7 +17,6 @@
 #include "moe_transformations/moe_topology.hpp"
 #include "openvino/core/type/float16.hpp"
 #include "openvino/op/ops.hpp"
-#include "openvino/pass/manager.hpp"
 #include "openvino/runtime/tensor.hpp"
 
 namespace {
@@ -29,6 +30,7 @@ enum class Variant {
     I32_SELECTION,      // both index outputs converted to i32 before the Concat: rewrite, keep i32
     VALUES_WEIGHTS,     // the routing weights use the TopK values: rewrite
     MASK_F32_LOWEST,    // f32 logits masked with the lowest finite f32 value: rewrite
+    SHARED_SELECTION,   // a second selection (i32) reads the same two steps: rewrite both
     INDEPENDENT,        // the second TopK reads other logits: keep
     MASK_WITH_ZERO,     // the first choice is masked with 0: keep
     MASK_F16_LOWEST,    // f32 logits masked with the f16 lowest value (f32 logits can be lower): keep
@@ -45,6 +47,7 @@ std::string variant_name(const ::testing::TestParamInfo<Variant>& info) {
                                   "I32Selection",
                                   "ValuesWeights",
                                   "MaskF32Lowest",
+                                  "SharedSelection",
                                   "Independent",
                                   "MaskWithZero",
                                   "MaskF16Lowest",
@@ -159,6 +162,7 @@ ov::Output<ov::Node> routing_weights(Variant variant,
 struct Router {
     Inputs in;
     ov::Output<ov::Node> selection;
+    std::optional<ov::Output<ov::Node>> selection_i32;  // SHARED_SELECTION: a second selection of the same steps
     ov::Output<ov::Node> weights;
 };
 
@@ -180,6 +184,12 @@ Router make_router(Variant variant) {
         std::swap(parts[0], parts[1]);
     }
     r.selection = std::make_shared<ov::op::v0::Concat>(parts, -1);
+    if (variant == Variant::SHARED_SELECTION) {
+        r.selection_i32 = std::make_shared<ov::op::v0::Concat>(
+            ov::OutputVector{std::make_shared<ov::op::v0::Convert>(first->output(1), ov::element::i32),
+                             std::make_shared<ov::op::v0::Convert>(second->output(1), ov::element::i32)},
+            -1);
+    }
     r.weights = routing_weights(variant, r.in.logits, masked, first->outputs(), second->outputs());
     return r;
 }
@@ -210,6 +220,9 @@ Router make_reference_router(Variant variant) {
     if (variant == Variant::I32_SELECTION) {
         r.selection = std::make_shared<ov::op::v0::Convert>(r.selection, ov::element::i32);
     }
+    if (variant == Variant::SHARED_SELECTION) {
+        r.selection_i32 = std::make_shared<ov::op::v0::Convert>(topk->output(1), ov::element::i32);
+    }
     r.weights = routing_weights(variant, r.in.logits, masked, first, second);
     return r;
 }
@@ -219,14 +232,21 @@ std::shared_ptr<ov::Model> router_model(Router r) {
     r.selection.set_names({"router_selection"});
     r.weights.get_node()->set_friendly_name("router/weights");
     r.weights.set_names({"router_weights"});
-    return std::make_shared<ov::Model>(ov::OutputVector{r.selection, r.weights}, r.in.params);
+    ov::OutputVector results{r.selection, r.weights};
+    if (r.selection_i32) {
+        r.selection_i32->get_node()->set_friendly_name("router/selection_i32");
+        r.selection_i32->set_names({"router_selection_i32"});
+        results.push_back(*r.selection_i32);
+    }
+    return std::make_shared<ov::Model>(results, r.in.params);
 }
 
-class FuseSequentialTopKRouterTest : public TransformationTestsF, public ::testing::WithParamInterface<Variant> {
+// The fixture runs the pass with its checks (unique names, rt_info, graph comparison with model_ref).
+class FuseSequentialTopKRouterFixture : public TransformationTestsF {
 public:
     // The fixture also checks that each Result producer keeps its friendly name and tensor names, so the
     // rewritten selection must carry the Concat's names.
-    FuseSequentialTopKRouterTest() {
+    FuseSequentialTopKRouterFixture() {
         comparator.enable(FunctionsComparator::CONST_VALUES);
         comparator.enable(FunctionsComparator::ATTRIBUTES);
     }
@@ -238,6 +258,9 @@ protected:
     }
 };
 
+class FuseSequentialTopKRouterTest : public FuseSequentialTopKRouterFixture,
+                                     public ::testing::WithParamInterface<Variant> {};
+
 class FuseSequentialTopKRouterRewrites : public FuseSequentialTopKRouterTest {};
 
 TEST_P(FuseSequentialTopKRouterRewrites, DerivesBothStepsFromOneTopK) {
@@ -245,11 +268,14 @@ TEST_P(FuseSequentialTopKRouterRewrites, DerivesBothStepsFromOneTopK) {
     model_ref = router_model(make_reference_router(GetParam()));
 }
 
-INSTANTIATE_TEST_SUITE_P(
-    FuseSequentialTopKRouter,
-    FuseSequentialTopKRouterRewrites,
-    ::testing::Values(Variant::PHIMOE, Variant::I32_SELECTION, Variant::VALUES_WEIGHTS, Variant::MASK_F32_LOWEST),
-    variant_name);
+INSTANTIATE_TEST_SUITE_P(FuseSequentialTopKRouter,
+                         FuseSequentialTopKRouterRewrites,
+                         ::testing::Values(Variant::PHIMOE,
+                                           Variant::I32_SELECTION,
+                                           Variant::VALUES_WEIGHTS,
+                                           Variant::MASK_F32_LOWEST,
+                                           Variant::SHARED_SELECTION),
+                         variant_name);
 
 class FuseSequentialTopKRouterKeeps : public FuseSequentialTopKRouterTest {};
 
@@ -270,13 +296,23 @@ INSTANTIATE_TEST_SUITE_P(FuseSequentialTopKRouter,
                                            Variant::LOGITS_NOT_MATMUL),
                          variant_name);
 
-// Numeric checks: the rewritten router gives the same selection and weights.
+// Numeric and topology checks. They run after the fixture pipeline (TearDown) on the transformed model,
+// against a copy of the model taken before the pipeline.
 
-bool apply_pass(const std::shared_ptr<ov::Model>& model) {
-    ov::pass::Manager manager;
-    manager.register_pass<ov::npuw::pass::FuseSequentialTopKRouter>();
-    return manager.run_passes(model);
-}
+class FuseSequentialTopKRouterChecked : public FuseSequentialTopKRouterFixture {
+protected:
+    using Check =
+        std::function<void(const std::shared_ptr<ov::Model>& original, const std::shared_ptr<ov::Model>& transformed)>;
+    Check post_check;
+
+    void TearDown() override {
+        const auto original = model->clone();
+        FuseSequentialTopKRouterFixture::TearDown();
+        if (!HasFailure() && post_check) {
+            post_check(original, model);
+        }
+    }
+};
 
 size_t count_topk(const std::shared_ptr<ov::Model>& model, uint64_t k) {
     size_t count = 0;
@@ -328,62 +364,74 @@ std::vector<float> floats_of(const ov::Tensor& tensor) {
     return {data, data + tensor.get_size()};
 }
 
-class FuseSequentialTopKRouterNumerics : public ::testing::TestWithParam<Variant> {};
-
-TEST_P(FuseSequentialTopKRouterNumerics, KeepsSelectionAndWeightsForFiniteAndEqualLogits) {
-    auto model = router_model(make_router(GetParam()));
-    const auto reference = model->clone();
-    EXPECT_TRUE(apply_pass(model));
-    EXPECT_FALSE(apply_pass(model));
-    EXPECT_EQ(count_topk(model, 1), 0u);
-    EXPECT_EQ(count_topk(model, 2), 1u);
-
-    // Random logits, and logits with many equal values: equal logits keep the lower index first.
-    std::mt19937 rng(7);
-    for (int iteration = 0; iteration < 32; ++iteration) {
-        const auto logits = random_logits(rng, iteration % 2 == 1);
-        const ov::TensorVector inputs{logits, logits};
-        const auto actual = infer(model, inputs, {kTokens, 2});
-        const auto expected = infer(reference, inputs, {kTokens, 2});
-        EXPECT_EQ(indices_of(actual[0]), indices_of(expected[0]));
-        EXPECT_EQ(floats_of(actual[1]), floats_of(expected[1]));
+// Expert IDs (integer outputs) and weights (f32 outputs) must be equal, element by element.
+void expect_same_outputs(const std::vector<ov::Tensor>& actual, const std::vector<ov::Tensor>& expected) {
+    ASSERT_EQ(actual.size(), expected.size());
+    for (size_t i = 0; i < actual.size(); ++i) {
+        if (actual[i].get_element_type() == ov::element::f32) {
+            EXPECT_EQ(floats_of(actual[i]), floats_of(expected[i])) << "output " << i;
+        } else {
+            EXPECT_EQ(indices_of(actual[i]), indices_of(expected[i])) << "output " << i;
+        }
     }
 }
 
-INSTANTIATE_TEST_SUITE_P(
-    FuseSequentialTopKRouter,
-    FuseSequentialTopKRouterNumerics,
-    ::testing::Values(Variant::PHIMOE, Variant::I32_SELECTION, Variant::VALUES_WEIGHTS, Variant::MASK_F32_LOWEST),
-    variant_name);
+class FuseSequentialTopKRouterNumerics : public FuseSequentialTopKRouterChecked,
+                                         public ::testing::WithParamInterface<Variant> {};
+
+TEST_P(FuseSequentialTopKRouterNumerics, KeepsSelectionAndWeightsForFiniteAndEqualLogits) {
+    model = router_model(make_router(GetParam()));
+    model_ref = router_model(make_reference_router(GetParam()));
+    post_check = [](const std::shared_ptr<ov::Model>& original, const std::shared_ptr<ov::Model>& transformed) {
+        EXPECT_EQ(count_topk(transformed, 1), 0u);
+        EXPECT_EQ(count_topk(transformed, 2), 1u);
+        // Random logits, and logits with many equal values: equal logits keep the lower index first.
+        std::mt19937 rng(7);
+        for (int iteration = 0; iteration < 32; ++iteration) {
+            const auto logits = random_logits(rng, iteration % 2 == 1);
+            const ov::TensorVector inputs{logits, logits};
+            expect_same_outputs(infer(transformed, inputs, {kTokens, 2}), infer(original, inputs, {kTokens, 2}));
+        }
+    };
+}
+
+INSTANTIATE_TEST_SUITE_P(FuseSequentialTopKRouter,
+                         FuseSequentialTopKRouterNumerics,
+                         ::testing::Values(Variant::PHIMOE,
+                                           Variant::I32_SELECTION,
+                                           Variant::VALUES_WEIGHTS,
+                                           Variant::MASK_F32_LOWEST,
+                                           Variant::SHARED_SELECTION),
+                         variant_name);
 
 // The only difference to the two argmax steps: when a logit equals the masking value, the steps select the
 // first expert twice, the rewritten router two different experts.
-TEST(FuseSequentialTopKRouter, LogitEqualToMaskSelectsTwoDifferentExperts) {
-    auto model = router_model(make_router(Variant::MASK_F32_LOWEST));
-    const auto reference = model->clone();
-    EXPECT_TRUE(apply_pass(model));
-
-    const float lowest = std::numeric_limits<float>::lowest();
-    const auto logits = make_logits({0, lowest, lowest, lowest, 1, 2, 0, 0, 3, 3, 3, 3});
-    const ov::TensorVector inputs{logits, logits};
-    EXPECT_EQ(indices_of(infer(reference, inputs, {kTokens, 2})[0]), (std::vector<int64_t>{0, 0, 1, 0, 0, 1}));
-    EXPECT_EQ(indices_of(infer(model, inputs, {kTokens, 2})[0]), (std::vector<int64_t>{0, 1, 1, 0, 0, 1}));
+TEST_F(FuseSequentialTopKRouterChecked, LogitEqualToMaskSelectsTwoDifferentExperts) {
+    model = router_model(make_router(Variant::MASK_F32_LOWEST));
+    model_ref = router_model(make_reference_router(Variant::MASK_F32_LOWEST));
+    post_check = [](const std::shared_ptr<ov::Model>& original, const std::shared_ptr<ov::Model>& transformed) {
+        const float lowest = std::numeric_limits<float>::lowest();
+        const auto logits = make_logits({0, lowest, lowest, lowest, 1, 2, 0, 0, 3, 3, 3, 3});
+        const ov::TensorVector inputs{logits, logits};
+        EXPECT_EQ(indices_of(infer(original, inputs, {kTokens, 2})[0]), (std::vector<int64_t>{0, 0, 1, 0, 0, 1}));
+        EXPECT_EQ(indices_of(infer(transformed, inputs, {kTokens, 2})[0]), (std::vector<int64_t>{0, 1, 1, 0, 0, 1}));
+    };
 }
 
 // A PhiMoE-like MoE layer without router/expert names, so only the structure can identify it. The expert
 // mask uses the selection:
 //   mask = ScatterElementsUpdate(zero, Convert(selection), weights, 1)
-std::shared_ptr<ov::Model> make_phimoe_layer() {
-    const auto r = make_router(Variant::PHIMOE);
-    const auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{-1, kHidden});
+// (no Convert when the selection is already i32).
+ov::Output<ov::Node> make_phimoe_layer(const ov::Output<ov::Node>& input,
+                                       const Router& r,
+                                       const ov::Output<ov::Node>& selection) {
     const auto zero =
         std::make_shared<ov::op::v3::Broadcast>(ov::op::v0::Constant::create(ov::element::f32, {}, {0.0f}),
                                                 std::make_shared<ov::op::v3::ShapeOf>(r.in.logits));
-    const auto mask = std::make_shared<ov::op::v12::ScatterElementsUpdate>(
-        zero,
-        std::make_shared<ov::op::v0::Convert>(r.selection, ov::element::i32),
-        r.weights,
-        i64_scalar(1));
+    const auto indices = selection.get_element_type() == ov::element::i32
+                             ? selection
+                             : std::make_shared<ov::op::v0::Convert>(selection, ov::element::i32)->output(0);
+    const auto mask = std::make_shared<ov::op::v12::ScatterElementsUpdate>(zero, indices, r.weights, i64_scalar(1));
     const auto transposed =
         std::make_shared<ov::op::v1::Transpose>(mask,
                                                 ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, {1, 0}));
@@ -416,49 +464,70 @@ std::shared_ptr<ov::Model> make_phimoe_layer() {
     const auto activation = std::make_shared<ov::op::v1::Multiply>(std::make_shared<ov::op::v4::Swish>(gate), up);
     const auto down = std::make_shared<ov::op::v0::MatMul>(activation, weight(3), false, true);
     const auto weighted = std::make_shared<ov::op::v1::Multiply>(down, routing);
-    const auto reduction =
-        std::make_shared<ov::op::v1::ReduceSum>(weighted,
-                                                ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {0}),
-                                                false);
+    return std::make_shared<ov::op::v1::ReduceSum>(weighted,
+                                                   ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {0}),
+                                                   false);
+}
+
+// One MoE layer per selection of the router: SHARED_SELECTION gives two expert boundaries on one router.
+std::shared_ptr<ov::Model> make_phimoe_model(const Router& r) {
+    const auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{-1, kHidden});
+    ov::OutputVector outputs{make_phimoe_layer(input, r, r.selection)};
+    if (r.selection_i32) {
+        outputs.push_back(make_phimoe_layer(input, r, *r.selection_i32));
+    }
     ov::ParameterVector params{input};
     params.insert(params.end(), r.in.params.begin(), r.in.params.end());
-    return std::make_shared<ov::Model>(ov::OutputVector{reduction}, params);
+    return std::make_shared<ov::Model>(outputs, params);
 }
 
-std::optional<ov::npuw::moe::BatchedMoE> find_moe(const std::shared_ptr<ov::Model>& model) {
+std::vector<ov::npuw::moe::BatchedMoE> find_moes(const std::shared_ptr<ov::Model>& model) {
     const ov::npuw::moe::BatchedMoEPattern pattern;
+    std::vector<ov::npuw::moe::BatchedMoE> found;
     for (const auto& node : model->get_ordered_ops()) {
         if (auto moe = pattern.match(node)) {
-            return moe;
+            found.push_back(*moe);
         }
     }
-    return std::nullopt;
+    return found;
 }
 
-TEST(FuseSequentialTopKRouter, MakesPhiMoeLayerVisibleToBatchedMoEPatternAndKeepsOutput) {
-    auto model = make_phimoe_layer();
-    const auto reference = model->clone();
-    EXPECT_FALSE(find_moe(model).has_value());
+class FuseSequentialTopKRouterTopology : public FuseSequentialTopKRouterChecked,
+                                         public ::testing::WithParamInterface<Variant> {};
 
-    EXPECT_TRUE(apply_pass(model));
-    const auto moe = find_moe(model);
-    ASSERT_TRUE(moe.has_value());
-    EXPECT_EQ(moe->num_selected, 2u);
-    EXPECT_EQ(moe->num_experts, kExperts);
-    EXPECT_EQ(count_topk(model, 1), 0u);
-
-    std::mt19937 rng(11);
-    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
-    for (int iteration = 0; iteration < 8; ++iteration) {
-        ov::Tensor hidden(ov::element::f32, ov::Shape{kTokens, kHidden});
-        for (size_t i = 0; i < hidden.get_size(); ++i) {
-            hidden.data<float>()[i] = dist(rng);
+TEST_P(FuseSequentialTopKRouterTopology, MakesEveryPhiMoeBoundaryVisibleToBatchedMoEPatternAndKeepsOutput) {
+    model = make_phimoe_model(make_router(GetParam()));
+    model_ref = make_phimoe_model(make_reference_router(GetParam()));
+    const size_t boundaries = GetParam() == Variant::SHARED_SELECTION ? 2u : 1u;
+    EXPECT_TRUE(find_moes(model).empty());
+    post_check = [boundaries](const std::shared_ptr<ov::Model>& original,
+                              const std::shared_ptr<ov::Model>& transformed) {
+        const auto moes = find_moes(transformed);
+        ASSERT_EQ(moes.size(), boundaries);
+        for (const auto& moe : moes) {
+            EXPECT_EQ(moe.num_selected, 2u);
+            EXPECT_EQ(moe.num_experts, kExperts);
         }
-        const auto logits = random_logits(rng, iteration % 2 == 1);
-        const ov::TensorVector inputs{hidden, logits, logits};
-        EXPECT_EQ(floats_of(infer(model, inputs, {kTokens, kHidden})[0]),
-                  floats_of(infer(reference, inputs, {kTokens, kHidden})[0]));
-    }
+        EXPECT_EQ(count_topk(transformed, 1), 0u);
+
+        std::mt19937 rng(11);
+        std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+        for (int iteration = 0; iteration < 8; ++iteration) {
+            ov::Tensor hidden(ov::element::f32, ov::Shape{kTokens, kHidden});
+            for (size_t i = 0; i < hidden.get_size(); ++i) {
+                hidden.data<float>()[i] = dist(rng);
+            }
+            const auto logits = random_logits(rng, iteration % 2 == 1);
+            const ov::TensorVector inputs{hidden, logits, logits};
+            expect_same_outputs(infer(transformed, inputs, {kTokens, kHidden}),
+                                infer(original, inputs, {kTokens, kHidden}));
+        }
+    };
 }
+
+INSTANTIATE_TEST_SUITE_P(FuseSequentialTopKRouter,
+                         FuseSequentialTopKRouterTopology,
+                         ::testing::Values(Variant::PHIMOE, Variant::SHARED_SELECTION),
+                         variant_name);
 
 }  // namespace

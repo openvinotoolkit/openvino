@@ -8,6 +8,8 @@
 #include <cmath>
 #include <limits>
 #include <optional>
+#include <unordered_set>
+#include <vector>
 
 #include "../logging.hpp"
 #include "openvino/core/rt_info.hpp"
@@ -127,13 +129,12 @@ FuseSequentialTopKRouter::FuseSequentialTopKRouter() {
 
     auto callback = [=](opp::Matcher& m) {
         const auto& nodes = m.get_pattern_map();
+        // The pattern guarantees these types (is_max_topk checks for TopKBase).
         const auto concat = ov::as_type_ptr<ov::op::v0::Concat>(m.get_match_root());
         const auto first = ov::as_type_ptr<ov::op::util::TopKBase>(nodes.at(first_m));
         const auto second = ov::as_type_ptr<ov::op::util::TopKBase>(nodes.at(second_m));
+        OPENVINO_ASSERT(concat && first && second, "FuseSequentialTopKRouter: the match has unexpected node types");
         const auto scatter = nodes.at(scatter_m);
-        if (!concat || !first || !second) {
-            return false;
-        }
 
         // The same axis everywhere, with at least two candidates for every shape the model accepts.
         const auto& logits_shape = first->get_input_partial_shape(0);
@@ -141,13 +142,64 @@ FuseSequentialTopKRouter::FuseSequentialTopKRouter() {
         const auto scatter_axis = scalar_integer(scatter->input_value(3));
         if (!axis || !scatter_axis || normalized_axis(*scatter_axis, logits_shape) != axis ||
             normalized_axis(second->get_provided_axis(), logits_shape) != axis ||
-            normalized_axis(concat->get_axis(), logits_shape) != axis || logits_shape[*axis].get_min_length() < 2) {
+            logits_shape[*axis].get_min_length() < 2) {
             return false;
         }
         auto selection_shape = logits_shape;
         selection_shape[*axis] = 2;
-        if (!selection_shape.compatible(concat->get_output_partial_shape(0))) {
+
+        // A selection: Concat(i1, i2) on the same axis, each input read directly or through an index Convert.
+        const auto index_source = [](const ov::Output<ov::Node>& value) {
+            const auto type = value.get_element_type();
+            if (ov::is_type<ov::op::v0::Convert>(value.get_node()) &&
+                (type == ov::element::i32 || type == ov::element::i64)) {
+                return value.get_node()->input_value(0);
+            }
+            return value;
+        };
+        const auto is_selection = [&](const std::shared_ptr<ov::Node>& node) {
+            const auto candidate = ov::as_type_ptr<ov::op::v0::Concat>(node);
+            return candidate && candidate->get_input_size() == 2 &&
+                   index_source(candidate->input_value(0)) == first->output(1) &&
+                   index_source(candidate->input_value(1)) == second->output(1) &&
+                   normalized_axis(candidate->get_axis(), logits_shape) == axis &&
+                   selection_shape.compatible(candidate->get_output_partial_shape(0));
+        };
+        if (!is_selection(concat)) {
             return false;
+        }
+
+        // Several selections can read the same two steps (e.g. one per expert boundary). Replace all of them
+        // here: a selection redirected to the slices below would no longer match, and the MoE patterns would
+        // not find its top-k. `selection_nodes` also holds the Converts that feed only selections.
+        std::vector<std::shared_ptr<ov::op::v0::Concat>> selections{concat};
+        std::unordered_set<const ov::Node*> selection_nodes{concat.get()};
+        const auto add_selection = [&](const std::shared_ptr<ov::Node>& node) {
+            if (is_selection(node) && selection_nodes.insert(node.get()).second) {
+                selections.push_back(ov::as_type_ptr<ov::op::v0::Concat>(node));
+            }
+        };
+        for (const auto& user : first->output(1).get_target_inputs()) {
+            const auto node = user.get_node()->shared_from_this();
+            add_selection(node);
+            if (ov::is_type<ov::op::v0::Convert>(node)) {
+                for (const auto& next : node->output(0).get_target_inputs()) {
+                    add_selection(next.get_node()->shared_from_this());
+                }
+            }
+        }
+        const auto only_feeds_selections = [&](const ov::Output<ov::Node>& value) {
+            const auto users = value.get_target_inputs();
+            return std::all_of(users.begin(), users.end(), [&](const ov::Input<ov::Node>& user) {
+                return selection_nodes.count(user.get_node()) > 0;
+            });
+        };
+        for (size_t i = 0, n = selections.size(); i < n; ++i) {
+            for (const auto& input : selections[i]->input_values()) {
+                if (ov::is_type<ov::op::v0::Convert>(input.get_node()) && only_feeds_selections(input)) {
+                    selection_nodes.insert(input.get_node());
+                }
+            }
         }
 
         // stable=true: equal logits keep the lower index first, as the two argmax steps do in the reference.
@@ -162,14 +214,23 @@ FuseSequentialTopKRouter::FuseSequentialTopKRouter() {
         topk->set_friendly_name(first->get_friendly_name() + "/npuw_topk2");
         ov::NodeVector new_nodes{k, topk};
 
-        // The selection: the new TopK indices, in the Concat's element type, under the Concat's name.
-        ov::Output<ov::Node> selection = topk->output(1);
-        if (selection.get_element_type() != concat->get_output_element_type(0)) {
-            selection = std::make_shared<ov::op::v0::Convert>(selection, concat->get_output_element_type(0));
-            new_nodes.push_back(selection.get_node_shared_ptr());
+        // Each selection: the new TopK indices, in the selection's element type, under the selection's name.
+        // A selection that needs no Convert reads the TopK directly; the first one gives the TopK its name.
+        ov::NodeVector replaced{first, second};
+        bool topk_named = false;
+        for (const auto& selection : selections) {
+            ov::Output<ov::Node> value = topk->output(1);
+            if (value.get_element_type() != selection->get_output_element_type(0)) {
+                value = std::make_shared<ov::op::v0::Convert>(value, selection->get_output_element_type(0));
+                value.get_node()->set_friendly_name(selection->get_friendly_name());
+                new_nodes.push_back(value.get_node_shared_ptr());
+            } else if (!topk_named) {
+                topk->set_friendly_name(selection->get_friendly_name());
+                topk_named = true;
+            }
+            selection->output(0).replace(value);
+            replaced.push_back(selection);
         }
-        selection.get_node()->set_friendly_name(concat->get_friendly_name());
-        concat->output(0).replace(selection);
 
         // Every other user of a step (the routing-weight math) reads its slot of the new TopK.
         const auto axes = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {*axis});
@@ -182,10 +243,7 @@ FuseSequentialTopKRouter::FuseSequentialTopKRouter() {
             new_nodes.insert(new_nodes.end(), {start, stop});
             for (size_t port = 0; port < 2; ++port) {
                 auto old_output = steps[slot]->output(port);
-                const auto users = old_output.get_target_inputs();
-                if (std::all_of(users.begin(), users.end(), [&](const ov::Input<ov::Node>& user) {
-                        return user.get_node() == concat.get();
-                    })) {
+                if (only_feeds_selections(old_output)) {
                     continue;
                 }
                 const auto name = steps[slot]->get_friendly_name() + (port == 0 ? "/npuw_values" : "/npuw_indices");
@@ -201,8 +259,9 @@ FuseSequentialTopKRouter::FuseSequentialTopKRouter() {
                 old_output.replace(value);
             }
         }
-        ov::copy_runtime_info({concat, first, second}, new_nodes);
-        LOG_DEBUG("Derived two-step router selection " << concat->get_friendly_name() << " from one TopK(k=2)");
+        ov::copy_runtime_info(replaced, new_nodes);
+        LOG_DEBUG("Derived " << selections.size() << " two-step router selection(s) starting at "
+                             << concat->get_friendly_name() << " from one TopK(k=2)");
         return true;
     };
 
