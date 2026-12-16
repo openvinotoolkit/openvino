@@ -9,9 +9,9 @@
 #include <string>
 #include <tuple>
 
+#include "common_test_utils/node_builders/constant.hpp"
 #include "intel_npu/config/config.hpp"
 #include "intel_npu/config/npuw.hpp"
-#include "common_test_utils/node_builders/constant.hpp"
 #include "openvino/op/ops.hpp"
 #include "partitioning/online/compiler.hpp"
 #include "partitioning/patterns/sdpa.hpp"
@@ -265,13 +265,17 @@ std::shared_ptr<ov::Model> build_decomposed_sdpa_dq_model(size_t num_layers = 1,
 // Build a model with a kept (non-decomposed) ScaledDotProductAttention node.
 // Graph per layer:
 //   past_key(f16) → Convert → Concat(new_key) ------------------------------┐
-//   past_value(f16) → Convert → Concat(new_value) → [opt:Transpose] ─────────┴→ SDPA(+mask,+scale) → Transpose → Reshape
+//   past_value(f16) → Convert → Concat(new_value) → [opt:Transpose] ─────────┴→ SDPA(+mask,+scale)
+//   SDPA → Transpose → Reshape
 //
 // Parameters:
 //   with_mask: SDPA gets an attention mask (4th input)
 //   with_scale: SDPA gets a scale (5th input); requires with_mask since the inputs are positional
 //   with_v_restore: V cache is stored as [B,H,D,S] and transposed back right before SDPA, as OptimizeValueTensors does
-std::shared_ptr<ov::Model> build_kept_sdpa_model(size_t num_layers, bool with_mask, bool with_scale, bool with_v_restore) {
+std::shared_ptr<ov::Model> build_kept_sdpa_model(size_t num_layers,
+                                                 bool with_mask,
+                                                 bool with_scale,
+                                                 bool with_v_restore) {
     using namespace ov;
 
     const size_t num_heads = 4, head_dim = 16, query_len = 8, past_len = 8;
@@ -282,16 +286,17 @@ std::shared_ptr<ov::Model> build_kept_sdpa_model(size_t num_layers, bool with_ma
 
     for (size_t n = 0; n < num_layers; ++n) {
         const std::string idx = std::to_string(n);
-        auto query = ov::test::utils::make_param(element::f32, Shape{1, num_heads, query_len, head_dim}, "query." + idx);
+        auto query =
+            ov::test::utils::make_param(element::f32, Shape{1, num_heads, query_len, head_dim}, "query." + idx);
         auto past_key = ov::test::utils::make_param(element::f16,
                                                     Shape{1, num_heads, past_len, head_dim},
                                                     "past_key_values." + idx + ".key");
         auto new_key =
             ov::test::utils::make_param(element::f32, Shape{1, num_heads, query_len, head_dim}, "new_key." + idx);
-        const Shape past_v_shape = with_v_restore ? Shape{1, num_heads, head_dim, past_len}
-                                                  : Shape{1, num_heads, past_len, head_dim};
-        const Shape new_v_shape = with_v_restore ? Shape{1, num_heads, head_dim, query_len}
-                                                 : Shape{1, num_heads, query_len, head_dim};
+        const Shape past_v_shape =
+            with_v_restore ? Shape{1, num_heads, head_dim, past_len} : Shape{1, num_heads, past_len, head_dim};
+        const Shape new_v_shape =
+            with_v_restore ? Shape{1, num_heads, head_dim, query_len} : Shape{1, num_heads, query_len, head_dim};
         auto past_value = ov::test::utils::make_param(element::f16, past_v_shape, "past_key_values." + idx + ".value");
         auto new_value = ov::test::utils::make_param(element::f32, new_v_shape, "new_value." + idx);
         params.insert(params.end(), {query, past_key, new_key, past_value, new_value});
@@ -326,11 +331,10 @@ std::shared_ptr<ov::Model> build_kept_sdpa_model(size_t num_layers, bool with_ma
             op::v0::Constant::create(element::i64, Shape{4}, std::vector<int64_t>{0, 2, 1, 3}));
         auto reshape = std::make_shared<op::v1::Reshape>(
             transpose,
-            op::v0::Constant::create(element::i64,
-                                     Shape{3},
-                                     std::vector<int64_t>{1,
-                                                          static_cast<int64_t>(query_len),
-                                                          static_cast<int64_t>(num_heads * head_dim)}),
+            op::v0::Constant::create(
+                element::i64,
+                Shape{3},
+                std::vector<int64_t>{1, static_cast<int64_t>(query_len), static_cast<int64_t>(num_heads * head_dim)}),
             false);
 
         results.push_back(std::make_shared<op::v0::Result>(key_concat));
@@ -427,7 +431,8 @@ TEST(SDPAPatternMatcherTest, ATTNPresetMatchesDQModel) {
 }
 
 TEST(SDPAPatternMatcherTest, SDPADecomposedDoesNotMatchKeptSDPAModel) {
-    auto model = build_kept_sdpa_model(/*num_layers=*/1, /*with_mask=*/true, /*with_scale=*/false, /*with_v_restore=*/false);
+    auto model =
+        build_kept_sdpa_model(/*num_layers=*/1, /*with_mask=*/true, /*with_scale=*/false, /*with_v_restore=*/false);
     auto cfg = make_cfg({{"NPUW_ONLINE_PIPELINE", "REP"}, {"NPUW_ONLINE_ISOLATE", "P:SDPADecomposed/attn"}});
     auto ens = ov::npuw::online::buildPartitioning(model, cfg);
 
@@ -445,8 +450,7 @@ TEST_P(KeptSDPAPatternTest, SDPAMatchesKeptSDPANode) {
     auto cfg = make_cfg({{"NPUW_ONLINE_PIPELINE", "REP"}, {"NPUW_ONLINE_ISOLATE", "P:SDPA/attn"}});
     auto ens = ov::npuw::online::buildPartitioning(model, cfg);
 
-    EXPECT_GE(count_groups_with_tag(ens, "attn"), 2u)
-        << "SDPA pattern should isolate the kept SDPA node of each layer";
+    EXPECT_GE(count_groups_with_tag(ens, "attn"), 2u) << "SDPA pattern should isolate the kept SDPA node of each layer";
 }
 
 TEST_P(KeptSDPAPatternTest, ATTNPresetMatchesKeptSDPANode) {
