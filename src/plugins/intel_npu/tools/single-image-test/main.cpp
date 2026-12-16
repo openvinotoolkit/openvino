@@ -818,6 +818,15 @@ ov::Tensor loadInput(const ov::element::Type& modelPrecision,
     }
 }
 
+// Used for --align_outputs only: a reference file shorter than the tensor would leave part of it uninitialized.
+void checkReferenceFileSize(const std::string& filePath, size_t requiredBytes) {
+    std::error_code ec;
+    const auto fileBytes = std::filesystem::file_size(filePath, ec);
+    OPENVINO_ASSERT(!ec, "Can't get the size of file ", filePath, ": ", ec.message());
+    OPENVINO_ASSERT(fileBytes >= requiredBytes, "Reference file ", filePath, " has ", fileBytes,
+                    " bytes but the tensor needs ", requiredBytes);
+}
+
 ov::Tensor loadTensor(const ov::element::Type& precision, const ov::Shape& shape, const std::string& filePath) {
     ov::Tensor tensor(precision, shape);
 
@@ -1759,6 +1768,8 @@ bool alignLightGlueOutputs(TensorMap& outputs, TensorMap& references, LayoutMap&
     std::cout << "Align outputs: keypoints \"" << names[0] << "\" " << kpO.get_shape() << " vs " << kpR.get_shape()
               << ", matches \"" << names[1] << "\" " << mtO.get_shape() << " vs " << mtR.get_shape()
               << ", scores \"" << names[2] << "\" " << scO.get_shape() << " vs " << scR.get_shape() << std::endl;
+    std::cout << "  matches element type: output " << mtO.get_element_type() << " (" << mtO.get_byte_size()
+              << " B), reference " << mtR.get_element_type() << " (" << mtR.get_byte_size() << " B)" << std::endl;
 
     Parsed out, ref;
     try {
@@ -1816,7 +1827,6 @@ bool alignLightGlueOutputs(TensorMap& outputs, TensorMap& references, LayoutMap&
     // Stage 2: matches
     auto toKeyed = [&](const Parsed& p, const char* what) {
         std::map<MatchKey, float> keyed;
-        size_t eligible = 0;
         for (size_t n = 0; n < p.matches.size(); ++n) {
             const auto [i0, i1] = p.matches[n];
             OPENVINO_ASSERT(i0 >= 0 && i1 >= 0 && static_cast<size_t>(i0) < p.keypoints[0].size() &&
@@ -1828,17 +1838,16 @@ bool alignLightGlueOutputs(TensorMap& outputs, TensorMap& references, LayoutMap&
             if (shared[0].count(a) == 0 || shared[1].count(b) == 0) {
                 continue;
             }
-            ++eligible;
             const MatchKey key{a.first, a.second, b.first, b.second};
             const bool inserted = keyed.emplace(key, p.scores[n]).second;
             OPENVINO_ASSERT(inserted, "align_outputs: duplicate match in the ", what);
         }
-        return std::make_pair(keyed, eligible);
+        return keyed;
     };
     std::map<MatchKey, float> outKeyed, refKeyed;
     try {
-        outKeyed = toKeyed(out, "output").first;
-        refKeyed = toKeyed(ref, "reference").first;
+        outKeyed = toKeyed(out, "output");
+        refKeyed = toKeyed(ref, "reference");
     } catch (const std::exception& e) {
         std::cout << e.what() << std::endl;
         return false;
@@ -3217,6 +3226,9 @@ static int runSingleImageTest() {
                     std::cout << "Load reference output #" << outputInd << " from " << blobFileFullPath << " as "
                               << precision << std::endl;
 
+                    if (!FLAGS_align_outputs.empty()) {
+                        checkReferenceFileSize(blobFileFullPath, tensor.get_byte_size());
+                    }
                     referenceTensors.emplace(tensorName, loadTensor(precision, shape, blobFileFullPath));
 
                     // Determine the output layout
@@ -3367,11 +3379,6 @@ static int runSingleImageTest() {
                 }
 
                 // --align_outputs: align keypoints / matches / match scores, then run the metric on the aligned tensors
-                if (mode != "nrmse" && mode != "cosim") {
-                    std::cout << "--align_outputs is supported with '--mode nrmse' or '--mode cosim' only"
-                              << std::endl;
-                    return EXIT_FAILURE;
-                }
                 bool alignedTensorsReady = true;
                 const bool alignOk = alignLightGlueOutputs(filteredOutputTensors, filteredReferenceTensors,
                                                            filteredOutputLayouts, alignedTensorsReady);

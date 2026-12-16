@@ -4,6 +4,7 @@
 
 #include "argument_parse_helpers.hpp"
 #include <openvino/openvino.hpp>
+#include <cstdlib>
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -116,7 +117,7 @@ DEFINE_string(align_outputs, "",
         "output and reference; matches ([N,3] = batch,idx0,idx1) are kept when both endpoints are shared "
         "keypoints and are keyed by their two coordinate pairs; the scores of the matches present on both sides "
         "are then compared. The three outputs are replaced by the aligned tensors, so the chosen metric runs on "
-        "them. The reference row count may differ from the output row count.");
+        "them.");
 DEFINE_double(align_min_overlap, 0.0,
         "Optional. With --align_outputs: minimum fraction (0..1) of the reference keypoints (per image) that must "
         "be shared with the output, and of the reference matches that must be found in the output. The test fails "
@@ -193,6 +194,21 @@ void utils::parseCommandLine(int argc, char* argv[]) {
     gflags::SetVersionString(version.str());
 
     gflags::ParseCommandLineFlags(&argc, &argv, true);
+
+    if (!FLAGS_align_outputs.empty()) {
+        std::string error;
+        if (FLAGS_align_min_overlap < 0.0 || FLAGS_align_min_overlap > 1.0) {
+            error = "--align_min_overlap must be in the range [0, 1], got " + std::to_string(FLAGS_align_min_overlap);
+        } else if (FLAGS_run_test && !strEq(FLAGS_mode, "nrmse") && !strEq(FLAGS_mode, "cosim")) {
+            error = "--align_outputs is supported with '--mode nrmse' or '--mode cosim' only";
+        } else if (FLAGS_apply_soft_max) {
+            error = "--align_outputs cannot be combined with --apply_soft_max";
+        }
+        if (!error.empty()) {
+            std::cerr << error << std::endl;
+            std::exit(EXIT_FAILURE);
+        }
+    }
 
     std::cout << "Parameters:" << std::endl;
     std::cout << "    Network file:                             " << FLAGS_network << std::endl;
