@@ -48,6 +48,7 @@ ov_add_test_target(
             ${CMAKE_CURRENT_SOURCE_DIR}/tlv_format.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/variable_state_test.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/weight_file_reader_test.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/weight_read_queue_bandwidth_test.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/weight_read_queue_test.cpp
         DEPENDENCIES
             openvino_template_extension
