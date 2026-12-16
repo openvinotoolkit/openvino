@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-16-02-38-50-207-49700907450",
+  "timestamp": "2026-12-16T02:38:50Z",
+  "run_id": "49700907450",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49700907450",
+  "workflow_name": "Linux (Ubuntu 22.04, ARM64 cross-compilation, Python 3.11)",
+  "pr_number": "40495",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40495",
+  "author": "clemlesne",
+  "category": "Code Issue",
+  "title": "Build fails: undeclared OV_CAPTURE_CPY_AND_THIS lambda capture (macro not defined in master)",
+  "signature": "'OV_CAPTURE_CPY_AND_THIS' was not declared in this scope|Code Issue",
+  "signature_hash": "dd17ac9a421ab56a",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build / Build",
+      "conclusion": "failure",
+      "symptom": "cmake/ninja build of openvino_intel_cpu_plugin (aarch64 cross-compile, -Werror) stops on undeclared OV_CAPTURE_CPY_AND_THIS and invalid lambda captures in decompose_reduce_l2_f16.cpp (exit code 1)"
+    },
+    {
+      "name": "ci/gha_overall_status_ubuntu_22_arm64_cross_compilation",
+      "conclusion": "failure",
+      "symptom": "Aggregate status check failed because Build / Build failed"
+    }
+  ],
+  "key_errors": [
+    "/home/runner/_work/openvino/openvino/openvino/src/plugins/intel_cpu/src/transformations/cpu_opset/arm/pass/decompose_reduce_l2_f16.cpp:34:43: error: 'OV_CAPTURE_CPY_AND_THIS' was not declared in this scope",
+    "/home/runner/_work/openvino/openvino/openvino/src/plugins/intel_cpu/src/transformations/cpu_opset/arm/pass/decompose_reduce_l2_f16.cpp:36:80: error: 'reduce_l2_m' is not captured",
+    "/home/runner/_work/openvino/openvino/openvino/src/plugins/intel_cpu/src/transformations/cpu_opset/arm/pass/decompose_reduce_l2_f16.cpp:51:41: error: no matching function for call to 'std::vector<std::shared_ptr<ov::Node> >::vector(<brace-enclosed initializer list>)'",
+    "/home/runner/_work/openvino/openvino/openvino/src/plugins/intel_cpu/src/transformations/cpu_opset/arm/pass/decompose_reduce_l2_f16.cpp:55:30: error: no matching function for call to 'copy_runtime_info(ov::NodeVector&, <brace-enclosed initializer list>)'",
+    "##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "decompose_reduce_l2_f16.cpp, added by PR 40495 (absent from master e9f63ef), uses the macro OV_CAPTURE_CPY_AND_THIS in the matcher callback lambda. That macro is not defined anywhere in the OpenVINO tree, so the lambda capture is invalid. With no capture-default, the lambda also cannot see reduce_l2_m. The NodeVector initialization and the copy_runtime_info(NodeVector, {...}) errors follow from the same broken capture, because reduce_l2 is unusable. The build uses -Werror, so these errors fail the job. The failure is deterministic and code-level, not infrastructure-related.",
+  "reproduction_steps": "Cross-compile OpenVINO for aarch64 using the toolchain from .github/workflows/ubuntu_22_arm64_cross_compilation.yml at PR head 8380220dc17b596ccbda2b93185f789eae247d5b, then build the openvino_intel_cpu_plugin target. The error reproduces when compiling decompose_reduce_l2_f16.cpp.",
+  "recommended_actions": [
+    "In decompose_reduce_l2_f16.cpp, replace [OV_CAPTURE_CPY_AND_THIS] with an explicit capture used by the sibling passes in src/plugins/intel_cpu/src/transformations/cpu_opset/arm/pass/ (for example [this] or [=]) so that reduce_l2_m and this are captured.",
+    "Replace the ov::NodeVector braced initialization and the copy_runtime_info call with a combination that matches the overloads declared in src/core/include/openvino/core/rt_info.hpp.",
+    "Rebuild the aarch64 cross-compile target with -Werror and run the DecomposeReduceL2F16Test unit test added by the PR.",
+    "Push the fix to PR 40495 and re-queue it. Do not rerun the failed jobs; the failure is not transient."
+  ],
+  "prevention_strategies": "Compile transformation passes with -Werror on the aarch64 cross target before pushing. Avoid macros that are not defined in the tree. Use the same lambda capture and copy_runtime_info forms as the existing passes in the same directory.",
+  "historical_context": "Pattern dd17ac9a421ab56a has 20 prior occurrences since 2026-12-09T10:08:22Z across PRs 38941, 39987, 40406, 40495, 40590, 40644, 40680, 40805, 41000 and 41017. The most recent stored investigation (run 49683910791, clang-tidy job) cites the same file and the same undeclared-macro error. No resolution is recorded yet. rerun_search_string is null because the category is Code Issue."
+}
