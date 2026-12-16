@@ -1,0 +1,33 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-16-18-12-30-000-49857705012",
+  "timestamp": "2026-12-16T18:12:30Z",
+  "run_id": "49857705012",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49857705012",
+  "workflow_name": "Linux (Ubuntu 22.04, ARM64 cross-compilation, Python 3.11)",
+  "pr_number": "40776",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40776",
+  "author": "alvoron",
+  "category": "Dependencies",
+  "title": "Docs Python snippets fail: convert_model needs example_input under torch 2.16 default dynamo",
+  "signature": "example_input is required when dynamo=True; pass dynamo=False to use TorchScript.|Dependencies",
+  "signature_hash": "114fc1f4eeeb0820",
+  "confidence": "High",
+  "failed_jobs": [
+    {"name": "Python API tests / Python API tests", "conclusion": "failure", "symptom": "Docs Python snippets: ov_extensions.py convert_model raises example_input is required when dynamo=True"},
+    {"name": "ci/gha_overall_status_ubuntu_22_arm64_cross_compilation", "conclusion": "failure", "symptom": "Check status of all jobs: propagated failure of Python API tests"}
+  ],
+  "key_errors": [
+    "File \"/__w/openvino/openvino/docs/articles_en/assets/snippets/ov_extensions.py\", line 84, in <module>: ov_model = convert_model(input_model=model, extension=[hardtanh_ext])",
+    "openvino.tools.ovc.error.Error: example_input is required when dynamo=True; pass dynamo=False to use TorchScript.",
+    "Successfully installed ... torch-2.16.0+cpu torchvision-0.29.2+cpu ..."
+  ],
+  "root_cause": "The Python API tests job pip-installs unpinned torch (>=2.7.0), which resolved to 2.16.0+cpu where ovc defaults to dynamo=True. docs/articles_en/assets/snippets/ov_extensions.py line 84 calls convert_model on a torch.nn.Module without example_input, which ovc now rejects. Unrelated to PR changes (src/plugins/intel_cpu ARM int8 convolution files); same signature already seen on other PRs/workflows.",
+  "reproduction_steps": "pip install torch==2.16.0 and run docs/articles_en/assets/snippets/main.py against an OpenVINO build.",
+  "recommended_actions": [
+    "Pass example_input (or dynamo=False) in docs/articles_en/assets/snippets/ov_extensions.py line 84 convert_model call",
+    "Pin torch version in the docs snippets step until snippets are updated"
+  ],
+  "prevention_strategies": "Pin torch in CI docs snippets step and bump deliberately.",
+  "historical_context": "Pattern 114fc1f4eeeb0820 seen 5 times earlier today on other PRs; this is the 6th occurrence."
+}
