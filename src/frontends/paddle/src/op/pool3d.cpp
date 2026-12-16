@@ -99,7 +99,7 @@ NamedOutputs pool3d(const NodeContext& node) {
     }
 
     std::vector<Output<Node>> pool_outputs;
-    if (global_pooling || (adaptive && std::any_of(kernel_shape.begin(), kernel_shape.end(), [](int32_t i) {
+    if (global_pooling || (adaptive && std::all_of(kernel_shape.begin(), kernel_shape.end(), [](int32_t i) {
                                return i == 1;
                            }))) {
         if (pooling_type == "max") {
