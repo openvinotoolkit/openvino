@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-16-05-06-25-253-49711493731",
+  "timestamp": "2026-12-16T05:06:25Z",
+  "run_id": "49711493731",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49711493731",
+  "workflow_name": "Linux (Ubuntu 24.04, Python 3.12)",
+  "pr_number": "41140",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41140",
+  "author": "e-ddykim",
+  "category": "External Service",
+  "title": "LLM accuracy GPU tests fail with HuggingFace 429 Too Many Requests",
+  "signature": "httpx HTTPStatusError Client error 429 Too Many Requests for url huggingface.co api models tree|External Service",
+  "signature_hash": "77096fab85d0c146",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "LLM accuracy iGPU tests / LLM accuracy GPU tests",
+      "conclusion": "failure",
+      "symptom": "2 of 4 pytest cases (Qwen2-0.5B-Instruct INT8/INT4 GPU) error in model setup with Hugging Face Hub HTTP 429; TinyLlama INT8/INT4 GPU cases pass"
+    },
+    {
+      "name": "ci/gha_overall_status_ubuntu_24",
+      "conclusion": "failure",
+      "symptom": "Aggregate status check exits 1 because the LLM accuracy GPU job failed"
+    }
+  ],
+  "key_errors": [
+    "tests/llm/accuracy_conformance.py::test_accuracy_conformance[Qwen/Qwen2-0.5B-Instruct-INT8-GPU] FAILED [ 75%]",
+    "httpx.HTTPStatusError: Client error '429 Too Many Requests' for url 'https://huggingface.co/api/models/Qwen/Qwen2-0.5B-Instruct/tree/c540970f9e29518b1d8f06ab8b24cba66ad77b6d?recursive=true&expand=false' (job log line 6680)",
+    "File \"/__w/openvino/openvino/tests/llm/accuracy_conformance.py\", line 146, in setup_model -> optimum/exporters/tasks.py get_model_files -> huggingface_hub/hf_api.py list_repo_files",
+    "huggingface_hub.errors.HfHubHTTPError: (Request ID: Root=1-6b22184f-01bb15fa6940a2ad3a512427;68dc6d5e-9d54-4fdb-8d5d-7888260bb3b4) (job log line 6810)",
+    "429 Too Many Requests: you have reached your 'api' rate limit. (job log line 6812)"
+  ],
+  "root_cause": "The GPU LLM accuracy job fails during test setup, not during inference. tests/llm/accuracy_conformance.py setup_model (line 146) calls optimum-intel from_pretrained, which calls huggingface_hub list_repo_files for Qwen/Qwen2-0.5B-Instruct. The Hugging Face API answered HTTP 429 ('you have reached your api rate limit') for both Qwen2 cases, while the two TinyLlama GPU cases earlier in the same job passed. The 429 is raised before any model is loaded or compiled on the GPU, so the SDPA change in PR 41140 (src/plugins/intel_gpu/src/graph/impls/ocl_v2/sdpa/sdpa_base.cpp) was never exercised. This is external API rate limiting, not a code defect. The status job fails only because it aggregates this result. The attempt-2 re-run triggered by github-actions[bot] was already in progress at analysis time.",
+  "reproduction_steps": "N/A - depends on the Hugging Face API rate-limit state. The same code path can only be exercised with a throttled Hugging Face token: run python3 -m pytest tests/llm/accuracy_conformance.py -k \"GPU and Qwen2\" on a GPU host and observe the 429 raised in setup_model.",
+  "recommended_actions": [
+    "Confirm the attempt-2 re-run passes. If 429 recurs, treat it as external and do not block PR 41140 on it.",
+    "Make model setup in tests/llm/accuracy_conformance.py (setup_model, around line 146) retry HfHubHTTPError 429 with exponential backoff, or load from the warm cache without the Hub listing call (HF_HUB_CACHE=/mnt/caches/huggingface, HF_HUB_OFFLINE=1).",
+    "Pre-populate /mnt/caches/huggingface on the GPU runner with Qwen/Qwen2-0.5B-Instruct so these tests need no Hub API calls.",
+    "Ask infrastructure to check the Hugging Face API quota for the token used by the GPU runner."
+  ],
+  "prevention_strategies": "Pre-cache Hugging Face models on self-hosted runners; add retry/backoff on 429 in shared LLM test helpers; keep the rerunner string '429 Too Many Requests' (already approved in errors_to_look_for.json) so transient 429s are re-run automatically.",
+  "historical_context": "Signature 77096fab85d0c146 seen 3 times including this run (previous runs 33081663009 and 44533984845). Related patterns: 'Hugging Face Hub 429 rate limit fails PyTorch model-hub tests', 'HF proxy 429 rate limit fails PyTorch RoPE transformation model-hub tests', and 'LLM accuracy iGPU tests fail downloading TinyLlama model from HuggingFace Hub - DNS resolution failure'."
+}
