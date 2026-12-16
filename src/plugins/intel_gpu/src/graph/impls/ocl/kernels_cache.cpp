@@ -263,10 +263,6 @@ void kernels_cache::get_program_source(const kernels_code& kernels_source_code, 
             // Partition the kernel cache per runtime: OCL and ZE store incompatible native
             // binaries, so their .cl_cache files must never share a hash (wrong-format load).
             full_code += get_runtime_cache_tag();
-            // A builder that changes the compiler's binary before it is stored here (the NVIDIA one patches the PTX)
-            // returns a revision of those changes, so that binaries changed another way are not reused. The others
-            // return an empty string, which leaves their hashes as they were.
-            full_code += _builder->get_cache_revision();
             for (auto& ss : b.source) {
                 full_code += ss;
             }

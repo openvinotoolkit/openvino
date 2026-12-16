@@ -69,7 +69,7 @@ public:
     ptx_program(const ptx_program&) = delete;
     ptx_program& operator=(const ptx_program&) = delete;
 
-    // The PTX as compiled and patched by the kernel builder, which is what the kernel cache stores.
+    // The PTX as clBuildProgram produced it, which is what the kernel cache stores.
     const std::string& source() const { return _ptx; }
 
     // The context the modules are loaded into: the device's primary context, which the SYCL CUDA backend runs the
@@ -111,18 +111,19 @@ public:
                                                const std::string& requested_by);
 
 private:
-    // The PTX with its %envreg registers rewritten (rewrite_envregs in sycl_ptx_kernel.cpp): what source() returns and
-    // the kernel cache stores. Set once, by the constructor.
+    // The text to load a module of the given grid layout from: _ptx with the start of the dynamic shared memory added
+    // to every __local parameter (add_dynamic_shared_base) and its special registers rewritten for a CUDA launch with
+    // that layout (rewrite_special_registers), both in sycl_ptx_kernel.cpp. Built at each load rather than kept, so
+    // that the program holds one copy of the PTX.
+    std::string load_text(size_t layout_idx) const;
+
+    // What source() returns. Set once, by the constructor.
     std::string _ptx;
     const int _cu_device;
     CUctx_st* _cu_context{nullptr};
-    // _ptx with the start of the dynamic shared memory added to every __local parameter and their declarations made
-    // loadable (add_dynamic_shared_base), or empty when no entry point has a __local parameter, which is the usual
-    // case: the modules are then loaded from _ptx itself, without a copy of it (see load_ptx()). The cache keeps
-    // _ptx, so the rewrite is never applied twice.
-    std::string _load_ptx;
-    // The text the modules are loaded from.
-    const std::string& load_ptx() const { return _load_ptx.empty() ? _ptx : _load_ptx; }
+    // Whether any entry point has a __local parameter, which add_dynamic_shared_base has to relocate. Usually none
+    // has, and load_text() then neither parses the entry points again nor relocates anything.
+    bool _has_local_params{false};
     // The entry points, the local_param_alignments and param_sizes of each, those that call get_work_dim() and the
     // work-group size each requires, if any, read from the PTX once.
     std::vector<std::string> _entry_points;

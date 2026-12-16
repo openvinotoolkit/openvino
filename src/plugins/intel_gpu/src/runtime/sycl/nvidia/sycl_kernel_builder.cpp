@@ -22,22 +22,18 @@ namespace {
 
 // The PTX that clBuildProgram on the NVIDIA OpenCL runtime produces is meant for that runtime. ptx_program makes it
 // loadable and launchable through the CUDA driver API (cuModuleLoadData / cuLaunchKernel) instead (see
-// sycl_ptx_kernel.cpp): it rewrites the %envreg registers of the PTX it keeps, which the kernel cache stores, and makes
-// the __local parameters of the PTX it loads offsets into the dynamic shared memory.
-//
-// kernels_cache adds ptx_patch_revision to the hash of each batch, which names its .cl_cache file, so that PTX
-// rewritten another way is never loaded. Bump it with any change to the PTX the kernel cache stores (rewrite_envregs,
-// or the options build_kernels adds), and with any change that makes ptx_program, which reads the PTX back from the
-// cache, rely on something the PTX of an older revision lacks. A change confined to what ptx_program does when it loads
-// the PTX (add_dynamic_shared_base, apply_grid_layout) reaches cached PTX as well and needs no bump.
-constexpr char ptx_patch_revision[] = "nvidia-ptx-1";
+// sycl_ptx_kernel.cpp), in the text it loads, every time it loads a module. The binary the kernel cache stores is the
+// PTX as clBuildProgram produced it, which the cache key (the source, the options, the driver and the device) fully
+// determines, so a change to what ptx_program does reaches cached binaries and exported models as well. An option added
+// here is not in that key, so build_kernels adds none that changes the PTX.
 
 // Build sycl_ptx_kernel objects from a compiled PTX string, one per entry point. Every entry point of the PTX is a
 // kernel of the program: clBuildProgram on the NVIDIA OpenCL runtime emits exactly the program's kernels, whatever
 // their names (copy_with_offset included). The global work offset is not a separate entry point but read from
-// %envreg0-5, which ptx_program rewrites to 0. Cached binaries are the PTX ptx_program keeps, so the same holds when
-// they are loaded. The kernels share one ptx_program, so the PTX is parsed once and JIT-compiled into a module once for
-// the whole batch, into the primary context of `device`, the context the SYCL CUDA backend runs the device's queues in.
+// %envreg0-5, which ptx_program rewrites to 0 in the text it loads. A cached binary is the same PTX, so the same holds
+// when it is loaded. The kernels share one ptx_program, so the PTX is parsed once and JIT-compiled into a module once
+// for the whole batch, into the primary context of `device`, the context the SYCL CUDA backend runs the device's queues
+// in.
 //
 // The module is loaded here, not at the first launch (sycl_ptx_kernel::prepare()): a PTX the JIT rejects then fails
 // the build with the JIT's error log, before kernels_cache stores it in the kernel cache, and the JIT time is spent
@@ -65,10 +61,6 @@ void create_ptx_kernels(std::string ptx, const ::sycl::device& device, std::vect
 sycl_kernel_builder::sycl_kernel_builder(const sycl_device& device)
     : _device(device) {}
 
-std::string sycl_kernel_builder::get_cache_revision() const {
-    return ptx_patch_revision;
-}
-
 void sycl_kernel_builder::init_ocl_builder() const {
     // The matching OpenCL device is looked up once per SYCL device (see sycl_device::get_ocl_device()).
     auto ocl_dev = _device.get_ocl_device();
@@ -86,7 +78,7 @@ void sycl_kernel_builder::build_kernels(
     }
 
     if (src_format == KernelFormat::NATIVE_BIN) {
-        // A cached binary is PTX ptx_program has already rewritten.
+        // A cached binary is the PTX as clBuildProgram produced it, which ptx_program rewrites for CUDA as below.
         create_ptx_kernels(std::string(static_cast<const char*>(src), src_bytes), _device.get_device(), out);
         return;
     }
@@ -96,7 +88,7 @@ void sycl_kernel_builder::build_kernels(
     std::call_once(_ocl_builder_once, [this]() { init_ocl_builder(); });
     std::vector<kernel::ptr> tmp;
     // -w: the NVIDIA OpenCL compiler prints only a "N warnings generated." summary to stderr (the build log stays
-    // empty), so the warnings cannot be acted on from here; suppress them.
+    // empty), so the warnings cannot be acted on from here; suppress them. It leaves the PTX as it is.
     _ocl_builder->build_kernels(src, src_bytes, src_format, options + " -w", tmp);
     OPENVINO_ASSERT(!tmp.empty(), "[GPU] OCL builder returned no kernels");
     // NVIDIA OCL runtime returns PTX as the device binary; ptx_program rewrites it for CUDA.

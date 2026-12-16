@@ -31,9 +31,6 @@ public:
                        const std::string& options,
                        std::vector<kernel::ptr>& out) const override;
 
-    // The revision of the patches made to the PTX before it is returned and cached (see sycl_kernel_builder.cpp).
-    std::string get_cache_revision() const override;
-
 private:
     void init_ocl_builder() const;
 

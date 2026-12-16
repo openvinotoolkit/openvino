@@ -153,10 +153,10 @@ void PrintTo(const grid_axes_case& shape, std::ostream* os) {
 }
 
 // CUDA caps grid.y and grid.z at 65535, so the NVIDIA backend runs more work-groups along dimension 1 or 2 on grid.x and
-// renames %ctaid / %nctaid in the PTX to match (apply_grid_layout in sycl_ptx_kernel.cpp). 65537 work-groups along a
-// dimension launch only through that exchange, so these shapes cover swap_x_y and swap_x_z, and the plain shape the
-// layout without one. The local sizes differ in every dimension, so that a local ID or a block extent taken from the
-// wrong axis changes the result. On other backends the shapes are ordinary NDRanges and must give the same result.
+// renames %ctaid / %nctaid in the PTX to match (rewrite_special_registers in sycl_ptx_kernel.cpp). 65537 work-groups
+// along a dimension launch only through that exchange, so these shapes cover swap_x_y and swap_x_z, and the plain shape
+// the layout without one. The local sizes differ in every dimension, so that a local ID or a block extent taken from
+// the wrong axis changes the result. On other backends the shapes are ordinary NDRanges and must give the same result.
 const grid_axes_case grid_axes_cases[] = {
     {"plain", {1, 2, 3}, {2, 3, 2}},
     {"swap_x_y", {1, 2, 3}, {2, 65537, 2}},

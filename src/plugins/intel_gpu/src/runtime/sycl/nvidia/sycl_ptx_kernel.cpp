@@ -13,6 +13,7 @@
 #include <cuda.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstdint>
 #include <cstring>
@@ -20,8 +21,10 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <regex>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -50,8 +53,8 @@ unsigned int capped_block_threads(unsigned int block_threads) {
 
 // How a launch places the work-groups on the CUDA grid axes, which cap y and z at 65535. OpenCL has no query for the
 // number of work-groups, so kernel selection cannot avoid such counts, and the launch moves them to x by renaming the
-// special registers in the PTX (see apply_grid_layout). The block is not remapped: dimension d of a work-group always
-// runs on block axis d, and a local size beyond the CUDA block limits, which the device reports through
+// special registers in the PTX (see rewrite_special_registers). The block is not remapped: dimension d of a work-group
+// always runs on block axis d, and a local size beyond the CUDA block limits, which the device reports through
 // CL_DEVICE_MAX_WORK_ITEM_SIZES, is refused (see choose_cuda_dispatch).
 enum class grid_layout : uint8_t {
     plain,     // work-group dimension d on axis d
@@ -72,65 +75,6 @@ const char* layout_name(grid_layout layout) {
         return "swap_x_z";
     }
     return "unknown";
-}
-
-// %envreg9, which NVVM reads for get_work_dim() and rewrite_envregs leaves in place, becomes 3, the rank
-// kernel_selector dispatches with (sycl_ptx_kernel::launch refuses the kernels that read it with any other rank).
-constexpr char work_dim_register[] = "%envreg9";
-constexpr char work_dim_value[] = "3";
-
-// The PTX to load for a grid layout: %envreg9 replaced with the work dimension, and %ctaid/%nctaid renamed to the axes
-// the layout puts the work-group dimensions on. NVVM expands every work-group built-in into reads of these registers at
-// the call site, so the renaming reaches all of them.
-std::string apply_grid_layout(const std::string& ptx, grid_layout layout) {
-    static constexpr char axis_suffix[3] = {'x', 'y', 'z'};
-    // grid_axis[d] is the CUDA grid axis that carries work-group dimension d.
-    size_t grid_axis[3] = {0, 1, 2};
-    if (layout == grid_layout::swap_x_y) {
-        std::swap(grid_axis[0], grid_axis[1]);
-    } else if (layout == grid_layout::swap_x_z) {
-        std::swap(grid_axis[0], grid_axis[2]);
-    }
-    const size_t work_dim_len = std::strlen(work_dim_register);
-
-    std::string out;
-    out.reserve(ptx.size());
-    for (size_t i = 0; i < ptx.size();) {
-        if (ptx[i] != '%') {
-            out += ptx[i++];
-            continue;
-        }
-        bool replaced = false;
-        // A whole register name: %envreg9 is not the start of %envreg90.
-        if (ptx.compare(i, work_dim_len, work_dim_register) == 0 &&
-            (i + work_dim_len == ptx.size() || !std::isdigit(static_cast<unsigned char>(ptx[i + work_dim_len])))) {
-            out += work_dim_value;
-            i += work_dim_len;
-            replaced = true;
-        }
-        // The leading '%' keeps the prefixes apart: '%ctaid.' never matches inside '%nctaid.'.
-        for (const char* prefix : {"%ctaid.", "%nctaid."}) {
-            if (replaced) {
-                break;
-            }
-            const size_t len = std::strlen(prefix);
-            if (i + len >= ptx.size() || ptx.compare(i, len, prefix) != 0) {
-                continue;
-            }
-            const char* suffix = std::find(std::begin(axis_suffix), std::end(axis_suffix), ptx[i + len]);
-            if (suffix == std::end(axis_suffix)) {
-                continue;
-            }
-            out += prefix;
-            out += axis_suffix[grid_axis[static_cast<size_t>(suffix - std::begin(axis_suffix))]];
-            i += len + 1;
-            replaced = true;
-        }
-        if (!replaced) {
-            out += ptx[i++];
-        }
-    }
-    return out;
 }
 
 // The text CUDA gives for an error code, or "unknown error" for a code it has no text for.
@@ -386,6 +330,14 @@ std::shared_ptr<cuda_function> get_cuda_function(const std::shared_ptr<cuda_modu
     return function;
 }
 
+// The end of the decimal number that starts at text[pos], or pos if none does.
+size_t skip_digits(const std::string& text, size_t pos) {
+    while (pos < text.size() && std::isdigit(static_cast<unsigned char>(text[pos]))) {
+        ++pos;
+    }
+    return pos;
+}
+
 // NVVM maps OpenCL work-item functions to %envreg special registers that the OpenCL runtime sets up before a launch.
 // cuLaunchKernel never sets them, so they hold garbage when the kernel is launched through CUDA. The encoding, as found
 // in NVVM-generated PTX:
@@ -393,45 +345,103 @@ std::shared_ptr<cuda_function> get_cuda_function(const std::shared_ptr<cuda_modu
 //     %envreg3-5  global_work_offset[0-2]  (the get_group_id offset addend)
 //     %envreg6-8  num_groups[0-2]          (get_global_size / get_num_groups)
 //     %envreg9    work_dim                 (get_work_dim)
-// The offsets are always 0 in OpenVINO and the group counts are what cuLaunchKernel puts in %nctaid.x/y/z, so
-// rewrite_envregs makes %envreg0-5 0 and %envreg6-8 %nctaid.x/y/z, in the PTX that the kernel cache stores. %envreg9 is
-// left in place: apply_grid_layout replaces it with 3 when it loads the PTX, and the launch refuses a kernel that reads
-// it with an NDRange of another rank. ptx_program refuses PTX that reads any other %envreg.
+// The offsets are always 0 in OpenVINO and the group counts are what cuLaunchKernel puts in %nctaid, so
+// rewrite_special_registers makes %envreg0-5 0, %envreg6-8 the %nctaid register of the grid axis each work-group
+// dimension runs on, and %envreg9 3 (see work_dim_register), in the text ptx_program loads; the PTX the kernel cache
+// stores is left as clBuildProgram produced it. ptx_program refuses PTX that reads any other %envreg (unset_envregs).
 
-// A %envreg register that rewrite_envregs leaves in the PTX: its whole name (%envreg9 is not %envreg90) and where it
-// starts in the rewritten PTX.
+constexpr char envreg_prefix[] = "%envreg";
+constexpr size_t envreg_prefix_len = sizeof(envreg_prefix) - 1;
+// The first of the %envreg registers that hold the group counts, and the one that holds the work dimension.
+constexpr size_t envreg_num_groups = 6;
+constexpr size_t envreg_work_dim = 9;
+
+// %envreg9, which NVVM reads for get_work_dim(), becomes 3, the rank kernel_selector dispatches with
+// (sycl_ptx_kernel::launch refuses the kernels that read it with any other rank).
+constexpr char work_dim_register[] = "%envreg9";
+constexpr char work_dim_value[] = "3";
+
+// The number of the %envreg register ptx[pos, end), where end is the end of its whole name (so that %envreg90 is not
+// taken for %envreg9), if it is one of %envreg0 to %envreg9, which rewrite_special_registers maps; nullopt otherwise.
+std::optional<size_t> envreg_index(const std::string& ptx, size_t pos, size_t end) {
+    if (end != pos + envreg_prefix_len + 1) {
+        return std::nullopt;
+    }
+    return static_cast<size_t>(ptx[pos + envreg_prefix_len] - '0');
+}
+
+// A %envreg register whose value no launch sets: its whole name and where it starts in the PTX.
 struct envreg_use {
     std::string name;
     size_t pos;
 };
 
-// `ptx` with %envreg0-8 replaced as above, in one pass, and the %envreg registers it leaves in `kept`. PTX loaded from
-// the kernel cache has been rewritten already and is returned as it is.
-std::string rewrite_envregs(std::string ptx, std::vector<envreg_use>& kept) {
-    static constexpr char prefix[] = "%envreg";
-    static constexpr size_t prefix_len = sizeof(prefix) - 1;
-    static const char* const replacements[] = {"0", "0", "0", "0", "0", "0", "%nctaid.x", "%nctaid.y", "%nctaid.z"};
-    std::string out;
-    size_t copied = 0;
-    for (size_t pos = ptx.find(prefix); pos != std::string::npos; pos = ptx.find(prefix, pos)) {
-        size_t end = pos + prefix_len;
-        while (end < ptx.size() && std::isdigit(static_cast<unsigned char>(ptx[end]))) {
-            ++end;
-        }
-        // Until the first replacement the result is `ptx` itself, so a register keeps its position.
-        const size_t result_pos = out.empty() ? pos : out.size() + (pos - copied);
-        if (end == pos + prefix_len + 1 && ptx[pos + prefix_len] != '9') {
-            out.reserve(ptx.size());
-            out.append(ptx, copied, pos - copied);
-            out += replacements[ptx[pos + prefix_len] - '0'];
-            copied = end;
-        } else {
-            kept.push_back({ptx.substr(pos, end - pos), result_pos});
+// The %envreg registers of `ptx` whose value no launch sets, in order: %envreg9, which rewrite_special_registers
+// replaces with the rank it assumes, and any register it does not map.
+std::vector<envreg_use> unset_envregs(const std::string& ptx) {
+    std::vector<envreg_use> unset;
+    for (size_t pos = ptx.find(envreg_prefix); pos != std::string::npos; pos = ptx.find(envreg_prefix, pos)) {
+        const size_t end = skip_digits(ptx, pos + envreg_prefix_len);
+        const auto index = envreg_index(ptx, pos, end);
+        if (!index || *index == envreg_work_dim) {
+            unset.push_back({ptx.substr(pos, end - pos), pos});
         }
         pos = end;
     }
-    if (out.empty()) {
-        return ptx;
+    return unset;
+}
+
+// The PTX to load for a grid layout, in one pass: %envreg0-9 replaced as above, and %ctaid/%nctaid renamed to the grid
+// axes the layout puts the work-group dimensions on. NVVM expands every work-group built-in into reads of these
+// registers at the call site, so the renaming reaches all of them.
+std::string rewrite_special_registers(const std::string& ptx, grid_layout layout) {
+    static constexpr std::array<char, 3> axis_suffix = {'x', 'y', 'z'};
+    static constexpr std::array<std::string_view, 2> block_index_prefixes = {"%ctaid.", "%nctaid."};
+    // grid_axis[d] is the CUDA grid axis that carries work-group dimension d.
+    std::array<size_t, 3> grid_axis = {0, 1, 2};
+    if (layout == grid_layout::swap_x_y) {
+        std::swap(grid_axis[0], grid_axis[1]);
+    } else if (layout == grid_layout::swap_x_z) {
+        std::swap(grid_axis[0], grid_axis[2]);
+    }
+
+    std::string out;
+    out.reserve(ptx.size());
+    // ptx[0, copied) is in `out`: the text between two replacements is appended in one piece.
+    size_t copied = 0;
+    for (size_t pos = ptx.find('%'); pos != std::string::npos; pos = ptx.find('%', pos + 1)) {
+        if (ptx.compare(pos, envreg_prefix_len, envreg_prefix) == 0) {
+            const size_t end = skip_digits(ptx, pos + envreg_prefix_len);
+            const auto index = envreg_index(ptx, pos, end);
+            if (!index) {
+                continue;
+            }
+            out.append(ptx, copied, pos - copied);
+            if (*index < envreg_num_groups) {
+                out += '0';
+            } else if (*index < envreg_work_dim) {
+                out += "%nctaid.";
+                out += axis_suffix[grid_axis[*index - envreg_num_groups]];
+            } else {
+                out += work_dim_value;
+            }
+            copied = end;
+            continue;
+        }
+        // The leading '%' keeps the prefixes apart: '%ctaid.' never matches inside '%nctaid.'.
+        for (const std::string_view prefix : block_index_prefixes) {
+            const size_t len = prefix.size();
+            if (pos + len >= ptx.size() || ptx.compare(pos, len, prefix) != 0) {
+                continue;
+            }
+            const auto suffix = std::find(axis_suffix.begin(), axis_suffix.end(), ptx[pos + len]);
+            if (suffix != axis_suffix.end()) {
+                out.append(ptx, copied, pos + len - copied);
+                out += axis_suffix[grid_axis[static_cast<size_t>(suffix - axis_suffix.begin())]];
+                copied = pos + len + 1;
+            }
+            break;
+        }
     }
     out.append(ptx, copied, std::string::npos);
     return out;
@@ -562,18 +572,10 @@ std::vector<ptx_entry> parse_ptx_entries(const std::string& ptx) {
 }
 
 // NVVM declares a __local pointer parameter as '.param .u64 .ptr .shared .align N name', or without the '.align N'.
-// cuModuleLoadData refuses that decoration, so add_dynamic_shared_base removes it from the PTX it loads; the PTX kept
-// and cached holds it, for local_param_alignment to read.
+// cuModuleLoadData refuses that decoration, so add_dynamic_shared_base removes it from the text ptx_program loads; the
+// PTX ptx_program keeps and the kernel cache stores holds it, for local_param_alignment to read.
 constexpr char local_decoration[] = " .ptr .shared";
 constexpr char align_decoration[] = " .align ";
-
-// The end of the decimal number that starts at text[pos], or pos if none does.
-size_t skip_digits(const std::string& text, size_t pos) {
-    while (pos < text.size() && std::isdigit(static_cast<unsigned char>(text[pos]))) {
-        ++pos;
-    }
-    return pos;
-}
 
 // The alignment of a parameter declaration NVVM marks as a __local pointer: the N of its '.align N', or 128, the
 // largest alignment an OpenCL type needs (double16, long16), without one. 0 for any other parameter.
@@ -638,8 +640,8 @@ std::string remove_local_decorations(std::string params) {
 // (build_kernel_params). NVVM loads a parameter only with ld.param; any other reference to a __local parameter is
 // refused rather than left to read a wrong address. The parameter lists of those entry points lose the __local
 // decoration, which cuModuleLoadData refuses; PTX only allows it on entry point parameters, so no other text holds it.
-// `entries` are the entry points of `ptx` (parse_ptx_entries). Returns the PTX to load, or an empty string when no
-// entry point has a __local parameter and `ptx` itself is to be loaded.
+// `entries` are the entry points of `ptx` (parse_ptx_entries). Returns the PTX to load, `ptx` itself when no entry
+// point has a __local parameter.
 std::string add_dynamic_shared_base(const std::string& ptx, const std::vector<ptx_entry>& entries) {
     uint32_t max_alignment = 0;
     std::string out;
@@ -699,7 +701,7 @@ std::string add_dynamic_shared_base(const std::string& ptx, const std::vector<pt
         copied = entry.body_close;
     }
     if (max_alignment == 0) {
-        return {};
+        return ptx;
     }
     out.append(ptx, copied, std::string::npos);
 
@@ -714,10 +716,8 @@ std::string add_dynamic_shared_base(const std::string& ptx, const std::vector<pt
 
 }  // anonymous namespace
 
-ptx_program::ptx_program(std::string ptx, int cu_device) : _cu_device(cu_device) {
-    // The two passes over the whole PTX: the %envreg registers, then the entry points.
-    std::vector<envreg_use> envregs;
-    _ptx = rewrite_envregs(std::move(ptx), envregs);
+ptx_program::ptx_program(std::string ptx, int cu_device) : _ptx(std::move(ptx)), _cu_device(cu_device) {
+    // The two passes over the whole PTX: the entry points, then the %envreg registers unset_envregs returns.
     const auto entries = parse_ptx_entries(_ptx);
     for (const auto& entry : entries) {
         _entry_points.push_back(entry.name);
@@ -726,29 +726,29 @@ ptx_program::ptx_program(std::string ptx, int cu_device) : _cu_device(cu_device)
         for (const auto& param : entry.params) {
             alignments.push_back(local_param_alignment(param));
             sizes.push_back(param_size(param));
+            _has_local_params = _has_local_params || alignments.back() != 0;
         }
         if (entry.required_local_size[0] != 0) {
             _required_local_sizes[entry.name] = entry.required_local_size;
         }
     }
-    _load_ptx = add_dynamic_shared_base(_ptx, entries);
 
-    // The registers rewrite_envregs leaves: %envreg9 (get_work_dim(), see work_dim_register), whose entry points
+    // The registers unset_envregs returns: %envreg9 (get_work_dim(), see work_dim_register), whose entry points
     // sycl_ptx_kernel::launch runs with three-dimensional NDRanges only, and any other, which the mapping does not
     // know. cuLaunchKernel sets no %envreg, so a kernel that read one of those would compute with whatever the register
     // holds; such PTX is refused instead, naming the register: a build fails before kernels_cache stores the PTX, and a
-    // cached binary written by another version fails when it loads. A register outside every entry point body is in a
-    // .func, which any entry point may call, so it counts against all of them.
+    // cached binary fails when it loads. A register outside every entry point body is in a .func, which any entry point
+    // may call, so it counts against all of them.
     bool func_reads_work_dim = false;
-    for (const auto& use : envregs) {
+    for (const auto& use : unset_envregs(_ptx)) {
         const auto entry = std::find_if(entries.begin(), entries.end(), [&use](const ptx_entry& e) {
             return e.body_open < use.pos && use.pos < e.body_close;
         });
         const bool in_entry = entry != entries.end();
         OPENVINO_ASSERT(use.name == work_dim_register,
                         "[GPU] PTX ", in_entry ? "entry point '" + entry->name + "'" : std::string("function"),
-                        " reads ", use.name, ", which a CUDA launch does not set: only %envreg0-8 (rewrite_envregs)",
-                        " and ", work_dim_register, " (apply_grid_layout) are mapped");
+                        " reads ", use.name, ", which a CUDA launch does not set: only %envreg0-9 are mapped",
+                        " (rewrite_special_registers)");
         if (in_entry) {
             _work_dim_entry_points.insert(entry->name);
         } else {
@@ -801,12 +801,22 @@ std::array<size_t, 3> ptx_program::required_local_size(const std::string& kernel
     return it != _required_local_sizes.end() ? it->second : std::array<size_t, 3>{0, 0, 0};
 }
 
+std::string ptx_program::load_text(size_t layout_idx) const {
+    // add_dynamic_shared_base runs first, on _ptx itself, because the entry point positions it edits are those
+    // parse_ptx_entries finds in _ptx. It changes only the __local parameters and their loads, none of the registers
+    // rewrite_special_registers rewrites, so running it first does not change what rewrite_special_registers does.
+    const auto layout = static_cast<grid_layout>(layout_idx);
+    if (!_has_local_params) {
+        return rewrite_special_registers(_ptx, layout);
+    }
+    return rewrite_special_registers(add_dynamic_shared_base(_ptx, parse_ptx_entries(_ptx)), layout);
+}
+
 std::shared_ptr<cuda_module> ptx_program::module(size_t layout_idx, const std::string& requested_by) {
     OPENVINO_ASSERT(layout_idx < layout_count,
                     "[GPU] Invalid work-group layout index ", layout_idx, " for kernel '", requested_by, "'");
     std::call_once(_module_once[layout_idx], [&]() {
-        _modules[layout_idx] =
-            load_cuda_module(apply_grid_layout(load_ptx(), static_cast<grid_layout>(layout_idx)), 0, requested_by);
+        _modules[layout_idx] = load_cuda_module(load_text(layout_idx), 0, requested_by);
     });
     return _modules[layout_idx];
 }
@@ -822,9 +832,7 @@ std::shared_ptr<cuda_module> ptx_program::capped_module(size_t layout_idx,
         GPU_DEBUG_LOG << "[GPU] JIT-compiling the PTX module of kernel '" << requested_by << "' for "
                       << block_threads << " work-items per work-group, grid layout "
                       << layout_name(static_cast<grid_layout>(layout_idx)) << std::endl;
-        capped = load_cuda_module(apply_grid_layout(load_ptx(), static_cast<grid_layout>(layout_idx)),
-                                  block_threads,
-                                  requested_by);
+        capped = load_cuda_module(load_text(layout_idx), block_threads, requested_by);
     }
     return capped;
 }
@@ -1010,7 +1018,7 @@ cuda_dispatch choose_cuda_dispatch(const std::vector<size_t>& gws,
     }
 
     // CUDA caps grid.y and grid.z at 65535, and OpenCL has no query for that limit. A work-group count above it along
-    // dimension 1 or 2 is moved to x, and apply_grid_layout renames %ctaid/%nctaid to match. Work-groups are
+    // dimension 1 or 2 is moved to x, and rewrite_special_registers renames %ctaid/%nctaid to match. Work-groups are
     // independent, so their order does not matter and any exchange will do. Only x takes more than 65535, so a count
     // above it along two dimensions fits no exchange and is refused below; such a shape has 2^32 work-groups or more.
     cuda_dispatch dispatch;
