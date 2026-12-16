@@ -26,7 +26,7 @@ def test_slice_mutation_uses_updated_shapes_after_loop(trace):
     example = torch.randn(2, 5, 4, generator=generator)
     module = FrameSliceMutation()
     model = torch.jit.trace(torch.jit.script(module), example) if trace else torch.jit.script(module)
-    converted = ov.convert_model(model, example_input=(example,))
+    converted = ov.convert_model(model, dynamo=False, example_input=(example,))
     compiled = ov.Core().compile_model(converted, "CPU", {"INFERENCE_PRECISION_HINT": "f32"})
     for batch, length in ((2, 5), (1, 7), (3, 4)):
         source = torch.randn(batch, length, 4, generator=generator)

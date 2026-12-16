@@ -8,6 +8,7 @@
 #include <limits.h>
 #include <ze_graph_ext.h>
 
+#include <algorithm>
 #include <cstring>
 #include <optional>
 #include <string>
@@ -17,6 +18,7 @@
 #include "intel_npu/utils/logger/logger.hpp"
 #include "intel_npu/utils/zero/zero_api.hpp"
 #include "intel_npu/utils/zero/zero_result.hpp"
+#include "openvino/core/memory_util.hpp"
 #include "zero_types.hpp"
 
 namespace intel_npu {
@@ -78,6 +80,44 @@ static inline std::optional<ze_command_queue_workload_type_t> toZeQueueWorkloadT
         return std::optional<ze_command_queue_workload_type_t>{ZE_WORKLOAD_TYPE_BACKGROUND};
     default:
         OPENVINO_THROW("Incorrect workload type.");
+    }
+}
+
+static inline ze_command_queue_qos_ext_t toZeQueueQos(const ov::QoS val) {
+    switch (val) {
+    case ov::QoS::DEFAULT:
+        return ZE_COMMAND_QUEUE_QOS_EXT_DEFAULT;
+    case ov::QoS::HIGH:
+        return ZE_COMMAND_QUEUE_QOS_EXT_HIGH;
+    case ov::QoS::MEDIUM:
+        return ZE_COMMAND_QUEUE_QOS_EXT_MEDIUM;
+    case ov::QoS::LOW:
+        return ZE_COMMAND_QUEUE_QOS_EXT_LOW;
+    case ov::QoS::UTILITY:
+        return ZE_COMMAND_QUEUE_QOS_EXT_UTILITY;
+    case ov::QoS::ECO:
+        return ZE_COMMAND_QUEUE_QOS_EXT_ECO;
+    default:
+        OPENVINO_THROW("Incorrect QoS level.");
+    }
+}
+
+static inline ov::QoS toOVQos(const ze_command_queue_qos_ext_t val) {
+    switch (val) {
+    case ZE_COMMAND_QUEUE_QOS_EXT_DEFAULT:
+        return ov::QoS::DEFAULT;
+    case ZE_COMMAND_QUEUE_QOS_EXT_HIGH:
+        return ov::QoS::HIGH;
+    case ZE_COMMAND_QUEUE_QOS_EXT_MEDIUM:
+        return ov::QoS::MEDIUM;
+    case ZE_COMMAND_QUEUE_QOS_EXT_LOW:
+        return ov::QoS::LOW;
+    case ZE_COMMAND_QUEUE_QOS_EXT_UTILITY:
+        return ov::QoS::UTILITY;
+    case ZE_COMMAND_QUEUE_QOS_EXT_ECO:
+        return ov::QoS::ECO;
+    default:
+        OPENVINO_THROW("Incorrect QoS level.");
     }
 }
 
@@ -199,13 +239,16 @@ std::optional<Type> extract_object(const ov::AnyMap& params, const ov::Property<
     return ov::Any(itrHandle->second).as<Type>();
 }
 
-static inline size_t get_capacity_size(const ov::Shape& shape, const ov::Strides& strides) {
+static inline size_t get_capacity_size(const ov::element::Type& type,
+                                       const ov::Shape& shape,
+                                       const ov::Strides& strides) {
+    const auto byte_shape = ov::util::get_byte_memory_shape(type, shape);
     size_t capacity = 0;
     const size_t rank = shape.size();
     for (size_t i = 0; i < rank; ++i) {
         if (i == rank - 1) {
             // Last dimension: use shape[i] * stride[i]
-            capacity += shape[i] * strides[i];
+            capacity += byte_shape[i] * strides[i];
         } else {
             // Other dimensions: use (shape[i] - 1) * stride[i]
             capacity += (shape[i] - 1) * strides[i];
@@ -213,6 +256,31 @@ static inline size_t get_capacity_size(const ov::Shape& shape, const ov::Strides
     }
 
     return capacity;
+}
+
+// Converts byte strides to element strides, accounting for sub-byte element types whose
+// innermost dimension byte stride is a non-addressable placeholder (element stride is always 1).
+static inline ov::Strides byte_strides_to_element_strides(const ov::Strides& byte_strides,
+                                                          const ov::element::Type& type) {
+    const auto bitwidth = type.bitwidth();
+    OPENVINO_ASSERT(bitwidth != 0, "Element bitwidth must be greater than 0");
+
+    ov::Strides element_strides(byte_strides.size());
+    std::transform(byte_strides.begin(), byte_strides.end(), element_strides.begin(), [bitwidth](size_t byte_stride) {
+        OPENVINO_ASSERT((byte_stride * CHAR_BIT) % bitwidth == 0,
+                        "Stride ",
+                        byte_stride,
+                        " bytes is not aligned to element bitwidth ",
+                        bitwidth,
+                        ". Strides must be whole-byte multiples of the element size.");
+        return byte_stride * CHAR_BIT / bitwidth;
+    });
+
+    if (!element_strides.empty() && bitwidth < CHAR_BIT) {
+        element_strides.back() = 1;
+    }
+
+    return element_strides;
 }
 
 static inline uint32_t findCommandQueueGroupOrdinal(
