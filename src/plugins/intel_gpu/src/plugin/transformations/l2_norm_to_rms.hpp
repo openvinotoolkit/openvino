@@ -9,8 +9,7 @@
 
 namespace ov::intel_gpu {
 
-// rt_info key that L2NormToRMSLastAxis sets on the RMS with f16 inference precision; DisableFP16CompForL2NormRMS reads
-// and erases it.
+// rt_info key that L2NormToRMSLastAxis sets on the RMS; DisableFP16CompForL2NormRMS reads and erases it.
 inline constexpr const char* fused_l2_norm_key = "fused_l2_norm";
 
 /**
@@ -44,15 +43,14 @@ inline constexpr const char* fused_l2_norm_key = "fused_l2_norm";
  *    only) and that axis is static, since N goes into gamma and eps;
  *  - N / 8 <= max_work_group_size, the limit RMSFusion applies on GPU (one work group per row);
  *  - gamma has a static shape {..., 1, N} with no more dims than x, so it scales the normalized axis only;
- *  - eps is a uniform Constant within the finite f32 range and every binary eltwise op uses numpy auto_broadcast.
- * With f16 inference precision (before an f32 -> f16 ConvertPrecision), x^2 must have no other consumer (an FP32 mark
- * on the RMS could not reach a Power that stays), and the RMS is tagged in rt_info (fused_l2_norm_key) for
- * DisableFP16CompForL2NormRMS.
+ *  - eps is a uniform Constant within the finite f32 range and every binary eltwise op uses numpy auto_broadcast;
+ *  - x^2 has no other consumer (an FP32 mark on the RMS could not reach a Power that stays).
+ * The RMS is tagged in rt_info (fused_l2_norm_key) for DisableFP16CompForL2NormRMS.
  */
 class L2NormToRMSLastAxis : public ov::pass::MatcherPass {
 public:
     OPENVINO_MATCHER_PASS_RTTI("L2NormToRMSLastAxis");
-    explicit L2NormToRMSLastAxis(size_t max_work_group_size, const ov::element::Type& inference_precision = ov::element::dynamic);
+    explicit L2NormToRMSLastAxis(size_t max_work_group_size);
 };
 
 /**
@@ -116,8 +114,8 @@ public:
 class L2NormToRMS : public ov::pass::BackwardGraphRewrite {
 public:
     OPENVINO_GRAPH_REWRITE_RTTI("L2NormToRMS");
-    explicit L2NormToRMS(size_t max_work_group_size, const ov::element::Type& inference_precision = ov::element::dynamic) {
-        add_matcher<L2NormToRMSLastAxis>(max_work_group_size, inference_precision);
+    explicit L2NormToRMS(size_t max_work_group_size) {
+        add_matcher<L2NormToRMSLastAxis>(max_work_group_size);
         add_matcher<L2NormToRMSChannelAxis>();
     }
 };

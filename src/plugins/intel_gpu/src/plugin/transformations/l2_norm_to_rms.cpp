@@ -184,7 +184,7 @@ Predicate applies_per_channel() {
 
 }  // namespace
 
-L2NormToRMSLastAxis::L2NormToRMSLastAxis(size_t max_work_group_size, const ov::element::Type& inference_precision) {
+L2NormToRMSLastAxis::L2NormToRMSLastAxis(size_t max_work_group_size) {
     using namespace ov::pass::pattern;
 
     // The GPU RMS kernel has bfyx and bfzyx implementations only, so rank <= 5; N goes into the rewritten gamma and eps,
@@ -214,17 +214,12 @@ L2NormToRMSLastAxis::L2NormToRMSLastAxis(size_t max_work_group_size, const ov::e
             return out.get_node()->get_input_source_output(0).get_target_inputs().size() == 1;
         },
         "converts_sole_consumer");
-    // With f16 inference an f32 -> f16 ConvertPrecision follows. Then another consumer of x^2 would keep Power alive,
-    // and no FP32 mark on the RMS could reach it.
-    const bool f16_inference = inference_precision == ov::element::f16;
 
     auto x_m = any_input();
     auto x_convert_m = optional<v0::Convert>({x_m});
     const Attributes numpy{{"auto_broadcast", "numpy"}};
     // "N" binds the normalized dimension, so gamma can be matched against it.
-    auto power_m = wrap_type<v1::Power>({x_convert_m, wrap_type<v0::Constant>(value_matches("2"))},
-                                        shape_matches("..., N") && (f16_inference ? consumers_count(1) : Predicate()),
-                                        numpy);
+    auto power_m = wrap_type<v1::Power>({x_convert_m, wrap_type<v0::Constant>(value_matches("2"))}, shape_matches("..., N") && consumers_count(1), numpy);
     auto sum_m =
         wrap_type<v1::ReduceSum>({power_m, wrap_type<v0::Constant>()}, consumers_count(1) && reduces_single_axis(-1) && fits_rms_kernel, {{"keep_dims", true}});
     auto eps_m = wrap_type<v0::Constant>(is_uniform_constant(false));
@@ -260,9 +255,7 @@ L2NormToRMSLastAxis::L2NormToRMSLastAxis(size_t max_work_group_size, const ov::e
         auto inv_sqrt_n = v0::Constant::create(gamma.get_element_type(), {}, {1.0 / std::sqrt(n)});
         auto scaled_gamma = ov::op::util::make_try_fold<v1::Multiply>(gamma, inv_sqrt_n);
         auto rms = std::make_shared<ov::op::internal::RMS>(pm.at(x_m), scaled_gamma, eps / static_cast<float>(n), root->get_output_element_type(0));
-        if (f16_inference) {
-            rms->get_rt_info()[fused_l2_norm_key] = true;
-        }
+        rms->get_rt_info()[fused_l2_norm_key] = true;
 
         rms->set_friendly_name(root->get_friendly_name());
         ov::copy_runtime_info(m.get_matched_nodes(), {scaled_gamma, rms});

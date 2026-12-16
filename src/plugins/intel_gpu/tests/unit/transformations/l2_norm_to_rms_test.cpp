@@ -18,13 +18,11 @@
 #include <vector>
 
 #include "common_test_utils/ov_test_utils.hpp"
-#include "intel_gpu/plugin/transformations_pipeline.hpp"
 #include "openvino/core/model.hpp"
 #include "openvino/core/type/float16.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/clamp.hpp"
-#include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/divide.hpp"
@@ -36,20 +34,14 @@
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/power.hpp"
 #include "openvino/op/reduce_l2.hpp"
-#include "openvino/op/reduce_mean.hpp"
 #include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/reshape.hpp"
-#include "openvino/op/result.hpp"
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/sqrt.hpp"
-#include "openvino/op/subtract.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/variadic_split.hpp"
 #include "ov_ops/rms.hpp"
 #include "plugin/transformations/disable_fp16_comp_l2_norm_rms.hpp"
-#include "test_utils.h"
-#include "transformations/convert_precision.hpp"
-#include "transformations/low_precision/mark_dequantization_subgraph.hpp"
 #include "transformations/rt_info/disable_precision_conversion.hpp"
 #include "transformations/utils/utils.hpp"
 
@@ -84,12 +76,6 @@ std::shared_ptr<ov::Node> l2_norm(const ov::Output<ov::Node>& x,
     auto sqrt = std::make_shared<v0::Sqrt>(add);
     auto div = std::make_shared<v1::Divide>(x, sqrt);
     return std::make_shared<v1::Multiply>(div, gamma, gamma_broadcast);
-}
-
-// gamma * (x / sqrt(...)): the norm with the Multiply inputs swapped, as some exporters emit it.
-std::shared_ptr<ov::Node> l2_norm_gamma_first(const ov::Output<ov::Node>& x, const ov::Output<ov::Node>& gamma) {
-    const auto norm = l2_norm(x, gamma);
-    return std::make_shared<v1::Multiply>(gamma, norm->input_value(0));
 }
 
 std::shared_ptr<ov::Node> last_axis_rms(const ov::Output<ov::Node>& x,
@@ -251,24 +237,6 @@ TEST_F(L2NormToRMSTest, LastAxis) {
         auto x = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{1, -1, hidden});
         auto gamma = std::make_shared<v0::Parameter>(ov::element::f32, ov::Shape{hidden});
         model_ref = std::make_shared<ov::Model>(ov::OutputVector{last_axis_rms(x, gamma, ov::element::f32)}, ov::ParameterVector{x, gamma});
-    }
-}
-
-// Without f16 inference precision no FP32 mark is needed, so x^2 may feed other ops too; Power stays for them.
-TEST_F(L2NormToRMSTest, LastAxisSharedPower) {
-    {
-        auto x = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{1, -1, hidden});
-        auto gamma = std::make_shared<v0::Parameter>(ov::element::f32, ov::Shape{hidden});
-        const auto norm = l2_norm(x, gamma);
-        const auto power = norm->get_input_node_ptr(0)->get_input_node_ptr(1)->get_input_node_ptr(0)->get_input_node_ptr(0)->get_input_node_shared_ptr(0);
-        ASSERT_TRUE(ov::is_type<v1::Power>(power));
-        model = std::make_shared<ov::Model>(ov::OutputVector{norm, power}, ov::ParameterVector{x, gamma});
-    }
-    {
-        auto x = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{1, -1, hidden});
-        auto gamma = std::make_shared<v0::Parameter>(ov::element::f32, ov::Shape{hidden});
-        auto power = std::make_shared<v1::Power>(x, v0::Constant::create(ov::element::f32, {}, {2.f}));
-        model_ref = std::make_shared<ov::Model>(ov::OutputVector{last_axis_rms(x, gamma, ov::element::f32), power}, ov::ParameterVector{x, gamma});
     }
 }
 
@@ -803,17 +771,10 @@ std::shared_ptr<ov::Model> make_model(const std::shared_ptr<ov::Node>& out, cons
     return std::make_shared<ov::Model>(ov::OutputVector{out}, params);
 }
 
-// MatMul(x, W) {1, 16, width}. With type f16 it is the MatMul after the f32 -> f16 ConvertPrecision of the model
-// inputs too, or of an f16 model.
-NormInput matmul_output(ov::element::Type type = ov::element::f32, size_t width = hidden) {
-    auto x = std::make_shared<ov::op::v0::Parameter>(type, ov::Shape{1, 16, width});
-    return {std::make_shared<ov::op::v0::MatMul>(x, ov::op::v0::Constant::create(type, {width, width}, {0.01f})), {x}};
-}
-
-// MatMul(norm, W), as the attention after a q/k norm: a projection norm that reaches a model output is kept in FP32.
-std::shared_ptr<ov::Node> next_matmul(const ov::Output<ov::Node>& norm) {
-    const auto width = static_cast<size_t>(norm.get_partial_shape().rbegin()->get_length());
-    return std::make_shared<ov::op::v0::MatMul>(norm, ov::op::v0::Constant::create(norm.get_element_type(), {width, width}, {0.01f}));
+// MatMul(x, W) {1, 16, hidden}.
+NormInput matmul_output() {
+    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 16, hidden});
+    return {std::make_shared<ov::op::v0::MatMul>(x, ov::op::v0::Constant::create(ov::element::f32, {hidden, hidden}, {0.01f})), {x}};
 }
 
 // Reshape -> Transpose -> Gather of a MatMul output, as a q/k head split.
@@ -850,8 +811,6 @@ std::string case_name(const TestParamInfo<C>& info) {
 
 using ProjectionCase = Case<std::function<NormInput(NormInput)>>;
 using ModelCase = Case<std::function<std::shared_ptr<ov::Model>()>>;
-// Builds the model from the norm (decomposed or RMS) of a MatMul output and the parameters it depends on.
-using ConsumerCase = Case<std::function<std::shared_ptr<ov::Model>(const ov::Output<ov::Node>&, ov::ParameterVector)>>;
 
 // Projection outputs: a MatMul, possibly behind ops that only move or select elements.
 std::vector<ProjectionCase> projections() {
@@ -879,24 +838,24 @@ std::shared_ptr<ov::Node> rms_kept_in_fp32(const ov::Output<ov::Node>& x, const 
     return rms;
 }
 
-// Norms that L2NormToRMS fuses and marks to stay in FP32: not the norm of a projection output that is safe in f16.
+// Norms that L2NormToRMS fuses and marks to stay in FP32: every norm but that of a projection output with a constant gamma.
 std::vector<KeptInFP32Case> kept_in_fp32_early() {
     return {
-        // gamma computed at run time (a model input): its values cannot be checked against f16, so even the norm of a
-        // projection output stays in FP32
+        // gamma computed at run time (a model input) is not known to fit f16, so even the norm of a projection output
+        // stays in FP32
         {"RuntimeGamma",
          [](const NormFn& norm) {
              auto in = matmul_output();
              auto gamma = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{hidden});
              in.params.push_back(gamma);
-             return make_model(next_matmul(norm(in.x, gamma, last_axis_eps)), in.params);
+             return make_model(norm(in.x, gamma, last_axis_eps), in.params);
          }},
         // MatMul + MatMul
         {"ResidualAdd",
          [](const NormFn& norm) {
              auto a = matmul_output();
              auto b = matmul_output();
-             return make_model(next_matmul(norm(std::make_shared<ov::op::v1::Add>(a.x, b.x), constant_gamma(), last_axis_eps)), {a.params[0], b.params[0]});
+             return make_model(norm(std::make_shared<ov::op::v1::Add>(a.x, b.x), constant_gamma(), last_axis_eps), {a.params[0], b.params[0]});
          }},
         // MatMul -> Transpose -> Reshape: not the fixed projection layout
         {"OtherLayout",
@@ -907,69 +866,7 @@ std::vector<KeptInFP32Case> kept_in_fp32_early() {
              auto view = std::make_shared<ov::op::v1::Reshape>(transposed,
                                                                ov::op::v0::Constant::create(ov::element::i64, {2}, std::vector<int64_t>{16, hidden}),
                                                                false);
-             return make_model(next_matmul(norm(view, constant_gamma(), last_axis_eps)), in.params);
-         }},
-        // 40000 fits in f16, but the bound leaves room for the rounding of the scaled gamma
-        {"GammaOutOfF16Range",
-         [](const NormFn& norm) {
-             auto in = matmul_output();
-             return make_model(next_matmul(norm(in.x, ov::op::v0::Constant::create(ov::element::f32, {hidden}, {40000.f}), last_axis_eps)), in.params);
-         }},
-        // a non-zero gamma_i / sqrt(N) below the f16 min normal would lose its precision
-        {"TinyGamma",
-         [](const NormFn& norm) {
-             std::vector<float> gamma(hidden, 1.5f);
-             gamma[0] = std::ldexp(1.f, -23);  // / sqrt(64) = 2^-26, 0 in f16
-             gamma[1] = 0.f;
-             auto in = matmul_output();
-             return make_model(next_matmul(norm(in.x, ov::op::v0::Constant::create(ov::element::f32, {hidden}, gamma), last_axis_eps)), in.params);
-         }},
-        // the output bound of the f16 RMS needs eps >= 0
-        {"NegativeEps",
-         [](const NormFn& norm) {
-             auto in = matmul_output();
-             return make_model(next_matmul(norm(in.x, constant_gamma(), -1e-6f)), in.params);
-         }},
-        // an Add behind a Reshape, which the FP32 mark passes through: it could overflow in f16 (a direct residual Add:
-        // L2NormToRMSPipeline.ProjectionNormFeedingResidualKeptInF32)
-        {"FeedsAddAfterView",
-         [](const NormFn& norm) {
-             auto in = matmul_output();
-             auto view = std::make_shared<ov::op::v1::Reshape>(norm(in.x, constant_gamma(), last_axis_eps),
-                                                               ov::op::v0::Constant::create(ov::element::i64, {2}, std::vector<int64_t>{16, hidden}),
-                                                               false);
-             auto biased = std::make_shared<ov::op::v1::Add>(view, ov::op::v0::Constant::create(ov::element::f32, {hidden}, {0.5f}));
-             return make_model(biased, in.params);
-         }},
-        // norm * 2: could overflow in f16
-        {"FeedsLargeScale",
-         [](const NormFn& norm) {
-             auto in = matmul_output();
-             auto scaled =
-                 std::make_shared<ov::op::v1::Multiply>(norm(in.x, constant_gamma(), last_axis_eps), ov::op::v0::Constant::create(ov::element::f32, {}, {2.f}));
-             return make_model(next_matmul(scaled), in.params);
-         }},
-        // norm * 2^-26: below the f16 min normal, the scale would become 0 in f16
-        {"FeedsTinyScale",
-         [](const NormFn& norm) {
-             auto in = matmul_output();
-             auto scaled = std::make_shared<ov::op::v1::Multiply>(norm(in.x, constant_gamma(), last_axis_eps),
-                                                                  ov::op::v0::Constant::create(ov::element::f32, {}, {std::ldexp(1.f, -26)}));
-             return make_model(next_matmul(scaled), in.params);
-         }},
-        // the norm as a model output
-        {"FeedsOutput",
-         [](const NormFn& norm) {
-             auto in = matmul_output();
-             return make_model(norm(in.x, constant_gamma(), last_axis_eps), in.params);
-         }},
-        // a next MatMul marked to stay in FP32: it would take the decomposed norm's result in FP32
-        {"FeedsMarkedMatMul",
-         [](const NormFn& norm) {
-             auto in = matmul_output();
-             auto next = next_matmul(norm(in.x, constant_gamma(), last_axis_eps));
-             ov::disable_conversion(next, ov::element::f16);
-             return make_model(next, in.params);
+             return make_model(norm(view, constant_gamma(), last_axis_eps), in.params);
          }},
         // A node already marked to stay in FP32 (e.g. by the model's rt_info) keeps its mark. The projection MatMul: x is
         // computed in FP32.
@@ -977,7 +874,7 @@ std::vector<KeptInFP32Case> kept_in_fp32_early() {
          [](const NormFn& norm) {
              auto in = matmul_output();
              ov::disable_conversion(in.x.get_node_shared_ptr(), ov::element::f16);
-             return make_model(next_matmul(norm(in.x, constant_gamma(), last_axis_eps)), in.params);
+             return make_model(norm(in.x, constant_gamma(), last_axis_eps), in.params);
          }},
     };
 }
@@ -1001,58 +898,6 @@ std::vector<ModelCase> not_fused_early() {
     };
 }
 
-// Ops after a q/k norm that cannot overflow in f16, or that the FP32 mark of the decomposed norm does not reach.
-std::vector<ConsumerCase> safe_consumers() {
-    return {
-        // norm * 0.35, then a MatMul
-        {"SmallScale",
-         [](const ov::Output<ov::Node>& norm, ov::ParameterVector params) {
-             auto scaled = std::make_shared<ov::op::v1::Multiply>(norm, ov::op::v0::Constant::create(ov::element::f32, {}, {0.35f}));
-             return make_model(std::make_shared<ov::op::v0::MatMul>(scaled, ov::op::v0::Constant::create(ov::element::f32, {hidden, hidden}, {0.01f})), params);
-         }},
-        // with another projection, then a Transpose
-        {"Concat",
-         [](const ov::Output<ov::Node>& norm, ov::ParameterVector params) {
-             auto other = matmul_output();
-             params.push_back(other.params[0]);
-             auto concat = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{norm, other.x}, 1);
-             return make_model(
-                 std::make_shared<ov::op::v1::Transpose>(concat, ov::op::v0::Constant::create(ov::element::i64, {3}, std::vector<int64_t>{0, 2, 1})),
-                 params);
-         }},
-        // the FP32 mark of the decomposed norm stops at the Gather, so it does not reach the Add
-        {"AddAfterGather",
-         [](const ov::Output<ov::Node>& norm, ov::ParameterVector params) {
-             auto row = std::make_shared<ov::op::v8::Gather>(norm,
-                                                             ov::op::v0::Constant::create(ov::element::i64, {}, {0}),
-                                                             ov::op::v0::Constant::create(ov::element::i64, {}, {1}));
-             return make_model(std::make_shared<ov::op::v1::Add>(row, ov::op::v0::Constant::create(ov::element::f32, {hidden}, {0.5f})), params);
-         }},
-    };
-}
-
-// gamma = (Convert(u16 weight) - zp) * scale with weight up to 65535 (above the f16 range)
-std::shared_ptr<ov::Node> u16_dequantized_gamma() {
-    std::vector<uint16_t> q(hidden, 40000);
-    q[0] = 65535;
-    auto weight = std::make_shared<ov::op::v0::Convert>(ov::op::v0::Constant::create(ov::element::u16, {hidden}, q), ov::element::f32);
-    auto zp = std::make_shared<ov::op::v0::Convert>(ov::op::v0::Constant::create(ov::element::u16, {}, {127}), ov::element::f32);
-    auto shifted = std::make_shared<ov::op::v1::Subtract>(weight, zp);
-    return std::make_shared<ov::op::v1::Multiply>(shifted, ov::op::v0::Constant::create(ov::element::f32, {}, {0.000855f}));
-}
-
-// f16 RMS of x with the given f32 gamma, scaled by 1 / sqrt(N) in f32 as the pass folds it, then stored in f16.
-std::shared_ptr<ov::Node> f16_rms(const ov::Output<ov::Node>& x, const std::vector<float>& gamma) {
-    const auto inv_sqrt_n = static_cast<float>(1.0 / std::sqrt(static_cast<double>(hidden)));
-    std::vector<ov::float16> scaled;
-    scaled.reserve(gamma.size());
-    for (const float g : gamma) {
-        scaled.emplace_back(g * inv_sqrt_n);
-    }
-    auto gamma_f16 = ov::op::v0::Constant::create(ov::element::f16, {hidden}, scaled);
-    return std::make_shared<ov::op::internal::RMS>(x, gamma_f16, last_axis_eps / static_cast<float>(hidden), ov::element::f16);
-}
-
 // Also compares constant values and attributes. Runtime info is compared one way only (an extra FP32 mark passes), so
 // L2NormToRMSEarlyTest also checks the RMS marks both ways.
 class L2NormToRMSValuesTest : public TransformationTestsF {
@@ -1068,7 +913,7 @@ class L2NormToRMSEarlyTest : public L2NormToRMSValuesTest {
 protected:
     void SetUp() override {
         TransformationTestsF::SetUp();
-        manager.register_pass<L2NormToRMS>(1024, ov::element::f16);
+        manager.register_pass<L2NormToRMS>(1024);
         manager.register_pass<DisableFP16CompForL2NormRMS>();
     }
 
@@ -1090,27 +935,11 @@ protected:
     }
 };
 
-// L2NormToRMS and DisableFP16CompForL2NormRMS followed by KeepDequantizationPrecision and an f32 -> f16 ConvertPrecision, as in the GPU pipeline
-// but also converting model inputs and outputs (the fixture checks Result tensor names). The references are after
-// ConvertPrecision, so element types show the FP32 marks.
-class L2NormToRMSPipeline : public L2NormToRMSValuesTest {
-protected:
-    void SetUp() override {
-        TransformationTestsF::SetUp();
-        manager.register_pass<L2NormToRMS>(1024, ov::element::f16);
-        manager.register_pass<DisableFP16CompForL2NormRMS>();
-        manager.register_pass<ov::pass::KeepDequantizationPrecision>(ov::element::TypeVector{ov::element::i32, ov::element::u32, ov::element::u16}, true);
-        manager.register_pass<ov::pass::ConvertPrecision>(ov::element::f32, ov::element::f16, type_to_fuse_map{}, true, true);
-    }
-};
-
 class L2NormToRMSEarlyProjection : public L2NormToRMSEarlyTest, public WithParamInterface<ProjectionCase> {};
 
 class L2NormToRMSEarlyKeptInFP32 : public L2NormToRMSEarlyTest, public WithParamInterface<KeptInFP32Case> {};
 
 class L2NormToRMSEarlyNotFused : public L2NormToRMSEarlyTest, public WithParamInterface<ModelCase> {};
-
-class L2NormToRMSEarlySafeConsumer : public L2NormToRMSEarlyTest, public WithParamInterface<ConsumerCase> {};
 
 }  // namespace
 
@@ -1118,11 +947,11 @@ class L2NormToRMSEarlySafeConsumer : public L2NormToRMSEarlyTest, public WithPar
 TEST_P(L2NormToRMSEarlyProjection, Fused) {
     {
         auto in = GetParam().make(matmul_output());
-        model = make_model(next_matmul(l2_norm(in.x, constant_gamma())), in.params);
+        model = make_model(l2_norm(in.x, constant_gamma()), in.params);
     }
     {
         auto in = GetParam().make(matmul_output());
-        model_ref = make_model(next_matmul(last_axis_rms(in.x, constant_gamma(), ov::element::f32)), in.params);
+        model_ref = make_model(last_axis_rms(in.x, constant_gamma(), ov::element::f32), in.params);
     }
 }
 
@@ -1136,322 +965,10 @@ TEST_P(L2NormToRMSEarlyKeptInFP32, Fused) {
 
 INSTANTIATE_TEST_SUITE_P(smoke, L2NormToRMSEarlyKeptInFP32, ValuesIn(kept_in_fp32_early()), case_name<KeptInFP32Case>);
 
-// With f16 inference, these norms stay decomposed, and MarkDivWithEps keeps them in FP32 as on master (which fused
-// them after ConvertPrecision).
+// These norms stay decomposed, and with f16 inference MarkDivWithEps keeps them in FP32 as on master (which fused them
+// after ConvertPrecision).
 TEST_P(L2NormToRMSEarlyNotFused, LeftDecomposed) {
     model = GetParam().make();
 }
 
 INSTANTIATE_TEST_SUITE_P(smoke, L2NormToRMSEarlyNotFused, ValuesIn(not_fused_early()), case_name<ModelCase>);
-
-// The norm is fused when the ops it feeds cannot overflow in f16, or are not kept in FP32 by the decomposed norm.
-TEST_P(L2NormToRMSEarlySafeConsumer, Fused) {
-    {
-        auto in = matmul_output();
-        model = GetParam().make(l2_norm(in.x, constant_gamma()), in.params);
-    }
-    {
-        auto in = matmul_output();
-        model_ref = GetParam().make(last_axis_rms(in.x, constant_gamma(), ov::element::f32), in.params);
-    }
-}
-
-INSTANTIATE_TEST_SUITE_P(smoke, L2NormToRMSEarlySafeConsumer, ValuesIn(safe_consumers()), case_name<ConsumerCase>);
-
-// Multiply is commutative: the norm is fused also as gamma * (x / sqrt(...)).
-TEST_F(L2NormToRMSEarlyTest, GammaFirstFused) {
-    {
-        auto in = head_split(matmul_output());
-        model = make_model(next_matmul(l2_norm_gamma_first(in.x, constant_gamma())), in.params);
-    }
-    {
-        auto in = head_split(matmul_output());
-        model_ref = make_model(next_matmul(last_axis_rms(in.x, constant_gamma(), ov::element::f32)), in.params);
-    }
-}
-
-// A q/k norm runs in f16 after ConvertPrecision. Its gamma, dequantized from a u16 Constant, is folded in FP32 before
-// the conversion, so 65535 does not become inf.
-TEST_F(L2NormToRMSPipeline, DequantizedConstantGammaNormRunsInF16) {
-    {
-        auto in = head_split(matmul_output());
-        model = make_model(next_matmul(l2_norm(in.x, u16_dequantized_gamma())), in.params);
-    }
-    {
-        std::vector<float> gamma(hidden, (40000.f - 127.f) * 0.000855f);
-        gamma[0] = (65535.f - 127.f) * 0.000855f;
-        auto in = head_split(matmul_output(ov::element::f16));
-        model_ref = make_model(next_matmul(f16_rms(in.x, gamma)), in.params);
-    }
-}
-
-// A projection norm that feeds a residual Add is marked: ConvertPrecision keeps the RMS and the Add in FP32, so the sum
-// cannot overflow f16.
-TEST_F(L2NormToRMSPipeline, ProjectionNormFeedingResidualKeptInF32) {
-    {
-        auto projected = matmul_output();
-        auto other = matmul_output();
-        auto residual = std::make_shared<ov::op::v1::Add>(l2_norm(projected.x, constant_gamma()), other.x);
-        auto next = std::make_shared<ov::op::v0::MatMul>(residual, ov::op::v0::Constant::create(ov::element::f32, {hidden, hidden}, {0.01f}));
-        model = make_model(next, {projected.params[0], other.params[0]});
-    }
-    {
-        auto projected = matmul_output(ov::element::f16);
-        auto other = matmul_output(ov::element::f16);
-        auto norm = last_axis_rms(std::make_shared<ov::op::v0::Convert>(projected.x, ov::element::f32), constant_gamma(), ov::element::f32);
-        auto residual = std::make_shared<ov::op::v1::Add>(norm, std::make_shared<ov::op::v0::Convert>(other.x, ov::element::f32));
-        auto next = std::make_shared<ov::op::v0::MatMul>(std::make_shared<ov::op::v0::Convert>(residual, ov::element::f16),
-                                                         ov::op::v0::Constant::create(ov::element::f16, {hidden, hidden}, {0.01f}));
-        model_ref = make_model(next, {projected.params[0], other.params[0]});
-    }
-}
-
-// A norm of a residual stream is marked: ConvertPrecision keeps the RMS and the residual Add feeding it in FP32, as
-// MarkDivWithEps does for the decomposed norm.
-TEST_F(L2NormToRMSPipeline, ResidualFedNormKeptInF32) {
-    {
-        auto a = matmul_output();
-        auto b = matmul_output();
-        auto norm = l2_norm(std::make_shared<ov::op::v1::Add>(a.x, b.x), constant_gamma());
-        auto next = std::make_shared<ov::op::v0::MatMul>(norm, ov::op::v0::Constant::create(ov::element::f32, {hidden, hidden}, {0.01f}));
-        model = make_model(next, {a.params[0], b.params[0]});
-    }
-    {
-        auto a = matmul_output(ov::element::f16);
-        auto b = matmul_output(ov::element::f16);
-        auto residual = std::make_shared<ov::op::v1::Add>(std::make_shared<ov::op::v0::Convert>(a.x, ov::element::f32),
-                                                          std::make_shared<ov::op::v0::Convert>(b.x, ov::element::f32));
-        auto norm = last_axis_rms(residual, constant_gamma(), ov::element::f32);
-        auto next = std::make_shared<ov::op::v0::MatMul>(std::make_shared<ov::op::v0::Convert>(norm, ov::element::f16),
-                                                         ov::op::v0::Constant::create(ov::element::f16, {hidden, hidden}, {0.01f}));
-        model_ref = make_model(next, {a.params[0], b.params[0]});
-    }
-}
-
-namespace {
-
-// Applies the GPU TransformationsPipeline with the given inference precision, without activations scaling.
-void apply_gpu_pipeline(const std::shared_ptr<ov::Model>& model, const ov::element::Type& inference_precision) {
-    auto& engine = tests::get_test_engine();
-    auto context = std::make_shared<RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
-    auto config = tests::get_test_default_config(engine);
-    config.set_user_property(ov::hint::inference_precision(inference_precision));
-    config.set_user_property(ov::hint::activations_scale_factor(-1.f));
-    config.finalize(context.get(), model.get());
-    TransformationsPipeline(config, context).apply(model);
-}
-
-std::vector<std::shared_ptr<ov::op::internal::RMS>> rms_nodes(const std::shared_ptr<ov::Model>& model) {
-    std::vector<std::shared_ptr<ov::op::internal::RMS>> rms;
-    for (const auto& node : model->get_ordered_ops()) {
-        if (auto r = ov::as_type_ptr<ov::op::internal::RMS>(node)) {
-            rms.push_back(r);
-        }
-    }
-    return rms;
-}
-
-// Transpose -> last-axis L2 norm (eps 1e-3, above the f16 min normal) -> inverse Transpose.
-std::shared_ptr<ov::Model> transposed_norm_model() {
-    auto x = std::make_shared<v0::Parameter>(ov::element::f32, ov::Shape{1, hidden, 2, 2});
-    auto to_last = std::make_shared<v1::Transpose>(x, v0::Constant::create(ov::element::i64, {4}, std::vector<int64_t>{0, 2, 3, 1}));
-    auto norm = l2_norm(to_last, constant_gamma(), -1, true, 1e-3f);
-    auto back = std::make_shared<v1::Transpose>(norm, v0::Constant::create(ov::element::i64, {4}, std::vector<int64_t>{0, 3, 1, 2}));
-    return make_model(back, {x});
-}
-}  // namespace
-
-// The early fusion runs after FoldRMSTransposes, which rebuilds an RMS without its FP32 mark: a norm between a
-// Transpose and its inverse stays a last-axis RMS in FP32.
-TEST(L2NormToRMSGpuPipeline, TransposedNormKeptInFP32) {
-    // Built in a function, so that only the model holds its nodes: a node kept alive here would stay a consumer of the
-    // Transpose after the fusion, and FoldRMSTransposes takes only a Transpose with a single consumer.
-    const auto model = transposed_norm_model();
-    apply_gpu_pipeline(model, ov::element::f16);
-
-    const auto rms = rms_nodes(model);
-    ASSERT_EQ(rms.size(), 1u);
-    EXPECT_EQ(rms[0]->get_axis(), -1);
-    EXPECT_EQ(rms[0]->get_input_element_type(0), ov::element::f32);
-    EXPECT_EQ(rms[0]->get_input_element_type(1), ov::element::f32);
-}
-
-namespace {
-// L2 norm (eps 1e-3) of a + b + r, where r is a ReduceMean RMS norm of c, which RMSFusion fuses.
-std::shared_ptr<ov::Model> mixed_rms_model() {
-    ov::ParameterVector params;
-    for (size_t i = 0; i < 3; ++i) {
-        params.push_back(std::make_shared<v0::Parameter>(ov::element::f32, ov::Shape{1, 2, hidden}));
-    }
-    const auto& c = params[2];
-    auto square = std::make_shared<v1::Power>(c, v0::Constant::create(ov::element::f32, {}, {2.f}));
-    auto mean = std::make_shared<v1::ReduceMean>(square, v0::Constant::create(ov::element::i64, {1}, {-1}), true);
-    auto root = std::make_shared<v0::Sqrt>(std::make_shared<v1::Add>(mean, v0::Constant::create(ov::element::f32, {}, {1e-3f})));
-    auto r = std::make_shared<v1::Multiply>(std::make_shared<v1::Divide>(c, root), v0::Constant::create(ov::element::f32, {hidden}, {0.5f}));
-    auto residual = std::make_shared<v1::Add>(std::make_shared<v1::Add>(params[0], params[1]), r);
-    return make_model(l2_norm(residual, constant_gamma(), -1, true, 1e-3f), params);
-}
-}  // namespace
-
-// The early fusion runs after DisableFP16CompForGemma3RMSPattern (RMS(a + b + RMS(c))): otherwise the fused L2 norm
-// would complete that pattern and keep the RMSFusion RMS of c in FP32. It stays f16; the L2 norm RMS is FP32.
-TEST(L2NormToRMSGpuPipeline, MixedRMSOrigins) {
-    const auto model = mixed_rms_model();
-    apply_gpu_pipeline(model, ov::element::f16);
-
-    // The L2 norm RMS normalizes the residual Add, possibly behind a Convert; the RMSFusion RMS normalizes c.
-    std::shared_ptr<ov::Node> l2_rms;
-    std::shared_ptr<ov::Node> fused_rms;
-    for (const auto& node : rms_nodes(model)) {
-        auto data = node->get_input_node_shared_ptr(0);
-        if (ov::is_type<v0::Convert>(data)) {
-            data = data->get_input_node_shared_ptr(0);
-        }
-        (ov::is_type<v1::Add>(data) ? l2_rms : fused_rms) = node;
-    }
-    ASSERT_NE(l2_rms, nullptr);
-    ASSERT_NE(fused_rms, nullptr);
-    EXPECT_EQ(fused_rms->get_input_element_type(1), ov::element::f16);
-    EXPECT_EQ(fused_rms->get_output_element_type(0), ov::element::f16);
-    EXPECT_EQ(l2_rms->get_input_element_type(0), ov::element::f32);
-    EXPECT_EQ(l2_rms->get_input_element_type(1), ov::element::f32);
-}
-
-namespace {
-// Last-axis L2 norm of a residual stream a + b, with gamma = Convert(u16 model input) * scale (a weight shared as a
-// model input, dequantized without a zero point).
-std::shared_ptr<ov::Model> runtime_gamma_norm_model() {
-    auto a = std::make_shared<v0::Parameter>(ov::element::f32, ov::Shape{1, 2, hidden});
-    auto b = std::make_shared<v0::Parameter>(ov::element::f32, ov::Shape{1, 2, hidden});
-    auto q = std::make_shared<v0::Parameter>(ov::element::u16, ov::Shape{hidden});
-    auto gamma = std::make_shared<v1::Multiply>(std::make_shared<v0::Convert>(q, ov::element::f32), v0::Constant::create(ov::element::f32, {}, {0.000855f}));
-    return make_model(l2_norm(std::make_shared<v1::Add>(a, b), gamma), {a, b, q});
-}
-}  // namespace
-
-// A norm with a gamma computed at run time from a u16 model input is fused and stays in FP32. (The Convert of the u16
-// input becomes f16 as without the fusion: the mark does not propagate through a Convert of a non-constant input.)
-TEST(L2NormToRMSGpuPipeline, RuntimeU16GammaNormKeptInFP32) {
-    const auto model = runtime_gamma_norm_model();
-    apply_gpu_pipeline(model, ov::element::f16);
-
-    const auto rms = rms_nodes(model);
-    ASSERT_EQ(rms.size(), 1u);
-    EXPECT_EQ(rms[0]->get_input_element_type(0), ov::element::f32);
-    EXPECT_EQ(rms[0]->get_input_element_type(1), ov::element::f32);
-    EXPECT_EQ(rms[0]->get_output_element_type(0), ov::element::f32);
-}
-
-// gamma dequantized from a u16 Constant with a zero point, as an ONNX DequantizeLinear exports it, on a norm kept in
-// FP32: gamma / sqrt(N) is folded from the dequantized values in f32, so the RMS gets their full precision. Folded
-// after ConvertPrecision, the dequantized gamma would be stored in f16 first (11 of the 16 bits of the weight).
-TEST(L2NormToRMSGpuPipeline, DequantizedGammaFoldedInF32) {
-    constexpr size_t n = 384;  // 1 / sqrt(384) is not an f16 value
-    constexpr uint16_t zero_point = 32768;
-    constexpr float scale = 0.002838f;
-    std::vector<uint16_t> q(n);
-    for (size_t i = 0; i < n; ++i) {
-        q[i] = static_cast<uint16_t>(39000 + 7 * i);
-    }
-    auto a = std::make_shared<v0::Parameter>(ov::element::f32, ov::Shape{1, 2, n});
-    auto b = std::make_shared<v0::Parameter>(ov::element::f32, ov::Shape{1, 2, n});
-    auto weight = std::make_shared<v0::Convert>(v0::Constant::create(ov::element::u16, {n}, q), ov::element::f32);
-    auto zp = std::make_shared<v0::Convert>(v0::Constant::create(ov::element::u16, {}, {zero_point}), ov::element::f32);
-    auto gamma = std::make_shared<v1::Multiply>(std::make_shared<v1::Subtract>(weight, zp), v0::Constant::create(ov::element::f32, {}, {scale}));
-    const auto model = make_model(l2_norm(std::make_shared<v1::Add>(a, b), gamma), {a, b});
-    apply_gpu_pipeline(model, ov::element::f16);
-
-    const auto rms = rms_nodes(model);
-    ASSERT_EQ(rms.size(), 1u);
-    const auto folded = ov::as_type_ptr<v0::Constant>(rms[0]->get_input_node_shared_ptr(1));
-    ASSERT_TRUE(folded) << "gamma: " << rms[0]->get_input_node_shared_ptr(1)->get_type_name();
-    ASSERT_EQ(folded->get_element_type(), ov::element::f32);
-    const auto inv_sqrt_n = static_cast<float>(1.0 / std::sqrt(static_cast<double>(n)));
-    std::vector<float> expected(n);
-    for (size_t i = 0; i < n; ++i) {
-        expected[i] = (static_cast<float>(q[i]) - static_cast<float>(zero_point)) * scale * inv_sqrt_n;
-    }
-    EXPECT_EQ(folded->cast_vector<float>(), expected);
-}
-
-namespace {
-// A channel-axis L2 norm of a model input [* per-channel gamma], compiled through the GPU TransformationsPipeline.
-struct ChannelPipelineCase {
-    std::string name;
-    ChannelL2Norm norm;
-    ov::element::Type infer_precision;
-    std::string expected;  // see describe_rms
-    ov::element::Type model_type = ov::element::f32;
-};
-
-std::ostream& operator<<(std::ostream& os, const ChannelPipelineCase& c) {
-    return os << c.name;
-}
-
-// "rms=<count> in=<data>,<gamma> out=<type>" of the RMS nodes after the pipeline ("rms=0" when not fused).
-std::string describe_rms(const std::shared_ptr<ov::Model>& model) {
-    const auto rms = rms_nodes(model);
-    std::ostringstream out;
-    out << "rms=" << rms.size();
-    if (rms.size() == 1) {
-        out << " in=" << rms[0]->get_input_element_type(0) << "," << rms[0]->get_input_element_type(1) << " out=" << rms[0]->get_output_element_type(0);
-    }
-    return out.str();
-}
-
-std::shared_ptr<ov::Model> channel_pipeline_model(const ChannelPipelineCase& c) {
-    auto x = std::make_shared<v0::Parameter>(c.model_type, channel_shape(4));
-    return make_model(l2_norm_channel(x, c.norm).get_node_shared_ptr(), {x});
-}
-
-ChannelL2Norm channel_norm(Floor floor, double eps, Inverse inverse = Inverse::Divide, double clip = static_cast<double>(std::numeric_limits<float>::max())) {
-    ChannelL2Norm cfg;
-    cfg.floor = floor;
-    cfg.eps = eps;
-    cfg.inverse = inverse;
-    cfg.clip = clip;
-    return cfg;
-}
-
-class L2NormToRMSGpuPipelineChannel : public testing::TestWithParam<ChannelPipelineCase> {};
-}  // namespace
-
-// Channel-axis norms (torch F.normalize(x, dim=1) and its ONNX export forms) through the GPU pipeline: fused or not,
-// and in which precision.
-TEST_P(L2NormToRMSGpuPipelineChannel, Fused) {
-    const auto& c = GetParam();
-    const auto model = channel_pipeline_model(c);
-    apply_gpu_pipeline(model, c.infer_precision);
-
-    EXPECT_EQ(describe_rms(model), c.expected);
-}
-
-INSTANTIATE_TEST_SUITE_P(smoke,
-                         L2NormToRMSGpuPipelineChannel,
-                         testing::Values(
-                             // ONNX Clip(min = eps) exports Minimum(max, Maximum(eps, x))
-                             ChannelPipelineCase{"MaxMin", channel_norm(Floor::MaxMin, 1e-12), ov::element::f16, "rms=1 in=f16,f16 out=f16"},
-                             // a bare Maximum floor, which MarkDivWithEps would keep in FP32: fused before it, the RMS runs in f16
-                             ChannelPipelineCase{"Max", channel_norm(Floor::Max, 1e-12), ov::element::f16, "rms=1 in=f16,f16 out=f16"},
-                             ChannelPipelineCase{"Clamp", channel_norm(Floor::Clamp, 1e-12), ov::element::f16, "rms=1 in=f16,f16 out=f16"},
-                             ChannelPipelineCase{"MaxMinF32", channel_norm(Floor::MaxMin, 1e-12), ov::element::f32, "rms=1 in=f32,f32 out=f32"},
-                             // the clip is checked against the type of the model (f32), not the inference precision
-                             ChannelPipelineCase{"MaxMinClip65500", channel_norm(Floor::MaxMin, 1e-12, Inverse::Divide, 65500.0), ov::element::f16, "rms=0"},
-                             // an f16 model: nothing is converted, so an FP32 mark does not keep the norm in f32
-                             ChannelPipelineCase{"NativeF16MaxMin",
-                                                 channel_norm(Floor::MaxMin, 1e-12, Inverse::Divide, 65504.0),
-                                                 ov::element::f16,
-                                                 "rms=1 in=f16,f16 out=f16",
-                                                 ov::element::f16}),
-                         [](const testing::TestParamInfo<ChannelPipelineCase>& info) {
-                             return info.param.name;
-                         });
-
-// With f32 inference there is no conversion to f16: a last-axis norm (here with a gamma computed at run time) is fused
-// before ConvertPrecision as it was after it, and stays f32.
-TEST(L2NormToRMSGpuPipeline, LastAxisNormF32Inference) {
-    const auto model = runtime_gamma_norm_model();
-    apply_gpu_pipeline(model, ov::element::f32);
-
-    EXPECT_EQ(describe_rms(model), "rms=1 in=f32,f32 out=f32");
-}

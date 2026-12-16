@@ -1290,7 +1290,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         // Fuses L2 norms and keeps the last-axis RMS in FP32 as MarkDivWithEps keeps the decomposed norm, except q/k
         // norms, which run in f16. After FoldRMSTransposes (rebuilds an RMS without the mark) and the Gemma3 marker
         // (would also mark an RMSFusion RMS feeding the residual of a fused L2 norm).
-        manager.register_pass<ov::intel_gpu::L2NormToRMS>(device_info.max_work_group_size, infer_precision);
+        manager.register_pass<ov::intel_gpu::L2NormToRMS>(device_info.max_work_group_size);
         manager.register_pass<ov::intel_gpu::DisableFP16CompForL2NormRMS>();
         const bool keep_precision_sensitive_in_fp32_1 = true;
         const bool convert_input_output_precision = false;
