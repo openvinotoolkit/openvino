@@ -458,11 +458,19 @@ TEST_P(KeptSDPAPatternTest, ATTNPresetMatchesKeptSDPANode) {
     EXPECT_GE(count_groups_with_tag(ens, "attn"), 2u);
 }
 
+// Attention blocks require a mask input, so an SDPA without one must not be isolated
+TEST(SDPAPatternMatcherTest, SDPADoesNotMatchKeptSDPAWithoutMask) {
+    auto model =
+        build_kept_sdpa_model(/*num_layers=*/2, /*with_mask=*/false, /*with_scale=*/false, /*with_v_restore=*/true);
+    auto cfg = make_cfg({{"NPUW_ONLINE_PIPELINE", "REP"}, {"NPUW_ONLINE_ISOLATE", "P:SDPA/attn"}});
+    auto ens = ov::npuw::online::buildPartitioning(model, cfg);
+
+    EXPECT_EQ(count_groups_with_tag(ens, "attn"), 0u);
+}
+
 INSTANTIATE_TEST_SUITE_P(SDPAInputsAndVRestore,
                          KeptSDPAPatternTest,
-                         ::testing::Values(std::make_tuple(false, false, false),
-                                           std::make_tuple(false, false, true),
-                                           std::make_tuple(true, false, false),
+                         ::testing::Values(std::make_tuple(true, false, false),
                                            std::make_tuple(true, false, true),
                                            std::make_tuple(true, true, false),
                                            std::make_tuple(true, true, true)),
