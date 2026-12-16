@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 242,
+  "total": 243,
   "entries": [
     {
       "investigation_id": "2026-09-23-19-32-29-000-35899229472",
@@ -2477,6 +2477,17 @@
       "category": "Infrastructure",
       "signature_hash": "20bacf1a347a0b94",
       "commit_sha": "6d8e384e361095774ea41f703f26282aba5c7418"
+    },
+    {
+      "investigation_id": "2026-12-16-12-10-31-749-49788650542",
+      "run_id": "49788650542",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49788650542",
+      "workflow_name": "Android",
+      "timestamp": "2026-12-16T12:10:31Z",
+      "title": "Build jobs fail to store artifacts: No space left on device on shared build-artifacts mount",
+      "category": "Infrastructure",
+      "signature_hash": "20bacf1a347a0b94",
+      "commit_sha": "5fc37d6390f962a7fc3982850904b2914361eb60"
     }
   ]
 }

@@ -1,0 +1,51 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-16-12-10-31-749-49788650542",
+  "timestamp": "2026-12-16T12:10:31Z",
+  "run_id": "49788650542",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49788650542",
+  "workflow_name": "Android",
+  "commit_sha": "5fc37d6390f962a7fc3982850904b2914361eb60",
+  "pr_number": "41003",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41003",
+  "author": "azhai219",
+  "category": "Infrastructure",
+  "title": "Build jobs fail to store artifacts: No space left on device on shared build-artifacts mount",
+  "signature": "Failed to copy build artifacts: [Errno 28] No space left on device on shared build-artifacts mount|Infrastructure",
+  "signature_hash": "20bacf1a347a0b94",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build x64",
+      "conclusion": "failure",
+      "symptom": "Compile and package succeeded; 'Store artifacts to a shared drive' fails with ENOSPC when creating the per-product directory on the build-artifacts share"
+    },
+    {
+      "name": "Build arm64",
+      "conclusion": "failure",
+      "symptom": "Compile and package succeeded; 'Store artifacts to a shared drive' fails with ENOSPC on the same share, then an unhandled FileNotFoundError for workflow_link.txt"
+    },
+    {
+      "name": "ci/gha_overall_status_android",
+      "conclusion": "failure",
+      "symptom": "'Check status of all jobs' exits 1 because Build x64 and Build arm64 failed"
+    }
+  ],
+  "key_errors": [
+    "12-16-2026 11:59:06 __main__ ERROR Failed to copy /__w/openvino/openvino/build/openvino_package.tar.gz: [Errno 28] No space left on device: '/mount/build-artifacts/dldt/master/commit/5fc37d6390f962a7fc3982850904b2914361eb60/public_android_arm64_release'",
+    "12-16-2026 11:59:42 __main__ ERROR Failed to copy /__w/openvino/openvino/build/openvino_package.tar.gz: [Errno 28] No space left on device: '/mount/build-artifacts/dldt/master/commit/5fc37d6390f962a7fc3982850904b2914361eb60/public_android_x64_release'",
+    "Traceback (most recent call last): File \".../store_artifacts/store_artifacts.py\", line 138, in main: with open(workflow_link_file, 'w') as file:",
+    "FileNotFoundError: [Errno 2] No such file or directory: '/mount/build-artifacts/dldt/master/commit/5fc37d6390f962a7fc3982850904b2914361eb60/public_android_x64_release/workflow_link.txt'"
+  ],
+  "root_cause": "Both Android build jobs compiled and packaged successfully (openvino_package.tar.gz, openvino_tests.tar.gz and manifest.yml were read and checksummed). Only the 'Store artifacts to a shared drive' step failed. Every copy failed with ENOSPC on the destination directory path, which suggests the failure occurred at storage.mkdir() before any file was written. The shared build-artifacts share (/mount/build-artifacts) therefore had no space or quota left at 11:59 UTC. The build runner's df at 11:53 showed 546G free on the /mount overlay, but that is the runner's local disk and does not measure the artifact share, and no free-space figure for the share was logged at store time. store_artifacts.py does not guard the workflow_link.txt write, so the storage failure surfaces as an unhandled FileNotFoundError traceback. The failure is an infrastructure capacity issue, not caused by PR #41003, whose changes are limited to src/plugins/intel_cpu (2 files, +45/-1). The same signature has now been recorded 8 times since 2026-11-04 across Android, Linux and Windows workflows, 4 of them on 2026-12-16 including this run.",
+  "reproduction_steps": "N/A",
+  "recommended_actions": [
+    "Infrastructure: check free space, inode count and quota of /mount/build-artifacts (dldt/master/commit/*) and free space by applying the artifact retention policy to old commit directories",
+    "Infrastructure: add usage alerting on the build-artifacts share so ENOSPC is caught before builds fail",
+    "Re-run the failed Android build jobs for commit 5fc37d6 once the share has free space",
+    "CI tooling: in .github/actions/store_artifacts/store_artifacts.py, check free space before copying and guard the workflow_link.txt write so a storage failure reports one clear error instead of an unhandled traceback",
+    "Escalate to the CI infrastructure owners: this signature has recurred across several workflows since 2026-11-04"
+  ],
+  "prevention_strategies": "Set a retention policy and quota for the build-artifacts share with alerts at a usage threshold. Add a preflight free-space check in store_artifacts before any copy. Make store_artifacts fail with one explicit message when the share is full.",
+  "historical_context": "Pattern 20bacf1a347a0b94 (first seen 2026-11-04T22:24:44Z) has recurred 7 times before this run, including Android x64/arm64 (run 49780679389, 2026-12-16T11:19:26Z), Linux Ubuntu 22.04 ARM64 cross-compilation (run 49780679499, 2026-12-16T11:32:52Z), Linux Ubuntu 24.04 (run 49780679642, 2026-12-16T11:56:08Z) and earlier Windows and Linux runs on 2026-11-04 (runs 41921791285, 41921791744, 41921791947, 41921789891). No root-cause fix is recorded in the pattern or investigation history."
+}
