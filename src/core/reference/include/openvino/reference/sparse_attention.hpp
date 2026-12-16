@@ -77,8 +77,13 @@ void sparse_attention(const T* q,
                     // An id outside [0, S / R] selects no key; skipping it also keeps b * R from overflowing.
                     if (b < 0 || b > static_cast<int64_t>(S / R))
                         continue;
-                    for (size_t t = 0; t < R; t++)
-                        add(b * static_cast<int64_t>(R) + static_cast<int64_t>(t));
+                    // Stop at the last visible key, so a huge key_block_size cannot cause unbounded work.
+                    const int64_t first = b * static_cast<int64_t>(R);
+                    if (first > limit)
+                        continue;
+                    const int64_t count = std::min<int64_t>(static_cast<int64_t>(R), limit - first + 1);
+                    for (int64_t t = 0; t < count; t++)
+                        add(first + t);
                 }
                 if (causal && p >= 0)
                     for (int64_t c = (p + 1) / static_cast<int64_t>(R) * static_cast<int64_t>(R); c <= p; c++)
@@ -100,11 +105,14 @@ void sparse_attention(const T* q,
                     x = std::exp(x - mx);
                     den += x;
                 }
+                // Normalize before multiplying by V, so the sum cannot overflow when the result is representable.
+                for (auto& x : logits)
+                    x = den > 0.0f ? x / den : 0.0f;
                 for (size_t d = 0; d < Ev; d++) {
                     float acc = 0.0f;
                     for (size_t i = 0; i < cells.size(); i++)
                         acc += logits[i] * static_cast<float>(v[((n * Hkv + hkv) * S + pad + cells[i]) * Ev + d]);
-                    o[d] = static_cast<T>(den > 0.0f ? acc / den : 0.0f);
+                    o[d] = static_cast<T>(acc);
                 }
             }
         }

@@ -7,6 +7,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <limits>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -423,6 +424,57 @@ SparseAttentionParams case_c(element::Type type, const std::vector<float>& expec
             ""};
 }
 
+// D: two selected keys with equal logits and V near the f32 maximum. The result (2e38) is representable, so the
+// reference must normalize the weights before multiplying by V instead of dividing an overflowed sum.
+SparseAttentionParams case_d() {
+    return {"D_large_v",
+            element::f32,
+            element::i64,
+            {1, 1, 1, 1},
+            {1, 1, 2, 1},
+            {1, 1, 2, 1},
+            {1, 1, 1, 1},
+            {0.0f},
+            {0.0f, 0.0f},
+            {2e38f, 2e38f},
+            {0},
+            {1},
+            {2},
+            1.0f,
+            {},
+            2,
+            1,
+            false,
+            {2e38f},
+            false,
+            ""};
+}
+
+// E: one key and key_block_size INT64_MAX. Block 0 holds only that key, so the work must stay bounded by it.
+SparseAttentionParams case_e() {
+    return {"E_huge_key_block",
+            element::f32,
+            element::i64,
+            {1, 1, 1, 1},
+            {1, 1, 1, 1},
+            {1, 1, 1, 1},
+            {1, 1, 1, 1},
+            {0.5f},
+            {0.25f},
+            {3.0f},
+            {0},
+            {1},
+            {1},
+            std::nullopt,
+            {},
+            std::numeric_limits<int64_t>::max(),
+            1,
+            false,
+            {3.0f},
+            false,
+            ""};
+}
+
 std::vector<SparseAttentionParams> generateSparseAttentionParams() {
     std::vector<SparseAttentionParams> params{case_a(element::f32, element::i32, a_expected_f32),
                                               case_a(element::f16, element::i32, a_expected_f16),
@@ -431,7 +483,9 @@ std::vector<SparseAttentionParams> generateSparseAttentionParams() {
                                               case_b(element::f16, b_expected_f16),
                                               case_c(element::f32, c_expected_f32),
                                               case_c(element::f16, c_expected_f16),
-                                              case_c(element::bf16, c_expected_bf16)};
+                                              case_c(element::bf16, c_expected_bf16),
+                                              case_d(),
+                                              case_e()};
     auto dynamic = case_a(element::f32, element::i64, a_expected_f32);
     dynamic.dynamic = true;
     params.push_back(dynamic);
