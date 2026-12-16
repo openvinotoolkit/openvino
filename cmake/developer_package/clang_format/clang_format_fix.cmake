@@ -7,6 +7,8 @@ function(style_apply_file INPUT_FILE)
         OUTPUT_VARIABLE STYLE_CHECK_RESULT)
 endfunction()
 
+file(STRINGS "${INPUT_FILES_LIST}" INPUT_FILES)
+
 foreach(source_file IN LISTS INPUT_FILES)
     set(exclude FALSE)
     foreach(pattern IN LISTS EXCLUDE_PATTERNS)

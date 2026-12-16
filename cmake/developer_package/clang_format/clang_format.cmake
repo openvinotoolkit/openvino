@@ -105,11 +105,16 @@ function(ov_add_clang_format_target TARGET_NAME)
         DEPENDS ${all_output_files}
         COMMENT "[clang-format] ${TARGET_NAME}")
 
+    # Passing the sources on the command line exceeds the Windows command-line length limit for large targets.
+    set(input_sources_file "${CMAKE_CURRENT_BINARY_DIR}/clang_format/${TARGET_NAME}_fix_sources.txt")
+    string(REPLACE ";" "\n" input_sources_content "${all_input_sources}")
+    file(WRITE "${input_sources_file}" "${input_sources_content}")
+
     add_custom_target(${TARGET_NAME}_fix
         COMMAND
         "${CMAKE_COMMAND}"
         -D "CLANG_FORMAT=${CLANG_FORMAT}"
-        -D "INPUT_FILES=${all_input_sources}"
+        -D "INPUT_FILES_LIST=${input_sources_file}"
         -D "EXCLUDE_PATTERNS=${CLANG_FORMAT_EXCLUDE_PATTERNS}"
         -P "${OpenVINODeveloperScripts_DIR}/clang_format/clang_format_fix.cmake"
         DEPENDS
