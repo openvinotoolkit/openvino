@@ -1,0 +1,42 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-16-00-40-00-000-49671064848",
+  "timestamp": "2026-12-16T00:40:00Z",
+  "run_id": "49671064848",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49671064848",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "39987",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/39987",
+  "author": "yasharth-0910",
+  "category": "Dependencies",
+  "title": "ONNX Python backend tests fail: XPASS(strict) on bfloat16/float16 Attention, Celu, Compress, Einsum, OneHot, ReverseSequence, Unique with onnx 1.23.2",
+  "signature": "xpass strict onnx backend bfloat16 float16 attention celu compress einsum onehot reversesequence unique|Dependencies",
+  "signature_hash": "6832b11d6729e982",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "Python unit tests / Python unit tests",
+      "conclusion": "failure",
+      "symptom": "Python ONNX operators tests: 19 failed, 3 xpassed; strict xfail markers for bfloat16/float16 tests now pass (XPASS(strict))"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Aggregate status check failed because the Python unit tests job failed"
+    }
+  ],
+  "key_errors": [
+    "FAILED install/tests/onnx/tests/tests_python/test_backend.py::OnnxBackendNodeModelTest::test_attention_3d_causal_bf16_cpu - [XPASS(strict)] OV ONNX FE Attention accuracy mismatch for bfloat16 and local/sliding-window variants exposed by ONNX 1.23",
+    "FAILED ...::test_celu_bfloat16_cpu - [XPASS(strict)] OV ONNX FE Celu-28 conversion fails for bfloat16/float16 inputs (ONNX opset 28)",
+    "FAILED ...::test_einsum_transpose_bfloat16_cpu - [XPASS(strict)] bfloat16 data-type handling / accuracy mismatch exposed by ONNX 1.23 (Compress, Einsum, OneHot, ReverseSequence, Unique)",
+    "= 19 failed, 1861 passed, 173 skipped, 2033 deselected, 465 xfailed, 3 xpassed, 11 warnings in 85.39s (0:01:25) ="
+  ],
+  "root_cause": "The ONNX backend test suite marks a set of bfloat16/float16 tests (Attention, Celu-28, Compress, Einsum, OneHot, ReverseSequence, Unique) as strict xfail with reasons citing ONNX 1.23. In this run they all pass (XPASS), and strict xfail turns an unexpected pass into a failure. The job installed unpinned onnx (onnx-1.23.2, ml_dtypes-0.7.0), so test-environment behaviour changed relative to when the xfail list was written. The PR changes only intel_cpu scaled_attn.cpp and an ARM test, so it is unrelated; the same failure should hit any PR until the xfail list is updated.",
+  "reproduction_steps": "pip install onnx==1.23.2 and run pytest install/tests/onnx/tests/tests_python/test_backend.py against the built OpenVINO wheel; or run the Python ONNX operators tests step of the Linux workflow.",
+  "recommended_actions": [
+    "Remove the now-passing tests from the strict xfail lists in the ONNX FE Python backend tests or make them non-strict",
+    "Pin onnx in the ONNX FE test requirements to avoid silent behaviour changes"
+  ],
+  "prevention_strategies": "Pin onnx and ml_dtypes versions used in ONNX FE tests; use non-strict xfail for dependency-sensitive tests.",
+  "historical_context": "Related to earlier XPASS(strict) ONNX backend failure with onnx 1.22 (pattern dfef425ba2a21c05); first occurrence of this signature."
+}
