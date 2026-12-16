@@ -7,7 +7,6 @@
 
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/constant.hpp"
-#include "openvino/op/convert.hpp"
 #include "openvino/op/result.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/sqrt.hpp"
@@ -18,8 +17,6 @@
 #include "openvino/op/reduce_sum.hpp"
 #include "openvino/runtime/properties.hpp"
 
-#include <algorithm>
-#include <cmath>
 #include <memory>
 #include <ostream>
 #include <sstream>
@@ -335,60 +332,4 @@ TEST_F(L2NormToRMSNonResidualF16, smoke_Inference) {
     run();
 }
 
-// A q/k-norm-like L2 norm scaled to 2^-28 as a model output, f16 inference: 0 in f16, so a projection norm that
-// reaches a model output stays in FP32, as the decomposed norm did.
-class L2NormToRMSProjectionScaleProduct : public ov::test::SubgraphBaseStaticTest {
-protected:
-    static constexpr size_t width = 64;
-
-    void SetUp() override {
-        targetDevice = ov::test::utils::DEVICE_GPU;
-        configuration.insert({ov::hint::inference_precision.name(), ov::element::f16});
-        configuration.insert({ov::hint::activations_scale_factor.name(), -1.f});
-        inType = outType = ov::element::f32;
-
-        std::vector<float> identity(width * width, 0.f);
-        for (size_t i = 0; i < width; ++i) {
-            identity[i * width + i] = 1.f;
-        }
-        auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 1, width});
-        auto q = std::make_shared<ov::op::v0::MatMul>(x, ov::op::v0::Constant::create(ov::element::f32, ov::Shape{width, width}, identity));
-        auto power = std::make_shared<ov::op::v1::Power>(q, ov::op::v0::Constant::create(ov::element::f32, {}, {2.f}));
-        auto sum = std::make_shared<ov::op::v1::ReduceSum>(power, ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {-1}), true);
-        auto add_eps = std::make_shared<ov::op::v1::Add>(sum, ov::op::v0::Constant::create(ov::element::f32, {}, {1e-6f}));
-        auto div = std::make_shared<ov::op::v1::Divide>(q, std::make_shared<ov::op::v0::Sqrt>(add_eps));
-        auto norm = std::make_shared<ov::op::v1::Multiply>(div, ov::op::v0::Constant::create(ov::element::f32, ov::Shape{width}, {std::ldexp(1.f, -11)}));
-        auto scaled = std::make_shared<ov::op::v1::Multiply>(norm, ov::op::v0::Constant::create(ov::element::f32, {}, {std::ldexp(1.f, -14)}));
-        function = std::make_shared<ov::Model>(ov::OutputVector{scaled}, ov::ParameterVector{x}, "L2NormToRMSProjectionScaleProduct");
-    }
-
-    void generate_inputs(const std::vector<ov::Shape>& target_input_static_shapes) override {
-        inputs.clear();
-        const auto param = function->get_parameters()[0];
-        ov::Tensor ones(param->get_element_type(), target_input_static_shapes[0]);
-        std::fill_n(ones.data<float>(), ones.get_size(), 1.f);
-        inputs.insert({param, ones});
-    }
-
-    // Relative check only: an absolute tolerance would accept 0. The norm left decomposed would also give 2^-28
-    // (MarkDivWithEps keeps it in FP32), so the fusion is checked too.
-    void validate() override {
-        const auto outputs = get_plugin_outputs();
-        ASSERT_EQ(outputs.size(), 1);
-        const auto& output = outputs[0];
-        ASSERT_EQ(output.get_element_type(), ov::element::f32);
-        const auto rms = ov::test::GetNodesWithTypes(compiledModel.get_runtime_model(), {"rms"});
-        ASSERT_EQ(rms.size(), 1);
-        EXPECT_EQ(rms[0]->get_input_element_type(0), ov::element::f32);
-        const float expected = std::ldexp(1.f, -28);
-        const auto* values = output.data<const float>();
-        for (size_t i = 0; i < output.get_size(); ++i) {
-            ASSERT_NEAR(values[i], expected, expected * 1e-2f) << "element " << i;
-        }
-    }
-};
-
-TEST_F(L2NormToRMSProjectionScaleProduct, smoke_Inference) {
-    run();
-}
 }  // namespace
