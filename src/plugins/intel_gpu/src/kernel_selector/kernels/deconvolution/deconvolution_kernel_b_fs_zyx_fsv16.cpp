@@ -11,6 +11,15 @@ namespace kernel_selector {
 
 static const size_t sub_group_size = 16;
 
+// Shape-agnostic kernels are built with dynamic batch/feature dims, so the feature counts come from the weights.
+static size_t in_features(const deconvolution_params& p) {
+    return p.inputs[0].Feature().is_dynamic ? p.weights.IFM().v * p.groups : p.inputs[0].Feature().v;
+}
+
+static size_t out_features(const deconvolution_params& p) {
+    return p.outputs[0].Feature().is_dynamic ? p.weights.OFM().v * p.groups : p.outputs[0].Feature().v;
+}
+
 ParamsKey DeconvolutionKernel_b_fs_zyx_fsv16::GetSupportedKey() const {
     ParamsKey k;
     k.EnableInputDataType(Datatype::F32);
@@ -34,6 +43,7 @@ ParamsKey DeconvolutionKernel_b_fs_zyx_fsv16::GetSupportedKey() const {
     k.EnableBatching();
     k.EnableDifferentTypes();
     k.EnableDilation();
+    k.EnableDynamicShapesSupport();
     return k;
 }
 
@@ -55,7 +65,7 @@ DeconvolutionKernelBase::DispatchData DeconvolutionKernel_b_fs_zyx_fsv16::SetDef
     auto x = out.X().v;
     auto y = out.Y().v;
     auto z = out.Z().v;
-    auto f = Align(out.Feature().v, 16);
+    auto f = Align(out_features(params), 16);
     auto b = out.Batch().v;
 
     if (ver_bsv16_fsv16) {
@@ -96,6 +106,11 @@ DeconvolutionKernelBase::DispatchData DeconvolutionKernel_b_fs_zyx_fsv16::SetDef
         dispatchData.lws[2] = 1;
     }
 
+    if (params.has_dynamic_tensors()) {
+        // Placeholder work sizes for the shape-agnostic build; lws (baked into the JIT) is size-independent.
+        dispatchData.gws = {dispatchData.gws[0], 1, 1};
+    }
+
     return dispatchData;
 }
 
@@ -119,6 +134,25 @@ bool DeconvolutionKernel_b_fs_zyx_fsv16::Validate(const Params& p) const {
     // Check that padding features doesn't miss-align the blocks
     if (params.inputs[0].Feature().pad.before % feature_block_size != 0 || params.outputs[0].Feature().pad.before % feature_block_size != 0) {
         DO_NOT_USE_THIS_KERNEL(p.layerID);
+    }
+
+    if (params.has_dynamic_tensors()) {
+        // Shape-agnostic variant: only batch and the Y/Z spatial sizes (and their paddings) may change at runtime.
+        if (params.outputs[0].GetLayout() != DataLayout::b_fs_yx_fsv16 || params.groups != 1) {
+            DO_NOT_USE_THIS_KERNEL(p.layerID);
+        }
+        for (const auto& t : {params.inputs[0], params.outputs[0]}) {
+            if (t.X().is_dynamic || t.X().pad.is_dynamic || t.Feature().pad.is_dynamic) {
+                DO_NOT_USE_THIS_KERNEL(p.layerID);
+            }
+        }
+        for (const auto& fused_op : params.fused_ops) {
+            for (const auto& t : fused_op.tensors) {
+                if (t.is_dynamic()) {
+                    DO_NOT_USE_THIS_KERNEL(p.layerID);
+                }
+            }
+        }
     }
 
     return true;
@@ -150,7 +184,7 @@ JitConstants DeconvolutionKernel_b_fs_zyx_fsv16::GetJitConstants(const deconvolu
     auto iw_block = 1;
     auto icb = 64;
     while (icb > 16) {
-        if (Align(output.Feature().v, 16) % icb == 0) break;
+        if (Align(out_features(params), 16) % icb == 0) break;
         icb /= 2;
     }
 
@@ -184,11 +218,11 @@ JitConstants DeconvolutionKernel_b_fs_zyx_fsv16::GetJitConstants(const deconvolu
     jit.AddConstant(MakeJitConstant("WITH_BIAS", "BIAS_TERM"));
 
     jit.AddConstant(MakeJitConstant("MB", "OUTPUT_BATCH_NUM"));
-    jit.AddConstant(MakeJitConstant("OC", Align(input.Feature().v, 16)));
+    jit.AddConstant(MakeJitConstant("OC", Align(in_features(params), 16)));
     jit.AddConstant(MakeJitConstant("OD", "INPUT0_SIZE_Z"));
     jit.AddConstant(MakeJitConstant("OH", "INPUT0_SIZE_Y"));
     jit.AddConstant(MakeJitConstant("OW", "INPUT0_SIZE_X"));
-    jit.AddConstant(MakeJitConstant("IC", Align(output.Feature().v, 16)));
+    jit.AddConstant(MakeJitConstant("IC", Align(out_features(params), 16)));
     jit.AddConstant(MakeJitConstant("ID", "OUTPUT_SIZE_Z"));
     jit.AddConstant(MakeJitConstant("IH", "OUTPUT_SIZE_Y"));
     jit.AddConstant(MakeJitConstant("IW", "OUTPUT_SIZE_X"));
@@ -202,15 +236,30 @@ JitConstants DeconvolutionKernel_b_fs_zyx_fsv16::GetJitConstants(const deconvolu
     jit.AddConstant(MakeJitConstant("PH", "PADDING_SIZE_Y"));
     jit.AddConstant(MakeJitConstant("PW", "PADDING_SIZE_X"));
 
-    jit.AddConstant(MakeJitConstant("OC_FULL", Align(params.inputs[0].Feature().LogicalDimPadded(), 16)));
-    jit.AddConstant(MakeJitConstant("OD_FULL", params.inputs[0].Z().LogicalDimPadded()));
-    jit.AddConstant(MakeJitConstant("OH_FULL", params.inputs[0].Y().LogicalDimPadded()));
-    jit.AddConstant(MakeJitConstant("OW_FULL", params.inputs[0].X().LogicalDimPadded()));
+    if (params.has_dynamic_tensors()) {
+        // Feature/X/Z sizes and paddings are static (see Validate); Y sizes and paddings come from the shape info.
+        const auto& in_f = params.inputs[0].Feature();
+        const auto& out_f = params.outputs[0].Feature();
+        jit.AddConstant(MakeJitConstant("OC_FULL", Align(in_features(params) + in_f.pad.before + in_f.pad.after, 16)));
+        jit.AddConstant(MakeJitConstant("OD_FULL", params.inputs[0].Z().LogicalDimPadded()));
+        jit.AddConstant(MakeJitConstant("OH_FULL", "(INPUT0_SIZE_Y + INPUT0_PAD_BEFORE_SIZE_Y + INPUT0_PAD_AFTER_SIZE_Y)"));
+        jit.AddConstant(MakeJitConstant("OW_FULL", params.inputs[0].X().LogicalDimPadded()));
 
-    jit.AddConstant(MakeJitConstant("IC_FULL", Align(params.outputs[0].Feature().LogicalDimPadded(), 16)));
-    jit.AddConstant(MakeJitConstant("ID_FULL", params.outputs[0].Z().LogicalDimPadded()));
-    jit.AddConstant(MakeJitConstant("IH_FULL", params.outputs[0].Y().LogicalDimPadded()));
-    jit.AddConstant(MakeJitConstant("IW_FULL", params.outputs[0].X().LogicalDimPadded()));
+        jit.AddConstant(MakeJitConstant("IC_FULL", Align(out_features(params) + out_f.pad.before + out_f.pad.after, 16)));
+        jit.AddConstant(MakeJitConstant("ID_FULL", params.outputs[0].Z().LogicalDimPadded()));
+        jit.AddConstant(MakeJitConstant("IH_FULL", "(OUTPUT_SIZE_Y + OUTPUT_PAD_BEFORE_SIZE_Y + OUTPUT_PAD_AFTER_SIZE_Y)"));
+        jit.AddConstant(MakeJitConstant("IW_FULL", params.outputs[0].X().LogicalDimPadded()));
+    } else {
+        jit.AddConstant(MakeJitConstant("OC_FULL", Align(params.inputs[0].Feature().LogicalDimPadded(), 16)));
+        jit.AddConstant(MakeJitConstant("OD_FULL", params.inputs[0].Z().LogicalDimPadded()));
+        jit.AddConstant(MakeJitConstant("OH_FULL", params.inputs[0].Y().LogicalDimPadded()));
+        jit.AddConstant(MakeJitConstant("OW_FULL", params.inputs[0].X().LogicalDimPadded()));
+
+        jit.AddConstant(MakeJitConstant("IC_FULL", Align(params.outputs[0].Feature().LogicalDimPadded(), 16)));
+        jit.AddConstant(MakeJitConstant("ID_FULL", params.outputs[0].Z().LogicalDimPadded()));
+        jit.AddConstant(MakeJitConstant("IH_FULL", params.outputs[0].Y().LogicalDimPadded()));
+        jit.AddConstant(MakeJitConstant("IW_FULL", params.outputs[0].X().LogicalDimPadded()));
+    }
 
 
     DispatchData dispatchData = SetDefault(params);
@@ -276,7 +325,7 @@ KernelsData DeconvolutionKernel_b_fs_zyx_fsv16::GetKernelsData(const Params& par
     KernelsData kds = Parent::GetKernelsData(params);
 
     const deconvolution_params& orgParams = static_cast<const deconvolution_params&>(params);
-    if (!kds.empty() && orgParams.inputs[0].Feature().v % 16 != 0) {
+    if (!kds.empty() && in_features(orgParams) % 16 != 0) {
         kds[0].can_reuse_memory = false; // Set memory_reuse = false when input feature size is not 16 aligned.
     }
 

@@ -245,8 +245,6 @@ struct SectionTag {
  * from a bare #SectionTag (reserved bytes default to zero), so existing #IWriter::add_section() callers
  * are unaffected - only a caller whose `(device, tag)` pair redefines #ManifestEntry::tag_reserved's
  * meaning needs to construct one explicitly.
- * @note Never part of `(device, tag)` dispatch - see #SectionTag's unknown-tag rule; opaque sub-dispatch
- * data for the handler that already owns the pair, nothing more.
  */
 struct SectionTagReserved {
     SectionTag tag;
@@ -301,7 +299,7 @@ inline constexpr SectionTag model_tag = SectionTag::make(model, /*is_inline=*/fa
  */
 inline constexpr SectionTag runtime_requirements_tag = SectionTag::make(runtime_requirements, /*is_inline=*/false);
 
-/// Wire tag for #weights - always pointer-mode. Payload contract: CVS-196451.
+/// Wire tag for #weights - always pointer-mode. Payload: see openvino/runtime/hsm_weights.hpp.
 inline constexpr SectionTag weights_tag = SectionTag::make(weights, /*is_inline=*/false);
 
 /// Wire tag for #compile_options - always pointer-mode. Payload: see openvino/runtime/hsm_compile_options_codec.hpp.
@@ -447,10 +445,10 @@ public:
      * @brief Bounds-checked payload bytes of a pointer-mode manifest entry; empty view for an invalid or inline entry.
      */
     constexpr ov::util::MemoryView section(const ManifestEntry& entry) const noexcept {
-        if (m_view.empty() || entry.tag.is_inline() || entry.offset > size() || entry.size > size() - entry.offset) {
+        if (entry.tag.is_inline() || entry.offset > size() || entry.size > size() - entry.offset) {
             return {};
         } else {
-            return {begin() + static_cast<size_t>(entry.offset), static_cast<size_t>(entry.size)};
+            return m_view.subspan(static_cast<size_t>(entry.offset), static_cast<size_t>(entry.size));
         }
     }
 
@@ -461,13 +459,6 @@ public:
     bool validate() const noexcept;
 
 private:
-    constexpr const std::byte* begin() const noexcept {
-        return m_view.begin();
-    }
-    constexpr const std::byte* end() const noexcept {
-        return m_view.end();
-    }
-
     ov::util::MemoryView m_view{};
 };
 

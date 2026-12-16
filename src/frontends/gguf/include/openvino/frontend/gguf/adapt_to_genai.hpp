@@ -54,15 +54,25 @@ public:
     /// embeddings (Gemma4 E2B/E4B) move to a separate lookup model and become the
     /// per_layer_inputs [B,T,layers,width] input; Gemma3 and other Gemma4 models take
     /// token_type_ids [B,T] for bidirectional attention within each image. M-RoPE models
-    /// receive position_ids [4,B,T], containing GenAI's sequence/time/height/width sections;
-    /// callers supply all sections.
-    enum class InputMode { IDS_TO_LOGITS, EMBEDS_TO_LOGITS };
+    /// receive position_ids [3,B,T] or [4,B,T], depending on the model's layout.
+    /// EMBEDS_TO_LOGITS_TEXT uses scalar text position_ids [B,T], including for M-RoPE models.
+    enum class InputMode { IDS_TO_LOGITS, EMBEDS_TO_LOGITS, EMBEDS_TO_LOGITS_TEXT };
 
-    explicit AdaptToGenAI(InputMode mode = InputMode::IDS_TO_LOGITS) : m_mode(mode) {}
+    /// \param keep_attention_soft_cap Keep the exact llama.cpp attention logit soft cap.
+    ///        By default, decoder-marked attention (Gemma2) becomes SDPA without the cap, as in
+    ///        Optimum IRs. Other attention keeps its cap. With the cap kept, PagedAttention is unavailable.
+    /// \param split_ngram_embeddings Extract the hashed n-gram lookup in every mode, not only in
+    ///        EMBEDS_TO_LOGITS, so it can run on another device than the language model.
+    explicit AdaptToGenAI(InputMode mode = InputMode::IDS_TO_LOGITS,
+                          bool keep_attention_soft_cap = false,
+                          bool split_ngram_embeddings = false)
+        : m_mode(mode),
+          m_keep_attention_soft_cap(keep_attention_soft_cap),
+          m_split_ngram_embeddings(split_ngram_embeddings) {}
 
     bool run_on_model(const std::shared_ptr<ov::Model>& model) override;
 
-    /// Raw token lookup extracted by EMBEDS_TO_LOGITS, sharing the original weight buffers.
+    /// Raw token lookup extracted by either embedding mode, sharing the original weight buffers.
     /// Available after a successful run; inputs input_ids [B,T], output inputs_embeds [B,T,D].
     const std::shared_ptr<ov::Model>& get_embedding_model() const {
         return m_embedding_model;
@@ -74,10 +84,21 @@ public:
         return m_per_layer_embedding_model;
     }
 
+    /// Hashed n-gram lookup (Qwen4) extracted by EMBEDS_TO_LOGITS or split_ngram_embeddings, or null.
+    /// Inputs input_ids [B,T] and ngram_history [B,n-1] (absolute token ids, EOS for a new
+    /// sequence); outputs ngram_embeddings [B,T,1,width] and new_ngram_history [B,n-1]. The EOS
+    /// id is stored as the model's "ngram_padding_token_id" rt_info.
+    const std::shared_ptr<ov::Model>& get_ngram_embedding_model() const {
+        return m_ngram_embedding_model;
+    }
+
 private:
     InputMode m_mode;
+    bool m_keep_attention_soft_cap;
+    bool m_split_ngram_embeddings;
     std::shared_ptr<ov::Model> m_embedding_model;
     std::shared_ptr<ov::Model> m_per_layer_embedding_model;
+    std::shared_ptr<ov::Model> m_ngram_embedding_model;
 };
 
 }  // namespace ov::frontend::gguf::pass
@@ -87,6 +108,11 @@ namespace ov::frontend::gguf {
 struct GenAIAdaptOptions {
     /// Input contract of a decoder's language model; ignored for an mmproj.
     pass::AdaptToGenAI::InputMode input = pass::AdaptToGenAI::InputMode::IDS_TO_LOGITS;
+    /// Keep the exact attention soft cap of a decoder; see AdaptToGenAI.
+    bool keep_attention_soft_cap = false;
+    /// Return a decoder's hashed n-gram lookup as "text_embeddings_ngram" in every input mode;
+    /// the language model then takes ngram_embeddings. See AdaptToGenAI.
+    bool split_ngram_embeddings = false;
 };
 
 /// \brief Adapt a model returned by FrontEnd::convert to the models used by OpenVINO GenAI.
@@ -98,8 +124,12 @@ struct GenAIAdaptOptions {
 ///     auto language = models.at("language");
 ///
 /// A decoder is made stateful (GGUFMakeStateful) and adapted (AdaptToGenAI). It returns
-/// "language" and, for EMBEDS_TO_LOGITS, "text_embeddings" plus "text_embeddings_per_layer" when the
-/// architecture has per-layer token embeddings.
+/// "language" and, for either embedding mode, "text_embeddings" plus "text_embeddings_per_layer"
+/// when the architecture has per-layer token embeddings. "text_embeddings_ngram" is returned for a
+/// hashed n-gram lookup in EMBEDS_TO_LOGITS mode or with split_ngram_embeddings.
+/// A decoder loaded with LoadOptions::include_mtp_draft also returns "mtp_draft" when
+/// the file contains a supported NextN block. A file that holds only an MTP head returns
+/// "mtp_draft" alone. The returned models share weight buffers.
 ///
 /// An mmproj returns one entry per encoder:
 ///  - "vision_embeddings" with the GenAI vision encoder inputs, plus "vision_embeddings_pos" and

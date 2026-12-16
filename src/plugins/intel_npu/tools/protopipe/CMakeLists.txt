@@ -33,8 +33,8 @@ endif()
 #
 
 find_package(OpenCV QUIET COMPONENTS gapi)
-if(OpenCV_VERSION VERSION_LESS 4.9)
-    message(STATUS "NPU ${TARGET_NAME} tool is disabled due to missing dependencies: gapi from OpenCV >= 4.9.")
+if(OpenCV_VERSION VERSION_LESS 4.13)
+    message(STATUS "NPU ${TARGET_NAME} tool is disabled due to missing dependencies: gapi from OpenCV >= 4.13 (protopipe uses the G-API OV/ONNX workload types and ov::Params::cfgEnsureNamedTensors / cfgClampOutputs).")
     return()
 endif()
 
@@ -58,11 +58,11 @@ endif()
 #
 
 set(PROTOPIPE_SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src)
+include(sources.cmake)
 
 ov_add_target(TYPE EXECUTABLE
               NAME ${TARGET_NAME}
-              ROOT ${CMAKE_CURRENT_SOURCE_DIR}
-              ADDITIONAL_SOURCE_DIRS ${PROTOPIPE_SOURCE_DIR}
+              SOURCES ${OV_NPU_PROTOPIPE_SOURCES}
               INCLUDES ${PROTOPIPE_SOURCE_DIR} "${CMAKE_CURRENT_BINARY_DIR}/version"
               LINK_LIBRARIES PRIVATE ${DEPENDENCIES})
 
