@@ -119,7 +119,10 @@ static void upload_to_device(ProgramBuilder& p, cldnn::memory& dst, const char* 
 
 // On an integrated GPU the device reads host memory directly, so a large constant that owns page-aligned data of the
 // type the plugin uses can be wrapped as a read-only host buffer instead of being copied into a new allocation: the
-// build then does not hold every weight twice. Not wrapped (copied as before):
+// build then does not hold every weight twice. Ownership cannot be read from a Constant (one built over a caller's
+// buffer looks the same, and the caller may free it after compilation), so only constants whose producer marks them
+// with the "owned_host_memory" rt_info key are wrapped (the GGUF frontend marks the weights it allocates itself).
+// Not wrapped (copied as before):
 //  - views of a mapped model file (a weight-sharing source buffer): their pages are file-backed and can be evicted,
 //    which the device cannot fault back in;
 //  - constants that need a type conversion, feed a Convert (constant propagation folds those into new memory) or use
@@ -146,7 +149,7 @@ static bool can_wrap_host_constant(ProgramBuilder& p,
         reinterpret_cast<uintptr_t>(data) % static_cast<uintptr_t>(ov::util::get_system_page_size()) != 0) {
         return false;
     }
-    if (weight_sharing::Extension::get_constant_source_buffer(op)) {
+    if (!op.get_rt_info().count("owned_host_memory") || weight_sharing::Extension::get_constant_source_buffer(op)) {
         return false;
     }
     const auto targets = op.output(0).get_target_inputs();

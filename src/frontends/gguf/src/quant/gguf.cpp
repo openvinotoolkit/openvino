@@ -418,6 +418,7 @@ WeightTensors allocate_gguf_weight(const GgufWeight& source,
                                    const ov::Shape& shape,
                                    const WeightTensorAllocator& allocator) {
     WeightTensors result;
+    result.frontend_allocated = !allocator;
     const auto allocate = [&](const ov::element::Type& type, const ov::Shape& tensor_shape) {
         if (!allocator)
             return make_weight_tensor(type, tensor_shape);
