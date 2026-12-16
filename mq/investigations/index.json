@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 648,
+  "total": 649,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -7017,6 +7017,17 @@
       "category": "Dependencies",
       "signature_hash": "6832b11d6729e982",
       "pr_number": "39987"
+    },
+    {
+      "investigation_id": "2026-12-16-00-55-02-000-49683907000",
+      "run_id": "49683907000",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49683907000",
+      "workflow_name": "Linux ARM64 (Ubuntu 22.04, Python 3.11)",
+      "timestamp": "2026-12-16T00:55:02Z",
+      "title": "Build fails: undeclared OV_CAPTURE_CPY_AND_THIS lambda capture (macro removed from master)",
+      "category": "Code Issue",
+      "signature_hash": "dd17ac9a421ab56a",
+      "pr_number": "40495"
     }
   ]
 }
