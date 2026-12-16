@@ -7,6 +7,7 @@
 #include "../../logging.hpp"
 #include "../../npuw_transformations/insert_vocab_sub128.hpp"
 #include "../../util.hpp"
+#include "openvino/core/rt_info.hpp"
 #include "openvino/op/ops.hpp"
 #include "openvino/op/util/op_types.hpp"
 #include "openvino/pass/pattern/op/label.hpp"  // any_input
@@ -2564,37 +2565,52 @@ ConvToMatmul::ConvToMatmul(Context::Ref ctx) {
 //
 // Rank-4 scales [E,N,G,1] are skipped: LazyTensor permute is 3D only.
 MoECompressedScaleGroupMajor::MoECompressedScaleGroupMajor(Context::Ref ctx, bool to_f32) {
-    auto moe = opp::wrap_type<ov::op::internal::MOECompressed>();
+    using MOE = ov::op::internal::MOE;
+    const auto is_grouped_closure = opp::op::Predicate(
+        [ctx](const ov::Output<ov::Node>& output) {
+            const auto param = std::static_pointer_cast<ov::op::v0::Parameter>(output.get_node_shared_ptr());
+            return ctx.get().is_closure(param) && output.get_partial_shape()[2].get_length() > 1;
+        },
+        "is_grouped_closure");
+    const auto scale_predicate = opp::has_static_shape() && opp::rank_equals(3) &&
+                                 opp::type_matches_any({ov::element::f16, ov::element::f32}) &&
+                                 opp::consumers_count(1) && is_grouped_closure;
+    auto gate_scale = opp::wrap_type<ov::op::v0::Parameter>(scale_predicate);
+    auto up_scale = opp::wrap_type<ov::op::v0::Parameter>(scale_predicate);
+    auto down_scale = opp::wrap_type<ov::op::v0::Parameter>(scale_predicate);
+    const auto is_symmetric_gemm3 = opp::op::Predicate(
+        [](const ov::Output<ov::Node>& output) {
+            const auto moe = std::static_pointer_cast<ov::op::internal::MOECompressed>(output.get_node_shared_ptr());
+            const auto& cfg = moe->get_config();
+            return cfg.expert_type == MOE::Expert_type::GEMM3_SWIGLU && !cfg.has_zp;
+        },
+        "is_symmetric_gemm3");
+    auto moe = opp::wrap_type<ov::op::internal::MOECompressed>({opp::any_input(),
+                                                                opp::any_input(),
+                                                                opp::any_input(),
+                                                                opp::any_input(),
+                                                                gate_scale,
+                                                                opp::any_input(),
+                                                                opp::any_input(),
+                                                                up_scale,
+                                                                opp::any_input(),
+                                                                opp::any_input(),
+                                                                down_scale,
+                                                                opp::any_input()},
+                                                               is_symmetric_gemm3);
 
-    auto callback = [=](ov::pass::pattern::Matcher& m) {
-        using MOE = ov::op::internal::MOE;
-        constexpr std::size_t kInputs = 12u;
+    auto callback = [OV_CAPTURE_CPY_AND_THIS](ov::pass::pattern::Matcher& m) {
         constexpr std::size_t kScaleInputs[] = {4u, 7u, 10u};
-
-        auto moe_node = ov::as_type_ptr<ov::op::internal::MOECompressed>(m.get_match_root());
-        if (!moe_node || moe_node->get_input_size() != kInputs) {
+        const auto& matched = m.get_pattern_value_map();
+        const auto moe_node =
+            std::static_pointer_cast<ov::op::internal::MOECompressed>(matched.at(moe).get_node_shared_ptr());
+        if (transformation_callback(moe_node)) {
             return false;
         }
-        const auto& cfg = moe_node->get_config();
-        if (cfg.expert_type != MOE::Expert_type::GEMM3_SWIGLU || cfg.has_zp) {
-            return false;
-        }
-
-        // All three scales must qualify, or none is touched
-        std::vector<Context::PPtr> scales;
-        for (const auto idx : kScaleInputs) {
-            auto param = ov::as_type_ptr<ov::op::v0::Parameter>(moe_node->get_input_node_shared_ptr(idx));
-            if (!param || !ctx.get().is_closure(param) || param->output(0).get_target_inputs().size() != 1u) {
-                return false;
-            }
-            const auto type = param->get_element_type();
-            const auto& pshape = param->get_output_partial_shape(0);
-            if ((type != ov::element::f16 && type != ov::element::f32) || !pshape.is_static() ||
-                pshape.size() != 3u || pshape[2].get_length() <= 1) {
-                return false;
-            }
-            scales.push_back(std::move(param));
-        }
+        const std::vector<Context::PPtr> scales = {
+            std::static_pointer_cast<ov::op::v0::Parameter>(matched.at(gate_scale).get_node_shared_ptr()),
+            std::static_pointer_cast<ov::op::v0::Parameter>(matched.at(up_scale).get_node_shared_ptr()),
+            std::static_pointer_cast<ov::op::v0::Parameter>(matched.at(down_scale).get_node_shared_ptr())};
 
         for (std::size_t i = 0; i < scales.size(); ++i) {
             const auto& param = scales[i];
@@ -2606,6 +2622,7 @@ MoECompressedScaleGroupMajor::MoECompressedScaleGroupMajor(Context::Ref ctx, boo
             auto order = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{3}, {0, 2, 1});
             auto transpose = std::make_shared<ov::op::v1::Transpose>(param, order);
             transpose->set_friendly_name(param->get_friendly_name() + "/group_major");
+            ov::copy_runtime_info(param, {order, transpose});
             moe_node->input(kScaleInputs[i]).replace_source_output(transpose);
         }
         moe_node->validate_and_infer_types();

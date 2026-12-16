@@ -1288,6 +1288,25 @@ TEST_F(LLMCompiledModelFactoryOptionsTest, MoeFusedHintCollapsesExpertsIntoMoeCo
     }
 }
 
+TEST_F(LLMCompiledModelFactoryOptionsTest, MoeFusedGroupMajorOptionsReachGenerateStage) {
+    RecordingFactory recorder;
+    std::unique_ptr<ov::npuw::LLMCompiledModel> compiled;
+
+    ASSERT_NO_THROW(compiled = create_compiled_model(build_qwen3_moe_llm_model(),
+                                                     {{"NPUW_LLM_SHARED_HEAD", "NO"},
+                                                      {"NPUW_LLM_GENERATE_MOE_HINT", "FUSED"},
+                                                      {"NPUW_FOLD", "YES"},
+                                                      {"NPUW_MOE_SCALE_GM", "YES"},
+                                                      {"NPUW_MOE_SCALE_GM_F32", "NO"}},
+                                                     recorder));
+    ASSERT_NE(compiled, nullptr);
+    const auto& generate = require_call_containing(recorder, "_kv");
+    EXPECT_GE(count_moe_nodes(generate.model), 1u);
+    expect_prop(generate.props, "NPUW_FOLD", "YES");
+    expect_prop(generate.props, "NPUW_MOE_SCALE_GM", "YES");
+    expect_prop(generate.props, "NPUW_MOE_SCALE_GM_F32", "NO");
+}
+
 TEST_F(LLMCompiledModelFactoryOptionsTest, MoeFusedPreservesRoutingSlices) {
     for (const bool reverse : {false, true}) {
         SCOPED_TRACE(reverse);

@@ -79,3 +79,36 @@ is insufficient. Other cases retain the host-routed default.
 Explicit routing hints are preserved. Device routing remains unsupported for
 prefill, and explicit device decode must satisfy the core lowering requirements.
 `DENSE` remains restricted to CPU execution.
+
+## Fused MoE group-major scales
+
+`NPUW_MOE_SCALE_GM` is an opt-in host-side relayout. It runs only for functions
+processed by the FOLD pipeline and matches a symmetric three-GEMM
+`MOECompressed` whose gate, up and down scales are all single-consumer, static
+rank-3 f16 or f32 closure parameters of shape `[E, N, G]` with `G > 1`.
+If any scale is ineligible, none are relaid out. Rank-4 scales, per-channel
+scales, zero points and non-closure or shared scales are not transformed.
+
+The relayout stores the scales as `[E, G, N]` and inserts a transpose so the
+`MOECompressed` graph still sees `[E, N, G]`. The backend must recognize this
+pattern and support a group-major kernel to benefit; enabling the option alone
+does not select a kernel. `NPUW_MOE_SCALE_GM_F32` additionally converts relaid
+f16 scales to f32 on the host. Both options default to `NO`; the f32 option is
+ignored without the relayout option.
+
+For an LLM whose generate graph supports `FUSED` MoE, an example configuration is:
+
+```cpp
+ov::AnyMap config = {
+    {"NPU_USE_NPUW", "YES"},
+    {"NPUW_LLM", "YES"},
+    {"NPUW_LLM_GENERATE_MOE_HINT", "FUSED"},
+    {"NPUW_FOLD", "YES"},
+    {"NPUW_MOE_SCALE_GM", "YES"},
+    {"NPUW_MOE_SCALE_GM_F32", "NO"},
+};
+```
+
+The FOLD pipeline must actually contain the eligible fused operation. Select
+`NPUW_MOE_SCALE_GM_F32=YES` to request f32 scales, and verify backend kernel
+selection and numerical results for the model and compiler in use.

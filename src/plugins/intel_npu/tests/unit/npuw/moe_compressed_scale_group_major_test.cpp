@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include "common_test_utils/graph_comparator.hpp"
 #include "lazy_tensor.hpp"
 #include "openvino/op/ops.hpp"
 #include "openvino/pass/graph_rewrite.hpp"
@@ -203,6 +204,35 @@ TEST(MoECompressedScaleGroupMajorTest, RelayoutsF32Scales) {
     }
 }
 
+TEST(MoECompressedScaleGroupMajorTest, PreservesScaleRuntimeInfo) {
+    auto graph = make_graph();
+    auto reference = make_graph();
+    for (size_t i = 0; i < graph.scales.size(); ++i) {
+        const auto marker = std::string("scale_") + std::to_string(i);
+        graph.scales[i]->get_rt_info()["test_scale_origin"] = marker;
+        reference.scales[i]->get_rt_info()["test_scale_origin"] = marker;
+        reference.scales[i]->set_partial_shape(ov::Shape{kExperts, 4, kOutRows});
+        reference.scales[i]->validate_and_infer_types();
+        auto order = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{3}, {0, 2, 1});
+        auto transpose = std::make_shared<ov::op::v1::Transpose>(reference.scales[i], order);
+        order->get_rt_info()["test_scale_origin"] = marker;
+        transpose->get_rt_info()["test_scale_origin"] = marker;
+        reference.moe->input(kScaleInputs[i]).replace_source_output(transpose);
+    }
+    reference.moe->validate_and_infer_types();
+
+    Context ctx(graph.model, graph.param_base_idx);
+    run_pass(graph, ctx);
+    ASSERT_EQ(ctx.closures_to_permute.size(), 3u);
+    auto comparator = FunctionsComparator::no_default();
+    comparator.enable(FunctionsComparator::NODES)
+        .enable(FunctionsComparator::PRECISIONS)
+        .enable(FunctionsComparator::CONST_VALUES)
+        .enable(FunctionsComparator::RUNTIME_KEYS);
+    const auto result = comparator.compare(graph.model, reference.model);
+    EXPECT_TRUE(result.valid) << result.message;
+}
+
 TEST(MoECompressedScaleGroupMajorTest, ConvertsF16ScalesToF32WhenRequested) {
     auto graph = make_graph();
 
@@ -235,6 +265,24 @@ TEST(MoECompressedScaleGroupMajorTest, F32ScalesNeedNoConversion) {
 
     EXPECT_EQ(ctx.closures_to_permute.size(), 3u);
     EXPECT_TRUE(ctx.closures_to_f32.empty());
+}
+
+TEST(MoECompressedScaleGroupMajorTest, ConvertsOnlyF16InMixedScaleTypes) {
+    auto graph = make_graph();
+    graph.scales[1]->set_element_type(ov::element::f32);
+    graph.scales[1]->validate_and_infer_types();
+
+    Context ctx(graph.model, graph.param_base_idx);
+    run_pass(graph, ctx, /*to_f32=*/true);
+
+    ASSERT_EQ(ctx.closures_to_permute.size(), 3u);
+    ASSERT_EQ(ctx.closures_to_f32.size(), 2u);
+    EXPECT_EQ(ctx.closures_to_f32.count(graph.scales[0]), 1u);
+    EXPECT_EQ(ctx.closures_to_f32.count(graph.scales[1]), 0u);
+    EXPECT_EQ(ctx.closures_to_f32.count(graph.scales[2]), 1u);
+    for (const auto& scale : graph.scales) {
+        EXPECT_EQ(scale->get_element_type(), ov::element::f32);
+    }
 }
 
 TEST(MoECompressedScaleGroupMajorTest, NoConversionByDefault) {
@@ -314,6 +362,36 @@ TEST(MoECompressedScaleGroupMajorTest, ClosureDataIsPermutedOriginal) {
     }
 }
 
+TEST(MoECompressedScaleGroupMajorTest, RelayoutsF16AndF32WithUnalignedDimensions) {
+    constexpr size_t experts = 2;
+    constexpr size_t rows = 17;
+    constexpr size_t groups = 5;
+    const ov::Shape shape{experts, rows, groups};
+    std::vector<ov::float16> f16(experts * rows * groups);
+    std::vector<float> f32(f16.size());
+    for (size_t i = 0; i < f16.size(); ++i) {
+        f32[i] = static_cast<float>(i) * 0.125f;
+        f16[i] = ov::float16(f32[i]);
+    }
+
+    auto f16_source = std::make_shared<ov::op::v0::Constant>(ov::element::f16, shape, f16.data());
+    auto f32_source = std::make_shared<ov::op::v0::Constant>(ov::element::f32, shape, f32.data());
+    const auto f16_result = ov::npuw::weights::LazyTensor(f16_source).permute(kGroupMajor).eval();
+    const auto f32_result = ov::npuw::weights::LazyTensor(f32_source).permute(kGroupMajor).eval();
+    ASSERT_EQ(f16_result.get_shape(), (ov::Shape{experts, groups, rows}));
+    ASSERT_EQ(f32_result.get_shape(), (ov::Shape{experts, groups, rows}));
+    for (size_t e = 0; e < experts; ++e) {
+        for (size_t g = 0; g < groups; ++g) {
+            for (size_t n = 0; n < rows; ++n) {
+                const auto source_idx = (e * rows + n) * groups + g;
+                const auto target_idx = (e * groups + g) * rows + n;
+                EXPECT_EQ(f16_result.data<ov::float16>()[target_idx], f16[source_idx]);
+                EXPECT_EQ(f32_result.data<float>()[target_idx], f32[source_idx]);
+            }
+        }
+    }
+}
+
 TEST(MoECompressedScaleGroupMajorTest, SkipsWhenZeroPointsArePresent) {
     Options opts;
     opts.has_zp = true;
@@ -349,6 +427,38 @@ TEST(MoECompressedScaleGroupMajorTest, SkipsRank4Scales) {
     Context ctx(graph.model, graph.param_base_idx);
     run_pass(graph, ctx);
     expect_untouched(graph, ctx, ov::Shape{kExperts, kOutRows, 4, 1});
+}
+
+TEST(MoECompressedScaleGroupMajorTest, SkipsUnsupportedScaleType) {
+    Options opts;
+    opts.scale_type = ov::element::bf16;
+    auto graph = make_graph(opts);
+    Context ctx(graph.model, graph.param_base_idx);
+    run_pass(graph, ctx);
+    expect_untouched(graph, ctx, ov::Shape{kExperts, kOutRows, 4});
+}
+
+TEST(MoECompressedScaleGroupMajorTest, SkipsWhenAnyScaleHasUnsupportedType) {
+    for (size_t i = 0; i < 3; ++i) {
+        auto graph = make_graph();
+        graph.scales[i]->set_element_type(ov::element::bf16);
+        graph.scales[i]->validate_and_infer_types();
+        Context ctx(graph.model, graph.param_base_idx);
+        run_pass(graph, ctx);
+        expect_untouched(graph, ctx, ov::Shape{kExperts, kOutRows, 4});
+    }
+}
+
+TEST(MoECompressedScaleGroupMajorTest, HonorsTransformationCallback) {
+    auto graph = make_graph();
+    Context ctx(graph.model, graph.param_base_idx);
+    ov::pass::GraphRewrite rewr;
+    rewr.add_matcher<MoECompressedScaleGroupMajor>(std::ref(ctx));
+    rewr.get_pass_config()->set_callback<MoECompressedScaleGroupMajor>([](const std::shared_ptr<const ov::Node>&) {
+        return true;
+    });
+    rewr.run_on_model(graph.model);
+    expect_untouched(graph, ctx, ov::Shape{kExperts, kOutRows, 4});
 }
 
 TEST(MoECompressedScaleGroupMajorTest, SkipsWhenAScaleIsSharedBetweenInputs) {
