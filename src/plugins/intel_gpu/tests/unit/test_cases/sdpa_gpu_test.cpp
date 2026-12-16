@@ -317,7 +317,7 @@ struct sdpa_gpu_test : public ::testing::TestWithParam<sdpa_test_params> {
         return {output, net};
     }
 
-    void execute(sdpa_test_params& p, bool is_caching_test = false) {
+    void execute(sdpa_test_params& p, bool is_caching_test = false, bool rebind_kernels = false) {
         const auto head_size = p.head_size;
         const auto num_heads = p.num_heads;
         const auto seq_length_q = p.sequence_length_q;
@@ -394,6 +394,28 @@ struct sdpa_gpu_test : public ::testing::TestWithParam<sdpa_test_params> {
                                                       use_scalar_attn_mask,
                                                       attn_mask_val,
                                                       p.dt);
+
+        if (rebind_kernels) {
+            auto bytes = [](const cldnn::memory::ptr& mem) {
+                cldnn::mem_lock<char, mem_lock_type::read> lock(mem, get_test_stream());
+                return std::vector<char>(lock.data(), lock.data() + mem->size());
+            };
+            const auto before = bytes(mem_opt_ptr);
+            // Graph passes may rename the attention node, so look it up by type.
+            cldnn::primitive_id sdpa_id;
+            std::string executed;
+            for (const auto& id : net_opt_ptr->get_executed_primitive_ids()) {
+                executed += id + " ";
+                if (net_opt_ptr->get_primitive(id)->get_node().is_type<scaled_dot_product_attention>()) {
+                    sdpa_id = id;
+                }
+            }
+            ASSERT_FALSE(sdpa_id.empty()) << "no SDPA primitive among: " << executed;
+            rebind_impl_through_set_kernels(*net_opt_ptr, sdpa_id);
+            ASSERT_FALSE(HasFatalFailure());
+            auto outputs = net_opt_ptr->execute();
+            ASSERT_EQ(bytes(outputs.at("result").get_memory()), before);
+        }
 
         if (is_caching_test) {
             auto inst = net_opt_ptr->get_primitive("sdpa");
@@ -503,6 +525,16 @@ TEST_P(sdpa_gpu_test, basic_caching) {
     execute(p, true);
 }
 
+// The static impl keeps only some of its stages (e.g. just the micro multi-token one), so set_kernels() must bind the
+// compiled kernels to the activated stages.
+TEST_P(sdpa_gpu_test, basic_set_kernels) {
+    auto p = GetParam();
+    if (p.dynamic) {
+        GTEST_SKIP() << "rebinding needs a static impl";
+    }
+    execute(p, false, true);
+}
+
 struct sdpa_causal_mask_check {
     // The is_causal side static too: with the reference it then shares the tiling the static policy picks, so the
     // outputs match element-wise (the masked keys add exactly 0 on both sides).
@@ -512,9 +544,12 @@ struct sdpa_causal_mask_check {
     // Q in [-q_range, q_range]: a wider range sharpens the softmax, so a score wrongly left at 0 or a dropped key
     // shows up element-wise.
     float q_range = 1.0f;
+    // On xe_hpg, the is_causal side must run the PREFILL kernel (HPG_PA_PREFILL, hpg_plain_prefill_ok()).
+    bool hpg_prefill = false;
 };
 
 // Test that an explicit causal attention mask produces the same result as is_causal=true.
+// With a scale, the is_causal side takes the form the GQA decomposition emits: a scalar zero mask and a scalar scale.
 static void run_sdpa_causal_mask(int batch,
                                  int q_num_heads,
                                  int kv_num_heads,
@@ -522,7 +557,8 @@ static void run_sdpa_causal_mask(int batch,
                                  int seq_kv,
                                  int head_size,
                                  bool causal_lower_right = true,
-                                 const sdpa_causal_mask_check& check = {}) {
+                                 const sdpa_causal_mask_check& check = {},
+                                 float scale = 0.0f) {
     tests::random_generator rg;
     rg.set_seed(GET_SUITE_NAME);
     auto& engine = get_test_engine();
@@ -577,6 +613,9 @@ static void run_sdpa_causal_mask(int batch,
                                                  false, -1,
                                                  {0, 1, 2, 3}, {0, 1, 2, 3}, {0, 1, 2, 3}, {0, 1, 2, 3},
                                                  {}, false);
+        if (scale != 0.0f) {
+            prim.scale_val = scale;
+        }
         topo.add(prim);
         topo.add(reorder("result", input_info("sdpa"), format::bfyx, data_types::f16));
 
@@ -591,34 +630,30 @@ static void run_sdpa_causal_mask(int batch,
         return net->execute().at("result").get_memory();
     };
 
-    // --- Optimized path: is_causal=true, no mask input, dynamic shapes (static with check.static_causal) ---
+    // --- Optimized path: is_causal=true, no mask tensor, dynamic shapes (static with check.static_causal) ---
+    const layout scalar_layout({1, 1, 1, 1}, data_types::f16, format::bfyx);
+    auto zero_mask_mem = engine.allocate_memory(scalar_layout);
+    auto scale_mem = engine.allocate_memory(scalar_layout);
+    set_values(zero_mask_mem, {ov::float16(0.0f)});
+    set_values(scale_mem, {ov::float16(scale)});
     auto make_opt_output = [&]() {
         topology topo;
         topo.add(input_layout("q", check.static_causal ? q_layout : q_dyn_layout));
         topo.add(input_layout("k", check.static_causal ? kv_layout : kv_dyn_layout));
         topo.add(input_layout("v", check.static_causal ? kv_layout : kv_dyn_layout));
-        auto prim = causal_lower_right
-                        ? scaled_dot_product_attention("sdpa",
-                                                       {input_info("q"), input_info("k"), input_info("v")},
-                                                       true,
-                                                       -1,
-                                                       {0, 1, 2, 3},
-                                                       {0, 1, 2, 3},
-                                                       {0, 1, 2, 3},
-                                                       {0, 1, 2, 3},
-                                                       {},
-                                                       false,
-                                                       true)
-                        : scaled_dot_product_attention("sdpa",
-                                                       {input_info("q"), input_info("k"), input_info("v")},
-                                                       true,
-                                                       -1,
-                                                       {0, 1, 2, 3},
-                                                       {0, 1, 2, 3},
-                                                       {0, 1, 2, 3},
-                                                       {0, 1, 2, 3},
-                                                       {},
-                                                       false);
+        std::vector<input_info> inputs{input_info("q"), input_info("k"), input_info("v")};
+        if (scale != 0.0f) {
+            topo.add(input_layout("zero_mask", scalar_layout));
+            topo.add(input_layout("scale", scalar_layout));
+            inputs.emplace_back("zero_mask");
+            inputs.emplace_back("scale");
+        }
+        auto prim =
+            scaled_dot_product_attention("sdpa", inputs, true, -1, {0, 1, 2, 3}, {0, 1, 2, 3}, {0, 1, 2, 3}, {0, 1, 2, 3}, {}, false, causal_lower_right);
+        if (scale != 0.0f) {
+            prim.attn_mask_val = 0.0f;
+            prim.scale_val = scale;
+        }
         topo.add(prim);
         topo.add(reorder("result", input_info("sdpa"), format::bfyx, data_types::f16));
 
@@ -629,7 +664,20 @@ static void run_sdpa_causal_mask(int batch,
         net->set_input_data("q", q_mem);
         net->set_input_data("k", k_mem);
         net->set_input_data("v", v_mem);
-        return net->execute().at("result").get_memory();
+        if (scale != 0.0f) {
+            net->set_input_data("zero_mask", zero_mask_mem);
+            net->set_input_data("scale", scale_mem);
+        }
+        auto out = net->execute().at("result").get_memory();
+        if (check.hpg_prefill && engine.get_device_info().arch == gpu_arch::xe_hpg && tests::expected_dpas_backend(engine) == tests::dpas_backend::ocl) {
+            const auto& node = net->get_primitive("sdpa")->get_node();
+            bool hpg = false;
+            for (const auto& s : node.type()->create_impl(node)->get_kernels_source()) {
+                hpg = hpg || (s != nullptr && s->get_str().find("HPG_PA_PREFILL 1") != std::string::npos);
+            }
+            EXPECT_TRUE(hpg) << "xe_hpg: the is_causal side does not run the PREFILL kernel";
+        }
+        return out;
     };
 
     auto ref_mem = make_ref_output();
@@ -670,7 +718,7 @@ static void run_sdpa_causal_mask(int batch,
                                               sdpa_to_float(mask_data),
                                               mask_layout.get_shape(),
                                               false,
-                                              nullptr);
+                                              scale != 0.0f ? &scale : nullptr);
         const auto host_diff = sdpa_compare_with_reference(host, std::vector<float>(opt_ptr.begin(), opt_ptr.end()));
         ::testing::Test::RecordProperty("host_max_abs_err", std::to_string(host_diff.max_abs_err));
         ASSERT_FALSE(host_diff.has_nan) << "NaN in the host reference";
@@ -693,6 +741,16 @@ TEST(sdpa_gpu_causal_mask, prefill_upper_left_default_40q_40kv_512seq) {
 
 TEST(sdpa_gpu_causal_mask, decode_40q_40kv_512seq) {
     run_sdpa_causal_mask(1, 40, 40, 1, 512, 128);
+}
+
+TEST(sdpa_gpu_causal_mask, prefill_scale_40q_8kv_512q_1024kv) {
+    sdpa_causal_mask_check check;
+    check.hpg_prefill = true;
+    run_sdpa_causal_mask(1, 40, 8, 512, 1024, 128, true, check, 0.0625f);
+}
+
+TEST(sdpa_gpu_causal_mask, decode_scale_40q_8kv_1024kv) {
+    run_sdpa_causal_mask(1, 40, 8, 1, 1024, 128, true, {}, 0.0625f);
 }
 
 TEST(sdpa_gpu_causal_mask, prefill_40q_10kv_512seq) {
