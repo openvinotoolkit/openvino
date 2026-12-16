@@ -65,6 +65,16 @@ std::vector<TRShape> shape_infer(const PagedGatedDeltaNet* op, const std::vector
                                "The number of heads in gate, beta, and value inputs must be equal.");
     }
 
+    if (gate_rank_is_static && gate_ps.size() == 3 && key_rank_is_static) {
+        NODE_SHAPE_INFER_CHECK(op,
+                               input_shapes,
+                               gate_ps[2].compatible(key_ps[2]),
+                               "A per-key gate must have the key head size as its last dim, but got ",
+                               gate_ps[2],
+                               " and ",
+                               key_ps[2]);
+    }
+
     if (state_rank_is_static && value_rank_is_static && key_rank_is_static) {
         // [num_blocks, v_num_heads, value_head_dim, key_head_dim]
         NODE_SHAPE_INFER_CHECK(op,

@@ -250,7 +250,7 @@ These core `ov::op::internal` operations can remain in the converted model:
 | Operation | Emitted for | Alternative |
 |---|---|---|
 | `SelectiveSSM` | `SSM_SCAN`, Mamba 2 scalar decay | None |
-| `GatedDeltaNet` | `GATED_DELTA_NET`, scalar gate | `Loop` reference path for per-key gating or `force_ref`; not available with `split_outputs` |
+| `GatedDeltaNet` | `GATED_DELTA_NET`, scalar gate, or per-key gate when the key and value head sizes match | `Loop` reference path for a per-key gate with unequal head sizes, or `force_ref`; not available with `split_outputs` |
 | `GatherMatmul` | `MUL_MAT_ID`, eligible constant expert weights | Generic Gather/MatMul for other weights |
 | `QSAIndexer` | Qwen Sparse Attention block selection (`qwen4exp`) | None |
 | `NGramHashFunction` | Hashed n-gram embedding rows (`qwen4exp`) | None |
@@ -263,6 +263,10 @@ the operation, and the public opset17 `SparseAttention`
 ([`sparse_attention.cpp`](../src/op/sparse_attention.cpp)), so no plugin fusion is needed.
 `QSAIndexer` takes the block-key cache as is and returns it grown to the complete blocks of the
 longest row, the contract of the CPU implementation.
+
+A per-key gate with matching head sizes used to convert to `Loop` and now emits `GatedDeltaNet`, so
+IR saved from such a model no longer reads back in a fresh `ov::Core` on its own: register the
+internal op first, for example by loading the CPU plugin before `read_model`.
 
 Internal operations are outside the public IR opsets. Saving IR can succeed and still produce a file
 the IR frontend cannot read back, so test the save/read round trip. Compiled-model export, import
