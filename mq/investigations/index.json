@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 663,
+  "total": 664,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -7182,6 +7182,17 @@
       "category": "Code Issue",
       "signature_hash": "dd17ac9a421ab56a",
       "pr_number": "39755"
+    },
+    {
+      "investigation_id": "2026-12-16-10-25-31-962-49767348151",
+      "run_id": "49767348151",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49767348151",
+      "workflow_name": "Clang-tidy static analysis (Ubuntu 24.04, Python 3.12, Clang-18, Clang-tidy-18)",
+      "timestamp": "2026-12-16T10:25:31Z",
+      "title": "Build fails: undeclared OV_CAPTURE_CPY_AND_THIS lambda capture (fuse_moe_scatter_reduce.cpp)",
+      "category": "Code Issue",
+      "signature_hash": "dd17ac9a421ab56a",
+      "pr_number": "40974"
     }
   ]
 }

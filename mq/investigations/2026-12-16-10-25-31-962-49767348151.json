@@ -1,0 +1,46 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-16-10-25-31-962-49767348151",
+  "timestamp": "2026-12-16T10:25:31Z",
+  "run_id": "49767348151",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49767348151",
+  "workflow_name": "Clang-tidy static analysis (Ubuntu 24.04, Python 3.12, Clang-18, Clang-tidy-18)",
+  "pr_number": "40974",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40974",
+  "author": "ankitm3k",
+  "category": "Code Issue",
+  "title": "Build fails: undeclared OV_CAPTURE_CPY_AND_THIS lambda capture (fuse_moe_scatter_reduce.cpp)",
+  "signature": "'OV_CAPTURE_CPY_AND_THIS' was not declared in this scope|Code Issue",
+  "signature_hash": "dd17ac9a421ab56a",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build-gpu / Build",
+      "conclusion": "failure",
+      "symptom": "clang-tidy-enabled CMake build of openvino_intel_gpu_plugin fails in transformations/fuse_moe_scatter_reduce.cpp: undeclared OV_CAPTURE_CPY_AND_THIS, cascading 'cannot be implicitly captured' errors; ninja stops"
+    },
+    {
+      "name": "ci/gha_overall_status_clang_tidy",
+      "conclusion": "failure",
+      "symptom": "aggregate status job fails because Build-gpu / Build failed (exit code 1)"
+    }
+  ],
+  "key_errors": [
+    "/__w/openvino/openvino/openvino/src/plugins/intel_gpu/src/plugin/transformations/fuse_moe_scatter_reduce.cpp:40:43: error: use of undeclared identifier 'OV_CAPTURE_CPY_AND_THIS' [clang-diagnostic-error]",
+    "/__w/openvino/openvino/openvino/src/plugins/intel_gpu/src/plugin/transformations/fuse_moe_scatter_reduce.cpp:40:31: error: no viable conversion from '(lambda ...)' to 'ov::matcher_pass_callback' (aka 'function<bool (pass::pattern::Matcher &)>') [clang-diagnostic-error]",
+    "/__w/openvino/openvino/openvino/src/plugins/intel_gpu/src/plugin/transformations/fuse_moe_scatter_reduce.cpp:42:13: error: 'this' cannot be implicitly captured in this context [clang-diagnostic-error]",
+    "/__w/openvino/openvino/openvino/src/plugins/intel_gpu/src/plugin/transformations/fuse_moe_scatter_reduce.cpp:46:84: error: variable 'data_m' cannot be implicitly captured in a lambda with no capture-default specified [clang-diagnostic-error]",
+    "Error while processing /__w/openvino/openvino/openvino/src/plugins/intel_gpu/src/plugin/transformations/fuse_moe_scatter_reduce.cpp.",
+    "ninja: build stopped: cannot make progress due to previous errors."
+  ],
+  "root_cause": "The failing file src/plugins/intel_gpu/src/plugin/transformations/fuse_moe_scatter_reduce.cpp is not among the 12 files changed by PR #40974 (NPU extension, template backend and tests, reference kernel, common transformation test, docs). Its matcher callback at line 40 uses the capture list [OV_CAPTURE_CPY_AND_THIS]. That macro is not defined in the local checkout (e2d6ccb1: grep finds no hits), and the file itself is not present there, so the file entered the merge group through another change queued or merged after e2d6ccb1. Without the macro the capture list is invalid, clang reports the lambda's 'this' and pattern locals as not capturable, and ninja stops. The commit that touches the path (eba5837 on master) is hidden by the integrity filter, so the originating PR is not verified. This is the same signature as pattern dd17ac9a421ab56a. The error is deterministic and is not transient.",
+  "reproduction_steps": "Configure with -DENABLE_CLANG_TIDY=ON using clang-tidy-18 on Ubuntu 24.04 and build target openvino_intel_gpu_plugin on a tree that contains src/plugins/intel_gpu/src/plugin/transformations/fuse_moe_scatter_reduce.cpp without a definition of OV_CAPTURE_CPY_AND_THIS. Alternatively run: git grep -n OV_CAPTURE_CPY_AND_THIS -- src (expected empty) and compare with the file at the queue base.",
+  "recommended_actions": [
+    "Do not re-run the job or call remediate_transient_failure: the failure is a deterministic clang-diagnostic-error and a restart cannot fix it.",
+    "Find the PR that added src/plugins/intel_gpu/src/plugin/transformations/fuse_moe_scatter_reduce.cpp (history commit eba5837 is not readable from the sandbox) and replace the [OV_CAPTURE_CPY_AND_THIS] capture in its matcher callback with an explicit capture list such as [=, this]. Rebase and re-queue that PR.",
+    "PR #40974 does not touch the failing file; it can be re-queued once the merge-queue base no longer contains the broken file.",
+    "Before merging GPU transformation changes, run git grep -n OV_CAPTURE_CPY_AND_THIS -- src and confirm there are no hits."
+  ],
+  "prevention_strategies": "Run the clang-tidy GPU build on the merge-queue base as well as on the PR, so that broken files from other queued PRs are caught before they reach a PR. Do not use workaround macros that are not defined in the tree in new matcher callbacks; use explicit capture lists.",
+  "historical_context": "Pattern dd17ac9a421ab56a was recorded 30 times before this run, from 2026-12-09 on Windows MSVC, Linux clang-tidy, manylinux, RISC-V and WebAssembly jobs, across PRs 40680, 40805, 40590, 40644 and 41000 among others. No resolution is recorded. Related investigations: 2026-12-15-11-47-45-023-49530871621, 2026-12-15-13-52-27-164-49552485192, 2026-12-15-14-46-24-385-49562300797 and 2026-12-16-10-12-00-000-49767455120."
+}
