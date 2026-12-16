@@ -279,16 +279,24 @@ const npu_vm_runtime_config_desc_t* DynamicPipeline::update_runtime_config(
     const CommandQueueDesc& currentCommandQueueDesc) {
     _runtimeConfigChain.clear();
     if (previousCommandQueueDesc.priority() != currentCommandQueueDesc.priority()) {
+        _logger.debug("update_runtime_config - priority changed: %d -> %d",
+                      static_cast<int>(previousCommandQueueDesc.priority()),
+                      static_cast<int>(currentCommandQueueDesc.priority()));
         _runtimeConfigChain.append(NPU_VM_RUNTIME_CONFIG_TYPE_QUEUE_PRIORITY,
                                    static_cast<npu_vm_runtime_config_value_t>(currentCommandQueueDesc.priority()));
     }
     if (previousCommandQueueDesc.workload() != currentCommandQueueDesc.workload() &&
         currentCommandQueueDesc.workload().has_value()) {
+        _logger.debug("update_runtime_config - workload type changed to: %d",
+                      static_cast<int>(currentCommandQueueDesc.workload().value()));
         _runtimeConfigChain.append(
             NPU_VM_RUNTIME_CONFIG_TYPE_WORKLOAD_TYPE,
             static_cast<npu_vm_runtime_config_value_t>(currentCommandQueueDesc.workload().value()));
     }
     if (previousCommandQueueDesc.options() != currentCommandQueueDesc.options()) {
+        _logger.debug("update_runtime_config - queue options changed: %u -> %u",
+                      previousCommandQueueDesc.options(),
+                      currentCommandQueueDesc.options());
         _runtimeConfigChain.append(NPU_VM_RUNTIME_CONFIG_TYPE_QUEUE_OPTIONS, currentCommandQueueDesc.options());
     }
     return _runtimeConfigChain.head();

@@ -7,12 +7,14 @@
 #include <common_test_utils/ov_tensor_utils.hpp>
 #include <cstring>
 #include <functional>
+#include <level_zero/ze_api.h>
 #include <map>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <tuple>
 #include <vector>
+#include <ze_command_queue_npu_ext.h>
 
 #include "common/npu_test_env_cfg.hpp"
 #include "common/utils.hpp"
@@ -985,6 +987,9 @@ TEST_P(InferWithHostCompileTests, SetProperty_Priority_RetryAfterUndersizedOutpu
     }
     auto& ctx = setupResult.context;
 
+    ScopedLogCapture logCapture;
+    core.set_property("NPU", ov::log::level(ov::log::Level::DEBUG));
+
     const ov::Shape shape = makeInputShape(model, 1, true);
     ov::Tensor inTensor = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 100, 0);
 
@@ -1003,7 +1008,15 @@ TEST_P(InferWithHostCompileTests, SetProperty_Priority_RetryAfterUndersizedOutpu
                                                 0);
     OV_ASSERT_NO_THROW(ctx.reqDynamic.set_input_tensor(0, inTensor));
     OV_ASSERT_NO_THROW(ctx.reqDynamic.set_tensor(model->output(), undersizedOutput));
+    logCapture.clear();
     ASSERT_ANY_THROW(ctx.reqDynamic.infer());
+
+    // The failed attempt never reached push()/Execute2 (it was rejected by check_tensor_and_predicted_shapes
+    // before the pipeline's command queue config is touched), so the HIGH priority must never have been applied.
+    const std::string failedAttemptLog = logCapture.str();
+    EXPECT_EQ(failedAttemptLog.find("update_runtime_config - priority changed"), std::string::npos)
+        << "The HIGH priority must not have been applied to the runtime since push() was never reached:\n"
+        << failedAttemptLog;
 
     // Second switch HIGH->MEDIUM, then retry with a correctly sized output tensor. The retry's Execute2
     // migrates the fence off the original queue, which must still be alive after both switches.
@@ -1013,8 +1026,21 @@ TEST_P(InferWithHostCompileTests, SetProperty_Priority_RetryAfterUndersizedOutpu
                                                                      100,
                                                                      0);
     OV_ASSERT_NO_THROW(ctx.reqDynamic.set_tensor(model->output(), validOutput));
+    logCapture.clear();
     OV_ASSERT_NO_THROW(
         setInputInferAndCompare(model, ctx.reqDynamic, ctx.reqReference, inTensor, "RetryUndersized_retry_medium"));
+
+    // The retry's push() must see the last value actually applied to the runtime (LOW, from the baseline) as the
+    // previous value, and jump directly to MEDIUM, confirming the stale HIGH attempt left no trace.
+    const std::string retryLog = logCapture.str();
+    const std::string expectedTransition =
+        "update_runtime_config - priority changed: " +
+        std::to_string(static_cast<int>(ZE_COMMAND_QUEUE_PRIORITY_PRIORITY_LOW)) + " -> " +
+        std::to_string(static_cast<int>(ZE_COMMAND_QUEUE_PRIORITY_NORMAL));
+    EXPECT_NE(retryLog.find(expectedTransition), std::string::npos)
+        << "Expected the retry's push() to apply a direct LOW->MEDIUM priority change (previous value must be "
+           "the last one actually applied to the runtime, not the stale/unapplied HIGH value):\n"
+        << retryLog;
 }
 
 // On a fresh infer request (no pipeline yet), an output tensor sized only for the model's smallest declared
@@ -1131,18 +1157,48 @@ TEST_P(InferWithHostCompileTests, SetProperty_WorkloadType_SingleCompiledModel) 
     ov::InferRequest reqDynamic = compiledModel.create_infer_request();
     ov::InferRequest reqRef = refModel.create_infer_request();
 
+    ScopedLogCapture logCapture;
+    core.set_property("NPU", ov::log::level(ov::log::Level::DEBUG));
+
     const ov::Shape shape = makeInputShape(model, 1, true);
     ov::Tensor inTensor = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 100, 0);
 
     OV_ASSERT_NO_THROW(setInputInferAndCompare(model, reqDynamic, reqRef, inTensor, "Workload_default_baseline"));
 
     OV_ASSERT_NO_THROW(compiledModel.set_property({{ov::workload_type.name(), ov::WorkloadType::EFFICIENT}}));
+    logCapture.clear();
     OV_ASSERT_NO_THROW(inferAndCompare(model, reqDynamic, reqRef, "Workload_DEFAULT_to_EFFICIENT"));
 
+    // DEFAULT->EFFICIENT must be applied to the runtime as a workload-type config diff.
+    const std::string toEfficientLog = logCapture.str();
+    const std::string expectedToEfficient =
+        "update_runtime_config - workload type changed to: " +
+        std::to_string(static_cast<int>(ZE_WORKLOAD_TYPE_BACKGROUND));
+    EXPECT_NE(toEfficientLog.find(expectedToEfficient), std::string::npos)
+        << "Expected DEFAULT->EFFICIENT to be applied as a workload-type config diff:\n"
+        << toEfficientLog;
+
+    logCapture.clear();
     OV_ASSERT_NO_THROW(inferAndCompare(model, reqDynamic, reqRef, "Workload_EFFICIENT_reuse"));
 
+    // No workload change between back-to-back EFFICIENT inferences: no config diff should be logged.
+    const std::string reuseLog = logCapture.str();
+    EXPECT_EQ(reuseLog.find("update_runtime_config - workload type changed"), std::string::npos)
+        << "Expected no workload-type config diff when reusing the same EFFICIENT workload type:\n"
+        << reuseLog;
+
     OV_ASSERT_NO_THROW(compiledModel.set_property({{ov::workload_type.name(), ov::WorkloadType::DEFAULT}}));
+    logCapture.clear();
     OV_ASSERT_NO_THROW(inferAndCompare(model, reqDynamic, reqRef, "Workload_EFFICIENT_to_DEFAULT"));
+
+    // EFFICIENT->DEFAULT must likewise be applied to the runtime as a workload-type config diff.
+    const std::string toDefaultLog = logCapture.str();
+    const std::string expectedToDefault =
+        "update_runtime_config - workload type changed to: " +
+        std::to_string(static_cast<int>(ZE_WORKLOAD_TYPE_DEFAULT));
+    EXPECT_NE(toDefaultLog.find(expectedToDefault), std::string::npos)
+        << "Expected EFFICIENT->DEFAULT to be applied as a workload-type config diff:\n"
+        << toDefaultLog;
 }
 
 // TURBO is a compile-time command queue option. Verify both compile-time values
