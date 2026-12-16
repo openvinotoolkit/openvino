@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "openvino/op/add.hpp"
+#include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/parameter.hpp"
@@ -128,6 +129,49 @@ TEST(smoke_AclFullyConnectedMemory, RebindsDynamicInputWithAndWithoutReshape) {
         expectValues(output, value, static_cast<float>(layerWidths.size()));
         expectAclFullyConnected(compiledModel, layerWidths.size());
     }
+}
+
+TEST(smoke_AclFullyConnectedMemory, RetriesOriginalShapeAfterPreparationFails) {
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{-1, inputChannels});
+    auto suffix = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{-1, 1});
+    auto weights = ov::op::v0::Constant::create(ov::element::f32, {outputChannels, inputChannels}, {1.0f});
+    auto matmul = std::make_shared<ov::op::v0::MatMul>(input, weights, false, true);
+    auto concat = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{matmul, suffix}, 1);
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{concat}, ov::ParameterVector{input, suffix});
+    auto compiledModel = ov::Core().compile_model(model,
+                                                  "CPU",
+                                                  ov::hint::inference_precision(ov::element::f32),
+                                                  ov::streams::num(1),
+                                                  ov::inference_num_threads(2));
+    auto request = compiledModel.create_infer_request();
+
+    constexpr size_t batch = 5;
+    ov::Tensor originalInput(ov::element::f32, {batch, inputChannels});
+    ov::Tensor suffixInput(ov::element::f32, {batch, 1});
+    std::fill_n(originalInput.data<float>(), originalInput.get_size(), 1.0f);
+    std::fill_n(suffixInput.data<float>(), suffixInput.get_size(), 3.0f);
+    request.set_input_tensor(0, originalInput);
+    request.set_input_tensor(1, suffixInput);
+    request.infer();
+    expectAclFullyConnected(compiledModel, 1);
+
+    // The new batch prepares MatMul before Concat rejects the mismatched inputs.
+    ov::Tensor rejectedInput(ov::element::f32, {2, inputChannels});
+    std::fill_n(rejectedInput.data<float>(), rejectedInput.get_size(), 0.0f);
+    request.set_input_tensor(0, rejectedInput);
+    ASSERT_THROW(request.infer(), ov::Exception);
+
+    std::fill_n(originalInput.data<float>(), originalInput.get_size(), 2.0f);
+    request.set_input_tensor(0, originalInput);
+    ASSERT_NO_THROW(request.infer());
+    const auto output = request.get_output_tensor();
+    ASSERT_THAT(output.get_shape(), ::testing::ElementsAre(batch, outputChannels + 1));
+    auto expected = std::vector<float>(output.get_size(), 2.0f * inputChannels);
+    for (size_t row = 0; row < batch; ++row) {
+        expected[row * (outputChannels + 1) + outputChannels] = 3.0f;
+    }
+    const auto* data = output.data<const float>();
+    EXPECT_THAT(std::vector<float>(data, data + output.get_size()), ::testing::ContainerEq(expected));
 }
 
 }  // namespace
