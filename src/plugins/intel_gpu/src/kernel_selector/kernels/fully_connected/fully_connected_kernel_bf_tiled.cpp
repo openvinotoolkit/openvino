@@ -17,6 +17,8 @@ static constexpr size_t lws_batches = 8;
 static constexpr size_t simd = 16;
 static constexpr size_t input_load_size = 4;
 static constexpr size_t min_quantize_grp_size = (simd * 2);  // SIMD * (min value of tile_ifm)
+// Group-64 DQ paths need the extra batch reuse to amortize frequent scale and zero-point loads.
+static constexpr size_t min_scale_group_for_tile_b_limit = 128;
 static constexpr size_t min_slm_size = 256;
 static std::vector<size_t> available_quantize_grp_size = {128, 64, 32};
 
@@ -203,7 +205,11 @@ bool should_dynamic_quantize(const fully_connected_params& params) {
 }
 
 bool should_limit_fp16_tile_b(const fully_connected_params& params) {
-    return !params.engineInfo.supports_immad && params.is_shape_agnostic && params.inputs[0].GetDType() == Datatype::F16;
+    if (params.engineInfo.supports_immad || !params.is_shape_agnostic || params.inputs[0].GetDType() != Datatype::F16) {
+        return false;
+    }
+
+    return !should_dynamic_quantize(params) || get_scale_group_size(params) >= min_scale_group_for_tile_b_limit;
 }
 
 bool is_weight_vertical(const fully_connected_params& params, size_t output_f) {
