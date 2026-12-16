@@ -124,13 +124,18 @@ static void upload_to_device(ProgramBuilder& p, cldnn::memory& dst, const char* 
 //    which the device cannot fault back in;
 //  - constants that need a type conversion, feed a Convert (constant propagation folds those into new memory) or use
 //    an image layout;
-//  - unaligned data or sizes, and constants below 1 MiB (copying those costs little).
+//  - unaligned data or sizes, and constants below 1 MiB (copying those costs little);
+//  - constants of If/Loop/TensorIterator bodies, whose programs do not keep the source buffers alive;
+//  - runtimes other than OpenCL (SYCL has no host-buffer import, Level Zero needs page-sized buffers), and models
+//    compiled for weightless caching, which re-create the constants on import.
 static bool can_wrap_host_constant(ProgramBuilder& p,
                                    const ov::op::v0::Constant& op,
                                    const cldnn::layout& layout,
                                    cldnn::data_types out_dtype,
                                    const char* data) {
-    if (p.get_engine().get_device_info().dev_type != cldnn::device_type::integrated_gpu) {
+    if (p.get_engine().get_device_info().dev_type != cldnn::device_type::integrated_gpu ||
+        p.get_engine().runtime_type() != cldnn::runtime_types::ocl || p.is_inner_program() ||
+        p.get_config().get_enable_weightless()) {
         return false;
     }
     const size_t bytes = layout.bytes_count();
@@ -144,12 +149,10 @@ static bool can_wrap_host_constant(ProgramBuilder& p,
     if (weight_sharing::Extension::get_constant_source_buffer(op)) {
         return false;
     }
-    for (const auto& t : op.output(0).get_target_inputs()) {
-        if (ov::is_type<ov::op::v0::Convert>(t.get_node())) {
-            return false;
-        }
-    }
-    return true;
+    const auto targets = op.output(0).get_target_inputs();
+    return std::ranges::none_of(targets, [](const ov::Input<ov::Node>& t) {
+        return ov::is_type<ov::op::v0::Convert>(t.get_node());
+    });
 }
 
 static void create_data(ProgramBuilder& p, const ov::Shape& const_shape, const std::shared_ptr<ov::op::v0::Constant>& op, const ConstProperties& props) {
