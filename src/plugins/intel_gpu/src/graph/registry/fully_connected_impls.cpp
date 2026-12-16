@@ -12,6 +12,7 @@
     #include "impls/onednn/fully_connected_onednn.hpp"
 #endif
 #if OV_GPU_WITH_OCL
+    #include "impls/ocl_v2/gguf/fc_gguf_opt.hpp"
     #include "impls/ocl_v2/ternocl_int2/fully_connected_ternocl_int2.hpp"
 #endif
 
@@ -36,6 +37,7 @@ const std::vector<std::shared_ptr<cldnn::ImplementationManager>>& Registry<fully
     };
 
     static const std::vector<std::shared_ptr<ImplementationManager>> impls = {
+        OV_GPU_CREATE_INSTANCE_OCL(ocl::FCGGUFOpt, shape_types::static_shape)
         OV_GPU_CREATE_INSTANCE_OCL(cldnn::ocl::TernoclInt2FCImplementationManager, shape_types::dynamic_shape)
         OV_GPU_CREATE_INSTANCE_OCL(cldnn::ocl::TernoclInt2FCImplementationManager, shape_types::static_shape)
         OV_GPU_CREATE_INSTANCE_CM(cm::FullyConnectedWoqU2ImplementationManager, shape_types::any)

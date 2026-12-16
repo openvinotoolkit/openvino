@@ -1,0 +1,122 @@
+// Copyright (C) 2018-2026 Intel Corporation
+// SPDX-License-Identifier: Apache-2.0
+//
+#include "fc_gguf_opt.hpp"
+
+#include <limits>
+
+#include "../primitive_ocl_base.hpp"
+#include "../utils/jitter.hpp"
+#include "../utils/kernel_generator.hpp"
+#include "fully_connected_inst.h"
+
+namespace ov::intel_gpu::ocl {
+namespace {
+
+constexpr size_t subgroup_size = 16;
+
+class FCGGUFOptGenerator : public KernelGenerator {
+public:
+    FCGGUFOptGenerator() : KernelGenerator("fc_gguf_opt") {}
+
+protected:
+    [[nodiscard]] JitConstants get_jit_constants(const RuntimeParams& params) const override {
+        auto jit = make_base_jit_constants(params);
+        const auto weights = params.get_input_layout(1).get_shape();
+        const auto input_type = params.get_input_layout(0).data_type;
+        const auto output_type = params.get_output_layout(0).data_type;
+        const element::Type weight_type(params.get_input_layout(1).data_type);
+        jit.add(make_type_jit_constants("INPUT0", input_type));
+        jit.add(make_type_jit_constants("OUTPUT", output_type));
+        jit.make("INPUT0_GET_INDEX(b,f,y,x)", "((b) * K_SIZE + (f))");
+        jit.make("OUTPUT_GET_INDEX(b,f,y,x)", "((b) * N_SIZE + (f))");
+        jit.make("K_SIZE", weights[1]);
+        jit.make("N_SIZE", weights[0]);
+        jit.make("OUTPUT_FEATURE_NUM", weights[0]);
+        jit.make("FC_INPUT_RANK", 2);
+        jit.make("FC_OUTPUT_RANK", 2);
+        jit.make("GGUF_BLOCK_ELEM", weight_type.block_elem_count());
+        jit.make("GGUF_BLOCK_BYTES", weight_type.block_byte_size());
+        jit.make("SG_SIZE", subgroup_size);
+        jit.make("NROW", 1);
+        jit.make("GGUF_IS_Q8_0", 1);
+        jit.make("HAS_FUSED_OPS", 0);
+        jit.make("HAS_FUSED_OPS_DECLS", 0);
+        return jit;
+    }
+
+    [[nodiscard]] Arguments get_arguments_desc(const RuntimeParams&) const override {
+        return {{ArgumentDescriptor::Types::INPUT, 0},
+                {ArgumentDescriptor::Types::INPUT, 1},
+                {ArgumentDescriptor::Types::OUTPUT, 0}};
+    }
+
+    [[nodiscard]] DispatchDataFunc get_dispatch_data_func() const override {
+        return DispatchDataFunc{[](const RuntimeParams& params, KernelData& kd, ImplRuntimeParams*) {
+            const auto output = params.get_output_layout(0).get_shape();
+            kd.params.workGroups.global = {output[1] * subgroup_size, output[0], 1};
+            kd.params.workGroups.local = {subgroup_size, 1, 1};
+        }};
+    }
+};
+
+class FCGGUFOptImpl : public PrimitiveImplOCL {
+public:
+    DECLARE_OBJECT_TYPE_SERIALIZATION(ov::intel_gpu::ocl::FCGGUFOptImpl)
+
+    Stage::Ptr fc = make_stage<FCGGUFOptGenerator>();
+
+    FCGGUFOptImpl() : PrimitiveImplOCL(FCGGUFOpt::get_type_info_static()) {}
+    explicit FCGGUFOptImpl(const RuntimeParams& params) : FCGGUFOptImpl() {
+        add_stage(fc, params);
+        OPENVINO_ASSERT(!_order.empty(), "[GPU] fc_gguf_opt: no kernel stage was added");
+    }
+
+    [[nodiscard]] std::unique_ptr<cldnn::primitive_impl> clone() const override {
+        return make_deep_copy<FCGGUFOptImpl>(this);
+    }
+
+    [[nodiscard]] cldnn::kernel_arguments_data get_arguments(const cldnn::primitive_inst& instance) const override {
+        const auto& fc_inst = static_cast<const cldnn::fully_connected_inst&>(instance);
+        cldnn::kernel_arguments_data args;
+        args.inputs = {instance.dep_memory_ptr(0), fc_inst.weights_memory()};
+        args.outputs = {instance.output_memory_ptr()};
+        return args;
+    }
+};
+
+}  // namespace
+
+bool FCGGUFOpt::validate_impl(const cldnn::program_node& node) const {
+    const auto& input = node.get_input_layout(0);
+    const auto& weights = node.get_input_layout(1);
+    const auto& output = node.get_output_layout(0);
+    const auto is_contiguous = [](const cldnn::layout& value) {
+        return value.is_static() && value.get_partial_shape().rank() == 2 && !value.data_padding &&
+               value.format == cldnn::format::bfyx;
+    };
+    const auto is_float = [](element::Type type) { return type == element::f16 || type == element::f32; };
+    if (weights.data_type != element::gguf_q8_0 || !is_float(input.data_type) || !is_float(output.data_type) ||
+        !is_contiguous(input) || !is_contiguous(weights) || !is_contiguous(output)) {
+        return false;
+    }
+
+    const auto prim = node.as<cldnn::fully_connected>().get_primitive();
+    const auto activation_shape = input.get_shape();
+    const auto weight_shape = weights.get_shape();
+    const auto output_shape = output.get_shape();
+    return prim->weights_transposed && prim->weights_layout == op::FcWeightsLayout::NK && !prim->bias.is_valid() &&
+           !prim->decompression_zero_point.is_valid() && prim->hadamard_block == 0 && node.get_fused_primitives().empty() &&
+           activation_shape[0] > 0 && weight_shape[0] > 0 && weight_shape[1] > 0 && weight_shape[1] % 32 == 0 &&
+           activation_shape[1] == weight_shape[1] && output_shape[0] == activation_shape[0] &&
+           output_shape[1] == weight_shape[0] && input.count() <= std::numeric_limits<int>::max() &&
+           weights.count() <= std::numeric_limits<int>::max() && output.count() <= std::numeric_limits<int>::max();
+}
+
+std::unique_ptr<cldnn::primitive_impl> FCGGUFOpt::create_impl(const cldnn::program_node&, const RuntimeParams& params) const {
+    return std::make_unique<FCGGUFOptImpl>(params);
+}
+
+}  // namespace ov::intel_gpu::ocl
+
+BIND_BINARY_BUFFER_WITH_TYPE(ov::intel_gpu::ocl::FCGGUFOptImpl)

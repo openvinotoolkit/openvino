@@ -42,6 +42,14 @@ static void CreateFullyConnectedCompressedOp(ProgramBuilder& p, const std::share
     auto activation_zero_point_input = op->get_input_size() > input_idx ? inputs[input_idx++] : cldnn::input_info();
     auto activation_precomputed_reduction = op->get_input_size() > input_idx ? inputs[input_idx++] : cldnn::input_info();
 
+    if (op->get_input_element_type(1).is_gguf_block()) {
+        const auto scale = ov::as_type_ptr<ov::op::v0::Constant>(op->get_input_node_shared_ptr(3));
+        OPENVINO_ASSERT(ov::is_type<ov::op::v0::Constant>(op->get_input_node_shared_ptr(1)) && bias_name.empty() &&
+                            zp_name.empty() && op->get_input_size() <= 5 && scale &&
+                            scale->cast_vector<float>() == std::vector<float>{1.f},
+                        "[GPU] Raw GGUF FC requires constant weights, unit scale, and no bias or extra quantization inputs");
+    }
+
     float zp_value = 0.0F;
     bool has_scalar_zp = false;
     if (!zp_name.empty()) {

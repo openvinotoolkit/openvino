@@ -260,5 +260,56 @@ TEST(PrepareGGUFWeights, NativeGatherCompilesPackedConstantAndMatchesCompatibili
     EXPECT_FLOAT_EQ(second_values[512], 2.f);
 }
 
+TEST(PrepareGGUFWeights, NativeFcCompilesPackedConstantAndMatchesCompatibility) {
+    Core core;
+    const auto devices = core.get_available_devices();
+    if (std::none_of(devices.begin(), devices.end(), [](const auto& device) { return device.rfind("GPU", 0) == 0; })) {
+        GTEST_SKIP() << "No OpenVINO GPU device";
+    }
+    const auto activation = std::make_shared<ov::op::v0::Parameter>(element::f32, Shape{1, 256});
+    const auto projection = std::make_shared<ov::op::v0::MatMul>(activation,
+                                                               make_weight(gguf::GGUF_TYPE_Q8_0),
+                                                               false,
+                                                               true);
+    const auto model = std::make_shared<Model>(OutputVector{projection}, ParameterVector{activation});
+    const auto compatible = model->clone();
+    ASSERT_TRUE(pass::ConvertGGUFFileWeights().run_on_model(compatible));
+    ASSERT_TRUE(lower_native_gguf_weights(model));
+
+    InferRequest actual;
+    InferRequest expected;
+    ASSERT_NO_THROW(actual = core.compile_model(model, "GPU", ov::enable_profiling(true),
+                                                ov::hint::inference_precision(element::f32)).create_infer_request());
+    ASSERT_NO_THROW(expected = core.compile_model(compatible, "GPU", ov::hint::inference_precision(element::f32))
+                                   .create_infer_request());
+    Tensor input(element::f32, {1, 256});
+    std::fill_n(input.data<float>(), input.get_size(), 1.f);
+    actual.set_input_tensor(input);
+    expected.set_input_tensor(input);
+    actual.infer();
+    expected.infer();
+
+    const auto profile = actual.get_profiling_info();
+    EXPECT_TRUE(std::any_of(profile.begin(), profile.end(), [](const auto& entry) {
+        return entry.status == ProfilingInfo::Status::EXECUTED && entry.exec_type.find("gguf") != std::string::npos;
+    }));
+    const auto output = actual.get_output_tensor();
+    const auto reference = expected.get_output_tensor();
+    ASSERT_EQ(output.get_element_type(), element::f32);
+    ASSERT_EQ(reference.get_element_type(), output.get_element_type());
+    ASSERT_EQ(output.get_shape(), (Shape{1, 2}));
+    ASSERT_EQ(reference.get_shape(), output.get_shape());
+    const auto* values = output.data<const float>();
+    EXPECT_TRUE(std::equal(values, values + output.get_size(), reference.data<const float>()));
+    EXPECT_FLOAT_EQ(values[0], 256.f);
+    EXPECT_FLOAT_EQ(values[1], 512.f);
+
+    const auto unsupported = model->clone();
+    const auto fc = as_type_ptr<op::FullyConnectedCompressed>(unsupported->get_results()[0]->get_input_node_shared_ptr(0));
+    ASSERT_TRUE(fc);
+    fc->set_argument(3, Constant::create(element::f16, Shape{1}, {2.f}));
+    EXPECT_THROW(core.compile_model(unsupported, "GPU"), ov::Exception);
+}
+
 }  // namespace
 }  // namespace ov::intel_gpu

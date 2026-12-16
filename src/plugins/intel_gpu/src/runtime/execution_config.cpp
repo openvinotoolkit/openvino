@@ -8,6 +8,7 @@
 #include <cstdlib>
 
 #include "intel_gpu/op/gated_residual.hpp"
+#include "intel_gpu/op/fully_connected_compressed.hpp"
 #include "intel_gpu/op/indirect_sdpa.hpp"
 #include "intel_gpu/op/kv_cache.hpp"
 #include "intel_gpu/op/sdpa.hpp"
@@ -87,6 +88,10 @@ bool requires_new_shape_infer(const std::shared_ptr<ov::Node>& op) {
     }
 
     if (ov::is_type<ov::op::internal::GatherCompressed>(op) && op->get_input_element_type(0).is_gguf_block()) {
+        return true;
+    }
+
+    if (ov::is_type<ov::intel_gpu::op::FullyConnectedCompressed>(op) && op->get_input_element_type(1).is_gguf_block()) {
         return true;
     }
 
