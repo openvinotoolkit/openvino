@@ -24,14 +24,13 @@
 #include "openvino/pass/pattern/matcher.hpp"
 #include "openvino/pass/pattern/op/pattern.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
-#include "openvino/util/pp.hpp"
 
 ov::intel_cpu::DecomposeReduceL2F16::DecomposeReduceL2F16() {
     MATCHER_SCOPE(DecomposeReduceL2F16);
     auto reduce_l2_m =
         ov::pass::pattern::wrap_type<ov::op::v4::ReduceL2>(ov::pass::pattern::type_matches(ov::element::f16));
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](ov::pass::pattern::Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](ov::pass::pattern::Matcher& m) {
         const auto reduce_l2 =
             ov::as_type_ptr<ov::op::v4::ReduceL2>(m.get_pattern_value_map().at(reduce_l2_m).get_node_shared_ptr());
         OPENVINO_ASSERT(reduce_l2, "DecomposeReduceL2F16: the matched node is not a ReduceL2");

@@ -21,7 +21,7 @@ namespace ov::intel_cpu {
  * ReduceL2Decomposition), so the element types are final and consecutive ReduceL2 are merged into one. The ReduceL2
  * nodes the f16 Reduce executor takes whole (the transformation callback returns true) stay whole.
  *
- * Applied to f16 inputs only: the other types (f32; bf16 has the f32 range) do not overflow before the square root.
+ * Applied to f16 inputs only: f32 and bf16, which has the f32 range, hold the squares of magnitudes up to 1.8e19.
  */
 class DecomposeReduceL2F16 : public ov::pass::MatcherPass {
 public:
