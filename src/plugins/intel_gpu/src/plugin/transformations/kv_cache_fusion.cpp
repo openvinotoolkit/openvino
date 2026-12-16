@@ -72,7 +72,7 @@ KVCacheFusionMatcher::KVCacheFusionMatcher() {
     auto present_input = std::make_shared<ov::pass::pattern::op::Or>(OutputVector{concat, convert_present});
     auto present = wrap_type<ov::op::v6::Assign>({present_input});
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](ov::pass::pattern::Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](ov::pass::pattern::Matcher& m) {
         if (transformation_callback(m.get_match_root())) {
             return false;
         }
@@ -276,7 +276,7 @@ QSAIndexerBlockCacheFusionMatcher::QSAIndexerBlockCacheFusionMatcher() {
     auto present_input = optional<ov::op::v0::Convert>({sliced}, consumers_count(1));
     auto present = wrap_type<ov::op::v6::Assign>({present_input});
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](ov::pass::pattern::Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](ov::pass::pattern::Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         const auto past_node = ov::as_type_ptr<ov::op::v6::ReadValue>(pattern_map.at(past).get_node_shared_ptr());
         const auto present_node = ov::as_type_ptr<ov::op::v6::Assign>(m.get_match_root());

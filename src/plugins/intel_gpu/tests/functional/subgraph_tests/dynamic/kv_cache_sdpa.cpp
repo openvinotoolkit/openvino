@@ -407,6 +407,11 @@ std::vector<Params> get_test_params() {
     // Compressed beam search (batch > 1 exercises indirect sdpa_opt path on IMMAD)
     p.push_back({with_rearrange, with_mask, !with_scale, !causal, compressed, 2, ov::element::Type_t::f16, 10, 4, 64, 64, 1, {0, 2, 1, 3}});
 
+    // Compressed, one-token first infer (KV length 1, e.g. Whisper's language detection): the per-token scales and zero
+    // points that non-IMMAD devices store interleaved are [B, H, 1, 2] there, which must not be taken for per-channel ones.
+    p.push_back({with_rearrange, with_mask, !with_scale, !causal, compressed, 1, ov::element::Type_t::f16, 3, 1, 64, 64, 1, {0, 1, 2, 3}, 1});
+    p.push_back({with_rearrange, !with_mask, !with_scale, causal, compressed, 1, ov::element::Type_t::f16, 3, 4, 64, 64, 1, {0, 2, 1, 3}, 1});
+
     /* -- causal mask -- */
 
     p.push_back({with_rearrange, !with_mask, !with_scale, causal, !compressed, 1, ov::element::Type_t::f16, 10, 1, 64, 64, 1, {0, 1, 2, 3}});
