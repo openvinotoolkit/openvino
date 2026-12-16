@@ -32,7 +32,7 @@ void reshape_to_static(std::shared_ptr<ov::Model> model,
             NPUW_ASSERT(input.get_partial_shape().size() == 3u);
             NPUW_ASSERT(input.get_partial_shape()[2].is_static());
             new_shape = ov::PartialShape({1, input_size, input.get_partial_shape()[2]});
-        } else if (input_name.find("ngram_embeddings") != std::string::npos) {
+        } else if (input.get_names().count("ngram_embeddings") != 0) {
             const auto& partial_shape = input.get_partial_shape();
             NPUW_ASSERT(partial_shape.size() == 4u);
             NPUW_ASSERT(partial_shape[2].is_static() && partial_shape[3].is_static());

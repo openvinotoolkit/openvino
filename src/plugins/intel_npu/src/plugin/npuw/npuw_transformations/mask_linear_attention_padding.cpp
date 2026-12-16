@@ -15,6 +15,7 @@
 
 #include "../logging.hpp"
 #include "../util.hpp"
+#include "openvino/core/rt_info.hpp"
 #include "openvino/core/validation_util.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/concat.hpp"
@@ -472,6 +473,7 @@ bool ov::npuw::MaskLinearAttentionPadding::run_on_model(const std::shared_ptr<ov
                                                                            site.concat->input_value(0),
                                                                            seq_axis);
         reordered->set_friendly_name(site.concat->get_friendly_name() + "/pad_aware");
+        ov::copy_runtime_info(site.concat, reordered);
         for (auto target : site.targets) {
             target.replace_source_output(reordered);
         }
