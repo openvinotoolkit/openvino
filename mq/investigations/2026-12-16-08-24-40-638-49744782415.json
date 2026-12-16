@@ -1,0 +1,49 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-16-08-24-40-638-49744782415",
+  "timestamp": "2026-12-16T08:24:40Z",
+  "run_id": "49744782415",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49744782415",
+  "workflow_name": "Android",
+  "pr_number": "39964",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/39964",
+  "author": "kwieloch-intel",
+  "category": "Code Issue",
+  "title": "Build fails: undeclared OV_CAPTURE_CPY_AND_THIS lambda capture (fuse_moe_scatter_reduce.cpp)",
+  "signature": "'OV_CAPTURE_CPY_AND_THIS' was not declared in this scope|Code Issue",
+  "signature_hash": "dd17ac9a421ab56a",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build arm64",
+      "conclusion": "failure",
+      "symptom": "Android NDK clang++ fails on src/plugins/intel_gpu/src/plugin/transformations/fuse_moe_scatter_reduce.cpp:40 with use of undeclared identifier OV_CAPTURE_CPY_AND_THIS; ninja stopped"
+    },
+    {
+      "name": "Build x64",
+      "conclusion": "failure",
+      "symptom": "Same undeclared OV_CAPTURE_CPY_AND_THIS error at fuse_moe_scatter_reduce.cpp:40, plus cascading lambda-capture errors; ninja stopped"
+    },
+    {
+      "name": "ci/gha_overall_status_android",
+      "conclusion": "failure",
+      "symptom": "Aggregate status check failed because Build arm64 and Build x64 failed"
+    }
+  ],
+  "key_errors": [
+    "src/plugins/intel_gpu/src/plugin/transformations/fuse_moe_scatter_reduce.cpp:40:43: error: use of undeclared identifier 'OV_CAPTURE_CPY_AND_THIS'",
+    "src/plugins/intel_gpu/src/plugin/transformations/fuse_moe_scatter_reduce.cpp:42:13: error: 'this' cannot be implicitly captured in this context",
+    "src/plugins/intel_gpu/src/plugin/transformations/fuse_moe_scatter_reduce.cpp:46:84: error: variable 'data_m' cannot be implicitly captured in a lambda with no capture-default specified",
+    "src/plugins/intel_gpu/src/plugin/transformations/fuse_moe_scatter_reduce.cpp:40:31: error: no viable conversion from '(lambda at .../fuse_moe_scatter_reduce.cpp:40:42)' to 'ov::matcher_pass_callback'",
+    "ninja: build stopped: subcommand failed."
+  ],
+  "root_cause": "Line 40 of fuse_moe_scatter_reduce.cpp uses the capture list [OV_CAPTURE_CPY_AND_THIS], a macro that is not defined in the local master checkout (HEAD 1aa34060; no definition or use under src/). The compiler rejects the lambda, and the errors cascade to the implicit captures of this and of the pattern nodes data_m, weights_m, row_lut_m, rows_m, weighted_m and split_m (lines 42-48). PR 39964 is not the cause: merge-group commit 98927c5 changes 9 files (intel_gpu SDPA kernels, sdpa_ocl.md, sdpa_gpu_test.cpp), and none of them is fuse_moe_scatter_reduce.cpp. The file is therefore already in the queue base tree, and the macro it needs is missing there. Origin is unverified: prior records point to open PR 40406 and to closed PR 40805, which removed the macro from master.",
+  "reproduction_steps": "Build the Android target (NDK 29, aarch64, clang++ -std=c++20) at merge-group commit 98927c5d3340c3b43a8c996ddbd249e78b7390c6, or compile src/plugins/intel_gpu/src/plugin/transformations/fuse_moe_scatter_reduce.cpp alone with the flags from the log. The error is deterministic.",
+  "recommended_actions": [
+    "Owner of the change that adds fuse_moe_scatter_reduce.cpp (not in PR 39964; attribution unverified): define OV_CAPTURE_CPY_AND_THIS in a header the file includes, or replace the capture list at lines 40-48 with explicit captures (this, data_m, weights_m, row_lut_m, rows_m, weighted_m, split_m).",
+    "Rebase that change onto master so it no longer depends on the removed macro, and confirm the intel_gpu plugin builds for Android and x64.",
+    "No change to PR 39964 is needed; re-queue it once the fix is in the batch."
+  ],
+  "prevention_strategies": "Do not use OV_* capture macros in lambdas. When a macro is removed from master, check in-flight changes for uses of it. Merge-queue batches that add new plugin files should build those files on every target before they are queued.",
+  "historical_context": "Signature dd17ac9a421ab56a had 28 recorded occurrences before this run (first seen 2026-12-09T10:08:22Z; 17 within the prior 12 hours). It collapses GCC, MSVC, clang-tidy and Android variants of the same undeclared-macro error. Affected PRs include 40790, 40433, 40406, 40965, 41140, 40495, 38941, 39987, 41017 and 41000. No resolution is recorded in memory. Adjacent but distinct: ccd816b048b85b86 (implicit this capture deprecated in C++20 GPU matcher callbacks)."
+}
