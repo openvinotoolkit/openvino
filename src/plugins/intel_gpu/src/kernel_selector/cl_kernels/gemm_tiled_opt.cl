@@ -32,6 +32,9 @@
 #if USE_FP16_ACC
     // FP16 inputs: each K tile partial sum starts from zero at the native FP16 FMA rate and is merged into
     // the float running sum (c_tile), so that a long K reduction does not lose the small tile sums.
+    // Precision limits, even when the exact result fits in FP16 (gemm_gpu_tests.fp16_k_tile_accumulation_limit_*):
+    // the terms of a K tile are added at FP16 precision, so a small term after a large one in the same tile is rounded
+    // away, a product below 2^-24 is lost, and a tile partial sum above 65504 overflows to inf.
     #define K_TILE_ACC_INIT(acc)        ((B_FLOATN)(ACCUMULATOR_VAL_ZERO))
     #define K_TILE_ACC_MERGE(acc, part) acc += CAT(convert_, ACC_FLOATN)(part)
     // With SIMD16 and B_VEC_SIZE 2 (TILE_N 32), the float running sums take half of the registers: the compiler then
