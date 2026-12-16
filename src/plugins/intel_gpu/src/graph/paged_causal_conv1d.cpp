@@ -21,12 +21,15 @@ layout paged_causal_conv1d_inst::calc_output_layout(const paged_causal_conv1d_no
 }
 
 template <typename ShapeType>
-std::vector<layout> paged_causal_conv1d_inst::calc_output_layouts(const paged_causal_conv1d_node& node, const kernel_impl_params& impl_param) {
+std::vector<layout> paged_causal_conv1d_inst::calc_output_layouts(const paged_causal_conv1d_node& /*node*/, const kernel_impl_params& impl_param) {
     constexpr size_t native_input_count = paged_causal_conv1d::CACHE_INTERVAL + 1;
-    const auto& all_inputs = node.get_input_layouts();
-    OPENVINO_ASSERT(all_inputs.size() >= native_input_count, "paged_causal_conv1d must have at least 9 inputs");
+    OPENVINO_ASSERT(impl_param.input_layouts.size() >= native_input_count,
+                    "paged_causal_conv1d must have at least ",
+                    native_input_count,
+                    " inputs, got ",
+                    impl_param.input_layouts.size());
 
-    const auto input_layout = impl_param.get_input_layout(0);
+    const auto& input_layout = impl_param.get_input_layout(0);
 
     std::vector<ShapeType> input_shapes;
     input_shapes.reserve(native_input_count);
@@ -34,11 +37,12 @@ std::vector<layout> paged_causal_conv1d_inst::calc_output_layouts(const paged_ca
         input_shapes.push_back(impl_param.get_input_layout(i).get<ShapeType>());
     }
 
+    const auto desc = impl_param.typed_desc<paged_causal_conv1d>();
     ov::op::internal::PagedCausalConv1D op;
-    op.set_dilation(node.get_primitive()->dilation);
+    op.set_dilation(desc->dilation);
     const auto output_shapes = ov::op::internal::shape_infer(&op, input_shapes);
 
-    auto output_type = input_layout.data_type;
+    auto output_type = desc->output_data_types[0].value_or(input_layout.data_type);
     if (impl_param.has_fused_primitives()) {
         output_type = impl_param.get_output_element_type();
     }

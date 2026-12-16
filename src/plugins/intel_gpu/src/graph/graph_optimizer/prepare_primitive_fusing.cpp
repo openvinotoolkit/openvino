@@ -1006,6 +1006,15 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
             });
         };
 
+        auto paged_causal_conv1d_supports_fusings = [](const program_node& input, const activation_node& activation_node) -> bool {
+            const auto& input_layout = input.get_output_layout();
+            const auto act_dt = activation_node.get_output_layout().data_type;
+            return input.get_users().size() == 1 && !input.can_be_optimized() && !input.is_output() &&
+                   activation_node.get_dependencies().size() == 1 && !activation_node.is_parameterized() && !activation_node.has_fused_primitives() &&
+                   input_layout.format == format::bfyx && cldnn::one_of(act_dt, {data_types::f16, data_types::f32}) &&
+                   input_layout.data_type == act_dt;
+        };
+
         auto fuse_activation_f = [&](activation_node& activation_node) {
             GPU_DEBUG_IF(p.get_config().get_disable_post_ops_fusions() != 0) {
                 GPU_DEBUG_IF(p.get_config().get_disable_post_ops_fusions() != 11)
@@ -1111,9 +1120,7 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
 
             should_fuse |= input.is_type<lora>() && lora_supports_fusings(input.as<lora>());
 
-            should_fuse |= input.is_type<paged_causal_conv1d>() && activation_node.get_dependencies().size() == 1 && !input.can_be_optimized() &&
-                           !input.is_output() && !activation_node.has_fused_primitives() &&
-                           cldnn::one_of(activation_node.get_output_layout().data_type, {data_types::f16, data_types::f32});
+            should_fuse |= input.is_type<paged_causal_conv1d>() && paged_causal_conv1d_supports_fusings(input, activation_node);
 
             bool legacy_fusion = activation_node.get_dependencies().size() == 1 &&
                                  !input.can_be_optimized() &&

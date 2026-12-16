@@ -23,16 +23,6 @@ struct PagedCausalConv1DRef : public ImplementationManager {
 
     [[nodiscard]] bool validate_impl(const program_node& node) const override {
         assert(node.is_type<paged_causal_conv1d>());
-        const auto& fused_prims = node.get_fused_primitives();
-        if (!fused_ops_are_one_of<activation>(fused_prims)) {
-            return false;
-        }
-        for (const auto& fd : fused_prims) {
-            if (fd.has_outer_dep()) {
-                return false;
-            }
-        }
-
         static constexpr std::array supported_fmts = {
             format::bfyx,
         };
@@ -42,8 +32,19 @@ struct PagedCausalConv1DRef : public ImplementationManager {
             ov::element::f32,
         };
 
+        const auto& fused_prims = node.get_fused_primitives();
+        if (!fused_ops_are_one_of<activation>(fused_prims)) {
+            return false;
+        }
+        for (const auto& fd : fused_prims) {
+            if (fd.has_outer_dep() || !fd.deps.empty() || fd.inputs.size() != 1 || fd.typed_desc<activation>()->additional_params_input.is_valid() ||
+                !one_of(fd.get_output_layout().data_type, supported_real_types)) {
+                return false;
+            }
+        }
+
         constexpr size_t native_input_count = paged_causal_conv1d::CACHE_INTERVAL + 1;
-        if (node.get_inputs_count() != native_input_count || node.get_dependencies().size() < native_input_count) {
+        if (node.get_inputs_count() != native_input_count || node.get_dependencies().size() != native_input_count) {
             return false;
         }
 

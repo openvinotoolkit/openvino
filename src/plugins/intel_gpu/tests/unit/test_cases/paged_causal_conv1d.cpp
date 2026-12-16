@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <intel_gpu/primitives/activation.hpp>
+#include <intel_gpu/primitives/data.hpp>
 #include <intel_gpu/primitives/input_layout.hpp>
 #include <intel_gpu/primitives/paged_causal_conv1d.hpp>
 #include <intel_gpu/primitives/reshape.hpp>
@@ -194,6 +195,10 @@ struct paged_causal_conv1d_test_base : public ::testing::Test {
             return x / (1.0f + std::exp(-params.a * x));
         case activation_func::logistic:
             return 1.0f / (1.0f + std::exp(-x));
+        case activation_func::clamp:
+            return std::max(params.a, std::min(params.b, x));
+        case activation_func::softsign:
+            return x / (1.0f + std::abs(x));
         default:
             OPENVINO_THROW("Unsupported activation_func in paged_causal_conv1d reference");
         }
@@ -590,9 +595,13 @@ struct paged_causal_conv1d_test_base : public ::testing::Test {
         }
         std::string act_name;
         if (p.fused_act == activation_func::swish) {
-            act_name = "_swish";
+            act_name = p.act_params.a == 1.0f ? "_swish" : "_swish_beta" + std::to_string(static_cast<int>(std::round(p.act_params.a * 10.0f)));
         } else if (p.fused_act == activation_func::logistic) {
             act_name = "_sigmoid";
+        } else if (p.fused_act == activation_func::clamp) {
+            act_name = "_clamp";
+        } else if (p.fused_act == activation_func::softsign) {
+            act_name = "_softsign";
         }
         return "paged_causal_conv1d_gpu_test_" + p.precision.to_string() + "_tokens_" + std::to_string(p.tokens) + "_seq_" + std::to_string(p.num_sequences) +
                "_hidden_" + std::to_string(p.hidden_size) + "_kernel_" + std::to_string(p.kernel_size) + (p.with_bias ? "_bias" : "_no_bias") +
@@ -604,7 +613,7 @@ struct paged_causal_conv1d_test_base : public ::testing::Test {
 struct paged_causal_conv1d_gpu_test : public paged_causal_conv1d_test_base, public ::testing::WithParamInterface<paged_causal_conv1d_test_params> {};
 
 TEST_P(paged_causal_conv1d_gpu_test, basic) {
-    const auto p = GetParam();
+    const auto& p = GetParam();
     execute(p);
 }
 
@@ -678,7 +687,14 @@ INSTANTIATE_TEST_SUITE_P(
         paged_causal_conv1d_test_params{8, 2, 16, 4, ov::element::f32, true, false, false, 3, paging_mode::negative_read_block, {}, false, activation_func::logistic, {0.0f, 0.0f}},
         paged_causal_conv1d_test_params{12, 3, 16, 4, ov::element::f16, true, false, false, 2, paging_mode::mixed, {}, false, activation_func::logistic, {0.0f, 0.0f}},
         paged_causal_conv1d_test_params{8, 2, 16, 4, ov::element::f16, true, false, false, 1, paging_mode::negative_read_block, {}, true, activation_func::logistic, {0.0f, 0.0f}},
-        paged_causal_conv1d_test_params{8, 2, 16, 4, ov::element::f16, true, true, false, 1, paging_mode::negative_read_block, {}, false, activation_func::logistic, {0.0f, 0.0f}}),
+        paged_causal_conv1d_test_params{8, 2, 16, 4, ov::element::f16, true, true, false, 1, paging_mode::negative_read_block, {}, false, activation_func::logistic, {0.0f, 0.0f}},
+        // Non-unit swish beta, two-parameter clamp, and softsign (regression for ocl_v2 fabs codegen).
+        paged_causal_conv1d_test_params{8, 2, 16, 4, ov::element::f16, true, false, false, 1, paging_mode::cache_interval, {}, false, activation_func::swish, {2.0f, 0.0f}},
+        paged_causal_conv1d_test_params{8, 2, 16, 4, ov::element::f32, true, true, false, 3, paging_mode::cache_interval, {}, true, activation_func::swish, {2.0f, 0.0f}},
+        paged_causal_conv1d_test_params{8, 2, 16, 4, ov::element::f16, true, false, false, 1, paging_mode::cache_interval, {}, false, activation_func::clamp, {-0.5f, 0.75f}},
+        paged_causal_conv1d_test_params{8, 2, 16, 4, ov::element::f32, true, false, false, 3, paging_mode::cache_interval, {}, true, activation_func::clamp, {-0.5f, 0.75f}},
+        paged_causal_conv1d_test_params{8, 2, 16, 4, ov::element::f16, true, false, false, 1, paging_mode::cache_interval, {}, false, activation_func::softsign, {0.0f, 0.0f}},
+        paged_causal_conv1d_test_params{8, 2, 16, 4, ov::element::f32, true, false, false, 3, paging_mode::cache_interval, {}, false, activation_func::softsign, {0.0f, 0.0f}}),
     paged_causal_conv1d_gpu_test::PrintToStringParamName);
 
 class paged_causal_conv1d_fused_activation_test : public paged_causal_conv1d_test_base {
@@ -1030,6 +1046,7 @@ TEST_F(paged_causal_conv1d_fused_activation_test, fuse_swish_through_rank_changi
     ASSERT_FALSE(conv_id.empty());
     ASSERT_TRUE(net->get_primitive(conv_id)->get_impl()->supports_replay());
 
+    ASSERT_EQ(out_mem->get_layout().get_shape(), (ov::Shape{static_cast<size_t>(tokens), 1u, static_cast<size_t>(hidden_size)}));
     ASSERT_EQ(out_mem->count(), ref_output.size());
     {
         cldnn::mem_lock<ov::float16, mem_lock_type::read> out_ptr(out_mem, get_test_stream());
@@ -1063,6 +1080,376 @@ TEST_F(paged_causal_conv1d_fused_activation_test, fuse_swish_through_rank_changi
     const auto executed2 = net2->get_executed_primitives();
     ASSERT_EQ(count_executed_by_type(*net2, executed2, paged_causal_conv1d::type_id()), 1u);
     ASSERT_EQ(count_executed_by_type(*net2, executed2, activation::type_id()), 1u);
+
+    // Dilated PLE-like f32 case (dilation = 3 -> PagedCausalConv1DRef) through the same rank-changing Unsqueeze chain.
+    {
+        constexpr int32_t ple_dilation = 3;
+        constexpr int32_t ple_window = (kernel_size - 1) * ple_dilation + 1;
+        const data_types f32_dt = data_types::f32;
+        const layout f32_input_l(ov::PartialShape{tokens, hidden_size}, f32_dt, format::bfyx);
+        const layout f32_state_l(ov::PartialShape{page.num_blocks, hidden_size, ple_window}, f32_dt, format::bfyx);
+        const layout f32_weight_l(ov::PartialShape{hidden_size, 1, kernel_size}, f32_dt, format::bfyx);
+        const layout f32_bias_l(ov::PartialShape{hidden_size}, f32_dt, format::bfyx);
+
+        auto f32_in = rg.generate_random_1d<float>(ov::shape_size(f32_input_l.get_shape()), -1.0f, 1.0f, 256);
+        auto f32_state = rg.generate_random_1d<float>(ov::shape_size(f32_state_l.get_shape()), -1.0f, 1.0f, 256);
+        auto f32_weight = rg.generate_random_1d<float>(ov::shape_size(f32_weight_l.get_shape()), -1.0f, 1.0f, 256);
+        auto f32_bias = rg.generate_random_1d<float>(ov::shape_size(f32_bias_l.get_shape()), -0.5f, 0.5f, 256);
+
+        std::vector<float> ple_ref_state = f32_state;
+        std::vector<float> ple_ref_out;
+        run_reference(f32_in,
+                      f32_weight,
+                      f32_bias,
+                      ple_ref_state,
+                      page.subsequence_begins,
+                      page.block_indices,
+                      page.block_indices_begins,
+                      page.past_lens,
+                      page.cache_interval,
+                      hidden_size,
+                      kernel_size,
+                      ple_dilation,
+                      ple_ref_out,
+                      activation_func::swish,
+                      act_params);
+
+        auto f32_in_mem = engine.allocate_memory(f32_input_l);
+        auto f32_state_mem = engine.allocate_memory(f32_state_l);
+        auto f32_weight_mem = engine.allocate_memory(f32_weight_l);
+        auto f32_bias_mem = engine.allocate_memory(f32_bias_l);
+        load_input(f32_in_mem, f32_in);
+        load_input(f32_state_mem, f32_state);
+        load_input(f32_weight_mem, f32_weight);
+        load_input(f32_bias_mem, f32_bias);
+
+        topology ple_topo;
+        ple_topo.add(input_layout("input_embeds", layout(ov::PartialShape{ov::Dimension::dynamic(), hidden_size}, f32_dt, format::bfyx)));
+        ple_topo.add(input_layout("conv_state_table", layout(ov::PartialShape{ov::Dimension::dynamic(), hidden_size, ple_window}, f32_dt, format::bfyx)));
+        ple_topo.add(input_layout("conv_weight", f32_weight_l));
+        ple_topo.add(input_layout("conv_bias", f32_bias_l));
+        ple_topo.add(input_layout("subsequence_begins", layout(ov::PartialShape{ov::Dimension::dynamic()}, data_types::i32, format::bfyx)));
+        ple_topo.add(input_layout("block_indices", layout(ov::PartialShape{ov::Dimension::dynamic()}, data_types::i32, format::bfyx)));
+        ple_topo.add(input_layout("block_indices_begins", layout(ov::PartialShape{ov::Dimension::dynamic()}, data_types::i32, format::bfyx)));
+        ple_topo.add(input_layout("past_lens", layout(ov::PartialShape{ov::Dimension::dynamic()}, data_types::i32, format::bfyx)));
+        ple_topo.add(input_layout("cache_interval", layout(ov::PartialShape{ov::Dimension::dynamic()}, data_types::i32, format::bfyx)));
+
+        paged_causal_conv1d ple_prim("paged_causal_conv1d",
+                                     {input_info("input_embeds"),
+                                      input_info("conv_state_table"),
+                                      input_info("conv_weight"),
+                                      input_info("conv_bias"),
+                                      input_info("subsequence_begins"),
+                                      input_info("block_indices"),
+                                      input_info("block_indices_begins"),
+                                      input_info("past_lens"),
+                                      input_info("cache_interval")});
+        ple_prim.dilation = ple_dilation;
+        ple_topo.add(ple_prim);
+        ple_topo.add(reshape("conv_unsqueeze",
+                             input_info("paged_causal_conv1d"),
+                             false,
+                             std::vector<int64_t>{-1, hidden_size, 1},
+                             ov::PartialShape{ov::Dimension::dynamic(), hidden_size, 1}));
+        ple_topo.add(activation("conv_act", input_info("conv_unsqueeze"), activation_func::swish, act_params));
+        ple_topo.add(reshape("post_reshape",
+                             input_info("conv_act"),
+                             false,
+                             std::vector<int64_t>{-1, 1, hidden_size},
+                             ov::PartialShape{ov::Dimension::dynamic(), 1, hidden_size}));
+        ple_topo.add(reorder("output", input_info("post_reshape"), format::bfyx, f32_dt));
+
+        auto [ple_out_mem, ple_net] = run_network(ple_topo,
+                                                  f32_in_mem,
+                                                  f32_state_mem,
+                                                  f32_weight_mem,
+                                                  f32_bias_mem,
+                                                  subseq_mem,
+                                                  block_idx_mem,
+                                                  block_idx_begins_mem,
+                                                  past_lens_mem,
+                                                  cache_interval_mem,
+                                                  false,
+                                                  true);
+        const auto ple_exec = ple_net->get_executed_primitives();
+        const auto ple_conv_id = find_executed_conv_id(*ple_net, ple_exec);
+        ASSERT_FALSE(ple_conv_id.empty());
+        ASSERT_EQ(ple_net->get_primitive(ple_conv_id)->get_impl()->m_manager->get_type_info(),
+                  ov::intel_gpu::ocl::PagedCausalConv1DRef::get_type_info_static());
+        ASSERT_EQ(count_executed_by_type(*ple_net, ple_exec, activation::type_id()), 0u);
+        ASSERT_EQ(ple_out_mem->get_layout().get_shape(), (ov::Shape{static_cast<size_t>(tokens), 1u, static_cast<size_t>(hidden_size)}));
+        cldnn::mem_lock<float, mem_lock_type::read> ple_out_ptr(ple_out_mem, get_test_stream());
+        for (size_t i = 0; i < ple_ref_out.size(); i++) {
+            ASSERT_NEAR(ple_out_ptr[i], ple_ref_out[i], 1e-4f) << " PLE at index=" << i;
+        }
+    }
+}
+
+TEST_F(paged_causal_conv1d_fused_activation_test, chained_unary_activations_fuse_and_match_ref) {
+    auto& engine = get_test_engine();
+    constexpr int32_t tokens = 8;
+    constexpr int32_t num_sequences = 2;
+    constexpr int32_t hidden_size = 16;
+    constexpr int32_t kernel_size = 4;
+    constexpr int32_t dilation = 1;
+    const data_types dt = data_types::f32;
+    const activation_additional_params swish_params{1.0f, 0.0f};
+    const activation_additional_params clamp_params{-0.25f, 0.5f};
+
+    const paged_causal_conv1d_test_params p{tokens, num_sequences, hidden_size, kernel_size, ov::element::f32, true, false, false, dilation};
+    const auto page = make_paging_desc(p);
+
+    const layout input_l({tokens, hidden_size}, dt, format::bfyx);
+    const layout state_l({page.num_blocks, hidden_size, kernel_size}, dt, format::bfyx);
+    const layout weight_l({hidden_size, 1, kernel_size}, dt, format::bfyx);
+    const layout bias_l({hidden_size}, dt, format::bfyx);
+    const layout subseq_l({static_cast<int32_t>(page.subsequence_begins.size())}, data_types::i32, format::bfyx);
+    const layout block_idx_l({static_cast<int32_t>(page.block_indices.size())}, data_types::i32, format::bfyx);
+    const layout block_idx_begins_l({static_cast<int32_t>(page.block_indices_begins.size())}, data_types::i32, format::bfyx);
+    const layout past_lens_l({static_cast<int32_t>(page.past_lens.size())}, data_types::i32, format::bfyx);
+    const layout cache_interval_l({static_cast<int32_t>(page.cache_interval.size())}, data_types::i32, format::bfyx);
+
+    auto input_embeds = rg.generate_random_1d<float>(ov::shape_size(input_l.get_shape()), -1.5f, 1.5f, 256);
+    auto init_state = rg.generate_random_1d<float>(ov::shape_size(state_l.get_shape()), -1.0f, 1.0f, 256);
+    auto conv_weight = rg.generate_random_1d<float>(ov::shape_size(weight_l.get_shape()), -1.0f, 1.0f, 256);
+    auto conv_bias = rg.generate_random_1d<float>(ov::shape_size(bias_l.get_shape()), -0.5f, 0.5f, 256);
+
+    std::vector<float> ref_state = init_state;
+    std::vector<float> ref_output;
+    run_reference(input_embeds,
+                  conv_weight,
+                  conv_bias,
+                  ref_state,
+                  page.subsequence_begins,
+                  page.block_indices,
+                  page.block_indices_begins,
+                  page.past_lens,
+                  page.cache_interval,
+                  hidden_size,
+                  kernel_size,
+                  dilation,
+                  ref_output,
+                  activation_func::swish,
+                  swish_params);
+    for (auto& v : ref_output) {
+        v = apply_activation_ref(v, activation_func::clamp, clamp_params);
+    }
+
+    auto input_mem = engine.allocate_memory(input_l);
+    auto state_mem = engine.allocate_memory(state_l);
+    auto weight_mem = engine.allocate_memory(weight_l);
+    auto bias_mem = engine.allocate_memory(bias_l);
+    auto subseq_mem = engine.allocate_memory(subseq_l);
+    auto block_idx_mem = engine.allocate_memory(block_idx_l);
+    auto block_idx_begins_mem = engine.allocate_memory(block_idx_begins_l);
+    auto past_lens_mem = engine.allocate_memory(past_lens_l);
+    auto cache_interval_mem = engine.allocate_memory(cache_interval_l);
+    load_input(input_mem, input_embeds);
+    load_input(state_mem, init_state);
+    load_input(weight_mem, conv_weight);
+    load_input(bias_mem, conv_bias);
+    load_input(subseq_mem, page.subsequence_begins);
+    load_input(block_idx_mem, page.block_indices);
+    load_input(block_idx_begins_mem, page.block_indices_begins);
+    load_input(past_lens_mem, page.past_lens);
+    load_input(cache_interval_mem, page.cache_interval);
+
+    topology topo;
+    topo.add(input_layout("input_embeds", input_l));
+    topo.add(input_layout("conv_state_table", state_l));
+    topo.add(input_layout("conv_weight", weight_l));
+    topo.add(input_layout("conv_bias", bias_l));
+    topo.add(input_layout("subsequence_begins", subseq_l));
+    topo.add(input_layout("block_indices", block_idx_l));
+    topo.add(input_layout("block_indices_begins", block_idx_begins_l));
+    topo.add(input_layout("past_lens", past_lens_l));
+    topo.add(input_layout("cache_interval", cache_interval_l));
+    topo.add(paged_causal_conv1d("paged_causal_conv1d",
+                                 {input_info("input_embeds"),
+                                  input_info("conv_state_table"),
+                                  input_info("conv_weight"),
+                                  input_info("conv_bias"),
+                                  input_info("subsequence_begins"),
+                                  input_info("block_indices"),
+                                  input_info("block_indices_begins"),
+                                  input_info("past_lens"),
+                                  input_info("cache_interval")}));
+    topo.add(activation("conv_swish", input_info("paged_causal_conv1d"), activation_func::swish, swish_params));
+    topo.add(activation("conv_clamp", input_info("conv_swish"), activation_func::clamp, clamp_params));
+    topo.add(reorder("output", input_info("conv_clamp"), format::bfyx, dt));
+
+    auto [out_mem, net] = run_network(topo,
+                                      input_mem,
+                                      state_mem,
+                                      weight_mem,
+                                      bias_mem,
+                                      subseq_mem,
+                                      block_idx_mem,
+                                      block_idx_begins_mem,
+                                      past_lens_mem,
+                                      cache_interval_mem,
+                                      false,
+                                      true);
+
+    const auto executed = net->get_executed_primitives();
+    ASSERT_EQ(count_executed_by_type(*net, executed, paged_causal_conv1d::type_id()), 1u);
+    ASSERT_EQ(count_executed_by_type(*net, executed, activation::type_id()), 0u);
+    cldnn::mem_lock<float, mem_lock_type::read> out_ptr(out_mem, get_test_stream());
+    for (size_t i = 0; i < ref_output.size(); i++) {
+        ASSERT_NEAR(out_ptr[i], ref_output[i], 1e-4f) << " at index=" << i;
+    }
+    cldnn::mem_lock<float, mem_lock_type::read> state_ptr(state_mem, get_test_stream());
+    for (size_t i = 0; i < ref_state.size(); i++) {
+        ASSERT_NEAR(state_ptr[i], ref_state[i], 1e-4f) << " state mismatch at index=" << i;
+    }
+}
+
+TEST_F(paged_causal_conv1d_fused_activation_test, negative_parameterized_prelu_and_swoosh_do_not_fuse) {
+    auto& engine = get_test_engine();
+    constexpr int32_t tokens = 8;
+    constexpr int32_t num_sequences = 2;
+    constexpr int32_t hidden_size = 16;
+    constexpr int32_t kernel_size = 4;
+    const data_types dt = data_types::f32;
+
+    const paged_causal_conv1d_test_params p{tokens, num_sequences, hidden_size, kernel_size, ov::element::f32, true};
+    const auto page = make_paging_desc(p);
+
+    const layout input_l({tokens, hidden_size}, dt, format::bfyx);
+    const layout state_l({page.num_blocks, hidden_size, kernel_size}, dt, format::bfyx);
+    const layout weight_l({hidden_size, 1, kernel_size}, dt, format::bfyx);
+    const layout bias_l({hidden_size}, dt, format::bfyx);
+    const layout subseq_l({static_cast<int32_t>(page.subsequence_begins.size())}, data_types::i32, format::bfyx);
+    const layout block_idx_l({static_cast<int32_t>(page.block_indices.size())}, data_types::i32, format::bfyx);
+    const layout block_idx_begins_l({static_cast<int32_t>(page.block_indices_begins.size())}, data_types::i32, format::bfyx);
+    const layout past_lens_l({static_cast<int32_t>(page.past_lens.size())}, data_types::i32, format::bfyx);
+    const layout cache_interval_l({static_cast<int32_t>(page.cache_interval.size())}, data_types::i32, format::bfyx);
+
+    auto input_embeds = rg.generate_random_1d<float>(ov::shape_size(input_l.get_shape()), -1.0f, 1.0f, 256);
+    auto init_state = rg.generate_random_1d<float>(ov::shape_size(state_l.get_shape()), -1.0f, 1.0f, 256);
+    auto conv_weight = rg.generate_random_1d<float>(ov::shape_size(weight_l.get_shape()), -1.0f, 1.0f, 256);
+    auto conv_bias = rg.generate_random_1d<float>(ov::shape_size(bias_l.get_shape()), -0.5f, 0.5f, 256);
+    auto slope_vals = rg.generate_random_1d<float>(static_cast<size_t>(hidden_size), 0.05f, 0.3f, 256);
+
+    auto input_mem = engine.allocate_memory(input_l);
+    auto weight_mem = engine.allocate_memory(weight_l);
+    auto bias_mem = engine.allocate_memory(bias_l);
+    auto subseq_mem = engine.allocate_memory(subseq_l);
+    auto block_idx_mem = engine.allocate_memory(block_idx_l);
+    auto block_idx_begins_mem = engine.allocate_memory(block_idx_begins_l);
+    auto past_lens_mem = engine.allocate_memory(past_lens_l);
+    auto cache_interval_mem = engine.allocate_memory(cache_interval_l);
+    load_input(input_mem, input_embeds);
+    load_input(weight_mem, conv_weight);
+    load_input(bias_mem, conv_bias);
+    load_input(subseq_mem, page.subsequence_begins);
+    load_input(block_idx_mem, page.block_indices);
+    load_input(block_idx_begins_mem, page.block_indices_begins);
+    load_input(past_lens_mem, page.past_lens);
+    load_input(cache_interval_mem, page.cache_interval);
+
+    auto add_common_inputs = [&](topology& topo) {
+        topo.add(input_layout("input_embeds", input_l));
+        topo.add(input_layout("conv_state_table", state_l));
+        topo.add(input_layout("conv_weight", weight_l));
+        topo.add(input_layout("conv_bias", bias_l));
+        topo.add(input_layout("subsequence_begins", subseq_l));
+        topo.add(input_layout("block_indices", block_idx_l));
+        topo.add(input_layout("block_indices_begins", block_idx_begins_l));
+        topo.add(input_layout("past_lens", past_lens_l));
+        topo.add(input_layout("cache_interval", cache_interval_l));
+        topo.add(paged_causal_conv1d("paged_causal_conv1d",
+                                     {input_info("input_embeds"),
+                                      input_info("conv_state_table"),
+                                      input_info("conv_weight"),
+                                      input_info("conv_bias"),
+                                      input_info("subsequence_begins"),
+                                      input_info("block_indices"),
+                                      input_info("block_indices_begins"),
+                                      input_info("past_lens"),
+                                      input_info("cache_interval")}));
+    };
+
+    // Case 1: 2-input parameterized PReLU must NOT fuse into paged_causal_conv1d and must execute accurately.
+    {
+        auto state_mem = engine.allocate_memory(state_l);
+        load_input(state_mem, init_state);
+        auto slope_mem = engine.allocate_memory(layout({1, hidden_size}, dt, format::bfyx));
+        load_input(slope_mem, slope_vals);
+
+        topology topo;
+        add_common_inputs(topo);
+        topo.add(data("prelu_slope", slope_mem));
+        topo.add(activation("conv_prelu", input_info("paged_causal_conv1d"), "prelu_slope", activation_func::relu_negative_slope));
+        topo.add(reorder("output", input_info("conv_prelu"), format::bfyx, dt));
+
+        auto [out_mem, net] = run_network(topo,
+                                          input_mem,
+                                          state_mem,
+                                          weight_mem,
+                                          bias_mem,
+                                          subseq_mem,
+                                          block_idx_mem,
+                                          block_idx_begins_mem,
+                                          past_lens_mem,
+                                          cache_interval_mem,
+                                          false,
+                                          true);
+        const auto executed = net->get_executed_primitives();
+        ASSERT_EQ(count_executed_by_type(*net, executed, paged_causal_conv1d::type_id()), 1u);
+        ASSERT_EQ(count_executed_by_type(*net, executed, activation::type_id()), 1u);
+
+        std::vector<float> ref_state = init_state;
+        std::vector<float> ref_conv;
+        run_reference(input_embeds,
+                      conv_weight,
+                      conv_bias,
+                      ref_state,
+                      page.subsequence_begins,
+                      page.block_indices,
+                      page.block_indices_begins,
+                      page.past_lens,
+                      page.cache_interval,
+                      hidden_size,
+                      kernel_size,
+                      1,
+                      ref_conv);
+        cldnn::mem_lock<float, mem_lock_type::read> out_ptr(out_mem, get_test_stream());
+        for (int32_t t = 0; t < tokens; t++) {
+            for (int32_t h = 0; h < hidden_size; h++) {
+                const size_t idx = static_cast<size_t>(t) * hidden_size + h;
+                const float expected = ref_conv[idx] >= 0.0f ? ref_conv[idx] : ref_conv[idx] * slope_vals[h];
+                ASSERT_NEAR(out_ptr[idx], expected, 1e-4f) << " PReLU at index=" << idx;
+            }
+        }
+    }
+
+    // Case 2: swoosh must NOT fuse into paged_causal_conv1d.
+    {
+        auto state_mem = engine.allocate_memory(state_l);
+        load_input(state_mem, init_state);
+
+        topology topo;
+        add_common_inputs(topo);
+        topo.add(activation("conv_swoosh", input_info("paged_causal_conv1d"), activation_func::swoosh, activation_additional_params{1.0f, 0.0f}));
+        topo.add(reorder("output", input_info("conv_swoosh"), format::bfyx, dt));
+
+        auto [out_mem, net] = run_network(topo,
+                                          input_mem,
+                                          state_mem,
+                                          weight_mem,
+                                          bias_mem,
+                                          subseq_mem,
+                                          block_idx_mem,
+                                          block_idx_begins_mem,
+                                          past_lens_mem,
+                                          cache_interval_mem,
+                                          false,
+                                          true);
+        const auto executed = net->get_executed_primitives();
+        ASSERT_EQ(count_executed_by_type(*net, executed, paged_causal_conv1d::type_id()), 1u);
+        ASSERT_EQ(count_executed_by_type(*net, executed, activation::type_id()), 1u);
+    }
 }
 
 }  // namespace

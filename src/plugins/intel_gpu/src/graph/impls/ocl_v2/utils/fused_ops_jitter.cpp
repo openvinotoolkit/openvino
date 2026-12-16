@@ -323,7 +323,11 @@ JitConstants FusedOpsCodeGenerator::make_op_jit_constants(const FusedOpsConfigur
     auto get_acc_t = [&]() -> ov::element::Type {
         std::vector<ov::element::Type> input_types = {desc.get_output_layout().data_type};
         for (const auto& dep : dep_data) {
-            input_types.emplace_back(params.input_layouts[dep.m_idx].data_type);
+            if (dep.m_type == FusedInputType::INTERNAL) {
+                input_types.emplace_back(dep.m_element_type);
+            } else {
+                input_types.emplace_back(params.input_layouts[dep.m_idx].data_type);
+            }
         }
 
         std::vector<ov::element::Type> types_prioritized = {};
@@ -368,7 +372,9 @@ JitConstants FusedOpsCodeGenerator::make_op_jit_constants(const FusedOpsConfigur
             }
             return get_input_var_name(dep.m_idx, is_shuffled, shuffle_var);
         }();
-        auto input_type = (dep.m_type == FusedInputType::ORIGINAL) ? in_type : params.get_input_layout(dep.m_idx).data_type;
+        auto input_type = (dep.m_type == FusedInputType::ORIGINAL)
+                              ? in_type
+                              : (dep.m_type == FusedInputType::INTERNAL ? dep.m_element_type : params.get_input_layout(dep.m_idx).data_type);
         auto acc_t = get_acc_t();
 
         if (input_type != acc_t) {
@@ -1010,12 +1016,13 @@ JitConstants make_activation_jit_constants(const std::string& suffix,
         const JitTerm slope_literal{std::to_string(ov::intel_gpu::op::swoosh_constants::slope)};
         const JitTerm slope = convert_to_type(slope_literal, calc_dt);
         const JitTerm shifted = input - offset;
-        const JitTerm softplus = max(shifted, zero) + log(one + exp(neg(abs(shifted))));
+        const JitTerm softplus = max(shifted, zero) + log(one + exp(neg(fabs(shifted))));
         jit.add(make_jit_constant(macro_def, softplus - slope * input - bias));
         break;
     }
     case activation_func::softsign: {
-        jit.add(make_jit_constant(macro_def, input / (one + abs(input))));
+        const JitTerm abs_input = (out_dt == ov::element::f32 || out_dt == ov::element::f16) ? fabs(input) : abs(input);
+        jit.add(make_jit_constant(macro_def, input / (one + abs_input)));
         break;
     }
     case activation_func::swish: {

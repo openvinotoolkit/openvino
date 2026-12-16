@@ -5,6 +5,7 @@
 #include <memory>
 #include <vector>
 
+#include "activation_inst.h"
 #include "data_inst.h"
 #include "eltwise_inst.h"
 #include "mutable_data_inst.h"
@@ -21,7 +22,7 @@ void prepare_primitive_fusing_through::run(program& p) {
     GPU_DEBUG_IF(p.get_config().get_disable_post_ops_fusions() != 0)
     return;
 
-    auto try_fuse_through = [&](program_node& node, bool allow_pcc_rank_changing_reshape) -> std::vector<program_node*> {
+    auto try_fuse_through = [&](program_node& start_node, bool allow_pcc_rank_changing_reshape, data_types target_dt) -> std::vector<program_node*> {
         // This function tries to fuse peer_node to first non reorder or reshape previous primitive.
         // It returns chain of primitives (reshapes and reorders) including potential fused_node (e.g. Conv, FC, etc)
         // at the end of vector.
@@ -32,47 +33,55 @@ void prepare_primitive_fusing_through::run(program& p) {
         //    - Eltwise with single scale value in constant buffer
         //    - Activation w/o additional buffers
         // 3. Paddings are not allowed for fused node
-        auto can_raise_up_through = [allow_pcc_rank_changing_reshape](program_node* node) {
-            if (!node->is_type<reshape>() && !node->is_type<reorder>()) {
+        auto is_unpadded = [](const layout& l) {
+            return !static_cast<bool>(l.data_padding) && !l.data_padding.is_dynamic();
+        };
+
+        auto can_raise_up_through = [allow_pcc_rank_changing_reshape, &is_unpadded, target_dt](program_node* curr_node) {
+            if (!curr_node->is_type<reshape>() && !curr_node->is_type<reorder>()) {
                 return false;
             }
 
-            if (node->get_dependencies().empty()) {
+            if (curr_node->get_dependencies().empty()) {
                 return false;
             }
 
-            if (node->get_users().size() > 1) {
+            if (curr_node->get_users().size() > 1) {
                 return false;
             }
 
-            if (node->is_type<reorder>() && node->get_output_layout().data_type != node->get_input_layout(0).data_type) {
+            if (curr_node->is_type<reorder>() && curr_node->get_output_layout().data_type != curr_node->get_input_layout(0).data_type) {
                 return false;
             }
 
             // Not to fuse reshape after Reduce changing the order of un-reduced
             // axes. It is expected to be optimized out.
-            if (node->is_type<reshape>() && node->get_dependencies().front().first->is_type<reduce>()) {
+            if (curr_node->is_type<reshape>() && curr_node->get_dependencies().front().first->is_type<reduce>()) {
                 return false;
             }
 
             // Allow raising a unary activation (shape/rank-independent elementwise op) through
             // a rank-changing reshape (e.g. Unsqueeze emitted by PagedCausalConv1DFusion) directly
             // consuming paged_causal_conv1d so prepare_primitive_fusing can fuse it as a post-op.
-            if (allow_pcc_rank_changing_reshape && node->is_type<reshape>() && !node->is_output() &&
-                !static_cast<bool>(node->get_output_layout().data_padding)) {
-                auto* producer = node->get_dependencies().front().first;
-                if (producer->is_type<paged_causal_conv1d>() && !producer->is_output() && !producer->can_be_optimized()) {
+            if (allow_pcc_rank_changing_reshape && curr_node->is_type<reshape>() && !curr_node->is_output() && !curr_node->is_in_shape_of_subgraph() &&
+                is_unpadded(curr_node->get_output_layout())) {
+                auto* producer = curr_node->get_dependencies().front().first;
+                const auto& producer_layout = producer->get_output_layout();
+                if (producer->is_type<paged_causal_conv1d>() && !producer->is_output() && !producer->can_be_optimized() &&
+                    !producer->is_in_shape_of_subgraph() && is_unpadded(producer_layout) && producer_layout.format == format::bfyx &&
+                    producer_layout.data_type == target_dt) {
                     return true;
                 }
             }
 
             // Not to raise up target node through reshape or reorder where the
             // size of dimension is changed (e.g. Unsqueeze or Squeeze)
-            return (!node->is_type<reshape>() && !node->is_type<reorder>()) || node->get_output_pshape().size() == node->get_input_pshape(0).size();
+            return (!curr_node->is_type<reshape>() && !curr_node->is_type<reorder>()) ||
+                   curr_node->get_output_pshape().size() == curr_node->get_input_pshape(0).size();
         };
 
         std::vector<program_node*> pass_through;
-        program_node* fuse_through = &node;
+        program_node* fuse_through = &start_node;
         pass_through.push_back(fuse_through);
 
         bool can_raise_up = can_raise_up_through(fuse_through);
@@ -96,14 +105,18 @@ void prepare_primitive_fusing_through::run(program& p) {
         }
 
         if (node->is_type<activation>()) {
-            if (node->get_dependencies().size() > 1) {
+            if (node->get_dependencies().size() != 1) {
                 continue;
             }
 
+            const auto& act_node = node->as<activation>();
+            const auto& act_layout = node->get_output_layout();
             input_node = &node->get_dependency(0);
             allow_pcc_rank_changing_reshape =
-                !node->has_fused_primitives() &&
-                cldnn::one_of(node->get_output_layout().data_type, {data_types::f16, data_types::f32});
+                !act_node.is_parameterized() && !node->has_fused_primitives() && !node->is_in_shape_of_subgraph() &&
+                act_node.get_primitive()->activation_function != activation_func::swoosh &&
+                !static_cast<bool>(act_layout.data_padding) && !act_layout.data_padding.is_dynamic() &&
+                cldnn::one_of(act_layout.data_type, {data_types::f16, data_types::f32});
         } else if (node->is_type<quantize>()) {
             auto& quantize_node = node->as<quantize>();
 
@@ -138,7 +151,7 @@ void prepare_primitive_fusing_through::run(program& p) {
             continue;
         }
 
-        auto fuse_through_order = try_fuse_through(*input_node, allow_pcc_rank_changing_reshape);
+        auto fuse_through_order = try_fuse_through(*input_node, allow_pcc_rank_changing_reshape, node->get_output_layout().data_type);
         bool use_fuse_through = fuse_through_order.size() > 1;
         bool fused_node_has_multiple_users = fuse_through_order.back()->get_users().size() > 1;
 
