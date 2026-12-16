@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 677,
+  "total": 678,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -7326,6 +7326,17 @@
       "category": "Dependencies",
       "signature_hash": "114fc1f4eeeb0820",
       "pr_number": "40834"
+    },
+    {
+      "investigation_id": "2026-12-16-17-14-12-433-49834368793",
+      "run_id": "49834368793",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49834368793",
+      "workflow_name": "Linux (Ubuntu 24.04, Python 3.12)",
+      "timestamp": "2026-12-16T17:14:12Z",
+      "title": "Docs Python snippets fail: convert_model needs example_input under torch 2.16 default dynamo",
+      "category": "Dependencies",
+      "signature_hash": "114fc1f4eeeb0820",
+      "pr_number": "41157"
     }
   ]
 }

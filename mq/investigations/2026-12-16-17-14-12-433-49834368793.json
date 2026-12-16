@@ -1,0 +1,52 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-16-17-14-12-433-49834368793",
+  "timestamp": "2026-12-16T17:14:12Z",
+  "run_id": "49834368793",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49834368793",
+  "workflow_name": "Linux (Ubuntu 24.04, Python 3.12)",
+  "pr_number": "41157",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41157",
+  "author": "dmenig",
+  "category": "Dependencies",
+  "title": "Docs Python snippets fail: convert_model needs example_input under torch 2.16 default dynamo",
+  "signature": "example_input is required when dynamo=True; pass dynamo=False to use TorchScript.|Dependencies",
+  "signature_hash": "114fc1f4eeeb0820",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Python API tests / Python API tests",
+      "conclusion": "failure",
+      "symptom": "Docs Python snippets step fails: ov_extensions.py calls convert_model without example_input (dynamo default path)"
+    },
+    {
+      "name": "Debian Packages / Debian Packages",
+      "conclusion": "failure",
+      "symptom": "apt fails to fetch libpython3.12 packages from security.ubuntu.com (404 Not Found)"
+    },
+    {
+      "name": "vLLM tests / vLLM tests",
+      "conclusion": "failure",
+      "symptom": "apt index download fails: File has unexpected size, Mirror sync in progress"
+    },
+    {
+      "name": "LLM accuracy iGPU tests / LLM accuracy GPU tests",
+      "conclusion": "failure",
+      "symptom": "Qwen2-0.5B-Instruct-INT8 test fails with DNS resolution error (httpx.ConnectError)"
+    }
+  ],
+  "key_errors": [
+    "raise Error(\"example_input is required when dynamo=True; pass dynamo=False to use TorchScript.\")\nopenvino.tools.ovc.error.Error: example_input is required when dynamo=True; pass dynamo=False to use TorchScript.",
+    "E: Failed to fetch http://security.ubuntu.com/ubuntu/pool/main/p/python3.12/libpython3.12t64_3.12.3-1ubuntu0.19_amd64.deb  404  Not Found",
+    "E: Failed to fetch http://security.ubuntu.com/ubuntu/dists/noble-security/universe/binary-amd64/Packages.gz  File has unexpected size (1637333 != 1637346). Mirror sync in progress?",
+    "httpx.ConnectError: [Errno -2] Name or service not known"
+  ],
+  "root_cause": "The docs snippet ov_extensions.py calls ovc convert_model on a torch.nn.Module without example_input. With the torch 2.16.0+cpu installed on the runner, the ovc default path is dynamo, which requires example_input, so the snippet raises. The failure is independent of the one-line SDPA spec docs change in PR 41157. The same signature appears on other PRs (for example 40834). The Debian and vLLM apt errors come from security.ubuntu.com mirror state (404 and mirror sync), and the LLM accuracy error is a DNS failure resolving huggingface.co on the runner. The last three look transient.",
+  "reproduction_steps": "Install torch 2.16.0+cpu and openvino from the build, then run docs/articles_en/assets/snippets/ov_extensions.py. The convert_model call without example_input reproduces the error.",
+  "recommended_actions": [
+    "Pass dynamo=False or example_input in docs/articles_en/assets/snippets/ov_extensions.py, or pin torch for the docs snippet job",
+    "Re-run the failed apt and DNS jobs; these look transient"
+  ],
+  "prevention_strategies": "Make the conversion path explicit in docs snippets that call convert_model, so the result does not depend on the installed torch default.",
+  "historical_context": "Signature 114fc1f4eeeb0820 was already recorded earlier on 2026-12-16 (runs 49823844440, 49825171343, 49834255992) and is now at count 4. Debian/apt 404 and HuggingFace DNS signatures have prior records. The apt Mirror sync in progress signature (67f78f7589950fa6) is new in this run."
+}

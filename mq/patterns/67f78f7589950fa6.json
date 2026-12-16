@@ -1,0 +1,20 @@
+{
+  "schema_version": "1.0",
+  "signature": "failed to fetch packages gz file has unexpected size mirror sync in progress|External Service",
+  "signature_hash": "67f78f7589950fa6",
+  "title": "vLLM tests fail on apt index download - Packages.gz unexpected size, Ubuntu mirror sync in progress",
+  "category": "External Service",
+  "count": 1,
+  "first_seen": "2026-12-16T17:14:12Z",
+  "last_seen": "2026-12-16T17:14:12Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/49834368793"
+  ],
+  "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/41157"
+  ],
+  "recent_timestamps": [
+    "2026-12-16T17:14:12Z"
+  ],
+  "rerun_search_string": "Mirror sync in progress"
+}
