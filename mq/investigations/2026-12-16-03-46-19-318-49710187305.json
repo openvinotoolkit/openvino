@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-16-03-46-19-318-49710187305",
+  "timestamp": "2026-12-16T03:46:19Z",
+  "run_id": "49710187305",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49710187305",
+  "workflow_name": "Linux (Ubuntu 22.04, ARM64 cross-compilation, Python 3.11)",
+  "pr_number": "40965",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40965",
+  "author": "ofirzaf",
+  "category": "Code Issue",
+  "title": "Build fails: undeclared OV_CAPTURE_CPY_AND_THIS lambda capture (macro not defined in master)",
+  "signature": "'OV_CAPTURE_CPY_AND_THIS' was not declared in this scope|Code Issue",
+  "signature_hash": "dd17ac9a421ab56a",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build / Build",
+      "conclusion": "failure",
+      "symptom": "ARM64 cross build of openvino_intel_cpu_plugin stops on undeclared OV_CAPTURE_CPY_AND_THIS in intel_cpu arm/pass/decompose_reduce_l2_f16.cpp (ninja exit code 1)"
+    },
+    {
+      "name": "ci/gha_overall_status_ubuntu_22_arm64_cross_compilation",
+      "conclusion": "failure",
+      "symptom": "Aggregate status check failed because Build / Build failed"
+    }
+  ],
+  "key_errors": [
+    "decompose_reduce_l2_f16.cpp:34:43: error: 'OV_CAPTURE_CPY_AND_THIS' was not declared in this scope",
+    "decompose_reduce_l2_f16.cpp:36:80: error: 'reduce_l2_m' is not captured",
+    "decompose_reduce_l2_f16.cpp:51:41: error: no matching function for call to 'std::vector<std::shared_ptr<ov::Node> >::vector(<brace-enclosed initializer list>)'",
+    "decompose_reduce_l2_f16.cpp:55:30: error: no matching function for call to 'copy_runtime_info(ov::NodeVector&, <brace-enclosed initializer list>)'",
+    "ninja: build stopped: subcommand failed."
+  ],
+  "root_cause": "The failing translation unit src/plugins/intel_cpu/src/transformations/cpu_opset/arm/pass/decompose_reduce_l2_f16.cpp uses the macro OV_CAPTURE_CPY_AND_THIS as the capture list of a matcher_pass_callback lambda (line 34). The macro is not defined anywhere in the local master checkout (0a9781dc, git grep finds no hits), so the compiler reports an undeclared identifier. The lambda then has no valid capture for reduce_l2_m or this, which produces the line 36 error and the failed conversion to ov::matcher_pass_callback. The errors at lines 51 and 55 are probably cascades of the same lambda failure. The cross target builds with -Werror, so the compile error fails the job. The file is absent from the local master checkout but is compiled in the merge-group tree, so it was most likely added by a queued PR ahead of PR 40965 (not verified). PR 40965 changes only three src/plugins/intel_gpu files (per pr-info.json). The exact introducing commit could not be verified: the failing SHA 2c971efffc7c10ebf759889f1844c8a382c74065 is not in the shallow clone and the GitHub file read was blocked by the integrity policy. This is a deterministic code-level failure, not infrastructure, so a rerun will not help.",
+  "reproduction_steps": "Cross-compile OpenVINO for aarch64 (aarch64-linux-gnu-g++ with -Werror, as in the ubuntu_22 ARM64 cross-compilation job) at merge-group commit 2c971efffc7c10ebf759889f1844c8a382c74065 and build the openvino_intel_cpu_plugin target. Expect the compile error in decompose_reduce_l2_f16.cpp.o. Not verified locally because the failing commit is not present in the shallow clone.",
+  "recommended_actions": [
+    "Identify the queued PR that adds src/plugins/intel_cpu/src/transformations/cpu_opset/arm/pass/decompose_reduce_l2_f16.cpp (absent from master at 0a9781dc, present in the merge-group base). In that file, replace the undefined OV_CAPTURE_CPY_AND_THIS with an explicit capture that includes reduce_l2_m and this (or [=]), matching sibling passes in the same directory.",
+    "Re-check the ov::NodeVector braced initialization (line 51) and the copy_runtime_info(sources, {...}) call (line 55) against the overloads in src/core/include/openvino/core/rt_info.hpp after the capture is fixed.",
+    "Rebuild the aarch64 cross target with -Werror and run the DecomposeReduceL2F16 unit test in the fixing PR. Do not rerun the failed jobs; the failure is not transient. PR 40965 itself does not need a code change for this error."
+  ],
+  "prevention_strategies": "Compile transformation passes with -Werror on the aarch64 cross target before merging changes to intel_cpu transformations. Grep the tree before using a macro so that undefined macros are caught early. Use the same lambda capture and copy_runtime_info forms as the existing passes in the same directory.",
+  "historical_context": "Pattern dd17ac9a421ab56a had 23 recorded occurrences before this run, since 2026-12-09T10:08:22Z, across PRs 38941, 39987, 40406, 40495, 40644, 40680, 40805, 41000, 41017 and 41140. No resolution is recorded. The most recent prior investigation, 2026-12-16-03-19-26-773-49705088480 (Android job, PR 41140), cites the same file and the same undeclared-macro error. This run is occurrence 24."
+}
