@@ -998,9 +998,9 @@ void GraphOptimizer::FuseConvolutionAndZeroPointsARM(Graph& graph) {
     const auto supportsAcl = [](const NodePtr& conv, const NodePtr& dataParent) {
         // compare precision of Fakequantize output and real activation output to prevent u8->i8 case
         // current ACL has no low-precision with f32 output (ACLConvolutionExecutor::supports has isQuantizedI8DstF32
-        // but no u8 equivalent)
+        // but no u8 equivalent). Allow up to 4 hops to cover Conv->Add->Multiply->Relu->FakeQuantize.
         NodePtr current = conv;
-        for (int hop = 0; hop < 3; hop++) {
+        for (int hop = 0; hop < 4; hop++) {
             if (current->getChildEdges().size() != 1) {
                 break;
             }

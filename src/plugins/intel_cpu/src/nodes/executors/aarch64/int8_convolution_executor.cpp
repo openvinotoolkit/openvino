@@ -596,11 +596,18 @@ std::optional<SparseI8mmRequantization> buildSparseI8mmRequantization(const Conv
     }
     const auto* fq = std::any_cast<FQ>(&attrs.postOps.back());
     if (fq == nullptr || fq->levels() != 256 || fq->inputScale().size() != 1 || fq->inputShift().size() != 1 ||
-        fq->outputScale() != std::vector<float>{1.0F} || fq->outputShift() != std::vector<float>{0.0F}) {
+        fq->cropLow().size() != 1 || fq->cropHigh().size() != 1 || fq->outputScale() != std::vector<float>{1.0F} ||
+        fq->outputShift() != std::vector<float>{0.0F}) {
         return {};
     }
+    const auto inputScale = fq->inputScale().front();
     const auto shift = fq->inputShift().front();
-    if (!std::isfinite(shift) || shift != std::round(shift) || shift < 0.F || shift > 255.F) {
+    const auto cropLow = fq->cropLow().front();
+    const auto cropHigh = fq->cropHigh().front();
+    constexpr float shiftIntTolerance = 1e-4F;
+    if (!std::isfinite(inputScale) || inputScale <= 0.F || !std::isfinite(shift) ||
+        std::fabs(shift - std::round(shift)) > shiftIntTolerance || !std::isfinite(cropLow) ||
+        !std::isfinite(cropHigh) || cropLow > cropHigh) {
         return {};
     }
     const auto dstQ = getDstQuantizationInfo(fq->inputScale(), fq->inputShift(), ov::element::u8);
@@ -611,11 +618,20 @@ std::optional<SparseI8mmRequantization> buildSparseI8mmRequantization(const Conv
     if (dstQ.uniform().offset < 0 || dstQ.uniform().offset > 255) {
         return {};
     }
+    const float qLow = cropLow * inputScale + shift;
+    const float qHigh = cropHigh * inputScale + shift;
+    if (!std::isfinite(qLow) || !std::isfinite(qHigh)) {
+        return {};
+    }
+    const auto cropMin = static_cast<int32_t>(std::nearbyint(std::clamp(qLow, 0.F, 255.F)));
+    const auto cropMax = static_cast<int32_t>(std::nearbyint(std::clamp(qHigh, 0.F, 255.F)));
     SparseI8mmRequantization result;
     result.multiplier.resize(outputChannels);
     result.rightShift.resize(outputChannels);
     result.zeroPoint = dstQ.uniform().offset;
-    result.min = attrs.postOps.size() == 2 ? static_cast<uint8_t>(result.zeroPoint) : 0;
+    const int32_t clampMin = attrs.postOps.size() == 2 ? std::max(cropMin, result.zeroPoint) : cropMin;
+    result.min = static_cast<uint8_t>(std::min(clampMin, cropMax));
+    result.max = static_cast<uint8_t>(cropMax);
     for (size_t oc = 0; oc < outputChannels; ++oc) {
         float dq = 1.0F;
         if (attrs.dqScales.size() == 1) {
@@ -756,18 +772,20 @@ public:
                            .dqScales = m_dqScales.empty() ? nullptr : m_dqScales.data()};
         }
 
-        ov::parallel_nt_static(m_parallel->get_num_worker_threads(), [&](const int /*ithr*/, const int /*nthr*/) {
+        const int numWorkers = static_cast<int>(
+            std::min<size_t>(static_cast<size_t>(std::max(1, m_parallel->get_num_worker_threads())), totalStrips));
+        ov::parallel_nt_static(numWorkers, [&](const int /*ithr*/, const int /*nthr*/) {
+            size_t task = nextStrip.fetch_add(1, std::memory_order_relaxed);
+            if (task >= totalStrips) {
+                return;
+            }
             thread_local std::unique_ptr<SparseI8mmStripScratch> scratch;
             if (!scratch) {
                 scratch = std::make_unique<SparseI8mmStripScratch>();
             }
             scratch->ensureCapacity(rowsPerStrip, width, ic, oc);
             const auto scratchBufs = scratch->buffers();
-            while (true) {
-                const size_t task = nextStrip.fetch_add(1, std::memory_order_relaxed);
-                if (task >= totalStrips) {
-                    break;
-                }
+            do {
                 const size_t roi = task / stripsPerImg;
                 const size_t strip = task % stripsPerImg;
                 const size_t yStart = strip * rowsPerStrip;
@@ -789,7 +807,8 @@ public:
                                           yStart,
                                           yEnd);
                 }
-            }
+                task = nextStrip.fetch_add(1, std::memory_order_relaxed);
+            } while (task < totalStrips);
         });
     }
 

@@ -11,6 +11,7 @@
 #include "openvino/op/constant.hpp"
 #include "openvino/op/fake_quantize.hpp"
 #include "openvino/op/multiply.hpp"
+#include "openvino/op/relu.hpp"
 #include "openvino/op/swish.hpp"
 #include "openvino/pass/pattern/op/block.hpp"
 #include "openvino/pass/pattern/op/label.hpp"
@@ -31,7 +32,7 @@ inline ov::Output<ov::Node> append_mul_add_fq_tail(ov::pass::pattern::op::Block*
                                                    const ov::Output<ov::Node>& gemm,
                                                    bool require_int_fq_output,
                                                    const ov::pass::pattern::op::Predicate& bias_predicate,
-                                                   bool optional_swish_allowed = false) {
+                                                   bool optional_activation_allowed = false) {
     using namespace ov::pass::pattern;
 
     auto multiply = wrap_type<ov::op::v1::Multiply>({gemm, any_input()});
@@ -39,7 +40,7 @@ inline ov::Output<ov::Node> append_mul_add_fq_tail(ov::pass::pattern::op::Block*
         return !type_matches(ov::element::i32)(output);
     });
     auto add = wrap_type<ov::op::v1::Add>({multiply, bias_const}, bias_predicate);
-    auto fq_parent = optional_swish_allowed ? optional<ov::op::v4::Swish>({add}) : add;
+    auto fq_parent = optional_activation_allowed ? optional<ov::op::v4::Swish, ov::op::v0::Relu>({add}) : add;
 
     ov::pass::pattern::op::Predicate predicate = require_int_fq_output
                                                      ? type_matches_any({ov::element::i8, ov::element::u8})
@@ -50,7 +51,7 @@ inline ov::Output<ov::Node> append_mul_add_fq_tail(ov::pass::pattern::op::Block*
     block->register_anchor("multiply", multiply);
     block->register_anchor("add", add);
     block->register_anchor("fake_quantize", fake_quantize);
-    if (optional_swish_allowed) {
+    if (optional_activation_allowed) {
         block->register_anchor("activation", fq_parent);
     }
 

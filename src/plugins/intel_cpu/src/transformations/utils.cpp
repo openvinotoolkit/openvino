@@ -227,7 +227,9 @@ bool match_fq_mul_conv_bias_same_types(const std::shared_ptr<const ov::Node>& no
 }
 
 bool match_conv_fq_same_types(const std::shared_ptr<const ov::Node>& node) {
-    return match_gemm_fq_same_types<ov::op::v1::Convolution>(node);
+    return match_gemm_fq_same_types<ov::op::v1::Convolution>(node,
+                                                             /* optional_relu_allowed = */ true,
+                                                             /* optional_subtract_allowed = */ true);
 }
 
 bool match_acl_int8_pooling_fq_chain(const std::shared_ptr<const ov::Node>& node) {
@@ -341,12 +343,19 @@ bool match_acl_int8_conv_add_multiply_chain(const std::shared_ptr<const ov::Node
         return true;
     }
 
+#if defined(OPENVINO_ARCH_ARM64)
+    if (ov::is_type<ov::op::v0::Relu>(first_consumer)) {
+        return is_arm64_sparse_i8mm_u8_conv(conv);
+    }
+#endif
+
     const auto add = ov::as_type_ptr<const ov::op::v1::Add>(first_consumer);
     if (!add) {
         return false;
     }
 
-    // Accept Conv->FQ, Conv->Add->FQ, Conv->Add->Swish->FQ and Conv->Add->PRelu (no FQ required).
+    // Accept Conv->FQ, Conv->Relu->FQ (ARM64 SparseI8mm), Conv->Add->FQ, Conv->Add->Relu->FQ (ARM64 SparseI8mm),
+    // Conv->Add->Swish->FQ and Conv->Add->PRelu (no FQ required).
     const auto second_consumer = get_consumer(add->output(0));
     if (!second_consumer) {
         return false;
@@ -355,6 +364,12 @@ bool match_acl_int8_conv_add_multiply_chain(const std::shared_ptr<const ov::Node
     if (ov::is_type<ov::op::v0::FakeQuantize>(second_consumer)) {
         return is_channel_bias_add(conv, add);
     }
+
+#if defined(OPENVINO_ARCH_ARM64)
+    if (ov::is_type<ov::op::v0::Relu>(second_consumer)) {
+        return is_arm64_sparse_i8mm_u8_conv(conv);
+    }
+#endif
 
     if (ov::is_type<ov::op::v0::PRelu>(second_consumer)) {
 #if defined(OPENVINO_ARCH_ARM64)

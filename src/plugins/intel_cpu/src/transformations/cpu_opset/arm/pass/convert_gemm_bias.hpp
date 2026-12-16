@@ -18,6 +18,7 @@
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/fake_quantize.hpp"
+#include "openvino/op/relu.hpp"
 #include "openvino/op/round.hpp"
 #include "openvino/opsets/opset1.hpp"
 #include "openvino/pass/matcher_pass.hpp"
@@ -60,7 +61,7 @@ inline ov::matcher_pass_callback make_int8_bias_reorder_callback(
             return false;
         }
 
-        if (activation_out) {
+        if (activation_out && !ov::is_type<ov::op::v0::Relu>(activation_out->get_node_shared_ptr())) {
             return false;
         }
 

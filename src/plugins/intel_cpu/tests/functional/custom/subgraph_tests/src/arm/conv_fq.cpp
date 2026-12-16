@@ -12,6 +12,7 @@
 #include "common_test_utils/node_builders/group_convolution.hpp"
 #include "internal_properties.hpp"
 #include "openvino/op/add.hpp"
+#include "openvino/op/clamp.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/convolution.hpp"
@@ -823,11 +824,21 @@ INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQ_SdotOc1LptWeightFQ,
                          ConvAndFQSdotOc1LptWeightFQ::getTestCaseName);
 
 #    if defined(OV_CPU_WITH_ACL)
+bool isSparseI8mmRuntimeEnabled() {
+#        if defined(OV_CPU_WITH_ARM_I8MM)
+    return ov::with_cpu_arm_i8mm();
+#        else
+    return false;
+#        endif
+}
+
 struct SparseI8mmU8Params {
     size_t height = 16;
     size_t width = 65;
     float inputLow = 0.F;
     float inputHigh = 25.5F;
+    float outputLow = 0.F;
+    float outputHigh = 19.07F;
     bool withBias = true;
     bool withRelu = false;
     bool perChannelScales = false;
@@ -843,9 +854,9 @@ public:
     static std::string getTestCaseName(const testing::TestParamInfo<SparseI8mmU8Params>& obj) {
         const auto& p = obj.param;
         std::ostringstream os;
-        os << "H=" << p.height << "_W=" << p.width << "_inLo=" << p.inputLow << "_bias=" << p.withBias
-           << "_relu=" << p.withRelu << "_pcScale=" << p.perChannelScales << "_weightFQ=" << p.weightFakeQuantize
-           << "_spatialBias=" << p.spatialBias;
+        os << "H=" << p.height << "_W=" << p.width << "_inLo=" << p.inputLow << "_outLo=" << p.outputLow
+           << "_bias=" << p.withBias << "_relu=" << p.withRelu << "_pcScale=" << p.perChannelScales
+           << "_weightFQ=" << p.weightFakeQuantize << "_spatialBias=" << p.spatialBias;
         return os.str();
     }
 
@@ -933,11 +944,19 @@ protected:
         if (p.withRelu) {
             cur = std::make_shared<op::v0::Relu>(cur);
         }
-        const auto fqOut = utils::make_fake_quantize(cur, element::f32, 256, {}, {0.F}, {19.07F}, {0.F}, {19.07F});
+        const auto fqOut = utils::make_fake_quantize(cur,
+                                                     element::f32,
+                                                     256,
+                                                     {},
+                                                     {p.outputLow},
+                                                     {p.outputHigh},
+                                                     {p.outputLow},
+                                                     {p.outputHigh});
         const auto pool =
             std::make_shared<op::v1::MaxPool>(fqOut, Strides{1, 1}, Shape{0, 0}, Shape{0, 0}, Shape{2, 2});
         function = std::make_shared<Model>(OutputVector{pool}, ParameterVector{param});
-        // U8 requantization uses 19.07 / 255 ~= 0.075 per quantization bin; allow ~2 bins for fixed-point rounding.
+        // U8 requantization bin width is (outputHigh - outputLow) / 255 ~= 0.08; allow ~2.5 bins for fixed-point
+        // rounding.
         abs_threshold = p.spatialBias ? 1e-4 : 0.2;
     }
 
@@ -966,21 +985,115 @@ protected:
 };
 
 TEST_P(ConvAndFQSparseI8mmU8, CompareWithRefs) {
-    if (!ov::with_cpu_arm_i8mm()) {
-        GTEST_SKIP() << "Arm I8MM is required";
+    if (!isSparseI8mmRuntimeEnabled()) {
+        GTEST_SKIP() << "Arm I8MM build and hardware support are required";
     }
     run();
 }
 
-INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQ_SparseI8mmU8,
-                         ConvAndFQSparseI8mmU8,
-                         testing::Values(SparseI8mmU8Params{.withRelu = true, .perChannelScales = true},
-                                         SparseI8mmU8Params{.inputLow = -2.0F, .inputHigh = 13.9375F},
-                                         SparseI8mmU8Params{.withBias = false},
-                                         SparseI8mmU8Params{.weightFakeQuantize = true},
-                                         SparseI8mmU8Params{.spatialBias = true, .expectJit = false},
-                                         SparseI8mmU8Params{.height = 7, .width = 7, .expectJit = false}),
-                         ConvAndFQSparseI8mmU8::getTestCaseName);
+INSTANTIATE_TEST_SUITE_P(
+    smoke_ConvAndFQ_SparseI8mmU8,
+    ConvAndFQSparseI8mmU8,
+    testing::Values(SparseI8mmU8Params{.withRelu = true, .perChannelScales = true},
+                    // Negative outputLow keeps Relu alive through CommonOptimizations (step 0.08, exact zp = 15).
+                    SparseI8mmU8Params{.inputLow = -2.0F,
+                                       .inputHigh = 13.9375F,
+                                       .outputLow = -1.2F,
+                                       .outputHigh = 19.2F,
+                                       .withRelu = true,
+                                       .perChannelScales = true},
+                    SparseI8mmU8Params{.outputLow = -1.2F, .outputHigh = 19.2F, .withBias = false, .withRelu = true},
+                    SparseI8mmU8Params{.inputLow = -2.0F, .inputHigh = 13.9375F},
+                    SparseI8mmU8Params{.withBias = false},
+                    SparseI8mmU8Params{.weightFakeQuantize = true},
+                    SparseI8mmU8Params{.spatialBias = true, .expectJit = false},
+                    SparseI8mmU8Params{.height = 7, .width = 7, .expectJit = false}),
+    ConvAndFQSparseI8mmU8::getTestCaseName);
+
+class ConvAndFQSparseI8mmClampFQ : public SubgraphBaseTest, public CPUTestsBase {
+protected:
+    void SetUp() override {
+        constexpr size_t channels = 64;
+        constexpr size_t height = 16;
+        constexpr size_t width = 65;
+        targetDevice = utils::DEVICE_CPU;
+        selectedType = "jit_I8";
+        // Disable Snippets so PostSnippets FakeQuantizeDecomposition does not decompose FQ before
+        // GraphOptimizer::FuseClampAndFakeQuantize fuses Clamp into FakeQuantize's crop bounds.
+        configuration = {ov::intel_cpu::snippets_mode(ov::intel_cpu::SnippetsMode::DISABLE)};
+
+        const Shape inShape{1, channels, height, width};
+        init_input_shapes(static_partial_shapes_to_test_representation({inShape}));
+        const auto param = std::make_shared<op::v0::Parameter>(element::u8, inShape);
+        const Shape filterShape{channels, channels, 3, 3};
+        const auto weights = op::v0::Constant::create(element::i8, filterShape, {2});
+        const auto conv = std::make_shared<op::TypeRelaxed<op::v1::Convolution>>(
+            element::TypeVector{element::f32, element::f32},
+            element::TypeVector{element::f32},
+            op::TemporaryReplaceOutputType(param, element::f32).get(),
+            op::TemporaryReplaceOutputType(weights, element::f32).get(),
+            Strides{1, 1},
+            CoordinateDiff{1, 1},
+            CoordinateDiff{1, 1},
+            Strides{1, 1});
+        // Interior pixels with input=1 and weights=2 accumulate 9 * 64 * 2 = 1152 -> 144 without Clamp, 64 with Clamp.
+        const auto clamp = std::make_shared<op::v0::Clamp>(conv, 0.0, 512.0);
+        const auto fq = std::make_shared<op::TypeRelaxed<op::v0::FakeQuantize>>(
+            element::TypeVector{element::f32, element::f32, element::f32, element::f32, element::f32},
+            element::TypeVector{element::u8},
+            clamp,
+            sdotScalar(0.F),
+            sdotScalar(2040.F),
+            sdotScalar(0.F),
+            sdotScalar(255.F),
+            256);
+        function = std::make_shared<Model>(OutputVector{fq}, ParameterVector{param});
+
+        const auto refData = std::make_shared<op::v0::Convert>(param, element::f32);
+        const auto refWeights = op::v0::Constant::create(element::f32, filterShape, {2.F});
+        const auto refConv = std::make_shared<op::v1::Convolution>(refData,
+                                                                   refWeights,
+                                                                   Strides{1, 1},
+                                                                   CoordinateDiff{1, 1},
+                                                                   CoordinateDiff{1, 1},
+                                                                   Strides{1, 1});
+        const auto refClamp = std::make_shared<op::v0::Clamp>(refConv, 0.0, 512.0);
+        const auto refFq = std::make_shared<op::v0::FakeQuantize>(refClamp,
+                                                                  sdotScalar(0.F),
+                                                                  sdotScalar(2040.F),
+                                                                  sdotScalar(0.F),
+                                                                  sdotScalar(255.F),
+                                                                  256);
+        const auto refOut = std::make_shared<op::v0::Convert>(refFq, element::u8);
+        functionRefs = std::make_shared<Model>(OutputVector{refOut}, ParameterVector{param})->clone();
+        abs_threshold = 0.0;
+        rel_threshold = 0.0;
+    }
+
+    void generate_inputs(const std::vector<Shape>& targetInputStaticShapes) override {
+        const auto param = function->get_parameters().front();
+        Tensor tensor(param->get_element_type(), targetInputStaticShapes.front());
+        auto* inPtr = tensor.data<uint8_t>();
+        for (size_t i = 0; i < tensor.get_size(); ++i) {
+            inPtr[i] = (i % 7 == 0) ? uint8_t{0} : uint8_t{1};
+        }
+        inputs = {{param, tensor}};
+    }
+
+    void validate() override {
+        SubgraphBaseTest::validate();
+        const auto convolutions = GetNodesWithTypes(compiledModel.get_runtime_model(), {"Convolution"});
+        ASSERT_EQ(convolutions.size(), 1U);
+        CheckPluginRelatedResults(compiledModel, "Convolution");
+    }
+};
+
+TEST_F(ConvAndFQSparseI8mmClampFQ, PreservesFusedClampCropBounds) {
+    if (!isSparseI8mmRuntimeEnabled()) {
+        GTEST_SKIP() << "Arm I8MM build and hardware support are required";
+    }
+    run();
+}
 
 struct SparseI8mmF32Params {
     size_t ic = 16;
@@ -1112,8 +1225,8 @@ protected:
 };
 
 TEST_P(ConvAndFQSparseI8mmF32, CompareWithRefs) {
-    if (!ov::with_cpu_arm_i8mm()) {
-        GTEST_SKIP() << "Arm I8MM is required";
+    if (!isSparseI8mmRuntimeEnabled()) {
+        GTEST_SKIP() << "Arm I8MM build and hardware support are required";
     }
     run();
 }

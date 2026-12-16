@@ -17,6 +17,7 @@
 #include "openvino/op/convolution.hpp"
 #include "openvino/op/fake_quantize.hpp"
 #include "openvino/op/multiply.hpp"
+#include "openvino/op/relu.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/swish.hpp"
 #include "openvino/pass/pattern/matcher.hpp"
@@ -57,32 +58,36 @@ bool match_conv_mul_add_fq(const std::shared_ptr<const ov::Node>& node) {
 
 enum class FQMulAddPattern : std::uint8_t { ConvMulAdd, ConvAddMul };
 
-// Shared skeleton for the ACL int8 "bare" chain: TGemm -> FakeQuantize
+// Shared skeleton for the ACL int8 "bare" chain: [Subtract] -> TGemm -> [Relu] -> FakeQuantize
 template <class TGemm>
-bool match_gemm_fq_same_types(const std::shared_ptr<const ov::Node>& node) {
+bool match_gemm_fq_same_types(const std::shared_ptr<const ov::Node>& node,
+                              bool optional_relu_allowed = false,
+                              bool optional_subtract_allowed = false) {
     using namespace ov::pass::pattern;
 
-    auto gemm_m = wrap_type<TGemm>();
-    auto fq_m = wrap_type<ov::op::v0::FakeQuantize>({gemm_m, any_input(), any_input(), any_input(), any_input()});
+    auto activation = any_input();
+    auto gemm_input =
+        optional_subtract_allowed ? optional<ov::op::v1::Subtract>({activation, any_input()}) : activation;
+    auto gemm_m = wrap_type<TGemm>({gemm_input, any_input()});
+    auto fq_parent = optional_relu_allowed ? optional<ov::op::v0::Relu>({gemm_m}) : gemm_m;
+    auto fq_m = wrap_type<ov::op::v0::FakeQuantize>({fq_parent, any_input(), any_input(), any_input(), any_input()});
     Matcher matcher(fq_m);
     if (!matcher.match(std::const_pointer_cast<ov::Node>(node))) {
         return false;
     }
 
     const auto& pattern_map = matcher.get_pattern_value_map();
-    const auto gemm_node = pattern_map.at(gemm_m).get_node_shared_ptr();
-
-    return gemm_node->get_input_element_type(0) == node->get_output_element_type(0);
+    return pattern_map.at(activation).get_element_type() == node->get_output_element_type(0);
 }
 
 // Shared skeleton for the ACL int8 dequantization tail feeding a FakeQuantize:
 //   FQMulAddPattern::ConvMulAdd -> TGemm -> Multiply -> Add -> FakeQuantize
-//   FQMulAddPattern::ConvAddMul -> TGemm -> Add -> Multiply -> Swish (optional) -> FakeQuantize
+//   FQMulAddPattern::ConvAddMul -> TGemm -> Add -> Multiply -> [Swish|Relu] (optional) -> FakeQuantize
 // Requires the GEMM activation input type to equal the FakeQuantize output type
 template <class TGemm>
 bool match_gemm_bias_fq_same_types(const std::shared_ptr<const ov::Node>& node,
                                    FQMulAddPattern pattern,
-                                   bool optional_swish_allowed = false,
+                                   bool optional_activation_allowed = false,
                                    bool optional_subtract_allowed = false,
                                    const ov::pass::pattern::op::Predicate& act_pred = {},
                                    const std::function<bool(const std::shared_ptr<const ov::Node>&)>& extra = {}) {
@@ -108,7 +113,8 @@ bool match_gemm_bias_fq_same_types(const std::shared_ptr<const ov::Node>& node,
     auto addMul_gemm = wrap_type<TGemm>({addMul_gemm_input, any_input()});
     auto addMul_add = wrap_type<ov::op::v1::Add>({addMul_gemm, any_input()});
     auto addMul_mul = wrap_type<ov::op::v1::Multiply>({addMul_add, any_input()});
-    auto addMul_fq_parent = optional_swish_allowed ? optional<ov::op::v4::Swish>({addMul_mul}) : addMul_mul;
+    auto addMul_fq_parent =
+        optional_activation_allowed ? optional<ov::op::v4::Swish, ov::op::v0::Relu>({addMul_mul}) : addMul_mul;
     auto addMul_fq =
         wrap_type<ov::op::v0::FakeQuantize>({addMul_fq_parent, any_input(), any_input(), any_input(), any_input()});
     Matcher addMul_matcher(addMul_fq);
