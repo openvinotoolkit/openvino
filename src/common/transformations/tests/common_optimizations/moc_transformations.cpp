@@ -6,6 +6,8 @@
 
 #include <gtest/gtest.h>
 
+#include <cstring>
+#include <sstream>
 #include <string>
 
 #include "common_test_utils/ov_test_utils.hpp"
@@ -14,8 +16,10 @@
 #include "openvino/op/add.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/convolution.hpp"
+#include "openvino/op/divide.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/multiply.hpp"
+#include "openvino/op/power.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/squeeze.hpp"
 #include "openvino/op/subtract.hpp"
@@ -23,8 +27,11 @@
 #include "openvino/opsets/opset12_decl.hpp"
 #include "openvino/pass/manager.hpp"
 #include "openvino/pass/serialize.hpp"
+#include "openvino/runtime/core.hpp"
+#include "transformations/op_conversions/convert_divide.hpp"
 #include "transformations/rt_info/dequantization_node.hpp"
 #include "transformations/rt_info/disable_constant_folding.hpp"
+#include "transformations/rt_info/nonconvertible_divide.hpp"
 
 using namespace testing;
 using namespace ov;
@@ -59,7 +66,128 @@ std::shared_ptr<ov::Node> make_dq_weights(const ov::element::Type& quant_type,
     return mul;
 }
 
+struct ShapeAndDataInputs {
+    std::shared_ptr<v0::Parameter> data;
+    std::shared_ptr<v0::Parameter> shape_input;
+    std::shared_ptr<v0::Parameter> offset;
+    std::shared_ptr<Node> shape_divisor;
+    ParameterVector params;
+};
+
+ShapeAndDataInputs make_shape_and_data_inputs(bool dynamic_shape_divisor) {
+    ShapeAndDataInputs inputs;
+    inputs.data = std::make_shared<v0::Parameter>(element::f32, PartialShape{-1, -1});
+    inputs.shape_input = std::make_shared<v0::Parameter>(element::f32, Shape{1});
+    inputs.offset = std::make_shared<v0::Parameter>(element::f32, Shape{1});
+    inputs.params = {inputs.data, inputs.shape_input, inputs.offset};
+    if (dynamic_shape_divisor) {
+        auto divisor = std::make_shared<v0::Parameter>(element::f32, Shape{1});
+        inputs.params.push_back(divisor);
+        inputs.shape_divisor = divisor;
+    } else {
+        inputs.shape_divisor = v0::Constant::create(element::f32, Shape{}, {41.0f});
+    }
+    return inputs;
+}
+
+std::shared_ptr<ov::Model> make_shape_and_data_model(const ShapeAndDataInputs& inputs,
+                                                     const std::shared_ptr<Node>& shape_value,
+                                                     const std::shared_ptr<Node>& data_value) {
+    auto shape_sum = std::make_shared<v1::Add>(shape_value, inputs.offset);
+    auto shape = std::make_shared<v0::Convert>(shape_sum, element::i64);
+    auto reshape = std::make_shared<v1::Reshape>(inputs.data, shape, false);
+    return std::make_shared<Model>(OutputVector{reshape, data_value}, inputs.params);
+}
+
+std::shared_ptr<ov::Model> make_original_shape_and_data_divides(bool fused_shape, bool marked_shape) {
+    auto inputs = make_shape_and_data_inputs(fused_shape);
+    std::shared_ptr<Node> shape_value;
+    if (fused_shape) {
+        auto exponent = v0::Constant::create(element::f32, Shape{}, {-1.0f});
+        auto reciprocal = std::make_shared<v1::Power>(inputs.shape_divisor, exponent);
+        shape_value = std::make_shared<v1::Multiply>(inputs.shape_input, reciprocal);
+    } else {
+        shape_value = std::make_shared<v1::Divide>(inputs.shape_input, inputs.shape_divisor);
+    }
+    if (marked_shape) {
+        disable_divide_conversion(shape_value);
+    }
+
+    auto data_divisor = v0::Constant::create(element::f32, Shape{}, {41.0f});
+    auto data_value = std::make_shared<v1::Divide>(inputs.data, data_divisor);
+    return make_shape_and_data_model(inputs, shape_value, data_value);
+}
+
+std::shared_ptr<ov::Model> make_expected_shape_and_data_divides(bool dynamic_shape_divisor, bool marked_shape) {
+    auto inputs = make_shape_and_data_inputs(dynamic_shape_divisor);
+    auto shape_value = std::make_shared<v1::Divide>(inputs.shape_input, inputs.shape_divisor);
+    if (marked_shape) {
+        disable_divide_conversion(shape_value);
+    }
+    auto data_reciprocal = v0::Constant::create(element::f32, Shape{}, {1.0f / 41.0f});
+    auto data_value = std::make_shared<v1::Multiply>(inputs.data, data_reciprocal);
+    return make_shape_and_data_model(inputs, shape_value, data_value);
+}
+
 }  // namespace
+
+TEST_F(TransformationTestsF, PreprocessProtectsShapeDivides) {
+    model = make_original_shape_and_data_divides(false, false);
+    model = ov::preprocess::PrePostProcessor(model).build();
+    model_ref = make_expected_shape_and_data_divides(false, false);
+
+    for (const auto& node : model->get_ordered_ops()) {
+        if (ov::is_type<v1::Divide>(node)) {
+            EXPECT_FALSE(divide_is_nonconvertible(node));
+        }
+    }
+    comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
+}
+
+class MOCShapeDivideTest : public TransformationTestsF, public testing::WithParamInterface<bool> {};
+
+TEST_P(MOCShapeDivideTest, ProtectsShapeDivideBeforeConstantConversion) {
+    model = make_original_shape_and_data_divides(false, false);
+    model_ref = make_expected_shape_and_data_divides(false, true);
+    manager.register_pass<ov::pass::MOCTransformations>(GetParam(), false);
+    comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
+}
+
+TEST_P(MOCShapeDivideTest, ProtectsShapeDivideAfterPreprocessing) {
+    model = make_original_shape_and_data_divides(false, false);
+    model = ov::preprocess::PrePostProcessor(model).build();
+    model_ref = make_expected_shape_and_data_divides(false, true);
+    manager.register_pass<ov::pass::MOCTransformations>(GetParam(), false);
+    comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
+}
+
+TEST_P(MOCShapeDivideTest, ProtectsDivideCreatedByFusion) {
+    model = make_original_shape_and_data_divides(true, false);
+    model_ref = make_expected_shape_and_data_divides(true, true);
+    manager.register_pass<ov::pass::MOCTransformations>(GetParam(), false);
+    manager.register_pass<ov::pass::ConvertDivide>();
+    comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
+}
+
+TEST_P(MOCShapeDivideTest, ProtectsShapeDivideAfterIRRoundTrip) {
+    auto original = make_original_shape_and_data_divides(false, true);
+    std::stringstream xml;
+    std::stringstream bin;
+    ov::pass::Serialize(xml, bin).run_on_model(original);
+    const auto bin_data = bin.str();
+    ov::Tensor weights(element::u8, Shape{bin_data.size()});
+    std::memcpy(weights.data(), bin_data.data(), bin_data.size());
+
+    ov::Core core;
+    model = core.read_model(xml.str(), weights);
+    model_ref = make_expected_shape_and_data_divides(false, true);
+    manager.register_pass<ov::pass::MOCTransformations>(GetParam(), false);
+    comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
+}
+
+INSTANTIATE_TEST_SUITE_P(UseShapes, MOCShapeDivideTest, testing::Bool(), [](const testing::TestParamInfo<bool>& info) {
+    return info.param ? "WithShapes" : "WithoutShapes";
+});
 
 TEST(TransformationTests, TestModelTensorsConsistencyUseShapesTrue) {
     auto input = std::make_shared<opset12::Parameter>(element::f32, Shape{1});

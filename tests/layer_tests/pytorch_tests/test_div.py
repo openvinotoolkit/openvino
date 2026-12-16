@@ -80,6 +80,31 @@ class TestDivTrunc(PytorchLayerTest):
         self._test(*self.create_model(), ie_device, precision, ir_version)
 
 
+class TestDivRoundingConstant(PytorchLayerTest):
+    def _prepare_input(self):
+        return (np.array([41.0, -41.0, 82.0, -82.0, 20.5, -20.5], dtype=np.float32),)
+
+    def create_model(self, rounding_mode):
+        class aten_div(torch.nn.Module):
+            def __init__(self, rounding_mode):
+                super().__init__()
+                self.rounding_mode = rounding_mode
+
+            def forward(self, x):
+                return torch.div(x, 41.0, rounding_mode=self.rounding_mode)
+
+        return aten_div(rounding_mode), "aten::div"
+
+    @pytest.mark.parametrize("rounding_mode", ["floor", "trunc"])
+    @pytest.mark.parametrize("use_convert_model", [False, True])
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
+    def test_div_rounding_constant(self, rounding_mode, use_convert_model, ie_device, precision, ir_version):
+        self._test(*self.create_model(rounding_mode),
+                   ie_device, precision, ir_version, use_convert_model=use_convert_model)
+
+
 class TestDivTruncConstant(PytorchLayerTest):
     def _prepare_input(self):
         return (np.zeros(3, dtype=np.int64),)

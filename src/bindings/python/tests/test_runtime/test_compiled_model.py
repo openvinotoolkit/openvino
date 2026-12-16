@@ -18,8 +18,10 @@ from tests.utils.helpers import (
     decrypt_base64,
     create_filenames_for_ir,
     create_filename_for_test)
-from openvino import Model, Shape, Core, Tensor, serialize
+from openvino import Model, Shape, Core, Tensor, Type, serialize
 from openvino import ConstOutput
+from openvino import opset13 as ops
+from openvino.preprocess import PrePostProcessor
 
 import openvino.properties as props
 import openvino.properties.hint as hints
@@ -319,6 +321,37 @@ def test_direct_infer(device, shared_flag):
     assert np.argmax(res[compiled_model.outputs[0]]) == 531
     ref = compiled_model.infer_new_request({"data": tensor})
     assert np.array_equal(ref[compiled_model.outputs[0]], res[compiled_model.outputs[0]])
+
+
+def test_shape_divide_after_preprocessing_and_ir_roundtrip(device, tmp_path):
+    if device.split(".", 1)[0] not in ("CPU", "GPU"):
+        pytest.skip("This regression test targets CPU and GPU compilation")
+
+    data = ops.parameter([-1, -1], np.float32, name="data")
+    shape_value = ops.parameter([1], np.float32, name="shape_value")
+    offset = ops.parameter([1], np.float32, name="offset")
+    for node, name in [(data, "data"), (shape_value, "shape_value"), (offset, "offset")]:
+        node.get_output_tensor(0).set_names({name})
+
+    divide = ops.divide(shape_value, ops.constant(41.0, np.float32))
+    shape = ops.convert(ops.add(divide, offset), np.int64)
+    model = Model([ops.reshape(data, shape, False)], [data, shape_value, offset])
+    model = PrePostProcessor(model).build()
+
+    xml_path = str(tmp_path / "shape_divide.xml")
+    serialize(model, xml_path)
+    core = Core()
+    reloaded = core.read_model(xml_path)
+    inputs = {
+        "data": np.array([[7.0]], dtype=np.float32),
+        "shape_value": np.array([41.0], dtype=np.float32),
+        "offset": np.array([0.0], dtype=np.float32),
+    }
+
+    for candidate in (model, reloaded):
+        compiled = core.compile_model(candidate, device, {hints.inference_precision: Type.f32})
+        actual = compiled(inputs)[compiled.output(0)]
+        np.testing.assert_array_equal(actual, np.array([7.0], dtype=np.float32))
 
 
 # request - https://docs.pytest.org/en/7.1.x/reference/reference.html#request
