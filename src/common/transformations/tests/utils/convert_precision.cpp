@@ -6,6 +6,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <limits>
 #include <memory>
 #include <queue>
@@ -528,6 +529,48 @@ TEST(TransformationTests, ConvertPrecision_Convert_clamp_bf16_f16) {
                         .enable(FunctionsComparator::CmpValues::RUNTIME_KEYS);
     const auto res = fc.compare(model, model_ref);
     ASSERT_TRUE(res.valid) << res.message;
+}
+
+TEST(TransformationTests, ConvertPrecision_Convert_clamp_keeps_nan) {
+    // NaN has no f16 range to clamp to and must stay NaN. 17 elements cover both the vectorized body and the tail.
+    const auto nan = std::numeric_limits<float>::quiet_NaN();
+    const auto max_fp16 = static_cast<float>(std::numeric_limits<ov::float16>::max());
+    std::vector<float> values(17, 1.0f);
+    values[0] = nan;
+    values[1] = 100000.0f;
+    values[2] = -100000.0f;
+    values[9] = -nan;
+    values[16] = nan;
+
+    for (const auto& from : {element::f32, element::bf16}) {
+        auto input = std::make_shared<opset4::Parameter>(element::f16, Shape{17});
+        auto const_node = opset10::Constant::create(from, Shape{17}, values);
+        auto convert = std::make_shared<opset4::Convert>(const_node, element::f16);
+        auto add = make_shared<opset10::Add>(input, convert);
+        auto model = std::make_shared<Model>(OutputVector{add}, ParameterVector{input});
+
+        pass::Manager manager;
+        const precisions_map precisions = {{from, element::f16}};
+        manager.register_pass<pass::InitNodeInfo>();
+        manager.register_pass<pass::ConvertPrecision>(precisions);
+        manager.run_passes(model);
+
+        std::shared_ptr<opset10::Constant> converted;
+        for (const auto& op : model->get_ordered_ops()) {
+            if (auto c = ov::as_type_ptr<opset10::Constant>(op))
+                converted = c;
+        }
+        ASSERT_NE(converted, nullptr) << from;
+        ASSERT_EQ(converted->get_element_type(), element::f16) << from;
+        const auto out = converted->cast_vector<float>();
+        ASSERT_EQ(out.size(), values.size()) << from;
+        EXPECT_TRUE(std::isnan(out[0])) << from;
+        EXPECT_TRUE(std::isnan(out[9])) << from;
+        EXPECT_TRUE(std::isnan(out[16])) << from;
+        EXPECT_EQ(out[1], max_fp16) << from;
+        EXPECT_EQ(out[2], -max_fp16) << from;
+        EXPECT_EQ(out[3], 1.0f) << from;
+    }
 }
 
 #if defined(OPENVINO_ARCH_X86) || defined(OPENVINO_ARCH_X86_64)
