@@ -3,15 +3,24 @@
 //
 #include "rope_opt.hpp"
 
+#include <array>
+
 #include "common_utils/dispatch_utils.hpp"
 #include "common_utils/jitter.hpp"
 #include "intel_gpu/primitives/rope.hpp"
 #include "primitive_ocl_base.hpp"
+#include "rope_inst.h"
 #include "utils/jitter.hpp"
 #include "utils/kernel_generator.hpp"
 
 namespace ov::intel_gpu::ocl {
 namespace {
+
+bool is_supported_fused_rms_config(const ov::op::internal::RoPE::Config& cfg) {
+    return !cfg.is_qwen && !cfg.is_chatglm && !cfg.is_ltx_video && !cfg.is_interleaved && !cfg.input_interleaved &&
+           !cfg.output_trans0213 && !cfg.support_2d_rope && !cfg.support_3d_rope && cfg.slice_start == 0 &&
+           cfg.slice_stop == 0 && cfg.gather_position_arg_id == 0;
+}
 
 size_t get_vec_size(const RuntimeParams& params) {
     const auto& input = params.get_input_layout(0);
@@ -83,13 +92,16 @@ bool fused_rms_enabled(const RuntimeParams& params) {
         return false;
     }
     const auto& cfg = desc->config;
-    OPENVINO_ASSERT(!cfg.is_qwen && !cfg.is_chatglm && !cfg.is_ltx_video && !cfg.is_interleaved && !cfg.input_interleaved &&
-                        !cfg.output_trans0213 && !cfg.support_2d_rope && !cfg.support_3d_rope && cfg.slice_start == 0 &&
-                        cfg.slice_stop == 0 && cfg.gather_position_arg_id == 0,
-                    "[GPU] rope: fused RMSNorm is only supported for RotateHalf RoPE");
+    OPENVINO_ASSERT(is_supported_fused_rms_config(cfg), "[GPU] rope: fused RMSNorm is only supported for RotateHalf RoPE");
     OPENVINO_ASSERT(get_vec_size(params) > 1, "[GPU] rope: a fused RMSNorm needs the vectorized RoPE kernel");
-    OPENVINO_ASSERT(cfg.rotary_ndims > 0 && get_head_size(params) >= cfg.rotary_ndims,
+    const size_t head_size = get_head_size(params);
+    OPENVINO_ASSERT(cfg.rotary_ndims > 0 && head_size >= cfg.rotary_ndims,
                     "[GPU] rope: fused RMSNorm requires head_size >= rotary_ndims > 0");
+    if (params.input_layouts.size() >= 4) {
+        const auto& gamma_shape = params.get_input_layout(3).get_partial_shape();
+        OPENVINO_ASSERT(!gamma_shape.is_static() || ov::shape_size(gamma_shape.to_shape()) == head_size,
+                        "[GPU] rope: fused RMSNorm gamma element count must match head_size");
+    }
     return true;
 }
 
@@ -327,6 +339,71 @@ public:
 std::unique_ptr<primitive_impl> RopeOpt::create_impl(const program_node& node, const RuntimeParams& params) const {
     assert(node.is_type<rope>());
     return std::make_unique<RopeOptImpl>(node, params);
+}
+
+bool RopeOpt::validate_impl(const program_node& node) const {
+    static constexpr std::array supported_fmts = {
+        format::bfyx,
+    };
+
+    static constexpr std::array supported_types = {
+        ov::element::f32,
+        ov::element::f16,
+        ov::element::bf16,
+    };
+
+    const auto& in0_layout = node.get_input_layout(0);
+    const auto& out_layout = node.get_output_layout(0);
+    if (!one_of(in0_layout.format, supported_fmts) || !one_of(out_layout.format, supported_fmts)) {
+        return false;
+    }
+
+    if (!one_of(in0_layout.data_type, supported_types) || !one_of(out_layout.data_type, supported_types)) {
+        return false;
+    }
+
+    const auto& desc = node.as<rope>().get_primitive();
+    if (desc->fuse_rms_norm) {
+        const auto& cfg = desc->config;
+        if (!is_supported_fused_rms_config(cfg) || cfg.rotary_ndims == 0 ||
+            in0_layout.data_type == ov::element::bf16 || out_layout.data_type != in0_layout.data_type ||
+            node.get_dependencies().size() < 4) {
+            return false;
+        }
+        const auto& cos_layout = node.get_input_layout(1);
+        const auto& sin_layout = node.get_input_layout(2);
+        const auto& gamma_layout = node.get_input_layout(3);
+        if (cos_layout.data_type != in0_layout.data_type || sin_layout.data_type != in0_layout.data_type ||
+            !one_of(gamma_layout.format, supported_fmts) || static_cast<bool>(gamma_layout.data_padding) ||
+            gamma_layout.data_type == ov::element::bf16 || !one_of(gamma_layout.data_type, supported_types)) {
+            return false;
+        }
+        const size_t vec_size = in0_layout.data_type == ov::element::f16 ? 16 : 8;
+        if (cfg.rotary_ndims % (2 * vec_size) != 0) {
+            return false;
+        }
+        const size_t rms_workers = cfg.rotary_ndims / (2 * vec_size);
+        const auto max_wgs = static_cast<size_t>(node.get_program().get_engine().get_device_info().max_work_group_size);
+        if (rms_workers > max_wgs) {
+            return false;
+        }
+        const auto& out_shape = out_layout.get_partial_shape();
+        const auto& gamma_shape = gamma_layout.get_partial_shape();
+        size_t head_size = cfg.head_size;
+        if (out_shape.rank().is_static() && out_shape.size() > 0 && out_shape[out_shape.size() - 1].is_static()) {
+            head_size = static_cast<size_t>(out_shape[out_shape.size() - 1].get_length());
+            if (gamma_shape.is_static() && ov::shape_size(gamma_shape.to_shape()) != head_size) {
+                return false;
+            }
+        } else if (gamma_shape.is_static()) {
+            head_size = ov::shape_size(gamma_shape.to_shape());
+        }
+        if (head_size < cfg.rotary_ndims) {
+            return false;
+        }
+    }
+
+    return true;
 }
 
 }  // namespace ov::intel_gpu::ocl

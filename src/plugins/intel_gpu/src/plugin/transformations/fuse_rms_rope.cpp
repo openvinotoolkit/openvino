@@ -8,6 +8,7 @@
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/rt_info.hpp"
 #include "openvino/core/shape.hpp"
+#include "openvino/core/validation_util.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/transpose.hpp"
@@ -21,7 +22,7 @@ bool FuseRMSRoPE::run_on_model(const std::shared_ptr<ov::Model>& model) {
 
     for (const auto& node : model->get_ordered_ops()) {
         auto rope = ov::as_type_ptr<ov::op::internal::RoPE>(node);
-        if (!rope) {
+        if (!rope || transformation_callback(rope)) {
             continue;
         }
 
@@ -67,13 +68,15 @@ bool FuseRMSRoPE::run_on_model(const std::shared_ptr<ov::Model>& model) {
                     break;
                 }
             } else if (auto transpose = ov::as_type_ptr<ov::op::v1::Transpose>(cur)) {
-                const auto perm_const = ov::as_type_ptr<ov::op::v0::Constant>(transpose->get_input_node_shared_ptr(1));
-                if (!perm_const) {
+                const auto& in_ps = transpose->get_input_partial_shape(0);
+                const auto perm_const = ov::util::get_constant_from_source(transpose->input_value(1));
+                if (!perm_const || in_ps.rank().is_dynamic()) {
                     cur.reset();
                     break;
                 }
                 const auto perm = perm_const->cast_vector<int64_t>();
-                if (perm.empty() || perm.back() != static_cast<int64_t>(perm.size() - 1)) {
+                if (perm.empty() || perm.size() != static_cast<size_t>(in_ps.rank().get_length()) ||
+                    perm.back() != static_cast<int64_t>(perm.size() - 1)) {
                     cur.reset();
                     break;
                 }
@@ -96,13 +99,18 @@ bool FuseRMSRoPE::run_on_model(const std::shared_ptr<ov::Model>& model) {
         if (rms_in_shape.rank().is_dynamic() || rms_in_shape.rank().get_length() == 0) {
             continue;
         }
+        const int64_t rms_rank = rms_in_shape.rank().get_length();
+        if (!rms_in_shape[rms_rank - 1].is_static() || static_cast<size_t>(rms_in_shape[rms_rank - 1].get_length()) != head_size) {
+            continue;
+        }
         const int64_t rms_axis = rms->get_axis();
-        if (rms_axis != -1 && rms_axis != rms_in_shape.rank().get_length() - 1) {
+        if (rms_axis != -1 && rms_axis != rms_rank - 1) {
             continue;
         }
 
-        const auto gamma_shape = rms->get_input_partial_shape(1);
-        if (!gamma_shape.is_static() || gamma_shape.size() == 0 ||
+        const auto& gamma_shape = rms->get_input_partial_shape(1);
+        if (!gamma_shape.is_static() || gamma_shape.size() == 0 || gamma_shape.size() > 4 ||
+            gamma_shape.size() > static_cast<size_t>(rms_rank) ||
             static_cast<size_t>(gamma_shape[gamma_shape.size() - 1].get_length()) != head_size ||
             ov::shape_size(gamma_shape.to_shape()) != head_size) {
             continue;
@@ -114,10 +122,7 @@ bool FuseRMSRoPE::run_on_model(const std::shared_ptr<ov::Model>& model) {
         fused_config.head_size = head_size;
         auto fused_rope = std::make_shared<ov::op::internal::RoPE>(inputs, fused_config);
         fused_rope->set_friendly_name(rope->get_friendly_name());
-        ov::NodeVector from_nodes{rms};
-        from_nodes.insert(from_nodes.end(), views.begin(), views.end());
-        from_nodes.push_back(rope);
-        ov::copy_runtime_info(from_nodes, fused_rope);
+        ov::copy_runtime_info({rms, rope}, fused_rope);
         if (!views.empty()) {
             views.back()->input(0).replace_source_output(rms->input_value(0));
         }

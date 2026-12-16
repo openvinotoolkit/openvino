@@ -1158,3 +1158,83 @@ TEST(rope_gpu_partial_rms_model, f16_head128_rotary32) {
 TEST(rope_gpu_partial_rms_model, f16_head72_rotary64_unaligned_tail) {
     run_partial_rms_rope_model(72, 64, 5, false, false, false);
 }
+
+TEST(rope_gpu_fused_rms, validate_impl_rejects_invalid_fused_configs) {
+    auto& engine = get_test_engine();
+    ExecutionConfig cfg = get_test_default_config(engine);
+    cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+
+    auto make_config = [](size_t head_size, size_t rotary_ndims) {
+        ov::op::internal::RoPE::Config config;
+        config.head_cnt = 4;
+        config.head_size = head_size;
+        config.rotary_ndims = rotary_ndims;
+        return config;
+    };
+
+    // Gamma element count smaller than static head_size must be rejected before kernel execution.
+    {
+        auto gamma = engine.allocate_memory({ov::PartialShape{64}, data_types::f16, format::bfyx});
+        topology topo(input_layout("input", layout{ov::PartialShape{1, 4, 2, 256}, data_types::f16, format::bfyx}),
+                      input_layout("cos", layout{ov::PartialShape{1, 1, 2, 64}, data_types::f16, format::bfyx}),
+                      input_layout("sin", layout{ov::PartialShape{1, 1, 2, 64}, data_types::f16, format::bfyx}),
+                      data("gamma", gamma),
+                      rope("rope",
+                           {input_info("input"), input_info("cos"), input_info("sin"), input_info("gamma")},
+                           make_config(256, 64),
+                           0,
+                           true,
+                           1e-6f));
+        EXPECT_ANY_THROW(get_network(engine, topo, cfg, get_test_stream_ptr(), false));
+    }
+
+    // Mismatched sin precision (f16 input with f32 sin) must be rejected.
+    {
+        auto gamma = engine.allocate_memory({ov::PartialShape{256}, data_types::f16, format::bfyx});
+        topology topo(input_layout("input", layout{ov::PartialShape{1, 4, 2, 256}, data_types::f16, format::bfyx}),
+                      input_layout("cos", layout{ov::PartialShape{1, 1, 2, 64}, data_types::f16, format::bfyx}),
+                      input_layout("sin", layout{ov::PartialShape{1, 1, 2, 64}, data_types::f32, format::bfyx}),
+                      data("gamma", gamma),
+                      rope("rope",
+                           {input_info("input"), input_info("cos"), input_info("sin"), input_info("gamma")},
+                           make_config(256, 64),
+                           0,
+                           true,
+                           1e-6f));
+        EXPECT_ANY_THROW(get_network(engine, topo, cfg, get_test_stream_ptr(), false));
+    }
+
+    // Mismatched input/cos precision (f32 input with f16 cos/sin) must be rejected.
+    {
+        auto gamma = engine.allocate_memory({ov::PartialShape{256}, data_types::f32, format::bfyx});
+        topology topo(input_layout("input", layout{ov::PartialShape{1, 4, 2, 256}, data_types::f32, format::bfyx}),
+                      input_layout("cos", layout{ov::PartialShape{1, 1, 2, 64}, data_types::f16, format::bfyx}),
+                      input_layout("sin", layout{ov::PartialShape{1, 1, 2, 64}, data_types::f16, format::bfyx}),
+                      data("gamma", gamma),
+                      rope("rope",
+                           {input_info("input"), input_info("cos"), input_info("sin"), input_info("gamma")},
+                           make_config(256, 64),
+                           0,
+                           true,
+                           1e-6f));
+        EXPECT_ANY_THROW(get_network(engine, topo, cfg, get_test_stream_ptr(), false));
+    }
+
+    // Mismatched input/output precision (f16 input with f32 output) must be rejected.
+    {
+        auto gamma = engine.allocate_memory({ov::PartialShape{256}, data_types::f16, format::bfyx});
+        auto rope_prim = rope("rope",
+                              {input_info("input"), input_info("cos"), input_info("sin"), input_info("gamma")},
+                              make_config(256, 64),
+                              0,
+                              true,
+                              1e-6f);
+        rope_prim.output_data_types = {optional_data_type{data_types::f32}};
+        topology topo(input_layout("input", layout{ov::PartialShape{1, 4, 2, 256}, data_types::f16, format::bfyx}),
+                      input_layout("cos", layout{ov::PartialShape{1, 1, 2, 64}, data_types::f16, format::bfyx}),
+                      input_layout("sin", layout{ov::PartialShape{1, 1, 2, 64}, data_types::f16, format::bfyx}),
+                      data("gamma", gamma),
+                      rope_prim);
+        EXPECT_ANY_THROW(get_network(engine, topo, cfg, get_test_stream_ptr(), false));
+    }
+}

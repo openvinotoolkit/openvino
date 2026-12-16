@@ -517,7 +517,7 @@ uint cos_sin_p = p;
 #ifdef INPUT_INTERLEAVED
 #   error "rope_opt.cl - FUSE_RMS_NORM does not support INPUT_INTERLEAVED"
 #endif
-#if INPUT0_IS_BF16 || OUTPUT_IS_BF16
+#if INPUT0_IS_BF16 || OUTPUT_IS_BF16 || INPUT3_IS_BF16
 #   error "rope_opt.cl - FUSE_RMS_NORM does not support bf16"
 #endif
 #if VEC_SIZE == 1
