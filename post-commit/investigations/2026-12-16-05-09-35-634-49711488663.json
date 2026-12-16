@@ -1,0 +1,51 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-16-05-09-35-634-49711488663",
+  "timestamp": "2026-12-16T05:09:35Z",
+  "run_id": "49711488663",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49711488663",
+  "workflow_name": "Linux (Ubuntu 24.04, Python 3.12)",
+  "commit_sha": "0a9781dc44680b3a1a51942745e1028b925b1aa5",
+  "pr_number": "41145",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41145",
+  "author": "e-ddykim",
+  "category": "External Service",
+  "title": "LLM accuracy GPU tests fail downloading model from HuggingFace Hub (429 rate limit)",
+  "signature": "huggingface_hub.errors.HfHubHTTPError: 429 Too Many Requests: you have reached your api rate limit|External Service",
+  "signature_hash": "4dd69b5f0be10a15",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "LLM accuracy iGPU tests / LLM accuracy GPU tests",
+      "conclusion": "failure",
+      "symptom": "All 4 test_accuracy_conformance cases fail in setup_model with HfHubHTTPError 429 (Hub API quota exceeded) before any inference runs"
+    },
+    {
+      "name": "LLM accuracy dGPU tests / LLM accuracy GPU tests",
+      "conclusion": "failure",
+      "symptom": "All 4 test_accuracy_conformance cases fail in setup_model with HfHubHTTPError 429 (Hub API quota exceeded) before any inference runs"
+    },
+    {
+      "name": "ci/gha_overall_status_ubuntu_24",
+      "conclusion": "failure",
+      "symptom": "Downstream status-check gate failed solely because the two LLM accuracy GPU jobs failed; not an independent failure"
+    }
+  ],
+  "key_errors": [
+    "httpx.HTTPStatusError: Client error '429 Too Many Requests' for url 'https://huggingface.co/api/models/TinyLlama/TinyLlama-1.1B-Chat-v1.0/tree/fe8a4ea1ffedaf415f4da2f062534de366a451e6?recursive=true&expand=false'",
+    "huggingface_hub.errors.HfHubHTTPError: (Request ID: Root=1-6b221815-4cd9677078a2bcd02c05e033;cea43775-d91a-49bd-8683-09368eb59fe3)\nWe had to rate limit you, you hit the quota of 3000 api requests per 5 minutes period. Upgrade to higher plan to get higher limits (current: team). See https://huggingface.co/docs/hub/rate-limits",
+    "File \"/__w/openvino/openvino/tests/llm/accuracy_conformance.py\", line 146, in setup_model\n    ov_model = OVModelForCausalLM.from_pretrained(model_id, local_files_only=True, load_in_8bit=True)",
+    "File \"/venv/lib/python3.12/site-packages/optimum/exporters/tasks.py\", line 554, in get_model_files\n    all_files = hf_api.list_repo_files(",
+    "FAILED tests/llm/accuracy_conformance.py::test_accuracy_conformance[Qwen/Qwen2-0.5B-Instruct-INT4-GPU] - huggingface_hub.errors.HfHubHTTPError\n================= 4 failed, 4 deselected in 225.31s (0:03:45) ================="
+  ],
+  "root_cause": "The LLM accuracy GPU tests call OVModelForCausalLM.from_pretrained(model_id, local_files_only=True) at tests/llm/accuracy_conformance.py:146 (and similar repo-id calls). local_files_only does not stop optimum from calling hf_api.list_repo_files on the Hub repo id, so every test case issues Hub API tree requests. The Hub returned 429 because the shared team API quota (3000 requests per 5 minutes) was exhausted, most likely by parallel CI jobs sharing the same token or egress IP. The failure occurs in setup_model before any GPU compilation or inference, so it is unrelated to the commit under test (0a9781dc, a GPU concat-in-place fix). This is the fifth occurrence of the same signature; earlier occurrences are recorded in pattern 4dd69b5f0be10a15.",
+  "reproduction_steps": "N/A: depends on Hugging Face Hub API quota and is not reproducible deterministically outside CI. To approximate locally, clear the HF cache and run `python3 -m pytest tests/llm/accuracy_conformance.py -k GPU` with the Hub rate-limited or many parallel HF API calls.",
+  "recommended_actions": [
+    "Pass the local snapshot path (model_cached / model_path) instead of model_id to OVModelForCausalLM.from_pretrained at tests/llm/accuracy_conformance.py:146 and :158, so optimum does not call the Hub API after setup_model has already downloaded the model.",
+    "Verify that HF_HUB_CACHE (/mnt/caches/huggingface) is pre-populated for all four models so the test run needs no Hub API calls, and confirm the token used by these jobs has the expected quota.",
+    "Add a bounded retry with backoff for HfHubHTTPError 429 in setup_model, or stagger the LLM accuracy jobs so they do not all hit the Hub at the same time.",
+    "Consider a cached model-artifact step in CI so the Hub is contacted at most once per run."
+  ],
+  "prevention_strategies": "Never pass a Hub repo id to from_pretrained once a local snapshot exists; use the local path. Keep model downloads and the HF cache warm so accuracy tests do not depend on live Hub quota.",
+  "historical_context": "Pattern 4dd69b5f0be10a15 has been recorded before (runs 38260834403, 42786614370, 48627053579, 48751132834); this is its fifth occurrence. The signature recurs with the same error text in the iGPU and dGPU LLM accuracy jobs. The rerun (run_attempt 2) of this workflow was in progress at investigation time and was not analyzed; the investigation covers attempt 1 only."
+}
