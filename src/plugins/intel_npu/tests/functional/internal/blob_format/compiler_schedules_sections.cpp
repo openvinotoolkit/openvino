@@ -33,27 +33,26 @@ using testing::_;
 
 namespace {
 
-// duplicate from tests/functional/behavior/weights_separation.hpp
-// should we move it to common/utils?
-std::shared_ptr<ov::Model> createTestModelWithWCA() {
-    using namespace ov;
+constexpr std::string_view STREAM_INVALIDATED_MESSAGE = "Stream invalidated during blob writing";
 
-    constexpr auto precision = element::f32;
-    const float weightsValue = 1.0f;
-    auto weights = std::make_shared<op::v0::Constant>(precision, Shape{5}, std::vector<float>{weightsValue});
-    auto input = std::make_shared<op::v0::Parameter>(precision, Shape{1});
-    auto add = std::make_shared<op::v1::Add>(input, weights);
+std::shared_ptr<ov::Model> create_model_with_wca() {
+    auto weights = std::make_shared<ov::op::v0::Constant>(ov::element::f32, ov::Shape{5}, std::vector<float>{1.0f});
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1});
+    auto add = std::make_shared<ov::op::v1::Add>(input, weights);
 
-    weights->set_friendly_name("weights");
-    input->set_friendly_name("input");
-    add->set_friendly_name("add");
+    weights->get_rt_info()[ov::WeightlessCacheAttribute::get_type_info_static()] =
+        ov::WeightlessCacheAttribute(weights->get_byte_size(), 0, weights->get_element_type());
 
-    weights->get_rt_info()[WeightlessCacheAttribute::get_type_info_static()] =
-        WeightlessCacheAttribute(weights->get_byte_size(), 0, weights->get_element_type());
+    return std::make_shared<ov::Model>(ov::OutputVector{add}, ov::ParameterVector{input}, "Simple with WCA");
+}
 
-    auto model = std::make_shared<ov::Model>(OutputVector{add}, ParameterVector{input}, "Simple with WCA");
-    ov::util::set_tensors_names(AUTO, *model, {}, {{0, {"add"}}});
-    return model;
+ov::runtime::hsm::ManifestEntry create_manifest_entry_of_type(const ::intel_npu::SectionTypeCode type) {
+    ov::runtime::hsm::ManifestEntry manifest_entry;
+    manifest_entry.tag = ov::runtime::hsm::SectionTag::make(static_cast<uint32_t>(type), false);
+    manifest_entry.device = ov::runtime::hsm::npu_device_id;
+    manifest_entry.offset = 0;
+
+    return manifest_entry;
 }
 
 }  // namespace
@@ -62,7 +61,6 @@ namespace ov::test::behavior {
 
 class CompilerSchedulesSectionsTest : public OVPluginTestBase, public testing::WithParamInterface<GraphKind> {
 public:
-    // maybe we can use SetUpTestSuite() for the compilation part
     void SetUp() override {
         SKIP_IF_CURRENT_TEST_IS_DISABLED();
         ov::AnyMap configuration;
@@ -102,9 +100,9 @@ public:
         }
 
         if (graph_kind != GraphKind::Weightless) {
-            graph = compiler->compile(createTestModelWithWCA(), *npu_config, ::intel_npu::AdapterDescriptor{});
+            graph = compiler->compile(create_model_with_wca(), *npu_config, ::intel_npu::AdapterDescriptor{});
         } else {
-            graph = compiler->compileWS(createTestModelWithWCA(), *npu_config, ::intel_npu::AdapterDescriptor{});
+            graph = compiler->compileWS(create_model_with_wca(), *npu_config, ::intel_npu::AdapterDescriptor{});
         }
 
         OVPluginTestBase::SetUp();
@@ -135,6 +133,9 @@ protected:
 
 using ELFMainScheduleSectionTest = CompilerSchedulesSectionsTest;
 
+/**
+ * @brief "decrypt" is meant to be called after "decode", when the object is holding tensors instead of a "graph".
+ */
 TEST_P(ELFMainScheduleSectionTest, DecryptThrowsIfSectionHasGraph) {
     const auto section = std::make_shared<ELFMainScheduleSection>(graph);
     OV_EXPECT_THROW(section->decrypt(ov::util::codec_xor), ov::Exception, _);
@@ -176,8 +177,93 @@ TEST_P(ELFMainScheduleSectionTest, SetNullptrGraph) {
     OV_EXPECT_THROW(section->set_graph(nullptr), ov::Exception, _);
 }
 
+TEST_P(ELFMainScheduleSectionTest, EncodeEncryptedAndNot) {
+    const auto section = std::make_shared<ELFMainScheduleSection>(graph);
+
+    std::stringstream stream;
+    const auto sink = [&stream](ov::util::MemoryView data) {
+        stream.write(reinterpret_cast<const char*>(data.data()), data.size());
+        OPENVINO_ASSERT(stream, STREAM_INVALIDATED_MESSAGE);
+    };
+    section->encode(sink);
+
+    const std::string plain_blob = stream.str();
+    stream.str(std::string());
+
+    section->set_encryption_callback(ov::util::codec_xor);
+    section->encode(sink);
+    const std::string encrypted_blob = stream.str();
+
+    ASSERT_NE(plain_blob, encrypted_blob);
+}
+
+/**
+ * @brief The schedule obtained after parsing the section should be the same as the one written via "encode".
+ */
+TEST_P(ELFMainScheduleSectionTest, RoundTripNoEncryption) {
+    const auto section = std::make_shared<ELFMainScheduleSection>(graph);
+
+    std::stringstream stream;
+    const auto sink = [&stream](ov::util::MemoryView data) {
+        stream.write(reinterpret_cast<const char*>(data.data()), data.size());
+        OPENVINO_ASSERT(stream, STREAM_INVALIDATED_MESSAGE);
+    };
+    section->encode(sink);
+
+    const std::string encoded_schedule = stream.str();
+    ov::runtime::hsm::ManifestEntry manifest_entry = create_manifest_entry_of_type(SectionTypeCode::ELF_MAIN_SCHEDULE);
+    manifest_entry.size = encoded_schedule.size();
+
+    std::optional<std::shared_ptr<ISection>> decode_result;
+    OV_ASSERT_NO_THROW(decode_result = ELFMainScheduleSection::decode(
+                           ov::runtime::hsm::Section(manifest_entry, ov::util::as_memory_view(encoded_schedule))));
+    ASSERT_TRUE(decode_result.has_value());
+
+    const auto decoded_section = std::dynamic_pointer_cast<ELFMainScheduleSection>(decode_result.value());
+    ASSERT_TRUE(decoded_section != nullptr);
+
+    const ov::Tensor decoded_schedule = decoded_section->get_schedule();
+    ASSERT_EQ(encoded_schedule.size(), decoded_schedule.get_byte_size());
+    ASSERT_TRUE(std::memcmp(encoded_schedule.data(), decoded_schedule.data(), encoded_schedule.size()) == 0);
+}
+
+/**
+ * @brief The encrypted schedule obtained after parsing the section should be the same as the encrypted one written via
+ * "encode".
+ */
+TEST_P(ELFMainScheduleSectionTest, RoundTripEncryption) {
+    const auto section = std::make_shared<ELFMainScheduleSection>(graph);
+    section->set_encryption_callback(ov::util::codec_xor);
+
+    std::stringstream stream;
+    const auto sink = [&stream](ov::util::MemoryView data) {
+        stream.write(reinterpret_cast<const char*>(data.data()), data.size());
+        OPENVINO_ASSERT(stream, STREAM_INVALIDATED_MESSAGE);
+    };
+    section->encode(sink);
+
+    const std::string encoded_schedule = stream.str();
+    ov::runtime::hsm::ManifestEntry manifest_entry = create_manifest_entry_of_type(SectionTypeCode::ELF_MAIN_SCHEDULE);
+    manifest_entry.size = encoded_schedule.size();
+
+    std::optional<std::shared_ptr<ISection>> decode_result;
+    OV_ASSERT_NO_THROW(decode_result = ELFMainScheduleSection::decode(
+                           ov::runtime::hsm::Section(manifest_entry, ov::util::as_memory_view(encoded_schedule))));
+    ASSERT_TRUE(decode_result.has_value());
+
+    const auto decoded_section = std::dynamic_pointer_cast<ELFMainScheduleSection>(decode_result.value());
+    ASSERT_TRUE(decoded_section != nullptr);
+
+    const ov::Tensor decoded_schedule = decoded_section->get_schedule();
+    ASSERT_EQ(encoded_schedule.size(), decoded_schedule.get_byte_size());
+    ASSERT_TRUE(std::memcmp(encoded_schedule.data(), decoded_schedule.data(), encoded_schedule.size()) == 0);
+}
+
 using DynamicScheduleSectionTest = CompilerSchedulesSectionsTest;
 
+/**
+ * @brief "decrypt" is meant to be called after "decode", when the object is holding tensors instead of a "graph".
+ */
 TEST_P(DynamicScheduleSectionTest, DecryptThrowsIfSectionHasGraph) {
     const auto section = std::make_shared<DynamicScheduleSection>(graph);
     OV_EXPECT_THROW(section->decrypt(ov::util::codec_xor), ov::Exception, _);
@@ -214,8 +300,93 @@ TEST_P(DynamicScheduleSectionTest, SetNullptrGraph) {
     OV_EXPECT_THROW(section->set_graph(nullptr), ov::Exception, _);
 }
 
+TEST_P(DynamicScheduleSectionTest, EncodeEncryptedAndNot) {
+    const auto section = std::make_shared<DynamicScheduleSection>(graph);
+
+    std::stringstream stream;
+    const auto sink = [&stream](ov::util::MemoryView data) {
+        stream.write(reinterpret_cast<const char*>(data.data()), data.size());
+        OPENVINO_ASSERT(stream, STREAM_INVALIDATED_MESSAGE);
+    };
+    section->encode(sink);
+
+    const std::string plain_blob = stream.str();
+    stream.str(std::string());
+
+    section->set_encryption_callback(ov::util::codec_xor);
+    section->encode(sink);
+    const std::string encrypted_blob = stream.str();
+
+    ASSERT_NE(plain_blob, encrypted_blob);
+}
+
+/**
+ * @brief The schedule obtained after parsing the section should be the same as the one written via "encode".
+ */
+TEST_P(DynamicScheduleSectionTest, RoundTripNoEncryption) {
+    const auto section = std::make_shared<DynamicScheduleSection>(graph);
+
+    std::stringstream stream;
+    const auto sink = [&stream](ov::util::MemoryView data) {
+        stream.write(reinterpret_cast<const char*>(data.data()), data.size());
+        OPENVINO_ASSERT(stream, STREAM_INVALIDATED_MESSAGE);
+    };
+    section->encode(sink);
+
+    const std::string encoded_schedule = stream.str();
+    ov::runtime::hsm::ManifestEntry manifest_entry = create_manifest_entry_of_type(SectionTypeCode::DYNAMIC_SCHEDULE);
+    manifest_entry.size = encoded_schedule.size();
+
+    std::optional<std::shared_ptr<ISection>> decode_result;
+    OV_ASSERT_NO_THROW(decode_result = DynamicScheduleSection::decode(
+                           ov::runtime::hsm::Section(manifest_entry, ov::util::as_memory_view(encoded_schedule))));
+    ASSERT_TRUE(decode_result.has_value());
+
+    const auto decoded_section = std::dynamic_pointer_cast<DynamicScheduleSection>(decode_result.value());
+    ASSERT_TRUE(decoded_section != nullptr);
+
+    const ov::Tensor decoded_schedule = decoded_section->get_schedule();
+    ASSERT_EQ(encoded_schedule.size(), decoded_schedule.get_byte_size());
+    ASSERT_TRUE(std::memcmp(encoded_schedule.data(), decoded_schedule.data(), encoded_schedule.size()) == 0);
+}
+
+/**
+ * @brief The encrypted schedule obtained after parsing the section should be the same as the encrypted one written via
+ * "encode".
+ */
+TEST_P(DynamicScheduleSectionTest, RoundTripEncryption) {
+    const auto section = std::make_shared<DynamicScheduleSection>(graph);
+    section->set_encryption_callback(ov::util::codec_xor);
+
+    std::stringstream stream;
+    const auto sink = [&stream](ov::util::MemoryView data) {
+        stream.write(reinterpret_cast<const char*>(data.data()), data.size());
+        OPENVINO_ASSERT(stream, STREAM_INVALIDATED_MESSAGE);
+    };
+    section->encode(sink);
+
+    const std::string encoded_schedule = stream.str();
+    ov::runtime::hsm::ManifestEntry manifest_entry = create_manifest_entry_of_type(SectionTypeCode::DYNAMIC_SCHEDULE);
+    manifest_entry.size = encoded_schedule.size();
+
+    std::optional<std::shared_ptr<ISection>> decode_result;
+    OV_ASSERT_NO_THROW(decode_result = DynamicScheduleSection::decode(
+                           ov::runtime::hsm::Section(manifest_entry, ov::util::as_memory_view(encoded_schedule))));
+    ASSERT_TRUE(decode_result.has_value());
+
+    const auto decoded_section = std::dynamic_pointer_cast<DynamicScheduleSection>(decode_result.value());
+    ASSERT_TRUE(decoded_section != nullptr);
+
+    const ov::Tensor decoded_schedule = decoded_section->get_schedule();
+    ASSERT_EQ(encoded_schedule.size(), decoded_schedule.get_byte_size());
+    ASSERT_TRUE(std::memcmp(encoded_schedule.data(), decoded_schedule.data(), encoded_schedule.size()) == 0);
+}
+
 using ELFInitSchedulesSectionTest = CompilerSchedulesSectionsTest;
 
+/**
+ * @brief "decrypt" is meant to be called after "decode", when the object is holding tensors instead of a "graph".
+ */
 TEST_P(ELFInitSchedulesSectionTest, DecryptThrowsIfSectionHasGraph) {
     const auto section = std::make_shared<ELFInitSchedulesSection>(graph);
     OV_EXPECT_THROW(section->decrypt(ov::util::codec_xor), ov::Exception, _);
@@ -249,6 +420,96 @@ TEST_P(ELFInitSchedulesSectionTest, SetGraph) {
 TEST_P(ELFInitSchedulesSectionTest, SetNullptrGraph) {
     const auto section = std::make_shared<ELFInitSchedulesSection>(graph);
     OV_EXPECT_THROW(section->set_graph(nullptr), ov::Exception, _);
+}
+
+TEST_P(ELFInitSchedulesSectionTest, EncodeEncryptedAndNot) {
+    const auto section = std::make_shared<ELFInitSchedulesSection>(graph);
+
+    std::stringstream stream;
+    const auto sink = [&stream](ov::util::MemoryView data) {
+        stream.write(reinterpret_cast<const char*>(data.data()), data.size());
+        OPENVINO_ASSERT(stream, STREAM_INVALIDATED_MESSAGE);
+    };
+    section->encode(sink);
+
+    const std::string plain_blob = stream.str();
+    stream.str(std::string());
+
+    section->set_encryption_callback(ov::util::codec_xor);
+    section->encode(sink);
+    const std::string encrypted_blob = stream.str();
+
+    ASSERT_NE(plain_blob, encrypted_blob);
+}
+
+/**
+ * @brief The schedules obtained after parsing the section should be the same as the ones written via "encode".
+ */
+TEST_P(ELFInitSchedulesSectionTest, RoundTripNoEncryption) {
+    const auto section = std::make_shared<ELFInitSchedulesSection>(graph);
+
+    std::stringstream stream;
+    const auto sink = [&stream](ov::util::MemoryView data) {
+        stream.write(reinterpret_cast<const char*>(data.data()), data.size());
+        OPENVINO_ASSERT(stream, STREAM_INVALIDATED_MESSAGE);
+    };
+    section->encode(sink);
+
+    const std::string encoded_schedule = stream.str();
+    stream.str(std::string());
+    ov::runtime::hsm::ManifestEntry manifest_entry = create_manifest_entry_of_type(SectionTypeCode::ELF_INIT_SCHEDULES);
+    manifest_entry.size = encoded_schedule.size();
+
+    std::optional<std::shared_ptr<ISection>> decode_result;
+    OV_ASSERT_NO_THROW(decode_result = ELFInitSchedulesSection::decode(
+                           ov::runtime::hsm::Section(manifest_entry, ov::util::as_memory_view(encoded_schedule))));
+    ASSERT_TRUE(decode_result.has_value());
+
+    const auto decoded_section = std::dynamic_pointer_cast<ELFInitSchedulesSection>(decode_result.value());
+    ASSERT_TRUE(decoded_section != nullptr);
+
+    const std::vector<ov::Tensor> decoded_schedules = decoded_section->get_schedules();
+    ASSERT_FALSE(decoded_schedules.empty());
+    ASSERT_GT(encoded_schedule.size(), decoded_schedules.at(0).get_byte_size());
+    ASSERT_TRUE(std::memcmp(encoded_schedule.data(),
+                            decoded_schedules.at(0).data(),
+                            decoded_schedules.at(0).get_byte_size()) == 0);
+}
+
+/**
+ * @brief The encrypted schedules obtained after parsing the section should be the same as the encrypted ones written
+ * via "encode".
+ */
+TEST_P(ELFInitSchedulesSectionTest, RoundTripEncryption) {
+    const auto section = std::make_shared<ELFInitSchedulesSection>(graph);
+    section->set_encryption_callback(ov::util::codec_xor);
+
+    std::stringstream stream;
+    const auto sink = [&stream](ov::util::MemoryView data) {
+        stream.write(reinterpret_cast<const char*>(data.data()), data.size());
+        OPENVINO_ASSERT(stream, STREAM_INVALIDATED_MESSAGE);
+    };
+    section->encode(sink);
+
+    const std::string encoded_schedule = stream.str();
+    stream.str(std::string());
+    ov::runtime::hsm::ManifestEntry manifest_entry = create_manifest_entry_of_type(SectionTypeCode::ELF_INIT_SCHEDULES);
+    manifest_entry.size = encoded_schedule.size();
+
+    std::optional<std::shared_ptr<ISection>> decode_result;
+    OV_ASSERT_NO_THROW(decode_result = ELFInitSchedulesSection::decode(
+                           ov::runtime::hsm::Section(manifest_entry, ov::util::as_memory_view(encoded_schedule))));
+    ASSERT_TRUE(decode_result.has_value());
+
+    const auto decoded_section = std::dynamic_pointer_cast<ELFInitSchedulesSection>(decode_result.value());
+    ASSERT_TRUE(decoded_section != nullptr);
+
+    const std::vector<ov::Tensor> decoded_schedules = decoded_section->get_schedules();
+    ASSERT_FALSE(decoded_schedules.empty());
+    ASSERT_GT(encoded_schedule.size(), decoded_schedules.at(0).get_byte_size());
+    ASSERT_TRUE(std::memcmp(encoded_schedule.data(),
+                            decoded_schedules.at(0).data(),
+                            decoded_schedules.at(0).get_byte_size()) == 0);
 }
 
 }  // namespace ov::test::behavior
