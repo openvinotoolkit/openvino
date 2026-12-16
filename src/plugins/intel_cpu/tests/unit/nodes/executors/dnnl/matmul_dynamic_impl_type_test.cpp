@@ -38,10 +38,11 @@ using MatMulDnnlExecutor =
 MemoryArgs makeMatMulMemory(const GraphContext::CPtr& graph,
                             const ov::PartialShape& srcShape,
                             const ov::PartialShape& weiShape,
-                            const ov::PartialShape& dstShape) {
+                            const ov::PartialShape& dstShape,
+                            ov::element::Type precision = ov::element::f32) {
     const auto& engine = graph->getEngine();
     const auto makeMem = [&](const ov::PartialShape& ps) -> MemoryPtr {
-        return std::make_shared<Memory>(engine, std::make_shared<CpuBlockedMemoryDesc>(ov::element::f32, Shape(ps)));
+        return std::make_shared<Memory>(engine, std::make_shared<CpuBlockedMemoryDesc>(precision, Shape(ps)));
     };
     return {
         {ARG_SRC, makeMem(srcShape)},
@@ -125,6 +126,37 @@ TEST(MatMulDynamicImplTypeStaticBroadcastTest, ShapeAgnosticDataPreservesStaticB
 
     EXPECT_NE(dynData->m_implType, impl_desc_type::undef);
     EXPECT_EQ(dynData->m_implType, staticData->m_implType);
+}
+
+TEST(MatMulDynamicImplTypeStaticBroadcastTest, ShapeAgnosticDataRespectsBoundedBroadcastBatchDimWithFp16) {
+    Config conf;
+    conf.rtCacheCapacity = 100;
+    conf.inferencePrecision = ov::element::f16;
+    const auto graph = std::make_shared<GraphContext>(conf, std::make_shared<WeightsSharing>(), false);
+    const auto context = std::make_shared<ExecutorContext>(
+        graph,
+        testImplPriorities(),
+        std::make_shared<std::unordered_map<std::string, MemoryPtr>>());
+    const MatMulAttrs attrs{};
+
+    const ov::PartialShape dynSrcShape{2, 4, 32, 32};
+    const ov::PartialShape dynWeiShape{ov::Dimension(0, 1), 1, 32, 16};
+    const ov::PartialShape dynDstShape{2, 4, 32, 16};
+    const auto dynMemory = makeMatMulMemory(graph, dynSrcShape, dynWeiShape, dynDstShape, ov::element::f16);
+    const auto dynData = DnnlMatMulPrimitive::createShapeAgnosticData(attrs, dynMemory, context, false);
+
+    const ov::PartialShape concreteWeiShape{1, 1, 32, 16};
+    const auto concreteMemory =
+        makeMatMulMemory(graph, dynSrcShape, concreteWeiShape, dynDstShape, ov::element::f16);
+    const auto staticData = DnnlMatMulPrimitive::createShapeAgnosticData(attrs, concreteMemory, context, false);
+
+    EXPECT_NE(dynData->m_implType, impl_desc_type::undef);
+    EXPECT_EQ(dynData->m_implType, staticData->m_implType);
+
+    auto dynExecutor = std::make_shared<MatMulDnnlExecutor>(attrs, dynMemory, context, false);
+    ASSERT_TRUE(dynExecutor->update(concreteMemory));
+    EXPECT_NE(dynExecutor->implType(), impl_desc_type::undef);
+    EXPECT_EQ(dynExecutor->implType(), staticData->m_implType);
 }
 
 }  // namespace
