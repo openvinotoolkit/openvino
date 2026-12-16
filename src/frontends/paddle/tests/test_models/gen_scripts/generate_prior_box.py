@@ -116,8 +116,31 @@ if __name__ == "__main__":
         'min_max_aspect_ratios_order': True
     }
 
+    prior_box_asymmetric_steps = {
+        **prior_box_attrs_default,
+        'name': "prior_box_asymmetric_steps",
+        'steps': [8.0, 16.0],
+        'offset': 0.25,
+        'clip': False,
+    }
+
+    prior_box_asymmetric_steps_clipped = {
+        **prior_box_attrs_default,
+        'name': "prior_box_asymmetric_steps_clipped",
+        'steps': [16.0, 8.0],
+        'offset': 0.25,
+    }
+
+    prior_box_zero_step = {
+        **prior_box_attrs_default,
+        'name': "prior_box_zero_step",
+        'steps': [8.0, 0.0],
+        'offset': 0.25,
+    }
+
     prior_box_attrs_list = [prior_box_attrs_default,
-                            prior_box_max_sizes_none, prior_box_flip_clip_false, prior_box_attrs_mmar_order_true]
+                            prior_box_max_sizes_none, prior_box_flip_clip_false, prior_box_attrs_mmar_order_true,
+                            prior_box_asymmetric_steps, prior_box_asymmetric_steps_clipped]
 
     layer_w = 32
     layer_h = 32
@@ -139,3 +162,6 @@ if __name__ == "__main__":
 
     for item in prior_box_attrs_list:
         pred_paddle = prior_box(item['name'], input_data, image_data, item)
+
+    # Distinct feature dimensions exercise the per-axis automatic offset correction.
+    prior_box(prior_box_zero_step['name'], input_data[..., :16].copy(), image_data, prior_box_zero_step)
