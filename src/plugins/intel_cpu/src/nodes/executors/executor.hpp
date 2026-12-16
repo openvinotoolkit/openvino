@@ -150,9 +150,6 @@ public:
         return false;
     }
 
-    // Refresh memory-dependent state after the buffers are ready for execution.
-    virtual void update() {}
-
     virtual void execute() const {
         OPENVINO_THROW_NOT_IMPLEMENTED("This version of the 'execute' method is not implemented by executor");
     }

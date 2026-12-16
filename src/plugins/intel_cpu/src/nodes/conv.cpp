@@ -772,9 +772,7 @@ void Convolution::prepareParams() {
     m_memory[ARG_DST] = withSumBroadcast ? subgraph->getInput(0)->getDstMemoryAtPort(0) : getDstMemoryAtPort(0);
     const auto& executor = withSumBroadcast ? createFallbackExecutor() : m_executor;
     assert(executor);
-    if (executor->update(m_memory) && !isDynamicNode()) {
-        executor->update();
-    }
+    executor->update(m_memory);
 }
 
 void Convolution::redefineOutputMemory(const std::vector<VectorDims>& newOutputShapes) {
@@ -806,7 +804,6 @@ void Convolution::redefineOutputMemory(const std::vector<VectorDims>& newOutputS
 void Convolution::execute([[maybe_unused]] const dnnl::stream& strm) {
     const auto& executor = withSumBroadcast ? fallbackExecutor : m_executor;
     assert(executor);
-    executor->update();
     executor->execute(m_memory);
 }
 

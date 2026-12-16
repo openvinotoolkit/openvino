@@ -4,8 +4,6 @@
 
 #pragma once
 
-#include <vector>
-
 #include "arm_compute/runtime/NEON/NEFunctions.h"
 #include "cpu_memory.h"
 #include "nodes/executors/executor.hpp"
@@ -47,11 +45,9 @@ public:
     }
     void execute(const MemoryArgs& memory) override;
     bool update(const MemoryArgs& memory) override;
-    void update() override;
     arm_compute::TensorInfo& getTensorInfo(ACLArgs index) {
         return *aclMemoryInfos[index].get();
     }
-    ~ACLCommonExecutor() override;
 
 protected:
     ACLTensorAttrs aclTensorAttrs;
@@ -60,15 +56,8 @@ protected:
                                                                     const arm_compute::DataLayout& dataLayout);
 
 private:
-    struct TensorMemory {
-        int arg;
-        arm_compute::Tensor* tensor;
-        MemoryPtr memory;
-    };
-
     ACLTensors aclMemoryTensors;
     ACLInfos aclMemoryInfos;
-    std::vector<TensorMemory> m_tensorMemory;
     ACLFunction iFunction = nullptr;
 };
 

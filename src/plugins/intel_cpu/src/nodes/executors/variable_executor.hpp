@@ -64,10 +64,6 @@ public:
         return false;
     }
 
-    void update() override {
-        m_executors[m_implId]->update();
-    }
-
     void execute(const MemoryArgs& memory) override {
         m_executors[m_implId]->execute(memory);
     }

@@ -376,9 +376,7 @@ void FullyConnected::needPrepareParamsForTensorParallel() {
 void FullyConnected::prepareParams() {
     needPrepareParamsForTensorParallel();
 
-    if (executor->update(memory) && !isDynamicNode()) {
-        executor->update();
-    }
+    executor->update(memory);
     // @todo avoid updating implementation type in scope of every prepareParams call.
     // Currently the tests are implemented in such way that the actual used implementation type is changed
     // based on a shape and the expected implementation type is determined by the last shape.
@@ -500,7 +498,6 @@ void FullyConnected::execTensorParallelSync() {
 void FullyConnected::execute([[maybe_unused]] const dnnl::stream& strm) {
     initTensorParallelSync();
 
-    executor->update();
     executor->execute(memory);
 
     execTensorParallelSync();
