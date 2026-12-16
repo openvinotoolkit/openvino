@@ -824,14 +824,6 @@ INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQ_SdotOc1LptWeightFQ,
                          ConvAndFQSdotOc1LptWeightFQ::getTestCaseName);
 
 #    if defined(OV_CPU_WITH_ACL)
-bool isSparseI8mmRuntimeEnabled() {
-#        if defined(OV_CPU_WITH_ARM_I8MM)
-    return ov::with_cpu_arm_i8mm();
-#        else
-    return false;
-#        endif
-}
-
 struct SparseI8mmU8Params {
     size_t height = 16;
     size_t width = 65;
@@ -985,8 +977,8 @@ protected:
 };
 
 TEST_P(ConvAndFQSparseI8mmU8, CompareWithRefs) {
-    if (!isSparseI8mmRuntimeEnabled()) {
-        GTEST_SKIP() << "Arm I8MM build and hardware support are required";
+    if (!ov::with_cpu_arm_i8mm()) {
+        GTEST_SKIP() << "Arm I8MM is required";
     }
     run();
 }
@@ -1089,8 +1081,8 @@ protected:
 };
 
 TEST_F(ConvAndFQSparseI8mmClampFQ, PreservesFusedClampCropBounds) {
-    if (!isSparseI8mmRuntimeEnabled()) {
-        GTEST_SKIP() << "Arm I8MM build and hardware support are required";
+    if (!ov::with_cpu_arm_i8mm()) {
+        GTEST_SKIP() << "Arm I8MM is required";
     }
     run();
 }
@@ -1225,8 +1217,8 @@ protected:
 };
 
 TEST_P(ConvAndFQSparseI8mmF32, CompareWithRefs) {
-    if (!isSparseI8mmRuntimeEnabled()) {
-        GTEST_SKIP() << "Arm I8MM build and hardware support are required";
+    if (!ov::with_cpu_arm_i8mm()) {
+        GTEST_SKIP() << "Arm I8MM is required";
     }
     run();
 }

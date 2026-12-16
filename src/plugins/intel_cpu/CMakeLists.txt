@@ -155,10 +155,6 @@ if(ENABLE_KLEIDIAI_FOR_CPU)
     set(OV_CPU_WITH_KLEIDIAI ON)
 endif()
 
-if(ENABLE_ARM_I8MM)
-    add_definitions(-DOV_CPU_WITH_ARM_I8MM)
-endif()
-
 include(${CMAKE_CURRENT_SOURCE_DIR}/sources.cmake)
 
 # create plugin

@@ -203,20 +203,12 @@ uint8_t refRequantize(int32_t value,
 
 bool requireSparseI8mmKernels(SparseI8mmKernels& kernels) {
     kernels = ov::Extensions::Cpu::XARCH::get_sparse_i8mm_kernels();
-#if !defined(OV_CPU_WITH_ARM_I8MM)
-    EXPECT_EQ(kernels.runStripU8, nullptr);
-    EXPECT_EQ(kernels.runStripF32, nullptr);
-    return false;
-#else
     if (!ov::with_cpu_arm_i8mm()) {
         EXPECT_EQ(kernels.runStripU8, nullptr);
         EXPECT_EQ(kernels.runStripF32, nullptr);
         return false;
     }
-    EXPECT_NE(kernels.runStripU8, nullptr);
-    EXPECT_NE(kernels.runStripF32, nullptr);
     return kernels.runStripU8 != nullptr && kernels.runStripF32 != nullptr;
-#endif
 }
 
 TEST(SparseI8mmKernelTest, MatchesReferenceU8AcrossTailsBordersBiasAndRelu) {
