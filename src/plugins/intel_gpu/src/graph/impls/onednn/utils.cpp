@@ -148,8 +148,17 @@ fc_decompression_params get_fc_decompression_params(const fully_connected& fc,
     const bool leading_ones = std::all_of(shape.begin(), shape.begin() + extra, unit);
     const bool trailing_ones = std::all_of(shape.begin() + rank, shape.end(), unit);
     const bool legacy_padded = !new_shape_infer && param.format != format::any && shape.size() == param.format.dimension();
-    const size_t base = ((!legacy_padded && leading_ones) || !trailing_ones) ? extra : 0;
+    size_t base = ((!legacy_padded && leading_ones) || !trailing_ones) ? extra : 0;
     const auto channels = weights.get_dim(fc.weights_rank - (fc.weights_transposed ? 2 : 1));
+    if (legacy_padded) {
+        // Without new shape infer a parameter of rank < 4 is padded with trailing ones up to the format rank
+        // (e.g. [1, 1, N] -> [1, 1, N, 1]). The meaningful window therefore ends at the last non-unit dimension.
+        size_t effective_rank = shape.size();
+        while (effective_rank > rank && shape[effective_rank - 1] == 1) {
+            --effective_rank;
+        }
+        base = effective_rank - rank;
+    }
     const auto batches = fc.weights_rank > 2 ? weights.get_dim(fc.weights_rank - 3) : 1;
     const bool shared_channels = rank >= 2 && channels > 1 && param.get_dim(base + rank - (param_transposed ? 2 : 1)) == 1;
     const bool shared_batches = batches > 1 && (rank < 3 || param.get_dim(base + rank - 3) == 1);
