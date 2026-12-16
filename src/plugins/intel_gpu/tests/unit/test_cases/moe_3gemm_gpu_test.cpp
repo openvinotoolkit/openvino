@@ -2207,7 +2207,8 @@ TEST_P(moe_3gemm_compressed_gpu_mixed_dtype, per_gemm_decode_accuracy) {
             std::tie(q, gemm.scale) = ref.quantize_symmetric(values, experts, k, n, group_size);
         } else {
             std::tie(q, gemm.scale, zp) = ref.quantize(values, experts, k, n, group_size);
-            gemm.zp_type = dtype.signed_zp ? (dtype.is_u4 ? data_types::i4 : data_types::i8) : (dtype.is_u4 ? data_types::u4 : data_types::u8);
+            // The zero point has the weight type (u4 / u8, or i4 / i8 with signed_zp)
+            gemm.zp_type = dtype.weight_type();
             if (dtype.signed_zp) {
                 // (q - b) - (zp - b) = q - zp: the reference of the unsigned values stays exact
                 qdq = ref.dequantize(q, gemm.scale, zp, experts, k, n, group_size);
