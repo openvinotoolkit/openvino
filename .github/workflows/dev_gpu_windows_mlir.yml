@@ -1,0 +1,170 @@
+name: GPU MLIR / Graph Compiler ( Windows )
+
+# Validates the MLIR / Graph-Compiler path of the GPU plugin on Windows:
+#   * MSVC build with -DENABLE_MLIR_FOR_GPU=ON (LLVM + Graph Compiler built from source,
+#     LLVM install tree cached on C:/mount, cache saved on push only)
+#   * MLIR functional tests on PTL iGPU with MLIR enabled (OV_GPU_ENABLE_MLIR=1)
+#
+# `paths:` below narrows the trigger down to MLIR-related files.
+
+on:
+  workflow_dispatch:
+    inputs:
+      graph-compiler-ref:
+        description: 'Graph Compiler branch/tag/SHA; GRAPH_COMPILER_TAG from graph-compiler.cmake by default'
+        type: string
+        required: false
+  pull_request:
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - ready_for_review
+    paths: &mlir_paths
+      - '.github/actions/setup_graph_compiler/**'
+      - '.github/workflows/dev_gpu_windows_mlir.yml'
+      - '.github/workflows/job_build_windows.yml'
+      - '.github/workflows/job_gpu_tests_windows.yml'
+      - 'cmake/features.cmake'
+      - 'src/plugins/intel_gpu/CMakeLists.txt'
+      - 'src/plugins/intel_gpu/thirdparty/cmake/**'
+      - 'src/plugins/intel_gpu/include/intel_gpu/op/mlir_op.hpp'
+      - 'src/plugins/intel_gpu/include/intel_gpu/plugin/primitives_list.hpp'
+      - 'src/plugins/intel_gpu/include/intel_gpu/primitives/mlir_primitive.hpp'
+      - 'src/plugins/intel_gpu/include/intel_gpu/runtime/event.hpp'
+      - 'src/plugins/intel_gpu/include/intel_gpu/runtime/internal_properties.hpp'
+      - 'src/plugins/intel_gpu/include/intel_gpu/runtime/memory.hpp'
+      - 'src/plugins/intel_gpu/include/intel_gpu/runtime/options.inl'
+      - 'src/plugins/intel_gpu/include/intel_gpu/runtime/stream.hpp'
+      - 'src/plugins/intel_gpu/src/graph/graph_optimizer/reorder_inputs.cpp'
+      - 'src/plugins/intel_gpu/src/graph/impls/common/mlir_primitive.*'
+      - 'src/plugins/intel_gpu/src/graph/impls/common/register.*'
+      - 'src/plugins/intel_gpu/src/graph/include/mlir_primitive_inst.h'
+      - 'src/plugins/intel_gpu/src/graph/mlir_primitive.cpp'
+      - 'src/plugins/intel_gpu/src/graph/registry/mlir_primitive_impls.cpp'
+      - 'src/plugins/intel_gpu/src/graph/registry/registry.hpp'
+      - 'src/plugins/intel_gpu/src/plugin/ops/mlir_op.cpp'
+      - 'src/plugins/intel_gpu/src/plugin/transformations/mlir/**'
+      - 'src/plugins/intel_gpu/src/plugin/transformations/op/mlir_op.cpp'
+      - 'src/plugins/intel_gpu/src/plugin/transformations_pipeline.cpp'
+      - 'src/plugins/intel_gpu/src/runtime/ocl/ocl_base_event.hpp'
+      - 'src/plugins/intel_gpu/src/runtime/ocl/ocl_memory.hpp'
+      - 'src/plugins/intel_gpu/src/runtime/ocl/ocl_stream.*'
+      - 'src/plugins/intel_gpu/tests/functional/CMakeLists.txt'
+      - 'src/plugins/intel_gpu/tests/functional/mlir_op/**'
+      - 'src/plugins/intel_gpu/tests/unit/mlir/**'
+  push:
+    branches:
+      - master
+      - 'releases/**'
+    paths: *mlir_paths
+
+concurrency:
+  # github.ref is not unique in post-commit
+  group: ${{ github.event_name == 'push' && github.run_id || github.ref }}-gpu-mlir-windows-dev
+  cancel-in-progress: true
+
+permissions: read-all
+
+jobs:
+  Smart_CI:
+    runs-on: ubuntu-latest
+    if: github.event.pull_request.draft == false || github.run_attempt > 1
+    outputs:
+      affected_components: "${{ steps.smart_ci.outputs.affected_components }}"
+      changed_components: "${{ steps.smart_ci.outputs.changed_components }}"
+      skip_workflow: "${{ steps.smart_ci.outputs.skip_workflow }}"
+    steps:
+      - name: checkout action
+        uses: ababushk/checkout@dd591a6a2ac25618db4eda86e7e0d938f88cf01b # cherry_pick_retries
+        timeout-minutes: 15
+        with:
+          sparse-checkout: .github/actions/smart-ci
+
+      - name: Get affected components
+        id: smart_ci
+        uses: ./.github/actions/smart-ci
+        with:
+          repository: ${{ github.repository }}
+          pr: ${{ github.event.number }}
+          commit_sha: ${{ github.sha }}
+          ref_name: ${{ github.ref_name }}
+          component_pattern: "category: (.*)"
+          repo_token: ${{ secrets.GITHUB_TOKEN }}
+          skip_when_only_listed_labels_set: 'docs'
+          skip_when_only_listed_files_changed: '*.md,*.rst,*.png,*.jpg,*.svg,*/layer_tests_summary/*,*/conformance/*'
+
+      - name: Show affected components
+        env:
+          AFFECTED_COMPONENTS: ${{ toJSON(steps.smart_ci.outputs.affected_components) }}
+        run: echo "${AFFECTED_COMPONENTS}"
+        shell: bash
+
+  Build:
+    name: Build Windows (LLVM + Graph Compiler + OpenVINO)
+    needs: Smart_CI
+    if: "!needs.smart_ci.outputs.skip_workflow && fromJSON(needs.smart_ci.outputs.affected_components).GPU"
+    uses: ./.github/workflows/job_build_windows.yml
+    with:
+      runner: 'aks-win-16-cores-32gb-build'
+      affected-components: ${{ needs.smart_ci.outputs.affected_components }}
+      build-type: 'Release'
+      build-variant: 'vs2022_mlir'
+      target-branch: ${{ github.base_ref || github.ref_name }}
+      cmake-build-parallel-level: '15'
+      build-graph-compiler: true
+      graph-compiler-ref: ${{ inputs.graph-compiler-ref }}
+      build-contrib: false
+      build-js: false
+      install-frontend-test-deps: false
+      upload-wheels: false
+      store-artifacts: false
+      timeout-minutes: 240
+      cmake-options: >-
+        -G 'Ninja'
+        -DCMAKE_BUILD_TYPE=Release
+        -DENABLE_MLIR_FOR_GPU=ON
+        -DENABLE_ONEDNN_FOR_GPU=OFF
+        -DENABLE_TESTS=ON
+        -DENABLE_INTEL_CPU=OFF
+        -DENABLE_INTEL_NPU=OFF
+        -DENABLE_NCC_STYLE=OFF
+        -DENABLE_PYTHON=OFF
+        -DENABLE_STRICT_DEPENDENCIES=OFF
+        -DENABLE_OV_IR_FRONTEND=OFF
+        -DENABLE_OV_ONNX_FRONTEND=OFF
+        -DENABLE_OV_PADDLE_FRONTEND=OFF
+        -DENABLE_OV_PYTORCH_FRONTEND=OFF
+        -DENABLE_OV_TF_FRONTEND=OFF
+        -DENABLE_OV_TF_LITE_FRONTEND=OFF
+        -DENABLE_OV_JAX_FRONTEND=OFF
+        -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+
+  Func_Test:
+    name: Windows PTL iGPU MLIR Tests
+    needs: [ Build ]
+    uses: ./.github/workflows/job_gpu_tests_windows.yml
+    with:
+      test-binary: 'ov_gpu_func_tests.exe'
+      test-filter: 'mlir_*'
+      # FIXME: Without OV_GPU_ALLOW_NEW_SHAPE_INFER, mlir_RMS test fails due to shape [1,64,1,1].
+      # To be fixed in a separate, memory layout related, PR.
+      extra-env: '{"OV_GPU_ENABLE_MLIR": "1", "OV_GPU_ALLOW_NEW_SHAPE_INFER": "1"}'
+      cache-name: 'gpu-func-mlir-ptl'
+      results-artifact-name: 'test-results-func-mlir-gpu-windows'
+      continue-on-error: true
+
+  Overall_Status:
+    name: ci/gha_overall_status_dev_gpu_windows_mlir
+    # Func_Test is excluded until stable
+    needs: [ Smart_CI, Build ]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check status of all jobs
+        if: >-
+          ${{
+            contains(needs.*.result, 'failure') ||
+            contains(needs.*.result, 'cancelled')
+          }}
+        run: exit 1

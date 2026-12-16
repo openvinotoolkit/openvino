@@ -46,6 +46,7 @@
 #include "scatter_elements_update_inst.h"
 #include "scatter_nd_update_inst.h"
 #include "scatter_update_inst.h"
+#include "select_inst.h"
 #include "shuffle_channels_inst.h"
 #include "softmax_inst.h"
 #include "space_to_batch_inst.h"
@@ -333,6 +334,8 @@ void prepare_primitive_fusing::fuse_bias(program &p) {
 
         auto non_const_dep_idx = 1 - const_dep_idx.value();
 
+        // fuse_bias_f() replaces the node by a new one, which would lose the fused swiglu
+        bool has_fused_swiglu = false;
         for (const auto& dep : eltw_node.get_dependencies()) {
             auto& fused_prims = dep.first->get_fused_primitives();
             if (std::any_of(fused_prims.begin(), fused_prims.end(), [](const fused_primitive_desc& f_desc) {
@@ -340,17 +343,13 @@ void prepare_primitive_fusing::fuse_bias(program &p) {
             })) {
                 GPU_DEBUG_TRACE_DETAIL << "Skip fusing " << eltw_node.id() << " to " << dep.first->id() << " because "
                                        << dep.first->id() << " has fused swiglu." << std::endl;
-                continue;
+                has_fused_swiglu = true;
+                break;
             }
         }
-
-        auto is_3d_fully_connected = [](program_node& node) {
-            if (!node.is_type<fully_connected>()) {
-                return false;
-            }
-
-            return node.as<fully_connected>().get_primitive()->input_size == 3;
-        };
+        if (has_fused_swiglu) {
+            continue;
+        }
 
         auto broadcast_type = eltw_node.get_primitive()->broadcast_spec.m_type;
         if (node->get_output_layout().is_dynamic()) {
@@ -400,24 +399,50 @@ void prepare_primitive_fusing::fuse_bias(program &p) {
                 continue;
             }
         } else {
+            auto& non_const_dep = eltw_node.get_dependency(non_const_dep_idx);
+            const auto& const_layout = eltw_node.get_dependency(const_dep_idx.value()).get_output_layout();
             ov::Dimension::value_type out_features = node->get_output_layout().feature();
-            bool is_3d_fc = false;
+            ov::Dimension::value_type const_features = const_layout.feature();
 
-            // Change out_features value to proper dimension for 3D FC case
-            if (is_3d_fully_connected(node->get_dependency(0))) {
-                out_features = node->get_input_layout(0).spatial(1);
-                is_3d_fc = true;
-            } else if (is_3d_fully_connected(node->get_dependency(1))) {
-                out_features = node->get_input_layout(1).spatial(1);
-                is_3d_fc = true;
+            // FC computes its output features in the innermost of its input_size dimensions
+            if (non_const_dep.is_type<fully_connected>()) {
+                const auto& fc_layout = non_const_dep.get_output_layout();
+                if (fc_layout.is_dynamic()) {
+                    continue;
+                }
+                if (p.is_new_shape_infer()) {
+                    // NUMPY broadcasting aligns the constant with the innermost dimensions of the output
+                    const auto& fc_pshape = fc_layout.get_partial_shape();
+                    const auto& const_pshape = const_layout.get_partial_shape();
+                    if (const_pshape.size() > fc_pshape.size() ||
+                        (const_pshape.size() < fc_pshape.size() && broadcast_type != ov::op::AutoBroadcastType::NUMPY)) {
+                        continue;
+                    }
+                    out_features = fc_pshape[fc_pshape.size() - 1].get_length();
+                    const_features = const_pshape.size() > 0 ? const_pshape[const_pshape.size() - 1].get_length() : 1;
+                } else {
+                    // Legacy shape infer aligns the layouts as tensors, which keep the output features in the feature axis of a 2D FC,
+                    // in y of a 3D FC and in x of a 4D or 5D FC. It may flatten higher ranks, so these are not fused
+                    const auto input_size = non_const_dep.as<fully_connected>().get_primitive()->input_size;
+                    if (input_size > 5) {
+                        continue;
+                    }
+                    auto get_features = [input_size](const layout& l) {
+                        if (input_size < 3) {
+                            return l.feature();
+                        }
+                        return l.spatial(input_size == 3 ? 1 : 0);
+                    };
+                    out_features = get_features(fc_layout);
+                    const_features = get_features(const_layout);
+                }
             }
-            auto& const_dep = eltw_node.get_dependency(const_dep_idx.value());
-            if ((const_dep.get_output_layout().feature() != out_features && !is_3d_fc) ||
-                const_dep.get_output_layout().count() != static_cast<size_t>(out_features)) {
+            // The constant is a bias only when all its values lie along the output features
+            if (const_features != out_features || const_layout.count() != static_cast<size_t>(out_features)) {
                 continue;
             }
             // Handle eltw as a bias only when eltw's shape is to be broadcasted to parent node
-            if (const_dep.get_output_layout().count() > node->get_dependency(non_const_dep_idx).get_output_layout().count()) {
+            if (const_layout.count() > non_const_dep.get_output_layout().count()) {
                 continue;
             }
         }
@@ -945,6 +970,41 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
             return false;
         };
 
+        auto select_supports_fusings = [&p](select_node& node, eltwise_node& post_op, program_node& peer) -> bool {
+            // The fused eltwise code computes in floating point and ignores per-input coefficients, so integer arithmetic
+            // and weighted sums stay in a standalone eltwise. Keeping the select type also keeps the eltwise accumulator type.
+            const auto data_type = node.get_output_layout().data_type;
+            if (!cldnn::one_of(data_type, {data_types::f32, data_types::f16, data_types::bf16}) || post_op.get_output_layout().data_type != data_type) {
+                return false;
+            }
+            const auto& coefficients = post_op.get_primitive()->coefficients;
+            if (std::any_of(coefficients.begin(), coefficients.end(), [](float c) {
+                    return c != 1.0F;
+                })) {
+                return false;
+            }
+
+            // The select output shape is inferred from the select inputs only, so the eltwise must keep the select shape.
+            // Fused inputs are extended from the front, while inserted layout reorders (e.g. bfyx -> byxf/yxfb) and
+            // legacy shape inference extend lower-rank peers from the back. Allow only same-rank peers, or rank-0
+            // scalars under new shape inference.
+            const auto select_shape = node.get_output_pshape();
+            const auto eltwise_shape = post_op.get_output_pshape();
+            const auto peer_rank = peer.get_output_pshape().rank();
+            const auto rank = select_shape.rank();
+            if (rank.is_dynamic() || peer_rank.is_dynamic() || rank != eltwise_shape.rank() ||
+                (peer_rank != rank && (!p.is_new_shape_infer() || peer_rank != 0)) ||
+                (select_shape.is_static() && eltwise_shape.is_static() && select_shape != eltwise_shape)) {
+                return false;
+            }
+
+            // The fused-op code skips a fused reorder, so an eltwise fused after it would miss its type conversion.
+            const auto& fused_prims = node.get_fused_primitives();
+            return std::none_of(fused_prims.begin(), fused_prims.end(), [](const fused_primitive_desc& fd) {
+                return fd.is_type<reorder>();
+            });
+        };
+
         auto fuse_activation_f = [&](activation_node& activation_node) {
             GPU_DEBUG_IF(p.get_config().get_disable_post_ops_fusions() != 0) {
                 GPU_DEBUG_IF(p.get_config().get_disable_post_ops_fusions() != 11)
@@ -1320,7 +1380,9 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
                                       (parents[i].first->is_type<lora>() &&
                                        lora_supports_fusings(parents[i].first->as<lora>())) ||
                                        (parents[i].first->is_type<broadcast>() &&
-                                       broadcast_supports_fusings(parents[i].first->as<broadcast>()));
+                                       broadcast_supports_fusings(parents[i].first->as<broadcast>())) ||
+                                      (parents[i].first->is_type<select>() &&
+                                       select_supports_fusings(parents[i].first->as<select>(), node, *parents[parents.size() - 1 - i].first));
             }
 
             // Disable fusion to a node on constant path when second input is in data flow
