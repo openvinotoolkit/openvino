@@ -2674,12 +2674,11 @@ void primitive_inst::prepare_primitive() {
         if (_impl_params->output_layouts[0].count() == 0) {
             GPU_DEBUG_TRACE_DETAIL << id() << " : Skipping because output data is empty " << std::endl;
             set_flag(ExecutionFlags::SKIP);
-            // An empty sequence still has to hand the recurrent state through: output 1 is the input state.
-            if (get_node().is_type<gated_delta_net>() && _impl_params->output_layouts.size() == 2 &&
-                _impl_params->output_layouts[1].is_static() && _impl_params->output_layouts[1].count() != 0) {
+            // An empty sequence still has to hand the recurrent state through: output 1 is the input state. The copy
+            // runs in execute(), after the producers of the state.
+            if (is_empty_state_passthrough()) {
                 realloc_outputs(prev_execution_skipped);
                 OPENVINO_ASSERT(_outputs.size() == 2 && _outputs[1], "[GPU] ", id(), ": present_state buffer is not allocated");
-                _outputs[1]->copy_from(get_network().get_stream(), *dep_memory_ptr(3), true);
             }
         }
 
@@ -2893,10 +2892,28 @@ void primitive_inst::prepare_primitive() {
     }
 }
 
+bool primitive_inst::is_empty_state_passthrough() const {
+    return get_node().is_type<gated_delta_net>() && _impl_params->output_layouts.size() == 2 &&
+           _impl_params->output_layouts[0].is_static() && _impl_params->output_layouts[0].count() == 0 &&
+           _impl_params->output_layouts[1].is_static() && _impl_params->output_layouts[1].count() != 0;
+}
+
 void primitive_inst::execute() {
     OV_ITT_SCOPED_TASK(ov::intel_gpu::itt::domains::intel_gpu_plugin, openvino::itt::handle(id() + "::execute"));
     GPU_DEBUG_PROFILED_STAGE(instrumentation::pipeline_stage::inference);
     if (get_flag(ExecutionFlags::SKIP)) {
+        if (is_empty_state_passthrough()) {
+            // The skipped path collected no dependency events; wait for the producers of the state before copying it.
+            auto& stream = get_network().get_stream();
+            if (stream.get_queue_type() == QueueTypes::out_of_order) {
+                for (auto& input : _exec_deps) {
+                    add_dep_event(input->get_impl_params()->out_event);
+                }
+                stream.wait_for_events(_impl_params->dep_events);
+            }
+            OPENVINO_ASSERT(_outputs.size() == 2 && _outputs[1], "[GPU] ", id(), ": present_state buffer is not allocated");
+            _outputs[1]->copy_from(stream, *dep_memory_ptr(3), true);
+        }
         set_out_event(get_network().get_stream().aggregate_events(_impl_params->dep_events));
         return;
     }

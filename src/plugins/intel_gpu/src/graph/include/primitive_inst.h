@@ -330,6 +330,8 @@ public:
 
     void prepare_primitive();
     void execute();
+    // A gated_delta_net with an empty sequence output still copies its input state to present_state.
+    bool is_empty_state_passthrough() const;
     void init_kernels(const kernels_cache& kernels_cache) {
         _impl->init_kernels(kernels_cache, *_impl_params);
     }
