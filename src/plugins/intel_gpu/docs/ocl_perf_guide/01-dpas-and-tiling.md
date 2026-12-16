@@ -382,8 +382,9 @@ elementwise stages) is shared. Designing the per-row state as lane = C column is
 > **Case (attention kernel, DG2 A770, MEASURED):** only these three pieces changed in the port; operand staging fallbacks, the B-operand gather, per-row `sub_group_broadcast`, scalar output stores and the elementwise stage stayed shared, because the per-row state sat on lane = C column on both widths.
 
 - **Negative controls**: build env-selected deliberate mistakes into the port (swap the K pair order inside a dword, read the SLM intermediate transposed,
-  swap SLM pairs, force the misaligned fallback (must still pass), use a wrong lane width in a per-lane predicate). Each must make a test with sharp
+  swap SLM pairs, use a wrong lane width in a per-lane predicate). Each must make a test with sharp
   (high-contrast) data fail; one that passes shows that the test cannot observe that feature (→ chapter 05).
+  Forcing the misaligned fallback is a positive control, not a negative one: it must still pass.
 
 ### 11.3 SG8 tiles and GRF
 

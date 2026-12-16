@@ -55,13 +55,14 @@ $CL -d -dv bin/intel64/Debug/ov_gpu_unit_tests --device_suffix=<n> \
 
 ```bash
 OV_GPU_DUMP_SOURCES_PATH=/abs/dir/ OV_GPU_MAX_KERNELS_PER_BATCH=1 \
-  $BIN --device_suffix=<n> --gtest_filter=...
+  $CL --dump-output-binaries $BIN --device_suffix=<n> --gtest_filter=...
 ```
 
 - `OV_GPU_DUMP_SOURCES_PATH` is a debug option: it needs a `-DENABLE_DEBUG_CAPS=ON` build (any build type) and is silently ignored
   otherwise. `OV_GPU_MAX_KERNELS_PER_BATCH` works in every build.
-- Any directory works: the plugin appends a missing trailing `/`. An absolute path keeps the dump location independent of the working directory. While the path is set, OpenCL batches are built with an extra `-g -s <dumped file>` option. With `MAX_KERNELS_PER_BATCH=1` each kernel gets its own `.cl`/binary, which makes comparison easy.
-- **A kernel built on oneDNN microkernels cannot be reproduced from the OpenCL source alone.** Recompiling the source wrapper drops the fused GEMM that nGEN splices in, and accuracy FAILs. The first binary that CLIntercept saves right after `clBuildProgram` is also from before the splice and FAILs. The comparison baseline is the **final-linked native binary** of the exact kernel (`*_<hash>_GPU.bin`, empty build options).
+- Any directory works: the plugin appends a missing trailing `/`. An absolute path keeps the dump location independent of the working directory. While the path is set, OpenCL batches are built with an extra `-g -s <dumped file>` option. With `MAX_KERNELS_PER_BATCH=1` each kernel gets its own `.cl`, which makes comparison easy.
+- The plugin dumps sources only. The native binaries come from CLIntercept `--dump-output-binaries`, which saves one `CLI_<program>_<program hash>_<compile count>_<options hash>_GPU.bin` per `clBuildProgram`.
+- **A kernel built on oneDNN microkernels cannot be reproduced from the OpenCL source alone.** Recompiling the source wrapper drops the fused GEMM that nGEN splices in, and accuracy FAILs. CLIntercept saves two binaries for such a kernel: the first, from the `clBuildProgram` of the source, is from before the splice and FAILs. The comparison baseline is the second one, the **final-linked native binary** of the exact kernel, saved when the plugin rebuilds the program from the fused binary with empty build options.
 - Two kernels of one primitive (e.g. a prefill and a decode variant) can share the same hash file. Do not trust the hash alone; check the **kernel name inside the ELF** (`<kernel_name>`). Using the wrong one gave an argument error (`argument-52`) or invalid timing. Make the harness refuse to launch when the expected kernel's bytes are missing.
 
 > **Case (attention kernel, A770, MEASURED):** the reference kernel's geometry changed with the shape (head 16/32: Q tile 128 / 16 SGs; 48/64: Q128/SG32, head 64 spill 1,440 B, SLM 59,904; 80/96/128: Q32/SG16; >128 mostly Q32/SG32), so the baseline binary for every new shape must be re-dumped from the product.

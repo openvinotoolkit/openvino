@@ -98,7 +98,8 @@ SLM/GRF/spill come from the `*.zeinfo` of `IGC_ShaderDumpEnable=1 IGC_DumpToCust
 | Producer (writer kernel) change | Compare the produced bytes per row, not only a consumer test (5.6 #45, chapter 06 §6.9) |
 
 "Identical to the reference" always means a gtest result-set diff (including SKIPs) against the reference run's logs.
-Negative-control test groups run the suite with the feature switched off and **must FAIL**: a PASS means the suite does not observe the feature.
+Negative-control test groups run the suite with a deliberately broken variant (a wrong mapping, a required step removed) and **must FAIL**: a PASS means the suite does not observe the feature.
+Switching off a value-preserving optimization or forcing a correct fallback is a positive control instead: the suite must still PASS.
 
 ---
 

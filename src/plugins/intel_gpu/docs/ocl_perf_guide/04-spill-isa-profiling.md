@@ -119,8 +119,8 @@ OV_GPU_MAX_KERNELS_PER_BATCH=1 \
 ```bash
 IGC_ShaderDumpEnable=1 IGC_DumpToCustomDir=./occ \
 ocloc compile -file X.cl -device bmg \
-  -options '-cl-mad-enable -cl-std=CL3.0 -Dcl_intel_dot_accumulate -Dcl_intel_global_float_atomic \
-            -Dcl_intel_subgroup_matrix_multiply_accumulate -Dcl_intel_subgroup_split_matrix_multiply_accumulate' \
+  -options "-cl-mad-enable -cl-std=CL3.0 -Dcl_intel_dot_accumulate -Dcl_intel_global_float_atomic \
+            -Dcl_intel_subgroup_matrix_multiply_accumulate -Dcl_intel_subgroup_split_matrix_multiply_accumulate" \
   -internal_options '-cl-intel-greater-than-4GB-buffer-required -cl-intel-has-buffer-offset-arg -cl-store-cache-default=2 -cl-load-cache-default=4'
 ```
 - `-device bmg` = B70/B580 (Xe2). **`xe2` is interpreted as the lnl-m iGPU**, so do not use it. DG2 is `-device dg2`.
