@@ -23,8 +23,8 @@ namespace test {
 // Grouped-query attention P x V, [1, Hk, G, M, K] x [1, Hk, 1, K, N], which the CPU plugin folds to
 // [Hk, G * M, K] x [Hk, K, N] so that oneDNN's ACL matmul takes it, with its src read from an in-place Split
 // output, a view into a larger buffer. The MatMul is pinned to ACL, as in the MatMul layer tests: ACL rejects the
-// unfolded problem, so running on it shows that the batch dimensions were folded (on SVE512, oneDNN would otherwise
-// offer its BRGEMM first).
+// unfolded problem, so ACL being chosen shows that the batch dimensions were folded when the implementation was chosen
+// (on SVE512, oneDNN would otherwise offer its BRGEMM first).
 class MatMulBatchFoldSplitSrcCPUTest : public testing::WithParamInterface<element::Type>,
                                        virtual public SubgraphBaseTest {
 public:
@@ -65,7 +65,7 @@ TEST_P(MatMulBatchFoldSplitSrcCPUTest, CompareWithRefs) {
         const auto& info = node->get_rt_info();
         if (info.at(ov::exec_model_info::LAYER_TYPE).as<std::string>() == "MatMul") {
             ++matmuls;
-            // ACL runs it, so the batch dimensions were folded
+            // ACL was chosen, so the batch dimensions were folded when the implementation was chosen
             EXPECT_EQ(info.at(ov::exec_model_info::IMPL_TYPE).as<std::string>(),
                       "gemm_acl_" + GetParam().get_type_name());
         }

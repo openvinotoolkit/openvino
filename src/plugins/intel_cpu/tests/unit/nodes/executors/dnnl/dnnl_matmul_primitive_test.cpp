@@ -71,12 +71,13 @@ void expectLayout(const memory::desc& actual, const memory::dims& dims, const me
     }
 }
 
-// By default, oneDNN's matmul implementations on ARM. No leading "unknown": createPrimitiveDesc would then take the
-// first implementation oneDNN offers (brg:sve_512 on SVE512 hosts) instead of ranking them by this list.
+// By default, ACL, then the reference GEMM (reported as jit_gemm) and the reference matmul (ref_any). No leading
+// "unknown": createPrimitiveDesc would then take the first implementation oneDNN offers (brg:sve_512 on SVE512 hosts)
+// instead of ranking them by this list.
 std::shared_ptr<ExecutorContext> makeContext(const GraphContext::CPtr& graphContext,
                                              std::vector<impl_desc_type> priorities = {impl_desc_type::gemm_acl,
                                                                                        impl_desc_type::jit_gemm,
-                                                                                       impl_desc_type::ref}) {
+                                                                                       impl_desc_type::ref_any}) {
     return std::make_shared<ExecutorContext>(graphContext, std::move(priorities));
 }
 
@@ -112,6 +113,10 @@ TEST_P(DnnlMatMulPrimitiveDecodeQKTest, SrcLayout) {
     const auto shapeAgnosticData = DnnlMatMulPrimitive::createShapeAgnosticData(attrs, memory, context, false);
     const auto primitive = DnnlMatMulPrimitive::create(memory, attrs, context, shapeAgnosticData);
 
+    // ACL must run the folded cases: the reference matmul would pass the layout checks below too
+    if (c.primitiveSrcDims.size() == 3) {
+        EXPECT_EQ(primitive->implType(), impl_desc_type::gemm_acl);
+    }
     // callers bind src as it is
     expectLayout(primitive->srcDesc()->getDnnlDesc(), c.primitiveSrcDims, denseStrides(c.primitiveSrcDims));
     expectLayout(primitive->primitiveSrcDesc(), c.primitiveSrcDims, c.primitiveSrcStrides);
@@ -132,6 +137,9 @@ const std::vector<DecodeQKCase> cases = {
     // f32 with 2 to 4 rows and no copy is not folded, and keeps its original rank-5 src
     {"f32_not_folded", ov::element::f32, {1, 2, 4, 1, 16}, {1, 2, 1, 4, 16},
      {1, 2, 4, 1, 16}, {2 * 4 * 16, 4 * 16, 16, 16, 1}},
+    // an f16 product below 8192 multiply-adds (here 6144) is not folded either
+    {"f16_tiny_not_folded", ov::element::f16, {1, 2, 4, 1, 32}, {1, 2, 1, 24, 32},
+     {1, 2, 4, 1, 32}, {2 * 4 * 32, 4 * 32, 32, 32, 1}},
 };
 // clang-format on
 
@@ -200,9 +208,8 @@ TEST(smoke_DnnlMatMulPrimitive, RuntimeCacheKeepsPriorities) {
         return DnnlMatMulPrimitive::create(memory, attrs, context, shapeAgnosticData)->implType();
     };
 
-    EXPECT_EQ(implTypeFor({impl_desc_type::gemm_acl, impl_desc_type::jit_gemm, impl_desc_type::ref}),
-              impl_desc_type::gemm_acl);
-    EXPECT_EQ(implTypeFor({impl_desc_type::jit_gemm, impl_desc_type::ref}), impl_desc_type::jit_gemm);
+    EXPECT_EQ(implTypeFor({impl_desc_type::gemm_acl, impl_desc_type::jit_gemm}), impl_desc_type::gemm_acl);
+    EXPECT_EQ(implTypeFor({impl_desc_type::jit_gemm}), impl_desc_type::jit_gemm);
 }
 
 }  // namespace

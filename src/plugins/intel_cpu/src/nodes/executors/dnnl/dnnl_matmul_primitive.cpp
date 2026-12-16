@@ -152,12 +152,14 @@ static bool useColMajorSrc(const MatMulAttrs& attrs, const MatMulBatchFold& desc
 #endif
 
 // Folds the batch dimensions of a MatMul that oneDNN's ACL matmul rejects (more than four dimensions, or a partial
-// batch broadcast such as grouped-query attention; see foldMatMulBatchDims). On ARM, oneDNN would otherwise run it
-// on its reference GEMM in f32 and have no implementation for it in f16. The folded descriptors describe the same
-// memory, so the memory binding does not change. Not folded:
+// batch broadcast such as grouped-query attention; see foldMatMulBatchDims). Without the fold, oneDNN falls back to a
+// reference implementation on ARM (the reference GEMM in f32, unless its SVE BRGEMM takes it; the reference matmul in
+// f16). The folded descriptors describe the same memory, so the memory binding does not change. Not folded:
 // - with a bias, which ACL rejects at any rank;
 // - with binary post-ops, scales or zero points, whose descriptors follow the original dims;
-// - on the FullyConnected path, whose constant weights are prepacked for the original descriptors.
+// - on the FullyConnected path, whose constant weights are prepacked for the original descriptors;
+// - f32 query-key products with 2 to 4 rows, and tiny f16 products, which can run slower on ACL (see the end of the
+//   function).
 static std::optional<MatMulBatchFold> foldBatchDims(const MatMulAttrs& attrs,
                                                     const dnnl::primitive_attr& attr,
                                                     const dnnl::memory::desc& src,
@@ -187,6 +189,18 @@ static std::optional<MatMulBatchFold> foldBatchDims(const MatMulAttrs& attrs,
     if (fold && src.get_data_type() == memory::data_type::f32 && attrs.transposeB && !attrs.transposeA) {
         const auto rows = fold->src.get_dims()[1];
         if (rows > 1 && rows <= maxSlowTransposedRows && !useColMajorSrc(attrs, *fold)) {
+            return std::nullopt;
+        }
+    }
+    // On tiny f16 products, ACL's overhead per call can outweigh its gain over the reference matmul. The break-even
+    // point grows with the number of threads (measured on Neoverse V2: at most 512 multiply-adds with 1 thread, 1024
+    // with 4, 8192 with 16). This is the one for 16 threads: with fewer, some products left unfolded would be faster
+    // on ACL.
+    constexpr memory::dim minF16MultiplyAdds = 8192;
+    if (fold && src.get_data_type() == memory::data_type::f16) {
+        const auto k = fold->src.get_dims()[attrs.transposeA ? 1 : 2];
+        const auto dstDims = fold->dst.get_dims();  // [B, M, N]
+        if (dstDims[0] * dstDims[1] * dstDims[2] * k < minF16MultiplyAdds) {
             return std::nullopt;
         }
     }
@@ -220,8 +234,8 @@ std::shared_ptr<DnnlMatMulPrimitive> DnnlMatMulPrimitive::create(const MemoryArg
     }
     // The implementation type was chosen in createShapeAgnosticData, on dummy shapes when they are dynamic. When the
     // fold decision here differs, it was chosen for another problem, so it is chosen again for this one. No packed
-    // weights depend on it: the fold never applies to constant weights. Undef leaves the choice to the node's
-    // priorities, so they join the key of the runtime cache, which nodes share.
+    // weights depend on it: problems with attrs.constantWeights (FullyConnected) are never folded. Undef leaves the
+    // choice to the node's priorities, so they join the key of the runtime cache, which nodes share.
     const auto defaultImplType =
         fold.has_value() == shapeAgnosticData->m_batchFolded ? shapeAgnosticData->m_implType : impl_desc_type::undef;
 
