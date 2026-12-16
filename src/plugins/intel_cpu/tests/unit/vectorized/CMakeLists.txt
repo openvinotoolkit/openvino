@@ -16,19 +16,11 @@ endif()
 set(CPU_UNIT_TESTS_VECTORIZED_EXCLUDE_FILES)
 if(X86_64)
     set(CPU_UNIT_TESTS_VECTORIZED_SRCS ${CMAKE_CURRENT_SOURCE_DIR}/paged_attn_cache_rotation.cpp)
-    list(APPEND CPU_UNIT_TESTS_VECTORIZED_EXCLUDE_FILES
-        ${CMAKE_CURRENT_SOURCE_DIR}/sparse_i8mm_kernel_test.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/stub.cpp)
-elseif(AARCH64)
-    set(CPU_UNIT_TESTS_VECTORIZED_SRCS ${CMAKE_CURRENT_SOURCE_DIR}/sparse_i8mm_kernel_test.cpp)
-    list(APPEND CPU_UNIT_TESTS_VECTORIZED_EXCLUDE_FILES
-        ${CMAKE_CURRENT_SOURCE_DIR}/paged_attn_cache_rotation.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/stub.cpp)
+    list(APPEND CPU_UNIT_TESTS_VECTORIZED_EXCLUDE_FILES ${CMAKE_CURRENT_SOURCE_DIR}/stub.cpp)
 else()
     set(CPU_UNIT_TESTS_VECTORIZED_SRCS ${CMAKE_CURRENT_SOURCE_DIR}/stub.cpp)
     list(APPEND CPU_UNIT_TESTS_VECTORIZED_EXCLUDE_FILES
-        ${CMAKE_CURRENT_SOURCE_DIR}/paged_attn_cache_rotation.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/sparse_i8mm_kernel_test.cpp)
+        ${CMAKE_CURRENT_SOURCE_DIR}/paged_attn_cache_rotation.cpp)
 endif()
 
 if (ENABLE_MLAS_FOR_CPU)
@@ -92,19 +84,6 @@ if(X86_64)
 
     target_compile_options(${TARGET_NAME} PRIVATE "${compile_flags}")
     target_compile_definitions(${TARGET_NAME} PRIVATE ${definitions})
-elseif(AARCH64)
-    get_target_property(CPU_PLUGIN_SOURCE_DIR openvino_intel_cpu_plugin SOURCE_DIR)
-    set(SPARSE_I8MM_KERNEL_SRC "${CPU_PLUGIN_SOURCE_DIR}/src/nodes/kernels/aarch64/sparse_i8mm_kernel.cpp")
-    target_sources(${TARGET_NAME} PRIVATE ${SPARSE_I8MM_KERNEL_SRC})
-    set_property(SOURCE ${SPARSE_I8MM_KERNEL_SRC} APPEND PROPERTY COMPILE_DEFINITIONS "XARCH=ARM_I8MM_UNIT_TEST")
-    if(ENABLE_ARM_I8MM)
-        ov_arm_i8mm_optimization_flags(arm_i8mm_flags)
-        set_property(SOURCE ${SPARSE_I8MM_KERNEL_SRC} APPEND PROPERTY COMPILE_OPTIONS ${arm_i8mm_flags})
-        set_property(SOURCE ${SPARSE_I8MM_KERNEL_SRC} APPEND PROPERTY COMPILE_DEFINITIONS HAVE_ARM_I8MM)
-        if(ENABLE_LTO AND LINUX AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-            set_property(SOURCE ${SPARSE_I8MM_KERNEL_SRC} APPEND PROPERTY COMPILE_OPTIONS -fno-lto)
-        endif()
-    endif()
 endif()
 
 
