@@ -4,10 +4,11 @@
   "signature_hash": "dd17ac9a421ab56a",
   "title": "Build fails: undeclared OV_CAPTURE_CPY_AND_THIS lambda capture (macro removed from master)",
   "category": "Code Issue",
-  "count": 17,
+  "count": 18,
   "first_seen": "2026-12-09T10:08:22Z",
-  "last_seen": "2026-12-15T23:37:31Z",
+  "last_seen": "2026-12-15T23:56:00Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/49671076180",
     "https://github.com/openvinotoolkit/openvino/actions/runs/49671069356",
     "https://github.com/openvinotoolkit/openvino/actions/runs/49664958885",
     "https://github.com/openvinotoolkit/openvino/actions/runs/49655846938",
@@ -16,12 +17,11 @@
     "https://github.com/openvinotoolkit/openvino/actions/runs/49635158154",
     "https://github.com/openvinotoolkit/openvino/actions/runs/49631641268",
     "https://github.com/openvinotoolkit/openvino/actions/runs/49567219611",
-    "https://github.com/openvinotoolkit/openvino/actions/runs/49562300797",
-    "https://github.com/openvinotoolkit/openvino/actions/runs/49552485192"
+    "https://github.com/openvinotoolkit/openvino/actions/runs/49562300797"
   ],
   "affected_prs": [
-    "https://github.com/openvinotoolkit/openvino/pull/40495",
     "https://github.com/openvinotoolkit/openvino/pull/38941",
+    "https://github.com/openvinotoolkit/openvino/pull/40495",
     "https://github.com/openvinotoolkit/openvino/pull/39987",
     "https://github.com/openvinotoolkit/openvino/pull/40406",
     "https://github.com/openvinotoolkit/openvino/pull/41017",
@@ -32,6 +32,7 @@
     "https://github.com/openvinotoolkit/openvino/pull/40590"
   ],
   "recent_timestamps": [
+    "2026-12-15T23:56:00Z",
     "2026-12-15T23:37:31Z",
     "2026-12-15T23:07:00Z",
     "2026-12-15T22:44:05Z",

@@ -1,0 +1,42 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-15-23-56-00-000-49671076180",
+  "timestamp": "2026-12-15T23:56:00Z",
+  "run_id": "49671076180",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49671076180",
+  "workflow_name": "Clang-tidy static analysis (Ubuntu 24.04, Python 3.12, Clang-18, Clang-tidy-18)",
+  "pr_number": "38941",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/38941",
+  "author": "Iyanuoluwa007",
+  "category": "Code Issue",
+  "title": "Build fails: undeclared OV_CAPTURE_CPY_AND_THIS lambda capture (macro removed from master)",
+  "signature": "'OV_CAPTURE_CPY_AND_THIS' was not declared in this scope|Code Issue",
+  "signature_hash": "dd17ac9a421ab56a",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build-aarch64 / Build",
+      "conclusion": "failure",
+      "symptom": "clang-tidy: decompose_reduce_l2_f16.cpp uses undeclared identifier OV_CAPTURE_CPY_AND_THIS (clang-diagnostic-error); intel_cpu plugin build stopped"
+    },
+    {
+      "name": "ci/gha_overall_status_clang_tidy",
+      "conclusion": "failure",
+      "symptom": "Aggregate status check failed because Build-aarch64 / Build failed"
+    }
+  ],
+  "key_errors": [
+    "src/plugins/intel_cpu/src/transformations/cpu_opset/arm/pass/decompose_reduce_l2_f16.cpp:34:43: error: use of undeclared identifier 'OV_CAPTURE_CPY_AND_THIS' [clang-diagnostic-error]",
+    "src/plugins/intel_cpu/src/transformations/cpu_opset/arm/pass/decompose_reduce_l2_f16.cpp:36:80: error: variable 'reduce_l2_m' cannot be implicitly captured in a lambda with no capture-default specified [clang-diagnostic-error]",
+    "src/plugins/intel_cpu/src/transformations/cpu_opset/arm/pass/decompose_reduce_l2_f16.cpp:27:1: error: included header pp.hpp is not used directly [misc-include-cleaner,-warnings-as-errors]",
+    "gmake: *** [Makefile:3244: openvino_intel_cpu_plugin] Error 2"
+  ],
+  "root_cause": "The same semantic merge conflict already recorded for this signature: PR #40805 removed the OV_CAPTURE_CPY_AND_THIS macro from master, while decompose_reduce_l2_f16.cpp (a new ARM CPU pass added by PR #40495, which is not part of this PR) still captures lambdas with it. The merge group for PR #38941 (python-bindings-only changes: pre_post_process.cpp and test_preprocess.py) contains that file from a queued predecessor, so clang-tidy on aarch64 fails on it. PR #38941 is a collateral victim of the failing predecessor; none of its changed files appear in the errors. The failure is deterministic and cannot be fixed by a restart of this PR run.",
+  "reproduction_steps": "Build the CPU plugin with clang-tidy enabled on an aarch64 tree containing decompose_reduce_l2_f16.cpp from PR #40495 on top of a master that includes #40805.",
+  "recommended_actions": [
+    "Fix PR #40495 by replacing [OV_CAPTURE_CPY_AND_THIS] with the explicit capture list used after #40805 and removing the unused openvino/util/pp.hpp include in decompose_reduce_l2_f16.cpp",
+    "Remove or fix the offending predecessor in the merge queue so the unrelated PR #38941 can pass, then re-queue #38941"
+  ],
+  "prevention_strategies": "Require branches to be up to date with master before queueing so macro removals surface in PR CI; grep for removed macros when merging refactors that delete widely used helpers.",
+  "historical_context": "17 earlier occurrences of this signature since 2026-12-09 (GCC, MSVC and clang-tidy variants collapse into it); this is the 18th."
+}
