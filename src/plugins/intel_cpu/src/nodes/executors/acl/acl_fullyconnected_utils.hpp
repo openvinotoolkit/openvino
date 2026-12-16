@@ -63,22 +63,5 @@ public:
     ACLFunction configureFunction(const ACLTensors& aclMemoryTensors) override;
 };
 
-class ACLWeightFormatGenerator : public ACLCommonExecutor {
-public:
-    ACLWeightFormatGenerator(const FCAttrs& attrs, const MemoryArgs& memory);
-    void updateTensorsShapes(ACLShapes& aclMemoryShapes) override;
-    arm_compute::Status validateTensorsInfo(const ACLInfos& aclMemoryInfos) override;
-    ACLFunction configureFunction(const ACLTensors& aclMemoryTensors) override;
-    arm_compute::WeightFormat getOptImplWeightFormat() {
-        return expectedWeightFormat;
-    }
-
-private:
-    arm_compute::FullyConnectedLayerInfo fullyConnectedLayerInfo;
-    arm_compute::WeightsInfo weightsInfo;
-    ACLFCAttrs aclfcAttrs;
-    arm_compute::WeightFormat expectedWeightFormat = arm_compute::WeightFormat::UNSPECIFIED;
-};
-
 }  // namespace acl_fc_executor
 }  // namespace ov::intel_cpu

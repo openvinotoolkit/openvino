@@ -239,58 +239,86 @@ MemoryPtr acl_fc_executor::reorderWeights(const MemoryArgs& memory,
     return create();
 }
 
+static arm_compute::WeightFormat query_acl_weight_format(const FCAttrs& attrs,
+                                                         const ACLDescs& descs,
+                                                         arm_compute::TensorInfo& weiTensorInfo) {
+    ACLTensorAttrs tensorAttrs;
+    tensorAttrs.hasLayoutTypeNHWC = descs[ACL_SRC_0]->hasLayoutType(LayoutType::nspc);
+    const auto infos = make_acl_tensor_infos(descs, tensorAttrs, acl_fc_executor::updateFCTensorsShapes);
+
+    arm_compute::FullyConnectedLayerInfo layerInfo;
+    layerInfo.weights_trained_layout = getAclDataLayoutByMemoryDesc(descs[ACL_WEI]);
+    layerInfo.transpose_weights = false;
+    if (attrs.postOps.size() == 1) {
+        const auto* activation = std::any_cast<ActivationPostOp>(attrs.postOps.data());
+        if (activation && checkActivationLayerInfo(convertToEltwiseAlgorithm(activation->type()))) {
+            layerInfo.activation_info = getActivationLayerInfo(convertToEltwiseAlgorithm(activation->type()),
+                                                               activation->alpha(),
+                                                               activation->beta(),
+                                                               activation->gamma());
+        }
+    }
+
+    const auto* srcInfo = infos[ACL_SRC_0].get();
+    auto* weightsTensorInfo = infos[ACL_WEI].get();
+    if (descs[ACL_SRC_0]->getPrecision() != descs[ACL_WEI]->getPrecision()) {
+        weightsTensorInfo->set_data_type(srcInfo->data_type());
+    }
+
+    arm_compute::WeightsInfo requestedWeightsInfo;
+    requestedWeightsInfo.set_weight_format(arm_compute::WeightFormat::ANY);
+    auto format = arm_compute::WeightFormat::UNSPECIFIED;
+    const auto status = arm_compute::NEFullyConnectedLayer::has_opt_impl(format,
+                                                                         srcInfo,
+                                                                         weightsTensorInfo,
+                                                                         infos[ACL_BIAS].get(),
+                                                                         infos[ACL_DST].get(),
+                                                                         layerInfo,
+                                                                         requestedWeightsInfo);
+    weiTensorInfo = *weightsTensorInfo;
+    if (!status) {
+        DEBUG_LOG("ACL weight format query failed: ", status.error_description());
+        return arm_compute::WeightFormat::UNSPECIFIED;
+    }
+
+    // ANY is a query parameter and cannot describe packed weights.
+    return format == arm_compute::WeightFormat::ANY ? arm_compute::WeightFormat::UNSPECIFIED : format;
+}
+
 MemoryPtr acl_fc_executor::prepareWeightMemory(const MemoryArgs& memory,
                                                const ExecutorContext::CPtr& context,
                                                const FCAttrs& attrs,
                                                ACLFCAttrs& aclfcAttrs,
                                                arm_compute::WeightFormat& expectedWeightFormat,
                                                arm_compute::TensorInfo& weiTensorInfo) {
-    MemoryArgs memoryArgs;
-    memoryArgs[ARG_BIAS] = memory.at(ARG_BIAS);
-    memoryArgs[ARG_WEI] = memory.at(ARG_WEI);
+    ACLDescs descs;
+    descs[ACL_SRC_0] = memory.at(ARG_SRC_0)->getDescPtr();
+    descs[ACL_WEI] = memory.at(ARG_WEI)->getDescPtr();
+    descs[ACL_DST] = memory.at(ARG_DST)->getDescPtr();
+    auto biasDesc = memory.at(ARG_BIAS)->getDescPtr();
+    if (biasDesc->getCurrentMemSize() != 0) {
+        descs[ACL_BIAS] = std::move(biasDesc);
+    }
 
-    auto originalWeightsDesc = memory.at(ARG_WEI)->getDescPtr();
     // normalize weights to 2D
-    const auto& wgtDims = originalWeightsDesc->getShape().getStaticDims();
+    const auto& wgtDims = descs[ACL_WEI]->getShape().getStaticDims();
     const VectorDims wgtDims2D = reshapeDownToRank<2>(wgtDims);
-    originalWeightsDesc = std::make_shared<CpuBlockedMemoryDesc>(originalWeightsDesc->getPrecision(), Shape{wgtDims2D});
+    const auto originalWeightsDesc =
+        std::make_shared<CpuBlockedMemoryDesc>(descs[ACL_WEI]->getPrecision(), Shape{wgtDims2D});
     auto dnnlSrcDesc = MemoryDescUtils::convertToDnnlMemoryDesc(originalWeightsDesc);
     auto dstDesc = originalWeightsDesc->cloneWithNewPrecision(aclfcAttrs.inputPrecision);
     auto dnnlDstDesc = MemoryDescUtils::convertToDnnlMemoryDesc(dstDesc);
 
-    if (memory.at(ARG_SRC_0)->getShape().isDynamic()) {
-        const auto& inShape = memory.at(ARG_SRC_0)->getShape();
-        const auto& wShape = originalWeightsDesc->getShape();
-        const auto& inDymmyDims = makeDummyInputDims(inShape, wShape);
-        const auto& outDymmyDims =
-            makeDummyOutputDims(inDymmyDims, wShape.getStaticDims(), memory.at(ARG_DST)->getShape().getRank());
-        memoryArgs[ARG_SRC_0] =
-            std::make_shared<Memory>(context->getEngine(),
-                                     memory.at(ARG_SRC_0)->getDescPtr()->cloneWithNewDims(inDymmyDims));
-        memoryArgs[ARG_DST] =
-            std::make_shared<Memory>(context->getEngine(),
-                                     memory.at(ARG_DST)->getDescPtr()->cloneWithNewDims(outDymmyDims));
-    } else {
-        memoryArgs[ARG_SRC_0] = memory.at(ARG_SRC_0);
-        memoryArgs[ARG_DST] = memory.at(ARG_DST);
+    if (descs[ACL_SRC_0]->getShape().isDynamic()) {
+        const auto inputDims = makeDummyInputDims(descs[ACL_SRC_0]->getShape(), originalWeightsDesc->getShape());
+        const auto outputDims = makeDummyOutputDims(inputDims, wgtDims2D, descs[ACL_DST]->getShape().getRank());
+        descs[ACL_SRC_0] = descs[ACL_SRC_0]->cloneWithNewDims(inputDims);
+        descs[ACL_DST] = descs[ACL_DST]->cloneWithNewDims(outputDims);
     }
-    // TODO: ACLWeightFormatGenerator should be replaced with Reorder executor
-    // that calls ACL NEReorder + NETranspose or dnnl::reorder depending on backend availability
-    auto aclWeightsRepack = std::make_shared<acl_fc_executor::ACLWeightFormatGenerator>(attrs, memoryArgs);
-    expectedWeightFormat = arm_compute::WeightFormat::UNSPECIFIED;
-    if (aclWeightsRepack->update(memoryArgs)) {
-        const auto optImplWeightFormat = aclWeightsRepack->getOptImplWeightFormat();
-        // UNSPECIFIED/ANY are not concrete layouts (interleave_by()/block_by() are 0 for them), so
-        // reorder_to_weight_format() would build a zero-strided, zero-sized weights descriptor.
-        // Keep UNSPECIFIED for those: callers also read expectedWeightFormat to decide whether to
-        // ask ACL for a fixed-format run, which must not happen with ordinary-layout weights.
-        if (none_of(optImplWeightFormat, arm_compute::WeightFormat::UNSPECIFIED, arm_compute::WeightFormat::ANY)) {
-            expectedWeightFormat = optImplWeightFormat;
-        }
-    }
+
+    expectedWeightFormat = query_acl_weight_format(attrs, descs, weiTensorInfo);
     // Repacking is needed exactly when ACL selected a concrete weight format.
     const bool isNeededReorder = expectedWeightFormat != arm_compute::WeightFormat::UNSPECIFIED;
-    weiTensorInfo = aclWeightsRepack->getTensorInfo(ACLArgs::ACL_WEI);
 
     if (isNeededReorder) {
         dnnl::impl::dim_t o_dim = 0;
@@ -317,42 +345,6 @@ MemoryPtr acl_fc_executor::prepareWeightMemory(const MemoryArgs& memory,
     return reorderWeights(memory, context, aclfcAttrs, dnnlSrcDesc, dnnlDstDesc);
 }
 
-static bool checkPostOps(const PostOps& postOps) {
-    // Add postops
-    if (!postOps.empty() && postOps.size() == 1) {
-        if (const auto* const activation = std::any_cast<ActivationPostOp>(postOps.data())) {
-            if (checkActivationLayerInfo(convertToEltwiseAlgorithm(activation->type()))) {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
-static void initFCAttrs(const FCAttrs& attrs,
-                        ACLTensorAttrs& aclTensorAttrs,
-                        ACLFCAttrs& aclfcAttrs,
-                        const MemoryArgs& memory,
-                        arm_compute::FullyConnectedLayerInfo& fullyConnectedLayerInfo) {
-    aclTensorAttrs.hasLayoutTypeNHWC = memory.at(ARG_SRC)->getDescPtr()->hasLayoutType(LayoutType::nspc);
-    fullyConnectedLayerInfo.weights_trained_layout = getAclDataLayoutByMemoryDesc(memory.at(ARG_WEI)->getDescPtr());
-    aclfcAttrs.inputPrecision = memory.at(ARG_SRC)->getDescPtr()->getPrecision();
-    fullyConnectedLayerInfo.transpose_weights = false;
-    aclfcAttrs.weightsNonTransposed = attrs.weightsNonTransposed;
-
-    if (checkPostOps(attrs.postOps)) {
-        const auto& activation = std::any_cast<const ActivationPostOp&>(attrs.postOps[0]);
-        fullyConnectedLayerInfo.activation_info = getActivationLayerInfo(convertToEltwiseAlgorithm(activation.type()),
-                                                                         activation.alpha(),
-                                                                         activation.beta(),
-                                                                         activation.gamma());
-    }
-
-    if (memory.at(ARG_SRC)->getPrecision() != memory.at(ARG_WEI)->getPrecision()) {
-        aclfcAttrs.isConvertedWeights = true;
-    }
-}
-
 arm_compute::TensorShape acl_fc_executor::normalizeDimsTo2D(const arm_compute::TensorShape shape) {
     size_t norm_dim = std::accumulate(shape.begin() + 1, shape.end(), 1, std::multiplies<>());
     return {shape[0], norm_dim};
@@ -377,34 +369,6 @@ ACLFunction acl_fc_executor::ACLWeightsConverter::configureFunction(const ACLTen
                       aclMemoryTensors[ACLArgs::ACL_DST].get(),
                       arm_compute::ConvertPolicy::SATURATE);
     return neCast;
-}
-
-acl_fc_executor::ACLWeightFormatGenerator::ACLWeightFormatGenerator(const FCAttrs& attrs, const MemoryArgs& memory) {
-    initFCAttrs(attrs, aclTensorAttrs, aclfcAttrs, memory, fullyConnectedLayerInfo);
-}
-
-void acl_fc_executor::ACLWeightFormatGenerator::updateTensorsShapes(ACLShapes& aclMemoryShapes) {
-    updateFCTensorsShapes(aclMemoryShapes);
-}
-
-arm_compute::Status acl_fc_executor::ACLWeightFormatGenerator::validateTensorsInfo(const ACLInfos& aclMemoryInfos) {
-    if (aclfcAttrs.isConvertedWeights) {
-        aclMemoryInfos[ACLArgs::ACL_WEI]->set_data_type(aclMemoryInfos[ACLArgs::ACL_SRC_0]->data_type());
-    }
-    int icTotal = aclMemoryInfos[ACLArgs::ACL_SRC_0]->dimension(0);
-    return arm_compute::NEFullyConnectedLayer::has_opt_impl(
-        expectedWeightFormat,
-        aclMemoryInfos[ACLArgs::ACL_SRC_0].get(),
-        aclMemoryInfos[ACLArgs::ACL_WEI].get(),
-        aclMemoryInfos[ACLArgs::ACL_BIAS].get(),
-        aclMemoryInfos[ACLArgs::ACL_DST].get(),
-        fullyConnectedLayerInfo,
-        arm_compute::WeightsInfo(false, 1, 1, icTotal, false, arm_compute::WeightFormat::ANY));
-}
-
-ACLFunction acl_fc_executor::ACLWeightFormatGenerator::configureFunction(
-    [[maybe_unused]] const ACLTensors& aclMemoryTensors) {
-    return std::make_unique<arm_compute::NEFullyConnectedLayer>();
 }
 
 }  // namespace ov::intel_cpu

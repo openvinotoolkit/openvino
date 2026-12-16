@@ -376,7 +376,7 @@ void FullyConnected::needPrepareParamsForTensorParallel() {
 void FullyConnected::prepareParams() {
     needPrepareParamsForTensorParallel();
 
-    executor->update(memory);
+    CPU_NODE_ASSERT(executor->update(memory), "Failed to prepare the fully connected executor");
     // @todo avoid updating implementation type in scope of every prepareParams call.
     // Currently the tests are implemented in such way that the actual used implementation type is changed
     // based on a shape and the expected implementation type is determined by the last shape.

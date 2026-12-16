@@ -21,6 +21,7 @@
 #include "nodes/executors/fullyconnected_config.hpp"
 #include "nodes/executors/implementation_utils.hpp"
 #include "nodes/executors/memory_arguments.hpp"
+#include "openvino/core/except.hpp"
 #include "openvino/core/type/element_type.hpp"
 #include "post_ops.hpp"
 #include "utils/general_utils.h"
@@ -121,8 +122,9 @@ ACLFunction ACLFullyConnectedExecutor::configureFunction(const ACLTensors& aclMe
                         : arm_compute::WeightsInfo(false, 1, 1, icTotal, false, expectedWeightFormat));
     // TODO: get rid of those flags and decide whether to import memory or not just based on input type
     if (aclfcAttrs.isWeightsRepacked || aclfcAttrs.isConvertedWeights) {
+        const auto status = aclMemoryTensors[ACLArgs::ACL_WEI]->allocator()->import_memory(packedWeights->getData());
+        OPENVINO_ASSERT(status, "Failed to import packed ACL weights: ", status.error_description());
         aclTensorAttrs.memoryUsageIndicator[ACLArgs::ACL_WEI] = false;
-        aclMemoryTensors[ACLArgs::ACL_WEI]->allocator()->import_memory(packedWeights->getData());
     }
     return neFC;
 }

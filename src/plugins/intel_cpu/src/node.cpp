@@ -820,6 +820,8 @@ void Node::updateDynamicParams() {
             }
         }
     } catch (const std::exception& e) {
+        // A failed preparation can discard the previous executor state.
+        lastInputDims.clear();
         CPU_NODE_THROW(e.what());
     }
 }
