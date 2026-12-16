@@ -20,6 +20,7 @@
 
 #include <vector>
 #include <utility>
+#include <mutex>
 
 #include <oneapi/dnnl/dnnl.hpp>
 
