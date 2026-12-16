@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-16-13-23-56-142-49788679424",
+  "timestamp": "2026-12-16T13:23:56Z",
+  "run_id": "49788679424",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49788679424",
+  "workflow_name": "Linux (Ubuntu 24.04, Python 3.12)",
+  "pr_number": "38891",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/38891",
+  "author": "bumbosiepsak",
+  "category": "Dependencies",
+  "title": "ONNX backend tests fail with strict XPASS on bfloat16/float16",
+  "signature": "xpass strict onnx backend bfloat16 float16 attention celu compress einsum onehot reversesequence unique|Dependencies",
+  "signature_hash": "6832b11d6729e982",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Python unit tests / Python unit tests",
+      "conclusion": "failure",
+      "symptom": "Step 'Python ONNX operators tests' failed: 19 failed (all XPASS(strict)), 1861 passed, 3 xpassed; pytest exits 1."
+    },
+    {
+      "name": "ci/gha_overall_status_ubuntu_24",
+      "conclusion": "failure",
+      "symptom": "Aggregate status job exits 1 because the upstream Python unit tests job failed."
+    }
+  ],
+  "key_errors": [
+    "FAILED install/tests/onnx/tests/tests_python/test_backend.py::OnnxBackendNodeModelTest::test_attention_3d_causal_bf16_cpu - [XPASS(strict)] OV ONNX FE Attention accuracy mismatch for bfloat16 and local/sliding-window variants exposed by ONNX 1.23",
+    "FAILED install/tests/onnx/tests/tests_python/test_backend.py::OnnxBackendNodeModelTest::test_celu_bfloat16_cpu - [XPASS(strict)] OV ONNX FE Celu-28 conversion fails for bfloat16/float16 inputs (ONNX opset 28)",
+    "FAILED install/tests/onnx/tests/tests_python/test_backend.py::OnnxBackendNodeModelTest::test_compress_bfloat16_cpu - [XPASS(strict)] bfloat16 data-type handling / accuracy mismatch exposed by ONNX 1.23 (Compress, Einsum, OneHot, ReverseSequence, Unique)",
+    "Requirement already satisfied: onnx==1.23.2 in /venv/lib/python3.12/site-packages (from -r /__w/openvino/openvino/install/tests/requirements_onnx (line 2)) (1.23.2)",
+    "= 19 failed, 1861 passed, 173 skipped, 2033 deselected, 465 xfailed, 3 xpassed, 11 warnings in 84.80s (0:01:24) ="
+  ],
+  "root_cause": "The 19 failing cases are ONNX backend node tests for bfloat16/float16 that carry strict xfail markers (xfail_test defaults to strict=True in src/frontends/onnx/tests/__init__.py). The job installed onnx==1.23.2 (pip log, requirements_onnx line 2), and under that ONNX version these cases now convert and produce accurate results. pytest therefore reports XPASS(strict), which is treated as a failure. The expectations were written for a different ONNX/OV state, so they are stale for the ONNX 1.23 migration this PR performs. The failures are deterministic and not transient.",
+  "reproduction_steps": "Build OpenVINO with the ONNX frontend and Python bindings on Ubuntu 24.04 / Python 3.12, install onnx==1.23.2 (tests/requirements_onnx), then run: python3 -m pytest -sv install/tests/onnx/tests/tests_python/test_backend.py -k 'bfloat16 or bf16 or celu_float16'. Expect XPASS(strict) on the 19 cases listed in key_errors.",
+  "recommended_actions": [
+    "For each of the 19 XPASS(strict) cases in src/frontends/onnx/tests/tests_python/test_backend.py (9 Attention bf16 cases, 3 Celu bf16/float16 cases, and 7 Compress/Einsum/OneHot/ReverseSequence/Unique bf16 cases), remove the stale xfail mark when the case passes under onnx==1.23.2.",
+    "Keep genuine xfails. If a case still fails on a supported configuration, narrow the xfail with a version or dtype condition instead of an unconditional strict mark.",
+    "Re-run the Python ONNX operators tests with onnx==1.23.2 in both graph-iterator modes before merging."
+  ],
+  "prevention_strategies": "Gate version-dependent xfail marks on the installed ONNX version instead of using unconditional strict xfail. Update xfail expectations in the same PR as the ONNX pin bump so they cannot drift apart. Confirm each xfail against the CI dependency tuple before adding it.",
+  "historical_context": "Same signature (6832b11d6729e982) recorded on run 49671064848 (PR 39987, 2026-12-16 00:40Z), run 49780785285 (PR 38891, 2026-12-16 12:24Z) and run 49786087358 (PR 41058, 2026-12-16 13:04Z). This is the fourth occurrence and the second on PR 38891 today. Related earlier XPASS(strict) failure with onnx 1.22 (signature dfef425ba2a21c05, run 29499356725, PR 36919, 2026-07-16) shows the same stale-strict-xfail pattern."
+}
