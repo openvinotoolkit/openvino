@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-16-06-32-39-145-49724751058",
+  "timestamp": "2026-12-16T06:32:39Z",
+  "run_id": "49724751058",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49724751058",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "commit_sha": "7bfc32a89b8b53c1fd5366413d68be91166fd506",
+  "pr_number": "41140",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41140",
+  "author": "e-ddykim",
+  "category": "Code Issue",
+  "title": "smoke_paged_attention_feature_bidir matches_reference fails on single-element fp16 tolerance miss (iGPU unit tests)",
+  "signature": "ASSERT_NEAR tolerance miss at one index in PagedAttention GPU unit test compare() (float16 data output, abs tolerance 2e-3) in smoke_paged_attention_feature_bidir/matches_reference|Code Issue",
+  "signature_hash": "d7351e5a6091884e",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "iGPU Tests (unit) / GPU",
+      "conclusion": "failure",
+      "symptom": "OpenVINO GPU unit Tests exit 255: 1 of 33024 enabled tests failed (smoke_paged_attention_feature_bidir/paged_attention_feature_test.matches_reference/8); 30604 passed, 2419 skipped"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Overall status gate exits 1 because the iGPU Tests (unit) / GPU job failed"
+    }
+  ],
+  "key_errors": [
+    "src/plugins/intel_gpu/tests/unit/test_cases/paged_attention_gpu_test.h:2553: Failure\nThe difference between mem_ptr[i] and std::get<0>(ref_data)[i] is 0.002685546875, which exceeds tolerance, where\nmem_ptr[i] evaluates to -0.156982421875,\nstd::get<0>(ref_data)[i] evaluates to -0.15966796875, and\ntolerance evaluates to 0.0020000000949949026.\n at index=32900",
+    "[  FAILED  ] smoke_paged_attention_feature_bidir/paged_attention_feature_test.matches_reference/8, where GetParam() = 376-byte object ... (3051 ms)",
+    "ERROR:test_parallel_runner:Run is not successful\n##[error]Process completed with exit code 255."
+  ],
+  "root_cause": "A single float16 output element of the PagedAttention GPU unit test differs from PagedAttentionReference by 0.00269 (absolute tolerance 2e-3) at index 32900 in parameter case /8, a feature_case with image groups {{100,300}}, 2 heads, 2 KV heads, head size 64, and an uncompressed KV cache. The reference value is about -0.1597 and the device value about -0.1570, roughly 1.7 percent relative error. The other 30604 enabled tests passed in the same run. The triggering commit 7bfc32a (PR #41140) changes SDPABase::has_per_channel_compressed_kv() in sdpa_base.cpp, but its new check sits after the !is_kv_compressed early return, so it cannot run for this uncompressed case. The same signature failed earlier on commit 0445aad (case /6) and on commit 413de37 (case /8), per the prior investigation records. This makes it a recurring single-element outlier that predates this commit, so it is not evidence of a regression introduced by 7bfc32a. The underlying cause is unproven. The changing outlier index across commits points to nondeterministic output (an uninitialized read or race in a PagedAttention kernel or test buffer), or to a 2e-3 tolerance that is too tight for sharp-softmax fp16 outputs. No reproduction was run.",
+  "reproduction_steps": "On an Intel iGPU machine with an OpenVINO build that includes ov_gpu_unit_tests: ./ov_gpu_unit_tests --gtest_filter='smoke_paged_attention_feature_bidir/paged_attention_feature_test.matches_reference/*' --gtest_repeat=20. Repeated runs show whether the failure is deterministic or intermittent. The triggering commit 7bfc32a is not present in the local checkout (5fb5c109), so the analysis used its GitHub patch.",
+  "recommended_actions": [
+    "Treat the signature as recurring: it has now appeared on three commits (0445aad, 413de37, 7bfc32a) in parameter cases /6 and /8. Route it to the Intel GPU plugin owners for triage.",
+    "Do not attribute this failure to PR #41140 without a reproduction. Its change is unreachable for uncompressed KV caches.",
+    "Run --gtest_filter=smoke_paged_attention_feature_bidir/paged_attention_feature_test.matches_reference/* with --gtest_repeat=20 on an iGPU runner to decide whether the failure is deterministic or flaky.",
+    "If it reproduces, inspect the PagedAttention GPU kernels and test buffers for races or uninitialized reads near index 32900, then bisect between 0445aad and 7bfc32a.",
+    "Do not relax the 2e-3 tolerance until the outlier element is explained. Reclassify as Flaky Test if repeated runs pass."
+  ],
+  "prevention_strategies": "Initialize all PagedAttention GPU test input and output buffers deterministically. Make the reference comparison report the failing element and its neighbourhood. Keep tracking recurrence of this signature in the pattern database so a single-element outlier is not merged into unrelated failures.",
+  "historical_context": "Same signature d7351e5a6091884e: run 49267146633 (commit 0445aad, PR #40914, case /6, index 147456, error 0.00279); run 49393723677 (commit 413de37, PR #39420, case /8, index 32867, error 0.00256); this run (commit 7bfc32a, PR #41140, case /8, index 32900, error 0.00269). Occurrence count is now 3. In this run, the only failing test was case /8 (30604 passed, 2419 skipped). Prior records report no other failures for the earlier runs."
+}
