@@ -407,7 +407,7 @@ TEST(XAttentionTransformPipelineTest, NormalizesByTokenFp16RtInfoToCompressedCac
 struct AccuracyKvCacheParams {
     ov::element::Type kv_precision;
     ov::element::Type activation_type;
-    // The key cache is BY_CHANNEL [blocks, heads, head_size, block_size], the value cache BY_TOKEN [blocks, heads, block_size, head_size].
+    // Both caches are token-major [blocks, heads, block_size, head_size]: the key cache is BY_CHANNEL (the scale/zp rows grow block_size, dim 2), the value cache BY_TOKEN (they grow head_size, dim 3).
     int64_t key_block_size;
     int64_t value_head_size;
 };
@@ -434,7 +434,7 @@ TEST_P(PagedAttentionAccuracyKvCacheTest, CompressedCacheReservesScaleZp) {
     ASSERT_NE(value_cache, nullptr);
     ASSERT_EQ(key_cache->get_partial_shape().rank().get_length(), 4);
     ASSERT_EQ(value_cache->get_partial_shape().rank().get_length(), 4);
-    EXPECT_EQ(key_cache->get_partial_shape()[3].get_length(), key_block_size);
+    EXPECT_EQ(key_cache->get_partial_shape()[2].get_length(), key_block_size);
     EXPECT_EQ(value_cache->get_partial_shape()[3].get_length(), value_head_size);
 }
 
