@@ -39,7 +39,7 @@ class TestGeneralTelemetrySending(unittest.TestCase):
         model = torch.jit.script(arange_pt_model())
 
         try:
-            _ = convert_model(model, input=[torch.float32])
+            _ = convert_model(model, input=[torch.float32], dynamo=False)
         except:
             pass
 

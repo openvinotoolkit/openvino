@@ -34,6 +34,22 @@
 #include "openvino/core/type/element_type.hpp"
 #include "openvino/itt.hpp"
 #include "openvino/op/abs.hpp"
+#if defined(OPENVINO_ARCH_ARM64)
+#    include "openvino/op/add.hpp"
+#    include "openvino/op/equal.hpp"
+#    include "openvino/op/floor.hpp"
+#    include "openvino/op/greater.hpp"
+#    include "openvino/op/greater_eq.hpp"
+#    include "openvino/op/less.hpp"
+#    include "openvino/op/less_eq.hpp"
+#    include "openvino/op/maximum.hpp"
+#    include "openvino/op/minimum.hpp"
+#    include "openvino/op/multiply.hpp"
+#    include "openvino/op/negative.hpp"
+#    include "openvino/op/not_equal.hpp"
+#    include "openvino/op/squared_difference.hpp"
+#    include "openvino/op/subtract.hpp"
+#endif
 #include "openvino/op/avg_pool.hpp"
 #if !defined(OPENVINO_ARCH_ARM64)
 #    include "openvino/op/bitwise_not.hpp"
@@ -44,7 +60,10 @@
 #include "openvino/op/clamp.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/convolution.hpp"
 #include "openvino/op/fake_quantize.hpp"
+#include "openvino/op/gated_residual.hpp"
+#include "openvino/op/group_conv.hpp"
 #include "openvino/op/grouped_matmul.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/max_pool.hpp"
@@ -53,6 +72,9 @@
 #include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/result.hpp"
+#if !defined(OPENVINO_ARCH_RISCV64)
+#    include "openvino/op/softmax.hpp"
+#endif
 #include "openvino/op/swish.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/util/attr_types.hpp"
@@ -86,7 +108,6 @@
 #include "transformations/common_optimizations/reshape_prelu.hpp"
 #include "transformations/common_optimizations/rms_fusion.hpp"
 #include "transformations/common_optimizations/sdpa_fusion.hpp"
-#include "transformations/common_optimizations/shared_ops_optimization.hpp"
 #include "transformations/common_optimizations/transpose_sinking.hpp"
 #include "transformations/common_optimizations/weights_dequantize_to_fake_quantize.hpp"
 #include "transformations/common_optimizations/wrap_interpolate_into_transposes.hpp"
@@ -144,6 +165,7 @@
 #include "transformations/rt_info/keep_const_precision.hpp"
 #include "transformations/smart_reshape/matmul_sr.hpp"
 #include "transformations/symbolic_transformations/symbolic_optimizations.hpp"
+#include "transformations/utils/utils.hpp"
 #include "utils/general_utils.h"
 #include "utils/ngraph_transformation.hpp"
 
@@ -159,6 +181,7 @@
 // CPU specific transformations
 #include "transformations/cpu_opset/common/pass/clamp_bf16_scalar_constants.hpp"
 #include "transformations/cpu_opset/common/pass/disable_bf16_comp_cumsum_sin_gen.hpp"
+#include "transformations/cpu_opset/common/pass/disable_bf16_comp_sin_cos_embedding.hpp"
 #include "transformations/cpu_opset/common/pass/insert_convert_after_extension.hpp"
 #include "transformations/cpu_opset/common/pass/ngram_fusion.hpp"
 #include "transformations/cpu_opset/common/pass/permute_slice_n_interpolation.hpp"
@@ -192,11 +215,7 @@
 
 #if defined(OPENVINO_ARCH_ARM64)
 #    include "cpu/aarch64/cpu_isa_traits.hpp"
-#    include "openvino/op/add.hpp"
 #    include "transformations/snippets/aarch64/pass/snippets_mark_skipped.hpp"
-#else
-#    include "openvino/op/convolution.hpp"
-#    include "openvino/op/group_conv.hpp"
 #endif
 
 #if defined(OPENVINO_ARCH_X86) || defined(OPENVINO_ARCH_X86_64)
@@ -207,16 +226,17 @@
 #    include "low_precision/fold_convert.hpp"
 #    include "low_precision/fuse_convert.hpp"
 #    include "low_precision/weightable_layer_transformation.hpp"
+#    include "nodes/gated_residual.h"
 #    include "nodes/llm_mlp.h"
 #    include "nodes/qkv_proj.h"
 #    include "onednn/dnnl.h"
 #    include "openvino/op/group_normalization.hpp"
 #    include "openvino/op/mish.hpp"
 #    include "openvino/op/multiply.hpp"
-#    include "openvino/op/softmax.hpp"
 #    include "openvino/op/subtract.hpp"
 #    include "snippets/lowered/pass/mha_parallel_wa_optimizer.hpp"
 #    include "snippets/pass/common_optimizations.hpp"
+#    include "transformations/common_optimizations/gated_residual_fusion.hpp"
 #    include "transformations/common_optimizations/strided_slice_reshape_concat_fusion.hpp"
 #    include "transformations/cpu_opset/common/op/sdpa.hpp"
 #    include "transformations/cpu_opset/common/pass/causal_mask_preprocess_fusion.hpp"
@@ -232,7 +252,6 @@
 #    include "transformations/snippets/x64/op/brgemm_utils.hpp"
 #    include "transformations/snippets/x64/pass/fuse_brgemm_cpu_postops.hpp"
 #    include "transformations/snippets/x64/pass/snippets_mark_skipped.hpp"
-#    include "transformations/utils/utils.hpp"
 #endif
 
 #if defined(OPENVINO_ARCH_ARM) || defined(OPENVINO_ARCH_ARM64)
@@ -261,7 +280,7 @@
 #    include "transformations/cpu_opset/arm/pass/convert_reduce_multi_axis.hpp"
 #    include "transformations/cpu_opset/arm/pass/convert_reduce_no_keep_dims.hpp"
 #    include "transformations/cpu_opset/arm/pass/deconv_1d_decomposition.hpp"
-#    include "transformations/cpu_opset/arm/pass/fallback_unsupported_lp_conv_to_fp16.hpp"
+#    include "transformations/cpu_opset/arm/pass/fallback_unsupported_lp_conv.hpp"
 #    include "transformations/cpu_opset/arm/pass/grid_sample_decomposition.hpp"
 #    include "transformations/cpu_opset/common/op/sdpa.hpp"
 #    include "transformations/cpu_opset/common/pass/decompose_integer_divide.hpp"
@@ -322,7 +341,8 @@ bool Transformations::is_decompression_multiply(const_node_ptr& node) {
         return all_has_type(consumers, ov::op::v0::MatMul::get_type_info_static()) ||
                all_has_type(consumers, ov::op::v1::Convolution::get_type_info_static()) ||
                all_has_type(consumers, ov::op::v17::GroupedMatMul::get_type_info_static()) ||
-               all_has_type(consumers, ov::op::internal::GatherMatmul::get_type_info_static());
+               all_has_type(consumers, ov::op::internal::GatherMatmul::get_type_info_static()) ||
+               all_has_type(consumers, ov::op::internal::GatedResidual::get_type_info_static());
     };
 
     const auto consumers = node->get_output_target_inputs(0);
@@ -419,7 +439,8 @@ bool Transformations::fuse_type_to_convert(const std::shared_ptr<ov::Node>& node
         // Thus an Abs, Ceil and Clamp nodes should be added before the Convert node for this scenario.
         ov::pass::NodeRegistry reg;
         const auto& in_prec = convert->get_input_element_type(0);
-        auto parent_node = convert->input_value(0).get_node_shared_ptr();
+        // Keep the producer port: input may be a non-default output (e.g. TopK indices).
+        ov::Output<ov::Node> parent_node = convert->input_value(0);
         auto item = precisions.find(in_prec);
         if (item != precisions.end()) {
             // Add convert node for unsupported precision, such as FP64 or INT64
@@ -523,13 +544,10 @@ void Transformations::PreLpt(const std::vector<ov::element::Type>& defaultPrecis
         if (enableQDQStripping) {
             ov::pass::Manager qdq_stripping_manager("Plugin:CPU:QDQ_Stripping");
             using namespace ov::element;
-            // QDQ stripping pipeline
-            // 0. Deduplicate identical DQ subgraphs sharing a common Convert node
-            qdq_stripping_manager.register_pass<ov::pass::SharedOpOptimization>();
-            // 1. Fuse FQ->Convert->DQ to a single FQ
-            qdq_stripping_manager.register_pass<ov::pass::ConvertQuantizeDequantize>(TypeVector{i16, u16});
-            // 2. Strip FQ layers with unsupported levels
-            qdq_stripping_manager.register_pass<FQStrippingTransformation>(std::set<size_t>{levels::int16}, false);
+            const bool need_weights_adjustment = config.inferencePrecision == ov::element::f16;
+            qdq_stripping_manager.register_pass<QDQStripping>(TypeVector{i16, u16},
+                                                              std::set<size_t>{levels::int16},
+                                                              need_weights_adjustment);
             qdq_stripping_manager.run_passes(model);
         }
     }
@@ -602,6 +620,16 @@ void Transformations::PreLpt(const std::vector<ov::element::Type>& defaultPrecis
     CPU_REGISTER_PASS_COMMON(manager, ov::pass::FuseQSAIndexer, false);
     CPU_REGISTER_PASS_X64(manager, SparseAttentionKVCacheFusion);
     CPU_REGISTER_PASS_COMMON(manager, ov::pass::GatedDeltaNetFusion);
+    // Before CommonOptimizations, which folds the 1/C scalings of the READ pattern into the weights. The WRITE pattern
+    // stays eltwise (its Add is moved next to the Multiply), so the CPU Eltwise fusion can take it.
+    CPU_REGISTER_PASS_X64(manager, ov::pass::GatedResidualFusion, false /* fuse_write */);
+    CPU_SET_CALLBACK_X64(
+        manager,
+        [](const_node_ptr& node) -> bool {
+            std::string errorMsg;
+            return !node::GatedResidual::isSupportedOperation(node, errorMsg);
+        },
+        ov::pass::GatedResidualReadFusion);
     CPU_REGISTER_PASS_COMMON(manager, ov::pass::CommonOptimizations);
     CPU_REGISTER_PASS_COMMON(manager, ov::pass::KeepConstPrecision, decompression_precisions, false, true);
     CPU_SET_CALLBACK_COMMON(
@@ -940,7 +968,10 @@ void Transformations::runLptPasses(const std::vector<ov::element::Type>& default
     auto quantizationRestrictions = std::vector<QuantizationGranularityRestriction>(
         {QuantizationGranularityRestriction::create<ov::opset1::Convolution>({0})});
     auto supportedPrecisions = std::vector<PrecisionsRestriction>({
-        PrecisionsRestriction::create<ov::opset1::Convolution>({{{0, 1}, {ov::element::u8, ov::element::i8}}}),
+        // Separate groups keep precision propagation independent: u8 activations must not force
+        // symmetric weight FakeQuantize to resolve to u8 instead of i8.
+        PrecisionsRestriction::create<ov::opset1::Convolution>(
+            {{{0}, {ov::element::u8, ov::element::i8}}, {{1}, {ov::element::u8, ov::element::i8}}}),
         PrecisionsRestriction::create<ov::op::v0::MatMul>(
             {{{0}, {ov::element::u8, ov::element::i8}}, {{1}, {ov::element::i8}}}),
     });
@@ -989,9 +1020,15 @@ void Transformations::runLptPasses(const std::vector<ov::element::Type>& default
 #if defined(OPENVINO_ARCH_ARM) || defined(OPENVINO_ARCH_ARM64)
     lowPrecPass->add_markup<AlignUnsupportedLPConvFQPrecision>();
 #endif
+    // Gathers that GatherTransformation can't handle (e.g. a per-row scale with non-constant indices) are converted to
+    // GatherCompressed here, otherwise the final ConstantFolding of LPT would decompress the u8/i8 weights.
+    lowPrecPass->add_main<ov::pass::ConvertGatherToGatherCompressed>(
+        std::vector<ov::element::Type>{ov::element::u8, ov::element::i8});
     CPU_REGISTER_PASS_ARM(lptManager, ConvertConvolutionBias);
     CPU_REGISTER_PASS_ARM(lptManager, ConvertFullyConnectedBias);
-    CPU_REGISTER_PASS_ARM(lptManager, FallbackUnsupportedLPConvToFP16);
+    CPU_REGISTER_PASS_ARM(lptManager,
+                          FallbackUnsupportedLPConv,
+                          hasHardwareSupport(element::f16) ? element::f16 : element::f32);
     CPU_SET_CALLBACK_ARM(
         lptManager,
         [](const_node_ptr& node) -> bool {
@@ -1235,6 +1272,7 @@ void Transformations::PostLpt() {
     if (config.inferencePrecision == ov::element::bf16) {
         CPU_REGISTER_PASS_COMMON(postLPTPassManager, ov::pass::DisableBF16CompForLtxVideoRopePattern);
         CPU_REGISTER_PASS_COMMON(postLPTPassManager, ov::intel_cpu::DisableBF16CompCumSumSinGen);
+        CPU_REGISTER_PASS_COMMON(postLPTPassManager, ov::intel_cpu::DisableBF16CompSinCosEmbedding);
         // Must be before Snippets tokenization and ConvertToPowerStatic (CpuSpecificOpSet)
         CPU_REGISTER_PASS_COMMON(postLPTPassManager, ov::intel_cpu::ClampBF16ScalarConstants);
     }
@@ -1508,11 +1546,35 @@ void Transformations::MainSnippets() {
         return !is_unsupported(n) && (ignoreCallback || !is_unsupported_by_common_tokenization(n));
     };
 
-    auto has_supported_tensors = [ignoreCallback](const std::shared_ptr<const ov::Node>& n) -> bool {
+    auto has_native_i32_support = []([[maybe_unused]] const std::shared_ptr<const ov::Node>& n) -> bool {
+#if defined(OPENVINO_ARCH_ARM64)
+        return ov::is_type_any_of<const op::v0::Abs,
+                                  const op::v1::Add,
+                                  const op::v1::Subtract,
+                                  const op::v1::Multiply,
+                                  const op::v1::Minimum,
+                                  const op::v1::Maximum,
+                                  const op::v0::Negative,
+                                  const op::v0::SquaredDifference,
+                                  const op::v0::Floor,
+                                  const op::v1::Equal,
+                                  const op::v1::NotEqual,
+                                  const op::v1::Greater,
+                                  const op::v1::GreaterEqual,
+                                  const op::v1::Less,
+                                  const op::v1::LessEqual>(n);
+#else
+        return false;
+#endif
+    };
+
+    auto has_supported_tensors = [ignoreCallback,
+                                  has_native_i32_support](const std::shared_ptr<const ov::Node>& n) -> bool {
         // Check for supported precision
-        auto is_supported_tensor = [&n, ignoreCallback](descriptor::Tensor& t, bool is_input) -> bool {
-            // TODO [105804] int32 isn't supported in general because i32 emitters are required for bit-exact i32
-            // calculations in some cases So i32 is supported exclusively for transposes and broadcast
+        auto is_supported_tensor = [&n, ignoreCallback, has_native_i32_support](descriptor::Tensor& t,
+                                                                                bool is_input) -> bool {
+            // TODO [105804] Enable general i32 support once all required emitters are exact.
+            // On ARM64, has_native_i32_support admits only operations with exact i32 emitters.
             static const auto supported_element_types = [] {
 #if defined(OPENVINO_ARCH_ARM64)
                 return std::set<ov::element::Type>{ov::element::f32,
@@ -1545,6 +1607,9 @@ void Transformations::MainSnippets() {
                 }
             }
 
+            if (t.get_element_type() == ov::element::i32 && has_native_i32_support(n)) {
+                return true;
+            }
             return supported_element_types.count(t.get_element_type()) != 0 ||
                    (is_input && t.get_element_type() == ov::element::i32 &&
                     (ov::is_type_any_of<const op::v1::Transpose,
