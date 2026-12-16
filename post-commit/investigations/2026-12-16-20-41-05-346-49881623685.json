@@ -1,0 +1,46 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-16-20-41-05-346-49881623685",
+  "timestamp": "2026-12-16T20:41:05Z",
+  "run_id": "49881623685",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49881623685",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "commit_sha": "55eb24dc411783edfe771ce56540c7a566405af9",
+  "pr_number": "41220",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41220",
+  "author": "ababushk",
+  "category": "External Service",
+  "title": "Model download from Hugging Face Hub fails with HTTP 429 rate limit (tests fail with LocalEntryNotFoundError)",
+  "signature": "huggingface_hub.errors.HfHubHTTPError: 429 Too Many Requests: you have reached your api rate limit|External Service",
+  "signature_hash": "4dd69b5f0be10a15",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "PyTorch Models tests / PyTorch Models tests",
+      "conclusion": "failure",
+      "symptom": "Step 'PyTorch LLM Model Tests' failed: 4 failed, 3 passed. Three tests hit HF 429 rate limit (LocalEntryNotFoundError); one GPTQ export test failed an accuracy check (Max diff 0.1187)."
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Aggregate status job exited 1 because the PyTorch Models tests job failed (consequence only)."
+    }
+  ],
+  "key_errors": [
+    "E           LocalEntryNotFoundError: Got: HfHubHTTPError: (Request ID: Root=1-6b22f25a-2067ebd66b89f06d1ab6b1f2;dd3d66ad-1983-435d-91dd-cc730fce535b)\nE           429 Too Many Requests: you have reached your 'api' rate limit.\nE           Retry after 28 seconds (0/1000 requests remaining in current 300s window).\nE           Url: http://hf-proxy.hf-proxy.svc.cluster.local/api/models/casperhansen/tinyllama-1b-awq/revision/main.",
+    "Attempt 1 of 3 failed: Got: HfHubHTTPError: ... 429 Too Many Requests ... Waiting 1 seconds before retry\nAttempt 2 of 3 failed: Got: HfHubHTTPError: ... 429 Too Many Requests ... Waiting 1 seconds before retry\nAttempt 3 of 3 failed: Got: HfHubHTTPError: ... 429 Too Many Requests",
+    "FAILED install/tests/model_hub_tests/pytorch/test_llm.py::TestLLMModel::test_convert_model_precommit[CPU-llama_awq-casperhansen/tinyllama-1b-awq] (429)\nFAILED install/tests/model_hub_tests/pytorch/test_llm.py::TestLLMModel::test_convert_model_precommit[CPU-llama_compressed_tensors-optimum-intel-internal-testing/tiny-random-llama-compressed-tensors] (429)\nFAILED install/tests/model_hub_tests/pytorch/test_llm.py::TestLLMModel::test_export_model_precommit[CPU-llama_awq-casperhansen/tinyllama-1b-awq] (429)",
+    "FAILED install/tests/model_hub_tests/pytorch/test_llm.py::TestLLMModel::test_export_model_precommit[CPU-opt_gptq-optimum-intel-internal-testing/opt-125m-gptq-4bit] - multiprocessing.context.ProcessError: optimum-intel-internal-testing/opt-125m-gptq-4bit running failed: AssertionError: Accuracy validation failed\nMax diff is 0.11875534057617188",
+    "============ 4 failed, 3 passed, 31 deselected in 101.74s (0:01:41) ============"
+  ],
+  "root_cause": "Hugging Face Hub returned HTTP 429 from the internal hf-proxy (quota of 1000 API requests per 5-minute window) for the model revision lookup done by snapshot_download in tests/model_hub_tests/pytorch/test_llm.py load_model. load_model is decorated with @retry(3, exceptions=(OSError,), delay=1). All three attempts ran inside the same quota window, and each reply said 'Retry after 28-41 seconds', but the fixed 1-second wait is far shorter than the server's Retry-After, so the retries were exhausted and the test failed with LocalEntryNotFoundError. This explains three of the four failing tests. The fourth failure, test_export_model_precommit[CPU-opt_gptq-optimum-intel-internal-testing/opt-125m-gptq-4bit], is not a rate-limit failure: the model loaded and the export ran, then compare_results reported Max diff 0.1187 against fw_eps 5e-2. It is recorded separately as pattern 29f13db29199d22a, Code Issue, needs human triage. The triggering commit 55eb24dc (PR 41220) only changes the Docs Python snippets CI step and does not touch model_hub tests, so it is unrelated to the 429 failures.",
+  "reproduction_steps": "The 429 part is N/A outside CI because it depends on the shared hf-proxy quota. To reproduce the accuracy failure locally, build the install tree with tests, have Hugging Face access, and run: python3 -m pytest install/tests/model_hub_tests/pytorch/test_llm.py -m precommit -k \"test_export_model_precommit and opt_gptq\" -v",
+  "recommended_actions": [
+    "Re-run the failed PyTorch Models tests job after the hf-proxy quota window resets. The 429 subset needs no code change.",
+    "In tests/model_hub_tests/pytorch/test_llm.py (line 448), replace @retry(3, exceptions=(OSError,), delay=1) with a backoff that outlasts the 5-minute quota window, e.g. exponential_backoff=True with delay around 30 and max_delay around 120. The retry helper in tests/model_hub_tests/models_hub_common/utils.py already supports both options.",
+    "Check the hf-proxy quota used by parallel PyTorch Models jobs (1000 API requests per 5 minutes). Consider caching model metadata per session or reducing per-test snapshot_download calls.",
+    "Triage the opt_gptq export accuracy failure (Max diff 0.1187 above fw_eps 5e-2). The convert variant of the same model passed in the same job, so the problem is specific to the export path. Assign to the owner of the GPTQ export tests."
+  ],
+  "prevention_strategies": "Make model-hub tests resilient to Hugging Face rate limits: honor Retry-After, use exponential backoff longer than the quota window, cache model metadata within a job, and cap parallel HF API calls. Add a quota-aware fixture for new AWQ and GPTQ tests.",
+  "historical_context": "Pattern 4dd69b5f0be10a15 (HF 429 rate limit, External Service) is now at count 7. Earlier occurrences include run 49788651080 (PR 41003, 2026-12-16 13:02 UTC) and run 49711488663 (2026-12-16 05:09 UTC). Related pattern 2927ab6a0a2f360e (HF hub proxy unreachable, Network, count 2) is a neighbouring signature. The opt_gptq export accuracy failure has no prior record and is stored as new pattern 29f13db29199d22a."
+}

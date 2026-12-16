@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 246,
+  "total": 247,
   "entries": [
     {
       "investigation_id": "2026-09-23-19-32-29-000-35899229472",
@@ -2521,6 +2521,17 @@
       "category": "Dependencies",
       "signature_hash": "114fc1f4eeeb0820",
       "commit_sha": "4bbb60007d9ee591ce25aa9c49abd89094dc1070"
+    },
+    {
+      "investigation_id": "2026-12-16-20-41-05-346-49881623685",
+      "run_id": "49881623685",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49881623685",
+      "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+      "timestamp": "2026-12-16T20:41:05Z",
+      "title": "Model download from Hugging Face Hub fails with HTTP 429 rate limit (tests fail with LocalEntryNotFoundError)",
+      "category": "External Service",
+      "signature_hash": "4dd69b5f0be10a15",
+      "commit_sha": "55eb24dc411783edfe771ce56540c7a566405af9"
     }
   ]
 }

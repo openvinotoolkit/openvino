@@ -1,0 +1,19 @@
+{
+  "schema_version": "1.0",
+  "signature": "AssertionError: Accuracy validation failed in test_convert_model compare_results (OV vs framework outputs exceed fw_eps)|Code Issue",
+  "signature_hash": "29f13db29199d22a",
+  "title": "PyTorch LLM GPTQ export test (opt-125m-gptq-4bit) fails accuracy check: OV vs framework max diff above fw_eps",
+  "category": "Code Issue",
+  "count": 1,
+  "first_seen": "2026-12-16T20:41:05Z",
+  "last_seen": "2026-12-16T20:41:05Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/49881623685"
+  ],
+  "affected_commits": [
+    "55eb24dc411783edfe771ce56540c7a566405af9"
+  ],
+  "recent_timestamps": [
+    "2026-12-16T20:41:05Z"
+  ]
+}
