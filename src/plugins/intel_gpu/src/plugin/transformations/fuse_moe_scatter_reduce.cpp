@@ -18,7 +18,6 @@
 #include "openvino/pass/pattern/matcher.hpp"
 #include "openvino/pass/pattern/op/pattern.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
-#include "openvino/util/pp.hpp"
 
 namespace ov::intel_gpu {
 using namespace ov::pass::pattern;
@@ -37,7 +36,7 @@ FuseMoEScatterReduce::FuseMoEScatterReduce() {
     auto axis_m = wrap_type<v0::Constant>(value_matches("1") || value_matches("-2"));
     auto reduce_m = wrap_type<v1::ReduceSum>({split_m, axis_m}, {{"keep_dims", false}});
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](Matcher& m) {
         const auto reduce = m.get_match_root();
         if (transformation_callback(reduce)) {
             return false;
