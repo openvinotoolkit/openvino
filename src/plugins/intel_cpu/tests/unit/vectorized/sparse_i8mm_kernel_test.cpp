@@ -15,6 +15,10 @@
 #include "gtest/gtest.h"
 #include "openvino/runtime/system_conf.hpp"
 
+namespace ov::Extensions::Cpu::ARM_I8MM_UNIT_TEST {
+ov::intel_cpu::aarch64::SparseI8mmKernels get_sparse_i8mm_kernels();
+}  // namespace ov::Extensions::Cpu::ARM_I8MM_UNIT_TEST
+
 namespace {
 
 using ov::intel_cpu::aarch64::SparseI8mmF32Epilogue;
@@ -202,12 +206,10 @@ uint8_t refRequantize(int32_t value,
 }
 
 bool requireSparseI8mmKernels(SparseI8mmKernels& kernels) {
-    kernels = ov::Extensions::Cpu::XARCH::get_sparse_i8mm_kernels();
     if (!ov::with_cpu_arm_i8mm()) {
-        EXPECT_EQ(kernels.runStripU8, nullptr);
-        EXPECT_EQ(kernels.runStripF32, nullptr);
         return false;
     }
+    kernels = ov::Extensions::Cpu::ARM_I8MM_UNIT_TEST::get_sparse_i8mm_kernels();
     return kernels.runStripU8 != nullptr && kernels.runStripF32 != nullptr;
 }
 
