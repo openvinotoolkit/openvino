@@ -18,7 +18,6 @@
 #include "openvino/op/softplus.hpp"
 #include "openvino/pass/pattern/op/optional.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
-#include "openvino/util/pp.hpp"
 
 namespace ov::intel_gpu {
 
@@ -47,7 +46,7 @@ FusePagedGatedDeltaNetGates::FusePagedGatedDeltaNetGates() {
         {any_input(), any_input(), any_input(), any_input(), gate_reshape, beta_reshape, any_input(), any_input(), any_input(), any_input(), any_input()},
         static_value_heads);
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](Matcher& m) {
         const auto& pm = m.get_pattern_value_map();
         const auto gdn_node = ov::as_type_ptr<ov::op::internal::PagedGatedDeltaNet>(m.get_match_root());
         OPENVINO_ASSERT(gdn_node, "FusePagedGatedDeltaNetGates: the match root is not a PagedGatedDeltaNet");
@@ -97,12 +96,15 @@ FusePagedGatedDeltaNetGates::FusePagedGatedDeltaNetGates() {
         auto fused =
             std::make_shared<op::PagedGatedDeltaNetGated>(args, gdn_node->get_use_qk_l2norm(), gdn_node->get_q_l2_norm_eps(), gdn_node->get_k_l2_norm_eps());
         fused->set_friendly_name(gdn_node->get_friendly_name());
-        ov::copy_runtime_info({gdn_node,
-                               pm.at(add).get_node_shared_ptr(),
-                               pm.at(softplus).get_node_shared_ptr(),
-                               pm.at(mul).get_node_shared_ptr(),
-                               pm.at(sigmoid).get_node_shared_ptr()},
-                              fused);
+        ov::copy_runtime_info(
+            {
+                gdn_node,
+                pm.at(add).get_node_shared_ptr(),
+                pm.at(softplus).get_node_shared_ptr(),
+                pm.at(mul).get_node_shared_ptr(),
+                pm.at(sigmoid).get_node_shared_ptr(),
+            },
+            fused);
         ov::replace_node(gdn_node, fused);
         return true;
     };
