@@ -17,6 +17,7 @@ set(MANDATORY_UNIT_TESTS_LIBS
         "openvino::npu_logger_utils"
         "openvino_npu_common"
         "openvino::npu_ops"
+        "openvino::npu_transformations"
         "openvino_npu_vm_utils"
         "openvino_npu_compiler_adapter"
         "openvino::intel_npu_bytecode_utils"
@@ -114,6 +115,7 @@ ov_add_test_target(
             ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/npuw/moe_transformations/device_routed_moe_transform.cpp
             ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/npuw/moe_transformations/gather_to_2d_gather.cpp
             ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/npuw/moe_transformations/apply_moe_device_routed_transforms.cpp
+            ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/npuw/moe_transformations/llm_moe.cpp
             # attn
             ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/npuw/attn/attn_subgraph.cpp
             # npuw_transformations
@@ -211,6 +213,7 @@ target_sources(${TARGET_NAME} PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/npu/state_tensor_binding_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/npu/mem_ref_type_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/npu/zero_extension_query_test.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/npu/zero_interfaces_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/npu/zero_utils_strides_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/npu/command_queue_desc_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/npuw/llm_compiled_model_graph_options_test.cpp
@@ -276,6 +279,7 @@ target_sources(${TARGET_NAME} PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/npuw/lp_strided_kv_copy_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/npuw/moe_topology_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/npuw/untangle_weight_converts_test.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/transformations/shared_weights_utils_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/npuw/weights_bank_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/vm/buffer.cpp
 )

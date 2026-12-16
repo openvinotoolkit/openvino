@@ -18,6 +18,13 @@ set(CPU_FUNC_TESTS_ARM_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/utils/arm/filter_cpu_info.cpp
 )
 
+set(CPU_FUNC_TESTS_ARM64_SRCS
+    ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/instances/arm/activation.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/instances/arm/comparison.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/instances/arm/extremum.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/instances/common/eltwise_chain.cpp
+)
+
 set(CPU_FUNC_TESTS_RISCV64_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/instances/riscv64/eltwise.cpp
     ${CMAKE_CURRENT_LIST_DIR}/utils/riscv64/filter_cpu_info.cpp
@@ -55,6 +62,8 @@ set(CPU_FUNC_TESTS_CUSTOM_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/classes/extremum.hpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/classes/grid_sample.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/classes/grid_sample.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/classes/grouped_matmul.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/classes/grouped_matmul.hpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/classes/identity.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/classes/identity.hpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/classes/interpolate.cpp
@@ -217,7 +226,9 @@ set(CPU_FUNC_TESTS_CUSTOM_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/add_convert_to_reorder.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/align_matmul_input_ranks.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/any_layout.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/avg_pool_fake_quantize.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/broadcast_eltwise.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/broadcast_tile_single_channel.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/concat_const_inplace.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/concat_conv_sum_inplace.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/concat_multiple_query_sdp.cpp
@@ -292,6 +303,7 @@ set(CPU_FUNC_TESTS_X64_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/classes/sparse_sdpa.hpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/classes/sparse_pa.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/classes/sparse_pa.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/instances/common/eltwise_chain.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/x64/gated_residual.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/x64/selective_ssm_jit.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/include/qsa_indexer.hpp
@@ -306,7 +318,7 @@ set(CPU_FUNC_TESTS_X64_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/instances/x64/convolution.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/instances/x64/eltwise.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/instances/x64/grid_sample.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/instances/x64/grouped_matmul_compressed.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/instances/x64/grouped_matmul.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/instances/x64/interpolate.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/instances/x64/matmul.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/instances/x64/mlas/matmul.cpp
@@ -787,7 +799,9 @@ set(TMP_LIST_OF_COMMON_SUBGRAPH_TESTS
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/add_convert_to_reorder.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/align_matmul_input_ranks.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/any_layout.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/avg_pool_fake_quantize.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/broadcast_eltwise.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/broadcast_tile_single_channel.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/concat_const_inplace.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/concat_conv_sum_inplace.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/concat_multiple_query_sdp.cpp
@@ -899,6 +913,12 @@ if(X86_64)
     list(APPEND CPU_FUNC_TESTS_SRCS ${CPU_FUNC_TESTS_X64_SRCS})
 else()
     list(APPEND CPU_FUNC_TESTS_CHECK_SOURCES_EXCLUDE_FILES ${CPU_FUNC_TESTS_X64_SRCS})
+endif()
+
+if(AARCH64)
+    list(APPEND CPU_FUNC_TESTS_SRCS ${CPU_FUNC_TESTS_ARM64_SRCS})
+else()
+    list(APPEND CPU_FUNC_TESTS_CHECK_SOURCES_EXCLUDE_FILES ${CPU_FUNC_TESTS_ARM64_SRCS})
 endif()
 
 if(ARM OR AARCH64)
