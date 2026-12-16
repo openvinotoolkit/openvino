@@ -22,6 +22,9 @@ struct PagedCausalConv1DRef : public ImplementationManager {
 
     [[nodiscard]] bool validate_impl(const program_node& node) const override {
         assert(node.is_type<paged_causal_conv1d>());
+        if (node.has_fused_primitives()) {
+            return false;
+        }
         static constexpr std::array supported_fmts = {
             format::bfyx,
         };

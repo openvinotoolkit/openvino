@@ -5,6 +5,8 @@
 #include "ocl_stream.hpp"
 
 #include <cassert>
+#include <cstdint>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <cstdio>
@@ -81,10 +83,122 @@ cl_int set_kernel_arg(ocl_kernel_type& kernel, uint32_t idx, const cldnn::memory
     return kernel.setArg(idx, buf);
 }
 
-void set_arguments_impl(ocl_kernel_type& kernel, const arguments_desc& args, const kernel_arguments_data& data) {
+void set_arguments_impl(ocl_kernel_type& kernel,
+                        const arguments_desc& args,
+                        const kernel_arguments_data& data,
+                        std::vector<ocl_kernel::BoundArg>& bound_args,
+                        bool allow_shadow) {
     using args_t = argument_desc::Types;
     using scalar_t = scalar_desc::Types;
+    using BoundArg = ocl_kernel::BoundArg;
+    if (bound_args.size() < args.size()) {
+        bound_args.resize(args.size());
+    }
     for (uint32_t i = 0; i < static_cast<uint32_t>(args.size()); i++) {
+        auto& bound = bound_args[i];
+        BoundArg candidate;
+        const auto capture_memory = [&](const memory::cptr& mem) {
+            if (!mem || !memory_capabilities::is_usm_type(mem->get_allocation_type())) {
+                return;
+            }
+            const auto* usm_mem = dynamic_cast<const ocl::gpu_usm*>(mem.get());
+            if (!usm_mem) {
+                return;
+            }
+            const auto& buffer = usm_mem->get_buffer();
+            candidate.kind = BoundArg::Kind::USM_PTR;
+            candidate.size = static_cast<uint8_t>(sizeof(void*));
+            candidate.alloc_id = buffer.alloc_id();
+            candidate.bits = reinterpret_cast<uint64_t>(buffer.get());
+        };
+        const auto capture_scalar = [&](auto value) {
+            candidate.kind = BoundArg::Kind::SCALAR;
+            candidate.size = static_cast<uint8_t>(sizeof(value));
+            std::memcpy(&candidate.bits, &value, sizeof(value));
+        };
+
+        switch (args[i].t) {
+        case args_t::INPUT:
+            if (args[i].index < data.inputs.size()) {
+                capture_memory(data.inputs[args[i].index]);
+            }
+            break;
+        case args_t::INPUT_OF_FUSED_PRIMITIVE:
+            if (args[i].index < data.fused_op_inputs.size()) {
+                capture_memory(data.fused_op_inputs[args[i].index]);
+            }
+            break;
+        case args_t::INTERNAL_BUFFER:
+            if (args[i].index < data.intermediates.size()) {
+                capture_memory(data.intermediates[args[i].index]);
+            }
+            break;
+        case args_t::OUTPUT:
+            if (args[i].index < data.outputs.size()) {
+                capture_memory(data.outputs[args[i].index]);
+            }
+            break;
+        case args_t::WEIGHTS:
+            capture_memory(data.weights);
+            break;
+        case args_t::BIAS:
+            capture_memory(data.bias);
+            break;
+        case args_t::WEIGHTS_ZERO_POINTS:
+            capture_memory(data.weights_zero_points);
+            break;
+        case args_t::ACTIVATIONS_ZERO_POINTS:
+            capture_memory(data.activations_zero_points);
+            break;
+        case args_t::COMPENSATION:
+            capture_memory(data.compensation);
+            break;
+        case args_t::SCALE_TABLE:
+            capture_memory(data.scale_table);
+            break;
+        case args_t::SLOPE:
+            capture_memory(data.slope);
+            break;
+        case args_t::SCALAR:
+            if (data.scalars && args[i].index < data.scalars->size()) {
+                const auto& scalar = (*data.scalars)[args[i].index];
+                switch (scalar.t) {
+                case scalar_t::UINT8: capture_scalar(scalar.v.u8); break;
+                case scalar_t::UINT16: capture_scalar(scalar.v.u16); break;
+                case scalar_t::UINT32: capture_scalar(scalar.v.u32); break;
+                case scalar_t::UINT64: capture_scalar(scalar.v.u64); break;
+                case scalar_t::INT8: capture_scalar(scalar.v.s8); break;
+                case scalar_t::INT16: capture_scalar(scalar.v.s16); break;
+                case scalar_t::INT32: capture_scalar(scalar.v.s32); break;
+                case scalar_t::INT64: capture_scalar(scalar.v.s64); break;
+                case scalar_t::FLOAT32: capture_scalar(scalar.v.f32); break;
+                case scalar_t::FLOAT64: capture_scalar(scalar.v.f64); break;
+                default: break;
+                }
+            }
+            break;
+        case args_t::CELL:
+            capture_memory(data.cell);
+            break;
+        case args_t::SHAPE_INFO:
+            capture_memory(data.shape_info);
+            break;
+        case args_t::LOCAL_MEMORY_SIZE:
+            if (data.local_memory_args && args[i].index < data.local_memory_args->size() && data.local_memory_args->at(args[i].index)) {
+                candidate.kind = BoundArg::Kind::LOCAL_SIZE;
+                candidate.size = static_cast<uint8_t>(sizeof(uint32_t));
+                candidate.bits = data.local_memory_args->at(args[i].index);
+            }
+            break;
+        default:
+            break;
+        }
+
+        if (allow_shadow && candidate.kind != BoundArg::Kind::NONE && bound.kind == candidate.kind && bound.size == candidate.size &&
+            bound.alloc_id == candidate.alloc_id && bound.bits == candidate.bits) {
+            continue;
+        }
+
         cl_int status = CL_INVALID_ARG_VALUE;
         switch (args[i].t) {
         case args_t::INPUT:
@@ -194,9 +308,11 @@ void set_arguments_impl(ocl_kernel_type& kernel, const arguments_desc& args, con
         }
 
         if (status != CL_SUCCESS) {
+            bound = BoundArg{};
             throw std::runtime_error("Error set arg " + std::to_string(i) + ", kernel: " + kernel.getInfo<CL_KERNEL_FUNCTION_NAME>() +
                                      ", error code: " + std::to_string(status) + "\n");
         }
+        bound = candidate;
     }
 }
 
@@ -278,10 +394,12 @@ void ocl_stream::set_arguments(kernel& kernel, const kernel_arguments_desc& args
     auto& ocl_kernel = downcast<ocl::ocl_kernel>(kernel);
 
     auto& kern = ocl_kernel.get_handle();
+    auto& bound_args = ocl_kernel.get_bound_args();
+    const bool allow_shadow = (get_recorder() == nullptr);
 
     try {
         GPU_DEBUG_TRACE_DETAIL << "Set arguments for primitive: " << args_desc.layerID << " (" << kernel.get_id() << " = " << kern.get() << ")\n";
-        set_arguments_impl(kern, args_desc.arguments, args);
+        set_arguments_impl(kern, args_desc.arguments, args, bound_args, allow_shadow);
     } catch (const cl::Error& err) {
         OPENVINO_THROW(OCL_ERR_MSG_FMT(err));
     }

@@ -17,7 +17,8 @@ public:
     ParamsKey GetSupportedKey() const override;
     std::vector<FusedOpType> GetSupportedFusedOps() const override {
         return {
-            FusedOpType::ACTIVATION
+            FusedOpType::ACTIVATION,
+            FusedOpType::ELTWISE,
         };
     }
 

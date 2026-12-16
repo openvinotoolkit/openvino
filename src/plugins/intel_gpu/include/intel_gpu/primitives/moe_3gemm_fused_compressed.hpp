@@ -137,13 +137,51 @@ struct moe_3gemm_fused_compressed : public primitive_base<moe_3gemm_fused_compre
                                const MOECompressed::Config& config,
                                const std::vector<size_t>& weight_bin_offsets = {},
                                const std::filesystem::path& weights_path = {},
-                               size_t lru_expert_num = 0)
+                               size_t lru_expert_num = 0,
+                               bool is_gemm2_bias_swiglu_clamp = false)
         : primitive_base(id, inputs, 1, {optional_data_type()}),
           _config(config),
-          _otd{weight_bin_offsets, weights_path, lru_expert_num} {}
+          _otd{weight_bin_offsets, weights_path, lru_expert_num},
+          _is_gemm2_bias_swiglu_clamp(is_gemm2_bias_swiglu_clamp) {}
 
     MOECompressed::Config _config;
     moe_otd_descriptor _otd;
+    bool _is_gemm2_bias_swiglu_clamp = false;
+
+    static bool same_config(const MOECompressed::Config& lhs, const MOECompressed::Config& rhs) {
+        return lhs.expert_type == rhs.expert_type && lhs.expert_alpha == rhs.expert_alpha &&
+               lhs.expert_beta == rhs.expert_beta && lhs.gate_idx == rhs.gate_idx &&
+               lhs.activation_type == rhs.activation_type && lhs.hidden_size == rhs.hidden_size &&
+               lhs.inter_size == rhs.inter_size && lhs.num_expert == rhs.num_expert &&
+               lhs.num_shared_expert == rhs.num_shared_expert && lhs.top_k == rhs.top_k &&
+               lhs.group_size == rhs.group_size && lhs.has_batch_dim == rhs.has_batch_dim && lhs.has_zp == rhs.has_zp &&
+               lhs.out_type == rhs.out_type && lhs.scale_factor == rhs.scale_factor;
+    }
+
+    size_t hash() const override {
+        size_t seed = primitive::hash();
+        seed = hash_combine(seed, static_cast<int>(_config.expert_type));
+        seed = hash_combine(seed, _config.expert_alpha);
+        seed = hash_combine(seed, _config.expert_beta);
+        seed = hash_combine(seed, _config.gate_idx);
+        seed = hash_combine(seed, static_cast<int>(_config.activation_type));
+        seed = hash_combine(seed, _config.hidden_size);
+        seed = hash_combine(seed, _config.inter_size);
+        seed = hash_combine(seed, _config.num_expert);
+        seed = hash_combine(seed, _config.num_shared_expert);
+        seed = hash_combine(seed, _config.top_k);
+        seed = hash_combine(seed, _config.group_size);
+        seed = hash_combine(seed, _config.has_batch_dim);
+        seed = hash_combine(seed, _config.has_zp);
+        seed = hash_combine(seed, _config.out_type.hash());
+        seed = hash_combine(seed, _config.scale_factor.has_value());
+        if (_config.scale_factor.has_value()) {
+            seed = hash_combine(seed, _config.scale_factor.value());
+        }
+        seed = hash_combine(seed, _otd.lru_expert_num);
+        seed = hash_combine(seed, _is_gemm2_bias_swiglu_clamp);
+        return seed;
+    }
 
     bool operator==(const primitive& rhs) const override {
         if (!compare_common_params(rhs)) {
@@ -152,19 +190,22 @@ struct moe_3gemm_fused_compressed : public primitive_base<moe_3gemm_fused_compre
 
         auto rhs_casted = downcast<const moe_3gemm_fused_compressed>(rhs);
 
-        return std::memcmp(&_config, &rhs_casted._config, sizeof(_config)) == 0 && _otd == rhs_casted._otd;
+        return same_config(_config, rhs_casted._config) && _otd == rhs_casted._otd &&
+               _is_gemm2_bias_swiglu_clamp == rhs_casted._is_gemm2_bias_swiglu_clamp;
     }
 
     void save(BinaryOutputBuffer& ob) const override {
         primitive_base<moe_3gemm_fused_compressed>::save(ob);
         ob << make_data(&_config, sizeof(_config));
         _otd.save(ob);
+        ob << _is_gemm2_bias_swiglu_clamp;
     }
 
     void load(BinaryInputBuffer& ib) override {
         primitive_base<moe_3gemm_fused_compressed>::load(ib);
         ib >> make_data(&_config, sizeof(_config));
         _otd.load(ib);
+        ib >> _is_gemm2_bias_swiglu_clamp;
     }
 };
 

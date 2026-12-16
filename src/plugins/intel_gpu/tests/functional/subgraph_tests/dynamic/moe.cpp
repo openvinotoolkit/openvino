@@ -184,13 +184,13 @@ protected:
             // GEMM3: gate, up, down → 3 GatherMatmul ops; GEMM2: fused gate_up + down → 2.
             ov::test::CheckNumberOfNodesWithType(compiledModel, "gather_matmul", pattern_type == MoePatternType::GEMM3 ? 3 : 2);
         } else {
-            // GEMM3 → single fused moe_3gemm_fused_compressed; GEMM2 → gate_up + down = 2 moe_gemm ops.
-            ov::test::CheckNumberOfNodesWithType(compiledModel,
-                                                 pattern_type == MoePatternType::GEMM3 ? "moe_3gemm_fused_compressed" : "moe_gemm",
-                                                 pattern_type == MoePatternType::GEMM3 ? 1 : 2);
+            ov::test::CheckNumberOfNodesWithType(compiledModel, "moe_3gemm_fused_compressed", 1);
+            ov::test::CheckNumberOfNodesWithType(compiledModel, "moe_gemm", 0);
+        }
+        if (!force_gather_matmul) {
+            ov::test::CheckNumberOfNodesWithType(compiledModel, "moe_router_fused", 1);
         }
         if (pattern_type == MoePatternType::GEMM3) {
-            ov::test::CheckNumberOfNodesWithType(compiledModel, "moe_router_fused", 1);
             // Additional check to make sure that there are no extra scales on the routing path
             // Even if the original model has this scale, FuseMoERouterScale pass must fuse it into the MOECompressed op
             if (!force_gather_matmul) {
