@@ -1068,7 +1068,6 @@ TEST_P(moe_3gemm_compressed_gpu_random, moe_accuracy_test_random) {
         return mem;
     };
 
-
     auto create_f16_tensor = [&](const std::vector<ov::float16>& values, int64_t b, int64_t f, int64_t y, int64_t x) {
         auto mem = engine.allocate_memory({data_types::f16, format::bfyx, {b, f, y, x}});
         set_values(mem, values);
@@ -1298,8 +1297,7 @@ TEST_P(moe_3gemm_compressed_gpu_random, moe_accuracy_test_random) {
 
 INSTANTIATE_TEST_SUITE_P(smoke,
                          moe_3gemm_compressed_gpu_random,
-                         ::testing::Combine(::testing::Values(cldnn::MoERouterFused::RoutingType::SOFTMAX,
-                                                              cldnn::MoERouterFused::RoutingType::SIGMOID_BIAS),
+                         ::testing::Combine(::testing::Values(cldnn::MoERouterFused::RoutingType::SOFTMAX, cldnn::MoERouterFused::RoutingType::SIGMOID_BIAS),
                                             ::testing::Values(Moe3GemmTestParams{1, true, 128, 256, 4, 2, 128},
                                                               Moe3GemmTestParams{16, true, 128, 256, 4, 2, 128},
                                                               Moe3GemmTestParams{1, false, 128, 256, 4, 2, 128},
@@ -1343,8 +1341,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_sub128_group_size,
 // Explicit threshold=32 on seq_len=8 keeps exercising exec_batched_gemv above the Xe2+ default threshold (5).
 INSTANTIATE_TEST_SUITE_P(smoke_batched_gemv_mtp,
                          moe_3gemm_compressed_gpu_random,
-                         ::testing::Combine(::testing::Values(cldnn::MoERouterFused::RoutingType::SOFTMAX,
-                                                              cldnn::MoERouterFused::RoutingType::SIGMOID_BIAS),
+                         ::testing::Combine(::testing::Values(cldnn::MoERouterFused::RoutingType::SOFTMAX, cldnn::MoERouterFused::RoutingType::SIGMOID_BIAS),
                                             ::testing::Values(Moe3GemmTestParams{2, true, 128, 256, 4, 2, 128},
                                                               Moe3GemmTestParams{4, true, 128, 256, 4, 2, 128},
                                                               Moe3GemmTestParams{8, true, 128, 256, 4, 2, 128}.with_gemv_threshold(32),
@@ -1363,8 +1360,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_batched_gemv_mtp,
 // The mlp_reduce local size must divide hidden_size; some drivers reject non-uniform work-groups.
 INSTANTIATE_TEST_SUITE_P(smoke_batched_gemv_hidden_not_multiple_of_1024,
                          moe_3gemm_compressed_gpu_random,
-                         ::testing::Combine(::testing::Values(cldnn::MoERouterFused::RoutingType::SOFTMAX,
-                                                              cldnn::MoERouterFused::RoutingType::SIGMOID_BIAS),
+                         ::testing::Combine(::testing::Values(cldnn::MoERouterFused::RoutingType::SOFTMAX, cldnn::MoERouterFused::RoutingType::SIGMOID_BIAS),
                                             ::testing::Values(Moe3GemmTestParams{1, true, 2816, 512, 4, 2, 128},
                                                               Moe3GemmTestParams{2, true, 2816, 512, 4, 2, 128})));
 
@@ -1632,8 +1628,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_batched_gemv_mtp_shared,
 // Shared-expert variant of smoke_batched_gemv_hidden_not_multiple_of_1024 (REDUCE_COUNT = MAX_TOPK + 1).
 INSTANTIATE_TEST_SUITE_P(smoke_batched_gemv_hidden_not_multiple_of_1024_shared,
                          moe_3gemm_compressed_gpu_shared_random,
-                         ::testing::Values(Moe3GemmTestParams{1, true, 2816, 512, 4, 2, 128},
-                                           Moe3GemmTestParams{2, true, 2816, 512, 4, 2, 128}));
+                         ::testing::Values(Moe3GemmTestParams{1, true, 2816, 512, 4, 2, 128}, Moe3GemmTestParams{2, true, 2816, 512, 4, 2, 128}));
 
 TEST_P(moe_3gemm_compressed_gpu_u4, moe_accuracy_test_u4) {
     auto routing_type = GetParam();
@@ -1796,8 +1791,7 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                          ::testing::Values(cldnn::MoERouterFused::RoutingType::SOFTMAX, cldnn::MoERouterFused::RoutingType::SIGMOID_BIAS));
 
 // Symmetric quantization tests (i4/i8 weights, no zero points)
-class moe_3gemm_compressed_gpu_symmetric_random : public ::testing::TestWithParam<std::tuple<cldnn::MoERouterFused::RoutingType, Moe3GemmTestParams>> {
-};
+class moe_3gemm_compressed_gpu_symmetric_random : public ::testing::TestWithParam<std::tuple<cldnn::MoERouterFused::RoutingType, Moe3GemmTestParams>> {};
 
 TEST_P(moe_3gemm_compressed_gpu_symmetric_random, moe_accuracy_test_symmetric) {
     const auto& [routing_type, param] = GetParam();
@@ -2022,8 +2016,7 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                                                               Moe3GemmTestParams{40, true, 128, 256, 4, 2, 128, true, 0, 1, 32},
                                                               Moe3GemmTestParams{40, true, 128, 256, 4, 2, 128, true, 0, 1, 0},
                                                               Moe3GemmTestParams{40, true, 128, 256, 4, 2, 128, true, 0, 1, 128, 64},
-                                                              Moe3GemmTestParams{40, true, 128, 256, 4, 2, 128, true, 0, 1, UINT64_MAX, UINT64_MAX,
-                                                                                 40})));
+                                                              Moe3GemmTestParams{40, true, 128, 256, 4, 2, 128, true, 0, 1, UINT64_MAX, UINT64_MAX, 40})));
 
 // Symmetric quantization test with shared expert
 class moe_3gemm_compressed_gpu_shared_symmetric_random : public ::testing::TestWithParam<Moe3GemmTestParams> {};
@@ -2276,8 +2269,7 @@ struct expert_mask_test_result {
     std::vector<std::vector<int>> topk;
 };
 
-void build_expert_mask_cpu(const int32_t* topk_id_buf, int max_tokens, int max_topk, int max_expert_num,
-                           expert_mask_test_result& result) {
+void build_expert_mask_cpu(const int32_t* topk_id_buf, int max_tokens, int max_topk, int max_expert_num, expert_mask_test_result& result) {
     result.pred_flag.assign(max_expert_num, 0);
     result.batch.assign(max_expert_num, {});
     result.topk.assign(max_expert_num, {});
