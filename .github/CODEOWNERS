@@ -37,6 +37,16 @@
 /src/core/src/pattern/ @openvinotoolkit/openvino-ie-transformations-maintainers
 /src/core/include/openvino/pass/ @openvinotoolkit/openvino-ie-transformations-maintainers
 
+# OpenVINO Operators
+/src/core/include/openvino/op/ @openvinotoolkit/openvino-operators
+/src/core/src/op/ @openvinotoolkit/openvino-operators
+/src/core/shape_inference/ @openvinotoolkit/openvino-operators
+/src/core/reference/ @openvinotoolkit/openvino-operators
+/src/core/include/openvino/opsets/ @openvinotoolkit/openvino-operators
+/src/core/dev_api/openvino/op/ @openvinotoolkit/openvino-operators
+/src/common/transformations/include/ov_ops/ @openvinotoolkit/openvino-operators
+/src/common/transformations/src/ov_ops/ @openvinotoolkit/openvino-operators
+
 # OpenVINO Samples:
 /samples/c/ @openvinotoolkit/openvino-samples-maintainers @openvinotoolkit/openvino-c-api-maintainers
 /samples/cpp/  @openvinotoolkit/openvino-samples-maintainers @openvinotoolkit/openvino-maintainers
@@ -123,6 +133,7 @@
 /docs/openvino-extensibility/ @openvinotoolkit/openvino-docs-maintainers @openvinotoolkit/openvino-ie-maintainers
 /docs/snippets/ @openvinotoolkit/openvino-docs-maintainers @openvinotoolkit/openvino-ie-maintainers
 /docs/articles_en/assets/snippets/ @openvinotoolkit/openvino-docs-maintainers @openvinotoolkit/openvino-ie-maintainers
+/docs/articles_en/documentation/openvino-ir-format/operation-sets/ @openvinotoolkit/openvino-docs-maintainers @openvinotoolkit/openvino-operators
 /docs/openvino-workflow/running-inference/inference-devices-and-modes/cpu-device.rst @openvinotoolkit/openvino-docs-maintainers @openvinotoolkit/openvino-ie-cpu-maintainers
 /docs/openvino-workflow/running-inference/inference-devices-and-modes/cpu-device/ @openvinotoolkit/openvino-docs-maintainers @openvinotoolkit/openvino-ie-cpu-maintainers
 /docs/openvino-workflow/running-inference/inference-devices-and-modes/gpu-device.rst @openvinotoolkit/openvino-docs-maintainers @openvinotoolkit/openvino-ie-gpu-maintainers
