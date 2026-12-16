@@ -2740,6 +2740,54 @@ TEST(TransformationTests, ConvertPrecisionExplicitConvertsSingleNodeMultipleOutp
     ASSERT_EQ("split.2", results[2]->get_input_node_ptr(0)->get_friendly_name());
 }
 
+TEST(TransformationTests, ConvertPrecisionKeepsSensitiveInvariantLoopInputInFP32) {
+    const Shape shape{1, 1};
+    auto data = make_shared<v0::Parameter>(element::f32, shape);
+    auto body_data = make_shared<v0::Parameter>(element::f32, shape);
+    auto scale = v0::Constant::create(element::f32, Shape{}, {0.0001f});
+    auto scaled = make_shared<v1::Multiply>(body_data, scale);
+    auto exp = make_shared<v0::Exp>(scaled);
+    auto axis = v0::Constant::create(element::i64, Shape{1}, {1});
+    auto sum = make_shared<v1::ReduceSum>(exp, axis, true);
+    auto condition = v0::Constant::create(element::boolean, Shape{}, {true});
+    auto body = make_shared<Model>(OutputVector{condition, sum}, ParameterVector{body_data});
+    auto trip_count = v0::Constant::create(element::i64, Shape{}, {1});
+    auto loop = make_shared<opset10::Loop>(trip_count, condition);
+    loop->set_function(body);
+    loop->set_special_body_ports({-1, 0});
+    loop->set_invariant_input(body_data, data);
+
+    auto ordinary_consumer = make_shared<v0::Relu>(data);
+    auto model = make_shared<Model>(OutputVector{loop->get_iter_value(body->get_results()[1]), ordinary_consumer},
+                                    ParameterVector{data});
+    pass::Manager manager;
+    manager.register_pass<pass::ConvertPrecision>(precisions_map{{element::f32, element::f16}},
+                                                  type_to_fuse_map{},
+                                                  true,
+                                                  false);
+    manager.run_passes(model);
+
+    EXPECT_EQ(loop->get_input_element_type(2), element::f32);
+    EXPECT_EQ(body_data->get_element_type(), element::f32);
+    EXPECT_EQ(ordinary_consumer->get_input_element_type(0), element::f16);
+
+    const auto check_output = [&](float value, float expected, float tolerance) {
+        SCOPED_TRACE(value);
+        Tensor input(element::f32, shape);
+        input.data<float>()[0] = value;
+        TensorVector outputs;
+        for (const auto& output : model->outputs()) {
+            outputs.emplace_back(output.get_element_type(), output.get_shape());
+        }
+        ASSERT_TRUE(model->evaluate(outputs, TensorVector{input}));
+        ASSERT_EQ(outputs[0].get_element_type(), element::f32);
+        EXPECT_NEAR(outputs[0].data<const float>()[0], expected, tolerance);
+    };
+    check_output(70000.f, 1096.63f, 1.f);
+    // Rounding the input to 20496 gives 7.765625 instead of about 7.76172.
+    check_output(20490.f, 7.76014f, 0.002f);
+}
+
 TEST(TransformationTests, ConvertPrecisionExplicitConvertsMultiSubgraphs) {
     shared_ptr<Model> model, model_ref;
     pass::Manager manager;
