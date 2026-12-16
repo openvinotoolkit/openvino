@@ -181,21 +181,21 @@ static ov::OutputVector gated_args(const GdnInputs& in, const ov::Output<ov::Nod
 
 TEST(PagedGatedDeltaNetGatedValidation, ValidInputs) {
     auto in = make_inputs();
-    EXPECT_NO_THROW(std::make_shared<ov::intel_gpu::op::PagedGatedDeltaNetGated>(gated_args(in, to_heads(in.a), to_heads(in.b)), true, 1e-6F, 1e-6F));
+    EXPECT_NO_THROW((void)std::make_shared<ov::intel_gpu::op::PagedGatedDeltaNetGated>(gated_args(in, to_heads(in.a), to_heads(in.b)), true, 1e-6F, 1e-6F));
 }
 
 // The raw gate and beta projections are floating-point
 TEST(PagedGatedDeltaNetGatedValidation, IntegerGateRejected) {
     auto in = make_inputs();
     auto gate = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::PartialShape{-1, heads});
-    EXPECT_THROW(std::make_shared<ov::intel_gpu::op::PagedGatedDeltaNetGated>(gated_args(in, gate, to_heads(in.b)), true, 1e-6F, 1e-6F),
+    EXPECT_THROW((void)std::make_shared<ov::intel_gpu::op::PagedGatedDeltaNetGated>(gated_args(in, gate, to_heads(in.b)), true, 1e-6F, 1e-6F),
                  ov::NodeValidationFailure);
 }
 
 TEST(PagedGatedDeltaNetGatedValidation, IntegerBetaRejected) {
     auto in = make_inputs();
     auto beta = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::PartialShape{-1, heads});
-    EXPECT_THROW(std::make_shared<ov::intel_gpu::op::PagedGatedDeltaNetGated>(gated_args(in, to_heads(in.a), beta), true, 1e-6F, 1e-6F),
+    EXPECT_THROW((void)std::make_shared<ov::intel_gpu::op::PagedGatedDeltaNetGated>(gated_args(in, to_heads(in.a), beta), true, 1e-6F, 1e-6F),
                  ov::NodeValidationFailure);
 }
 
@@ -205,14 +205,14 @@ TEST(PagedGatedDeltaNetGatedValidation, GateBiasOfAnotherTypeRejected) {
     auto args = gdn_args(in, to_heads(in.a), to_heads(in.b));
     args.push_back(ov::op::v0::Constant::create(ov::element::f32, per_head, std::vector<float>{0.5F, -0.25F, 1.0F, 0.0F}));
     args.push_back(scale_const());
-    EXPECT_THROW(std::make_shared<ov::intel_gpu::op::PagedGatedDeltaNetGated>(args, true, 1e-6F, 1e-6F), ov::NodeValidationFailure);
+    EXPECT_THROW((void)std::make_shared<ov::intel_gpu::op::PagedGatedDeltaNetGated>(args, true, 1e-6F, 1e-6F), ov::NodeValidationFailure);
 }
 
 // The index inputs (subsequence begins, block indices, ...) are i32, as for PagedGatedDeltaNet
 TEST(PagedGatedDeltaNetGatedValidation, IndexInputOfAnotherTypeRejected) {
     auto in = make_inputs();
     in.others[4] = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{-1});
-    EXPECT_THROW(std::make_shared<ov::intel_gpu::op::PagedGatedDeltaNetGated>(gated_args(in, to_heads(in.a), to_heads(in.b)), true, 1e-6F, 1e-6F),
+    EXPECT_THROW((void)std::make_shared<ov::intel_gpu::op::PagedGatedDeltaNetGated>(gated_args(in, to_heads(in.a), to_heads(in.b)), true, 1e-6F, 1e-6F),
                  ov::NodeValidationFailure);
 }
 
@@ -220,7 +220,7 @@ TEST(PagedGatedDeltaNetGatedValidation, IndexInputOfAnotherTypeRejected) {
 TEST(PagedGatedDeltaNetGatedValidation, ValueWithoutHeadAxisRejected) {
     auto in = make_inputs();
     in.others[2] = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1});
-    EXPECT_THROW(std::make_shared<ov::intel_gpu::op::PagedGatedDeltaNetGated>(gated_args(in, to_heads(in.a), to_heads(in.b)), true, 1e-6F, 1e-6F),
+    EXPECT_THROW((void)std::make_shared<ov::intel_gpu::op::PagedGatedDeltaNetGated>(gated_args(in, to_heads(in.a), to_heads(in.b)), true, 1e-6F, 1e-6F),
                  ov::NodeValidationFailure);
 }
 

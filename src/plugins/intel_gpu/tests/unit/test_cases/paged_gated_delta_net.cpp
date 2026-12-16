@@ -259,7 +259,8 @@ struct paged_gated_delta_net_gpu_test : public ::testing::TestWithParam<paged_ga
         auto query = rg.generate_random_1d<T>(q_mem->count(), -1, 1, 1024);
         auto key = rg.generate_random_1d<T>(k_mem->count(), -1, 1, 256);
         auto value = rg.generate_random_1d<T>(v_mem->count(), -1, 1, 256);
-        auto gate = rg.generate_random_1d<T>(gate_mem->count(), -1, 1, 256);
+        // The log decay: exp(gate) is at most 1, as with the fused gate (gate_scale <= 0, softplus >= 0), so the state stays bounded
+        auto gate = rg.generate_random_1d<T>(gate_mem->count(), -1, 0, 256);
         auto beta = rg.generate_random_1d<T>(beta_mem->count(), 0, 1, 256);
         // fused_gate: the inputs hold a and b, the reference takes gate = scale * softplus(a + bias) and beta = sigmoid(b)
         auto gate_bias = rg.generate_random_1d<T>(v_heads, -1, 1, 256);
@@ -381,8 +382,10 @@ struct paged_gated_delta_net_gpu_test : public ::testing::TestWithParam<paged_ga
                       head_size,
                       ref_output);
 
+        // f16 rounds to a relative step of up to 2^-10, so one ulp of a value of 128 or more (0.125) is more than the 5e-4 relative
+        // part alone: the tolerance allows two ulps there
         const float atol = std::is_same<T, ov::float16>::value ? 4e-2f : 1e-3f;
-        const float rtol = std::is_same<T, ov::float16>::value ? 5e-4f : 1e-5f;
+        const float rtol = std::is_same<T, ov::float16>::value ? 2e-3f : 1e-5f;
 
         {
             cldnn::mem_lock<T, mem_lock_type::read> out_lock(out_mem, get_test_stream());
@@ -390,6 +393,7 @@ struct paged_gated_delta_net_gpu_test : public ::testing::TestWithParam<paged_ga
             for (size_t i = 0; i < ref_output.size(); i++) {
                 const float actual = static_cast<float>(out_lock[i]);
                 const float expected = static_cast<float>(ref_output[i]);
+                ASSERT_TRUE(std::isfinite(expected)) << "reference overflows at output index=" << i;
                 const float tol = atol + rtol * std::abs(expected);
                 ASSERT_LE(std::abs(actual - expected), tol) << " at output index=" << i;
             }
@@ -401,6 +405,7 @@ struct paged_gated_delta_net_gpu_test : public ::testing::TestWithParam<paged_ga
             for (size_t i = 0; i < ref_state.size(); i++) {
                 const float actual = static_cast<float>(state_lock[i]);
                 const float expected = static_cast<float>(ref_state[i]);
+                ASSERT_TRUE(std::isfinite(expected)) << "reference overflows at state index=" << i;
                 const float tol = atol + rtol * std::abs(expected);
                 ASSERT_LE(std::abs(actual - expected), tol) << " at state index=" << i;
             }
