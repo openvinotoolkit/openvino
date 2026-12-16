@@ -2,18 +2,20 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include "intel_gpu/plugin/remote_context.hpp"
+
+#include <memory>
+
+#include "intel_gpu/plugin/remote_tensor.hpp"
+#include "intel_gpu/plugin/usm_host_tensor.hpp"
+#include "intel_gpu/runtime/device_query.hpp"
+#include "intel_gpu/runtime/itt.hpp"
+#include "intel_gpu/runtime/utils.hpp"
+#include "openvino/core/memory_util.hpp"
 #include "openvino/runtime/intel_gpu/remote_properties.hpp"
 #include "openvino/runtime/make_tensor.hpp"
 #include "openvino/runtime/tensor.hpp"
-#include "openvino/core/memory_util.hpp"
 #include "openvino/util/mmap_object.hpp"
-#include "intel_gpu/plugin/remote_context.hpp"
-#include "intel_gpu/plugin/remote_tensor.hpp"
-#include "intel_gpu/plugin/usm_host_tensor.hpp"
-#include "intel_gpu/runtime/itt.hpp"
-#include "intel_gpu/runtime/device_query.hpp"
-#include "intel_gpu/runtime/utils.hpp"
-#include <memory>
 
 namespace ov::intel_gpu {
 
@@ -27,7 +29,6 @@ Type extract_object(const ov::AnyMap& params, const ov::Property<Type>& p) {
     return res.as<Type>();
 }
 
-
 ov::MmapMode to_util_mmap_mode(ov::intel_gpu::AccessMode access) {
     switch (access) {
     case ov::intel_gpu::AccessMode::READ:
@@ -39,17 +40,7 @@ ov::MmapMode to_util_mmap_mode(ov::intel_gpu::AccessMode access) {
 }
 
 ContextType get_default_context_type() {
-    #ifdef OV_GPU_WITH_ZE_RT
-        return ContextType::ZE;
-    #elif defined(OV_GPU_WITH_OCL_RT)
-        return ContextType::OCL;
-    #elif defined(OV_GPU_WITH_SYCL_RT)
-        // TODO: return OCL or ZE ContextType according to the underlying SYCL backend.
-        // OCL is used as a placeholder for now.
-        return ContextType::OCL;
-    #else
-        #error "Expected OpenVINO GPU runtime macros to be defined"
-    #endif
+    return cldnn::get_default_runtime_type() == cldnn::runtime_types::ze ? ContextType::ZE : ContextType::OCL;
 }
 
 }  // namespace
@@ -59,11 +50,10 @@ RemoteContextImpl::RemoteContextImpl(const std::string& device_name, std::vector
     OPENVINO_ASSERT(devices.size() == 1, "[GPU] Currently context can be created for single device only");
     m_device = devices.front();
     m_type = get_default_context_type();
-    const auto &info = m_device->get_info();
+    const auto& info = m_device->get_info();
     if (m_type == ContextType::ZE && info.supports_leo) {
         m_type = ContextType::OCL;
-        GPU_DEBUG_INFO << "Enabled Level Zero - OpenCL interoperability for "
-            << m_device_name << " (" << info.dev_name << ")" << std::endl;
+        GPU_DEBUG_INFO << "Enabled Level Zero - OpenCL interoperability for " << m_device_name << " (" << info.dev_name << ")" << std::endl;
     }
 
     if (initialize_ctx) {
@@ -72,10 +62,8 @@ RemoteContextImpl::RemoteContextImpl(const std::string& device_name, std::vector
 }
 
 RemoteContextImpl::RemoteContextImpl(const std::map<std::string, RemoteContextImpl::Ptr>& known_contexts, const AnyMap& params) {
-#ifdef OV_GPU_WITH_SYCL_RT
-    // TODO: enable shared RemoteContext for SYCL_RT once SYCL interop is wired up.
-    OPENVINO_THROW("[GPU] Shared RemoteContext is not supported with SYCL runtime yet");
-#endif
+    const auto runtime = cldnn::get_default_runtime_type();
+    OPENVINO_ASSERT(cldnn::engine::supports_remote_context_interop(runtime), "[GPU] External GPU contexts are unsupported with ", runtime);
     gpu_handle_param context_id = nullptr;
     int ctx_device_id = 0;
     int target_tile_id = -1;
@@ -113,7 +101,8 @@ RemoteContextImpl::RemoteContextImpl(const std::map<std::string, RemoteContextIm
 
     // Always use OCL for device query
     // Query will return devices compatible with default runtime
-    cldnn::device_query ocl_device_query(cldnn::engine_types::ocl, cldnn::runtime_types::ocl, context_id, m_va_display, ctx_device_id, target_tile_id, initialize_devices);
+    cldnn::device_query
+        ocl_device_query(cldnn::engine_types::ocl, cldnn::runtime_types::ocl, context_id, m_va_display, ctx_device_id, target_tile_id, initialize_devices);
     auto device_map = ocl_device_query.get_available_devices();
     OPENVINO_ASSERT(device_map.size() == 1, "[GPU] Exactly one device expected in case of context sharing, but ", device_map.size(), " found");
 
@@ -134,29 +123,7 @@ const cldnn::engine& RemoteContextImpl::get_engine() const {
 }
 
 void RemoteContextImpl::init_properties() {
-#ifdef OV_GPU_WITH_SYCL_RT
-    // TODO: populate SYCL-backed RemoteContext properties once SYCL interop is wired up.
-    // SYCL engine exposes no OCL/ZE user-context handles; leave properties empty (RemoteTensor is blocked separately).
-    return;
-#endif
-    switch (m_type) {
-    case ContextType::OCL:
-        properties.insert(ov::intel_gpu::context_type(ov::intel_gpu::ContextType::OCL));
-        properties.insert(ov::intel_gpu::ocl_context(m_engine->get_user_context(cldnn::runtime_types::ocl)));
-        properties.insert(ov::intel_gpu::ocl_queue(m_external_queue));
-        break;
-    case ContextType::VA_SHARED:
-        properties.insert(ov::intel_gpu::context_type(ov::intel_gpu::ContextType::VA_SHARED));
-        properties.insert(ov::intel_gpu::ocl_context(m_engine->get_user_context(cldnn::runtime_types::ocl)));
-        properties.insert(ov::intel_gpu::va_device(m_va_display));
-        break;
-    case ContextType::ZE:
-        properties.insert(ov::intel_gpu::context_type(ov::intel_gpu::ContextType::ZE));
-        properties.insert(ov::intel_gpu::ocl_context(m_engine->get_user_context(cldnn::runtime_types::ze)));
-        break;
-    default:
-        OPENVINO_THROW("[GPU] Unsupported shared context type ", m_type);
-    }
+    properties = m_engine->get_remote_context_properties(m_type, m_external_queue, m_va_display);
 }
 
 const ov::AnyMap& RemoteContextImpl::get_property() const {
@@ -182,68 +149,70 @@ ov::SoPtr<ov::IRemoteTensor> RemoteContextImpl::create_tensor(const ov::element:
     if (params.empty()) {
         // user wants plugin to allocate tensor by itself and return handle
         return { create_buffer(type, shape), nullptr };
-    }  // user will supply shared object handle
-        auto mem_type = extract_object(params, ov::intel_gpu::shared_mem_type);
+    }
 
-        bool is_usm = mem_type == ov::intel_gpu::SharedMemType::USM_HOST_BUFFER ||
-                      mem_type == ov::intel_gpu::SharedMemType::USM_DEVICE_BUFFER ||
-                      mem_type == ov::intel_gpu::SharedMemType::USM_USER_BUFFER;
+    const auto runtime = m_engine->runtime_type();
+    OPENVINO_ASSERT(cldnn::engine::supports_remote_context_interop(runtime), "[GPU] External GPU tensors are unsupported with ", runtime);
+    auto mem_type = extract_object(params, ov::intel_gpu::shared_mem_type);
 
-        OPENVINO_ASSERT(!is_usm || m_engine->use_unified_shared_memory(),
-                        "[GPU] Can't create USM tensor as USM is not supported (or manually disabled) on current device");
+    bool is_usm = mem_type == ov::intel_gpu::SharedMemType::USM_HOST_BUFFER || mem_type == ov::intel_gpu::SharedMemType::USM_DEVICE_BUFFER ||
+                  mem_type == ov::intel_gpu::SharedMemType::USM_USER_BUFFER;
 
-        if (ov::intel_gpu::SharedMemType::VA_SURFACE == mem_type) {
-            check_if_shared();
-            return { reuse_surface(type, shape, params), nullptr };
+    OPENVINO_ASSERT(!is_usm || m_engine->use_unified_shared_memory(),
+                    "[GPU] Can't create USM tensor as USM is not supported (or manually disabled) on current device");
+
+    if (ov::intel_gpu::SharedMemType::VA_SURFACE == mem_type) {
+        check_if_shared();
+        return {reuse_surface(type, shape, params), nullptr};
+    }
+    if (ov::intel_gpu::SharedMemType::USM_HOST_BUFFER == mem_type) {
+        return {create_usm(type, shape, TensorType::BT_USM_HOST_INTERNAL), nullptr};
+    }
+    if (ov::intel_gpu::SharedMemType::USM_DEVICE_BUFFER == mem_type) {
+        return {create_usm(type, shape, TensorType::BT_USM_DEVICE_INTERNAL), nullptr};
+    }
+
+    TensorType tensor_type;
+    cldnn::shared_handle mem = nullptr;
+
+    if (ov::intel_gpu::SharedMemType::OCL_BUFFER == mem_type) {
+        tensor_type = TensorType::BT_BUF_SHARED;
+        mem = extract_object(params, ov::intel_gpu::mem_handle);
+    } else if (ov::intel_gpu::SharedMemType::USM_USER_BUFFER == mem_type) {
+        tensor_type = TensorType::BT_USM_SHARED;
+        mem = extract_object(params, ov::intel_gpu::mem_handle);
+    } else if (ov::intel_gpu::SharedMemType::CPU_VA == mem_type) {
+        tensor_type = TensorType::BT_CPU_VA;
+        mem = extract_object(params, ov::intel_gpu::cpu_va);
+        auto size = extract_object(params, ov::intel_gpu::cpu_va_size);
+        // cpu_va_access is optional for backward compatibility with callers that build params manually
+        auto access = ov::intel_gpu::AccessMode::READ_WRITE;
+        if (auto it = params.find(ov::intel_gpu::cpu_va_access.name()); it != params.end()) {
+            access = it->second.as<ov::intel_gpu::AccessMode>();
         }
-        if (ov::intel_gpu::SharedMemType::USM_HOST_BUFFER == mem_type) {
-            return { create_usm(type, shape, TensorType::BT_USM_HOST_INTERNAL), nullptr };
-        }
-        if (ov::intel_gpu::SharedMemType::USM_DEVICE_BUFFER == mem_type) {
-            return { create_usm(type, shape, TensorType::BT_USM_DEVICE_INTERNAL), nullptr };
-        }
-
-        TensorType tensor_type;
-        cldnn::shared_handle mem = nullptr;
-
-        if (ov::intel_gpu::SharedMemType::OCL_BUFFER == mem_type) {
-            tensor_type = TensorType::BT_BUF_SHARED;
-            mem = extract_object(params, ov::intel_gpu::mem_handle);
-        } else if (ov::intel_gpu::SharedMemType::USM_USER_BUFFER == mem_type) {
-            tensor_type = TensorType::BT_USM_SHARED;
-            mem = extract_object(params, ov::intel_gpu::mem_handle);
-        } else if (ov::intel_gpu::SharedMemType::CPU_VA == mem_type) {
-            tensor_type = TensorType::BT_CPU_VA;
-            mem = extract_object(params, ov::intel_gpu::cpu_va);
-            auto size = extract_object(params, ov::intel_gpu::cpu_va_size);
-            // cpu_va_access is optional for backward compatibility with callers that build params manually
-            auto access = ov::intel_gpu::AccessMode::READ_WRITE;
-            if (auto it = params.find(ov::intel_gpu::cpu_va_access.name()); it != params.end()) {
-                access = it->second.as<ov::intel_gpu::AccessMode>();
-            }
-            return { reuse_memory_from_cpu_va(type, shape, VirtualAddressMemory{mem, size, access}, tensor_type), nullptr };
-        } else if (ov::intel_gpu::SharedMemType::MMAPED_FILE == mem_type) {
-            const auto fd = extract_object(params, ov::intel_gpu::file_descriptor);
-            return { reuse_memory_from_file(type, shape, fd.path, fd.offset, fd.access), nullptr };
-        } else if (ov::intel_gpu::SharedMemType::OCL_IMAGE2D == mem_type) {
-            tensor_type = TensorType::BT_IMG_SHARED;
-            mem = extract_object(params, ov::intel_gpu::mem_handle);
+        return {reuse_memory_from_cpu_va(type, shape, VirtualAddressMemory{mem, size, access}, tensor_type), nullptr};
+    } else if (ov::intel_gpu::SharedMemType::MMAPED_FILE == mem_type) {
+        const auto fd = extract_object(params, ov::intel_gpu::file_descriptor);
+        return {reuse_memory_from_file(type, shape, fd.path, fd.offset, fd.access), nullptr};
+    } else if (ov::intel_gpu::SharedMemType::OCL_IMAGE2D == mem_type) {
+        tensor_type = TensorType::BT_IMG_SHARED;
+        mem = extract_object(params, ov::intel_gpu::mem_handle);
 #ifdef _WIN32
-        } else if (ov::intel_gpu::SharedMemType::DX_BUFFER == mem_type) {
-            tensor_type = TensorType::BT_DX_BUF_SHARED;
-            mem = extract_object(params, ov::intel_gpu::dev_object_handle);
-            check_if_shared();
+    } else if (ov::intel_gpu::SharedMemType::DX_BUFFER == mem_type) {
+        tensor_type = TensorType::BT_DX_BUF_SHARED;
+        mem = extract_object(params, ov::intel_gpu::dev_object_handle);
+        check_if_shared();
 #endif
-        } else if (ov::intel_gpu::SharedMemType::BUFFER_FROM_HANDLE == mem_type) {
-            tensor_type = TensorType::BT_BUF_SHARED_FROM_HANDLE;
-            const auto os_handle = extract_object(params, ov::intel_gpu::os_handle);
-            SharedBufferHandle handle{os_handle};
-            return { reuse_memory_from_handle(type, shape, handle, tensor_type), nullptr };
-        } else {
-            OPENVINO_THROW("[GPU] Unsupported shared object type ", mem_type);
-        }
+    } else if (ov::intel_gpu::SharedMemType::BUFFER_FROM_HANDLE == mem_type) {
+        tensor_type = TensorType::BT_BUF_SHARED_FROM_HANDLE;
+        const auto os_handle = extract_object(params, ov::intel_gpu::os_handle);
+        SharedBufferHandle handle{os_handle};
+        return {reuse_memory_from_handle(type, shape, handle, tensor_type), nullptr};
+    } else {
+        OPENVINO_THROW("[GPU] Unsupported shared object type ", mem_type);
+    }
 
-        return { reuse_memory(type, shape, mem, tensor_type), nullptr };
+    return {reuse_memory(type, shape, mem, tensor_type), nullptr};
 }
 
 // For external contexts we try to match underlying handles with default contexts created by plugin to find device name
@@ -303,33 +272,29 @@ std::shared_ptr<ov::IRemoteTensor> RemoteContextImpl::reuse_memory(const ov::ele
 }
 
 std::shared_ptr<ov::IRemoteTensor> RemoteContextImpl::reuse_memory_from_cpu_va(const ov::element::Type type,
-                                                                   const ov::Shape& shape,
-                                                                   VirtualAddressMemory cpu_va,
-                                                                   TensorType tensor_type) {
+                                                                               const ov::Shape& shape,
+                                                                               VirtualAddressMemory cpu_va,
+                                                                               TensorType tensor_type) {
     return std::make_shared<RemoteTensorImpl>(get_this_shared_ptr(), shape, type, tensor_type, nullptr, 0, 0, ov::intel_gpu::SharedBufferHandle{}, cpu_va);
 }
 
 std::shared_ptr<ov::IRemoteTensor> RemoteContextImpl::reuse_memory_from_handle(const ov::element::Type type,
-                                                                   const ov::Shape& shape,
-                                                                   ov::intel_gpu::SharedBufferHandle handle,
-                                                                   TensorType tensor_type) {
+                                                                               const ov::Shape& shape,
+                                                                               ov::intel_gpu::SharedBufferHandle handle,
+                                                                               TensorType tensor_type) {
     return std::make_shared<RemoteTensorImpl>(get_this_shared_ptr(), shape, type, tensor_type, nullptr, 0, 0, handle);
 }
 
 std::shared_ptr<ov::IRemoteTensor> RemoteContextImpl::reuse_memory_from_file(const ov::element::Type type,
-                                                                   const ov::Shape& shape,
-                                                                   const std::filesystem::path& file_path,
-                                                                   size_t offset,
-                                                                   ov::intel_gpu::AccessMode access) {
+                                                                             const ov::Shape& shape,
+                                                                             const std::filesystem::path& file_path,
+                                                                             size_t offset,
+                                                                             ov::intel_gpu::AccessMode access) {
     const auto byte_size = ov::util::get_memory_size_safe(type, shape);
     OPENVINO_ASSERT(byte_size, "[GPU] Cannot calculate memory size for element type ", type, " and shape ", shape);
 
     const auto alignment = ov::util::get_system_alloc_granularity();
-    OPENVINO_ASSERT(alignment != 0 && offset % alignment == 0,
-                    "[GPU] Offset ",
-                    offset,
-                    " must be a multiple of ",
-                    alignment);
+    OPENVINO_ASSERT(alignment != 0 && offset % alignment == 0, "[GPU] Offset ", offset, " must be a multiple of ", alignment);
     // Memory-map the file. The mapping is retained inside the RemoteTensorImpl so it stays
     // alive for the whole tensor lifetime (GPU wraps the host pointer via CL_MEM_USE_HOST_PTR).
     auto mapped_memory = ov::load_mmap_object(file_path, offset, *byte_size, to_util_mmap_mode(access));

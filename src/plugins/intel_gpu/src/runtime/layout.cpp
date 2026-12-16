@@ -4,14 +4,15 @@
 
 #include "intel_gpu/runtime/layout.hpp"
 
+#include <algorithm>
 #include <list>
 #include <vector>
-#include <algorithm>
-#include "openvino/core/dimension.hpp"
-#include "openvino/core/partial_shape.hpp"
-#include "intel_gpu/runtime/utils.hpp"
 
 #include "intel_gpu/runtime/debug_configuration.hpp"
+#include "intel_gpu/runtime/utils.hpp"
+#include "openvino/core/dimension.hpp"
+#include "openvino/core/memory_util.hpp"
+#include "openvino/core/partial_shape.hpp"
 
 namespace cldnn {
 
@@ -466,6 +467,17 @@ size_t layout::get_linear_size() const {
         std::multiplies<size_t>());
 
     return total;
+}
+
+size_t layout::bytes_count() const {
+    const auto bytes = ov::util::get_memory_size_safe(ov::element::Type(data_type), get_linear_size());
+    OPENVINO_ASSERT(bytes.has_value(), "[GPU] Layout byte size exceeds the supported range");
+    if (format == cldnn::format::custom) {
+        const auto desc_size = format.traits().desc_size;
+        OPENVINO_ASSERT(desc_size > 0, "[GPU] Invalid layout descriptor size: ", desc_size);
+        return std::max(*bytes, desc_size);
+    }
+    return *bytes;
 }
 
 layout layout::with_padding(padding const& padd) const {
