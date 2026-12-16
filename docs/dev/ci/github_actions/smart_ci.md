@@ -336,6 +336,9 @@ Build:
 This approach works because skipped checks are processed as successful by GitHub. They do not block
 the merge, unlike required workflows skipped by path filtering.
 
+Include overlapping component labels in the skip list when the workflow should skip both. For example,
+an NPUW-only change can receive both `NPU` and `NPUW`, so workflows that skip NPU-only changes list both.
+
 Smart CI also has a shared file allowlist for agentic workflow and rerunner automation in
 [`smart_ci.py`](../../../../.github/actions/smart-ci/smart_ci.py). It covers gh-aw sources, generated
 locks, shared fragments, action configuration, CI Doctor schemas, safe-output scripts, the rerunner

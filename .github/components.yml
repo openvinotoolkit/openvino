@@ -65,6 +65,10 @@ NPU:
   revalidate: []
   build: []
 
+NPUW:
+  revalidate:
+    - NPU
+
 HETERO:
   revalidate:
     - Python_API
