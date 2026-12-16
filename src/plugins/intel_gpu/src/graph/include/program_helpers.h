@@ -156,7 +156,7 @@ struct onednn_eltwise_fusing_helpers {
     static void for_eltwise(const program_node& conv_node, eltwise_mode mode,
                             std::function<void(const program_node&, const fused_primitive_desc&)> func);
     // exact: the authoritative predicate S (the freeze, basic_memory_dependencies, get_reused_eltwmem_idx).
-    // guard_superset: the pre-F10/F11 predicate, a superset of exact (exact = guard_superset && !F10 && !F11), used by the
+    // guard_superset: the predicate without the exact-only clauses (F10, F11, F6/F13), a superset of exact, used by the
     // early consistency guards that run before the freeze (reorder_inputs, layout_optimizer, prepare_buffer_fusing,
     // remove_redundant_reorders). They must answer "may be sum", so they must not use the narrower exact result.
     enum class add_fusing_query { exact, guard_superset };

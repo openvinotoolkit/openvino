@@ -371,9 +371,11 @@ add_fusing_type onednn_eltwise_fusing_helpers::get_add_fusing_type(
         return false;
     };
 
-    // F10: the dst would overwrite in-place concat slots that have readers other than the concat. Conservative
-    // Pre-0 placeholder for the Phase 1a war_safe rule (it also rejects readers that run before p_node); any
-    // relaxation must be applied to this predicate at the freeze, because F5 can only downgrade later.
+    // F10: the dst would overwrite in-place concat slots that have readers other than the concat. Conservative placeholder
+    // for a proper write-after-read rule: it does not compare execution order, because the readers that matter are the later
+    // readers of the holder and of its slots (not only the slot readers it inspects), and processing order is the device order
+    // only for static in-order networks. Replacing it needs the exec-order based war_safe analysis planned for a follow-up PR;
+    // any relaxation must be applied to this predicate at the freeze, because F5 can only downgrade later.
     // NOTE: until F5, the frozen value and this live value can still diverge for reasons outside F10/F11
     // (users count, padding, the identity test after reorder removal).
     auto overwrites_shared_concat_slot = [&]() {
@@ -402,12 +404,17 @@ add_fusing_type onednn_eltwise_fusing_helpers::get_add_fusing_type(
         return bo.path_has_output;
     };
 
+    // The sum destination is bound to output port 0 of the dependency (primitive_inst constructor, rebind_reused_eltw_output), so a
+    // dependency read from another port of a multi-output producer would be accumulated into the wrong buffer. Same rule as M6 of
+    // binary_mul_inplace. Unlike the other clauses it is a plain rejection: the node still falls through to a binary post-op.
+    const bool dep_on_output_port0 = p_node.get_dependency_with_port(desc.outer_dep_start_idx).second == 0;
+
     if (is_full_tensor(p_layout) && is_full_tensor(d_layout)) {
         if (data_type_traits::size_of(p_layout.data_type) == data_type_traits::size_of(d_layout.data_type) && p_layout.format == d_layout.format &&
             p_layout.get_tensor() == d_layout.get_tensor() && p_layout.data_padding == d_layout.data_padding &&
             (dep_node.get_users().size() == 1 || is_direct_ancestor(p_node, dep_node)) && !dep_node.is_constant() && !p_node.is_type<pooling>() &&
             !p_node.is_output() && !p_node_consumes_dep_node() && !dep_is_network_input_or_state(dep_node) && !is_f32_matmul_destination(p_node, p_layout) &&
-            !overwrites_shared_concat_slot() &&
+            dep_on_output_port0 && !overwrites_shared_concat_slot() &&
             !writes_external_or_visible_buffer()) {
             return add_fusing_type::sum;
         }
@@ -519,10 +526,11 @@ bool onednn_eltwise_fusing_helpers::can_use_mul_inplace(const program_node& p_no
         program_helpers::in_place_concat_holder_of(dep_node) != nullptr || dep_node.is_type<lora>()) {
         return false;
     }
-    // M2: input_layout (replaced by set_data), data, mutable_data, variables, condition, loop
-    // Upstream (#39820) lets a dynamic mul write into a condition output: the condition forwards its inputs and the memory
-    // dependencies of the forwarded buffers are extended in basic_memory_dependencies. Keep that for dynamic writers only.
-    if (program_helpers::is_external_buffer_root(dep_node) && (!dep_node.is_type<condition>() || !p_node.is_dynamic())) {
+    // M2: input_layout (replaced by set_data), data, mutable_data, variables, condition, loop. A condition or loop output may be a
+    // forwarded outer buffer (a skipped or identity body returns its input) whose other readers the body cannot see, so a mul
+    // writing into it could corrupt them or the user's input tensor. Upstream #39820 only extends the memory dependencies of
+    // forwarded buffers; it does not make such an alias safe, so aliasing through a condition is rejected on purpose.
+    if (program_helpers::is_external_buffer_root(dep_node)) {
         return false;
     }
     // M3: neither dep nor p_node may be or become user-visible (past_outputs bypasses the restriction carry-over for the latter)
