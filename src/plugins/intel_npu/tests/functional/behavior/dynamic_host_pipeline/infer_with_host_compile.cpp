@@ -994,6 +994,13 @@ TEST_P(InferWithHostCompileTests, SetProperty_Priority_RetryAfterUndersizedOutpu
     cfg[ov::intel_npu::shared_common_queue.name()] = true;
 
     auto model = createModelByName(selectedModelName);
+
+    // The DEBUG level must be set on the Core before the model is compiled: the pipeline's logger level is
+    // captured from the compiled model's own Config at compile time and is not affected by a later
+    // core.set_property() call on an already-compiled model.
+    ScopedLogCapture logCapture;
+    core.set_property("NPU", ov::log::level(ov::log::Level::DEBUG));
+
     RuntimeCompareSetupResult setupResult;
     {
         auto savedCfg = configuration;
@@ -1008,9 +1015,6 @@ TEST_P(InferWithHostCompileTests, SetProperty_Priority_RetryAfterUndersizedOutpu
         GTEST_SKIP() << setupResult.message;
     }
     auto& ctx = setupResult.context;
-
-    ScopedLogCapture logCapture;
-    core.set_property("NPU", ov::log::level(ov::log::Level::DEBUG));
 
     const ov::Shape shape = makeInputShape(model, 1, true);
     ov::Tensor inTensor = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 100, 0);
@@ -1152,6 +1156,13 @@ TEST_P(InferWithHostCompileTests, SetProperty_WorkloadType_SingleCompiledModel) 
     cfg[ov::intel_npu::shared_common_queue.name()] = true;
 
     auto model = createModelByName(selectedModelName);
+
+    // The DEBUG level must be set on the Core before the model is compiled: the pipeline's logger level is
+    // captured from the compiled model's own Config at compile time and is not affected by a later
+    // core.set_property() call on an already-compiled model.
+    ScopedLogCapture logCapture;
+    core.set_property("NPU", ov::log::level(ov::log::Level::DEBUG));
+
     ov::CompiledModel compiledModel;
     try {
         auto savedCfg = configuration;
@@ -1178,9 +1189,6 @@ TEST_P(InferWithHostCompileTests, SetProperty_WorkloadType_SingleCompiledModel) 
 
     ov::InferRequest reqDynamic = compiledModel.create_infer_request();
     ov::InferRequest reqRef = refModel.create_infer_request();
-
-    ScopedLogCapture logCapture;
-    core.set_property("NPU", ov::log::level(ov::log::Level::DEBUG));
 
     const ov::Shape shape = makeInputShape(model, 1, true);
     ov::Tensor inTensor = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 100, 0);
