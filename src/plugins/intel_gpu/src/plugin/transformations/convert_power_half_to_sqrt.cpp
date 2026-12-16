@@ -23,7 +23,6 @@
 #include "openvino/pass/pattern/op/or.hpp"
 #include "openvino/pass/pattern/op/pattern.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
-#include "openvino/util/pp.hpp"
 #include "transformations/utils/utils.hpp"
 
 namespace ov::intel_gpu {
@@ -91,7 +90,7 @@ ConvertPowerHalfToSqrt::ConvertPowerHalfToSqrt() {
                (in0_shape.rank().is_static() && out_shape.rank().is_static() && in0_shape == out_shape);
     });
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](Matcher& m) {
         const auto power_node = m.get_match_root();
         if (transformation_callback(power_node)) {
             return false;
