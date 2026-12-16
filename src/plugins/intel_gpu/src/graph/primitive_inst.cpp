@@ -451,7 +451,7 @@ void primitive_inst::update_shape() {
 
         if (!subgraph_input_changed && output_layouts_are_static) {
             GPU_DEBUG_TRACE_DETAIL << id() << ": skip shape_update, because it is in shape_of_subgraph and input shape is not changed\n";
-            unset_flag(ExecutionFlags::SHAPE_CHANGED);
+            set_flag(ExecutionFlags::SHAPE_CHANGED, input_shape_changed);
             return;
         }
 
