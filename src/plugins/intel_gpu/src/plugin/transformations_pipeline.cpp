@@ -765,13 +765,18 @@ void register_grouped_matmul_decomposition(ov::pass::Manager& manager,
     manager.register_pass<ov::pass::ConvertGroupedMatMul2Dx3DToMatMul>();
 }
 
+// oneDNN has int8-activation kernels for u2 weights on Xe2 and Xe3, measured faster than f16 on both.
 // A u2 FC takes int8 activations only where oneDNN runs it (fully_connected_onednn.hpp): symmetric per-token quantization,
 // NK weights, and scales and zero points in groups along K whose size is a multiple of 32 (the K of one s8 DPAS). The other
 // u2 FC impls (TernOCL, CM, the reference OCL kernel) need f16 activations. Statically shaped small batches (a separate decode
 // model) keep f16 too, as the runtime threshold (dynamic_quantize.cpp) applies to dynamic shapes only.
-bool u2_fc_takes_int8_activations(const ov::intel_gpu::op::FullyConnectedCompressed& fc, uint64_t group_size, bool asymmetric, uint64_t threshold) {
-    if (asymmetric || group_size != std::numeric_limits<uint64_t>::max() || fc.get_weights_layout() != ov::intel_gpu::op::FcWeightsLayout::NK ||
-        fc.get_input_size() < 5) {
+bool u2_fc_takes_int8_activations(const ov::intel_gpu::op::FullyConnectedCompressed& fc,
+                                  cldnn::gpu_arch arch,
+                                  uint64_t group_size,
+                                  bool asymmetric,
+                                  uint64_t threshold) {
+    if (!cldnn::one_of(arch, {cldnn::gpu_arch::xe2, cldnn::gpu_arch::xe3}) || asymmetric || group_size != std::numeric_limits<uint64_t>::max() ||
+        fc.get_weights_layout() != ov::intel_gpu::op::FcWeightsLayout::NK || fc.get_input_size() < 5) {
         return false;
     }
     const auto& weights = fc.get_input_partial_shape(1);
@@ -2153,8 +2158,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
             // the whole model if a linear-attention block is detected.
             const bool use_gs128_for_linear_attention = is_hybrid_linear_attention_model(*func);
             const bool use_gs128_for_int8_per_token = m_context->get_engine().get_device_info().arch >= cldnn::gpu_arch::xe2;
-            // oneDNN has int8-activation kernels for u2 weights on Xe2 and Xe3, measured faster than f16 on both.
-            const bool u2_int8_activations = cldnn::one_of(m_context->get_engine().get_device_info().arch, {cldnn::gpu_arch::xe2, cldnn::gpu_arch::xe3});
+            const auto arch = m_context->get_engine().get_device_info().arch;
             const uint64_t dynamic_quantization_threshold = config.get_dynamic_quantization_threshold();
 
             // Read outside the lambda: config is a member, and capturing this is unused in release builds
@@ -2208,7 +2212,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                     return true;
                 }
                 if (root->get_input_element_type(1) == ov::element::u2 &&
-                    (!u2_int8_activations || !u2_fc_takes_int8_activations(*fc, adj_group_size, asymmetric_dyn_quant, dynamic_quantization_threshold))) {
+                    !u2_fc_takes_int8_activations(*fc, arch, adj_group_size, asymmetric_dyn_quant, dynamic_quantization_threshold)) {
                     GPU_DEBUG_TRACE << root->get_friendly_name() << "  dyn_quan is turned off: no oneDNN int8-activation kernel for this u2 FC" << std::endl;
                     return true;
                 }
