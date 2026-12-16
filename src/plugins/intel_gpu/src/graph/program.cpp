@@ -1771,10 +1771,11 @@ void program::set_layout_optimizer_attributes(layout_optimizer& lo) {
         (onednn::is_primary_backend() || (info.vendor_id == INTEL_VENDOR_ID && enable_onednn_for_tests))) {
         if (onednn::is_device_supported(info)) {
             lo.add_all_onednn_impls_optimization_attribute();
-        } else if (get_config().get_use_onednn()) {
-            // Preserve Intel's explicit oneDNN LSTM/GRU path on devices without IMMAD.
-            lo.enable_onednn_for<lstm_seq>();
-            lo.enable_onednn_for<gru_seq>();
+        } else {
+            if (get_config().get_use_onednn()) {
+                lo.enable_onednn_for<lstm_seq>();
+                lo.enable_onednn_for<gru_seq>();
+            }
         }
     }
 
