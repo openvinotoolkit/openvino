@@ -1,0 +1,46 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-16-03-19-26-773-49705088480",
+  "timestamp": "2026-12-16T03:19:26Z",
+  "run_id": "49705088480",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49705088480",
+  "workflow_name": "Android",
+  "pr_number": "41140",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41140",
+  "author": "e-ddykim",
+  "category": "Code Issue",
+  "title": "Build fails: undeclared OV_CAPTURE_CPY_AND_THIS lambda capture (macro not defined in master)",
+  "signature": "'OV_CAPTURE_CPY_AND_THIS' was not declared in this scope|Code Issue",
+  "signature_hash": "dd17ac9a421ab56a",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build arm64",
+      "conclusion": "failure",
+      "symptom": "Android arm64 build of openvino_intel_cpu_plugin stops on undeclared OV_CAPTURE_CPY_AND_THIS and invalid lambda captures in intel_cpu arm/pass/decompose_reduce_l2_f16.cpp (ninja exit code 1)"
+    },
+    {
+      "name": "ci/gha_overall_status_android",
+      "conclusion": "failure",
+      "symptom": "Aggregate status check failed because Build arm64 failed"
+    }
+  ],
+  "key_errors": [
+    "decompose_reduce_l2_f16.cpp:34:43: error: use of undeclared identifier 'OV_CAPTURE_CPY_AND_THIS'",
+    "decompose_reduce_l2_f16.cpp:36:80: error: variable 'reduce_l2_m' cannot be implicitly captured in a lambda with no capture-default specified",
+    "decompose_reduce_l2_f16.cpp:38:13: error: 'this' cannot be implicitly captured in this context",
+    "decompose_reduce_l2_f16.cpp:34:31: error: no viable conversion from '(lambda at decompose_reduce_l2_f16.cpp:34:42)' to 'ov::matcher_pass_callback'",
+    "FAILED: [code=1] src/plugins/intel_cpu/CMakeFiles/openvino_intel_cpu_plugin.dir/src/transformations/cpu_opset/arm/pass/decompose_reduce_l2_f16.cpp.o",
+    "ninja: build stopped: subcommand failed.",
+    "##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "The failing file src/plugins/intel_cpu/src/transformations/cpu_opset/arm/pass/decompose_reduce_l2_f16.cpp uses the macro OV_CAPTURE_CPY_AND_THIS as the capture list of a matcher_pass_callback lambda (line 34). That macro is not defined anywhere in the local OpenVINO tree, so clang treats it as an undeclared identifier. The lambda then has no valid capture for reduce_l2_m or this, which produces the follow-on errors and the failed conversion to ov::matcher_pass_callback. The build uses -Werror, so the compile error fails the job. The changed files of PR 41140 (src/plugins/intel_gpu only) do not include this file, so the failure is a master or merge-group problem that this PR inherits, not one it introduced. The same error signature has recurred 23 times since 2026-12-09, and prior investigations (for example 2026-12-16-03-04-30-000-49700907507) attribute the file to a different PR (for example 40495). This is a deterministic code-level failure, not infrastructure.",
+  "reproduction_steps": "N/A (not verified locally: the analysed commit aec8f0fd is not available in the sandbox and the file is absent from the local checkout). In CI terms, compile the openvino_intel_cpu_plugin target for aarch64 with clang and -Werror on a tree that contains decompose_reduce_l2_f16.cpp, for example cmake --build <build_dir> --target openvino_intel_cpu_plugin.",
+  "recommended_actions": [
+    "In src/plugins/intel_cpu/src/transformations/cpu_opset/arm/pass/decompose_reduce_l2_f16.cpp, replace the undefined [OV_CAPTURE_CPY_AND_THIS] capture with an explicit capture list (for example [this, reduce_l2_m]), following the capture style of sibling passes in the same directory. Do not suppress the diagnostic in production code.",
+    "Identify the commit or PR that added decompose_reduce_l2_f16.cpp to master (git log -- <file> on the merge-group base) and fix it there. PR 41140 does not touch this file.",
+    "After the master fix lands, re-queue PR 41140 so the merge group is rebuilt on top of a green master."
+  ],
+  "prevention_strategies": "Build the aarch64 and Android intel_cpu targets with -Werror in pre-merge CI for PRs that touch intel_cpu ARM transformations, so undefined macros are caught before they reach master. Keep master green so that unrelated PRs are not blocked by a shared compile error. Run the pattern check (dd17ac9a421ab56a) before triaging a new arm64 build failure to find the known root cause quickly.",
+  "historical_context": "Pattern dd17ac9a421ab56a (first seen 2026-12-09T10:08:22Z) now has 23 occurrences, 13 of them in the last 12 hours, across the Android, Linux ARM64 cross-compilation and Clang-tidy merge-queue workflows. Affected PRs recorded so far include 40495, 38941, 39987, 40406, 41017, 41000, 40644, 40805, 40680 and 40590. Prior investigations give the same root cause: the macro is undefined and the file is not in the PR under test. No resolution is recorded yet."
+}
