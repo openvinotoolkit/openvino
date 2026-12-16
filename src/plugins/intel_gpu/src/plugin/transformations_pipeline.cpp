@@ -1417,11 +1417,18 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
             kv_cache_config.valueCacheGroupSize = 0;
 
             // In ACCURACY mode the inference precision is dynamic (size 0). ResolvePagedAttnInferencePrecision, registered
-            // below, replaces it with the activation type of the paged ops once ConvertPrecision has run. The scale/zp size
-            // of a compressed cache and the state table types follow it, as the kernels use that type.
+            // below, stores the activation type of the paged ops in this cell once ConvertPrecision has run. The scale/zp
+            // size of a compressed cache and the state table types read it, as the kernels use that type.
             auto kv_infer_precision = std::make_shared<ov::element::Type>(infer_precision);
 
-            auto convert_paged_attn_inputs = std::make_shared<ov::pass::ConvertPagedAttnInputs>(
+            if (infer_precision == ov::element::dynamic) {
+                manager.register_pass<ov::intel_gpu::ResolvePagedAttnInferencePrecision>([kv_infer_precision](const ov::element::Type& type) {
+                    *kv_infer_precision = type;
+                });
+            }
+
+            // The cell is read when ConvertPagedAttnInputs runs, i.e. after the resolve pass above.
+            manager.register_pass<ov::pass::ConvertPagedAttnInputs>(
                 kv_cache_config,
                 [kv_infer_precision](const ov::element::Type& precision,
                                      const bool bychannel,
@@ -1456,26 +1463,17 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                         }
                     }
                 },
-                [&](ov::element::Type& precision) {
+                [&, kv_infer_precision](ov::element::Type& precision) {
+                    // The state tables are typed by the (dynamic in ACCURACY mode) inference precision: use the resolved type.
+                    if (precision == ov::element::dynamic) {
+                        precision = *kv_infer_precision;
+                    }
                     // Use u8/i8 for cache even if the inference precision is i4/u4,
                     // to avoid issue that u4-type cache is called by ov::RemoteTensor in genai.
                     if (precision == ov::element::i4 || precision == ov::element::u4) {
                         precision = (config.get_kv_cache_precision() == ov::element::i4) ? ov::element::i8 : ov::element::u8;
                     }
                 });
-            if (infer_precision == ov::element::dynamic) {
-                manager.register_pass<ov::intel_gpu::ResolvePagedAttnInferencePrecision>(
-                    [kv_infer_precision,
-                     weak_pass = std::weak_ptr<ov::pass::ConvertPagedAttnInputs>(convert_paged_attn_inputs)](const ov::element::Type& type) {
-                        *kv_infer_precision = type;
-                        if (const auto pass = weak_pass.lock()) {
-                            auto cache_config = pass->getKVCacheConfig();
-                            cache_config.inferencePrecision = type;
-                            pass->setKVCacheConfig(cache_config);
-                        }
-                    });
-            }
-            manager.register_pass_instance(convert_paged_attn_inputs);
         }
         // PagedSparseAttention caches use the sparse attention page layout (see sparse_kv_quant.hpp), not the
         // PagedAttention one: the ConvertPagedAttnInputs instance above skips them and ConvertPagedSparseAttnInputs, the
