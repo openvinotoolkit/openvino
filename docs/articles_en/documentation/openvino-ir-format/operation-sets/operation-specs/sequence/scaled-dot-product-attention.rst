@@ -77,7 +77,7 @@ omitting training-related parameter.
 
 .. note::
 
-    A *T_QUANT* ``key`` or ``value`` is available since 2026.4 OpenVINO release. Its elements are
+    A *T_QUANT* ``key`` or ``value`` is available since 2027.0 OpenVINO release. Its elements are
     integer values, converted to *T* by the first line of the pseudo-code above, which leaves a *T*
     ``key`` or ``value`` unchanged. Quantization scales and zero points are not inputs of this
     operation; a model applies them outside it, for example by folding a per-tensor key scale

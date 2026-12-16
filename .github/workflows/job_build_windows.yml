@@ -45,6 +45,46 @@ on:
         description: 'Number of threads for parallel build (hard-coded; nproc and NUMBER_OF_PROCESSORS do not respect container CPU limits)'
         type: string
         required: true
+      build-graph-compiler:
+        description: 'Whether to pre-build LLVM/MLIR and Graph Compiler before OpenVINO'
+        type: boolean
+        required: false
+        default: false
+      graph-compiler-ref:
+        description: 'Graph Compiler branch/tag/SHA; defaults to GRAPH_COMPILER_TAG from graph-compiler.cmake'
+        type: string
+        required: false
+        default: ''
+      build-contrib:
+        description: 'Whether to checkout and build OpenVINO Contrib modules'
+        type: boolean
+        required: false
+        default: true
+      build-js:
+        description: 'Whether to build OpenVINO JS API when JS_API component is affected'
+        type: boolean
+        required: false
+        default: true
+      install-frontend-test-deps:
+        description: 'Whether to install Python dependencies for wheel packaging and frontend unit tests'
+        type: boolean
+        required: false
+        default: true
+      upload-wheels:
+        description: 'Whether to upload OpenVINO Python wheels artifact'
+        type: boolean
+        required: false
+        default: true
+      store-artifacts:
+        description: 'Whether to store build artifacts to the shared drive'
+        type: boolean
+        required: false
+        default: true
+      timeout-minutes:
+        description: 'Build job timeout in minutes'
+        type: number
+        required: false
+        default: 180
 
 permissions: read-all
 
@@ -92,6 +132,7 @@ jobs:
           submodules: 'recursive'
 
       - name: Clone OpenVINO Contrib
+        if: ${{ inputs.build-contrib }}
         uses: ababushk/checkout@dd591a6a2ac25618db4eda86e7e0d938f88cf01b # cherry_pick_retries
         timeout-minutes: 15
         with:
@@ -107,7 +148,7 @@ jobs:
           self-hosted-runner: ${{ inputs.runner != 'windows-11-arm' }}
 
       - name: Setup NodeJS
-        if: ${{ fromJSON(inputs.affected-components).JS_API }}
+        if: ${{ inputs.build-js && fromJSON(inputs.affected-components).JS_API }}
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ env.NODEJS_VERSION }}
@@ -118,7 +159,7 @@ jobs:
         with:
           repos: |
             ${{ env.OPENVINO_REPO }}
-            ${{ env.OPENVINO_CONTRIB_REPO }}
+            ${{ inputs.build-contrib && env.OPENVINO_CONTRIB_REPO || '' }}
           product_type: ${{ env.PRODUCT_TYPE }}
           target_arch: ${{ inputs.target-arch }}
           build_type: ${{ inputs.build-type }}
@@ -137,6 +178,7 @@ jobs:
       #
 
       - name: Install python dependencies
+        if: ${{ inputs.install-frontend-test-deps }}
         run: |
           # For Python API: build and wheel packaging
           python3 -m pip install -r ${{ env.OPENVINO_REPO }}/src/bindings/python/wheel/requirements-dev.txt
@@ -204,7 +246,20 @@ jobs:
         with:
           toolset: "14.50" # v2026
 
+      - name: Build LLVM and Graph Compiler
+        if: ${{ inputs.build-graph-compiler }}
+        uses: ./openvino/.github/actions/setup_graph_compiler
+        with:
+          graph-compiler-ref: ${{ inputs.graph-compiler-ref }}
+          build-type: ${{ inputs.build-type }}
+          parallel-level: ${{ inputs.cmake-build-parallel-level }}
+
+      - name: Show ccache stats (LLVM and Graph Compiler)
+        if: ${{ !cancelled() && inputs.build-graph-compiler }}
+        run: '& ccache --show-stats --verbose'
+
       - name: Set SSL_CERT_FILE for model downloading for unit tests
+        if: ${{ inputs.install-frontend-test-deps }}
         run: echo SSL_CERT_FILE=$(python3 -m certifi) >> $env:GITHUB_ENV
 
       - name: Install ccache (ARM64)
@@ -427,7 +482,7 @@ jobs:
           self-hosted-runner: ${{ inputs.runner != 'windows-11-arm' }}
 
       - name: CMake configure, build and install - OpenVINO JS API
-        if: ${{ fromJSON(inputs.affected-components).JS_API }}
+        if: ${{ inputs.build-js && fromJSON(inputs.affected-components).JS_API }}
         run: |
           cmake -UTBB* -S ${{ env.OPENVINO_REPO }} -B ${{ env.BUILD_DIR }} `
                 -DCPACK_GENERATOR=NPM `
@@ -437,7 +492,7 @@ jobs:
           cmake --install ${{ env.BUILD_DIR }} --config ${{ env.CMAKE_BUILD_TYPE }} --prefix ${{ env.INSTALL_DIR_JS }}
 
       - name: Pack JS Artifacts
-        if: ${{ fromJSON(inputs.affected-components).JS_API }}
+        if: ${{ inputs.build-js && fromJSON(inputs.affected-components).JS_API }}
         run: |
           $file = Get-ChildItem -Path "${{ env.INSTALL_DIR_JS }}"
           $compress = @{
@@ -448,7 +503,7 @@ jobs:
           Compress-Archive @compress
 
       - name: Pack openvino_node_npm_package
-        if: ${{ fromJSON(inputs.affected-components).JS_API }}
+        if: ${{ inputs.build-js && fromJSON(inputs.affected-components).JS_API }}
         run: |
           npm i
           npm pack
@@ -463,6 +518,7 @@ jobs:
         working-directory: ${{ env.OPENVINO_REPO }}/src/bindings/js/node
 
       - name: Cmake & Build - OpenVINO Contrib
+        if: ${{ inputs.build-contrib }}
         run: |
           cmake -DCUSTOM_OPERATIONS="calculate_grid;complex_mul;fft;grid_sample;sparse_conv;sparse_conv_transpose" -S ${{ env.OPENVINO_REPO }} -B ${{ env.BUILD_DIR }} `
                 -DOPENVINO_EXTRA_MODULES="${{ env.OPENVINO_CONTRIB_REPO }}/modules/custom_operations;${{ env.OPENVINO_CONTRIB_REPO }}/modules/java_api" `
@@ -489,7 +545,7 @@ jobs:
           if-no-files-found: 'error'
 
       - name: Upload OpenVINO wheels
-        if: ${{ inputs.build-type != 'Debug' }}
+        if: ${{ inputs.build-type != 'Debug' && inputs.upload-wheels }}
         uses: ababushk/upload-artifact@ebc7d74ace101c08868aed05dba2aaf274b9a2c7 # main
         with:
           name: openvino_wheels
@@ -518,7 +574,7 @@ jobs:
           if-no-files-found: 'error'
 
       - name: Upload OpenVINO js package
-        if: ${{ fromJSON(inputs.affected-components).JS_API }}
+        if: ${{ inputs.build-js && fromJSON(inputs.affected-components).JS_API }}
         uses: ababushk/upload-artifact@ebc7d74ace101c08868aed05dba2aaf274b9a2c7 # main
         with:
           name: openvino_js_package
@@ -526,7 +582,7 @@ jobs:
           if-no-files-found: 'error'
 
       - name: Upload openvino-node NPM package
-        if: ${{ fromJSON(inputs.affected-components).JS_API }}
+        if: ${{ inputs.build-js && fromJSON(inputs.affected-components).JS_API }}
         uses: ababushk/upload-artifact@ebc7d74ace101c08868aed05dba2aaf274b9a2c7 # main
         with:
           name: openvino_node_npm_package
@@ -535,7 +591,7 @@ jobs:
 
       - name: Store artifacts to a shared drive
         id: store_artifacts
-        if: ${{ inputs.event-name != 'schedule' && inputs.event-name != 'merge_group' }}
+        if: ${{ inputs.store-artifacts && inputs.event-name != 'schedule' && inputs.event-name != 'merge_group' }}
         uses: ./openvino/.github/actions/store_artifacts
         with:
           artifacts: |
@@ -543,11 +599,11 @@ jobs:
             ${{ env.BUILD_DIR }}/developer_package.zip
             ${{ env.BUILD_DIR }}/openvino_tests.zip
             ${{ env.MANIFEST_PATH }}
-            ${{ fromJSON(inputs.affected-components).JS_API && format('{0}/openvino_js_package.zip', env.BUILD_DIR) || '' }}
-            ${{ fromJSON(inputs.affected-components).JS_API && format('{0}/openvino_node_npm_package.zip', env.BUILD_DIR) || '' }}
+            ${{ inputs.build-js && fromJSON(inputs.affected-components).JS_API && format('{0}/openvino_js_package.zip', env.BUILD_DIR) || '' }}
+            ${{ inputs.build-js && fromJSON(inputs.affected-components).JS_API && format('{0}/openvino_node_npm_package.zip', env.BUILD_DIR) || '' }}
             ${{ env.STORE_WHEELS == 'true' && format('{0}/wheels', env.INSTALL_WHEELS_DIR) || '' }}
           storage_dir: ${{ env.PRODUCT_TYPE }}
           storage_root: ${{ env.ARTIFACTS_SHARE }}
           branch_name: ${{ inputs.target-branch }}
         env:
-          STORE_WHEELS: ${{ inputs.build-type != 'Debug' }}
+          STORE_WHEELS: ${{ inputs.build-type != 'Debug' && inputs.upload-wheels }}
