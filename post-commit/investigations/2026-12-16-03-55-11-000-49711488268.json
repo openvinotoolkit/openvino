@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-16-03-55-11-000-49711488268",
+  "timestamp": "2026-12-16T03:55:11Z",
+  "run_id": "49711488268",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49711488268",
+  "workflow_name": "Android",
+  "commit_sha": "0a9781dc44680b3a1a51942745e1028b925b1aa5",
+  "pr_number": "41145",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41145",
+  "author": "e-ddykim",
+  "category": "Network",
+  "title": "Android x64 package upload fails with FinalizeArtifact ECONNREFUSED after content upload completes",
+  "signature": "Failed to FinalizeArtifact: Unable to make request: ECONNREFUSED|Network",
+  "signature_hash": "0c33a04c2cbe783c",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build x64",
+      "conclusion": "failure",
+      "symptom": "Upload OpenVINO runtime package (Android) step uploads ov_android_package_x64 (1431 files, 141013036 bytes) and then fails at FinalizeArtifact with ECONNREFUSED"
+    },
+    {
+      "name": "ci/gha_overall_status_android",
+      "conclusion": "failure",
+      "symptom": "Check status of all jobs step exits 1 because Build x64 failed"
+    }
+  ],
+  "key_errors": [
+    "2026-12-16T03:49:36.0651268Z Uploading artifact: ov_android_package_x64.zip",
+    "2026-12-16T03:49:49.3583517Z Finished uploading artifact content to blob storage!",
+    "2026-12-16T03:49:49.3584906Z SHA256 digest of uploaded artifact is 4a6ec7b88216087ec093c0fb511bde75b78584b64082382b8f39b3f00c10e1d2",
+    "2026-12-16T03:49:49.3887727Z ##[error]Failed to FinalizeArtifact: Unable to make request: ECONNREFUSED"
+  ],
+  "root_cause": "The Build x64 job compiled and packaged the Android runtime successfully. The ababushk/upload-artifact step (commit ebc7d74) uploaded all 1431 files to blob storage and computed the SHA256 digest, then the final FinalizeArtifact request to the GitHub artifact service failed with ECONNREFUSED. The log shows no compiler, linker, or test error. The refused connection occurred on the runner during the finalize call, and its origin is not visible in the logs, so this is a transient runner-to-artifact-service connectivity failure. The PR #41145 change (src/plugins/intel_gpu only) does not touch the Android packaging path.",
+  "reproduction_steps": "N/A",
+  "recommended_actions": [
+    "Confirm the rerun of run 49711488268 (run attempt 2, in progress at investigation time) completes the Build x64 upload step; no code change is required for this failure.",
+    "Consider a bounded retry around the Android package artifact upload step for ECONNREFUSED or FinalizeArtifact errors.",
+    "If the signature recurs again (pattern count now 3), escalate to GitHub Actions and runner networking owners; sibling signatures 1808e665f1f70825 (ListArtifacts) and b6957c2b9e09de1c (CreateArtifact) show the same ECONNREFUSED family across artifact API calls."
+  ],
+  "prevention_strategies": "Wrap artifact upload steps for Android and other packaging jobs with retry-and-backoff on ECONNREFUSED and FinalizeArtifact errors, and report artifact-service connectivity errors separately from build errors so they are not mistaken for code regressions.",
+  "historical_context": "Pattern 0c33a04c2cbe783c (Network) has two earlier occurrences with the same signature: runs 42029379851 (2026-11-05) and 42166627607 (2026-11-06). Related artifact-API signatures are 1808e665f1f70825 (ListArtifacts ECONNREFUSED, count 3) and b6957c2b9e09de1c (CreateArtifact ECONNREFUSED, count 4). The earlier Android x64 upload failure caused by disk space (investigation 2026-11-04-22-24-44-391-41921789891) has a different signature and is not related."
+}
