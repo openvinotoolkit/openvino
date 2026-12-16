@@ -2,18 +2,21 @@
   "schema_version": "1.0",
   "signature": "xpass strict onnx backend bfloat16 float16 attention celu compress einsum onehot reversesequence unique|Dependencies",
   "signature_hash": "6832b11d6729e982",
-  "title": "ONNX Python backend tests fail: XPASS(strict) on bfloat16/float16 Attention, Celu, Compress, Einsum, OneHot, ReverseSequence, Unique with onnx 1.23.2",
+  "title": "ONNX backend tests fail with strict XPASS on bfloat16/float16",
   "category": "Dependencies",
-  "count": 1,
+  "count": 2,
   "first_seen": "2026-12-16T00:40:00Z",
-  "last_seen": "2026-12-16T00:40:00Z",
+  "last_seen": "2026-12-16T12:24:00.103Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/49780785285",
     "https://github.com/openvinotoolkit/openvino/actions/runs/49671064848"
   ],
   "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/38891",
     "https://github.com/openvinotoolkit/openvino/pull/39987"
   ],
   "recent_timestamps": [
+    "2026-12-16T12:24:00.103Z",
     "2026-12-16T00:40:00Z"
   ],
   "rerun_search_string": null

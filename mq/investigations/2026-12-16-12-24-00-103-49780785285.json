@@ -1,0 +1,48 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-16-12-24-00-103-49780785285",
+  "timestamp": "2026-12-16T12:24:00.103Z",
+  "run_id": "49780785285",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49780785285",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "38891",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/38891",
+  "author": "bumbosiepsak",
+  "category": "Dependencies",
+  "title": "ONNX backend tests fail with strict XPASS on bfloat16/float16",
+  "signature": "xpass strict onnx backend bfloat16 float16 attention celu compress einsum onehot reversesequence unique|Dependencies",
+  "signature_hash": "6832b11d6729e982",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Python unit tests / Python unit tests",
+      "conclusion": "failure",
+      "symptom": "Python ONNX operators tests: 19 strict unexpected passes (9 Attention, 3 Celu, 7 other bfloat16 cases); pytest exits 1."
+    },
+    {
+      "name": "CPU functional tests / CPU functional tests",
+      "conclusion": "failure",
+      "symptom": "Intel CPU plugin func tests (parallel): 3 SparsePA InvalidInputs failures at sparse_pa.cpp:785; runner exits 255."
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Aggregate status check exits 1 after the failed test jobs; not a separate root cause."
+    }
+  ],
+  "key_errors": [
+    "FAILED install/tests/onnx/tests/tests_python/test_backend.py::OnnxBackendNodeModelTest::test_attention_3d_causal_bf16_cpu - [XPASS(strict)] OV ONNX FE Attention accuracy mismatch for bfloat16 and local/sliding-window variants exposed by ONNX 1.23",
+    "FAILED install/tests/onnx/tests/tests_python/test_backend.py::OnnxBackendNodeModelTest::test_celu_bfloat16_cpu - [XPASS(strict)] OV ONNX FE Celu-28 conversion fails for bfloat16/float16 inputs (ONNX opset 28)",
+    "= 19 failed, 1861 passed, 173 skipped, 2033 deselected, 465 xfailed, 3 xpassed, 11 warnings in 83.57s (0:01:23) =",
+    "src/plugins/intel_cpu/tests/functional/custom/single_layer_tests/classes/sparse_pa.cpp:785: Failure\nFailed\nthe invalid input was accepted"
+  ],
+  "root_cause": "Attempt 1 of merge-group commit 39250f4e581baaffbddc194db5571fca46384e4e: the ONNX 1.23 migration adds ONNX 1.23 strict expected-failure groups in src/frontends/onnx/tests/tests_python/test_backend.py:732-783; xfail_test defaults to strict in src/frontends/onnx/tests/__init__.py and the new declarations are at lines 205-217. ONNX 1.23.2 was installed; the last dependency install before pytest reports ml_dtypes 0.5.4 and NumPy 2.1.3. All 19 listed assertions passed in the graph-iterator-enabled job, but strict xfail turns those passes into failures. This confirms incorrect expectations for the tested configuration, not a conversion or numerical failure in those 19 cases. The independent SparsePA CPU assertion is a known recurring input-validation test failure (775671ee3ec5e7e4) previously observed on unrelated PRs; the merge-group diff does not touch that component. CPU runtime cause and baseline status need owner triage.",
+  "reproduction_steps": "From the OpenVINO repo root on Ubuntu 22.04/Python 3.11 with the CI-built OpenVINO and installed tests, use onnx==1.23.2, ml_dtypes==0.5.4 and numpy==2.1.3. For representative Python cases: python3 -m pytest -q install/tests/onnx/tests/tests_python/test_backend.py -k \"test_attention_3d_causal_bf16_cpu or test_celu_bfloat16_cpu or test_compress_bfloat16_cpu\". Compare to the failing attempt; no local reproduction was run. CPU: refer to the existing CI assertion and prior-run evidence for maintainer triage.",
+  "recommended_actions": [
+    "Use job 153384899463 lines 19473-19491 to remove strict xfail only from the 19 proven passing cases in test_backend.py. Keep genuine xfails; use a narrow condition only if a supported configuration demonstrably still fails.",
+    "Validate both graph-iterator modes and the supported ONNX/Python dependency configurations before re-enqueueing.",
+    "Assign the independent SparsePA InvalidInputs failures at sparse_pa.cpp:785 to CPU plugin owners for baseline triage; do not attribute to the ONNX diff or request automatic reruns."
+  ],
+  "prevention_strategies": "Run the CI dependency tuple against both importer paths before adding xfail markers. Keep strict xfails for verified failures only; cover package bumps with reproducible dependency resolution.",
+  "historical_context": "Same ONNX signature seen in run 49671064848; same SparsePA assertion last recorded in run 49587855124 on an unrelated PR. Similar but distinct ONNX 1.22 XPASS signature dfef425ba2a21c05. No verified fix found in accessible issue results."
+}
