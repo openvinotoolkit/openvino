@@ -1,0 +1,48 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-16-07-44-44-113-49738174036",
+  "timestamp": "2026-12-16T07:44:44Z",
+  "run_id": "49738174036",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49738174036",
+  "workflow_name": "Clang-tidy static analysis (Ubuntu 24.04, Python 3.12, Clang-18, Clang-tidy-18)",
+  "pr_number": "40790",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40790",
+  "author": "davidsnam-intel",
+  "category": "Code Issue",
+  "title": "Build fails: undeclared OV_CAPTURE_CPY_AND_THIS lambda capture (fuse_moe_scatter_reduce.cpp)",
+  "signature": "'OV_CAPTURE_CPY_AND_THIS' was not declared in this scope|Code Issue",
+  "signature_hash": "dd17ac9a421ab56a",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build-gpu / Build",
+      "conclusion": "failure",
+      "symptom": "clang-tidy-18 reports undeclared OV_CAPTURE_CPY_AND_THIS at intel_gpu fuse_moe_scatter_reduce.cpp:40, then cascading lambda-capture errors; ninja stopped at Cmake build with clang-tidy enabled"
+    },
+    {
+      "name": "ci/gha_overall_status_clang_tidy",
+      "conclusion": "failure",
+      "symptom": "Aggregate status check failed because Build-gpu / Build failed"
+    }
+  ],
+  "key_errors": [
+    "fuse_moe_scatter_reduce.cpp:40:31: error: no viable conversion from '(lambda at .../fuse_moe_scatter_reduce.cpp:40:42)' to 'ov::matcher_pass_callback' [clang-diagnostic-error]",
+    "fuse_moe_scatter_reduce.cpp:40:43: error: use of undeclared identifier 'OV_CAPTURE_CPY_AND_THIS' [clang-diagnostic-error]",
+    "fuse_moe_scatter_reduce.cpp:42:13: error: 'this' cannot be implicitly captured in this context [clang-diagnostic-error]",
+    "fuse_moe_scatter_reduce.cpp:46:84: error: variable 'data_m' cannot be implicitly captured in a lambda with no capture-default specified [clang-diagnostic-error]",
+    "fuse_moe_scatter_reduce.cpp:48:116: error: variable 'split_m' cannot be implicitly captured in a lambda with no capture-default specified [clang-diagnostic-error]",
+    "Error while processing /__w/openvino/openvino/openvino/src/plugins/intel_gpu/src/plugin/transformations/fuse_moe_scatter_reduce.cpp.",
+    "ninja: build stopped: cannot make progress due to previous errors.",
+    "##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "fuse_moe_scatter_reduce.cpp line 40 uses the capture list [OV_CAPTURE_CPY_AND_THIS], a macro that is not defined anywhere in the local checkout (HEAD 1aa34060, grep of src/ finds no definition or use). clang-tidy therefore rejects the lambda, and the errors cascade to the implicit captures of this and of the pattern nodes data_m, weights_m, row_lut_m, rows_m, weighted_m and split_m (lines 42-48). PR #40790 is not the cause: its 6 changed files are permute_ref.cl, permute_kernel_ref.cpp and permute unit tests, and none of them include or define this file. The file must come from another change in the same merge-group batch. Closed PR #40805 ('Remove OV_CAPTURE_CPY_AND_THIS workaround macro') indicates the macro was removed from the base branch while this file still uses it. Open PR #40406 ('Fuse GroupedMatMul MoE combine tail into moe_scatter_reduction') is the likely origin of the file, but this attribution is unverified because the GitHub file-list API was blocked by the integrity filter.",
+  "reproduction_steps": "N/A (reproduce in CI-like conditions: build the merge-group commit with clang-tidy enabled, as the log shows cmake -E __run_co_compile --tidy=/usr/bin/clang-tidy-18, then compile src/plugins/intel_gpu/src/plugin/transformations/fuse_moe_scatter_reduce.cpp).",
+  "recommended_actions": [
+    "Owner of the change that adds fuse_moe_scatter_reduce.cpp (likely open PR #40406, unverified): define OV_CAPTURE_CPY_AND_THIS in a header the file includes, or replace the capture list at lines 40-48 with explicit captures (this, data_m, weights_m, row_lut_m, rows_m, weighted_m, split_m).",
+    "Rebase the offending change onto master after #40805 removed the macro, and confirm the intel_gpu plugin compiles with clang-tidy-18.",
+    "No change to PR #40790 is needed: its diff touches only permute_ref.cl, permute_kernel_ref.cpp and permute unit tests.",
+    "Re-queue PR #40790 after the offending change is fixed or removed from the batch."
+  ],
+  "prevention_strategies": "Build the intel_gpu plugin with clang-tidy on the exact merge-group batch before queuing, check that every macro used in a lambda capture list is defined in the same change, and remove a queue entry that repeatedly breaks the batch.",
+  "historical_context": "Signature dd17ac9a421ab56a had 27 recorded occurrences before this run (first seen 2026-12-09T10:08:22Z; 17 within the prior 12 hours). It collapses GCC, MSVC and clang-tidy variants of the same undeclared-macro error. Affected PRs include 40790, 40433, 40406, 40965, 41140, 40495, 38941, 39987, 41017 and 41000. No resolution is recorded in memory. Adjacent but distinct: ccd816b048b85b86 (implicit this capture deprecated in C++20 GPU matcher callbacks)."
+}
