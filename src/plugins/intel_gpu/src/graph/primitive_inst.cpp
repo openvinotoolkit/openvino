@@ -14,6 +14,7 @@
 #include "arg_max_min_inst.h"
 #include "assign_inst.h"
 #include "border_inst.h"
+#include "gated_delta_net_inst.h"
 #include "broadcast_inst.h"
 #include "condition_inst.h"
 #include "convolution_inst.h"
@@ -2673,6 +2674,13 @@ void primitive_inst::prepare_primitive() {
         if (_impl_params->output_layouts[0].count() == 0) {
             GPU_DEBUG_TRACE_DETAIL << id() << " : Skipping because output data is empty " << std::endl;
             set_flag(ExecutionFlags::SKIP);
+            // An empty sequence still has to hand the recurrent state through: output 1 is the input state.
+            if (get_node().is_type<gated_delta_net>() && _impl_params->output_layouts.size() == 2 &&
+                _impl_params->output_layouts[1].is_static() && _impl_params->output_layouts[1].count() != 0) {
+                realloc_outputs(prev_execution_skipped);
+                OPENVINO_ASSERT(_outputs.size() == 2 && _outputs[1], "[GPU] ", id(), ": present_state buffer is not allocated");
+                _outputs[1]->copy_from(get_network().get_stream(), *dep_memory_ptr(3), true);
+            }
         }
 
         // subgraph_input_changed can be available only shape_of is dynamic.
