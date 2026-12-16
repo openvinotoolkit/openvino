@@ -421,7 +421,7 @@ const void* Constant::get_data_ptr() const {
 }
 
 void* Constant::get_data_ptr_nc() {
-    // only used on buffers allocated by the Constant itself
+    // Valid only for buffers the Constant allocated (constructors, public fill_data), not for read-only IBuffers.
     return (m_data ? const_cast<std::byte*>(m_data->data()) : nullptr);
 }
 
