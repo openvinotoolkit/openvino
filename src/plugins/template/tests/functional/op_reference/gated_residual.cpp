@@ -94,6 +94,24 @@ std::vector<GatedResidualManifoldParams> generate_params() {
                           -0.12007325f, 0.06396543f,  -0.01626395f, -0.45747058f, -0.05825849f, 0.34960129f})},
         "manifold_write"});
 
+    // RMS denominator sqrt(1 + 3) = 2. A unit projection yields sigmoid(0.5).
+    // Uniform mixing logits give (1/4 + 1/8) / (4 * 3/8 + 1/8) = 3/13.
+    auto distinct_eps = manifold_read_config(1);
+    distinct_eps.epsilon = 3.f;
+    distinct_eps.mix_eps = 0.125f;
+    std::vector<float16> projection(24 * 12, float16(0.f));
+    projection[0] = float16(1.f);
+    params.push_back(GatedResidualManifoldParams{distinct_eps,
+                                                 {f32({1, 12}, std::vector<float>(12, 1.f)),
+                                                  f32({12}, std::vector<float>(12, 1.f)),
+                                                  reference_tests::Tensor(element::f16, Shape{24, 12}, projection),
+                                                  f32({3}, {1.f, 1.f, 1.f}),
+                                                  f32({24}, std::vector<float>(24, 0.f))},
+                                                 {f32({1, 3}, std::vector<float>(3, 2.62245933f)),
+                                                  f32({1, 4}, std::vector<float>(4, 1.f)),
+                                                  f32({1, 4, 4}, std::vector<float>(16, 3.f / 13.f))},
+                                                 "manifold_read_distinct_eps_mixed_precision"});
+
     // READ inputs: C = 4 branches of D = 3, a gain that is not all ones
     const auto read_inputs = std::vector<reference_tests::Tensor>{
         f32({1, 2, 12}, {1.4087f, -0.9668f, 1.2644f,  -1.3985f, -0.9077f, 0.99f,   1.1746f,  -1.0507f,
