@@ -110,6 +110,31 @@ struct RequantizationParams {
     uint8_t max = 255;
 };
 
+std::optional<int32_t> getU8OutputZeroPoint(float inputScale, float inputShift) {
+    if (!std::isfinite(inputScale) || inputScale <= 0.F || !std::isfinite(inputShift)) {
+        return {};
+    }
+    constexpr float shiftIntTolerance = 1e-4F;
+    const float roundedShift = std::round(inputShift);
+    if (std::fabs(inputShift - roundedShift) > shiftIntTolerance || roundedShift < 0.F || roundedShift > 255.F) {
+        return {};
+    }
+    return static_cast<int32_t>(roundedShift);
+}
+
+std::optional<float> getU8InputScale(float low, float high) {
+    if (!std::isfinite(low) || !std::isfinite(high) || low >= high) {
+        return {};
+    }
+    const float range = high - low;
+    const float inputScale = 255.F / range;
+    const float inputShift = -low * 255.F / range;
+    if (!getU8OutputZeroPoint(inputScale, inputShift) || !std::isfinite(1.F / inputScale)) {
+        return {};
+    }
+    return inputScale;
+}
+
 // Decompose ratio in (0, 1) into Q0.31 fixed-point multiplier and right shift for vqdmulhq_s32 + vrshlq_s32.
 bool calculateQuantizedMultiplier(float ratio, int32_t& quantMultiplier, int32_t& rightShift) {
     if (!std::isfinite(ratio) || ratio <= 0.F || ratio >= 1.F) {
@@ -154,13 +179,8 @@ std::optional<RequantizationParams> buildRequantization(const ConvAttrs& attrs, 
     const auto shift = fq->inputShift().front();
     const auto cropLow = fq->cropLow().front();
     const auto cropHigh = fq->cropHigh().front();
-    constexpr float shiftIntTolerance = 1e-4F;
-    if (!std::isfinite(inputScale) || inputScale <= 0.F || !std::isfinite(shift) || !std::isfinite(cropLow) ||
-        !std::isfinite(cropHigh) || cropLow > cropHigh) {
-        return {};
-    }
-    const float roundedShift = std::round(shift);
-    if (std::fabs(shift - roundedShift) > shiftIntTolerance || roundedShift < 0.F || roundedShift > 255.F) {
+    const auto zeroPoint = getU8OutputZeroPoint(inputScale, shift);
+    if (!zeroPoint || !std::isfinite(cropLow) || !std::isfinite(cropHigh) || cropLow > cropHigh) {
         return {};
     }
     const float scale = 1.0F / inputScale;
@@ -178,7 +198,7 @@ std::optional<RequantizationParams> buildRequantization(const ConvAttrs& attrs, 
     RequantizationParams result;
     result.multiplier.resize(outputChannels);
     result.rightShift.resize(outputChannels);
-    result.zeroPoint = static_cast<int32_t>(roundedShift);
+    result.zeroPoint = *zeroPoint;
     const int32_t clampMin = attrs.postOps.size() == 2 ? std::max(cropMin, result.zeroPoint) : cropMin;
     result.min = static_cast<uint8_t>(std::min(clampMin, cropMax));
     result.max = static_cast<uint8_t>(cropMax);
@@ -431,6 +451,25 @@ bool SparseI8mmConvolutionExecutor::supportsF32Geometry(const VectorDims& input,
     constexpr size_t minInputChannels = 16;
     return supportsCommonGeometry(input, weights, output, minInputChannels) && (input[1] < 64 || output[1] < 64) &&
            output[2] * output[3] >= 1024;
+}
+
+bool SparseI8mmConvolutionExecutor::supportsU8Requantization(float fqInputLow,
+                                                           float fqInputHigh,
+                                                           const std::vector<float>& dqScales) {
+    const auto inputScale = getU8InputScale(fqInputLow, fqInputHigh);
+    if (!inputScale) {
+        return false;
+    }
+    const float scale = 1.0F / *inputScale;
+    auto checkRatio = [scale](float dq) {
+        int32_t multiplier = 0;
+        int32_t rightShift = 0;
+        return calculateQuantizedMultiplier(dq / scale, multiplier, rightShift);
+    };
+    if (dqScales.empty()) {
+        return checkRatio(1.0F);
+    }
+    return std::all_of(dqScales.begin(), dqScales.end(), checkRatio);
 }
 
 bool SparseI8mmConvolutionExecutor::supportsZeroPointFusion(ov::element::Type activationPrecision,

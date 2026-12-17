@@ -17,6 +17,10 @@
  *     1. u8 source, u8 or i8 weights
  *     2. i8 source, i8 weights
  *
+ * The ReLU variant is limited to SparseI8mm-compatible u8 convolutions with
+ * foldable requantization and a bias exactly representable in i32 accumulator
+ * units. Otherwise, rounding before ReLU can change the FakeQuantize result.
+ *
  * Before:
  *
  * +--------------+    +---------------+

@@ -28,6 +28,9 @@ public:
     static bool supports(const ConvConfig& config);
     static bool supportsU8Geometry(const VectorDims& input, const VectorDims& weights, const VectorDims& output);
     static bool supportsF32Geometry(const VectorDims& input, const VectorDims& weights, const VectorDims& output);
+    [[nodiscard]] static bool supportsU8Requantization(float fqInputLow,
+                                                       float fqInputHigh,
+                                                       const std::vector<float>& dqScales);
     static bool supportsZeroPointFusion(ov::element::Type activationPrecision,
                                         ov::element::Type subtractOutPrecision,
                                         ov::element::Type weightsPrecision,

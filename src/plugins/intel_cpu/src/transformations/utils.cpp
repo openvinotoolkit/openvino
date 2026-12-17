@@ -4,8 +4,11 @@
 
 #include "utils.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -39,6 +42,7 @@
 #    include "low_precision/weightable_layer_transformation.hpp"
 #    include "nodes/executors/aarch64/int8_convolution_executor.hpp"
 #    include "nodes/executors/aarch64/sparse_i8mm_convolution_executor.hpp"
+#    include "nodes/executors/common/common_utils.hpp"
 #    include "openvino/op/relu.hpp"
 #    include "transformations/cpu_opset/arm/pass/conv_mul_add_fq_block.hpp"
 #endif
@@ -97,6 +101,39 @@ bool is_channel_bias_add(const std::shared_ptr<const ov::op::v1::Convolution>& c
 }
 
 #if defined(OPENVINO_ARCH_ARM64)
+bool has_acl_compatible_fq_input_shift(const std::shared_ptr<const ov::op::v0::FakeQuantize>& fq) {
+    const auto low = ov::as_type_ptr<ov::op::v0::Constant>(fq->get_input_node_shared_ptr(1));
+    const auto high = ov::as_type_ptr<ov::op::v0::Constant>(fq->get_input_node_shared_ptr(2));
+    if (!low || !high) {
+        return false;
+    }
+    const auto lows = low->cast_vector<float>();
+    const auto highs = high->cast_vector<float>();
+    if (lows.empty() || highs.empty() || fq->get_levels() < 2) {
+        return false;
+    }
+    if (lows.size() != 1 && highs.size() != 1 && low->get_shape() != high->get_shape()) {
+        return false;
+    }
+    std::vector<float> shifts(std::max(lows.size(), highs.size()));
+    for (size_t channel = 0; channel < shifts.size(); ++channel) {
+        const auto min = lows[lows.size() == 1 ? 0 : channel];
+        const auto max = highs[highs.size() == 1 ? 0 : channel];
+        const auto range = max - min;
+        if (!(range > 0.F) || !std::isfinite(range)) {
+            return false;
+        }
+        shifts[channel] = -min * static_cast<float>(fq->get_levels() - 1) / range;
+        const auto offset = std::round(shifts[channel]);
+        if (!std::isfinite(offset) || static_cast<double>(offset) < std::numeric_limits<int32_t>::min() ||
+            static_cast<double>(offset) > std::numeric_limits<int32_t>::max() ||
+            std::fabs(shifts[channel] - offset) > 0.00005F) {
+            return false;
+        }
+    }
+    return isPerTensorDataWithTolerance(shifts, 0.00005F);
+}
+
 bool has_symmetric_i8_const_weights(const std::shared_ptr<const ov::op::v1::Convolution>& conv) {
     using ov::pass::low_precision::NetworkHelper;
     const auto wei_dq = NetworkHelper::getDequantization(conv, {ov::element::i8}, 1);
@@ -195,6 +232,44 @@ bool is_arm64_sparse_i8mm_f32_conv(const std::shared_ptr<const ov::op::v1::Convo
     return prelu != nullptr && prelu->get_input_node_ptr(0) == add.get();
 }
 
+std::vector<float> get_sparse_i8mm_dq_scales(const std::shared_ptr<const ov::op::v1::Convolution>& conv) {
+    using ov::pass::low_precision::NetworkHelper;
+    const auto act_dq = NetworkHelper::getDequantization(conv);
+    if (!act_dq.multiplyConstant || shape_size(act_dq.multiplyConstant->get_shape()) == 0) {
+        return {};
+    }
+    const auto act_scale = act_dq.multiplyConstant->cast_vector<float>().front();
+    const auto wei_dq = NetworkHelper::getDequantization(conv, {ov::element::i8}, 1);
+    if (wei_dq.multiplyConstant) {
+        auto scales = wei_dq.multiplyConstant->cast_vector<float>();
+        for (auto& scale : scales) {
+            scale *= act_scale;
+        }
+        return scales;
+    }
+
+    const auto wei_fq = ov::as_type_ptr<ov::op::v0::FakeQuantize>(conv->get_input_node_shared_ptr(1));
+    if (!wei_fq) {
+        return {act_scale};
+    }
+    const auto low = ov::as_type_ptr<ov::op::v0::Constant>(wei_fq->get_input_node_shared_ptr(3));
+    const auto high = ov::as_type_ptr<ov::op::v0::Constant>(wei_fq->get_input_node_shared_ptr(4));
+    if (!low || !high || wei_fq->get_levels() < 2) {
+        return {};
+    }
+    const auto lows = low->cast_vector<float>();
+    const auto highs = high->cast_vector<float>();
+    if (lows.empty() || highs.empty() || (lows.size() != highs.size() && lows.size() != 1 && highs.size() != 1)) {
+        return {};
+    }
+    std::vector<float> scales(std::max(lows.size(), highs.size()));
+    for (size_t channel = 0; channel < scales.size(); ++channel) {
+        const auto range = highs[highs.size() == 1 ? 0 : channel] - lows[lows.size() == 1 ? 0 : channel];
+        scales[channel] = act_scale * (range / static_cast<float>(wei_fq->get_levels() - 1));
+    }
+    return scales;
+}
+
 // Exempts SparseI8mm U8-backed 3x3 convolutions with u8 FakeQuantize tails from match_conv_stride_oc_ic_limit.
 bool is_arm64_sparse_i8mm_u8_conv(const std::shared_ptr<const ov::op::v1::Convolution>& conv) {
     if (!has_arm64_sparse_i8mm_inputs(conv) ||
@@ -214,7 +289,23 @@ bool is_arm64_sparse_i8mm_u8_conv(const std::shared_ptr<const ov::op::v1::Convol
         consumer = get_consumer(consumer->output(0));
     }
     const auto fq = ov::as_type_ptr<ov::op::v0::FakeQuantize>(consumer);
-    if (!fq) {
+    if (!fq || fq->get_levels() != 256) {
+        return false;
+    }
+    // SparseI8mm U8 requantization requires per-tensor FakeQuantize bounds; per-channel shifts cannot be
+    // represented by SparseI8mm or ACL destination quantization.
+    for (size_t i = 1; i < fq->get_input_size(); ++i) {
+        if (!is_per_tensor_input(fq->input_value(i))) {
+            return false;
+        }
+    }
+    const auto low = ov::as_type_ptr<ov::op::v0::Constant>(fq->get_input_node_shared_ptr(1));
+    const auto high = ov::as_type_ptr<ov::op::v0::Constant>(fq->get_input_node_shared_ptr(2));
+    const auto dq_scales = get_sparse_i8mm_dq_scales(conv);
+    if ((dq_scales.size() != 1 && dq_scales.size() != conv->get_output_shape(0)[1]) ||
+        !aarch64::SparseI8mmConvolutionExecutor::supportsU8Requantization(low->cast_vector<float>().front(),
+                                                                         high->cast_vector<float>().front(),
+                                                                         dq_scales)) {
         return false;
     }
     const auto resolved_precision = ov::pass::low_precision::ResolvePrecisionAttribute::getDataPrecision(fq);
@@ -345,8 +436,12 @@ bool match_acl_int8_conv_add_multiply_chain(const std::shared_ptr<const ov::Node
         return false;
     }
 
-    if (ov::is_type<ov::op::v0::FakeQuantize>(first_consumer)) {
+    if (const auto fq = ov::as_type_ptr<ov::op::v0::FakeQuantize>(first_consumer)) {
+#if defined(OPENVINO_ARCH_ARM64)
+        return has_acl_compatible_fq_input_shift(fq);
+#else
         return true;
+#endif
     }
 
 #if defined(OPENVINO_ARCH_ARM64)
@@ -367,7 +462,12 @@ bool match_acl_int8_conv_add_multiply_chain(const std::shared_ptr<const ov::Node
         return false;
     }
 
-    if (ov::is_type<ov::op::v0::FakeQuantize>(second_consumer)) {
+    if (const auto fq = ov::as_type_ptr<ov::op::v0::FakeQuantize>(second_consumer)) {
+#if defined(OPENVINO_ARCH_ARM64)
+        if (!has_acl_compatible_fq_input_shift(fq)) {
+            return false;
+        }
+#endif
         return is_channel_bias_add(conv, add);
     }
 

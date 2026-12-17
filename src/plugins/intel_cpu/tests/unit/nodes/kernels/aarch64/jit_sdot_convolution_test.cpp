@@ -19,10 +19,14 @@ namespace {
 
 TEST(SparseI8mmKernelTest, RequantizesWideBiasSumBeforeClamping) {
     using namespace ov::intel_cpu::aarch64;
-    const auto kernel = ov::Extensions::Cpu::XARCH::get_sparse_i8mm_kernels().runStripU8;
-    if (kernel == nullptr) {
-        GTEST_SKIP() << "Arm I8MM kernel is unavailable on this host/build";
+#if !defined(OV_CPU_TEST_WITH_ARM_I8MM)
+    GTEST_SKIP() << "Arm I8MM is disabled in this build";
+#endif
+    if (!ov::with_cpu_arm_i8mm()) {
+        GTEST_SKIP() << "Arm I8MM is required";
     }
+    const auto kernel = ov::Extensions::Cpu::XARCH::get_sparse_i8mm_kernels().runStripU8;
+    ASSERT_NE(kernel, nullptr) << "Arm I8MM kernel dispatcher is missing in this test binary";
 
     constexpr size_t channels = 64;
     constexpr size_t spatial = 32;

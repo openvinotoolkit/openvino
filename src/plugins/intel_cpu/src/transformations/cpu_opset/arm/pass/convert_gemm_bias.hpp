@@ -4,7 +4,11 @@
 
 #pragma once
 
+#include <algorithm>
+#include <cmath>
+#include <limits>
 #include <memory>
+#include <vector>
 
 #include "low_precision/network_helper.hpp"
 #include "openvino/core/except.hpp"
@@ -14,9 +18,11 @@
 #include "openvino/core/rt_info.hpp"
 #include "openvino/core/type.hpp"
 #include "openvino/core/type/element_type.hpp"
+#include "openvino/core/validation_util.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/divide.hpp"
 #include "openvino/op/fake_quantize.hpp"
 #include "openvino/op/round.hpp"
 #include "openvino/opsets/opset1.hpp"
@@ -26,6 +32,10 @@
 #include "openvino/pass/pattern/op/pattern.hpp"
 #include "ov_ops/type_relaxed.hpp"
 #include "transformations/rt_info/dequantization_node.hpp"
+
+#if defined(OPENVINO_ARCH_ARM64)
+#    include "nodes/executors/aarch64/sparse_i8mm_convolution_executor.hpp"
+#endif
 
 /*
  * Description:
@@ -40,14 +50,77 @@
 
 namespace ov::intel_cpu {
 
+inline bool can_reorder_bias_through_relu([[maybe_unused]] const std::shared_ptr<ov::Node>& gemm,
+                                          [[maybe_unused]] const std::shared_ptr<ov::Node>& mul,
+                                          [[maybe_unused]] const ov::Node& add,
+                                          [[maybe_unused]] const std::shared_ptr<ov::op::v0::FakeQuantize>& fq,
+                                          [[maybe_unused]] ov::element::Type activation_type) {
+#if defined(OPENVINO_ARCH_ARM64)
+    if (activation_type != ov::element::u8) {
+        return false;
+    }
+    const auto get_scalar = [&fq](size_t port) {
+        const auto bound = ov::as_type_ptr<ov::op::v0::Constant>(fq->get_input_node_shared_ptr(port));
+        OPENVINO_ASSERT(bound, "Expected a matched FakeQuantize bound");
+        return bound->cast_vector<float>().front();
+    };
+    const size_t scale_port = mul->get_input_node_ptr(0) == gemm.get() ? 1 : 0;
+    const auto dq_const = ov::as_type_ptr<ov::op::v0::Constant>(mul->get_input_node_shared_ptr(scale_port));
+    const size_t out_channels = gemm->get_output_shape(0)[1];
+    const auto bias_port = add.get_input_node_ptr(0) == mul.get() ? 1 : 0;
+    const auto bias_const = ov::as_type_ptr<ov::op::v0::Constant>(add.get_input_node_shared_ptr(bias_port));
+    OPENVINO_ASSERT(dq_const && bias_const, "Expected matched constant scale and bias");
+    const auto& bias_shape = bias_const->get_shape();
+    const auto& scale_shape = dq_const->get_shape();
+    const auto is_channel_shape = [out_channels](const ov::Shape& shape) {
+        return shape == ov::Shape{1, out_channels, 1, 1} || shape == ov::Shape{out_channels, 1, 1};
+    };
+    const auto is_scalar_shape = [](const ov::Shape& shape) {
+        return shape.size() <= 4 && ov::shape_size(shape) == 1;
+    };
+    const bool channel_bias = is_channel_shape(bias_shape);
+    const bool channel_scale = is_channel_shape(scale_shape);
+    if ((!channel_bias && !channel_scale) || (!channel_bias && !is_scalar_shape(bias_shape)) ||
+        (!channel_scale && !is_scalar_shape(scale_shape))) {
+        return false;
+    }
+    const auto scales = dq_const->cast_vector<float>();
+    if (!aarch64::SparseI8mmConvolutionExecutor::supportsU8Requantization(get_scalar(1), get_scalar(2), scales)) {
+        return false;
+    }
+    const auto biases = bias_const->cast_vector<float>();
+    const auto divided = std::make_shared<ov::op::v1::Divide>(
+        std::make_shared<ov::op::v0::Convert>(bias_const, ov::element::f32),
+        std::make_shared<ov::op::v0::Convert>(dq_const, ov::element::f32));
+    const auto stored = ov::util::get_constant_from_source(
+        std::make_shared<ov::op::v0::Convert>(divided, dq_const->get_element_type()));
+    OPENVINO_ASSERT(stored && ov::shape_size(stored->get_shape()) == out_channels,
+                    "Expected a folded per-channel accumulator bias");
+    const auto accumulator_biases = stored->cast_vector<float>();
+    for (size_t channel = 0; channel < out_channels; ++channel) {
+        const double value = accumulator_biases[channel];
+        const double scale = scales[scales.size() == 1 ? 0 : channel];
+        const double bias = biases[biases.size() == 1 ? 0 : channel];
+        if (!std::isfinite(value) || value != std::trunc(value) || value < std::numeric_limits<int32_t>::min() ||
+            value > std::numeric_limits<int32_t>::max() || value * scale != bias) {
+            return false;
+        }
+    }
+    return true;
+#else
+    return false;
+#endif
+}
+
 inline ov::matcher_pass_callback make_int8_bias_reorder_callback(
     const std::shared_ptr<ov::pass::pattern::op::Block>& block) {
     return [block](ov::pass::pattern::Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
+        const auto activation = block->get_anchor("activation", pattern_map);
         const auto gemm_out = block->get_anchor("gemm", pattern_map);
-        const auto mul_out = block->get_anchor("multiply", pattern_map);
-        const auto add_out = block->get_anchor("add", pattern_map);
-        const auto fq_out = block->get_anchor("fake_quantize", pattern_map);
+        const auto mul_out = block->get_anchor(activation ? "relu_multiply" : "multiply", pattern_map);
+        const auto add_out = block->get_anchor(activation ? "relu_add" : "add", pattern_map);
+        const auto fq_out = block->get_anchor(activation ? "relu_fake_quantize" : "fake_quantize", pattern_map);
         if (!gemm_out || !mul_out || !add_out || !fq_out) {
             return false;
         }
@@ -69,6 +142,12 @@ inline ov::matcher_pass_callback make_int8_bias_reorder_callback(
             subtract_out ? subtract_out->get_node()->get_input_element_type(0) : gemm->get_input_element_type(0);
         if (fakeQuantize->get_output_element_type(0) != activation_type) {
             return false;
+        }
+
+        if (activation) {
+            if (!can_reorder_bias_through_relu(gemm, mul, *add, fakeQuantize, activation_type)) {
+                return false;
+            }
         }
 
         auto add_op = ov::as_type_ptr<ov::opset1::Add>(add);
