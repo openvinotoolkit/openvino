@@ -641,13 +641,10 @@ result_t ExecutionContext::createCmdList(ze_command_list_handle_t& cmdListHandle
                 return ZE_RESULT_ERROR_INVALID_NULL_HANDLE;
             }
 
-            // reset cmdlists for V2 execution context,
-            // as they are created internally and need to be reset
-            if (_executionContextType == ExecutionContextType::V2) {
-                auto result = _levelZeroDdiTable->zeCommandListReset(handle);
-                if (result != ZE_RESULT_SUCCESS) {
-                    return failure(result, "Failed to reset command list");
-                }
+            // reset cmdlists as they are created internally and need to be reset
+            auto result = _levelZeroDdiTable->zeCommandListReset(handle);
+            if (result != ZE_RESULT_SUCCESS) {
+                return failure(result, "Failed to reset command list");
             }
         }
 
@@ -705,7 +702,7 @@ ExecutionContext::~ExecutionContext() {
     }
 }
 
-bool ExecutionContext::initialize(ExecutionContextType type, uint32_t cmdListCount, uint32_t /*numNetworkArgs*/,
+bool ExecutionContext::initialize(uint32_t cmdListCount, uint32_t /*numNetworkArgs*/,
                                   uint32_t concurrentJobCount, bool isCounterBasedEventSupported,
                                   npu_vm_batch_mode batchMode, uint64_t batchSize) {
     _executionObjectsInitialized = false;
@@ -720,7 +717,6 @@ bool ExecutionContext::initialize(ExecutionContextType type, uint32_t cmdListCou
         return false;
     }
 
-    _executionContextType = type;
     _cmdListCount = cmdListCount;
     _concurrentJobCount = concurrentJobCount;
     _executionMode =
@@ -759,23 +755,21 @@ result_t ExecutionContext::initializeExecutionObjects(ze_context_handle_t contex
 
 #if defined(NPU_PLUGIN_DEVELOPER_BUILD) || !defined(NDEBUG)
     auto updateExecutionModeFromEnvVariable = [&]() {
-        if (_executionContextType == ExecutionContextType::V2) {
-            const char* envVar = std::getenv("NPU_VM_RUNTIME_EXECUTION_MODE");
-            if (envVar != nullptr) {
-                std::string modeStr(envVar);
-                auto mode = _executionMode;
-                if (_concurrentJobCount > 1 && useInternalCmdQueue) {
-                    if (modeStr == "TILE_AGNOSTIC_CMDLIST_POOL") {
-                        mode = ExecutionMode::TILE_AGNOSTIC_CMDLIST_POOL;
-                    } else if (modeStr == "TILE_AGNOSTIC_IMMEDIATE_CMD_LIST") {
-                        mode = ExecutionMode::TILE_AGNOSTIC_IMMEDIATE_CMD_LIST;
-                    }
+        const char* envVar = std::getenv("NPU_VM_RUNTIME_EXECUTION_MODE");
+        if (envVar != nullptr) {
+            std::string modeStr(envVar);
+            auto mode = _executionMode;
+            if (_concurrentJobCount > 1 && useInternalCmdQueue) {
+                if (modeStr == "TILE_AGNOSTIC_CMDLIST_POOL") {
+                    mode = ExecutionMode::TILE_AGNOSTIC_CMDLIST_POOL;
+                } else if (modeStr == "TILE_AGNOSTIC_IMMEDIATE_CMD_LIST") {
+                    mode = ExecutionMode::TILE_AGNOSTIC_IMMEDIATE_CMD_LIST;
+                }
 
-                    if (mode != _executionMode) {
-                        NPU_VM_LOG_WARN("Execution mode changed from {} to {} based on environment variable",
-                                        static_cast<int>(_executionMode), static_cast<int>(mode));
-                        _executionMode = mode;
-                    }
+                if (mode != _executionMode) {
+                    NPU_VM_LOG_WARN("Execution mode changed from {} to {} based on environment variable",
+                                    static_cast<int>(_executionMode), static_cast<int>(mode));
+                    _executionMode = mode;
                 }
             }
         }
@@ -796,23 +790,13 @@ result_t ExecutionContext::initializeExecutionObjects(ze_context_handle_t contex
     // If command list pool or immediate command list are used
     // it will be false
     _recordedCmdListReusable = [&]() -> bool {
-        if (_executionContextType == ExecutionContextType::V2) {
-            if (_executionMode == ExecutionMode::TILE_AGNOSTIC_CMDLIST_POOL ||
-                _executionMode == ExecutionMode::TILE_AGNOSTIC_IMMEDIATE_CMD_LIST) {
-                return false;
-            }
-        }
-
-        return true;
+        return _executionMode != ExecutionMode::TILE_AGNOSTIC_CMDLIST_POOL &&
+               _executionMode != ExecutionMode::TILE_AGNOSTIC_IMMEDIATE_CMD_LIST;
     }();
 
-    // Set the internal host synchronization object type based on the execution context type.
     // It should be set before creating the event pool, as the event pool creation may depend on the host sync object
     // type.
-    if (_executionContextType == ExecutionContextType::V2) {
-        _internalHostSyncObjectType =
-                (_recordedCmdListReusable) ? HostSyncOjbectType::FENCE : HostSyncOjbectType::EVENT;
-    }
+    _internalHostSyncObjectType = (_recordedCmdListReusable) ? HostSyncOjbectType::FENCE : HostSyncOjbectType::EVENT;
 
 #if defined(NPU_PLUGIN_DEVELOPER_BUILD)
     // forcing command list recording should not change _internalHostSyncObjectType
@@ -827,7 +811,7 @@ result_t ExecutionContext::initializeExecutionObjects(ze_context_handle_t contex
         return failure(result, "Failed to create event pool for execution context");
     }
 
-    // V2 requires to create command lists and sync objects internally
+    // command lists and sync objects are created internally
     auto initializeCmdListsAndCmdListPool = [&]() -> result_t {
         if (_executionMode == ExecutionMode::TILE_BOUND ||
             _executionMode == ExecutionMode::TILE_AGNOSTIC_ROUND_ROBIN_CMDLIST) {
@@ -860,19 +844,13 @@ result_t ExecutionContext::initializeExecutionObjects(ze_context_handle_t contex
         return ZE_RESULT_SUCCESS;
     };
 
-    if (_executionContextType == ExecutionContextType::V2) {
-        if (initializeCmdListsAndCmdListPool() != ZE_RESULT_SUCCESS) {
-            return result;
-        }
+    if (initializeCmdListsAndCmdListPool() != ZE_RESULT_SUCCESS) {
+        return result;
+    }
 
-        result = createHostSyncObject(commandQueue);
-        if (result != ZE_RESULT_SUCCESS) {
-            return failure(result, "Failed to create host sync object for execution context");
-        }
-    } else {
-        // internal command lists for V1 execution context is not required, so destroy the command list pool
-        _cmdListPool.destroy();
-        _cmdListPool.getInferenceCmdIds().assign(_cmdListCount, DEFAULT_INFERENCE_ID);
+    result = createHostSyncObject(commandQueue);
+    if (result != ZE_RESULT_SUCCESS) {
+        return failure(result, "Failed to create host sync object for execution context");
     }
     _executionObjectsInitialized = true;
 
@@ -1005,7 +983,6 @@ result_t ExecutionContext::prepareSubmission(ze_command_list_handle_t commandLis
 }
 
 result_t ExecutionContext::hostSync() {
-    // No need to synchronize host with fence or event if the execution parameters V1 are set
     if (_executeParamsV2) {
         if (_hostSyncFence != nullptr) {
             auto pfnFenceHostSynchronize = _levelZeroDdiTable->zeFenceHostSynchronize;
@@ -1106,21 +1083,7 @@ result_t setBindings(ExecutionContext& executionContext, ze_graph_handle_t graph
         return failure(ZE_RESULT_ERROR_INVALID_NULL_HANDLE, "Invalid graph handle");
     }
 
-    auto context = executionContext.getContext();
-    auto device = executionContext.getDevice();
     auto ddiTable = executionContext.getGraphDdiTable();
-    auto cmdQueue = executionContext.getCommandQueue();
-    if (!executionContext.executionObjectsInitialized()) {
-        // Initialization will be done here for VM runtime V1
-        NPU_VM_LOG_TRACE("Creating event pool for execution context");
-        // V1 does not support internal command queue, so we set useInternalCmdQueue to false
-        const bool useInternalCmdQueue = false;
-        auto result = executionContext.initializeExecutionObjects(context, device, cmdQueue, ddiTable, nullptr,
-                                                                  useInternalCmdQueue);
-        if (result != ZE_RESULT_SUCCESS) {
-            return failure(result, "Failed to initialize an execution context");
-        }
-    }
 
     if (inputs.empty() || outputs.empty()) {
         return failure(ZE_RESULT_ERROR_INVALID_SIZE, "Invalid size, inputs: {}, outputs: {}", inputs.size(),

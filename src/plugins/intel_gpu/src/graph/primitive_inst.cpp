@@ -434,8 +434,13 @@ void primitive_inst::update_shape() {
         return;
     }
 
-    // Do not update shapes in shape_of subraph if shape_of's input shape is not changed
+    bool output_layouts_are_static = _impl_params->get_output_layout().is_static();
+    // Reuse resolved shape_of subgraph layouts only if the roots have not changed.
     if (get_node().is_in_shape_of_subgraph()) {
+        const auto& output_layouts = _impl_params->output_layouts;
+        output_layouts_are_static = std::all_of(output_layouts.begin(), output_layouts.end(), [](const layout& output_layout) {
+            return output_layout.is_static();
+        });
         bool subgraph_input_changed = false;
         for (size_t i = 0; i < _dependant_shape_of_insts.size(); i++) {
             if (_dependant_shape_of_insts[i]->get_flag(ExecutionFlags::SHAPE_CHANGED)) {
@@ -444,14 +449,16 @@ void primitive_inst::update_shape() {
             }
         }
 
-        if (!subgraph_input_changed) {
+        if (!subgraph_input_changed && output_layouts_are_static) {
             GPU_DEBUG_TRACE_DETAIL << id() << ": skip shape_update, because it is in shape_of_subgraph and input shape is not changed\n";
-            unset_flag(ExecutionFlags::SHAPE_CHANGED);
+            set_flag(ExecutionFlags::SHAPE_CHANGED, input_shape_changed);
             return;
         }
 
         // If the input shape of root ShapeOf node has changed, update node's parameters as well.
-        set_flag(ExecutionFlags::SHAPE_CHANGED, subgraph_input_changed);
+        if (subgraph_input_changed) {
+            set_flag(ExecutionFlags::SHAPE_CHANGED);
+        }
     }
 
     // Even though the predecessors' shapes are not changed, the output shape might be updated by the mem_dep
@@ -481,7 +488,7 @@ void primitive_inst::update_shape() {
     }
 
     if (!get_node().is_type<kv_cache>() && !get_node().is_type<stateless_kv>() && !get_node().is_type<strided_slice>() &&
-        !input_shape_changed && _impl_params->get_output_layout().is_static()) {
+        !input_shape_changed && output_layouts_are_static) {
         if (get_node().is_type<assign>()) {
             // A reset restores the initial layout of the variable even when the assigned shape does not change.
             get_network().get_variable(get_node().as<assign>().get_primitive()->variable_id).set_layout(_impl_params->get_output_layout());
@@ -3399,9 +3406,14 @@ memory::ptr primitive_inst::allocate_output(engine& _engine,
     bool is_cpu = node.get_selected_impl() ? node.get_selected_impl()->is_cpu() : node.get_preferred_impl_type() == impl_types::cpu;
 
     auto total_output_bytes = layout.bytes_count();
+    // Shape infer deps are read on the host, which is a blocking copy for device memory. On a dGPU only small ones are
+    // lockable, as some primitives (e.g. slice) take their data inputs as shape infer deps too.
+    constexpr uint64_t max_dgpu_lockable_shape_infer_dep_bytes = 1024;
+    const bool lockable_shape_infer_dep =
+        node.is_shape_infer_dep() && (device_info.dev_type == device_type::integrated_gpu || total_output_bytes <= max_dgpu_lockable_shape_infer_dep_bytes);
     auto use_lockable_memory = (is_output_buffer && ov::intel_gpu::can_use_usm_host(_engine, total_output_bytes)) || is_cpu ||
                                has_any_cpu_user_not_shape_of(node.get_users()) || !_engine.supports_allocation(allocation_type::usm_device) ||
-                               (node.is_shape_infer_dep() && device_info.dev_type == device_type::integrated_gpu);
+                               lockable_shape_infer_dep;
     const auto& lockable_mem_type = _engine.get_lockable_preferred_memory_allocation_type(layout.format.is_image_2d());
 
     auto alloc_type = use_lockable_memory || !usm_device_allocatable ? lockable_mem_type : allocation_type::usm_device;
