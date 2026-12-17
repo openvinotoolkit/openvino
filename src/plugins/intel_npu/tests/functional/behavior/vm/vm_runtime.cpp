@@ -802,22 +802,60 @@ TEST_P(NPUVMRuntimeCAPITest, ExecuteCompiledModelWithSharedCmdQueue_v2) {
     auto commandQueue = std::make_shared<intel_npu::CommandQueue>(initStruct->getZeroContext(),
                                                                   initStruct->getZeroDevice(),
                                                                   commandQueueDesc);
+    const std::weak_ptr<intel_npu::CommandQueue> weakCommandQueue = commandQueue;
 
     npu_vm_runtime_execution_context_handle_t executionContextHandle = nullptr;
-    npu_vm_runtime_create_execution_context_params_t createContextParams;
-    createContextParams.initStructs = initStruct;
-    createContextParams.commandQueue = commandQueue;
-    ASSERT_EQ(fntbl.npuVMRuntimeCreateExecutionContext2(handle, &createContextParams, &executionContextHandle),
-              NPU_VM_RUNTIME_RESULT_SUCCESS);
+    {
+        npu_vm_runtime_create_execution_context_params_t createContextParams;
+        createContextParams.initStructs = initStruct;
+        createContextParams.commandQueue = commandQueue;
+        ASSERT_EQ(fntbl.npuVMRuntimeCreateExecutionContext2(handle, &createContextParams, &executionContextHandle),
+                  NPU_VM_RUNTIME_RESULT_SUCCESS);
+    }
     ASSERT_NE(executionContextHandle, nullptr);
 
-    auto execParams =
-        buildExecParams_v2(inputArgs, outputArgs, commandQueue, /*pConfig*/ nullptr, executionContextHandle);
+    // Drop caller-held references before executing and synchronizing to verify ExecutionContext owns the queue.
+    commandQueue.reset();
+    EXPECT_FALSE(weakCommandQueue.expired());
+
+    auto execParams = buildExecParams_v2(inputArgs,
+                                         outputArgs,
+                                         /*commandQueue*/ nullptr,
+                                         /*pConfig*/ nullptr,
+                                         executionContextHandle);
     EXPECT_EQ(fntbl.npuVMRuntimeExecute2(handle, &execParams), NPU_VM_RUNTIME_RESULT_SUCCESS);
+    EXPECT_FALSE(weakCommandQueue.expired());
     EXPECT_EQ(fntbl.npuVMRuntimeHostSync(handle, &execParams), NPU_VM_RUNTIME_RESULT_SUCCESS);
+    EXPECT_FALSE(weakCommandQueue.expired());
+
+    // Rebind to another shared queue and drop caller-held references to it as well.
+    const intel_npu::CommandQueueDesc reboundQueueDesc{
+        ZE_COMMAND_QUEUE_PRIORITY_PRIORITY_HIGH,  // priority
+        std::nullopt,                             // workload
+        std::nullopt,                             // qos
+        0,                                        // options
+        nullptr,                                  // owner_tag
+        true,                                     // shared_common_queue
+    };
+    auto reboundQueue = std::make_shared<intel_npu::CommandQueue>(initStruct->getZeroContext(),
+                                                                  initStruct->getZeroDevice(),
+                                                                  reboundQueueDesc);
+    const std::weak_ptr<intel_npu::CommandQueue> weakReboundQueue = reboundQueue;
+
+    execParams.commandQueue = reboundQueue;
+    EXPECT_EQ(fntbl.npuVMRuntimeExecute2(handle, &execParams), NPU_VM_RUNTIME_RESULT_SUCCESS);
+    execParams.commandQueue.reset();
+    reboundQueue.reset();
+
+    // Rebinding destroys the old fence and releases the old queue; the new queue stays alive until context teardown.
+    EXPECT_TRUE(weakCommandQueue.expired());
+    EXPECT_FALSE(weakReboundQueue.expired());
+    EXPECT_EQ(fntbl.npuVMRuntimeHostSync(handle, &execParams), NPU_VM_RUNTIME_RESULT_SUCCESS);
+    EXPECT_FALSE(weakReboundQueue.expired());
 
     // TODO: dump output to check accuracy once more models are supported
     EXPECT_EQ(fntbl.npuVMRuntimeDestroyExecutionContext(executionContextHandle), NPU_VM_RUNTIME_RESULT_SUCCESS);
+    EXPECT_TRUE(weakReboundQueue.expired());
     EXPECT_EQ(fntbl.npuVMRuntimeDestroy(handle), NPU_VM_RUNTIME_RESULT_SUCCESS);
     destroyMemRefs(inputArgs);
     destroyMemRefs(outputArgs);
