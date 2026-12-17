@@ -587,10 +587,10 @@ public:
             if (_hostSyncFence != nullptr) {
                 auto pfnFenceDestroy = _levelZeroDdiTable->zeFenceDestroy;
                 auto result = pfnFenceDestroy(_hostSyncFence);
-                _hostSyncFence = nullptr;
                 if (result != ZE_RESULT_SUCCESS) {
                     return result;
                 }
+                _hostSyncFence = nullptr;
             }
 
             if (commandQueue != nullptr) {
