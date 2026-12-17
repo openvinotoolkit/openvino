@@ -556,7 +556,7 @@ EliminateNopSDPAMask::EliminateNopSDPAMask() {
         {{"causal", false}});
     auto sdpa_m = sdpa_4_m | sdpa_5_m | sdpa_6_m;
 
-    matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
+    matcher_pass_callback callback = [=, this](pattern::Matcher& m) {
         const auto sdpa = ov::as_type_ptr<v13::ScaledDotProductAttention>(m.get_match_root());
         OPENVINO_ASSERT(sdpa, "EliminateNopSDPAMask: matched root is expected to be v13::ScaledDotProductAttention");
 

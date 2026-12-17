@@ -273,7 +273,8 @@ single-image-test.exe: Usage: Release\single-image-test.exe[<options>]
       "input1[1,3,224,224],input2[1,4]" or "[1,3,224,224]" in case of one
       input size. This parameter affects model input shape and can be dynamic.
       For dynamic dimensions use symbol '?' or '-1'. Ex. [?,3,?,?].
-      For bounded dimensions specify range 'min..max'. Ex. [1..10,3,?,?].)
+      For bounded dimensions specify range 'min..max'. Ex. [1..10,3,?,?].
+      The shape is given in the user layout (--il), not in the model layout (--iml).)
       type: string default: ""
     -skip_arg_max (Skip ArgMax post processing step) type: bool default: false
     -skip_output_layers (Skip output layers from the network. Accept ';'
