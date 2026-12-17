@@ -253,6 +253,13 @@ bf16-KV-cache implementation for AMX-capable cores, though — on CPUs without
 AMX-BF16 (`torch.cpu._is_amx_tile_supported()` false), both dtypes fall back
 to f32 compute/KV-cache instead, since the bf16 kernel would otherwise assert
 `expect kvcache type f32` inside `compile_model`.
+When the KV-cache precision differs from the model dtype, the plugin also
+allocates vLLM's KV-cache pool in that precision, so PagedAttention works in
+place in vLLM's pool instead of in a private zero-filled copy of the whole
+cache. When OV computes a half model in f32, `compute_logits` returns f32
+logits: vLLM's triton-cpu sampler kernels compile for minutes and run out of
+memory on half-precision logits on such CPUs, which vLLM eager hits too as
+soon as logprobs are requested.
 To override, set `OV_INFERENCE_PRECISION_HINT` and `OV_KV_CACHE_PRECISION` —
 set **both**, to the same value, or `compile_model` will reject the pair.
 

@@ -120,6 +120,10 @@ def _generate(path, dtype, prompt, openvino, block_size):
 @pytest.mark.parametrize("case", list(CASES))
 def test_openvino_matches_eager_tiny(case, tmp_path, monkeypatch):
     model_type, config, dtype, block_size, prompt_spec, tol, ov_layer = CASES[case]
+    if dtype != "float32" and not torch.cpu._is_amx_tile_supported():
+        # The plugin returns f32 logits for OV runs; the eager reference has no such fix.
+        pytest.skip("vLLM eager with logprobs compiles triton-cpu kernels for half logits, which takes minutes and "
+                    "runs out of memory on CPUs without AMX")
     select_cpu_platform()
     if dtype == "float32":
         monkeypatch.setenv("OV_INFERENCE_PRECISION_HINT", "f32")

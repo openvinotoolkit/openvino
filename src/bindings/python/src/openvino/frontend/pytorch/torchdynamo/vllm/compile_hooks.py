@@ -351,14 +351,9 @@ def apply_post_config(config: dict[str, Any], device: str, options: Mapping[str,
     for key, value in _preset._PRESET_CONFIG.items():
         config.setdefault(key, value)
 
-    precisions = _preset.precision_config(model_float_precision(om))
-    # Env var overrides; setting only one risks a mismatch.
-    for key, env in (("KV_CACHE_PRECISION", "OV_KV_CACHE_PRECISION"),
-                     ("INFERENCE_PRECISION_HINT", "OV_INFERENCE_PRECISION_HINT")):
-        if (override := os.environ.get(env)):
-            config.setdefault(key, override)
-        else:
-            config.setdefault(key, precisions[key])
+    # Env var overrides included; setting only one risks a mismatch.
+    for key, value in _preset.effective_precision_config(model_float_precision(om)).items():
+        config.setdefault(key, value)
     if config["KV_CACHE_PRECISION"] != config["INFERENCE_PRECISION_HINT"]:
         logger.warning(
             "KV_CACHE_PRECISION=%s and INFERENCE_PRECISION_HINT=%s differ; the OV CPU "

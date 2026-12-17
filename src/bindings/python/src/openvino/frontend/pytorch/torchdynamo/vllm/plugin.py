@@ -69,6 +69,49 @@ def _model_device(model: Any) -> str:
     return str((getattr(model, "_ov_compile_options", None) or {}).get("device", "CPU"))
 
 
+def _ov_cpu_precisions(model_dtype: Any) -> "tuple[torch.dtype, torch.dtype] | None":
+    """(compute, KV cache) torch dtypes OV CPU uses for a `model_dtype` model, or None for a non-float one."""
+    import torch
+    from openvino.frontend.pytorch.torchdynamo.vllm import preset
+    to_et = {torch.bfloat16: "bf16", torch.float16: "f16", torch.float32: "f32"}
+    if model_dtype not in to_et:
+        return None
+    config = preset.effective_precision_config(to_et[model_dtype])
+    to_torch = {et: dt for dt, et in to_et.items()}
+    compute, kv = to_torch.get(config["INFERENCE_PRECISION_HINT"]), to_torch.get(config["KV_CACHE_PRECISION"])
+    return (compute, kv) if compute is not None and kv is not None else None
+
+
+def _match_kv_cache_dtype(model: "torch.nn.Module", dtype: "torch.dtype") -> int:
+    """Give auto-dtype attention layers a `dtype` KV cache; return how many changed.
+
+    Otherwise vLLM allocates its pool in the model dtype, PA can't alias it and binds a private zero-filled copy.
+    """
+    from vllm.model_executor.layers.attention.attention import Attention
+    changed = 0
+    for module in model.modules():
+        if (isinstance(module, Attention) and module.kv_cache_dtype == "auto"
+                and module.kv_cache_torch_dtype != dtype):
+            module.kv_cache_torch_dtype = dtype
+            changed += 1
+    return changed
+
+
+def _float_logits(model: "torch.nn.Module", dtype: "torch.dtype") -> None:
+    """Return `dtype` logits from compute_logits.
+
+    Without AMX, OV computes half models in f32, and vLLM's triton-cpu sampler kernels compile very slowly and
+    out of memory for half-precision logits; vLLM eager hits the same as soon as logprobs are requested.
+    """
+    orig = model.compute_logits
+
+    def compute_logits(*args: Any, **kwargs: Any) -> Any:
+        logits = orig(*args, **kwargs)
+        return logits.to(dtype) if logits is not None and logits.dtype != dtype else logits
+
+    model.compute_logits = compute_logits
+
+
 def _int8_lm_head_source(model: Any, weight: "torch.Tensor") -> "tuple[Any, Any, Any] | None":
     """The stashed int8 tensors `weight` was decompressed from, or None; pops the stash.
 
@@ -387,6 +430,12 @@ def _patch_cpu_model_runner() -> None:
             options["default_float_type"] = _model_dtype
         options.update(_ov_user_options(self.vllm_config))
 
+        precisions = _ov_cpu_precisions(_model_dtype) if str(options.get("device", "CPU")).startswith("CPU") else None
+        if precisions is not None and precisions[1] != _model_dtype:
+            if (n_kv := _match_kv_cache_dtype(self.model, precisions[1])):
+                logger.info("[OV plugin] KV cache allocated in %s to match OV PagedAttention (%d layers)",
+                            precisions[1], n_kv)
+
         from openvino.frontend.pytorch.torchdynamo.vllm import owns_kv_cache_update
         if owns_kv_cache_update(options):
             try:
@@ -449,6 +498,12 @@ def _patch_cpu_model_runner() -> None:
             _install_ov_lm_head(self.model)
         # After the fused-head hooks, so the scope also covers their host-side sampling.
         _scope_mrv2_host_threads()
+        import torch
+        # Last: the fused head replaces compute_logits while compiling.
+        if (precisions is not None and precisions[0] == torch.float32 and _model_dtype != torch.float32
+                and hasattr(self.model, "compute_logits")):
+            _float_logits(self.model, torch.float32)
+            logger.info("[OV plugin] logits returned in float32 (OV computes the %s model in f32)", _model_dtype)
 
     CPUModelRunner.load_model = patched_load_model
     CPUModelRunner._ov_plugin_patched = True
