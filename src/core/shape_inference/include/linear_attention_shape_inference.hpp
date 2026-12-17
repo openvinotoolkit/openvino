@@ -85,11 +85,11 @@ std::vector<TRShape> shape_infer(const LinearAttention* op, const std::vector<T>
                                name,
                                "` batch and sequence dimensions must match `query`; got ",
                                ps);
-        // beta may hold one rate shared by all heads.
-        const bool shared = allow_shared_head && ps[2] == TDim(1);
+        // beta may hold one rate shared by all heads, so a head dimension that can be 1 is not merged into Hv.
+        const bool maybe_shared = allow_shared_head && ps[2].compatible(TDim(1));
         NODE_SHAPE_INFER_CHECK(op,
                                input_shapes,
-                               shared || TDim::merge(hv, hv, ps[2]),
+                               maybe_shared || TDim::merge(hv, hv, ps[2]),
                                "`",
                                name,
                                "` head dimension ",

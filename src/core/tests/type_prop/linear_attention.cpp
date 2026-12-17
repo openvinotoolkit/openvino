@@ -112,6 +112,14 @@ TEST_F(LinearAttentionTypeProp, per_head_beta) {
     EXPECT_EQ(op->get_output_partial_shape(OUTPUT), (PartialShape{B, T, HQ, DV}));
 }
 
+TEST_F(LinearAttentionTypeProp, beta_head_interval_may_be_shared) {
+    // [1, 2] may be 1 (shared) at runtime, so it must not be merged into Hv = 4 and rejected.
+    Args a;
+    a.beta = {B, T, Dimension(1, 2)};
+    const auto op = make_op(a.make());
+    EXPECT_EQ(op->get_output_partial_shape(OUTPUT), (PartialShape{B, T, HQ, DV}));
+}
+
 TEST_F(LinearAttentionTypeProp, linear_rule_without_optional_inputs) {
     Args a;
     a.has_past = a.has_decay = a.has_beta = false;
