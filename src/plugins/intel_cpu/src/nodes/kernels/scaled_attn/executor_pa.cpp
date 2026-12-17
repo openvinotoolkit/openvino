@@ -526,6 +526,14 @@ struct MHAHelper {
         //   aka: M:1~block_size, N:S, K:block_size
         // Because K and V are from cache, can use M2'=rnd_up(M2, block_size) to simplify logic
         auto in_type = precision_of<DATA_TYPE>::value;
+        const bool dimensions_changed =
+            this->H != H || this->S != S || this->SV != SV || this->Hk != Hk || _block_size != block_size;
+#    if defined(OPENVINO_ARCH_X86_64)
+        if (this->S != S || _block_size != block_size) {
+            _gemv.reset();
+            _fastpath_valid_prec = ov::element::dynamic;
+        }
+#    endif
         this->H = H;
         this->S = S;
         this->SV = SV;
@@ -544,11 +552,7 @@ struct MHAHelper {
         _new_score_stride = std::max(prev_score_stride, want_score_stride);
         // std::max(S, SV) here is to ensure by_channel quantize has enough buffer to use
         constexpr bool q_is_xf16 = any_of(precision_of<DATA_TYPE>::value, ov::element::bf16, ov::element::f16);
-        if (_params.quant_key_bychannel || _params.quant_value_bychannel) {
-            _output.resize<float>({_nthr, _block_size, H, std::max(S, SV)});
-        } else {
-            _output.resize<float>({_nthr, _block_size, H, SV});
-        }
+        _output.resize<float>({_nthr, _block_size, H, std::max(S, SV)});
 
         // to ensure qk s8s8 s32 has enough buffer
         if (_params.is_sage_attn && H * std::max(S, SV) < _block_size) {
@@ -560,7 +564,7 @@ struct MHAHelper {
         }
 
         // TODO: kernel supports stride
-        if (!AarchF16 && (_qk_gemm.empty() || prev_score_stride < _new_score_stride)) {
+        if (!AarchF16 && (dimensions_changed || _qk_gemm.empty() || prev_score_stride < _new_score_stride)) {
             _qk_gemm.resize(_block_size);
             _wv_gemm.resize(_block_size);
             _wv_gemm_acc.resize(_block_size);
@@ -672,7 +676,7 @@ struct MHAHelper {
         }
         if (AarchF16) {
             // It is required to keep kv_cache continuous in mem, as kleidi do not support accumulation
-            _wv_scratch_b.resize<DATA_TYPE>({batch, Hk, kv_len_in_blocks, _block_size * rnd_up(SV, _block_size)});
+            _wv_scratch_b.resize<DATA_TYPE>({batch, Hk, kv_len_in_blocks, _block_size * SV});
         } else {
             _wv_scratch_b.resize<DATA_TYPE>({batch, kv_len_in_blocks, Hk, _block_size * rnd_up(SV, _block_size)});
         }
@@ -816,10 +820,10 @@ struct MHAHelper {
                                                      dst_f32,
                                                      scale_b,
                                                      _wsp.data() + ithr * _wsp_size_per_thread,
-                                                     _qk_scratch_a ? _qk_scratch_a.ptr<DATA_TYPE>(ithr, 0) : nullptr);
+                                                     _qk_scratch_a ? _qk_scratch_a.ptr_v(ithr) : nullptr);
 #    endif
                 } else {
-                    auto* k_ptr = qk_scratch_b.ptr<DATA_TYPE>(k_blk, hk);
+                    auto* k_ptr = qk_scratch_b.ptr_v(k_blk, hk);
                     _qk_gemm[q_cnt - 1]->executeGemm(q_cnt < _block_size,
                                                      q_ptr,
                                                      k_ptr,
@@ -827,7 +831,7 @@ struct MHAHelper {
                                                      nullptr,
                                                      nullptr,
                                                      _wsp.data() + ithr * _wsp_size_per_thread,
-                                                     _qk_scratch_a ? _qk_scratch_a.ptr<DATA_TYPE>(ithr, 0) : nullptr);
+                                                     _qk_scratch_a ? _qk_scratch_a.ptr_v(ithr) : nullptr);
                 }
             }
 
@@ -943,9 +947,9 @@ struct MHAHelper {
                         continue;
                     }
                 }
-                DATA_TYPE* v_ptr = nullptr;
+                void* v_ptr = nullptr;
                 if (q_is_xf16 || !q_cache_is_same) {
-                    v_ptr = wv_scratch_b.ptr<DATA_TYPE>(v_blk, hk);
+                    v_ptr = wv_scratch_b.ptr_v(v_blk, hk);
                 } else {
                     v_ptr = present_value.ptr<DATA_TYPE>(block_table[v_blk], hk);
                 }
@@ -957,17 +961,16 @@ struct MHAHelper {
                                                      nullptr,
                                                      nullptr,
                                                      _wsp.data() + ithr * _wsp_size_per_thread,
-                                                     _wv_scratch_a ? _wv_scratch_a.ptr<DATA_TYPE>(ithr, 0) : nullptr);
+                                                     _wv_scratch_a ? _wv_scratch_a.ptr_v(ithr) : nullptr);
                 } else {
-                    _wv_gemm_acc[q_cnt - 1]->executeGemm(
-                        q_cnt < _block_size,
-                        w_ptr + v_blk * _block_size,
-                        v_ptr,
-                        fp32_out_ptr,
-                        nullptr,
-                        nullptr,
-                        _wsp.data() + ithr * _wsp_size_per_thread,
-                        _wv_scratch_a ? _wv_scratch_a.ptr<DATA_TYPE>(ithr, 0) : nullptr);
+                    _wv_gemm_acc[q_cnt - 1]->executeGemm(q_cnt < _block_size,
+                                                         w_ptr + v_blk * _block_size,
+                                                         v_ptr,
+                                                         fp32_out_ptr,
+                                                         nullptr,
+                                                         nullptr,
+                                                         _wsp.data() + ithr * _wsp_size_per_thread,
+                                                         _wv_scratch_a ? _wv_scratch_a.ptr_v(ithr) : nullptr);
                 }
             }
             if (q_is_xf16) {
@@ -1039,7 +1042,7 @@ struct MHAHelper {
             // 1 1 1 0 ...
             // just computing the positions of 1 should be enough
             for (size_t k_blk = 0; k_blk < cur_kv_len_blocks; k_blk++) {
-                auto* k_ptr = qk_scratch_b.ptr<DATA_TYPE>(k_blk, hk);
+                auto* k_ptr = qk_scratch_b.ptr_v(k_blk, hk);
                 auto* qk_out_ptr =
                     c_ptr +
                     (precision_of<DATA_TYPE>::value == ov::element::Type_t::f32 ? _block_size : _block_size / 2) *
@@ -1277,7 +1280,7 @@ struct MHAHelper {
             }
         }
 
-        memset(_output.ptr<float>(ithr), 0, q_len * H * SV * sizeof(float));
+        memset(_output.ptr<float>(ithr), 0, q_len * _output.stride(1) * sizeof(float));
         for (size_t pv = 0, i = 0; pv < cur_kv_len; pv += _block_size, i++) {
             auto block_number = block_table[i];
             for (size_t pq = 0; pq < q_len; pq++) {
@@ -2247,6 +2250,9 @@ struct AttentionExecutor : public PagedAttentionExecutor {
         // TODO: Support multiple batches. Currently only support B_seq is 1.
         if (xattention_threshold && q.size(0) > 1 && B_seq == 1) {
             sparse_attention_mask.resize(B_seq);
+            if (_helper.H != H || _helper.S != S || _helper.Hk != Hk) {
+                _xatt._xattn_gemm.clear();
+            }
             _xatt.init(B_token, H, 1, S, Hk, xattention_stride, xattention_block_size, q.m_dt);
             size_t seq_idx = 0;
             _xatt.estimate(q,

@@ -1,6 +1,7 @@
-// Copyright (C)  2026 FUJITSU LIMITED
+// Copyright (C) 2018-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
+// Copyright (C)  2026 FUJITSU LIMITED
 
 #include "common_test_utils/include/common_test_utils/ov_tensor_utils.hpp"
 #include "internal_properties.hpp"
@@ -96,6 +97,10 @@ INSTANTIATE_TEST_SUITE_P(smoke_PagedAttnVSMatmulTest,
                                             ::testing::Values(0),              // sliding_window = 0
                                             ::testing::ValuesIn(additional_configs),
                                             ::testing::Values(false)),         // addSharedReader
+                         PagedAttnTestBase::getTestCaseName);
+INSTANTIATE_TEST_SUITE_P(smoke_PagedAttnFP16Cache,
+                         PagedAttnVSMatmulTest,
+                         ::testing::ValuesIn(PagedAttnVSMatmulTest::getFP16TestParams()),
                          PagedAttnTestBase::getTestCaseName);
 }  // namespace
 

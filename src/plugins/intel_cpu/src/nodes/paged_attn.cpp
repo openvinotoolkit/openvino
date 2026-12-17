@@ -54,6 +54,8 @@ struct PagedAttentionKey {
     ov::element::Type keyCachePrecision;
     ov::element::Type valueCachePrecision;
     size_t headSize = 0;
+    size_t valueHeadSize = 0;
+    size_t queryFeatures = 0;
     size_t numKvHeads = 0;
     bool quantKeyByChannel = false;
     bool quantValueByChannel = false;
@@ -69,6 +71,8 @@ size_t PagedAttentionKey::hash() const {
     seed = hash_combine(seed, keyCachePrecision.hash());
     seed = hash_combine(seed, valueCachePrecision.hash());
     seed = hash_combine(seed, headSize);
+    seed = hash_combine(seed, valueHeadSize);
+    seed = hash_combine(seed, queryFeatures);
     seed = hash_combine(seed, numKvHeads);
     seed = hash_combine(seed, quantKeyByChannel);
     seed = hash_combine(seed, quantValueByChannel);
@@ -81,7 +85,7 @@ bool PagedAttentionKey::operator==(const PagedAttentionKey& rhs) const {
     return rtPrecision == rhs.rtPrecision && keyCachePrecision == rhs.keyCachePrecision &&
            valueCachePrecision == rhs.valueCachePrecision && quantKeyByChannel == rhs.quantKeyByChannel &&
            quantValueByChannel == rhs.quantValueByChannel && isSageAttn == rhs.isSageAttn && headSize == rhs.headSize &&
-           numKvHeads == rhs.numKvHeads;
+           numKvHeads == rhs.numKvHeads && valueHeadSize == rhs.valueHeadSize && queryFeatures == rhs.queryFeatures;
 }
 
 PagedAttention::PagedAttention(const std::shared_ptr<ov::Node>& op, const GraphContext::CPtr& context)
@@ -102,9 +106,10 @@ PagedAttention::PagedAttention(const std::shared_ptr<ov::Node>& op, const GraphC
     // BRGEMM kernels. Shapes cannot be used here because cache inputs are fully dynamic at
     // createPrimitive time.
     const auto& rt = op->get_rt_info();
-    CPU_NODE_ASSERT(rt.count("k_head_size") != 0UL && rt.count("num_k_heads") != 0UL,
-                    "Runtime info k_head_size and num_k_heads are required for PagedAttention node.");
+    CPU_NODE_ASSERT(rt.count("k_head_size") != 0UL && rt.count("v_head_size") != 0UL && rt.count("num_k_heads") != 0UL,
+                    "Runtime info k_head_size, v_head_size and num_k_heads are required for PagedAttention node.");
     m_head_size = rt.at("k_head_size").as<size_t>();
+    m_value_head_size = rt.at("v_head_size").as<size_t>();
     m_num_kv_heads = rt.at("num_k_heads").as<size_t>();
 }
 
@@ -331,6 +336,8 @@ void PagedAttention::createPrimitive() {
                              kCachePrecision,
                              vCachePrecision,
                              m_head_size,
+                             m_value_head_size,
+                             getInputShapeAtPort(PagedAttentionExecutor::ID_Q).getDims()[1],
                              m_num_kv_heads,
                              quantKeybyChannel,
                              quantValuebyChannel,
@@ -517,7 +524,9 @@ ov::element::Type PagedAttention::getRuntimePrecision() const {
     // bf16 should be enabled only when platform supports
     if (rtPrecision == ov::element::bf16 && ov::with_cpu_x86_bfloat16()) {
         rtPrecision = ov::element::bf16;
-    } else if (rtPrecision == ov::element::f16 && ov::with_cpu_x86_avx512_core_fp16()) {
+    } else if (rtPrecision == ov::element::f16 &&
+               (ov::with_cpu_x86_avx512_core_amx_fp16() ||
+                (context->getConfig().enableSageAttn && ov::with_cpu_x86_avx512_core_fp16()))) {
         rtPrecision = ov::element::f16;
     } else {
         rtPrecision = ov::element::f32;

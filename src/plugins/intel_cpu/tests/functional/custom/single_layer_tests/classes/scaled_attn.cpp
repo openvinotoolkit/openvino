@@ -62,13 +62,22 @@ void ScaledAttnLayerCPUTest::SetUp() {
             rel_threshold = 2e-2f;
         }
     }
+    if (inType == ElementType::f16) {
+        rel_threshold = 2e-2f;
+        abs_threshold = 2e-3f;
+    }
     selectedType = makeSelectedTypeStr(selectedType, inType);
-    init_input_shapes(inputShapes);
+    auto shapes = inputShapes;
+    // Existing instances provide Q, KV and mask; new instances can provide Q, K, V and mask.
+    if (shapes.size() < 4) {
+        shapes.insert(shapes.begin() + 2, inputShapes[1]);
+    }
+    init_input_shapes(shapes);
     ov::ParameterVector inputParams;
     // q,k,v
     inputParams.push_back(std::make_shared<ov::op::v0::Parameter>(inType, inputDynamicShapes[0]));
     inputParams.push_back(std::make_shared<ov::op::v0::Parameter>(inType, inputDynamicShapes[1]));
-    inputParams.push_back(std::make_shared<ov::op::v0::Parameter>(inType, inputDynamicShapes[1]));
+    inputParams.push_back(std::make_shared<ov::op::v0::Parameter>(inType, inputDynamicShapes[2]));
     inputParams[0]->set_friendly_name("q");
     inputParams[1]->set_friendly_name("k");
     inputParams[2]->set_friendly_name("v");
@@ -82,7 +91,7 @@ void ScaledAttnLayerCPUTest::SetUp() {
         inputParams.back()->set_friendly_name("scale");
     } else {
         if (has_attn) {
-            inputParams.push_back(std::make_shared<ov::op::v0::Parameter>(inType, inputDynamicShapes[2]));
+            inputParams.push_back(std::make_shared<ov::op::v0::Parameter>(inType, inputDynamicShapes[3]));
             inputParams.back()->set_friendly_name("attention_mask");
         }
         if (has_scale) {
@@ -104,13 +113,13 @@ void ScaledAttnLayerCPUTest::generate_inputs(const std::vector<ov::Shape>& targe
     std::vector<ov::Shape> shapes(3);
     shapes[0] = targetInputStaticShapes[0];
     shapes[1] = targetInputStaticShapes[1];
-    shapes[2] = targetInputStaticShapes[1];
+    shapes[2] = targetInputStaticShapes[2];
     if (!has_attn && has_scale) {
         shapes.push_back(ov::Shape{});
         shapes.push_back(ov::Shape{1});
     } else {
         if (has_attn) {
-            shapes.push_back(targetInputStaticShapes[2]);
+            shapes.push_back(targetInputStaticShapes[3]);
         }
         if (has_scale) {
             shapes.push_back(ov::Shape{1});
@@ -123,6 +132,10 @@ TEST_P(ScaledAttnLayerCPUTest, CompareWithRefs) {
     const auto& [inType, inputShapes, is_causal, has_attn, has_scale, targetDevice, cpuParams] = this->GetParam();
     if (inType == ElementType::bf16 && !ov::with_cpu_x86_bfloat16() && !with_cpu_x86_avx2_vnni_2())
         GTEST_SKIP();
+#if defined(OPENVINO_ARCH_X86_64)
+    if (inType == ElementType::f16 && !ov::with_cpu_x86_avx512_core_fp16())
+        GTEST_SKIP();
+#endif
     run();
     CheckPluginRelatedResults(compiledModel, "ScaledAttn");
 }

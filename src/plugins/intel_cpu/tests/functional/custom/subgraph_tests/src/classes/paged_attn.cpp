@@ -4,6 +4,9 @@
 
 #include "paged_attn.hpp"
 
+#include <array>
+#include <cstring>
+
 #include "common_test_utils/include/common_test_utils/ov_tensor_utils.hpp"
 #include "common_test_utils/node_builders/constant.hpp"
 #include "common_test_utils/ov_test_utils.hpp"
@@ -105,12 +108,14 @@ std::shared_ptr<ov::Model> PagedAttnTestBase::get_model(ov::element::Type data_t
                                         bool use_sink_input,
                                         int32_t sliding_window,
                                         bool add_shared_reader) {
+    const auto kv_heads = kvHeadNum ? static_cast<int64_t>(kvHeadNum) : head_num;
+    const auto value_size = valueHeadSize ? static_cast<int64_t>(valueHeadSize) : head_size;
     // q [batch_in_tokens, head_num * head_size]
     // k [batch_in_tokens, head_num * head_size]
     // v [batch_in_tokens, head_num * head_size]
-    auto q = utils::make_param(data_type, PartialShape{ov::Dimension::dynamic(), ov::Dimension::dynamic()}, "q");
-    auto k = utils::make_param(data_type, PartialShape{ov::Dimension::dynamic(), head_num * head_size}, "k");
-    auto v = utils::make_param(data_type, PartialShape{ov::Dimension::dynamic(), head_num * head_size}, "v");
+    auto q = utils::make_param(data_type, PartialShape{ov::Dimension::dynamic(), head_num * head_size}, "q");
+    auto k = utils::make_param(data_type, PartialShape{ov::Dimension::dynamic(), kv_heads * head_size}, "k");
+    auto v = utils::make_param(data_type, PartialShape{ov::Dimension::dynamic(), kv_heads * value_size}, "v");
     auto key_cache = utils::make_param(ov::element::dynamic,
                                                    PartialShape{ov::Dimension::dynamic(), 32, ov::Dimension::dynamic()},
                                                    "key_cache.0");
@@ -210,10 +215,10 @@ std::shared_ptr<ov::Model> PagedAttnTestBase::get_model(ov::element::Type data_t
 
     auto paged_attn = std::make_shared<op::PagedAttentionExtension>(paged_attn_inputs);
 
-    paged_attn->get_rt_info()["num_k_heads"] = head_num;
+    paged_attn->get_rt_info()["num_k_heads"] = kv_heads;
     paged_attn->get_rt_info()["k_head_size"] = head_size;
-    paged_attn->get_rt_info()["num_v_heads"] = head_num;
-    paged_attn->get_rt_info()["v_head_size"] = head_size;
+    paged_attn->get_rt_info()["num_v_heads"] = kv_heads;
+    paged_attn->get_rt_info()["v_head_size"] = value_size;
 
     if (add_shared_reader) {
         // Gemma 4-style architecture: the writer layer's output feeds into the
@@ -238,10 +243,10 @@ std::shared_ptr<ov::Model> PagedAttnTestBase::get_model(ov::element::Type data_t
         pa2_inputs[1] = k_reader;
         pa2_inputs[2] = v_reader;
         auto paged_attn_2 = std::make_shared<op::PagedAttentionExtension>(pa2_inputs, /*write_kv_cache=*/false);
-        paged_attn_2->get_rt_info()["num_k_heads"] = head_num;
+        paged_attn_2->get_rt_info()["num_k_heads"] = kv_heads;
         paged_attn_2->get_rt_info()["k_head_size"] = head_size;
-        paged_attn_2->get_rt_info()["num_v_heads"] = head_num;
-        paged_attn_2->get_rt_info()["v_head_size"] = head_size;
+        paged_attn_2->get_rt_info()["num_v_heads"] = kv_heads;
+        paged_attn_2->get_rt_info()["v_head_size"] = value_size;
         return std::make_shared<ov::Model>(OutputVector{paged_attn, paged_attn_2}, params);
     }
 
@@ -422,35 +427,64 @@ void PagedAttnTestBase::SetUp() {
         rel_threshold = 0.01f;
     }
 
-    configuration.insert(additional_config.begin(), additional_config.end());
+    for (const auto& [name, value] : additional_config) {
+        configuration[name] = value;
+    }
     init_input_shapes(inputShapes);
-    ov::ParameterVector inputParams;
+    const auto head_size = static_cast<int64_t>(targetStaticShapes[0][0][3]);
+    const auto head_num = static_cast<int64_t>(targetStaticShapes[0][0][2]);
+    // Extended Matmul instances provide Q, past K, V and past V in L,B,H,S layout.
+    if (inputShapes.size() == 4) {
+        kvHeadNum = targetStaticShapes[0][1][2];
+        valueHeadSize = targetStaticShapes[0][2][3];
+        abs_threshold = 2e-3f;
+        rel_threshold = 2e-2f;
+    }
 
     this->sliding_window = slidingWindow;
-    function = get_model(inType, enableXattn, 64, 8, sinkInput, slidingWindow, addSharedReader);
-    functionRefs = get_ref_model(inType, 64, 8, sinkInput, addSharedReader);
+    function = get_model(inType, enableXattn, head_size, head_num, sinkInput, slidingWindow, addSharedReader);
+    functionRefs = get_ref_model(inputShapes.size() == 4 ? ov::element::f32 : ov::element::Type(inType),
+                                 head_size,
+                                 head_num,
+                                 sinkInput,
+                                 addSharedReader);
     targetDevice = ov::test::utils::DEVICE_CPU;
 }
 void PagedAttnTestBase::generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) {
-    // Check if the reference model uses sink input by examining the number of parameters
-    bool ref_model_uses_sink = (functionRefs->get_parameters().size() == 8);
+    // Match optional inputs by name so the separate past-V initializer does not imply a sink.
+    const bool ref_model_uses_sink = std::any_of(functionRefs->get_parameters().begin(),
+                                                 functionRefs->get_parameters().end(),
+                                                 [](const auto& param) {
+                                                     return param->get_friendly_name() == "sink";
+                                                 });
 
     std::vector<ov::Shape> shapes;
     shapes.push_back(targetInputStaticShapes[0]);  // q
-    shapes.push_back(targetInputStaticShapes[0]);  // k
-    shapes.push_back(targetInputStaticShapes[0]);  // v
+    auto k_shape = targetInputStaticShapes[0];
+    if (targetInputStaticShapes.size() == 4) {
+        k_shape[2] = targetInputStaticShapes[1][2];
+    }
+    shapes.push_back(k_shape);                                                                     // k
+    shapes.push_back(targetInputStaticShapes.size() == 4 ? targetInputStaticShapes[2] : k_shape);  // v
     // atten_mask shape: always rectangular [1, heads, q_len, total_kv_len]
     // total_kv_len = past_len_count + seq_len to cover all past and current KV tokens
     auto seq_len = targetInputStaticShapes[0][0];
     size_t total_kv_len = static_cast<size_t>(past_len_count) + seq_len;
-    shapes.push_back({1, 8, seq_len, total_kv_len});  // atten_mask (rectangular)
+    shapes.push_back({1, targetInputStaticShapes[0][2], seq_len, total_kv_len});  // atten_mask (rectangular)
     shapes.push_back({1});                            // scale
 
     if (ref_model_uses_sink) {
-        shapes.push_back({1, 8, 1, 1});  // sink
+        shapes.push_back({1, targetInputStaticShapes[0][2], 1, 1});  // sink
     }
 
     shapes.push_back(targetInputStaticShapes[1]);  // past_kv
+    if (std::any_of(functionRefs->get_parameters().begin(),
+                    functionRefs->get_parameters().end(),
+                    [](const auto& param) {
+                        return param->get_friendly_name() == "past_value";
+                    })) {
+        shapes.push_back(targetInputStaticShapes.size() == 4 ? targetInputStaticShapes[3] : targetInputStaticShapes[1]);
+    }
     // beam_idx shape: [batch]
     shapes.push_back({targetInputStaticShapes[0][1]});  // beam_idx
 
@@ -463,7 +497,29 @@ void PagedAttnTestBase::generate(int idx,
                         bool extendBlockIndices,
                         bool use_sink_input) {
     inputs.clear();
-    auto create_input = [this](std::shared_ptr<ov::op::v0::Parameter> param, ov::Shape shape, float val) {
+    auto create_input = [this, &targetInputStaticShapes](std::shared_ptr<ov::op::v0::Parameter> param,
+                                                         ov::Shape shape,
+                                                         float val) {
+        auto fill = [&](auto* data, size_t size) {
+            if (targetStaticShapes[0].size() == 4 &&
+                (param->get_friendly_name() == "q" || param->get_friendly_name() == "k" ||
+                 param->get_friendly_name() == "v")) {
+                const auto width = shape.back() * (shape.size() == 4 ? shape[2] : 1);
+                const auto head_size =
+                    param->get_friendly_name() == "v" ? targetInputStaticShapes[2][3] : targetInputStaticShapes[0][3];
+                for (size_t i = 0; i < size; ++i) {
+                    const auto token = i / width + static_cast<size_t>(past_len_count);
+                    const auto channel = i % width;
+                    const auto head = channel / head_size;
+                    // Every token and full cache block spans all 16 quantization levels.
+                    const auto level =
+                        (token * 5 + channel * 7 + head * 3 + token / 32 * 7 + static_cast<size_t>(val) * 3) % 16;
+                    data[i] = static_cast<float>(static_cast<int>(level) - 8) / 32.f;
+                }
+            } else {
+                strided_iota(data, size, val, 0.1f);
+            }
+        };
         if (param->get_element_type() == ov::element::i32) {
             ov::Tensor t{ov::element::i32, shape};
             auto size = shape[0];
@@ -475,32 +531,34 @@ void PagedAttnTestBase::generate(int idx,
             inputs.insert({param, t});
         } else if (param->get_element_type() == ov::element::f32) {
             ov::Tensor t{ov::element::f32, shape};
-            strided_iota(static_cast<float*>(t.data()), t.get_size(), val, 0.1f);
+            fill(t.data<float>(), t.get_size());
             inputs.insert({param, t});
         } else if (param->get_element_type() == ov::element::f16) {
             ov::Tensor t{ov::element::f16, shape};
-            strided_iota(static_cast<ov::float16*>(t.data()), t.get_size(), val, 0.1f);
+            fill(t.data<ov::float16>(), t.get_size());
             inputs.insert({param, t});
         } else {
             ASSERT_TRUE(param->get_element_type() == ov::element::bf16);
             ov::Tensor t{ov::element::bf16, shape};
-            strided_iota(static_cast<ov::bfloat16*>(t.data()), t.get_size(), val, 0.1f);
+            fill(t.data<ov::bfloat16>(), t.get_size());
             inputs.insert({param, t});
         }
     };
 
     if (isPagedAttn) {
         auto qkv_shape = targetInputStaticShapes[0];
+        auto k_shape = qkv_shape;
+        auto v_shape = qkv_shape;
+        if (targetInputStaticShapes.size() == 4) {
+            k_shape[2] = targetInputStaticShapes[1][2];
+            v_shape = targetInputStaticShapes[2];
+        }
         // L, B, H, S -> L * B, H * S
         create_input(function->get_parameters()[0],
                         {qkv_shape[0] * qkv_shape[1], qkv_shape[2] * qkv_shape[3]},
                         idx + 1.0f);
-        create_input(function->get_parameters()[1],
-                        {qkv_shape[0] * qkv_shape[1], qkv_shape[2] * qkv_shape[3]},
-                        idx + 2.0f);
-        create_input(function->get_parameters()[2],
-                        {qkv_shape[0] * qkv_shape[1], qkv_shape[2] * qkv_shape[3]},
-                        idx + 3.0f);
+        create_input(function->get_parameters()[1], {k_shape[0] * k_shape[1], k_shape[2] * k_shape[3]}, idx + 2.0f);
+        create_input(function->get_parameters()[2], {v_shape[0] * v_shape[1], v_shape[2] * v_shape[3]}, idx + 3.0f);
         size_t batch_size_in_sequences = 1;
         // The test here simulates pagedAttn calcuation with 1 subsequence
         // idx = 0 means 1st token calculation, idx > 0 means 2nd token calculation
@@ -572,8 +630,14 @@ void PagedAttnTestBase::generate(int idx,
         int param_idx = 0;
 
         create_input(params[param_idx++], targetInputStaticShapes[0], idx + 1.0f);  // q
-        create_input(params[param_idx++], targetInputStaticShapes[0], idx + 2.0f);  // k
-        create_input(params[param_idx++], targetInputStaticShapes[0], idx + 3.0f);  // v
+        auto k_shape = targetInputStaticShapes[0];
+        auto v_shape = k_shape;
+        if (targetInputStaticShapes.size() == 4) {
+            k_shape[2] = targetInputStaticShapes[1][2];
+            v_shape = targetInputStaticShapes[2];
+        }
+        create_input(params[param_idx++], k_shape, idx + 2.0f);  // k
+        create_input(params[param_idx++], v_shape, idx + 3.0f);  // v
 
         // atten_mask - always use rectangular mask [1, head_num, q_len, total_kv_len]
         auto mask_param = params[param_idx++];
@@ -610,7 +674,7 @@ void PagedAttnTestBase::generate(int idx,
         }
 
         // scale - single value for scaling
-        create_input(params[param_idx++], {1}, 1.0f / std::sqrt(64));  // scale
+        create_input(params[param_idx++], {1}, 1.0f / std::sqrt(targetInputStaticShapes[0][3]));  // scale
 
         // sink - only if model uses sink input
         if (use_sink_input) {
@@ -624,6 +688,11 @@ void PagedAttnTestBase::generate(int idx,
         auto past_kv_shape = targetInputStaticShapes[1];
         past_kv_shape[0] = 0;                                    // Always use empty past for ReadValue-based SDPA
         create_input(params[param_idx++], past_kv_shape, 0.0f);  // past_kv (empty)
+        if (params[param_idx]->get_friendly_name() == "past_value") {
+            auto past_value_shape = targetInputStaticShapes.size() == 4 ? targetInputStaticShapes[3] : past_kv_shape;
+            past_value_shape[0] = 0;
+            create_input(params[param_idx++], past_value_shape, 0.0f);
+        }
 
         // beam_idx - shape matching batch dimension
         create_input(params[param_idx++], ov::Shape{targetInputStaticShapes[0][1]},
@@ -744,21 +813,25 @@ std::shared_ptr<ov::Model> PagedAttnVSMatmulTest::get_ref_model(ov::element::Typ
     // PagedAttnVSMatmulTest reference model doesn't use sink input or shared reader
     (void)use_sink_input;  // Suppress unused parameter warning
     (void)add_shared_reader;
+    const auto kv_heads = kvHeadNum ? static_cast<int64_t>(kvHeadNum) : head_num;
+    const auto value_size = valueHeadSize ? static_cast<int64_t>(valueHeadSize) : head_size;
     // q, k, v use L,B,H,S layout
     ov::PartialShape q_shape, kv_shape, past_shape, atten_mask_shape, scale_shape;
     ov::ParameterVector inputParams;
-    past_shape = {-1, 1, head_num, head_size};
+    past_shape = {-1, 1, kv_heads, head_size};
     q_shape = {-1, 1, static_cast<int64_t>(head_num), head_size};
-    kv_shape = {-1, 1, head_num, head_size};
+    kv_shape = {-1, 1, kv_heads, head_size};
     atten_mask_shape = {1, head_num, -1, -1};
     scale_shape = {1};
 
     auto q = utils::make_param(data_type, q_shape, "q");
     auto k = utils::make_param(data_type, kv_shape, "k");
-    auto v = utils::make_param(data_type, kv_shape, "v");
+    auto v = utils::make_param(data_type, PartialShape{-1, 1, kv_heads, value_size}, "v");
     auto atten_mask = utils::make_param(data_type, atten_mask_shape, "atten_mask");
     auto scale = utils::make_param(data_type, scale_shape, "scale");
     auto past_kv = utils::make_param(data_type, past_shape, "past_kv");
+    const PartialShape past_value_shape{-1, 1, kv_heads, value_size};
+    auto past_value = utils::make_param(data_type, past_value_shape, "past_value");
     auto beam_idx = utils::make_param(ov::element::i32, ov::PartialShape{-1}, "beam_idx");
 
     inputParams.push_back(q);
@@ -767,14 +840,15 @@ std::shared_ptr<ov::Model> PagedAttnVSMatmulTest::get_ref_model(ov::element::Typ
     inputParams.push_back(atten_mask);
     inputParams.push_back(scale);
     inputParams.push_back(past_kv);
+    inputParams.push_back(past_value);
     inputParams.push_back(beam_idx);
     auto var_k =
         std::make_shared<ov::op::util::Variable>(ov::op::util::VariableInfo{past_shape, data_type, "pastk"});
     auto pastk = std::make_shared<ov::op::v6::ReadValue>(inputParams[5], var_k);
     pastk->set_friendly_name("pastk_r");
     auto var_v =
-        std::make_shared<ov::op::util::Variable>(ov::op::util::VariableInfo{past_shape, data_type, "pastv"});
-    auto pastv = std::make_shared<ov::op::v6::ReadValue>(inputParams[5], var_v);
+        std::make_shared<ov::op::util::Variable>(ov::op::util::VariableInfo{past_value_shape, data_type, "pastv"});
+    auto pastv = std::make_shared<ov::op::v6::ReadValue>(past_value, var_v);
     pastv->set_friendly_name("pastv_r");
     std::vector<size_t> transposeOrder{1, 2, 0, 3};
     auto preOrder = op::v0::Constant::create(ov::element::i32, {4}, transposeOrder);
@@ -804,11 +878,24 @@ std::shared_ptr<ov::Model> PagedAttnVSMatmulTest::get_ref_model(ov::element::Typ
     auto ConvertLike_484 =
         std::make_shared<ov::op::v1::ConvertLike>(op::v0::Constant::create(ov::element::i32, {}, {1}), q_in);
     auto ConvertLike_491 =
-        std::make_shared<ov::op::v1::ConvertLike>(op::v0::Constant::create(ov::element::i32, {}, {64}), q_in);
+        std::make_shared<ov::op::v1::ConvertLike>(op::v0::Constant::create(ov::element::i32, {}, {head_size}), q_in);
     auto Sqrt_492 = std::make_shared<ov::op::v0::Sqrt>(ConvertLike_491);
     auto Divide_493 = std::make_shared<ov::op::v1::Divide>(ConvertLike_484, Sqrt_492);
     auto Multiply_494 = std::make_shared<ov::op::v1::Multiply>(q_in, Divide_493);
-    auto Transpose_442 = std::make_shared<ov::op::v1::Transpose>(concatK, preOrder);
+    auto repeat_heads = [&](const std::shared_ptr<ov::Node>& data) -> std::shared_ptr<ov::Node> {
+        if (kv_heads == head_num) {
+            return data;
+        }
+        std::vector<int32_t> indices(head_num);
+        for (int64_t h = 0; h < head_num; ++h) {
+            indices[h] = static_cast<int32_t>(h / (head_num / kv_heads));
+        }
+        return std::make_shared<ov::op::v8::Gather>(
+            data,
+            op::v0::Constant::create(ov::element::i32, Shape{indices.size()}, indices),
+            one_scalar_const);
+    };
+    auto Transpose_442 = repeat_heads(std::make_shared<ov::op::v1::Transpose>(concatK, preOrder));
     auto ShapeOf_479 = std::make_shared<ov::op::v3::ShapeOf>(Transpose_442, ov::element::i32);
     auto ShapeOf_495 = std::make_shared<ov::op::v3::ShapeOf>(ShapeOf_479, ov::element::i32);
     auto Add_497 =
@@ -830,7 +917,7 @@ std::shared_ptr<ov::Model> PagedAttnVSMatmulTest::get_ref_model(ov::element::Typ
     // q_len
     auto q_len = std::make_shared<ov::op::v8::Gather>(ShapeOf_478, neg_2_scalar_const, zero_scalar_const, 0);
     // past_len
-    auto shape_past_len = std::make_shared<ov::op::v3::ShapeOf>(past_kv, ov::element::i32);
+    auto shape_past_len = std::make_shared<ov::op::v3::ShapeOf>(pastk, ov::element::i32);
     auto past_len = std::make_shared<ov::op::v8::Gather>(shape_past_len, zero_scalar_const, zero_scalar_const, 0);
     auto total_len = std::make_shared<ov::op::v1::Add>(q_len, past_len);
     auto Range_534 =
@@ -857,14 +944,16 @@ std::shared_ptr<ov::Model> PagedAttnVSMatmulTest::get_ref_model(ov::element::Typ
 
     // softmax
     auto Softmax_9787 = std::make_shared<ov::op::v8::Softmax>(Add_600, -1);
-    auto Transpose_443 = std::make_shared<ov::op::v1::Transpose>(concatV, preOrder);
+    auto Transpose_443 = repeat_heads(std::make_shared<ov::op::v1::Transpose>(concatV, preOrder));
     auto mha = std::make_shared<ov::op::v0::MatMul>(Softmax_9787, Transpose_443, false, false);
     auto Transpose_9634 = std::make_shared<ov::op::v1::Transpose>(
         mha,
         op::v0::Constant::create(ov::element::i32, {4}, std::vector<int32_t>{2, 0, 1, 3}));
     auto Reshape_9636 = std::make_shared<ov::op::v1::Reshape>(
         Transpose_9634,
-        op::v0::Constant::create(ov::element::i32, {2}, std::vector<int32_t>{0, 512}),
+        op::v0::Constant::create(ov::element::i32,
+                                 {2},
+                                 std::vector<int32_t>{0, static_cast<int32_t>(head_num * value_size)}),
         true);
     SinkVector sinks{pastk_assign, pastv_assign};
     ov::OutputVector results{Reshape_9636};
@@ -876,7 +965,9 @@ std::vector<ov::Tensor> PagedAttnVSMatmulTest::run_test(std::shared_ptr<ov::Mode
                                     bool extendBlockIndices,
                                     bool sinkInput) {
     (void)sinkInput;  // Suppress unused parameter warning
-    configuration[ov::hint::kv_cache_precision.name()] = ov::element::f16;
+    if (!configuration.count(ov::hint::kv_cache_precision.name())) {
+        configuration[ov::hint::kv_cache_precision.name()] = ov::element::f16;
+    }
     function = model;
     prepare();
     init_kv_cache(4);
@@ -884,6 +975,8 @@ std::vector<ov::Tensor> PagedAttnVSMatmulTest::run_test(std::shared_ptr<ov::Mode
 }
 
 std::vector<ov::Tensor> PagedAttnVSMatmulTest::run_ref_test(std::shared_ptr<ov::Model> model) {
+    past_len_count = 0;
+    configuration[ov::hint::inference_precision.name()] = ov::element::f32;
     function = model;
     prepare();
     std::vector<ov::Tensor> outputs;
@@ -1138,6 +1231,263 @@ TEST_P(PagedAttnVSSDPATest, CompareWithRefs) {
     for (size_t i = 0; i < actualOutputs.size(); i++) {
         ov::test::utils::compare(expectedOutputs[i], actualOutputs[i], abs_threshold, rel_threshold);
     }
+}
+
+TEST_P(PagedAttnVSMatmulTest, MixedPrefillAndDecodeMatchMatmul) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    if (std::get<1>(GetParam()).size() != 4) {
+        GTEST_SKIP() << "Mixed subsequences use the extended K/V shapes.";
+    }
+#if defined(OPENVINO_ARCH_ARM64)
+    if (!ov::intel_cpu::hasArmISASupport(ov::intel_cpu::ArmISA::SVE)) {
+        GTEST_SKIP();
+    }
+#elif defined(OPENVINO_ARCH_ARM)
+    GTEST_SKIP();
+#endif
+    configuration[ov::inference_num_threads.name()] = 2;
+    configuration[ov::num_streams.name()] = 1;
+    const auto pa = function->get_results()[0]->input_value(0).get_node_shared_ptr();
+    pa->set_argument(13, ov::op::v0::Constant::create(ov::element::i32, {2}, {0, 0}));
+    function->validate_nodes_and_infer_types();
+    prepare();
+    init_kv_cache(16);
+    std::memset(key_cache.data(), 0, key_cache.get_byte_size());
+    std::memset(value_cache.data(), 0, value_cache.get_byte_size());
+
+    ov::Core reference_core;
+    auto ref_config = configuration;
+    ref_config[ov::hint::inference_precision.name()] = ov::element::f32;
+    auto reference_model = reference_core.compile_model(functionRefs, targetDevice, ref_config);
+    std::array<ov::InferRequest, 2> references{reference_model.create_infer_request(),
+                                               reference_model.create_infer_request()};
+    std::array<size_t, 2> past_lengths{0, 0};
+    const auto heads = targetStaticShapes[0][0][2];
+    const auto key_size = targetStaticShapes[0][0][3];
+    const auto kv_heads = targetStaticShapes[0][1][2];
+    const auto value_size = targetStaticShapes[0][2][3];
+    const std::vector<std::array<size_t, 2>> steps{{33, 63}, {33, 1}, {1, 1}, {1, 1}};
+    for (size_t step = 0; step < steps.size(); ++step) {
+        const auto& lengths = steps[step];
+        auto shapes = targetStaticShapes[0];
+        shapes[0][0] = shapes[2][0] = lengths[0] + lengths[1];
+        past_len_count = 0;
+        generate(static_cast<int>(step), true, shapes, false, false);
+        auto set_ints = [&](size_t port, const std::vector<int32_t>& data) {
+            ov::Tensor tensor(ov::element::i32, {data.size()});
+            std::copy(data.begin(), data.end(), tensor.data<int32_t>());
+            inputs[function->get_parameters()[port]] = tensor;
+        };
+        set_ints(5, {static_cast<int32_t>(past_lengths[0]), static_cast<int32_t>(past_lengths[1])});
+        set_ints(6, {0, static_cast<int32_t>(lengths[0]), static_cast<int32_t>(lengths[0] + lengths[1])});
+        std::vector<int32_t> blocks, block_begins{0};
+        for (size_t sequence = 0; sequence < 2; ++sequence) {
+            const auto count = intel_cpu::div_up(past_lengths[sequence] + lengths[sequence], size_t{32});
+            for (size_t block = 0; block < count; ++block) {
+                blocks.push_back(static_cast<int32_t>(sequence * 8 + block));
+            }
+            block_begins.push_back(static_cast<int32_t>(blocks.size()));
+        }
+        set_ints(7, blocks);
+        set_ints(8, block_begins);
+        for (const auto& [param, tensor] : inputs) {
+            inferRequest.set_tensor(param, tensor);
+        }
+        inferRequest.infer();
+        const auto output = inferRequest.get_output_tensor();
+        size_t offset = 0;
+        for (size_t sequence = 0; sequence < 2; ++sequence) {
+            auto& reference = references[sequence];
+            for (size_t port = 0; port < 3; ++port) {
+                const auto port_heads = port == 0 ? heads : kv_heads;
+                const auto width = port == 2 ? value_size : key_size;
+                ov::Tensor tensor(ov::element::f32, {lengths[sequence], 1, port_heads, width});
+                const auto& source = inputs.at(function->get_parameters()[port]);
+                const auto* data = source.data<ov::float16>() + offset * port_heads * width;
+                for (size_t i = 0; i < tensor.get_size(); ++i) {
+                    tensor.data<float>()[i] = static_cast<float>(data[i]);
+                }
+                reference.set_input_tensor(port, tensor);
+            }
+            for (size_t port = 3; port < functionRefs->get_parameters().size(); ++port) {
+                const auto& param = functionRefs->get_parameters()[port];
+                const auto& name = param->get_friendly_name();
+                ov::Tensor tensor;
+                if (name == "past_kv" || name == "past_value") {
+                    tensor = ov::Tensor(ov::element::f32, {0, 1, kv_heads, name == "past_kv" ? key_size : value_size});
+                } else if (name == "beam_idx") {
+                    tensor = ov::Tensor(ov::element::i32, {1});
+                    tensor.data<int32_t>()[0] = 0;
+                } else if (name == "scale") {
+                    tensor = ov::Tensor(ov::element::f32, {1});
+                    tensor.data<float>()[0] = 1.f / std::sqrt(static_cast<float>(key_size));
+                } else {
+                    ASSERT_EQ(name, "atten_mask");
+                    tensor = ov::Tensor(ov::element::f32,
+                                        {1, heads, lengths[sequence], past_lengths[sequence] + lengths[sequence]});
+                    std::memset(tensor.data(), 0, tensor.get_byte_size());
+                }
+                reference.set_input_tensor(port, tensor);
+            }
+            reference.infer();
+            ov::Tensor actual(output.get_element_type(), {lengths[sequence], heads * value_size});
+            std::memcpy(actual.data(),
+                        static_cast<const uint8_t*>(output.data()) +
+                            offset * heads * value_size * output.get_element_type().size(),
+                        actual.get_byte_size());
+            ov::test::utils::compare(reference.get_output_tensor(), actual, abs_threshold, rel_threshold);
+            offset += lengths[sequence];
+            past_lengths[sequence] += lengths[sequence];
+        }
+    }
+}
+
+TEST_P(PagedAttnVSMatmulTest, MixedPrecisionNodesMatchMatmul) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+#if defined(OPENVINO_ARCH_ARM64)
+    if (!ov::intel_cpu::hasArmISASupport(ov::intel_cpu::ArmISA::SVE)) {
+        GTEST_SKIP();
+    }
+#elif defined(OPENVINO_ARCH_ARM)
+    GTEST_SKIP();
+#endif
+    if (targetStaticShapes[0].size() != 4 || targetStaticShapes[0][0][2] != 8 || targetStaticShapes[0][0][3] != 64 ||
+        (configuration.at(ov::hint::kv_cache_precision.name()).as<ov::element::Type>() != ov::element::u8 &&
+         configuration.at(ov::hint::kv_cache_precision.name()).as<ov::element::Type>() != ov::element::f16) ||
+        configuration.at(ov::hint::inference_precision.name()).as<ov::element::Type>() != ov::element::f16 ||
+        configuration.at(ov::internal::key_cache_quant_mode.name()).as<std::string>() != "BY_TOKEN") {
+        GTEST_SKIP();
+    }
+    auto actual_config = configuration;
+    actual_config[ov::hint::inference_precision.name()] = ov::element::dynamic;
+    actual_config[ov::num_streams.name()] = 1;
+    actual_config[ov::inference_num_threads.name()] = 2;
+    const auto shapes1 = targetStaticShapes;
+    auto shapes2 = shapes1;
+    for (auto& shapes : shapes2) {
+        shapes[2][3] = shapes[3][3] = 64;
+    }
+    const auto model1 = function;
+    const auto reference1 = functionRefs;
+    valueHeadSize = 64;
+    const auto model2 = get_model(ov::element::f32, false, 64, 8, false);
+    const auto reference2 = get_ref_model(ov::element::f32, 64, 8, false);
+    auto shapes3 = shapes2;
+    for (auto& shapes : shapes3) {
+        shapes[0][2] = 16;
+    }
+    const auto model3 = get_model(ov::element::f32, false, 64, 16, false);
+    const auto reference3 = get_ref_model(ov::element::f32, 64, 16, false);
+    configuration[ov::hint::inference_precision.name()] = ov::element::f32;
+    const auto expected1 = run_ref_test(reference1);
+    targetStaticShapes = shapes2;
+    const auto expected2 = run_ref_test(reference2);
+    targetStaticShapes = shapes3;
+    const auto expected3 = run_ref_test(reference3);
+    targetStaticShapes = shapes1;
+
+    const auto pa1 = model1->get_results()[0]->input_value(0).get_node_shared_ptr();
+    const auto pa2 = model2->get_results()[0]->input_value(0).get_node_shared_ptr();
+    pa2->add_control_dependency(pa1);
+    const auto pa3 = model3->get_results()[0]->input_value(0).get_node_shared_ptr();
+    pa3->add_control_dependency(pa2);
+    const std::array<std::shared_ptr<ov::Model>, 3> models{model1, model2, model3};
+    const std::array<std::vector<std::vector<ov::Shape>>, 3> all_shapes{shapes1, shapes2, shapes3};
+    ov::ParameterVector parameters;
+    for (size_t node = 0; node < models.size(); ++node) {
+        for (const auto& param : models[node]->get_parameters()) {
+            if (param->get_friendly_name() == "key_cache.0") {
+                param->set_friendly_name("key_cache." + std::to_string(node));
+            } else if (param->get_friendly_name() == "value_cache.0") {
+                param->set_friendly_name("value_cache." + std::to_string(node));
+            }
+            parameters.push_back(param);
+        }
+    }
+    for (size_t i = 0; i < parameters.size(); ++i) {
+        parameters[i]->output(0).get_tensor().set_names({"input_" + std::to_string(i)});
+    }
+    // Query feature dimensions remain dynamic when executors are created.
+    for (const auto& model : models) {
+        model->get_parameters()[0]->set_partial_shape({-1, -1});
+    }
+    auto combined = std::make_shared<ov::Model>(ov::OutputVector{pa1, pa2, pa3}, parameters);
+    ov::Core core;
+    auto compiled = core.compile_model(combined, targetDevice, actual_config);
+    auto request = compiled.create_infer_request();
+    std::array<ov::Tensor, 3> keys, values;
+    const auto ports_per_node = model1->get_parameters().size();
+    for (size_t node = 0; node < models.size(); ++node) {
+        for (size_t port = 3; port < 5; ++port) {
+            const auto input = compiled.input(node * ports_per_node + port);
+            auto shape = input.get_partial_shape();
+            shape[0] = 4;
+            auto& tensor = port == 3 ? keys[node] : values[node];
+            tensor = ov::Tensor(input.get_element_type(), shape.get_shape());
+            std::memset(tensor.data(), 0, tensor.get_byte_size());
+        }
+    }
+    for (size_t step = 0; step < shapes1.size(); ++step) {
+        for (size_t node = 0; node < models.size(); ++node) {
+            function = models[node];
+            key_cache = keys[node];
+            value_cache = values[node];
+            const auto& shapes = all_shapes[node][step];
+            past_len_count = static_cast<int32_t>(shapes[1][0]);
+            generate(static_cast<int>(step), true, shapes, false, false);
+            for (size_t port = 0; port < ports_per_node; ++port) {
+                request.set_input_tensor(node * ports_per_node + port, inputs.at(function->get_parameters()[port]));
+            }
+        }
+        request.infer();
+        ov::test::utils::compare(expected1[step], request.get_output_tensor(0), abs_threshold, rel_threshold);
+        ov::test::utils::compare(expected2[step], request.get_output_tensor(1), abs_threshold, rel_threshold);
+        ov::test::utils::compare(expected3[step], request.get_output_tensor(2), abs_threshold, rel_threshold);
+    }
+}
+
+std::vector<PagedAttnTestParams> PagedAttnVSMatmulTest::getFP16TestParams() {
+    std::vector<PagedAttnTestParams> params;
+    for (const auto& dims :
+         std::vector<std::vector<size_t>>{{8, 8, 64, 80}, {1, 1, 128, 64}, {2, 2, 128, 64}, {8, 2, 128, 64}}) {
+        const auto heads = dims[0], kv_heads = dims[1], key_size = dims[2], value_size = dims[3];
+        std::vector<ov::Shape> queries, past_keys, values, past_values;
+        size_t past = 0;
+        for (size_t length : {63, 1, 1, 33, 1, 1}) {
+            queries.push_back({length, 1, heads, key_size});
+            past_keys.push_back({past, 1, kv_heads, key_size});
+            values.push_back({length, 1, kv_heads, value_size});
+            past_values.push_back({past, 1, kv_heads, value_size});
+            past += length;
+        }
+        const InputShapes shapes{
+            {{-1, 1, static_cast<int64_t>(heads), static_cast<int64_t>(key_size)}, queries},
+            {{-1, 1, static_cast<int64_t>(kv_heads), static_cast<int64_t>(key_size)}, past_keys},
+            {{-1, 1, static_cast<int64_t>(kv_heads), static_cast<int64_t>(value_size)}, values},
+            {{-1, 1, static_cast<int64_t>(kv_heads), static_cast<int64_t>(value_size)}, past_values}};
+#if defined(OPENVINO_ARCH_X86_64)
+        const std::vector<ov::element::Type> cache_types{ov::element::f16, ov::element::u8, ov::element::u4};
+        const std::vector<std::string> quant_modes{"BY_TOKEN", "BY_CHANNEL"};
+#else
+        const std::vector<ov::element::Type> cache_types{ov::element::u8};
+        const std::vector<std::string> quant_modes{"BY_TOKEN"};
+#endif
+        for (const auto& cache_type : cache_types) {
+            for (const auto& quant_mode : quant_modes) {
+                if (cache_type == ov::element::f16 && quant_mode == "BY_CHANNEL") {
+                    continue;
+                }
+                for (const auto& hint : {ov::element::f16, ov::element::f32}) {
+                    const ov::AnyMap config{{ov::intel_cpu::enable_sage_attn.name(), false},
+                                            {ov::hint::inference_precision.name(), hint},
+                                            {ov::hint::kv_cache_precision.name(), cache_type},
+                                            {ov::internal::key_cache_quant_mode.name(), quant_mode}};
+                    params.emplace_back(ov::element::f16, shapes, false, false, false, 0, config, false);
+                }
+            }
+        }
+    }
+    return params;
 }
 
 TEST_P(PagedAttnVSMatmulTest, CompareWithRefs) {
