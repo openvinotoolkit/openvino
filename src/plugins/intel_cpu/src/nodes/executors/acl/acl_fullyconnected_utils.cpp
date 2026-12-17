@@ -52,7 +52,6 @@
 #include "thread_pool_imp.hpp"
 #include "utils/cpu_utils.hpp"
 #include "utils/debug_capabilities.h"
-#include "utils/general_utils.h"
 
 namespace ov::intel_cpu {
 
