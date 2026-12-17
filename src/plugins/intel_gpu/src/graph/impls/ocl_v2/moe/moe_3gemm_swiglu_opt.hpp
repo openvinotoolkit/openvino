@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <array>
 #include <memory>
 #include <utility>
 
@@ -11,6 +12,8 @@
 #include "intel_gpu/primitives/eltwise.hpp"
 #include "intel_gpu/primitives/moe_3gemm_fused_compressed.hpp"
 #include "moe_3gemm_base.hpp"
+#include "moe_3gemm_expert_check.hpp"
+#include "moe_3gemm_int3_weights.hpp"
 #include "program_node.h"
 #include "registry/implementation_manager.hpp"
 
@@ -41,40 +44,31 @@ struct moe_3gemm_swiglu_opt : public ImplementationManager {
             return false;
         }
 
-        // Only support weight: u4, i4, u8, i8, u3 (u3 prefill runs on OneDNN grouped GEMM, and so does its decode where the
-        // u3 batched GEMV doesn't apply)
-        static constexpr std::array supported_wei_type = {
-            ov::element::u4,
-            ov::element::i4,
-            ov::element::u8,
-            ov::element::i8,
-            ov::element::u3,
-        };
-        const auto& wei_layout = node.get_input_layout(static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_0));
-        if (!one_of(wei_layout.data_type, supported_wei_type)) {
-            return false;
-        }
-
-        // Only support scale: f16
-        static constexpr std::array supported_scale_type = {
-            ov::element::f16,
-        };
-        const auto& scale_layout = node.get_input_layout(static_cast<size_t>(MOE3GemmInputIndex::SCALE_0));
-        if (!one_of(scale_layout.data_type, supported_scale_type)) {
-            return false;
-        }
-
-        // Only support zp: u4, i4, u8, i8 (skip check for symmetric quantization where ZP is element::dynamic placeholder)
         const auto& config = std::static_pointer_cast<const moe_3gemm_fused_compressed>(node.get_primitive())->_config;
-        if (config.has_zp) {
-            static constexpr std::array supported_zp_type = {
-                ov::element::u4,  // asym-quant type
-                ov::element::i4,  // sym-quant type
-                ov::element::u8,  // asym-quant type
-                ov::element::i8,  // sym-quant type
-            };
-            const auto& zp_layout = node.get_input_layout(static_cast<size_t>(MOE3GemmInputIndex::ZP_0));
-            if (!one_of(zp_layout.data_type, supported_zp_type)) {
+        const auto layout_of = [&](size_t idx) {
+            return node.get_input_layout(idx);
+        };
+        // The routed experts and the shared expert, if any, are validated independently: a shared expert compressed
+        // otherwise than the routed ones runs on batched GEMV dispatches of its own.
+        const bool has_shared = has_shared_expert(config, node.get_dependencies().size());
+        for (const bool shared : {false, true}) {
+            if (shared && !has_shared) {
+                continue;
+            }
+            std::array<MoeGemmCompression, 3> gemms;
+            for (size_t gemm = 0; gemm < gemms.size(); ++gemm) {
+                const auto first = moe_weight_input(gemm, shared);
+                const auto zp = layout_of(first + 2);
+                gemms[gemm] = {layout_of(first).data_type,
+                               layout_of(first + 1).data_type,
+                               gemm_has_zp(config.has_zp, zp) ? ov::element::Type(zp.data_type) : ov::element::Type(ov::element::dynamic)};
+                // One scale per group: the weights hold group_size elements per scale
+                const size_t scale_count = layout_of(first + 1).count();
+                if (shared && (scale_count == 0 || !is_supported_shared_group_size(layout_of(first).count() / scale_count))) {
+                    return false;
+                }
+            }
+            if (!is_supported_expert_compression(gemms)) {
                 return false;
             }
         }

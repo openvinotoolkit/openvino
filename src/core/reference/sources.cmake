@@ -173,11 +173,13 @@ set(REFERENCE_HEADERS
     ${CMAKE_CURRENT_LIST_DIR}/include/openvino/reference/minimum.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/openvino/reference/mish.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/openvino/reference/mod.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/include/openvino/reference/multi_head_latent_attention.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/openvino/reference/multiclass_nms.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/openvino/reference/multinomial.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/openvino/reference/multiply.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/openvino/reference/mvn.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/openvino/reference/negate.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/include/openvino/reference/ngram_hash_function.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/openvino/reference/nms_rotated.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/openvino/reference/nms_rotated_util.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/openvino/reference/non_max_suppression.hpp

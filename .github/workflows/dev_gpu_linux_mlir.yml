@@ -4,6 +4,7 @@ name: Linux GPU MLIR / Graph Compiler ( Ubuntu 24.04 )
 #   * one build with -DENABLE_MLIR_FOR_GPU=ON (LLVM + Graph Compiler are built from source,
 #     LLVM install tree is cached on /mount, the cache is saved on push only)
 #   * all MLIR functional tests with MLIR enabled (OV_GPU_ENABLE_MLIR=1)
+#   * MLIR-related unit tests (ov_gpu_unit_tests, mlir_* filter)
 #
 # `paths:` below narrows the trigger down to MLIR-related files.
 
@@ -25,6 +26,7 @@ on:
       - reopened
       - ready_for_review
     paths: &mlir_paths
+      - '.github/actions/setup_graph_compiler/**'
       - '.github/workflows/dev_gpu_linux_mlir.yml'
       - 'cmake/features.cmake'
       - 'src/plugins/intel_gpu/CMakeLists.txt'
@@ -37,6 +39,7 @@ on:
       - 'src/plugins/intel_gpu/include/intel_gpu/runtime/memory.hpp'
       - 'src/plugins/intel_gpu/include/intel_gpu/runtime/options.inl'
       - 'src/plugins/intel_gpu/include/intel_gpu/runtime/stream.hpp'
+      - 'src/plugins/intel_gpu/src/graph/graph_optimizer/reorder_inputs.cpp'
       - 'src/plugins/intel_gpu/src/graph/impls/common/mlir_primitive.*'
       - 'src/plugins/intel_gpu/src/graph/impls/common/register.*'
       - 'src/plugins/intel_gpu/src/graph/include/mlir_primitive_inst.h'
@@ -52,6 +55,7 @@ on:
       - 'src/plugins/intel_gpu/src/runtime/ocl/ocl_stream.*'
       - 'src/plugins/intel_gpu/tests/functional/CMakeLists.txt'
       - 'src/plugins/intel_gpu/tests/functional/mlir_op/**'
+      - 'src/plugins/intel_gpu/tests/unit/mlir/**'
   push:
     branches:
       - master
@@ -163,20 +167,6 @@ jobs:
       BUILD_DIR: ${{ github.workspace }}/openvino_build
       INSTALL_DIR: ${{ github.workspace }}/openvino_install
       INSTALL_TEST_DIR: ${{ github.workspace }}/openvino_tests
-      GC_REPO: ${{ github.workspace }}/graph-compiler
-      # Graph Compiler `scripts/build.sh` inputs. With GITHUB_ACTIONS=true and
-      # LLVM_BUILD_TARGET=install it skips the LLVM build when LLVM_INSTALL_DIR already
-      # contains lib/cmake/mlir/MLIRConfig.cmake (i.e. on a cache hit).
-      GC_BUILD_TYPE: 'Release'
-      LLVM_BUILD_TYPE: 'Release'
-      GC_DYLINK: 'OFF'
-      LLVM_CMAKE_ARGS: '-DMLIR_ENABLE_BINDINGS_PYTHON=OFF'
-      GC_CMAKE_ARGS: '-DGC_ENABLE_TEST=OFF -DGC_ENABLE_TOOLS=OFF -DGC_ENABLE_ZE=OFF'
-      LLVM_BUILD_TARGET: install
-      LLVM_INSTALL_DIR: ${{ github.workspace }}/graph-compiler/externals/llvm/Release
-      GC_INSTALL_DIR: ${{ github.workspace }}/graph-compiler/build/Release/install
-      # TODO: move to a dedicated shared mount once the runners provide one.
-      LLVM_CACHE_DIR: /mount/caches/ccache/graph-compiler/llvm/ubuntu_24_04_x86_64_Release
 
     steps:
       - name: Load SCCACHE_AZURE_CONNECTION_STRING from file
@@ -197,81 +187,25 @@ jobs:
           submodules: 'recursive'
           ref: ${{ inputs.target-branch }}
 
-      - name: Clone Graph Compiler
-        env:
-          GRAPH_COMPILER_REF: ${{ inputs.graph-compiler-ref }}
-        run: |
-          cmake_file="${OPENVINO_REPO}/src/plugins/intel_gpu/thirdparty/cmake/graph-compiler.cmake"
-          ref="${GRAPH_COMPILER_REF:-$(sed -nE 's/.*GRAPH_COMPILER_TAG "([^"]+)".*/\1/p' "$cmake_file")}"
-          repo="$(sed -nE 's/.*GRAPH_COMPILER_REPO "([^"]+)".*/\1/p' "$cmake_file")"
-          [ -n "$ref" ] || { echo "Failed to resolve Graph Compiler ref"; exit 1; }
-          [ -n "$repo" ] || { echo "Failed to resolve Graph Compiler repository"; exit 1; }
-          git init "${GC_REPO}"
-          git -C "${GC_REPO}" fetch --depth 1 "${repo}" "$ref"
-          git -C "${GC_REPO}" checkout FETCH_HEAD
-          echo "Graph Compiler $ref at $(git -C "${GC_REPO}" rev-parse HEAD)"
-
-      - name: Compute LLVM cache key
-        id: cache_keys
-        working-directory: ${{ env.GC_REPO }}
-        run: |
-          llvm_sha=$({ cat cmake/llvm-version.txt scripts/build.sh scripts/utils.sh patches/*.patch; c++ --version; echo "${LLVM_CMAKE_ARGS}"; } \
-            | sha1sum | cut -d' ' -f1)
-          echo "llvm-key=llvm-${LLVM_BUILD_TYPE}-dylink${GC_DYLINK}-${llvm_sha}" >> "$GITHUB_OUTPUT"
-          # The restore action creates the target directory with a non-recursive mkdir
-          mkdir -p "$(dirname "${LLVM_INSTALL_DIR}")"
-
-      - name: Setup LLVM cache
-        id: llvm_cache
-        uses: ./openvino/.github/actions/cache
-        with:
-          save-always: ${{ github.event_name == 'push' && 'true' || 'false' }}
-          cache-path: ${{ env.LLVM_CACHE_DIR }}
-          path: ${{ env.LLVM_INSTALL_DIR }}
-          key: ${{ steps.cache_keys.outputs.llvm-key }}
-
-      - name: Clean up old LLVM caches
-        if: github.event_name == 'push'
-        uses: ./openvino/.github/actions/cache/cleanup
-        with:
-          cache-path: ${{ env.LLVM_CACHE_DIR }}
-          key: ${{ steps.cache_keys.outputs.llvm-key }}
-          restore-keys: llvm-${{ env.LLVM_BUILD_TYPE }}-dylink${{ env.GC_DYLINK }}-
-          cache-size: 3
-          max-cache-size: 6
-
       - name: Clean sccache stats
         run: ${SCCACHE_PATH} --zero-stats
 
       - name: Build LLVM and Graph Compiler
-        working-directory: ${{ env.GC_REPO }}
-        run: ./scripts/build.sh
+        uses: ./openvino/.github/actions/setup_graph_compiler
+        with:
+          graph-compiler-ref: ${{ inputs.graph-compiler-ref }}
+          build-type: ${{ env.CMAKE_BUILD_TYPE }}
+          parallel-level: ${{ env.CMAKE_BUILD_PARALLEL_LEVEL }}
 
       - name: Show and clean sccache stats (LLVM + Graph Compiler)
         run: |
           ${SCCACHE_PATH} --show-stats
           ${SCCACHE_PATH} --zero-stats
 
-      - name: Shrink the LLVM install tree
-        if: steps.llvm_cache.outputs.cache-hit != 'true'
-        run: |
-          # Unused by the GC and OV builds. Files referenced by the LLVM cmake config are
-          # truncated rather than deleted, otherwise `find_package(LLVM)` fails on a cache hit.
-          # lib/*.a must be kept: GC and OV link LLVM/MLIR statically.
-          rm -rf "${LLVM_INSTALL_DIR}/share" "${LLVM_INSTALL_DIR}/python_packages" "${LLVM_INSTALL_DIR}/src"
-          find "${LLVM_INSTALL_DIR}/bin/" -type f \
-            ! -name '*tblgen*' ! -name mlir-linalg-ods-yaml-gen ! -name mlir-pdll ! -name mlir-src-sharder \
-            ! -name FileCheck ! -name llvm-lit \
-            -exec truncate -s 0 {} +
-          du -sh "${LLVM_INSTALL_DIR}"
-
       - name: Build OpenVINO
         run: |
-          # ENABLE_DEBUG_CAPS is required: OV_GPU_ENABLE_MLIR is a debug-only option
           cmake -S "${OPENVINO_REPO}" -B "${BUILD_DIR}" \
             -DENABLE_MLIR_FOR_GPU=ON \
-            -DENABLE_DEBUG_CAPS=ON \
-            -DCMAKE_PREFIX_PATH="${GC_INSTALL_DIR};${LLVM_INSTALL_DIR}" \
             -DENABLE_ONEDNN_FOR_GPU=OFF \
             -DENABLE_TESTS=ON \
             -DENABLE_INTEL_CPU=OFF \
@@ -280,7 +214,7 @@ jobs:
             -DENABLE_OV_ONNX_FRONTEND=OFF -DENABLE_OV_PADDLE_FRONTEND=OFF \
             -DENABLE_OV_TF_FRONTEND=OFF -DENABLE_OV_TF_LITE_FRONTEND=OFF \
             -DENABLE_OV_PYTORCH_FRONTEND=OFF -DENABLE_OV_JAX_FRONTEND=OFF \
-            -DENABLE_PYTHON=OFF -DENABLE_SAMPLES=OFF \
+            -DENABLE_PYTHON=OFF \
             -DENABLE_STRICT_DEPENDENCIES=OFF \
             -DENABLE_SYSTEM_OPENCL=ON \
             -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
@@ -301,6 +235,8 @@ jobs:
         run: |
           cmake --install "${BUILD_DIR}" --prefix "${INSTALL_DIR}"
           cmake --install "${BUILD_DIR}" --prefix "${INSTALL_TEST_DIR}" --component tests
+          # job_gpu_tests.yml runs hello_query_device / benchmark_app before the unit tests
+          cmake --install "${BUILD_DIR}" --prefix "${INSTALL_DIR}" --component samples_bin
 
       - name: Pack openvino_package and openvino_tests
         run: |
@@ -321,7 +257,7 @@ jobs:
           path: ${{ env.BUILD_DIR }}/openvino_tests.tar.gz
           if-no-files-found: 'error'
 
-  Test:
+  Func_Test:
     name: Arc BMG dGPU MLIR Tests
     needs: [ Build, Docker ]
     uses: ./.github/workflows/job_gpu_tests.yml
@@ -336,9 +272,22 @@ jobs:
       options: "--group-add 44 --group-add 993 --device /dev/dri/renderD129:/dev/dri/renderD129 -e OV_GPU_ENABLE_MLIR=1 -e OV_GPU_ALLOW_NEW_SHAPE_INFER=1"
       test_filter: 'mlir_*'
 
+  Unit_Test:
+    name: Arc BMG dGPU MLIR Unit Tests
+    needs: [ Build, Docker ]
+    uses: ./.github/workflows/job_gpu_tests.yml
+    with:
+      device: 'dgpu'
+      test_type: 'unit'
+      runner: "[ 'self-hosted', 'dgpu', 'BMG-precommit', 'Linux' ]"
+      runner-group: 'Intel-GPU'
+      image: ${{ fromJSON(needs.docker.outputs.images).ov_test.ubuntu_24_04_x64_dgpu }}
+      options: "--group-add 44 --group-add 993 --device /dev/dri/renderD129:/dev/dri/renderD129 -e OV_GPU_ENABLE_MLIR=1 -e OV_GPU_ALLOW_NEW_SHAPE_INFER=1"
+      test_filter: 'mlir_*'
+
   Overall_Status:
     name: ci/gha_overall_status_dev_gpu_linux_mlir
-    needs: [ Smart_CI, Docker, Build, Test ]
+    needs: [ Smart_CI, Docker, Build, Func_Test, Unit_Test ]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:
