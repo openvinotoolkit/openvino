@@ -276,19 +276,22 @@ ov::OutputVector group_query_attention(const ov::frontend::onnx::Node& node) {
 
     // ORT sizes a preallocated past's present as max(past_rows, total_sequence_length): kept in place or grown by the
     // new rows, a runtime choice. The declared present_key length tells which one the model expects; any other declared
-    // length gets ORT's runtime-sized present. The op applies it only where it matters (see
-    // GroupQueryAttentionPresentKV). An absent past is an empty rank-1 Constant by now, so static_rows() fails and
-    // the result is AUTO.
+    // length gets ORT's runtime-sized present. The mode is set only where the op writes a static past in place (see
+    // GroupQueryAttentionPresentKV); an absent past is an empty rank-1 Constant by now, so it stays AUTO.
     const auto present_kv = [&] {
         using PresentKV = internal::GroupQueryAttentionPresentKV;
         const auto declared = node.get_output_partial_shape(1);
         const auto& past_ps = ov_op_inputs[3].get_partial_shape();
         const auto& kv_ps = ov_op_inputs[1].get_partial_shape();
+        const auto& query_ps = ov_op_inputs[0].get_partial_shape();
         const auto static_rows = [](const ov::PartialShape& ps) {
             return ps.rank().is_static() && ps.size() == 4 && ps[2].is_static();
         };
-        if (kv_cache_bit_width != 0 || declared.rank().is_dynamic() || declared.size() != 4 || !static_rows(past_ps) ||
-            !static_rows(kv_ps) || declared[2] == past_ps[2]) {
+        const bool shared_kv = static_rows(kv_ps) && kv_ps[2].get_length() == 0;
+        if (kv_cache_bit_width != 0 || sliding_window_cache != 0 ||
+            common::is_input_valid(onnx_op_inputs, query_seqlens_index) || shared_kv || declared.rank().is_dynamic() ||
+            declared.size() != 4 || !static_rows(past_ps) || !static_rows(kv_ps) || !static_rows(query_ps) ||
+            past_ps[2].get_length() == 0 || declared[2] == past_ps[2]) {
             return PresentKV::AUTO;
         }
         // A declared past + new length does not prove the step grows: ORT still returns max(past_rows,

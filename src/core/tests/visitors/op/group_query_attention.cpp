@@ -18,11 +18,11 @@ TEST(attributes, group_query_attention_attrs) {
     NodeBuilder::opset().insert<GroupQueryAttention>();
 
     const auto f32 = ov::element::f32;
-    const ov::OutputVector args{std::make_shared<Parameter>(f32, PartialShape{1, 4, -1, 16}),
-                                std::make_shared<Parameter>(f32, PartialShape{1, 2, -1, 16}),
-                                std::make_shared<Parameter>(f32, PartialShape{1, 2, -1, 16}),
-                                std::make_shared<Parameter>(f32, PartialShape{1, 2, -1, 16}),
-                                std::make_shared<Parameter>(f32, PartialShape{1, 2, -1, 16}),
+    const ov::OutputVector args{std::make_shared<Parameter>(f32, PartialShape{1, 4, 3, 16}),
+                                std::make_shared<Parameter>(f32, PartialShape{1, 2, 3, 16}),
+                                std::make_shared<Parameter>(f32, PartialShape{1, 2, 3, 16}),
+                                std::make_shared<Parameter>(f32, PartialShape{1, 2, 5, 16}),
+                                std::make_shared<Parameter>(f32, PartialShape{1, 2, 5, 16}),
                                 std::make_shared<Parameter>(ov::element::i32, PartialShape{1}),
                                 std::make_shared<Parameter>(ov::element::i32, PartialShape{})};
     const auto op = std::make_shared<GroupQueryAttention>(args,

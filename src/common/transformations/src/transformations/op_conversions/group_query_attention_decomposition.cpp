@@ -622,7 +622,7 @@ std::pair<ov::Output<ov::Node>, ov::Output<ov::Node>> ov::pass::GroupQueryAttent
     const std::shared_ptr<ov::op::internal::GroupQueryAttention>& node,
     const ov::Output<ov::Node>& past_key,
     const ov::Output<ov::Node>& past_value) {
-    const auto present_kv = node->get_effective_present_kv();
+    const auto present_kv = node->get_present_kv();
     if (present_kv == ov::op::internal::GroupQueryAttentionPresentKV::AUTO) {
         return {past_key, past_value};
     }
@@ -811,8 +811,7 @@ ov::pass::GroupQueryAttentionDecomposition::construct_kvcache(
         outputs.present_key = register_new_node<v3::ScatterUpdate>(base_key, scatter_idx, key, scatter_axis);
         outputs.present_value = register_new_node<v3::ScatterUpdate>(base_value, scatter_idx, value, scatter_axis);
         // A grown or runtime-sized present keeps the buffer as written; only attention reads sanitized copies.
-        const bool grows_present =
-            node->get_effective_present_kv() != ov::op::internal::GroupQueryAttentionPresentKV::AUTO;
+        const bool grows_present = node->get_present_kv() != ov::op::internal::GroupQueryAttentionPresentKV::AUTO;
         outputs.sdpa_key = outputs.present_key;
         outputs.sdpa_value = outputs.present_value;
         if (node->has_query_seqlens() || grows_present) {
@@ -976,7 +975,7 @@ ov::pass::GroupQueryAttentionDecomposition::construct_batched_kvcache(
     outputs.sdpa_value = write(past_value, value);
     // A grown or runtime-sized present leaves unwritten rows past each batch's total, so attention reads sanitized
     // copies while present keeps the buffer as written.
-    const bool grows_present = node->get_effective_present_kv() != ov::op::internal::GroupQueryAttentionPresentKV::AUTO;
+    const bool grows_present = node->get_present_kv() != ov::op::internal::GroupQueryAttentionPresentKV::AUTO;
     const auto written_key = outputs.sdpa_key;
     const auto written_value = outputs.sdpa_value;
     if (node->has_query_seqlens() || grows_present) {

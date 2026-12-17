@@ -1600,7 +1600,7 @@ TEST(GroupQueryAttentionValues, batched_present_growth_sanitizes_attention_input
                                                      op::internal::GroupQueryAttentionQKOutput::NONE,
                                                      GroupQueryAttentionPresentKV::RUNTIME);
     ASSERT_FALSE(gqa->has_query_seqlens());
-    ASSERT_EQ(gqa->get_effective_present_kv(), GroupQueryAttentionPresentKV::RUNTIME);
+    ASSERT_EQ(gqa->get_present_kv(), GroupQueryAttentionPresentKV::RUNTIME);
 
     ResultVector results{std::make_shared<op::v0::Result>(gqa->output(0)),
                          std::make_shared<op::v0::Result>(gqa->output(1)),

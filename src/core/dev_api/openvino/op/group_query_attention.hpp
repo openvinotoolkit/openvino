@@ -213,7 +213,7 @@ public:
     GroupQueryAttentionQKOutput get_qk_output() const {
         return m_qk_output;
     }
-    // Only differs from AUTO for a preallocated non-windowed past without query_seqlens (see
+    // Non-AUTO is valid only for a preallocated non-windowed past without query_seqlens (see
     // GroupQueryAttentionPresentKV); call validate_and_infer_types() after changing it.
     GroupQueryAttentionPresentKV get_present_kv() const {
         return m_present_kv;
@@ -221,8 +221,6 @@ public:
     void set_present_kv(GroupQueryAttentionPresentKV present_kv) {
         m_present_kv = present_kv;
     }
-    // The mode that takes effect on this op's current inputs (AUTO when the past is not a preallocated buffer).
-    GroupQueryAttentionPresentKV get_effective_present_kv() const;
 
 private:
     int64_t m_num_heads = 0;

@@ -509,6 +509,15 @@ void GroupQueryAttention::validate_and_infer_types() {
         check_input(GroupQueryAttentionInputs::V_SCALE, {0, 1, 2, 3, 4}, {element::f32, element::f16}, true);
     }
 
+    // The frontend picks a non-AUTO mode only where a preallocated past is written in place.
+    NODE_VALIDATION_CHECK(
+        this,
+        m_present_kv == GroupQueryAttentionPresentKV::AUTO ||
+            (!m_sliding_window_cache && !has_query_seqlens() && !is_shared_kv() && has_static_kv_inputs()),
+        "GroupQueryAttention: present_kv ",
+        m_present_kv,
+        " requires a static non-windowed past without query_seqlens.");
+
     // present_key/present_value keep the past KV layout: kv head size may differ from query head size
     // when the cache is quantized (e.g. 4-bit values packed two per byte).
     const auto& key_ps = get_input_partial_shape(static_cast<size_t>(GroupQueryAttentionInputs::KEY));
@@ -530,7 +539,8 @@ void GroupQueryAttention::validate_and_infer_types() {
     const bool dynamic_kv_len = key_ps.rank().is_static() && key_ps[2].is_dynamic();
     // A fixed capacity still grows for query_seqlens if total_sequence_length exceeds it.
     if ((!m_sliding_window_cache || empty_past) && !is_shared_kv() &&
-        (!has_static_kv_inputs() || (!m_sliding_window_cache && has_query_seqlens()))) {
+        (!has_static_kv_inputs() || m_present_kv == GroupQueryAttentionPresentKV::GROWING ||
+         (!m_sliding_window_cache && has_query_seqlens()))) {
         if (!m_sliding_window_cache && has_query_seqlens()) {
             // present capacity is max(past_rows, total_sequence_length) for a padded chunk (CheckInputs in
             // onnxruntime/contrib_ops/cpu/bert/group_query_attention_helper.h), including an empty (0-row) past --
@@ -551,20 +561,20 @@ void GroupQueryAttention::validate_and_infer_types() {
                 output_kv_len = Dimension::dynamic();
             }
         } else {
-            output_kv_len += dynamic_kv_len ? key_ps[2] : sequence_len;
+            const bool use_key_len =
+                dynamic_kv_len || (m_present_kv == GroupQueryAttentionPresentKV::GROWING && key_ps.rank().is_static());
+            output_kv_len += use_key_len ? key_ps[2] : sequence_len;
         }
-    } else if (const auto present_kv = get_effective_present_kv(); present_kv != GroupQueryAttentionPresentKV::AUTO) {
+    } else if (m_present_kv == GroupQueryAttentionPresentKV::RUNTIME) {
         // ONNX Runtime's total_sequence_length is either <= past_rows or past_rows + kv_sequence_length here
         // (CheckInputs in group_query_attention_helper.h), so past_rows + kv_sequence_length bounds the runtime length.
         NODE_VALIDATION_CHECK(this,
-                              present_kv != GroupQueryAttentionPresentKV::RUNTIME ||
-                                  !ov::util::is_empty_constant_tensor(input_value(
-                                      static_cast<size_t>(GroupQueryAttentionInputs::TOTAL_SEQUENCE_LENGTH))),
+                              !ov::util::is_empty_constant_tensor(
+                                  input_value(static_cast<size_t>(GroupQueryAttentionInputs::TOTAL_SEQUENCE_LENGTH))),
                               "GroupQueryAttention: a runtime-sized present requires total_sequence_length.");
         const auto past_rows = output_kv_len.get_length();
         const auto grown = past_rows + (key_ps.rank().is_static() ? key_ps[2] : sequence_len).get_length();
-        output_kv_len =
-            present_kv == GroupQueryAttentionPresentKV::GROWING ? Dimension(grown) : Dimension(past_rows, grown);
+        output_kv_len = Dimension(past_rows, grown);
     }
     // ORT's CheckQuerySeqlens: a non-windowed cache must hold the whole padded chunk (output_kv_len is this op's
     // present/cache_capacity at this point).
@@ -612,11 +622,6 @@ bool GroupQueryAttention::has_static_kv_inputs() const {
     }
     const bool static_key_len = key_ps.rank().is_dynamic() || key_ps[2].is_static();
     return past_ps[2].is_static() && past_ps[2].get_length() > 0 && query_ps[2].is_static() && static_key_len;
-}
-
-GroupQueryAttentionPresentKV GroupQueryAttention::get_effective_present_kv() const {
-    const bool applies = !m_sliding_window_cache && !has_query_seqlens() && !is_shared_kv() && has_static_kv_inputs();
-    return applies ? m_present_kv : GroupQueryAttentionPresentKV::AUTO;
 }
 
 bool GroupQueryAttention::has_qk_norm() const {

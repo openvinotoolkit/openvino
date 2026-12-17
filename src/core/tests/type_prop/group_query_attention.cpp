@@ -861,7 +861,7 @@ TEST(type_prop, group_query_attention_present_kv_modes_on_fixed_capacity) {
     };
     EXPECT_EQ(make(args, GroupQueryAttentionPresentKV::AUTO)->get_output_partial_shape(1), (PartialShape{1, 2, 5, 8}));
     const auto growing = make(args, GroupQueryAttentionPresentKV::GROWING);
-    EXPECT_EQ(growing->get_effective_present_kv(), GroupQueryAttentionPresentKV::GROWING);
+    EXPECT_EQ(growing->get_present_kv(), GroupQueryAttentionPresentKV::GROWING);
     EXPECT_EQ(growing->get_output_partial_shape(1), (PartialShape{1, 2, 9, 8}));
     EXPECT_EQ(growing->get_output_partial_shape(2), (PartialShape{1, 2, 9, 8}));
     EXPECT_EQ(make(args, GroupQueryAttentionPresentKV::RUNTIME)->get_output_partial_shape(1),
@@ -872,13 +872,13 @@ TEST(type_prop, group_query_attention_present_kv_modes_on_fixed_capacity) {
     growing->validate_and_infer_types();
     EXPECT_EQ(growing->get_output_partial_shape(1), (PartialShape{1, 2, 5, 8}));
 
-    // The mode is inert where the past is not a preallocated buffer.
+    // A non-AUTO mode is rejected where the past is not a preallocated buffer.
     auto dynamic_past = args;
     dynamic_past[3] = std::make_shared<Parameter>(element::f32, PartialShape{1, 2, -1, 8});
     dynamic_past[4] = std::make_shared<Parameter>(element::f32, PartialShape{1, 2, -1, 8});
-    const auto inert = make(dynamic_past, GroupQueryAttentionPresentKV::GROWING);
-    EXPECT_EQ(inert->get_effective_present_kv(), GroupQueryAttentionPresentKV::AUTO);
-    EXPECT_EQ(inert->get_output_partial_shape(1), (PartialShape{1, 2, {4, -1}, 8}));
+    OV_EXPECT_THROW(std::ignore = make(dynamic_past, GroupQueryAttentionPresentKV::GROWING),
+                    NodeValidationFailure,
+                    HasSubstr("requires a static non-windowed past"));
 
     auto no_total = args;
     no_total[6] = op::v0::Constant::create(element::dynamic, Shape{0}, {});
