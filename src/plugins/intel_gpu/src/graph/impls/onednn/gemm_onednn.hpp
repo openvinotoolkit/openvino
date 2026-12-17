@@ -52,7 +52,9 @@ struct GemmImplementationManager : public ImplementationManager {
             format::bfwzyx,
         };
 
-        if (gemm_prim->alpha != 1.0f || gemm_prim->beta != 0.0f) {
+        const bool has_bias = gemm_prim->dependencies().size() == 3;
+        if (gemm_prim->alpha != 1.0f ||
+            (gemm_prim->beta != 0.0f && !(gemm_prim->beta == 1.0f && has_bias))) {
             return false;
         }
 
