@@ -53,6 +53,12 @@ struct GemmImplementationManager : public ImplementationManager {
         };
 
         const bool has_bias = gemm_prim->dependencies().size() == 3;
+        if (has_bias) {
+            const auto& bias_padding = node.get_input_layout(2).data_padding;
+            if (bias_padding || bias_padding.is_dynamic()) {
+                return false;
+            }
+        }
         if (gemm_prim->alpha != 1.0f ||
             (gemm_prim->beta != 0.0f && !(gemm_prim->beta == 1.0f && has_bias))) {
             return false;

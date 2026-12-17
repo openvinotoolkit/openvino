@@ -561,6 +561,14 @@ public:
 
 std::unique_ptr<primitive_impl> GemmImplementationManager::create_impl(const program_node& node, const kernel_impl_params& params) const  {
     assert(node.is_type<gemm>());
+    if (node.as<gemm>().get_primitive()->dependencies().size() == 3) {
+        const auto& bias_padding = params.get_input_layout(2).data_padding;
+        const auto& node_bias_padding = node.get_input_layout(2).data_padding;
+        if (bias_padding || bias_padding.is_dynamic() ||
+            (get_shape_type() == shape_types::dynamic_shape && (node_bias_padding || node_bias_padding.is_dynamic()))) {
+            return nullptr;
+        }
+    }
     if (get_shape_type() == shape_types::dynamic_shape) {
         const auto& input0_padding = node.get_input_layout(0).data_padding;
         const auto& input1_padding = node.get_input_layout(1).data_padding;
