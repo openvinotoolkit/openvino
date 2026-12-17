@@ -160,7 +160,7 @@ already unpacked to one value per element (signed types sign-extended) or ``None
 
 * *epsilon*
 
-  * **Description**: Epsilon used by branch-wise RMS normalization.
+  * **Description**: RMS normalization epsilon for both kinds. MANIFOLD READ normalizes all C*D channels together.
   * **Range of values**: a positive floating-point number
   * **Type**: ``float``
   * **Default value**: ``1e-6``
@@ -193,7 +193,7 @@ already unpacked to one value per element (signed types sign-extended) or ``None
 
 * *mix_eps*
 
-  * **Description**: ``manifold`` only. Epsilon added to the ``pre`` weights and to every Sinkhorn
+  * **Description**: ``manifold`` only. Mixing epsilon added to the ``pre`` weights, initial softmax entries and every Sinkhorn
     normalization denominator. A positive value prevents division by zero when all entries in a
     column underflow during the initial softmax.
   * **Range of values**: a finite, strictly positive floating-point number

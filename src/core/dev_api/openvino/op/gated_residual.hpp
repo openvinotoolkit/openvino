@@ -43,7 +43,7 @@ namespace ov::op::internal {
 ///     Inputs: residual [.., C*D], Y [.., D], post [.., C], comb [.., C, C].
 ///   FINAL_MIX is not defined for this kind.
 ///
-/// \ingroup ov_ops_cpp_api
+/// This internal operator is outside the public IR opsets and has no serialization compatibility guarantee.
 class OPENVINO_API GatedResidual : public ov::op::Op {
 public:
     OPENVINO_OP("GatedResidual");

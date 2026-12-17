@@ -101,7 +101,7 @@ FuseQSAIndexer::FuseQSAIndexer(bool padding) {
                                                {{"num_selection_heads", 1}});
     const auto p_indexer = p_indexer_qsa | p_indexer_dsa;
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         const auto indexer =
             ov::as_type_ptr<v17::SparseAttentionIndexer>(pattern_map.at(p_indexer).get_node_shared_ptr());
@@ -411,7 +411,7 @@ FuseQSAIndexerQueryRoPE<Indexer>::FuseQSAIndexerQueryRoPE() {
     const auto p_query_reshape = query_pattern.query_reshape;
     const auto p_indexer = query_pattern.indexer;
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         const auto indexer = ov::as_type_ptr<Indexer>(m.get_match_root());
         OPENVINO_ASSERT(indexer, "FuseQSAIndexerQueryRoPE: expected QSA indexer");
@@ -497,7 +497,7 @@ public:
         const auto p_query_reshape = query_pattern.query_reshape;
         const auto p_indexer = query_pattern.indexer;
 
-        ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+        ov::matcher_pass_callback callback = [=, this](Matcher& m) {
             const auto& pattern_map = m.get_pattern_value_map();
             const auto indexer = ov::as_type_ptr<Indexer>(m.get_match_root());
             OPENVINO_ASSERT(indexer, "FuseQSAIndexerQueryPartialRoPE: expected QSA indexer");
@@ -578,7 +578,7 @@ FuseQSAIndexerQueryNorm<Indexer>::FuseQSAIndexerQueryNorm() {
     pattern_inputs[In::INDEX_QUERY] = p_query_reshape;
     const auto p_indexer = wrap_type<Indexer>(pattern_inputs, {{"query_norm", false}});
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         const auto indexer = ov::as_type_ptr<Indexer>(m.get_match_root());
         OPENVINO_ASSERT(indexer, "FuseQSAIndexerQueryNorm: expected QSA indexer");
