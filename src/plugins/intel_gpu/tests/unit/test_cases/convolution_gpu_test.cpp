@@ -11796,7 +11796,10 @@ void run_shift_fold(network& network, int64_t batch) {
     network.set_input_data("input", input);
     auto outputs = network.execute();
 
-    ASSERT_TRUE(network.get_primitive("conv")->get_impl()->is_onednn());
+    const auto conv_inst = network.get_primitive("conv");
+    ASSERT_TRUE(conv_inst->get_impl()->is_onednn());
+    ASSERT_EQ(conv_inst->get_impl_params()->fused_desc.size(), 3u) << "Expected add_bin, add_shift and q to be fused into the convolution";
+
     const float expected = static_cast<float>(shift_fold_ifm) + shift_fold_shift - 128.0f;
     auto output = outputs.at("output").get_memory();
     cldnn::mem_lock<float, mem_lock_type::read> output_ptr(output, get_test_stream());
