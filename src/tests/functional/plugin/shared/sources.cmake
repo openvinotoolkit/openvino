@@ -221,6 +221,7 @@ set(FUNC_SHARED_TESTS_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/include/shared_test_classes/subgraph/group_normalization_fusion.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/shared_test_classes/subgraph/integer_reduce_mean.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/shared_test_classes/subgraph/lora_pattern.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/include/shared_test_classes/subgraph/math_discontinuous_op_f16.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/shared_test_classes/subgraph/matmul_const_transposes_extraction.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/shared_test_classes/subgraph/matmul_multiply_fusion.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/shared_test_classes/subgraph/matmul_squeeze_add.hpp
@@ -416,6 +417,7 @@ set(FUNC_SHARED_TESTS_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/include/subgraph_tests/group_normalization_fusion.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/subgraph_tests/integer_reduce_mean.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/subgraph_tests/lora_pattern.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/include/subgraph_tests/math_discontinuous_op_f16.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/subgraph_tests/matmul_const_transposes_extraction.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/subgraph_tests/matmul_multiply_fusion.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/subgraph_tests/matmul_squeeze_add.hpp
@@ -660,6 +662,7 @@ set(FUNC_SHARED_TESTS_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/src/subgraph/group_normalization_fusion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/subgraph/integer_reduce_mean.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/subgraph/lora_pattern.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/subgraph/math_discontinuous_op_f16.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/subgraph/matmul_const_transposes_extraction.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/subgraph/matmul_multiply_fusion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/subgraph/matmul_squeeze_add.cpp
