@@ -27,7 +27,7 @@
 using namespace cldnn;
 
 // F5 Debug assertions D1/D2 (zero Release cost). Temporarily define F5_DEBUG_CHECKS to 1 to exercise them in an NDEBUG build.
-// Phase 1a Debug assertion I-1a-4 (zero Release cost); D6 lives in program.cpp under the same macro.
+// Debug assertion of the in-place conflict resolution (zero Release cost); the matching check of the final graph lives in program.cpp under the same macro.
 #ifndef INPLACE_CONFLICT_DEBUG_CHECKS
 #    ifndef NDEBUG
 #        define INPLACE_CONFLICT_DEBUG_CHECKS 1
@@ -65,7 +65,7 @@ std::shared_ptr<dnnl::memory::desc> expected_weights_md(const primitive_impl& im
 }
 
 // Re-creates the oneDNN impl of `node` from the patched attributes. `what` only feeds the error messages (e.g. "downgrading the in-place sum
-// to binary_add"). Same impl type only (C4); fails loudly when the new impl expects a
+// to binary_add"). Same impl type only; fails loudly when the new impl expects a
 // weights layout other than the one the weights dependency was already reordered to (C2: no reorder insertion at this stage, it runs
 // after propagate_constants, so a freshly inserted constant reorder would be neither folded nor given an impl).
 void rebuild_onednn_impl(program& p, program_node& node, const char* what) {
@@ -87,17 +87,17 @@ void rebuild_onednn_impl(program& p, program_node& node, const char* what) {
         try {
             new_impl = node.type()->create_impl(node);
         } catch (const std::exception& e) {
-            OPENVINO_THROW("[GPU] F5: cannot re-create the oneDNN impl of ", node.id(), " after ", what, ": ", e.what());
+            OPENVINO_THROW("[GPU] frozen in-place check: cannot re-create the oneDNN impl of ", node.id(), " after ", what, ": ", e.what());
         }
     }
     OPENVINO_ASSERT(new_impl && new_impl->is_onednn(),
-                    "[GPU] F5: re-creating the impl of ", node.id(), " after ", what, " did not give a oneDNN impl");
+                    "[GPU] frozen in-place check: re-creating the impl of ", node.id(), " after ", what, " did not give a oneDNN impl");
 
     if (!p.is_internal_program()) {
         const auto new_weights_md = expected_weights_md(*new_impl);
         const bool same = (!old_weights_md && !new_weights_md) || (old_weights_md && new_weights_md && *old_weights_md == *new_weights_md);
         OPENVINO_ASSERT(same,
-                        "[GPU] F5: ", what, " (node ", node.id(), ")",
+                        "[GPU] frozen in-place check: ", what, " (node ", node.id(), ")",
                         " changes the weights layout the oneDNN impl expects; the weights dependency was reordered for the old impl");
     }
 
@@ -107,15 +107,15 @@ void rebuild_onednn_impl(program& p, program_node& node, const char* what) {
     p.get_kernels_cache().add_kernels_source(*new_params, impl->get_kernels_source());
 }
 
-// Phase 1a: a frozen in-place oneDNN post-op of a static node (sum or binary_mul_inplace) that survived the F5 structural downgrade.
+// A frozen in-place oneDNN post-op of a static node (sum or binary_mul_inplace) that survived the structural downgrade of the frozen check.
 struct inplace_candidate {
     program_node* node = nullptr;
     int32_t mem_dep = -1;
     edge_origin origin = edge_origin::onednn_sum;
 };
 
-// Builds a plan that downgrades every candidate (no analysis involved): used when the analysis cannot give a verdict (no usable axis, or an
-// exception in Release). Downgrading is always the safe direction.
+// Builds a plan that downgrades every candidate (no analysis involved): used when the program has no usable exec axis.
+// Downgrading is always the safe direction.
 inplace_conflict_plan downgrade_all(const std::vector<inplace_candidate>& cand, war_downgrade_reason why) {
     inplace_conflict_plan plan;
     for (const auto& c : cand) {
@@ -129,24 +129,24 @@ inplace_conflict_plan downgrade_all(const std::vector<inplace_candidate>& cand, 
     return plan;
 }
 
-// The switch and the program-level gates. Returns the reason the pass is skipped for the whole program ("" = run), design 17 §5.3.
-std::string program_level_skip_reason(const program& p, const std::vector<inplace_candidate>& cand) {
+// The switch and the program-level gates. Returns the reason the pass is skipped for the whole program (none = run).
+program_skip_reason program_level_skip_reason(const program& p, const std::vector<inplace_candidate>& cand) {
     if (!memory_mode_unified(p)) {
-        return "disabled";   // memory_optimization_mode=legacy: the in-place sum / mul decisions stay exactly those of F5
+        return program_skip_reason::legacy_mode;   // memory_optimization_mode=legacy: the in-place sum / mul decisions stay exactly those of the frozen check
     }
     if (cand.empty()) {
-        return "no_candidates";
+        return program_skip_reason::no_candidates;
     }
     if (p.is_internal_program()) {
-        return "internal";   // internal programs (propagate_constants, unfused subgraphs) have no usable network-level time axis
+        return program_skip_reason::internal;   // internal programs (propagate_constants, unfused subgraphs) have no usable network-level time axis
     }
     if (p.is_body_program()) {
-        return "body";       // 1a-BODY: body networks have their own order and back edges
+        return program_skip_reason::body;       // body networks have their own order and back edges
     }
     if (p.get_config().get_queue_type() != QueueTypes::in_order) {
-        return "oooq";       // unreachable with oneDNN (execution_config forces in_order), kept as the same guard war_safe has
+        return program_skip_reason::oooq;       // unreachable with oneDNN (execution_config forces in_order), kept as the same guard war_safe has
     }
-    return "";
+    return program_skip_reason::none;
 }
 
 }  // namespace
@@ -164,7 +164,7 @@ void refreeze_onednn_inplace_post_ops::apply_inplace_conflict_plan(program& p, c
         const bool onednn = n.get_selected_impl() != nullptr && n.get_selected_impl()->is_onednn();
         const bool is_mul = a.origin == edge_origin::onednn_mul;
         // origin onednn_sum (hypothetical edges only exist in tests, where they are never applied) or onednn_mul. A non-oneDNN impl (OCL can
-        // carry a frozen mul_inplace, F17 G-impl) only gets its label changed: no md / attrs / impl.
+        // carry a frozen mul_inplace that its impl binding rejects) only gets its label changed: no md / attrs / impl.
         bool changed = false;
         if (is_mul) {
             changed = onednn ? n.downgrade_onednn_mul_inplace_to_binary_mul(static_cast<size_t>(a.mem_dep))
@@ -174,14 +174,14 @@ void refreeze_onednn_inplace_post_ops::apply_inplace_conflict_plan(program& p, c
                              : n.relabel_frozen_sum_as_binary_add(static_cast<size_t>(a.mem_dep));
         }
         // The planner and the frozen list must agree (every action comes from a frozen entry): fail loudly in Release too.
-        OPENVINO_ASSERT(changed, "[GPU] 1a: no frozen in-place entry to downgrade for ", n.id(), " dep ", a.mem_dep, " origin ", to_string(a.origin));
-        GPU_DEBUG_LOG << "[1a] downgrade " << n.id() << " dep " << a.mem_dep << " origin " << to_string(a.origin) << " why " << to_string(a.why)
+        OPENVINO_ASSERT(changed, "[GPU] in-place conflict resolution: no frozen in-place entry to downgrade for ", n.id(), " dep ", a.mem_dep, " origin ", to_string(a.origin));
+        GPU_DEBUG_LOG << "[inplace_conflict] downgrade " << n.id() << " dep " << a.mem_dep << " origin " << to_string(a.origin) << " why " << to_string(a.why)
                       << " reasons " << a.r.reasons << std::endl;
         if (changed) {
             if (onednn && std::find(rebuild.begin(), rebuild.end(), &n) == rebuild.end()) {
                 rebuild.push_back(&n);
             }
-            // P-1 diagnostic (read-only, from the existing witnesses): every witness reader is itself a can_be_optimized node
+            // Diagnostic (read-only, from the existing witnesses): every witness reader is itself a can_be_optimized node
             if (!a.r.witnesses.empty() &&
                 std::all_of(a.r.witnesses.begin(), a.r.witnesses.end(), [](const war_witness& w) { return w.reader != nullptr && w.reader->can_be_optimized(); })) {
                 ++rep.unsafe_all_witnesses_cbo;
@@ -201,16 +201,16 @@ void refreeze_onednn_inplace_post_ops::apply_inplace_conflict_plan(program& p, c
         }
     }
     rep.via_upstream_after_downgrade = plan.via_upstream_after_downgrade;
-    // one rebuild per node (a node holds at most one in-place post-op, design H8, so F5 and 1a never both rebuild the same node)
+    // one rebuild per node (a node holds at most one in-place post-op, so the frozen check and the conflict resolution never both rebuild the same node)
     for (auto* n : rebuild) {
-        rebuild_onednn_impl(p, *n, "downgrading the in-place post-op (sum to binary_add / binary_mul_inplace to binary_mul, Phase 1a)");
+        rebuild_onednn_impl(p, *n, "downgrading the in-place post-op (sum to binary_add / binary_mul_inplace to binary_mul)");
     }
 #    ifdef INPLACE_CONFLICT_DEBUG_CHECKS
-    // I-1a-4: the downgraded nodes are consistent again: compiled chain matches the list, and no sum slot remains at the downgraded dependency.
+    // the downgraded nodes are consistent again: compiled chain matches the list, and no sum slot remains at the downgraded dependency.
     for (const auto* n : rebuild) {
         const auto* impl = n->get_selected_impl();
         OPENVINO_ASSERT(impl != nullptr && impl->post_op_structure_matches(get_compiled_post_op_slots(n->get_fused_primitives_onednn(), 0, {}).kinds),
-                        "[GPU] 1a I-1a-4: the rebuilt impl of ", n->id(), " does not match its frozen post-op list");
+                        "[GPU] in-place conflict resolution: the rebuilt impl of ", n->id(), " does not match its frozen post-op list");
     }
     for (const auto& a : plan.actions) {
         if (a.why == war_downgrade_reason::none) {
@@ -221,13 +221,13 @@ void refreeze_onednn_inplace_post_ops::apply_inplace_conflict_plan(program& p, c
             const bool still_sum = (e.op_type == onednn_post_op_type::sum || e.op_type == onednn_post_op_type::optimized_sum);
             const bool still_mul = e.op_type == onednn_post_op_type::binary_mul_inplace;
             OPENVINO_ASSERT(!((a.origin == edge_origin::onednn_mul ? still_mul : still_sum) && e.mem_dep == static_cast<size_t>(a.mem_dep)),
-                            "[GPU] 1a I-1a-4: ", n.id(), " still holds a frozen in-place post-op at the downgraded dependency ", a.mem_dep);
+                            "[GPU] in-place conflict resolution: ", n.id(), " still holds a frozen in-place post-op at the downgraded dependency ", a.mem_dep);
         }
         if (a.origin == edge_origin::onednn_mul && n.get_selected_impl() != nullptr && n.get_selected_impl()->is_onednn()) {
             // the compiled slot of the vetoed mul is a plain binary_mul now
             const auto slots = get_compiled_post_op_slots(n.get_fused_primitives_onednn(), static_cast<size_t>(a.mem_dep), {onednn_post_op_type::binary_mul});
             OPENVINO_ASSERT(!slots.slot || !n.get_selected_impl()->is_binary_mul_inplace_post_op(slots.kinds, *slots.slot),
-                            "[GPU] 1a I-1a-4: the rebuilt impl of ", n.id(), " still compiles a binary_mul_inplace at the vetoed slot");
+                            "[GPU] in-place conflict resolution: the rebuilt impl of ", n.id(), " still compiles a binary_mul_inplace at the vetoed slot");
         }
     }
 #    endif
@@ -271,7 +271,7 @@ void refreeze_onednn_inplace_post_ops::run(program& p) {
         if (downgraded && is_onednn_impl) {
             rebuild_onednn_impl(p, node, "downgrading the in-place sum to binary_add");
         }
-        // Phase 1a: what is still in place after F5 is the candidate set of resolve_inplace_conflicts (same traversal, no extra pass)
+        // What is still in place after the frozen check is the candidate set of the in-place conflict resolution (same traversal, no extra pass)
         for (const auto& e : node.get_fused_primitives_onednn()) {
             if (e.op_type == onednn_post_op_type::sum || e.op_type == onednn_post_op_type::optimized_sum) {
                 candidates.push_back({&node, static_cast<int32_t>(e.mem_dep), edge_origin::onednn_sum});
@@ -281,45 +281,36 @@ void refreeze_onednn_inplace_post_ops::run(program& p) {
         }
     }
 
-    // Phase 1a resolve_inplace_conflicts: the single WAR detection point (design 17). Pure plan over war_safe, then one downgrade + rebuild
+    // In-place conflict resolution: the single write-after-read detection point. Pure plan over war_safe, then one downgrade + rebuild
     // per node. Only downgrades; never inserts a copy.
     auto report = std::make_unique<inplace_conflict_report>();
     report->candidates = candidates.size();
     report->skipped_reason = program_level_skip_reason(p, candidates);
-    if (!report->skipped_reason.empty()) {
-        if (report->skipped_reason == "internal" || report->skipped_reason == "body" || report->skipped_reason == "oooq") {
+    if (report->skipped_reason != program_skip_reason::none) {
+        if (report->skipped_reason == program_skip_reason::internal || report->skipped_reason == program_skip_reason::body ||
+            report->skipped_reason == program_skip_reason::oooq) {
             report->program_level_skipped = candidates.size();
         }
     } else {
         inplace_conflict_plan plan;
-        try {
-            OPENVINO_ASSERT(!take_inplace_conflict_fault_for_test(), "[GPU] 1a: injected analysis failure (test hook)");
-            const auto aa = alias_analysis::build(p);   // compile_time_envelope, no hypothetical edges
-            const auto axis = exec_axis::build(p);
-            if (!axis.valid()) {
-                OPENVINO_DEBUG_ASSERT(false, "[GPU] 1a: in_order program without a normalized exec axis after F9");
-                plan = downgrade_all(candidates, war_downgrade_reason::no_axis);
-            } else {
-                plan = plan_inplace_conflict_resolution(aa, axis);
-                // a candidate without a live in-place edge is not planned (frozen list and live graph disagree, e.g. a frozen mul_inplace that
-                // the live predicate rejects: only G-impl keeps it from aliasing): count and log it instead of skipping silently
-                for (const auto& c : candidates) {
-                    const bool planned = std::any_of(plan.actions.begin(), plan.actions.end(),
-                                                     [&](const inplace_conflict_action& a) { return a.writer == c.node && a.mem_dep == c.mem_dep; });
-                    if (!planned) {
-                        ++report->no_edge;
-                        GPU_DEBUG_LOG << "[1a] no live in-place edge for candidate " << c.node->id() << " dep " << c.mem_dep << " origin "
-                                      << to_string(c.origin) << std::endl;
-                    }
+        const auto aa = alias_analysis::build(p);   // compile_time_envelope, no hypothetical edges
+        const auto axis = exec_axis::build(p);
+        if (!axis.valid()) {
+            OPENVINO_DEBUG_ASSERT(false, "[GPU] in-place conflict resolution: in_order program without a normalized exec axis");
+            plan = downgrade_all(candidates, war_downgrade_reason::no_axis);
+        } else {
+            plan = plan_inplace_conflict_resolution(aa, axis);
+            // a candidate without a live in-place edge is not planned (frozen list and live graph disagree, e.g. a frozen mul_inplace that
+            // the live predicate rejects: only the impl binding keeps it from aliasing): count and log it instead of skipping silently
+            for (const auto& c : candidates) {
+                const bool planned = std::any_of(plan.actions.begin(), plan.actions.end(),
+                                                 [&](const inplace_conflict_action& a) { return a.writer == c.node && a.mem_dep == c.mem_dep; });
+                if (!planned) {
+                    ++report->no_edge;
+                    GPU_DEBUG_LOG << "[inplace_conflict] no live in-place edge for candidate " << c.node->id() << " dep " << c.mem_dep
+                                  << " origin " << to_string(c.origin) << std::endl;
                 }
             }
-        } catch (...) {
-#    ifndef NDEBUG
-            throw;
-#    else
-            GPU_DEBUG_LOG << "[1a] analysis failed, downgrading every in-place candidate" << std::endl;
-            plan = downgrade_all(candidates, war_downgrade_reason::analysis_exception);
-#    endif
         }
         apply_inplace_conflict_plan(p, plan, *report);
     }

@@ -978,7 +978,7 @@ TEST(inplace_conflict_resolution, E_row11_fc_late_reader_downgrades_and_outputs_
     REQUIRE_FORMED(ax.valid() && before(ax, *prog, "W", "Zp"), "Zp must run after the writer W");
     const auto* rep = prog->get_inplace_conflict_report();
     ASSERT_NE(rep, nullptr);
-    EXPECT_EQ(rep->skipped_reason, "");
+    EXPECT_EQ(rep->skipped_reason, program_skip_reason::none);
     ASSERT_EQ(rep->entries.size(), 1u) << rep->summary();
     EXPECT_EQ(rep->entries[0].writer_id, "W");
     EXPECT_EQ(rep->entries[0].why, war_downgrade_reason::unsafe);
@@ -1008,7 +1008,7 @@ TEST(inplace_conflict_resolution, E6_row11_fc_late_reader_with_switch_off_is_wro
     REQUIRE_FORMED(ax.valid() && before(ax, *prog, "W", "Zp"), "Zp must run after the writer W");
     const auto* rep = prog->get_inplace_conflict_report();
     ASSERT_NE(rep, nullptr);
-    EXPECT_EQ(rep->skipped_reason, "disabled");
+    EXPECT_EQ(rep->skipped_reason, program_skip_reason::legacy_mode);
     EXPECT_TRUE(rep->entries.empty());
     expect_kept(*prog, "W", outer_dep(*prog, "W"));
     network net(prog, 0);
@@ -1194,54 +1194,6 @@ TEST(inplace_conflict_resolution, E8_cache_roundtrip_kept_sum) {
     run_e8(base_graph(get_test_engine()), "W", false);
 }
 
-// ---- E9: the analysis stage throws once. Release: every candidate is downgraded (analysis_exception), outputs are right. Debug: rethrow. -
-TEST(inplace_conflict_resolution, E9_analysis_failure_fallback) {
-    P1A_SKIP_IF_NO_IMMAD();
-    auto& eng = get_test_engine();
-    auto g = base_graph(eng);
-    set_inplace_conflict_fault_for_test(true);
-#    ifdef NDEBUG
-    bool skipped = false;
-    std::string why_not;
-    auto prog = build_formed(eng, g, true, skipped, why_not);
-    set_inplace_conflict_fault_for_test(false);
-    if (skipped) {
-        GTEST_SKIP() << "construction not formed: no formed sum at the freeze for" << why_not;
-    }
-    const auto* rep = prog->get_inplace_conflict_report();
-    ASSERT_NE(rep, nullptr);
-    ASSERT_EQ(rep->entries.size(), 1u) << rep->summary();
-    EXPECT_EQ(rep->entries[0].why, war_downgrade_reason::analysis_exception);
-    expect_downgraded(*prog, "W", outer_dep(*prog, "W"));
-    network net(prog, 0);
-    EXPECT_EQ(mismatches(run_net(net, eng, g), run_reference(eng, g)), 0u);
-#    else
-    bool formed = true;
-    std::string why_not, msg;
-    bool threw = false;
-    try {
-        build_staged(eng, g, true, formation_hook(g, formed, why_not));
-    } catch (const std::exception& e) {
-        threw = true;
-        msg = e.what();
-    }
-    const bool consumed = !take_inplace_conflict_fault_for_test();   // also clears a leftover
-    set_inplace_conflict_fault_for_test(false);
-    if (!formed || !consumed) {
-        GTEST_SKIP() << "construction not formed: the injected fault was not consumed (no formed sum candidate:" << why_not << ")";
-    }
-    EXPECT_TRUE(threw) << "Debug must rethrow the analysis failure";
-    EXPECT_NE(msg.find("injected analysis failure"), std::string::npos) << "the exception must identify the injected fault: " << msg;
-#    endif
-}
-
-// The hook is one-shot: it does not leak into the next program (audit C3).
-TEST(inplace_conflict_resolution, E9b_fault_hook_is_one_shot) {
-    set_inplace_conflict_fault_for_test(true);
-    EXPECT_TRUE(take_inplace_conflict_fault_for_test());
-    EXPECT_FALSE(take_inplace_conflict_fault_for_test());
-}
-
 // ---- E10: a true OOOQ program (use_onednn off): no candidates, restrictions bit-identical with the switch on and off --------------------
 TEST(inplace_conflict_resolution, E10_oooq_and_in_order_without_onednn_are_neutral) {
     auto& eng = get_test_engine();
@@ -1269,7 +1221,7 @@ TEST(inplace_conflict_resolution, E10_oooq_and_in_order_without_onednn_are_neutr
         EXPECT_EQ(on->get_config().get_queue_type(), q) << "use_onednn(false) must keep the requested queue type";
         const auto* rep = on->get_inplace_conflict_report();
         ASSERT_NE(rep, nullptr);
-        EXPECT_EQ(rep->skipped_reason, "no_candidates") << rep->summary();
+        EXPECT_EQ(rep->skipped_reason, program_skip_reason::no_candidates) << rep->summary();
         EXPECT_EQ(rep->candidates, 0u);
         for (auto* n : on->get_processing_order()) {
             ASSERT_TRUE(off->has_node(n->id())) << n->id();

@@ -1766,7 +1766,7 @@ void append_post_op_copy(const dnnl::post_ops& src, int i, dnnl::post_ops& dst, 
         break;
     }
     default:
-        OPENVINO_THROW("[GPU] F5: cannot copy post-op kind ", static_cast<int>(src.kind(i)), " at slot ", i, " of ", id);
+        OPENVINO_THROW("[GPU] cannot copy post-op kind ", static_cast<int>(src.kind(i)), " at slot ", i, " of ", id);
     }
 }
 }  // namespace
@@ -1833,7 +1833,7 @@ bool program_node::downgrade_onednn_sum_to_binary_add(size_t mem_dep) {
     return true;
 }
 
-// 1a-2: the veto of a frozen binary_mul_inplace is the frozen list itself (no new field, nothing to serialize): the entry is relabelled
+// The veto of a frozen binary_mul_inplace is the frozen list itself (no new field, nothing to serialize): the entry is relabelled
 // binary_mul and the compiled chain gets a plain binary_mul at the same slot. mul_inplace and mul share the md (set_binary_op in
 // create_onednn_primitive_attributes uses the same make_onednn_binary_post_op), so the entry keeps tag / dims / dt / flatten / mem_offset /
 // mem_dep; only the algorithm (and op_type) differ.
@@ -1862,14 +1862,14 @@ bool program_node::downgrade_onednn_mul_inplace_to_binary_mul(size_t mem_dep) {
     if (entry_idx == fused_prims_onednn.size()) {
         return false;
     }
-    OPENVINO_ASSERT(onednn_attrs != nullptr, "[GPU] 1a: node ", id(), " has a frozen oneDNN binary_mul_inplace but no oneDNN attributes");
+    OPENVINO_ASSERT(onednn_attrs != nullptr, "[GPU] node ", id(), " has a frozen oneDNN binary_mul_inplace but no oneDNN attributes");
     const dnnl::post_ops old_ops = onednn_attrs->get_post_ops();
     OPENVINO_ASSERT(slot < static_cast<size_t>(old_ops.len()) && old_ops.kind(static_cast<int>(slot)) == dnnl::primitive::kind::binary,
-                    "[GPU] 1a: the compiled post-op chain of ", id(), " does not hold a binary at slot ", slot, " (chain length ", old_ops.len(), ")");
+                    "[GPU] the compiled post-op chain of ", id(), " does not hold a binary at slot ", slot, " (chain length ", old_ops.len(), ")");
     dnnl::algorithm old_alg;
     dnnl::memory::desc desc;
     old_ops.get_params_binary(static_cast<int>(slot), old_alg, desc);
-    OPENVINO_ASSERT(old_alg == dnnl::algorithm::binary_mul_inplace, "[GPU] 1a: the compiled binary at slot ", slot, " of ", id(), " is not a binary_mul_inplace");
+    OPENVINO_ASSERT(old_alg == dnnl::algorithm::binary_mul_inplace, "[GPU] the compiled binary at slot ", slot, " of ", id(), " is not a binary_mul_inplace");
 
     dnnl::post_ops new_ops;
     for (int i = 0; i < old_ops.len(); i++) {

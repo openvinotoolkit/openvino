@@ -637,8 +637,8 @@ bool sum_root_pool_active(const program& p, std::string* why) {
     if (report == nullptr) {
         return fail("no_report");
     }
-    if (!report->skipped_reason.empty() && report->skipped_reason != "no_candidates") {
-        return fail("1a_skipped:" + report->skipped_reason);
+    if (report->skipped_reason != program_skip_reason::none && report->skipped_reason != program_skip_reason::no_candidates) {
+        return fail(std::string("conflict_resolution_skipped:") + to_string(report->skipped_reason));
     }
     return true;
 }
@@ -1020,18 +1020,8 @@ void class_level_memory_dependencies::run(program& p) {
     }
     class_level::sum_census census;
     if (sum_on) {
-        // The census runs in the deferred state (root flags are the non-sum ones): a class with mask 0 is promoted. In Release a failing census only
-        // means "promote nothing"; the backfill then restores the switch-off flags.
-        try {
-            census = class_level::run_sum_census(p, &marks);
-        } catch (...) {
-#ifndef NDEBUG
-            throw;
-#else
-            census = class_level::sum_census{};
-            GPU_DEBUG_LOG << "[class_level_memory_dependencies] sum census failed: no sum class is promoted" << std::endl;
-#endif
-        }
+        // The census runs in the deferred state (root flags are the non-sum ones): a class whose reject mask is 0 is promoted.
+        census = class_level::run_sum_census(p, &marks);
         for (const auto& ci : census.classes) {
             GPU_DEBUG_LOG << "[class_level_memory_dependencies] sum class of " << ci.root_id << " members=" << ci.members << " writers=" << ci.writers
                           << " views=" << ci.views << " readers=" << ci.readers << " root_bytes=" << ci.root_bytes

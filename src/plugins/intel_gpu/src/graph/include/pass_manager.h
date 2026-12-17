@@ -461,7 +461,7 @@ public:
 // no longer supports (or whose impl cannot honour it) is downgraded in place to a binary_add and the oneDNN impl is rebuilt; it never
 // upgrades. Runs at the very end of post_optimize_graph, outside the dry_run gate, for every program (internal and body included).
 //
-// Phase 1a (resolve_inplace_conflicts, design 17): after the F5 structural downgrade the same pass plans (alias_validation.h, pure over
+// In-place conflict resolution: after the structural downgrade the same pass plans (alias_validation.h, pure over
 // war_safe + exec_axis) and applies the WAR downgrade of the surviving oneDNN sum writers. Runs only for memory_optimization_mode=unified_pool.
 struct inplace_conflict_plan;
 struct inplace_conflict_report;

@@ -86,17 +86,17 @@ const alias_edge* inplace_edge_of(const alias_analysis& aa, const war_query& q);
 const char* to_string(war_verdict v);
 
 // ------------------------------------------------------------------------------------------------------------------------------
-// Phase 1a (resolve_inplace_conflicts): the planner.
+// In-place conflict resolution: the planner.
 // The planner is a pure function over war_safe (the single WAR implementation) and exec_axis (the only time axis): it only maps a verdict to
 // an action. It reads no kernel_impl_params and triggers no lazy oneDNN initialisation. The executor (refreeze_onednn_inplace_post_ops) applies it.
 // ------------------------------------------------------------------------------------------------------------------------------
 
-enum class war_downgrade_reason : uint8_t { none, unsafe, node_unknown, no_axis, analysis_exception };
+enum class war_downgrade_reason : uint8_t { none, unsafe, node_unknown, no_axis };
 inline constexpr uint32_t war_program_level_mask = wr_oooq | wr_body_or_internal | wr_no_axis;
 
 struct inplace_conflict_action {
     const program_node* writer = nullptr;
-    int32_t mem_dep = -1;   // == q.dep_index == fused_op.outer_dep_start_idx (design H11)
+    int32_t mem_dep = -1;   // == q.dep_index == fused_op.outer_dep_start_idx
     edge_origin origin = edge_origin::onednn_sum;
     war_downgrade_reason why = war_downgrade_reason::none;   // none = keep
     war_result r;
@@ -104,25 +104,29 @@ struct inplace_conflict_action {
 
 struct inplace_conflict_plan {
     std::vector<inplace_conflict_action> actions;   // sorted by (exec position, unique id, mem_dep); keep entries included
-    size_t via_upstream_after_downgrade = 0;        // P-3 counter (upper bound, audit N5)
+    size_t via_upstream_after_downgrade = 0;        // upper bound: the crossed edge is not checked to belong to that writer
 };
 
 // Pure. Preconditions (caller): in_order, not internal / body, axis.valid(). `include_hypothetical` is for tests: edges with origin
 // hypothetical are treated like a sum.
 inplace_conflict_plan plan_inplace_conflict_resolution(const alias_analysis& aa, const exec_axis& axis, bool include_hypothetical = false);
 
-// D6: the surviving oneDNN sum / mul_inplace writers whose verdict is not Safe (never throws); origin hypothetical only when requested.
+// The surviving oneDNN sum / mul_inplace writers whose verdict is not Safe (never throws); origin hypothetical only when requested.
 std::vector<inplace_conflict_action> find_unsafe_surviving_inplace_writers(const alias_analysis& aa, const exec_axis& axis,
                                                                           bool include_hypothetical = false);
 
+// Why in-place conflict resolution is skipped for the whole program (none = it runs).
+enum class program_skip_reason : uint8_t { none, legacy_mode, no_candidates, internal, body, oooq };
+const char* to_string(program_skip_reason r);
+
 // Log / counter record of one resolve_inplace_conflicts run. Not serialized; entries hold node ids, never node pointers.
 struct inplace_conflict_report {
-    std::string skipped_reason;   // "" | "disabled" | "no_candidates" | "internal" | "body" | "oooq"
+    program_skip_reason skipped_reason = program_skip_reason::none;
     // NOTE: candidates != kept + entries.size(): a candidate with no live in-place edge (no_edge) is neither kept nor downgraded, and a
     // program-level skip (program_level_skipped) plans nothing at all.
     size_t candidates = 0, kept = 0, program_level_skipped = 0, via_upstream_after_downgrade = 0;
     size_t no_edge = 0;                   // candidates (frozen in-place post-op) without a live in-place edge in the engine
-    size_t unsafe_all_witnesses_cbo = 0;  // P-1 diagnostic: downgrades whose witnesses are all can_be_optimized nodes (possible over-reporting)
+    size_t unsafe_all_witnesses_cbo = 0;  // diagnostic: downgrades whose witnesses are all can_be_optimized nodes (possible over-reporting)
     struct entry {
         std::string writer_id;
         int32_t mem_dep = -1;
@@ -137,11 +141,6 @@ struct inplace_conflict_report {
 
 const char* to_string(war_downgrade_reason r);
 const char* to_string(edge_origin o);
-
-// Test hook (audit C3): the next resolve_inplace_conflicts run throws once inside its analysis stage. One-shot: the flag is consumed with an
-// atomic exchange, so it cannot leak into a later program. Only for verifying the Release fallback.
-void set_inplace_conflict_fault_for_test(bool inject);
-bool take_inplace_conflict_fault_for_test();
 
 
 }  // namespace cldnn

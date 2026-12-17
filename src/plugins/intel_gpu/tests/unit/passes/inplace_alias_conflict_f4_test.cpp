@@ -226,7 +226,7 @@ static void run_row11(format conv_fmt, bool use_resample_view = false, bool late
     if (late_reader) expect_close_f32(outs, outs_ref, "out_late", stream, switch_off ? &bad : nullptr);
     if (switch_off) {
         // E6 distinguishing: the switch is off, so the sum is kept; if a reader runs after it the data must be wrong
-        EXPECT_EQ(rep->skipped_reason, "disabled");
+        EXPECT_EQ(rep->skipped_reason, program_skip_reason::legacy_mode);
         EXPECT_TRUE(onednn_eltwise_fusing_helpers::is_frozen_inplace_post_op(c3, sum_dep, eltwise_mode::sum));
         if (!late_after) {
             GTEST_SKIP() << "construction not formed: no reader of the owner runs after the sum in this processing order";

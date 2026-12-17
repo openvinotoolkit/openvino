@@ -5,7 +5,6 @@
 #include "alias_validation.h"
 
 #include <algorithm>
-#include <atomic>
 #include <limits>
 #include <map>
 #include <set>
@@ -71,7 +70,7 @@ bool registered_writer(const alias_analysis& aa, const storage_key& key, const p
 }
 
 // ------------------------------------------------------------------------------------------------------------------------------
-// version set BFS (Appendix B2)
+// version set BFS
 // ------------------------------------------------------------------------------------------------------------------------------
 enum class vstate : uint8_t { EQUAL, CONTAINED, COVERING, COVERING_VIA_SLOT, OVERLAP };
 
@@ -103,7 +102,7 @@ war_result war_safe(const alias_analysis& aa, const exec_axis& axis, const war_q
     const program_node& W = *q.writer;
     const program& prog = W.get_program();
 
-    // the tensors overwritten by W: the dependency it reads in place, or (persistent copy writers, N1) the aliases of the variable storage
+    // the tensors overwritten by W: the dependency it reads in place, or (persistent copy writers) the aliases of the variable storage
     std::vector<tkey> starts;
     const persistent_binding* copy_binding = nullptr;
     if (const auto* b = aa.binding_written_by(W)) {
@@ -233,7 +232,7 @@ war_result war_safe(const alias_analysis& aa, const exec_axis& axis, const war_q
             }
             const tkey pt{e.provider_node, e.provider_port};
             if (on_path(static_cast<int32_t>(cur), pt)) {
-                continue;   // P-2: the provider is where this walk came from (or an ancestor on it); re-entering it as OVERLAP would defeat sibling pruning
+                continue;   // the provider is where this walk came from (or an ancestor on it); re-entering it as OVERLAP would defeat sibling pruning
             }
             push(pt, nst, static_cast<int32_t>(cur));
         }
@@ -258,7 +257,7 @@ war_result war_safe(const alias_analysis& aa, const exec_axis& axis, const war_q
         version.insert(n.t);
     }
 
-    // 2. R4: external / persistent roots the overwritten tensor depends on (upstream closure, crosses in-place edges)
+    // 2. External / persistent roots the overwritten tensor depends on (upstream closure, crosses in-place edges)
     {
         std::set<const program_node*> done;
         auto check_root = [&](const program_node& rn) {
@@ -280,7 +279,7 @@ war_result war_safe(const alias_analysis& aa, const exec_axis& axis, const war_q
                 reasons |= wr_via_upstream_inplace;
             }
         };
-        // N2: only what the overwritten tensor physically depends on counts: allocators / external roots reached by walking UP the provider
+        // only what the overwritten tensor physically depends on counts: allocators / external roots reached by walking UP the provider
         // edges from every start (in-place edges and version boundaries are crossed on purpose: an upstream in-place chain still ends in
         // that root), plus external-root members of the version set. Members that are only downstream of P (views / slots of P) do not.
         std::set<tkey> up_seen;
@@ -330,7 +329,7 @@ war_result war_safe(const alias_analysis& aa, const exec_axis& axis, const war_q
             reasons |= wr_shape_of_member;
         }
         if (program_helpers::is_or_becomes_output(n)) {
-            reasons |= wr_visible_version;   // R5a: virtual last reader
+            reasons |= wr_visible_version;   // virtual last reader
         }
     }
 
@@ -352,7 +351,7 @@ war_result war_safe(const alias_analysis& aa, const exec_axis& axis, const war_q
                 if (is_the_inplace_read) {
                     return;
                 }
-                reasons |= wr_self_read_other_port;   // F11
+                reasons |= wr_self_read_other_port;   // the writer also reads the class through another port
                 witness(u, wpos, vt);
                 return;
             }
@@ -439,9 +438,7 @@ const char* to_string(war_verdict v) {
 
 namespace {
 
-std::atomic<bool> g_inplace_conflict_fault{false};
-
-// 1a-2: D6 covers onednn_mul as well as onednn_sum (the executor vetoes mul_inplace).
+// covers onednn_mul as well as onednn_sum (the executor vetoes mul_inplace).
 constexpr bool k_mul_actions_executed = true;
 
 struct planned_writer {
@@ -455,11 +452,11 @@ std::vector<planned_writer> collect_planned_writers(const alias_analysis& aa, co
     for (const auto& q : enumerate_inplace_writers(aa)) {
         const alias_edge* e = inplace_edge_of(aa, q);
         if (e == nullptr || q.writer == nullptr) {
-            continue;   // persistent copy writers (assign) are not handled in 1a-1/1a-2
+            continue;   // persistent copy writers (assign) are not handled
         }
         const bool ok = e->origin == edge_origin::onednn_sum || (with_mul && e->origin == edge_origin::onednn_mul) ||
                         (include_hypothetical && e->origin == edge_origin::hypothetical);
-        // a dynamic node: its sum is always not_supported; a dynamic mul_inplace is out of scope (1a-DYN-MUL)
+        // a dynamic node: its sum is always not_supported; a dynamic mul_inplace is out of scope
         if (!ok || q.writer->is_dynamic()) {
             continue;
         }
@@ -500,11 +497,11 @@ inplace_conflict_plan plan_inplace_conflict_resolution(const alias_analysis& aa,
             // The caller excludes the program-level causes; seeing one (or a malformed query) here is an implementation defect (Debug assert).
             // A writer without a position on a valid axis is a legitimate node-level Unknown: downgraded, no assert.
             OPENVINO_DEBUG_ASSERT((a.r.reasons & (war_program_level_mask | wr_bad_query)) == 0,
-                                  "[GPU] 1a planner: program-level or malformed verdict for ", a.writer->id(), " reasons (decimal) ", a.r.reasons);
+                                  "[GPU] in-place conflict planner: program-level or malformed verdict for ", a.writer->id(), " reasons (decimal) ", a.r.reasons);
             a.why = war_downgrade_reason::node_unknown;
         }
-        // P-3: an Unsafe verdict that only rests on the external / persistent root reached through an upstream in-place edge, with an
-        // earlier downgrade in the plan (upper bound: the crossed edge is not checked to belong to that writer, audit N5)
+        // An Unsafe verdict that only rests on the external / persistent root reached through an upstream in-place edge, with an
+        // earlier downgrade in the plan (upper bound: the crossed edge is not checked to belong to that writer)
         if (a.why == war_downgrade_reason::unsafe && (a.r.reasons & war_unsafe_mask & ~(wr_external_root | wr_persistent_unregistered)) == 0 &&
             (a.r.reasons & wr_via_upstream_inplace) != 0 && any_downgrade && first_downgrade_pos < w.pos) {
             ++plan.via_upstream_after_downgrade;
@@ -546,8 +543,6 @@ const char* to_string(war_downgrade_reason r) {
         return "node_unknown";
     case war_downgrade_reason::no_axis:
         return "no_axis";
-    case war_downgrade_reason::analysis_exception:
-        return "analysis_exception";
     }
     return "?";
 }
@@ -574,9 +569,27 @@ const char* to_string(edge_origin o) {
     return "?";
 }
 
+const char* to_string(program_skip_reason r) {
+    switch (r) {
+    case program_skip_reason::none:
+        return "none";
+    case program_skip_reason::legacy_mode:
+        return "legacy_mode";
+    case program_skip_reason::no_candidates:
+        return "no_candidates";
+    case program_skip_reason::internal:
+        return "internal";
+    case program_skip_reason::body:
+        return "body";
+    case program_skip_reason::oooq:
+        return "oooq";
+    }
+    return "?";
+}
+
 std::string inplace_conflict_report::summary() const {
     std::ostringstream os;
-    os << "[inplace_conflict] skipped=" << (skipped_reason.empty() ? "-" : skipped_reason) << " candidates=" << candidates << " kept=" << kept
+    os << "[inplace_conflict] skipped=" << (skipped_reason == program_skip_reason::none ? "-" : to_string(skipped_reason)) << " candidates=" << candidates << " kept=" << kept
        << " downgraded=" << entries.size() << " program_level_skipped=" << program_level_skipped
        << " via_upstream_after_downgrade=" << via_upstream_after_downgrade << " no_edge=" << no_edge
        << " unsafe_all_witnesses_cbo=" << unsafe_all_witnesses_cbo;
@@ -592,14 +605,6 @@ std::string inplace_conflict_report::summary() const {
            << std::hex << e.reasons << std::dec;
     }
     return os.str();
-}
-
-void set_inplace_conflict_fault_for_test(bool inject) {
-    g_inplace_conflict_fault.store(inject);
-}
-
-bool take_inplace_conflict_fault_for_test() {
-    return g_inplace_conflict_fault.exchange(false);
 }
 
 }  // namespace cldnn
