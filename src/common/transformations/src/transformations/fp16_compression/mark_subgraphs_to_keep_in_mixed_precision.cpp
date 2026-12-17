@@ -492,7 +492,7 @@ public:
         };
         auto root = pattern::wrap_type<v1::Divide, v1::Multiply>();
 
-        matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
+        matcher_pass_callback callback = [=, this](pattern::Matcher& m) {
             const auto root_node = m.get_match_root();
             if (transformation_callback(root_node))
                 return false;
@@ -774,9 +774,9 @@ private:
 
 /**
  * @brief MarkSumDivCountTopLevel applies MarkSumDivCount to the nodes of the model only, not to the bodies of its
- * If/Loop/TensorIterator nodes as a GraphRewrite would. ConvertPrecision runs MarkSugraphsToKeepInMixedPrecision on
- * each body after the parent model: the propagation of that run would spread masked-mean marks set in the body by the
- * parent run, and the body run marks its masked means itself, after its own propagation.
+ * If/Loop/TensorIterator nodes as a GraphRewrite would. MarkSugraphsToKeepInMixedPrecision runs on each body after the
+ * parent model: the propagation of that run would spread masked-mean marks set in the body by the parent run, and the
+ * body run marks its masked means itself, after its own propagation.
  *
  * Then it decides the nodes of the means in one pass in reverse topological order (keep_mean_nodes). Each is kept in
  * fp32, or copied for the means when it also feeds nodes that are not kept (other than ShapeOf); the roots are kept as
@@ -968,7 +968,7 @@ bool MarkSugraphsToKeepInMixedPrecision::run_on_model(const shared_ptr<ov::Model
 
     // Mark the masked means after the propagation, so that their marks spread neither to the producers of the pooled
     // tensor nor to the consumers of the mean, and only in this model: the bodies of its subgraph nodes are marked by
-    // their own run in ConvertPrecision
+    // their own run of this pass (process_subgraph in erase_temporary_markers_recursively, after run_passes)
     REGISTER_PASS(manager, MarkSumDivCountTopLevel)
 
     // Mark nodes in ShapeOf subgraphs to keep in FP32
