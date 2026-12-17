@@ -6,14 +6,13 @@
 
 #include <vector>
 
-#include "openvino/core/visibility.hpp"
-
 namespace ov {
 
-/**
- * @brief Get distinct maximum-frequency group counts for physical P-, E-, and LP-E-core types.
- * @return Counts in MAIN_CORE_PROC, EFFICIENT_CORE_PROC, LP_EFFICIENT_CORE_PROC order, or empty if unavailable.
- */
-std::vector<int> get_cpu_frequency_group_counts();
+struct TbbCoreKindTopology {
+	std::vector<int> presence;
+	std::vector<int> frequency_group_counts;
+};
+
+TbbCoreKindTopology get_tbb_core_kind_topology();
 
 }  // namespace ov

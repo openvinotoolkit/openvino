@@ -112,7 +112,6 @@ struct CPUStreamsExecutor::Impl {
                                    const StreamCreateType stream_type,
                                    const int concurrency,
                                    const std::vector<int>& core_types,
-                                   const std::vector<int>& core_type_presence,
                                    const int numa_node_id,
                                    const int socket_id,
                                    const int max_threads_per_core) {
@@ -128,10 +127,11 @@ struct CPUStreamsExecutor::Impl {
 #    endif
             if (_stream_type == STREAM_WITH_CORE_TYPE) {
                 const auto sys_core_types = custom::info::core_types();
+                const auto topology = get_tbb_core_kind_topology();
                 mapped_core_types = map_proc_kinds_to_tbb_core_types(sys_core_types,
                                                                      core_types,
-                                                                     get_cpu_frequency_group_counts(),
-                                                                     core_type_presence);
+                                                                     topology.frequency_group_counts,
+                                                                     topology.presence);
 
                 int version_major = tbb_version / 10;
                 int version_patch = tbb_version % 10;
@@ -231,17 +231,11 @@ struct CPUStreamsExecutor::Impl {
             if (concurrency <= 0) {
                 return;
             }
-            const std::vector<int> core_type_presence =
-                org_proc_type_table.empty() ? std::vector<int>{}
-                                            : std::vector<int>{org_proc_type_table[0][MAIN_CORE_PROC] > 0,
-                                                               org_proc_type_table[0][EFFICIENT_CORE_PROC] > 0,
-                                                               org_proc_type_table[0][LP_EFFICIENT_CORE_PROC] > 0};
             create_tbb_task_arena(impl,
                                   stream_id,
                                   stream_type,
                                   concurrency,
                                   cpu_core_types,
-                                  core_type_presence,
                                   numa_node_id,
                                   socket_id,
                                   max_threads_per_core);

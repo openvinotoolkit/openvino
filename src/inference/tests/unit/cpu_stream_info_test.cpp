@@ -650,6 +650,7 @@ struct MapProcKindsTestCase {
     std::vector<std::vector<int>> _proc_kinds;
     std::vector<std::vector<int>> _mapped_core_types;
     std::vector<std::vector<int>> _fallback_core_types;
+    std::vector<int> _core_type_presence{};
 };
 
 class MapProcKindsToTbbCoreTypesTests : public ov::test::TestsCommon,
@@ -661,11 +662,14 @@ TEST_P(MapProcKindsToTbbCoreTypesTests, MapProcKinds) {
     const auto& expected = use_frequency_group_counts ? test_data._mapped_core_types : test_data._fallback_core_types;
     const auto frequency_group_counts =
         use_frequency_group_counts ? test_data._frequency_group_counts : std::vector<int>{};
-    const std::vector<int> core_type_presence = test_data._frequency_group_counts.empty()
-                                                    ? std::vector<int>{1, 1, 1}
-                                                    : std::vector<int>{test_data._frequency_group_counts[0] > 0,
-                                                                       test_data._frequency_group_counts[1] > 0,
-                                                                       test_data._frequency_group_counts[2] > 0};
+    auto core_type_presence = test_data._core_type_presence;
+    if (core_type_presence.empty()) {
+        core_type_presence = {1, 1, 1};
+        const auto& counts = test_data._frequency_group_counts;
+        if (!counts.empty()) {
+            core_type_presence = {counts[0] > 0, counts[1] > 0, counts[2] > 0};
+        }
+    }
     ASSERT_EQ(test_data._proc_kinds.size(), expected.size());
     for (size_t i = 0; i < test_data._proc_kinds.size(); ++i) {
         SCOPED_TRACE(i);
@@ -819,6 +823,13 @@ const std::vector<MapProcKindsTestCase> map_proc_kinds_cases = {
       {}},
      {{7}, {7}, {7}, {}, {}, {}, {}},
      {{7}, {7}, {7}, {}, {}, {}, {}}},
+    {"BlockedLpCoreVisibleToTbb",
+     {1, 1, 0},
+     {0, 1, 2},
+     {{MAIN_CORE_PROC}, {EFFICIENT_CORE_PROC}, {MAIN_CORE_PROC, EFFICIENT_CORE_PROC}},
+     {{2}, {1}, {2, 1}},
+     {{2}, {1}, {2, 1}},
+     {1, 1, 1}},
     {"PartialFrequencyTableMissingEcore",
      {},
      {0, 1, 2, 3},  // LPE, E, P (4 GHz), P (5 GHz)
