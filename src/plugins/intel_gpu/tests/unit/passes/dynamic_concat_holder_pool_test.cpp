@@ -673,7 +673,7 @@ TEST(dynamic_concat_holder_pool, constructor_time_pool_allocation_of_a_bounded_h
 }
 
 // ==============================================================================================================================
-// L1 white box for dynamic classes.
+// Admission white box for dynamic classes.
 // ==============================================================================================================================
 namespace {
 program::ptr make_hand(engine& eng, topology& t, const sw& s, const std::vector<std::string>& outs = {}) {
@@ -868,7 +868,7 @@ TEST(dynamic_concat_holder_pool_hand, invariants_on_a_dynamic_class_with_a_one_w
     t.add(input_layout("in3", dyn4()));
     t.add(activation("Z", input_info("in3"), activation_func::relu));
     t.add(eltwise("EE", {input_info("Z"), input_info("A")}, eltwise_mode::sum));
-    auto prog = hand_dyn(eng, t, OFF, {"O", "EE"});  // legacy: no class promotion, this is plain R0
+    auto prog = hand_dyn(eng, t, OFF, {"O", "EE"});  // legacy: no class promotion, these are the plain original restrictions
     program_wrapper::prepare_memory_dependencies(*prog);
     auto aa = alias_analysis::build(*prog);
     const alias_class* c = aa.class_of(prog->get_node("C"));
@@ -1228,8 +1228,8 @@ TEST(dynamic_concat_holder_pool, strided_slice_predecessor_admission_today) {
     // Decision recorded today: the strided_slice predecessors built here have a real
     // (non no-op) slice, so mark_runtime_skippable_nodes does not mark them (rs=0, cbo=0); the class has no role conflict and is PROMOTED. NOTE: the
     // 'user is an in-place concat' guard of that pass only protects STATIC strided_slice nodes; a DYNAMIC strided_slice of no-op shape (full-range end
-    // mask) can be marked cbo+rs even when it feeds a concat (see tdrs_noop_strided_slice_predecessor below). Whether the Slice nodes of the real
-    // MiniMax-H3 graph look like this is not known.
+    // mask) can be marked cbo+rs even when it feeds a concat (see noop_strided_slice_predecessor below). Whether the Slice nodes of a real
+    // model graph look like this is not known.
     EXPECT_TRUE(fused);
     EXPECT_EQ(mask, 0u) << class_level::to_string(mask);
     EXPECT_TRUE(prog.get_node("C").is_pool_class_root());
@@ -1278,7 +1278,7 @@ TEST(dynamic_concat_holder_pool, crop_predecessor_admission_today) {
 }
 
 // ==============================================================================================================================
-// Test (ii). Slice -> activation -> Concat (the Pattern B shape of the MiniMax-H3 AdaLN case) in in_order: the activations are plain compute
+// Test (ii). Slice -> activation -> Concat (a typical sliced-and-recombined activation shape) in in_order: the activations are plain compute
 // nodes, so the class is admitted although the slices in front of them are runtime skippable views of the (external) input.
 // ==============================================================================================================================
 TEST(dynamic_concat_holder_pool, slice_activation_concat) {
@@ -1404,8 +1404,8 @@ TEST(dynamic_concat_holder_pool_onednn, non_fused_round_with_a_skip_predecessor)
         GTEST_SKIP() << "supports_immad is false: the oneDNN driven runtime rejection is NOT covered";
     }
     // round 1 fused (2+2), round 2 fused (2+0: pred2 SKIP), round 3 non-fused: pred1 has 9 features (288 bytes, not a multiple of 64) in front of the oneDNN pred2, the holder grows
-    // R0 non-fused with a non-empty pred2 (pred2 owns a buffer: count > 0), R1 fused (pred2 aliases the holder block, count stays stale),
-    // R2 non-fused with a SKIP pred2 and a bigger holder (the holder takes a new block), later rounds flip again
+    // round 0 non-fused with a non-empty pred2 (pred2 owns a buffer: count > 0), round 1 fused (pred2 aliases the holder block, count stays stale),
+    // round 2 non-fused with a SKIP pred2 and a bigger holder (the holder takes a new block), later rounds flip again
     const std::vector<round_t> rounds = {{s3(9, 3), 1}, {s3(4, 4), 2}, {s3(21, 0), 3}, {s3(3, 3), 4}, {s3(2, 0), 5}, {s3(9, 0), 6}, {s3(4, 4), 7}};
     std::vector<int> fused_log;
     size_t checked = 0;
@@ -1674,7 +1674,7 @@ TEST(dynamic_concat_holder_pool, noop_strided_slice_predecessor) {
 }
 
 // ==============================================================================================================================
-// Observation tests (CLAUDE.md rule: DISABLED characterisation only)
+// Observation tests (DISABLED characterisation only)
 // ==============================================================================================================================
 // Candidate (reachability not established). When the concat output shape does not change, do_runtime_in_place_concat returns before the
 // padding update. If the predecessor lengths change in opposite directions with an unchanged total, the slot offsets (paddings) stay stale.

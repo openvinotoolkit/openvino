@@ -557,7 +557,7 @@ TEST(inplace_conflict_resolution, find_unsafe_surviving_reports_unsafe_hypotheti
     ASSERT_EQ(bad.size(), 1u);
     EXPECT_EQ(bad[0].writer, &late->get_node("W"));
     EXPECT_EQ(bad[0].why, war_downgrade_reason::unsafe);
-    EXPECT_TRUE(find_unsafe_surviving_inplace_writers(aa, ax, false).empty()) << "production D6 must not look at hypothetical edges";
+    EXPECT_TRUE(find_unsafe_surviving_inplace_writers(aa, ax, false).empty()) << "the production check must not look at hypothetical edges";
 
     auto early = make_hand(eng, plan_fan(), {"Z"});
     force_order(*early, {"P", "Y", "W", "Z"});
@@ -1067,7 +1067,7 @@ TEST(inplace_conflict_resolution, fc_ancestor_view_late_reader_downgrades) {
     EXPECT_EQ(mismatches(run_net(net, eng, g), run_reference(eng, g)), 0u);
 }
 
-// ---- C2b: a MIDDLE link of a chain is downgraded, the next link stays; D2 / D6 (Debug asserts) pass, the new root is not poolable ---------
+// ---- a MIDDLE link of a chain is downgraded, the next link stays; the Debug assertions pass, the new root is not poolable ---------
 TEST(inplace_conflict_resolution, middle_link_downgraded_new_root_is_not_poolable_and_outputs_match) {
     RESOLUTION_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();

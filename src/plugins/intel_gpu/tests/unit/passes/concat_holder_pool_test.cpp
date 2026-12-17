@@ -615,8 +615,8 @@ simple_restriction_store make_store(const std::vector<uint32_t>& uids, const std
 
 }  // namespace
 
-// NOTE: real graphs cannot tell the three generator steps apart: the legacy restrictions (oooq closure) are symmetric, so (2), (3') and
-// (4) each re-derive what the others add. The single-step discrimination lives in the pure-core tests above (asymmetric tables) and in the Debug verifier
+// NOTE: real graphs cannot tell the three generator steps apart: the legacy restrictions (oooq closure) are symmetric, so the union, member symmetrisation and root symmetrisation steps each re-derive
+// what the others add. The single-step discrimination lives in the pure-core tests above (asymmetric tables) and in the Debug verifier
 // check_class_invariants(); a failure of the whole generator on real graphs is detected by the lifetime edge-case tests on real networks below and the lifetime oracle. No real-graph
 // construction with an asymmetric restriction was found, so none is claimed.
 // nodes: 0:pred1(10) 1:pred2(11) 2:C(12, root) 3:X(20) 4:Y(21) 5:Z(22)
@@ -625,7 +625,7 @@ TEST(concat_holder_pool_core, restrictions_become_two_way_and_unrelated_nodes_ar
     const auto r0 = class_level::snapshot_restrictions(store);
     const std::vector<promoted_class> classes = {{2, {0, 1, 2}}};
     class_level::materialize_class_restrictions(store, classes);
-    EXPECT_EQ(store.sets[2], (std::vector<uint32_t>{10, 11, 12, 20, 21})) << "(2)+(3')+(4): the root conflicts with everything a member conflicts with";
+    EXPECT_EQ(store.sets[2], (std::vector<uint32_t>{10, 11, 12, 20, 21})) << "union + symmetrisation steps: the root conflicts with everything a member conflicts with";
     EXPECT_EQ(store.sets[3], (std::vector<uint32_t>{10, 12, 20})) << "X conflicted with member pred1: it gets the root uid";
     EXPECT_EQ(store.sets[4], (std::vector<uint32_t>{12, 21}));
     EXPECT_EQ(store.sets[0], (std::vector<uint32_t>{10, 12, 20})) << "members keep their own uid (internal buffers) and gain the root uid";
@@ -634,9 +634,9 @@ TEST(concat_holder_pool_core, restrictions_become_two_way_and_unrelated_nodes_ar
 }
 
 // two classes: the roots must contain each other as soon as any member of one is restricted against any member of the other
-// nodes: 0:A1(1) 1:R1(2, root) 2:A2(3) 3:R2(4, root)
+// nodes: 0:a1(1) 1:root1(2, root) 2:a2(3) 3:root2(4, root)
 TEST(concat_holder_pool_core, cross_class_roots_contain_each_other) {
-    auto store = make_store({1, 2, 3, 4}, {{1, 2, 3}, {1, 2}, {1, 3, 4}, {3, 4}});  // A1 and A2 restrict each other, nothing else relates the classes
+    auto store = make_store({1, 2, 3, 4}, {{1, 2, 3}, {1, 2}, {1, 3, 4}, {3, 4}});  // a1 and a2 restrict each other, nothing else relates the classes
     const auto r0 = class_level::snapshot_restrictions(store);
     const std::vector<promoted_class> classes = {{1, {0, 1}}, {3, {2, 3}}};
     class_level::materialize_class_restrictions(store, classes);
@@ -659,10 +659,10 @@ TEST(concat_holder_pool_core, member_internal_buffer_never_shares_the_root_block
 }
 
 // one-way restriction edges (member lists X but X does not list the member and the opposite) become two-way, and the verifier
-// flags a table in which the second half ((3') / (4)) was not applied.
+// flags a table in which the second half (the symmetrisation steps) was not applied.
 TEST(concat_holder_pool_core, one_way_edges_and_verifier_is_discriminating) {
     // 0:P(1, member) 1:C(2, root) 2:U(3) 3:V(4)
-    auto store = make_store({1, 2, 3, 4}, {{1, 2, 4}, {2}, {3, 1}, {4}});  // R0[U] lists member P only; R0[P] lists V only
+    auto store = make_store({1, 2, 3, 4}, {{1, 2, 4}, {2}, {3, 1}, {4}});  // the original set of U lists member P only; the one of P lists V only
     const auto r0 = class_level::snapshot_restrictions(store);
     const std::vector<promoted_class> classes = {{1, {0, 1}}};
     class_level::materialize_class_restrictions(store, classes);
@@ -672,10 +672,10 @@ TEST(concat_holder_pool_core, one_way_edges_and_verifier_is_discriminating) {
     EXPECT_TRUE(std::binary_search(store.sets[3].begin(), store.sets[3].end(), 2u)) << "and V must list the root (symmetrisation step)";
     EXPECT_EQ(class_level::check_class_invariants(store, r0, classes), "");
 
-    auto without_4 = store;  // damage: drop what only step (4) provides
+    auto without_4 = store;  // damage: drop what only the root symmetrisation step provides
     without_4.sets[3].erase(std::remove(without_4.sets[3].begin(), without_4.sets[3].end(), 2u), without_4.sets[3].end());
     EXPECT_NE(class_level::check_class_invariants(without_4, r0, classes), "") << "the two-way verifier must detect the missing root uid in R(V)";
-    auto without_3 = store;  // damage: drop what only step (3') provides
+    auto without_3 = store;  // damage: drop what only the member symmetrisation step provides
     without_3.sets[2].erase(std::remove(without_3.sets[2].begin(), without_3.sets[2].end(), 2u), without_3.sets[2].end());
     EXPECT_NE(class_level::check_class_invariants(without_3, r0, classes), "");
     auto widened = store;  // damage: a non-root node gained a non-root uid
@@ -685,7 +685,7 @@ TEST(concat_holder_pool_core, one_way_edges_and_verifier_is_discriminating) {
 }
 
 // ===============================================================================================================================
-// Hand graph tests: L1 admission bits and the pass on flagged graphs.
+// Hand graph tests: admission reject bits and the pass on flagged graphs.
 // ===============================================================================================================================
 namespace {
 
@@ -789,7 +789,7 @@ TEST(concat_holder_pool_hand, reader_in_a_shape_of_subgraph) {
     expect_no_class_flags(*prog, "shape_of subgraph reader");
 }
 
-// Individual L1 bits (a fabricated or mutated class is judged by the same mask function).
+// Individual admission reject bits (a fabricated or mutated class is judged by the same mask function).
 TEST(concat_holder_pool_hand, individual_reject_bits) {
     auto& eng = get_test_engine();
     auto t = hand_concat_topology();
@@ -2135,7 +2135,7 @@ TEST(concat_holder_pool, output_view_owner_before_holder_never_shares) {
     if (!gap_in_legacy) {
         GTEST_SKIP() << "construction not formed: the LEGACY restriction of H already contains Y (the gap is not present)\n" << dump_nodes(off);
     }
-    {   // Attribution: the Y in R(H) comes from the view-owner closure step and nothing else. Build R0 from the switch-off program (LEGACY restrictions), materialize the
+    {   // Attribution: the Y in the restriction set of H comes from the view-owner closure step and nothing else. Build the original restrictions from the switch-off program (LEGACY restrictions), materialize the
         // class of H once without and once with the production view-owner callback; only the second contains Y.
         std::vector<program_node*> nodes(off.get_processing_order().begin(), off.get_processing_order().end());
         std::map<const program_node*, size_t> idx_of;
@@ -2162,7 +2162,7 @@ TEST(concat_holder_pool, output_view_owner_before_holder_never_shares) {
         class_level::materialize_class_restrictions(without, {pc}, nullptr);
         const auto fn = class_level::make_program_view_owner_fn(nodes);
         const size_t closures = class_level::materialize_class_restrictions(with, {pc}, &fn);
-        EXPECT_FALSE(without.contains(pc.root, y_uid)) << "without step (5) Y is not in R(H): the gap is real";
+        EXPECT_FALSE(without.contains(pc.root, y_uid)) << "without the closure step Y is not in the restriction set of H: the gap is real";
         EXPECT_TRUE(with.contains(pc.root, y_uid)) << "the production callback (view-owner closure) adds Y to R(H)";
         EXPECT_GT(closures, 0u);
     }

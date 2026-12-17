@@ -94,7 +94,7 @@ struct promoted_class {
     std::vector<size_t> members;    // node indices, includes the root
 };
 
-// Step (5): the buffer owners of the views in R(root). Given the uid u of a node, appends the uid of the owner
+// View-owner closure step: the buffer owners of the views in the restriction set of a root. Given the uid u of a node, appends the uid of the owner
 // of every output port k of u (resolve_buffer_owner(node, settled_only, false, k).owner) for which that owner is not the node itself. A uid shared by
 // several nodes yields the union. Production: built over the program nodes by class_level_memory_dependencies::run.
 using view_owner_fn = std::function<void(uint32_t u, std::vector<uint32_t>& owner_uids)>;
@@ -103,19 +103,19 @@ using view_owner_fn = std::function<void(uint32_t u, std::vector<uint32_t>& owne
 // `nodes` must outlive the callback only for the duration of this call (the callback keeps its own copy of the pointers).
 view_owner_fn make_program_view_owner_fn(const std::vector<program_node*>& nodes);
 
-// (2) R(root) |= union R0(m); (3') X with a member uid in R1(X) gets the root uid and the root gets X's uid; (4) symmetrise R(root);
-// (5) only with view_owners != nullptr: for every promoted root r and every u in R(r) (snapshot), every owner o of u that is not a node of r's own class
-// enters R(r), and every node with uid o gets uid(r) (single pass: o is a non-view node or a concat holder, so there is no cascade).
-// The input must be the restriction state before this function (R0). Returns the number of (r, o) closures that added something in step (5).
+// Union step: the restriction set of the root gains the union of the original restriction sets of its members; member symmetrisation step: a node X that is restricted against a member gets the root uid and the root gets X's uid; root symmetrisation step: the restriction set of the root is symmetrised;
+// view-owner closure step (only with view_owners != nullptr): for every promoted root r and every u in its restriction set (snapshot), every owner o of u that is not a node of r's own class
+// enters the restriction set of r, and every node with uid o gets uid(r) (single pass: o is a non-view node or a concat holder, so there is no cascade).
+// The input must be the restriction state before this function (the original restrictions). Returns the number of (r, o) closures that added something in the view-owner closure step.
 size_t materialize_class_restrictions(restriction_store& store, const std::vector<promoted_class>& classes, const view_owner_fn* view_owners = nullptr);
 
-// Debug verifier of step (5): for every promoted root r, every u in R(r) and every owner o of u outside r's class: uid(o) in R(r) and every
+// Debug verifier of the view-owner closure step: for every promoted root r, every u in its restriction set and every owner o of u outside r's class: uid(o) in that set and every
 // node with uid o carries uid(r). Empty string == ok.
 std::string check_view_owner_closure(const restriction_store& after, const std::vector<promoted_class>& classes, const view_owner_fn& view_owners);
 
 std::vector<std::vector<uint32_t>> snapshot_restrictions(const restriction_store& store);
 
-// Debug verifier of the class restriction invariants (both directions, symmetry, growth only by root uids) for a store after materialize_class_restrictions() given the R0 snapshot. Empty string == ok.
+// Debug verifier of the class restriction invariants (both directions, symmetry, growth only by root uids) for a store after materialize_class_restrictions() given the snapshot of the original restrictions. Empty string == ok.
 std::string check_class_invariants(const restriction_store& after, const std::vector<std::vector<uint32_t>>& r0, const std::vector<promoted_class>& classes);
 
 // Routes of in-place writers: no in-place writer, its reused dependency or the buffer owner of that dependency
@@ -184,7 +184,7 @@ struct sum_census {
     size_t candidates = 0, would_promote = 0, rejected = 0, promoted = 0;
     uint64_t would_promote_root_bytes = 0;
     size_t downgraded_roots = 0, mixed_concat = 0, padded_roots = 0, no_edge_sum = 0;
-    size_t view_owner_closures = 0;   // (r, o) closures of step (5) (concat and sum classes together); filled by the pass
+    size_t view_owner_closures = 0;   // (r, o) closures of the view-owner closure step (concat and sum classes together); filled by the pass
     std::map<uint32_t, size_t> reasons;   // reject bit -> number of classes
     std::vector<sum_class_info> classes;
     int64_t us = 0;

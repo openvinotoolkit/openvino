@@ -237,7 +237,7 @@ size_t materialize_class_restrictions(restriction_store& store, const std::vecto
             member_root[store.uid(m)] = c.root;
         }
     }
-    // (2) R(root) |= union of R0(m). Only roots are written, members are read: the order of the classes does not matter.
+    // Union step: the restriction set of the root gains the union of the original restriction sets of its members. Only roots are written, members are read: the order of the classes does not matter.
     for (const auto& c : classes) {
         for (size_t m : c.members) {
             if (m == c.root) {
@@ -249,7 +249,7 @@ size_t materialize_class_restrictions(restriction_store& store, const std::vecto
             }
         }
     }
-    // (3') every node that is restricted against a member (R1, after all classes finished (2)) is restricted against the class root in
+    // Member symmetrisation step: every node that is restricted against a member (after all classes finished the union step) is restricted against the class root in
     // both directions. Collected first and applied afterwards, so the scan is not influenced by the insertions.
     std::set<std::pair<size_t, size_t>> pending;  // (node X, root index)
     for (size_t x = 0; x < n; ++x) {
@@ -264,7 +264,7 @@ size_t materialize_class_restrictions(restriction_store& store, const std::vecto
         store.insert(pr.first, store.uid(pr.second));
         store.insert(pr.second, store.uid(pr.first));
     }
-    // (4) symmetrise: whatever the root is restricted against is restricted against the root, for every node carrying that uid
+    // Root symmetrisation step: whatever the root is restricted against is restricted against the root, for every node carrying that uid
     for (const auto& c : classes) {
         const uint32_t ruid = store.uid(c.root);
         const std::vector<uint32_t> vals = store.values(c.root);
@@ -278,8 +278,8 @@ size_t materialize_class_restrictions(restriction_store& store, const std::vecto
             }
         }
     }
-    // (5) the view owner closure. A view in R(root) whose fold to its owner was skipped (direct insertion by past_outputs /
-    // lora, early return of add_memory_dependency) leaves the owner out of R(root): add it, in both directions. Single pass, no cascade.
+    // View-owner closure step. A view in the restriction set of the root whose fold to its owner was skipped (direct insertion by past_outputs /
+    // lora, early return of add_memory_dependency) leaves the owner out of that set: add it, in both directions. Single pass, no cascade.
     size_t closures = 0;
     if (view_owners != nullptr) {
         std::vector<uint32_t> owners;
@@ -716,7 +716,7 @@ uint32_t sum_class_reject_mask(const alias_class& k, const alias_analysis& aa, c
     for (const auto* w : writer_nodes) {
         const auto it = marks.of_writer.find(w);
         if (it == marks.of_writer.end()) {
-            m |= rj_sum_provenance;   // (0) basic never marked this writer
+            m |= rj_sum_provenance;   // basic_memory_dependencies never marked this writer
             continue;
         }
         const program_node* l = it->second.first;
@@ -1031,7 +1031,7 @@ void class_level_memory_dependencies::run(program& p) {
 
     if (!promoted.empty()) {
         program_restriction_store store(nodes);
-        // Step (5): owners of the views of R(root), memoised per uid (the settled flags do not change inside this pass)
+        // View-owner closure step: owners of the views in the restriction set of the root, memoised per uid (the settled flags do not change inside this pass)
         const class_level::view_owner_fn view_owners = class_level::make_program_view_owner_fn(nodes);
 #ifdef CLASS_LEVEL_DEBUG_CHECKS
         const auto r0 = class_level::snapshot_restrictions(store);

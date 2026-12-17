@@ -1462,7 +1462,7 @@ TEST(alias_validation, view_that_is_also_a_slot_does_not_allow_sibling_pruning) 
     }
 }
 
-// Pattern C (documented, no oneDNN needed): a residual chain of 25 blocks, every sum writing in place into the previous residual stream.
+// Residual chain (no oneDNN needed): 25 blocks, every sum writing in place into the previous residual stream.
 TEST(alias_validation, residual_chain_of_25_hops_is_safe_for_every_writer) {
     auto& eng = get_test_engine();
     topology t;

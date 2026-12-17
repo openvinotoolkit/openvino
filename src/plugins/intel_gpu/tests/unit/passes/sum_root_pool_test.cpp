@@ -618,7 +618,7 @@ TEST(sum_root_pool, backfill_program_level_exits_equal_switch_off) {
 
 namespace {
 
-// a store with n nodes: uids and R0 given
+// a store with n nodes: uids and the original restrictions given
 class_level::simple_restriction_store make_store(const std::vector<uint32_t>& uids, const std::vector<std::vector<uint32_t>>& r0) {
     class_level::simple_restriction_store s;
     s.uids = uids;
@@ -642,7 +642,7 @@ class_level::view_owner_fn owners_table(std::map<uint32_t, std::vector<uint32_t>
 }  // namespace
 
 // View-owner closure step white box. Node indices: 0 root r (uid 10), 1 member (uid 11), 2 view y (uid 21), 3 its owner Y (uid 20), 4 unrelated (uid 30).
-// R0(r) holds the view only (the folded owner was skipped), the owner Y does not know r. Done once for a concat-shaped and once for a sum-shaped class:
+// The original restriction set of r holds the view only (the folded owner was skipped), the owner Y does not know r. Done once for a concat-shaped and once for a sum-shaped class:
 // the closure step does not depend on the class kind.
 TEST(sum_root_pool, view_owner_closure_white_box) {
     using namespace class_level;
@@ -650,7 +650,7 @@ TEST(sum_root_pool, view_owner_closure_white_box) {
         auto make = [&] { return make_store({10, 11, 21, 20, 30}, {{21}, {}, {}, {}, {}}); };
         const std::vector<promoted_class> classes = {{0, {0, 1}}};
         const auto owners = owners_table({{21, {20}}});
-        {   // nullptr: no step (5)
+        {   // nullptr: no closure step
             auto s = make();
             const auto r0 = snapshot_restrictions(s);
             EXPECT_EQ(materialize_class_restrictions(s, classes, nullptr), 0u) << kind;
@@ -699,7 +699,7 @@ TEST(sum_root_pool, view_owner_closure_cases) {
         EXPECT_EQ(check_class_invariants(s, r0, classes), "");
         EXPECT_TRUE(s.contains(0, 12) && s.contains(2, 10));
     }
-    {   // (iii) the owner is the root of another promoted class: closed in both directions by step (5) itself
+    {   // (iii) the owner is the root of another promoted class: closed in both directions by the closure step itself
         auto s = make_store({10, 11, 12, 13, 21}, {{21}, {}, {}, {}, {}});
         const std::vector<promoted_class> classes = {{0, {0, 1}}, {2, {2, 3}}};
         const auto owners = owners_table({{21, {12}}});
@@ -712,13 +712,13 @@ TEST(sum_root_pool, view_owner_closure_cases) {
     {   // (iv) no cascade: a second call changes nothing; the owner of an owner is not followed
         auto s = make_store({10, 11, 21, 20, 22}, {{21}, {}, {}, {}, {}});
         const std::vector<promoted_class> classes = {{0, {0, 1}}};
-        const auto owners = owners_table({{21, {20}}, {20, {22}}});   // 20 resolving further would be a holder cascade; step (5) must not follow it
+        const auto owners = owners_table({{21, {20}}, {20, {22}}});   // 20 resolving further would be a holder cascade; the closure step must not follow it
         EXPECT_EQ(materialize_class_restrictions(s, classes, &owners), 1u);
         EXPECT_FALSE(s.contains(0, 22)) << "single pass: no cascade";
         const auto snap = snapshot_restrictions(s);
         EXPECT_EQ(snap, snapshot_restrictions(s));
     }
-    {   // (v) several owners of one view uid (one per output port, NB-V1): all of them are closed
+    {   // (v) several owners of one view uid (one per output port): all of them are closed
         auto s = make_store({10, 11, 21, 20, 23}, {{21}, {}, {}, {}, {}});
         const std::vector<promoted_class> classes = {{0, {0, 1}}};
         const auto owners = owners_table({{21, {20, 23}}});
@@ -1151,7 +1151,7 @@ void expect_state_except_roots(program& on, program& off, const std::set<std::st
     }
 }
 
-// Pattern A/B/C oracle: two alias classes that live in the same buffer have disjoint [first member, last reader] intervals in processing order.
+// Execution-order oracle: two alias classes that live in the same buffer have disjoint [first member, last reader] intervals in processing order.
 std::vector<std::string> sum_lifetime_violations(network& net) {
     std::vector<std::string> res;
     auto prog = net.get_program();
@@ -1756,7 +1756,7 @@ TEST(sum_root_pool_onednn, dit_block_ab) {
     SUM_POOL_REQUIRE(!fusing::sum_writer_root_marks(on->get_node("P_far")).has_value(), "the far attn sum is expected to be demoted to binary_add (25 hops)");
     SUM_POOL_REQUIRE(formed >= 2, "the two MLP sums must form");
     auto& Pf = on->get_node("P_far");
-    EXPECT_TRUE(Pf.is_pool_class_root()) << "the demoted attn output is the chain root of the MLP class and enters the pool (Pattern C)";
+    EXPECT_TRUE(Pf.is_pool_class_root()) << "the demoted attn output is the chain root of the MLP class and enters the pool";
     EXPECT_EQ(route_of(Pf), primitive_inst::alloc_route::POOL_AS_ROOT);
     expect_state_except_roots(*on, *off, pool_roots(*on), "dit block");
     network n_on(on, 0), n_off(off, 0);
