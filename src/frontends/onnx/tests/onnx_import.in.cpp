@@ -10402,6 +10402,30 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_attention_opset25_window_past_fully_ma
     test_case.run();
 }
 
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_attention_opset25_window_overflow) {
+    // Window-only SDPA path (left=right=0): query 0 sees key 0, whose score 2^127 * 4 overflows to inf, so Y is
+    // NaN as in the ONNX reference; query 1 has no visible key and yields zero.
+    auto model = convert_model("attention_opset25_window_overflow.onnx");
+    auto test_case = test::TestCase(model, s_device);
+    test_case.add_input<float>({std::ldexp(1.0f, 127), std::ldexp(1.0f, 127)});  // Q: (1, 1, 2, 1)
+    test_case.add_input<float>({4.0f});                                          // K: (1, 1, 1, 1)
+    test_case.add_input<float>({1.0f});                                          // V: (1, 1, 1, 1)
+    test_case.add_expected_output<float>(Shape{1, 1, 2, 1}, {std::numeric_limits<float>::quiet_NaN(), 0.0f});
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_attention_opset23_bool_mask_fully_masked_row) {
+    // Opset-23 SDPA path with a boolean mask: row 1 has every key masked out and must yield a zero row.
+    auto model = convert_model("attention_opset23_bool_mask_fully_masked_row.onnx");
+    auto test_case = test::TestCase(model, s_device);
+    test_case.add_input<float>({1.0f, 1.0f});               // Q: (1, 1, 2, 1)
+    test_case.add_input<float>({1.0f, 0.0f});               // K: (1, 1, 2, 1)
+    test_case.add_input<float>({1.0f, 2.0f});               // V: (1, 1, 2, 1)
+    test_case.add_input<bool>({true, true, false, false});  // M: (1, 1, 2, 2)
+    test_case.add_expected_output<float>(Shape{1, 1, 2, 1}, {1.2689414f, 0.0f});
+    test_case.run(10);
+}
+
 OPENVINO_TEST(${BACKEND_NAME}, onnx_model_attention_opset25_window_large) {
     // Attention-25 window with right_window_size=INT64_MAX and an internal KV cache (offset 2): the right
     // side behaves as unbounded (no int64 overflow of offset + right), the left side keeps keys >= 1+i.

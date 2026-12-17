@@ -15,7 +15,6 @@
 #include "openvino/op/convert.hpp"
 #include "openvino/op/convert_like.hpp"
 #include "openvino/op/divide.hpp"
-#include "openvino/op/is_nan.hpp"
 #include "openvino/op/less.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/pad.hpp"
@@ -405,11 +404,10 @@ static ov::OutputVector attention_common(const ov::frontend::onnx::Node& node, i
         }
         Y = std::make_shared<v13::ScaledDotProductAttention>(inputs, is_causal)->output(0);
         if (has_attn_mask) {
-            // Fully-masked rows yield NaN after softmax inside SDPA; replace with zeros.
+            // SDPA backends disagree on fully masked rows (NaN or a mean of V); zero them, keeping overflow NaNs.
             auto zero_f32 = v0::Constant::create(ov::element::f32, ov::Shape{}, {0.0f});
             auto zero = std::make_shared<v1::ConvertLike>(zero_f32, Y);
-            auto is_nan = std::make_shared<v10::IsNaN>(Y);
-            Y = std::make_shared<v1::Select>(is_nan, zero, Y);
+            Y = std::make_shared<v1::Select>(build_fully_masked_rows(attn_mask), zero, Y);
         }
     }
 
