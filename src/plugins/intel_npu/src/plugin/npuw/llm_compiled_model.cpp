@@ -4,6 +4,7 @@
 #include "llm_compiled_model.hpp"
 
 #include <algorithm>
+#include <utility>
 
 #include "embedding/embedding_infer_request.hpp"
 #include "embedding/encoder_embedding_infer_request.hpp"
@@ -11,15 +12,16 @@
 #include "embedding/redirect_new_kv_to_output.hpp"
 #include "embedding/remove_empty_kv_inputs.hpp"
 #include "infer_request_utils.hpp"
+#include "intel_npu/config/npuw.hpp"
 #include "intel_npu/npu_private_properties.hpp"
 #include "llm_compiled_model_utils.hpp"
 #include "llm_infer_request.hpp"
 #include "logging.hpp"
-#include "moe_transformations/apply_moe_device_routed_transforms.hpp"
-#include "moe_transformations/moe_topology.hpp"
+#include "moe_transformations/llm_moe.hpp"
 #include "npuw_transformations/add_position_ids_param.hpp"
 #include "npuw_transformations/broadcast_u2_zero_point.hpp"
 #include "npuw_transformations/convert_kvcache_to_precision.hpp"
+#include "npuw_transformations/convert_sparse_attention_to_dense.hpp"
 #include "npuw_transformations/cut_lm_head.hpp"
 #include "npuw_transformations/detect_causal_mask.hpp"
 #include "npuw_transformations/duplicate_shared_kv_concat.hpp"
@@ -34,6 +36,7 @@
 #include "npuw_transformations/replace_deepstack_scatter_with_add.hpp"
 #include "npuw_transformations/reshape_sliced_head_to_static.hpp"
 #include "npuw_transformations/reshape_to_static.hpp"
+#include "npuw_transformations/restore_u2_gather_dequant.hpp"
 #include "npuw_transformations/rewrite_gqa_attention_mask.hpp"
 #include "npuw_transformations/right_align_mask_slice_for_conv.hpp"
 #include "npuw_transformations/shrink_sliding_window_kv_cache.hpp"
@@ -52,12 +55,9 @@
 #include "openvino/pass/pattern/op/or.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "openvino/pass/stateful_to_stateless.hpp"
-#include "openvino/pass/validate.hpp"
 #include "openvino/runtime/iasync_infer_request.hpp"
+#include "openvino/runtime/internal_properties.hpp"
 #include "openvino/runtime/properties.hpp"
-#include "openvino/util/common_util.hpp"
-#include "partitioning/patterns/fold_const.hpp"
-#include "partitioning/patterns/moe.hpp"
 #include "partitioning/patterns/pre_compute.hpp"
 #include "partitioning/patterns/sdpa.hpp"
 #include "serialization.hpp"
@@ -65,8 +65,6 @@
 #include "util.hpp"
 #include "whisper/prepare_whisper_model.hpp"
 #include "whisper/whisper_infer_request.hpp"
-
-namespace opp = ov::pass::pattern;
 
 namespace {
 template <typename T, typename = std::enable_if_t<std::is_integral<T>::value>>
@@ -151,27 +149,6 @@ bool is_int8_compressed(const std::shared_ptr<ov::Model>& model) {
     return model->get_rt_info<std::string>(rt_info_path).find("int8") != std::string::npos;
 }
 
-struct NPUDesc {
-    std::string arch;
-    int64_t max_tiles = 0;
-    bool compiler_dq = false;
-    bool compiler_matmul_gate = false;
-    int64_t compiler_ver = 0;
-    bool support_flash_attention_tile = false;
-};
-
-// Version of the compiler selected by NPU_COMPILER_TYPE in the config (the default compiler if it is not set).
-int64_t query_compiler_version(const std::shared_ptr<const ov::IPlugin>& plugin, const ov::AnyMap& config) {
-    const auto compiler_type_it = config.find(ov::intel_npu::compiler_type.name());
-    if (compiler_type_it == config.end()) {
-        return plugin->get_property(ov::intel_npu::compiler_version.name(), ov::AnyMap{}).as<int64_t>();
-    }
-    return plugin
-        ->get_property(ov::intel_npu::compiler_version.name(),
-                       ov::AnyMap{{ov::intel_npu::compiler_type.name(), compiler_type_it->second.as<std::string>()}})
-        .as<int64_t>();
-}
-
 // Zero point decomposition for weights-as-inputs dequantization, where the zero point and the scale are
 // also model inputs (DynamicDequantize becomes Dequantize). Supported starting from compiler 8.5
 // (EISW-229457).
@@ -179,59 +156,19 @@ bool compiler_supports_dynamic_zp_decomposition(const int64_t compiler_ver) {
     return compiler_ver >= ONEAPI_MAKE_VERSION(8, 5);
 }
 
-std::optional<NPUDesc> extract_npu_descriptor(const std::shared_ptr<const ov::IPlugin>& plugin,
-                                              const ov::AnyMap& config) {
-    if (!plugin->get_core()) {
-        return std::nullopt;
-    }
-    std::vector<std::string> all_devices;
-    try {
-        all_devices = plugin->get_core()->get_property("NPU", ov::available_devices);
-    } catch (const ov::Exception& ex) {
-        LOG_WARN("Failed to query NPU capabilities, defaulting LLM config to backend-agnostic path: " << ex.what());
-        return std::nullopt;
-    }
-    if (all_devices.empty()) {
-        return std::nullopt;
-    }
-    NPUDesc desc;
-    desc.arch = plugin->get_property(ov::device::architecture.name(), ov::AnyMap{}).as<std::string>();
-    desc.max_tiles = plugin->get_property(ov::intel_npu::max_tiles.name(), ov::AnyMap{}).as<int64_t>();
-
-    // Don't use reference here!
-    const auto supported_properties =
-        plugin->get_property(ov::supported_properties.name(), ov::AnyMap{}).as<std::vector<ov::PropertyName>>();
-    if (std::find(supported_properties.begin(), supported_properties.end(), "NPU_COMPILER_DYNAMIC_QUANTIZATION") !=
-        supported_properties.end()) {
-        desc.compiler_dq = true;
-    }
-
-    // Get compiler version based on NPU_COMPILER_TYPE configuration
-    desc.compiler_ver = query_compiler_version(plugin, config);
-    LOG_INFO("Compiler version: " << ONEAPI_VERSION_MAJOR(desc.compiler_ver) << "."
-                                  << ONEAPI_VERSION_MINOR(desc.compiler_ver));
-
-    constexpr std::string_view compiler_gate_support_msg =
-        "Compiler: accurate gated matmul (MatMul -> Divide -> Tanh -> Multiply -> Result) : ";
-
-    if (desc.compiler_ver >= ONEAPI_MAKE_VERSION(7, 28)) {
-        // accuracy for gated matmul fixed at 7.28
-        desc.compiler_matmul_gate = true;
-        LOG_INFO(compiler_gate_support_msg << "supported");
-    } else {
-        LOG_WARN(compiler_gate_support_msg << "unsupported");
-    }
-
-    static const std::unordered_set<std::string_view> flash_attention_tile_supported_platforms = {
-        ov::intel_npu::Platform::NPU5010,
-        ov::intel_npu::Platform::NPU6010};
-
-    // Flash attention tile with GQA is supported starting from compiler version 8.1 on supported platforms
-    desc.support_flash_attention_tile =
-        flash_attention_tile_supported_platforms.count(desc.arch) && desc.compiler_ver >= ONEAPI_MAKE_VERSION(8, 1);
-
-    return std::make_optional(std::move(desc));
+// NPU37XX (Meteor Lake) compiles the weights-as-inputs LM head with an asymmetric vocabulary to SHAVE-only
+// DynamicDequantize: its zero point decomposition does not handle the 3D MatMul the head becomes there, regardless
+// of the compiler version (about 1300 ms instead of about 30 ms per token with the shared vocabulary).
+bool platform_supports_shared_vocab(const std::string& arch) {
+    const auto platform =
+        arch != ov::intel_npu::Platform::AUTO_DETECT ? ov::intel_npu::Platform::standardize(arch) : arch;
+    return platform != ov::intel_npu::Platform::NPU3720;
 }
+
+using ov::npuw::util::extract_npu_descriptor;
+using ov::npuw::util::get_default_common_config;
+using ov::npuw::util::NPUDesc;
+using ov::npuw::util::query_compiler_version;
 
 std::optional<ov::Any> pop_option(ov::AnyMap& config, const std::string& option_name) {
     if (auto it = config.find(option_name); it != config.end()) {
@@ -242,99 +179,31 @@ std::optional<ov::Any> pop_option(ov::AnyMap& config, const std::string& option_
     return std::nullopt;
 }
 
-void apply_weights_bank_name(ov::AnyMap& config, const std::string& bank_name) {
+std::pair<bool, std::string> apply_weights_bank_name_if_not_exist(ov::AnyMap& config, const std::string& bank_name) {
     auto it = config.find("NPUW_WEIGHTS_BANK");
     if (it != config.end()) {
         if (it->second.as<std::string>().empty()) {
             NPUW_ASSERT(false && "NPUW_WEIGHTS_BANK is empty in the provided config! Please use non-empty name to "
                                  "share the model weights.");
         }
+        return {false, it->second.as<std::string>()};
     } else {
         config["NPUW_WEIGHTS_BANK"] = bank_name;
     }
+    return {true, bank_name};
 }
 
-ov::AnyMap get_baseline_common_config(const std::optional<NPUDesc>& npudesc) {
-    ov::AnyMap config = {
-        {"NPU_COMPILATION_MODE_PARAMS", "compute-layers-with-higher-precision=Sqrt,Power,ReduceMean,Add_RMSNorm"},
-        {"NPUW_DEVICES", "NPU"},
-        {"NPU_USE_NPUW", "YES"},
-        {"NPUW_FOLD", "YES"},
-        {"NPUW_DCOFF_TYPE", "f16"},
-        {"NPUW_DCOFF_SCALE", "YES"},
-        {"NPUW_SLICE_OUT", "YES"},
-        {"NPUW_FUNCALL_ASYNC", "YES"}};
-    // FIXME: this config logic is getting more and more complex
-    if (npudesc.has_value() && npudesc->compiler_dq) {
-        config.emplace("NPUW_DQ", "YES");
-        config.emplace("NPUW_DQ_FULL", "NO");
-        config.emplace("NPU_COMPILER_DYNAMIC_QUANTIZATION", "YES");
-        config.erase("NPUW_DCOFF_TYPE");
-        config.erase("NPUW_DCOFF_SCALE");
+void assign_model_sharing_context_for_bank(
+    ov::AnyMap& config,
+    const std::string& bank_name,
+    std::unordered_map<std::string, std::shared_ptr<ov::weight_sharing::Context>>& shared_ctxs) {
+    if (shared_ctxs.count(bank_name) == 0) {
+        shared_ctxs[bank_name] = std::make_shared<ov::weight_sharing::Context>();
+        LOG_INFO("Created an OV Weight Sharing Context for weights bank: " << bank_name << ", total contexts count: "
+                                                                           << shared_ctxs.size());
     }
 
-    // default value is ON
-    // for compiler versions >= 7.28 value is ON
-    // for other compiler versions value is OFF
-    if (npudesc.has_value()) {
-        config.emplace("NPUW_MM_GATED", (npudesc->compiler_matmul_gate ? "YES" : "NO"));
-    }
-    return config;
-}
-
-ov::AnyMap get_default_common_config(const std::optional<NPUDesc>& npudesc) {
-    // FIXME: add `if_model_contain_slice()` condition for `SLICE_OUT` option.
-    auto config = get_baseline_common_config(npudesc);
-    const char* npu_l0 = std::getenv("DISABLE_OPENVINO_GENAI_NPU_L0");
-    if (npu_l0 && std::atoi(npu_l0) == 1) {
-        config.emplace("NPUW_WEIGHTS_BANK_ALLOC", "CPU");
-    } else {
-        config.emplace("NPUW_FUNCALL_FOR_ALL", "YES");
-    }
-    auto set_max_tiles_based_on_arch = [&config, &npudesc]() {
-        if (!npudesc.has_value()) {
-            return;
-        }
-        LOG_DEBUG("NPU architecture detected: " << npudesc->arch << ", max tiles: " << npudesc->max_tiles
-                                                << ", compiler DQ support: " << (npudesc->compiler_dq ? "YES" : "NO"));
-
-        // Platform parameter has a higher priority than deviceID
-        std::string npu_platform;
-        if (npudesc->arch != ov::intel_npu::Platform::AUTO_DETECT) {
-            npu_platform = ov::intel_npu::Platform::standardize(npudesc->arch);
-        } else {
-            npu_platform = npudesc->arch;
-        }
-
-        bool set_npu_tiles = false;
-        std::string arch_added_compilation_param;
-        if (npu_platform == ov::intel_npu::Platform::NPU3720) {
-            // Keep baseline settings
-        } else if (npu_platform == ov::intel_npu::Platform::NPU4000) {
-            set_npu_tiles = true;
-            arch_added_compilation_param = "optimization-level=3";
-        } else if (npu_platform == ov::intel_npu::Platform::NPU5010 ||
-                   npu_platform == ov::intel_npu::Platform::NPU5020) {
-            set_npu_tiles = true;
-        } else if (npu_platform == ov::intel_npu::Platform::NPU6010) {
-            arch_added_compilation_param = "performance-hint-override=latency";
-        } else if (npu_platform == ov::intel_npu::Platform::AUTO_DETECT) {
-            // Keep baseline settings
-        } else {
-            LOG_WARN("Unknown NPU platform: " << npu_platform << ". Default config will be used.");
-        }
-
-        if (set_npu_tiles) {
-            config["NPU_TILES"] = npudesc->max_tiles;
-        }
-
-        if (!arch_added_compilation_param.empty()) {
-            config["NPU_COMPILATION_MODE_PARAMS"] =
-                config["NPU_COMPILATION_MODE_PARAMS"].as<std::string>() + " " + arch_added_compilation_param;
-        }
-    };
-    set_max_tiles_based_on_arch();
-    return config;
+    config[ov::internal::model_sharing_context.name()] = shared_ctxs[bank_name];
 }
 
 ov::AnyMap get_default_prefill_config(const std::shared_ptr<ov::Model>& model, const std::optional<NPUDesc>& npudesc) {
@@ -385,6 +254,44 @@ void merge_config_with(ov::AnyMap& lhs, const ov::AnyMap& rhs) {
         } else {
             lhs.emplace(key, value);
         }
+    }
+}
+
+void convert_prefill_inputs_to_f16(std::shared_ptr<ov::Model>& model, const ov::AnyMap& config) {
+    const auto f16ic = config.find("NPUW_F16IC");
+    const bool use_f16ic = f16ic == config.end()
+                               ? ::intel_npu::NPUW_F16IC::defaultValue()
+                               : ::intel_npu::OptionParser<bool>::parse(f16ic->second.as<std::string>());
+    const auto pipeline = config.find("NPUW_ONLINE_PIPELINE");
+    if (!use_f16ic || (pipeline != config.end() && pipeline->second.as<std::string>() == "NONE")) {
+        return;
+    }
+
+    bool changed = false;
+    for (const auto* name : {ov::npuw::LLMInferRequest::layer_names::inputs_embeds,
+                             ov::npuw::LLMInferRequest::layer_names::per_layer_inputs}) {
+        const auto input = ov::npuw::util::find_port_by_name(std::as_const(*model).inputs(), name);
+        if (!input || input->get_element_type() != ov::element::f32 || input->get_target_inputs().empty()) {
+            continue;
+        }
+        const auto& shape = input->get_shape();
+        if (std::find(shape.begin(), shape.end(), 0u) != shape.end()) {
+            continue;
+        }
+        const auto param = ov::as_type_ptr<ov::op::v0::Parameter>(model->input(name).get_node_shared_ptr());
+        const auto targets = param->output(0).get_target_inputs();
+        param->set_element_type(ov::element::f16);
+        param->validate_and_infer_types();
+        auto convert = std::make_shared<ov::op::v0::Convert>(param, ov::element::f32);
+        convert->set_friendly_name(std::string(name) + "/f16_to_f32");
+        for (auto target : targets) {
+            target.replace_source_output(convert->output(0));
+        }
+        changed = true;
+        LOG_INFO("Using f16 for prefill input " << name);
+    }
+    if (changed) {
+        model->validate_nodes_and_infer_types();
     }
 }
 
@@ -521,83 +428,6 @@ bool has_per_layer_inputs(const std::shared_ptr<ov::Model>& model) {
     return false;
 }
 
-// Prefer structural detection. Keep names as a legacy hint for older exports
-// that still need normalization before their batched experts can be matched.
-bool is_moe_model(const std::shared_ptr<ov::Model>& model) {
-    const ov::npuw::moe::BatchedMoEPattern pattern;
-    for (const auto& op : model->get_ops()) {
-        if (pattern.match(op)) {
-            LOG_INFO("Detected MoE model: supported batched expert topology");
-            return true;
-        }
-        const std::string& node_name = op->get_friendly_name();
-        // Check for MoE-specific patterns:
-        // - layers.*.mlp.router (router network for expert selection)
-        // - layers.*.mlp.experts (expert networks)
-        // Note: "expert" also matches "experts" (plural)
-        if (node_name.find(ov::npuw::patterns::moe::MLP_ROUTER_NAME) != std::string::npos ||
-            node_name.find(ov::npuw::patterns::moe::MLP_EXPERT_NAME) != std::string::npos) {
-            LOG_INFO("Detected MoE model: found node with MoE pattern - " << node_name);
-            return true;
-        }
-    }
-    LOG_DEBUG("Non-MoE model detected: no supported topology or legacy router/expert names");
-    return false;
-}
-
-// Apply MoE-specific configuration based on hint
-void apply_moe_config(ov::AnyMap& stage_config,
-                      ::intel_npu::npuw::llm::MoEHint moe_hint,
-                      const std::string& stage_name) {
-    if (moe_hint == ::intel_npu::npuw::llm::MoEHint::HOST_ROUTED) {
-        LOG_INFO("MoE config for " << stage_name << " stage: HOST_ROUTED (host-side expert routing)");
-        // Set NPUW_ONLINE_ISOLATE separately: append "MOE" to any existing preset (e.g. "ATTN")
-        // instead of using merge_config_with, which would silently overwrite it.
-        const ov::AnyMap expert_opts = {
-            {"NPUW_ONLINE_PIPELINE", "REP"},
-            {"NPUW_ONLINE_KEEP_BLOCK_SIZE", "4"},
-            {"NPUW_UNFOLD_IREQS", "NO"},
-        };
-        merge_config_with(stage_config, expert_opts);
-        // Keep isolated experts even below the generic repeated-block threshold.
-        const auto keep_key = "NPUW_ONLINE_KEEP_BLOCKS_TAGGED";
-        auto keep = stage_config.find(keep_key);
-        if (keep == stage_config.end() || keep->second.as<std::string>().empty()) {
-            stage_config[keep_key] = "expert";
-        } else {
-            const auto& value = keep->second.as<std::string>();
-            const auto tags = ov::util::split(value);
-            if (std::find(tags.begin(), tags.end(), "expert") == tags.end()) {
-                keep->second = value + ",expert";
-            }
-        }
-        auto isol_it = stage_config.find("NPUW_ONLINE_ISOLATE");
-        if (isol_it != stage_config.end() && !isol_it->second.as<std::string>().empty()) {
-            isol_it->second = isol_it->second.as<std::string>() + ",MOE";
-            LOG_INFO("MoE config: appended MOE to NPUW_ONLINE_ISOLATE -> " << isol_it->second.as<std::string>());
-        } else {
-            stage_config["NPUW_ONLINE_ISOLATE"] = "MOE";
-        }
-    } else if (moe_hint == ::intel_npu::npuw::llm::MoEHint::DEVICE_ROUTED) {
-        if (stage_name == "PREFILL") {
-            NPUW_ASSERT(false && "MoE DEVICE_ROUTED is not supported for PREFILL stage. "
-                                 "DEVICE_ROUTED mode uses in-graph gather-based expert selection which is only "
-                                 "optimized for GENERATE stage. Please use HOST_ROUTED or DENSE for PREFILL.");
-        }
-        stage_config["NPUW_UNFOLD_IREQS"] = "YES";
-    } else if (moe_hint == ::intel_npu::npuw::llm::MoEHint::DENSE) {
-        LOG_INFO("MoE config for " << stage_name << " stage: DENSE (all experts active)");
-        // DENSE mode requires CPU-only device due to extremely long NPU compilation time and high resource consumption
-        auto npuw_devices =
-            stage_config.count("NPUW_DEVICES") ? stage_config.at("NPUW_DEVICES").as<std::string>() : "NPU";
-        NPUW_ASSERT(npuw_devices == "CPU" &&
-                    "MoE DENSE mode requires CPU-only device (NPUW_DEVICES must be 'CPU'). "
-                    "DENSE activates all experts simultaneously, causing extremely long NPU compilation time. "
-                    "Please set NPUW_DEVICES to 'CPU'.");
-    }
-}
-
-// Apply DEVICE_ROUTED MoE transformations to models
 ov::element::Type choose_kv_cache_storage_type(const std::shared_ptr<ov::Model>& model,
                                                const ::intel_npu::Config& cfg,
                                                ov::AnyMap& other_props) {
@@ -735,7 +565,6 @@ std::map<ov::Output<const ov::Node>, std::size_t> find_other_outputs_with_seqdim
 
 }  // namespace
 
-// Apply DEVICE_ROUTED MoE transformations to models
 std::vector<std::shared_ptr<ov::Model>> ov::npuw::LLMCompiledModel::create_generate_model_variants(
     const std::shared_ptr<ov::Model>& generate_model,
     const KVAxesPosition& axes,
@@ -1082,6 +911,30 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
 
     ov::npuw::LoraStatefulToStatelessPass().run_on_model(kvcache_model);
 
+    // The DYNAMIC attention hint cannot run the boolean mask of the dense SDPA, so the SDPA is not isolated for it.
+    // The pass runs once, before the prefill and generate models are cloned: a DYNAMIC hint of either stage turns the
+    // isolation off for both.
+    const bool dyn_attn =
+        m_cfg.get<::intel_npu::NPUW_LLM_PREFILL_ATTENTION_HINT>() == ::intel_npu::npuw::llm::AttentionHint::DYNAMIC ||
+        m_cfg.get<::intel_npu::NPUW_LLM_GENERATE_ATTENTION_HINT>() == ::intel_npu::npuw::llm::AttentionHint::DYNAMIC;
+
+    // QSA layers reuse the lincache path; however, the prefix cache only stores and restores
+    // per-token KV blocks and never restores lincache states, so a prefix hit would leave the
+    // QSA states out of sync with the restored KV. Hence QSA models are rejected with prefix caching.
+    const bool converted_qsa = ov::npuw::ConvertSparseAttentionToDense(max_prompt_len + min_response_len, !dyn_attn)
+                                   .run_on_model(kvcache_model);
+    if (converted_qsa && m_enable_prefix_caching) {
+        OPENVINO_THROW_NOT_IMPLEMENTED("QSA models do not support NPUW_LLM_ENABLE_PREFIX_CACHING yet.");
+    }
+    if (converted_qsa && dyn_attn) {
+        const auto prefill_hint = m_cfg.get<::intel_npu::NPUW_LLM_PREFILL_ATTENTION_HINT>();
+        if (prefill_hint == ::intel_npu::npuw::llm::AttentionHint::HFA ||
+            prefill_hint == ::intel_npu::npuw::llm::AttentionHint::PYRAMID) {
+            LOG_WARN("A DYNAMIC attention hint of one stage keeps the dense QSA SDPA of the prefill model "
+                     "non-isolated, so its HFA/PYRAMID attention may not match it.");
+        }
+    }
+
     LOG_DEBUG("   ...also convert BF16 to FP16");
     // Note: we need to identify original bf16 constants for potential weightless deserialization later
     // And only then do bf16 to f16 transformation
@@ -1141,6 +994,13 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
         }
     }
 
+    // The restored vocab is moved to the host by NPUW_HOST_GATHER; otherwise the device would get the whole
+    // dequantized table instead of the row Gather of the packed codes.
+    const auto host_gather = other_props.find(std::string(::intel_npu::NPUW_HOST_GATHER::key()));
+    if (host_gather == other_props.end() ? ::intel_npu::NPUW_HOST_GATHER::defaultValue()
+                                         : host_gather->second.as<bool>()) {
+        ov::npuw::RestoreU2GatherDequant().run_on_model(kvcache_model);
+    }
     ov::npuw::BroadcastU2ZeroPoint().run_on_model(kvcache_model);
     if (lm_head_model) {
         ov::npuw::BroadcastU2ZeroPoint().run_on_model(lm_head_model);
@@ -1149,6 +1009,14 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
     LOG_DEBUG("Creating prefill model as clone of transformed kvcache one.");
     auto prefill_model = kvcache_model->clone();
     prefill_model->set_friendly_name(kvcache_model->get_friendly_name() + "_prefill");
+
+    // Must run on the still-dynamic models, before ReshapeToStatic below: the GatherMatmul-based
+    // fusion pattern relies on dynamic per-token routing shapes and leaves stale shape-compute
+    // chains if applied after the model is forced static.
+    const bool is_moe = ov::npuw::moe::is_moe_model(model, m_cfg);
+    if (is_moe) {
+        ov::npuw::moe::fuse_requested_stages(m_cfg, prefill_model, kvcache_model);
+    }
 
     m_kvcache_desc =
         KVCacheDesc{max_prompt_len, max_prompt_len + min_response_len, 0u, seq_len_dim, max_generation_token_len};
@@ -1279,6 +1147,24 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
     const bool prefill_attn_hfa = prefill_attn_hint == ::intel_npu::npuw::llm::AttentionHint::HFA;
     const bool generate_attn_hfa = generate_attn_hint == ::intel_npu::npuw::llm::AttentionHint::HFA;
 
+    // Integer KV-cache compression finds the K/V concats through the decomposed SDPA
+    // (Softmax <- Add <- MatMul). With a DYNAMIC attention hint OptimizeValueTensors, the pass that
+    // decomposes SDPA, is skipped, so the compression would find no pattern and leave the past KV
+    // inputs as raw integers without dequantization. Reject the combination explicitly.
+    // Without chunking the prefill model has no past KV inputs (RemoveEmptyKVInputs) and only quantizes the
+    // present KV, which needs no SDPA pattern; its attention hint is not applied then either.
+    // TODO: lift this once the compression pass handles a non-decomposed SDPA.
+    const bool kv_cache_integer_storage =
+        kv_kache_storage_type == ov::element::i8 || kv_kache_storage_type == ov::element::u8;
+    const bool prefill_reads_past_kv_dyn = prefill_attn_dyn && m_use_chunk_prefill;
+    OPENVINO_ASSERT(!kv_cache_integer_storage || !(prefill_reads_past_kv_dyn || generate_attn_dyn),
+                    "KV-cache precision ",
+                    kv_kache_storage_type,
+                    " is not supported with a DYNAMIC attention hint (",
+                    prefill_reads_past_kv_dyn ? "NPUW_LLM_PREFILL_ATTENTION_HINT" : "NPUW_LLM_GENERATE_ATTENTION_HINT",
+                    "=DYNAMIC): integer KV-cache compression needs the unrolled (decomposed) SDPA. "
+                    "Use a STATIC, PYRAMID or HFA attention hint, or an f16 KV-cache.");
+
     const bool optimize_v_tensors = m_cfg.get<::intel_npu::NPUW_LLM_OPTIMIZE_V_TENSORS>();
     if (optimize_v_tensors) {
         LOG_DEBUG("Check and apply opt layout");
@@ -1333,12 +1219,17 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
         }
     }
     LOG_DEBUG("Converting KV-cache in generate model to" << kv_kache_storage_type);
+    const auto kv_cache_compression_config = m_cfg.get<::intel_npu::NPUW_LLM_KV_CACHE_COMPRESSION>();
     for (size_t i = 0; i < generate_model_variants.size(); ++i) {
-        ov::npuw::ConvertKVCacheToPrecision(kv_kache_storage_type, m_kvcache_desc.v_tensors_transposed_gen)
+        ov::npuw::ConvertKVCacheToPrecision(kv_kache_storage_type,
+                                            m_kvcache_desc.v_tensors_transposed_gen,
+                                            kv_cache_compression_config)
             .run_on_model(generate_model_variants[i]);
     }
     LOG_DEBUG("Converting KV-cache in prefill model to" << kv_kache_storage_type);
-    ov::npuw::ConvertKVCacheToPrecision(kv_kache_storage_type, m_kvcache_desc.v_tensors_transposed_pre)
+    ov::npuw::ConvertKVCacheToPrecision(kv_kache_storage_type,
+                                        m_kvcache_desc.v_tensors_transposed_pre,
+                                        kv_cache_compression_config)
         .run_on_model(prefill_model);
 
     std::optional<std::string> user_compilation_mode_params = std::nullopt;
@@ -1401,8 +1292,29 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
     // Generate a random weights bank name unique to this LLMCompiledModel object
     auto weights_bank_name = ov::npuw::util::generate_random_string();
     LOG_VERB("Generated a unique weights bank name: " << weights_bank_name);
-    apply_weights_bank_name(prefill_config, weights_bank_name);
-    apply_weights_bank_name(generate_config, weights_bank_name);
+
+    // Associate each weights bank name with an ov::weight_sharing::Context and pass it
+    // to the corresponding submodels through their configs. Submodels using the same
+    // bank name receive the same context, while different bank names get separate contexts.
+    // Use the generated bank name by default and preserve explicitly configured bank names.
+    std::unordered_map<std::string, std::shared_ptr<ov::weight_sharing::Context>> shared_weight_ctx_per_bank;
+    LOG_VERB("Create an OV Weight Sharing Context for weights bank: " << weights_bank_name);
+    shared_weight_ctx_per_bank[weights_bank_name] = std::make_shared<ov::weight_sharing::Context>();
+    // Each submodel config may have a bank name preconfigured by the user. To preserve
+    // the association above, assign contexts by the resolved bank name, sharing a context
+    // only between submodels with matching bank names, whether generated or user-provided.
+    auto [prefill_applied, prefill_bank_name] = apply_weights_bank_name_if_not_exist(prefill_config, weights_bank_name);
+    LOG_INFO("Prefill config accepts the unique weights bank: " << (prefill_applied ? "yes" : "no")
+                                                                << ", bank name: " << prefill_bank_name);
+    assign_model_sharing_context_for_bank(prefill_config, prefill_bank_name, shared_weight_ctx_per_bank);
+
+    // Do the same for the generate config to ensure consistent context assignment across submodels.
+    auto [generate_applied, generate_bank_name] =
+        apply_weights_bank_name_if_not_exist(generate_config, weights_bank_name);
+    LOG_INFO("Generate config accepts the unique weights bank: " << (generate_applied ? "yes" : "no")
+                                                                 << ", bank name: " << generate_bank_name);
+    assign_model_sharing_context_for_bank(generate_config, generate_bank_name, shared_weight_ctx_per_bank);
+    LOG_VERB("Create an OV Weight Sharing Context for weights bank: " << weights_bank_name);
 
     // Handle attention hints. FIXME: Maybe it makes sense to make those
     // mutually exclusive with the precise configuration sections as well
@@ -1520,52 +1432,14 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
         m_longrope_tables.rebuild_tables();
     }
 
-    if (is_moe_model(model)) {
-        // Fold shape-compute chains (ShapeOf→Gather→Concat etc.) in the prefill model before
-        // online partitioning runs pattern matching (e.g. GPTOSSRouter).  Must run after
-        // ReshapeToStatic has made all shapes static so that ShapeOf bounds are resolvable.
-        ov::npuw::patterns::util::FoldShapeComputeChain().run_on_model(prefill_model);
-        for (auto&& model_variant : generate_model_variants) {
-            ov::npuw::patterns::util::FoldShapeComputeChain().run_on_model(model_variant);
-        }
-
-        const auto eligible = [](const std::shared_ptr<ov::Model>& variant) {
-            bool found = false;
-            const ov::npuw::moe::BatchedMoEPattern pattern;
-            for (const auto& node : variant->get_ordered_ops()) {
-                if (!ov::is_type<ov::op::v1::ReduceSum>(node)) {
-                    continue;
-                }
-                opp::Matcher matcher(pattern.root(), "LLMMoEDeviceEligibility");
-                if (matcher.match(node)) {
-                    const auto topology = pattern.extract(matcher);
-                    if (!topology || !ov::npuw::moe::can_device_route(*topology)) {
-                        return false;
-                    }
-                    found = true;
-                }
-            }
-            return found;
-        };
-        if (npuw_llm_props.count("NPUW_LLM_GENERATE_MOE_HINT") == 0 && npudesc && npudesc->arch == "5010" &&
-            npudesc->compiler_ver >= ONEAPI_MAKE_VERSION(7, 29) &&
-            m_cfg.get<::intel_npu::NPUW_LLM_MAX_GENERATION_TOKEN_LEN>() == 1 && !generate_model_variants.empty() &&
-            std::all_of(generate_model_variants.begin(), generate_model_variants.end(), eligible)) {
-            m_cfg.update({{"NPUW_LLM_GENERATE_MOE_HINT", "DEVICE_ROUTED"}});
-        }
-
-        const auto prefill_moe_hint = m_cfg.get<::intel_npu::NPUW_LLM_PREFILL_MOE_HINT>();
-        apply_moe_config(prefill_config, prefill_moe_hint, "PREFILL");
-        const auto generate_moe_hint = m_cfg.get<::intel_npu::NPUW_LLM_GENERATE_MOE_HINT>();
-        apply_moe_config(generate_config, generate_moe_hint, "GENERATE");
-
-        if (generate_moe_hint == ::intel_npu::npuw::llm::MoEHint::DEVICE_ROUTED) {
-            // Apply model transformations only to GENERATE stage (PREFILL doesn't support DEVICE_ROUTED
-            // transformations)
-            for (auto&& model_variant : generate_model_variants) {
-                ov::npuw::ApplyMoEDeviceRoutedTransforms().run_on_model(model_variant);
-            }
-        }
+    if (is_moe) {
+        ov::npuw::moe::configure_static_stages(m_cfg,
+                                               npudesc,
+                                               npuw_llm_props,
+                                               prefill_model,
+                                               generate_model_variants,
+                                               prefill_config,
+                                               generate_config);
     }
 
     // Regularize models for the better partitioning assuming it is a transformer
@@ -1668,7 +1542,6 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
         merge_config_with(lm_head_config, other_props);
         auto lm_head_config_addition_value = lm_head_config_addition.value_or(ov::AnyMap{}).as<ov::AnyMap>();
         merge_config_with(lm_head_config, lm_head_config_addition_value);
-        apply_weights_bank_name(lm_head_config, weights_bank_name);
     }
 
     if (shared_vocab) {
@@ -1682,6 +1555,8 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
                                            : int64_t{0};
         const bool compiler_supports =
             !npudesc.has_value() || set_by_user || compiler_supports_dynamic_zp_decomposition(head_compiler_ver);
+        const bool platform_supports =
+            !npudesc.has_value() || set_by_user || platform_supports_shared_vocab(npudesc->arch);
         const bool vocab_is_closure_in_all_stages = vocab_is_closure(prefill_config) &&
                                                     vocab_is_closure(generate_config) &&
                                                     (lm_head_model && vocab_is_closure(lm_head_config));
@@ -1690,6 +1565,10 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
             // matches the quantized host gather (hidden size 2048 or more), the partitioner uses it for the whole
             // model and does not run ConvertDQVocab, so the Sub128 shifts of the LM head reach the compiler.
             LOG_INFO("NPUW_LLM_VOCAB_ASYM_SHARED is turned off: it needs NPUW_LLM_SHARED_HEAD.");
+            m_cfg.update({{"NPUW_LLM_VOCAB_ASYM_SHARED", "NO"}});
+        } else if (!platform_supports) {
+            LOG_INFO("NPUW_LLM_VOCAB_ASYM_SHARED is turned off: the NPU37XX compiler keeps the LM head dequantization "
+                     "on SHAVE.");
             m_cfg.update({{"NPUW_LLM_VOCAB_ASYM_SHARED", "NO"}});
         } else if (!compiler_supports) {
             LOG_INFO("NPUW_LLM_VOCAB_ASYM_SHARED is turned off: it needs NPU compiler 8.5 or newer for the LM head, "
@@ -1702,16 +1581,27 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
                      "NPUW_HOST_GATHER in every stage.");
             m_cfg.update({{"NPUW_LLM_VOCAB_ASYM_SHARED", "NO"}});
         } else {
-            if (!ov::npuw::InsertVocabSub128().run_on_model(lm_head_model)) {
+            std::vector<ov::npuw::Vocab> lm_head_vocabs;
+            if (!ov::npuw::InsertVocabSub128(lm_head_vocabs).run_on_model(lm_head_model)) {
                 // Sharing was detected, but the shared vocabulary is not u8 asymmetric (e.g. f16 or i4).
                 LOG_INFO("Shared vocabulary is not asymmetric u8 - graph Sub128 insertion is skipped.");
+            } else {
+                // The LM head model has its own copy of the dequantization nodes, so the embedding Gather in the
+                // other models is shifted separately: both readers must use the same i8 table to share it.
+                for (const auto& embedding_model : generate_model_variants) {
+                    ov::npuw::InsertEmbeddingSub128(lm_head_vocabs).run_on_model(embedding_model);
+                }
+                ov::npuw::InsertEmbeddingSub128(lm_head_vocabs).run_on_model(prefill_model);
             }
         }
     }
 
+    if (!m_is_whisper && !m_is_embedding && !m_is_encoder_embedding) {
+        convert_prefill_inputs_to_f16(prefill_model, prefill_config);
+    }
+
     // Compile multiple generate model variants with different sizes
     compile_generate_model_variants(generate_model_variants, plugin, generate_config);
-
     m_prefill_compiled = m_compiled_model_factory(prefill_model, plugin, prefill_config);
     NPUW_ASSERT(m_prefill_compiled && "Can't create ov::npuw::CompiledModel for passed prefill "
                                       "model and its config, please check passed config.");
@@ -1721,6 +1611,11 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
             find_other_outputs_with_seqdim(m_prefill_compiled, other_dynamic_outputs, m_prefill_chunk_size);
     }
     if (lm_head_model) {
+        auto [lm_head_applied, lm_head_bank_name] =
+            apply_weights_bank_name_if_not_exist(lm_head_config, weights_bank_name);
+        LOG_INFO("LM Head config accepts the unique weights bank: " << (lm_head_applied ? "yes" : "no")
+                                                                    << ", bank name: " << lm_head_bank_name);
+        assign_model_sharing_context_for_bank(lm_head_config, lm_head_bank_name, shared_weight_ctx_per_bank);
         m_lm_head_compiled = m_compiled_model_factory(lm_head_model, plugin, lm_head_config);
         NPUW_ASSERT(m_lm_head_compiled);
     }
@@ -1933,14 +1828,19 @@ std::shared_ptr<ov::npuw::LLMCompiledModel> ov::npuw::LLMCompiledModel::import_m
     bool is_weightless = true;
     read(stream, is_weightless);
 
+    std::unordered_map<std::string, std::shared_ptr<ov::weight_sharing::Context>> shared_weight_ctx_per_bank;
     auto read_and_finalize_banks = [&](std::istream& model_stream,
                                        const std::shared_ptr<ov::npuw::LLMCompiledModel>& compiled) {
         auto stream = Stream::reader(model_stream);
         std::string bank_name;
         stream & bank_name;
 
+        shared_weight_ctx_per_bank[bank_name] = std::make_shared<ov::weight_sharing::Context>();
         if (is_weightless) {
-            auto bank = ov::npuw::weights::bank(bank_name, compiled->get_plugin()->get_core(), "");
+            auto bank = ov::npuw::weights::bank(bank_name,
+                                                compiled->get_plugin()->get_core(),
+                                                "",
+                                                shared_weight_ctx_per_bank[bank_name]);
 
             for (const auto& compiled_variant : compiled->m_generate_compiled_variants) {
                 compiled_variant->set_weights_bank(bank);
@@ -1955,7 +1855,10 @@ std::shared_ptr<ov::npuw::LLMCompiledModel> ov::npuw::LLMCompiledModel::import_m
                 compiled->m_lm_head_compiled->finalize_weights_bank();
             }
         } else {
-            auto bank = ov::npuw::weights::bank(bank_name, compiled->get_plugin()->get_core(), "");
+            auto bank = ov::npuw::weights::bank(bank_name,
+                                                compiled->get_plugin()->get_core(),
+                                                "",
+                                                shared_weight_ctx_per_bank[bank_name]);
             stream&* bank;
 
             // Encoder embedding models are prefill-only: no kvcache/generate compiled models.
@@ -2011,7 +1914,11 @@ std::shared_ptr<ov::npuw::LLMCompiledModel> ov::npuw::LLMCompiledModel::import_m
     NPUW_ASSERT(compiled_model && "Couldn't import NPUW compiled model!");
     read_and_finalize_banks(stream, compiled_model);
 
-    LOG_INFO("Done.");
+    if (!shared_weight_ctx_per_bank.empty()) {
+        LOG_INFO("Done with shared weight contexts: " << shared_weight_ctx_per_bank.size());
+    } else {
+        LOG_INFO("Done.");
+    }
 
     return compiled_model;
 }
@@ -2077,6 +1984,11 @@ std::shared_ptr<ov::npuw::LLMCompiledModel> ov::npuw::LLMCompiledModel::deserial
                         ") does not match generate variant count (",
                         num_variants,
                         ").");
+        // Mirrors create_sync_infer_request(): only the encoder embedding request runs without generate variants.
+        const bool is_prefill_only =
+            !compiled->m_is_whisper && compiled->m_is_embedding && compiled->m_is_encoder_embedding;
+        OPENVINO_ASSERT(num_variants > 0 || is_prefill_only,
+                        "NPUW blob: no generate variants for a model that requires them.");
 
         compiled->m_generate_compiled_variants.reserve(num_variants);
 
@@ -2235,6 +2147,9 @@ bool ov::npuw::LLMCompiledModel::can_continue_prefill() const {
         // A port can carry several names, so every one of them must clear the
         // exclusions; get_any_name() could return one that hides a match.
         for (const auto& name : input.get_names()) {
+            if (ov::npuw::util::starts_with_past_qsa_state(name)) {
+                return false;  // QSA state has no generate->prefill path
+            }
             if (ov::npuw::util::starts_with_past_lincache(name)) {
                 return false;  // linear/hybrid state has no generate->prefill path
             }
@@ -2354,6 +2269,7 @@ void ov::npuw::LLMCompiledModel::implement_properties() {
                           BIND(npuw::llm::generate_attn_hint, NPUW_LLM_GENERATE_ATTENTION_HINT, getString),
                           BIND(npuw::llm::shared_lm_head, NPUW_LLM_SHARED_HEAD, get),
                           BIND(npuw::llm::propagate_slice_up, NPUW_LLM_PROPAGATE_SLICE_UP, get),
+                          BIND(npuw::llm::kv_cache_compression, NPUW_LLM_KV_CACHE_COMPRESSION, get),
                           BIND(npuw::whisper::enabled, NPUW_WHISPER, get),
                           BIND(npuw::whisper::whisper_eos_token, NPUW_WHISPER_EOS_TOKEN, get),
                           BIND(npuw::whisper::whisper_decompose_sdpa, NPUW_WHISPER_DECOMPOSE_SDPA, get),
