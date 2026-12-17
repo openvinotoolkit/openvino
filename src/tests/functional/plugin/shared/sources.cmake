@@ -209,6 +209,7 @@ set(FUNC_SHARED_TESTS_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/include/shared_test_classes/single_op/topk.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/shared_test_classes/single_op/transpose.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/shared_test_classes/single_op/variadic_split.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/include/shared_test_classes/subgraph/activations_scaling.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/shared_test_classes/subgraph/broadcast_eltwise_eliminated.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/shared_test_classes/subgraph/constant_result.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/shared_test_classes/subgraph/conv1x1_weight_compressed_to_matmul.hpp
@@ -405,6 +406,7 @@ set(FUNC_SHARED_TESTS_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/include/snippets/transpose_softmax.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/snippets/two_inputs_and_outputs.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/snippets/unary_activation.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/include/subgraph_tests/activations_scaling.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/subgraph_tests/broadcast_eltwise_eliminated.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/subgraph_tests/constant_result.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/subgraph_tests/conv1x1_weight_compressed_to_matmul.hpp
@@ -648,6 +650,7 @@ set(FUNC_SHARED_TESTS_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/src/single_op/topk.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/single_op/transpose.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/single_op/variadic_split.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/subgraph/activations_scaling.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/subgraph/broadcast_eltwise_eliminated.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/subgraph/constant_result.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/subgraph/conv1x1_weight_compressed_to_matmul.cpp

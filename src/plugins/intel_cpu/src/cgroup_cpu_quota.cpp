@@ -201,8 +201,13 @@ int parse_cgroup_cpu_quota_linux(const CgroupFileReader& read_file) {
         bool v2;
         std::string id;
     };
+    struct MountInfo {
+        std::string parent;
+        std::string point;
+        std::vector<std::string> children;
+    };
     std::vector<CgroupMount> candidates;
-    std::unordered_map<std::string, std::vector<std::string>> mount_parents;
+    std::unordered_map<std::string, MountInfo> mounts_by_id;
     std::string mountinfo;
     if (read_file("/proc/self/mountinfo", mountinfo) && !trim_sv(mountinfo).empty()) {
         // A bind mount can expose just the leaf while another mount exposes a stricter parent.
@@ -218,7 +223,10 @@ int parse_cgroup_cpu_quota_linux(const CgroupFileReader& read_file) {
                 continue;
             }
             auto point = decode_mountinfo_path(mount_point);
-            mount_parents[point].push_back(pid);
+            mounts_by_id[pid].children.push_back(point);
+            auto& info = mounts_by_id[mid];
+            info.parent = pid;
+            info.point = point;
             std::istringstream post(line.substr(sep + 3));
             std::string fstype, source, super_opts;
             if (!(post >> fstype >> source >> super_opts)) {
@@ -240,20 +248,38 @@ int parse_cgroup_cpu_quota_linux(const CgroupFileReader& read_file) {
         }
     }
 
+    // Walk the mount chain: a sibling mounted over an ancestor directory hides the whole subtree.
+    const auto has_visible_ancestors = [&](auto layer) {
+        for (size_t depth = 0; layer != mounts_by_id.end() && depth < mounts_by_id.size(); ++depth) {
+            const auto& point = layer->second.point;
+            layer = mounts_by_id.find(layer->second.parent);
+            if (layer == mounts_by_id.end()) {
+                return true;
+            }
+            for (const auto& sibling : layer->second.children) {
+                if (point.size() > sibling.size() && point.starts_with(sibling) &&
+                    (sibling == "/" || point[sibling.size()] == '/')) {
+                    return false;
+                }
+            }
+        }
+        return layer == mounts_by_id.end();
+    };
+
     int limit = -1;
     for (const auto& mount : candidates) {
-        // A mount stacked at the same path lists the hidden mount as its parent.
-        if (!mount.id.empty()) {
-            const auto& parents = mount_parents.at(mount.point);
-            if (std::find(parents.begin(), parents.end(), mount.id) != parents.end()) {
-                continue;
-            }
+        const auto layer = mounts_by_id.find(mount.id);
+        if (!has_visible_ancestors(layer)) {
+            continue;
         }
         const auto& path = mount.v2 ? v2_relpath : v1_relpath;
         for (const auto& dir : build_cgroup_hierarchy_dirs(mount.point, path, mount.root)) {
-            // A nested mount hides this part of the hierarchy and must be resolved against its own root.
-            if (dir != mount.point && mount_parents.contains(dir)) {
-                break;
+            // Only direct children of this layer can cover its root or a nested cgroup.
+            if (layer != mounts_by_id.end()) {
+                const auto& children = layer->second.children;
+                if (std::find(children.begin(), children.end(), dir) != children.end()) {
+                    break;
+                }
             }
             const int threads = read_cpu_limit(dir, mount.v2, read_file);
             if (threads > 0 && (limit < 0 || threads < limit)) {

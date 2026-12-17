@@ -22,6 +22,7 @@ set(OV_NPU_UNIT_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/npu/metadata/metadata_version.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/metadata/metadata_wrappers.hpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/offline_compilation.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/npu/tools_shape_layout_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/ze_graph_ext_wrappers_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/zero_profiling_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/accuracy_checked.cpp

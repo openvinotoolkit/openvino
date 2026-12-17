@@ -134,6 +134,36 @@ TEST(LinuxCgroupCpuQuotaTests, StackedMountHidesAnOtherwiseMatchingRoot) {
     EXPECT_EQ(3, parse_from_map(files));
 }
 
+TEST(LinuxCgroupCpuQuotaTests, CoveredAncestorHidesOnlyMountsOnTheLowerLayer) {
+    std::map<std::string, std::string> files = {
+        {"/proc/self/cgroup", "0::/pod/task\n"},
+        {"/proc/self/mountinfo",
+         "22 21 0:25 /pod/task /old/cg rw - cgroup2 cgroup2 rw\n"
+         "23 21 0:23 / /old rw - tmpfs tmpfs rw\n"
+         "21 20 0:21 / /old rw - tmpfs tmpfs rw\n"
+         "24 20 0:25 /pod/task /leaf rw - cgroup2 cgroup2 rw\n"},
+        {"/old/cg/cpu.max", "100000 100000\n"},
+        {"/leaf/cpu.max", "300000 100000\n"},
+    };
+    // The file on the replacement tmpfs is unrelated to the hidden cgroup.
+    EXPECT_EQ(3, parse_from_map(files));
+    files["/proc/self/mountinfo"] += "25 23 0:25 /pod/task /old/cg rw - cgroup2 cgroup2 rw\n";
+    EXPECT_EQ(1, parse_from_map(files));
+}
+
+TEST(LinuxCgroupCpuQuotaTests, HiddenChildDoesNotBlockVisibleHierarchy) {
+    const std::map<std::string, std::string> files = {
+        {"/proc/self/cgroup", "4:cpu:/pod\n"},
+        {"/proc/self/mountinfo",
+         "21 20 0:21 / /cg rw - tmpfs tmpfs rw\n"
+         "22 21 0:22 / /cg/pod rw - tmpfs tmpfs rw\n"
+         "23 21 0:25 / /cg rw - cgroup cgroup rw,cpu\n"},
+        {"/cg/pod/cpu.cfs_quota_us", "200000\n"},
+        {"/cg/pod/cpu.cfs_period_us", "100000\n"},
+    };
+    EXPECT_EQ(2, parse_from_map(files));
+}
+
 TEST(LinuxCgroupCpuQuotaTests, DecodesMountRootAndPointOnce) {
     const std::map<std::string, std::string> files = {
         {"/proc/self/cgroup", "0::/team A/task\n"},

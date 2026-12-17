@@ -233,6 +233,18 @@ TEST_F(CpuQuotaStreamTests, HybridThroughputUsesOnlyCompleteECorePairs) {
     }
 }
 
+TEST_F(CpuQuotaStreamTests, CallerThreadSyncRespectsQuotaAndOverridesModelPreference) {
+    cpu._proc_type_table = {{6, 6, 0, 0, 0, 0, 0}};
+    ov::intel_cpu::Config config;
+    config.hintPerfMode = hint::PerformanceMode::THROUGHPUT;
+    config.multiAppThreadSyncExecution = true;
+    auto candidates = get_proc_type_table();
+    ov::intel_cpu::generate_stream_info(0, 0, nullptr, config, candidates, 2, 3);
+    EXPECT_EQ(3, config.streamExecutorConfig.get_streams());
+    EXPECT_EQ(3, config.streamExecutorConfig.get_threads());
+    EXPECT_FALSE(config.enableCpuPinning);
+}
+
 TEST_F(CpuQuotaStreamTests, ExhaustedQuotaThrowsNoValidCpuResources) {
     cpu._proc_type_table = {{6, 6, 0, 0, 0, 0, 0}};
     ov::intel_cpu::Config config;
