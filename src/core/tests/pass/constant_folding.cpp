@@ -4182,14 +4182,12 @@ TEST(constant_folding, loop_with_node_which_has_no_evaluate) {
     EXPECT_EQ(count_ops_of_type<op::v5::Loop>(model), 1);
 }
 
-TEST(constant_folding, random_uniform_respects_can_constant_fold_override) {
+TEST(constant_folding, random_uniform_constant_fold_declines_direct_and_subgraph_folding) {
     auto min_c = op::v0::Constant::create(element::f32, Shape{}, {0.0f});
     auto max_c = op::v0::Constant::create(element::f32, Shape{}, {1.0f});
     auto shape_c = op::v0::Constant::create(element::i64, Shape{1}, {4});
     auto rand_op = std::make_shared<op::v8::RandomUniform>(shape_c, min_c, max_c, element::f32, 100, 200);
 
-    // RandomUniform overrides can_constant_fold to return false.
-    // Node::constant_fold must dynamically dispatch to RandomUniform::can_constant_fold.
     OutputVector outputs(rand_op->get_output_size());
     EXPECT_FALSE(rand_op->constant_fold(outputs, rand_op->input_values()));
 
