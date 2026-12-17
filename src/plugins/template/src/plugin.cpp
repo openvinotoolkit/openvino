@@ -222,7 +222,7 @@ void transform_model(const std::shared_ptr<ov::Model>& model) {
             break;
         }
     }
-    auto noop_shape = [](ov::element::Type, ov::element::Type, bool, size_t, int64_t&, int64_t&) {};
+    auto noop_shape = [](const ov::element::Type&, const bool, const size_t, int64_t&, int64_t&) {};
     passManager.register_pass<ov::pass::ConvertPagedAttnInputs>(cacheConfig, noop_shape);
 
     // Example: register CommonOptimizations transformation from transformations library
