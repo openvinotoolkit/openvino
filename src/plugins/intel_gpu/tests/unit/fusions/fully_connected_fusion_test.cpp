@@ -1426,6 +1426,77 @@ INSTANTIATE_TEST_SUITE_P(fusings_gpu, fc_fp16_swiglu_ocl, ::testing::ValuesIn(st
     fully_connected_test_params{ CASE_FC_FP16_INT4_SWIGLU_5, 2, 3 },
 }));
 
+TEST(fc_fp16_swiglu_gemv_ocl, rank2_selection_and_decompression_guards) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_fp16 || engine.get_device_info().supports_immad ||
+        engine.get_device_info().execution_units_count < 128) {
+        GTEST_SKIP();
+    }
+
+    constexpr int64_t ifm = 256;
+    constexpr int64_t ofm = 128;
+    constexpr int64_t glu_stride = ofm / 2;
+
+    auto run_case = [&](int64_t scale_groups, int64_t zp_groups, bool expect_gemv) {
+        SCOPED_TRACE("scale_groups=" + std::to_string(scale_groups) + " zp_groups=" + std::to_string(zp_groups));
+        auto input_mem = engine.allocate_memory({ov::PartialShape{1, ifm}, data_types::f16, format::bfyx});
+        auto weights_mem = engine.allocate_memory({ov::PartialShape{ofm, ifm}, data_types::u4, format::oiyx});
+        auto scale_mem = engine.allocate_memory({ov::PartialShape{ofm, scale_groups}, data_types::f16, format::bfyx});
+        set_values(input_mem, std::vector<ov::float16>(static_cast<size_t>(ifm), ov::float16(0.25f)));
+        set_values(weights_mem, std::vector<uint8_t>(static_cast<size_t>(ofm * ifm / 2), 0x97));
+        set_values(scale_mem, std::vector<ov::float16>(static_cast<size_t>(ofm * scale_groups), ov::float16(0.1f)));
+
+        topology topo(input_layout("input", input_mem->get_layout()),
+                      data("weights", weights_mem),
+                      data("scale", scale_mem));
+
+        const std::string zp_id = zp_groups > 0 ? "zp" : "";
+        if (zp_groups > 0) {
+            auto zp_mem = engine.allocate_memory({ov::PartialShape{ofm, zp_groups}, data_types::f16, format::bfyx});
+            set_values(zp_mem, std::vector<ov::float16>(static_cast<size_t>(ofm * zp_groups), ov::float16(8.0f)));
+            topo.add(data("zp", zp_mem));
+        }
+
+        auto fc_prim = fully_connected("fc_prim", input_info("input"), "weights", "", "scale", zp_id, data_types::f16, 2, 2);
+        if (zp_groups == 0) {
+            fc_prim.decompression_zero_point_scalar = 8.0f;
+        }
+        topo.add(fc_prim,
+                 swiglu("swiglu", input_info("fc_prim"), -1, glu_stride, ov::op::internal::GLU::GluType::Swish, 0, tensor()),
+                 reorder("reorder_bfyx", input_info("swiglu"), format::bfyx, data_types::f32));
+
+        auto config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::optimize_data(true));
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+
+        network net(engine, topo, config);
+        net.set_input_data("input", input_mem);
+        auto outputs = net.execute();
+        ASSERT_EQ(outputs.at("reorder_bfyx").get_memory()->count(), static_cast<size_t>(glu_stride));
+
+        auto fc_inst = net.get_primitive("fc_prim");
+        ASSERT_NE(fc_inst, nullptr);
+        auto impl = fc_inst->get_impl();
+        ASSERT_NE(impl, nullptr);
+        const auto kernels = impl->get_kernels();
+        ASSERT_FALSE(kernels.empty());
+        bool has_gemv = false;
+        for (const auto& k : kernels) {
+            if (k->get_id().find("fully_connected_gpu_gemv") != std::string::npos) {
+                has_gemv = true;
+            }
+        }
+        EXPECT_EQ(has_gemv, expect_gemv);
+    };
+
+    // Valid rank-2 single-row fused SwiGLU (scale group size = 64, scalar ZP) selects GEMV.
+    run_case(4, 0, true);
+    // Scale group size = 16 (< 32) must fall back instead of triggering kernel #error.
+    run_case(16, 0, false);
+    // Mismatched non-scalar ZP grouping (4 scale groups vs 1 ZP group) must fall back.
+    run_case(4, 1, false);
+}
+
 
 class fc_imad_int8_eltwise_add_ocl_dynamic : public FullyConnectedFusingTest {
 public:

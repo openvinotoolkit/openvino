@@ -131,6 +131,15 @@ bool FullyConnected_GEMV::Validate(const Params& params) const {
     }
 
     if (is_swiglu_fused(fc_params)) {
+        // fully_connected_gpu_gemv.cl rejects DECOMPRESSION_GROUP_SIZE_SRC < 32 and indexes non-scalar
+        // zero points using the scale-group index, so fall back when those assumptions do not hold.
+        if (scale_group_size < 32) {
+            DO_NOT_USE_THIS_KERNEL(params.layerID);
+        }
+        if (fc_params.has_decompression_zp && !fc_params.scalar_zp &&
+            fc_params.decompression_zero_point.Feature().v != fc_params.decompression_scale.Feature().v) {
+            DO_NOT_USE_THIS_KERNEL(params.layerID);
+        }
         const auto swiglu_p = fc_params.fused_ops[0].GetOpParams<swiglu_fuse_params>();
         if (!swiglu_p || swiglu_p->glu_stride == 0 || swiglu_p->glu_stride * 2 != weights.OFM().v || swiglu_p->glu_stride % 32 != 0 ||
             swiglu_p->gate_idx > 1 || !fc_params.bias.empty() ||
