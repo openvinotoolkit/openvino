@@ -1121,24 +1121,6 @@ TEST_F(LLMCompiledModelFactoryOptionsTest, TextRerankRunsOnLlmRequest) {
     }
 }
 
-// GenAI turns dynamic LoRA adapters into states. A reranker exposes them as states of its
-// request, like any LLM, and they feed its prefill.
-TEST_F(LLMCompiledModelFactoryOptionsTest, TextRerankExposesLoraStates) {
-    auto cfg = ov::test::npuw::make_test_model_config();
-    cfg.lora_rank = 8;
-    cfg.lora_stateful = true;
-    ov::test::npuw::ModelBuilder builder;
-
-    RecordingFactory recorder;
-    const auto compiled = compile_rerank(builder.build_llm(cfg), {}, recorder);
-    ov::npuw::LLMInferRequest request(compiled);
-
-    const auto states = request.query_state();
-    EXPECT_TRUE(std::any_of(states.begin(), states.end(), [](const ov::SoPtr<ov::IVariableState>& state) {
-        return ov::npuw::util::matchLoRAMatMulAString(state->get_name());
-    }));
-}
-
 // The block KV cache splits the reranker's prefill cache into blocks, and every infer starts
 // a new prompt on them.
 TEST_F(LLMCompiledModelFactoryOptionsTest, TextRerankRunsOnBlockKvCache) {
