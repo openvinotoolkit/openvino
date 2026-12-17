@@ -621,7 +621,7 @@ jobs:
 
   Sanitizers_Notification:
     name: Linux Sanitizers Teams notification
-    if: ${{ always() && github.repository_owner == 'openvinotoolkit' && github.event_name == 'schedule' && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
+    if: ${{ always() && github.event_name == 'schedule' && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
     needs: [Docker, Build, CXX_Unit_Tests, CXX_Func_Tests]
     uses: ./.github/workflows/send_teams_message.yml
     with:
