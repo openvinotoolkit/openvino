@@ -4,7 +4,6 @@ Apply to new or changed public Core ops (`src/core/include/openvino/op/`) and in
 (`src/core/dev_api/openvino/op/`, `src/common/transformations/include/ov_ops/`), including their shape inference,
 reference implementations, and tests. For general C++ checks (conversions, narrowing, overflow) follow the [C++ conventions](../../../../docs/dev/coding_style.md#c-conventions).
 
-
 ## Op definition / API
 
 - For a public Core op, require clear justification and a real model/framework example showing why the op is needed.
@@ -106,6 +105,5 @@ reference implementations, and tests. For general C++ checks (conversions, narro
   compatibility with plugins.
 - For a new public op, require conformance coverage in
   `src/tests/functional/plugin/conformance/test_runner/op_conformance_runner/src/op_impl_check/single_op_graph.cpp`.
-- A bug fix should include a regression test reproducing the previously failing case.
 - If the change targets or fixes a specific model, confirm in the PR description that an end-to-end model test was
   performed, including the relevant model/configuration and device/precision where applicable.
