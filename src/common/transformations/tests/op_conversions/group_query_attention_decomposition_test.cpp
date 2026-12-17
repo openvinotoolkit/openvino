@@ -579,7 +579,8 @@ TEST(GroupQueryAttentionValues, padded_query_empty_past_keeps_total_sequence_len
 }
 
 namespace {
-std::shared_ptr<Model> make_present_kv_model(op::internal::GroupQueryAttentionPresentKV present_kv) {
+std::shared_ptr<Model> make_present_kv_model(op::internal::GroupQueryAttentionPresentKV present_kv,
+                                             bool constant_total_length = false) {
     const auto query = std::make_shared<op::v0::Parameter>(element::f32, Shape{1, 4, 2, 8});
     const auto key = std::make_shared<op::v0::Parameter>(element::f32, Shape{1, 2, 2, 8});
     const auto value = std::make_shared<op::v0::Parameter>(element::f32, Shape{1, 2, 2, 8});
@@ -588,7 +589,10 @@ std::shared_ptr<Model> make_present_kv_model(op::internal::GroupQueryAttentionPr
     const auto seqlens_k = std::make_shared<op::v0::Parameter>(element::i32, Shape{1});
     const auto total_length = std::make_shared<op::v0::Parameter>(element::i32, Shape{});
     const auto empty = op::v0::Constant::create(element::dynamic, Shape{0}, {});
-    OutputVector args{query, key, value, past_key, past_value, seqlens_k, total_length};
+    const Output<Node> total = constant_total_length
+                                   ? Output<Node>(op::v0::Constant::create(element::i32, Shape{}, {7}))
+                                   : Output<Node>(total_length);
+    OutputVector args{query, key, value, past_key, past_value, seqlens_k, total};
     args.resize(16, empty);
     const auto gqa = std::make_shared<GroupQueryAttention>(args,
                                                            4,
@@ -626,6 +630,18 @@ TEST(GroupQueryAttentionValues, present_kv_mode_sizes_present) {
     // Present is the padded past itself: one Pad per cache, no trimming copy.
     EXPECT_EQ(count_ops_of_type<op::v12::Pad>(runtime), 2u);
     EXPECT_TRUE(ov::is_type<op::v3::ScatterUpdate>(runtime->get_results()[1]->get_input_node_shared_ptr(0)));
+}
+
+// A Constant total_sequence_length folds the runtime headroom into a Constant pad and a static present.
+TEST(GroupQueryAttentionValues, runtime_present_folds_constant_total_length) {
+    auto model = make_present_kv_model(op::internal::GroupQueryAttentionPresentKV::RUNTIME, true);
+    decompose(model);
+    EXPECT_EQ(model->get_results()[1]->get_output_partial_shape(0), (PartialShape{1, 2, 7, 8}));
+    for (const auto& node : model->get_ordered_ops()) {
+        if (const auto pad = as_type_ptr<op::v12::Pad>(node)) {
+            EXPECT_TRUE(ov::is_type<op::v0::Constant>(pad->input_value(2).get_node_shared_ptr()));
+        }
+    }
 }
 
 // Static batch 1 (scalar writer): same sanitization as the batched writer, present stays unsanitized.

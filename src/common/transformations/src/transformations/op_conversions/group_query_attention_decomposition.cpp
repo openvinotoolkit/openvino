@@ -54,6 +54,7 @@
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/op/variadic_split.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
+#include "transformations/utils/utils.hpp"
 
 using ov::pass::pattern::Matcher;
 
@@ -634,22 +635,26 @@ std::pair<ov::Output<ov::Node>, ov::Output<ov::Node>> ov::pass::GroupQueryAttent
         pads_end = register_new_node(
             v0::Constant::create(ov::element::i64, ov::Shape{4}, std::vector<int64_t>{0, 0, headroom, 0}));
     } else {
-        const auto total = register_new_node<v1::Reshape>(
-            register_new_node<v0::Convert>(node->input_value(static_cast<size_t>(
-                                               ov::op::internal::GroupQueryAttentionInputs::TOTAL_SEQUENCE_LENGTH)),
-                                           ov::element::i64),
-            register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{1}, {1})),
-            false);
-        const auto headroom = register_new_node<v1::Maximum>(
-            register_new_node<v1::Subtract>(
-                total,
-                register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{1}, {past_rows}))),
-            register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{1}, {0})));
-        pads_end = register_new_node<v0::Concat>(
-            ov::OutputVector{register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{2}, {0, 0})),
-                             headroom,
-                             register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{1}, {0}))},
-            0);
+        // Folds when total_sequence_length is a Constant; otherwise the headroom stays a runtime computation.
+        const auto fold = [&](const std::shared_ptr<ov::Node>& n) {
+            return register_new_node(n)->output(0);
+        };
+        const auto i64_const = [&](const ov::Shape& shape, const std::vector<int64_t>& value) {
+            return fold(v0::Constant::create(ov::element::i64, shape, value));
+        };
+        const auto total = fold(ov::op::util::make_try_fold<v1::Reshape>(
+            fold(ov::op::util::make_try_fold<v0::Convert>(
+                node->input_value(
+                    static_cast<size_t>(ov::op::internal::GroupQueryAttentionInputs::TOTAL_SEQUENCE_LENGTH)),
+                ov::element::i64)),
+            i64_const(ov::Shape{1}, {1}),
+            false));
+        const auto headroom = fold(ov::op::util::make_try_fold<v1::Maximum>(
+            fold(ov::op::util::make_try_fold<v1::Subtract>(total, i64_const(ov::Shape{1}, {past_rows}))),
+            i64_const(ov::Shape{1}, {0})));
+        pads_end = fold(ov::op::util::make_try_fold<v0::Concat>(
+            ov::OutputVector{i64_const(ov::Shape{2}, {0, 0}), headroom, i64_const(ov::Shape{1}, {0})},
+            0));
     }
     return {register_new_node<v12::Pad>(past_key, pads_begin, pads_end, ov::op::PadMode::CONSTANT),
             register_new_node<v12::Pad>(past_value, pads_begin, pads_end, ov::op::PadMode::CONSTANT)};
