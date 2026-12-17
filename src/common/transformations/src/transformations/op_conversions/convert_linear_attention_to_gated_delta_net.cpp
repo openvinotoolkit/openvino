@@ -76,9 +76,10 @@ ov::pass::ConvertLinearAttentionToGatedDeltaNet::ConvertLinearAttentionToGatedDe
         const auto q_heads = static_dim(node, idx(LAIn::QUERY), 2);
         const auto v_heads = static_dim(node, idx(LAIn::VALUE), 2);
         const auto dk = static_dim(node, idx(LAIn::QUERY), 3);
-        if (q_heads <= 0 || v_heads <= 0 || dk <= 0 || static_dim(node, idx(LAIn::KEY), 2) != q_heads ||
-            v_heads % q_heads != 0 || node->get_input_partial_shape(idx(LAIn::DECAY)).size() != 3 ||
-            static_dim(node, idx(LAIn::BETA), 2) < 0) {
+        const auto dv = static_dim(node, idx(LAIn::VALUE), 3);
+        const auto& decay_shape = node->get_input_partial_shape(idx(LAIn::DECAY));
+        if (q_heads <= 0 || v_heads <= 0 || dk <= 0 || dv <= 0 || static_dim(node, idx(LAIn::KEY), 2) != q_heads ||
+            v_heads % q_heads != 0 || decay_shape.rank() != 3 || static_dim(node, idx(LAIn::BETA), 2) < 0) {
             return false;
         }
         // A statically empty sequence keeps the decomposition's pass-through lowering: the fused kernel is not run.
