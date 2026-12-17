@@ -18,7 +18,7 @@ ZeroInitStructsHolder::ZeroInitStructsHolder(const ZeroTargetVersions& targets)
     _device = std::make_shared<ZeroDevice>(_driver, device_handles.front());
 
     // Create context - share between the compiler and the backend
-    _context = std::make_shared<ZeroContext>(_driver);
+    _context = std::make_shared<ZeroContext>(_driver, _driver->getContextExt());
 }
 
 const std::shared_ptr<ZeroInitStructsHolder> ZeroInitStructsHolder::getInstance() {

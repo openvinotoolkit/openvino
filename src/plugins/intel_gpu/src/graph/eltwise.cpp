@@ -64,6 +64,15 @@ static cldnn::layout get_eltwise_output_layout(const layout& input_layout, kerne
         }
     }
 
+    if (output_shapes[0].rank().is_static()) {
+        const size_t out_rank = output_shapes[0].size();
+        if (format::is_default_format(out_format)) {
+            out_format = format::adjust_to_rank(out_format, out_rank);
+        } else if (out_rank > out_format.dimension()) {
+            out_format = format::get_default_format(out_rank);
+        }
+    }
+
     return layout(output_shapes[0], out_data_type, out_format);
 }
 
