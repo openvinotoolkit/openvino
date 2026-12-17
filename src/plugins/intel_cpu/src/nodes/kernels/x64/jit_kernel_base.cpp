@@ -27,9 +27,9 @@ JitKernelBase::JitKernelBase(const char* name, x64::cpu_isa_t isa)
       vlen(x64::isa_max_vlen(isa)) {}
 
 void JitKernelBase::uni_vfmsub132ps(const Xbyak::Xmm& v_dst, const Xbyak::Xmm& v_src, const Xbyak::Operand& op) {
-    if (m_cpu.has(Xbyak::util::Cpu::tFMA)) {
+    if (isValidIsa(x64::avx2) && x64::cpu().has(Xbyak::util::Cpu::tFMA)) {
         vfmsub132ps(v_dst, v_src, op);
-    } else if (m_cpu.has(Xbyak::util::Cpu::tAVX2)) {
+    } else if (isValidIsa(x64::avx2)) {
         assert(v_dst.getIdx() != v_src.getIdx());
         vmulps(v_dst, v_dst, op);
         vsubps(v_dst, v_dst, v_src);
@@ -39,9 +39,9 @@ void JitKernelBase::uni_vfmsub132ps(const Xbyak::Xmm& v_dst, const Xbyak::Xmm& v
 }
 
 void JitKernelBase::uni_vfnmadd132ps(const Xbyak::Xmm& v_dst, const Xbyak::Xmm& v_src, const Xbyak::Operand& op) {
-    if (m_cpu.has(Xbyak::util::Cpu::tFMA)) {
+    if (isValidIsa(x64::avx2) && x64::cpu().has(Xbyak::util::Cpu::tFMA)) {
         vfnmadd132ps(v_dst, v_src, op);
-    } else if (m_cpu.has(Xbyak::util::Cpu::tAVX2)) {
+    } else if (isValidIsa(x64::avx2)) {
         assert(v_dst.getIdx() != v_src.getIdx());
         vmulps(v_dst, v_dst, op);
         vsubps(v_dst, v_src, v_dst);
@@ -51,9 +51,9 @@ void JitKernelBase::uni_vfnmadd132ps(const Xbyak::Xmm& v_dst, const Xbyak::Xmm& 
 }
 
 void JitKernelBase::uni_vfmsub231ps(const Xbyak::Xmm& v_dst, const Xbyak::Xmm& v_src, const Xbyak::Operand& op) {
-    if (m_cpu.has(Xbyak::util::Cpu::tFMA)) {
+    if (isValidIsa(x64::avx2) && x64::cpu().has(Xbyak::util::Cpu::tFMA)) {
         vfmsub231ps(v_dst, v_src, op);
-    } else if (m_cpu.has(Xbyak::util::Cpu::tAVX2)) {
+    } else if (isValidIsa(x64::avx2)) {
         assert(!v_dst.isEqualIfNotInherited(op));
         vmulps(v_src, v_src, op);
         vsubps(v_dst, v_src, v_dst);
@@ -63,7 +63,7 @@ void JitKernelBase::uni_vfmsub231ps(const Xbyak::Xmm& v_dst, const Xbyak::Xmm& v
 }
 
 void JitKernelBase::uni_vpaddd(const Xbyak::Ymm& v_dst, const Xbyak::Ymm& v_src, const Xbyak::Operand& op) {
-    if (m_cpu.has(Xbyak::util::Cpu::tAVX2)) {
+    if (isValidIsa(x64::avx2)) {
         vpaddd(v_dst, v_src, op);
     } else {
         OPENVINO_THROW("Not defined behavior for instruction 'vpaddd' in SSE/AVX only set.");
@@ -71,15 +71,15 @@ void JitKernelBase::uni_vpaddd(const Xbyak::Ymm& v_dst, const Xbyak::Ymm& v_src,
 }
 
 void JitKernelBase::uni_vpaddq(const Xbyak::Xmm& v_dst, const Xbyak::Xmm& v_src, const Xbyak::Operand& op) {
-    if (m_cpu.has(Xbyak::util::Cpu::tAVX2)) {
+    if (isValidIsa(x64::avx2)) {
         vpaddq(v_dst, v_src, op);
     } else {
-        OPENVINO_THROW("Not defined behavior for instruction 'vpaddd' in SSE/AVX only set.");
+        OPENVINO_THROW("Not defined behavior for instruction 'uni_vpaddq' in SSE/AVX only set.");
     }
 }
 
 void JitKernelBase::uni_vpsubd(const Xbyak::Ymm& v_dst, const Xbyak::Ymm& v_src, const Xbyak::Operand& op) {
-    if (m_cpu.has(Xbyak::util::Cpu::tAVX2)) {
+    if (isValidIsa(x64::avx2)) {
         vpsubd(v_dst, v_src, op);
     } else {
         OPENVINO_THROW("Not defined behavior for instruction 'vpsubd' in SSE/AVX only set.");
@@ -87,7 +87,7 @@ void JitKernelBase::uni_vpsubd(const Xbyak::Ymm& v_dst, const Xbyak::Ymm& v_src,
 }
 
 void JitKernelBase::uni_vsubpd(const Xbyak::Xmm& v_dst, const Xbyak::Xmm& v_src, const Xbyak::Operand& op) {
-    if (m_cpu.has(Xbyak::util::Cpu::tAVX2)) {
+    if (isValidIsa(x64::avx2)) {
         vsubpd(v_dst, v_src, op);
     } else {
         OPENVINO_THROW("Not defined behavior for instruction 'vsubpd' in SSE/AVX only set.");
@@ -95,7 +95,7 @@ void JitKernelBase::uni_vsubpd(const Xbyak::Xmm& v_dst, const Xbyak::Xmm& v_src,
 }
 
 void JitKernelBase::uni_vmulpd(const Xbyak::Xmm& v_dst, const Xbyak::Xmm& v_src, const Xbyak::Operand& op) {
-    if (m_cpu.has(Xbyak::util::Cpu::tAVX2)) {
+    if (isValidIsa(x64::avx2)) {
         vmulpd(v_dst, v_src, op);
     } else {
         OPENVINO_THROW("Not defined behavior for instruction 'vmulpd' in SSE/AVX only set.");
@@ -103,7 +103,7 @@ void JitKernelBase::uni_vmulpd(const Xbyak::Xmm& v_dst, const Xbyak::Xmm& v_src,
 }
 
 void JitKernelBase::uni_vpmuludq(const Xbyak::Xmm& v_dst, const Xbyak::Xmm& v_src, const Xbyak::Operand& op) {
-    if (m_cpu.has(Xbyak::util::Cpu::tAVX2)) {
+    if (isValidIsa(x64::avx2)) {
         vpmuludq(v_dst, v_src, op);
     } else {
         OPENVINO_THROW("Not defined behavior for instruction 'vpmuludq' in SSE/AVX only set.");
@@ -111,7 +111,7 @@ void JitKernelBase::uni_vpmuludq(const Xbyak::Xmm& v_dst, const Xbyak::Xmm& v_sr
 }
 
 void JitKernelBase::uni_vdivps(const Xbyak::Xmm& v_dst, const Xbyak::Operand& op1, const Xbyak::Operand& op2) {
-    if (m_cpu.has(Xbyak::util::Cpu::tAVX2)) {
+    if (isValidIsa(x64::avx2)) {
         vdivps(v_dst, op1, op2);
     } else {
         OPENVINO_THROW("Not defined behavior for instruction 'vdivps' in SSE/AVX only set.");
@@ -119,7 +119,7 @@ void JitKernelBase::uni_vdivps(const Xbyak::Xmm& v_dst, const Xbyak::Operand& op
 }
 
 void JitKernelBase::uni_vdivpd(const Xbyak::Xmm& v_dst, const Xbyak::Xmm& v_src, const Xbyak::Operand& op) {
-    if (m_cpu.has(Xbyak::util::Cpu::tAVX2)) {
+    if (isValidIsa(x64::avx2)) {
         vdivpd(v_dst, v_src, op);
     } else {
         OPENVINO_THROW("Not defined behavior for instruction 'vdivpd' in SSE/AVX only set.");
@@ -127,7 +127,7 @@ void JitKernelBase::uni_vdivpd(const Xbyak::Xmm& v_dst, const Xbyak::Xmm& v_src,
 }
 
 void JitKernelBase::uni_vandps(const Xbyak::Xmm& v_dst, const Xbyak::Xmm& vSrs, const Xbyak::Operand& op) {
-    if (m_cpu.has(Xbyak::util::Cpu::tAVX2)) {
+    if (isValidIsa(x64::avx2)) {
         vandps(v_dst, vSrs, op);
     } else {
         OPENVINO_THROW("Not defined behavior for instruction 'vandps' in SSE/AVX only set.");
@@ -135,7 +135,7 @@ void JitKernelBase::uni_vandps(const Xbyak::Xmm& v_dst, const Xbyak::Xmm& vSrs, 
 }
 
 void JitKernelBase::uni_vandnps(const Xbyak::Xmm& v_dst, const Xbyak::Xmm& vSrs, const Xbyak::Operand& op) {
-    if (m_cpu.has(Xbyak::util::Cpu::tAVX2)) {
+    if (isValidIsa(x64::avx2)) {
         vandnps(v_dst, vSrs, op);
     } else {
         OPENVINO_THROW("Not defined behavior for instruction 'vandnps' in SSE/AVX only set.");
@@ -172,7 +172,7 @@ void JitKernelBase::gatherdd(const Xbyak::Xmm& v_dst,
         pxor(v_dst, v_dst);  // Don't use vpxor. It zeros the rest of the YMM register.
     }
 
-    if (m_cpu.has(Xbyak::util::Cpu::tAVX2)) {
+    if (isValidIsa(x64::avx2)) {
         if (!useMask) {
             uni_vpcmpeqd(vReadMask, vReadMask, vReadMask);
         }
@@ -192,7 +192,7 @@ void JitKernelBase::gatherdd(const Xbyak::Ymm& v_dst,
     OPENVINO_ASSERT(v_dst.getIdx() != vSrcShift.getIdx() && v_dst.getIdx() != vReadMask.getIdx() &&
                         vSrcShift.getIdx() != vReadMask.getIdx(),
                     "Any pair of the index, mask, or destination registers cannot be the same.");
-    if (m_cpu.has(Xbyak::util::Cpu::tAVX2)) {
+    if (isValidIsa(x64::avx2)) {
         if (!useMask) {
             uni_vpcmpeqd(vReadMask, vReadMask, vReadMask);
         }
@@ -207,7 +207,7 @@ void JitKernelBase::gatherdd(const Xbyak::Ymm& v_dst,
 }
 
 void JitKernelBase::uni_vpbroadcastq(const Xbyak::Xmm& x, const Xbyak::Operand& op) {
-    if (m_cpu.has(Xbyak::util::Cpu::tAVX2)) {
+    if (isValidIsa(x64::avx2)) {
         vpbroadcastq(x, op);
     } else {
         OPENVINO_THROW("Not defined behavior for instruction 'uni_vpbroadcastq' in SSE/AVX only set.");
@@ -215,7 +215,7 @@ void JitKernelBase::uni_vpbroadcastq(const Xbyak::Xmm& x, const Xbyak::Operand& 
 }
 
 void JitKernelBase::uni_vpbroadcastd(const Xbyak::Xmm& x, const Xbyak::Operand& op) {
-    if (m_cpu.has(Xbyak::util::Cpu::tAVX2)) {
+    if (isValidIsa(x64::avx2)) {
         vpbroadcastd(x, op);
     } else {
         OPENVINO_THROW("Not defined behavior for instruction 'uni_vpbroadcastd' in SSE/AVX only set.");
@@ -223,7 +223,7 @@ void JitKernelBase::uni_vpbroadcastd(const Xbyak::Xmm& x, const Xbyak::Operand& 
 }
 
 void JitKernelBase::uni_vpbroadcastd(const Xbyak::Ymm& x, const Xbyak::Operand& op) {
-    if (m_cpu.has(Xbyak::util::Cpu::tAVX2)) {
+    if (isValidIsa(x64::avx2)) {
         vpbroadcastd(x, op);
     } else {
         OPENVINO_THROW("Not defined behavior for instruction 'uni_vpbroadcastd' in SSE/AVX only set.");
@@ -233,7 +233,7 @@ void JitKernelBase::uni_vpbroadcastd(const Xbyak::Ymm& x, const Xbyak::Operand& 
 void JitKernelBase::uni_vroundpd(const Xbyak::Xmm& v_dst, const Xbyak::Operand& op, const uint8_t imm) {
     if (isValidIsa(x64::avx512_core)) {
         vrndscalepd(v_dst, op, imm & 0x3);
-    } else if (m_cpu.has(Xbyak::util::Cpu::tAVX2)) {
+    } else if (isValidIsa(x64::avx2)) {
         vroundpd(v_dst, op, imm);
     } else {
         OPENVINO_THROW("Not defined behavior for instruction 'uni_vroundpd' in SSE/AVX only set.");
@@ -241,7 +241,7 @@ void JitKernelBase::uni_vroundpd(const Xbyak::Xmm& v_dst, const Xbyak::Operand& 
 }
 
 void JitKernelBase::uni_vcvtdq2pd(const Xbyak::Xmm& v_dst, const Xbyak::Operand& op) {
-    if (m_cpu.has(Xbyak::util::Cpu::tAVX2)) {
+    if (isValidIsa(x64::avx2)) {
         vcvtdq2pd(v_dst, op);
     } else {
         OPENVINO_THROW("Not defined behavior for instruction 'uni_vcvtdq2pd' in SSE/AVX only set.");
@@ -249,7 +249,7 @@ void JitKernelBase::uni_vcvtdq2pd(const Xbyak::Xmm& v_dst, const Xbyak::Operand&
 }
 
 void JitKernelBase::uni_vcvtpd2dq(const Xbyak::Xmm& v_dst, const Xbyak::Operand& op) {
-    if (m_cpu.has(Xbyak::util::Cpu::tAVX2)) {
+    if (isValidIsa(x64::avx2)) {
         vcvtpd2dq(v_dst, op);
     } else {
         OPENVINO_THROW("Not defined behavior for instruction 'uni_vcvtpd2dq' in SSE/AVX only set.");
@@ -257,7 +257,7 @@ void JitKernelBase::uni_vcvtpd2dq(const Xbyak::Xmm& v_dst, const Xbyak::Operand&
 }
 
 void JitKernelBase::uni_vpmovzxdq(const Xbyak::Xmm& v_dst, const Xbyak::Operand& op) {
-    if (m_cpu.has(Xbyak::util::Cpu::tAVX2)) {
+    if (isValidIsa(x64::avx2)) {
         vpmovzxdq(v_dst, op);
     } else {
         OPENVINO_THROW("Not defined behavior for instruction 'uni_vpmovzxdq' in SSE/AVX only set.");
@@ -268,7 +268,7 @@ void JitKernelBase::uni_vshufpd(const Xbyak::Xmm& v_dst,
                                 const Xbyak::Xmm& v_src,
                                 const Xbyak::Operand& op,
                                 uint8_t imm) {
-    if (m_cpu.has(Xbyak::util::Cpu::tAVX2)) {
+    if (isValidIsa(x64::avx2)) {
         vshufpd(v_dst, v_src, op, imm);
     } else {
         OPENVINO_THROW("Not defined behavior for instruction 'uni_vshufpd' in SSE/AVX only set.");
@@ -527,7 +527,7 @@ void JitKernelBase::memMovDD(const Xbyak::Reg64& rDst,
                              const bool useMask,
                              const bool zeroFill) {
     Xbyak::Label lEnd;
-    if (m_cpu.has(Xbyak::util::Cpu::tAVX2)) {
+    if (isValidIsa(x64::avx2)) {
         auto vAux = RegistersPool::Reg<Xbyak::Ymm>(registersPool);
         gatherdd(vAux, rSrc, vSrcShift, vReadMask, useMask, zeroFill);
         store(ptr[rDst], vAux, rToStoreNum, sizeof(int));

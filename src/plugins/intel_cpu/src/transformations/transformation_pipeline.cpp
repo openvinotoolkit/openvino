@@ -69,7 +69,6 @@
 #include "openvino/op/fake_quantize.hpp"
 #include "openvino/op/gated_residual.hpp"
 #include "openvino/op/group_conv.hpp"
-#include "openvino/op/group_normalization.hpp"
 #include "openvino/op/grouped_matmul.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/max_pool.hpp"
@@ -81,7 +80,6 @@
 #if !defined(OPENVINO_ARCH_RISCV64)
 #    include "openvino/op/softmax.hpp"
 #endif
-#include "openvino/op/squeeze.hpp"
 #include "openvino/op/swish.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/util/attr_types.hpp"
@@ -270,6 +268,8 @@
 #if defined(OPENVINO_ARCH_X86_64)
 #    include "low_precision/convolution.hpp"
 #    include "low_precision/recurrent_cell.hpp"
+#    include "openvino/op/group_normalization.hpp"
+#    include "openvino/op/squeeze.hpp"
 #    include "openvino/op/unsqueeze.hpp"
 #    include "snippets/op/subgraph.hpp"
 #    include "transformations/op_conversions/convert_divide.hpp"

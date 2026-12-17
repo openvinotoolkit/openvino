@@ -45,7 +45,6 @@
 #include "openvino/op/util/attr_types.hpp"
 #include "openvino/op/util/avg_pool_base.hpp"
 #include "openvino/op/util/max_pool_base.hpp"
-#include "openvino/runtime/system_conf.hpp"
 #include "post_ops.hpp"
 #include "shape_inference/shape_inference_cpu.hpp"
 #include "utils/general_utils.h"
@@ -54,6 +53,8 @@
 
 #if defined(OPENVINO_ARCH_X86_64)
 #    include <cpu/x64/cpu_isa_traits.hpp>
+
+#    include "openvino/runtime/system_conf.hpp"
 #endif
 
 #if defined(OV_CPU_WITH_ACL)
