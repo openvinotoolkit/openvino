@@ -270,8 +270,6 @@
 #if defined(OPENVINO_ARCH_X86_64)
 #    include "low_precision/convolution.hpp"
 #    include "low_precision/recurrent_cell.hpp"
-#    include "openvino/op/group_normalization.hpp"
-#    include "openvino/op/squeeze.hpp"
 #    include "openvino/op/unsqueeze.hpp"
 #    include "snippets/op/subgraph.hpp"
 #    include "transformations/op_conversions/convert_divide.hpp"
