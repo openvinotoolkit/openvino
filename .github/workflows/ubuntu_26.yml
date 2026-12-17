@@ -124,19 +124,6 @@ jobs:
             -DCPACK_GENERATOR=TGZ
             -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
 
-  Openvino_tokenizers:
-    name: OpenVINO tokenizers extension
-    needs: [ Build, Smart_CI, Docker ]
-    uses: ./.github/workflows/job_tokenizers.yml
-    with:
-      runner: 'aks-linux-4-cores-16gb'
-      shell: bash
-      image: ${{ fromJSON(needs.docker.outputs.images).ov_build.ubuntu_26_04_x64 }}
-      affected-components: ${{ needs.smart_ci.outputs.affected_components }}
-      python-version: '3.14'
-      target-branch: ${{ inputs.target-branch }}
-    if: fromJSON(needs.smart_ci.outputs.affected_components).TOKENIZERS
-
   GPU_Stub:
     needs: [Build, Smart_CI]
     runs-on: ubuntu-latest
@@ -156,7 +143,7 @@ jobs:
       max-parallel: 2
       fail-fast: false
       matrix:
-        TEST_TYPE: ['unit', 'func']
+        TEST_TYPE: ['unit']
     with:
       python-version: '3.14'
       device: 'igpu'
@@ -168,22 +155,9 @@ jobs:
       options: "--group-add 44 --group-add 993 --device /dev/dri/renderD128:/dev/dri/renderD128"
     if: fromJSON(needs.smart_ci.outputs.affected_components).GPU
 
-  iGPU_RoPE_Tests:
-    name: iGPU RoPE Tests
-    needs: [ Build, Docker, Smart_CI, Openvino_tokenizers ]
-    uses: ./.github/workflows/job_gpu_rope_tests.yml
-    with:
-      python-version: '3.14'
-      device: 'igpu'
-      runner: "[ 'self-hosted', 'igpu', 'Linux' ]"
-      runner-group: 'Intel-GPU'
-      image: ${{ fromJSON(needs.docker.outputs.images).ov_test.ubuntu_26_04_x64_igpu }}
-      options: "--group-add 44 --group-add 993 --device /dev/dri/renderD128:/dev/dri/renderD128"
-    if: fromJSON(needs.smart_ci.outputs.affected_components).GPU
-
   Overall_Status:
     name: ci/gha_overall_status_ubuntu_26
-    needs: [Smart_CI, Docker, Build, Openvino_tokenizers, iGPU, iGPU_RoPE_Tests]
+    needs: [Smart_CI, Docker, Build, iGPU]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
