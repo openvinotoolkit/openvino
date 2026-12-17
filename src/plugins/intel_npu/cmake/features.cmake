@@ -8,4 +8,4 @@ ov_dependent_option(ENABLE_INTEL_NPU_PROTOPIPE "Enable Intel NPU Protopipe tool"
 
 ov_option(ENABLE_INTEL_NPU_COMPILER "Enable download of Intel NPU Compiler library" ${BUILD_SHARED_LIBS})
 
-ov_option(ENABLE_INTEL_NPU_DSL "Enable the DSL model path of the NPU plugin (src/plugin/dsl)" OFF)
+ov_option(ENABLE_INTEL_NPU_MEGAKERNEL "Enable the megakernel model path of the NPU plugin (src/plugin/megakernel)" OFF)

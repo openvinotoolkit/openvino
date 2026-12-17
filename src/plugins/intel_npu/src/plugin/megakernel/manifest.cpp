@@ -2,22 +2,22 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "dsl/manifest.hpp"
+#include "megakernel/manifest.hpp"
 
 #include <algorithm>
 #include <set>
 
-#include "dsl/json.hpp"
+#include "megakernel/json.hpp"
 #include "openvino/core/except.hpp"
 
-namespace intel_npu::dsl {
+namespace intel_npu::megakernel {
 
 namespace {
 
 using json::value;
 
 [[noreturn]] void bad(const std::string& field, const std::string& what) {
-    OPENVINO_THROW("DSL: model.json: ", field, ": ", what);
+    OPENVINO_THROW("Megakernel: model.json: ", field, ": ", what);
 }
 
 // The json reader throws std::runtime_error; the caller wants the field in the message.
@@ -499,4 +499,4 @@ Manifest parseManifest(const std::string& source) {
     return m;
 }
 
-}  // namespace intel_npu::dsl
+}  // namespace intel_npu::megakernel

@@ -5,18 +5,18 @@
 // parseManifest() on the model.json of a package: what it reads, and that each thing the plugin cannot run is refused
 // by the field's name. These tests run on the host with no NPU.
 
-#include "dsl/manifest.hpp"
+#include "megakernel/manifest.hpp"
 
 #include <gtest/gtest.h>
 
-#include "dsl_test_utils.hpp"
+#include "megakernel_test_utils.hpp"
 
-namespace intel_npu::dsl::test {
+namespace intel_npu::megakernel::test {
 namespace {
 
 using ::testing::HasSubstr;
 
-TEST(DslManifest, ReadsTheFixture) {
+TEST(MegakernelManifest, ReadsTheFixture) {
     const Manifest m = parseManifest(fixtureJson());
     EXPECT_EQ(m.name, "tiny");
     EXPECT_EQ(m.deviceKey, "5010");
@@ -67,7 +67,7 @@ TEST(DslManifest, ReadsTheFixture) {
     EXPECT_EQ(m.package.layers.size(), 2u);
 }
 
-TEST(DslManifest, ConstantConfigFieldsAreKept) {
+TEST(MegakernelManifest, ConstantConfigFieldsAreKept) {
     const Manifest m = parseManifest(fixtureJson());
     ASSERT_EQ(m.decode.config.size(), 5u);
     EXPECT_TRUE(m.decode.config[4].hasValue);
@@ -76,7 +76,7 @@ TEST(DslManifest, ConstantConfigFieldsAreKept) {
     EXPECT_EQ(m.prefill.config[3].value, 2u);
 }
 
-TEST(DslManifest, FirstKernelBarrierIsRequired) {
+TEST(MegakernelManifest, FirstKernelBarrierIsRequired) {
     // A package without it would give the NPU compiler every barrier and the kernels' own barrier writes would be dropped.
     const auto without = replaceFirst(fixtureJson(), R"(,"first_kernel_barrier":12)", "");
     const auto message = refusal([&] {
@@ -86,7 +86,7 @@ TEST(DslManifest, FirstKernelBarrierIsRequired) {
     EXPECT_THAT(message, HasSubstr("missing"));
 }
 
-TEST(DslManifest, FirstKernelBarrierRange) {
+TEST(MegakernelManifest, FirstKernelBarrierRange) {
     const auto with = [](const std::string& value) {
         return replaceFirst(fixtureJson(), R"("first_kernel_barrier":12)", R"("first_kernel_barrier":)" + value);
     };
@@ -97,7 +97,7 @@ TEST(DslManifest, FirstKernelBarrierRange) {
     EXPECT_THAT(refusal([&] { parseManifest(with("\"12\"")); }), HasSubstr("first_kernel_barrier"));
 }
 
-TEST(DslManifest, ALogitsHeadSmallerThanTheVocabularyIsRead) {
+TEST(MegakernelManifest, ALogitsHeadSmallerThanTheVocabularyIsRead) {
     const auto partial = replaceFirst(fixtureJson(), R"("max_tokens":16})", R"("max_tokens":16,"logits_rows":4})");
     const auto narrow = replaceAll(partial, R"("bytes":32})", R"("bytes":16})");
     // the kv column also says "bytes":32 but is followed by ",": only the logits params end the object there
@@ -113,9 +113,9 @@ struct Refused {
     const char* mentions;  // the message names this
 };
 
-class DslManifestRefused : public ::testing::TestWithParam<Refused> {};
+class MegakernelManifestRefused : public ::testing::TestWithParam<Refused> {};
 
-TEST_P(DslManifestRefused, ByTheNameOfTheField) {
+TEST_P(MegakernelManifestRefused, ByTheNameOfTheField) {
     const auto& c = GetParam();
     const auto json = replaceFirst(fixtureJson(), c.from, c.to);
     EXPECT_THAT(refusal([&] { parseManifest(json); }), HasSubstr(c.mentions)) << c.what;
@@ -123,7 +123,7 @@ TEST_P(DslManifestRefused, ByTheNameOfTheField) {
 
 INSTANTIATE_TEST_SUITE_P(
     Fields,
-    DslManifestRefused,
+    MegakernelManifestRefused,
     ::testing::Values(
         Refused{"another format", R"("npudsl-model")", R"("other")", "format"},
         Refused{"another version", R"("version":1)", R"("version":2)", "version"},
@@ -148,10 +148,10 @@ INSTANTIATE_TEST_SUITE_P(
         Refused{"a package file outside the directory", R"("index":"index.txt")", R"("index":"../index.txt")", "unsafe or duplicate file name"},
         Refused{"an alignment that is not a power of two", R"("alignment":64)", R"("alignment":48)", "power of two"}));
 
-TEST(DslManifest, NotJsonAtAll) {
+TEST(MegakernelManifest, NotJsonAtAll) {
     EXPECT_THAT(refusal([] { parseManifest("this is not json"); }), HasSubstr("document"));
     EXPECT_THAT(refusal([] { parseManifest("[]"); }), HasSubstr("must be an object"));
 }
 
 }  // namespace
-}  // namespace intel_npu::dsl::test
+}  // namespace intel_npu::megakernel::test

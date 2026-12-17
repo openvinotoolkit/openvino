@@ -144,18 +144,18 @@ set(OV_NPU_UNIT_TEST_SOURCES
     ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/npuw/partitioning/traits.hpp
 )
 
-# The tests of the DSL model path (src/plugin/dsl); they are part of the target only when the plugin has that path.
-set(OV_NPU_DSL_UNIT_TEST_SOURCES
-    ${CMAKE_CURRENT_LIST_DIR}/npu/dsl/dsl_test_utils.hpp
-    ${CMAKE_CURRENT_LIST_DIR}/npu/dsl/kv_pool_test.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/npu/dsl/manifest_test.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/npu/dsl/package_test.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/npu/dsl/session_test.cpp
+# The tests of the megakernel model path (src/plugin/megakernel); they are part of the target only when the plugin has that path.
+set(OV_NPU_MEGAKERNEL_UNIT_TEST_SOURCES
+    ${CMAKE_CURRENT_LIST_DIR}/npu/megakernel/megakernel_test_utils.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/npu/megakernel/kv_pool_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/npu/megakernel/manifest_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/npu/megakernel/package_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/npu/megakernel/session_test.cpp
 )
 
 set(OV_NPU_UNIT_TEST_CHECK_SOURCES_EXCLUDE_FILES)
-if(ENABLE_INTEL_NPU_DSL)
-    list(APPEND OV_NPU_UNIT_TEST_SOURCES ${OV_NPU_DSL_UNIT_TEST_SOURCES})
+if(ENABLE_INTEL_NPU_MEGAKERNEL)
+    list(APPEND OV_NPU_UNIT_TEST_SOURCES ${OV_NPU_MEGAKERNEL_UNIT_TEST_SOURCES})
 else()
-    list(APPEND OV_NPU_UNIT_TEST_CHECK_SOURCES_EXCLUDE_FILES ${OV_NPU_DSL_UNIT_TEST_SOURCES})
+    list(APPEND OV_NPU_UNIT_TEST_CHECK_SOURCES_EXCLUDE_FILES ${OV_NPU_MEGAKERNEL_UNIT_TEST_SOURCES})
 endif()

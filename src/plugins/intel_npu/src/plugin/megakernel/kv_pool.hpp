@@ -12,7 +12,7 @@
 
 #include "openvino/core/except.hpp"
 
-namespace intel_npu::dsl {
+namespace intel_npu::megakernel {
 
 // The memory of a paged KV cache: every layer's cache is a list of pages, added as the context grows. A page is the K
 // of its positions followed by the V of them, in one device-contiguous block, zeroed when added (a masked lane must be
@@ -50,7 +50,7 @@ public:
     void ensure(std::uint64_t positions) {
         const std::uint64_t need = (positions + m_page - 1) / m_page;
         OPENVINO_ASSERT(need <= m_maxPages,
-                        "DSL: KV cache: ",
+                        "Megakernel: KV cache: ",
                         positions,
                         " positions need ",
                         need,
@@ -67,7 +67,7 @@ public:
                 std::uint8_t* k = run + i * pageBytes;
                 const std::uint64_t address = m_view(k);
                 OPENVINO_ASSERT(address != 0 && m_view(k + m_kBytes) == address + m_kBytes,
-                                "DSL: KV cache: no contiguous device view of a page");
+                                "Megakernel: KV cache: no contiguous device view of a page");
                 m_publish(layer, m_pages[layer] + i, address);
             }
             m_pages[layer] = need;
@@ -94,4 +94,4 @@ private:
     std::vector<std::pair<std::uint8_t*, std::uint64_t>> m_runs;
 };
 
-}  // namespace intel_npu::dsl
+}  // namespace intel_npu::megakernel

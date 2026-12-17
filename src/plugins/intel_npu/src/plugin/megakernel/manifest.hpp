@@ -10,7 +10,7 @@
 #include <string>
 #include <vector>
 
-namespace intel_npu::dsl {
+namespace intel_npu::megakernel {
 
 // Where a kernel parameter gets its memory from.
 enum class ParamRole {
@@ -86,7 +86,7 @@ struct PackageDesc {
     std::vector<std::string> layers;
 };
 
-// The model.json of a package (npu_dsl/fused/model_manifest.py), validated. Only what a language model with a prefill
+// The model.json of a package (written by the package exporter of the npu_dsl repository), validated. Only what a language model with a prefill
 // and a decode kernel, one layer table and a paged KV cache needs; anything else is refused by name.
 struct Manifest {
     std::string name;
@@ -129,4 +129,4 @@ struct Manifest {
 // Throws (naming the field) when the text is not a manifest this plugin can run.
 Manifest parseManifest(const std::string& text);
 
-}  // namespace intel_npu::dsl
+}  // namespace intel_npu::megakernel

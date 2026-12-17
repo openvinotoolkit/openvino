@@ -6,15 +6,15 @@
 
 #include <memory>
 
-#include "dsl/package.hpp"
+#include "megakernel/package.hpp"
 #include "openvino/runtime/iplugin.hpp"
 #include "openvino/runtime/icompiled_model.hpp"
 
-namespace intel_npu::dsl {
+namespace intel_npu::megakernel {
 
-// Selects the DSL path: a model package directory of the npu_dsl compiler, run on the plugin's own device instead of NPUW
+// Selects the megakernel path: a model package directory (decode and prefill kernels, weights, model.json), run on the plugin's own device instead of NPUW
 // and the NPU compiler.
-constexpr const char* package_key = "DSL_PACKAGE";
+constexpr const char* package_key = "MEGAKERNEL_PACKAGE";
 
 // A package loaded on the device: the kernels and weights that its infer requests share. Each request has a session of
 // its own on it.
@@ -25,13 +25,13 @@ public:
                   const ov::AnyMap& properties);
 
     void export_model(std::ostream&) const override {
-        OPENVINO_THROW_NOT_IMPLEMENTED("DSL: export_model");
+        OPENVINO_THROW_NOT_IMPLEMENTED("Megakernel: export_model");
     }
     std::shared_ptr<const ov::Model> get_runtime_model() const override {
         return m_model;
     }
     void set_property(const ov::AnyMap&) override {
-        OPENVINO_THROW_NOT_IMPLEMENTED("DSL: set_property on a compiled model");
+        OPENVINO_THROW_NOT_IMPLEMENTED("Megakernel: set_property on a compiled model");
     }
     ov::Any get_property(const std::string& name) const override;
 
@@ -47,4 +47,4 @@ private:
     std::shared_ptr<Package> m_package;
 };
 
-}  // namespace intel_npu::dsl
+}  // namespace intel_npu::megakernel

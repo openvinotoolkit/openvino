@@ -14,7 +14,7 @@
 #include <utility>
 #include <vector>
 
-namespace intel_npu::dsl::json {
+namespace intel_npu::megakernel::json {
 
 class value {
 public:
@@ -255,4 +255,4 @@ inline value value::parse(const std::string & text) {
     return parser(text).document();
 }
 
-} // namespace intel_npu::dsl::json
+} // namespace intel_npu::megakernel::json

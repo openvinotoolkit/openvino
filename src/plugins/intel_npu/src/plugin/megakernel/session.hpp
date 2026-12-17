@@ -10,13 +10,13 @@
 #include <memory>
 #include <vector>
 
-#include "dsl/contracts/table/kv_directory.hpp"
-#include "dsl/contracts/table/table_contract.hpp"
-#include "dsl/graph_launcher.hpp"
-#include "dsl/kv_pool.hpp"
-#include "dsl/package.hpp"
+#include "megakernel/contracts/table/kv_directory.hpp"
+#include "megakernel/contracts/table/table_contract.hpp"
+#include "megakernel/graph_launcher.hpp"
+#include "megakernel/kv_pool.hpp"
+#include "megakernel/package.hpp"
 
-namespace intel_npu::dsl {
+namespace intel_npu::megakernel {
 
 // One conversation on a package: its KV cache, the state the kernels address, its position. It launches the kernels
 // the contract (contracts/table/table_contract.hpp) asks for, one at a time under the package's lock, and takes itself out of use when
@@ -66,4 +66,4 @@ private:
     bool m_failed = false;  // a launch failed after the state moved on: the session must be reset
 };
 
-}  // namespace intel_npu::dsl
+}  // namespace intel_npu::megakernel

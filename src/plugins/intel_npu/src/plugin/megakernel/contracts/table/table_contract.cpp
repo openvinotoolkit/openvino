@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "dsl/contracts/table/table_contract.hpp"
+#include "megakernel/contracts/table/table_contract.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -11,7 +11,7 @@
 #include "openvino/core/except.hpp"
 #include "openvino/core/type/float16.hpp"
 
-namespace intel_npu::dsl {
+namespace intel_npu::megakernel {
 
 namespace {
 
@@ -119,7 +119,7 @@ void TableContract::validate(std::size_t n) const {
     const BoundKernel& kernel = m_kernels[kernelFor(n)];
     if (const auto* ids = kernel.desc->ioBind("tokens")) {
         OPENVINO_ASSERT(n <= ids->bytes / 4,
-                        "DSL: ",
+                        "Megakernel: ",
                         n,
                         " tokens exceed the token buffer of the ",
                         kernel.desc->name,
@@ -156,7 +156,7 @@ void TableContract::verifyStatus(std::size_t kernel) const {
     for (std::uint32_t w = 0; w < m.workers; ++w) {
         const std::uint32_t* s = m_kernels[kernel].status + w * stride;
         OPENVINO_ASSERT(s[0] == m.statusOk,
-                        "DSL: ",
+                        "Megakernel: ",
                         m_kernels[kernel].desc->name,
                         ": SHAVE ",
                         w,
@@ -179,8 +179,8 @@ void TableContract::readLogits(float* logits) const {
         std::memcpy(logits, src, rows * sizeof(float));
     }
     for (std::size_t i = 0; i < rows; ++i) {
-        OPENVINO_ASSERT(std::isfinite(logits[i]), "DSL: nonfinite logit at index ", i);
+        OPENVINO_ASSERT(std::isfinite(logits[i]), "Megakernel: nonfinite logit at index ", i);
     }
 }
 
-}  // namespace intel_npu::dsl
+}  // namespace intel_npu::megakernel

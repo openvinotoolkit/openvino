@@ -11,16 +11,16 @@
 #include <cmath>
 #include <limits>
 
-#include "dsl_test_utils.hpp"
+#include "megakernel_test_utils.hpp"
 
-namespace intel_npu::dsl::test {
+namespace intel_npu::megakernel::test {
 namespace {
 
 using ::testing::HasSubstr;
 
 constexpr const char* kNoException = "<no exception>";
 
-class DslSession : public ::testing::Test {
+class MegakernelSession : public ::testing::Test {
 protected:
     void SetUp() override {
         loaded = load(dir);
@@ -56,14 +56,14 @@ protected:
 
 // ---- what the session builds
 
-TEST_F(DslSession, StartsAtPositionZero) {
+TEST_F(MegakernelSession, StartsAtPositionZero) {
     EXPECT_EQ(session->position(), 0u);
     EXPECT_TRUE(session->canRewindTo(0));
     EXPECT_FALSE(session->canRewindTo(1));
     EXPECT_TRUE(device().launches.empty()) << "creating a session launches nothing";
 }
 
-TEST_F(DslSession, TheLayerTablePointsAtTheWeightsAndTheStateOfEveryLayer) {
+TEST_F(MegakernelSession, TheLayerTablePointsAtTheWeightsAndTheStateOfEveryLayer) {
     step(1, 0);
     const auto& table = lastLaunch().table;
     ASSERT_EQ(table.size(), kTableWords);
@@ -80,7 +80,7 @@ TEST_F(DslSession, TheLayerTablePointsAtTheWeightsAndTheStateOfEveryLayer) {
         << "each layer has its own page directory";
 }
 
-TEST_F(DslSession, TheKernelParametersAreTheConfigBlockThenTheManifestOrderThenTheStatus) {
+TEST_F(MegakernelSession, TheKernelParametersAreTheConfigBlockThenTheManifestOrderThenTheStatus) {
     // the mock reads params 0, 1, 4 (tokens, prefill) and the last two: a launch with another layout would read garbage
     step(1, 0);
     step(3, 1);
@@ -91,7 +91,7 @@ TEST_F(DslSession, TheKernelParametersAreTheConfigBlockThenTheManifestOrderThenT
 
 // ---- steps
 
-TEST_F(DslSession, OneTokenGoesThroughTheDecodeKernelAndSeveralThroughThePrefillKernel) {
+TEST_F(MegakernelSession, OneTokenGoesThroughTheDecodeKernelAndSeveralThroughThePrefillKernel) {
     step(1, 0);
     EXPECT_EQ(lastLaunch().kernel, "decode");
     step(4, 1);
@@ -103,7 +103,7 @@ TEST_F(DslSession, OneTokenGoesThroughTheDecodeKernelAndSeveralThroughThePrefill
     EXPECT_EQ(session->position(), 8u);
 }
 
-TEST_F(DslSession, TheConfigWordsCarryTheStep) {
+TEST_F(MegakernelSession, TheConfigWordsCarryTheStep) {
     const std::vector<std::uint32_t> one{5};
     session->fill(one.data(), 1, 0);
     auto config = lastLaunch().config;
@@ -128,7 +128,7 @@ TEST_F(DslSession, TheConfigWordsCarryTheStep) {
     EXPECT_EQ(config[kModeWord], 2u) << "a constant of the prefill kernel";
 }
 
-TEST_F(DslSession, EvalReturnsTheLogitsTheKernelWrote) {
+TEST_F(MegakernelSession, EvalReturnsTheLogitsTheKernelWrote) {
     std::vector<float> logits(kVocab, -1.0f);
     const std::vector<std::uint32_t> one{3};
     session->eval(one.data(), 1, 0, logits.data());
@@ -136,7 +136,7 @@ TEST_F(DslSession, EvalReturnsTheLogitsTheKernelWrote) {
     EXPECT_EQ(session->position(), 1u);
 }
 
-TEST(DslSessionLogits, AnF16LogitsBufferIsConverted) {
+TEST(MegakernelSessionLogits, AnF16LogitsBufferIsConverted) {
     TempPackage dir(replaceAll(fixtureJson(), R"("dtype":"f32","bytes":32)", R"("dtype":"f16","bytes":16)"));
     auto loaded = load(dir);
     loaded.device->logitsAsF16 = true;
@@ -147,7 +147,7 @@ TEST(DslSessionLogits, AnF16LogitsBufferIsConverted) {
     EXPECT_EQ(logits, loaded.device->logits);
 }
 
-TEST_F(DslSession, TheTokenBufferHoldsTheTokensOfThePrefillStep) {
+TEST_F(MegakernelSession, TheTokenBufferHoldsTheTokensOfThePrefillStep) {
     const std::vector<std::uint32_t> tokens{7, 6, 5};
     session->fill(tokens.data(), 3, 0);
     EXPECT_EQ(lastLaunch().tokens, (std::vector<std::uint32_t>{7, 6, 5, 0}));
@@ -155,7 +155,7 @@ TEST_F(DslSession, TheTokenBufferHoldsTheTokensOfThePrefillStep) {
 
 // ---- the KV cache
 
-TEST_F(DslSession, KvPagesAreAddedAsTheContextGrows) {
+TEST_F(MegakernelSession, KvPagesAreAddedAsTheContextGrows) {
     step(4, 0);  // positions 0..3: page 0
     const auto first = lastLaunch();
     for (std::size_t layer = 0; layer < kLayers; ++layer) {
@@ -173,7 +173,7 @@ TEST_F(DslSession, KvPagesAreAddedAsTheContextGrows) {
     EXPECT_NE(pageAddress(directory(0, first), 0), pageAddress(directory(0, first), 1));
 }
 
-TEST_F(DslSession, APageIsZeroedAndItsKAndVAreOneBlock) {
+TEST_F(MegakernelSession, APageIsZeroedAndItsKAndVAreOneBlock) {
     step(1, 0);
     const auto* dirOfLayer = directory(0, lastLaunch());
     const auto k = pageAddress(dirOfLayer, 0);
@@ -184,7 +184,7 @@ TEST_F(DslSession, APageIsZeroedAndItsKAndVAreOneBlock) {
     EXPECT_EQ(device().hostPointer(k + 16), host + 16) << "the V of a page follows its K";
 }
 
-TEST_F(DslSession, TheContextEndsWhereTheDirectoryEnds) {
+TEST_F(MegakernelSession, TheContextEndsWhereTheDirectoryEnds) {
     for (std::size_t pos = 0; pos < kMaxSeq; pos += 4) {
         step(4, pos);
     }
@@ -198,7 +198,7 @@ TEST_F(DslSession, TheContextEndsWhereTheDirectoryEnds) {
     }
 }
 
-TEST_F(DslSession, AFailedAllocationOfPagesCanBeRetried) {
+TEST_F(MegakernelSession, AFailedAllocationOfPagesCanBeRetried) {
     device().failAllocationAfter(1);  // the pages of the first layer are allocated, those of the second are not
     EXPECT_THAT(refusal([&] { step(4, 0); }), HasSubstr("out of memory"));
     EXPECT_EQ(session->position(), 0u);
@@ -214,14 +214,14 @@ TEST_F(DslSession, AFailedAllocationOfPagesCanBeRetried) {
 
 // ---- position, seek, reset
 
-TEST_F(DslSession, PositionFollowsTheTokensTheSessionHolds) {
+TEST_F(MegakernelSession, PositionFollowsTheTokensTheSessionHolds) {
     step(4, 0);
     EXPECT_EQ(session->position(), 4u);
     step(1, 4);
     EXPECT_EQ(session->position(), 5u);
 }
 
-TEST_F(DslSession, SeekGoesBackToAPositionTheSessionHolds) {
+TEST_F(MegakernelSession, SeekGoesBackToAPositionTheSessionHolds) {
     step(4, 0);
     step(2, 4);
     EXPECT_TRUE(session->canRewindTo(6));
@@ -236,7 +236,7 @@ TEST_F(DslSession, SeekGoesBackToAPositionTheSessionHolds) {
     EXPECT_EQ(session->position(), 4u);
 }
 
-TEST_F(DslSession, SeekDoesNotGoForward) {
+TEST_F(MegakernelSession, SeekDoesNotGoForward) {
     step(2, 0);
     EXPECT_THAT(refusal([&] { session->seek(3); }), HasSubstr("a seek only goes back"));
     EXPECT_EQ(session->position(), 2u);
@@ -244,7 +244,7 @@ TEST_F(DslSession, SeekDoesNotGoForward) {
     EXPECT_EQ(session->position(), 2u);
 }
 
-TEST_F(DslSession, ResetStartsANewConversationAndZeroesThePages) {
+TEST_F(MegakernelSession, ResetStartsANewConversationAndZeroesThePages) {
     step(4, 0);
     step(2, 4);
     const auto launch = lastLaunch();
@@ -265,7 +265,7 @@ TEST_F(DslSession, ResetStartsANewConversationAndZeroesThePages) {
     EXPECT_EQ(lastLaunch().config[kPositionWord], 0u);
 }
 
-TEST_F(DslSession, TwoSessionsOfOnePackageShareTheWeightsAndNothingElse) {
+TEST_F(MegakernelSession, TwoSessionsOfOnePackageShareTheWeightsAndNothingElse) {
     Session other(loaded.package);
     step(4, 0);
     const std::vector<std::uint32_t> one{1};
@@ -282,7 +282,7 @@ TEST_F(DslSession, TwoSessionsOfOnePackageShareTheWeightsAndNothingElse) {
 
 // ---- what a step refuses
 
-TEST_F(DslSession, AStepThatCannotBeAskedForIsRefusedAndLaunchesNothing) {
+TEST_F(MegakernelSession, AStepThatCannotBeAskedForIsRefusedAndLaunchesNothing) {
     const std::vector<std::uint32_t> good{1, 2};
     const std::vector<std::uint32_t> outside{kVocab, 1};
     const std::vector<std::uint32_t> five{1, 2, 3, 4, 5};
@@ -302,7 +302,7 @@ TEST_F(DslSession, AStepThatCannotBeAskedForIsRefusedAndLaunchesNothing) {
 
 // ---- after a device error
 
-TEST_F(DslSession, ALaunchThatThrowsPoisonsTheSessionAndThePackage) {
+TEST_F(MegakernelSession, ALaunchThatThrowsPoisonsTheSessionAndThePackage) {
     step(2, 0);
     device().launchThrows = true;
     EXPECT_THAT(refusal([&] { step(1, 2); }), HasSubstr("the launch failed"));
@@ -320,7 +320,7 @@ TEST_F(DslSession, ALaunchThatThrowsPoisonsTheSessionAndThePackage) {
     EXPECT_EQ(device().launches.size(), launches) << "nothing was launched after the error";
 }
 
-TEST_F(DslSession, ASHAVEThatDoesNotReportSuccessPoisonsTheSessionOnly) {
+TEST_F(MegakernelSession, ASHAVEThatDoesNotReportSuccessPoisonsTheSessionOnly) {
     device().failingShave = 1;
     EXPECT_THAT(refusal([&] { step(1, 0); }), HasSubstr("SHAVE 1 status 3"));
     EXPECT_EQ(session->position(), 0u);
@@ -334,7 +334,7 @@ TEST_F(DslSession, ASHAVEThatDoesNotReportSuccessPoisonsTheSessionOnly) {
     EXPECT_EQ(refusal([&] { fresh.fill(one.data(), 1, 0); }), kNoException) << "another session still runs";
 }
 
-TEST_F(DslSession, ANonFiniteLogitPoisonsTheSession) {
+TEST_F(MegakernelSession, ANonFiniteLogitPoisonsTheSession) {
     device().logits[3] = std::numeric_limits<float>::quiet_NaN();
     std::vector<float> logits(kVocab);
     const std::vector<std::uint32_t> one{1};
@@ -343,7 +343,7 @@ TEST_F(DslSession, ANonFiniteLogitPoisonsTheSession) {
     EXPECT_THAT(refusal([&] { step(1, 0); }), HasSubstr("poisoned"));
 }
 
-TEST_F(DslSession, AFillIsNotPoisonedByLogitsItDoesNotRead) {
+TEST_F(MegakernelSession, AFillIsNotPoisonedByLogitsItDoesNotRead) {
     device().logits[3] = std::numeric_limits<float>::infinity();
     EXPECT_EQ(refusal([&] { step(1, 0); }), kNoException);
     EXPECT_EQ(session->position(), 1u);
@@ -351,7 +351,7 @@ TEST_F(DslSession, AFillIsNotPoisonedByLogitsItDoesNotRead) {
 
 // ---- memory
 
-TEST_F(DslSession, ASessionReleasesItsMemory) {
+TEST_F(MegakernelSession, ASessionReleasesItsMemory) {
     step(4, 0);
     step(1, 4);  // KV pages in two runs
     EXPECT_GT(device().liveAllocations(), baseline);
@@ -359,7 +359,7 @@ TEST_F(DslSession, ASessionReleasesItsMemory) {
     EXPECT_EQ(device().liveAllocations(), baseline);
 }
 
-TEST_F(DslSession, ASessionThatCannotBeCreatedReleasesWhatItAllocated) {
+TEST_F(MegakernelSession, ASessionThatCannotBeCreatedReleasesWhatItAllocated) {
     session.reset();
     ASSERT_EQ(device().liveAllocations(), baseline);
     int failures = 0;
@@ -381,4 +381,4 @@ TEST_F(DslSession, ASessionThatCannotBeCreatedReleasesWhatItAllocated) {
 }
 
 }  // namespace
-}  // namespace intel_npu::dsl::test
+}  // namespace intel_npu::megakernel::test

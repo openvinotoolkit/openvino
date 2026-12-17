@@ -8,15 +8,15 @@
 
 #include "openvino/op/op.hpp"
 
-namespace intel_npu::dsl {
+namespace intel_npu::megakernel {
 
 // The type name is the <CustomLayer name> of the kernel's XML and the op's unique id for the NPU compiler.
-inline constexpr const char* kKernelOpName = "DslKernel";
+inline constexpr const char* kKernelOpName = "PrebuiltKernel";
 
-// The op a DSL kernel is launched through: one u8 input (the kernel's control block), one u8 output of the input's
+// The op a prebuilt kernel is launched through: one u8 input (the kernel's control block), one u8 output of the input's
 // shape. It has no attributes on purpose: the compiler appends every scalar attribute to the kernel parameters before
 // the tile and SHAVE counts and the DMA release descriptors, which the kernel wrapper reads at fixed offsets.
-class DslKernel : public ov::op::Op {
+class PrebuiltKernel : public ov::op::Op {
 public:
     // OPENVINO_OP(kKernelOpName) with the precomputed hash of the type info cleared. The NPU compiler beside the
     // runtime looks the type up by the hash algorithm it was built with; with no hash stored every OpenVINO computes
@@ -35,8 +35,8 @@ public:
         return get_type_info_static();
     }
 
-    DslKernel() = default;
-    explicit DslKernel(const ov::OutputVector& args) : Op(args) {
+    PrebuiltKernel() = default;
+    explicit PrebuiltKernel(const ov::OutputVector& args) : Op(args) {
         constructor_validate_and_infer_types();
     }
     void validate_and_infer_types() override {
@@ -46,8 +46,8 @@ public:
         return true;
     }
     std::shared_ptr<ov::Node> clone_with_new_inputs(const ov::OutputVector& args) const override {
-        return std::make_shared<DslKernel>(args);
+        return std::make_shared<PrebuiltKernel>(args);
     }
 };
 
-}  // namespace intel_npu::dsl
+}  // namespace intel_npu::megakernel

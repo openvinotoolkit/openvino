@@ -10,11 +10,11 @@
 #include <memory>
 #include <vector>
 
-#include "dsl/contracts/table/kv_directory.hpp"
-#include "dsl/kv_pool.hpp"
-#include "dsl_test_utils.hpp"
+#include "megakernel/contracts/table/kv_directory.hpp"
+#include "megakernel/kv_pool.hpp"
+#include "megakernel_test_utils.hpp"
 
-namespace intel_npu::dsl::test {
+namespace intel_npu::megakernel::test {
 namespace {
 
 using ::testing::HasSubstr;
@@ -56,7 +56,7 @@ struct PoolFixture {
                 kV};
 };
 
-TEST(DslKvPool, EnsureAddsThePagesCoveringThePositions) {
+TEST(MegakernelKvPool, EnsureAddsThePagesCoveringThePositions) {
     PoolFixture f;
     EXPECT_EQ(f.pool.addLayer(), 0u);
     EXPECT_EQ(f.pool.addLayer(), 1u);
@@ -83,7 +83,7 @@ TEST(DslKvPool, EnsureAddsThePagesCoveringThePositions) {
     EXPECT_EQ(f.added.size(), 4u);
 }
 
-TEST(DslKvPool, AddressesAreThoseOfTheViewAndPagesOfARunFollowEachOther) {
+TEST(MegakernelKvPool, AddressesAreThoseOfTheViewAndPagesOfARunFollowEachOther) {
     PoolFixture f;
     f.pool.addLayer();
     f.pool.ensure(3 * kPageSize);  // three pages of the layer in one allocation
@@ -97,7 +97,7 @@ TEST(DslKvPool, AddressesAreThoseOfTheViewAndPagesOfARunFollowEachOther) {
     EXPECT_GT(f.added[0].address, 0xFFFFFFFFull) << "the high word of an address is carried";
 }
 
-TEST(DslKvPool, TheLimitIsRefusedBeforeAnythingIsAdded) {
+TEST(MegakernelKvPool, TheLimitIsRefusedBeforeAnythingIsAdded) {
     PoolFixture f;
     f.pool.addLayer();
     f.pool.ensure(kPageSize * kMax);  // the last position that fits
@@ -115,7 +115,7 @@ TEST(DslKvPool, TheLimitIsRefusedBeforeAnythingIsAdded) {
     EXPECT_TRUE(g.runs.empty());
 }
 
-TEST(DslKvPool, AViewThatSplitsAPageIsRefused) {
+TEST(MegakernelKvPool, AViewThatSplitsAPageIsRefused) {
     PoolFixture f;
     f.brokenView = true;
     f.pool.addLayer();
@@ -128,7 +128,7 @@ TEST(DslKvPool, AViewThatSplitsAPageIsRefused) {
     EXPECT_EQ(ok.added.size(), 1u);
 }
 
-TEST(DslKvPool, ZeroPagesClearsEveryRunAndKeepsThePagesWhereTheyAre) {
+TEST(MegakernelKvPool, ZeroPagesClearsEveryRunAndKeepsThePagesWhereTheyAre) {
     PoolFixture f;
     f.pool.addLayer();
     f.pool.addLayer();
@@ -150,7 +150,7 @@ TEST(DslKvPool, ZeroPagesClearsEveryRunAndKeepsThePagesWhereTheyAre) {
     EXPECT_EQ(f.added.size(), before.size());
 }
 
-TEST(DslKvPool, ALayerAddedLaterGetsItsPagesOnTheNextEnsure) {
+TEST(MegakernelKvPool, ALayerAddedLaterGetsItsPagesOnTheNextEnsure) {
     PoolFixture f;
     f.pool.addLayer();
     f.pool.ensure(2 * kPageSize);
@@ -162,7 +162,7 @@ TEST(DslKvPool, ALayerAddedLaterGetsItsPagesOnTheNextEnsure) {
     EXPECT_EQ(f.added[3].layer, 1u);
 }
 
-TEST(DslPageDirectory, WritesTheAddressAsLowWordFirst) {
+TEST(MegakernelPageDirectory, WritesTheAddressAsLowWordFirst) {
     std::vector<std::uint32_t> layer0(kMax * 2, 0), layer1(kMax * 2, 0);
     PageDirectory directory;
     EXPECT_EQ(directory.addLayer(layer0.data()), 0u);
@@ -182,4 +182,4 @@ TEST(DslPageDirectory, WritesTheAddressAsLowWordFirst) {
 }
 
 }  // namespace
-}  // namespace intel_npu::dsl::test
+}  // namespace intel_npu::megakernel::test

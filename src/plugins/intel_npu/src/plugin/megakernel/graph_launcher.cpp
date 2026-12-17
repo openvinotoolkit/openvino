@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "dsl/graph_launcher.hpp"
+#include "megakernel/graph_launcher.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -25,7 +25,7 @@
 #    include <dlfcn.h>
 #endif
 
-#include "dsl/kernel_op.hpp"
+#include "megakernel/kernel_op.hpp"
 #include "intel_npu/utils/zero/zero_api.hpp"
 #include "kernel_wrapper_defines.hpp"
 #include "openvino/core/except.hpp"
@@ -37,7 +37,7 @@
 #include "openvino/runtime/intel_npu/remote_properties.hpp"
 #include "openvino/runtime/iremote_context.hpp"
 
-namespace intel_npu::dsl {
+namespace intel_npu::megakernel {
 
 namespace {
 
@@ -60,7 +60,7 @@ std::pair<std::size_t, std::size_t> elfSection32(const std::uint8_t* elf, std::s
                                     "ELF",
                                     4) == 0 &&
                         elf[4] == 1,
-                    "DSL: the kernel is not an ELF32 file");
+                    "Megakernel: the kernel is not an ELF32 file");
     const bool little = elf[5] == 1;
     const std::size_t shoff = rd32(elf + 0x20, little);
     const std::size_t shentsize = rd16(elf + 0x2E, little);
@@ -68,13 +68,13 @@ std::pair<std::size_t, std::size_t> elfSection32(const std::uint8_t* elf, std::s
     const std::size_t shstrndx = rd16(elf + 0x32, little);
     OPENVINO_ASSERT(
         shentsize >= 40 && shnum != 0 && shstrndx < shnum && shoff <= size && shnum * shentsize <= size - shoff,
-        "DSL: the kernel ELF has a broken section table");
+        "Megakernel: the kernel ELF has a broken section table");
     const auto header = [&](std::size_t index) {
         return elf + shoff + index * shentsize;
     };
     const std::size_t strOffset = rd32(header(shstrndx) + 16, little);
     const std::size_t strSize = rd32(header(shstrndx) + 20, little);
-    OPENVINO_ASSERT(strOffset <= size && strSize <= size - strOffset, "DSL: the kernel ELF has a broken string table");
+    OPENVINO_ASSERT(strOffset <= size && strSize <= size - strOffset, "Megakernel: the kernel ELF has a broken string table");
     const std::size_t nameLength = std::strlen(name);
     for (std::size_t i = 0; i < shnum; ++i) {
         const std::size_t nameOffset = rd32(header(i), little);
@@ -88,7 +88,7 @@ std::pair<std::size_t, std::size_t> elfSection32(const std::uint8_t* elf, std::s
         }
         const std::size_t offset = rd32(header(i) + 16, little);
         const std::size_t sectionSize = rd32(header(i) + 20, little);
-        OPENVINO_ASSERT(offset <= size && sectionSize <= size - offset, "DSL: section ", name, " is out of the file");
+        OPENVINO_ASSERT(offset <= size && sectionSize <= size - offset, "Megakernel: section ", name, " is out of the file");
         return {offset, sectionSize};
     }
     return {0, 0};
@@ -96,7 +96,7 @@ std::pair<std::size_t, std::size_t> elfSection32(const std::uint8_t* elf, std::s
 
 void moduleAnchor() {}
 
-// The file of the library this code is in: the NPU compiler loads it as the extension that knows the DslKernel op.
+// The file of the library this code is in: the NPU compiler loads it as the extension that knows the PrebuiltKernel op.
 std::string thisModulePath() {
 #ifdef _WIN32
     HMODULE module = nullptr;
@@ -104,16 +104,16 @@ std::string thisModulePath() {
         GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                            reinterpret_cast<LPCWSTR>(&moduleAnchor),
                            &module),
-        "DSL: cannot find the module of the NPU plugin");
+        "Megakernel: cannot find the module of the NPU plugin");
     std::wstring buffer(32768, L'\0');
     const DWORD length = GetModuleFileNameW(module, buffer.data(), static_cast<DWORD>(buffer.size()));
-    OPENVINO_ASSERT(length != 0 && length < buffer.size(), "DSL: cannot get the file name of the NPU plugin");
+    OPENVINO_ASSERT(length != 0 && length < buffer.size(), "Megakernel: cannot get the file name of the NPU plugin");
     buffer.resize(length);
     return std::filesystem::path(buffer).string();
 #else
     Dl_info info{};
     OPENVINO_ASSERT(dladdr(reinterpret_cast<void*>(&moduleAnchor), &info) != 0 && info.dli_fname != nullptr,
-                    "DSL: cannot find the module of the NPU plugin");
+                    "Megakernel: cannot find the module of the NPU plugin");
     return info.dli_fname;
 #endif
 }
@@ -125,7 +125,7 @@ public:
         std::random_device random;
         for (int attempt = 0; attempt < 8; ++attempt) {
             std::ostringstream name;
-            name << "ov_npu_dsl_" << std::hex << ((std::uint64_t(random()) << 32) | random());
+            name << "ov_npu_megakernel_" << std::hex << ((std::uint64_t(random()) << 32) | random());
             const auto candidate = std::filesystem::temp_directory_path() / name.str();
             std::error_code ec;
             if (std::filesystem::create_directory(candidate, ec) && !ec) {
@@ -134,7 +134,7 @@ public:
                 return;
             }
         }
-        OPENVINO_THROW("DSL: cannot create a temporary directory");
+        OPENVINO_THROW("Megakernel: cannot create a temporary directory");
     }
     ~TempDir() {
         std::error_code ec;
@@ -165,7 +165,7 @@ ov::SoPtr<ov::ICompiledModel> compileKernel(const GraphSpec& spec, const std::ui
     {
         std::ofstream file(elfPath, std::ios::binary);
         file.write(reinterpret_cast<const char*>(elf), static_cast<std::streamsize>(size));
-        OPENVINO_ASSERT(file.good(), "DSL: cannot write ", elfPath.string());
+        OPENVINO_ASSERT(file.good(), "Megakernel: cannot write ", elfPath.string());
     }
     {
         std::ofstream xml(xmlPath);
@@ -176,17 +176,17 @@ ov::SoPtr<ov::ICompiledModel> compileKernel(const GraphSpec& spec, const std::ui
             << "      <Tensor arg-index=\"0\" type=\"Output\"/>\n"
             << "      <Scratch arg-index=\"2\" location=\"CMX\" size=\"" << spec.scratchBytes << "\"/>\n"
             << "    </Buffers>\n    <Tiling mode=\"REPEATED\"/>\n  </CustomLayer>\n</CustomLayerCollection>\n";
-        OPENVINO_ASSERT(xml.good(), "DSL: cannot write ", xmlPath.string());
+        OPENVINO_ASSERT(xml.good(), "Megakernel: cannot write ", xmlPath.string());
     }
 
     auto parameter = std::make_shared<ov::op::v0::Parameter>(ov::element::u8, ov::Shape{1, 1, 1, 128});
     // DMA ops on both sides make the compiler add the cache invalidate before and the cache flush after the SHAVE task
     // (it does so only when a DMA produces the kernel's DDR input or consumes its DDR output)
     auto before = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{parameter->output(0), parameter->output(0)}, 3);
-    auto kernel = std::make_shared<DslKernel>(ov::OutputVector{before->output(0)});
+    auto kernel = std::make_shared<PrebuiltKernel>(ov::OutputVector{before->output(0)});
     auto after = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{kernel->output(0), kernel->output(0)}, 3);
     auto result = std::make_shared<ov::op::v0::Result>(after->output(0));
-    auto model = std::make_shared<ov::Model>(ov::ResultVector{result}, ov::ParameterVector{parameter}, "dsl_kernel");
+    auto model = std::make_shared<ov::Model>(ov::ResultVector{result}, ov::ParameterVector{parameter}, "prebuilt_kernel");
 
     ov::AnyMap properties{{"NPU_COMPILER_TYPE", "PLUGIN"},
                           {"NPU_USE_NPUW", "NO"},
@@ -199,7 +199,7 @@ ov::SoPtr<ov::ICompiledModel> compileKernel(const GraphSpec& spec, const std::ui
         return spec.core->compile_model(model, "NPU", properties);
     } catch (const std::exception& e) {
         if (spec.compilerBarriers != 0 && std::string(e.what()).find("NPU_MAX_COMPILER_BARRIERS") != std::string::npos) {
-            OPENVINO_THROW("DSL: the NPU compiler does not accept max-compiler-barriers, which the kernel needs: use a "
+            OPENVINO_THROW("Megakernel: the NPU compiler does not accept max-compiler-barriers, which the kernel needs: use a "
                            "newer NPU compiler. ",
                            e.what());
         }
@@ -218,9 +218,9 @@ public:
     explicit NpuDevice(GraphSpec spec) : m_spec(std::move(spec)) {
         OPENVINO_ASSERT(!m_spec.deviceKey.empty() && m_spec.tiles != 0 && m_spec.shavesPerTile != 0 &&
                             m_spec.core != nullptr,
-                        "DSL: the graph device spec is incomplete");
+                        "Megakernel: the graph device spec is incomplete");
         OPENVINO_ASSERT(m_spec.tiles * m_spec.shavesPerTile <= npu::KernelRuntimeMemory::kMaxShaves,
-                        "DSL: ",
+                        "Megakernel: ",
                         m_spec.tiles * m_spec.shavesPerTile,
                         " SHAVEs are more than a kernel can address");
         m_context = m_spec.core->get_default_context("NPU");
@@ -235,13 +235,13 @@ public:
     }
 
     void* allocate(std::size_t bytes) override {
-        OPENVINO_ASSERT(bytes != 0, "DSL: an allocation of zero bytes");
+        OPENVINO_ASSERT(bytes != 0, "Megakernel: an allocation of zero bytes");
         ov::SoPtr<ov::ITensor> tensor = m_context->create_host_tensor(ov::element::u8, ov::Shape{bytes});
         void* ptr = tensor->data();
         void* base = nullptr;
         const auto result =
             intel_npu::zeMemGetAddressRange(static_cast<ze_context_handle_t>(m_level0), ptr, &base, nullptr);
-        OPENVINO_ASSERT(result == ZE_RESULT_SUCCESS && base != nullptr, "DSL: zeMemGetAddressRange failed");
+        OPENVINO_ASSERT(result == ZE_RESULT_SUCCESS && base != nullptr, "Megakernel: zeMemGetAddressRange failed");
         std::lock_guard<std::mutex> lock(m_mutex);
         m_allocations[reinterpret_cast<std::uintptr_t>(ptr)] = {std::move(tensor),
                                                                 bytes,
@@ -258,9 +258,9 @@ public:
         const auto address = reinterpret_cast<std::uintptr_t>(ptr);
         std::lock_guard<std::mutex> lock(m_mutex);
         auto it = m_allocations.upper_bound(address);
-        OPENVINO_ASSERT(it != m_allocations.begin(), "DSL: a pointer that is not in a device allocation");
+        OPENVINO_ASSERT(it != m_allocations.begin(), "Megakernel: a pointer that is not in a device allocation");
         --it;
-        OPENVINO_ASSERT(address - it->first < it->second.size, "DSL: a pointer that is not in a device allocation");
+        OPENVINO_ASSERT(address - it->first < it->second.size, "Megakernel: a pointer that is not in a device allocation");
         return it->second.device + (address - it->first);
     }
 
@@ -315,11 +315,11 @@ private:
 };
 
 std::shared_ptr<GraphKernel> NpuDevice::createKernel(const std::string& name, const std::uint8_t* elf, std::size_t size) {
-    OPENVINO_ASSERT(elf != nullptr && size != 0, "DSL: kernel ", name, " has no ELF");
-    OPENVINO_ASSERT(m_spec.scratchBytes != 0, "DSL: the CMX scratch size of the kernels is not set");
+    OPENVINO_ASSERT(elf != nullptr && size != 0, "Megakernel: kernel ", name, " has no ELF");
+    OPENVINO_ASSERT(m_spec.scratchBytes != 0, "Megakernel: the CMX scratch size of the kernels is not set");
     const auto [offset, sectionSize] = elfSection32(elf, size, ".arg.data");
     OPENVINO_ASSERT(sectionSize <= sizeof(npu::KernelRuntimeMemory::WindowedData::dataSection),
-                    "DSL: .arg.data of kernel ",
+                    "Megakernel: .arg.data of kernel ",
                     name,
                     " is too large (",
                     sectionSize,
@@ -343,7 +343,7 @@ public:
         m_in = context->create_host_tensor(inPort.get_element_type(), inPort.get_shape());
         m_out = context->create_host_tensor(outPort.get_element_type(), outPort.get_shape());
         OPENVINO_ASSERT(m_in->get_byte_size() >= sizeof(npu::KernelInOut),
-                        "DSL: the control block does not fit the kernel's input");
+                        "Megakernel: the control block does not fit the kernel's input");
 
         m_runtime = static_cast<npu::KernelRuntimeMemory*>(m_device.allocate(sizeof(npu::KernelRuntimeMemory)));
         std::memset(m_runtime, 0, sizeof(*m_runtime));
@@ -368,7 +368,7 @@ public:
     }
 
     void run(const std::vector<void*>& params) override {
-        OPENVINO_ASSERT(params.size() <= npu::KernelRuntimeMemory::kMaxParams, "DSL: too many kernel parameters");
+        OPENVINO_ASSERT(params.size() <= npu::KernelRuntimeMemory::kMaxParams, "Megakernel: too many kernel parameters");
         for (std::size_t i = 0; i < params.size(); ++i) {
             m_runtime->params[i] = m_device.deviceAddress(params[i]);
         }
@@ -404,4 +404,4 @@ DeviceFactory npuDeviceFactory(ov::ICore* core) {
     };
 }
 
-}  // namespace intel_npu::dsl
+}  // namespace intel_npu::megakernel

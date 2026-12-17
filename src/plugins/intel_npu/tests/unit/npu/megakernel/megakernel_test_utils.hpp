@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-// A package of the DSL path written to a temporary directory, and a device that keeps its memory on the host: the
+// A package of the megakernel path written to a temporary directory, and a device that keeps its memory on the host: the
 // Package, the Session and the kernel contract run on them with no NPU.
 
 #pragma once
@@ -22,13 +22,13 @@
 #include <string>
 #include <vector>
 
-#include "dsl/graph_launcher.hpp"
-#include "dsl/package.hpp"
-#include "dsl/session.hpp"
+#include "megakernel/graph_launcher.hpp"
+#include "megakernel/package.hpp"
+#include "megakernel/session.hpp"
 #include "openvino/core/except.hpp"
 #include "openvino/core/type/float16.hpp"
 
-namespace intel_npu::dsl::test {
+namespace intel_npu::megakernel::test {
 
 // What the fixture package below states; the tests compare against these.
 constexpr std::uint32_t kLayers = 2;
@@ -116,7 +116,7 @@ public:
     explicit TempPackage(const std::string& modelJson = fixtureJson(), bool complete = true) {
         std::random_device random;
         m_dir = std::filesystem::temp_directory_path() /
-                ("ov_npu_dsl_test_" + std::to_string((std::uint64_t(random()) << 32) | random()));
+                ("ov_npu_megakernel_test_" + std::to_string((std::uint64_t(random()) << 32) | random()));
         std::filesystem::create_directories(m_dir);
         write("model.json", modelJson);
         if (!complete) {
@@ -219,7 +219,7 @@ public:
                 return a.second.device + static_cast<std::uint64_t>(p - base);
             }
         }
-        OPENVINO_THROW("DSL: a pointer that is not in a device allocation");
+        OPENVINO_THROW("Megakernel: a pointer that is not in a device allocation");
     }
 
     std::shared_ptr<GraphKernel> createKernel(const std::string& name, const std::uint8_t*, std::size_t size) override {
@@ -323,4 +323,4 @@ inline std::vector<std::uint32_t> ids(std::uint32_t first, std::size_t n) {
     return ids;
 }
 
-}  // namespace intel_npu::dsl::test
+}  // namespace intel_npu::megakernel::test

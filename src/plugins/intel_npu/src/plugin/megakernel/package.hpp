@@ -13,12 +13,12 @@
 #include <string>
 #include <utility>
 
-#include "dsl/graph_launcher.hpp"
-#include "dsl/manifest.hpp"
+#include "megakernel/graph_launcher.hpp"
+#include "megakernel/manifest.hpp"
 
-namespace intel_npu::dsl {
+namespace intel_npu::megakernel {
 
-// A model package of the npu_dsl compiler loaded on the device: the manifest, the device, the compiled decode and
+// A model package loaded on the device: the manifest, the device, the compiled decode and
 // prefill kernels, the weights and the scratch the kernels share. Shared by the infer requests of a compiled model;
 // what is a conversation's own (KV cache, token buffers, position) belongs to the request.
 class Package final {
@@ -71,4 +71,4 @@ private:
     std::atomic<bool> m_unsafe{false};
 };
 
-}  // namespace intel_npu::dsl
+}  // namespace intel_npu::megakernel

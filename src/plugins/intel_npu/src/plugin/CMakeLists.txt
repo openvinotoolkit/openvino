@@ -8,9 +8,9 @@ set(NPU_PLUGIN_TARGET "openvino_intel_npu_plugin")
 set(NPU_PLUGIN_ENGINE_SOURCE_FILE "src/plugin.cpp")
 set(TARGET_NAME ${NPU_PLUGIN_TARGET})
 
-set(DSL_PATH_SOURCES)
-if(ENABLE_INTEL_NPU_DSL)
-    set(DSL_PATH_SOURCES ${DSL_SOURCES})
+set(MEGAKERNEL_PATH_SOURCES)
+if(ENABLE_INTEL_NPU_MEGAKERNEL)
+    set(MEGAKERNEL_PATH_SOURCES ${MEGAKERNEL_SOURCES})
 endif()
 
 #
@@ -19,19 +19,19 @@ endif()
 
 ov_add_plugin(NAME ${NPU_PLUGIN_TARGET}
     DEVICE_NAME ${NPU_DEVICE_NAME}
-    SOURCES ${SOURCES} ${NPUW_SOURCES} ${DSL_PATH_SOURCES}
+    SOURCES ${SOURCES} ${NPUW_SOURCES} ${MEGAKERNEL_PATH_SOURCES}
     VERSION_DEFINES_FOR ${NPU_PLUGIN_ENGINE_SOURCE_FILE}
 )
 
-if(ENABLE_INTEL_NPU_DSL)
-    target_compile_definitions(${TARGET_NAME} PRIVATE ENABLE_INTEL_NPU_DSL)
+if(ENABLE_INTEL_NPU_MEGAKERNEL)
+    target_compile_definitions(${TARGET_NAME} PRIVATE ENABLE_INTEL_NPU_MEGAKERNEL)
 
     # The graph launch fills the kernel wrapper's control block and runtime memory (kernel_wrapper_defines.hpp of generic_compute)
-    set(DSL_GC_INCLUDE "" CACHE PATH "Directory with kernel_wrapper_defines.hpp (generic_compute src/shared/include)")
-    if(NOT DSL_GC_INCLUDE)
-        message(FATAL_ERROR "ENABLE_INTEL_NPU_DSL: set DSL_GC_INCLUDE to the generic_compute directory with kernel_wrapper_defines.hpp")
+    set(NPU_KERNEL_WRAPPER_INCLUDE "" CACHE PATH "Directory with kernel_wrapper_defines.hpp (generic_compute src/shared/include)")
+    if(NOT NPU_KERNEL_WRAPPER_INCLUDE)
+        message(FATAL_ERROR "ENABLE_INTEL_NPU_MEGAKERNEL: set NPU_KERNEL_WRAPPER_INCLUDE to the generic_compute directory with kernel_wrapper_defines.hpp")
     endif()
-    target_include_directories(${TARGET_NAME} SYSTEM PRIVATE "${DSL_GC_INCLUDE}")
+    target_include_directories(${TARGET_NAME} SYSTEM PRIVATE "${NPU_KERNEL_WRAPPER_INCLUDE}")
 endif()
 
 set_target_properties(${TARGET_NAME} PROPERTIES INTERPROCEDURAL_OPTIMIZATION_RELEASE ${ENABLE_LTO})

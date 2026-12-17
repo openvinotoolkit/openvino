@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "dsl/package.hpp"
+#include "megakernel/package.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -15,7 +15,7 @@
 
 #include "openvino/core/except.hpp"
 
-namespace intel_npu::dsl {
+namespace intel_npu::megakernel {
 
 namespace {
 
@@ -30,14 +30,14 @@ std::uint64_t alignUp(std::uint64_t n, std::uint64_t a) {
 
 std::string readText(const fs::path& path) {
     std::ifstream in(path, std::ios::binary);
-    OPENVINO_ASSERT(in.good(), "DSL: cannot open ", path.string());
+    OPENVINO_ASSERT(in.good(), "Megakernel: cannot open ", path.string());
     std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    OPENVINO_ASSERT(text.size() <= kSmallFileLimit, "DSL: ", path.string(), " is larger than ", kSmallFileLimit, " B");
+    OPENVINO_ASSERT(text.size() <= kSmallFileLimit, "Megakernel: ", path.string(), " is larger than ", kSmallFileLimit, " B");
     return text;
 }
 
 Manifest readManifest(const fs::path& directory) {
-    OPENVINO_ASSERT(fs::is_directory(directory), "DSL: ", directory.string(), " is not a package directory");
+    OPENVINO_ASSERT(fs::is_directory(directory), "Megakernel: ", directory.string(), " is not a package directory");
     return parseManifest(readText(directory / "model.json"));
 }
 
@@ -54,34 +54,34 @@ GraphSpec specOf(const Manifest& m) {
 std::vector<std::uint8_t> readKernel(const fs::path& directory, const Manifest& m, const KernelDesc& kernel) {
     const auto path = directory / ("npu" + m.deviceKey + "_" + kernel.name + ".elf");
     std::ifstream in(path, std::ios::binary);
-    OPENVINO_ASSERT(in.good(), "DSL: no kernel file ", path.string());
+    OPENVINO_ASSERT(in.good(), "Megakernel: no kernel file ", path.string());
     std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    OPENVINO_ASSERT(!bytes.empty(), "DSL: kernel file ", path.string(), " is empty");
+    OPENVINO_ASSERT(!bytes.empty(), "Megakernel: kernel file ", path.string(), " is empty");
     return bytes;
 }
 
 void readAt(const fs::path& path, std::uint64_t offset, std::uint64_t bytes, void* dst) {
     std::ifstream in(path, std::ios::binary);
-    OPENVINO_ASSERT(in.good(), "DSL: cannot open ", path.string());
+    OPENVINO_ASSERT(in.good(), "Megakernel: cannot open ", path.string());
     in.seekg(static_cast<std::streamoff>(offset));
     constexpr std::uint64_t chunk = 64ull << 20;
     auto* out = static_cast<std::uint8_t*>(dst);
     for (std::uint64_t done = 0; done < bytes; done += chunk) {
         const auto count = static_cast<std::streamsize>(std::min(chunk, bytes - done));
         in.read(reinterpret_cast<char*>(out + done), count);
-        OPENVINO_ASSERT(in.gcount() == count, "DSL: ", path.string(), ": short read");
+        OPENVINO_ASSERT(in.gcount() == count, "Megakernel: ", path.string(), ": short read");
     }
 }
 
 std::uint64_t number(const std::string& s) {
     OPENVINO_ASSERT(!s.empty() && s.size() <= 20 && s.find_first_not_of("0123456789") == std::string::npos,
-                    "DSL: invalid integer in the package index: ",
+                    "Megakernel: invalid integer in the package index: ",
                     s);
     std::uint64_t n = 0;
     for (const char c : s) {
         const auto digit = static_cast<unsigned>(c - '0');
         OPENVINO_ASSERT(n <= (std::numeric_limits<std::uint64_t>::max() - digit) / 10,
-                        "DSL: integer overflow in the package index: ",
+                        "Megakernel: integer overflow in the package index: ",
                         s);
         n = n * 10 + digit;
     }
@@ -93,7 +93,7 @@ std::uint64_t number(const std::string& s) {
 Package::Package(const fs::path& directory, const DeviceFactory& makeDevice)
     : m_manifest(readManifest(directory)),
       m_device(makeDevice(specOf(m_manifest))) {
-    OPENVINO_ASSERT(m_device, "DSL: no device");
+    OPENVINO_ASSERT(m_device, "Megakernel: no device");
     const auto& m = m_manifest;
     // Every kernel exists before gigabytes of weights are allocated.
     const auto elf = [&](const KernelDesc& kernel) {
@@ -141,13 +141,13 @@ Package::Package(const fs::path& directory, const DeviceFactory& makeDevice)
 
 std::uint8_t* Package::weight(int layer, const std::string& name) const {
     const auto it = m_weights.find({layer, name});
-    OPENVINO_ASSERT(it != m_weights.end(), "DSL: no weight ", name, " for layer ", layer);
+    OPENVINO_ASSERT(it != m_weights.end(), "Megakernel: no weight ", name, " for layer ", layer);
     return it->second;
 }
 
 void* Package::scratch(const std::string& name) const {
     const auto it = m_scratch.find(name);
-    OPENVINO_ASSERT(it != m_scratch.end(), "DSL: no scratch ", name);
+    OPENVINO_ASSERT(it != m_scratch.end(), "Megakernel: no scratch ", name);
     return it->second;
 }
 
@@ -163,7 +163,7 @@ void Package::loadWeights(const fs::path& directory) {
     const auto sizeOf = [&](const std::string& file) {
         std::error_code ec;
         const auto size = fs::file_size(directory / file, ec);
-        OPENVINO_ASSERT(!ec, "DSL: missing package file ", (directory / file).string());
+        OPENVINO_ASSERT(!ec, "Megakernel: missing package file ", (directory / file).string());
         return static_cast<std::uint64_t>(size);
     };
 
@@ -189,16 +189,16 @@ void Package::loadWeights(const fs::path& directory) {
         std::istringstream row(line);
         std::string file, name, offsetText, bytesText, extra;
         OPENVINO_ASSERT((row >> file >> name >> offsetText >> bytesText) && !(row >> extra),
-                        "DSL: malformed index row: ",
+                        "Megakernel: malformed index row: ",
                         line);
         const auto ef = expected.find(file);
-        OPENVINO_ASSERT(ef != expected.end(), "DSL: the index names an unexpected file: ", file);
+        OPENVINO_ASSERT(ef != expected.end(), "Megakernel: the index names an unexpected file: ", file);
         const auto et = ef->second.find(name);
-        OPENVINO_ASSERT(et != ef->second.end(), "DSL: ", file, ": unexpected or duplicate tensor ", name);
+        OPENVINO_ASSERT(et != ef->second.end(), "Megakernel: ", file, ": unexpected or duplicate tensor ", name);
         const auto& w = m.weights[et->second];
         const auto offset = number(offsetText);
         OPENVINO_ASSERT(number(bytesText) == w.bytes,
-                        "DSL: ",
+                        "Megakernel: ",
                         file,
                         ":",
                         name,
@@ -207,7 +207,7 @@ void Package::loadWeights(const fs::path& directory) {
                         " B, the kernels read ",
                         w.bytes);
         OPENVINO_ASSERT(offset % package.alignment == 0,
-                        "DSL: ",
+                        "Megakernel: ",
                         file,
                         ":",
                         name,
@@ -218,7 +218,7 @@ void Package::loadWeights(const fs::path& directory) {
         ef->second.erase(et);
     }
     for (const auto& f : expected) {
-        OPENVINO_ASSERT(f.second.empty(), "DSL: ", f.first, ": missing tensor ", f.second.begin()->first);
+        OPENVINO_ASSERT(f.second.empty(), "Megakernel: ", f.first, ": missing tensor ", f.second.begin()->first);
     }
     for (auto& f : found) {
         auto& entries = f.second;
@@ -227,11 +227,11 @@ void Package::loadWeights(const fs::path& directory) {
         });
         std::uint64_t end = 0;
         for (const auto& e : entries) {
-            OPENVINO_ASSERT(e.offset >= end, "DSL: ", f.first, ": overlapping tensors");
+            OPENVINO_ASSERT(e.offset >= end, "Megakernel: ", f.first, ": overlapping tensors");
             end = e.offset + m.weights[e.weight].bytes;
         }
         OPENVINO_ASSERT(sizeOf(f.first) == end,
-                        "DSL: ",
+                        "Megakernel: ",
                         f.first,
                         ": size ",
                         sizeOf(f.first),
@@ -243,4 +243,4 @@ void Package::loadWeights(const fs::path& directory) {
     }
 }
 
-}  // namespace intel_npu::dsl
+}  // namespace intel_npu::megakernel

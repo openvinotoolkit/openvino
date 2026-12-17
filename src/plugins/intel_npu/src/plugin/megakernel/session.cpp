@@ -2,14 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "dsl/session.hpp"
+#include "megakernel/session.hpp"
 
 #include <cstring>
 #include <mutex>
 
 #include "openvino/core/except.hpp"
 
-namespace intel_npu::dsl {
+namespace intel_npu::megakernel {
 
 Session::Session(std::shared_ptr<Package> package) : m_package(std::move(package)) {
     const auto& m = m_package->manifest();
@@ -90,17 +90,17 @@ void* Session::allocate(std::uint64_t bytes) {
 
 void Session::seek(std::size_t pos) {
     OPENVINO_ASSERT(pos <= m_position,
-                    "DSL: seek to ",
+                    "Megakernel: seek to ",
                     pos,
                     ": the session is at ",
                     m_position,
                     " (a seek only goes back)");
-    OPENVINO_ASSERT(canRewindTo(pos), "DSL: seek to ", pos, ": the state of this model cannot be rewound");
+    OPENVINO_ASSERT(canRewindTo(pos), "Megakernel: seek to ", pos, ": the state of this model cannot be rewound");
     m_position = pos;
 }
 
 void Session::reset() {
-    OPENVINO_ASSERT(!m_failed && !m_package->unsafe().load(), "DSL: cannot reset a session after a device error");
+    OPENVINO_ASSERT(!m_failed && !m_package->unsafe().load(), "Megakernel: cannot reset a session after a device error");
     if (m_kv) {
         m_kv->zeroPages();
     }
@@ -110,10 +110,10 @@ void Session::reset() {
 void Session::check(const std::uint32_t* tokens, std::size_t n, std::size_t pos) const {
     const auto& m = manifest();
     OPENVINO_ASSERT(!m_failed && !m_package->unsafe().load(),
-                    "DSL: the session is poisoned by an earlier device error; create a new request");
-    OPENVINO_ASSERT(tokens != nullptr && n != 0, "DSL: no tokens");
+                    "Megakernel: the session is poisoned by an earlier device error; create a new request");
+    OPENVINO_ASSERT(tokens != nullptr && n != 0, "Megakernel: no tokens");
     OPENVINO_ASSERT(pos == m_position && pos <= m.maxSeq && n <= m.maxSeq - pos,
-                    "DSL: position ",
+                    "Megakernel: position ",
                     pos,
                     " + ",
                     n,
@@ -123,7 +123,7 @@ void Session::check(const std::uint32_t* tokens, std::size_t n, std::size_t pos)
                     m.maxSeq,
                     " positions");
     for (std::size_t i = 0; i < n; ++i) {
-        OPENVINO_ASSERT(tokens[i] < m.vocab, "DSL: token ", tokens[i], " is outside the vocabulary");
+        OPENVINO_ASSERT(tokens[i] < m.vocab, "Megakernel: token ", tokens[i], " is outside the vocabulary");
     }
     m_contract->validate(n);
 }
@@ -135,7 +135,7 @@ void Session::fill(const std::uint32_t* tokens, std::size_t n, std::size_t pos) 
 
 void Session::eval(const std::uint32_t* tokens, std::size_t n, std::size_t pos, float* logits) {
     check(tokens, n, pos);
-    OPENVINO_ASSERT(logits != nullptr, "DSL: no logits buffer");
+    OPENVINO_ASSERT(logits != nullptr, "Megakernel: no logits buffer");
     evaluate(tokens, n, pos, logits);
 }
 
@@ -159,7 +159,7 @@ void Session::evaluate(const std::uint32_t* tokens, std::size_t n, std::size_t p
 void Session::run(std::size_t kernel) {
     std::lock_guard<std::mutex> lock(m_package->launchMutex());  // the scratch is shared by all sessions
     OPENVINO_ASSERT(!m_package->unsafe().load(),
-                    "DSL: a launch on this device ended with its completion unknown; create a new request");
+                    "Megakernel: a launch on this device ended with its completion unknown; create a new request");
     m_contract->armStatus(kernel);
     try {
         m_launches[kernel]->run(m_contract->kernel(kernel).params);
@@ -176,4 +176,4 @@ void Session::run(std::size_t kernel) {
     }
 }
 
-}  // namespace intel_npu::dsl
+}  // namespace intel_npu::megakernel

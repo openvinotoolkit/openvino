@@ -2,13 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "dsl/infer_request.hpp"
+#include "megakernel/infer_request.hpp"
 
 #include <algorithm>
 
 #include "openvino/runtime/make_tensor.hpp"
 
-namespace intel_npu::dsl {
+namespace intel_npu::megakernel {
 
 InferRequest::InferRequest(const std::shared_ptr<const CompiledModel>& compiledModel)
     : ov::ISyncInferRequest(compiledModel),
@@ -44,7 +44,7 @@ void InferRequest::run(Session& session, const std::int64_t* ids, std::size_t n,
     const std::size_t length = session.position();
     if (pos0 != length) {
         OPENVINO_ASSERT(pos0 < length && session.canRewindTo(pos0),
-                        "DSL: the request continues at position ",
+                        "Megakernel: the request continues at position ",
                         pos0,
                         " but the KV cache holds ",
                         length,
@@ -67,11 +67,11 @@ void InferRequest::infer() {
     const auto mask = tensorNamed(get_inputs(), "attention_mask");
     const auto& ish = ids->get_shape();
     const auto& msh = mask->get_shape();
-    OPENVINO_ASSERT(ish.size() == 2 && ish[0] == 1, "DSL: input_ids must be [1, S] (batch 1)");
-    OPENVINO_ASSERT(msh.size() == 2 && msh[0] == 1 && msh[1] >= ish[1], "DSL: attention_mask must be [1, past + S]");
-    OPENVINO_ASSERT(ids->get_element_type() == ov::element::i64, "DSL: input_ids must be i64");
+    OPENVINO_ASSERT(ish.size() == 2 && ish[0] == 1, "Megakernel: input_ids must be [1, S] (batch 1)");
+    OPENVINO_ASSERT(msh.size() == 2 && msh[0] == 1 && msh[1] >= ish[1], "Megakernel: attention_mask must be [1, past + S]");
+    OPENVINO_ASSERT(ids->get_element_type() == ov::element::i64, "Megakernel: input_ids must be i64");
     const std::size_t n = ish[1], pos0 = msh[1] - n;
-    OPENVINO_ASSERT(n != 0, "DSL: input_ids is empty");
+    OPENVINO_ASSERT(n != 0, "Megakernel: input_ids is empty");
 
     if (pos0 == 0) {
         session.reset();
@@ -96,7 +96,7 @@ ov::SoPtr<ov::ITensor> InferRequest::tensorNamed(const std::vector<ov::Output<co
             return get_tensor(p);
         }
     }
-    OPENVINO_THROW("DSL: the model has no port named ", name);
+    OPENVINO_THROW("Megakernel: the model has no port named ", name);
 }
 
-}  // namespace intel_npu::dsl
+}  // namespace intel_npu::megakernel

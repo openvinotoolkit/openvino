@@ -2,14 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "dsl/compiled_model.hpp"
+#include "megakernel/compiled_model.hpp"
 
 #include <cstdint>
 
-#include "dsl/infer_request.hpp"
+#include "megakernel/infer_request.hpp"
 #include "openvino/runtime/properties.hpp"
 
-namespace intel_npu::dsl {
+namespace intel_npu::megakernel {
 
 namespace {
 
@@ -29,16 +29,16 @@ std::size_t checkPorts(const ov::Model& model) {
     const auto outs = model.outputs();
     for (const char* n : {"input_ids", "attention_mask"}) {
         const auto* port = named(ins, n);
-        OPENVINO_ASSERT(port, "DSL: the model has no input named ", n, " (it is not a stateful LLM)");
+        OPENVINO_ASSERT(port, "Megakernel: the model has no input named ", n, " (it is not a stateful LLM)");
         OPENVINO_ASSERT(port->get_element_type() == ov::element::i64 || port->get_element_type() == ov::element::dynamic,
-                        "DSL: input ",
+                        "Megakernel: input ",
                         n,
                         " is ",
                         port->get_element_type(),
-                        ", the DSL path takes i64");
+                        ", the megakernel path takes i64");
     }
     const auto* logits = named(outs, "logits");
-    OPENVINO_ASSERT(logits, "DSL: the model has no output named logits (it is not a stateful LLM)");
+    OPENVINO_ASSERT(logits, "Megakernel: the model has no output named logits (it is not a stateful LLM)");
     const auto shape = logits->get_partial_shape();
     return shape.rank().is_static() && shape.rank().get_length() > 0 && shape[shape.rank().get_length() - 1].is_static()
                ? static_cast<std::size_t>(shape[shape.rank().get_length() - 1].get_length())
@@ -57,22 +57,22 @@ CompiledModel::CompiledModel(const std::shared_ptr<const ov::Model>& model,
         return it == properties.end() ? std::string() : it->second.as<std::string>();
     };
     const std::string package = text(package_key);
-    OPENVINO_ASSERT(!package.empty(), "DSL: compile property ", package_key, " (a package directory) is not set");
+    OPENVINO_ASSERT(!package.empty(), "Megakernel: compile property ", package_key, " (a package directory) is not set");
 
     const auto core = plugin->get_core();
-    OPENVINO_ASSERT(core, "DSL: the plugin has no core (it must be loaded by an ov::Core)");
+    OPENVINO_ASSERT(core, "Megakernel: the plugin has no core (it must be loaded by an ov::Core)");
     m_package = std::make_shared<Package>(package, npuDeviceFactory(core.get()));
 
     const auto& manifest = m_package->manifest();
     const std::size_t portVocab = checkPorts(*model);
     OPENVINO_ASSERT(portVocab == 0 || portVocab == manifest.vocab,
-                    "DSL: the model's logits have ",
+                    "Megakernel: the model's logits have ",
                     portVocab,
                     " entries, the package has ",
                     manifest.vocab,
                     ": this is not the model the package was made for");
     OPENVINO_ASSERT(manifest.logitsRows == manifest.vocab,
-                    "DSL: the package has a partial logits head: it is not a language model");
+                    "Megakernel: the package has a partial logits head: it is not a language model");
 }
 
 ov::Any CompiledModel::get_property(const std::string& name) const {
@@ -107,11 +107,11 @@ ov::Any CompiledModel::get_property(const std::string& name) const {
     if (name == "NPUW_LLM_MIN_RESPONSE_LEN") {
         return kMinResponse;
     }
-    OPENVINO_THROW("DSL: unsupported compiled-model property ", name);
+    OPENVINO_THROW("Megakernel: unsupported compiled-model property ", name);
 }
 
 std::shared_ptr<ov::ISyncInferRequest> CompiledModel::create_sync_infer_request() const {
     return std::make_shared<InferRequest>(std::static_pointer_cast<const CompiledModel>(shared_from_this()));
 }
 
-}  // namespace intel_npu::dsl
+}  // namespace intel_npu::megakernel

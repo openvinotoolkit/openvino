@@ -8,17 +8,17 @@
 #include <memory>
 #include <vector>
 
-#include "dsl/compiled_model.hpp"
-#include "dsl/session.hpp"
+#include "megakernel/compiled_model.hpp"
+#include "megakernel/session.hpp"
 #include "openvino/runtime/isync_infer_request.hpp"
 #include "openvino/runtime/ivariable_state.hpp"
 
-namespace intel_npu::dsl {
+namespace intel_npu::megakernel {
 
 // The KV cache as one state: GenAI's reset_state() starts the next conversation from position 0.
 class State final : public ov::IVariableState {
 public:
-    explicit State(std::function<void()> reset) : ov::IVariableState("dsl_kv"), m_reset(std::move(reset)) {}
+    explicit State(std::function<void()> reset) : ov::IVariableState("megakernel_kv"), m_reset(std::move(reset)) {}
     void reset() override {
         m_reset();
     }
@@ -50,4 +50,4 @@ private:
     std::vector<std::shared_ptr<State>> m_states;
 };
 
-}  // namespace intel_npu::dsl
+}  // namespace intel_npu::megakernel

@@ -7,9 +7,9 @@
 #include <cstdint>
 #include <vector>
 
-namespace intel_npu::dsl {
+namespace intel_npu::megakernel {
 
-// How the npu_dsl kernels find the pages of a paged KV cache: a directory per layer (the kernels' state tensor `KvDir`),
+// How the megakernels find the pages of a paged KV cache: a directory per layer (the kernels' state tensor `KvDir`),
 // 2 u32 per page, the device address of the page's K with the low word first, 0 for a page not added. The host writes
 // an entry when a page is added; a kernel never writes the directory.
 class PageDirectory final {
@@ -30,4 +30,4 @@ private:
     std::vector<std::uint32_t*> m_layers;
 };
 
-}  // namespace intel_npu::dsl
+}  // namespace intel_npu::megakernel

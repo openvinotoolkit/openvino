@@ -17,7 +17,7 @@
 #include "openvino/runtime/icore.hpp"
 // clang-format on
 
-namespace intel_npu::dsl {
+namespace intel_npu::megakernel {
 
 struct GraphSpec {
     std::string deviceKey;  // the platform's device id, for messages
@@ -45,7 +45,7 @@ public:
     virtual std::unique_ptr<GraphLaunch> createLaunch() = 0;
 };
 
-// The device as the DSL kernels use it: memory the device can address, and kernels. The NPU is one implementation
+// The device as the megakernels use it: memory the device can address, and kernels. The NPU is one implementation
 // (createNpuDevice); the Package, Session and the kernel contract know only this interface.
 class GraphDevice {
 public:
@@ -73,4 +73,4 @@ using DeviceFactory = std::function<std::unique_ptr<GraphDevice>(const GraphSpec
 // The NPU: each kernel is compiled once into a one-op ExternalKernel graph by the NPU compiler, through `core`.
 DeviceFactory npuDeviceFactory(ov::ICore* core);
 
-}  // namespace intel_npu::dsl
+}  // namespace intel_npu::megakernel

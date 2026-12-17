@@ -33,25 +33,25 @@ set(SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/src/transformations.cpp
 )
 
-set(DSL_SOURCES
-    ${CMAKE_CURRENT_SOURCE_DIR}/dsl/compiled_model.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/dsl/compiled_model.hpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/dsl/contracts/table/kv_directory.hpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/dsl/contracts/table/table_contract.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/dsl/contracts/table/table_contract.hpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/dsl/graph_launcher.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/dsl/graph_launcher.hpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/dsl/infer_request.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/dsl/infer_request.hpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/dsl/json.hpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/dsl/kernel_op.hpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/dsl/kv_pool.hpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/dsl/manifest.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/dsl/manifest.hpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/dsl/package.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/dsl/package.hpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/dsl/session.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/dsl/session.hpp
+set(MEGAKERNEL_SOURCES
+    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/compiled_model.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/compiled_model.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/contracts/table/kv_directory.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/contracts/table/table_contract.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/contracts/table/table_contract.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/graph_launcher.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/graph_launcher.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/infer_request.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/infer_request.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/json.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/kernel_op.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/kv_pool.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/manifest.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/manifest.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/package.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/package.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/session.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/megakernel/session.hpp
 )
 
 set(NPUW_SOURCES

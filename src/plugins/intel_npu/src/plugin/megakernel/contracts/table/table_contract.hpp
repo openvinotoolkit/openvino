@@ -11,13 +11,13 @@
 #include <string>
 #include <vector>
 
-#include "dsl/graph_launcher.hpp"
-#include "dsl/manifest.hpp"
-#include "dsl/package.hpp"
+#include "megakernel/graph_launcher.hpp"
+#include "megakernel/manifest.hpp"
+#include "megakernel/package.hpp"
 
-namespace intel_npu::dsl {
+namespace intel_npu::megakernel {
 
-// The kernel contract of the npu_dsl whole-model kernels: the weights and the state of every layer are addressed through
+// The kernel contract of the whole-model megakernels: the weights and the state of every layer are addressed through
 // one layer table (a row per layer), every other parameter is a named buffer. A step of the model is one launch of the
 // decode kernel (one token) or of the prefill kernel (several), told its position and tokens by config words and a token
 // buffer, and reporting by a status area per SHAVE and by a logits buffer. This file is the only place that knows how
@@ -75,4 +75,4 @@ private:
     std::vector<BoundKernel> m_kernels;
 };
 
-}  // namespace intel_npu::dsl
+}  // namespace intel_npu::megakernel
