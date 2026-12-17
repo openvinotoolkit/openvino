@@ -237,6 +237,12 @@ Manifest parseManifest(const std::string& source) {
     if (target.has("cmx_budget_bytes")) {
         m.cmxBudgetBytes = u32(target.at("cmx_budget_bytes"), "target.cmx_budget_bytes");
     }
+    // Required: a package without it would hand the compiler every barrier and the kernels' own barrier writes would be
+    // dropped (DEVICE_LOST), so a package exported before the field existed is refused here instead of on the device.
+    m.firstKernelBarrier = u32(key(target, "first_kernel_barrier", "target"), "target.first_kernel_barrier");
+    if (m.firstKernelBarrier > 64) {
+        bad("target.first_kernel_barrier", "must be at most 64");
+    }
     if (m.tiles == 0 || m.shavesPerTile == 0 || m.tiles > 64 || m.shavesPerTile > 64 ||
         m.workers != m.tiles * m.shavesPerTile) {
         bad("target", "tiles/shaves_per_tile must be 1..64 and workers = tiles x shaves_per_tile");

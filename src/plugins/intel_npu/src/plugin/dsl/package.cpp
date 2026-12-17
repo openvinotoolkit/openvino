@@ -5,7 +5,6 @@
 #include "dsl/package.hpp"
 
 #include <algorithm>
-#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -48,10 +47,7 @@ GraphSpec specOf(const Manifest& m, ov::ICore* core) {
     spec.tiles = m.tiles;
     spec.shavesPerTile = m.shavesPerTile;
     spec.scratchBytes = m.cmxBudgetBytes;
-    // The barriers the kernels program themselves come from the environment until the manifest states them.
-    if (const char* barriers = std::getenv("DSL_KERNEL_BARRIERS")) {
-        spec.compilerBarriers = static_cast<std::uint32_t>(std::stoul(barriers));
-    }
+    spec.compilerBarriers = m.firstKernelBarrier;
     spec.core = core;
     return spec;
 }

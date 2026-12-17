@@ -95,6 +95,9 @@ struct Manifest {
     std::uint32_t shavesPerTile = 0;
     std::uint32_t workers = 0;
     std::uint32_t cmxBudgetBytes = 0;  // the CMX the kernels were planned with
+    // The first hardware barrier the kernels program themselves (model.json target.first_kernel_barrier, required): the
+    // NPU compiler keeps the ones below it. 0: the kernels program none, the compiler owns all.
+    std::uint32_t firstKernelBarrier = 0;
     std::uint32_t statusSlotBytes = 0;
     std::uint32_t statusProfileBytes = 0;
     std::uint32_t statusTraceBytes = 0;
