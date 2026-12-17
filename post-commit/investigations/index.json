@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 251,
+  "total": 252,
   "entries": [
     {
       "investigation_id": "2026-09-23-19-32-29-000-35899229472",
@@ -2576,6 +2576,17 @@
       "category": "External Service",
       "signature_hash": "4dd69b5f0be10a15",
       "commit_sha": "6393c9d9e7c10e141bd5eb56aa4fc84fb4475b91"
+    },
+    {
+      "investigation_id": "2026-12-17-10-24-16-753-50017004800",
+      "run_id": "50017004800",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/50017004800",
+      "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+      "timestamp": "2026-12-17T10:24:16Z",
+      "title": "smoke_tf2_keras_lstm test_keras_lstm_flags_float32 fails on small numeric mismatch vs TensorFlow reference",
+      "category": "Flaky Test",
+      "signature_hash": "da5b0923c1cd0777",
+      "commit_sha": "d025a05ed525c66ebc2780133ffb9434d653ac75"
     }
   ]
 }
