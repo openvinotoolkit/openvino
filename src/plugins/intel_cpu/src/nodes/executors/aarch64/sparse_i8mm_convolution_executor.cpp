@@ -20,7 +20,6 @@
 #include <utility>
 #include <vector>
 
-#include "cpu_parallel.hpp"
 #include "cpu_shape.h"
 #include "cpu_types.h"
 #include "memory_desc/cpu_blocked_memory_desc.h"
@@ -67,8 +66,7 @@ bool isSupportedInputZeroPoint(const ConvAttrs& attrs) {
     if (attrs.inputZeroPointsType == ZeroPointsType::None) {
         return attrs.inputZeroPoint == 0;
     }
-    return attrs.inputZeroPointsType == ZeroPointsType::PerTensor && attrs.inputZeroPoint >= 0 &&
-           attrs.inputZeroPoint <= std::numeric_limits<uint8_t>::max();
+    return attrs.inputZeroPointsType == ZeroPointsType::PerTensor;
 }
 
 bool hasSupportedBias(const ConvConfig& config, size_t outChannels, ov::element::Type precision) {
@@ -137,14 +135,17 @@ std::optional<RequantizationParams> buildRequantization(const ConvAttrs& attrs, 
     const auto cropLow = fq->cropLow().front();
     const auto cropHigh = fq->cropHigh().front();
     constexpr float shiftIntTolerance = 1e-4F;
-    if (!std::isfinite(inputScale) || inputScale <= 0.F || !std::isfinite(shift) ||
-        std::fabs(shift - std::round(shift)) > shiftIntTolerance || !std::isfinite(cropLow) ||
+    if (!std::isfinite(inputScale) || inputScale <= 0.F || !std::isfinite(shift) || !std::isfinite(cropLow) ||
         !std::isfinite(cropHigh) || cropLow > cropHigh) {
+        return {};
+    }
+    const float roundedShift = std::round(shift);
+    if (std::fabs(shift - roundedShift) > shiftIntTolerance || roundedShift < 0.F || roundedShift > 255.F) {
         return {};
     }
     const auto dstQ = getDstQuantizationInfo(fq->inputScale(), fq->inputShift(), ov::element::u8);
     const auto scale = dstQ.uniform().scale;
-    if (!std::isfinite(scale) || scale <= 0.F || dstQ.uniform().offset < 0 || dstQ.uniform().offset > 255) {
+    if (!std::isfinite(scale) || scale <= 0.F) {
         return {};
     }
     const float qLow = cropLow * inputScale + shift;
@@ -186,8 +187,7 @@ std::optional<RequantizationParams> buildRequantization(const ConvAttrs& attrs, 
 SparseI8mmConvolutionExecutor::SparseI8mmConvolutionExecutor(const ConvAttrs& attrs,
                                                              const MemoryArgs& memory,
                                                              const ExecutorContext::CPtr& context)
-    : m_parallel(context->getCpuParallel()),
-      m_kernels(sparseI8mmKernels()),
+    : m_kernels(sparseI8mmKernels()),
       m_isU8Dst(memory.at(ARG_DST)->getPrecision() == ov::element::u8),
       m_withBias(attrs.withBias) {
     OPENVINO_ASSERT(m_kernels.runStripU8 != nullptr && m_kernels.runStripF32 != nullptr,
@@ -214,8 +214,7 @@ SparseI8mmConvolutionExecutor::SparseI8mmConvolutionExecutor(const ConvAttrs& at
 
     const size_t stripsPerImg = (m_params.height + m_rowsPerStrip - 1) / m_rowsPerStrip;
     const size_t totalStrips = srcDims[0] * stripsPerImg;
-    m_numWorkers =
-        std::min<size_t>(static_cast<size_t>(std::max(1, m_parallel->get_num_worker_threads())), totalStrips);
+    m_numWorkers = std::min<size_t>(static_cast<size_t>(std::max(1, parallel_get_max_threads())), totalStrips);
 
     const size_t k4Stride = m_params.k4PerTap + 1;
     size_t offset = 0;

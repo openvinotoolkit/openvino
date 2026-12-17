@@ -6,11 +6,9 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <memory>
 #include <vector>
 
 #include "cpu_memory.h"
-#include "cpu_parallel.hpp"
 #include "cpu_types.h"
 #include "nodes/executors/convolution_config.hpp"
 #include "nodes/executors/executor.hpp"
@@ -74,7 +72,6 @@ private:
     [[nodiscard]] SparseI8mmScratchBuffers makeScratchBuffers(uint8_t* workerBase) const;
     void packWeights(const int8_t* weightsOhwi);
 
-    std::shared_ptr<CpuParallel> m_parallel;
     SparseI8mmKernels m_kernels;
     SparseI8mmStripParams m_params;
     ScratchLayout m_scratchLayout;

@@ -411,7 +411,8 @@ bool match_conv_stride_oc_ic_limit(const std::shared_ptr<const ov::Node>& node,
                                    const ov::Shape& kernel_shape,
                                    size_t oc_ic_limit) {
 #if defined(OPENVINO_ARCH_ARM64)
-    // Temporary per-PR exemption for ARM64 Int8ConvolutionExecutor; match_conv_stride_oc_ic_limit is removed in #40778.
+    // Temporary per-PR exemption for ARM64 Int8ConvolutionExecutor / SparseI8mmConvolutionExecutor;
+    // match_conv_stride_oc_ic_limit is removed in #40778.
     if (const auto conv = ov::as_type_ptr<const ov::op::v1::Convolution>(node);
         conv && (is_arm64_u8_oc16_conv(conv) || is_arm64_oc1_conv(conv) || is_arm64_sparse_i8mm_u8_conv(conv) ||
                  is_arm64_sparse_i8mm_f32_conv(conv))) {
