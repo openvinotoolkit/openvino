@@ -2,7 +2,8 @@
 
 Apply to new or changed public Core ops (`src/core/include/openvino/op/`) and internal ops
 (`src/core/dev_api/openvino/op/`, `src/common/transformations/include/ov_ops/`), including their shape inference,
-reference implementations, and tests.
+reference implementations, and tests. For general C++ checks (conversions, narrowing, overflow) follow the [C++ conventions](../../../../docs/dev/coding_style.md#c-conventions).
+
 
 ## Op definition / API
 
@@ -55,8 +56,6 @@ reference implementations, and tests.
 - Reference implementation should follow the op specification and match the existing plugin implementations of the op.
 - Reference code should be correctness-oriented, not overcomplicated.
 - Core op contract and input validation must use `NODE_VALIDATION_CHECK`.
-- Check signed to unsigned conversions, especially before `size_t`.
-- Check intermediate arithmetic for overflow before casts.
 - Check that zero and empty inputs, as well as min, max, and boundary values, are handled and covered by tests.
 - For `i64` outputs safely representable as `i32`, check whether the op should be handled by `ConvertPrecision`
   (`src/common/transformations/include/transformations/convert_precision.hpp`) rather than restricting the public
