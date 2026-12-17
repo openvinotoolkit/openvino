@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-// Phase 1a slice 1a-0 (tests only): war_safe verdicts on the target shapes of resolve_inplace_conflicts, on OCL hand graphs with
+// war_safe verdicts on the target shapes of resolve_inplace_conflicts, on OCL hand graphs with
 // hypothetical in-place writers.
 //
 // Every case first asserts that the construction really formed (no rejected hypothetical edge, view nodes are can_be_optimized and have a view
@@ -162,13 +162,13 @@ bool before(const exec_axis& ax, program& p, const std::string& a, const std::st
     return pa && pb && *pa < *pb;
 }
 
-// ---- row 11: the writer overwrites a VIEW V of O ------------------------------------------------------------------------------------
+// ---- the writer overwrites a VIEW V of O ------------------------------------------------------------------------------------
 enum class view_kind { reshape_view, resample_view };
 
 // O = relu(in); V = view(O) [cbo]; W = sum(F, V) writes V in place (dep 1).
 //  early: the other reader R = abs(O) feeds W through its first input (R runs before W by data dependency);
 //  late : Z = prod(O, W') consumes W (through a reshape back for the reshape view), so it runs after W and reads O.
-void run_row11(view_kind kind, bool late) {
+void run_sum_into_view(view_kind kind, bool late) {
     auto& eng = get_test_engine();
     const ov::PartialShape S = kind == view_kind::reshape_view ? ov::PartialShape{1, 4, 64, 1} : kA;
     auto view_of = [&](topology& t, const std::string& id, const std::string& src) {
@@ -211,7 +211,7 @@ void run_row11(view_kind kind, bool late) {
     auto prog = make_hand(eng, t, outs);
     prog->get_node("V").can_be_optimized(true);
     auto r = war_of(*prog, "W", 1, {{"W", 1}});
-    REQUIRE_FORMED(r.aa.rejected_hypotheticals().empty(), "a hypothetical edge was rejected (N13)");
+    REQUIRE_FORMED(r.aa.rejected_hypotheticals().empty(), "a hypothetical edge was rejected");
     REQUIRE_FORMED(prog->get_node("V").can_be_optimized() && has_view_edge(r.aa, prog->get_node("V")), "V is not a view of O");
     REQUIRE_FORMED(r.ax.valid() && before(r.ax, *prog, "V", "W"), "expected V before W on exec_axis");
     if (late) {
@@ -229,25 +229,25 @@ void run_row11(view_kind kind, bool late) {
 
 }  // namespace
 
-TEST(inplace_conflict_resolution, R1A0_row11_reshape_view_owner_late_reader_is_unsafe) {
-    run_row11(view_kind::reshape_view, true);
+TEST(inplace_conflict_resolution, reshape_view_owner_late_reader_is_unsafe) {
+    run_sum_into_view(view_kind::reshape_view, true);
 }
 
-TEST(inplace_conflict_resolution, R1A0_row11_reshape_view_owner_early_reader_is_safe) {
-    run_row11(view_kind::reshape_view, false);
+TEST(inplace_conflict_resolution, reshape_view_owner_early_reader_is_safe) {
+    run_sum_into_view(view_kind::reshape_view, false);
 }
 
-TEST(inplace_conflict_resolution, R1A0_row11_resample_view_owner_other_reader_early) {
-    run_row11(view_kind::resample_view, false);
+TEST(inplace_conflict_resolution, resample_view_owner_other_reader_early) {
+    run_sum_into_view(view_kind::resample_view, false);
 }
 
-TEST(inplace_conflict_resolution, R1A0_row11_resample_view_owner_other_reader_late) {
-    run_row11(view_kind::resample_view, true);
+TEST(inplace_conflict_resolution, resample_view_owner_other_reader_late) {
+    run_sum_into_view(view_kind::resample_view, true);
 }
 
-// F29 shape (row11b): the writer overwrites an ANCESTOR A of a view R; R's reader Y runs after the writer.
+// The writer overwrites an ANCESTOR A of a view R; R's reader Y runs after the writer.
 //   A = relu(in); R = resample(A) [cbo]; X = abs(R); Cc = abs(X); C = sum(Cc, A) writes A (dep 1); Y = prod(R, relu(C)).
-TEST(inplace_conflict_resolution, R1A0_row11b_ancestor_view_late_reader_is_unsafe_bfyx) {
+TEST(inplace_conflict_resolution, ancestor_view_late_reader_is_unsafe_bfyx) {
     auto& eng = get_test_engine();
     topology t;
     t.add(input_layout("in", lay(kA)));
@@ -261,7 +261,7 @@ TEST(inplace_conflict_resolution, R1A0_row11b_ancestor_view_late_reader_is_unsaf
     auto prog = make_hand(eng, t, {"Y"});
     prog->get_node("R").can_be_optimized(true);
     auto r = war_of(*prog, "C", 1, {{"C", 1}});
-    REQUIRE_FORMED(r.aa.rejected_hypotheticals().empty(), "a hypothetical edge was rejected (N13)");
+    REQUIRE_FORMED(r.aa.rejected_hypotheticals().empty(), "a hypothetical edge was rejected");
     REQUIRE_FORMED(prog->get_node("R").can_be_optimized() && has_view_edge(r.aa, prog->get_node("R")), "R is not a view of A");
     REQUIRE_FORMED(r.ax.valid() && before(r.ax, *prog, "R", "C") && before(r.ax, *prog, "C", "Y"), "expected R < C < Y on exec_axis");
     EXPECT_VERDICT(r, war_verdict::Unsafe);
@@ -271,7 +271,7 @@ TEST(inplace_conflict_resolution, R1A0_row11b_ancestor_view_late_reader_is_unsaf
 
 // A network-output view of the overwritten tensor makes the writer Unsafe (virtual last reader), even though the writer runs after the view.
 //   P = relu(in); V = reshape(P) [cbo, network output]; E = abs(V); Eb = reshape(E); W = sum(P, Eb) writes P (dep 0): W runs after V.
-TEST(inplace_conflict_resolution, R1A0_downstream_view_is_network_output_is_unsafe) {
+TEST(inplace_conflict_resolution, downstream_view_is_network_output_is_unsafe) {
     auto& eng = get_test_engine();
     const ov::PartialShape B{1, 4, 64, 1};
     topology t;
@@ -284,7 +284,7 @@ TEST(inplace_conflict_resolution, R1A0_downstream_view_is_network_output_is_unsa
     auto prog = make_hand(eng, t, {"V", "W"});
     prog->get_node("V").can_be_optimized(true);
     auto r = war_of(*prog, "W", 0, {{"W", 0}});
-    REQUIRE_FORMED(r.aa.rejected_hypotheticals().empty(), "a hypothetical edge was rejected (N13)");
+    REQUIRE_FORMED(r.aa.rejected_hypotheticals().empty(), "a hypothetical edge was rejected");
     REQUIRE_FORMED(prog->get_node("V").can_be_optimized() && prog->get_node("V").is_output() && has_view_edge(r.aa, prog->get_node("V")),
                    "V is not a cbo network-output view of P");
     REQUIRE_FORMED(r.ax.valid() && before(r.ax, *prog, "V", "W"), "W must run after V");
@@ -292,11 +292,11 @@ TEST(inplace_conflict_resolution, R1A0_downstream_view_is_network_output_is_unsa
     EXPECT_REASON(r, wr_visible_version);
 }
 
-// Y3 lock (current behaviour, NOT the desired one): the assign's version set starts at the aliases of the variable (read_value outputs); the
-// in-place output of a kv_cache of the same variable is not among them, so its readers never appear as witnesses. Slice 1a-3 fixes Y3 and
+// Lock (current behaviour, NOT the desired one): the assign's version set starts at the aliases of the variable (read_value outputs); the
+// in-place output of a kv_cache of the same variable is not among them, so its readers never appear as witnesses. Modelling the assign ordering
 // must FLIP the last assertion.
 //   rv = read_value(v0); kv = kv_cache(rv, new_kv, v0); X = abs(kv); as = assign(X, v0) [cpu]; Lk = abs(kv) forced after as.
-TEST(inplace_conflict_resolution, R1A0_y3_lock_assign_witness_excludes_kv_reader) {
+TEST(inplace_conflict_resolution, assign_witness_excludes_kv_reader) {
     auto& eng = get_test_engine();
     const ov::PartialShape state_shape{1, 2, 4, 8};
     const layout kv_out{ov::PartialShape{1, 2, 5, 8}, data_types::f16, format::bfyx};
@@ -327,17 +327,17 @@ TEST(inplace_conflict_resolution, R1A0_y3_lock_assign_witness_excludes_kv_reader
     EXPECT_EQ(r.verdict, war_verdict::Unknown) << why(r);
     EXPECT_NE(r.reasons & wr_cpu_writer, 0u) << why(r);
     for (const auto& w : r.witnesses) {
-        EXPECT_NE(w.reader, &prog->get_node("Lk")) << "Y3 current behaviour: a reader of the kv_cache output is NOT a witness of the assign (flip in 1a-3)";
+        EXPECT_NE(w.reader, &prog->get_node("Lk")) << "current behaviour: a reader of the kv_cache output is NOT a witness of the assign (expected to flip once the assign ordering is modelled)";
         EXPECT_NE(w.reader, &prog->get_node("X")) << why(r);
     }
 }
 
-// ---- C2 (audit Appendix A): executable Lemma 1 and the downward in-place edge (N2) ----------------------------------------------------
+// ---- executable monotonicity lemma and the downward in-place edge ----------------------------------------------------
 
-// C2(a). Two hypothetical writers on one chain: W1 overwrites P (late reader Z1 of P => Unsafe); W2 overwrites W1's output (Safe).
+// Two hypothetical writers on one chain: W1 overwrites P (late reader Z1 of P => Unsafe); W2 overwrites W1's output (Safe).
 // W1 is downgraded; the lemma says W2 stays Safe on the engine built with W2 alone.
 //   P = relu(in); W1 = sum(P, f1) [P]; W2 = sum(W1, f2) [W1]; Z1 = prod(P, W2) runs after W2, hence after W1.
-TEST(inplace_conflict_resolution, R1A0_c2a_second_writer_verdict_does_not_get_worse_after_first_is_downgraded) {
+TEST(inplace_conflict_resolution, second_writer_verdict_does_not_get_worse_after_first_is_downgraded) {
     auto& eng = get_test_engine();
     topology t;
     t.add(input_layout("in", lay(kA)));
@@ -351,7 +351,7 @@ TEST(inplace_conflict_resolution, R1A0_c2a_second_writer_verdict_does_not_get_wo
 
     auto both = war_of(*prog, "W1", 0, {{"W1", 0}, {"W2", 0}});
     auto both_w2 = war_safe(both.aa, both.ax, war_query{&prog->get_node("W2"), 0, 0});
-    REQUIRE_FORMED(both.aa.rejected_hypotheticals().empty(), "a hypothetical edge was rejected (N13)");
+    REQUIRE_FORMED(both.aa.rejected_hypotheticals().empty(), "a hypothetical edge was rejected");
     REQUIRE_FORMED(both.ax.valid() && before(both.ax, *prog, "W1", "W2") && before(both.ax, *prog, "W2", "Z1"), "expected W1 < W2 < Z1");
     EXPECT_VERDICT(both, war_verdict::Unsafe);
     EXPECT_REASON(both, wr_late_reader);
@@ -359,16 +359,16 @@ TEST(inplace_conflict_resolution, R1A0_c2a_second_writer_verdict_does_not_get_wo
 
     // W1 is downgraded: rebuild the engine with W2 only
     auto only = war_of(*prog, "W2", 0, {{"W2", 0}});
-    REQUIRE_FORMED(only.aa.rejected_hypotheticals().empty(), "W2-only hypothetical edge was rejected (N13)");
-    EXPECT_LE(rank_of(only.res.verdict), rank_of(both_w2.verdict)) << "Lemma 1 violated: W2 got worse after W1 was downgraded: " << why(only.res);
+    REQUIRE_FORMED(only.aa.rejected_hypotheticals().empty(), "W2-only hypothetical edge was rejected");
+    EXPECT_LE(rank_of(only.res.verdict), rank_of(both_w2.verdict)) << "monotonicity lemma violated: W2 got worse after W1 was downgraded: " << why(only.res);
     EXPECT_VERDICT(only, war_verdict::Safe);
 }
 
-// C2(c) / N2. Downward direction: Wd reads P in place BEFORE W2 (so W2 does not see Od); Z reads Od AFTER W2.
+// Downward direction: Wd reads P in place BEFORE W2 (so W2 does not see Od); Z reads Od AFTER W2.
 //   P = relu(in); Wd = sum(P, fd) [P]  (Od = Wd's output aliases P); Ad = abs(Od) feeds W2 (forces Wd < W2);
 //   W2 = sum(P, Ad) [P]; Z = prod(Od, W2) runs after W2.
 // Wd must not be Safe (W2, a reader of P, runs after it); W2 is Safe on the version set of P; with Wd downgraded W2 stays Safe.
-TEST(inplace_conflict_resolution, R1A0_c2c_downward_inplace_edge_the_earlier_writer_is_the_one_that_must_be_downgraded) {
+TEST(inplace_conflict_resolution, downward_inplace_edge_the_earlier_writer_is_the_one_that_must_be_downgraded) {
     auto& eng = get_test_engine();
     topology t;
     t.add(input_layout("in", lay(kA)));
@@ -382,7 +382,7 @@ TEST(inplace_conflict_resolution, R1A0_c2c_downward_inplace_edge_the_earlier_wri
 
     auto rd = war_of(*prog, "Wd", 0, {{"Wd", 0}, {"W2", 0}});
     auto r2 = war_safe(rd.aa, rd.ax, war_query{&prog->get_node("W2"), 0, 0});
-    REQUIRE_FORMED(rd.aa.rejected_hypotheticals().empty(), "a hypothetical edge was rejected (N13)");
+    REQUIRE_FORMED(rd.aa.rejected_hypotheticals().empty(), "a hypothetical edge was rejected");
     REQUIRE_FORMED(rd.ax.valid() && before(rd.ax, *prog, "Wd", "Ad") && before(rd.ax, *prog, "Ad", "W2") && before(rd.ax, *prog, "W2", "Z"),
                    "expected Wd < Ad < W2 < Z");
     EXPECT_NE(rd.res.verdict, war_verdict::Safe) << "Wd must be downgrade-worthy: " << why(rd.res);
@@ -392,12 +392,12 @@ TEST(inplace_conflict_resolution, R1A0_c2c_downward_inplace_edge_the_earlier_wri
     EXPECT_EQ(r2.verdict, war_verdict::Safe) << "W2 is kept: " << why(r2);
 
     auto only = war_of(*prog, "W2", 0, {{"W2", 0}});
-    REQUIRE_FORMED(only.aa.rejected_hypotheticals().empty(), "W2-only hypothetical edge was rejected (N13)");
+    REQUIRE_FORMED(only.aa.rejected_hypotheticals().empty(), "W2-only hypothetical edge was rejected");
     EXPECT_VERDICT(only, war_verdict::Safe);
 }
 
 // =====================================================================================================================================
-// Slice 1a-1: the planner (pure function over war_safe) on OCL hand graphs with hypothetical writers. Design 17 §5.2, tests P1..P6.
+// The planner (pure function over war_safe) on OCL hand graphs with hypothetical writers.
 // =====================================================================================================================================
 namespace {
 
@@ -440,13 +440,13 @@ std::string plan_str(const inplace_conflict_plan& plan) {
 
 }  // namespace
 
-// P1: a hypothetical Safe writer is kept.
-TEST(inplace_conflict_resolution, P1_planner_safe_writer_is_kept) {
+// a hypothetical Safe writer is kept.
+TEST(inplace_conflict_resolution, planner_safe_writer_is_kept) {
     auto& eng = get_test_engine();
     auto prog = make_hand(eng, plan_fan(), {"Z"});
     force_order(*prog, {"P", "Y", "W", "Z"});
     auto r = plan_of(*prog, {{"W", 0}});
-    REQUIRE_FORMED(r.aa.rejected_hypotheticals().empty(), "a hypothetical edge was rejected (N13)");
+    REQUIRE_FORMED(r.aa.rejected_hypotheticals().empty(), "a hypothetical edge was rejected");
     REQUIRE_FORMED(r.ax.valid() && before(r.ax, *prog, "Y", "W"), "Y must run before W");
     ASSERT_EQ(r.plan.actions.size(), 1u) << plan_str(r.plan);
     EXPECT_EQ(r.plan.actions[0].why, war_downgrade_reason::none) << plan_str(r.plan);
@@ -454,41 +454,41 @@ TEST(inplace_conflict_resolution, P1_planner_safe_writer_is_kept) {
     EXPECT_EQ(r.plan.actions[0].r.verdict, war_verdict::Safe);
 }
 
-// P2: a late reader of the overwritten tensor makes the writer a downgrade (unsafe, late_reader).
-TEST(inplace_conflict_resolution, P2_planner_late_reader_is_unsafe) {
+// a late reader of the overwritten tensor makes the writer a downgrade (unsafe, late_reader).
+TEST(inplace_conflict_resolution, planner_late_reader_is_unsafe) {
     auto& eng = get_test_engine();
     auto prog = make_hand(eng, plan_fan(), {"Z"});
     force_order(*prog, {"P", "W", "Y", "Z"});
     auto r = plan_of(*prog, {{"W", 0}});
-    REQUIRE_FORMED(r.aa.rejected_hypotheticals().empty(), "a hypothetical edge was rejected (N13)");
+    REQUIRE_FORMED(r.aa.rejected_hypotheticals().empty(), "a hypothetical edge was rejected");
     REQUIRE_FORMED(r.ax.valid() && before(r.ax, *prog, "W", "Y"), "W must run before Y");
     ASSERT_EQ(r.plan.actions.size(), 1u) << plan_str(r.plan);
     EXPECT_EQ(r.plan.actions[0].why, war_downgrade_reason::unsafe) << plan_str(r.plan);
     EXPECT_NE(r.plan.actions[0].r.reasons & wr_late_reader, 0u) << plan_str(r.plan);
 }
 
-// P3: a reader that may run on the CPU (rigid exclusion) gives a node-level Unknown, which is downgraded.
-TEST(inplace_conflict_resolution, P3_planner_cpu_reader_is_node_unknown) {
+// a reader that may run on the CPU (rigid exclusion) gives a node-level Unknown, which is downgraded.
+TEST(inplace_conflict_resolution, planner_cpu_reader_is_node_unknown) {
     auto& eng = get_test_engine();
     auto prog = make_hand(eng, plan_fan(), {"Z"});
     prog->get_node("Y").set_preferred_impl_type(impl_types::cpu);
     force_order(*prog, {"P", "Y", "W", "Z"});
     auto r = plan_of(*prog, {{"W", 0}});
-    REQUIRE_FORMED(r.aa.rejected_hypotheticals().empty(), "a hypothetical edge was rejected (N13)");
+    REQUIRE_FORMED(r.aa.rejected_hypotheticals().empty(), "a hypothetical edge was rejected");
     REQUIRE_FORMED(r.ax.valid() && before(r.ax, *prog, "Y", "W"), "Y must run before W");
     ASSERT_EQ(r.plan.actions.size(), 1u) << plan_str(r.plan);
     EXPECT_EQ(r.plan.actions[0].why, war_downgrade_reason::node_unknown) << plan_str(r.plan);
     EXPECT_NE(r.plan.actions[0].r.reasons & wr_cpu_reader, 0u) << plan_str(r.plan);
 }
 
-// P4: a shape_of reader is ignored (keep); a reader inside a shape_of subgraph is a node-level Unknown.
-TEST(inplace_conflict_resolution, P4_planner_shape_of_reader_kept_and_shape_of_subgraph_reader_unknown) {
+// a shape_of reader is ignored (keep); a reader inside a shape_of subgraph is a node-level Unknown.
+TEST(inplace_conflict_resolution, planner_shape_of_reader_kept_and_shape_of_subgraph_reader_unknown) {
     auto& eng = get_test_engine();
     {
         auto prog = make_hand(eng, plan_fan(true), {"Z", "S"});
         force_order(*prog, {"P", "Y", "W", "Z"});
         auto r = plan_of(*prog, {{"W", 0}});
-        REQUIRE_FORMED(r.aa.rejected_hypotheticals().empty(), "a hypothetical edge was rejected (N13)");
+        REQUIRE_FORMED(r.aa.rejected_hypotheticals().empty(), "a hypothetical edge was rejected");
         REQUIRE_FORMED(r.ax.valid() && before(r.ax, *prog, "Y", "W"), "Y must run before W");
         ASSERT_EQ(r.plan.actions.size(), 1u) << plan_str(r.plan);
         EXPECT_EQ(r.plan.actions[0].why, war_downgrade_reason::none) << "the shape_of reader must not count: " << plan_str(r.plan);
@@ -498,15 +498,15 @@ TEST(inplace_conflict_resolution, P4_planner_shape_of_reader_kept_and_shape_of_s
         prog->get_node("Y").set_in_shape_of_subgraph(true);
         force_order(*prog, {"P", "Y", "W", "Z"});
         auto r = plan_of(*prog, {{"W", 0}});
-        REQUIRE_FORMED(r.aa.rejected_hypotheticals().empty(), "a hypothetical edge was rejected (N13)");
+        REQUIRE_FORMED(r.aa.rejected_hypotheticals().empty(), "a hypothetical edge was rejected");
         ASSERT_EQ(r.plan.actions.size(), 1u) << plan_str(r.plan);
         EXPECT_EQ(r.plan.actions[0].why, war_downgrade_reason::node_unknown) << plan_str(r.plan);
         EXPECT_NE(r.plan.actions[0].r.reasons & wr_shape_of_subgraph_reader, 0u) << plan_str(r.plan);
     }
 }
 
-// P5: the plan order is (exec position, uid, dep) whatever the order of the hypothetical list; a dynamic writer is not planned (W17 lock).
-TEST(inplace_conflict_resolution, P5_planner_order_is_deterministic_and_dynamic_writers_are_excluded) {
+// the plan order is (exec position, uid, dep) whatever the order of the hypothetical list; a dynamic writer is not planned.
+TEST(inplace_conflict_resolution, planner_order_is_deterministic_and_dynamic_writers_are_excluded) {
     auto& eng = get_test_engine();
     {
         topology t;
@@ -520,7 +520,7 @@ TEST(inplace_conflict_resolution, P5_planner_order_is_deterministic_and_dynamic_
         auto prog = make_hand(eng, t, {"Z"});
         auto fwd = plan_of(*prog, {{"W1", 0}, {"W2", 0}});
         auto rev = plan_of(*prog, {{"W2", 0}, {"W1", 0}});
-        REQUIRE_FORMED(fwd.aa.rejected_hypotheticals().empty() && rev.aa.rejected_hypotheticals().empty(), "a hypothetical edge was rejected (N13)");
+        REQUIRE_FORMED(fwd.aa.rejected_hypotheticals().empty() && rev.aa.rejected_hypotheticals().empty(), "a hypothetical edge was rejected");
         REQUIRE_FORMED(fwd.ax.valid() && before(fwd.ax, *prog, "W1", "W2"), "W1 must run before W2");
         ASSERT_EQ(fwd.plan.actions.size(), 2u) << plan_str(fwd.plan);
         ASSERT_EQ(rev.plan.actions.size(), 2u) << plan_str(rev.plan);
@@ -543,9 +543,9 @@ TEST(inplace_conflict_resolution, P5_planner_order_is_deterministic_and_dynamic_
     }
 }
 
-// P6 (D6 distinguishing power): find_unsafe_surviving_inplace_writers reports an Unsafe hypothetical writer when asked to include it, is
+// find_unsafe_surviving_inplace_writers reports an Unsafe hypothetical writer when asked to include it, is
 // silent for a Safe one, and (as in the production call) ignores hypothetical edges by default.
-TEST(inplace_conflict_resolution, P6_find_unsafe_surviving_reports_unsafe_hypothetical_writer) {
+TEST(inplace_conflict_resolution, find_unsafe_surviving_reports_unsafe_hypothetical_writer) {
     auto& eng = get_test_engine();
     auto late = make_hand(eng, plan_fan(), {"Z"});
     force_order(*late, {"P", "W", "Y", "Z"});
@@ -569,7 +569,7 @@ TEST(inplace_conflict_resolution, P6_find_unsafe_surviving_reports_unsafe_hypoth
 }
 
 // =====================================================================================================================================
-// Slice 1a-1: the executor (resolve_inplace_conflicts inside refreeze_onednn_inplace_post_ops) on real oneDNN sums.
+// The executor (resolve_inplace_conflicts inside refreeze_onednn_inplace_post_ops) on real oneDNN sums.
 // Every case first asserts that the sum(s) really formed at the freeze (frozen entry is a sum AND the live predicate says sum), otherwise
 // GTEST_SKIP with the reason (a SKIP counts as "not covered"). Reader / writer order is forced by data dependencies.
 // =====================================================================================================================================
@@ -582,7 +582,7 @@ namespace {
 using fusing = onednn_eltwise_fusing_helpers;
 const ov::PartialShape kFc{32, 16};
 
-#define P1A_SKIP_IF_NO_IMMAD()                                                                       \
+#define RESOLUTION_SKIP_IF_NO_IMMAD()                                                                       \
     do {                                                                                             \
         if (!get_test_engine().get_device_info().supports_immad) {                                   \
             GTEST_SKIP() << "the oneDNN in-place sum needs a oneDNN device (supports_immad)";        \
@@ -839,7 +839,7 @@ fc_graph chain_graph(engine& eng) {
 // Row 11 on FC: the writer W overwrites V = no-op strided_slice view of O.
 //   late : Zp = prod(O, S) reads O after the sum (it consumes the writer's output): the sum must be downgraded.
 //   early: R = abs(O) feeds W through its input, so it runs before W: the sum stays.
-fc_graph row11_fc_graph(engine& eng, bool late) {
+fc_graph sum_into_view_fc_graph(engine& eng, bool late) {
     fc_graph g;
     g.t.add(input_layout("in3", f16_lay()));
     g.inputs = {{"in3", f16_lay()}};
@@ -870,9 +870,9 @@ fc_graph row11_fc_graph(engine& eng, bool late) {
     return g;
 }
 
-// Row 11b on FC (F29): the writer Cc overwrites A, a view R of A has another reader Y that runs after the sum.
+// Sum into the ancestor of a view, on FC: the writer Cc overwrites A, a view R of A has another reader Y that runs after the sum.
 //   A = FC(in); R = strided_slice(A) [view]; X = FC(R); Cc = FC_onednn(X); C = sum(Cc, A); Y = prod(R, relu(C)).
-fc_graph row11b_fc_graph(engine& eng) {
+fc_graph sum_into_ancestor_view_fc_graph(engine& eng) {
     fc_graph g;
     g.t.add(input_layout("in", f16_lay()));
     g.inputs = {{"in", f16_lay()}};
@@ -890,7 +890,7 @@ fc_graph row11b_fc_graph(engine& eng) {
     return g;
 }
 
-// C2b: a chain {O-owned root -> W1 -> W2} whose MIDDLE link W1 is downgraded (late reader Zp of O) while W2 (writes W1's output) stays.
+// A chain {O-owned root -> W1 -> W2} whose MIDDLE link W1 is downgraded (late reader Zp of O) while W2 (writes W1's output) stays.
 //   O = FC; V = strided_slice(O) [view]; W1 = FC_onednn(in1); S1 = sum(W1, V); a1 = abs(S1); W2 = FC_onednn(a1); S2 = sum(W2, S1) (a residual
 //   on S1: direct ancestor path W2 -> a1 -> S1, and W2 is the latest of the two so it hosts the sum); Zp = prod(O, S2) (S2 has a second user Zb).
 fc_graph chain_mid_graph(engine& eng) {
@@ -960,11 +960,11 @@ program::ptr build_formed(engine& eng, const fc_graph& g, bool resolution_on, bo
 
 }  // namespace
 
-// ---- E-late: row 11 on FC, the late reader of the view's owner forces the downgrade (E1..E4 shape with FC, bfyx) -------------------------
-TEST(inplace_conflict_resolution, E_row11_fc_late_reader_downgrades_and_outputs_match) {
-    P1A_SKIP_IF_NO_IMMAD();
+// ---- FC (bfyx): the late reader of the view's owner forces the downgrade -------------------------
+TEST(inplace_conflict_resolution, fc_late_reader_downgrades_and_outputs_match) {
+    RESOLUTION_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
-    auto g = row11_fc_graph(eng, /*late=*/true);
+    auto g = sum_into_view_fc_graph(eng, /*late=*/true);
     bool skipped = false;
     std::string why_not;
     auto prog = build_formed(eng, g, true, skipped, why_not);
@@ -990,11 +990,11 @@ TEST(inplace_conflict_resolution, E_row11_fc_late_reader_downgrades_and_outputs_
     EXPECT_EQ(mismatches(got, run_reference(eng, g)), 0u);
 }
 
-// E6 (distinguishing): the same graph with the switch off keeps the sum and the late reader sees the overwritten data.
-TEST(inplace_conflict_resolution, E6_row11_fc_late_reader_with_switch_off_is_wrong) {
-    P1A_SKIP_IF_NO_IMMAD();
+// the same graph with the switch off keeps the sum and the late reader sees the overwritten data.
+TEST(inplace_conflict_resolution, fc_late_reader_with_switch_off_is_wrong) {
+    RESOLUTION_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
-    auto g = row11_fc_graph(eng, /*late=*/true);
+    auto g = sum_into_view_fc_graph(eng, /*late=*/true);
     bool skipped = false;
     std::string why_not;
     auto prog = build_formed(eng, g, false, skipped, why_not);
@@ -1013,14 +1013,14 @@ TEST(inplace_conflict_resolution, E6_row11_fc_late_reader_with_switch_off_is_wro
     expect_kept(*prog, "W", outer_dep(*prog, "W"));
     network net(prog, 0);
     const auto got = run_net(net, eng, g);
-    EXPECT_GT(mismatches(got, run_reference(eng, g)), 0u) << "with the switch off the late reader must observe the overwritten owner (F4 row 11)";
+    EXPECT_GT(mismatches(got, run_reference(eng, g)), 0u) << "with the switch off the late reader must observe the overwritten owner (sum into a view whose owner has a late reader)";
 }
 
 // ---- E-early: the other reader runs BEFORE the writer: the sum is kept (distinguishing: not "owner has another reader => reject") -------
-TEST(inplace_conflict_resolution, E_row11_fc_early_reader_keeps_the_sum) {
-    P1A_SKIP_IF_NO_IMMAD();
+TEST(inplace_conflict_resolution, fc_early_reader_keeps_the_sum) {
+    RESOLUTION_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
-    auto g = row11_fc_graph(eng, /*late=*/false);
+    auto g = sum_into_view_fc_graph(eng, /*late=*/false);
     bool skipped = false;
     std::string why_not;
     auto prog = build_formed(eng, g, true, skipped, why_not);
@@ -1041,11 +1041,11 @@ TEST(inplace_conflict_resolution, E_row11_fc_early_reader_keeps_the_sum) {
     EXPECT_EQ(mismatches(run_net(net, eng, g), run_reference(eng, g)), 0u);
 }
 
-// ---- E5 (F29 / row 11b) on FC ---------------------------------------------------------------------------------------------------------
-TEST(inplace_conflict_resolution, E5_row11b_fc_ancestor_view_late_reader_downgrades) {
-    P1A_SKIP_IF_NO_IMMAD();
+// ---- sum into the ancestor of a view, on FC ---------------------------------------------------------------------------------------------------------
+TEST(inplace_conflict_resolution, fc_ancestor_view_late_reader_downgrades) {
+    RESOLUTION_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
-    auto g = row11b_fc_graph(eng);
+    auto g = sum_into_ancestor_view_fc_graph(eng);
     bool skipped = false;
     std::string why_not;
     auto prog = build_formed(eng, g, true, skipped, why_not);
@@ -1068,8 +1068,8 @@ TEST(inplace_conflict_resolution, E5_row11b_fc_ancestor_view_late_reader_downgra
 }
 
 // ---- C2b: a MIDDLE link of a chain is downgraded, the next link stays; D2 / D6 (Debug asserts) pass, the new root is not poolable ---------
-TEST(inplace_conflict_resolution, C2b_middle_link_downgraded_new_root_is_not_poolable_and_outputs_match) {
-    P1A_SKIP_IF_NO_IMMAD();
+TEST(inplace_conflict_resolution, middle_link_downgraded_new_root_is_not_poolable_and_outputs_match) {
+    RESOLUTION_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto g = chain_mid_graph(eng);
     bool skipped = false;
@@ -1077,11 +1077,11 @@ TEST(inplace_conflict_resolution, C2b_middle_link_downgraded_new_root_is_not_poo
     std::string build_error;
     program::ptr prog;
     try {
-        prog = build_formed(eng, g, true, skipped, why_not);   // Debug: D1 / I-1a-4 / D2 / D6 assertions run inside
+        prog = build_formed(eng, g, true, skipped, why_not);   // Debug: the consistency assertions run inside
     } catch (const std::exception& e) {
         build_error = e.what();
     }
-    ASSERT_TRUE(build_error.empty()) << "D2 / D6 / I-1a-4 must pass on a downgraded middle link: " << build_error;
+    ASSERT_TRUE(build_error.empty()) << "the consistency assertions must pass on a downgraded middle link: " << build_error;
     if (skipped) {
         GTEST_SKIP() << "construction not formed: no formed sum at the freeze for" << why_not;
     }
@@ -1111,7 +1111,7 @@ TEST(inplace_conflict_resolution, C2b_middle_link_downgraded_new_root_is_not_poo
     EXPECT_EQ(mismatches(run_net(net, eng, g), run_reference(eng, g)), 0u);
 }
 
-// ---- E7: Safe neutrality: switch on and off give identical frozen lists, restrictions, can_share_buffer and bit-identical outputs -------
+// ---- Safe neutrality: switch on and off give identical frozen lists, restrictions, can_share_buffer and bit-identical outputs -------
 namespace {
 void run_e7(const fc_graph& g) {
     auto& eng = get_test_engine();
@@ -1146,17 +1146,17 @@ void run_e7(const fc_graph& g) {
 }
 }  // namespace
 
-TEST(inplace_conflict_resolution, E7_safe_graph_is_neutral_base) {
-    P1A_SKIP_IF_NO_IMMAD();
+TEST(inplace_conflict_resolution, safe_graph_is_neutral_base) {
+    RESOLUTION_SKIP_IF_NO_IMMAD();
     run_e7(base_graph(get_test_engine()));
 }
 
-TEST(inplace_conflict_resolution, E7_safe_graph_is_neutral_residual_chain_depth3) {
-    P1A_SKIP_IF_NO_IMMAD();
+TEST(inplace_conflict_resolution, safe_graph_is_neutral_residual_chain_depth3) {
+    RESOLUTION_SKIP_IF_NO_IMMAD();
     run_e7(chain_graph(get_test_engine()));
 }
 
-// ---- E8: cache export / import after a downgrade and after a kept sum -----------------------------------------------------------------
+// ---- cache export / import after a downgrade and after a kept sum -----------------------------------------------------------------
 namespace {
 void run_e8(const fc_graph& g, const std::string& writer, bool expect_downgrade) {
     auto& eng = get_test_engine();
@@ -1184,18 +1184,18 @@ void run_e8(const fc_graph& g, const std::string& writer, bool expect_downgrade)
 }
 }  // namespace
 
-TEST(inplace_conflict_resolution, E8_cache_roundtrip_after_downgrade) {
-    P1A_SKIP_IF_NO_IMMAD();
-    run_e8(row11_fc_graph(get_test_engine(), true), "W", true);
+TEST(inplace_conflict_resolution, cache_roundtrip_after_downgrade) {
+    RESOLUTION_SKIP_IF_NO_IMMAD();
+    run_e8(sum_into_view_fc_graph(get_test_engine(), true), "W", true);
 }
 
-TEST(inplace_conflict_resolution, E8_cache_roundtrip_kept_sum) {
-    P1A_SKIP_IF_NO_IMMAD();
+TEST(inplace_conflict_resolution, cache_roundtrip_kept_sum) {
+    RESOLUTION_SKIP_IF_NO_IMMAD();
     run_e8(base_graph(get_test_engine()), "W", false);
 }
 
-// ---- E10: a true OOOQ program (use_onednn off): no candidates, restrictions bit-identical with the switch on and off --------------------
-TEST(inplace_conflict_resolution, E10_oooq_and_in_order_without_onednn_are_neutral) {
+// ---- a true OOOQ program (use_onednn off): no candidates, restrictions bit-identical with the switch on and off --------------------
+TEST(inplace_conflict_resolution, oooq_and_in_order_without_onednn_are_neutral) {
     auto& eng = get_test_engine();
     for (auto q : {QueueTypes::out_of_order, QueueTypes::in_order}) {
         auto make = [&](bool on) {
@@ -1231,8 +1231,8 @@ TEST(inplace_conflict_resolution, E10_oooq_and_in_order_without_onednn_are_neutr
     }
 }
 
-// ---- E11: dynamic nodes never carry a frozen in-place sum, so the dynamic program has no candidates --------------------------------------
-TEST(inplace_conflict_resolution, E11_dynamic_program_has_no_candidates) {
+// ---- dynamic nodes never carry a frozen in-place sum, so the dynamic program has no candidates --------------------------------------
+TEST(inplace_conflict_resolution, dynamic_program_has_no_candidates) {
     auto& eng = get_test_engine();
     ExecutionConfig config = get_test_default_config(eng);
     config.set_property(ov::intel_gpu::optimize_data(true));
@@ -1252,10 +1252,10 @@ TEST(inplace_conflict_resolution, E11_dynamic_program_has_no_candidates) {
     EXPECT_TRUE(rep->entries.empty());
 }
 
-// ---- E12: frozen / live divergence after the freeze (X becomes a user-visible output): F5 downgrades first, 1a sees no candidate; the three
+// ---- frozen / live divergence after the freeze (X becomes a user-visible output): the freeze-time re-check downgrades first, the conflict resolution sees no candidate; the three
 //      sides (frozen entry, impl slot, get_reused) agree and the output is right ------------------------------------------------------------
-TEST(inplace_conflict_resolution, E12_divergence_after_freeze_three_sides_agree) {
-    P1A_SKIP_IF_NO_IMMAD();
+TEST(inplace_conflict_resolution, divergence_after_freeze_three_sides_agree) {
+    RESOLUTION_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto g = base_graph(eng);
     bool formed = true;
@@ -1275,14 +1275,14 @@ TEST(inplace_conflict_resolution, E12_divergence_after_freeze_three_sides_agree)
     ASSERT_GE(dep, 0);
     const auto* rep = prog->get_inplace_conflict_report();
     ASSERT_NE(rep, nullptr);
-    EXPECT_EQ(rep->candidates, 0u) << "F5 must have downgraded the sum before the 1a planner: " << rep->summary();
+    EXPECT_EQ(rep->candidates, 0u) << "the freeze-time re-check must have downgraded the sum before the planner: " << rep->summary();
     expect_downgraded(*prog, "W", dep);
     network net(prog, 0);
     EXPECT_EQ(mismatches(run_net(net, eng, g), run_reference(eng, g)), 0u);
 }
 
 // =====================================================================================================================================
-// Slice 1a-2: the binary_mul_inplace veto (frozen entry relabelled binary_mul + attrs slot algorithm swapped, no new field).
+// The binary_mul_inplace veto (frozen entry relabelled binary_mul + attrs slot algorithm swapped, no new field).
 // =====================================================================================================================================
 namespace {
 
@@ -1342,7 +1342,7 @@ bool frozen_has(const program_node& n, onednn_post_op_type t) {
     return false;
 }
 
-// a hand-written plan that vetoes the mul_inplace of W (the real planner never does on a real graph: M0/M1 make the version set {P_m})
+// a hand-written plan that vetoes the mul_inplace of W (the real planner never does on a real graph: the mul_inplace eligibility rules make the version set {P_m})
 inplace_conflict_plan mul_veto_plan(program& p, int32_t dep) {
     inplace_conflict_plan plan;
     inplace_conflict_action a;
@@ -1357,9 +1357,9 @@ inplace_conflict_plan mul_veto_plan(program& p, int32_t dep) {
 
 }  // namespace
 
-// M1: a real FC mul_inplace is planned and judged Safe: kept, frozen entry and impl untouched (zero behaviour change on real graphs).
-TEST(inplace_conflict_resolution, M1_real_mul_inplace_is_planned_safe_and_kept) {
-    P1A_SKIP_IF_NO_IMMAD();
+// a real FC mul_inplace is planned and judged Safe: kept, frozen entry and impl untouched (zero behaviour change on real graphs).
+TEST(inplace_conflict_resolution, real_mul_inplace_is_planned_safe_and_kept) {
+    RESOLUTION_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto g = mul_graph(eng);
     int32_t dep = -1;
@@ -1391,10 +1391,10 @@ TEST(inplace_conflict_resolution, M1_real_mul_inplace_is_planned_safe_and_kept) 
     EXPECT_EQ(mismatches(run_net(net, eng, g), run_reference(eng, g)), 0u);
 }
 
-// M2: the executor vetoes a mul_inplace from a hand-written plan: frozen entry binary_mul, attrs slot algorithm binary_mul, impl rebuilt, no alias
+// the executor vetoes a mul_inplace from a hand-written plan: frozen entry binary_mul, attrs slot algorithm binary_mul, impl rebuilt, no alias
 // at runtime (G-impl), output equal to the reference, and the state survives an export / import round trip.
-TEST(inplace_conflict_resolution, M2_mul_veto_relabels_entry_swaps_alg_and_roundtrips) {
-    P1A_SKIP_IF_NO_IMMAD();
+TEST(inplace_conflict_resolution, mul_veto_relabels_entry_swaps_alg_and_roundtrips) {
+    RESOLUTION_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto g = mul_graph(eng);
     int32_t dep = -1;
@@ -1452,9 +1452,9 @@ TEST(inplace_conflict_resolution, M2_mul_veto_relabels_entry_swaps_alg_and_round
     EXPECT_EQ(mismatches(run_net(net_i, eng, g), run_reference(eng, g)), 0u);
 }
 
-// M3: a non-oneDNN impl (OCL under a oneDNN-preferred node, F17 G-impl) only gets its frozen label changed: attrs and impl are untouched.
-TEST(inplace_conflict_resolution, M3_mul_veto_on_non_onednn_impl_only_relabels) {
-    P1A_SKIP_IF_NO_IMMAD();
+// a non-oneDNN impl (OCL under a oneDNN-preferred node, the impl-binding rule) only gets its frozen label changed: attrs and impl are untouched.
+TEST(inplace_conflict_resolution, mul_veto_on_non_onednn_impl_only_relabels) {
+    RESOLUTION_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto g = mul_graph(eng);
     int32_t dep = -1;
@@ -1506,7 +1506,7 @@ TEST(inplace_conflict_resolution, M3_mul_veto_on_non_onednn_impl_only_relabels) 
     EXPECT_EQ(mismatches(run_net(net, eng, g), run_reference(eng, g)), 0u);
 }
 
-// ---- fix round: fail-loud executor, off-axis writer, no_edge and the P-1 diagnostic ----------------------------------------------------
+// ---- fail-loud executor, off-axis writer, no_edge and the downgrade diagnostic ----------------------------------------------------
 namespace {
 inplace_conflict_plan one_action_plan(program& p, const std::string& w, int32_t dep, edge_origin origin, std::vector<war_witness> wit = {}) {
     inplace_conflict_plan plan;
@@ -1522,9 +1522,9 @@ inplace_conflict_plan one_action_plan(program& p, const std::string& w, int32_t 
 }
 }  // namespace
 
-// F1 (Step 6 MEDIUM-1): a planned downgrade without a frozen entry is an implementation defect: it throws in every build type (sum and mul).
-TEST(inplace_conflict_resolution, F1_downgrade_without_frozen_entry_throws_in_every_build) {
-    P1A_SKIP_IF_NO_IMMAD();
+// a planned downgrade without a frozen entry is an implementation defect: it throws in every build type (sum and mul).
+TEST(inplace_conflict_resolution, downgrade_without_frozen_entry_throws_in_every_build) {
+    RESOLUTION_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto g = base_graph(eng);
     bool skipped = false;
@@ -1544,8 +1544,8 @@ TEST(inplace_conflict_resolution, F1_downgrade_without_frozen_entry_throws_in_ev
     }
 }
 
-// F2 (Step 6 LOW-3): a writer without a position on a valid axis is a node-level Unknown (downgrade), never an assertion.
-TEST(inplace_conflict_resolution, F2_planner_off_axis_writer_is_node_unknown_without_assert) {
+// a writer without a position on a valid axis is a node-level Unknown (downgrade), never an assertion.
+TEST(inplace_conflict_resolution, planner_off_axis_writer_is_node_unknown_without_assert) {
     auto& eng = get_test_engine();
     auto prog = make_hand(eng, plan_fan(), {"Z"});
     force_order(*prog, {"P", "Y", "W", "Z"});
@@ -1567,17 +1567,17 @@ TEST(inplace_conflict_resolution, F2_planner_off_axis_writer_is_node_unknown_wit
     EXPECT_NE(plan.actions[0].r.reasons & wr_writer_off_axis, 0u) << plan_str(plan);
 }
 
-// F3a (Step 6 LOW-4 / Step 7 C3): a frozen mul_inplace that the live predicate rejects has no engine edge: it is counted as no_edge (not kept,
+// a frozen mul_inplace that the live predicate rejects has no engine edge: it is counted as no_edge (not kept,
 // not downgraded) and runs correctly (G-impl).
-TEST(inplace_conflict_resolution, F3a_candidate_without_live_edge_is_counted_as_no_edge) {
-    P1A_SKIP_IF_NO_IMMAD();
+TEST(inplace_conflict_resolution, candidate_without_live_edge_is_counted_as_no_edge) {
+    RESOLUTION_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto g = mul_graph(eng);
     int32_t dep = -1;
     auto hook = [&](program& p) {
         dep = mul_dep_if_formed(p.get_node("W"));
         if (dep >= 0) {
-            p.get_node("A").set_output(true);   // post-freeze divergence: the live predicate now rejects the mul_inplace (M3)
+            p.get_node("A").set_output(true);   // post-freeze divergence: the live predicate now rejects the mul_inplace
         }
     };
     auto prog = build_staged(eng, g, true, hook);
@@ -1598,12 +1598,12 @@ TEST(inplace_conflict_resolution, F3a_candidate_without_live_edge_is_counted_as_
     EXPECT_EQ(mismatches(run_net(net, eng, g), run_reference(eng, g)), 0u);
 }
 
-// F3b: the P-1 diagnostic counts a downgrade only when every witness reader is a can_be_optimized node.
-TEST(inplace_conflict_resolution, F3b_unsafe_all_witnesses_cbo_counter) {
-    P1A_SKIP_IF_NO_IMMAD();
+// the downgrade diagnostic counts a downgrade only when every witness reader is a can_be_optimized node.
+TEST(inplace_conflict_resolution, unsafe_all_witnesses_cbo_counter) {
+    RESOLUTION_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     for (const bool cbo_witness : {true, false}) {
-        auto g = row11_fc_graph(eng, /*late=*/false);
+        auto g = sum_into_view_fc_graph(eng, /*late=*/false);
         int32_t dep = -1;
         inplace_conflict_report rep;
         auto hook = [&](program& p) {

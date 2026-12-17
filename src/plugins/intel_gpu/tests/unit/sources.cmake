@@ -101,7 +101,7 @@ set(GPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/passes/inplace_alias_conflict_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/inplace_alias_conflict_f12_f14_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/inplace_alias_conflict_f8_test.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/passes/inplace_alias_conflict_f4_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/passes/inplace_alias_conflict_sum_into_view_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/inplace_alias_conflict_f6_f13_predicate_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/inplace_conflict_resolution_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/kernels_cache_test.cpp

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-// Phase 0.5b: provider edge table (E*), exec_axis (X*), compile-time R/V rules and war_safe (W*, R*, V1).
+// Provider edge table, exec_axis, compile-time alias rules and war_safe.
 // Hand graphs are built with no_optimizations; flags (can_be_optimized / runtime_skippable / output / impl type) are set by the test, so
 // the engine and the rules are exercised as pure functions of the node flags. Tests that need a oneDNN in-place writer are GTEST_SKIPped
 // without supports_immad (a SKIP counts as "not covered").
@@ -94,9 +94,9 @@ topology concat_topology() {
     topology t;
     t.add(input_layout("in1", f32_l()));
     t.add(input_layout("in2", f32_l()));
-    t.add(activation("P1", input_info("in1"), activation_func::relu));
-    t.add(activation("P2", input_info("in2"), activation_func::abs));
-    t.add(concatenation("C", {input_info("P1"), input_info("P2")}, 1, data_types::f32));
+    t.add(activation("pred1", input_info("in1"), activation_func::relu));
+    t.add(activation("pred2", input_info("in2"), activation_func::abs));
+    t.add(concatenation("C", {input_info("pred1"), input_info("pred2")}, 1, data_types::f32));
     t.add(activation("O", input_info("C"), activation_func::abs));
     return t;
 }
@@ -114,9 +114,9 @@ topology dyn_concat_topology() {
     topology t;
     t.add(input_layout("in1", layout{ov::PartialShape::dynamic(4), data_types::f32, format::bfyx}));
     t.add(input_layout("in2", layout{ov::PartialShape::dynamic(4), data_types::f32, format::bfyx}));
-    t.add(reorder("P1", input_info("in1"), format::bfyx, data_types::f16));
-    t.add(reorder("P2", input_info("in2"), format::bfyx, data_types::f16));
-    t.add(concatenation("C", {input_info("P1"), input_info("P2")}, 1));
+    t.add(reorder("pred1", input_info("in1"), format::bfyx, data_types::f16));
+    t.add(reorder("pred2", input_info("in2"), format::bfyx, data_types::f16));
+    t.add(concatenation("C", {input_info("pred1"), input_info("pred2")}, 1));
     t.add(activation("R", input_info("C"), activation_func::abs));
     t.add(reorder("O", input_info("R"), format::bfyx, data_types::f32));
     return t;
@@ -165,7 +165,7 @@ std::string dump_aa(const alias_analysis& aa) {
     return os.str();
 }
 
-// A fixed set of hand graphs whose partition was recorded at HEAD (911e505b01), before the provider edge table existed.
+// A fixed set of hand graphs whose partition was recorded with the previous implementation, before the provider edge table existed.
 std::string e2_dump_all() {
     auto& eng = get_test_engine();
     std::ostringstream os;
@@ -210,26 +210,26 @@ std::string e2_dump_all() {
 }  // namespace
 
 // ==============================================================================================================================
-// E2. build() without extra edges keeps the class partition of HEAD 911e505b01 (golden recorded before the provider edge table).
+// build() without extra edges keeps the class partition of the previous implementation (golden recorded before the provider edge table).
 // ==============================================================================================================================
-TEST(alias_validation, E2_partition_matches_head_golden) {
+TEST(alias_validation, partition_matches_golden_dump) {
     static const char* const golden = R"GOLD(### chain
 class root=in:0 fb=0x0 dm=0x1 place=1 members=[in:0/k0/o0/r0 ] readers=[P ]
 class root=P:0 fb=0x0 dm=0x0 place=4 members=[P:0/k0/o0/r0 R:0/k1/o0/r1 Q:0/k1/o0/r1 ] readers=[O ]
 class root=O:0 fb=0x0 dm=0x4 place=3 members=[O:0/k0/o0/r0 ] readers=[]
 ### concat
-class root=in2:0 fb=0x0 dm=0x1 place=1 members=[in2:0/k0/o0/r0 ] readers=[P2 ]
-class root=C:0 fb=0x0 dm=0x0 place=4 members=[P2:0/k3/o1/r1 P1:0/k3/o1/r1 C:0/k0/o0/r0 ] readers=[O ]
-class root=in1:0 fb=0x0 dm=0x1 place=1 members=[in1:0/k0/o0/r0 ] readers=[P1 ]
+class root=in2:0 fb=0x0 dm=0x1 place=1 members=[in2:0/k0/o0/r0 ] readers=[pred2 ]
+class root=C:0 fb=0x0 dm=0x0 place=4 members=[pred2:0/k3/o1/r1 pred1:0/k3/o1/r1 C:0/k0/o0/r0 ] readers=[O ]
+class root=in1:0 fb=0x0 dm=0x1 place=1 members=[in1:0/k0/o0/r0 ] readers=[pred1 ]
 class root=O:0 fb=0x0 dm=0x4 place=3 members=[O:0/k0/o0/r0 ] readers=[]
 ### crop
 class root=in:0 fb=0x0 dm=0x1 place=1 members=[in:0/k0/o0/r0 ] readers=[P ]
 class root=P:0 fb=0x0 dm=0x0 place=4 members=[P:0/k0/o0/r0 K:0/k1/o2/r1 ] readers=[O ]
 class root=O:0 fb=0x0 dm=0x4 place=3 members=[O:0/k0/o0/r0 ] readers=[]
 ### dyn_concat
-class root=in2:0 fb=0x0 dm=0x1 place=1 members=[in2:0/k0/o0/r0 ] readers=[P2 ]
-class root=C:0 fb=0x0 dm=0x0 place=4 members=[P2:0/k5/o3/r2 P1:0/k5/o3/r2 C:0/k0/o0/r0 R:0/k4/o0/r2 ] readers=[O ]
-class root=in1:0 fb=0x0 dm=0x1 place=1 members=[in1:0/k0/o0/r0 ] readers=[P1 ]
+class root=in2:0 fb=0x0 dm=0x1 place=1 members=[in2:0/k0/o0/r0 ] readers=[pred2 ]
+class root=C:0 fb=0x0 dm=0x0 place=4 members=[pred2:0/k5/o3/r2 pred1:0/k5/o3/r2 C:0/k0/o0/r0 R:0/k4/o0/r2 ] readers=[O ]
+class root=in1:0 fb=0x0 dm=0x1 place=1 members=[in1:0/k0/o0/r0 ] readers=[pred1 ]
 class root=O:0 fb=0x0 dm=0x4 place=3 members=[O:0/k0/o0/r0 ] readers=[]
 ### kv_cbo
 class root=state:0 fb=0x0 dm=0x1 place=1 members=[state:0/k0/o0/r0 ] readers=[rv ]
@@ -274,7 +274,7 @@ class root=O:0 fb=0x1 dm=0x4 place=0 members=[O:0/k0/o0/r0 ] readers=[]
 }
 
 // ==============================================================================================================================
-// E1. provider edge table and member fields.
+// provider edge table and member fields.
 // ==============================================================================================================================
 namespace {
 const alias_edge* the_edge_from(const alias_analysis& aa, const program_node& member, uint16_t port, size_t nth = 0) {
@@ -295,7 +295,7 @@ const alias_member* member_of(const alias_analysis& aa, const program_node& n, u
 }
 }  // namespace
 
-TEST(alias_validation, E1_view_chain_edges) {
+TEST(alias_validation, view_chain_edges) {
     auto& eng = get_test_engine();
     auto prog = make_hand(eng, chain_topology(), {"O"});
     prog->get_node("R").can_be_optimized(true);
@@ -329,14 +329,14 @@ TEST(alias_validation, E1_view_chain_edges) {
     EXPECT_EQ(mp->provider_node, nullptr);
 }
 
-TEST(alias_validation, E1_concat_and_crop_edges) {
+TEST(alias_validation, concat_and_crop_edges) {
     auto& eng = get_test_engine();
     {
         auto prog = make_hand(eng, concat_topology(), {"O"});
         prog->get_node("C").can_be_optimized(true);
         auto aa = alias_analysis::build(*prog);
         ASSERT_EQ(aa.edges().size(), 2u);
-        for (const char* id : {"P1", "P2"}) {
+        for (const char* id : {"pred1", "pred2"}) {
             const auto* e = the_edge_from(aa, prog->get_node(id), 0);
             ASSERT_NE(e, nullptr) << id;
             EXPECT_EQ(e->provider_node, &prog->get_node("C"));
@@ -363,7 +363,7 @@ TEST(alias_validation, E1_concat_and_crop_edges) {
         prog->get_node("C").set_runtime_skippable(true);
         prog->get_node("R").set_runtime_skippable(true);
         auto aa = alias_analysis::build(*prog);
-        const auto* e = the_edge_from(aa, prog->get_node("P1"), 0);
+        const auto* e = the_edge_from(aa, prog->get_node("pred1"), 0);
         ASSERT_NE(e, nullptr);
         EXPECT_EQ(e->kind, alias_kind::MAY_SUBREGION);
         EXPECT_EQ(e->off, offset_tag::RUNTIME);
@@ -375,7 +375,7 @@ TEST(alias_validation, E1_concat_and_crop_edges) {
     }
 }
 
-TEST(alias_validation, E1_kv_lora_stateless_assign) {
+TEST(alias_validation, kv_lora_stateless_assign) {
     auto& eng = get_test_engine();
     {   // kv_cache, non cbo: MAY_INPLACE edge to the read_value, registered persistent writer
         auto prog = make_hand(eng, kv_topology(false, "v0", "v0"), {"O"});
@@ -471,7 +471,7 @@ TEST(alias_validation, E1_kv_lora_stateless_assign) {
     }
 }
 
-TEST(alias_validation, E1_nms_gather_port_k_edges) {
+TEST(alias_validation, nms_gather_port_k_edges) {
     auto& eng = get_test_engine();
     topology t;
     t.add(input_layout("boxes", layout{ov::PartialShape{1, 8, 4}, data_types::f32, format::bfyx}));
@@ -500,8 +500,8 @@ TEST(alias_validation, E1_nms_gather_port_k_edges) {
     }
 }
 
-// ---- hypothetical edges (N13) and role conflict causes ----
-TEST(alias_validation, E1_hypothetical_inplace_edges_and_n13) {
+// ---- hypothetical edges and role conflict causes ----
+TEST(alias_validation, hypothetical_inplace_edges) {
     auto& eng = get_test_engine();
     auto prog = make_hand(eng, chain_topology(), {"O"});
     const auto base = alias_analysis::build(*prog);
@@ -516,16 +516,16 @@ TEST(alias_validation, E1_hypothetical_inplace_edges_and_n13) {
     EXPECT_EQ(e->dep_index, 0);
     EXPECT_TRUE(with.rejected_hypotheticals().empty());
     EXPECT_TRUE(base.edges().empty());
-    // N13: layout mismatch (concat output is twice the size of its predecessor) -> not added, recorded
+    // layout mismatch (concat output is twice the size of its predecessor) -> not added, recorded
     auto cp = make_hand(eng, concat_topology(), {"O"});
     std::vector<hypothetical_inplace> bad{{&cp->get_node("C"), 0}, {&cp->get_node("C"), 5}, {nullptr, 0}};
     auto rej = alias_analysis::build(*cp, compile_time_envelope{}, &bad);
     EXPECT_EQ(rej.rejected_hypotheticals().size(), 3u);
     EXPECT_TRUE(rej.edges().empty());
-    EXPECT_NE(rej.class_of(cp->get_node("C")), rej.class_of(cp->get_node("P1")));
+    EXPECT_NE(rej.class_of(cp->get_node("C")), rej.class_of(cp->get_node("pred1")));
 }
 
-TEST(alias_validation, E1_for_each_tensor_user_enumerates_each_dependency_index) {
+TEST(alias_validation, for_each_tensor_user_enumerates_each_dependency_index) {
     auto& eng = get_test_engine();
     topology t;
     t.add(input_layout("in", f32_l()));
@@ -546,9 +546,9 @@ TEST(alias_validation, E1_for_each_tensor_user_enumerates_each_dependency_index)
     EXPECT_EQ(n1, 0u);
 }
 
-TEST(alias_validation, E1_role_conflict_causes) {
+TEST(alias_validation, role_conflict_causes) {
     auto& eng = get_test_engine();
-    {   // two allocators in one class (kv_cache as concat slot AND variable alias, A18g)
+    {   // two allocators in one class (kv_cache as concat slot AND variable alias)
         topology t = kv_topology(false, "v0", "v0");
         t.add(input_layout("other", layout{ov::PartialShape{1, 2, 5, 8}, data_types::f16, format::bfyx}));
         t.add(concatenation("C", {input_info("kv"), input_info("other")}, 2));
@@ -561,7 +561,7 @@ TEST(alias_validation, E1_role_conflict_causes) {
         EXPECT_NE(c->role_conflict_causes & rc_allocators_not_one, 0u);
         const auto* ms = member_of(aa, prog->get_node("kv"));
         ASSERT_NE(ms, nullptr);
-        EXPECT_EQ(ms->edge_count, 2) << "A18g: concat slot edge plus kv alias edge";
+        EXPECT_EQ(ms->edge_count, 2) << "kv_cache as concat slot: concat slot edge plus kv alias edge";
     }
     {   // a plain class has none
         auto prog = make_hand(eng, chain_topology(), {"O"});
@@ -574,7 +574,7 @@ TEST(alias_validation, E1_role_conflict_causes) {
 }
 
 // ==============================================================================================================================
-// X1-X4. exec_axis
+// exec_axis
 // ==============================================================================================================================
 namespace {
 topology branch_topology() {
@@ -585,8 +585,8 @@ topology branch_topology() {
     t.add(eltwise("D", {input_info("in1"), input_info("in1")}, eltwise_mode::sum));
     t.add(eltwise("Z", {input_info("in2"), input_info("in2")}, eltwise_mode::sum));
     t.add(reorder("P0", input_info("D"), format::bfyx, data_types::f16));
-    t.add(reorder("P1", input_info("Z"), format::bfyx, data_types::f16));
-    t.add(concatenation("C", {input_info("P0"), input_info("P1")}, 1));
+    t.add(reorder("pred1", input_info("Z"), format::bfyx, data_types::f16));
+    t.add(concatenation("C", {input_info("P0"), input_info("pred1")}, 1));
     t.add(reorder("output", input_info("C"), format::bfyx, data_types::f32));
     return t;
 }
@@ -612,7 +612,7 @@ void force_order(program& prog, const std::vector<primitive_id>& ids) {
 }
 }  // namespace
 
-TEST(alias_validation, X1_static_network_axis_equals_exec_order) {
+TEST(alias_validation, static_network_axis_equals_exec_order) {
     auto& eng = get_test_engine();
     topology t;
     t.add(input_layout("in", f32_l()));
@@ -634,7 +634,7 @@ TEST(alias_validation, X1_static_network_axis_equals_exec_order) {
     EXPECT_FALSE(ax.position(prog->get_node("w")).has_value());
 }
 
-TEST(alias_validation, X2_dynamic_runtime_concat_axis_equals_exec_order) {
+TEST(alias_validation, dynamic_runtime_concat_axis_equals_exec_order) {
     auto& eng = get_test_engine();
     auto prog = build_to_post(eng, branch_topology(), make_cfg(eng, QueueTypes::in_order, true));
     ASSERT_TRUE(prog->get_node("C").can_be_optimized());
@@ -649,11 +649,11 @@ TEST(alias_validation, X2_dynamic_runtime_concat_axis_equals_exec_order) {
         EXPECT_EQ(ax.position(prog->get_node(ids[i])), std::optional<uint32_t>(static_cast<uint32_t>(i))) << ids[i];
     }
     // the predecessors of the runtime concat sit directly in front of it, in dependency order
-    EXPECT_EQ(*ax.position(prog->get_node("C")), *ax.position(prog->get_node("P1")) + 1);
-    EXPECT_EQ(*ax.position(prog->get_node("P1")), *ax.position(prog->get_node("P0")) + 1);
+    EXPECT_EQ(*ax.position(prog->get_node("C")), *ax.position(prog->get_node("pred1")) + 1);
+    EXPECT_EQ(*ax.position(prog->get_node("pred1")), *ax.position(prog->get_node("P0")) + 1);
 }
 
-TEST(alias_validation, X3_out_of_order_queue_has_no_axis) {
+TEST(alias_validation, out_of_order_queue_has_no_axis) {
     auto& eng = get_test_engine();
     auto cfg = make_cfg(eng, QueueTypes::out_of_order, false, {"O"});
     auto prog = make_hand(eng, chain_topology(), {"O"}, QueueTypes::out_of_order);
@@ -664,11 +664,11 @@ TEST(alias_validation, X3_out_of_order_queue_has_no_axis) {
     EXPECT_FALSE(ax.position(prog->get_node("P")).has_value());
 }
 
-TEST(alias_validation, X4_broken_normalization_is_reported) {
+TEST(alias_validation, broken_normalization_is_reported) {
     auto& eng = get_test_engine();
     auto prog = build_to_post(eng, branch_topology(), make_cfg(eng, QueueTypes::in_order, true), /*run_post=*/false);
     ASSERT_TRUE(prog->get_node("C").can_be_optimized());
-    force_order(*prog, {"in1", "D", "P0", "in2", "Z", "P1", "C"});
+    force_order(*prog, {"in1", "D", "P0", "in2", "Z", "pred1", "C"});
     ASSERT_FALSE(runtime_concat_order::is_normalized(runtime_concat_order::filtered_processing_order(prog->get_processing_order())));
     const auto ax = exec_axis::build(*prog);
     EXPECT_EQ(ax.get_status(), exec_axis::status::not_normalized);
@@ -697,7 +697,7 @@ war_run war_of(program& prog, const std::string& id, int dep, const std::vector<
         extra.push_back({&prog.get_node(h.first), h.second});
     }
     war_run r{alias_analysis::build(prog, compile_time_envelope{}, &extra), axis ? *axis : exec_axis::build(prog), {}};
-    EXPECT_TRUE(r.aa.rejected_hypotheticals().empty()) << "a hypothetical edge was rejected (N13)";
+    EXPECT_TRUE(r.aa.rejected_hypotheticals().empty()) << "a hypothetical edge was rejected";
     r.res = war_safe(r.aa, r.ax, war_query{&prog.get_node(id), dep, 0});
     return r;
 }
@@ -744,8 +744,8 @@ std::vector<std::string> fan_outs(bool with_y = true, bool with_z = false) {
 
 }  // namespace
 
-// W1/W2: simple residual, with and without a second reader before / after the writer.
-TEST(alias_validation, W1_single_reader_is_safe) {
+// simple residual, with and without a second reader before / after the writer.
+TEST(alias_validation, single_reader_is_safe) {
     auto& eng = get_test_engine();
     auto prog = make_hand(eng, fan_topology(false), fan_outs(false));
     auto r = war_of(*prog, "W", 0, {{"W", 0}});
@@ -754,7 +754,7 @@ TEST(alias_validation, W1_single_reader_is_safe) {
     EXPECT_EQ(r.res.writer_pos, static_cast<int64_t>(*r.ax.position(prog->get_node("W"))));
 }
 
-TEST(alias_validation, W2_late_reader_is_unsafe_and_early_reader_is_safe) {
+TEST(alias_validation, late_reader_is_unsafe_and_early_reader_is_safe) {
     auto& eng = get_test_engine();
     {
         auto prog = make_hand(eng, fan_topology(), fan_outs());
@@ -775,8 +775,8 @@ TEST(alias_validation, W2_late_reader_is_unsafe_and_early_reader_is_safe) {
     }
 }
 
-// W3 (F29 construction at engine level): the overwritten tensor A has a view R (cbo) whose reader Y runs after W.
-TEST(alias_validation, W3_late_reader_of_a_view_of_the_overwritten_tensor) {
+// the overwritten tensor A has a view R (cbo) whose reader Y runs after W.
+TEST(alias_validation, late_reader_of_a_view_of_the_overwritten_tensor) {
     auto& eng = get_test_engine();
     auto make = [&](bool late) {
         topology t;
@@ -795,7 +795,7 @@ TEST(alias_validation, W3_late_reader_of_a_view_of_the_overwritten_tensor) {
         auto r = war_of(*prog, "W", 0, {{"W", 0}});
         EXPECT_VERDICT(r, war_verdict::Unsafe);
         EXPECT_REASON(r, wr_late_reader);
-        // R itself reads A after the writer (conservative, P-1), Y reads R: it is found through the view edge going down
+        // R itself reads A after the writer (conservative), Y reads R: it is found through the view edge going down
         bool found = false;
         for (const auto& w : r.res.witnesses) {
             found = found || (w.reader == &prog->get_node("Y") && w.via_node == &prog->get_node("R"));
@@ -809,8 +809,8 @@ TEST(alias_validation, W3_late_reader_of_a_view_of_the_overwritten_tensor) {
     }
 }
 
-// W4 (F4 row 11 at engine level): the writer reads a VIEW V; the owner O of V has another reader Z.
-TEST(alias_validation, W4_late_reader_of_the_owner_of_the_overwritten_view) {
+// the writer reads a VIEW V; the owner O of V has another reader Z.
+TEST(alias_validation, late_reader_of_the_owner_of_the_overwritten_view) {
     auto& eng = get_test_engine();
     auto make = [&](bool late) {
         topology t;
@@ -840,7 +840,7 @@ TEST(alias_validation, W4_late_reader_of_the_owner_of_the_overwritten_view) {
     }
 }
 
-// slot / holder cases (F10). C = concat(S1, S2) is an in-place holder.
+// slot / holder cases. C = concat(S1, S2) is an in-place holder.
 namespace {
 topology slots_topology() {
     topology t;
@@ -854,8 +854,8 @@ topology slots_topology() {
 }
 }  // namespace
 
-// W5: the writer overwrites the holder: every reader of any slot after the writer is a victim; static siblings included.
-TEST(alias_validation, W5_holder_overwritten_slot_reader_decides) {
+// the writer overwrites the holder: every reader of any slot after the writer is a victim; static siblings included.
+TEST(alias_validation, holder_overwritten_slot_reader_decides) {
     auto& eng = get_test_engine();
     auto make = [&](bool late) {
         topology t = slots_topology();
@@ -880,8 +880,8 @@ TEST(alias_validation, W5_holder_overwritten_slot_reader_decides) {
     }
 }
 
-// W6: overwriting one slot: the holder (and its readers) are affected, the static sibling slots are not (pruned).
-TEST(alias_validation, W6_slot_overwritten_static_sibling_is_pruned_holder_is_not) {
+// overwriting one slot: the holder (and its readers) are affected, the static sibling slots are not (pruned).
+TEST(alias_validation, slot_overwritten_static_sibling_is_pruned_holder_is_not) {
     auto& eng = get_test_engine();
     auto make = [&](bool writer_before_holder_reader) {
         topology t = slots_topology();
@@ -907,8 +907,8 @@ TEST(alias_validation, W6_slot_overwritten_static_sibling_is_pruned_holder_is_no
     }
 }
 
-// W7: dynamic (RUNTIME offset) siblings are never pruned.
-TEST(alias_validation, W7_runtime_offset_sibling_is_not_pruned) {
+// dynamic (RUNTIME offset) siblings are never pruned.
+TEST(alias_validation, runtime_offset_sibling_is_not_pruned) {
     auto& eng = get_test_engine();
     topology t;
     t.add(input_layout("in1", layout{ov::PartialShape::dynamic(4), data_types::f32, format::bfyx}));
@@ -925,7 +925,7 @@ TEST(alias_validation, W7_runtime_offset_sibling_is_not_pruned) {
     c.can_be_optimized(true);
     c.set_runtime_skippable(true);
     force_order(*prog, {"S1", "S2", "C", "O", "WW", "Z"});
-    // WW is a second user of S1, so the runtime concat would be cancelled by F9 and the real axis is not normalized: use the order as given
+    // WW is a second user of S1, so the runtime concat would be cancelled (a predecessor with a second user disables the in-place concat) and the real axis is not normalized: use the order as given
     std::unordered_map<const program_node*, uint32_t> pos;
     uint32_t k = 0;
     for (auto* n : prog->get_processing_order()) {
@@ -944,8 +944,8 @@ TEST(alias_validation, W7_runtime_offset_sibling_is_not_pruned) {
     EXPECT_TRUE(z) << why(r.res);
 }
 
-// W8: cascaded concat: overwriting an inner slot is visible in the outer holder.
-TEST(alias_validation, W8_cascaded_concat_reaches_the_outer_holder) {
+// cascaded concat: overwriting an inner slot is visible in the outer holder.
+TEST(alias_validation, cascaded_concat_reaches_the_outer_holder) {
     auto& eng = get_test_engine();
     topology t;
     t.add(input_layout("in1", f32_l()));
@@ -972,8 +972,8 @@ TEST(alias_validation, W8_cascaded_concat_reaches_the_outer_holder) {
     EXPECT_VERDICT(r2, war_verdict::Safe);
 }
 
-// W9 (F11): the writer also reads the overwritten tensor (or a view of it) through another dependency.
-TEST(alias_validation, W9_self_read_through_another_port_or_a_view) {
+// the writer also reads the overwritten tensor (or a view of it) through another dependency.
+TEST(alias_validation, self_read_through_another_port_or_a_view) {
     auto& eng = get_test_engine();
     {   // eltwise(P, P): both dependencies are P
         topology t;
@@ -1003,9 +1003,9 @@ TEST(alias_validation, W9_self_read_through_another_port_or_a_view) {
     }
 }
 
-// W10 (F6): external roots. Graph inputs, constants, and the like are never overwritten; the reason is not forgotten when the
-// root is reached through an upstream in-place edge, and removing an upstream edge never turns Safe into Unsafe (W21).
-TEST(alias_validation, W10_external_root_input_layout_and_data) {
+// external roots. Graph inputs, constants, and the like are never overwritten; the reason is not forgotten when the
+// root is reached through an upstream in-place edge, and removing an upstream edge never turns Safe into Unsafe.
+TEST(alias_validation, external_root_input_layout_and_data) {
     auto& eng = get_test_engine();
     {
         topology t;
@@ -1039,7 +1039,7 @@ topology ext_chain_topology() {
 }
 }  // namespace
 
-TEST(alias_validation, W11_chain_from_external_root_marks_upstream_inplace_and_W21_is_monotonic) {
+TEST(alias_validation, chain_from_external_root_marks_upstream_inplace_and_verdict_is_monotonic) {
     auto& eng = get_test_engine();
     auto prog = make_hand(eng, ext_chain_topology(), {"S3"});
     {
@@ -1055,7 +1055,7 @@ TEST(alias_validation, W11_chain_from_external_root_marks_upstream_inplace_and_W
         auto r3 = war_of(*prog, "S2", 0, {{"S2", 0}});
         EXPECT_VERDICT(r3, war_verdict::Safe);
     }
-    // W21: for every subset of the upstream edges, a verdict of S3 can only get safer when edges are removed
+    // for every subset of the upstream edges, a verdict of S3 can only get safer when edges are removed
     int verdict_of[4];
     for (int mask = 0; mask < 4; ++mask) {
         std::vector<std::pair<std::string, int>> hyp{{"S3", 0}};
@@ -1078,8 +1078,8 @@ TEST(alias_validation, W11_chain_from_external_root_marks_upstream_inplace_and_W
     EXPECT_EQ(verdict_of[3], static_cast<int>(war_verdict::Unsafe));
 }
 
-// W12 (R5a): a version of the overwritten tensor is a network output (or becomes one through mutable_data).
-TEST(alias_validation, W12_visible_version) {
+// a version of the overwritten tensor is a network output (or becomes one through mutable_data).
+TEST(alias_validation, visible_version) {
     auto& eng = get_test_engine();
     {
         auto prog = make_hand(eng, fan_topology(false), {"W", "P"});
@@ -1113,8 +1113,8 @@ TEST(alias_validation, W12_visible_version) {
     }
 }
 
-// W13: persistent writers: kv_cache, assign, stateless_kv
-TEST(alias_validation, W13_kv_cache_and_assign_and_stateless_kv) {
+// persistent writers: kv_cache, assign, stateless_kv
+TEST(alias_validation, kv_cache_and_assign_and_stateless_kv) {
     auto& eng = get_test_engine();
     {
         auto prog = make_hand(eng, kv_topology(false, "v0", "v0"), {"O"});
@@ -1142,7 +1142,7 @@ TEST(alias_validation, W13_kv_cache_and_assign_and_stateless_kv) {
         EXPECT_VERDICT(r, war_verdict::Unsafe);
         EXPECT_REASON(r, wr_persistent_unregistered);
     }
-    {   // assign: a copy into the variable, the version set starts at the aliases of the variable (N1), not at dependency 0
+    {   // assign: a copy into the variable, the version set starts at the aliases of the variable, not at dependency 0
         topology t;
         t.add(input_layout("in", f32_l()));
         t.add(read_value{"rv", {input_info("in")}, "v0", {f32_l()}});
@@ -1200,8 +1200,8 @@ TEST(alias_validation, W13_kv_cache_and_assign_and_stateless_kv) {
     }
 }
 
-// W14: LoRA is opaque.
-TEST(alias_validation, W14_lora_is_unknown_opaque) {
+// LoRA is opaque.
+TEST(alias_validation, lora_is_unknown_opaque) {
     auto& eng = get_test_engine();
     auto prog = make_hand(eng, lora_topology(), {"O"});
     auto aa = alias_analysis::build(*prog);
@@ -1213,10 +1213,10 @@ TEST(alias_validation, W14_lora_is_unknown_opaque) {
     EXPECT_NE(r.reasons & wr_opaque, 0u);
 }
 
-// W14b: static lora with empty adapters is an identity alias, not a write. P has users {lora, W2}; W2 overwrites P while the lora output L
+// static lora with empty adapters is an identity alias, not a write. P has users {lora, W2}; W2 overwrites P while the lora output L
 // (the same buffer as P) is still read: L must be part of P's version set (opaque => Unknown; a late reader of L => Unsafe).
 // Order is forced by data dependencies: lora < E=abs(L) < W2=sum(P, E) < Z=sum(L, W2).
-TEST(alias_validation, W14b_lora_output_is_in_version_set_of_its_input) {
+TEST(alias_validation, lora_output_is_in_version_set_of_its_input) {
     auto& eng = get_test_engine();
     const auto lshape = layout{ov::PartialShape{1, 1, 256}, data_types::f32, format::bfyx};
     for (const bool late : {false, true}) {
@@ -1270,8 +1270,8 @@ TEST(alias_validation, W14b_lora_output_is_in_version_set_of_its_input) {
     }
 }
 
-// W15: OOOQ: only the order independent evidence survives.
-TEST(alias_validation, W15_out_of_order_queue) {
+// OOOQ: only the order independent evidence survives.
+TEST(alias_validation, out_of_order_queue) {
     auto& eng = get_test_engine();
     {
         auto prog = make_hand(eng, fan_topology(), fan_outs(), QueueTypes::out_of_order);
@@ -1294,8 +1294,8 @@ TEST(alias_validation, W15_out_of_order_queue) {
     }
 }
 
-// W16: CPU and shape_of
-TEST(alias_validation, W16_cpu_shape_of_and_body) {
+// CPU and shape_of
+TEST(alias_validation, cpu_shape_of_and_body) {
     auto& eng = get_test_engine();
     {   // CPU reader: Unknown, a GPU late reader on top makes it Unsafe
         auto prog = make_hand(eng, fan_topology(true, true), fan_outs(true, true));
@@ -1349,8 +1349,8 @@ TEST(alias_validation, W16_cpu_shape_of_and_body) {
     }
 }
 
-// W17: dynamic nodes never get a MUST in-place edge; a hypothetical writer on a dynamic node is MAYBE / MAY_INPLACE.
-TEST(alias_validation, W17_dynamic_node_never_has_must_inplace) {
+// dynamic nodes never get a MUST in-place edge; a hypothetical writer on a dynamic node is MAYBE / MAY_INPLACE.
+TEST(alias_validation, dynamic_node_never_has_must_inplace) {
     auto& eng = get_test_engine();
     topology t;
     t.add(input_layout("in", layout{ov::PartialShape::dynamic(4), data_types::f32, format::bfyx}));
@@ -1367,8 +1367,8 @@ TEST(alias_validation, W17_dynamic_node_never_has_must_inplace) {
     EXPECT_EQ(aa.edges()[0].act, edge_activity::MAYBE);
 }
 
-// W18: positions come from the axis, nothing else (W19): the same graph with an axis that swaps two nodes flips the verdict.
-TEST(alias_validation, W18_positions_are_read_from_the_axis_only) {
+// positions come from the axis, nothing else: the same graph with an axis that swaps two nodes flips the verdict.
+TEST(alias_validation, positions_are_read_from_the_axis_only) {
     auto& eng = get_test_engine();
     auto prog = make_hand(eng, fan_topology(), fan_outs());
     force_order(*prog, {"P", "W", "Y"});
@@ -1394,8 +1394,8 @@ TEST(alias_validation, W18_positions_are_read_from_the_axis_only) {
     EXPECT_REASON(r_partial, wr_reader_off_axis);
 }
 
-// W20: converging readers A -> X -> B, A -> u, B -> u: readers are enumerated per dependency index through the shared helper.
-TEST(alias_validation, W20_converging_readers) {
+// converging readers A -> X -> B, A -> u, B -> u: readers are enumerated per dependency index through the shared helper.
+TEST(alias_validation, converging_readers) {
     auto& eng = get_test_engine();
     auto make = [&](bool writer_last) {
         topology t;
@@ -1427,9 +1427,9 @@ TEST(alias_validation, W20_converging_readers) {
     }
 }
 
-// W22 (B2): a tensor that is a STATIC_BYTES view of P and at the same time a slot of a static holder H. The byte relation of the
+// a tensor that is a STATIC_BYTES view of P and at the same time a slot of a static holder H. The byte relation of the
 // holder's other slots to P is unknown, the static sibling pruning must not apply.
-TEST(alias_validation, W22_view_that_is_also_a_slot_does_not_allow_sibling_pruning) {
+TEST(alias_validation, view_that_is_also_a_slot_does_not_allow_sibling_pruning) {
     auto& eng = get_test_engine();
     auto make = [&](bool as_view) {
         topology t;
@@ -1463,7 +1463,7 @@ TEST(alias_validation, W22_view_that_is_also_a_slot_does_not_allow_sibling_pruni
 }
 
 // Pattern C (documented, no oneDNN needed): a residual chain of 25 blocks, every sum writing in place into the previous residual stream.
-TEST(alias_validation, WC_residual_chain_of_25_hops_is_safe_for_every_writer) {
+TEST(alias_validation, residual_chain_of_25_hops_is_safe_for_every_writer) {
     auto& eng = get_test_engine();
     topology t;
     t.add(input_layout("in", f32_l()));
@@ -1510,7 +1510,7 @@ TEST(alias_validation, WC_residual_chain_of_25_hops_is_safe_for_every_writer) {
 }
 
 // ==============================================================================================================================
-// P0.5b-4: X1 (COVERING_VIA_SLOT) and hardening
+// COVERING_VIA_SLOT state and hardening
 // ==============================================================================================================================
 namespace {
 // S1, S2 -> C (static in-place holder). K = crop(C) covering the bytes of S1 (or crop(R) with R a ZERO view of C).
@@ -1544,9 +1544,9 @@ program::ptr x1_graph(engine& eng, bool via_reshape, bool z_late) {
 }
 }  // namespace
 
-TEST(alias_validation, W23_crop_of_a_static_holder_written_in_place_sees_late_slot_readers) {
+TEST(alias_validation, crop_of_a_static_holder_written_in_place_sees_late_slot_readers) {
     auto& eng = get_test_engine();
-    for (const bool via_reshape : {false, true}) {   // W23 and W23b (crop o view)
+    for (const bool via_reshape : {false, true}) {   // crop and reshape view
         auto prog = x1_graph(eng, via_reshape, true);
         auto r = war_of(*prog, "W", 0, {{"W", 0}});
         EXPECT_VERDICT(r, war_verdict::Unsafe) << "via_reshape=" << via_reshape;
@@ -1563,7 +1563,7 @@ TEST(alias_validation, W23_crop_of_a_static_holder_written_in_place_sees_late_sl
     }
 }
 
-TEST(alias_validation, W24_writer_without_a_position_is_never_safe) {
+TEST(alias_validation, writer_without_a_position_is_never_safe) {
     auto& eng = get_test_engine();
     auto prog = make_hand(eng, fan_topology(false), fan_outs(false));
     std::unordered_map<const program_node*, uint32_t> pos{{&prog->get_node("P"), 0}};   // W is missing from the axis
@@ -1576,7 +1576,7 @@ TEST(alias_validation, W24_writer_without_a_position_is_never_safe) {
     EXPECT_VERDICT(ok, war_verdict::Safe);
 }
 
-TEST(alias_validation, W25_cbo_kv_cache_is_enumerated_as_an_in_place_writer) {
+TEST(alias_validation, cbo_kv_cache_is_enumerated_as_an_in_place_writer) {
     auto& eng = get_test_engine();
     auto prog = make_hand(eng, kv_topology(false, "v0", "v0"), {"O"});
     prog->get_node("kv").can_be_optimized(true);   // only a MUST_VIEW edge, no in-place edge
@@ -1593,7 +1593,7 @@ TEST(alias_validation, W25_cbo_kv_cache_is_enumerated_as_an_in_place_writer) {
     EXPECT_NE(res.reasons & wr_cpu_member, 0u);
 }
 
-TEST(alias_validation, N2a_downstream_external_root_member_does_not_taint_the_writer) {
+TEST(alias_validation, downstream_external_root_member_does_not_taint_the_writer) {
     auto& eng = get_test_engine();
     topology t;
     t.add(input_layout("in", f32_l()));
@@ -1606,12 +1606,12 @@ TEST(alias_validation, N2a_downstream_external_root_member_does_not_taint_the_wr
     EXPECT_NO_REASON(r, wr_external_root);
     EXPECT_NO_REASON(r, wr_persistent_unregistered);
     EXPECT_NO_REASON(r, wr_via_upstream_inplace);
-    // The only remaining reason is the unrelated R5a one: a mutable_data user makes P a visible output (W12), so the verdict stays Unsafe.
+    // The only remaining reason is the unrelated one: a mutable_data user makes P a visible output (W12), so the verdict stays Unsafe.
     EXPECT_EQ(r.res.reasons & war_unsafe_mask, static_cast<uint32_t>(wr_visible_version)) << why(r.res);
 }
 
-// N2 (b): the external root is genuinely upstream of P through an in-place edge: still reported, and flagged as reached through upstream in-place.
-TEST(alias_validation, N2b_upstream_external_root_through_inplace_edge_is_still_reported) {
+// the external root is genuinely upstream of P through an in-place edge: still reported, and flagged as reached through upstream in-place.
+TEST(alias_validation, upstream_external_root_through_inplace_edge_is_still_reported) {
     auto& eng = get_test_engine();
     auto prog = make_hand(eng, ext_chain_topology(), {"S3"});
     auto r = war_of(*prog, "S3", 0, {{"S3", 0}, {"S2", 0}, {"S1", 0}});
@@ -1620,9 +1620,9 @@ TEST(alias_validation, N2b_upstream_external_root_through_inplace_edge_is_still_
     EXPECT_REASON(r, wr_via_upstream_inplace);
 }
 
-// P-2: W6 with a holder that also has a non-slot view user (a cbo reorder of C). The walk S1 -> C (COVERING_VIA_SLOT) -> V goes down to a
+// The pruned-sibling case with a holder that also has a non-slot view user (a cbo reorder of C). The walk S1 -> C (COVERING_VIA_SLOT) -> V goes down to a
 // non-slot member; coming back up from V must not re-enter C (already on the path) as OVERLAP, which would defeat the sibling pruning.
-TEST(alias_validation, W6b_holder_with_a_view_user_keeps_sibling_slot_pruning) {
+TEST(alias_validation, holder_with_a_view_user_keeps_sibling_slot_pruning) {
     auto& eng = get_test_engine();
     auto make = [&](bool view_reader_late) {
         topology t = slots_topology();
@@ -1650,10 +1650,10 @@ TEST(alias_validation, W6b_holder_with_a_view_user_keeps_sibling_slot_pruning) {
     }
 }
 
-// N2c: the faithful Safe case for N2. P is an ordinary activation that a stateless_kv takes as `past` (a real MAY_INPLACE edge P <- kv:0 with a
+// the faithful Safe case for a downstream external-root member. P is an ordinary activation that a stateless_kv takes as `past` (a real MAY_INPLACE edge P <- kv:0 with a
 // persistent binding on P). A hypothetical in-place writer W on P runs AFTER the stateless_kv. The old whole-class R4 saw the persistent binding of
 // the kv writer on the class and reported wr_persistent_unregistered for W; the upward closure of the overwritten tensor P holds no such root.
-TEST(alias_validation, N2c_writer_after_a_stateless_kv_on_an_ordinary_pooled_tensor_is_safe) {
+TEST(alias_validation, writer_after_a_stateless_kv_on_an_ordinary_pooled_tensor_is_safe) {
     auto& eng = get_test_engine();
     topology t;
     const layout past_l{ov::PartialShape{1, 2, 4, 4}, data_types::f32, format::bfyx};
@@ -1697,8 +1697,8 @@ TEST(alias_validation, N2c_writer_after_a_stateless_kv_on_an_ordinary_pooled_ten
     }
 }
 
-// W6c (P-2, nested): S1 -> C1 (slot of C2) -> C2 (holder), S2 sibling slot of C1, S3 sibling slot of C2; C2 also has a non-slot cbo view V with reader OV.
-TEST(alias_validation, W6c_nested_concat_with_a_holder_view_user_keeps_sibling_slot_pruning) {
+// S1 -> C1 (slot of C2) -> C2 (holder), S2 sibling slot of C1, S3 sibling slot of C2; C2 also has a non-slot cbo view V with reader OV.
+TEST(alias_validation, nested_concat_with_a_holder_view_user_keeps_sibling_slot_pruning) {
     auto& eng = get_test_engine();
     auto make = [&](bool view_reader_late) {
         topology t;

@@ -143,7 +143,7 @@ struct f5_graph {
     std::vector<std::string> custom_outputs;  // empty: the sink reorder is the only output
     std::vector<std::pair<std::string, layout>> inputs;
     bool new_shape_infer = true;
-    bool unified = false;                     // memory_optimization_mode=unified_pool (port-aware owner walk of the P1-PORT cases)
+    bool unified = false;                     // memory_optimization_mode=unified_pool (port-aware owner walk of the multi-output port cases)
     std::vector<std::string> extra_probe;     // node ids whose output buffer is compared after execute() (not network outputs)
     // Host memory of the `data` primitives, kept to rebuild from the same topology more than once (see keep_data_alive()).
     mutable std::map<primitive_id, memory::ptr> saved_data;
@@ -1079,9 +1079,9 @@ TEST(inplace_alias_conflict_f5, T10a_control_group_in_order) {
     expect_inplace_consistent(*prog, net.get(), "W", dep, true);
 }
 
-// T-OOOQ (design 17 §4): ExecutionConfig::finalize_impl forces the in-order queue whenever oneDNN is on, so a oneDNN sum never meets an
+// ExecutionConfig::finalize_impl forces the in-order queue whenever oneDNN is on, so a oneDNN sum never meets an
 // out-of-order queue. The OOOQ *request* below is therefore forced back to in_order; the behaviour must equal the in_order variant.
-TEST(inplace_alias_conflict_f5, T10b_oooq_request_is_forced_in_order_with_onednn) {
+TEST(inplace_alias_conflict_f5, oooq_request_is_forced_in_order_with_onednn) {
     F5_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto g = build_base(eng);
@@ -1107,7 +1107,7 @@ TEST(inplace_alias_conflict_f5, T10b_oooq_request_is_forced_in_order_with_onednn
         auto prog = run_and_compare(eng, g, [&](program& p) {
             dep = fused_sum_op(p.get_node("W"))->outer_dep_start_idx;
             p.get_node("X").set_output(true);
-        }, "T10b_downgrade", q, {"X"}, &net);
+        }, "oooq_request_downgrade", q, {"X"}, &net);
         EXPECT_EQ(prog->get_config().get_queue_type(), QueueTypes::in_order);
         expect_inplace_consistent(*prog, net.get(), "W", dep, false);
         const size_t n_entries = count_inplace_entries(prog->get_node("W"));
@@ -1121,7 +1121,7 @@ TEST(inplace_alias_conflict_f5, T10b_oooq_request_is_forced_in_order_with_onednn
 
 // A genuine out-of-order queue needs use_onednn(false) set as a *user* property (see finalize_impl). Then no oneDNN impl exists, hence no
 // frozen in-place sum / mul entry anywhere, and the result still matches the reference. Does not need a oneDNN device.
-TEST(inplace_alias_conflict_f5, T10c_true_oooq_without_onednn_has_no_inplace_sum) {
+TEST(inplace_alias_conflict_f5, true_oooq_without_onednn_has_no_inplace_sum) {
     auto& eng = get_test_engine();
     auto g = build_base(eng);
     g.forced["W"] = impl_desc(impl_types::ocl);
@@ -1135,7 +1135,7 @@ TEST(inplace_alias_conflict_f5, T10c_true_oooq_without_onednn_has_no_inplace_sum
     }
     network net(prog, 0);
     auto res = run_net(net, eng, g);
-    expect_match(res, run_reference(eng, g), "T10c");
+    expect_match(res, run_reference(eng, g), "true_oooq_without_onednn");
 }
 
 // =============================================================================================================================
@@ -1369,11 +1369,11 @@ TEST(inplace_alias_conflict_f5, T14c_reason6_isolated_writer_concat_slot) {
 
 
 // =============================================================================================================================
-// P1-PORT. Multi-output producers. M = arg_max_min with two f16 {32,16} outputs (values on port 0, "indices" on port 1).
+// Multi-output producers. M = arg_max_min with two f16 {32,16} outputs (values on port 0, "indices" on port 1).
 //   (1) the sum dependency is reached at port k > 0;
-//   (2) F11: the writer reads another port of the same producer that the sum dependency comes from (the owner equality is node-only, the
+//   (2) the writer reads another port of the same producer that the sum dependency comes from (the owner equality is node-only, the
 //       start_port makes the owner walk follow the port the consumer actually reads);
-//   (3) C2: another port of the sum dependency's producer is an in-place concat slot (the runtime ignores ports for concat slots).
+//   (3) another port of the sum dependency's producer is an in-place concat slot (the runtime ignores ports for concat slots).
 // In every case the four sides must agree; here all of them must say "binary_add" (no in-place sum).
 // =============================================================================================================================
 namespace {
@@ -1403,7 +1403,7 @@ f5_graph build_multi_output(engine& eng, int variant) {
         t.add(fully_connected("W", input_info("in1"), "wW"));
     }
     if (variant == 2) {
-        // W reads (M,1) through the no-op view V1 and sums into (M,0): F11 must still see that the writer reads the dependency's owner M
+        // W reads (M,1) through the no-op view V1 and sums into (M,0): the owner check must still see that the writer reads the dependency's owner M
         t.add(strided_slice("V1", input_info("M", 1), {0, 0}, {32, 16}, {1, 1}, {}, {1, 1}, {}, {}, {}, ov::Shape{32, 16}));
         t.add(fully_connected("W2", input_info("V1"), "wW"));
         t.add(eltwise("S", {input_info("W2"), input_info("M", 0)}, eltwise_mode::sum));
@@ -1426,7 +1426,7 @@ f5_graph build_multi_output(engine& eng, int variant) {
         g.forced.emplace("C", impl_desc(impl_types::ocl));
         g.outs.push_back("out_C");
     }
-    // the writer must not feed the network output directly (F6: a sum into a user-visible buffer is rejected for that reason alone)
+    // the writer must not feed the network output directly (a sum into a user-visible buffer is rejected for that reason alone)
     t.add(data("wZ", make_fc_weights(eng, 16, 16, 2)));
     t.add(fully_connected("Z", input_info("S"), "wZ"));
     g.forced.emplace("Z", impl_desc(impl_types::ocl));
@@ -1455,7 +1455,7 @@ void check_multi_output_case(int variant) {
     auto& eng = get_test_engine();
     auto g = build_multi_output(eng, variant);
     // variant 3: the pipeline never makes a multi-output predecessor an in-place concat slot (padding support), so the concat is turned into
-    // an in-place one by hand AFTER the oneDNN freeze (the frozen decision is a sum), before post_optimize_graph / the F5 re-freeze.
+    // an in-place one by hand AFTER the oneDNN freeze (the frozen decision is a sum), before post_optimize_graph / the freeze-time re-check.
     bool frozen_sum_before = false;
     hook_t hook;
     if (variant == 3) {
@@ -1475,7 +1475,7 @@ void check_multi_output_case(int variant) {
     const std::string flags = dump_flags(*prog);
     const std::string w_id = sum_writer(*prog, g);
     if (w_id.empty() && variant == 2) {
-        GTEST_SKIP() << "the eltwise is not fused when the FC reads the same multi-output producer (fusing refuses): F11 port case uncovered\n" << flags;
+        GTEST_SKIP() << "the eltwise is not fused when the FC reads the same multi-output producer (fusing refuses): this port case is uncovered\n" << flags;
     }
     ASSERT_FALSE(w_id.empty()) << "vacuity: the eltwise sum must be fused into an FC\n" << flags;
     auto& w = prog->get_node(w_id);
@@ -1484,12 +1484,12 @@ void check_multi_output_case(int variant) {
     if (variant == 3) {
         ASSERT_TRUE(prog->get_node("C").can_be_optimized()) << "vacuity: C must be an in-place concat\n" << flags;
         ASSERT_TRUE(frozen_sum_before) << "vacuity: the freeze must have chosen sum\n" << flags;
-        // the F5 re-freeze downgraded it with the live reason
+        // the freeze-time re-check downgraded it with the live reason
         EXPECT_NE(fusing::frozen_sum_downgrade_reason(w, op->outer_dep_start_idx), reason_t::none);
     }
     // exact live predicate rejects the in-place sum, and all four sides agree on "not in place"
     if (variant == 1) {
-        // the structural predicate does not look at the port; the F5 re-freeze rejects a sum whose dependency is read at port k>0
+        // the structural predicate does not look at the port; the freeze-time re-check rejects a sum whose dependency is read at port k>0
         EXPECT_EQ(fusing::frozen_sum_downgrade_reason(w, op->outer_dep_start_idx), reason_t::dep_port_not_zero) << flags;
     } else {
         EXPECT_NE(fusing::get_add_fusing_type(w, *op), add_fusing_type::sum) << flags;
@@ -1502,22 +1502,22 @@ void check_multi_output_case(int variant) {
     auto res = run_net(*net, eng, g);
     auto g_ref = build_multi_output(eng, variant);  // fresh topology: the optimized program above may rewrite shared primitives
     auto ref = run_reference(eng, g_ref);
-    expect_match(res, ref, "P1PORT" + std::to_string(variant));
+    expect_match(res, ref, "multi_output_port_variant" + std::to_string(variant));
 }
 
 }  // namespace
 
-TEST(inplace_alias_conflict_f5, P1PORT_1_sum_dependency_at_nonzero_port_is_not_in_place) {
+TEST(inplace_alias_conflict_f5, sum_dependency_at_nonzero_port_is_not_in_place) {
     check_multi_output_case(1);
 }
 
-TEST(inplace_alias_conflict_f5, P1PORT_2_f11_writer_reads_other_port_of_dependency_producer) {
+TEST(inplace_alias_conflict_f5, writer_reading_another_port_of_the_dependency_producer_is_not_in_place) {
     check_multi_output_case(2);
 }
 
-// C2: with the port-aware owner walk the dependency (M,0) resolves to M, which is not a concat; the in-place concat slot sits on port 1 of M.
+// With the port-aware owner walk the dependency (M,0) resolves to M, which is not a concat; the in-place concat slot sits on port 1 of M.
 // get_add_fusing_type must still reject (conservative: multi-output node that is a slot of an in-place concat on any port).
-TEST(inplace_alias_conflict_f5, P1PORT_3_c2_other_port_is_concat_slot_rejects_sum) {
+TEST(inplace_alias_conflict_f5, other_port_that_is_a_concat_slot_rejects_sum) {
     check_multi_output_case(3);
 }
 

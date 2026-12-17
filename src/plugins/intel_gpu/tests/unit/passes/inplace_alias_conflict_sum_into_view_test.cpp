@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-// F4: a oneDNN eltwise sum accumulated into a view whose owner has another reader. The sum is downgraded to a binary_add by
+// a oneDNN eltwise sum accumulated into a view whose owner has another reader. The sum is downgraded to a binary_add by
 // resolve_inplace_conflicts (memory_optimization_mode=unified_pool); the legacy mode keeps the in-place sum (and is wrong for a late reader).
 
 #include "test_utils.h"
@@ -73,11 +73,11 @@ std::vector<float> read_f32(const network_output& o, stream& s) {
 //   conv1(in1) = X ; V = reshape(X) ; R = relu(X) (other reader of X's ORIGINAL data)
 //   conv3(conv2b(conv2(in2))) with eltwise sum fused, sum-input V.
 // ---------------------------------------------------------------------------------------------
-// Phase 1a (E1..E6): the oneDNN sum into a view whose owner has another reader.
+// The oneDNN sum into a view whose owner has another reader.
 // The construction is probed first with the resolution switch OFF: the sum must really have formed at the end of the pipeline (frozen entry is
 // a sum, live predicate says sum, the view is cbo), otherwise GTEST_SKIP. Reader order is not forced by data in the non-late variants, so the
 // expectation is computed from exec_axis: the sum must be downgraded iff some reader of the owner class runs after the writer.
-// switch_off = E6: the same graph with the switch off must give wrong data for a late reader (otherwise the test proves nothing).
+// switch_off: the same graph with the switch off must give wrong data for a late reader (otherwise the test proves nothing).
 static void expect_close_f32(const std::map<std::string, network_output>& outs, const std::map<std::string, network_output>& outs_ref,
                              const std::string& id, stream& stream, size_t* bad_out = nullptr) {
     const auto got = read_f32(outs.at(id), stream);
@@ -96,7 +96,7 @@ static void expect_close_f32(const std::map<std::string, network_output>& outs, 
     }
 }
 
-static void run_row11(format conv_fmt, bool use_resample_view = false, bool late_reader = false, bool switch_off = false) {
+static void run_sum_into_view(format conv_fmt, bool use_resample_view = false, bool late_reader = false, bool switch_off = false) {
     auto& engine = get_test_engine();
     auto& stream = get_test_stream();
     if (!engine.get_device_info().supports_immad) {
@@ -225,13 +225,13 @@ static void run_row11(format conv_fmt, bool use_resample_view = false, bool late
     for (const char* id : {"out_reader", "out_sum"}) expect_close_f32(outs, outs_ref, id, stream, switch_off ? &bad : nullptr);
     if (late_reader) expect_close_f32(outs, outs_ref, "out_late", stream, switch_off ? &bad : nullptr);
     if (switch_off) {
-        // E6 distinguishing: the switch is off, so the sum is kept; if a reader runs after it the data must be wrong
+        // Distinguishing case: the switch is off, so the sum is kept; if a reader runs after it the data must be wrong
         EXPECT_EQ(rep->skipped_reason, program_skip_reason::legacy_mode);
         EXPECT_TRUE(onednn_eltwise_fusing_helpers::is_frozen_inplace_post_op(c3, sum_dep, eltwise_mode::sum));
         if (!late_after) {
             GTEST_SKIP() << "construction not formed: no reader of the owner runs after the sum in this processing order";
         }
-        EXPECT_GT(bad, 0u) << "switch off + a reader after the writer must observe the overwritten owner (F4 row 11)";
+        EXPECT_GT(bad, 0u) << "switch off + a reader after the writer must observe the overwritten owner (sum into a view whose owner has a late reader)";
         return;
     }
     EXPECT_EQ(!rep->entries.empty(), late_after) << "downgrade iff some reader of the owner runs after the sum; " << rep->summary();
@@ -244,44 +244,44 @@ static void run_row11(format conv_fmt, bool use_resample_view = false, bool late
     }
 }
 
-// Row 11 (Phase 1a, resolve_inplace_conflicts): enabled. Each test probes the construction first (SKIP if the sum did not form) and expects a
-// downgrade iff a reader of the owner runs after the sum; see run_row11.
-TEST(inplace_alias_conflict_f4, row11_onednn_sum_into_view_with_other_reader_fsv16) {
-    run_row11(format::b_fs_yx_fsv16);
+// Sum into a view whose owner has another reader, with resolve_inplace_conflicts enabled. Each test probes the construction first (SKIP if the sum did not form) and expects a
+// downgrade iff a reader of the owner runs after the sum; see run_sum_into_view.
+TEST(inplace_alias_conflict_sum_into_view, onednn_sum_into_view_with_other_reader_fsv16) {
+    run_sum_into_view(format::b_fs_yx_fsv16);
 }
 
-TEST(inplace_alias_conflict_f4, row11_onednn_sum_into_view_with_other_reader_bfyx) {
-    run_row11(format::bfyx);
+TEST(inplace_alias_conflict_sum_into_view, onednn_sum_into_view_with_other_reader_bfyx) {
+    run_sum_into_view(format::bfyx);
 }
 
 // Same as above but the "view" is an optimized-out NEAREST resample of identical size (the pattern of the existing
 // optimized_resample_to_onednn_sum_reuse_correctness test) and conv1 (the owner) gets an additional reader.
-TEST(inplace_alias_conflict_f4, row11_onednn_sum_into_resample_view_with_other_reader) {
-    run_row11(format::b_fs_yx_fsv16, true);
+TEST(inplace_alias_conflict_sum_into_view, onednn_sum_into_resample_view_with_other_reader) {
+    run_sum_into_view(format::b_fs_yx_fsv16, true);
 }
 
 // As above, plus a second reader of the owner conv1 that is forced (data dependency on the sum result) to run AFTER conv3.
-TEST(inplace_alias_conflict_f4, row11_onednn_sum_into_resample_view_with_late_reader) {
-    run_row11(format::b_fs_yx_fsv16, true, true);
+TEST(inplace_alias_conflict_sum_into_view, onednn_sum_into_resample_view_with_late_reader) {
+    run_sum_into_view(format::b_fs_yx_fsv16, true, true);
 }
 
-// E6: the same constructions with the resolution switch OFF must give wrong data for the late reader (otherwise the downgrade is not needed).
-TEST(inplace_alias_conflict_f4, row11_switch_off_late_reader_is_wrong_resample_view) {
-    run_row11(format::b_fs_yx_fsv16, true, true, /*switch_off=*/true);
+// the same constructions with the resolution switch OFF must give wrong data for the late reader (otherwise the downgrade is not needed).
+TEST(inplace_alias_conflict_sum_into_view, switch_off_late_reader_is_wrong_resample_view) {
+    run_sum_into_view(format::b_fs_yx_fsv16, true, true, /*switch_off=*/true);
 }
 
-TEST(inplace_alias_conflict_f4, row11_switch_off_late_reader_is_wrong_reshape_view) {
-    run_row11(format::b_fs_yx_fsv16, false, true, /*switch_off=*/true);
+TEST(inplace_alias_conflict_sum_into_view, switch_off_late_reader_is_wrong_reshape_view) {
+    run_sum_into_view(format::b_fs_yx_fsv16, false, true, /*switch_off=*/true);
 }
 
 // ---------------------------------------------------------------------------------------------
-// F29 (candidate, Phase 0.5b design 13 question 10; fixed in Phase 1a): the oneDNN sum overwrites A, A has two users {R, C-chain} where R
-// is a cbo view of A, and R has another reader Y that runs AFTER the sum. F11 only looks at the dependency of the sum writer
-// (an owner other than A), F10/F6 do not fire, hence the sum is formed and Y reads overwritten data.
+// A oneDNN sum into an ancestor of a view: the sum overwrites A, A has two users {R, C-chain} where R
+// is a cbo view of A, and R has another reader Y that runs AFTER the sum. The owner check only looks at the dependency of the sum writer
+// (an owner other than A), the concat-slot and external-root rejections do not fire, hence the sum is formed and Y reads overwritten data.
 //   A = conv1(in1); R = resample(A) (cbo view, same size); X = conv2(R); C = conv3(X) with sum(A) fused; Y = prod(R, relu(C)).
-// N10: the test first asserts that the sum is really formed; otherwise it reports "construction not formed" with GTEST_SKIP.
+// the test first asserts that the sum is really formed; otherwise it reports "construction not formed" with GTEST_SKIP.
 // ---------------------------------------------------------------------------------------------
-TEST(inplace_alias_conflict_f4, row11b_onednn_sum_into_owner_with_late_reader_of_ancestor_view) {
+TEST(inplace_alias_conflict_sum_into_view, onednn_sum_into_owner_with_late_reader_of_ancestor_view) {
     auto& engine = get_test_engine();
     auto& stream = get_test_stream();
     if (!engine.get_device_info().supports_immad) {
@@ -336,7 +336,7 @@ TEST(inplace_alias_conflict_f4, row11b_onednn_sum_into_owner_with_late_reader_of
     net_ref.set_input_data("in1", in1);
     auto outs_ref = net_ref.execute();
 
-    // N10 / C1: probe with the switch OFF: the construction must really contain the formed sum into A (frozen sum AND live sum, outer
+    // Probe with the switch OFF: the construction must really contain the formed sum into A (frozen sum AND live sum, outer
     // dependency A) and the cbo view R
     auto probe = program::build_program(engine, test_t, make_config(false));
     bool sum_formed = false;

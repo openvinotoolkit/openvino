@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-// P1-B-S: static Concat holder admission to the memory pool (class-level restriction generator).
+// Static in-place Concat holder admission to the memory pool (class-level restriction generator).
 #include <algorithm>
 #include <functional>
 #include <iostream>
@@ -150,7 +150,7 @@ size_t count_roots(program& p) {
     return c;
 }
 
-// Pattern A/B oracle (simulated execution order = processing order of a static in_order program): two alias classes that live in the same
+// Execution-order oracle (simulated execution order = processing order of a static in_order program): two alias classes that live in the same
 // buffer must have disjoint [first member, last reader] intervals. Returns the violations (empty == ok).
 std::vector<std::string> lifetime_violations(network& net) {
     std::vector<std::string> res;
@@ -259,18 +259,18 @@ memory::ptr const_f16(engine& eng, size_t f, float v) {
     return m;
 }
 
-// in1 -> P1 (reorder f16) --+
+// in1 -> pred1 (reorder f16) --+
 //                           C (axis 1) -> A (relu) -> B (sum with const) -> out (reorder f32, network output)
-// in2 -> P2 (reorder f16) --+
+// in2 -> pred2 (reorder f16) --+
 // All of C, A, B have the same size. In the legacy path the holder C is a direct allocation; with the class root in the pool, B (which only
 // has to avoid A) can take the block of C.
 topology topo_chain(engine& eng) {
     topology t;
     t.add(input_layout("in1", in_l()));
     t.add(input_layout("in2", in_l()));
-    t.add(reorder("P1", input_info("in1"), format::bfyx, data_types::f16));
-    t.add(reorder("P2", input_info("in2"), format::bfyx, data_types::f16));
-    t.add(concatenation("C", {input_info("P1"), input_info("P2")}, 1));
+    t.add(reorder("pred1", input_info("in1"), format::bfyx, data_types::f16));
+    t.add(reorder("pred2", input_info("in2"), format::bfyx, data_types::f16));
+    t.add(concatenation("C", {input_info("pred1"), input_info("pred2")}, 1));
     t.add(activation("A", input_info("C"), activation_func::relu));
     t.add(cldnn::data("kb", const_f16(eng, 32, 1.f)));
     t.add(eltwise("B", {input_info("A"), input_info("kb")}, eltwise_mode::sum));
@@ -296,16 +296,16 @@ program::ptr make_hand(engine& eng, topology& t, bool holder_pool, QueueTypes q 
     return prog;
 }
 
-// in1 -> P1 --+
+// in1 -> pred1 --+
 //             C (axis 1) -> A -> O
-// in2 -> P2 --+
+// in2 -> pred2 --+
 topology hand_concat_topology() {
     topology t;
     t.add(input_layout("in1", in_l()));
     t.add(input_layout("in2", in_l()));
-    t.add(activation("P1", input_info("in1"), activation_func::relu));
-    t.add(activation("P2", input_info("in2"), activation_func::abs));
-    t.add(concatenation("C", {input_info("P1"), input_info("P2")}, 1));
+    t.add(activation("pred1", input_info("in1"), activation_func::relu));
+    t.add(activation("pred2", input_info("in2"), activation_func::abs));
+    t.add(concatenation("C", {input_info("pred1"), input_info("pred2")}, 1));
     t.add(activation("A", input_info("C"), activation_func::relu));
     t.add(activation("O", input_info("A"), activation_func::abs));
     return t;
@@ -314,13 +314,13 @@ topology hand_concat_topology() {
 }  // namespace
 
 // ===============================================================================================================================
-// TB1. The holder enters the pool as the class root, a later node shares its block, bytes go down, outputs are identical.
+// The holder enters the pool as the class root, a later node shares its block, bytes go down, outputs are identical.
 // ===============================================================================================================================
-TEST(concat_holder_pool, tb1_holder_enters_pool_and_later_node_shares_its_block) {
+TEST(concat_holder_pool, holder_enters_pool_and_later_node_shares_its_block) {
     auto& eng = get_test_engine();
     auto mk = [&]() { return topo_chain(eng); };
     const std::vector<run_input> ins = {{"in1", {1, 16, 32, 32}, 1}, {"in2", {1, 16, 32, 32}, 2}};
-    auto r = run_ab("TB1", eng, mk, ins);
+    auto r = run_ab("holder_enters_pool", eng, mk, ins);
     auto& off = *r.off_net;
     auto& on = *r.on_net;
     [[maybe_unused]] const auto holder_bytes = on.get_program()->get_node("C").get_output_layout().bytes_count();
@@ -331,13 +331,13 @@ TEST(concat_holder_pool, tb1_holder_enters_pool_and_later_node_shares_its_block)
     EXPECT_EQ(pool_records_of(off, "C"), 0u);
     EXPECT_NE(buf_of(off, "B"), buf_of(off, "C")) << "legacy: the holder is outside the pool, nobody can take its block";
 
-    // on: C is the only pool user of its class, P1/P2 allocate nothing and live in its buffer, B reuses the block of the dead holder
+    // on: C is the only pool user of its class, pred1/pred2 allocate nothing and live in its buffer, B reuses the block of the dead holder
     auto& prog = *on.get_program();
     ASSERT_TRUE(prog.get_node("C").can_be_optimized());
     EXPECT_TRUE(prog.get_node("C").is_pool_class_root());
     EXPECT_EQ(route_of(prog.get_node("C")), primitive_inst::alloc_route::POOL_AS_ROOT);
     const uint32_t c_uid = static_cast<uint32_t>(prog.get_node("C").get_unique_id());
-    for (auto id : {"P1", "P2"}) {
+    for (auto id : {"pred1", "pred2"}) {
         EXPECT_EQ(prog.get_node(id).get_alias_pool_root_uid(), c_uid) << id;
         EXPECT_EQ(route_of(prog.get_node(id)), primitive_inst::alloc_route::ZERO_ALLOC_MEMBER) << id;
         EXPECT_FALSE(on.get_primitive(id)->mem_allocated()) << id;
@@ -347,8 +347,8 @@ TEST(concat_holder_pool, tb1_holder_enters_pool_and_later_node_shares_its_block)
     EXPECT_EQ(buf_of(on, "B"), buf_of(on, "C")) << "B must reuse the pool block of the dead holder";
     EXPECT_NE(buf_of(on, "A"), buf_of(on, "C"));
     EXPECT_EQ(r.on.promoted, 1u);
-    // I-B3 / TB17 on the real graph: members keep their restrictions (own uid included) and gain the root uid; the root gains the member uids
-    for (auto id : {"P1", "P2"}) {
+    // On the real graph: members keep their restrictions (own uid included) and gain the root uid; the root gains the member uids
+    for (auto id : {"pred1", "pred2"}) {
         const auto& m = prog.get_node(id);
         EXPECT_TRUE(m.has_memory_dependency(static_cast<uint32_t>(m.get_unique_id()))) << id << " keeps its own uid (internal buffers)";
         EXPECT_TRUE(m.has_memory_dependency(c_uid)) << id;
@@ -357,21 +357,21 @@ TEST(concat_holder_pool, tb1_holder_enters_pool_and_later_node_shares_its_block)
 }
 
 // ===============================================================================================================================
-// TB2. Pattern A (parallel branches): two holders of structurally unreachable branches. The restrictions between them stay conservative
+// Parallel branches: two holders of structurally unreachable branches. The restrictions between them stay conservative
 // (they are mutually restricted, so they get different blocks); the oracle (simulated execution order) finds no lifetime overlap in a shared buffer.
 // ===============================================================================================================================
-TEST(concat_holder_pool, tb2_parallel_branches_two_holders) {
+TEST(concat_holder_pool, parallel_branches_two_holders) {
     auto& eng = get_test_engine();
     auto mk = [&]() {
         topology t;
         for (auto id : {"in1", "in2", "in3", "in4"}) {
             t.add(input_layout(id, in_l()));
         }
-        t.add(reorder("P1", input_info("in1"), format::bfyx, data_types::f16));
-        t.add(reorder("P2", input_info("in2"), format::bfyx, data_types::f16));
+        t.add(reorder("pred1", input_info("in1"), format::bfyx, data_types::f16));
+        t.add(reorder("pred2", input_info("in2"), format::bfyx, data_types::f16));
         t.add(reorder("Q1", input_info("in3"), format::bfyx, data_types::f16));
         t.add(reorder("Q2", input_info("in4"), format::bfyx, data_types::f16));
-        t.add(concatenation("C1", {input_info("P1"), input_info("P2")}, 1));
+        t.add(concatenation("C1", {input_info("pred1"), input_info("pred2")}, 1));
         t.add(concatenation("C2", {input_info("Q1"), input_info("Q2")}, 1));
         t.add(activation("A1", input_info("C1"), activation_func::relu));
         t.add(activation("A2", input_info("C2"), activation_func::abs));
@@ -380,16 +380,16 @@ TEST(concat_holder_pool, tb2_parallel_branches_two_holders) {
         return t;
     };
     const std::vector<run_input> ins = {{"in1", {1, 16, 32, 32}, 1}, {"in2", {1, 16, 32, 32}, 2}, {"in3", {1, 16, 32, 32}, 3}, {"in4", {1, 16, 32, 32}, 4}};
-    auto r = run_ab("TB2", eng, mk, ins);
+    auto r = run_ab("parallel_branches", eng, mk, ins);
     auto& prog = *r.on_net->get_program();
     EXPECT_EQ(r.on.promoted, 2u) << dump_nodes(prog);
     const auto& c1 = prog.get_node("C1");
     const auto& c2 = prog.get_node("C2");
     EXPECT_TRUE(c1.is_pool_class_root() && c2.is_pool_class_root());
     EXPECT_TRUE(c1.has_memory_dependency(static_cast<uint32_t>(c2.get_unique_id())) && c2.has_memory_dependency(static_cast<uint32_t>(c1.get_unique_id())))
-        << "I-B1 across classes: the two roots must restrict each other\n"
+        << "two-way restrictions across classes: the two roots must restrict each other\n"
         << dump_nodes(prog);
-    // members of one branch are restricted against the other root as well (I-B1, (3'))
+    // members of one branch are restricted against the other root as well (two-way closure)
     for (auto id : {"Q1", "Q2"}) {
         EXPECT_TRUE(prog.get_node(id).has_memory_dependency(static_cast<uint32_t>(c2.get_unique_id()))) << id;
     }
@@ -397,38 +397,38 @@ TEST(concat_holder_pool, tb2_parallel_branches_two_holders) {
 }
 
 // ===============================================================================================================================
-// TB3. A predecessor with a second (plain) user: it is a zero-allocation slot nevertheless; the second user reads the slot.
+// A predecessor with a second (plain) user: it is a zero-allocation slot nevertheless; the second user reads the slot.
 // ===============================================================================================================================
-TEST(concat_holder_pool, tb3_two_user_predecessor) {
+TEST(concat_holder_pool, two_user_predecessor) {
     auto& eng = get_test_engine();
     auto mk = [&]() {
         topology t;
         t.add(input_layout("in1", in_l()));
         t.add(input_layout("in2", in_l()));
-        t.add(reorder("P1", input_info("in1"), format::bfyx, data_types::f16));
-        t.add(reorder("P2", input_info("in2"), format::bfyx, data_types::f16));
-        t.add(concatenation("C", {input_info("P1"), input_info("P2")}, 1));
+        t.add(reorder("pred1", input_info("in1"), format::bfyx, data_types::f16));
+        t.add(reorder("pred2", input_info("in2"), format::bfyx, data_types::f16));
+        t.add(concatenation("C", {input_info("pred1"), input_info("pred2")}, 1));
         t.add(activation("A", input_info("C"), activation_func::relu));
         t.add(reorder("out", input_info("A"), format::bfyx, data_types::f32));
-        t.add(activation("X", input_info("P1"), activation_func::abs));  // second user of P1
+        t.add(activation("X", input_info("pred1"), activation_func::abs));  // second user of pred1
         t.add(reorder("out2", input_info("X"), format::bfyx, data_types::f32));
         return t;
     };
     const std::vector<run_input> ins = {{"in1", {1, 16, 32, 32}, 1}, {"in2", {1, 16, 32, 32}, 2}};
-    auto r = run_ab("TB3", eng, mk, ins);
+    auto r = run_ab("two_user_predecessor", eng, mk, ins);
     auto& on = *r.on_net;
     auto& prog = *on.get_program();
     ASSERT_TRUE(prog.get_node("C").can_be_optimized()) << dump_nodes(prog);
-    ASSERT_EQ(prog.get_node("P1").get_users().size(), 2u);
+    ASSERT_EQ(prog.get_node("pred1").get_users().size(), 2u);
     EXPECT_TRUE(prog.get_node("C").is_pool_class_root()) << dump_nodes(prog);
-    EXPECT_EQ(route_of(prog.get_node("P1")), primitive_inst::alloc_route::ZERO_ALLOC_MEMBER) << "a plain second user does not prevent the zero allocation";
-    EXPECT_EQ(buf_of(on, "P1"), buf_of(on, "C"));
-    EXPECT_TRUE(r.off_net->get_primitive("P1")->mem_allocated()) << "legacy: the two-user predecessor is allocated directly and overwritten by the holder";
-    EXPECT_FALSE(on.get_primitive("P1")->mem_allocated());
+    EXPECT_EQ(route_of(prog.get_node("pred1")), primitive_inst::alloc_route::ZERO_ALLOC_MEMBER) << "a plain second user does not prevent the zero allocation";
+    EXPECT_EQ(buf_of(on, "pred1"), buf_of(on, "C"));
+    EXPECT_TRUE(r.off_net->get_primitive("pred1")->mem_allocated()) << "legacy: the two-user predecessor is allocated directly and overwritten by the holder";
+    EXPECT_FALSE(on.get_primitive("pred1")->mem_allocated());
 }
 
 // ===============================================================================================================================
-// TB4. Cascaded concats: the inner holder is a slot of the outer one (single user and two users).
+// Cascaded concats: the inner holder is a slot of the outer one (single user and two users).
 // ===============================================================================================================================
 namespace {
 topology topo_cascade(bool inner_two_users) {
@@ -436,11 +436,11 @@ topology topo_cascade(bool inner_two_users) {
     for (auto id : {"in1", "in2", "in3"}) {
         t.add(input_layout(id, in_l()));
     }
-    t.add(reorder("P1", input_info("in1"), format::bfyx, data_types::f16));
-    t.add(reorder("P2", input_info("in2"), format::bfyx, data_types::f16));
-    t.add(reorder("P3", input_info("in3"), format::bfyx, data_types::f16));
-    t.add(concatenation("Cin", {input_info("P1"), input_info("P2")}, 1));
-    t.add(concatenation("Cout", {input_info("Cin"), input_info("P3")}, 1));
+    t.add(reorder("pred1", input_info("in1"), format::bfyx, data_types::f16));
+    t.add(reorder("pred2", input_info("in2"), format::bfyx, data_types::f16));
+    t.add(reorder("pred3", input_info("in3"), format::bfyx, data_types::f16));
+    t.add(concatenation("Cin", {input_info("pred1"), input_info("pred2")}, 1));
+    t.add(concatenation("Cout", {input_info("Cin"), input_info("pred3")}, 1));
     t.add(activation("A", input_info("Cout"), activation_func::relu));
     t.add(reorder("out", input_info("A"), format::bfyx, data_types::f32));
     if (inner_two_users) {
@@ -451,11 +451,11 @@ topology topo_cascade(bool inner_two_users) {
 }
 }  // namespace
 
-TEST(concat_holder_pool, tb4a_cascade_single_user_inner) {
+TEST(concat_holder_pool, cascade_single_user_inner) {
     auto& eng = get_test_engine();
     auto mk = []() { return topo_cascade(false); };
     const std::vector<run_input> ins = {{"in1", {1, 16, 32, 32}, 1}, {"in2", {1, 16, 32, 32}, 2}, {"in3", {1, 16, 32, 32}, 3}};
-    auto r = run_ab("TB4a", eng, mk, ins);
+    auto r = run_ab("cascade_single_user_inner", eng, mk, ins);
     auto& on = *r.on_net;
     auto& prog = *on.get_program();
     ASSERT_TRUE(prog.get_node("Cin").can_be_optimized() && prog.get_node("Cout").can_be_optimized()) << dump_nodes(prog);
@@ -463,17 +463,17 @@ TEST(concat_holder_pool, tb4a_cascade_single_user_inner) {
     EXPECT_TRUE(prog.get_node("Cout").is_pool_class_root());
     EXPECT_FALSE(prog.get_node("Cin").is_pool_class_root());
     const uint32_t root = static_cast<uint32_t>(prog.get_node("Cout").get_unique_id());
-    for (auto id : {"Cin", "P1", "P2", "P3"}) {
+    for (auto id : {"Cin", "pred1", "pred2", "pred3"}) {
         EXPECT_EQ(prog.get_node(id).get_alias_pool_root_uid(), root) << id;
         EXPECT_EQ(buf_of(on, id), buf_of(on, "Cout")) << id;
     }
 }
 
-TEST(concat_holder_pool, tb4b_cascade_two_user_inner) {
+TEST(concat_holder_pool, cascade_two_user_inner) {
     auto& eng = get_test_engine();
     auto mk = []() { return topo_cascade(true); };
     const std::vector<run_input> ins = {{"in1", {1, 16, 32, 32}, 1}, {"in2", {1, 16, 32, 32}, 2}, {"in3", {1, 16, 32, 32}, 3}};
-    auto r = run_ab("TB4b", eng, mk, ins);
+    auto r = run_ab("cascade_two_user_inner", eng, mk, ins);
     auto& on = *r.on_net;
     auto& prog = *on.get_program();
     ASSERT_TRUE(prog.get_node("Cin").can_be_optimized() && prog.get_node("Cout").can_be_optimized()) << dump_nodes(prog);
@@ -482,21 +482,21 @@ TEST(concat_holder_pool, tb4b_cascade_two_user_inner) {
     const uint32_t root = static_cast<uint32_t>(prog.get_node("Cout").get_unique_id());
     EXPECT_EQ(prog.get_node("Cin").get_alias_pool_root_uid(), root);
     EXPECT_EQ(buf_of(on, "Cin"), buf_of(on, "Cout"));
-    EXPECT_EQ(buf_of(on, "P1"), buf_of(on, "Cout"));
+    EXPECT_EQ(buf_of(on, "pred1"), buf_of(on, "Cout"));
 }
 
 // ===============================================================================================================================
-// TB5. Holder with its own padding (E10): the class is promoted, the padded holder layout allocates from the pool, outputs are identical.
+// Holder with its own padding: the class is promoted, the padded holder layout allocates from the pool, outputs are identical.
 // ===============================================================================================================================
-TEST(concat_holder_pool, tb5_padded_holder) {
+TEST(concat_holder_pool, padded_holder) {
     auto& eng = get_test_engine();
     auto mk = [&]() {
         topology t;
         t.add(input_layout("in1", in_l()));
         t.add(input_layout("in2", in_l()));
-        t.add(reorder("P1", input_info("in1"), format::bfyx, data_types::f16));
-        t.add(reorder("P2", input_info("in2"), format::bfyx, data_types::f16));
-        auto c = concatenation("C", {input_info("P1"), input_info("P2")}, 1);
+        t.add(reorder("pred1", input_info("in1"), format::bfyx, data_types::f16));
+        t.add(reorder("pred2", input_info("in2"), format::bfyx, data_types::f16));
+        auto c = concatenation("C", {input_info("pred1"), input_info("pred2")}, 1);
         c.output_paddings = {padding({0, 0, 1, 1}, {0, 0, 1, 1})};
         t.add(c);
         t.add(activation("A", input_info("C"), activation_func::relu));
@@ -504,23 +504,23 @@ TEST(concat_holder_pool, tb5_padded_holder) {
         return t;
     };
     const std::vector<run_input> ins = {{"in1", {1, 16, 32, 32}, 1}, {"in2", {1, 16, 32, 32}, 2}};
-    auto r = run_ab("TB5", eng, mk, ins);
+    auto r = run_ab("padded_holder", eng, mk, ins);
     auto& on = *r.on_net;
     auto& prog = *on.get_program();
     ASSERT_TRUE(prog.get_node("C").can_be_optimized()) << dump_nodes(prog);
     ASSERT_TRUE(static_cast<bool>(prog.get_node("C").get_output_layout().data_padding)) << "precondition: the holder has padding";
     EXPECT_TRUE(prog.get_node("C").is_pool_class_root()) << dump_nodes(prog);
     EXPECT_EQ(pool_records_of(on, "C"), 1u);
-    EXPECT_EQ(route_of(prog.get_node("P1")), primitive_inst::alloc_route::ZERO_ALLOC_MEMBER);
-    EXPECT_EQ(buf_of(on, "P1"), buf_of(on, "C"));
+    EXPECT_EQ(route_of(prog.get_node("pred1")), primitive_inst::alloc_route::ZERO_ALLOC_MEMBER);
+    EXPECT_EQ(buf_of(on, "pred1"), buf_of(on, "C"));
     EXPECT_EQ(pool_records_of(*r.off_net, "C"), 0u);
 }
 
 // ===============================================================================================================================
-// TB8. Crop: its holder is the producer, which already is a pool user. The switch changes nothing: no class is promoted, flags and
+// Crop: its holder is the producer, which already is a pool user. The switch changes nothing: no class is promoted, flags and
 // restrictions are identical to the switch-off build, outputs are identical.
 // ===============================================================================================================================
-TEST(concat_holder_pool, tb8_crop_graph_is_untouched) {
+TEST(concat_holder_pool, crop_graph_is_untouched) {
     auto& eng = get_test_engine();
     auto mk = [&]() {
         topology t;
@@ -533,7 +533,7 @@ TEST(concat_holder_pool, tb8_crop_graph_is_untouched) {
         return t;
     };
     const std::vector<run_input> ins = {{"in", {1, 32, 32, 32}, 1}};
-    auto r = run_ab("TB8", eng, mk, ins);
+    auto r = run_ab("crop_untouched", eng, mk, ins);
     auto& off = *r.off_net->get_program();
     auto& on = *r.on_net->get_program();
     ASSERT_TRUE(on.get_node("crop1").can_be_optimized()) << "precondition: in-place crop\n" << dump_nodes(on);
@@ -549,15 +549,15 @@ TEST(concat_holder_pool, tb8_crop_graph_is_untouched) {
 }
 
 // ===============================================================================================================================
-// TB9. out_of_order queue (T-OOOQ style: oneDNN switched off by a user property; the user property is also what makes the queue type stick on
+// out_of_order queue (T-OOOQ style: oneDNN switched off by a user property; the user property is also what makes the queue type stick on
 // an oneDNN device): the switch is ignored and everything is bit-identical to the switch-off build. In a real out_of_order build the
 // optimizer does not even produce an in-place concat here, so the generator is additionally driven on a hand-flagged in-place concat.
 // ===============================================================================================================================
-TEST(concat_holder_pool, tb9_oooq_is_untouched) {
+TEST(concat_holder_pool, oooq_is_untouched) {
     auto& eng = get_test_engine();
     auto mk = [&]() { return topo_chain(eng); };
     const std::vector<run_input> ins = {{"in1", {1, 16, 32, 32}, 1}, {"in2", {1, 16, 32, 32}, 2}};
-    auto r = run_ab("TB9(ooo)", eng, mk, ins, QueueTypes::out_of_order);
+    auto r = run_ab("oooq", eng, mk, ins, QueueTypes::out_of_order);
     ASSERT_EQ(r.on_net->get_program()->get_config().get_queue_type(), QueueTypes::out_of_order);
     auto& off = *r.off_net->get_program();
     auto& on = *r.on_net->get_program();
@@ -571,7 +571,7 @@ TEST(concat_holder_pool, tb9_oooq_is_untouched) {
     EXPECT_EQ(r.off.total_bytes, r.on.total_bytes);
 }
 
-TEST(concat_holder_pool, tb9b_oooq_hand_flagged_in_place_concat) {
+TEST(concat_holder_pool, oooq_hand_flagged_in_place_concat) {
     auto& eng = get_test_engine();
     for (bool on : {false, true}) {
         auto t = hand_concat_topology();
@@ -595,7 +595,7 @@ TEST(concat_holder_pool, tb9b_oooq_hand_flagged_in_place_concat) {
 }
 
 // ===============================================================================================================================
-// TB16 / TB17 / TB18. The pure restriction core (L2/L3) on plain restriction tables.
+// The pure restriction core on plain restriction tables.
 // ===============================================================================================================================
 namespace {
 
@@ -615,18 +615,18 @@ simple_restriction_store make_store(const std::vector<uint32_t>& uids, const std
 
 }  // namespace
 
-// NOTE (S-1): real graphs cannot tell the three generator steps apart: the legacy restrictions (oooq closure) are symmetric, so (2), (3') and
-// (4) each re-derive what the others add. The single-step discrimination lives in TB16-TB18 (asymmetric tables) and in the Debug verifier
-// check_class_invariants(); a failure of the whole generator on real graphs is detected by TB28/TB29/TB30 and the lifetime oracle. No real-graph
+// NOTE: real graphs cannot tell the three generator steps apart: the legacy restrictions (oooq closure) are symmetric, so (2), (3') and
+// (4) each re-derive what the others add. The single-step discrimination lives in the pure-core tests above (asymmetric tables) and in the Debug verifier
+// check_class_invariants(); a failure of the whole generator on real graphs is detected by the lifetime edge-case tests on real networks below and the lifetime oracle. No real-graph
 // construction with an asymmetric restriction was found, so none is claimed.
-// nodes: 0:P1(10) 1:P2(11) 2:C(12, root) 3:X(20) 4:Y(21) 5:Z(22)
-TEST(concat_holder_pool_core, tb16_ib1_both_directions_and_noop_for_unrelated) {
+// nodes: 0:pred1(10) 1:pred2(11) 2:C(12, root) 3:X(20) 4:Y(21) 5:Z(22)
+TEST(concat_holder_pool_core, restrictions_become_two_way_and_unrelated_nodes_are_untouched) {
     auto store = make_store({10, 11, 12, 20, 21, 22}, {{10, 12, 20}, {11, 12}, {10, 11, 12, 21}, {10, 20}, {12, 21}, {22}});
     const auto r0 = class_level::snapshot_restrictions(store);
     const std::vector<promoted_class> classes = {{2, {0, 1, 2}}};
     class_level::materialize_class_restrictions(store, classes);
     EXPECT_EQ(store.sets[2], (std::vector<uint32_t>{10, 11, 12, 20, 21})) << "(2)+(3')+(4): the root conflicts with everything a member conflicts with";
-    EXPECT_EQ(store.sets[3], (std::vector<uint32_t>{10, 12, 20})) << "X conflicted with member P1: it gets the root uid";
+    EXPECT_EQ(store.sets[3], (std::vector<uint32_t>{10, 12, 20})) << "X conflicted with member pred1: it gets the root uid";
     EXPECT_EQ(store.sets[4], (std::vector<uint32_t>{12, 21}));
     EXPECT_EQ(store.sets[0], (std::vector<uint32_t>{10, 12, 20})) << "members keep their own uid (internal buffers) and gain the root uid";
     EXPECT_EQ(store.sets[5], (std::vector<uint32_t>{22})) << "unrelated node is untouched";
@@ -635,7 +635,7 @@ TEST(concat_holder_pool_core, tb16_ib1_both_directions_and_noop_for_unrelated) {
 
 // two classes: the roots must contain each other as soon as any member of one is restricted against any member of the other
 // nodes: 0:A1(1) 1:R1(2, root) 2:A2(3) 3:R2(4, root)
-TEST(concat_holder_pool_core, tb16b_ib1_cross_class_roots_contain_each_other) {
+TEST(concat_holder_pool_core, cross_class_roots_contain_each_other) {
     auto store = make_store({1, 2, 3, 4}, {{1, 2, 3}, {1, 2}, {1, 3, 4}, {3, 4}});  // A1 and A2 restrict each other, nothing else relates the classes
     const auto r0 = class_level::snapshot_restrictions(store);
     const std::vector<promoted_class> classes = {{1, {0, 1}}, {3, {2, 3}}};
@@ -645,9 +645,9 @@ TEST(concat_holder_pool_core, tb16b_ib1_cross_class_roots_contain_each_other) {
     EXPECT_EQ(class_level::check_class_invariants(store, r0, classes), "");
 }
 
-// TB17: the member's own uid stays in its set, so the member's internal buffers (registered under the member uid) conflict with the root
+// the member's own uid stays in its set, so the member's internal buffers (registered under the member uid) conflict with the root
 // block and vice versa.
-TEST(concat_holder_pool_core, tb17_member_internal_buffer_never_shares_the_root_block) {
+TEST(concat_holder_pool_core, member_internal_buffer_never_shares_the_root_block) {
     auto store = make_store({1, 2}, {{1}, {2}});  // PMD puts every node's own uid into its set
     const auto r0 = class_level::snapshot_restrictions(store);
     const std::vector<promoted_class> classes = {{1, {0, 1}}};
@@ -658,9 +658,9 @@ TEST(concat_holder_pool_core, tb17_member_internal_buffer_never_shares_the_root_
     EXPECT_EQ(class_level::check_class_invariants(store, r0, classes), "");
 }
 
-// TB18: one-way restriction edges (member lists X but X does not list the member and the opposite) become two-way, and the verifier
+// one-way restriction edges (member lists X but X does not list the member and the opposite) become two-way, and the verifier
 // flags a table in which the second half ((3') / (4)) was not applied.
-TEST(concat_holder_pool_core, tb18_one_way_edges_and_verifier_is_discriminating) {
+TEST(concat_holder_pool_core, one_way_edges_and_verifier_is_discriminating) {
     // 0:P(1, member) 1:C(2, root) 2:U(3) 3:V(4)
     auto store = make_store({1, 2, 3, 4}, {{1, 2, 4}, {2}, {3, 1}, {4}});  // R0[U] lists member P only; R0[P] lists V only
     const auto r0 = class_level::snapshot_restrictions(store);
@@ -669,19 +669,19 @@ TEST(concat_holder_pool_core, tb18_one_way_edges_and_verifier_is_discriminating)
     EXPECT_TRUE(std::binary_search(store.sets[2].begin(), store.sets[2].end(), 2u)) << "U listed the member: it must list the root";
     EXPECT_TRUE(std::binary_search(store.sets[1].begin(), store.sets[1].end(), 3u)) << "and the root must list U";
     EXPECT_TRUE(std::binary_search(store.sets[1].begin(), store.sets[1].end(), 4u)) << "member listed V: the root must list V";
-    EXPECT_TRUE(std::binary_search(store.sets[3].begin(), store.sets[3].end(), 2u)) << "and V must list the root (step 4)";
+    EXPECT_TRUE(std::binary_search(store.sets[3].begin(), store.sets[3].end(), 2u)) << "and V must list the root (symmetrisation step)";
     EXPECT_EQ(class_level::check_class_invariants(store, r0, classes), "");
 
     auto without_4 = store;  // damage: drop what only step (4) provides
     without_4.sets[3].erase(std::remove(without_4.sets[3].begin(), without_4.sets[3].end(), 2u), without_4.sets[3].end());
-    EXPECT_NE(class_level::check_class_invariants(without_4, r0, classes), "") << "I-B1 verifier must detect the missing root uid in R(V)";
+    EXPECT_NE(class_level::check_class_invariants(without_4, r0, classes), "") << "the two-way verifier must detect the missing root uid in R(V)";
     auto without_3 = store;  // damage: drop what only step (3') provides
     without_3.sets[2].erase(std::remove(without_3.sets[2].begin(), without_3.sets[2].end(), 2u), without_3.sets[2].end());
     EXPECT_NE(class_level::check_class_invariants(without_3, r0, classes), "");
     auto widened = store;  // damage: a non-root node gained a non-root uid
     widened.sets[2].push_back(99);
     std::sort(widened.sets[2].begin(), widened.sets[2].end());
-    EXPECT_NE(class_level::check_class_invariants(widened, r0, classes), "") << "I-B3: non-root nodes may only gain root uids";
+    EXPECT_NE(class_level::check_class_invariants(widened, r0, classes), "") << "non-root nodes may only gain root uids";
 }
 
 // ===============================================================================================================================
@@ -730,15 +730,15 @@ TEST(concat_holder_pool_hand, promoted_on_the_plain_graph_and_flags_follow_the_c
     const uint32_t c_uid = static_cast<uint32_t>(prog->get_node("C").get_unique_id());
     EXPECT_TRUE(prog->get_node("C").is_pool_class_root());
     EXPECT_EQ(prog->get_node("C").get_alias_pool_root_uid(), c_uid);
-    EXPECT_EQ(prog->get_node("P1").get_alias_pool_root_uid(), c_uid);
-    EXPECT_EQ(prog->get_node("P2").get_alias_pool_root_uid(), c_uid);
+    EXPECT_EQ(prog->get_node("pred1").get_alias_pool_root_uid(), c_uid);
+    EXPECT_EQ(prog->get_node("pred2").get_alias_pool_root_uid(), c_uid);
     EXPECT_FALSE(prog->get_node("A").has_alias_pool_root());
     EXPECT_FALSE(prog->get_node("in1").has_alias_pool_root());
-    EXPECT_EQ(class_level::check_b4_prime(*prog), "");
+    EXPECT_EQ(class_level::check_promoted_class_state(*prog), "");
 }
 
-// TB10 a-e. Rigid exclusions: the class stays on the legacy path and no flag is written.
-TEST(concat_holder_pool_hand, tb10a_cpu_reader) {
+// Rigid exclusions: the class stays on the legacy path and no flag is written.
+TEST(concat_holder_pool_hand, cpu_reader) {
     auto& eng = get_test_engine();
     auto t = hand_concat_topology();
     auto prog = hand_promoted(eng, t);
@@ -748,7 +748,7 @@ TEST(concat_holder_pool_hand, tb10a_cpu_reader) {
     expect_no_class_flags(*prog, "cpu reader");
 }
 
-TEST(concat_holder_pool_hand, tb10b_shape_of_reader) {
+TEST(concat_holder_pool_hand, shape_of_reader) {
     auto& eng = get_test_engine();
     auto t = hand_concat_topology();
     t.add(shape_of("S", input_info("C"), data_types::i32));
@@ -758,7 +758,7 @@ TEST(concat_holder_pool_hand, tb10b_shape_of_reader) {
     expect_no_class_flags(*prog, "shape_of reader");
 }
 
-TEST(concat_holder_pool_hand, tb10c_cbo_reshape_view_is_a_network_output) {
+TEST(concat_holder_pool_hand, cbo_reshape_view_is_a_network_output) {
     auto& eng = get_test_engine();
     auto t = hand_concat_topology();
     t.add(reshape("R", input_info("C"), false, std::vector<int64_t>{1, 32, 1024}, ov::PartialShape{1, 32, 1024}));
@@ -769,7 +769,7 @@ TEST(concat_holder_pool_hand, tb10c_cbo_reshape_view_is_a_network_output) {
     expect_no_class_flags(*prog, "output view");
 }
 
-TEST(concat_holder_pool_hand, tb10d_mutable_data_propagated_output) {
+TEST(concat_holder_pool_hand, mutable_data_propagated_output) {
     auto& eng = get_test_engine();
     auto t = hand_concat_topology();
     t.add(mutable_data("md", {input_info("C")}, eng.allocate_memory(layout{ov::PartialShape{1, 32, 32, 32}, data_types::f32, format::bfyx})));
@@ -779,7 +779,7 @@ TEST(concat_holder_pool_hand, tb10d_mutable_data_propagated_output) {
     expect_no_class_flags(*prog, "mutable_data output");
 }
 
-TEST(concat_holder_pool_hand, tb10e_reader_in_a_shape_of_subgraph) {
+TEST(concat_holder_pool_hand, reader_in_a_shape_of_subgraph) {
     auto& eng = get_test_engine();
     auto t = hand_concat_topology();
     auto prog = hand_promoted(eng, t);
@@ -790,7 +790,7 @@ TEST(concat_holder_pool_hand, tb10e_reader_in_a_shape_of_subgraph) {
 }
 
 // Individual L1 bits (a fabricated or mutated class is judged by the same mask function).
-TEST(concat_holder_pool_hand, l1_individual_reject_bits) {
+TEST(concat_holder_pool_hand, individual_reject_bits) {
     auto& eng = get_test_engine();
     auto t = hand_concat_topology();
     auto prog = hand_promoted(eng, t);
@@ -799,58 +799,58 @@ TEST(concat_holder_pool_hand, l1_individual_reject_bits) {
     ASSERT_NE(c, nullptr);
     const auto never = [](uint32_t) { return false; };
     ASSERT_EQ(class_level::pool_admission_reject_mask(*c, *prog, never), 0u);
-    {  // L1-4: a MAY edge member (or an in-place member) is not allowed
+    {  // a MAY edge member (or an in-place member) is not allowed
         alias_class k = *c;
         for (auto& m : k.members) {
-            if (m.node->id() == "P1") {
+            if (m.node->id() == "pred1") {
                 m.kind = alias_kind::MAY_VIEW;
             }
         }
         EXPECT_NE(class_level::pool_admission_reject_mask(k, *prog, never) & class_level::rj_member_kind, 0u);
         for (auto& m : k.members) {
-            if (m.node->id() == "P1") {
+            if (m.node->id() == "pred1") {
                 m.kind = alias_kind::MUST_INPLACE;
             }
         }
         EXPECT_NE(class_level::pool_admission_reject_mask(k, *prog, never) & class_level::rj_member_kind, 0u);
     }
-    {  // L1-7: member on a port != 0
+    {  // member on a port != 0
         alias_class k = *c;
         k.members[0].id.index = 1;
         EXPECT_NE(class_level::pool_admission_reject_mask(k, *prog, never) & class_level::rj_multi_output, 0u);
     }
-    {  // L1-2: the root has to be an in-place concat
+    {  // the root has to be an in-place concat
         alias_class k = *c;
         k.root_node = &prog->get_node("A");
         EXPECT_NE(class_level::pool_admission_reject_mask(k, *prog, never) & class_level::rj_root_kind, 0u);
     }
-    {  // L1-9: ambiguous uid of a member
-        const uint32_t p1 = static_cast<uint32_t>(prog->get_node("P1").get_unique_id());
+    {  // ambiguous uid of a member
+        const uint32_t p1 = static_cast<uint32_t>(prog->get_node("pred1").get_unique_id());
         EXPECT_NE(class_level::pool_admission_reject_mask(*c, *prog, [&](uint32_t u) { return u == p1; }) & class_level::rj_ambiguous_uid, 0u);
     }
-    // L1-3 (defect B marking / output holder)
+    // root is not shareable (owner mark of a sum chain / output holder)
     prog->get_node("C").can_share_buffer(false);
     EXPECT_NE(class_level::pool_admission_reject_mask(*c, *prog, never) & class_level::rj_root_not_shareable, 0u);
     prog->get_node("C").can_share_buffer(true);
     prog->get_node("C").set_output(true);
     EXPECT_NE(class_level::pool_admission_reject_mask(*c, *prog, never) & class_level::rj_root_not_shareable, 0u);
     prog->get_node("C").set_output(false);
-    // L1-5: runtime skippable member
-    prog->get_node("P1").set_runtime_skippable(true);
+    // runtime skippable member
+    prog->get_node("pred1").set_runtime_skippable(true);
     EXPECT_NE(class_level::pool_admission_reject_mask(*c, *prog, never) & class_level::rj_dynamic, 0u);
-    prog->get_node("P1").set_runtime_skippable(false);
+    prog->get_node("pred1").set_runtime_skippable(false);
     EXPECT_EQ(class_level::pool_admission_reject_mask(*c, *prog, never), 0u) << "all temporary mutations were undone";
 }
 
-// TB21. A member that does not use the pool (constant data as a slot) and a view with a MAY edge.
-TEST(concat_holder_pool_hand, tb21_data_member_and_skippable_view_member) {
+// A member that does not use the pool (constant data as a slot) and a view with a MAY edge.
+TEST(concat_holder_pool_hand, data_member_and_skippable_view_member) {
     auto& eng = get_test_engine();
     {
         topology t;
         t.add(input_layout("in1", in_l()));
         t.add(cldnn::data("K", eng.allocate_memory(in_l())));
-        t.add(activation("P1", input_info("in1"), activation_func::relu));
-        t.add(concatenation("C", {input_info("P1"), input_info("K")}, 1));
+        t.add(activation("pred1", input_info("in1"), activation_func::relu));
+        t.add(concatenation("C", {input_info("pred1"), input_info("K")}, 1));
         t.add(activation("A", input_info("C"), activation_func::relu));
         t.add(activation("O", input_info("A"), activation_func::abs));
         auto prog = hand_promoted(eng, t);
@@ -872,8 +872,8 @@ TEST(concat_holder_pool_hand, tb21_data_member_and_skippable_view_member) {
     }
 }
 
-// TB15. Internal and body programs never run the generator.
-TEST(concat_holder_pool_hand, tb15_internal_and_body_programs) {
+// Internal and body programs never run the generator.
+TEST(concat_holder_pool_hand, internal_and_body_programs) {
     auto& eng = get_test_engine();
     for (int kind = 0; kind < 2; ++kind) {
         auto t = hand_concat_topology();
@@ -888,14 +888,14 @@ TEST(concat_holder_pool_hand, tb15_internal_and_body_programs) {
     }
 }
 
-// TB24. uid collisions: the engine reports the uid as ambiguous, the class is rejected, no flag is written.
-TEST(concat_holder_pool_hand, tb24_duplicate_uid_rejects_the_class) {
+// uid collisions: the engine reports the uid as ambiguous, the class is rejected, no flag is written.
+TEST(concat_holder_pool_hand, duplicate_uid_rejects_the_class) {
     auto& eng = get_test_engine();
     auto t = hand_concat_topology();
     auto prog = hand_promoted(eng, t);
-    prog->get_node("O").set_unique_id(prog->get_node("P1").get_unique_id());  // O collides with the slot P1
+    prog->get_node("O").set_unique_id(prog->get_node("pred1").get_unique_id());  // O collides with the slot pred1
     auto aa = alias_analysis::build(*prog);
-    const uint32_t uid = static_cast<uint32_t>(prog->get_node("P1").get_unique_id());
+    const uint32_t uid = static_cast<uint32_t>(prog->get_node("pred1").get_unique_id());
     EXPECT_TRUE(aa.uid_is_ambiguous(uid));
     EXPECT_GE(aa.ambiguous_uid_count(), 1u);
     EXPECT_NE(class_level::pool_admission_reject_mask(*aa.class_of(prog->get_node("C")), *prog, [&](uint32_t u) { return aa.uid_is_ambiguous(u); }) &
@@ -905,23 +905,23 @@ TEST(concat_holder_pool_hand, tb24_duplicate_uid_rejects_the_class) {
     expect_no_class_flags(*prog, "duplicate uid");
 }
 
-// r5-1. Zero allocation needs every user other than the holder to be a plain, non-skippable, non-optimized node (alias_analysis only builds
+// Zero allocation needs every user other than the holder to be a plain, non-skippable, non-optimized node (alias_analysis only builds
 // view edges for input 0, a cbo multi-input user may re-bind input_memory(k) of the slot at construction).
-TEST(concat_holder_pool_hand, r51_zero_alloc_requires_plain_second_users) {
+TEST(concat_holder_pool_hand, zero_alloc_requires_plain_second_users) {
     auto& eng = get_test_engine();
     for (int variant = 0; variant < 3; ++variant) {
         topology t;
         t.add(input_layout("in1", in_l()));
         t.add(input_layout("in2", in_l()));
         t.add(input_layout("in3", in_l()));
-        t.add(activation("P1", input_info("in1"), activation_func::relu));
-        t.add(activation("P2", input_info("in2"), activation_func::abs));
+        t.add(activation("pred1", input_info("in1"), activation_func::relu));
+        t.add(activation("pred2", input_info("in2"), activation_func::abs));
         t.add(activation("X", input_info("in3"), activation_func::relu));
-        t.add(concatenation("C", {input_info("P1"), input_info("P2")}, 1));
+        t.add(concatenation("C", {input_info("pred1"), input_info("pred2")}, 1));
         t.add(activation("A", input_info("C"), activation_func::relu));
         t.add(activation("O", input_info("A"), activation_func::abs));
-        // second user of P1 reads it through port 1 (not an input-0 view edge)
-        t.add(eltwise("E", {input_info("X"), input_info("P1")}, eltwise_mode::sum));
+        // second user of pred1 reads it through port 1 (not an input-0 view edge)
+        t.add(eltwise("E", {input_info("X"), input_info("pred1")}, eltwise_mode::sum));
         t.add(activation("OE", input_info("E"), activation_func::abs));
         auto prog = hand_promoted(eng, t, {"O", "OE"});
         if (variant == 1) {
@@ -932,73 +932,73 @@ TEST(concat_holder_pool_hand, r51_zero_alloc_requires_plain_second_users) {
         program_wrapper::prepare_memory_dependencies(*prog);
         ASSERT_TRUE(prog->get_node("C").is_pool_class_root()) << "variant " << variant << ": the class itself is promoted";
         const uint32_t c_uid = static_cast<uint32_t>(prog->get_node("C").get_unique_id());
-        EXPECT_EQ(prog->get_node("P2").get_alias_pool_root_uid(), c_uid) << "P2 has no other user: zero allocation";
+        EXPECT_EQ(prog->get_node("pred2").get_alias_pool_root_uid(), c_uid) << "pred2 has no other user: zero allocation";
         if (variant == 0) {
-            EXPECT_EQ(prog->get_node("P1").get_alias_pool_root_uid(), c_uid) << "plain second user: zero allocation";
+            EXPECT_EQ(prog->get_node("pred1").get_alias_pool_root_uid(), c_uid) << "plain second user: zero allocation";
         } else {
-            EXPECT_FALSE(prog->get_node("P1").has_alias_pool_root())
-                << "variant " << variant << ": a cbo / skippable second user may re-bind the slot buffer: P1 must keep allocating";
+            EXPECT_FALSE(prog->get_node("pred1").has_alias_pool_root())
+                << "variant " << variant << ": a cbo / skippable second user may re-bind the slot buffer: pred1 must keep allocating";
         }
     }
 }
 
-// TB21 (placeholder, DISABLED): a multi-output member of the class. No real in-place concat predecessor with two outputs exists in the
-// optimizer today, so the rule L1-7 (member on port != 0 / get_outputs_count() != 1) is only exercised through the fabricated class in
-// l1_individual_reject_bits. Kept as a characterisation point for the MO problem cluster (P1-M, postponed).
+// a multi-output member of the class. No real in-place concat predecessor with two outputs exists in the
+// optimizer today, so the multi-output member rule (member on port != 0 / get_outputs_count() != 1) is only exercised through the fabricated class in
+// individual_reject_bits. Kept as a characterisation point for multi-output ports.
 TEST(concat_holder_pool_hand, DISABLED_multi_output_slot_is_never_promoted) {
-    FAIL() << "not constructible through build_program; see l1_individual_reject_bits for the mask-level check";
+    FAIL() << "not constructible through build_program; see individual_reject_bits for the mask-level check";
 }
 
-// TB23 (oneDNN free variants). B4': the structured assertion fails when a promoted root is not shareable or the class has an in-place member.
-TEST(concat_holder_pool_hand, tb23_b4_prime_detects_corrupted_state) {
+// The structured assertion fails when a promoted root is not shareable or the class has an in-place member.
+TEST(concat_holder_pool_hand, structured_assertion_detects_corrupted_state) {
     auto& eng = get_test_engine();
     auto t = hand_concat_topology();
     auto prog = hand_promoted(eng, t);
     program_wrapper::prepare_memory_dependencies(*prog);
     ASSERT_TRUE(prog->get_node("C").is_pool_class_root());
-    EXPECT_EQ(class_level::check_b4_prime(*prog), "");
-    prog->get_node("C").can_share_buffer(false);  // defect B marking after promotion
-    EXPECT_NE(class_level::check_b4_prime(*prog), "") << "a promoted root must stay shareable";
+    EXPECT_EQ(class_level::check_promoted_class_state(*prog), "");
+    prog->get_node("C").can_share_buffer(false);  // owner mark of a sum chain after promotion
+    EXPECT_NE(class_level::check_promoted_class_state(*prog), "") << "a promoted root must stay shareable";
     prog->get_node("C").can_share_buffer(true);
-    EXPECT_EQ(class_level::check_b4_prime(*prog), "");
+    EXPECT_EQ(class_level::check_promoted_class_state(*prog), "");
 }
 
 // ===============================================================================================================================
 // Real-pipeline tests
 // ===============================================================================================================================
 
-// TB19. A second user that is larger than the holder is constructed before it (allocation order is by bytes, descending). Whatever the
+// A second user that is larger than the holder is constructed before it (allocation order is by bytes, descending). Whatever the
 // construction order, the final binding of the slot and the data must be correct.
-TEST(concat_holder_pool, tb19_big_second_user_is_constructed_first) {
+TEST(concat_holder_pool, big_second_user_is_constructed_first) {
     auto& eng = get_test_engine();
     auto mk = []() {
         topology t;
         t.add(input_layout("in1", in_l(32)));
         t.add(input_layout("in2", in_l(16)));
-        t.add(reorder("P1", input_info("in1"), format::bfyx, data_types::f16));
-        t.add(reorder("P2", input_info("in2"), format::bfyx, data_types::f16));
-        t.add(concatenation("C", {input_info("P1"), input_info("P2")}, 1));
+        t.add(reorder("pred1", input_info("in1"), format::bfyx, data_types::f16));
+        t.add(reorder("pred2", input_info("in2"), format::bfyx, data_types::f16));
+        t.add(concatenation("C", {input_info("pred1"), input_info("pred2")}, 1));
         t.add(activation("A", input_info("C"), activation_func::relu));
         t.add(reorder("out", input_info("A"), format::bfyx, data_types::f32));
-        t.add(activation("X", input_info("P1"), activation_func::abs));       // second user of P1
+        t.add(activation("X", input_info("pred1"), activation_func::abs));       // second user of pred1
         t.add(reorder("outX", input_info("X"), format::bfyx, data_types::f32));  // f32: bigger than the holder
         return t;
     };
     const std::vector<run_input> ins = {{"in1", {1, 32, 32, 32}, 1}, {"in2", {1, 16, 32, 32}, 2}};
-    auto r = run_ab("TB19", eng, mk, ins);
+    auto r = run_ab("big_second_user", eng, mk, ins);
     auto& prog = *r.on_net->get_program();
     ASSERT_TRUE(prog.get_node("C").can_be_optimized()) << dump_nodes(prog);
-    ASSERT_EQ(prog.get_node("P1").get_users().size(), 2u);
+    ASSERT_EQ(prog.get_node("pred1").get_users().size(), 2u);
     EXPECT_TRUE(prog.get_node("C").is_pool_class_root()) << dump_nodes(prog);
-    EXPECT_EQ(buf_of(*r.on_net, "P1"), buf_of(*r.on_net, "C"));
-    EXPECT_EQ(buf_of(*r.on_net, "P2"), buf_of(*r.on_net, "C"));
+    EXPECT_EQ(buf_of(*r.on_net, "pred1"), buf_of(*r.on_net, "C"));
+    EXPECT_EQ(buf_of(*r.on_net, "pred2"), buf_of(*r.on_net, "C"));
 }
 
-// TB20. reorder and permute predecessors (single / two users): no direct allocation record with the switch on, one with the switch off.
-TEST(concat_holder_pool, tb20_reorder_and_permute_predecessors_have_no_direct_allocation) {
+// reorder and permute predecessors (single / two users): no direct allocation record with the switch on, one with the switch off.
+TEST(concat_holder_pool, reorder_and_permute_predecessors_have_no_direct_allocation) {
     auto& eng = get_test_engine();
     std::map<std::string, int> in_place_runs;
-    for (int kind = 0; kind < 3; ++kind) {        // 0: reorder, 1: permute, 2: reshape (allocates in its own constructor: never a zero-allocation slot, M1)
+    for (int kind = 0; kind < 3; ++kind) {        // 0: reorder, 1: permute, 2: reshape (allocates in its own constructor: never a zero-allocation slot)
         for (int two_users = 0; two_users < 2; ++two_users) {
             const std::string what = std::string(kind == 0 ? "reorder" : kind == 1 ? "permute" : "reshape") + (two_users ? " two users" : " single user");
             auto mk = [&]() {
@@ -1007,20 +1007,20 @@ TEST(concat_holder_pool, tb20_reorder_and_permute_predecessors_have_no_direct_al
                 t.add(input_layout("in1", l1));
                 t.add(input_layout("in2", l1));
                 if (kind == 0) {
-                    t.add(reorder("P1", input_info("in1"), format::bfyx, data_types::f16));
-                    t.add(reorder("P2", input_info("in2"), format::bfyx, data_types::f16));
+                    t.add(reorder("pred1", input_info("in1"), format::bfyx, data_types::f16));
+                    t.add(reorder("pred2", input_info("in2"), format::bfyx, data_types::f16));
                 } else if (kind == 1) {
-                    t.add(permute("P1", input_info("in1"), std::vector<uint16_t>{0, 1, 3, 2}));
-                    t.add(permute("P2", input_info("in2"), std::vector<uint16_t>{0, 1, 3, 2}));
+                    t.add(permute("pred1", input_info("in1"), std::vector<uint16_t>{0, 1, 3, 2}));
+                    t.add(permute("pred2", input_info("in2"), std::vector<uint16_t>{0, 1, 3, 2}));
                 } else {
-                    t.add(reshape("P1", input_info("in1"), false, std::vector<int64_t>{1, 16, 32, 32}, ov::PartialShape{1, 16, 32, 32}));
-                    t.add(reshape("P2", input_info("in2"), false, std::vector<int64_t>{1, 16, 32, 32}, ov::PartialShape{1, 16, 32, 32}));
+                    t.add(reshape("pred1", input_info("in1"), false, std::vector<int64_t>{1, 16, 32, 32}, ov::PartialShape{1, 16, 32, 32}));
+                    t.add(reshape("pred2", input_info("in2"), false, std::vector<int64_t>{1, 16, 32, 32}, ov::PartialShape{1, 16, 32, 32}));
                 }
-                t.add(concatenation("C", {input_info("P1"), input_info("P2")}, 1));
+                t.add(concatenation("C", {input_info("pred1"), input_info("pred2")}, 1));
                 t.add(activation("A", input_info("C"), activation_func::relu));
                 t.add(reorder("out", input_info("A"), format::bfyx, data_types::f32));
                 if (two_users) {
-                    t.add(activation("X", input_info("P1"), activation_func::abs));
+                    t.add(activation("X", input_info("pred1"), activation_func::abs));
                     t.add(reorder("outX", input_info("X"), format::bfyx, data_types::f32));
                 }
                 return t;
@@ -1035,11 +1035,11 @@ TEST(concat_holder_pool, tb20_reorder_and_permute_predecessors_have_no_direct_al
             auto o_on = run_net(*on, eng, ins);  // must build and run without tripping the Debug assertions
             EXPECT_EQ(o_off, o_on) << what;
             if (!on->get_program()->get_node("C").can_be_optimized()) {
-                std::cout << "[TB20] " << what << ": the concat is not in place in this graph (iteration skipped, other combinations still run)\n";
+                std::cout << "" << what << ": the concat is not in place in this graph (iteration skipped, other combinations still run)\n";
                 continue;
             }
             ++in_place_runs[what];
-            for (const char* id : {"P1", "P2"}) {
+            for (const char* id : {"pred1", "pred2"}) {
                 if (!on->get_program()->has_node(id)) {
                     continue;
                 }
@@ -1055,85 +1055,85 @@ TEST(concat_holder_pool, tb20_reorder_and_permute_predecessors_have_no_direct_al
     for (const char* k : {"reorder single user", "reorder two users", "permute single user", "permute two users"}) {
         EXPECT_EQ(in_place_runs[k], 1) << k << " must have been exercised in place";
     }
-    std::cout << "[TB20] reshape in-place runs: " << in_place_runs["reshape single user"] + in_place_runs["reshape two users"] << " of 2\n";
+    std::cout << "reshape in-place runs: " << in_place_runs["reshape single user"] + in_place_runs["reshape two users"] << " of 2\n";
 }
 
-// M1 (hand): a non-cbo reshape as a slot predecessor is never a zero-allocation member, whatever the pipeline decides about it.
-TEST(concat_holder_pool_hand, m1_reshape_predecessor_is_not_zero_alloc) {
+// a non-cbo reshape as a slot predecessor is never a zero-allocation member, whatever the pipeline decides about it.
+TEST(concat_holder_pool_hand, reshape_predecessor_is_not_zero_alloc) {
     auto& eng = get_test_engine();
     for (int two_users = 0; two_users < 2; ++two_users) {
         topology t;
         t.add(input_layout("in1", layout{ov::PartialShape{1, 16, 1024, 1}, data_types::f32, format::bfyx}));
         t.add(input_layout("in2", in_l()));
-        t.add(reshape("P1", input_info("in1"), false, std::vector<int64_t>{1, 16, 32, 32}, ov::PartialShape{1, 16, 32, 32}));
-        t.add(activation("P2", input_info("in2"), activation_func::abs));
-        t.add(concatenation("C", {input_info("P1"), input_info("P2")}, 1));
+        t.add(reshape("pred1", input_info("in1"), false, std::vector<int64_t>{1, 16, 32, 32}, ov::PartialShape{1, 16, 32, 32}));
+        t.add(activation("pred2", input_info("in2"), activation_func::abs));
+        t.add(concatenation("C", {input_info("pred1"), input_info("pred2")}, 1));
         t.add(activation("A", input_info("C"), activation_func::relu));
         t.add(activation("O", input_info("A"), activation_func::abs));
         std::vector<std::string> outs = {"O"};
         if (two_users) {
-            t.add(activation("X", input_info("P1"), activation_func::abs));
+            t.add(activation("X", input_info("pred1"), activation_func::abs));
             outs.push_back("X");
         }
         auto prog = hand_promoted(eng, t, outs);
         program_wrapper::prepare_memory_dependencies(*prog);
         // In this hand graph the reshape (a view-capable type) also has a view edge to its input, so the class is rejected as a role conflict before
-        // M1 matters; the M1 exclusion in is_zero_alloc_member is defense in depth. Both outcomes must leave the reshape allocating.
-        std::cout << "[M1] two_users=" << two_users << " promoted=" << prog->get_node("C").is_pool_class_root()
+        // the reshape exclusion matters; the exclusion in is_zero_alloc_member is defense in depth. Both outcomes must leave the reshape allocating.
+        std::cout << "two_users=" << two_users << " promoted=" << prog->get_node("C").is_pool_class_root()
                   << " mask=" << class_level::to_string(mask_for(*prog, "C")) << "\n";
-        EXPECT_FALSE(prog->get_node("P1").has_alias_pool_root()) << "reshape keeps allocating (two_users=" << two_users << ")";
+        EXPECT_FALSE(prog->get_node("pred1").has_alias_pool_root()) << "reshape keeps allocating (two_users=" << two_users << ")";
     }
 }
 
-// TB22. A dynamic reader of a static holder: the class is not promoted (decision moved to P1-B-D), outputs are identical.
-// P1-B-D note (dynamic_concat_holder_pool_test.cpp, TD15): this stays true after P1-B-D, in unified_pool: the
-// dynamic admission only covers classes whose ROOT is dynamic; a class with a static root keeps the static L1-5 rule (any dynamic reader sets rj_dynamic).
-TEST(concat_holder_pool, tb22_dynamic_reader_keeps_the_legacy_path) {
+// A dynamic reader of a static holder: the class is not promoted (decided by the dynamic admission), outputs are identical.
+// Note (see dynamic_concat_holder_pool_test.cpp): this stays true with the dynamic holder admission in unified_pool: the
+// dynamic admission only covers classes whose ROOT is dynamic; a class with a static root keeps the static rule (any dynamic reader sets rj_dynamic).
+TEST(concat_holder_pool, dynamic_reader_keeps_the_legacy_path) {
     auto& eng = get_test_engine();
     auto mk = []() {
         topology t;
         t.add(input_layout("in1", in_l()));
         t.add(input_layout("in2", in_l()));
         t.add(input_layout("ind", layout{ov::PartialShape{1, 32, ov::Dimension::dynamic(), ov::Dimension::dynamic()}, data_types::f32, format::bfyx}));
-        t.add(reorder("P1", input_info("in1"), format::bfyx, data_types::f16));
-        t.add(reorder("P2", input_info("in2"), format::bfyx, data_types::f16));
-        t.add(concatenation("C", {input_info("P1"), input_info("P2")}, 1));
+        t.add(reorder("pred1", input_info("in1"), format::bfyx, data_types::f16));
+        t.add(reorder("pred2", input_info("in2"), format::bfyx, data_types::f16));
+        t.add(concatenation("C", {input_info("pred1"), input_info("pred2")}, 1));
         t.add(reorder("Dq", input_info("ind"), format::bfyx, data_types::f16));
         t.add(eltwise("E", {input_info("C"), input_info("Dq")}, eltwise_mode::sum));  // dynamic direct reader of the static holder
         t.add(reorder("out", input_info("E"), format::bfyx, data_types::f32));
         return t;
     };
     const std::vector<run_input> ins = {{"in1", {1, 16, 32, 32}, 1}, {"in2", {1, 16, 32, 32}, 2}, {"ind", {1, 32, 32, 32}, 3}};
-    auto r = run_ab("TB22", eng, mk, ins);
+    auto r = run_ab("dynamic_reader", eng, mk, ins);
     auto& prog = *r.on_net->get_program();
     ASSERT_TRUE(prog.get_node("C").can_be_optimized()) << "precondition: static in-place holder\n" << dump_nodes(prog);
     ASSERT_TRUE(prog.get_node("E").is_dynamic()) << dump_nodes(prog);
     EXPECT_FALSE(prog.get_node("C").is_dynamic());
-    EXPECT_EQ(r.on.promoted, 0u) << "a dynamic reader may re-decide at runtime: P1-B-D";
+    EXPECT_EQ(r.on.promoted, 0u) << "a dynamic reader may re-decide at runtime (decided by the dynamic admission)";
     const auto* aa = prog.get_alias_analysis();
     ASSERT_NE(aa, nullptr);
     EXPECT_NE(class_level::pool_admission_reject_mask(*aa->class_of(prog.get_node("C")), prog, [](uint32_t) { return false; }) & class_level::rj_dynamic, 0u);
 }
 
-// TB25. A second user that is a view (runtime skippable reshape) of the predecessor: the view is a MAY member of the class, the class is rejected.
-TEST(concat_holder_pool, tb25_second_user_is_a_view) {
+// A second user that is a view (runtime skippable reshape) of the predecessor: the view is a MAY member of the class, the class is rejected.
+TEST(concat_holder_pool, second_user_is_a_view) {
     auto& eng = get_test_engine();
     auto mk = []() {
         topology t;
         t.add(input_layout("in1", in_l()));
         t.add(input_layout("in2", in_l()));
-        t.add(reorder("P1", input_info("in1"), format::bfyx, data_types::f16));
-        t.add(reorder("P2", input_info("in2"), format::bfyx, data_types::f16));
-        t.add(concatenation("C", {input_info("P1"), input_info("P2")}, 1));
+        t.add(reorder("pred1", input_info("in1"), format::bfyx, data_types::f16));
+        t.add(reorder("pred2", input_info("in2"), format::bfyx, data_types::f16));
+        t.add(concatenation("C", {input_info("pred1"), input_info("pred2")}, 1));
         t.add(activation("A", input_info("C"), activation_func::relu));
         t.add(reorder("out", input_info("A"), format::bfyx, data_types::f32));
-        t.add(reshape("V", input_info("P1"), false, std::vector<int64_t>{1, 16, 1024}, ov::PartialShape{1, 16, 1024}));  // view of the slot
+        t.add(reshape("V", input_info("pred1"), false, std::vector<int64_t>{1, 16, 1024}, ov::PartialShape{1, 16, 1024}));  // view of the slot
         t.add(activation("X", input_info("V"), activation_func::abs));
         t.add(reorder("outX", input_info("X"), format::bfyx, data_types::f32));
         return t;
     };
     const std::vector<run_input> ins = {{"in1", {1, 16, 32, 32}, 1}, {"in2", {1, 16, 32, 32}, 2}};
-    auto r = run_ab("TB25", eng, mk, ins);
+    auto r = run_ab("second_user_is_a_view", eng, mk, ins);
     auto& prog = *r.on_net->get_program();
     ASSERT_TRUE(prog.get_node("C").can_be_optimized()) << dump_nodes(prog);
     const auto* aa = prog.get_alias_analysis();
@@ -1142,12 +1142,12 @@ TEST(concat_holder_pool, tb25_second_user_is_a_view) {
     // the reshape of the slot is a runtime skippable view: a MAY_VIEW member of the class, so the whole class is rejected
     EXPECT_NE(mask & class_level::rj_member_kind, 0u) << class_level::to_string(mask) << "\n" << dump_nodes(prog);
     EXPECT_EQ(r.on.promoted, 0u);
-    EXPECT_FALSE(prog.get_node("P1").has_alias_pool_root());
+    EXPECT_FALSE(prog.get_node("pred1").has_alias_pool_root());
     EXPECT_EQ(r.on.total_bytes, r.off.total_bytes);
 }
 
-// TB26. The switch off (explicit false == default): no class flags anywhere, the route of every node/port equals the pre-P1-B-S inline predicate.
-TEST(concat_holder_pool, tb26_switch_off_is_bit_identical_to_the_legacy_predicate) {
+// The switch off (explicit false == default): no class flags anywhere, the route of every node/port equals the legacy inline predicate.
+TEST(concat_holder_pool, switch_off_is_bit_identical_to_the_legacy_predicate) {
     auto& eng = get_test_engine();
     for (auto mk : {std::function<topology()>([&]() { return topo_chain(eng); }), std::function<topology()>([]() { return topo_cascade(true); })}) {
         auto t_default = mk();
@@ -1176,10 +1176,10 @@ TEST(concat_holder_pool, tb26_switch_off_is_bit_identical_to_the_legacy_predicat
     }
 }
 
-// TB13. Cache round trip: the new flags are serialized, the import does not re-run the generator, the version is 3. Each of the four
+// Cache round trip: the new flags are serialized, the import does not re-run the generator, the version is 3. Each of the four
 // export/import combinations also builds a network from the imported program and executes it: outputs equal the uncached result, classes that
 // share a buffer have disjoint lifetimes and zero-allocation members live in the root buffer. With the switch off at export every route is legacy.
-TEST(concat_holder_pool, tb13_cache_round_trip_keeps_flags_and_version_is_3) {
+TEST(concat_holder_pool, cache_round_trip_keeps_flags_and_version_is_3) {
     EXPECT_EQ(ov::intel_gpu::CompiledModel::runtime_requirements_version, 5u) << "the node blob changed (pool_class_root, alias_pool_root_uid)";
     auto& eng = get_test_engine();
     const std::vector<run_input> ins = {{"in1", {1, 16, 32, 32}, 1}, {"in2", {1, 16, 32, 32}, 2}};
@@ -1224,7 +1224,7 @@ TEST(concat_holder_pool, tb13_cache_round_trip_keeps_flags_and_version_is_3) {
             EXPECT_TRUE(lifetime_violations(*net).empty()) << tag;
             auto& ip = *net->get_program();
             if (export_on) {
-                for (auto id : {"P1", "P2"}) {
+                for (auto id : {"pred1", "pred2"}) {
                     EXPECT_EQ(route_of(ip.get_node(id)), primitive_inst::alloc_route::ZERO_ALLOC_MEMBER) << tag << " " << id;
                     EXPECT_EQ(buf_of(*net, id), buf_of(*net, "C")) << tag << " " << id << " must be bound to the root buffer";
                 }
@@ -1234,11 +1234,11 @@ TEST(concat_holder_pool, tb13_cache_round_trip_keeps_flags_and_version_is_3) {
     }
 }
 
-// TB27. Estimation (program::get_estimated_device_mem_usage). It is measured against the engine-wide usm_device counter, which includes
-// weights, so only the DIFFERENCE between the switch-off and switch-on programs is compared, never the absolute value (r5-4).
+// Estimation (program::get_estimated_device_mem_usage). It is measured against the engine-wide usm_device counter, which includes
+// weights, so only the DIFFERENCE between the switch-off and switch-on programs is compared, never the absolute value.
 // HEAD's estimator skips every can_be_optimized node, i.e. it ignores the direct holder allocation entirely (existing deviation, not fixed
 // by this phase): switch-off estimate == real held bytes - holder bytes; switch-on estimate counts the pooled holder.
-TEST(concat_holder_pool, tb27_estimate_differs_by_exactly_the_pooled_holder) {
+TEST(concat_holder_pool, estimate_differs_by_exactly_the_pooled_holder) {
     auto& eng = get_test_engine();
     if (eng.get_device_info().dev_type != device_type::discrete_gpu && eng.get_device_info().dev_type != device_type::integrated_gpu) {
         GTEST_SKIP() << "unknown device type";
@@ -1265,18 +1265,18 @@ TEST(concat_holder_pool, tb27_estimate_differs_by_exactly_the_pooled_holder) {
     const auto base_on = used();
     auto net_on = get_network(eng, n_on_t, make_cfg(eng, true), get_test_stream_ptr(), false);
     const auto h_on = used() - base_on;
-    std::cout << "[TB27] estimate off=" << e_off.second << " on=" << e_on.second << " delta=" << (e_on.second - e_off.second) << "; held device bytes off=" << h_off
+    std::cout << "estimate off=" << e_off.second << " on=" << e_on.second << " delta=" << (e_on.second - e_off.second) << "; held device bytes off=" << h_off
               << " on=" << h_on << " delta=" << (h_on - h_off) << "; holder bytes=" << holder_bytes << std::endl;
     // estimate(on) - estimate(off) == (held(on) - held(off)) + holder_bytes: the legacy estimate omits the direct holder block that the real
     // allocation counts, the route-aware estimate counts the pooled holder
     EXPECT_EQ(e_on.second - e_off.second, (h_on - h_off) + holder_bytes);
 }
 
-// Q6 (r5-3). Candidate P1-Q6, only registered: a constant non-data node (may_use_mempool() == false, empty restriction set) that would be
+// Candidate, only registered: a constant non-data node (may_use_mempool() == false, empty restriction set) that would be
 // allocated from the pool of the main network (route LEGACY_POOL, cbs true, not cbo, not an output). The probe below shows the situation is not
 // reachable through build_program: propagate_constants replaces every constant node with a data node unless it is an output (DIRECT) and no pass
 // inserts nodes after it. The DISABLED test documents the unreachable case.
-TEST(concat_holder_pool_q6, probe_constant_non_data_nodes_do_not_survive_propagate_constants) {
+TEST(concat_holder_pool_constant_nodes, probe_constant_non_data_nodes_do_not_survive_propagate_constants) {
     auto& eng = get_test_engine();
     layout l{ov::PartialShape{1, 3, 4, 4}, data_types::f32, format::bfyx};
     auto c0 = eng.allocate_memory(l);
@@ -1304,14 +1304,14 @@ TEST(concat_holder_pool_q6, probe_constant_non_data_nodes_do_not_survive_propaga
     EXPECT_EQ(surviving, 0u) << "a constant non-data node survived propagate_constants and is not an output";
 }
 
-TEST(concat_holder_pool_q6, DISABLED_constant_non_data_node_pools_with_empty_restriction) {
-    // Candidate P1-Q6 (unreachable today, see the probe above). If a constant non-data node ever reaches allocate_output through the pool route,
+TEST(concat_holder_pool_constant_nodes, DISABLED_constant_non_data_node_pools_with_empty_restriction) {
+    // Candidate (unreachable today, see the probe above). If a constant non-data node ever reaches allocate_output through the pool route,
     // add_memory_dependency(const program_node&) skips it (may_use_mempool() == false), its restriction set is empty and it can share any block.
     FAIL() << "unreachable: no constructor path found; keep as a characterisation placeholder";
 }
 
 // ===============================================================================================================================
-// TB28-TB33: class lifetime edge cases on real networks (oracle: lifetime_violations + exact buffer binding checks)
+// class lifetime edge cases on real networks (oracle: lifetime_violations + exact buffer binding checks)
 // ===============================================================================================================================
 namespace {
 
@@ -1328,54 +1328,54 @@ size_t po_index(program& p, const std::string& id) {
 
 }  // namespace
 
-// TB28. X runs between the first slot producer and the holder, dies before the holder, is at least as large as the holder and is only
-// related to P1 (not to P2 or C). Without the class merge the holder could take X's block (X is dead when C starts); the slot of P1 lives
-// in the holder buffer from P1 on, so that would corrupt P1's data.
-TEST(concat_holder_pool, tb28_dead_before_holder_but_alive_over_a_slot) {
+// X runs between the first slot producer and the holder, dies before the holder, is at least as large as the holder and is only
+// related to pred1 (not to pred2 or C). Without the class merge the holder could take X's block (X is dead when C starts); the slot of pred1 lives
+// in the holder buffer from pred1 on, so that would corrupt pred1's data.
+TEST(concat_holder_pool, dead_before_holder_but_alive_over_a_slot) {
     auto& eng = get_test_engine();
     auto mk = [&]() {
         topology t;
         t.add(input_layout("in3", in_l(16)));  // declared first: ends up after in1 in the processing order
         t.add(input_layout("in1", in_l(16)));
-        t.add(reorder("P1", input_info("in1"), format::bfyx, data_types::f16));
+        t.add(reorder("pred1", input_info("in1"), format::bfyx, data_types::f16));
         t.add(activation("Xa", input_info("in3"), activation_func::relu));
         t.add(softmax("X", input_info("Xa"), 1));                           // f32, 16 features: as large as the holder
         t.add(cldnn::data("ky", [&]() { auto m = eng.allocate_memory(in_l(16)); set_values(m, std::vector<float>(m->count(), 1.f)); return m; }()));
         t.add(eltwise("Y", {input_info("X"), input_info("ky")}, eltwise_mode::sum));
-        t.add(reorder("P2", input_info("Y"), format::bfyx, data_types::f16));
-        t.add(concatenation("C", {input_info("P1"), input_info("P2")}, 1));
+        t.add(reorder("pred2", input_info("Y"), format::bfyx, data_types::f16));
+        t.add(concatenation("C", {input_info("pred1"), input_info("pred2")}, 1));
         t.add(activation("A", input_info("C"), activation_func::relu));
         t.add(reorder("out", input_info("A"), format::bfyx, data_types::f32));
         return t;
     };
     const std::vector<run_input> ins = {{"in1", {1, 16, 32, 32}, 1}, {"in3", {1, 16, 32, 32}, 3}};
-    auto r = run_ab("TB28", eng, mk, ins);
+    auto r = run_ab("dead_before_holder", eng, mk, ins);
     auto& on = *r.on_net;
     auto& prog = *on.get_program();
     ASSERT_TRUE(prog.get_node("C").can_be_optimized()) << dump_nodes(prog);
     ASSERT_TRUE(prog.get_node("C").is_pool_class_root()) << dump_nodes(prog);
-    ASSERT_LT(po_index(prog, "P1"), po_index(prog, "X")) << "precondition: X runs after the first slot producer\n" << dump_nodes(prog);
+    ASSERT_LT(po_index(prog, "pred1"), po_index(prog, "X")) << "precondition: X runs after the first slot producer\n" << dump_nodes(prog);
     ASSERT_LT(po_index(prog, "Y"), po_index(prog, "C")) << "precondition: X/Y are dead before the holder\n" << dump_nodes(prog);
     ASSERT_GE(prog.get_node("X").get_output_layout().bytes_count(), prog.get_node("C").get_output_layout().bytes_count());
     const uint32_t c_uid = static_cast<uint32_t>(prog.get_node("C").get_unique_id());
     for (auto id : {"X", "Y"}) {
         EXPECT_NE(buf_of(on, id), buf_of(on, "C")) << id << " must not share the holder block";
     }
-    EXPECT_TRUE(prog.get_node("X").has_memory_dependency(c_uid)) << "X is restricted against the root (I-B1 via its relation to P1)\n" << dump_nodes(prog);
+    EXPECT_TRUE(prog.get_node("X").has_memory_dependency(c_uid)) << "X is restricted against the root (two-way closure via its relation to pred1)\n" << dump_nodes(prog);
     EXPECT_TRUE(prog.get_node("C").has_memory_dependency(static_cast<uint32_t>(prog.get_node("X").get_unique_id())));
 }
 
-// TB29. The reader of the holder is a view of a view; X runs between the intermediate view and the final reader.
-TEST(concat_holder_pool, tb29_view_of_view_reader_with_x_in_between) {
+// The reader of the holder is a view of a view; X runs between the intermediate view and the final reader.
+TEST(concat_holder_pool, view_of_view_reader_with_x_in_between) {
     auto& eng = get_test_engine();
     auto mk = [&]() {
         topology t;
         t.add(input_layout("in3", in_l(32)));
         t.add(input_layout("in2", in_l(16)));
         t.add(input_layout("in1", in_l(16)));
-        t.add(reorder("P1", input_info("in1"), format::bfyx, data_types::f16));
-        t.add(reorder("P2", input_info("in2"), format::bfyx, data_types::f16));
-        t.add(concatenation("C", {input_info("P1"), input_info("P2")}, 1));
+        t.add(reorder("pred1", input_info("in1"), format::bfyx, data_types::f16));
+        t.add(reorder("pred2", input_info("in2"), format::bfyx, data_types::f16));
+        t.add(concatenation("C", {input_info("pred1"), input_info("pred2")}, 1));
         t.add(crop("V1", input_info("C"), tensor(1, 24, 32, 32), tensor(0, 4, 0, 0)));
         t.add(crop("V2", input_info("V1"), tensor(1, 16, 32, 32), tensor(0, 4, 0, 0)));
         t.add(softmax("X", input_info("in3"), 1));                                                 // f32 32 features: larger than the holder
@@ -1391,14 +1391,14 @@ TEST(concat_holder_pool, tb29_view_of_view_reader_with_x_in_between) {
         return t;
     };
     const std::vector<run_input> ins = {{"in1", {1, 16, 32, 32}, 1}, {"in2", {1, 16, 32, 32}, 2}, {"in3", {1, 32, 32, 32}, 3}};
-    auto r = run_ab("TB29", eng, mk, ins);
+    auto r = run_ab("view_of_view_reader", eng, mk, ins);
     auto& on = *r.on_net;
     auto& prog = *on.get_program();
     ASSERT_TRUE(prog.get_node("C").can_be_optimized()) << dump_nodes(prog);
     const auto* aa = prog.get_alias_analysis();
     const auto* c = aa->class_of(prog.get_node("C"));
     ASSERT_NE(c, nullptr);
-    std::cout << "[TB29] mask="
+    std::cout << "mask="
               << class_level::to_string(class_level::pool_admission_reject_mask(*c, prog, [&](uint32_t u) { return aa->uid_is_ambiguous(u); })) << " members=" << c->members.size()
               << " V1cbo=" << (prog.has_node("V1") && prog.get_node("V1").can_be_optimized()) << "\n"
               << dump_nodes(prog);
@@ -1423,18 +1423,18 @@ TEST(concat_holder_pool, tb29_view_of_view_reader_with_x_in_between) {
     EXPECT_TRUE(prog.get_node("Rd").has_memory_dependency(static_cast<uint32_t>(prog.get_node("C").get_unique_id())));
 }
 
-// TB30. Cross class: a slot predecessor of the second holder reads the first holder. Both classes are promoted, the roots contain each other and
+// Cross class: a slot predecessor of the second holder reads the first holder. Both classes are promoted, the roots contain each other and
 // the two holders live in different blocks.
-TEST(concat_holder_pool, tb30_two_classes_where_a_slot_reads_the_other_holder) {
+TEST(concat_holder_pool, two_classes_where_a_slot_reads_the_other_holder) {
     auto& eng = get_test_engine();
     auto mk = []() {
         topology t;
         for (auto id : {"in1", "in2", "in3"}) {
             t.add(input_layout(id, in_l()));
         }
-        t.add(reorder("P1", input_info("in1"), format::bfyx, data_types::f16));
-        t.add(reorder("P2", input_info("in2"), format::bfyx, data_types::f16));
-        t.add(concatenation("C1", {input_info("P1"), input_info("P2")}, 1));        // K1 (32 features f16)
+        t.add(reorder("pred1", input_info("in1"), format::bfyx, data_types::f16));
+        t.add(reorder("pred2", input_info("in2"), format::bfyx, data_types::f16));
+        t.add(concatenation("C1", {input_info("pred1"), input_info("pred2")}, 1));        // K1 (32 features f16)
         t.add(activation("Q1", input_info("C1"), activation_func::relu));          // reads K1 and is a slot of K2
         t.add(reorder("Q2", input_info("in3"), format::bfyx, data_types::f16));
         t.add(concatenation("C2", {input_info("Q1"), input_info("Q2")}, 1));        // K2 (48 features f16)
@@ -1443,7 +1443,7 @@ TEST(concat_holder_pool, tb30_two_classes_where_a_slot_reads_the_other_holder) {
         return t;
     };
     const std::vector<run_input> ins = {{"in1", {1, 16, 32, 32}, 1}, {"in2", {1, 16, 32, 32}, 2}, {"in3", {1, 16, 32, 32}, 3}};
-    auto r = run_ab("TB30", eng, mk, ins);
+    auto r = run_ab("two_classes", eng, mk, ins);
     auto& on = *r.on_net;
     auto& prog = *on.get_program();
     ASSERT_TRUE(prog.get_node("C1").can_be_optimized() && prog.get_node("C2").can_be_optimized()) << dump_nodes(prog);
@@ -1456,9 +1456,9 @@ TEST(concat_holder_pool, tb30_two_classes_where_a_slot_reads_the_other_holder) {
     EXPECT_EQ(buf_of(on, "Q1"), buf_of(on, "C2")) << "Q1 is a slot of the second holder";
 }
 
-// TB31. The same predecessor feeds two concats (an in-place concat is restricted to a single holder per slot): no class with a role conflict
+// The same predecessor feeds two concats (an in-place concat is restricted to a single holder per slot): no class with a role conflict
 // is ever promoted. One of the two holders is padded, the other is not.
-TEST(concat_holder_pool, tb31_shared_predecessor_two_holders) {
+TEST(concat_holder_pool, shared_predecessor_two_holders) {
     auto& eng = get_test_engine();
     for (int padded = 0; padded < 2; ++padded) {
         auto mk = [&]() {
@@ -1482,10 +1482,10 @@ TEST(concat_holder_pool, tb31_shared_predecessor_two_holders) {
             return t;
         };
         const std::vector<run_input> ins = {{"in1", {1, 16, 32, 32}, 1}, {"in2", {1, 16, 32, 32}, 2}, {"in3", {1, 16, 32, 32}, 3}};
-        auto r = run_ab(std::string("TB31(padded=") + (padded ? "1" : "0") + ")", eng, mk, ins);
+        auto r = run_ab(std::string("shared_predecessor(padded=") + (padded ? "1" : "0") + ")", eng, mk, ins);
         auto& prog = *r.on_net->get_program();
         const bool both = prog.get_node("C1").can_be_optimized() && prog.get_node("C2").can_be_optimized();
-        std::cout << "[TB31] padded=" << padded << " C1 cbo=" << prog.get_node("C1").can_be_optimized() << " C2 cbo=" << prog.get_node("C2").can_be_optimized() << " roots=" << r.on.promoted << "\n";
+        std::cout << "padded=" << padded << " C1 cbo=" << prog.get_node("C1").can_be_optimized() << " C2 cbo=" << prog.get_node("C2").can_be_optimized() << " roots=" << r.on.promoted << "\n";
         if (both) {
             EXPECT_EQ(r.on.promoted, 0u) << "a predecessor with two in-place holders is a role conflict: no class is promoted\n" << dump_nodes(prog);
             const auto* aa = prog.get_alias_analysis();
@@ -1500,18 +1500,18 @@ TEST(concat_holder_pool, tb31_shared_predecessor_two_holders) {
     }
 }
 
-// TB32. Mixed network: a static holder and a dynamic branch whose outputs are (re)allocated at run time from the same pool. The dynamic
+// Mixed network: a static holder and a dynamic branch whose outputs are (re)allocated at run time from the same pool. The dynamic
 // nodes must never be handed the block of the holder while the holder is alive.
-TEST(concat_holder_pool, tb32_mixed_dynamic_branch_never_takes_the_holder_block) {
+TEST(concat_holder_pool, mixed_dynamic_branch_never_takes_the_holder_block) {
     auto& eng = get_test_engine();
     auto mk = []() {
         topology t;
         t.add(input_layout("in1", in_l()));
         t.add(input_layout("in2", in_l()));
         t.add(input_layout("ind", layout{ov::PartialShape{1, 16, ov::Dimension::dynamic(), ov::Dimension::dynamic()}, data_types::f32, format::bfyx}));
-        t.add(reorder("P1", input_info("in1"), format::bfyx, data_types::f16));
-        t.add(reorder("P2", input_info("in2"), format::bfyx, data_types::f16));
-        t.add(concatenation("C", {input_info("P1"), input_info("P2")}, 1));
+        t.add(reorder("pred1", input_info("in1"), format::bfyx, data_types::f16));
+        t.add(reorder("pred2", input_info("in2"), format::bfyx, data_types::f16));
+        t.add(concatenation("C", {input_info("pred1"), input_info("pred2")}, 1));
         t.add(activation("A", input_info("C"), activation_func::relu));
         t.add(reorder("out", input_info("A"), format::bfyx, data_types::f32));
         t.add(activation("D1", input_info("ind"), activation_func::relu));  // dynamic nodes
@@ -1520,7 +1520,7 @@ TEST(concat_holder_pool, tb32_mixed_dynamic_branch_never_takes_the_holder_block)
         return t;
     };
     const std::vector<run_input> ins = {{"in1", {1, 16, 32, 32}, 1}, {"in2", {1, 16, 32, 32}, 2}, {"ind", {1, 16, 32, 32}, 3}};
-    auto r = run_ab("TB32", eng, mk, ins);
+    auto r = run_ab("mixed_dynamic", eng, mk, ins);
     auto& on = *r.on_net;
     auto& prog = *on.get_program();
     ASSERT_TRUE(prog.get_node("C").can_be_optimized()) << dump_nodes(prog);
@@ -1542,23 +1542,23 @@ TEST(concat_holder_pool, tb32_mixed_dynamic_branch_never_takes_the_holder_block)
     EXPECT_TRUE(lifetime_violations(on).empty());
 }
 
-// TB33. Neutrality: a network output that is a direct reader and a reader of a reader of the holder.
-TEST(concat_holder_pool, tb33_outputs_as_reader_and_reader_of_reader) {
+// Neutrality: a network output that is a direct reader and a reader of a reader of the holder.
+TEST(concat_holder_pool, outputs_as_reader_and_reader_of_reader) {
     auto& eng = get_test_engine();
     auto mk = []() {
         topology t;
         t.add(input_layout("in1", in_l()));
         t.add(input_layout("in2", in_l()));
-        t.add(reorder("P1", input_info("in1"), format::bfyx, data_types::f16));
-        t.add(reorder("P2", input_info("in2"), format::bfyx, data_types::f16));
-        t.add(concatenation("C", {input_info("P1"), input_info("P2")}, 1));
+        t.add(reorder("pred1", input_info("in1"), format::bfyx, data_types::f16));
+        t.add(reorder("pred2", input_info("in2"), format::bfyx, data_types::f16));
+        t.add(concatenation("C", {input_info("pred1"), input_info("pred2")}, 1));
         t.add(reorder("out1", input_info("C"), format::bfyx, data_types::f32));       // direct reader, network output
         t.add(activation("A", input_info("C"), activation_func::relu));
         t.add(reorder("out2", input_info("A"), format::bfyx, data_types::f32));       // reader of a reader, network output
         return t;
     };
     const std::vector<run_input> ins = {{"in1", {1, 16, 32, 32}, 1}, {"in2", {1, 16, 32, 32}, 2}};
-    auto r = run_ab("TB33", eng, mk, ins);
+    auto r = run_ab("outputs_as_reader", eng, mk, ins);
     auto& on = *r.on_net;
     auto& prog = *on.get_program();
     ASSERT_TRUE(prog.get_node("C").can_be_optimized()) << dump_nodes(prog);
@@ -1570,8 +1570,8 @@ TEST(concat_holder_pool, tb33_outputs_as_reader_and_reader_of_reader) {
     }
 }
 
-// TB31b (hand): a predecessor shared by two in-place holders (role conflict in alias_analysis): neither class is promoted. One holder is padded.
-TEST(concat_holder_pool_hand, tb31b_shared_predecessor_two_flagged_holders_padded_and_plain) {
+// a predecessor shared by two in-place holders (role conflict in alias_analysis): neither class is promoted. One holder is padded.
+TEST(concat_holder_pool_hand, shared_predecessor_two_flagged_holders_padded_and_plain) {
     auto& eng = get_test_engine();
     for (int padded = 0; padded < 2; ++padded) {
         topology t;
@@ -1606,7 +1606,7 @@ TEST(concat_holder_pool_hand, tb31b_shared_predecessor_two_flagged_holders_padde
 }
 
 // The same producer on two edges of one concat: the generator must not make the output wrong (intel_cpu rejects this case explicitly).
-TEST(concat_holder_pool, tb_same_producer_on_two_edges_of_one_concat) {
+TEST(concat_holder_pool, same_producer_on_two_edges_of_one_concat) {
     auto& eng = get_test_engine();
     auto mk = []() {
         topology t;
@@ -1618,7 +1618,7 @@ TEST(concat_holder_pool, tb_same_producer_on_two_edges_of_one_concat) {
         return t;
     };
     const std::vector<run_input> ins = {{"in1", {1, 16, 32, 32}, 1}};
-    auto r = run_ab("TBdup", eng, mk, ins);
+    auto r = run_ab("duplicate_producer", eng, mk, ins);
     auto& prog = *r.on_net->get_program();
     std::cout << "[TBdup] C cbo=" << prog.get_node("C").can_be_optimized() << " promoted=" << r.on.promoted << "\n";
     // reference: relu(P) repeated twice along the feature axis
@@ -1636,11 +1636,11 @@ TEST(concat_holder_pool, tb_same_producer_on_two_edges_of_one_concat) {
 }
 
 // ===============================================================================================================================
-// oneDNN in-place sum interplay (TB11 / TB12 / TB23 oneDNN variants). GTEST_SKIP without supports_immad (a SKIP counts as "not covered").
+// oneDNN in-place sum interplay. GTEST_SKIP without supports_immad (a SKIP counts as "not covered").
 // ===============================================================================================================================
 namespace {
 
-#define P1B_SKIP_IF_NO_IMMAD()                                                                    \
+#define CONCAT_POOL_SKIP_IF_NO_IMMAD()                                                                    \
     do {                                                                                          \
         if (!get_test_engine().get_device_info().supports_immad) {                                \
             GTEST_SKIP() << "the oneDNN in-place sum needs a oneDNN device (supports_immad)";    \
@@ -1705,7 +1705,7 @@ std::map<std::string, std::vector<float>> run_f16(network& net, const std::map<s
     return r;
 }
 
-// sum_into_concat = false: sum with an unrelated activation X; true: the sum dependency is the concat C (F10 control graph)
+// sum_into_concat = false: sum with an unrelated activation X; true: the sum dependency is the concat C (control graph: the sum into the in-place concat is legal)
 topology topo_onednn_sum(engine& eng, bool sum_into_concat) {
     topology t;
     t.add(input_layout("in1", f16_l(16)));
@@ -1746,10 +1746,10 @@ std::map<std::string, memory::ptr> onednn_inputs(engine& eng, bool sum_into_conc
 
 }  // namespace
 
-// TB11. A promoted holder next to an unrelated oneDNN in-place sum: the class is promoted, the sum writer / dependency / owner carry no class
-// route (B4'), outputs are identical with the switch on and off.
-TEST(concat_holder_pool_onednn, tb11_promoted_holder_next_to_an_unrelated_sum) {
-    P1B_SKIP_IF_NO_IMMAD();
+// A promoted holder next to an unrelated oneDNN in-place sum: the class is promoted, the sum writer / dependency / owner carry no class
+// route (structured assertion), outputs are identical with the switch on and off.
+TEST(concat_holder_pool_onednn, promoted_holder_next_to_an_unrelated_sum) {
+    CONCAT_POOL_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto t_off = topo_onednn_sum(eng, false);
     auto t_on = topo_onednn_sum(eng, false);
@@ -1759,9 +1759,9 @@ TEST(concat_holder_pool_onednn, tb11_promoted_holder_next_to_an_unrelated_sum) {
     ASSERT_TRUE(prog.get_node("C").can_be_optimized()) << dump_nodes(prog);
     ASSERT_NE(onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(prog.get_node("W")), -1) << "precondition: W carries the in-place sum\n" << dump_nodes(prog);
     EXPECT_TRUE(prog.get_node("C").is_pool_class_root()) << dump_nodes(prog);
-    EXPECT_EQ(class_level::check_b4_prime(prog), "");
-    // Switch aware (P1-C, memory_optimization_mode=unified_pool): the chain root X of the unrelated sum may be a promoted sum class root (POOL_AS_ROOT,
-    // zero-alloc members never). With the sum switch off nothing here may carry a class route (the original B4' expectation).
+    EXPECT_EQ(class_level::check_promoted_class_state(prog), "");
+    // Switch aware (memory_optimization_mode=unified_pool): the chain root X of the unrelated sum may be a promoted sum class root (POOL_AS_ROOT,
+    // zero-alloc members never). With the sum switch off nothing here may carry a class route (the original expectation).
     const bool sum_pool = class_level::sum_root_pool_active(prog);
     for (auto id : {"W", "X"}) {
         const bool promoted_sum_root = sum_pool && std::string(id) == "X" && prog.get_node(id).is_pool_class_root();
@@ -1778,10 +1778,10 @@ TEST(concat_holder_pool_onednn, tb11_promoted_holder_next_to_an_unrelated_sum) {
     EXPECT_TRUE(lifetime_violations(*net_on).empty());
 }
 
-// TB12. The oneDNN sum writes into the in-place concat itself (F10 control graph: sum kept): the holder is the owner of a sum chain (defect B
-// marking, can_share_buffer(false)), its class has an in-place member and is never promoted. Outputs are identical.
-TEST(concat_holder_pool_onednn, tb12_sum_into_the_holder_blocks_the_promotion) {
-    P1B_SKIP_IF_NO_IMMAD();
+// The oneDNN sum writes into the in-place concat itself (the sum is kept): the holder is the owner of a sum chain (owner
+// mark, can_share_buffer(false)), its class has an in-place member and is never promoted. Outputs are identical.
+TEST(concat_holder_pool_onednn, sum_into_the_holder_blocks_the_promotion) {
+    CONCAT_POOL_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto t_off = topo_onednn_sum(eng, true);
     auto t_on = topo_onednn_sum(eng, true);
@@ -1790,11 +1790,11 @@ TEST(concat_holder_pool_onednn, tb12_sum_into_the_holder_blocks_the_promotion) {
     auto& prog = *net_on->get_program();
     ASSERT_TRUE(prog.get_node("C").can_be_optimized()) << dump_nodes(prog);
     const bool sum_kept = onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(prog.get_node("W")) != -1;
-    std::cout << "[TB12] sum kept=" << sum_kept << " C cbs=" << prog.get_node("C").can_share_buffer() << "\n";
+    std::cout << "sum kept=" << sum_kept << " C cbs=" << prog.get_node("C").can_share_buffer() << "\n";
     ASSERT_TRUE(sum_kept) << "precondition: the sum into the concat is legal in the control graph\n" << dump_nodes(prog);
     EXPECT_FALSE(prog.get_node("C").is_pool_class_root()) << "the holder of a sum chain stays outside the pool\n" << dump_nodes(prog);
     EXPECT_FALSE(prog.get_node("P").has_alias_pool_root());
-    EXPECT_EQ(class_level::check_b4_prime(prog), "");
+    EXPECT_EQ(class_level::check_promoted_class_state(prog), "");
     const auto* aa = prog.get_alias_analysis();
     const auto* c = aa->class_of(prog.get_node("C"));
     ASSERT_NE(c, nullptr);
@@ -1804,30 +1804,30 @@ TEST(concat_holder_pool_onednn, tb12_sum_into_the_holder_blocks_the_promotion) {
     const auto o_on = run_f16(*net_on, onednn_inputs(eng, true));
     EXPECT_EQ(o_off, o_on);
 
-    // TB23 (oneDNN variant a): force a root flag on a class with an in-place member: B4' must report it
+    // force a root flag on a class with an in-place member: the structured assertion must report it
     prog.get_node("C").set_pool_class_root(true);
     prog.get_node("C").can_share_buffer(true);
-    EXPECT_NE(class_level::check_b4_prime(prog), "") << "a promoted class with an in-place member (or a writer with a class route) must be reported";
+    EXPECT_NE(class_level::check_promoted_class_state(prog), "") << "a promoted class with an in-place member (or a writer with a class route) must be reported";
 }
 
-// TB23 (oneDNN variant b): the dependency of a sum writer carries a class route -> B4' reports it.
-TEST(concat_holder_pool_onednn, tb23_b4_prime_reports_a_class_route_on_the_sum_dependency) {
-    P1B_SKIP_IF_NO_IMMAD();
+// the dependency of a sum writer carries a class route -> the structured assertion reports it.
+TEST(concat_holder_pool_onednn, structured_assertion_reports_a_class_route_on_the_sum_dependency) {
+    CONCAT_POOL_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto t_on = topo_onednn_sum(eng, false);
     auto net_on = get_network(eng, t_on, onednn_cfg(eng, true, onednn_forced(false)), get_test_stream_ptr(), false);
     auto& prog = *net_on->get_program();
     ASSERT_NE(onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(prog.get_node("W")), -1);
-    ASSERT_EQ(class_level::check_b4_prime(prog), "");
+    ASSERT_EQ(class_level::check_promoted_class_state(prog), "");
     const uint32_t original_root_uid = prog.get_node("X").get_alias_pool_root_uid();   // invalid, or X's own state when the sum root pool promoted it
     prog.get_node("X").set_alias_pool_root_uid(static_cast<uint32_t>(prog.get_node("C").get_unique_id()));  // X becomes a zero-allocation member
-    EXPECT_NE(class_level::check_b4_prime(prog), "") << "dependency of the sum writer must never be a class member";
+    EXPECT_NE(class_level::check_promoted_class_state(prog), "") << "dependency of the sum writer must never be a class member";
     prog.get_node("X").set_alias_pool_root_uid(original_root_uid);   // restore the original value, not "invalid"
-    EXPECT_EQ(class_level::check_b4_prime(prog), "");
+    EXPECT_EQ(class_level::check_promoted_class_state(prog), "");
 }
 
-// L1-12 (a): a hand-flagged in-place concat(P, P): rejected, P keeps allocating, data is correct (reference computed on the host).
-TEST(concat_holder_pool_hand, tb_dup_a_same_producer_twice_is_rejected_and_data_correct) {
+// a hand-flagged in-place concat(P, P): rejected, P keeps allocating, data is correct (reference computed on the host).
+TEST(concat_holder_pool_hand, same_producer_twice_is_rejected_and_data_correct) {
     auto& eng = get_test_engine();
     auto build = [&](bool holder_pool, topology& t) {
         auto prog = make_hand(eng, t, holder_pool, QueueTypes::in_order, false, false, {"O"});
@@ -1854,7 +1854,7 @@ TEST(concat_holder_pool_hand, tb_dup_a_same_producer_twice_is_rejected_and_data_
 }
 
 // (a, data): the same shape through the real pipeline built with the switch on: outputs equal the host reference.
-TEST(concat_holder_pool, tb_dup_a_data_matches_reference_with_switch_on) {
+TEST(concat_holder_pool, duplicate_producer_data_matches_reference_with_switch_on) {
     auto& eng = get_test_engine();
     topology t;
     t.add(input_layout("in1", in_l()));
@@ -1876,7 +1876,7 @@ TEST(concat_holder_pool, tb_dup_a_data_matches_reference_with_switch_on) {
 }
 
 // (b): the mask bit on a fabricated duplicate dependency of the root (white box).
-TEST(concat_holder_pool_hand, tb_dup_b_mask_bit) {
+TEST(concat_holder_pool_hand, duplicate_producer_mask_bit) {
     auto& eng = get_test_engine();
     topology t;
     t.add(input_layout("in1", in_l()));
@@ -1891,8 +1891,8 @@ TEST(concat_holder_pool_hand, tb_dup_b_mask_bit) {
     EXPECT_EQ(mask_for(*prog2, "C") & class_level::rj_duplicate_root_dep, 0u) << "distinct producers: bit not set";
 }
 
-// M2 (hand): the duplicate-producer rule covers cascaded concats and a producer next to its own view.
-TEST(concat_holder_pool_hand, tb_dup_c_cascade_inner_and_outer_share_a_producer) {
+// the duplicate-producer rule covers cascaded concats and a producer next to its own view.
+TEST(concat_holder_pool_hand, cascade_inner_and_outer_share_a_producer) {
     auto& eng = get_test_engine();
     topology t;
     t.add(input_layout("in1", in_l()));
@@ -1919,7 +1919,7 @@ TEST(concat_holder_pool_hand, tb_dup_c_cascade_inner_and_outer_share_a_producer)
     expect_no_class_flags(*prog, "cascade with a shared producer");
 }
 
-TEST(concat_holder_pool_hand, tb_dup_d_producer_and_its_own_view_in_two_slots) {
+TEST(concat_holder_pool_hand, producer_and_its_own_view_in_two_slots) {
     auto& eng = get_test_engine();
     topology t;
     t.add(input_layout("in1", in_l()));
@@ -1935,31 +1935,31 @@ TEST(concat_holder_pool_hand, tb_dup_d_producer_and_its_own_view_in_two_slots) {
     expect_no_class_flags(*prog, "producer and its view");
 }
 
-// C-6 (a): a read_value as slot predecessor. (kv_cache is not constructible in a hand graph without a variable setup; read_value shares the persistent /
+// a read_value as slot predecessor. (kv_cache is not constructible in a hand graph without a variable setup; read_value shares the persistent /
 // external-root classification that rejects kv classes.)
-TEST(concat_holder_pool_hand, c6a_read_value_slot_is_rejected_and_no_flag_written) {
+TEST(concat_holder_pool_hand, read_value_slot_is_rejected_and_no_flag_written) {
     auto& eng = get_test_engine();
     topology t;
     t.add(input_layout("in1", in_l()));
     t.add(input_layout("in2", in_l()));
     t.add(read_value{"RV", {input_info("in1")}, "v0", {in_l()}});
-    t.add(activation("P2", input_info("in2"), activation_func::abs));
-    t.add(concatenation("C", {input_info("RV"), input_info("P2")}, 1));
+    t.add(activation("pred2", input_info("in2"), activation_func::abs));
+    t.add(concatenation("C", {input_info("RV"), input_info("pred2")}, 1));
     t.add(activation("O", input_info("C"), activation_func::abs));
-    t.add(assign("as", {input_info("P2")}, "v0", in_l()));
+    t.add(assign("as", {input_info("pred2")}, "v0", in_l()));
     auto prog = make_hand(eng, t, true, QueueTypes::in_order, false, false, {"O", "as"});
     prog->get_node("C").can_be_optimized(true);
     const auto mask = mask_for(*prog, "C");
-    EXPECT_NE(mask & class_level::rj_placement, 0u) << class_level::to_string(mask) << " (L1-1: persistent class)";
-    EXPECT_NE(mask & class_level::rj_external_root, 0u) << class_level::to_string(mask) << " (L1-10)";
+    EXPECT_NE(mask & class_level::rj_placement, 0u) << class_level::to_string(mask) << " (persistent class)";
+    EXPECT_NE(mask & class_level::rj_external_root, 0u) << class_level::to_string(mask) << " (external root)";
     program_wrapper::prepare_memory_dependencies(*prog);
     expect_no_class_flags(*prog, "read_value slot");
 }
 
-// C-6 (b): a binary_mul_inplace writer (oneDNN FC with a fused eltwise prod) whose second operand is the holder. F17 normally refuses a concat
-// as reused dependency (reused index -1, then the holder stays promotable); if the alias were ever allowed, L1-8 has to reject the class.
-TEST(concat_holder_pool_onednn, c6b_mul_inplace_writer_with_the_holder_as_dependency) {
-    P1B_SKIP_IF_NO_IMMAD();
+// a binary_mul_inplace writer (oneDNN FC with a fused eltwise prod) whose second operand is the holder. The mul_inplace eligibility rules normally refuse a concat
+// as reused dependency (reused index -1, then the holder stays promotable); if the alias were ever allowed, the class admission has to reject the class.
+TEST(concat_holder_pool_onednn, mul_inplace_writer_with_the_holder_as_dependency) {
+    CONCAT_POOL_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto mk = [&]() {
         topology t;
@@ -1992,7 +1992,7 @@ TEST(concat_holder_pool_onednn, c6b_mul_inplace_writer_with_the_holder_as_depend
     if (reused != -1) {
         EXPECT_FALSE(prog.get_node("C").is_pool_class_root()) << "a writer aliasing the holder must keep the class outside the pool";
     }
-    EXPECT_EQ(class_level::check_b4_prime(prog), "");
+    EXPECT_EQ(class_level::check_promoted_class_state(prog), "");
     auto run = [&](network& n) {
         auto m1 = eng.allocate_memory(layout{ov::PartialShape{16, 16}, data_types::f16, format::bfyx});
         auto m2 = eng.allocate_memory(layout{ov::PartialShape{16, 16}, data_types::f16, format::bfyx});
@@ -2005,8 +2005,8 @@ TEST(concat_holder_pool_onednn, c6b_mul_inplace_writer_with_the_holder_as_depend
     EXPECT_EQ(run(*net_off), run(*net_on));
 }
 
-// M2 (pipeline): the same producer in an inner and the outer concat. Whatever the optimizer does, the output is right and nothing is promoted.
-TEST(concat_holder_pool, tb_dup_e_cascade_shared_producer_pipeline) {
+// the same producer in an inner and the outer concat. Whatever the optimizer does, the output is right and nothing is promoted.
+TEST(concat_holder_pool, cascade_shared_producer_pipeline) {
     auto& eng = get_test_engine();
     auto mk = []() {
         topology t;
@@ -2020,7 +2020,7 @@ TEST(concat_holder_pool, tb_dup_e_cascade_shared_producer_pipeline) {
         t.add(reorder("out", input_info("A"), format::bfyx, data_types::f32));
         return t;
     };
-    auto r = run_ab("TBdupE", eng, mk, {{"in1", {1, 16, 32, 32}, 1}, {"in2", {1, 16, 32, 32}, 2}});
+    auto r = run_ab("duplicate_producer_cascade", eng, mk, {{"in1", {1, 16, 32, 32}, 1}, {"in2", {1, 16, 32, 32}, 2}});
     auto& prog = *r.on_net->get_program();
     std::cout << "[TBdupE] Cin cbo=" << prog.get_node("Cin").can_be_optimized() << " Cout cbo=" << prog.get_node("Cout").can_be_optimized() << " promoted=" << r.on.promoted << "\n";
     const auto in1 = vals(16 * 32 * 32, 1), in2 = vals(16 * 32 * 32, 2);
@@ -2035,10 +2035,10 @@ TEST(concat_holder_pool, tb_dup_e_cascade_shared_producer_pipeline) {
 }
 
 // =================================================================================================================================
-// P1-C-1 (design 18 r3, CL-2): the output-view owner gap that L3 step (5) closes, for an in-place concat holder.
+// the output-view owner gap that the view-owner closure step closes, for an in-place concat holder.
 // Y -> r1 (reorder, network output, compatible-but-not-identical layout), Y -> r2 (identical to r1, merged away by remove_redundant_reorders: the
 // kept r1 inherits r2's user) -> U -> Z, P (two poolings) -> H = concat(Z, P) (in-place holder). U (not a slot) reads the view and both slots are
-// reachable from Y, so the union of the members' restrictions (L3 step 2) does not contain Y by itself: only step (5) closes the gap. After the merge y = r1 is a can_be_optimized + requires_reinterpret
+// reachable from Y, so the union of the members' restrictions (the union step) does not contain Y by itself: only the view-owner closure step closes the gap. After the merge y = r1 is a can_be_optimized + requires_reinterpret
 // view of Y that is an output AND has a user, and Y has no other user: oooq and skipped_branch do not relate Y and H, the direct insertion of r1
 // by past_outputs skips the fold of r1 to Y (pass_manager.h:347-350).
 // =================================================================================================================================
@@ -2094,7 +2094,7 @@ network::ptr out_view_network(engine& eng, bool holder_pool, bool plain_user_aft
     return net;
 }
 
-// the preconditions of the output-view owner gap on a built program (design 18 r3 C-19): y = r1 is an output with a user, a cbo + requires_reinterpret view
+// the preconditions of the output-view owner gap on a built program: y = r1 is an output with a user, a cbo + requires_reinterpret view
 // of Y, Y has no other user. Returns an empty string if they hold, otherwise the first one that does not.
 std::string out_view_construction_gap(program& p) {
     auto& y = p.get_node("r1");
@@ -2116,10 +2116,10 @@ std::string out_view_construction_gap(program& p) {
 
 }  // namespace
 
-// C-19c (CL-2, concat holder variant): the owner Y of the output view y = r1 is not related to the holder H by oooq / skipped_branch (the gap exists in the
-// switch-off restriction), the L3 step (5) closes it: H and Y restrict each other, never share a block, the lifetime oracle is clean, outputs equal the
+// the owner Y of the output view y = r1 is not related to the holder H by oooq / skipped_branch (the gap exists in the
+// switch-off restriction), the view-owner closure step closes it: H and Y restrict each other, never share a block, the lifetime oracle is clean, outputs equal the
 // switch-off run and the reference.
-TEST(concat_holder_pool, C_19c_output_view_owner_before_holder_never_shares) {
+TEST(concat_holder_pool, output_view_owner_before_holder_never_shares) {
     auto& eng = get_test_engine();
     auto net_off = out_view_network(eng, false, false);
     auto net_on = out_view_network(eng, true, false);
@@ -2135,7 +2135,7 @@ TEST(concat_holder_pool, C_19c_output_view_owner_before_holder_never_shares) {
     if (!gap_in_legacy) {
         GTEST_SKIP() << "construction not formed: the LEGACY restriction of H already contains Y (the gap is not present)\n" << dump_nodes(off);
     }
-    {   // N2 attribution: the Y in R(H) comes from L3 step (5) and nothing else. Build R0 from the switch-off program (LEGACY restrictions), materialize the
+    {   // Attribution: the Y in R(H) comes from the view-owner closure step and nothing else. Build R0 from the switch-off program (LEGACY restrictions), materialize the
         // class of H once without and once with the production view-owner callback; only the second contains Y.
         std::vector<program_node*> nodes(off.get_processing_order().begin(), off.get_processing_order().end());
         std::map<const program_node*, size_t> idx_of;
@@ -2163,10 +2163,10 @@ TEST(concat_holder_pool, C_19c_output_view_owner_before_holder_never_shares) {
         const auto fn = class_level::make_program_view_owner_fn(nodes);
         const size_t closures = class_level::materialize_class_restrictions(with, {pc}, &fn);
         EXPECT_FALSE(without.contains(pc.root, y_uid)) << "without step (5) Y is not in R(H): the gap is real";
-        EXPECT_TRUE(with.contains(pc.root, y_uid)) << "the production callback (step 5) adds Y to R(H)";
+        EXPECT_TRUE(with.contains(pc.root, y_uid)) << "the production callback (view-owner closure) adds Y to R(H)";
         EXPECT_GT(closures, 0u);
     }
-    EXPECT_TRUE(on.get_node("H").has_memory_dependency(on.get_node("Y").get_unique_id())) << "L3 step (5) must add the owner Y of the view r1 to R(H)\n" << dump_nodes(on);
+    EXPECT_TRUE(on.get_node("H").has_memory_dependency(on.get_node("Y").get_unique_id())) << "the view-owner closure step must add the owner Y of the view r1 to R(H)\n" << dump_nodes(on);
     EXPECT_TRUE(on.get_node("Y").has_memory_dependency(on.get_node("H").get_unique_id())) << "... and H to R(Y)";
     const auto o_off = run_out_view(*net_off, eng);
     const auto o_on = run_out_view(*net_on, eng);
@@ -2183,10 +2183,10 @@ TEST(concat_holder_pool, C_19c_output_view_owner_before_holder_never_shares) {
     EXPECT_TRUE(lifetime_violations(*net_on).empty());
 }
 
-// C-19L (NB-V3, LEGACY characterisation, DISABLED): with every switch off, a plain pool user that comes after r1 in processing order (A, or N) has r1 in its
+// LEGACY characterisation (DISABLED): with every switch off, a plain pool user that comes after r1 in processing order (A, or N) has r1 in its
 // restriction through past_outputs but not Y, and neither oooq nor skipped_branch relates it to Y (Y's only user is the output view r1, which reaches it): it can
 // take the block of Y while the output view r1 of Y is alive, and the network output r1 is overwritten. REPRODUCED on this graph (the output differs from
-// abs(in_y); A is the node that shares the block, see the printed line). The same gap is what L3 step (5) closes for promoted roots (sum root, concat holder).
+// abs(in_y); A is the node that shares the block, see the printed line). The same gap is what the view-owner closure step closes for promoted roots (sum root, concat holder).
 TEST(concat_holder_pool, DISABLED_output_view_owner_skipped_fold_shares_block) {
     auto& eng = get_test_engine();
     auto net = out_view_network(eng, false, true);
@@ -2200,7 +2200,7 @@ TEST(concat_holder_pool, DISABLED_output_view_owner_skipped_fold_shares_block) {
         expect.push_back(std::fabs(x));
     }
     for (const char* id : {"A", "H", "Z", "U", "P", "out_A"}) {
-        std::cout << "[C-19L] " << id << " shares the buffer of Y: " << (buf_of(*net, id) == buf_of(*net, "Y")) << " restriction has Y: "
+        std::cout << "" << id << " shares the buffer of Y: " << (buf_of(*net, id) == buf_of(*net, "Y")) << " restriction has Y: "
                   << prog.get_node(id).has_memory_dependency(prog.get_node("Y").get_unique_id()) << "\n";
     }
     EXPECT_EQ(out.at("r1"), expect) << "LEGACY: the output view r1 of Y is corrupted when a later pool user takes the block of Y";

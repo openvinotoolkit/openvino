@@ -194,7 +194,7 @@ void run_sum_case(const f19_graph& g, const std::function<f19_graph()>& make_gra
     }
     auto prog = program::build_program(engine, g.t, cfg);
     if (o.expect_forced_in_order) {
-        EXPECT_EQ(prog->get_config().get_queue_type(), QueueTypes::in_order) << "oneDNN must force the in-order queue (T-OOOQ)";
+        EXPECT_EQ(prog->get_config().get_queue_type(), QueueTypes::in_order) << "oneDNN must force the in-order queue ";
     }
     network net(prog, 0);
     const std::string flags = dump_flags(*prog);
@@ -510,20 +510,20 @@ TEST(inplace_alias_conflict_f19, F19_crop_view_dep) {
     expect_match(res, run_net(net_ref, engine, gref), "F19_crop");
 }
 
-// 7. T-OOOQ (design 17 §4). ExecutionConfig::finalize_impl forces the in-order queue whenever oneDNN is on, so a oneDNN sum never meets an
-// out-of-order queue: requesting OOOQ must still give the in_order behaviour (sum formed, I-F19-1, output equals the reference).
-TEST(inplace_alias_conflict_f19, F19_oooq_request_is_forced_in_order_with_onednn) {
+// 7. ExecutionConfig::finalize_impl forces the in-order queue whenever oneDNN is on, so a oneDNN sum never meets an
+// out-of-order queue: requesting OOOQ must still give the in_order behaviour (sum formed, output equals the reference).
+TEST(inplace_alias_conflict_f19, oooq_request_is_forced_in_order_with_onednn) {
     SKIP_IF_NO_IMMAD();
     auto g = build_base(get_test_engine());
     sum_case_opts o;
     o.queue = QueueTypes::out_of_order;
     o.expect_forced_in_order = true;
-    run_sum_case(g, [&] { return build_base(get_test_engine()); }, "F19_oooq_request", "W", "V", o);
+    run_sum_case(g, [&] { return build_base(get_test_engine()); }, "oooq_request", "W", "V", o);
 }
 
 // 7b. A genuine out-of-order queue needs use_onednn(false) as a user property: no oneDNN impl, no frozen in-place sum / mul entry, and the
 // output still matches the reference. Does not need a oneDNN device.
-TEST(inplace_alias_conflict_f19, F19_true_oooq_without_onednn_has_no_inplace_sum) {
+TEST(inplace_alias_conflict_f19, true_oooq_without_onednn_has_no_inplace_sum) {
     auto& engine = get_test_engine();
     auto g = build_base(engine);
     g.forced["W"] = impl_desc(impl_types::ocl);
@@ -543,7 +543,7 @@ TEST(inplace_alias_conflict_f19, F19_true_oooq_without_onednn_has_no_inplace_sum
     // a consumed topology cannot feed a second build (see run_sum_case): rebuild it for the reference
     auto gref = build_base(engine);
     network net_ref(engine, gref.t, ref_config(engine, gref.custom_outputs));
-    expect_match(res, run_net(net_ref, engine, gref), "F19_true_oooq");
+    expect_match(res, run_net(net_ref, engine, gref), "true_oooq");
 }
 
 // 8. F19-b: a static view whose owner is a dynamic node. At construction the owner has no memory (dep_memory_ptr == nullptr),

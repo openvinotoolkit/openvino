@@ -51,9 +51,9 @@ topology static_concat_topology(engine& eng) {
     topology t;
     t.add(input_layout("in1", in_l()));
     t.add(input_layout("in2", in_l()));
-    t.add(reorder("P1", input_info("in1"), format::bfyx, data_types::f16));
-    t.add(reorder("P2", input_info("in2"), format::bfyx, data_types::f16));
-    t.add(concatenation("C", {input_info("P1"), input_info("P2")}, 1));
+    t.add(reorder("pred1", input_info("in1"), format::bfyx, data_types::f16));
+    t.add(reorder("pred2", input_info("in2"), format::bfyx, data_types::f16));
+    t.add(concatenation("C", {input_info("pred1"), input_info("pred2")}, 1));
     t.add(activation("A", input_info("C"), activation_func::relu));
     t.add(cldnn::data("kb", const_f16(eng, 32, 1.f)));
     t.add(eltwise("B", {input_info("A"), input_info("kb")}, eltwise_mode::sum));
@@ -66,9 +66,9 @@ topology dynamic_concat_topology() {
     topology t;
     t.add(input_layout("in1", dyn));
     t.add(input_layout("in2", dyn));
-    t.add(reorder("P1", input_info("in1"), format::bfyx, data_types::f16));
-    t.add(reorder("P2", input_info("in2"), format::bfyx, data_types::f16));
-    t.add(concatenation("C", {input_info("P1"), input_info("P2")}, 1));
+    t.add(reorder("pred1", input_info("in1"), format::bfyx, data_types::f16));
+    t.add(reorder("pred2", input_info("in2"), format::bfyx, data_types::f16));
+    t.add(concatenation("C", {input_info("pred1"), input_info("pred2")}, 1));
     t.add(activation("A", input_info("C"), activation_func::relu));
     t.add(reorder("out", input_info("A"), format::bfyx, data_types::f32));
     return t;

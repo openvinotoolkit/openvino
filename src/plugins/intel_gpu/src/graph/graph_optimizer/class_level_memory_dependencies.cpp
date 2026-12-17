@@ -524,7 +524,7 @@ bool is_zero_alloc_member(const alias_member& m) {
 
 namespace class_level {
 
-std::string check_b4_prime(const program& p) {
+std::string check_promoted_class_state(const program& p) {
     std::ostringstream err;
     const auto* aa = p.get_alias_analysis();
     // the writer itself, and for anything but its own promoted sum root the dependency and owner, never carry a class route
@@ -1080,7 +1080,7 @@ void class_level_memory_dependencies::run(program& p) {
             }
         }
 #ifdef CLASS_LEVEL_DEBUG_CHECKS
-        const auto b4 = class_level::check_b4_prime(p);
+        const auto b4 = class_level::check_promoted_class_state(p);
         OPENVINO_ASSERT(b4.empty(), "[GPU] in-place writer routes violated: ", b4);
         for (size_t i = 0; i < promoted.size(); ++i) {
             for (const auto& m : promoted_src[i]->members) {

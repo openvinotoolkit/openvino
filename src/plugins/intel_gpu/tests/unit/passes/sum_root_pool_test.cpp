@@ -2,13 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-// P1-C-0 (behaviour neutral): the census of oneDNN in-place sum classes and its white-box mask (L1S rules).
+// the census of oneDNN in-place sum classes and its white-box mask (the sum-root admission rules).
 // "Hand" graphs (no optimization passes, hypothetical in-place edges, injected marks) cover the pure mask function without a oneDNN device.
 // "Real" graphs (FC onednn + fused sum) are GTEST_SKIPped when the device has no oneDNN support or when the sum did not form (a SKIP counts as
 // "not covered"). With memory_optimization_mode=unified_pool the census only reports: flags, restrictions and pool fields must be bit-identical to the switch off.
 //
-// P1-C-1 (design 18 r3): C0-7b is now the "switch on promotes" state comparison (the census-only neutrality it checked ended with P1-C-0); the
-// C1-* / C-* tests further below cover the deferral, the backfill, L3 step (5) and the real graphs.
+// The "switch on promotes" state comparison replaced the census-only neutrality check; the tests further below cover the
+// deferral, the backfill, the view-owner closure step and the real graphs.
 
 #include "test_utils.h"
 
@@ -53,7 +53,7 @@ namespace {
 
 using fusing = onednn_eltwise_fusing_helpers;
 
-// memory_optimization_mode is the only switch (the former sum / concat / 1a switches are all unified_pool now)
+// memory_optimization_mode is the only switch (the former sum / concat / conflict resolution switches are all unified_pool now)
 inline ov::intel_gpu::MemoryOptMode mode_of(bool on) {
     return on ? ov::intel_gpu::MemoryOptMode::unified_pool : ov::intel_gpu::MemoryOptMode::legacy;
 }
@@ -124,7 +124,7 @@ struct hand_chain {
     std::string why_not;
 };
 
-// Hypothetical in-place edges W1 dep 0 and W2 dep 0; the "natural" marks of the chain R -> W1 -> W2 (design 18 section 3.1).
+// Hypothetical in-place edges W1 dep 0 and W2 dep 0; the "natural" marks of the chain R -> W1 -> W2.
 std::unique_ptr<hand_chain> make_hand_chain(engine& eng, const std::function<void(program&)>& pre_aa = {}) {
     auto h = std::make_unique<hand_chain>();
     auto t = chain_topology();
@@ -166,20 +166,20 @@ std::unique_ptr<hand_chain> make_hand_chain(engine& eng, const std::function<voi
 
 const auto kNeverAmbiguous = [](uint32_t) { return false; };
 
-// the mask without the program level bit (hand programs have no 1a report, so L1S-0 always fires there)
+// the mask without the program level bit (hand programs have no conflict resolution report, so the program-level reject bit always fires there)
 uint32_t mask_of(const hand_chain& h, const alias_class& k, const class_level::sum_root_marks_index& marks,
                  const std::function<bool(uint32_t)>& amb = kNeverAmbiguous) {
     const uint32_t m = class_level::sum_class_reject_mask(k, *h.aa, *h.prog, marks, amb, /*include_hypothetical=*/true);
-    EXPECT_NE(m & class_level::rj_program_level, 0u) << "a hand program has no 1a report: L1S-0 must fire";
+    EXPECT_NE(m & class_level::rj_program_level, 0u) << "a hand program has no conflict resolution report: the program-level bit must fire";
     return m & ~static_cast<uint32_t>(class_level::rj_program_level);
 }
 
 }  // namespace
 
 // ===============================================================================================================================
-// C0-1: every L1S rule once, hypothetical edges and injected marks. Includes the 2-writer chain (BL-1) as the positive case.
+// every L1S rule once, hypothetical edges and injected marks. Includes the 2-writer chain (BL-1) as the positive case.
 // ===============================================================================================================================
-TEST(sum_root_pool_census, C0_1_mask_white_box_hypothetical_positive_two_writer_chain) {
+TEST(sum_root_pool_census, mask_white_box_hypothetical_positive_two_writer_chain) {
     auto& eng = get_test_engine();
     auto h = make_hand_chain(eng);
     REQUIRE_FORMED(h->ok, h->why_not);
@@ -188,7 +188,7 @@ TEST(sum_root_pool_census, C0_1_mask_white_box_hypothetical_positive_two_writer_
     EXPECT_EQ(mask_of(*h, *h->k, h->marks), 0u) << class_level::to_string(mask_of(*h, *h->k, h->marks));
 }
 
-TEST(sum_root_pool_census, C0_1_mask_white_box_hypothetical_provenance_negatives) {
+TEST(sum_root_pool_census, mask_white_box_hypothetical_provenance_negatives) {
     auto& eng = get_test_engine();
     auto h = make_hand_chain(eng);
     REQUIRE_FORMED(h->ok, h->why_not);
@@ -197,7 +197,7 @@ TEST(sum_root_pool_census, C0_1_mask_white_box_hypothetical_provenance_negatives
     auto* W1 = &p.get_node("W1");
     auto* W2 = &p.get_node("W2");
     auto* Z = &p.get_node("Z");
-    {  // (a) legacy root and owner differ (defect B / port difference)
+    {  // (a) legacy root and owner differ (owner mark through an in-place concat holder / port difference)
         auto m = h->marks;
         m.of_writer[W2] = {R, W1};
         EXPECT_EQ(mask_of(*h, *h->k, m), class_level::rj_sum_provenance) << class_level::to_string(mask_of(*h, *h->k, m));
@@ -219,7 +219,7 @@ TEST(sum_root_pool_census, C0_1_mask_white_box_hypothetical_provenance_negatives
     }
 }
 
-TEST(sum_root_pool_census, C0_1_mask_white_box_hypothetical_one_rule_per_bit) {
+TEST(sum_root_pool_census, mask_white_box_hypothetical_one_rule_per_bit) {
     auto& eng = get_test_engine();
     auto h = make_hand_chain(eng);
     REQUIRE_FORMED(h->ok, h->why_not);
@@ -229,24 +229,24 @@ TEST(sum_root_pool_census, C0_1_mask_white_box_hypothetical_one_rule_per_bit) {
     auto* W2 = &p.get_node("W2");
     auto* Z = &p.get_node("Z");
     using namespace class_level;
-    {  // L1S-1: domain
+    {  // domain
         alias_class k = *h->k;
         k.domain |= dm_user_output;
         EXPECT_EQ(mask_of(*h, k, h->marks), rj_placement);
     }
-    {  // L1S-2: root on a port != 0
+    {  // root on a port != 0
         alias_class k = *h->k;
         k.root.index = 1;
         EXPECT_EQ(mask_of(*h, k, h->marks), rj_root_kind);
     }
-    {  // L1S-3: a root that is non-shareable and not marked by any sum writer
+    {  // a root that is non-shareable and not marked by any sum writer
         auto m = h->marks;
         m.writers_marking.erase(R);
         R->can_share_buffer(false);
         EXPECT_EQ(mask_of(*h, *h->k, m), rj_root_not_shareable);
         R->can_share_buffer(true);
-        // P1-C-1 (L1S-3 exact, CL-3): the mask is evaluated in the deferred state, so a non-shareable root IS reported even when a sum writer marks
-        // it (before P1-C-1 this case was exempt: the approximation `writers_marking.count(root) == 0` is gone, see C1_3)
+        // the mask is evaluated in the deferred state, so a non-shareable root IS reported even when a sum writer marks
+        // it (this case used to be exempt: the approximation `writers_marking.count(root) == 0` is gone)
         R->can_share_buffer(false);
         EXPECT_EQ(mask_of(*h, *h->k, h->marks), rj_root_not_shareable);
         R->can_share_buffer(true);
@@ -255,7 +255,7 @@ TEST(sum_root_pool_census, C0_1_mask_white_box_hypothetical_one_rule_per_bit) {
         EXPECT_EQ(mask_of(*h, *h->k, h->marks), rj_root_not_shareable);
         R->set_output(false);
     }
-    {  // L1S-4: members must be sum writers or views
+    {  // members must be sum writers or views
         alias_class k = *h->k;
         for (auto& m : k.members) {
             if (m.node == W1) {
@@ -271,7 +271,7 @@ TEST(sum_root_pool_census, C0_1_mask_white_box_hypothetical_one_rule_per_bit) {
         }
         EXPECT_NE(mask_of(*h, k2, h->marks) & rj_member_kind, 0u);
     }
-    {  // L1S-5: a runtime skippable reader / member
+    {  // a runtime skippable reader / member
         Z->set_runtime_skippable(true);
         EXPECT_EQ(mask_of(*h, *h->k, h->marks), rj_dynamic);
         Z->set_runtime_skippable(false);
@@ -279,12 +279,12 @@ TEST(sum_root_pool_census, C0_1_mask_white_box_hypothetical_one_rule_per_bit) {
         EXPECT_NE(mask_of(*h, *h->k, h->marks) & rj_dynamic, 0u);
         W1->set_runtime_skippable(false);
     }
-    {  // L1S-7: a member on a port != 0
+    {  // a member on a port != 0
         alias_class k = *h->k;
         k.members.back().id.index = 1;
         EXPECT_NE(mask_of(*h, k, h->marks) & rj_multi_output, 0u);
     }
-    {  // L1S-8: a writer that is still shareable
+    {  // a writer that is still shareable
         W2->can_share_buffer(true);
         EXPECT_EQ(mask_of(*h, *h->k, h->marks), rj_sum_writer);
         W2->can_share_buffer(false);
@@ -293,21 +293,21 @@ TEST(sum_root_pool_census, C0_1_mask_white_box_hypothetical_one_rule_per_bit) {
         EXPECT_EQ(mask_of(*h, *h->k, h->marks), rj_sum_writer);
         W2->set_pool_class_root(false);
     }
-    {  // L1S-9: ambiguous uid
+    {  // ambiguous uid
         const uint32_t u = static_cast<uint32_t>(W1->get_unique_id());
         EXPECT_EQ(mask_of(*h, *h->k, h->marks, [&](uint32_t x) { return x == u; }), rj_ambiguous_uid);
     }
-    {  // L1S-11: a reader inside a shape_of subgraph
+    {  // a reader inside a shape_of subgraph
         Z->set_in_shape_of_subgraph(true);
         EXPECT_NE(mask_of(*h, *h->k, h->marks) & rj_shape_of_reader, 0u);
         Z->set_in_shape_of_subgraph(false);
     }
     EXPECT_EQ(mask_of(*h, *h->k, h->marks), 0u) << "all temporary mutations were undone";
-    // L1S-6 (a member that does not use the pool) and L1S-10 (external root member) need node types that cannot be a hypothetical writer
-    // here; they are covered by the concat counterparts (same predicates). L1S-12 has its own test below.
+    // The rules for a member that does not use the pool and for an external root member need node types that cannot be a hypothetical writer
+    // here; they are covered by the concat counterparts (same predicates). The padded-root rule has its own test below.
 }
 
-TEST(sum_root_pool_census, C0_1_mask_white_box_hypothetical_padded_root_rule_l1s_12) {
+TEST(sum_root_pool_census, mask_white_box_hypothetical_padded_root_rule) {
     auto& eng = get_test_engine();
     layout padded{kA, data_types::f32, format::bfyx, padding({0, 0, 1, 1}, {0, 0, 1, 1})};
     auto h = make_hand_chain(eng, [&](program& p) {
@@ -321,7 +321,7 @@ TEST(sum_root_pool_census, C0_1_mask_white_box_hypothetical_padded_root_rule_l1s
     EXPECT_EQ(mask_of(*h, *h->k, h->marks, kNeverAmbiguous), class_level::rj_sum_root_padded);
 }
 
-TEST(sum_root_pool_census, C0_1_to_string_names_the_new_bits) {
+TEST(sum_root_pool_census, to_string_names_the_new_bits) {
     EXPECT_EQ(class_level::to_string(class_level::rj_sum_provenance), "sum_provenance");
     EXPECT_EQ(class_level::to_string(class_level::rj_sum_writer), "sum_writer");
     EXPECT_EQ(class_level::to_string(class_level::rj_sum_root_padded), "sum_root_padded");
@@ -329,10 +329,10 @@ TEST(sum_root_pool_census, C0_1_to_string_names_the_new_bits) {
 }
 
 // ===============================================================================================================================
-// C0-2: the shared helper equals the former inline logic of basic_memory_dependencies (checked on real oneDNN graphs in the tests below via
+// the shared helper equals the former inline logic of basic_memory_dependencies (checked on real oneDNN graphs in the tests below via
 // inline_walk_equals_helper) and is a no-op without a oneDNN writer.
 // ===============================================================================================================================
-TEST(sum_root_pool_census, C0_2_helper_is_nullopt_without_a_onednn_writer) {
+TEST(sum_root_pool_census, helper_is_nullopt_without_a_onednn_writer) {
     auto& eng = get_test_engine();
     auto t = chain_topology();
     auto prog = make_hand(eng, t, {"Z"});
@@ -345,9 +345,9 @@ TEST(sum_root_pool_census, C0_2_helper_is_nullopt_without_a_onednn_writer) {
 }
 
 // ===============================================================================================================================
-// C0-3: a dynamic FC+add never forms a sum; the census sees no candidate (dynamic sum is always not_supported).
+// a dynamic FC+add never forms a sum; the census sees no candidate (dynamic sum is always not_supported).
 // ===============================================================================================================================
-TEST(sum_root_pool_census, C0_3_dynamic_sum_is_not_supported_guard) {
+TEST(sum_root_pool_census, dynamic_sum_is_not_supported_guard) {
     auto& eng = get_test_engine();
     ExecutionConfig config = get_test_default_config(eng);
     config.set_property(ov::intel_gpu::optimize_data(true));
@@ -381,7 +381,7 @@ TEST(sum_root_pool_census, C0_3_dynamic_sum_is_not_supported_guard) {
 }
 
 // ===============================================================================================================================
-// C0-4 / C0-5: the program level predicate (single implementation) and the OOOQ keep-LEGACY behaviour with the switch on.
+// the program level predicate (single implementation) and the OOOQ keep-LEGACY behaviour with the switch on.
 // ===============================================================================================================================
 namespace {
 
@@ -414,7 +414,7 @@ void expect_same_state(program& a, program& b, const std::string& what) {
         ASSERT_TRUE(b.has_node(n->id())) << what << ": " << n->id();
         auto& m = b.get_node(n->id());
         EXPECT_EQ(n->get_memory_dependencies(), m.get_memory_dependencies()) << what << ": restriction of " << n->id();
-        // the defect B owner mark of an in-place concat holder a sum writes into (unified_pool only): a static can_be_optimized node is outside the pool anyway
+        // the owner mark of an in-place concat holder a sum writes into (unified_pool only): a static can_be_optimized node is outside the pool anyway
         const bool already_outside_pool = m.can_be_optimized() && !m.is_dynamic() && !m.is_runtime_skippable();
         if (!already_outside_pool) {
             EXPECT_EQ(n->can_share_buffer(), m.can_share_buffer()) << what << ": can_share_buffer of " << n->id();
@@ -430,7 +430,7 @@ void expect_same_state(program& a, program& b, const std::string& what) {
 
 }  // namespace
 
-TEST(sum_root_pool_census, C0_4_oooq_bit_identical_with_the_switch_on) {
+TEST(sum_root_pool_census, oooq_bit_identical_with_the_switch_on) {
     auto& eng = get_test_engine();
     auto on = build_pipeline(eng, true, QueueTypes::out_of_order);
     auto off = build_pipeline(eng, false, QueueTypes::out_of_order);
@@ -442,11 +442,11 @@ TEST(sum_root_pool_census, C0_4_oooq_bit_identical_with_the_switch_on) {
     // the NB-9 log line ("sum root pool inactive: oooq") is emitted by the pass under GPU_DEBUG; its text is not captured here.
 }
 
-TEST(sum_root_pool_census, C0_5_program_level_predicate) {
+TEST(sum_root_pool_census, program_level_predicate) {
     SKIP_IF_SUM_ROOT_POOL_ENV_FORCED();
     auto& eng = get_test_engine();
     std::string why;
-    {  // active: in_order, switch on, 1a on, report present
+    {  // active: in_order, switch on, conflict resolution on, report present
         auto p = build_pipeline(eng, true, QueueTypes::in_order);
         ASSERT_NE(p->get_inplace_conflict_report(), nullptr);
         EXPECT_TRUE(class_level::sum_root_pool_active(*p, &why)) << why;
@@ -471,7 +471,7 @@ TEST(sum_root_pool_census, C0_5_program_level_predicate) {
         EXPECT_FALSE(class_level::sum_root_pool_active(*b, &why));
         EXPECT_EQ(why, "body");
     }
-    {  // no 1a report (a hand program skips the optimization passes)
+    {  // no conflict resolution report (a hand program skips the optimization passes)
         auto t3 = chain_topology();
         auto p = make_hand(eng, t3, {"Z"});
         EXPECT_FALSE(class_level::sum_root_pool_active(*p, &why));
@@ -480,7 +480,7 @@ TEST(sum_root_pool_census, C0_5_program_level_predicate) {
     // conflict_resolution_skipped:<reason> is not reachable once the internal/body/oooq/mode checks above ran first (the report only skips for those or legacy_mode)
 }
 
-TEST(sum_root_pool_census, C0_7a_census_only_switch_on_is_bit_identical_without_onednn_sums) {
+TEST(sum_root_pool_census, census_only_switch_on_is_bit_identical_without_onednn_sums) {
     auto& eng = get_test_engine();
     auto on = build_pipeline(eng, true, QueueTypes::in_order);
     auto off = build_pipeline(eng, false, QueueTypes::in_order);
@@ -491,9 +491,9 @@ TEST(sum_root_pool_census, C0_7a_census_only_switch_on_is_bit_identical_without_
 }
 
 // ===============================================================================================================================
-// C0-9: the generator (L3) closes two intersecting classes in both directions (I-B1 across classes); disjoint classes stay unrelated.
+// the generator closes two intersecting classes in both directions (two-way closure across classes); disjoint classes stay unrelated.
 // ===============================================================================================================================
-TEST(sum_root_pool_census, C0_9_ib1_cross_class_white_box) {
+TEST(sum_root_pool_census, cross_class_restrictions_white_box) {
     using namespace class_level;
     auto make = [](bool related) {
         simple_restriction_store s;
@@ -523,12 +523,12 @@ TEST(sum_root_pool_census, C0_9_ib1_cross_class_white_box) {
 }
 
 // ===============================================================================================================================
-// P1-C-1 (design 18 r3 section 7.2), tests that need no oneDNN device.
+// Tests that need no oneDNN device.
 // ===============================================================================================================================
 
-// C1-3 (CL-3): L1S-3 is exact. A root that a sum writer marks AND that is non-shareable for another reason (PBF, stateless_kv, ...) is rejected;
+// The non-shareable-root rule is exact. A root that a sum writer marks AND that is non-shareable for another reason (PBF, stateless_kv, ...) is rejected;
 // a root that is only sum-marked (deferred: still shareable when the mask is evaluated) is not.
-TEST(sum_root_pool_p1c1, C1_3_l1s3_exact_root_marked_by_sum_and_false_elsewhere) {
+TEST(sum_root_pool, non_shareable_root_is_rejected_even_when_a_sum_writer_marks_it) {
     auto& eng = get_test_engine();
     auto h = make_hand_chain(eng);
     REQUIRE_FORMED(h->ok, h->why_not);
@@ -547,8 +547,8 @@ TEST(sum_root_pool_p1c1, C1_3_l1s3_exact_root_marked_by_sum_and_false_elsewhere)
     R->can_share_buffer(true);
 }
 
-// C1-6 (1): the RAII backfill writes can_share_buffer(false) on marked \ promoted when it dies; apply() is idempotent; promoted nodes stay true.
-TEST(sum_root_pool_p1c1, C1_6_backfill_raii_applies_on_every_exit_struct) {
+// the RAII backfill writes can_share_buffer(false) on marked \ promoted when it dies; apply() is idempotent; promoted nodes stay true.
+TEST(sum_root_pool, backfill_raii_applies_on_every_exit_struct) {
     auto& eng = get_test_engine();
     auto h = make_hand_chain(eng);
     REQUIRE_FORMED(h->ok, h->why_not);
@@ -594,10 +594,10 @@ TEST(sum_root_pool_p1c1, C1_6_backfill_raii_applies_on_every_exit_struct) {
     EXPECT_FALSE(W1->can_share_buffer());
 }
 
-// C1-6 (2): on a built program every exit of the pass leaves the flags as with the switch off (I-C3). Without a oneDNN device no node is marked, so this
-// is the vacuous half (the exits exercised: normal return with the switch on, 1a off, oooq); C-6 / C-7 below are the non-vacuous
+// on a built program every exit of the pass leaves the flags as with the switch off. Without a oneDNN device no node is marked, so this
+// is the vacuous half (the exits exercised: normal return with the switch on, conflict resolution off, oooq); the real-graph tests below are the non-vacuous
 // half on real oneDNN graphs.
-TEST(sum_root_pool_p1c1, C1_6_backfill_program_level_exits_equal_switch_off) {
+TEST(sum_root_pool, backfill_program_level_exits_equal_switch_off) {
     auto& eng = get_test_engine();
     auto off = build_pipeline(eng, false, QueueTypes::in_order);
     struct exit_case {
@@ -641,10 +641,10 @@ class_level::view_owner_fn owners_table(std::map<uint32_t, std::vector<uint32_t>
 
 }  // namespace
 
-// C1-8: L3 step (5) white box. Node indices: 0 root r (uid 10), 1 member (uid 11), 2 view y (uid 21), 3 its owner Y (uid 20), 4 unrelated (uid 30).
+// View-owner closure step white box. Node indices: 0 root r (uid 10), 1 member (uid 11), 2 view y (uid 21), 3 its owner Y (uid 20), 4 unrelated (uid 30).
 // R0(r) holds the view only (the folded owner was skipped), the owner Y does not know r. Done once for a concat-shaped and once for a sum-shaped class:
-// step (5) does not depend on the class kind (CL-1).
-TEST(sum_root_pool_p1c1, C1_8_l3_step5_view_owner_closure_white_box) {
+// the closure step does not depend on the class kind.
+TEST(sum_root_pool, view_owner_closure_white_box) {
     using namespace class_level;
     for (const char* kind : {"concat class", "sum class"}) {
         auto make = [&] { return make_store({10, 11, 21, 20, 30}, {{21}, {}, {}, {}, {}}); };
@@ -654,9 +654,9 @@ TEST(sum_root_pool_p1c1, C1_8_l3_step5_view_owner_closure_white_box) {
             auto s = make();
             const auto r0 = snapshot_restrictions(s);
             EXPECT_EQ(materialize_class_restrictions(s, classes, nullptr), 0u) << kind;
-            EXPECT_FALSE(s.contains(0, 20)) << kind << ": without the callback the owner stays out (the pre-P1-C-1 behaviour)";
+            EXPECT_FALSE(s.contains(0, 20)) << kind << ": without the callback the owner stays out (the behaviour without the closure step)";
             EXPECT_EQ(check_class_invariants(s, r0, classes), "") << kind;
-            EXPECT_NE(check_view_owner_closure(s, classes, owners), "") << kind << ": I-B1-V must see the gap";
+            EXPECT_NE(check_view_owner_closure(s, classes, owners), "") << kind << ": the view-owner verifier must see the gap";
         }
         {   // with the callback: closed in both directions, nothing else changes
             auto s = make();
@@ -672,8 +672,8 @@ TEST(sum_root_pool_p1c1, C1_8_l3_step5_view_owner_closure_white_box) {
     }
 }
 
-// C1-8b: lemma V cases of step (5).
-TEST(sum_root_pool_p1c1, C1_8b_l3_step5_lemma_v_cases) {
+// Cases of the view-owner closure lemma.
+TEST(sum_root_pool, view_owner_closure_cases) {
     using namespace class_level;
     {   // (i) the owner belongs to r's own class: skipped, nothing added
         auto s = make_store({10, 11, 21}, {{21}, {}, {}});
@@ -684,14 +684,14 @@ TEST(sum_root_pool_p1c1, C1_8b_l3_step5_lemma_v_cases) {
         EXPECT_EQ(check_view_owner_closure(s, classes, owners), "");
         EXPECT_EQ(check_class_invariants(s, r0, classes), "");
     }
-    {   // (ii) the owner is a non-root member of another promoted class K2 and the view u is a member of K2: (3') already relates r and root(K2)
+    {   // (ii) the owner is a non-root member of another promoted class K2 and the view u is a member of K2: the symmetrisation step already relates r and root(K2)
         // nodes: 0 r (10), 1 m (11), 2 root2 (12), 3 w2 (13, writer of K2), 4 u (14, view of w2, member of K2)
         auto make = [&] { return make_store({10, 11, 12, 13, 14}, {{14}, {}, {}, {}, {}}); };
         const std::vector<promoted_class> classes = {{0, {0, 1}}, {2, {2, 3, 4}}};
         const auto owners = owners_table({{14, {13}}});
         auto base = make();
         materialize_class_restrictions(base, classes, nullptr);
-        EXPECT_TRUE(base.contains(0, 12) && base.contains(2, 10)) << "(3') alone relates the roots r and root2 (lemma V.2): no obligation is left for step (5)";
+        EXPECT_TRUE(base.contains(0, 12) && base.contains(2, 10)) << "the symmetrisation step alone relates the roots r and root2: no obligation is left for the closure step";
         auto s = make();
         const auto r0 = snapshot_restrictions(s);
         materialize_class_restrictions(s, classes, &owners);   // the owner uid itself is added too: harmless, strictly more conservative
@@ -729,9 +729,9 @@ TEST(sum_root_pool_p1c1, C1_8b_l3_step5_lemma_v_cases) {
     }
 }
 
-// C1-8b (production callback): resolve_buffer_owner over a real (hand) program, per output port. nms_gather port k aliases input k; the owner of
+// resolve_buffer_owner over a real (hand) program, per output port. nms_gather port k aliases input k; the owner of
 // view1 (a reorder view of port 1) is the nms node.
-TEST(sum_root_pool_p1c1, C1_8b_production_callback_resolves_owners_per_port) {
+TEST(sum_root_pool, production_callback_resolves_owners_per_port) {
     auto& eng = get_test_engine();
     topology t;
     t.add(input_layout("boxes", layout{ov::PartialShape{1, 8, 4}, data_types::f32, format::bfyx}));
@@ -769,8 +769,8 @@ TEST(sum_root_pool_p1c1, C1_8b_production_callback_resolves_owners_per_port) {
     EXPECT_TRUE(o.empty()) << "a non view node has no owner";
 }
 
-// C1-8c: I-B1-V is discriminating: deleting any single record step (5) inserted makes the verifier non-empty.
-TEST(sum_root_pool_p1c1, C1_8c_i_b1_v_is_discriminating) {
+// The view-owner verifier is discriminating: deleting any single record the closure step inserted makes the verifier non-empty.
+TEST(sum_root_pool, view_owner_closure_verifier_is_discriminating) {
     using namespace class_level;
     const std::vector<promoted_class> classes = {{0, {0, 1}}};
     const auto owners = owners_table({{21, {20}}});
@@ -798,7 +798,7 @@ TEST(sum_root_pool_p1c1, C1_8c_i_b1_v_is_discriminating) {
 
 namespace {
 
-#define P1C0_SKIP_IF_NO_IMMAD()                                                                \
+#define SUM_POOL_SKIP_IF_NO_IMMAD()                                                                \
     do {                                                                                       \
         if (!get_test_engine().get_device_info().supports_immad) {                             \
             GTEST_SKIP() << "the oneDNN in-place sum needs a oneDNN device (supports_immad)";  \
@@ -865,7 +865,7 @@ fc_graph chain_graph(engine& eng) {
     return g;
 }
 
-// O -> V (no-op strided_slice view); W1 = FC_onednn + sum(V); W2 = FC_onednn + sum(W1); Zp = prod(O, S2) reads O after W1 wrote: 1a downgrades W1,
+// O -> V (no-op strided_slice view); W1 = FC_onednn + sum(V); W2 = FC_onednn + sum(W1); Zp = prod(O, S2) reads O after W1 wrote: conflict resolution downgrades W1,
 // so W1 becomes the root of the {W1 -> W2} chain (origin downgraded_by_conflict_resolution).
 fc_graph chain_mid_graph(engine& eng) {
     fc_graph g;
@@ -903,7 +903,7 @@ program::ptr build_real(engine& eng, const fc_graph& g, bool sum_switch) {
     return program::build_program(eng, g.t, real_cfg(eng, g, sum_switch), /*is_internal=*/false, /*no_optimizations=*/false);
 }
 
-// the old inline logic of basic_memory_dependencies (before P1-C-0), kept here as the reference of C0-2
+// the old inline logic of basic_memory_dependencies (before the census helper existed), kept here as the reference of the inline-walk test
 struct inline_marks {
     program_node* eltw = nullptr;
     program_node* root = nullptr;
@@ -969,8 +969,8 @@ std::map<std::string, std::vector<float>> run_real(network& net, engine& eng, co
 
 }  // namespace
 
-TEST(sum_root_pool_census, C0_2_inline_walk_equals_helper_on_real_graphs) {
-    P1C0_SKIP_IF_NO_IMMAD();
+TEST(sum_root_pool_census, inline_walk_equals_helper_on_real_graphs) {
+    SUM_POOL_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     size_t formed_total = 0;
     for (auto make : {chain_graph, chain_mid_graph}) {
@@ -995,8 +995,8 @@ TEST(sum_root_pool_census, C0_2_inline_walk_equals_helper_on_real_graphs) {
     }
 }
 
-TEST(sum_root_pool_census, C0_10_census_on_a_real_single_writer_chain) {
-    P1C0_SKIP_IF_NO_IMMAD();
+TEST(sum_root_pool_census, census_on_a_real_single_writer_chain) {
+    SUM_POOL_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto g = chain_graph(eng);
     auto prog = build_real(eng, g, true);
@@ -1024,15 +1024,15 @@ TEST(sum_root_pool_census, C0_10_census_on_a_real_single_writer_chain) {
     EXPECT_EQ(census.classes[0].mask & class_level::rj_program_level, 0u);
 }
 
-TEST(sum_root_pool_census, C0_11_census_downgraded_root_is_counted_as_downgraded_by_conflict_resolution) {
-    P1C0_SKIP_IF_NO_IMMAD();
+TEST(sum_root_pool_census, census_downgraded_root_is_counted_as_downgraded_by_conflict_resolution) {
+    SUM_POOL_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto g = chain_mid_graph(eng);
     auto prog = build_real(eng, g, true);
     const auto* rep = prog->get_inplace_conflict_report();
     ASSERT_NE(rep, nullptr);
     if (rep->entries.size() != 1 || rep->entries[0].writer_id != "W1" || count_formed_writers(*prog, g) != 1) {
-        GTEST_SKIP() << "construction not formed: expected W1 downgraded by 1a and W2 kept; report: " << rep->summary();
+        GTEST_SKIP() << "construction not formed: expected W1 downgraded by conflict resolution and W2 kept; report: " << rep->summary();
     }
     const auto census = class_level::run_sum_census(*prog);
     std::cout << "[census] chain_mid_graph: " << census.summary() << "\n";
@@ -1051,11 +1051,11 @@ TEST(sum_root_pool_census, C0_11_census_downgraded_root_is_counted_as_downgraded
 }
 
 // ===============================================================================================================================
-// P1-C-1 real oneDNN graphs (design 18 r3 section 7.2: C-1 ... C-21). A SKIP counts as "not covered".
+// Real oneDNN graphs. A SKIP counts as "not covered".
 // ===============================================================================================================================
 namespace {
 
-#define P1C1_REQUIRE(cond, msg)                                                      \
+#define SUM_POOL_REQUIRE(cond, msg)                                                      \
     do {                                                                             \
         if (!(cond)) {                                                               \
             GTEST_SKIP() << "construction not formed: " << (msg);                    \
@@ -1070,8 +1070,8 @@ void add_fc_dims(fc_graph& g, engine& eng, const std::string& id, const std::str
     g.forced[id] = ov::intel_gpu::ImplementationDesc{format::bfyx, "", t};
 }
 
-// O -> [V] -> W1 (onednn FC + sum(O or V)) -> a1 -> W2 (onednn FC + sum(S1)) -> Zb [-> T1 -> T2] -> out_Zb: two writers rooted at O.
-// view_kind::skippable_slice: V is a no-op strided_slice (runtime skippable: the class is REJECTED by L1S-5);
+// O -> [V] -> W1 (onednn FC + sum(O or V)) -> a1 -> W2 (onednn FC + sum(S1)) -> Zb [-> tail1 -> tail2] -> out_Zb: two writers rooted at O.
+// view_kind::skippable_slice: V is a no-op strided_slice (runtime skippable: the class is REJECTED: runtime skippable view);
 // view_kind::cropped: V is a static crop of the first 8 features, an in-place crop view with padding (the working shape is {32,8}).
 fc_graph chain2_graph(engine& eng, view_kind vk, bool tail) {
     fc_graph g;
@@ -1097,9 +1097,9 @@ fc_graph chain2_graph(engine& eng, view_kind vk, bool tail) {
     add_fc_dims(g, eng, "Zb", "S2", 5, impl_types::ocl, N, N);
     std::string last = "Zb";
     if (tail) {
-        add_fc_dims(g, eng, "T1", "Zb", 6, impl_types::ocl, N, N);
-        add_fc_dims(g, eng, "T2", "T1", 7, impl_types::ocl, N, N);
-        last = "T2";
+        add_fc_dims(g, eng, "tail1", "Zb", 6, impl_types::ocl, N, N);
+        add_fc_dims(g, eng, "tail2", "tail1", 7, impl_types::ocl, N, N);
+        last = "tail2";
     }
     g.t.add(reorder("out_Zb", input_info(last), format::bfyx, data_types::f32));
     g.outs = {"out_Zb"};
@@ -1230,21 +1230,21 @@ bool has_restriction(const program_node& n, const program_node& against) {
 
 }  // namespace
 
-// C-1: R -> W1 -> W2: the chain root enters the pool as the class root; the writers stay out of the pool and share R's buffer.
-TEST(sum_root_pool_p1c1_onednn, C_1_chain_root_enters_pool) {
-    P1C0_SKIP_IF_NO_IMMAD();
+// R -> W1 -> W2: the chain root enters the pool as the class root; the writers stay out of the pool and share R's buffer.
+TEST(sum_root_pool_onednn, chain_root_enters_pool) {
+    SUM_POOL_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     for (bool unused : {false}) {
         (void)unused;
         auto g = chain2_graph(eng, view_kind::none, false);
         auto prog = build_real(eng, g, true);
-        P1C1_REQUIRE(count_formed_writers(*prog, g) == 2, "both oneDNN sums (W1, W2) must form");
+        SUM_POOL_REQUIRE(count_formed_writers(*prog, g) == 2, "both oneDNN sums (W1, W2) must form");
         auto& O = prog->get_node("O");
         auto& W1 = prog->get_node("W1");
         auto& W2 = prog->get_node("W2");
         const auto marks = class_level::collect_sum_root_marks(*prog);
         ASSERT_TRUE(marks.of_writer.count(&W2) != 0 && marks.of_writer.count(&W1) != 0);
-        EXPECT_EQ(marks.of_writer.at(&W2).first, &W1) << "legacy_root(W2) = owner(W2) = W1 (E5b)";
+        EXPECT_EQ(marks.of_writer.at(&W2).first, &W1) << "legacy_root(W2) = owner(W2) = W1";
         EXPECT_EQ(marks.of_writer.at(&W2).second, &W1);
         EXPECT_EQ(marks.of_writer.at(&W1).first, &O);
         EXPECT_NE(marks.writers_marking.find(&W1), marks.writers_marking.end()) << "W1 is in `marked` (deferred) and was written false by the backfill";
@@ -1257,7 +1257,7 @@ TEST(sum_root_pool_p1c1_onednn, C_1_chain_root_enters_pool) {
             EXPECT_FALSE(w->has_alias_pool_root()) << w->id();
             EXPECT_FALSE(w->can_share_buffer()) << w->id();
         }
-        EXPECT_EQ(class_level::check_b4_prime(*prog), "");
+        EXPECT_EQ(class_level::check_promoted_class_state(*prog), "");
         network net(prog, 0);
         for (const char* w : {"W1", "W2"}) {
             EXPECT_EQ(buf_of(net, w), buf_of(net, "O")) << w << " writes in place into the buffer of R";
@@ -1268,14 +1268,14 @@ TEST(sum_root_pool_p1c1_onednn, C_1_chain_root_enters_pool) {
     }
 }
 
-// C-2: after the class died a later node takes R's block; nothing alive in the class interval does.
-TEST(sum_root_pool_p1c1_onednn, C_2_root_block_reused_after_class_death) {
+// after the class died a later node takes R's block; nothing alive in the class interval does.
+TEST(sum_root_pool_onednn, root_block_reused_after_class_death) {
     SKIP_IF_SUM_ROOT_POOL_ENV_FORCED();
-    P1C0_SKIP_IF_NO_IMMAD();
+    SUM_POOL_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto g = chain2_graph(eng, view_kind::none, true);
     auto prog = build_real(eng, g, true);
-    P1C1_REQUIRE(count_formed_writers(*prog, g) == 2, "both oneDNN sums must form");
+    SUM_POOL_REQUIRE(count_formed_writers(*prog, g) == 2, "both oneDNN sums must form");
     ASSERT_TRUE(prog->get_node("O").is_pool_class_root());
     network net(prog, 0);
     const auto out = run_real(net, eng, g);
@@ -1309,14 +1309,14 @@ TEST(sum_root_pool_p1c1_onednn, C_2_root_block_reused_after_class_death) {
     EXPECT_FALSE(out.empty());
 }
 
-// C-3 + C-5/C-5b: the class interval [birth(R), max death] is covered: every user of a member and every node executing inside the interval
+// the class interval [birth(R), max death] is covered: every user of a member and every node executing inside the interval
 // (their internal buffers use their own uid) has R in its restriction; internal buffers never alias R's block.
-TEST(sum_root_pool_p1c1_onednn, C_3_C_5_class_interval_is_covered_in_restrictions) {
-    P1C0_SKIP_IF_NO_IMMAD();
+TEST(sum_root_pool_onednn, class_interval_is_covered_in_restrictions) {
+    SUM_POOL_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto g = chain2_graph(eng, view_kind::none, true);
     auto prog = build_real(eng, g, true);
-    P1C1_REQUIRE(count_formed_writers(*prog, g) == 2, "both oneDNN sums must form");
+    SUM_POOL_REQUIRE(count_formed_writers(*prog, g) == 2, "both oneDNN sums must form");
     auto& R = prog->get_node("O");
     ASSERT_TRUE(R.is_pool_class_root());
     const auto sp = span_of_class(*prog, "O");
@@ -1351,23 +1351,23 @@ TEST(sum_root_pool_p1c1_onednn, C_3_C_5_class_interval_is_covered_in_restriction
         }
         ++checked;
     }
-    std::cout << "[C-3/C-5] checked restrictions=" << checked << " internal buffers=" << internal_checked << " interval=[" << sp.birth << "," << sp.death << "]\n";
+    std::cout << "checked restrictions=" << checked << " internal buffers=" << internal_checked << " interval=[" << sp.birth << "," << sp.death << "]\n";
     EXPECT_GT(checked, 0u);
     run_real(net, eng, g);
     EXPECT_TRUE(sum_lifetime_violations(net).empty());
 }
 
-// C-5c (N6): the physical half of C-5 on its own, so that an empty check is reported as SKIP ("not covered") instead of passing silently: no node of the
-// chain2 graph that executes inside the class interval has an internal buffer on this device (the C-3/C-5 run prints internal buffers=0), so the check
+// the physical half of the previous check on its own, so that an empty check is reported as SKIP ("not covered") instead of passing silently: no node of the
+// chain2 graph that executes inside the class interval has an internal buffer on this device (the previous test prints internal buffers=0), so the check
 // "an internal buffer never aliases the block of R" has nothing to look at here. It runs for real as soon as a graph with such a node is used.
-TEST(sum_root_pool_p1c1_onednn, C_5c_internal_buffers_inside_the_class_interval_never_alias_the_root) {
-    P1C0_SKIP_IF_NO_IMMAD();
+TEST(sum_root_pool_onednn, internal_buffers_inside_the_class_interval_never_alias_the_root) {
+    SUM_POOL_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto g = chain2_graph(eng, view_kind::none, true);
     auto prog = build_real(eng, g, true);
-    P1C1_REQUIRE(count_formed_writers(*prog, g) == 2, "both oneDNN sums must form");
+    SUM_POOL_REQUIRE(count_formed_writers(*prog, g) == 2, "both oneDNN sums must form");
     auto& R = prog->get_node("O");
-    P1C1_REQUIRE(R.is_pool_class_root(), "the class of O was not promoted (switch off or env override)");
+    SUM_POOL_REQUIRE(R.is_pool_class_root(), "the class of O was not promoted (switch off or env override)");
     const auto sp = span_of_class(*prog, "O");
     network net(prog, 0);
     size_t internal_checked = 0, i = 0;
@@ -1390,11 +1390,11 @@ TEST(sum_root_pool_p1c1_onednn, C_5c_internal_buffers_inside_the_class_interval_
     EXPECT_TRUE(sum_lifetime_violations(net).empty());
 }
 
-// C-22 (N3): a reader of a class member forced to the cpu impl (activation has a cpu impl): the class must not be promoted (fb_maybe_cpu / cpu rule), the
+// a reader of a class member forced to the cpu impl (activation has a cpu impl): the class must not be promoted (fb_maybe_cpu / cpu rule), the
 // flags stay those of the switch off, and the outputs equal the switch-off run (a cpu reader reads at its own time on the host).
-TEST(sum_root_pool_p1c1_onednn, C_22_cpu_reader_of_a_class_member_keeps_the_class_legacy) {
+TEST(sum_root_pool_onednn, cpu_reader_of_a_class_member_keeps_the_class_legacy) {
     SKIP_IF_SUM_ROOT_POOL_ENV_FORCED();
-    P1C0_SKIP_IF_NO_IMMAD();
+    SUM_POOL_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto make = [&] {
         auto g = chain2_graph(eng, view_kind::none, false);
@@ -1405,8 +1405,8 @@ TEST(sum_root_pool_p1c1_onednn, C_22_cpu_reader_of_a_class_member_keeps_the_clas
     auto g_off = make();
     auto on = build_real(eng, g_on, true);
     auto off = build_real(eng, g_off, false);
-    P1C1_REQUIRE(count_formed_writers(*on, g_on) >= 1, "no oneDNN sum formed");
-    P1C1_REQUIRE(on->get_node("a1").get_preferred_impl_type() == impl_types::cpu ||
+    SUM_POOL_REQUIRE(count_formed_writers(*on, g_on) >= 1, "no oneDNN sum formed");
+    SUM_POOL_REQUIRE(on->get_node("a1").get_preferred_impl_type() == impl_types::cpu ||
                      (on->get_node("a1").get_selected_impl() && on->get_node("a1").get_selected_impl()->is_cpu()),
                  "a1 is not on the cpu impl");
     // unified_pool: war_safe is Unknown for a cpu reader, so resolve_inplace_conflicts downgrades the sum itself (the legacy mode keeps it); either way
@@ -1419,11 +1419,11 @@ TEST(sum_root_pool_p1c1_onednn, C_22_cpu_reader_of_a_class_member_keeps_the_clas
     EXPECT_TRUE(sum_lifetime_violations(n_on).empty());
 }
 
-// C-23 (N4): a static sum class inside a network that also has a dynamic branch. The program is dynamic as a whole; the static class is still a valid
+// a static sum class inside a network that also has a dynamic branch. The program is dynamic as a whole; the static class is still a valid
 // candidate (MAY envelope of the dynamic part does not touch it): outputs of both branches equal the switch-off run and the lifetime oracle is clean.
-TEST(sum_root_pool_p1c1_onednn, C_23_static_sum_class_in_a_network_with_a_dynamic_branch) {
+TEST(sum_root_pool_onednn, static_sum_class_in_a_network_with_a_dynamic_branch) {
     SKIP_IF_SUM_ROOT_POOL_ENV_FORCED();
-    P1C0_SKIP_IF_NO_IMMAD();
+    SUM_POOL_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto make = [&] {
         auto g = chain2_graph(eng, view_kind::none, true);
@@ -1439,10 +1439,10 @@ TEST(sum_root_pool_p1c1_onednn, C_23_static_sum_class_in_a_network_with_a_dynami
     auto g_off = make();
     auto on = build_real(eng, g_on, true);
     auto off = build_real(eng, g_off, false);
-    P1C1_REQUIRE(count_formed_writers(*on, g_on) == 2, "both oneDNN sums must form");
-    P1C1_REQUIRE(on->get_node("d1").is_dynamic(), "the dynamic branch is not dynamic");
+    SUM_POOL_REQUIRE(count_formed_writers(*on, g_on) == 2, "both oneDNN sums must form");
+    SUM_POOL_REQUIRE(on->get_node("d1").is_dynamic(), "the dynamic branch is not dynamic");
     std::string why;
-    std::cout << "[C-23] sum_root_pool_active=" << class_level::sum_root_pool_active(*on, &why) << " (" << why << ") O promoted=" << on->get_node("O").is_pool_class_root() << "\n";
+    std::cout << "sum_root_pool_active=" << class_level::sum_root_pool_active(*on, &why) << " (" << why << ") O promoted=" << on->get_node("O").is_pool_class_root() << "\n";
     network n_on(on, 0), n_off(off, 0);
     const auto o_on = run_real(n_on, eng, g_on);
     const auto o_off = run_real(n_off, eng, g_off);
@@ -1450,11 +1450,11 @@ TEST(sum_root_pool_p1c1_onednn, C_23_static_sum_class_in_a_network_with_a_dynami
     EXPECT_TRUE(sum_lifetime_violations(n_on).empty());
 }
 
-// C-24 (N5): a binary_mul_inplace reader/writer of a class member. The mul writer writes into S1 (a member of the sum class): the class has a MAY_INPLACE
-// member and must not be promoted (L1-8 / provenance), flags equal the switch off, outputs equal the switch-off run. Not formed -> SKIP.
-TEST(sum_root_pool_p1c1_onednn, C_24_mul_inplace_writer_into_a_class_member_blocks_the_class) {
+// a binary_mul_inplace reader/writer of a class member. The mul writer writes into S1 (a member of the sum class): the class has a MAY_INPLACE
+// member and must not be promoted (MAY_INPLACE member / provenance), flags equal the switch off, outputs equal the switch-off run. Not formed -> SKIP.
+TEST(sum_root_pool_onednn, mul_inplace_writer_into_a_class_member_blocks_the_class) {
     SKIP_IF_SUM_ROOT_POOL_ENV_FORCED();
-    P1C0_SKIP_IF_NO_IMMAD();
+    SUM_POOL_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto make = [&] {
         fc_graph g;
@@ -1477,9 +1477,9 @@ TEST(sum_root_pool_p1c1_onednn, C_24_mul_inplace_writer_into_a_class_member_bloc
     auto g_off = make();
     auto on = build_real(eng, g_on, true);
     auto off = build_real(eng, g_off, false);
-    P1C1_REQUIRE(count_formed_writers(*on, g_on) == 1, "the oneDNN sum of W1 must form");
+    SUM_POOL_REQUIRE(count_formed_writers(*on, g_on) == 1, "the oneDNN sum of W1 must form");
     const auto idx = fusing::get_reused_eltwmem_idx(on->get_node("Wm"));
-    P1C1_REQUIRE(idx != -1, "the in-place mul of Wm did not form (binary_mul_inplace needs a oneDNN build with the post-op)");
+    SUM_POOL_REQUIRE(idx != -1, "the in-place mul of Wm did not form (binary_mul_inplace needs a oneDNN build with the post-op)");
     EXPECT_FALSE(on->get_node("O").is_pool_class_root()) << "a class with a mul_inplace writer into one of its members must not be promoted";
     for (auto* n : on->get_processing_order()) {
         auto& m = off->get_node(n->id());
@@ -1491,8 +1491,8 @@ TEST(sum_root_pool_p1c1_onednn, C_24_mul_inplace_writer_into_a_class_member_bloc
     EXPECT_TRUE(sum_lifetime_violations(n_on).empty());
 }
 
-// C-6 / C-7: a REJECTED class leaves every flag and restriction as the switch off (theorem F). The rejected class here is a real one: the oneDNN sum
-// whose dependency is an in-place concat (defect B: legacy root != owner, root is a concat). The deferred marks of the writer's chain root and owner are
+// a REJECTED class leaves every flag and restriction as the switch off. The rejected class here is a real one: the oneDNN sum
+// whose dependency is an in-place concat (owner mark through an in-place concat holder: legacy root != owner, root is a concat). The deferred marks of the writer's chain root and owner are
 // then written by the backfill only, which is what makes this non-vacuous.
 namespace {
 
@@ -1536,7 +1536,7 @@ memory::ptr conv_input(engine& eng, size_t f, int variant) {
     return mem;
 }
 
-// P, Q -> C (in-place concat holder) ; W = onednn conv(in3) + sum(C) -> S -> out (the F10 control graph: the sum into the in-place concat is legal)
+// P, Q -> C (in-place concat holder) ; W = onednn conv(in3) + sum(C) -> S -> out (control graph: the sum into the in-place concat is legal)
 topology topo_sum_into_concat(engine& eng) {
     topology t;
     t.add(input_layout("in1", f16_lay_c(16)));
@@ -1552,7 +1552,7 @@ topology topo_sum_into_concat(engine& eng) {
     return t;
 }
 
-ExecutionConfig concat_sum_cfg(engine& eng, bool sum_switch, bool concat_switch, bool res_1a = true) {
+ExecutionConfig concat_sum_cfg(engine& eng, bool sum_switch, bool concat_switch, bool res_resolution = true) {
     ExecutionConfig config = get_test_default_config(eng);
     config.set_property(ov::intel_gpu::optimize_data(true));
     config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
@@ -1560,34 +1560,34 @@ ExecutionConfig concat_sum_cfg(engine& eng, bool sum_switch, bool concat_switch,
     ov::intel_gpu::ImplForcingMap forced = {{"P", fsv16_impl(impl_types::ocl)}, {"Q", fsv16_impl(impl_types::ocl)},
                                             {"C", fsv16_impl(impl_types::ocl)}, {"W", fsv16_impl(impl_types::onednn)}};
     config.set_property(ov::intel_gpu::force_implementations(forced));
-    // the former sum / concat / 1a switches are one mode now: unified_pool when any of the sum or the concat switch was requested
-    (void)res_1a;
+    // the former sum / concat / conflict resolution switches are one mode now: unified_pool when any of the sum or the concat switch was requested
+    (void)res_resolution;
     config.set_property(ov::intel_gpu::memory_optimization_mode(mode_of(sum_switch || concat_switch)));
     return config;
 }
 
 }  // namespace
 
-TEST(sum_root_pool_p1c1_onednn, C_6_rejected_class_flags_equal_switch_off) {
-    P1C0_SKIP_IF_NO_IMMAD();
+TEST(sum_root_pool_onednn, rejected_class_flags_equal_switch_off) {
+    SUM_POOL_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     for (bool concat_switch : {false, true}) {
         auto t_on = topo_sum_into_concat(eng);
         auto t_off = topo_sum_into_concat(eng);
         auto on = program::build_program(eng, t_on, concat_sum_cfg(eng, true, concat_switch), false, false);
         auto off = program::build_program(eng, t_off, concat_sum_cfg(eng, false, concat_switch), false, false);
-        P1C1_REQUIRE(on->get_node("C").can_be_optimized(), "C is not an in-place concat");
-        P1C1_REQUIRE(fusing::sum_writer_root_marks(on->get_node("W")).has_value(), "the sum of W (into the in-place concat) did not form");
+        SUM_POOL_REQUIRE(on->get_node("C").can_be_optimized(), "C is not an in-place concat");
+        SUM_POOL_REQUIRE(fusing::sum_writer_root_marks(on->get_node("W")).has_value(), "the sum of W (into the in-place concat) did not form");
         std::vector<program_node*> marked;
         const auto marks = class_level::collect_sum_root_marks(*on, &marked);
         ASSERT_FALSE(marked.empty()) << "the deferral must have something to write back (non-vacuous)";
         std::string why;
         ASSERT_TRUE(class_level::sum_root_pool_active(*on, &why)) << why;
         const auto census = class_level::run_sum_census(*on);
-        std::cout << "[C-6] concat_switch=" << concat_switch << " " << census.summary() << "\n";
+        std::cout << "concat_switch=" << concat_switch << " " << census.summary() << "\n";
         EXPECT_EQ(pool_roots(*on).count("C"), 0u) << "the concat holder of a sum chain is never promoted";
         for (auto* n : marked) {
-            EXPECT_FALSE(n->can_share_buffer()) << "marked node " << n->id() << " must be non-shareable after the backfill (I-C3)";
+            EXPECT_FALSE(n->can_share_buffer()) << "marked node " << n->id() << " must be non-shareable after the backfill";
         }
         expect_same_state(*on, *off, std::string("rejected sum class, concat switch=") + (concat_switch ? "on" : "off"));
         network n_on(on, 0), n_off(off, 0);
@@ -1603,17 +1603,17 @@ TEST(sum_root_pool_p1c1_onednn, C_6_rejected_class_flags_equal_switch_off) {
     }
 }
 
-// C-6b: the second real rejected class: the view of the root is a no-op strided_slice (runtime skippable). L1S-5 rejects the class; the deferred marks of
+// the second real rejected class: the view of the root is a no-op strided_slice (runtime skippable). the runtime-skippable rule rejects the class; the deferred marks of
 // root O (and the owner) are written by the backfill, so every flag and restriction equals the switch off.
-TEST(sum_root_pool_p1c1_onednn, C_6b_rejected_class_with_a_skippable_view_equals_switch_off) {
-    P1C0_SKIP_IF_NO_IMMAD();
+TEST(sum_root_pool_onednn, rejected_class_with_a_skippable_view_equals_switch_off) {
+    SUM_POOL_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto g_on = chain2_graph(eng, view_kind::skippable_slice, true);
     auto g_off = chain2_graph(eng, view_kind::skippable_slice, true);
     auto on = build_real(eng, g_on, true);
     auto off = build_real(eng, g_off, false);
-    P1C1_REQUIRE(count_formed_writers(*on, g_on) == 2, "both oneDNN sums must form");
-    P1C1_REQUIRE(on->get_node("V").is_runtime_skippable(), "the no-op strided_slice is not runtime skippable");
+    SUM_POOL_REQUIRE(count_formed_writers(*on, g_on) == 2, "both oneDNN sums must form");
+    SUM_POOL_REQUIRE(on->get_node("V").is_runtime_skippable(), "the no-op strided_slice is not runtime skippable");
     std::vector<program_node*> marked;
     class_level::collect_sum_root_marks(*on, &marked);
     ASSERT_FALSE(marked.empty());
@@ -1629,53 +1629,53 @@ TEST(sum_root_pool_p1c1_onednn, C_6b_rejected_class_with_a_skippable_view_equals
     EXPECT_EQ(run_real(n_on, eng, g_on), run_real(n_off, eng, g_off));
 }
 
-// C-7: with the switch off, and with the switch on but a program-level predicate that is false (1a off), the legacy marking path runs and the result is
+// with the switch off, and with the switch on but a program-level predicate that is false (conflict resolution off), the legacy marking path runs and the result is
 // bit-identical to the plain switch off; outputs equal.
-TEST(sum_root_pool_p1c1_onednn, C_7_switch_off_is_bit_identical) {
+TEST(sum_root_pool_onednn, switch_off_is_bit_identical) {
     SKIP_IF_SUM_ROOT_POOL_ENV_FORCED();
-    P1C0_SKIP_IF_NO_IMMAD();
+    SUM_POOL_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto g = chain2_graph(eng, view_kind::none, false);
     auto off = build_real(eng, g, false);
-    P1C1_REQUIRE(count_formed_writers(*off, g) == 2, "both oneDNN sums must form");
+    SUM_POOL_REQUIRE(count_formed_writers(*off, g) == 2, "both oneDNN sums must form");
     EXPECT_TRUE(pool_roots(*off).empty());
     EXPECT_TRUE(off->get_node("O").can_share_buffer()) << "legacy: a chain root that owns its buffer stays in the pool (only the writers are marked)";
 }
 
-// C-8: outputs of the two configurations are elementwise equal (and the A/B row is printed).
-TEST(sum_root_pool_p1c1_onednn, C_8_ab_outputs_elementwise_equal) {
+// outputs of the two configurations are elementwise equal (and the A/B row is printed).
+TEST(sum_root_pool_onednn, ab_outputs_elementwise_equal) {
     SKIP_IF_SUM_ROOT_POOL_ENV_FORCED();
-    P1C0_SKIP_IF_NO_IMMAD();
+    SUM_POOL_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     for (bool with_view : {false, true}) {
         auto g_on = chain2_graph(eng, with_view ? view_kind::cropped : view_kind::none, true);
         auto g_off = chain2_graph(eng, with_view ? view_kind::cropped : view_kind::none, true);
         auto on = build_real(eng, g_on, true);
         auto off = build_real(eng, g_off, false);
-        P1C1_REQUIRE(count_formed_writers(*on, g_on) == 2, "both oneDNN sums must form");
+        SUM_POOL_REQUIRE(count_formed_writers(*on, g_on) == 2, "both oneDNN sums must form");
         const auto promoted = pool_roots(*on);
         ASSERT_EQ(promoted.size(), 1u);
         expect_state_except_roots(*on, *off, promoted, with_view ? "ab with view" : "ab plain");
         network n_on(on, 0), n_off(off, 0);
         const auto o_on = run_real(n_on, eng, g_on);
         const auto o_off = run_real(n_off, eng, g_off);
-        std::cout << "[AB] C-8 " << (with_view ? "crop(root=V)" : "plain") << " outputs_elementwise_equal=" << (o_on == o_off ? "yes" : "NO") << " (GPU_DEBUG_CONFIG off: no byte stats)\n";
+        std::cout << "[AB] " << (with_view ? "crop(root=V)" : "plain") << " outputs_elementwise_equal=" << (o_on == o_off ? "yes" : "NO") << " (GPU_DEBUG_CONFIG off: no byte stats)\n";
         EXPECT_EQ(o_on, o_off);
         EXPECT_TRUE(sum_lifetime_violations(n_on).empty());
     }
 }
 
-// C-9: W1 is downgraded by 1a (its sum would be overwritten while O still has a reader): W1 stops being a writer, becomes the root of the {W1 -> W2}
+// W1 is downgraded by conflict resolution (its sum would be overwritten while O still has a reader): W1 stops being a writer, becomes the root of the {W1 -> W2}
 // class as legacy_root(W2) (in `marked`), and is promoted.
-TEST(sum_root_pool_p1c1_onednn, C_9_downgraded_writer_becomes_root) {
+TEST(sum_root_pool_onednn, downgraded_writer_becomes_root) {
     SKIP_IF_SUM_ROOT_POOL_ENV_FORCED();
-    P1C0_SKIP_IF_NO_IMMAD();
+    SUM_POOL_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto g = chain_mid_graph(eng);
     auto prog = build_real(eng, g, true);
     const auto* rep = prog->get_inplace_conflict_report();
     ASSERT_NE(rep, nullptr);
-    P1C1_REQUIRE(rep->entries.size() == 1 && rep->entries[0].writer_id == "W1" && count_formed_writers(*prog, g) == 1, "expected W1 downgraded by 1a and W2 kept");
+    SUM_POOL_REQUIRE(rep->entries.size() == 1 && rep->entries[0].writer_id == "W1" && count_formed_writers(*prog, g) == 1, "expected W1 downgraded by conflict resolution and W2 kept");
     auto& W1 = prog->get_node("W1");
     auto& W2 = prog->get_node("W2");
     EXPECT_EQ(fusing::get_reused_eltwmem_idx(W1), -1) << "W1 is no longer a writer";
@@ -1712,12 +1712,12 @@ TEST(sum_root_pool_p1c1_onednn, C_9_downgraded_writer_becomes_root) {
     EXPECT_TRUE(sum_lifetime_violations(n_on).empty());
 }
 
-// C-10: DiT block variant (the attn residual far above the FC, MLP residuals near). The far attn sum (25 hops > the walk bound) breaks into a
-// binary_add, so the attn FC output becomes the NEW chain root (the 15.1 GB ETC of Pattern C); two MLP-style sums (3 hops each) chain on it:
-// {P_far -> P_mlp1 -> P_mlp2}. At least two writers (design: C-10 variant with >= 2 writers, the real DiT block has one MLP writer per block).
-TEST(sum_root_pool_p1c1_onednn, C_10_dit_block_ab) {
+// DiT block variant (the attn residual far above the FC, MLP residuals near). The far attn sum (25 hops > the walk bound) breaks into a
+// binary_add, so the attn FC output becomes the NEW chain root (the large extra allocation of the residual chain); two MLP-style sums (3 hops each) chain on it:
+// {P_far -> P_mlp1 -> P_mlp2}. At least two writers (the real DiT block has one MLP writer per block).
+TEST(sum_root_pool_onednn, dit_block_ab) {
     SKIP_IF_SUM_ROOT_POOL_ENV_FORCED();
-    P1C0_SKIP_IF_NO_IMMAD();
+    SUM_POOL_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto make = [&] {
         fc_graph g;
@@ -1752,9 +1752,9 @@ TEST(sum_root_pool_p1c1_onednn, C_10_dit_block_ab) {
     auto on = build_real(eng, g_on, true);
     auto off = build_real(eng, g_off, false);
     const size_t formed = count_formed_writers(*on, g_on);
-    std::cout << "[C-10] formed writers=" << formed << " P_far frozen sum=" << fusing::sum_writer_root_marks(on->get_node("P_far")).has_value() << "\n";
-    P1C1_REQUIRE(!fusing::sum_writer_root_marks(on->get_node("P_far")).has_value(), "the far attn sum is expected to be demoted to binary_add (25 hops)");
-    P1C1_REQUIRE(formed >= 2, "the two MLP sums must form");
+    std::cout << "formed writers=" << formed << " P_far frozen sum=" << fusing::sum_writer_root_marks(on->get_node("P_far")).has_value() << "\n";
+    SUM_POOL_REQUIRE(!fusing::sum_writer_root_marks(on->get_node("P_far")).has_value(), "the far attn sum is expected to be demoted to binary_add (25 hops)");
+    SUM_POOL_REQUIRE(formed >= 2, "the two MLP sums must form");
     auto& Pf = on->get_node("P_far");
     EXPECT_TRUE(Pf.is_pool_class_root()) << "the demoted attn output is the chain root of the MLP class and enters the pool (Pattern C)";
     EXPECT_EQ(route_of(Pf), primitive_inst::alloc_route::POOL_AS_ROOT);
@@ -1766,12 +1766,12 @@ TEST(sum_root_pool_p1c1_onednn, C_10_dit_block_ab) {
     EXPECT_TRUE(sum_lifetime_violations(n_on).empty());
 }
 
-// C-16 / C-16b: a sum root with padding (rejected with rj_sum_root_padded).
-// N1 investigation (P1-C-1 test hardening): in this pipeline a padded R can never be the dependency of a formed oneDNN sum.
+// a sum root with padding (rejected with rj_sum_root_padded).
+// Investigation: in this pipeline a padded R can never be the dependency of a formed oneDNN sum.
 //  (a) R an OCL conv with a padded consumer: the sum into W does not fuse at all (S stays a separate eltwise, also without padding at S).
 //  (b) R an activation with a padded consumer (Cp, prepare_padding): the sum forms, but the pipeline inserts "R_padding_reorder_W", an unpadded
 //      copy of R, and that reorder is the sum dependency; the padded R is only read by the reorder and by Cp.
-// So C-16 characterises (b): the padded R is not a sum root, the sum root is the unpadded reorder, outputs equal the switch-off run. C-16b (a dirty
+// So this test characterises (b): the padded R is not a sum root, the sum root is the unpadded reorder, outputs equal the switch-off run. The dirty-padding test (a dirty
 // padding region of a pooled padded root) needs a formed sum into a padded root and is not constructible: GTEST_SKIP, a padded root stays rejected.
 namespace {
 
@@ -1802,16 +1802,16 @@ ExecutionConfig padded_cfg(engine& eng, bool sum_switch) {
 
 }  // namespace
 
-TEST(sum_root_pool_p1c1_onednn, C_16_padded_r_never_becomes_a_sum_root) {
-    P1C0_SKIP_IF_NO_IMMAD();
+TEST(sum_root_pool_onednn, padded_r_never_becomes_a_sum_root) {
+    SUM_POOL_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto t_on = topo_padded_root(eng);
     auto t_off = topo_padded_root(eng);
     auto on = program::build_program(eng, t_on, padded_cfg(eng, true), false, false);
     auto off = program::build_program(eng, t_off, padded_cfg(eng, false), false, false);
-    P1C1_REQUIRE(fusing::sum_writer_root_marks(on->get_node("W")).has_value(), "the oneDNN sum of W into R did not form");
+    SUM_POOL_REQUIRE(fusing::sum_writer_root_marks(on->get_node("W")).has_value(), "the oneDNN sum of W into R did not form");
     auto& R = on->get_node("R");
-    P1C1_REQUIRE(static_cast<bool>(R.get_output_layout(0).data_padding), "R carries no padding");
+    SUM_POOL_REQUIRE(static_cast<bool>(R.get_output_layout(0).data_padding), "R carries no padding");
     auto& W = on->get_node("W");
     const auto idx = fusing::get_reused_eltwmem_idx(W);
     ASSERT_NE(idx, -1);
@@ -1833,15 +1833,15 @@ TEST(sum_root_pool_p1c1_onednn, C_16_padded_r_never_becomes_a_sum_root) {
     EXPECT_EQ(run(n_on), run(n_off));
 }
 
-TEST(sum_root_pool_p1c1_onednn, C_16b_dirty_padding_of_a_pooled_padded_sum_root) {
-    GTEST_SKIP() << "not constructible (N1): a padded R is never the dependency of a formed oneDNN sum in this pipeline (see the comment above C_16); "
+TEST(sum_root_pool_onednn, dirty_padding_of_a_pooled_padded_sum_root) {
+    GTEST_SKIP() << "not constructible: a padded R is never the dependency of a formed oneDNN sum in this pipeline (see the comment above); "
                     "a padded root stays rejected. Not covered";
 }
 
-// C-21: a sum class and a concat holder class (both switches on) whose lifetimes intersect: the cross-class closure (I-B1 across classes) holds, the two
+// a sum class and a concat holder class (both switches on) whose lifetimes intersect: the cross-class closure holds, the two
 // pool users never share a block, the outputs equal the switch-off run.
-TEST(sum_root_pool_p1c1_onednn, C_21_sum_class_and_concat_class_intersect) {
-    P1C0_SKIP_IF_NO_IMMAD();
+TEST(sum_root_pool_onednn, sum_class_and_concat_class_intersect) {
+    SUM_POOL_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto make = [&] {
         topology t;
@@ -1875,16 +1875,16 @@ TEST(sum_root_pool_p1c1_onednn, C_21_sum_class_and_concat_class_intersect) {
     auto t_off = make();
     auto on = program::build_program(eng, t_on, cfg(true), false, false);
     auto off = program::build_program(eng, t_off, cfg(false), false, false);
-    P1C1_REQUIRE(fusing::sum_writer_root_marks(on->get_node("W")).has_value(), "the oneDNN sum of W did not form");
-    P1C1_REQUIRE(on->get_node("C").can_be_optimized() && on->get_node("C").is_pool_class_root(), "the concat holder class C was not promoted");
+    SUM_POOL_REQUIRE(fusing::sum_writer_root_marks(on->get_node("W")).has_value(), "the oneDNN sum of W did not form");
+    SUM_POOL_REQUIRE(on->get_node("C").can_be_optimized() && on->get_node("C").is_pool_class_root(), "the concat holder class C was not promoted");
     auto& X = on->get_node("X");
-    P1C1_REQUIRE(X.is_pool_class_root(), "the sum class rooted at X was not promoted");
+    SUM_POOL_REQUIRE(X.is_pool_class_root(), "the sum class rooted at X was not promoted");
     auto& C = on->get_node("C");
     const auto sx = span_of_class(*on, "X");
     const auto sc = span_of_class(*on, "C");
-    P1C1_REQUIRE(!(sx.death < sc.birth || sc.death < sx.birth), "the lifetimes of the two classes do not intersect in processing order");
+    SUM_POOL_REQUIRE(!(sx.death < sc.birth || sc.death < sx.birth), "the lifetimes of the two classes do not intersect in processing order");
     EXPECT_TRUE(has_restriction(X, C) && has_restriction(C, X)) << "intersecting sum and concat classes restrict each other in both directions";
-    EXPECT_EQ(class_level::check_b4_prime(*on), "");
+    EXPECT_EQ(class_level::check_promoted_class_state(*on), "");
     network n_on(on, 0), n_off(off, 0);
     auto run = [&](network& n) {
         n.set_input_data("in1", conv_input(eng, 16, 1));
@@ -1904,11 +1904,11 @@ TEST(sum_root_pool_p1c1_onednn, C_21_sum_class_and_concat_class_intersect) {
     EXPECT_TRUE(sum_lifetime_violations(n_on).empty());
 }
 
-// C-19 (CL-2): the output-view owner gap for a sum root. Y -> r1 (reorder, network output, compatible but not identical layout), Y -> r2 (identical, merged away:
+// the output-view owner gap for a sum root. Y -> r1 (reorder, network output, compatible but not identical layout), Y -> r2 (identical, merged away:
 // r1 inherits the user) -> Z -> R (chain root, same bytes as Y) -> W1 (sum) -> W2 (sum). After the merge y = r1 is an output view of Y that has a user and Y has no
-// other user: oooq / skipped_branch do not relate R and Y, and the direct insertion of r1 by past_outputs skips the fold of r1 to Y. L3 step (5) adds Y to R(R).
-TEST(sum_root_pool_p1c1_onednn, C_19_output_view_owner_before_sum_root_never_shares) {
-    P1C0_SKIP_IF_NO_IMMAD();
+// other user: oooq / skipped_branch do not relate R and Y, and the direct insertion of r1 by past_outputs skips the fold of r1 to Y. the view-owner closure step adds Y to R(R).
+TEST(sum_root_pool_onednn, output_view_owner_before_sum_root_never_shares) {
+    SUM_POOL_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto make = [&] {
         fc_graph g;
@@ -1940,18 +1940,18 @@ TEST(sum_root_pool_p1c1_onednn, C_19_output_view_owner_before_sum_root_never_sha
     auto g_off = make();
     auto on = program::build_program(eng, g_on.t, cfg(g_on, true), false, false);
     auto off = program::build_program(eng, g_off.t, cfg(g_off, false), false, false);
-    P1C1_REQUIRE(count_formed_writers(*on, g_on) == 2, "both oneDNN sums must form");
+    SUM_POOL_REQUIRE(count_formed_writers(*on, g_on) == 2, "both oneDNN sums must form");
     auto& y = on->get_node("r1");
     auto& Y = on->get_node("Y");
-    P1C1_REQUIRE(y.is_output(), "r1 is not a network output");
-    P1C1_REQUIRE(!y.get_users().empty(), "r1 has no user: the duplicate reorder r2 was not merged into it");
-    P1C1_REQUIRE(y.can_be_optimized() && y.as<reorder>().requires_reinterpret(), "r1 is not a can_be_optimized + requires_reinterpret view");
-    P1C1_REQUIRE(Y.get_users().size() == 1, "Y has more than one user");
-    P1C1_REQUIRE(on->get_node("R").is_pool_class_root(), "the sum class of R was not promoted");
+    SUM_POOL_REQUIRE(y.is_output(), "r1 is not a network output");
+    SUM_POOL_REQUIRE(!y.get_users().empty(), "r1 has no user: the duplicate reorder r2 was not merged into it");
+    SUM_POOL_REQUIRE(y.can_be_optimized() && y.as<reorder>().requires_reinterpret(), "r1 is not a can_be_optimized + requires_reinterpret view");
+    SUM_POOL_REQUIRE(Y.get_users().size() == 1, "Y has more than one user");
+    SUM_POOL_REQUIRE(on->get_node("R").is_pool_class_root(), "the sum class of R was not promoted");
     auto& R = on->get_node("R");
-    P1C1_REQUIRE(R.get_output_layout(0).bytes_count() == Y.get_output_layout(0).bytes_count(), "R and Y differ in size");
-    P1C1_REQUIRE(!off->get_node("R").has_memory_dependency(off->get_node("Y").get_unique_id()), "the LEGACY restriction of R already contains Y (the gap is not present)");
-    EXPECT_TRUE(has_restriction(R, Y)) << "L3 step (5): the owner Y of the output view r1 must enter R(R)";
+    SUM_POOL_REQUIRE(R.get_output_layout(0).bytes_count() == Y.get_output_layout(0).bytes_count(), "R and Y differ in size");
+    SUM_POOL_REQUIRE(!off->get_node("R").has_memory_dependency(off->get_node("Y").get_unique_id()), "the LEGACY restriction of R already contains Y (the gap is not present)");
+    EXPECT_TRUE(has_restriction(R, Y)) << "view-owner closure step: the owner Y of the output view r1 must enter R(R)";
     EXPECT_TRUE(has_restriction(Y, R)) << "... and R must enter R(Y)";
     network n_on(on, 0), n_off(off, 0);
     const auto o_on = run_real(n_on, eng, g_on);
@@ -1962,57 +1962,57 @@ TEST(sum_root_pool_p1c1_onednn, C_19_output_view_owner_before_sum_root_never_sha
     EXPECT_TRUE(sum_lifetime_violations(n_on).empty());
 }
 
-// C-11: B4' is discriminating: a writer carrying a class route, or a dependency / owner of a writer that is a class member, is reported; the promoted
+// The structured assertion is discriminating: a writer carrying a class route, or a dependency / owner of a writer that is a class member, is reported; the promoted
 // root of the writer's own class is allowed.
-TEST(sum_root_pool_p1c1_onednn, C_11_b4_prime_detects_writer_with_class_route) {
-    P1C0_SKIP_IF_NO_IMMAD();
+TEST(sum_root_pool_onednn, structured_assertion_detects_writer_with_class_route) {
+    SUM_POOL_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto g = chain2_graph(eng, view_kind::none, false);
     auto prog = build_real(eng, g, true);
-    P1C1_REQUIRE(count_formed_writers(*prog, g) == 2, "both oneDNN sums must form");
+    SUM_POOL_REQUIRE(count_formed_writers(*prog, g) == 2, "both oneDNN sums must form");
     ASSERT_TRUE(prog->get_node("O").is_pool_class_root());
-    ASSERT_EQ(class_level::check_b4_prime(*prog), "") << "the dependency of W1 is the promoted root of its own class: allowed";
+    ASSERT_EQ(class_level::check_promoted_class_state(*prog), "") << "the dependency of W1 is the promoted root of its own class: allowed";
     auto& W1 = prog->get_node("W1");
     auto& W2 = prog->get_node("W2");
     {   // the writer becomes a zero allocation member
         W1.set_alias_pool_root_uid(static_cast<uint32_t>(prog->get_node("O").get_unique_id()));
-        EXPECT_NE(class_level::check_b4_prime(*prog), "");
+        EXPECT_NE(class_level::check_promoted_class_state(*prog), "");
         W1.set_alias_pool_root_uid(program_node::invalid_alias_pool_root_uid);
-        EXPECT_EQ(class_level::check_b4_prime(*prog), "");
+        EXPECT_EQ(class_level::check_promoted_class_state(*prog), "");
     }
     {   // the writer becomes a pool root
         W2.set_pool_class_root(true);
         W2.can_share_buffer(true);
-        EXPECT_NE(class_level::check_b4_prime(*prog), "");
+        EXPECT_NE(class_level::check_promoted_class_state(*prog), "");
         W2.set_pool_class_root(false);
         W2.can_share_buffer(false);
-        EXPECT_EQ(class_level::check_b4_prime(*prog), "");
+        EXPECT_EQ(class_level::check_promoted_class_state(*prog), "");
     }
     {   // W2 depends on W1 (not a class root): a class route on the dependency is reported
         W1.set_pool_class_root(true);
         W1.can_share_buffer(true);
-        EXPECT_NE(class_level::check_b4_prime(*prog), "");
+        EXPECT_NE(class_level::check_promoted_class_state(*prog), "");
         W1.set_pool_class_root(false);
         W1.can_share_buffer(false);
-        EXPECT_EQ(class_level::check_b4_prime(*prog), "");
+        EXPECT_EQ(class_level::check_promoted_class_state(*prog), "");
     }
     {   // a promoted root that is not shareable
         auto& O = prog->get_node("O");
         O.can_share_buffer(false);
-        EXPECT_NE(class_level::check_b4_prime(*prog), "");
+        EXPECT_NE(class_level::check_promoted_class_state(*prog), "");
         O.can_share_buffer(true);
-        EXPECT_EQ(class_level::check_b4_prime(*prog), "");
+        EXPECT_EQ(class_level::check_promoted_class_state(*prog), "");
     }
 }
 
-// C-12: the flags of a promoted sum class survive the model cache; the import does not re-run the generator; the version is unchanged (3).
-TEST(sum_root_pool_p1c1_onednn, C_12_cache_round_trip) {
-    P1C0_SKIP_IF_NO_IMMAD();
-    EXPECT_EQ(ov::intel_gpu::CompiledModel::runtime_requirements_version, 5u) << "P1-C-1 adds no serialized field: the version stays at the pool-flag value";
+// the flags of a promoted sum class survive the model cache; the import does not re-run the generator; the version is unchanged (3).
+TEST(sum_root_pool_onednn, cache_round_trip) {
+    SUM_POOL_SKIP_IF_NO_IMMAD();
+    EXPECT_EQ(ov::intel_gpu::CompiledModel::runtime_requirements_version, 5u) << "the sum root pool adds no serialized field: the version stays at the pool-flag value";
     auto& eng = get_test_engine();
     auto g = chain2_graph(eng, view_kind::none, true);
     auto prog = build_real(eng, g, true);
-    P1C1_REQUIRE(count_formed_writers(*prog, g) == 2, "both oneDNN sums must form");
+    SUM_POOL_REQUIRE(count_formed_writers(*prog, g) == 2, "both oneDNN sums must form");
     ASSERT_EQ(pool_roots(*prog).size(), 1u);
     cldnn::membuf mem_buf;
     {
@@ -2044,50 +2044,50 @@ TEST(sum_root_pool_p1c1_onednn, C_12_cache_round_trip) {
     EXPECT_EQ(buf_of(net, "W1"), buf_of(net, "O"));
 }
 
-// C-13: the sum writes into a crop of the root. Through the pipeline the crop stays a compute node (the root of the class is V itself, not O), so there is
+// the sum writes into a crop of the root. Through the pipeline the crop stays a compute node (the root of the class is V itself, not O), so there is
 // no static can_be_optimized crop view of a class root to test: SKIP when V is not an in-place view. (A crop that is a settled view is covered at the
-// engine level by the F4/F6 tests; P1-C-1 itself treats such a member as MUST_VIEW and L1S-4 admits it.)
-TEST(sum_root_pool_p1c1_onednn, C_13_sum_into_crop_view_of_root) {
-    P1C0_SKIP_IF_NO_IMMAD();
+// engine level by the in-place conflict tests; the sum root pool itself treats such a member as MUST_VIEW and admits it.)
+TEST(sum_root_pool_onednn, sum_into_crop_view_of_root) {
+    SUM_POOL_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto g = chain2_graph(eng, view_kind::cropped, false);
     auto prog = build_real(eng, g, true);
-    P1C1_REQUIRE(count_formed_writers(*prog, g) == 2, "both oneDNN sums must form");
-    P1C1_REQUIRE(prog->get_node("V").can_be_optimized(), "the crop V is a compute node (not an in-place view of O): no crop view of the root to test");
+    SUM_POOL_REQUIRE(count_formed_writers(*prog, g) == 2, "both oneDNN sums must form");
+    SUM_POOL_REQUIRE(prog->get_node("V").can_be_optimized(), "the crop V is a compute node (not an in-place view of O): no crop view of the root to test");
     EXPECT_TRUE(prog->get_node("O").is_pool_class_root());
-    EXPECT_EQ(class_level::check_b4_prime(*prog), "");
+    EXPECT_EQ(class_level::check_promoted_class_state(*prog), "");
 }
 
-// C-14: the estimate (program::get_estimated_device_mem_usage) differs between the two configurations; the exact relation is measured and reported.
-TEST(sum_root_pool_p1c1_onednn, C_14_estimate_differs_by_promoted_roots) {
+// the estimate (program::get_estimated_device_mem_usage) differs between the two configurations; the exact relation is measured and reported.
+TEST(sum_root_pool_onednn, estimate_differs_by_promoted_roots) {
     SKIP_IF_SUM_ROOT_POOL_ENV_FORCED();
-    P1C0_SKIP_IF_NO_IMMAD();
+    SUM_POOL_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto g_on = chain2_graph(eng, view_kind::none, true);
     auto g_off = chain2_graph(eng, view_kind::none, true);
     auto prog_on = build_real(eng, g_on, true);
     auto prog_off = build_real(eng, g_off, false);
-    P1C1_REQUIRE(count_formed_writers(*prog_on, g_on) == 2, "both oneDNN sums must form");
+    SUM_POOL_REQUIRE(count_formed_writers(*prog_on, g_on) == 2, "both oneDNN sums must form");
     const int64_t root_bytes = static_cast<int64_t>(prog_on->get_node("O").get_output_layout().bytes_count());
     const auto e_on = prog_on->get_estimated_device_mem_usage();
     const auto e_off = prog_off->get_estimated_device_mem_usage();
-    std::cout << "[C-14] estimate on=" << e_on.second << " off=" << e_off.second << " diff=" << (e_on.second - e_off.second) << " root_bytes=" << root_bytes << "\n";
+    std::cout << "estimate on=" << e_on.second << " off=" << e_off.second << " diff=" << (e_on.second - e_off.second) << " root_bytes=" << root_bytes << "\n";
     ASSERT_GE(e_on.second, 0);
     ASSERT_GE(e_off.second, 0);
     // the base rule keeps a chain root that owns its buffer in the pool (estimated as a pool allocation in both modes): the estimate does not change
     EXPECT_EQ(e_off.second, e_on.second) << "root bytes " << root_bytes;
 }
 
-// C-15: the root is the first poolable node of the graph (the first compute node after the inputs): lock the behaviour.
-TEST(sum_root_pool_p1c1_onednn, C_15_root_is_first_poolable_node) {
+// the root is the first poolable node of the graph (the first compute node after the inputs): lock the behaviour.
+TEST(sum_root_pool_onednn, root_is_first_poolable_node) {
     SKIP_IF_SUM_ROOT_POOL_ENV_FORCED();
-    P1C0_SKIP_IF_NO_IMMAD();
+    SUM_POOL_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto g_on = chain_graph(eng);
     auto g_off = chain_graph(eng);
     auto on = build_real(eng, g_on, true);
     auto off = build_real(eng, g_off, false);
-    P1C1_REQUIRE(count_formed_writers(*on, g_on) == 1, "the sum of p must form");
+    SUM_POOL_REQUIRE(count_formed_writers(*on, g_on) == 1, "the sum of p must form");
     const program_node* first = nullptr;
     for (auto* n : on->get_processing_order()) {
         if (!n->is_type<data>() && !n->is_type<input_layout>() && n->may_use_mempool()) {
@@ -2104,14 +2104,14 @@ TEST(sum_root_pool_p1c1_onednn, C_15_root_is_first_poolable_node) {
     EXPECT_TRUE(sum_lifetime_violations(n_on).empty());
 }
 
-// C-17: with the switch on the frozen post-op list, the writers and the routes stay consistent after a 1a downgrade (the divergence only ever
+// with the switch on the frozen post-op list, the writers and the routes stay consistent after a conflict resolution downgrade (the divergence only ever
 // downgrades); every surviving frozen sum names the writer that routes DIRECT.
-TEST(sum_root_pool_p1c1_onednn, C_17_f5_consistency_with_the_switch_on) {
-    P1C0_SKIP_IF_NO_IMMAD();
+TEST(sum_root_pool_onednn, frozen_post_ops_consistency_with_the_switch_on) {
+    SUM_POOL_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto g = chain_mid_graph(eng);
     auto prog = build_real(eng, g, true);
-    P1C1_REQUIRE(prog->get_inplace_conflict_report() != nullptr && prog->get_inplace_conflict_report()->entries.size() == 1, "expected exactly one 1a downgrade");
+    SUM_POOL_REQUIRE(prog->get_inplace_conflict_report() != nullptr && prog->get_inplace_conflict_report()->entries.size() == 1, "expected exactly one conflict resolution downgrade");
     for (auto* n : prog->get_processing_order()) {
         if (n->is_dynamic()) {
             continue;
@@ -2125,26 +2125,26 @@ TEST(sum_root_pool_p1c1_onednn, C_17_f5_consistency_with_the_switch_on) {
             EXPECT_FALSE(n->can_share_buffer()) << n->id();
         }
     }
-    EXPECT_EQ(class_level::check_b4_prime(*prog), "");
+    EXPECT_EQ(class_level::check_promoted_class_state(*prog), "");
 }
 
-// C-18 (T-OOOQ): requesting out_of_order with oneDNN enabled is forced to in_order; the sum root pool then behaves as in_order. A genuine
+// requesting out_of_order with oneDNN enabled is forced to in_order; the sum root pool then behaves as in_order. A genuine
 // out_of_order queue (use_onednn(false)) is covered by C0-4 (bit identical).
-TEST(sum_root_pool_p1c1_onednn, C_18_onednn_requested_oooq_is_forced_in_order) {
-    P1C0_SKIP_IF_NO_IMMAD();
+TEST(sum_root_pool_onednn, onednn_requested_oooq_is_forced_in_order) {
+    SUM_POOL_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto g = chain2_graph(eng, view_kind::none, false);
     auto cfg = real_cfg(eng, g, true);
     cfg.set_property(ov::intel_gpu::queue_type(QueueTypes::out_of_order));
     auto prog = program::build_program(eng, g.t, cfg, false, false);
     ASSERT_EQ(prog->get_config().get_queue_type(), QueueTypes::in_order) << "oneDNN forces in_order (T-OOOQ)";
-    P1C1_REQUIRE(count_formed_writers(*prog, g) == 2, "both oneDNN sums must form");
+    SUM_POOL_REQUIRE(count_formed_writers(*prog, g) == 2, "both oneDNN sums must form");
     EXPECT_EQ(pool_roots(*prog).size(), 1u) << "behaves exactly as the in_order request";
 }
 
-// C-20: two sum classes whose lifetimes intersect (two independent chains read in the same step) never share a block; the cross-class closure holds.
-TEST(sum_root_pool_p1c1_onednn, C_20_two_intersecting_sum_classes) {
-    P1C0_SKIP_IF_NO_IMMAD();
+// two sum classes whose lifetimes intersect (two independent chains read in the same step) never share a block; the cross-class closure holds.
+TEST(sum_root_pool_onednn, two_intersecting_sum_classes) {
+    SUM_POOL_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto make = [&] {
         fc_graph g;
@@ -2170,11 +2170,11 @@ TEST(sum_root_pool_p1c1_onednn, C_20_two_intersecting_sum_classes) {
     auto g_off = make();
     auto on = build_real(eng, g_on, true);
     auto off = build_real(eng, g_off, false);
-    P1C1_REQUIRE(count_formed_writers(*on, g_on) == 2, "both oneDNN sums must form");
-    P1C1_REQUIRE(pool_roots(*on).size() == 2, "both classes must be promoted");
+    SUM_POOL_REQUIRE(count_formed_writers(*on, g_on) == 2, "both oneDNN sums must form");
+    SUM_POOL_REQUIRE(pool_roots(*on).size() == 2, "both classes must be promoted");
     auto& RA = on->get_node("RA");
     auto& RB = on->get_node("RB");
-    EXPECT_TRUE(has_restriction(RA, RB) && has_restriction(RB, RA)) << "intersecting classes restrict each other in both directions (I-B1 across classes)";
+    EXPECT_TRUE(has_restriction(RA, RB) && has_restriction(RB, RA)) << "intersecting classes restrict each other in both directions (two-way closure across classes)";
     network n_on(on, 0), n_off(off, 0);
     const auto o_on = run_real(n_on, eng, g_on);
     EXPECT_EQ(o_on, run_real(n_off, eng, g_off));

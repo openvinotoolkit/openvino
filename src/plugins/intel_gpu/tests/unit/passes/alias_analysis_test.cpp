@@ -2,12 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-// Phase 0.5a: alias_analysis engine core and the defect B transition marking in basic_memory_dependencies.
+// alias_analysis engine core and the owner marking of a sum chain root that goes through an in-place concat holder (basic_memory_dependencies).
 // Two kinds of graphs are used:
 //   * "hand" graphs: built with no_optimizations, the can_be_optimized / runtime_skippable / output / preferred impl flags are set by the
 //     test itself. They exercise the engine as a pure function of node flags, without depending on any optimization pass;
 //   * "pipeline" graphs: built by the regular program::build_program(), the flags come from the real passes. Used for the wiring in
-//     prepare_memory_dependencies, the recursion-consistency check (A13) and the neutrality check (A14).
+//     prepare_memory_dependencies, the recursion-consistency check and the neutrality check.
 // Tests that need a oneDNN in-place writer are GTEST_SKIPped without supports_immad (a SKIP counts as "not covered").
 
 #include "test_utils.h"
@@ -158,16 +158,16 @@ topology chain_topology() {
     return t;
 }
 
-// in1 -> P1 --+
+// in1 -> pred1 --+
 //             C (axis 1) -> O
-// in2 -> P2 --+
+// in2 -> pred2 --+
 topology concat_topology(const layout& in_l = f32_l(), data_types dt = data_types::f32) {
     topology t;
     t.add(input_layout("in1", in_l));
     t.add(input_layout("in2", in_l));
-    t.add(activation("P1", input_info("in1"), activation_func::relu));
-    t.add(activation("P2", input_info("in2"), activation_func::abs));
-    t.add(concatenation("C", {input_info("P1"), input_info("P2")}, 1, dt));
+    t.add(activation("pred1", input_info("in1"), activation_func::relu));
+    t.add(activation("pred2", input_info("in2"), activation_func::abs));
+    t.add(concatenation("C", {input_info("pred1"), input_info("pred2")}, 1, dt));
     t.add(activation("O", input_info("C"), activation_func::abs));
     return t;
 }
@@ -177,9 +177,9 @@ topology pipeline_concat_topology() {
     topology t;
     t.add(input_layout("in1", layout{ov::PartialShape{1, 16, 8, 8}, data_types::f32, format::bfyx}));
     t.add(input_layout("in2", layout{ov::PartialShape{1, 16, 8, 8}, data_types::f32, format::bfyx}));
-    t.add(reorder("P1", input_info("in1"), format::bfyx, data_types::f16));
-    t.add(reorder("P2", input_info("in2"), format::bfyx, data_types::f16));
-    t.add(concatenation("C", {input_info("P1"), input_info("P2")}, 1));
+    t.add(reorder("pred1", input_info("in1"), format::bfyx, data_types::f16));
+    t.add(reorder("pred2", input_info("in2"), format::bfyx, data_types::f16));
+    t.add(concatenation("C", {input_info("pred1"), input_info("pred2")}, 1));
     t.add(reorder("out", input_info("C"), format::bfyx, data_types::f32));
     // an independent sibling branch
     t.add(input_layout("in3", layout{ov::PartialShape{1, 16, 8, 8}, data_types::f32, format::bfyx}));
@@ -270,7 +270,7 @@ std::string diff_snapshot(const snapshot& a, const snapshot& b) {
 enum class pmd_mode { none, legacy_only, full };
 
 // Same stages as program::build_program(), then prepare_memory_dependencies either completely (with the alias_analysis build), or as
-// the three legacy passes only. NOTE: legacy_only runs the CURRENT basic_memory_dependencies (including the defect B owner mark), so it is
+// the three legacy passes only. NOTE: legacy_only runs the CURRENT basic_memory_dependencies (including the owner mark through an in-place concat holder), so it is
 // NOT the HEAD behaviour. It only isolates the alias_analysis::build call (pure read) from the rest of prepare_memory_dependencies.
 // pmd_mode::none stops before any dependency pass and is the base for the HEAD re-implementation below.
 program::ptr build_to_pmd(engine& eng, const topology& t, const ExecutionConfig& cfg, pmd_mode mode) {
@@ -293,7 +293,7 @@ program::ptr build_to_pmd(engine& eng, const topology& t, const ExecutionConfig&
 
 // ONLY VALID FOR GRAPHS WITHOUT stateless_kv: it re-implements the sum branch of HEAD basic_memory_dependencies and not its stateless_kv
 // marking (HEAD bmd :49-56).
-// Re-implementation of the HEAD sum walk of basic_memory_dependencies (before the defect B transition): for each in-place sum writer W
+// Re-implementation of the original sum walk of basic_memory_dependencies (before the owner mark through an in-place concat holder was added): for each in-place sum writer W
 // with addend dependency E: W itself and the node reached by `root = E; while (root->cbo && has deps) root = root->dep(0)`.
 std::set<std::string> head_sum_marks(program& prog) {
     std::set<std::string> marked;
@@ -340,9 +340,9 @@ std::set<std::string> non_shareable_set(program& prog) {
     return r;
 }
 
-// Defect B transition against HEAD: H = flags before bmd (pbf, defaults) + the HEAD sum walk; F = flags after the full PMD.
+// Owner-mark transition against HEAD: H = flags before bmd (pbf, defaults) + the HEAD sum walk; F = flags after the full PMD.
 // Asserts H subset of F and F \ H == expected, every node of F \ H being a static cbo non-rs node (bypasses the pool anyway).
-void expect_defect_b_flag_diff(engine& eng, const topology& t, const ExecutionConfig& cfg, const std::set<std::string>& expected, const std::string& tag) {
+void expect_owner_mark_flag_diff(engine& eng, const topology& t, const ExecutionConfig& cfg, const std::set<std::string>& expected, const std::string& tag) {
     auto base = build_to_pmd(eng, t, cfg, pmd_mode::none);
     std::set<std::string> head = non_shareable_set(*base);
     for (const auto& id : head_sum_marks(*base)) {
@@ -352,7 +352,7 @@ void expect_defect_b_flag_diff(engine& eng, const topology& t, const ExecutionCo
     const auto after = non_shareable_set(*full);
     const bool sum_pool = class_level::sum_root_pool_active(*full);
     for (const auto& id : head) {
-        // P1-C: a promoted sum chain root is deliberately shareable (pool class root); that is the one allowed loss of a HEAD mark
+        // A promoted sum chain root is deliberately shareable (pool class root); that is the one allowed loss of a legacy mark
         if (sum_pool && full->get_node(id).is_pool_class_root()) {
             EXPECT_TRUE(full->get_node(id).can_share_buffer()) << tag << ": promoted root " << id;
             continue;
@@ -390,9 +390,9 @@ program::ptr roundtrip(engine& eng, program& prog, const ExecutionConfig& cfg) {
 }  // namespace
 
 // ==============================================================================================================================
-// A1. conv -> reshape(cbo) -> reorder(cbo): one class, root is the producer, MUST_VIEW members, no fallback.
+// conv -> reshape(cbo) -> reorder(cbo): one class, root is the producer, MUST_VIEW members, no fallback.
 // ==============================================================================================================================
-TEST(alias_analysis, A1_view_chain_one_class_root_is_producer) {
+TEST(alias_analysis, view_chain_one_class_root_is_producer) {
     auto& eng = get_test_engine();
     auto prog = make_hand(eng, chain_topology(), {"O"});
     prog->get_node("R").can_be_optimized(true);
@@ -418,9 +418,9 @@ TEST(alias_analysis, A1_view_chain_one_class_root_is_producer) {
 }
 
 // ==============================================================================================================================
-// A2. static in-place concat: the holder is the root, predecessors are MUST_SUBREGION slots, no fallback.
+// static in-place concat: the holder is the root, predecessors are MUST_SUBREGION slots, no fallback.
 // ==============================================================================================================================
-TEST(alias_analysis, A2_static_concat_hand) {
+TEST(alias_analysis, static_concat_hand) {
     auto& eng = get_test_engine();
     auto prog = make_hand(eng, concat_topology(), {"O"});
     prog->get_node("C").can_be_optimized(true);
@@ -429,8 +429,8 @@ TEST(alias_analysis, A2_static_concat_hand) {
     EXPECT_EQ(c->root_node, &prog->get_node("C")) << dump_aa(aa);
     ASSERT_EQ(c->members.size(), 3u) << dump_aa(aa);
     EXPECT_KIND(c, prog, "C", alias_kind::NONE, offset_tag::ZERO, alias_role::allocator);
-    EXPECT_KIND(c, prog, "P1", alias_kind::MUST_SUBREGION, offset_tag::LAYOUT_PADDING, alias_role::zero_alloc_member);
-    EXPECT_KIND(c, prog, "P2", alias_kind::MUST_SUBREGION, offset_tag::LAYOUT_PADDING, alias_role::zero_alloc_member);
+    EXPECT_KIND(c, prog, "pred1", alias_kind::MUST_SUBREGION, offset_tag::LAYOUT_PADDING, alias_role::zero_alloc_member);
+    EXPECT_KIND(c, prog, "pred2", alias_kind::MUST_SUBREGION, offset_tag::LAYOUT_PADDING, alias_role::zero_alloc_member);
     EXPECT_EQ(c->fallback, 0u) << dump_aa(aa);
     EXPECT_EQ(c->get_placement(), placement::POOL);
     ASSERT_EQ(c->readers.size(), 1u);
@@ -438,7 +438,7 @@ TEST(alias_analysis, A2_static_concat_hand) {
 }
 
 // The same through the real passes: the wiring in prepare_memory_dependencies publishes the engine on the program.
-TEST(alias_analysis, A2_static_concat_pipeline_and_program_wiring) {
+TEST(alias_analysis, static_concat_pipeline_and_program_wiring) {
     auto& eng = get_test_engine();
     auto prog = program::build_program(eng, pipeline_concat_topology(), make_cfg(eng, QueueTypes::in_order, true));
     const auto* aa_ptr = prog->get_alias_analysis();
@@ -448,26 +448,26 @@ TEST(alias_analysis, A2_static_concat_pipeline_and_program_wiring) {
     ASSERT_TRUE(prog->get_node("C").can_be_optimized()) << "precondition: C is an in-place concat\n" << dump_flags(*prog);
     GET_CLASS(c, aa, prog, "C");
     EXPECT_EQ(c->root_node, &prog->get_node("C")) << dump_aa(aa);
-    EXPECT_KIND(c, prog, "P1", alias_kind::MUST_SUBREGION, offset_tag::LAYOUT_PADDING, alias_role::zero_alloc_member);
-    EXPECT_KIND(c, prog, "P2", alias_kind::MUST_SUBREGION, offset_tag::LAYOUT_PADDING, alias_role::zero_alloc_member);
+    EXPECT_KIND(c, prog, "pred1", alias_kind::MUST_SUBREGION, offset_tag::LAYOUT_PADDING, alias_role::zero_alloc_member);
+    EXPECT_KIND(c, prog, "pred2", alias_kind::MUST_SUBREGION, offset_tag::LAYOUT_PADDING, alias_role::zero_alloc_member);
     EXPECT_EQ(c->fallback, 0u) << dump_aa(aa);
     EXPECT_EQ(c->get_placement(), placement::POOL);
 }
 
 // ==============================================================================================================================
-// A3. cascaded concat: the outer holder is the root, the inner concat is a slot of it (a concat predecessor that is a concat is allowed).
+// cascaded concat: the outer holder is the root, the inner concat is a slot of it (a concat predecessor that is a concat is allowed).
 // ==============================================================================================================================
-TEST(alias_analysis, A3_cascaded_concat_root_is_outer) {
+TEST(alias_analysis, cascaded_concat_root_is_outer) {
     auto& eng = get_test_engine();
     topology t;
     t.add(input_layout("in1", f32_l()));
     t.add(input_layout("in2", f32_l()));
     t.add(input_layout("in3", f32_l()));
-    t.add(activation("P1", input_info("in1"), activation_func::relu));
-    t.add(activation("P2", input_info("in2"), activation_func::abs));
-    t.add(activation("P3", input_info("in3"), activation_func::relu));
-    t.add(concatenation("C1", {input_info("P1"), input_info("P2")}, 1));
-    t.add(concatenation("C2", {input_info("C1"), input_info("P3")}, 1));
+    t.add(activation("pred1", input_info("in1"), activation_func::relu));
+    t.add(activation("pred2", input_info("in2"), activation_func::abs));
+    t.add(activation("pred3", input_info("in3"), activation_func::relu));
+    t.add(concatenation("C1", {input_info("pred1"), input_info("pred2")}, 1));
+    t.add(concatenation("C2", {input_info("C1"), input_info("pred3")}, 1));
     t.add(activation("O", input_info("C2"), activation_func::abs));
     auto prog = make_hand(eng, t, {"O"});
     prog->get_node("C1").can_be_optimized(true);
@@ -477,22 +477,22 @@ TEST(alias_analysis, A3_cascaded_concat_root_is_outer) {
     EXPECT_EQ(c->root_node, &prog->get_node("C2")) << dump_aa(aa);
     ASSERT_EQ(c->members.size(), 5u) << dump_aa(aa);
     EXPECT_KIND(c, prog, "C1", alias_kind::MUST_SUBREGION, offset_tag::LAYOUT_PADDING, alias_role::zero_alloc_member);
-    EXPECT_KIND(c, prog, "P1", alias_kind::MUST_SUBREGION, offset_tag::LAYOUT_PADDING, alias_role::zero_alloc_member);
-    EXPECT_KIND(c, prog, "P3", alias_kind::MUST_SUBREGION, offset_tag::LAYOUT_PADDING, alias_role::zero_alloc_member);
+    EXPECT_KIND(c, prog, "pred1", alias_kind::MUST_SUBREGION, offset_tag::LAYOUT_PADDING, alias_role::zero_alloc_member);
+    EXPECT_KIND(c, prog, "pred3", alias_kind::MUST_SUBREGION, offset_tag::LAYOUT_PADDING, alias_role::zero_alloc_member);
     EXPECT_EQ(c->fallback, 0u) << "cascaded concat must not be a role conflict\n" << dump_aa(aa);
 }
 
 // ==============================================================================================================================
-// A4. dynamic runtime-skippable concat / view: MAY kinds, RUNTIME offsets, role may_allocate_member.
+// dynamic runtime-skippable concat / view: MAY kinds, RUNTIME offsets, role may_allocate_member.
 // ==============================================================================================================================
-TEST(alias_analysis, A4_dynamic_runtime_skippable_kinds_are_may) {
+TEST(alias_analysis, dynamic_runtime_skippable_kinds_are_may) {
     auto& eng = get_test_engine();
     topology t;
     t.add(input_layout("in1", layout{ov::PartialShape::dynamic(4), data_types::f32, format::bfyx}));
     t.add(input_layout("in2", layout{ov::PartialShape::dynamic(4), data_types::f32, format::bfyx}));
-    t.add(reorder("P1", input_info("in1"), format::bfyx, data_types::f16));
-    t.add(reorder("P2", input_info("in2"), format::bfyx, data_types::f16));
-    t.add(concatenation("C", {input_info("P1"), input_info("P2")}, 1));
+    t.add(reorder("pred1", input_info("in1"), format::bfyx, data_types::f16));
+    t.add(reorder("pred2", input_info("in2"), format::bfyx, data_types::f16));
+    t.add(concatenation("C", {input_info("pred1"), input_info("pred2")}, 1));
     t.add(activation("R", input_info("C"), activation_func::abs));
     t.add(reorder("O", input_info("R"), format::bfyx, data_types::f32));
     auto prog = make_hand(eng, t, {"O"});
@@ -503,17 +503,17 @@ TEST(alias_analysis, A4_dynamic_runtime_skippable_kinds_are_may) {
     auto aa = alias_analysis::build(*prog);
     GET_CLASS(c, aa, prog, "C");
     EXPECT_EQ(c->root_node, &prog->get_node("C")) << dump_aa(aa);
-    EXPECT_KIND(c, prog, "P1", alias_kind::MAY_SUBREGION, offset_tag::RUNTIME, alias_role::may_allocate_member);
-    EXPECT_KIND(c, prog, "P2", alias_kind::MAY_SUBREGION, offset_tag::RUNTIME, alias_role::may_allocate_member);
+    EXPECT_KIND(c, prog, "pred1", alias_kind::MAY_SUBREGION, offset_tag::RUNTIME, alias_role::may_allocate_member);
+    EXPECT_KIND(c, prog, "pred2", alias_kind::MAY_SUBREGION, offset_tag::RUNTIME, alias_role::may_allocate_member);
     EXPECT_KIND(c, prog, "R", alias_kind::MAY_VIEW, offset_tag::ZERO, alias_role::may_allocate_member);
     EXPECT_EQ(c->fallback & (fb_oooq | fb_role_conflict | fb_nonzero_port_root | fb_internal_net | fb_body_ctrl_flow | fb_shape_of), 0u)
         << dump_aa(aa);
 }
 
 // ==============================================================================================================================
-// A5. crop (cbo) is a view of its producer: the producer is the root (the holder of a Crop is the producer).
+// crop (cbo) is a view of its producer: the producer is the root (the holder of a Crop is the producer).
 // ==============================================================================================================================
-TEST(alias_analysis, A5_crop_root_is_producer) {
+TEST(alias_analysis, crop_root_is_producer) {
     auto& eng = get_test_engine();
     topology t;
     t.add(input_layout("in", f32_l(ov::PartialShape{1, 16, 8, 8})));
@@ -532,9 +532,9 @@ TEST(alias_analysis, A5_crop_root_is_producer) {
 }
 
 // ==============================================================================================================================
-// A8. fallback reasons and domain reasons, one by one.
+// fallback reasons and domain reasons, one by one.
 // ==============================================================================================================================
-TEST(alias_analysis, A8a_oooq_every_class_has_fb_oooq) {
+TEST(alias_analysis, oooq_every_class_has_fb_oooq) {
     auto& eng = get_test_engine();
     auto prog_io = make_hand(eng, chain_topology(), {"O"}, QueueTypes::in_order);
     ASSERT_EQ(prog_io->get_config().get_queue_type(), QueueTypes::in_order);
@@ -555,7 +555,7 @@ TEST(alias_analysis, A8a_oooq_every_class_has_fb_oooq) {
     }
 }
 
-TEST(alias_analysis, A8b_cpu_member_static) {
+TEST(alias_analysis, cpu_member_static) {
     auto& eng = get_test_engine();
     auto prog = make_hand(eng, chain_topology(), {"O"});
     prog->get_node("R").can_be_optimized(true);
@@ -567,7 +567,7 @@ TEST(alias_analysis, A8b_cpu_member_static) {
     EXPECT_EQ(c->get_placement(), placement::LEGACY);
 }
 
-TEST(alias_analysis, A8c_cpu_reader_static) {
+TEST(alias_analysis, cpu_reader_static) {
     auto& eng = get_test_engine();
     auto prog = make_hand(eng, chain_topology(), {"O"});
     prog->get_node("R").can_be_optimized(true);
@@ -580,7 +580,7 @@ TEST(alias_analysis, A8c_cpu_reader_static) {
     EXPECT_EQ(c->get_placement(), placement::LEGACY);
 }
 
-TEST(alias_analysis, A8d_shape_of_reader_is_skipped_but_falls_back) {
+TEST(alias_analysis, shape_of_reader_is_skipped_but_falls_back) {
     auto& eng = get_test_engine();
     topology t = chain_topology();
     t.add(shape_of("S", input_info("P"), data_types::i32));
@@ -595,7 +595,7 @@ TEST(alias_analysis, A8d_shape_of_reader_is_skipped_but_falls_back) {
     EXPECT_EQ(c->get_placement(), placement::LEGACY);
 }
 
-TEST(alias_analysis, A8e_output_member_is_user_output_domain) {
+TEST(alias_analysis, output_member_is_user_output_domain) {
     auto& eng = get_test_engine();
     auto prog = make_hand(eng, chain_topology(), {"O"});
     prog->get_node("R").can_be_optimized(true);
@@ -607,7 +607,7 @@ TEST(alias_analysis, A8e_output_member_is_user_output_domain) {
     EXPECT_EQ(c->get_placement(), placement::OUTPUT_DOMAIN);
 }
 
-TEST(alias_analysis, A8f_mutable_data_propagated_output) {
+TEST(alias_analysis, mutable_data_propagated_output) {
     auto& eng = get_test_engine();
     topology t;
     t.add(input_layout("in", f32_l()));
@@ -623,7 +623,7 @@ TEST(alias_analysis, A8f_mutable_data_propagated_output) {
     EXPECT_EQ(c->get_placement(), placement::OUTPUT_DOMAIN);
 }
 
-TEST(alias_analysis, A8g_input_layout_root_is_external) {
+TEST(alias_analysis, input_layout_root_is_external) {
     auto& eng = get_test_engine();
     topology t;
     t.add(input_layout("in", f32_l()));
@@ -640,7 +640,7 @@ TEST(alias_analysis, A8g_input_layout_root_is_external) {
     EXPECT_EQ(c->get_placement(), placement::EXTERNAL);
 }
 
-TEST(alias_analysis, A8h_read_value_and_assign_are_state) {
+TEST(alias_analysis, read_value_and_assign_are_state) {
     auto& eng = get_test_engine();
     topology t;
     t.add(input_layout("in", f32_l()));
@@ -658,7 +658,7 @@ TEST(alias_analysis, A8h_read_value_and_assign_are_state) {
     EXPECT_EQ(cas->get_placement(), placement::STATE) << dump_aa(aa);
 }
 
-TEST(alias_analysis, A8i_body_program_and_A8j_internal_program) {
+TEST(alias_analysis, body_program_and_internal_program) {
     auto& eng = get_test_engine();
     {
         auto prog = make_hand(eng, chain_topology(), {"O"}, QueueTypes::in_order, /*internal=*/false, /*body=*/true);
@@ -682,7 +682,7 @@ TEST(alias_analysis, A8i_body_program_and_A8j_internal_program) {
 
 // Dynamic nodes whose supported implementation set contains a CPU implementation are "maybe CPU" (has_impl_for probe); a static node
 // never gets fb_maybe_cpu.
-TEST(alias_analysis, A8k_dynamic_node_with_cpu_impl_is_maybe_cpu) {
+TEST(alias_analysis, dynamic_node_with_cpu_impl_is_maybe_cpu) {
     auto& eng = get_test_engine();
     topology t;
     t.add(input_layout("in", layout{ov::PartialShape::dynamic(4), data_types::f32, format::bfyx}));
@@ -713,7 +713,7 @@ TEST(alias_analysis, A8k_dynamic_node_with_cpu_impl_is_maybe_cpu) {
 
 // A primitive whose only CPU impl is static (non_max_suppression) is still maybe-CPU as a dynamic node: the runtime factory picks a static
 // impl per concrete shape. Not in a shape_of subgraph, so fb_maybe_cpu is the only reason.
-TEST(alias_analysis, A8l_dynamic_node_with_static_only_cpu_impl_is_maybe_cpu) {
+TEST(alias_analysis, dynamic_node_with_static_only_cpu_impl_is_maybe_cpu) {
     auto& eng = get_test_engine();
     topology t;
     t.add(input_layout("boxes", layout{ov::PartialShape{1, ov::Dimension::dynamic(), 4}, data_types::f32, format::bfyx}));
@@ -738,7 +738,7 @@ TEST(alias_analysis, A8l_dynamic_node_with_static_only_cpu_impl_is_maybe_cpu) {
 }
 
 // uid collision: two nodes with the same unique id (nodes created after compile_graph keep id 0 in real graphs).
-TEST(alias_analysis, A17_duplicate_uid_identity_lookup_is_exact) {
+TEST(alias_analysis, duplicate_uid_identity_lookup_is_exact) {
     auto& eng = get_test_engine();
     auto prog = make_hand(eng, chain_topology(), {"O"});
     prog->get_node("R").can_be_optimized(true);
@@ -763,8 +763,8 @@ TEST(alias_analysis, A17_duplicate_uid_identity_lookup_is_exact) {
     expect_identity_lookup_exact(*prog, aa);
 }
 
-// A21 (P1-B-S). uid level view of the collision data: a uid shared by two nodes is ambiguous (the first and the later tensor), others are not.
-TEST(alias_analysis, A21_uid_is_ambiguous_accessor) {
+// uid level view of the collision data: a uid shared by two nodes is ambiguous (the first and the later tensor), others are not.
+TEST(alias_analysis, uid_is_ambiguous_accessor) {
     auto& eng = get_test_engine();
     auto prog = make_hand(eng, chain_topology(), {"O"});
     prog->get_node("R").can_be_optimized(true);
@@ -786,7 +786,7 @@ TEST(alias_analysis, A21_uid_is_ambiguous_accessor) {
 
 // kv_cache: EVERY kv_cache has an alias edge to its input 0 (user decision 2026-11-20): MUST_VIEW (settled-view edge) when cbo, MAY_INPLACE
 // when not. The variable (read_value) class therefore contains the kv_cache and the readers of the kv_cache are readers of that class.
-TEST(alias_analysis, A18_kv_cache_cbo_and_non_cbo) {
+TEST(alias_analysis, kv_cache_cbo_and_non_cbo) {
     auto& eng = get_test_engine();
     auto make = [&]() {
         topology t;
@@ -849,13 +849,13 @@ topology kv_topology(bool state_dyn, const std::string& rv_variable, const std::
 }
 }  // namespace
 
-// K4: dynamic kv_cache. Sizes are unknown (no size check) and a read_value root is a persistent type (not an external root), so the kv class
+// Dynamic kv_cache. Sizes are unknown (no size check) and a read_value root is a persistent type (not an external root), so the kv class
 // has no role / size / port fallback. FINDING: the class is nevertheless LEGACY in practice, because read_value only has CPU implementations
 // (impls/cpu/read_value.cpp registers static and dynamic CPU impls only): the dynamic read_value is "maybe CPU" (fb_maybe_cpu), and a static
-// one with a selected impl is fb_cpu_impl. The STATE placement of a kv class is only reachable if the CPU rule is lifted; war_safe (0.5b / 1a)
+// one with a selected impl is fb_cpu_impl. The STATE placement of a kv class is only reachable if the CPU rule is lifted; war_safe
 // must therefore not assume that a STATE class is the only shape of a kv class, and must treat both STATE and CPU-fallback kv classes as
 // external-root / persistent-writer classes or return Unknown.
-TEST(alias_analysis, A18d_dynamic_kv_cache_class_is_persistent_and_only_maybe_cpu) {
+TEST(alias_analysis, dynamic_kv_cache_class_is_persistent_and_only_maybe_cpu) {
     auto& eng = get_test_engine();
     std::shared_ptr<program> prog;
     try {
@@ -874,8 +874,8 @@ TEST(alias_analysis, A18d_dynamic_kv_cache_class_is_persistent_and_only_maybe_cp
     EXPECT_EQ(c->get_placement(), placement::LEGACY) << dump_aa(aa);
 }
 
-// K1 negative: dependency 0 does not resolve to the read_value of the kv_cache's variable -> no in-place edge, class is a role conflict.
-TEST(alias_analysis, A18e_kv_cache_dep0_not_the_variable_read_value) {
+// Negative case: dependency 0 does not resolve to the read_value of the kv_cache's variable -> no in-place edge, class is a role conflict.
+TEST(alias_analysis, kv_cache_dep0_not_the_variable_read_value) {
     auto& eng = get_test_engine();
     for (const bool through_non_view : {true, false}) {
         std::shared_ptr<program> prog;
@@ -894,8 +894,8 @@ TEST(alias_analysis, A18e_kv_cache_dep0_not_the_variable_read_value) {
     }
 }
 
-// K2: a compressed kv_cache has state-memory outputs that the analysis does not model: all its ports are role conflicts.
-TEST(alias_analysis, A18f_compressed_kv_cache_is_conservative_fallback) {
+// A compressed kv_cache has state-memory outputs that the analysis does not model: all its ports are role conflicts.
+TEST(alias_analysis, compressed_kv_cache_is_conservative_fallback) {
     auto& eng = get_test_engine();
     std::shared_ptr<program> prog;
     try {
@@ -911,8 +911,8 @@ TEST(alias_analysis, A18f_compressed_kv_cache_is_conservative_fallback) {
     EXPECT_EQ(c->get_placement(), placement::LEGACY);
 }
 
-// K3: a kv_cache that is an in-place concat predecessor AND the in-place target of a variable: the slot provider must not hide the kv edge.
-TEST(alias_analysis, A18g_kv_cache_as_concat_slot_still_joins_variable_class) {
+// A kv_cache that is an in-place concat predecessor AND the in-place target of a variable: the slot provider must not hide the kv edge.
+TEST(alias_analysis, kv_cache_as_concat_slot_still_joins_variable_class) {
     auto& eng = get_test_engine();
     topology t = kv_topology(false, "v0", "v0");
     t.add(input_layout("other", layout{ov::PartialShape{1, 2, 5, 8}, data_types::f16, format::bfyx}));
@@ -934,7 +934,7 @@ TEST(alias_analysis, A18g_kv_cache_as_concat_slot_still_joins_variable_class) {
 }
 
 // stateless_kv: dep 0 may be updated in place at runtime: MAY_INPLACE edge, class has the persistent domain.
-TEST(alias_analysis, A19_stateless_kv_edge_to_past) {
+TEST(alias_analysis, stateless_kv_edge_to_past) {
     auto& eng = get_test_engine();
     topology t;
     t.add(input_layout("past", layout{ov::PartialShape{1, 2, -1, 4}, data_types::f32, format::bfyx}));
@@ -957,8 +957,8 @@ TEST(alias_analysis, A19_stateless_kv_edge_to_past) {
     EXPECT_KIND(c, prog, "stateless_kv", alias_kind::MAY_INPLACE, offset_tag::ZERO, alias_role::may_allocate_member);
     EXPECT_NE(c->domain & dm_persistent, 0u);
     EXPECT_NE(c->domain & dm_external_root, 0u) << "past is an input_layout";
-    // K2: this node has two outputs; _outputs[1] is a reinterpret of the present buffer decided at runtime (primitive_inst.cpp:~1088), which
-    // the analysis does not model: all ports are fb_role_conflict until 0.5b, so the class falls back.
+    // This node has two outputs; _outputs[1] is a reinterpret of the present buffer decided at runtime (primitive_inst.cpp:~1088), which
+    // the analysis does not model: all ports are fb_role_conflict, so the class falls back.
     EXPECT_NE(c->fallback & fb_role_conflict, 0u) << dump_aa(aa);
     const alias_class* c1 = aa.class_of(prog->get_node("stateless_kv"), 1);
     ASSERT_NE(c1, nullptr);
@@ -967,7 +967,7 @@ TEST(alias_analysis, A19_stateless_kv_edge_to_past) {
 }
 
 // lora: opaque alias with its input 0 -> fb_role_conflict (never promoted).
-TEST(alias_analysis, A20_lora_is_opaque_role_conflict) {
+TEST(alias_analysis, lora_is_opaque_role_conflict) {
     auto& eng = get_test_engine();
     topology t;
     t.add(input_layout("main", layout{ov::PartialShape{1, 1, 256}, data_types::f32, format::bfyx}));
@@ -993,9 +993,9 @@ TEST(alias_analysis, A20_lora_is_opaque_role_conflict) {
 }
 
 // ==============================================================================================================================
-// A9. a view of port 1 of a multi-output node: its owner is the tensor (n, 1), which is not a promotable root yet.
+// a view of port 1 of a multi-output node: its owner is the tensor (n, 1), which is not a promotable root yet.
 // ==============================================================================================================================
-TEST(alias_analysis, A9_view_of_nonzero_port_has_nonzero_port_root) {
+TEST(alias_analysis, view_of_nonzero_port_has_nonzero_port_root) {
     auto& eng = get_test_engine();
     const int top_k = 2;
     auto input_mem = eng.allocate_memory({data_types::f32, format::bfyx, {2, 4, 2, 2}});
@@ -1032,7 +1032,7 @@ TEST(alias_analysis, A9_view_of_nonzero_port_has_nonzero_port_root) {
 }
 
 // ==============================================================================================================================
-// A9b-A9e (P1-PORT). The settled owner walk and the class edges are port-aware: a view reached through output port k of a multi-output
+// The settled owner walk and the class edges are port-aware: a view reached through output port k of a multi-output
 // node steps to the input that port k aliases at runtime (view_source_of_port), not unconditionally to input 0.
 // ==============================================================================================================================
 namespace {
@@ -1065,7 +1065,7 @@ program::ptr make_dq_hand(engine& eng) {
 }
 }  // namespace
 
-TEST(alias_analysis, A9b_dynamic_quantize_ports_1_2_are_not_views_of_input) {
+TEST(alias_analysis, dynamic_quantize_ports_1_2_are_not_views_of_input) {
     auto& eng = get_test_engine();
     auto prog = make_dq_hand(eng);
     auto& dq = prog->get_node("dq");
@@ -1092,7 +1092,7 @@ TEST(alias_analysis, A9b_dynamic_quantize_ports_1_2_are_not_views_of_input) {
     EXPECT_EQ(aa.class_of(prog->get_node("reorder_data"), 0), aa.class_of(prog->get_node("reorder_1"), 0)) << dump_aa(aa);
 }
 
-TEST(alias_analysis, A9c_nms_gather_output_k_aliases_input_k) {
+TEST(alias_analysis, nms_gather_output_k_aliases_input_k) {
     auto& eng = get_test_engine();
     auto boxes = eng.allocate_memory({data_types::f32, format::bfyx, {1, 8, 4, 1}});
     topology t;
@@ -1132,7 +1132,7 @@ TEST(alias_analysis, A9c_nms_gather_output_k_aliases_input_k) {
     }
 }
 
-TEST(alias_analysis, A9d_resolve_buffer_owner_start_port) {
+TEST(alias_analysis, resolve_buffer_owner_start_port) {
     auto& eng = get_test_engine();
     auto prog = make_dq_hand(eng);
     auto& dq = prog->get_node("dq");
@@ -1151,7 +1151,7 @@ TEST(alias_analysis, A9d_resolve_buffer_owner_start_port) {
 // concat is already broken at runtime (concatenation.cpp ~:162 replaces all predecessor outputs with the concat's vector,
 // primitive_inst.cpp ~:1126 binds port 0, and prepare_buffer_fusing's match (~:136-200) has no port guard). See
 // DISABLED_multi_output_predecessor_in_place_concat (MO cluster).
-TEST(alias_analysis, A9e_concat_slot_on_one_port_does_not_capture_a_view_of_another_port) {
+TEST(alias_analysis, concat_slot_on_one_port_does_not_capture_a_view_of_another_port) {
     auto& eng = get_test_engine();
     const int32_t top_k = 2;
     auto input_mem = eng.allocate_memory({data_types::f32, format::bfyx, {2, 4, 2, 2}});
@@ -1184,7 +1184,7 @@ TEST(alias_analysis, A9e_concat_slot_on_one_port_does_not_capture_a_view_of_anot
     EXPECT_NE(aa.class_of(prog->get_node("R"), 0), aa.class_of(prog->get_node("C"), 0)) << dump_aa(aa);
 }
 
-TEST(alias_analysis, A9g_moe_mask_gen_reshape_output_k_aliases_input_k) {
+TEST(alias_analysis, moe_mask_gen_reshape_output_k_aliases_input_k) {
     auto& eng = get_test_engine();
     topology t;
     t.add(input_layout("topk", layout{ov::PartialShape{16, 2}, data_types::i32, format::bfyx}));
@@ -1226,16 +1226,16 @@ TEST(alias_analysis, DISABLED_multi_output_predecessor_in_place_concat) {
                     "its outputs; body intentionally empty (the failing behaviour needs an executing network comparison)";
 }
 
-// F27 (candidate, characterization only): selective_ssm re-points _outputs[1] to input 5 on an empty sequence (selective_ssm.cpp ~:104-116)
+// selective_ssm re-points _outputs[1] to input 5 on an empty sequence (selective_ssm.cpp ~:104-116)
 // without any alias edge in alias_analysis; the class partition does not know that output 1 may live in input 5's buffer.
 TEST(alias_analysis, DISABLED_selective_ssm_empty_seq_alias_edge) {
-    GTEST_SKIP() << "F27: expected alias edge (selective_ssm,1) -> input 5 is absent; body intentionally empty";
+    GTEST_SKIP() << "expected alias edge (selective_ssm,1) -> input 5 is absent; body intentionally empty";
 }
 
 // ==============================================================================================================================
-// A10. cache export / import: the lazily built analysis of the imported program equals the one of the original.
+// cache export / import: the lazily built analysis of the imported program equals the one of the original.
 // ==============================================================================================================================
-TEST(alias_analysis, A10_import_builds_the_same_classes) {
+TEST(alias_analysis, import_builds_the_same_classes) {
     auto& eng = get_test_engine();
     auto cfg = make_cfg(eng, QueueTypes::in_order, true);
     auto prog = program::build_program(eng, pipeline_concat_topology(), cfg);
@@ -1251,9 +1251,9 @@ TEST(alias_analysis, A10_import_builds_the_same_classes) {
 }
 
 // ==============================================================================================================================
-// A11. dry_run: prepare_memory_dependencies is skipped, so is the analysis.
+// dry_run: prepare_memory_dependencies is skipped, so is the analysis.
 // ==============================================================================================================================
-TEST(alias_analysis, A11_dry_run_does_not_build) {
+TEST(alias_analysis, dry_run_does_not_build) {
 #ifdef GPU_DEBUG_CONFIG
     auto& eng = get_test_engine();
     auto normal = program::build_program(eng, pipeline_concat_topology(), make_cfg(eng, QueueTypes::in_order, true));
@@ -1269,9 +1269,9 @@ TEST(alias_analysis, A11_dry_run_does_not_build) {
 }
 
 // ==============================================================================================================================
-// A12. building twice is deterministic; members and readers are ordered by the processing order.
+// building twice is deterministic; members and readers are ordered by the processing order.
 // ==============================================================================================================================
-TEST(alias_analysis, A12_deterministic_and_po_ordered) {
+TEST(alias_analysis, deterministic_and_po_ordered) {
     auto& eng = get_test_engine();
     auto prog = program::build_program(eng, pipeline_concat_topology(), make_cfg(eng, QueueTypes::in_order, true));
     auto a = alias_analysis::build(*prog);
@@ -1303,7 +1303,7 @@ TEST(alias_analysis, A12_deterministic_and_po_ordered) {
 }
 
 // ==============================================================================================================================
-// A13. recursion consistency: for a class without fallback, every reader r of a member has a restriction that meets the members.
+// recursion consistency: for a class without fallback, every reader r of a member has a restriction that meets the members.
 // ==============================================================================================================================
 namespace {
 void expect_recursion_consistent(program& prog, const alias_analysis& aa) {
@@ -1331,7 +1331,7 @@ void expect_recursion_consistent(program& prog, const alias_analysis& aa) {
 }
 }  // namespace
 
-TEST(alias_analysis, A13_recursion_consistency_pipeline) {
+TEST(alias_analysis, recursion_consistency_pipeline) {
     auto& eng = get_test_engine();
     auto prog = program::build_program(eng, pipeline_concat_topology(), make_cfg(eng, QueueTypes::in_order, true));
     ASSERT_NE(prog->get_alias_analysis(), nullptr);
@@ -1339,10 +1339,10 @@ TEST(alias_analysis, A13_recursion_consistency_pipeline) {
 }
 
 // ==============================================================================================================================
-// A14. alias_analysis::build is a pure read: prepare_memory_dependencies with the engine call produces exactly the restrictions and
-// flags that the three dependency passes alone produce (both runs use the current bmd; this says nothing about HEAD, see A6d).
+// alias_analysis::build is a pure read: prepare_memory_dependencies with the engine call produces exactly the restrictions and
+// flags that the three dependency passes alone produce (both runs use the current bmd; this says nothing about HEAD, see the owner-mark flag-diff test).
 // ==============================================================================================================================
-TEST(alias_analysis, A14_build_is_pure_read_pipeline) {
+TEST(alias_analysis, build_is_pure_read_pipeline) {
     auto& eng = get_test_engine();
     auto cfg = make_cfg(eng, QueueTypes::in_order, true);
     cfg.set_property(ov::intel_gpu::enable_memory_pool(false));   // the class-level pass (a writer) is off: only the engine call is compared
@@ -1359,9 +1359,9 @@ TEST(alias_analysis, A14_build_is_pure_read_pipeline) {
 }
 
 // ==============================================================================================================================
-// A15. a member that does not fit into the root allocation makes the class a role conflict.
+// a member that does not fit into the root allocation makes the class a role conflict.
 // ==============================================================================================================================
-TEST(alias_analysis, A15_member_larger_than_root_is_role_conflict) {
+TEST(alias_analysis, member_larger_than_root_is_role_conflict) {
     auto& eng = get_test_engine();
     topology t;
     t.add(input_layout("in", layout{ov::PartialShape{1, 4, 8, 8}, data_types::f16, format::bfyx}));
@@ -1378,11 +1378,11 @@ TEST(alias_analysis, A15_member_larger_than_root_is_role_conflict) {
 }
 
 // ==============================================================================================================================
-// A16. C-P2-1 lock: an output reorder that is a view of its producer. The producer class is a user-output class (never promoted), and
-// the producer and the unrelated nodes after it restrict each other (guaranteed today by oooq, which P2 must keep or replace by an
+// C-pred2-1 lock: an output reorder that is a view of its producer. The producer class is a user-output class (never promoted), and
+// the producer and the unrelated nodes after it restrict each other (guaranteed today by oooq, which pred2 must keep or replace by an
 // infinite death).
 // ==============================================================================================================================
-TEST(alias_analysis, A16_output_view_lock) {
+TEST(alias_analysis, output_view_lock) {
     auto& eng = get_test_engine();
     topology t;
     t.add(input_layout("in", f32_l()));
@@ -1492,9 +1492,9 @@ topology sum_topology(engine& eng, ov::intel_gpu::ImplForcingMap& forced) {
 }  // namespace
 
 // ==============================================================================================================================
-// A6. oneDNN sum: the writer is a MUST_INPLACE member of the class of its addend; the chain root is the first allocator.
+// oneDNN sum: the writer is a MUST_INPLACE member of the class of its addend; the chain root is the first allocator.
 // ==============================================================================================================================
-TEST(alias_analysis, A6a_sum_writer_joins_addend_class) {
+TEST(alias_analysis, sum_writer_joins_addend_class) {
     AA_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     ov::intel_gpu::ImplForcingMap forced;
@@ -1503,16 +1503,16 @@ TEST(alias_analysis, A6a_sum_writer_joins_addend_class) {
     const auto& aa = *prog->get_alias_analysis();
     ASSERT_NE(onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(prog->get_node("W")), -1) << "precondition: W carries the in-place sum\n"
                                                                                                 << dump_flags(*prog);
-    // Finding (A6b/A6c): the uid projection is not injective in real graphs. The engine looks nodes up by identity and reports the number
+    // Finding: the uid projection is not injective in real graphs. The engine looks nodes up by identity and reports the number
     // of collisions for the uid-keyed consumers.
-    std::cout << "[A6a] duplicate_uid_count=" << aa.duplicate_uid_count() << std::endl;
+    std::cout << "duplicate_uid_count=" << aa.duplicate_uid_count() << std::endl;
     expect_identity_lookup_exact(*prog, aa);
     GET_CLASS(c, aa, prog, "X");
     EXPECT_EQ(c, aa.class_of(prog->get_node("W"))) << dump_aa(aa);
     EXPECT_EQ(c->root_node, &prog->get_node("X")) << dump_aa(aa);
     EXPECT_KIND(c, prog, "X", alias_kind::NONE, offset_tag::ZERO, alias_role::allocator);
     EXPECT_KIND(c, prog, "W", alias_kind::MUST_INPLACE, offset_tag::ZERO, alias_role::zero_alloc_member);
-    // legacy marking of the chain root; with the P1-C sum root pool active (unified_pool) and the class promoted, the root
+    // legacy marking of the chain root; with the sum root pool active (unified_pool) and the class promoted, the root
     // is the pool class root and shareable (route POOL_AS_ROOT). The writer W stays off the pool either way.
     if (class_level::sum_root_pool_active(*prog) && prog->get_node("X").is_pool_class_root()) {
         EXPECT_TRUE(prog->get_node("X").can_share_buffer()) << "promoted chain root";
@@ -1524,7 +1524,7 @@ TEST(alias_analysis, A6a_sum_writer_joins_addend_class) {
 }
 
 // Sum chain: W2 adds W1 (which already writes into X). One class, root = first allocator X, both writers MUST_INPLACE.
-TEST(alias_analysis, A6b_sum_chain_root_is_first_allocator) {
+TEST(alias_analysis, sum_chain_root_is_first_allocator) {
     AA_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     ov::intel_gpu::ImplForcingMap forced;
@@ -1554,7 +1554,7 @@ TEST(alias_analysis, A6b_sum_chain_root_is_first_allocator) {
     ASSERT_NE(onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(prog->get_node("W2")), -1)
         << "precondition: the chain of two sums must be formed\n"
         << dump_flags(*prog);
-    std::cout << "[A6b] duplicate_uid_count=" << aa.duplicate_uid_count() << std::endl;
+    std::cout << "duplicate_uid_count=" << aa.duplicate_uid_count() << std::endl;
     expect_identity_lookup_exact(*prog, aa);
     GET_CLASS(c, aa, prog, "X");
     EXPECT_EQ(c, aa.class_of(prog->get_node("W1"))) << dump_aa(aa);
@@ -1596,7 +1596,7 @@ topology sum_concat_topology(engine& eng, ov::intel_gpu::ImplForcingMap& forced)
 
 // Defect B: a sum whose addend is an in-place concat. The legacy walk steps from the holder to its first predecessor; the owner by edge
 // direction is the holder. Both are marked (transition): holder and pred0 end up non-shareable; the class root is the holder.
-TEST(alias_analysis, A6c_sum_into_concat_holder_defect_b) {
+TEST(alias_analysis, sum_into_concat_holder_owner_mark) {
     AA_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     ov::intel_gpu::ImplForcingMap forced;
@@ -1607,22 +1607,22 @@ TEST(alias_analysis, A6c_sum_into_concat_holder_defect_b) {
     ASSERT_TRUE(prog->get_node("C").can_be_optimized()) << dump_flags(*prog);
     ASSERT_NE(onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(prog->get_node("W")), -1) << "precondition: sum into the holder\n"
                                                                                                 << dump_flags(*prog);
-    std::cout << "[A6c] duplicate_uid_count=" << aa.duplicate_uid_count() << std::endl;
+    std::cout << "duplicate_uid_count=" << aa.duplicate_uid_count() << std::endl;
     expect_identity_lookup_exact(*prog, aa);
     GET_CLASS(c, aa, prog, "C");
     EXPECT_EQ(c->root_node, &prog->get_node("C")) << dump_aa(aa);
     EXPECT_KIND(c, prog, "W", alias_kind::MUST_INPLACE, offset_tag::ZERO, alias_role::zero_alloc_member);
     EXPECT_KIND(c, prog, "P", alias_kind::MUST_SUBREGION, offset_tag::LAYOUT_PADDING, alias_role::zero_alloc_member);
-    EXPECT_FALSE(prog->get_node("C").can_share_buffer()) << "defect B: the holder is the real allocator and is marked now\n" << dump_flags(*prog);
+    EXPECT_FALSE(prog->get_node("C").can_share_buffer()) << "the holder is the real allocator and is marked now\n" << dump_flags(*prog);
     EXPECT_FALSE(prog->get_node("P").can_share_buffer()) << "the legacy mark (and pbf) on the first predecessor stays\n" << dump_flags(*prog);
 }
 
 // (HEAD comparison via head_sum_marks: valid only for graphs without stateless_kv.)
-// Defect B transition on the sum-into-concat graph, against the HEAD walk re-implemented in the test. HEAD marks the writer W and walks from
+// Owner-mark transition on the sum-into-concat graph, against the HEAD walk re-implemented in the test. HEAD marks the writer W and walks from
 // the holder C to its first predecessor P (cbo concat steps to dep(0)); it does NOT mark C. The transition adds exactly C. The flag
 // flips true -> false (it is serialized into the blob), but the allocation does not change: C is a static cbo node, which allocate_output
 // already allocates directly. Restrictions are untouched by the transition (checked against the dependency passes of this build).
-TEST(alias_analysis, A6d_defect_b_flag_flip_vs_head_walk_is_exactly_the_holder) {
+TEST(alias_analysis, owner_mark_flag_flip_vs_original_walk_is_exactly_the_holder) {
     AA_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     ov::intel_gpu::ImplForcingMap forced;
@@ -1634,7 +1634,7 @@ TEST(alias_analysis, A6d_defect_b_flag_flip_vs_head_walk_is_exactly_the_holder) 
         EXPECT_TRUE(head.count("W") != 0 && head.count("P") != 0) << "vacuity: the HEAD walk must reach P through the cbo concat";
         EXPECT_EQ(head.count("C"), 0u) << "HEAD does not mark the concat holder";
     }
-    expect_defect_b_flag_diff(eng, t, cfg, {"C"}, "A6d");
+    expect_owner_mark_flag_diff(eng, t, cfg, {"C"}, "holder_flag_diff");
     auto legacy = build_to_pmd(eng, t, cfg, pmd_mode::legacy_only);
     auto full = build_to_pmd(eng, t, cfg, pmd_mode::full);
     EXPECT_TRUE(take_snapshot(*legacy).restrictions == take_snapshot(*full).restrictions);
@@ -1643,9 +1643,9 @@ TEST(alias_analysis, A6d_defect_b_flag_flip_vs_head_walk_is_exactly_the_holder) 
 }
 
 // (HEAD comparison via head_sum_marks: valid only for graphs without stateless_kv.)
-// A14b: purity of alias_analysis::build on the plain sum graph (current bmd on both sides), plus the HEAD comparison for the same graph:
+// purity of alias_analysis::build on the plain sum graph (current bmd on both sides), plus the HEAD comparison for the same graph:
 // X is both the HEAD root and the owner, so the transition adds nothing.
-TEST(alias_analysis, A14b_build_is_pure_read_sum_graph_and_no_flag_added_vs_head) {
+TEST(alias_analysis, build_is_pure_read_sum_graph_and_no_flag_added_vs_head) {
     AA_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     ov::intel_gpu::ImplForcingMap forced;
@@ -1654,7 +1654,7 @@ TEST(alias_analysis, A14b_build_is_pure_read_sum_graph_and_no_flag_added_vs_head
     auto legacy = build_to_pmd(eng, t, cfg, pmd_mode::legacy_only);
     auto full = build_to_pmd(eng, t, cfg, pmd_mode::full);
     if (class_level::sum_root_pool_active(*legacy)) {
-        // P1-C active: basic_memory_dependencies deferred the root marks; the legacy-only pipeline has no class pass, so apply the backfill
+        // Sum root pool active: basic_memory_dependencies deferred the root marks; the legacy-only pipeline has no class pass, so apply the backfill
         // (what the pass does on every exit) to reach the "basic + backfill" state, then compare with the full pipeline. Only the promoted
         // sum roots may differ in can_share_buffer (true in full); restrictions of the promoted classes are rewritten by design.
         class_level::sum_root_backfill bf;
@@ -1675,11 +1675,11 @@ TEST(alias_analysis, A14b_build_is_pure_read_sum_graph_and_no_flag_added_vs_head
         const auto sf = take_snapshot(*full);
         EXPECT_TRUE(sl == sf) << diff_snapshot(sl, sf);
     }
-    expect_defect_b_flag_diff(eng, t, cfg, {}, "A14b");
+    expect_owner_mark_flag_diff(eng, t, cfg, {}, "sum_graph_flag_diff");
 }
 
-// A7. binary_mul_inplace: FC with a fused prod. The writer is a MAY_INPLACE member (the impl may still veto it, F17 G-impl).
-TEST(alias_analysis, A7_mul_inplace_is_may_inplace) {
+// binary_mul_inplace: FC with a fused prod. The writer is a MAY_INPLACE member (the impl may still veto it, the impl-binding rule).
+TEST(alias_analysis, mul_inplace_is_may_inplace) {
     AA_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     topology t;
@@ -1709,8 +1709,8 @@ TEST(alias_analysis, A7_mul_inplace_is_may_inplace) {
 
 #else  // ENABLE_ONEDNN_FOR_GPU
 
-TEST(alias_analysis, A6_A7_need_onednn) {
-    GTEST_SKIP() << "built without oneDNN: the sum / mul in-place writer tests (A6a-c, A7, A14b) are not covered";
+TEST(alias_analysis, sum_and_mul_writer_tests_need_onednn) {
+    GTEST_SKIP() << "built without oneDNN: the sum / mul in-place writer tests are not covered";
 }
 
 #endif  // ENABLE_ONEDNN_FOR_GPU

@@ -337,7 +337,7 @@ void run_static_rejected(dep_kind kind, const std::string& tag, QueueTypes queue
 
     auto& W = prog->get_node("W");
     ASSERT_EQ(W.get_preferred_impl_type(), impl_types::onednn) << flags;
-    // T-OOOQ: oneDNN forces the in-order queue even when out_of_order was requested
+    // oneDNN forces the in-order queue even when out_of_order was requested
     EXPECT_EQ(prog->get_config().get_queue_type(), QueueTypes::in_order) << "oneDNN must force the in-order queue\n" << flags;
     const auto* desc = fused_prod(W);
     ASSERT_NE(desc, nullptr) << "W has no fused eltwise prod\n" << flags;
@@ -428,14 +428,14 @@ TEST(inplace_alias_conflict_f17, T6a_static_dep_is_mutable_data) {
 TEST(inplace_alias_conflict_f17, T7_static_dep_is_in_place_concat) {
     run_static_rejected(dep_kind::concat_holder, "T7");
 }
-// T-OOOQ (design 17 §4): T11 depends on oneDNN (W is forced onednn, binary_mul_inplace is a oneDNN post-op), and oneDNN forces the in-order
+// This test depends on oneDNN (W is forced onednn, binary_mul_inplace is a oneDNN post-op), and oneDNN forces the in-order
 // queue, so the old "OOOQ" variant was an in_order run. The request is kept; run_static_rejected asserts the queue was forced to in_order.
-TEST(inplace_alias_conflict_f17, T11_oooq_request_is_forced_in_order_with_onednn_dep_is_input_layout) {
+TEST(inplace_alias_conflict_f17, oooq_request_is_forced_in_order_with_onednn_dep_is_input_layout) {
     run_static_rejected(dep_kind::input, "T11", QueueTypes::out_of_order);
 }
-// T11b: a genuine out-of-order queue (use_onednn(false) as a user property): no oneDNN impl, so no binary_mul_inplace and no reused
+// A genuine out-of-order queue (use_onednn(false) as a user property): no oneDNN impl, so no binary_mul_inplace and no reused
 // eltwise dependency; the result matches the reference. Does not need a oneDNN device.
-TEST(inplace_alias_conflict_f17, T11b_true_oooq_without_onednn_has_no_mul_inplace) {
+TEST(inplace_alias_conflict_f17, true_oooq_without_onednn_has_no_mul_inplace) {
     auto& engine = get_test_engine();
     auto md_mem = make_f16(engine, kShape, 3);
     auto g = build_static(engine, dep_kind::input, md_mem);
@@ -458,7 +458,7 @@ TEST(inplace_alias_conflict_f17, T11b_true_oooq_without_onednn_has_no_mul_inplac
     auto rmd = make_f16(engine, kShape, 3);
     auto gref = build_static(engine, dep_kind::input, rmd);
     network net_ref(engine, gref.t, ref_config(engine, gref.custom_outputs));
-    expect_match(res, run_net(net_ref, in, gref.outs), "T11b");
+    expect_match(res, run_net(net_ref, in, gref.outs), "true_oooq_without_onednn");
 }
 
 // T6b: dep is a read_value. Structural only (no variable set up): the freeze and the live predicate must both reject.

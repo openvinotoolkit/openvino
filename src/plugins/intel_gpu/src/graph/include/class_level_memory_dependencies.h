@@ -123,7 +123,7 @@ std::string check_class_invariants(const restriction_store& after, const std::ve
 // An in-place sum writer may have a POOL_AS_ROOT dependency / owner only if that node is the promoted root of the sum class of the writer;
 // MUST_INPLACE members are only allowed in a promoted sum class (never in a concat class), MAY_INPLACE members never.
 // Evaluated after the flags were set. Empty string == ok.
-std::string check_b4_prime(const program& p);
+std::string check_promoted_class_state(const program& p);
 
 // =================================================================================================================================
 // Census of the oneDNN in-place sum classes. Read-only: nothing here writes a node flag, a restriction set or a pool field. The pass uses
