@@ -56,6 +56,13 @@ if (ENABLE_INTEL_GPU)
         message(FATAL_ERROR "GPU_RT_TYPE=COMBINED requires BUILD_SHARED_LIBS=ON. "
                             "Static/monolithic builds support a single GPU runtime only.")
     endif()
+    if(GPU_RT_TYPE STREQUAL "COMBINED")
+        ov_option_enum (GPU_UNIT_TEST_RT_TYPE "Runtime for GPU unit tests in a COMBINED build. Supported values: ZE, OCL" OCL
+                        ALLOWED_VALUES ZE OCL)
+        if(NOT GPU_UNIT_TEST_RT_TYPE MATCHES "^(ZE|OCL)$")
+            message(FATAL_ERROR "GPU_UNIT_TEST_RT_TYPE must be ZE or OCL, got '${GPU_UNIT_TEST_RT_TYPE}'")
+        endif()
+    endif()
     ov_option_enum (GPU_VENDOR "Target GPU vendor. Supported values: INTEL (default) and NVIDIA (SYCL runtime only)" INTEL
                     ALLOWED_VALUES INTEL NVIDIA)
     # NVIDIA builds rely on the SYCL runtime and oneDNN, and do not support static builds yet.

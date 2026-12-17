@@ -44,6 +44,10 @@ OCL/ZE score table cannot produce a tie.
 Single-runtime builds (`-DGPU_RT_TYPE=OCL` / `ZE` / `SYCL`) are unaffected and keep the
 single-`location` registration.
 
+`ov_gpu_unit_tests` links one runtime stack directly, so in a `COMBINED` build it is built for
+the runtime selected by `-DGPU_UNIT_TEST_RT_TYPE=ZE|OCL` (default `OCL`). The option is ignored
+in single-runtime builds, where the unit tests follow `GPU_RT_TYPE`.
+
 ## How a runtime is chosen per device
 
 `ov::Core` asks each library which devices it can serve and how well, via a lightweight
