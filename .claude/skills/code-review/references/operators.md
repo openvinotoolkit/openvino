@@ -73,7 +73,8 @@ reference implementations, and tests. For general C++ checks (conversions, narro
   `src/plugins/template/backend/opset_int_tbl.hpp`.
 - `evaluate` (in the op class or the Template plugin) must compute output shapes by calling the shared `shape_infer()`
   on the actual input tensor shapes, even when the logic is simple. Shapes may be dynamic at op creation, so the op's
-  output `PartialShape` must not be reused and shape logic must not be duplicated.
+  output `PartialShape` must not be reused and shape logic must not be duplicated. For data-dependent output sizes
+  (for example, `Unique`), the actual sizes may be determined during execution.
 - Reference implementation should follow the op specification and match the existing plugin implementations of the op.
 - Reference code should be correctness-oriented, not overcomplicated.
 - Core op contract and input validation must use `NODE_VALIDATION_CHECK`.
