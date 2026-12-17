@@ -124,6 +124,25 @@ const std::vector<ClampTransformationTestValues> testValues = {
      {ov::element::u8, {{ov::element::f32}, {128.f}, {5.f}}},
      // ExpectedValues: transformed, dequantization moved after Clamp
      {ov::element::u8, {{}, {}, {}}, ov::element::f32, {{}, {128.f}, {5.f}}}},
+    // U8 per tensor quantization, mapped upper bound within 1e-6 above a
+    // grid point but not reconstructing the bound: 10 / 8e7 + 128 =
+    // 128.000000125, and grid value 128 reconstructs 0, not 10. This is the
+    // fixture-bound equivalent of scale 1e6, zero point 128, Clip(0, 0.125).
+    // Not transformed: a fixed quantized-domain tolerance is not
+    // scale-invariant (issue #41134 review).
+    {LayerTransformation::createParamsU8I8(),
+     // ActualValues
+     {ov::element::u8, {{ov::element::f32}, {128.f}, {8e7f}}},
+     // ExpectedValues: not transformed, floating-point Clamp is kept
+     {ov::element::u8, {{ov::element::f32}, {128.f}, {8e7f}}, ov::element::f32, {{}, {}, {}}}},
+    // U8 per tensor quantization, mapped upper bound off a grid point only
+    // by representation error: 10 / 0.1f + 128 = 227.9999985, and grid
+    // value 228 reconstructs 10 in f32. Transformed as before.
+    {LayerTransformation::createParamsU8I8(),
+     // ActualValues
+     {ov::element::u8, {{ov::element::f32}, {128.f}, {0.1f}}},
+     // ExpectedValues: transformed, dequantization moved after Clamp
+     {ov::element::u8, {{}, {}, {}}, ov::element::f32, {{}, {128.f}, {0.1f}}}},
     // U8 per tensor quantization
     {LayerTransformation::createParamsU8I8(),
      // ActualValues

@@ -71,10 +71,10 @@ bool ClampTransformation::transform(ov::pass::pattern::Matcher& m) {
         }
 
         if (dequantization.data.get_element_type().is_integral()) {
-            // canBeTransformed() has verified the mapped bounds are integral
-            // up to floating-point representation error. Snap them to the
-            // exact grid values so a bound like 129.9999999 is not truncated
-            // to 129 by the integer Clamp.
+            // canBeTransformed() has verified that the rounded grid values
+            // reconstruct the original bounds. Snap to those grid values so
+            // a bound like 227.9999985 is not truncated to 227 by the
+            // integer Clamp.
             min = std::round(min);
             max = std::round(max);
         }
@@ -127,15 +127,31 @@ bool ClampTransformation::canBeTransformed(const std::shared_ptr<Node>& op) cons
             NetworkHelper::isScalarLike(dequantization.subtractConstant)) {
             shift = dequantization.subtractConstant->cast_vector<double>()[0];
         }
-        // The tolerance must only absorb floating-point representation
-        // error. Anything larger lets a fractional bound such as 129.99996
-        // (scale 0.25, zero point 128, upper bound 0.49999) through, where
-        // truncation in the integer Clamp changes the quantized result;
-        // such bounds must keep the floating-point Clamp instead.
-        const auto isIntegral = [](double value) {
-            return std::abs(value - std::round(value)) <= 1e-6;
+        // A fixed tolerance in the quantized domain is not scale-invariant:
+        // with scale 1e6, zero point 128 and an upper bound of 0.125, the
+        // mapped bound 128.000000125 is within 1e-6 of a grid point, but
+        // snapping it to 128 moves the bound to 0 and changes the quantized
+        // result. Instead, accept a bound only if the rounded grid value
+        // reconstructs the original bound in the Clamp input precision.
+        // This still absorbs representation error (e.g. bound 10, scale 0.1f
+        // maps to 227.9999985, and grid value 228 reconstructs 10 in f32),
+        // while bounds that are genuinely off-grid keep the
+        // floating-point Clamp.
+        const auto boundPrecision = op->get_input_element_type(0);
+        const auto reconstructsBound = [&boundPrecision, scale, shift](double bound) {
+            if (!std::isfinite(bound)) {
+                // An infinite bound stays infinite on the grid; NaN does not
+                // reconstruct and must not be transformed.
+                return !std::isnan(bound);
+            }
+            const double gridValue = std::round(bound / scale + shift);
+            const double reconstructed = (gridValue - shift) * scale;
+            if (boundPrecision == ov::element::f32) {
+                return static_cast<float>(reconstructed) == static_cast<float>(bound);
+            }
+            return reconstructed == bound;
         };
-        if (!isIntegral(clamp->get_min() / scale + shift) || !isIntegral(clamp->get_max() / scale + shift)) {
+        if (!reconstructsBound(clamp->get_min()) || !reconstructsBound(clamp->get_max())) {
             return false;
         }
     }
