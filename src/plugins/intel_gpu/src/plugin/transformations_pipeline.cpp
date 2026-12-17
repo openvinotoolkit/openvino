@@ -1427,12 +1427,20 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
 
             manager.register_pass<ov::pass::ConvertPagedAttnInputs>(
                 kv_cache_config,
-                [](ov::element::Type precision, ov::element::Type key_type, bool bychannel, size_t group_num, int64_t& head_size, int64_t& block_size) {
+                [&func](const ov::element::Type& precision, const bool bychannel, const size_t group_num, int64_t& head_size, int64_t& block_size) {
                     OPENVINO_ASSERT(precision != ov::element::dynamic, "[GPU] kv_cache precision should be specified.");
                     const bool int8_cache = precision == ov::element::i8 || precision == ov::element::u8;
                     const bool int4_cache = precision == ov::element::i4 || precision == ov::element::u4;
                     if (!int8_cache && !int4_cache) {
                         return;
+                    }
+                    // The scale/zp type follows the K input type of PagedAttention, which may differ from the inference precision.
+                    ov::element::Type key_type = ov::element::dynamic;
+                    for (const auto& op : func->get_ops()) {
+                        if (ov::is_type<ov::op::PagedAttentionExtension>(op)) {
+                            key_type = op->get_input_element_type(1);
+                            break;
+                        }
                     }
                     OPENVINO_ASSERT(key_type.is_static(), "[GPU] Compressed PagedAttention requires a static K element type.");
                     const auto scale_zp_size = static_cast<int64_t>(key_type.size()) * 2;

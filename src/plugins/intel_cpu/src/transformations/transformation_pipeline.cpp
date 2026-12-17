@@ -702,7 +702,6 @@ void Transformations::PreLpt(const std::vector<ov::element::Type>& defaultPrecis
     cacheConfig.keyCacheDimOrder = {0, 1, 2, 3};
     cacheConfig.valueCacheDimOrder = {0, 1, 2, 3};
     auto update_paged_attention_shape_func = [](const ov::element::Type& precision,
-                                                ov::element::Type,
                                                 const bool bychannel,
                                                 const size_t group_num,
                                                 int64_t& head_size,
