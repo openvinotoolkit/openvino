@@ -1822,15 +1822,17 @@ std::shared_ptr<ov::Node> makeFluxRotation(const ov::Output<ov::Node>& x,
                                            const ov::Output<ov::Node>& t_cos,
                                            const ov::Output<ov::Node>& t_sin,
                                            const std::vector<int>& pairs_shape = {0, flux_num_heads, 0, -1, 2},
-                                           const std::vector<int>& output_shape = {0, flux_num_heads, 0, flux_ndims}) {
+                                           const std::vector<int>& output_shape = {0, flux_num_heads, 0, flux_ndims},
+                                           int squeeze_axis = -1) {
     const auto last_axis = makeConst(ov::element::i32, ov::Shape({}), {-1});
+    const auto squeeze_axis_const = makeConst(ov::element::i32, ov::Shape({}), {squeeze_axis});
     const auto minus_one = makeConst(ov::element::f32, ov::Shape({}), {-1.0f});
 
     auto pairs = std::make_shared<v1::Reshape>(x, makeConst(ov::element::i64, ov::Shape({5}), pairs_shape), true);
     auto split = std::make_shared<v1::Split>(pairs, last_axis, 2);
-    auto squeeze = std::make_shared<v0::Squeeze>(split->output(1), last_axis);
+    auto squeeze = std::make_shared<v0::Squeeze>(split->output(1), squeeze_axis_const);
     auto negated = std::make_shared<v1::Multiply>(squeeze, minus_one);
-    auto unsqueeze = std::make_shared<v0::Unsqueeze>(negated, last_axis);
+    auto unsqueeze = std::make_shared<v0::Unsqueeze>(negated, squeeze_axis_const);
     auto concat = std::make_shared<v0::Concat>(ov::OutputVector{unsqueeze, split->output(0)}, -1);
     auto rotated =
         std::make_shared<v1::Reshape>(concat, makeConst(ov::element::i64, ov::Shape({4}), output_shape), true);
@@ -1861,6 +1863,7 @@ ov::ParameterVector makeFluxParameters(const ov::PartialShape& x_shape,
 // The plugins then move the Multiply by -1 above these Reshapes.
 using FluxReshapeParams = std::tuple<bool,            // move_multiply_up
                                      bool,            // num_heads_first: num_heads is before seq_len
+                                     ov::Dimension,   // batch
                                      ov::Dimension>;  // seq_len
 
 class ConvertToROPEFluxReshapeTest : public TransformationTestsF, public WithParamInterface<FluxReshapeParams> {
@@ -1870,11 +1873,11 @@ public:
     }
 
     static std::string getTestCaseName(const testing::TestParamInfo<FluxReshapeParams>& obj) {
-        const auto& [move_multiply_up, num_heads_first, seq_len] = obj.param;
+        const auto& [move_multiply_up, num_heads_first, batch, seq_len] = obj.param;
         std::ostringstream result;
         result << (move_multiply_up ? "mul_reshape_reshape" : "reshape_mul_reshape")
                << (num_heads_first ? "_num_heads_first" : "_seq_len_first")
-               << (seq_len.is_static() ? "_static" : "_dynamic_seq_len");
+               << (batch.is_static() ? "" : "_dynamic_batch") << (seq_len.is_static() ? "" : "_dynamic_seq_len");
         return result.str();
     }
 
@@ -1882,9 +1885,9 @@ protected:
     void SetUp() override {
         TransformationTestsF::SetUp();
         disable_rt_info_check();
-        const auto& [move_multiply_up, num_heads_first, seq_len] = GetParam();
-        model = getModel(num_heads_first, seq_len);
-        model_ref = getModelRef(num_heads_first, seq_len);
+        const auto& [move_multiply_up, num_heads_first, batch, seq_len] = GetParam();
+        model = getModel(num_heads_first, batch, seq_len);
+        model_ref = getModelRef(num_heads_first, batch, seq_len);
         manager.register_pass<ov::pass::NopElimination>();
         if (move_multiply_up) {
             manager.register_pass<ov::pass::MoveEltwiseUpThroughDataMovScalar>(
@@ -1893,16 +1896,21 @@ protected:
         manager.register_pass<ov::pass::RoPEFusion>(true);
     }
 
-    static ov::ParameterVector getParameters(bool num_heads_first, const ov::Dimension& seq_len) {
-        const auto x_shape = num_heads_first ? ov::PartialShape{2, flux_num_heads, seq_len, flux_ndims}
-                                             : ov::PartialShape{2, seq_len, flux_num_heads, flux_ndims};
+    static ov::ParameterVector getParameters(bool num_heads_first, const ov::Dimension& batch, ov::Dimension seq_len) {
+        if (seq_len.is_dynamic()) {
+            seq_len.set_symbol(std::make_shared<ov::Symbol>());
+        }
+        const auto x_shape = num_heads_first ? ov::PartialShape{batch, flux_num_heads, seq_len, flux_ndims}
+                                             : ov::PartialShape{batch, seq_len, flux_num_heads, flux_ndims};
         const auto table_shape =
             num_heads_first ? ov::PartialShape{1, 1, seq_len, flux_ndims} : ov::PartialShape{1, seq_len, 1, flux_ndims};
         return makeFluxParameters(x_shape, table_shape, table_shape);
     }
 
-    static std::shared_ptr<ov::Model> getModel(bool num_heads_first, const ov::Dimension& seq_len) {
-        const auto params = getParameters(num_heads_first, seq_len);
+    static std::shared_ptr<ov::Model> getModel(bool num_heads_first,
+                                               const ov::Dimension& batch,
+                                               const ov::Dimension& seq_len) {
+        const auto params = getParameters(num_heads_first, batch, seq_len);
         auto output = num_heads_first ? makeFluxRotation(params[0], params[1], params[2])
                                       : makeFluxRotation(params[0],
                                                          params[1],
@@ -1912,8 +1920,10 @@ protected:
         return std::make_shared<ov::Model>(output, params);
     }
 
-    static std::shared_ptr<ov::Model> getModelRef(bool num_heads_first, const ov::Dimension& seq_len) {
-        const auto params = getParameters(num_heads_first, seq_len);
+    static std::shared_ptr<ov::Model> getModelRef(bool num_heads_first,
+                                                  const ov::Dimension& batch,
+                                                  const ov::Dimension& seq_len) {
+        const auto params = getParameters(num_heads_first, batch, seq_len);
         auto config = makeFluxConfig();
         // The matcher for num_heads in dimension 1 runs first and accepts any static dimension there.
         // This RoPE mode does not use head_cnt.
@@ -1929,7 +1939,11 @@ TEST_P(ConvertToROPEFluxReshapeTest, Fused) {}
 
 INSTANTIATE_TEST_SUITE_P(TransformationTestsF,
                          ConvertToROPEFluxReshapeTest,
-                         Combine(Bool(), Bool(), Values(ov::Dimension(64), ov::Dimension::dynamic())),
+                         Combine(Bool(), Bool(), Values(2), Values(64, ov::Dimension::dynamic())),
+                         ConvertToROPEFluxReshapeTest::getTestCaseName);
+INSTANTIATE_TEST_SUITE_P(TransformationTestsF_dynamic_batch,
+                         ConvertToROPEFluxReshapeTest,
+                         Combine(Bool(), Bool(), Values(ov::Dimension::dynamic()), Values(64)),
                          ConvertToROPEFluxReshapeTest::getTestCaseName);
 
 struct FluxTablesParams {
@@ -1939,14 +1953,34 @@ struct FluxTablesParams {
     ov::PartialShape sin;
 };
 
+void PrintTo(const FluxTablesParams& params, std::ostream* os) {
+    *os << params.name << ": x " << params.x << ", cos " << params.cos << ", sin " << params.sin;
+}
+
+using FluxUnsupportedTablesParams = std::tuple<bool,  // reshape: NopElimination replaces Squeeze and Unsqueeze
+                                               FluxTablesParams>;
+
 class ConvertToROPEFluxUnsupportedTablesTest : public TransformationTestsF,
-                                               public WithParamInterface<FluxTablesParams> {
+                                               public WithParamInterface<FluxUnsupportedTablesParams> {
+public:
+    static std::string getTestCaseName(const testing::TestParamInfo<FluxUnsupportedTablesParams>& obj) {
+        const auto& [reshape, shapes] = obj.param;
+        return shapes.name + (reshape ? "_reshape" : "_squeeze_unsqueeze");
+    }
+
 protected:
     void SetUp() override {
         TransformationTestsF::SetUp();
-        const auto params = makeFluxParameters(GetParam().x, GetParam().cos, GetParam().sin);
+        const auto& [reshape, shapes] = GetParam();
+        const auto params = makeFluxParameters(shapes.x, shapes.cos, shapes.sin);
         model = std::make_shared<ov::Model>(makeFluxRotation(params[0], params[1], params[2]), params);
-        manager.register_pass<ov::pass::RoPEFusionFlux>(true);
+        if (reshape) {
+            ov::pass::Manager nop_elimination;
+            nop_elimination.register_pass<ov::pass::NopElimination>();
+            nop_elimination.run_passes(model);
+            ASSERT_EQ(count_ops_of_type<v0::Squeeze>(model) + count_ops_of_type<v0::Unsqueeze>(model), 0);
+        }
+        manager.register_pass<ov::pass::RoPEFusion>(true);
     }
 };
 
@@ -1955,14 +1989,24 @@ TEST_P(ConvertToROPEFluxUnsupportedTablesTest, NotFused) {}
 INSTANTIATE_TEST_SUITE_P(
     TransformationTestsF,
     ConvertToROPEFluxUnsupportedTablesTest,
-    Values(FluxTablesParams{"tables_expand_batch", {1, 32, 64, 128}, {2, 1, 64, 128}, {2, 1, 64, 128}},
-           FluxTablesParams{"tables_have_width_1", {2, 32, 64, 128}, {1, 1, 64, 1}, {1, 1, 64, 1}},
-           FluxTablesParams{"tables_differ", {2, 32, 64, 128}, {1, 1, 64, 128}, {1, 1, 1, 128}},
-           FluxTablesParams{"tables_differ_dynamic_seq_len", {2, 32, -1, 128}, {1, 1, -1, 128}, {1, 1, -1, 1}},
-           FluxTablesParams{"sin_has_width_1_dynamic_cos", {2, 32, 64, 128}, {1, 1, 64, -1}, {1, 1, 64, 1}}),
-    [](const testing::TestParamInfo<FluxTablesParams>& obj) {
-        return obj.param.name;
-    });
+    Combine(Bool(),
+            Values(FluxTablesParams{"tables_expand_batch", {1, 32, 64, 128}, {2, 1, 64, 128}, {2, 1, 64, 128}},
+                   FluxTablesParams{"tables_have_width_1", {2, 32, 64, 128}, {1, 1, 64, 1}, {1, 1, 64, 1}},
+                   FluxTablesParams{"tables_differ", {2, 32, 64, 128}, {1, 1, 64, 128}, {1, 1, 1, 128}},
+                   FluxTablesParams{"tables_differ_dynamic_seq_len", {2, 32, -1, 128}, {1, 1, -1, 128}, {1, 1, -1, 1}},
+                   FluxTablesParams{"sin_has_width_1_dynamic_cos", {2, 32, 64, 128}, {1, 1, 64, -1}, {1, 1, 64, 1}})),
+    ConvertToROPEFluxUnsupportedTablesTest::getTestCaseName);
+
+// The shapes may be unsupported at run time
+INSTANTIATE_TEST_SUITE_P(
+    TransformationTestsF_dynamic,
+    ConvertToROPEFluxUnsupportedTablesTest,
+    Combine(Values(true),
+            Values(FluxTablesParams{"tables_may_have_width_1", {2, 32, -1, 128}, {1, 1, -1, -1}, {1, 1, -1, -1}},
+                   FluxTablesParams{"tables_may_expand_batch", {-1, 32, 64, 128}, {2, 1, 64, 128}, {2, 1, 64, 128}},
+                   FluxTablesParams{"tables_may_expand_seq_len", {2, 32, -1, 128}, {1, 1, -1, 128}, {1, 1, -1, 128}},
+                   FluxTablesParams{"tables_may_differ", {2, 32, 64, 128}, {-1, 1, 64, 128}, {-1, 1, 64, 128}})),
+    ConvertToROPEFluxUnsupportedTablesTest::getTestCaseName);
 
 TEST_F(TransformationTestsF, ConvertToROPE_Flux_different_output_layout) {
     const int seq_len = 64;
@@ -1974,6 +2018,35 @@ TEST_F(TransformationTestsF, ConvertToROPE_Flux_different_output_layout) {
                                    {0, flux_num_heads, 0, -1, 2},
                                    {seq_len, flux_num_heads, 1, flux_ndims});
     model = std::make_shared<ov::Model>(output, params);
+    manager.register_pass<ov::pass::RoPEFusionFlux>(true);
+}
+
+// Squeeze and Unsqueeze are fused with axis -1 only
+TEST_F(TransformationTestsF, ConvertToROPE_Flux_squeeze_unsqueeze_axis_4) {
+    const ov::PartialShape table_shape{1, 1, -1, -1};
+    const auto params = makeFluxParameters({-1, flux_num_heads, -1, flux_ndims}, table_shape, table_shape);
+    auto output = makeFluxRotation(params[0],
+                                   params[1],
+                                   params[2],
+                                   {0, flux_num_heads, 0, -1, 2},
+                                   {0, flux_num_heads, 0, flux_ndims},
+                                   4);
+    model = std::make_shared<ov::Model>(output, params);
+    manager.register_pass<ov::pass::RoPEFusion>(true);
+}
+
+TEST_F(TransformationTestsF, ConvertToROPE_Flux_possibly_different_output_layout) {
+    const ov::PartialShape table_shape{1, 1, 1, flux_ndims};
+    const auto params = makeFluxParameters({1, flux_num_heads, -1, flux_ndims}, table_shape, table_shape);
+    auto output = makeFluxRotation(params[0],
+                                   params[1],
+                                   params[2],
+                                   {0, flux_num_heads, 0, -1, 2},
+                                   {-1, flux_num_heads, 1, flux_ndims});
+    model = std::make_shared<ov::Model>(output, params);
+    ov::pass::Manager nop_elimination;
+    nop_elimination.register_pass<ov::pass::NopElimination>();
+    nop_elimination.run_passes(model);
     manager.register_pass<ov::pass::RoPEFusionFlux>(true);
 }
 

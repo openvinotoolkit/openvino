@@ -109,6 +109,32 @@ static std::shared_ptr<ov::Node> gen_chatglm_const() {
     return pattern::wrap_type<v0::Constant>(pred);
 }
 
+// RoPE returns the shape of x and reads full-width cos and sin with the same offsets.
+static bool flux_shapes_can_be_supported(const ov::PartialShape& x,
+                                         const ov::PartialShape& cos,
+                                         const ov::PartialShape& sin,
+                                         const ov::PartialShape& output) {
+    return output.compatible(x) && cos[3].compatible(x[3]) && sin[3].compatible(x[3]) && cos.compatible(sin);
+}
+
+// Same requirements, for every shape possible at run time. Dynamic dimensions are equal if their symbols are.
+static bool flux_shapes_are_supported(const ov::PartialShape& x,
+                                      const ov::PartialShape& rotated_x,
+                                      const ov::PartialShape& cos,
+                                      const ov::PartialShape& sin) {
+    using ov::symbol::util::dims_are_equal;
+    size_t unknown_dims = 0;
+    for (size_t i = 0; i < 4; ++i) {
+        const bool is_broadcasted = i != 3 && cos[i] == 1;
+        if (!dims_are_equal(cos[i], sin[i]) || !(is_broadcasted || dims_are_equal(cos[i], x[i]))) {
+            return false;
+        }
+        unknown_dims += !dims_are_equal(rotated_x[i], x[i]);
+    }
+    // x and rotated_x have the same number of elements, so they can't differ in one dimension only.
+    return unknown_dims <= 1;
+}
+
 RoPEFusionFlux::RoPEFusionFlux(bool num_heads_transposed) {
     MATCHER_SCOPE(RoPEFusionFlux);
     // x[?,24,?,128 | [?,?,24,128]]
@@ -135,15 +161,17 @@ RoPEFusionFlux::RoPEFusionFlux(bool num_heads_transposed) {
     // Concat with the other Split output requires the original shape back, so the reshapes cancel out.
     auto squeezed = pattern::shape_matches("[" + num_heads_pattern + ", ?]");
     auto unsqueezed = pattern::shape_matches("[" + num_heads_pattern + ", ?, 1]");
-    auto opt_squeeze =
-        pattern::optional<opset1::Squeeze, opset1::Reshape>({split->output(1), pattern::any_input()}, squeezed);
-    auto x1_1_neg = pattern::wrap_type<opset1::Multiply>({opt_squeeze, -1}, {{"auto_broadcast", "numpy"}});
-    auto opt_squeeze_1 =
-        pattern::optional<opset1::Squeeze, opset1::Reshape>({x1_1_neg, pattern::any_input()}, squeezed);
-    auto opt_unsqueeze =
-        pattern::optional<opset1::Unsqueeze, opset1::Reshape>({opt_squeeze_1, pattern::any_input()}, unsqueezed);
+    auto opt_squeeze = pattern::optional<opset1::Squeeze>({split->output(1), -1});
+    auto squeeze_reshape = pattern::wrap_type<opset1::Reshape>({split->output(1), pattern::any_input()}, squeezed);
+    auto x1_1_neg =
+        pattern::wrap_type<opset1::Multiply>({opt_squeeze | squeeze_reshape, -1}, {{"auto_broadcast", "numpy"}});
+    auto opt_squeeze_1 = pattern::optional<opset1::Squeeze>({x1_1_neg, -1});
+    auto squeeze_reshape_1 = pattern::wrap_type<opset1::Reshape>({x1_1_neg, pattern::any_input()}, squeezed);
+    auto squeezed_neg = opt_squeeze_1 | squeeze_reshape_1;
+    auto opt_unsqueeze = pattern::optional<opset1::Unsqueeze>({squeezed_neg, -1});
+    auto unsqueeze_reshape = pattern::wrap_type<opset1::Reshape>({squeezed_neg, pattern::any_input()}, unsqueezed);
 
-    auto x2 = pattern::wrap_type<opset1::Concat>({opt_unsqueeze, split->output(0)}, {{"axis", -1}});
+    auto x2 = pattern::wrap_type<opset1::Concat>({opt_unsqueeze | unsqueeze_reshape, split->output(0)}, {{"axis", -1}});
     auto x3 = pattern::wrap_type<opset1::Reshape>({x2, pattern::any_input()},
                                                   pattern::shape_matches("[" + num_heads_pattern + ", head_size]"));
 
@@ -162,12 +190,15 @@ RoPEFusionFlux::RoPEFusionFlux(bool num_heads_transposed) {
         if (!num_heads.is_static() || !head_size.is_static()) {
             return false;
         }
-        // RoPE returns the shape of x and reads full-width cos and sin with the same offsets.
         const auto& x_shape = pattern_map.at(x).get_partial_shape();
         const auto& cos_shape = pattern_map.at(t_cos).get_partial_shape();
         const auto& sin_shape = pattern_map.at(t_sin).get_partial_shape();
-        if (!root->get_output_partial_shape(0).compatible(x_shape) || !cos_shape[3].compatible(x_shape[3]) ||
-            !sin_shape[3].compatible(x_shape[3]) || !cos_shape.compatible(sin_shape)) {
+        if (!flux_shapes_can_be_supported(x_shape, cos_shape, sin_shape, root->get_output_partial_shape(0))) {
+            return false;
+        }
+        if ((pattern_map.count(squeeze_reshape) || pattern_map.count(squeeze_reshape_1) ||
+             pattern_map.count(unsqueeze_reshape)) &&
+            !flux_shapes_are_supported(x_shape, pattern_map.at(x3).get_partial_shape(), cos_shape, sin_shape)) {
             return false;
         }
 
@@ -188,7 +219,19 @@ RoPEFusionFlux::RoPEFusionFlux(bool num_heads_transposed) {
         auto new_node = std::make_shared<ov::op::internal::RoPE>(new_args, config);
         new_node->set_friendly_name(old_node->get_friendly_name());
         NodeVector fused_nodes{m.get_pattern_map().at(split)};
-        for (const auto& node : {x1, opt_squeeze, x1_1_neg, opt_squeeze_1, opt_unsqueeze, x2, x3, y1, y2, result}) {
+        for (const auto& node : {x1,
+                                 opt_squeeze,
+                                 squeeze_reshape,
+                                 x1_1_neg,
+                                 opt_squeeze_1,
+                                 squeeze_reshape_1,
+                                 opt_unsqueeze,
+                                 unsqueeze_reshape,
+                                 x2,
+                                 x3,
+                                 y1,
+                                 y2,
+                                 result}) {
             if (pattern_map.count(node)) {
                 fused_nodes.push_back(pattern_map.at(node).get_node_shared_ptr());
             }
