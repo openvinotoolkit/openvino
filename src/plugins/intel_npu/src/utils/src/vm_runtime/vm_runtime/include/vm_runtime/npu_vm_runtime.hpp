@@ -4,18 +4,18 @@
 
 #pragma once
 
-#include <level_zero/ze_api.h>
-
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
 
-#include "ze_graph_ext.h"
-
 namespace intel_npu {
 class ZeroInitStructsHolder;
 class CommandQueue;
+
+namespace vm {
+struct NetworkMetadata;
+}  // namespace vm
 }  // namespace intel_npu
 
 extern "C" {
@@ -65,10 +65,10 @@ extern "C" {
 ///     - VM runtime versions contain major and minor attributes, use
 ///       ::NPU_VM_RUNTIME_MAJOR_VERSION and ::NPU_VM_RUNTIME_MINOR_VERSION
 typedef enum _npu_vm_runtime_version_t {
-    NPU_VM_RUNTIME_VERSION_1_0 = ZE_MAKE_VERSION(1, 0),           ///< version 1.0
-    NPU_VM_RUNTIME_VERSION_1_1 = ZE_MAKE_VERSION(1, 1),           ///< version 1.1
-    NPU_VM_RUNTIME_VERSION_2_0 = ZE_MAKE_VERSION(2, 0),           ///< version 2.0
-    NPU_VM_RUNTIME_VERSION_CURRENT = NPU_VM_RUNTIME_VERSION_2_0,  ///< latest known version
+    NPU_VM_RUNTIME_VERSION_1_0 = NPU_VM_RUNTIME_MAKE_VERSION(1, 0),  ///< version 1.0
+    NPU_VM_RUNTIME_VERSION_1_1 = NPU_VM_RUNTIME_MAKE_VERSION(1, 1),  ///< version 1.1
+    NPU_VM_RUNTIME_VERSION_2_0 = NPU_VM_RUNTIME_MAKE_VERSION(2, 0),  ///< version 2.0
+    NPU_VM_RUNTIME_VERSION_CURRENT = NPU_VM_RUNTIME_VERSION_2_0,     ///< latest known version
     NPU_VM_RUNTIME_VERSION_FORCE_UINT32 = 0x7fffffff,
 } npu_vm_runtime_version_t;
 
@@ -135,12 +135,9 @@ NPU_VM_RUNTIME_APIEXPORT npu_vm_runtime_result_t NPU_VM_RUNTIME_APICALL npuVMRun
 ///////////////////////////////////////////////////////////////////////////////
 /// @brief Get metadata from VM runtime instance
 NPU_VM_RUNTIME_APIEXPORT npu_vm_runtime_result_t NPU_VM_RUNTIME_APICALL npuVMRuntimeGetMetadata(
-        npu_vm_runtime_handle_t hRuntime,  ///< [in] handle of VM runtime object
-        uint32_t argIndex,                 ///< [in] index of the argument
-        ze_graph_argument_properties_3_t*
-                pGraphArgumentProperties,                      ///< [out] query result for graph argument properties
-        ze_graph_argument_metadata_t* pGraphArgumentMetadata,  ///< [out] query result for graph argument metadata
-        int64_t* upperBound);
+        npu_vm_runtime_handle_t hRuntime,          ///< [in] handle of VM runtime object
+        intel_npu::vm::NetworkMetadata& metadata   ///< [out] network metadata parsed from the blob
+);
 
 ///////////////////////////////////////////////////////////////////////////////
 /// @brief Create MemRef handle

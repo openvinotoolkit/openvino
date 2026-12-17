@@ -4,8 +4,11 @@
 
 #include "dynamic_graph.hpp"
 
+#include <cstdint>
 #include <iterator>
+#include <limits>
 #include <ostream>
+#include <string>
 
 #include "intel_npu/common/compiler_adapter_factory.hpp"
 #include "intel_npu/config/options.hpp"
@@ -15,11 +18,124 @@
 #include "intel_npu/utils/zero/zero_api.hpp"
 #include "intel_npu/utils/zero/zero_cmd_queue_pool.hpp"
 #include "intel_npu/utils/zero/zero_utils.hpp"
-#include "ze_graph_ext_wrappers.hpp"
+#include "npu_bytecode_utils/network_description.hpp"
+#include "openvino/core/dimension.hpp"
+#include "openvino/core/partial_shape.hpp"
 
 namespace intel_npu {
 
 namespace {
+IODescriptor convertVMIODescriptor(const uint32_t indexUsedByDriver,
+                                   const bool isInput,
+                                   const vm::IODescriptor& vmDesc,
+                                   const Logger& logger) {
+    ov::Shape shapeFromCompiler;
+    if (vmDesc.shapeFromCompiler.rank().is_static()) {
+        shapeFromCompiler.reserve(vmDesc.shapeFromCompiler.rank().get_length());
+        for (const auto& dim : vmDesc.shapeFromCompiler) {
+            if (!dim.is_dynamic() && dim.get_length() >= 0 &&
+                static_cast<uint64_t>(dim.get_length()) <= std::numeric_limits<uint32_t>::max()) {
+                shapeFromCompiler.push_back(static_cast<size_t>(dim.get_length()));
+            } else {
+                // Unbounded dynamic dimensions are encoded as 0 in the static shapeFromCompiler,
+                // matching the Level Zero dims convention expected by DynamicPipeline / ZeroDynamicInferRequest.
+                shapeFromCompiler.push_back(0);
+            }
+        }
+    }
+
+    const auto& sourceIRShape =
+        vmDesc.shapeFromIRModel.has_value() ? vmDesc.shapeFromIRModel.value() : vmDesc.shapeFromCompiler;
+    ov::PartialShape shapeFromIRModel;
+    if (sourceIRShape.rank().is_static()) {
+        const auto irRank = static_cast<size_t>(sourceIRShape.rank().get_length());
+        if (irRank != shapeFromCompiler.size()) {
+            OPENVINO_THROW("Invalid VM runtime metadata for argument index ",
+                           indexUsedByDriver,
+                           ": metadata shape rank ",
+                           irRank,
+                           " does not match compiler shape rank ",
+                           shapeFromCompiler.size());
+        }
+
+        const auto dynamicDim = std::numeric_limits<uint64_t>::max();
+        shapeFromIRModel.reserve(irRank);
+        for (size_t id = 0; id < irRank; ++id) {
+            const auto& dim = sourceIRShape[id];
+            if (!dim.is_dynamic()) {
+                const auto staticDim = static_cast<uint64_t>(dim.get_length());
+                const bool isPluginBatchingDimension =
+                    id == utils::BATCH_AXIS && shapeFromCompiler[id] == utils::DEFAULT_BATCH_SIZE;
+                if ((staticDim != shapeFromCompiler[id] && !isPluginBatchingDimension) ||
+                    (isPluginBatchingDimension && staticDim < shapeFromCompiler[id])) {
+                    OPENVINO_THROW("Invalid VM runtime metadata for argument index ",
+                                   indexUsedByDriver,
+                                   ": static metadata dimension ",
+                                   id,
+                                   " value ",
+                                   staticDim,
+                                   " does not match compiler argument dimension ",
+                                   shapeFromCompiler[id]);
+                }
+                shapeFromIRModel.push_back(staticDim);
+            } else if (id == utils::BATCH_AXIS && shapeFromCompiler[id] == utils::DEFAULT_BATCH_SIZE) {
+                logger.info("Ignore dynamic batch size upper limit, but keep the dimension dynamic as a metadata "
+                            "from compiler has been lost.");
+                shapeFromIRModel.push_back(ov::Dimension(1, dynamicDim));
+            } else if (shapeFromCompiler[id] == 0) {
+                shapeFromIRModel.push_back(ov::Dimension::dynamic());
+            } else {
+                shapeFromIRModel.push_back(ov::Dimension(1, shapeFromCompiler[id]));
+            }
+        }
+    }
+
+    std::string nameFromCompiler = vmDesc.nameFromCompiler;
+    bool isStateInput = false;
+    bool isStateOutput = false;
+    bool isShapeTensor = false;
+    bool isInitInputWeights = false;
+    bool isInitOutputWeights = false;
+    bool isMainInputWeights = false;
+    if (isInput && isStateInputName(nameFromCompiler)) {
+        nameFromCompiler = nameFromCompiler.substr(READVALUE_PREFIX.length());
+        isStateInput = true;
+    } else if (!isInput && isStateOutputName(nameFromCompiler)) {
+        nameFromCompiler = nameFromCompiler.substr(ASSIGN_PREFIX.length());
+        isStateOutput = true;
+    } else if (isShapeTensorName(nameFromCompiler)) {
+        nameFromCompiler = nameFromCompiler.substr(SHAPE_TENSOR_PREFIX.length());
+        isShapeTensor = true;
+    } else if (isInput && isInitInputWeightsName(nameFromCompiler)) {
+        nameFromCompiler = nameFromCompiler.substr(INIT_INPUT_WEIGHTS_PREFIX.length());
+        isInitInputWeights = true;
+    } else if (!isInput && isInitOutputWeightsName(nameFromCompiler)) {
+        nameFromCompiler = nameFromCompiler.substr(INIT_OUTPUT_WEIGHTS_PREFIX.length());
+        isInitOutputWeights = true;
+    } else if (isInput && isMainInputWeightsName(nameFromCompiler)) {
+        nameFromCompiler = nameFromCompiler.substr(MAIN_INPUT_WEIGHTS_PREFIX.length());
+        isMainInputWeights = true;
+    }
+
+    std::string nodeFriendlyName = vmDesc.nodeFriendlyName.empty() ? vmDesc.nameFromCompiler : vmDesc.nodeFriendlyName;
+
+    return {std::move(nameFromCompiler),
+            vmDesc.precision,
+            shapeFromCompiler,
+            isStateInput,
+            isStateOutput,
+            isShapeTensor,
+            isInitInputWeights,
+            isInitOutputWeights,
+            isMainInputWeights,
+            std::nullopt,
+            std::move(nodeFriendlyName),
+            vmDesc.outputTensorNames,
+            std::optional<ov::PartialShape>(std::move(shapeFromIRModel)),
+            indexUsedByDriver,
+            true};
+}
+
 void populateRuntimeConfigChain(NpuVMRuntimeConfigChain& configChain, const Config& config) {
     configChain.append(
         NPU_VM_RUNTIME_CONFIG_TYPE_QUEUE_PRIORITY,
@@ -65,33 +181,22 @@ void DynamicGraph::create_execution_engine(const Config& config) {
 }
 
 void DynamicGraph::prepare_metadata() {
+    vm::NetworkMetadata vmMetadata;
+    if (npuVMRuntimeGetMetadata(_engine, vmMetadata) != NPU_VM_RUNTIME_RESULT_SUCCESS) {
+        OPENVINO_THROW("Failed to get VM runtime metadata");
+    }
+
     _metadata.inputs.clear();
     _metadata.outputs.clear();
-    for (uint32_t i = 0; i < _engineProperties.numOfGraphArgs; ++i) {
-        // TODO: follow graph ext to support Optional metadata for weightless model
-        ze_graph_argument_properties_3_t arg = {};
-        arg.stype = ZE_STRUCTURE_TYPE_GRAPH_ARGUMENT_PROPERTIES_3;
-        ze_graph_argument_metadata_t meta = {};
-        meta.stype = ZE_STRUCTURE_TYPE_GRAPH_ARGUMENT_METADATA;
+    _metadata.inputs.reserve(vmMetadata.inputs.size());
+    _metadata.outputs.reserve(vmMetadata.outputs.size());
 
-        std::array<int64_t, ZE_MAX_GRAPH_ARGUMENT_DIMENSIONS_SIZE> upperBound = {};
-        if (npuVMRuntimeGetMetadata(_engine, i, &arg, &meta, upperBound.data()) != NPU_VM_RUNTIME_RESULT_SUCCESS) {
-            OPENVINO_THROW("Failed to get VM runtime metadata");
-        }
-        IODescriptor ioDesc = createIODescriptorFromLevelZero(i, arg, meta);
-        ioDesc.supportsStridedLayout = true;
-        switch (arg.type) {
-        case ZE_GRAPH_ARGUMENT_TYPE_INPUT: {
-            _metadata.inputs.push_back(std::move(ioDesc));
-        } break;
-        case ZE_GRAPH_ARGUMENT_TYPE_OUTPUT: {
-            _metadata.outputs.push_back(std::move(ioDesc));
-        } break;
-        default: {
-            OPENVINO_THROW("Invalid ze_graph_argument_type_t found in ze_graph_argument_properties_3_t object: ",
-                           arg.type);
-        }
-        }
+    uint32_t driverIndex = 0;
+    for (const auto& input : vmMetadata.inputs) {
+        _metadata.inputs.push_back(convertVMIODescriptor(driverIndex++, /*isInput=*/true, input, _logger));
+    }
+    for (const auto& output : vmMetadata.outputs) {
+        _metadata.outputs.push_back(convertVMIODescriptor(driverIndex++, /*isInput=*/false, output, _logger));
     }
     _metadata.bindRelatedDescriptors();
 }

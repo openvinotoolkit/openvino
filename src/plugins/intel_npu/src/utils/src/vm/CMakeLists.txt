@@ -25,11 +25,12 @@ target_include_directories(${TARGET_NAME}
         $<TARGET_PROPERTY:openvino::core::dev,INTERFACE_INCLUDE_DIRECTORIES>
         $<TARGET_PROPERTY:openvino::runtime::dev,INTERFACE_INCLUDE_DIRECTORIES>
         $<TARGET_PROPERTY:openvino::intel_npu_vm_runtime,INTERFACE_INCLUDE_DIRECTORIES>
+        $<TARGET_PROPERTY:openvino::intel_npu_bytecode_utils,INTERFACE_INCLUDE_DIRECTORIES>
 )
 
 target_link_libraries(${TARGET_NAME} PUBLIC
-    LevelZero::NPUExt     # contain ze_graph_ext.h for npu_vm_runtime.hpp
-    openvino::zero_loader # contain level_zero/ze_api.h> for npu_vm_runtime.hpp
+    LevelZero::NPUExt     # contain ze_graph_ext.h for zero_utils.hpp (included by mem_ref_type.cpp)
+    openvino::zero_loader # contain level_zero/ze_api.h for zero_utils.hpp (included by mem_ref_type.cpp)
 )
 
 if(NOT BUILD_SHARED_LIBS)

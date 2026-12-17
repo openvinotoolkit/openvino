@@ -15,6 +15,7 @@
 #include "intel_npu/utils/zero/zero_result.hpp"
 #include "intel_npu/utils/zero/zero_utils.hpp"
 #include "intel_npu/utils/zero/zero_wrappers.hpp"
+#include "npu_bytecode_utils/network_description.hpp"
 #include "vm_runtime/npu_vm_runtime.hpp"
 
 #include <openvino/openvino.hpp>
@@ -31,9 +32,7 @@ struct npu_vm_runtime_fntbl {
                                                             npu_vm_runtime_properties_t* pProperties);
     using npu_vm_runtime_destroy_t = npu_vm_runtime_result_t(npu_vm_runtime_handle_t hRuntime);
     using npu_vm_runtime_get_metadata_t =
-            npu_vm_runtime_result_t(npu_vm_runtime_handle_t hRuntime, uint32_t argIndex,
-                                    ze_graph_argument_properties_3_t* pGraphArgumentProperties,
-                                    ze_graph_argument_metadata_t* pGraphArgumentMetadata, int64_t* upperBound);
+            npu_vm_runtime_result_t(npu_vm_runtime_handle_t hRuntime, intel_npu::vm::NetworkMetadata& metadata);
     using npu_vm_runtime_destroy_execution_context_t =
             npu_vm_runtime_result_t(npu_vm_runtime_execution_context_handle_t phExecutionHandle);
     using npu_vm_runtime_create_mem_ref_t = npu_vm_runtime_result_t(int64_t dimsCount,
@@ -313,26 +312,31 @@ protected:
                             const std::shared_ptr<intel_npu::ZeroInitStructsHolder>& initStruct,
                             std::vector<ZeroMemRef>& inputs, std::vector<ZeroMemRef>& outputs) {
         constexpr std::size_t kPageSize = 4096;
-        ze_graph_argument_properties_3_t arg;
-        ze_graph_argument_metadata_t meta;
-        int64_t upperBound[5];
-        for (uint32_t i = 0; i < props.numOfGraphArgs; i++) {
-            ASSERT_EQ(fntbl.npuVMRuntimeGetMetadata(handle, i, &arg, &meta, upperBound), NPU_VM_RUNTIME_RESULT_SUCCESS);
+        intel_npu::vm::NetworkMetadata metadata;
+        ASSERT_EQ(fntbl.npuVMRuntimeGetMetadata(handle, metadata), NPU_VM_RUNTIME_RESULT_SUCCESS);
+        ASSERT_EQ(metadata.inputs.size() + metadata.outputs.size(), props.numOfGraphArgs);
 
+        auto allocateMemRef = [&](const intel_npu::vm::IODescriptor& desc, bool isInput,
+                                  std::vector<ZeroMemRef>& target) {
             ov::Shape shapeFromCompiler;
-            for (uint32_t d = 0; d < arg.dims_count; d++) {
-                shapeFromCompiler.push_back(arg.dims[d]);
+            if (desc.shapeFromCompiler.rank().is_static()) {
+                for (const auto& dim : desc.shapeFromCompiler) {
+                    if (!dim.is_dynamic() && dim.get_length() >= 0 &&
+                        static_cast<uint64_t>(dim.get_length()) <= std::numeric_limits<uint32_t>::max()) {
+                        shapeFromCompiler.push_back(static_cast<size_t>(dim.get_length()));
+                    } else {
+                        shapeFromCompiler.push_back(0);
+                    }
+                }
             }
 
-            ov::element::Type_t precision = intel_npu::zeroUtils::toOVElementType(arg.devicePrecision);
-            ov::element::Type elementType(precision);
-            size_t totalSize = std::accumulate(shapeFromCompiler.begin(), shapeFromCompiler.end(), elementType.size(),
+            size_t totalSize = std::accumulate(shapeFromCompiler.begin(), shapeFromCompiler.end(), desc.precision.size(),
                                                [](size_t a, size_t b) {
                                                    return a * b;
                                                });
 
-            std::shared_ptr<intel_npu::ZeroMem> memPtr = intel_npu::zero_mem::allocate_memory(
-                    initStruct, totalSize, kPageSize, arg.type == ZE_GRAPH_ARGUMENT_TYPE_INPUT);
+            std::shared_ptr<intel_npu::ZeroMem> memPtr =
+                    intel_npu::zero_mem::allocate_memory(initStruct, totalSize, kPageSize, isInput);
 
             void* pData = memPtr->data();
             std::vector<int64_t> tensorSize(shapeFromCompiler.begin(), shapeFromCompiler.end());
@@ -350,11 +354,14 @@ protected:
                                                   static_cast<int64_t>(tensorSize.size())),
                       NPU_VM_RUNTIME_RESULT_SUCCESS);
 
-            if (arg.type == ZE_GRAPH_ARGUMENT_TYPE_INPUT) {
-                inputs.emplace_back(memPtr, hMemRef);
-            } else if (arg.type == ZE_GRAPH_ARGUMENT_TYPE_OUTPUT) {
-                outputs.emplace_back(memPtr, hMemRef);
-            }
+            target.emplace_back(memPtr, hMemRef);
+        };
+
+        for (const auto& desc : metadata.inputs) {
+            ASSERT_NO_FATAL_FAILURE(allocateMemRef(desc, /*isInput=*/true, inputs));
+        }
+        for (const auto& desc : metadata.outputs) {
+            ASSERT_NO_FATAL_FAILURE(allocateMemRef(desc, /*isInput=*/false, outputs));
         }
     }
 
@@ -424,47 +431,33 @@ TEST_P(NPUVMRuntimeCAPITest, GetMetadata_ReturnsValidArgProperties) {
 
     ASSERT_GT(props.numOfGraphArgs, 0u);
 
-    for (uint32_t i = 0; i < props.numOfGraphArgs; i++) {
-        ze_graph_argument_properties_3_t argProps{};
-        ze_graph_argument_metadata_t argMeta{};
-        int64_t upperBound[ZE_MAX_GRAPH_ARGUMENT_DIMENSIONS_SIZE]{};
+    intel_npu::vm::NetworkMetadata metadata;
+    ASSERT_EQ(fntbl.npuVMRuntimeGetMetadata(handle, metadata), NPU_VM_RUNTIME_RESULT_SUCCESS);
+    EXPECT_EQ(metadata.inputs.size() + metadata.outputs.size(), props.numOfGraphArgs);
 
-        ASSERT_EQ(fntbl.npuVMRuntimeGetMetadata(handle, i, &argProps, &argMeta, upperBound),
-                  NPU_VM_RUNTIME_RESULT_SUCCESS);
-
-        // Type must be either input or output
-        EXPECT_TRUE(argProps.type == ZE_GRAPH_ARGUMENT_TYPE_INPUT || argProps.type == ZE_GRAPH_ARGUMENT_TYPE_OUTPUT);
-
-        // Precision must be resolved — UNKNOWN indicates unhandled element type
-        EXPECT_NE(argProps.networkPrecision, ZE_GRAPH_ARGUMENT_PRECISION_UNKNOWN);
-        EXPECT_NE(argProps.devicePrecision, ZE_GRAPH_ARGUMENT_PRECISION_UNKNOWN);
+    auto validateDescriptor = [](const intel_npu::vm::IODescriptor& desc) {
+        // Precision must be resolved — dynamic indicates unhandled element type
+        EXPECT_NE(desc.precision, ov::element::dynamic);
 
         // Name must be non-empty
-        EXPECT_GT(strnlen(argProps.name, ZE_MAX_GRAPH_ARGUMENT_NAME), 0u);
+        EXPECT_FALSE(desc.nameFromCompiler.empty());
 
-        // Rank must be positive
-        EXPECT_GT(argProps.dims_count, 0u);
+        // Rank must be static and positive
+        ASSERT_TRUE(desc.shapeFromCompiler.rank().is_static());
+        EXPECT_GT(desc.shapeFromCompiler.rank().get_length(), 0);
+    };
 
-        // Metadata argument type must match properties
-        EXPECT_EQ(argMeta.type, argProps.type);
+    for (const auto& input : metadata.inputs) {
+        validateDescriptor(input);
     }
-
-    // Out-of-range index must return an error
-    {
-        ze_graph_argument_properties_3_t argProps{};
-        ze_graph_argument_metadata_t argMeta{};
-        int64_t upperBound[ZE_MAX_GRAPH_ARGUMENT_DIMENSIONS_SIZE]{};
-        EXPECT_NE(fntbl.npuVMRuntimeGetMetadata(handle, props.numOfGraphArgs, &argProps, &argMeta, upperBound),
-                  NPU_VM_RUNTIME_RESULT_SUCCESS);
+    for (const auto& output : metadata.outputs) {
+        validateDescriptor(output);
     }
 
     // Null handle must return an error
     {
-        ze_graph_argument_properties_3_t argProps{};
-        ze_graph_argument_metadata_t argMeta{};
-        int64_t upperBound[ZE_MAX_GRAPH_ARGUMENT_DIMENSIONS_SIZE]{};
-        EXPECT_NE(fntbl.npuVMRuntimeGetMetadata(nullptr, 0, &argProps, &argMeta, upperBound),
-                  NPU_VM_RUNTIME_RESULT_SUCCESS);
+        intel_npu::vm::NetworkMetadata invalidMetadata;
+        EXPECT_NE(fntbl.npuVMRuntimeGetMetadata(nullptr, invalidMetadata), NPU_VM_RUNTIME_RESULT_SUCCESS);
     }
 
     EXPECT_EQ(fntbl.npuVMRuntimeDestroy(handle), NPU_VM_RUNTIME_RESULT_SUCCESS);
@@ -492,40 +485,20 @@ TEST_P(NPUVMRuntimeCAPITest, GetMetadata_ExactValuesForBytecodeBlob) {
     // serialization.mlir metadata section defines 1 input + 1 output = 2 graph args
     ASSERT_EQ(props.numOfGraphArgs, 2u);
 
-    struct ExpectedArg {
-        const char* name;
-        ze_graph_argument_type_t type;
-        uint32_t dimsCount;
-        uint32_t dims[ZE_MAX_GRAPH_ARGUMENT_DIMENSIONS_SIZE];
-    };
+    intel_npu::vm::NetworkMetadata metadata;
+    ASSERT_EQ(fntbl.npuVMRuntimeGetMetadata(handle, metadata), NPU_VM_RUNTIME_RESULT_SUCCESS);
+    ASSERT_EQ(metadata.inputs.size(), 1u);
+    ASSERT_EQ(metadata.outputs.size(), 1u);
 
-    const ExpectedArg expected[] = {
-            {"Another example", ZE_GRAPH_ARGUMENT_TYPE_INPUT, 3, {42, 100, 50}},
-            {"arithmetic", ZE_GRAPH_ARGUMENT_TYPE_OUTPUT, 3, {42, 100, 50}},
-    };
+    const ov::PartialShape expectedShape{42, 100, 50};
 
-    for (uint32_t i = 0; i < props.numOfGraphArgs; i++) {
-        ze_graph_argument_properties_3_t argProps{};
-        ze_graph_argument_metadata_t argMeta{};
-        int64_t upperBound[ZE_MAX_GRAPH_ARGUMENT_DIMENSIONS_SIZE]{};
+    EXPECT_EQ(metadata.inputs[0].nameFromCompiler, "Another example");
+    EXPECT_EQ(metadata.inputs[0].precision, ov::element::f32);
+    EXPECT_EQ(metadata.inputs[0].shapeFromCompiler, expectedShape);
 
-        ASSERT_EQ(fntbl.npuVMRuntimeGetMetadata(handle, i, &argProps, &argMeta, upperBound),
-                  NPU_VM_RUNTIME_RESULT_SUCCESS);
-
-        EXPECT_STREQ(argProps.name, expected[i].name) << "Arg " << i << " name mismatch";
-        EXPECT_EQ(argProps.type, expected[i].type) << "Arg " << i << " type mismatch";
-        EXPECT_EQ(argProps.networkPrecision, ZE_GRAPH_ARGUMENT_PRECISION_FP32)
-                << "Arg " << i << " networkPrecision mismatch";
-        EXPECT_EQ(argProps.devicePrecision, ZE_GRAPH_ARGUMENT_PRECISION_FP32)
-                << "Arg " << i << " devicePrecision mismatch";
-        EXPECT_EQ(argProps.dims_count, expected[i].dimsCount) << "Arg " << i << " dims_count mismatch";
-        for (uint32_t d = 0; d < expected[i].dimsCount; d++) {
-            EXPECT_EQ(argProps.dims[d], expected[i].dims[d]) << "Arg " << i << " dim[" << d << "] mismatch";
-        }
-
-        EXPECT_EQ(argMeta.type, expected[i].type) << "Arg " << i << " metadata type mismatch";
-        EXPECT_STREQ(argMeta.friendly_name, expected[i].name) << "Arg " << i << " friendly_name mismatch";
-    }
+    EXPECT_EQ(metadata.outputs[0].nameFromCompiler, "arithmetic");
+    EXPECT_EQ(metadata.outputs[0].precision, ov::element::f32);
+    EXPECT_EQ(metadata.outputs[0].shapeFromCompiler, expectedShape);
 
     EXPECT_EQ(fntbl.npuVMRuntimeDestroy(handle), NPU_VM_RUNTIME_RESULT_SUCCESS);
 }
@@ -559,26 +532,35 @@ TEST_P(NPUVMRuntimeCAPITest, DISABLED_PredictShape2) {
     std::vector<LocalMemRef> inputs;
     std::vector<LocalMemRef> outputs;
 
-    ze_graph_argument_properties_3_t arg;
-    ze_graph_argument_metadata_t meta;
-    int64_t upperBound[ZE_MAX_GRAPH_ARGUMENT_DIMENSIONS_SIZE];
-    const uint64_t dynamicRankValue = std::numeric_limits<uint64_t>::max();
-    for (uint32_t i = 0; i < props.numOfGraphArgs; i++) {
-        ASSERT_EQ(fntbl.npuVMRuntimeGetMetadata(handle, i, &arg, &meta, upperBound), NPU_VM_RUNTIME_RESULT_SUCCESS);
+    intel_npu::vm::NetworkMetadata metadata;
+    ASSERT_EQ(fntbl.npuVMRuntimeGetMetadata(handle, metadata), NPU_VM_RUNTIME_RESULT_SUCCESS);
+    ASSERT_EQ(metadata.inputs.size() + metadata.outputs.size(), props.numOfGraphArgs);
 
+    auto makeLocalMemRef = [](const intel_npu::vm::IODescriptor& desc) {
         LocalMemRef localMemRef;
         localMemRef.basePtr = nullptr;
         localMemRef.data = nullptr;
         localMemRef.offset = 0;
-        localMemRef.dimsCount = arg.dims_count;
-        // Upper bound shape — actual size may be smaller
-        for (uint32_t d = 0; d < arg.dims_count; d++) {
-            localMemRef.sizes.push_back(arg.dims[d]);
+        if (desc.shapeFromCompiler.rank().is_static()) {
+            localMemRef.dimsCount = desc.shapeFromCompiler.rank().get_length();
+            // Upper bound shape — actual size may be smaller
+            for (const auto& dim : desc.shapeFromCompiler) {
+                if (!dim.is_dynamic() && dim.get_length() >= 0 &&
+                    static_cast<uint64_t>(dim.get_length()) <= std::numeric_limits<uint32_t>::max()) {
+                    localMemRef.sizes.push_back(dim.get_length());
+                } else {
+                    localMemRef.sizes.push_back(0);
+                }
+            }
+        } else {
+            localMemRef.dimsCount = 0;
         }
-        // Dimensions where shape[d] == max uint64 are dynamic
-        for (uint32_t d = 0; d < meta.shape_size; d++) {
-            if (meta.shape[d] == dynamicRankValue) {
-                localMemRef.dynamicRanks.push_back(d);
+        const auto& irShape = desc.shapeFromIRModel.has_value() ? desc.shapeFromIRModel.value() : desc.shapeFromCompiler;
+        if (irShape.rank().is_static()) {
+            for (int64_t d = 0; d < irShape.rank().get_length(); d++) {
+                if (irShape[d].is_dynamic()) {
+                    localMemRef.dynamicRanks.push_back(d);
+                }
             }
         }
         // Compute row-major (NCHW) strides
@@ -588,11 +570,14 @@ TEST_P(NPUVMRuntimeCAPITest, DISABLED_PredictShape2) {
             localMemRef.strides[d] = stride;
             stride *= localMemRef.sizes[d];
         }
-        if (arg.type == ZE_GRAPH_ARGUMENT_TYPE_INPUT) {
-            inputs.push_back(localMemRef);
-        } else if (arg.type == ZE_GRAPH_ARGUMENT_TYPE_OUTPUT) {
-            outputs.push_back(localMemRef);
-        }
+        return localMemRef;
+    };
+
+    for (const auto& desc : metadata.inputs) {
+        inputs.push_back(makeLocalMemRef(desc));
+    }
+    for (const auto& desc : metadata.outputs) {
+        outputs.push_back(makeLocalMemRef(desc));
     }
 
     std::vector<npu_vm_runtime_mem_ref_handle_t> inputArgs;
@@ -665,40 +650,20 @@ TEST_P(NPUVMRuntimeCAPITest, GetMetadata_ExactValuesForBytecodeBlob_v2) {
     // serialization.mlir metadata section defines 1 input + 1 output = 2 graph args
     ASSERT_EQ(props.numOfGraphArgs, 2u);
 
-    struct ExpectedArg {
-        const char* name;
-        ze_graph_argument_type_t type;
-        uint32_t dimsCount;
-        uint32_t dims[ZE_MAX_GRAPH_ARGUMENT_DIMENSIONS_SIZE];
-    };
+    intel_npu::vm::NetworkMetadata metadata;
+    ASSERT_EQ(fntbl.npuVMRuntimeGetMetadata(handle, metadata), NPU_VM_RUNTIME_RESULT_SUCCESS);
+    ASSERT_EQ(metadata.inputs.size(), 1u);
+    ASSERT_EQ(metadata.outputs.size(), 1u);
 
-    const ExpectedArg expected[] = {
-            {"Another example", ZE_GRAPH_ARGUMENT_TYPE_INPUT, 3, {42, 100, 50}},
-            {"arithmetic", ZE_GRAPH_ARGUMENT_TYPE_OUTPUT, 3, {42, 100, 50}},
-    };
+    const ov::PartialShape expectedShape{42, 100, 50};
 
-    for (uint32_t i = 0; i < props.numOfGraphArgs; i++) {
-        ze_graph_argument_properties_3_t argProps{};
-        ze_graph_argument_metadata_t argMeta{};
-        int64_t upperBound[ZE_MAX_GRAPH_ARGUMENT_DIMENSIONS_SIZE]{};
+    EXPECT_EQ(metadata.inputs[0].nameFromCompiler, "Another example");
+    EXPECT_EQ(metadata.inputs[0].precision, ov::element::f32);
+    EXPECT_EQ(metadata.inputs[0].shapeFromCompiler, expectedShape);
 
-        ASSERT_EQ(fntbl.npuVMRuntimeGetMetadata(handle, i, &argProps, &argMeta, upperBound),
-                  NPU_VM_RUNTIME_RESULT_SUCCESS);
-
-        EXPECT_STREQ(argProps.name, expected[i].name) << "Arg " << i << " name mismatch";
-        EXPECT_EQ(argProps.type, expected[i].type) << "Arg " << i << " type mismatch";
-        EXPECT_EQ(argProps.networkPrecision, ZE_GRAPH_ARGUMENT_PRECISION_FP32)
-                << "Arg " << i << " networkPrecision mismatch";
-        EXPECT_EQ(argProps.devicePrecision, ZE_GRAPH_ARGUMENT_PRECISION_FP32)
-                << "Arg " << i << " devicePrecision mismatch";
-        EXPECT_EQ(argProps.dims_count, expected[i].dimsCount) << "Arg " << i << " dims_count mismatch";
-        for (uint32_t d = 0; d < expected[i].dimsCount; d++) {
-            EXPECT_EQ(argProps.dims[d], expected[i].dims[d]) << "Arg " << i << " dim[" << d << "] mismatch";
-        }
-
-        EXPECT_EQ(argMeta.type, expected[i].type) << "Arg " << i << " metadata type mismatch";
-        EXPECT_STREQ(argMeta.friendly_name, expected[i].name) << "Arg " << i << " friendly_name mismatch";
-    }
+    EXPECT_EQ(metadata.outputs[0].nameFromCompiler, "arithmetic");
+    EXPECT_EQ(metadata.outputs[0].precision, ov::element::f32);
+    EXPECT_EQ(metadata.outputs[0].shapeFromCompiler, expectedShape);
 
     EXPECT_EQ(fntbl.npuVMRuntimeDestroy(handle), NPU_VM_RUNTIME_RESULT_SUCCESS);
 }
