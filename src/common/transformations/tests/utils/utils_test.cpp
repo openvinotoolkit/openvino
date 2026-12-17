@@ -6,6 +6,7 @@
 
 #include <gtest/gtest.h>
 
+#include <map>
 #include <memory>
 #include <queue>
 #include <string>
@@ -97,30 +98,56 @@ TEST(TransformationTests, HasOpWithTypeHelper) {
     EXPECT_FALSE((op_util::has_op_with_type<ov::op::v0::Sigmoid, ov::op::v0::Tanh>(model)));
 }
 
-TEST(TransformationTests, MatchRepeatedBranchesCapturesEachBranch) {
+namespace {
+const ov::pass::pattern::RepeatedBranches* find_group(const std::vector<ov::pass::pattern::RepeatedBranches>& groups,
+                                                      const Output<Node>& anchor) {
+    for (const auto& group : groups) {
+        if (group.anchor == anchor) {
+            return &group;
+        }
+    }
+    return nullptr;
+}
+}  // namespace
+
+TEST(TransformationTests, MatchRepeatedBranchesGroupsBySharedInput) {
     using namespace ov::pass::pattern;
 
     const auto data = std::make_shared<ov::op::v0::Parameter>(element::f32, Shape{2});
+    const auto other = std::make_shared<ov::op::v0::Parameter>(element::f32, Shape{2});
     const auto w0 = ov::op::v0::Constant::create(element::f32, Shape{2}, {1.f, 2.f});
     const auto w1 = ov::op::v0::Constant::create(element::f32, Shape{2}, {3.f, 4.f});
+    const auto w2 = ov::op::v0::Constant::create(element::f32, Shape{2}, {5.f, 6.f});
     const auto axis = ov::op::v0::Constant::create(element::i64, Shape{}, {0});
-    const auto mul0 = std::make_shared<ov::op::v1::Multiply>(data, w0);
-    const auto mul1 = std::make_shared<ov::op::v1::Multiply>(w1, data);
-    const auto sum0 = std::make_shared<ov::op::v1::ReduceSum>(mul0, axis);
-    const auto sum1 = std::make_shared<ov::op::v1::ReduceSum>(mul1, axis);
+    const auto sum0 = std::make_shared<ov::op::v1::ReduceSum>(std::make_shared<ov::op::v1::Multiply>(data, w0), axis);
+    const auto sum1 = std::make_shared<ov::op::v1::ReduceSum>(std::make_shared<ov::op::v1::Multiply>(w1, data), axis);
+    const auto sum2 = std::make_shared<ov::op::v1::ReduceSum>(std::make_shared<ov::op::v1::Multiply>(other, w2), axis);
     const auto relu = std::make_shared<ov::op::v0::Relu>(data);
+    const auto model = std::make_shared<Model>(OutputVector{sum0, sum1, sum2, relu}, ParameterVector{data, other});
 
+    // Weights are constants: otherwise the anchor of commutative Multiply(w1, data) would bind to w1
     const auto data_m = any_input();
-    const auto weight_m = any_input();
-    const auto mul_m = wrap_type<ov::op::v1::Multiply>({data_m, weight_m});
-    const auto sum_m = wrap_type<ov::op::v1::ReduceSum>({mul_m, any_input()});
+    const auto weight_m = wrap_const();
+    const auto sum_m =
+        wrap_type<ov::op::v1::ReduceSum>({wrap_type<ov::op::v1::Multiply>({data_m, weight_m}), any_input()});
 
-    const auto matches = match_repeated_branches(sum_m, data_m, data, {sum1, relu, sum0, sum1});
-    ASSERT_EQ(matches.size(), 2);
-    EXPECT_EQ(matches[0].at(sum_m), sum1->output(0));
-    EXPECT_EQ(matches[0].at(weight_m), w1->output(0));
-    EXPECT_EQ(matches[1].at(sum_m), sum0->output(0));
-    EXPECT_EQ(matches[1].at(weight_m), w0->output(0));
+    const auto groups = match_repeated_branches(model, sum_m, data_m);
+    ASSERT_EQ(groups.size(), 2);
+
+    const auto data_group = find_group(groups, data);
+    ASSERT_NE(data_group, nullptr);
+    ASSERT_EQ(data_group->matches.size(), 2);
+    std::map<Output<Node>, Output<Node>> weight_by_sum;
+    for (const auto& match : data_group->matches) {
+        weight_by_sum[match.at(sum_m)] = match.at(weight_m);
+    }
+    EXPECT_EQ(weight_by_sum.at(sum0), w0->output(0));
+    EXPECT_EQ(weight_by_sum.at(sum1), w1->output(0));
+
+    const auto other_group = find_group(groups, other);
+    ASSERT_NE(other_group, nullptr);
+    ASSERT_EQ(other_group->matches.size(), 1);
+    EXPECT_EQ(other_group->matches[0].at(sum_m), sum2->output(0));
 }
 
 TEST(TransformationTests, MatchRepeatedBranchesDistinguishesOutputPorts) {
@@ -132,10 +159,19 @@ TEST(TransformationTests, MatchRepeatedBranchesDistinguishesOutputPorts) {
     const auto w = ov::op::v0::Constant::create(element::f32, Shape{2}, {1.f, 2.f});
     const auto mul0 = std::make_shared<ov::op::v1::Multiply>(split->output(0), w);
     const auto mul1 = std::make_shared<ov::op::v1::Multiply>(split->output(1), w);
+    const auto model = std::make_shared<Model>(OutputVector{mul0, mul1}, ParameterVector{data});
 
-    const auto data_m = any_input();
+    const auto data_m = wrap_type<ov::op::v1::Split>();
     const auto mul_m = wrap_type<ov::op::v1::Multiply>({data_m, any_input()});
-    const auto matches = match_repeated_branches(mul_m, data_m, split->output(1), {mul0, mul1});
-    ASSERT_EQ(matches.size(), 1);
-    EXPECT_EQ(matches[0].at(mul_m), mul1->output(0));
+    const auto groups = match_repeated_branches(model, mul_m, data_m);
+    ASSERT_EQ(groups.size(), 2);
+
+    const auto port0 = find_group(groups, split->output(0));
+    const auto port1 = find_group(groups, split->output(1));
+    ASSERT_NE(port0, nullptr);
+    ASSERT_NE(port1, nullptr);
+    ASSERT_EQ(port0->matches.size(), 1);
+    ASSERT_EQ(port1->matches.size(), 1);
+    EXPECT_EQ(port0->matches[0].at(mul_m), mul0->output(0));
+    EXPECT_EQ(port1->matches[0].at(mul_m), mul1->output(0));
 }

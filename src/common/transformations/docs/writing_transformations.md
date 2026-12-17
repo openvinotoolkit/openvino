@@ -263,11 +263,14 @@ Recurring subgraph shapes (compressed weights, dequantization chains, MLP blocks
 
 ### Repeated branches with a shared input
 
-Use [`pattern::match_repeated_branches`](../include/transformations/utils/match_repeated_branches.hpp) when several branches
-match the same pattern and must consume the same graph output. For example, describe `Multiply(data, weight) -> ReduceSum`
-once, then match the candidate `ReduceSum` outputs with `data` bound to the shared input. Use a required `any_input()` label
-for the shared input. Each match captures its own weight and operators, and unrelated consumers do not prevent a match.
-The pass selects candidates and controls when to rewrite the group; the matcher does not modify the graph.
+Use [`pattern::match_repeated_branches`](../include/transformations/utils/match_repeated_branches.hpp) when several
+branches match the same pattern and consume the same graph output. Describe one branch, e.g.
+`ReduceSum(Multiply(data_m, weight_m))`, and pass the model with `data_m` as the anchor. The helper tries the pattern at
+every node of the model and groups the matches by the exact output (node and port) bound to `data_m`. Each match keeps its
+own captures, so every branch can have a different weight; unrelated consumers of the shared output are ignored.
+Constrain the other inputs of the anchor's consumer (here `weight_m = wrap_const()`): inputs of commutative ops are matched
+in any order, so with two `any_input()` labels the anchor may bind to the weight.
+The helper does not modify the graph: the pass checks the groups and rewrites each of them once, so it is a `ModelPass`.
 
 ## Writing the callback
 
