@@ -23,6 +23,7 @@
 #include <functional>
 #include <iomanip>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <numeric>
 #include <random>
@@ -72,9 +73,48 @@ constexpr size_t synthetic_slice = 512 * 1024;
 constexpr size_t tokens = 4;
 const std::vector<size_t> decode_experts = {2, 4, 8, 12, 16};
 const std::vector<size_t> queue_depths = {4, 8, 16};
+// Speculative decoding verifies several draft tokens in one inference; each routes this many experts per layer
+constexpr size_t routed_experts = 16;
+const std::vector<size_t> verified_tokens = {2, 3, 4};
+
+// KV cache offloaded to disk in blocks of 16 tokens of K or V, plus 4 rows of scale and zero point per head channel
+constexpr size_t kv_layers = 32;
+constexpr size_t kv_heads = 8;
+constexpr size_t kv_head_size = 256;
+constexpr size_t kv_block_tokens = 16;
+constexpr size_t kv_tokens = 4096;
+// Block pool slots per needed block, to place the blocks of the sequence at random slots
+constexpr size_t kv_pool_factor = 4;
+
+struct KvPrecision {
+    std::string name;
+    size_t bits;
+};
+const std::vector<KvPrecision> kv_precisions = {{"int8", 8}, {"int4", 4}};
+
+constexpr size_t kv_block_bytes(size_t bits) {
+    return (kv_block_tokens * bits / 8 + 4) * kv_heads * kv_head_size;
+}
 
 char pattern(size_t index) {
     return static_cast<char>(index % 251u);
+}
+
+void write_pattern_file(const std::filesystem::path& path, size_t bytes) {
+    std::ofstream output(path, std::ios::binary | std::ios::trunc);
+    std::vector<char> block(1 << 20);
+    for (size_t written = 0; written < bytes; written += block.size()) {
+        const size_t size = std::min(block.size(), bytes - written);
+        for (size_t i = 0; i < size; ++i) {
+            block[i] = pattern(written + i);
+        }
+        output.write(block.data(), static_cast<std::streamsize>(size));
+    }
+}
+
+std::filesystem::path temp_file(const std::string& name) {
+    return std::filesystem::temp_directory_path() /
+           (name + "_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".bin");
 }
 
 std::vector<MoeLayer> read_layout(const std::string& path) {
@@ -150,9 +190,7 @@ protected:
             return;
         }
         // No test is running in SetUpTestSuite, so the name can't come from generateTestFilePrefix()
-        s_path = std::filesystem::temp_directory_path() /
-                 ("weight_queue_bandwidth_" +
-                  std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".bin");
+        s_path = temp_file("weight_queue_bandwidth");
         s_synthetic = true;
         s_layers.clear();
         size_t offset = 0;
@@ -164,14 +202,7 @@ protected:
             }
             s_layers.push_back(moe);
         }
-        std::ofstream output(s_path, std::ios::binary | std::ios::trunc);
-        std::vector<char> block(1 << 20);
-        for (size_t written = 0; written < offset; written += block.size()) {
-            for (size_t i = 0; i < block.size(); ++i) {
-                block[i] = pattern(written + i);
-            }
-            output.write(block.data(), static_cast<std::streamsize>(block.size()));
-        }
+        write_pattern_file(s_path, offset);
     }
 
     static void TearDownTestSuite() {
@@ -195,11 +226,11 @@ protected:
     }
 
     // Compares every range in `dst` with an untimed buffered read of the same file bytes
-    static void verify(const Step& step, const char* dst) {
+    static void verify(const std::filesystem::path& path, const Step& step, const char* dst) {
         std::vector<char> expected;
         for (const auto& range : step) {
             expected.resize(range.bytes);
-            reference().read(expected.data(), range.bytes, range.offset);
+            reference(path).read(expected.data(), range.bytes, range.offset);
             if (std::memcmp(expected.data(), dst, range.bytes) != 0) {
                 const auto mismatch = std::mismatch(expected.begin(), expected.end(), dst);
                 FAIL() << "Wrong bytes at file offset " << range.offset + (mismatch.first - expected.begin());
@@ -208,43 +239,48 @@ protected:
         }
     }
 
-    static WeightFileReader& reference() {
-        static WeightFileReader reader(s_path, WeightFileReader::Mode::BUFFERED);
-        return reader;
+    static WeightFileReader& reference(const std::filesystem::path& path) {
+        static std::map<std::filesystem::path, std::unique_ptr<WeightFileReader>> readers;
+        auto& reader = readers[path];
+        if (!reader) {
+            reader = std::make_unique<WeightFileReader>(path, WeightFileReader::Mode::BUFFERED);
+        }
+        return *reader;
     }
 
     // Brings every range of `steps` into the page cache, so each warm measurement starts from the same state
-    static void preload(const std::vector<Step>& steps) {
+    static void preload(const std::filesystem::path& path, const std::vector<Step>& steps) {
         std::vector<char> scratch;
         for (const auto& step : steps) {
             for (const auto& range : step) {
                 scratch.resize(range.bytes);
-                reference().read(scratch.data(), range.bytes, range.offset);
+                reference(path).read(scratch.data(), range.bytes, range.offset);
             }
         }
     }
 
     // Times `read_step` once per step; reports the median step time and the bandwidth over all steps
-    static void measure(const std::string& label,
+    static void measure(const std::filesystem::path& path,
+                        const std::string& label,
                         bool cold,
                         const std::vector<Step>& steps,
                         const Destination& destination,
                         const std::function<void(const Step&, char*)>& read_step) {
         if (!cold) {
-            preload(steps);
+            preload(path, steps);
         }
         std::vector<double> step_ms;
         double total_seconds = 0;
         size_t total_bytes = 0;
         for (const auto& step : steps) {
             if (cold) {
-                evict_from_page_cache(s_path);
+                evict_from_page_cache(path);
             }
             std::memset(destination.data, 0, step_bytes(step));
             const auto start = std::chrono::steady_clock::now();
             read_step(step, destination.data);
             const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-            verify(step, destination.data);
+            verify(path, step, destination.data);
             if (::testing::Test::HasFatalFailure()) {
                 return;
             }
@@ -260,7 +296,10 @@ protected:
 
     // Runs `steps` inline and through queues of every depth, into every destination, in each mode and cache state.
     // `per_expert` waits for each expert's three slices before submitting the next expert's.
-    void compare(const std::string& scenario, const std::vector<Step>& steps, bool per_expert) {
+    void compare(const std::string& scenario,
+                 const std::vector<Step>& steps,
+                 bool per_expert,
+                 const std::filesystem::path& path = s_path) {
         size_t max_bytes = 0;
         for (const auto& step : steps) {
             max_bytes = std::max(max_bytes, step_bytes(step));
@@ -269,7 +308,7 @@ protected:
         for (const auto mode : {WeightFileReader::Mode::BUFFERED, WeightFileReader::Mode::DIRECT}) {
             std::unique_ptr<WeightFileReader> reader;
             try {
-                reader = std::make_unique<WeightFileReader>(s_path, mode);
+                reader = std::make_unique<WeightFileReader>(path, mode);
             } catch (const std::runtime_error&) {
                 std::cout << mode_name(mode) << ": not supported for this file" << std::endl;
                 continue;
@@ -277,21 +316,22 @@ protected:
             const auto caches =
                 mode == WeightFileReader::Mode::DIRECT ? std::vector<bool>{true} : std::vector<bool>{false, true};
             for (const bool cold : caches) {
-                if (cold && !evict_from_page_cache(s_path)) {
+                if (cold && !evict_from_page_cache(path)) {
                     continue;
                 }
                 for (const auto& destination : m_destinations) {
                     const std::string prefix =
                         scenario + " " + mode_name(mode) + (cold ? " cold " : " warm ") + destination.name + " ";
-                    measure(prefix + "inline", cold, steps, destination, [&](const Step& step, char* dst) {
+                    measure(path, prefix + "inline", cold, steps, destination, [&](const Step& step, char* dst) {
                         for (const auto& range : step) {
                             reader->read(dst, range.bytes, range.offset);
                             dst += range.bytes;
                         }
                     });
                     for (const size_t depth : queue_depths) {
-                        WeightReadQueue queue(s_path, {mode, depth});
-                        measure(prefix + "queue " + std::to_string(depth),
+                        WeightReadQueue queue(path, {mode, depth});
+                        measure(path,
+                                prefix + "queue " + std::to_string(depth),
                                 cold,
                                 steps,
                                 destination,
@@ -359,6 +399,115 @@ TEST_F(WeightReadQueueBandwidth, DISABLED_PrefillPerExpert) {
         steps.push_back(expert_ranges(layer, experts));
     }
     compare("prefill", steps, true);
+}
+
+// Speculative decoding: one step loads, at once, the experts that K verified tokens route to in one layer.
+// "union": every token routes independently, an expert shared by tokens is loaded once.
+// "distinct": the worst case, no expert is shared, so K * 16 experts are loaded.
+TEST_F(WeightReadQueueBandwidth, DISABLED_SpeculativeVerify) {
+    std::cout << "file " << s_path << (s_synthetic ? " (synthetic)" : "") << ", " << s_layers.size() << " layers, "
+              << tokens << " inferences, " << routed_experts
+              << " experts per token; median step time and bandwidth over all steps" << std::endl;
+    for (const size_t verified : verified_tokens) {
+        for (const bool distinct : {false, true}) {
+            std::mt19937 rng(static_cast<unsigned>(verified * 2 + distinct));
+            std::vector<Step> steps;
+            size_t loaded = 0;
+            for (size_t inference = 0; inference < tokens; ++inference) {
+                for (const auto& layer : s_layers) {
+                    std::vector<size_t> all(layer.experts);
+                    std::iota(all.begin(), all.end(), 0);
+                    std::vector<size_t> experts;
+                    if (distinct) {
+                        std::shuffle(all.begin(), all.end(), rng);
+                        experts.assign(all.begin(), all.begin() + std::min(verified * routed_experts, all.size()));
+                    } else {
+                        std::vector<bool> used(layer.experts, false);
+                        for (size_t token = 0; token < verified; ++token) {
+                            std::shuffle(all.begin(), all.end(), rng);
+                            for (size_t i = 0; i < std::min(routed_experts, all.size()); ++i) {
+                                if (!used[all[i]]) {
+                                    used[all[i]] = true;
+                                    experts.push_back(all[i]);
+                                }
+                            }
+                        }
+                    }
+                    loaded += experts.size();
+                    steps.push_back(expert_ranges(layer, experts));
+                }
+            }
+            const std::string scenario =
+                "verify " + std::to_string(verified) + " tokens " + (distinct ? "distinct" : "union");
+            std::cout << scenario << ": " << std::fixed << std::setprecision(1)
+                      << static_cast<double>(loaded) / steps.size() << " experts per step" << std::endl;
+            compare(scenario, steps, false);
+        }
+    }
+}
+
+// KV cache load: every step loads the K and V blocks of one layer for the whole sequence from a synthetic block pool.
+// "contiguous": the sequence's blocks are adjacent in the pool, read one block at a time.
+// "scattered": the blocks are at random pool slots, as in a paged cache.
+// "coalesced": the contiguous blocks of K and of V are each read as one request.
+//
+// Measured on a 6 GiB/s NVMe (fio peak), 4096 tokens, 8 heads of 256, 40 KiB int8 / 24 KiB int4 blocks,
+// GiB/s from the SSD into USM host memory as inline / queue 8 / queue 16:
+//                        buffered cold       direct
+//   int8 contiguous      1.59/2.12/2.57      1.38/3.64/5.40
+//   int8 scattered       0.50/2.77/3.23      0.57/3.32/4.61
+//   int8 coalesced       2.86/4.59/4.58      5.00/5.80/5.33
+//   int4 contiguous      1.61/1.55/2.06      1.11/2.61/4.45
+//   int4 scattered       0.39/2.23/2.69      0.44/2.46/3.84
+//   int4 coalesced       2.58/4.59/4.34      4.91/5.17/4.97
+// All 32 layers from the SSD take about 105 ms (int8) / 71 ms (int4) coalesced, 135 / 97 ms scattered.
+// With 8 heads of 32 (5 KiB blocks, not 4 KiB aligned) every per-block layout stays below 1.3 GiB/s.
+// So KV offloaded to disk should be placed and read as follows:
+// - each layer's K and its V in their own contiguous runs, or in 4 KiB aligned extents of 16 or more blocks;
+// - adjacent blocks merged into one request;
+// - read with direct I/O, through a queue 16 deep when blocks are read one at a time.
+TEST_F(WeightReadQueueBandwidth, DISABLED_KvCacheLoad) {
+    constexpr size_t blocks = kv_tokens / kv_block_tokens;
+    constexpr size_t slots = blocks * kv_pool_factor;
+    for (const auto& precision : kv_precisions) {
+        const size_t block_bytes = kv_block_bytes(precision.bits);
+        const auto path = temp_file("kv_cache_" + precision.name);
+        struct RemoveFile {
+            std::filesystem::path path;
+            ~RemoveFile() {
+                std::error_code error;
+                std::filesystem::remove(path, error);
+            }
+        } remove_file{path};
+        write_pattern_file(path, kv_layers * 2 * slots * block_bytes);
+        std::cout << "kv " << precision.name << ": " << kv_layers << " layers, " << blocks << " blocks of "
+                  << block_bytes << " bytes for K and for V per layer (" << 2 * blocks * block_bytes / 1024
+                  << " KiB per layer)" << "; median layer time and bandwidth over all layers" << std::endl;
+        const auto slot_offset = [&](size_t layer, size_t kv, size_t slot) {
+            return ((layer * 2 + kv) * slots + slot) * block_bytes;
+        };
+        std::mt19937 rng(static_cast<unsigned>(precision.bits));
+        std::vector<Step> contiguous, scattered, coalesced;
+        for (size_t layer = 0; layer < kv_layers; ++layer) {
+            Step adjacent, random, merged;
+            for (size_t kv = 0; kv < 2; ++kv) {
+                std::vector<size_t> order(slots);
+                std::iota(order.begin(), order.end(), 0);
+                std::shuffle(order.begin(), order.end(), rng);
+                for (size_t block = 0; block < blocks; ++block) {
+                    adjacent.push_back({slot_offset(layer, kv, block), block_bytes});
+                    random.push_back({slot_offset(layer, kv, order[block]), block_bytes});
+                }
+                merged.push_back({slot_offset(layer, kv, 0), blocks * block_bytes});
+            }
+            contiguous.push_back(std::move(adjacent));
+            scattered.push_back(std::move(random));
+            coalesced.push_back(std::move(merged));
+        }
+        compare("kv " + precision.name + " contiguous", contiguous, false, path);
+        compare("kv " + precision.name + " scattered", scattered, false, path);
+        compare("kv " + precision.name + " coalesced", coalesced, false, path);
+    }
 }
 
 }  // namespace ov::test
