@@ -1002,7 +1002,10 @@ void FullyConnected_bf_tiled::SetDispatchDataFunc(KernelData& kd, const Dispatch
         // We can use SLM version if `output_batch + default_alignment > min_slm_size(256)`
         // because memory and batch are aligned (whether 16 or 64 elements)
         bool use_slm = (idx.slm >= 0) && (output_batch + default_alignment > min_slm_size);
-        bool use_dyn_b = !use_slm && (idx.dyn_b >= 0) && (idx.quantize < 0) &&
+        const size_t max_tile_b = get_max_tile_b(prim_params);
+        // A four-row dyn_b cap splits M=5..8 into multiple weight-reduction groups and regresses MTL performance.
+        const bool capped_small_batch = max_tile_b == limited_max_tile_b && output_batch >= 5 && output_batch <= 8;
+        bool use_dyn_b = !use_slm && !capped_small_batch && (idx.dyn_b >= 0) && (idx.quantize < 0) &&
                          should_use_dyn_b_kernel(output_batch, prim_params.weights.IFM().v, prim_params.weights.OFM().v, is_swiglu_fused(prim_params));
 
         int execute = idx.default_fc;
@@ -1027,7 +1030,6 @@ void FullyConnected_bf_tiled::SetDispatchDataFunc(KernelData& kd, const Dispatch
         // Configure workgroups for the selected kernel
         if (use_dyn_b) {
             size_t effective_batch = std::max(output_batch, (size_t)1);
-            const size_t max_tile_b = get_max_tile_b(prim_params);
             size_t tile_b = FullyConnected_bf_tiled_dyn_b::SelectTileB(effective_batch, max_tile_b);
             FullyConnected_bf_tiled_dyn_b dyn_b_impl;
             auto dyn_b_tparams = FullyConnected_bf_tiled_dyn_b::GetTuneParams(prim_params);
