@@ -37,9 +37,13 @@
 #include "openvino/op/result.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/runtime/shared_buffer.hpp"
+#include "openvino/runtime/system_conf.hpp"
+#include "openvino/runtime/threading/istreams_executor.hpp"
 #include "openvino/util/mmap_object.hpp"
 #include "ov_ops/fully_connected.hpp"
 #include "snippets/op/subgraph.hpp"
+#include "transformations/cpu_opset/x64/op/llm_mlp.hpp"
+#include "transformations/cpu_opset/x64/op/qkv_proj.hpp"
 #include "utils/general_utils.h"
 #include "weights_cache.hpp"
 
@@ -558,6 +562,51 @@ std::shared_ptr<ov::Model> modelWithDeconvolution(const Weights& weights, const 
         ov::CoordinateDiff{0, 0},
         ov::Strides{1, 1});
     return std::make_shared<ov::Model>(ov::OutputVector{deconvolution}, ov::ParameterVector{parameter});
+}
+
+TEST(ConstantEvictionTest, GraphEvictsFusedLLMWeightsAtCompileTimeWithDynamicActivations) {
+    if (!ov::with_cpu_x86_avx512_core_amx()) {
+        GTEST_SKIP() << "Fused LLM executors require AMX";
+    }
+
+    constexpr int hidden = 1536;
+    constexpr int projection = 256;
+    constexpr size_t weightBytes = hidden * projection * 2;
+    const Weights weights(6 * weightBytes);
+    const auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::bf16, ov::PartialShape{1, -1, hidden});
+    const auto mlp = std::make_shared<LLMMLPNode>(
+        ov::OutputVector{input,
+                         weights.constant(0, {projection, hidden}, ov::element::f16),
+                         weights.constant(weightBytes, {projection, hidden}, ov::element::f16),
+                         weights.constant(2 * weightBytes, {hidden, projection}, ov::element::f16)},
+        LLMMLPNode::Config{LLMMLPNode::ACT_FN::SILU,
+                           false,
+                           false,
+                           hidden,
+                           projection,
+                           LLMMLPNode::GATE_UP_TYPE::SEPARATE});
+    const auto qkv = std::make_shared<QKVProjectionNode>(
+        ov::OutputVector{input,
+                         weights.constant(3 * weightBytes, {projection, hidden}, ov::element::f16),
+                         weights.constant(4 * weightBytes, {projection, hidden}, ov::element::f16),
+                         weights.constant(5 * weightBytes, {projection, hidden}, ov::element::f16)},
+        QKVProjectionNode::Config{false, hidden, projection, projection, projection, false});
+    auto config = configOf(Config::ModelType::LLM);
+    config.streamExecutorConfig = ov::threading::IStreamsExecutor::Config{"FusedEvictionTest", 1, 3};
+
+    createGraph(std::make_shared<ov::Model>(ov::OutputVector{mlp, qkv->output(0), qkv->output(1), qkv->output(2)},
+                                            ov::ParameterVector{input}),
+                config);
+
+    auto evictions = weights.evictions();
+    std::sort(evictions.begin(), evictions.end());
+    EXPECT_EQ(evictions,
+              (Evictions{{0, weightBytes},
+                         {weightBytes, weightBytes},
+                         {2 * weightBytes, weightBytes},
+                         {3 * weightBytes, weightBytes},
+                         {4 * weightBytes, weightBytes},
+                         {5 * weightBytes, weightBytes}}));
 }
 
 TEST(ConstantEvictionTest, GraphEvictsFullyConnectedWeightsOfStaticModels) {

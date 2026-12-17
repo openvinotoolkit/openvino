@@ -37,8 +37,9 @@ in two ways:
 * After a node is prepared, evict the constant if the node reads only its packed copy for all
   subsequent input shapes. Shared or overlapping inputs are skipped.
   Current support includes repacked weights for static `FullyConnected`, `Convolution`, and `Deconvolution`
-  nodes, and for dynamic `FullyConnected` nodes in LLMs at first inference. It also includes constant inputs repacked
-  at compile time by a Snippets `Subgraph`, such as weights packed for BRGEMM. Other nodes can opt in by implementing
+  nodes, and for dynamic `FullyConnected` nodes in LLMs at first inference. Weights packed by `LLMMLP` and
+  `QKVProjection` are eligible at compile time even with dynamic activations, as are constant inputs repacked by a
+  Snippets `Subgraph`. Other nodes can opt in by implementing
   `Node::isInputReleased` when they can guarantee they will not read the original input again.
 
 ## See also
