@@ -165,6 +165,20 @@ INSTANTIATE_TEST_SUITE_P(smoke_TestNumpyBroadcast5D,
                                            ::testing::ValuesIn(inputPrecisions),
                                            ::testing::Values(ov::test::utils::DEVICE_GPU)),
                         BroadcastLayerTest::getTestCaseName);
+
+// EMPTY TENSORS
+const std::vector<std::vector<ov::Shape>> empty_shapes_numpy = {{{1, 0, 4}}, {{0, 4}}};
+const std::vector<std::vector<size_t>> empty_target_shapes_numpy = {{3, 0, 4}};
+
+INSTANTIATE_TEST_SUITE_P(smoke_TestNumpyBroadcastEmpty,
+                         BroadcastLayerTest,
+                         ::testing::Combine(::testing::ValuesIn(empty_target_shapes_numpy),
+                                            ::testing::Values(ov::AxisSet{}),
+                                            ::testing::Values(ov::op::BroadcastType::NUMPY),
+                                            ::testing::ValuesIn(ov::test::static_shapes_to_test_representation(empty_shapes_numpy)),
+                                            ::testing::Values(ov::element::f32, ov::element::i32),
+                                            ::testing::Values(ov::test::utils::DEVICE_GPU)),
+                         BroadcastLayerTest::getTestCaseName);
 // END NUMPY MODE //////////////////////////////////////
 
 // BIDIRECTIONAL MODE //////////////////////////////////
@@ -257,6 +271,20 @@ INSTANTIATE_TEST_SUITE_P(smoke_TestExplicitBroadcast3D,
                                            ::testing::ValuesIn(inputPrecisions),
                                            ::testing::Values(ov::test::utils::DEVICE_GPU)),
                         BroadcastLayerTest::getTestCaseName);
+
+// EMPTY TENSORS
+const std::vector<std::vector<ov::Shape>> empty_shapes_explicit = {{{0, 4}}};
+const std::vector<std::vector<size_t>> empty_target_shapes_explicit = {{2, 0, 4}};
+
+INSTANTIATE_TEST_SUITE_P(smoke_TestExplicitBroadcastEmpty,
+                         BroadcastLayerTest,
+                         ::testing::Combine(::testing::ValuesIn(empty_target_shapes_explicit),
+                                            ::testing::Values(ov::AxisSet{1, 2}),
+                                            ::testing::Values(ov::op::BroadcastType::EXPLICIT),
+                                            ::testing::ValuesIn(ov::test::static_shapes_to_test_representation(empty_shapes_explicit)),
+                                            ::testing::Values(ov::element::f32),
+                                            ::testing::Values(ov::test::utils::DEVICE_GPU)),
+                         BroadcastLayerTest::getTestCaseName);
 
 // END EXPLICIT MODE ///////////////////////////////////
 
