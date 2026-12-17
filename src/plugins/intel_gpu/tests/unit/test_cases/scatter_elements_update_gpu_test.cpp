@@ -962,6 +962,83 @@ TEST(scatter_elements_update_gpu_fp32, smoke_sum_large_values_overflow_guard) {
     ASSERT_NEAR(output_ptr[0], 3e7f, 1.0f);  // must not be ~0 or inf
 }
 
+static void test_bf16_reduction_none(bool is_dynamic) {
+    auto& engine = get_test_engine();
+    constexpr int64_t rows = 2;
+    constexpr int64_t cols = 32;
+    constexpr int64_t updates_per_row = 4;
+    const layout data_layout{ov::PartialShape{rows, cols}, data_types::bf16, format::bfyx};
+    const layout indices_layout{ov::PartialShape{rows, updates_per_row}, data_types::i32, format::bfyx};
+    const layout updates_layout{ov::PartialShape{rows, updates_per_row}, data_types::bf16, format::bfyx};
+    auto input1 = engine.allocate_memory(data_layout);
+    auto input2 = engine.allocate_memory(indices_layout);
+    auto input3 = engine.allocate_memory(updates_layout);
+
+    // Use values outside the exact-integer range of bf16 (> 256) to make sure the data path
+    // copies bf16 bit patterns and does not round through an integer or f16 intermediate.
+    std::vector<ov::bfloat16> data(rows * cols);
+    for (size_t i = 0; i < data.size(); ++i) {
+        data[i] = ov::bfloat16(static_cast<float>(i) * 0.5f);
+    }
+    const std::vector<int32_t> indices{31, 0, 7, 16, 3, 30, 1, 8};
+    const std::vector<ov::bfloat16> updates{ov::bfloat16(1.5e5f),
+                                            ov::bfloat16(-3.25f),
+                                            ov::bfloat16(1e-20f),
+                                            ov::bfloat16(65536.0f),
+                                            ov::bfloat16(-1e30f),
+                                            ov::bfloat16(258.0f),
+                                            ov::bfloat16(0.125f),
+                                            ov::bfloat16(-7.0f)};
+    set_values(input1, data);
+    set_values(input2, indices);
+    set_values(input3, updates);
+
+    std::vector<ov::bfloat16> expected = data;
+    for (int64_t r = 0; r < rows; ++r) {
+        for (int64_t u = 0; u < updates_per_row; ++u) {
+            expected[r * cols + indices[r * updates_per_row + u]] = updates[r * updates_per_row + u];
+        }
+    }
+
+    auto dyn = [&](const layout& l) {
+        return is_dynamic ? layout{ov::PartialShape::dynamic(2), l.data_type, l.format} : l;
+    };
+    topology topology;
+    topology.add(input_layout("input", dyn(data_layout)));
+    topology.add(input_layout("indices", dyn(indices_layout)));
+    topology.add(input_layout("updates", dyn(updates_layout)));
+    topology.add(scatter_elements_update("scatter_elements_update",
+                                         input_info("input"),
+                                         input_info("indices"),
+                                         input_info("updates"),
+                                         1,
+                                         ScatterElementsUpdateOp::Reduction::NONE,
+                                         true));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(is_dynamic));
+    network network(engine, topology, config);
+    network.set_input_data("input", input1);
+    network.set_input_data("indices", input2);
+    network.set_input_data("updates", input3);
+    auto outputs = network.execute();
+    auto output = outputs.at("scatter_elements_update").get_memory();
+    ASSERT_EQ(output->get_layout().data_type, data_types::bf16);
+    cldnn::mem_lock<ov::bfloat16, mem_lock_type::read> output_ptr(output, get_test_stream());
+    ASSERT_EQ(output_ptr.size(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+        ASSERT_EQ(expected[i].to_bits(), output_ptr[i].to_bits()) << "i=" << i;
+    }
+}
+
+TEST(scatter_elements_update_gpu_bf16, reduction_none_static) {
+    test_bf16_reduction_none(false);
+}
+
+TEST(scatter_elements_update_gpu_bf16, reduction_none_dynamic) {
+    test_bf16_reduction_none(true);
+}
+
 TEST(scatter_elements_update_gpu_fp32, smoke_sum_large_values_overflow_guard_dynamic) {
     // Same overflow guard as above but with dynamic (shape-agnostic) shapes,
     // which dispatch a different kernel path than static shapes.
