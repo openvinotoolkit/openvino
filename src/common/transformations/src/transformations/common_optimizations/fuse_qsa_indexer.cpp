@@ -61,6 +61,20 @@ constexpr size_t query_head_dim_axis = 3;
 constexpr size_t keys_sequence_axis = 1;
 constexpr size_t rotary_dim_axis = 2;
 
+// Check both dimensions before the matcher accepts the indexer. The predicate can run
+// before the input patterns, so check the producer and ranks here too.
+template <typename Prepare>
+bool compatible_indexer_inputs(const ov::Output<ov::Node>& value) {
+    const auto indexer = ov::as_type_ptr<v17::SparseAttentionIndexer>(value.get_node_shared_ptr());
+    const auto prepare = ov::as_type_ptr<Prepare>(indexer->get_input_node_shared_ptr(1));
+    if (!prepare || indexer->get_key_block_size() != prepare->get_key_block_size()) {
+        return false;
+    }
+    const auto& query = indexer->get_input_partial_shape(0);
+    const auto& keys = prepare->get_input_partial_shape(0);
+    return query.rank() == 4 && keys.rank() == 3 && query[query_sequence_axis].compatible(keys[keys_sequence_axis]);
+}
+
 // The values FuseQSAIndexer and FuseDSAIndexer both take from their matches.
 struct DenseIndexerSource {
     std::shared_ptr<v17::SparseAttentionIndexer> indexer;
@@ -80,14 +94,6 @@ public:
         : m_source(source),
           m_padding(padding),
           m_sources{source.prepare, source.indexer} {}
-
-    // QSAIndexer takes the query and the raw keys for the same tokens and a single key_block_size; the source ops
-    // validate the other head sizes against the query.
-    bool applicable() const {
-        return m_source.query.get_partial_shape()[query_sequence_axis].compatible(
-                   m_source.raw_keys.get_partial_shape()[keys_sequence_axis]) &&
-               m_source.indexer->get_key_block_size() == m_source.key_block_size;
-    }
 
     ov::pass::NodeRegistry& registry() {
         return m_rg;
@@ -257,9 +263,10 @@ FuseQSAIndexer::FuseQSAIndexer(bool padding) {
                                                                     p_incomplete_rope});
 
     const auto p_indexer = wrap_type<v17::SparseAttentionIndexer>({p_query, p_prepare->output(0), p_key_length},
+                                                                  compatible_indexer_inputs<v17::QSAPrepare>,
                                                                   {{"num_selection_heads", 1}});
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         const auto indexer =
             ov::as_type_ptr<v17::SparseAttentionIndexer>(pattern_map.at(p_indexer).get_node_shared_ptr());
@@ -284,7 +291,7 @@ FuseQSAIndexer::FuseQSAIndexer(bool padding) {
                                    pattern_map.at(p_incomplete_raw_keys)},
                                   padding);
         // QSAIndexer also takes an enabled key norm.
-        if (!fusion.applicable() || !k_norm_weight.get_partial_shape()[0].compatible(head_dim)) {
+        if (!k_norm_weight.get_partial_shape()[0].compatible(head_dim)) {
             return false;
         }
         const auto& rope_cos = pattern_map.at(p_rope_cos);
@@ -344,9 +351,10 @@ FuseDSAIndexer::FuseDSAIndexer(bool padding) {
     const auto p_index_weights = any_input(rank_equals(3));
     const auto p_indexer =
         wrap_type<v17::SparseAttentionIndexer>({p_query, p_prepare->output(0), p_key_length, p_index_weights},
+                                               compatible_indexer_inputs<op_internal::DSAPrepare>,
                                                {{"num_selection_heads", 1}});
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         const auto indexer =
             ov::as_type_ptr<v17::SparseAttentionIndexer>(pattern_map.at(p_indexer).get_node_shared_ptr());
@@ -368,9 +376,6 @@ FuseDSAIndexer::FuseDSAIndexer(bool padding) {
                                    pattern_map.at(p_key_length),
                                    pattern_map.at(p_incomplete_raw_keys)},
                                   padding);
-        if (!fusion.applicable()) {
-            return false;
-        }
 
         const auto key_block_size = prepare->get_key_block_size();
         op_internal::QSAIndexer::Config config;
@@ -511,7 +516,7 @@ FuseQSAIndexerQueryRoPE<Indexer>::FuseQSAIndexerQueryRoPE() {
     const auto p_query_reshape = query_pattern.query_reshape;
     const auto p_indexer = query_pattern.indexer;
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         const auto indexer = ov::as_type_ptr<Indexer>(m.get_match_root());
         OPENVINO_ASSERT(indexer, "FuseQSAIndexerQueryRoPE: expected QSA indexer");
@@ -597,7 +602,7 @@ public:
         const auto p_query_reshape = query_pattern.query_reshape;
         const auto p_indexer = query_pattern.indexer;
 
-        ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+        ov::matcher_pass_callback callback = [=, this](Matcher& m) {
             const auto& pattern_map = m.get_pattern_value_map();
             const auto indexer = ov::as_type_ptr<Indexer>(m.get_match_root());
             OPENVINO_ASSERT(indexer, "FuseQSAIndexerQueryPartialRoPE: expected QSA indexer");
@@ -678,7 +683,7 @@ FuseQSAIndexerQueryNorm<Indexer>::FuseQSAIndexerQueryNorm() {
     pattern_inputs[In::INDEX_QUERY] = p_query_reshape;
     const auto p_indexer = wrap_type<Indexer>(pattern_inputs, {{"query_norm", false}});
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         const auto indexer = ov::as_type_ptr<Indexer>(m.get_match_root());
         OPENVINO_ASSERT(indexer, "FuseQSAIndexerQueryNorm: expected QSA indexer");

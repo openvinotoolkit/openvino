@@ -4,7 +4,9 @@
 #include "openvino/opsets/opset10_decl.hpp"
 #include "openvino/pass/constant_folding.hpp"
 #include "transformations/low_precision/mark_dequantization_subgraph.hpp"
+#include "transformations/fp16_compression/align_mixed_fp32_fp16_types.hpp"
 #include "transformations/fp16_compression/mark_decompression_convert_constant_folding.hpp"
+#include "transformations/fp16_compression/mark_subgraphs_to_keep_in_mixed_precision.hpp"
 #include "transformations/rt_info/decompression.hpp"
 #include "transformations/rt_info/dequantization_node.hpp"
 #include "transformations/rt_info/disable_constant_folding.hpp"
@@ -878,6 +880,8 @@ TEST_F(TransformationTests, KeepDequantizationPrecisionTransformationFolding) {
 
         const auto keep_precision_sensitive_in_fp32 = true;
         manager.register_pass<pass::KeepDequantizationPrecision>(element::TypeVector{quantization_dt});
+        manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+        manager.register_pass<pass::AlignMixedFP32FP16Types>();
         manager.register_pass<pass::ConvertPrecision>(element::f32, element::f16, type_to_fuse_map{}, keep_precision_sensitive_in_fp32);
         manager.run_passes(model);
     }
@@ -928,6 +932,8 @@ TEST_F(TransformationTests, KeepDequantizationPrecisionTransformationFoldingWith
         const auto keep_precision_sensitive_in_fp32 = true;
         const auto add_precision_sensitive_convert = true;
         manager.register_pass<pass::KeepDequantizationPrecision>(element::TypeVector{quantization_dt}, add_precision_sensitive_convert);
+        manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+        manager.register_pass<pass::AlignMixedFP32FP16Types>();
         manager.register_pass<pass::ConvertPrecision>(element::f32, element::f16, type_to_fuse_map{}, keep_precision_sensitive_in_fp32);
         manager.run_passes(model);
     }

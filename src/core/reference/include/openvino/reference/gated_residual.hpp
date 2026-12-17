@@ -9,6 +9,12 @@
 #include <cstddef>
 #include <vector>
 
+#include "openvino/core/except.hpp"
+#include "openvino/core/type/bfloat16.hpp"
+#include "openvino/core/type/float16.hpp"
+#include "openvino/op/gated_residual.hpp"
+#include "openvino/runtime/tensor.hpp"
+
 namespace ov::reference {
 
 /// Reference for ov::op::internal::GatedResidual, kind MANIFOLD, mode READ. Per row of C branches of width D:
@@ -21,10 +27,10 @@ namespace ov::reference {
 /// residual [rows, C*D]; mixed [rows, D], post [rows, C], comb [rows, C, C]. Computes in float.
 template <typename T>
 void gated_residual_manifold_read(const T* residual,
-                                  const T* norm,
-                                  const T* fn,
-                                  const T* scale,
-                                  const T* base,
+                                  const float* norm,
+                                  const float* fn,
+                                  const float* scale,
+                                  const float* base,
                                   T* mixed,
                                   T* post,
                                   T* comb,
@@ -146,6 +152,77 @@ void gated_residual_manifold_write(const T* residual,
                 out[(r * c + dst) * d + e] = static_cast<T>(acc);
             }
         }
+    }
+}
+
+namespace gated_residual_detail {
+// READ parameters can have different precisions from the residual and each other.
+inline std::vector<float> read_parameter(const ov::Tensor& tensor) {
+    const auto copy = [&](auto tag) {
+        using T = decltype(tag);
+        const auto* data = tensor.data<const T>();
+        return std::vector<float>(data, data + tensor.get_size());
+    };
+    switch (tensor.get_element_type()) {
+    case ov::element::f32:
+        return copy(float{});
+    case ov::element::f16:
+        return copy(ov::float16{});
+    case ov::element::bf16:
+        return copy(ov::bfloat16{});
+    default:
+        OPENVINO_THROW("GatedResidual: unsupported parameter type ", tensor.get_element_type());
+    }
+}
+}  // namespace gated_residual_detail
+
+/// Inputs and outputs follow the operator's port order. T is the residual and output type.
+template <typename T>
+void gated_residual(const ov::op::internal::GatedResidual::Config& config,
+                    const ov::TensorVector& inputs,
+                    ov::TensorVector& outputs) {
+    using GatedResidual = ov::op::internal::GatedResidual;
+    OPENVINO_ASSERT(config.kind == GatedResidual::Kind::MANIFOLD,
+                    "GatedResidual: reference evaluation of the GATED kind is not implemented");
+    const auto rows = inputs.at(0).get_size() / (config.hc_count * config.hidden_size);
+    switch (config.mode) {
+    case GatedResidual::Mode::READ: {
+        using Input = GatedResidual::ManifoldReadInput;
+        OPENVINO_ASSERT(inputs.size() == 5 && outputs.size() == 3,
+                        "GatedResidual (MANIFOLD READ) expects 5 inputs and 3 outputs");
+        gated_residual_manifold_read<T>(inputs[Input::RESIDUAL].data<const T>(),
+                                        gated_residual_detail::read_parameter(inputs[Input::NORM_WEIGHT]).data(),
+                                        gated_residual_detail::read_parameter(inputs[Input::FN]).data(),
+                                        gated_residual_detail::read_parameter(inputs[Input::SCALE]).data(),
+                                        gated_residual_detail::read_parameter(inputs[Input::BASE]).data(),
+                                        outputs[0].data<T>(),
+                                        outputs[1].data<T>(),
+                                        outputs[2].data<T>(),
+                                        rows,
+                                        config.hc_count,
+                                        config.hidden_size,
+                                        config.sinkhorn_iterations,
+                                        config.epsilon,
+                                        config.mix_eps);
+        break;
+    }
+    case GatedResidual::Mode::WRITE: {
+        using Input = GatedResidual::ManifoldWriteInput;
+        OPENVINO_ASSERT(inputs.size() == 4 && outputs.size() == 1,
+                        "GatedResidual (MANIFOLD WRITE) expects 4 inputs and 1 output");
+        gated_residual_manifold_write<T>(inputs[Input::RESIDUAL].data<const T>(),
+                                         inputs[Input::SUBLAYER_Y].data<const T>(),
+                                         inputs[Input::POST].data<const T>(),
+                                         inputs[Input::COMB].data<const T>(),
+                                         outputs[0].data<T>(),
+                                         rows,
+                                         config.hc_count,
+                                         config.hidden_size);
+        break;
+    }
+    default:
+        OPENVINO_THROW("GatedResidual (MANIFOLD) supports the READ and WRITE modes only, got mode ",
+                       static_cast<int>(config.mode));
     }
 }
 

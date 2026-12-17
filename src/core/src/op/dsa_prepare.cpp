@@ -125,8 +125,14 @@ void DSAPrepare::validate_and_infer_types() {
                               raw_width,
                               " for the head size ",
                               head_size);
-    } else if (head_size.is_static()) {
-        raw_width = ov::Dimension(2 * head_size.get_length());
+    } else {
+        NODE_VALIDATION_CHECK(this,
+                              ov::Dimension::merge(head_size, head_size, raw_width / 2) &&
+                                  ov::Dimension::merge(raw_width, raw_width, head_size * 2),
+                              "DSAPrepare expects rows of width 2*Di, got a row width of ",
+                              raw_width,
+                              " for the head size ",
+                              head_size);
     }
     NODE_VALIDATION_CHECK(
         this,
