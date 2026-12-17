@@ -68,9 +68,12 @@ void linear_attention(const T* query,
                 const T* k = key + (token * Hk + hk) * dk;
                 const T* v = value + (token * Hv + h) * dv;
                 if (a.gated) {
+                    // A per-head decay is one scalar for the whole state, so exp() runs once per token.
+                    float e = a.per_key_decay ? 0.0f : std::exp(static_cast<float>(decay[token * Hv + h]));
                     for (size_t i = 0; i < dk; ++i) {
-                        const size_t g = a.per_key_decay ? (token * Hv + h) * dk + i : token * Hv + h;
-                        const float e = std::exp(static_cast<float>(decay[g]));
+                        if (a.per_key_decay) {
+                            e = std::exp(static_cast<float>(decay[(token * Hv + h) * dk + i]));
+                        }
                         for (size_t j = 0; j < dv; ++j) {
                             s[i * dv + j] *= e;
                         }
