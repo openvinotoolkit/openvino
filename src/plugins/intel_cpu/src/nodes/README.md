@@ -17,6 +17,7 @@ workflow for adding a *new* op.
 - [Error reporting in nodes](#error-reporting-in-nodes)
 - [Type dispatch with OV_SWITCH](#type-dispatch-with-ov_switch)
 - [Supporting bf16 and f16](#supporting-bf16-and-f16)
+- [Guidelines for nodes](#guidelines-for-nodes)
 - [Node header and source skeleton](#node-header-and-source-skeleton)
 - [See also](#see-also)
 
@@ -120,7 +121,8 @@ bool OpName::needShapeInfer() const {
 (`getTypeStr()`, `getName()`). Nodes use them in their member functions. They
 need `getTypeStr()` and `getName()` in scope, so they cannot be used in static
 functions such as `isSupportedOperation()`, or in code that is not a `Node`
-member; use `OPENVINO_ASSERT` / `OPENVINO_THROW` there.
+member; use `OPENVINO_ASSERT` / `OPENVINO_THROW` there. An error message states the
+condition that failed and prints the operands that were compared.
 
 ## Type dispatch with OV_SWITCH
 
@@ -188,6 +190,72 @@ If the user sets the inference precision to bf16, the plugin accepts it on
 x86_64 hosts with `avx512_core` or AVX2_VNNI_2, and otherwise keeps f32. f16 is
 accepted on hosts with `avx512_core_fp16` or AVX2_VNNI_2, and on ARM with NEON
 fp16.
+
+## Guidelines for nodes
+
+### Query-time support
+
+- Make sure every configuration that `isSupportedOperation()` accepts has an
+  implementation: trace it to an `Executor::supports()` that accepts it, and to an executor
+  that doesn't throw in its constructor or in `update()`. A check that sits in only one
+  branch (for example inside `if (compressed)`) leaves the other branches unchecked.
+- A node that needs a specific ISA (for example AMX) rejects other hosts in
+  `isSupportedOperation()` itself, even when the fusion that creates the op is registered
+  only for that ISA. An extension op imported from an IR doesn't go through the pipeline
+  gate.
+
+### Precision and ISA
+
+- When no executor supports bf16 or f16, fall back to f32 instead of failing with "no
+  supported implementation".
+- When the graph optimizer or the pipeline keeps a precision (for example f16), the node
+  must support it.
+- Use `ov::with_cpu_x86_*()` for node-level support queries and in tests. Use `mayiuse()`
+  in emitters, in JIT-internal checks, and to check oneDNN implementation availability (the
+  two are capped independently, see
+  [max_isa.md](../../docs/debug_capabilities/max_isa.md)). `with_cpu_x86_bfloat16()` is
+  true only with native AVX512_BF16, so it is not a general "bf16 is supported" test.
+  Don't make `cpuUtils` PUBLIC just to reach ISA helpers from tests.
+
+### Shapes
+
+- A node with a full port mask sets its output shapes in `executeDynamicImpl()`. The default
+  `isExecutable()` returns false when an input is empty, and then `executeDynamicImpl()` is
+  not called. If a dynamic node must still run when an input is empty, override
+  `isExecutable()` to return true for dynamic nodes, as `NonMaxSuppression`, `MatrixNms`,
+  and `MulticlassNms` do (`isDynamicNode() || Node::isExecutable()`). A node that does this
+  must handle zero-sized inputs in `execute()`.
+- Take output dims from `getOutputShapeAtPort` and the shape inference results, not from a
+  fixed input index.
+
+### Validation and arithmetic
+
+- Kernels read raw memory without bounds checks, so the node validates the inputs before
+  the kernel runs, once per inference. Check every relation between inputs that the kernel
+  depends on: batch and head sizes across inputs and states, cache ranks and page and head
+  sizes (plain and quantized), the rank before `dims[i]` is read, and that the page table
+  and `subsequence_begins` cover all tokens (`token_begins[0] == 0`, the last entry equals
+  `num_tokens`).
+- Validate runtime values that the kernel uses as sizes or indices, such as frame sizes,
+  lengths, and ids. Shape inference may not validate them: a `needShapeInfer()` override
+  skips it when only values change, and a value can produce a zero output dim that the
+  kernel still writes through its default path.
+- Validate in one place, not per token or per page inside the kernel, and don't repeat what
+  the core op spec or `shape_infer` already guarantees. Reference kernels may be more
+  defensive.
+- Watch size arithmetic: `int64` products such as `C*D` (use `ov::util::mul_overflow`), slot
+  indices narrowed to `int32`, and signed/unsigned mixing in page ids.
+
+### Memory and fusion
+
+- Put packed or repacked weights in the shared weights cache (`context->getWeightsCache()`),
+  keyed by layout, precision, and ISA.
+- Check in-place port configs, `resolveInPlaceEdges` overrides, and `isInPlace()`: they change
+  memory allocation and synchronization.
+- Attributes that affect execution must survive `clone_with_new_inputs` and
+  `visit_attributes`, otherwise model cache export and import breaks.
+- Declare or reject fusion correctly in `canFuse` and for fused post-ops. An op that Snippets
+  tokenizes never reaches the node.
 
 ## Node header and source skeleton
 

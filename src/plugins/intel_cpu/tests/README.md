@@ -57,3 +57,69 @@ type therefore does not make the plugin infer in that precision. To test bf16 or
 f16 inference, set `ov::hint::inference_precision` in the test configuration, for
 example `cpu_bf16_plugin_config` in
 [cpu_test_utils.hpp](functional/utils/cpu_test_utils.hpp).
+
+## Writing tests
+
+For transformation unit tests, follow
+[writing_tests.md](../../../common/transformations/docs/writing_tests.md).
+
+### Structure
+
+- Test a CPU fusion that produces an internal op through the standard-op subgraph, not
+  through the internal op built directly. This exercises the real fusion, and the TEMPLATE
+  plugin can compute the reference. Assert that the fused node was created
+  (`CheckNumberOfNodesWithType` from the shared `ov_subgraph.hpp`, or
+  `ov::exec_model_info::LAYER_TYPE`). Build the internal op directly only when no fusion
+  produces it (ops created by a frontend or GenAI, such as PagedAttention). Then the
+  reference is either an op that TEMPLATE can evaluate (`src/plugins/template/backend/ops/`)
+  or an explicit `functionRefs` built from standard ops.
+- Don't run the fusion manually in `SetUp`, and don't add markup that forces a pattern
+  (`keep_const_precision`, a hand-placed `mark_as_decompression`). If the plugin doesn't
+  fuse the pattern by itself, the pipeline has a defect. Metadata that frontends or model
+  preparation normally supply is fine when the test reproduces that input contract; for
+  example, `CompressFloatConstants` creates the decompression marks.
+- A new entry in `shared_tests_instances/skip_tests_config.cpp` that skips a failing test
+  has a ticket or a TODO. A permanent entry for a configuration the plugin doesn't support
+  (for example dynamic rank) says so in a comment. Keep skip regexes narrow so that they
+  don't disable the new suite.
+- Cover kernels and executors with functional or single-layer tests, and add kernel unit
+  tests only for what those can't reach.
+
+### Precision
+
+- Build the model like a real IR: f32 Parameters, and f32 or f16/bf16-compressed
+  weights (a constant plus a decompression `Convert`), with the compute precision coming
+  from the hint.
+- Filter bf16/f16 configurations by the requirements of the implementation under test and
+  by the applicable ISA caps (`filterCPUInfo*`). `ov::with_cpu_x86_bfloat16()` fits only
+  kernels that need native AVX512_BF16; used as a general filter it skips the conversion
+  paths on plain AVX-512 and AVX2_VNNI_2.
+- Justify loosened `abs_threshold` and `rel_threshold` values and scope them per precision,
+  so that they don't hide an accuracy bug.
+- For compressed weights, assert that the fused node's weight inputs keep the exact
+  compressed type. Test f16/bf16-compressed weights with each hint (f16 weights with a bf16
+  hint, bf16 weights with an f16 or f32 hint), because the decompression `Convert` then
+  targets a different type than the stored weights.
+- Don't use `GTEST_SKIP` to hide a failure that can happen, such as a configuration that
+  `isSupportedOperation` accepts but `compile_model` rejects.
+
+### Shapes and variants
+
+- Cover sizes that don't align to the SIMD width.
+- In dynamic-shape suites, change the shape between inferences across tile and bucket
+  boundaries, and run again after `release_memory()` where memory reuse matters.
+- Add negative tests for invalid metadata that the node validates (page tables,
+  `subsequence_begins`, rejected group sizes), and NaN, Inf, and tiny-range tests for
+  kernels that are sensitive to them.
+- Make input data (`InputGenerateData` ranges, custom `generate_inputs`) match the valid
+  domain of the op, reach the edge regions, and be deterministic, with no unseeded random
+  sources.
+
+### Cost and hygiene
+
+- Estimate the runtime of each new suite (instances times reference MACs). Drop redundant
+  axes and use the smallest shapes that still cover the code.
+- Pin the thread count with `ov::inference_num_threads` in cases where the code depends on
+  the number of threads.
+- Remove debug artifacts (`ov::serialize(...)` to the current directory).
+

@@ -20,6 +20,8 @@ registration) see [../README.md](../README.md).
 - [Framework utilities](#framework-utilities)
 - [CpuParallel multithreading](#cpuparallel-multithreading)
 - [oneDNN executors](#onednn-executors)
+- [Guidelines for executors](#guidelines-for-executors)
+- [Guidelines for kernels](#guidelines-for-kernels)
 
 Study these canonical implementations in order: `eltwise_implementations.cpp`
 (simplest — Jit + ACL + Reference), `fullyconnected_implementations.cpp`
@@ -365,3 +367,75 @@ optional flags `{cacheWeights, fc3Das2D}`.
 `MemoryFormatFilter` (in the extended `supports` predicate) expresses required
 layouts. For convolution-specific post-op and zero-point mechanisms see
 [convolution_post_ops.md](../../../docs/convolution_post_ops.md).
+
+## Guidelines for executors
+
+- Compose GEMM-like projections from the existing FC executors (`ExecutorFactory<FCAttrs>`,
+  `DnnlFCPrimitive`) instead of calling oneDNN matmul directly. A direct call loses dynamic
+  quantization, compressed-weight packing, and decompression attributes; if a node doesn't
+  compose them, compare it with the decomposed path. Nested FC executors need the config's
+  FC attributes (`dynamicQuantizationGroupSize`, `modelType`), because default `FCAttrs`
+  disable them.
+- Share duplicated helpers (decompression group dims and masks, row bucketing) through a
+  common internal header.
+- A packed-weight layout chosen with `format_tag::any` must not depend on whichever M value
+  arrives first. Use a fixed reference M, or keep a fallback.
+- Explain in a comment the criteria for choosing between executor variants (for example
+  in-place or separate state). Follow comparable ops: a JIT executor plus a reference
+  executor of type Common. A Common implementation is portable code with reasonable
+  performance, not hand-unrolled scalar code.
+- When the x86 type mapping or support conditions change, change the ARM executors to match
+  or reject explicitly.
+
+## Guidelines for kernels
+
+### Memory safety
+
+- Don't use a stack buffer for data whose size depends on a runtime dim: a fixed
+  `float buf[128]` overflows when the head size is above 128. Allocate it in advance as a
+  scratch buffer (see below).
+- Don't let tail lanes put NaN or Inf into accumulators. A load emitter leaves unfilled
+  lanes untouched unless `is_fill` is set, and `0 * inf` is NaN.
+- Handle early exits such as `rows == 0` before dereferencing scratch pointers.
+
+### Threading and scratchpad
+
+- Don't divide by a value derived from the thread count without checking that it can't be
+  0 (`nthr / 2` with one thread, `inference_num_threads=1`). Don't index arrays sized at
+  `createPrimitive()` with a thread count that is read again in `execute()`.
+- Avoid nested parallel regions: TBB tolerates them, but OMP builds need explicit handling.
+  Merge adjacent parallel loops.
+- Changing `CpuParallel` semantics (partitioner, multiplier) affects every node, so it needs
+  a justification and test coverage, or a separate PR.
+- Size a scratch buffer for the range the kernel actually indexes, including every buffer it
+  uses. The scratchpad only grows, so each stream keeps the largest request it has seen:
+  cap the size of a request that can be large, and fall back above the cap.
+- Choose tile sizes and scratch budgets for the CPU's L1/L2 cache sizes, or document the
+  measured trade-off.
+- Use `DnnlScratchPad::child(idx)` for additional scratch buffers.
+
+### Implementation
+
+- For a simple memory-bound loop, prefer intrinsics through `nodes/kernels/simd`
+  (`load`/`store`, `simd_loop`; AVX2, AVX-512, scalar; cross-compiled sources only), or a
+  graph rewrite to `Multiply`/`Add` that Eltwise fusion handles, over JIT.
+- In intrinsic and C++ kernels, reuse `scaled_attn/common.hpp` (`cvt_copy`, `cvt_add`,
+  `dot_product`, `multiply_scalar`), the `ov::float16`/`ov::bfloat16` conversions, and
+  `utils/general_utils.h` (`any_of`, `none_of`, `all_of`) instead of writing new helpers.
+  Put a helper that other micro-kernels could use (l2norm, dot products, horizontal sums)
+  in a shared header.
+- In JIT code, read and write memory with precision conversion or tails through
+  `jit_load_emitter` and `jit_store_emitter`: use one emitter instance per distinct element
+  count, and set `is_fill=true` with a neutral `fill_value` when tail lanes feed reductions.
+  Don't hand-roll bf16/f16 to f32 bit manipulation, scalar tails, or
+  `clear_inactive_lanes`-style handling, except for values that stay in registers (for
+  example a scaled state). Merge "full vector" and "tail" branches that differ only in the
+  element count.
+- Write JIT code as one `load -> compute -> store` workflow with the ISA differences
+  confined to helpers (`if constexpr`), named registers, and the emitter-reserved vmm range
+  in one named constant. Unrolling over the state or head dimension with a large cap (for
+  example 4096) makes huge kernels and long JIT times; use runtime loops above a threshold
+  or justify the cap.
+- A single chain of dependent FMAs is latency-bound: alternate accumulators and fold them
+  before the reduction. Prefer shuffle reductions to `vhaddps`. Hoist constant loads, and
+  work that doesn't depend on the parallel index, out of loops and out of the parallel body.
