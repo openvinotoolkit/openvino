@@ -329,32 +329,9 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
 
     localConfig.update(ov::intel_npu::compiler_version.name(), compiler->get_version());
 
-    const bool isWeightlessSupported = [&]() {
-        try {
-            return _compilerOptionSupportHelper->isOptionSupported(compilerType, ov::enable_weightless.name());
-        } catch (...) {
-            return false;
-        }
-    }();
-
-    if (isWeightlessSupported && !localConfig.get<CACHE_DIR>().empty()) {
-        // If OV caching is enabled, then weights separation is performed only if the user opted for optimizing the
-        // size of the binary object
-        const bool cacheModeOptimizeSize = (localConfig.get<CACHE_MODE>() == ov::CacheMode::OPTIMIZE_SIZE);
-        if (localConfig.get<ENABLE_WEIGHTLESS>() && !cacheModeOptimizeSize) {
-            _logger.warning(
-                "The cache mode was not set to \"optimize size\" but the \"ENABLE_WEIGHTLESS\" configuration option "
-                "was set to true. Weights separation WILL NOT be performed in this case.");
-        } else if (!localConfig.get<ENABLE_WEIGHTLESS>() && cacheModeOptimizeSize) {
-            _logger.warning(
-                "The cache mode was set to \"optimize size\" but the \"ENABLE_WEIGHTLESS\" configuration option "
-                "was set to false. Weights separation WILL be performed in this case.");
-        }
-
-        localConfig.update(ov::enable_weightless.name(), cacheModeOptimizeSize ? "YES" : "NO");
-    }
-
-    auto preparedModel = localConfig.get<ENABLE_WEIGHTLESS>() ? prepare_weightless_gguf(originalModel) : nullptr;
+    const bool maySeparateWeights = localConfig.get<ENABLE_WEIGHTLESS>() ||
+                                    localConfig.get<CACHE_MODE>() == ov::CacheMode::OPTIMIZE_SIZE;
+    auto preparedModel = maySeparateWeights ? prepare_weightless_gguf(originalModel) : nullptr;
     const std::shared_ptr<const ov::Model> model = preparedModel ? preparedModel : originalModel;
 
     // Resolve HostCompile before batching so the selected mode controls subsequent model and batch handling.
@@ -447,6 +424,36 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
 
     OV_ITT_TASK_NEXT(PLUGIN_COMPILE_MODEL, "compile");
 
+    const bool isWeightlessSupported = [&]() {
+        try {
+            return _compilerOptionSupportHelper->isOptionSupported(compilerType, ov::enable_weightless.name());
+        } catch (...) {
+            return false;
+        }
+    }();
+
+    if (isWeightlessSupported && !localConfig.get<CACHE_DIR>().empty()) {
+        // If OV caching is enabled, then weights separation is performed only if the user opted for optimizing the
+        // size of the binary object
+        const bool cacheModeOptimizeSize = (localConfig.get<CACHE_MODE>() == ov::CacheMode::OPTIMIZE_SIZE);
+        if (localConfig.get<ENABLE_WEIGHTLESS>() && !cacheModeOptimizeSize) {
+            _logger.warning(
+                "The cache mode was not set to \"optimize size\" but the \"ENABLE_WEIGHTLESS\" configuration option "
+                "was set to true. Weights separation WILL NOT be performed in this case.");
+        } else if (!localConfig.get<ENABLE_WEIGHTLESS>() && cacheModeOptimizeSize) {
+            _logger.warning(
+                "The cache mode was set to \"optimize size\" but the \"ENABLE_WEIGHTLESS\" configuration option "
+                "was set to false. Weights separation WILL be performed in this case.");
+        }
+
+        localConfig.update(ov::enable_weightless.name(), cacheModeOptimizeSize ? "YES" : "NO");
+    }
+
+    if (preparedModel && originalModel->has_rt_info("__weights_path")) {
+        _logger.debug("Embedding decoded GGUF weights because synthetic IDs are not offsets in the original BIN");
+        localConfig.update(ov::enable_weightless.name(), "NO");
+    }
+
     std::shared_ptr<intel_npu::IGraph> graph;
 
     AdapterDescriptor adapterDesc;
@@ -469,9 +476,11 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
         _logger.debug("performing compile");
 
         // Determine which model to use
-        auto modelToCompile = successfullyDebatched ? std::move(batchedModel)
-                                                    : (preparedModel ? std::move(preparedModel) : model->clone());
-        if (model.get() == originalModel.get()) {
+        auto modelToCompile = successfullyDebatched ? std::move(batchedModel) : preparedModel;
+        if (!modelToCompile) {
+            modelToCompile = model->clone();
+        }
+        if (!preparedModel) {
             prepare_weights(modelToCompile);
         }
 

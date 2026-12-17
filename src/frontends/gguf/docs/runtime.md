@@ -16,7 +16,9 @@ cannot reuse the weightless-cache offsets of the original packed constants.
 - **NPU:** When `OPTIMIZE_SIZE` activates weight separation, the plugin assigns new cache IDs to
   eligible decoded constants and recreates the same IDs from the original model during import.
   For explicit import, pass the original converted model as `ov::hint::model`. Weight separation
-  remains subject to the NPU compiler's support for the model's quantization.
+  remains subject to the NPU compiler's support for the model's quantization. For an IR model
+  with deferred GGUF weights and an external BIN, the plugin embeds the weights in the cache
+  blob instead: the generated IDs are not byte offsets into the packed BIN.
 
 ## Split GGUF files
 
