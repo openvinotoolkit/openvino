@@ -25,9 +25,9 @@
 #include "nodes/executors/precision_translation.hpp"
 #include "nodes/executors/type_mask.hpp"
 #include "openvino/core/type/element_type.hpp"
-#include "openvino/runtime/system_conf.hpp"
 #include "utils/arch_macros.h"
 #include "utils/general_utils.h"
+#include "utils/precision_support.h"
 
 #if defined(OV_CPU_WITH_ACL)
 #    include "nodes/executors/acl/acl_eltwise.hpp"
@@ -35,7 +35,6 @@
 
 #if defined(OPENVINO_ARCH_X86_64)
 #    include "cpu/x64/cpu_isa_traits.hpp"
-#    include "utils/precision_support.h"
 #endif
 
 namespace ov::intel_cpu {
@@ -68,7 +67,7 @@ static bool isI32Comparison(const EltwiseConfig& config) {
 
 static bool isI32Clamp([[maybe_unused]] const EltwiseConfig& config) {
 #if defined(OPENVINO_ARCH_X86_64)
-    return !ov::with_cpu_x86_avx2() && config.attrs.postOps.empty() && config.descs.size() == 2 &&
+    return !hasAvx2Support() && config.attrs.postOps.empty() && config.descs.size() == 2 &&
            config.attrs.data.algo == Algorithm::EltwiseClamp && config.descs.at(ARG_SRC)->getPrecision() == i32 &&
            config.descs.at(ARG_DST)->getPrecision() == i32;
 #else
@@ -167,7 +166,7 @@ using LayoutConfig = std::vector<LayoutType>;
     // Physical blocked dimensions support same-rank f32 binary broadcast, including C=1
     // inputs normalized to planar by createOptimalConfigEltwise. Rank-one inputs require
     // a separate blocked broadcast mapping and are intentionally not enabled here.
-    if (ov::with_cpu_x86_avx2() || config.descs.size() != 3 ||
+    if (hasAvx2Support() || config.descs.size() != 3 ||
         !any_of(config.attrs.data.algo,
                 Algorithm::EltwiseAdd,
                 Algorithm::EltwiseSubtract,
