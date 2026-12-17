@@ -627,4 +627,4 @@ jobs:
     with:
       title: 'Linux Sanitizers nightly failed'
     secrets:
-      GHA_NIGHTLY_WEBHOOK: ${{ secrets.GHA_NIGHTLY_WEBHOOK }}
+      TEAMS_GHA_WEBHOOK: ${{ secrets.GHA_NIGHTLY_WEBHOOK }}

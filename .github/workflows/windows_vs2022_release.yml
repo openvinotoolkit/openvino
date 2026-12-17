@@ -797,7 +797,7 @@ jobs:
     with:
       title: 'Windows nightly: GPU unit tests failed'
     secrets:
-      GHA_NIGHTLY_WEBHOOK: ${{ secrets.GHA_NIGHTLY_WEBHOOK }}
+      TEAMS_GHA_WEBHOOK: ${{ secrets.GHA_NIGHTLY_WEBHOOK }}
 
   Overall_Status:
     name: ci/gha_overall_status_windows
@@ -821,4 +821,4 @@ jobs:
     with:
       title: 'Windows nightly failed'
     secrets:
-      GHA_NIGHTLY_WEBHOOK: ${{ secrets.GHA_NIGHTLY_WEBHOOK }}
+      TEAMS_GHA_WEBHOOK: ${{ secrets.GHA_NIGHTLY_WEBHOOK }}

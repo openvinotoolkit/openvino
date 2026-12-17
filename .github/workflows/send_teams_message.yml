@@ -13,7 +13,7 @@ on:
         required: false
         default: ''
     secrets:
-      GHA_NIGHTLY_WEBHOOK:
+      TEAMS_GHA_WEBHOOK:
         description: 'Teams incoming webhook URL of the destination channel'
         required: true
 
@@ -27,13 +27,13 @@ jobs:
     steps:
       - name: Send message to Teams
         env:
-          WEBHOOK_URL: ${{ secrets.GHA_NIGHTLY_WEBHOOK }}
+          WEBHOOK_URL: ${{ secrets.TEAMS_GHA_WEBHOOK }}
           MESSAGE_TITLE: ${{ inputs.title }}
           RUN_URL: ${{ inputs.run_url || format('{0}/{1}/actions/runs/{2}', github.server_url, github.repository, github.run_id) }}
           CALLER_EVENT: ${{ github.event_name }}
         run: |
           if [[ -z "${WEBHOOK_URL}" ]]; then
-            echo "::error::GHA_NIGHTLY_WEBHOOK secret is empty or not passed by the caller."
+            echo "::error::TEAMS_GHA_WEBHOOK secret is empty or not passed by the caller."
             exit 1
           fi
           payload=$(jq -n --arg title "${MESSAGE_TITLE}" --arg url "${RUN_URL}" --arg event "${CALLER_EVENT}" --arg ts "$(date -u +%FT%TZ)" '{
