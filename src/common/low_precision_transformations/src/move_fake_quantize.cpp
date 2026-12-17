@@ -120,10 +120,6 @@ bool MoveFakeQuantize::transform(ov::pass::pattern::Matcher& m) {
     }
 
     const auto& dequantization = NetworkHelper::getDequantizationBelow(convert_q, true);
-    // moveDequantizationBefore requires a Multiply, but it may already be fused into the next FakeQuantize
-    if (!dequantization.empty() && dequantization.multiply == nullptr) {
-        return false;
-    }
 
     std::vector<std::shared_ptr<ov::Node>> newNodes;
     for (size_t i = 0; i < concat->get_input_size(); ++i) {
@@ -191,6 +187,11 @@ bool MoveFakeQuantize::canBeTransformed(const std::shared_ptr<Node>& layer) cons
     const auto convert_q = convert_q_target_inputs.begin()->get_node()->shared_from_this();
     bool q_dq = is_type<opset1::Convert>(convert_q);
     if (q_dq && (convert_q->get_output_size() != 1 || layer->get_output_size() != 1)) {
+        return false;
+    }
+    const auto& dequantization = NetworkHelper::getDequantizationBelow(convert_q, true);
+    // moveDequantizationBefore requires a Multiply, but it may already be fused into the next FakeQuantize
+    if (!dequantization.empty() && dequantization.multiply == nullptr) {
         return false;
     }
     bool only_split = true;
