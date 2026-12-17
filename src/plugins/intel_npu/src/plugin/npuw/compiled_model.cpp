@@ -537,6 +537,12 @@ ov::npuw::CompiledModel::CompiledModel(const std::shared_ptr<ov::Model>& model,
 
     std::map<std::string, ov::Any> npuw_props;
     split_properties(properties, m_non_npuw_props, npuw_props);
+    // The context of the shared weights: consumed here, neither passed to the devices nor serialized
+    std::shared_ptr<ov::weight_sharing::Context> shared_weights_ctx;
+    if (auto it = m_non_npuw_props.find(shared_weights_context_key); it != m_non_npuw_props.end()) {
+        shared_weights_ctx = it->second.as<std::shared_ptr<ov::weight_sharing::Context>>();
+        m_non_npuw_props.erase(it);
+    }
 
     m_cfg.parseEnvVars();
     m_cfg.update(any_copy(npuw_props));
@@ -602,8 +608,10 @@ ov::npuw::CompiledModel::CompiledModel(const std::shared_ptr<ov::Model>& model,
     // Identify based on compiler version, user config and pattern
     ctx.use_host_gather_quant = should_use_quantized_host_gather(model, npuw_props);
     ctx.subgraph_patterns = &combined_subgraph_patterns.value();
-    // Const LazyTensors of the constants registered in the shared context evaluate to views over the shared sources
-    ctx.weight_sharing_ctx = m_shared_ctx_ptr;
+    // Const LazyTensors of the constants registered in the context of the shared weights evaluate to views over the
+    // shared sources. The weights bank keeps its own context (m_shared_ctx_ptr): the shared weights it stores are
+    // merged into it one by one.
+    ctx.weight_sharing_ctx = shared_weights_ctx;
 
     ov::npuw::Partitioning partitioning;
     m_profile["partitioning"].record([&]() {

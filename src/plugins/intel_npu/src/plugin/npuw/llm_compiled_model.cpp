@@ -207,6 +207,14 @@ void assign_model_sharing_context_for_bank(
     config[ov::internal::model_sharing_context.name()] = shared_ctxs[bank_name];
 }
 
+// Gives the context of the shared weights (SHARED_WEIGHTS) to a stage, separately from the context of its weights bank
+void assign_shared_weights_context(ov::AnyMap& config,
+                                   const std::shared_ptr<ov::weight_sharing::Context>& shared_weights_ctx) {
+    if (shared_weights_ctx) {
+        config[ov::npuw::shared_weights_context_key] = shared_weights_ctx;
+    }
+}
+
 ov::AnyMap get_default_prefill_config(const std::shared_ptr<ov::Model>& model, const std::optional<NPUDesc>& npudesc) {
     auto config = get_default_common_config(npudesc);
     // Specify NPUW DQ if Compiler DQ is not enabled
@@ -1351,10 +1359,7 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
     // Use the generated bank name by default and preserve explicitly configured bank names.
     std::unordered_map<std::string, std::shared_ptr<ov::weight_sharing::Context>> shared_weight_ctx_per_bank;
     LOG_VERB("Create an OV Weight Sharing Context for weights bank: " << weights_bank_name);
-    // With SHARED_WEIGHTS the bank is created with the context of the shared weights: the Const LazyTensors of the
-    // shared constants find their sources there and the devices compiling the submodels see them.
-    shared_weight_ctx_per_bank[weights_bank_name] =
-        m_shared_weights.context ? m_shared_weights.context : std::make_shared<ov::weight_sharing::Context>();
+    shared_weight_ctx_per_bank[weights_bank_name] = std::make_shared<ov::weight_sharing::Context>();
     // Each submodel config may have a bank name preconfigured by the user. To preserve
     // the association above, assign contexts by the resolved bank name, sharing a context
     // only between submodels with matching bank names, whether generated or user-provided.
@@ -1362,6 +1367,9 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
     LOG_INFO("Prefill config accepts the unique weights bank: " << (prefill_applied ? "yes" : "no")
                                                                 << ", bank name: " << prefill_bank_name);
     assign_model_sharing_context_for_bank(prefill_config, prefill_bank_name, shared_weight_ctx_per_bank);
+    // The context of the shared weights is separate from the context of the bank: the bank merges into its own
+    // context only the shared weights it stores
+    assign_shared_weights_context(prefill_config, m_shared_weights.context);
 
     // Do the same for the generate config to ensure consistent context assignment across submodels.
     auto [generate_applied, generate_bank_name] =
@@ -1369,6 +1377,7 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
     LOG_INFO("Generate config accepts the unique weights bank: " << (generate_applied ? "yes" : "no")
                                                                  << ", bank name: " << generate_bank_name);
     assign_model_sharing_context_for_bank(generate_config, generate_bank_name, shared_weight_ctx_per_bank);
+    assign_shared_weights_context(generate_config, m_shared_weights.context);
     LOG_VERB("Create an OV Weight Sharing Context for weights bank: " << weights_bank_name);
 
     // Handle attention hints. FIXME: Maybe it makes sense to make those
@@ -1647,6 +1656,7 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
         LOG_INFO("LM Head config accepts the unique weights bank: " << (lm_head_applied ? "yes" : "no")
                                                                     << ", bank name: " << lm_head_bank_name);
         assign_model_sharing_context_for_bank(lm_head_config, lm_head_bank_name, shared_weight_ctx_per_bank);
+        assign_shared_weights_context(lm_head_config, m_shared_weights.context);
         m_lm_head_compiled = m_compiled_model_factory(lm_head_model, plugin, lm_head_config);
         NPUW_ASSERT(m_lm_head_compiled);
     }
