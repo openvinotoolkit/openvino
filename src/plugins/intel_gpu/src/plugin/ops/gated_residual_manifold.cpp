@@ -3,6 +3,7 @@
 //
 
 #include <algorithm>
+#include <vector>
 
 #include "intel_gpu/plugin/common_utils.hpp"
 #include "intel_gpu/plugin/program_builder.hpp"
@@ -56,7 +57,7 @@ static void CreateGatedResidualManifoldOp(ProgramBuilder& p, const std::shared_p
 
     // The kernel has no gain input. xbar * gain feeds fn only, so the gain folds into the columns of fn:
     // fn * (xbar (*) gain) = (fn (*) gain) * xbar. A gain of ones (the common case) is dropped.
-    auto fn = inputs[Input::FN];
+    std::vector<cldnn::input_info> read_inputs{inputs[Input::RESIDUAL], inputs[Input::FN], inputs[Input::SCALE], inputs[Input::BASE]};
     const auto gain = ov::util::get_constant_from_source(op->input_value(Input::NORM_WEIGHT));
     const auto gain_is_one = [&gain]() {
         if (!gain) {
@@ -82,16 +83,17 @@ static void CreateGatedResidualManifoldOp(ProgramBuilder& p, const std::shared_p
         const auto norm = promote(Input::NORM_WEIGHT, "_norm_fp32");
         cldnn::eltwise fn_gain(fn_gain_id, {weights, norm}, cldnn::eltwise_mode::prod, cldnn::data_types::f32);
         p.add_primitive(*op, fn_gain);
-        fn = cldnn::input_info(fn_gain_id);
+        read_inputs[1] = cldnn::input_info(fn_gain_id);
+        // A singleton gain or FN width can broadcast to a valid product. Retain both
+        // original layouts for shape inference when either width is unknown at compile time.
+        if (op->get_input_partial_shape(Input::NORM_WEIGHT).is_dynamic() || op->get_input_partial_shape(Input::FN).is_dynamic()) {
+            read_inputs.push_back(norm);
+            read_inputs.push_back(weights);
+        }
     }
 
-    cldnn::hyper_connection_pre prim(layer_type_name_ID(op),
-                                     {inputs[Input::RESIDUAL], fn, inputs[Input::SCALE], inputs[Input::BASE]},
-                                     c,
-                                     d,
-                                     static_cast<int64_t>(config.sinkhorn_iterations),
-                                     config.mix_eps,
-                                     config.epsilon);
+    cldnn::hyper_connection_pre
+        prim(layer_type_name_ID(op), read_inputs, c, d, static_cast<int64_t>(config.sinkhorn_iterations), config.mix_eps, config.epsilon);
     prim.num_outputs = op->get_output_size();
     prim.output_data_types = get_output_data_types(op);
     p.add_primitive(*op, prim);
