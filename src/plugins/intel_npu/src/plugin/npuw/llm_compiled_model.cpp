@@ -64,6 +64,7 @@
 #include "partitioning/patterns/pre_compute.hpp"
 #include "partitioning/patterns/sdpa.hpp"
 #include "serialization.hpp"
+#include "shared_weights_producer.hpp"
 #include "transformations/convert_precision.hpp"
 #include "util.hpp"
 #include "whisper/prepare_whisper_model.hpp"
@@ -760,6 +761,8 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
     split_llm_properties(properties, npuw_llm_props, other_props);
     const auto npudesc = extract_npu_descriptor(plugin, other_props);
     auto use_eagle_key = pop_option(other_props, std::string("NPUW_EAGLE"));
+    // Devices sharing the weights of the model (e.g. "NPU,GPU"); consumed here, not passed to the stages
+    auto shared_weights_opt = pop_option(other_props, std::string("SHARED_WEIGHTS"));
 
     // Remove map-valued section configs before m_cfg.update(any_copy(...)), since Config expects string options.
     auto prefill_config_opt = pop_option(npuw_llm_props, std::string("NPUW_LLM_PREFILL_CONFIG"));
@@ -873,6 +876,23 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
         OPENVINO_ASSERT(m_prefill_chunk_size != 1 || other_dynamic_outputs.empty(),
                         "NPUW_LLM_PREFILL_CHUNK_SIZE=1 is not supported together with non-logits outputs. "
                         "Please use a larger chunk size.");
+    }
+
+    if (shared_weights_opt.has_value()) {
+        // Mutate the model passed to LLMCompiledModel (a clone owned by the plugin) before any stage clone, so that
+        // every stage shares the same constants backed by the shared sources. Constants already page-aligned in a
+        // mapped weights file are registered as they are, the others are copied into page-aligned sources.
+        LOG_DEBUG("Assigning shared weights to the model.");
+        m_shared_weights =
+            ov::intel_npu::transformations::assign_shared_weight_to_model_if_possible(model, *shared_weights_opt);
+        if (m_shared_weights.context) {
+            // The cache sources are the mappings: resolve them while the model (their constants) is still alive
+            for (const auto& [source_id, mapped_source] : m_shared_weights.context->m_cache_sources) {
+                if (auto mapped_buffer = mapped_source.m_weights.lock()) {
+                    m_mapped_weight_sources.emplace(source_id, std::move(mapped_buffer));
+                }
+            }
+        }
     }
 
     LOG_DEBUG("Creating kvcache model as clone of passed one.");
@@ -1336,7 +1356,10 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
     // Use the generated bank name by default and preserve explicitly configured bank names.
     std::unordered_map<std::string, std::shared_ptr<ov::weight_sharing::Context>> shared_weight_ctx_per_bank;
     LOG_VERB("Create an OV Weight Sharing Context for weights bank: " << weights_bank_name);
-    shared_weight_ctx_per_bank[weights_bank_name] = std::make_shared<ov::weight_sharing::Context>();
+    // With SHARED_WEIGHTS the bank is created with the context of the shared weights: the Const LazyTensors of the
+    // shared constants find their sources there and the devices compiling the submodels see them.
+    shared_weight_ctx_per_bank[weights_bank_name] =
+        m_shared_weights.context ? m_shared_weights.context : std::make_shared<ov::weight_sharing::Context>();
     // Each submodel config may have a bank name preconfigured by the user. To preserve
     // the association above, assign contexts by the resolved bank name, sharing a context
     // only between submodels with matching bank names, whether generated or user-provided.

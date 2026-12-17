@@ -49,6 +49,9 @@ public:
     UID_Type get_transformation_uid(const WSContextIDs& context_ids) const;
     WSContextIDs set_ov_context_ids(UID_Type uid);
     UID_Type set_transformation_uid(const WSContextIDs& context_ids);
+    // Maps uid <-> context_ids explicitly, e.g. a bank tensor which is a view of a shared weight: its context IDs are
+    // the IDs of the shared weight, not the ones derived from the uid (uid + 1, 0).
+    void set_mapping(UID_Type uid, const WSContextIDs& context_ids);
 
 private:
     static WSContextIDs create_ov_context_ids(UID_Type uid);
@@ -94,6 +97,26 @@ public:
     ov::weight_sharing::WeightBuffer register_tensor_as_shared_weight_source(UID_Type transformation_uid,
                                                                              const std::string& device,
                                                                              const ov::Tensor& tensor);
+
+    /* TODO/REVIEW
+     * Merges the context of one shared weight (LazyTensor::get_weight_sharing_ctx()) into the context of the
+     * accessor: its source and its (source_id, constant_id) meta are inserted without overwriting.
+     * A source ID already registered with a different alive buffer is an error.
+     * Returns the (source_id, constant_id) of the merged weight.
+     */
+    TransformationWeightContextIDMapper::WSContextIDs merge_shared_weight_context(
+        const ov::weight_sharing::Context& weight_ctx);
+
+    /* TODO/REVIEW
+     * Registers a view of a shared weight as the bank tensor `transformation_uid` on `device`: merges the weight
+     * context (merge_shared_weight_context()), maps the uid to the (source_id, constant_id) of the weight in
+     * ids_mapper and remembers the type and shape of the view, so that the bank serializes the weight as its own.
+     * Limitation: the import restores such a weight as an ordinary bank copy, the sharing is lost after the import.
+     */
+    void register_shared_weight(UID_Type transformation_uid,
+                                const std::string& device,
+                                const ov::Tensor& view,
+                                const ov::weight_sharing::Context& weight_ctx);
 
     bool serialize_native_format(ov::npuw::orc::Stream& stream);
     std::set<UID_Type> consume_from(ov::npuw::orc::Stream& stream, const ov::ICore& core);

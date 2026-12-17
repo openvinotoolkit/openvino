@@ -10,6 +10,7 @@
 #include "compiled_model.hpp"
 #include "npuw_transformations/kv_axes_position.hpp"
 #include "partitioning/patterns/pre_compute.hpp"
+#include "shared_weights_types.hpp"
 
 namespace ov {
 namespace test {
@@ -140,6 +141,13 @@ protected:
     uint64_t m_prefill_chunk_size = 0;
     bool m_use_chunk_prefill = false;
     bool m_is_block_kv_cache = false;
+    // TODO/REVIEW: the sources of the shared weights (SHARED_WEIGHTS) and the context registering them, kept for the
+    // lifetime of the object. Declared before the stage compiled models so that it is destroyed after them: the
+    // weights bank of the stages stores non-owning views of the shared weights.
+    ov::intel_npu::transformations::SharedWeightsResult m_shared_weights;
+    // The mappings viewed by the shared constants already page-aligned in a mapped weights file, keyed by source ID.
+    // The context holds them weakly and the constants of the model are released: keep them alive here.
+    std::unordered_map<ov::weight_sharing::DataID, ov::weight_sharing::WeightBuffer> m_mapped_weight_sources;
     std::shared_ptr<ov::npuw::ICompiledModel_v0> m_kvcache_compiled;
     std::shared_ptr<ov::npuw::ICompiledModel_v0> m_prefill_compiled;
     std::map<ov::Output<const ov::Node>, std::size_t> m_prefill_other_outs_seqdims;
