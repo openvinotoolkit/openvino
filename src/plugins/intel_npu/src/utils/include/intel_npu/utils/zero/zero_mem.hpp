@@ -72,8 +72,11 @@ private:
      */
     uint64_t id();
 
-    // is_input is only reported for the memory allocated by this class, it is not known for the imported memory
+    // The memory pool calls the log functions without holding its locks: the user log callback must never run under
+    // them, it could allocate or free memory and deadlock. is_input is only reported for the memory allocated by this
+    // class, it is not known for the imported memory.
     void log_allocation(const std::optional<bool> is_input = std::nullopt) const;
+    void log_free() const;
 
     ~ZeroMem();
 
