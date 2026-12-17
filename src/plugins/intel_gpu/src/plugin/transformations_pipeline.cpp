@@ -739,45 +739,6 @@ bool has_dequantization_absorbing_consumer(const std::shared_ptr<const ov::Node>
     return false;
 }
 
-void register_moe_passes(ov::pass::Manager& manager, const ExecutionConfig& config, ov::element::Type infer_precision) {
-    // The weight types the fused MoE primitive takes
-    const auto& supported_compressed_weights_types = ocl::get_moe_compressed_weight_types();
-    manager.register_pass<ov::pass::ConvertGroupedMatMulToGroupedMatMulCompressed>(
-        supported_compressed_weights_types);
-
-    // With f16 inference precision, f32 and bf16 activations are also supported: the MoE passes run before ConvertPrecision,
-    // which converts them to f16. With dynamic inference precision, the model activation types are kept as is.
-    std::vector<ov::element::Type> supported_activation_types{ov::element::f16};
-    if (infer_precision == ov::element::f16) {
-        supported_activation_types.insert(supported_activation_types.end(), {ov::element::f32, ov::element::bf16});
-    }
-    manager.register_pass<ov::pass::ConvertTiledMoeBlockToGatherMatmuls>(supported_compressed_weights_types,
-                                                                         supported_activation_types);
-    // oneDNN grouped matmul accepts a per-tensor zero point only for u3 weights.
-    // Keep other scalar zero points on the decompressed GatherMatmul path.
-    // oneDNN has no u3 zero points, so the pass converts them to u8.
-    auto supports_gather_compression = [](const std::shared_ptr<ov::op::internal::GatherMatmulCompressed>& op, size_t, size_t, size_t) {
-        const auto zp = op->input_value(5);
-        return zp.get_element_type() == ov::element::dynamic || ov::shape_size(zp.get_shape()) != 1 || op->get_input_element_type(1) == ov::element::u3;
-    };
-    manager.register_pass<ov::pass::ConvertGatherMatmulToGatherMatmulCompressed>(supported_activation_types,
-                                                                                 supported_compressed_weights_types,
-                                                                                 supports_gather_compression,
-                                                                                 ov::element::TypeVector{ov::element::u3});
-    manager.register_pass<ov::intel_gpu::FuseMoERouter>(supported_activation_types);
-
-    if (!config.get_moe_disable_fusion()) {
-        // MOE3GemmCompressed kernel dispatches expert GEMMs through
-        // oneDNN, which requires an in-order OCL queue.  If oneDNN is
-        // disabled (e.g. via OV_GPU_USE_ONEDNN=0 on an IMMAD GPU), the
-        // queue stays out-of-order and the oneDNN stream creation may assert.
-        manager.register_pass<ov::intel_gpu::NormalizeMoEOutputReshape>();
-        manager.register_pass<ov::pass::MoeOpFusion>();
-        manager.register_pass<ov::intel_gpu::FuseMoERouterScale>();
-        manager.register_pass<ov::intel_gpu::FuseMOESharedExpert>();
-    }
-}
-
 // 2Dx3D GroupedMatMul runs on oneDNN grouped_gemm, which supports only f16 activations, so it is decomposed into MatMuls for
 // other activation types. With dynamic inference precision the activation type is kept as is, so it is checked per node.
 // 3Dx3D GroupedMatMul is lowered to a batched FullyConnected and stays as is. Without immad or oneDNN, every GroupedMatMul
@@ -1197,7 +1158,42 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         // Also gated on inference precision: GatherMatmul and fused MoE kernels support only f16 activations.
         const bool f16_activations_possible = infer_precision == ov::element::f16 || infer_precision == ov::element::dynamic;
         if (device_info.supports_immad && config.get_use_onednn() && f16_activations_possible) {
-            register_moe_passes(manager, config, infer_precision);
+            // The weight types the fused MoE primitive takes
+            const auto& supported_compressed_weights_types = ocl::get_moe_compressed_weight_types();
+            manager.register_pass<ov::pass::ConvertGroupedMatMulToGroupedMatMulCompressed>(
+                supported_compressed_weights_types);
+
+            // With f16 inference precision, f32 and bf16 activations are also supported: the MoE passes run before ConvertPrecision,
+            // which converts them to f16. With dynamic inference precision, the model activation types are kept as is.
+            std::vector<ov::element::Type> supported_activation_types{ov::element::f16};
+            if (infer_precision == ov::element::f16) {
+                supported_activation_types.insert(supported_activation_types.end(), {ov::element::f32, ov::element::bf16});
+            }
+            manager.register_pass<ov::pass::ConvertTiledMoeBlockToGatherMatmuls>(supported_compressed_weights_types,
+                                                                                 supported_activation_types);
+            // oneDNN grouped matmul accepts a per-tensor zero point only for u3 weights.
+            // Keep other scalar zero points on the decompressed GatherMatmul path.
+            // oneDNN has no u3 zero points, so the pass converts them to u8.
+            auto supports_gather_compression = [](const std::shared_ptr<ov::op::internal::GatherMatmulCompressed>& op, size_t, size_t, size_t) {
+                const auto zp = op->input_value(5);
+                return zp.get_element_type() == ov::element::dynamic || ov::shape_size(zp.get_shape()) != 1 || op->get_input_element_type(1) == ov::element::u3;
+            };
+            manager.register_pass<ov::pass::ConvertGatherMatmulToGatherMatmulCompressed>(supported_activation_types,
+                                                                                         supported_compressed_weights_types,
+                                                                                         supports_gather_compression,
+                                                                                         ov::element::TypeVector{ov::element::u3});
+            manager.register_pass<ov::intel_gpu::FuseMoERouter>(supported_activation_types);
+
+            if (!config.get_moe_disable_fusion()) {
+                // MOE3GemmCompressed kernel dispatches expert GEMMs through
+                // oneDNN, which requires an in-order OCL queue.  If oneDNN is
+                // disabled (e.g. via OV_GPU_USE_ONEDNN=0 on an IMMAD GPU), the
+                // queue stays out-of-order and the oneDNN stream creation may assert.
+                manager.register_pass<ov::intel_gpu::NormalizeMoEOutputReshape>();
+                manager.register_pass<ov::pass::MoeOpFusion>();
+                manager.register_pass<ov::intel_gpu::FuseMoERouterScale>();
+                manager.register_pass<ov::intel_gpu::FuseMOESharedExpert>();
+            }
         }
 #ifdef OV_GPU_MLIR_BACKEND_LINKED
         else if (config.get_enable_mlir() && f16_activations_possible) {
