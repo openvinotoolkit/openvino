@@ -163,6 +163,9 @@ public:
 
         ov::Output<ov::Node> begin = zero_scalar;
         ov::Output<ov::Node> pad_right_dyn;
+        ov::Output<ov::Node> output_size;
+        // a parameter (-1) or a constant 0
+        const bool output_may_be_empty = p.with_output_shape && p.output_size <= 0;
         if (p.with_output_shape) {
             ov::Output<ov::Node> output_shape_e;
             if (p.output_size < 0) {
@@ -172,7 +175,7 @@ public:
                 output_shape_e = ov::opset1::Constant::create(ov::element::i64, {1}, {p.output_size});
             }
             auto output_shape_i32 = ov::op::util::make_try_fold<ov::op::v0::Convert>(output_shape_e, ov::element::i32);
-            auto output_size = gather_dim(output_shape_i32, 0);
+            output_size = gather_dim(output_shape_i32, 0);
 
             auto L_minus_1 = ov::op::util::make_try_fold<ov::op::v1::Add>(gather_dim(shape_of_input, 2), minus_one);
             auto L_minus_1_times_stride =
@@ -191,7 +194,11 @@ public:
                 }
             }
 
-            auto end = ov::op::util::make_try_fold<ov::op::v1::Add>(begin, output_size);
+            auto conv_output_size = output_size;
+            if (output_may_be_empty) {
+                conv_output_size = ov::op::util::make_try_fold<ov::op::v1::Maximum>(output_size, one_scalar);
+            }
+            auto end = ov::op::util::make_try_fold<ov::op::v1::Add>(begin, conv_output_size);
             pad_right_dyn = ov::op::util::make_try_fold<ov::op::v1::Subtract>(end, upsampled_L);
         } else {
             pad_right_dyn = ov::op::util::make_try_fold<ov::op::v1::Add>(kernel_span, i32_scalar(0));
@@ -255,7 +262,12 @@ public:
         // Reshape back to 3D using first 3 dims of conv shape
         auto conv_shape = ov::op::util::make_try_fold<ov::op::v3::ShapeOf>(conv, ov::element::i32);
         auto output_3d_shape = ov::op::util::make_try_fold<ov::op::v8::Slice>(conv_shape, zero_1d, three_1d, one_const);
-        auto output_3d = std::make_shared<ov::op::v1::Reshape>(conv, output_3d_shape, false);
+        ov::Output<ov::Node> output_3d = std::make_shared<ov::op::v1::Reshape>(conv, output_3d_shape, false);
+        if (output_may_be_empty) {
+            auto length_axis = ov::op::v0::Constant::create(ov::element::i32, {1}, {2});
+            output_3d =
+                std::make_shared<ov::op::v8::Slice>(output_3d, zero_1d, make1d(output_size), one_const, length_axis);
+        }
 
         return std::make_shared<ov::Model>(ov::OutputVector{output_3d}, parameters);
     }
@@ -464,7 +476,18 @@ INSTANTIATE_TEST_SUITE_P(
                          false,
                          false,
                          200},
-        // output_shape known only at inference time: decomposed for a static input only
+        // empty output
+        DeconvTestParams{ov::PartialShape{1, 128, 100},
+                         ov::Shape{128, 64, 5},
+                         1,
+                         ov::op::PadType::EXPLICIT,
+                         true,
+                         true,
+                         {1.0f},
+                         false,
+                         false,
+                         0},
+        // output_shape known only at inference time
         DeconvTestParams{ov::PartialShape{1, 128, 100},
                          ov::Shape{128, 64, 5},
                          1,
@@ -479,7 +502,17 @@ INSTANTIATE_TEST_SUITE_P(
                          ov::Shape{128, 64, 5},
                          1,
                          ov::op::PadType::EXPLICIT,
+                         true,
+                         true,
+                         {1.0f},
                          false,
+                         false,
+                         -1},
+        DeconvTestParams{ov::PartialShape{1, 128, ov::Dimension(3, 8)},
+                         ov::Shape{128, 64, 5},
+                         2,
+                         ov::op::PadType::EXPLICIT,
+                         true,
                          true,
                          {1.0f},
                          false,

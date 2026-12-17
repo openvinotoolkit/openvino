@@ -64,12 +64,12 @@ Deconv1DDecomposition::Deconv1DDecomposition() {
             return false;
         }
 
-        // A non-constant output_shape is left to the Deconvolution node, except with static input shapes:
-        // the node can't be compiled then, so output_shape is read at inference time by the Pad below.
         const bool has_output_shape = deconv->get_input_size() > 2;
-        if (has_output_shape && !ov::util::get_constant_from_source(deconv->input_value(2)) &&
-            (deconv->get_input_partial_shape(0).is_dynamic() || deconv->get_input_partial_shape(1).is_dynamic())) {
-            return false;
+        ov::Output<ov::Node> output_size;
+        bool output_may_be_empty = false;
+        if (has_output_shape) {
+            const auto output_shape_const = ov::util::get_constant_from_source(deconv->input_value(2));
+            output_may_be_empty = !output_shape_const || output_shape_const->cast_vector<int64_t>()[0] == 0;
         }
 
         auto input = deconv->input_value(0);
@@ -220,7 +220,7 @@ Deconv1DDecomposition::Deconv1DDecomposition() {
             if (has_output_shape) {
                 auto output_shape_i32 = add_node(
                     ov::op::util::make_try_fold<ov::op::v0::Convert>(deconv->input_value(2), ov::element::i32));
-                auto output_size = add_node(
+                output_size = add_node(
                     ov::op::util::make_try_fold<ov::op::v8::Gather>(output_shape_i32, zero_scalar, zero_scalar));
 
                 auto L_minus_1 = add_node(ov::op::util::make_try_fold<ov::op::v1::Add>(gather_l, minus_one));
@@ -243,7 +243,13 @@ Deconv1DDecomposition::Deconv1DDecomposition() {
                     }
                 }
 
-                auto end = add_node(ov::op::util::make_try_fold<ov::op::v1::Add>(begin, output_size));
+                // Convolution can't produce an empty output: compute one element and slice it off at the end
+                auto conv_output_size = output_size;
+                if (output_may_be_empty) {
+                    conv_output_size =
+                        add_node(ov::op::util::make_try_fold<ov::op::v1::Maximum>(output_size, one_scalar));
+                }
+                auto end = add_node(ov::op::util::make_try_fold<ov::op::v1::Add>(begin, conv_output_size));
                 pad_right_dyn = add_node(ov::op::util::make_try_fold<ov::op::v1::Subtract>(end, upsampled_L));
             } else {
                 pad_right_dyn =
@@ -319,6 +325,14 @@ Deconv1DDecomposition::Deconv1DDecomposition() {
 
         result = output_3d;
         decomp_nodes.push_back(output_3d);
+
+        if (output_may_be_empty) {
+            auto output_size_1d = make_1d(output_size);
+            auto length_axis = ov::op::v0::Constant::create(ov::element::i32, {1}, {2});
+            result = std::make_shared<ov::op::v8::Slice>(result, zero_1d, output_size_1d, one_const, length_axis);
+            decomp_nodes.push_back(output_size_1d.get_node_shared_ptr());
+            decomp_nodes.push_back(result.get_node_shared_ptr());
+        }
 
         result.get_node()->set_friendly_name(deconv->get_friendly_name());
         ov::copy_runtime_info(deconv, decomp_nodes);

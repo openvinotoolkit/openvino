@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include <algorithm>
 #include <sstream>
 #include <string>
 #include <tuple>
@@ -12,6 +13,7 @@
 #include "openvino/opsets/opset13.hpp"
 #include "openvino/runtime/system_conf.hpp"
 #include "shared_test_classes/base/ov_subgraph.hpp"
+#include "utils/arm_isa_support.h"
 
 namespace ov {
 namespace test {
@@ -20,6 +22,7 @@ namespace {
 using ov::op::PadType;
 
 constexpr size_t channels = 3;
+constexpr int64_t noOutputShape = -1;
 
 struct DeconvCase {
     std::string name;
@@ -29,8 +32,10 @@ struct DeconvCase {
     ptrdiff_t padEnd;
     size_t dilation;
     PadType autoPad;
-    int64_t outputSize;  // 0: no output_shape input
-    bool constOutputShape = true;
+    int64_t outputSize;  // value of a constant output_shape
+    // if not empty, output_shape is a model input with these values, one per input shape
+    std::vector<int64_t> runtimeOutputSizes = {};
+    size_t outputChannels = channels;
 };
 
 enum class Bias {
@@ -59,6 +64,10 @@ public:
             result << "_static";
         } else {
             result << (inputShape.first[1].is_dynamic() ? "_dynamic_channels" : "_dynamic");
+            const auto& length = inputShape.first[2];
+            if (length.is_dynamic() && length.get_interval().has_upper_bound()) {
+                result << "_bounded";
+            }
         }
         result << "_bias=" << biasNames[static_cast<int>(bias)];
         return result.str();
@@ -81,30 +90,27 @@ protected:
         rel_threshold = 0;
 
         std::vector<InputShape> shapes{inputShape};
-        if (!c.constOutputShape) {
+        if (!c.runtimeOutputSizes.empty()) {
             shapes.push_back({{}, {{1}}});
         }
         init_input_shapes(shapes);
 
-        function = makeModel(c.constOutputShape);
-        if (!c.constOutputShape) {
-            // the reference implementation needs to know output_shape to evaluate the model
-            functionRefs = makeModel(true);
-        }
+        function = c.runtimeOutputSizes.empty() ? makeModel(c.outputSize) : makeModel(noOutputShape, true);
     }
 
-    std::shared_ptr<ov::Model> makeModel(bool constOutputShape) const {
+    std::shared_ptr<ov::Model> makeModel(int64_t outputSize, bool outputShapeIsInput = false) const {
         const auto& [c, precision, inputShape, bias] = GetParam();
         ov::ParameterVector params{std::make_shared<ov::opset13::Parameter>(ov::element::f32, inputDynamicShapes[0])};
         // the reference model's inputs are matched by name
         params[0]->set_friendly_name("data");
 
-        std::vector<float> weightValues(channels * channels * c.kernel);
+        std::vector<float> weightValues(channels * c.outputChannels * c.kernel);
         for (size_t i = 0; i < weightValues.size(); ++i) {
             weightValues[i] = static_cast<float>(static_cast<int>((i * 3 + i / 5) % 5) - 2);
         }
-        auto weights =
-            ov::opset13::Constant::create(ov::element::f32, ov::Shape{channels, channels, c.kernel}, weightValues);
+        auto weights = ov::opset13::Constant::create(ov::element::f32,
+                                                     ov::Shape{channels, c.outputChannels, c.kernel},
+                                                     weightValues);
 
         const ov::Strides strides{c.stride};
         const ov::Strides dilations{c.dilation};
@@ -112,10 +118,10 @@ protected:
         const ov::CoordinateDiff padsEnd{c.padEnd};
 
         ov::Output<ov::Node> output;
-        if (c.outputSize != 0) {
+        if (outputSize != noOutputShape || outputShapeIsInput) {
             ov::Output<ov::Node> outputShape;
-            if (constOutputShape) {
-                outputShape = ov::opset13::Constant::create(ov::element::i64, ov::Shape{1}, {c.outputSize});
+            if (!outputShapeIsInput) {
+                outputShape = ov::opset13::Constant::create(ov::element::i64, ov::Shape{1}, {outputSize});
             } else {
                 params.push_back(std::make_shared<ov::opset13::Parameter>(ov::element::i64, ov::Shape{1}));
                 outputShape = params.back();
@@ -165,26 +171,43 @@ protected:
                                                                ov::test::utils::InputGenerateData(-2, 5, 1))});
         if (params.size() > 1) {
             ov::Tensor outputShape(ov::element::i64, targetInputStaticShapes[1]);
-            outputShape.data<int64_t>()[0] = std::get<0>(GetParam()).outputSize;
+            const auto shapeIndex =
+                std::find(targetStaticShapes.begin(), targetStaticShapes.end(), targetInputStaticShapes) -
+                targetStaticShapes.begin();
+            const auto outputSize = std::get<0>(GetParam()).runtimeOutputSizes.at(shapeIndex);
+            outputShape.data<int64_t>()[0] = outputSize;
             inputs.insert({params[1], outputShape});
+            // the reference implementation needs to know output_shape to evaluate the model
+            functionRefs = makeModel(outputSize);
         }
+    }
+
+    std::vector<ov::Tensor> calculate_refs() override {
+        auto model = (functionRefs ? functionRefs : function)->clone();
+        model->reshape(std::map<size_t, ov::PartialShape>{{0, inputs.at(function->get_parameters()[0]).get_shape()}});
+        const auto outputShape = model->get_output_shape(0);
+        if (ov::shape_size(outputShape) == 0) {
+            // there are no values to compare, and the reference kernel writes out of bounds for output_shape 0
+            return {ov::Tensor(ov::element::f32, outputShape)};
+        }
+        return SubgraphBaseTest::calculate_refs();
     }
 
     void checkRuntimeGraph() {
         const auto& [c, precision, inputShape, bias] = GetParam();
-        // a non-constant output_shape with a dynamic input is the only case left to the Deconvolution node
-        const bool decomposed = c.constOutputShape || isStatic(inputShape);
-        CheckNumberOfNodesWithType(compiledModel, "Convolution", decomposed ? 1 : 0);
-        CheckNumberOfNodesWithType(compiledModel, "Deconvolution", decomposed ? 0 : 1);
-        if (!decomposed) {
-            return;
-        }
+        CheckNumberOfNodesWithType(compiledModel, "Convolution", 1);
+        CheckNumberOfNodesWithType(compiledModel, "Deconvolution", 0);
 
         const auto convolutions = GetNodesWithTypes(compiledModel.get_runtime_model(), {"Convolution"});
         ASSERT_EQ(convolutions.size(), 1);
         const auto& rtInfo = convolutions[0]->get_rt_info();
         const auto implType = rtInfo.at(ov::exec_model_info::IMPL_TYPE).as<std::string>();
-        EXPECT_EQ(implType.find("ref"), std::string::npos) << implType;
+        // With SVE, ACL leaves convolutions this small to oneDNN's SVE kernels, which don't run dynamic f16.
+        // A runtime output_shape makes the Convolution input dynamic too.
+        const bool dynamicConvolution = !isStatic(inputShape) || !c.runtimeOutputSizes.empty();
+        if (!(precision == ov::element::f16 && dynamicConvolution && ov::intel_cpu::hasOneDnnSveSupport())) {
+            EXPECT_EQ(implType.find("ref"), std::string::npos) << implType;
+        }
         if (bias == Bias::FUSED && isStatic(inputShape)) {
             const auto originalNames = rtInfo.at(ov::exec_model_info::ORIGINAL_NAMES).as<std::string>();
             EXPECT_NE(originalNames.find("bias_add"), std::string::npos) << originalNames;
@@ -203,6 +226,8 @@ TEST_P(Deconv1DDecompositionCPUTest, CompareWithRefs) {
 const InputShape staticLength = {{}, {{1, channels, 4}}};
 const InputShape dynamicLength = {{1, channels, -1}, {{1, channels, 4}, {1, channels, 6}}};
 const InputShape dynamicChannels = {{1, -1, 4}, {{1, channels, 4}}};
+const InputShape boundedLength = {{2, channels, ov::Dimension(3, 8)}, {{2, channels, 4}, {2, channels, 6}}};
+const InputShape unboundedLength = {{2, channels, -1}, {{2, channels, 4}, {2, channels, 6}}};
 
 // name, kernel, stride, pads_begin, pads_end, dilation, auto_pad, output_shape
 const std::vector<DeconvCase> cases = {
@@ -210,23 +235,35 @@ const std::vector<DeconvCase> cases = {
     {"output_shape_larger_by_3", 3, 2, 0, 0, 1, PadType::EXPLICIT, 12},
     {"output_shape_smaller_by_1", 3, 2, 0, 0, 1, PadType::EXPLICIT, 8},
     {"output_shape_smaller_by_2", 3, 2, 0, 0, 1, PadType::EXPLICIT, 7},
-    {"dilation_2", 3, 2, 0, 0, 2, PadType::EXPLICIT, 0},
+    {"dilation_2", 3, 2, 0, 0, 2, PadType::EXPLICIT, noOutputShape},
     {"dilation_2_output_shape", 3, 2, 0, 0, 2, PadType::EXPLICIT, 9},
     {"same_upper_output_shape", 3, 2, 0, 0, 1, PadType::SAME_UPPER, 8},
     {"same_lower_output_shape", 3, 2, 0, 0, 1, PadType::SAME_LOWER, 8},
     {"valid_output_shape", 3, 2, 0, 0, 1, PadType::VALID, 7},
-    {"pad_begin_larger_than_kernel", 2, 2, 2, 0, 1, PadType::EXPLICIT, 0},
-    {"pad_end_larger_than_kernel", 2, 2, 0, 2, 1, PadType::EXPLICIT, 0},
-    {"pad_begin_larger_than_dilated_kernel", 2, 2, 3, 0, 2, PadType::EXPLICIT, 0},
-    {"same_upper", 3, 2, 0, 0, 1, PadType::SAME_UPPER, 0},
-    {"same_lower", 3, 2, 0, 0, 1, PadType::SAME_LOWER, 0},
+    {"pad_begin_larger_than_kernel", 2, 2, 2, 0, 1, PadType::EXPLICIT, noOutputShape},
+    {"pad_end_larger_than_kernel", 2, 2, 0, 2, 1, PadType::EXPLICIT, noOutputShape},
+    {"pad_begin_larger_than_dilated_kernel", 2, 2, 3, 0, 2, PadType::EXPLICIT, noOutputShape},
+    {"same_upper", 3, 2, 0, 0, 1, PadType::SAME_UPPER, noOutputShape},
+    {"same_lower", 3, 2, 0, 0, 1, PadType::SAME_LOWER, noOutputShape},
 };
 
 const std::vector<DeconvCase> nonConstOutputShapeCases = {
-    {"non_const_output_shape_7", 3, 2, 0, 0, 1, PadType::EXPLICIT, 7, false},
-    {"non_const_output_shape_8", 3, 2, 0, 0, 1, PadType::EXPLICIT, 8, false},
-    {"non_const_output_shape_10", 3, 2, 0, 0, 1, PadType::EXPLICIT, 10, false},
-    {"non_const_output_shape_12", 3, 2, 0, 0, 1, PadType::EXPLICIT, 12, false},
+    {"non_const_output_shape_7", 3, 2, 0, 0, 1, PadType::EXPLICIT, noOutputShape, {7, 7}},
+    {"non_const_output_shape_8", 3, 2, 0, 0, 1, PadType::EXPLICIT, noOutputShape, {8, 8}},
+    {"non_const_output_shape_10", 3, 2, 0, 0, 1, PadType::EXPLICIT, noOutputShape, {10, 10}},
+    {"non_const_output_shape_12", 3, 2, 0, 0, 1, PadType::EXPLICIT, noOutputShape, {12, 12}},
+};
+
+// 9 and 13 are the natural output lengths for input lengths 4 and 6, 10 and 11 are not
+const std::vector<DeconvCase> nonConstOutputShapeDynamicCases = {
+    {"non_const_output_shape_9_13", 3, 2, 0, 0, 1, PadType::EXPLICIT, noOutputShape, {9, 13}, 5},
+    {"non_const_output_shape_10_11", 3, 2, 0, 0, 1, PadType::EXPLICIT, noOutputShape, {10, 11}, 5},
+};
+
+const std::vector<DeconvCase> emptyOutputCases = {
+    {"output_shape_zero", 3, 2, 0, 0, 1, PadType::EXPLICIT, 0},
+    {"same_upper_output_shape_zero", 3, 2, 0, 0, 1, PadType::SAME_UPPER, 0},
+    {"same_lower_output_shape_zero", 3, 2, 0, 0, 1, PadType::SAME_LOWER, 0},
 };
 
 const auto precisions = ::testing::Values(ov::element::f32, ov::element::f16);
@@ -239,21 +276,23 @@ INSTANTIATE_TEST_SUITE_P(
     Deconv1DDecompositionCPUTest::getTestCaseName);
 
 // static VALID was already right, only the dynamic path was broken
-INSTANTIATE_TEST_SUITE_P(smoke_Deconv1DDecomposition_Valid,
-                         Deconv1DDecompositionCPUTest,
-                         ::testing::Combine(::testing::Values(DeconvCase{"valid", 3, 2, 0, 0, 1, PadType::VALID, 0}),
-                                            precisions,
-                                            ::testing::Values(dynamicLength),
-                                            biases),
-                         Deconv1DDecompositionCPUTest::getTestCaseName);
+INSTANTIATE_TEST_SUITE_P(
+    smoke_Deconv1DDecomposition_Valid,
+    Deconv1DDecompositionCPUTest,
+    ::testing::Combine(::testing::Values(DeconvCase{"valid", 3, 2, 0, 0, 1, PadType::VALID, noOutputShape}),
+                       precisions,
+                       ::testing::Values(dynamicLength),
+                       biases),
+    Deconv1DDecompositionCPUTest::getTestCaseName);
 
 INSTANTIATE_TEST_SUITE_P(
     smoke_Deconv1DDecomposition_DynamicChannels,
     Deconv1DDecompositionCPUTest,
-    ::testing::Combine(::testing::Values(DeconvCase{"no_output_shape", 3, 2, 0, 0, 1, PadType::EXPLICIT, 0}),
-                       precisions,
-                       ::testing::Values(dynamicChannels),
-                       ::testing::Values(Bias::NONE)),
+    ::testing::Combine(
+        ::testing::Values(DeconvCase{"no_output_shape", 3, 2, 0, 0, 1, PadType::EXPLICIT, noOutputShape}),
+        precisions,
+        ::testing::Values(dynamicChannels),
+        ::testing::Values(Bias::NONE)),
     Deconv1DDecompositionCPUTest::getTestCaseName);
 
 INSTANTIATE_TEST_SUITE_P(smoke_Deconv1DDecomposition_NonConstOutputShape,
@@ -263,6 +302,35 @@ INSTANTIATE_TEST_SUITE_P(smoke_Deconv1DDecomposition_NonConstOutputShape,
                                             ::testing::Values(staticLength, dynamicLength),
                                             ::testing::Values(Bias::NONE)),
                          Deconv1DDecompositionCPUTest::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_Deconv1DDecomposition_NonConstOutputShapeDynamic,
+                         Deconv1DDecompositionCPUTest,
+                         ::testing::Combine(::testing::ValuesIn(nonConstOutputShapeDynamicCases),
+                                            ::testing::Values(ov::element::f32),
+                                            ::testing::Values(boundedLength, unboundedLength),
+                                            ::testing::Values(Bias::NONE)),
+                         Deconv1DDecompositionCPUTest::getTestCaseName);
+
+// no fused bias here: the output is sliced, so there is nothing to fuse it into
+INSTANTIATE_TEST_SUITE_P(smoke_Deconv1DDecomposition_EmptyOutput,
+                         Deconv1DDecompositionCPUTest,
+                         ::testing::Combine(::testing::ValuesIn(emptyOutputCases),
+                                            precisions,
+                                            ::testing::Values(staticLength, dynamicLength),
+                                            ::testing::Values(Bias::NONE, Bias::ADD)),
+                         Deconv1DDecompositionCPUTest::getTestCaseName);
+
+// the same compiled model has to return an empty output and then a regular one
+INSTANTIATE_TEST_SUITE_P(
+    smoke_Deconv1DDecomposition_EmptyOutputNonConst,
+    Deconv1DDecompositionCPUTest,
+    ::testing::Combine(
+        ::testing::Values(
+            DeconvCase{"non_const_output_shape_zero", 3, 2, 0, 0, 1, PadType::EXPLICIT, noOutputShape, {0, 9}}),
+        precisions,
+        ::testing::Values(staticLength, dynamicLength),
+        ::testing::Values(Bias::NONE)),
+    Deconv1DDecompositionCPUTest::getTestCaseName);
 
 }  // namespace
 }  // namespace test
