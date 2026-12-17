@@ -4,9 +4,9 @@
   "signature_hash": "62b8f009eaaaa3ed",
   "title": "GPU clang-tidy readability-function-size fails on TransformationsPipeline::apply",
   "category": "Code Issue",
-  "count": 2,
+  "count": 3,
   "first_seen": "2026-12-17T08:48:14Z",
-  "last_seen": "2026-12-17T09:11:15Z",
+  "last_seen": "2026-12-17T09:35:11Z",
   "recent_run_urls": [
     "https://github.com/openvinotoolkit/openvino/actions/runs/50006585752"
   ],
@@ -14,6 +14,7 @@
     "https://github.com/openvinotoolkit/openvino/pull/40310"
   ],
   "recent_timestamps": [
+    "2026-12-17T09:35:11Z",
     "2026-12-17T09:11:15Z",
     "2026-12-17T08:48:14Z"
   ],

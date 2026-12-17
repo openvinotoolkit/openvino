@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-17-09-35-11-590-50006585752",
+  "timestamp": "2026-12-17T09:35:11Z",
+  "run_id": "50006585752",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/50006585752",
+  "workflow_name": "Clang-tidy static analysis (Ubuntu 24.04, Python 3.12, Clang-18, Clang-tidy-18)",
+  "pr_number": "40310",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40310",
+  "author": "bri-prism",
+  "category": "Code Issue",
+  "title": "GPU clang-tidy readability-function-size fails on TransformationsPipeline::apply",
+  "signature": "clang-tidy readability-function-size function exceeds recommended size complexity thresholds treated as error|Code Issue",
+  "signature_hash": "62b8f009eaaaa3ed",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build-gpu / Build",
+      "conclusion": "failure",
+      "symptom": "Clang-tidy-enabled CMake build of openvino_intel_gpu_plugin fails in src/plugin/transformations_pipeline.cpp: readability-function-size on TransformationsPipeline::apply (802 statements, threshold 800, warning treated as error); ninja stops"
+    },
+    {
+      "name": "ci/gha_overall_status_clang_tidy",
+      "conclusion": "failure",
+      "symptom": "Aggregate status step exits 1 because Build-gpu / Build failed"
+    }
+  ],
+  "key_errors": [
+    "/__w/openvino/openvino/openvino/src/plugins/intel_gpu/src/plugin/transformations_pipeline.cpp:1046:31: error: function 'apply' exceeds recommended size/complexity thresholds [readability-function-size,-warnings-as-errors]",
+    "/__w/openvino/openvino/openvino/src/plugins/intel_gpu/src/plugin/transformations_pipeline.cpp:1046:31: note: 802 statements (threshold 800)",
+    "1 warning treated as error",
+    "ninja: build stopped: cannot make progress due to previous errors.",
+    "##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "Deterministic code-size violation, not infrastructure. src/plugins/intel_gpu/.clang-tidy sets readability-function-size.StatementThreshold to 800. The Build-gpu job compiles openvino_intel_gpu_plugin with clang-tidy enabled and CMAKE_COMPILE_WARNING_AS_ERROR=ON, so the diagnostic fails transformations_pipeline.cpp.o and ninja stops. The ci/gha_overall_status_clang_tidy aggregate job fails as a consequence. This is attempt 3 of run 50006585752 and reproduces attempts 1 and 2 exactly. PR #40310 lists transformations_pipeline.cpp among its changed files (confirmed via pr-info.json). Local measurement on master with clang-tidy 21 and partial defines counts TransformationsPipeline::apply at 749 statements, below the threshold, while the merge-queue commit counts 802 with clang-tidy 18 in CI. The PR most likely added about 50 statements to apply(). Attribution is strong but not exact because the toolchain and define sets differ, and the PR diff was blocked by an integrity policy during this investigation.",
+  "reproduction_steps": "Build openvino_intel_gpu_plugin Release with clang-tidy enabled as in the Build-gpu job (clang-tidy-18 with --driver-mode=g++ and the GPU .clang-tidy config), then compile src/plugins/intel_gpu/src/plugin/transformations_pipeline.cpp. Alternatively run clang-tidy on that file with -checks='-*,readability-function-size' and the GPU .clang-tidy threshold, then check for readability-function-size on TransformationsPipeline::apply (line 1045 on master, 802 statements in CI).",
+  "recommended_actions": [
+    "Split TransformationsPipeline::apply() in src/plugins/intel_gpu/src/plugin/transformations_pipeline.cpp so it is at or below 800 statements. Move a cohesive block of pass registrations into a private helper, following the existing apply_low_precision_transformations and apply_activation_scaling_transformations pattern. Prefer the block that PR #40310 added.",
+    "Do not add NOLINT or raise StatementThreshold in production code to make this pass. The threshold is a deliberate project setting.",
+    "Re-run the Clang-tidy static analysis workflow on PR #40310 after the split and confirm Build-gpu / Build passes."
+  ],
+  "prevention_strategies": "Run clang-tidy-18 with the GPU .clang-tidy config locally on any changed file under src/plugins/intel_gpu/src/plugin/ before pushing. When a pass pipeline grows, add new registrations to a helper function rather than to apply().",
+  "historical_context": "Pattern 62b8f009eaaaa3ed has three occurrences: attempt 1 (08:48:14Z) and attempt 2 (09:11:15Z) of run 50006585752, and this attempt 3 (09:35:11Z). All three are the same run, so the 3-in-12h recurrence reflects reruns of one deterministic failure rather than three distinct PRs. No prior resolution is recorded in memory."
+}
