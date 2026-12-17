@@ -20,6 +20,7 @@ reference implementations, and tests. For general C++ checks (conversions, narro
   **Required**.
 - Each input and output lists its index, name, type placeholder, shape, and whether it is required or optional.
 - Inputs whose element types may differ should use separate type placeholders in the specification.
+- The spec must define behavior for every edge case, for example `min == max` or empty inputs if applicable.
 - Examples are IR XML snippets consistent with the described shape rules.
 - The `operation-specs.rst` toctree and the opset page
   ([available-opsets](../../../../docs/articles_en/documentation/openvino-ir-format/operation-sets/available-opsets/))
@@ -45,7 +46,9 @@ reference implementations, and tests. For general C++ checks (conversions, narro
   (`openvino/core/validation_util.hpp`), and out-of-range axes must be rejected.
 - Unrelated inputs must not be forced to share one element type (for example, via `element::Type::merge` across all
   floating-point inputs) unless the op semantics require it. Check the real execution precisions: caches or weights
-  may be `f16`/`bf16`/quantized while activations are `f32`. Only inputs that must match should be constrained.
+  may be `f16`/`bf16`/quantized while activations are `f32`. Only inputs that must match should be constrained, with
+  separate type placeholders in the spec.
+- For ops that provide counts or sums check that the accumulator can hold the result within the expected range.
 
 ## Registration and class structure
 
