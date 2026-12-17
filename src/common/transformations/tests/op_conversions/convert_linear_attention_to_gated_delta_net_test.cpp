@@ -106,11 +106,6 @@ std::shared_ptr<Model> make_model_ref(const GdnCase& c) {
         beta = std::make_shared<op::v3::Broadcast>(beta, std::make_shared<op::v3::ShapeOf>(decay));
     const auto gdn = std::make_shared<GatedDeltaNet>(query, key, value, state, decay, beta);
     Output<Node> output = gdn->output(0);
-    const auto default_scale = 1.0f / std::sqrt(static_cast<float>(c.dk));
-    if (c.scale != 0.0f && c.scale != default_scale)
-        output =
-            std::make_shared<op::v1::Multiply>(output,
-                                               op::v0::Constant::create(c.type, Shape{}, {c.scale / default_scale}));
     return std::make_shared<Model>(OutputVector{output, gdn->output(1)}, params);
 }
 
@@ -156,10 +151,6 @@ INSTANTIATE_TEST_SUITE_P(LinearAttention,
                                            with("shared_beta",
                                                 [](GdnCase& c) {
                                                     c.shared_beta = true;
-                                                }),
-                                           with("explicit_scale",
-                                                [](GdnCase& c) {
-                                                    c.scale = 0.5f;
                                                 }),
                                            with("default_scale_is_not_folded",
                                                 [](GdnCase& c) {
@@ -225,7 +216,6 @@ INSTANTIATE_TEST_SUITE_P(LinearAttention,
                                                 [](GdnCase& c) {
                                                     c.type = element::f16;
                                                 }),
-                                           // The fused f16 output is narrowed before the scale applies.
                                            with("f16_explicit_scale",
                                                 [](GdnCase& c) {
                                                     c.type = c.state_type = element::f16;
@@ -237,9 +227,10 @@ INSTANTIATE_TEST_SUITE_P(LinearAttention,
                                                 [](GdnCase& c) {
                                                     c.seq = 0;
                                                 }),
-                                           with("non_finite_scale_factor",
+                                           // A non-default scale is applied by the decomposition, in f32.
+                                           with("explicit_scale",
                                                 [](GdnCase& c) {
-                                                    c.scale = 3.0e38f;
+                                                    c.scale = 0.5f;
                                                 }),
                                            // GatedDeltaNet has no per-token states output.
                                            with("states_used",

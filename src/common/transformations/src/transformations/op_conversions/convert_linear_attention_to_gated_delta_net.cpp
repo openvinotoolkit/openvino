@@ -51,11 +51,10 @@ int64_t static_dim(const ov::Node* node, size_t input, size_t axis) {
 
 ov::pass::ConvertLinearAttentionToGatedDeltaNet::ConvertLinearAttentionToGatedDeltaNet() {
     MATCHER_SCOPE(ConvertLinearAttentionToGatedDeltaNet);
-    // GatedDeltaNet scales by 1 / sqrt(dk). The query only reads the state, so any other scale is applied to the
-    // f32 output (f16 keeps the decomposition, whose f32 readout is scaled before narrowing).
-    const auto scale_factor = [](const LA* node, int64_t dk) {
-        const auto default_scale = 1.0f / std::sqrt(static_cast<float>(dk));
-        return node->get_scale() == 0.0f ? 1.0f : node->get_scale() / default_scale;
+    // GatedDeltaNet scales by 1 / sqrt(dk). Any other scale stays on the decomposition: pre-scaling the query or
+    // rescaling the output would underflow or overflow f32 values the requested scale keeps representable.
+    const auto default_scale = [](const LA* node, int64_t dk) {
+        return node->get_scale() == 0.0f || node->get_scale() == 1.0f / std::sqrt(static_cast<float>(dk));
     };
     const auto expressible = [=](const ov::Output<ov::Node>& output) {
         const auto node = ov::as_type<const LA>(output.get_node());
@@ -86,10 +85,7 @@ ov::pass::ConvertLinearAttentionToGatedDeltaNet::ConvertLinearAttentionToGatedDe
         if (static_dim(node, idx(LAIn::QUERY), 1) == 0) {
             return false;
         }
-        // The factor must be a usable multiplier, and an f16 output is already narrowed before it applies, so a
-        // non-default scale stays on the f32 decomposition, which scales the f32 readout.
-        const auto factor = scale_factor(node, dk);
-        return std::isfinite(factor) && factor != 0.0f && (factor == 1.0f || type == ov::element::f32);
+        return default_scale(node, dk);
     };
     auto pattern_node = ov::pass::pattern::wrap_type<LA>(expressible);
 
@@ -126,11 +122,7 @@ ov::pass::ConvertLinearAttentionToGatedDeltaNet::ConvertLinearAttentionToGatedDe
                                                                             state,
                                                                             decay,
                                                                             beta);
-        ov::Output<ov::Node> output = gdn->output(0);
-        if (const auto factor = scale_factor(node.get(), dk); factor != 1.0f) {
-            gdn->set_friendly_name(node->get_friendly_name() + "/GatedDeltaNet");
-            output = register_new_node<v1::Multiply>(output, v0::Constant::create(type, ov::Shape{}, {factor}));
-        }
+        const auto output = gdn->output(0);
         output.get_node_shared_ptr()->set_friendly_name(node->get_friendly_name());
         ov::copy_runtime_info(node, get_new_nodes());
         // `states` has no consumers here (checked by the pattern).

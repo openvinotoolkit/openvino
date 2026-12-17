@@ -126,7 +126,8 @@ ov::OutputVector make_linear_attention(const ov::frontend::onnx::Node& node,
                 decay_ps[2].get_length() == v_heads ? decay : reshape(decay, i64_const({0, 0, v_heads, -1}));
         } else {
             // The width is only known at runtime: [B, T, Hv or Hv * dk] -> [B, T, Hv, 1 or dk] -> [B, T, Hv, dk].
-            const auto bt = std::make_shared<ov::op::v8::Gather>(std::make_shared<ov::op::v3::ShapeOf>(q4),
+            // Batch and sequence come from decay, so LinearAttention still rejects a mismatch with the query.
+            const auto bt = std::make_shared<ov::op::v8::Gather>(std::make_shared<ov::op::v3::ShapeOf>(decay),
                                                                  i64_const({0, 1}),
                                                                  i64_const({0}));
             const auto target = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{bt, i64_const({v_heads}), dk}, 0);
@@ -135,7 +136,18 @@ ov::OutputVector make_linear_attention(const ov::frontend::onnx::Node& node,
         }
     }
     if (delta) {
-        inputs[idx(LAIn::BETA)] = onnx_inputs[idx(LAIn::BETA)];
+        const auto& beta = onnx_inputs[idx(LAIn::BETA)];
+        const auto& beta_ps = beta.get_partial_shape();
+        if (beta_ps.rank().is_static() && !beta_ps[2].is_static()) {
+            // Runtime width 1 or Hv: [B, T, 1 or Hv] -> [B, T, Hv], keeping beta's own batch and sequence.
+            const auto bt = std::make_shared<ov::op::v8::Gather>(std::make_shared<ov::op::v3::ShapeOf>(beta),
+                                                                 i64_const({0, 1}),
+                                                                 i64_const({0}));
+            const auto target = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{bt, i64_const({v_heads})}, 0);
+            inputs[idx(LAIn::BETA)] = std::make_shared<ov::op::v3::Broadcast>(beta, target);
+        } else {
+            inputs[idx(LAIn::BETA)] = beta;
+        }
     }
 
     const auto la = std::make_shared<LA>(inputs, rule, scale);
