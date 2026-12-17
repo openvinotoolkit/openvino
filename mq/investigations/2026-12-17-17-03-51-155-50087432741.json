@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-17-17-03-51-155-50087432741",
+  "timestamp": "2026-12-17T17:03:51Z",
+  "run_id": "50087432741",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/50087432741",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "40413",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40413",
+  "author": "yangwang201911",
+  "category": "Network",
+  "title": "NPU Models Tests fail downloading TF Hub Kaggle model - connection refused (WinError 10061)",
+  "signature": "urlopen error winerror 10061 no connection could be made because the target machine actively refused it|Network",
+  "signature_hash": "3e1b5f493929bf46",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "NPU Models Tests / 6010",
+      "conclusion": "failure",
+      "symptom": "TensorFlow Models Tests - NPU compile-only: test_convert_model_precommit (efficientnet_v2_imagenet1k_b0) failed while downloading the model from www.kaggle.com (WinError 10061); 1 failed, 7 passed, 7 skipped"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Check status of all jobs failed only because NPU Models Tests / 6010 failed"
+    }
+  ],
+  "key_errors": [
+    "URLError: <urlopen error [WinError 10061] No connection could be made because the target machine actively refused it>",
+    "install\\tests\\model_hub_tests\\models_hub_common\\multiprocessing_utils.py:73: ProcessError",
+    "FAILED install\\tests\\model_hub_tests\\tensorflow\\test_tf_convert_model.py::TestTFHubConvertModel::test_convert_model_precommit[NPU-imagenet\\efficientnet_v2_imagenet1k_b0\\feature_vector-https:\\www.kaggle.com\\models\\google\\efficientnet-v2\\frameworks\\tensorFlow2\\variations\\imagenet1k-b0-feature-vector\\versions\\2-None-None] - multiprocessing.context.ProcessError:",
+    "= 1 failed, 7 passed, 7 skipped, 937 deselected, 1 xfailed, 2 warnings in 201.62s (0:03:21) ="
+  ],
+  "root_cause": "The test downloads its model directly from www.kaggle.com with urllib inside a multiprocessing worker (models_hub_common/test_convert_model.py _run -> load_model), so the failure happens before any conversion runs. The TCP connection was actively refused by the target on runner aks-win-4-cores-8gb-test (WinError 10061), which is a runner-side egress or Kaggle reachability problem. Nothing in the PR touches the model-hub download path (AUTO device probing, core.hpp, core_impl.cpp, AUTO/inference tests). The same signature has recurred on other PRs (40882, 40981, 41101) since 2026-12-09, which points to intermittent network behaviour rather than a code defect.",
+  "reproduction_steps": "N/A",
+  "recommended_actions": [
+    "Automatic remediation requested via remediate_transient_failure. PR 40413 is already merged and run attempt 2 was already in progress when analysed, so the job is expected to take no action (fail safe).",
+    "Investigate egress from the aks-win-4-cores-8gb-test NPU runner to www.kaggle.com (firewall, proxy, DNS). Unlike the HF models, Kaggle downloads do not go through hf-proxy.",
+    "Pre-stage the efficientnet_v2 Kaggle model in the runner cache (C:\\mount\\caches) or route it through the HF proxy, so the test does not depend on live Kaggle reachability.",
+    "Consider a bounded retry with backoff for URLError/ConnectionError in the model-hub download helper."
+  ],
+  "prevention_strategies": "Stage external model artefacts in the cache or proxy used by the other model-hub tests, and add retry with backoff to the download helper for network errors. Track recurrence of the WinError 10061 signature in the pattern record.",
+  "historical_context": "Same signature (pattern 3e1b5f493929bf46, Network) seen 3 times before this run: run 48367762123 (PR 40882, 2026-12-09), run 48986605003 (PR 40981, 2026-12-12) and run 50018877757 (PR 41101, 2026-12-17 12:21Z). The rerunner string 'No connection could be made' is already approved in .github/scripts/workflow_rerun/errors_to_look_for.json, so no new rerun proposal is needed."
+}

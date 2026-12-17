@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 697,
+  "total": 698,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -7546,6 +7546,17 @@
       "category": "Code Issue",
       "signature_hash": "62b8f009eaaaa3ed",
       "pr_number": "41071"
+    },
+    {
+      "investigation_id": "2026-12-17-17-03-51-155-50087432741",
+      "run_id": "50087432741",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/50087432741",
+      "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+      "timestamp": "2026-12-17T17:03:51Z",
+      "title": "NPU Models Tests fail downloading TF Hub Kaggle model - connection refused (WinError 10061)",
+      "category": "Network",
+      "signature_hash": "3e1b5f493929bf46",
+      "pr_number": "40413"
     }
   ]
 }
