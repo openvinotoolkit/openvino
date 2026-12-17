@@ -80,8 +80,8 @@ reference implementations, and tests. For general C++ checks (conversions, narro
 
 ## Shape inference
 
-- Shape logic should be in a shared `shape_infer()` in `src/core/shape_inference/include/` rather than implemented
-  directly in `validate_and_infer_types()`.
+- Shape logic and shape-dependent validation should be implemented in a shared `shape_infer()` in
+  `src/core/shape_inference/include/` rather than implemented directly in `validate_and_infer_types()`.
 - `validate_and_infer_types()` must call `shape_infer()`; the same shape-inference logic should be reused where needed.
 - The number of input shapes must be validated before accessing `input_shapes[i]`.
 - Shape-related validation inside `shape_infer()` must use `NODE_SHAPE_INFER_CHECK`.
@@ -96,7 +96,6 @@ reference implementations, and tests. For general C++ checks (conversions, narro
 - `rank().is_static()` must be checked before indexing dimensions or making rank-dependent assumptions.
 - `Dimension::get_length()` must not be called unless the dimension is static.
 - The number of elements must not be calculated when the rank or required dimensions are dynamic.
-- Shape-dependent validation should be in the shared `shape_infer()` where possible.
 - Check that `type_prop` tests (`src/core/tests/type_prop/`) cover static, partially dynamic, fully dynamic, and
   invalid cases.
 - `type_prop` tests should use the common `TypePropOpTest<Op>` fixture and its `make_op()`
