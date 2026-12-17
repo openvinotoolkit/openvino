@@ -3708,6 +3708,9 @@ public:
         network.set_input_data("input2", input2_mem);
 
         auto outputs = network.execute();
+        auto gemm_implementation = network.get_primitive("gemm")->get_impl();
+        ASSERT_NE(gemm_implementation, nullptr);
+        EXPECT_FALSE(gemm_implementation->is_dynamic());
 
         auto output_mem = outputs.at("reorder").get_memory();
         auto output_layout = outputs.at("reorder").get_layout();
@@ -3844,6 +3847,9 @@ public:
         network.set_input_data("input2", input2_mem);
 
         auto outputs = network.execute();
+        auto gemm_implementation = network.get_primitive("gemm")->get_impl();
+        ASSERT_NE(gemm_implementation, nullptr);
+        EXPECT_FALSE(gemm_implementation->is_dynamic());
 
         auto output_mem = outputs.at("reorder").get_memory();
         auto output_layout = outputs.at("reorder").get_layout();
