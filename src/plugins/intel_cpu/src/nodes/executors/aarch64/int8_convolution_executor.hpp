@@ -34,12 +34,6 @@ public:
                                     const std::vector<size_t>& dilations,
                                     const std::vector<ptrdiff_t>& padsBegin,
                                     const std::vector<ptrdiff_t>& padsEnd);
-    static bool supportsSparseI8mmU8Geometry(const VectorDims& input,
-                                             const VectorDims& weights,
-                                             const VectorDims& output);
-    static bool supportsSparseI8mmF32Geometry(const VectorDims& input,
-                                              const VectorDims& weights,
-                                              const VectorDims& output);
     static bool supportsZeroPointFusion(ov::element::Type activationPrecision,
                                         ov::element::Type subtractOutPrecision,
                                         ov::element::Type weightsPrecision,

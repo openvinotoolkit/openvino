@@ -1054,8 +1054,6 @@ set(CPU_PLUGIN_AARCH64_SRCS
     ${CPU_SRC_DIR}/nodes/executors/aarch64/subgraph.hpp
     ${CPU_SRC_DIR}/nodes/kernels/aarch64/jit_sdot_convolution.cpp
     ${CPU_SRC_DIR}/nodes/kernels/aarch64/jit_sdot_convolution.hpp
-    ${CPU_SRC_DIR}/nodes/kernels/aarch64/sparse_i8mm_kernel.cpp
-    ${CPU_SRC_DIR}/nodes/kernels/aarch64/sparse_i8mm_kernel.hpp
     ${CPU_SRC_DIR}/transformations/snippets/aarch64/op/gemm_copy_b.cpp
     ${CPU_SRC_DIR}/transformations/snippets/aarch64/op/gemm_copy_b.hpp
     ${CPU_SRC_DIR}/transformations/snippets/aarch64/op/gemm_cpu.cpp
@@ -1083,6 +1081,13 @@ set(CPU_PLUGIN_AARCH64_SRCS
     ${CPU_SRC_DIR}/transformations/snippets/aarch64/pass/snippets_mark_skipped.cpp
     ${CPU_SRC_DIR}/transformations/snippets/aarch64/pass/snippets_mark_skipped.hpp
     ${CPU_SRC_DIR}/transformations/snippets/aarch64/shape_inference.cpp
+)
+
+set(CPU_PLUGIN_ACL_AARCH64_SRCS
+    ${CPU_SRC_DIR}/nodes/executors/aarch64/sparse_i8mm_convolution_executor.cpp
+    ${CPU_SRC_DIR}/nodes/executors/aarch64/sparse_i8mm_convolution_executor.hpp
+    ${CPU_SRC_DIR}/nodes/kernels/aarch64/sparse_i8mm_kernel.cpp
+    ${CPU_SRC_DIR}/nodes/kernels/aarch64/sparse_i8mm_kernel.hpp
 )
 
 set(CPU_PLUGIN_KLEIDIAI_SRCS
@@ -1214,6 +1219,9 @@ endif()
 
 if(AARCH64)
     list(APPEND CPU_PLUGIN_SRCS ${CPU_PLUGIN_AARCH64_SRCS} ${CPU_PLUGIN_KLEIDIAI_SRCS})
+    if(OV_CPU_WITH_ACL)
+        list(APPEND CPU_PLUGIN_SRCS ${CPU_PLUGIN_ACL_AARCH64_SRCS})
+    endif()
 endif()
 
 if(RISCV64)

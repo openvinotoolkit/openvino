@@ -319,7 +319,7 @@ if(X86_64)
             NAMESPACE   ov::Extensions::Cpu::XARCH
     )
 endif()
-if(AARCH64)
+if(AARCH64 AND OV_CPU_WITH_ACL)
     cross_compiled_file(${TARGET_NAME}
             ARCH ARM_I8MM ANY
                         src/nodes/kernels/aarch64/sparse_i8mm_kernel.cpp

@@ -38,6 +38,9 @@
 #if defined(OPENVINO_ARCH_ARM64)
 #    include "low_precision/weightable_layer_transformation.hpp"
 #    include "nodes/executors/aarch64/int8_convolution_executor.hpp"
+#    if defined(OV_CPU_WITH_ACL)
+#        include "nodes/executors/aarch64/sparse_i8mm_convolution_executor.hpp"
+#    endif
 #    include "openvino/op/relu.hpp"
 #    include "transformations/cpu_opset/arm/pass/conv_mul_add_fq_block.hpp"
 #endif
@@ -157,6 +160,7 @@ bool is_arm64_oc1_conv(const std::shared_ptr<const ov::op::v1::Convolution>& con
                                                                  conv->get_pads_end());
 }
 
+#    if defined(OV_CPU_WITH_ACL)
 // Shared input/attribute check for ARM64 SparseI8mm 3x3 convolutions (u8 activation with optional uniform zp,
 // symmetric i8 constant weights).
 bool has_arm64_sparse_i8mm_inputs(const std::shared_ptr<const ov::op::v1::Convolution>& conv) {
@@ -181,9 +185,9 @@ bool has_arm64_sparse_i8mm_inputs(const std::shared_ptr<const ov::op::v1::Convol
 // Admits SparseI8mm F32-backed Conv->Add->PRelu chains and exempts them from match_conv_stride_oc_ic_limit.
 bool is_arm64_sparse_i8mm_f32_conv(const std::shared_ptr<const ov::op::v1::Convolution>& conv) {
     if (!has_arm64_sparse_i8mm_inputs(conv) ||
-        !aarch64::Int8ConvolutionExecutor::supportsSparseI8mmF32Geometry(conv->get_input_shape(0),
-                                                                         conv->get_input_shape(1),
-                                                                         conv->get_output_shape(0))) {
+        !aarch64::SparseI8mmConvolutionExecutor::supportsF32Geometry(conv->get_input_shape(0),
+                                                                     conv->get_input_shape(1),
+                                                                     conv->get_output_shape(0))) {
         return false;
     }
     const auto add = ov::as_type_ptr<const ov::op::v1::Add>(get_consumer(conv->output(0)));
@@ -197,9 +201,9 @@ bool is_arm64_sparse_i8mm_f32_conv(const std::shared_ptr<const ov::op::v1::Convo
 // Exempts SparseI8mm U8-backed 3x3 convolutions with u8 FakeQuantize tails from match_conv_stride_oc_ic_limit.
 bool is_arm64_sparse_i8mm_u8_conv(const std::shared_ptr<const ov::op::v1::Convolution>& conv) {
     if (!has_arm64_sparse_i8mm_inputs(conv) ||
-        !aarch64::Int8ConvolutionExecutor::supportsSparseI8mmU8Geometry(conv->get_input_shape(0),
-                                                                        conv->get_input_shape(1),
-                                                                        conv->get_output_shape(0))) {
+        !aarch64::SparseI8mmConvolutionExecutor::supportsU8Geometry(conv->get_input_shape(0),
+                                                                    conv->get_input_shape(1),
+                                                                    conv->get_output_shape(0))) {
         return false;
     }
     auto consumer = get_consumer(conv->output(0));
@@ -220,6 +224,15 @@ bool is_arm64_sparse_i8mm_u8_conv(const std::shared_ptr<const ov::op::v1::Convol
     return resolved_precision.empty() ? fq->get_output_element_type(0) == ov::element::u8
                                       : resolved_precision.precision == ov::element::Type_t::u8;
 }
+#    else
+bool is_arm64_sparse_i8mm_f32_conv(const std::shared_ptr<const ov::op::v1::Convolution>& /*conv*/) {
+    return false;
+}
+
+bool is_arm64_sparse_i8mm_u8_conv(const std::shared_ptr<const ov::op::v1::Convolution>& /*conv*/) {
+    return false;
+}
+#    endif
 #endif
 
 }  // namespace

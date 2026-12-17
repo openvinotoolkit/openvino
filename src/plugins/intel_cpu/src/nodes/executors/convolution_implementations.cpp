@@ -35,6 +35,9 @@
 #endif
 #if defined(OPENVINO_ARCH_ARM64)
 #    include "nodes/executors/aarch64/int8_convolution_executor.hpp"
+#    if defined(OV_CPU_WITH_ACL)
+#        include "nodes/executors/aarch64/sparse_i8mm_convolution_executor.hpp"
+#    endif
 #endif
 
 namespace ov::intel_cpu {
@@ -106,7 +109,6 @@ struct CreateOptimalConfigAclLowp {
 static const TypeMapping arm64Int8ConvTypeMapping{
     // {src, wei, bia, dst}                    pt<src, wei, bias, dst>
     {{_u8 | _i8, _i8, _f32 | _dynamic, _f32}, {bypass(), bypass(), bypass(), bypass()}},
-    {{_u8, _i8, _i32 | _dynamic, _u8}, {bypass(), bypass(), bypass(), bypass()}},
 };
 
 struct CreateOptimalConfigArm64Int8 {
@@ -120,6 +122,26 @@ struct CreateOptimalConfigArm64Int8 {
 
     LayoutConfig layoutConfig;
 };
+
+#    if defined(OV_CPU_WITH_ACL)
+static const TypeMapping sparseI8mmConvTypeMapping{
+    // {src, wei, bia, dst}              pt<src, wei, bias, dst>
+    {{_u8, _i8, _f32 | _dynamic, _f32}, {bypass(), bypass(), bypass(), bypass()}},
+    {{_u8, _i8, _i32 | _dynamic, _u8}, {bypass(), bypass(), bypass(), bypass()}},
+};
+
+struct CreateOptimalConfigSparseI8mm {
+    std::optional<ConvConfig> operator()(const ConvConfig& config) const {
+        return createOptimalConfigCommon(config,
+                                         sparseI8mmConvTypeMapping,
+                                         layoutConfig,
+                                         dnnlConvolutionMappingNotation,
+                                         /*requireDense=*/true);
+    }
+
+    LayoutConfig layoutConfig;
+};
+#    endif
 #endif
 
 [[maybe_unused]] static inline bool isQuantized(const ConvConfig& config) {
@@ -302,6 +324,19 @@ const std::vector<ExecutorImplementation<ConvAttrs>>& getImplementations() {
             CreateOptimalConfigArm64Int8{{LayoutType::nspc, LayoutType::nspc, LayoutType::ncsp, LayoutType::nspc}},
             AcceptsAnyShape<ConvAttrs>,
             CreateDefault<aarch64::Int8ConvolutionExecutor, ConvAttrs>{}
+            )
+        OV_CPU_INSTANCE_ACL64(
+            "convolution_sparse_i8mm_arm64_nspc_nspc", ExecutorType::Jit, OperationType::Convolution,
+            // supports
+            [](const ConvConfig& config, const MemoryFormatFilter& memoryFormatFilter) -> bool {
+                VERIFY(MatchesMemoryFormatFilter(config.descs, LayoutConfig{LayoutType::nspc, LayoutType::nspc, LayoutType::ncsp, LayoutType::nspc},
+                                                 memoryFormatFilter, dnnlConvolutionMappingNotation), MEMORY_FORMAT_MISMATCH);
+                VERIFY(aarch64::SparseI8mmConvolutionExecutor::supports(config), UNSUPPORTED_BY_EXECUTOR);
+                return true;
+            },
+            CreateOptimalConfigSparseI8mm{{LayoutType::nspc, LayoutType::nspc, LayoutType::ncsp, LayoutType::nspc}},
+            AcceptsAnyShape<ConvAttrs>,
+            CreateDefault<aarch64::SparseI8mmConvolutionExecutor, ConvAttrs>{}
             )
         OV_CPU_INSTANCE_ACL(
             "convolution_acl_lowp", ExecutorType::Acl, OperationType::Convolution,

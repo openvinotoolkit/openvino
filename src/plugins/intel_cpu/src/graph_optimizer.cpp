@@ -30,6 +30,9 @@
 #endif
 #if defined(OPENVINO_ARCH_ARM64)
 #    include "nodes/executors/aarch64/int8_convolution_executor.hpp"
+#    if defined(OV_CPU_WITH_ACL)
+#        include "nodes/executors/aarch64/sparse_i8mm_convolution_executor.hpp"
+#    endif
 #endif
 
 #include "cpu_types.h"
@@ -973,19 +976,44 @@ bool supportsArm64Int8ZeroPointFusion([[maybe_unused]] const std::shared_ptr<Con
         conv->getParentEdges().size() != 2) {
         return false;
     }
-    return aarch64::Int8ConvolutionExecutor::supportsZeroPointFusion(
-        dataParent->getOriginalInputPrecisionAtPort(0),
-        dataParent->getOriginalOutputPrecisionAtPort(0),
-        conv->getOriginalInputPrecisionAtPort(1),
-        conv->getParentEdgeAt(1)->getParent()->isConstant(),
-        conv->getOriginalOutputPrecisionAtPort(0),
-        conv->getInputShapeAtPort(0).getStaticDims(),
-        conv->getInputShapeAtPort(1).getStaticDims(),
-        conv->getOutputShapeAtPort(0).getStaticDims(),
-        conv->getStride(),
-        conv->getDilation(),
-        conv->getPaddingL(),
-        conv->getPaddingR());
+    const auto activationPrecision = dataParent->getOriginalInputPrecisionAtPort(0);
+    const auto subtractOutPrecision = dataParent->getOriginalOutputPrecisionAtPort(0);
+    const auto weightsPrecision = conv->getOriginalInputPrecisionAtPort(1);
+    const bool constantWeights = conv->getParentEdgeAt(1)->getParent()->isConstant();
+    const auto dstPrecision = conv->getOriginalOutputPrecisionAtPort(0);
+    const auto& srcDims = conv->getInputShapeAtPort(0).getStaticDims();
+    const auto& weiDims = conv->getInputShapeAtPort(1).getStaticDims();
+    const auto& dstDims = conv->getOutputShapeAtPort(0).getStaticDims();
+    if (aarch64::Int8ConvolutionExecutor::supportsZeroPointFusion(activationPrecision,
+                                                                  subtractOutPrecision,
+                                                                  weightsPrecision,
+                                                                  constantWeights,
+                                                                  dstPrecision,
+                                                                  srcDims,
+                                                                  weiDims,
+                                                                  dstDims,
+                                                                  conv->getStride(),
+                                                                  conv->getDilation(),
+                                                                  conv->getPaddingL(),
+                                                                  conv->getPaddingR())) {
+        return true;
+    }
+#        if defined(OV_CPU_WITH_ACL)
+    return aarch64::SparseI8mmConvolutionExecutor::supportsZeroPointFusion(activationPrecision,
+                                                                           subtractOutPrecision,
+                                                                           weightsPrecision,
+                                                                           constantWeights,
+                                                                           dstPrecision,
+                                                                           srcDims,
+                                                                           weiDims,
+                                                                           dstDims,
+                                                                           conv->getStride(),
+                                                                           conv->getDilation(),
+                                                                           conv->getPaddingL(),
+                                                                           conv->getPaddingR());
+#        else
+    return false;
+#        endif
 #    else
     return false;
 #    endif
