@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "intel_npu/utils/logger/logger.hpp"
+#include "intel_npu/utils/zero/idriver.hpp"
 #include "intel_npu/utils/zero/zero_api.hpp"
 #include "intel_npu/utils/zero/zero_types.hpp"
 
@@ -43,7 +44,7 @@ struct ZeroTargetVersions {
  * the extension tables.
  * @details It does not create any device or context, see ZeroContext for those.
  */
-class ZeroDriver final {
+class ZeroDriver final : public IDriver {
 public:
     explicit ZeroDriver(const ZeroTargetVersions& targets = {});
 
@@ -58,8 +59,11 @@ public:
      */
     std::vector<ze_device_handle_t> getDeviceHandles() const;
 
-    inline ze_driver_handle_t getDriver() const {
+    void* getHandle() const override {
         return _driver_handle;
+    }
+    uint32_t getApiVersion() const override {
+        return static_cast<uint32_t>(_ze_drv_api_version);
     }
     inline ze_graph_dditable_ext_curr_t& getGraphDdiTable() const {
         return *_graph_dditable_ext_decorator;
@@ -73,31 +77,35 @@ public:
     inline ze_context_npu_dditable_ext_curr_t& getContextDdiTable() const {
         return *_context_npu_dditable_ext_decorator;
     }
-    inline ze_api_version_t getZeDrvApiVersion() const {
-        return _ze_drv_api_version;
-    }
-    inline uint32_t getDriverVersion() const {
+    inline uint32_t getDriverVersion() const override {
         return _driver_properties.driverVersion;
     }
-    inline uint32_t getMutableCommandListExtVersion() const {
+    inline uint32_t getMutableCommandListExtVersion() const override {
         return getExtensionVersion(ZE_MUTABLE_COMMAND_LIST_EXP_NAME);
     }
-    inline bool isCommandQueueExtSupported() const {
+    inline bool isCommandQueueExtSupported() const override {
         return isExtensionSupported(ZE_COMMAND_QUEUE_NPU_EXT_NAME);
     }
-    inline bool isLUIDExtSupported() const {
+    inline bool isLUIDExtSupported() const override {
         return isExtensionSupported(ZE_DEVICE_LUID_EXT_NAME);
     }
-    inline bool isContextExtSupported() const {
+    inline bool isContextExtSupported() const override {
         return isExtensionSupported(ZE_CONTEXT_NPU_EXT_NAME);
     }
-    inline bool isCommandQueueSetPrioritySupported() const {
+    inline bool isCommandQueueSetPrioritySupported() const override {
         return isExtensionSupported(ZE_COMMAND_QUEUE_SET_PRIORITY_EXT_NAME);
     }
-    inline bool isCommandQueueQosSupported() const {
+    inline bool isCommandQueueQosSupported() const override {
+#ifdef _WIN32
+        // The UD44 driver implements the extension, but it does not report correctly whether the OS supports it.
+        constexpr uint32_t UD44_DRIVER_VERSION = 1005600;
+        if (getDriverVersion() == UD44_DRIVER_VERSION) {
+            return false;
+        }
+#endif
         return isExtensionSupported(ZE_COMMAND_QUEUE_QOS_EXT_NAME);
     }
-    inline bool isExternalMemoryMappingSupported() const {
+    inline bool isExternalMemoryMappingSupported() const override {
         return isExtensionSupported(ZE_EXTERNAL_MEMORY_MAPPING_EXT_NAME);
     }
 
