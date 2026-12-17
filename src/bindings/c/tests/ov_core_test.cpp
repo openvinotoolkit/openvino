@@ -650,6 +650,56 @@ TEST_P(ov_core_test, ov_core_import_model_props) {
     ov_core_free(core);
 }
 
+TEST_P(ov_core_test, ov_core_import_model_props_applies_property) {
+    auto device_name = GetParam();
+    ov_core_t* core = nullptr;
+
+    OV_EXPECT_OK(ov_core_create(&core));
+    EXPECT_NE(nullptr, core);
+
+    char* optimization_capabilites = nullptr;
+    ov_core_get_property(core, device_name.c_str(), "OPTIMIZATION_CAPABILITIES", &optimization_capabilites);
+    bool supports_export_import = std::string(optimization_capabilites).find("EXPORT_IMPORT") != std::string::npos;
+    ov_free(optimization_capabilites);
+    if (!supports_export_import) {
+        GTEST_SKIP() << "Skip this test, cause no EXPORT_IMPORT supported";
+    }
+
+    ov_compiled_model_t* compiled_model = nullptr;
+    OV_EXPECT_OK(ov_core_compile_model_from_file(core, xml_file_name.c_str(), device_name.c_str(), 0, &compiled_model));
+    EXPECT_NE(nullptr, compiled_model);
+
+    std::string export_path = TestDataHelpers::get_exported_blob_file_name();
+    OV_EXPECT_OK(ov_compiled_model_export_model(compiled_model, export_path.c_str()));
+    ov_compiled_model_free(compiled_model);
+
+    std::vector<uint8_t> buffer(content_from_file(export_path.c_str(), true));
+    const char* content = reinterpret_cast<const char*>(buffer.data());
+
+    auto imported_performance_mode = [&](size_t num_properties, const ov_property_t* properties) {
+        ov_compiled_model_t* imported = nullptr;
+        OV_EXPECT_OK(ov_core_import_model_props(core,
+                                                content,
+                                                buffer.size(),
+                                                device_name.c_str(),
+                                                num_properties,
+                                                properties,
+                                                &imported));
+        EXPECT_NE(nullptr, imported);
+        char* mode = nullptr;
+        OV_EXPECT_OK(ov_compiled_model_get_property(imported, ov_property_key_hint_performance_mode, &mode));
+        std::string result = mode ? mode : "";
+        ov_free(mode);
+        ov_compiled_model_free(imported);
+        return result;
+    };
+
+    const ov_property_t props[] = {{ov_property_key_hint_performance_mode, "THROUGHPUT"}};
+    EXPECT_EQ("THROUGHPUT", imported_performance_mode(1, props));
+    EXPECT_NE("THROUGHPUT", imported_performance_mode(0, nullptr));
+    ov_core_free(core);
+}
+
 TEST_P(ov_core_test, ov_core_import_model_props_invalid_args) {
     auto device_name = GetParam();
     ov_core_t* core = nullptr;
