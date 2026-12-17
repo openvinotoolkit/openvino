@@ -119,7 +119,7 @@ void GatedDeltaNet::validate_and_infer_types() {
         for (size_t i = 0; i < names.size(); ++i) {
             gdn_input_check(this, i, names[i], {4}, data_types);
         }
-        gdn_input_check(this, 10, "replay_counts", {1}, {element::i32, element::i64});
+        gdn_input_check(this, 10, "replay_counts", {1}, {element::i32});
         // The GPU plugin lowers boolean tensors to u8.
         gdn_input_check(this, 11, "commit_live", {0}, {element::boolean, element::u8});
         const auto shapes = shape_infer_replay(this, ov::util::get_node_input_partial_shapes(*this));

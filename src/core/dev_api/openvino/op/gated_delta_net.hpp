@@ -51,7 +51,7 @@ public:
 
     /// \brief Constructs GDN with accepted-prefix replay.
     /// The first six inputs are Q, K, V, state, gate and beta. The remaining inputs are pending K, V, gate and
-    /// beta, a signed replay count per sequence and a scalar bool commit_live.
+    /// beta, an i32 replay count per sequence and a scalar bool commit_live.
     /// Live tensors have layout [B,T,H,D] with T >= 1. Pending tensors use [B,P,H,D], where P can be zero.
     /// Replay counts are clamped to [0,P]. Gate width is 1 or Dk and beta width is 1.
     /// State input and output have layout [B,Hv,Dv,Dk].

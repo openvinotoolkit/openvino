@@ -43,7 +43,7 @@ KERNEL(gated_delta_net_replay)(OPTIONAL_SHAPE_INFO_ARG
     const int block = group % value_blocks;
     const int h = (group / value_blocks) % V_HEAD_NUM;
     const int b = group / (value_blocks * V_HEAD_NUM);
-    const int replay = (int)clamp((long)counts[INPUT10_OFFSET + b], (long)0, (long)P);
+    const int replay = clamp(counts[INPUT10_OFFSET + b], 0, P);
     const bool keep = !commit_live[INPUT11_OFFSET];
 #define LOAD_STATE(key, value) convert_float(state_in[INPUT3_GET_INDEX(b,h,value,key)])
 #define STORE_STATE(key, value, s) state_out[OUTPUT1_GET_INDEX(b,h,value,key)] = (s)

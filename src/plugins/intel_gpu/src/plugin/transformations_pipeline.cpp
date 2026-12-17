@@ -659,35 +659,6 @@ public:
     }
 };
 
-class PreserveGdnReplayCounts : public ov::pass::MatcherPass {
-public:
-    OPENVINO_MATCHER_PASS_RTTI("PreserveGdnReplayCounts");
-
-    PreserveGdnReplayCounts() {
-        const auto pattern = ov::pass::pattern::wrap_type<ov::op::internal::GatedDeltaNet>();
-        register_matcher(std::make_shared<ov::pass::pattern::Matcher>(pattern, "PreserveGdnReplayCounts"), [](ov::pass::pattern::Matcher& matcher) {
-            const auto gdn = ov::as_type_ptr<ov::op::internal::GatedDeltaNet>(matcher.get_match_root());
-            if (!gdn->has_replay() || gdn->get_input_element_type(10) != ov::element::i64) {
-                return false;
-            }
-            const auto counts = gdn->input_value(10);
-            ov::disable_conversion(counts.get_node_shared_ptr(), ov::element::i64, ov::element::i32);
-            const auto consumers = counts.get_target_inputs();
-            const auto convert = std::make_shared<ov::op::v0::Convert>(counts, ov::element::i64);
-            for (auto input : consumers) {
-                const auto* consumer = input.get_node();
-                const auto* replay = ov::as_type<const ov::op::internal::GatedDeltaNet>(consumer);
-                if ((replay && replay->has_replay() && input.get_index() == 10) || ov::is_type_any_of<ov::op::v0::Result, ov::op::v0::Convert>(consumer)) {
-                    continue;
-                }
-                // Integer precision conversion lowers this Convert for other consumers.
-                input.replace_source_output(convert);
-            }
-            return true;
-        });
-    }
-};
-
 namespace {
 
 bool skip_constant_precision_preservation(const std::shared_ptr<const ov::Node>& node,
@@ -1699,7 +1670,6 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
 
         // To convert to f16 input to boolean which is converted to u8, add abs + ceiling + clamp before convert.
         type_to_fuse_map type_to_fuse = {{ov::opset10::Convert::get_type_info_static(), fuse_type_to_convert}};
-        manager.register_pass<PreserveGdnReplayCounts>();
         manager.register_pass<ov::pass::ConvertPrecision>(int_convert_precision_map,
                                                           type_to_fuse,
                                                           keep_precision_sensitive_in_fp32_2,

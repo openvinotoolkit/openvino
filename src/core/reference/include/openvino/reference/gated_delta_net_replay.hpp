@@ -60,9 +60,8 @@ inline void gated_delta_net_replay(const TensorVector& inputs, TensorVector& out
 
     std::vector<float> row(dk);
     for (size_t b = 0; b < batch; ++b) {
-        const int64_t count = inputs[10].get_element_type() == element::i64 ? inputs[10].data<const int64_t>()[b]
-                                                                            : inputs[10].data<const int32_t>()[b];
-        const size_t replay = count > 0 ? static_cast<size_t>(std::min<uint64_t>(capacity, count)) : 0;
+        const auto count = inputs[10].data<const int32_t>()[b];
+        const size_t replay = std::min(capacity, static_cast<size_t>(std::max(count, int32_t{0})));
         for (size_t h = 0; h < heads; ++h) {
             const auto qk_head = grouped_heads ? h / (heads / qk_heads) : h % qk_heads;
             for (size_t channel = 0; channel < dv; ++channel) {

@@ -45,7 +45,7 @@ OutputVector make_gdn_replay_inputs(const PartialShape& state) {
     for (const auto& shape : shapes) {
         args.push_back(std::make_shared<op::v0::Parameter>(element::f32, shape));
     }
-    args.push_back(std::make_shared<op::v0::Parameter>(element::i64, PartialShape{-1}));
+    args.push_back(std::make_shared<op::v0::Parameter>(element::i32, PartialShape{-1}));
     args.push_back(std::make_shared<op::v0::Parameter>(element::boolean, PartialShape{}));
     return args;
 }
@@ -92,6 +92,15 @@ TEST(type_prop, gated_delta_net_replay_merges_dynamic_dimensions) {
     OV_EXPECT_THROW(std::ignore = std::make_shared<Gdn>(args, Gdn::HeadMapping::GROUPED),
                     NodeValidationFailure,
                     testing::HasSubstr("incompatible dimensions for batch"));
+}
+
+TEST(type_prop, gated_delta_net_replay_rejects_i64_counts) {
+    using Gdn = op::internal::GatedDeltaNet;
+    auto args = make_gdn_replay_inputs(PartialShape{-1, 4, 16, 8});
+    args[10] = std::make_shared<op::v0::Parameter>(element::i64, PartialShape{-1});
+    OV_EXPECT_THROW(std::ignore = std::make_shared<Gdn>(args, Gdn::HeadMapping::GROUPED),
+                    NodeValidationFailure,
+                    testing::HasSubstr("replay_counts"));
 }
 
 TEST(type_prop, gated_delta_net_replay_rejects_zero_live_tokens) {
