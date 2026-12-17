@@ -57,27 +57,28 @@ CompiledModel::CompiledModel(const std::shared_ptr<const ov::Model>& model,
         return it == properties.end() ? std::string() : it->second.as<std::string>();
     };
     const std::string package = text(package_key);
-    OPENVINO_ASSERT(!package.empty(), "DSL: compile property ", package_key, " (a package directory or an NPUDSL bundle) is not set");
+    OPENVINO_ASSERT(!package.empty(), "DSL: compile property ", package_key, " (a package directory) is not set");
 
     const auto core = plugin->get_core();
     OPENVINO_ASSERT(core, "DSL: the plugin has no core (it must be loaded by an ov::Core)");
-    m_dslModel = std::make_shared<DslModel>(RunnerLib::load(), package, text("DSL_MODEL"), core.get());
+    m_package = std::make_shared<Package>(package, core.get());
 
-    const auto& info = m_dslModel->info();
+    const auto& manifest = m_package->manifest();
     const std::size_t portVocab = checkPorts(*model);
-    OPENVINO_ASSERT(portVocab == 0 || portVocab == info.vocab,
+    OPENVINO_ASSERT(portVocab == 0 || portVocab == manifest.vocab,
                     "DSL: the model's logits have ",
                     portVocab,
                     " entries, the package has ",
-                    info.vocab,
+                    manifest.vocab,
                     ": this is not the model the package was made for");
-    OPENVINO_ASSERT(info.logits_rows == info.vocab, "DSL: the package has a partial logits head: it is not a language model");
+    OPENVINO_ASSERT(manifest.logitsRows == manifest.vocab,
+                    "DSL: the package has a partial logits head: it is not a language model");
 }
 
 ov::Any CompiledModel::get_property(const std::string& name) const {
     // GenAI's StatefulLLMPipeline on NPU reads these: the device name must contain "NPU", the two lengths bound the KV cache
     constexpr std::uint32_t kMinResponse = 512;
-    const std::uint32_t maxPrompt = static_cast<std::uint32_t>(m_dslModel->info().max_seq) - kMinResponse;
+    const std::uint32_t maxPrompt = static_cast<std::uint32_t>(m_package->manifest().maxSeq) - kMinResponse;
     if (name == ov::supported_properties.name()) {
         return decltype(ov::supported_properties)::value_type{
             ov::PropertyName{ov::supported_properties.name(), ov::PropertyMutability::RO},

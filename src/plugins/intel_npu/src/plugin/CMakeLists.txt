@@ -25,7 +25,6 @@ ov_add_plugin(NAME ${NPU_PLUGIN_TARGET}
 
 if(ENABLE_INTEL_NPU_DSL)
     target_compile_definitions(${TARGET_NAME} PRIVATE ENABLE_INTEL_NPU_DSL)
-    target_include_directories(${TARGET_NAME} SYSTEM PRIVATE "${NPU_DSL_INCLUDE_DIR}")
 
     # The graph launch fills the kernel wrapper's control block and runtime memory (kernel_wrapper_defines.hpp of generic_compute)
     set(DSL_GC_INCLUDE "" CACHE PATH "Directory with kernel_wrapper_defines.hpp (generic_compute src/shared/include)")
@@ -33,16 +32,6 @@ if(ENABLE_INTEL_NPU_DSL)
         message(FATAL_ERROR "ENABLE_INTEL_NPU_DSL: set DSL_GC_INCLUDE to the generic_compute directory with kernel_wrapper_defines.hpp")
     endif()
     target_include_directories(${TARGET_NAME} SYSTEM PRIVATE "${DSL_GC_INCLUDE}")
-
-    # Spike: the model runner of the npu_dsl repository (eng/model_runner) built from source into the plugin, over npudsl_device_ops
-    set(DSL_RUNNER_DIR "" CACHE PATH "eng/model_runner of the npu_dsl repository")
-    if(NOT DSL_RUNNER_DIR)
-        message(FATAL_ERROR "ENABLE_INTEL_NPU_DSL: set DSL_RUNNER_DIR to eng/model_runner of the npu_dsl repository")
-    endif()
-    set(NPUDSL_RUNNER_DEVICE_OPS ON CACHE BOOL "" FORCE)
-    set(NPUDSL_HOST_LIB OFF CACHE BOOL "" FORCE)
-    add_subdirectory("${DSL_RUNNER_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/dsl_model_runner" EXCLUDE_FROM_ALL)
-    target_link_libraries(${TARGET_NAME} PRIVATE npudsl_runner npudsl_manifest)
 endif()
 
 set_target_properties(${TARGET_NAME} PROPERTIES INTERPROCEDURAL_OPTIMIZATION_RELEASE ${ENABLE_LTO})

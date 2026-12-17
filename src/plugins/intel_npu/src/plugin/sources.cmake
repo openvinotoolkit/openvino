@@ -36,17 +36,21 @@ set(SOURCES
 set(DSL_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/dsl/compiled_model.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dsl/compiled_model.hpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/dsl/device.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/dsl/device.hpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/dsl/dsl_model.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/dsl/dsl_model.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dsl/graph_launcher.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dsl/graph_launcher.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dsl/infer_request.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dsl/infer_request.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dsl/json.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dsl/kernel_op.hpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/dsl/runner_lib.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/dsl/runner_lib.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dsl/kv_pages.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dsl/manifest.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dsl/manifest.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dsl/package.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dsl/package.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dsl/session.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dsl/session.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dsl/table_contract.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dsl/table_contract.hpp
 )
 
 set(NPUW_SOURCES

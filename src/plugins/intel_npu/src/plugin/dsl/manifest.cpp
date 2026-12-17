@@ -1,0 +1,495 @@
+// Copyright (C) 2018-2026 Intel Corporation
+// SPDX-License-Identifier: Apache-2.0
+//
+
+#include "dsl/manifest.hpp"
+
+#include <algorithm>
+#include <set>
+
+#include "dsl/json.hpp"
+#include "openvino/core/except.hpp"
+
+namespace intel_npu::dsl {
+
+namespace {
+
+using json::value;
+
+[[noreturn]] void bad(const std::string& field, const std::string& what) {
+    OPENVINO_THROW("DSL: model.json: ", field, ": ", what);
+}
+
+// The json reader throws std::runtime_error; the caller wants the field in the message.
+template <class F>
+auto read(const std::string& field, F&& f) -> decltype(f()) {
+    try {
+        return f();
+    } catch (const std::runtime_error& e) {
+        bad(field, e.what());
+    }
+}
+
+const value& key(const value& v, const char* name, const std::string& field) {
+    if (!v.is(value::kind::object) || !v.has(name)) {
+        bad(field, std::string("missing \"") + name + "\"");
+    }
+    return v.at(name);
+}
+
+std::string text(const value& v, const std::string& field) {
+    return read(field, [&] {
+        return v.str();
+    });
+}
+
+std::uint64_t u64(const value& v, const std::string& field) {
+    return read(field, [&] {
+        return v.u64();
+    });
+}
+
+std::uint32_t u32(const value& v, const std::string& field) {
+    return read(field, [&] {
+        return v.u32();
+    });
+}
+
+bool safeFileName(const std::string& name) {
+    return !name.empty() && name != "." && name != ".." && name.find_first_of("/\\:") == std::string::npos;
+}
+
+std::uint32_t dtypeBytes(const std::string& dtype) {
+    if (dtype == "f16") {
+        return 2;
+    }
+    if (dtype == "f32" || dtype == "u32" || dtype == "i32") {
+        return 4;
+    }
+    return 0;
+}
+
+KernelDesc parseKernel(const value& v, const std::string& field, const Manifest& m) {
+    KernelDesc k;
+    k.name = text(key(v, "name", field), field + ".name");
+    k.configBytes = u32(key(v, "config_bytes", field), field + ".config_bytes");
+    if (k.configBytes == 0 || k.configBytes % 4 != 0 || k.configBytes > 4096) {
+        bad(field + ".config_bytes", "must be a multiple of 4 in 4..4096");
+    }
+
+    std::set<std::string> names;
+    std::set<std::string> binds;
+    std::uint32_t end = 0;
+    for (const auto& f : key(v, "config", field).array()) {
+        ConfigField c;
+        c.name = text(key(f, "name", field + ".config"), field + ".config.name");
+        const std::string cf = field + ".config." + c.name;
+        c.offset = u32(key(f, "offset", cf), cf + ".offset");
+        if (u32(key(f, "bytes", cf), cf + ".bytes") != 4) {
+            bad(cf, "only 32-bit config fields are supported");
+        }
+        if (f.has("bind")) {
+            c.bind = text(f.at("bind"), cf + ".bind");
+        }
+        if (f.has("value")) {
+            c.hasValue = true;
+            c.value = u32(f.at("value"), cf + ".value");
+            if (!c.bind.empty()) {
+                bad(cf, "a field is bound or a constant, not both");
+            }
+        }
+        if (!names.insert(c.name).second) {
+            bad(cf, "duplicate field");
+        }
+        if (c.offset % 4 != 0 || c.offset < end || c.offset + 4 > k.configBytes) {
+            bad(cf, "offset out of order, unaligned or past config_bytes");
+        }
+        end = c.offset + 4;
+        if (!c.bind.empty()) {
+            static const std::set<std::string> known{"n_layers", "position", "token", "n_tokens", "want_logits"};
+            if (known.count(c.bind) == 0) {
+                bad(cf, "unknown bind \"" + c.bind + "\"");
+            }
+            if (!binds.insert(c.bind).second) {
+                bad(cf, "bind \"" + c.bind + "\" used twice");
+            }
+        }
+        k.config.push_back(std::move(c));
+    }
+
+    names.clear();
+    std::set<std::string> ioBinds;
+    int tables = 0;
+    for (const auto& p : key(v, "params", field).array()) {
+        ParamDesc d;
+        d.name = text(key(p, "name", field + ".params"), field + ".params.name");
+        const std::string pf = field + ".params." + d.name;
+        const auto role = text(key(p, "role", pf), pf + ".role");
+        d.bytes = u64(key(p, "bytes", pf), pf + ".bytes");
+        if (p.has("dtype")) {
+            d.dtype = text(p.at("dtype"), pf + ".dtype");
+        }
+        if (p.has("external")) {
+            bad(pf, "external parameters are not supported");
+        }
+        if (!names.insert(d.name).second) {
+            bad(pf, "duplicate parameter");
+        }
+        if (d.bytes == 0) {
+            bad(pf + ".bytes", "must be nonzero");
+        }
+        if (role == "table") {
+            d.role = Role::Table;
+            ++tables;
+            if (d.bytes != std::uint64_t(m.layers.size()) * m.rowWords() * 4) {
+                bad(pf + ".bytes", "is not rows x row_words x 4");
+            }
+        } else if (role == "global") {
+            d.role = Role::Global;
+        } else if (role == "scratch") {
+            d.role = Role::Scratch;
+        } else if (role == "io") {
+            d.role = Role::Io;
+            d.bind = text(key(p, "bind", pf), pf + ".bind");
+            if (!ioBinds.insert(d.bind).second) {
+                bad(pf + ".bind", "bind \"" + d.bind + "\" used twice");
+            }
+            if (d.bind == "logits") {
+                if ((d.dtype != "f16" && d.dtype != "f32") ||
+                    d.bytes != std::uint64_t(m.logitsRows) * dtypeBytes(d.dtype)) {
+                    bad(pf, "logits must be limits.logits_rows (default vocab) x f16 or f32");
+                }
+            } else if (d.bind == "tokens") {
+                if (d.dtype != "u32" || d.bytes % 4 != 0) {
+                    bad(pf, "tokens must be u32");
+                }
+            } else if (d.bind == "token_out") {
+                if (d.dtype != "u32" || d.bytes < 4) {
+                    bad(pf, "token_out must be u32");
+                }
+            } else {
+                bad(pf + ".bind", "io bind \"" + d.bind + "\" is not supported");
+            }
+        } else {
+            bad(pf + ".role", "must be table, global, scratch or io (got \"" + role + "\")");
+        }
+        k.params.push_back(std::move(d));
+    }
+    if (tables != 1) {
+        bad(field + ".params", "a whole-model kernel has exactly one layer table");
+    }
+    if (k.configBind("position") == nullptr) {
+        bad(field + ".config", "needs a position bind");
+    }
+    if (k.ioBind("logits") == nullptr) {
+        bad(field + ".params", "needs a logits io");
+    }
+    return k;
+}
+
+}  // namespace
+
+const ConfigField* KernelDesc::configBind(const std::string& bind) const {
+    for (const auto& f : config) {
+        if (f.bind == bind) {
+            return &f;
+        }
+    }
+    return nullptr;
+}
+
+const ParamDesc* KernelDesc::ioBind(const std::string& bind) const {
+    for (const auto& p : params) {
+        if (p.role == Role::Io && p.bind == bind) {
+            return &p;
+        }
+    }
+    return nullptr;
+}
+
+std::uint32_t Manifest::prefillTokens() const {
+    const auto* ids = prefill.ioBind("tokens");
+    return static_cast<std::uint32_t>(std::min<std::uint64_t>(ids->bytes / 4, maxSeq));
+}
+
+Manifest parseManifest(const std::string& source) {
+    value root = read("document", [&] {
+        return value::parse(source);
+    });
+    if (!root.is(value::kind::object)) {
+        bad("document", "must be an object");
+    }
+    if (text(key(root, "format", "format"), "format") != "npudsl-model") {
+        bad("format", "is not npudsl-model");
+    }
+    if (u32(key(root, "version", "version"), "version") != 1) {
+        bad("version", "unsupported (this plugin reads version 1)");
+    }
+
+    Manifest m;
+    m.name = text(key(root, "name", "name"), "name");
+
+    const auto& target = key(root, "target", "target");
+    m.deviceKey = text(key(target, "device_key", "target"), "target.device_key");
+    m.tiles = u32(key(target, "tiles", "target"), "target.tiles");
+    m.shavesPerTile = u32(key(target, "shaves_per_tile", "target"), "target.shaves_per_tile");
+    m.workers = u32(key(target, "workers", "target"), "target.workers");
+    if (target.has("cmx_budget_bytes")) {
+        m.cmxBudgetBytes = u32(target.at("cmx_budget_bytes"), "target.cmx_budget_bytes");
+    }
+    if (m.tiles == 0 || m.shavesPerTile == 0 || m.tiles > 64 || m.shavesPerTile > 64 ||
+        m.workers != m.tiles * m.shavesPerTile) {
+        bad("target", "tiles/shaves_per_tile must be 1..64 and workers = tiles x shaves_per_tile");
+    }
+    if (m.cmxBudgetBytes == 0) {
+        bad("target.cmx_budget_bytes", "is not set: the kernels are compiled with the CMX they were planned with");
+    }
+
+    const auto& status = key(root, "status", "status");
+    m.statusSlotBytes = u32(key(status, "slot_bytes", "status"), "status.slot_bytes");
+    m.statusProfileBytes = u32(key(status, "profile_bytes", "status"), "status.profile_bytes");
+    if (status.has("trace_bytes")) {
+        m.statusTraceBytes = u32(status.at("trace_bytes"), "status.trace_bytes");
+    }
+    m.statusOk = u32(key(status, "ok", "status"), "status.ok");
+    if (m.statusSlotBytes < 16 || m.statusSlotBytes % 4 != 0 || m.statusProfileBytes % 4 != 0 ||
+        m.statusTraceBytes % 4 != 0 || m.statusProfileBytes > (64u << 20) || m.statusTraceBytes > (64u << 20)) {
+        bad("status", "slot_bytes must be >= 16, slot/profile/trace bytes multiples of 4, profile/trace at most 64 MiB");
+    }
+
+    const auto& limits = key(root, "limits", "limits");
+    m.vocab = u32(key(limits, "vocab", "limits"), "limits.vocab");
+    m.maxSeq = u32(key(limits, "max_seq", "limits"), "limits.max_seq");
+    m.maxTokens = u32(key(limits, "max_tokens", "limits"), "limits.max_tokens");
+    if (m.vocab == 0 || m.maxSeq == 0 || m.maxTokens == 0 || m.vocab > INT32_MAX || m.maxSeq > INT32_MAX) {
+        bad("limits", "vocab, max_seq and max_tokens must be 1..2^31-1");
+    }
+    m.logitsRows = limits.has("logits_rows") ? u32(limits.at("logits_rows"), "limits.logits_rows") : m.vocab;
+    if (m.logitsRows == 0 || m.logitsRows > m.vocab) {
+        bad("limits.logits_rows", "must be 1..vocab");
+    }
+
+    if (root.has("kv_source")) {
+        bad("kv_source", "layers that share a KV cache are not supported");
+    }
+    if (root.has("pipeline")) {
+        const auto& pipeline = root.at("pipeline");
+        for (const auto& item : pipeline.object()) {
+            if (item.first != "type") {
+                bad("pipeline." + item.first, "is not supported (only a plain llm pipeline is)");
+            }
+        }
+        if (pipeline.has("type") && text(pipeline.at("type"), "pipeline.type") != "llm") {
+            bad("pipeline.type", "only llm is supported");
+        }
+    }
+
+    // the layer table, its kinds and layers
+    const auto& table = key(root, "table", "table");
+    m.headerWords = u32(key(table, "header_words", "table"), "table.header_words");
+    const auto rows = u32(key(table, "rows", "table"), "table.rows");
+    if (m.headerWords == 0 || m.headerWords > 64) {
+        bad("table.header_words", "must be 1..64");
+    }
+    std::set<std::string> columnNames;
+    for (const auto& c : key(table, "columns", "table").array()) {
+        ColumnDesc d;
+        d.name = text(key(c, "name", "table.columns"), "table.columns.name");
+        const std::string cf = "table.columns." + d.name;
+        if (c.has("kind") || c.has("positions")) {
+            bad(cf, "a column of one layer kind, or a positional state, is not supported");
+        }
+        const auto role = text(key(c, "role", cf), cf + ".role");
+        d.bytes = u64(key(c, "bytes", cf), cf + ".bytes");
+        if (role == "weight") {
+            d.role = Role::Weight;
+        } else if (role == "state") {
+            d.role = Role::State;
+        } else {
+            bad(cf + ".role", "must be weight or state");
+        }
+        if (d.bytes == 0) {
+            bad(cf + ".bytes", "must be nonzero");
+        }
+        if (c.has("pages")) {
+            const std::string pf = cf + ".pages";
+            if (d.role != Role::State) {
+                bad(pf, "only a state column has pages");
+            }
+            const auto& p = c.at("pages");
+            d.paged = true;
+            d.pages.page = u32(key(p, "page", pf), pf + ".page");
+            d.pages.maxPages = u32(key(p, "max_pages", pf), pf + ".max_pages");
+            d.pages.kBytes = u64(key(p, "k_bytes", pf), pf + ".k_bytes");
+            d.pages.vBytes = u64(key(p, "v_bytes", pf), pf + ".v_bytes");
+            if (d.pages.page == 0 || d.pages.maxPages == 0 || d.pages.kBytes == 0 || d.pages.vBytes == 0) {
+                bad(pf, "every field must be nonzero");
+            }
+            if (d.bytes != std::uint64_t(d.pages.maxPages) * 8) {
+                bad(pf, "the directory is max_pages x 8 bytes");
+            }
+        } else if (d.role == Role::State) {
+            bad(cf, "only a paged state is supported");
+        }
+        if (!columnNames.insert(d.name).second) {
+            bad(cf, "duplicate column");
+        }
+        m.columns.push_back(std::move(d));
+    }
+    if (m.columns.empty()) {
+        bad("table.columns", "must not be empty");
+    }
+    std::size_t pagedColumns = 0;
+    for (const auto& c : m.columns) {
+        pagedColumns += c.paged ? 1 : 0;
+    }
+    if (pagedColumns > 1) {
+        bad("table.columns", "one paged state column is supported");
+    }
+
+    std::map<std::string, std::size_t> kindIndex;
+    std::set<std::uint32_t> kindIds;
+    std::set<std::size_t> owned;
+    for (const auto& k : key(root, "kinds", "kinds").array()) {
+        KindDesc d;
+        d.name = text(key(k, "name", "kinds"), "kinds.name");
+        const std::string kf = "kinds." + d.name;
+        d.id = u32(key(k, "id", kf), kf + ".id");
+        if (k.has("table") || k.has("header") || k.has("file_tag")) {
+            bad(kf, "a kind with its own table, header or file tag is not supported");
+        }
+        if (!kindIndex.emplace(d.name, m.kinds.size()).second) {
+            bad(kf, "duplicate kind");
+        }
+        if (!kindIds.insert(d.id).second) {
+            bad(kf + ".id", "duplicate kind id");
+        }
+        std::set<std::size_t> seen;
+        for (const auto& c : key(k, "columns", kf).array()) {
+            const auto name = text(c, kf + ".columns");
+            const auto it = std::find_if(m.columns.begin(), m.columns.end(), [&](const ColumnDesc& column) {
+                return column.name == name;
+            });
+            if (it == m.columns.end()) {
+                bad(kf + ".columns", "unknown column \"" + name + "\"");
+            }
+            const auto index = static_cast<std::size_t>(it - m.columns.begin());
+            if (!seen.insert(index).second) {
+                bad(kf + ".columns", "duplicate column \"" + name + "\"");
+            }
+            d.columns.push_back(index);
+            owned.insert(index);
+        }
+        m.kinds.push_back(std::move(d));
+    }
+    if (m.kinds.empty()) {
+        bad("kinds", "must not be empty");
+    }
+    for (std::size_t c = 0; c < m.columns.size(); ++c) {
+        if (owned.count(c) == 0) {
+            bad("table.columns." + m.columns[c].name, "no layer kind owns it");
+        }
+    }
+    for (const auto& layer : key(root, "layers", "layers").array()) {
+        const auto name = text(layer, "layers");
+        const auto it = kindIndex.find(name);
+        if (it == kindIndex.end()) {
+            bad("layers", "unknown layer kind \"" + name + "\"");
+        }
+        m.layers.push_back(it->second);
+    }
+    if (m.layers.empty() || m.layers.size() != rows) {
+        bad("layers", "must have one entry per table row");
+    }
+
+    const auto& kernels = key(root, "kernels", "kernels");
+    for (const auto& item : kernels.object()) {
+        if (item.first != "decode" && item.first != "prefill") {
+            bad("kernels." + item.first, "only decode and prefill kernels are supported");
+        }
+    }
+    m.decode = parseKernel(key(kernels, "decode", "kernels"), "kernels.decode", m);
+    m.prefill = parseKernel(key(kernels, "prefill", "kernels"), "kernels.prefill", m);
+    if (m.decode.configBind("token") == nullptr) {
+        bad("kernels.decode.config", "needs a token bind");
+    }
+    if (m.prefill.configBind("n_tokens") == nullptr) {
+        bad("kernels.prefill.config", "needs an n_tokens bind");
+    }
+    if (m.prefill.ioBind("tokens") == nullptr) {
+        bad("kernels.prefill.params", "needs a tokens io");
+    }
+    if (m.decode.name == m.prefill.name) {
+        bad("kernels", "decode and prefill must be distinct kernels");
+    }
+
+    // One buffer per name across the two kernels: a name keeps one role and one size.
+    for (const auto* k : {&m.decode, &m.prefill}) {
+        const auto* other = k == &m.decode ? &m.prefill : &m.decode;
+        for (const auto& p : k->params) {
+            if (columnNames.count(p.name) != 0) {
+                bad("kernels." + k->name + "." + p.name, "collides with a layer-table column name");
+            }
+            const auto twin = std::find_if(other->params.begin(), other->params.end(), [&](const ParamDesc& o) {
+                return o.name == p.name;
+            });
+            if (twin != other->params.end() && twin->role != p.role) {
+                bad("kernels." + k->name + "." + p.name, "has different roles in the two kernels");
+            }
+            if (p.role == Role::Global) {
+                const auto g = m.globals.emplace(p.name, p.bytes);
+                if (!g.second && g.first->second != p.bytes) {
+                    bad("kernels." + k->name + "." + p.name, "global size differs between kernels");
+                }
+            }
+            if (p.role == Role::Io) {
+                const auto* same = other->ioBind(p.bind);
+                if (same != nullptr && same->bytes != p.bytes) {
+                    bad("kernels." + k->name + "." + p.name, "io size differs between kernels");
+                }
+            }
+        }
+    }
+
+    for (const auto& g : m.globals) {
+        m.weights.push_back({g.first, -1, g.second});
+    }
+    for (std::size_t i = 0; i < m.layers.size(); ++i) {
+        for (const auto c : m.kinds[m.layers[i]].columns) {
+            if (m.columns[c].role == Role::Weight) {
+                m.weights.push_back({m.columns[c].name, static_cast<int>(i), m.columns[c].bytes});
+            }
+        }
+    }
+
+    const auto& package = key(root, "package", "package");
+    for (const char* unsupported : {"kinds", "global_files", "generated", "shared_index", "prefix"}) {
+        if (package.has(unsupported)) {
+            bad(std::string("package.") + unsupported, "is not supported");
+        }
+    }
+    auto& p = m.package;
+    p.index = text(key(package, "index", "package"), "package.index");
+    p.globals = text(key(package, "globals", "package"), "package.globals");
+    p.alignment = u64(key(package, "alignment", "package"), "package.alignment");
+    for (const auto& f : key(package, "layers", "package").array()) {
+        p.layers.push_back(text(f, "package.layers"));
+    }
+    if (p.layers.size() != m.layers.size()) {
+        bad("package.layers", "must name one file per layer");
+    }
+    if (p.alignment == 0 || (p.alignment & (p.alignment - 1)) != 0) {
+        bad("package.alignment", "must be a power of two");
+    }
+    std::set<std::string> files;
+    std::vector<std::string> names{p.index, p.globals};
+    names.insert(names.end(), p.layers.begin(), p.layers.end());
+    for (const auto& f : names) {
+        if (!safeFileName(f) || !files.insert(f).second) {
+            bad("package", "unsafe or duplicate file name \"" + f + "\"");
+        }
+    }
+    return m;
+}
+
+}  // namespace intel_npu::dsl

@@ -29,43 +29,40 @@ InferRequest::InferRequest(const std::shared_ptr<const CompiledModel>& compiledM
     for (const auto& p : get_outputs()) {
         alloc(p);
     }
-    m_session = std::make_shared<DslSession>(compiledModel->dslModel());
+    m_session = std::make_shared<Session>(compiledModel->package());
     auto session = m_session;
     m_states.push_back(std::make_shared<State>([session] {
-        session->check(session->api().runner_reset(session->handle()), "reset");
+        session->reset();
     }));
 }
 
-void InferRequest::run(DslSession& session, const std::int64_t* ids, std::size_t n, std::size_t pos0, float* logits) {
-    const auto& api = session.api();
-    auto* handle = session.handle();
+void InferRequest::run(Session& session, const std::int64_t* ids, std::size_t n, std::size_t pos0, float* logits) {
     std::vector<std::uint32_t> tokens(n);
     std::transform(ids, ids + n, tokens.begin(), [](std::int64_t id) {
         return static_cast<std::uint32_t>(id);
     });
-    const std::size_t length = api.runner_position(handle);
+    const std::size_t length = session.position();
     if (pos0 != length) {
-        OPENVINO_ASSERT(pos0 < length && api.runner_can_rewind_to(handle, pos0),
+        OPENVINO_ASSERT(pos0 < length && session.canRewindTo(pos0),
                         "DSL: the request continues at position ",
                         pos0,
                         " but the KV cache holds ",
                         length,
                         " and cannot be rewound to it");
-        session.check(api.runner_seek(handle, pos0), "seek");
+        session.seek(pos0);
     }
-    const auto chunk = session.model().info().prefill_tokens;
+    const auto chunk = session.manifest().prefillTokens();
     std::size_t done = 0;
     while (n - done > chunk) {  // a prompt longer than one prefill launch: the earlier chunks only fill the caches
-        session.check(api.runner_fill(handle, tokens.data() + done, chunk, pos0 + done), "prefill");
+        session.fill(tokens.data() + done, chunk, pos0 + done);
         done += chunk;
     }
-    session.check(api.runner_eval(handle, tokens.data() + done, n - done, pos0 + done, logits, session.model().info().vocab),
-                  "eval");
+    session.eval(tokens.data() + done, n - done, pos0 + done, logits);
 }
 
 void InferRequest::infer() {
     auto& session = *m_session;
-    const auto& info = session.model().info();
+    const auto& manifest = session.manifest();
     const auto ids = tensorNamed(get_inputs(), "input_ids");
     const auto mask = tensorNamed(get_inputs(), "attention_mask");
     const auto& ish = ids->get_shape();
@@ -77,10 +74,10 @@ void InferRequest::infer() {
     OPENVINO_ASSERT(n != 0, "DSL: input_ids is empty");
 
     if (pos0 == 0) {
-        session.check(session.api().runner_reset(session.handle()), "reset");
+        session.reset();
     }
     const auto out = tensorNamed(get_outputs(), "logits");
-    out->set_shape(ov::Shape{1, 1, info.vocab});
+    out->set_shape(ov::Shape{1, 1, manifest.vocab});
     run(session, static_cast<const std::int64_t*>(ids->data()), n, pos0, static_cast<float*>(out->data()));
 }
 

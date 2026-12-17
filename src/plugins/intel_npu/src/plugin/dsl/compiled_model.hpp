@@ -6,17 +6,18 @@
 
 #include <memory>
 
-#include "dsl/dsl_model.hpp"
+#include "dsl/package.hpp"
 #include "openvino/runtime/iplugin.hpp"
 #include "openvino/runtime/icompiled_model.hpp"
 
 namespace intel_npu::dsl {
 
-// Selects the DSL path: a model package (a directory or an NPUDSL bundle) of the npu_dsl compiler, run by the model runner library (npudsl) on the plugin's
-// own device instead of NPUW and the NPU compiler. DSL_MODEL names the package of a bundle that holds several.
+// Selects the DSL path: a model package directory of the npu_dsl compiler, run on the plugin's own device instead of NPUW
+// and the NPU compiler.
 constexpr const char* package_key = "DSL_PACKAGE";
 
-// A package loaded on the device: the model (device, kernels, weights) that its infer requests share. Each request has a session of its own on it.
+// A package loaded on the device: the kernels and weights that its infer requests share. Each request has a session of
+// its own on it.
 class CompiledModel final : public ov::ICompiledModel {
 public:
     CompiledModel(const std::shared_ptr<const ov::Model>& model,
@@ -34,8 +35,8 @@ public:
     }
     ov::Any get_property(const std::string& name) const override;
 
-    std::shared_ptr<DslModel> dslModel() const {
-        return m_dslModel;
+    std::shared_ptr<Package> package() const {
+        return m_package;
     }
 
 protected:
@@ -43,7 +44,7 @@ protected:
 
 private:
     std::shared_ptr<const ov::Model> m_model;
-    std::shared_ptr<DslModel> m_dslModel;
+    std::shared_ptr<Package> m_package;
 };
 
 }  // namespace intel_npu::dsl
