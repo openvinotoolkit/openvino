@@ -31,6 +31,8 @@
 #include "transformations/common_optimizations/common_optimizations.hpp"
 #include "transformations/common_optimizations/nop_elimination.hpp"
 #include "transformations/convert_precision.hpp"
+#include "transformations/fp16_compression/align_mixed_fp32_fp16_types.hpp"
+#include "transformations/fp16_compression/mark_subgraphs_to_keep_in_mixed_precision.hpp"
 #include "transformations/init_node_info.hpp"
 #include "transformations/op_conversions/convert_divide.hpp"
 #include "transformations/op_conversions/convert_reduce_to_pooling.hpp"
@@ -610,6 +612,8 @@ TEST_F(GetSupportedNodesTest, DivideWillRemoveConvertAndConstant) {
             const bool store_original_precision_as_rt_attribute = true;
             type_to_fuse_map empty_fuse_map = {};
             precisions_map fp_convert_precision_map = {{ov::element::f32, ov::element::f16}};
+            m.register_pass<ov::pass::MarkSugraphsToKeepInMixedPrecision>();
+            m.register_pass<ov::pass::AlignMixedFP32FP16Types>();
             m.register_pass<ov::pass::ConvertPrecision>(fp_convert_precision_map,
                                                         empty_fuse_map,
                                                         keep_precision_sensitive_in_fp32_1,
