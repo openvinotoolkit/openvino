@@ -617,8 +617,13 @@ void add_common_consts(const RuntimeParams& params, JitConstants& jit, bool down
     const auto down_wdt = params.get_input_layout(static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_2)).data_type;
     // Load eight adjacent group-64 chunks together without changing weight storage
     // or the order of the per-group arithmetic. Keep other shapes on the original path.
+    // The kernel reads one byte per lane per iteration (ELEMS_PER_LANE 2) and steps 8 iterations at a time, so it needs
+    // 64-element iterations that are whole groups and K a multiple of 8 iterations.
+    const size_t fake_group_size = get_gemv_iteration_size(params);
     const bool load_eight_groups = use_gemv_tile16(params) && desc->_otd.lru_expert_num == 0 && params.get_input_layout(0).data_type == ov::element::f16 &&
-                                   gate_wdt == ov::element::u4 && up_wdt == ov::element::u4 && down_wdt == ov::element::u4;
+                                   gate_wdt == ov::element::u4 && up_wdt == ov::element::u4 && down_wdt == ov::element::u4 && fake_group_size == 64 &&
+                                   gate_up_group_size == 64 && down_group_size == 64 && desc->_config.hidden_size % (8 * fake_group_size) == 0 &&
+                                   desc->_config.inter_size % (8 * fake_group_size) == 0;
     jit.make("U4_GROUP_LOAD8", load_eight_groups ? 1 : 0);
     jit.make("GATE_WEIGHT_DT", moe_weight_code(gate_wdt));
     jit.make("UP_WEIGHT_DT", moe_weight_code(up_wdt));
