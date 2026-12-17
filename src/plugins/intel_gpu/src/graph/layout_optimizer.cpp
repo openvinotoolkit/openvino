@@ -1321,6 +1321,9 @@ void layout_optimizer::set_onednn_dyn_conv_preferred_format(convolution_node& no
     } else if (is_fp32_input) {
         node.set_preferred_input_fmt(0, format::get_default_format(rank));
         node.set_preferred_output_fmt(0, format::get_default_format(rank));
+    } else if (input_layout.data_type == data_types::bf16 && rank == 5 && node.get_groups() == 1 && input_channels > 0 && input_channels <= 8) {
+        // oneDNN jit:ir requires a planar source layout for small-channel BF16 Conv3d.
+        node.set_preferred_input_fmt(0, format::bfzyx);
     }
 }
 
