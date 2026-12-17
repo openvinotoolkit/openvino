@@ -11509,6 +11509,12 @@ TEST(fully_connected_gpu, bf_tiled_sym_int8_dq_slm) {
     network net_dq(engine, topo, cfg_dq);
     network net_ref(engine, topo, cfg_ref);
 
+    auto fc_dq_inst = net_dq.get_primitive("fc");
+    ASSERT_NE(fc_dq_inst, nullptr);
+    const auto dq_kernels = fc_dq_inst->get_impl()->get_kernels();
+    // Dynamic-quantized shape-agnostic layout: [0] quantize_input, [1] default_fc, [2] slm.
+    ASSERT_GE(dq_kernels.size(), 3U);
+
     // Exercise default_fc (<64), aligned SLM (64), and unaligned SLM (70) paths.
     for (int32_t batch : {7, 64, 70}) {
         SCOPED_TRACE("batch=" + std::to_string(batch));
@@ -11522,10 +11528,109 @@ TEST(fully_connected_gpu, bf_tiled_sym_int8_dq_slm) {
         auto out_dq = net_dq.execute().at("fc").get_memory();
         auto out_ref = net_ref.execute().at("fc").get_memory();
 
+        const auto executed = fc_dq_inst->get_impl()->get_kernels_dump_info(*fc_dq_inst->get_impl_params()).get_entries();
+        if (batch >= 64) {
+            EXPECT_NE(executed.find(dq_kernels[0]->get_id()), std::string::npos) << "Expected quantize_input, got: " << executed;
+            EXPECT_NE(executed.find(dq_kernels[2]->get_id()), std::string::npos) << "Expected SLM kernel, got: " << executed;
+            EXPECT_EQ(executed.find(dq_kernels[1]->get_id()), std::string::npos) << "Unexpected default_fc, got: " << executed;
+            EXPECT_EQ(fc_dq_inst->get_intermediates_memories().size(), 2U);
+        } else {
+            EXPECT_EQ(executed.find(dq_kernels[0]->get_id()), std::string::npos) << "Unexpected quantize_input, got: " << executed;
+            EXPECT_EQ(executed.find(dq_kernels[2]->get_id()), std::string::npos) << "Unexpected SLM kernel, got: " << executed;
+            EXPECT_NE(executed.find(dq_kernels[1]->get_id()), std::string::npos) << "Expected default_fc fallback, got: " << executed;
+        }
+        EXPECT_EQ(net_ref.get_primitive("fc")->get_intermediates_memories().size(), 0U);
+
         cldnn::mem_lock<ov::float16> dq_ptr(out_dq, get_test_stream());
         cldnn::mem_lock<ov::float16> ref_ptr(out_ref, get_test_stream());
         for (int32_t i = 0; i < batch * ofm; ++i) {
             ASSERT_NEAR(static_cast<float>(dq_ptr[i]), static_cast<float>(ref_ptr[i]), 0.15f) << "idx=" << i;
         }
+    }
+
+    // Unaligned static batch (>=64, not divisible by 64) must skip quantization and scratch allocation.
+    constexpr int32_t unaligned_static_batch = 70;
+    auto static_input_mem = engine.allocate_memory({{unaligned_static_batch, ifm}, data_types::f16, format::bfyx});
+    set_values(static_input_mem, rg.generate_random_1d<ov::float16>(unaligned_static_batch * ifm, -1.0f, 1.0f, 64));
+    topology static_topo(input_layout("input", static_input_mem->get_layout()),
+                         data("weights", weights_mem),
+                         data("scale", scale_mem),
+                         fully_connected("fc", input_info("input"), "weights", "", "scale", "", data_types::f16, 2, 2, true));
+    auto cfg_static = cfg_dq;
+    cfg_static.set_property(ov::intel_gpu::allow_new_shape_infer(false));
+    network net_static(engine, static_topo, cfg_static);
+    net_static.set_input_data("input", static_input_mem);
+    auto out_static = net_static.execute().at("fc").get_memory();
+    auto fc_static_inst = net_static.get_primitive("fc");
+    ASSERT_NE(fc_static_inst, nullptr);
+    EXPECT_EQ(fc_static_inst->get_impl()->get_kernels().size(), 1U);
+    EXPECT_EQ(fc_static_inst->get_intermediates_memories().size(), 0U);
+    net_ref.set_input_data("input", static_input_mem);
+    auto out_static_ref = net_ref.execute().at("fc").get_memory();
+    cldnn::mem_lock<ov::float16> static_ptr(out_static, get_test_stream());
+    cldnn::mem_lock<ov::float16> static_ref_ptr(out_static_ref, get_test_stream());
+    for (int32_t i = 0; i < unaligned_static_batch * ofm; ++i) {
+        ASSERT_NEAR(static_cast<float>(static_ptr[i]), static_cast<float>(static_ref_ptr[i]), 1e-2f) << "idx=" << i;
+    }
+}
+
+TEST(fully_connected_gpu, bf_tiled_sym_int8_dq_slm_fp32_group_accumulation) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_fp16 || engine.get_device_info().dev_type != cldnn::device_type::integrated_gpu) {
+        GTEST_SKIP() << "bf_tiled SLM dynamic quantization targets integrated GPUs with FP16 support";
+    }
+
+    constexpr int32_t batch = 64;
+    constexpr int32_t ifm = 128;
+    constexpr int32_t ofm = 64;
+
+    // Each 32-element quantization group contributes +/-64516.0 (32 * 127 * 127 * 0.125).
+    // Two positive groups sum to +129032.0 (overflowing FP16 max 65504.0 to +inf if accumulated in half)
+    // before two negative groups cancel the sum back to 0.0.
+    auto input_mem = engine.allocate_memory({{batch, ifm}, data_types::f16, format::bfyx});
+    set_values(input_mem, std::vector<ov::float16>(batch * ifm, ov::float16(127.0f)));
+
+    std::vector<int8_t> weights_data(ofm * ifm);
+    for (int32_t o = 0; o < ofm; ++o) {
+        for (int32_t k = 0; k < ifm; ++k) {
+            weights_data[o * ifm + k] = (k < ifm / 2) ? static_cast<int8_t>(127) : static_cast<int8_t>(-127);
+        }
+    }
+    auto weights_mem = engine.allocate_memory({{ofm, ifm}, data_types::i8, format::bfyx});
+    set_values(weights_mem, weights_data);
+
+    auto scale_mem = engine.allocate_memory({{ofm, 1}, data_types::f16, format::bfyx});
+    set_values(scale_mem, std::vector<ov::float16>(ofm, ov::float16(0.125f)));
+
+    auto input_dyn_layout = layout{ov::PartialShape{ov::Dimension::dynamic(), ifm}, data_types::f16, format::bfyx};
+    topology topo(input_layout("input", input_dyn_layout),
+                  data("weights", weights_mem),
+                  data("scale", scale_mem),
+                  fully_connected("fc", input_info("input"), "weights", "", "scale", "", data_types::f16, 2, 2, true));
+
+    ov::intel_gpu::ImplementationDesc fc_impl = {format::bfyx, "fully_connected_gpu_bf_tiled", impl_types::ocl};
+    auto cfg = get_test_default_config(engine);
+    cfg.set_property(ov::intel_gpu::optimize_data(true));
+    cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    cfg.set_property(ov::hint::dynamic_quantization_group_size(32));
+    cfg.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"fc", fc_impl}}));
+
+    network net(engine, topo, cfg);
+    net.set_input_data("input", input_mem);
+    auto out_mem = net.execute().at("fc").get_memory();
+
+    auto fc_inst = net.get_primitive("fc");
+    ASSERT_NE(fc_inst, nullptr);
+    const auto kernels = fc_inst->get_impl()->get_kernels();
+    ASSERT_GE(kernels.size(), 3U);
+    const auto executed = fc_inst->get_impl()->get_kernels_dump_info(*fc_inst->get_impl_params()).get_entries();
+    EXPECT_NE(executed.find(kernels[0]->get_id()), std::string::npos) << "Expected quantize_input, got: " << executed;
+    EXPECT_NE(executed.find(kernels[2]->get_id()), std::string::npos) << "Expected SLM kernel, got: " << executed;
+
+    cldnn::mem_lock<ov::float16> out_ptr(out_mem, get_test_stream());
+    for (int32_t i = 0; i < batch * ofm; ++i) {
+        const float val = static_cast<float>(out_ptr[i]);
+        ASSERT_TRUE(std::isfinite(val)) << "Non-finite output at idx=" << i << ": " << val;
+        ASSERT_NEAR(val, 0.0f, 1.0f) << "idx=" << i;
     }
 }
