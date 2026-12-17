@@ -51,6 +51,7 @@ public:
 
     bool canBeInPlace() const override;
     bool created() const override;
+    bool isInputReleased(size_t port) const override;
 
     // if generator is set, it would execute generated code otherwise it would fallback to nGraph reference
     void execute(const dnnl::stream& strm) override;
