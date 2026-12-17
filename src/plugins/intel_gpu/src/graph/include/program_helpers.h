@@ -153,7 +153,7 @@ struct program_helpers {
     static buffer_owner resolve_buffer_owner(const program_node& n, view_resolution mode, bool collect_path = false, int32_t start_port = 0);
 };
 
-// P1-C-0: the nodes basic_memory_dependencies marks non-shareable for an in-place oneDNN sum writer (single implementation, shared with the
+// The nodes basic_memory_dependencies marks non-shareable for an in-place oneDNN sum writer (single implementation, shared with the
 // class-level sum census).
 struct sum_writer_marks {
     int32_t reused_idx = -1;
@@ -163,8 +163,8 @@ struct sum_writer_marks {
 };
 
 struct onednn_eltwise_fusing_helpers {
-    // P1-C-0: preferred onednn AND get_reused_eltwmem_idx != -1 AND the fused eltwise at that index is a sum; otherwise nullopt.
-    // Pure query (writes nothing). Equivalent to the inline logic basic_memory_dependencies had before P1-C.
+    // Preferred onednn AND get_reused_eltwmem_idx != -1 AND the fused eltwise at that index is a sum; otherwise nullopt.
+    // Pure query (writes nothing). Equivalent to the inline logic basic_memory_dependencies uses.
     static std::optional<sum_writer_marks> sum_writer_root_marks(program_node& node);
 
     enum class add_fusing_type {

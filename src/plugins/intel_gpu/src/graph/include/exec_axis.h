@@ -4,9 +4,9 @@
 
 #pragma once
 
-// Phase 0.5b: one-shot snapshot of the execution axis of a compiled graph. Positions are indices into the processing order filtered to
-// executable nodes (runtime_concat_order::filtered_processing_order), which equals network::_exec_order (F9) for in-order queues whenever
-// the order is normalized. The axis only provides positions; lifetime intervals (P2) are built on top of it and never invent another axis.
+// One-shot snapshot of the execution axis of a compiled graph. Positions are indices into the processing order filtered to
+// executable nodes (runtime_concat_order::filtered_processing_order), which equals network::_exec_order for in-order queues whenever
+// the order is normalized. The axis only provides positions; lifetime intervals are built on top of it and never invent another axis.
 // Pure function of the graph, no influence on allocation.
 
 #include <cstddef>
@@ -27,7 +27,7 @@ public:
 
     static exec_axis build(const program& p);
 
-    // Test-only constructor: inject arbitrary positions (e.g. shifted ones to prove that the V0 check can fail).
+    // Test-only constructor: inject arbitrary positions (e.g. shifted ones to prove that the position check can fail).
     static exec_axis for_test(status st, std::unordered_map<const program_node*, uint32_t> positions);
 
     status get_status() const {

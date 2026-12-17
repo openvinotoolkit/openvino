@@ -879,7 +879,7 @@ void network::allocate_primitives() {
     }
 
 #ifndef NDEBUG
-    // P1-B-S (read-only, deviation from design 11 section 3.7 approved by the user): a zero-allocation member of a promoted in-place concat class
+    // Read-only check: a zero-allocation member of a promoted in-place concat class
     // must have been bound to the buffer of its class root by the holder constructor, before the internal buffers are allocated (their
     // allocation returns early for nodes without output memory). The root instance is looked up by uid; its _outputs may also come from
     // the attached memory of a mutable_data user (primitive_inst ctor), the comparison is on the instances' actual buffers either way.
@@ -896,12 +896,12 @@ void network::allocate_primitives() {
                     continue;
                 }
                 const auto root_it = node_of_uid.find(node->get_alias_pool_root_uid());
-                OPENVINO_ASSERT(root_it != node_of_uid.end(), "[GPU] P1-B-S: root uid ", node->get_alias_pool_root_uid(), " of ", node->id(), " is not a node of the program");
+                OPENVINO_ASSERT(root_it != node_of_uid.end(), "[GPU] class route: root uid ", node->get_alias_pool_root_uid(), " of ", node->id(), " is not a node of the program");
                 const auto& inst = _primitives.at(node->id());
                 const auto& root_inst = _primitives.at(root_it->second->id());
                 OPENVINO_ASSERT(inst->outputs_allocated() && root_inst->outputs_allocated() &&
                                     get_engine().is_the_same_buffer(inst->output_memory(0), root_inst->output_memory(0)),
-                                "[GPU] P1-B-S: zero-allocation member ", node->id(), " is not bound to the buffer of its class root ", root_it->second->id());
+                                "[GPU] class route: zero-allocation member ", node->id(), " is not bound to the buffer of its class root ", root_it->second->id());
             }
         }
     }

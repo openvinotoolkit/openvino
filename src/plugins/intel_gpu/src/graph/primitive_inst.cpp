@@ -1875,28 +1875,28 @@ void primitive_inst::rebind_concat_slots(const memory::ptr& old_block) {
         if (fused) {
             // every predecessor, SKIP ones and those not yet prepared in this round included; same binding as the concat path of realloc_outputs()
             if (cur && (!po || !eng.is_the_same_buffer(*po, *cur))) {
-                // A4 (all builds): the holder block must not change after a non-SKIP predecessor was enqueued in this round: its data would stay in
-                // the old block. Unreachable by construction (F9 puts the predecessors right before the concat, the first non-SKIP predecessor's
+                // All builds: the holder block must not change after a non-SKIP predecessor was enqueued in this round: its data would stay in
+                // the old block. Unreachable by construction (the predecessors are scheduled right before the concat, the first non-SKIP predecessor's
                 // realloc_outputs triggers the holder allocation before its own enqueue); a violation is reported instead of silently re-pointing.
                 // (also when the holder block did not change: a late re-point of an enqueued predecessor means its data is in another buffer)
                 OPENVINO_ASSERT(p->get_flag(ExecutionFlags::SKIP) || !p->_enqueued_this_round,
-                                "[GPU] P1-B-D A4: holder ", id(), " re-points predecessor ", p->id(), " after it was enqueued in this round (holder block changed: ", changed, ")");
+                                "[GPU] in-place concat: predecessor ", p->id(), " of ", id(), " was re-pointed after it was enqueued in this round (holder block changed: ", changed, ")");
                 po = cur;
                 p->set_flag(ExecutionFlags::MEMORY_CHANGED);
             }
         } else if (changed && cur && po && eng.is_the_same_buffer(*po, *old_block)) {
             const bool skip_pred = !p->_impl_params->get_output_layout().is_static() || p->_impl_params->get_output_layout().count() == 0;
-            // A3(b) (all builds): only an empty (SKIP) predecessor may still alias the replaced block. A non-empty one was cleared by the decision point of
-            // do_runtime_in_place_concat (B1) before it could be enqueued; clearing it here would be too late (its data is in the old block), so report.
-            OPENVINO_ASSERT(skip_pred, "[GPU] P1-B-D A3(b): non-empty predecessor ", p->id(), " of non-fused holder ", id(), " still aliases the replaced holder block");
-            // A3(a): re-point to the holder's CURRENT block with count 0: no untracked orphan of old_block, never reused as an own buffer
+            // All builds: only an empty (SKIP) predecessor may still alias the replaced block. A non-empty one was cleared by the decision point of
+            // do_runtime_in_place_concat before it could be enqueued; clearing it here would be too late (its data is in the old block), so report.
+            OPENVINO_ASSERT(skip_pred, "[GPU] in-place concat: non-empty predecessor ", p->id(), " of non-fused holder ", id(), " still aliases the replaced holder block");
+            // re-point to the holder's CURRENT block with count 0: no untracked orphan of old_block, never reused as an own buffer
             po = cur;
             p->_max_output_layout_count[0] = 0;
             p->set_flag(ExecutionFlags::MEMORY_CHANGED);
         }
     }
 #ifndef NDEBUG
-    // I-B5D
+    // the predecessors are consistent with the holder block after the decision point
     for (auto& d : _deps) {
         primitive_inst* p = d.first;
         if (p == nullptr || p->_outputs.empty() || !p->_outputs[0] || !cur) {
@@ -1904,19 +1904,19 @@ void primitive_inst::rebind_concat_slots(const memory::ptr& old_block) {
         }
         if (fused) {
             if (p->_impl_params->get_output_layout().is_static() && p->_impl_params->get_output_layout().count() > 0) {
-                OPENVINO_ASSERT(eng.is_the_same_buffer(*p->_outputs[0], *cur), "[GPU] P1-B-D I-B5D: fused holder ", id(), " predecessor ", p->id(),
+                OPENVINO_ASSERT(eng.is_the_same_buffer(*p->_outputs[0], *cur), "[GPU] in-place concat: fused holder ", id(), " predecessor ", p->id(),
                                 " is not bound to the holder block");
             }
         } else {
-            // I-B5D'(b): in a non-fused round no non-empty predecessor shares a buffer with the holder's current block (after the decision point)
+            // in a non-fused round no non-empty predecessor shares a buffer with the holder's current block (after the decision point)
             const auto& pl = p->_impl_params->get_output_layout();
             if (pl.is_static() && pl.count() > 0) {
-                OPENVINO_ASSERT(!eng.is_the_same_buffer(*p->_outputs[0], *cur), "[GPU] P1-B-D I-B5D'(b): non-empty predecessor ", p->id(),
+                OPENVINO_ASSERT(!eng.is_the_same_buffer(*p->_outputs[0], *cur), "[GPU] in-place concat: non-empty predecessor ", p->id(),
                                 " shares the block of the non-fused holder ", id());
             }
         }
         if (!fused && changed) {
-            OPENVINO_ASSERT(!(eng.is_the_same_buffer(*p->_outputs[0], *old_block) && p->_max_output_layout_count[0] > 0), "[GPU] P1-B-D I-B5D: predecessor ",
+            OPENVINO_ASSERT(!(eng.is_the_same_buffer(*p->_outputs[0], *old_block) && p->_max_output_layout_count[0] > 0), "[GPU] in-place concat: predecessor ",
                             p->id(), " of holder ", id(), " keeps the replaced holder block with a non-zero count");
         }
     }
@@ -2563,9 +2563,9 @@ void primitive_inst::do_runtime_in_place_concat() const {
         concat_inst->set_can_be_optimized(false);
         return;
     }
-    // P1-B-D: per-round enqueue marker (read by the A4 check of rebind_concat_slots). This is the decision point of the round: it runs in the prepare of the
+    // Per-round enqueue marker (read by the re-point check of rebind_concat_slots). This is the decision point of the round: it runs in the prepare of the
     // FIRST predecessor, before any predecessor of the round is enqueued (later predecessors return at the _update_shape_done_by_other check above), so a
-    // stale 'true' left by a round that was aborted by an exception (reset_flags() did not run) cannot make A4 fire for the next round.
+    // stale 'true' left by a round that was aborted by an exception (reset_flags() did not run) cannot make that check fire for the next round.
     if (concat_inst->is_dynamic_pool_class_holder()) {
         concat_inst->_enqueued_this_round = false;
         for (const auto& d : concat_inst->_deps) {
@@ -2617,7 +2617,7 @@ void primitive_inst::do_runtime_in_place_concat() const {
         // previously, we need to reset the paddings of its deps' output layouts to the natural
         // values.
 
-        // P1-B-D (B1): a predecessor of a promoted holder that is non-empty this round and still aliases the holder block (it was fused in an earlier
+        // A predecessor of a promoted holder that is non-empty this round and still aliases the holder block (it was fused in an earlier
         // round) must write into its OWN buffer now. Its runtime padding may be unchanged (only the dynamic mask), so nothing else triggers a realloc,
         // and the holder may move to another block later in this round. This runs in the first predecessor's prepare, before any predecessor of the
         // round is enqueued. Empty (SKIP) predecessors are re-pointed by rebind_concat_slots instead (null input memory is not relied on).
@@ -2631,7 +2631,7 @@ void primitive_inst::do_runtime_in_place_concat() const {
                 const auto& pl = p->_impl_params->get_output_layout();
                 if (pl.is_static() && pl.count() > 0 && eng.is_the_same_buffer(*p->_outputs[0], *concat_inst->_outputs[0])) {
                     GPU_DEBUG_TRACE_DETAIL << "[In place concat] " << p->id() << " aliases the holder block of the rejected concat: own buffer" << std::endl;
-                    OPENVINO_ASSERT(!p->_enqueued_this_round, "[GPU] P1-B-D: predecessor ", p->id(), " of holder ", concat_inst->id(),
+                    OPENVINO_ASSERT(!p->_enqueued_this_round, "[GPU] in-place concat: predecessor ", p->id(), " of holder ", concat_inst->id(),
                                     " was enqueued before the rejected-concat decision of this round");
                     p->clear_output_memory();
                     p->set_flag(ExecutionFlags::MEMORY_CHANGED);
@@ -2685,7 +2685,7 @@ void primitive_inst::do_runtime_in_place_concat() const {
     concat_inst->_impl_params->output_layouts[0] =
         concat_layout;  // TODO : Once this primitive_inst::can_be_optimized, consolidate it to impl_params->optimized
 
-    // P1-B-D (mirrored B1): a predecessor of a promoted holder that was last bound to its OWN buffer (a rejected round) and whose layout did not change
+    // Mirror case: a predecessor of a promoted holder that was last bound to its OWN buffer (a rejected round) and whose layout did not change
     // (the runtime padding is back to the same values, the buffer binding is not part of the layout) gets no flag from the padding update above and would
     // keep writing into its own buffer while the fused holder is read from the holder block. Drop the binding now, before any predecessor of the round is
     // enqueued (first predecessor's prepare): it takes the re-acquire path, realloc_outputs() binds it to the holder and triggers the holder allocation
@@ -2702,7 +2702,7 @@ void primitive_inst::do_runtime_in_place_concat() const {
             }
             if (!holder_mem || !eng.is_the_same_buffer(*p->_outputs[0], *holder_mem)) {
                 GPU_DEBUG_TRACE_DETAIL << "[In place concat] " << p->id() << " is not bound to the holder block of the accepted concat: re-acquire" << std::endl;
-                OPENVINO_ASSERT(!p->_enqueued_this_round, "[GPU] P1-B-D: predecessor ", p->id(), " of holder ", concat_inst->id(),
+                OPENVINO_ASSERT(!p->_enqueued_this_round, "[GPU] in-place concat: predecessor ", p->id(), " of holder ", concat_inst->id(),
                                 " was enqueued before the accepted-concat decision of this round");
                 p->clear_output_memory();
                 p->set_flag(ExecutionFlags::MEMORY_CHANGED);
@@ -3367,7 +3367,7 @@ primitive_inst::primitive_inst(network& network, const program_node& node, bool 
             allocate_memory = _mem_allocated = false;
         }
     }
-    // P1-B-S: a predecessor slot of a promoted in-place concat class never owns memory; the holder constructor (concatenation.cpp, build_deps)
+    // A predecessor slot of a promoted in-place concat class never owns memory; the holder constructor (concatenation.cpp, build_deps)
     // binds its buffer. Placed here (not in do_allocate_memory) because reorder/permute call the parent constructor directly.
     if (allocate_memory && allocation_route(node, 0, node.can_be_optimized()) == alloc_route::ZERO_ALLOC_MEMBER) {
         allocate_memory = _mem_allocated = false;
@@ -3716,7 +3716,7 @@ static bool user_requesting_mem_reuse_false(const program_node& node) {
 primitive_inst::alloc_route primitive_inst::allocation_route(const program_node& node, size_t port, bool runtime_cbo) {
     if (port == 0) {
         if (node.is_pool_class_root() && node.can_share_buffer() && !node.is_output()) {
-            // P1-B-D: the generator writes the flag on a dynamic node only for an in-place concat holder with both switches on
+            // the generator writes the flag on a dynamic node only for an in-place concat holder in the unified mode
             if (!node.is_dynamic() || node.is_type<concatenation>()) {
                 return alloc_route::POOL_AS_ROOT;
             }
@@ -3726,7 +3726,7 @@ primitive_inst::alloc_route primitive_inst::allocation_route(const program_node&
             return alloc_route::ZERO_ALLOC_MEMBER;
         }
     }
-    // identical to the pre-P1-B-S inline predicate of allocate_output
+    // the same predicate allocate_output used inline before the class routes existed
     if (!node.can_share_buffer() || runtime_cbo || node.is_output()) {
         return alloc_route::DIRECT;
     }
@@ -3839,21 +3839,21 @@ memory::ptr primitive_inst::allocate_output(engine& _engine,
     if (route == alloc_route::ZERO_ALLOC_MEMBER) {
         // Release builds: never reached by design; degrade to the pre-existing per-node behaviour instead of guessing. The degraded node
         // owns a private buffer that the holder constructor already replaced or will replace, so it is wasted memory, not wrong data.
-        GPU_DEBUG_LOG << "[P1-B-S] zero-allocation member " << node.id() << " reached allocate_output: falling back to the legacy route" << std::endl;
+        GPU_DEBUG_LOG << "[class route] zero-allocation member " << node.id() << " reached allocate_output: falling back to the legacy route" << std::endl;
         route = (!node.can_share_buffer() || impl_params.can_be_optimized() || node.is_output()) ? alloc_route::DIRECT : alloc_route::LEGACY_POOL;
     }
     if (route == alloc_route::POOL_AS_ROOT && node.is_dynamic() && !holder_layout_is_plain(impl_params.get_output_layout(idx))) {
-        // P1-B-D per-round gate: a fused holder with padding or in a blocked format has bytes nobody writes (I-B6D); a pool block could expose
+        // Per-round gate: a fused holder with padding or in a blocked format has bytes nobody writes; a pool block could expose
         // stale data of other users there. Only ever a downgrade (like the retained runtime_cbo predicate).
         route = alloc_route::DIRECT;
     }
 #ifndef NDEBUG
     if (route == alloc_route::POOL_AS_ROOT && node.is_dynamic()) {
-        OPENVINO_ASSERT(holder_layout_is_plain(impl_params.get_output_layout(idx)), "[GPU] P1-B-D I-B6D: pooled dynamic holder ", node.id(), " has padding or a blocked format");
+        OPENVINO_ASSERT(holder_layout_is_plain(impl_params.get_output_layout(idx)), "[GPU] pooled dynamic holder ", node.id(), " has padding or a blocked format");
     }
 #endif
     if (route == alloc_route::POOL_AS_ROOT) {
-        // P1-B-S: the holder of a promoted in-place concat class is the only pool user of the class (restrictions were merged by the class
+        // The holder of a promoted in-place concat class is the only pool user of the class (restrictions were merged by the class
         // level generator). Same call as the LEGACY_POOL branch below.
         return get_memory_from_pool(_engine, net_id, pool, node, layout, alloc_type, reusable_across_network, memory_dependencies, reset, curr_memory);
     }

@@ -72,7 +72,7 @@ struct check_result {
     bool ok() const { return message.empty(); }
 };
 
-// Phase 0.5b: the two building blocks of A2, shared with exec_axis (pure refactoring of check_exec_order, same semantics).
+// The two building blocks of the execution order check, shared with exec_axis (pure refactoring of check_exec_order, same semantics).
 // Processing order restricted to executable nodes (what network::_exec_order contains when nothing is postponed).
 inline std::vector<const program_node*> filtered_processing_order(const program::nodes_ordering& po) {
     std::vector<const program_node*> filtered;
@@ -84,7 +84,7 @@ inline std::vector<const program_node*> filtered_processing_order(const program:
     return filtered;
 }
 
-// Normalization (C4): every runtime-optimized concat is directly preceded, in dependency order, by its non-data dependencies,
+// Normalization: every runtime-optimized concat is directly preceded, in dependency order, by its non-data dependencies,
 // and no runtime concat optimization has to be cancelled.
 inline bool is_normalized(const std::vector<const program_node*>& filtered) {
     for (size_t i = 0; i < filtered.size(); ++i) {
