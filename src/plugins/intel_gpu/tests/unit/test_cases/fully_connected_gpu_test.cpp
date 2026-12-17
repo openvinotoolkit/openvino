@@ -2037,6 +2037,51 @@ TEST(fully_connected_gpu, bf_tiled_shape_agnostic_fp16_uses_limited_tile) {
     }
 }
 
+TEST(fully_connected_gpu, bf_tiled_compressed_capped_tile_handles_partial_batches) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_fp16) {
+        GTEST_SKIP() << "cl_khr_fp16 is not supported.";
+    }
+
+    const int ifm_num = 64;
+    const int ofm_num = 64;
+    const int scale_group_size = 32;
+    auto weights_mem = engine.allocate_memory({{ofm_num, ifm_num}, data_types::u4, format::bfyx});
+    auto scale_mem = engine.allocate_memory({{ofm_num, ifm_num / scale_group_size}, data_types::f16, format::bfyx});
+    set_values(weights_mem, std::vector<uint8_t>(static_cast<size_t>(ofm_num) * ifm_num / 2, 0x11));
+    set_values(scale_mem, std::vector<ov::float16>(static_cast<size_t>(ofm_num) * (ifm_num / scale_group_size), ov::float16(1.0f)));
+
+    for (const int batch_num : {5, 6, 7, 8}) {
+        SCOPED_TRACE(batch_num);
+        const layout dyn_in_layout(ov::PartialShape{-1, ifm_num}, data_types::f16, format::bfyx);
+        auto input_mem = engine.allocate_memory(layout(ov::PartialShape{batch_num, ifm_num}, data_types::f16, format::bfyx));
+        std::vector<ov::float16> input_data(static_cast<size_t>(batch_num) * ifm_num);
+        for (int b = 0; b < batch_num; ++b) {
+            std::fill_n(input_data.begin() + static_cast<size_t>(b) * ifm_num, ifm_num, ov::float16(b + 1.0f));
+        }
+        set_values(input_mem, input_data);
+
+        auto fc_prim = fully_connected("fc_prim", input_info("input"), "weights", "", "scale", "", data_types::f16, 2, 2);
+        fc_prim.decompression_zero_point_scalar = 0;
+        topology topo(input_layout("input", dyn_in_layout), data("weights", weights_mem), data("scale", scale_mem), fc_prim);
+
+        network test_net(engine, topo, make_forced_fc_config(engine, "fully_connected_gpu_bf_tiled", true, true, 0));
+        network ref_net(engine, topo, make_forced_fc_config(engine, "fully_connected_gpu_bfyx_ref", false, true, 0));
+        test_net.set_input_data("input", input_mem);
+        ref_net.set_input_data("input", input_mem);
+        auto test_out = test_net.execute().at("fc_prim").get_memory();
+        auto ref_out = ref_net.execute().at("fc_prim").get_memory();
+
+        auto fc_inst = test_net.get_primitive("fc_prim");
+        ASSERT_NE(fc_inst, nullptr);
+        const int expected_tile_b = engine.get_device_info().supports_immad ? 8 : 4;
+        EXPECT_TRUE(
+            kernel_source_has_all_defines(*fc_inst, {"#define DYNAMIC_QUANTIZE 0", "#define USE_SLM 0", "#define TILE_B " + std::to_string(expected_tile_b)}))
+            << "batch=" << batch_num << " selected TILE_B " << expected_tile_b;
+        compare_fc_memory_near<ov::float16>(test_out, ref_out, static_cast<size_t>(batch_num) * ofm_num, 5e-2f);
+    }
+}
+
 TEST(fully_connected_gpu, bf_tiled_shape_agnostic_dynamic_quantize_uses_scale_aware_tile) {
     auto& engine = get_test_engine();
     if (!engine.get_device_info().supports_fp16) {
@@ -2077,6 +2122,7 @@ TEST(fully_connected_gpu, bf_tiled_shape_agnostic_dynamic_quantize_uses_scale_aw
         const int expected_tile_b = engine.get_device_info().supports_immad || scale_group_size < 128 ? 8 : 4;
         EXPECT_TRUE(kernel_source_has_all_defines(*fc_inst,
                                                   {"#define DYNAMIC_QUANTIZE 1",
+                                                   "#define USE_SLM 0",
                                                    "#define QUANTIZE_GROUP_SIZE 32",
                                                    "#define DECOMPRESSION_SCALE_GROUP_SIZE " + std::to_string(scale_group_size),
                                                    "#define TILE_B " + std::to_string(expected_tile_b)}))
@@ -2145,6 +2191,11 @@ TEST(fully_connected_gpu, bf_tiled_compressed_post_op_scale_large_k_accumulation
         auto fc_inst = test_net.get_primitive("fc_prim");
         const auto kernels = fc_inst->get_impl()->get_kernels_dump_info(*fc_inst->get_impl_params()).get_entries();
         ASSERT_NE(kernels.find(tc.impl_name), std::string::npos) << "Executed kernels: " << kernels;
+        if (tc.impl_name == "fully_connected_gpu_bf_tiled_dyn_b") {
+            const int expected_max_tile_b = engine.get_device_info().supports_immad ? 8 : 4;
+            EXPECT_TRUE(kernel_source_has_all_defines(*fc_inst, {"#define DYN_B_MAX_TILE_B " + std::to_string(expected_max_tile_b)}))
+                << "DynB selected DYN_B_MAX_TILE_B " << expected_max_tile_b;
+        }
 
         cldnn::mem_lock<ov::float16, mem_lock_type::read> out_ptr(test_out, get_test_stream());
         const size_t expected_count = static_cast<size_t>(tc.batch_num) * ofm_num;

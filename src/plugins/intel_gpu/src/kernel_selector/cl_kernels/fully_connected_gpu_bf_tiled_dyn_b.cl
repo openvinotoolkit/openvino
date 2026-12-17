@@ -125,8 +125,8 @@
 #define INPUT_ELEMENTS_COUNT IFM_SIZE
 
 // =====================================================================
-// Generate 8 tile variants (FORCED_TILE_B = 1..8)
-// Each variant is a clean function with NO batch-tail bounds checking.
+// Generate enabled tile variants. Each variant is a clean function with no
+// batch-tail bounds checking.
 // =====================================================================
 #pragma disable_includes_optimization
 
@@ -146,6 +146,7 @@
 #include "include/fully_connected_gpu_bf_tiled_dyn_b_core.cl"
 #undef FORCED_TILE_B
 
+#if DYN_B_MAX_TILE_B > 4
 #define FORCED_TILE_B 5
 #include "include/fully_connected_gpu_bf_tiled_dyn_b_core.cl"
 #undef FORCED_TILE_B
@@ -161,6 +162,7 @@
 #define FORCED_TILE_B 8
 #include "include/fully_connected_gpu_bf_tiled_dyn_b_core.cl"
 #undef FORCED_TILE_B
+#endif
 
 #pragma enable_includes_optimization
 
@@ -274,10 +276,12 @@ KERNEL(fc_bf_tiled_dyn_b)(
             case 2: FUNC_CALL(fc_dyn_b_tile2)(out_b, out_f, DYN_B_DISPATCH_ARGS); break;
             case 3: FUNC_CALL(fc_dyn_b_tile3)(out_b, out_f, DYN_B_DISPATCH_ARGS); break;
             case 4: FUNC_CALL(fc_dyn_b_tile4)(out_b, out_f, DYN_B_DISPATCH_ARGS); break;
+#if DYN_B_MAX_TILE_B > 4
             case 5: FUNC_CALL(fc_dyn_b_tile5)(out_b, out_f, DYN_B_DISPATCH_ARGS); break;
             case 6: FUNC_CALL(fc_dyn_b_tile6)(out_b, out_f, DYN_B_DISPATCH_ARGS); break;
             case 7: FUNC_CALL(fc_dyn_b_tile7)(out_b, out_f, DYN_B_DISPATCH_ARGS); break;
             case 8: FUNC_CALL(fc_dyn_b_tile8)(out_b, out_f, DYN_B_DISPATCH_ARGS); break;
+#endif
         }
         return;
     }
@@ -290,9 +294,11 @@ KERNEL(fc_bf_tiled_dyn_b)(
             case 2: FUNC_CALL(fc_dyn_b_tile2)(out_b, out_f, DYN_B_DISPATCH_ARGS); break;
             case 3: FUNC_CALL(fc_dyn_b_tile3)(out_b, out_f, DYN_B_DISPATCH_ARGS); break;
             case 4: FUNC_CALL(fc_dyn_b_tile4)(out_b, out_f, DYN_B_DISPATCH_ARGS); break;
+#if DYN_B_MAX_TILE_B > 4
             case 5: FUNC_CALL(fc_dyn_b_tile5)(out_b, out_f, DYN_B_DISPATCH_ARGS); break;
             case 6: FUNC_CALL(fc_dyn_b_tile6)(out_b, out_f, DYN_B_DISPATCH_ARGS); break;
             case 7: FUNC_CALL(fc_dyn_b_tile7)(out_b, out_f, DYN_B_DISPATCH_ARGS); break;
+#endif
         }
     }
     // batch_tile > main_tiles + (tail>0): no work (excess work-items)

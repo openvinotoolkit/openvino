@@ -207,7 +207,7 @@ FullyConnected_bf_tiled_dyn_b::DispatchData FullyConnected_bf_tiled_dyn_b::SetDe
     auto dispatchData = Parent::SetDefault(params);
     auto tparams = GetTuneParams(params);
 
-    const size_t max_tile_b = should_limit_fp16_tile_b(params) ? 4 : 8;
+    const size_t max_tile_b = get_max_tile_b(params);
     auto bf_size = get_output_aligned_bf_size(params, false);
     size_t batch = bf_size.first;
     size_t tile_b = (batch > 0) ? SelectTileB(batch, max_tile_b) : max_tile_b;
@@ -295,13 +295,14 @@ JitConstants FullyConnected_bf_tiled_dyn_b::GetJitConstants(const fully_connecte
         jit.AddConstant(MakeJitConstant("DECOMPRESSION_SCALE_POST_OP", 1));
     }
 
+    const size_t max_tile_b = get_max_tile_b(params);
     jit.AddConstant(MakeJitConstant("DYNAMIC_QUANTIZE", 0));
     jit.AddConstant(MakeJitConstant("IFM_SIZE", get_input_bf_size(params).second));
     jit.AddConstant(MakeJitConstant("SIMD", simd));
-    jit.AddConstant(MakeJitConstant("DYN_B_MAX_TILE_B", should_limit_fp16_tile_b(params) ? 4 : 8));
+    jit.AddConstant(MakeJitConstant("DYN_B_MAX_TILE_B", max_tile_b));
 
-    // TILE_B is not used directly in the kernel dispatch,
-    // but needed for CONST_LOOP unroll generation (max tile = 8).
+    // TILE_B is not used directly in kernel dispatch, but remains available to
+    // the generated loop macros for the largest enabled tile.
     jit.AddConstant(MakeJitConstant("TILE_OFM", dispatchData.tile_n));
     jit.AddConstant(MakeJitConstant("TILE_IFM", dispatchData.tile_mk));
     jit.AddConstant(MakeJitConstant("TILE_K", dispatchData.tile_nk));
@@ -310,8 +311,7 @@ JitConstants FullyConnected_bf_tiled_dyn_b::GetJitConstants(const fully_connecte
     jit.AddConstant(MakeJitConstant("DISPATCH_BSV", dispatchData.tile_ms));
     jit.AddConstant(MakeJitConstant("DISPATCH_FSV", dispatchData.tile_ns));
 
-    // Generate CONST_LOOP macros up to max FORCED_TILE_B = 8
-    jit.Merge(MakeConstantLoopUnrollJitConstants(8));
+    jit.Merge(MakeConstantLoopUnrollJitConstants(max_tile_b));
 
     bool realign_fp16_offset = params.inputs[0].GetDType() == Datatype::F16 && params.inputs[0].GetFirstElementOffset() % 2 != 0;
     jit.AddConstant(MakeJitConstant("REALIGN_FP16_OFFSET", realign_fp16_offset));

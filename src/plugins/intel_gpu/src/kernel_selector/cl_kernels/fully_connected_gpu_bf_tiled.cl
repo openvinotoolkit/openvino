@@ -1697,6 +1697,8 @@ KERNEL(fc)(
             , FUSED_OPS_ARGS
         #endif
         );
+// Forced M-row helpers require one launch tile; larger batches use the guarded default path.
+#if TILE_B >= 5
     } else if (batch_size == 5) {
         FUNC_CALL(fc_bf_tiled_kernel_forced_tile_b5)(
             OPTIONAL_SHAPE_INFO_TENSOR
@@ -1754,6 +1756,7 @@ KERNEL(fc)(
             , FUSED_OPS_ARGS
         #endif
         );
+#endif
     } else {
         #if USE_SLM && DYNAMIC_QUANTIZE
             FUNC_CALL(fc_bf_tiled_kernel_dyn_quan)(
