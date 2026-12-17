@@ -263,14 +263,31 @@ Recurring subgraph shapes (compressed weights, dequantization chains, MLP blocks
 
 ### Repeated branches with a shared input
 
-Use [`pattern::match_repeated_branches`](../include/transformations/utils/match_repeated_branches.hpp) when several
-branches match the same pattern and consume the same graph output. Describe one branch, e.g.
-`ReduceSum(Multiply(data_m, weight_m))`, and pass the model with `data_m` as the anchor. The helper tries the pattern at
-every node of the model and groups the matches by the exact output (node and port) bound to `data_m`. Each match keeps its
-own captures, so every branch can have a different weight; unrelated consumers of the shared output are ignored.
-Constrain the other inputs of the anchor's consumer (here `weight_m = wrap_const()`): inputs of commutative ops are matched
-in any order, so with two `any_input()` labels the anchor may bind to the weight.
-The helper does not modify the graph: the pass checks the groups and rewrites each of them once, so it is a `ModelPass`.
+Use [`pattern::match_repeated_branches`](../include/transformations/utils/match_repeated_branches.hpp) inside a
+`MatcherPass` callback when several branches match the same pattern and consume the same graph output. The matcher
+describes one branch, e.g. `ReduceSum(Multiply(data_m, weight_m))`; `data_m` is the anchor:
+
+```cpp
+matcher_pass_callback callback = [=](pattern::Matcher& m) {
+    const auto matches = pattern::match_repeated_branches(m, sum_m, data_m);
+    if (matches.size() < 2)
+        return false;
+
+    // Rewrite every branch using its own captures, e.g. weight_m.
+    for (const auto& match : matches)
+        replace_branch(match);
+    return true;
+};
+```
+
+The helper includes the current match and traverses consumers reachable from its anchor output up to the branch
+pattern's maximum depth, testing each output against the branch pattern with the anchor pre-bound. Matches are therefore
+grouped by the exact output (node and port); each match keeps its own captures, so every branch can have a different
+weight. The helper only matches and does not modify the graph. The callback should rewrite all returned branches
+together so the `GraphRewrite` pass does not process the same group again.
+
+Constrain the other inputs of the anchor's consumer (here `weight_m = wrap_const()`): inputs of commutative ops are
+matched in any order, so with two `any_input()` labels the anchor may bind to the weight.
 
 ## Writing the callback
 

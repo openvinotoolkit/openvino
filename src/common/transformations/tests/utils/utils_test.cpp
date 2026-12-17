@@ -6,20 +6,25 @@
 
 #include <gtest/gtest.h>
 
-#include <map>
+#include <algorithm>
 #include <memory>
 #include <queue>
 #include <string>
 
+#include "openvino/core/graph_util.hpp"
 #include "openvino/core/model.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/op/reduce_mean.hpp"
 #include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/relu.hpp"
 #include "openvino/op/sigmoid.hpp"
 #include "openvino/op/split.hpp"
 #include "openvino/op/tanh.hpp"
 #include "openvino/opsets/opset4_decl.hpp"
+#include "openvino/pass/graph_rewrite.hpp"
+#include "openvino/pass/manager.hpp"
+#include "openvino/pass/matcher_pass.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "transformations/utils/match_repeated_branches.hpp"
 
@@ -99,16 +104,109 @@ TEST(TransformationTests, HasOpWithTypeHelper) {
 }
 
 namespace {
-const ov::pass::pattern::RepeatedBranches* find_group(const std::vector<ov::pass::pattern::RepeatedBranches>& groups,
-                                                      const Output<Node>& anchor) {
-    for (const auto& group : groups) {
-        if (group.anchor == anchor) {
-            return &group;
-        }
-    }
-    return nullptr;
-}
+struct RepeatedBranchesPassState {
+    size_t callback_count = 0;
+    std::vector<size_t> group_sizes;
+};
 }  // namespace
+
+class RepeatedBranchesMatcherPass : public ov::pass::MatcherPass {
+public:
+    OPENVINO_MATCHER_PASS_RTTI("RepeatedBranchesMatcherPass");
+
+    explicit RepeatedBranchesMatcherPass(const std::shared_ptr<RepeatedBranchesPassState>& state) {
+        using namespace ov::pass::pattern;
+
+        const auto data_m = any_input();
+        const auto weight_m = wrap_const();
+        const auto axis_m = any_input();
+        const auto multiply_m = wrap_type<ov::op::v1::Multiply>({data_m, weight_m});
+        const auto sum_m = wrap_type<ov::op::v1::ReduceSum>({multiply_m, axis_m});
+
+        matcher_pass_callback callback = [=](Matcher& matcher) {
+            ++state->callback_count;
+            const auto matches = match_repeated_branches(matcher, sum_m, data_m);
+            state->group_sizes.push_back(matches.size());
+            if (matches.size() < 2) {
+                return false;
+            }
+
+            for (const auto& match : matches) {
+                const auto sum = match.at(sum_m).get_node_shared_ptr();
+                const auto mean = std::make_shared<ov::op::v1::ReduceMean>(match.at(multiply_m), match.at(axis_m));
+                ov::replace_node(sum, mean);
+            }
+            return true;
+        };
+        register_matcher(std::make_shared<Matcher>(sum_m, "RepeatedBranchesMatcherPass"), callback);
+    }
+};
+
+TEST(TransformationTests, MatchRepeatedBranchesInMatcherPass) {
+    const auto data = std::make_shared<ov::op::v0::Parameter>(element::f32, Shape{2});
+    const auto other = std::make_shared<ov::op::v0::Parameter>(element::f32, Shape{2});
+    const auto w0 = ov::op::v0::Constant::create(element::f32, Shape{2}, {1.f, 2.f});
+    const auto w1 = ov::op::v0::Constant::create(element::f32, Shape{2}, {3.f, 4.f});
+    const auto w2 = ov::op::v0::Constant::create(element::f32, Shape{2}, {5.f, 6.f});
+    const auto w3 = ov::op::v0::Constant::create(element::f32, Shape{2}, {7.f, 8.f});
+    const auto axis = ov::op::v0::Constant::create(element::i64, Shape{}, {0});
+    const auto make_sum = [&](const Output<Node>& input, const std::shared_ptr<Node>& weight) {
+        return std::make_shared<ov::op::v1::ReduceSum>(std::make_shared<ov::op::v1::Multiply>(input, weight), axis);
+    };
+    const auto model = std::make_shared<Model>(OutputVector{make_sum(data, w0),
+                                                            make_sum(data, w1),
+                                                            make_sum(data, w2),
+                                                            make_sum(other, w3),
+                                                            std::make_shared<ov::op::v0::Relu>(data)},
+                                               ParameterVector{data, other});
+
+    auto state = std::make_shared<RepeatedBranchesPassState>();
+    ov::pass::Manager manager;
+    manager.register_pass<ov::pass::GraphRewrite>()->add_matcher<RepeatedBranchesMatcherPass>(state);
+    EXPECT_TRUE(manager.run_passes(model));
+
+    EXPECT_EQ(state->callback_count, 2);
+    ASSERT_EQ(state->group_sizes.size(), 2);
+    std::sort(state->group_sizes.begin(), state->group_sizes.end());
+    EXPECT_EQ(state->group_sizes[0], 1);
+    EXPECT_EQ(state->group_sizes[1], 3);
+
+    size_t reduce_sums = 0;
+    size_t reduce_means = 0;
+    for (const auto& node : model->get_ordered_ops()) {
+        reduce_sums += ov::is_type<ov::op::v1::ReduceSum>(node);
+        reduce_means += ov::is_type<ov::op::v1::ReduceMean>(node);
+    }
+    EXPECT_EQ(reduce_sums, 1);
+    EXPECT_EQ(reduce_means, 3);
+}
+
+TEST(TransformationTests, MatchRepeatedBranchesDistinguishesOutputPorts) {
+    using namespace ov::pass::pattern;
+
+    const auto data = std::make_shared<ov::op::v0::Parameter>(element::f32, Shape{4});
+    const auto axis = ov::op::v0::Constant::create(element::i64, Shape{}, {0});
+    const auto split = std::make_shared<ov::op::v1::Split>(data, axis, 2);
+    const auto w = ov::op::v0::Constant::create(element::f32, Shape{2}, {1.f, 2.f});
+    const auto mul0 = std::make_shared<ov::op::v1::Multiply>(split->output(0), w);
+    const auto mul1 = std::make_shared<ov::op::v1::Multiply>(split->output(1), w);
+    const auto data_m = wrap_type<ov::op::v1::Split>();
+    const auto mul_m = wrap_type<ov::op::v1::Multiply>({data_m, any_input()});
+
+    Matcher matcher0(mul_m, "MatchRepeatedBranchesPort0");
+    ASSERT_TRUE(matcher0.match(mul0->output(0)));
+    const auto matches0 = match_repeated_branches(matcher0, mul_m, data_m);
+    ASSERT_EQ(matches0.size(), 1);
+    EXPECT_EQ(matches0[0].at(mul_m), mul0->output(0));
+    EXPECT_EQ(matches0[0].at(data_m), split->output(0));
+
+    Matcher matcher1(mul_m, "MatchRepeatedBranchesPort1");
+    ASSERT_TRUE(matcher1.match(mul1->output(0)));
+    const auto matches1 = match_repeated_branches(matcher1, mul_m, data_m);
+    ASSERT_EQ(matches1.size(), 1);
+    EXPECT_EQ(matches1[0].at(mul_m), mul1->output(0));
+    EXPECT_EQ(matches1[0].at(data_m), split->output(1));
+}
 
 TEST(TransformationTests, MatchRepeatedBranchesGroupsBySharedInput) {
     using namespace ov::pass::pattern;
@@ -122,56 +220,21 @@ TEST(TransformationTests, MatchRepeatedBranchesGroupsBySharedInput) {
     const auto sum0 = std::make_shared<ov::op::v1::ReduceSum>(std::make_shared<ov::op::v1::Multiply>(data, w0), axis);
     const auto sum1 = std::make_shared<ov::op::v1::ReduceSum>(std::make_shared<ov::op::v1::Multiply>(w1, data), axis);
     const auto sum2 = std::make_shared<ov::op::v1::ReduceSum>(std::make_shared<ov::op::v1::Multiply>(other, w2), axis);
-    const auto relu = std::make_shared<ov::op::v0::Relu>(data);
-    const auto model = std::make_shared<Model>(OutputVector{sum0, sum1, sum2, relu}, ParameterVector{data, other});
+    const auto model = std::make_shared<Model>(OutputVector{sum0, sum1, sum2}, ParameterVector{data, other});
 
-    // Weights are constants: otherwise the anchor of commutative Multiply(w1, data) would bind to w1
     const auto data_m = any_input();
     const auto weight_m = wrap_const();
     const auto sum_m =
         wrap_type<ov::op::v1::ReduceSum>({wrap_type<ov::op::v1::Multiply>({data_m, weight_m}), any_input()});
+    Matcher matcher(sum_m, "MatchRepeatedBranchesGroupsBySharedInput");
+    ASSERT_TRUE(matcher.match(sum0->output(0)));
 
-    const auto groups = match_repeated_branches(model, sum_m, data_m);
-    ASSERT_EQ(groups.size(), 2);
-
-    const auto data_group = find_group(groups, data);
-    ASSERT_NE(data_group, nullptr);
-    ASSERT_EQ(data_group->matches.size(), 2);
-    std::map<Output<Node>, Output<Node>> weight_by_sum;
-    for (const auto& match : data_group->matches) {
-        weight_by_sum[match.at(sum_m)] = match.at(weight_m);
-    }
-    EXPECT_EQ(weight_by_sum.at(sum0), w0->output(0));
-    EXPECT_EQ(weight_by_sum.at(sum1), w1->output(0));
-
-    const auto other_group = find_group(groups, other);
-    ASSERT_NE(other_group, nullptr);
-    ASSERT_EQ(other_group->matches.size(), 1);
-    EXPECT_EQ(other_group->matches[0].at(sum_m), sum2->output(0));
-}
-
-TEST(TransformationTests, MatchRepeatedBranchesDistinguishesOutputPorts) {
-    using namespace ov::pass::pattern;
-
-    const auto data = std::make_shared<ov::op::v0::Parameter>(element::f32, Shape{4});
-    const auto axis = ov::op::v0::Constant::create(element::i64, Shape{}, {0});
-    const auto split = std::make_shared<ov::op::v1::Split>(data, axis, 2);
-    const auto w = ov::op::v0::Constant::create(element::f32, Shape{2}, {1.f, 2.f});
-    const auto mul0 = std::make_shared<ov::op::v1::Multiply>(split->output(0), w);
-    const auto mul1 = std::make_shared<ov::op::v1::Multiply>(split->output(1), w);
-    const auto model = std::make_shared<Model>(OutputVector{mul0, mul1}, ParameterVector{data});
-
-    const auto data_m = wrap_type<ov::op::v1::Split>();
-    const auto mul_m = wrap_type<ov::op::v1::Multiply>({data_m, any_input()});
-    const auto groups = match_repeated_branches(model, mul_m, data_m);
-    ASSERT_EQ(groups.size(), 2);
-
-    const auto port0 = find_group(groups, split->output(0));
-    const auto port1 = find_group(groups, split->output(1));
-    ASSERT_NE(port0, nullptr);
-    ASSERT_NE(port1, nullptr);
-    ASSERT_EQ(port0->matches.size(), 1);
-    ASSERT_EQ(port1->matches.size(), 1);
-    EXPECT_EQ(port0->matches[0].at(mul_m), mul0->output(0));
-    EXPECT_EQ(port1->matches[0].at(mul_m), mul1->output(0));
+    const auto matches = match_repeated_branches(matcher, sum_m, data_m);
+    ASSERT_EQ(matches.size(), 2);
+    EXPECT_EQ(matches[0].at(sum_m), sum0->output(0));
+    EXPECT_EQ(matches[1].at(sum_m), sum1->output(0));
+    EXPECT_EQ(matches[0].at(data_m), data);
+    EXPECT_EQ(matches[1].at(data_m), data);
+    EXPECT_EQ(matches[0].at(weight_m), w0->output(0));
+    EXPECT_EQ(matches[1].at(weight_m), w1->output(0));
 }
