@@ -64,7 +64,7 @@ ov::pass::ConvertInterpolate11ToInterpolate4::ConvertInterpolate11ToInterpolate4
 
     const auto interpolate_v11_pattern = ov::pass::pattern::wrap_type<v11::Interpolate>();
 
-    const matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    const matcher_pass_callback callback = [=, this](Matcher& m) {
         const auto v4_compatible_interpolation_mode = [](const op::util::InterpolateBase::InterpolateMode mode) {
             constexpr std::array<op::util::InterpolateBase::InterpolateMode, 4> allowed_modes = {
                 op::util::InterpolateBase::InterpolateMode::NEAREST,

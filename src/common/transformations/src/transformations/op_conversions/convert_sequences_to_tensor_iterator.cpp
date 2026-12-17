@@ -356,7 +356,7 @@ ConvertRNNSequenceToTensorIterator::ConvertRNNSequenceToTensorIterator() {
     auto B_m = pattern::any_input();
     auto rnn_seq = pattern::wrap_type<v5::RNNSequence>({X_m, H_t_m, seq_lengths_m, W_m, R_m, B_m});
 
-    matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
+    matcher_pass_callback callback = [=, this](pattern::Matcher& m) {
         auto sequence = ov::as_type_ptr<v5::RNNSequence>(m.get_match_root());
 
         // Bidirectional Sequence op should be decomposed to Reverse + Forward
@@ -399,7 +399,7 @@ ConvertGRUSequenceToTensorIterator::ConvertGRUSequenceToTensorIterator() {
     auto B_m = pattern::any_input();
     auto gru_seq = pattern::wrap_type<v5::GRUSequence>({X_m, H_t_m, seq_lengths_m, W_m, R_m, B_m});
 
-    matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
+    matcher_pass_callback callback = [=, this](pattern::Matcher& m) {
         auto sequence = ov::as_type_ptr<v5::GRUSequence>(m.get_match_root());
 
         // Bidirectional Sequence op should be decomposed to Reverse + Forward
@@ -443,7 +443,7 @@ ConvertLSTMSequenceToTensorIterator::ConvertLSTMSequenceToTensorIterator() {
     auto B_m = pattern::any_input();
     auto lstm_seq = pattern::wrap_type<v5::LSTMSequence>({X_m, H_t_m, C_t_m, seq_lengths_m, W_m, R_m, B_m});
 
-    matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
+    matcher_pass_callback callback = [=, this](pattern::Matcher& m) {
         auto sequence = ov::as_type_ptr<v5::LSTMSequence>(m.get_match_root());
 
         // Bidirectional Sequence op should be decomposed to Reverse + Forward
