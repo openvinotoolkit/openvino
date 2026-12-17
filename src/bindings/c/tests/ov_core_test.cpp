@@ -722,12 +722,6 @@ TEST_P(ov_core_test, ov_core_import_model_props_invalid_args) {
         ov_core_import_model_props(core, content, sizeof(content), device_name.c_str(), 0, nullptr, nullptr));
     OV_EXPECT_NOT_OK(
         ov_core_import_model_props(core, content, sizeof(content), device_name.c_str(), 1, nullptr, &compiled_model));
-
-    // A provider without the open callback must be rejected before reaching the plugin.
-    ov_file_handle_provider_t provider{nullptr, nullptr};
-    ov_property_t props[] = {{ov_property_key_npuw_weights_handle_provider, &provider}};
-    OV_EXPECT_NOT_OK(
-        ov_core_import_model_props(core, content, sizeof(content), device_name.c_str(), 1, props, &compiled_model));
     EXPECT_EQ(nullptr, compiled_model);
     ov_core_free(core);
 }

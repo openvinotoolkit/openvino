@@ -599,7 +599,7 @@ This struct represents OpenVINO entity and allows you to manipulate with plugins
                      const ov_property_t* properties,
                      ov_compiled_model_t** compiled_model);`
 
-  - Description: Imports a compiled model from the previously exported one, passing import-time properties as an array of `ov_property_t`. For example, `ov_property_key_npuw_weights_handle_provider` takes a pointer to `ov_file_handle_provider_t` that supplies the weights file handle of a weightless model. The library takes ownership of every handle returned by `open` and may call it many times and from any thread while the compiled model lives, so `open` and `user_data` must stay valid and thread-safe for that time. The `content` buffer is referenced, not copied, and must stay valid and unmodified until the compiled model is freed.
+  - Description: Imports a compiled model from the previously exported one, passing import-time properties as an array of `ov_property_t`. The `content` buffer is referenced, not copied, and must stay valid and unmodified until the compiled model is freed.
   - Parameters:
     - `core` -  A pointer `ov_core_t` instance.
     - `content` - A pointer to content of the exported model.
