@@ -157,3 +157,32 @@ TEST(ZeroMemTypesPurposeTests, PurposeToString) {
     // out of range values must not crash the logger
     EXPECT_STREQ(memory_purpose_to_string(static_cast<memory_purpose>(255)), "unknown");
 }
+
+TEST_F(ZeroMemTypesTests, SetTypeAndShapeReplacesTheShapeOnly) {
+    auto name = AllocationName::make(name_origin::weightless_init, "inputs", ov::element::u8, ov::Shape{4096}, 3);
+    name.set_type_and_shape(ov::element::u8, ov::Shape{8192});
+    EXPECT_EQ(name.str(), "weightless_init:inputs:u8[8192]#3");
+
+    auto without_index = AllocationName::make(name_origin::port, "input", ov::element::f32, ov::Shape{1, 3});
+    without_index.set_type_and_shape(ov::element::f16, ov::Shape{});
+    EXPECT_EQ(without_index.str(), "port:input:f16[]");
+}
+
+TEST_F(ZeroMemTypesTests, SetTypeAndShapeKeepsTheNamesWithoutThem) {
+    auto label_only = AllocationName::make(name_origin::other, "user_buffer", 2);
+    label_only.set_type_and_shape(ov::element::f32, ov::Shape{4});
+    EXPECT_EQ(label_only.str(), "other:user_buffer#2");
+
+    AllocationName default_name;
+    default_name.set_type_and_shape(ov::element::f32, ov::Shape{4});
+    EXPECT_EQ(default_name.str(), "other:-");
+
+    AllocationName empty_name;
+    {
+        ov::test::utils::LoggerLevelGuard warning_level_guard(ov::log::Level::WARNING);
+        empty_name = AllocationName::make(name_origin::port, "label", ov::element::f32, ov::Shape{1});
+    }
+    ASSERT_TRUE(empty_name.empty());
+    empty_name.set_type_and_shape(ov::element::f32, ov::Shape{4});
+    EXPECT_TRUE(empty_name.empty());
+}

@@ -135,6 +135,23 @@ AllocationName AllocationName::make(const name_origin origin,
     return AllocationName(std::move(name));
 }
 
+void AllocationName::set_type_and_shape(const ov::element::Type& type, const ov::Shape& shape) {
+    // the label never contains ':' or '#', so the type starts at the second ':' and the index at the '#' after it
+    const size_t origin_end = _value.find(':');
+    const size_t type_start = origin_end == std::string::npos ? std::string::npos : _value.find(':', origin_end + 1);
+    if (type_start == std::string::npos) {
+        return;
+    }
+
+    const size_t index_start = _value.find('#', type_start);
+    std::string name = _value.substr(0, type_start);
+    append_type_and_shape(name, type, shape);
+    if (index_start != std::string::npos) {
+        name.append(_value, index_start, std::string::npos);
+    }
+    _value = std::move(name);
+}
+
 const std::string& AllocationName::str() const {
     return _value;
 }

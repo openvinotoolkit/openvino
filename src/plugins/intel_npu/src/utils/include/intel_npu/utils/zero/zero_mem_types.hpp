@@ -78,6 +78,12 @@ public:
                                const ov::Shape& shape,
                                std::optional<size_t> index = std::nullopt);
 
+    /**
+     * @brief Replaces the type and the shape of a name which has them, so the name follows a tensor that is
+     * reallocated with a new shape. An empty name and a name without a type and a shape are left unchanged.
+     */
+    void set_type_and_shape(const ov::element::Type& type, const ov::Shape& shape);
+
     const std::string& str() const;
 
     /**
