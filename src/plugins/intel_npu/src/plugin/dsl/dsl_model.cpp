@@ -4,14 +4,19 @@
 
 #include "dsl/dsl_model.hpp"
 
+#include <cstdlib>
+
 namespace intel_npu::dsl {
 
-DslModel::DslModel(std::shared_ptr<const RunnerLib> lib, const std::string& path, const std::string& package, ov::ICore* core)
+DslModel::DslModel(std::shared_ptr<const RunnerLib> lib,
+                   const std::string& path,
+                   const std::string& package,
+                   ov::ICore* core)
     : m_lib(std::move(lib)) {
     const auto& api = m_lib->api();
     char err[1024] = {};
 
-    // the library opens the package directory or bundle itself and keeps it mapped while the model and its runners live
+    // the runner opens the package directory itself and keeps its manifest while the model and its runners live
     npudsl_model* manifest = nullptr;
     if (api.model_open(path.c_str(), package.c_str(), &manifest, err, sizeof(err)) != NPUDSL_OK) {
         OPENVINO_THROW("DSL: ", path, ": ", err);
@@ -25,6 +30,12 @@ DslModel::DslModel(std::shared_ptr<const RunnerLib> lib, const std::string& path
         DeviceSpec spec;
         spec.deviceKey = m_info.device_key;
         spec.tiles = m_info.tiles;
+        spec.shavesPerTile = m_info.shaves_per_tile;
+        spec.scratchBytes = m_info.cmx_budget_bytes;
+        // Spike: the barriers the kernels program themselves come from the environment until the manifest states them
+        if (const char* barriers = std::getenv("DSL_KERNEL_BARRIERS")) {
+            spec.compilerBarriers = static_cast<std::uint32_t>(std::stoul(barriers));
+        }
         spec.core = core;
         m_device = std::make_unique<DslDevice>(std::move(spec));
 
@@ -34,7 +45,7 @@ DslModel::DslModel(std::shared_ptr<const RunnerLib> lib, const std::string& path
         if (api.runner_create(manifest, &options, &m_handle, err, sizeof(err)) != NPUDSL_OK) {
             OPENVINO_THROW("DSL: cannot create the runner for '", m_info.name, "': ", err);
         }
-        checkRunner(*m_lib, m_handle, api.runner_load_package(m_handle, nullptr), "load the weights");
+        checkRunner(*m_lib, m_handle, api.runner_load_package(m_handle, path.c_str()), "load the weights");
     } catch (...) {
         api.model_free(manifest);
         if (m_handle) {

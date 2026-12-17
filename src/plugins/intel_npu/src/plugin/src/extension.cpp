@@ -12,6 +12,13 @@
 #include "ov_ops/rms.hpp"
 #include "ov_ops/rotary_positional_embeddings.hpp"
 
+#ifdef ENABLE_INTEL_NPU_DSL
+#    include "dsl/kernel_op.hpp"
+#    define NPU_DSL_EXTENSION OP_EXTENSION(intel_npu::dsl::DslKernel)
+#else
+#    define NPU_DSL_EXTENSION
+#endif
+
 #define OP_EXTENSION(NAME) std::make_shared<ov::OpExtension<NAME>>(),
 
 #define NPU_SUPPORTED_EXTENSIONS                        \
@@ -20,6 +27,7 @@
     OP_EXTENSION(ov::op::internal::GroupQueryAttention) \
     OP_EXTENSION(ov::op::internal::DynamicQuantize)     \
     OP_EXTENSION(ov::op::internal::MOECompressed)       \
-    OP_EXTENSION(ov::intel_npu::op::FlashAttentionTile)
+    OP_EXTENSION(ov::intel_npu::op::FlashAttentionTile) \
+    NPU_DSL_EXTENSION
 
 OPENVINO_CREATE_EXTENSIONS(std::vector<ov::Extension::Ptr>({NPU_SUPPORTED_EXTENSIONS}));

@@ -4,20 +4,14 @@
 
 #include "dsl/device.hpp"
 
-#include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <iostream>
 #include <map>
 #include <mutex>
+#include <set>
 
-#include "intel_npu/utils/zero/zero_api.hpp"
+#include "dsl/graph_launcher.hpp"
 #include "openvino/core/except.hpp"
-#include "openvino/runtime/iasync_infer_request.hpp"
-#include "openvino/runtime/icompiled_model.hpp"
-#include "openvino/runtime/intel_npu/remote_properties.hpp"
-#include "openvino/runtime/iremote_context.hpp"
-#include "openvino/runtime/shared_buffer.hpp"
 
 namespace intel_npu::dsl {
 
@@ -43,97 +37,35 @@ int guard(char* err, std::size_t errSize, F&& f) noexcept {
     return -1;
 }
 
+GraphSpec graphSpecOf(const DeviceSpec& spec) {
+    GraphSpec graph;
+    graph.deviceKey = spec.deviceKey;
+    graph.tiles = spec.tiles;
+    graph.shavesPerTile = spec.shavesPerTile;
+    graph.scratchBytes = spec.scratchBytes;
+    graph.compilerBarriers = spec.compilerBarriers;
+    graph.core = spec.core;
+    return graph;
+}
+
 }  // namespace
 
 class DslDevice::Impl final {
 public:
-    // A patched template blob loaded as an NPU model.
-    struct Model {
-        ov::SoPtr<ov::ICompiledModel> compiled;
+    struct Kernel {
+        std::shared_ptr<GraphKernel> graph;
     };
-    // A request on a model with its input and output: host tensors of the blob's ports, which the runner fills and reads.
-    struct Launch {
-        ov::SoPtr<ov::ITensor> in, out;
-        std::shared_ptr<ov::IAsyncInferRequest> request;
+    // The launches of one stream: one context per kernel, made at the kernel's first submit.
+    struct Stream {
+        std::map<const Kernel*, std::unique_ptr<GraphLaunch>> launches;
     };
 
-    explicit Impl(DeviceSpec spec) : m_spec(std::move(spec)) {
-        OPENVINO_ASSERT(!m_spec.deviceKey.empty() && m_spec.tiles != 0 && m_spec.core, "DSL: the device spec is incomplete");
-        m_context = m_spec.core->get_default_context("NPU");
-        m_l0 = m_context->get_property().at(ov::intel_npu::l0_context.name()).as<void*>();
-    }
+    explicit Impl(DeviceSpec deviceSpec) : spec(std::move(deviceSpec)), device(graphSpecOf(spec)) {}
 
-    const DeviceSpec& spec() const {
-        return m_spec;
-    }
-
-    void* mallocShared(std::size_t size) {
-        ov::SoPtr<ov::ITensor> t = m_context->create_host_tensor(ov::element::u8, ov::Shape{size});
-        void* p = t->data();
-        const auto base = deviceBase(p);
-        std::lock_guard<std::mutex> lock(m_mutex);
-        m_allocs[reinterpret_cast<std::uintptr_t>(p)] = {std::move(t), size, base};
-        return p;
-    }
-    // The address the NPU uses for a pointer inside a mallocShared allocation, or null.
-    void* deviceView(void* p) {
-        const auto a = reinterpret_cast<std::uintptr_t>(p);
-        std::lock_guard<std::mutex> lock(m_mutex);
-        auto it = m_allocs.upper_bound(a);
-        if (it == m_allocs.begin()) {
-            return nullptr;
-        }
-        --it;
-        if (a - it->first >= it->second.size) {
-            return nullptr;
-        }
-        return reinterpret_cast<void*>(it->second.npu + (a - it->first));
-    }
-    void free(void* p) {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        m_allocs.erase(reinterpret_cast<std::uintptr_t>(p));
-    }
-
-    Model* loadTemplate(const std::uint8_t* blob, std::size_t size) {
-        ov::SharedStreamBuffer buffer(blob, size);
-        std::istream stream(&buffer);
-        auto model = std::make_unique<Model>();
-        model->compiled = m_spec.core->import_model(stream, "NPU", ov::AnyMap{{"NPU_IMPORT_RAW_BLOB", true}});
-        return model.release();
-    }
-
-    Launch* createLaunch(Model& model) {
-        const auto& compiled = model.compiled;
-        const auto& inPort = compiled->inputs().at(0);
-        const auto& outPort = compiled->outputs().at(0);
-        auto launch = std::make_unique<Launch>();
-        launch->in = m_context->create_host_tensor(inPort.get_element_type(), inPort.get_shape());
-        launch->out = m_context->create_host_tensor(outPort.get_element_type(), outPort.get_shape());
-        launch->request = compiled->create_infer_request();
-        launch->request->set_tensor(inPort, launch->in);
-        launch->request->set_tensor(outPort, launch->out);
-        return launch.release();
-    }
-
-private:
-    // zeMemGetAddressRange gives the address the device uses for a host allocation made through the plugin's Level Zero context.
-    std::uint64_t deviceBase(void* hostPtr) const {
-        void* base = nullptr;
-        const auto r = intel_npu::zeMemGetAddressRange(static_cast<ze_context_handle_t>(m_l0), hostPtr, &base, nullptr);
-        OPENVINO_ASSERT(r == ZE_RESULT_SUCCESS && base, "DSL: zeMemGetAddressRange failed");
-        return reinterpret_cast<std::uint64_t>(base);
-    }
-
-    struct Alloc {
-        ov::SoPtr<ov::ITensor> tensor;
-        std::size_t size;
-        std::uint64_t npu;
-    };
-    DeviceSpec m_spec;
-    ov::SoPtr<ov::IRemoteContext> m_context;
-    void* m_l0 = nullptr;
-    std::mutex m_mutex;
-    std::map<std::uintptr_t, Alloc> m_allocs;
+    DeviceSpec spec;
+    GraphDevice device;
+    std::mutex mutex;
+    std::set<Stream*> streams;
 };
 
 namespace {
@@ -146,7 +78,7 @@ Impl& dev(void* user) {
 
 int deviceInfo(void* user, char* key, std::size_t keySize, std::uint32_t* tiles, char* err, std::size_t errSize) {
     return guard(err, errSize, [&] {
-        const auto& spec = dev(user).spec();
+        const auto& spec = dev(user).spec;
         OPENVINO_ASSERT(spec.deviceKey.size() + 1 <= keySize, "DSL: the device key does not fit");
         std::memcpy(key, spec.deviceKey.c_str(), spec.deviceKey.size() + 1);
         *tiles = static_cast<std::uint32_t>(spec.tiles);
@@ -162,58 +94,99 @@ int healthy(void*, char* err, std::size_t errSize) {
 
 int mallocShared(void* user, std::size_t bytes, void** out, char* err, std::size_t errSize) {
     return guard(err, errSize, [&] {
-        *out = dev(user).mallocShared(bytes);
+        *out = dev(user).device.allocate(bytes);
     });
 }
 
-void freeShared(void* user, void* p) noexcept {
+void freeShared(void* user, void* ptr) {
     try {
-        dev(user).free(p);
+        dev(user).device.release(ptr);
     } catch (...) {
     }
 }
 
-void* deviceView(void* user, void* p) {
-    return dev(user).deviceView(p);
+void* deviceView(void* user, void* ptr) {
+    try {
+        return reinterpret_cast<void*>(dev(user).device.deviceAddress(ptr));
+    } catch (...) {
+        return nullptr;  // not a shared allocation
+    }
 }
 
-int loadTemplate(void* user, const std::uint8_t* blob, std::size_t size, void** out, char* err, std::size_t errSize) {
-    return guard(err, errSize, [&] {
-        *out = dev(user).loadTemplate(blob, size);
-    });
-}
-
-void unloadTemplate(void*, void* model) noexcept {
-    delete static_cast<Impl::Model*>(model);
-}
-
-int createLaunch(void* user,
-                 void* model,
+int createKernel(void* user,
+                 const char* name,
+                 const std::uint8_t* elf,
+                 std::size_t elfSize,
+                 std::uint32_t tiles,
+                 std::uint32_t shavesPerTile,
                  void** out,
-                 void** in,
-                 std::size_t* inBytes,
-                 void** outBuf,
-                 std::size_t* outBytes,
                  char* err,
                  std::size_t errSize) {
     return guard(err, errSize, [&] {
-        auto* launch = dev(user).createLaunch(*static_cast<Impl::Model*>(model));
-        *out = launch;
-        *in = launch->in->data();
-        *inBytes = launch->in->get_byte_size();
-        *outBuf = launch->out->data();
-        *outBytes = launch->out->get_byte_size();
+        auto& self = dev(user);
+        OPENVINO_ASSERT((tiles == 0 || tiles == self.spec.tiles) &&
+                            (shavesPerTile == 0 || shavesPerTile == self.spec.shavesPerTile),
+                        "DSL: every kernel is launched on the model's ",
+                        self.spec.tiles,
+                        " tiles x ",
+                        self.spec.shavesPerTile,
+                        " SHAVEs");
+        auto kernel = std::make_unique<Impl::Kernel>();
+        kernel->graph = self.device.createKernel(name, elf, elfSize);
+        *out = kernel.release();
     });
 }
 
-void destroyLaunch(void*, void* launch) noexcept {
-    delete static_cast<Impl::Launch*>(launch);
+void destroyKernel(void* user, void* kernel) {
+    auto& self = dev(user);
+    std::lock_guard<std::mutex> lock(self.mutex);
+    for (auto* stream : self.streams) {
+        stream->launches.erase(static_cast<Impl::Kernel*>(kernel));
+    }
+    delete static_cast<Impl::Kernel*>(kernel);
 }
 
-int runLaunch(void*, void* launch, char* err, std::size_t errSize) {
+int createStream(void* user, void** out, char* err, std::size_t errSize) {
     return guard(err, errSize, [&] {
-        static_cast<Impl::Launch*>(launch)->request->infer();
+        auto& self = dev(user);
+        auto stream = std::make_unique<Impl::Stream>();
+        std::lock_guard<std::mutex> lock(self.mutex);
+        self.streams.insert(stream.get());
+        *out = stream.release();
     });
+}
+
+void destroyStream(void* user, void* stream) {
+    auto& self = dev(user);
+    std::lock_guard<std::mutex> lock(self.mutex);
+    self.streams.erase(static_cast<Impl::Stream*>(stream));
+    delete static_cast<Impl::Stream*>(stream);
+}
+
+int submit(void* user,
+           void* kernel,
+           void* stream,
+           void* const* params,
+           std::size_t count,
+           char* err,
+           std::size_t errSize) {
+    return guard(err, errSize, [&] {
+        auto& self = dev(user);
+        auto* k = static_cast<Impl::Kernel*>(kernel);
+        auto* s = static_cast<Impl::Stream*>(stream);
+        auto it = s->launches.find(k);
+        if (it == s->launches.end()) {
+            it = s->launches.emplace(k, std::make_unique<GraphLaunch>(self.device, k->graph)).first;
+        }
+        it->second->run(std::vector<void*>(params, params + count));
+    });
+}
+
+int wait(void*, void*, char* err, std::size_t errSize) {
+    if (err && errSize) {
+        err[0] = 0;
+    }
+    return 0;  // every launch is synchronous
 }
 
 }  // namespace
@@ -227,11 +200,12 @@ DslDevice::DslDevice(DeviceSpec spec) : m_impl(std::make_unique<Impl>(std::move(
     m_ops.malloc_shared = &mallocShared;
     m_ops.free_shared = &freeShared;
     m_ops.device_view = &deviceView;
-    m_ops.load_template = &loadTemplate;
-    m_ops.unload_template = &unloadTemplate;
-    m_ops.create_launch = &createLaunch;
-    m_ops.destroy_launch = &destroyLaunch;
-    m_ops.run_launch = &runLaunch;
+    m_ops.create_kernel = &createKernel;
+    m_ops.destroy_kernel = &destroyKernel;
+    m_ops.create_stream = &createStream;
+    m_ops.destroy_stream = &destroyStream;
+    m_ops.submit = &submit;
+    m_ops.wait = &wait;
 }
 
 DslDevice::~DslDevice() = default;

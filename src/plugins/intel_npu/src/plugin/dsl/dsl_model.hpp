@@ -19,10 +19,14 @@ inline void checkRunner(const RunnerLib& lib, npudsl_runner* runner, int rc, con
     }
 }
 
-// A package loaded on the device: the device, the kernels and the weights, once per compiled model. Its sessions are the conversations on it.
+// A package loaded on the device: the device, the kernels and the weights, once per compiled model. Its sessions are
+// the conversations on it.
 class DslModel final {
 public:
-    DslModel(std::shared_ptr<const RunnerLib> lib, const std::string& path, const std::string& package, ov::ICore* core);
+    DslModel(std::shared_ptr<const RunnerLib> lib,
+             const std::string& path,
+             const std::string& package,
+             ov::ICore* core);
     ~DslModel();
     DslModel(const DslModel&) = delete;
     DslModel& operator=(const DslModel&) = delete;
@@ -58,7 +62,7 @@ public:
     const DslModel& model() const {
         return *m_model;
     }
-    const npudsl_runner_api& api() const {
+    const RunnerApi& api() const {
         return m_model->lib().api();
     }
     void check(int rc, const char* what) const {
