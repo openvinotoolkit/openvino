@@ -27,6 +27,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "common_test_utils/graph_comparator.hpp"
 #include "gtest/gtest.h"
 #include "op_test_utils.hpp"
 #include "openvino/core/graph_util.hpp"
@@ -34,7 +35,9 @@
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/matmul.hpp"
+#include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/op/reshape.hpp"
 #include "openvino/op/result.hpp"
 #include "openvino/pass/constant_folding.hpp"
 #include "openvino/pass/manager.hpp"
@@ -149,14 +152,29 @@ TEST(GGUFDequant, FileWeightMaterializesSharedWeightOnClone) {
     ov::pass::ConvertGGUFFileWeights pass(true);
     ASSERT_TRUE(pass.run_on_model(clone));
     EXPECT_FALSE(pass.run_on_model(clone));
+    using Constant = ov::op::v0::Constant;
+    using Convert = ov::op::v0::Convert;
+    const auto codes = Constant::create(ov::element::i8, {1, 1, 32}, {3});
+    const auto scale = Constant::create(ov::element::f16, {1, 1, 1}, {0.5f});
+    const auto scaled = std::make_shared<ov::op::v1::Multiply>(std::make_shared<Convert>(codes, ov::element::f16), scale);
+    const auto reshaped = std::make_shared<ov::op::v1::Reshape>(
+        scaled,
+        Constant::create(ov::element::i64, {2}, {1, 32}),
+        false);
+    const auto output = std::make_shared<Convert>(reshaped, ov::element::f32);
+    const auto reference = std::make_shared<ov::Model>(ov::OutputVector{output, output}, ov::ParameterVector{});
+    auto comparator = FunctionsComparator::with_default();
+    comparator.enable(FunctionsComparator::ATTRIBUTES)
+        .enable(FunctionsComparator::CONST_VALUES)
+        .enable(FunctionsComparator::CONSUMERS_COUNT);
+    const auto comparison = comparator.compare(clone, reference);
+    ASSERT_TRUE(comparison.valid) << comparison.message;
     EXPECT_EQ(model->get_results()[0]->get_input_node_shared_ptr(0), weight);
     const auto converted = clone->get_results()[0]->get_input_node_shared_ptr(0);
     EXPECT_EQ(converted, clone->get_results()[1]->get_input_node_shared_ptr(0));
     EXPECT_EQ(converted->get_friendly_name(), "shared");
     EXPECT_FALSE(ov::is_type<ov::op::internal::GGUFFileWeight>(converted));
-    size_t internal_nodes = 0;
     ov::traverse_nodes(ov::NodeVector{converted}, [&](const std::shared_ptr<ov::Node>& created) {
-        internal_nodes += created != converted;
         const auto& rt_info = created->get_rt_info();
         EXPECT_EQ(rt_info.count(DecodedGGUFConstant::get_type_info_static()) != 0,
                   ov::is_type<ov::op::v0::Constant>(created));
@@ -164,7 +182,6 @@ TEST(GGUFDequant, FileWeightMaterializesSharedWeightOnClone) {
         ASSERT_NE(tag, rt_info.end()) << created->get_type_name();
         EXPECT_EQ(tag->second.as<std::string>(), "file_weight");
     });
-    EXPECT_GT(internal_nodes, 0);
     EXPECT_EQ(bytes->get_rt_info().count(DecodedGGUFConstant::get_type_info_static()), 0);
     EXPECT_EQ(bytes->get_rt_info().count("test_provenance"), 0);
     EXPECT_EQ(eval_as_f32(converted), std::vector<float>(32, 1.5f));
