@@ -115,6 +115,7 @@ void Session::check(const std::uint32_t* tokens, std::size_t n, std::size_t pos)
     for (std::size_t i = 0; i < n; ++i) {
         OPENVINO_ASSERT(tokens[i] < m.vocab, "DSL: token ", tokens[i], " is outside the vocabulary");
     }
+    m_contract->validate(n);
 }
 
 void Session::fill(const std::uint32_t* tokens, std::size_t n, std::size_t pos) {

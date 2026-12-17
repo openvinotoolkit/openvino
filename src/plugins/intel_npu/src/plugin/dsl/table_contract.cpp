@@ -115,9 +115,8 @@ TableContract::TableContract(Package& package, const std::vector<std::vector<voi
     m_kernels.back().compiled = package.prefillKernel();
 }
 
-std::size_t TableContract::prepare(const std::uint32_t* tokens, std::size_t n, std::size_t pos, bool wantLogits) {
-    const std::size_t index = n == 1 ? kDecode : kPrefill;
-    const BoundKernel& kernel = m_kernels[index];
+void TableContract::validate(std::size_t n) const {
+    const BoundKernel& kernel = m_kernels[kernelFor(n)];
     if (const auto* ids = kernel.desc->ioBind("tokens")) {
         OPENVINO_ASSERT(n <= ids->bytes / 4,
                         "DSL: ",
@@ -125,6 +124,13 @@ std::size_t TableContract::prepare(const std::uint32_t* tokens, std::size_t n, s
                         " tokens exceed the token buffer of the ",
                         kernel.desc->name,
                         " kernel");
+    }
+}
+
+std::size_t TableContract::prepare(const std::uint32_t* tokens, std::size_t n, std::size_t pos, bool wantLogits) {
+    const std::size_t index = kernelFor(n);
+    const BoundKernel& kernel = m_kernels[index];
+    if (kernel.desc->ioBind("tokens")) {
         std::memcpy(m_io.at("tokens"), tokens, n * sizeof(*tokens));
     }
     kernel.set("position", static_cast<std::uint32_t>(pos));

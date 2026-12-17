@@ -51,6 +51,8 @@ public:
         return m_kernels[index];
     }
 
+    // Throws when a step of `n` tokens cannot be asked for; changes nothing.
+    void validate(std::size_t n) const;
     // Asks for a step of `n` tokens at `pos`: writes the token buffer and the config words, and returns the kernel to
     // launch. `wantLogits`: the kernel writes the logits of the last token.
     std::size_t prepare(const std::uint32_t* tokens, std::size_t n, std::size_t pos, bool wantLogits);
@@ -64,6 +66,9 @@ public:
 private:
     static constexpr std::size_t kDecode = 0;
     static constexpr std::size_t kPrefill = 1;
+    static std::size_t kernelFor(std::size_t n) {
+        return n == 1 ? kDecode : kPrefill;
+    }
 
     Package& m_package;
     std::map<std::string, void*> m_io;  // the session's buffers the host reads or writes: tokens, logits
