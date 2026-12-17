@@ -50,28 +50,42 @@ using namespace dnnl;
 namespace ov::intel_cpu::node {
 
 namespace {
-// True when, ignoring unit dims, the innermost dimension of the output is not the innermost dimension of the
-// input. The generic permute kernel copies such transposes element by element.
-bool innermostDimChanges(const VectorDims& srcDims, const VectorDims& order) {
-    size_t srcInner = srcDims.size();
-    for (size_t i = srcDims.size(); i-- > 0;) {
-        if (srcDims[i] != 1) {
-            srcInner = i;
-            break;
+#if defined(OPENVINO_ARCH_X86_64)
+// Necessary condition for 16x16 tiles: the innermost dim moves and the innermost source and destination dims are
+// multiples of 16, after dropping unit dims and merging dims adjacent in both layouts (as oneDNN does).
+bool mayRunInTiles(const VectorDims& srcDims, const VectorDims& order) {
+    constexpr size_t blockSize = 16;
+    // Position of each non-unit source dim among the non-unit source dims
+    std::vector<size_t> rank(srcDims.size());
+    size_t nonUnit = 0;
+    for (size_t i = 0; i < srcDims.size(); i++) {
+        rank[i] = nonUnit;
+        nonUnit += srcDims[i] != 1 ? 1 : 0;
+    }
+    std::vector<size_t> axes;  // non-unit source axes in destination order
+    for (const auto axis : order) {
+        if (srcDims[axis] != 1) {
+            axes.push_back(axis);
         }
     }
-    if (srcInner == srcDims.size()) {
+    if (axes.size() < 2 || rank[axes.back()] == nonUnit - 1) {
         return false;
     }
-    for (size_t i = order.size(); i-- > 0;) {
-        if (srcDims[order[i]] != 1) {
-            return order[i] != srcInner;
+    // Size of the merged dim that ends at destination position pos
+    auto mergedSize = [&](size_t pos) {
+        size_t size = srcDims[axes[pos]];
+        for (; pos > 0 && rank[axes[pos - 1]] + 1 == rank[axes[pos]]; pos--) {
+            size *= srcDims[axes[pos - 1]];
         }
+        return size;
+    };
+    size_t srcInnerPos = 0;
+    while (rank[axes[srcInnerPos]] != nonUnit - 1) {
+        srcInnerPos++;
     }
-    return false;
+    return mergedSize(axes.size() - 1) % blockSize == 0 && mergedSize(srcInnerPos) % blockSize == 0;
 }
 
-#if defined(OPENVINO_ARCH_X86_64)
 // True when the created oneDNN JIT reorder runs the transpose in 16x16 tiles (dst-contiguous x src-contiguous).
 // Other reorder kernels can be slower than the permute kernel.
 bool isBlockedReorderKernel(const dnnl::primitive& reorder) {
@@ -226,6 +240,8 @@ void Transpose::prepareParams() {
             return;
         }
         CPU_NODE_ASSERT(reorderIsOptional, "reorder primitive descriptor was not found.");
+        // The transpose executor is used: drop the reorder implementation type set for an earlier shape
+        getSelectedPrimitiveDescriptor()->setImplementationType(impl_desc_type::unknown);
     }
 
     auto srcDesc = getParentEdgeAt(INPUT_DATA_IDX)->getMemory().getDescWithType<BlockedMemoryDesc>();
@@ -263,11 +279,12 @@ bool Transpose::prepareReorder() {
     prim = {};
     auto srcMemPtr = getSrcMemoryAtPort(INPUT_DATA_IDX);
     auto dstMemPtr = getDstMemoryAtPort(0);
-    const auto& srcDims = srcMemPtr->getStaticDims();
-    // The optional case is worth a reorder only when the permute kernel would copy element by element
-    if (reorderIsOptional && !innermostDimChanges(srcDims, order)) {
+#if defined(OPENVINO_ARCH_X86_64)
+    // The optional reorder is created only for shapes that oneDNN may run in 16x16 tiles
+    if (reorderIsOptional && !mayRunInTiles(srcMemPtr->getStaticDims(), order)) {
         return false;
     }
+#endif
 
     // Reorder from the source viewed with the destination dims: source axis order[i] becomes axis i.
     // For order {0,3,1,2} this is the acdb => abcd reorder.
@@ -288,10 +305,8 @@ bool Transpose::prepareReorder() {
         return false;
     }
 #endif
-    if (!reorderIsOptional) {
-        getSelectedPrimitiveDescriptor()->setImplementationType(
-            parse_impl_name(DnnlExtensionUtils::query_impl_info_str(reorder.get_primitive_desc())));
-    }
+    getSelectedPrimitiveDescriptor()->setImplementationType(
+        parse_impl_name(DnnlExtensionUtils::query_impl_info_str(reorder.get_primitive_desc())));
 
     prim = reorder;
     primArgs = {{DNNL_ARG_SRC, srcMemPtr->getPrimitive()}, {DNNL_ARG_DST, dstMemPtr->getPrimitive()}};
