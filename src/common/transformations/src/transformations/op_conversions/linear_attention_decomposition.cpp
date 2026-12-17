@@ -206,7 +206,7 @@ ov::OutputVector ov::pass::LinearAttentionDecomposition::decompose(const std::sh
         output = register_new_node<v1::Multiply>(output, v0::Constant::create(f32, ov::Shape{}, {scale}));
     }
     output = reshape(output, {0, 0, out_heads, dv});
-    ov::Output<ov::Node> present = register_new_node<v15::Squeeze>(recurrence[1], la::i64_const({1}));
+    ov::Output<ov::Node> present = register_new_node<v0::Squeeze>(recurrence[1], la::i64_const({1}));
     ov::Output<ov::Node> states = with_states ? recurrence[2] : ov::Output<ov::Node>{};
 
     const auto out_type = node->get_output_element_type(idx(LAOut::OUTPUT));
