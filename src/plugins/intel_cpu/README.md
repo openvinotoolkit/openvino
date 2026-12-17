@@ -31,15 +31,15 @@ For single-model, single-stream experiments, set `OV_CPU_ENABLE_CONSTANT_EVICTIO
 The internal switch is off by default. The CPU plugin can advise the OS to evict file-mapped weights
 in two ways:
 
-* Once the graph is created and its constant nodes have run, the pages of each weights mapping that the graph no
-  longer reads: weights that a fusion replaced with a new constant, constants read only by constant nodes, and
-  constants the graph copied. There is no size threshold. Ranges less than a page apart are merged, and the OS
-  mapping rounds a range outwards to pages, so a page shared by two such constants is evicted too.
-* Constants of at least one page after an actual oneDNN weight repack that is expected to happen only once:
-  weights of a FullyConnected/Convolution/Deconvolution whose shapes are static, weights of a dynamic
-  FullyConnected in an LLM, or constant MatMul weights a Snippets Subgraph repacks at compile time (x64). It skips
-  shared or overlapping inputs and does not issue advice on a cache hit. Embedding tables read by Gather are never
-  evicted.
+* Once the graph is created and its constant nodes have run, evict the ranges of each weights mapping that the graph
+  no longer reads. Examples include weights that a fusion replaced with a new constant, constants read only by
+  constant nodes, and constants the graph copied.
+* After a node is prepared, evict the constant if the node reads only its packed copy for all
+  subsequent input shapes. Shared or overlapping inputs are skipped.
+  Current support includes repacked weights for static `FullyConnected`, `Convolution`, and `Deconvolution`
+  nodes, and for dynamic `FullyConnected` nodes in LLMs at first inference. It also includes constant inputs repacked
+  at compile time by a Snippets `Subgraph`, such as weights packed for BRGEMM. Other nodes can opt in by implementing
+  `Node::isInputReleased` when they can guarantee they will not read the original input again.
 
 ## See also
 

@@ -11,21 +11,17 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
-#include <string>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "config.h"
 #include "cpu_memory.h"
+#include "cpu_types.h"
 #include "edge.h"
 #include "graph.h"
 #include "graph/dummy_node.hpp"
 #include "graph_context.h"
 #include "memory_desc/cpu_blocked_memory_desc.h"
-#include "memory_desc/dnnl_blocked_memory_desc.h"
-#include "nodes/executors/dnnl/dnnl_utils.hpp"
-#include "nodes/executors/executor.hpp"
 #include "nodes/input.h"
 #include "openvino/core/model.hpp"
 #include "openvino/op/add.hpp"
@@ -36,6 +32,7 @@
 #include "openvino/op/if.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/op/relu.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/result.hpp"
 #include "openvino/op/transpose.hpp"
@@ -43,6 +40,7 @@
 #include "openvino/util/mmap_object.hpp"
 #include "ov_ops/fully_connected.hpp"
 #include "snippets/op/subgraph.hpp"
+#include "utils/general_utils.h"
 #include "weights_cache.hpp"
 
 namespace ov::intel_cpu {
@@ -145,16 +143,16 @@ MemoryPtr memoryOf(const std::shared_ptr<ov::op::v0::Constant>& constant) {
                                     constant->get_data_ptr());
 }
 
-GraphContext::Ptr contextWithPlan(const std::shared_ptr<ov::Model>& model, const Config& config = {}) {
-    auto context = std::make_shared<GraphContext>(config, nullptr, false);
-    context->setConstantEvictionPlan(std::make_shared<ConstantEvictionPlan>(*model));
-    return context;
+GraphContext::CPtr contextOf(const Config& config = {}) {
+    return std::make_shared<GraphContext>(config, nullptr, false);
 }
 
-void createGraph(const std::shared_ptr<ov::Model>& model, const Config& config = {}) {
-    Graph graph;
-    graph.Init(model, contextWithPlan(model, config));
-    graph.Activate();
+std::unique_ptr<Graph> createGraph(const std::shared_ptr<ov::Model>& model, const Config& config = {}) {
+    auto graph = std::make_unique<Graph>();
+    graph->SetConstantEvictionPlan(std::make_shared<ConstantEvictionPlan>(*model));
+    graph->Init(model, contextOf(config));
+    graph->Activate();
+    return graph;
 }
 
 Config configOf(Config::ModelType modelType) {
@@ -247,29 +245,23 @@ TEST(ConstantEvictionTest, DoesNothingForModelsWithNestedGraphs) {
     const auto model = modelReading({constant}, {condition, input}, {nested->set_output(thenResult, elseResult)});
 
     ConstantEvictionPlan plan(*model);
-    const auto memory = memoryOf(constant);
-    plan.bind(*constant, memory);
-    plan.finishBinding();
-    plan.onSourceReadComplete(memory);
+    plan.onInputReleased(*constant, *memoryOf(constant));
     plan.evictUnread({});
 
     EXPECT_TRUE(weights.evictions().empty());
 }
 
-TEST(ConstantEvictionTest, EvictsACandidateOnceAfterItsOwnReadCompletes) {
+TEST(ConstantEvictionTest, EvictsACandidateOnceItIsReleased) {
     const Weights weights(mib);
     const auto constant = weights.constant(0, {mib});
-    const auto model = modelReading({constant});
-    ConstantEvictionPlan plan(*model);
+    ConstantEvictionPlan plan(*modelReading({constant}));
     const auto memory = memoryOf(constant);
-    plan.bind(*constant, memory);
-    plan.finishBinding();
 
-    plan.onSourceReadComplete(memoryOf(constant));
-    EXPECT_TRUE(weights.evictions().empty());
+    plan.onInputReleased(*constant, *memory);
+    plan.onInputReleased(*constant, *memory);
+    plan.evictUnread(rangesOf({constant}));
 
-    plan.onSourceReadComplete(memory);
-    plan.onSourceReadComplete(memory);
+    EXPECT_TRUE(plan.done());
     EXPECT_EQ(weights.evictions(), (Evictions{{0, mib}}));
 }
 
@@ -282,14 +274,8 @@ TEST(ConstantEvictionTest, SkipsSubPageSharedAndOverlappingConstants) {
     const auto model = modelReading({small, shared, shared, outer, inner});
     ConstantEvictionPlan plan(*model);
 
-    std::vector<MemoryPtr> memories;
     for (const auto& constant : {small, shared, outer, inner}) {
-        memories.push_back(memoryOf(constant));
-        plan.bind(*constant, memories.back());
-    }
-    plan.finishBinding();
-    for (const auto& memory : memories) {
-        plan.onSourceReadComplete(memory);
+        plan.onInputReleased(*constant, *memoryOf(constant));
     }
 
     // The mapping drops sub-page hints, so check the requests: none may even be issued.
@@ -301,11 +287,8 @@ TEST(ConstantEvictionTest, EvictsACandidateOfExactlyOnePage) {
     const Weights weights(page);
     const auto constant = weights.constant(0, {page});
     ConstantEvictionPlan plan(*modelReading({constant}));
-    const auto memory = memoryOf(constant);
 
-    plan.bind(*constant, memory);
-    plan.finishBinding();
-    plan.onSourceReadComplete(memory);
+    plan.onInputReleased(*constant, *memoryOf(constant));
 
     EXPECT_EQ(weights.evictions(), (Evictions{{0, page}}));
 }
@@ -318,9 +301,7 @@ TEST(ConstantEvictionTest, SkipsAConstantTheGraphCopied) {
     const auto copy = std::make_shared<Memory>(dnnl::engine(dnnl::engine::kind::cpu, 0),
                                                CpuBlockedMemoryDesc(ov::element::u8, Shape{mib}));
 
-    plan.bind(*constant, copy);
-    plan.finishBinding();
-    plan.onSourceReadComplete(copy);
+    plan.onInputReleased(*constant, *copy);
 
     EXPECT_TRUE(weights.evictions().empty());
 }
@@ -338,40 +319,9 @@ TEST(ConstantEvictionTest, SkipsAConstantASnippetsBodyConstantOverlaps) {
     const auto model = modelReading({outer}, {parameter}, {subgraph});
     ConstantEvictionPlan plan(*model);
 
-    const auto memory = memoryOf(outer);
-    plan.bind(*outer, memory);
-    plan.finishBinding();
-    plan.onSourceReadComplete(memory);
+    plan.onInputReleased(*outer, *memoryOf(outer));
 
     EXPECT_TRUE(weights.evictions().empty());
-}
-
-TEST(ConstantEvictionTest, WeightsRepackIsReportedOnlyWhenItReallyHappens) {
-    constexpr size_t dim = 512;
-    const Weights weights(dim * dim * sizeof(float));
-    const auto constant = weights.constant(0, {dim, dim}, ov::element::f32);
-    const auto graphContext = contextWithPlan(modelReading({constant}));
-    const auto context =
-        std::make_shared<ExecutorContext>(graphContext,
-                                          std::vector<impl_desc_type>{},
-                                          std::make_shared<std::unordered_map<std::string, MemoryPtr>>());
-    using Format = dnnl::memory::format_tag;
-    const auto f32 = dnnl::memory::data_type::f32;
-    const auto source = std::make_shared<DnnlBlockedMemoryDesc>(Shape{dim, dim}, f32, Format::ab);
-    const auto transposed = std::make_shared<DnnlBlockedMemoryDesc>(Shape{dim, dim}, f32, Format::ba);
-    const auto blocked = std::make_shared<DnnlBlockedMemoryDesc>(Shape{dim, dim}, f32, Format::AB16b64a);
-    const auto memory = std::make_shared<Memory>(graphContext->getEngine(), source, constant->get_data_ptr());
-
-    // Packed before the constant is bound, so the next request for this layout is a cache hit.
-    utils::prepareWeightsMemory(source, transposed, memory, context);
-    const auto& plan = graphContext->getConstantEvictionPlan();
-    plan->bind(*constant, memory);
-    plan->finishBinding();
-    utils::prepareWeightsMemory(source, transposed, memory, context);
-    EXPECT_TRUE(weights.evictions().empty());
-
-    utils::prepareWeightsMemory(source, blocked, memory, context);
-    EXPECT_EQ(weights.evictions(), (Evictions{{0, dim * dim * sizeof(float)}}));
 }
 
 std::shared_ptr<ov::Model> modelConverting(const std::shared_ptr<ov::op::v0::Constant>& constant, size_t readers) {
@@ -484,12 +434,13 @@ TEST(ConstantEvictionTest, GraphEvictsThePageTwoReadConstantsShare) {
 
 TEST(ConstantEvictionTest, GraphKeepsOnlyTheOverlapARuntimeNodeStillReads) {
     const Weights weights(2 * mib);
-    const auto converted = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::Shape{mib});
+    const ov::Shape shape{mib / sizeof(float)};
+    const auto converted = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, shape);
     const auto add = std::make_shared<ov::op::v1::Add>(
         converted,
-        std::make_shared<ov::op::v0::Convert>(weights.constant(0, {mib}), ov::element::i32));
+        std::make_shared<ov::op::v0::Convert>(weights.constant(0, shape, ov::element::f32), ov::element::i32));
 
-    createGraph(modelReading({weights.constant(mib / 2, {mib})}, {converted}, {add}));
+    createGraph(modelReading({weights.constant(mib / 2, shape, ov::element::f32)}, {converted}, {add}));
 
     EXPECT_EQ(weights.evictions(), (Evictions{{0, mib / 2}, {3 * mib / 2, mib / 2}}));
 }
@@ -509,7 +460,7 @@ TEST(ConstantEvictionTest, GraphKeepsAConstantAnExecutedNodeReturnsInPlace) {
     const Weights weights(mib);
     const auto constant = weights.constant(0, {1, 4, 512, 512});
     const auto result = std::make_shared<ov::op::v0::Result>(constant);
-    const auto context = contextWithPlan(std::make_shared<ov::Model>(ov::ResultVector{result}, ov::ParameterVector{}));
+    const auto context = contextOf();
     const auto input = std::make_shared<node::Input>(constant, context);
     const auto output = std::make_shared<node::Input>(result, context);
     const auto inPlace = std::make_shared<cpu_unit_test::DummyNode>(constant->get_shape(),
@@ -527,6 +478,8 @@ TEST(ConstantEvictionTest, GraphKeepsAConstantAnExecutedNodeReturnsInPlace) {
     }
 
     Graph graph;
+    graph.SetConstantEvictionPlan(std::make_shared<ConstantEvictionPlan>(
+        *std::make_shared<ov::Model>(ov::ResultVector{result}, ov::ParameterVector{})));
     graph.CreateGraph({input, inPlace, output}, edges, context, "in_place_constant");
 
     ASSERT_TRUE(inPlace->isConstant());
@@ -547,26 +500,38 @@ TEST(ConstantEvictionTest, GraphKeepsGatheredEmbeddings) {
 }
 
 #if defined(OPENVINO_ARCH_X86_64)
-// Compiles the graph and then reports a repack of the weights of every `type` node, as a later inference would.
-void createGraphAndRepack(const std::shared_ptr<ov::Model>& model, Type type, const Config& config = {}) {
-    const auto context = contextWithPlan(model, config);
-    Graph graph;
-    graph.Init(model, context);
-    graph.Activate();
-    for (const auto& node : graph.GetNodes()) {
-        if (node->getType() == type) {
-            context->getConstantEvictionPlan()->onSourceReadComplete(node->getSrcMemoryAtPort(1));
-        }
-    }
+// The fused Relu rules out the MLAS executor, which packs the weights outside the private cache of the node.
+std::shared_ptr<ov::Model> modelWithFullyConnected(const Weights& weights,
+                                                   const ov::Output<ov::Node>& input,
+                                                   const ov::ParameterVector& parameters) {
+    const auto fullyConnected = std::make_shared<ov::op::internal::FullyConnected>(
+        input,
+        weights.constant(0, {512, 512}, ov::element::f32),
+        std::make_shared<ov::op::v0::Constant>(ov::element::dynamic, ov::Shape{0}));
+    return std::make_shared<ov::Model>(ov::OutputVector{std::make_shared<ov::op::v0::Relu>(fullyConnected)},
+                                       parameters);
 }
 
 std::shared_ptr<ov::Model> modelWithFullyConnected(const Weights& weights, const ov::PartialShape& shape) {
     const auto parameter = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
-    const auto fullyConnected = std::make_shared<ov::op::internal::FullyConnected>(
-        parameter,
-        weights.constant(0, {512, 512}, ov::element::f32),
-        std::make_shared<ov::op::v0::Constant>(ov::element::dynamic, ov::Shape{0}));
-    return std::make_shared<ov::Model>(ov::OutputVector{fullyConnected}, ov::ParameterVector{parameter});
+    return modelWithFullyConnected(weights, parameter, {parameter});
+}
+
+// The data is reshaped to a shape read at run time: the FullyConnected is dynamic, the model inputs are static.
+std::shared_ptr<ov::Model> modelWithDynamicFullyConnected(const Weights& weights) {
+    const auto data = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{32 * 512});
+    const auto shape = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::Shape{3});
+    const auto reshape = std::make_shared<ov::op::v1::Reshape>(data, shape, false);
+    return modelWithFullyConnected(weights, reshape, {data, shape});
+}
+
+// Reshapes the data to [batch, 32 / batch, 512].
+void inferWithBatch(Graph& graph, int32_t batch) {
+    auto* shape = graph.getInputNodeByIndex(1)->getChildEdgeAt(0)->getMemoryPtr()->getDataAs<int32_t>();
+    shape[0] = batch;
+    shape[1] = 32 / batch;
+    shape[2] = 512;
+    graph.Infer();
 }
 
 std::shared_ptr<ov::Model> modelWithConvolution(const Weights& weights, const ov::PartialShape& shape) {
@@ -598,22 +563,23 @@ std::shared_ptr<ov::Model> modelWithDeconvolution(const Weights& weights, const 
 TEST(ConstantEvictionTest, GraphEvictsFullyConnectedWeightsOfStaticModels) {
     const Weights weights(mib);
 
-    createGraphAndRepack(modelWithFullyConnected(weights, {32, 512}), Type::FullyConnected);
+    createGraph(modelWithFullyConnected(weights, {32, 512}));
 
     EXPECT_EQ(weights.evictions(), (Evictions{{0, mib}}));
 }
 
-// A dynamic FullyConnected keeps a single weights layout only in LLMs.
+// A dynamic FullyConnected keeps a single weights layout only in LLMs. It repacks at its first inference.
 TEST(ConstantEvictionTest, GraphEvictsWeightsOfADynamicFullyConnectedOnlyForLLMs) {
     const Weights cnnWeights(mib);
     const Weights llmWeights(mib);
+    const auto cnn = createGraph(modelWithDynamicFullyConnected(cnnWeights), configOf(Config::ModelType::CNN));
+    const auto llm = createGraph(modelWithDynamicFullyConnected(llmWeights), configOf(Config::ModelType::LLM));
+    ASSERT_TRUE(llmWeights.evictions().empty());
 
-    createGraphAndRepack(modelWithFullyConnected(cnnWeights, {-1, 512}),
-                         Type::FullyConnected,
-                         configOf(Config::ModelType::CNN));
-    createGraphAndRepack(modelWithFullyConnected(llmWeights, {-1, 512}),
-                         Type::FullyConnected,
-                         configOf(Config::ModelType::LLM));
+    for (const auto batch : {1, 32}) {
+        inferWithBatch(*cnn, batch);
+        inferWithBatch(*llm, batch);
+    }
 
     EXPECT_TRUE(cnnWeights.evictions().empty());
     EXPECT_EQ(llmWeights.evictions(), (Evictions{{0, mib}}));
@@ -627,7 +593,7 @@ TEST(ConstantEvictionTest, GraphEvictsWeightsOfAStaticFullyConnectedInADynamicMo
     model->add_parameters({dynamic});
     model->add_results({std::make_shared<ov::op::v0::Result>(dynamic)});
 
-    createGraphAndRepack(model, Type::FullyConnected, configOf(Config::ModelType::CNN));
+    createGraph(model, configOf(Config::ModelType::CNN));
 
     EXPECT_EQ(weights.evictions(), (Evictions{{0, mib}}));
 }
@@ -638,8 +604,7 @@ TEST(ConstantEvictionTest, GraphNeverEvictsMatMulWeights) {
     const auto weightsConstant = weights.constant(0, {512, 512}, ov::element::f32);
     const auto matMul = std::make_shared<ov::op::v0::MatMul>(parameter, weightsConstant, false, true);
 
-    createGraphAndRepack(std::make_shared<ov::Model>(ov::OutputVector{matMul}, ov::ParameterVector{parameter}),
-                         Type::MatMul);
+    createGraph(std::make_shared<ov::Model>(ov::OutputVector{matMul}, ov::ParameterVector{parameter}));
 
     EXPECT_TRUE(weights.evictions().empty());
 }
@@ -672,15 +637,21 @@ TEST(ConstantEvictionTest, GraphKeepsWeightsOfDynamicConvolutions) {
     const Weights convolutionWeights(size);
     const Weights deconvolutionWeights(size);
 
-    createGraphAndRepack(modelWithConvolution(convolutionWeights, {-1, channels, 4, 4}),
-                         Type::Convolution,
-                         configOf(Config::ModelType::LLM));
-    createGraphAndRepack(modelWithDeconvolution(deconvolutionWeights, {-1, channels, 4, 4}),
-                         Type::Deconvolution,
-                         configOf(Config::ModelType::LLM));
+    const auto convolution =
+        createGraph(modelWithConvolution(convolutionWeights, {-1, channels, 4, 4}), configOf(Config::ModelType::LLM));
+    const auto deconvolution = createGraph(modelWithDeconvolution(deconvolutionWeights, {-1, channels, 4, 4}),
+                                           configOf(Config::ModelType::LLM));
 
     EXPECT_TRUE(convolutionWeights.evictions().empty());
     EXPECT_TRUE(deconvolutionWeights.evictions().empty());
+    // Checked at their first inference too, where they still do not release the weights.
+    for (const auto& graph : {convolution.get(), deconvolution.get()}) {
+        for (const auto& node : graph->GetNodes()) {
+            if (any_of(node->getType(), Type::Convolution, Type::Deconvolution)) {
+                EXPECT_FALSE(node->isInputReleased(1)) << node->getName();
+            }
+        }
+    }
 }
 
 // A node whose shapes are static is repacked once, also in a model with dynamic shapes.
@@ -699,9 +670,9 @@ TEST(ConstantEvictionTest, GraphEvictsWeightsOfAStaticConvolutionInADynamicModel
 }
 
 #    ifndef SNIPPETS_LIBXSMM_TPP
-// The Subgraph repacks into a memory of its own; the eviction must still find the memory the Input node bound.
+// The Subgraph reads its packed weights from a memory of its own, from a repack or from the weights cache.
 // With LIBXSMM, an f32 MatMul is lowered to BrgemmTPP, which reads the plain weights and never repacks them.
-TEST(ConstantEvictionTest, GraphEvictsSnippetsMatMulWeightsOnlyAfterARealRepack) {
+TEST(ConstantEvictionTest, GraphEvictsSnippetsMatMulWeightsOnceTheSubgraphPackedThem) {
     constexpr size_t dim = 512;
     constexpr size_t size = dim * dim * sizeof(float);
     const Weights weights(size);
@@ -713,9 +684,8 @@ TEST(ConstantEvictionTest, GraphEvictsSnippetsMatMulWeightsOnlyAfterARealRepack)
     const auto weightsCache = std::make_shared<WeightsSharing>();
     const auto compile = [&]() {
         auto graph = std::make_unique<Graph>();
-        const auto context = std::make_shared<GraphContext>(Config{}, weightsCache, false);
-        context->setConstantEvictionPlan(std::make_shared<ConstantEvictionPlan>(*model));
-        graph->Init(model, context);
+        graph->SetConstantEvictionPlan(std::make_shared<ConstantEvictionPlan>(*model));
+        graph->Init(model, std::make_shared<GraphContext>(Config{}, weightsCache, false));
         graph->Activate();
         return graph;
     };
@@ -725,7 +695,7 @@ TEST(ConstantEvictionTest, GraphEvictsSnippetsMatMulWeightsOnlyAfterARealRepack)
 
     // Keeps the first graph alive, so its packed weights stay in the cache.
     const auto reusing = compile();
-    EXPECT_EQ(weights.evictions(), (Evictions{{0, size}}));
+    EXPECT_EQ(weights.evictions(), (Evictions{{0, size}, {0, size}}));
 }
 #    endif
 #endif

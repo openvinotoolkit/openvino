@@ -34,7 +34,6 @@
 #include <vector>
 
 #include "allocation_context.hpp"
-#include "config.h"
 #include "constant_eviction.hpp"
 #include "cpu_memory.h"
 #include "cpu_types.h"
@@ -423,6 +422,31 @@ static ConstantEvictionPlan::AddressRanges constantRangesStillRead(const std::ve
     return live;
 }
 
+// Called once the node is prepared: evicts the constants it reads straight from an Input node and has released.
+static void evictReleasedInputs(const Node& node, ConstantEvictionPlan& eviction) {
+    if (node.isConstant()) {
+        return;
+    }
+    for (size_t port = 0; port < node.getParentEdges().size(); ++port) {
+        const auto edge = node.getParentEdgeAt(port);
+        const auto* input = dynamic_cast<const node::Input*>(edge->getParent().get());
+        const auto* constant = input ? input->getConstantOp() : nullptr;
+        if (!constant || input->getChildEdges().size() != 1 || !node.isInputReleased(port)) {
+            continue;
+        }
+        // Checked per port: a Convolution with a fused Sum is in-place on the sum input, not on its weights.
+        const auto& outConfs = node.getSelectedPrimitiveDescriptor()->getConfig().outConfs;
+        const auto inPort = static_cast<int>(port);
+        const bool aliased = node.inPlaceInputPort(inPort) >= 0 ||
+                             std::any_of(outConfs.begin(), outConfs.end(), [inPort](const auto& conf) {
+                                 return conf.inPlace() == inPort;
+                             });
+        if (!aliased) {
+            eviction.onInputReleased(*constant, *edge->getMemoryPtr());
+        }
+    }
+}
+
 void Graph::Init(const std::shared_ptr<const ov::Model>& model,
                  const GraphContext::CPtr& context,
                  const std::vector<node::Input::InputConfig>& inputConfigs,
@@ -447,43 +471,13 @@ void Graph::Activate() {
     // OPENVINO_ASSERT(status == Status::Initialized, "Invalid graph status: ", static_cast<int>(status));
     Allocate();
 
-    const auto& eviction = m_context->getConstantEvictionPlan();
-    if (eviction) {
-        // Bind only weights not reread after repack; a dynamic node repacks per shape, except FC in an LLM.
-        const bool llm = getConfig().modelType == Config::ModelType::LLM;
-        for (const auto& node : graphNodes) {
-            const auto* input = dynamic_cast<const node::Input*>(node.get());
-            if (!input || !input->getConstantOp() || node->getChildEdges().size() != 1) {
-                continue;
-            }
-            const auto edge = node->getChildEdgeAt(0);
-            const auto consumer = edge->getChild();
-            const auto type = consumer->getType();
-            const auto port = edge->getOutputNum();
-            // A Snippets Subgraph may repack a constant input on any port at compile time.
-            const bool weightInput =
-                !consumer->isConstant() &&
-                (type == Type::Subgraph ||
-                 (port == 1 && ((type == Type::FullyConnected && (!consumer->isDynamicNode() || llm)) ||
-                                (!consumer->isDynamicNode() && any_of(type, Type::Convolution, Type::Deconvolution)))));
-            if (!weightInput) {
-                continue;
-            }
-            // Checked per port: a Convolution with a fused Sum is in-place on the sum input, not on its weights.
-            const auto& outConfs = consumer->getSelectedPrimitiveDescriptor()->getConfig().outConfs;
-            const bool aliased = consumer->inPlaceInputPort(port) >= 0 ||
-                                 std::any_of(outConfs.begin(), outConfs.end(), [port](const auto& conf) {
-                                     return conf.inPlace() == port;
-                                 });
-            if (!aliased) {
-                eviction->bind(*input->getConstantOp(), edge->getMemoryPtr());
-            }
-        }
-        eviction->finishBinding();
-    }
     CreatePrimitivesAndExecConstants();
-    if (eviction) {
-        eviction->evictUnread(constantRangesStillRead(graphNodes));
+    if (m_constantEviction) {
+        m_constantEviction->evictUnread(constantRangesStillRead(graphNodes));
+        // A static graph prepares no node again.
+        if (m_constantEviction->done() || IsStatic()) {
+            m_constantEviction.reset();
+        }
     }
 
 #ifndef CPU_DEBUG_CAPS
@@ -651,6 +645,9 @@ void Graph::CreatePrimitivesAndExecConstants() const {
             OV_ITT_SCOPE(FIRST_INFERENCE, itt::domains::ov_intel_cpu_LT, node->profiling.createPrimitive);
             DEBUG_LOG(*node);
             node->createPrimitive();
+        }
+        if (m_constantEviction) {
+            evictReleasedInputs(*node, *m_constantEviction);
         }
 
         if (!node->isConstant() || !node->isExecutable()) {
@@ -1456,8 +1453,9 @@ namespace {
 
 class UpdateNodesSeq {
 public:
-    explicit UpdateNodesSeq(std::vector<NodePtr>& executableGraphNodes)
-        : m_executableGraphNodes(executableGraphNodes) {}
+    UpdateNodesSeq(std::vector<NodePtr>& executableGraphNodes, ConstantEvictionPlan* eviction)
+        : m_executableGraphNodes(executableGraphNodes),
+          m_eviction(eviction) {}
 
     void operator()(size_t stopIndx) {
         for (; prepareCounter < stopIndx; ++prepareCounter) {
@@ -1465,6 +1463,9 @@ public:
             if (node->isDynamicNode()) {
                 node->updateShapes();
                 node->updateDynamicParams();
+                if (m_eviction) {
+                    evictReleasedInputs(*node, *m_eviction);
+                }
             }
         }
     }
@@ -1472,6 +1473,7 @@ public:
 private:
     size_t prepareCounter = 0;
     std::vector<NodePtr>& m_executableGraphNodes;
+    ConstantEvictionPlan* m_eviction;
 };
 
 #if (OV_THREAD == OV_THREAD_SEQ)
@@ -1483,8 +1485,9 @@ using UpdateNodes = UpdateNodesSeq;
 
 class UpdateNodesBase {
 public:
-    explicit UpdateNodesBase(std::vector<NodePtr>& executableGraphNodes)
-        : m_executableGraphNodes(executableGraphNodes) {}
+    UpdateNodesBase(std::vector<NodePtr>& executableGraphNodes, ConstantEvictionPlan* eviction)
+        : m_executableGraphNodes(executableGraphNodes),
+          m_eviction(eviction) {}
     void updateShapes(size_t node_indx, size_t stop_indx) {
         try {
             for (size_t i = node_indx; i < stop_indx; i++) {
@@ -1514,6 +1517,9 @@ public:
                 const auto& node = m_executableGraphNodes[local_counter++];
                 if (node->isDynamicNode()) {
                     node->updateDynamicParams();
+                    if (m_eviction) {
+                        evictReleasedInputs(*node, *m_eviction);
+                    }
                 }
             }
         }
@@ -1523,6 +1529,7 @@ protected:
     std::atomic<size_t> m_prepareCounter{0};
     std::atomic<bool> m_completion{false};
     std::vector<NodePtr>& m_executableGraphNodes;
+    ConstantEvictionPlan* m_eviction;
 };
 
 // NOLINTBEGIN(misc-include-cleaner) tbb has multiple implicit includes, which are not supposed to be included directly
@@ -1746,11 +1753,11 @@ void Graph::Infer(SyncInferRequest* request) {
     m_context->allocateMemory();
 
     switch (status) {
-    case Status::ReadyDynamic:
-        InferDynamic(request, numaId, UpdateNodes(m_executableGraphNodes));
+    case Status::ReadyDynamic:  // NOLINT(bugprone-branch-clone) UpdateNodes is UpdateNodesSeq in SEQ builds
+        InferDynamic(request, numaId, UpdateNodes(m_executableGraphNodes, m_constantEviction.get()));
         break;
     case Status::ReadyDynamicSeq:
-        InferDynamic(request, numaId, UpdateNodesSeq(m_executableGraphNodes));
+        InferDynamic(request, numaId, UpdateNodesSeq(m_executableGraphNodes, m_constantEviction.get()));
         break;
     case Status::ReadyStatic:
         InferStatic(request, numaId);
@@ -1760,6 +1767,9 @@ void Graph::Infer(SyncInferRequest* request) {
                         "Wrong state of the ov::intel_cpu::Graph. Topology is not ready: ",
                         static_cast<int>(status));
     }
+
+    // Every executable dynamic node has had its first preparation now.
+    m_constantEviction.reset();
 
     if (infer_count != -1) {
         infer_count++;

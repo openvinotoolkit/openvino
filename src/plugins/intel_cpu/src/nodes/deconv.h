@@ -35,6 +35,7 @@ public:
     void createDescriptor(const std::vector<MemoryDescPtr>& inputDesc,
                           const std::vector<MemoryDescPtr>& outputDesc) override;
     bool created() const override;
+    bool isInputReleased(size_t port) const override;
     bool canBeInPlace() const override {
         return false;
     }

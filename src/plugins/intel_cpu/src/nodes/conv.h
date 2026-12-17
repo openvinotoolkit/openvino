@@ -42,6 +42,7 @@ public:
     int registerToAllocationContext(int offset, AllocationContext& context) override;
     void createPrimitive() override;
     bool created() const override;
+    bool isInputReleased(size_t port) const override;
     bool canBeInPlace() const override {
         return false;
     }

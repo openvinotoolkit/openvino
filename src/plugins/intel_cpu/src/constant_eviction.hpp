@@ -24,7 +24,7 @@
 
 namespace ov::intel_cpu {
 
-// Used only by the single execution graph, under its existing graph guard.
+// Owned by the single execution graph and driven from its node loops, under its existing graph guard.
 class ConstantEvictionPlan {
     struct Source {
         std::shared_ptr<ov::AlignedBuffer> buffer;
@@ -105,27 +105,20 @@ public:
         m_snippetsBodyRanges = std::move(snippetsBodyRanges);
     }
 
-    // Binds a candidate to the graph memory whose weights repack will be reported.
-    void bind(const ov::op::v0::Constant& constant, const MemoryCPtr& memory) {
+    // A node released its input `memory`, the data of `constant`: evicts the constant once, if it is a candidate and
+    // `memory` still views it rather than a copy.
+    void onInputReleased(const ov::op::v0::Constant& constant, const IMemory& memory) {
         const auto candidate = m_candidates.find(&constant);
-        if (candidate != m_candidates.end() && memory->getData() == constant.get_data_ptr() &&
-            memory->getSize() == constant.get_byte_size()) {
-            m_pending.emplace(memory.get(), Pending{memory, candidate->second});
+        if (candidate != m_candidates.end() && memory.getData() == constant.get_data_ptr() &&
+            memory.getSize() == constant.get_byte_size()) {
+            ov::wsh::Extension::hint_evict(*candidate->second);
+            m_candidates.erase(candidate);
         }
     }
 
-    void finishBinding() {
-        m_candidates.clear();
-    }
-
-    void onSourceReadComplete(const MemoryCPtr& memory) {
-        const auto it = m_pending.find(memory.get());
-        if (it != m_pending.end() && it->second.memory.lock() == memory &&
-            memory->getData() == it->second.constant->get_data_ptr() &&
-            memory->getSize() == it->second.constant->get_byte_size()) {
-            ov::wsh::Extension::hint_evict(*it->second.constant);
-            m_pending.erase(it);
-        }
+    // Nothing is left to evict.
+    [[nodiscard]] bool done() const {
+        return m_candidates.empty() && m_sources.empty();
     }
 
     // Sorts and merges overlapping ranges and ranges less than a page apart: such a gap holds no page to evict.
@@ -179,14 +172,9 @@ private:
         ranges.erase(merged, ranges.end());
     }
 
-    struct Pending {
-        std::weak_ptr<const IMemory> memory;
-        std::shared_ptr<ov::op::v0::Constant> constant;
-    };
     Sources m_sources;
     AddressRanges m_snippetsBodyRanges;
     std::unordered_map<const ov::op::v0::Constant*, std::shared_ptr<ov::op::v0::Constant>> m_candidates;
-    std::unordered_map<const IMemory*, Pending> m_pending;
 };
 
 }  // namespace ov::intel_cpu
