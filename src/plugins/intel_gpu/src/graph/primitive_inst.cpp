@@ -3220,7 +3220,8 @@ primitive_inst::primitive_inst(network& network, const program_node& node, bool 
             auto& eltw_mem = eltw_inst->output_memory();
             auto new_mem = eltw_mem.get_engine()->reinterpret_buffer(eltw_mem, node.get_output_layout());
             // F19: only a oneDNN sum writes into the dep buffer; remember it so allocate_primitives() can rebind dst once the
-            // dep (possibly an optimized view) has been re-pointed to its final owner. The mul case keeps its private dst.
+            // dep (possibly an optimized view) has been re-pointed to its final owner. A binary_mul_inplace dst aliases its dependency as well,
+            // but the mul rules reject view dependencies, so that binding is already final and needs no rebind.
             if (!node.is_dynamic()) {
                 for (const auto& fused_op : node.get_fused_primitives()) {
                     if (fused_op.is_type<eltwise>() && fused_op.deps.size() == 1 && fused_op.has_outer_dep() &&
@@ -3254,7 +3255,11 @@ primitive_inst::primitive_inst(network& network, const program_node& node, bool 
             for (const auto& e : node.get_fused_primitives_onednn()) {
                 if (e.op_type == onednn_post_op_type::sum || e.op_type == onednn_post_op_type::optimized_sum) {
                     OPENVINO_ASSERT(reused_eltwmem_idx == static_cast<int32_t>(e.mem_dep) && alias_ok,
-                                    "[GPU] ", id(), ": sum post-op frozen for dependency ", e.mem_dep, " but dst does not alias it");
+                                    "[GPU] ",
+                                    id(),
+                                    ": sum post-op frozen for dependency ",
+                                    e.mem_dep,
+                                    " but dst does not alias it");
                 }
             }
         }

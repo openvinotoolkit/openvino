@@ -91,11 +91,7 @@ struct typed_primitive_onednn_impl : public typed_primitive_impl<PType> {
         if (!_attrs) {
             return false;
         }
-        try {
-            return check_binary_mul_inplace_post_op(expected, onednn_idx);
-        } catch (...) {
-            return false;  // fail-safe: never claim in-place on an oneDNN error
-        }
+        return check_binary_mul_inplace_post_op(expected, onednn_idx);
     }
 
 private:

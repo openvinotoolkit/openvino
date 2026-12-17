@@ -127,7 +127,6 @@ struct program_helpers {
     enum class view_resolution { settled_only, include_post_freeze_candidates };
     struct buffer_owner {
         const program_node* owner = nullptr;          // node whose own allocation backs the queried node's output
-        std::vector<const program_node*> path;        // queried node .. owner, in walk order (only if collect_path)
         bool path_has_output = false;                 // some node on the walk (start and owner included) is_or_becomes_output
     };
     static bool is_buffer_view_of_input0(const program_node& n, view_resolution mode);
@@ -140,9 +139,8 @@ struct program_helpers {
     // condition and loop whose outputs are re-pointed on every execution) or is constant.
     static bool is_external_buffer_root(const program_node& n);
     // Exact add-fusing queries can run per inference (static can_be_optimized resample users re-bind their sum dst via
-    // rebind_onednn_reuse_optimized_dst_if_needed -> get_reused_eltwmem_idx), so the walk is allocation-free unless
-    // collect_path == true. path_has_output is always computed. collect_path is kept for F4/F17 diagnostics.
-    static buffer_owner resolve_buffer_owner(const program_node& n, view_resolution mode, bool collect_path = false);
+    // rebind_onednn_reuse_optimized_dst_if_needed -> get_reused_eltwmem_idx), so the walk is allocation-free.
+    static buffer_owner resolve_buffer_owner(const program_node& n, view_resolution mode);
 };
 
 struct onednn_eltwise_fusing_helpers {

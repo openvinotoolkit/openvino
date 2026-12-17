@@ -258,16 +258,13 @@ bool program_helpers::is_external_buffer_root(const program_node& n) {
            n.is_type<stateless_kv>() || n.is_constant();
 }
 
-program_helpers::buffer_owner program_helpers::resolve_buffer_owner(const program_node& n, view_resolution mode, bool collect_path) {
+program_helpers::buffer_owner program_helpers::resolve_buffer_owner(const program_node& n, view_resolution mode) {
     buffer_owner res;
     // Backward view steps followed by forward slot steps; concat is never a view and settled views cannot be concat
     // predecessors, so the walk is finite. The bound is a safety net only.
     const size_t bound = n.get_program().get_processing_order().size();
     size_t steps = 0;
     const program_node* cur = &n;
-    if (collect_path) {
-        res.path.push_back(cur);
-    }
     res.path_has_output = is_or_becomes_output(*cur);
     while (true) {
         if (const auto* holder = in_place_concat_holder_of(*cur)) {
@@ -278,9 +275,6 @@ program_helpers::buffer_owner program_helpers::resolve_buffer_owner(const progra
             break;
         }
         OPENVINO_ASSERT(++steps <= bound, "[GPU] buffer owner walk does not terminate from node ", n.id());
-        if (collect_path) {
-            res.path.push_back(cur);
-        }
         res.path_has_output = res.path_has_output || is_or_becomes_output(*cur);
     }
     res.owner = cur;
@@ -358,12 +352,12 @@ add_fusing_type onednn_eltwise_fusing_helpers::get_add_fusing_type(
     // dep_node's buffer owner, resolved at most once and only when a clause needs it; the F11, F10 and F6 clauses below
     // share it. Exact queries can run per inference (static can_be_optimized resample users re-bind their sum dst via
     // rebind_onednn_reuse_optimized_dst_if_needed -> get_reused_eltwmem_idx), so the walk is allocation-free:
-    // collect_path stays false and F6 reads the path_has_output summary instead of the path itself.
+    // the sum-into-visible-buffer check reads the path_has_output summary.
     std::optional<program_helpers::buffer_owner> dep_owner_cache;
     auto dep_owner = [&]() -> const program_helpers::buffer_owner& {
         if (!dep_owner_cache) {
             dep_owner_cache = program_helpers::resolve_buffer_owner(
-                dep_node, program_helpers::view_resolution::include_post_freeze_candidates, /*collect_path=*/false);
+                dep_node, program_helpers::view_resolution::include_post_freeze_candidates);
         }
         return *dep_owner_cache;
     };
