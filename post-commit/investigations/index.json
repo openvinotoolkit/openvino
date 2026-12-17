@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 249,
+  "total": 250,
   "entries": [
     {
       "investigation_id": "2026-09-23-19-32-29-000-35899229472",
@@ -2554,6 +2554,17 @@
       "category": "Dependencies",
       "signature_hash": "114fc1f4eeeb0820",
       "commit_sha": "6d8e384e361095774ea41f703f26282aba5c7418"
+    },
+    {
+      "investigation_id": "2026-12-17-07-23-12-943-49788650771",
+      "run_id": "49788650771",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49788650771",
+      "workflow_name": "Linux (Ubuntu 22.04, ARM64 cross-compilation, Python 3.11)",
+      "timestamp": "2026-12-17T07:23:12Z",
+      "title": "Docs Python snippet ov_extensions.py fails: convert_model requires example_input once torch 2.16 defaults to dynamo",
+      "category": "Dependencies",
+      "signature_hash": "114fc1f4eeeb0820",
+      "commit_sha": "5fc37d6390f962a7fc3982850904b2914361eb60"
     }
   ]
 }

@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-17-07-23-12-943-49788650771",
+  "timestamp": "2026-12-17T07:23:12Z",
+  "run_id": "49788650771",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/49788650771",
+  "workflow_name": "Linux (Ubuntu 22.04, ARM64 cross-compilation, Python 3.11)",
+  "commit_sha": "5fc37d6390f962a7fc3982850904b2914361eb60",
+  "pr_number": "41003",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41003",
+  "author": "azhai219",
+  "category": "Dependencies",
+  "title": "Docs Python snippet ov_extensions.py fails: convert_model requires example_input once torch 2.16 defaults to dynamo",
+  "signature": "example_input is required when dynamo=True; pass dynamo=False to use TorchScript.|Dependencies",
+  "signature_hash": "114fc1f4eeeb0820",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Python API tests / Python API tests",
+      "conclusion": "failure",
+      "symptom": "Docs Python snippets step fails: ov_extensions.py line 84 convert_model raises ovc Error about missing example_input"
+    },
+    {
+      "name": "ci/gha_overall_status_ubuntu_22_arm64_cross_compilation",
+      "conclusion": "failure",
+      "symptom": "Aggregate status job fails because the Python API tests job failed"
+    }
+  ],
+  "key_errors": [
+    "File \"/__w/openvino/openvino/docs/articles_en/assets/snippets/ov_extensions.py\", line 84, in <module>: ov_model = convert_model(input_model=model, extension=[hardtanh_ext])",
+    "File \"/venv/lib/python3.11/site-packages/openvino/tools/ovc/moc_frontend/pytorch_frontend_utils.py\", line 230, in get_pytorch_decoder: raise Error(\"example_input is required when dynamo=True; pass dynamo=False to use TorchScript.\")",
+    "openvino.tools.ovc.error.Error: example_input is required when dynamo=True; pass dynamo=False to use TorchScript.",
+    "Successfully installed ... torch-2.16.0+cpu torchvision-0.29.2+cpu (Docs Python snippets step, no -c constraints.txt)"
+  ],
+  "root_cause": "The Docs Python snippets step in the run's workflow version (pinned to 5fc37d63) installs src/bindings/python/src/openvino/preprocess/torchvision/requirements.txt without -c tests/constraints.txt. That file pins torch>=2.7.0 with no upper bound, so pip resolved torch-2.16.0+cpu. In tools/ovc/openvino/tools/ovc/moc_frontend/pytorch_frontend_utils.py, default_dynamo() returns True for torch >= 2.16.0.dev0 because TorchScript was removed in 2.16. convert_model therefore sets dynamo=True for the nn.Module in docs/articles_en/assets/snippets/ov_extensions.py:84, which passes no example_input, so get_pytorch_decoder() raises. The local master checkout (fe122388) already passes -c ${INSTALL_TEST_DIR}/constraints.txt (tests/constraints.txt pins torch==2.13.0), which would avoid torch 2.16. The failing run's workflow predates that change, so the failure is most likely already mitigated on master but not yet confirmed by a run. The head commit 5fc37d63 (PR 41003, CPU gather fix) does not touch OVC, docs, or the Python test workflow, so it is not the cause. This is the same signature as pattern 114fc1f4eeeb0820 (runs 49780679436, 49826392296, 49861136285).",
+  "reproduction_steps": "Install torch>=2.16 (CPU) and the matching OpenVINO Python wheel, then run: PYTHONPATH=docs/articles_en/assets python3 docs/articles_en/assets/snippets/ov_extensions.py. Expect openvino.tools.ovc.error.Error about example_input. To reproduce the CI install path, run pip install -r src/bindings/python/src/openvino/preprocess/torchvision/requirements.txt without -c tests/constraints.txt.",
+  "recommended_actions": [
+    "Confirm that the next post-commit run on master installs torch 2.13.0 from tests/constraints.txt in the Docs Python snippets step. Do not treat this as fixed until a run confirms it.",
+    "Fix docs/articles_en/assets/snippets/ov_extensions.py:84 by passing example_input (for example torch.randn(...) matching the HardTanh input) to convert_model, so the snippet does not depend on torch version or dynamo defaults.",
+    "Consider adding an upper bound (for example torch<2.16) to src/bindings/python/src/openvino/preprocess/torchvision/requirements.txt, which currently pins only torch>=2.7.0, so no install path depends on the constraints file alone."
+  ],
+  "prevention_strategies": "Keep every pip install of the torchvision preprocess requirements under the tests/constraints.txt pin. Keep docs snippets that call convert_model on torch modules explicit about example_input so they run under both dynamo=True and dynamo=False.",
+  "historical_context": "Same signature as pattern 114fc1f4eeeb0820, first seen 2026-12-16T15:31:34Z and recurring on runs 49826392296, 49861136285, and 49780679436 (Manylinux 2_28, Python 3.11/3.12/3.13 Python API tests). The 49780679436 investigation identified the same root cause."
+}
