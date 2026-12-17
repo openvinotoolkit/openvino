@@ -2,6 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include <algorithm>
+#include <cstdlib>
+#include <filesystem>
+#include <utility>
+
+#include "common_test_utils/common_utils.hpp"
 #include "common_test_utils/ov_tensor_utils.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
@@ -13,6 +19,41 @@
 
 namespace {
 using ov::test::InputShape;
+
+class ScopedFCF16Weights {
+public:
+    explicit ScopedFCF16Weights(const char* enabled) {
+        update(enabled);
+    }
+
+    ~ScopedFCF16Weights() {
+        update(previous.c_str());
+    }
+
+    ScopedFCF16Weights(const ScopedFCF16Weights&) = delete;
+    ScopedFCF16Weights& operator=(const ScopedFCF16Weights&) = delete;
+
+private:
+    static constexpr auto name = "OV_GPU_KEEP_FC_F16_WEIGHTS";
+    const std::string previous = std::getenv(name) ? std::getenv(name) : "";
+
+    static void update(const char* value) {
+#ifdef _WIN32
+        _putenv_s(name, value);
+#else
+        if (*value) {
+            ::setenv(name, value, 1);
+        } else {
+            ::unsetenv(name);
+        }
+#endif
+    }
+};
+
+bool supports_fp16(const ov::Core& core) {
+    const auto capabilities = core.get_property(ov::test::utils::DEVICE_GPU, ov::device::capabilities);
+    return std::find(capabilities.begin(), capabilities.end(), ov::device::capability::FP16) != capabilities.end();
+}
 
 using FCF16WeightsParams = std::tuple<InputShape,  // activations shape
                                       ov::Shape,   // weights shape
@@ -68,6 +109,10 @@ protected:
 };
 
 TEST_P(FCF16WeightsF32Inference, Inference) {
+    if (!supports_fp16(*core)) {
+        GTEST_SKIP() << "FP16 support is required";
+    }
+    const ScopedFCF16Weights enable("1");
     run();
     check_results();
 }
@@ -101,6 +146,15 @@ public:
 
 protected:
     static constexpr size_t vocab_size = 96;
+
+    std::string cache_dir;
+
+    void TearDown() override {
+        if (!cache_dir.empty()) {
+            std::filesystem::remove_all(cache_dir);
+        }
+        SubgraphBaseTest::TearDown();
+    }
 
     void SetUp() override {
         targetDevice = ov::test::utils::DEVICE_GPU;
@@ -143,8 +197,34 @@ protected:
 };
 
 TEST_P(FCF16TiedWeightsF32Inference, Inference) {
+    if (!supports_fp16(*core)) {
+        GTEST_SKIP() << "FP16 support is required";
+    }
+    const ScopedFCF16Weights enable("1");
     run();
     check_results();
+}
+
+TEST_P(FCF16TiedWeightsF32Inference, OptInSeparatesCacheEntries) {
+    if (!supports_fp16(*core)) {
+        GTEST_SKIP() << "FP16 support is required";
+    }
+    cache_dir = ov::test::utils::generateTestFilePrefix() + "_fc_f16_cache";
+    configuration.emplace(ov::cache_dir(cache_dir));
+    for (const auto& [enabled, cached] : {std::pair{false, false}, std::pair{true, false}, std::pair{false, true}, std::pair{true, true}}) {
+        const ScopedFCF16Weights enable(enabled ? "1" : "");
+        const auto compiled = core->compile_model(function, targetDevice, configuration);
+        EXPECT_EQ(compiled.get_property(ov::loaded_from_cache), cached);
+        const auto nodes = ov::test::GetNodesWithTypes(compiled.get_runtime_model(), {"FullyConnected"});
+        ASSERT_EQ(nodes.size(), 1u);
+        const auto& info = nodes.front()->get_rt_info();
+        if (enabled) {
+            ASSERT_NE(info.find("weights_precision"), info.end());
+            EXPECT_EQ(info.at("weights_precision").as<std::string>(), ov::element::f16.get_type_name());
+        } else {
+            EXPECT_EQ(info.find("weights_precision"), info.end());
+        }
+    }
 }
 
 INSTANTIATE_TEST_SUITE_P(smoke_FCF16TiedWeightsF32Inference,

@@ -661,27 +661,29 @@ public:
 namespace {
 
 bool skip_constant_precision_preservation(const std::shared_ptr<const ov::Node>& node,
-                                          const std::unordered_set<const ov::Node*>& sincos_constants) {
+                                          const std::unordered_set<const ov::Node*>& sincos_constants,
+                                          bool keep_fc_f16_weights) {
     const auto targets = node->get_output_target_inputs(0);
     const ov::Node* next_node = node.get();
     if (!targets.empty()) {
         next_node = targets.begin()->get_node();
     }
-    auto is_weights_consumer = [](const ov::Node* consumer) {
-        return ov::is_type_any_of<ov::op::v0::MatMul,
-                                  ov::op::internal::MOE,
-                                  ov::op::internal::GatherMatmulCompressed,
-                                  ov::op::internal::GroupedMatMulCompressed>(consumer);
-    };
     if (ov::is_type<ov::op::v0::Convert>(next_node)) {
-        // Check every consumer: the Convert of tied weights also feeds an embedding Gather, and the target order is arbitrary.
         const auto convert_targets = next_node->get_output_target_inputs(0);
-        if (std::any_of(convert_targets.begin(), convert_targets.end(), [&](const ov::Input<ov::Node>& target) {
-                return is_weights_consumer(target.get_node());
+        // A tied embedding can feed Gather and MatMul through the same Convert. Only broaden the search for opted-in FC weights.
+        if (keep_fc_f16_weights && node->get_output_element_type(0) == ov::element::f16 && next_node->get_output_element_type(0) == ov::element::f32 &&
+            std::any_of(convert_targets.begin(), convert_targets.end(), [](const ov::Input<ov::Node>& target) {
+                const auto* consumer = target.get_node();
+                return target.get_index() == 1 && ov::is_type<ov::op::v0::MatMul>(consumer) && consumer->get_input_element_type(0) == ov::element::f32;
             })) {
             return false;
         }
-    } else if (is_weights_consumer(next_node)) {
+        if (!convert_targets.empty()) {
+            next_node = convert_targets.begin()->get_node();
+        }
+    }
+    if (ov::is_type_any_of<ov::op::v0::MatMul, ov::op::internal::MOE, ov::op::internal::GatherMatmulCompressed, ov::op::internal::GroupedMatMulCompressed>(
+            next_node)) {
         return false;
     }
     return sincos_constants.count(node.get()) == 0;
@@ -1072,6 +1074,8 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
     if (infer_precision != ov::element::dynamic && !fp_precision_supported(infer_precision)) {
         infer_precision = fallback_precision;
     }
+    // Keep the existing dispatch by default: mixed weights can trade large-M GEMM throughput for faster decode.
+    const bool keep_fc_f16_weights = infer_precision == ov::element::f32 && device_info.supports_fp16 && ExecutionConfig::is_fc_f16_weights_enabled();
     const bool cm_jit_supported = (device_info.arch == cldnn::gpu_arch::xe2 || device_info.arch == cldnn::gpu_arch::xe3) &&
                                   check_cm_jit_support(m_context->get_engine(), config);
     {
@@ -1249,10 +1253,9 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         auto sincos_constants = std::make_shared<CollectSinCosConstantsForPrecisionPreservation::ConstantSet>();
         manager.register_pass<CollectSinCosConstantsForPrecisionPreservation>(sincos_constants);
         manager.register_pass<ov::pass::KeepConstantsPrecisionAndAddConverts>();
-        pass_config->set_callback<ov::pass::KeepConstantsPrecisionAndAddConverts>(
-            [sincos_constants](const_node_ptr& node) -> bool {
-                return ov::intel_gpu::skip_constant_precision_preservation(node, *sincos_constants);
-            });
+        pass_config->set_callback<ov::pass::KeepConstantsPrecisionAndAddConverts>([sincos_constants, keep_fc_f16_weights](const_node_ptr& node) -> bool {
+            return ov::intel_gpu::skip_constant_precision_preservation(node, *sincos_constants, keep_fc_f16_weights);
+        });
 
         // Disable subtract folding only for the dGPUs to meet the requirements of oneDNN:
         // it expects to have the same data type for weights and zero points (apply it only for u8 data type, since other compression
@@ -1981,8 +1984,6 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         manager.register_pass<ov::intel_gpu::L2NormToRMS>(device_info.max_work_group_size);
         manager.register_pass<ov::intel_gpu::IncreaseRMSInputPrecision>();
         manager.register_pass<ov::intel_gpu::ClampFP16Output>();
-        const bool keep_fc_f16_weights =
-            infer_precision == ov::element::f32 && device_info.supports_fp16 && !GPU_DEBUG_VALUE_OR(config.get_disable_fc_f16_weights(), false);
         manager.register_pass<ov::intel_gpu::ConvertMatMulToFullyConnected>(device_info.supports_immad, keep_fc_f16_weights);
         if (keep_fc_f16_weights) {
             // Tied embedding weights: gather f16 rows instead of keeping an extra f32 copy of the weights for the Gather

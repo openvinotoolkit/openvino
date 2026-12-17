@@ -37,6 +37,7 @@
 #include "openvino/runtime/plugin_config.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "openvino/runtime/weightless_properties_utils.hpp"
+#include "openvino/util/env_util.hpp"
 #include "ov_ops/dynamic_quantize.hpp"
 #include "ov_ops/rms.hpp"
 #include "transformations/utils/utils.hpp"
@@ -46,6 +47,10 @@
 #endif
 
 namespace ov::intel_gpu {
+
+bool ExecutionConfig::is_fc_f16_weights_enabled() {
+    return ov::util::getenv_bool("OV_GPU_KEEP_FC_F16_WEIGHTS");
+}
 
 namespace {
 

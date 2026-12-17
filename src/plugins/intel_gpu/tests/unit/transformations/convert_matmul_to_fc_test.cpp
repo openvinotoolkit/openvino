@@ -1609,7 +1609,31 @@ TEST_F(TransformationTestsF, ConvertMatMulToFullyConnectedKeepF16WeightsTranspos
     }
 }
 
-// Tied embedding weights: the Gather keeps the Convert, which is constant folded into f32 weights as before.
+TEST_F(TransformationTestsF, ConvertMatMulToFullyConnectedKeepF16WeightsSharedTranspose) {
+    {
+        auto first = std::make_shared<ov::opset1::Parameter>(ov::element::f32, ov::PartialShape{-1, 32});
+        auto second = std::make_shared<ov::opset1::Parameter>(ov::element::f32, ov::PartialShape{-1, 32});
+        auto weights = ov::opset1::Constant::create(ov::element::f16, ov::Shape{32, 64}, {1});
+        auto convert = make_kept_f16_weights(weights);
+        auto lhs = std::make_shared<ov::opset1::MatMul>(first, convert, false, false);
+        auto rhs = std::make_shared<ov::opset1::MatMul>(second, convert, false, false);
+        model = std::make_shared<ov::Model>(ov::OutputVector{lhs, rhs}, ov::ParameterVector{first, second});
+        manager.register_pass<ConvertMatMulToFullyConnected>(false, true);
+    }
+    {
+        auto first = std::make_shared<ov::opset1::Parameter>(ov::element::f32, ov::PartialShape{-1, 32});
+        auto second = std::make_shared<ov::opset1::Parameter>(ov::element::f32, ov::PartialShape{-1, 32});
+        auto weights = ov::opset1::Constant::create(ov::element::f16, ov::Shape{32, 64}, {1});
+        auto order = ov::opset1::Constant::create(ov::element::i32, ov::Shape{2}, {1, 0});
+        auto transposed_weights = std::make_shared<ov::opset1::Transpose>(weights, order);
+        auto lhs = std::make_shared<op::FullyConnected>(first, transposed_weights, std::make_shared<op::Placeholder>(), ov::element::f32);
+        auto rhs = std::make_shared<op::FullyConnected>(second, transposed_weights, std::make_shared<op::Placeholder>(), ov::element::f32);
+        model_ref = std::make_shared<ov::Model>(ov::OutputVector{lhs, rhs}, ov::ParameterVector{first, second});
+        comparator.enable(FunctionsComparator::CONSUMERS_COUNT);
+    }
+}
+
+// The FC pass leaves the Gather's Convert in place for MoveDecompressionAfterGather.
 TEST_F(TransformationTestsF, ConvertMatMulToFullyConnectedKeepF16WeightsSharedWithGather) {
     {
         auto input = std::make_shared<ov::opset1::Parameter>(ov::element::f32, ov::PartialShape{-1, -1, 32});
@@ -1667,6 +1691,7 @@ TEST_F(TransformationTestsF, ConvertMatMulToFullyConnectedKeepF16WeightsNotMarke
         model = std::make_shared<ov::Model>(ov::OutputVector{matmul}, ov::ParameterVector{input});
         manager.register_pass<ConvertMatMulToFullyConnected>(false, true);
     }
+
     {
         auto input = std::make_shared<ov::opset1::Parameter>(ov::element::f32, ov::PartialShape{-1, -1, 32});
         auto weights = ov::opset1::Constant::create(ov::element::f16, ov::Shape{64, 32}, {1});
@@ -1674,6 +1699,31 @@ TEST_F(TransformationTestsF, ConvertMatMulToFullyConnectedKeepF16WeightsNotMarke
         auto no_bias = std::make_shared<ov::intel_gpu::op::Placeholder>();
         auto fc = std::make_shared<op::FullyConnected>(input, convert, no_bias, ov::element::f32);
 
+        model_ref = std::make_shared<ov::Model>(ov::OutputVector{fc}, ov::ParameterVector{input});
+    }
+}
+
+TEST_F(TransformationTestsF, ConvertMatMulToFullyConnectedKeepF16WeightsDeclinesF16Activations) {
+    const auto make_input = []() {
+        return std::make_shared<ov::opset1::Parameter>(ov::element::f16, ov::PartialShape{-1, 32});
+    };
+    const auto make_weights = []() {
+        return make_kept_f16_weights(ov::opset1::Constant::create(ov::element::f16, ov::Shape{64, 32}, {1}));
+    };
+    {
+        auto input = make_input();
+        auto matmul = std::make_shared<ov::op::TypeRelaxed<ov::opset1::MatMul>>(ov::element::TypeVector{ov::element::f32, ov::element::f32},
+                                                                                ov::element::TypeVector{ov::element::f32},
+                                                                                ov::op::TemporaryReplaceOutputType(input, ov::element::f32).get(),
+                                                                                make_weights(),
+                                                                                false,
+                                                                                true);
+        model = std::make_shared<ov::Model>(ov::OutputVector{matmul}, ov::ParameterVector{input});
+        manager.register_pass<ConvertMatMulToFullyConnected>(false, true);
+    }
+    {
+        auto input = make_input();
+        auto fc = std::make_shared<op::FullyConnected>(input, make_weights(), std::make_shared<op::Placeholder>(), ov::element::f32);
         model_ref = std::make_shared<ov::Model>(ov::OutputVector{fc}, ov::ParameterVector{input});
     }
 }
