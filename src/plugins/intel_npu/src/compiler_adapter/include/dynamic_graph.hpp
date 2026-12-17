@@ -4,8 +4,6 @@
 
 #pragma once
 
-#include <ze_graph_ext.h>
-
 #include <atomic>
 #include <mutex>
 

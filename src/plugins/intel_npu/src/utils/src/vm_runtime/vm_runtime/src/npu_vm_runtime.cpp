@@ -12,9 +12,7 @@
 
 #include <ze_command_queue_npu_ext.h>
 #include <openvino/core/layout.hpp>
-#include <openvino/core/type/element_type.hpp>
 
-#include <ze_graph_ext.h>
 #include <intel_npu/utils/zero/zero_init.hpp>
 #include <intel_npu/utils/zero/zero_utils.hpp>
 #include <intel_npu/utils/zero/zero_wrappers.hpp>
@@ -22,14 +20,12 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <cstring>
 #include <exception>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <new>
 #include <optional>
-#include <string>
 #include <utility>
 #include <vector>
 
@@ -63,44 +59,6 @@ struct _npu_vm_runtime_handle_t {
 
 namespace {
 constexpr uint32_t MAX_COMMAND_QUEUE_PRIORITIES = 3;
-constexpr uint32_t MAX_GRAPH_ARG_DIMS = ZE_MAX_GRAPH_ARGUMENT_DIMENSIONS_SIZE;
-constexpr uint32_t MAX_GRAPH_TENSOR_REF_DIMS = ZE_MAX_GRAPH_TENSOR_REF_DIMS;
-
-ze_graph_argument_precision_t toZeGraphPrecision(const ov::element::Type& precision) {
-    static const std::vector<std::pair<ov::element::Type, ze_graph_argument_precision_t>> precisions = {
-            {ov::element::f64, ZE_GRAPH_ARGUMENT_PRECISION_FP64},
-            {ov::element::f32, ZE_GRAPH_ARGUMENT_PRECISION_FP32},
-            {ov::element::f16, ZE_GRAPH_ARGUMENT_PRECISION_FP16},
-            {ov::element::bf16, ZE_GRAPH_ARGUMENT_PRECISION_BF16},
-            {ov::element::u64, ZE_GRAPH_ARGUMENT_PRECISION_UINT64},
-            {ov::element::u32, ZE_GRAPH_ARGUMENT_PRECISION_UINT32},
-            {ov::element::u16, ZE_GRAPH_ARGUMENT_PRECISION_UINT16},
-            {ov::element::u8, ZE_GRAPH_ARGUMENT_PRECISION_UINT8},
-            {ov::element::u4, ZE_GRAPH_ARGUMENT_PRECISION_UINT4},
-            {ov::element::u1, ZE_GRAPH_ARGUMENT_PRECISION_BIN},
-            {ov::element::i64, ZE_GRAPH_ARGUMENT_PRECISION_INT64},
-            {ov::element::i32, ZE_GRAPH_ARGUMENT_PRECISION_INT32},
-            {ov::element::i16, ZE_GRAPH_ARGUMENT_PRECISION_INT16},
-            {ov::element::i8, ZE_GRAPH_ARGUMENT_PRECISION_INT8},
-            {ov::element::i4, ZE_GRAPH_ARGUMENT_PRECISION_INT4},
-            {ov::element::nf4, ZE_GRAPH_ARGUMENT_PRECISION_NF4},
-            {ov::element::boolean, ZE_GRAPH_ARGUMENT_PRECISION_BOOLEAN},
-    };
-
-    const auto it = std::find_if(precisions.begin(), precisions.end(), [&](const auto& entry) {
-        return entry.first == precision;
-    });
-    return it != precisions.end() ? it->second : ZE_GRAPH_ARGUMENT_PRECISION_UNKNOWN;
-}
-
-void copyString(char* dst, size_t dstSize, const std::string& src) {
-    if (dst == nullptr || dstSize == 0) {
-        return;
-    }
-
-    std::strncpy(dst, src.c_str(), dstSize - 1);
-    dst[dstSize - 1] = '\0';  // NOLINT(cppcoreguidelines-pro-bounds-pointer-arithmetic)
-}
 
 std::shared_ptr<intel_npu::CommandQueue> createCmdQueue(
         const std::shared_ptr<intel_npu::ZeroInitStructsHolder>& initStructs, const npu_vm_command_queue_desc& desc,
@@ -323,136 +281,19 @@ DLLEXPORT npu_vm_runtime_result_t NPU_VM_RUNTIME_APICALL npuVMRuntimeDestroy(npu
     return result;
 }
 
-DLLEXPORT npu_vm_runtime_result_t NPU_VM_RUNTIME_APICALL npuVMRuntimeGetMetadata(
-        npu_vm_runtime_handle_t hRuntime, uint32_t argIndex, ze_graph_argument_properties_3_t* pGraphArgumentProperties,
-        ze_graph_argument_metadata_t* pGraphArgumentMetadata, int64_t* upperBound) {
-    if (hRuntime == nullptr || pGraphArgumentProperties == nullptr || pGraphArgumentMetadata == nullptr ||
-        upperBound == nullptr) {
+DLLEXPORT npu_vm_runtime_result_t NPU_VM_RUNTIME_APICALL
+npuVMRuntimeGetMetadata(npu_vm_runtime_handle_t hRuntime, intel_npu::vm::NetworkMetadata& metadata) {
+    if (hRuntime == nullptr) {
         return NPU_VM_RUNTIME_RESULT_ERROR_INVALID_NULL_POINTER;
     }
 
+    if (hRuntime->metadata.inputs.empty() && hRuntime->metadata.outputs.empty()) {
+        NPU_VM_LOG_ERROR("Network metadata is not available in VM runtime");
+        return NPU_VM_RUNTIME_RESULT_ERROR_UNKNOWN;
+    }
+
     try {
-        const intel_npu::vm::IODescriptor* descriptor = nullptr;
-        ze_graph_argument_type_t argType = ZE_GRAPH_ARGUMENT_TYPE_INPUT;
-
-        const auto inputCount = hRuntime->metadata.inputs.size();
-        const auto outputCount = hRuntime->metadata.outputs.size();
-
-        if (argIndex < inputCount) {
-            descriptor = &hRuntime->metadata.inputs.at(argIndex);
-            argType = ZE_GRAPH_ARGUMENT_TYPE_INPUT;
-        } else if (argIndex < inputCount + outputCount) {
-            descriptor = &hRuntime->metadata.outputs.at(argIndex - inputCount);
-            argType = ZE_GRAPH_ARGUMENT_TYPE_OUTPUT;
-        } else {
-            return NPU_VM_RUNTIME_RESULT_ERROR_UNKNOWN;
-        }
-
-        *pGraphArgumentProperties = {};
-        pGraphArgumentProperties->stype = ZE_STRUCTURE_TYPE_GRAPH_ARGUMENT_PROPERTIES_3;
-        pGraphArgumentProperties->pNext = nullptr;
-        pGraphArgumentProperties->type = argType;
-        pGraphArgumentProperties->networkPrecision = toZeGraphPrecision(descriptor->precision);
-        pGraphArgumentProperties->devicePrecision = toZeGraphPrecision(descriptor->precision);
-        pGraphArgumentProperties->networkLayout = ZE_GRAPH_ARGUMENT_LAYOUT_ANY;
-        pGraphArgumentProperties->deviceLayout = ZE_GRAPH_ARGUMENT_LAYOUT_ANY;
-        pGraphArgumentProperties->quantReverseScale = 1.0f;
-        pGraphArgumentProperties->quantZeroPoint = 0;
-        pGraphArgumentProperties->associated_tensor_names_count = 0;
-
-        // The ze_graph_* properties expose fixed-size C arrays and `upperBound` is a raw pointer parameter, so
-        // array-to-pointer decay and indexed access are unavoidable when populating them.
-        // NOLINTBEGIN
-        copyString(pGraphArgumentProperties->name, ZE_MAX_GRAPH_ARGUMENT_NAME, descriptor->nameFromCompiler);
-        copyString(pGraphArgumentProperties->debug_friendly_name, ZE_MAX_GRAPH_ARGUMENT_NAME,
-                   descriptor->nodeFriendlyName.empty() ? descriptor->nameFromCompiler : descriptor->nodeFriendlyName);
-
-        for (uint32_t i = 0; i < MAX_GRAPH_ARG_DIMS; ++i) {
-            pGraphArgumentProperties->dims[i] = 0;
-            upperBound[i] = 0;
-        }
-
-        const auto rank = descriptor->shapeFromCompiler.rank();
-        if (rank.is_static()) {
-            const auto rankLength = static_cast<size_t>(rank.get_length());
-            const auto cappedRank = std::min(rankLength, static_cast<size_t>(MAX_GRAPH_ARG_DIMS));
-            pGraphArgumentProperties->dims_count = static_cast<uint32_t>(cappedRank);
-
-            uint32_t dimIdx = 0;
-            for (const auto& dim : descriptor->shapeFromCompiler) {
-                if (dimIdx >= pGraphArgumentProperties->dims_count) {
-                    break;
-                }
-                if (!dim.is_dynamic() && dim.get_length() >= 0 &&
-                    static_cast<uint64_t>(dim.get_length()) <= std::numeric_limits<uint32_t>::max()) {
-                    const auto dimVal = static_cast<uint32_t>(dim.get_length());
-                    pGraphArgumentProperties->dims[dimIdx] = dimVal;
-                    upperBound[dimIdx] = static_cast<int64_t>(dimVal);
-                }
-                ++dimIdx;
-            }
-        } else {
-            pGraphArgumentProperties->dims_count = 0;
-        }
-        // NOLINTEND
-
-        *pGraphArgumentMetadata = {};
-        pGraphArgumentMetadata->stype = ZE_STRUCTURE_TYPE_GRAPH_ARGUMENT_METADATA;
-        pGraphArgumentMetadata->pNext = nullptr;
-        pGraphArgumentMetadata->type = argType;
-        pGraphArgumentMetadata->data_type = ZE_GRAPH_METADATA_TYPE_UNDEFINED;
-
-        std::vector<std::string> tensorNames(descriptor->outputTensorNames.begin(),
-                                             descriptor->outputTensorNames.end());
-        std::sort(tensorNames.begin(), tensorNames.end());
-
-        const auto tensorNameCount = static_cast<uint32_t>(
-                std::min(tensorNames.size(), static_cast<size_t>(ZE_MAX_GRAPH_TENSOR_NAMES_SIZE)));
-        pGraphArgumentMetadata->tensor_names_count = tensorNameCount;
-        // The ze_graph_* metadata exposes fixed-size C arrays, so array-to-pointer decay and indexed access are
-        // unavoidable when populating them.
-        // NOLINTBEGIN
-        for (uint32_t i = 0; i < tensorNameCount; ++i) {
-            copyString(pGraphArgumentMetadata->tensor_names[i], ZE_MAX_GRAPH_ARGUMENT_NAME, tensorNames.at(i));
-        }
-
-        // copy tensors names to associated_tensor_names
-        pGraphArgumentProperties->associated_tensor_names_count = pGraphArgumentMetadata->tensor_names_count;
-        for (uint32_t i = 0; i < tensorNameCount; i++) {
-            copyString(pGraphArgumentProperties->associated_tensor_names[i], ZE_MAX_GRAPH_ARGUMENT_NAME,
-                       tensorNames.at(i));
-        }
-
-        const auto friendlyName =
-                descriptor->nodeFriendlyName.empty() ? descriptor->nameFromCompiler : descriptor->nodeFriendlyName;
-        copyString(pGraphArgumentMetadata->friendly_name, ZE_MAX_GRAPH_ARGUMENT_NAME, friendlyName);
-        copyString(pGraphArgumentMetadata->input_name, ZE_MAX_GRAPH_ARGUMENT_NAME, descriptor->nameFromCompiler);
-
-        for (uint32_t i = 0; i < MAX_GRAPH_TENSOR_REF_DIMS; ++i) {
-            pGraphArgumentMetadata->shape[i] = 0;
-        }
-
-        const auto& metadataShape = descriptor->shapeFromIRModel.has_value() ? descriptor->shapeFromIRModel.value()
-                                                                             : descriptor->shapeFromCompiler;
-        const auto metadataRank = metadataShape.rank();
-        if (metadataRank.is_static()) {
-            const auto rankLength = static_cast<size_t>(metadataRank.get_length());
-            const auto cappedRank = std::min(rankLength, static_cast<size_t>(MAX_GRAPH_TENSOR_REF_DIMS));
-            pGraphArgumentMetadata->shape_size = static_cast<uint32_t>(cappedRank);
-
-            uint32_t shapeIdx = 0;
-            for (const auto& dim : metadataShape) {
-                if (shapeIdx >= pGraphArgumentMetadata->shape_size) {
-                    break;
-                }
-                pGraphArgumentMetadata->shape[shapeIdx] = dim.is_dynamic() ? std::numeric_limits<uint64_t>::max()
-                                                                           : static_cast<uint64_t>(dim.get_length());
-                ++shapeIdx;
-            }
-        } else {
-            pGraphArgumentMetadata->shape_size = 0;
-        }
-        // NOLINTEND
+        metadata = hRuntime->metadata;
     } catch (const std::exception& e) {
         NPU_VM_LOG_ERROR("Exception while getting metadata: {}", e.what());
         return NPU_VM_RUNTIME_RESULT_ERROR_UNKNOWN;
