@@ -33,7 +33,6 @@ ov_add_test_target(
         openvino_mp_transformations
         openvino::runtime::dev
         common_test_utils
-        unit_test_utils
         gtest_main
     ADD_CLANG_FORMAT
     LABELS

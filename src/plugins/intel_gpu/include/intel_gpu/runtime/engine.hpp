@@ -187,12 +187,6 @@ public:
 
     /// Returns onednn engine object which shares device and context with current engine
     dnnl::engine& get_onednn_engine() const;
-
-    /// Serializes oneDNN execution on this engine's device: oneDNN shares primitives between the engines of a device, so they
-    /// all share this lock. Workaround for MFDNN-15356, to be removed once it is resolved.
-    std::mutex& get_onednn_execution_mutex() const {
-        return *_onednn_execution_mutex;
-    }
 #endif
 
     /// Factory method which creates engine object with impl configured by @p engine_type
@@ -216,7 +210,6 @@ protected:
 
 #ifdef ENABLE_ONEDNN_FOR_GPU
     mutable std::mutex onednn_mutex;
-    std::shared_ptr<std::mutex> _onednn_execution_mutex = std::make_shared<std::mutex>();
     std::shared_ptr<dnnl::engine> _onednn_engine;
 #endif
 
