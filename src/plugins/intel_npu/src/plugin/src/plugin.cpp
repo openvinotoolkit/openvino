@@ -11,9 +11,6 @@
 #include "compiled_model.hpp"
 #ifdef ENABLE_INTEL_NPU_DSL
 #    include "dsl/compiled_model.hpp"
-#    ifdef DSL_GRAPH_SELFTEST
-#        include "dsl/graph_selftest.hpp"
-#    endif
 #endif
 #include "intel_npu/common/compiler_adapter_factory.hpp"
 #include "intel_npu/common/device_helpers.hpp"
@@ -275,11 +272,6 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
     update_global_properties(properties);
 
 #ifdef ENABLE_INTEL_NPU_DSL
-#    ifdef DSL_GRAPH_SELFTEST
-    if (properties.count("DSL_SELFTEST_ELF")) {
-        dsl::graphSelfTest(get_core().get(), properties);
-    }
-#    endif
     // The DSL path is chosen by its own property, before NPUW: GenAI sets NPU_USE_NPUW and NPUW_LLM for every LLM on NPU
     if (properties.count(dsl::package_key)) {
         return std::make_shared<dsl::CompiledModel>(model, shared_from_this(), properties);

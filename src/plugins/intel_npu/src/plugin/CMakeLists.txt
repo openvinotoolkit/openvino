@@ -43,17 +43,6 @@ if(ENABLE_INTEL_NPU_DSL)
     set(NPUDSL_HOST_LIB OFF CACHE BOOL "" FORCE)
     add_subdirectory("${DSL_RUNNER_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/dsl_model_runner" EXCLUDE_FROM_ALL)
     target_link_libraries(${TARGET_NAME} PRIVATE npudsl_runner npudsl_manifest)
-
-    # Spike: a self-test of the graph launch with the generic_compute smoke probe kernel
-    option(DSL_GRAPH_SELFTEST "Build the graph launch self-test into the NPU plugin" OFF)
-    if(DSL_GRAPH_SELFTEST)
-        set(DSL_SELFTEST_INCLUDE "" CACHE PATH "Directory with kernels/smoke_probe/kernel_smoke_probe.hpp")
-        target_sources(${TARGET_NAME} PRIVATE
-            ${CMAKE_CURRENT_SOURCE_DIR}/dsl/graph_selftest.cpp
-            ${CMAKE_CURRENT_SOURCE_DIR}/dsl/graph_selftest.hpp)
-        target_compile_definitions(${TARGET_NAME} PRIVATE DSL_GRAPH_SELFTEST)
-        target_include_directories(${TARGET_NAME} SYSTEM PRIVATE "${DSL_SELFTEST_INCLUDE}")
-    endif()
 endif()
 
 set_target_properties(${TARGET_NAME} PROPERTIES INTERPROCEDURAL_OPTIMIZATION_RELEASE ${ENABLE_LTO})
