@@ -619,7 +619,7 @@ TEST_P(ov_core_test, ov_core_import_model_props) {
     OV_EXPECT_OK(ov_core_create(&core));
     EXPECT_NE(nullptr, core);
 
-    char* optimization_capabilites = NULL;
+    char* optimization_capabilites = nullptr;
     ov_core_get_property(core, device_name.c_str(), "OPTIMIZATION_CAPABILITIES", &optimization_capabilites);
     bool supports_export_import = std::string(optimization_capabilites).find("EXPORT_IMPORT") != std::string::npos;
     ov_free(optimization_capabilites);

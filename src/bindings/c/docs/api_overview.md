@@ -136,6 +136,16 @@ typedef struct {
 ```
 typedef struct {
 
+    ov_variable_state_t** states;
+
+    size_t size;
+
+} ov_variable_state_list_t;
+```
+
+```
+typedef struct {
+
     void(OPENVINO_C_API_CALLBACK* callback_func)(void* args);
 
     void* args;
@@ -571,7 +581,7 @@ This struct represents OpenVINO entity and allows you to manipulate with plugins
                      const char* device_name,
                      ov_compiled_model_t** compiled_model);`
 
-  - Description: Imports a compiled model from the previously exported one.
+  - Description: Imports a compiled model from the previously exported one. The `content` buffer is referenced, not copied, and the device may read it again after the call returns (e.g. at the first inference), so it must stay valid and unmodified until the compiled model is freed with `ov_compiled_model_free`.
   - Parameters:
     - `core` -  A pointer `ov_core_t` instance.
     - `content` - A pointer to content of the exported model.
@@ -589,7 +599,7 @@ This struct represents OpenVINO entity and allows you to manipulate with plugins
                      const ov_property_t* properties,
                      ov_compiled_model_t** compiled_model);`
 
-  - Description: Imports a compiled model from the previously exported one, passing import-time properties as an array of `ov_property_t`. For example, `ov_property_key_npuw_weights_handle_provider` takes a pointer to `ov_file_handle_provider_t` that supplies the weights file handle of a weightless model. The library takes ownership of every handle returned by `open` and may call it many times and from any thread while the compiled model lives, so `open` and `user_data` must stay valid and thread-safe for that time.
+  - Description: Imports a compiled model from the previously exported one, passing import-time properties as an array of `ov_property_t`. For example, `ov_property_key_npuw_weights_handle_provider` takes a pointer to `ov_file_handle_provider_t` that supplies the weights file handle of a weightless model. The library takes ownership of every handle returned by `open` and may call it many times and from any thread while the compiled model lives, so `open` and `user_data` must stay valid and thread-safe for that time. The `content` buffer is referenced, not copied, and must stay valid and unmodified until the compiled model is freed.
   - Parameters:
     - `core` -  A pointer `ov_core_t` instance.
     - `content` - A pointer to content of the exported model.
@@ -1084,6 +1094,51 @@ This struct provides an interface to infer requests of `ov_compiled_model_t` and
     - `infer_request` - A pointer to `ov_infer_request_t` instance.
     - `profiling_infos` - Vector of profiling information for operations in a model.
   - Return value:  None.
+
+- `ov_status_e ov_infer_request_query_state(const ov_infer_request_t* infer_request, ov_variable_state_list_t* states)`
+
+  - Description: Gets the variable states of the infer request. The list is empty for a stateless model. The states stay valid as long as the infer request is alive. Release the list with `ov_variable_state_list_free`.
+  - Parameters:
+    - `infer_request` - A pointer to `ov_infer_request_t` instance.
+    - `states` - The list of variable states.
+  - Return value:  Status code of the operation: OK(0) for success.
+
+## Variable State
+
+### Methods
+
+- `ov_status_e ov_variable_state_get_name(const ov_variable_state_t* state, char** name)`
+  - Description: Get the name of the variable state (the `variable_id` of the corresponding ReadValue).
+  - Parameters:
+    - `state` - A pointer to `ov_variable_state_t` instance.
+    - `name` - The name of the state. Release it with `ov_free`.
+  - Return value: Status code of the operation: OK(0) for success.
+
+- `ov_status_e ov_variable_state_get_state(const ov_variable_state_t* state, ov_tensor_t** tensor)`
+  - Description: Get the current value of the variable state.
+  - Parameters:
+    - `state` - A pointer to `ov_variable_state_t` instance.
+    - `tensor` - The newly created tensor holding the state. Release it with `ov_tensor_free`.
+  - Return value: Status code of the operation: OK(0) for success.
+
+- `ov_status_e ov_variable_state_set_state(ov_variable_state_t* state, const ov_tensor_t* tensor)`
+  - Description: Set the value of the variable state for the next inference.
+  - Parameters:
+    - `state` - A pointer to `ov_variable_state_t` instance.
+    - `tensor` - The tensor with the new value.
+  - Return value: Status code of the operation: OK(0) for success.
+
+- `ov_status_e ov_variable_state_reset(ov_variable_state_t* state)`
+  - Description: Reset the variable state to the default value of the corresponding ReadValue.
+  - Parameters:
+    - `state` - A pointer to `ov_variable_state_t` instance.
+  - Return value: Status code of the operation: OK(0) for success.
+
+- `void ov_variable_state_list_free(ov_variable_state_list_t* states)`
+  - Description: Release the list and every variable state it owns. The states must not be used afterwards.
+  - Parameters:
+    - `states` - A pointer to `ov_variable_state_list_t` instance.
+  - Return value: None.
 
 ## Tensor
 

@@ -397,6 +397,9 @@ ov_available_devices_free(ov_available_devices_t* devices);
 
 /**
  * @brief Imports a compiled model from the previously exported one.
+ * @note The content is referenced, not copied, and the device may read it again after this call returns (e.g. at the
+ * first inference). The buffer must stay valid and unmodified until the returned compiled model is released with
+ * ov_compiled_model_free().
  * @ingroup ov_core_c_api
  * @param core A pointer to the ov_core_t instance.
  * @param content A pointer to content of the exported model.
@@ -415,6 +418,9 @@ ov_core_import_model(const ov_core_t* core,
 /**
  * @brief Imports a compiled model from the previously exported one using an array of ov_property_t pairs.
  * Non-variadic alternative that accepts import-time properties, compatible with all FFI callers.
+ * @note The content is referenced, not copied, and the device may read it again after this call returns (e.g. at the
+ * first inference). The buffer must stay valid and unmodified until the returned compiled model is released with
+ * ov_compiled_model_free().
  * @ingroup ov_core_c_api
  * @param core            A pointer to the ov_core_t instance.
  * @param content         A pointer to content of the exported model.

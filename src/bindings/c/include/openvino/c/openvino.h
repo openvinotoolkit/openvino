@@ -38,3 +38,4 @@
 #include "openvino/c/ov_shape.h"
 #include "openvino/c/ov_tensor.h"
 #include "openvino/c/ov_util.h"
+#include "openvino/c/ov_variable_state.h"

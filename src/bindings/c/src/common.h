@@ -228,6 +228,14 @@ struct ov_infer_request {
 };
 
 /**
+ * @struct ov_variable_state
+ * @brief This is an interface of ov::VariableState
+ */
+struct ov_variable_state {
+    std::shared_ptr<ov::VariableState> object;
+};
+
+/**
  * @struct ov_layout
  * @brief This is an interface of ov::Layout
  */
