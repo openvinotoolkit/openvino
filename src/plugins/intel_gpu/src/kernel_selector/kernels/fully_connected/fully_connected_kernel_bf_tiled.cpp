@@ -17,7 +17,9 @@ static constexpr size_t lws_batches = 8;
 static constexpr size_t simd = 16;
 static constexpr size_t input_load_size = 4;
 static constexpr size_t min_quantize_grp_size = (simd * 2);  // SIMD * (min value of tile_ifm)
-// Group-64 DQ paths need the extra batch reuse to amortize frequent scale and zero-point loads.
+static constexpr size_t default_max_tile_b = 8;
+static constexpr size_t limited_max_tile_b = 4;
+// Smaller DQ groups retain wider batch reuse to amortize frequent scale and zero-point loads.
 static constexpr size_t min_scale_group_for_tile_b_limit = 128;
 static constexpr size_t min_slm_size = 256;
 static std::vector<size_t> available_quantize_grp_size = {128, 64, 32};
@@ -204,12 +206,16 @@ bool should_dynamic_quantize(const fully_connected_params& params) {
     return false;
 }
 
-bool should_limit_fp16_tile_b(const fully_connected_params& params) {
+size_t get_max_tile_b(const fully_connected_params& params) {
     if (params.engineInfo.supports_immad || !params.is_shape_agnostic || params.inputs[0].GetDType() != Datatype::F16) {
-        return false;
+        return default_max_tile_b;
     }
 
-    return !should_dynamic_quantize(params) || get_scale_group_size(params) >= min_scale_group_for_tile_b_limit;
+    if (should_dynamic_quantize(params) && get_scale_group_size(params) < min_scale_group_for_tile_b_limit) {
+        return default_max_tile_b;
+    }
+
+    return limited_max_tile_b;
 }
 
 bool is_weight_vertical(const fully_connected_params& params, size_t output_f) {
@@ -560,7 +566,7 @@ FullyConnected_bf_tiled::tune_params FullyConnected_bf_tiled::GetAutoTuneParams(
 
     if (params.weights.GetDType() == WeightsType::UINT4 || params.weights.GetDType() == WeightsType::INT4 ||
         (is_weight_dyn_quantizable(params) && should_dynamic_quantize(params))) {
-        const unsigned int default_tile_b = should_limit_fp16_tile_b(params) ? 4 : 8;
+        const auto default_tile_b = static_cast<unsigned int>(get_max_tile_b(params));
         // Only 4bit weight type is fully optimized to use SLM. In default kernel, SLM is not applied to 8bit weight.
         if (!params.is_shape_agnostic && batch == 1) {
             // Tuning for Meteor Lake
@@ -629,7 +635,7 @@ FullyConnected_bf_tiled::tune_params FullyConnected_bf_tiled::GetAutoTuneParams(
             if (params.engineInfo.supports_immad) {
                 selector.Case(tune_params(8, 1, 1, 4, 1, 1, 1, EXE_MODE_AGE_BASED));
             } else {
-                const unsigned int tile_b = should_limit_fp16_tile_b(params) ? 4 : 8;
+                const auto tile_b = static_cast<unsigned int>(get_max_tile_b(params));
                 selector.Case(tune_params(tile_b, std::min(max_tile_ofm, 2U), 1, 2, 1, 1, 1, EXE_MODE_AGE_BASED));
             }
         } else if (dtype == Datatype::F32) {
@@ -1021,7 +1027,7 @@ void FullyConnected_bf_tiled::SetDispatchDataFunc(KernelData& kd, const Dispatch
         // Configure workgroups for the selected kernel
         if (use_dyn_b) {
             size_t effective_batch = std::max(output_batch, (size_t)1);
-            const size_t max_tile_b = should_limit_fp16_tile_b(prim_params) ? 4 : 8;
+            const size_t max_tile_b = get_max_tile_b(prim_params);
             size_t tile_b = FullyConnected_bf_tiled_dyn_b::SelectTileB(effective_batch, max_tile_b);
             FullyConnected_bf_tiled_dyn_b dyn_b_impl;
             auto dyn_b_tparams = FullyConnected_bf_tiled_dyn_b::GetTuneParams(prim_params);
