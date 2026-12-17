@@ -29,7 +29,7 @@ reference implementations, and tests. For general C++ checks (conversions, narro
 - A new public op must be registered only in the latest opset (`opsetX_tbl.hpp`), using the matching `ov::op::vX`
   namespace. Older opset tables and existing registrations must not be edited. Internal ops (`ov::op::internal`) are
   not registered in opsets.
-- Check that `ops.hpp`, `ops_decl.hpp`, and the op count in `src/core/tests/opset.cpp` are updated consistently.
+- Check that `ops.hpp` and `ops_decl.hpp` are updated consistently.
 - `visit_attributes` must visit every attribute; check that it is covered by visitor tests in
   `src/core/tests/visitors/op/`.
 - `clone_with_new_inputs` must call `check_new_args_count` and preserve all attribute values.
