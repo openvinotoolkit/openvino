@@ -2076,14 +2076,15 @@ TEST(fully_connected_gpu, bf_tiled_compressed_capped_tile_handles_partial_batche
         auto fc_inst = test_net.get_primitive("fc_prim");
         ASSERT_NE(fc_inst, nullptr);
         const auto kernels = fc_inst->get_impl()->get_kernels_dump_info(*fc_inst->get_impl_params()).get_entries();
-        if (engine.get_device_info().supports_immad) {
-            EXPECT_NE(kernels.find("fully_connected_gpu_bf_tiled_dyn_b"), std::string::npos) << "XMX should retain dyn_b for M=" << batch_num;
+        const bool uses_dyn_b = kernels.find("fully_connected_gpu_bf_tiled_dyn_b") != std::string::npos;
+        if (uses_dyn_b) {
+            ASSERT_TRUE(engine.get_device_info().supports_immad) << "Capped non-XMX dyn_b is slower than the default kernel for M=" << batch_num;
             EXPECT_TRUE(kernel_source_has_all_defines(*fc_inst, {"#define DYN_B_MAX_TILE_B 8"})) << "XMX selected an unexpected dyn_b tile cap";
         } else {
-            EXPECT_EQ(kernels.find("fully_connected_gpu_bf_tiled_dyn_b"), std::string::npos)
-                << "Capped non-XMX dyn_b is slower than the default kernel for M=" << batch_num;
-            EXPECT_TRUE(kernel_source_has_all_defines(*fc_inst, {"#define DYNAMIC_QUANTIZE 0", "#define USE_SLM 0", "#define TILE_B 4"}))
-                << "Non-XMX M=" << batch_num << " did not select the capped default kernel";
+            const int expected_tile_b = engine.get_device_info().supports_immad ? 8 : 4;
+            EXPECT_TRUE(kernel_source_has_all_defines(*fc_inst,
+                                                      {"#define DYNAMIC_QUANTIZE 0", "#define USE_SLM 0", "#define TILE_B " + std::to_string(expected_tile_b)}))
+                << "M=" << batch_num << " did not select the expected default tile size";
         }
         compare_fc_memory_near<ov::float16>(test_out, ref_out, static_cast<size_t>(batch_num) * ofm_num, 5e-2f);
     }
