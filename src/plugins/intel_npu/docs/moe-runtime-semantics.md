@@ -87,7 +87,10 @@ processed by the FOLD pipeline and matches a symmetric three-GEMM
 `MOECompressed` whose gate, up and down scales are all single-consumer, static
 rank-3 f16 or f32 closure parameters of shape `[E, N, G]` with `G > 1`.
 If any scale is ineligible, none are relaid out. Rank-4 scales, per-channel
-scales, zero points and non-closure or shared scales are not transformed.
+scales, zero points and non-closure scales are not transformed. A scale
+Parameter with multiple consumers after FOLD also prevents the rewrite; sharing
+an original Constant does not necessarily do so, because FOLD can create
+separate Parameters for its uses.
 
 The relayout stores the scales as `[E, G, N]` and inserts a transpose so the
 `MOECompressed` graph still sees `[E, N, G]`. The backend must recognize this
