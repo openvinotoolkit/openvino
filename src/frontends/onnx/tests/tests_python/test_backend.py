@@ -70,7 +70,6 @@ from tests import (
     xfail_issue_onnx122_accuracy,
     xfail_issue_onnx122_cast_infinity,
     xfail_issue_onnx123_mod,
-    xfail_issue_onnx123_bfloat16,
     xfail_issue_onnx123_attention,
 )
 from tests.tests_python.utils.onnx_backend import OpenVinoTestBackend
@@ -738,31 +737,11 @@ tests_expected_to_fail = [
         "OnnxBackendNodeModelTest.test_mod_float64_mixed_sign_fmod_0_cpu",
     ),
     (
-        xfail_issue_onnx123_bfloat16,
-        # bfloat16 data-type handling / accuracy mismatch (dtype returned as uint16).
-        "OnnxBackendNodeModelTest.test_compress_bfloat16_cpu",
-        "OnnxBackendNodeModelTest.test_einsum_batch_matmul_bfloat16_cpu",
-        "OnnxBackendNodeModelTest.test_einsum_sum_bfloat16_cpu",
-        "OnnxBackendNodeModelTest.test_einsum_transpose_bfloat16_cpu",
-        "OnnxBackendNodeModelTest.test_onehot_with_bfloat16_values_cpu",
-        "OnnxBackendNodeModelTest.test_reversesequence_bfloat16_cpu",
-        "OnnxBackendNodeModelTest.test_unique_bfloat16_sorted_without_axis_cpu",
-    ),
-    (
         xfail_issue_onnx123_attention,
-        # Attention accuracy mismatch for bfloat16 and local/sliding-window variants.
-        "OnnxBackendNodeModelTest.test_attention_3d_causal_bf16_cpu",
-        "OnnxBackendNodeModelTest.test_attention_3d_causal_bf16_expanded_cpu",
+        # Attention accuracy mismatch for local/sliding-window variants and bf16 causal padded-KV expanded.
         "OnnxBackendNodeModelTest.test_attention_3d_local_window_cpu",
-        "OnnxBackendNodeModelTest.test_attention_4d_attn_mask_causal_bf16_cpu",
-        "OnnxBackendNodeModelTest.test_attention_4d_attn_mask_causal_bf16_expanded_cpu",
-        "OnnxBackendNodeModelTest.test_attention_4d_causal_bf16_cpu",
-        "OnnxBackendNodeModelTest.test_attention_4d_causal_bf16_expanded_cpu",
         "OnnxBackendNodeModelTest.test_attention_4d_causal_nonpad_negative_offset_structural_empty_expanded_cpu",
-        "OnnxBackendNodeModelTest.test_attention_4d_causal_padded_kv_bf16_cpu",
         "OnnxBackendNodeModelTest.test_attention_4d_causal_padded_kv_bf16_expanded_cpu",
-        "OnnxBackendNodeModelTest.test_attention_4d_padded_kv_bf16_cpu",
-        "OnnxBackendNodeModelTest.test_attention_4d_padded_kv_bf16_expanded_cpu",
         "OnnxBackendNodeModelTest.test_attention_bidirectional_window_cpu",
         "OnnxBackendNodeModelTest.test_attention_local_window_cpu",
         "OnnxBackendNodeModelTest.test_attention_local_window_ext_cache_rank2_mask_cpu",

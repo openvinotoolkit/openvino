@@ -207,9 +207,6 @@ xfail_issue_onnx122_cast_infinity = xfail_test(
 xfail_issue_onnx123_mod = xfail_test(
     reason="OV ONNX FE Mod-28 conversion fails for fmod float edge cases / mixed-sign "
            "fmod by zero (ONNX opset 28)")
-xfail_issue_onnx123_bfloat16 = xfail_test(
-    reason="bfloat16 data-type handling / accuracy mismatch exposed by ONNX 1.23 "
-           "(Compress, Einsum, OneHot, ReverseSequence, Unique)")
 xfail_issue_onnx123_attention = xfail_test(
-    reason="OV ONNX FE Attention accuracy mismatch for bfloat16 and local/sliding-window "
-           "variants exposed by ONNX 1.23")
+    reason="OV ONNX FE Attention accuracy mismatch for local/sliding-window variants and the "
+           "bfloat16 causal padded-KV expanded variant exposed by ONNX 1.23")
