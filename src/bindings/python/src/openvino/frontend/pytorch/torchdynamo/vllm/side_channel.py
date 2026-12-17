@@ -38,8 +38,50 @@ def _ov_tensor_over_torch(tensor: torch.Tensor, param_dt: "Type", _ov: ModuleTyp
     return _ov.Tensor(npv, _ov.Shape(list(tensor.shape)), param_dt)
 
 
+_on_gpu_cache: dict[int, bool] = {}  # id(compiled) -> bool
+
+
+def _on_gpu(compiled: "CompiledModel") -> bool:
+    """Whether `compiled` executes on a GPU device, where OV owns the KV cache in device memory."""
+    key = id(compiled)
+    if key not in _on_gpu_cache:
+        _on_gpu_cache[key] = any(str(d).startswith("GPU") for d in compiled.get_property("EXECUTION_DEVICES"))
+    return _on_gpu_cache[key]
+
+
+def _vllm_num_blocks(kv_cache: torch.Tensor) -> int:
+    """Block count of a vLLM KV-cache view: rank 4 is (blocks, heads, block, K|V), rank 5 is (2, blocks, ...)."""
+    return int(kv_cache.shape[0] if kv_cache.ndim == 4 else kv_cache.shape[1])
+
+
+def _device_kv_tensors(num_blocks: int, compiled: "CompiledModel", port_names: tuple[str, ...],
+                       _ov: ModuleType) -> list[Any]:
+    """Allocate a layer's key/value cache in device memory, in the layout and precision the GPU plugin chose.
+
+    vLLM's own buffers are shape-only placeholders on GPU and supply just the block count. The per-block shape and
+    element type are read off the compiled port (the plugin's ConvertPagedAttnInputs sets them); the context is the
+    shared Core's, the one the model was compiled through. No zero fill: PagedAttention writes a block before reading.
+    """
+    from openvino.frontend.pytorch.torchdynamo.compile import get_core
+    device = next(str(d) for d in compiled.get_property("EXECUTION_DEVICES"))
+    context = get_core().get_default_context(device)
+    tensors = []
+    for name in port_names:
+        port = next(p for p in compiled.inputs if name in p.get_names())
+        block_dims = [d.get_length() for d in list(port.get_partial_shape())[1:]]
+        tensors.append(context.create_tensor(port.get_element_type(), _ov.Shape([num_blocks] + block_dims), {}))
+    return tensors
+
+
 # OV CPU PagedAttention requires block_size 32; larger multiples are re-blocked to it.
 _PA_BLOCK_SIZE = 32
+# The GPU PagedAttention kernel's block size (cldnn::paged_attention::block_size); vLLM's CPU platform only takes
+# multiples of 32, so each vLLM block spans several GPU blocks.
+_GPU_PA_BLOCK_SIZE = 16
+
+
+def _kernel_block_size(compiled: "CompiledModel") -> int:
+    return _GPU_PA_BLOCK_SIZE if _on_gpu(compiled) else _PA_BLOCK_SIZE
 
 _pa_sliding_window_cache: dict[tuple[int, str], np.ndarray] = {}  # (id(compiled), layer_name) -> np.int32 array
 # (id(compiled), layer_name) -> {meta_layer_name, layer_obj, kv_cache_id}; kv_cache_id invalidates on realloc.
@@ -175,35 +217,45 @@ _pa_block_indices_by_content: dict[bytes, tuple[np.ndarray, np.ndarray]] = {}
 
 
 def _block_indices(block_table: torch.Tensor, seq_lens: torch.Tensor,
-                   block_size: int) -> tuple[np.ndarray, np.ndarray]:
-    """(block_indices, block_indices_begins) of vLLM's block table in OV's 32-token blocks.
+                   block_size: int, gpu: bool = False) -> tuple[np.ndarray, np.ndarray]:
+    """(block_indices, block_indices_begins) of vLLM's block table in the PA kernel's blocks (CPU 32, GPU 16 tokens).
 
     Keyed by content: a decode step usually maps to the previous step's arrays (the table changes once per block),
     which also lets OV_FAST_INFER skip rebinding them.
     """
+    kernel_block = _GPU_PA_BLOCK_SIZE if gpu else _PA_BLOCK_SIZE
     bt_np = _as_i32_np(block_table)
     rows = bt_np.shape[0] if bt_np.ndim > 1 else 1
     flat_bt = bt_np.reshape(rows, -1)
-    bps_np = (_as_i32_np(seq_lens) + (block_size - 1)) // block_size
+    seq_np = _as_i32_np(seq_lens)
+    bps_np = (seq_np + (block_size - 1)) // block_size
     used = int(bps_np.max()) if bps_np.size else 0
-    key = b"%d|" % block_size + bps_np.tobytes() + flat_bt[:, :used].tobytes()
+    _exact = block_size % kernel_block == 0  # noqa: S001 (int modulo, not %-formatting)
+    ov_ratio = block_size // kernel_block if block_size > kernel_block and _exact else 1
+    # GPU: exactly ceil(seq_len / kernel block) blocks per sequence, since the kernel derives where the next token
+    # goes from the block list. That count changes within a vLLM block, so it is part of the key.
+    kbps_np = (seq_np + (kernel_block - 1)) // kernel_block if gpu and ov_ratio > 1 else None
+    key = (b"%d|%d|" % (block_size, kernel_block) + bps_np.tobytes()
+           + (kbps_np.tobytes() if kbps_np is not None else b"") + flat_bt[:, :used].tobytes())
     cached = _pa_block_indices_by_content.get(key)
     if cached is not None:
         return cached
-    _exact = block_size % _PA_BLOCK_SIZE == 0  # noqa: S001 (int modulo, not %-formatting)
-    ov_ratio = block_size // _PA_BLOCK_SIZE if block_size > _PA_BLOCK_SIZE and _exact else 1
     block_indices_np = _zeros_1_i32()
     if rows > 0 and bps_np.sum() > 0:
         mask = np.arange(flat_bt.shape[1], dtype=np.int32)[None, :] < bps_np[:, None]
         bi = flat_bt[mask].astype(np.int32, copy=True)
-        if ov_ratio > 1:
+        if kbps_np is not None:
+            expanded = (flat_bt[:, :, None] * ov_ratio + np.arange(ov_ratio, dtype=np.int32)).reshape(rows, -1)
+            bi = expanded[np.arange(expanded.shape[1])[None, :] < kbps_np[:, None]].astype(np.int32, copy=True)
+            bps_np = kbps_np
+        elif ov_ratio > 1:
             offsets = np.arange(ov_ratio, dtype=np.int32)[None, :]
             scaled = bi[:, None] * ov_ratio
             bi = (scaled + offsets).reshape(-1)
         block_indices_np = bi
     begins = np.empty(rows + 1, dtype=np.int32)
     begins[0] = 0
-    np.cumsum(bps_np * ov_ratio, out=begins[1:])
+    np.cumsum(bps_np * (1 if gpu else ov_ratio), out=begins[1:])
     if len(_pa_block_indices_by_content) >= _PA_BLOCK_INDICES_STABLE_MAX:
         _pa_block_indices_by_content.clear()
     result = _pa_block_indices_by_content[key] = (block_indices_np, begins)
@@ -285,7 +337,7 @@ def _pa_plan_bind(plan: dict[str, Any], ctx: Any, with_static: bool = True) -> d
         key = (id(block_table), block_size)
         arrays = per_table.get(key)
         if arrays is None:
-            arrays = per_table[key] = _block_indices(block_table, seq_lens, block_size)
+            arrays = per_table[key] = _block_indices(block_table, seq_lens, block_size, plan["gpu"])
         bi, begins = arrays
         for name in bi_names:
             result[name] = bi
@@ -461,6 +513,16 @@ def _bind_paged_attention_full(compiled: "CompiledModel") -> dict[str, Any]:
                 cached = _pa_kv_ovt_cache.get(cache_key)
                 if cached is not None:
                     key_cache_ovt, value_cache_ovt, key_cache_np, value_cache_np = cached
+                elif _on_gpu(compiled):
+                    import openvino as _ov
+                    _gpu_ratio = max(int(kv_cache.shape[-2]) // _GPU_PA_BLOCK_SIZE, 1) if kv_cache.ndim >= 4 else 1
+                    key_cache_ovt, value_cache_ovt = _device_kv_tensors(
+                        _vllm_num_blocks(kv_cache) * _gpu_ratio, compiled,
+                        (fields.get("key_cache", f"__pa__{layer_name}__key_cache"),
+                         fields.get("value_cache", f"__pa__{layer_name}__value_cache")), _ov)
+                    # Device tensors have no host view; the *_np slots only mark the cache as bound.
+                    key_cache_np, value_cache_np = key_cache_ovt, value_cache_ovt
+                    _pa_kv_ovt_cache[cache_key] = (key_cache_ovt, value_cache_ovt, key_cache_np, value_cache_np)
                 else:
                     # The rank-4 CPU KV cache holds K then V as two contiguous halves; unbind(0) is the wrong axis.
                     if kv_cache.ndim == 4:
@@ -517,6 +579,12 @@ def _bind_paged_attention_full(compiled: "CompiledModel") -> dict[str, Any]:
             raise RuntimeError(
                 f"OpenVINO vLLM backend: no KV cache to bind for attention layer {layer_name!r} "
                 f"(resolved as {meta_layer_name!r}) during a real forward step")
+        if key_cache_np is None and ("key_cache" in fields or "value_cache" in fields) and _on_gpu(compiled):
+            import openvino as _ov
+            key_cache_ovt, value_cache_ovt = _device_kv_tensors(
+                1, compiled, (fields.get("key_cache", f"__pa__{layer_name}__key_cache"),
+                              fields.get("value_cache", f"__pa__{layer_name}__value_cache")), _ov)
+            key_cache_np, value_cache_np = key_cache_ovt, value_cache_ovt
         if key_cache_np is None and ("key_cache" in fields or "value_cache" in fields):
             # Dummy cache; Hk/S must match the real ones, or CPU PA caches 1/1 and later asserts.
             import openvino as _ov_fb
@@ -554,11 +622,12 @@ def _bind_paged_attention_full(compiled: "CompiledModel") -> dict[str, Any]:
                 if block_table is not None and seq_lens is not None:
                     # The second-to-last dim in both the rank-5 and the rank-4 layout.
                     block_size = (int(kv_cache.shape[-2]) if kv_cache.ndim >= 4
-                                  else _PA_BLOCK_SIZE)
+                                  else _kernel_block_size(compiled))
                     _bi_key = (id(block_table), block_size)
                     _bi_cached = _bi_cache.get(_bi_key)
                     if _bi_cached is None:
-                        _bi_cached = _bi_cache[_bi_key] = _block_indices(block_table, seq_lens, block_size)
+                        _bi_cached = _bi_cache[_bi_key] = _block_indices(block_table, seq_lens, block_size,
+                                                                         _on_gpu(compiled))
                     block_indices_np, block_indices_begins_np = _bi_cached
                     _rec_block_size = block_size
             except Exception:
@@ -619,7 +688,7 @@ def _bind_paged_attention_full(compiled: "CompiledModel") -> dict[str, Any]:
         _pa_plan_cache[id(compiled)] = {
             "static": rec_static, "shared_names": rec_shared, "shared_from": rec_shared_from,
             "groups": [(meta, bs, names[0], names[1]) for (meta, bs), names in rec_groups.items()],
-            "kv_checks": rec_checks,
+            "kv_checks": rec_checks, "gpu": _on_gpu(compiled),
         }
     return result
 
@@ -887,6 +956,6 @@ def _bind_gdn_side_channel(compiled: "CompiledModel") -> tuple[dict[str, Any], C
 def clear_caches() -> None:
     """Drop every per-model binding cache: their id() keys are reused once the models are freed."""
     for cache in (_pa_kv_ovt_cache, _pa_sliding_window_cache, _pa_layer_static_cache, _pa_layout_cache,
-                  _gdn_layout_cache, _pa_plan_cache, _pa_block_indices_by_content):
+                  _gdn_layout_cache, _pa_plan_cache, _pa_block_indices_by_content, _on_gpu_cache):
         cache.clear()
     _gdn_state.reset()

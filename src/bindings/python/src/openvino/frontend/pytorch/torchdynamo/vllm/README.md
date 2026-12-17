@@ -6,8 +6,8 @@ pre-compiled OpenVINO graph instead of PyTorch eager / `torch.compile +
 inductor`, while vLLM keeps owning scheduling, paged attention, batching,
 sampling, etc.
 
-The backend currently runs on CPU; support for GPU and NPU will be added in
-the future (see [Device support](#device-support)).
+The backend runs on the OpenVINO CPU and GPU devices; NPU support will be
+added in the future (see [Device support](#device-support)).
 
 No source patches are required. `vllm-cpu` pins its own PyTorch exactly, so
 the install is one `pip install` plus an OpenVINO wheel.
@@ -17,11 +17,12 @@ the install is one `pip install` plus an OpenVINO wheel.
 | Device | Status |
 |---|---|
 | CPU | Supported: vLLM's CPU model runner (`vllm-cpu`) with the OpenVINO CPU device |
-| GPU | Planned, not available yet |
+| GPU | Supported for attention models: vLLM's CPU model runner drives the OpenVINO GPU device, which owns the KV cache (see [GPU](#gpu)). Hybrid models with Gated DeltaNet / Mamba layers are not supported yet |
 | NPU | Planned, not available yet |
 
 Sections that depend on the device, such as the install steps, the
-`block_size` constraint and Precision, describe the CPU path.
+`block_size` constraint and Precision, describe the CPU path; [GPU](#gpu)
+lists what differs there.
 
 ## Requirements
 
@@ -176,6 +177,40 @@ All of these are required, not optional:
 Without a matching `compilation_config` the plugin's gate
 (`compilation_config.backend == "openvino"`) returns False, and vLLM runs its
 normal CPU path; OV is not engaged.
+
+### GPU
+
+Select the device through `inductor_compile_config`, the only free-form dict
+in `compilation_config` (vLLM forwards it nowhere else, so the plugin reads
+it); everything else stays as above, including `block_size=32`. OpenVINO must
+be built with `-DENABLE_INTEL_GPU=ON`.
+
+```python
+compilation_config={
+    "mode": "STOCK_TORCH_COMPILE",
+    "backend": "openvino",
+    "custom_ops": ["none"],
+    "inductor_compile_config": {"device": "GPU"},
+}
+```
+
+What differs from the CPU path:
+
+- OV owns the KV cache: each layer's key/value cache is a GPU `RemoteTensor`
+  allocated from the compiling Core's context, in the layout and precision the
+  GPU plugin picks (`ConvertPagedAttnInputs`; an i8 cache by default). vLLM
+  keeps managing the blocks, but its own pool is a shape-only placeholder on
+  the meta device. To let the plugin pick, the KV-cache Parameters are
+  compiled dynamic-typed, as GenAI's `SDPAToPagedAttention` makes them.
+- KV size: `kv_cache_memory_bytes` (or `VLLM_CPU_KVCACHE_SPACE`) if set, else
+  the free device memory times `gpu_memory_utilization`, capped at 1 GiB
+  (`_OV_DEFAULT_GPU_KVCACHE_GIB`), since an iGPU's memory is host memory.
+- Blocks: the GPU kernel uses 16-token blocks and vLLM's CPU platform only
+  takes multiples of 32, so each vLLM block maps to several GPU blocks; each
+  sequence gets exactly `ceil(seq_len / 16)` of them, since the kernel derives
+  the next write position from that list.
+- `lm_head` runs on OV GPU (`OV_LM_HEAD=1` by default) and returns f32 logits.
+- The torch weights stay in host memory next to the device copy.
 
 ### NNCF int4 checkpoints
 
@@ -433,8 +468,9 @@ beam search, speculative decoding, prefix caching, custom logits processors).
 
 ## Limitations
 
-- Runs on CPU only for now; support for GPU and NPU will be added in the
-  future (see [Device support](#device-support)).
+- Runs on CPU and GPU; NPU support will be added in the future (see
+  [Device support](#device-support)). On GPU, hybrid Gated DeltaNet / Mamba
+  models are not supported yet.
 - `compilation_config["mode"]` must be `STOCK_TORCH_COMPILE`. `VLLM_COMPILE`
   invokes vLLM's own `torch.compile` wrapper and would double-wrap.
 - f16 models execute with bf16 compute, not f16 (see Precision).

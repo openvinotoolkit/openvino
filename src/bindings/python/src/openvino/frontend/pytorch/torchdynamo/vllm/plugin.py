@@ -158,6 +158,15 @@ def _spill_weights(model: "torch.nn.Module", spill_dir: str) -> int:
     return total
 
 
+def _ov_device(vllm_config: Any) -> str:
+    """The OV device requested through compilation_config (see _ov_user_options)."""
+    return str(_ov_user_options(vllm_config).get("device", "CPU"))
+
+
+def _on_ov_gpu(vllm_config: Any) -> bool:
+    return _ov_requested(vllm_config) and _ov_device(vllm_config).startswith("GPU")
+
+
 def _int8_lm_head_source(model: Any, weight: "torch.Tensor") -> "tuple[Any, Any, Any] | None":
     """The stashed int8 tensors `weight` was decompressed from, or None; pops the stash.
 
@@ -856,6 +865,8 @@ def _patch_kv_cache_default() -> None:
         if (cache_config is None or cache_config.kv_cache_memory_bytes is not None
                 or not _ov_requested(vllm_config)):
             return
+        if _on_ov_gpu(vllm_config):
+            return  # sized from device memory, see _patch_device_kv_cache
         cache_config.kv_cache_memory_bytes = _OV_DEFAULT_KVCACHE_GIB << 30
         logger.info(
             "[OV plugin] KV cache size defaults to %d GiB for the OpenVINO backend; "
@@ -994,6 +1005,108 @@ def _patch_lazy_kv_cache() -> None:
     logger.info("[OV plugin] KV cache pool allocated lazily (OV_LAZY_KVCACHE=1)")
 
 
+# On an iGPU, device memory is host memory: cap the KV cache unless its size is set explicitly.
+_OV_DEFAULT_GPU_KVCACHE_GIB = 1
+
+
+def _serving_compiled_model() -> Any:
+    """The compiled OV model with PagedAttention inputs, if the warmup kept one."""
+    from openvino.frontend.pytorch.torchdynamo import execute
+    from openvino.frontend.pytorch.torchdynamo.vllm.runtime_hooks import has_pa_inputs
+    candidates = [c for c, _req in execute.structural_cache.values()] + list(execute.compiled_cache.values())
+    return next((c for c in candidates if has_pa_inputs(c)), None)
+
+
+def _ov_kv_block_bytes(compiled: Any) -> int:
+    """Bytes one OV KV block takes across all layers, in the layout and precision the device plugin chose."""
+    import numpy as np
+    from openvino.frontend.pytorch.torchdynamo.vllm.compile_hooks import _is_kv_cache_port
+    total = 0
+    for port in compiled.inputs:
+        if _is_kv_cache_port(port):
+            block_dims = [d.get_length() for d in list(port.get_partial_shape())[1:]]
+            total += int(np.prod(block_dims)) * port.get_element_type().size
+    return total
+
+
+def _gpu_kv_budget(vllm_config: Any) -> int:
+    """KV-cache bytes on the OV GPU device: kv_cache_memory_bytes, else free device memory capped for an iGPU."""
+    cache_config = vllm_config.cache_config
+    if cache_config.kv_cache_memory_bytes is not None:
+        return int(cache_config.kv_cache_memory_bytes)
+    from openvino.frontend.pytorch.torchdynamo.compile import get_core
+    core, device = get_core(), _ov_device(vllm_config)
+    total = core.get_property(device, "GPU_DEVICE_TOTAL_MEM_SIZE")
+    used = sum(core.get_property(device, "GPU_MEMORY_STATISTICS").values())
+    budget = int(total * cache_config.gpu_memory_utilization) - used
+    if str(core.get_property(device, "DEVICE_TYPE")).endswith("INTEGRATED"):
+        import psutil
+        budget = min(budget, int(psutil.virtual_memory().available * cache_config.gpu_memory_utilization))
+    return max(min(budget, _OV_DEFAULT_GPU_KVCACHE_GIB << 30), 0)
+
+
+def _patch_device_kv_cache() -> None:
+    """On an OV GPU device, OV owns the KV cache in device memory (side_channel._device_kv_tensors).
+
+    vLLM still manages the blocks (tables, prefix caching, scheduling); its own pool becomes a shape-only placeholder
+    on the meta device, and the block count comes from device memory instead of host RSS.
+    """
+    try:
+        import torch
+        import vllm.v1.worker.gpu.model_runner as _mr
+        from vllm.v1.worker.cpu_worker import CPUWorker
+    except Exception as _e:
+        _PATCH_ERRORS.append(f"device KV cache: {_e!r}")
+        return
+    if getattr(_mr, "_ov_plugin_device_kv_patched", False):
+        return
+
+    _orig_init = _mr.init_kv_cache
+
+    def _patched_init(*args: Any, **kwargs: Any) -> Any:
+        # kv_cache_config and vllm_config are init_kv_cache's second and fifth positional arguments.
+        kv_cache_config = kwargs.get("kv_cache_config", args[1] if len(args) > 1 else None)
+        vllm_config = kwargs.get("vllm_config", args[4] if len(args) > 4 else None)
+        if _on_ov_gpu(vllm_config):
+            from vllm.v1.kv_cache_interface import MambaSpec
+            if any(isinstance(g.kv_cache_spec, MambaSpec) for g in kv_cache_config.kv_cache_groups):
+                # Their state shares vLLM's one host pool with the attention layers; Qwen3.5-0.8B grew past 10 GiB
+                # of host memory and hit the system OOM killer (GPU memory is outside the process's cgroup).
+                raise NotImplementedError("OpenVINO vLLM backend: models with Gated DeltaNet / Mamba layers are not "
+                                          "supported on GPU yet; use the CPU device")
+            kwargs["allocate"] = lambda nbytes: torch.empty(nbytes, dtype=torch.int8, device="meta")
+        return _orig_init(*args, **kwargs)
+
+    _orig_available = CPUWorker.determine_available_memory
+
+    def _patched_available(self: Any) -> int:
+        vllm_config = getattr(self, "vllm_config", None)
+        if not _on_ov_gpu(vllm_config):
+            return _orig_available(self)
+        self.model_runner.warming_up_model()
+        budget = _gpu_kv_budget(vllm_config)
+        specs = self.model_runner.get_kv_cache_spec()
+        vllm_block_bytes = sum(spec.page_size_bytes for spec in specs.values())
+        # One vLLM block spans block_size / 16 GPU blocks; without a compiled model yet, assume vLLM's own page size.
+        per_block = vllm_block_bytes
+        try:
+            if (compiled := _serving_compiled_model()) is not None:
+                from openvino.frontend.pytorch.torchdynamo.vllm.side_channel import _GPU_PA_BLOCK_SIZE
+                per_block = _ov_kv_block_bytes(compiled) * (vllm_config.cache_config.block_size // _GPU_PA_BLOCK_SIZE)
+        except Exception as _e:
+            logger.debug("[OV plugin] OV KV block size unreadable, using vLLM's: %s", _e)
+        num_blocks = budget // max(per_block, 1)
+        logger.warning("[OV plugin] KV cache on %s: %d blocks of %d tokens, %.2f GiB of device memory",
+                       _ov_device(vllm_config), num_blocks, vllm_config.cache_config.block_size,
+                       num_blocks * per_block / 2**30)
+        # vLLM derives the block count from its own page size: report what yields num_blocks.
+        return num_blocks * vllm_block_bytes
+
+    _mr.init_kv_cache = _patched_init
+    CPUWorker.determine_available_memory = _patched_available
+    _mr._ov_plugin_device_kv_patched = True
+
+
 def _register_quantization() -> None:
     """Register the NNCF quantization method and loader; unconditional, as vLLM reads them before load_model."""
     try:
@@ -1021,3 +1134,4 @@ def register() -> None:
     _patch_reload_weights()
     _patch_worker_update_weights()
     _patch_lazy_kv_cache()
+    _patch_device_kv_cache()

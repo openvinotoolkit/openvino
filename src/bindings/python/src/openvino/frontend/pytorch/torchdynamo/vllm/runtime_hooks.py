@@ -159,6 +159,21 @@ def build_call_kwargs(
     return call_kwargs, scatter_back
 
 
+def _bind_device_tensors(req: InferRequest, call_kwargs: dict[ConstOutput, Any]) -> dict[ConstOutput, Any]:
+    """set_tensor the device-resident inputs (the GPU KV cache) by name and return the host rest.
+
+    req.infer(dict) accepts host tensors only.
+    """
+    import openvino as _ov
+    host = {}
+    for port, val in call_kwargs.items():
+        if isinstance(val, _ov.RemoteTensor):
+            req.set_tensor(port.get_any_name(), val)
+        else:
+            host[port] = val
+    return host
+
+
 def infer_with_pa(
     req: InferRequest, compiled: CompiledModel, call_kwargs: dict[ConstOutput, Any],
 ) -> Mapping[ConstOutput, Any]:
@@ -167,11 +182,11 @@ def infer_with_pa(
     Falls back to plain req.infer only if binding fails. Inference errors propagate: inference already advanced the KV
     cache and GDN state, so a rerun would advance them twice.
     """
+    import openvino as _ov
     if os.environ.get("OV_FAST_INFER", "0") == "0":
-        return req.infer(call_kwargs, share_inputs=True, share_outputs=True)
+        return req.infer(_bind_device_tensors(req, call_kwargs), share_inputs=True, share_outputs=True)
 
     import numpy as np
-    import openvino as _ov
     try:
         _pc_key = id(compiled)
         _ports = _fastinfer_port_cache.get(_pc_key)
@@ -196,6 +211,12 @@ def infer_with_pa(
             _slot = _bound[_pi_idx]
             if _val_id == _slot[0] and _slot[1] is not None:
                 continue  # already bound; ov.Tensor wrapper kept alive
+            if isinstance(_val, _ov.RemoteTensor):
+                # The GPU KV cache; set_tensor(port, ...) takes host tensors only.
+                req.set_tensor(_port.get_any_name(), _val)
+                _slot[0] = _val_id
+                _slot[1] = _val
+                continue
             if isinstance(_val, _ov.Tensor):
                 _t = _val
             else:
@@ -212,7 +233,7 @@ def infer_with_pa(
             _slot[1] = _t  # keep alive
     except Exception:
         _fastinfer_bound_ids.pop(id(req), None)
-        return req.infer(call_kwargs, share_inputs=True, share_outputs=True)
+        return req.infer(_bind_device_tensors(req, call_kwargs), share_inputs=True, share_outputs=True)
     try:
         req.infer(share_outputs=True)
         outputs = _output_port_cache.get(_pc_key)
