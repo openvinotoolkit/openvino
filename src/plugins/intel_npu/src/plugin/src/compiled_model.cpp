@@ -42,6 +42,7 @@ CompiledModel::CompiledModel(const std::shared_ptr<const ov::Model>& model,
                                                                         _device,
                                                                         _graph,
                                                                         _hsmSectionsRegistry,
+                                                                        _hsmSectionsRegistryMutex,
                                                                         _logger)) {
     OV_ITT_SCOPED_TASK(itt::domains::NPUPlugin, "CompiledModel::CompiledModel");
 
@@ -83,7 +84,7 @@ CompiledModel::CompiledModel(const std::shared_ptr<const ov::Model>& model,
         }
     }
 
-    sync_encryption_callbacks(_hsmSectionsRegistry, config);
+    syncEncryptionCallbacks(_hsmSectionsRegistry, config);
 
     // Immediate-init path: when weights load is not deferred, initialize the graph now.
     // The deferred path (CREATE_EXECUTOR off or DEFER_WEIGHTS_LOAD on) is handled in create_infer_request().
@@ -138,8 +139,8 @@ void CompiledModel::export_model(std::ostream& stream) const {
     const Config config = _propertiesManager->getConfigForExport();
     if (!config.get<EXPORT_RAW_BLOB>()) {
         // set_property(ov::cache_encryption_callbacks) and export_model() called on multiple simultaneous threads leads
-        // to a data race. Thus the need to borrow the mutex.
-        std::lock_guard<std::mutex> lock(_propertiesManager->getMutex());
+        // to a data race. Thus the need to use a mutex.
+        std::lock_guard<std::mutex> lock(_hsmSectionsRegistryMutex);
         hsm::write_to(stream, _hsmSectionsRegistry);
         return;
     }

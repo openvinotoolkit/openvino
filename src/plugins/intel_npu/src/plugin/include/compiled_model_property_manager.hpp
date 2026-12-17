@@ -28,14 +28,13 @@ public:
                                  const std::shared_ptr<IDevice>& device,
                                  const std::shared_ptr<IGraph>& graph,
                                  HSMSectionsRegistry& hsmSectionsRegistry,
+                                 std::mutex& hsmSectionsRegistryMutex,
                                  Logger& logger);
 
     void setProperty(const ov::AnyMap& properties);
     ov::Any getProperty(const std::string& name) const;
 
     Config getConfig() const;
-
-    std::mutex& getMutex() const;
 
     /**
      * @brief Returns the configuration to be used for exporting the compiled model.
@@ -54,11 +53,21 @@ private:
      */
     void checkRawBlobExportSupported() const;
 
+    std::string buildRuntimeRequirements() const;
+
     Config _config;
 
     const std::shared_ptr<IDevice> _device;
     std::shared_ptr<IGraph> _graph;
+    /**
+     * @brief Contains the information required to export the compiled model
+     * @note The "set_property" and "get_property" operations can have dependencies on this registry object (e.g.
+     * setting an encryption callback). For this reason, keeping this reference as attribute is necessary. And all
+     * operations on this object should be safeguarded by @ref _hsmSectionsRegistryMutex , since the @ref CompiledModel
+     * can use this registry in parallel.
+     */
     std::reference_wrapper<HSMSectionsRegistry> _hsmSectionsRegistry;
+    std::reference_wrapper<std::mutex> _hsmSectionsRegistryMutex;
     Logger& _logger;
 
     mutable std::mutex _mutex;
@@ -68,6 +77,6 @@ private:
  * @brief Sets the encryption callbacks used by the compiler schedule sections to the values found in the config. The
  * @ref EncryptedSchedulesFlagSection within the registry is also updated accordingly.
  */
-void sync_encryption_callbacks(HSMSectionsRegistry& hsmSectionsRegistry, const Config& config);
+void syncEncryptionCallbacks(HSMSectionsRegistry& hsmSectionsRegistry, const Config& config);
 
 }  // namespace intel_npu

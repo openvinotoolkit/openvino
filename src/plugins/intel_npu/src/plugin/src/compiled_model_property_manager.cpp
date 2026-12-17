@@ -13,30 +13,6 @@
 #include "intel_npu/config/options.hpp"
 #include "metadata.hpp"
 
-namespace {
-
-using namespace intel_npu;
-
-std::string buildRuntimeRequirements(const HSMSectionsRegistry& hsmSectionsRegistry, const Logger& logger) {
-    // All the code needed to serialize the requirements is found inside "RuntimeRequirementsSection::encode".
-    // Therefore, we'll build a RuntimeRequirementsSection and use it for convenience.
-    const auto section =
-        std::dynamic_pointer_cast<RuntimeRequirementsSection>(hsmSectionsRegistry.build_runtime_requirements_section());
-
-    std::ostringstream result_stream;
-    section->encode([&result_stream](ov::util::MemoryView data) {
-        result_stream.write(reinterpret_cast<const char*>(data.data()), data.size());
-        OPENVINO_ASSERT(result_stream, "Stream invalidated during runtime requirements encoding");
-    });
-
-    const std::string result = result_stream.str();
-    logger.debug("Runtime requirements string: %s length: %zu", result.data(), result.size());
-
-    return result;
-}
-
-}  // namespace
-
 namespace intel_npu {
 
 CompiledModelPropertyManager::CompiledModelPropertyManager(const Config& config,
@@ -44,11 +20,13 @@ CompiledModelPropertyManager::CompiledModelPropertyManager(const Config& config,
                                                            const std::shared_ptr<IDevice>& device,
                                                            const std::shared_ptr<IGraph>& graph,
                                                            HSMSectionsRegistry& hsmSectionsRegistry,
+                                                           std::mutex& hsmSectionsRegistryMutex,
                                                            Logger& logger)
     : _config(config),
       _device(device),
       _graph(graph),
       _hsmSectionsRegistry(hsmSectionsRegistry),
+      _hsmSectionsRegistryMutex(hsmSectionsRegistryMutex),
       _logger(logger) {
     registerProperties();
 
@@ -127,6 +105,8 @@ void CompiledModelPropertyManager::checkRawBlobExportSupported() const {
                     "): the compiled model is a ",
                     to_string(_graph->get_kind()),
                     " one and requires an HSM container to be exported.");
+
+    std::lock_guard<std::mutex> lock(_hsmSectionsRegistryMutex.get());
     OPENVINO_ASSERT(!_hsmSectionsRegistry.get().has_section_of_type(SectionTypeCode::BATCH_SIZE),
                     "Cannot export a raw blob (",
                     ov::intel_npu::export_raw_blob.name(),
@@ -302,7 +282,9 @@ void CompiledModelPropertyManager::registerProperties() {
         },
         [this](const ov::Any& value) {
             _config.update(ov::cache_encryption_callbacks.name(), value);
-            sync_encryption_callbacks(_hsmSectionsRegistry, _config);
+
+            std::lock_guard<std::mutex> lock(_hsmSectionsRegistryMutex.get());
+            syncEncryptionCallbacks(_hsmSectionsRegistry, _config);
         }
     );
     // QoS is not supported yet for dynamic graphs
@@ -413,13 +395,34 @@ void CompiledModelPropertyManager::registerProperties() {
             return _graph != nullptr && _graph->get_compatibility_descriptor().has_value();
         },
         [this](const ov::AnyMap&) {
-            return ov::Any(buildRuntimeRequirements(_hsmSectionsRegistry, _logger));
+            return ov::Any(buildRuntimeRequirements());
         },
         readOnlySetter);
     // clang-format on
 }
 
-void sync_encryption_callbacks(HSMSectionsRegistry& hsmSectionsRegistry, const Config& config) {
+std::string CompiledModelPropertyManager::buildRuntimeRequirements() const {
+    // All the code needed to serialize the requirements is found inside "RuntimeRequirementsSection::encode".
+    // Therefore, we'll build a RuntimeRequirementsSection and use it for convenience.
+    std::shared_ptr<ISection> section;
+    {
+        std::lock_guard<std::mutex> lock(_hsmSectionsRegistryMutex.get());
+        section = _hsmSectionsRegistry.get().build_runtime_requirements_section();
+    }
+
+    std::ostringstream result_stream;
+    section->encode([&result_stream](ov::util::MemoryView data) {
+        result_stream.write(reinterpret_cast<const char*>(data.data()), data.size());
+        OPENVINO_ASSERT(result_stream, "Stream invalidated during runtime requirements encoding");
+    });
+
+    const std::string result = result_stream.str();
+    _logger.debug("Runtime requirements string: %s length: %zu", result.data(), result.size());
+
+    return result;
+}
+
+void syncEncryptionCallbacks(HSMSectionsRegistry& hsmSectionsRegistry, const Config& config) {
     std::function<std::string(const std::string&)> encryptionCallback = nullptr;
     if (config.has(CACHE_ENCRYPTION_CALLBACKS::key().data())) {
         encryptionCallback = config.get<CACHE_ENCRYPTION_CALLBACKS>().encrypt;
@@ -458,10 +461,6 @@ void sync_encryption_callbacks(HSMSectionsRegistry& hsmSectionsRegistry, const C
             hsmSectionsRegistry.retrieve_unique_section_of_type(SectionTypeCode::DYNAMIC_SCHEDULE));
         dynamicScheduleSection->set_encryption_callback(encryptionCallback);
     }
-}
-
-std::mutex& CompiledModelPropertyManager::getMutex() const {
-    return _mutex;
 }
 
 }  // namespace intel_npu

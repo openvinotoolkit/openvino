@@ -76,6 +76,11 @@ private:
      * @brief Contains the information required to export the compiled model and provides the API to do so
      */
     HSMSectionsRegistry _hsmSectionsRegistry;
+    /**
+     * @brief Safeguards concurrent operations on @ref _hsmSectionsRegistry . The @ref CompiledModelPropertyManager
+     * holds a reference towards this object and may operate on it.
+     */
+    mutable std::mutex _hsmSectionsRegistryMutex;
 
     std::unique_ptr<CompiledModelPropertyManager> _propertiesManager;
 
