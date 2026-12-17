@@ -1042,6 +1042,7 @@ void TransformationsPipeline::apply_activation_scaling_transformations(const std
     manager.run_passes(func);
 }
 
+// NOLINTNEXTLINE(readability-function-size): the pass registration list is expected to grow
 void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
     OV_ITT_SCOPED_TASK(itt::domains::intel_gpu_plugin, "TransformationsPipeline::apply");
     using const_node_ptr = const std::shared_ptr<const ov::Node>;
