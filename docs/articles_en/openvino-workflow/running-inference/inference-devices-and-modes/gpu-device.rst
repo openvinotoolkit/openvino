@@ -453,9 +453,10 @@ An offloaded MoE layer supports a single stream. Make sure that the number of st
 ``ov::intel_gpu::hint::keep_fc_f16_weights`` is disabled by default. It applies only when
 ``ov::hint::inference_precision`` is ``f32`` and the device supports ``f16``. When enabled,
 FullyConnected layers keep ``f16`` weights instead of converting them to ``f32``, while the
-activations and accumulation stay in ``f32``. This halves the weights memory traffic and typically
-reduces LLM token generation latency, but large batch or long prompt FullyConnected layers may run
-slower, increasing the first token latency. The property can also be set for a specific model
+activations and accumulation stay in ``f32``. This halves the weights memory traffic and can reduce
+the token generation latency of memory bandwidth-bound LLMs, but large batch or long prompt
+FullyConnected layers may run slower, increasing the first token latency. The effect depends on the
+device and the workload, so measure it on the target device. The property can also be set for a specific model
 through the ``runtime_options`` section of the model runtime information.
 
 

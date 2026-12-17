@@ -176,8 +176,9 @@ static constexpr Property<bool> enable_large_allocations{"GPU_ENABLE_LARGE_ALLOC
 /**
  * @brief Turning on this key keeps f16 weights of FullyConnected layers in f16 when the model is inferred
  * with f32 precision, instead of converting them to f32. Activations and accumulation remain f32.
- * This halves the weights memory traffic and usually reduces LLM token generation latency,
- * but may lower the throughput of large batch or long prompt FullyConnected layers.
+ * This halves the weights memory traffic and can reduce the token generation latency of memory bandwidth-bound
+ * LLMs, but may lower the throughput of large batch or long prompt FullyConnected layers. The effect depends on
+ * the device and the workload, so measure it on the target device.
  * It has no effect with f16 inference precision or on devices without f16 support.
  * @ingroup ov_runtime_ocl_gpu_prop_cpp_api
  */
