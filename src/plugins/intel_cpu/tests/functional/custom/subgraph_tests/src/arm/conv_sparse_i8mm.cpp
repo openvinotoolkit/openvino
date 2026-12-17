@@ -582,6 +582,18 @@ protected:
         }
         inputs = {{param, tensor}};
     }
+
+    void validate() override {
+        SubgraphBaseTest::validate();
+        const auto runtimeModel = compiledModel.get_runtime_model();
+        const auto convolutions = GetNodesWithTypes(runtimeModel, {"Convolution"});
+        ASSERT_EQ(convolutions.size(), 1U);
+        const auto impl = convolutions.front()->get_rt_info().at(exec_model_info::IMPL_TYPE).as<std::string>();
+        EXPECT_NE(impl, "jit_I8") << "unexpected INT8 JIT impl=" << impl;
+        EXPECT_NE(impl.find("f32"), std::string::npos) << "expected f32 fallback impl, got " << impl;
+        EXPECT_FALSE(GetNodesWithTypes(runtimeModel, {"Eltwise"}).empty())
+            << "expected Subtract zero-point Eltwise node to remain explicit";
+    }
 };
 
 TEST_P(ConvZeroPointUnfusableTail, CompareWithRefs) {

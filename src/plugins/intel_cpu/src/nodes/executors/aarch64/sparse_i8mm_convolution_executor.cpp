@@ -63,7 +63,8 @@ bool isSupportedInputZeroPoint(const ConvAttrs& attrs) {
     if (attrs.inputZeroPointsType == ZeroPointsType::None) {
         return attrs.inputZeroPoint == 0;
     }
-    return attrs.inputZeroPointsType == ZeroPointsType::PerTensor;
+    return attrs.inputZeroPointsType == ZeroPointsType::PerTensor && attrs.inputZeroPoint >= 0 &&
+           attrs.inputZeroPoint <= std::numeric_limits<uint8_t>::max();
 }
 
 bool hasSupportedBias(const ConvConfig& config, size_t outChannels, ov::element::Type precision) {
