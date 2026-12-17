@@ -79,7 +79,7 @@ std::vector<ov::DispatchEntry> build_dispatch_entries(const std::vector<std::fil
             continue;
         }
 
-        // Only called for a dispatch group (>1 candidate), so a loaded candidate MUST export the
+        // Only called for a dispatch group (>1 candidate), so a present candidate MUST export the
         // probe; a missing symbol is a hard error (an unscoreable library can't share a name).
         std::vector<ov::EnumeratedDevice> enumerated;
         auto probe_so = load_plugin_library(lib);
