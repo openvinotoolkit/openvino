@@ -54,7 +54,6 @@ constexpr size_t out(LinearAttention::Outputs output) {
 constexpr auto OUTPUT = out(LinearAttention::Outputs::OUTPUT);
 constexpr auto PRESENT = out(LinearAttention::Outputs::PRESENT_STATE);
 constexpr auto STATES = out(LinearAttention::Outputs::STATES);
-constexpr auto PAST_STATE = static_cast<size_t>(LinearAttention::Inputs::PAST_STATE);
 constexpr auto DECAY = static_cast<size_t>(LinearAttention::Inputs::DECAY);
 constexpr auto BETA = static_cast<size_t>(LinearAttention::Inputs::BETA);
 }  // namespace
