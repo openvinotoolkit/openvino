@@ -2114,8 +2114,8 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
             // under per-token INT8 dyn-quant on `linear_attn.out_proj`. Force gs=128 for
             // the whole model if a linear-attention block is detected.
             const bool use_gs128_for_linear_attention = is_hybrid_linear_attention_model(*func);
-            const bool use_gs128_for_int8_per_token = m_context->get_engine().get_device_info().arch >= cldnn::gpu_arch::xe2;
             const auto arch = m_context->get_engine().get_device_info().arch;
+            const bool use_gs128_for_int8_per_token = arch >= cldnn::gpu_arch::xe2;
             const uint64_t dynamic_quantization_threshold = config.get_dynamic_quantization_threshold();
 
             // Read outside the lambda: config is a member, and capturing this is unused in release builds
