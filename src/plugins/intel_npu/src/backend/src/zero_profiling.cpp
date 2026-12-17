@@ -6,6 +6,9 @@
 
 #include <ze_graph_profiling_ext.h>
 
+#include <algorithm>
+#include <exception>
+
 #include "intel_npu/config/options.hpp"
 #include "intel_npu/profiling.hpp"
 #include "intel_npu/utils/zero/zero_api.hpp"
@@ -196,10 +199,13 @@ NpuInferStatistics NpuInferProfiling::getNpuInferStatistics() const {
 }
 
 NpuInferProfiling::NpuInferProfiling(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
-                                     ov::log::Level loglevel)
+                                     ov::log::Level loglevel,
+                                     size_t command_list_count)
     : _init_structs(init_structs),
       _loglevel(loglevel),
-      _logger("InferProfiling", loglevel) {
+      _logger("InferProfiling", loglevel),
+      _command_list_count(command_list_count) {
+    OPENVINO_ASSERT(_command_list_count > 0, "Inference profiling requires at least one command list");
     /// Fetch and store the device timer resolution
     _dev_properties.stype = ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES_1_2;
     THROW_ON_FAIL_FOR_LEVELZERO("zeDeviceGetProperties",
@@ -212,21 +218,42 @@ NpuInferProfiling::NpuInferProfiling(const std::shared_ptr<ZeroInitStructsHolder
         "zeMemAllocHost",
         zeMemAllocHost(_init_structs->getContext(),
                        &desc,
-                       sizeof(uint64_t),
+                       2 * _command_list_count * sizeof(uint64_t),
                        64,
-                       &npu_ts_infer_start));  // align to 64 bytes to match npu l2 cache line size
-    THROW_ON_FAIL_FOR_LEVELZERO(
-        "zeMemAllocHost",
-        zeMemAllocHost(_init_structs->getContext(),
-                       &desc,
-                       sizeof(uint64_t),
-                       64,
-                       &npu_ts_infer_end));  // alight to 64 bytes to match npu l2 cache line size
+                       &_timestamps));  // align to 64 bytes to match npu l2 cache line size
+}
+
+uint64_t* NpuInferProfiling::start_timestamp(size_t command_list_index) const {
+    OPENVINO_ASSERT(command_list_index < _command_list_count, "Timestamp index is out of range");
+    return static_cast<uint64_t*>(_timestamps) + 2 * command_list_index;
+}
+
+uint64_t* NpuInferProfiling::end_timestamp(size_t command_list_index) const {
+    return start_timestamp(command_list_index) + 1;
+}
+
+int64_t NpuInferProfiling::timestampDelta(uint64_t from, uint64_t to) const {
+    const uint32_t valid_bits = _dev_properties.timestampValidBits;
+    if (valid_bits == 0 || valid_bits >= 64) {
+        return static_cast<int64_t>(to - from);
+    }
+
+    // Timestamps wrap around after valid_bits, so interpret their difference modulo that range
+    const uint64_t range = uint64_t{1} << valid_bits;
+    const uint64_t delta = (to - from) & (range - 1);
+    return delta >= range / 2 ? static_cast<int64_t>(delta) - static_cast<int64_t>(range)
+                              : static_cast<int64_t>(delta);
 }
 
 void NpuInferProfiling::sampleNpuTimestamps() {
-    int64_t infer_duration_cc = static_cast<int64_t>(*(reinterpret_cast<uint64_t*>(npu_ts_infer_end)) -
-                                                     *(reinterpret_cast<uint64_t*>(npu_ts_infer_start)));
+    const uint64_t reference = *start_timestamp(0);
+    int64_t first_start = 0;
+    int64_t last_end = timestampDelta(reference, *end_timestamp(0));
+    for (size_t i = 1; i < _command_list_count; i++) {
+        first_start = std::min(first_start, timestampDelta(reference, *start_timestamp(i)));
+        last_end = std::max(last_end, timestampDelta(reference, *end_timestamp(i)));
+    }
+    const int64_t infer_duration_cc = last_end - first_start;
 
     /// Update extremas
     if (infer_duration_cc < _npu_infer_stats_min_cc)
@@ -248,22 +275,34 @@ int64_t NpuInferProfiling::convertCCtoUS(int64_t val_cc) const {
 }
 
 NpuInferProfiling::~NpuInferProfiling() {
-    /// deallocate npu_ts_infer_start and npu_ts_infer_end, allocated externally by ze driver
+    if (_logger.isActive(ov::log::Level::INFO)) {
+        try {
+            for (const auto& info : getNpuInferStatistics()) {
+                if (info.node_name == "AVG" || info.node_name == "MIN" || info.node_name == "MAX") {
+                    const double latency_ms = static_cast<double>(info.real_time.count()) / 1000.0;
+                    _logger.info("L0 latency %s: %.3f ms", info.node_name.c_str(), latency_ms);
+                }
+            }
+        } catch (const std::exception& ex) {
+            try {
+                _logger.info("Failed to report L0 latency: %s", ex.what());
+            } catch (...) {
+            }
+        } catch (...) {
+            try {
+                _logger.info("Failed to report L0 latency: unknown exception");
+            } catch (...) {
+            }
+        }
+    }
+
     auto context = _init_structs->getContext();
-    if (context == nullptr) {
+    if (context == nullptr || _timestamps == nullptr) {
         return;
     }
-    if (npu_ts_infer_start != nullptr) {
-        auto ze_ret = zeMemFree(context, npu_ts_infer_start);
-        if (ZE_RESULT_SUCCESS != ze_ret) {
-            _logger.error("zeMemFree on npu_ts_infer_start failed %#X", uint64_t(ze_ret));
-        }
-    }
-    if (npu_ts_infer_end != nullptr) {
-        auto ze_ret = zeMemFree(context, npu_ts_infer_end);
-        if (ZE_RESULT_SUCCESS != ze_ret) {
-            _logger.error("zeMemFree on npu_ts_infer_end failed %#X", uint64_t(ze_ret));
-        }
+    auto ze_ret = zeMemFree(context, _timestamps);
+    if (ZE_RESULT_SUCCESS != ze_ret) {
+        _logger.error("zeMemFree on inference timestamps failed %#X", uint64_t(ze_ret));
     }
 }
 
