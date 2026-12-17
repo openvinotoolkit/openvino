@@ -89,6 +89,7 @@ public:
         bool _cpu_reservation = false;  //!< Whether to reserve current cores which will not be used by other plugin or
                                         //!< compiled model. If it is true, cpu_pinning defaults to true.
         bool _cpu_pinning = false;      //!< Whether to bind threads to cores.
+        bool _cpu_numa_binding = true;  //!< Whether to bind threads and memory of the stream to a NUMA node.
         bool _cores_limit = true;  //!< Whether to limit the number of streams and threads by the number of cpu cores
         std::vector<std::vector<int>> _streams_info_table = {};
         std::vector<std::vector<int>> _stream_processor_ids;
@@ -125,6 +126,7 @@ public:
          * @param[in]  thread_preferred_core_type   @copybrief Config::_thread_preferred_core_type
          * @param[in]  cpu_reservation              @copybrief Config::_cpu_reservation
          * @param[in]  cpu_pinning                  @copybrief Config::_cpu_pinning
+         * @param[in]  cpu_numa_binding             @copybrief Config::_cpu_numa_binding
          * @param[in]  streams_info_table           @copybrief Config::_streams_info_table
          * @param[in]  rank                         @copybrief Config::_rank
          */
@@ -137,13 +139,15 @@ public:
                bool cores_limit = true,
                std::vector<std::vector<int>> streams_info_table = {},
                std::vector<int> rank = {},
-               bool add_lock = true)
+               bool add_lock = true,
+               bool cpu_numa_binding = true)
             : _name{std::move(name)},
               _streams{streams},
               _threads_per_stream{threads_per_stream},
               _thread_preferred_core_type(thread_preferred_core_type),
               _cpu_reservation{cpu_reservation},
               _cpu_pinning{cpu_pinning},
+              _cpu_numa_binding{cpu_numa_binding},
               _cores_limit{cores_limit},
               _streams_info_table{std::move(streams_info_table)},
               _rank{std::move(rank)},
@@ -190,6 +194,9 @@ public:
         }
         bool get_cpu_pinning() const {
             return _cpu_pinning;
+        }
+        bool get_cpu_numa_binding() const {
+            return _cpu_numa_binding;
         }
         std::vector<std::vector<int>> get_streams_info_table() const {
             return _streams_info_table;
@@ -255,7 +262,8 @@ public:
 
     /**
      * @brief Return the id of current NUMA Node
-     *        Return 0 when current stream cross some NUMA Nodes
+     *        Return 0 when current stream cross some NUMA Nodes. Return a negative value when the stream is not
+     *        bound to a NUMA node.
      * @return `ID` of current NUMA Node, or throws exceptions if called not from stream thread
      */
     virtual int get_numa_node_id() = 0;

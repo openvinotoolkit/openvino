@@ -474,6 +474,10 @@ ov::Any Plugin::get_property(const std::string& name, const ov::AnyMap& options)
         const bool pin_value = engConfig.enableCpuPinning;
         return static_cast<decltype(ov::hint::enable_cpu_pinning)::value_type>(pin_value);
     }
+    if (name == ov::hint::enable_cpu_numa_binding) {
+        const bool numa_binding_value = engConfig.enableCpuNumaBinding;
+        return static_cast<decltype(ov::hint::enable_cpu_numa_binding)::value_type>(numa_binding_value);
+    }
     if (name == ov::hint::enable_cpu_reservation) {
         const bool reserve_value = engConfig.enableCpuReservation;
         return static_cast<decltype(ov::hint::enable_cpu_reservation)::value_type>(reserve_value);
@@ -603,6 +607,7 @@ ov::Any Plugin::get_ro_property(const std::string& name, [[maybe_unused]] const 
                                                    RW_property(ov::hint::execution_mode.name()),
                                                    RW_property(ov::hint::num_requests.name()),
                                                    RW_property(ov::hint::enable_cpu_pinning.name()),
+                                                   RW_property(ov::hint::enable_cpu_numa_binding.name()),
                                                    RW_property(ov::hint::enable_cpu_reservation.name()),
                                                    RW_property(ov::hint::scheduling_core_type.name()),
                                                    RW_property(ov::hint::model_distribution_policy.name()),

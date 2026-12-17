@@ -254,6 +254,7 @@ struct CPUStreamsExecutor::Impl {
             _rank = impl->_config.get_rank();
             get_cur_stream_info(stream_id,
                                 impl->_config.get_cpu_pinning(),
+                                impl->_config.get_cpu_numa_binding(),
                                 org_proc_type_table,
                                 impl->_config.get_streams_info_table(),
                                 stream_type,

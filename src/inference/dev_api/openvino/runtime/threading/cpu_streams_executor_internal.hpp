@@ -26,6 +26,7 @@ enum StreamCreateType {
  * @brief      Get current stream information
  * @param[in]  stream_id stream id
  * @param[in]  cpu_pinning whether to bind threads to cpus
+ * @param[in]  cpu_numa_binding whether to bind threads and memory to a numa node
  * @param[in]  org_proc_type_table available processors in the platform
  * @param[in]  streams_info_table streams information table
  * @param[out]  stream_type stream create type
@@ -37,6 +38,7 @@ enum StreamCreateType {
  */
 void get_cur_stream_info(const int stream_id,
                          const bool cpu_pinning,
+                         const bool cpu_numa_binding,
                          const std::vector<std::vector<int>>& org_proc_type_table,
                          const std::vector<std::vector<int>>& streams_info_table,
                          StreamCreateType& stream_type,
