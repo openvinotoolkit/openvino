@@ -100,6 +100,21 @@ TEST(type_prop, dsa_prepare_reconciles_dynamic_widths) {
     EXPECT_EQ(op->get_output_partial_shape(1), (PartialShape{-1, key_block_size - 1, -1}));
 }
 
+TEST(type_prop, dsa_prepare_checks_bounded_widths) {
+    auto inputs = make_dsa_prepare_inputs();
+    for (const auto i : {In::RAW_INDEX_KEYS, In::PAST_INCOMPLETE_RAW_KEYS}) {
+        inputs[i] = param({2, 3, Dimension(18, 20)});
+    }
+    OV_EXPECT_THROW(std::ignore = std::make_shared<DSAPrepare>(inputs, key_block_size),
+                    NodeValidationFailure,
+                    ::testing::HasSubstr("width 2*Di"));
+    inputs[In::POOL_BIAS] = param({Dimension(8, 9), key_block_size});
+    inputs[In::PAST_BLOCK_INDEX_KEYS] = param({2, 5, Dimension(8, 10)});
+    const auto op = std::make_shared<DSAPrepare>(inputs, key_block_size);
+    EXPECT_EQ(op->get_output_partial_shape(0)[2], Dimension(9));
+    EXPECT_EQ(op->get_output_partial_shape(1)[2], Dimension(18));
+}
+
 TEST(type_prop, dsa_prepare_rejects_incompatible_shapes) {
     const auto expect_throw = [](size_t input, const PartialShape& shape, const char* message) {
         auto inputs = make_dsa_prepare_inputs();

@@ -8,20 +8,35 @@
 #include <string>
 
 #include "common_test_utils/ov_test_utils.hpp"
+#include "openvino/op/broadcast.hpp"
+#include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/convert.hpp"
+#include "openvino/op/divide.hpp"
 #include "openvino/op/dsa_prepare.hpp"
+#include "openvino/op/maximum.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/qsa_indexer.hpp"
 #include "openvino/op/qsa_prepare.hpp"
+#include "openvino/op/reduce_max.hpp"
 #include "openvino/op/result.hpp"
+#include "openvino/op/slice.hpp"
 #include "openvino/op/sparse_attention_indexer.hpp"
+#include "openvino/op/squeeze.hpp"
+#include "openvino/op/subtract.hpp"
+#include "openvino/op/transpose.hpp"
+#include "openvino/op/unsqueeze.hpp"
 #include "openvino/pass/manager.hpp"
 #include "transformations/common_optimizations/fuse_qsa_indexer.hpp"
+#include "transformations/utils/utils.hpp"
 
 namespace {
 
 using namespace ov;
 namespace v0 = ov::op::v0;
+namespace v1 = ov::op::v1;
+namespace v3 = ov::op::v3;
+namespace v8 = ov::op::v8;
 namespace v17 = ov::op::v17;
 namespace op_internal = ov::op::internal;
 using In = op_internal::QSAIndexer::InputIdx;
@@ -74,90 +89,104 @@ std::shared_ptr<Model> make_model(const GraphOptions& o) {
         params);
 }
 
-template <class T>
-std::shared_ptr<T> find_op(const std::shared_ptr<Model>& model) {
-    for (const auto& node : model->get_ordered_ops()) {
-        if (const auto op = ov::as_type_ptr<T>(node)) {
-            return op;
-        }
-    }
-    return nullptr;
-}
-
-void run_fusion(const std::shared_ptr<Model>& model, bool padding) {
-    pass::Manager manager;
-    manager.register_pass<pass::FuseQSAIndexer>(padding);
-    manager.register_pass<pass::FuseDSAIndexer>(padding);
-    manager.run_passes(model);
-}
-
 struct FusedCase {
     std::string name;
     GraphOptions options;
     bool padding;
 };
 
-class FuseDSAIndexerFusedTest : public testing::TestWithParam<FusedCase> {};
+std::shared_ptr<Model> make_reference(const GraphOptions& o, bool padding) {
+    using Out = op_internal::QSAIndexer::OutputIdx;
+    using ov::op::util::make_try_fold;
+    const auto params = make_model(o)->get_parameters();
+    const auto& query = params.at(0);
+    const auto& raw = params.at(1);
+    const auto& past = params.at(2);
+    const auto dims_of = [](const Output<Node>& data, const std::vector<size_t>& axes) {
+        return ov::op::util::node_to_get_shape_value_of_indices_from_shape_source(data, axes, {}, element::i32);
+    };
+
+    Output<Node> key_length = params.at(3);
+    if (o.dynamic_shapes) {
+        key_length = std::make_shared<v3::Broadcast>(key_length, dims_of(raw, {0}));
+    }
+    const auto zero = v0::Constant::create(element::i32, Shape{1}, {0});
+    const auto one = v0::Constant::create(element::i32, Shape{1}, {1});
+    const Output<Node> key_length_i32 = key_length.get_element_type() == element::i64
+                                            ? std::make_shared<v0::Convert>(key_length, element::i32)
+                                            : key_length;
+
+    Output<Node> cache = std::make_shared<v0::Unsqueeze>(past, v0::Constant::create(element::i64, Shape{1}, {1}));
+    Output<Node> needed_blocks;
+    if (padding) {
+        // The block-key cache grows by zero blocks up to the complete blocks of the longest sequence.
+        const auto longest = std::make_shared<v1::ReduceMax>(key_length_i32, zero, true);
+        needed_blocks =
+            std::make_shared<v1::Divide>(longest, v0::Constant::create(element::i32, Shape{1}, {key_block_size}));
+        const auto missing_blocks = std::make_shared<v1::Subtract>(needed_blocks, dims_of(past, {1}));
+        const auto growth = std::make_shared<v1::Maximum>(missing_blocks, zero);
+        const auto growth_shape = make_try_fold<v0::Concat>(
+            OutputVector{dims_of(raw, {0}), one, growth, v0::Constant::create(element::i32, Shape{1}, {head_size})},
+            0);
+        const auto zeros =
+            std::make_shared<v3::Broadcast>(v0::Constant::create(o.precision, Shape{}, {0.0f}), growth_shape);
+        cache = std::make_shared<v0::Concat>(OutputVector{cache, zeros}, 2);
+    }
+
+    const auto empty_rope = [&](const std::vector<size_t>& axes) {
+        const auto shape = make_try_fold<v0::Concat>(OutputVector{dims_of(raw, axes), zero}, 0);
+        return std::make_shared<v3::Broadcast>(v0::Constant::create(o.precision, Shape{}, {0.f}), shape);
+    };
+    const auto axis = v0::Constant::create(element::i64, Shape{1}, {1});
+    OutputVector inputs(In::COUNT_DSA);
+    inputs[In::INDEX_QUERY] =
+        std::make_shared<v1::Transpose>(query, v0::Constant::create(element::i64, Shape{4}, {0, 2, 1, 3}));
+    inputs[In::RAW_INDEX_KEYS] =
+        std::make_shared<v0::Unsqueeze>(raw, v0::Constant::create(element::i64, Shape{1}, {2}));
+    inputs[In::ROPE_COS] = inputs[In::ROPE_SIN] = empty_rope({0, 1});
+    inputs[In::KEY_LENGTH] = key_length_i32;
+    inputs[In::Q_NORM_WEIGHT] = v0::Constant::create(o.precision, Shape{head_size}, {1.f});
+    inputs[In::K_NORM_WEIGHT] = v0::Constant::create(o.precision, Shape{head_size}, {1.f});
+    inputs[In::BLOCK_INDEX_KEYS_CACHE] = cache;
+    inputs[In::PAST_INCOMPLETE_RAW_K] = std::make_shared<v0::Unsqueeze>(params.at(4), axis);
+    inputs[In::PAST_INCOMPLETE_ROPE] = empty_rope({0});
+    inputs[In::POOL_APE] = v0::Constant::create(o.precision, Shape{head_size, key_block_size}, {0.25f});
+    inputs[In::HEAD_WEIGHTS] = params.at(5);
+    op_internal::QSAIndexer::Config config;
+    config.key_block_size = key_block_size;
+    config.block_topk = token_budget / key_block_size;
+    config.indexer_head_dim = head_size;
+    config.indexer_rotary_dim = 0;
+    config.dsa_kpool = true;
+    config.scale = 1.f;
+    config.query_norm = config.query_rope = false;
+    const auto fused = std::make_shared<op_internal::QSAIndexer>(inputs, config);
+    fused->set_friendly_name("indexer");
+    Output<Node> blocks = std::make_shared<v0::Squeeze>(fused->output(Out::BLOCK_INDEX_KEYS_CACHE), axis);
+    if (padding) {
+        blocks = std::make_shared<v8::Slice>(blocks, zero, needed_blocks, one, one);
+    }
+    blocks.get_node()->set_friendly_name("prepare.0");
+    const auto tail = std::make_shared<v0::Squeeze>(fused->output(Out::PAST_INCOMPLETE_RAW_K), axis);
+    tail->set_friendly_name("prepare.1");
+    return std::make_shared<Model>(OutputVector{fused->output(Out::SELECTED_BLOCK_INDICES),
+                                                fused->output(Out::SELECTED_BLOCK_COUNT),
+                                                blocks,
+                                                tail},
+                                   params);
+}
+
+class FuseDSAIndexerFusedTest : public TransformationTestsF, public testing::WithParamInterface<FusedCase> {};
 
 TEST_P(FuseDSAIndexerFusedTest, FusesToQSAIndexerInDsaKpoolMode) {
     const auto& [name, o, padding] = GetParam();
-    const auto model = make_model(o);
-    std::vector<PartialShape> output_shapes;
-    std::vector<element::Type> output_types;
-    for (const auto& output : model->outputs()) {
-        output_shapes.push_back(output.get_partial_shape());
-        output_types.push_back(output.get_element_type());
-    }
-    const auto pool_bias = find_op<op_internal::DSAPrepare>(model)->input_value(4);
-
-    run_fusion(model, padding);
-
-    EXPECT_EQ(find_op<op_internal::DSAPrepare>(model), nullptr);
-    EXPECT_EQ(find_op<v17::SparseAttentionIndexer>(model), nullptr);
-    const auto fused = find_op<op_internal::QSAIndexer>(model);
-    ASSERT_NE(fused, nullptr);
-    EXPECT_EQ(fused->get_friendly_name(), "indexer");
-
-    const auto& config = fused->get_config();
-    EXPECT_TRUE(config.dsa_kpool);
-    EXPECT_EQ(config.key_block_size, static_cast<size_t>(key_block_size));
-    EXPECT_EQ(config.block_topk, static_cast<size_t>(token_budget / key_block_size));
-    EXPECT_EQ(config.indexer_head_dim, static_cast<size_t>(head_size));
-    EXPECT_EQ(config.indexer_rotary_dim, 0u);
-    EXPECT_EQ(config.scale, 1.0f);
-    EXPECT_FALSE(config.query_norm);
-    EXPECT_FALSE(config.query_rope);
-
-    // The adapters: token-major activations with a head axis, no RoPE, unit norm weights.
-    const int64_t batch = o.dynamic_shapes ? -1 : 2;
-    const int64_t length = o.dynamic_shapes ? -1 : 3;
-    ASSERT_EQ(fused->get_input_size(), In::COUNT_DSA);
-    EXPECT_EQ(fused->get_input_partial_shape(In::INDEX_QUERY), (PartialShape{batch, length, query_heads, head_size}));
-    EXPECT_EQ(fused->get_input_partial_shape(In::RAW_INDEX_KEYS), (PartialShape{batch, length, 1, 2 * head_size}));
-    EXPECT_EQ(fused->get_input_partial_shape(In::ROPE_COS), (PartialShape{batch, length, 0}));
-    EXPECT_EQ(fused->get_input_partial_shape(In::ROPE_SIN), (PartialShape{batch, length, 0}));
-    EXPECT_EQ(fused->get_input_partial_shape(In::PAST_INCOMPLETE_ROPE), (PartialShape{batch, 0}));
-    EXPECT_EQ(fused->get_input_partial_shape(In::PAST_INCOMPLETE_RAW_K),
-              (PartialShape{batch, 1, key_block_size - 1, 2 * head_size}));
-    EXPECT_EQ(fused->get_input_element_type(In::KEY_LENGTH), element::i32);
-    EXPECT_EQ(fused->input_value(In::POOL_APE), pool_bias);
-    EXPECT_EQ(fused->get_input_partial_shape(In::HEAD_WEIGHTS), (PartialShape{batch, length, query_heads}));
-    for (const auto idx : {In::Q_NORM_WEIGHT, In::K_NORM_WEIGHT}) {
-        const auto weight = ov::as_type_ptr<v0::Constant>(fused->get_input_node_shared_ptr(idx));
-        ASSERT_NE(weight, nullptr);
-        EXPECT_EQ(weight->get_element_type(), o.precision);
-        EXPECT_EQ(weight->cast_vector<float>(), std::vector<float>(head_size, 1.0f));
-    }
-
-    // The model outputs keep their types and stay compatible with the shapes of the source ops.
-    model->validate_nodes_and_infer_types();
-    const auto outputs = model->outputs();
-    ASSERT_EQ(outputs.size(), output_shapes.size());
-    for (size_t i = 0; i < outputs.size(); ++i) {
-        EXPECT_EQ(outputs[i].get_element_type(), output_types[i]) << "output " << i;
-        EXPECT_TRUE(outputs[i].get_partial_shape().compatible(output_shapes[i]))
-            << "output " << i << ": " << outputs[i].get_partial_shape() << " vs " << output_shapes[i];
-    }
+    model = make_model(o);
+    model_ref = make_reference(o, padding);
+    manager.register_pass<pass::FuseQSAIndexer>(padding);
+    manager.register_pass<pass::FuseDSAIndexer>(padding);
+    comparator.enable(FunctionsComparator::ATTRIBUTES);
+    comparator.enable(FunctionsComparator::CONST_VALUES);
+    disable_result_friendly_names_check();
 }
 
 INSTANTIATE_TEST_SUITE_P(FuseDSAIndexer,

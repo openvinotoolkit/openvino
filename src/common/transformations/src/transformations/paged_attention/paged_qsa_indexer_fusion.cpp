@@ -298,7 +298,7 @@ PagedDSAIndexerFusion::PagedDSAIndexerFusion(paged_attention::PaParams& pa_param
                                                                   return has_flattenable_heads(output, 2);
                                                               });
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS, &pa_params, &var_ids_to_remove](Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this, &pa_params, &var_ids_to_remove](Matcher& m) {
         const auto indexer = ov::as_type_ptr<op_internal::QSAIndexer>(m.get_match_root());
         OPENVINO_ASSERT(indexer, "PagedDSAIndexerFusion: matched node is expected to be QSAIndexer");
         if (transformation_callback(indexer)) {

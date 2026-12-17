@@ -62,6 +62,9 @@ public:
         size_t indexer_rotary_dim = 0;   ///< <= indexer_head_dim, even
         size_t indexer_head_dim = 0;     ///< D_idx
         float epsilon = 1e-6F;           ///< RMSNorm epsilon
+        float scale = 0.0F;      ///< positive score multiplier; 0 selects the default 1 / sqrt(indexer_head_dim)
+        bool query_norm = true;  ///< Query RMSNorm is fused; false is an intermediate fusion state only.
+        bool query_rope = true;  ///< Query RoPE is fused; false is an intermediate fusion state only.
         /// DSA k-pool mode (DeepSeek/GLM sparse-attention lightning indexer with pooled keys):
         ///  * raw_index_keys and past_incomplete_raw_k rows are [key | gate] (last dim 2 * D_idx); keys are
         ///    already normalized by the caller, gates are the per-channel pool logits;
@@ -70,9 +73,6 @@ public:
         ///  * the score of a block is sum_h head_weights[b, l, h] * max(0, q[h] . key_blk), q used as given
         ///    (query_norm and query_rope must be false, indexer_rotary_dim 0, scale unused).
         bool dsa_kpool = false;
-        float scale = 0.0F;      ///< positive score multiplier; 0 selects the default 1 / sqrt(indexer_head_dim)
-        bool query_norm = true;  ///< Query RMSNorm is fused; false is an intermediate fusion state only.
-        bool query_rope = true;  ///< Query RoPE is fused; false is an intermediate fusion state only.
     };
 
     QSAIndexer() = default;

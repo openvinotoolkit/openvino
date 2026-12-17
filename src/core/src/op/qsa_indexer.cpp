@@ -127,11 +127,6 @@ void QSAIndexer::validate_and_infer_types() {
                               " is ",
                               in_et);
     }
-    NODE_VALIDATION_CHECK(this,
-                          float_et.is_dynamic() || float_et.is_real(),
-                          "QSAIndexer expects floating-point inputs, got ",
-                          float_et);
-
     const auto r = static_cast<int64_t>(m_config.key_block_size);
     const ov::Dimension di(static_cast<int64_t>(m_config.indexer_head_dim));
     // A raw key row is [key | gate] in DSA k-pool mode.
@@ -204,6 +199,11 @@ void QSAIndexer::validate_and_infer_types() {
                                   get_input_element_type(idx));
         }
     }
+
+    NODE_VALIDATION_CHECK(this,
+                          float_et.is_dynamic() || float_et.is_real(),
+                          "QSAIndexer expects floating-point inputs, got ",
+                          float_et);
 
     // The kernels read key_length as int32_t.
     const auto& key_length_et = get_input_element_type(InputIdx::KEY_LENGTH);
