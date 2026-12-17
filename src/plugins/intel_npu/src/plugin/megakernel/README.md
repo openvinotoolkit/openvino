@@ -1,0 +1,193 @@
+# Megakernel model path of the NPU plugin
+
+The megakernel path runs a language model on the NPU from a **package of prebuilt whole-model kernels** instead of an
+`ov::Model` that the NPU compiler partitions and compiles. A package holds one decode kernel, one prefill kernel, the
+weights and a `model.json` that describes them. One launch of a kernel is one step of the model.
+
+It is an optional part of the NPU plugin: `ENABLE_INTEL_NPU_MEGAKERNEL` (default `OFF`). Status: draft, validated on
+one platform and one model (see [Validation](#validation)).
+
+## Selecting the path
+
+`Plugin::compile_model` takes this path when the compile properties contain `MEGAKERNEL_PACKAGE`, a package directory.
+The check comes before NPUW: GenAI sets `NPU_USE_NPUW` and `NPUW_LLM` for every LLM on the NPU, so the property is the
+only reliable switch. The `ov::Model` that is passed in only has to state the ports of a stateful LLM (below); its
+graph is not compiled.
+
+```cpp
+ov::AnyMap props{{"MEGAKERNEL_PACKAGE", "path/to/package"}};
+auto compiled = core.compile_model(model, "NPU", props);
+```
+
+## Build
+
+| | |
+|---|---|
+| `ENABLE_INTEL_NPU_MEGAKERNEL` | Builds `src/plugin/megakernel/` into the plugin. Default `OFF`. |
+| `NPU_KERNEL_WRAPPER_INCLUDE` | Directory with `kernel_wrapper_defines.hpp`, the header of the kernel wrapper that the kernels are linked with. Required when the option is on. |
+| NPU compiler | One that accepts the private property `NPU_MAX_COMPILER_BARRIERS` (see [Launch](#launch)). |
+
+## Architecture
+
+```mermaid
+flowchart TB
+    GenAI["GenAI StatefulLLMPipeline / ov::InferRequest"] --> CM
+    subgraph plugin["NPU plugin (src/plugin/megakernel)"]
+        CM["CompiledModel<br/>ports, GenAI properties"] --> PKG["Package<br/>manifest, kernels, weights, scratch,<br/>launch mutex, unsafe flag"]
+        IR["InferRequest<br/>ports, chunking, rewind"] --> SES["Session<br/>position, KV pool, state"]
+        SES --> TC["TableContract<br/>layer table, config words,<br/>status, logits"]
+        SES --> KV["KvPool + PageDirectory<br/>paged KV cache"]
+        SES --> GL["GraphLaunch"]
+        PKG --> GD["GraphDevice / GraphKernel"]
+    end
+    CM -. creates .-> IR
+    GL --> NPU["NPU: one launch per step"]
+    GD --> NPU
+```
+
+| Part | File | Role |
+|---|---|---|
+| `CompiledModel` | `compiled_model.*` | Loads the package, checks the ports, answers the properties GenAI reads. |
+| `InferRequest` | `infer_request.*` | Maps `input_ids` and `attention_mask` to a position and tokens, splits a long prompt into prefill launches, returns the last token's logits, exposes the KV cache as one resettable state. |
+| `Package` | `package.*` | A package loaded on the device: manifest, compiled kernels, weights (one arena per layer), shared scratch. Shared by the requests of a compiled model. |
+| `Session` | `session.*` | One conversation: its KV cache, the state the kernels address, its position. Launches one kernel at a time under the package's lock and takes itself out of use when a launch fails. |
+| `TableContract` | `contracts/table/` | The kernel contract (below). The only place that knows how a kernel finds its memory and how a step is asked for and read back. |
+| `KvPool`, `PageDirectory` | `kv_pool.hpp`, `contracts/table/kv_directory.hpp` | The memory of a paged KV cache, and the directory the kernels find its pages through. |
+| `GraphDevice`, `GraphKernel`, `GraphLaunch` | `graph_launcher.*` | The device as the path uses it. The NPU implementation is in `graph_launcher.cpp`; everything above it runs on any implementation (the unit tests use one on the host). |
+| `Manifest` | `manifest.*`, `json.hpp` | A strict `model.json` reader: whatever the plugin cannot run is refused by the field's name. |
+| `PrebuiltKernel` | `kernel_op.hpp` | The one-op graph around a kernel that the NPU compiler compiles. |
+
+One step of the model:
+
+```mermaid
+sequenceDiagram
+    participant G as GenAI
+    participant R as InferRequest
+    participant S as Session
+    participant C as TableContract
+    participant K as KvPool
+    participant N as NPU
+    G->>R: infer() (input_ids, attention_mask)
+    R->>R: position = mask length - tokens
+    alt position < session position
+        R->>S: seek(position) (paged state only)
+    end
+    loop prompt chunks longer than one prefill launch
+        R->>S: fill(chunk)
+        S->>K: ensure(pages up to position + n)
+        S->>C: prepare (tokens, config words)
+        S->>N: launch prefill kernel
+        S->>C: verifyStatus (every SHAVE)
+    end
+    R->>S: eval(last tokens)
+    S->>N: launch decode (1 token) or prefill kernel
+    S->>C: verifyStatus, readLogits
+    R-->>G: logits [1, 1, vocab]
+```
+
+## Package
+
+A package directory contains:
+
+| File | |
+|---|---|
+| `model.json` | The manifest: format `npudsl-model`, version 1. |
+| `npu<device id>_<kernel>.elf` | The decode and the prefill kernel. |
+| the index file and the weight files | One file of the weights no layer owns, one per layer, named by the manifest; the index lists every tensor with its file, offset and size. Offsets are aligned as the manifest says; the files must end where the index ends. |
+
+The manifest states, among others:
+
+- `target`: device key, tiles, SHAVEs per tile, `cmx_budget_bytes` (the CMX the kernels were planned with) and
+  `first_kernel_barrier` (**required**, see [Launch](#launch)).
+- `status`: the layout of the per-SHAVE status area the kernels write.
+- `limits`: vocabulary, longest context, logits rows.
+- `table`, `kinds`, `layers`: the layer table, its columns (weights and one paged state), the kinds of layer.
+- `kernels`: the decode and the prefill kernel, each with its config block fields and its parameters.
+- `package`: the weight files.
+
+Scope today: one decode and one prefill kernel, one layer table, one paged KV column, batch 1. Anything else (shared KV
+between layers, a state that is not paged, other kernels, a partial logits head) is refused with the name of the field.
+
+## Kernel contract: the layer table
+
+A model step is one launch. The weights and the state of every layer are addressed through one **layer table** (a row
+per layer: the kind id, then the device address of every per-layer entry of that kind, weights from the package and
+state from the session). Every other parameter is a named buffer.
+
+- Parameters of a launch, in order: the config block, then the manifest's parameters (table, globals, scratch, io), then
+  the status area.
+- The config block carries the step through binds: `n_layers`, `position`, `token` (decode) or `n_tokens` (prefill),
+  `want_logits`, plus constants of the build.
+- A step of one token goes to the decode kernel, a longer one to the prefill kernel; a prompt longer than one prefill
+  launch is cut into chunks whose caches are filled and only the last one returns logits.
+- After a launch every SHAVE's status must be the manifest's `ok`; the logits (f16 or f32) are converted to float and
+  must be finite.
+- The KV cache is paged: the pages of every layer are added as the context grows, zeroed when added, and the kernels find
+  them through a directory per layer. A paged cache can be rewound to any position the session holds (chat history); a
+  new conversation zeroes the pages and starts at position 0.
+
+## Launch
+
+Each kernel is compiled **once**, by the NPU compiler, into a one-op graph around the prebuilt ELF (an `ExternalKernel`:
+`PREBUILT`, DMA, tiling `REPEATED`, a CMX scratch of `cmx_budget_bytes`). A launch fills the kernel wrapper's control
+block and runtime memory (parameters as device addresses, the kernel's argument data per SHAVE) and runs the infer request
+of that graph.
+
+- **Barriers.** The kernels program hardware barriers themselves, so the compiler has to leave them alone. The plugin
+  passes the private property `NPU_MAX_COMPILER_BARRIERS=N` to the compiler, where `N` is `target.first_kernel_barrier`
+  of the manifest: the compiler uses barriers `0..N-1`, the kernels the rest. Without it the barrier-programming DMA
+  over-fills the barrier FIFO and the inference ends in `ZE_RESULT_ERROR_DEVICE_LOST` on NPU50XX. A package without the
+  field is refused when it is loaded.
+- **Memory.** Device memory is host memory the NPU can address (host tensors of the plugin's remote context); the plugin
+  keeps each allocation's device address.
+- **Concurrency.** The scratch is shared, so the launches of all requests of a compiled model take turns. If a launch
+  ends with its completion unknown, the package is marked unsafe and no request may launch again.
+
+## GenAI compatibility
+
+| | |
+|---|---|
+| Ports of the `ov::Model` | Inputs `input_ids`, `attention_mask` (`i64`, batch 1), output `logits`. Other ports (`position_ids`, `beam_idx`) are allowed and ignored. |
+| Compiled-model properties | `EXECUTION_DEVICES` is `NPU`; `NPUW_LLM_MAX_PROMPT_LEN` (longest context less 512) and `NPUW_LLM_MIN_RESPONSE_LEN` (512) bound the KV cache for `StatefulLLMPipeline`. |
+| State | One state, `megakernel_kv`; `reset_state()` starts the next conversation. |
+| Not implemented | `export_model`, `set_property` on a compiled model, batch above 1, profiling info. |
+
+## Failure handling
+
+A request that cannot be run is refused before anything is launched and does not change the session (wrong position,
+token outside the vocabulary, a step that does not fit the token buffer or the context). After a launch that threw, a
+SHAVE that did not report success, or a non-finite logit, the session is **poisoned**: it must be recreated, `reset()` is
+refused. A launch whose completion is unknown also stops every other session of the package.
+
+## Tests
+
+`tests/unit/npu/megakernel/` is part of `ov_npu_unit_tests` when the option is on. The tests run the `Package`, the
+`Session` and the contract on a device that keeps its memory on the host and records the launches, with a package
+written to a temporary directory: manifest parsing and refusals, package loading and index errors, the KV pool and the
+page directory, the layer table, the kernel and config words of each step, position, seek and reset, poisoning, and the
+release of memory when a session cannot be created. No NPU is needed.
+
+## Validation
+
+Platform NPU5010 (PTL), Qwen3-4B int4 (group size 128), through the public `ov::Core` API with greedy decoding
+(not through GenAI). Measurements are not profiled, one session, a few runs each:
+
+| | |
+|---|---|
+| decode, steady state | 37-39 ms/token (about 26-27 tokens/s) |
+| prefill, 1320 tokens | about 1.0 s (about 1270 tokens/s) |
+| `compile_model` (two kernels) | about 2.4 s |
+| sessions | two sessions of one package give the same token ids as alone; two threads with one request each too |
+
+Not measured yet: GenAI `LLMPipeline`, prompt lengths from 1K to 32K, a comparison with NPUW, other platforms and
+models.
+
+## Limits and open points
+
+- Only the contract of the layer table exists. Another kernel contract needs its own part of the manifest and its own
+  class beside `TableContract`; the manifest still holds the types of the layer table.
+- The kernel wrapper's control block and runtime memory are the launch interface between the plugin and the kernels. The
+  plugin includes the wrapper's header from outside this repository (`NPU_KERNEL_WRAPPER_INCLUDE`); a launch interface
+  that the package or the plugin states itself is the way to remove that dependency.
+- The format string `npudsl-model` is that of the package exporter, which lives in another repository.
+- Needs an NPU compiler with `NPU_MAX_COMPILER_BARRIERS`; the compilers released so far do not have it.
