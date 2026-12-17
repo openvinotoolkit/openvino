@@ -4,10 +4,11 @@
   "signature_hash": "43e136cf67333978",
   "title": "CachingTest LoadMultiWithConfig_race import_model call count mismatch on Windows",
   "category": "Flaky Test",
-  "count": 21,
+  "count": 22,
   "first_seen": "2026-07-13T10:41:15Z",
-  "last_seen": "2026-12-16T23:31:23Z",
+  "last_seen": "2026-12-17T12:21:12Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/50018877757",
     "https://github.com/openvinotoolkit/openvino/actions/runs/49913222296",
     "https://github.com/openvinotoolkit/openvino/actions/runs/49683906943",
     "https://github.com/openvinotoolkit/openvino/actions/runs/48885529892",
@@ -16,10 +17,10 @@
     "https://github.com/openvinotoolkit/openvino/actions/runs/48132601020",
     "https://github.com/openvinotoolkit/openvino/actions/runs/47159844192",
     "https://github.com/openvinotoolkit/openvino/actions/runs/47089288305",
-    "https://github.com/openvinotoolkit/openvino/actions/runs/46618045699",
-    "https://github.com/openvinotoolkit/openvino/actions/runs/45119446646"
+    "https://github.com/openvinotoolkit/openvino/actions/runs/46618045699"
   ],
   "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/41101",
     "https://github.com/openvinotoolkit/openvino/pull/40816",
     "https://github.com/openvinotoolkit/openvino/pull/40495",
     "https://github.com/openvinotoolkit/openvino/pull/40547",
@@ -28,12 +29,11 @@
     "https://github.com/openvinotoolkit/openvino/pull/40863",
     "https://github.com/openvinotoolkit/openvino/pull/38093",
     "https://github.com/openvinotoolkit/openvino/pull/40493",
-    "https://github.com/openvinotoolkit/openvino/pull/40540",
-    "https://github.com/openvinotoolkit/openvino/pull/40019"
+    "https://github.com/openvinotoolkit/openvino/pull/40540"
   ],
   "recent_timestamps": [
-    "2026-12-16T23:31:23Z",
-    "2026-12-16T02:06:00Z"
+    "2026-12-17T12:21:12Z",
+    "2026-12-16T23:31:23Z"
   ],
   "rerun_search_string": "Actual function call count doesn't match EXPECT_CALL(*mockPlugin, import_model"
 }

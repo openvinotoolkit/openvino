@@ -1,0 +1,55 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-17-12-21-12-054-50018877757",
+  "timestamp": "2026-12-17T12:21:12Z",
+  "run_id": "50018877757",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/50018877757",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "41101",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41101",
+  "author": "PrashantTakale369",
+  "category": "Flaky Test",
+  "title": "CachingTest LoadMultiWithConfig_race import_model call count mismatch on Windows",
+  "signature": "Actual function call count doesnt match EXPECT_CALL import_model Expected called times Actual called times unsatisfied and active|Flaky Test",
+  "signature_hash": "43e136cf67333978",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "C++ unit tests / C++ unit tests",
+      "conclusion": "failure",
+      "symptom": "OpenVINO Inference Functional Tests fails: CachingTest LoadMultiWithConfig_race/ByModel_testCache mock import_model called 5 times, expected 6"
+    },
+    {
+      "name": "OpenVINO Python API Tests (3.13)",
+      "conclusion": "failure",
+      "symptom": "Upload Test Results fails: artifact service ECONNREFUSED; all 7527 pytest cases passed"
+    },
+    {
+      "name": "NPU Models Tests / 5020",
+      "conclusion": "failure",
+      "symptom": "TensorFlow Models Tests - NPU compile-only (convert_model) fails: URLError WinError 10061 fetching a Kaggle model"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Check status of all jobs exits 1 because the jobs above failed"
+    }
+  ],
+  "key_errors": [
+    "caching_test.cpp(2673): error: Actual function call count doesn't match EXPECT_CALL(*mockPlugin, import_model(A<std::istream&>(), _))...",
+    "Expected: to be called 6 times / Actual: called 5 times - unsatisfied and active",
+    "[  FAILED  ] CachingTest/CachingTest.LoadMultiWithConfig_race/ByModel_testCache, where GetParam() = ((4-byte object <00-00 00-00>, \"ByModel\", false), \"testCache\") (2055 ms)",
+    "##[error]Failed to CreateArtifact: Unable to make request: ECONNREFUSED",
+    "URLError: <urlopen error [WinError 10061] No connection could be made because the target machine actively refused it>"
+  ],
+  "root_cause": "Three independent transient or environmental failures. PR #41101 (intel_cpu eltwise.cpp and the ARM eltwise test) is not on any failing path. (1) Primary: CachingTest/LoadMultiWithConfig_race runs in a time-bounded loop (TEST_DURATION_MS, dynamic device count) and asserts exact mock import_model call counts; under runner load it recorded 5 calls where 6 were expected (log: 'Tried 115 times'). This is a timing race in the test and matches 21 prior occurrences. (2) Python API Tests: pytest reported 7527 passed and 91 skipped; the job failed only in Upload Test Results, where the GitHub artifact service refused the connection (ECONNREFUSED), matching 8 prior occurrences. (3) NPU Models Tests: TensorFlow Hub convert_model downloads a Kaggle model; the connection was actively refused (WinError 10061), matching 2 prior occurrences. Seen but not causal: 310 'Windows fatal exception: code 0xc0000139' faulthandler dumps in the Python job while pytest still reported all tests passed. Run attempt 2 was already in progress when this investigation ran (started 2026-12-17T12:14:58Z); this analysis covers attempt 1.",
+  "reproduction_steps": "Windows x64 Release build with tests installed: run install/tests/ov_inference_functional_tests --gtest_filter=CachingTest/CachingTest.LoadMultiWithConfig_race/* repeatedly under CPU load (the test loops for a fixed duration). NPU: pytest install/tests/model_hub_tests/tensorflow/test_tf_convert_model.py -k 'NPU and mobilenet_v2' with kaggle.com unreachable; this reproduces only on the runner network.",
+  "recommended_actions": [
+    "No code change needed for PR #41101; re-run the failed jobs (transient).",
+    "Stabilize CachingTest LoadMultiWithConfig_race in src/inference/tests/functional/caching_test.cpp (around lines 2650-2680): replace the time-bounded loop's exact import_model count expectations with a fixed iteration count or relaxed checks.",
+    "Check egress from the self-hosted Windows runners to the GitHub artifact service (aks-win-8-cores-16gb-test) and to kaggle.com (aks-win-4-cores-8gb-test).",
+    "Track the 0xc0000139 faulthandler dumps in the Python API job separately; they did not fail the job."
+  ],
+  "prevention_strategies": "Keep mock call-count expectations out of time-bounded loops; keep model downloads mirrored or cached on runners (the NPU job already uses an HF proxy); monitor artifact-service connectivity on self-hosted runners.",
+  "historical_context": "Pattern 43e136cf67333978 (LoadMultiWithConfig_race) is now at 22 occurrences, first seen 2026-07-13. Its rerun string is already in its pattern record and is a candidate for propose_rerun_pattern. Pattern b6957c2b9e09de1c (artifact ECONNREFUSED) is now at 9; its rerun string is covered by the approved entry 'Unable to make request'. Pattern 3e1b5f493929bf46 (WinError 10061 Kaggle download) is now at 3; 'No connection could be made' is already approved in errors_to_look_for.json. No prior investigation for PR #41101 exists in memory."
+}
