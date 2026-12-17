@@ -11,7 +11,8 @@ namespace cldnn {
 
 /// @brief mHC branch merge, ov::op::internal::GatedResidual with kind MANIFOLD and mode READ:
 /// residual [.., n*e], fn [(2+n)*n, n*e], scale [3], base [(2+n)*n] -> y [.., e], post [.., n], comb [.., n, n]
-/// ([src][dst]). n = n_streams, e = hidden_size. There is no norm gain input: the plugin folds the gain into fn.
+/// ([src][dst]). n = n_streams, e = hidden_size. The kernel receives fn with the gain folded in.
+/// Dynamic folding adds the original gain and fn as layout dependencies at ports 4 and 5.
 struct hyper_connection_pre : public primitive_base<hyper_connection_pre> {
     CLDNN_DECLARE_PRIMITIVE(hyper_connection_pre)
 
