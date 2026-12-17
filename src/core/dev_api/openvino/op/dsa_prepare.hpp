@@ -23,7 +23,7 @@ namespace ov::op::internal {
 /// over the `key_block_size` tokens s of the block. Tokens of an incomplete block are returned as raw rows.
 ///
 /// The op is an intermediate form: it is fused with SparseAttentionIndexer into QSAIndexer (dsa_kpool) by
-/// FuseDSAIndexer and has no reference implementation.
+/// FuseDSAIndexer and has a TEMPLATE f32 reference.
 class OPENVINO_API DSAPrepare : public ov::op::Op {
 public:
     OPENVINO_OP("DSAPrepare");
