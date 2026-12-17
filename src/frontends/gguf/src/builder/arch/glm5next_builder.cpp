@@ -121,6 +121,9 @@ public:
         m_cfg.configure_graph(m_emit, context.metadata);
         auto& graph = *m_emit.graph();
         graph.component = context.component;
+        // Stream mixing folds the batch into tokens and the indexer uses a single cache length.
+        // Keep one sequence until both the recurrent states and sparse lengths are per sequence.
+        graph.model_contract.batchable_recurrent = false;
         if (m_export_hidden)
             graph.model_contract.sequence_outputs.push_back("last_hidden_state");
         if (m_draft)
