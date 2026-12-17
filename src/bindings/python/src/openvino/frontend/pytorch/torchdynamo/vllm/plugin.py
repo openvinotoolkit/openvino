@@ -205,6 +205,7 @@ def _install_ov_lm_head(model: "torch.nn.Module") -> None:
                     logger.warning("[OV plugin] lm_head OV compile failed: %s", _e)
             # Unread on the oneDNN path; drop the ~V*H bytes it holds.
             model._ov_nncf_int8_weights = {}
+            model._ov_lm_head_on_ov = fn is not None
             if fn is not None:
                 lm_head.cpu_linear = fn
             elif int4 is None:
@@ -535,6 +536,7 @@ def _patch_cpu_model_runner() -> None:
             logger.debug("[OV plugin] host-core reservation skipped: %s", _e)
 
         _raise_dynamo_cache_limit()
+        _patch_openvino_compile()
         _warn_if_spinning_single_process()
 
         logger.info("[OV plugin] Compiling model with torch.compile backend=openvino")
@@ -692,7 +694,11 @@ def _patch_reload_weights() -> None:
     def patched_reload_weights(self: Any, *args: Any, **kwargs: Any) -> None:
         _orig_reload_weights(self, *args, **kwargs)
         if _ov_active(self):
+            if _released_storages:
+                _forget_released(self.model)
             _rebuild_ov_model(self, self.model)
+            if _release_enabled(self.vllm_config):
+                _release_after_compile(self.model)
 
     CPUModelRunner.reload_weights = patched_reload_weights
     CPUModelRunner._ov_plugin_reload_patched = True
@@ -717,6 +723,11 @@ def _patch_worker_update_weights() -> None:
         model_runner = getattr(self, "model_runner", None)
         if model_runner is not None and _ov_active(model_runner):
             model = model_runner.get_model()
+            if _released_storages:
+                # A partial update leaves the other released weights reading zeros for the rebuild.
+                raise RuntimeError(
+                    "OpenVINO vLLM backend: weight updates need the torch weights released after the GPU compile; "
+                    "set OV_RELEASE_TORCH_WEIGHTS=0 to keep them")
             if hasattr(model, "modules") and any(
                     getattr(m, "_ov_nncf_int4", None) is not None for m in model.modules()):
                 # The dense table was never loaded, so a partial sync would rebuild from garbage.
@@ -1005,6 +1016,127 @@ def _patch_lazy_kv_cache() -> None:
     logger.info("[OV plugin] KV cache pool allocated lazily (OV_LAZY_KVCACHE=1)")
 
 
+# Storage addresses of the torch tensors OV compiles baked in, and of those released since.
+_baked_storages: set[int] = set()
+_released_storages: set[int] = set()
+_MADV_DONTNEED = 4
+
+
+def _host_storages(gm: Any, args: Sequence[Any]) -> set[int]:
+    """Storage addresses of the host tensors an FX graph holds or is called with."""
+    import torch
+    tensors = list(gm.parameters()) + list(gm.buffers())
+    for node in gm.graph.nodes:
+        if node.op == "get_attr":
+            obj = gm
+            for part in str(node.target).split("."):
+                obj = getattr(obj, part, None)
+            tensors.append(obj)
+    tensors += list(args)
+    return {t.untyped_storage().data_ptr() for t in tensors
+            if isinstance(t, torch.Tensor) and t.device.type == "cpu" and not t.is_meta}
+
+
+def _patch_openvino_compile() -> None:
+    """Track the weights each OV compile bakes in, and refuse a compile that needs released ones.
+
+    Released weights read as zeros: a compile reading them would bake zeros in and serve wrong tokens silently.
+    Re-traces that hit the structural cache never compile, so they are unaffected.
+    """
+    from openvino.frontend.pytorch.torchdynamo import execute
+    if getattr(execute, "_ov_plugin_compile_patched", False):
+        return
+    _orig_compile = execute.openvino_compile
+
+    def _patched_compile(gm: Any, *args: Any, **kwargs: Any) -> Any:
+        storages = _host_storages(gm, args)
+        if storages & _released_storages:
+            raise RuntimeError(
+                "OpenVINO vLLM backend: a new OV compile needs torch weights that were released after the GPU "
+                "compile; set OV_RELEASE_TORCH_WEIGHTS=0 to keep them")
+        compiled = _orig_compile(gm, *args, **kwargs)
+        _baked_storages.update(storages)
+        return compiled
+
+    execute.openvino_compile = _patched_compile
+    execute._ov_plugin_compile_patched = True
+
+
+def _release_baked_weights(model: "torch.nn.Module") -> int:
+    """Return the host pages of every torch weight an OV GPU compile baked in; return the bytes released.
+
+    The GPU model holds its own copy in device memory (on an iGPU that is host memory too), so the torch copy is dead
+    weight. madvise(MADV_DONTNEED) frees the pages while every tensor keeps its object, shape and address: dynamo's
+    guards still hold, and the structural cache, which keys large constants by address, still matches a re-trace.
+    Constants it keys by content (up to _KEY_CONTENT_NUMEL elements) stay, as does lm_head's weight when torch still
+    reads it (OV_LM_HEAD=0); weights torch reads eagerly were never baked in.
+    """
+    import ctypes
+    import torch
+    from openvino.frontend.pytorch.torchdynamo.execute import _KEY_CONTENT_NUMEL
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+    page = os.sysconf("SC_PAGE_SIZE")
+    keep = set()
+    lm_head = _find_lm_head(model)
+    if (lm_head is not None and not getattr(model, "_ov_lm_head_on_ov", False)
+            and isinstance(getattr(lm_head, "weight", None), torch.Tensor)):
+        keep.add(lm_head.weight.untyped_storage().data_ptr())
+    freed = 0
+    for tensor in itertools.chain(model.parameters(), model.buffers()):
+        if tensor.device.type != "cpu" or tensor.is_meta:
+            continue
+        storage = tensor.untyped_storage()
+        ptr = storage.data_ptr()
+        if (ptr not in _baked_storages or ptr in keep or ptr in _released_storages
+                or tensor.numel() <= _KEY_CONTENT_NUMEL):
+            continue
+        # Whole pages only: the first and last may be shared with other allocations.
+        start = -(-ptr // page) * page
+        end = (ptr + storage.nbytes()) // page * page
+        if end > start and libc.madvise(start, end - start, _MADV_DONTNEED) == 0:
+            freed += end - start
+            _released_storages.add(ptr)
+    return freed
+
+
+def _forget_released(model: "torch.nn.Module") -> None:
+    """A full reload rewrote every released tensor, so OV may read them again."""
+    for tensor in itertools.chain(model.parameters(), model.buffers()):
+        _released_storages.discard(tensor.untyped_storage().data_ptr())
+
+
+def _release_enabled(vllm_config: Any) -> bool:
+    """On by default on the OV GPU device only: on CPU the OV model may read the torch weights in place."""
+    return _on_ov_gpu(vllm_config) and os.environ.get("OV_RELEASE_TORCH_WEIGHTS", "1") != "0"
+
+
+def _release_after_compile(model: "torch.nn.Module") -> None:
+    freed = _release_baked_weights(model)
+    logger.warning("[OV plugin] released %.2f GiB of torch weights the OV GPU model no longer reads", freed / 2**30)
+
+
+def _patch_release_weights() -> None:
+    """Release the baked torch weights once vLLM's warmup has compiled the serving model."""
+    try:
+        from vllm.v1.worker.cpu_worker import CPUWorker
+    except Exception as _e:
+        _PATCH_ERRORS.append(f"weight release: {_e!r}")
+        return
+    if getattr(CPUWorker, "_ov_plugin_release_patched", False):
+        return
+    _orig_warm_up = CPUWorker.compile_or_warm_up_model
+
+    def _patched_warm_up(self: Any, *args: Any, **kwargs: Any) -> Any:
+        result = _orig_warm_up(self, *args, **kwargs)
+        if _release_enabled(getattr(self, "vllm_config", None)):
+            _release_after_compile(self.model_runner.get_model())
+        return result
+
+    CPUWorker.compile_or_warm_up_model = _patched_warm_up
+    CPUWorker._ov_plugin_release_patched = True
+
+
 # On an iGPU, device memory is host memory: cap the KV cache unless its size is set explicitly.
 _OV_DEFAULT_GPU_KVCACHE_GIB = 1
 
@@ -1135,3 +1267,4 @@ def register() -> None:
     _patch_worker_update_weights()
     _patch_lazy_kv_cache()
     _patch_device_kv_cache()
+    _patch_release_weights()

@@ -2,7 +2,7 @@
 # Copyright (C) 2018-2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
-"""OV GPU device: OV owns the KV cache on the device, and greedy generation is coherent and reproducible.
+"""OV GPU device: OV owns the KV cache and the weights on the device; greedy generation is coherent and reproducible.
 
 Not compared with eager token by token: the GPU computes in f16.
 """
@@ -28,14 +28,14 @@ pytestmark = pytest.mark.skipif(not _gpu_available(), reason="no OpenVINO GPU de
 
 
 def _worker_kv_state(worker):
-    """Run in the engine worker: (vLLM pool devices, types of the KV tensors bound to OV)."""
-    from openvino.frontend.pytorch.torchdynamo.vllm import side_channel
+    """Run in the engine worker: (vLLM pool devices, types of the KV tensors bound to OV, released weight count)."""
+    from openvino.frontend.pytorch.torchdynamo.vllm import plugin, side_channel
 
     model = worker.model_runner.get_model()
     pool_devices = sorted({str(m.kv_cache.device) for m in model.modules()
                            if hasattr(m, "kv_cache") and hasattr(m.kv_cache, "device")})
     bound = sorted({type(t).__name__ for k, v, *_ in side_channel._pa_kv_ovt_cache.values() for t in (k, v)})
-    return pool_devices, bound
+    return pool_devices, bound, len(plugin._released_storages)
 
 
 @pytest.mark.nightly
@@ -62,7 +62,7 @@ def test_gpu_generation():
         params = SamplingParams(max_tokens=MAX_NEW_TOKENS, temperature=0.0)
         first = [o.outputs[0].text for o in llm.generate(PROMPTS, params)]
         again = [o.outputs[0].text for o in llm.generate(PROMPTS, params)]
-        pool_devices, bound = llm.collective_rpc(_worker_kv_state)[0]
+        pool_devices, bound, released = llm.collective_rpc(_worker_kv_state)[0]
     finally:
         del llm
 
@@ -70,3 +70,5 @@ def test_gpu_generation():
     assert first == again, "greedy GPU generation is not reproducible"
     assert pool_devices == ["meta"], f"vLLM's KV pool should be a placeholder on GPU: {pool_devices}"
     assert bound == ["RemoteTensor"], f"KV cache not bound as device tensors: {bound}"
+    # Released after warmup and still correct: the second generate ran on the OV GPU model alone.
+    assert released > 0, "no torch weights released after the GPU compile (OV_RELEASE_TORCH_WEIGHTS)"
