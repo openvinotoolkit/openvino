@@ -22,7 +22,10 @@ set(OV_NPU_UNIT_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/npu/metadata/metadata_version.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/metadata/metadata_wrappers.hpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/offline_compilation.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/npu/tools_shape_layout_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/ze_graph_ext_wrappers_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/npu/zero_device_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/npu/zero_driver_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/zero_profiling_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/accuracy_checked.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/const_offsets_test.cpp
@@ -45,6 +48,7 @@ set(OV_NPU_UNIT_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/npuw/llm_compiled_model_factory_options_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/llm_longrope_kv_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/llm_longrope_mode_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/npuw/llm_prefill_f16_inputs_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/llm_test_helpers.hpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/llm_u2_vocabulary_host_gather_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/moe_transformation_test.cpp
@@ -100,7 +104,7 @@ set(OV_NPU_UNIT_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/vm/virtual_machine_parse.cpp
     ${CMAKE_CURRENT_LIST_DIR}/vm/vm_value_helpers.hpp
     ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/backend/src/zero_backend.cpp
-    ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/backend/src/zero_device.cpp
+    ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/backend/src/zero_engine_device.cpp
     ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/backend/src/zero_dynamic_infer_request.cpp
     ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/backend/src/zero_dynamic_pipeline.cpp
     ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/backend/src/zero_infer_request.cpp
