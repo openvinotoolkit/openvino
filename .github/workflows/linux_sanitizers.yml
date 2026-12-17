@@ -618,3 +618,13 @@ jobs:
           name: func-test-results-cpp_${{ matrix.SANITIZER }}_${{ matrix.SHARD }}
           path: ${{ env.INSTALL_TEST_DIR }}/TEST*.xml
           if-no-files-found: 'error'
+
+  Sanitizers_Notification:
+    name: Linux Sanitizers Teams notification
+    if: ${{ always() && github.repository_owner == 'openvinotoolkit' && github.event_name == 'schedule' && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
+    needs: [Docker, Build, CXX_Unit_Tests, CXX_Func_Tests]
+    uses: ./.github/workflows/send_teams_message.yml
+    with:
+      title: 'Linux Sanitizers nightly failed'
+    secrets:
+      GHA_NIGHTLY_WEBHOOK: ${{ secrets.GHA_NIGHTLY_WEBHOOK }}
