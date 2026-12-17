@@ -263,6 +263,9 @@ std::size_t output_new_kv_only(const std::shared_ptr<ov::Model>& model) {
             continue;
         }
         auto new_kv = concat->input_value(1);
+        if (ov::npuw::bagel::port_has_prefix(new_kv, "present.")) {
+            continue;
+        }
         std::unordered_set<std::string> moved_names;
         std::unordered_set<std::string> kept_names;
         for (const auto& name : out.get_names()) {

@@ -75,9 +75,10 @@ std::shared_ptr<ov::Model> build_bagel_lm_model() {
     auto logits = std::make_shared<ov::op::v0::MatMul>(und_rows, weights);
     auto v_t = std::make_shared<ov::op::v1::Add>(params[5], make_constant<float>(ov::element::f32, {1}, {0.0f}));
     auto heads = std::make_shared<ov::op::v1::Reshape>(params[0], split, true);
-    auto new_kv = std::make_shared<ov::op::v0::Unsqueeze>(std::make_shared<ov::op::v1::Transpose>(heads, perm), axis0);
-    auto present_key = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{params[8], new_kv}, 2);
-    auto present_value = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{params[9], new_kv}, 2);
+    auto new_k = std::make_shared<ov::op::v0::Unsqueeze>(std::make_shared<ov::op::v1::Transpose>(heads, perm), axis0);
+    auto new_v = std::make_shared<ov::op::v1::Add>(new_k, make_constant<float>(ov::element::f32, {1}, {0.0f}));
+    auto present_key = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{params[8], new_k}, 2);
+    auto present_value = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{params[9], new_v}, 2);
     return std::make_shared<ov::Model>(ov::ResultVector{make_result(logits, "logits"),
                                                         make_result(v_t, "v_t"),
                                                         make_result(present_key, "present.0.key"),
@@ -249,15 +250,19 @@ std::vector<float> expected_mask(const Tensor& src,
     return dst;
 }
 
-// present.* as reported: the real past rows, then the real new rows, out of a variant output of Pb + Sb rows
-// per head that was stamped `stamp + flat index`
-std::vector<float> expected_present(float stamp, std::size_t P, std::size_t Pb, std::size_t S, std::size_t Sb) {
+// present.* as reported: the real past rows from past_key_values.* (ramped from 3000), then the real new rows
+// out of the trimmed variant output of Sb rows per head that was stamped `stamp + flat index`
+std::vector<float> expected_present(float stamp, std::size_t P, std::size_t S, std::size_t Sb) {
     std::vector<float> expected;
     for (std::size_t h = 0; h < kHeads; ++h) {
         for (std::size_t t = 0; t < P + S; ++t) {
             for (std::size_t d = 0; d < kHeadDim; ++d) {
-                const auto row = h * (Pb + Sb) + (t < P ? t : Pb + t - P);
-                expected.push_back(stamp + static_cast<float>(row * kHeadDim + d));
+                if (t < P) {
+                    expected.push_back(3000.0f + static_cast<float>((h * P + t) * kHeadDim + d));
+                } else {
+                    const auto row = h * Sb + (t - P);
+                    expected.push_back(stamp + static_cast<float>(row * kHeadDim + d));
+                }
             }
         }
     }
@@ -421,17 +426,18 @@ TEST_F(BagelInferRequestTest, PaddedPastRowsAreClearedWhenTheContextShrinks) {
 TEST_F(BagelInferRequestTest, OutputsAreCroppedToTheRealShapes) {
     run(make_lm_inputs(2, 3, 0));
 
-    // The variant computed 3 logits rows, 1 v_t row and 4 + 4 present rows; 2, 0 and 3 + 2 of them are real
+    // The variant computed 3 logits rows, 1 v_t row and 4 trimmed present rows; 2, 0 and 3 + 2 of them are real
     EXPECT_EQ(output("logits")->get_shape(), (ov::Shape{2, 3}));
     EXPECT_EQ(read<float>(output("logits")), ramp<float>(6, 0));
     EXPECT_EQ(output("v_t")->get_shape(), (ov::Shape{0, 4}));
     EXPECT_EQ(output("present.0.key")->get_shape(), (ov::Shape{1, 2, 5, 4}));
-    EXPECT_EQ(read<float>(output("present.0.key")), expected_present(0.0f, 3, 4, 2, 4));
+    EXPECT_EQ(read<float>(output("present.0.key")), expected_present(0.0f, 3, 2, 4));
+    EXPECT_EQ(read<float>(output("present.0.value")), expected_present(0.0f, 3, 2, 4));
 
     // Outside decode the variant has no logits output at all, so they are reported with zero rows
     run(make_lm_inputs(5, 3, 0));
     EXPECT_EQ(output("logits")->get_shape(), (ov::Shape{0, 3}));
-    EXPECT_EQ(read<float>(output("present.0.key")), expected_present(1000.0f, 3, 4, 5, 8));
+    EXPECT_EQ(read<float>(output("present.0.key")), expected_present(1000.0f, 3, 5, 8));
 }
 
 // --- Caller-held outputs ----------------------------------------------------
@@ -445,7 +451,7 @@ TEST_F(BagelInferRequestTest, OutputTensorsHeldByTheCallerAreFilledInPlace) {
     const auto handle = output("present.0.key");
     run(make_lm_inputs(3, 1, 0));
     EXPECT_EQ(handle->get_shape(), (ov::Shape{1, 2, 4, 4}));
-    EXPECT_EQ(read<float>(handle), expected_present(1000.0f, 1, 4, 3, 4));
+    EXPECT_EQ(read<float>(handle), expected_present(1000.0f, 1, 3, 4));
 
     // The compiled model has ports of its own, but callers may still pass the ones of the original model
     EXPECT_EQ(read<float>(m_request->get_tensor(find_port(m_model->outputs(), "logits"))), ramp<float>(9, 1000));
@@ -464,8 +470,14 @@ TEST_F(BagelInferRequestTest, OutputsReadAndReleasedAreCroppedOnlyWhenReadAgain)
     EXPECT_EQ(output("v_t")->get_shape(), (ov::Shape{2, 4}));
     EXPECT_EQ(m_record->output_reads - reads, 1u);  // v_t only
 
-    // Read again, a released output is cropped from the latest call
-    EXPECT_EQ(read<float>(output("present.0.key")), expected_present(1000.0f, 4, 4, 4, 4));
+    // Rebinding past_key_values.* for the next step must not trigger eager cropping of unread present.* outputs,
+    // and reading present.* before the next infer() must still see the previous call's past rows
+    const auto replacement_past = make_tensor_of<float>({1, kHeads, 2, kHeadDim}, std::vector<float>(16, -99.0f));
+    m_request->set_tensor(find_port(m_compiled->inputs(), "past_key_values.0.key"), replacement_past);
+    EXPECT_EQ(m_record->output_reads - reads, 1u);
+
+    // Read again, a released output is cropped from the latest call with its captured past rows
+    EXPECT_EQ(read<float>(output("present.0.key")), expected_present(1000.0f, 4, 4, 4));
 }
 
 TEST_F(BagelInferRequestTest, StridedOutputTensorIsFilledRespectingItsStrides) {

@@ -430,6 +430,23 @@ TEST_F(BagelCompiledModelTest, EmptySeqBucketsAutoAlignToShape) {
     EXPECT_EQ(compiled->seq_bucket(1370), 1408u);  // 512x512 ViT
 }
 
+TEST_F(BagelCompiledModelTest, KvBucketsCanBeUpdatedAtRuntime) {
+    RecordingFactory recorder;
+    const auto compiled = create_compiled_model(make_lm_model(), {{kKvBuckets, "4,8"}}, recorder);
+
+    const auto supported = compiled->get_property(ov::supported_properties.name()).as<std::vector<ov::PropertyName>>();
+    const auto it = std::find(supported.begin(), supported.end(), kKvBuckets);
+    ASSERT_NE(it, supported.end());
+    EXPECT_TRUE(it->is_mutable());
+    EXPECT_EQ(compiled->get_property(kKvBuckets).as<std::string>(), "4,8");
+
+    ASSERT_NO_THROW(compiled->set_property({{kKvBuckets, "16,32"}}));
+    EXPECT_EQ(compiled->get_property(kKvBuckets).as<std::string>(), "16,32");
+    EXPECT_EQ(compiled->kv_bucket(12), 16u);
+    EXPECT_EQ(compiled->kv_bucket(20), 32u);
+    EXPECT_ANY_THROW(compiled->kv_bucket(33));
+}
+
 TEST_F(BagelCompiledModelTest, MaxLmVariantsEvictsLeastRecentlyUsed) {
     RecordingFactory recorder;
     const auto compiled =
