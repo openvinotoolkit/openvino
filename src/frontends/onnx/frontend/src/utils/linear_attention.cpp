@@ -7,6 +7,7 @@
 #include <string>
 
 #include "exceptions.hpp"
+#include "openvino/op/broadcast.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/gather.hpp"
@@ -119,12 +120,19 @@ ov::OutputVector make_linear_attention(const ov::frontend::onnx::Node& node,
         // Per-head decay [B, T, Hv] stays rank 3; per-key-dimension decay [B, T, Hv * dk] becomes [B, T, Hv, dk].
         const auto& decay = onnx_inputs[idx(LAIn::DECAY)];
         const auto& decay_ps = decay.get_partial_shape();
-        CHECK_VALID_NODE(node,
-                         decay_ps.rank().is_static() && decay_ps.size() == 3 && decay_ps[2].is_static(),
-                         "LinearAttention `decay` must be rank 3 with a static last dimension; got ",
-                         decay_ps);
-        inputs[idx(LAIn::DECAY)] =
-            decay_ps[2].get_length() == v_heads ? decay : reshape(decay, i64_const({0, 0, v_heads, -1}));
+        CHECK_VALID_NODE(node, decay_ps.rank().compatible(3), "LinearAttention `decay` must be rank 3; got ", decay_ps);
+        if (decay_ps.rank().is_static() && decay_ps[2].is_static()) {
+            inputs[idx(LAIn::DECAY)] =
+                decay_ps[2].get_length() == v_heads ? decay : reshape(decay, i64_const({0, 0, v_heads, -1}));
+        } else {
+            // The width is only known at runtime: [B, T, Hv or Hv * dk] -> [B, T, Hv, 1 or dk] -> [B, T, Hv, dk].
+            const auto bt = std::make_shared<ov::op::v8::Gather>(std::make_shared<ov::op::v3::ShapeOf>(q4),
+                                                                 i64_const({0, 1}),
+                                                                 i64_const({0}));
+            const auto target = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{bt, i64_const({v_heads}), dk}, 0);
+            inputs[idx(LAIn::DECAY)] =
+                std::make_shared<ov::op::v3::Broadcast>(reshape(decay, i64_const({0, 0, v_heads, -1})), target);
+        }
     }
     if (delta) {
         inputs[idx(LAIn::BETA)] = onnx_inputs[idx(LAIn::BETA)];
