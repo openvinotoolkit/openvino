@@ -59,28 +59,26 @@ cl_int set_kernel_arg(ocl_kernel_type& kernel, uint32_t idx, uint32_t size) {
     return kernel.setArg(idx, size, nullptr);
 }
 
-cl_int set_kernel_arg(ocl_kernel_type& kernel, uint32_t idx, cldnn::memory::cptr mem) {
+cl_int set_kernel_arg(ocl_kernel_type& kernel, uint32_t idx, const cldnn::memory::cptr& mem) {
     if (!mem) {
         return CL_INVALID_ARG_VALUE;
     }
 
     if (mem->get_layout().format.is_image_2d()) {
-        auto buf = std::dynamic_pointer_cast<const ocl::gpu_image2d>(mem)->get_buffer();
+        auto buf = downcast<const ocl::gpu_image2d>(*mem).get_buffer();
         GPU_DEBUG_TRACE_DETAIL << "kernel: " << kernel.get() << " set arg (image) " << idx << " mem: " << buf.get() << " size: " << mem->size() << std::endl;
         return kernel.setArg(idx, buf);
     }
     if (memory_capabilities::is_usm_type(mem->get_allocation_type())) {
-        auto buf = std::dynamic_pointer_cast<const ocl::gpu_usm>(mem)->get_buffer();
-        auto mem_type = std::dynamic_pointer_cast<const ocl::gpu_usm>(mem)->get_allocation_type();
-        GPU_DEBUG_TRACE_DETAIL << "kernel: " << kernel.get() << " set arg (" << mem_type << ") " << idx << " mem: " << buf.get() << " size: " << mem->size()
-                               << std::endl;
+        const auto& usm_mem = downcast<const ocl::gpu_usm>(*mem);
+        auto buf = usm_mem.get_buffer();
+        GPU_DEBUG_TRACE_DETAIL << "kernel: " << kernel.get() << " set arg (" << usm_mem.get_allocation_type() << ") " << idx << " mem: " << buf.get()
+                               << " size: " << mem->size() << std::endl;
         return kernel.setArgUsm(idx, buf);
     }
-    auto buf = std::dynamic_pointer_cast<const ocl::gpu_buffer>(mem)->get_buffer();
+    auto buf = downcast<const ocl::gpu_buffer>(*mem).get_buffer();
     GPU_DEBUG_TRACE_DETAIL << "kernel: " << kernel.get() << " set arg (buffer) " << idx << " mem: " << buf.get() << " size: " << mem->size() << std::endl;
     return kernel.setArg(idx, buf);
-
-    return CL_INVALID_ARG_VALUE;
 }
 
 void set_arguments_impl(ocl_kernel_type& kernel, const arguments_desc& args, const kernel_arguments_data& data) {

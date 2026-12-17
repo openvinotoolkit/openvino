@@ -31,6 +31,7 @@
 
 #ifdef ENABLE_ONEDNN_FOR_GPU
 #include "gpu/intel/jit/generator.hpp"
+#include "ngen_level_zero.hpp"
 #endif
 
 namespace cldnn {
