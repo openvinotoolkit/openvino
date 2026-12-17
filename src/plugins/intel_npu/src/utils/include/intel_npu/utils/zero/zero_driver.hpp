@@ -96,6 +96,13 @@ public:
         return isExtensionSupported(ZE_COMMAND_QUEUE_SET_PRIORITY_EXT_NAME);
     }
     inline bool isCommandQueueQosSupported() const override {
+#ifdef _WIN32
+        // The UD44 driver implements the extension, but it does not report correctly whether the OS supports it.
+        constexpr uint32_t UD44_DRIVER_VERSION = 1005600;
+        if (getDriverVersion() == UD44_DRIVER_VERSION) {
+            return false;
+        }
+#endif
         return isExtensionSupported(ZE_COMMAND_QUEUE_QOS_EXT_NAME);
     }
     inline bool isExternalMemoryMappingSupported() const override {
