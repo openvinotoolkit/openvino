@@ -16,11 +16,6 @@ using namespace cldnn;  // TODO: Remove once namespaces are aligned
 
 namespace ov::intel_gpu::ocl {
 
-bool MoE3GemmInt3Gemv::has_shared_expert(const RuntimeParams& params) {
-    const auto& config = params.typed_desc<moe_3gemm_fused_compressed>()->_config;
-    return config.num_shared_expert > 0 && params.input_layouts.size() > static_cast<size_t>(MOE3GemmInputIndex::SHARED_GATE_GATE_WEIGHT);
-}
-
 bool MoE3GemmInt3Gemv::is_supported(const RuntimeParams& params) {
     const auto& config = params.typed_desc<moe_3gemm_fused_compressed>()->_config;
     if (params.get_input_layout(static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_0)).data_type != ov::element::u3 ||
@@ -35,7 +30,7 @@ bool MoE3GemmInt3Gemv::is_supported(const RuntimeParams& params) {
     if (shared && params.get_input_layout(static_cast<size_t>(MOE3GemmInputIndex::SHARED_GATE_GATE_WEIGHT)).data_type != ov::element::f16) {
         return false;
     }
-    // The kernel takes one group size and zero point kind per projection: gate and up, and the shared expert's
+    // The kernel takes one group size and zero point form per projection: gate and up, and the shared expert's
     // matrices, must match the routed gate (or down) matrix
     for (size_t matrix = 0; matrix < 3; ++matrix) {
         const auto ref = get_int3_matrix_desc(params, matrix == 2 ? 2 : 0, false);
@@ -55,15 +50,17 @@ bool MoE3GemmInt3Gemv::is_supported(const RuntimeParams& params) {
     return true;
 }
 
-// One token runs top_k * n / nb subgroups. The column counts (more for down, whose K is short) suit a GPU with 512
-// hardware threads; on larger GPUs they shrink until a single token keeps at least half of the threads busy.
+// One token runs slots * n / nb subgroups, slots being top_k, or 1 for the shared expert on its own. The column counts
+// (more for down, whose K is short) suit a GPU with 512 hardware threads; on larger GPUs they shrink until a single token
+// keeps at least half of the threads busy.
 size_t MoE3GemmInt3Gemv::get_nb(const RuntimeParams& params, Projection proj) {
     const auto& config = params.typed_desc<moe_3gemm_fused_compressed>()->_config;
     const auto& info = params.get_device_info();
     const size_t threads = static_cast<size_t>(info.execution_units_count) * std::max<uint32_t>(info.num_threads_per_eu, 1);
     const size_t n = proj == Projection::DOWN ? config.hidden_size : config.inter_size;
+    const size_t slots = std::max<size_t>(config.top_k, 1);
     size_t nb = proj == Projection::DOWN ? 32 : 8;
-    while (nb > 1 && config.top_k * n / nb < threads / 2) {
+    while (nb > 1 && slots * n / nb < threads / 2) {
         nb /= 2;
     }
     return nb;
@@ -89,8 +86,8 @@ JitConstants MoE3GemmInt3Gemv::get_jit_constants(const RuntimeParams& params) co
     jit.make("K_SIZE", desc.k);
     jit.make("N_SIZE", desc.n);
     jit.make("WEI_GROUP_SIZE", desc.weight_group_size);
-    jit.make("HAS_ZP", config.has_zp ? 1 : 0);
-    if (config.has_zp) {
+    jit.make("HAS_ZP", desc.has_zp() ? 1 : 0);
+    if (desc.has_zp()) {
         jit.make("ZP_SCALAR", desc.zp_scalar ? 1 : 0);
         jit.make("ZP_TYPE", desc.zp_type == ov::element::i8 ? "char" : "uchar");
     }
