@@ -363,8 +363,9 @@ TEST(GGUFDequant, FileWeightSelectsCompatibilityGroupsFromReorderedRowFragments)
 void check_file_weight_query_and_compile(ov::Core& core,
                                          const std::string& device,
                                          const ov::AnyMap& cache_config = {}) {
-    constexpr size_t rows = 64;
-    constexpr size_t columns = 128;
+    const bool npu = device == "NPU";
+    const size_t rows = npu ? 32 : 64;
+    const size_t columns = npu ? 32 : 128;
     const ov::Shape weight_shape{rows, columns};
     std::vector<uint8_t> payload(rows * (columns / 32) * 34, 3);
     for (size_t block = 0; block < payload.size(); block += 34) {
@@ -372,6 +373,11 @@ void check_file_weight_query_and_compile(ov::Core& core,
         payload[block + 1] = 0x38;
     }
     auto bytes = std::make_shared<ov::op::v0::Constant>(ov::element::gguf_q8_0, weight_shape, payload.data());
+    if (npu) {
+        using Attribute = ov::WeightlessCacheAttribute;
+        bytes->get_rt_info()[Attribute::get_type_info_static()] =
+            Attribute(bytes->get_byte_size(), 0, bytes->get_element_type());
+    }
     auto weight = std::make_shared<ov::op::internal::GGUFFileWeight>(bytes,
                                                                      weight_shape,
                                                                      GGUF_TYPE_Q8_0,
@@ -380,13 +386,11 @@ void check_file_weight_query_and_compile(ov::Core& core,
     auto projection = std::make_shared<ov::op::v0::MatMul>(input, weight, false, true);
     projection->set_friendly_name("projection");
     auto model = std::make_shared<ov::Model>(ov::OutputVector{projection}, ov::ParameterVector{input});
-    EXPECT_EQ(core.query_model(model, device).count("projection"), 1);
+    if (!npu) {
+        EXPECT_EQ(core.query_model(model, device).count("projection"), 1);
+    }
     EXPECT_EQ(projection->get_input_node_shared_ptr(1), weight);
-    auto compile_and_infer = [&](bool expect_cache_hit) {
-        auto compiled = core.compile_model(model, device, cache_config);
-        if (!cache_config.empty()) {
-            EXPECT_EQ(compiled.get_property(ov::loaded_from_cache), expect_cache_hit);
-        }
+    auto check_inference = [&](ov::CompiledModel& compiled) {
         auto request = compiled.create_infer_request();
         auto input_tensor = request.get_input_tensor();
         std::fill_n(input_tensor.data<float>(), columns, 1.f);
@@ -395,12 +399,29 @@ void check_file_weight_query_and_compile(ov::Core& core,
         ASSERT_EQ(output.get_size(), rows);
         const auto* values = output.data<const float>();
         for (size_t row = 0; row < rows; ++row) {
-            EXPECT_FLOAT_EQ(values[row], 192.f);
+            EXPECT_FLOAT_EQ(values[row], 1.5f * columns);
         }
     };
-    compile_and_infer(false);
+    auto compiled = core.compile_model(model, device, cache_config);
+    check_inference(compiled);
     if (!cache_config.empty()) {
-        compile_and_infer(true);
+        EXPECT_FALSE(compiled.get_property(ov::loaded_from_cache));
+        auto cached = core.compile_model(model, device, cache_config);
+        EXPECT_TRUE(cached.get_property(ov::loaded_from_cache));
+        check_inference(cached);
+
+        std::stringstream blob(std::ios::in | std::ios::out | std::ios::binary);
+        compiled.export_model(blob);
+        blob.seekg(0);
+        ov::AnyMap import_config{ov::hint::model(model)};
+        if (!npu) {
+            import_config.emplace(ov::cache_mode(ov::CacheMode::OPTIMIZE_SIZE));
+        }
+        auto imported = core.import_model(blob, device, import_config);
+        if (!npu) {
+            EXPECT_EQ(imported.get_property(ov::cache_mode), ov::CacheMode::OPTIMIZE_SIZE);
+        }
+        check_inference(imported);
     }
     EXPECT_EQ(projection->get_input_node_shared_ptr(1), weight);
 }
@@ -433,6 +454,24 @@ TEST(GGUFDequant, GpuReloadsFileWeightFromWeightlessCache) {
     EXPECT_NO_THROW(check_file_weight_query_and_compile(
         core,
         "GPU",
+        {ov::cache_dir(cache_dir.string()), ov::cache_mode(ov::CacheMode::OPTIMIZE_SIZE)}));
+    std::filesystem::remove_all(cache_dir);
+}
+
+TEST(GGUFDequant, NpuReloadsFileWeightFromWeightlessCache) {
+    ov::Core core;
+    const auto devices = core.get_available_devices();
+    if (std::none_of(devices.begin(), devices.end(), [](const auto& device) {
+            return device == "NPU" || device.find("NPU.") == 0;
+        })) {
+        GTEST_SKIP() << "NPU device is not available";
+    }
+
+    const auto cache_dir = std::filesystem::temp_directory_path() / ov::test::utils::generateTestFilePrefix();
+    ASSERT_TRUE(std::filesystem::create_directory(cache_dir));
+    EXPECT_NO_THROW(check_file_weight_query_and_compile(
+        core,
+        "NPU",
         {ov::cache_dir(cache_dir.string()), ov::cache_mode(ov::CacheMode::OPTIMIZE_SIZE)}));
     std::filesystem::remove_all(cache_dir);
 }

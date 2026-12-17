@@ -270,7 +270,7 @@ void Plugin::update_global_properties(const ov::AnyMap& properties) const {
     }
 }
 
-std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<const ov::Model>& model,
+std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<const ov::Model>& originalModel,
                                                           const ov::AnyMap& properties) const {
     OV_ITT_SCOPED_TASK(itt::domains::NPUPlugin, "Plugin::compile_model");
     update_global_properties(properties);
@@ -283,20 +283,20 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
     ov::AnyMap localProperties = properties;
     if (localProperties.count(useNpuwKey)) {
         if (localProperties.at(useNpuwKey).as<bool>() == true) {
-            return ov::npuw::ICompiledModel::create(prepare_weights(model->clone(), true),
+            return ov::npuw::ICompiledModel::create(prepare_weights(originalModel->clone(), true),
                                                     shared_from_this(),
                                                     localProperties);
         } else {
             // NPUW is disabled, remove the key from the properties
             localProperties.erase(useNpuwKey);
         }
-    } else if (ov::npuw::GQACompiledModel::supports(model)) {
+    } else if (ov::npuw::GQACompiledModel::supports(originalModel)) {
         // Zero-config path: detect if the model suits the NPUW_GQA path
         _logger.info("Auto-detected NPUW_GQA path with no NPU_USE_NPUW set; routing through NPUW "
                      "automatically.");
         auto npuwProperties = localProperties;
         npuwProperties[useNpuwKey] = true;
-        return ov::npuw::ICompiledModel::create(prepare_weights(model->clone(), true),
+        return ov::npuw::ICompiledModel::create(prepare_weights(originalModel->clone(), true),
                             shared_from_this(),
                             npuwProperties);
     }
@@ -328,6 +328,34 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
     auto& unknownProperties = mergedConfigAndUnknownProperties.second;
 
     localConfig.update(ov::intel_npu::compiler_version.name(), compiler->get_version());
+
+    const bool isWeightlessSupported = [&]() {
+        try {
+            return _compilerOptionSupportHelper->isOptionSupported(compilerType, ov::enable_weightless.name());
+        } catch (...) {
+            return false;
+        }
+    }();
+
+    if (isWeightlessSupported && !localConfig.get<CACHE_DIR>().empty()) {
+        // If OV caching is enabled, then weights separation is performed only if the user opted for optimizing the
+        // size of the binary object
+        const bool cacheModeOptimizeSize = (localConfig.get<CACHE_MODE>() == ov::CacheMode::OPTIMIZE_SIZE);
+        if (localConfig.get<ENABLE_WEIGHTLESS>() && !cacheModeOptimizeSize) {
+            _logger.warning(
+                "The cache mode was not set to \"optimize size\" but the \"ENABLE_WEIGHTLESS\" configuration option "
+                "was set to true. Weights separation WILL NOT be performed in this case.");
+        } else if (!localConfig.get<ENABLE_WEIGHTLESS>() && cacheModeOptimizeSize) {
+            _logger.warning(
+                "The cache mode was set to \"optimize size\" but the \"ENABLE_WEIGHTLESS\" configuration option "
+                "was set to false. Weights separation WILL be performed in this case.");
+        }
+
+        localConfig.update(ov::enable_weightless.name(), cacheModeOptimizeSize ? "YES" : "NO");
+    }
+
+    auto preparedModel = localConfig.get<ENABLE_WEIGHTLESS>() ? prepare_weightless_gguf(originalModel) : nullptr;
+    const std::shared_ptr<const ov::Model> model = preparedModel ? preparedModel : originalModel;
 
     // Resolve HostCompile before batching so the selected mode controls subsequent model and batch handling.
     if (should_use_host_compile_interpreter(model,
@@ -419,31 +447,6 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
 
     OV_ITT_TASK_NEXT(PLUGIN_COMPILE_MODEL, "compile");
 
-    const bool isWeightlessSupported = [&]() {
-        try {
-            return _compilerOptionSupportHelper->isOptionSupported(compilerType, ov::enable_weightless.name());
-        } catch (...) {
-            return false;
-        }
-    }();
-
-    if (isWeightlessSupported && !localConfig.get<CACHE_DIR>().empty()) {
-        // If OV caching is enabled, then weights separation is performed only if the user opted for optimizing the
-        // size of the binary object
-        const bool cacheModeOptimizeSize = (localConfig.get<CACHE_MODE>() == ov::CacheMode::OPTIMIZE_SIZE);
-        if (localConfig.get<ENABLE_WEIGHTLESS>() && !cacheModeOptimizeSize) {
-            _logger.warning(
-                "The cache mode was not set to \"optimize size\" but the \"ENABLE_WEIGHTLESS\" configuration option "
-                "was set to true. Weights separation WILL NOT be performed in this case.");
-        } else if (!localConfig.get<ENABLE_WEIGHTLESS>() && cacheModeOptimizeSize) {
-            _logger.warning(
-                "The cache mode was set to \"optimize size\" but the \"ENABLE_WEIGHTLESS\" configuration option "
-                "was set to false. Weights separation WILL be performed in this case.");
-        }
-
-        localConfig.update(ov::enable_weightless.name(), cacheModeOptimizeSize ? "YES" : "NO");
-    }
-
     std::shared_ptr<intel_npu::IGraph> graph;
 
     AdapterDescriptor adapterDesc;
@@ -466,7 +469,11 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
         _logger.debug("performing compile");
 
         // Determine which model to use
-        auto modelToCompile = prepare_weights(successfullyDebatched ? std::move(batchedModel) : model->clone());
+        auto modelToCompile = successfullyDebatched ? std::move(batchedModel)
+                                                   : (preparedModel ? std::move(preparedModel) : model->clone());
+        if (model.get() == originalModel.get()) {
+            prepare_weights(modelToCompile);
+        }
 
         const bool performanceHintSetByUser = localConfig.has(ov::hint::performance_mode.name());
         const bool shouldForceThroughput = successfullyDebatched && !performanceHintSetByUser;
