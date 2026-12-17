@@ -6,6 +6,7 @@
 """vLLM general plugin (`vllm.general_plugins`) wiring torch.compile(backend="openvino") into the CPU runner."""
 
 import contextlib
+import glob
 import itertools
 import logging
 import os
@@ -698,11 +699,45 @@ def _apply_default_env() -> None:
             logger.debug("[OV plugin] %s=%s (default)", key, value)
 
 
+def _parse_cpulist(text: str) -> set[int]:
+    """CPU ids of a sysfs cpulist such as "0-3,8-11"."""
+    cpus: set[int] = set()
+    for part in text.strip().split(","):
+        if part:
+            lo, _, hi = part.partition("-")
+            cpus.update(range(int(lo), int(hi or lo) + 1))
+    return cpus
+
+
+def _numa_nodes_spanned(allowed: set[int]) -> int | None:
+    """Number of NUMA nodes `allowed` touches, or None if sysfs can't tell."""
+    try:
+        nodes = glob.glob("/sys/devices/system/node/node[0-9]*/cpulist")
+        spanned = 0
+        for path in nodes:
+            with open(path) as f:
+                spanned += bool(_parse_cpulist(f.read()) & allowed)
+        return spanned or None
+    except (OSError, ValueError):
+        return None
+
+
 def _warn_if_unpinned() -> None:
     """Warn when the process is not pinned: threads on several NUMA nodes cut decode memory bandwidth."""
     try:
         allowed = os.sched_getaffinity(0)
     except (AttributeError, OSError):
+        return
+    # A single-node machine (laptop, one-socket workstation) has nothing to pin to.
+    spanned = _numa_nodes_spanned(allowed)
+    if spanned is not None:
+        if spanned > 1:
+            logger.warning(
+                "[OV plugin] process spans %d NUMA nodes (%d cores visible). For best decode throughput, "
+                "launch with `taskset -c 0-N` or `numactl --cpunodebind=0 --membind=0` to pin to a single "
+                "NUMA node.",
+                spanned, len(allowed),
+            )
         return
     ncpus = os.cpu_count() or 0
     if ncpus and len(allowed) >= ncpus:
