@@ -47,6 +47,9 @@ RUN apt-get update && \
         libglib2.0-0 \
         clinfo \
         libegl-mesa0 \
+        libegl1-mesa \
+        libgl1-mesa-glx \
+        libglapi-mesa \
         libegl1-mesa-dev \
         libgl1-mesa-dev \
         libgl1-mesa-dri \
