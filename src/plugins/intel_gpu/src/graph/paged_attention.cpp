@@ -1,35 +1,32 @@
 // Copyright (C) 2018-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
+#include <sstream>
+#include <string>
+
+#include "json_object.h"
 #include "paged_attention_inst.h"
 #include "primitive_type_base.h"
-#include "json_object.h"
-
-#include <string>
-#include <sstream>
 
 namespace cldnn {
 GPU_DEFINE_PRIMITIVE_TYPE_ID(paged_attention)
 
-paged_attention_node::typed_program_node(const std::shared_ptr<paged_attention> prim, program& prog)
-    : parent(prim, prog) {
-}
+paged_attention_node::typed_program_node(const std::shared_ptr<paged_attention> prim, program& prog) : parent(prim, prog) {}
 
-layout paged_attention_inst::calc_output_layout(const paged_attention_node& /*node*/, kernel_impl_params const& impl_param) {
+layout paged_attention_inst::calc_output_layout(const paged_attention_node& /*node*/, const kernel_impl_params& impl_param) {
     auto out_layout = impl_param.get_input_layout(0);
 
     return {out_layout};
 }
 
-template<typename ShapeType>
-std::vector<layout> paged_attention_inst::calc_output_layouts(paged_attention_node const& /*node*/, kernel_impl_params const& impl_param) {
+template <typename ShapeType>
+std::vector<layout> paged_attention_inst::calc_output_layouts(const paged_attention_node& /*node*/, const kernel_impl_params& impl_param) {
     const auto& q_layout = impl_param.get_input_layout(cldnn::paged_attention::PagedAttentionInputIdx::QUERY);
     const auto& desc = impl_param.typed_desc<paged_attention>();
     auto data_layout = q_layout;
 
     if (desc->k_head_size != desc->v_head_size) {
-        auto data_shape = { q_layout.get_partial_shape()[0],
-                            ov::Dimension(desc->heads_num * desc->v_head_size) };
+        auto data_shape = {q_layout.get_partial_shape()[0], ov::Dimension(desc->heads_num * desc->v_head_size)};
 
         data_layout = data_layout.clone_with_other_shape(data_shape);
     }
@@ -41,8 +38,7 @@ std::vector<layout> paged_attention_inst::calc_output_layouts(paged_attention_no
     const auto& key_cache_quant_mode = impl_param.get_program().get_config().get_key_cache_quant_mode();
     const auto key_cache_dt = impl_param.get_program().get_config().get_kv_cache_precision();
     bool key_cache_compressed = impl_param.get_input_layout(key_cache_idx).data_type == ov::element::i8 ||
-                                impl_param.get_input_layout(key_cache_idx).data_type == ov::element::u8 ||
-                                data_type_traits::is_i4_u4(key_cache_dt);
+                                impl_param.get_input_layout(key_cache_idx).data_type == ov::element::u8 || data_type_traits::is_i4_u4(key_cache_dt);
     const auto key_type = impl_param.get_input_layout(cldnn::paged_attention::PagedAttentionInputIdx::KEY).data_type;
     if (key_cache_compressed) {
         const auto value_type = impl_param.get_input_layout(cldnn::paged_attention::PagedAttentionInputIdx::VALUE).data_type;
@@ -75,17 +71,24 @@ std::vector<layout> paged_attention_inst::calc_output_layouts(paged_attention_no
     }
 
     OPENVINO_ASSERT((key_cache_quant_mode == ov::internal::CacheQuantMode::BY_CHANNEL) == desc->is_key_by_channel,
-                     "[GPU] Paged Attention key cache quantization mode mismatch: prim.is_key_by_channel : ",
-                     desc->is_key_by_channel, " but exec_config : ", impl_param.get_program().get_config().get_key_cache_quant_mode());
+                    "[GPU] Paged Attention key cache quantization mode mismatch: prim.is_key_by_channel : ",
+                    desc->is_key_by_channel,
+                    " but exec_config : ",
+                    impl_param.get_program().get_config().get_key_cache_quant_mode());
 
     // The K page is token-major ({0,1,2,3}, as XAttention's): the (adjusted) block size is dim[2].
     const size_t block_size_idx = 2;
-    bool valid_block_size = key_cache_ps.is_dynamic() ||
-                            (key_cache_ps[block_size_idx].get_length() == static_cast<ov::Dimension::value_type>(expected_block_size));
-    OPENVINO_ASSERT(valid_block_size, "[GPU] Incorrect block size for Paged Attention operation for key cache quant mode "
-                    , key_cache_quant_mode, ". Expected ", expected_block_size, ", but got ", key_cache_ps[block_size_idx].get_length());
+    bool valid_block_size =
+        key_cache_ps.is_dynamic() || (key_cache_ps[block_size_idx].get_length() == static_cast<ov::Dimension::value_type>(expected_block_size));
+    OPENVINO_ASSERT(valid_block_size,
+                    "[GPU] Incorrect block size for Paged Attention operation for key cache quant mode ",
+                    key_cache_quant_mode,
+                    ". Expected ",
+                    expected_block_size,
+                    ", but got ",
+                    key_cache_ps[block_size_idx].get_length());
 
-    std::vector<layout> output_layouts{ data_layout };
+    std::vector<layout> output_layouts{data_layout};
 
     if (desc->has_scores_output()) {
         const auto past_lens_idx = cldnn::paged_attention::PagedAttentionInputIdx::PAST_LENS;
@@ -132,8 +135,8 @@ std::vector<layout> paged_attention_inst::calc_output_layouts(paged_attention_no
     return output_layouts;
 }
 
-template std::vector<layout>
-    paged_attention_inst::calc_output_layouts<ov::PartialShape>(paged_attention_node const& node, const kernel_impl_params& impl_param);
+template std::vector<layout> paged_attention_inst::calc_output_layouts<ov::PartialShape>(const paged_attention_node& node,
+                                                                                         const kernel_impl_params& impl_param);
 
 std::string paged_attention_inst::to_string(const paged_attention_node& node) {
     auto desc = node.get_primitive();
@@ -166,8 +169,7 @@ std::string paged_attention_inst::to_string(const paged_attention_node& node) {
     return primitive_description.str();
 }
 
-paged_attention_inst::typed_primitive_inst(network& network, const paged_attention_node& node)
-    : parent(network, node) {
+paged_attention_inst::typed_primitive_inst(network& network, const paged_attention_node& node) : parent(network, node) {
     const auto desc = node.get_primitive();
 
     const auto k_head_size = desc->k_head_size;
@@ -186,8 +188,7 @@ paged_attention_inst::typed_primitive_inst(network& network, const paged_attenti
     if (desc->has_qq_bias) {
         const auto qq_bias_input_idx = cldnn::paged_attention::PagedAttentionInputIdx::QQ_BIAS;
         const auto& qq_bias_layout = node.get_input_layout(qq_bias_input_idx);
-        OPENVINO_ASSERT(qq_bias_layout.data_type == ov::element::u8,
-            "[GPU] qq_bias input must be uint8");
+        OPENVINO_ASSERT(qq_bias_layout.data_type == ov::element::u8, "[GPU] qq_bias input must be uint8");
     }
 
     OPENVINO_ASSERT(heads_num % kv_heads_num == 0, "[GPU] heads_num must be divisible by kv_heads_num");

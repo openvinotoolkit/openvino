@@ -33,8 +33,8 @@ using namespace testing;
 
 TEST(test_select_preferred_formats, setting_target_conv_format) {
     auto& engine = get_test_engine();
-    auto input = engine.allocate_memory({ data_types::f16, format::bfyx, { 1, 32, 64, 64 } });
-    auto weights = engine.allocate_memory({ data_types::f16, format::bfyx, { 32, 32, 3, 3 } });
+    auto input = engine.allocate_memory({data_types::f16, format::bfyx, {1, 32, 64, 64}});
+    auto weights = engine.allocate_memory({data_types::f16, format::bfyx, {32, 32, 3, 3}});
 
     topology topology;
     topology.add(data("weights", weights));
@@ -44,8 +44,8 @@ TEST(test_select_preferred_formats, setting_target_conv_format) {
 
     ExecutionConfig config = get_test_default_config(engine);
     config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
-    ov::intel_gpu::ImplementationDesc impl = { format::b_fs_yx_fsv16, std::string(""), impl_types::onednn };
-    config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{ {"conv1", impl} }));
+    ov::intel_gpu::ImplementationDesc impl = {format::b_fs_yx_fsv16, std::string(""), impl_types::onednn};
+    config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"conv1", impl}}));
 
     auto prog = program::build_program(engine, topology, config, false, true);
     if (engine.get_device_info().supports_immad) {
@@ -80,8 +80,8 @@ TEST(test_select_preferred_formats, setting_target_conv_format) {
 
 TEST(test_select_preferred_formats, fsv2_fallback_to_byxf) {
     auto& engine = get_test_engine();
-    auto input = engine.allocate_memory({ data_types::f32, format::bfyx, { 1, 2, 96, 3002 } });
-    auto weights = engine.allocate_memory({ data_types::f16, format::bfzyx, { 2, 32, 3, 3, 1 } });
+    auto input = engine.allocate_memory({data_types::f32, format::bfyx, {1, 2, 96, 3002}});
+    auto weights = engine.allocate_memory({data_types::f16, format::bfzyx, {2, 32, 3, 3, 1}});
 
     // find_data_format() returns b_fs_yx_fsv2 for convolution input in the below topology.
     // The b_fs_yx_fsv2 should fallback to byxf in current WA.
@@ -93,8 +93,8 @@ TEST(test_select_preferred_formats, fsv2_fallback_to_byxf) {
 
     ExecutionConfig config = get_test_default_config(engine);
     config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
-    ov::intel_gpu::ImplementationDesc impl = { format::b_fs_yx_fsv16, std::string(""), impl_types::onednn };
-    config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{ {"conv1", impl} }));
+    ov::intel_gpu::ImplementationDesc impl = {format::b_fs_yx_fsv16, std::string(""), impl_types::onednn};
+    config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"conv1", impl}}));
 
     auto prog = program::build_program(engine, topology, config, false, true);
     if (engine.get_device_info().supports_immad) {
@@ -364,13 +364,10 @@ TEST(test_select_preferred_formats, dynamic_compressed_fc_keeps_fbyx_scale_and_z
     topology.add(data("weights", weights_mem));
     topology.add(data("scale", scale_mem));
     topology.add(data("zp", zp_mem));
-    topology.add(reorder("scale_reorder", input_info("scale"),
-                         layout{ov::PartialShape{ofm, groups}, data_types::f16, format::fbyx}));
+    topology.add(reorder("scale_reorder", input_info("scale"), layout{ov::PartialShape{ofm, groups}, data_types::f16, format::fbyx}));
     topology.add(reshape("zp_reshape", input_info("zp"), false, {ofm, groups}, ov::PartialShape{ofm, groups}));
-    topology.add(reorder("zp_reorder", input_info("zp_reshape"),
-                         layout{ov::PartialShape{ofm, groups}, data_types::u8, format::fbyx}));
-    topology.add(fully_connected("fc", input_info("input"), "weights", "", "scale_reorder", "zp_reorder",
-                                 data_types::f16, 3, 2));
+    topology.add(reorder("zp_reorder", input_info("zp_reshape"), layout{ov::PartialShape{ofm, groups}, data_types::u8, format::fbyx}));
+    topology.add(fully_connected("fc", input_info("input"), "weights", "", "scale_reorder", "zp_reorder", data_types::f16, 3, 2));
 
     ExecutionConfig config = get_test_default_config(engine);
     config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
