@@ -587,7 +587,11 @@ std::shared_ptr<ov::Node> requantize_extracted_q8_0_channelwise(const WeightTens
 
 }  // namespace
 
-std::shared_ptr<ov::Node> gather_packed_u2_rows(const ov::Output<ov::Node>& data, const ov::Output<ov::Node>& indices) {
+namespace {
+
+std::shared_ptr<ov::Node> build_packed_u2_rows(const ov::Output<ov::Node>& data,
+                                               const ov::Output<ov::Node>& indices,
+                                               const std::shared_ptr<ov::Node>& source = nullptr) {
     const auto axis = ov::op::v0::Constant::create(ov::element::i32, {}, {0});
     const auto output_convert = ov::as_type_ptr<ov::op::v0::Convert>(data.get_node_shared_ptr());
     if (!output_convert || data.get_element_type() != ov::element::f32 || !data.get_partial_shape().is_static() ||
@@ -665,7 +669,24 @@ std::shared_ptr<ov::Node> gather_packed_u2_rows(const ov::Output<ov::Node>& data
         dequantized,
         ov::op::v0::Constant::create(ov::element::i64, {3}, std::vector<int64_t>{0, 0, static_cast<int64_t>(cols)}),
         true);
-    return std::make_shared<ov::op::v0::Convert>(restored, ov::element::f32);
+    auto output = std::make_shared<ov::op::v0::Convert>(restored, ov::element::f32);
+    if (source) {
+        source->get_rt_info().emplace(FusedNames::get_type_info_static(), FusedNames{source->get_friendly_name()});
+        NodeVector created;
+        traverse_nodes({output},
+                       [&](const std::shared_ptr<Node>& node) {
+                           created.push_back(node);
+                       },
+                       {indices.get_node_shared_ptr(), scales, subtract->get_input_node_shared_ptr(1)});
+        copy_runtime_info(source, created);
+    }
+    return output;
+}
+
+}  // namespace
+
+std::shared_ptr<ov::Node> gather_packed_u2_rows(const ov::Output<ov::Node>& data, const ov::Output<ov::Node>& indices) {
+    return build_packed_u2_rows(data, indices);
 }
 
 void gather_packed_rows(const std::shared_ptr<Model>& model) {
@@ -677,7 +698,7 @@ void gather_packed_rows(const std::shared_ptr<Model>& model) {
         if (!axis || !axis->get_element_type().is_integral_number() ||
             axis->cast_vector<int64_t>() != std::vector<int64_t>{0})
             continue;
-        if (const auto packed = gather_packed_u2_rows(gather->input_value(0), gather->input_value(1)))
+        if (const auto packed = build_packed_u2_rows(gather->input_value(0), gather->input_value(1), gather))
             ov::replace_node_update_name(gather, packed);
     }
 }

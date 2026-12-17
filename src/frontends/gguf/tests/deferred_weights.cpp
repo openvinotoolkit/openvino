@@ -20,6 +20,7 @@
 #include "op_test_utils.hpp"
 #include "openvino/core/model.hpp"
 #include "openvino/core/type/float16.hpp"
+#include "openvino/op/bitwise_right_shift.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/gather.hpp"
@@ -31,8 +32,10 @@
 #include "openvino/op/swish.hpp"
 #include "openvino/pass/serialize.hpp"
 #include "openvino/runtime/core.hpp"
+#include "openvino/runtime/iplugin.hpp"
 #include "pass/materialize_weights.hpp"
 #include "quant/weights.hpp"
+#include "transformations/rt_info/fused_names_attribute.hpp"
 #include "transformations/utils/gguf_weight_graph.hpp"
 
 namespace {
@@ -148,6 +151,35 @@ TEST(GGUFWeightNormalization, NativeTernaryEmbeddingGathersPackedRowsAfterLoweri
     request.set_input_tensor(ids);
     request.infer();
     expect_values(request.get_output_tensor(), expected);
+}
+
+TEST(GGUFWeightNormalization, QueryRejectsTernaryEmbeddingWhenPackedShiftIsUnsupported) {
+    const auto source = ternary(4, 0);
+    const auto indices = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::Shape{1, 2});
+    const auto gather = std::make_shared<ov::op::v8::Gather>(std::make_shared<GGUFConstant>(source.source),
+                                                             indices,
+                                                             ov::op::v0::Constant::create(ov::element::i32, {}, {0}));
+    gather->set_friendly_name("embedding");
+    const auto model = std::make_shared<ov::Model>(ov::OutputVector{gather}, ov::ParameterVector{indices});
+    ASSERT_TRUE(pass::PreserveGGUFFileWeights().run_on_model(model));
+
+    const auto lower = [](std::shared_ptr<ov::Model>& transformed) {
+        const auto& indices = transformed->get_parameters().front();
+        const auto names = ov::getFusedNamesVector(indices);
+        ov::pass::ConvertGGUFFileWeights().run_on_model(transformed);
+        EXPECT_EQ(ov::getFusedNamesVector(indices), names);
+    };
+    EXPECT_EQ(ov::get_supported_nodes(model, lower, [](const auto&) { return true; }).count("embedding"), 1);
+    size_t rejected_shifts = 0;
+    const auto supported = ov::get_supported_nodes(model, lower, [&](const auto& node) {
+        if (ov::is_type<ov::op::v15::BitwiseRightShift>(node)) {
+            ++rejected_shifts;
+            return false;
+        }
+        return true;
+    });
+    EXPECT_EQ(rejected_shifts, 1);
+    EXPECT_EQ(supported.count("embedding"), 0);
 }
 
 TEST(GGUFWeightNormalization, NativeTernaryUpProjectionFoldsSignsAfterLowering) {
