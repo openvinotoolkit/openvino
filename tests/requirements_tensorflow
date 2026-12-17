@@ -9,7 +9,8 @@ pytest==7.2.0; python_version < "3.14"
 pytest==8.2.0; python_version >= "3.14"
 pytest-xdist[psutil]==3.6.1
 pytest-html==4.2.0
-transformers==4.45.1
+transformers==4.45.1; python_version < "3.14"
+transformers==4.49.0; python_version >= "3.14"
 # install exact keras version since tensorflow depends and has no upper bound for it
 keras==3.13.0; python_version >= "3.13"
 keras==3.12.0; python_version < "3.13"
