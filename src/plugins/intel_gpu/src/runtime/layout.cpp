@@ -302,33 +302,28 @@ ov::Shape layout::get_shape() const {
 }
 
 tensor layout::get_tensor() const {
-    OPENVINO_ASSERT(!is_dynamic() || has_upper_bound(), "[GPU] get_tensor() is called for dynamic shape without upper bound");
-    ov::Shape shape;
-    if (is_dynamic() && has_upper_bound()) {
-        for (const auto& dim : size) {
-            shape.push_back(dim.get_max_length());
+    const bool use_upper_bound = is_dynamic();
+    OPENVINO_ASSERT(!use_upper_bound || has_upper_bound(), "[GPU] get_tensor() is called for dynamic shape without upper bound");
+
+    const size_t shape_rank = size.size();
+    const auto rank = std::max(format.dimension(), shape_rank);
+    const auto default_fmt = format::get_default_format(rank, format::is_weights_format(format), format::is_grouped(format));
+    const size_t out_rank = default_fmt.dimension();
+
+    // Single allocation: pre-filled with 1 (padding for missing dims), extra trailing dims are dropped
+    std::vector<tensor::value_type> dims(out_rank, 1);
+    const size_t n = std::min(out_rank, shape_rank);
+    if (use_upper_bound) {
+        for (size_t i = 0; i < n; i++) {
+            dims[i] = static_cast<tensor::value_type>(size[i].get_max_length());
         }
     } else {
-        shape = size.to_shape();
+        for (size_t i = 0; i < n; i++) {
+            dims[i] = static_cast<tensor::value_type>(size[i].get_length());
+        }
     }
 
-    std::vector<tensor::value_type> dims;
-    for (auto dim : shape) {
-        dims.push_back(static_cast<tensor::value_type>(dim));
-    }
-
-    auto rank = std::max(format.dimension(), dims.size());
-    auto default_fmt = format::get_default_format(rank, format::is_weights_format(format), format::is_grouped(format));
-    if (default_fmt.dimension() > dims.size()) {
-        dims.insert(dims.end(), default_fmt.dimension() - dims.size(), 1);
-    }
-
-    while (dims.size() > default_fmt.dimension()) {
-        dims.pop_back();
-    }
-
-    tensor t(default_fmt, dims);
-    return t;
+    return tensor(default_fmt, dims);
 }
 
 template<typename T>
