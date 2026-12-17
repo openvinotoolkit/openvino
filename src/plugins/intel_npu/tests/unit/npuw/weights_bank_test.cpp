@@ -217,6 +217,15 @@ struct SharedWeightsModel {
 
 const std::vector<std::string> shared_constant_names{"aligned", "unaligned", "heap"};
 
+// Sizes of the maps of a context, to check that it is left unchanged
+std::vector<size_t> context_sizes(const ov::weight_sharing::Context& context) {
+    size_t registered_constants = 0;
+    for (const auto& [source_id, constants] : context.m_weight_registry) {
+        registered_constants += constants.size();
+    }
+    return {context.m_cache_sources.size(), context.m_runtime_sources.size(), registered_constants};
+}
+
 std::vector<uint8_t> read_u8(const ov::Tensor& tensor) {
     ov::Tensor host(tensor.get_element_type(), tensor.get_shape());
     tensor.copy_to(host);
@@ -535,9 +544,10 @@ TEST_P(WeightsBankTest, SharedConstantsAreAdoptedWithoutAllocation) {
     const size_t page_size = static_cast<size_t>(ov::util::get_system_page_size());
     SharedWeightsModel shared(page_size);
     const auto& context = shared.shared_weights.context;
-    // As LLMCompiledModel: the bank is created with the context of the shared weights
-    TestBank bank_instance(m_core, device, "shared-weights-bank", context);
-    const auto runtime_sources_before = context->m_runtime_sources.size();
+    // As LLMCompiledModel: the bank has its own context, separate from the context of the shared weights
+    auto bank_context = std::make_shared<ov::weight_sharing::Context>();
+    TestBank bank_instance(m_core, device, "shared-weights-bank", bank_context);
+    const auto shared_context_before = context_sizes(*context);
 
     std::map<std::string, UID_Type> uids;
     for (const auto& name : shared_constant_names) {
@@ -559,11 +569,20 @@ TEST_P(WeightsBankTest, SharedConstantsAreAdoptedWithoutAllocation) {
             EXPECT_NE(tensor_data_ptr(stored), shared.constant(name)->get_data_ptr());
         }
     }
+    // REQUIREMENT: the bank evaluation does not modify the context of the shared weights (read concurrently by the
+    // shared Consts): the bank writes its own context only
+    EXPECT_EQ(context_sizes(*context), shared_context_before);
     if (device == "CPU") {
-        // REQUIREMENT: no bank source is allocated for a shared weight
-        EXPECT_EQ(context->m_runtime_sources.size(), runtime_sources_before);
+        // REQUIREMENT: no bank source is allocated for a shared weight: the bank context only holds the merged sources
+        // of the shared weights (the two copied ones as runtime sources, the mapping as a cache source)
+        EXPECT_EQ(bank_context->m_runtime_sources.size(), 2u);
+        for (const auto& [source_id, source] : bank_context->m_runtime_sources) {
+            EXPECT_EQ(context->m_runtime_sources.count(source_id), 1u);
+        }
+        EXPECT_EQ(bank_context->m_cache_sources.size(), 1u);
     } else {
-        EXPECT_EQ(context->m_runtime_sources.size(), runtime_sources_before + uids.size());
+        // The device bank allocates its own copies, in addition to the merged sources
+        EXPECT_EQ(bank_context->m_runtime_sources.size(), 2u + uids.size());
         EXPECT_EQ(stat_after.created_host_tensors - stat_before.created_host_tensors, uids.size());
     }
 }
@@ -610,7 +629,7 @@ TEST_P(WeightsBankTest, SharedConstantsOfStageClonesAreRegisteredOnce) {
     const size_t page_size = static_cast<size_t>(ov::util::get_system_page_size());
     SharedWeightsModel shared(page_size);
     const auto& context = shared.shared_weights.context;
-    TestBank bank_instance(m_core, device, "stages-bank", context);
+    TestBank bank_instance(m_core, device, "stages-bank", std::make_shared<ov::weight_sharing::Context>());
 
     // The stage models are cloned from the mutated model: their constants share the data of the mutated model
     const auto prefill = shared.model->clone();
@@ -637,8 +656,9 @@ TEST_P(WeightsBankTest, TransformationOfSharedConstantsIsAllocatedFromViews) {
     const size_t page_size = static_cast<size_t>(ov::util::get_system_page_size());
     SharedWeightsModel shared(page_size);
     const auto& context = shared.shared_weights.context;
-    TestBank bank_instance(m_core, device, "transformation-bank", context);
-    const auto runtime_sources_before = context->m_runtime_sources.size();
+    auto bank_context = std::make_shared<ov::weight_sharing::Context>();
+    TestBank bank_instance(m_core, device, "transformation-bank", bank_context);
+    const auto shared_context_before = context_sizes(*context);
 
     LazyTensor aligned_lt(shared.constant("aligned"), context);
     LazyTensor unaligned_lt(shared.constant("unaligned"), context);
@@ -650,8 +670,12 @@ TEST_P(WeightsBankTest, TransformationOfSharedConstantsIsAllocatedFromViews) {
     expected.insert(expected.end(), unaligned_data.begin(), unaligned_data.end());
     EXPECT_EQ(read_u8(bank_instance.get(uid, device)), expected);
     // REQUIREMENT: the transformation gets its own bank source, as before
-    EXPECT_EQ(context->m_runtime_sources.size(), runtime_sources_before + 1);
-    ASSERT_NO_FATAL_FAILURE(expect_runtime_weight_sources(bank_instance, {uid}, context->m_runtime_sources, device));
+    // (only the transformation is a bank tensor: the Consts inside it are not stored, hence not merged)
+    EXPECT_EQ(bank_context->m_runtime_sources.size(), 1u);
+    EXPECT_TRUE(bank_context->m_cache_sources.empty());
+    ASSERT_NO_FATAL_FAILURE(
+        expect_runtime_weight_sources(bank_instance, {uid}, bank_context->m_runtime_sources, device));
+    EXPECT_EQ(context_sizes(*context), shared_context_before);
     // The shared sources are left untouched
     EXPECT_EQ(read_u8(LazyTensor(shared.constant("aligned"), context).eval()), shared.expected_data.at("aligned"));
 }
@@ -667,9 +691,9 @@ TEST_P(WeightsBankTest, ExportOfSharedWeightsMatchesLegacyFormat) {
     const auto& context = shared.shared_weights.context;
     auto own = std::make_shared<ov::op::v0::Constant>(ov::element::f32, ov::Shape{2}, std::vector<float>{1.0f, 2.0f});
 
-    // The bank of the stages: created with the SHARED_WEIGHTS context, which also holds the sources of every shared
-    // constant of the model (here: "unaligned" is not used by the bank)
-    Bank shared_bank(m_core, device, "shared-bank", context);
+    // The bank of the stages: with its own context; the context of the shared weights also holds the shared constants
+    // the bank does not use (here: "unaligned")
+    Bank shared_bank(m_core, device, "shared-bank", std::make_shared<ov::weight_sharing::Context>());
     // The reference: a bank without weight sharing holding copies of the same weights (legacy format)
     Bank legacy_bank(m_core, device, "legacy-bank");
     for (const auto& name : {"aligned", "heap"}) {
