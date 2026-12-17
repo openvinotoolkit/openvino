@@ -3205,8 +3205,9 @@ primitive_inst::primitive_inst(network& network, const program_node& node, bool 
 
         // F17: a prod needs the actual impl to be compiled with binary_mul_inplace (no impl yet means not allowed). Checked before the
         // input_layout pre-allocation below, which must not happen for a rejected alias.
-        if (auto reused_eltwmem_idx = onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(node);
-            reused_eltwmem_idx != -1 && reused_eltw_alias_allowed(reused_eltwmem_idx)) {
+        const int32_t reused_eltwmem_idx = onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(node);
+        const bool alias_ok = reused_eltwmem_idx != -1 && reused_eltw_alias_allowed(reused_eltwmem_idx);
+        if (alias_ok) {
             // sum post-op can use the input buffer as the output buffer
             auto& eltw_node = node.get_dependency(reused_eltwmem_idx);
             const auto& eltw_inst = _network.get_primitive(eltw_node.id());
@@ -3247,6 +3248,17 @@ primitive_inst::primitive_inst(network& network, const program_node& node, bool 
                 _outputs = allocate_outputs();
             }
         }
+#if defined(ENABLE_ONEDNN_FOR_GPU) && !defined(NDEBUG)
+        // A static oneDNN impl whose attrs were frozen with a sum post-op accumulates into dst, so dst must alias that dependency.
+        if (!node.is_dynamic() && _impl && _impl->is_onednn()) {
+            for (const auto& e : node.get_fused_primitives_onednn()) {
+                if (e.op_type == onednn_post_op_type::sum || e.op_type == onednn_post_op_type::optimized_sum) {
+                    OPENVINO_ASSERT(reused_eltwmem_idx == static_cast<int32_t>(e.mem_dep) && alias_ok,
+                                    "[GPU] ", id(), ": sum post-op frozen for dependency ", e.mem_dep, " but dst does not alias it");
+                }
+            }
+        }
+#endif
     }
     if (_node) {
         GPU_DEBUG_TRACE_DETAIL << get_node().type()->to_string(*_node) << "\n";
