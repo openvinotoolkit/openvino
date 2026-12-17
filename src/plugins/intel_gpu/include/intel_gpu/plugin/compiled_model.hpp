@@ -65,8 +65,9 @@ public:
     // v3: custom primitives persist dispatch rules and their shape-inference operation.
     // v4: rope primitive persists config.cos_sin_ndims.
     // v5: program_node blob gained the class-level pool flags (pool_class_root, alias_pool_root_uid), written right after share_buffer, and the
-    //     memory_optimization_mode option joined the serialized configuration. The version only gates blob compatibility; the mode is not part of
-    //     the cache key (an imported blob keeps the mode it was compiled with).
+    //     memory_optimization_mode option joined the serialized configuration. The version only gates blob compatibility. The mode is not part
+    //     of the cache key: an imported blob must run with the mode it was compiled with, so the import throws if the effective configuration
+    //     requests another mode, and the cache layer then recompiles the model.
     static constexpr uint32_t runtime_requirements_version = 5;
 
     // Magic marker that prefixes the compatibility-descriptor block in the exported blob, letting

@@ -137,9 +137,15 @@ Graph::Graph(cldnn::BinaryInputBuffer &ib, const RemoteContextImpl::Ptr& context
 
     IstreamAttributeVisitor<cldnn::BinaryInputBuffer> visitor(ib);
     m_config.visit_attributes(visitor);
+    // The memory optimization mode is not part of the cache key: the blob must run with the mode it was compiled with.
+    const auto blob_memory_mode = m_config.get_memory_optimization_mode();
     m_config.set_user_property(config.get_user_properties()); // Copy user properties if those were modified on import call
     m_config.set_user_property({ov::hint::model(std::shared_ptr<const ov::Model>(nullptr))});
     m_config.finalize(context.get(), nullptr);
+    // The environment (applied in finalize) can request another mode than the one the blob was compiled with.
+    OPENVINO_ASSERT(m_config.get_memory_optimization_mode() == blob_memory_mode,
+                    "[GPU] The compiled blob was built with GPU_MEMORY_OPTIMIZATION_MODE=", blob_memory_mode,
+                    " but ", m_config.get_memory_optimization_mode(), " is requested (for example through the environment); recompile the model.");
 
     auto imported_prog = std::make_shared<cldnn::program>(get_engine(), m_config);
     // Not passing MODEL_PTR through m_config because values in m_config are immutable after config finalization.
