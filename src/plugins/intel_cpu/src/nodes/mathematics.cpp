@@ -51,6 +51,7 @@
 #include "openvino/op/sinh.hpp"
 #include "openvino/op/softplus.hpp"
 #include "openvino/op/tan.hpp"
+#include "selective_build.h"
 #include "transformations/rt_info/original_precision_attribute.hpp"
 #include "utils/general_utils.h"
 
@@ -104,7 +105,8 @@ void Math::initSupportedPrimitiveDescriptors() {
         inDataConf.emplace_back(LayoutType::ncsp, ov::element::f32);
     }
 
-    // Keep f32 computation but round each Math result to the model's floating-point output type.
+    // Keep f32 computation but round each Math result to the supported floating-point output types;
+    // any other output precision falls back to f32.
     if (none_of(outputPrec,
                 ov::element::f16,
                 ov::element::bf16,
@@ -121,31 +123,27 @@ void Math::executeDynamicImpl(const dnnl::stream& strm) {
     execute(strm);
 }
 
+template <typename OutputType>
+struct Math::MathExecute {
+    void operator()(MathContext& ctx) {
+        ctx.node.executeImpl(ctx.src_data, ctx.node.getDstDataAtPortAs<OutputType>(0), ctx.dataSize);
+    }
+};
+
 void Math::execute([[maybe_unused]] const dnnl::stream& strm) {
     size_t dataSize = getChildEdgeAt(0)->getMemory().getShape().getElementsCount();
     const auto* src_data = getSrcDataAtPortAs<const float>(0);
-    switch (outputPrec) {
-    case ov::element::f16:
-        executeImpl(src_data, getDstDataAtPortAs<ov::float16>(0), dataSize);
-        break;
-    case ov::element::bf16:
-        executeImpl(src_data, getDstDataAtPortAs<ov::bfloat16>(0), dataSize);
-        break;
-    case ov::element::f32:
-        executeImpl(src_data, getDstDataAtPortAs<float>(0), dataSize);
-        break;
-    case ov::element::f8e4m3:
-        executeImpl(src_data, getDstDataAtPortAs<ov::float8_e4m3>(0), dataSize);
-        break;
-    case ov::element::f8e5m2:
-        executeImpl(src_data, getDstDataAtPortAs<ov::float8_e5m2>(0), dataSize);
-        break;
-    case ov::element::f4e2m1:
-        executeImpl(src_data, getDstDataAtPortAs<ov::float4_e2m1>(0), dataSize);
-        break;
-    default:
-        CPU_NODE_THROW("Unsupported Math output precision: ", outputPrec);
-    }
+    MathContext ctx{*this, src_data, dataSize};
+    OV_SWITCH(intel_cpu,
+              MathExecute,
+              ctx,
+              outputPrec,
+              OV_CASE(ov::element::f16, ov::float16),
+              OV_CASE(ov::element::bf16, ov::bfloat16),
+              OV_CASE(ov::element::f32, float),
+              OV_CASE(ov::element::f8e4m3, ov::float8_e4m3),
+              OV_CASE(ov::element::f8e5m2, ov::float8_e5m2),
+              OV_CASE(ov::element::f4e2m1, ov::float4_e2m1))
 }
 
 template <typename OutputType>
@@ -172,6 +170,8 @@ void Math::executeImpl(const float* src_data, OutputType* dst_data, size_t dataS
                 // Clear the high nibble as well, including the padding nibble of an odd-sized output.
                 packed_data[i / 2] = bits;
             } else {
+                // The paired parallel_for above always writes the even index first on the same worker,
+                // so the low nibble is already initialized and the high nibble is cleared.
                 packed_data[i / 2] |= static_cast<uint8_t>(bits << 4);
             }
         } else {

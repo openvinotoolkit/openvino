@@ -10,7 +10,6 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <memory>
 #include <set>
 #include <vector>
@@ -59,7 +58,6 @@
 #include "openvino/op/swish.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/util/attr_types.hpp"
-#include "openvino/op/util/multi_subgraph_base.hpp"
 #include "ov_ops/gather_compressed.hpp"
 #include "ov_ops/gather_matmul.hpp"
 
@@ -186,6 +184,7 @@
 
 // Misc
 #include "nodes/fake_quantize.h"
+#include "nodes/mathematics.h"
 #include "nodes/mvn.h"
 #include "nodes/normalize.h"
 #include "nodes/paged_attn.h"
@@ -538,26 +537,6 @@ void Transformations::PreLpt(const std::vector<ov::element::Type>& defaultPrecis
         }
     }
 
-    // Math must retain the model's low-precision rounding boundary even when ConvertPrecision changes its output type.
-    const std::function<void(const std::shared_ptr<ov::Node>&)> preserve_math_precision =
-        [&](const std::shared_ptr<ov::Node>& node) {
-            const auto precision = node->get_output_size() ? node->get_output_element_type(0) : ov::element::dynamic;
-            if (TypeFromName(node->get_type_name()) == Type::Math && any_of(precision,
-                                                                            ov::element::f16,
-                                                                            ov::element::bf16,
-                                                                            ov::element::f8e4m3,
-                                                                            ov::element::f8e5m2,
-                                                                            ov::element::f4e2m1)) {
-                ov::set_original_precision_attribute(node, precision);
-            }
-            if (const auto subgraph = ov::as_type_ptr<ov::op::util::MultiSubGraphOp>(node)) {
-                for (size_t i = 0; i < subgraph->get_internal_subgraphs_size(); ++i) {
-                    ov::traverse_nodes(subgraph->get_function(static_cast<int>(i)), preserve_math_precision);
-                }
-            }
-        };
-    ov::traverse_nodes(model, preserve_math_precision);
-
     ov::pass::Manager manager("Plugin:CPU");
     manager.set_per_pass_validation(false);
     if (useLpt) {
@@ -587,6 +566,19 @@ void Transformations::PreLpt(const std::vector<ov::element::Type>& defaultPrecis
     };
 
     type_to_fuse_map type_to_fuse = {{ov::op::v0::Convert::get_type_info_static(), fuse_type_to_convert}};
+    // Math must retain the model's original precision attribute when ConvertPrecision changes its output type.
+    auto preserve_math_original_precision = [](const std::shared_ptr<ov::Node>& node,
+                                               const precisions_map& precisions) -> bool {
+        const auto it = precisions.find(node->get_output_element_type(0));
+        if (it == precisions.end()) {
+            return false;
+        }
+        ov::set_original_precision_attribute(node, it->first);
+        return true;
+    };
+    for (const auto& [type_info, _] : node::Math::getInitializers()) {
+        type_to_fuse.emplace(type_info, preserve_math_original_precision);
+    }
 
     // It cannot be static data, because it may be difference for different inferencePrecision
     const auto precisions = get_convert_precisions();

@@ -35,12 +35,21 @@ public:
 
     static bool isSupportedOperation(const std::shared_ptr<const ov::Node>& op, std::string& errorMessage) noexcept;
 
-private:
-    template <typename OutputType>
-    void executeImpl(const float* src_data, OutputType* dst_data, size_t dataSize);
-
     static std::map<const ov::DiscreteTypeInfo, std::function<void(const std::shared_ptr<ov::Node>&, Math& node)>>&
     getInitializers();
+
+private:
+    struct MathContext {
+        Math& node;
+        const float* src_data;
+        size_t dataSize;
+    };
+
+    template <typename OutputType>
+    struct MathExecute;
+
+    template <typename OutputType>
+    void executeImpl(const float* src_data, OutputType* dst_data, size_t dataSize);
 
     float alpha = 0.0F;
     float beta = 0.0F;
