@@ -182,6 +182,10 @@ ov_add_test_target(
         OV UNIT GGUF_FE
 )
 
+if (ENABLE_TEMPLATE)
+    add_dependencies(${TARGET_NAME} openvino_template_plugin)
+endif()
+
 # Install the reference data next to the test binary (found via getExecutableDirectory()):
 # *.npy op/dequant references, plus the per-architecture fixture manifest.
 #

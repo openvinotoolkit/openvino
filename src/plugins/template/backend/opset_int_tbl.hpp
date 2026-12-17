@@ -200,5 +200,6 @@ _OPENVINO_OP_REG(RMS, ov::op::internal)
 _OPENVINO_OP_REG(RMSNorm, ov::op::internal)
 _OPENVINO_OP_REG(PagedAttentionExtension, ov::op)
 
+_OPENVINO_OP_REG(DSAPrepare, ov::op::internal)
 _OPENVINO_OP_REG(SparseAttention, ov::op::v17)
 _OPENVINO_OP_REG(SparseAttentionIndexer, ov::op::v17)

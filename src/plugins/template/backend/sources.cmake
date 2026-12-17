@@ -120,6 +120,7 @@ set(OPS_SRC
     ${CMAKE_CURRENT_LIST_DIR}/ops/sign.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ops/slice_scatter.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ops/softsign.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/ops/dsa_prepare.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ops/sparse_attention.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ops/sparse_attention_indexer.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ops/sparse_fill_empty_rows.cpp
