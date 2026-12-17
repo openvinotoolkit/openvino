@@ -7,9 +7,11 @@ reference implementations, and tests. For general C++ checks (conversions, narro
 ## Specification
 
 - A new public op must have a specification `.rst` file under
-  `docs/articles_en/documentation/openvino-ir-format/operation-sets/operation-specs/`; for internal op specifications
-  the directory is `operation-specs/internal/`.
-- A change to an existing op must be reflected in its specification `.rst` file.
+  `docs/articles_en/documentation/openvino-ir-format/operation-sets/operation-specs/` and relevant category; for internal op specifications
+  the directory is `operation-specs/internal/`. Verify that a new op does not duplicate an existing one under a
+  different name.
+- For a change to an existing op, compare the new behavior with the current specification first; if they differ,
+  require a the op specification `.rst` file update or a new op version for breaking changes.
 - The specification follows the structure of existing ones: **Versioned name**, **Category**, **Short description**,
   **Detailed description**, **Attributes**, **Inputs**, **Outputs**, **Types**, and **Examples**.
 - The detailed description defines the semantics precisely enough to reimplement the op (formula or pseudocode),
