@@ -136,6 +136,11 @@ void fill_weights_memory_batch(cldnn::stream& exec_stream,
                                ParallelWeightReader& weight_reader,
                                const std::vector<SlicedTensor>& tensors,
                                const std::vector<std::pair<size_t, size_t>>& misses) {
+    const auto load_serially = [&] {
+        for (const auto& [index, slot] : misses) {
+            fill_weights_memory(exec_stream, weight_reader, tensors, index, slot);
+        }
+    };
     const auto workers = static_cast<int>(std::min(misses.size(), static_cast<size_t>(expert_worker_count())));
     cldnn::engine* staging_engine = nullptr;
     size_t staging_bytes = 0;
@@ -152,9 +157,7 @@ void fill_weights_memory_batch(cldnn::stream& exec_stream,
                                     return true;
                                 });
     if (!parallel_reads) {
-        for (const auto& [index, slot] : misses) {
-            fill_weights_memory(exec_stream, weight_reader, tensors, index, slot);
-        }
+        load_serially();
         return;
     }
 
@@ -162,8 +165,14 @@ void fill_weights_memory_batch(cldnn::stream& exec_stream,
     if (staging_bytes != 0) {
         const cldnn::layout layout{ov::Shape{1, 1, 1, staging_bytes}, cldnn::data_types::u8, cldnn::format::bfyx};
         staging.reserve(workers);
-        for (int worker = 0; worker < workers; ++worker) {
-            staging.push_back(staging_engine->allocate_memory(layout, cldnn::allocation_type::usm_host, false));
+        try {
+            for (int worker = 0; worker < workers; ++worker) {
+                staging.push_back(staging_engine->allocate_memory(layout, cldnn::allocation_type::usm_host, false));
+            }
+        } catch (const ov::Exception&) {
+            staging.clear();
+            load_serially();
+            return;
         }
     }
 
