@@ -113,6 +113,51 @@ def _float_logits(model: "torch.nn.Module", dtype: "torch.dtype") -> None:
     model.compute_logits = compute_logits
 
 
+# Parameters below this stay where they are; spilling them saves nothing.
+_SPILL_MIN_BYTES = 1 << 20
+
+
+def _spill_weights(model: "torch.nn.Module", spill_dir: str) -> int:
+    """Move the model's weights into one file-backed MAP_SHARED mapping (OV_SPILL_DIR); return the bytes moved.
+
+    Anonymous pages can only go to swap, so the torch weights stay resident next to OV's repacked copies. File-backed
+    pages are reclaimable: the kernel writes them back and drops them under pressure, then re-reads on demand. With f32
+    weights OV repacks a copy and the torch one goes cold; with half weights on CPU OV reads them in place, now from the
+    page cache. The file is unlinked at once, so it goes away with the process. spill_dir must be real storage, not
+    tmpfs.
+    """
+    import mmap
+    import tempfile
+
+    import torch
+    params = [p for p in model.parameters()
+              if not p.is_meta and p.is_contiguous() and p.numel() * p.element_size() >= _SPILL_MIN_BYTES]
+    # Page-aligned slots, so the freed anonymous copies and the mapped ones line up with pages.
+    sizes = [(p.numel() * p.element_size() + mmap.PAGESIZE - 1) // mmap.PAGESIZE * mmap.PAGESIZE for p in params]
+    total = sum(sizes)
+    if not total:
+        return 0
+    fd, path = tempfile.mkstemp(dir=spill_dir, prefix=f"ov-vllm-weights-{os.getpid()}-")
+    try:
+        os.unlink(path)
+        os.ftruncate(fd, total)
+        mapping = mmap.mmap(fd, total, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+    finally:
+        os.close(fd)
+    buffer = torch.frombuffer(mapping, dtype=torch.uint8)
+    offset = 0
+    with torch.no_grad():
+        for param, size in zip(params, sizes):
+            nbytes = param.numel() * param.element_size()
+            slot = buffer[offset:offset + nbytes].view(param.dtype).view(param.shape)
+            slot.copy_(param.data)
+            param.data = slot
+            offset += size
+    # The tensors only borrow the mapping's memory.
+    model._ov_spill_mapping = mapping
+    return total
+
+
 def _int8_lm_head_source(model: Any, weight: "torch.Tensor") -> "tuple[Any, Any, Any] | None":
     """The stashed int8 tensors `weight` was decompressed from, or None; pops the stash.
 
@@ -436,6 +481,13 @@ def _patch_cpu_model_runner() -> None:
             if (n_kv := _match_kv_cache_dtype(self.model, precisions[1])):
                 logger.info("[OV plugin] KV cache allocated in %s to match OV PagedAttention (%d layers)",
                             precisions[1], n_kv)
+
+        if (spill_dir := os.environ.get("OV_SPILL_DIR")):
+            try:
+                moved = _spill_weights(self.model, spill_dir)
+                logger.warning("[OV plugin] %.2f GiB of weights spilled to %s (file-backed)", moved / 2**30, spill_dir)
+            except Exception as _e:
+                logger.warning("[OV plugin] weight spill to %s failed, weights stay in memory: %s", spill_dir, _e)
 
         from openvino.frontend.pytorch.torchdynamo.vllm import owns_kv_cache_update
         if owns_kv_cache_update(options):
