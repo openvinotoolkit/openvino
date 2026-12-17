@@ -4,6 +4,7 @@
 
 #include "builder/blocks/common.hpp"
 
+#include <algorithm>
 #include <utility>
 #include <vector>
 
@@ -96,6 +97,60 @@ std::string concat_weight_rows(GraphEmitter& e, const std::string& name, const s
         input = output;
     }
     return name;
+}
+
+void grouped_projections(GraphEmitter& e,
+                         const std::vector<std::string>& weights,
+                         const std::string& input,
+                         const std::vector<std::string>& outputs) {
+    OPENVINO_ASSERT(!weights.empty() && weights.size() == outputs.size(), "[GGUF] expected one output per weight");
+    const auto project = [&](size_t i) {
+        e.add_weight(weights[i]);
+        e.add_op("GGML_OP_MUL_MAT", outputs[i], {weights[i], input});
+    };
+    const auto type = e.weight_qtype(weights.front());
+    const auto& shape = e.weight_shape(weights.front());
+    const bool compatible = !e.has_hadamard() &&
+                            (type == GGUF_TYPE_F32 || type == GGUF_TYPE_F16 || type == GGUF_TYPE_BF16) &&
+                            shape.size() == 2 && std::all_of(weights.begin(), weights.end(), [&](const auto& name) {
+                                const auto& other = e.weight_shape(name);
+                                return e.weight_qtype(name) == type && other.size() == 2 && other[1] == shape[1];
+                            });
+    int64_t width = 0;
+    if (compatible) {
+        for (const auto& weight : weights)
+            width = std::max(width, e.weight_rows(weight));
+    }
+    const auto widest = [&](const std::string& w) {
+        return e.weight_rows(w) == width;
+    };
+    if (width == 0 || std::count_if(weights.begin(), weights.end(), widest) < 2) {
+        for (size_t i = 0; i < weights.size(); ++i)
+            project(i);
+        return;
+    }
+    std::vector<std::string> rows, names;
+    for (size_t i = 0; i < weights.size(); ++i) {
+        if (widest(weights[i])) {
+            rows.push_back(weights[i]);
+            names.push_back(outputs[i]);
+        } else {
+            project(i);
+        }
+    }
+    const auto prefix = names.front() + "_joint";
+    const auto weight = concat_weight_rows(e, prefix + ".weight", rows);
+    const auto joint = e.add_op("GGML_OP_MUL_MAT", prefix, {weight, input});
+    const auto rank = e.value(joint).get_partial_shape().rank().get_length();
+    std::vector<int64_t> target(rank - 1, 0);
+    target.insert(target.end(), {static_cast<int64_t>(rows.size()), width});
+    const auto grouped = reshape(e, joint, std::move(target), prefix + "_grouped");
+    e.add_op("GGML_OP_VIEW",
+             names.front(),
+             {grouped},
+             106,
+             {},
+             std::vector<std::string>(names.begin() + 1, names.end()));
 }
 
 }  // namespace ov::frontend::gguf::blocks
