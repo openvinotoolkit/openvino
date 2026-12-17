@@ -19,7 +19,6 @@
 #include <memory>
 #include <mutex>
 #include <map>
-#include <optional>
 #include <utility>
 #include <set>
 
@@ -143,13 +142,6 @@ public:
             bool no_optimizations = false,
             bool is_body_program = false);
 
-    program(engine& engine_ref,
-            std::set<std::shared_ptr<program_node>> const& nodes,
-            const ExecutionConfig& config,
-            std::shared_ptr<ov::threading::IStreamsExecutor> task_executor,
-            bool is_internal,
-            std::optional<std::map<primitive_type_id, bool>> onednn_impls = std::nullopt);
-
     explicit program(engine& engine,
                 const ExecutionConfig& config = {});
     ~program();
@@ -186,9 +178,20 @@ public:
     bool contains_state(const std::string& variable_id);
     const std::vector<primitive_id>& get_initializers(const std::string& variable_id) { return state_initializers.at(variable_id); }
     const std::map<std::string, std::vector<primitive_id>>& get_state_initializers() const { return state_initializers; }
-    void set_const_program(ptr prog, std::vector<std::pair<primitive_id, memory::ptr>> inputs) {
-        _const_program = std::move(prog);
-        _const_program_inputs = std::move(inputs);
+    // HW-free compile: a constant node that import runs once, in order, to fill the data node that replaced it
+    struct deferred_constant {
+        std::shared_ptr<primitive> desc;
+        std::vector<layout> output_layouts;
+        std::vector<std::pair<primitive_id, int32_t>> deps;
+        bool optimized = false;
+        std::shared_ptr<primitive_impl> impl;
+        std::shared_ptr<kernel_impl_params> params;
+        // Data node filled with the output, empty if only other constants read it
+        primitive_id target;
+    };
+    void set_deferred_constants(std::vector<std::pair<primitive_id, memory::ptr>> inputs, std::vector<deferred_constant> constants) {
+        _deferred_constant_inputs = std::move(inputs);
+        _deferred_constants = std::move(constants);
     }
 
     // returns already existing program_node for given primitive 'prim' (lookup in 'nodes_map')
@@ -290,12 +293,6 @@ public:
                              bool is_internal,
                              bool no_optimizations,
                              bool is_body_program);
-    static ptr build_program(engine& engine,
-                             const std::set<std::shared_ptr<program_node>>& nodes,
-                             const ExecutionConfig& config,
-                             std::shared_ptr<ov::threading::IStreamsExecutor> task_executor,
-                             bool is_internal,
-                             std::optional<std::map<primitive_type_id, bool>> onednn_impls = std::nullopt);
     static void init_primitives();
     kernels_cache& get_kernels_cache() const;
     std::shared_ptr<tensor_conversion> get_tensor_conversion(bool create_if_not_exist = true) const;
@@ -350,8 +347,6 @@ private:
     std::unique_ptr<pass_manager> pm;
     std::unique_ptr<layout_optimizer> _layout_optimizer;
     bool is_internal = false;
-    // Forced oneDNN impls optimization attribute
-    std::optional<std::map<primitive_type_id, bool>> _onednn_impls;
     bool _is_body_program = false;
     // if subgraph can be optimized if it consists of only inputs and corresponding outputs
     bool _can_be_optimized;
@@ -372,9 +367,8 @@ private:
 
     std::map<std::string, std::vector<primitive_id>> state_initializers;
 
-    ptr _const_program;
-    std::vector<std::pair<primitive_id, memory::ptr>> _const_program_inputs;
-    bool _is_const_program = false;
+    std::vector<std::pair<primitive_id, memory::ptr>> _deferred_constant_inputs;
+    std::vector<deferred_constant> _deferred_constants;
 
     primitives_info get_current_stage_info() const;
     /*
@@ -382,10 +376,7 @@ private:
     */
     /* build nodes internal structure based on topology */
     void prepare_nodes(topology const& topology);
-    /* build nodes internal structure based on the subset of nodes of other program  (used in propagate_constants) */
-    void prepare_nodes(std::set<std::shared_ptr<program_node>> const& nodes);
     void add_node_dependencies(program_node* node_ptr);
-    void copy_node_dependencies(program_node* dest, program_node* src);
     void build_program(bool is_internal);
     void init_graph();
     void set_options();
