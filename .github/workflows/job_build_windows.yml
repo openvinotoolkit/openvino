@@ -63,6 +63,7 @@ jobs:
       CMAKE_BUILD_TYPE: ${{ inputs.build-type }}
       CMAKE_CXX_COMPILER_LAUNCHER: ccache
       CMAKE_C_COMPILER_LAUNCHER: ccache
+      CCACHE_DISABLE: 1
       CCACHE_SECONDARY_STORAGE: ${{ inputs.target-arch != 'arm64' && format('file:///C:/mount/caches/ccache/shared/windows/{0}/x86_64/{1}|update-mtime=true', inputs.build-variant, inputs.build-type) || '' }}
       CCACHE_DIR: ${{ github.workspace }}\\ccache
       CCACHE_MAXSIZE: 3G

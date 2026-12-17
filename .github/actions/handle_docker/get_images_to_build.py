@@ -39,6 +39,8 @@ def parse_args():
                         help='Whether PR changes dockerfiles')
     parser.add_argument('--action_path', default='.github/actions/handle_docker', help='Path to this GitHub action')
     parser.add_argument('--push', action='store_true', required=False, help='Whether to push images to registry')
+    parser.add_argument('--from_scratch', action='store_true', required=False,
+                        help='Rebuild all requested images without any build cache, tagged with PR number or commit SHA')
     parser.add_argument('--dry_run', action='store_true', required=False, help='Dry run')
     args = parser.parse_args()
     return args
@@ -56,6 +58,12 @@ def main():
     base_tag_exists = args.base_tag_file and Path(args.base_tag_file).exists()
     base_tag = Path(args.base_tag_file).read_text().strip() if base_tag_exists else None
 
+    # Images are pushed under a PR/commit specific tag to never overwrite the ones referenced by docker_tag
+    if args.from_scratch:
+        head_tag = f'pr-{args.pr}' if args.pr else f'commit-{args.commit}'
+        base_tag = None
+        logger.info(f"Rebuilding all requested images from scratch with tag {head_tag}")
+
     all_dockerfiles = Path(args.dockerfiles_root).rglob('**/*/Dockerfile')
 
     images = ImagesHandler(args.dry_run)
@@ -68,7 +76,9 @@ def main():
 
     merge_queue_target_branch = next(iter(re.findall(f'^gh-readonly-queue/(.*)/', args.ref_name)), None)
 
-    if args.pr:
+    if args.from_scratch:
+        environment_affected = False
+    elif args.pr:
         environment_affected = args.docker_env_changed or args.dockerfiles_changed
         if environment_affected:
             expected_tag = f'pr-{args.pr}'
@@ -87,7 +97,10 @@ def main():
     else:
         environment_affected = False
 
-    if environment_affected:
+    if args.from_scratch:
+        images_to_build = requested_images
+        images_to_tag = []
+    elif environment_affected:
         changeset = get_changeset(args.repo, args.pr, merge_queue_target_branch, args.commit)
         changed_dockerfiles = [p for p in changeset if p.startswith(args.dockerfiles_root) and p.endswith('Dockerfile')]
 
@@ -120,7 +133,8 @@ def main():
     if not images_to_build:
         logger.info(f"No images to build, will return the list of pre-built images with a new tag")
 
-    built_images = images.build(images_to_build, missing_only, args.push, args.docker_builder)
+    built_images = images.build(images_to_build, missing_only, args.push, args.docker_builder,
+                                import_cache=not args.from_scratch)
     if not built_images:
         logger.info(f"No images were built, a new tag will be applied to a pre-built base image if needed")
 

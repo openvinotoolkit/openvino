@@ -31,7 +31,6 @@ env:
   LLAMA_CPP_REF: 9631fc03fbd5f7c6490b9552e622a213411e1459
   INSTALL_DIR: ${{ github.workspace }}/install
   SCCACHE_DIR: ${{ github.workspace }}/.sccache
-
 jobs:
   GGUF_LlamaCpp_Validation:
     name: Build llama.cpp and run its tests against the GGUF frontend
@@ -82,8 +81,6 @@ jobs:
           source ${{ env.INSTALL_DIR }}/setupvars.sh
           cmake -G Ninja -S llama.cpp -B llama.cpp/build \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_C_COMPILER_LAUNCHER=sccache \
-            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
             -DLLAMA_USE_PREBUILT_UI=OFF \
             -DGGML_OPENVINO=ON
 
