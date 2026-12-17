@@ -28,6 +28,10 @@ else()
     message(STATUS "The download of Intel NPU Compiler library is skipped!")
 endif()
 
+if(ENABLE_INTEL_NPU_DSL)
+    include(cmake/download_dsl_libs.cmake)
+endif()
+
 # fallback in case this directory is ever processed before the top-level default is set
 if(NOT DEFINED CMAKE_CXX_STANDARD)
     set(CMAKE_CXX_STANDARD 20)

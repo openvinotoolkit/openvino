@@ -33,6 +33,19 @@ set(SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/src/transformations.cpp
 )
 
+set(DSL_SOURCES
+    ${CMAKE_CURRENT_SOURCE_DIR}/dsl/compiled_model.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dsl/compiled_model.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dsl/device.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dsl/device.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dsl/dsl_model.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dsl/dsl_model.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dsl/infer_request.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dsl/infer_request.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dsl/runner_lib.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dsl/runner_lib.hpp
+)
+
 set(NPUW_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/accuracy/comparator.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/accuracy/comparator.hpp
