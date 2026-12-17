@@ -70,11 +70,11 @@ void LinearAttention::validate_and_infer_types() {
     NODE_VALIDATION_CHECK(this,
                           is_present(Inputs::DECAY) == uses_decay(),
                           "`decay` must be provided exactly for the gated update rules; update_rule is ",
-                          m_update_rule);
+                          as_string(m_update_rule));
     NODE_VALIDATION_CHECK(this,
                           is_present(Inputs::BETA) == uses_beta(),
                           "`beta` must be provided exactly for the delta update rules; update_rule is ",
-                          m_update_rule);
+                          as_string(m_update_rule));
 
     const auto is_float = [](const element::Type& type) {
         return type.is_dynamic() || type == element::f32 || type == element::f16 || type == element::bf16;

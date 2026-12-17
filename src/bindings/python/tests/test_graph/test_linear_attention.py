@@ -12,14 +12,14 @@ from openvino.opset15 import parameter
 
 
 def make_inputs(dtype=Type.f32, state_dtype=Type.f32):
-    return dict(
-        query=parameter([2, 5, 4, 16], name="query", dtype=dtype),
-        key=parameter([2, 5, 2, 16], name="key", dtype=dtype),
-        value=parameter([2, 5, 2, 32], name="value", dtype=dtype),
-        past_state=parameter([2, 2, 16, 32], name="past_state", dtype=state_dtype),
-        decay=parameter([2, 5, 2], name="decay", dtype=dtype),
-        beta=parameter([2, 5, 1], name="beta", dtype=dtype),
-    )
+    return {
+        "query": parameter([2, 5, 4, 16], name="query", dtype=dtype),
+        "key": parameter([2, 5, 2, 16], name="key", dtype=dtype),
+        "value": parameter([2, 5, 2, 32], name="value", dtype=dtype),
+        "past_state": parameter([2, 2, 16, 32], name="past_state", dtype=state_dtype),
+        "decay": parameter([2, 5, 2], name="decay", dtype=dtype),
+        "beta": parameter([2, 5, 1], name="beta", dtype=dtype),
+    }
 
 
 def test_linear_attention_gated_delta():
@@ -80,9 +80,9 @@ def test_linear_attention_ir_round_trip(tmp_path):
 def test_linear_attention_infer_linear_rule(device):
     # One token, one head, dk = dv = 1, zero state: output = scale * q * k * v.
     shape = [1, 1, 1, 1]
-    q, k, v = (parameter(shape, name=n, dtype=Type.f32) for n in ("q", "k", "v"))
-    node = ops.linear_attention(q, k, v, update_rule="linear", scale=2.0)
-    model = ov.Model(node.outputs()[:2], [q, k, v], "la")
+    query, key, value = (parameter(shape, name=n, dtype=Type.f32) for n in ("q", "k", "v"))
+    node = ops.linear_attention(query, key, value, update_rule="linear", scale=2.0)
+    model = ov.Model(node.outputs()[:2], [query, key, value], "la")
     compiled = ov.Core().compile_model(model, device)
     result = compiled([np.full(shape, 3.0, np.float32), np.full(shape, 0.5, np.float32),
                        np.full(shape, 4.0, np.float32)])
