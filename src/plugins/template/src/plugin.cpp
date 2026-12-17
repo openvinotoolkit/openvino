@@ -31,6 +31,7 @@
 #include "transformations/op_conversions/multi_head_latent_attention_decomposition.hpp"
 #include "transformations/op_conversions/scaled_dot_product_attention_decomposition.hpp"
 #include "transformations/paged_attention/convert_pagedattn_inputs.hpp"
+#include "transformations/utils/gguf_weight_graph.hpp"
 
 namespace {
 static constexpr const char* wait_executor_name = "TemplateWaitExecutor";
@@ -200,6 +201,7 @@ ov::SoPtr<ov::IRemoteContext> ov::template_plugin::Plugin::get_default_context(
 void transform_model(const std::shared_ptr<ov::Model>& model) {
     // Perform common optimizations and device-specific transformations
     ov::pass::Manager passManager("Plugin:Template");
+    passManager.register_pass<ov::pass::ConvertGGUFFileWeights>();
 
     // Defaults are overwritten below from the actual PA node's input types (inputs 3/4 for
     // cache, input 0 for query). f32 is only used if there is no PA node in the model.

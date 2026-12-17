@@ -4,6 +4,11 @@
 converted model into the stateful models with the OpenVINO GenAI interface. Multimodal projector
 files use their own [encoder contract](mmproj.md#graph-boundary).
 
+The frontend defers decoding supported packed weights. CPU, GPU, NPU, and TEMPLATE lower them
+when compiling a model. Direct `ov::Model::evaluate()` decodes them on demand without replacing
+the deferred nodes. Third-party plugins that require a lowered graph should run
+`ov::pass::ConvertGGUFFileWeights` before backend-specific compilation.
+
 ## Compiled model caching
 
 By default, the GGUF frontend keeps supported packed weights deferred until device compilation.

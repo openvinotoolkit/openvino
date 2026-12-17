@@ -27,6 +27,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "common_test_utils/file_utils.hpp"
 #include "common_test_utils/graph_comparator.hpp"
 #include "gtest/gtest.h"
 #include "op_test_utils.hpp"
@@ -149,6 +150,15 @@ TEST(GGUFDequant, FileWeightMaterializesSharedWeightOnClone) {
     auto model = std::make_shared<ov::Model>(ov::ResultVector{first, second}, ov::ParameterVector{});
     auto clone = model->clone();
 
+    ov::TensorVector evaluated{ov::Tensor(ov::element::f32, {1, 32}), ov::Tensor(ov::element::f32, {1, 32})};
+    ASSERT_TRUE(model->evaluate(evaluated, {}));
+    for (const auto& tensor : evaluated) {
+        const auto* values = tensor.data<const float>();
+        EXPECT_EQ(std::vector<float>(values, values + tensor.get_size()), std::vector<float>(32, 1.5f));
+    }
+    ov::pass::ConstantFolding().run_on_model(model);
+    EXPECT_EQ(first->get_input_node_shared_ptr(0), weight);
+
     ov::pass::ConvertGGUFFileWeights pass(true);
     ASSERT_TRUE(pass.run_on_model(clone));
     EXPECT_FALSE(pass.run_on_model(clone));
@@ -156,11 +166,10 @@ TEST(GGUFDequant, FileWeightMaterializesSharedWeightOnClone) {
     using Convert = ov::op::v0::Convert;
     const auto codes = Constant::create(ov::element::i8, {1, 1, 32}, {3});
     const auto scale = Constant::create(ov::element::f16, {1, 1, 1}, {0.5f});
-    const auto scaled = std::make_shared<ov::op::v1::Multiply>(std::make_shared<Convert>(codes, ov::element::f16), scale);
-    const auto reshaped = std::make_shared<ov::op::v1::Reshape>(
-        scaled,
-        Constant::create(ov::element::i64, {2}, {1, 32}),
-        false);
+    const auto scaled =
+        std::make_shared<ov::op::v1::Multiply>(std::make_shared<Convert>(codes, ov::element::f16), scale);
+    const auto reshaped =
+        std::make_shared<ov::op::v1::Reshape>(scaled, Constant::create(ov::element::i64, {2}, {1, 32}), false);
     const auto output = std::make_shared<Convert>(reshaped, ov::element::f32);
     const auto reference = std::make_shared<ov::Model>(ov::OutputVector{output, output}, ov::ParameterVector{});
     auto comparator = FunctionsComparator::with_default();
@@ -342,6 +351,10 @@ TEST(GGUFDequant, FileWeightSelectsCompatibilityGroupsFromReorderedRowFragments)
             EXPECT_EQ(actual[row * columns.size() + index], reference[(1 - row) * 256 + columns[index]]);
 
     const auto model = std::make_shared<ov::Model>(ov::OutputVector{weight}, ov::ParameterVector{});
+    ov::TensorVector evaluated{ov::Tensor(ov::element::f32, weight->get_output_shape(0))};
+    ASSERT_TRUE(model->evaluate(evaluated, {}));
+    const auto* values = evaluated[0].data<const float>();
+    EXPECT_EQ(std::vector<float>(values, values + evaluated[0].get_size()), actual);
     std::ostringstream xml;
     std::ostringstream bin;
     ov::pass::Serialize(xml, bin).run_on_model(model);
@@ -461,7 +474,7 @@ void check_file_weight_query_and_compile(ov::Core& core,
         compiled.export_model(blob);
         blob.seekg(0);
         ov::AnyMap import_config = model_path.empty() ? ov::AnyMap{ov::hint::model(model)}
-                                                     : ov::AnyMap{ov::weights_path(weights_path.string())};
+                                                      : ov::AnyMap{ov::weights_path(weights_path.string())};
         if (!npu) {
             import_config.emplace(ov::cache_mode(ov::CacheMode::OPTIMIZE_SIZE));
         }
@@ -472,6 +485,19 @@ void check_file_weight_query_and_compile(ov::Core& core,
         check_inference(imported);
     }
     EXPECT_EQ(projection->get_input_node_shared_ptr(1), projection_weight);
+}
+
+TEST(GGUFDequant, TemplateQueriesAndCompilesFileWeightWithoutMutatingModel) {
+    const auto library =
+        ov::util::make_plugin_library_name(ov::util::make_path(ov::test::utils::getExecutableDirectory()),
+                                           std::string("openvino_template_plugin") + OV_BUILD_POSTFIX);
+    if (!std::filesystem::exists(library)) {
+        GTEST_SKIP() << "TEMPLATE plugin is not available";
+    }
+
+    ov::Core core;
+    core.register_plugin(library, "GGUF_TEMPLATE");
+    check_file_weight_query_and_compile(core, "GGUF_TEMPLATE");
 }
 
 TEST(GGUFDequant, CpuQueriesAndCompilesFileWeightWithoutMutatingModel) {

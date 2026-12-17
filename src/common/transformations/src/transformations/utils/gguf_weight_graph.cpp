@@ -20,6 +20,7 @@
 #include "openvino/core/model.hpp"
 #include "openvino/core/parallel.hpp"
 #include "openvino/core/type/float16.hpp"
+#include "openvino/core/validation_util.hpp"
 #include "openvino/core/weight_sharing_util.hpp"
 #include "openvino/decompositions/low_precision_dequantize.hpp"
 #include "openvino/op/bitwise_and.hpp"
@@ -1099,6 +1100,28 @@ ov::element::Type ov::op::internal::GGUFFileWeight::get_compatibility_weight_typ
     if (!layout)
         return element::dynamic;
     return layout->weight_type == element::u32 ? element::u4 : layout->weight_type;
+}
+
+bool ov::op::internal::GGUFFileWeight::has_evaluate() const {
+    return true;
+}
+
+bool ov::op::internal::GGUFFileWeight::evaluate(TensorVector& outputs, const TensorVector& inputs) const {
+    OPENVINO_ASSERT(inputs.size() == get_input_size() && outputs.size() == 1, "Unexpected GGUFFileWeight tensor count");
+    OutputVector fragments;
+    fragments.reserve(inputs.size());
+    for (const auto& input : inputs) {
+        fragments.push_back(std::make_shared<v0::Constant>(input));
+    }
+    const GGUFFileWeight weight(fragments, m_shape, m_type, m_source_name, m_columns, m_fractional_zero_point);
+    const auto decoded = ov::util::get_constant_from_source(weight.materialize());
+    OPENVINO_ASSERT(decoded, "Cannot evaluate GGUFFileWeight; run ov::pass::ConvertGGUFFileWeights before evaluation");
+    decoded->get_tensor_view().copy_to(outputs[0]);
+    return true;
+}
+
+bool ov::op::internal::GGUFFileWeight::constant_fold(OutputVector&, const OutputVector&) {
+    return false;
 }
 
 std::shared_ptr<ov::Node> ov::op::internal::GGUFFileWeight::materialize() const {
