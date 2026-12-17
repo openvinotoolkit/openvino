@@ -11,6 +11,7 @@
   - [Optional nodes and alternatives](#optional-nodes-and-alternatives)
   - [Shape symbols](#shape-symbols)
   - [Pattern blocks](#pattern-blocks)
+  - [Repeated branches with a shared input](#repeated-branches-with-a-shared-input)
 - [Writing the callback](#writing-the-callback)
 - [Modifying the graph](#modifying-the-graph)
 - [Documenting the pass](#documenting-the-pass)
@@ -259,6 +260,14 @@ For dynamic shapes, `ov::symbol::util::dims_are_equal` compares dimensions that 
 ### Pattern blocks
 
 Recurring subgraph shapes (compressed weights, dequantization chains, MLP blocks) are described once as a `pattern::op::Block` and reused. See [pattern_blocks/](../include/transformations/pattern_blocks/) — e.g. `CompressedWeightsBlock`. Add a new block instead of re-describing the same subgraph in a third pass.
+
+### Repeated branches with a shared input
+
+Use [`pattern::match_repeated_branches`](../include/transformations/utils/match_repeated_branches.hpp) when several branches
+match the same pattern and must consume the same graph output. For example, describe `Multiply(data, weight) -> ReduceSum`
+once, then match the candidate `ReduceSum` outputs with `data` bound to the shared input. Use a required `any_input()` label
+for the shared input. Each match captures its own weight and operators, and unrelated consumers do not prevent a match.
+The pass selects candidates and controls when to rewrite the group; the matcher does not modify the graph.
 
 ## Writing the callback
 

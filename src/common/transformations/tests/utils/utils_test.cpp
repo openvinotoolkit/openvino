@@ -11,11 +11,16 @@
 #include <string>
 
 #include "openvino/core/model.hpp"
+#include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/relu.hpp"
 #include "openvino/op/sigmoid.hpp"
+#include "openvino/op/split.hpp"
 #include "openvino/op/tanh.hpp"
 #include "openvino/opsets/opset4_decl.hpp"
+#include "openvino/pass/pattern/op/wrap_type.hpp"
+#include "transformations/utils/match_repeated_branches.hpp"
 
 using namespace ov;
 
@@ -90,4 +95,47 @@ TEST(TransformationTests, HasOpWithTypeHelper) {
     EXPECT_FALSE(op_util::has_op_with_type<ov::op::v0::Sigmoid>(model));
     EXPECT_TRUE((op_util::has_op_with_type<ov::op::v0::Sigmoid, ov::op::v0::Relu>(model)));
     EXPECT_FALSE((op_util::has_op_with_type<ov::op::v0::Sigmoid, ov::op::v0::Tanh>(model)));
+}
+
+TEST(TransformationTests, MatchRepeatedBranchesCapturesEachBranch) {
+    using namespace ov::pass::pattern;
+
+    const auto data = std::make_shared<ov::op::v0::Parameter>(element::f32, Shape{2});
+    const auto w0 = ov::op::v0::Constant::create(element::f32, Shape{2}, {1.f, 2.f});
+    const auto w1 = ov::op::v0::Constant::create(element::f32, Shape{2}, {3.f, 4.f});
+    const auto axis = ov::op::v0::Constant::create(element::i64, Shape{}, {0});
+    const auto mul0 = std::make_shared<ov::op::v1::Multiply>(data, w0);
+    const auto mul1 = std::make_shared<ov::op::v1::Multiply>(w1, data);
+    const auto sum0 = std::make_shared<ov::op::v1::ReduceSum>(mul0, axis);
+    const auto sum1 = std::make_shared<ov::op::v1::ReduceSum>(mul1, axis);
+    const auto relu = std::make_shared<ov::op::v0::Relu>(data);
+
+    const auto data_m = any_input();
+    const auto weight_m = any_input();
+    const auto mul_m = wrap_type<ov::op::v1::Multiply>({data_m, weight_m});
+    const auto sum_m = wrap_type<ov::op::v1::ReduceSum>({mul_m, any_input()});
+
+    const auto matches = match_repeated_branches(sum_m, data_m, data, {sum1, relu, sum0, sum1});
+    ASSERT_EQ(matches.size(), 2);
+    EXPECT_EQ(matches[0].at(sum_m), sum1->output(0));
+    EXPECT_EQ(matches[0].at(weight_m), w1->output(0));
+    EXPECT_EQ(matches[1].at(sum_m), sum0->output(0));
+    EXPECT_EQ(matches[1].at(weight_m), w0->output(0));
+}
+
+TEST(TransformationTests, MatchRepeatedBranchesDistinguishesOutputPorts) {
+    using namespace ov::pass::pattern;
+
+    const auto data = std::make_shared<ov::op::v0::Parameter>(element::f32, Shape{4});
+    const auto axis = ov::op::v0::Constant::create(element::i64, Shape{}, {0});
+    const auto split = std::make_shared<ov::op::v1::Split>(data, axis, 2);
+    const auto w = ov::op::v0::Constant::create(element::f32, Shape{2}, {1.f, 2.f});
+    const auto mul0 = std::make_shared<ov::op::v1::Multiply>(split->output(0), w);
+    const auto mul1 = std::make_shared<ov::op::v1::Multiply>(split->output(1), w);
+
+    const auto data_m = any_input();
+    const auto mul_m = wrap_type<ov::op::v1::Multiply>({data_m, any_input()});
+    const auto matches = match_repeated_branches(mul_m, data_m, split->output(1), {mul0, mul1});
+    ASSERT_EQ(matches.size(), 1);
+    EXPECT_EQ(matches[0].at(mul_m), mul1->output(0));
 }
