@@ -11,9 +11,11 @@
 #include <future>
 #include <sstream>
 #include <string>
+#include <tuple>
 
 #include "common_test_utils/test_assertions.hpp"
 #include "mp/internal_properties.hpp"
+#include "openvino/op/paged_causal_conv1d.hpp"
 #include "openvino/runtime/core.hpp"
 #include "openvino/util/common_util.hpp"
 #include "openvino/util/container_util.hpp"
@@ -103,14 +105,32 @@ TEST(MPDeviceNameTest, RejectsSeveralStreams) {
 
 TEST(MPDeviceNameTest, RejectsLinearAttentionState) {
     ov::Core core;
+    const auto device = "MP:" + named(0) + "," + named(1);
     auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 16});
     auto state = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 16});
     state->output(0).set_names({"conv_state_table.0"});
     auto sum = std::make_shared<ov::op::v1::Add>(x, state);
     const auto model = std::make_shared<ov::Model>(ov::OutputVector{sum}, ov::ParameterVector{x, state});
-    OV_EXPECT_THROW(core.compile_model(model, "MP:" + named(0) + "," + named(1), tensor_parallel()),
+    OV_EXPECT_THROW(core.compile_model(model, device, tensor_parallel()),
                     ov::Exception,
-                    HasSubstr("[MP] does not support models with linear-attention state yet."));
+                    HasSubstr("[MP] does not support models with linear-attention state yet: 'conv_state_table.0'"));
+
+    // A converted model: the paged op, its state table an input of no telling name.
+    const auto f32 = [](const ov::PartialShape& shape) {
+        return std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
+    };
+    const auto i32 = [] {
+        return std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::PartialShape{-1});
+    };
+    const ov::ParameterVector
+        inputs{f32({-1, 16}), f32({-1, 16, 4}), f32({16, 1, 4}), f32({16}), i32(), i32(), i32(), i32(), i32()};
+    const auto conv =
+        std::make_shared<ov::op::internal::PagedCausalConv1D>(ov::OutputVector(inputs.begin(), inputs.end()));
+    conv->set_friendly_name("conv");
+    OV_EXPECT_THROW(
+        core.compile_model(std::make_shared<ov::Model>(ov::OutputVector{conv}, inputs), device, tensor_parallel()),
+        ov::Exception,
+        HasSubstr("[MP] does not support models with linear-attention state yet: 'conv'"));
 }
 
 // The kind of parallelism has no default: what the model is split into depends on it.
@@ -168,6 +188,16 @@ TEST(MPDeviceNameTest, RejectsAnUnknownParallelism) {
         core.compile_model(model, "MP:" + named(0) + "," + named(1), ov::AnyMap{{"MP_PARALLELISM", "ROW_ONLY"}}),
         ov::Exception,
         HasSubstr("Invalid value: ROW_ONLY for property: MP_PARALLELISM"));
+}
+
+TEST(MPDeviceNameTest, RejectsWhatIsNoModelOrProperty) {
+    ov::Core core;
+    OV_EXPECT_THROW(core.query_model(nullptr, "MP:" + named(0) + "," + named(1)),
+                    ov::Exception,
+                    HasSubstr("[MP] query_model: model is null"));
+    OV_EXPECT_THROW(std::ignore = core.get_property("MP", "MP_NO_SUCH_PROPERTY"),
+                    ov::Exception,
+                    HasSubstr("[MP] Unsupported property: MP_NO_SUCH_PROPERTY"));
 }
 
 class MPDevicePropertiesTest : public ::testing::Test {

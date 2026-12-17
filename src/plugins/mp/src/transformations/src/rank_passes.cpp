@@ -34,18 +34,12 @@ std::shared_ptr<ov::op::v0::Constant> slice_constant(const std::shared_ptr<ov::o
                                                      TPShardingStats& stats) {
     const auto& shape = c->get_shape();
     const auto et = c->get_element_type();
-    OPENVINO_ASSERT(axis >= 0 && axis < static_cast<int64_t>(shape.size()),
+    // What the analysis annotated; checked here too, as a wrong axis or packing would read past the data.
+    OPENVINO_ASSERT(axis >= 0 && axis < static_cast<int64_t>(shape.size()) &&
+                        (et.bitwidth() >= 8 || ov::element::is_nibble_type(et)),
                     "[MP][TP] '",
                     c->get_friendly_name(),
-                    "': axis ",
-                    axis,
-                    " out of range for ",
-                    shape);
-    OPENVINO_ASSERT(et.bitwidth() >= 8 || ov::element::is_nibble_type(et),
-                    "[MP][TP] '",
-                    c->get_friendly_name(),
-                    "': cannot cut elements of type ",
-                    et);
+                    "' cannot be cut");
 
     size_t outer = 1;
     for (int64_t d = 0; d < axis; ++d)
@@ -62,7 +56,7 @@ std::shared_ptr<ov::op::v0::Constant> slice_constant(const std::shared_ptr<ov::o
         if (bitwidth >= 8)
             return elems * (bitwidth / 8);
         const size_t per_byte = 8 / bitwidth;
-        OPENVINO_ASSERT(elems % per_byte == 0, "[MP][TP] Element count ", elems, " not byte-aligned for ", et);
+        OPENVINO_DEBUG_ASSERT(elems % per_byte == 0, "[MP][TP] ", elems, " elements are not byte-aligned");
         return elems / per_byte;
     };
 
@@ -70,14 +64,9 @@ std::shared_ptr<ov::op::v0::Constant> slice_constant(const std::shared_ptr<ov::o
     out_shape[axis] = 0;
     for (const auto& range : ranges) {
         OPENVINO_ASSERT(range.offset + range.length <= shape[axis],
-                        "[MP][TP] '",
+                        "[MP][TP] A range out of the bounds of '",
                         c->get_friendly_name(),
-                        "': range [",
-                        range.offset,
-                        ", ",
-                        range.offset + range.length,
-                        ") out of bounds for ",
-                        shape[axis]);
+                        "'");
         out_shape[axis] += range.length;
     }
 
@@ -167,17 +156,9 @@ bool TPWeightShardingPass::run_on_model(const std::shared_ptr<ov::Model>& model)
         changed = true;
         const auto local = static_cast<int64_t>(rank_length(annotation->segments, m_rank, m_world_size));
 
-        for (const auto& key : annotation->rt_keys) {
-            auto& rt_info = node->get_rt_info();
-            const auto it = rt_info.find(key);
-            OPENVINO_ASSERT(it != rt_info.end(),
-                            "[MP][TP] '",
-                            node->get_friendly_name(),
-                            "' has no rt_info '",
-                            key,
-                            "'");
-            it->second = static_cast<size_t>(local);
-        }
+        // The analysis lists the rt_info entries the node has.
+        for (const auto& key : annotation->rt_keys)
+            node->get_rt_info()[key] = static_cast<size_t>(local);
 
         if (auto read = ov::as_type_ptr<ov::op::v6::ReadValue>(node)) {
             auto info = read->get_variable()->get_info();

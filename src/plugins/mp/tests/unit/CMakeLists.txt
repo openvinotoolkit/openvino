@@ -6,7 +6,9 @@ set(TARGET_NAME ov_mp_unit_tests)
 
 # A static OpenVINO links the MP plugin, these helpers included, into every test.
 if(BUILD_SHARED_LIBS)
-    set(MP_PLUGIN_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/../../src/hsm_section_io.cpp)
+    set(MP_PLUGIN_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/../../src/cache_controller.cpp
+                          ${CMAKE_CURRENT_SOURCE_DIR}/../../src/hsm_reader_handler.cpp
+                          ${CMAKE_CURRENT_SOURCE_DIR}/../../src/hsm_section_io.cpp)
 endif()
 
 ov_add_test_target(
@@ -15,6 +17,8 @@ ov_add_test_target(
         ${CMAKE_CURRENT_SOURCE_DIR}/analyzer_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/annotations_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/block_utils_test.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/cache_controller_test.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/hsm_reader_handler_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/hsm_section_io_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/rank_passes_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/rank_weights_test.cpp
@@ -29,6 +33,7 @@ ov_add_test_target(
         openvino_mp_transformations
         openvino::runtime::dev
         common_test_utils
+        unit_test_utils
         gtest_main
     ADD_CLANG_FORMAT
     LABELS

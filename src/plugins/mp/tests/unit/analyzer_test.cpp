@@ -44,6 +44,13 @@ void transpose_twice(const std::shared_ptr<ov::Node>& matmul) {
     matmul->input(1).replace_source_output(std::make_shared<ov::op::v1::Transpose>(once, order));
 }
 
+/// The projection feeding `output`, back through the ops in between.
+ov::Output<ov::Node> projection_of(ov::Output<ov::Node> output) {
+    while (!ov::is_type<ov::op::v0::MatMul>(output.get_node()))
+        output = output.get_node()->input_value(0);
+    return output;
+}
+
 /// Two transformer blocks in a row, the first one's output feeding the second.
 std::shared_ptr<ov::Model> make_two_blocks(const BlockConfig& first, const BlockConfig& second) {
     auto front = make_transformer_block(first);
@@ -177,7 +184,10 @@ TEST(TPAnalyzerTest, RejectsAProjectionWithRuntimeWeights) {
     model->add_parameters({weights});
     model->validate_nodes_and_infer_types();
 
-    EXPECT_THROW(analyze(model, 2), ov::Exception);
+    OV_EXPECT_THROW(analyze(model, 2),
+                    ov::Exception,
+                    ::testing::AllOf(HasSubstr("The query input of"),
+                                     HasSubstr("does not come from one projection with a constant weight")));
 }
 
 // An attention whose result reaches no projection, here through an op the analysis does not look through, is not a
@@ -194,7 +204,7 @@ TEST(TPAnalyzerTest, RejectsAnAttentionWithoutAnOutProjection) {
         break;
     }
     model->validate_nodes_and_infer_types();
-    OV_EXPECT_THROW(analyze(model, 2), ov::Exception, HasSubstr("Could not find the out projection following"));
+    OV_EXPECT_THROW(analyze(model, 2), ov::Exception, HasSubstr("No out projection follows"));
 }
 
 TEST(TPAnalyzerTest, RejectsAProjectionThatTransposesItsActivation) {
@@ -217,18 +227,175 @@ TEST(TPAnalyzerTest, RejectsAProjectionThatTransposesItsActivation) {
                     HasSubstr("Projection 'transposing_projection' transposes its activation input"));
 }
 
+// A fused qkv_proj is split into exactly Q, K and V, here into four parts.
+TEST(TPAnalyzerTest, RejectsAFusedProjectionNotSplitIntoQKV) {
+    BlockConfig config;
+    config.qkv = Fused::VARIADIC_SPLIT;
+    auto model = make_transformer_block(config);
+    const auto q = static_cast<int64_t>(config.num_heads * config.head_dim);
+    const auto kv = static_cast<int64_t>(config.num_kv_heads * config.head_dim);
+    for (const auto& op : model->get_ordered_ops()) {
+        if (!ov::is_type<ov::op::v1::VariadicSplit>(op))
+            continue;
+        const auto lengths =
+            ov::op::v0::Constant::create(ov::element::i64, ov::Shape{4}, std::vector<int64_t>{q, kv, kv / 2, kv / 2});
+        const auto split = std::make_shared<ov::op::v1::VariadicSplit>(op->input_value(0), op->input_value(1), lengths);
+        op->output(0).replace(split->output(0));
+        op->output(1).replace(split->output(1));
+        op->output(2).replace(
+            std::make_shared<ov::op::v0::Concat>(ov::OutputVector{split->output(2), split->output(3)}, -1));
+        break;
+    }
+    model->validate_nodes_and_infer_types();
+    OV_EXPECT_THROW(analyze(model, 2),
+                    ov::Exception,
+                    HasSubstr("The fused projection 'qkv_proj' is not split into Q, K and V"));
+}
+
+TEST(TPAnalyzerTest, RejectsAnAttentionWithTwoInputsFromOneProjection) {
+    auto model = make_transformer_block(BlockConfig{});
+    for (const auto& op : model->get_ordered_ops()) {
+        if (ov::is_type<ov::op::v13::ScaledDotProductAttention>(op)) {
+            // V reads the key projection.
+            projection_of(op->input_value(2)).replace(projection_of(op->input_value(1)));
+            break;
+        }
+    }
+    model->validate_nodes_and_infer_types();
+    OV_EXPECT_THROW(analyze(model, 2), ov::Exception, HasSubstr("takes two of its inputs from one projection"));
+}
+
+// The heads are read from the Reshape after the query projection, which needs a constant shape.
+TEST(TPAnalyzerTest, RejectsAnAttentionWhoseHeadLayoutItCannotRead) {
+    auto model = make_transformer_block(BlockConfig{});
+    for (const auto& op : model->get_ordered_ops()) {
+        if (!ov::is_type<ov::op::v13::ScaledDotProductAttention>(op))
+            continue;
+        // attention <- Transpose <- Reshape
+        const auto reshape = op->get_input_node_shared_ptr(0)->get_input_node_shared_ptr(0);
+        reshape->input(1).replace_source_output(
+            std::make_shared<ov::op::v0::Convert>(reshape->input_value(1), ov::element::i64));
+        break;
+    }
+    model->validate_nodes_and_infer_types();
+    OV_EXPECT_THROW(analyze(model, 2), ov::Exception, HasSubstr("Cannot read the head layout of"));
+}
+
+TEST(TPAnalyzerTest, RejectsAPagedAttentionWhoseRecordedKvHeadsDiffer) {
+    BlockConfig config;
+    auto model = make_paged_attention_block(config);
+    for (const auto& op : model->get_ordered_ops()) {
+        if (ov::is_type<ov::op::PagedAttentionExtension>(op))
+            op->get_rt_info()["num_k_heads"] = config.num_kv_heads + 1;
+    }
+    OV_EXPECT_THROW(analyze(model, 2),
+                    ov::Exception,
+                    HasSubstr("records another KV head count in rt_info than its projections have"));
+}
+
+// An attention that broadcasts its one KV head itself has no broadcast for the ranks to take their share of.
+TEST(TPAnalyzerTest, RejectsGroupedQueryAttentionWithoutABroadcastOfItsKvHeads) {
+    BlockConfig config;
+    config.num_kv_heads = 1;
+    auto model = make_transformer_block(config);
+    for (const auto& op : model->get_ordered_ops()) {
+        if (!ov::is_type<ov::op::v13::ScaledDotProductAttention>(op))
+            continue;
+        for (const size_t i : {1, 2}) {
+            // Reshape(Multiply(Unsqueeze(kv), ones)) -> kv
+            const auto unsqueeze = op->get_input_node_ptr(i)->get_input_node_ptr(0)->get_input_node_ptr(0);
+            op->input(i).replace_source_output(unsqueeze->input_value(0));
+        }
+        break;
+    }
+    model->validate_nodes_and_infer_types();
+    OV_EXPECT_THROW(analyze(model, 2),
+                    ov::Exception,
+                    HasSubstr("No broadcast of the KV heads to the query heads found for"));
+}
+
+// With fewer KV heads than ranks, every rank expands its KV head to its share of the query group: a group size that
+// is computed rather than constant cannot be given that share.
+TEST(TPAnalyzerTest, RejectsAGroupExpansionWithAComputedGroupSize) {
+    BlockConfig config;
+    config.num_kv_heads = 2;
+    const auto group = config.num_heads / config.num_kv_heads;
+    auto model = make_transformer_block(config);
+    for (const auto& op : model->get_ordered_ops()) {
+        if (!ov::is_type<ov::op::v13::ScaledDotProductAttention>(op))
+            continue;
+        for (const size_t i : {1, 2}) {
+            // Reshape(Multiply(Unsqueeze(kv), ones)) -> Reshape(Broadcast(Unsqueeze(kv), ShapeOf(ones)))
+            const auto multiply = op->get_input_node_shared_ptr(i)->get_input_node_shared_ptr(0);
+            const auto ones = ov::op::v0::Constant::create(ov::element::f32,
+                                                           ov::Shape{1, 1, group, 1, 1},
+                                                           std::vector<float>(group, 1));
+            const auto expansion = std::make_shared<ov::op::v3::Broadcast>(multiply->input_value(0),
+                                                                           std::make_shared<ov::op::v3::ShapeOf>(ones),
+                                                                           ov::op::BroadcastType::BIDIRECTIONAL);
+            expansion->set_friendly_name("computed_expansion");
+            ov::replace_node(multiply, expansion);
+        }
+        break;
+    }
+    model->validate_nodes_and_infer_types();
+    OV_EXPECT_THROW(analyze(model, 4),
+                    ov::Exception,
+                    HasSubstr("Cannot adapt 'computed_expansion' to the share of a rank"));
+}
+
+// Every rank gets its share of the split lengths of a fused projection, which need to be constant.
+TEST(TPAnalyzerTest, RejectsAFusedProjectionSplitByComputedLengths) {
+    BlockConfig config;
+    config.qkv = Fused::VARIADIC_SPLIT;
+    auto model = make_transformer_block(config);
+    for (const auto& op : model->get_ordered_ops()) {
+        if (!ov::is_type<ov::op::v1::VariadicSplit>(op))
+            continue;
+        op->input(2).replace_source_output(std::make_shared<ov::op::v0::Convert>(op->input_value(2), ov::element::i64));
+        op->set_friendly_name("qkv_split");
+        break;
+    }
+    model->validate_nodes_and_infer_types();
+    OV_EXPECT_THROW(analyze(model, 2), ov::Exception, HasSubstr("The split lengths of 'qkv_split' are not constant"));
+}
+
+// A gate_up_proj whose gate is one feature wide, broadcast over the up part: its parts are not the MLP's
+// intermediate size.
+TEST(TPAnalyzerTest, RejectsAFusedGateUpWhosePartsDoNotMatchItsDownProjection) {
+    BlockConfig config;
+    config.gate_up = Fused::VARIADIC_SPLIT;
+    auto model = make_transformer_block(config);
+    const auto size = static_cast<int64_t>(config.intermediate);
+    for (const auto& op : model->get_ordered_ops()) {
+        if (op->get_friendly_name() != "gate_up_proj")
+            continue;
+        const auto split = op->get_output_target_inputs(0).begin()->get_node()->shared_from_this();
+        auto gate_up = make_projection(op->input_value(0), config.hidden, config.intermediate + 1, config, false, 5);
+        gate_up->set_friendly_name("gate_up_proj");
+        const auto parts = split_features(gate_up, {1, size}, Fused::VARIADIC_SPLIT);
+        split->output(0).replace(parts[0]);
+        split->output(1).replace(parts[1]);
+        break;
+    }
+    model->validate_nodes_and_infer_types();
+    OV_EXPECT_THROW(analyze(model, 2),
+                    ov::Exception,
+                    HasSubstr("The parts of 'gate_up_proj' do not match its down projection"));
+}
+
 // Every rank takes an equal share of the attention heads: 12 KV heads on 5 ranks are refused, and
 // so are 2 KV heads on 3 ranks (more ranks than KV heads).
 TEST(TPAnalyzerTest, RejectsKvHeadsTheRanksDoNotDivide) {
     BlockConfig config;
     OV_EXPECT_THROW(analyze(make_transformer_block(config), 5),
                     ov::Exception,
-                    HasSubstr("Model has 24 Q heads and 12 KV heads; world size 5 does not divide them evenly"));
+                    HasSubstr("The 12 KV heads and 24 query heads do not divide evenly over 5 ranks"));
     config.num_heads = 12;
     config.num_kv_heads = 2;
     OV_EXPECT_THROW(analyze(make_transformer_block(config), 3),
                     ov::Exception,
-                    HasSubstr("Model has 12 Q heads and 2 KV heads; world size 3 does not divide them evenly"));
+                    HasSubstr("The 2 KV heads and 12 query heads do not divide evenly over 3 ranks"));
 }
 
 // The KV states and the cache describe every attention block with one replication factor: blocks with 2
@@ -244,7 +411,7 @@ TEST(TPAnalyzerTest, RejectsAttentionBlocksThatShareTheirKvHeadsDifferently) {
     EXPECT_NO_THROW(analyze(make_two_blocks(two, four), 2));
     OV_EXPECT_THROW(analyze(make_two_blocks(two, four), 4),
                     ov::Exception,
-                    HasSubstr("the attention blocks of a model must share their KV heads alike"));
+                    HasSubstr("shares its KV heads over the ranks unlike an earlier attention block"));
 }
 
 // Every rank takes an equal share of the MLP in whole quantization groups: 14 groups of 32 split
@@ -258,8 +425,7 @@ TEST_P(TPAnalyzerMlpTest, RejectsAnMlpTheRanksDoNotDivide) {
     EXPECT_NO_THROW(analyze(make_transformer_block(config), 2));
     OV_EXPECT_THROW(analyze(make_transformer_block(config), 4),
                     ov::Exception,
-                    HasSubstr("world size 4 does not divide the MLP's intermediate size 448 evenly in quantization "
-                              "groups of 32 (14 unit(s))"));
+                    HasSubstr("does not divide over 4 ranks in units of 32"));
 }
 
 INSTANTIATE_TEST_SUITE_P(TPAnalyzer,
@@ -429,7 +595,16 @@ TEST(TPAnalyzerTest, RejectsAModelWithoutAttention) {
     auto model = std::make_shared<ov::Model>(ov::OutputVector{matmul}, ov::ParameterVector{data});
     OV_EXPECT_THROW(TPLayerAnalyzer(TPAnalyzerConfig{2, true}).run_on_model(model),
                     ov::Exception,
-                    HasSubstr("Could not identify transformer layers"));
+                    HasSubstr("The model has no attention block tensor parallelism knows"));
+}
+
+TEST(TPAnalyzerTest, RejectsAModelWithoutAnMlp) {
+    auto model = make_transformer_block(BlockConfig{});
+    // The residual stream past the attention, without the MLP added to it.
+    const auto result = model->get_results().front();
+    result->input(0).replace_source_output(result->get_input_node_ptr(0)->input_value(0));
+    model->validate_nodes_and_infer_types();
+    OV_EXPECT_THROW(analyze(model, 2), ov::Exception, HasSubstr("The model has no MLP block tensor parallelism knows"));
 }
 
 // A shared weight (a tied embedding and LM head) is cut for the projection only.

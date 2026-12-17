@@ -77,10 +77,8 @@ bool TPLayerAnalyzer::run_on_model(const std::shared_ptr<ov::Model>& model) {
     }
 
     OPENVINO_ASSERT(m_report->attention_blocks > 0,
-                    "[MP][TP] Could not identify transformer layers for TP: the model contains neither "
-                    "PagedAttentionExtension nor ScaledDotProductAttention with recognizable projections. "
-                    "Model may not be supported.");
-    OPENVINO_ASSERT(m_report->mlp_blocks > 0, "[MP][TP] Could not locate an MLP block. Model may not be supported.");
+                    "[MP][TP] The model has no attention block tensor parallelism knows");
+    OPENVINO_ASSERT(m_report->mlp_blocks > 0, "[MP][TP] The model has no MLP block tensor parallelism knows");
     number_collectives(*model);
 
     for (const auto& node : model->get_ordered_ops()) {

@@ -76,21 +76,9 @@ public:
         // callers legitimately change the sequence length.
         const auto& heads_per_rank = rank_head_counts();
         const auto full_shape = state->get_shape();
-        OPENVINO_ASSERT(full_shape.size() == 4,
-                        "[MP] variable '",
-                        get_name(),
-                        "' is sharded by kv head but the given state has rank ",
-                        full_shape.size(),
-                        " instead of 4");
-
         const size_t heads_total = std::accumulate(heads_per_rank.begin(), heads_per_rank.end(), size_t{0});
-        OPENVINO_ASSERT(full_shape[kHeadAxis] == heads_total,
-                        "[MP] variable '",
-                        get_name(),
-                        "': expected a state covering all ",
-                        heads_total,
-                        " kv heads, got ",
-                        full_shape[kHeadAxis]);
+        const bool all_heads = full_shape.size() == 4 && full_shape[kHeadAxis] == heads_total;
+        OPENVINO_ASSERT(all_heads, "[MP] The state of '", get_name(), "' takes a tensor of all its KV heads");
 
         const size_t head_bytes = per_head_bytes(full_shape, state->get_element_type());
         // A view, e.g. a KV cache cut along the sequence, is not dense; the slicing below needs it to be.
@@ -122,7 +110,6 @@ public:
 
     ov::SoPtr<ov::ITensor> get_state() const override {
         OV_ITT_SCOPED_TASK_BASE(itt::domains::mp_inference, "MP::state_get");
-        OPENVINO_ASSERT(!m_per_rank.empty(), "[MP] variable '", get_name(), "' has no per-rank states");
         if (!m_sharded || m_per_rank.size() == 1) {
             auto state = m_per_rank.front()->get_state();
             if (!state._so) {
@@ -189,30 +176,22 @@ private:
         return shards;
     }
 
-    /// Shape of the concatenation of all shards along the kv-head axis, with
-    /// the checks that make the concatenation meaningful.
+    /// Shape of the concatenation of all shards along the kv-head axis.
     ov::Shape concat_shape(const std::vector<ov::SoPtr<ov::ITensor>>& shards) const {
         auto shape = shards.front()->get_shape();
-        OPENVINO_ASSERT(shape.size() == 4,
-                        "[MP] variable '",
-                        get_name(),
-                        "' was sharded by kv head but its state has rank ",
-                        shape.size(),
-                        " instead of 4");
-
         size_t heads = 0;
         for (const auto& shard : shards) {
             auto other = shard->get_shape();
-            OPENVINO_ASSERT(shard->get_element_type() == shards.front()->get_element_type(),
-                            "[MP] variable '",
+            const bool four_d = shape.size() == 4 && other.size() == 4;
+            if (four_d) {
+                heads += other[kHeadAxis];
+                other[kHeadAxis] = shape[kHeadAxis];
+            }
+            // A rank that failed in the middle of an inference can hold a state of another length.
+            OPENVINO_ASSERT(four_d && other == shape && shard->get_element_type() == shards.front()->get_element_type(),
+                            "[MP] The ranks hold different states for '",
                             get_name(),
-                            "': ranks disagree on element type");
-            heads += other[kHeadAxis];
-            other[kHeadAxis] = shape[kHeadAxis];
-            OPENVINO_ASSERT(other == shape,
-                            "[MP] variable '",
-                            get_name(),
-                            "': ranks disagree on the state shape outside the kv-head axis");
+                            "'");
         }
         record_head_counts(shards);
         shape[kHeadAxis] = heads;
@@ -223,11 +202,9 @@ private:
     /// contiguous, so a shard's data for one batch item is one memcpy.
     size_t per_head_bytes(const ov::Shape& shape, const ov::element::Type& type) const {
         OPENVINO_ASSERT(type.bitwidth() % 8 == 0,
-                        "[MP] variable '",
+                        "[MP] The state of '",
                         get_name(),
-                        "': sub-byte state element type ",
-                        type,
-                        " cannot be sliced by kv head");
+                        "' has sub-byte elements, which cannot be split by KV head");
         return shape[2] * shape[3] * type.size();
     }
 
@@ -331,8 +308,7 @@ void InferRequest::set_tensor(const ov::Output<const ov::Node>& port, const ov::
     OPENVINO_ASSERT(!is_cache_port(port),
                     "[MP] '",
                     port.get_any_name(),
-                    "' is a paged-attention cache input managed by the plugin: allocate it through "
-                    "ov::AttentionCache::from(compiled_model) instead of setting a tensor");
+                    "' is a paged-attention cache the plugin manages: allocate it through ov::AttentionCache");
     ov::ISyncInferRequest::set_tensor(port, tensor);
 }
 
@@ -347,8 +323,7 @@ ov::SoPtr<ov::ITensor> InferRequest::get_tensor(const ov::Output<const ov::Node>
     OPENVINO_ASSERT(!is_cache_port(port),
                     "[MP] '",
                     port.get_any_name(),
-                    "' is a paged-attention cache input managed by the plugin; it is split across the ranks "
-                    "and has no tensor of its own");
+                    "' is a paged-attention cache the plugin manages: it has no tensor of its own");
     return ov::ISyncInferRequest::get_tensor(port);
 }
 
@@ -375,10 +350,10 @@ ov::SoPtr<ov::ITensor> InferRequest::stage_input(size_t rank,
 
     if (!slot || slot->get_element_type() != type || bytes > capacity) {
         try {
-            const auto& ctx = m_compiled_model->get_rank_compiled()[rank]->get_context();
-            OPENVINO_ASSERT(ctx, "[MP] rank ", rank, " has no remote context");
+            const auto context = m_compiled_model->get_rank_compiled()[rank]->get_context();
+            OPENVINO_ASSERT(context, "[MP] The rank has no context");
             // Host memory of the rank's own context, which its device reads directly.
-            slot = ctx->create_host_tensor(type, shape);
+            slot = context->create_host_tensor(type, shape);
             capacity = bytes;
         } catch (const std::exception&) {
             // Nothing here is required for correctness: fall back to handing
@@ -486,20 +461,10 @@ std::vector<ov::SoPtr<ov::IVariableState>> InferRequest::query_state() const {
     // guaranteed to match between two instances holding identical keys.
     std::unordered_map<std::string, std::vector<ov::SoPtr<ov::IVariableState>>> grouped;
 
-    size_t expected = 0;
     for (size_t r = 0; r < m_rank_requests.size(); ++r) {
         auto rs = rank_states(r);
-        if (r == 0) {
-            expected = rs.size();
-            grouped.reserve(expected);
-        }
-        OPENVINO_ASSERT(rs.size() == expected,
-                        "[MP] per-rank state count mismatch: rank ",
-                        r,
-                        " has ",
-                        rs.size(),
-                        " states, expected ",
-                        expected);
+        if (r == 0)
+            grouped.reserve(rs.size());
         for (auto& s : rs) {
             grouped[s->get_name()].push_back(s);
         }
@@ -510,14 +475,11 @@ std::vector<ov::SoPtr<ov::IVariableState>> InferRequest::query_state() const {
 
     m_fanout_states.reserve(grouped.size());
     for (auto& kv : grouped) {
+        // A fan-out reaches the state of every rank by its index.
         OPENVINO_ASSERT(kv.second.size() == m_rank_requests.size(),
-                        "[MP] variable '",
+                        "[MP] The state '",
                         kv.first,
-                        "' present on only ",
-                        kv.second.size(),
-                        " of ",
-                        m_rank_requests.size(),
-                        " ranks");
+                        "' is missing on some ranks");
         m_fanout_states.emplace_back(std::make_shared<FanOutVariableState>(kv.first,
                                                                            std::move(kv.second),
                                                                            sharded.count(kv.first) != 0,

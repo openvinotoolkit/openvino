@@ -360,13 +360,14 @@ private:
     [[noreturn]] void fail(const ov::Node& node, const std::string& rule) const {
         std::ostringstream message;
         message << "[MP][TP] Sharding verification failed at node \"" << node.get_friendly_name() << "\" ("
-                << node.get_type_name() << "): " << rule << ". Input states:";
-        for (size_t i = 0; i < node.get_input_size(); ++i)
-            message << "\n  " << i << " " << node.get_input_partial_shape(i) << ": " << describe(input(node, i));
-        message << "\nOutput shape " << (node.get_output_size() ? node.get_output_partial_shape(0) : ov::PartialShape{})
-                << ". The block around it is not fully recognized by any TP block pass.";
-        if (m_dump)
-            *m_dump << "# Failed\n" << message.str() << "\n";
+                << node.get_type_name() << "): " << rule << "; no TP block pass recognizes the block around it";
+        // The states that led here are for whoever debugs the analysis.
+        if (m_dump) {
+            *m_dump << "# Failed\n" << message.str() << "\nInput states:";
+            for (size_t i = 0; i < node.get_input_size(); ++i)
+                *m_dump << "\n  " << i << " " << node.get_input_partial_shape(i) << ": " << describe(input(node, i));
+            *m_dump << "\n";
+        }
         OPENVINO_THROW(message.str());
     }
 

@@ -63,13 +63,14 @@ std::shared_ptr<CacheController> CacheController::create(
         const auto groups = rank_compiled[r]
                                 ->get_property(ov::mp::internal::cache_groups.name())
                                 .as<std::vector<ov::AttentionCache::GroupInfo>>();
-        OPENVINO_ASSERT(groups.size() <= 1 &&
-                            (groups.empty() || groups.front().kind == ov::AttentionCache::GroupInfo::Kind::KEY_VALUE),
+        const bool key_value_only =
+            groups.size() <= 1 &&
+            (groups.empty() || groups.front().kind == ov::AttentionCache::GroupInfo::Kind::KEY_VALUE);
+        OPENVINO_ASSERT(key_value_only,
                         "[MP] Only a paged-attention KV cache can be split across the ranks; ",
                         device_names.at(r),
-                        " reports ",
-                        groups.size(),
-                        " cache groups");
+                        " reports other caches");
+        // The loop below takes a group from every rank.
         OPENVINO_ASSERT(r == 0 || groups.empty() == rank_groups.empty(),
                         "[MP] Rank models disagree on whether they use a paged-attention cache");
         if (!groups.empty()) {
@@ -82,35 +83,32 @@ std::shared_ptr<CacheController> CacheController::create(
 
     for (size_t r = 0; r < rank_compiled.size(); ++r) {
         const auto& rank_group = rank_groups[r];
-        OPENVINO_ASSERT(rank_group.block_size > 0 && rank_group.block_size == rank_groups.front().block_size &&
-                            rank_group.tensors.size() == rank_groups.front().tensors.size(),
-                        "[MP] Ranks disagree on the cache layout");
+        const auto& first_group = rank_groups.front();
+        // Devices of one type may still choose their cache layouts differently.
+        bool same_layout = rank_group.block_size > 0 && rank_group.block_size == first_group.block_size &&
+                           rank_group.tensors.size() == first_group.tensors.size();
+        for (size_t i = 0; same_layout && i < rank_group.tensors.size(); ++i) {
+            same_layout = rank_group.tensors[i].name == first_group.tensors[i].name &&
+                          rank_group.tensors[i].element_type == first_group.tensors[i].element_type;
+        }
+        OPENVINO_ASSERT(same_layout, "[MP] The rank devices lay out the paged-attention cache differently");
         Rank rank;
         rank.device = device_names.at(r);
-        for (size_t i = 0; i < rank_group.tensors.size(); ++i) {
-            const auto& tensor = rank_group.tensors[i];
-            const auto& first = rank_groups.front().tensors[i];
-            OPENVINO_ASSERT(tensor.name == first.name && tensor.element_type == first.element_type,
-                            "[MP] Ranks disagree on the cache tensors");
+        for (const auto& tensor : rank_group.tensors) {
             const auto& pshape = tensor.shape;
-            OPENVINO_ASSERT(tensor.element_type.is_static() && pshape.rank().is_static() && pshape.size() > kHeadsAxis,
-                            "[MP] Cache tensor '",
+            // A block of the tensor: [blocks, kv_heads, ...] with everything but the block count known.
+            bool sized = tensor.element_type.is_static() && pshape.rank().is_static() && pshape.size() > kHeadsAxis;
+            for (size_t d = 1; sized && d < pshape.size(); ++d)
+                sized = pshape[d].is_static();
+            OPENVINO_ASSERT(sized,
+                            "[MP] ",
+                            rank.device,
+                            " reports the cache tensor '",
                             tensor.name,
-                            "' is reported as ",
-                            tensor.element_type,
-                            " ",
-                            pshape,
-                            "; a KV cache is [blocks, kv_heads, ...] of a settled precision");
+                            "' without the size of a block");
             ov::Shape shape(pshape.size(), 0);
-            for (size_t d = 1; d < shape.size(); ++d) {
-                OPENVINO_ASSERT(pshape[d].is_static(),
-                                "[MP] Cache tensor '",
-                                tensor.name,
-                                "' has shape ",
-                                pshape,
-                                "; everything but the block count has to be known to size a block");
+            for (size_t d = 1; d < shape.size(); ++d)
                 shape[d] = static_cast<size_t>(pshape[d].get_length());
-            }
             const auto bytes = ov::util::get_memory_size(tensor.element_type, block_elements(shape));
             rank.ports.push_back(input_named(*rank_compiled[r], tensor.name));
             rank.precisions.push_back(tensor.element_type);
@@ -148,7 +146,7 @@ std::shared_ptr<CacheController> CacheController::create(
 }
 
 void CacheController::check_group(size_t group) const {
-    OPENVINO_ASSERT(group == 0, "[MP] The model has one attention cache group (KEY_VALUE), not group ", group);
+    OPENVINO_ASSERT(group == 0, "[MP] The model has only attention cache group 0 (KEY_VALUE)");
 }
 
 std::vector<ov::AttentionCache::GroupInfo> CacheController::get_groups() const {
@@ -244,10 +242,7 @@ void CacheController::allocate(size_t group, size_t num_blocks, bool zero_initia
     check_group(group);
     OPENVINO_ASSERT(num_blocks > 0, "[MP] A cache of 0 blocks cannot be allocated; deallocate() frees the cache");
     std::lock_guard<std::mutex> lock(m_mutex);
-    OPENVINO_ASSERT(m_num_blocks == 0,
-                    "[MP] The cache is already allocated (",
-                    m_num_blocks,
-                    " blocks); use reallocate()");
+    OPENVINO_ASSERT(m_num_blocks == 0, "[MP] The cache is already allocated; use reallocate()");
     auto tensors = build(num_blocks, 0, zero_initialize);
     try {
         bind_all(tensors);
@@ -293,21 +288,12 @@ void CacheController::copy_blocks(size_t group, const std::map<size_t, std::list
     if (block_copy_map.empty())
         return;
     OPENVINO_ASSERT(m_num_blocks > 0, "[MP] copy_blocks before the cache was allocated");
-    for (const auto& [source, destinations] : block_copy_map) {
-        OPENVINO_ASSERT(source < m_num_blocks,
-                        "[MP] copy_blocks source block ",
-                        source,
-                        " is outside the ",
-                        m_num_blocks,
-                        " allocated blocks");
-        for (const auto destination : destinations)
-            OPENVINO_ASSERT(destination < m_num_blocks,
-                            "[MP] copy_blocks destination block ",
-                            destination,
-                            " is outside the ",
-                            m_num_blocks,
-                            " allocated blocks");
-    }
+    const bool in_range = std::all_of(block_copy_map.begin(), block_copy_map.end(), [&](const auto& copy) {
+        return copy.first < m_num_blocks && std::all_of(copy.second.begin(), copy.second.end(), [&](size_t block) {
+                   return block < m_num_blocks;
+               });
+    });
+    OPENVINO_ASSERT(in_range, "[MP] copy_blocks names a block outside the allocated cache");
     for (const auto& rank_tensors : m_tensors) {
         for (const auto& tensor : rank_tensors) {
             const size_t block_bytes = tensor->get_strides().front();
@@ -328,11 +314,7 @@ void CacheController::zero_blocks(size_t group, const std::set<size_t>& block_in
         return;
     OPENVINO_ASSERT(m_num_blocks > 0, "[MP] zero_blocks before the cache was allocated");
     OPENVINO_ASSERT(*block_indices.rbegin() < m_num_blocks,
-                    "[MP] zero_blocks block ",
-                    *block_indices.rbegin(),
-                    " is outside the ",
-                    m_num_blocks,
-                    " allocated blocks");
+                    "[MP] zero_blocks names a block outside the allocated cache");
     for (const auto& rank_tensors : m_tensors) {
         for (const auto& tensor : rank_tensors) {
             // Runs of consecutive blocks in one copy each.

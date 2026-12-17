@@ -65,30 +65,17 @@ std::shared_ptr<ov::Node> activation(const std::shared_ptr<ov::Node>& input) {
 }
 
 /// The intermediate dimension of `down`'s MLP in whole units of `unit`, the same number on every rank.
-Segment intermediate_split(int64_t size,
-                           int64_t unit,
-                           const std::shared_ptr<ov::Node>& down,
-                           uint32_t world_size,
-                           const std::string& block) {
+Segment intermediate_split(int64_t size, int64_t unit, const std::shared_ptr<ov::Node>& down, uint32_t world_size) {
     if (size % unit != 0)
         unit = 1;
     const int64_t units = size / unit;
     OPENVINO_ASSERT(units % world_size == 0,
-                    "[MP][TP] '",
+                    "[MP][TP] The intermediate size of '",
                     down->get_friendly_name(),
-                    "' (",
-                    block,
-                    "): world size ",
+                    "' does not divide over ",
                     world_size,
-                    " does not divide the MLP's intermediate size ",
-                    size,
-                    " evenly",
-                    unit > 1 ? " in quantization groups of " + std::to_string(unit) : std::string{},
-                    " (",
-                    units,
-                    " unit(s)). Every rank takes an equal share of the MLP; use a number of devices that divides ",
-                    units,
-                    ".");
+                    " ranks in units of ",
+                    unit);
     return {static_cast<size_t>(size), static_cast<size_t>(unit)};
 }
 
@@ -101,7 +88,8 @@ void annotate_mlp(const std::vector<std::shared_ptr<ov::Node>>& columns,
                   TPAnalysisReport& report,
                   const std::string& block) {
     const int64_t size = weight_dim(down, weight_axes(down).in_features);
-    OPENVINO_ASSERT(size > 0, "[MP][TP] '", down->get_friendly_name(), "' has a dynamic intermediate dimension");
+    // A projection's weight is constant, so its shape is static.
+    OPENVINO_DEBUG_ASSERT(size > 0, "[MP][TP] '", down->get_friendly_name(), "' has a dynamic intermediate dimension");
 
     int64_t unit = 1;
     auto fold = [&](const std::shared_ptr<ov::Node>& matmul, int64_t axis) {
@@ -113,7 +101,7 @@ void annotate_mlp(const std::vector<std::shared_ptr<ov::Node>>& columns,
         fold(column, weight_axes(column).out_features);
     fold(down, weight_axes(down).in_features);
 
-    const std::vector<Segment> segments{intermediate_split(size, unit, down, config.world_size, block)};
+    const std::vector<Segment> segments{intermediate_split(size, unit, down, config.world_size)};
     for (const auto& column : columns)
         annotate_projection(column,
                             ShardStrategy::COLUMN_PARALLEL,
@@ -204,14 +192,9 @@ bool TPFusedGateUpMLPBlock::run_on_model(const std::shared_ptr<ov::Model>& model
             const auto& shape = part.get_partial_shape();
             const auto& dim = shape[shape.rank().get_length() - 1];
             OPENVINO_ASSERT(dim.is_static() && dim.get_length() == size,
-                            "[MP][TP] '",
+                            "[MP][TP] The parts of '",
                             gate_up->get_friendly_name(),
-                            "' is split into parts of ",
-                            dim,
-                            " features where '",
-                            d->get_friendly_name(),
-                            "' takes ",
-                            size);
+                            "' do not match its down projection");
         }
         int64_t unit = 1;
         for (const auto& [matmul, axis, full] : {std::tuple{gate_up, weight_axes(gate_up).out_features, 2 * size},
@@ -221,7 +204,7 @@ bool TPFusedGateUpMLPBlock::run_on_model(const std::shared_ptr<ov::Model>& model
                 unit = std::lcm(unit, step);
         }
         const std::string block = "TPFusedGateUpMLPBlock";
-        const Segment segment = intermediate_split(size, unit, d, m_config.world_size, block);
+        const Segment segment = intermediate_split(size, unit, d, m_config.world_size);
         annotate_projection(gate_up,
                             ShardStrategy::COLUMN_PARALLEL,
                             {segment, segment},

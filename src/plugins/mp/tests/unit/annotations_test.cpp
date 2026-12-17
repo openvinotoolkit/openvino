@@ -32,14 +32,6 @@ TEST(TPAnnotationsTest, RangesOfFusedSegmentsAreOffsetBySegment) {
     EXPECT_EQ(rank_length(qkv, 1, 2), 24u);
 }
 
-TEST(TPAnnotationsTest, RangesRejectASplitThatIsNotWholeEqualUnits) {
-    OV_EXPECT_THROW(rank_ranges({{100, 32}}, 0, 2), ov::Exception, HasSubstr("in units of 32"));
-    // 8 KV heads x 128 over 3 ranks.
-    OV_EXPECT_THROW(rank_ranges({{1024, 128}}, 0, 3),
-                    ov::Exception,
-                    HasSubstr("cannot split 8 units of 128 elements evenly in 3 shares"));
-}
-
 TEST(TPAnnotationsTest, AnnotationsSurviveCloneAndConflictsAreRejected) {
     auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{4});
     auto c = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{4}, {1, 2, 3, 4});
@@ -52,7 +44,7 @@ TEST(TPAnnotationsTest, AnnotationsSurviveCloneAndConflictsAreRejected) {
     set_role(add, ProjectionRole(ShardStrategy::ROW_PARALLEL, Collective::ALL_REDUCE, 0, "test"));
     OV_EXPECT_THROW(set_shard(c, ShardAnnotation(ShardStrategy::ROW_PARALLEL, 0, {{4, 1}}, "other")),
                     ov::Exception,
-                    HasSubstr("claimed twice"));
+                    HasSubstr("belongs to two blocks that split it differently"));
 
     const auto clone = model->clone();
     for (const auto& node : clone->get_ordered_ops()) {

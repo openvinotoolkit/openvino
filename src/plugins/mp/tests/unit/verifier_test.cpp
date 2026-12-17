@@ -95,9 +95,7 @@ TEST(TPShardingVerifierTest, RejectsAPartialSumOutsideATPAllReduce) {
     act->set_friendly_name("act");
     OV_EXPECT_THROW(verify({act}, {x}),
                     ov::Exception,
-                    AllOf(HasSubstr("failed at node \"act\" (Swish)"),
-                          HasSubstr("may only enter a TPAllReduce"),
-                          HasSubstr("Partial from MatMul \"row\", a contraction over a split axis")));
+                    AllOf(HasSubstr("failed at node \"act\" (Swish)"), HasSubstr("may only enter a TPAllReduce")));
 }
 
 TEST(TPShardingVerifierTest, DumpsEverySplitOrAnnotatedNode) {
@@ -132,15 +130,14 @@ TEST(TPShardingVerifierTest, DumpsTheStatesUpToAFailure) {
     const auto text = dump.str();
     EXPECT_THAT(text, HasSubstr("MatMul \"row\" [1,?,16]: Partial from MatMul \"row\""));
     EXPECT_THAT(text, HasSubstr("# Failed\n[MP][TP] Sharding verification failed at node \"act\" (Swish)"));
+    EXPECT_THAT(text,
+                HasSubstr("Input states:\n  0 [1,?,16]: Partial from MatMul \"row\", a contraction over a split axis"));
     EXPECT_THAT(text, ::testing::Not(HasSubstr("# Verified")));
 }
 
 TEST(TPShardingVerifierTest, RejectsASplitModelOutput) {
     auto x = input();
-    OV_EXPECT_THROW(
-        verify({column(x)}, {x}),
-        ov::Exception,
-        AllOf(HasSubstr("a model output must be Replicated"), HasSubstr("Split(axis 2 r0:[0,16) r1:[16,32))")));
+    OV_EXPECT_THROW(verify({column(x)}, {x}), ov::Exception, HasSubstr("a model output must be Replicated"));
 }
 
 TEST(TPShardingVerifierTest, RejectsARowParallelRoleWithoutAPartialSum) {

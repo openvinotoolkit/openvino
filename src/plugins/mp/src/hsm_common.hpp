@@ -149,9 +149,7 @@ inline void write_string(std::ostream& s, const std::string& v, uint32_t max_len
     OPENVINO_ASSERT(v.size() <= max_length,
                     "[MP] cannot export '",
                     v.substr(0, 64),
-                    "...' (",
-                    v.size(),
-                    " bytes): an MP compiled blob holds strings of at most ",
+                    "...': an MP compiled blob holds strings of at most ",
                     max_length,
                     " bytes");
     write_trivial<uint32_t>(s, static_cast<uint32_t>(v.size()));
@@ -160,16 +158,13 @@ inline void write_string(std::ostream& s, const std::string& v, uint32_t max_len
 
 /// A count the reader bounds by `max`, refused here for the same reason as a long string.
 inline void write_count(std::ostream& s, std::size_t count, uint32_t max, const char* what) {
-    OPENVINO_ASSERT(count <= max, "[MP] cannot export ", count, " ", what, ": an MP compiled blob holds at most ", max);
+    OPENVINO_ASSERT(count <= max, "[MP] cannot export ", what, ": an MP compiled blob holds at most ", max);
     write_trivial<uint32_t>(s, static_cast<uint32_t>(count));
 }
 
 inline std::string read_string(std::istream& s, uint32_t max_length = max_device_name_length) {
     const auto length = read_trivial<uint32_t>(s);
-    OPENVINO_ASSERT(length <= max_length,
-                    "[MP] compiled blob declares a string of ",
-                    length,
-                    " bytes, which is not plausible; the cache entry is corrupted");
+    OPENVINO_ASSERT(length <= max_length, "[MP] Cannot import compiled blob: implausible string length");
     std::string v(length, '\0');
     s.read(v.data(), static_cast<std::streamsize>(length));
     OPENVINO_ASSERT(s.gcount() == static_cast<std::streamsize>(length), "[MP] truncated compiled blob");
@@ -212,10 +207,7 @@ inline Port read_port(std::istream& s) {
     port.type = ov::element::Type(read_string(s));
     port.shape = ov::PartialShape(read_string(s, max_variable_id_length));
     const auto num_names = read_trivial<uint32_t>(s);
-    OPENVINO_ASSERT(num_names <= max_port_names,
-                    "[MP] compiled blob declares a port with ",
-                    num_names,
-                    " names, which is not plausible; the cache entry is corrupted");
+    OPENVINO_ASSERT(num_names <= max_port_names, "[MP] Cannot import compiled blob: implausible number of port names");
     // Inserted as an lvalue: an rvalue std::string into an unordered_set trips a GCC LTO false positive.
     std::string name;
     for (uint32_t i = 0; i < num_names; ++i) {

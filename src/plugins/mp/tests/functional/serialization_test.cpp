@@ -96,6 +96,17 @@ std::string write_blob(const std::vector<BlobSection>& sections) {
     return stream.str();
 }
 
+/// A stream that cannot be repositioned, like a pipe.
+class UnseekableBuffer : public std::stringbuf {
+protected:
+    pos_type seekoff(off_type, std::ios_base::seekdir, std::ios_base::openmode) override {
+        return pos_type(off_type(-1));
+    }
+    pos_type seekpos(pos_type, std::ios_base::openmode) override {
+        return pos_type(off_type(-1));
+    }
+};
+
 class MPSerializationTest : public ::testing::Test {
 protected:
     void SetUp() override {
@@ -367,7 +378,9 @@ TEST_F(MPSerializationTest, ImportRejectsMismatchedTopology) {
     std::stringstream blob;
     core.compile_model(model, mp_device(world_size), tp_config()).export_model(blob);
 
-    EXPECT_THROW(core.import_model(blob, mp_device(3)), ov::Exception);
+    OV_EXPECT_THROW(core.import_model(blob, mp_device(3)),
+                    ov::Exception,
+                    ::testing::HasSubstr("compiled blob was produced for " + rank_device(0) + "," + rank_device(1)));
 }
 
 // The blob fixes the parallelism; an import may restate it but not ask for another one.
@@ -384,7 +397,28 @@ TEST_F(MPSerializationTest, ImportRejectsADifferentParallelism) {
 TEST_F(MPSerializationTest, ImportRejectsForeignBlob) {
     std::stringstream blob;
     blob << "this is not an MP blob, not even close";
-    EXPECT_THROW(core.import_model(blob, mp_device(world_size), tp_config()), ov::Exception);
+    OV_EXPECT_THROW(core.import_model(blob, mp_device(world_size), tp_config()),
+                    ov::Exception,
+                    ::testing::HasSubstr("the stream does not hold an MP compiled blob"));
+    ov::Tensor tensor(ov::element::u8, ov::Shape{64});
+    std::memset(tensor.data(), 0, tensor.get_byte_size());
+    OV_EXPECT_THROW(core.import_model(tensor, mp_device(world_size), tp_config()),
+                    ov::Exception,
+                    ::testing::HasSubstr("the tensor does not hold an MP compiled blob"));
+}
+
+// The blob is written with its manifest at the end and read back from where it starts: a pipe will not do.
+TEST_F(MPSerializationTest, ImportAndExportNeedASeekableStream) {
+    UnseekableBuffer buffer;
+    std::ostream out{&buffer};
+    OV_EXPECT_THROW(
+        core.compile_model(make_transformer_block(BlockConfig{}), mp_device(world_size), tp_config()).export_model(out),
+        ov::Exception,
+        ::testing::HasSubstr("export_model needs a seekable stream"));
+    std::istream in{&buffer};
+    OV_EXPECT_THROW(core.import_model(in, mp_device(world_size), tp_config()),
+                    ov::Exception,
+                    ::testing::HasSubstr("import_model needs a seekable stream"));
 }
 
 // A name longer than an import reads back is refused on export rather than written into a blob that would
@@ -396,7 +430,7 @@ TEST_F(MPSerializationTest, ExportRefusesWhatTheImportWouldReject) {
     std::stringstream blob;
     OV_EXPECT_THROW(core.compile_model(model, mp_device(world_size), tp_config()).export_model(blob),
                     ov::Exception,
-                    ::testing::HasSubstr("(5000 bytes): an MP compiled blob holds strings of at most 4096 bytes"));
+                    ::testing::HasSubstr("...': an MP compiled blob holds strings of at most 4096 bytes"));
 
     core.set_property(ov::cache_dir(cache_dir()));
     core.compile_model(model, mp_device(world_size), tp_config());
@@ -536,7 +570,17 @@ TEST_F(MPSerializationTest, ImportSkipsUnknownSectionsButNotMissingOnes) {
     std::stringstream without_rank(write_blob(reduced));
     OV_EXPECT_THROW(core.import_model(without_rank, mp_device(world_size), tp_config()),
                     ov::Exception,
-                    ::testing::HasSubstr("2 ranks declared but 1 rank sections found"));
+                    ::testing::HasSubstr("it does not hold a section for every rank"));
+
+    auto emptied = sections;
+    for (auto& section : emptied) {
+        if (is_rank_section(section.entry))
+            section.payload.clear();
+    }
+    std::stringstream with_empty_rank(write_blob(emptied));
+    OV_EXPECT_THROW(core.import_model(with_empty_rank, mp_device(world_size), tp_config()),
+                    ov::Exception,
+                    ::testing::HasSubstr("the section of a rank is empty"));
 }
 
 // A property that changes the rank blobs, given for the rank devices only,

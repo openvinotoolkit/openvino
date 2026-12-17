@@ -17,6 +17,9 @@ namespace ov::mp {
 namespace {
 // Page-aligned start and slot size: a mapped blob can hand a rank its section as is.
 constexpr runtime::hsm::SectionAlignment rank_section_alignment{ov::util::min_page_alignment};
+
+// The destination ran out of room or failed to write.
+constexpr const char* kCannotAdd = "[MP] export_model cannot add a section to the blob";
 }  // namespace
 
 HsmWriterHandler::HsmWriterHandler(std::ostream& destination,
@@ -32,9 +35,9 @@ void HsmWriterHandler::handle_section(runtime::hsm::IWriter& writer) const {
     OPENVINO_ASSERT(writer.add_section(hsm::runtime_requirements.device,
                                        hsm::runtime_requirements.tag,
                                        ov::util::as_memory_view(m_runtime_requirements)),
-                    "[MP] Cannot add the runtime requirements section");
+                    kCannotAdd);
     OPENVINO_ASSERT(writer.add_section(hsm::metadata.device, hsm::metadata.tag, ov::util::as_memory_view(m_metadata)),
-                    "[MP] Cannot add the metadata section");
+                    kCannotAdd);
 
     for (size_t rank = 0; rank < m_ranks.size(); ++rank) {
         const runtime::hsm::SectionTagReserved tag{hsm::rank_blob.tag,
@@ -45,8 +48,7 @@ void HsmWriterHandler::handle_section(runtime::hsm::IWriter& writer) const {
         // Unsized: the size is whatever the rank's device plugin writes.
         auto encoder = std::make_shared<hsm::OstreamSectionEncoder>(m_destination, export_rank);
         OPENVINO_ASSERT(writer.add_section(hsm::rank_blob.device, tag, std::move(encoder), rank_section_alignment),
-                        "[MP] Cannot add the section of rank ",
-                        rank);
+                        kCannotAdd);
     }
 }
 

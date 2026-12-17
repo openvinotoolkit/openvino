@@ -93,39 +93,26 @@ void strip_cache_location(ov::AnyMap& forwarded) {
 /// splits a model differently, and only one of them exists so far.
 void check_parallelism(const MPConfig& config) {
     OPENVINO_ASSERT(config.parallelism_chosen(),
-                    "[MP] compile_model needs the kind of parallelism: set ",
-                    ov::mp::parallelism.name(),
-                    ", e.g. ov::mp::parallelism(ov::mp::Parallelism::TENSOR); supported: TENSOR");
+                    "[MP] compile_model needs the kind of parallelism: set MP_PARALLELISM, e.g. "
+                    "ov::mp::parallelism(ov::mp::Parallelism::TENSOR)");
     const auto parallelism = config.get_parallelism();
     OPENVINO_ASSERT(parallelism == Parallelism::TENSOR,
-                    "[MP] ",
-                    ov::mp::parallelism.name(),
-                    " ",
+                    "[MP] MP_PARALLELISM ",
                     parallelism,
                     " is not supported yet; supported: TENSOR");
 }
 
 void reject_linear_attention(const ov::Model& model) {
-    constexpr const char* unsupported = "[MP] does not support models with linear-attention state yet.";
+    constexpr const char* unsupported = "[MP] does not support models with linear-attention state yet: '";
     for (const auto& op : model.get_ops()) {
         const bool linear_attention = ov::is_type_any_of<ov::op::internal::PagedGatedDeltaNet,
                                                          ov::op::internal::PagedCausalConv1D,
                                                          ov::op::internal::PagedSelectiveSSM>(op);
-        OPENVINO_ASSERT(!linear_attention,
-                        unsupported,
-                        " Found ",
-                        op->get_type_name(),
-                        " '",
-                        op->get_friendly_name(),
-                        "'.");
+        OPENVINO_ASSERT(!linear_attention, unsupported, op->get_friendly_name(), "'");
     }
     for (const auto& input : model.inputs()) {
         for (const auto& name : input.get_names()) {
-            OPENVINO_ASSERT(name.find("_state_table.") == std::string::npos,
-                            unsupported,
-                            " Found the state input '",
-                            name,
-                            "'.");
+            OPENVINO_ASSERT(name.find("_state_table.") == std::string::npos, unsupported, name, "'");
         }
     }
 }
@@ -148,11 +135,6 @@ void strip_collectives(const std::shared_ptr<ov::Model>& shard) {
         if (!ov::is_type<ov::op::util::MPCollectiveBase>(node)) {
             continue;
         }
-        OPENVINO_ASSERT(node->get_input_size() == 1 && node->get_output_size() == 1,
-                        "[MP] MP_TP_SHARD_ONLY cannot handle ",
-                        node->get_type_info().name,
-                        ": it does not have exactly one input and one output.");
-
         const auto& in_shape = node->get_input_partial_shape(0);
         const auto& out_shape = node->get_output_partial_shape(0);
         if (out_shape.compatible(in_shape)) {
@@ -161,35 +143,16 @@ void strip_collectives(const std::shared_ptr<ov::Model>& shard) {
             continue;
         }
 
-        // Find the one axis that grew and repeat the input along it.
-        OPENVINO_ASSERT(in_shape.rank().is_static() && out_shape.rank() == in_shape.rank(),
-                        "[MP] MP_TP_SHARD_ONLY cannot widen ",
-                        node->get_type_info().name,
-                        ": ranks differ or are dynamic.");
+        // Only TPGather changes the shape: on rank 0 one axis grows by the number of ranks.
         int64_t axis = -1;
-        int64_t factor = 0;
-        for (int64_t i = 0; i < in_shape.rank().get_length(); ++i) {
-            if (in_shape[i] == out_shape[i]) {
-                continue;
+        if (out_shape.rank() == in_shape.rank()) {
+            for (int64_t i = 0; i < in_shape.rank().get_length(); ++i) {
+                if (in_shape[i] != out_shape[i])
+                    axis = i;
             }
-            OPENVINO_ASSERT(axis < 0 && in_shape[i].is_static() && out_shape[i].is_static() &&
-                                out_shape[i].get_length() % in_shape[i].get_length() == 0,
-                            "[MP] MP_TP_SHARD_ONLY cannot widen ",
-                            node->get_type_info().name,
-                            ": expected exactly one axis to grow by a whole factor, got ",
-                            in_shape,
-                            " -> ",
-                            out_shape);
-            axis = i;
-            factor = out_shape[i].get_length() / in_shape[i].get_length();
         }
-        OPENVINO_ASSERT(axis >= 0,
-                        "[MP] MP_TP_SHARD_ONLY: ",
-                        node->get_type_info().name,
-                        " changes shape but no axis grew: ",
-                        in_shape,
-                        " -> ",
-                        out_shape);
+        OPENVINO_ASSERT(axis >= 0, "[MP] MP_TP_SHARD_ONLY cannot widen '", node->get_friendly_name(), "'");
+        const auto factor = out_shape[axis].get_length() / in_shape[axis].get_length();
 
         ov::OutputVector copies(static_cast<std::size_t>(factor), node->input_value(0));
         auto concat = std::make_shared<ov::op::v0::Concat>(copies, axis);
@@ -365,11 +328,9 @@ void Plugin::check_collective_support(const std::vector<std::string>& device_nam
     OV_ITT_SCOPED_TASK_BASE(itt::domains::mp_plugin, "MP::check_collective_support");
     const auto type = MPConfig::device_type(device_names);
     const auto internal = get_core()->get_property(type, ov::internal::supported_properties);
-    OPENVINO_ASSERT(ov::util::contains(internal, ov::mp::internal::communication_support.name()) &&
-                        ov::util::contains(internal, ov::mp::internal::communication_backends.name()),
-                    "[MP] the ",
-                    type,
-                    " plugin does not support model-parallel collectives");
+    const bool collectives = ov::util::contains(internal, ov::mp::internal::communication_support.name()) &&
+                             ov::util::contains(internal, ov::mp::internal::communication_backends.name());
+    OPENVINO_ASSERT(collectives, "[MP] the ", type, " plugin does not support model-parallel collectives");
 
     // The device plugin decides what it can serve, distinct devices included.
     const ov::AnyMap group{{ov::mp::internal::device_group.name(), device_names}};
@@ -415,15 +376,11 @@ void Plugin::check_rank_memory(const ov::Model& analyzed,
                                 ->get_property(device_names[rank], ov::mp::internal::device_memory.name(), {})
                                 .as<ov::mp::internal::DeviceMemory>();
         OPENVINO_ASSERT(staging <= memory.max_allocation,
-                        "[MP] ",
-                        ov::mp::communication_buffer_size.name(),
-                        " of ",
+                        "[MP] MP_COMMUNICATION_BUFFER_SIZE of ",
                         staging,
                         " bytes is more than ",
                         device_names[rank],
-                        " allocates at once (",
-                        memory.max_allocation,
-                        " bytes)");
+                        " allocates at once");
         const uint64_t free = memory.total > memory.used ? memory.total - memory.used : 0;
         min_free = std::min(min_free, free);
         MP_LOG_INFO << "[MP] Rank " << rank << what << ": at least " << gib(weights.per_rank[rank]) << ", "
@@ -449,13 +406,8 @@ void Plugin::check_rank_memory(const ov::Model& analyzed,
                    shard_degree,
                    " devices: ",
                    failure.str(),
-                   ". Every rank keeps ",
-                   gib(weights.replicated),
-                   " of the weights whole and a share of the other ",
-                   gib(weights.split),
                    "; ",
-                   advice.str(),
-                   ".");
+                   advice.str());
 }
 
 ov::element::Type Plugin::constant_precision(const std::string& device, const ov::AnyMap& rank_config) const {
@@ -744,11 +696,7 @@ std::shared_ptr<ov::ICompiledModel> Plugin::import_container(const ov::runtime::
     sections.check_structure();
     auto metadata = read_hsm_metadata(sections.metadata());
     OPENVINO_ASSERT(sections.rank_count() == metadata.world_size,
-                    "[MP] Cannot import compiled blob: ",
-                    metadata.world_size,
-                    " ranks declared but ",
-                    sections.rank_count(),
-                    " rank sections found");
+                    "[MP] Cannot import compiled blob: it does not hold a section for every rank");
 
     MPConfig cfg;
     ov::AnyMap config;
@@ -765,14 +713,12 @@ std::shared_ptr<ov::ICompiledModel> Plugin::import_container(const ov::runtime::
     const auto requested_devices = cfg.requested_device_names();
     OPENVINO_ASSERT(requested_devices.empty() || requested_devices == metadata.device_names,
                     "[MP] compiled blob was produced for ",
-                    ov::Any(metadata.device_names).as<std::string>(),
+                    ov::util::join(metadata.device_names, ","),
                     " but ",
-                    ov::Any(requested_devices).as<std::string>(),
+                    ov::util::join(requested_devices, ","),
                     " was requested");
     OPENVINO_ASSERT(!cfg.parallelism_chosen() || cfg.get_parallelism() == metadata.parallelism,
-                    "[MP] compiled blob was produced for ",
-                    ov::mp::parallelism.name(),
-                    " ",
+                    "[MP] compiled blob was produced for MP_PARALLELISM ",
                     metadata.parallelism,
                     " but ",
                     cfg.get_parallelism(),
@@ -785,7 +731,7 @@ std::shared_ptr<ov::ICompiledModel> Plugin::import_container(const ov::runtime::
     std::vector<ov::SoPtr<ov::ICompiledModel>> rank_compiled(metadata.world_size);
     for (uint32_t rank = 0; rank < metadata.world_size; ++rank) {
         const auto& section = sections.rank(rank);
-        OPENVINO_ASSERT(section.size() != 0, "[MP] compiled blob has an empty payload for rank ", rank);
+        OPENVINO_ASSERT(section.size() != 0, "[MP] Cannot import compiled blob: the section of a rank is empty");
         if (container && device_imports_tensor(get_core(), metadata.device_names[rank])) {
             // A view of the mapped container: the rank blob is not copied before its device reads it.
             rank_compiled[rank] =
@@ -796,11 +742,9 @@ std::shared_ptr<ov::ICompiledModel> Plugin::import_container(const ov::runtime::
             rank_compiled[rank] = get_core()->import_model(payload, rank_contexts[rank], config);
         }
         OPENVINO_ASSERT(rank_compiled[rank],
-                        "[MP] the device plugin refused the cached blob of rank ",
-                        rank,
-                        " on ",
+                        "[MP] ",
                         metadata.device_names[rank],
-                        "; it was compiled with a different cache mode");
+                        " refused the cached blob of its rank: it was compiled with a different cache mode");
     }
 
     // No IR here: the user model was consumed at compile time and is not part

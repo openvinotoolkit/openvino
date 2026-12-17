@@ -218,6 +218,20 @@ TEST_F(MPOptionsOnDevicesTest, ResetStateStartsEveryRankOver) {
     EXPECT_NE(std::memcmp(alone.data(), after_prompt.data(), alone.get_byte_size()), 0);
 }
 
+// A state the ranks split by KV head is set whole, with all of its KV heads.
+TEST_F(MPOptionsOnDevicesTest, RejectsAStateOfOtherKvHeads) {
+    BlockConfig config;
+    config.stateful = true;
+    auto request = core.compile_model(make_transformer_block(config), mp_device(world_size), tensor_parallel())
+                       .create_infer_request();
+    const ov::Tensor half(ov::element::f32, {1, config.num_kv_heads / 2, 4, config.head_dim});
+    for (auto& state : request.query_state()) {
+        OV_EXPECT_THROW(state.set_state(half),
+                        ov::Exception,
+                        ::testing::HasSubstr("takes a tensor of all its KV heads"));
+    }
+}
+
 TEST_F(MPOptionsOnDevicesTest, AWholeVocabularyProjectionGivesTheSameLogits) {
     const BlockConfig config;
     const auto model = make_block_with_lm_head(config, 768);

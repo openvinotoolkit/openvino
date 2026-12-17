@@ -114,7 +114,7 @@ public:
     bool operator==(const ProjectionRole& other) const;
 };
 
-/// Sets the annotation; throws naming both blocks when the node already has a different one.
+/// Sets the annotation; throws when the node already has a different one.
 void set_shard(const std::shared_ptr<ov::Node>& node, const ShardAnnotation& annotation);
 void set_role(const std::shared_ptr<ov::Node>& node, const ProjectionRole& role);
 
@@ -136,8 +136,8 @@ struct Range {
 
 /// The ranges of `rank`, one per segment, offsets relative to the whole dimension.
 ///
-/// Each segment is split in whole units, the same number for every share; a split
-/// that does not divide evenly throws.
+/// Each segment is split in whole units, the same number for every share; the block passes only annotate
+/// segments that divide evenly.
 std::vector<Range> rank_ranges(const std::vector<Segment>& segments, uint32_t rank, uint32_t world_size);
 
 /// Total length of `rank`'s ranges.

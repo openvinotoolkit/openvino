@@ -24,11 +24,14 @@
 #include <numeric>
 #include <set>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "common_test_utils/ov_tensor_utils.hpp"
+#include "common_test_utils/test_assertions.hpp"
 #include "openvino/runtime/attention_cache.hpp"
 #include "openvino/runtime/core.hpp"
+#include "openvino/runtime/internal_properties.hpp"
 #include "openvino/runtime/mp/collective_contract.hpp"
 #include "rank_devices.hpp"
 #include "tp_test_models.hpp"
@@ -213,6 +216,9 @@ TEST_F(TPPagedAttentionTest, OffersTheCacheOnlyForPagedAttentionModels) {
     stateful.stateful = true;
     auto sdpa = core.compile_model(make_transformer_block(stateful), mp_device(world_size), tp_config());
     EXPECT_FALSE(static_cast<bool>(cache_of(sdpa)));
+    OV_EXPECT_THROW(std::ignore = sdpa.get_property(ov::internal::attention_cache.name()),
+                    ov::Exception,
+                    ::testing::HasSubstr("has no paged-attention cache to hand over"));
 
     // A device that manages no cache reports no internal properties at all.
     EXPECT_FALSE(static_cast<bool>(cache_of(compile_reference(model))));

@@ -22,7 +22,8 @@ namespace ov::mp {
 namespace {
 ov::SoPtr<ov::IRemoteContext> make_context(const std::vector<ov::SoPtr<ov::ICompiledModel>>& rank_compiled,
                                            const std::vector<std::string>& device_names) {
-    OPENVINO_ASSERT(!rank_compiled.empty(), "[MP] compiled model has no ranks");
+    OPENVINO_ASSERT(!rank_compiled.empty() && rank_compiled.size() == device_names.size(),
+                    "[MP] A compiled model needs one rank model per device");
     auto context = rank_compiled.front()->get_context();
     if (!context._so) {
         context._so = rank_compiled.front()._so;
@@ -75,23 +76,9 @@ CompiledModel::CompiledModel(const std::shared_ptr<const ov::Model>& model,
       m_loaded_from_cache(loaded_from_cache),
       m_config(config),
       m_device_locks(std::move(device_keys)) {
-    OPENVINO_ASSERT(!m_rank_compiled.empty(), "[MP] compiled model has no ranks");
-    OPENVINO_ASSERT(m_rank_compiled.size() == m_device_names.size(),
-                    "[MP] ",
-                    m_rank_compiled.size(),
-                    " rank models against ",
-                    m_device_names.size(),
-                    " device names");
     OPENVINO_ASSERT(inputs().size() == m_rank_compiled.front()->inputs().size() &&
                         outputs().size() == m_rank_compiled.front()->outputs().size(),
-                    "[MP] the model has ",
-                    inputs().size(),
-                    " inputs and ",
-                    outputs().size(),
-                    " outputs, its ranks ",
-                    m_rank_compiled.front()->inputs().size(),
-                    " and ",
-                    m_rank_compiled.front()->outputs().size());
+                    "[MP] The ports of the model do not match those of its rank models");
 
     m_cache_controller = CacheController::create(m_rank_compiled, m_device_names, plugin->get_core(), m_state_replicas);
 }
@@ -139,7 +126,6 @@ void CompiledModel::export_model(std::ostream& stream) const {
 }
 
 std::shared_ptr<const ov::Model> CompiledModel::get_runtime_model() const {
-    OPENVINO_ASSERT(!m_rank_compiled.empty(), "[MP] No compiled models");
     return m_rank_compiled[0]->get_runtime_model();
 }
 
