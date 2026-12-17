@@ -53,7 +53,14 @@ class TRANSFORMATIONS_API StackedWeightedSumToMatMul;
  *  └─────────────┘ └─────────────┘ └─────────────┘
  *      [d...]          [d...]          [d...]
  *
- * W_k: constant [n, 1, ..., 1]; the output of a sum is [d...], or [1, d...] with keep_dims
+ * Applicability conditions:
+ * - Data is a floating-point tensor (f32, f16, or bf16) with static rank and static non-zero first dimension n > 0
+ *   (remaining dimensions d... may be dynamic).
+ * - Each W_k has a static shape, lies on a constant path (e.g. a Constant or constant-derived/dequantization subgraph),
+ *   and provides either one value per part ([n, 1, ..., 1] matching Data's rank) or a single broadcast value (scalar or
+ *   all-ones shape with rank <= rank(Data)).
+ * - Each Multiply has a single consumer (its ReduceSum over axis 0); the output of a sum is [d...], or [1, d...] with
+ *   keep_dims = true.
  *
  * It is a ModelPass because all the weighted sums of a stack are collected before one MatMul replaces them.
  */

@@ -435,3 +435,18 @@ TEST_F(StackedWeightedSumToMatMulTest, DynamicFirstDimNotTransformed) {
         OutputVector{make_weighted_sum(stack, op::v0::Constant::create(element::f32, {}, {0.5f}))},
         ParameterVector{stack});
 }
+
+// A zero-length stacking axis would flatten to [0, 1] via [0, -1], mismatching the final Reshape
+TEST_F(StackedWeightedSumToMatMulTest, ZeroLengthStackNotTransformed) {
+    auto stack = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{0, 3});
+    model = std::make_shared<Model>(
+        OutputVector{make_weighted_sum(stack, op::v0::Constant::create(element::f32, {}, {0.5f}))},
+        ParameterVector{stack});
+}
+
+// Lower-rank weights [3] on a [3, 3] stack broadcast along columns, not along the stacking axis
+TEST_F(StackedWeightedSumToMatMulTest, LowerRankWeightsNotTransformed) {
+    auto stack = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{3, 3});
+    auto weights = op::v0::Constant::create(element::f32, {3}, {1.f, 2.f, 3.f});
+    model = std::make_shared<Model>(OutputVector{make_weighted_sum(stack, weights)}, ParameterVector{stack});
+}

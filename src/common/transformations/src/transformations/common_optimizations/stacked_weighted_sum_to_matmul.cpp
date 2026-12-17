@@ -87,7 +87,8 @@ bool StackedWeightedSumToMatMul::run_on_model(const std::shared_ptr<ov::Model>& 
         const auto stack_rank = stack.get_partial_shape().size();
         const auto n = static_cast<size_t>(stack.get_partial_shape()[0].get_length());
         const bool per_part = weights_shape.size() == stack_rank && weights_shape[0] == n;
-        if (weights_shape.size() > stack_rank || ov::shape_size(weights_shape) != (per_part ? n : size_t{1})) {
+        if (n == 0 || weights_shape.size() > stack_rank ||
+            ov::shape_size(weights_shape) != (per_part ? n : size_t{1})) {
             continue;
         }
         const auto [it, inserted] = stack_index.emplace(stack, stacks.size());
