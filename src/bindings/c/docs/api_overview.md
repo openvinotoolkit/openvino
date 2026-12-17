@@ -1180,7 +1180,7 @@ This struct provides an interface to infer requests of `ov_compiled_model_t` and
   -  Return value: Status code of the operation: OK(0) for success.
 
 - `ov_status_e ov_tensor_get_strides(const ov_tensor_t* tensor, ov_shape_t* strides)`
-  - Description: Get strides for tensor, in bytes.
+  - Description: Get strides for tensor, in bytes. For sub-byte element types (e.g. `u4`, `i4`, `u1`) elements are packed, so the last entry is a placeholder (1) and must not be used to address elements; e.g. a `u4` tensor of shape `{2, 8}` gives `{4, 1}`. Sub-byte tensors whose innermost dimension is not a whole number of bytes (e.g. `u4` of shape `{2, 3}`), and element types whose bit width does not divide a byte, have no byte strides and an error is returned.
   - Parameters:
     - `tensor` - A point to ov_tensor_t
     - `strides` - Tensor strides in bytes, one per dimension. Release it with `ov_shape_free`.

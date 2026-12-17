@@ -166,21 +166,52 @@ TEST_P(ov_tensor_create_test, get_tensor_shape) {
 TEST_P(ov_tensor_create_test, get_tensor_strides) {
     ov_element_type_e type = GetParam();
     ov_shape_t strides_res = {0, nullptr};
-    const size_t type_bits = GET_ELEMENT_TYPE_SIZE(type);
+    const int64_t type_bits = static_cast<int64_t>(GET_ELEMENT_TYPE_SIZE(type));
     OV_EXPECT_OK(ov_tensor_get_strides(tensor, &strides_res));
     ASSERT_EQ(shape.rank, strides_res.rank);
-    if (type_bits < 8) {
-        ov_shape_free(&strides_res);
-        return;
-    }
-    int64_t expected = static_cast<int64_t>(type_bits / 8);
-    for (int64_t i = shape.rank - 1; i >= 0; --i) {
+    const int64_t last = shape.rank - 1;
+    // The last entry of a sub-byte tensor is a placeholder; its row stride is the packed byte count of a row.
+    const bool is_sub_byte = type_bits < 8;
+    EXPECT_EQ(is_sub_byte ? 1 : type_bits / 8, strides_res.dims[last]);
+    int64_t expected = is_sub_byte ? shape.dims[last] * type_bits / 8 : strides_res.dims[last] * shape.dims[last];
+    for (int64_t i = last - 1; i >= 0; --i) {
         EXPECT_EQ(expected, strides_res.dims[i]);
         expected *= shape.dims[i];
     }
     ov_shape_free(&strides_res);
     OV_EXPECT_NOT_OK(ov_tensor_get_strides(nullptr, &strides_res));
     OV_EXPECT_NOT_OK(ov_tensor_get_strides(tensor, nullptr));
+}
+
+TEST(ov_tensor, get_strides_sub_byte_packed) {
+    const int64_t dims[2] = {2, 8};
+    ov_shape_t shape = {0, nullptr};
+    ASSERT_EQ(ov_status_e::OK, ov_shape_create(2, dims, &shape));
+    ov_tensor_t* tensor = nullptr;
+    OV_ASSERT_OK(ov_tensor_create(ov_element_type_e::U4, shape, &tensor));
+    ov_shape_t strides = {0, nullptr};
+    OV_EXPECT_OK(ov_tensor_get_strides(tensor, &strides));
+    ASSERT_EQ(2, strides.rank);
+    EXPECT_EQ(4, strides.dims[0]);
+    EXPECT_EQ(1, strides.dims[1]);
+    ov_shape_free(&strides);
+    ov_tensor_free(tensor);
+    ov_shape_free(&shape);
+}
+
+TEST(ov_tensor, get_strides_sub_byte_unaligned_row) {
+    const int64_t dims[2] = {2, 3};
+    ov_shape_t shape = {0, nullptr};
+    ASSERT_EQ(ov_status_e::OK, ov_shape_create(2, dims, &shape));
+    for (const auto type : {ov_element_type_e::U4, ov_element_type_e::I4, ov_element_type_e::U1}) {
+        ov_tensor_t* tensor = nullptr;
+        OV_ASSERT_OK(ov_tensor_create(type, shape, &tensor));
+        ov_shape_t strides = {0, nullptr};
+        OV_EXPECT_NOT_OK(ov_tensor_get_strides(tensor, &strides));
+        ov_shape_free(&strides);
+        ov_tensor_free(tensor);
+    }
+    ov_shape_free(&shape);
 }
 
 TEST_P(ov_tensor_create_test, set_tensor_shape) {
