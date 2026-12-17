@@ -64,7 +64,7 @@
 #include "to_string_utils.h"
 
 #ifdef ENABLE_ONEDNN_FOR_GPU
-#include <oneapi/dnnl/dnnl.hpp>
+#    include <oneapi/dnnl/dnnl.hpp>
 #endif
 
 using namespace cldnn;
@@ -130,7 +130,7 @@ std::pair<std::shared_ptr<reorder>, bool> reorder_factory::get_reorder(primitive
         return std::make_pair(nullptr, true);
     }
 
-    reorder_cache_key ckey{ src_id + "." + std::to_string(src_port), out_layout };
+    reorder_cache_key ckey{src_id + "." + std::to_string(src_port), out_layout};
     auto itr = _cached_reorders.find(ckey);
     if (itr != _cached_reorders.end()) {
         return std::make_pair(itr->second, true);
@@ -146,14 +146,11 @@ std::pair<std::shared_ptr<reorder>, bool> reorder_factory::get_reorder(primitive
     return std::make_pair(reorder, false);
 }
 
-std::pair<std::shared_ptr<reorder>, bool> reorder_factory::get_reorder(primitive_id src_id,
-                                                                       const layout& in_layout,
-                                                                       const layout& out_layout) {
+std::pair<std::shared_ptr<reorder>, bool> reorder_factory::get_reorder(primitive_id src_id, const layout& in_layout, const layout& out_layout) {
     return get_reorder(src_id, 0, in_layout, out_layout);
 }
 
-std::pair<std::shared_ptr<primitive>, bool> reorder_factory::get_weights_reorder(primitive_id input_id,
-                                                                                 std::shared_ptr<WeightsReorderParams> reorder_params) {
+std::pair<std::shared_ptr<primitive>, bool> reorder_factory::get_weights_reorder(primitive_id input_id, std::shared_ptr<WeightsReorderParams> reorder_params) {
     OPENVINO_ASSERT(reorder_params != nullptr, "[GPU] WeightsReorderParams is not initialized.");
 
     reorder_cache_key ckey{input_id, reorder_params->get_output_layout(), reorder_params->should_be_transposed()};
@@ -208,7 +205,9 @@ bool layout_optimizer::is_format_supported(program_node& node, format::type fmt)
         return _forcing_map.at(node.id()).first == fmt;
     }
 
-    return test_format<bool>(node, fmt, [](program_node& n) { return n.type()->has_impl_for(n); });
+    return test_format<bool>(node, fmt, [](program_node& n) {
+        return n.type()->has_impl_for(n);
+    });
 }
 
 bool layout_optimizer::can_fuse_reorder(program_node& prev, program_node& next, format fmt_prev, format fmt_next) {
@@ -297,7 +296,7 @@ bool layout_optimizer::can_fuse_reorder(program_node& prev, program_node& next, 
 
     // Check whether the reorder between prev and next is the first input of next.
     auto is_input_reorder = [](program_node& prev, program_node& next) {
-        auto found_reorder = std::find_if(next.get_dependencies().begin(), next.get_dependencies().end(), [](const std::pair<program_node*, int32_t>& dep){
+        auto found_reorder = std::find_if(next.get_dependencies().begin(), next.get_dependencies().end(), [](const std::pair<program_node*, int32_t>& dep) {
             return dep.first->is_type<reorder>();
         });
         // if there is no reorder between prev and next, it returns true.
@@ -463,8 +462,7 @@ bool layout_optimizer::can_fuse_reorder_to_prev(program_node& prev, reorder_node
     // A Convert from floating point to an integral type (reorder in truncate mode) truncates toward zero and wraps
     // out-of-range values. Except for select, whose kernel converts the same way, a previous node storing the
     // integral type directly converts in its own way (e.g. saturates), so keep such a reorder.
-    if (node.get_primitive()->truncate && is_fp_to_int(prev.get_output_layout().data_type, node.get_output_layout().data_type) &&
-        !prev.is_type<select>()) {
+    if (node.get_primitive()->truncate && is_fp_to_int(prev.get_output_layout().data_type, node.get_output_layout().data_type) && !prev.is_type<select>()) {
         return false;
     }
     // Once a node stores the truncated integral value of its floating-point result, another type conversion fused into
@@ -472,8 +470,7 @@ bool layout_optimizer::can_fuse_reorder_to_prev(program_node& prev, reorder_node
     // chain shrinking keeps fp -> int -> fp reorders for the same reason.
     const auto& prev_fused_prims = prev.get_fused_primitives();
     const bool prev_truncates = std::any_of(prev_fused_prims.begin(), prev_fused_prims.end(), [&](const fused_primitive_desc& fd) {
-        return fd.is_type<reorder>() && fd.typed_desc<reorder>()->truncate &&
-               is_fp_to_int(fd.input_layout.data_type, fd.get_output_layout().data_type);
+        return fd.is_type<reorder>() && fd.typed_desc<reorder>()->truncate && is_fp_to_int(fd.input_layout.data_type, fd.get_output_layout().data_type);
     });
     if (prev_truncates && prev.get_output_layout().data_type != node.get_output_layout().data_type) {
         return false;
@@ -509,8 +506,8 @@ bool layout_optimizer::can_fuse_reorder_to_prev(program_node& prev, reorder_node
         // reorders in the body network)
         !node.get_program().is_body_program() && !prev.is_in_shape_of_subgraph() && prev.get_preferred_impl_type() != cldnn::impl_types::cpu) {
         // case for truncate mode
-        if ((prev.is_type<mvn>() || prev.is_type<concatenation>() || prev.is_type<gather>() || prev.is_type<broadcast>() ||
-            prev.is_type<select>() || prev.is_type<eltwise>() || prev.is_type<rms>()) &&
+        if ((prev.is_type<mvn>() || prev.is_type<concatenation>() || prev.is_type<gather>() || prev.is_type<broadcast>() || prev.is_type<select>() ||
+             prev.is_type<eltwise>() || prev.is_type<rms>()) &&
             node.is_type_conversion_only()) {
             return true;
         }
@@ -518,18 +515,16 @@ bool layout_optimizer::can_fuse_reorder_to_prev(program_node& prev, reorder_node
         // case for precision-change in onednn FC
         auto prev_layout = prev.get_output_layout();
         auto output_layout = node.get_output_layout();
-        if (prev.is_type<fully_connected>() && (prev.get_preferred_impl_type() == cldnn::impl_types::onednn) &&
-            node.only_precision_changed() && node.is_simple_reorder() && !output_layout.data_padding &&
-            !data_type_traits::is_i8_u8(prev_layout.data_type) && !data_type_traits::is_i8_u8(output_layout.data_type)) {
+        if (prev.is_type<fully_connected>() && (prev.get_preferred_impl_type() == cldnn::impl_types::onednn) && node.only_precision_changed() &&
+            node.is_simple_reorder() && !output_layout.data_padding && !data_type_traits::is_i8_u8(prev_layout.data_type) &&
+            !data_type_traits::is_i8_u8(output_layout.data_type)) {
             return true;
         }
     }
 
     bool is_dynamic = false;
     if (prev.is_dynamic() || (!node.get_users().empty() && node.get_users().front()->is_dynamic())) {
-        if (!prev.is_type<permute>() &&
-            !prev.is_type<group_normalization>() &&
-            !prev.is_type<mvn>()) {
+        if (!prev.is_type<permute>() && !prev.is_type<group_normalization>() && !prev.is_type<mvn>()) {
             return false;
         }
         is_dynamic = true;
@@ -594,8 +589,7 @@ bool layout_optimizer::can_fuse_reorder_to_prev(program_node& prev, reorder_node
 
     if (prev.is_type<permute>()) {
         if (is_dynamic) {
-            return !prev.has_fused_primitives() &&
-                fmt_prev == format::bfyx && fmt_next == format::b_fs_yx_fsv16;
+            return !prev.has_fused_primitives() && fmt_prev == format::bfyx && fmt_next == format::b_fs_yx_fsv16;
         }
         if (fmt_prev == format::b_fs_yx_fsv32 && fmt_next == format::byxf) {
             return true;
@@ -607,15 +601,14 @@ bool layout_optimizer::can_fuse_reorder_to_prev(program_node& prev, reorder_node
             permute_order.back() != 1 && (!prev.as<permute>().is_rotating_except_batch())) {
             return false;
         }
-            // permute kernel doesn't support reorder fusion for ranks > 6
+        // permute kernel doesn't support reorder fusion for ranks > 6
         if (fmt_prev.dimension() > 6 || fmt_next.dimension() > 6) {
             return false;
         }
 
-            // Skip reorder fusing to permute when allow_new_shape_infer is True and input and output rank is different
-            return !allow_new_shape_infer || (fmt_prev.dimension() == fmt_next.dimension());
+        // Skip reorder fusing to permute when allow_new_shape_infer is True and input and output rank is different
+        return !allow_new_shape_infer || (fmt_prev.dimension() == fmt_next.dimension());
     }
-
 
     // Remove Reorder after convolution if possible.
     if (use_onednn_impls) {
@@ -633,10 +626,7 @@ bool layout_optimizer::can_fuse_reorder_to_prev(program_node& prev, reorder_node
 }
 
 namespace {
-bool should_use_winograd_2x3_s1(const convolution_node& node,
-                                layout const& input_layout,
-                                layout const& weights_layout,
-                                bool output_size_handling_enabled) {
+bool should_use_winograd_2x3_s1(const convolution_node& node, const layout& input_layout, const layout& weights_layout, bool output_size_handling_enabled) {
     bool disable_winograd_conv = node.get_program().get_config().get_disable_winograd_convolution();
     if (disable_winograd_conv) {
         return false;
@@ -647,26 +637,31 @@ bool should_use_winograd_2x3_s1(const convolution_node& node,
     if (input_layout.is_dynamic()) {
         return false;
     }
-    return input_layout.data_type == data_types::f16
-        && (!input_layout.is_static() || input_layout.feature() % 64 == 0)  // current algorithm is effective for ifm to be multiply of 64
-        && weights_layout.spatial(0) == 3     // weights have to be 3x3 by definiton
-        && weights_layout.spatial(1) == 3     // weights have to be 3x3 by definition
-        && weights_layout.batch() % 64 == 0  // current algorithm is effective for ofm to be multiply of 64
-        && !any_not_one(prim->stride)               // stride has to be 1x1 by definition
-        && !any_not_one(prim->dilation)             // no support for dilation
-        && prim->padding_begin == prim->padding_end  // symmetric padding only: the kernel derives the output size from padding_begin
-        && std::all_of(prim->padding_begin.begin(), prim->padding_begin.end(), [](auto pad) { return pad >= 0; })  // non-negative: kernel pads are unsigned
-        && !output_size_handling_enabled            // This condition is weird. Need to revise it and replace with something meaningful
-        && (input_layout.count() <= 3000000)        // limit max input size as winograd consumes more memory
-        && (input_layout.count() >= 50000)          // limit min input size as winograd is not effective for small input
-        && (input_layout.spatial(0) >= 8 ||
-            input_layout.spatial(1) >= 8)      // disable winograd for small spatials as perf is poor
-        && prim->groups == 1;                    // disable winograd for groups
+    return input_layout.data_type == data_types::f16 &&
+           (!input_layout.is_static() || input_layout.feature() % 64 == 0)  // current algorithm is effective for ifm to be multiply of 64
+           && weights_layout.spatial(0) == 3                                // weights have to be 3x3 by definiton
+           && weights_layout.spatial(1) == 3                                // weights have to be 3x3 by definition
+           && weights_layout.batch() % 64 == 0                              // current algorithm is effective for ofm to be multiply of 64
+           && !any_not_one(prim->stride)                                    // stride has to be 1x1 by definition
+           && !any_not_one(prim->dilation)                                  // no support for dilation
+           && prim->padding_begin == prim->padding_end                      // symmetric padding only: the kernel derives the output size from padding_begin
+           && std::all_of(prim->padding_begin.begin(),
+                          prim->padding_begin.end(),
+                          [](auto pad) {
+                              return pad >= 0;
+                          })                     // non-negative: kernel pads are unsigned
+           && !output_size_handling_enabled      // This condition is weird. Need to revise it and replace with something meaningful
+           && (input_layout.count() <= 3000000)  // limit max input size as winograd consumes more memory
+           && (input_layout.count() >= 50000)    // limit min input size as winograd is not effective for small input
+           && (input_layout.spatial(0) >= 8 || input_layout.spatial(1) >= 8)  // disable winograd for small spatials as perf is poor
+           && prim->groups == 1;                                              // disable winograd for groups
 }
 }  // namespace
 
 layout_optimizer::layout_optimizer(bool output_size_handling_enabled)
-    : _optimization_attributes(), _output_size_handling_enabled(output_size_handling_enabled), _total_conv(0) {
+    : _optimization_attributes(),
+      _output_size_handling_enabled(output_size_handling_enabled),
+      _total_conv(0) {
     for (const auto& format : optimized_formats) {
         _optimized_conv_count.insert({format, 0});
     }
@@ -685,28 +680,19 @@ bool layout_optimizer::is_depthwise(const convolution_node& node) {
 
 bool layout_optimizer::convolution_bfyx_opt(const layout& output_layout, const layout& weights_layout, std::shared_ptr<const convolution> conv) const {
     // A set of rules that define when bfyx mem format has better performance than yxfb
-    return output_layout.batch() == 16 || output_layout.batch() % 16 != 0 ||
-        output_layout.data_type != data_types::f16 || weights_layout.batch() % 16 != 0 ||
-        ((weights_layout.spatial(0) != 1 || weights_layout.spatial(1) != 1) &&
-          (weights_layout.spatial(0) < 5 || weights_layout.spatial(1) < 5) &&
-          (conv->stride[0] <= 1 || conv->stride[1] <= 1) &&
-          (weights_layout.feature() > 32 || output_layout.spatial(0) >= 224 ||
-           output_layout.spatial(1) >= 224) &&
-          (weights_layout.feature() > 64 || output_layout.spatial(0) >= 112 ||
-           output_layout.spatial(1) >= 112) &&
-          (weights_layout.feature() > 128 || output_layout.spatial(0) >= 56 ||
-           output_layout.spatial(1) >= 56) &&
-          (weights_layout.feature() > 256 || output_layout.spatial(0) >= 28 ||
-           output_layout.spatial(1) >= 28) &&
-          (weights_layout.feature() > 512 || output_layout.spatial(0) >= 14 ||
-           output_layout.spatial(1) >= 14) &&
-          (weights_layout.feature() > 1024 || output_layout.spatial(0) > 7 ||
-           output_layout.spatial(1) > 7)) ||
-        // WA for AgeGender, which has one convolution that is better on yxfb, but due to additonal reorder overall
-        // performance is worse than bfyx
-        (output_layout.spatial(0) == 82 && output_layout.spatial(1) == 82) ||
-        (output_layout.batch() >= 128) ||
-        (_optimization_attributes.bfyx_only_layer != 0);
+    return output_layout.batch() == 16 || output_layout.batch() % 16 != 0 || output_layout.data_type != data_types::f16 || weights_layout.batch() % 16 != 0 ||
+           ((weights_layout.spatial(0) != 1 || weights_layout.spatial(1) != 1) && (weights_layout.spatial(0) < 5 || weights_layout.spatial(1) < 5) &&
+            (conv->stride[0] <= 1 || conv->stride[1] <= 1) &&
+            (weights_layout.feature() > 32 || output_layout.spatial(0) >= 224 || output_layout.spatial(1) >= 224) &&
+            (weights_layout.feature() > 64 || output_layout.spatial(0) >= 112 || output_layout.spatial(1) >= 112) &&
+            (weights_layout.feature() > 128 || output_layout.spatial(0) >= 56 || output_layout.spatial(1) >= 56) &&
+            (weights_layout.feature() > 256 || output_layout.spatial(0) >= 28 || output_layout.spatial(1) >= 28) &&
+            (weights_layout.feature() > 512 || output_layout.spatial(0) >= 14 || output_layout.spatial(1) >= 14) &&
+            (weights_layout.feature() > 1024 || output_layout.spatial(0) > 7 || output_layout.spatial(1) > 7)) ||
+           // WA for AgeGender, which has one convolution that is better on yxfb, but due to additonal reorder overall
+           // performance is worse than bfyx
+           (output_layout.spatial(0) == 82 && output_layout.spatial(1) == 82) || (output_layout.batch() >= 128) ||
+           (_optimization_attributes.bfyx_only_layer != 0);
 }
 
 bool layout_optimizer::convolution_byxf_opt(const layout& input_layout,
@@ -723,18 +709,12 @@ bool layout_optimizer::convolution_byxf_opt(const layout& input_layout,
     }
 
     // A set of rules that define when byxf mem format has better performance
-    return (output_layout.data_type == data_types::f16 && weights_layout.spatial(0) == 1 &&
-        all_ones(conv->dilation) &&
-        !node.get_transposed() &&
-         node.get_groups() == 1 &&
-         (input_layout.is_static() && input_layout.feature() % 32 == 0) &&
-         weights_layout.spatial(1) == 1 && output_layout.feature() % 64 == 0 &&
-         weights_layout.batch() % 64 == 0 &&
-         all_ones(conv->stride) &&
-         all_zeroes(conv->padding_begin) &&
-         all_zeroes(conv->padding_end)) ||
-        // Winograd
-        should_use_winograd_2x3_s1(node, input_layout, weights_layout, _output_size_handling_enabled);
+    return (output_layout.data_type == data_types::f16 && weights_layout.spatial(0) == 1 && all_ones(conv->dilation) && !node.get_transposed() &&
+            node.get_groups() == 1 && (input_layout.is_static() && input_layout.feature() % 32 == 0) && weights_layout.spatial(1) == 1 &&
+            output_layout.feature() % 64 == 0 && weights_layout.batch() % 64 == 0 && all_ones(conv->stride) && all_zeroes(conv->padding_begin) &&
+            all_zeroes(conv->padding_end)) ||
+           // Winograd
+           should_use_winograd_2x3_s1(node, input_layout, weights_layout, _output_size_handling_enabled);
 }
 
 bool layout_optimizer::convolution_b_fs_yx_fsv16_opt(const layout& input_layout,
@@ -743,8 +723,7 @@ bool layout_optimizer::convolution_b_fs_yx_fsv16_opt(const layout& input_layout,
                                                      std::shared_ptr<const convolution> conv,
                                                      bool weak_restrictions) {
     // A set of rules that define when b_fs_yx_fsv16 mem format can be used for int8 case
-    bool i8_dt_case = (input_layout.data_type == data_types::u8 || input_layout.data_type == data_types::i8) &&
-                       weights_layout.data_type == data_types::i8;
+    bool i8_dt_case = (input_layout.data_type == data_types::u8 || input_layout.data_type == data_types::i8) && weights_layout.data_type == data_types::i8;
 
     if (i8_dt_case) {
         auto ks_x = weights_layout.spatial(0);
@@ -766,18 +745,16 @@ bool layout_optimizer::convolution_b_fs_yx_fsv16_opt(const layout& input_layout,
             return true;
         }
         // Check for fsv16 imad kernel
-        return (input_layout.format.dimension() == 4) &&
-               ((in_features_per_group > 8) || (out_features_per_group >= 4));
+        return (input_layout.format.dimension() == 4) && ((in_features_per_group > 8) || (out_features_per_group >= 4));
     }
     // A set of rules that define when b_fs_yx_fsv16 mem format can be used for fp16/fp32 case
     int32_t feature_block_size = 16;
-    bool correct_data_type = (input_layout.data_type == data_types::f16 || input_layout.data_type == data_types::f32) &&
-                             (weights_layout.data_type == input_layout.data_type);
+    bool correct_data_type =
+        (input_layout.data_type == data_types::f16 || input_layout.data_type == data_types::f32) && (weights_layout.data_type == input_layout.data_type);
     bool correct_batch = (input_layout.batch() == 1) || (input_layout.batch() > 1 && input_layout.data_type == data_types::f32);
     bool correct_spatial_dims = input_layout.spatial(2) == 1 && input_layout.spatial(3) == 1;
     int32_t required_feature_num = weak_restrictions ? feature_block_size / 2 : feature_block_size;
-    bool correct_in_feature = (input_layout.feature() >= required_feature_num &&
-                                  output_layout.feature() >= required_feature_num);
+    bool correct_in_feature = (input_layout.feature() >= required_feature_num && output_layout.feature() >= required_feature_num);
     auto in_features_per_group = input_layout.feature() / conv->groups;
     auto out_features_per_group = output_layout.feature() / conv->groups;
     if (!correct_in_feature && input_layout.feature() <= 4 && out_features_per_group >= feature_block_size) {
@@ -801,25 +778,19 @@ bool layout_optimizer::convolution_b_fs_yx_fsv16_opt(const layout& input_layout,
     }
 
     bool depthwise = conv->groups == static_cast<uint32_t>(input_layout.feature());  // depthwise conv
-    bool grouped = ((feature_block_size % out_features_per_group == 0) &&
-                       (feature_block_size % in_features_per_group == 0) &&
-                       (feature_block_size / out_features_per_group > 1) &&
-                       (feature_block_size / in_features_per_group > 1) &&
-                       (out_features_per_group != 1) &&
-                       (in_features_per_group != 1)) ||
-                      ((out_features_per_group % feature_block_size == 0 || feature_block_size % out_features_per_group == 0) &&
-                       (in_features_per_group % feature_block_size == 0));
-    return correct_data_type &&
-        correct_batch &&
-        correct_spatial_dims &&
-        correct_in_feature &&
-        (conv->groups == 1 || depthwise || grouped);
+    bool grouped = ((feature_block_size % out_features_per_group == 0) && (feature_block_size % in_features_per_group == 0) &&
+                    (feature_block_size / out_features_per_group > 1) && (feature_block_size / in_features_per_group > 1) && (out_features_per_group != 1) &&
+                    (in_features_per_group != 1)) ||
+                   ((out_features_per_group % feature_block_size == 0 || feature_block_size % out_features_per_group == 0) &&
+                    (in_features_per_group % feature_block_size == 0));
+    return correct_data_type && correct_batch && correct_spatial_dims && correct_in_feature && (conv->groups == 1 || depthwise || grouped);
 }
 
 static bool has_reorder_before_mvn(const program_node& node, size_t cur_depth, size_t max_depth, uint64_t reorder_size_threshold = 0) {
     // MVN with rank size 3 always requires Reorder and Reshape. Due to this pattern, too many Reorder may occur when used with Convolution,
     // which may cause performance degradation. It stands out in Stable-Diffusion Unet and Decoder.
-    if (cur_depth > max_depth) return false;
+    if (cur_depth > max_depth)
+        return false;
     if (node.is_type<reorder>()) {
         if (node.get_users().size() == 1) {
             const auto* reorder_first_user = node.get_users().front();
@@ -841,7 +812,7 @@ static bool has_reorder_before_mvn(const program_node& node, size_t cur_depth, s
     return res;
 }
 
-bool layout_optimizer::should_select_b_fs_yx_fsv16_layout(convolution_node const& node, layout const& weights_layout) {
+bool layout_optimizer::should_select_b_fs_yx_fsv16_layout(const convolution_node& node, const layout& weights_layout) {
     auto prim = node.get_primitive();
     auto input_layout = node.get_input_layout(0);
     const auto cond_denom = _total_conv > 0 ? 1.0F / static_cast<float>(_total_conv) : 1.0F;
@@ -850,19 +821,19 @@ bool layout_optimizer::should_select_b_fs_yx_fsv16_layout(convolution_node const
 
     auto output_layout = node.calc_output_layout();
 
-    auto current_conv_supports_layout = convolution_b_fs_yx_fsv16_opt(input_layout, output_layout, weights_layout,  prim);
-    auto is_prev_conv_node_supports_layout = node.get_dependency(0).is_type<convolution>() &&
-                                             is_format_optimized(node.get_dependency(0).as<convolution>(), format::b_fs_yx_fsv16);
+    auto current_conv_supports_layout = convolution_b_fs_yx_fsv16_opt(input_layout, output_layout, weights_layout, prim);
+    auto is_prev_conv_node_supports_layout =
+        node.get_dependency(0).is_type<convolution>() && is_format_optimized(node.get_dependency(0).as<convolution>(), format::b_fs_yx_fsv16);
     auto weak_restriction_cond = (partially_support_conv_num - fully_support_conv_num) * cond_denom < 0.15F;
     auto current_conv_partially_supports_layout = convolution_b_fs_yx_fsv16_opt(input_layout, output_layout, weights_layout, prim, true);
     auto may_use_weak_restrictions = is_prev_conv_node_supports_layout || weak_restriction_cond;
 
     return ((((_optimization_attributes.b_fs_yx_fsv16_network) != 0) &&
-            (current_conv_supports_layout || (may_use_weak_restrictions && current_conv_partially_supports_layout))) ||
-           input_layout.format == format::b_fs_yx_fsv16) &&
-           !has_reorder_before_mvn(reinterpret_cast<program_node const&>(node), 0, 3, 8300000);
-            // Decoder in Stable-Diffusion showed planar format Convolution without Reorder is better than
-            // blocked format Convolution in case Reorder is larger than [1, 512, 128, 128].
+             (current_conv_supports_layout || (may_use_weak_restrictions && current_conv_partially_supports_layout))) ||
+            input_layout.format == format::b_fs_yx_fsv16) &&
+           !has_reorder_before_mvn(reinterpret_cast<const program_node&>(node), 0, 3, 8300000);
+    // Decoder in Stable-Diffusion showed planar format Convolution without Reorder is better than
+    // blocked format Convolution in case Reorder is larger than [1, 512, 128, 128].
 }
 
 bool layout_optimizer::convolution_b_fs_zyx_fsv16_opt(const layout& input_layout,
@@ -880,13 +851,12 @@ bool layout_optimizer::convolution_b_fs_zyx_fsv16_opt(const layout& input_layout
         return true;
     }
 
-    bool format_ver = (input_layout.format == format::bfzyx || input_layout.format == format::b_fs_zyx_fsv16 ||
-                      input_layout.format == format::bs_fs_zyx_bsv16_fsv16);
+    bool format_ver =
+        (input_layout.format == format::bfzyx || input_layout.format == format::b_fs_zyx_fsv16 || input_layout.format == format::bs_fs_zyx_bsv16_fsv16);
     bool data_type_ver = input_layout.data_type == data_types::f16 || input_layout.data_type == data_types::f32;
     bool w_layout = weights_layout.data_type == input_layout.data_type;
     bool single_dilation = all_ones(conv->dilation);
-    bool groups_ver = conv->groups == 1 || out_features_per_group % 16 == 0
-        || (conv->groups > 1 && out_features_per_group == 8);
+    bool groups_ver = conv->groups == 1 || out_features_per_group % 16 == 0 || (conv->groups > 1 && out_features_per_group == 8);
 
     return format_ver && data_type_ver && w_layout && single_dilation && groups_ver;
 }
@@ -905,8 +875,8 @@ bool layout_optimizer::convolution_bs_fs_yx_bsv16_fsv16_opt(const layout& input_
     if (int8_sup) {
         correct_batch = input_layout.batch() >= 16;
     }
-    int8_sup &= (input_layout.batch() % 16 == 0 && weights_layout.data_type == data_types::i8 &&
-                 !conv->activations_zero_points.is_valid() && !conv->weights_zero_points.is_valid());
+    int8_sup &= (input_layout.batch() % 16 == 0 && weights_layout.data_type == data_types::i8 && !conv->activations_zero_points.is_valid() &&
+                 !conv->weights_zero_points.is_valid());
     auto ks_x = weights_layout.spatial(0);
     auto ks_y = weights_layout.spatial(1);
     int8_sup &= (input_layout.spatial(2) == 1 && ((ks_x == 1 && ks_y == 1) || (ks_x == 3 && ks_y == 3) || (ks_x == 7 && ks_y == 7)) &&
@@ -926,7 +896,7 @@ bool layout_optimizer::convolution_fs_b_yx_fsv32_opt(const layout& input_layout,
     bool correct_in_feature = input_layout.feature() >= 16;
     bool correct_out_feature = weak_restrictions ? ofm >= 16 : ofm > 16;
     bool dw_conv = static_cast<int>(conv->groups) == input_layout.feature();
-    if (!correct_in_feature && input_layout.feature() == 3 && conv->groups == 1) {   // bfyx with 3 feature -> fs_b_yx_fsv32 case
+    if (!correct_in_feature && input_layout.feature() == 3 && conv->groups == 1) {  // bfyx with 3 feature -> fs_b_yx_fsv32 case
         correct_in_feature = true;
     }
 
@@ -934,12 +904,11 @@ bool layout_optimizer::convolution_fs_b_yx_fsv32_opt(const layout& input_layout,
         return false;
     }
 
-    return (input_layout.format == format::fs_b_yx_fsv32) || (correct_out_feature && correct_in_feature && correct_batch &&
-        (dw_conv || conv->groups == 1) );
+    return (input_layout.format == format::fs_b_yx_fsv32) || (correct_out_feature && correct_in_feature && correct_batch && (dw_conv || conv->groups == 1));
 }
 
-bool layout_optimizer::deconvolution_b_fs_zyx_fsv16_opt(layout const &input_layout,
-                                                        const layout &/*weights_layout*/,
+bool layout_optimizer::deconvolution_b_fs_zyx_fsv16_opt(const layout& input_layout,
+                                                        const layout& /*weights_layout*/,
                                                         std::shared_ptr<const deconvolution> deconv) {
     // A set of rules that define when b_fs_zyx_fsv16 mem format can be used
     if ((input_layout.format == format::bfzyx || input_layout.format == format::b_fs_zyx_fsv16 || input_layout.format == format::bs_fs_zyx_bsv16_fsv16) &&
@@ -947,13 +916,10 @@ bool layout_optimizer::deconvolution_b_fs_zyx_fsv16_opt(layout const &input_layo
         return true;
     }
 
-    return input_layout.format.dimension() == 5 &&
-        (input_layout.data_type == data_types::i8 || input_layout.data_type == data_types::u8);
+    return input_layout.format.dimension() == 5 && (input_layout.data_type == data_types::i8 || input_layout.data_type == data_types::u8);
 }
 
-bool layout_optimizer::deconvolution_b_fs_yx_fsv16_opt(layout const &input_layout,
-                                                       const layout &weights_layout,
-                                                       std::shared_ptr<const deconvolution> deconv) {
+bool layout_optimizer::deconvolution_b_fs_yx_fsv16_opt(const layout& input_layout, const layout& weights_layout, std::shared_ptr<const deconvolution> deconv) {
     // A set of rules that define when b_fs_yx_fsv16 mem format can be used
     if ((input_layout.format == format::bfyx || input_layout.format == format::b_fs_yx_fsv16) &&
         (input_layout.data_type == data_types::f32 || input_layout.data_type == data_types::f16) &&
@@ -961,8 +927,7 @@ bool layout_optimizer::deconvolution_b_fs_yx_fsv16_opt(layout const &input_layou
         return true;
     }
 
-    return input_layout.format.dimension() == 4 &&
-        (input_layout.data_type == data_types::i8 || input_layout.data_type == data_types::u8);
+    return input_layout.format.dimension() == 4 && (input_layout.data_type == data_types::i8 || input_layout.data_type == data_types::u8);
 }
 
 // This function is needed to avoid performance regressions for the convolutions with byxf layout
@@ -992,7 +957,7 @@ static bool is_scale_shift(const eltwise_node& node) {
     return fused_op0.typed_desc<eltwise>()->mode == eltwise_mode::sum;
 }
 
-bool layout_optimizer::users_for_convolution_byxf_opt(program_node const& node, uint32_t depth) {
+bool layout_optimizer::users_for_convolution_byxf_opt(const program_node& node, uint32_t depth) {
     // This function checks if byxf optimization can be applied to the required depth of node's users.
     // Setting depth to 1 will check only node's users, depth = 2 are user's users etc.
     if (depth == 0) {
@@ -1022,7 +987,7 @@ bool layout_optimizer::users_for_convolution_byxf_opt(program_node const& node, 
     });
 }
 
-bool layout_optimizer::deps_for_convolution_byxf_opt(program_node const& node, uint32_t depth) {
+bool layout_optimizer::deps_for_convolution_byxf_opt(const program_node& node, uint32_t depth) {
     // This function checks if requested format is the same for node's users in the required depth.
     // Setting depth to 1 will check only node's dependencies, depth = 2 are dep's dependencies etc.
     if (depth == 0) {
@@ -1037,10 +1002,7 @@ bool layout_optimizer::deps_for_convolution_byxf_opt(program_node const& node, u
 
         if (dep.first->is_type<convolution>()) {
             auto& conv_dep = dep.first->as<convolution>();
-            if (!convolution_byxf_opt(conv_dep.get_input_layout(),
-                                      conv_dep.get_output_layout(),
-                                      conv_dep.weights().get_output_layout(),
-                                      conv_dep)) {
+            if (!convolution_byxf_opt(conv_dep.get_input_layout(), conv_dep.get_output_layout(), conv_dep.weights().get_output_layout(), conv_dep)) {
                 return false;
             }
         } else if ((!dep.first->is_type<pooling>() && !dep.first->is_type<eltwise>()) ||
@@ -1055,7 +1017,7 @@ bool layout_optimizer::deps_for_convolution_byxf_opt(program_node const& node, u
     return true;
 }
 
-format layout_optimizer::imad_case(convolution_node const& node) const {
+format layout_optimizer::imad_case(const convolution_node& node) const {
     auto dims_count = format::dimension(node.get_input_layout().format);
 
     bool is_grouped = node.get_groups() > 1;
@@ -1094,12 +1056,12 @@ bool layout_optimizer::is_mixed_layout(program_node& prev, program_node& next, b
 
     // std::pair<i8_u8_format, float_format>
     std::vector<std::pair<format, format>> supported_list = {
-        { format::b_fs_yx_fsv32, format::b_fs_yx_fsv16 },
-        { format::bs_fs_yx_bsv32_fsv32, format::bs_fs_yx_bsv32_fsv16 },
-        { format::bs_fs_yx_bsv32_fsv32, format::bs_fs_yx_bsv16_fsv16 },
-        { format::b_fs_zyx_fsv32, format::b_fs_zyx_fsv16 },
-        { format::bs_fs_zyx_bsv32_fsv32, format::bs_fs_zyx_bsv32_fsv16 },
-        { format::bs_fs_zyx_bsv32_fsv32, format::bs_fs_zyx_bsv16_fsv16 },
+        {format::b_fs_yx_fsv32, format::b_fs_yx_fsv16},
+        {format::bs_fs_yx_bsv32_fsv32, format::bs_fs_yx_bsv32_fsv16},
+        {format::bs_fs_yx_bsv32_fsv32, format::bs_fs_yx_bsv16_fsv16},
+        {format::b_fs_zyx_fsv32, format::b_fs_zyx_fsv16},
+        {format::bs_fs_zyx_bsv32_fsv32, format::bs_fs_zyx_bsv32_fsv16},
+        {format::bs_fs_zyx_bsv32_fsv32, format::bs_fs_zyx_bsv16_fsv16},
     };
 
     auto& check_list = !custom_list.empty() ? custom_list : supported_list;
@@ -1107,12 +1069,14 @@ bool layout_optimizer::is_mixed_layout(program_node& prev, program_node& next, b
     for (auto& pair : check_list) {
         if ((prev_fmt == pair.first && next_fmt == pair.second) &&
             (!check_data_type || (data_type_traits::is_i8_u8(prev_dt) && data_type_traits::is_floating_point(next_dt)))) {
-            if ((next_fmt == format::bs_fs_yx_bsv32_fsv16 || next_fmt == format::bs_fs_zyx_bsv32_fsv16) && (next_dt == data_types::f32)) return false;
+            if ((next_fmt == format::bs_fs_yx_bsv32_fsv16 || next_fmt == format::bs_fs_zyx_bsv32_fsv16) && (next_dt == data_types::f32))
+                return false;
             return (next_fmt != format::bs_fs_yx_bsv16_fsv16 && next_fmt != format::bs_fs_zyx_bsv16_fsv16) || (next_dt != data_types::f16);
         }
         if ((next_fmt == pair.first && prev_fmt == pair.second) &&
             (!check_data_type || (data_type_traits::is_i8_u8(next_dt) && data_type_traits::is_floating_point(prev_dt)))) {
-            if ((prev_fmt == format::bs_fs_yx_bsv32_fsv16 || prev_fmt == format::bs_fs_zyx_bsv32_fsv16) && (prev_dt == data_types::f32)) return false;
+            if ((prev_fmt == format::bs_fs_yx_bsv32_fsv16 || prev_fmt == format::bs_fs_zyx_bsv32_fsv16) && (prev_dt == data_types::f32))
+                return false;
             return (prev_fmt != format::bs_fs_yx_bsv16_fsv16 && prev_fmt != format::bs_fs_zyx_bsv16_fsv16) || (prev_dt != data_types::f16);
         }
     }
@@ -1327,7 +1291,7 @@ void layout_optimizer::set_onednn_dyn_conv_preferred_format(convolution_node& no
     }
 }
 
-format layout_optimizer::get_expected_format(convolution_node const& node) {
+format layout_optimizer::get_expected_format(const convolution_node& node) {
     auto prim = node.get_primitive();
     auto input_layout = node.get_input_layout(0);
     auto output_layout = node.get_output_layout(0);
@@ -1346,8 +1310,7 @@ format layout_optimizer::get_expected_format(convolution_node const& node) {
     // dependency-free activation still reaches it through convolution_params::activations
     // (see use_legacy_fused_ops()). Anything else fused would make it reject the node.
     const auto& fused_prims = node.get_fused_primitives();
-    const bool activation_only_fusion = fused_prims.empty() ||
-        (fused_prims.size() == 1 && fused_prims[0].is_type<activation>() && fused_prims[0].deps.empty());
+    const bool activation_only_fusion = fused_prims.empty() || (fused_prims.size() == 1 && fused_prims[0].is_type<activation>() && fused_prims[0].deps.empty());
 
     // Use planar bfyx format for dynamic convolutions with explicit padding in clDNN
     if (node.is_dynamic() && output_layout.get_partial_shape().size() == 4 && node.use_explicit_padding() && !i8_u8_input &&
@@ -1378,23 +1341,21 @@ format layout_optimizer::get_expected_format(convolution_node const& node) {
             } else {
                 expected_format = cldnn::format::b_fs_zyx_fsv32;
             }
-        } else if (input_layout.get_rank() == 4 && input_layout.feature() == 1 &&
-                   input_layout.spatial(0) == 1 && weights_layout.spatial(0) == 1 &&
+        } else if (input_layout.get_rank() == 4 && input_layout.feature() == 1 && input_layout.spatial(0) == 1 && weights_layout.spatial(0) == 1 &&
                    weights_layout.spatial(1) >= 256 && activation_only_fusion) {
             // Use bfyx format for 1d conv with feature size 1 and 1d kernel size >= 256
             expected_format = cldnn::format::bfyx;
         } else if (i8_u8_input) {
-            if (((_optimization_attributes.b_fs_yx_fsv16_network != 0) &&
-                convolution_b_fs_yx_fsv16_opt(input_layout, output_layout, weights_layout, prim))) {
+            if (((_optimization_attributes.b_fs_yx_fsv16_network != 0) && convolution_b_fs_yx_fsv16_opt(input_layout, output_layout, weights_layout, prim))) {
                 expected_format = cldnn::format::b_fs_yx_fsv16;
             } else if (((_optimization_attributes.b_fs_zyx_fsv16_network != 0) &&
-                convolution_b_fs_zyx_fsv16_opt(input_layout, output_layout, weights_layout, prim))) {
+                        convolution_b_fs_zyx_fsv16_opt(input_layout, output_layout, weights_layout, prim))) {
                 expected_format = cldnn::format::b_fs_zyx_fsv16;
             } else {
                 expected_format = imad_case(node);
             }
         } else if ((_optimization_attributes.b_fs_zyx_fsv16_network != 0) &&
-                convolution_b_fs_zyx_fsv16_opt(input_layout, output_layout, weights_layout, prim)) {
+                   convolution_b_fs_zyx_fsv16_opt(input_layout, output_layout, weights_layout, prim)) {
             if ((output_layout.data_type == data_types::f32 && output_layout.batch() % 16 == 0) ||
                 (output_layout.data_type == data_types::f16 && output_layout.batch() % 32 == 0)) {
                 expected_format = cldnn::format::bs_fs_zyx_bsv16_fsv16;
@@ -1405,7 +1366,7 @@ format layout_optimizer::get_expected_format(convolution_node const& node) {
         } else if (output_layout.format == format::bfzyx) {
             expected_format = cldnn::format::bfzyx;
         } else if ((_optimization_attributes.bs_fs_yx_bsv16_fsv16_network != 0) &&
-                convolution_bs_fs_yx_bsv16_fsv16_opt(node.get_input_layout(), output_layout, weights_layout, prim)) {
+                   convolution_bs_fs_yx_bsv16_fsv16_opt(node.get_input_layout(), output_layout, weights_layout, prim)) {
             expected_format = cldnn::format::bs_fs_yx_bsv16_fsv16;
         } else if ((_optimization_attributes.fs_b_yx_fsv32_network != 0) && !node.get_transposed() &&
                    ((convolution_fs_b_yx_fsv32_opt(input_layout, output_layout, weights_layout, prim) ||
@@ -1449,7 +1410,7 @@ format layout_optimizer::get_expected_format(convolution_node const& node) {
     return expected_format;
 }
 
-format layout_optimizer::get_expected_format(deconvolution_node const& node) {
+format layout_optimizer::get_expected_format(const deconvolution_node& node) {
     auto prim = node.get_primitive();
     auto input_layout = node.get_input_layout(0);
     auto output_layout = node.get_output_layout(0);
@@ -1473,16 +1434,14 @@ format layout_optimizer::get_expected_format(deconvolution_node const& node) {
     if (use_onednn_impls && available.count(impl_types::onednn) > 0) {
         // XXX: need to take the situation into consideration where it is called from prepare_primitive_fusing
         expected_format = node.get_preferred_output_fmt();
-    } else if ((_optimization_attributes.b_fs_zyx_fsv16_network != 0) &&
-        deconvolution_b_fs_zyx_fsv16_opt(output_layout, weights_layout, prim)) {
+    } else if ((_optimization_attributes.b_fs_zyx_fsv16_network != 0) && deconvolution_b_fs_zyx_fsv16_opt(output_layout, weights_layout, prim)) {
         if ((output_layout.data_type == data_types::f32 && expected_shape[0] % 16 == 0) ||
             (output_layout.data_type == data_types::f16 && expected_shape[0] % 32 == 0)) {
             expected_format = cldnn::format::bs_fs_zyx_bsv16_fsv16;
         } else {
             expected_format = cldnn::format::b_fs_zyx_fsv16;
         }
-    } else if (((_optimization_attributes.b_fs_yx_fsv16_network) != 0) &&
-               deconvolution_b_fs_yx_fsv16_opt(output_layout, weights_layout, prim)) {
+    } else if (((_optimization_attributes.b_fs_yx_fsv16_network) != 0) && deconvolution_b_fs_yx_fsv16_opt(output_layout, weights_layout, prim)) {
         auto input_shape = input_layout.get_shape();
         auto input_features = input_shape[1];
         auto output_features = expected_shape[1];
@@ -1497,7 +1456,7 @@ format layout_optimizer::get_expected_format(deconvolution_node const& node) {
     return expected_format;
 }
 
-format layout_optimizer::get_expected_format(quantize_node const& node) {
+format layout_optimizer::get_expected_format(const quantize_node& node) {
     auto layout = node.get_output_layout();
     auto expected = format::any;
 
@@ -1532,9 +1491,8 @@ format layout_optimizer::get_expected_format(quantize_node const& node) {
         // TODO: Gemm is not supporting fsv layouts
         expected = format::get_default_format(node.get_output_layout().format.dimension());
         // TODO: check other types for first conv
-    } else if (layout.is_static() && layout.format.spatial_num() == 2 &&
-                (layout.data_type == data_types::i8 || layout.data_type == data_types::u8) &&
-                layout.batch() % 16 == 0) {
+    } else if (layout.is_static() && layout.format.spatial_num() == 2 && (layout.data_type == data_types::i8 || layout.data_type == data_types::u8) &&
+               layout.batch() % 16 == 0) {
         if (layout.feature() > 8) {
             expected = format::b_fs_yx_fsv16;
         } else {
@@ -1545,9 +1503,8 @@ format layout_optimizer::get_expected_format(quantize_node const& node) {
     }
 
     // In case of input -> ... -> quantize -> concat
-    if (layout.is_static() && expected == format::any
-        && (node.get_users().size() == 1 && node.get_users().front()->is_type<concatenation>())
-        && (layout.batch() < 4 && layout.feature() < 4)) {
+    if (layout.is_static() && expected == format::any && (node.get_users().size() == 1 && node.get_users().front()->is_type<concatenation>()) &&
+        (layout.batch() < 4 && layout.feature() < 4)) {
         expected = format::get_default_format(layout.get_rank(), false, false);
     }
 
@@ -1555,9 +1512,8 @@ format layout_optimizer::get_expected_format(quantize_node const& node) {
 }
 
 bool layout_optimizer::is_primitive_implemented_for_onednn(program_node& node) {
-    return node.is_type<fully_connected>() || node.is_type<gemm>() || node.is_type<pooling>() ||
-        node.is_type<convolution>() || node.is_type<deconvolution>() ||
-        node.is_type<reduce>() || node.is_type<reorder>() || node.is_type<concatenation>() || node.is_type<lstm_seq>() || node.is_type<gru_seq>();
+    return node.is_type<fully_connected>() || node.is_type<gemm>() || node.is_type<pooling>() || node.is_type<convolution>() || node.is_type<deconvolution>() ||
+           node.is_type<reduce>() || node.is_type<reorder>() || node.is_type<concatenation>() || node.is_type<lstm_seq>() || node.is_type<gru_seq>();
 }
 
 impl_types layout_optimizer::get_preferred_impl_type(program_node& node, format preferred_format) {
@@ -1570,10 +1526,9 @@ impl_types layout_optimizer::get_preferred_impl_type(program_node& node, format 
 
     auto shape_type = shape_types::any;
 
-    auto impl = test_format<std::shared_ptr<ImplementationManager>>(node, preferred_format,
-        [&shape_type](program_node& n) {
-            return test_no_input_pad<std::shared_ptr<ImplementationManager>>(n, [&shape_type](program_node& n) {
-                return n.type()->choose_impl(n, shape_type);
+    auto impl = test_format<std::shared_ptr<ImplementationManager>>(node, preferred_format, [&shape_type](program_node& n) {
+        return test_no_input_pad<std::shared_ptr<ImplementationManager>>(n, [&shape_type](program_node& n) {
+            return n.type()->choose_impl(n, shape_type);
         });
     });
 
@@ -1727,7 +1682,7 @@ format layout_optimizer::get_preferred_format(program_node& node) {
                     }
                 }
             }
-        } else { // gemm
+        } else {  // gemm
             if (!use_onednn_impls && !allow_new_shape_infer) {
                 // Plain input format is enforced because gemm opt kernels allow only plain formats.
                 expected = format::get_default_format(node.get_output_layout(false).get_rank());
@@ -1741,8 +1696,7 @@ format layout_optimizer::get_preferred_format(program_node& node) {
     } else if (node.is_type<loop>()) {
         expected = format::get_default_format(node.get_output_layout().get_rank());
     } else if (node.is_type<dft>()) {
-        if (node.as<dft>().get_primitive()->mode == dft_mode::real &&
-            node.as<dft>().get_primitive()->direction == dft_direction::forward) {
+        if (node.as<dft>().get_primitive()->mode == dft_mode::real && node.as<dft>().get_primitive()->direction == dft_direction::forward) {
             node.set_preferred_input_fmt(0, format::get_default_format(node.get_input_layouts()[0].get_rank()));
         }
     }
@@ -1757,8 +1711,10 @@ format layout_optimizer::get_preferred_format(program_node& node) {
 }
 
 bool layout_optimizer::all_users_simple_format_until_output(program_node& origin_node, program_node& cur_node, int32_t cur_depth, int32_t max_depth) {
-    if (cur_node.is_output()) return true;
-    if (cur_depth > max_depth) return false;
+    if (cur_node.is_output())
+        return true;
+    if (cur_depth > max_depth)
+        return false;
 
     if (cur_node.is_type<permute>()) {
         if (!cur_node.as<permute>().is_rotating_except_batch()) {
@@ -1782,32 +1738,32 @@ bool layout_optimizer::all_users_simple_format_until_output(program_node& origin
 
 void layout_optimizer::set_optimization_attribute(optimization_attributes_type attribute, int32_t val) {
     switch (attribute) {
-        case optimization_attributes_type::group_convolution:
-            _optimization_attributes.group_convolution = val;
-            break;
-        case optimization_attributes_type::byxf_onednn_convolution:
-            _optimization_attributes.byxf_onednn_convolution = val;
-            break;
-        case optimization_attributes_type::bfyx_only_layer:
-            _optimization_attributes.bfyx_only_layer = val;
-            break;
-        case optimization_attributes_type::fs_b_yx_fsv32_network:
-            _optimization_attributes.fs_b_yx_fsv32_network = val;
-            break;
-        case optimization_attributes_type::b_fs_zyx_fsv32_network:
-            _optimization_attributes.b_fs_zyx_fsv32_network = val;
-            break;
-        case optimization_attributes_type::b_fs_yx_fsv16_network:
-            _optimization_attributes.b_fs_yx_fsv16_network = val;
-            break;
-        case optimization_attributes_type::b_fs_zyx_fsv16_network:
-            _optimization_attributes.b_fs_zyx_fsv16_network = val;
-            break;
-        case optimization_attributes_type::bs_fs_yx_bsv16_fsv16_network:
-            _optimization_attributes.bs_fs_yx_bsv16_fsv16_network = val;
-            break;
-        default:
-            throw std::out_of_range("unsupported layout optimization attribute");
+    case optimization_attributes_type::group_convolution:
+        _optimization_attributes.group_convolution = val;
+        break;
+    case optimization_attributes_type::byxf_onednn_convolution:
+        _optimization_attributes.byxf_onednn_convolution = val;
+        break;
+    case optimization_attributes_type::bfyx_only_layer:
+        _optimization_attributes.bfyx_only_layer = val;
+        break;
+    case optimization_attributes_type::fs_b_yx_fsv32_network:
+        _optimization_attributes.fs_b_yx_fsv32_network = val;
+        break;
+    case optimization_attributes_type::b_fs_zyx_fsv32_network:
+        _optimization_attributes.b_fs_zyx_fsv32_network = val;
+        break;
+    case optimization_attributes_type::b_fs_yx_fsv16_network:
+        _optimization_attributes.b_fs_yx_fsv16_network = val;
+        break;
+    case optimization_attributes_type::b_fs_zyx_fsv16_network:
+        _optimization_attributes.b_fs_zyx_fsv16_network = val;
+        break;
+    case optimization_attributes_type::bs_fs_yx_bsv16_fsv16_network:
+        _optimization_attributes.bs_fs_yx_bsv16_fsv16_network = val;
+        break;
+    default:
+        throw std::out_of_range("unsupported layout optimization attribute");
     }
 }
 
@@ -1829,9 +1785,8 @@ void layout_optimizer::add_all_onednn_impls_optimization_attribute() {
 
 bool layout_optimizer::has_all_enabled_onednn_impls_optimization_attribute() {
     return is_enabled_onednn_for<concatenation>() && is_enabled_onednn_for<convolution>() && is_enabled_onednn_for<deconvolution>() &&
-           is_enabled_onednn_for<fully_connected>() && is_enabled_onednn_for<gemm>() &&
-           is_enabled_onednn_for<gru_seq>() && is_enabled_onednn_for<lstm_seq>() && is_enabled_onednn_for<pooling>() &&
-           is_enabled_onednn_for<reduce>() && is_enabled_onednn_for<reorder>();
+           is_enabled_onednn_for<fully_connected>() && is_enabled_onednn_for<gemm>() && is_enabled_onednn_for<gru_seq>() && is_enabled_onednn_for<lstm_seq>() &&
+           is_enabled_onednn_for<pooling>() && is_enabled_onednn_for<reduce>() && is_enabled_onednn_for<reorder>();
 }
 
 void layout_optimizer::set_value_onednn(primitive_type_id p_type, bool val) {
@@ -1866,27 +1821,26 @@ bool layout_optimizer::is_format_optimized(const convolution_node& node, const f
         return true;
     }
     switch (format) {
-        case format::b_fs_yx_fsv16:
-            return convolution_b_fs_yx_fsv16_opt(input_layout, output_layout, weights_layout, prim, use_weak_restrictions) &&
-                   // Work-around for inability to use b_fs_yx_fsv16 and winograd together
-                   !should_use_winograd_2x3_s1(node, input_layout, weights_layout, _output_size_handling_enabled);
-        case format::b_fs_zyx_fsv16:
-        case format::bs_fs_zyx_bsv16_fsv16:
-            return convolution_b_fs_zyx_fsv16_opt(input_layout, output_layout, weights_layout, prim);
-        case format::fs_b_yx_fsv32:
-            return convolution_fs_b_yx_fsv32_opt(input_layout, output_layout, weights_layout, prim);
-        case format::bs_fs_yx_bsv16_fsv16:
-            return convolution_bs_fs_yx_bsv16_fsv16_opt(input_layout, output_layout, weights_layout, prim);
-        case format::bs_fs_yx_bsv32_fsv32:
-        case format::bs_fs_yx_bsv32_fsv16:
-            return false;
-        default:
-            throw std::invalid_argument(
-                "[Layout optimizer] Other formats in is_format_optimized(...) method are not implemented!");
+    case format::b_fs_yx_fsv16:
+        return convolution_b_fs_yx_fsv16_opt(input_layout, output_layout, weights_layout, prim, use_weak_restrictions) &&
+               // Work-around for inability to use b_fs_yx_fsv16 and winograd together
+               !should_use_winograd_2x3_s1(node, input_layout, weights_layout, _output_size_handling_enabled);
+    case format::b_fs_zyx_fsv16:
+    case format::bs_fs_zyx_bsv16_fsv16:
+        return convolution_b_fs_zyx_fsv16_opt(input_layout, output_layout, weights_layout, prim);
+    case format::fs_b_yx_fsv32:
+        return convolution_fs_b_yx_fsv32_opt(input_layout, output_layout, weights_layout, prim);
+    case format::bs_fs_yx_bsv16_fsv16:
+        return convolution_bs_fs_yx_bsv16_fsv16_opt(input_layout, output_layout, weights_layout, prim);
+    case format::bs_fs_yx_bsv32_fsv32:
+    case format::bs_fs_yx_bsv32_fsv16:
+        return false;
+    default:
+        throw std::invalid_argument("[Layout optimizer] Other formats in is_format_optimized(...) method are not implemented!");
     }
 }
 
-void layout_optimizer::update_formats_map(const convolution_node &node) {
+void layout_optimizer::update_formats_map(const convolution_node& node) {
     for (const auto& format : optimized_formats) {
         if (is_format_optimized(node, format.first, format.second)) {
             _optimized_conv_count.at(format)++;
@@ -1918,8 +1872,7 @@ bool layout_optimizer::is_format_optimized(const deconvolution_node& node, const
     case format::b_fs_yx_fsv16:
         return deconvolution_b_fs_yx_fsv16_opt(input_layout, weights_layout, prim);
     default:
-        throw std::invalid_argument(
-            "[Layout optimizer] Other formats in is_format_optimized(...) method are not implemented!");
+        throw std::invalid_argument("[Layout optimizer] Other formats in is_format_optimized(...) method are not implemented!");
     }
 }
 
@@ -1933,11 +1886,9 @@ const std::map<primitive_id, std::pair<format::type, impl_types>>& layout_optimi
     return _forcing_map;
 }
 
-const std::vector<std::pair<format::type, bool>> layout_optimizer::optimized_formats = {
-        {format::b_fs_yx_fsv16, true},
-        {format::b_fs_yx_fsv16, false},
-        {format::b_fs_zyx_fsv16, false},
-        {format::bs_fs_zyx_bsv16_fsv16, false},
-        {format::bs_fs_yx_bsv16_fsv16, false},
-        {format::fs_b_yx_fsv32, false}
-};
+const std::vector<std::pair<format::type, bool>> layout_optimizer::optimized_formats = {{format::b_fs_yx_fsv16, true},
+                                                                                        {format::b_fs_yx_fsv16, false},
+                                                                                        {format::b_fs_zyx_fsv16, false},
+                                                                                        {format::bs_fs_zyx_bsv16_fsv16, false},
+                                                                                        {format::bs_fs_yx_bsv16_fsv16, false},
+                                                                                        {format::fs_b_yx_fsv32, false}};

@@ -10,7 +10,6 @@
 #include <vector>
 
 #include "common_test_utils/ov_test_utils.hpp"
-
 #include "intel_gpu/op/sparse_kv_quant.hpp"
 #include "intel_gpu/op/sparse_pa_config.hpp"
 #include "openvino/core/model.hpp"
