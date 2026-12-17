@@ -127,6 +127,7 @@ template <typename OutputType>
 struct Math::MathExecute {
     void operator()(MathContext& ctx) {
         ctx.node.executeImpl(ctx.src_data, ctx.node.getDstDataAtPortAs<OutputType>(0), ctx.dataSize);
+        ctx.executed = true;
     }
 };
 
@@ -144,6 +145,7 @@ void Math::execute([[maybe_unused]] const dnnl::stream& strm) {
               OV_CASE(ov::element::f8e4m3, ov::float8_e4m3),
               OV_CASE(ov::element::f8e5m2, ov::float8_e5m2),
               OV_CASE(ov::element::f4e2m1, ov::float4_e2m1))
+    CPU_NODE_ASSERT(ctx.executed, "Unsupported Math output precision: ", outputPrec);
 }
 
 template <typename OutputType>
@@ -305,6 +307,16 @@ void Math::executeImpl(const float* src_data, OutputType* dst_data, size_t dataS
 
 bool Math::created() const {
     return getType() == Type::Math;
+}
+
+std::vector<ov::DiscreteTypeInfo> Math::getSupportedTypeInfos() {
+    const auto& initializers = getInitializers();
+    std::vector<ov::DiscreteTypeInfo> typeInfos;
+    typeInfos.reserve(initializers.size());
+    for (const auto& [type_info, _] : initializers) {
+        typeInfos.push_back(type_info);
+    }
+    return typeInfos;
 }
 
 std::map<const ov::DiscreteTypeInfo, std::function<void(const std::shared_ptr<ov::Node>&, Math& node)>>&

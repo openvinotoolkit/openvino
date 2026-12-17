@@ -10,11 +10,11 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <set>
 #include <vector>
 
-#include "cpu_types.h"
 #include "itt.h"
 #include "low_precision/common/precisions_restriction.hpp"
 #include "low_precision/common/quantization_granularity_restriction.hpp"
@@ -576,7 +576,7 @@ void Transformations::PreLpt(const std::vector<ov::element::Type>& defaultPrecis
         ov::set_original_precision_attribute(node, it->first);
         return true;
     };
-    for (const auto& [type_info, _] : node::Math::getInitializers()) {
+    for (const auto& type_info : node::Math::getSupportedTypeInfos()) {
         type_to_fuse.emplace(type_info, preserve_math_original_precision);
     }
 

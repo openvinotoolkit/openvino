@@ -112,7 +112,11 @@ const std::vector<ActivationLayerCPUTestParamSet> mathRoundingCases = [] {
         {{{3}, {{3}}}},
         {{{-1}, {{1}, {3}, {256}, {255}, {1}}}},
     };
-    for (const auto precision : {ov::element::f16, ov::element::bf16}) {
+    for (const auto precision : {ov::element::f16,
+                                 ov::element::bf16,
+                                 ov::element::f8e4m3,
+                                 ov::element::f8e5m2,
+                                 ov::element::f4e2m1}) {
         for (const auto activation : {ov::test::utils::ActivationTypes::Cos, ov::test::utils::ActivationTypes::Sin}) {
             for (const auto& shape : shapes) {
                 cases.emplace_back(shape,
