@@ -10,16 +10,16 @@
 #include <memory>
 #include <vector>
 
+#include "dsl/contracts/table/kv_directory.hpp"
+#include "dsl/contracts/table/table_contract.hpp"
 #include "dsl/graph_launcher.hpp"
-#include "dsl/kv_directory.hpp"
 #include "dsl/kv_pool.hpp"
 #include "dsl/package.hpp"
-#include "dsl/table_contract.hpp"
 
 namespace intel_npu::dsl {
 
 // One conversation on a package: its KV cache, the state the kernels address, its position. It launches the kernels
-// the contract (table_contract.hpp) asks for, one at a time under the package's lock, and takes itself out of use when
+// the contract (contracts/table/table_contract.hpp) asks for, one at a time under the package's lock, and takes itself out of use when
 // a launch fails.
 class Session final {
 public:

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "dsl/table_contract.hpp"
+#include "dsl/contracts/table/table_contract.hpp"
 
 #include <algorithm>
 #include <cmath>
