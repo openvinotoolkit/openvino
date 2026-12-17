@@ -26,4 +26,18 @@ public:
     AvgPoolCeilTorchDivisor();
 };
 
+/**
+ * @brief Materializes large explicit padding before include-padding CEIL_TORCH AvgPool.
+ *
+ * Pad(data, explicit zeros) -> AvgPool(exclude_pad=true, zero padding) -> Slice
+ * counts explicit zeros in the divisor and excludes ceil overhang. Slice preserves the
+ * original output shape, since materializing trailing padding can keep extra windows.
+ * Applies only when padding reaches the dilated kernel span and an axis can overhang.
+ */
+class AvgPoolCeilTorchLargePadding : public ov::pass::MatcherPass {
+public:
+    OPENVINO_MATCHER_PASS_RTTI("AvgPoolCeilTorchLargePadding");
+    AvgPoolCeilTorchLargePadding();
+};
+
 }  // namespace ov::intel_cpu

@@ -24,17 +24,21 @@
 #include "openvino/core/strides.hpp"
 #include "openvino/core/type.hpp"
 #include "openvino/core/type/element_type.hpp"
+#include "openvino/op/add.hpp"
 #include "openvino/op/avg_pool.hpp"
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/divide.hpp"
 #include "openvino/op/greater.hpp"
+#include "openvino/op/greater_eq.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/pad.hpp"
 #include "openvino/op/select.hpp"
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/slice.hpp"
+#include "openvino/op/subtract.hpp"
 #include "openvino/op/util/attr_types.hpp"
 #include "openvino/op/util/avg_pool_base.hpp"
 #include "openvino/pass/matcher_pass.hpp"
@@ -170,7 +174,7 @@ bool has_non_zero_padding(const ov::op::util::AvgPoolBase& pool) {
 
 // AvgPool with exclude_pad requires every padding to be smaller than the dilated kernel span, so the rewrite
 // is only valid when it holds.
-// shortcut: pools with padding >= kernel keep the old divisor; handle them if a real model needs it.
+// AvgPoolCeilTorchLargePadding handles larger padding before this pass runs.
 bool padding_smaller_than_kernel(const std::vector<Axis>& axes) {
     return std::all_of(axes.begin(), axes.end(), [](const Axis& axis) {
         return dilated_span(axis) > axis.pad_begin && dilated_span(axis) > axis.pad_end;
@@ -357,4 +361,114 @@ ov::intel_cpu::AvgPoolCeilTorchDivisor::AvgPoolCeilTorchDivisor() {
 
     auto m = std::make_shared<pattern::Matcher>(pool_m, matcher_name);
     this->register_matcher(m, callback);
+}
+
+ov::intel_cpu::AvgPoolCeilTorchLargePadding::AvgPoolCeilTorchLargePadding() {
+    MATCHER_SCOPE(AvgPoolCeilTorchLargePadding);
+    namespace pattern = ov::pass::pattern;
+    auto pool_m = pattern::wrap_type<ov::op::v14::AvgPool, ov::op::v16::AvgPool>(
+        {pattern::any_input(pattern::has_static_rank())},
+        pattern::type_matches_any({ov::element::f64, ov::element::f32, ov::element::f16, ov::element::bf16}) &&
+            pattern::attrs_match({{"exclude-pad", false}, {"rounding_type", "ceil_torch"}, {"auto_pad", "explicit"}}) &&
+            pattern::op::Predicate(
+                [](const ov::Output<ov::Node>& output) {
+                    const auto pool = ov::as_type_ptr<ov::op::util::AvgPoolBase>(output.get_node_shared_ptr());
+                    const auto& shape = pool->get_input_partial_shape(0);
+                    if (shape.rank().is_dynamic()) {
+                        return false;
+                    }
+                    const auto axes = pooling_axes(*pool);
+                    if (padding_smaller_than_kernel(axes)) {
+                        return false;
+                    }
+                    for (size_t axis = 0; axis < axes.size(); ++axis) {
+                        if (axis_can_overhang(shape[axis + 2], axes[axis])) {
+                            return true;
+                        }
+                    }
+                    return false;
+                },
+                "large_padding_overhang"));
+    ov::matcher_pass_callback callback = [pool_m](pattern::Matcher& matcher) {
+        using ov::op::v0::Constant;
+        const auto pool = ov::as_type_ptr<ov::op::util::AvgPoolBase>(
+            matcher.get_pattern_value_map().at(pool_m).get_node_shared_ptr());
+        OPENVINO_ASSERT(pool, "Expected AvgPool");
+        const auto axes = pooling_axes(*pool);
+        const auto rank = static_cast<size_t>(pool->get_input_partial_shape(0).rank().get_length());
+        const auto i64 = ov::element::i64;
+        const auto begin = with_batch_and_channel(pool->get_pads_begin());
+        const auto end = with_batch_and_channel(pool->get_pads_end());
+        const auto padded =
+            std::make_shared<ov::op::v1::Pad>(pool->input_value(0),
+                                              Constant::create(i64, {rank}, begin),
+                                              Constant::create(i64, {rank}, end),
+                                              Constant::create(pool->get_output_element_type(0), {}, {0}),
+                                              ov::op::PadMode::CONSTANT);
+        const ov::Shape no_pads(axes.size(), 0);
+        const auto average = std::make_shared<ov::op::v16::AvgPool>(padded,
+                                                                    pool->get_strides(),
+                                                                    dilations_of(*pool),
+                                                                    no_pads,
+                                                                    no_pads,
+                                                                    pool->get_kernel(),
+                                                                    true,
+                                                                    RoundingType::CEIL_TORCH,
+                                                                    ov::op::PadType::EXPLICIT);
+
+        const auto shape = std::make_shared<ov::op::v3::ShapeOf>(pool->input_value(0), i64);
+        const auto spatial = std::make_shared<ov::op::v8::Slice>(shape,
+                                                                 Constant::create(i64, {1}, {2}),
+                                                                 Constant::create(i64, {1}, {rank}),
+                                                                 Constant::create(i64, {1}, {1}));
+        std::vector<int64_t> offsets;
+        offsets.reserve(axes.size());
+        for (const auto& axis : axes) {
+            offsets.push_back(axis.pad_begin + axis.pad_end - dilated_span(axis) + axis.stride - 1);
+        }
+        const auto one = Constant::create(i64, {}, {1});
+        const auto strides = Constant::create(i64, {axes.size()}, pool->get_strides());
+        const auto numerator =
+            std::make_shared<ov::op::v1::Add>(spatial, Constant::create(i64, {axes.size()}, offsets));
+        const auto quotient = std::make_shared<ov::op::v1::Divide>(numerator, strides, true);
+        const auto ceil_outputs = std::make_shared<ov::op::v1::Add>(quotient, one);
+        const auto last_index = std::make_shared<ov::op::v1::Subtract>(ceil_outputs, one);
+        const auto last_start = std::make_shared<ov::op::v1::Multiply>(last_index, strides);
+        const auto input_end =
+            std::make_shared<ov::op::v1::Add>(spatial, Constant::create(i64, {axes.size()}, pool->get_pads_begin()));
+        const auto drop_last = std::make_shared<ov::op::v1::GreaterEqual>(last_start, input_end);
+        const auto drop_count = std::make_shared<ov::op::v0::Convert>(drop_last, i64);
+        const auto outputs = std::make_shared<ov::op::v1::Subtract>(ceil_outputs, drop_count);
+        const auto batch_channel = std::make_shared<ov::op::v8::Slice>(shape,
+                                                                       Constant::create(i64, {1}, {0}),
+                                                                       Constant::create(i64, {1}, {2}),
+                                                                       Constant::create(i64, {1}, {1}));
+        const auto output_shape = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{batch_channel, outputs}, 0);
+        const auto result =
+            std::make_shared<ov::op::v8::Slice>(average,
+                                                Constant::create(i64, {rank}, std::vector<int64_t>(rank, 0)),
+                                                output_shape,
+                                                Constant::create(i64, {rank}, std::vector<int64_t>(rank, 1)));
+        result->set_friendly_name(pool->get_friendly_name());
+        ov::copy_runtime_info(pool,
+                              ov::NodeVector{padded,
+                                             average,
+                                             shape,
+                                             spatial,
+                                             numerator,
+                                             quotient,
+                                             ceil_outputs,
+                                             last_index,
+                                             last_start,
+                                             input_end,
+                                             drop_last,
+                                             drop_count,
+                                             outputs,
+                                             batch_channel,
+                                             output_shape,
+                                             result});
+        ov::replace_node(pool, result);
+        return true;
+    };
+    register_matcher(std::make_shared<pattern::Matcher>(pool_m, matcher_name), callback);
 }

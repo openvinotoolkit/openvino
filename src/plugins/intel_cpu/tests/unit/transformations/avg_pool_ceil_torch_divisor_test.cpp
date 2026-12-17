@@ -9,6 +9,7 @@
 #include <memory>
 #include <string>
 #include <transformations/cpu_opset/common/pass/avg_pool_ceil_torch_divisor.hpp>
+#include <tuple>
 #include <vector>
 
 #include "common_test_utils/ov_test_utils.hpp"
@@ -25,6 +26,7 @@
 #include "openvino/op/select.hpp"
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/slice.hpp"
+#include "openvino/pass/constant_folding.hpp"
 
 using namespace testing;
 using ov::op::RoundingType;
@@ -426,5 +428,64 @@ TEST_F(TransformationTestsF, AvgPoolCeilTorchDivisor_StaticPadNotSmallerThanKern
                                                        ov::Shape{2},
                                                        false,
                                                        RoundingType::CEIL_TORCH);
+    model = std::make_shared<ov::Model>(ov::OutputVector{pool}, ov::ParameterVector{data});
+}
+
+class AvgPoolLargePaddingTest : public TransformationTestsF,
+                                public WithParamInterface<std::tuple<ov::Shape, ov::Shape, ov::Shape, ov::Shape>> {
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        manager.register_pass<ov::intel_cpu::AvgPoolCeilTorchLargePadding>();
+        manager.register_pass<ov::pass::ConstantFolding>();
+        comparator.enable(FunctionsComparator::CONST_VALUES);
+        comparator.enable(FunctionsComparator::ATTRIBUTES);
+    }
+};
+
+TEST_P(AvgPoolLargePaddingTest, ExplicitPaddingAndOutputShape) {
+    const auto& [shape, begin, end, expected] = GetParam();
+    const ov::Shape kernel(begin.size(), 3);
+    const ov::Strides stride(begin.size(), 3);
+    auto data = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
+    auto pool =
+        std::make_shared<ov::op::v14::AvgPool>(data, stride, begin, end, kernel, false, RoundingType::CEIL_TORCH);
+    model = std::make_shared<ov::Model>(ov::OutputVector{pool}, ov::ParameterVector{data});
+
+    auto reference_data = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
+    std::vector<int64_t> full_begin{0, 0};
+    std::vector<int64_t> full_end{0, 0};
+    full_begin.insert(full_begin.end(), begin.begin(), begin.end());
+    full_end.insert(full_end.end(), end.begin(), end.end());
+    auto padded = std::make_shared<ov::op::v1::Pad>(reference_data,
+                                                    Constant::create(ov::element::i64, {shape.size()}, full_begin),
+                                                    Constant::create(ov::element::i64, {shape.size()}, full_end),
+                                                    Constant::create(ov::element::f32, {}, {0}),
+                                                    ov::op::PadMode::CONSTANT);
+    auto average = make_exclude_pad_pool(padded,
+                                         kernel,
+                                         stride,
+                                         ov::Shape(begin.size(), 0),
+                                         ov::Shape(begin.size(), 0),
+                                         ov::Strides(begin.size(), 1));
+    auto result = std::make_shared<ov::op::v8::Slice>(
+        average,
+        Constant::create(ov::element::i64, {shape.size()}, std::vector<int64_t>(shape.size(), 0)),
+        Constant::create(ov::element::i64, {shape.size()}, expected),
+        Constant::create(ov::element::i64, {shape.size()}, std::vector<int64_t>(shape.size(), 1)));
+    model_ref = std::make_shared<ov::Model>(ov::OutputVector{result}, ov::ParameterVector{reference_data});
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    TransformationTests,
+    AvgPoolLargePaddingTest,
+    Values(std::make_tuple(ov::Shape{1, 1, 4}, ov::Shape{3}, ov::Shape{1}, ov::Shape{1, 1, 3}),
+           std::make_tuple(ov::Shape{1, 1, 7}, ov::Shape{3}, ov::Shape{1}, ov::Shape{1, 1, 4}),
+           std::make_tuple(ov::Shape{1, 1, 4, 4}, ov::Shape{3, 1}, ov::Shape{1, 3}, ov::Shape{1, 1, 3, 2})));
+
+TEST_F(TransformationTestsF, AvgPoolLargePadding_EndPaddingCoversOverhang) {
+    manager.register_pass<ov::intel_cpu::AvgPoolCeilTorchLargePadding>();
+    auto data = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 1, -1});
+    auto pool = make_pool(data, {3}, {3}, {3}, false, RoundingType::CEIL_TORCH);
     model = std::make_shared<ov::Model>(ov::OutputVector{pool}, ov::ParameterVector{data});
 }

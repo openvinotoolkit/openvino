@@ -206,7 +206,13 @@ INSTANTIATE_TEST_SUITE_P(
                                            {1},
                                            {{1, 1, 4}, {1, 1, 7}, {1, 1, 4}},
                                            {{1, 1, 3}, {1, 1, 4}, {1, 1, 3}},
-                                           {0.5F, 0.5F, 0.5F}}));
+                                           {0.5F, 0.5F, 0.5F}},
+                      avgPoolDivisorParams{{3, 3},
+                                           {3, 1},
+                                           {1, 3},
+                                           {{1, 1, 4, 4}, {1, 1, 7, 7}, {1, 1, 4, 4}},
+                                           {{1, 1, 3, 2}, {1, 1, 4, 3}, {1, 1, 3, 2}},
+                                           {1.0F / 3.0F, 1.0F / 3.0F, 1.0F / 3.0F}}));
 
 INSTANTIATE_TEST_SUITE_P(
     smoke_AvgPoolFixedSpatialAcl_CPU_3D,
