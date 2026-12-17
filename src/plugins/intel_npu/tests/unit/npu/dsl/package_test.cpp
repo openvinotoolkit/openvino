@@ -1,0 +1,186 @@
+// Copyright (C) 2018-2026 Intel Corporation
+// SPDX-License-Identifier: Apache-2.0
+//
+
+// A Package read from a directory on a device that is not the NPU: what it asks the device for, where it puts the
+// weights, and what it refuses by name. These tests run on the host with no NPU.
+
+#include <gtest/gtest.h>
+
+#include "dsl_test_utils.hpp"
+
+namespace intel_npu::dsl::test {
+namespace {
+
+using ::testing::HasSubstr;
+
+constexpr const char* kNoException = "<no exception>";
+
+TEST(DslPackage, AsksTheDeviceForWhatTheManifestSays) {
+    TempPackage dir;
+    const auto loaded = load(dir);
+    EXPECT_EQ(loaded.spec.deviceKey, "5010");
+    EXPECT_EQ(loaded.spec.tiles, 1u);
+    EXPECT_EQ(loaded.spec.shavesPerTile, 2u);
+    EXPECT_EQ(loaded.spec.scratchBytes, 65536u);
+    EXPECT_EQ(loaded.spec.compilerBarriers, kFirstKernelBarrier) << "the compiler is told where the kernels' barriers start";
+}
+
+TEST(DslPackage, TheCompilerIsNotAskedToLeaveBarriersWhenTheManifestSaysZero) {
+    TempPackage dir(replaceFirst(fixtureJson(), R"("first_kernel_barrier":12)", R"("first_kernel_barrier":0)"));
+    EXPECT_EQ(load(dir).spec.compilerBarriers, 0u);
+}
+
+TEST(DslPackage, CompilesTheDecodeAndThePrefillKernel) {
+    TempPackage dir;
+    const auto loaded = load(dir);
+    EXPECT_EQ(loaded.device->kernels, (std::vector<std::string>{"decode", "prefill"}));
+    EXPECT_EQ(loaded.device->kernelSizes, (std::vector<std::size_t>{10, 11})) << "the bytes of the kernel files";
+    EXPECT_EQ(loaded.package->decodeKernel()->name(), "decode");
+    EXPECT_EQ(loaded.package->prefillKernel()->name(), "prefill");
+}
+
+TEST(DslPackage, LoadsEveryWeightIntoItsOwnMemory) {
+    TempPackage dir;
+    const auto loaded = load(dir);
+    const auto& package = *loaded.package;
+    const auto filled = [](const std::uint8_t* p, std::size_t n, std::uint8_t value) {
+        for (std::size_t i = 0; i < n; ++i) {
+            if (p[i] != value) {
+                return false;
+            }
+        }
+        return true;
+    };
+    EXPECT_TRUE(filled(package.weight(-1, "embed"), kWeightBytes, weightFill(-1, "embed")));
+    EXPECT_TRUE(filled(package.weight(0, "wq"), kWeightBytes, weightFill(0, "wq")));
+    EXPECT_TRUE(filled(package.weight(1, "wq"), kWeightBytes, weightFill(1, "wq")));
+    EXPECT_NE(static_cast<const void*>(package.weight(0, "wq")), static_cast<const void*>(package.weight(1, "wq")));
+    EXPECT_NE(loaded.device->deviceAddress(package.weight(0, "wq")), loaded.device->deviceAddress(package.weight(1, "wq")));
+}
+
+TEST(DslPackage, AWeightTheKernelsDoNotReadIsRefusedByName) {
+    TempPackage dir;
+    const auto loaded = load(dir);
+    EXPECT_THAT(refusal([&] { loaded.package->weight(0, "nope"); }), HasSubstr("no weight nope for layer 0"));
+    EXPECT_THAT(refusal([&] { loaded.package->weight(5, "wq"); }), HasSubstr("no weight wq for layer 5"));
+    EXPECT_THAT(refusal([&] { loaded.package->scratch("nope"); }), HasSubstr("no scratch nope"));
+}
+
+TEST(DslPackage, ScratchAndZeroedMemoryAreCleared) {
+    TempPackage dir;
+    const auto loaded = load(dir);
+    const auto* scratch = static_cast<const std::uint8_t*>(loaded.package->scratch("scr"));
+    for (std::size_t i = 0; i < 128; ++i) {
+        ASSERT_EQ(scratch[i], 0) << "byte " << i;
+    }
+    const auto* zeroed = static_cast<const std::uint8_t*>(loaded.package->allocateZeroed(40));
+    for (std::size_t i = 0; i < 40; ++i) {
+        ASSERT_EQ(zeroed[i], 0) << "byte " << i;
+    }
+}
+
+TEST(DslPackage, ANewPackageIsSafeToLaunch) {
+    TempPackage dir;
+    EXPECT_FALSE(load(dir).package->unsafe().load());
+}
+
+struct BadIndex {
+    const char* what;
+    const char* index;     // the new index.txt
+    const char* mentions;  // the message names this
+};
+
+class DslPackageIndex : public ::testing::TestWithParam<BadIndex> {};
+
+TEST_P(DslPackageIndex, IsRefusedByTheNameOfTheProblem) {
+    const auto& c = GetParam();
+    TempPackage dir;
+    dir.write("index.txt", c.index);
+    EXPECT_THAT(refusal([&] { load(dir); }), HasSubstr(c.mentions)) << c.what;
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Rows,
+    DslPackageIndex,
+    ::testing::Values(
+        BadIndex{"a tensor of another size", "globals.bin embed 0 64\nlayer_00.bin wq 0 32\nlayer_01.bin wq 0 64\n", "the kernels read 64"},
+        BadIndex{"an offset that is not aligned", "globals.bin embed 0 64\nlayer_00.bin wq 32 64\nlayer_01.bin wq 0 64\n", "-byte aligned"},
+        BadIndex{"a tensor the kernels do not read", "globals.bin embed 0 64\nglobals.bin extra 64 8\nlayer_00.bin wq 0 64\nlayer_01.bin wq 0 64\n", "unexpected or duplicate tensor extra"},
+        BadIndex{"a tensor listed twice", "globals.bin embed 0 64\nlayer_00.bin wq 0 64\nlayer_00.bin wq 0 64\nlayer_01.bin wq 0 64\n", "unexpected or duplicate tensor wq"},
+        BadIndex{"a file nobody expects", "globals.bin embed 0 64\nother.bin x 0 4\nlayer_00.bin wq 0 64\nlayer_01.bin wq 0 64\n", "unexpected file: other.bin"},
+        BadIndex{"a missing tensor", "globals.bin embed 0 64\nlayer_00.bin wq 0 64\n", "missing tensor wq"},
+        BadIndex{"a short row", "globals.bin embed 0 64\nlayer_00.bin wq 0\nlayer_01.bin wq 0 64\n", "malformed index row"},
+        BadIndex{"a row with more fields", "globals.bin embed 0 64 9\nlayer_00.bin wq 0 64\nlayer_01.bin wq 0 64\n", "malformed index row"},
+        BadIndex{"an offset that is not a number", "globals.bin embed abc 64\nlayer_00.bin wq 0 64\nlayer_01.bin wq 0 64\n", "invalid integer"},
+        BadIndex{"an offset that overflows", "globals.bin embed 99999999999999999999999 64\nlayer_00.bin wq 0 64\nlayer_01.bin wq 0 64\n", "invalid integer"}));
+
+TEST(DslPackage, AWeightFileOfAnotherSizeThanTheIndexEndsIsRefused) {
+    TempPackage dir;
+    dir.write("layer_00.bin", std::string(80, 'x'));
+    EXPECT_THAT(refusal([&] { load(dir); }), HasSubstr("size 80 B, the index ends at 64"));
+}
+
+TEST(DslPackage, AMissingFileIsRefusedByItsName) {
+    {
+        TempPackage dir;
+        dir.remove("layer_01.bin");
+        EXPECT_THAT(refusal([&] { load(dir); }), HasSubstr("missing package file"));
+    }
+    {
+        TempPackage dir;
+        dir.remove("npu5010_prefill.elf");
+        EXPECT_THAT(refusal([&] { load(dir); }), HasSubstr("no kernel file"));
+    }
+    {
+        TempPackage dir;
+        dir.remove("model.json");
+        EXPECT_THAT(refusal([&] { load(dir); }), HasSubstr("cannot open"));
+    }
+    {
+        TempPackage dir;
+        EXPECT_EQ(refusal([&] { load(dir); }), kNoException) << "the control: the complete package loads";
+    }
+}
+
+TEST(DslPackage, AnEmptyKernelFileIsRefused) {
+    TempPackage dir;
+    dir.write("npu5010_decode.elf", "");
+    EXPECT_THAT(refusal([&] { load(dir); }), HasSubstr("is empty"));
+}
+
+TEST(DslPackage, ANonDirectoryIsRefused) {
+    TempPackage dir;
+    EXPECT_THAT(refusal([&] { Package(dir.path() / "model.json", DeviceFactory([](const GraphSpec& spec) {
+                                         return std::make_unique<MockDevice>(spec);
+                                     })); }),
+                HasSubstr("is not a package directory"));
+}
+
+TEST(DslPackage, ABrokenManifestIsRefusedBeforeTheDeviceExists) {
+    TempPackage dir(replaceFirst(fixtureJson(), R"(,"first_kernel_barrier":12)", ""));
+    bool deviceCreated = false;
+    EXPECT_THAT(refusal([&] {
+                    Package(dir.path(), DeviceFactory([&](const GraphSpec& spec) {
+                                deviceCreated = true;
+                                return std::make_unique<MockDevice>(spec);
+                            }));
+                }),
+                HasSubstr("first_kernel_barrier"));
+    EXPECT_FALSE(deviceCreated);
+}
+
+TEST(DslPackage, ADeviceThatCannotBeCreatedIsRefused) {
+    TempPackage dir;
+    EXPECT_THAT(refusal([&] { Package(dir.path(), DeviceFactory([](const GraphSpec&) -> std::unique_ptr<GraphDevice> {
+                                         return nullptr;
+                                     })); }),
+                HasSubstr("no device"));
+    EXPECT_THAT(refusal([&] { Package(dir.path(), DeviceFactory([](const GraphSpec&) -> std::unique_ptr<GraphDevice> {
+                                         OPENVINO_THROW("the NPU is not there");
+                                     })); }),
+                HasSubstr("the NPU is not there"));
+}
+
+}  // namespace
+}  // namespace intel_npu::dsl::test

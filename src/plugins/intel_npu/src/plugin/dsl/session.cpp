@@ -56,7 +56,7 @@ Session::Session(std::shared_ptr<Package> package) : m_package(std::move(package
 
         m_contract = std::make_unique<TableContract>(*m_package, stateAt, alloc);
         for (std::size_t k = 0; k < m_contract->kernelCount(); ++k) {
-            m_launches.push_back(std::make_unique<GraphLaunch>(m_package->device(), m_contract->kernel(k).compiled));
+            m_launches.push_back(m_contract->kernel(k).compiled->createLaunch());
         }
     } catch (...) {
         m_launches.clear();

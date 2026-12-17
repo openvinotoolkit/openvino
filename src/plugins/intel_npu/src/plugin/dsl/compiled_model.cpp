@@ -61,7 +61,7 @@ CompiledModel::CompiledModel(const std::shared_ptr<const ov::Model>& model,
 
     const auto core = plugin->get_core();
     OPENVINO_ASSERT(core, "DSL: the plugin has no core (it must be loaded by an ov::Core)");
-    m_package = std::make_shared<Package>(package, core.get());
+    m_package = std::make_shared<Package>(package, npuDeviceFactory(core.get()));
 
     const auto& manifest = m_package->manifest();
     const std::size_t portVocab = checkPorts(*model);

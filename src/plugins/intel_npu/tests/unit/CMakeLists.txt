@@ -25,6 +25,16 @@ set(MANDATORY_UNIT_TESTS_LIBS
 
 )
 
+set(OV_NPU_UNIT_TEST_DSL_OBJECT_FILES)
+if(ENABLE_INTEL_NPU_DSL)
+    set(OV_NPU_UNIT_TEST_DSL_OBJECT_FILES
+        ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/dsl/manifest.cpp
+        ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/dsl/package.cpp
+        ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/dsl/session.cpp
+        ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/dsl/contracts/table/table_contract.cpp
+    )
+endif()
+
 ov_add_test_target(
         NAME ${TARGET_NAME}
         SOURCES ${OV_NPU_UNIT_TEST_SOURCES}
@@ -53,6 +63,8 @@ ov_add_test_target(
             ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/src/blob_source.cpp
             ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/src/compiler_option_support_helper.cpp
             ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/src/transformations.cpp
+            # dsl (the model path with a device that is not the NPU)
+            ${OV_NPU_UNIT_TEST_DSL_OBJECT_FILES}
             # npuw core
             ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/npuw/compiled_model.cpp
             ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/npuw/flux2_compiled_model.cpp
@@ -170,6 +182,7 @@ ov_add_test_target(
         LABELS
             NPUW
         CHECK_SOURCES_LISTED
+        CHECK_SOURCES_EXCLUDE_FILES ${OV_NPU_UNIT_TEST_CHECK_SOURCES_EXCLUDE_FILES}
 )
 
 if(ENABLE_AVX2)

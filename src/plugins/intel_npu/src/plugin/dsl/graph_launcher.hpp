@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -25,70 +26,51 @@ struct GraphSpec {
     std::uint64_t scratchBytes = 0;      // CMX each kernel is given (the <Scratch location="CMX"> of its XML)
     std::uint32_t compilerBarriers = 0;  // max-compiler-barriers=N for the NPU compiler; 0: the option is not passed
     bool usesDpu = true;
-    ov::ICore* core = nullptr;  // the plugin's core: graphs are compiled through it
+    ov::ICore* core = nullptr;  // the plugin's core: graphs are compiled through it; a device that is not the NPU needs none
 };
 
-class GraphKernel;
-class GraphLaunch;
-
-// The NPU as the DSL kernels use it: memory the device can address, and kernels each compiled once into a one-op
-// ExternalKernel graph by the NPU compiler.
-class GraphDevice final {
+// One launch context of a kernel. Not shared between threads.
+class GraphLaunch {
 public:
-    explicit GraphDevice(GraphSpec spec);
-    ~GraphDevice();
+    virtual ~GraphLaunch() = default;
+    // Runs the kernel with these parameters (allocations of the device) and waits for it.
+    virtual void run(const std::vector<void*>& params) = 0;
+};
+
+// A compiled kernel; immutable. Launches of it are made with createLaunch().
+class GraphKernel {
+public:
+    virtual ~GraphKernel() = default;
+    virtual const std::string& name() const = 0;
+    virtual std::unique_ptr<GraphLaunch> createLaunch() = 0;
+};
+
+// The device as the DSL kernels use it: memory the device can address, and kernels. The NPU is one implementation
+// (createNpuDevice); the Package, Session and the kernel contract know only this interface.
+class GraphDevice {
+public:
+    virtual ~GraphDevice() = default;
+    GraphDevice() = default;
     GraphDevice(const GraphDevice&) = delete;
     GraphDevice& operator=(const GraphDevice&) = delete;
 
-    // Host memory the NPU can read and write. Freed by release() or with the device.
-    void* allocate(std::size_t bytes);
-    void release(void* ptr);
-    // The address the NPU uses for a pointer into an allocation; throws when there is none.
-    std::uint64_t deviceAddress(const void* ptr) const;
+    // Host memory the device can read and write. Freed by release() or with the device.
+    virtual void* allocate(std::size_t bytes) = 0;
+    virtual void release(void* ptr) = 0;
+    // The address the device uses for a pointer into an allocation; throws when there is none.
+    virtual std::uint64_t deviceAddress(const void* ptr) const = 0;
 
-    std::shared_ptr<GraphKernel> createKernel(const std::string& name, const std::uint8_t* elf, std::size_t size);
+    virtual std::shared_ptr<GraphKernel> createKernel(const std::string& name,
+                                                      const std::uint8_t* elf,
+                                                      std::size_t size) = 0;
 
-    const GraphSpec& spec() const;
-
-    class Impl;
-    Impl& impl() const {
-        return *m_impl;
-    }
-
-private:
-    std::unique_ptr<Impl> m_impl;
+    virtual const GraphSpec& spec() const = 0;
 };
 
-// A compiled kernel; immutable. Launches of it are made with GraphLaunch.
-class GraphKernel final {
-public:
-    ~GraphKernel();
-    const std::string& name() const;
+// The device a manifest asks for, by its geometry and CMX budget.
+using DeviceFactory = std::function<std::unique_ptr<GraphDevice>(const GraphSpec&)>;
 
-    class Impl;
-    explicit GraphKernel(std::unique_ptr<Impl> impl);
-    Impl& impl() const {
-        return *m_impl;
-    }
-
-private:
-    std::unique_ptr<Impl> m_impl;
-};
-
-// One launch context of a kernel: its control block, runtime memory and infer request. Not shared between threads.
-class GraphLaunch final {
-public:
-    GraphLaunch(GraphDevice& device, std::shared_ptr<GraphKernel> kernel);
-    ~GraphLaunch();
-    GraphLaunch(const GraphLaunch&) = delete;
-    GraphLaunch& operator=(const GraphLaunch&) = delete;
-
-    // Runs the kernel with these parameters (allocations of the device) and waits for it.
-    void run(const std::vector<void*>& params);
-
-private:
-    class Impl;
-    std::unique_ptr<Impl> m_impl;
-};
+// The NPU: each kernel is compiled once into a one-op ExternalKernel graph by the NPU compiler, through `core`.
+DeviceFactory npuDeviceFactory(ov::ICore* core);
 
 }  // namespace intel_npu::dsl

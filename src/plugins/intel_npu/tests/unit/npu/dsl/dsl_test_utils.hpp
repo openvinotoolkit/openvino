@@ -1,0 +1,326 @@
+// Copyright (C) 2018-2026 Intel Corporation
+// SPDX-License-Identifier: Apache-2.0
+//
+
+// A package of the DSL path written to a temporary directory, and a device that keeps its memory on the host: the
+// Package, the Session and the kernel contract run on them with no NPU.
+
+#pragma once
+
+#include <gmock/gmock.h>
+#include <gtest/gtest.h>
+
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <map>
+#include <memory>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "dsl/graph_launcher.hpp"
+#include "dsl/package.hpp"
+#include "dsl/session.hpp"
+#include "openvino/core/except.hpp"
+#include "openvino/core/type/float16.hpp"
+
+namespace intel_npu::dsl::test {
+
+// What the fixture package below states; the tests compare against these.
+constexpr std::uint32_t kLayers = 2;
+constexpr std::uint32_t kVocab = 8;
+constexpr std::uint32_t kMaxSeq = 16;
+constexpr std::uint32_t kPage = 4;                // positions per KV page
+constexpr std::uint32_t kMaxPages = 4;            // kMaxSeq / kPage
+constexpr std::uint32_t kPageBytes = 32;          // 16 of K, 16 of V
+constexpr std::uint32_t kPrefillTokens = 4;       // the token buffer of the prefill kernel
+constexpr std::uint32_t kWorkers = 2;
+constexpr std::uint32_t kStatusOk = 1;
+constexpr std::uint32_t kSlotWords = 4;           // status slot_bytes / 4
+constexpr std::uint32_t kConfigWords = 8;
+constexpr std::uint32_t kTableWords = 10;         // 2 rows of (kind id, wq lo, wq hi, kv lo, kv hi)
+constexpr std::uint32_t kKindId = 7;
+constexpr std::uint32_t kFirstKernelBarrier = 12;
+constexpr std::uint32_t kWeightBytes = 64;
+// The config words of both kernels: n_layers, position, token (decode) or n_tokens (prefill), want_logits (decode), mode
+constexpr std::size_t kNLayersWord = 0, kPositionWord = 1, kTokenWord = 2, kNTokensWord = 2, kWantLogitsWord = 3,
+                      kModeWord = 4;
+
+// model.json of a package of kLayers layers with one weight (wq) and one paged state (kv) each, a decode and a prefill
+// kernel. The text is formatted so that the tests can edit one field by its exact spelling.
+inline std::string fixtureJson() {
+    return R"({"format":"npudsl-model","version":1,"name":"tiny","arch":"tiny",)"
+           R"("target":{"device_key":"5010","tiles":1,"shaves_per_tile":2,"workers":2,"cmx_free_at_entry":1000,"cmx_budget_bytes":65536,"first_kernel_barrier":12},)"
+           R"("status":{"slot_bytes":16,"ok":1,"profile_bytes":0,"trace_bytes":0},)"
+           R"("limits":{"vocab":8,"max_seq":16,"max_tokens":16},)"
+           R"("table":{"header_words":1,"rows":2,"columns":[{"name":"wq","role":"weight","bytes":64},)"
+           R"({"name":"kv","role":"state","bytes":32,"pages":{"page":4,"max_pages":4,"k_bytes":16,"v_bytes":16}}]},)"
+           R"("kinds":[{"name":"L","id":7,"columns":["wq","kv"]}],"layers":["L","L"],)"
+           R"("kernels":{)"
+           R"("decode":{"name":"decode","config_bytes":32,"config":[{"name":"n_layers","offset":0,"bytes":4,"bind":"n_layers"},)"
+           R"({"name":"position","offset":4,"bytes":4,"bind":"position"},{"name":"token","offset":8,"bytes":4,"bind":"token"},)"
+           R"({"name":"want_logits","offset":12,"bytes":4,"bind":"want_logits"},{"name":"mode","offset":16,"bytes":4,"value":1}],)"
+           R"("params":[{"name":"table","role":"table","bytes":40},{"name":"embed","role":"global","bytes":64},)"
+           R"({"name":"scr","role":"scratch","bytes":128},{"name":"logits","role":"io","bind":"logits","dtype":"f32","bytes":32}]},)"
+           R"("prefill":{"name":"prefill","config_bytes":32,"config":[{"name":"n_layers","offset":0,"bytes":4,"bind":"n_layers"},)"
+           R"({"name":"position","offset":4,"bytes":4,"bind":"position"},{"name":"n_tokens","offset":8,"bytes":4,"bind":"n_tokens"},)"
+           R"({"name":"mode","offset":16,"bytes":4,"value":2}],)"
+           R"("params":[{"name":"table","role":"table","bytes":40},{"name":"embed","role":"global","bytes":64},)"
+           R"({"name":"scr","role":"scratch","bytes":128},{"name":"ids","role":"io","bind":"tokens","dtype":"u32","bytes":16},)"
+           R"({"name":"logits","role":"io","bind":"logits","dtype":"f32","bytes":32}]}},)"
+           R"("package":{"index":"index.txt","globals":"globals.bin","alignment":64,"layers":["layer_00.bin","layer_01.bin"]}})";
+}
+
+// `text` with the first `from` replaced by `to`; throws when `from` is not there (the fixture changed).
+inline std::string replaceFirst(std::string text, const std::string& from, const std::string& to) {
+    const auto at = text.find(from);
+    if (at == std::string::npos) {
+        throw std::logic_error("the fixture has no \"" + from + "\"");
+    }
+    return text.replace(at, from.size(), to);
+}
+
+inline std::string replaceAll(std::string text, const std::string& from, const std::string& to) {
+    if (text.find(from) == std::string::npos) {
+        throw std::logic_error("the fixture has no \"" + from + "\"");
+    }
+    for (auto at = text.find(from); at != std::string::npos; at = text.find(from, at + to.size())) {
+        text.replace(at, from.size(), to);
+    }
+    return text;
+}
+
+// The message of what `f` throws; "<no exception>" when it does not.
+template <class F>
+std::string refusal(F&& f) {
+    try {
+        f();
+    } catch (const std::exception& e) {
+        return e.what();
+    }
+    return "<no exception>";
+}
+
+// The byte every byte of weight `name` of layer `layer` (layer < 0: a global) is written with.
+inline std::uint8_t weightFill(int layer, const std::string& name) {
+    return static_cast<std::uint8_t>((layer + 2) * 16 + (name == "embed" ? 1 : 2));
+}
+
+// A package directory: the model.json, a kernel file per kernel, the weight files and their index. Removed with the object.
+class TempPackage {
+public:
+    explicit TempPackage(const std::string& modelJson = fixtureJson(), bool complete = true) {
+        std::random_device random;
+        m_dir = std::filesystem::temp_directory_path() /
+                ("ov_npu_dsl_test_" + std::to_string((std::uint64_t(random()) << 32) | random()));
+        std::filesystem::create_directories(m_dir);
+        write("model.json", modelJson);
+        if (!complete) {
+            return;
+        }
+        write("npu5010_decode.elf", "decode-elf");
+        write("npu5010_prefill.elf", "prefill-elf");
+        write("globals.bin", std::string(kWeightBytes, static_cast<char>(weightFill(-1, "embed"))));
+        write("layer_00.bin", std::string(kWeightBytes, static_cast<char>(weightFill(0, "wq"))));
+        write("layer_01.bin", std::string(kWeightBytes, static_cast<char>(weightFill(1, "wq"))));
+        write("index.txt", "globals.bin embed 0 64\nlayer_00.bin wq 0 64\nlayer_01.bin wq 0 64\n");
+    }
+    ~TempPackage() {
+        std::error_code ec;
+        std::filesystem::remove_all(m_dir, ec);
+    }
+    TempPackage(const TempPackage&) = delete;
+    TempPackage& operator=(const TempPackage&) = delete;
+
+    const std::filesystem::path& path() const {
+        return m_dir;
+    }
+    void write(const std::string& file, const std::string& bytes) const {
+        std::ofstream out(m_dir / file, std::ios::binary);
+        out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    }
+    void remove(const std::string& file) const {
+        std::filesystem::remove(m_dir / file);
+    }
+
+private:
+    std::filesystem::path m_dir;
+};
+
+// What a launch of the mock device saw, copied before it ran.
+struct LaunchRecord {
+    std::string kernel;
+    std::vector<std::uint32_t> config;  // the config block
+    std::vector<std::uint32_t> table;   // the layer table
+    std::vector<std::uint32_t> tokens;  // the token buffer (the prefill kernel)
+};
+
+// A device whose memory is host memory at fake device addresses above 4 GiB, and whose kernels are not run: a launch
+// is recorded and answers as the test says (status, logits, a failure).
+class MockDevice final : public GraphDevice {
+public:
+    explicit MockDevice(GraphSpec spec) : m_spec(std::move(spec)) {}
+
+    // ---- what a launch does
+    bool launchThrows = false;      // the launch fails with an exception
+    bool statusOk = true;           // every SHAVE reports success...
+    int failingShave = -1;          // ...except this one, when it is >= 0
+    bool logitsAsF16 = false;       // the logits buffer holds f16
+    std::vector<float> logits = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 2.5f, 3.0f, 3.5f};
+    std::vector<LaunchRecord> launches;
+    std::vector<std::string> kernels;  // the kernels created, in order
+    std::vector<std::size_t> kernelSizes;
+
+    // ---- memory
+    // The allocations that were not released.
+    std::size_t liveAllocations() const {
+        return m_live.size();
+    }
+    // The next `n` allocations succeed, the one after throws; -1: never.
+    void failAllocationAfter(long n) {
+        m_failAfter = n;
+    }
+    // The host memory behind a device address of an allocation.
+    std::uint8_t* hostPointer(std::uint64_t address) const {
+        for (const auto& a : m_live) {
+            if (address >= a.second.device && address < a.second.device + a.second.storage.size()) {
+                return const_cast<std::uint8_t*>(a.second.storage.data()) + (address - a.second.device);
+            }
+        }
+        OPENVINO_THROW("mock device: no allocation at ", address);
+    }
+
+    void* allocate(std::size_t bytes) override {
+        if (m_failAfter == 0) {
+            OPENVINO_THROW("mock device: out of memory");
+        }
+        if (m_failAfter > 0) {
+            --m_failAfter;
+        }
+        Allocation a;
+        a.storage.assign(bytes, 0xCD);  // not zero: the code under test must clear what it needs cleared
+        a.device = (std::uint64_t(2) << 32) + m_next++ * 0x100000ull;
+        void* ptr = a.storage.data();
+        m_live[ptr] = std::move(a);
+        return ptr;
+    }
+    void release(void* ptr) override {
+        m_live.erase(ptr);
+    }
+    std::uint64_t deviceAddress(const void* ptr) const override {
+        const auto* p = static_cast<const std::uint8_t*>(ptr);
+        for (const auto& a : m_live) {
+            const auto* base = a.second.storage.data();
+            if (p >= base && p < base + a.second.storage.size()) {
+                return a.second.device + static_cast<std::uint64_t>(p - base);
+            }
+        }
+        OPENVINO_THROW("DSL: a pointer that is not in a device allocation");
+    }
+
+    std::shared_ptr<GraphKernel> createKernel(const std::string& name, const std::uint8_t*, std::size_t size) override {
+        kernels.push_back(name);
+        kernelSizes.push_back(size);
+        return std::make_shared<Kernel>(*this, name);
+    }
+    const GraphSpec& spec() const override {
+        return m_spec;
+    }
+
+private:
+    struct Allocation {
+        std::vector<std::uint8_t> storage;
+        std::uint64_t device = 0;
+    };
+
+    class Launch final : public GraphLaunch {
+    public:
+        Launch(MockDevice& device, std::string kernel) : m_device(device), m_kernel(std::move(kernel)) {}
+        void run(const std::vector<void*>& params) override {
+            const bool prefill = m_kernel == "prefill";
+            LaunchRecord record;
+            record.kernel = m_kernel;
+            const auto* config = static_cast<const std::uint32_t*>(params.at(0));
+            record.config.assign(config, config + kConfigWords);
+            const auto* table = static_cast<const std::uint32_t*>(params.at(1));
+            record.table.assign(table, table + kTableWords);
+            if (prefill) {
+                const auto* tokens = static_cast<const std::uint32_t*>(params.at(4));
+                record.tokens.assign(tokens, tokens + kPrefillTokens);
+            }
+            m_device.launches.push_back(std::move(record));
+            if (m_device.launchThrows) {
+                throw std::runtime_error("mock device: the launch failed");
+            }
+            auto* status = static_cast<std::uint32_t*>(params.back());
+            for (std::uint32_t w = 0; w < kWorkers; ++w) {
+                status[w * kSlotWords] = m_device.statusOk && static_cast<int>(w) != m_device.failingShave ? kStatusOk : 3;
+            }
+            void* logits = params.at(params.size() - 2);
+            if (m_device.logitsAsF16) {
+                auto* half = static_cast<std::uint16_t*>(logits);
+                for (std::size_t i = 0; i < m_device.logits.size(); ++i) {
+                    half[i] = ov::float16(m_device.logits[i]).to_bits();
+                }
+            } else {
+                std::memcpy(logits, m_device.logits.data(), m_device.logits.size() * sizeof(float));
+            }
+        }
+
+    private:
+        MockDevice& m_device;
+        std::string m_kernel;
+    };
+
+    class Kernel final : public GraphKernel {
+    public:
+        Kernel(MockDevice& device, std::string name) : m_device(device), m_name(std::move(name)) {}
+        const std::string& name() const override {
+            return m_name;
+        }
+        std::unique_ptr<GraphLaunch> createLaunch() override {
+            return std::make_unique<Launch>(m_device, m_name);
+        }
+
+    private:
+        MockDevice& m_device;
+        std::string m_name;
+    };
+
+    GraphSpec m_spec;
+    std::map<void*, Allocation> m_live;
+    std::uint64_t m_next = 1;
+    long m_failAfter = -1;
+};
+
+// A package loaded on a MockDevice; `device` is owned by `package`.
+struct Loaded {
+    std::shared_ptr<Package> package;
+    MockDevice* device = nullptr;
+    GraphSpec spec;  // what the package asked the device for
+};
+
+inline Loaded load(const TempPackage& dir) {
+    Loaded loaded;
+    loaded.package = std::make_shared<Package>(dir.path(), DeviceFactory([&loaded](const GraphSpec& spec) {
+                                                    loaded.spec = spec;
+                                                    auto device = std::make_unique<MockDevice>(spec);
+                                                    loaded.device = device.get();
+                                                    return device;
+                                                }));
+    return loaded;
+}
+
+inline std::vector<std::uint32_t> ids(std::uint32_t first, std::size_t n) {
+    std::vector<std::uint32_t> ids(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        ids[i] = static_cast<std::uint32_t>((first + i) % kVocab);
+    }
+    return ids;
+}
+
+}  // namespace intel_npu::dsl::test

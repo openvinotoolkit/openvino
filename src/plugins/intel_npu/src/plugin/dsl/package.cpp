@@ -41,14 +41,13 @@ Manifest readManifest(const fs::path& directory) {
     return parseManifest(readText(directory / "model.json"));
 }
 
-GraphSpec specOf(const Manifest& m, ov::ICore* core) {
+GraphSpec specOf(const Manifest& m) {
     GraphSpec spec;
     spec.deviceKey = m.deviceKey;
     spec.tiles = m.tiles;
     spec.shavesPerTile = m.shavesPerTile;
     spec.scratchBytes = m.cmxBudgetBytes;
     spec.compilerBarriers = m.firstKernelBarrier;
-    spec.core = core;
     return spec;
 }
 
@@ -91,14 +90,15 @@ std::uint64_t number(const std::string& s) {
 
 }  // namespace
 
-Package::Package(const fs::path& directory, ov::ICore* core)
+Package::Package(const fs::path& directory, const DeviceFactory& makeDevice)
     : m_manifest(readManifest(directory)),
-      m_device(specOf(m_manifest, core)) {
+      m_device(makeDevice(specOf(m_manifest))) {
+    OPENVINO_ASSERT(m_device, "DSL: no device");
     const auto& m = m_manifest;
     // Every kernel exists before gigabytes of weights are allocated.
     const auto elf = [&](const KernelDesc& kernel) {
         const auto bytes = readKernel(directory, m, kernel);
-        return m_device.createKernel(kernel.name, bytes.data(), bytes.size());
+        return m_device->createKernel(kernel.name, bytes.data(), bytes.size());
     };
     m_decode = elf(m.decode);
     m_prefill = elf(m.prefill);
@@ -118,7 +118,7 @@ Package::Package(const fs::path& directory, ov::ICore* core)
     m_weightPointers.assign(m.weights.size(), nullptr);
     std::size_t w = 0;
     for (std::size_t s = 0; s < scopes.size(); ++s) {
-        auto* base = static_cast<std::uint8_t*>(m_device.allocate(arenaBytes[s]));
+        auto* base = static_cast<std::uint8_t*>(m_device->allocate(arenaBytes[s]));
         for (; w < m.weights.size() && m.weights[w].layer == scopes[s]; ++w) {
             m_weightPointers[w] = base + offsets[w];
             m_weights[{m.weights[w].layer, m.weights[w].name}] = m_weightPointers[w];
@@ -152,7 +152,7 @@ void* Package::scratch(const std::string& name) const {
 }
 
 void* Package::allocateZeroed(std::uint64_t bytes) {
-    void* p = m_device.allocate(static_cast<std::size_t>(bytes));
+    void* p = m_device->allocate(static_cast<std::size_t>(bytes));
     std::memset(p, 0, static_cast<std::size_t>(bytes));
     return p;
 }

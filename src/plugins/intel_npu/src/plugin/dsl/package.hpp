@@ -23,8 +23,9 @@ namespace intel_npu::dsl {
 // what is a conversation's own (KV cache, token buffers, position) belongs to the request.
 class Package final {
 public:
-    // Reads the model.json in `directory`, compiles the kernels (with the plugin's `core`) and loads the weights.
-    Package(const std::filesystem::path& directory, ov::ICore* core);
+    // Reads the model.json in `directory`, creates the device with `makeDevice` (npuDeviceFactory for the NPU), compiles
+    // the kernels and loads the weights.
+    Package(const std::filesystem::path& directory, const DeviceFactory& makeDevice);
     Package(const Package&) = delete;
     Package& operator=(const Package&) = delete;
 
@@ -32,7 +33,7 @@ public:
         return m_manifest;
     }
     GraphDevice& device() {
-        return m_device;
+        return *m_device;
     }
     const std::shared_ptr<GraphKernel>& decodeKernel() const {
         return m_decode;
@@ -60,7 +61,7 @@ private:
     void loadWeights(const std::filesystem::path& directory);
 
     Manifest m_manifest;
-    GraphDevice m_device;
+    std::unique_ptr<GraphDevice> m_device;  // before the kernels: they are compiled on it
     std::shared_ptr<GraphKernel> m_decode;
     std::shared_ptr<GraphKernel> m_prefill;
     std::map<std::pair<int, std::string>, std::uint8_t*> m_weights;

@@ -209,94 +209,114 @@ ov::SoPtr<ov::ICompiledModel> compileKernel(const GraphSpec& spec, const std::ui
 
 }  // namespace
 
+namespace {
+
 // ---- device
 
-class GraphDevice::Impl final {
+class NpuDevice final : public GraphDevice {
 public:
+    explicit NpuDevice(GraphSpec spec) : m_spec(std::move(spec)) {
+        OPENVINO_ASSERT(!m_spec.deviceKey.empty() && m_spec.tiles != 0 && m_spec.shavesPerTile != 0 &&
+                            m_spec.core != nullptr,
+                        "DSL: the graph device spec is incomplete");
+        OPENVINO_ASSERT(m_spec.tiles * m_spec.shavesPerTile <= npu::KernelRuntimeMemory::kMaxShaves,
+                        "DSL: ",
+                        m_spec.tiles * m_spec.shavesPerTile,
+                        " SHAVEs are more than a kernel can address");
+        m_context = m_spec.core->get_default_context("NPU");
+        m_level0 = m_context->get_property().at(ov::intel_npu::l0_context.name()).as<void*>();
+    }
+
+    const GraphSpec& spec() const override {
+        return m_spec;
+    }
+    const ov::SoPtr<ov::IRemoteContext>& context() const {
+        return m_context;
+    }
+
+    void* allocate(std::size_t bytes) override {
+        OPENVINO_ASSERT(bytes != 0, "DSL: an allocation of zero bytes");
+        ov::SoPtr<ov::ITensor> tensor = m_context->create_host_tensor(ov::element::u8, ov::Shape{bytes});
+        void* ptr = tensor->data();
+        void* base = nullptr;
+        const auto result =
+            intel_npu::zeMemGetAddressRange(static_cast<ze_context_handle_t>(m_level0), ptr, &base, nullptr);
+        OPENVINO_ASSERT(result == ZE_RESULT_SUCCESS && base != nullptr, "DSL: zeMemGetAddressRange failed");
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_allocations[reinterpret_cast<std::uintptr_t>(ptr)] = {std::move(tensor),
+                                                                bytes,
+                                                                reinterpret_cast<std::uint64_t>(base)};
+        return ptr;
+    }
+
+    void release(void* ptr) override {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_allocations.erase(reinterpret_cast<std::uintptr_t>(ptr));
+    }
+
+    std::uint64_t deviceAddress(const void* ptr) const override {
+        const auto address = reinterpret_cast<std::uintptr_t>(ptr);
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto it = m_allocations.upper_bound(address);
+        OPENVINO_ASSERT(it != m_allocations.begin(), "DSL: a pointer that is not in a device allocation");
+        --it;
+        OPENVINO_ASSERT(address - it->first < it->second.size, "DSL: a pointer that is not in a device allocation");
+        return it->second.device + (address - it->first);
+    }
+
+    std::shared_ptr<GraphKernel> createKernel(const std::string& name,
+                                              const std::uint8_t* elf,
+                                              std::size_t size) override;
+
+private:
     struct Allocation {
         ov::SoPtr<ov::ITensor> tensor;
         std::size_t size = 0;
         std::uint64_t device = 0;
     };
 
-    explicit Impl(GraphSpec graphSpec) : spec(std::move(graphSpec)) {
-        OPENVINO_ASSERT(!spec.deviceKey.empty() && spec.tiles != 0 && spec.shavesPerTile != 0 && spec.core != nullptr,
-                        "DSL: the graph device spec is incomplete");
-        OPENVINO_ASSERT(spec.tiles * spec.shavesPerTile <= npu::KernelRuntimeMemory::kMaxShaves,
-                        "DSL: ",
-                        spec.tiles * spec.shavesPerTile,
-                        " SHAVEs are more than a kernel can address");
-        context = spec.core->get_default_context("NPU");
-        level0 = context->get_property().at(ov::intel_npu::l0_context.name()).as<void*>();
-    }
-
-    GraphSpec spec;
-    ov::SoPtr<ov::IRemoteContext> context;
-    void* level0 = nullptr;
-    mutable std::mutex mutex;
-    std::map<std::uintptr_t, Allocation> allocations;
+    GraphSpec m_spec;
+    ov::SoPtr<ov::IRemoteContext> m_context;
+    void* m_level0 = nullptr;
+    mutable std::mutex m_mutex;
+    std::map<std::uintptr_t, Allocation> m_allocations;
 };
-
-GraphDevice::GraphDevice(GraphSpec spec) : m_impl(std::make_unique<Impl>(std::move(spec))) {}
-
-GraphDevice::~GraphDevice() = default;
-
-const GraphSpec& GraphDevice::spec() const {
-    return m_impl->spec;
-}
-
-void* GraphDevice::allocate(std::size_t bytes) {
-    OPENVINO_ASSERT(bytes != 0, "DSL: an allocation of zero bytes");
-    ov::SoPtr<ov::ITensor> tensor = m_impl->context->create_host_tensor(ov::element::u8, ov::Shape{bytes});
-    void* ptr = tensor->data();
-    void* base = nullptr;
-    const auto result =
-        intel_npu::zeMemGetAddressRange(static_cast<ze_context_handle_t>(m_impl->level0), ptr, &base, nullptr);
-    OPENVINO_ASSERT(result == ZE_RESULT_SUCCESS && base != nullptr, "DSL: zeMemGetAddressRange failed");
-    std::lock_guard<std::mutex> lock(m_impl->mutex);
-    m_impl->allocations[reinterpret_cast<std::uintptr_t>(ptr)] = {std::move(tensor),
-                                                                  bytes,
-                                                                  reinterpret_cast<std::uint64_t>(base)};
-    return ptr;
-}
-
-void GraphDevice::release(void* ptr) {
-    std::lock_guard<std::mutex> lock(m_impl->mutex);
-    m_impl->allocations.erase(reinterpret_cast<std::uintptr_t>(ptr));
-}
-
-std::uint64_t GraphDevice::deviceAddress(const void* ptr) const {
-    const auto address = reinterpret_cast<std::uintptr_t>(ptr);
-    std::lock_guard<std::mutex> lock(m_impl->mutex);
-    auto it = m_impl->allocations.upper_bound(address);
-    OPENVINO_ASSERT(it != m_impl->allocations.begin(), "DSL: a pointer that is not in a device allocation");
-    --it;
-    OPENVINO_ASSERT(address - it->first < it->second.size, "DSL: a pointer that is not in a device allocation");
-    return it->second.device + (address - it->first);
-}
 
 // ---- kernel
 
-class GraphKernel::Impl final {
+class NpuKernel final : public GraphKernel, public std::enable_shared_from_this<NpuKernel> {
 public:
-    std::string name;
-    std::vector<std::uint8_t> argData;  // the kernel's .arg.data, copied to every SHAVE's window at each launch
-    ov::SoPtr<ov::ICompiledModel> compiled;
+    NpuKernel(NpuDevice& device, std::string name, std::vector<std::uint8_t> argData, ov::SoPtr<ov::ICompiledModel> compiled)
+        : m_device(device),
+          m_name(std::move(name)),
+          m_argData(std::move(argData)),
+          m_compiled(std::move(compiled)) {}
+
+    const std::string& name() const override {
+        return m_name;
+    }
+    std::unique_ptr<GraphLaunch> createLaunch() override;
+
+    NpuDevice& device() const {
+        return m_device;
+    }
+    const std::vector<std::uint8_t>& argData() const {  // the kernel's .arg.data, copied to every SHAVE's window at each launch
+        return m_argData;
+    }
+    const ov::SoPtr<ov::ICompiledModel>& compiled() const {
+        return m_compiled;
+    }
+
+private:
+    NpuDevice& m_device;
+    std::string m_name;
+    std::vector<std::uint8_t> m_argData;
+    ov::SoPtr<ov::ICompiledModel> m_compiled;
 };
 
-GraphKernel::GraphKernel(std::unique_ptr<Impl> impl) : m_impl(std::move(impl)) {}
-
-GraphKernel::~GraphKernel() = default;
-
-const std::string& GraphKernel::name() const {
-    return m_impl->name;
-}
-
-std::shared_ptr<GraphKernel> GraphDevice::createKernel(const std::string& name,
-                                                       const std::uint8_t* elf,
-                                                       std::size_t size) {
+std::shared_ptr<GraphKernel> NpuDevice::createKernel(const std::string& name, const std::uint8_t* elf, std::size_t size) {
     OPENVINO_ASSERT(elf != nullptr && size != 0, "DSL: kernel ", name, " has no ELF");
-    OPENVINO_ASSERT(m_impl->spec.scratchBytes != 0, "DSL: the CMX scratch size of the kernels is not set");
+    OPENVINO_ASSERT(m_spec.scratchBytes != 0, "DSL: the CMX scratch size of the kernels is not set");
     const auto [offset, sectionSize] = elfSection32(elf, size, ".arg.data");
     OPENVINO_ASSERT(sectionSize <= sizeof(npu::KernelRuntimeMemory::WindowedData::dataSection),
                     "DSL: .arg.data of kernel ",
@@ -304,75 +324,84 @@ std::shared_ptr<GraphKernel> GraphDevice::createKernel(const std::string& name,
                     " is too large (",
                     sectionSize,
                     " bytes)");
-    auto impl = std::make_unique<GraphKernel::Impl>();
-    impl->name = name;
-    impl->argData.assign(elf + offset, elf + offset + sectionSize);
-    impl->compiled = compileKernel(m_impl->spec, elf, size);
-    return std::make_shared<GraphKernel>(std::move(impl));
+    return std::make_shared<NpuKernel>(*this,
+                                       name,
+                                       std::vector<std::uint8_t>(elf + offset, elf + offset + sectionSize),
+                                       compileKernel(m_spec, elf, size));
 }
 
 // ---- launch
 
-class GraphLaunch::Impl final {
+// One launch context of a kernel: its control block, runtime memory and infer request.
+class NpuLaunch final : public GraphLaunch {
 public:
-    Impl(GraphDevice& dev, std::shared_ptr<GraphKernel> graphKernel) : device(dev), kernel(std::move(graphKernel)) {
-        const auto& compiled = kernel->impl().compiled;
+    explicit NpuLaunch(std::shared_ptr<NpuKernel> kernel) : m_kernel(std::move(kernel)), m_device(m_kernel->device()) {
+        const auto& compiled = m_kernel->compiled();
         const auto& inPort = compiled->inputs().at(0);
         const auto& outPort = compiled->outputs().at(0);
-        const auto& context = device.impl().context;
-        in = context->create_host_tensor(inPort.get_element_type(), inPort.get_shape());
-        out = context->create_host_tensor(outPort.get_element_type(), outPort.get_shape());
-        OPENVINO_ASSERT(in->get_byte_size() >= sizeof(npu::KernelInOut),
+        const auto& context = m_device.context();
+        m_in = context->create_host_tensor(inPort.get_element_type(), inPort.get_shape());
+        m_out = context->create_host_tensor(outPort.get_element_type(), outPort.get_shape());
+        OPENVINO_ASSERT(m_in->get_byte_size() >= sizeof(npu::KernelInOut),
                         "DSL: the control block does not fit the kernel's input");
 
-        runtime = static_cast<npu::KernelRuntimeMemory*>(device.allocate(sizeof(npu::KernelRuntimeMemory)));
-        std::memset(runtime, 0, sizeof(*runtime));
-        control = static_cast<npu::KernelInOut*>(in->data());
-        std::memset(control, 0, sizeof(*control));
-        std::memset(out->data(), 0, out->get_byte_size());
-        control->shavesPerTile = static_cast<std::uint8_t>(device.spec().shavesPerTile);
-        control->numTiles = static_cast<std::uint8_t>(device.spec().tiles);
-        control->runtimeMemoryAddr = device.deviceAddress(runtime);
-        control->profilingEnabled = 0;
+        m_runtime = static_cast<npu::KernelRuntimeMemory*>(m_device.allocate(sizeof(npu::KernelRuntimeMemory)));
+        std::memset(m_runtime, 0, sizeof(*m_runtime));
+        m_control = static_cast<npu::KernelInOut*>(m_in->data());
+        std::memset(m_control, 0, sizeof(*m_control));
+        std::memset(m_out->data(), 0, m_out->get_byte_size());
+        m_control->shavesPerTile = static_cast<std::uint8_t>(m_device.spec().shavesPerTile);
+        m_control->numTiles = static_cast<std::uint8_t>(m_device.spec().tiles);
+        m_control->runtimeMemoryAddr = m_device.deviceAddress(m_runtime);
+        m_control->profilingEnabled = 0;
 
-        request = compiled->create_infer_request();
-        request->set_tensor(inPort, in);
-        request->set_tensor(outPort, out);
+        m_request = compiled->create_infer_request();
+        m_request->set_tensor(inPort, m_in);
+        m_request->set_tensor(outPort, m_out);
     }
 
-    ~Impl() {
-        request.reset();
-        in = {};
-        out = {};
-        device.release(runtime);
+    ~NpuLaunch() override {
+        m_request.reset();
+        m_in = {};
+        m_out = {};
+        m_device.release(m_runtime);
     }
 
-    GraphDevice& device;
-    std::shared_ptr<GraphKernel> kernel;
-    std::shared_ptr<ov::IAsyncInferRequest> request;
-    ov::SoPtr<ov::ITensor> in, out;
-    npu::KernelRuntimeMemory* runtime = nullptr;
-    npu::KernelInOut* control = nullptr;
+    void run(const std::vector<void*>& params) override {
+        OPENVINO_ASSERT(params.size() <= npu::KernelRuntimeMemory::kMaxParams, "DSL: too many kernel parameters");
+        for (std::size_t i = 0; i < params.size(); ++i) {
+            m_runtime->params[i] = m_device.deviceAddress(params[i]);
+        }
+        const auto& data = m_kernel->argData();
+        const auto shaves = m_device.spec().tiles * m_device.spec().shavesPerTile;
+        for (std::size_t s = 0; s < shaves; ++s) {
+            std::memcpy(m_runtime->windowedData[s].dataSection, data.data(), data.size());
+        }
+        m_control->numParams = static_cast<std::uint8_t>(params.size());
+        m_request->infer();
+    }
+
+private:
+    std::shared_ptr<NpuKernel> m_kernel;
+    NpuDevice& m_device;
+    std::shared_ptr<ov::IAsyncInferRequest> m_request;
+    ov::SoPtr<ov::ITensor> m_in, m_out;
+    npu::KernelRuntimeMemory* m_runtime = nullptr;
+    npu::KernelInOut* m_control = nullptr;
 };
 
-GraphLaunch::GraphLaunch(GraphDevice& device, std::shared_ptr<GraphKernel> kernel)
-    : m_impl(std::make_unique<Impl>(device, std::move(kernel))) {}
+std::unique_ptr<GraphLaunch> NpuKernel::createLaunch() {
+    return std::make_unique<NpuLaunch>(shared_from_this());
+}
 
-GraphLaunch::~GraphLaunch() = default;
+}  // namespace
 
-void GraphLaunch::run(const std::vector<void*>& params) {
-    auto& self = *m_impl;
-    OPENVINO_ASSERT(params.size() <= npu::KernelRuntimeMemory::kMaxParams, "DSL: too many kernel parameters");
-    for (std::size_t i = 0; i < params.size(); ++i) {
-        self.runtime->params[i] = self.device.deviceAddress(params[i]);
-    }
-    const auto& data = self.kernel->impl().argData;
-    const auto shaves = self.device.spec().tiles * self.device.spec().shavesPerTile;
-    for (std::size_t s = 0; s < shaves; ++s) {
-        std::memcpy(self.runtime->windowedData[s].dataSection, data.data(), data.size());
-    }
-    self.control->numParams = static_cast<std::uint8_t>(params.size());
-    self.request->infer();
+DeviceFactory npuDeviceFactory(ov::ICore* core) {
+    return [core](const GraphSpec& spec) -> std::unique_ptr<GraphDevice> {
+        GraphSpec withCore = spec;
+        withCore.core = core;
+        return std::make_unique<NpuDevice>(std::move(withCore));
+    };
 }
 
 }  // namespace intel_npu::dsl

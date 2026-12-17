@@ -1,0 +1,384 @@
+// Copyright (C) 2018-2026 Intel Corporation
+// SPDX-License-Identifier: Apache-2.0
+//
+
+// A Session on a Package whose device is not the NPU: the layer table and the KV pages it builds, the kernel and the
+// config words each step asks for, position, seek and reset, and what happens after a device error. These tests run on
+// the host with no NPU.
+
+#include <gtest/gtest.h>
+
+#include <cmath>
+#include <limits>
+
+#include "dsl_test_utils.hpp"
+
+namespace intel_npu::dsl::test {
+namespace {
+
+using ::testing::HasSubstr;
+
+constexpr const char* kNoException = "<no exception>";
+
+class DslSession : public ::testing::Test {
+protected:
+    void SetUp() override {
+        loaded = load(dir);
+        baseline = device().liveAllocations();  // the package's own memory
+        session = std::make_unique<Session>(loaded.package);
+    }
+
+    MockDevice& device() {
+        return *loaded.device;
+    }
+    const LaunchRecord& lastLaunch() {
+        return device().launches.back();
+    }
+    // The page directory of a layer, found through the layer table a launch saw.
+    const std::uint32_t* directory(std::size_t layer, const LaunchRecord& launch) {
+        const auto& table = launch.table;
+        const std::uint64_t address = table.at(layer * 5 + 3) | (std::uint64_t(table.at(layer * 5 + 4)) << 32);
+        return reinterpret_cast<const std::uint32_t*>(device().hostPointer(address));
+    }
+    static std::uint64_t pageAddress(const std::uint32_t* directory, std::size_t page) {
+        return directory[page * 2] | (std::uint64_t(directory[page * 2 + 1]) << 32);
+    }
+    void step(std::size_t n, std::size_t pos) {
+        const auto tokens = ids(static_cast<std::uint32_t>(pos), n);
+        session->fill(tokens.data(), n, pos);
+    }
+
+    TempPackage dir;
+    Loaded loaded;
+    std::size_t baseline = 0;
+    std::unique_ptr<Session> session;  // last: it goes before the package
+};
+
+// ---- what the session builds
+
+TEST_F(DslSession, StartsAtPositionZero) {
+    EXPECT_EQ(session->position(), 0u);
+    EXPECT_TRUE(session->canRewindTo(0));
+    EXPECT_FALSE(session->canRewindTo(1));
+    EXPECT_TRUE(device().launches.empty()) << "creating a session launches nothing";
+}
+
+TEST_F(DslSession, TheLayerTablePointsAtTheWeightsAndTheStateOfEveryLayer) {
+    step(1, 0);
+    const auto& table = lastLaunch().table;
+    ASSERT_EQ(table.size(), kTableWords);
+    for (std::size_t layer = 0; layer < kLayers; ++layer) {
+        EXPECT_EQ(table[layer * 5], kKindId);
+        const std::uint64_t wq = table[layer * 5 + 1] | (std::uint64_t(table[layer * 5 + 2]) << 32);
+        EXPECT_EQ(wq, device().deviceAddress(loaded.package->weight(static_cast<int>(layer), "wq"))) << "layer " << layer;
+        EXPECT_GT(wq, 0xFFFFFFFFull) << "the high word is written";
+        const std::uint64_t kv = table[layer * 5 + 3] | (std::uint64_t(table[layer * 5 + 4]) << 32);
+        EXPECT_NE(kv, 0u);
+        EXPECT_NE(kv, wq);
+    }
+    EXPECT_NE(table[3] | (std::uint64_t(table[4]) << 32), table[8] | (std::uint64_t(table[9]) << 32))
+        << "each layer has its own page directory";
+}
+
+TEST_F(DslSession, TheKernelParametersAreTheConfigBlockThenTheManifestOrderThenTheStatus) {
+    // the mock reads params 0, 1, 4 (tokens, prefill) and the last two: a launch with another layout would read garbage
+    step(1, 0);
+    step(3, 1);
+    ASSERT_EQ(device().launches.size(), 2u);
+    EXPECT_EQ(device().launches[0].config.size(), kConfigWords);
+    EXPECT_EQ(device().launches[1].tokens, (std::vector<std::uint32_t>{1, 2, 3, 0}));
+}
+
+// ---- steps
+
+TEST_F(DslSession, OneTokenGoesThroughTheDecodeKernelAndSeveralThroughThePrefillKernel) {
+    step(1, 0);
+    EXPECT_EQ(lastLaunch().kernel, "decode");
+    step(4, 1);
+    EXPECT_EQ(lastLaunch().kernel, "prefill");
+    step(2, 5);
+    EXPECT_EQ(lastLaunch().kernel, "prefill");
+    step(1, 7);
+    EXPECT_EQ(lastLaunch().kernel, "decode");
+    EXPECT_EQ(session->position(), 8u);
+}
+
+TEST_F(DslSession, TheConfigWordsCarryTheStep) {
+    const std::vector<std::uint32_t> one{5};
+    session->fill(one.data(), 1, 0);
+    auto config = lastLaunch().config;
+    EXPECT_EQ(config[kNLayersWord], kLayers);
+    EXPECT_EQ(config[kPositionWord], 0u);
+    EXPECT_EQ(config[kTokenWord], 5u);
+    EXPECT_EQ(config[kWantLogitsWord], 0u) << "a fill asks for no logits";
+    EXPECT_EQ(config[kModeWord], 1u) << "a constant of the decode kernel";
+
+    std::vector<float> logits(kVocab);
+    session->eval(one.data(), 1, 1, logits.data());
+    config = lastLaunch().config;
+    EXPECT_EQ(config[kPositionWord], 1u);
+    EXPECT_EQ(config[kWantLogitsWord], 1u) << "an eval asks for the logits";
+
+    const auto four = ids(2, 4);
+    session->fill(four.data(), 4, 2);
+    config = lastLaunch().config;
+    EXPECT_EQ(config[kNLayersWord], kLayers);
+    EXPECT_EQ(config[kPositionWord], 2u);
+    EXPECT_EQ(config[kNTokensWord], 4u);
+    EXPECT_EQ(config[kModeWord], 2u) << "a constant of the prefill kernel";
+}
+
+TEST_F(DslSession, EvalReturnsTheLogitsTheKernelWrote) {
+    std::vector<float> logits(kVocab, -1.0f);
+    const std::vector<std::uint32_t> one{3};
+    session->eval(one.data(), 1, 0, logits.data());
+    EXPECT_EQ(logits, device().logits);
+    EXPECT_EQ(session->position(), 1u);
+}
+
+TEST(DslSessionLogits, AnF16LogitsBufferIsConverted) {
+    TempPackage dir(replaceAll(fixtureJson(), R"("dtype":"f32","bytes":32)", R"("dtype":"f16","bytes":16)"));
+    auto loaded = load(dir);
+    loaded.device->logitsAsF16 = true;
+    Session session(loaded.package);
+    std::vector<float> logits(kVocab, -1.0f);
+    const std::vector<std::uint32_t> one{3};
+    session.eval(one.data(), 1, 0, logits.data());
+    EXPECT_EQ(logits, loaded.device->logits);
+}
+
+TEST_F(DslSession, TheTokenBufferHoldsTheTokensOfThePrefillStep) {
+    const std::vector<std::uint32_t> tokens{7, 6, 5};
+    session->fill(tokens.data(), 3, 0);
+    EXPECT_EQ(lastLaunch().tokens, (std::vector<std::uint32_t>{7, 6, 5, 0}));
+}
+
+// ---- the KV cache
+
+TEST_F(DslSession, KvPagesAreAddedAsTheContextGrows) {
+    step(4, 0);  // positions 0..3: page 0
+    const auto first = lastLaunch();
+    for (std::size_t layer = 0; layer < kLayers; ++layer) {
+        const auto* dirOfLayer = directory(layer, first);
+        EXPECT_NE(pageAddress(dirOfLayer, 0), 0u) << "layer " << layer;
+        EXPECT_EQ(pageAddress(dirOfLayer, 1), 0u) << "a page that was not added is 0";
+    }
+    step(1, 4);  // position 4: page 1
+    for (std::size_t layer = 0; layer < kLayers; ++layer) {
+        const auto* dirOfLayer = directory(layer, first);
+        EXPECT_NE(pageAddress(dirOfLayer, 1), 0u) << "layer " << layer;
+        EXPECT_EQ(pageAddress(dirOfLayer, 2), 0u);
+    }
+    EXPECT_NE(pageAddress(directory(0, first), 0), pageAddress(directory(1, first), 0)) << "layers do not share pages";
+    EXPECT_NE(pageAddress(directory(0, first), 0), pageAddress(directory(0, first), 1));
+}
+
+TEST_F(DslSession, APageIsZeroedAndItsKAndVAreOneBlock) {
+    step(1, 0);
+    const auto* dirOfLayer = directory(0, lastLaunch());
+    const auto k = pageAddress(dirOfLayer, 0);
+    const auto* host = device().hostPointer(k);
+    for (std::uint32_t i = 0; i < kPageBytes; ++i) {
+        ASSERT_EQ(host[i], 0) << "byte " << i << " (the device memory was not zero when allocated)";
+    }
+    EXPECT_EQ(device().hostPointer(k + 16), host + 16) << "the V of a page follows its K";
+}
+
+TEST_F(DslSession, TheContextEndsWhereTheDirectoryEnds) {
+    for (std::size_t pos = 0; pos < kMaxSeq; pos += 4) {
+        step(4, pos);
+    }
+    EXPECT_EQ(session->position(), kMaxSeq);
+    const auto launches = device().launches.size();
+    EXPECT_THAT(refusal([&] { step(1, kMaxSeq); }), HasSubstr("at most 16 positions"));
+    EXPECT_EQ(device().launches.size(), launches) << "nothing was launched";
+    const auto* dirOfLayer = directory(0, lastLaunch());
+    for (std::size_t page = 0; page < kMaxPages; ++page) {
+        EXPECT_NE(pageAddress(dirOfLayer, page), 0u) << "page " << page;
+    }
+}
+
+TEST_F(DslSession, AFailedAllocationOfPagesCanBeRetried) {
+    device().failAllocationAfter(1);  // the pages of the first layer are allocated, those of the second are not
+    EXPECT_THAT(refusal([&] { step(4, 0); }), HasSubstr("out of memory"));
+    EXPECT_EQ(session->position(), 0u);
+    EXPECT_TRUE(device().launches.empty());
+
+    device().failAllocationAfter(-1);
+    step(4, 0);
+    EXPECT_EQ(session->position(), 4u);
+    for (std::size_t layer = 0; layer < kLayers; ++layer) {
+        EXPECT_NE(pageAddress(directory(layer, lastLaunch()), 0), 0u) << "layer " << layer;
+    }
+}
+
+// ---- position, seek, reset
+
+TEST_F(DslSession, PositionFollowsTheTokensTheSessionHolds) {
+    step(4, 0);
+    EXPECT_EQ(session->position(), 4u);
+    step(1, 4);
+    EXPECT_EQ(session->position(), 5u);
+}
+
+TEST_F(DslSession, SeekGoesBackToAPositionTheSessionHolds) {
+    step(4, 0);
+    step(2, 4);
+    EXPECT_TRUE(session->canRewindTo(6));
+    EXPECT_TRUE(session->canRewindTo(3));
+    EXPECT_TRUE(session->canRewindTo(0));
+    EXPECT_FALSE(session->canRewindTo(7));
+
+    session->seek(3);
+    EXPECT_EQ(session->position(), 3u);
+    step(1, 3);  // the next token is written at the position it seeked to
+    EXPECT_EQ(lastLaunch().config[kPositionWord], 3u);
+    EXPECT_EQ(session->position(), 4u);
+}
+
+TEST_F(DslSession, SeekDoesNotGoForward) {
+    step(2, 0);
+    EXPECT_THAT(refusal([&] { session->seek(3); }), HasSubstr("a seek only goes back"));
+    EXPECT_EQ(session->position(), 2u);
+    session->seek(2);  // to where it is: allowed
+    EXPECT_EQ(session->position(), 2u);
+}
+
+TEST_F(DslSession, ResetStartsANewConversationAndZeroesThePages) {
+    step(4, 0);
+    step(2, 4);
+    const auto launch = lastLaunch();
+    const std::uint64_t page0 = pageAddress(directory(0, launch), 0);
+    const std::uint64_t page1 = pageAddress(directory(1, launch), 1);
+    std::memset(device().hostPointer(page0), 0xAB, kPageBytes);
+    std::memset(device().hostPointer(page1), 0xCD, kPageBytes);
+
+    session->reset();
+    EXPECT_EQ(session->position(), 0u);
+    for (std::uint32_t i = 0; i < kPageBytes; ++i) {
+        ASSERT_EQ(device().hostPointer(page0)[i], 0) << "K/V byte " << i;
+        ASSERT_EQ(device().hostPointer(page1)[i], 0) << "K/V byte " << i;
+    }
+    EXPECT_EQ(pageAddress(directory(0, launch), 0), page0) << "the pages stay where they are";
+
+    step(4, 0);  // a new conversation runs from position 0 again
+    EXPECT_EQ(lastLaunch().config[kPositionWord], 0u);
+}
+
+TEST_F(DslSession, TwoSessionsOfOnePackageShareTheWeightsAndNothingElse) {
+    Session other(loaded.package);
+    step(4, 0);
+    const std::vector<std::uint32_t> one{1};
+    other.fill(one.data(), 1, 0);
+    EXPECT_EQ(session->position(), 4u);
+    EXPECT_EQ(other.position(), 1u);
+    const auto& mine = device().launches[0].table;
+    const auto& theirs = device().launches[1].table;
+    EXPECT_EQ(mine[1], theirs[1]) << "the weights are the package's";
+    EXPECT_EQ(mine[2], theirs[2]);
+    EXPECT_NE(mine[3] | (std::uint64_t(mine[4]) << 32), theirs[3] | (std::uint64_t(theirs[4]) << 32))
+        << "the KV cache is the session's";
+}
+
+// ---- what a step refuses
+
+TEST_F(DslSession, AStepThatCannotBeAskedForIsRefusedAndLaunchesNothing) {
+    const std::vector<std::uint32_t> good{1, 2};
+    const std::vector<std::uint32_t> outside{kVocab, 1};
+    const std::vector<std::uint32_t> five{1, 2, 3, 4, 5};
+    EXPECT_THAT(refusal([&] { session->fill(good.data(), 2, 1); }), HasSubstr("expected position 0"));
+    EXPECT_THAT(refusal([&] { session->fill(nullptr, 1, 0); }), HasSubstr("no tokens"));
+    EXPECT_THAT(refusal([&] { session->fill(good.data(), 0, 0); }), HasSubstr("no tokens"));
+    EXPECT_THAT(refusal([&] { session->fill(outside.data(), 2, 0); }), HasSubstr("outside the vocabulary"));
+    EXPECT_THAT(refusal([&] { session->fill(five.data(), 5, 0); }), HasSubstr("exceed the token buffer of the prefill kernel"));
+    EXPECT_THAT(refusal([&] { session->eval(good.data(), 1, 0, nullptr); }), HasSubstr("no logits buffer"));
+    EXPECT_TRUE(device().launches.empty());
+    EXPECT_EQ(session->position(), 0u);
+
+    // none of these poisoned the session: the same session still works
+    EXPECT_EQ(refusal([&] { session->fill(good.data(), 2, 0); }), kNoException);
+    EXPECT_EQ(session->position(), 2u);
+}
+
+// ---- after a device error
+
+TEST_F(DslSession, ALaunchThatThrowsPoisonsTheSessionAndThePackage) {
+    step(2, 0);
+    device().launchThrows = true;
+    EXPECT_THAT(refusal([&] { step(1, 2); }), HasSubstr("the launch failed"));
+    EXPECT_EQ(session->position(), 2u) << "the failed step did not move the session";
+    EXPECT_TRUE(loaded.package->unsafe().load()) << "its completion is unknown";
+
+    device().launchThrows = false;
+    const auto launches = device().launches.size();
+    EXPECT_THAT(refusal([&] { step(1, 2); }), HasSubstr("poisoned by an earlier device error"));
+    EXPECT_THAT(refusal([&] { session->reset(); }), HasSubstr("after a device error"));
+
+    Session fresh(loaded.package);  // another session of the package is refused too: the shared scratch may be in use
+    const std::vector<std::uint32_t> one{1};
+    EXPECT_THAT(refusal([&] { fresh.fill(one.data(), 1, 0); }), HasSubstr("poisoned"));
+    EXPECT_EQ(device().launches.size(), launches) << "nothing was launched after the error";
+}
+
+TEST_F(DslSession, ASHAVEThatDoesNotReportSuccessPoisonsTheSessionOnly) {
+    device().failingShave = 1;
+    EXPECT_THAT(refusal([&] { step(1, 0); }), HasSubstr("SHAVE 1 status 3"));
+    EXPECT_EQ(session->position(), 0u);
+    EXPECT_THAT(refusal([&] { step(1, 0); }), HasSubstr("poisoned"));
+    EXPECT_THAT(refusal([&] { session->reset(); }), HasSubstr("after a device error"));
+    EXPECT_FALSE(loaded.package->unsafe().load()) << "the launch ended: the device is not in use";
+
+    device().failingShave = -1;
+    Session fresh(loaded.package);
+    const std::vector<std::uint32_t> one{1};
+    EXPECT_EQ(refusal([&] { fresh.fill(one.data(), 1, 0); }), kNoException) << "another session still runs";
+}
+
+TEST_F(DslSession, ANonFiniteLogitPoisonsTheSession) {
+    device().logits[3] = std::numeric_limits<float>::quiet_NaN();
+    std::vector<float> logits(kVocab);
+    const std::vector<std::uint32_t> one{1};
+    EXPECT_THAT(refusal([&] { session->eval(one.data(), 1, 0, logits.data()); }), HasSubstr("nonfinite logit at index 3"));
+    EXPECT_EQ(session->position(), 0u) << "the state moved on on the device but the session is not told it holds the token";
+    EXPECT_THAT(refusal([&] { step(1, 0); }), HasSubstr("poisoned"));
+}
+
+TEST_F(DslSession, AFillIsNotPoisonedByLogitsItDoesNotRead) {
+    device().logits[3] = std::numeric_limits<float>::infinity();
+    EXPECT_EQ(refusal([&] { step(1, 0); }), kNoException);
+    EXPECT_EQ(session->position(), 1u);
+}
+
+// ---- memory
+
+TEST_F(DslSession, ASessionReleasesItsMemory) {
+    step(4, 0);
+    step(1, 4);  // KV pages in two runs
+    EXPECT_GT(device().liveAllocations(), baseline);
+    session.reset();
+    EXPECT_EQ(device().liveAllocations(), baseline);
+}
+
+TEST_F(DslSession, ASessionThatCannotBeCreatedReleasesWhatItAllocated) {
+    session.reset();
+    ASSERT_EQ(device().liveAllocations(), baseline);
+    int failures = 0;
+    std::unique_ptr<Session> created;
+    for (long n = 0; n < 200 && !created; ++n) {
+        device().failAllocationAfter(n);
+        try {
+            created = std::make_unique<Session>(loaded.package);
+        } catch (const std::exception&) {
+            ++failures;
+            EXPECT_EQ(device().liveAllocations(), baseline) << "a session that failed after " << n << " allocations leaked";
+        }
+    }
+    device().failAllocationAfter(-1);
+    EXPECT_GT(failures, 3) << "the control: the allocations of a session can fail at many points";
+    ASSERT_NE(created, nullptr) << "the control: with enough memory the session is created";
+    created.reset();
+    EXPECT_EQ(device().liveAllocations(), baseline);
+}
+
+}  // namespace
+}  // namespace intel_npu::dsl::test
