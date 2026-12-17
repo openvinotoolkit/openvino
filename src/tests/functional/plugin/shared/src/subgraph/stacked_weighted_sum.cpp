@@ -84,10 +84,12 @@ void StackedWeightedSum::generate_inputs(const std::vector<ov::Shape>& target_in
                                   : ov::test::utils::InputGenerateData(-1, 2, 1000, 1);
     const auto& params = function->get_parameters();
     for (size_t i = 0; i < params.size(); ++i) {
+        auto part_data = data;
+        part_data.seed += static_cast<int32_t>(i);
         inputs.insert({params[i],
                        ov::test::utils::create_and_fill_tensor(params[i]->get_element_type(),
-                                                               target_input_static_shapes[i],
-                                                               data)});
+                                                              target_input_static_shapes[i],
+                                                              part_data)});
     }
 }
 
