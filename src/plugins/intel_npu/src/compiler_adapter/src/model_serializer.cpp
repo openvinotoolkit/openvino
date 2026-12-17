@@ -21,7 +21,6 @@
 #include "transformations/common_optimizations/nop_elimination.hpp"
 #include "transformations/hash.hpp"
 #include "transformations/op_conversions/convert_interpolate11_downgrade.hpp"
-#include "transformations/op_conversions/linear_attention_decomposition.hpp"
 #include "xml_serializer.hpp"
 
 namespace {
@@ -319,10 +318,6 @@ protected:
             // Downgrade to opset10
             manager.register_pass<ov::pass::ConvertInterpolate11ToInterpolate4>();
             _logger.info("Downgrade op for opset smaller than 11");
-        }
-        if (_supportedOpset < 17) {
-            // LinearAttention-17 is unknown to the compiler: lower it to a Loop of opset1-10 ops.
-            manager.register_pass<ov::pass::LinearAttentionDecomposition>();
         }
         if ((_compilerVersion.major < 7) || (_compilerVersion.major == 7 && _compilerVersion.minor <= 26)) {
             manager.register_pass<ov::pass::EliminateIdentity>();
