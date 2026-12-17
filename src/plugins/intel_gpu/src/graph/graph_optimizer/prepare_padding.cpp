@@ -9,6 +9,7 @@
 #include "dynamic_quantize_inst.h"
 #include "fully_connected_inst.h"
 #include "hyper_connection_post_inst.h"
+#include "hyper_connection_pre_inst.h"
 #include "mvn_inst.h"
 #include "pass_manager.h"
 #include "pooling_inst.h"
@@ -339,8 +340,8 @@ void prepare_padding::run(program& p) {
                 return f_desc.is_type<dynamic_quantize>();
             });
         if (node.get_preferred_impl_type() == impl_types::ocl && format::is_default_format(conv_in_layout.format)) {
-            if (conv_input_node.is_type<mvn>() || conv_input_node.is_type<col2im>() ||
-                conv_input_node.is_type<hyper_connection_post>() || (rms_has_fused_dq && static_cast<bool>(needed_padding))) {
+            if (conv_input_node.is_type<mvn>() || conv_input_node.is_type<col2im>() || conv_input_node.is_type<hyper_connection_post>() ||
+                conv_input_node.is_type<hyper_connection_pre>() || (rms_has_fused_dq && static_cast<bool>(needed_padding))) {
                 auto new_reorder = std::make_shared<reorder>(node.id() + "_padding_reorder_for_" + conv_input_node.id(),
                                                              input_info(conv_input_node.id(), dep_with_port.second),
                                                              conv_in_layout);

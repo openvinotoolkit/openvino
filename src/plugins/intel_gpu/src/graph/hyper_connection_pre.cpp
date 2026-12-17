@@ -22,7 +22,9 @@ layout hyper_connection_pre_inst::calc_output_layout(const hyper_connection_pre_
 template <typename ShapeType>
 std::vector<layout> hyper_connection_pre_inst::calc_output_layouts(const hyper_connection_pre_node& /*node*/, const kernel_impl_params& impl_param) {
     const auto& desc = impl_param.typed_desc<hyper_connection_pre>();
-    OPENVINO_ASSERT(impl_param.input_layouts.size() == 4, "[GPU] hyper_connection_pre expects 4 inputs");
+    const bool has_unfolded_inputs = impl_param.input_layouts.size() == 6;
+    OPENVINO_ASSERT(impl_param.input_layouts.size() == 4 || has_unfolded_inputs,
+                    "[GPU] hyper_connection_pre expects four kernel inputs and optionally the original gain and fn");
     OPENVINO_ASSERT(desc->n_streams == 4 && desc->hidden_size > 0, "[GPU] hyper_connection_pre expects C=4 and D>0");
     using GatedResidual = ov::op::internal::GatedResidual;
     GatedResidual op;
@@ -42,6 +44,12 @@ std::vector<layout> hyper_connection_pre_inst::calc_output_layouts(const hyper_c
     shapes[Input::FN] = impl_param.get_input_layout(1).get<ShapeType>();
     shapes[Input::SCALE] = impl_param.get_input_layout(2).get<ShapeType>();
     shapes[Input::BASE] = impl_param.get_input_layout(3).get<ShapeType>();
+    if (has_unfolded_inputs) {
+        auto original = shapes;
+        original[Input::NORM_WEIGHT] = impl_param.get_input_layout(4).get<ShapeType>();
+        original[Input::FN] = impl_param.get_input_layout(5).get<ShapeType>();
+        ov::op::internal::shape_infer(&op, original);
+    }
     const auto outputs = ov::op::internal::shape_infer(&op, shapes);
     std::vector<layout> result;
     for (const auto& shape : outputs) {
