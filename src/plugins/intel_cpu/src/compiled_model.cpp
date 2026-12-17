@@ -298,6 +298,7 @@ ov::Any CompiledModel::get_property(const std::string& name) const {
             RO_property(ov::hint::execution_mode.name()),
             RO_property(ov::hint::num_requests.name()),
             RO_property(ov::hint::enable_cpu_pinning.name()),
+            RO_property(ov::hint::enable_cpu_numa_binding.name()),
             RO_property(ov::hint::enable_cpu_reservation.name()),
             RO_property(ov::hint::scheduling_core_type.name()),
             RO_property(ov::hint::model_distribution_policy.name()),
@@ -354,6 +355,10 @@ ov::Any CompiledModel::get_property(const std::string& name) const {
     if (name == ov::hint::enable_cpu_pinning.name()) {
         const bool use_pin = config.enableCpuPinning;
         return static_cast<decltype(ov::hint::enable_cpu_pinning)::value_type>(use_pin);
+    }
+    if (name == ov::hint::enable_cpu_numa_binding.name()) {
+        const bool use_numa_binding = config.enableCpuNumaBinding;
+        return static_cast<decltype(ov::hint::enable_cpu_numa_binding)::value_type>(use_numa_binding);
     }
     if (name == ov::hint::enable_cpu_reservation.name()) {
         const bool use_reserve = config.enableCpuReservation;

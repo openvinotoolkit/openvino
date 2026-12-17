@@ -514,6 +514,25 @@ static constexpr Property<std::set<ModelDistributionPolicy>> model_distribution_
 static constexpr Property<bool> enable_cpu_pinning{"ENABLE_CPU_PINNING"};
 
 /**
+ * @brief This property defines whether CPU inference streams are bound to NUMA nodes.
+ * @ingroup ov_runtime_cpp_prop_api
+ *
+ * On a system with several NUMA nodes OpenVINO binds a stream to a NUMA node: the stream's task arena is restricted
+ * to the node's cores and, with the LATENCY performance hint, model weights and scratchpads are allocated on the
+ * node. When this property is disabled, the stream's arena has no NUMA constraint and its memory is not bound to a
+ * node, so the OS schedules the threads and memory is placed on first touch.
+ *
+ * This property is enabled by default.
+ *
+ * The following code is example to use this property.
+ *
+ * @code
+ * ie.set_property(ov::hint::enable_cpu_numa_binding(false));
+ * @endcode
+ */
+static constexpr Property<bool> enable_cpu_numa_binding{"ENABLE_CPU_NUMA_BINDING"};
+
+/**
  * @brief This property allows CPU reservation during inference.
  * @ingroup ov_runtime_cpp_prop_api
  *

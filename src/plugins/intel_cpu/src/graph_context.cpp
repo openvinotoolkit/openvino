@@ -40,9 +40,12 @@ GraphContext::GraphContext(Config config,
       m_memoryStatesRegister(std::make_shared<node::MemoryStatesRegister>()),
       m_auxiliaryNetworkMemoryControl(std::make_shared<NetworkMemoryControl>()),
       m_memoryControl(m_auxiliaryNetworkMemoryControl->createMemoryControlUnit("main")) {
+    int numaNodeId = 0;
     if (m_streamExecutor) {
         m_cpuStreamExecutor = std::dynamic_pointer_cast<ov::threading::CPUStreamsExecutor>(m_streamExecutor);
-        m_numaNodeId = m_cpuStreamExecutor ? std::max(0, m_cpuStreamExecutor->get_numa_node_id()) : 0;
+        // a negative id means the stream is not bound to a NUMA node
+        numaNodeId = m_cpuStreamExecutor ? m_cpuStreamExecutor->get_numa_node_id() : 0;
+        m_numaNodeId = std::max(0, numaNodeId);
         auto nNumaNodes = get_num_numa_nodes();
         if (m_numNumaNodes < nNumaNodes) {
             m_numNumaNodes = nNumaNodes;
@@ -52,7 +55,7 @@ GraphContext::GraphContext(Config config,
     // but scratch pad cannot be shared.
     int numaNum = std::max(m_numaNodeId + 1, m_numNumaNodes);
     for (int i = 0; i < numaNum; i++) {
-        m_rtScratchPads.push_back(std::make_shared<DnnlScratchPad>(getEngine(), i));
+        m_rtScratchPads.push_back(std::make_shared<DnnlScratchPad>(getEngine(), numaNodeId < 0 ? -1 : i));
     }
 
     if (!m_cpuParallel) {

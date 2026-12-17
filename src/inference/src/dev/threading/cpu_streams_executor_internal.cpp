@@ -22,6 +22,7 @@ namespace threading {
 
 void get_cur_stream_info(const int stream_id,
                          const bool cpu_pinning,
+                         const bool cpu_numa_binding,
                          const std::vector<std::vector<int>>& proc_type_table,
                          const std::vector<std::vector<int>>& streams_info_table,
                          StreamCreateType& stream_type,
@@ -61,6 +62,9 @@ void get_cur_stream_info(const int stream_id,
     numa_node_id = streams_info_table[stream_info_id][STREAM_NUMA_NODE_ID];
     socket_id = streams_info_table[stream_info_id][STREAM_SOCKET_ID];
     max_threads_per_core = 1;
+    if (!cpu_numa_binding) {
+        numa_node_id = -1;
+    }
     if (core_type == ALL_PROC) {
         for (size_t i = stream_info_id + 1; i < streams_info_table.size(); i++) {
             if (streams_info_table[i][NUMBER_OF_STREAMS] == 0) {

@@ -28,6 +28,8 @@ Both performance hints ensure optimal portability and scalability of application
 - ``ov::hint::enable_cpu_pinning`` enables CPU pinning during inference.
   If the inference scenario does not support pinning, this
   property will be disabled during model compilation.
+- ``ov::hint::enable_cpu_numa_binding`` controls binding of CPU inference streams to NUMA nodes.
+  When disabled, a stream's task arena has no NUMA constraint and its memory is not bound to a node.
 
 For additional details on the above configurations, refer to
 :ref:`Multi-stream Execution <multi_stream_execution>`.

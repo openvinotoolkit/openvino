@@ -1460,7 +1460,8 @@ std::vector<std::vector<int>> generate_stream_info(const int streams,
                                                            true,
                                                            std::move(streams_info_table),
                                                            {},
-                                                           false};
+                                                           false,
+                                                           config.enableCpuNumaBinding};
     return proc_type_table;
 }
 

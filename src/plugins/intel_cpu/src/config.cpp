@@ -125,6 +125,16 @@ void Config::readProperties(const ov::AnyMap& prop, const ModelType modelType) {
                                ov::hint::enable_cpu_pinning.name(),
                                ". Expected only true/false.");
             }
+        } else if (key == ov::hint::enable_cpu_numa_binding.name()) {
+            try {
+                enableCpuNumaBinding = val.as<bool>();
+            } catch (ov::Exception&) {
+                OPENVINO_THROW("Wrong value ",
+                               val.as<std::string>(),
+                               "for property key ",
+                               ov::hint::enable_cpu_numa_binding.name(),
+                               ". Expected only true/false.");
+            }
         } else if (key == ov::hint::enable_cpu_reservation.name()) {
             try {
 #if defined(__APPLE__)
