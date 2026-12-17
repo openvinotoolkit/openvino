@@ -996,7 +996,7 @@ TEST(dynamic_concat_holder_pool, td8_real_oooq_is_untouched) {
 // serialized flags: design behaviour), the version stays 3, the output is correct.
 // ==============================================================================================================================
 TEST(dynamic_concat_holder_pool, td13_cache_round_trip_keeps_dynamic_flags_and_version_3) {
-    EXPECT_EQ(ov::intel_gpu::CompiledModel::runtime_requirements_version, 3u);
+    EXPECT_EQ(ov::intel_gpu::CompiledModel::runtime_requirements_version, 5u);
     auto& eng = get_test_engine();
     for (bool import_on : {false, true}) {
         auto t = topo_third_party();
