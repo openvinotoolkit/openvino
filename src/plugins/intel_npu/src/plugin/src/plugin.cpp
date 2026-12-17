@@ -31,6 +31,7 @@
 #include "remote_context.hpp"
 #include "transformations.hpp"
 #include "transformations/utils/gguf_weight_graph.hpp"
+#include "openvino/op/util/multi_subgraph_base.hpp"
 
 namespace {
 using namespace intel_npu;
@@ -40,6 +41,22 @@ constexpr std::string_view NO_BACKEND_MESSAGE = "No backend registered during mo
 constexpr std::string_view NPUW_MODEL_IMPORTED_MESSAGE = "Finished importing the NPUW compiled model";
 constexpr std::string_view FAILED_IMPORT_MODEL_PREFACE = "Could not import the model:";
 constexpr std::string_view IMPORT_MODEL_UNEXPECTED_FAILURE_MESSAGE = "Unexpected exception while importing the model";
+
+bool has_deferred_gguf_weights(const ov::Model& model) {
+    for (const auto& node : model.get_ops()) {
+        if (ov::is_type<ov::op::internal::GGUFFileWeight>(node)) {
+            return true;
+        }
+        if (const auto subgraphs = ov::as_type_ptr<ov::op::util::MultiSubGraphOp>(node)) {
+            for (const auto& body : subgraphs->get_functions()) {
+                if (body && has_deferred_gguf_weights(*body)) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
 
 std::shared_ptr<ov::Model> prepare_weights(std::shared_ptr<ov::Model> model, bool mark_decoded_constants = false) {
     ov::pass::ConvertGGUFFileWeights(mark_decoded_constants).run_on_model(model);
@@ -718,6 +735,9 @@ ov::SupportedOpsMap Plugin::query_model(const std::shared_ptr<const ov::Model>& 
     ov::SupportedOpsMap queriedOps;
     std::unordered_set<std::string> supportedOps;
     try {
+        if (!has_deferred_gguf_weights(*model)) {
+            return compiler->query(model->clone(), localConfig);
+        }
         supportedOps = ov::get_supported_nodes(
             model,
             [&](std::shared_ptr<ov::Model>& transformedModel) {

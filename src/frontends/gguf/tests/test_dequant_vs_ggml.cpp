@@ -434,9 +434,7 @@ void check_file_weight_query_and_compile(ov::Core& core,
     auto projection = std::make_shared<ov::op::v0::MatMul>(input, projection_weight, false, true);
     projection->set_friendly_name("projection");
     auto model = std::make_shared<ov::Model>(ov::OutputVector{projection}, ov::ParameterVector{input});
-    if (!npu) {
-        EXPECT_EQ(core.query_model(model, device).count("projection"), 1);
-    }
+    EXPECT_EQ(core.query_model(model, device).count("projection"), 1);
     EXPECT_EQ(projection->get_input_node_shared_ptr(1), projection_weight);
     auto check_inference = [&](ov::CompiledModel& compiled) {
         auto request = compiled.create_infer_request();
