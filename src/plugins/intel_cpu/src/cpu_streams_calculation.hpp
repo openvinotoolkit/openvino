@@ -37,6 +37,22 @@ inline constexpr float ISA_THRESHOLD_AMX = 4.0F;
 float get_isa_threshold_multiplier(dnnl::cpu_isa isa);
 #endif
 
+// Forced per-stream thread budget under CPU_MULTI_APP_THREAD_SYNC_EXECUTION.
+constexpr int MULTI_APP_THREAD_SYNC_THREADS_PER_STREAM = 1;
+
+// Executor name for caller-thread-sync models. ExecutorManager reuses idle executors by name, streams and
+// threads but not by pinning, so a separate name keeps them from sharing a pinned "CPUStreamsExecutor".
+constexpr const char* CALLER_THREAD_STREAMS_EXECUTOR_NAME = "CPUCallerThreadStreamsExecutor";
+
+/**
+ * @brief Single gate for planning and running sync inference on the calling application thread.
+ * @param[in] config plugin configuration
+ * @return true if ov::intel_cpu::multi_app_thread_sync_execution(true) is requested and the configuration supports
+ * it: no exclusive async requests and no TENSOR_PARALLEL model distribution policy (tensor parallel keeps the
+ * regular pipeline, with or without ov::intel_cpu::enable_tensor_parallel).
+ */
+bool is_caller_thread_sync_candidate(const Config& config);
+
 /**
  * @brief      Generate streams information table according to processors type table.
  * @param[in]  input_streams is the targeted number of streams set by user via ov::num_streams or the default value.
