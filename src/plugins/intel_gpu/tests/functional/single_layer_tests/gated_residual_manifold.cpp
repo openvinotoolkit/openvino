@@ -146,7 +146,10 @@ TEST(GatedResidualManifoldGain, HalfProductExceedsHalfRange) {
     std::fill_n(input.data<float>(), input.get_size(), 1.f);
     const auto reference = test::utils::infer_on_template(model, {input});
     Core core;
-    auto request = core.compile_model(model, "GPU", hint::inference_precision(element::f32)).create_infer_request();
+    // Preserve FP16 operands until GPU lowering. Forcing FP32 here would hide a missing promotion before multiplication.
+    auto compiled = core.compile_model(model, "GPU", hint::execution_mode(hint::ExecutionMode::ACCURACY));
+    ASSERT_EQ(element::dynamic, compiled.get_property(hint::inference_precision));
+    auto request = compiled.create_infer_request();
     request.set_input_tensor(input);
     request.infer();
     for (size_t i = 0; i < reference.size(); ++i) {
