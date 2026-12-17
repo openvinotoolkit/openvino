@@ -10198,20 +10198,20 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_attention_opset25_window_nonpad) {
 }
 
 OPENVINO_TEST(${BACKEND_NAME}, onnx_model_attention_opset24_qk_mode3_softmax_precision_float16) {
-    // FLOAT16 softmax precision rounds these probabilities differently from FLOAT32. Mode 3 returns the
-    // probabilities, while Y verifies that the same rounded values are used for the attention output.
+    // Logits [2048, 2049] collapse to 2048 in FLOAT16, so the ONNX reference gives equal probabilities and Y = 0.5,
+    // while a FLOAT32 softmax would give ~0.731. Mode 3 returns the probabilities used for Y.
     auto model = convert_model("attention_opset24_qk_mode3_softmax_precision_float16.onnx");
     ASSERT_EQ(model->get_output_size(), 2);
     EXPECT_EQ(model->output(0).get_element_type(), element::f32);
     EXPECT_EQ(model->output(1).get_element_type(), element::f32);
 
     auto test_case = test::TestCase(model, s_device);
-    test_case.add_input<float>({1.0f});        // Q: (1, 1, 1, 1)
-    test_case.add_input<float>({0.0f, 1.0f});  // K: (1, 1, 2, 1)
-    test_case.add_input<float>({0.0f, 1.0f});  // V: (1, 1, 2, 1)
-    test_case.add_expected_output<float>(Shape{1, 1, 1, 1}, {0.73095703125f});
-    test_case.add_expected_output<float>(Shape{1, 1, 1, 2}, {0.26904296875f, 0.73095703125f});
-    test_case.run_with_tolerance_as_fp(1e-6f);
+    test_case.add_input<float>({1.0f});              // Q: (1, 1, 1, 1)
+    test_case.add_input<float>({2048.0f, 2049.0f});  // K: (1, 1, 2, 1)
+    test_case.add_input<float>({0.0f, 1.0f});        // V: (1, 1, 2, 1)
+    test_case.add_expected_output<float>(Shape{1, 1, 1, 1}, {0.5f});
+    test_case.add_expected_output<float>(Shape{1, 1, 1, 2}, {0.5f, 0.5f});
+    test_case.run();
 }
 
 OPENVINO_TEST(${BACKEND_NAME}, onnx_model_attention_opset23_softmax_precision_bfloat16_bool_mask) {
