@@ -178,6 +178,21 @@ public:
     bool contains_state(const std::string& variable_id);
     const std::vector<primitive_id>& get_initializers(const std::string& variable_id) { return state_initializers.at(variable_id); }
     const std::map<std::string, std::vector<primitive_id>>& get_state_initializers() const { return state_initializers; }
+    // HW-free compile: a constant node that import runs once, in order, to fill the data node that replaced it
+    struct deferred_constant {
+        std::shared_ptr<primitive> desc;
+        std::vector<layout> output_layouts;
+        std::vector<std::pair<primitive_id, int32_t>> deps;
+        bool optimized = false;
+        std::shared_ptr<primitive_impl> impl;
+        std::shared_ptr<kernel_impl_params> params;
+        // Data node filled with the output, empty if only other constants read it
+        primitive_id target;
+    };
+    void set_deferred_constants(std::vector<std::pair<primitive_id, memory::ptr>> inputs, std::vector<deferred_constant> constants) {
+        _deferred_constant_inputs = std::move(inputs);
+        _deferred_constants = std::move(constants);
+    }
 
     // returns already existing program_node for given primitive 'prim' (lookup in 'nodes_map')
     // if it was previously created, otherwise creates and then returns program_node
@@ -352,6 +367,9 @@ private:
 
     std::map<std::string, std::vector<primitive_id>> state_initializers;
 
+    std::vector<std::pair<primitive_id, memory::ptr>> _deferred_constant_inputs;
+    std::vector<deferred_constant> _deferred_constants;
+
     primitives_info get_current_stage_info() const;
     /*
     ** High-level functions, in order of usage
@@ -378,6 +396,8 @@ private:
     void pre_optimize_graph(bool is_internal);
     void post_optimize_graph(bool is_internal);
     void transfer_memory_to_device();
+    void align_constant_memory_layouts();
+    void assign_constant_alloc_types();
 
     /*
     ** Analysis functions

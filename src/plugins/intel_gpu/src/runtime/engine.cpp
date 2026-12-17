@@ -110,6 +110,9 @@ bool engine::can_use_host_usm_zero_copy() const {
 }
 
 bool engine::keeps_constants_in_device_memory() const {
+    // HW-free compilation keeps constants on the host; assign_constant_alloc_types records their placement for import
+    if (is_hw_free())
+        return false;
     const auto& info = get_device_info();
     // usm_device memory does not provide performance benefits on integrated Xe2+ platforms
     return supports_allocation(cldnn::allocation_type::usm_device) && info.has_separate_cache &&

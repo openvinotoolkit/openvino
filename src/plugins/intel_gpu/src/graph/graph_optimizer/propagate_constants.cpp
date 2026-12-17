@@ -123,9 +123,12 @@ void propagate_constants::run(program& p) {
         context_config.set_property(ov::intel_gpu::custom_outputs(std::vector<std::string>{}));
         auto context = program::build_program(p.get_engine(), topology(), context_config, p.get_task_executor(), true);
         build_kernels(subgraphs, context->get_kernels_cache());
-        auto net = network::allocate_network(p.get_engine(), context, true, true);
+        // HW-free compile has no device to run the subgraphs on: they all run once at import
+        const bool offline = p.get_config().get_offline_compile();
+        auto net = offline ? nullptr : network::allocate_network(p.get_engine(), context, true, true);
 
-        for (const auto& [begin, end] : make_batches(subgraphs)) {
+        const auto batches = offline ? std::vector<std::pair<size_t, size_t>>{{0, subgraphs.size()}} : make_batches(subgraphs);
+        for (const auto& [begin, end] : batches) {
             std::vector<program_node*> inputs;
             for (size_t s = begin; s < end; ++s) {
                 for (auto* node : subgraphs[s]) {
@@ -136,13 +139,19 @@ void propagate_constants::run(program& p) {
                     }
                 }
             }
-            auto outputs = execute_subgraphs(*net, inputs, subgraphs, begin, end);
+            auto outputs = offline ? defer_to_import(p, inputs, subgraphs) : execute_subgraphs(*net, inputs, subgraphs, begin, end);
 
             std::unordered_set<program_node*> replaced;
             std::vector<cache_tuple> cache_info;
             for (const auto& output : outputs) {
                 replaced.insert(output.first);
-                cache_info.push_back(get_weightless_cache_info(*output.first));
+                if (offline) {
+                    auto manager = std::make_shared<weightless_cache_manager>();
+                    manager->set_deferred_constant();
+                    cache_info.push_back(cache_tuple{manager, nullptr, nullptr});
+                } else {
+                    cache_info.push_back(get_weightless_cache_info(*output.first));
+                }
             }
             for (size_t s = begin; s < end; ++s) {
                 for (auto* node : subgraphs[s]) {
@@ -416,6 +425,60 @@ std::vector<std::pair<program_node*, memory::ptr>> propagate_constants::execute_
     for (const auto& id : added) {
         net.remove_detached_instance(id);
     }
+    return outputs;
+}
+
+// Records the nodes of the subgraphs in the program, which import runs once, and returns the memory of the nodes read
+// at inference, left unfilled until then.
+std::vector<std::pair<program_node*, memory::ptr>> propagate_constants::defer_to_import(program& p,
+                                                                                        const std::vector<program_node*>& inputs,
+                                                                                        const std::vector<std::vector<program_node*>>& subgraphs) {
+    std::vector<std::pair<primitive_id, memory::ptr>> const_inputs;
+    for (auto* input : inputs) {
+        const_inputs.emplace_back(input->id(), input->as<data>().get_attached_memory_ptr());
+    }
+    std::vector<program::deferred_constant> constants;
+    std::vector<std::pair<program_node*, memory::ptr>> outputs;
+    std::vector<std::string> unsupported;
+    auto describe = [](program_node& node) {
+        std::string s = node.id() + " (" + node.get_primitive()->type_string() + " <- ";
+        for (const auto& dep : node.get_dependencies())
+            s += dep.first->get_primitive()->type_string() + std::string(" ");
+        return s;
+    };
+    auto& engine = p.get_engine();
+    for (const auto& subgraph : subgraphs) {
+        for (auto* node : subgraph) {
+            program::deferred_constant c;
+            c.desc = node->desc;
+            c.output_layouts = node->get_output_layouts();
+            for (const auto& dep : node->get_dependencies())
+                c.deps.emplace_back(dep.first->id(), dep.second);
+            c.optimized = node->can_be_optimized();
+            c.params = node->get_kernel_impl_params();
+            c.impl = std::move(node->selected_impl);
+            if (!node->get_fused_primitives().empty())
+                unsupported.push_back(describe(*node) + "): node has fused primitives");
+            if (is_read_at_inference(*node)) {
+                // Shape inference reads these values on the host, so they can't be deferred.
+                if (node->is_shape_infer_dep())
+                    unsupported.push_back(describe(*node) + "): value is a shape inference dependency");
+                const auto out_layout = node->get_output_layout();
+                auto alloc_type = engine.get_preferred_memory_allocation_type(out_layout.format.is_image_2d());
+                outputs.emplace_back(node, engine.allocate_memory(out_layout, alloc_type, false));
+                c.target = node->id();
+            }
+            constants.push_back(std::move(c));
+        }
+    }
+    if (!unsupported.empty()) {
+        std::string msg = "[GPU] HW-free compile cannot defer " + std::to_string(unsupported.size()) +
+                          " constant chain(s) to import time:\n";
+        for (const auto& u : unsupported)
+            msg += "  - " + u + "\n";
+        OPENVINO_THROW(msg);
+    }
+    p.set_deferred_constants(std::move(const_inputs), std::move(constants));
     return outputs;
 }
 
