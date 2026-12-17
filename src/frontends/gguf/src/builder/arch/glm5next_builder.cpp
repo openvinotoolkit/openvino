@@ -99,6 +99,9 @@ public:
           m_cfg(parameters, context.weights->weights),
           m_emit(context.weights->weights, context.arch, context.weights->translators) {
         m_cfg.configure_graph(m_emit, context.metadata);
+        // Stream mixing folds the batch into tokens and the indexer uses a single cache length.
+        // Keep one sequence until both the recurrent states and sparse lengths are per sequence.
+        m_emit.graph()->model_contract.batchable_recurrent = false;
         read_hparams();
         // every SwiGLU (routed, shared, dense lead) is clamped; llama.cpp reads one limit per layer
         auto exp = m_meta.get_float_array(m_arch + ".swiglu_clamp_exp");
