@@ -33,7 +33,6 @@ public:
 
         {
             std::lock_guard<std::mutex> lock(init_structs->getZeroMemPool().mem_pool_mutex);
-            // lock the deleter_lock only for this scope
             std::lock_guard<std::mutex> deleter_lock(init_structs->getZeroMemPool().mem_pool_deleter_mutex);
             ZeroMemPoolManager::update_pool(init_structs, zero_memory);
         }
@@ -53,7 +52,6 @@ public:
 
         {
             std::lock_guard<std::mutex> lock(init_structs->getZeroMemPool().mem_pool_mutex);
-            // lock the deleter_lock only for this scope
             std::lock_guard<std::mutex> deleter_lock(init_structs->getZeroMemPool().mem_pool_deleter_mutex);
             ZeroMemPoolManager::update_pool(init_structs, zero_memory);
         }
