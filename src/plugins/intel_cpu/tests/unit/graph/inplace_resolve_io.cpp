@@ -7,12 +7,17 @@
 #include "graph.h"
 #include "memory_control.hpp"
 #include "nodes/concat.h"
+#include "nodes/eltwise.h"
 #include "nodes/input.h"
 #include "nodes/rnn.h"
+#include "nodes/transpose.h"
+#include "openvino/op/add.hpp"
 #include "openvino/op/concat.hpp"
+#include "openvino/op/constant.hpp"
 #include "openvino/op/gru_sequence.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/result.hpp"
+#include "openvino/op/transpose.hpp"
 
 using namespace ov::intel_cpu;
 using namespace ov::op;
@@ -395,4 +400,55 @@ TEST_F(InputReshapeOutputCPUTest, smoke_resolve_inplace_io) {
                           std::string("reshape0"),
                           0 /*inport*/,
                           Edge::LOOK::LOOK_DOWN /*undesired edge look direction*/);
+}
+
+TEST(ConstantInplaceMultiStreamCPUTest, ConstantEltwiseDoesNotMutateSharedWeightsCache) {
+    auto weightsCache = std::make_shared<WeightsSharing>();
+    Config conf;
+    conf.rtCacheCapacity = 100;
+
+    auto buildAndCheck = [&](const std::string& graphName) {
+        auto context = std::make_shared<GraphContext>(conf, weightsCache, false);
+
+        auto dataConst = std::make_shared<v0::Constant>(ov::element::f32, ov::Shape{4, 2}, 0.5F);
+        auto orderConst = std::make_shared<v0::Constant>(ov::element::i32, ov::Shape{2}, std::vector<int32_t>{1, 0});
+        auto transposeOp = std::make_shared<v1::Transpose>(dataConst, orderConst);
+        auto addConst = std::make_shared<v0::Constant>(ov::element::f32, ov::Shape{1, 1}, 1.0F);
+        auto addOp = std::make_shared<v1::Add>(transposeOp, addConst);
+        auto resultOp = std::make_shared<v0::Result>(addOp);
+
+        auto dataNode = std::make_shared<node::Input>(dataConst, context);
+        auto orderNode = std::make_shared<node::Input>(orderConst, context);
+        auto transposeNode = std::make_shared<node::Transpose>(transposeOp, context);
+        auto addConstNode = std::make_shared<node::Input>(addConst, context);
+        auto addNode = std::make_shared<node::Eltwise>(addOp, context);
+        auto outputNode = std::make_shared<node::Input>(resultOp, context);
+
+        std::vector<NodePtr> nodes{dataNode, orderNode, transposeNode, addConstNode, addNode, outputNode};
+        std::vector<EdgePtr> edges;
+        auto connect = [&](const NodePtr& parent, const NodePtr& child, size_t parentPort, size_t childPort) {
+            auto edge = std::make_shared<Edge>(parent, child, parentPort, childPort);
+            Node::addEdge(edge);
+            edges.push_back(edge);
+        };
+        connect(dataNode, transposeNode, 0, 0);
+        connect(orderNode, transposeNode, 0, 1);
+        connect(transposeNode, addNode, 0, 0);
+        connect(addConstNode, addNode, 0, 1);
+        connect(addNode, outputNode, 0, 0);
+
+        Graph graph;
+        graph.CreateGraph(nodes, edges, context, graphName);
+
+        EXPECT_FALSE(addNode->getParentEdgeAt(0)->inPlace(Edge::LOOK_BOTH));
+        const auto& outMem = outputNode->getParentEdgeAt(0)->getMemory();
+        const float* outData = outMem.getDataAs<const float>();
+        ASSERT_NE(outData, nullptr);
+        for (size_t i = 0; i < 8; ++i) {
+            EXPECT_FLOAT_EQ(outData[i], 1.5F);
+        }
+    };
+
+    buildAndCheck("stream_0");
+    buildAndCheck("stream_1");
 }
