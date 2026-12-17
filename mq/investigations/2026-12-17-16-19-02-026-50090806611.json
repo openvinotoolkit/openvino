@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-17-16-19-02-026-50090806611",
+  "timestamp": "2026-12-17T16:19:02Z",
+  "run_id": "50090806611",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/50090806611",
+  "workflow_name": "Clang-tidy static analysis (Ubuntu 24.04, Python 3.12, Clang-18, Clang-tidy-18)",
+  "pr_number": "41071",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41071",
+  "author": "riverlijunjie",
+  "category": "Code Issue",
+  "title": "GPU clang-tidy readability-function-size fails on TransformationsPipeline::apply",
+  "signature": "clang-tidy readability-function-size function exceeds recommended size complexity thresholds treated as error|Code Issue",
+  "signature_hash": "62b8f009eaaaa3ed",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build-gpu / Build",
+      "conclusion": "failure",
+      "symptom": "Clang-tidy-enabled CMake build of openvino_intel_gpu_plugin fails in src/plugin/transformations_pipeline.cpp: readability-function-size on TransformationsPipeline::apply (801 statements, threshold 800, warning treated as error); ninja stops"
+    },
+    {
+      "name": "ci/gha_overall_status_clang_tidy",
+      "conclusion": "failure",
+      "symptom": "Aggregate status step exits 1 because Build-gpu / Build failed"
+    }
+  ],
+  "key_errors": [
+    "/__w/openvino/openvino/openvino/src/plugins/intel_gpu/src/plugin/transformations_pipeline.cpp:1047:31: error: function 'apply' exceeds recommended size/complexity thresholds [readability-function-size,-warnings-as-errors]",
+    "/__w/openvino/openvino/openvino/src/plugins/intel_gpu/src/plugin/transformations_pipeline.cpp:1047:31: note: 801 statements (threshold 800)",
+    "1 warning treated as error",
+    "ninja: build stopped: cannot make progress due to previous errors.",
+    "##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "Deterministic clang-tidy readability-function-size violation. TransformationsPipeline::apply() in src/plugins/intel_gpu/src/plugin/transformations_pipeline.cpp is counted at 801 statements against readability-function-size.StatementThreshold = 800 (src/plugins/intel_gpu/.clang-tidy). The Build-gpu job compiles the plugin with clang-tidy enabled and CMAKE_COMPILE_WARNING_AS_ERROR=ON, so the diagnostic fails transformations_pipeline.cpp.o and ninja stops. The same signature has occurred 6 times earlier today on merge-queue PRs 40310, 40406, 40413 and 41101, so the function already sits at the limit on the merge-group base; any PR that adds statements to apply() trips it. PR 41071 lists transformations_pipeline.cpp among its changed files (pr-info), so its own edits to apply() are the likely trigger for this PR. The PR diff could not be read (integrity policy), so this PR attribution is not verified. Mechanism confidence is High; PR attribution confidence is Medium.",
+  "reproduction_steps": "Build openvino_intel_gpu_plugin (Release) with clang-tidy-18 enabled and CMAKE_COMPILE_WARNING_AS_ERROR=ON, as in CI job Build-gpu / Build (its compile_commands.json is uploaded as artifact compile_commands_clang_tidy_gpu_x86_64). Or run clang-tidy-18 on src/plugins/intel_gpu/src/plugin/transformations_pipeline.cpp using that compile database. Not reproduced locally in this investigation.",
+  "recommended_actions": [
+    "Split TransformationsPipeline::apply() in src/plugins/intel_gpu/src/plugin/transformations_pipeline.cpp into smaller private helpers (one per pass group) so it drops below 800 statements, keeping pass order unchanged.",
+    "For PR 41071: move any new pass registrations it adds to apply() into a helper function instead of growing apply(); rebase onto master once the refactor lands.",
+    "Do not raise readability-function-size.StatementThreshold in src/plugins/intel_gpu/.clang-tidy as a quick fix without maintainer sign-off."
+  ],
+  "prevention_strategies": "Keep TransformationsPipeline::apply() well below the 800-statement threshold by moving each pass group into its own helper. Run clang-tidy on the intel_gpu plugin before merge-queue entry so the regression is caught on the PR rather than in the queue.",
+  "historical_context": "Pattern 62b8f009eaaaa3ed has now occurred 7 times (first 2026-12-17T08:48:14Z, latest this run). Earlier occurrences were on PRs 40310 (reported at 802 statements), 40406, 40413 and 41101. No resolution is recorded yet; the function remains over or at the threshold on master."
+}
