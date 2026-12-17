@@ -533,7 +533,6 @@ Json runtime_keys(const ov::RTMap& info, bool node = false) {
                                                 "gguf_kv_cache_write",
                                                 "gguf_u2_zero_point_shape",
                                                 "gguf_hadamard_block",
-                                                "gguf_hadamard_input_sign",
                                                 "gguf_swa_window_size",
                                                 "gguf_recurrent_states",
                                                 "gguf_mmproj",
@@ -545,6 +544,10 @@ Json runtime_keys(const ov::RTMap& info, bool node = false) {
     for (const auto& [name, value] : info) {
         if (name == ov::util::rt_info_get_user_name("gguf.hadamard_block")) {
             result["gguf_hadamard_block"] = Json::parse(value.as<std::string>());
+            continue;
+        }
+        if (name == ov::util::rt_info_get_user_name("gguf.hadamard_input_sign")) {
+            result["gguf_hadamard_input_sign"] = Json::parse(value.as<std::string>());
             continue;
         }
         if (name.compare(0, 4, "gguf") != 0) {

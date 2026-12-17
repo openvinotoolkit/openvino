@@ -254,7 +254,7 @@ ov::Output<ov::Node> apply_hadamard(const NodeContext& context, ov::Output<ov::N
     }
     if (signs && !inverse) {
         input = std::make_shared<v1::Multiply>(input, sign_node);
-        input.get_node_shared_ptr()->get_rt_info()["gguf_hadamard_input_sign"] = true;
+        mark_hadamard_input_sign(*input.get_node());
     }
     if (use_matrix) {
         std::vector<int64_t> matrix_shape(shape.size() + 1, 0);

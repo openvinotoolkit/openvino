@@ -245,12 +245,20 @@ TEST(GGUFWeightNormalization, NativeTernaryUpProjectionFoldsSignsAfterLowering) 
     auto swiglu = std::make_shared<ov::op::v1::Multiply>(up, std::make_shared<ov::op::v4::Swish>(gate));
     auto signs = ov::op::v0::Constant::create(ov::element::f32, {2}, {-1, 1});
     auto multiply = std::make_shared<ov::op::v1::Multiply>(swiglu, signs);
-    multiply->get_rt_info()["gguf_hadamard_input_sign"] = true;
+    mark_hadamard_input_sign(*multiply);
     auto model = std::make_shared<ov::Model>(ov::OutputVector{multiply}, ov::ParameterVector{input, gate});
     auto reference = model->clone();
     normalize(reference);
     ASSERT_TRUE(pass::PreserveGGUFFileWeights().run_on_model(model));
     ASSERT_EQ(count_ops_of_type<ov::op::internal::GGUFFileWeight>(model), 1);
+    std::ostringstream xml, bin;
+    ov::pass::Serialize(xml, bin).run_on_model(model);
+    const auto payload = bin.str();
+    ov::Tensor serialized_weights(ov::element::u8, {payload.size()});
+    std::memcpy(serialized_weights.data(), payload.data(), payload.size());
+    model = ov::Core().read_model(xml.str(), serialized_weights);
+    ASSERT_EQ(count_ops_of_type<ov::op::internal::GGUFFileWeight>(model), 1);
+    ASSERT_TRUE(has_hadamard_input_sign(model->get_result()->get_input_node_ptr(0)->get_rt_info()));
     ASSERT_TRUE(ov::pass::ConvertGGUFFileWeights().run_on_model(model));
     const std::vector<float> scales{0.25f, 0.5f, 0.5f, 0.75f};
     std::vector<uint8_t> codes(source.values.size());
@@ -271,7 +279,7 @@ TEST(GGUFWeightNormalization, NativeTernaryUpProjectionFoldsSignsAfterLowering) 
     expect_graph(model,
                  std::make_shared<ov::Model>(ov::OutputVector{ref_output}, ov::ParameterVector{ref_input, ref_gate}));
     for (const auto& node : model->get_ops())
-        EXPECT_FALSE(node->get_rt_info().count("gguf_hadamard_input_sign"));
+        EXPECT_FALSE(has_hadamard_input_sign(node->get_rt_info()));
     ov::Tensor data(ov::element::f32, {1, 128}), gates(ov::element::f32, {1, 2});
     std::fill_n(data.data<float>(), 128, 0.f);
     data.data<float>()[0] = 1.f;

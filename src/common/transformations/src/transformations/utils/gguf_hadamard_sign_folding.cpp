@@ -23,6 +23,7 @@
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/swish.hpp"
 #include "openvino/op/unsqueeze.hpp"
+#include "openvino/xml_util/xml_serialize_util.hpp"
 #include "transformations/utils/gguf_weight_graph.hpp"
 
 namespace ov::frontend::gguf {
@@ -31,14 +32,12 @@ using Constant = ov::op::v0::Constant;
 using Multiply = ov::op::v1::Multiply;
 using Squeeze = ov::op::v0::Squeeze;
 using Reshape = ov::op::v1::Reshape;
-constexpr char sign_marker[] = "gguf_hadamard_input_sign";
+const auto sign_marker = ov::util::rt_info_get_user_name("gguf.hadamard_input_sign");
 
 bool is_sign_multiply(const std::shared_ptr<Multiply>& multiply) {
     if (!multiply)
         return false;
-    const auto& info = multiply->get_rt_info();
-    const auto marker = info.find(sign_marker);
-    return marker != info.end() && marker->second.is<bool>() && marker->second.as<bool>();
+    return has_hadamard_input_sign(multiply->get_rt_info());
 }
 
 std::shared_ptr<Constant> exact_constant(const ov::Output<ov::Node>& value) {
@@ -460,6 +459,15 @@ void fold_scale(const std::shared_ptr<Multiply>& scaled) {
     }
 }
 }  // namespace
+
+void mark_hadamard_input_sign(Node& node) {
+    node.get_rt_info()[sign_marker] = std::string{"true"};
+}
+
+bool has_hadamard_input_sign(const RTMap& rt_info) {
+    const auto marker = rt_info.find(sign_marker);
+    return marker != rt_info.end() && marker->second.is<std::string>() && marker->second.as<std::string>() == "true";
+}
 
 void fold_hadamard_input_signs(const std::shared_ptr<ov::Model>& model) {
     std::set<ov::Node*> visited;

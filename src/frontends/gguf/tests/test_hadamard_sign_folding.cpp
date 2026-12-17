@@ -26,12 +26,14 @@ namespace {
 using Constant = ov::op::v0::Constant;
 using Multiply = ov::op::v1::Multiply;
 using ov::frontend::gguf::fold_hadamard_input_signs;
+using ov::frontend::gguf::has_hadamard_input_sign;
+using ov::frontend::gguf::mark_hadamard_input_sign;
 
 std::shared_ptr<Multiply> marked_signs(const ov::Output<ov::Node>& data,
                                        const ov::Output<ov::Node>& signs,
                                        bool reversed = false) {
     auto result = reversed ? std::make_shared<Multiply>(signs, data) : std::make_shared<Multiply>(data, signs);
-    result->get_rt_info()["gguf_hadamard_input_sign"] = true;
+    mark_hadamard_input_sign(*result);
     return result;
 }
 
@@ -83,7 +85,10 @@ struct UpSignGraph {
     std::shared_ptr<ov::Model> model;
 };
 
-UpSignGraph up_sign_graph(const ov::element::Type& type, size_t columns = 4, bool dynamic_tokens = false) {
+UpSignGraph up_sign_graph(const ov::element::Type& type,
+                          size_t columns = 4,
+                          bool dynamic_tokens = false,
+                          bool mark_sign = true) {
     UpSignGraph graph;
     graph.input = std::make_shared<ov::op::v0::Parameter>(
         type,
@@ -113,7 +118,9 @@ UpSignGraph up_sign_graph(const ov::element::Type& type, size_t columns = 4, boo
         std::make_shared<ov::op::v1::Reshape>(graph.swiglu, Constant::create(ov::element::i64, {3}, {-1, 1, 4}), false);
     graph.view =
         std::make_shared<ov::op::v1::Reshape>(expanded, Constant::create(ov::element::i64, {2}, {-1, 4}), false);
-    graph.rotation = marked_signs(graph.view, Constant::create(type, {1, 4}, {-1, 1, -1, 1}), true);
+    graph.rotation = std::make_shared<Multiply>(Constant::create(type, {1, 4}, {-1, 1, -1, 1}), graph.view);
+    if (mark_sign)
+        mark_hadamard_input_sign(*graph.rotation);
     graph.hadamard = std::make_shared<ov::op::v0::MatMul>(
         graph.rotation,
         Constant::create(type, {4, 4}, {1, 1, 1, 1, 1, -1, 1, -1, 1, 1, -1, -1, 1, -1, -1, 1}));
@@ -187,7 +194,7 @@ TEST_P(GGUFHadamardSignFolding, SwiGLURowSignsPreservePackedWeightsNumericsAndMe
     EXPECT_EQ(replacement.get_node()->get_rt_info().at("rotation_metadata").as<int>(), 19);
     EXPECT_EQ(replacement.get_rt_info().at("rotation_output_metadata").as<int>(), 20);
     EXPECT_EQ(replacement.get_names().count("rotated"), 1u);
-    EXPECT_EQ(replacement.get_node()->get_rt_info().count("gguf_hadamard_input_sign"), 0u);
+    EXPECT_FALSE(has_hadamard_input_sign(replacement.get_node()->get_rt_info()));
     expect_same_floats(evaluate(graph.model, values)[0], expected[0]);
     expect_same_floats(ov_gguf_test::run_on_cpu(graph.model, {{"x", values}}), cpu_expected, 0.002f);
 }
@@ -273,7 +280,7 @@ TEST(GGUFHadamardSignFoldingUp, DynamicShapeQueriesDoNotKeepUnrotatedProjections
 TEST(GGUFHadamardSignFoldingUp, InvalidCodesZeroPointsScalesSignsViewsConversionsAndMetadataSkip) {
     for (int invalid = 0; invalid < 12; ++invalid) {
         SCOPED_TRACE(invalid);
-        auto graph = up_sign_graph(ov::element::f32);
+        auto graph = up_sign_graph(ov::element::f32, 4, false, invalid != 7);
         if (invalid == 0)
             graph.code_convert->set_argument(0, Constant::create(ov::element::u2, {4, 1, 4}, {3}));
         if (invalid == 1)
@@ -299,8 +306,6 @@ TEST(GGUFHadamardSignFoldingUp, InvalidCodesZeroPointsScalesSignsViewsConversion
             const auto narrowed = std::make_shared<ov::op::v0::Convert>(graph.weight_view, ov::element::bf16);
             graph.up->set_argument(1, std::make_shared<ov::op::v0::Convert>(narrowed, ov::element::f32));
         }
-        if (invalid == 7)
-            graph.rotation->get_rt_info().erase("gguf_hadamard_input_sign");
         if (invalid == 8) {
             graph.view->get_rt_info()["conflict"] = 1;
             graph.rotation->get_rt_info()["conflict"] = 2;
@@ -366,7 +371,7 @@ TEST_P(GGUFHadamardSignFolding, PreservesNumericsSignedZeroSharedConstantsAndMet
     EXPECT_EQ(replacement->get_rt_info().at("scale_metadata").as<int>(), 42);
     EXPECT_EQ(replacement->get_rt_info().at("rotation_metadata").as<int>(), 7);
     EXPECT_EQ(replacement->get_rt_info().at("common_metadata").as<int>(), 11);
-    EXPECT_EQ(replacement->get_rt_info().count("gguf_hadamard_input_sign"), 0u);
+    EXPECT_FALSE(has_hadamard_input_sign(replacement->get_rt_info()));
     EXPECT_EQ(folded->get_rt_info().at("scale_constant").as<std::string>(), "scale");
     EXPECT_EQ(folded->get_rt_info().at("sign_constant").as<std::string>(), "signs");
     EXPECT_EQ(replacement->output(0).get_rt_info().at("scale_output_metadata").as<int>(), 5);

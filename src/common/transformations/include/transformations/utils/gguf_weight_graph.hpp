@@ -103,6 +103,8 @@ OPENVINO_API Output<Node> hadamard_butterfly(Output<Node> input,
                                              const HadamardConstant& constant);
 OPENVINO_API void decompose_hadamard(Output<Node> input);
 OPENVINO_API void mark_hadamard_block(Node& rotation, int64_t block);
+OPENVINO_API void mark_hadamard_input_sign(Node& node);
+OPENVINO_API bool has_hadamard_input_sign(const RTMap& rt_info);
 OPENVINO_API Output<Node> gather_weight_rows(const Output<Node>& data, const Output<Node>& indices);
 
 }  // namespace ov::frontend::gguf
