@@ -104,8 +104,8 @@ SDPA_OCL_INLINE void FUNC(q_chunk)(__private uint8 *q_pack, const __global QRY_D
 #  endif
 #endif
 
-#if KV_COMP_PER_CHANNEL && !SG8
-// The SG16 fold (SG8 dequantizes K instead, k_tile_dword_ch()).
+#if KV_COMP_PER_CHANNEL && !SG8 && !KV_COMP_PC_DEQUANT_K
+// The SG16 fold (SG8 dequantizes K instead, k_tile_dword_ch(); f32 K scales dequantize K directly in register tiles).
 
 // Q chunk of depth tile db times the K scale of each channel, rounded to half once (the K/V dequantization before an
 // uncompressed SDPA rounds k * scale instead): the scale is per channel, i.e. per element of the contraction. Channels
@@ -114,11 +114,11 @@ SDPA_OCL_INLINE void FUNC(q_fold_k_scale)(OPTIONAL_SHAPE_INFO_ARG __private uint
                                           const __global KEY_ATTR_SCALES_DATA_T *K_scales, const uint k_ch_base,
                                           const int d, const int db, const int lane_i) {
     const int ch = K_COMP_CHANNEL(db, lane_i);
-    const half sc = (ch < d) ? K_COMP_SCALE_TO_HALF(K_scales[k_ch_base + K_COMP_CH_OFF(ch)]) : (half)0.0h;
+    const float sc = (ch < d) ? K_COMP_SCALE_TO_FLOAT(K_scales[k_ch_base + K_COMP_CH_OFF(ch)]) : 0.0f;
     #pragma unroll
     for (int j = 0; j < 8; ++j) {
-        const half2 s2 = (half2)(sub_group_broadcast(sc, 2 * j), sub_group_broadcast(sc, 2 * j + 1));
-        (*q_pack)[j] = as_uint(as_half2((*q_pack)[j]) * s2);
+        const float2 s2 = (float2)(sub_group_broadcast(sc, 2 * j), sub_group_broadcast(sc, 2 * j + 1));
+        (*q_pack)[j] = as_uint(convert_half2(convert_float2(as_half2((*q_pack)[j])) * s2));
     }
 }
 
@@ -324,20 +324,53 @@ SDPA_OCL_INLINE void FUNC(k_tile_b2d16)(__private ushort8 *k_raw, const __global
 #endif
 
 #if USE_2D_BLOCK_IO_K_I8 && KV_COMP_PER_CHANNEL
-// Per-channel int8 K: the read of k_tile_i8_b2d below (lane = head dim, 4 consecutive keys per uint), widened only (the
-// scale and zp are folded, see KV_K_BIAS). Keys at/past k read as 0 (the surface ends at k) and are masked.
-SDPA_OCL_INLINE void FUNC(k_tile_i8_b2d_ch)(__private ushort8 *k_raw, __private uint *kt, const __global KEY_DATA_T *K,
-                                            const int KD_w, const int KD_h, const int KD_p, const int key_base, const int db) {
+// Per-channel int8 K: the read of k_tile_i8_b2d below (lane = head dim, 4 consecutive keys per uint), widened only
+// when K scale/zp are folded (KV_K_BIAS), or directly dequantized in FP32 -> half when KV_COMP_PC_DEQUANT_K.
+// Keys at/past k stay 0 and are masked.
+SDPA_OCL_INLINE void FUNC(k_tile_i8_b2d_ch)(
+#if KV_COMP_PC_DEQUANT_K
+                                            OPTIONAL_SHAPE_INFO_ARG
+#endif
+                                            __private ushort8 *k_raw, __private uint *kt, const __global KEY_DATA_T *K,
+                                            const int KD_w, const int KD_h, const int KD_p,
+#if KV_COMP_PC_DEQUANT_K
+                                            const __global KEY_ATTR_SCALES_DATA_T *K_scales,
+    #if KEY_ZERO_POINTS
+                                            const __global KEY_ATTR_ZP_DATA_T *K_zp,
+    #endif
+                                            const uint k_ch_base, const int k, const int d, const int lane_i,
+#endif
+                                            const int key_base, const int db) {
     intel_sub_group_2d_block_read_transform_8b_32r16x1c(
         (global void *)K, KD_w, KD_h, KD_p,
         (int2)(db * DPAS_K, key_base), (private uint *)&kt[0]);
+#if KV_COMP_PC_DEQUANT_K
+    const int ch = db * DPAS_K + lane_i;
+    const float sc = (ch < d) ? K_COMP_SCALE_TO_FLOAT(K_scales[k_ch_base + K_COMP_CH_OFF(ch)]) : 0.0f;
+    #if KEY_ZERO_POINTS
+    const float zp = (ch < d) ? convert_float(K_zp[k_ch_base + K_COMP_CH_OFF(ch)]) : 0.0f;
+    #endif
+#endif
     #pragma unroll
     for (int u = 0; u < kq_sg_tile_keys / 4; ++u) {
         const uint w = kt[u];
         #pragma unroll
         for (int bb = 0; bb < 4; ++bb) {
             const int krel = u * 4 + bb;
+#if KV_COMP_PC_DEQUANT_K
+            if (key_base + krel < k && ch < d) {
+                const float code = convert_float(as_char((uchar)((w >> (bb * 8)) & 0xFFu)));
+    #if KEY_ZERO_POINTS
+                k_raw[krel / 8][krel % 8] = as_ushort(convert_half((code - zp) * sc));
+    #else
+                k_raw[krel / 8][krel % 8] = as_ushort(convert_half(code * sc));
+    #endif
+            } else {
+                k_raw[krel / 8][krel % 8] = (ushort)0;
+            }
+#else
             k_raw[krel / 8][krel % 8] = as_ushort(I8_WIDE(w, bb * 8));
+#endif
         }
     }
 }
@@ -348,9 +381,21 @@ SDPA_OCL_INLINE void FUNC(k_tile_i8_b2d_ch)(__private ushort8 *k_raw, __private 
 // lane L byte L of the tile pair's 16-byte window, i.e. channels win + 2L and win + 2L + 1, with 4 consecutive keys per
 // uint. Depth tile db takes nibble PA_K_U4_PAR(db) of it: channel PA_K_U4_CHANNEL(db, L), the permuted labelling Q was
 // staged in (q_chunk_u4), so the tile pair (2g, 2g + 1) shares one read, issued on the even tile into the caller's kt.
-// Widened only, as k_tile_i8_b2d_ch. NEG_X5 == 3 (negative control) swaps the nibbles.
-SDPA_OCL_INLINE void FUNC(k_tile_u4_b2d)(__private ushort8 *k_raw, __private uint *kt, const __global KEY_DATA_T *K,
-                                         const int KD_w, const int KD_h, const int KD_p, const int key_base, const int db) {
+// Widened only when folded, or dequantized in FP32 -> half when KV_COMP_PC_DEQUANT_K. NEG_X5 == 3 swaps the nibbles.
+SDPA_OCL_INLINE void FUNC(k_tile_u4_b2d)(
+#if KV_COMP_PC_DEQUANT_K
+                                         OPTIONAL_SHAPE_INFO_ARG
+#endif
+                                         __private ushort8 *k_raw, __private uint *kt, const __global KEY_DATA_T *K,
+                                         const int KD_w, const int KD_h, const int KD_p,
+#if KV_COMP_PC_DEQUANT_K
+                                         const __global KEY_ATTR_SCALES_DATA_T *K_scales,
+    #if KEY_ZERO_POINTS
+                                         const __global KEY_ATTR_ZP_DATA_T *K_zp,
+    #endif
+                                         const uint k_ch_base, const int k, const int d, const int lane_i,
+#endif
+                                         const int key_base, const int db) {
     if ((db & 1) == 0) {
         intel_sub_group_2d_block_read_transform_8b_32r16x1c(
             (global void *)K, KD_w, KD_h, KD_p,
@@ -361,13 +406,33 @@ SDPA_OCL_INLINE void FUNC(k_tile_u4_b2d)(__private ushort8 *k_raw, __private uin
 #else
     const uint nsh = PA_K_U4_PAR(db) ? 4u : 0u;
 #endif
+#if KV_COMP_PC_DEQUANT_K
+    const int ch = PA_K_U4_CHANNEL(db, lane_i);
+    const float sc = (ch < d) ? K_COMP_SCALE_TO_FLOAT(K_scales[k_ch_base + K_COMP_CH_OFF(ch)]) : 0.0f;
+    #if KEY_ZERO_POINTS
+    const float zp = (ch < d) ? convert_float(K_zp[k_ch_base + K_COMP_CH_OFF(ch)]) : 0.0f;
+    #endif
+#endif
     #pragma unroll
     for (int u = 0; u < kq_sg_tile_keys / 4; ++u) {
         const uint w = kt[u];
         #pragma unroll
         for (int bb = 0; bb < 4; ++bb) {
             const int krel = u * 4 + bb;
+#if KV_COMP_PC_DEQUANT_K
+            if (key_base + krel < k && ch < d) {
+                const float code = convert_float(PLAIN_U4_TO_HALF(w, bb * 8 + nsh));
+    #if KEY_ZERO_POINTS
+                k_raw[krel / 8][krel % 8] = as_ushort(convert_half((code - zp) * sc));
+    #else
+                k_raw[krel / 8][krel % 8] = as_ushort(convert_half(code * sc));
+    #endif
+            } else {
+                k_raw[krel / 8][krel % 8] = (ushort)0;
+            }
+#else
             k_raw[krel / 8][krel % 8] = as_ushort(PLAIN_K_U4_WIDE(w, bb * 8 + nsh));
+#endif
         }
     }
 }
@@ -773,8 +838,8 @@ SDPA_OCL_INLINE void FUNC(k_tile_dword_ch)(OPTIONAL_SHAPE_INFO_ARG __private int
     const int head = db * DPAS_K + 2 * (int)lane;
     const bool lo_ok = head < d;
     const bool hi_ok = head + 1 < d;
-    const float sc_lo = lo_ok ? convert_float(K_COMP_SCALE_TO_HALF(K_scales[k_ch_base + K_COMP_CH_OFF(head)])) : 0.0f;
-    const float sc_hi = hi_ok ? convert_float(K_COMP_SCALE_TO_HALF(K_scales[k_ch_base + K_COMP_CH_OFF(head + 1)])) : 0.0f;
+    const float sc_lo = lo_ok ? K_COMP_SCALE_TO_FLOAT(K_scales[k_ch_base + K_COMP_CH_OFF(head)]) : 0.0f;
+    const float sc_hi = hi_ok ? K_COMP_SCALE_TO_FLOAT(K_scales[k_ch_base + K_COMP_CH_OFF(head + 1)]) : 0.0f;
     #if KEY_ZERO_POINTS
     const float zp_lo = lo_ok ? convert_float(K_zp[k_ch_base + K_COMP_CH_OFF(head)]) : 0.0f;
     const float zp_hi = hi_ok ? convert_float(K_zp[k_ch_base + K_COMP_CH_OFF(head + 1)]) : 0.0f;
@@ -819,9 +884,20 @@ SDPA_OCL_INLINE void FUNC(k_tile_dword_ch)(OPTIONAL_SHAPE_INFO_ARG __private int
 
 #if KV_COMP_PER_CHANNEL && !USE_2D_BLOCK_IO_K_I8 && !USE_2D_BLOCK_IO_K_U4 && !SG8
 // Per-channel K where no block read applies: one byte per (key, lane), lane l = channel K_COMP_CHANNEL(db, l) (for the
-// packed 4-bit cache byte PA_K_U4_WIN(db) / 2 + l, nibble PA_K_U4_PAR(db)), widened as k_tile_i8_b2d_ch. A key at/past k
-// or a channel at/past d leaves its element 0 (the key is masked, the channel's Q is 0).
-SDPA_OCL_INLINE void FUNC(k_tile_gather_ch)(__private ushort8 *k_raw, const __global KEY_DATA_T *K, const uint ldk,
+// packed 4-bit cache byte PA_K_U4_WIN(db) / 2 + l, nibble PA_K_U4_PAR(db)), widened as k_tile_i8_b2d_ch or directly
+// dequantized in FP32 -> half when KV_COMP_PC_DEQUANT_K. A key at/past k or a channel at/past d leaves its element 0.
+SDPA_OCL_INLINE void FUNC(k_tile_gather_ch)(
+#if KV_COMP_PC_DEQUANT_K
+                                            OPTIONAL_SHAPE_INFO_ARG
+#endif
+                                            __private ushort8 *k_raw, const __global KEY_DATA_T *K, const uint ldk,
+#if KV_COMP_PC_DEQUANT_K
+                                            const __global KEY_ATTR_SCALES_DATA_T *K_scales,
+    #if KEY_ZERO_POINTS
+                                            const __global KEY_ATTR_ZP_DATA_T *K_zp,
+    #endif
+                                            const uint k_ch_base,
+#endif
                                             const int key_base, const int k, const int d, const int db, const int lane_i) {
     const int ch = K_COMP_CHANNEL(db, lane_i);
 #if PLAIN_KV_U4
@@ -834,6 +910,12 @@ SDPA_OCL_INLINE void FUNC(k_tile_gather_ch)(__private ushort8 *k_raw, const __gl
 #else
     const int col = ch;
 #endif
+#if KV_COMP_PC_DEQUANT_K
+    const float sc = (ch < d) ? K_COMP_SCALE_TO_FLOAT(K_scales[k_ch_base + K_COMP_CH_OFF(ch)]) : 0.0f;
+    #if KEY_ZERO_POINTS
+    const float zp = (ch < d) ? convert_float(K_zp[k_ch_base + K_COMP_CH_OFF(ch)]) : 0.0f;
+    #endif
+#endif
     #pragma unroll
     for (int mb = 0; mb < kq_key_blocks; ++mb) {
         k_raw[mb] = (ushort8)0;
@@ -842,7 +924,18 @@ SDPA_OCL_INLINE void FUNC(k_tile_gather_ch)(__private ushort8 *k_raw, const __gl
             const int key = key_base + mb * 8 + key_offset;
             if (ch < d && key < k) {
                 const uchar byte = ((const global uchar *)K)[(size_t)key * ldk + col];
-#if PLAIN_KV_U4
+#if KV_COMP_PC_DEQUANT_K
+    #if PLAIN_KV_U4
+                const float code = convert_float(PLAIN_U4_TO_HALF(byte, nsh));
+    #else
+                const float code = convert_float(as_char(byte));
+    #endif
+    #if KEY_ZERO_POINTS
+                k_raw[mb][key_offset] = as_ushort(convert_half((code - zp) * sc));
+    #else
+                k_raw[mb][key_offset] = as_ushort(convert_half(code * sc));
+    #endif
+#elif PLAIN_KV_U4
                 k_raw[mb][key_offset] = as_ushort(PLAIN_K_U4_WIDE(byte, nsh));
 #else
                 k_raw[mb][key_offset] = as_ushort(I8_WIDE(byte, 0));

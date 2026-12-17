@@ -12,7 +12,9 @@ namespace ov::intel_gpu {
 class GroupQueryAttentionDecomposition : public ov::pass::GroupQueryAttentionDecomposition {
 public:
     OPENVINO_MATCHER_PASS_RTTI("ov::intel_gpu::GroupQueryAttentionDecomposition");
-    GroupQueryAttentionDecomposition(bool sdpa_support_immad) : m_sdpa_support_immad(sdpa_support_immad) {}
+    GroupQueryAttentionDecomposition(bool sdpa_support_immad, bool enable_sdpa_optimization = true)
+        : m_sdpa_support_immad(sdpa_support_immad),
+          m_enable_sdpa_optimization(enable_sdpa_optimization) {}
 
 protected:
     struct StatelessKVMetadata;
@@ -54,6 +56,7 @@ protected:
     ov::Output<ov::Node> make_qk_norm(const ov::Output<ov::Node>& input, const ov::Output<ov::Node>& weight, float epsilon) override;
 
     bool m_sdpa_support_immad;
+    bool m_enable_sdpa_optimization = true;
 };
 
 }  // namespace ov::intel_gpu

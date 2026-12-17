@@ -22,6 +22,7 @@
 #include "intel_npu/config/npuw.hpp"
 #include "llm_test_helpers.hpp"
 #include "npuw_transformations/reshape_to_static_gqa.hpp"
+#include "openvino/core/attribute_visitor.hpp"
 #include "openvino/core/node_vector.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
@@ -1230,8 +1231,35 @@ TEST(GQACompiledModelSupportsTest, ReturnsFalseForBareGqaOpWithoutSurroundingMod
 }
 
 TEST(GQACompiledModelSupportsTest, ReturnsFalseWhenHeadCountsAreInconsistent) {
-    // num_heads not evenly divisible by kv_num_heads: not a valid GQA grouping.
-    EXPECT_FALSE(ov::npuw::GQACompiledModel::supports(build_full_gqa_transformer_model(5, 2)));
+    // GroupQueryAttention::validate_and_infer_types() rejects non-divisible head counts at
+    // construction, so mutate num_heads via visit_attributes() to exercise is_valid_gqa_op()'s
+    // defensive guard directly on a dynamic-KV model that supports() otherwise accepts.
+    struct OverrideNumHeads : ov::AttributeVisitor {
+        int64_t value;
+        explicit OverrideNumHeads(int64_t v) : value(v) {}
+        void on_adapter(const std::string&, ov::ValueAccessor<void>&) override {}
+        void on_adapter(const std::string& name, ov::ValueAccessor<int64_t>& adapter) override {
+            if (name == "num_heads") {
+                adapter.set(value);
+            }
+        }
+    };
+
+    auto model = build_full_gqa_transformer_model(4, 2);
+    make_kv_cache_dynamic(model, 2);
+    ASSERT_TRUE(ov::npuw::GQACompiledModel::supports(model));
+
+    OverrideNumHeads visitor(5);
+    bool mutated = false;
+    for (const auto& op : model->get_ordered_ops()) {
+        if (auto gqa = ov::as_type_ptr<ov::op::internal::GroupQueryAttention>(op)) {
+            gqa->visit_attributes(visitor);
+            mutated = true;
+        }
+    }
+    ASSERT_TRUE(mutated);
+    EXPECT_EQ(ov::npuw::GQACompiledModel::identify_case(model), ov::npuw::GQACompiledModel::Case::Unknown);
+    EXPECT_FALSE(ov::npuw::GQACompiledModel::supports(model));
 }
 
 TEST(GQACompiledModelSupportsTest, ReturnsFalseForUnconnectedActivationAndPositionIds) {
