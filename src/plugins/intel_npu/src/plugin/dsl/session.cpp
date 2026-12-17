@@ -29,10 +29,14 @@ Session::Session(std::shared_ptr<Package> package) : m_package(std::move(package
             }
         }
         if (paged) {
-            m_kv = std::make_unique<KvPages>(
+            m_directory = std::make_unique<PageDirectory>();
+            m_kv = std::make_unique<KvPool>(
                 alloc,
                 [this](void* p) {
                     return m_package->device().deviceAddress(p);
+                },
+                [this](std::size_t layer, std::uint64_t page, std::uint64_t address) {
+                    m_directory->set(layer, page, address);
                 },
                 paged->pages.page,
                 paged->pages.maxPages,
@@ -41,7 +45,9 @@ Session::Session(std::shared_ptr<Package> package) : m_package(std::move(package
             for (std::size_t layer = 0; layer < m.layers.size(); ++layer) {
                 for (const auto column : m.layerKinds[m.layers[layer]].perLayer) {
                     if (m.perLayer[column].paged) {
-                        m_kv->addLayer(static_cast<std::uint32_t*>(stateAt[layer][column]));
+                        const auto index = m_kv->addLayer();
+                        OPENVINO_ASSERT(m_directory->addLayer(static_cast<std::uint32_t*>(stateAt[layer][column])) ==
+                                        index);
                     }
                 }
             }
@@ -54,6 +60,7 @@ Session::Session(std::shared_ptr<Package> package) : m_package(std::move(package
     } catch (...) {
         m_launches.clear();
         m_kv.reset();
+        m_directory.reset();
         for (auto it = m_allocations.rbegin(); it != m_allocations.rend(); ++it) {
             m_package->device().release(*it);
         }
@@ -64,6 +71,7 @@ Session::Session(std::shared_ptr<Package> package) : m_package(std::move(package
 Session::~Session() {
     m_launches.clear();
     m_kv.reset();
+    m_directory.reset();
     for (auto it = m_allocations.rbegin(); it != m_allocations.rend(); ++it) {
         try {
             m_package->device().release(*it);

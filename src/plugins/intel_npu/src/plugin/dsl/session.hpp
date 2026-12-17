@@ -11,7 +11,8 @@
 #include <vector>
 
 #include "dsl/graph_launcher.hpp"
-#include "dsl/kv_pages.hpp"
+#include "dsl/kv_directory.hpp"
+#include "dsl/kv_pool.hpp"
 #include "dsl/package.hpp"
 #include "dsl/table_contract.hpp"
 
@@ -55,7 +56,8 @@ private:
 
     std::shared_ptr<Package> m_package;
     std::vector<void*> m_allocations;
-    std::unique_ptr<KvPages> m_kv;
+    std::unique_ptr<PageDirectory> m_directory;  // how the kernels find the pages of m_kv
+    std::unique_ptr<KvPool> m_kv;
     std::unique_ptr<TableContract> m_contract;
     std::vector<std::unique_ptr<GraphLaunch>> m_launches;  // one per kernel of the contract
     std::size_t m_position = 0;

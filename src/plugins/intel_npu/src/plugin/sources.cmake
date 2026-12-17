@@ -42,7 +42,8 @@ set(DSL_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/dsl/infer_request.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dsl/json.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dsl/kernel_op.hpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/dsl/kv_pages.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dsl/kv_directory.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dsl/kv_pool.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dsl/manifest.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dsl/manifest.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dsl/package.cpp
