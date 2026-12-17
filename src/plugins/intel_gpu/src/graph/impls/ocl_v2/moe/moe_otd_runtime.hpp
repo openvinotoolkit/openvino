@@ -56,12 +56,15 @@ struct LoadTraceRow {
     size_t requested;
     size_t hits;
     size_t misses;
-    size_t bytes;      // read from the weights file
-    uint64_t load_ns;  // whole acquisition
-    uint64_t read_ns;  // spent waiting for file reads
+    size_t bytes;          // read from the weights file
+    int64_t cached_bytes;  // of `bytes` in the page cache before the reads were submitted, -1: unknown
+    uint64_t load_ns;      // whole acquisition
+    uint64_t read_ns;      // spent waiting for file reads
 };
 bool load_trace_enabled();
 void load_trace(const LoadTraceRow& row);
+// Bytes of the file range in the page cache, -1 when that can't be queried
+int64_t page_cache_bytes(const std::filesystem::path& path, size_t offset, size_t size);
 
 class ParallelWeightReader {
 public:

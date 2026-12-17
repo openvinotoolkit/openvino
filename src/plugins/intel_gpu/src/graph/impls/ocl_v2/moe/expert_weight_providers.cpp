@@ -24,7 +24,7 @@ class LoadTrace {
 public:
     LoadTrace(const std::string& layer, const char* call, size_t requested)
         : _enabled(moe_otd::load_trace_enabled()),
-          _row{layer, call, requested, 0, 0, 0, 0, 0},
+          _row{layer, call, requested, 0, 0, 0, 0, 0, 0},
           _start(_enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}) {}
     LoadTrace(const LoadTrace&) = delete;
     LoadTrace& operator=(const LoadTrace&) = delete;
@@ -38,11 +38,16 @@ public:
     void hit() {
         _row.hits++;
     }
-    void miss(const std::vector<moe_otd::SlicedTensor>& tensors) {
+    // Before the expert's reads are submitted
+    void miss(const std::vector<moe_otd::SlicedTensor>& tensors, size_t index, const std::filesystem::path& weights_path) {
         _row.misses++;
         for (const auto& tensor : tensors) {
             if (!tensor.source) {
                 _row.bytes += tensor.slice_size;
+                if (_enabled && _row.cached_bytes >= 0) {
+                    const auto cached = moe_otd::page_cache_bytes(weights_path, tensor.file_offset + index * tensor.slice_size, tensor.slice_size);
+                    _row.cached_bytes = cached < 0 ? -1 : _row.cached_bytes + cached;
+                }
             }
         }
     }
@@ -196,7 +201,7 @@ std::optional<ExpertSlotLease> OffloadExpertWeightProvider::try_acquire_simultan
             if (tensors.empty()) {
                 tensors = sliced_tensors(inputs, slot_buffers);
             }
-            trace.miss(tensors);
+            trace.miss(tensors, expert, _weights_path);
             if (batched) {
                 misses.emplace_back(expert, slot);
             } else {
@@ -236,7 +241,7 @@ size_t OffloadExpertWeightProvider::acquire_one(uint32_t expert, const RoutedWei
             perf->gpu_misses.fetch_add(1, std::memory_order_relaxed);
         }
         const auto tensors = sliced_tensors(inputs, slots);
-        trace.miss(tensors);
+        trace.miss(tensors, expert, _weights_path);
         if (moe_otd::optimized_load()) {
             *trace.read_ns() += _loader.load(stream, tensors, {{expert, slot}});
         } else {

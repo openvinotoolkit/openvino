@@ -15,6 +15,13 @@
 
 #include "intel_gpu/runtime/debug_configuration.hpp"
 
+#ifdef __linux__
+#    include <fcntl.h>
+#    include <sys/mman.h>
+#    include <sys/stat.h>
+#    include <unistd.h>
+#endif
+
 namespace ov::intel_gpu::ocl::moe_otd {
 
 namespace {
@@ -109,11 +116,60 @@ void load_trace(const LoadTraceRow& row) {
     if (!output.is_open()) {
         output.open(std::getenv("MOE_OTD_LOAD_TRACE"), std::ios::trunc);
         OPENVINO_ASSERT(output.is_open(), "Cannot open MOE_OTD_LOAD_TRACE file ", std::getenv("MOE_OTD_LOAD_TRACE"));
-        output << "time_us,layer,call,requested,hits,misses,bytes,load_us,read_us\n";
+        output << "time_us,layer,call,requested,hits,misses,bytes,cached_bytes,load_us,read_us\n";
     }
     const auto now = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
     output << now << ',' << row.layer << ',' << row.call << ',' << row.requested << ',' << row.hits << ',' << row.misses << ',' << row.bytes << ','
-           << row.load_ns / 1000 << ',' << row.read_ns / 1000 << '\n';
+           << row.cached_bytes << ',' << row.load_ns / 1000 << ',' << row.read_ns / 1000 << '\n';
+}
+
+int64_t page_cache_bytes(const std::filesystem::path& path, size_t offset, size_t size) {
+#ifdef __linux__
+    struct Mapping {
+        void* addr = MAP_FAILED;
+        size_t size = 0;
+    };
+    static std::mutex mutex;
+    static std::map<std::filesystem::path, Mapping> mappings;
+    std::lock_guard<std::mutex> lock(mutex);
+    auto [it, inserted] = mappings.try_emplace(path);
+    auto& mapping = it->second;
+    if (inserted) {
+        const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        struct stat st {};
+        // mincore reports page cache residency only of files the process owns or may write
+        if (fd >= 0 && ::fstat(fd, &st) == 0 && st.st_size > 0 && (st.st_uid == ::geteuid() || ::access(path.c_str(), W_OK) == 0)) {
+            mapping.size = static_cast<size_t>(st.st_size);
+            mapping.addr = ::mmap(nullptr, mapping.size, PROT_READ, MAP_SHARED, fd, 0);
+        }
+        if (fd >= 0) {
+            ::close(fd);
+        }
+    }
+    if (mapping.addr == MAP_FAILED || size == 0 || offset >= mapping.size) {
+        return -1;
+    }
+    const size_t page = static_cast<size_t>(::sysconf(_SC_PAGESIZE));
+    const size_t begin = offset / page * page;
+    const size_t end = std::min(offset + size, mapping.size);
+    std::vector<unsigned char> resident((end - begin + page - 1) / page);
+    if (::mincore(static_cast<char*>(mapping.addr) + begin, end - begin, resident.data()) != 0) {
+        return -1;
+    }
+    int64_t bytes = 0;
+    for (size_t i = 0; i < resident.size(); i++) {
+        if (resident[i] & 1) {
+            const size_t page_begin = begin + i * page;
+            bytes += static_cast<int64_t>(std::min(page_begin + page, end) - std::max(page_begin, offset));
+        }
+    }
+    return bytes;
+#else
+    (void)path;
+    (void)offset;
+    (void)size;
+    return -1;
+#endif
 }
 
 void fill_weights_memory(cldnn::stream& exec_stream,
