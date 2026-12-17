@@ -8,6 +8,7 @@
 #include "gated_delta_net_shape_inference.hpp"
 #include "openvino/core/type/element_type_traits.hpp"
 #include "openvino/op/gated_delta_net.hpp"
+#include "openvino/reference/gated_delta_net_replay.hpp"
 
 template <ov::element::Type_t ET>
 bool evaluate(const std::shared_ptr<ov::op::internal::GatedDeltaNet>& op,
@@ -40,12 +41,20 @@ template <>
 bool evaluate_node<ov::op::internal::GatedDeltaNet>(std::shared_ptr<ov::Node> node,
                                                     ov::TensorVector& outputs,
                                                     const ov::TensorVector& inputs) {
-    OPENVINO_ASSERT(inputs.size() == 6, "GatedDeltaNet replay is not supported by the template plugin.");
+    const auto gdn = ov::as_type_ptr<ov::op::internal::GatedDeltaNet>(node);
+    if (gdn->has_replay()) {
+        const auto shapes =
+            ov::op::internal::shape_infer_replay(gdn.get(), ov::util::get_tensors_partial_shapes(inputs));
+        outputs[0].set_shape(shapes[0].to_shape());
+        outputs[1].set_shape(shapes[1].to_shape());
+        ov::reference::gated_delta_net_replay(inputs, outputs, gdn->get_grouped_heads());
+        return true;
+    }
     const auto& element_type = node->get_input_element_type(0);
 
     switch (element_type) {
     case ov::element::f32:
-        return evaluate<ov::element::f32>(ov::as_type_ptr<ov::op::internal::GatedDeltaNet>(node), outputs, inputs);
+        return evaluate<ov::element::f32>(gdn, outputs, inputs);
     default:
         OPENVINO_THROW("Unhandled data type ", element_type, " in evaluate_node()");
     }

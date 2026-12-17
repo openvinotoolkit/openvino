@@ -52,8 +52,9 @@ public:
     /// \brief Constructs GDN with accepted-prefix replay.
     /// The first six inputs are Q, K, V, state, gate and beta. The remaining inputs are pending K, V, gate and
     /// beta, a signed replay count per sequence and a scalar bool commit_live.
-    /// Token tensors have layout [B,T,H,D] (T is the pending capacity for pending tensors). Gate width is 1
-    /// or Dk and beta width is 1. State input and output have layout [B,Hv,Dv,Dk].
+    /// Live tensors have layout [B,T,H,D] with T >= 1. Pending tensors use [B,P,H,D], where P can be zero.
+    /// Replay counts are clamped to [0,P]. Gate width is 1 or Dk and beta width is 1.
+    /// State input and output have layout [B,Hv,Dv,Dk].
     /// Q and K are normalized by the caller. GROUPED maps each Q/K head to consecutive V heads.
     /// INTERLEAVED uses the V head index modulo the Q/K head count.
     /// Outputs are attention for the current tokens and the state after replay. When commit_live is true,

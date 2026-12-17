@@ -10,56 +10,62 @@
 
 namespace ov::op::internal {
 
-template <class T, class TRShape = result_shape_t<T>>
-std::vector<TRShape> shape_infer_replay(const GatedDeltaNet* op, const std::vector<T>& shapes) {
+inline std::vector<PartialShape> shape_infer_replay(const GatedDeltaNet* op, const std::vector<PartialShape>& shapes) {
     NODE_VALIDATION_CHECK(op, shapes.size() == 12);
+    for (size_t i = 0; i < 10; ++i) {
+        NODE_SHAPE_INFER_CHECK(op,
+                               shapes,
+                               shapes[i].rank() == 4,
+                               "GatedDeltaNet replay input ",
+                               i,
+                               " must have rank 4.");
+    }
+    NODE_SHAPE_INFER_CHECK(op, shapes, shapes[10].rank() == 1, "GatedDeltaNet replay counts must have rank 1.");
+    NODE_SHAPE_INFER_CHECK(op, shapes, shapes[11].rank() == 0, "GatedDeltaNet replay commit_live must be a scalar.");
+
     const auto& q = shapes[0];
     const auto& k = shapes[1];
     const auto& v = shapes[2];
     const auto& state = shapes[3];
     const auto& gate = shapes[4];
     const auto& beta = shapes[5];
-    const auto& pending_k = shapes[6];
-    const auto& batch = v[0];
-    const auto& tokens = v[1];
-    const auto& heads = v[2];
-    const auto& dk = k[3];
-    const auto& dv = v[3];
-    const auto& pending = pending_k[1];
+    const auto& pk = shapes[6];
+    const auto& pv = shapes[7];
+    const auto& pg = shapes[8];
+    const auto& pb = shapes[9];
+    const auto merge = [&](const char* name, std::initializer_list<Dimension> dimensions) {
+        Dimension merged;
+        for (const auto& dim : dimensions) {
+            NODE_SHAPE_INFER_CHECK(op,
+                                   shapes,
+                                   Dimension::merge(merged, merged, dim),
+                                   "GatedDeltaNet replay has incompatible dimensions for ",
+                                   name,
+                                   ".");
+        }
+        return merged;
+    };
 
-    NODE_SHAPE_INFER_CHECK(
-        op,
-        shapes,
-        q.compatible(TRShape{batch, tokens, k[2], dk}) && k.compatible(TRShape{batch, tokens, q[2], q[3]}),
-        "GatedDeltaNet replay Q, K and V must agree on batch and token dimensions. Q and K must have the same head "
-        "shape.");
-    NODE_SHAPE_INFER_CHECK(
-        op,
-        shapes,
-        q[2].is_dynamic() || (q[2].get_length() > 0 && ov::util::dim::is_divisible(heads, q[2].get_length())),
-        "GatedDeltaNet replay value heads must be a multiple of Q/K heads.");
+    const auto batch =
+        merge("batch", {q[0], k[0], v[0], state[0], gate[0], beta[0], pk[0], pv[0], pg[0], pb[0], shapes[10][0]});
+    const auto tokens = merge("live tokens (T >= 1)", {q[1], k[1], v[1], gate[1], beta[1], Dimension{1, -1}});
+    const auto qk_heads = merge("query/key heads", {q[2], k[2], pk[2]});
+    const auto heads = merge("value heads", {v[2], state[1], gate[2], beta[2], pv[2], pg[2], pb[2]});
+    auto dk = merge("Dk (state layout [B,Hv,Dv,Dk])", {q[3], k[3], pk[3], state[3], Dimension{1, -1}});
+    const auto dv = merge("Dv (state layout [B,Hv,Dv,Dk])", {v[3], pv[3], state[2]});
+    merge("pending capacity", {pk[1], pv[1], pg[1], pb[1]});
+    merge("beta width (1)", {beta[3], pb[3], 1});
+
+    const auto gate_width = merge("gate width", {gate[3], pg[3]});
+    if (!gate_width.compatible(1)) {
+        dk = merge("gate width (1 or Dk)", {gate_width, dk});
+    }
     NODE_SHAPE_INFER_CHECK(op,
                            shapes,
-                           state.compatible(TRShape{batch, heads, dv, dk}),
-                           "GatedDeltaNet replay state must have layout [B,Hv,Dv,Dk].");
-    NODE_SHAPE_INFER_CHECK(op,
-                           shapes,
-                           gate.compatible(TRShape{batch, tokens, heads, gate[3]}) &&
-                               (gate[3].compatible(1) || gate[3].compatible(dk)) &&
-                               beta.compatible(TRShape{batch, tokens, heads, 1}),
-                           "GatedDeltaNet replay gate and beta dimensions do not match the live input.");
-    NODE_SHAPE_INFER_CHECK(op,
-                           shapes,
-                           pending_k.compatible(TRShape{batch, pending, k[2], dk}) &&
-                               shapes[7].compatible(TRShape{batch, pending, heads, dv}) &&
-                               shapes[8].compatible(TRShape{batch, pending, heads, gate[3]}) &&
-                               shapes[9].compatible(TRShape{batch, pending, heads, 1}),
-                           "GatedDeltaNet replay pending tensors must share a capacity and match the live input.");
-    NODE_SHAPE_INFER_CHECK(op,
-                           shapes,
-                           shapes[10][0].compatible(batch),
-                           "GatedDeltaNet replay requires one count per sequence.");
-    return {v, state};
+                           qk_heads.is_dynamic() ||
+                               (qk_heads.get_length() > 0 && ov::util::dim::is_divisible(heads, qk_heads.get_length())),
+                           "GatedDeltaNet replay value heads must be a multiple of Q/K heads.");
+    return {PartialShape{batch, tokens, heads, dv}, PartialShape{batch, heads, dv, dk}};
 }
 
 template <class T, class TRShape = result_shape_t<T>>

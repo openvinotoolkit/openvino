@@ -243,7 +243,7 @@ std::unique_ptr<primitive_impl> GatedDeltaNetRef::create_impl(const program_node
 
 bool GatedDeltaNetReplayImplManager::validate_impl(const program_node& node) const {
     const auto desc = node.as<gated_delta_net>().get_primitive();
-    if (!desc->has_replay()) {
+    if (!desc->has_replay() || desc->output_size() != 2) {
         return false;
     }
 

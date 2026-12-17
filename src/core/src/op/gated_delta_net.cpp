@@ -85,6 +85,7 @@ GatedDeltaNet::GatedDeltaNet(const ov::OutputVector& args,
       m_fuse_qk_l2norm(fuse_qk_l2norm),
       m_q_l2_norm_eps(q_l2_norm_eps),
       m_k_l2_norm_eps(k_l2_norm_eps) {
+    NODE_VALIDATION_CHECK(this, get_input_size() == 6, "GatedDeltaNet without a head mapping expects 6 inputs.");
     constructor_validate_and_infer_types();
 }
 

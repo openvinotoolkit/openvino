@@ -57,7 +57,7 @@ TEST(type_prop, gated_delta_net_replay_state_layout_and_clone) {
     const PartialShape state{-1, 4, 16, 8};
     const auto args = make_gdn_replay_inputs(state);
     const auto gdn = std::make_shared<Gdn>(args, Gdn::HeadMapping::INTERLEAVED);
-    EXPECT_EQ(gdn->get_output_partial_shape(0), (PartialShape{-1, -1, 4, 16}));
+    EXPECT_EQ(gdn->get_output_partial_shape(0), (PartialShape{-1, {1, -1}, 4, 16}));
     EXPECT_EQ(gdn->get_output_partial_shape(1), state);
     const auto clone = ov::as_type_ptr<Gdn>(gdn->clone_with_new_inputs(args));
     ASSERT_TRUE(clone);
@@ -71,6 +71,46 @@ TEST(type_prop, gated_delta_net_replay_rejects_native_state_layout) {
     OV_EXPECT_THROW(std::ignore = std::make_shared<Gdn>(args, Gdn::HeadMapping::GROUPED),
                     NodeValidationFailure,
                     testing::HasSubstr("[B,Hv,Dv,Dk]"));
+}
+
+TEST(type_prop, gated_delta_net_replay_requires_explicit_head_mapping) {
+    using Gdn = op::internal::GatedDeltaNet;
+    const auto args = make_gdn_replay_inputs(PartialShape{-1, 4, 16, 8});
+    OV_EXPECT_THROW(std::ignore = std::make_shared<Gdn>(args),
+                    NodeValidationFailure,
+                    testing::HasSubstr("expects 6 inputs"));
+}
+
+TEST(type_prop, gated_delta_net_replay_merges_dynamic_dimensions) {
+    using Gdn = op::internal::GatedDeltaNet;
+    auto args = make_gdn_replay_inputs(PartialShape{-1, 4, 16, 8});
+    args[1] = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{2, 5, 2, 8});
+    const auto gdn = std::make_shared<Gdn>(args, Gdn::HeadMapping::GROUPED);
+    EXPECT_EQ(gdn->get_output_partial_shape(0), (PartialShape{2, 5, 4, 16}));
+    EXPECT_EQ(gdn->get_output_partial_shape(1), (PartialShape{2, 4, 16, 8}));
+    args[0] = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{3, 5, 2, 8});
+    OV_EXPECT_THROW(std::ignore = std::make_shared<Gdn>(args, Gdn::HeadMapping::GROUPED),
+                    NodeValidationFailure,
+                    testing::HasSubstr("incompatible dimensions for batch"));
+}
+
+TEST(type_prop, gated_delta_net_replay_rejects_zero_live_tokens) {
+    using Gdn = op::internal::GatedDeltaNet;
+    auto args = make_gdn_replay_inputs(PartialShape{-1, 4, 16, 8});
+    args[0] = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{-1, 0, 2, 8});
+    OV_EXPECT_THROW(std::ignore = std::make_shared<Gdn>(args, Gdn::HeadMapping::GROUPED),
+                    NodeValidationFailure,
+                    testing::HasSubstr("T >= 1"));
+}
+
+TEST(type_prop, gated_delta_net_replay_rejects_pending_gate_width) {
+    using Gdn = op::internal::GatedDeltaNet;
+    auto args = make_gdn_replay_inputs(PartialShape{-1, 4, 16, 8});
+    args[4] = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{-1, -1, 4, -1});
+    args[8] = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{-1, 3, 4, 2});
+    OV_EXPECT_THROW(std::ignore = std::make_shared<Gdn>(args, Gdn::HeadMapping::GROUPED),
+                    NodeValidationFailure,
+                    testing::HasSubstr("gate width (1 or Dk)"));
 }
 
 TEST(type_prop, gated_delta_net_static_f32) {

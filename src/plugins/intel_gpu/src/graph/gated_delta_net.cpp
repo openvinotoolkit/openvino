@@ -26,6 +26,7 @@ std::vector<layout> gated_delta_net_inst::calc_output_layouts(const gated_delta_
     const auto num_outputs = desc->output_size();
     const bool replay = desc->has_replay();
     OPENVINO_ASSERT(all_inputs.size() == (replay ? 12 : 6), "Unexpected gated_delta_net input count");
+    OPENVINO_ASSERT(!replay || num_outputs == 2, "GatedDeltaNet replay requires two outputs");
 
     ov::op::internal::GatedDeltaNet op;
 
