@@ -241,12 +241,6 @@ ze_stream::ze_stream(const ze_engine &engine, const ExecutionConfig& config)
 
     bool use_counter_based_events = m_queue_type == QueueTypes::in_order && info.supports_counter_based_events;
 
-    // Disable counter based events on Xe3, Xe3p, and unknown architectures due to performance issues
-    // To be removed once GSD-13050 is fixed
-    if (info.arch == gpu_arch::xe3 || info.arch == gpu_arch::xe3p || info.arch == gpu_arch::unknown) {
-        use_counter_based_events = false;
-    }
-
     // Passing reference to not fully formed object is safe here because ze_command_recorder does not call virtual methods for stream
     m_recorder = std::make_shared<ze_command_recorder>(*this);
 
