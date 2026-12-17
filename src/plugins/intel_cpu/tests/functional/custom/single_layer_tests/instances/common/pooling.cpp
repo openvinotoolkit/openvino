@@ -4,10 +4,14 @@
 
 #include "custom/single_layer_tests/classes/pooling.hpp"
 
+#include <limits>
 #include <memory>
 #include <numeric>
+#include <string>
 #include <vector>
 
+#include "common_test_utils/test_assertions.hpp"
+#include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "openvino/core/model.hpp"
 #include "openvino/core/partial_shape.hpp"
@@ -411,6 +415,50 @@ TEST(AvgPoolingV16CPUTest, smoke_EmptyDilationsDynamic) {
     const auto output = request.get_output_tensor();
     const auto* result = output.data<const float>();
     EXPECT_EQ(std::vector<float>(result, result + output.get_size()), (std::vector<float>{2.5F, 4.5F, 10.5F, 12.5F}));
+}
+
+// Dynamic AvgPool-16 whose dilated kernel, (kernel - 1) * dilation + 1, does not fit in 64 bits. Shape validation does
+// not check it on a dynamic axis, so the node must reject it instead of overflowing while sizing the dummy input.
+// (AvgPool, because on ARM a MaxPool-8/14 with a non-2x2 kernel goes to the Reference node instead.)
+struct DilatedKernelOverflowCase {
+    const char* what;
+    ov::PartialShape inputShape;
+    ov::Shape kernel;
+    ov::Strides dilations;
+    size_t axis;  // the spatial axis the error must name
+};
+
+TEST(AvgPoolingV16CPUTest, smoke_DilatedKernelOverflowDynamic) {
+    constexpr size_t half = size_t{1} << 63;
+    constexpr size_t max = std::numeric_limits<size_t>::max();
+    const std::vector<DilatedKernelOverflowCase> cases = {
+        {"the multiply overflows", {1, 1, -1, -1}, {3, 2}, {half, 1}, 0},
+        {"only the +1 overflows", {1, 1, -1, -1}, {2, 2}, {max, 1}, 0},
+        {"second spatial axis", {1, 1, -1, -1}, {2, 3}, {1, half}, 1},
+        {"5D, third spatial axis", {1, 1, -1, -1, -1}, {2, 2, 3}, {1, 1, half}, 2},
+        {"bounded axis, rejected before the clamp", {1, 1, {1, 10}, -1}, {3, 2}, {half, 1}, 0},
+    };
+
+    ov::Core core;
+    for (const auto& overflowCase : cases) {
+        SCOPED_TRACE(overflowCase.what);
+        const auto spatialAxes = overflowCase.kernel.size();
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, overflowCase.inputShape);
+        auto pool = std::make_shared<ov::op::v16::AvgPool>(input,
+                                                           ov::Strides(spatialAxes, 1),
+                                                           overflowCase.dilations,
+                                                           ov::Shape(spatialAxes, 0),
+                                                           ov::Shape(spatialAxes, 0),
+                                                           overflowCase.kernel,
+                                                           true,
+                                                           ov::op::RoundingType::FLOOR,
+                                                           ov::op::PadType::EXPLICIT);
+        auto model = std::make_shared<ov::Model>(ov::OutputVector{pool}, ov::ParameterVector{input});
+
+        const auto expected =
+            "has a dilated kernel that is too large on spatial axis " + std::to_string(overflowCase.axis);
+        OV_EXPECT_THROW(core.compile_model(model, "CPU"), ov::Exception, testing::HasSubstr(expected));
+    }
 }
 
 }  // namespace Pooling

@@ -45,6 +45,7 @@
 #include "openvino/op/util/attr_types.hpp"
 #include "openvino/op/util/avg_pool_base.hpp"
 #include "openvino/op/util/max_pool_base.hpp"
+#include "openvino/util/math_util.hpp"
 #include "post_ops.hpp"
 #include "shape_inference/shape_inference_cpu.hpp"
 #include "utils/general_utils.h"
@@ -315,8 +316,17 @@ Shape Pooling::getInputShapeForSelection() const {
     auto inDims = dummyShape.getStaticDims();
     for (size_t i = 0; i < inDims.size() - 2; i++) {
         if (origDims[i + 2] == Shape::UNDEFINED_DIM) {
-            // The dummy input must hold the dilated kernel, or shape inference rejects it.
-            const auto dilatedKernel = ((poolingAttrs.kernel[i] - 1) * poolingAttrs.dilation[i]) + 1;
+            // The dummy input must hold the dilated kernel, or shape inference rejects it. Shape validation does not
+            // check the dilated kernel on a dynamic axis, so reject one that does not fit in Dim before using it.
+            // Kernel and dilation come from the op as unsigned values, so the casts restore them. A kernel of 0 makes
+            // kernelSpan wrap to the largest Dim (unsigned, so no undefined behavior), which the checks also reject.
+            const auto kernelSpan = static_cast<Dim>(poolingAttrs.kernel[i]) - 1;
+            const auto axisDilation = static_cast<Dim>(poolingAttrs.dilation[i]);
+            Dim dilatedKernel = 0;
+            CPU_NODE_ASSERT(!ov::util::mul_overflow(kernelSpan, axisDilation, dilatedKernel) &&
+                                !ov::util::add_overflow(dilatedKernel, Dim{1}, dilatedKernel),
+                            "has a dilated kernel that is too large on spatial axis ",
+                            i);
             inDims[i + 2] = std::min<Dim>(origMaxDims[i + 2], std::max<Dim>(inDims[i + 2], dilatedKernel));
         }
     }
