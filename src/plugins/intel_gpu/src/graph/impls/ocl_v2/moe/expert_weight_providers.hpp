@@ -89,6 +89,7 @@ private:
     // The engine may re-allocate an internal buffer, and then the experts loaded into it are gone
     void reset_cache_if_slots_changed(const RoutedWeightViews& slots);
     void load(uint32_t expert, size_t slot, const RoutedWeightViews& inputs, const RoutedWeightViews& slots, cldnn::stream& stream);
+    std::vector<moe_otd::SlicedTensor> get_sliced_tensors(const RoutedWeightViews& inputs, const RoutedWeightViews& slots) const;
 
     size_t _capacity = 0;
     cldnn::MOECompressed::Config _config{};

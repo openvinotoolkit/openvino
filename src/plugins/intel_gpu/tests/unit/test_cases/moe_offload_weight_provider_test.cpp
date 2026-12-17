@@ -155,9 +155,13 @@ TEST(moe_expert_weight_provider, offload_loads_weights_from_file_and_params_from
 
     const layout weight_layout{ov::Shape{num_expert, rows, cols}, data_types::u8, format::bfyx};
     const layout weight_slots_layout{ov::Shape{capacity, rows, cols}, data_types::u8, format::bfyx};
+    const bool use_device_slots = engine.runtime_type() == runtime_types::ocl && engine.get_device_info().dev_type == device_type::discrete_gpu &&
+                                  engine.supports_allocation(allocation_type::usm_host) && engine.supports_allocation(allocation_type::usm_device);
     // The partially uploaded weight constant: `capacity` experts, viewed with the full layout
     const auto allocate_weight_slots = [&]() {
-        return engine.reinterpret_buffer(*engine.allocate_memory(weight_slots_layout), weight_layout);
+        const auto weights =
+            use_device_slots ? engine.allocate_memory(weight_slots_layout, allocation_type::usm_device) : engine.allocate_memory(weight_slots_layout);
+        return engine.reinterpret_buffer(*weights, weight_layout);
     };
     // Scales already reordered by the regular pipeline, with every expert resident
     const layout scales_layout{ov::Shape{num_expert, rows, groups, 1}, data_types::f16, format::byfx};
@@ -182,18 +186,35 @@ TEST(moe_expert_weight_provider, offload_loads_weights_from_file_and_params_from
         slots.weight[0] = allocate_weight_slots();
         slots.scale[0] = engine.allocate_memory(get_slot_layout(scales_layout, capacity, num_expert));
 
-        const uint32_t expert = 3;
-        const auto slot = provider.acquire_one(expert, inputs, slots, stream);
-        ASSERT_LT(slot, capacity);
-
-        std::vector<uint8_t> loaded_weights(weight_bytes);
-        slots.weight[0]->copy_to(stream, loaded_weights.data(), slot * weight_bytes, 0, weight_bytes, true);
-        EXPECT_EQ(loaded_weights, std::vector<uint8_t>(weight_bytes, static_cast<uint8_t>(expert)));
-
         constexpr size_t scale_count = rows * groups;
+        std::vector<uint8_t> loaded_weights(weight_bytes);
         std::vector<ov::float16> loaded_scales(scale_count);
-        slots.scale[0]->copy_to(stream, loaded_scales.data(), slot * scale_count * sizeof(ov::float16), 0, scale_count * sizeof(ov::float16), true);
-        EXPECT_EQ(loaded_scales, std::vector<ov::float16>(scale_data.begin() + expert * scale_count, scale_data.begin() + (expert + 1) * scale_count));
+        const auto verify_slot = [&](uint32_t expert, size_t slot) {
+            ASSERT_LT(slot, capacity);
+            slots.weight[0]->copy_to(stream, loaded_weights.data(), slot * weight_bytes, 0, weight_bytes, true);
+            EXPECT_EQ(loaded_weights, std::vector<uint8_t>(weight_bytes, static_cast<uint8_t>(expert)));
+            slots.scale[0]->copy_to(stream, loaded_scales.data(), slot * scale_count * sizeof(ov::float16), 0, scale_count * sizeof(ov::float16), true);
+            EXPECT_EQ(loaded_scales, std::vector<ov::float16>(scale_data.begin() + expert * scale_count, scale_data.begin() + (expert + 1) * scale_count));
+        };
+
+        const auto verify_batch = [&](const std::vector<uint32_t>& experts) {
+            const auto lease = provider.try_acquire_simultaneous(experts, inputs, slots, stream);
+            ASSERT_TRUE(lease.has_value());
+            ASSERT_EQ(lease->size(), experts.size());
+            ASSERT_NE((*lease)[0], (*lease)[1]);
+            EXPECT_EQ((*lease)[0], (*lease)[2]);
+            stream.finish();
+            for (size_t index = 0; index < experts.size(); ++index) {
+                verify_slot(experts[index], (*lease)[index]);
+            }
+        };
+        ASSERT_NO_FATAL_FAILURE(verify_batch({1, 2, 1}));
+        ASSERT_NO_FATAL_FAILURE(verify_batch({3, 0, 3}));
+
+        const uint32_t expert = 1;
+        const auto slot = provider.acquire_one(expert, inputs, slots, stream);
+        stream.finish();
+        ASSERT_NO_FATAL_FAILURE(verify_slot(expert, slot));
         EXPECT_EQ(provider.acquire_one(expert, inputs, slots, stream), slot);
 
         // A re-allocated slot buffer has lost the experts, they are loaded again. The old one is kept so that the new one gets other memory.
