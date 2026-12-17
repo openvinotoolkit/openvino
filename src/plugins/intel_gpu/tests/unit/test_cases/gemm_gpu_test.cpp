@@ -2319,6 +2319,62 @@ TEST_F(gemm_gpu_tests, transpose_matmul_1d_weight_dynamic) {
     this->test_transpose_matmul_1d_weight(true, 1200);
 }
 
+TEST_F(gemm_gpu_tests, dynamic_gemm_1d_weights_with_1d_bias) {
+    auto& engine = get_test_engine();
+
+    const layout input0_dynamic{ov::PartialShape{ov::Dimension(1, 3), 3}, data_types::f32, format::bfyx};
+    const layout weights_layout{ov::PartialShape{3}, data_types::f32, format::bfyx};
+    const layout bias_dynamic{ov::PartialShape{ov::Dimension(1, 3)}, data_types::f32, format::bfyx};
+
+    topology topology(input_layout("input0", input0_dynamic),
+                      input_layout("weights", weights_layout),
+                      input_layout("bias", bias_dynamic),
+                      gemm("gemm",
+                           {input_info("input0"), input_info("weights"), input_info("bias")},
+                           data_types::f32,
+                           false,
+                           false,
+                           1.f,
+                           1.f,
+                           2,
+                           1));
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::force_implementations(
+        ov::intel_gpu::ImplForcingMap{{"gemm", {format::bfyx, "gemm_ref", impl_types::ocl}}}));
+    auto network = get_network(engine, topology, config, get_test_stream_ptr(), false);
+
+    const auto execute_and_check = [&](const ov::Shape& input_shape,
+                                       const ov::Shape& bias_shape,
+                                       const std::vector<float>& input_data,
+                                       const std::vector<float>& bias_data,
+                                       const std::vector<float>& expected) {
+        auto input = engine.allocate_memory(layout{ov::PartialShape(input_shape), data_types::f32, format::bfyx});
+        auto bias = engine.allocate_memory(layout{ov::PartialShape(bias_shape), data_types::f32, format::bfyx});
+        auto weights = engine.allocate_memory(layout{ov::PartialShape{3}, data_types::f32, format::bfyx});
+        set_values(input, input_data);
+        set_values(weights, std::vector<float>{1.f, 2.f, 3.f});
+        set_values(bias, bias_data);
+
+        network->set_input_data("input0", input);
+        network->set_input_data("weights", weights);
+        network->set_input_data("bias", bias);
+        auto outputs = network->execute();
+
+        auto output = outputs.at("gemm").get_memory();
+        mem_lock<float, mem_lock_type::read> output_ptr(output, get_test_stream());
+        ASSERT_EQ(output_ptr.size(), expected.size());
+        for (size_t i = 0; i < expected.size(); ++i) {
+            ASSERT_FLOAT_EQ(output_ptr[i], expected[i]) << "at " << i;
+        }
+    };
+
+    execute_and_check({2, 3}, {2}, {1.f, 2.f, 3.f, 4.f, 5.f, 6.f}, {10.f, 100.f}, {24.f, 132.f});
+    execute_and_check({3, 3}, {3}, {0.f, 1.f, 2.f, -1.f, -2.f, -3.f, 3.f, 2.f, 1.f},
+                      {5.f, 20.f, 30.f}, {13.f, 6.f, 40.f});
+}
+
 TEST_F(gemm_gpu_tests, transpose_matmul_dynamic_2d_f16) {
     this->test_transpose_matmul_f16(2, true, false, /*BMKN*/{19, 37, 23, 29}, /*input0_order*/{1, 0}, /*input1_order*/{1, 0});
 }
