@@ -38,6 +38,10 @@ ov::Tensor tensor_from_const(const std::shared_ptr<ov::Node>& node);
 // we need to explicitly create a tensor which owns the memory during the execution.
 ov::Tensor copy_tensor_from_const(const std::shared_ptr<ov::Node>& node);
 
+// True if the constant is f16 and one of its values is subnormal: non-zero and below 2^-14 in magnitude.
+// False for a null or non-f16 constant.
+bool has_f16_subnormal(const std::shared_ptr<ov::op::v0::Constant>& constant);
+
 bool starts_with(const std::string& str, const std::string& prefix);
 
 // Case-insensitive substring search.

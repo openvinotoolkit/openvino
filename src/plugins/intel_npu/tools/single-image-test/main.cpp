@@ -2719,17 +2719,12 @@ static int runSingleImageTest() {
                 }
             }
 
-            auto inputsInfo = std::const_pointer_cast<ov::Model>(model)->inputs();
-            InputsInfo infoMap;
-
             printInputAndOutputsInfoShort(*model);
 
             std::cout << "Performing reshape" << std::endl;
-            reshape(std::move(inputsInfo), infoMap, model, FLAGS_shape,
-                    FLAGS_override_model_batch_size, FLAGS_device);
+            model = buildPreprocessingAndReshape(ppp, FLAGS_shape, FLAGS_override_model_batch_size, FLAGS_device);
 
             std::cout << "Compile model" << std::endl;
-            model = ppp.build();
             printInputAndOutputsInfoShort(*model);
             compiledModel = core.compile_model(model, FLAGS_device, buildDeviceConfig());
         } else {
