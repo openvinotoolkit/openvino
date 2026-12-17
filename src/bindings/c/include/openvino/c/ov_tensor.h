@@ -99,6 +99,7 @@ ov_tensor_get_element_type(const ov_tensor_t* tensor, ov_element_type_e* type);
  * be used to address elements; only the other entries are meaningful, e.g. a u4 tensor of shape {2, 8} gives {4, 1}.
  * Sub-byte tensors whose innermost dimension is not a whole number of bytes (e.g. u4 of shape {2, 3}), and element
  * types whose bit width does not divide a byte, have no byte strides and an error is returned.
+ * For a scalar tensor the result has rank 0 and null dims.
  * @ingroup ov_tensor_c_api
  * @param tensor A point to ov_tensor_t
  * @param strides Strides in bytes, one per dimension. Release it with ov_shape_free().

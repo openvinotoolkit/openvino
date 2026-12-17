@@ -142,6 +142,12 @@ ov_status_e ov_tensor_get_strides(const ov_tensor_t* tensor, ov_shape_t* strides
     ov_status_e status = ov_status_e::OK;
     try {
         const auto tmp_strides = tensor->object->get_strides();
+        if (tmp_strides.empty()) {
+            // A scalar has no strides; ov_shape_create() rejects rank 0, so build the empty result directly.
+            strides->rank = 0;
+            strides->dims = nullptr;
+            return ov_status_e::OK;
+        }
         status = ov_shape_create(static_cast<int64_t>(tmp_strides.size()), nullptr, strides);
         if (status == ov_status_e::OK) {
             std::copy(tmp_strides.begin(), tmp_strides.end(), strides->dims);

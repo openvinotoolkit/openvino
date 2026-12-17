@@ -199,6 +199,18 @@ TEST(ov_tensor, get_strides_sub_byte_packed) {
     ov_shape_free(&shape);
 }
 
+TEST(ov_tensor, get_strides_scalar) {
+    ov_shape_t scalar_shape = {0, nullptr};
+    ov_tensor_t* tensor = nullptr;
+    OV_ASSERT_OK(ov_tensor_create(ov_element_type_e::F32, scalar_shape, &tensor));
+    ov_shape_t strides = {-1, nullptr};
+    OV_EXPECT_OK(ov_tensor_get_strides(tensor, &strides));
+    EXPECT_EQ(0, strides.rank);
+    EXPECT_EQ(nullptr, strides.dims);
+    ov_shape_free(&strides);
+    ov_tensor_free(tensor);
+}
+
 TEST(ov_tensor, get_strides_sub_byte_unaligned_row) {
     const int64_t dims[2] = {2, 3};
     ov_shape_t shape = {0, nullptr};
