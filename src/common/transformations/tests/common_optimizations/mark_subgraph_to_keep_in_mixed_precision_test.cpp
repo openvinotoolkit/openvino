@@ -2550,11 +2550,14 @@ TEST_F(MarkSumDivCountTest, SqueezedSumClampedCount) {
     model_ref = getModel(true);
 }
 
-// design marker: the masked means of an If body are not marked by the run on the parent model, ConvertPrecision marks
-// them by its run on the body (see the ConvertPrecision tests below)
-TEST_F(MarkSumDivCountTest, IfBodyIsNotMarkedFromParent) {
+// the pass runs on the parent model, then on each If body, and marks the masked means of a model after its
+// propagation: marked from the parent run, they would spread to the residual Adds in the body run.
+// FunctionsComparator does not compare the If bodies: TearDown compares the marked nodes per type, bodies included.
+TEST_F(MarkSumDivCountTest, MaskedMeanPoolingInIfBodies) {
     model = wrap_masked_mean_pooling_in_if(getMaskedMeanPoolingModel(PartialShape{2, 16, 8}, false),
                                            getMaskedMeanPoolingModel(PartialShape{2, 16, 8}, false));
+    model_ref = wrap_masked_mean_pooling_in_if(getMaskedMeanPoolingModelRef(PartialShape{2, 16, 8}),
+                                               getMaskedMeanPoolingModelRef(PartialShape{2, 16, 8}));
 }
 
 // an input of dynamic rank and axes computed at run time: marked
@@ -2651,6 +2654,8 @@ class ConvertPrecisionMaskedMeanTest : public TransformationTestsF {
 public:
     void SetUp() override {
         TransformationTestsF::SetUp();
+        manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+        manager.register_pass<pass::AlignMixedFP32FP16Types>();
         manager.register_pass<pass::ConvertPrecision>(precisions_map{{element::f32, element::f16}},
                                                       type_to_fuse_map{},
                                                       true);
@@ -2691,9 +2696,9 @@ TEST_F(ConvertPrecisionMaskedMeanTest, MaskedMeanPoolingKeptInFP32) {
     model_ref = getMaskedMeanPoolingConvertedModelRef(PartialShape{-1, -1, 8});
 }
 
-// ConvertPrecision runs the marking passes on the parent model, which visits the bodies (Loop or If), then on each
-// body. MarkSumDivCount marks the nodes of the model it runs on only, so the masked means of a body are marked by the
-// run on the body, after its propagation: they are kept in f32 without spreading to the residual Adds.
+// MarkSugraphsToKeepInMixedPrecision runs on the parent model, where its GraphRewrites visit the bodies (Loop or If),
+// then on each body. MarkSumDivCount marks the nodes of the model it runs on only, so the masked means of a body are
+// marked by the run on the body, after its propagation: they are kept in f32 without spreading to the residual Adds.
 TEST_F(ConvertPrecisionMaskedMeanTest, MaskedMeanPoolingInLoopBodyKeptInFP32) {
     model = wrap_masked_mean_pooling_in_loop(getMaskedMeanPoolingModel(PartialShape{2, 16, 8}, false));
     model_ref = wrap_masked_mean_pooling_in_loop(getMaskedMeanPoolingConvertedModelRef(PartialShape{2, 16, 8}));
@@ -2915,6 +2920,8 @@ public:
 
     void SetUp() override {
         TransformationTestsF::SetUp();
+        manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+        manager.register_pass<pass::AlignMixedFP32FP16Types>();
         manager.register_pass<pass::ConvertPrecision>(precisions_map{{element::f32, element::f16}},
                                                       type_to_fuse_map{},
                                                       true);
